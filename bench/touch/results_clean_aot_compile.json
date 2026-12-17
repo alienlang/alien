@@ -43,8 +43,8 @@
   },
   "source_line_counts": {
     "method": "Physical lines including comments and blank lines. Includes generated runtime and entry point sources; excludes build manifests and assets. Counts generated source volume, not code a developer has to write.",
-    "alienpic": {"alien": 737, "swiftui": 10057, "compose": 10638, "swiftui_plus_compose": 20695},
-    "pulse_feed": {"alien": 16, "swiftui": 4974, "compose": 4843, "swiftui_plus_compose": 9817}
+    "alienpic": {"alien": 737, "swiftui": 10062, "compose": 10593, "swiftui_plus_compose": 20655},
+    "pulse_feed": {"alien": 16, "swiftui": 2737, "compose": 3764, "swiftui_plus_compose": 6501}
   },
   "linux_x86_64": {
     "platform": "linux-x86_64",
@@ -63,242 +63,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 8689,
-            "p95_us": 10338,
-            "min_us": 8275,
-            "iqr_us": 1095
+            "median_us": 8258,
+            "p95_us": 9218,
+            "min_us": 7599,
+            "iqr_us": 1129
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 9517,
-            "p95_us": 10766,
-            "min_us": 8464,
-            "iqr_us": 1055
+            "median_us": 8602,
+            "p95_us": 9219,
+            "min_us": 7580,
+            "iqr_us": 354
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 8216,
-            "p95_us": 12919,
-            "min_us": 7513,
-            "iqr_us": 1389
+            "median_us": 7523,
+            "p95_us": 8091,
+            "min_us": 6961,
+            "iqr_us": 823
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 177665,
-            "p95_us": 179686,
-            "min_us": 172324,
-            "iqr_us": 3478
+            "median_us": 173367,
+            "p95_us": 178391,
+            "min_us": 166563,
+            "iqr_us": 5973
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 1193092,
-            "p95_us": 1374230,
-            "min_us": 1085222,
-            "iqr_us": 134488
+            "median_us": 1130657,
+            "p95_us": 1238145,
+            "min_us": 1062663,
+            "iqr_us": 95678
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 647177,
-            "p95_us": 657385,
-            "min_us": 639271,
-            "iqr_us": 13467
+            "median_us": 646090,
+            "p95_us": 683534,
+            "min_us": 638242,
+            "iqr_us": 27485
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 3656541,
-            "p95_us": 3846955,
-            "min_us": 3600872,
-            "iqr_us": 9357
+            "median_us": 3647953,
+            "p95_us": 3662906,
+            "min_us": 3597178,
+            "iqr_us": 43683
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 227488,
-            "p95_us": 235805,
-            "min_us": 220488,
-            "iqr_us": 6360
+            "median_us": 214392,
+            "p95_us": 244071,
+            "min_us": 208340,
+            "iqr_us": 6744
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 9147544,
-            "p95_us": 9442239,
-            "min_us": 8944295,
-            "iqr_us": 123995
+            "median_us": 8791843,
+            "p95_us": 8870083,
+            "min_us": 8435325,
+            "iqr_us": 99815
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 65572783,
-            "p95_us": 68368090,
-            "min_us": 58765726,
-            "iqr_us": 2452785
+            "median_us": 53186378,
+            "p95_us": 53816563,
+            "min_us": 52960220,
+            "iqr_us": 660427
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 44844104,
-            "p95_us": 46995214,
-            "min_us": 43129006,
-            "iqr_us": 2710200
+            "median_us": 42818489,
+            "p95_us": 43564251,
+            "min_us": 42406017,
+            "iqr_us": 355478
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 351159,
-            "p95_us": 409309,
-            "min_us": 328314,
-            "iqr_us": 12014
+            "median_us": 341596,
+            "p95_us": 372037,
+            "min_us": 334415,
+            "iqr_us": 14615
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 16475549,
-            "p95_us": 31692087,
-            "min_us": 14922861,
-            "iqr_us": 5571103
+            "median_us": 12236725,
+            "p95_us": 13193042,
+            "min_us": 11849589,
+            "iqr_us": 637962
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2399019,
-            "p95_us": 2851160,
-            "min_us": 2179557,
-            "iqr_us": 435376
+            "median_us": 2043168,
+            "p95_us": 2259685,
+            "min_us": 1997926,
+            "iqr_us": 70140
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2406763,
-            "p95_us": 3106989,
-            "min_us": 2274652,
-            "iqr_us": 192763
+            "median_us": 1936259,
+            "p95_us": 1949383,
+            "min_us": 1872176,
+            "iqr_us": 6795
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 18655106,
-            "p95_us": 34543247,
-            "min_us": 17115536,
-            "iqr_us": 5800135
+            "median_us": 14279893,
+            "p95_us": 15190968,
+            "min_us": 13914069,
+            "iqr_us": 886479
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 19032961,
-            "p95_us": 34799076,
-            "min_us": 17197513,
-            "iqr_us": 5613217
+            "median_us": 14179176,
+            "p95_us": 15129301,
+            "min_us": 13783491,
+            "iqr_us": 713415
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 45772000,
-            "insns_u_min": 45743971,
-            "insns_u_max": 45938684
+            "insns_u_median": 45867698,
+            "insns_u_min": 45832354,
+            "insns_u_max": 45905220
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 45926572,
-            "insns_u_min": 45916376,
-            "insns_u_max": 45977154
+            "insns_u_median": 46005105,
+            "insns_u_min": 45967878,
+            "insns_u_max": 46048432
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 40944734,
-            "insns_u_min": 40944155,
-            "insns_u_max": 40946890
+            "insns_u_median": 40758479,
+            "insns_u_min": 40756259,
+            "insns_u_max": 40760644
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 971176617,
-            "insns_u_min": 971168361,
-            "insns_u_max": 971195461
+            "insns_u_median": 971310308,
+            "insns_u_min": 971308504,
+            "insns_u_max": 971323319
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 6012770890,
-            "insns_u_min": 6012455463,
-            "insns_u_max": 6013164507
+            "insns_u_median": 6012096089,
+            "insns_u_min": 6011558418,
+            "insns_u_max": 6012623771
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2894950491,
-            "insns_u_min": 2894794338,
-            "insns_u_max": 2895121078
+            "insns_u_median": 2895578141,
+            "insns_u_min": 2895416246,
+            "insns_u_max": 2895665622
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 16239600324,
-            "insns_u_min": 16239552068,
-            "insns_u_max": 16240533352
+            "insns_u_median": 16244906819,
+            "insns_u_min": 16244008363,
+            "insns_u_max": 16244987508
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 943193496,
-            "insns_u_min": 943111178,
-            "insns_u_max": 943235093
+            "insns_u_median": 943219273,
+            "insns_u_min": 943145115,
+            "insns_u_max": 943264963
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 48754460329,
-            "insns_u_min": 48723963048,
-            "insns_u_max": 48767069963
+            "insns_u_median": 48843513439,
+            "insns_u_min": 48782734033,
+            "insns_u_max": 48915993627
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 370964126712,
-            "insns_u_min": 370509117906,
-            "insns_u_max": 371261537685
+            "insns_u_median": 371530619248,
+            "insns_u_min": 371163329611,
+            "insns_u_max": 372533397357
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 286565370738,
-            "insns_u_min": 286490127284,
-            "insns_u_max": 288246898415
+            "insns_u_median": 287030775105,
+            "insns_u_min": 286961646480,
+            "insns_u_max": 287519555089
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 953697074,
-            "insns_u_min": 953665719,
-            "insns_u_max": 953785169
+            "insns_u_median": 953714238,
+            "insns_u_min": 953646294,
+            "insns_u_max": 953726429
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 361688803081,
-            "insns_u_min": 352695243432,
-            "insns_u_max": 362960585656
+            "insns_u_median": 359211358242,
+            "insns_u_min": 357728773471,
+            "insns_u_max": 361668460868
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 105615641279,
-            "insns_u_min": 105063565127,
-            "insns_u_max": 109386227586
+            "insns_u_median": 102906801832,
+            "insns_u_min": 100883599189,
+            "insns_u_max": 105283316566
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 97347275068,
-            "insns_u_min": 92274907509,
-            "insns_u_max": 101049602054
+            "insns_u_median": 100008423701,
+            "insns_u_min": 96100411566,
+            "insns_u_max": 101701866196
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 466752368208,
-            "insns_u_min": 462081471018,
-            "insns_u_max": 468576226935
+            "insns_u_median": 462118160074,
+            "insns_u_min": 458612372660,
+            "insns_u_max": 466951777434
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 455235493165,
-            "insns_u_min": 453744845486,
-            "insns_u_max": 459036078149
+            "insns_u_median": 459430639667,
+            "insns_u_min": 455311769808,
+            "insns_u_max": 461676884569
           }
         },
         "emitted_source_sizes": {
@@ -307,12 +307,12 @@
             "gzip9_bytes": 39574
           },
           "swift_source": {
-            "raw_bytes": 441898,
-            "gzip9_bytes": 56805
+            "raw_bytes": 443720,
+            "gzip9_bytes": 57094
           },
           "kotlin_source_total": {
-            "raw_bytes": 400459,
-            "gzip9_bytes": 53913
+            "raw_bytes": 400613,
+            "gzip9_bytes": 53953
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -338,16 +338,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 1346144,
-            "text_bytes": 1208038,
-            "gzip9_bytes": 449617
+            "text_bytes": 1208074,
+            "gzip9_bytes": 449730
           },
           "kotlinc_jar": {
-            "raw_bytes": 231826,
-            "gzip9_bytes": 218884
+            "raw_bytes": 231980,
+            "gzip9_bytes": 219035
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 305748,
-            "gzip9_bytes": 122985
+            "raw_bytes": 305948,
+            "gzip9_bytes": 123086
           }
         }
       },
@@ -358,242 +358,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1343,
-            "p95_us": 1606,
-            "min_us": 1155,
-            "iqr_us": 138
+            "median_us": 1233,
+            "p95_us": 1690,
+            "min_us": 1051,
+            "iqr_us": 97
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1490,
-            "p95_us": 2318,
-            "min_us": 1065,
-            "iqr_us": 364
+            "median_us": 1348,
+            "p95_us": 1617,
+            "min_us": 1091,
+            "iqr_us": 217
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1137,
-            "p95_us": 1513,
-            "min_us": 771,
-            "iqr_us": 370
+            "median_us": 954,
+            "p95_us": 1258,
+            "min_us": 729,
+            "iqr_us": 205
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 64607,
-            "p95_us": 66937,
-            "min_us": 62508,
-            "iqr_us": 2143
+            "median_us": 57171,
+            "p95_us": 57465,
+            "min_us": 54087,
+            "iqr_us": 1072
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 95497,
-            "p95_us": 122273,
-            "min_us": 83529,
-            "iqr_us": 11053
+            "median_us": 75957,
+            "p95_us": 76952,
+            "min_us": 75291,
+            "iqr_us": 733
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 593408,
-            "p95_us": 685359,
-            "min_us": 558787,
-            "iqr_us": 29170
+            "median_us": 526216,
+            "p95_us": 539323,
+            "min_us": 518387,
+            "iqr_us": 3659
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 3001490,
-            "p95_us": 3226531,
-            "min_us": 2797070,
-            "iqr_us": 323163
+            "median_us": 2557157,
+            "p95_us": 2665218,
+            "min_us": 2534523,
+            "iqr_us": 82704
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 252821,
-            "p95_us": 275847,
-            "min_us": 211218,
-            "iqr_us": 33111
+            "median_us": 201297,
+            "p95_us": 209705,
+            "min_us": 196018,
+            "iqr_us": 5370
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5939699,
-            "p95_us": 6050691,
-            "min_us": 5674512,
-            "iqr_us": 292082
+            "median_us": 5427323,
+            "p95_us": 5724821,
+            "min_us": 5369452,
+            "iqr_us": 66352
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 16654219,
-            "p95_us": 17225004,
-            "min_us": 16079087,
-            "iqr_us": 165600
+            "median_us": 14833848,
+            "p95_us": 16465561,
+            "min_us": 14146844,
+            "iqr_us": 192569
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 14022266,
-            "p95_us": 14471816,
-            "min_us": 13451961,
-            "iqr_us": 667836
+            "median_us": 12982014,
+            "p95_us": 13241466,
+            "min_us": 12450027,
+            "iqr_us": 224172
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 310124,
-            "p95_us": 341446,
-            "min_us": 277486,
-            "iqr_us": 19836
+            "median_us": 418516,
+            "p95_us": 508899,
+            "min_us": 384477,
+            "iqr_us": 66540
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 10831916,
-            "p95_us": 12362049,
-            "min_us": 10604422,
-            "iqr_us": 217570
+            "median_us": 10674182,
+            "p95_us": 13313789,
+            "min_us": 9861062,
+            "iqr_us": 575303
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2004495,
-            "p95_us": 2093456,
-            "min_us": 1770436,
-            "iqr_us": 262424
+            "median_us": 1812246,
+            "p95_us": 2115200,
+            "min_us": 1664079,
+            "iqr_us": 65385
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1728622,
-            "p95_us": 1792017,
-            "min_us": 1607473,
-            "iqr_us": 88409
+            "median_us": 1751085,
+            "p95_us": 2115600,
+            "min_us": 1653533,
+            "iqr_us": 132941
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12622247,
-            "p95_us": 14414804,
-            "min_us": 12575682,
-            "iqr_us": 507355
+            "median_us": 12338261,
+            "p95_us": 15428989,
+            "min_us": 11728347,
+            "iqr_us": 585649
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12480013,
-            "p95_us": 14154066,
-            "min_us": 12333044,
-            "iqr_us": 346603
+            "median_us": 12327715,
+            "p95_us": 15429389,
+            "min_us": 11529492,
+            "iqr_us": 525017
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 924704,
-            "insns_u_min": 923614,
-            "insns_u_max": 925760
+            "insns_u_median": 914223,
+            "insns_u_min": 910848,
+            "insns_u_max": 918377
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 1028142,
-            "insns_u_min": 1026810,
-            "insns_u_max": 1029372
+            "insns_u_median": 1012167,
+            "insns_u_min": 1009029,
+            "insns_u_max": 1018568
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 465708,
-            "insns_u_min": 465705,
-            "insns_u_max": 465719
+            "insns_u_median": 456566,
+            "insns_u_min": 456538,
+            "insns_u_max": 456605
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 162144329,
-            "insns_u_min": 162131035,
-            "insns_u_max": 162158836
+            "insns_u_median": 162113709,
+            "insns_u_min": 162111464,
+            "insns_u_max": 162123967
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 227756806,
-            "insns_u_min": 227735940,
-            "insns_u_max": 227806970
+            "insns_u_median": 227753406,
+            "insns_u_min": 227697784,
+            "insns_u_max": 227806466
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2088101926,
-            "insns_u_min": 2088057375,
-            "insns_u_max": 2088138967
+            "insns_u_median": 2086807793,
+            "insns_u_min": 2086766880,
+            "insns_u_max": 2086876394
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10457373914,
-            "insns_u_min": 10456459044,
-            "insns_u_max": 10457962613
+            "insns_u_median": 10456175115,
+            "insns_u_min": 10455955118,
+            "insns_u_max": 10456447446
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 906904813,
-            "insns_u_min": 906865801,
-            "insns_u_max": 906940557
+            "insns_u_median": 906866193,
+            "insns_u_min": 906825696,
+            "insns_u_max": 906928288
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30146458722,
-            "insns_u_min": 30122569770,
-            "insns_u_max": 30183579086
+            "insns_u_median": 30142218512,
+            "insns_u_min": 30042003281,
+            "insns_u_max": 30160940864
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 77294333132,
-            "insns_u_min": 77290123867,
-            "insns_u_max": 77351205733
+            "insns_u_median": 77131937610,
+            "insns_u_min": 77066657596,
+            "insns_u_max": 77405071197
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 66970271091,
-            "insns_u_min": 66861280063,
-            "insns_u_max": 67025748620
+            "insns_u_median": 66943836658,
+            "insns_u_min": 66923644349,
+            "insns_u_max": 66962623339
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 909904770,
-            "insns_u_min": 909893899,
-            "insns_u_max": 909990939
+            "insns_u_median": 909943537,
+            "insns_u_min": 909857435,
+            "insns_u_max": 910029752
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 230819308615,
-            "insns_u_min": 227731368202,
-            "insns_u_max": 237269842559
+            "insns_u_median": 231683381774,
+            "insns_u_min": 227195712822,
+            "insns_u_max": 231835477177
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 76127239832,
-            "insns_u_min": 73694197301,
-            "insns_u_max": 77759472781
+            "insns_u_median": 76059398742,
+            "insns_u_min": 74546368815,
+            "insns_u_max": 76067998674
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 67958132554,
-            "insns_u_min": 65447910818,
-            "insns_u_max": 70195470970
+            "insns_u_median": 67424985160,
+            "insns_u_min": 64599032870,
+            "insns_u_max": 70194908280
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 306946548447,
-            "insns_u_min": 301425565503,
-            "insns_u_max": 315029315340
+            "insns_u_median": 307742780516,
+            "insns_u_min": 301742081637,
+            "insns_u_max": 307903475851
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 298777441169,
-            "insns_u_min": 297926839172,
-            "insns_u_max": 302717753377
+            "insns_u_median": 297390621102,
+            "insns_u_min": 296434510047,
+            "insns_u_max": 299108366934
           }
         },
         "emitted_source_sizes": {
@@ -602,12 +602,12 @@
             "gzip9_bytes": 1419
           },
           "swift_source": {
-            "raw_bytes": 165443,
-            "gzip9_bytes": 33549
+            "raw_bytes": 167267,
+            "gzip9_bytes": 33830
           },
           "kotlin_source_total": {
-            "raw_bytes": 155365,
-            "gzip9_bytes": 33669
+            "raw_bytes": 155523,
+            "gzip9_bytes": 33707
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -633,16 +633,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 272096,
-            "text_bytes": 191191,
-            "gzip9_bytes": 125527
+            "text_bytes": 191211,
+            "gzip9_bytes": 125579
           },
           "kotlinc_jar": {
-            "raw_bytes": 176989,
-            "gzip9_bytes": 164755
+            "raw_bytes": 177152,
+            "gzip9_bytes": 164922
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 188744,
-            "gzip9_bytes": 85552
+            "raw_bytes": 188944,
+            "gzip9_bytes": 85685
           }
         }
       },
@@ -653,242 +653,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1958,
-            "p95_us": 2422,
-            "min_us": 1724,
-            "iqr_us": 147
+            "median_us": 1834,
+            "p95_us": 2264,
+            "min_us": 1469,
+            "iqr_us": 455
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1922,
-            "p95_us": 2390,
-            "min_us": 1631,
-            "iqr_us": 237
+            "median_us": 1946,
+            "p95_us": 2251,
+            "min_us": 1459,
+            "iqr_us": 535
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1291,
-            "p95_us": 1673,
-            "min_us": 1173,
-            "iqr_us": 314
+            "median_us": 1268,
+            "p95_us": 1847,
+            "min_us": 1154,
+            "iqr_us": 235
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 68757,
-            "p95_us": 72013,
-            "min_us": 65076,
-            "iqr_us": 3883
+            "median_us": 66220,
+            "p95_us": 67443,
+            "min_us": 65220,
+            "iqr_us": 1352
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 158745,
-            "p95_us": 176352,
-            "min_us": 149681,
-            "iqr_us": 20043
+            "median_us": 154062,
+            "p95_us": 166150,
+            "min_us": 150923,
+            "iqr_us": 2629
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 573911,
-            "p95_us": 596229,
-            "min_us": 569773,
-            "iqr_us": 6528
+            "median_us": 558844,
+            "p95_us": 584962,
+            "min_us": 552783,
+            "iqr_us": 17730
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2915843,
-            "p95_us": 3487137,
-            "min_us": 2841654,
-            "iqr_us": 152748
+            "median_us": 2634711,
+            "p95_us": 2688789,
+            "min_us": 2603734,
+            "iqr_us": 47293
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 209385,
-            "p95_us": 471923,
-            "min_us": 199706,
-            "iqr_us": 7215
+            "median_us": 214585,
+            "p95_us": 249633,
+            "min_us": 208029,
+            "iqr_us": 7107
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5582673,
-            "p95_us": 5630036,
-            "min_us": 5519991,
-            "iqr_us": 14387
+            "median_us": 5453187,
+            "p95_us": 5735690,
+            "min_us": 5345177,
+            "iqr_us": 245549
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 15403737,
-            "p95_us": 16242736,
-            "min_us": 15346314,
-            "iqr_us": 190634
+            "median_us": 14728413,
+            "p95_us": 14984109,
+            "min_us": 14654183,
+            "iqr_us": 89975
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 13445362,
-            "p95_us": 13823472,
-            "min_us": 13086934,
-            "iqr_us": 181635
+            "median_us": 13653330,
+            "p95_us": 13732665,
+            "min_us": 13292838,
+            "iqr_us": 385357
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 292385,
-            "p95_us": 297173,
-            "min_us": 289059,
-            "iqr_us": 2803
+            "median_us": 375054,
+            "p95_us": 387070,
+            "min_us": 357197,
+            "iqr_us": 10077
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 10336647,
-            "p95_us": 10930373,
-            "min_us": 10285089,
-            "iqr_us": 93277
+            "median_us": 10060172,
+            "p95_us": 10985894,
+            "min_us": 9779551,
+            "iqr_us": 304253
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1754606,
-            "p95_us": 1871193,
-            "min_us": 1689796,
-            "iqr_us": 50826
+            "median_us": 1693377,
+            "p95_us": 1953059,
+            "min_us": 1627458,
+            "iqr_us": 103841
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1694883,
-            "p95_us": 1817810,
-            "min_us": 1661579,
-            "iqr_us": 39887
+            "median_us": 1633573,
+            "p95_us": 1932082,
+            "min_us": 1613569,
+            "iqr_us": 16852
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12156282,
-            "p95_us": 12620169,
-            "min_us": 12054367,
-            "iqr_us": 107217
+            "median_us": 11753549,
+            "p95_us": 12938953,
+            "min_us": 11508418,
+            "iqr_us": 301821
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12087921,
-            "p95_us": 12619121,
-            "min_us": 11998226,
-            "iqr_us": 74503
+            "median_us": 11673741,
+            "p95_us": 12917976,
+            "min_us": 11413124,
+            "iqr_us": 321105
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 3228266,
-            "insns_u_min": 3219303,
-            "insns_u_max": 3229942
+            "insns_u_median": 3214532,
+            "insns_u_min": 3210817,
+            "insns_u_max": 3216644
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 3336227,
-            "insns_u_min": 3333841,
-            "insns_u_max": 3342935
+            "insns_u_median": 3323410,
+            "insns_u_min": 3311309,
+            "insns_u_max": 3325230
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 2221455,
-            "insns_u_min": 2220943,
-            "insns_u_max": 2221809
+            "insns_u_median": 2202220,
+            "insns_u_min": 2201773,
+            "insns_u_max": 2202563
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 202225681,
-            "insns_u_min": 202216082,
-            "insns_u_max": 202282316
+            "insns_u_median": 202038584,
+            "insns_u_min": 202020886,
+            "insns_u_max": 202050094
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 602415271,
-            "insns_u_min": 602331014,
-            "insns_u_max": 602468238
+            "insns_u_median": 602145208,
+            "insns_u_min": 602044895,
+            "insns_u_max": 602213231
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2127893386,
-            "insns_u_min": 2127762041,
-            "insns_u_max": 2128142731
+            "insns_u_median": 2126829613,
+            "insns_u_min": 2126735961,
+            "insns_u_max": 2126829731
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10831738377,
-            "insns_u_min": 10831224592,
-            "insns_u_max": 10831822469
+            "insns_u_median": 10830585044,
+            "insns_u_min": 10830273717,
+            "insns_u_max": 10831456402
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 908462498,
-            "insns_u_min": 908413465,
-            "insns_u_max": 908522257
+            "insns_u_median": 908440428,
+            "insns_u_min": 908361655,
+            "insns_u_max": 908481760
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30743586438,
-            "insns_u_min": 30741733766,
-            "insns_u_max": 30754012158
+            "insns_u_median": 30751184620,
+            "insns_u_min": 30743600309,
+            "insns_u_max": 30815655770
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 79442185797,
-            "insns_u_min": 79312586267,
-            "insns_u_max": 79627612640
+            "insns_u_median": 79618572277,
+            "insns_u_min": 79486230378,
+            "insns_u_max": 80090439936
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 68593250115,
-            "insns_u_min": 68574294095,
-            "insns_u_max": 68633497042
+            "insns_u_median": 68583969134,
+            "insns_u_min": 68556529430,
+            "insns_u_max": 68609806519
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 911542622,
-            "insns_u_min": 911513093,
-            "insns_u_max": 911564813
+            "insns_u_median": 911530237,
+            "insns_u_min": 911506490,
+            "insns_u_max": 911532741
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 234430773455,
-            "insns_u_min": 233765010884,
-            "insns_u_max": 237731137398
+            "insns_u_median": 236660131350,
+            "insns_u_min": 231112874625,
+            "insns_u_max": 239919981152
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 76162274946,
-            "insns_u_min": 75839837797,
-            "insns_u_max": 79406618693
+            "insns_u_median": 76555679130,
+            "insns_u_min": 73756371353,
+            "insns_u_max": 78401918803
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 75119318748,
-            "insns_u_min": 73122748989,
-            "insns_u_max": 76281568299
+            "insns_u_median": 74170584437,
+            "insns_u_min": 70024204539,
+            "insns_u_max": 74489955538
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 313837392148,
-            "insns_u_min": 309604848681,
-            "insns_u_max": 313893412344
+            "insns_u_median": 310416502703,
+            "insns_u_min": 307668553755,
+            "insns_u_max": 318321899955
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 310712341754,
-            "insns_u_min": 308884329632,
-            "insns_u_max": 310853886387
+            "insns_u_median": 309944185691,
+            "insns_u_min": 305602830163,
+            "insns_u_max": 310830715787
           }
         },
         "emitted_source_sizes": {
@@ -897,12 +897,12 @@
             "gzip9_bytes": 3026
           },
           "swift_source": {
-            "raw_bytes": 178152,
-            "gzip9_bytes": 34427
+            "raw_bytes": 179976,
+            "gzip9_bytes": 34708
           },
           "kotlin_source_total": {
-            "raw_bytes": 167440,
-            "gzip9_bytes": 34361
+            "raw_bytes": 167598,
+            "gzip9_bytes": 34400
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -928,16 +928,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 285320,
-            "text_bytes": 200602,
-            "gzip9_bytes": 130358
+            "text_bytes": 200622,
+            "gzip9_bytes": 130579
           },
           "kotlinc_jar": {
-            "raw_bytes": 179590,
-            "gzip9_bytes": 167218
+            "raw_bytes": 179749,
+            "gzip9_bytes": 167383
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 193320,
-            "gzip9_bytes": 87356
+            "raw_bytes": 193524,
+            "gzip9_bytes": 87458
           }
         }
       },
@@ -948,242 +948,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1743,
-            "p95_us": 2104,
-            "min_us": 1500,
-            "iqr_us": 423
+            "median_us": 1541,
+            "p95_us": 2136,
+            "min_us": 1351,
+            "iqr_us": 361
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1633,
-            "p95_us": 2062,
-            "min_us": 1334,
-            "iqr_us": 366
+            "median_us": 1609,
+            "p95_us": 2014,
+            "min_us": 1288,
+            "iqr_us": 431
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1409,
-            "p95_us": 1851,
-            "min_us": 1058,
-            "iqr_us": 230
+            "median_us": 1222,
+            "p95_us": 1841,
+            "min_us": 991,
+            "iqr_us": 382
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 62669,
-            "p95_us": 63887,
-            "min_us": 61656,
-            "iqr_us": 1050
+            "median_us": 63655,
+            "p95_us": 65031,
+            "min_us": 62762,
+            "iqr_us": 516
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 130676,
-            "p95_us": 180070,
-            "min_us": 129029,
-            "iqr_us": 6157
+            "median_us": 130680,
+            "p95_us": 138451,
+            "min_us": 129346,
+            "iqr_us": 1409
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 534606,
-            "p95_us": 543271,
-            "min_us": 526644,
-            "iqr_us": 5690
+            "median_us": 540193,
+            "p95_us": 542527,
+            "min_us": 539276,
+            "iqr_us": 1147
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2643831,
-            "p95_us": 2711114,
-            "min_us": 2564881,
-            "iqr_us": 74944
+            "median_us": 2563684,
+            "p95_us": 2581834,
+            "min_us": 2552588,
+            "iqr_us": 8233
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 208187,
-            "p95_us": 314431,
-            "min_us": 199635,
-            "iqr_us": 24025
+            "median_us": 200608,
+            "p95_us": 207389,
+            "min_us": 195452,
+            "iqr_us": 3789
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5637143,
-            "p95_us": 5757785,
-            "min_us": 5519512,
-            "iqr_us": 176335
+            "median_us": 5332592,
+            "p95_us": 5437128,
+            "min_us": 5260148,
+            "iqr_us": 48311
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 18378994,
-            "p95_us": 19512214,
-            "min_us": 17177438,
-            "iqr_us": 1678427
+            "median_us": 14528988,
+            "p95_us": 14645587,
+            "min_us": 14451581,
+            "iqr_us": 24270
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 14752381,
-            "p95_us": 16234911,
-            "min_us": 13671021,
-            "iqr_us": 591239
+            "median_us": 13140825,
+            "p95_us": 13381420,
+            "min_us": 12895907,
+            "iqr_us": 242696
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 407664,
-            "p95_us": 457675,
-            "min_us": 358855,
-            "iqr_us": 27283
+            "median_us": 296453,
+            "p95_us": 327999,
+            "min_us": 287479,
+            "iqr_us": 10445
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 10831197,
-            "p95_us": 12241390,
-            "min_us": 10181348,
-            "iqr_us": 1727456
+            "median_us": 10044571,
+            "p95_us": 10081738,
+            "min_us": 9531924,
+            "iqr_us": 195649
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1838079,
-            "p95_us": 2056173,
-            "min_us": 1718122,
-            "iqr_us": 109046
+            "median_us": 1678760,
+            "p95_us": 1704188,
+            "min_us": 1645284,
+            "iqr_us": 11043
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1716609,
-            "p95_us": 1788100,
-            "min_us": 1665338,
-            "iqr_us": 53259
+            "median_us": 1611804,
+            "p95_us": 1668938,
+            "min_us": 1588702,
+            "iqr_us": 41927
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12590066,
-            "p95_us": 14086827,
-            "min_us": 11899470,
-            "iqr_us": 1908356
+            "median_us": 11689855,
+            "p95_us": 11765539,
+            "min_us": 11210684,
+            "iqr_us": 204993
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12619297,
-            "p95_us": 13985224,
-            "min_us": 11871923,
-            "iqr_us": 1778727
+            "median_us": 11670440,
+            "p95_us": 11713509,
+            "min_us": 11133140,
+            "iqr_us": 164310
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 2324788,
-            "insns_u_min": 2319979,
-            "insns_u_max": 2330609
+            "insns_u_median": 2318555,
+            "insns_u_min": 2315964,
+            "insns_u_max": 2320169
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 2437443,
-            "insns_u_min": 2432433,
-            "insns_u_max": 2442333
+            "insns_u_median": 2422848,
+            "insns_u_min": 2410727,
+            "insns_u_max": 2427390
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 1562464,
-            "insns_u_min": 1561802,
-            "insns_u_max": 1562529
+            "insns_u_median": 1547962,
+            "insns_u_min": 1547874,
+            "insns_u_max": 1548010
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 187587617,
-            "insns_u_min": 187570839,
-            "insns_u_max": 187636353
+            "insns_u_median": 187556725,
+            "insns_u_min": 187536570,
+            "insns_u_max": 187588521
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 486729392,
-            "insns_u_min": 486638055,
-            "insns_u_max": 486783361
+            "insns_u_median": 486805740,
+            "insns_u_min": 486716303,
+            "insns_u_max": 486840631
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2112319680,
-            "insns_u_min": 2112314903,
-            "insns_u_max": 2112359094
+            "insns_u_median": 2112300221,
+            "insns_u_min": 2112263656,
+            "insns_u_max": 2112331240
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10715113760,
-            "insns_u_min": 10714339271,
-            "insns_u_max": 10715122726
+            "insns_u_median": 10715544758,
+            "insns_u_min": 10715515407,
+            "insns_u_max": 10715612735
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 907972993,
-            "insns_u_min": 907907414,
-            "insns_u_max": 907995093
+            "insns_u_median": 907937354,
+            "insns_u_min": 907898948,
+            "insns_u_max": 907964429
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30594081382,
-            "insns_u_min": 30515009091,
-            "insns_u_max": 30608286827
+            "insns_u_median": 30594200133,
+            "insns_u_min": 30593500475,
+            "insns_u_max": 30621716127
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 78731478868,
-            "insns_u_min": 78593720411,
-            "insns_u_max": 78762400446
+            "insns_u_median": 78818484915,
+            "insns_u_min": 78739945005,
+            "insns_u_max": 79140588662
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 68012572651,
-            "insns_u_min": 67816247863,
-            "insns_u_max": 68359553668
+            "insns_u_median": 67986630096,
+            "insns_u_min": 67938333484,
+            "insns_u_max": 68101638152
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 910943427,
-            "insns_u_min": 910924740,
-            "insns_u_max": 911056009
+            "insns_u_median": 910919592,
+            "insns_u_min": 910896136,
+            "insns_u_max": 910980416
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 227963720499,
-            "insns_u_min": 227818244102,
-            "insns_u_max": 235790587031
+            "insns_u_median": 227155215412,
+            "insns_u_min": 225761064090,
+            "insns_u_max": 227896438585
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 76373193826,
-            "insns_u_min": 73312322638,
-            "insns_u_max": 80508601272
+            "insns_u_median": 75233123703,
+            "insns_u_min": 74497694157,
+            "insns_u_max": 76437219743
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 74019164641,
-            "insns_u_min": 72750134453,
-            "insns_u_max": 75565894550
+            "insns_u_median": 73617077951,
+            "insns_u_min": 71626593476,
+            "insns_u_max": 73708941460
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 304191437928,
-            "insns_u_min": 301276043137,
-            "insns_u_max": 316299188303
+            "insns_u_median": 302394132742,
+            "insns_u_min": 300994187793,
+            "insns_u_max": 303592435155
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 303529615049,
-            "insns_u_min": 300568378555,
-            "insns_u_max": 309809751672
+            "insns_u_median": 299523032061,
+            "insns_u_min": 299378142041,
+            "insns_u_max": 300864156872
           }
         },
         "emitted_source_sizes": {
@@ -1192,12 +1192,12 @@
             "gzip9_bytes": 2541
           },
           "swift_source": {
-            "raw_bytes": 173014,
-            "gzip9_bytes": 34172
+            "raw_bytes": 174836,
+            "gzip9_bytes": 34452
           },
           "kotlin_source_total": {
-            "raw_bytes": 162880,
-            "gzip9_bytes": 34171
+            "raw_bytes": 163034,
+            "gzip9_bytes": 34211
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -1223,16 +1223,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 281208,
-            "text_bytes": 196842,
-            "gzip9_bytes": 128780
+            "text_bytes": 196862,
+            "gzip9_bytes": 128786
           },
           "kotlinc_jar": {
-            "raw_bytes": 178329,
-            "gzip9_bytes": 166409
+            "raw_bytes": 178483,
+            "gzip9_bytes": 166539
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 191140,
-            "gzip9_bytes": 86589
+            "raw_bytes": 191336,
+            "gzip9_bytes": 86667
           }
         }
       },
@@ -1243,242 +1243,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1301,
-            "p95_us": 1634,
-            "min_us": 973,
-            "iqr_us": 360
+            "median_us": 1307,
+            "p95_us": 1617,
+            "min_us": 972,
+            "iqr_us": 315
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1231,
-            "p95_us": 1862,
-            "min_us": 1006,
-            "iqr_us": 226
+            "median_us": 1457,
+            "p95_us": 1841,
+            "min_us": 1063,
+            "iqr_us": 541
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 945,
-            "p95_us": 1312,
-            "min_us": 827,
-            "iqr_us": 72
+            "median_us": 925,
+            "p95_us": 1474,
+            "min_us": 750,
+            "iqr_us": 218
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 58026,
-            "p95_us": 59564,
-            "min_us": 56560,
-            "iqr_us": 784
+            "median_us": 57212,
+            "p95_us": 62926,
+            "min_us": 54912,
+            "iqr_us": 881
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 79929,
-            "p95_us": 85762,
-            "min_us": 75303,
-            "iqr_us": 5150
+            "median_us": 76509,
+            "p95_us": 77628,
+            "min_us": 75428,
+            "iqr_us": 915
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 547649,
-            "p95_us": 586313,
-            "min_us": 542359,
-            "iqr_us": 21612
+            "median_us": 541178,
+            "p95_us": 542728,
+            "min_us": 526590,
+            "iqr_us": 8105
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2655639,
-            "p95_us": 2675500,
-            "min_us": 2511632,
-            "iqr_us": 87627
+            "median_us": 2518658,
+            "p95_us": 2701099,
+            "min_us": 2490674,
+            "iqr_us": 30147
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 227464,
-            "p95_us": 577933,
-            "min_us": 218831,
-            "iqr_us": 9853
+            "median_us": 201122,
+            "p95_us": 207268,
+            "min_us": 197307,
+            "iqr_us": 2693
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5632763,
-            "p95_us": 5792190,
-            "min_us": 5424468,
-            "iqr_us": 154243
+            "median_us": 5859923,
+            "p95_us": 6985042,
+            "min_us": 5584096,
+            "iqr_us": 132117
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 15171838,
-            "p95_us": 17202658,
-            "min_us": 15006601,
-            "iqr_us": 218920
+            "median_us": 14639584,
+            "p95_us": 14997087,
+            "min_us": 14273073,
+            "iqr_us": 499644
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 14129584,
-            "p95_us": 16297166,
-            "min_us": 13295381,
-            "iqr_us": 885596
+            "median_us": 12593208,
+            "p95_us": 12712446,
+            "min_us": 12498413,
+            "iqr_us": 42549
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 294558,
-            "p95_us": 345685,
-            "min_us": 282313,
-            "iqr_us": 32102
+            "median_us": 289144,
+            "p95_us": 305312,
+            "min_us": 284228,
+            "iqr_us": 3166
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 10923306,
-            "p95_us": 11204410,
-            "min_us": 10679527,
-            "iqr_us": 295391
+            "median_us": 10406622,
+            "p95_us": 10510579,
+            "min_us": 9928297,
+            "iqr_us": 490380
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1911571,
-            "p95_us": 2309846,
-            "min_us": 1883747,
-            "iqr_us": 42114
+            "median_us": 1710718,
+            "p95_us": 1803171,
+            "min_us": 1675681,
+            "iqr_us": 32915
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1863750,
-            "p95_us": 2040948,
-            "min_us": 1744408,
-            "iqr_us": 138169
+            "median_us": 1660192,
+            "p95_us": 1759181,
+            "min_us": 1615284,
+            "iqr_us": 66564
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 13011692,
-            "p95_us": 13120185,
-            "min_us": 12627603,
-            "iqr_us": 253280
+            "median_us": 12119813,
+            "p95_us": 12233548,
+            "min_us": 11603978,
+            "iqr_us": 540140
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12850138,
-            "p95_us": 13173117,
-            "min_us": 12510065,
-            "iqr_us": 64231
+            "median_us": 12046077,
+            "p95_us": 12189558,
+            "min_us": 11543581,
+            "iqr_us": 524755
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 924670,
-            "insns_u_min": 923013,
-            "insns_u_max": 926929
+            "insns_u_median": 914586,
+            "insns_u_min": 911698,
+            "insns_u_max": 915530
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 1028124,
-            "insns_u_min": 1027786,
-            "insns_u_max": 1031687
+            "insns_u_median": 1010809,
+            "insns_u_min": 1009381,
+            "insns_u_max": 1012980
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 466049,
-            "insns_u_min": 466030,
-            "insns_u_max": 466123
+            "insns_u_median": 456888,
+            "insns_u_min": 456873,
+            "insns_u_max": 457082
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 162136221,
-            "insns_u_min": 162130390,
-            "insns_u_max": 162159910
+            "insns_u_median": 162114016,
+            "insns_u_min": 162111802,
+            "insns_u_max": 162119312
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 227771988,
-            "insns_u_min": 227716535,
-            "insns_u_max": 227803904
+            "insns_u_median": 227716880,
+            "insns_u_min": 227709799,
+            "insns_u_max": 227809432
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2088054139,
-            "insns_u_min": 2087931594,
-            "insns_u_max": 2088108143
+            "insns_u_median": 2086888927,
+            "insns_u_min": 2086875639,
+            "insns_u_max": 2086933365
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10457218627,
-            "insns_u_min": 10457152914,
-            "insns_u_max": 10457993904
+            "insns_u_median": 10456162488,
+            "insns_u_min": 10455696105,
+            "insns_u_max": 10456591957
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 906880602,
-            "insns_u_min": 906795954,
-            "insns_u_max": 906927638
+            "insns_u_median": 906932277,
+            "insns_u_min": 906906233,
+            "insns_u_max": 906951599
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30042415203,
-            "insns_u_min": 30037805279,
-            "insns_u_max": 30049573957
+            "insns_u_median": 30120123404,
+            "insns_u_min": 30082523022,
+            "insns_u_max": 30169958374
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 77289806776,
-            "insns_u_min": 77273168544,
-            "insns_u_max": 77366201528
+            "insns_u_median": 77482851124,
+            "insns_u_min": 77380956805,
+            "insns_u_max": 77708320359
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 67044042052,
-            "insns_u_min": 67000523775,
-            "insns_u_max": 67104742174
+            "insns_u_median": 67009800976,
+            "insns_u_min": 66921975656,
+            "insns_u_max": 67178028842
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 909951693,
-            "insns_u_min": 909880309,
-            "insns_u_max": 910006278
+            "insns_u_median": 909936963,
+            "insns_u_min": 909891307,
+            "insns_u_max": 910000431
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 225783043234,
-            "insns_u_min": 224176334876,
-            "insns_u_max": 231171731983
+            "insns_u_median": 227667355766,
+            "insns_u_min": 225177765591,
+            "insns_u_max": 228908023966
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 77670777851,
-            "insns_u_min": 76993554608,
-            "insns_u_max": 78288660116
+            "insns_u_median": 75350644257,
+            "insns_u_min": 73142656691,
+            "insns_u_max": 77624777105
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 71358793521,
-            "insns_u_min": 67702375993,
-            "insns_u_max": 72066173517
+            "insns_u_median": 69052628440,
+            "insns_u_min": 67092194522,
+            "insns_u_max": 69542684796
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 304071703350,
-            "insns_u_min": 301847112727,
-            "insns_u_max": 308165286591
+            "insns_u_median": 302050680657,
+            "insns_u_min": 300528409848,
+            "insns_u_max": 305292132871
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 297849216751,
-            "insns_u_min": 295535128397,
-            "insns_u_max": 298874107976
+            "insns_u_median": 297210040562,
+            "insns_u_min": 292269960113,
+            "insns_u_max": 297960652406
           }
         },
         "emitted_source_sizes": {
@@ -1487,12 +1487,12 @@
             "gzip9_bytes": 1419
           },
           "swift_source": {
-            "raw_bytes": 165443,
-            "gzip9_bytes": 33549
+            "raw_bytes": 167267,
+            "gzip9_bytes": 33830
           },
           "kotlin_source_total": {
-            "raw_bytes": 155365,
-            "gzip9_bytes": 33670
+            "raw_bytes": 155523,
+            "gzip9_bytes": 33707
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -1518,16 +1518,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 272096,
-            "text_bytes": 191191,
-            "gzip9_bytes": 125527
+            "text_bytes": 191211,
+            "gzip9_bytes": 125580
           },
           "kotlinc_jar": {
-            "raw_bytes": 177133,
-            "gzip9_bytes": 164925
+            "raw_bytes": 177295,
+            "gzip9_bytes": 165088
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 188744,
-            "gzip9_bytes": 85531
+            "raw_bytes": 188944,
+            "gzip9_bytes": 85663
           }
         }
       },
@@ -1538,242 +1538,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1544,
-            "p95_us": 1962,
-            "min_us": 1339,
-            "iqr_us": 230
+            "median_us": 1390,
+            "p95_us": 1933,
+            "min_us": 1106,
+            "iqr_us": 315
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1647,
-            "p95_us": 3836,
-            "min_us": 1280,
-            "iqr_us": 238
+            "median_us": 1372,
+            "p95_us": 1961,
+            "min_us": 1129,
+            "iqr_us": 455
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1185,
-            "p95_us": 1761,
-            "min_us": 890,
-            "iqr_us": 345
+            "median_us": 1031,
+            "p95_us": 1535,
+            "min_us": 828,
+            "iqr_us": 178
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 66959,
-            "p95_us": 75059,
-            "min_us": 60555,
-            "iqr_us": 8308
+            "median_us": 60163,
+            "p95_us": 61102,
+            "min_us": 56764,
+            "iqr_us": 1321
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 95537,
-            "p95_us": 111410,
-            "min_us": 91678,
-            "iqr_us": 3098
+            "median_us": 91429,
+            "p95_us": 92454,
+            "min_us": 88522,
+            "iqr_us": 1242
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 574826,
-            "p95_us": 606745,
-            "min_us": 557802,
-            "iqr_us": 17948
+            "median_us": 534170,
+            "p95_us": 583414,
+            "min_us": 524305,
+            "iqr_us": 10341
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2606365,
-            "p95_us": 2806062,
-            "min_us": 2592705,
-            "iqr_us": 150750
+            "median_us": 2614731,
+            "p95_us": 2733188,
+            "min_us": 2535238,
+            "iqr_us": 49433
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 204916,
-            "p95_us": 219423,
-            "min_us": 198267,
-            "iqr_us": 10234
+            "median_us": 199888,
+            "p95_us": 203769,
+            "min_us": 195357,
+            "iqr_us": 4237
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5339973,
-            "p95_us": 5660341,
-            "min_us": 5302700,
-            "iqr_us": 14321
+            "median_us": 5485254,
+            "p95_us": 5572284,
+            "min_us": 5269602,
+            "iqr_us": 73629
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 14834565,
-            "p95_us": 15190110,
-            "min_us": 14544406,
-            "iqr_us": 367390
+            "median_us": 14758764,
+            "p95_us": 15260272,
+            "min_us": 14513425,
+            "iqr_us": 218481
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 13303613,
-            "p95_us": 14085451,
-            "min_us": 13027518,
-            "iqr_us": 416579
+            "median_us": 12759544,
+            "p95_us": 13322202,
+            "min_us": 12542525,
+            "iqr_us": 91470
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 303457,
-            "p95_us": 314175,
-            "min_us": 295299,
-            "iqr_us": 12823
+            "median_us": 291825,
+            "p95_us": 328998,
+            "min_us": 287705,
+            "iqr_us": 4569
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 13082666,
-            "p95_us": 13720164,
-            "min_us": 10569012,
-            "iqr_us": 1819757
+            "median_us": 10014252,
+            "p95_us": 10184608,
+            "min_us": 9702265,
+            "iqr_us": 257768
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 2243335,
-            "p95_us": 2797845,
-            "min_us": 1805389,
-            "iqr_us": 212758
+            "median_us": 1720645,
+            "p95_us": 1900573,
+            "min_us": 1640839,
+            "iqr_us": 106204
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1886146,
-            "p95_us": 2514621,
-            "min_us": 1607693,
-            "iqr_us": 125233
+            "median_us": 1667783,
+            "p95_us": 1703947,
+            "min_us": 1599569,
+            "iqr_us": 42666
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 15880511,
-            "p95_us": 15983819,
-            "min_us": 12374401,
-            "iqr_us": 2012195
+            "median_us": 11747570,
+            "p95_us": 11905253,
+            "min_us": 11343104,
+            "iqr_us": 196717
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 15597287,
-            "p95_us": 15637293,
-            "min_us": 12176705,
-            "iqr_us": 1914007
+            "median_us": 11704334,
+            "p95_us": 11825501,
+            "min_us": 11370048,
+            "iqr_us": 187643
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 1569132,
-            "insns_u_min": 1566941,
-            "insns_u_max": 1575699
+            "insns_u_median": 1559835,
+            "insns_u_min": 1556330,
+            "insns_u_max": 1563256
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 1683831,
-            "insns_u_min": 1679637,
-            "insns_u_max": 1686649
+            "insns_u_median": 1665324,
+            "insns_u_min": 1662967,
+            "insns_u_max": 1669220
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 924553,
-            "insns_u_min": 924523,
-            "insns_u_max": 924807
+            "insns_u_median": 913128,
+            "insns_u_min": 912949,
+            "insns_u_max": 913212
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 174969587,
-            "insns_u_min": 174959887,
-            "insns_u_max": 174996352
+            "insns_u_median": 174940313,
+            "insns_u_min": 174929177,
+            "insns_u_max": 174964049
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 308561186,
-            "insns_u_min": 308486578,
-            "insns_u_max": 308593047
+            "insns_u_median": 308717558,
+            "insns_u_min": 308695510,
+            "insns_u_max": 308780325
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2100745488,
-            "insns_u_min": 2100724234,
-            "insns_u_max": 2101027416
+            "insns_u_median": 2099626052,
+            "insns_u_min": 2099610194,
+            "insns_u_max": 2099747494
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10537809242,
-            "insns_u_min": 10537563255,
-            "insns_u_max": 10538147394
+            "insns_u_median": 10536984765,
+            "insns_u_min": 10536702314,
+            "insns_u_max": 10537367790
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 907327021,
-            "insns_u_min": 907296231,
-            "insns_u_max": 907423369
+            "insns_u_median": 907344414,
+            "insns_u_min": 907284328,
+            "insns_u_max": 907405957
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30244076588,
-            "insns_u_min": 30191036857,
-            "insns_u_max": 30259287202
+            "insns_u_median": 30242467425,
+            "insns_u_min": 30224222106,
+            "insns_u_max": 30294833047
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 78490433297,
-            "insns_u_min": 78363533978,
-            "insns_u_max": 78609067485
+            "insns_u_median": 78693865497,
+            "insns_u_min": 78319965615,
+            "insns_u_max": 78796964708
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 67658914482,
-            "insns_u_min": 67556954479,
-            "insns_u_max": 67749353653
+            "insns_u_median": 67594734517,
+            "insns_u_min": 67456065527,
+            "insns_u_max": 67695152073
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 910387906,
-            "insns_u_min": 910268572,
-            "insns_u_max": 910405827
+            "insns_u_median": 910337798,
+            "insns_u_min": 910329836,
+            "insns_u_max": 910395980
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 226665237380,
-            "insns_u_min": 224496789108,
-            "insns_u_max": 230471868619
+            "insns_u_median": 223908511017,
+            "insns_u_min": 223631498838,
+            "insns_u_max": 231904425257
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 74085023239,
-            "insns_u_min": 72351033925,
-            "insns_u_max": 79731109556
+            "insns_u_median": 77995136484,
+            "insns_u_min": 71624364636,
+            "insns_u_max": 78163043534
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 74206283381,
-            "insns_u_min": 71249912725,
-            "insns_u_max": 74362404691
+            "insns_u_median": 72841454371,
+            "insns_u_min": 70160518029,
+            "insns_u_max": 73771439969
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 302822902544,
-            "insns_u_min": 300750260619,
-            "insns_u_max": 304227898664
+            "insns_u_median": 301626635322,
+            "insns_u_min": 295532875653,
+            "insns_u_max": 310067468791
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 298859193799,
-            "insns_u_min": 297915150105,
-            "insns_u_max": 304678152000
+            "insns_u_median": 297679950986,
+            "insns_u_min": 296472953209,
+            "insns_u_max": 302064943286
           }
         },
         "emitted_source_sizes": {
@@ -1782,12 +1782,12 @@
             "gzip9_bytes": 2104
           },
           "swift_source": {
-            "raw_bytes": 170544,
-            "gzip9_bytes": 33996
+            "raw_bytes": 172368,
+            "gzip9_bytes": 34277
           },
           "kotlin_source_total": {
-            "raw_bytes": 159819,
-            "gzip9_bytes": 33984
+            "raw_bytes": 159977,
+            "gzip9_bytes": 34024
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -1813,16 +1813,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 276968,
-            "text_bytes": 194871,
-            "gzip9_bytes": 127672
+            "text_bytes": 194907,
+            "gzip9_bytes": 127745
           },
           "kotlinc_jar": {
-            "raw_bytes": 177971,
-            "gzip9_bytes": 165782
+            "raw_bytes": 178132,
+            "gzip9_bytes": 165942
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 190640,
-            "gzip9_bytes": 86280
+            "raw_bytes": 190840,
+            "gzip9_bytes": 86374
           }
         }
       },
@@ -1833,242 +1833,242 @@
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1713,
-            "p95_us": 2154,
-            "min_us": 1346,
-            "iqr_us": 271
+            "median_us": 1593,
+            "p95_us": 2208,
+            "min_us": 1258,
+            "iqr_us": 474
           },
           "alien_direct_arm64_android_obj": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1595,
-            "p95_us": 1942,
-            "min_us": 1292,
-            "iqr_us": 136
+            "median_us": 1728,
+            "p95_us": 2219,
+            "min_us": 1250,
+            "iqr_us": 470
           },
           "alien_emit_c11": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 1213,
-            "p95_us": 1596,
-            "min_us": 1042,
-            "iqr_us": 196
+            "median_us": 1473,
+            "p95_us": 1796,
+            "min_us": 903,
+            "iqr_us": 416
           },
           "c11_clang_o0_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 66868,
-            "p95_us": 72043,
-            "min_us": 64597,
-            "iqr_us": 3839
+            "median_us": 63785,
+            "p95_us": 66103,
+            "min_us": 60945,
+            "iqr_us": 1771
           },
           "c11_clang_o2_app_link": {
             "runs": 11,
             "warmup": 2,
-            "median_us": 116041,
-            "p95_us": 128180,
-            "min_us": 110249,
-            "iqr_us": 10366
+            "median_us": 111512,
+            "p95_us": 116445,
+            "min_us": 110368,
+            "iqr_us": 1890
           },
           "c11_clang_o0_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 549223,
-            "p95_us": 580642,
-            "min_us": 540886,
-            "iqr_us": 17297
+            "median_us": 543055,
+            "p95_us": 556157,
+            "min_us": 538962,
+            "iqr_us": 1729
           },
           "c11_clang_o2_full": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 3076052,
-            "p95_us": 5895397,
-            "min_us": 3028043,
-            "iqr_us": 231643
+            "median_us": 2563518,
+            "p95_us": 2621282,
+            "min_us": 2544626,
+            "iqr_us": 30432
           },
           "alien_emit_swift": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 408864,
-            "p95_us": 2058204,
-            "min_us": 229025,
-            "iqr_us": 437818
+            "median_us": 209763,
+            "p95_us": 226379,
+            "min_us": 198331,
+            "iqr_us": 12307
           },
           "swiftc_onone": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 5797080,
-            "p95_us": 5985496,
-            "min_us": 5413462,
-            "iqr_us": 269141
+            "median_us": 5408581,
+            "p95_us": 5469962,
+            "min_us": 5298167,
+            "iqr_us": 111344
           },
           "swiftc_o": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 16238897,
-            "p95_us": 17726661,
-            "min_us": 15658988,
-            "iqr_us": 1354124
+            "median_us": 14730240,
+            "p95_us": 15085327,
+            "min_us": 14552809,
+            "iqr_us": 458173
           },
           "swiftc_osize": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 14100241,
-            "p95_us": 18644781,
-            "min_us": 13446565,
-            "iqr_us": 389865
+            "median_us": 13091542,
+            "p95_us": 13118219,
+            "min_us": 12943861,
+            "iqr_us": 149389
           },
           "alien_emit_kotlin": {
             "runs": 15,
             "warmup": 2,
-            "median_us": 297072,
-            "p95_us": 470033,
-            "min_us": 286189,
-            "iqr_us": 14819
+            "median_us": 289516,
+            "p95_us": 345919,
+            "min_us": 283949,
+            "iqr_us": 28072
           },
           "kotlinc": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 10441483,
-            "p95_us": 11756317,
-            "min_us": 10074668,
-            "iqr_us": 298854
+            "median_us": 10135570,
+            "p95_us": 10260024,
+            "min_us": 9749085,
+            "iqr_us": 184347
           },
           "d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1721274,
-            "p95_us": 1751440,
-            "min_us": 1639747,
-            "iqr_us": 52741
+            "median_us": 1655445,
+            "p95_us": 1731790,
+            "min_us": 1621701,
+            "iqr_us": 31530
           },
           "d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 1669097,
-            "p95_us": 2097056,
-            "min_us": 1616097,
-            "iqr_us": 19703
+            "median_us": 1641140,
+            "p95_us": 1675860,
+            "min_us": 1571201,
+            "iqr_us": 43636
           },
           "kotlinc_plus_d8_debug": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12158114,
-            "p95_us": 13444009,
-            "min_us": 11795942,
-            "iqr_us": 386745
+            "median_us": 11757271,
+            "p95_us": 11915469,
+            "min_us": 11400062,
+            "iqr_us": 233630
           },
           "kotlinc_plus_d8_release": {
             "runs": 5,
             "warmup": 1,
-            "median_us": 12385632,
-            "p95_us": 13419432,
-            "min_us": 11757486,
-            "iqr_us": 457157
+            "median_us": 11706771,
+            "p95_us": 11867982,
+            "min_us": 11424945,
+            "iqr_us": 194801
           }
         },
         "compile_perf_instructions_u": {
           "alien_direct_arm64_ios_obj": {
             "runs": 5,
-            "insns_u_median": 2075934,
-            "insns_u_min": 2075339,
-            "insns_u_max": 2081603
+            "insns_u_median": 2067712,
+            "insns_u_min": 2065175,
+            "insns_u_max": 2073375
           },
           "alien_direct_arm64_android_obj": {
             "runs": 5,
-            "insns_u_median": 2195120,
-            "insns_u_min": 2194331,
-            "insns_u_max": 2200233
+            "insns_u_median": 2175189,
+            "insns_u_min": 2170417,
+            "insns_u_max": 2178884
           },
           "alien_emit_c11": {
             "runs": 5,
-            "insns_u_median": 1312184,
-            "insns_u_min": 1312018,
-            "insns_u_max": 1312330
+            "insns_u_median": 1298131,
+            "insns_u_min": 1298032,
+            "insns_u_max": 1298550
           },
           "c11_clang_o0_app_link": {
             "runs": 5,
-            "insns_u_median": 181581719,
-            "insns_u_min": 181575060,
-            "insns_u_max": 181593979
+            "insns_u_median": 181600339,
+            "insns_u_min": 181585793,
+            "insns_u_max": 181611602
           },
           "c11_clang_o2_app_link": {
             "runs": 5,
-            "insns_u_median": 392220571,
-            "insns_u_min": 392171233,
-            "insns_u_max": 392298175
+            "insns_u_median": 392318713,
+            "insns_u_min": 392283911,
+            "insns_u_max": 392356872
           },
           "c11_clang_o0_full": {
             "runs": 3,
-            "insns_u_median": 2106434849,
-            "insns_u_min": 2106425553,
-            "insns_u_max": 2106486020
+            "insns_u_median": 2106230599,
+            "insns_u_min": 2106132459,
+            "insns_u_max": 2106233198
           },
           "c11_clang_o2_full": {
             "runs": 3,
-            "insns_u_median": 10621119092,
-            "insns_u_min": 10620433497,
-            "insns_u_max": 10621379002
+            "insns_u_median": 10621533166,
+            "insns_u_min": 10621189070,
+            "insns_u_max": 10621641653
           },
           "alien_emit_swift": {
             "runs": 5,
-            "insns_u_median": 907732602,
-            "insns_u_min": 907691743,
-            "insns_u_max": 907802773
+            "insns_u_median": 907733394,
+            "insns_u_min": 907700580,
+            "insns_u_max": 907775604
           },
           "swiftc_onone": {
             "runs": 3,
-            "insns_u_median": 30526296975,
-            "insns_u_min": 30508066188,
-            "insns_u_max": 30541937924
+            "insns_u_median": 30582269090,
+            "insns_u_min": 30530856908,
+            "insns_u_max": 30616698890
           },
           "swiftc_o": {
             "runs": 3,
-            "insns_u_median": 79708246350,
-            "insns_u_min": 79559217499,
-            "insns_u_max": 79806657583
+            "insns_u_median": 79593706630,
+            "insns_u_min": 79384001537,
+            "insns_u_max": 79642103622
           },
           "swiftc_osize": {
             "runs": 3,
-            "insns_u_median": 68092258303,
-            "insns_u_min": 68001356386,
-            "insns_u_max": 68255026670
+            "insns_u_median": 68209797181,
+            "insns_u_min": 68115730486,
+            "insns_u_max": 68238500051
           },
           "alien_emit_kotlin": {
             "runs": 5,
-            "insns_u_median": 910746113,
-            "insns_u_min": 910659009,
-            "insns_u_max": 910825180
+            "insns_u_median": 910754216,
+            "insns_u_min": 910681112,
+            "insns_u_max": 910807679
           },
           "kotlinc": {
             "runs": 3,
-            "insns_u_median": 228043814345,
-            "insns_u_min": 226703184231,
-            "insns_u_max": 230934787563
+            "insns_u_median": 232416232556,
+            "insns_u_min": 231372525087,
+            "insns_u_max": 241940795435
           },
           "d8_debug": {
             "runs": 3,
-            "insns_u_median": 75428171097,
-            "insns_u_min": 71852983907,
-            "insns_u_max": 78930757398
+            "insns_u_median": 76941351922,
+            "insns_u_min": 76310128465,
+            "insns_u_max": 77407099806
           },
           "d8_release": {
             "runs": 3,
-            "insns_u_median": 76773242784,
-            "insns_u_min": 74053179836,
-            "insns_u_max": 79594361831
+            "insns_u_median": 69946240352,
+            "insns_u_min": 69683543470,
+            "insns_u_max": 74387125423
           },
           "kotlinc_plus_d8_debug": {
             "runs": 3,
-            "insns_u_median": 306362958660,
-            "insns_u_min": 298556168138,
-            "insns_u_max": 306974571743
+            "insns_u_median": 309357584478,
+            "insns_u_min": 308779624893,
+            "insns_u_max": 318250923900
           },
           "kotlinc_plus_d8_release": {
             "runs": 3,
-            "insns_u_median": 303476427015,
-            "insns_u_min": 302096994181,
-            "insns_u_max": 310529149394
+            "insns_u_median": 305759650510,
+            "insns_u_min": 302362472908,
+            "insns_u_max": 311624338905
           }
         },
         "emitted_source_sizes": {
@@ -2077,12 +2077,12 @@
             "gzip9_bytes": 2460
           },
           "swift_source": {
-            "raw_bytes": 172845,
-            "gzip9_bytes": 34178
+            "raw_bytes": 174667,
+            "gzip9_bytes": 34459
           },
           "kotlin_source_total": {
-            "raw_bytes": 161984,
-            "gzip9_bytes": 34140
+            "raw_bytes": 162138,
+            "gzip9_bytes": 34180
           }
         },
         "stripped_release_sizes_no_demo_assets": {
@@ -2108,16 +2108,16 @@
           },
           "swiftc_osize_stripped": {
             "raw_bytes": 281520,
-            "text_bytes": 197066,
-            "gzip9_bytes": 128644
+            "text_bytes": 197102,
+            "gzip9_bytes": 128694
           },
           "kotlinc_jar": {
-            "raw_bytes": 177792,
-            "gzip9_bytes": 165911
+            "raw_bytes": 177946,
+            "gzip9_bytes": 166064
           },
           "d8_release_classes_dex": {
-            "raw_bytes": 190724,
-            "gzip9_bytes": 86226
+            "raw_bytes": 190924,
+            "gzip9_bytes": 86309
           }
         }
       }
@@ -2130,35 +2130,35 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 40406935,
-          "p95_us": 41088142,
-          "min_us": 32035652,
-          "iqr_us": 8514249
+          "median_us": 30183210,
+          "p95_us": 31530261,
+          "min_us": 29724032,
+          "iqr_us": 970978
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 854555974068,
-          "insns_u_min": 837429845383,
-          "insns_u_max": 864953577517
+          "insns_u_median": 792809211991,
+          "insns_u_min": 773227440951,
+          "insns_u_max": 805030357086
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 57903714,
-          "p95_us": 61147022,
-          "min_us": 54143961,
-          "iqr_us": 5151813
+          "median_us": 57086056,
+          "p95_us": 62744496,
+          "min_us": 54127935,
+          "iqr_us": 3222109
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 2129330001665,
-          "insns_u_min": 2096847653220,
-          "insns_u_max": 2145531564094
+          "insns_u_median": 2024741205843,
+          "insns_u_min": 1978426983248,
+          "insns_u_max": 2076068825104
         },
         "release_sizes_no_demo_assets": {
-          "apk_bytes": 837835,
-          "classes_dex_bytes": 1378404,
-          "classes_dex_gzip9_bytes": 669214
+          "apk_bytes": 805067,
+          "classes_dex_bytes": 1325632,
+          "classes_dex_gzip9_bytes": 642587
         }
       },
       {
@@ -2168,30 +2168,30 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 18219379,
-          "p95_us": 20297652,
-          "min_us": 17059503,
-          "iqr_us": 368955
+          "median_us": 16958024,
+          "p95_us": 18979110,
+          "min_us": 16636586,
+          "iqr_us": 500203
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 412600522014,
-          "insns_u_min": 410264848825,
-          "insns_u_max": 417667540159
+          "insns_u_median": 410828850006,
+          "insns_u_min": 405053200195,
+          "insns_u_max": 415104719252
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 42023741,
-          "p95_us": 42657985,
-          "min_us": 41345830,
-          "iqr_us": 561440
+          "median_us": 40089585,
+          "p95_us": 40821020,
+          "min_us": 39739598,
+          "iqr_us": 884722
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 1452939183578,
-          "insns_u_min": 1435872925441,
-          "insns_u_max": 1517925750978
+          "insns_u_median": 1496440223377,
+          "insns_u_min": 1430638057496,
+          "insns_u_max": 1505490585724
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 772303,
@@ -2206,35 +2206,35 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 36337554,
-          "p95_us": 38228724,
-          "min_us": 35561485,
-          "iqr_us": 494026
+          "median_us": 32859558,
+          "p95_us": 33553220,
+          "min_us": 32579059,
+          "iqr_us": 287479
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 1145693582320,
-          "insns_u_min": 1132673579129,
-          "insns_u_max": 1169051877673
+          "insns_u_median": 1138722905848,
+          "insns_u_min": 1129264332102,
+          "insns_u_max": 1151361433653
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 65901196,
-          "p95_us": 67397626,
-          "min_us": 63997184,
-          "iqr_us": 701949
+          "median_us": 67485340,
+          "p95_us": 74468367,
+          "min_us": 63097444,
+          "iqr_us": 4408997
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 2853670820644,
-          "insns_u_min": 2833125837609,
-          "insns_u_max": 2933131074813
+          "insns_u_median": 2799089269489,
+          "insns_u_min": 2789484731332,
+          "insns_u_max": 2834932908461
         },
         "release_sizes_no_demo_assets": {
-          "apk_bytes": 1267891,
-          "classes_dex_bytes": 2146108,
-          "classes_dex_gzip9_bytes": 1045772
+          "apk_bytes": 1248127,
+          "classes_dex_bytes": 2118416,
+          "classes_dex_gzip9_bytes": 1030836
         }
       },
       {
@@ -2244,30 +2244,30 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 22541885,
-          "p95_us": 29283505,
-          "min_us": 20479777,
-          "iqr_us": 1040707
+          "median_us": 18231394,
+          "p95_us": 18540801,
+          "min_us": 18126249,
+          "iqr_us": 208016
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 450709267855,
-          "insns_u_min": 448091378211,
-          "insns_u_max": 460188566295
+          "insns_u_median": 458105408444,
+          "insns_u_min": 451551205570,
+          "insns_u_max": 461030877419
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 44019877,
-          "p95_us": 45769202,
-          "min_us": 43956362,
-          "iqr_us": 181737
+          "median_us": 42387255,
+          "p95_us": 45176593,
+          "min_us": 41786737,
+          "iqr_us": 1349721
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 1544680937365,
-          "insns_u_min": 1524117700093,
-          "insns_u_max": 1554459966001
+          "insns_u_median": 1579647751861,
+          "insns_u_min": 1511110745584,
+          "insns_u_max": 1600262278245
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 805059,
