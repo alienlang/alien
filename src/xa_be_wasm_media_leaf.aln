@@ -2822,10 +2822,12 @@
 ;;; 6. Fast export-c wrappers (zero-frame, inline scalar marshaling, leaf bypass)
 ;;; ============================================================================
 
-;; True when module needs the cached linear-memory page count global `$g_pages` (host imports, or non-MCU `-O2` lib/exports).
+;; True when module needs the cached linear-memory page count global `$g_pages` (host imports, or `-O2` lib/exports unless fixed 1-page MCU).
 (def xa-be-wasm-has-pages-p (mc)
   (or (xa-be-wasm-has-imp-p mc)
-      (and (xa-be-wasm-o mc "o2") (not (get mc "mcu-nogc")) (or (get mc "lib-p") (get mc "has-exps")))))
+      (and (xa-be-wasm-o mc "o2")
+           (not (and (get mc "mcu-nogc") (equal (xa-be-wasm-o mc "max-pages") 1)))
+           (or (get mc "lib-p") (get mc "has-exps")))))
 
 ;; True when instructions `i..n-1` of a block contain `l.alloca`, `l.fp.get`, or staging `S > 0` (forcing a shadow frame).
 (def- xa-be-wasm-ufnl-insts-bad-p (insts i n mc)
@@ -2904,7 +2906,7 @@
       (xa-be-wasm-exp-ffi-in-o2 (cdr (car ps)) ta mc (xa-obj-wasm-local-get li acc)))))
 
 ;; Inline `-O2` scalar FFI result unboxing for `void`/`bool`/`i64`/`int`/`i32`/`u32`/`c-ptr` (falls back on BigInt/err).
-(def- xa-be-wasm-exp-ffi-out-o2 (ret ta tb mc acc)
+(def xa-be-wasm-exp-ffi-out-o2 (ret ta tb mc acc)
   (let ((s (str ret)))
     (cond
       ((equal s "void") (xa-obj-wasm-drop acc))
