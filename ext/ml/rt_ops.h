@@ -8,7 +8,7 @@
 #endif
 
 #if defined(__AVX512F__)
-/* Accurate (< 1 ULP) AVX-512F expf for |x| <= 87.0f (caller guards larger/NaN lanes). */
+/* Fast (<= 3.01 ULP max error) AVX-512F expf for |x| <= 87.0f (caller guards larger/NaN lanes). */
 static inline __m512 rt_avx512_exp_ps(__m512 x) {
     const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
     const __m512 ln2_hi  = _mm512_set1_ps(0.693359375f);
