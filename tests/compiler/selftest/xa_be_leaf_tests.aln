@@ -924,6 +924,77 @@
       (list "w4e-rt-r5s-aliased-vec-mut-declines"
         (xa-be-leaf-rw-r5s (xa-be-leaf-rw-of-fn-ex (xa-be-leaf-st-fn p-vm "") '(("x" . "int")) "i64" (map)) "p") 'fail))))
 
+;; `-Os` R1c proven-fixnum comparison lowering regression fixtures (positive across i64/c-ptr/u64/int, all 5 ops,
+;; constant-on-left, nonzero const + negative pins including l.eq w 7 and non-pure-leaf FFI decline).
+(def xa-be-leaf-st-r1c-cases ()
+  (let* ((os-gt (cat "(air-module m (func my-gt ((p val)) -> (val)"
+                     " (attrs (effects read write alloc move hp trap div noreturn) opt-size loop-opt)"
+                     " (block entry ((p val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                     "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 orn_1))"
+                     " (block orn_1 () (= (mgk3 b1) (l.eq l_1 (i 6))) (br mgk3 body_0 ortr_4))"
+                     " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                     " (block body_0 () (= (v6 val) (h.const (i 0)) (facts fix))"
+                     "  (= (l_4 val) (call.rt (sym rt_b_gt) p v6)) (= (l_5 i64) (l.val.bits l_4))"
+                     "  (= (v8 val) (h.const (i 1)) (facts fix)) (= (v9 val) (h.const (i 0)) (facts fix))"
+                     "  (= (c7 b1) (l.ne l_5 (i 7))) (= (ic_s_0 val) (l.select c7 v8 v9) (facts fix)) (ret ic_s_0))))"))
+         (os-lt2 (cat "(air-module m (func my-lt ((p val) (q val)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap div noreturn) opt-size loop-opt)"
+                      " (block entry ((p val) (q val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                      "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 ortr_4))"
+                      " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                      " (block body_0 () (= (l_4 val) (call.rt (sym rt_b_lt) p q)) (= (l_5 i64) (l.val.bits l_4))"
+                      "  (= (v8 val) (h.const (i 1)) (facts fix)) (= (v9 val) (h.const (i 0)) (facts fix))"
+                      "  (= (c7 b1) (l.ne l_5 (i 7))) (= (ic_s_0 val) (l.select c7 v8 v9) (facts fix)) (ret ic_s_0))))"))
+         (neg-eq7 (cat "(air-module m (func bad0 ((p val) (q val)) -> (val)"
+                       " (attrs (effects read write alloc move hp trap div noreturn) opt-size loop-opt)"
+                       " (block entry ((p val) (q val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                       "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 ortr_4))"
+                       " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                       " (block body_0 () (= (l_4 val) (call.rt (sym rt_b_lt) p q)) (= (l_5 i64) (l.val.bits l_4))"
+                       "  (= (v8 val) (h.const (i 1)) (facts fix)) (= (v9 val) (h.const (i 0)) (facts fix))"
+                       "  (= (c7 b1) (l.eq l_5 (i 7))) (= (ic_s_0 val) (l.select c7 v8 v9) (facts fix)) (ret ic_s_0))))"))
+         (neg-multi (cat "(air-module m (func bad1 ((p val)) -> (val)"
+                         " (attrs (effects read write alloc move hp trap div noreturn) opt-size)"
+                         " (block entry ((p val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                         "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 ortr_4))"
+                         " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                         " (block body_0 () (= (v6 val) (h.const (i 0))) (= (l_4 val) (call.rt (sym rt_b_gt) p v6))"
+                         "  (= (l_5 i64) (l.val.bits l_4)) (= (c7 b1) (l.ne l_5 (i 7))) (ret l_4))))"))
+         (neg-imm5 (cat "(air-module m (func bad2 ((p val)) -> (val)"
+                        " (attrs (effects read write alloc move hp trap div noreturn) opt-size)"
+                        " (block entry ((p val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                        "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 ortr_4))"
+                        " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                        " (block body_0 () (= (v6 val) (h.const (i 0))) (= (l_4 val) (call.rt (sym rt_b_gt) p v6))"
+                        "  (= (l_5 i64) (l.val.bits l_4)) (= (v8 val) (h.const (i 1))) (= (v9 val) (h.const (i 0)))"
+                        "  (= (c7 b1) (l.ne l_5 (i 5))) (= (ic_s_0 val) (l.select c7 v8 v9)) (ret ic_s_0))))"))
+         (neg-nonfx (cat "(air-module m (data bg1 bigint 9223372036854775807)"
+                         " (func bad3 ((p val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) opt-size)"
+                         " (block entry ((p val)) (= (l_0 i64) (l.val.bits p)) (= (l_1 i64) (l.and l_0 (i 7)))"
+                         "  (= (mgk1 b1) (l.eq l_1 (i 0))) (br mgk1 body_0 ortr_4))"
+                         " (block ortr_4 () (attrs cold) (trap (sym type)))"
+                         " (block body_0 () (= (v6 val) (h.const (data bg1))) (= (l_4 val) (call.rt (sym rt_b_gt) p v6))"
+                         "  (= (l_5 i64) (l.val.bits l_4)) (= (v8 val) (h.const (i 1))) (= (v9 val) (h.const (i 0)))"
+                         "  (= (c7 b1) (l.ne l_5 (i 7))) (= (ic_s_0 val) (l.select c7 v8 v9)) (ret ic_s_0))))"))
+         (u-i64 (xa-be-leaf-st-unify os-gt '(("p" . "i64")) "i64"))
+         (u-cptr (xa-be-leaf-st-unify os-gt '(("p" . "c-ptr")) "i64"))
+         (u-u64 (xa-be-leaf-st-unify os-gt '(("p" . "u64")) "i64"))
+         (u-int (xa-be-leaf-st-unify os-gt '(("p" . "int")) "int"))
+         (u-lt2 (xa-be-leaf-st-unify os-lt2 '(("p" . "i64") ("q" . "i64")) "i64"))
+         (r-nfx0 (xa-be-leaf-rw-r1 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn neg-nonfx "") '(("p" . "i64")) "i64") "entry"))
+         (r-nfx (if (eq r-nfx0 'fail) 'fail (xa-be-leaf-rw-r1c (xa-be-leaf-rw-dirty r-nfx0)))))
+    (list
+      (list "r1c-os-gt-i64-unifies" (pairp u-i64) t)
+      (list "r1c-os-gt-cptr-unifies" (pairp u-cptr) t)
+      (list "r1c-os-gt-u64-unifies" (pairp u-u64) t)
+      (list "r1c-os-gt-int-unifies" (pairp u-int) t)
+      (list "r1c-os-lt-2arg-unifies" (pairp u-lt2) t)
+      (list "r1c-neg-eq7-declines" (xa-be-leaf-st-unify neg-eq7 '(("p" . "i64") ("q" . "i64")) "i64") nil)
+      (list "r1c-neg-multi-use-call-declines" (xa-be-leaf-st-unify neg-multi '(("p" . "i64")) "i64") nil)
+      (list "r1c-neg-wrong-imm5-declines" (xa-be-leaf-st-unify neg-imm5 '(("p" . "i64")) "i64") nil)
+      (list "r1c-neg-non-fixnum-bigint-declines" (xa-be-leaf-st-unify neg-nonfx '(("p" . "i64")) "i64") nil)
+      (list "r1c-neg-non-fixnum-bigint-r1c-fails" (eq r-nfx 'fail) t))))
+
 ;; Round-2 rewrite / replay / admission cases.
 (def xa-be-leaf-st-r2-rw-cases ()
   (let ((p4 (xa-be-leaf-st-unify (xa-be-leaf-st-p4-src) '(("p" . "c-ptr") ("o" . "i32")) "int"))
@@ -942,7 +1013,7 @@
         (xa-append-fast (xa-be-leaf-st-r8-cases)
           (xa-append-fast (xa-be-leaf-st-size-cases)
             (xa-append-fast (xa-be-leaf-st-scale-cases)
-              (xa-append-fast (xa-be-leaf-st-r735-cases) (xa-be-leaf-st-w4e-rt-cases)))))))))
+              (xa-append-fast (xa-be-leaf-st-r735-cases) (xa-append-fast (xa-be-leaf-st-w4e-rt-cases) (xa-be-leaf-st-r1c-cases))))))))))
 
 ;; All Part A and Part B self-tests: "OK <n>" or raises.
 (def xa-be-leaf-selftest-all ()

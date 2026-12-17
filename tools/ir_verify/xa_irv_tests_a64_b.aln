@@ -2416,7 +2416,7 @@
 ;; Build a 2-fn `-v2` MV-receive negative dump (`mode`: `'heap-csp`, `'heap-gc`, `'low-cnt-gc`, or `'nil-ubfm-csp`).
 (def- xav-a64-csp-mv-r2-dump ((fname str) (mode sym)) -> list
   (let* ((cnm (cat fname "_cal"))
-         (mvc (if (eq mode 'low-cnt-gc) 1 2))
+         (mvc (if (or (eq mode 'low-cnt-gc) (eq mode 'nil-ubfm-csp)) 1 2))
          (cins (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
                  '(movz 16 1 0) '(stp-off 19 16 29 -2) '(movz 0 0 0) '(movz 1 0 0)
                  (list 'movz 16 mvc 0) '(str-x 16 28 216) '(ldr-x 16 29 0) '(str-x 16 28 224)
@@ -2955,7 +2955,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-h5-sh-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2966,7 +2966,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-h5-sh-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
