@@ -2212,9 +2212,15 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     ht_dense_invalidate(st);
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)n_in);
-    if (cg_alias) rt_plan_cg_destroy(st, pl);
+    if (cg_alias && !rt_plan_cg_destroy(st, pl)) {
+        *rc_out = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join before aliased plan teardown failed");
+        return 1;
+    }
     bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
-    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured) rt_plan_cg_destroy(st, pl);
+    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured && !rt_plan_cg_destroy(st, pl)) {
+        *rc_out = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join before dirty ZERO_ONCE reset failed");
+        return 1;
+    }
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                    st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)n_in);
@@ -6106,6 +6112,254 @@ static void st_cuda_ctx_lifecycle(void *drv, StCtxSetFn ctx_set, StCtxGetFn ctx_
     ctx_set(NULL);
 }
 
+static CUresult (*g_st_wu_orig_launch)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                       unsigned int, unsigned int, unsigned int,
+                                       unsigned int, CUstream, void **, void **) = NULL;
+static CUresult (*g_st_wu_orig_sync)(CUstream) = NULL;
+static RtState *g_st_wu_rt = NULL;
+static RtCompiledPlan *g_st_wu_pl = NULL;
+static int g_st_wu_syncs_before_eager = 0;
+static int g_st_wu_active_at_sync = -1;
+static int g_st_wu_active_at_eager = -1;
+static bool g_st_wu_failed = false;
+static bool g_st_wu_eager_launched = false;
+static bool g_st_wu_fail_drain_sync = false;
+
+static CUresult st_wu_hook_launch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                  unsigned int bx, unsigned int by, unsigned int bz,
+                                  unsigned int smem, CUstream s, void **params, void **extra) {
+    if (!g_st_wu_failed && g_st_wu_rt && g_st_wu_rt->plan_warmup_dry &&
+        g_st_wu_pl && g_st_wu_pl->n_ops >= 2 &&
+        g_st_wu_pl->ops[1].dscratch && g_st_wu_pl->ops[1].dscratch->ptr != 0) {
+        g_st_wu_failed = true;
+        return (CUresult)999;
+    }
+    if (g_st_wu_failed) {
+        if (!g_st_wu_eager_launched && g_st_wu_rt) g_st_wu_active_at_eager = g_st_wu_rt->active_handles;
+        g_st_wu_eager_launched = true;
+    }
+    return g_st_wu_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, params, extra);
+}
+
+static CUresult st_wu_hook_sync(CUstream s) {
+    if (g_st_wu_failed && !g_st_wu_eager_launched) {
+        if (g_st_wu_syncs_before_eager == 0 && g_st_wu_rt) g_st_wu_active_at_sync = g_st_wu_rt->active_handles;
+        g_st_wu_syncs_before_eager++;
+        if (g_st_wu_fail_drain_sync) return (CUresult)999;
+    }
+    return g_st_wu_orig_sync(s);
+}
+
+static bool st_wu_fail_dist_sync(RtState *st, bool wait_all, bool sync_all,
+                                 char *errcode, char *errbuf, size_t errsz) {
+    (void)st; (void)wait_all; (void)sync_all; (void)errcode; (void)errbuf; (void)errsz;
+    return !g_st_wu_failed;
+}
+
+static CUresult (*g_st_mod_orig_load)(CUmodule *, const void *, unsigned int, CUjit_option *, void **) = NULL;
+static int g_st_mod_load_calls = 0;
+
+static CUresult st_hook_mod_load(CUmodule *m, const void *img, unsigned int nopt,
+                                 CUjit_option *opts, void **vals) {
+    g_st_mod_load_calls++;
+    return g_st_mod_orig_load(m, img, nopt, opts, vals);
+}
+
+static CUresult (*g_st_memset_orig)(CUdeviceptr, unsigned char, size_t, CUstream) = NULL;
+static bool g_st_memset_fail = false;
+
+static CUresult st_hook_memset(CUdeviceptr dst, unsigned char v, size_t n, CUstream s) {
+    if (g_st_memset_fail) return (CUresult)999;
+    return g_st_memset_orig(dst, v, n, s);
+}
+
+static CUresult (*g_st_psn_orig_ev_sync)(CUevent) = NULL;
+static CUresult (*g_st_psn_orig_alloc)(CUdeviceptr *, size_t) = NULL;
+static CUresult (*g_st_psn_orig_memset)(CUdeviceptr, unsigned char, size_t, CUstream) = NULL;
+static CUresult (*g_st_psn_orig_memset32)(CUdeviceptr, unsigned int, size_t, CUstream) = NULL;
+static CUresult (*g_st_psn_orig_launch)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                        unsigned int, unsigned int, unsigned int,
+                                        unsigned int, CUstream, void **, void **) = NULL;
+static bool g_st_psn_armed = false;
+static int g_st_psn_drv_calls = 0;
+
+static CUresult st_psn_hook_ev_sync(CUevent ev) {
+    (void)ev;
+    g_st_psn_armed = true;
+    return (CUresult)999;
+}
+
+static CUresult st_psn_hook_alloc(CUdeviceptr *p, size_t n) {
+    if (g_st_psn_armed) g_st_psn_drv_calls++;
+    return g_st_psn_orig_alloc(p, n);
+}
+
+static CUresult st_psn_hook_memset(CUdeviceptr dst, unsigned char v, size_t n, CUstream s) {
+    if (g_st_psn_armed) g_st_psn_drv_calls++;
+    return g_st_psn_orig_memset(dst, v, n, s);
+}
+
+static CUresult st_psn_hook_memset32(CUdeviceptr dst, unsigned int v, size_t n, CUstream s) {
+    if (g_st_psn_armed) g_st_psn_drv_calls++;
+    return g_st_psn_orig_memset32(dst, v, n, s);
+}
+
+static CUresult st_psn_hook_launch(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                   unsigned int bx, unsigned int by, unsigned int bz,
+                                   unsigned int smem, CUstream s, void **params, void **extra) {
+    if (g_st_psn_armed) g_st_psn_drv_calls++;
+    return g_st_psn_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, params, extra);
+}
+
+static CUevent st_psn_arm_plan_join_fail(RtState *rt, RtCompiledPlan *pl) {
+    CUevent ev = NULL;
+    if (ffi_bind_cuda(rt) == RT_FFI_OK) {
+        if (rt->cu.cuEventCreate) (void)rt->cu.cuEventCreate(&ev, 0u);
+        ffi_unbind_cuda(rt);
+    }
+    pl->cg_async_pending = true;
+    pl->cg_async_stream = rt->cu.stream;
+    pl->cg_async_ev = ev;
+    pl->cg_async_ev_recorded = true;
+    pl->cg_async_epoch = 1u;
+    g_st_psn_orig_ev_sync = rt->cu.cuEventSynchronize;
+    g_st_psn_orig_alloc = rt->cu.cuMemAlloc_v2;
+    g_st_psn_orig_memset = rt->cu.cuMemsetD8Async;
+    g_st_psn_orig_memset32 = rt->cu.cuMemsetD32Async;
+    g_st_psn_orig_launch = rt->cu.cuLaunchKernel;
+    g_st_psn_armed = false;
+    g_st_psn_drv_calls = 0;
+    rt->cu.cuEventSynchronize = st_psn_hook_ev_sync;
+    rt->cu.cuMemAlloc_v2 = st_psn_hook_alloc;
+    rt->cu.cuMemsetD8Async = st_psn_hook_memset;
+    rt->cu.cuMemsetD32Async = st_psn_hook_memset32;
+    rt->cu.cuLaunchKernel = st_psn_hook_launch;
+    return ev;
+}
+
+static void st_psn_disarm(RtState *rt, CUevent ev) {
+    rt->cu.cuEventSynchronize = g_st_psn_orig_ev_sync;
+    rt->cu.cuMemAlloc_v2 = g_st_psn_orig_alloc;
+    rt->cu.cuMemsetD8Async = g_st_psn_orig_memset;
+    rt->cu.cuMemsetD32Async = g_st_psn_orig_memset32;
+    rt->cu.cuLaunchKernel = g_st_psn_orig_launch;
+    if (ev && rt->cu.cuEventDestroy_v2 && ffi_bind_cuda(rt) == RT_FFI_OK) {
+        (void)rt->cu.cuEventDestroy_v2(ev);
+        ffi_unbind_cuda(rt);
+    }
+}
+
+#define ST_Q_MAX 256
+static CUresult (*g_st_q_orig_alloc)(CUdeviceptr *, size_t) = NULL;
+static CUresult (*g_st_q_orig_free)(CUdeviceptr) = NULL;
+static CUresult (*g_st_q_orig_ginst)(CUgraphExec *, CUgraph, unsigned long long) = NULL;
+static CUresult (*g_st_q_orig_gexec_free)(CUgraphExec) = NULL;
+static CUdeviceptr g_st_q_dev[ST_Q_MAX];
+static int g_st_q_dev_n = 0;
+static CUgraphExec g_st_q_exec[ST_Q_MAX];
+static int g_st_q_exec_n = 0;
+static bool g_st_q_overflow = false;
+
+static CUresult st_q_hook_alloc(CUdeviceptr *p, size_t n) {
+    CUresult r = g_st_q_orig_alloc(p, n);
+    if (r == CUDA_SUCCESS && p && *p != 0) {
+        if (g_st_q_dev_n < ST_Q_MAX) g_st_q_dev[g_st_q_dev_n++] = *p;
+        else g_st_q_overflow = true;
+    }
+    return r;
+}
+
+static CUresult st_q_hook_free(CUdeviceptr p) {
+    if (p != 0) {
+        for (int i = 0; i < g_st_q_dev_n; ++i) {
+            if (g_st_q_dev[i] == p) {
+                g_st_q_dev[i] = g_st_q_dev[--g_st_q_dev_n];
+                break;
+            }
+        }
+    }
+    return g_st_q_orig_free(p);
+}
+
+static CUresult st_q_hook_ginst(CUgraphExec *e, CUgraph g, unsigned long long flags) {
+    CUresult r = g_st_q_orig_ginst(e, g, flags);
+    if (r == CUDA_SUCCESS && e && *e != NULL) {
+        if (g_st_q_exec_n < ST_Q_MAX) g_st_q_exec[g_st_q_exec_n++] = *e;
+        else g_st_q_overflow = true;
+    }
+    return r;
+}
+
+static CUresult st_q_hook_gexec_free(CUgraphExec e) {
+    if (e != NULL) {
+        for (int i = 0; i < g_st_q_exec_n; ++i) {
+            if (g_st_q_exec[i] == e) {
+                g_st_q_exec[i] = g_st_q_exec[--g_st_q_exec_n];
+                break;
+            }
+        }
+    }
+    return g_st_q_orig_gexec_free(e);
+}
+
+static void st_psn_track_install(RtFfiState *st) {
+    g_st_q_dev_n = 0;
+    g_st_q_exec_n = 0;
+    g_st_q_overflow = false;
+    ffi_lock();
+    RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+    if (rt) {
+        g_st_q_orig_alloc = rt->cu.cuMemAlloc_v2;
+        g_st_q_orig_free = rt->cu.cuMemFree_v2;
+        g_st_q_orig_ginst = rt->cu.cuGraphInstantiateWithFlags;
+        g_st_q_orig_gexec_free = rt->cu.cuGraphExecDestroy;
+        if (g_st_q_orig_alloc) rt->cu.cuMemAlloc_v2 = st_q_hook_alloc;
+        if (g_st_q_orig_free) rt->cu.cuMemFree_v2 = st_q_hook_free;
+        if (g_st_q_orig_ginst) rt->cu.cuGraphInstantiateWithFlags = st_q_hook_ginst;
+        if (g_st_q_orig_gexec_free) rt->cu.cuGraphExecDestroy = st_q_hook_gexec_free;
+    }
+    ffi_unlock();
+}
+
+/* Verifies that a destroyed poisoned session quarantined its mock device allocations/graph execs
+ * without freeing them, then reclaims those mock-owned allocations through the driver library so
+ * both LeakSanitizer and Valgrind report zero leaks. */
+static void st_psn_track_reclaim(void *drv, bool expect_exec, const char *label) {
+    st_check(!g_st_q_overflow && g_st_q_dev_n > 0 && (!expect_exec || g_st_q_exec_n > 0), label);
+    if (drv) {
+        CUresult (*retain_fn)(CUcontext *, CUdevice) = NULL;
+        CUresult (*release_fn)(CUdevice) = NULL;
+        CUresult (*set_ctx)(CUcontext) = NULL;
+        CUresult (*mem_free)(CUdeviceptr) = NULL;
+        CUresult (*gexec_free)(CUgraphExec) = NULL;
+        void *sym = NULL;
+        sym = dlsym(drv, "cuDevicePrimaryCtxRetain");
+        if (sym) memcpy(&retain_fn, &sym, sizeof(retain_fn));
+        sym = dlsym(drv, "cuDevicePrimaryCtxRelease_v2");
+        if (!sym) sym = dlsym(drv, "cuDevicePrimaryCtxRelease");
+        if (sym) memcpy(&release_fn, &sym, sizeof(release_fn));
+        sym = dlsym(drv, "cuCtxSetCurrent");
+        if (sym) memcpy(&set_ctx, &sym, sizeof(set_ctx));
+        sym = dlsym(drv, "cuMemFree_v2");
+        if (sym) memcpy(&mem_free, &sym, sizeof(mem_free));
+        sym = dlsym(drv, "cuGraphExecDestroy");
+        if (sym) memcpy(&gexec_free, &sym, sizeof(gexec_free));
+        CUcontext ctx = NULL;
+        bool retained = retain_fn && release_fn && retain_fn(&ctx, 0) == CUDA_SUCCESS;
+        bool bound = retained && set_ctx && set_ctx(ctx) == CUDA_SUCCESS;
+        if (gexec_free) {
+            for (int i = 0; i < g_st_q_exec_n; ++i) (void)gexec_free(g_st_q_exec[i]);
+        }
+        if (bound && mem_free) {
+            for (int i = 0; i < g_st_q_dev_n; ++i) (void)mem_free(g_st_q_dev[i]);
+        }
+        if (bound) (void)set_ctx(NULL);
+        if (retained) (void)release_fn(0);
+    }
+    g_st_q_dev_n = 0;
+    g_st_q_exec_n = 0;
+}
+
 static void st_cuda_mock(void) {
     const char *lib = getenv("ALIEN_ML_CUDA_LIB");
     RtFfiState *st = alien_ml_ffi_create("cuda", 2);
@@ -6636,6 +6890,202 @@ static void st_cuda_mock(void) {
                 st_check(stress_ok && n_stress > 4000,
                          "W31C O(1) kernel dedup table full-fill, tombstone refill & cleanup passed");
             }
+            /* Failed PLAN_CREATE (ALLOC ZERO_ONCE output) must not mutate earlier KERNEL_LAUNCH SMEM attributes. */
+            static const char MOCK_SIDE_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry pcreate_side_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int kid_side = -1;
+            st_check(alien_ml_dlpack_load_ptx(st, "pcreate_side_k", 32, 1, 1, 0,
+                                              MOCK_SIDE_PTX, sizeof(MOCK_SIDE_PTX) - 1, &kid_side) == RT_FFI_OK &&
+                         kid_side > 0,
+                     "load PTX kernel for PLAN_CREATE side-effect guard");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;"
+                     "KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:p:0 smem=65536;ALLOC f32 4 ZERO_ONCE",
+                     kid_side);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "PLAN_CREATE rejects ALLOC ZERO_ONCE output after KERNEL_LAUNCH smem");
+            ffi_lock();
+            uint32_t side_cfg = (rt_st && kid_side > 0) ? rt_st->kernels[kid_side].configured_max_dyn_smem : 999u;
+            ffi_unlock();
+            st_check(side_cfg == 0u,
+                     "failed PLAN_CREATE leaves earlier kernel configured_max_dyn_smem untouched (0)");
+            /* Wire KERNEL_LOAD with bad dims or during CGRAPH_BEGIN must fail closed without unlinking blob
+             * or invoking cuModuleLoadDataEx mid-capture. */
+            static const char MOCK_CAP_PTX[] =
+                ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry cap_guard_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            uint64_t bid_cap = 0;
+            st_check(st_rpc(st, "V1 1 BLOB_ALLOC 512", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %" SCNu64 " %255s", &bid_cap, bpath) == 2,
+                     "BLOB_ALLOC for KERNEL_LOAD capture/dims guard");
+            {
+                FILE *bf = fopen(bpath, "wb");
+                st_check(bf != NULL && fwrite(MOCK_CAP_PTX, 1, sizeof(MOCK_CAP_PTX) - 1, bf) ==
+                                           sizeof(MOCK_CAP_PTX) - 1,
+                         "write PTX blob for KERNEL_LOAD capture/dims guard");
+                if (bf) fclose(bf);
+            }
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 0 1 1 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad bx=0 fails closed with ERR_INVALID_ARG without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 1 0 1 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad by=0 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 1 1 0 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad bz=0 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 4294967296 1 1 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad bx>u32 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 1 4294967296 1 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad by>u32 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 1 1 4294967296 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad bz>u32 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 32 1 1 -1 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad smem=-1 fails closed without unlinking blob");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 32 1 1 4294967296 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID_ARG") != NULL,
+                     "KERNEL_LOAD bad smem>u32 fails closed without unlinking blob");
+            {
+                char long_kn[129];
+                memset(long_kn, 'k', 128);
+                long_kn[128] = '\0';
+                snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx %s 32 1 1 0 0 %" PRIu64, long_kn, bid_cap);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_INVALID") != NULL,
+                         "KERNEL_LOAD 128-byte name returns ERR_INVALID without unlinking blob");
+            }
+            st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "OK ", 3) == 0,
+                     "CGRAPH_BEGIN before KERNEL_LOAD capture guard");
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 32 1 1 0 0 %" PRIu64, bid_cap);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_CAPTURE") != NULL,
+                     "KERNEL_LOAD ptx during CGRAPH_BEGIN returns ERR_CAPTURE without unlinking blob");
+            /* Wire C11 KERNEL_LOAD during capture must not trip the PTX-only ERR_CAPTURE guard. */
+            {
+                uint64_t bid_c11 = 0;
+                char c11path[256] = {0};
+                st_check(st_rpc(st, "V1 1 BLOB_ALLOC 64", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             sscanf(kresp, "OK %*s %" SCNu64 " %255s", &bid_c11, c11path) == 2,
+                         "BLOB_ALLOC for C11 capture non-regression check");
+                FILE *cf = fopen(c11path, "wb");
+                const char *bad_c11 = "#include <stdio.h>\n";
+                st_check(cf != NULL && fwrite(bad_c11, 1, strlen(bad_c11), cf) == strlen(bad_c11),
+                         "write C11 blob for capture non-regression check");
+                if (cf) fclose(cf);
+                st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "OK ", 3) == 0,
+                         "CGRAPH_BEGIN before wire C11 KERNEL_LOAD check");
+                snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD c11 c11_cap_k 32 1 1 0 0 %" PRIu64, bid_c11);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_COMPILE") != NULL &&
+                             strstr(kresp, "ERR_CAPTURE") == NULL,
+                         "wire KERNEL_LOAD c11 during CGRAPH_BEGIN is not rejected as ERR_CAPTURE");
+            }
+            snprintf(kcmd, sizeof(kcmd), "V1 1 KERNEL_LOAD ptx cap_guard_k 32 1 1 0 0 %" PRIu64, bid_cap);
+            int kid_cap_ok = -1;
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         sscanf(kresp, "OK %*s %d", &kid_cap_ok) == 1 && kid_cap_ok > 0,
+                     "same blob loads cleanly after capture abort (proves blob remained intact)");
+            /* Direct rt_kernel_load mid-capture guard: PTX returns ERR_CAPTURE with 0 module loads,
+             * C11 is not blocked by ERR_CAPTURE, and CGRAPH_END completes cleanly. */
+            {
+                st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "OK ", 3) == 0,
+                         "CGRAPH_BEGIN before direct rt_kernel_load capture guard");
+                int dkid_ptx = 0, dkid_c11 = 0, mod_calls = -1;
+                char dec1[64] = {0}, deb1[256] = {0}, dec2[64] = {0}, deb2[256] = {0};
+                ffi_lock();
+                if (rt_st && ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+                    g_st_mod_orig_load = rt_st->cu.cuModuleLoadDataEx;
+                    g_st_mod_load_calls = 0;
+                    rt_st->cu.cuModuleLoadDataEx = st_hook_mod_load;
+                    dkid_ptx = rt_kernel_load(rt_st, true, "cap_direct_ptx", 32, 1, 1, 0, 0, 0, NULL,
+                                              (const uint8_t *)MOCK_CAP_PTX, sizeof(MOCK_CAP_PTX) - 1,
+                                              dec1, deb1, sizeof(deb1));
+                    const char *bad_c11 = "#include <stdio.h>\n";
+                    dkid_c11 = rt_kernel_load(rt_st, false, "cap_direct_c11", 32, 1, 1, 0, 0, 0, NULL,
+                                              (const uint8_t *)bad_c11, strlen(bad_c11),
+                                              dec2, deb2, sizeof(deb2));
+                    mod_calls = g_st_mod_load_calls;
+                    rt_st->cu.cuModuleLoadDataEx = g_st_mod_orig_load;
+                    ffi_unbind_cuda(rt_st);
+                }
+                ffi_unlock();
+                st_check(dkid_ptx < 0 && strcmp(dec1, "ERR_CAPTURE") == 0 && mod_calls == 0,
+                         "direct rt_kernel_load PTX mid-capture returns ERR_CAPTURE with 0 cuModuleLoadDataEx calls");
+                st_check(dkid_c11 < 0 && strcmp(dec2, "ERR_COMPILE") == 0,
+                         "direct rt_kernel_load C11 mid-capture is not rejected as ERR_CAPTURE");
+                uint64_t cap_gid = 0;
+                st_check(st_rpc(st, "V1 1 CGRAPH_END", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             sscanf(kresp, "OK %*s %" SCNu64, &cap_gid) == 1 && cap_gid > 0,
+                         "CGRAPH_END succeeds cleanly after direct rt_kernel_load capture guard");
+                if (cap_gid > 0) {
+                    snprintf(kcmd, sizeof(kcmd), "V1 1 CGRAPH_FREE %" PRIu64, cap_gid);
+                    st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                                 strncmp(kresp, "OK ", 3) == 0,
+                             "CGRAPH_FREE after direct rt_kernel_load capture guard");
+                }
+            }
+            /* ALLOC zero-fill cuMemsetD8Async failure mid-capture must call rt_cgraph_mark_failed
+             * in both rt_plan_exec_alloc and exec_compute_op. */
+            {
+                st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "OK ", 3) == 0,
+                         "CGRAPH_BEGIN before ALLOC memset capture-failure guard");
+                bool plan_alloc_ok = true, plan_marked = false;
+                bool op_alloc_ok = true, op_marked = false;
+                uint64_t ah1 = 999, ah2 = 999;
+                ffi_lock();
+                if (rt_st && rt_st->cu.is_capturing && rt_st->cu.capturing_gid > 0 &&
+                    ffi_bind_cuda(rt_st) == RT_FFI_OK) {
+                    int gid = rt_st->cu.capturing_gid;
+                    g_st_memset_orig = rt_st->cu.cuMemsetD8Async;
+                    g_st_memset_fail = true;
+                    rt_st->cu.cuMemsetD8Async = st_hook_memset;
+                    RtPlanOp aop;
+                    memset(&aop, 0, sizeof(aop));
+                    aop.kind = POP_ALLOC;
+                    aop.dtype = DT_F32;
+                    aop.dims[0] = 16;
+                    aop.dims[1] = 0;
+                    char aec[64] = {0}, aeb[256] = {0};
+                    rt_st->cgraphs[gid].failed_capture = false;
+                    plan_alloc_ok = rt_plan_exec_alloc(rt_st, &aop, &ah1, aec, aeb, sizeof(aeb));
+                    plan_marked = rt_st->cgraphs[gid].failed_capture;
+                    rt_st->cgraphs[gid].failed_capture = false;
+                    char t0[] = "ALLOC", t1[] = "f32", t2[] = "16";
+                    char *atoks[3] = {t0, t1, t2};
+                    aec[0] = '\0'; aeb[0] = '\0';
+                    op_alloc_ok = exec_compute_op(rt_st, atoks, 3, false, NULL, 0, &ah2, aec, aeb, sizeof(aeb));
+                    op_marked = rt_st->cgraphs[gid].failed_capture;
+                    g_st_memset_fail = false;
+                    rt_st->cu.cuMemsetD8Async = g_st_memset_orig;
+                    ffi_unbind_cuda(rt_st);
+                }
+                ffi_unlock();
+                st_check(!plan_alloc_ok && ah1 == 0 && plan_marked,
+                         "rt_plan_exec_alloc marks active capture failed on cuMemsetD8Async error");
+                st_check(!op_alloc_ok && ah2 == 0 && op_marked,
+                         "exec_compute_op ALLOC marks active capture failed on cuMemsetD8Async error");
+                st_check(st_rpc(st, "V1 1 CGRAPH_END", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0,
+                         "CGRAPH_END fails closed after ALLOC memset marked capture failed");
+            }
         }
         /* Verify real PLAN_RUN + real DLPack plan_run_ptrs capture/free maintain live_plan_cgraph_count
          * without manually touching counters: pid already captured via PLAN_RUN (count==1), pid_dlp
@@ -6849,6 +7299,65 @@ static void st_cuda_mock(void) {
                          alien_ml_ffi_free(st, (uint64_t)cg_outs[0]) == RT_FFI_OK &&
                          alien_ml_ffi_free(st, hz_bad) == RT_FFI_OK,
                      "ZERO_ONCE Sol M1 free caller-capture handles");
+            /* 5) Mid-warmup kernel-launch failure on a plan with a pooled warm-up op + ALLOC ZERO_ONCE
+             * must drain the CUDA stream BEFORE freeing warm_reg_h and BEFORE the eager rerun launches. */
+            {
+                float wu_in[2049];
+                for (int wi = 0; wi < 2049; ++wi) wu_in[wi] = (float)(wi + 1);
+                uint64_t hwu = 0;
+                st_check(alien_ml_ffi_upload(st, RT_FFI_F32, wu_in, 2049, &hwu) == RT_FFI_OK && hwu > 0,
+                         "ZERO_ONCE warmup-drain upload 2049-float input");
+                uint64_t pid_wu = st_op(
+                    st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                        "EW_BINARY add p:0 p:0;ALLOC f32 2049 ZERO_ONCE;EW_BINARY add r:0 r:1");
+                st_check(pid_wu > 0, "ZERO_ONCE warmup-drain PLAN_CREATE_INLINE succeeds");
+                int wu_active_before = -1;
+                ffi_lock();
+                if (rt_st) {
+                    wu_active_before = rt_st->active_handles;
+                    g_st_wu_rt = rt_st;
+                    g_st_wu_pl = rt_plan_lookup(rt_st, (int)pid_wu);
+                    g_st_wu_orig_launch = rt_st->cu.cuLaunchKernel;
+                    g_st_wu_orig_sync = rt_st->cu.cuStreamSynchronize;
+                    rt_st->cu.cuLaunchKernel = st_wu_hook_launch;
+                    rt_st->cu.cuStreamSynchronize = st_wu_hook_sync;
+                    g_st_wu_syncs_before_eager = 0;
+                    g_st_wu_active_at_sync = -1;
+                    g_st_wu_active_at_eager = -1;
+                    g_st_wu_failed = false;
+                    g_st_wu_eager_launched = false;
+                    g_st_wu_fail_drain_sync = false;
+                }
+                ffi_unlock();
+                snprintf(rcmd, sizeof(rcmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_wu, hwu);
+                st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                         "ZERO_ONCE mid-warmup launch failure falls back to eager and succeeds");
+                uint64_t wu_hout = 0;
+                st_check(sscanf(rresp, "OK %*s %" PRIu64, &wu_hout) == 1 && wu_hout > 0,
+                         "ZERO_ONCE mid-warmup eager fallback parsed output handle");
+                ffi_lock();
+                RtCompiledPlan *pl_wu = rt_st ? rt_plan_lookup(rt_st, (int)pid_wu) : NULL;
+                bool wu_dirty = pl_wu && pl_wu->ops[1].dscratch && pl_wu->ops[1].dscratch->dirty &&
+                                rt_plan_has_dirty_zero_once(pl_wu);
+                if (rt_st) {
+                    rt_st->cu.cuLaunchKernel = g_st_wu_orig_launch;
+                    rt_st->cu.cuStreamSynchronize = g_st_wu_orig_sync;
+                }
+                ffi_unlock();
+                st_check(g_st_wu_failed && g_st_wu_eager_launched,
+                         "ZERO_ONCE mid-warmup launch failure triggered and ran eager fallback");
+                st_check(g_st_wu_syncs_before_eager >= 1,
+                         "ZERO_ONCE mid-warmup launch failure drains stream before freeing warm_reg_h and eager rerun");
+                st_check(wu_active_before >= 0 && g_st_wu_active_at_sync == wu_active_before + 2 &&
+                             g_st_wu_active_at_eager >= 0 && g_st_wu_active_at_sync > g_st_wu_active_at_eager,
+                         "ZERO_ONCE mid-warmup drain runs while warm_reg_h slots are still live (before free loop)");
+                st_check(wu_dirty, "ZERO_ONCE mid-warmup failure marks dscratch and O(1) dirty flag");
+                if (wu_hout > 0) st_check(alien_ml_ffi_free(st, wu_hout) == RT_FFI_OK, "ZERO_ONCE warmup-drain free output");
+                snprintf(rcmd, sizeof(rcmd), "V1 1 PLAN_FREE %" PRIu64, pid_wu);
+                st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                         "ZERO_ONCE warmup-drain PLAN_FREE succeeds");
+                st_check(alien_ml_ffi_free(st, hwu) == RT_FFI_OK, "ZERO_ONCE warmup-drain free input");
+            }
             unsetenv("ALIEN_ML_PLAN_CGRAPH");
             char zcmd[64];
             snprintf(zcmd, sizeof(zcmd), "V1 1 PLAN_FREE %" PRIu64, pid_zo);
@@ -6886,6 +7395,348 @@ static void st_cuda_mock(void) {
     free(src);
     st_cuda_ctx_lifecycle(drv, ctx_set, ctx_get, unbound);
     dlclose(drv);
+}
+
+/* Regression pins for poisoned-session teardown propagation (wire + FFI), recapture join failure,
+ * warm-up drain fault early exit, and explicit stream-drain poisoning. Each sub-test uses its own
+ * CUDA session because it intentionally poisons it. */
+static void st_cuda_mock_poison_and_guards(void) {
+    char cmd[512], resp[512];
+    uint64_t rlen = 0;
+    const char *lib = getenv("ALIEN_ML_CUDA_LIB");
+    void *drv = lib ? dlopen(lib, RTLD_NOW) : NULL;
+
+    /* 1) Wire dirty-ZERO_ONCE poisoned teardown must reply ERR_SESSION_POISONED with 0 driver calls. */
+    setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "poison dirty-ZO create");
+        if (st) {
+            st_psn_track_install(st);
+            float x4[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            uint64_t hx = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, x4, 4, &hx) == RT_FFI_OK && hx > 0, "poison dirty-ZO upload");
+            uint64_t pid = st_op(
+                st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0");
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hx);
+            uint64_t ho1 = 0;
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %" SCNu64, &ho1) == 1 && ho1 > 0,
+                     "poison dirty-ZO initial capture run");
+            CUevent ev = NULL;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            RtCompiledPlan *pl = rt ? rt_plan_lookup(rt, (int)pid) : NULL;
+            if (rt && pl) {
+                rt_plan_scratch_mark_dirty(pl);
+                ev = st_psn_arm_plan_join_fail(rt, pl);
+            }
+            ffi_unlock();
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_SESSION_POISONED") != NULL &&
+                         strstr(resp, "join before dirty ZERO_ONCE reset failed") != NULL,
+                     "wire dirty-ZERO_ONCE failed join replies ERR_SESSION_POISONED");
+            st_check(g_st_psn_armed && g_st_psn_drv_calls == 0,
+                     "wire dirty-ZERO_ONCE failed join submits 0 stray driver calls");
+            ffi_lock();
+            if (rt) st_psn_disarm(rt, ev);
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "poison dirty-ZO destroy");
+            st_psn_track_reclaim(drv, true, "poison dirty-ZO quarantined mock objects retained and reclaimed");
+        }
+    }
+
+    /* 2) Wire aliased-input poisoned teardown must reply ERR_SESSION_POISONED with 0 driver calls. */
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "poison alias create");
+        if (st) {
+            st_psn_track_install(st);
+            int32_t flag0[1] = {0}, other0[1] = {1};
+            uint64_t hflag = 0, hoth = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_I32, flag0, 1, &hflag) == RT_FFI_OK &&
+                         alien_ml_ffi_upload(st, RT_FFI_I32, other0, 1, &hoth) == RT_FFI_OK,
+                     "poison alias uploads");
+            snprintf(cmd, sizeof(cmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;ALLOC f32 4;GRAD_FINITE_INIT h:%" PRIu64,
+                     hflag);
+            uint64_t pid = st_op(st, cmd);
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hoth);
+            uint64_t ho1 = 0;
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %" SCNu64, &ho1) == 1 && ho1 > 0,
+                     "poison alias initial capture run");
+            CUevent ev = NULL;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            RtCompiledPlan *pl = rt ? rt_plan_lookup(rt, (int)pid) : NULL;
+            if (rt && pl) ev = st_psn_arm_plan_join_fail(rt, pl);
+            ffi_unlock();
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hflag);
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_SESSION_POISONED") != NULL &&
+                         strstr(resp, "join before aliased plan teardown failed") != NULL,
+                     "wire aliased-input failed join replies ERR_SESSION_POISONED");
+            st_check(g_st_psn_armed && g_st_psn_drv_calls == 0,
+                     "wire aliased-input failed join submits 0 stray driver calls");
+            ffi_lock();
+            if (rt) st_psn_disarm(rt, ev);
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "poison alias destroy");
+            st_psn_track_reclaim(drv, true, "poison alias quarantined mock objects retained and reclaimed");
+        }
+    }
+
+    /* 3) Wire recapture-site failed join (signature mismatch) must reply ERR_SESSION_POISONED with 0 driver calls. */
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "poison recapture create");
+        if (st) {
+            st_psn_track_install(st);
+            float x4[4] = {1, 2, 3, 4}, x8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            uint64_t hx4 = 0, hx8 = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, x4, 4, &hx4) == RT_FFI_OK &&
+                         alien_ml_ffi_upload(st, RT_FFI_F32, x8, 8, &hx8) == RT_FFI_OK,
+                     "poison recapture uploads");
+            uint64_t pid = st_op(st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:0");
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hx4);
+            uint64_t ho1 = 0;
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         sscanf(resp, "OK %*s %" SCNu64, &ho1) == 1 && ho1 > 0,
+                     "poison recapture initial capture run");
+            CUevent ev = NULL;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            RtCompiledPlan *pl = rt ? rt_plan_lookup(rt, (int)pid) : NULL;
+            if (rt && pl) ev = st_psn_arm_plan_join_fail(rt, pl);
+            ffi_unlock();
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hx8);
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_SESSION_POISONED") != NULL &&
+                         strstr(resp, "join before plan recapture failed") != NULL,
+                     "wire recapture failed join replies ERR_SESSION_POISONED");
+            st_check(g_st_psn_armed && g_st_psn_drv_calls == 0,
+                     "wire recapture failed join submits 0 stray driver calls");
+            ffi_lock();
+            if (rt) st_psn_disarm(rt, ev);
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "poison recapture destroy");
+            st_psn_track_reclaim(drv, true, "poison recapture quarantined mock objects retained and reclaimed");
+        }
+    }
+
+    /* 4) Warm-up drain cuStreamSynchronize fault must poison and return immediately with 0 eager launches. */
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "poison drain-sync create");
+        if (st) {
+            st_psn_track_install(st);
+            float wu_in[2049];
+            for (int wi = 0; wi < 2049; ++wi) wu_in[wi] = (float)(wi + 1);
+            uint64_t hwu = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, wu_in, 2049, &hwu) == RT_FFI_OK && hwu > 0,
+                     "poison drain-sync upload");
+            uint64_t pid = st_op(
+                st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                    "EW_BINARY add p:0 p:0;ALLOC f32 2049 ZERO_ONCE;EW_BINARY add r:0 r:1");
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            if (rt) {
+                g_st_wu_rt = rt;
+                g_st_wu_pl = rt_plan_lookup(rt, (int)pid);
+                g_st_wu_orig_launch = rt->cu.cuLaunchKernel;
+                g_st_wu_orig_sync = rt->cu.cuStreamSynchronize;
+                rt->cu.cuLaunchKernel = st_wu_hook_launch;
+                rt->cu.cuStreamSynchronize = st_wu_hook_sync;
+                g_st_wu_syncs_before_eager = 0;
+                g_st_wu_failed = false;
+                g_st_wu_eager_launched = false;
+                g_st_wu_fail_drain_sync = true;
+            }
+            ffi_unlock();
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hwu);
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_SESSION_POISONED") != NULL,
+                     "warm-up drain cuStreamSynchronize fault replies ERR_SESSION_POISONED");
+            st_check(g_st_wu_failed && g_st_wu_syncs_before_eager == 1 && !g_st_wu_eager_launched,
+                     "warm-up drain fault exits early with 0 stray eager launches");
+            ffi_lock();
+            if (rt) {
+                rt->cu.cuLaunchKernel = g_st_wu_orig_launch;
+                rt->cu.cuStreamSynchronize = g_st_wu_orig_sync;
+            }
+            g_st_wu_fail_drain_sync = false;
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "poison drain-sync destroy");
+            st_psn_track_reclaim(drv, false, "poison drain-sync quarantined mock objects retained and reclaimed");
+        }
+    }
+
+    /* 5) Warm-up drain comm-stream fault (where rt_cuda_sync returns error without poisoning) must still
+     * explicitly poison the session and exit with 0 eager launches. */
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "poison dist-drain create");
+        if (st) {
+            st_psn_track_install(st);
+            float wu_in[2049];
+            for (int wi = 0; wi < 2049; ++wi) wu_in[wi] = (float)(wi + 1);
+            uint64_t hwu = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, wu_in, 2049, &hwu) == RT_FFI_OK && hwu > 0,
+                     "poison dist-drain upload");
+            uint64_t pid = st_op(
+                st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                    "EW_BINARY add p:0 p:0;ALLOC f32 2049 ZERO_ONCE;EW_BINARY add r:0 r:1");
+            RtDistSyncCommFn saved_dist = g_rt_dist_sync_comm_fn;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            if (rt) {
+                g_st_wu_rt = rt;
+                g_st_wu_pl = rt_plan_lookup(rt, (int)pid);
+                g_st_wu_orig_launch = rt->cu.cuLaunchKernel;
+                rt->cu.cuLaunchKernel = st_wu_hook_launch;
+                g_st_wu_failed = false;
+                g_st_wu_eager_launched = false;
+                g_rt_dist_sync_comm_fn = st_wu_fail_dist_sync;
+            }
+            ffi_unlock();
+            snprintf(cmd, sizeof(cmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid, hwu);
+            st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                         strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_SESSION_POISONED") != NULL,
+                     "warm-up comm-stream drain fault explicitly poisons and replies ERR_SESSION_POISONED");
+            ffi_lock();
+            bool is_poisoned = rt ? rt->poisoned : false;
+            if (rt) rt->cu.cuLaunchKernel = g_st_wu_orig_launch;
+            g_rt_dist_sync_comm_fn = saved_dist;
+            ffi_unlock();
+            st_check(g_st_wu_failed && is_poisoned && !g_st_wu_eager_launched,
+                     "warm-up comm-stream drain fault sets st->poisoned and runs 0 eager launches");
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "poison dist-drain destroy");
+            st_psn_track_reclaim(drv, false, "poison dist-drain quarantined mock objects retained and reclaimed");
+        }
+    }
+
+    /* 6) FFI fast-path ffi_plan_try_cg_replay propagates join failure as RT_FFI_E_POISONED for both
+     * dirty-ZERO_ONCE and aliased-input paths with 0 stray driver calls. */
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "ffi poison dirty-ZO create");
+        if (st) {
+            st_psn_track_install(st);
+            float x4[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            uint64_t hx = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, x4, 4, &hx) == RT_FFI_OK && hx > 0, "ffi dirty-ZO upload");
+            uint64_t pid = st_op(
+                st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0");
+            int64_t ins[1] = {(int64_t)hx}, outs[1] = {0};
+            int32_t nout = 0;
+            st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 1, outs, 1, &nout, 0u) == RT_FFI_OK &&
+                         nout == 1 && outs[0] > 0,
+                     "ffi dirty-ZO initial capture run");
+            CUevent ev = NULL;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            RtCompiledPlan *pl = rt ? rt_plan_lookup(rt, (int)pid) : NULL;
+            if (rt && pl) {
+                rt_plan_scratch_mark_dirty(pl);
+                ev = st_psn_arm_plan_join_fail(rt, pl);
+            }
+            ffi_unlock();
+            int32_t rc = alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 1, outs, 1, &nout, 0u);
+            st_check(rc == RT_FFI_E_POISONED &&
+                         strstr(alien_ml_ffi_last_error(), "join before dirty ZERO_ONCE reset failed") != NULL &&
+                         g_st_psn_armed && g_st_psn_drv_calls == 0,
+                     "ffi dirty-ZERO_ONCE failed join returns RT_FFI_E_POISONED with 0 driver calls");
+            ffi_lock();
+            if (rt) st_psn_disarm(rt, ev);
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "ffi poison dirty-ZO destroy");
+            st_psn_track_reclaim(drv, true, "ffi poison dirty-ZO quarantined mock objects retained and reclaimed");
+        }
+    }
+    {
+        RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+        st_check(st != NULL, "ffi poison alias create");
+        if (st) {
+            st_psn_track_install(st);
+            int32_t flag0[1] = {0}, other0[1] = {1};
+            uint64_t hflag = 0, hoth = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_I32, flag0, 1, &hflag) == RT_FFI_OK &&
+                         alien_ml_ffi_upload(st, RT_FFI_I32, other0, 1, &hoth) == RT_FFI_OK,
+                     "ffi poison alias uploads");
+            snprintf(cmd, sizeof(cmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;ALLOC f32 4;GRAD_FINITE_INIT h:%" PRIu64,
+                     hflag);
+            uint64_t pid = st_op(st, cmd);
+            int64_t ins_ok[1] = {(int64_t)hoth}, ins_al[1] = {(int64_t)hflag}, outs[1] = {0};
+            int32_t nout = 0;
+            st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins_ok, 1, outs, 1, &nout, 0u) == RT_FFI_OK &&
+                         nout == 1 && outs[0] > 0,
+                     "ffi alias initial capture run");
+            CUevent ev = NULL;
+            ffi_lock();
+            RtState *rt = ffi_find_slot(st) ? ffi_find_slot(st)->st : NULL;
+            RtCompiledPlan *pl = rt ? rt_plan_lookup(rt, (int)pid) : NULL;
+            if (rt && pl) ev = st_psn_arm_plan_join_fail(rt, pl);
+            ffi_unlock();
+            int32_t rc = alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins_al, 1, outs, 1, &nout, 0u);
+            st_check(rc == RT_FFI_E_POISONED &&
+                         strstr(alien_ml_ffi_last_error(), "join before aliased plan teardown failed") != NULL &&
+                         g_st_psn_armed && g_st_psn_drv_calls == 0,
+                     "ffi aliased-input failed join returns RT_FFI_E_POISONED with 0 driver calls");
+            ffi_lock();
+            if (rt) st_psn_disarm(rt, ev);
+            ffi_unlock();
+            st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "ffi poison alias destroy");
+            st_psn_track_reclaim(drv, true, "ffi poison alias quarantined mock objects retained and reclaimed");
+        }
+    }
+    unsetenv("ALIEN_ML_PLAN_CGRAPH");
+    if (drv) dlclose(drv);
+}
+
+/* Verifies KERNEL_LOAD PTX on a CPU session returns ERR_NO_CUDA without unlinking the code blob,
+ * and that C11 KERNEL_LOAD on a CPU session succeeds at the 127-byte name boundary. */
+static void st_cpu_kernel_load_blob_guard(void) {
+    RtFfiState *st = alien_ml_ffi_create("cpu", 0);
+    st_check(st != NULL, "cpu kernel_load blob guard create");
+    if (!st) return;
+    char cmd[512], resp[512], bpath[256] = {0};
+    uint64_t rlen = 0, bid = 0;
+    st_check(st_rpc(st, "V1 1 BLOB_ALLOC 512", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %" SCNu64 " %255s", &bid, bpath) == 2 && bid > 0,
+             "cpu BLOB_ALLOC for PTX-without-CUDA guard");
+    FILE *bf = fopen(bpath, "wb");
+    const char *ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() { ret; }\n";
+    st_check(bf != NULL && fwrite(ptx, 1, strlen(ptx), bf) == strlen(ptx), "cpu write PTX blob");
+    if (bf) fclose(bf);
+    snprintf(cmd, sizeof(cmd), "V1 1 KERNEL_LOAD ptx k 32 1 1 0 0 %" PRIu64, bid);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 strncmp(resp, "ERR ", 4) == 0 && strstr(resp, "ERR_NO_CUDA") != NULL,
+             "KERNEL_LOAD ptx on CPU session returns ERR_NO_CUDA");
+    snprintf(cmd, sizeof(cmd), "V1 1 BLOB_ACK %" PRIu64, bid);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "BLOB_ACK succeeds after PTX-without-CUDA rejection (proves blob remained intact)");
+    /* Valid C11 KERNEL_LOAD on a CPU session with an exact 127-byte name (< sizeof(name) == 128)
+     * must succeed: pins both the PTX-only scope of ERR_NO_CUDA and the 127-byte name boundary. */
+    uint64_t bid_c11 = 0;
+    char c11_path[256] = {0};
+    st_check(st_rpc(st, "V1 1 BLOB_ALLOC 128", resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %" SCNu64 " %255s", &bid_c11, c11_path) == 2 && bid_c11 > 0,
+             "cpu BLOB_ALLOC for 127-byte C11 KERNEL_LOAD boundary check");
+    FILE *cf = fopen(c11_path, "wb");
+    const char *c11_src = "void alien_kernel_block(void) {}\n";
+    st_check(cf != NULL && fwrite(c11_src, 1, strlen(c11_src), cf) == strlen(c11_src), "cpu write C11 blob");
+    if (cf) fclose(cf);
+    char k127[128];
+    memset(k127, 'k', 127);
+    k127[127] = '\0';
+    snprintf(cmd, sizeof(cmd), "V1 1 KERNEL_LOAD c11 %s 32 1 1 0 0 %" PRIu64, k127, bid_c11);
+    int kid127 = -1;
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &rlen) == RT_FFI_OK &&
+                 sscanf(resp, "OK %*s %d", &kid127) == 1 && kid127 > 0,
+             "KERNEL_LOAD c11 on CPU session accepts a 127-byte kernel name");
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "cpu kernel_load blob guard destroy");
 }
 
 /* Focused BMM_EX smoke inside the existing C FFI selftest: RPC, compiled plan, mixed bf16/f16,
@@ -8013,9 +8864,11 @@ int main(int argc, char **argv) {
     st_fork_child_safetensors_ckpt();
     st_fork_concurrent_ackpt_commit();
     st_fork_sigbus_quiescence();
+    st_cpu_kernel_load_blob_guard();
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {
         st_cuda_mock();
+        st_cuda_mock_poison_and_guards();
     } else {
         printf("[SKIP] CUDA mock checks: ALIEN_ML_FFI_SELFTEST_CUDA not set\n");
     }

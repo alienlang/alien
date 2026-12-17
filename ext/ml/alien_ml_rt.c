@@ -1758,6 +1758,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         RtSlot *s = &st->slots[slot];
         if (zero_init && st->is_cuda && s->nbytes > 0 &&
             st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
+            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
             rt_free_slot_idx(st, slot);
             *out_h = 0;
             strcpy(errcode, "ERR_CUDA");
@@ -5681,6 +5682,23 @@ static bool handle_line(RtState *st, int fd, char *line) {
             aliases[i].ro_idx = (int)ro_i;
             aliases[i].mut_idx = (int)mut_i;
         }
+        if (bx < 1 || bx > (int64_t)UINT32_MAX || by < 1 || by > (int64_t)UINT32_MAX ||
+            bz < 1 || bz > (int64_t)UINT32_MAX || smem < 0 || smem > (int64_t)UINT32_MAX) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "block/smem dims out of range");
+            return true;
+        }
+        if (is_ptx && st->cu.is_capturing) {
+            send_err(fd, req_id, 0, "ERR_CAPTURE", "cannot load PTX during capture");
+            return true;
+        }
+        if (strlen(kname) >= sizeof(st->kernels[0].name)) {
+            send_err(fd, req_id, 0, "ERR_INVALID", "invalid kernel_load args");
+            return true;
+        }
+        if (is_ptx && (!st->is_cuda || !st->cu.loaded)) {
+            send_err(fd, req_id, 0, "ERR_NO_CUDA", "PTX kernel requires CUDA");
+            return true;
+        }
         uint64_t blob_id = 0;
         if (!rt_parse_u64(toks[10 + (int)naliases], &blob_id)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad code blob_id");
@@ -5697,12 +5715,6 @@ static bool handle_line(RtState *st, int fd, char *line) {
         rt_blob_unlink(st, b);
         if (!ok) {
             send_err(fd, req_id, 0, "ERR_IO", "failed to read code blob");
-            return true;
-        }
-        if (bx < 1 || bx > (int64_t)UINT32_MAX || by < 1 || by > (int64_t)UINT32_MAX ||
-            bz < 1 || bz > (int64_t)UINT32_MAX || smem < 0 || smem > (int64_t)UINT32_MAX) {
-            free(code);
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "block/smem dims out of range");
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
