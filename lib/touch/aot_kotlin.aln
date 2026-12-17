@@ -8,6 +8,7 @@
   (import touch.proto_ids :as p)
   (import touch.fe :as fe)
   (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
   (import touch.aot_kotlin_rt :as krt)
   (import touch.aot_kotlin_wire :as kw)
   (import touch.aot_kotlin_ui :as kui)
@@ -1361,9 +1362,10 @@
                  "  public fun entryUpdate(ctx: " rt ".ExecCtx, state: " rt ".AlienVal, ev: " rt ".AlienVal): " rt ".AlienVal =\n    " e-upd "(ctx, state, ev)\n"
                  "  public fun entryView(ctx: " rt ".ExecCtx, state: " rt ".AlienVal): " rt ".AlienVal =\n    " e-view "(ctx, state)\n"
                  mig-fn row-fn
+                 "  internal val DEFAULT_UPDATE: (" rt ".ExecCtx, " rt ".AlienVal, " rt ".AlienVal) -> " rt ".AlienVal = { c, s, e -> entryUpdate(c, s, e) }\n"
                  "  public fun callbacks(): " rt ".KernelCallbacks = " rt ".KernelCallbacks(\n"
                  "    CAP_MASK, SCHEMA_DESC, SCHEMA_HASH, STR_POOL,\n"
-                 "    { c -> entryInit(c) }, { c, s, e -> entryUpdate(c, s, e) }, { c, s -> entryView(c, s) },\n"
+                 "    { c -> entryInit(c) }, DEFAULT_UPDATE, { c, s -> entryView(c, s) },\n"
                  "    " mig-cb ", " row-cb "\n  )\n}\n")))
       (append str-files (list (make-kotlinfile (cat app-name "Kernel.kt") src)))))
 
@@ -1740,7 +1742,7 @@
                  ((res/Ok sr)
                   (let* ((shards (car sr))
                          (pool (cdr sr))
-                         (mf (nc/analyze-mir-features m))
+                         (mf (nf/analyze-mir-features m))
                          (inc-ui (nc/kotlinemitopts-include-ui opts))
                          (inc-pm (nc/kotlinemitopts-include-parity-main opts))
                          (rt-src (cat "package " pkg "\n\npublic object " app "Runtime {\n"

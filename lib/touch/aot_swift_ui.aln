@@ -4,9 +4,10 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_ui
-  (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
   (import touch.aot_swift_views :as swv)
-  (export emit-swift-ui emit-swift-ui-for)
+  (import touch.aot_swift_ui_min :as swm)
+  (export emit-swift-ui emit-swift-ui-for emit-swift-ui-with)
 
   ;; Emit SwiftUI imports, native slot protocol, receipts, and row view identity.
   (def- swift-ui-types ((app-name str)) -> str
@@ -60,11 +61,33 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
 }
 "))
 
-  ;; Emit @MainActor Observable Store with RevisionSnapshot, row binding continuity, and receipts.
-  (def- swift-ui-store ((app-name str)) -> str
+  ;; Emit snapshot-owned thread-safe lazy AMST memo and RevisionSnapshot struct for full SwiftUI Store.
+  (def- swift-ui-store-snap ((app-name str)) -> str
     (cat "
 @MainActor
 public final class " app-name "Store: Observation.Observable {
+  fileprivate final class _AmstMemo: @unchecked Sendable {
+    private let mtx: UnsafeMutablePointer<pthread_mutex_t>
+    private var cached: [Swift.UInt8]?
+    private var compute: (@Sendable () -> [Swift.UInt8])?
+    init(_ compute: @escaping @Sendable () -> [Swift.UInt8]) {
+      self.mtx = .allocate(capacity: 1); self.mtx.initialize(to: pthread_mutex_t())
+      pthread_mutex_init(self.mtx, nil); self.cached = nil; self.compute = compute
+    }
+    init(bytes: [Swift.UInt8]) {
+      self.mtx = .allocate(capacity: 1); self.mtx.initialize(to: pthread_mutex_t())
+      pthread_mutex_init(self.mtx, nil); self.cached = bytes; self.compute = nil
+    }
+    deinit { pthread_mutex_destroy(mtx); mtx.deinitialize(count: 1); mtx.deallocate() }
+    func get() -> [Swift.UInt8] {
+      pthread_mutex_lock(mtx); defer { pthread_mutex_unlock(mtx) }
+      if let c = cached { return c }
+      let b = compute?() ?? []
+      cached = b; compute = nil
+      return b
+    }
+  }
+
   public struct RevisionSnapshot: @unchecked Sendable {
     public let revision: Swift.UInt64
     public let mountEpoch: Swift.UInt64
@@ -73,9 +96,33 @@ public final class " app-name "Store: Observation.Observable {
     public let modalReopenTick: Swift.UInt64
     public let mainRoot: " app-name "Runtime.WireTree?
     public let screens: [" app-name "Runtime.WireScreen]
-    public let stateAmst: [Swift.UInt8]
+    fileprivate let amstMemo: _AmstMemo
+    public var stateAmst: [Swift.UInt8] { amstMemo.get() }
     public let pendingEffects: [" app-name "Runtime.IssuedEffect]
+    public init(revision: Swift.UInt64, mountEpoch: Swift.UInt64, viewEpoch: Swift.UInt32,
+                codeEpoch: Swift.UInt32, modalReopenTick: Swift.UInt64,
+                mainRoot: " app-name "Runtime.WireTree?, screens: [" app-name "Runtime.WireScreen],
+                stateAmst: [Swift.UInt8], pendingEffects: [" app-name "Runtime.IssuedEffect]) {
+      self.revision = revision; self.mountEpoch = mountEpoch; self.viewEpoch = viewEpoch
+      self.codeEpoch = codeEpoch; self.modalReopenTick = modalReopenTick
+      self.mainRoot = mainRoot; self.screens = screens
+      self.amstMemo = _AmstMemo(bytes: stateAmst); self.pendingEffects = pendingEffects
+    }
+    fileprivate init(revision: Swift.UInt64, mountEpoch: Swift.UInt64, viewEpoch: Swift.UInt32,
+                     codeEpoch: Swift.UInt32, modalReopenTick: Swift.UInt64,
+                     mainRoot: " app-name "Runtime.WireTree?, screens: [" app-name "Runtime.WireScreen],
+                     amstMemo: _AmstMemo, pendingEffects: [" app-name "Runtime.IssuedEffect]) {
+      self.revision = revision; self.mountEpoch = mountEpoch; self.viewEpoch = viewEpoch
+      self.codeEpoch = codeEpoch; self.modalReopenTick = modalReopenTick
+      self.mainRoot = mainRoot; self.screens = screens
+      self.amstMemo = amstMemo; self.pendingEffects = pendingEffects
+    }
   }
+"))
+
+  ;; Emit @MainActor Observable Store with RevisionSnapshot, row binding continuity, and receipts.
+  (def- swift-ui-store ((app-name str)) -> str
+    (cat (swift-ui-store-snap app-name) "
 
   fileprivate struct BindKey: Swift.Hashable {
     let wireId: Swift.UInt32
@@ -213,12 +260,14 @@ public final class " app-name "Store: Observation.Observable {
 "))
 
   ;; Emit Store Observation registrar, fail-closed feature validator, and init.
-  (def- swift-ui-store-init ((app-name str) (mf nc/MirFeatures)) -> str
-    (let ((vm (nc/mirfeatures-vnode-mask mf))
-          (ff (nc/mf-feature-flags mf)))
+  (def- swift-ui-store-init ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((vm (nf/mirfeatures-vnode-mask mf))
+          (ff (nf/mf-feature-flags mf))
+          (gm (nf/mf-gesture-mask mf)))
       (cat "  fileprivate var _snapshot: RevisionSnapshot
   nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
   nonisolated public static let supportedFeatureFlags: Swift.UInt32 = " (str ff) "
+  nonisolated public static let supportedGestureMask: Swift.UInt32 = " (str gm) "
 
   nonisolated fileprivate static func validateSupportedVNode(_ vn: " app-name "Runtime.AlienVNode) throws {
     let k = Swift.UInt32(vn.kind)
@@ -226,9 +275,12 @@ public final class " app-name "Store: Observation.Observable {
     if (vn.kind == 1 || vn.kind == 2) && (vn.style.layoutFlags & 3) != 0 && (supportedFeatureFlags & 2) == 0 {
       throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
     }
+    if vn.jumpSeq != 0 && (supportedFeatureFlags & 512) == 0 {
+      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+    }
     for b in vn.binds {
-      let ek = b.evKind
-      if (ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && (supportedFeatureFlags & 4) == 0 {
+      let ek = Swift.UInt32(b.evKind)
+      if (ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && ((supportedGestureMask >> ek) & 1) == 0 {
         throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
       }
       if vn.kind == 5 && (ek == 3 || ek == 17) && (supportedFeatureFlags & 8) == 0 {
@@ -261,7 +313,12 @@ public final class " app-name "Store: Observation.Observable {
       throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
     }
     if let mr = vt.mainRoot { try validateSupportedVNode(mr) }
-    for sc in vt.screens { try validateSupportedVNode(sc.root) }
+    for sc in vt.screens {
+      guard sc.presKind >= 1 && sc.presKind <= 3 && ((supportedFeatureFlags >> Swift.UInt32(sc.presKind + 9)) & 1) != 0 else {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      try validateSupportedVNode(sc.root)
+    }
   }
 
   public var snapshot: RevisionSnapshot {
@@ -1203,7 +1260,7 @@ extension " app-name "Store {
       modalReopenTick += 1
       setSnapshot(RevisionSnapshot(revision: snapshot.revision, mountEpoch: snapshot.mountEpoch,
         viewEpoch: snapshot.viewEpoch, codeEpoch: snapshot.codeEpoch, modalReopenTick: modalReopenTick,
-        mainRoot: snapshot.mainRoot, screens: snapshot.screens, stateAmst: snapshot.stateAmst,
+        mainRoot: snapshot.mainRoot, screens: snapshot.screens, amstMemo: snapshot.amstMemo,
         pendingEffects: snapshot.pendingEffects))
     }
   }
@@ -1460,10 +1517,16 @@ extension " app-name "Store {
         pairs.append((ef, r))
       } else { pairs.append((ef, nil)) }
     }
+    let snapSt = session.state; let snapProf = session.hooks.profile
+    let snapCap = session.hooks.moduleCapMask & session.hooks.policyMask
+    let snapPool = session.hooks.strPool; let snapDesc = session.hooks.schemaDesc
     setSnapshot(RevisionSnapshot(revision: nextRev, mountEpoch: newMount,
       viewEpoch: session.viewEpoch, codeEpoch: session.codeEpoch, modalReopenTick: modalReopenTick,
       mainRoot: session.mainWire, screens: session.screenWires,
-      stateAmst: session.encodeCurrentAmst(), pendingEffects: effects))
+      amstMemo: _AmstMemo {
+        let ctx = " app-name "Runtime.ExecCtx(profile: snapProf, effectiveCapMask: snapCap, strPool: snapPool)
+        return (try? " app-name "Runtime.amstEncode(ctx, snapSt, snapDesc)) ?? []
+      }, pendingEffects: effects))
     if !pairs.isEmpty {
       if let cb = onEffects { cb(pairs) } else { undeliveredEffects.append(contentsOf: pairs) }
     }
@@ -1776,31 +1839,37 @@ public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
 }
 "))
 
-  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf.
-  (def emit-swift-ui-for ((app-name str) (mf nc/MirFeatures)) -> str
-    (let ((has-img (nc/mf-has-vnode? mf 7))
-          (has-slide (nc/mf-has-slide-pane? mf)))
-      (bytes-concat
-       (list (swift-ui-types app-name)
-             (swift-ui-store app-name)
-             (swift-ui-store-fields app-name)
-             (swift-ui-store-init app-name mf)
-             (swift-ui-store-vp app-name)
-             (swift-ui-store-dispatch app-name)
-             (if (nc/mf-has-vnode? mf 9) (swift-ui-store-scroll app-name) "")
-             (if (nc/mf-has-vnode? mf 8) (swift-ui-store-scroll-sv app-name) "")
-             (swift-ui-store-scroll-b app-name)
-             (swift-ui-store-dispatch-b app-name)
-             (swift-ui-store-dispatch-c app-name)
-             (swift-ui-store-b app-name)
-             (swift-ui-store-drain app-name)
-             (swift-ui-store-pub app-name)
-             (swift-ui-store-gest app-name)
-             (if has-img (swift-ui-image-policy app-name) "")
-             (if has-img (swift-ui-image-loader app-name) "")
-             (swv/emit-swift-views-for app-name mf)
-             (if has-slide (swift-ui-slide-pane app-name) "")))))
+  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf with explicit noop admission.
+  (def emit-swift-ui-with ((app-name str) (mf nf/MirFeatures) (allow-noop bool)) -> str
+    (if (and allow-noop (nf/mf-can-noop-fast? mf))
+      (swm/emit-swift-noop-ui app-name mf)
+      (let ((has-img (nf/mf-has-vnode? mf 7))
+            (has-slide (nf/mf-has-slide-pane? mf)))
+        (bytes-concat
+         (list (swift-ui-types app-name)
+               (swift-ui-store app-name)
+               (swift-ui-store-fields app-name)
+               (swift-ui-store-init app-name mf)
+               (swift-ui-store-vp app-name)
+               (swift-ui-store-dispatch app-name)
+               (if (nf/mf-has-vnode? mf 9) (swift-ui-store-scroll app-name) "")
+               (if (nf/mf-has-vnode? mf 8) (swift-ui-store-scroll-sv app-name) "")
+               (swift-ui-store-scroll-b app-name)
+               (swift-ui-store-dispatch-b app-name)
+               (swift-ui-store-dispatch-c app-name)
+               (swift-ui-store-b app-name)
+               (swift-ui-store-drain app-name)
+               (swift-ui-store-pub app-name)
+               (swift-ui-store-gest app-name)
+               (if has-img (swift-ui-image-policy app-name) "")
+               (if has-img (swift-ui-image-loader app-name) "")
+               (swv/emit-swift-views-for app-name mf)
+               (if has-slide (swift-ui-slide-pane app-name) ""))))))
+
+  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf (allowing noop fast path).
+  (def emit-swift-ui-for ((app-name str) (mf nf/MirFeatures)) -> str
+    (emit-swift-ui-with app-name mf t))
 
   ;; Emit the SwiftUI store and 13-kind View renderer for app-name.
   (def emit-swift-ui ((app-name str)) -> str
-    (emit-swift-ui-for app-name (nc/mf-all-features))))
+    (emit-swift-ui-for app-name (nf/mf-all-features))))

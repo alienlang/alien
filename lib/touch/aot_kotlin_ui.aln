@@ -4,25 +4,32 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_kotlin_ui
-  (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
   (import touch.aot_kotlin_compose :as kuc)
+  (import touch.aot_kotlin_ui_min :as kum)
   (export emit-kotlin-ui emit-kotlin-ui-for)
 
   ;; Emit package header and explicit non-wildcard Android/Foundation Jetpack Compose imports tailored to mf.
-  (def- kt-ui-imports-a ((pkg str) (mf nc/MirFeatures)) -> str
-    (let* ((has-pres (nc/mirfeatures-has-present mf))
-           (has-slide (nc/mf-has-slide-pane? mf))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-btn (nc/mf-has-vnode? mf 5))
-           (has-tf (nc/mf-has-vnode? mf 6))
-           (has-sv (nc/mf-has-vnode? mf 8))
-           (has-ll (nc/mf-has-vnode? mf 9))
-           (has-tog (nc/mf-has-vnode? mf 10))
-           (has-sp (nc/mf-has-vnode? mf 11))
-           (has-gest (nc/mf-has-gestures? mf))
-           (has-ref (and (or has-sv has-ll) (nc/mf-has-event? mf 12)))
-           (has-bg (nc/mf-has-bg-style? mf))
-           (has-dt-btn (and has-btn (or (nc/mf-has-event? mf 17) (nc/mf-has-event? mf 3)))))
+  (def- kt-ui-imports-a ((pkg str) (mf nf/MirFeatures)) -> str
+    (let* ((has-pres (nf/mirfeatures-has-present mf))
+           (has-sheet (nf/mf-has-pres-kind? mf 2))
+           (has-alert (nf/mf-has-pres-kind? mf 3))
+           (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-slide (nf/mf-has-slide-pane? mf))
+           (has-img (nf/mf-has-vnode? mf 7))
+           (has-btn (nf/mf-has-vnode? mf 5))
+           (has-tf (nf/mf-has-vnode? mf 6))
+           (has-ime (not (nf/mf-can-noop-fast? mf)))
+           (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10))
+           (has-sp (nf/mf-has-vnode? mf 11))
+           (has-gest (nf/mf-has-gestures? mf))
+           (has-dt-lp (or (nf/mf-has-event? mf 3) (nf/mf-has-event? mf 17)))
+           (has-mt (or (nf/mf-has-event? mf 11) (nf/mf-has-event? mf 15) (nf/mf-has-event? mf 16)))
+           (has-ref (and (or has-sv has-ll) (nf/mf-has-event? mf 12)))
+           (has-bg (nf/mf-has-bg-style? mf))
+           (has-dt-btn (nf/mf-has-dt-btn? mf)))
       (cat "package " pkg "\n\n"
            (if has-slide "import android.animation.ValueAnimator\n" "")
            (if has-img "import android.content.Context\nimport android.graphics.Bitmap\nimport android.graphics.BitmapFactory\n" "")
@@ -31,57 +38,62 @@
              "import androidx.compose.animation.AnimatedContent\nimport androidx.compose.animation.EnterTransition\nimport androidx.compose.animation.ExitTransition\nimport androidx.compose.animation.core.Animatable\nimport androidx.compose.animation.core.FastOutSlowInEasing\nimport androidx.compose.animation.core.FiniteAnimationSpec\nimport androidx.compose.animation.core.LinearEasing\nimport androidx.compose.animation.core.spring\nimport androidx.compose.animation.core.tween\nimport androidx.compose.animation.fadeIn\nimport androidx.compose.animation.fadeOut\nimport androidx.compose.animation.slideInHorizontally\nimport androidx.compose.animation.slideOutHorizontally\nimport androidx.compose.animation.togetherWith\n"
              "")
            (if has-img "import androidx.compose.foundation.Image\n" "")
-           (if (or has-gest has-dt-btn has-tog) "import androidx.compose.foundation.LocalIndication\n" "")
-           (if (or has-bg has-pres) "import androidx.compose.foundation.background\n" "")
+           (if (or has-dt-btn has-tog) "import androidx.compose.foundation.LocalIndication\n" "")
+           (if (or has-bg has-nav) "import androidx.compose.foundation.background\n" "")
            (if has-bg "import androidx.compose.foundation.border\n" "")
            (if (or has-gest has-dt-btn has-tog)
-             "import androidx.compose.foundation.clickable\nimport androidx.compose.foundation.focusable\nimport androidx.compose.foundation.indication\nimport androidx.compose.foundation.interaction.MutableInteractionSource\nimport androidx.compose.foundation.interaction.PressInteraction\n"
+             (cat "import androidx.compose.foundation.clickable\nimport androidx.compose.foundation.focusable\n"
+                  (if (or has-dt-btn has-tog) "import androidx.compose.foundation.indication\n" "")
+                  "import androidx.compose.foundation.interaction.MutableInteractionSource\nimport androidx.compose.foundation.interaction.PressInteraction\n")
              "")
-           (if has-gest
-             "import androidx.compose.foundation.gestures.awaitEachGesture\nimport androidx.compose.foundation.gestures.awaitFirstDown\nimport androidx.compose.foundation.gestures.calculateCentroid\nimport androidx.compose.foundation.gestures.calculatePan\nimport androidx.compose.foundation.gestures.calculateZoom\nimport androidx.compose.foundation.gestures.detectTapGestures\n"
+           (if (and has-gest has-mt)
+             "import androidx.compose.foundation.gestures.awaitEachGesture\nimport androidx.compose.foundation.gestures.awaitFirstDown\nimport androidx.compose.foundation.gestures.calculateCentroid\nimport androidx.compose.foundation.gestures.calculatePan\nimport androidx.compose.foundation.gestures.calculateZoom\n"
              "")
+           (if (and has-gest has-dt-lp) "import androidx.compose.foundation.gestures.detectTapGestures\n" "")
            "import androidx.compose.foundation.layout.Box\n"
            (if has-btn "import androidx.compose.foundation.layout.PaddingValues\n" "")
            (if has-sp "import androidx.compose.foundation.layout.Spacer\n" "")
            "import androidx.compose.foundation.layout.WindowInsets\nimport androidx.compose.foundation.layout.absolutePadding\n"
            (if (or has-dt-btn has-tog) "import androidx.compose.foundation.layout.defaultMinSize\n" "")
-           "import androidx.compose.foundation.layout.displayCutout\nimport androidx.compose.foundation.layout.fillMaxSize\nimport androidx.compose.foundation.layout.fillMaxWidth\nimport androidx.compose.foundation.layout.height\nimport androidx.compose.foundation.layout.heightIn\nimport androidx.compose.foundation.layout.ime\n"
+           "import androidx.compose.foundation.layout.displayCutout\nimport androidx.compose.foundation.layout.fillMaxSize\nimport androidx.compose.foundation.layout.fillMaxWidth\nimport androidx.compose.foundation.layout.height\nimport androidx.compose.foundation.layout.heightIn\n"
+           (if has-ime "import androidx.compose.foundation.layout.ime\n" "")
            (if (or has-dt-btn has-tog) "import androidx.compose.foundation.layout.padding\n" "")
            "import androidx.compose.foundation.layout.systemBars\nimport androidx.compose.foundation.layout.union\nimport androidx.compose.foundation.layout.width\nimport androidx.compose.foundation.layout.widthIn\nimport androidx.compose.foundation.layout.windowInsetsPadding\n"
-           (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
-           (if has-sv "import androidx.compose.foundation.rememberScrollState\n" "")
+           (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.LazyListState\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
+           (if has-sv "import androidx.compose.foundation.ScrollState\nimport androidx.compose.foundation.rememberScrollState\n" "")
            (if (or has-bg has-dt-btn has-tog) "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
            (if has-tf "import androidx.compose.foundation.text.KeyboardOptions\n" "")
            (if has-sv "import androidx.compose.foundation.verticalScroll\n" "")
-           (if has-pres "import androidx.compose.material3.AlertDialog\n" "")
+           (if has-alert "import androidx.compose.material3.AlertDialog\n" "")
            (if has-btn "import androidx.compose.material3.Button\nimport androidx.compose.material3.ButtonDefaults\n" "")
-           (if (or has-pres has-ref) "import androidx.compose.material3.ExperimentalMaterial3Api\n" "")
-           (if (or has-pres has-dt-btn has-tog) "import androidx.compose.material3.MaterialTheme\n" "")
-           (if has-pres "import androidx.compose.material3.ModalBottomSheet\n" "")
+           (if (or has-sheet has-ref) "import androidx.compose.material3.ExperimentalMaterial3Api\n" "")
+           (if (or has-nav has-dt-btn has-tog) "import androidx.compose.material3.MaterialTheme\n" "")
+           (if has-sheet "import androidx.compose.material3.ModalBottomSheet\n" "")
            (if has-tf "import androidx.compose.material3.OutlinedTextField\n" "")
            (if (or has-dt-btn has-tog) "import androidx.compose.material3.ProvideTextStyle\nimport androidx.compose.material3.Surface\n" "")
-           (if has-pres "import androidx.compose.material3.rememberModalBottomSheetState\n" "")
+           (if has-sheet "import androidx.compose.material3.rememberModalBottomSheetState\n" "")
            (if has-tog "import androidx.compose.material3.Switch\n" "")
-           (if (or (nc/mf-has-vnode? mf 4) has-btn has-tf has-pres) "import androidx.compose.material3.Text\n" "")
-           (if has-pres "import androidx.compose.material3.TextButton\n" "")
+           (if (or (nf/mf-has-vnode? mf 4) has-btn has-tf has-alert) "import androidx.compose.material3.Text\n" "")
+           (if has-alert "import androidx.compose.material3.TextButton\n" "")
            (if has-ref "import androidx.compose.material3.pulltorefresh.PullToRefreshBox\n" ""))))
 
   ;; Emit Compose runtime, UI layout/focus/input, and JVM concurrency imports tailored to mf.
-  (def- kt-ui-imports-b ((mf nc/MirFeatures)) -> str
-    (let* ((has-pres (nc/mirfeatures-has-present mf))
-           (has-slide (nc/mf-has-slide-pane? mf))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-btn (nc/mf-has-vnode? mf 5))
-           (has-tf (nc/mf-has-vnode? mf 6))
-           (has-sv (nc/mf-has-vnode? mf 8))
-           (has-ll (nc/mf-has-vnode? mf 9))
-           (has-tog (nc/mf-has-vnode? mf 10))
-           (has-gest (nc/mf-has-gestures? mf))
-           (has-tx (nc/mf-has-transform? mf))
-           (has-bg (nc/mf-has-bg-style? mf))
-           (has-a11y (nc/mf-has-a11y? mf))
-           (has-lay (or (nc/mf-has-overlay? mf) (nc/mf-has-flex? mf)))
-           (has-dt-btn (and has-btn (or (nc/mf-has-event? mf 17) (nc/mf-has-event? mf 3))))
+  (def- kt-ui-imports-b ((mf nf/MirFeatures)) -> str
+    (let* ((has-pres (nf/mirfeatures-has-present mf))
+           (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-slide (nf/mf-has-slide-pane? mf))
+           (has-img (nf/mf-has-vnode? mf 7))
+           (has-btn (nf/mf-has-vnode? mf 5))
+           (has-tf (nf/mf-has-vnode? mf 6))
+           (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10))
+           (has-gest (nf/mf-has-gestures? mf))
+           (has-tx (nf/mf-has-transform? mf))
+           (has-bg (nf/mf-has-bg-style? mf))
+           (has-a11y (nf/mf-has-a11y? mf))
+           (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf)))
+           (has-dt-btn (nf/mf-has-dt-btn? mf))
            (need-focus (or has-gest has-dt-btn has-tog has-tf has-btn has-pres)))
       (cat "import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -93,9 +105,8 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 "
-           (if has-pres "import androidx.compose.runtime.mutableStateListOf\n" "")
+           (if has-nav "import androidx.compose.runtime.mutableStateListOf\n" "")
            "import androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.rememberUpdatedState\nimport androidx.compose.runtime.setValue\n"
-           (if (or has-sv has-ll) "import androidx.compose.runtime.snapshotFlow\n" "")
            (if (or has-dt-btn has-tog) "import androidx.compose.ui.Alignment\n" "")
            "import androidx.compose.ui.Modifier\n"
            (if has-bg "import androidx.compose.ui.draw.clip\n" "")
@@ -106,40 +117,37 @@ import androidx.compose.runtime.key
            (if has-gest "import androidx.compose.ui.geometry.Offset\n" "")
            "import androidx.compose.ui.graphics.Color\n"
            (if has-img "import androidx.compose.ui.graphics.asImageBitmap\n" "")
-           (if (or has-tx has-pres) "import androidx.compose.ui.graphics.graphicsLayer\n" "")
+           (if (or has-tx has-nav) "import androidx.compose.ui.graphics.graphicsLayer\n" "")
            (if (or has-gest has-dt-btn has-tog)
              "import androidx.compose.ui.input.key.Key\nimport androidx.compose.ui.input.key.KeyEventType\nimport androidx.compose.ui.input.key.key\nimport androidx.compose.ui.input.key.onKeyEvent\nimport androidx.compose.ui.input.key.type\n"
              "")
-           (if (or has-gest has-pres) "import androidx.compose.ui.input.pointer.PointerEventPass\nimport androidx.compose.ui.input.pointer.pointerInput\n" "")
+           (if (or has-gest has-nav) "import androidx.compose.ui.input.pointer.PointerEventPass\nimport androidx.compose.ui.input.pointer.pointerInput\n" "")
            (if has-img "import androidx.compose.ui.layout.ContentScale\n" "")
            (if has-lay
              "import androidx.compose.ui.layout.IntrinsicMeasurable\nimport androidx.compose.ui.layout.IntrinsicMeasureScope\nimport androidx.compose.ui.layout.Layout\nimport androidx.compose.ui.layout.Measurable\nimport androidx.compose.ui.layout.MeasurePolicy\nimport androidx.compose.ui.layout.MeasureResult\nimport androidx.compose.ui.layout.MeasureScope\nimport androidx.compose.ui.layout.Placeable\n"
              "")
            (if (or has-sv has-ll) "import androidx.compose.ui.layout.layout\n" "")
-           "import androidx.compose.ui.layout.onSizeChanged\n"
-           (if has-img "import androidx.compose.ui.platform.LocalContext\n" "")
-           "import androidx.compose.ui.platform.LocalDensity\n"
-           (if has-pres "import androidx.compose.ui.zIndex\n" "")
+           "import androidx.compose.ui.layout.onSizeChanged\nimport androidx.compose.ui.platform.LocalContext\nimport androidx.compose.ui.platform.LocalDensity\n"
+           (if has-nav "import androidx.compose.ui.zIndex\n" "")
            (if (or has-pres has-tf) "import androidx.compose.ui.platform.LocalFocusManager\n" "")
            "import androidx.compose.ui.platform.LocalLayoutDirection\n"
            (if has-a11y "import androidx.compose.ui.platform.testTag\n" "")
            (if (or has-a11y has-gest has-dt-btn has-tog has-pres)
              "import androidx.compose.ui.semantics.CustomAccessibilityAction\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.customActions\nimport androidx.compose.ui.semantics.disabled\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.onClick\nimport androidx.compose.ui.semantics.onLongClick\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\nimport androidx.compose.ui.semantics.toggleableState\nimport androidx.compose.ui.state.ToggleableState\n"
              "")
-           (if (nc/mf-has-vnode? mf 4) "import androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
+           (if (nf/mf-has-vnode? mf 4) "import androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
            (if has-tf
              "import androidx.compose.ui.text.input.ImeAction\nimport androidx.compose.ui.text.input.KeyboardType\nimport androidx.compose.ui.text.input.PasswordVisualTransformation\nimport androidx.compose.ui.text.input.VisualTransformation\n"
              "")
            (if has-lay "import androidx.compose.ui.unit.Constraints\n" "")
            "import androidx.compose.ui.unit.dp\n"
-           (if (nc/mf-has-vnode? mf 4) "import androidx.compose.ui.unit.sp\n" "")
+           (if (nf/mf-has-vnode? mf 4) "import androidx.compose.ui.unit.sp\n" "")
            "import androidx.lifecycle.ViewModel\n"
            (if has-img "import java.io.ByteArrayOutputStream\nimport java.net.HttpURLConnection\nimport java.net.URL\nimport java.util.LinkedHashMap\nimport java.util.concurrent.Semaphore\n" "")
            "import java.util.concurrent.atomic.AtomicLong\n"
            (if (or has-sv has-ll has-gest) "import kotlinx.coroutines.CancellationException\n" "")
            (if has-img "import kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.runInterruptible\n" "")
-           "import kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n"
-           (if (or has-sv has-ll) "import kotlinx.coroutines.flow.distinctUntilChanged\n" ""))))
+           "import kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n")))
 
   ;; Emit issuer-bound effect receipt, issued effect, and atomic RevisionSnapshot types.
   (def- kt-ui-snapshot-types ((app-name str)) -> str
@@ -162,7 +170,7 @@ public class " app-name "IssuedEffect(
   public val payload: ByteArray get() = _payload.copyOf()
 }
 
-public class " app-name "RevisionSnapshot(
+public class " app-name "RevisionSnapshot internal constructor(
   public val storeInstanceId: Long,
   public val revision: Long,
   public val mountEpoch: Long,
@@ -171,13 +179,37 @@ public class " app-name "RevisionSnapshot(
   public val modalReopenTick: Long,
   public val uiRevision: Long,
   public val tree: " app-name "Runtime.ValidatedViewTree,
-  stateAmstBytes: ByteArray,
+  private val amstState: " app-name "Runtime.AlienVal?,
+  private val amstProf: Int,
+  private val amstCaps: Long,
+  private val amstSp: Array<" app-name "Runtime.AlienBytes>?,
+  private val amstDesc: ByteArray?,
   pendingEffectsList: List<" app-name "IssuedEffect>,
-  public val lastError: Int?
+  public val lastError: Int?,
+  preCachedAmst: ByteArray? = null
 ) {
-  private val _stateAmst: ByteArray = stateAmstBytes.copyOf()
-  public val stateAmst: ByteArray get() = _stateAmst.copyOf()
+  public constructor(
+    storeInstanceId: Long, revision: Long, mountEpoch: Long, viewEpoch: Long, codeEpoch: Long,
+    modalReopenTick: Long, uiRevision: Long, tree: " app-name "Runtime.ValidatedViewTree,
+    stateAmstBytes: ByteArray, pendingEffectsList: List<" app-name "IssuedEffect>, lastError: Int?
+  ) : this(storeInstanceId, revision, mountEpoch, viewEpoch, codeEpoch, modalReopenTick, uiRevision,
+           tree, null, 0, 0L, null, null, pendingEffectsList, lastError, stateAmstBytes.copyOf())
+  @Volatile private var _stateAmstCache: ByteArray? = preCachedAmst
+  public val stateAmst: ByteArray
+    get() {
+      val cached = _stateAmstCache
+      if (cached != null) return cached.copyOf()
+      val st = amstState; val sp = amstSp; val sd = amstDesc
+      val computed = if (st != null && sp != null && sd != null) try {
+        " app-name "Runtime.amstEncode(" app-name "Runtime.ExecCtx(amstProf, amstCaps, sp), st, sd)
+      } catch (_: " app-name "Runtime.AlienTrap) { ByteArray(0) } else ByteArray(0)
+      _stateAmstCache = computed
+      return computed.copyOf()
+    }
   public val pendingEffects: List<" app-name "IssuedEffect> = java.util.Collections.unmodifiableList(java.util.ArrayList(pendingEffectsList))
+  internal fun withModalReopenTick(newTick: Long): " app-name "RevisionSnapshot =
+    " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, viewEpoch, codeEpoch, newTick, uiRevision, tree,
+      amstState, amstProf, amstCaps, amstSp, amstDesc, pendingEffects, lastError, _stateAmstCache)
 }
 
 public typealias " app-name "NativeViewSlot =
@@ -185,9 +217,10 @@ public typealias " app-name "NativeViewSlot =
 "))
 
   ;; Emit StateHolder mount/binding/row-instance tracking structures, fail-closed feature validator, and constructor.
-  (def- kt-ui-holder-a ((app-name str) (prof i64) (pol i64) (mf nc/MirFeatures)) -> str
-    (let ((vm (nc/mirfeatures-vnode-mask mf))
-          (ff (nc/mf-feature-flags mf)))
+  (def- kt-ui-holder-a ((app-name str) (prof i64) (pol i64) (mf nf/MirFeatures)) -> str
+    (let ((vm (nf/mirfeatures-vnode-mask mf))
+          (ff (nf/mf-feature-flags mf))
+          (gm (nf/mf-gesture-mask mf)))
       (cat "
 public class " app-name "StateHolder(
   private val cb: " app-name "Runtime.KernelCallbacks = " app-name "Kernel.callbacks(),
@@ -199,14 +232,16 @@ public class " app-name "StateHolder(
     private val NEXT_STORE_ID: AtomicLong = AtomicLong(1L)
     public const val SUPPORTED_VNODE_MASK: Int = " (str vm) "
     public const val SUPPORTED_FEATURE_FLAGS: Int = " (str ff) "
+    public const val SUPPORTED_GESTURE_MASK: Int = " (str gm) "
     private fun failFeat(): Nothing { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.ERR_INVALID) }
     private fun validateSupportedVNode(vn: " app-name "Runtime.AlienVNode) {
       val k = vn.kind
       if (k < 0 || k > 12 || ((SUPPORTED_VNODE_MASK shr k) and 1) == 0) failFeat()
       if ((k == 1 || k == 2) && (vn.style.layoutFlags and 3) != 0 && (SUPPORTED_FEATURE_FLAGS and 2) == 0) failFeat()
+      if (vn.jumpSeq != 0L && (SUPPORTED_FEATURE_FLAGS and 512) == 0) failFeat()
       for (b in vn.binds) {
         val ek = b.evKind
-        if ((ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && (SUPPORTED_FEATURE_FLAGS and 4) == 0) failFeat()
+        if ((ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && ((SUPPORTED_GESTURE_MASK shr ek) and 1) == 0) failFeat()
         if (k == 5 && (ek == 3 || ek == 17) && (SUPPORTED_FEATURE_FLAGS and 8) == 0) failFeat()
         if (ek == 12 && (SUPPORTED_FEATURE_FLAGS and 16) == 0) failFeat()
       }
@@ -222,7 +257,10 @@ public class " app-name "StateHolder(
     private fun validateSupportedViewTree(vt: " app-name "Runtime.ValidatedViewTree): " app-name "Runtime.ValidatedViewTree {
       if (vt.screens.isNotEmpty() && (SUPPORTED_FEATURE_FLAGS and 1) == 0) failFeat()
       vt.mainRoot?.let { validateSupportedVNode(it) }
-      for (sc in vt.screens) validateSupportedVNode(sc.root)
+      for (sc in vt.screens) {
+        if (sc.presKind < 1 || sc.presKind > 3 || ((SUPPORTED_FEATURE_FLAGS shr (sc.presKind + 9)) and 1) == 0) failFeat()
+        validateSupportedVNode(sc.root)
+      }
       return vt
     }
   }
@@ -282,11 +320,8 @@ public class " app-name "StateHolder(
   private val rowMounts: HashMap<Long, RowMountState> = HashMap()
   private val _snapshot: MutableStateFlow<" app-name "RevisionSnapshot>
   public val snapshot: StateFlow<" app-name "RevisionSnapshot>
-
-  private fun encodeDiagnosticAmst(st: " app-name "Runtime.AlienVal): ByteArray = try {
-    val dctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
-    " app-name "Runtime.amstEncode(dctx, st, cb.schemaDesc)
-  } catch (_: " app-name "Runtime.AlienTrap) { ByteArray(0) }
+  private val frozenSchemaDesc: ByteArray = cb.schemaDesc.copyOf()
+  private val frozenStrPool: Array<" app-name "Runtime.AlienBytes> = cb.strPool.copyOf()
 ")))
 
   ;; Emit StateHolder init block, node identity keys, and tree-binding collector.
@@ -299,13 +334,13 @@ public class " app-name "StateHolder(
     }
     val initial = try {
       runner.runSync {
-      val bootCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+      val bootCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
       val st = cb.entryInit(bootCtx)
-      " app-name "Runtime.amStateConforms(bootCtx, st, cb.schemaDesc)
+      " app-name "Runtime.amStateConforms(bootCtx, st, frozenSchemaDesc)
       committedState = st
       if (profile >= 1) {
         try {
-          val evCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+          val evCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
           val evFs = arrayOf<" app-name "Runtime.AlienVal>(
             " app-name "Runtime.AlienVal.IntVal(0L), " app-name "Runtime.AlienVal.IntVal(0L),
             " app-name "Runtime.AlienVal.IntVal(0L), " app-name "Runtime.AlienVal.IntVal(0L),
@@ -319,9 +354,9 @@ public class " app-name "StateHolder(
           val idBox = " app-name "Runtime.EffectIdBox(nextEffectId)
           val batch = " app-name "Runtime.AmefBatchState()
           " app-name "Runtime.collectEffects(evCtx, pr.cdr, idBox, stagedPending, batch)
-          " app-name "Runtime.amStateConforms(evCtx, pr.car, cb.schemaDesc)
+          " app-name "Runtime.amStateConforms(evCtx, pr.car, frozenSchemaDesc)
           val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(evCtx, cb.entryView(evCtx, pr.car), false, false))
-          val amst = encodeDiagnosticAmst(pr.car)
+          val snapSt = pr.car
           val issued = batch.effects.map { ef ->
             val ck = " app-name "Runtime.trackedCompletionKind(ef.kind)
             val rcpt = if (ck != null) " app-name "EffectReceipt(storeInstanceId, receiptGen, committedCodeEpoch, ef.id, ck) else null
@@ -332,19 +367,18 @@ public class " app-name "StateHolder(
           committedViewEpoch = 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
           syncBaseTreeMounts(vt, true)
           " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
-            committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, issued, null)
+            committedCodeEpoch, modalReopenTick, uiRevision, vt, snapSt, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, issued, null)
         } catch (t: " app-name "Runtime.AlienTrap) {
           committedViewEpoch = 0L; revision = 0L; uiRevision = 0L; hasCommittedTree = false
           " app-name "RevisionSnapshot(storeInstanceId, 0L, mountEpoch, 0L, committedCodeEpoch, modalReopenTick, 0L,
-            " app-name "Runtime.ValidatedViewTree(null, emptyList(), 0), ByteArray(0), emptyList(), t.code)
+            " app-name "Runtime.ValidatedViewTree(null, emptyList(), 0), null, profile, effectiveCapMask, null, null, emptyList(), t.code)
         }
       } else {
-        val viewCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+        val viewCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(viewCtx, cb.entryView(viewCtx, st), false, false))
-        val amst = encodeDiagnosticAmst(st)
         committedViewEpoch = 1L; hasCommittedTree = true; syncBaseTreeMounts(vt, true)
         " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
-          committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, emptyList(), null)
+          committedCodeEpoch, modalReopenTick, uiRevision, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null)
       }
       }
     } catch (t: Throwable) { runner.close(); throw t }
@@ -676,7 +710,7 @@ public class " app-name "StateHolder(
     val tot = liveListTotals[listId]
     if (tot == null || rowIndex < 0L || rowIndex >= tot) return Pair(" app-name "Runtime.AmStatus.ERR_INVALID, null)
     return try {
-      val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+      val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
       val rv = rfn(ctx, committedState, " app-name "Runtime.AlienVal.IntVal(listId), " app-name "Runtime.AlienVal.IntVal(rowIndex))
       if (rv !is " app-name "Runtime.AlienVal.VNodeVal) throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.ERR_INVALID)
       val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, rv, true, false))
@@ -1029,9 +1063,7 @@ public class " app-name "StateHolder(
       if (stillTop != null && stillTop.screenId == screenId &&
         baseMounts[nodeIdentKey(\"S${stillTop.screenId}\", stillTop.root)] == rootMountId) {
         modalReopenTick += 1L
-        _snapshot.value = " app-name "RevisionSnapshot(after.storeInstanceId, after.revision, after.mountEpoch,
-          after.viewEpoch, after.codeEpoch, modalReopenTick, after.uiRevision, after.tree,
-          after.stateAmst, after.pendingEffects, after.lastError)
+        _snapshot.value = after.withModalReopenTick(modalReopenTick)
       }
     }
     return rc
@@ -1215,14 +1247,14 @@ public class " app-name "StateHolder(
   private fun applyViewportTurn(hasNonzeroInsets: Boolean): Int {
     val result = runner.runSync {
       try {
-        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, committedState), false, hasNonzeroInsets))
-        val amst = encodeDiagnosticAmst(committedState)
+        val snapSt = committedState
         revision += 1L; hasCommittedTree = true
         val mountsChanged = syncBaseTreeMounts(vt, false)
         if (mountsChanged) uiRevision += 1L
         val snap = " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
-          committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, emptyList(), null)
+          committedCodeEpoch, modalReopenTick, uiRevision, vt, snapSt, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null)
         Pair(" app-name "Runtime.AmStatus.OK, snap)
       } catch (t: " app-name "Runtime.AlienTrap) {
         Pair(t.code, null)
@@ -1242,7 +1274,7 @@ public class " app-name "StateHolder(
   ): Int {
     val result = runner.runSync {
       try {
-        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val f7: " app-name "Runtime.AlienVal = if (evKind == 4 || evKind == 9 || evKind == 14 || evKind == 18) {
           " app-name "Runtime.mkStr(ctx, " app-name "Runtime.encodeUtf8Strict(text), false)
         } else " app-name "Runtime.AlienVal.NilVal
@@ -1262,9 +1294,9 @@ public class " app-name "StateHolder(
         val idBox = " app-name "Runtime.EffectIdBox(nextEffectId)
         val batch = " app-name "Runtime.AmefBatchState()
         " app-name "Runtime.collectEffects(ctx, pr.cdr, idBox, stagedPending, batch)
-        " app-name "Runtime.amStateConforms(ctx, pr.car, cb.schemaDesc)
+        " app-name "Runtime.amStateConforms(ctx, pr.car, frozenSchemaDesc)
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, pr.car), false, hasNonzeroInsets))
-        val amst = encodeDiagnosticAmst(pr.car)
+        val snapSt = pr.car
         val issued = batch.effects.map { ef ->
           val ck = " app-name "Runtime.trackedCompletionKind(ef.kind)
           val rcpt = if (ck != null) " app-name "EffectReceipt(storeInstanceId, receiptGen, committedCodeEpoch, ef.id, ck) else null
@@ -1277,7 +1309,7 @@ public class " app-name "StateHolder(
         val mountsChanged = syncBaseTreeMounts(vt, false)
         if (evKind != 13 || mountsChanged) uiRevision += 1L
         val snap = " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
-          committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, issued, null)
+          committedCodeEpoch, modalReopenTick, uiRevision, vt, snapSt, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, issued, null)
         Pair(" app-name "Runtime.AmStatus.OK, snap)
       } catch (t: " app-name "Runtime.AlienTrap) {
         Pair(t.code, null)
@@ -1345,20 +1377,19 @@ public class " app-name "StateHolder(
     }
     val res = runner.runSync {
       try {
-        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+        val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val hdr = " app-name "Runtime.amstHeader(amstBytes)
-        val stagedState = if (hdr.desc.contentEquals(cb.schemaDesc)) {
-          val st = " app-name "Runtime.amstDecodeDirect(ctx, amstBytes, cb.schemaDesc)
-          " app-name "Runtime.amStateConforms(ctx, st, cb.schemaDesc); st
+        val stagedState = if (hdr.desc.contentEquals(frozenSchemaDesc)) {
+          val st = " app-name "Runtime.amstDecodeDirect(ctx, amstBytes, frozenSchemaDesc)
+          " app-name "Runtime.amStateConforms(ctx, st, frozenSchemaDesc); st
         } else {
           val mfn = cb.entryMigrate ?: return@runSync Pair(" app-name "Runtime.AmStatus.ERR_SCHEMA_MISMATCH, null)
           val amstVal = " app-name "Runtime.amstDecodeAmstVal(ctx, amstBytes)
           val hex = " app-name "Runtime.mkStr(ctx, " app-name "Runtime.u64ToHexLower(hdr.schemaHash).toByteArray(Charsets.UTF_8), false)
           val ns = mfn(ctx, amstVal, hex)
-          " app-name "Runtime.amStateConforms(ctx, ns, cb.schemaDesc); ns
+          " app-name "Runtime.amStateConforms(ctx, ns, frozenSchemaDesc); ns
         }
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, stagedState), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))
-        val amst = encodeDiagnosticAmst(stagedState)
         committedState = stagedState; hasCommittedTree = true
         committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
         committedCodeEpoch += 1L; receiptGen += 1L; revision += 1L; uiRevision += 1L; mountEpoch += 1L
@@ -1366,7 +1397,7 @@ public class " app-name "StateHolder(
         resetScrollStateOnEpochBump()
         syncBaseTreeMounts(vt, true)
         Pair(" app-name "Runtime.AmStatus.OK, " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
-          committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, emptyList(), null))
+          committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, stagedState, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
       } catch (t: " app-name "Runtime.AlienTrap) { Pair(t.code, null) }
     }
     res.second?.let { _snapshot.value = it }
@@ -1396,11 +1427,10 @@ public class " app-name "StateHolder(
     val rc = try {
       val res = runner.runSync {
         try {
-          val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, cb.strPool)
+          val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
           val st = cb.entryInit(ctx)
-          " app-name "Runtime.amStateConforms(ctx, st, cb.schemaDesc)
+          " app-name "Runtime.amStateConforms(ctx, st, frozenSchemaDesc)
           val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, st), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))
-          val amst = encodeDiagnosticAmst(st)
           committedState = st; hasCommittedTree = true
           committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
           receiptGen += 1L; revision += 1L; uiRevision += 1L; mountEpoch += 1L
@@ -1408,7 +1438,7 @@ public class " app-name "StateHolder(
           resetScrollStateOnEpochBump()
           syncBaseTreeMounts(vt, true)
           Pair(" app-name "Runtime.AmStatus.OK, " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
-            committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, amst, emptyList(), null))
+            committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
         } catch (t: " app-name "Runtime.AlienTrap) { Pair(t.code, null) }
       }
       res.second?.let { _snapshot.value = it }
@@ -1822,66 +1852,6 @@ private fun " app-name "SlidePaneHost(
 }
 "))
 
-  ;; Emit Material 3 double-tap-capable Button Surface helper with full accessibility.
-  (def- kt-ui-compose-dt-btn ((app-name str)) -> str
-    (cat "
-@Composable
-private fun " app-name "RenderDoubleTapButton(
-  vn: " app-name "Runtime.AlienVNode, mountId: Long, mod: Modifier, enabled: Boolean, a11yHidden: Boolean,
-  tapHid: Long, binc: Long?, btnInt: MutableInteractionSource, btnPad: PaddingValues,
-  rowInstanceId: Long?, holder: " app-name "StateHolder, snap: " app-name "RevisionSnapshot
-) {
-  val cols = ButtonDefaults.buttonColors()
-  val bgCol = if (enabled) cols.containerColor else cols.disabledContainerColor
-  val fgCol = if (enabled) cols.contentColor else cols.disabledContentColor
-  val dtHid = " app-name "FindBind(vn, 17)
-  val dtInc = if (dtHid != 0L) holder.lookupBindInc(mountId, 17, dtHid, rowInstanceId) else null
-  val lpHid = " app-name "FindBind(vn, 3)
-  val lpInc = if (lpHid != 0L) holder.lookupBindInc(mountId, 3, lpHid, rowInstanceId) else null
-  val onAct: () -> Unit = {
-    if (enabled && tapHid != 0L) holder.dispatchUI(2, mountId, tapHid, expectedRevision = null,
-      rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
-      expectedBindingIncarnation = binc, expectedMountEpoch = snap.mountEpoch)
-  }
-  val onDtAct: () -> Unit = {
-    if (enabled && dtHid != 0L) holder.dispatchUI(17, mountId, dtHid, arg0 = 0L, arg2 = 0, expectedRevision = null,
-      rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
-      expectedBindingIncarnation = dtInc, expectedMountEpoch = snap.mountEpoch)
-  }
-  val onLpAct: () -> Unit = {
-    if (enabled && lpHid != 0L) holder.dispatchUI(3, mountId, lpHid, expectedRevision = null,
-      rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
-      expectedBindingIncarnation = lpInc, expectedMountEpoch = snap.mountEpoch)
-  }
-  var bMod = mod
-  if (!a11yHidden) {
-    bMod = bMod.semantics(mergeDescendants = true) {
-      role = Role.Button
-      if (!enabled) {
-        disabled()
-      } else {
-        if (tapHid != 0L) onClick(action = { onAct(); true })
-        else if (dtHid != 0L) onClick(label = \"Double tap\", action = { onDtAct(); true })
-        if (dtHid != 0L && tapHid != 0L) customActions = listOf(CustomAccessibilityAction(\"Double tap\") { onDtAct(); true })
-        if (lpHid != 0L) onLongClick(label = \"Long press\", action = { onLpAct(); true })
-      }
-    }
-  }
-  val btnActKey = listOf(mountId, snap.mountEpoch, tapHid, binc, dtHid, dtInc, lpHid, lpInc)
-  bMod = bMod." app-name "FocusableActivate(enabled = enabled, interactionSource = btnInt, bindingKey = btnActKey) {
-    if (tapHid != 0L) onAct() else if (dtHid != 0L) onDtAct() else onLpAct()
-  }
-  Surface(shape = ButtonDefaults.shape, color = bgCol, contentColor = fgCol, modifier = bMod) {
-    Box(
-      modifier = Modifier.indication(btnInt, LocalIndication.current)
-        .defaultMinSize(minWidth = ButtonDefaults.MinWidth, minHeight = ButtonDefaults.MinHeight)
-        .padding(btnPad),
-      contentAlignment = Alignment.Center
-    ) { ProvideTextStyle(MaterialTheme.typography.labelLarge) { Text(" app-name "FindStrProp(vn, 100)) } }
-  }
-}
-"))
-
   ;; Emit Material 3 unified Switch helper with tap/double-tap/long-press accessibility.
   (def- kt-ui-compose-switch ((app-name str)) -> str
     (cat "
@@ -1953,40 +1923,43 @@ private fun " app-name "RenderSwitch(
 "))
 
   ;; Emit the Jetpack Compose Material 3 <AppName>Ui.kt source tailored to MirFeatures mf.
-  (def emit-kotlin-ui-for ((app-name str) (pkg str) (prof i64) (pol i64) (mf nc/MirFeatures)) -> str
-    (let* ((has-img (nc/mf-has-vnode? mf 7))
-           (has-nat (nc/mf-has-vnode? mf 12))
-           (has-btn (nc/mf-has-vnode? mf 5))
-           (has-dt-btn (and has-btn (or (nc/mf-has-event? mf 17) (nc/mf-has-event? mf 3))))
-           (has-tog (nc/mf-has-vnode? mf 10))
-           (has-pres (nc/mirfeatures-has-present mf))
-           (has-slide (nc/mf-has-slide-pane? mf)))
-      (bytes-concat
-       (list (kt-ui-imports-a pkg mf)
-             (kt-ui-imports-b mf)
-             (kt-ui-snapshot-types app-name)
-             (kt-ui-holder-a app-name prof pol mf)
-             (kt-ui-holder-init app-name)
-             (kt-ui-holder-mounts app-name)
-             (kt-ui-holder-b app-name)
-             (kt-ui-holder-b2 app-name)
-             (kt-ui-holder-dispatch app-name)
-             (if (nc/mf-has-vnode? mf 8) (kt-ui-holder-dispatch-sv app-name) "")
-             (if (or (nc/mf-has-vnode? mf 8) (nc/mf-has-vnode? mf 9)) (kt-ui-holder-scroll app-name) "")
-             (kt-ui-holder-dispatch-b app-name)
-             (kt-ui-holder-dispatch-sw app-name)
-             (kt-ui-holder-receipts app-name)
-             (kt-ui-holder-c app-name)
-             (kt-ui-holder-migrate app-name)
-             (if has-img (kt-ui-image-loader app-name) "")
-             (if has-img (kt-ui-image-loader-io app-name) "")
-             (kuc/emit-kotlin-compose-views-for app-name mf)
-             (if has-dt-btn (kt-ui-compose-dt-btn app-name) "")
-             (if has-tog (kt-ui-compose-switch app-name) "")
-             (if has-slide (kt-ui-slide-specs app-name) "")
-             (if has-pres (kt-ui-nav-host app-name has-nat has-img) "")
-             (if has-slide (kt-ui-slide-pane app-name) "")))))
+  (def emit-kotlin-ui-for ((app-name str) (pkg str) (prof i64) (pol i64) (mf nf/MirFeatures)) -> str
+    (if (nf/mf-can-noop-fast? mf)
+      (kum/emit-kotlin-noop-ui app-name pkg prof pol mf)
+      (let* ((has-img (nf/mf-has-vnode? mf 7))
+             (has-nat (nf/mf-has-vnode? mf 12))
+             (has-dt-btn (nf/mf-has-dt-btn? mf))
+             (has-tog (nf/mf-has-vnode? mf 10))
+             (has-nav (nf/mf-has-pres-kind? mf 1))
+             (has-slide (nf/mf-has-slide-pane? mf)))
+        (bytes-concat
+         (list (kt-ui-imports-a pkg mf)
+               (kt-ui-imports-b mf)
+               (kt-ui-snapshot-types app-name)
+               (kt-ui-holder-a app-name prof pol mf)
+               (kt-ui-holder-init app-name)
+               (kt-ui-holder-mounts app-name)
+               (kt-ui-holder-b app-name)
+               (kt-ui-holder-b2 app-name)
+               (kt-ui-holder-dispatch app-name)
+               (if (nf/mf-has-vnode? mf 8) (kt-ui-holder-dispatch-sv app-name) "")
+               (if (or (nf/mf-has-vnode? mf 8) (nf/mf-has-vnode? mf 9)) (kt-ui-holder-scroll app-name) "")
+               (kt-ui-holder-dispatch-b app-name)
+               (kt-ui-holder-dispatch-sw app-name)
+               (kt-ui-holder-receipts app-name)
+               (kt-ui-holder-c app-name)
+               (kt-ui-holder-migrate app-name)
+               (if has-img (kt-ui-image-loader app-name) "")
+               (if has-img (kt-ui-image-loader-io app-name) "")
+               (kuc/emit-kotlin-compose-views-for app-name mf)
+               (kum/emit-kotlin-scroll-views app-name mf)
+               (kum/emit-kotlin-app-entry app-name)
+               (if has-dt-btn (kum/emit-kotlin-dt-btn app-name) "")
+               (if has-tog (kt-ui-compose-switch app-name) "")
+               (if has-slide (kt-ui-slide-specs app-name) "")
+               (if has-nav (kt-ui-nav-host app-name has-nat has-img) "")
+               (if has-slide (kt-ui-slide-pane app-name) ""))))))
 
   ;; Emit the complete Jetpack Compose Material 3 <AppName>Ui.kt file source.
   (def emit-kotlin-ui ((app-name str) (pkg str) (prof i64) (pol i64)) -> str
-    (emit-kotlin-ui-for app-name pkg prof pol (nc/mf-all-features))))
+    (emit-kotlin-ui-for app-name pkg prof pol (nf/mf-all-features))))
