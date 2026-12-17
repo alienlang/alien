@@ -60,13 +60,14 @@
 (def xcl-a64-dpi ((w i64))
   (let ((rd (fxand w 31)) (rn (xcl-ab w 5 5)) (k (xcl-ab w 23 3)) (s (fx= (xcl-ab w 29 1) 1)))
     (cond
-      ((fx< k 2) (xcl-ins 4 12 (xcl-az rd) nil (vec -2 -1 0 0 0 1) -1 (if (fx= (xcl-ab w 31 1) 1) "adrp" "adr")))
+      ((fx< k 2) (xcl-ins 4 12 (xcl-az rd) nil (vec -2 -1 0 8 0 1) -1 (if (fx= (xcl-ab w 31 1) 1) "adrp" "adr")))
       ((fx= k 2)
-       (let* ((imm (fxshl (xcl-ab w 10 12) (if (fx= (xcl-ab w 22 1) 1) 12 0))) (sub (fx= (xcl-ab w 30 1) 1))
+       (let* ((sh (fx= (xcl-ab w 22 1) 1))
+              (imm (fxshl (xcl-ab w 10 12) (if sh 12 0))) (sub (fx= (xcl-ab w 30 1) 1))
               (sf (fx= (xcl-ab w 31 1) 1))
               (ds (if s (cons 80 (xcl-az rd)) (list rd)))
               (ins (if sf
-                     (vec-set (xcl-ins 4 11 ds (list rn) nil -1 (if sub "sub" "add")) 9 (if sub (fx- 0 imm) imm))
+                     (vec-set (xcl-ins 4 11 ds (list rn) nil -1 (cond (sub "sub") (s "adds") (sh "add-s12") (t "add"))) 9 (if sub (fx- 0 imm) imm))
                      (xcl-a4 ds (list rn) (if sub "sub" "add")))))
          (if (and s sub (fx= rd 31) (not (fx= rn 31)) sf) (vec-set ins 10 (vec rn -1 imm)) ins)))
       ((fx= k 4)
