@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 97-case negative self-tests (--self-test).
+;;; automated 102-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -456,7 +456,9 @@
 ;; Replaces first occurrence of old with new in s.
 (def- replace-once ((s str) (old str) (new str)) -> str
   (let ((hit (s/index-of s old)))
-    (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+    (if (fx< hit 0)
+      (error (cat "check-media-extraction self-test: replace-once target not found: " old))
+      (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
 
 ;; Prints the first failing self-test assertion message in cases ((cons ok? msg) ...) and returns 1, or 0 if all pass.
 (def- first-fail ((cases (list (pair bool str)))) -> i64 !io
@@ -631,11 +633,12 @@
 (def- vp8-prefix-lf-list? ((xs (list any))) -> bool
   (cond ((null xs) nil) ((vp8-prefix-lf-ok? (car xs)) t) (t (vp8-prefix-lf-list? (cdr xs)))))
 
-;; True iff s is a valid Alien pattern variable binder (starts with ASCII letter, not nil/t/_ or literal).
+;; True iff s is a valid Alien pattern variable binder (lowercase a-z or '_' prefix, not nil/t/_ or qualified/ctor).
 (def- ident-var? ((s any)) -> bool
   (and (stringp s) (fx> (len s) 0) (not (equal s "nil")) (not (equal s "t")) (not (equal s "_"))
+       (fx< (s/index-of s "/") 0)
        (let ((b (byte s 0)))
-         (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))))
+         (or (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))))
 
 ;; True iff arm is an exhaustive ((res/Err <var>) (res/Err <var>)) forwarding arm (rejects literals, nil/t/nums, drops).
 (def- err-arm-forwards? ((arm any)) -> bool
@@ -1045,7 +1048,7 @@
                               (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 !io
   (let* (;; 65) GIF read-header sentinel=0 bypass (routing dims-ok through (bytes (if dims-ok ... 0)))
          (gd65 (replace-once gd
-                 "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err \"gif: invalid screen or truncated color table\")\n            (let* ((bytes (fx* (fx* w h) 4))"
+                 "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err err-scr)\n            (let* ((bytes (fx* (fx* w h) 4))"
                  "(let* ((dims-ok (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim) (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))) (bytes (if dims-ok (fx* (fx* w h) 4) 0))"))
          (gd65b (replace-once gd65 "bg-idx first (compute-fold-budget n lim) lim))))))))))" "bg-idx first (compute-fold-budget n lim) lim)))))))))"))
          (miss65 (check-gif-bmp-caller-links gl gd65b br bd))
@@ -1218,29 +1221,84 @@
                  (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss94) " 94: GIF read-header outer early Ok branch was accepted")))))
     (if (fx= rc 0) (run-self-test-r1-final gl gd br bd jp jt mt vp8) rc)))
 
-;; Runs final R1 seal negative self-tests (cases 95..97): JPEG outer cond early Ok, non-ident Err binders (5/nil/t),
-;; and GIF post-w/h early Ok before screen-dims guard.
+;; Runs final seal negative self-tests (cases 95..102): JPEG outer cond early Ok, non-ident Err binders,
+;; GIF post-w/h early Ok, match irrefutable _var vs refutable nullary ADT ctors, and exact-guard-dom polarity/witnesses.
 (def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 !io
   (let* (;; 95) JPEG parse-sof-core early Ok clause inserted in enclosing cond before g-res
          (jp95 (replace-once jp "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))"
                              "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))\n             ((and (not use-lim) prog (fx= mwb 0)) (res/Ok st))"))
          (miss95 (check-w13-caller-links jp95 jt mt vp8))
-         ;; 96) err-arm-forwards? rejects non-ident literal binders 5, nil, t
+         ;; 96) err-arm-forwards? rejects non-ident literal binders 5, nil, t and accepts e, _e
          (lit-rej (and (not (err-arm-forwards? (list (list "res/Err" "5") (list "res/Err" "5"))))
                        (not (err-arm-forwards? (list (list "res/Err" "nil") (list "res/Err" "nil"))))
                        (not (err-arm-forwards? (list (list "res/Err" "t") (list "res/Err" "t"))))
-                       (err-arm-forwards? (list (list "res/Err" "e") (list "res/Err" "e")))))
+                       (err-arm-forwards? (list (list "res/Err" "e") (list "res/Err" "e")))
+                       (err-arm-forwards? (list (list "res/Err" "_e") (list "res/Err" "_e")))))
          ;; 97) GIF read-header early Ok inserted after w/h are bound but before screen-dims guard
          (gd97 (replace-once gd "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"
                              "(if (fx= n 99) (res/Ok (make-header s n 1 1 0 (i64-vec-make 0 0) (u8-vec-make 0 0) 0 -1 13 0 lim))\n            (if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim) (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"))
          (gd97b (replace-once gd97 "bg-idx first (compute-fold-budget n lim) lim))))))))))" "bg-idx first (compute-fold-budget n lim) lim)))))))))))"))
          (miss97 (check-gif-bmp-caller-links gl gd97b br bd))
+         ;; 98) parse-sof-core-prog-match? stops at irrefutable _unused binder so dead trailing _ arm cannot witness
+         (g-w (list "let*" (list (list "g-res" (list "if" "use-lim" (list "res/Ok" "0")
+                                                     (list "match" (list "if" (list "fx<" "mwb" "0") (list "res/Ok" "0")
+                                                                         (list "check-comp-words-sum" "0" "nf" "prog" "hs" "vs" "mcols" "mrows" "0"))
+                                                           (list (list "res/Err" "e") (list "res/Err" "e"))
+                                                           (list (list "res/Ok" "tot-blks")
+                                                                 (list "if" (list "p") (list "res/Err" "bad") (list "res/Ok" "0")))))))
+                    (list "match" "g-res" (list (list "res/Err" "e") (list "res/Err" "e")) (list (list "res/Ok" "x") (list "res/Ok" "x")))))
+         (m98-rej (not (parse-sof-core-prog-guard-ok?
+                         (list "match" "tag" (list "_unused" (list "res/Err" "e")) (list "_" g-w))
+                         (list "p") (list "use-lim" "prog" "mwb"))))
+         ;; 99) parse-sof-core-prog-match? does NOT treat nullary ADT ctors (res/None, None) as irrefutable
+         (m99-ok (and (not (parse-sof-core-prog-guard-ok?
+                             (list "match" "opt" (list (list "res/Some" "v") g-w) (list "res/None" (list "res/Err" "e"))
+                                   (list (list "res/Other" "y") (list "res/Ok" "st")))
+                             (list "p") (list "use-lim" "prog" "mwb")))
+                      (parse-sof-core-prog-guard-ok?
+                        (list "match" "opt" (list "res/None" (list "res/Err" "e")) (list (list "res/Some" "v") g-w))
+                        (list "p") (list "use-lim" "prog" "mwb"))))
+         ;; 100) err-arm-forwards? rejects refutable nullary ADT ctors res/None and None
+         (ctor-rej (and (not (err-arm-forwards? (list (list "res/Err" "res/None") (list "res/Err" "res/None"))))
+                        (not (err-arm-forwards? (list (list "res/Err" "None") (list "res/Err" "None"))))))
+         ;; 101) exact-guard-prov? accepts equivalent positive-polarity cond, rejects dead-let-guard + err-if and 1-clause cond
+         (dom-ok (and (ast/exact-guard-prov?
+                        (list "let*" (list (list "w" (list "u16" "s")))
+                              (list "cond" (list (list "ok?" "w") (list "res/Ok" "w")) (list "t" (list "res/Err" "e"))))
+                        (list "ok?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'neg-then)
+                      (not (ast/exact-guard-prov?
+                             (list "let*" (list (list "w" (list "u16" "s")))
+                                   (list "cond" (list (list "not" (list "ok?" "w")) (list "res/Err" "e"))))
+                             (list "ok?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'neg-then))
+                      (not (ast/exact-guard-prov?
+                             (list "let*" (list (list "w" (list "u16" "s")))
+                                   (list "let" (list (list "d" (list "if" (list "not" (list "ok?" "w")) (list "res/Err" "e") (list "res/Ok" "1"))))
+                                         (list "if" (list "fx=" "n" "1") (list "res/Err" "d") (list "res/Err" "e2"))))
+                             (list "ok?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'neg-then))))
+         ;; 102) equivalent polarity accepted for both 'neg-then and 'then (if and cond)
+         (pos-ok (and (ast/exact-guard-prov?
+                        (list "let*" (list (list "w" (list "u16" "s")))
+                              (list "if" (list "ok?" "w") (list "res/Ok" "w") (list "res/Err" "e")))
+                        (list "ok?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'neg-then)
+                      (ast/exact-guard-prov?
+                        (list "let*" (list (list "w" (list "u16" "s")))
+                              (list "if" (list "not" (list "bad?" "w")) (list "res/Ok" "w") (list "res/Err" "e")))
+                        (list "bad?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'then)
+                      (ast/exact-guard-prov?
+                        (list "let*" (list (list "w" (list "u16" "s")))
+                              (list "cond" (list (list "not" (list "bad?" "w")) (list "res/Ok" "w")) (list "t" (list "res/Err" "e"))))
+                        (list "bad?" "w") (list "s") (list (list "w" (list "u16" "s"))) 'then)))
          (rc (first-fail
                (list
                  (cons (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss95) " 95: JPEG parse-sof-core outer cond early Ok was accepted")
-                 (cons lit-rej " 96: err-arm-forwards? accepted non-ident literal binder (5/nil/t)")
-                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss97) " 97: GIF read-header post-w/h early Ok before dims guard was accepted")))))
-    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=97") 0) rc)))
+                 (cons lit-rej " 96: err-arm-forwards? accepted non-ident literal binder (5/nil/t) or rejected _e")
+                 (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss97) " 97: GIF read-header post-w/h early Ok before dims guard was accepted")
+                 (cons m98-rej " 98: parse-sof-core-prog-match? walked past irrefutable _unused arm into dead trailing witness")
+                 (cons m99-ok " 99: parse-sof-core-prog-match? treated refutable nullary ADT ctor res/None as irrefutable")
+                 (cons ctor-rej " 100: err-arm-forwards? accepted refutable nullary ADT ctor (res/None / None)")
+                 (cons dom-ok " 101: exact-guard-prov? failed positive-polarity cond or accepted non-dominating err-if")
+                 (cons pos-ok " 102: exact-guard-prov? rejected equivalent positive-polarity if guard")))))
+    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=102") 0) rc)))
 
 ;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64), then R1 audit tests (cases 65..80).
 (def- run-self-test-gif-bmp ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)

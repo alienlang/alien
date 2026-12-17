@@ -1044,7 +1044,7 @@
                   (neg? (equal test (list "not" pat)))
                   (match-ok (cond
                               ((eq req-err 'none) (or pos? neg?))
-                              ((eq req-err 'then) (and pos? (err-expr? br1)))
+                              ((eq req-err 'then) (or (and pos? (err-expr? br1)) (and neg? (err-expr? br2))))
                               (t (or (and neg? (err-expr? br1)) (and pos? (err-expr? br2)))))))
              (or (and match-ok (not (equal br1 br2)))
                  (and (not (eq ct 'false)) (exact-guard-unshadowed? br1 pat prot req-err))
@@ -1107,7 +1107,8 @@
              (neg? (equal test (list "not" pat)))
              (match-ok (cond
                          ((eq req-err 'none) (and (or pos? neg?) (not (equal br0 br1))))
-                         ((eq req-err 'then) (and pos? (err-expr? (last-elem br0)) (not (equal br0 br1))))
+                         ((eq req-err 'then) (or (and pos? (err-expr? (last-elem br0)) (not (equal br0 br1)))
+                                                 (and neg? (not (err-expr? (last-elem br0))) (cond-all-reject? rest))))
                          (t (or (and neg? (err-expr? (last-elem br0)) (not (equal br0 br1)))
                                 (and pos? (not (err-expr? (last-elem br0))) (cond-all-reject? rest)))))))
         (cond
@@ -1127,45 +1128,48 @@
 
   ;; Universal post-provenance guard dominance: every reachable branch must return Err or pass the exact pat -> Err guard.
   (def- exact-guard-dom? ((e any) (pat any) (prot (list str)) (req-err sym)) -> bool
-    (cond
-      ((err-expr? e) t)
-      ((not (pairp e)) nil)
-      (t (let ((hd (car e)) (tl (cdr e)))
-           (cond
-             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-              (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
-                (cond
-                  ((and (eq req-err 'neg-then)
-                        (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  ((and (eq req-err 'then)
-                        (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  (t (let* ((ct (const-truth test))
-                            (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
-                            (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
-                            (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
-                            (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
-                       (and ok1 ok2 (or w1 w2)))))))
-             ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
-             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
-              (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
-             ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
-             (t nil))))))
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+           (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
+             (cond
+               ((and (eq req-err 'neg-then)
+                     (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               ((and (eq req-err 'then)
+                     (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               (t (let* ((ct (const-truth test))
+                         (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
+                         (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
+                         (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
+                         (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
+                    (and ok1 ok2 (or w1 w2)))))))
+          ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
+          ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+           (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
+          ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
+          (t nil)))))
 
   ;; Universal cond helper for exact-guard-dom?.
   (def- exact-guard-dom-cond? ((clauses (list any)) (pat any) (prot (list str)) (req-err sym) (seen bool)) -> bool
     (if (null clauses)
       seen
-      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+      (let* ((cl (car clauses)) (rest (cdr clauses)) (test (if (pairp cl) (car cl) nil))
              (body (if (pairp cl) (cdr cl) nil)) (last-b (last-elem body)) (ct (const-truth test)))
         (cond
-          ((eq ct 'false) (exact-guard-dom-cond? (cdr clauses) pat prot req-err seen))
-          ((and (eq req-err 'neg-then) (equal test (list "not" pat)) (err-expr? last-b)) t)
-          ((and (eq req-err 'then) (equal test pat) (err-expr? last-b)) t)
+          ((eq ct 'false) (exact-guard-dom-cond? rest pat prot req-err seen))
+          ((and (eq req-err 'neg-then)
+                (or (and (equal test (list "not" pat)) (err-expr? last-b) (not (null rest)))
+                    (and (equal test pat) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
+          ((and (eq req-err 'then)
+                (or (and (equal test pat) (err-expr? last-b) (not (null rest)))
+                    (and (equal test (list "not" pat)) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
           ((eq ct 'true) (let ((w (exact-guard-dom? last-b pat prot req-err))) (and (or (err-expr? last-b) w) (or seen w))))
           (t (let ((w (exact-guard-dom? last-b pat prot req-err)))
-               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? (cdr clauses) pat prot req-err (or seen w)))))))))
+               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? rest pat prot req-err (or seen w)))))))))
 
   ;; True iff exact predicate guard pat holds (with req-err polarity) after every (var rhs) in prov is bound verbatim
   ;; in enclosing let* without shadowing any variable in prot (verified prov vars are added to prot).
