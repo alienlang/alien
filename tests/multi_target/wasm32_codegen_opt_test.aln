@@ -1456,6 +1456,171 @@
       (fx+ (run-u24-xqp-align-one alien js tdir 6 node bun)
         (run-u24-xqp-align-one alien js tdir 7 node bun)))))
 
+;; Verify Wave 7: packed `$g_act`, pure `hloop` host-call hoisting (grow + trap + nested re-entry + reset recovery),
+;; dead `shl32+ashr32` / `extend32_s` elimination, non-self-recursive loop swp fix, and unboxed `f64`/`f32` extern-c.
+(def- run-wave7-suite ((alien str) (tdir str) node bun) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "w7_host.aln"))
+         (js (sh/path-join tdir "w7_host.js"))
+         (wf (sh/path-join tdir "w7_fast.wasm"))
+         (we (sh/path-join tdir "w7_emb.wasm"))
+         (weh (sh/path-join tdir "w7_eh.wasm"))
+         (tsrc (sh/path-join tdir "w7_try.aln"))
+         (tjs (sh/path-join tdir "w7_try.js"))
+         (tw (sh/path-join tdir "w7_try.wasm"))
+         (_w1 (write-file src
+                (cat "(extern-c h-now \"now\" () -> i32)\n"
+                     "(extern-c h-xf \"xform\" ((a i32) (b f64) (c f32) (d f64)) -> i32)\n"
+                     "(def- loop-k1 ((i i64) (n i64) (acc i64)) -> i64 !ffi\n"
+                     "  (if (fx>= i n) acc\n"
+                     "    (loop-k1 (fx+ i 1) n (fxand (fx+ (fx* acc 31) (h-now)) 2147483647))))\n"
+                     "(def- loop-k2 ((i i64) (n i64) (acc i64)) -> i64 !ffi\n"
+                     "  (if (fx>= i n) acc\n"
+                     "    (let ((x (f64 i)))\n"
+                     "      (loop-k2 (fx+ i 1) n (fxand (fx+ (fx* acc 31) (h-xf i x (* x 0.5) (+ x 1.25))) 2147483647)))))\n"
+                     "(def vab-k1 ((n i64)) -> i64 !ffi\n"
+                     "  (let* ((r (loop-k1 0 n 0))\n"
+                     "         (v (i32-vec-make 16 r)))\n"
+                     "    (i32-vec-ref v 15)))\n"
+                     "(def vab-k2 ((n i64)) -> i64 !ffi (loop-k2 0 n 0))\n"
+                     "(def vab-k2-dyn ((x any)) -> i64 !ffi (h-xf 7 x x x))\n"
+                     "(def e-boom () -> i64 (error \"w7-boom\"))\n"
+                     "(export-c \"vab_k1\" vab-k1 ((n i32)) -> i32)\n"
+                     "(export-c \"vab_k2\" vab-k2 ((n i32)) -> i32)\n"
+                     "(export-c \"vab_k2_dyn\" vab-k2-dyn ((x i32)) -> i32)\n"
+                     "(export-c \"e_boom\" e-boom () -> i32)\n")))
+         (_w1b (write-file tsrc
+                (cat "(extern-c h1 \"h1\" () -> i32)\n"
+                     "(extern-c h2 \"h2\" () -> i32)\n"
+                     "(extern-c h3 \"h3\" () -> i32)\n"
+                     "(def e3 () -> i64 999)\n"
+                     "(def e2 () -> i64 (!ffi !try)\n"
+                     "  (let* ((_c (xa-try (lambda () (let ((_a (h2))) (error \"boom\")))))\n"
+                     "         (v2 (vec-make 4 55))\n"
+                     "         (_b (h3))\n"
+                     "         (j1 (vec-make 4 1110))\n"
+                     "         (j2 (vec-make 4 1221)))\n"
+                     "    (fx+ (fx* (vec-ref v2 0) 1000) (fx+ (vec-ref j1 0) (vec-ref j2 0)))))\n"
+                     "(def e1 () -> i64 !ffi (fx+ (h1) 77))\n"
+                     "(export-c \"e1\" e1 () -> i32)\n"
+                     "(export-c \"e2\" e2 () -> i32)\n"
+                     "(export-c \"e3\" e3 () -> i32)\n")))
+         (_w2b (write-file tjs
+                (cat "const fs = require('node:fs');\n"
+                     "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                     "let inst = null;\n"
+                     "inst = new WebAssembly.Instance(mod, { env: {\n"
+                     "  h1: () => inst.exports.e2(),\n"
+                     "  h2: () => { inst.exports.alien_wasm_reset(); return 0; },\n"
+                     "  h3: () => inst.exports.e3()\n"
+                     "} });\n"
+                     "inst.exports.alien_wasm_gc_stress(1);\n"
+                     "const r = inst.exports.e1();\n"
+                     "console.log(r === 57408 ? 'W7TRY_OK' : ('W7TRY_FAIL:' + r));\n")))
+         (_w2 (write-file js
+                (cat "const fs = require('node:fs');\n"
+                     "const buf = fs.readFileSync(process.argv[2]);\n"
+                     "const audit = process.argv[3] === 'audit';\n"
+                     "let inst = null, step = 0, nested = false;\n"
+                     "const mod = new WebAssembly.Module(buf);\n"
+                     "inst = new WebAssembly.Instance(mod, { env: {\n"
+                     "  now: () => {\n"
+                     "    if (nested) return 3;\n"
+                     "    const s = step++;\n"
+                     "    if (s === 4) { const p = inst.exports.alien_wasm_alloc(64); inst.exports.alien_wasm_free(p, 64); inst.exports.memory.grow(2); return 11; }\n"
+                     "    if (s === 5) { try { inst.exports.e_boom(); } catch (_) {} return -2147483648; }\n"
+                     "    if (s === 6) { nested = true; const r = inst.exports.vab_k1(3); nested = false; return r; }\n"
+                     "    if (s === 7) { inst.exports.alien_wasm_reset(); return 2147483647; }\n"
+                     "    return s + 1;\n"
+                     "  },\n"
+                     "  xform: (a, b, c, d) => (a + Math.trunc(b * 4 + c * 2 + d * 4)) | 0\n"
+                     "} });\n"
+                     "const e = inst.exports;\n"
+                     "const r1 = e.vab_k1(10);\n"
+                     "const r2 = e.vab_k2(20);\n"
+                     "const r3 = e.vab_k2_dyn(5);\n"
+                     "let exp1 = 0;\n"
+                     "const seq = [1, 2, 3, 4, 11, -2147483648, (((0*31+3)&0x7fffffff)*31+3)&0x7fffffff, 2147483647, 9, 10];\n"
+                     "seq[6] = (((((0*31+3)&0x7fffffff)*31+3)&0x7fffffff)*31+3)&0x7fffffff;\n"
+                     "for (const v of seq) exp1 = (Math.imul(exp1, 31) + v) & 0x7fffffff;\n"
+                     "let exp2 = 0;\n"
+                     "for (let i = 0; i < 20; i++) {\n"
+                     "  const v = (i + Math.trunc(i * 4 + Math.fround(i * 0.5) * 2 + (i + 1.25) * 4)) | 0;\n"
+                     "  exp2 = (Math.imul(exp2, 31) + v) & 0x7fffffff;\n"
+                     "}\n"
+                     "const exp3 = (7 + Math.trunc(5 * 4 + 5 * 2 + 5 * 4)) | 0;\n"
+                     "let ok = (r1 === exp1 && r2 === exp2 && r3 === exp3);\n"
+                     "let auditInfo = '';\n"
+                     "if (audit) {\n"
+                     "  let i = 8, nimp = 0, seen = 0; const fnames = new Map(), codes = [];\n"
+                     "  const uleb = () => { let r = 0, s = 0; while (true) { const x = buf[i++]; r |= (x & 127) << s; if (!(x & 128)) return r; s += 7; } };\n"
+                     "  const sleb = () => { let r = 0, s = 0; while (true) { const x = buf[i++]; r |= (x & 127) << s; s += 7; if (!(x & 128)) return (x & 64) ? (r - (1 << s)) : r; } };\n"
+                     "  const skipStr = () => { const l = uleb(); i += l; };\n"
+                     "  while (i < buf.length) {\n"
+                     "    const sid = buf[i++], sz = uleb(), end = i + sz;\n"
+                     "    if (sid === 2) { const n = uleb(); for (let k = 0; k < n; k++) { skipStr(); skipStr(); const kd = buf[i++]; if (kd === 0) { uleb(); nimp++; } else if (kd === 1) { i++; const f = buf[i++]; uleb(); if (f) uleb(); } else if (kd === 2) { const f = buf[i++]; uleb(); if (f) uleb(); } else i += 2; } }\n"
+                     "    else if (sid === 10) { const n = uleb(); for (let k = 0; k < n; k++) { const bsz = uleb(); codes.push([i, i + bsz]); i += bsz; } }\n"
+                     "    else if (sid === 0) { const nl = uleb(), nm = buf.subarray(i, i + nl).toString(); i += nl; if (nm === 'name') { while (i < end) { const sub = buf[i++], ssz = uleb(), send = i + ssz; if (sub === 1) { const n = uleb(); for (let k = 0; k < n; k++) { const fi = uleb(), l = uleb(); fnames.set(fi, buf.subarray(i, i + l).toString()); i += l; } } i = send; } } }\n"
+                     "    i = end;\n"
+                     "  }\n"
+                     "  for (let c = 0; c < codes.length; c++) {\n"
+                     "    const nm = fnames.get(nimp + c) || '';\n"
+                     "    if (nm !== 'loop-k1' && nm !== 'loop-k2') continue;\n"
+                     "    seen++;\n"
+                     "    i = codes[c][0]; const end = codes[c][1]; const nl = uleb(); for (let k = 0; k < nl; k++) { uleb(); i++; }\n"
+                     "    const stk = []; let msizeInLoop = 0, ext32 = 0, callsInLoop = [], proInLoop = 0;\n"
+                     "    while (i < end) {\n"
+                     "      const op = buf[i++];\n"
+                     "      if (op === 0x03) { sleb(); stk.push('L'); }\n"
+                     "      else if (op === 0x02 || op === 0x04 || op === 0x06) { sleb(); stk.push('B'); }\n"
+                     "      else if (op === 0x0b) { stk.pop(); }\n"
+                     "      else if (op === 0x10 || op === 0x12) { const fi = uleb(); const cn = fnames.get(fi) || ''; if (stk.includes('L')) { callsInLoop.push(cn); if (cn.includes('__wasm_pro')) proInLoop++; } }\n"
+                     "      else if (op === 0x3f) { uleb(); if (stk.includes('L')) msizeInLoop++; }\n"
+                     "      else if (op === 0xc4) ext32++;\n"
+                     "      else if ((op >= 0x07 && op <= 0x09) || op === 0x0c || op === 0x0d || (op >= 0x20 && op <= 0x24) || op === 0x40) uleb();\n"
+                     "      else if (op === 0x0e) { const m = uleb(); for (let j = 0; j <= m; j++) uleb(); }\n"
+                     "      else if (op === 0x11 || op === 0x13) { uleb(); uleb(); }\n"
+                     "      else if (op >= 0x28 && op <= 0x3e) { uleb(); uleb(); }\n"
+                     "      else if (op === 0x41 || op === 0x42) sleb();\n"
+                     "      else if (op === 0x43) i += 4;\n"
+                     "      else if (op === 0x44) i += 8;\n"
+                     "      else if (op === 0xfc) { const sub = uleb(); if (sub === 8 || sub === 10) { uleb(); uleb(); } else if (sub === 11) uleb(); }\n"
+                     "    }\n"
+                     "    auditInfo += nm + '(ms=' + msizeInLoop + ',e32=' + ext32 + ',pro=' + proInLoop + ',c=' + callsInLoop.join(',') + ');';\n"
+                     "    if (nm === 'loop-k1') ok = ok && (msizeInLoop === 0 && ext32 === 0 && proInLoop === 0);\n"
+                     "    if (nm === 'loop-k2') ok = ok && (proInLoop === 0 && !callsInLoop.includes('rt_alloc_slow') && !callsInLoop.includes('rt_ffi_val_to_f64') && !callsInLoop.includes('rt_ffi_val_to_f32'));\n"
+                     "  }\n"
+                     "  ok = ok && (nimp === 2) && (seen === 2);\n"
+                     "}\n"
+                     "console.log(ok ? 'W7_OK' : ('W7_FAIL:' + r1 + '/' + exp1 + ':' + r2 + '/' + exp2 + ':' + r3 + '/' + exp3 + ':' + auditInfo));\n")))
+         (c1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-min-pages" "1" "--gc-size" "1048576" "--verify-ir" "--file" src "--out-obj" wf) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" we) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--verify-ir" "--file" src "--out-obj" weh) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--verify-ir" "--file" tsrc "--out-obj" tw) ""))
+         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+                     "wave7 hloop/packed-$g_act/xa-try-restore/unboxed-f64-ffi compile (fast + emb + eh + --verify-ir)"
+                     (cat (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2) "|" (vec-ref c4 2))))
+         (f1 (if (or (not (fx= f0 0)) (null node)) 0
+               (let* ((r1 (sh/exec-cmd (list node js wf "audit") ""))
+                      (r2 (sh/exec-cmd (list node js we "run") ""))
+                      (r3 (sh/exec-cmd (list node js weh "run") ""))
+                      (r4 (sh/exec-cmd (list node tjs tw) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "W7_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "W7_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "W7_OK")
+                              (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) "W7TRY_OK"))
+                         "wave7 hloop + reenter/grow/trap/nested/reset + xa-try GC-stress + f64/f32 unboxed + bytecode audit node"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2) "|" (vec-ref r3 1) (vec-ref r3 2) "|" (vec-ref r4 1) (vec-ref r4 2))))))
+         (f2 (if (or (not (fx= f0 0)) (null bun)) 0
+               (let* ((r1 (sh/exec-cmd (list bun js wf "run") ""))
+                      (r2 (sh/exec-cmd (list bun js we "run") ""))
+                      (r3 (sh/exec-cmd (list bun tjs tw) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "W7_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "W7_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "W7TRY_OK"))
+                         "wave7 hloop + reenter/grow/trap/nested/reset + xa-try GC-stress + f64/f32 unboxed bun"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2) "|" (vec-ref r3 1) (vec-ref r3 2)))))))
+    (fx+ f0 (fx+ f1 f2))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1492,7 +1657,8 @@
          (f16 (run-export-fast-suite alien tdir node bun))
          (f17 (run-wave6-suite alien tdir node bun))
          (f18 (run-u24-xqp-align-suite alien js tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 f18)))))))))))))))))))
+         (f19 (run-wave7-suite alien tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 f19))))))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))

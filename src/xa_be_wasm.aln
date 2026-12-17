@@ -1661,6 +1661,7 @@
          (a1 (if (xa-be-wasm-has-imp-p mc)
                (xa-be-wasm-asm a0
                  (lget 5) (gset (xa-be-wasm-g-imp-rec))
+                 (lget 5) (op 167) (i32 1) (op 114) (gset (xa-be-wasm-g-act))
                  (lget 5) (op 80) (if 64) (xa-be-wasm-clear-tg mc) (end))
                (xa-be-wasm-clear-tg mc a0))))
     a1))
@@ -2081,12 +2082,16 @@
 (def- xa-be-wasm-init-catch (mc acc)
   (if (xa-be-wasm-o mc "no-eh") acc (xa-be-wasm-asm acc (catch-all) (i32 -1) (gset (xa-be-wasm-g-inited)) (rethrow 0) (end))))
 
+;; Emit conditional `rt_wasm_sync_memlim` when `memory.size != $g_pages`.
+(def xa-be-wasm-sync-pages-if (mc acc)
+  (xa-be-wasm-asm acc (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)))
+
 ;; Enter wasm from the host: refresh memory bounds after any host memory.grow(); if `$act == 2` (re-entering from an
 ;; active extern-c host import), lazily push an 80B recovery record via `rt_wasm_reenter_push` (under EH, catch stack
 ;; overflow and return `dflt`); if `$act == 1` (uncatchable trap killed previous activation), reset state; set `$act = 1`.
 (def- xa-be-wasm-enter-dflt (dflt mc acc)
   (let* ((sync (if (xa-be-wasm-has-pages-p mc)
-                 (xa-be-wasm-asm acc (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end))
+                 (xa-be-wasm-sync-pages-if mc acc)
                  (xa-be-wasm-asm acc (call-fn "rt_wasm_sync_memlim" mc))))
          (push-fr (if (xa-be-wasm-o mc "no-eh")
                     (xa-be-wasm-asm nil (call-fn "rt_wasm_reenter_push" mc))
@@ -2096,9 +2101,9 @@
     (if (xa-be-wasm-has-imp-p mc)
       (xa-be-wasm-asm sync
         (gget (xa-be-wasm-g-act)) (if 64)
-        (gget (xa-be-wasm-g-act)) (i32 2) (op 70)
+        (gget (xa-be-wasm-g-act)) (i32 3) (op 113) (i32 2) (op 70)
         (if 64) (xa-be-wasm-acc-append push-fr)
-        (else) (call-fn "rt_wasm_reset_state" mc) (i32 1) (gset (xa-be-wasm-g-act)) (end)
+        (else) (call-fn "rt_wasm_reset_state" mc) (gget (xa-be-wasm-g-imp-rec)) (op 167) (i32 1) (op 114) (gset (xa-be-wasm-g-act)) (end)
         (else) (i32 1) (gset (xa-be-wasm-g-act)) (end))
       (xa-be-wasm-asm sync
         (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)

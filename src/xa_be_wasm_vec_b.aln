@@ -257,101 +257,84 @@
     (let ((info (xa-be-wasm-fn-info (cat pfx (str k)) mc)))
       (xa-be-wasm-slot-fidx-map pfx (fx+ k 1) lim mc (if (null info) m (put m k (nth 0 info)))))))
 
-;; Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
-(def- xa-be-wasm-pro-nat-body (ng mc)
+;; Body of `__wasm_pro_nat` (`fixed-p = nil`) or 0-arg `__wasm_pro_ssp384` (`fixed-p = t`), with `_ng` when `ng = t`.
+(def- xa-be-wasm-pro-ssp-body (ng fixed-p mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
-        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
+        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err"))
+        (tl (if fixed-p 0 1)))
     (list (list 126)
       (xa-be-wasm-asm nil
-        (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 125) (ltee 1)
-        (i64 lim) (op 83) (trap-if err mc)
-        (lget 1) (gset (xa-be-wasm-g-ssp))))))
+        (gget (xa-be-wasm-g-ssp))
+        (xa-be-wasm-acc-append (if fixed-p (xa-be-wasm-asm nil (i64 384)) (xa-be-wasm-asm nil (lget 0) (op 173))))
+        (op 125) (ltee tl) (i64 lim) (op 83) (trap-if err mc) (lget tl) (gset (xa-be-wasm-g-ssp))))))
 
-;; Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
-(def- xa-be-wasm-pro-ssp384-body (ng mc)
-  (let ((lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
-        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
-    (list (list 126)
-      (xa-be-wasm-asm nil
-        (gget (xa-be-wasm-g-ssp)) (i64 384) (op 125) (ltee 0)
-        (i64 lim) (op 83) (trap-if err mc)
-        (lget 0) (gset (xa-be-wasm-g-ssp))))))
+;; Parse single-slot helper index `0..15` from `__wasm_r<k>` / `__wasm_w<k>`, or return -1 for multi-slot / other stubs.
+(def- xa-be-wasm-slot-stub-k (nm)
+  (let ((n (len nm)))
+    (if (and (fx>= n 9) (fx<= n 10) (string-eq-at nm 0 "__wasm_") (or (fx= (at nm 7) 114) (fx= (at nm 7) 119)))
+      (let ((d0 (fx- (at nm 8) 48)))
+        (cond
+          ((and (fx= n 9) (fx>= d0 0) (fx<= d0 9)) d0)
+          ((and (fx= n 10) (fx= d0 1) (let ((d1 (fx- (at nm 9) 48))) (and (fx>= d1 0) (fx<= d1 5))))
+           (fx+ 10 (fx- (at nm 9) 48)))
+          (t -1)))
+      -1)))
+
+;; Parse comma-separated non-negative decimal integers in `s[i..n)` until space or end.
+(def- xa-be-wasm-stub-csv (s i n cur acc)
+  (if (or (fx>= i n) (fx= (at s i) 32)) (reverse (cons cur acc))
+    (let ((c (at s i)))
+      (if (fx= c 44) (xa-be-wasm-stub-csv s (fx+ i 1) n 0 (cons cur acc))
+        (xa-be-wasm-stub-csv s (fx+ i 1) n (fx+ (fx* cur 10) (fx- c 48)) acc)))))
 
 ;; Bodies of Wave 2 outlined compact helper stubs (`pro_nat`, `ld32`/`st32`, `x8`/`x4`, `div`/`rem`, `f64_to_i64`, `memcpy`/`memset`).
 (def xa-be-wasm-diet-stub-body (nm mc)
-  (xa-be-wasm-str-case nm
-    ("rt_wasm_qs_unpack" (xa-be-wasm-qs-unpack-body))
-    ("__wasm_r0" (xa-be-wasm-rslot-body 0)) ("__wasm_r1" (xa-be-wasm-rslot-body 1))
-    ("__wasm_r2" (xa-be-wasm-rslot-body 2)) ("__wasm_r3" (xa-be-wasm-rslot-body 3))
-    ("__wasm_r4" (xa-be-wasm-rslot-body 4)) ("__wasm_r5" (xa-be-wasm-rslot-body 5))
-    ("__wasm_r6" (xa-be-wasm-rslot-body 6)) ("__wasm_r7" (xa-be-wasm-rslot-body 7))
-    ("__wasm_r8" (xa-be-wasm-rslot-body 8)) ("__wasm_r9" (xa-be-wasm-rslot-body 9))
-    ("__wasm_r10" (xa-be-wasm-rslot-body 10)) ("__wasm_r11" (xa-be-wasm-rslot-body 11))
-    ("__wasm_r12" (xa-be-wasm-rslot-body 12)) ("__wasm_r13" (xa-be-wasm-rslot-body 13))
-    ("__wasm_r14" (xa-be-wasm-rslot-body 14)) ("__wasm_r15" (xa-be-wasm-rslot-body 15))
-    ("__wasm_w0" (xa-be-wasm-wslot-body 0)) ("__wasm_w1" (xa-be-wasm-wslot-body 1))
-    ("__wasm_w2" (xa-be-wasm-wslot-body 2)) ("__wasm_w3" (xa-be-wasm-wslot-body 3))
-    ("__wasm_w4" (xa-be-wasm-wslot-body 4)) ("__wasm_w5" (xa-be-wasm-wslot-body 5))
-    ("__wasm_w6" (xa-be-wasm-wslot-body 6)) ("__wasm_w7" (xa-be-wasm-wslot-body 7))
-    ("__wasm_w8" (xa-be-wasm-wslot-body 8)) ("__wasm_w9" (xa-be-wasm-wslot-body 9))
-    ("__wasm_w10" (xa-be-wasm-wslot-body 10)) ("__wasm_w11" (xa-be-wasm-wslot-body 11))
-    ("__wasm_w12" (xa-be-wasm-wslot-body 12)) ("__wasm_w13" (xa-be-wasm-wslot-body 13))
-    ("__wasm_w14" (xa-be-wasm-wslot-body 14)) ("__wasm_w15" (xa-be-wasm-wslot-body 15))
-    ("__wasm_r01" (xa-be-wasm-rslot2-body 0 1)) ("__wasm_r012" (xa-be-wasm-rslot3-body 0 1 2))
-    ("__wasm_r23" (xa-be-wasm-rslot2-body 2 3))
-    ("__wasm_w01" (xa-be-wasm-wslot2-body 0 1)) ("__wasm_w012" (xa-be-wasm-wslot3-body 0 1 2))
-    ("__wasm_w23" (xa-be-wasm-wslot2-body 2 3))
-    ("__wasm_pro_nat" (xa-be-wasm-pro-nat-body nil mc))
-    ("__wasm_pro_nat_ng" (xa-be-wasm-pro-nat-body t mc))
-    ("__wasm_epi_ssp"
-     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 124) (gset (xa-be-wasm-g-ssp)))))
-    ("__wasm_pro_ssp384" (xa-be-wasm-pro-ssp384-body nil mc))
-    ("__wasm_pro_ssp384_ng" (xa-be-wasm-pro-ssp384-body t mc))
-    ("__wasm_epi_ssp384"
-     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (i64 384) (op 124) (gset (xa-be-wasm-g-ssp)))))
-    ("__wasm_ld32" (xa-be-wasm-ld-k-body 0 4 52 2 mc))
-    ("__wasm_ld32_o" (xa-be-wasm-ld-o-body 4 52 2 mc))
-    ("__wasm_st32" (xa-be-wasm-st-k-body 0 4 62 2 mc))
-    ("__wasm_st32_o" (xa-be-wasm-st-o-body 4 62 2 mc))
-    ("__wasm_ld64_x8" (xa-be-wasm-ldx-o-body 3 8 41 3 mc))
-    ("__wasm_st64_x8" (xa-be-wasm-stx-o-body 3 8 55 3 mc))
-    ("__wasm_ld64_x8_11" (xa-be-wasm-ldx-k-body 3 11 8 41 3 mc))
-    ("__wasm_st64_x8_11" (xa-be-wasm-stx-k-body 3 11 8 55 3 mc))
-    ("__wasm_ld32_x4" (xa-be-wasm-ldx-o-body 2 4 52 2 mc))
-    ("__wasm_st32_x4" (xa-be-wasm-stx-o-body 2 4 62 2 mc))
-    ("__wasm_ld32_x4_11" (xa-be-wasm-ldx-k-body 2 11 4 52 2 mc))
-    ("__wasm_st32_x4_11" (xa-be-wasm-stx-k-body 2 11 4 62 2 mc))
-    ("__wasm_ld8u" (xa-be-wasm-ld-k-body 0 1 49 0 mc))
-    ("__wasm_ld8u_o" (xa-be-wasm-ld-o-body 1 49 0 mc))
-    ("__wasm_ld8_x1_14" (xa-be-wasm-ldx-k-body 0 14 1 48 0 mc))
-    ("__wasm_ld8u_x1_14" (xa-be-wasm-ldx-k-body 0 14 1 49 0 mc))
-    ("__wasm_ld8_x1_11" (xa-be-wasm-ldx-k-body 0 11 1 48 0 mc))
-    ("__wasm_ld8u_x1_11" (xa-be-wasm-ldx-k-body 0 11 1 49 0 mc))
-    ("__wasm_st8_x1_11" (xa-be-wasm-stx-k-body 0 11 1 60 0 mc))
-    ("__wasm_st8_x1_19" (xa-be-wasm-stx-k-body 0 19 1 60 0 mc))
-    ("__wasm_tag1_ne" (xa-be-wasm-tag-chk-body 1 82))
-    ("__wasm_tag1_eq" (xa-be-wasm-tag-chk-body 1 81))
-    ("__wasm_tag5_ne" (xa-be-wasm-tag-chk-body 5 82))
-    ("__wasm_tag5_eq" (xa-be-wasm-tag-chk-body 5 81))
-    ("__wasm_tag2_ne" (xa-be-wasm-tag-chk-body 2 82))
-    ("__wasm_tag2_eq" (xa-be-wasm-tag-chk-body 2 81))
-    ("__wasm_vec_wr" (xa-be-wasm-vec-wr-body mc))
-    ("__wasm_shl3_ovf" (xa-be-wasm-shl3-chk-body 82))
-    ("__wasm_shl3_ok" (xa-be-wasm-shl3-chk-body 81))
-    ("__wasm_udiv"
-     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc) (lget 0) (lget 1) (op 128))))
-    ("__wasm_urem"
-     (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc) (lget 0) (lget 1) (op 130))))
-    ("__wasm_sdiv"
-     (list nil (xa-be-wasm-asm nil
-                 (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
-                 (lget 1) (i64 -1) (op 81) (if 126) (i64 0) (lget 0) (op 125)
-                 (else) (lget 0) (lget 1) (op 127) (end))))
-    ("__wasm_srem"
-     (list nil (xa-be-wasm-asm nil
-                 (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
-                 (lget 1) (i64 -1) (op 81) (if 126) (i64 0)
-                 (else) (lget 0) (lget 1) (op 129) (end))))
+  (let ((sk (xa-be-wasm-slot-stub-k nm)))
+    (if (fx>= sk 0)
+      (if (fx= (at nm 7) 114) (xa-be-wasm-rslot-body sk) (xa-be-wasm-wslot-body sk))
+      (let* ((tbl " __wasm_ld64_x8_11:0,3,11,8,41,3 __wasm_st64_x8_11:1,3,11,8,55,3 __wasm_ld32_x4_11:0,2,11,4,52,2 __wasm_st32_x4_11:1,2,11,4,62,2 __wasm_ld8_x1_14:0,0,14,1,48,0 __wasm_ld8u_x1_14:0,0,14,1,49,0 __wasm_ld8_x1_11:0,0,11,1,48,0 __wasm_ld8u_x1_11:0,0,11,1,49,0 __wasm_st8_x1_11:1,0,11,1,60,0 __wasm_st8_x1_19:1,0,19,1,60,0 __wasm_ld32:2,0,4,52,2 __wasm_ld32_o:3,4,52,2 __wasm_st32:4,0,4,62,2 __wasm_st32_o:5,4,62,2 __wasm_ld64_x8:6,3,8,41,3 __wasm_st64_x8:7,3,8,55,3 __wasm_ld32_x4:6,2,4,52,2 __wasm_st32_x4:7,2,4,62,2 __wasm_ld8u:2,0,1,49,0 __wasm_ld8u_o:3,1,49,0 ")
+             (pat (cat " " nm ":"))
+             (pos (string-find tbl pat 0))
+             (xk (if (fx< pos 0) nil (xa-be-wasm-stub-csv tbl (fx+ pos (len pat)) (len tbl) 0 nil))))
+        (cond
+          ((and (fx= (len nm) 14) (string-eq-at nm 0 "__wasm_tag") (fx= (at nm 11) 95)
+                (let ((d (at nm 10))) (or (fx= d 49) (fx= d 50) (fx= d 53))) (or (string-eq-at nm 12 "eq") (string-eq-at nm 12 "ne")))
+           (xa-be-wasm-tag-chk-body (fx- (at nm 10) 48) (if (fx= (at nm 12) 101) 81 82)))
+          ((not (null xk))
+           (let ((k (car xk)))
+             (cond
+               ((fx= k 0) (xa-be-wasm-ldx-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) (nth 5 xk) mc))
+               ((fx= k 1) (xa-be-wasm-stx-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) (nth 5 xk) mc))
+               ((fx= k 2) (xa-be-wasm-ld-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               ((fx= k 3) (xa-be-wasm-ld-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc))
+               ((fx= k 4) (xa-be-wasm-st-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               ((fx= k 5) (xa-be-wasm-st-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc))
+               ((fx= k 6) (xa-be-wasm-ldx-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               (t (xa-be-wasm-stx-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc)))))
+          (t (xa-be-wasm-str-case nm
+               ("rt_wasm_qs_unpack" (xa-be-wasm-qs-unpack-body))
+               ("__wasm_r01" (xa-be-wasm-rslot2-body 0 1)) ("__wasm_r012" (xa-be-wasm-rslot3-body 0 1 2))
+               ("__wasm_r23" (xa-be-wasm-rslot2-body 2 3))
+               ("__wasm_w01" (xa-be-wasm-wslot2-body 0 1)) ("__wasm_w012" (xa-be-wasm-wslot3-body 0 1 2))
+               ("__wasm_w23" (xa-be-wasm-wslot2-body 2 3))
+               (("__wasm_pro_nat" "__wasm_pro_nat_ng" "__wasm_pro_ssp384" "__wasm_pro_ssp384_ng")
+                (xa-be-wasm-pro-ssp-body (fx= (at nm (fx- (len nm) 1)) 103) (fx= (at nm 11) 115) mc))
+               (("__wasm_epi_ssp" "__wasm_epi_ssp384")
+                (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp))
+                            (xa-be-wasm-acc-append (if (fx= (len nm) 14) (xa-be-wasm-asm nil (lget 0) (op 173)) (xa-be-wasm-asm nil (i64 384))))
+                            (op 124) (gset (xa-be-wasm-g-ssp)))))
+               ("__wasm_vec_wr" (xa-be-wasm-vec-wr-body mc))
+               (("__wasm_shl3_ovf" "__wasm_shl3_ok") (xa-be-wasm-shl3-chk-body (if (fx= (len nm) 15) 82 81)))
+               (("__wasm_udiv" "__wasm_urem")
+                (list nil (xa-be-wasm-asm nil (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
+                            (lget 0) (lget 1) (op (if (equal nm "__wasm_udiv") 128 130)))))
+               (("__wasm_sdiv" "__wasm_srem")
+                (let ((div-p (equal nm "__wasm_sdiv")))
+                  (list nil (xa-be-wasm-asm nil
+                              (lget 1) (op 80) (trap-if-r "rt_div_zero" (list 126) mc)
+                              (lget 1) (i64 -1) (op 81) (if 126) (i64 0)
+                              (xa-be-wasm-acc-append (if div-p (xa-be-wasm-asm nil (lget 0) (op 125)) nil))
+                              (else) (lget 0) (lget 1) (op (if div-p 127 129)) (end)))))
     ("__wasm_f64_to_i64"
      (list nil (xa-be-wasm-asm nil
                  (lget 0) (lget 0) (op 97)
@@ -359,29 +342,28 @@
                  (lget 0) (f64b 4890909195324358656) (op 99) (op 113)
                  (if 126) (lget 0) (op 176)
                  (else) (i64 -9223372036854775808) (end))))
-    ("__wasm_memcpy"
-     (list (list 126)
-       (xa-be-wasm-asm nil
-         (lget 2) (i64 0) (op 85) (if 64)
-         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
-         (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (ltee 3)
-         (lget 0) (i64 4096) (op 125) (op 84) (trap-if-r "rt_wasm_oob_trap" nil mc)
-         (lget 1) (i64 4096) (op 125) (lget 3) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
-         (lget 0) (op 167) (lget 1) (op 167) (lget 2) (op 167) (mcopy) (end))))
-    ("__wasm_memset"
-     (list nil
-       (xa-be-wasm-asm nil
-         (lget 2) (i64 0) (op 85) (if 64)
-         (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
-         (lget 0) (i64 4096) (op 125) (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
-         (lget 0) (op 167) (lget 1) (lget 2) (op 167) (mfill) (end))))
-    ("__wasm_chk32"
-     (list nil (xa-be-wasm-asm nil (lget 0) (i64 4096) (op 125)
-       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" (list 127) mc) (lget 0) (op 167))))
-    ("__wasm_chk32_off"
-     (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 125)
-       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" (list 127) mc) (lget 0) (op 167))))
-    (else (error (cat "xa-be-wasm: no stub body for " nm)))))
+    (("__wasm_memcpy" "__wasm_memset")
+     (let ((cpy (equal nm "__wasm_memcpy")))
+       (list (if cpy (list 126) nil)
+         (xa-be-wasm-asm nil
+           (lget 2) (i64 0) (op 85) (if 64)
+           (lget 2) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
+           (xa-be-wasm-acc-append
+             (if cpy
+               (xa-be-wasm-asm nil
+                 (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (ltee 3)
+                 (lget 0) (i64 4096) (op 125) (op 84) (trap-if-r "rt_wasm_oob_trap" nil mc)
+                 (lget 1) (i64 4096) (op 125) (lget 3) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
+                 (lget 0) (op 167) (lget 1) (op 167) (lget 2) (op 167) (mcopy))
+               (xa-be-wasm-asm nil
+                 (lget 0) (i64 4096) (op 125) (gget (xa-be-wasm-g-memlim)) (lget 2) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" nil mc)
+                 (lget 0) (op 167) (lget 1) (lget 2) (op 167) (mfill))))
+           (end)))))
+    (("__wasm_chk32" "__wasm_chk32_off")
+     (list nil (xa-be-wasm-asm nil (lget 0)
+       (xa-be-wasm-acc-append (if (equal nm "__wasm_chk32") (xa-be-wasm-asm nil (i64 4096)) (xa-be-wasm-asm nil (lget 1))))
+       (op 125) (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if-r "rt_wasm_oob_trap" (list 127) mc) (lget 0) (op 167))))
+    (else (error (cat "xa-be-wasm: no stub body for " nm))))))))))
 
 ;; Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
 (def xa-be-wasm-divrem-norm (unsigned dt zm acc)
@@ -2934,7 +2916,7 @@
         (t (xa-be-wasm-swp-lca (cdr ks) idom (xa-be-wasm-swp-inter (car ks) cur idom)))))
 
 ;; Mark blocks `bi..le` into map `m` in O(le - bi + 1) time.
-(def- xa-be-wasm-swp-mark (bi le m)
+(def xa-be-wasm-swp-mark (bi le m)
   (if (fx> bi le) m (xa-be-wasm-swp-mark (fx+ bi 1) le (put m bi t))))
 
 ;; Build O(B) loop-membership map across RPO `bi..nb-1` (starting at `bi = 0` for all loops or `1` to skip `h == 0`).
@@ -2993,7 +2975,7 @@
               (if (fx<= pr 0) nil
                 (let* ((pre (xa-be-wasm-swp-bfs (list 0) succs (put (map) pr t) (map)))
                        (reg (xa-be-wasm-swp-bfs (list pr) succs pre (map))) (pks (map-keys pre))
-                       (ej (if (and (not (xa-be-wasm-swp-ovl-p pks need)) (xa-be-wasm-swp-ovl-p pks ret))
+                       (ej (if (and (not (xa-be-wasm-swp-ovl-p pks need)) (xa-be-wasm-swp-ovl-p pks ret) (xa-be-wasm-swp-reg-ok-p fn blks pr pks reg succs))
                              (xa-be-wasm-swp-reg-chk (map-keys reg) pr pre succs blks iskip inlif (map)) nil)))
                   (if (null ej) nil (list 'region pr pre ej)))))))))))
 
