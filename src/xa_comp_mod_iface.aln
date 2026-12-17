@@ -2254,7 +2254,7 @@
       ((77 284)
         (let ((a1 (xa-lean-push-regreg op (nth 1 ins) (nth 2 ins) acc)))
           (xa-lean-push-aluimm op (nth 1 ins) (nth 3 ins) a1)))
-      ((108 109 110 113 123 124 125 129 130 131 161 162 212 213)
+      ((108 109 110 113 123 124 125 129 130 131 161 162 212 213 289 290)
         (xa-lean-push-vex op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((112 155 157 262) (xa-lean-push-veximm op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((164 214) (xa-lean-push-vex op (nth 1 ins) (nth 2 ins) (nth 2 ins) acc))
