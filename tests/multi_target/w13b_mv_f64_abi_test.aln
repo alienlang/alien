@@ -814,9 +814,9 @@
          (rb-dx (join-path work "r9_rb_x64.airdump")) (rb-da (join-path work "r9_rb_a64.airdump"))
          (rb-atk-x (join-path work "r9_rbatk_x64.airdump")) (rb-atk-a (join-path work "r9_rbatk_a64.airdump"))
          (_wrf (write-file rf-src (cat f18-hdr
-                 "(def rt_b_str ((k i64)) -> f64 (if (fx<= k 0) 0.5 (f64+ 1.0 (rt_b_str (fx- k 1)))))\n"
+                 "(def rt_b_number_to_string ((k i64)) -> f64 (if (fx<= k 0) 0.5 (f64+ 1.0 (rt_b_number_to_string (fx- k 1)))))\n"
                  "(def- h ((k i64)) -> f64\n"
-                 "  (let* ((s (str k)) (va (rt_b_str k)) (vb (rt_b_str 3)))\n"
+                 "  (let* ((s (str k)) (va (rt_b_number_to_string k)) (vb (rt_b_number_to_string 3)))\n"
                  "    (f64+ (f64 (len s)) (f64+ vb (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 va)))))\n"
                  "(def main () -> i64 !io (if (f64> (h 2) 0.0) 0 1))\n")))
          (_wrb (write-file rb-src (cat f18-hdr
@@ -848,11 +848,11 @@
          (vbax (sh/exec-cmd (list irv "--air-file" rb-atk-x "--compiler" comp) ""))
          (vbaa (sh/exec-cmd (list irv "--legacy-dump" "--air-file" rb-atk-a "--compiler" comp) "")))
     (fx+ (ck (and (fx= (vec-ref vfx 0) 0) (fx= (vec-ref vfa 0) 0))
-           "R9 Finding #1a: rf.aln user rt_b_str isolated from runtime rt_b_str PASS (x64 & a64)"
+           "R9 Finding #1a: rf.aln user rt_b_number_to_string isolated from runtime rt_b_number_to_string PASS (x64 & a64)"
            (cat (vec-ref vfx 1) (vec-ref vfx 2) (vec-ref vfa 1) (vec-ref vfa 2)))
-      (fx+ (ck (and (not (fx= (vec-ref vfax 0) 0)) (s/contains (cat (vec-ref vfax 1) (vec-ref vfax 2)) "rtcall:rt_b_str#0"))
+      (fx+ (ck (and (not (fx= (vec-ref vfax 0) 0)) (s/contains (cat (vec-ref vfax 1) (vec-ref vfax 2)) "rtcall:rt_b_number_to_string#0"))
              "R9 Finding #1b: x86-64 rfatk.x runtime/user call-name collision swap rejected" (cat (vec-ref vfax 1) (vec-ref vfax 2)))
-        (fx+ (ck (and (not (fx= (vec-ref vfaa 0) 0)) (s/contains (cat (vec-ref vfaa 1) (vec-ref vfaa 2)) "rtcall:rt_b_str#0"))
+        (fx+ (ck (and (not (fx= (vec-ref vfaa 0) 0)) (s/contains (cat (vec-ref vfaa 1) (vec-ref vfaa 2)) "rtcall:rt_b_number_to_string#0"))
                "R9 Finding #1c: AArch64 rfatk.a runtime/user call-name collision swap rejected" (cat (vec-ref vfaa 1) (vec-ref vfaa 2)))
           (fx+ (ck (and (fx= (vec-ref vbx 0) 0) (fx= (vec-ref vba 0) 0))
                  "R9 Finding #2a: rb.aln user rt_alloc_q positive PASS (x64 & a64)"
