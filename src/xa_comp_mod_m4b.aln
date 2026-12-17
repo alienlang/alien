@@ -1552,9 +1552,10 @@
   (cond
     ((and unified-jit-p (fx>= n 4096)) 64)
     ((fx>= n 256) 16)
-    ((fx>= n 48) (if unified-jit-p 11 12))
+    ((fx>= n 160) (if unified-jit-p 11 12))
+    ((fx>= n 48) (if unified-jit-p 11 6))
     (unified-jit-p 7)
-    (t 8)))
+    (t 6)))
 
 ;; Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 (def xa-air-m4b-lower-defs-par (defs sigs top-fn pure-clo)

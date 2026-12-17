@@ -347,8 +347,9 @@
         ($x11
           (and (== (tc-load weak-sym-dirty) 0) (== (tc-load weak-sym-head) 0))
           ($x9
-            (bkts0 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) poff 0)
-            (while (< poff 131072)
+            (bkts0 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) poff 0 plim 524288)
+            ($x52 plim 131072)
+            (while (< poff plim)
               (let ((p ptr (i64->ptr (+ bkts0 poff)))) (store i64 p 0 (load i64 p 0)))
               ($x23 poff 4096)))
           (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
@@ -369,8 +370,11 @@
             need_gc
             0
             bkt
-            0)
-          (while (< bkt 16384)
+            0
+            nbkts
+            65536)
+          ($x52 nbkts 16384)
+          (while (< bkt nbkts)
             ($x8 (pa (+ bkts (shl bkt 3)) cur ($x6 pa 0))
               (while (!= cur 0)
                 (let*
@@ -393,10 +397,11 @@
                       (set! pa (+ cur 24))))
                   (set! cur nxt))))
             ($x23 bkt 1))
-          ($x9 (wcur (tc-load weak-sym-head))
+          ($x9 (wcur (tc-load weak-sym-head) bmsk 65535)
+            ($x52 bmsk 16383)
             (while (!= wcur 0)
               (let*
-                (($x2 nxt ($x6 wcur 24) h ($x6 wcur 16) wbkt (and h 16383))
+                (($x2 nxt ($x6 wcur 24) h ($x6 wcur 16) wbkt (and h bmsk))
                   (in_n b1 (and (!= ns 0) (u>= wcur ns) (u< wcur ne)))
                   (in_o b1 (and (!= os 0) (u>= wcur os) (u< wcur oe))))
                 (if (or in_n in_o)
@@ -417,8 +422,9 @@
                 (set! wcur nxt)))
             (tc-store weak-sym-head 0)
             (call-void "rt_w2p_sym_young_clear"))
-          ($x9 (poff 0)
-            (while (< poff 131072)
+          ($x9 (poff 0 plim 524288)
+            ($x52 plim 131072)
+            (while (< poff plim)
               (let ((p ptr (i64->ptr (+ bkts poff)))) (store i64 p 0 (load i64 p 0)))
               ($x23 poff 4096)))
           ($x9 (tc_mc (tc-load base))

@@ -329,7 +329,7 @@
 
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
-  (let* ((f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+  (let* ((f-sp (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 lfuncs fn-lbl-map) top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
          (fpr (xa-air-par-compile-fns (car f-sp) nil fn-lbl-map data-map cmod0d nil sst2))
          (cmod1 (xa-cmod-upd (car fpr) :code nil))
          (sst3 (cdr fpr))
@@ -905,7 +905,11 @@
          (reg-fns (if (null (nth 2 ptw)) hfuncs0 (xa-append-fast hfuncs0 (nth 2 ptw))))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
          (cmod0b (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))
-         (fn-lbl-map (xa-be-x64-fpx-label-map fn-lbl-map1))
+         (mv-excl (if (null (xa-cmod-sandbox-p cmod0))
+                    (xa-air-m4b-build-hfn-mv-excl-map (if (null (nth 1 ptw)) (nth 0 ptw) (xa-append-fast (nth 0 ptw) (nth 1 ptw))))
+                    nil))
+         (fn-lbl-map2 (xa-be-x64-fpx-label-map fn-lbl-map1))
+         (fn-lbl-map (if (null mv-excl) fn-lbl-map2 (put fn-lbl-map2 'xa-mv-excl-map mv-excl)))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
          (f-sp (xa-air-split-top-fn (nth 0 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
@@ -1530,9 +1534,12 @@
          (sst2 (nth 1 s2))
          (bclo-refs (nth 2 s2))
          (jit-syms (nth 3 s2))
+         (mv-excl (if (and (null (xa-cmod-sandbox-p cmod0d)) (not (xa-cmod-out-obj-p cmod0d)) (not (xa-cmod-lib-mode-p cmod0d)))
+                    (xa-air-m4b-build-hfn-mv-excl-map (xa-air-mod-funcs lmod)) nil))
+         (fn-lbl-map-s3 (if (null mv-excl) fn-lbl-map (put fn-lbl-map 'xa-mv-excl-map mv-excl)))
          (ipr (if verify-ir
-                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)
-                (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)))
+                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
+                (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)))
          (modf (car ipr))
          (sstf (cdr ipr))
          (bclo-refs-f (if uses-jit-p
@@ -1545,7 +1552,7 @@
 ;; Emit checked functions and top-level initialization in the same order as the stock ELF path.
 ;; Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
 (def- xa-air-m4b-stage3-verified-irs (funcs fn-lbl-map data-map cmod top-fn sst)
-  (let* ((split (xa-air-split-top-fn funcs top-fn (xa-cmod-xcmfuns cmod) nil nil))
+  (let* ((split (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map) top-fn (xa-cmod-xcmfuns cmod) nil nil))
          (tgt (xa-air-ra-target-x64))
          (user (xa-obj-x64-compile-fns-td-ir (car split) fn-lbl-map data-map cmod tgt nil t nil))
          (top (xa-obj-x64-compile-fns-td-ir (cdr split) fn-lbl-map data-map (car user) tgt nil t nil))

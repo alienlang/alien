@@ -654,6 +654,9 @@
             (tc-store old-alt-start from_s)
             (tc-store old-alt-end from_e)
             (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
+            (let ((scp ptr (i64->ptr (+ tc 73712))))
+              (if (!= (or (load i64 scp 0) (load i64 scp 8)) 0)
+                (progn (store i64 scp 0 -1) (store i64 scp 8 -1))))
             _
             (hp-set new_hp)
             (hl-set to_e)))))
