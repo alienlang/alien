@@ -2845,8 +2845,10 @@
 
 ;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, accumulating `f60-m`.
 (def- xa-air-uiv2-rounds (fn (rem i64) (only-pos i64) f60-m)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx<= rem 0) (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
+         (caps (xa-air-fn-caps fn)))
+    (if (or (fx<= rem 0) (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)
+            (and (numberp caps) (not (fx= (fxand caps 512) 0)) (xa-air-uiv2-has-r3-ffi-p blocks 0 nb)))
       (cons fn f60-m)
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))

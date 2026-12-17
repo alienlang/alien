@@ -4,6 +4,16 @@
 #include <stddef.h>
 
 #ifdef FREESTANDING
+static void *g2w3_tls;
+static uint64_t g2w3_entry_sp;
+uint64_t pthread_self(void) { return 1; }
+int pthread_getattr_np(uint64_t t, void *a) { (void)t; (void)a; return 0; }
+int pthread_attr_getstack(void *a, void **b, uint64_t *n) { (void)a; *n = 4ULL << 20; *b = (void *)((g2w3_entry_sp & ~4095ULL) - *n); return 0; }
+int pthread_attr_destroy(void *a) { (void)a; return 0; }
+int pthread_key_create(unsigned *k, void (*d)(void *)) { (void)d; *k = 0; return 0; }
+int pthread_key_delete(unsigned k) { (void)k; g2w3_tls = 0; return 0; }
+void *pthread_getspecific(unsigned k) { (void)k; return g2w3_tls; }
+int pthread_setspecific(unsigned k, const void *p) { (void)k; g2w3_tls = (void *)p; return 0; }
 static void write_str(const char *s, size_t n) {
   register long x0 __asm__("x0") = 1;
   register const char *x1 __asm__("x1") = s;
@@ -169,6 +179,8 @@ static int run_core_checks(void) {
 
 #ifdef FREESTANDING
 void _start(void) {
+  int sp_anchor = 0;
+  g2w3_entry_sp = (uint64_t)(uintptr_t)&sp_anchor;
   rt_lib_leaf_gate = 1;
   int rc = run_core_checks();
   if (rc != 0) FAIL(rc);
