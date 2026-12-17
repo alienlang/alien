@@ -6,6 +6,7 @@
 ;;; NaN and inexact values under qemu-aarch64, Alien-level f64 compare and NHR/arena/GC64K parity across
 ;;; -O1/-O2/GC64K/x86-64/alien-eval, disassembly checks, and ELF + Mach-O + Android object validity.
 
+(import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 
@@ -355,7 +356,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((od (p9-find-objdump))
          (qemu (p9-find-qemu))
-         (tmp (s/trim (nth 1 (p9-sh "mktemp -d /tmp/p9_a64_opt.XXXXXX")))))
+         (tmp (sh/mktemp-dir "p9_a64_opt")))
     (print "=== P9-C1: AArch64 Peephole, NHR & f64 Constant Parity Suite ===")
     (let* ((s0 (list 0 0 0))
            (s1 (p9-test-fcmp s0 od qemu tmp))
@@ -364,6 +365,6 @@
            (s4 (p9-test-mir s3 tmp))
            (s5 (p9-test-objs s4 od tmp))
            (s6 (p9-test-peep-disasm s5 od tmp))
-           (_rm (p9-sh (cat "rm -rf \"" tmp "\""))))
+           (_rm (sh/rm-rf tmp)))
       (print (cat "=== SUMMARY: PASS=" (str (nth 0 s6)) " FAIL=" (str (nth 1 s6)) " SKIP=" (str (nth 2 s6)) " ==="))
       (if (fx> (nth 1 s6) 0) 1 0))))
