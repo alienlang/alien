@@ -873,7 +873,12 @@
                   (and (fx= (sat/satrun-status r1) 0) (fx= (sat/satrun-status r2) 0) (fx= (sat/satrun-status r3) 0)))
                 "pk3: 4-wide stream-max rejects INT_MIN, OOB lit inside 4-wide block, and missing trailing 0")
           (test (match (d/dimacs-parse-flat "p cnf 2 1\n1 0\n2 0\n") ((r/Err _) t) (_ nil))
-                "dimacs-inline: rejects extra clause data"))))
+                "dimacs-inline: rejects extra clause data")
+          (test (let* ((cnf (flat 8192 '((1))))
+                       (b (sat/make-satbudget 10000 10000 100000 200000 t))
+                       (run (sat/sat-solve-flat cnf b)))
+                  (and (fx= (sat/satrun-status run) 10) (sat/sat-run-model-ok cnf run)))
+                "flat: sparse n=8192 under tight max-words=200000 falls back to renumbering and solves SAT"))))
 
 ;; Forges one slot of a struct via an erased vector view under --strict-types.
 (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
