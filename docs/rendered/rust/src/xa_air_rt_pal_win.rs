@@ -3491,10 +3491,10 @@ fn xa_air_rt_pal_win_init_and_attach() -> Val {
             ],
             vec![
                 sym("store"),
-                sym("i8"),
+                sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_errbuf"]],
                 0,
-                vec![sym("trunc"), sym("i8"), 0]
+                0
             ],
             vec![
                 sym("store-rel"),

@@ -1847,7 +1847,6 @@
                (cons (list 16 0 "rt_lib_err_active"))
                (cons (list 25 11 0))
                (cons (list 16 10 "rt_lib_init_errbuf"))
-               (cons (list 31 10 255))
                (cons (list 25 11 10))
                (cons (list 5 "ne" l-slow))))
          (g2 (cond
@@ -1855,7 +1854,7 @@
                ((not (null stk-cls)) (xa-be-x64-leaf-tag-cls stk-cls tags win64-p g1))
                (t (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))))
     (if (equal (car slow0) (list 0 c-sym))
-      (xa-rev-prepend g2 (cons (list 51) (xa-append-fast (vec-ref cl 1) (cons (list 51) (cons (list 0 l-slow) (cdr slow0))))))
+      (xa-rev-prepend g2 (xa-append-fast (vec-ref cl 1) (cons (list 51) (cons (list 0 l-slow) (cdr slow0)))))
       (error (cat "xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " c-sym)))))
 
 ;; The reversed entry-check stream rcode with every check's final `or r11, rax` / `or r11, r9` (each check's result is
@@ -2094,9 +2093,9 @@
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (l-slow (xa-be-leaf-slow-lbl c-sym))
              (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym flbl (xa-ffi-exp-params d)
                       (str (xa-ffi-exp-ret d)) (xa-tgt-tc-r15-p td0) (xa-ffi-exp-on-error d)))
-             (g1 (list (list 5 "ne" l-slow) '(25 11 10) '(31 10 255) '(16 10 "rt_lib_init_errbuf")
+             (g1 (list (list 5 "ne" l-slow) '(25 11 10) '(16 10 "rt_lib_init_errbuf")
                        '(25 11 0) '(16 0 "rt_lib_err_active") '(33 11 1) '(16 11 "rt_lib_init_state") '(51) (list 0 c-sym)))
              (fast (xa-be-x64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (if (equal (car slow0) (list 0 c-sym))
-          (xa-rev-prepend g1 (cons '(51) (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0))))))
+          (xa-rev-prepend g1 (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0)))))
           (error (cat "xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " c-sym)))))))

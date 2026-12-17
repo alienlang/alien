@@ -3532,9 +3532,8 @@ func xaBeX64LeafEmitTramp3(_ cSym: Any?, _ alienFn: Any?, _ params: Any?, _ retT
         let __th_3 = ([16, 0, "rt_lib_err_active"], __th_2)
         let __th_4 = ([25, 11, 0], __th_3)
         let __th_5 = ([16, 10, "rt_lib_init_errbuf"], __th_4)
-        let __th_6 = ([31, 10, 255], __th_5)
-        let __th_7 = ([25, 11, 10], __th_6)
-        return ([5, "ne", lSlow], __th_7)
+        let __th_6 = ([25, 11, 10], __th_5)
+        return ([5, "ne", lSlow], __th_6)
     }())
     let g2 = ({
         if rawP != nil {
@@ -3546,7 +3545,7 @@ func xaBeX64LeafEmitTramp3(_ cSym: Any?, _ alienFn: Any?, _ params: Any?, _ retT
         }
     }())
     if slow0.0 == [0, cSym] {
-        return xaRevPrepend(g2, ([51], xaAppendFast(cl[1], ([51], ([0, lSlow], slow0.1)))))
+        return xaRevPrepend(g2, xaAppendFast(cl[1], ([51], ([0, lSlow], slow0.1))))
     } else {
         fatalError("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " + cSym)
     }
@@ -4044,7 +4043,6 @@ func xaBeX64LeafZcTrampTry(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?) -> 
         let g1 = [
             [5, "ne", lSlow],
             [25, 11, 10],
-            [31, 10, 255],
             [16, 10, "rt_lib_init_errbuf"],
             [25, 11, 0],
             [16, 0, "rt_lib_err_active"],
@@ -4055,7 +4053,7 @@ func xaBeX64LeafZcTrampTry(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?) -> 
         ]
         let fast = xaBeX64LeafZcFastBody(cSym, m.0, m.1)
         if slow0.0 == [0, cSym] {
-            return xaRevPrepend(g1, ([51], xaAppendFast(fast, ([51], ([0, lSlow], slow0.1)))))
+            return xaRevPrepend(g1, xaAppendFast(fast, ([51], ([0, lSlow], slow0.1))))
         } else {
             fatalError("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " + cSym)
         }

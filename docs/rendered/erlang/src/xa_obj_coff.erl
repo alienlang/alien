@@ -1685,8 +1685,7 @@ xa_be_x64_leaf_emit_tramp_tags(CSym, AlienFn, Params, RetTy, OnErr, Clone, Td, T
         _Th4 = al_cons([16, 10, "rt_lib_err_active"], _Th3),
         _Th5 = al_cons([25, 11, 10], _Th4),
         _Th6 = al_cons([16, 10, "rt_lib_init_errbuf"], _Th5),
-        _Th7 = al_cons([31, 10, 255], _Th6),
-        al_cons([25, 11, 10], _Th7)
+        al_cons([25, 11, 10], _Th6)
     end,
     G1 = al_cons([5, "ne", LSlow], xa_be_x64_leaf_chk_args_td(Eps, Win64P, G0)),
     G2 = xa_be_x64_leaf_tag_args_td(Eps, 0, 0, 0, Win64P, G1),

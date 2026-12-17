@@ -3223,10 +3223,7 @@ def xa_be_x64_leaf_emit_tramp3(c_sym, alien_fn, params, ret_ty, on_err, cl, td, 
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (lambda __th_7: cons([5, "ne", l_slow], __th_7))(cons([25, 11, 10], __th_6))
-                                            )(cons([31, 10, 255], __th_5))
+                                            (lambda __th_6: cons([5, "ne", l_slow], __th_6))(cons([25, 11, 10], __th_5))
                                     )(cons([16, 10, "rt_lib_init_errbuf"], __th_4))
                             )(cons([25, 11, 0], __th_3))
                     )(cons([16, 0, "rt_lib_err_active"], __th_2))
@@ -3234,7 +3231,7 @@ def xa_be_x64_leaf_emit_tramp3(c_sym, alien_fn, params, ret_ty, on_err, cl, td, 
     )(ga)
     g2 = (g1 if al_truthy(raw_p) else (xa_be_x64_leaf_tag_cls(stk_cls, tags, win64_p, g1) if (not (stk_cls is None)) else xa_be_x64_leaf_tag_args_td(eps, 0, 0, 0, win64_p, g1)))
     if al_equal(head(slow0), [0, c_sym]):
-        return xa_rev_prepend(g2, cons([51], xa_append_fast(cl[1], cons([51], cons([0, l_slow], tail(slow0))))))
+        return xa_rev_prepend(g2, xa_append_fast(cl[1], cons([51], cons([0, l_slow], tail(slow0)))))
     else:
         raise RuntimeError(("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " + c_sym))
 
@@ -3746,7 +3743,6 @@ def xa_be_x64_leaf_zc_tramp_try(d, flbl, idx, td):
         g1 = [
             [5, "ne", l_slow],
             [25, 11, 10],
-            [31, 10, 255],
             [16, 10, "rt_lib_init_errbuf"],
             [25, 11, 0],
             [16, 0, "rt_lib_err_active"],
@@ -3757,7 +3753,7 @@ def xa_be_x64_leaf_zc_tramp_try(d, flbl, idx, td):
         ]
         fast = xa_be_x64_leaf_zc_fast_body(c_sym, head(m), tail(m))
         if al_equal(head(slow0), [0, c_sym]):
-            return xa_rev_prepend(g1, cons([51], xa_append_fast(fast, cons([51], cons([0, l_slow], tail(slow0))))))
+            return xa_rev_prepend(g1, xa_append_fast(fast, cons([51], cons([0, l_slow], tail(slow0)))))
         else:
             raise RuntimeError(("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " + c_sym))
 

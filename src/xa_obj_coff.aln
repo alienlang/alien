@@ -1095,7 +1095,6 @@
                (cons (list 16 10 "rt_lib_err_active"))
                (cons (list 25 11 10))
                (cons (list 16 10 "rt_lib_init_errbuf"))
-               (cons (list 31 10 255))
                (cons (list 25 11 10))))
          (g1 (cons (list 5 "ne" l-slow) (xa-be-x64-leaf-chk-args-td eps win64-p g0)))
          (g2 (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))
