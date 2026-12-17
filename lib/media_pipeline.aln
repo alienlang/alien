@@ -94,7 +94,8 @@
     (rplan (res/Option mres/ResizePlan))
     (fplan mfilt/FilterPlan)
     (y-frac-lut u8-vec)
-    (lut-plan (res/Option mlut/LutPlan)))
+    (lut-plan (res/Option mlut/LutPlan))
+    (fused-vig (res/Option i32-vec)))
 
   ;; Counts leading 1D brightness/contrast stages in xs eligible for LUT fusion.
   (def- count-leading-1d-stages ((xs (list mfilt/FilterStage)) (acc i64)) -> i64
@@ -182,13 +183,17 @@
       (myuv/yuv-build-libyuv-lut)
       (u8-vec-make 0 0)))
 
-  ;; Fuses optional Lut3D with leading 1D stages of fp0 and builds LutPlan.
-  (def- build-lut-plan ((lut-opt (res/Option mlut/Lut3D))
-                        (fp0 mfilt/FilterPlan)) -> (values mfilt/FilterPlan (res/Option mlut/LutPlan))
+  ;; Fuses optional Lut3D with leading 1D stages (and leading FilterVignette on rgba8 RG/GB/B LUTs) and builds LutPlan.
+  (def- build-lut-plan ((lut-opt (res/Option mlut/Lut3D)) (pipe-ch i64)
+                        (fp0 mfilt/FilterPlan)) -> (values mfilt/FilterPlan (res/Option mlut/LutPlan) (res/Option i32-vec))
     (if (res/none-p lut-opt)
-      (values fp0 (res/None))
+      (values fp0 (res/None) (res/None))
       (bind ((lut1 mlut/Lut3D) (fp1 mfilt/FilterPlan)) (fuse-lut-with-1d (res/some-val lut-opt) fp0)
-        (values fp1 (res/Some (mlut/lut-plan lut1))))))
+        (let ((lp (mlut/lut-plan lut1)))
+          (if (and (fx= pipe-ch 4) (mlut/lut-plan-can-fuse-vig? lp))
+            (bind ((vt (res/Option i32-vec)) (fp2 mfilt/FilterPlan)) (mfilt/filter-pop-leading-vignette fp1)
+              (values fp2 (res/Some lp) vt))
+            (values fp1 (res/Some lp) (res/None)))))))
 
   ;; Combines shared, per-band, band-output, metadata, and final working bytes for serial/banded/parallel modes.
   (def- combine-band-wb ((par? bool) (bands i64) (b-shared i64) (b-band-work i64)
@@ -350,18 +355,20 @@
                                (if (or (eq sfmt 'nv12) (eq sfmt 'nv21))
                                  (u8-vec-make 0 0)
                                  (yuv-libyuv-lut yuv-in? (pipespec-yuv-mode spec))))))
-                  (bind ((fp1 mfilt/FilterPlan) (lplan (res/Option mlut/LutPlan)))
-                        (build-lut-plan (pipespec-lut spec) fp0)
-                    (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp1 ylut lplan)))))))))))
+                  (bind ((fp1 mfilt/FilterPlan) (lplan (res/Option mlut/LutPlan)) (fvig (res/Option i32-vec)))
+                        (build-lut-plan (pipespec-lut spec) pipe-ch fp0)
+                    (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp1 ylut lplan fvig)))))))))))
 
-  ;; Applies optional LUT plan and filter stages in place over rows [gy0, gy0 + rows).
-  (def- grade-buf! ((lplan (res/Option mlut/LutPlan)) (fplan mfilt/FilterPlan)
+  ;; Applies optional LUT plan (fused with leading vignette when eligible) and remaining filter stages in place.
+  (def- grade-buf! ((lplan (res/Option mlut/LutPlan)) (fvig (res/Option i32-vec)) (fplan mfilt/FilterPlan)
                      (buf !u8-vec) (off i64) (stride i64)
                      (w i64) (full-h i64) (gy0 i64) (rows i64) (ch i64)) -> !u8-vec
     (let (((b1 !u8-vec)
-           (if (res/none-p lplan)
-             buf
-             (mlut/lut-apply-plan! (res/some-val lplan) buf off stride w rows ch))))
+           (cond
+             ((res/none-p lplan) buf)
+             ((and (res/some-p fvig) (fx= ch 4))
+              (mlut/lut-apply-plan-vig! (res/some-val lplan) (res/some-val fvig) buf off stride w full-h gy0 rows))
+             (t (mlut/lut-apply-plan! (res/some-val lplan) buf off stride w rows ch)))))
       (mfilt/filter-apply-band! fplan b1 off stride w full-h gy0 rows ch)))
 
   ;; Fills band strip rows [sy0, sy1) from src (YUV or packed rgb8/rgba8) into affine dst[dst-off..).
@@ -381,7 +388,7 @@
 
   ;; Processes [ys, y1) in L2-hot step-row sub-strips (zero 8 MiB DRAM strip thrashing).
   (def- exec-tiled-strips! ((plan PipePlan) (rplan mres/ResizePlan) (rmode mres/ResizeMode)
-                            (gtr? bool) (has-grade? bool) (src-w i64) (src-h i64) (src-rb i64)
+                            (yuv-in? bool) (gtr? bool) (has-grade? bool) (src-w i64) (src-h i64) (src-rb i64)
                             (dst-w i64) (dst-h i64) (out-rb i64) (ch i64)
                             (y0 i64) (ys i64) (y1 i64) (step i64)
                             (strip !u8-vec) (dst !u8-vec) (dst-off i64)) -> !u8-vec
@@ -395,17 +402,20 @@
              (orows (fx- ye ys))
              (doff (fx+ dst-off (fx* (fx- ys y0) out-rb)))
              (lplan (pipeplan-lut-plan plan))
+             (fvig (pipeplan-fused-vig plan))
              (fplan (pipeplan-fplan plan))
              ((st0 !u8-vec) (fill-src-strip-into! (pipeplan-src plan) (pipespec-yuv-mode spec)
                                                   (pipeplan-y-frac-lut plan) ssy0 ssy1 ch strip 0))
              ((st1 !u8-vec) (if (and gtr? has-grade?)
-                             (grade-buf! lplan fplan st0 0 src-rb src-w src-h ssy0 srows ch)
+                             (grade-buf! lplan fvig fplan st0 0 src-rb src-w src-h ssy0 srows ch)
                              st0))
-             ((d1 !u8-vec) (mres/resize-band-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb))
+             ((d1 !u8-vec) (if yuv-in?
+                             (mres/resize-band-opaque-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)
+                             (mres/resize-band-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)))
              ((d2 !u8-vec) (if (and (not gtr?) has-grade?)
-                             (grade-buf! lplan fplan d1 doff out-rb dst-w dst-h ys orows ch)
+                             (grade-buf! lplan fvig fplan d1 doff out-rb dst-w dst-h ys orows ch)
                              d1)))
-        (exec-tiled-strips! plan rplan rmode gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
+        (exec-tiled-strips! plan rplan rmode yuv-in? gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
                             y0 ye y1 step st1 d2 dst-off))))
 
   ;; Executes band b into affine dst[dst-off..] (zero shared mutable state across bands).
@@ -423,12 +433,13 @@
            (out-rows (fx- y1 y0))
            (out-rb (fx* dst-w ch))
            (lplan (pipeplan-lut-plan plan))
+           (fvig (pipeplan-fused-vig plan))
            (ylut (pipeplan-y-frac-lut plan))
            (fplan (pipeplan-fplan plan))
            (rp-opt (pipeplan-rplan plan)))
       (if (res/none-p rp-opt)
         (let (((b1 !u8-vec) (fill-src-strip-into! src (pipespec-yuv-mode spec) ylut y0 y1 ch dst dst-off)))
-          (grade-buf! lplan fplan b1 dst-off out-rb dst-w dst-h y0 out-rows ch))
+          (grade-buf! lplan fvig fplan b1 dst-off out-rb dst-w dst-h y0 out-rows ch))
         (let* ((rplan (res/some-val rp-opt))
                (rmode (resize-mode-of (pipespec-resize spec)))
                (sy0 (mres/resize-band-sy0 rmode src-h dst-h y0))
@@ -442,23 +453,25 @@
           (if (and need-strip? (fx> out-rows 24) (fx> (fx* src-rows src-rb) 1048576))
             (let* ((bound (fx+ (fx/ (fx+ (fx* 24 src-h) (fx- dst-h 1)) dst-h) 2))
                    (capacity (if (fx< bound src-rows) bound src-rows)))
-              (exec-tiled-strips! plan rplan rmode gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
+              (exec-tiled-strips! plan rplan rmode yuv-in? gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
                                   y0 y0 y1 24 (u8-vec-make (fx* capacity src-rb) 0) dst dst-off))
             (let (((d1 !u8-vec)
                    (if need-strip?
                      (let* (((st0 !u8-vec) (fill-src-strip-into! src (pipespec-yuv-mode spec) ylut sy0 sy1 ch
                                                                  (u8-vec-make (fx* src-rows src-rb) 0) 0))
                             ((st1 !u8-vec) (if (and gtr? has-grade?)
-                                             (grade-buf! lplan fplan st0 0 src-rb src-w src-h sy0 src-rows ch)
+                                             (grade-buf! lplan fvig fplan st0 0 src-rb src-w src-h sy0 src-rows ch)
                                              st0)))
-                       (mres/resize-band-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb))
+                       (if yuv-in?
+                         (mres/resize-band-opaque-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb)
+                         (mres/resize-band-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb)))
                      (let* ((p0 (mf/frame-plane src 0))
                             (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
                             (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) sy0)))
                        (mres/resize-band-into! rplan sbuf soff (mf/plane-row-stride p0)
                                                sy0 sy1 y0 y1 dst dst-off out-rb)))))
               (if (and (not gtr?) has-grade?)
-                (grade-buf! lplan fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
+                (grade-buf! lplan fvig fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
                 d1)))))))
 
   ;; Executes band b into its own fresh u8-vec (totality-guarded; shared by serial banded and parallel media_par).
