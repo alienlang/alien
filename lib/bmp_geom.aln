@@ -1,0 +1,112 @@
+;;; lib/bmp_geom.aln -- Pure scalar BMP header, stride, bitfield-mask, and RLE bounds geometry (P23).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, zero allocations.
+
+(module bmp_geom
+  (export bmp-dib-size-ok? bmp-supported? bmp-palette-colors bmp-abs-height bmp-source-row
+          bmp-row-stride bmp-pixel-span-ok? bmp-ctz32 bmp-mask-max bmp-masks-ok?
+          bmp-scale-channel bmp-rle-run-ok? bmp-rle-delta-ok?)
+
+  ;; True iff dib is one of the six recognized OS/2 core or Windows BMP DIB header byte lengths.
+  (def bmp-dib-size-ok? ((dib i64)) -> bool
+    (or (fx= dib 12) (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124)))
+
+  ;; True iff (bits, codec, top-down) is a supported BMP raster encoding; top-down RLE is forbidden by spec.
+  (def bmp-supported? ((bits i64) (codec i64) (top bool)) -> bool
+    (cond
+      ((fx= codec 0) (or (fx= bits 1) (fx= bits 4) (fx= bits 8) (fx= bits 16) (fx= bits 24) (fx= bits 32)))
+      ((fx= codec 1) (and (not top) (fx= bits 8)))
+      ((fx= codec 2) (and (not top) (fx= bits 4)))
+      ((or (fx= codec 3) (fx= codec 6)) (or (fx= bits 16) (fx= bits 32)))
+      (t nil)))
+
+  ;; Active palette size for an indexed BMP depth, defaulting used=0 to 2^bits, or 0 for truecolor depths.
+  (def bmp-palette-colors ((bits i64) (used i64)) -> i64
+    (cond
+      ((fx> bits 8) 0)
+      ((fx= used 0) (if (or (fx= bits 1) (fx= bits 4) (fx= bits 8)) (fxshl 1 bits) 0))
+      (t used)))
+
+  ;; Absolute positive BMP height from a signed 32-bit biHeight, rejecting 0 and INT32_MIN (-2147483648).
+  (def bmp-abs-height ((raw-h i64)) -> i64
+    (cond
+      ((or (fx< raw-h -2147483647) (fx> raw-h 2147483647) (fx= raw-h 0)) -1)
+      ((fx< raw-h 0) (fx- 0 raw-h))
+      (t raw-h)))
+
+  ;; Maps display-order row y in [0, h) to its stored source row index for top-down or bottom-up BMPs.
+  (def bmp-source-row ((h i64) (top bool) (y i64)) -> i64
+    (if top y (fx- (fx- h 1) y)))
+
+  ;; Exact 4-byte-aligned uncompressed BMP row stride for width w in 1..65535 and valid bit depth, else -1.
+  (def bmp-row-stride ((w i64) (bits i64)) -> i64
+    (if (or (fx< w 1) (fx> w 65535)
+            (not (or (fx= bits 1) (fx= bits 4) (fx= bits 8) (fx= bits 16) (fx= bits 24) (fx= bits 32))))
+      -1
+      (fxshl (fxshr (fx+ (fx* bits w) 31) 5) 2)))
+
+  ;; True iff [off, off + stride * h) lies within [off, stop] <= end without multiplication overflow.
+  (def bmp-pixel-span-ok? ((off i64) (stop i64) (end i64) (w i64) (h i64) (bits i64)) -> bool
+    (let ((stride (bmp-row-stride w bits)))
+      (and (fx>= off 0) (fx<= off stop) (fx<= stop end)
+           (fx>= h 1) (fx<= h 65535)
+           (fx>= stride 4)
+           (fx<= stride (fx/ (fx- stop off) h)))))
+
+  ;; O(1) five-step trailing-zero bit count for a positive 32-bit BMP bitfield mask (returns 0 if mask <= 0).
+  (def bmp-ctz32 ((mask i64)) -> i64
+    (if (fx<= mask 0)
+      0
+      (let* ((n0 (if (fx= (fxand mask 65535) 0) 16 0))
+             (x0 (fxshr mask n0))
+             (n1 (if (fx= (fxand x0 255) 0) (fx+ n0 8) n0))
+             (x1 (if (fx= (fxand x0 255) 0) (fxshr x0 8) x0))
+             (n2 (if (fx= (fxand x1 15) 0) (fx+ n1 4) n1))
+             (x2 (if (fx= (fxand x1 15) 0) (fxshr x1 4) x1))
+             (n3 (if (fx= (fxand x2 3) 0) (fx+ n2 2) n2))
+             (x3 (if (fx= (fxand x2 3) 0) (fxshr x2 2) x2)))
+        (if (fx= (fxand x3 1) 0) (fx+ n3 1) n3))))
+
+  ;; Returns the normalized contiguous bitfield max (2^width - 1) if mask fits in bits (16 or 32), else 0.
+  (def bmp-mask-max ((mask i64) (bits i64)) -> i64
+    (cond
+      ((not (or (fx= bits 16) (fx= bits 32))) 0)
+      ((or (fx<= mask 0) (fx>= mask (fxshl 1 bits))) 0)
+      (t (let* ((sh (bmp-ctz32 mask))
+                (v (fxshr mask sh)))
+           (if (fx= (fxand v (fx+ v 1)) 0) v 0)))))
+
+  ;; True iff R, G, B (and optional non-zero A) masks are contiguous, within bits, and pairwise disjoint.
+  (def bmp-masks-ok? ((r i64) (g i64) (b i64) (a i64) (bits i64)) -> bool
+    (and (fx> (bmp-mask-max r bits) 0)
+         (fx> (bmp-mask-max g bits) 0)
+         (fx> (bmp-mask-max b bits) 0)
+         (or (fx= a 0) (fx> (bmp-mask-max a bits) 0))
+         (fx= (fxand r g) 0)
+         (fx= (fxand (fxor r g) b) 0)
+         (fx= (fxand (fxor (fxor r g) b) a) 0)))
+
+  ;; Scales a normalized channel sample v in [0, max-val] to [0, 255] with round-to-nearest (or default-val).
+  (def bmp-scale-channel ((v i64) (max-val i64) (default-val i64)) -> i64
+    (cond
+      ((fx<= max-val 0) default-val)
+      ((fx= max-val 255) v)
+      (t (fx/ (fx+ (fx* v 255) (fxshr max-val 1)) max-val))))
+
+  ;; True iff an RLE4/RLE8 run of n pixels starting at (x, y) stays within row y of a w x h raster.
+  (def bmp-rle-run-ok? ((x i64) (y i64) (n i64) (w i64) (h i64)) -> bool
+    (and (fx>= w 1) (fx<= w 65535)
+         (fx>= h 1) (fx<= h 65535)
+         (fx>= x 0) (fx<= x w)
+         (fx>= y 0) (fx< y h)
+         (fx>= n 1) (fx<= n (fx- w x))))
+
+  ;; True iff an RLE4/RLE8 delta escape (dx, dy) from (x, y) stays within [0, w] x [0, h).
+  (def bmp-rle-delta-ok? ((x i64) (y i64) (dx i64) (dy i64) (w i64) (h i64)) -> bool
+    (and (fx>= w 1) (fx<= w 65535)
+         (fx>= h 1) (fx<= h 65535)
+         (fx>= x 0) (fx<= x w)
+         (fx>= y 0) (fx< y h)
+         (fx>= dx 0) (fx<= dx 255)
+         (fx>= dy 0) (fx<= dy 255)
+         (fx<= (fx+ x dx) w)
+         (fx< (fx+ y dy) h))))
