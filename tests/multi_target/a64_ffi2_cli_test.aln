@@ -263,6 +263,49 @@
            (cat "live --lib: C->Alien 16-arg exports + nested C->Alien->C->Alien (rt_lib_attach_tc) rc="
                 (str (at x2 0)) " out=" (s/trim (at x2 1)))))))
 
+;; Format a non-negative integer as lowercase hex (e.g. 608 -> "260").
+(def- hex-digits ((n i64) (acc str)) -> str
+  (let* ((d (fxand n 15))
+         (ch (sub "0123456789abcdef" d (fx+ d 1)))
+         (q (fxshr n 4)))
+    (if (fx= q 0) (cat ch acc) (hex-digits q (cat ch acc)))))
+
+;; Parse a lowercase hex string into a non-negative integer, or -1 on invalid digits.
+(def- parse-hex ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (if (fx> i 0) acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-hex s (fx+ i 1) n (fx+ (fxshl acc 4) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (parse-hex s (fx+ i 1) n (fx+ (fxshl acc 4) (fx+ 10 (fx- c 97)))))
+        (t -1)))))
+
+;; Return the disassembly of a single symbol `sym` in `obj`, or "" when llvm-objdump is unavailable.
+(def- objdump-sym (objdump obj (sym str)) -> str !exec
+  (if (null objdump) "" (at (run (list objdump "-d" (cat "--disassemble-symbols=" sym) obj)) 1)))
+
+;; Return the frame size `F` from the first `sub\tsp, sp, #0x<F>` line in `lines`, or -1.
+(def- find-sub-sp (lines) -> i64
+  (if (null lines) -1
+    (let* ((l (car lines))
+           (p (string-find l "sub\tsp, sp, #0x" 0)))
+      (if (fx>= p 0)
+        (let* ((st (fx+ p 15))
+               (e (let ((sp (string-find l " " st))) (if (fx>= sp 0) sp (len l))))
+               (hx (s/trim (sub l st e))))
+          (parse-hex hx 0 (len hx) 0))
+        (find-sub-sp (cdr lines))))))
+
+;; True when `sym`'s own disassembly allocates frame `F` (`sub sp, sp, #0x<F>`) and reads its 5 inbound stack args at `F + offs`.
+(def- mix16-inbound-ok (objdump obj (sym str) (offs (list i64))) -> bool !exec
+  (let* ((lines (s/split-lines (objdump-sym objdump obj sym)))
+         (f (find-sub-sp lines)))
+    (and (fx> f 0)
+         (any-line2 lines (cat "ldrsw\tx0, [sp, #0x" (hex-digits (fx+ f (nth 0 offs)) "") "]") "")
+         (any-line2 lines (cat "ldrb\tw0, [sp, #0x" (hex-digits (fx+ f (nth 1 offs)) "") "]") "")
+         (any-line2 lines (cat "ldrsw\tx0, [sp, #0x" (hex-digits (fx+ f (nth 2 offs)) "") "]") "")
+         (any-line2 lines (cat "ldr\tw0, [sp, #0x" (hex-digits (fx+ f (nth 3 offs)) "") "]") "")
+         (any-line2 lines (cat "ldr\tx0, [sp, #0x" (hex-digits (fx+ f (nth 4 offs)) "") "]") ""))))
+
 ;; ELF structural checks on the --lib object: x18 untouched, 8-byte outbound slots, inbound caller-slot reads.
 (def elf-struct-checks (st objdump tdir) (!io !exec)
   (if (null objdump)
@@ -279,11 +322,7 @@
                                   (and (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x18]")
                                        (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x20]"))))
                      "Linux AAPCS64 c_mix16 overflow args use 8-byte x slots [sp+0,8,16,24,32] in one 64B frame")))
-      (chk st2 (and (any-line2 lines "ldrsw\tx0, [sp, #0x250]" "")
-                    (any-line2 lines "ldrb\tw0, [sp, #0x258]" "")
-                    (any-line2 lines "ldrsw\tx0, [sp, #0x260]" "")
-                    (any-line2 lines "ldr\tw0, [sp, #0x268]" "")
-                    (any-line2 lines "ldr\tx0, [sp, #0x270]" ""))
+      (chk st2 (mix16-inbound-ok objdump (pj tdir "ffi16_lib.o") "al_mix16" '(0 8 16 24 32))
            "Linux AAPCS64 export-c al_mix16 reads inbound stack args from caller slots [entry_sp+0..32]"))))
 
 ;; Build, link and run the standalone + --lib 16-arg programs under qemu-aarch64, plus ELF structural checks.
@@ -369,7 +408,7 @@
           (bad-macho-relocs (cdr lines) (if ok acc (cons kind acc))))))))
 
 ;; Structural checks on one Apple object's disassembly: relocs, svc, x18, packed outbound/inbound stack args.
-(def apple-dis-checks (st tgt o dis) (!io !fs-ro !try)
+(def apple-dis-checks (st objdump tgt o dis) (!io !fs-ro !exec !try)
   (let* ((lines (s/split-lines dis))
          (win (win-before lines "ARM64_RELOC_BRANCH26\t_c_mix16" 70 nil))
          (bad (bad-macho-relocs lines nil))
@@ -386,11 +425,7 @@
                             (any-store-at win (list "str\tw" "stur\tw") "[sp, #0xc]")
                             (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x10]"))
                    (cat tgt " c_mix16 fixed overflow args packed: w@0 b@4 w@8 w@12 x@16 in one 48B frame"))))
-    (chk st6 (and (any-line2 lines "ldrsw\tx0, [sp, #0x250]" "")
-                  (any-line2 lines "ldrb\tw0, [sp, #0x254]" "")
-                  (any-line2 lines "ldrsw\tx0, [sp, #0x258]" "")
-                  (any-line2 lines "ldr\tw0, [sp, #0x25c]" "")
-                  (any-line2 lines "ldr\tx0, [sp, #0x260]" ""))
+    (chk st6 (mix16-inbound-ok objdump o "_al_mix16" '(0 4 8 12 16))
          (cat tgt " export-c al_mix16 reads packed inbound stack args at natural alignment"))))
 
 ;; Compile the 16-arg --lib program for one Apple target and run the structural checks.
@@ -399,7 +434,7 @@
          (r (run (list alien "--target" tgt "--lib" "--out-obj" o "--file" (pj tdir "ffi16lib.aln")))))
     (cond
       ((not (ok-p r)) (chk st nil (cat tgt " --lib --out-obj 16-arg program: " (s/trim (combined-out r)))))
-      (t (apple-dis-checks st tgt o (objdump-dr objdump o))))))
+      (t (apple-dis-checks st objdump tgt o (objdump-dr objdump o))))))
 
 ;; Run the Apple Mach-O checks for darwin, ios and ios-sim (needs llvm-objdump).
 (def run-apple-group (st tools alien tdir) (!io !fs !exec !try)

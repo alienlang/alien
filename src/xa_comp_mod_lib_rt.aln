@@ -348,7 +348,7 @@
          (base1 (if eb-p (xa-append-fast base0 '((0 "rt_pl_eb_magic") (48 "TYBTXE2R") (50))) base0)) (base (if has-rng
                  (xa-append-fast base1 '((0 "rt_pl_err_key") (46 0) (0 "rt_pl_tls_users") (46 0)
                                          (0 "rt_pl_msg_ovf") (48 "FFI: integer out of range") (49 1) (50))) base1))
-         (ro (reverse (xa-cmod-xcmdata cmod)))) (if (null ro) base (xa-append-fast base ro))))
+         (ro (reverse (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod) (map))))) (if (null ro) base (xa-append-fast base ro))))
 
 ;; Emit a complete zero-GC x86-64 ELF64 or Win64 COFF `.o` for a pure-leaf `--lib` module.
 (def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map eb-p) (!fs-ro !try)
