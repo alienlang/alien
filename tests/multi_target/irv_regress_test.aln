@@ -1163,7 +1163,8 @@
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
            (r1 (irvr-ct-lane (irvr-all-ct-cases) tmp 0))
            (r2 (irvr-file-lane (list "opus_r107_jtbl_index_copy" "t21c_append_ok" "t21c_push_ok" "t21c_sub_ok"
-                                     "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok")))
+                                     "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok"
+                                     "r5ai_eb_sar_tag_guard_a64_parity")))
            (miss (irvr-clo-missing))
            (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))

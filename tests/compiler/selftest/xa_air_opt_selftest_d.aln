@@ -1358,15 +1358,17 @@
          (cs-pin-ok (xa-air-r1-st-cs-pin-ok-p))
          (u2-pin-ok (xa-air-r1-st-uiv2-pin-ok-p))
          (pwf-pin-ok (xa-air-r1-st-pwf-pin-ok-p)))
-    (xa-air-opt-licm-st-fails
-      (list (xa-air-opt-licm-st-check sroa-ok "sroa-shr60-shr61-no-wrap-div0")
-            (xa-air-opt-licm-st-check l2-lh-ok "r1-l2-reject-loop-header-b3")
-            (xa-air-opt-licm-st-check l2-be-ok "r1-l2-reject-unmarked-backedge-b3")
-            (xa-air-opt-licm-st-check sd-pin-ok "r3-sink-dom-after-pinned-refine")
-            (xa-air-opt-licm-st-check cs-pin-ok "cold-sink-after-pinned-refine")
-            (xa-air-opt-licm-st-check u2-pin-ok "uiv2-after-pinned-refine")
-            (xa-air-opt-licm-st-check pwf-pin-ok "pwf-chain-reject-pinned-refine"))
-      nil)))
+    (append
+      (xa-air-opt-licm-st-fails
+        (list (xa-air-opt-licm-st-check sroa-ok "sroa-shr60-shr61-no-wrap-div0")
+              (xa-air-opt-licm-st-check l2-lh-ok "r1-l2-reject-loop-header-b3")
+              (xa-air-opt-licm-st-check l2-be-ok "r1-l2-reject-unmarked-backedge-b3")
+              (xa-air-opt-licm-st-check sd-pin-ok "r3-sink-dom-after-pinned-refine")
+              (xa-air-opt-licm-st-check cs-pin-ok "cold-sink-after-pinned-refine")
+              (xa-air-opt-licm-st-check u2-pin-ok "uiv2-after-pinned-refine")
+              (xa-air-opt-licm-st-check pwf-pin-ok "pwf-chain-reject-pinned-refine"))
+        nil)
+      (xa-air-opt-r5ai-eb-sar-selftest))))
 
 ;; Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
 (def xa-air-opt-r2-st-guards-p ()
@@ -1617,3 +1619,232 @@
                    (xa-air-s219-cd-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
              (vr (xa-air-verify-mod m1)))
         (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))
+
+;; Apply `xa-air-opt-r5-unbox-affine-iv-fn` (after rebuilding fn indices) to each function in `fns`.
+(def- xa-air-r5ai-eb-map (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns))
+           (f0 (xa-air-opt-rebuild-fn fn (xa-air-fn-blocks fn))))
+      (xa-air-r5ai-eb-map (cdr fns) (cons (xa-air-opt-r5-unbox-affine-iv-fn f0) acc)))))
+
+;; Direct verified AIR-L text wrapper for `xa-air-opt-r5-unbox-affine-iv-fn` (entry-block l.sar hoist tests).
+(def xa-air-opt-r5ai-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r5ai-eb-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (vr (xa-air-verify-mod m1)))
+        (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))
+
+;; Find index of instruction defining single dst `dnm` in `iv`, or `-1`.
+(def- xa-air-r5ai-eb-st-didx ((iv vec) (i i64) (n i64) (dnm str)) -> i64
+  (if (fx>= i n) -1
+    (let ((d (xa-air-sroa-dst1 (vec-ref iv i))))
+      (if (and (not (null d)) (equal d dnm)) i (xa-air-r5ai-eb-st-didx iv (fx+ i 1) n dnm)))))
+
+;; Count instructions with op `op` in `iv`.
+(def- xa-air-r5ai-eb-st-cnt ((iv vec) (i i64) (n i64) (op str) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((hit (equal (str (xa-air-inst-op (vec-ref iv i))) op)))
+      (xa-air-r5ai-eb-st-cnt iv (fx+ i 1) n op (if hit (fx+ acc 1) acc)))))
+
+;; Find function named `nm` in `fns`.
+(def- xa-air-r5ai-eb-st-fn (fns (nm str))
+  (cond ((null fns) nil)
+        ((equal (str (xa-air-fn-name (car fns))) nm) (car fns))
+        (t (xa-air-r5ai-eb-st-fn (cdr fns) nm))))
+
+;; Build AIR-L test module exercising entry-block `l.sar` hoisting placement, scoping, dedup, cold-skip, and purity.
+(def- xa-air-r5ai-eb-st-src () -> str
+  (cat "(air-module r5ai_eb_sar_unit\n"
+       "  (func eb_fix_vs_un ((p_fix val (fix)) (p_un val)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (p_un val))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (= (v_un i64) (l.val.bits p_un))\n"
+       "      (= (tag i64) (l.and v_un (i 7)))\n"
+       "      (= (is0 b1) (l.eq tag (i 0)))\n"
+       "      (br is0 b1 cold_err))\n"
+       "    (block b1 ()\n"
+       "      (= (s_fix i64) (l.sar v_fix (i 3)))\n"
+       "      (= (s_un i64) (l.sar v_un (i 3)))\n"
+       "      (= (sum i64) (l.add s_fix s_un))\n"
+       "      (ret sum))\n"
+       "    (block cold_err () (attrs cold) (ret (i 0))))\n"
+       "  (func eb_non_valbits ((p_fix val (fix)) (k i64)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (k i64))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (= (v_add i64) (l.add v_fix (i 8)))\n"
+       "      (= (v_neg i64) (l.neg k))\n"
+       "      (= (c0 b1) (l.gt v_add (i 0)))\n"
+       "      (br c0 b1 b2))\n"
+       "    (block b1 ()\n"
+       "      (= (s_add i64) (l.sar v_add (i 3)))\n"
+       "      (= (s_neg i64) (l.sar v_neg (i 3)))\n"
+       "      (= (r i64) (l.add s_add s_neg))\n"
+       "      (ret r))\n"
+       "    (block b2 () (ret (i 0))))\n"
+       "  (func eb_dedup_b0 ((p_fix val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (f b1))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (= (s0 i64) (l.sar v_fix (i 3)))\n"
+       "      (br f b1 b2))\n"
+       "    (block b1 ()\n"
+       "      (= (s1 i64) (l.sar v_fix (i 3)))\n"
+       "      (= (r1 i64) (l.add s0 s1))\n"
+       "      (ret r1))\n"
+       "    (block b2 () (ret s0)))\n"
+       "  (func eb_dedup_hot ((p_fix val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (f b1))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (br f b1 b2))\n"
+       "    (block b1 () (= (s1 i64) (l.sar v_fix (i 3))) (ret s1))\n"
+       "    (block b2 () (= (s2 i64) (l.sar v_fix (i 3))) (= (r2 i64) (l.add s2 (i 1))) (ret r2)))\n"
+       "  (func eb_shift_amt ((p_fix val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (f b1))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (= (s2 i64) (l.sar v_fix (i 2)))\n"
+       "      (br f b1 b2))\n"
+       "    (block b1 ()\n"
+       "      (= (s4 i64) (l.sar v_fix (i 4)))\n"
+       "      (= (s3 i64) (l.sar v_fix (i 3)))\n"
+       "      (= (r i64) (l.add s4 s3))\n"
+       "      (ret r))\n"
+       "    (block b2 () (ret s2)))\n"
+       "  (func eb_cold_skip ((p1 val (fix)) (p2 val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p1 val (fix)) (p2 val (fix)) (f b1))\n"
+       "      (= (v1 i64) (l.val.bits p1))\n"
+       "      (= (v2 i64) (l.val.bits p2))\n"
+       "      (br f b_cold b_pwf))\n"
+       "    (block b_cold () (attrs cold) (= (sc i64) (l.sar v1 (i 3))) (ret sc))\n"
+       "    (block b_pwf () (attrs pwf-cold) (= (sp i64) (l.sar v2 (i 3))) (ret sp)))\n"
+       "  (func eb_multi_def ((p1 val (fix)) (p2 val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p1 val (fix)) (p2 val (fix)) (f b1))\n"
+       "      (= (v1 i64) (l.val.bits p1))\n"
+       "      (= (mid i64) (l.add v1 (i 1)))\n"
+       "      (= (v2 i64) (l.val.bits p2))\n"
+       "      (= (cmp b1) (l.gt mid v2))\n"
+       "      (br cmp b1 b2))\n"
+       "    (block b1 ()\n"
+       "      (= (s1 i64) (l.sar v1 (i 3)))\n"
+       "      (= (s2 i64) (l.sar v2 (i 3)))\n"
+       "      (= (r i64) (l.add s1 s2))\n"
+       "      (ret r))\n"
+       "    (block b2 () (ret mid)))\n"
+       "  (func eb_sar_purity ((p1 val (fix)) (p2 val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p1 val (fix)) (p2 val (fix)) (f b1))\n"
+       "      (= (v1 i64) (l.val.bits p1))\n"
+       "      (= (v2 i64) (l.val.bits p2))\n"
+       "      (br f b1 b2))\n"
+       "    (block b1 ()\n"
+       "      (= (sf i64) (l.sar v1 (i 3)) (facts (len-of p1)))\n"
+       "      (= (sa i64) (l.sar v2 (i 3)) (attr slen 8))\n"
+       "      (= (r i64) (l.add sf sa))\n"
+       "      (ret r))\n"
+       "    (block b2 () (ret v1)))\n"
+       "  (func eb_phase12 ((p_fix val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (f b1)) (br f b1 b2))\n"
+       "    (block b1 () (= (v1 i64) (l.val.bits p_fix)) (= (s1 i64) (l.sar v1 (i 3))) (ret s1))\n"
+       "    (block b2 () (= (v2 i64) (l.val.bits p_fix)) (= (s2 i64) (l.sar v2 (i 3))) (= (r2 i64) (l.add s2 (i 1))) (ret r2)))\n"
+       "  (func eb_backedge ((p_fix val (fix)) (f b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((p_fix val (fix)) (f b1))\n"
+       "      (= (v_fix i64) (l.val.bits p_fix))\n"
+       "      (br f b1 b2))\n"
+       "    (block b1 () (= (s1 i64) (l.sar v_fix (i 3))) (jump entry p_fix f))\n"
+       "    (block b2 () (ret v_fix))))\n"))
+
+;; Direct AIR-L selftest for `xa-air-opt-r5-unbox-affine-iv-fn` entry-block `l.sar` hoisting (returns list of failure names).
+(def xa-air-opt-r5ai-eb-sar-selftest ()
+  (let ((pr (xa-air-parse-str (xa-air-r5ai-eb-st-src))))
+    (if (null (car pr))
+      (list (cat "r5ai-eb-sar-parse:" (str (cdr pr))))
+      (let* ((m (cdr pr))
+             (fns (xa-air-r5ai-eb-map (xa-air-mod-funcs m) nil))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) fns (xa-air-mod-attrs m)))
+             (vr (xa-air-verify-mod m1)))
+        (if (null (car vr))
+          (list (cat "r5ai-eb-sar-verify:" (str (cdr vr))))
+          (let* ((biv (lambda (nm (bi i64)) (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (xa-air-r5ai-eb-st-fn fns nm)) bi))))
+                 (a0 (biv "eb_fix_vs_un" 0)) (a1 (biv "eb_fix_vs_un" 1))
+                 (ok-a (and (fx= (xa-air-r5ai-eb-st-didx a0 0 (vec-len a0) "v_fix") 0)
+                            (fx= (xa-air-r5ai-eb-st-didx a0 0 (vec-len a0) "s_fix") 1)
+                            (fx= (xa-air-r5ai-eb-st-didx a0 0 (vec-len a0) "v_un") 2)
+                            (fx= (xa-air-r5ai-eb-st-didx a0 0 (vec-len a0) "tag") 3)
+                            (fx= (xa-air-r5ai-eb-st-didx a0 0 (vec-len a0) "is0") 4)
+                            (fx= (xa-air-r5ai-eb-st-cnt a0 0 (vec-len a0) "l.sar" 0) 1)
+                            (fx= (xa-air-r5ai-eb-st-cnt a1 0 (vec-len a1) "l.sar" 0) 1)
+                            (fx>= (xa-air-r5ai-eb-st-didx a1 0 (vec-len a1) "s_un") 0)
+                            (fx< (xa-air-r5ai-eb-st-didx a1 0 (vec-len a1) "s_fix") 0)))
+                 (n0 (biv "eb_non_valbits" 0)) (n1 (biv "eb_non_valbits" 1))
+                 (ok-n (and (fx= (xa-air-r5ai-eb-st-cnt n0 0 (vec-len n0) "l.sar" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt n1 0 (vec-len n1) "l.sar" 0) 2)))
+                 (d0 (biv "eb_dedup_b0" 0)) (d1 (biv "eb_dedup_b0" 1))
+                 (ok-d0 (and (fx= (xa-air-r5ai-eb-st-cnt d0 0 (vec-len d0) "l.sar" 0) 1)
+                             (fx= (xa-air-r5ai-eb-st-didx d0 0 (vec-len d0) "s0") 1)
+                             (fx< (xa-air-r5ai-eb-st-didx d0 0 (vec-len d0) "s1") 0)
+                             (fx= (xa-air-r5ai-eb-st-cnt d1 0 (vec-len d1) "l.sar" 0) 0)
+                             (equal (xa-air-inst-args (vec-ref d1 0)) '((var "s0") (var "s0")))))
+                 (h0 (biv "eb_dedup_hot" 0)) (h1 (biv "eb_dedup_hot" 1)) (h2 (biv "eb_dedup_hot" 2))
+                 (ok-dh (and (fx= (xa-air-r5ai-eb-st-cnt h0 0 (vec-len h0) "l.sar" 0) 1)
+                             (fx= (xa-air-r5ai-eb-st-didx h0 0 (vec-len h0) "s1") 1)
+                             (fx< (xa-air-r5ai-eb-st-didx h0 0 (vec-len h0) "s2") 0)
+                             (fx= (xa-air-r5ai-eb-st-cnt h1 0 (vec-len h1) "l.sar" 0) 0)
+                             (fx= (xa-air-r5ai-eb-st-cnt h2 0 (vec-len h2) "l.sar" 0) 0)
+                             (equal (xa-air-inst-args (vec-ref h2 0)) '((var "s1") (imm-i 1)))))
+                 (sa0 (biv "eb_shift_amt" 0)) (sa1 (biv "eb_shift_amt" 1))
+                 (ok-sa (and (fx= (xa-air-r5ai-eb-st-didx sa0 0 (vec-len sa0) "v_fix") 0)
+                             (fx= (xa-air-r5ai-eb-st-didx sa0 0 (vec-len sa0) "s3") 1)
+                             (fx= (xa-air-r5ai-eb-st-didx sa0 0 (vec-len sa0) "s2") 2)
+                             (fx= (xa-air-r5ai-eb-st-cnt sa0 0 (vec-len sa0) "l.sar" 0) 2)
+                             (fx= (xa-air-r5ai-eb-st-cnt sa1 0 (vec-len sa1) "l.sar" 0) 1)
+                             (fx>= (xa-air-r5ai-eb-st-didx sa1 0 (vec-len sa1) "s4") 0)
+                             (fx< (xa-air-r5ai-eb-st-didx sa1 0 (vec-len sa1) "s3") 0)))
+                 (c0 (biv "eb_cold_skip" 0)) (c1 (biv "eb_cold_skip" 1)) (c2 (biv "eb_cold_skip" 2))
+                 (ok-c (and (fx= (xa-air-r5ai-eb-st-cnt c0 0 (vec-len c0) "l.sar" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt c1 0 (vec-len c1) "l.sar" 0) 1)
+                            (fx= (xa-air-r5ai-eb-st-cnt c2 0 (vec-len c2) "l.sar" 0) 1)))
+                 (m0 (biv "eb_multi_def" 0)) (m1v (biv "eb_multi_def" 1))
+                 (ok-m (and (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "v1") 0)
+                            (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "s1") 1)
+                            (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "mid") 2)
+                            (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "v2") 3)
+                            (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "s2") 4)
+                            (fx= (xa-air-r5ai-eb-st-didx m0 0 (vec-len m0) "cmp") 5)
+                            (fx= (xa-air-r5ai-eb-st-cnt m0 0 (vec-len m0) "l.sar" 0) 2)
+                            (fx= (xa-air-r5ai-eb-st-cnt m1v 0 (vec-len m1v) "l.sar" 0) 0)))
+                 (p0 (biv "eb_sar_purity" 0)) (p1 (biv "eb_sar_purity" 1))
+                 (ok-p (and (fx= (xa-air-r5ai-eb-st-cnt p0 0 (vec-len p0) "l.sar" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt p1 0 (vec-len p1) "l.sar" 0) 2)))
+                 (q0 (biv "eb_phase12" 0)) (q1 (biv "eb_phase12" 1)) (q2 (biv "eb_phase12" 2))
+                 (ok-q (and (fx= (vec-len q0) 2)
+                            (equal (str (xa-air-inst-op (vec-ref q0 0))) "l.val.bits")
+                            (equal (str (xa-air-inst-op (vec-ref q0 1))) "l.sar")
+                            (fx= (xa-air-r5ai-eb-st-cnt q1 0 (vec-len q1) "l.val.bits" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt q1 0 (vec-len q1) "l.sar" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt q2 0 (vec-len q2) "l.val.bits" 0) 0)
+                            (fx= (xa-air-r5ai-eb-st-cnt q2 0 (vec-len q2) "l.sar" 0) 0)))
+                 (be0 (biv "eb_backedge" 0)) (be1 (biv "eb_backedge" 1))
+                 (ok-be (and (fx= (xa-air-r5ai-eb-st-cnt be0 0 (vec-len be0) "l.sar" 0) 0)
+                             (fx= (xa-air-r5ai-eb-st-cnt be1 0 (vec-len be1) "l.sar" 0) 1))))
+            (xa-air-opt-licm-st-fails
+              (list (xa-air-opt-licm-st-check ok-a "r5ai-eb-sar-fix-vs-un-placement")
+                    (xa-air-opt-licm-st-check ok-n "r5ai-eb-sar-non-valbits-reject")
+                    (xa-air-opt-licm-st-check ok-d0 "r5ai-eb-sar-dedup-b0")
+                    (xa-air-opt-licm-st-check ok-dh "r5ai-eb-sar-dedup-hot")
+                    (xa-air-opt-licm-st-check ok-sa "r5ai-eb-sar-shift-amt")
+                    (xa-air-opt-licm-st-check ok-c "r5ai-eb-sar-cold-pwf-skip")
+                    (xa-air-opt-licm-st-check ok-m "r5ai-eb-sar-multi-def-splice")
+                    (xa-air-opt-licm-st-check ok-p "r5ai-eb-sar-facts-attrs-purity")
+                    (xa-air-opt-licm-st-check ok-q "r5ai-eb-sar-phase1-phase2")
+                    (xa-air-opt-licm-st-check ok-be "r5ai-eb-sar-b0-backedge"))
+              nil)))))))

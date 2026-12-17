@@ -2583,3 +2583,50 @@
               nil
               (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) (+ nf64 1)))
             (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) nf64)))))))
+
+;; Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is a `(fix)`-param `(l.val.bits p)` in `b0`,
+;; recording `srcv -> ins` in `h-m` so each hoisted untag is spliced immediately after `v`'s def without splitting `b0`'s `br`.
+(def- xa-air-r5ai-eb-sar-iv ((iv vec) (i i64) (n i64) b0-defs seen-sar sub-m drop-m h-m)
+  (if (fx>= i n) (list seen-sar sub-m drop-m h-m)
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (ok (and (equal op "l.sar") (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                    (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+                    (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (nth 1 as) '(imm-i 3))
+                    (has b0-defs (xa-air-v-op-arg1 (nth 0 as))))))
+      (if (not ok)
+        (xa-air-r5ai-eb-sar-iv iv (fx+ i 1) n b0-defs seen-sar sub-m drop-m h-m)
+        (let* ((srcv (xa-air-v-op-arg1 (nth 0 as))) (dn (xa-air-v-dst-name (car ds))) (prev (get seen-sar srcv)))
+          (if (not (null prev))
+            (xa-air-r5ai-eb-sar-iv iv (fx+ i 1) n b0-defs seen-sar (put sub-m dn (list 'var prev)) (put drop-m dn t) h-m)
+            (xa-air-r5ai-eb-sar-iv iv (fx+ i 1) n b0-defs (put seen-sar srcv dn) sub-m (put drop-m dn t) (put h-m srcv ins))))))))
+
+;; Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`.
+(def xa-air-r5ai-eb-sar-blks ((blks vec) (b i64) (nb i64) b0-defs seen-sar sub-m drop-m h-m)
+  (if (fx>= b nb) (list sub-m drop-m h-m)
+    (let* ((blk (vec-ref blks b)) (at (xa-air-blk-attrs blk))
+           (skip (or (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "pwf-cold") (xa-air-v-has-attr-p at "handler"))))
+      (if skip
+        (xa-air-r5ai-eb-sar-blks blks (fx+ b 1) nb b0-defs seen-sar sub-m drop-m h-m)
+        (let* ((iv (xa-air-blk-insts blk))
+               (r (xa-air-r5ai-eb-sar-iv iv 0 (vec-len iv) b0-defs seen-sar sub-m drop-m h-m)))
+          (xa-air-r5ai-eb-sar-blks blks (fx+ b 1) nb b0-defs (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))))
+
+;; Collect `b0` `(l.val.bits fix_param)` defs and any existing `(l.sar v 3)` already in `b0`.
+(def xa-air-r5ai-eb-b0-info ((iv vec) (i i64) (n i64) fp-m defs sars)
+  (if (fx>= i n) (cons defs sars)
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (dn (if (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))
+                 (xa-air-v-dst-name (car ds)) nil))
+           (fx-vb (and (not (null dn)) (equal op "l.val.bits") (fx= (xa-list-len as) 1)
+                       (eq (xa-air-v-op-tag (car as)) 'var) (has fp-m (xa-air-v-op-arg1 (car as)))))
+           (d1 (if fx-vb (put defs dn t) defs))
+           (s1 (if (and (not (null dn)) (equal op "l.sar")
+                        (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (nth 1 as) '(imm-i 3)))
+                 (put sars (xa-air-v-op-arg1 (nth 0 as)) dn) sars)))
+      (xa-air-r5ai-eb-b0-info iv (fx+ i 1) n fp-m d1 s1))))
+
+;; Splice each hoisted `(l.sar d 3)` in `h-m` immediately after the `b0` instruction defining `d`.
+(def xa-air-r5ai-eb-ins-sars ((iv vec) (i i64) (n i64) h-m acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)) (hi (if (null d) nil (get h-m d))))
+      (xa-air-r5ai-eb-ins-sars iv (fx+ i 1) n h-m (if (null hi) (cons ins acc) (cons hi (cons ins acc)))))))
