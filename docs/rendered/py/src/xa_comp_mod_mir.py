@@ -627,7 +627,8 @@ def xa_comp_tmpl_scan_rec_pieces(lut, s, i, end, need):
                 if ((a | b) > 63):
                     return sym("all")
                 else:
-                    return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, map_put(need, (a | al_wrap((b << 6))), True))
+                    k = (a | al_wrap((b << 6)))
+                    return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, (need if (k in need) else map_put(need, k, True)))
             else:
                 return sym("all")
 
@@ -639,30 +640,33 @@ def xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, need_m):
     else:
         st = head(starts)
         sh = (st & 15)
-        sub = al_at(subs, sh)
-        pcs = al_at(sub, 2)
+        sb = al_at(subs, sh)
+        pcs = al_at(sb, 2)
         if vecp(pcs):
             return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, need_m)
         else:
-            s = al_at(sub, 0)
+            s = al_at(sb, 0)
             off = (st >> 4)
             end = string_find(s, "\n", off)
+            rec = al_sub(s, off, end)
             cur0 = need_m.get(sh)
             cur = ({} if (cur0 is None) else cur0)
-            nxt = xa_comp_tmpl_scan_rec_pieces(lut, s, off, end, cur)
+            nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, 0, al_len(rec), cur)
             return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, map_put(need_m, sh, nxt))
 
-# Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+# Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+# `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
 # local
-def xa_comp_tmpl_pieces_sel(lut, s, i, end, need, idx, acc):
-    if (i >= end):
+def xa_comp_tmpl_pieces_sel(lut, s, i, end, need, idx, rem, acc):
+    if ((i >= end) or ((not al_eq(need, sym("all"))) and (rem <= 0))):
         return xa_air_list_to_vec(reverse(acc))
     elif (al_eq(need, sym("all")) or (idx in need)):
         r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
-        return xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
+        return xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), al_wrap((rem - 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
     else:
-        j = xa_comp_tmpl_skip_to_sp(s, i, end)
-        return xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), cons(None, acc))
+        sp = string_find(s, " ", i)
+        j = (end if ((sp < 0) or (sp > end)) else sp)
+        return xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), rem, cons(None, acc))
 
 # Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
 # local
@@ -679,7 +683,7 @@ def xa_comp_tmpl_mat_subs(subs, k, n, lut, need_m, acc):
             pv = (
                 []
                 if ((need is None) or ((not al_eq(need, sym("all"))) and al_num_eq(al_len(need), 0)))
-                else xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, None)
+                else xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, (1 if al_eq(need, sym("all")) else al_len(need)), None)
             )
             return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons([al_at(sub, 0), al_at(sub, 1), pv, al_at(sub, 3)], acc))
 
