@@ -1,0 +1,264 @@
+#!/usr/bin/env alien-run
+;;; tests/run_quick_tests.aln -- Fast, offline-safe cross-pillar test suite (`make test-quick`)
+;;; Targets ~2-3 minutes wall time and ~1.5 GiB peak RSS on a warm build at `--jobs 4` inside a
+;;; `--network=none` container (loopback 127.0.0.1 only, zero external network/DNS dependencies).
+;;; Covers core compiler/runtime self-tests, core libraries, AlienDB (full runner), AlienDW,
+;;; AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet.
+;;; Usage: build/alien-run --lib-dir lib tests/run_quick_tests.aln [--jobs N]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type quick-case (tuple str (list str)))
+(type quick-env (list (pair str str)))
+(type quick-job (tuple quick-case (list str) (? quick-env) str i64))
+(type quick-result (tuple quick-case i64 str str i64))
+
+;; Declare CLI options for the offline quick suite runner.
+(def- quick-options ()
+  (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16; default 4 for bounded RAM)")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate the Alien checkout root from candidate directories.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/file-p (sh/path-join dir "tests/db/run_all_db_tests.aln")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build one native build/alien job with explicit opt/flags/entrypoint and expected output markers.
+(def- aln-job ((root str) (alien str) (env quick-env) (label str) (flags (list str))
+               (rel str) (entry str) (marker str) (secs i64)) -> quick-job
+  (vec (vec label (list marker))
+       (cons alien (append flags (list "--lib-dir" "lib" "--file" rel "--run" entry)))
+       env root secs))
+
+;; Build one alien-run script job.
+(def- script-job ((root str) (runner str) (env quick-env) (label str) (rel str)
+                  (extra (list str)) (marker str) (secs i64)) -> quick-job
+  (vec (vec label (list marker))
+       (append (list runner "--lib-dir" "lib" rel) extra)
+       env root secs))
+
+;; Return the last non-empty trimmed line of stdout, or "".
+(def- last-nonempty-line ((lines (list str)) (last str)) -> str
+  (if (null lines)
+    last
+    (let ((tl (s/trim (car lines))))
+      (last-nonempty-line (cdr lines) (if (equal tl "") last tl)))))
+
+;; True when a single line contains every substring in `parts`.
+(def- line-has-all-parts-p ((line str) (parts (list str))) -> bool
+  (cond
+    ((null parts) t)
+    ((s/contains line (car parts)) (line-has-all-parts-p line (cdr parts)))
+    (t nil)))
+
+;; True when at least one line in `lines` contains every substring in `parts`.
+(def- any-line-has-all-p ((lines (list str)) (parts (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((line-has-all-parts-p (car lines) parts) t)
+    (t (any-line-has-all-p (cdr lines) parts))))
+
+;; True when stdout satisfies `markers`: single integer marker requires exact whole line;
+;; single text marker uses substring match; multi-part list requires all parts on the SAME stdout line.
+(def- markers-ok-p ((out str) (markers (list str))) -> bool
+  (cond
+    ((null markers) t)
+    ((null (cdr markers))
+     (let ((m (car markers)))
+       (cond
+         ((equal m "") t)
+         ((s/digits-p m) (tk/has-output-line out m))
+         (t (s/contains out m)))))
+    (t (any-line-has-all-p (s/split-lines out) markers))))
+
+;; Validate one quick-suite job result fail-closed, checking exit status before scanning output.
+(def- check-result ((markers (list str)) (rc i64) (out str) (combined str)) -> str
+  (cond
+    ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
+    ((not (fx= rc 0)) (cat "exit " (str rc)))
+    (t (let ((fail-lines (tk/fail-lines combined)))
+         (cond
+           ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
+           ((s/contains combined "LispError:") "raised LispError")
+           ((not (markers-ok-p out markers))
+            (cat "missing expected marker: " (string-join markers " && ")
+                 " (tail: " (last-nonempty-line (s/split-lines out) "") ")"))
+           (t ""))))))
+
+;; Verify returned result labels match the submitted job labels 1-to-1 in exact order (no drops or duplicates).
+(def- labels-match-p ((jobs (list quick-job)) (results (list quick-result))) -> bool
+  (cond
+    ((and (null jobs) (null results)) t)
+    ((or (null jobs) (null results)) nil)
+    ((equal (at (at (car jobs) 0) 0) (at (at (car results) 0) 0))
+     (labels-match-p (cdr jobs) (cdr results)))
+    (t nil)))
+
+;; Print each child [SKIP] line indented beneath its parent [PASS] line.
+(def- print-skip-lines ((lines (list str))) -> i64 !io
+  (if (null lines) 0
+    (progn (print (cat "  " (car lines))) (print-skip-lines (cdr lines)))))
+
+;; Report parallel job results in deterministic order and return #(passed failed skips).
+(def- report-results ((results (list quick-result)) (pass i64) (fail i64) (skips i64)) -> (tuple i64 i64 i64) !io
+  (if (null results)
+    (vec pass fail skips)
+    (let* ((r (car results))
+           (label (at (at r 0) 0))
+           (markers (at (at r 0) 1))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4))
+           (combined (cat out "\n" err))
+           (why (check-result markers rc out combined)))
+      (if (equal why "")
+        (let ((skip-lines (tk/skip-scan combined)))
+          (print (cat "[PASS] " label " (" (str ms) " ms)"))
+          (print-skip-lines skip-lines)
+          (report-results (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
+        (progn
+          (print (cat "[FAIL] " label " (" why ", " (str ms) " ms)"))
+          (print (s/rstrip-nl combined))
+          (report-results (cdr results) pass (fx+ fail 1) skips))))))
+
+;; Build the offline-safe, bounded-RAM cross-pillar test job list.
+(def- quick-jobs ((root str) (alien str) (runner str) (at-bin str) (env quick-env)) -> (list quick-job)
+  (list
+    ;; 1. Core compiler & runtime self-tests (offline, non-bootstrap phases)
+    (vec (vec "core/alien-test-smoke" (list "SKIPPED-PHASES=0 FAIL=0"))
+         (list at-bin "--phases" "0,1,4,7,8,11,16" "--skip-bootstrap")
+         env root 120)
+    ;; 2. Long-pole suites launched first so the parallel pool avoids tail stalls
+    (aln-job root alien env "acr/t_r15_acr_h2_tls_https_sec" (list "--acr" "-O1")
+             "tests/acr/t_r15_acr_h2_tls_https_sec.aln" "xa-cli-main" "PASS t_r15_acr_h2_tls_https_sec:" 120)
+    (aln-job root alien env "web/w8_client_acr_test" (list "--acr" "--strict-types" "-O1")
+             "tests/web/w8_client_acr_test.aln" "main" "PASS w8_client_acr_test" 120)
+    (vec (vec "lib/core-fast" (list "All library tests PASSED"))
+         (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "--fast" "--jobs" "1"
+               "pkg" "fs" "fastpaths" "template" "dns" "http1")
+         env root 120)
+    (aln-job root alien env "lib/script_os_test" (list "-O1") "tests/script_os_test.aln" "main" "ALL PASS" 120)
+    ;; 3. AlienDW (compiled at -O1 to keep peak RSS <= 1.5 GiB inside small containers)
+    (aln-job root alien env "dw/run_dw_tests" (list "-O1") "tests/dw/run_dw_tests.aln" "main" "34 / 34 PASS" 120)
+    (aln-job root alien env "dw/dw_dist_net_test" (list "--acr" "-O1") "tests/dw/dw_dist_net_test.aln" "main" "DW_DIST_NET_OK" 120)
+    (aln-job root alien env "dw/dw_r54_regress_test" (list "--strict-types" "--caps" "none" "-O1")
+             "tests/dw/dw_r54_regress_test.aln" "main" "DW_R54_OK ALL_TESTS_PASSED" 120)
+    (aln-job root alien env "dw/dw_w8b_footer_trust_test" (list "--strict-types" "-O1")
+             "tests/dw/dw_w8b_footer_trust_test.aln" "main" "0" 120)
+    ;; 4. AlienBrowser (offline security, WPT reftests, loopback net_live, mock bridge, live dual-serve)
+    (aln-job root alien env "browser/test_browser_net_live" (list "--acr" "-O1")
+             "tests/browser/test_browser_net_live.aln" "main" "BROWSER_NET_LIVE_OK" 120)
+    (aln-job root alien env "browser/test_browser_wpt_reftests" (list "-O1")
+             "tests/browser/test_browser_wpt_reftests.aln" "main" "86/86 WPT/html5lib/Acid2/layout-snapshot checks PASSED" 120)
+    (aln-job root alien env "browser/test_browser_r106" (list "-O1")
+             "tests/browser/test_browser_r106.aln" "main" "ALL_TESTS_PASSED" 120)
+    (script-job root runner env "browser/test_browser_anet5_mock"
+                "tests/browser/test_browser_anet5_mock.aln" nil "V13 Lane 1 total: 60 checks, 0 failed" 120)
+    (aln-job root alien env "browser/dual_serve_demo" (list "--acr" "-O1")
+             "examples/alien_browser/dual_serve_demo.aln" "main" "0" 120)
+    (aln-job root alien env "browser/h2_pool_demo" (list "--acr" "-O1")
+             "examples/alien_browser/h2_pool_demo.aln" "main" "[PASS] h2_pool_demo:" 120)
+    ;; 5. AlienWeb (pure + offline loopback ACR HTTP/WS/SSE/ALNR/client/webhook)
+    (aln-job root alien env "web/pure_web_test" (list "--strict-types" "--caps" "none" "-O1")
+             "tests/web/pure_web_test.aln" "main" "42" 120)
+    (aln-job root alien env "web/auth_test" (list "--strict-types" "--caps" "none" "-O1")
+             "tests/web/auth_test.aln" "main" "0" 120)
+    (aln-job root alien env "web/fuzz_ws_html_builder_test" (list "--acr" "--strict-types" "-O1")
+             "tests/web/fuzz_ws_html_builder_test.aln" "main" "PASS: WebSocket, SSE, HTML and socket lifecycle" 120)
+    (aln-job root alien env "web/webhook_acr_test" (list "--acr" "--strict-types" "-O1")
+             "tests/web/webhook_acr_test.aln" "main" "PASS webhook_acr_test" 120)
+    ;; 6. AlienMVC (core, routing/controller, streaming)
+    (aln-job root alien env "mvc/mvc_core_test" (list "--caps" "none" "--strict-types" "-O1")
+             "tests/mvc/mvc_core_test.aln" "main" "42" 120)
+    (aln-job root alien env "mvc/mvc_p1a_test" (list "--caps" "none" "--strict-types" "-O1")
+             "tests/mvc/mvc_p1a_test.aln" "main" "42" 120)
+    (aln-job root alien env "mvc/mvc_stream_test" (list "--acr" "-O1")
+             "tests/mvc/mvc_stream_test.aln" "main" "42" 120)
+    ;; 7. AlienACR (loopback TCP/UDP/DNS/HTTP/dist nodes)
+    (aln-job root alien env "acr/t13_tcp_epoll_reactor" (list "--acr" "-O1")
+             "tests/acr/t13_tcp_epoll_reactor.aln" "main" "PASS t13_tcp_epoll_reactor:" 120)
+    (aln-job root alien env "acr/t16_acr_http" (list "--acr" "-O1")
+             "tests/acr/t16_acr_http.aln" "main" "PASS t16_acr_http:" 120)
+    (aln-job root alien env "acr/t17_acr_net_udp_dns_v6" (list "--acr" "-O1")
+             "tests/acr/t17_acr_net_udp_dns_v6.aln" "main" "PASS t17_acr_net_udp_dns_v6:" 120)
+    (aln-job root alien env "acr/t20_acr_dist_nodes" (list "--acr" "-O1")
+             "tests/acr/t20_acr_dist_nodes.aln" "main" "PASS t20_acr_dist_nodes:" 120)
+    (aln-job root alien env "acr/t_huntlib_net_dns" (list "--acr" "-O1")
+             "tests/acr/t_huntlib_net_dns.aln" "main" "PASS t_huntlib_net_dns:" 120)
+    ;; 8. AlienFS & AlienNet (storage + loopback TCP sync + network stack)
+    (script-job root runner env "os/run_alienfs_test" "tests/run_alienfs_test.aln" nil "[PASS] run_alienfs_test:" 120)
+    (aln-job root alien env "os/run_alienfs_net_sync_live_test" (list "--acr" "-O1")
+             "tests/run_alienfs_net_sync_live_test.aln" "xa-cli-main" "[PASS] run_alienfs_net_sync_live_test:" 120)
+    (script-job root runner env "net/run_aliennet_test" "tests/run_aliennet_test.aln" nil "[PASS] run_aliennet_test:" 120)
+    (script-job root runner env "net/run_aliennet_dns_test" "tests/run_aliennet_dns_test.aln" nil "[PASS] run_aliennet_dns_test:" 120)
+    (script-job root runner env "net/run_os_net_tcp_test" "tests/run_os_net_tcp_test.aln" nil "[PASS] run_os_net_tcp_test:" 120)
+    (aln-job root alien env "net/run_os_net_v2_transports_test" (list "--acr" "-O1")
+             "tests/run_os_net_v2_transports_test.aln" "main" "[PASS] run_os_net_v2_transports_test:" 120)))
+
+;; Execute all quick-suite jobs plus the full AlienDB runner and return exit code.
+(def- run-quick-suite ((root-in str) (jobs i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns))
+         (root (or (sh/abs-path root-in) root-in))
+         (alien (sh/path-join root "build/alien"))
+         (runner (sh/path-join root "build/alien-run"))
+         (at-bin (sh/path-join root "build/alien-test"))
+         (cookie (or (sh/getenv "ALIEN_NODE_COOKIE") (sh/rand-hex 16))))
+    (if (or (null cookie) (equal cookie ""))
+      (progn (print-err "[FAIL] test-quick: failed to generate random ALIEN_NODE_COOKIE") 1)
+      (let* ((cur-path (or (sh/getenv "PATH") "/usr/bin:/bin"))
+             (env (list (cons "ALIEN_NODE_COOKIE" cookie)
+                        (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")
+                        (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")
+                        (cons "PATH" (cat (sh/path-join root "build") ":" cur-path))))
+             (job-list (quick-jobs root alien runner at-bin env))
+             (expected (fx+ (len job-list) 1))
+             (_ (print (cat "Alien test-quick: running " (str (len job-list)) " cross-pillar suites + AlienDB runner (jobs=" (str jobs) ")")))
+             (results (sh/run-parallel jobs job-list))
+             (tally1 (report-results results 0 0 0))
+             (db-job (list (vec (vec "db/run_all_db_tests" (list "AlienDB summary:" " passed, 0 failed, "))
+                                (list runner "--lib-dir" "lib" "tests/db/run_all_db_tests.aln" "--jobs" (str jobs))
+                                env root 180)))
+             (db-res (sh/run-parallel 1 db-job))
+             (tally2 (report-results db-res (at tally1 0) (at tally1 1) (at tally1 2)))
+             (passed (at tally2 0))
+             (failed (at tally2 1))
+             (skips (at tally2 2))
+             (ids-ok (and (labels-match-p job-list results) (labels-match-p db-job db-res)))
+             (total-fail (if ids-ok failed (fx+ failed 1)))
+             (_m (if ids-ok
+                   nil
+                   (print (cat "[FAIL] test-quick: result job identity mismatch (got "
+                               (str (fx+ passed failed)) "/" (str expected) ")"))))
+             (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+             (status (cond ((fx> total-fail 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+        (print (cat "Alien test-quick summary: " (str passed) " passed, " (str total-fail) " failed, "
+                    (str skips) " skipped [" status "] (" (str ms) " ms)"))
+        (if (and ids-ok (fx= total-fail 0) (fx= passed expected)) 0 1)))))
+
+;; CLI entrypoint for the offline-safe, bounded-RAM cross-pillar quick test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((specs (quick-options))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (jobs (get opts "jobs"))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "run_quick_tests.aln" "Offline-safe bounded-RAM quick test suite" specs)) 0)
+          ((or (fx< jobs 1) (fx> jobs 16))
+           (print-err "Usage: run_quick_tests.aln [--jobs N(1..16)]") 2)
+          ((null root)
+           (print-err "[FAIL] test-quick: run from the Alien checkout") 1)
+          (t (run-quick-suite root jobs)))))))

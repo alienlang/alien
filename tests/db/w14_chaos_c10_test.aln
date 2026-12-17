@@ -594,20 +594,61 @@
       (s2-parse-node-out out (if (fx>= nl 0) (fx+ nl 1) (len out)) (fx+ idx 1) n
         (tally-add tal ok (cat "s2-wasm32-" (str idx)))))))
 
-;; Compile the wasm32 --lib driver as a plain build and a native --wasm-strip release build.
-(def- s2-build-wasm32 ((base str)) -> (pair str str) (!fs !fs-ro !exec)
+;; Decode the first ULEB128 vector count and payload byte size of the first section with id target-id, or nil.
+(def- s2-sec-count-and-size ((secs (list str)) (target-id i64)) -> (? (pair i64 i64))
+  (if (null secs) nil
+    (let ((sec (car secs)))
+      (if (fx= (byte sec 0) target-id)
+        (let* ((sz (s2-uleb-at sec 1 0 0))
+               (cnt (if sz (s2-uleb-at sec (cdr sz) 0 0) nil)))
+          (if (and sz cnt) (cons (car cnt) (car sz)) nil))
+        (s2-sec-count-and-size (cdr secs) target-id)))))
+
+;; Compile the wasm32 --lib driver as plain, --wasm-strip (debug-only), --wasm-compact (outlined, no ICF),
+;; and --wasm-strip --wasm-compact (release build with 2-pass ICF gated on compact+strip in xa_be_wasm.aln).
+(def- s2-build-wasm32 ((base str)) -> (tuple str str str str) (!fs !fs-ro !exec)
   (let* ((dir (cat base "/s2_wasm")) (_m (sys-exec (list "mkdir" "-p" dir) ""))
-         (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (stripped (cat dir "/driver_rel.wasm"))
+         (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm"))
+         (stripped (cat dir "/driver_strip.wasm"))
+         (compact (cat dir "/driver_compact.wasm"))
+         (relbin (cat dir "/driver_rel.wasm"))
          (_w1 (write-file aln (s2-wasm-driver-src)))
          (cmp (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
-                              "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                              "--wasm-no-eh" "--wasm-min-pages" "16"
                               "--file" aln "--out-obj" wasm) ""))
          (_okc (if (fx= (at cmp 0) 0) t (error (cat "s2 wasm32 compile failed: " (at cmp 2)))))
+         (st (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                             "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16"
+                             "--file" aln "--out-obj" stripped) ""))
+         (_oks (if (fx= (at st 0) 0) t (error (cat "s2 wasm32 --wasm-strip compile failed: " (at st 2)))))
+         (co (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                             "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                             "--file" aln "--out-obj" compact) ""))
+         (_oko (if (fx= (at co 0) 0) t (error (cat "s2 wasm32 --wasm-compact compile failed: " (at co 2)))))
          (rel (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
                               "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
-                              "--file" aln "--out-obj" stripped) ""))
-         (_okr (if (fx= (at rel 0) 0) t (error (cat "s2 wasm32 --wasm-strip compile failed: " (at rel 2))))))
-    (cons wasm stripped)))
+                              "--file" aln "--out-obj" relbin) ""))
+         (_okr (if (fx= (at rel 0) 0) t (error (cat "s2 wasm32 --wasm-strip --wasm-compact compile failed: " (at rel 2))))))
+    (vec wasm stripped compact relbin)))
+
+;; Verify --wasm-strip --wasm-compact drops debug sections AND proves 2-pass ICF folded functions vs --wasm-compact alone.
+(def- s2-check-compact-icf ((plain str) (stripped str) (compact str) (rel str) (tal Tally)) -> Tally !io
+  (let* ((cs (s2-sections compact 8 nil))
+         (rs (s2-sections rel 8 nil))
+         (cfn (if cs (s2-sec-count-and-size cs 3) nil))
+         (ccode (if cs (s2-sec-count-and-size cs 10) nil))
+         (rfn (if rs (s2-sec-count-and-size rs 3) nil))
+         (rcode (if rs (s2-sec-count-and-size rs 10) nil))
+         (ok (and (not (null cs)) (not (null rs))
+                  (not (null cfn)) (not (null ccode)) (not (null rfn)) (not (null rcode))
+                  (equal (sub plain 0 8) (sub rel 0 8))
+                  (s2-no-debug? rs)
+                  (fx< (len rel) (len compact))
+                  (fx< (len rel) (len stripped))
+                  (fx= (car rfn) (car rcode))
+                  (fx< (car rfn) (car cfn))
+                  (fx< (cdr rcode) (cdr ccode)))))
+    (tally-add tal ok "s2-wasm-compact-icf")))
 
 ;; Run the natively stripped driver's 200 wasm32 trials in Node.
 (def- s2-run-wasm32 ((base str) (stripped str) (tal Tally)) -> Tally (!fs !fs-ro !io !exec)
@@ -619,13 +660,18 @@
              (_okr (if (fx= (at run 0) 0) t (error (cat "s2 node wasm32 failed: " (at run 2))))))
         (s2-parse-node-out (at run 1) 0 0 200 tal)))))
 
-;; Execute Swarm 2 (700 trials): 200 --wasm-strip + 150 lanes/colseg + 150 native WAL + 200 wasm32 Node.
+;; Execute Swarm 2 (701 trials): 200 --wasm-strip + 1 --wasm-compact ICF + 150 lanes/colseg + 150 native WAL + 200 wasm32 Node.
 (def- run-swarm2 ((base str)) -> Tally (!fs !fs-ro !io !try !exec)
-  (let ((bins (s2-build-wasm32 base)))
-    (->> (s2-strip-loop (read-file (car bins)) (read-file (cdr bins)) 0 200 24001 (make-tally 0 0))
+  (let* ((bins (s2-build-wasm32 base))
+         (plain (read-file (at bins 0)))
+         (stripped (read-file (at bins 1)))
+         (compact (read-file (at bins 2)))
+         (rel (read-file (at bins 3))))
+    (->> (s2-strip-loop plain stripped 0 200 24001 (make-tally 0 0))
+      (s2-check-compact-icf plain stripped compact rel)
       (s2-lanes-loop 0 150 24101)
       (s2-wal-loop (s2-wal-tmpl) 0 150 24201)
-      (s2-run-wasm32 base (cdr bins)))))
+      (s2-run-wasm32 base (at bins 3)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Swarm 3 (700 trials): dw_dist_htap (350) + backup_enc Suite 1 & 2 (350)
@@ -1068,7 +1114,7 @@
   (let* ((a0 (net/acr-monotonic-ns)) (s1 (run-swarm1 exe base))
          (_1 (print (cat "[SWARM 1] pager_vacuum + inline codec + strace: " (str (tally-pass s1)) "/700 PASS (" (str (elapsed-ms a0)) " ms)")))
          (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base))
-         (_2 (print (cat "[SWARM 2] --wasm-strip + lanes + wal + wasm32: " (str (tally-pass s2)) "/700 PASS (" (str (elapsed-ms a1)) " ms)")))
+         (_2 (print (cat "[SWARM 2] --wasm-strip + lanes + wal + wasm32: " (str (tally-pass s2)) "/701 PASS (" (str (elapsed-ms a1)) " ms)")))
          (a2 (net/acr-monotonic-ns)) (s3 (run-swarm3))
          (_3 (print (cat "[SWARM 3] dw_dist_htap + backup_enc S1/S2: " (str (tally-pass s3)) "/700 PASS (" (str (elapsed-ms a2)) " ms)")))
          (a3 (net/acr-monotonic-ns)) (s4 (run-swarm4 exe base))
