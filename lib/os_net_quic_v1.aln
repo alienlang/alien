@@ -315,23 +315,23 @@
   ;; Constant-time string equality delegated to pure leaf os_net_quic_reasm.
   (def- ct-eq-str ((a str) (b str)) -> bool (reasm/os-net-quic-ct-eq-str a b))
 
-  ;; Encode one VLQ field, failing closed on negative values.
-  (def- enc-vlq ((v i64)) -> (res/Result str str) (h3/os-net-h3-vlq-encode v))
-
-  ;; Encode non-negative VLQ fields tail-recursively into acc, then append tail (O(1) stack).
-  (def- enc-vlqs-acc ((vs (list i64)) (acc str) (tail str)) -> (res/Result str str)
-    (if (null vs) (res/Ok (cat acc tail))
-      (match (enc-vlq (car vs))
-        ((res/Err e) (res/Err e))
-        ((res/Ok b) (enc-vlqs-acc (cdr vs) (cat acc b) tail)))))
-  ;; Encode a list of non-negative VLQ fields followed by a raw suffix string.
-  (def- enc-vlqs ((vs (list i64)) (tail str)) -> (res/Result str str) (enc-vlqs-acc vs "" tail))
+  ;; Encode non-negative VLQ fields linearly into sb, then append tail (O(N), zero quadratic cat).
+  (def- enc-vlqs-acc ((vs (list i64)) (sb !strbuf) (tail str)) -> (res/Result str str)
+    (if (null vs) (res/Ok (strbuf-to-str (if (fx> (len tail) 0) (strbuf-push-str! sb tail) sb)))
+      (let ((v (car vs)))
+        (cond
+          ((fx< v 0) (res/Err "ERR_ARG"))
+          ((fx<= v 63) (enc-vlqs-acc (cdr vs) (strbuf-push-byte! sb v) tail))
+          ((fx<= v 16383) (enc-vlqs-acc (cdr vs) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 64 (fxshr v 8))) (fxand v 255)) tail))
+          (t (match (h3/os-net-h3-vlq-encode v) ((res/Err e) (res/Err e)) ((res/Ok b) (enc-vlqs-acc (cdr vs) (strbuf-push-str! sb b) tail))))))))
+  ;; Encode a list of non-negative VLQ fields followed by a raw suffix string in one pre-sized buffer.
+  (def- enc-vlqs ((vs (list i64)) (tail str)) -> (res/Result str str) (enc-vlqs-acc vs (strbuf-new (fx+ 32 (len tail))) tail))
 
   ;; Encode a single QuicFrame into its RFC 9000 wire byte representation.
   (def os-net-quic-encode-frame ((frm QuicFrame)) -> (res/Result str str)
     (match frm
       ((QFrmPadding cnt) (if (or (fx<= cnt 0) (fx> cnt 65535)) (res/Err "ERR_ARG") (res/Ok (reasm/os-net-quic-make-zeros cnt))))
-      ((QFrmPing) (enc-vlq (QUIC-FRM-PING)))
+      ((QFrmPing) (res/Ok (bytes-byte (QUIC-FRM-PING))))
       ((QFrmAck largest delay first-range ecn)
        (if ecn
          (enc-vlqs (list (QUIC-FRM-ACK-ECN) largest delay 0 first-range 0 0 0) "")
@@ -361,7 +361,7 @@
        (if is-app
          (enc-vlqs (list (QUIC-FRM-APP-CLOSE) ec (len rsn)) rsn)
          (enc-vlqs (list (QUIC-FRM-CONN-CLOSE) ec ft (len rsn)) rsn)))
-      ((QFrmHandshakeDone) (enc-vlq (QUIC-FRM-HANDSHAKE-DONE)))))
+      ((QFrmHandshakeDone) (res/Ok (bytes-byte (QUIC-FRM-HANDSHAKE-DONE))))))
 
   ;; Collect extra ACK range pairs (gap, ack-range) after the first range, rejecting PN underflow (RFC 9000 §19.3.1).
   (def- parse-ack-ranges ((buf str) (off i64) (rem i64) (smallest i64)
