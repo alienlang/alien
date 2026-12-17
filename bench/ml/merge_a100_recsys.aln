@@ -570,7 +570,8 @@
         (is-seq-f32 (or (equal nm "seq_colsum_bf16") (equal nm "seq_colsum_f16")
                         (equal nm "seq_ln_dwdb_bf16") (equal nm "seq_ln_dwdb_f16"))))
     (cond
-      ((or (equal dt "f32") is-seq-f32) (if is-mmoe-tr 5.0e-3 1.0e-3))
+      (is-seq-f32 1.0e-3)
+      ((equal dt "f32") (if is-mmoe-tr 5.0e-3 1.0e-3))
       ((or (equal dt "bf16") (equal dt "f16")) (if is-mmoe-tr 5.0e-2 3.0e-2))
       (t (error (cat "merge_a100_recsys: unsupported fused parity dtype: " dt))))))
 
@@ -850,11 +851,24 @@
       (if (fx= v want) t
         (error (cat "merge_a100_recsys: " lab "." k " contradicts pytorch passes: expected " (str want) ", got " (str v)))))))
 
+;; Fails closed if map m contains any key outside the allowlist map allowed.
+(def- check-allowed-keys ((lab str) (m any) (allowed (map str bool))) -> bool
+  (map-fold
+    (lambda ((_ok bool) (k str) (_v any)) -> bool
+      (if (has allowed k) t
+        (error (cat "merge_a100_recsys: unexpected key '" k "' in " lab))))
+    t m))
+
+;; Builds an O(1)-lookup string allowlist map from a short list of allowed key names.
+(def- make-key-set ((ks (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ks) acc (make-key-set (cdr ks) (put acc (car ks) t))))
+
 ;; Validates any fused hardware fields present in a prov-extra hardware map against validated pt-meta.
-(def- check-hw-submap ((lab str) (m any) (gpu str) (vram i64) (cc str) (sm str)) -> bool
+(def- check-hw-submap ((lab str) (m any) (gpu str) (vram i64) (cc str) (sm str) (extra-ks (list str))) -> bool
   (if (not (mapp m))
     (error (cat "merge_a100_recsys: " lab " must be a JSON object"))
-    (progn
+    (let ((allow (make-key-set (append (list "gpu" "vram_gib" "compute_cap" "sm_arch") extra-ks) (map))))
+      (check-allowed-keys lab m allow)
       (check-opt-str-eq lab m "gpu" gpu)
       (check-opt-int-eq lab m "vram_gib" vram)
       (check-opt-str-eq lab m "compute_cap" cc)
@@ -880,9 +894,10 @@
         (if (not (mapp hw))
           (error "merge_a100_recsys: provenance-extra.hardware must be a JSON object")
           (progn
-            (check-hw-submap "provenance-extra.hardware" hw gpu vram cc sm)
+            (check-hw-submap "provenance-extra.hardware" hw gpu vram cc sm
+                             (list "fused_33_cells" "interleaved_10_cells_retained"))
             (if (has hw "fused_33_cells")
-              (check-hw-submap "provenance-extra.hardware.fused_33_cells" (get hw "fused_33_cells") gpu vram cc sm)
+              (check-hw-submap "provenance-extra.hardware.fused_33_cells" (get hw "fused_33_cells") gpu vram cc sm nil)
               t)
             (if (has hw "interleaved_10_cells_retained")
               (let ((ret (get hw "interleaved_10_cells_retained")))
@@ -905,7 +920,29 @@
                  seen pm)))
       (collect-base-modes (cdr frows) s2))))
 
-;; Formats software JSON block strictly from validated pt-meta (failing closed on any contradicting prov-extra field).
+;; Counts distinct observed PyTorch modes per Sparse-MoE dispatch arm across sparse_moe rows -> #(n-sorted n-cap n-dense).
+(def- collect-smoe-arm-counts ((frows (list any)) (s-srt (map str bool)) (s-cap (map str bool)) (s-dns (map str bool))) -> any
+  (if (null frows)
+    (vec (len s-srt) (len s-cap) (len s-dns))
+    (let* ((r (car frows))
+           (fam (str (at r 3)))
+           (pm (at r 5)))
+      (if (not (equal fam "sparse_moe"))
+        (collect-smoe-arm-counts (cdr frows) s-srt s-cap s-dns)
+        (let ((st (map-fold
+                    (lambda ((acc any) (k str) (_v f64)) -> any
+                      (let* ((parts (split-mode-arm k))
+                             (base (at parts 0))
+                             (arm (at parts 1)))
+                        (cond
+                          ((equal arm "(sorted-moe)") (vec (put (at acc 0) base t) (at acc 1) (at acc 2)))
+                          ((equal arm "(cap-padded)") (vec (at acc 0) (put (at acc 1) base t) (at acc 2)))
+                          ((equal arm "(dense-masked)") (vec (at acc 0) (at acc 1) (put (at acc 2) base t)))
+                          (t acc))))
+                    (vec s-srt s-cap s-dns) pm)))
+          (collect-smoe-arm-counts (cdr frows) (at st 0) (at st 1) (at st 2)))))))
+
+;; Formats software JSON block strictly from validated pt-meta (failing closed on unknown or contradicting prov-extra fields).
 (def- fmt-sw-block ((prov-extra any) (ptv str) (drv str) (tf32 bool)) -> str
   (let ((single-sw (cat "{\n"
                         "    \"pytorch_version\": " (jstr ptv) ",\n"
@@ -917,7 +954,11 @@
       (let ((sw (get prov-extra "software")))
         (if (not (mapp sw))
           (error "merge_a100_recsys: provenance-extra.software must be a JSON object")
-          (progn
+          (let ((allow (make-key-set (list "pytorch_fused_33_cells" "pytorch_version"
+                                           "pytorch_interleaved_10_cells_retained"
+                                           "cuda_driver_version" "cuda_driver"
+                                           "alien_backend" "tf32_enabled") (map))))
+            (check-allowed-keys "provenance-extra.software" sw allow)
             (check-opt-str-eq "provenance-extra.software" sw "pytorch_fused_33_cells" ptv)
             (check-opt-str-eq "provenance-extra.software" sw "pytorch_version" ptv)
             (check-opt-str-eq "provenance-extra.software" sw "cuda_driver_version" drv)
@@ -984,14 +1025,22 @@
          " --out bench/ml/results_a100_recsys.json\"\n"
          "    }")))
 
-;; Formats timing_protocol prose reflecting actual pass counts, row counts, observed mode names, retention, and windows.
-(def- fmt-timing-protocol ((counts any) (proto any) (row-counts any) (base-modes (list str))
+;; Formats timing_protocol prose reflecting actual pass counts, row counts, observed mode names, Sparse MoE arm counts, and windows.
+(def- fmt-timing-protocol ((counts any) (proto any) (row-counts any) (base-modes (list str)) (smoe-arms any)
                            (has-int-ret bool) (tf32 bool)) -> str
   (let* ((n-aln (int (at counts 0))) (n-pt (int (at counts 1))) (n-int (int (at counts 3)))
          (wins (int (at proto 0))) (km (int (at proto 1))) (ks (int (at proto 2)))
          (n-fus (int (at row-counts 0))) (n-int-rows (int (at row-counts 1)))
          (n-modes (length base-modes))
          (modes-desc (string-join base-modes ", "))
+         (ns-srt (int (at smoe-arms 0))) (ns-cap (int (at smoe-arms 1))) (ns-dns (int (at smoe-arms 2)))
+         (smoe-desc
+           (if (and (fx= ns-srt 0) (fx= ns-cap 0) (fx= ns-dns 0))
+             ""
+             (cat "; Sparse MoE evaluates routed sorted dispatch across " (str ns-srt)
+                  " modes, fixed-capacity [E, 1280, D] batched-matmul dispatch (1.25x capacity factor, 0 dropped tokens) across "
+                  (str ns-cap) " modes, and dense-masked static-shape dispatch across " (str ns-dns)
+                  " modes, taking the fastest valid arm")))
          (fused-passes (if (fx= n-aln n-pt)
                          (cat (str n-aln) (if (fx= n-aln 1) " pass" " passes"))
                          (cat (str n-aln) " Alien / " (str n-pt) " PyTorch passes")))
@@ -1014,10 +1063,7 @@
          "(1) " (str n-fus) " high-batch fused/sequence cells (bench_a100_recsys_inproc.aln vs bench_a100_recsys_pt.py) "
          "use identical batched steady-state host wall-clock timing (median over " (str wins)
          " windows of K=" (str km) " synchronized GPU replays for full models and K=" (str ks)
-         " static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE evaluates routed sorted dispatch "
-         "across the 3 non-graph modes, fixed-capacity [E, 1280, D] batched-matmul dispatch (1.25x capacity "
-         "factor, 0 dropped tokens) across all 6 modes including compile+cudagraph, and dense-masked "
-         "static-shape dispatch across all 6 modes, taking the fastest valid arm; relative L2 parity, "
+         " static CUDA-Graph replays for 16-bit sequence ops" smoe-desc "; relative L2 parity, "
          "checking all 5 output gradients d_x, d_w_exp, d_w_gate, d_w_t0, d_w_t1 on MMoE train); "
          "(2) " (str n-int-rows) " interleaved PLAN_RUN cells (bench_gpu_recsys_inproc.aln) use " int-desc
          " on both sides (DLRM sparse-Adagrad train is eager-only because "
@@ -1104,10 +1150,11 @@
          (tfus (tally frows 0 0 0 0 t))
          (counts (vec (length aln-ps) (length pt-ps) (length par-ps) (length int-ps)))
          (base-modes (collect-base-modes frows (map)))
+         (smoe-arms (collect-smoe-arm-counts frows (map) (map) (map)))
          (row-counts (vec (len a-arr) (len i-arr)))
          (has-iret (has-valid-iret? prov-extra))
          (tf32-en (at pt-meta 6))
-         (tproto (fmt-timing-protocol counts proto row-counts base-modes has-iret tf32-en))
+         (tproto (fmt-timing-protocol counts proto row-counts base-modes smoe-arms has-iret tf32-en))
          (fams (list "dlrm" "dcnv2" "mmoe" "hstu" "sparse_moe" "seq_ops"))
          (prov-ks (list "base_commit" "capture_commit" "validation_commit" "interleaved_source_commit"
                         "clean_archive_build" "locked_log_count" "ext_ml_manifest_sha256"
