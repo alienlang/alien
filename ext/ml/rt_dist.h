@@ -132,6 +132,7 @@ typedef struct {
     /* Direct NVLink/PCIe P2P / Zero-Copy SHM one-shot small-message AllReduce arena */
     bool p2p_ar_ready;
     bool p2p_is_shm;
+    bool p2p_all_nvlink;
     uint32_t p2p_gen;
     size_t p2p_max_bytes;
     size_t p2p_slot_stride;

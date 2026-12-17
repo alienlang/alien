@@ -2664,8 +2664,9 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
     }
     if (all_already_ready) {
         if (!rt_p2p_ar_check_ctrl_error(pg, errcode, errbuf, errsz)) return false;
-        snprintf(payload, payload_sz, "p2p=1 mode=%s world=%d max_bytes=%zu ctas=%u",
-                 pg->p2p_is_shm ? "shm" : "ipc", pg->world_size, pg->p2p_max_bytes, RT_P2P_AR_CTAS);
+        snprintf(payload, payload_sz, "p2p=1 mode=%s world=%d max_bytes=%zu ctas=%u nvlink=%d",
+                 pg->p2p_is_shm ? "shm" : "ipc", pg->world_size, pg->p2p_max_bytes, RT_P2P_AR_CTAS,
+                 pg->p2p_all_nvlink ? 1 : 0);
         return true;
     }
     if (!all_api_ok) {
@@ -2744,8 +2745,9 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
             return false;
         }
         if (shm_ok) {
+            pg->p2p_all_nvlink = false;
             rt_p2p_ar_activate_ctrl(st, pg);
-            snprintf(payload, payload_sz, "p2p=1 mode=shm world=%d max_bytes=%zu ctas=%u",
+            snprintf(payload, payload_sz, "p2p=1 mode=shm world=%d max_bytes=%zu ctas=%u nvlink=0",
                      W, pg->p2p_max_bytes, RT_P2P_AR_CTAS);
             return true;
         }
@@ -2829,14 +2831,15 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
 
     pg->p2p_ar_ready = true;
     pg->p2p_is_shm = false;
+    pg->p2p_all_nvlink = all_nvlink;
     pg->p2p_max_bytes = req_max_bytes;
     pg->p2p_slot_stride = sender_stride;
     pg->p2p_cta_stride = cta_stride;
     pg->p2p_self_ptr = self_ptr;
     for (int p = 0; p < W; ++p) pg->p2p_peer_ptrs[p] = peers[p];
     rt_p2p_ar_activate_ctrl(st, pg);
-    snprintf(payload, payload_sz, "p2p=1 mode=ipc world=%d max_bytes=%zu ctas=%u",
-             W, pg->p2p_max_bytes, RT_P2P_AR_CTAS);
+    snprintf(payload, payload_sz, "p2p=1 mode=ipc world=%d max_bytes=%zu ctas=%u nvlink=%d",
+             W, pg->p2p_max_bytes, RT_P2P_AR_CTAS, all_nvlink ? 1 : 0);
     return true;
 }
 
