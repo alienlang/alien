@@ -604,28 +604,28 @@
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient
-          ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64)
+          ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_decode" amm-native-decode
           ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
-           (alloc-ctx c-ptr) (meta-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (alloc-ctx c-ptr) (meta-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_encode" amm-native-encode
           ((pix-ptr c-ptr) (pix-len i64) (w i64) (h i64) (pix-fmt i64) (dst-fmt i64)
            (quality i64) (limits-ptr c-ptr) (alloc-ctx c-ptr) (meta-ptr c-ptr)
-           (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_camera_grade" amm-native-camera-grade
           ((nv21-ptr c-ptr) (nv21-len i64) (src-w i64) (src-h i64) (y-stride i64) (uv-stride i64)
            (dst-w i64) (dst-h i64) (preset-id i64) (frame-seed i64) (out-ptr c-ptr) (out-cap i64)
-           (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_probe" amm-native-probe
-          ((in-ptr c-ptr) (in-len i64) (probe-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64)
+          ((in-ptr c-ptr) (in-len i64) (probe-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_decode_region" amm-native-decode-region
           ((in-ptr c-ptr) (in-len i64) (rx i64) (ry i64) (rw i64) (rh i64)
            (limits-ptr c-ptr) (alloc-ctx c-ptr) (meta-ptr c-ptr)
-           (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_extract_meta" amm-native-extract-meta
           ((in-ptr c-ptr) (in-len i64) (meta-alloc-ctx c-ptr) (lens-ptr c-ptr)
-           (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
 (export-c "amm_native_decode_thumbnail" amm-native-decode-thumbnail
           ((in-ptr c-ptr) (in-len i64) (max-w i64) (max-h i64)
            (limits-ptr c-ptr) (alloc-ctx c-ptr) (meta-ptr c-ptr)
-           (err-ptr c-ptr) (err-cap i64)) -> i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64 :on-error 0)
