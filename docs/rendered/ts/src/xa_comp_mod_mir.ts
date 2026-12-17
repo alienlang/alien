@@ -719,7 +719,8 @@ function xaCompTmplScanRecPieces(lut: unknown, s: unknown, i: unknown, end: unkn
         if (((a | b) > 63n)) {
           return sym("all");
         } else {
-          return xaCompTmplScanRecPieces(lut, s, j, end, mapPut(need, (a | al_wrap((b << 6n))), true));
+          const k = (a | al_wrap((b << 6n)));
+          return xaCompTmplScanRecPieces(lut, s, j, end, (need.has(k) ? need : mapPut(need, k, true)));
         }
       } else {
         return sym("all");
@@ -736,33 +737,38 @@ function xaCompTmplScanStartsPieces(starts: unknown, subs: unknown, lut: unknown
   } else {
     const st = head(starts);
     const sh = (st & 15n);
-    const sub = al_at(subs, sh);
-    const pcs = al_at(sub, 2n);
+    const sb = al_at(subs, sh);
+    const pcs = al_at(sb, 2n);
     if (vecp(pcs)) {
       return xaCompTmplScanStartsPieces(tail(starts), subs, lut, needM);
     } else {
-      const s = al_at(sub, 0n);
+      const s = al_at(sb, 0n);
       const off = (st >> 4n);
       const end = stringFind(s, "\n", off);
+      const rec = al_sub(s, off, end);
       const cur0 = (needM.get(sh) ?? null);
       const cur = ((cur0 === null) ? new Map() : cur0);
-      const nxt = xaCompTmplScanRecPieces(lut, s, off, end, cur);
+      const nxt = xaCompTmplScanRecPieces(lut, rec, 0n, al_len(rec), cur);
       return xaCompTmplScanStartsPieces(tail(starts), subs, lut, mapPut(needM, sh, nxt));
     }
   }
 }
 
-/** Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place. */
+/**
+ * Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+ * `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+ */
 // local
-function xaCompTmplPiecesSel(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown, idx: unknown, acc: unknown): unknown {
-  if ((i >= end)) {
+function xaCompTmplPiecesSel(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown, idx: unknown, rem: unknown, acc: unknown): unknown {
+  if (((i >= end) || ((!(al_eq(need, sym("all")))) && (rem <= 0n)))) {
     return xaAirListToVec(reverse(acc));
   } else if ((al_eq(need, sym("all")) || need.has(idx))) {
     const r = xaCompTmplRunDirect(lut, s, i, end, 0n, null);
-    return xaCompTmplPiecesSel(lut, s, nth(0n, r), end, need, al_wrap((idx + 1n)), cons(cons(nth(1n, r), reverse(nth(2n, r))), acc));
+    return xaCompTmplPiecesSel(lut, s, nth(0n, r), end, need, al_wrap((idx + 1n)), al_wrap((rem - 1n)), cons(cons(nth(1n, r), reverse(nth(2n, r))), acc));
   } else {
-    const j = xaCompTmplSkipToSp(s, i, end);
-    return xaCompTmplPiecesSel(lut, s, al_wrap((j + 1n)), end, need, al_wrap((idx + 1n)), cons(null, acc));
+    const sp = stringFind(s, " ", i);
+    const j = (((sp < 0n) || (sp > end)) ? end : sp);
+    return xaCompTmplPiecesSel(lut, s, al_wrap((j + 1n)), end, need, al_wrap((idx + 1n)), rem, cons(null, acc));
   }
 }
 
@@ -781,7 +787,7 @@ function xaCompTmplMatSubs(subs: unknown, k: unknown, n: unknown, lut: unknown, 
       const pv = (
         ((need === null) || ((!(al_eq(need, sym("all")))) && (al_len(need) === 0n)))
           ? []
-          : xaCompTmplPiecesSel(lut, al_at(sub, 0n), head(pcs), tail(pcs), need, 0n, null)
+          : xaCompTmplPiecesSel(lut, al_at(sub, 0n), head(pcs), tail(pcs), need, 0n, (al_eq(need, sym("all")) ? 1n : al_len(need)), null)
       );
       return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, needM, cons([al_at(sub, 0n), al_at(sub, 1n), pv, al_at(sub, 3n)], acc));
     }

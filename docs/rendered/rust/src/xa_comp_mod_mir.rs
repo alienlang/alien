@@ -674,7 +674,8 @@ fn xa_comp_tmpl_scan_rec_pieces(lut: Val, s: Val, i: Val, end: Val, need: Val) -
                 if ((a | b) > 63) {
                     sym("all")
                 } else {
-                    xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, map_put(need, (a | al_wrap((b << 6))), true))
+                    let k = (a | al_wrap((b << 6)));
+                    xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, (if need.contains_key(k) { need } else { map_put(need, k, true) }))
                 }
             } else {
                 sym("all")
@@ -691,33 +692,36 @@ fn xa_comp_tmpl_scan_starts_pieces(starts: Val, subs: Val, lut: Val, need_m: Val
     } else {
         let st = head(starts);
         let sh = (st & 15);
-        let sub = al_at(subs, sh);
-        let pcs = al_at(sub, 2);
+        let sb = al_at(subs, sh);
+        let pcs = al_at(sb, 2);
         if vecp(pcs) {
             xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, need_m)
         } else {
-            let s = al_at(sub, 0);
+            let s = al_at(sb, 0);
             let off = (st >> 4);
             let end = string_find(s, "\n", off);
+            let rec = (&s[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let cur0 = need_m.get(sh);
             let cur = (if cur0.is_none() { HashMap::new() } else { cur0 });
-            let nxt = xa_comp_tmpl_scan_rec_pieces(lut, s, off, end, cur);
+            let nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, 0, rec.len(), cur);
             xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, map_put(need_m, sh, nxt))
         }
     }
 }
 
-/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+/// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
 // local
-fn xa_comp_tmpl_pieces_sel(lut: Val, s: Val, i: Val, end: Val, need: Val, idx: Val, acc: Val) -> Val {
-    if (i >= end) {
+fn xa_comp_tmpl_pieces_sel(lut: Val, s: Val, i: Val, end: Val, need: Val, idx: Val, rem: Val, acc: Val) -> Val {
+    if ((i >= end) || ((!(al_eq(need, sym("all")))) && (rem <= 0))) {
         xa_air_list_to_vec(reverse(acc))
     } else if (al_eq(need, sym("all")) || need.contains_key(idx)) {
         let r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None);
-        xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
+        xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), al_wrap((rem - 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
     } else {
-        let j = xa_comp_tmpl_skip_to_sp(s, i, end);
-        xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), cons(None, acc))
+        let sp = string_find(s, " ", i);
+        let j = (if ((sp < 0) || (sp > end)) { end } else { sp });
+        xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), rem, cons(None, acc))
     }
 }
 
@@ -736,7 +740,7 @@ fn xa_comp_tmpl_mat_subs(subs: Val, k: Val, n: Val, lut: Val, need_m: Val, acc: 
             let pv = if (need.is_none() || ((!(al_eq(need, sym("all")))) && (need.len() == 0))) {
                 vec![]
             } else {
-                xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, None)
+                xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, (if al_eq(need, sym("all")) { 1 } else { need.len() }), None)
             };
             xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons(vec![al_at(sub, 0), al_at(sub, 1), pv, al_at(sub, 3)], acc))
         }
