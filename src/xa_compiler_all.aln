@@ -148584,13 +148584,12 @@ BJ U2 ^ !BJ0 xA8w
               (ndef (put def-m d0 (list 'select-i64 c-op wa wb))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (put tag0-m d0 t) ci64-m cb1-m not-b1-m
            ndef subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
-      ;; Distribute l.val.bits across outer-block val l.select when both arms are statically fixnum so downstream l.sar
-      ;; distribution & LICM fire without breaking tag-check CSE or AArch64 pfix tracking across calls.
+      ;; Distribute l.val.bits across outer-block val l.select when every leaf arm is statically fixnum (including nested
+      ;; select-val trees) so downstream l.sar distribution & LICM fire without breaking tag-check CSE or AArch64 pfix.
       ((and (not (null d)) (eq (car d) 'select-val) (null attrs)
             (xa-air-opt-l-diff-blk-p (nth 2 d) d0 valtbl)
             (xa-air-opt-l-diff-blk-p (nth 3 d) d0 valtbl)
-            (xa-air-opt-l-val-has-fix-p (nth 2 d) valtbl blocks)
-            (xa-air-opt-l-val-has-fix-p (nth 3 d) valtbl blocks))
+            (xa-air-opt-l-sel-fix-p (list (nth 2 d) (nth 3 d)) valtbl blocks def-m 32))
        (let* ((c-op (nth 1 d)) (sa (nth 2 d)) (sb (nth 3 d))
               (tr1 (xa-air-opt-fresh-var "_sr_vb_" tmp-id valtbl)) (t1 (car tr1))
               (tr2 (xa-air-opt-fresh-var "_sr_vb_" (cdr tr1) valtbl)) (t2 (car tr2))
@@ -180667,6 +180666,19 @@ BJ U2 ^ !BJ0 xA8w
                  (bg1 (if (and (not (null nfp)) (xa-air-opt-l-sbpos-set-has-p int-v nfp))
                         (xa-air-opt-l-sbpos-set-put bg0 nfp) bg0)))
             (list sb pos1 pv1 nz1 fx1 in1 bg1)))))))
+
+;; True when every operand in `work` is statically `fix` or a nested `select-val` tree whose leaves are statically `fix`
+;; (tail-recursive, Stage-0 clean, `<= fuel` steps; inner selects are only classified, never rewritten directly).
+(def xa-air-opt-l-sel-fix-p (work valtbl blocks def-m fuel)
+  (cond
+    ((null work) t)
+    ((fx<= fuel 0) nil)
+    ((xa-air-opt-l-val-has-fix-p (car work) valtbl blocks) (xa-air-opt-l-sel-fix-p (cdr work) valtbl blocks def-m (fx- fuel 1)))
+    ((not (eq (xa-air-v-op-tag (car work)) 'var)) nil)
+    (t (let ((sd (get def-m (xa-air-v-op-arg1 (car work)))))
+         (if (and (not (null sd)) (eq (car sd) 'select-val))
+           (xa-air-opt-l-sel-fix-p (cons (nth 2 sd) (cons (nth 3 sd) (cdr work))) valtbl blocks def-m (fx- fuel 1))
+           nil)))))
 
 ;;; xa_air_opt_pwf.aln -- AIR-L writable-flag threading for chained in-place FBIP updates
 ;;; Every inline certified-affine packed-vector setter (`xa-air-h2l-emit-packed-set`) and string-builder append
