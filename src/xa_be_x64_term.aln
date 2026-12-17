@@ -545,7 +545,7 @@
          (sg (if (eq (xa-air-v-op-tag op-scrut) 'var)
                (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-scrut) loc-map vmap fr))
                -1))
-         (direct-reg-p (and (fx= mn 0) (not scrut-val-p) (fx>= sg 0) (not (fx= sg 11)) (not (fx= (fxand sg 7) 4))))
+         (direct-reg-p (xa-be-x64-switch-direct-reg-p mn scrut-val-p sg))
          (dl-r (if direct-reg-p (cons nil st) (xa-be-x64-new-lbl ".Lswdr_" st)))
          (def-entry (car dl-r))
          (pr (xa-be-x64-jtbl-prep-arms src-bid arms (map) nil air-fn ctx (cdr dl-r)))
