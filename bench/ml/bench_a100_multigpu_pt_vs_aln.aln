@@ -176,12 +176,25 @@
       nil)
     (fx+ seq 3)))
 
-;; Captures k copies of verb inside an open CUDA Graph.
-(def- cap-verb-n! ((sess rt/RtSession) (verb str) (k i64)) -> bool (!io !net !try)
-  (if (fx<= k 0) t
+;; Allocates k distinct filled BF16 tensors of length n.
+(def- fill-n! ((sess rt/RtSession) (n i64) (val str) (k i64)) -> (list i64) (!io !net !try)
+  (if (fx<= k 0) nil
+    (cons (fill! sess "bf16" n val) (fill-n! sess n val (fx- k 1)))))
+
+;; Allocates k distinct uninitialized BF16 tensors of length n.
+(def- alloc-n! ((sess rt/RtSession) (n i64) (k i64)) -> (list i64) (!io !net !try)
+  (if (fx<= k 0) nil
+    (cons (alloc! sess "bf16" n) (alloc-n! sess n (fx- k 1)))))
+
+;; Captures one fused AR+RMSNorm per distinct (hin, hout) pair inside an open CUDA Graph.
+(def- cap-arrn-pairs! ((sess rt/RtSession) (pg i64) (ins (list i64)) (hres i64) (hw i64)
+                       (outs (list i64)) (rows i64) (cols i64)) -> bool (!io !net !try)
+  (if (null ins) t
     (progn
-      (ok! "arrn cap" (rpc! sess verb))
-      (cap-verb-n! sess verb (fx- k 1)))))
+      (ok! "arrn cap" (rpc! sess (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE " (str pg) " " (str (car ins))
+                                      " " (str hres) " " (str hw) " " (str (car outs))
+                                      " " (str rows) " " (str cols) " 1e-5")))
+      (cap-arrn-pairs! sess pg (cdr ins) hres hw (cdr outs) rows cols))))
 
 ;; Reads GPU CUDA-event elapsed ms from the most recent CGRAPH_RUN via INFO last_batch_ms.
 (def- last-batch-ms! ((sess rt/RtSession)) -> f64 (!io !net !try)
@@ -190,8 +203,9 @@
          (ms (if (and (stringp v) (fx> (length v) 0)) (f64 v) 0.0)))
     (if (f64> ms 0.0) ms (error (cat "FATAL [last_batch_ms]: non-positive value " (str v))))))
 
-;; Benchmarks Fused AllReduce + Residual + RMSNorm (BF16) via 10x-unrolled static CUDA Graph + GPU CUDA events
-;; (matched identically to PyTorch's 10x-unrolled GPU CUDA-event timing window).
+;; Benchmarks Fused AllReduce + Residual + RMSNorm (BF16) via 10 distinct (in, out) buffer pairs inside
+;; ONE static CUDA Graph replayed n-rep times back-to-back inside ONE continuous GPU CUDA-event window
+;; (identical graph granularity, buffer reuse, and event boundaries to PyTorch).
 (def- bench-ar-rmsnorm-size! ((sess rt/RtSession) (pg i64) (rank i64) (w i64) (seq i64)
                               (rows i64) (cols i64) (warmup i64) (iters i64)) -> i64 (!io !net !try)
   (let* ((n (fx* rows cols))
@@ -199,17 +213,17 @@
          (unroll 10)
          (n-warm (if (fx> (fx/ warmup unroll) 2) (fx/ warmup unroll) 2))
          (n-rep (if (fx> (fx/ iters unroll) 1) (fx/ iters unroll) 1))
-         (hin (fill! sess "bf16" n "0.25"))
+         (ins (fill-n! sess n "0.25" unroll))
+         (outs (alloc-n! sess n unroll))
          (hres (fill! sess "bf16" n "0.5"))
          (hw (fill! sess "bf16" cols "1.0"))
-         (hout (alloc! sess "bf16" n))
-         (verb (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE " (str pg) " " (str hin) " " (str hres) " "
-                    (str hw) " " (str hout) " " (str rows) " " (str cols) " 1e-5"))
-         (path (s/trim (str (ok! "arrn warm" (rpc! sess verb)))))
+         (warm-verb (cat "NCCL_ALLREDUCE_RMSNORM_CAPTURE " (str pg) " " (str (car ins)) " " (str hres) " "
+                         (str hw) " " (str (car outs)) " " (str rows) " " (str cols) " 1e-5"))
+         (path (s/trim (str (ok! "arrn warm" (rpc! sess warm-verb)))))
          (_sy0 (ok! "sy0" (rt/rt-sync sess)))
          (_b0 (ok! "bar0" (rt/rt-dist-barrier sess pg seq)))
          (_cb (ok! "cgb" (rpc! sess "CGRAPH_BEGIN")))
-         (_op (cap-verb-n! sess verb unroll))
+         (_op (cap-arrn-pairs! sess pg ins hres hw outs rows cols))
          (gid (rpc-i64! sess "CGRAPH_END" "cge"))
          (_w (ok! "arrn w" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str n-warm)))))
          (_b1 (ok! "bar1" (rt/rt-dist-barrier sess pg (fx+ seq 1))))
@@ -221,7 +235,9 @@
          (algbw (f64/ (f64 bytes) (f64* us 1000.0)))
          (busbw (f64* algbw (f64/ (f64* 2.0 (f64 (fx- w 1))) (f64 w)))))
     (ok! "cgf" (rpc! sess (cat "CGRAPH_FREE " (str gid))))
-    (free-list! sess (list hin hres hw hout))
+    (free-list! sess ins)
+    (free-list! sess outs)
+    (free-list! sess (list hres hw))
     (if (fx= rank 0)
       (print-err (cat "METRIC coll ar_rmsnorm w=" (str w) " shape=" (str rows) "x" (str cols)
                       " bytes=" (str bytes) " path=" path " us=" (fmt4 us) " busbw_gbs=" (fmt4 busbw)))
