@@ -194,7 +194,7 @@
     (with-arena
       (let* ((cat0 (map-put (make-map) "li" (build-li-tbl 10)))
              (q "(with ((g (query :from li :group (rf ls) :select ((as (sum (* ep (- 1.0 dc))) rev)) :having (> rev 100.0)))) (query :from g :window ((as (row-number :order ((desc rev))) rn)) :order ((asc rn)) :limit 5))"))
-        (match (aql/dw-aql-parse-plan cat0 q)
+        (match (aql/dw-aql-parse-plan-keep-schema cat0 q)
           ((res/Err _) -1)
           ((res/Ok bnd)
            (match (sr/dw-render-query (sr/DialectDuckDb) cat0 (aql/dwaqlbound-plan bnd))
