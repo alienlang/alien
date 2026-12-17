@@ -342,7 +342,7 @@
     (if (fx>= p end) st
       (amd-scan-weights (amd-sub-wt-m st p nvi mark) (fx+ p 1) end nvi mark)))
 
-  ;; Computes w[e] - mark = |L_e \ L_k| across all i in L_k (eli=1,2,3 inline keeps pk in register, skips 35-insn preheader!).
+  ;; Computes w[e] - mark = |L_e \ L_k| across all i in L_k (eli=1..4 inline covers 100% of 2D grid pure elements!).
   (def- amd-compute-diffs ((st !i32-vec) (iwoff i64) (pk i64) (pk2 i64) (mark i64)) -> !i32-vec
     (if (fx>= pk pk2) st
       (let* ((i (i32-vec-ref st pk)) (bi (vs-base i)) (eli (i32-vec-ref st (fx+ bi 3))))
@@ -358,6 +358,11 @@
                (let* (((s1 !i32-vec) (amd-sub-wt-m st pi nvi mark))
                       ((s2 !i32-vec) (amd-sub-wt-m s1 (fx+ pi 1) nvi mark)))
                  (amd-compute-diffs (amd-sub-wt-m s2 (fx+ pi 2) nvi mark) iwoff (fx+ pk 1) pk2 mark)))
+              ((fx= eli 4)
+               (let* (((s1 !i32-vec) (amd-sub-wt-m st pi nvi mark))
+                      ((s2 !i32-vec) (amd-sub-wt-m s1 (fx+ pi 1) nvi mark))
+                      ((s3 !i32-vec) (amd-sub-wt-m s2 (fx+ pi 2) nvi mark)))
+                 (amd-compute-diffs (amd-sub-wt-m s3 (fx+ pi 3) nvi mark) iwoff (fx+ pk 1) pk2 mark)))
               (t (amd-compute-diffs (amd-scan-weights st pi (fx+ pi eli) nvi mark) iwoff (fx+ pk 1) pk2 mark))))))))
 
   ;; Zero-TLS 6-GPR element-pruning loop keeping mark in register (pe = (p << 27) | el-end covers every i32-vec st index);
