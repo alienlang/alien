@@ -62,7 +62,7 @@ class CommBackend:
         self.native = use_native_nccl
         self.lib: Optional[ctypes.CDLL] = None
         self.comm: Optional[ctypes.c_void_p] = None
-        self.nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
+        self.nccl_version = "unknown"
         self.symm_ok = False
         self.symm_group = None
         self.symm_buf: Optional[torch.Tensor] = None
@@ -75,6 +75,10 @@ class CommBackend:
         store = dist.TCPStore("127.0.0.1", port, world, rank == 0)
         if self.native:
             dist.init_process_group("nccl", store=store, rank=rank, world_size=world)
+            try:
+                self.nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
+            except Exception:
+                self.nccl_version = "unknown"
             self.backend_name = "torch.distributed.nccl"
         else:
             dist.init_process_group("gloo", store=store, rank=rank, world_size=world)
@@ -507,9 +511,10 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         y_expected = (x_expected / rms_expected * w.float()).to(torch.bfloat16)
         assert float((y_chk.float() - y_expected.float()).abs().max().item()) < 0.03
         # Timed CUDA Graph: 10 distinct pre-allocated (send_bufs[j], recv_bufs[j], y_outs[j]) tuples inside
-        # ONE CUDA Graph using zero-copy out-of-place ncclAllReduce(send -> recv) so fixed inputs NEVER drift
-        # across replays, replayed n_rep times back-to-back inside ONE continuous GPU CUDA-event window
-        # (ZERO barriers and ZERO copies inside timed events -- bit-for-bit matched to Alien's CGRAPH_RUN).
+        # ONE CUDA Graph using out-of-place AllReduce(send -> recv) (zero-copy direct ncclAllReduce when using
+        # libnccl_direct_stream; copy+in-place fallback when using native torch.distributed.nccl) so fixed
+        # inputs NEVER drift across replays, replayed n_rep times back-to-back inside ONE continuous GPU
+        # CUDA-event window (ZERO inter-rank barriers inside timed events -- matched to Alien's CGRAPH_RUN).
         unroll = 10
         send_bufs = [inp_ref.clone() for _ in range(unroll)]
         recv_bufs = [torch.empty_like(inp_ref) for _ in range(unroll)]
