@@ -13,7 +13,7 @@
           solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path
           baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
           stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec path-absent-p clean-stage2-files
-          canonical-awfy-files bisect-stage-awfy remap-awfy-path remap-awfy-args
+          canonical-awfy-files bisect-stage-awfy bisect-stage-file remap-awfy-path remap-awfy-args remap-mini-path
           absorb-stage2-reps
           stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
@@ -1291,10 +1291,11 @@
   (def- solo-compile-out ((cfg any) (c (vec any)) (rep i64)) -> str
     (compile-out-path (get cfg "work") (at c 0) rep (at c 5) (at c 4)))
 
-  ;; Builds the cold compile argv for catalog entry c writing to out (honoring read-only --awfy-dir if set).
+  ;; Builds the cold compile argv for catalog entry c writing to out (honoring read-only --awfy-dir / --mini-file).
   (def- solo-compile-argv ((cfg any) (c (vec any)) (out str)) -> (list str)
     (let* ((ad (if (stringp (get cfg "awfy-dir")) (get cfg "awfy-dir") ""))
-           (src (remap-awfy-path ad (at c 2))))
+           (mf (if (stringp (get cfg "mini-file")) (get cfg "mini-file") ""))
+           (src (remap-mini-path mf (remap-awfy-path ad (at c 2)))))
       (append (list (get cfg "alien") "--no-macro-cache" "--file" src (at c 3) "--target" (at c 4))
               (append (at c 6) (list (if (equal (at c 5) "elf") "--out-elf" "--out-obj") out)))))
 
@@ -1462,6 +1463,27 @@
            (let ((mk (xa-try (lambda () -> any (sh/exec-cmd (list "mkdir" dst-dir) "")))))
              (and (eq (at mk 0) 'ok) (fx= (at (at mk 1) 0) 0)))
            (stage-awfy-files-loop canon src-dir dst-dir exp-shas))))
+
+  ;; Stages one verified regular non-symlink file from <root>/bench/perf_guard/<name> into dst-path,
+  ;; verifying via sys-lstat that parent dirs are real dirs, file is S_IFREG, and SHA-256 matches want-sha.
+  (def bisect-stage-file ((root str) (name str) (dst-path str) (want-sha str)) -> bool (!fs-ro !fs !try)
+    (let* ((b-dir (cat root "/bench"))
+           (pg-dir (cat b-dir "/perf_guard"))
+           (sp (cat pg-dir "/" name)))
+      (and (stringp want-sha) (fx= (len want-sha) 64)
+           (not (s/contains name "/")) (not (equal name "")) (not (equal name ".")) (not (equal name ".."))
+           (real-dir-p b-dir) (real-dir-p pg-dir) (real-file-p sp)
+           (let ((rt (xa-try (lambda () -> str (read-file sp)))))
+             (and (eq (at rt 0) 'ok)
+                  (equal (s/bytes-to-hex (sha256 (at rt 1))) want-sha)
+                  (let ((wt (xa-try (lambda () -> any (sh/write-atomic dst-path (at rt 1) nil)))))
+                    (and (eq (at wt 0) 'ok) (not (null (at wt 1))))))))))
+
+  ;; Pure read-only path remap for --mini-file: rewrites bench/perf_guard/mini_alien.aln to mini-file.
+  (def remap-mini-path ((mini-file str) (p str)) -> str
+    (if (and (not (equal mini-file "")) (equal p "bench/perf_guard/mini_alien.aln"))
+      mini-file
+      p))
 
   ;; Pure read-only path remap for --awfy-dir: rewrites bench/perf_guard/awfy/<name>,
   ;; @ROOT@/bench/perf_guard/awfy/<name>, and <root>/bench/perf_guard/awfy/<name> to <awfy-dir>/<name>

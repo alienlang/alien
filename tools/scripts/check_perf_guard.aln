@@ -29,8 +29,8 @@
 ;; Default CLI option map.
 (def- default-opts () -> any
   (map "mode" "quick" "budgets" "bench/perf_guard/budgets.json" "ratchet" nil "json-out" ""
-       "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" "" "awfy-dir" ""
-       "strict-new" nil "strict-profile" nil "allow-unbudgeted" nil "skip-workload-check" nil
+       "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" "" "awfy-dir" "" "mini-file" ""
+       "strict-new" nil "strict-profile" nil "strict-requested" nil "allow-unbudgeted" nil "skip-workload-check" nil
        "cpus" "" "jobs" 0 "only" "" "no-perf" nil "no-valgrind" nil "keep" nil
        "self-test" nil "heavy" nil "error" ""))
 
@@ -52,9 +52,9 @@
     ((equal (car as) "--no-valgrind") (parse-args (cdr as) (put o "no-valgrind" t)))
     ((equal (car as) "--keep-work") (parse-args (cdr as) (put o "keep" t)))
     ((equal (car as) "--self-test") (parse-args (cdr as) (put o "self-test" t)))
-    ((equal (car as) "--strict-new") (parse-args (cdr as) (put o "strict-new" t)))
+    ((equal (car as) "--strict-new") (parse-args (cdr as) (put (put o "strict-new" t) "strict-requested" t)))
     ((or (equal (car as) "--strict-profile") (equal (car as) "--require-profile"))
-     (parse-args (cdr as) (put (put o "strict-profile" t) "strict-new" t)))
+     (parse-args (cdr as) (put (put (put o "strict-profile" t) "strict-new" t) "strict-requested" t)))
     ((equal (car as) "--allow-unbudgeted")
      (parse-args (cdr as) (put (put (put o "allow-unbudgeted" t) "strict-profile" nil) "strict-new" nil)))
     ((equal (car as) "--skip-workload-check")
@@ -68,10 +68,10 @@
                      (put (put o "compare-base" a1) "compare-head" a2)))))
     ((and (equal (car as) "--jobs") (pairp (cdr as)) (not (jobs-ok-p (car (cdr as)))))
      (put o "error" (cat "--jobs needs an integer in 1..32, got " (car (cdr as)))))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir"))
+    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--mini-file"))
           (pairp (cdr as)) (or (equal (car (cdr as)) "") (s/starts-with (car (cdr as)) "--")))
      (put o "error" (cat (car as) " needs a non-empty value, got \"" (car (cdr as)) "\"")))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--jobs"))
+    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--mini-file" "--jobs"))
           (pairp (cdr as)))
      (let ((k (sub (car as) 2 (len (car as)))))
        (parse-args (cdr (cdr as))
@@ -90,11 +90,41 @@
   (and (not (equal a ""))
        (or (equal (sh/abs-path a) (sh/abs-path b)) (equal (canon-path a) (canon-path b)))))
 
-;; True when --json-out path is safe to write (not budgets.json, .lock, or .ratchet.*).
-(def- safe-json-out-p ((jo str) (bpath str)) -> bool (!fs-ro !exec !try)
+;; Strictly resolves canonical existing path via realpath -e -z; returns "" on any error (ELOOP/EACCES/ENOENT).
+(def- strict-canon-path ((p str)) -> str (!fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () -> any (sh/exec-cmd (list "realpath" "-e" "-z" "--" p) "")))))
+    (if (not (eq (at tr 0) 'ok))
+      ""
+      (let* ((r (at tr 1))
+             (o (at r 1))
+             (n (len o)))
+        (if (and (fx= (at r 0) 0) (fx> n 1) (fx= (at o (fx- n 1)) 0)) (sub o 0 (fx- n 1)) "")))))
+
+;; Caught directory / regular-file probes returning nil instead of throwing on ELOOP/EACCES.
+(def- safe-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> bool (sh/dir-p p)))))
+    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+
+(def- safe-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> bool (sh/file-p p)))))
+    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+
+;; True when jo aliases any path in ps (including .lock suffix for budgets paths when chk-lock is t).
+(def- aliases-any-p ((jo str) (ps (list str)) (chk-lock bool)) -> bool (!fs-ro !exec !try)
+  (cond
+    ((null ps) nil)
+    ((and (not (equal (car ps) ""))
+          (or (same-file-p jo (car ps))
+              (and chk-lock (same-file-p jo (cat (car ps) ".lock")))))
+     t)
+    (t (aliases-any-p jo (cdr ps) chk-lock))))
+
+;; True when --json-out path is safe to write (not budgets, .lock, .ratchet.*, --mini-file, or any
+;; raw-argv protected path recovered after a CLI parse error).
+(def- safe-json-out-p ((jo str) (bpath str) (mpath str) (extra-b (list str)) (extra-m (list str))) -> bool (!fs-ro !exec !try)
   (or (equal jo "")
-      (and (not (same-file-p jo bpath))
-           (not (same-file-p jo (cat bpath ".lock")))
+      (and (not (aliases-any-p jo (cons bpath extra-b) t))
+           (not (aliases-any-p jo (cons mpath extra-m) nil))
            (not (s/ends-with jo ".lock"))
            (not (s/contains (sh/basename jo) ".ratchet.")))))
 
@@ -214,7 +244,8 @@
          "stage2-rss-budget" s2-bud "stage2-rss-limit" s2-lim "stage2-rss-tight" s2-tight
          "stage2-insns-limit" s2-ilim "stage2-branches-limit" s2-blim
          "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler") "cc" cc
-         "awfy-dir" (if (equal (get o "awfy-dir") "") "" (canon-path (get o "awfy-dir")))
+         "awfy-dir" (get o "awfy-dir")
+         "mini-file" (get o "mini-file")
          "reps" (if (equal mode "full") 3 1)
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self"))
          "heavy" (and (equal mode "full") (get o "heavy"))
@@ -231,9 +262,9 @@
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
 ;; ===========================================================================
 
-;; Compiler argv for one compile entry (remapping bench/perf_guard/awfy/ when read-only --awfy-dir is set).
+;; Compiler argv for one compile entry (remapping vendored AWFY/mini_alien when read-only bisect flags are set).
 (def- compile-argv ((cfg any) (src str) (opt str) (target str) (kind str) (extra (list str)) (out str)) -> (list str)
-  (let ((src1 (pgm/remap-awfy-path (get cfg "awfy-dir") src)))
+  (let ((src1 (pgm/remap-mini-path (get cfg "mini-file") (pgm/remap-awfy-path (get cfg "awfy-dir") src))))
     (append (list (get cfg "alien") "--no-macro-cache" "--file" src1 opt "--target" target)
             (append extra (list (if (equal kind "elf") "--out-elf" "--out-obj") out)))))
 
@@ -686,7 +717,9 @@
         (let* ((cdir (cat (get cfg "work") "/warm_cache_" id))
                (_mk (sh/mkdir-p cdir))
                (wenv (pgm/warm-env cdir))
-               (argv (append (list (get cfg "alien") "--file" (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3))
+               (argv (append (list (get cfg "alien") "--file"
+                                   (pgm/remap-mini-path (get cfg "mini-file")
+                                                        (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3)))
                                    (at d 4) "--target" (at d 5))
                              (append (at d 6) (list "--out-elf" out))))
                (tk0 (make-task cfg 4000000 (cat "b:warm_" id) argv wenv (get cfg "root") nil t nil))
@@ -1328,7 +1361,10 @@
          (root (or (sh/cwd) ".")))
     (progn
       (print (cat "check_perf_guard: " msg))
-      (if (and (not (equal jo "")) (safe-json-out-p jo bpath))
+      (if (and (not (equal jo ""))
+               (safe-json-out-p jo bpath (get o "mini-file")
+                                (if (pairp (get o "extra-budgets")) (get o "extra-budgets") nil)
+                                (if (pairp (get o "extra-minis")) (get o "extra-minis") nil)))
         (let ((prov (pgr/collect-provenance root (cat root "/build/alien-compiler") (pgm/host-id) argv 0 0)))
           (pgr/write-error-report jo prov mode nil (list msg) nil pgc/app-row-p))
         nil)
@@ -1339,12 +1375,21 @@
 (def- add-errs ((st any) (es (list str))) -> any
   (if (null es) st (add-errs (pgm/add-err st (car es)) (cdr es))))
 
-;; Scans raw argv for --json-out <path> even when a later CLI flag is malformed.
-(def- raw-json-out ((as (list str))) -> str
+;; Collects all non-empty values following flag in raw argv (used only on parse errors to protect every supplied path).
+(def- raw-flag-vals ((as (list str)) (flag str) (acc (list str))) -> (list str)
   (cond
-    ((or (null as) (null (cdr as))) "")
-    ((and (equal (car as) "--json-out") (not (s/starts-with (car (cdr as)) "--"))) (car (cdr as)))
-    (t (raw-json-out (cdr as)))))
+    ((or (null as) (null (cdr as))) (reverse acc))
+    ((and (equal (car as) flag) (not (equal (car (cdr as)) "")) (not (s/starts-with (car (cdr as)) "--")))
+     (raw-flag-vals (cdr (cdr as)) flag (cons (car (cdr as)) acc)))
+    (t (raw-flag-vals (cdr as) flag acc))))
+
+;; Returns the last non-empty value following flag in raw argv, or "" if absent (ignoring trailing empty values).
+(def- raw-flag-last ((as (list str)) (flag str) (cur str)) -> str
+  (cond
+    ((or (null as) (null (cdr as))) cur)
+    ((and (equal (car as) flag) (not (equal (car (cdr as)) "")) (not (s/starts-with (car (cdr as)) "--")))
+     (raw-flag-last (cdr (cdr as)) flag (car (cdr as))))
+    (t (raw-flag-last (cdr as) flag cur))))
 
 ;; Checks that every non-INFO measured row has a baseline entry when --baseline was supplied.
 (def- check-baseline-coverage ((base-m any) (rows (list any)) (acc (list str))) -> (list str)
@@ -1414,12 +1459,12 @@
                     nil
                     (pgv/check-workloads-complete root b (pgc/frozen-workloads) (pgc/abs-limit-defaults)))))
     (cond
-      ((not (safe-json-out-p (get o "json-out") bpath))
-       (progn (print "check_perf_guard: --json-out must not be a budgets file, .lock, or .ratchet.* file")
+      ((not (safe-json-out-p (get o "json-out") bpath (get o "mini-file") nil nil))
+       (progn (print "check_perf_guard: --json-out must not alias budgets, .lock, .ratchet.*, or --mini-file")
               (print (cat "PERF GUARD (" (get o "mode") "): ERROR -- 0 pass, 0 improved, 0 warn, 0 fail, 0 new, 0 info, 1 errors in 0 s"))
               2))
       ((and (get o "skip-workload-check")
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new")))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
       ((and (has b "error") (not (and (get o "ratchet") (s/starts-with (get b "error") "missing"))))
        (fail-early o argv (get b "error")))
@@ -1474,19 +1519,37 @@
   (let* ((t0 (sys-time-ns))
          (argv (cdr (sys-argv)))
          (o0 (parse-args argv (default-opts)))
-         (o (if (and (equal (get o0 "json-out") "") (not (equal (raw-json-out argv) "")))
-              (put o0 "json-out" (raw-json-out argv))
-              o0)))
+         (parse-err (not (equal (get o0 "error") "")))
+         (o (if (not parse-err)
+              o0
+              (let ((rjo (raw-flag-last argv "--json-out" ""))
+                    (rbs (cons "bench/perf_guard/budgets.json" (raw-flag-vals argv "--budgets" nil)))
+                    (rms (raw-flag-vals argv "--mini-file" nil)))
+                (put (put (if (and (equal (get o0 "json-out") "") (not (equal rjo ""))) (put o0 "json-out" rjo) o0)
+                          "extra-budgets" rbs)
+                     "extra-minis" rms))))
+         (aw-raw (get o "awfy-dir"))
+         (mi-raw (get o "mini-file"))
+         (aw-c (if (or parse-err (equal aw-raw "")) "" (strict-canon-path aw-raw)))
+         (mi-c (if (or parse-err (equal mi-raw "")) "" (strict-canon-path mi-raw)))
+         (o-can (put (put o "awfy-dir" aw-c) "mini-file" mi-c)))
     (cond
       ((not (equal (get o "error") "")) (fail-early o argv (get o "error")))
       ((and (get o "skip-workload-check")
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new")))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
-      ((and (not (equal (get o "awfy-dir") ""))
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (not (get o "skip-workload-check"))))
+      ((and (not (equal aw-raw ""))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")
+                (not (get o "skip-workload-check"))))
        (fail-early o argv "--awfy-dir is read-only bisect-only, requires --skip-workload-check, and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
-      ((and (not (equal (get o "awfy-dir") "")) (not (sh/dir-p (get o "awfy-dir"))))
-       (fail-early o argv (cat "--awfy-dir does not name an existing directory: " (get o "awfy-dir"))))
+      ((and (not (equal aw-raw "")) (or (equal aw-c "") (not (safe-dir-p aw-c))))
+       (fail-early o argv (cat "--awfy-dir does not name an existing readable directory: " aw-raw)))
+      ((and (not (equal mi-raw ""))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")
+                (not (get o "skip-workload-check"))))
+       (fail-early o argv "--mini-file is read-only bisect-only, requires --skip-workload-check, and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
+      ((and (not (equal mi-raw "")) (or (equal mi-c "") (not (safe-file-p mi-c))))
+       (fail-early o argv (cat "--mini-file does not name an existing readable file: " mi-raw)))
       ((and (get o "heavy") (not (equal (get o "mode") "full")))
        (fail-early o argv "--heavy needs --full"))
       ((get o "self-test") (if (fx= (pgst/self-test) 0) 0 2))
@@ -1512,7 +1575,7 @@
                          (let ((jo (get o "json-out"))
                                (bpath (get o "budgets"))
                                (root (or (sh/cwd) ".")))
-                           (if (and (not (equal jo "")) (safe-json-out-p jo bpath))
+                           (if (and (not (equal jo "")) (safe-json-out-p jo bpath (get o "mini-file") nil nil))
                              (let ((prov (pgr/collect-provenance root (cat root "/build/alien-compiler")
                                                                  (pgm/host-id) argv 0 0)))
                                (sh/write-atomic jo
@@ -1521,7 +1584,7 @@
                              nil))
                          (print (cat "PERF GUARD (budget-diff): FAIL -- " (str (len errs)) " violation(s)")) 1)))))))
       (t (let ((tr (xa-try (lambda () -> i64
-                             (run-guard (put o "budgets" (canon-path (get o "budgets"))) argv t0)))))
+                             (run-guard (put o-can "budgets" (canon-path (get o-can "budgets"))) argv t0)))))
            (if (eq (at tr 0) 'ok)
              (at tr 1)
              (fail-early o argv (cat "harness error: " (str (at tr 1))))))))))
