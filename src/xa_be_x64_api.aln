@@ -744,7 +744,7 @@
       ((72 73) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
       ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 56 57 58 61 62 67 69 70 77 78 189 80 84 93
-        120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272)
+        120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288)
        (fx= (nth 1 ins) 4))
       (else nil))))
 
@@ -2012,7 +2012,8 @@
            (ir-lc (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-lc-stlf ir-lf no-mv-ret-p (if (and (eq ir-lf ir-sld) (eq ir-sld ir-es)) (cdr sld-r) nil)) ir-lf))
            (ir-dm1 (if reloc-ok-p (xa-be-x64-pp-cmov-stlf-fwd ir-lc no-mv-ret-p (if (and (eq ir-lc ir-lf) (eq ir-lf ir-sld) (eq ir-sld ir-es) (eq ir-es (car hbm))) (cdr hbm) nil)) ir-lc))
            (ir-dm (xa-be-x64-pp-thread-cmp-jmp ir-dm1))
-           (ir-rb (if reloc-ok-p (xa-be-x64-pp-reloc-bridge ir-dm) ir-dm)))
+           (ir-u32 (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-u32-alu ir-dm no-mv-ret-p) ir-dm))
+           (ir-rb (if reloc-ok-p (xa-be-x64-pp-reloc-bridge ir-u32) ir-u32)))
       (xa-be-x64-pp-align-back-loops-ex ir-rb (eq reloc-ok-p 'o2)))))
 
 (def xa-be-x64-pp-hoist-bt-mask (ir no-mv-ret-p)
@@ -2478,7 +2479,7 @@
            (fx= op 62) (fx= op 69) (fx= op 76) (fx= op 77) (fx= op 78) (fx= op 120) (fx= op 135) (fx= op 137)
            (fx= op 138) (fx= op 139) (fx= op 140) (fx= op 141) (fx= op 143) (fx= op 145) (fx= op 148)
            (fx= op 163) (fx= op 183) (fx= op 187) (fx= op 189) (fx= op 207) (fx= op 245) (fx= op 246)
-           (fx= op 247) (fx= op 261) (fx= op 266))
+           (fx= op 247) (fx= op 261) (fx= op 266) (and (fx>= op 279) (fx<= op 288)))
        (let ((d (if (or (fx= op 76) (fx= op 140) (fx= op 145)) (nth 2 ins) (nth 1 ins))))
          (and (numberp d) (not (fx= d 4)) (not (fx= d 5)))))
       (t nil))))

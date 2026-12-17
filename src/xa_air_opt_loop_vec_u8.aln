@@ -1049,7 +1049,7 @@
     (car wr)))
 
 ;; Returns a proven non-negative upper bound `<= max-hi` from KB abstract value `(src s m lo hi)`, using.
-(def- xa-air-opt-l-kb-nonneg-hi (av max-hi)
+(def xa-air-opt-l-kb-nonneg-hi (av max-hi)
   (if (null av) nil
     (let* ((m (nth 2 av)) (lo0 (nth 3 av)) (hi0 (nth 4 av)) (m-ok (and (numberp m) (not (f64p m)) (>= m 0)))
            (lo-ok (and (numberp lo0) (not (f64p lo0)))) (hi-ok (and (numberp hi0) (not (f64p hi0))))
@@ -1113,7 +1113,7 @@
           (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn (car r)))))))))
 
 ;; True when variable `v` is loop-invariant for header `h`.
-(def- xa-air-opt-l-lut-inv-var-p (v (h i64) body largs fx)
+(def xa-air-opt-l-lut-inv-var-p (v (h i64) body largs fx)
   (let ((db (xa-air-opt-loop-dblk v fx)))
     (cond
       ((null db) nil)
@@ -1124,7 +1124,7 @@
       (t nil))))
 
 ;; Matches `len-op` as a direct `l.load` of an immutable string (`'str6`) or packed-vector (`'pvec3`) length word.
-(def- xa-air-opt-l-lut-load-spec (len-op (h i64) body largs fx)
+(def xa-air-opt-l-lut-load-spec (len-op (h i64) body largs fx)
   (if (not (eq (xa-air-v-op-tag len-op) 'var)) nil
     (let* ((valtbl (vec-ref fx 2)) (ins (xa-air-opt-loop-def (xa-air-v-op-arg1 len-op) fx))
            (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
@@ -1140,21 +1140,6 @@
             ((and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs)) (cons v 'pvec3))
             (t nil)))
         nil))))
-
-;; Matches `len-op` as an immutable length word of a loop-invariant string (`'str6`), packed vec (`'pvec3`).
-(def- xa-air-opt-l-lut-len-spec (len-op (h i64) body largs fx)
-  (let ((direct (xa-air-opt-l-lut-load-spec len-op h body largs fx)))
-    (cond
-      ((not (null direct)) direct)
-      ((not (eq (xa-air-v-op-tag len-op) 'var)) nil)
-      (t
-       (let* ((ins (xa-air-opt-loop-def (xa-air-v-op-arg1 len-op) fx))
-              (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
-              (as (if (null ins) nil (xa-air-inst-args ins))))
-         (if (and (equal op "l.shl") (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3)))
-           (let ((sub (xa-air-opt-l-lut-load-spec (nth 0 as) h body largs fx)))
-             (if (and (not (null sub)) (eq (cdr sub) 'pvec3)) (cons (car sub) 'pvec3s) nil))
-           nil))))))
 
 ;; Computes KnownBits upper bound `hi >= 0` for index operand `idx-op` (including `(l.add X K)` over KB-bounded `X`).
 (def- xa-air-opt-l-lut-idx-hi (idx-op av-m fx (max-hi i64))
@@ -1179,8 +1164,11 @@
 
 ;; Collects KnownBits-bounded LUT bounds-check blocks in `bids` grouped by `container|form -> (v form umax bids)`.
 (def- xa-air-opt-l-lut-collect (bids (h i64) body largs fx av-m grp)
-  (if (null bids) grp
-    (let* ((b (car bids)) (blk (vec-ref (vec-ref fx 0) b)) (tm (xa-air-blk-term blk))
+  (if (null bids)
+    grp
+    (let* ((b (car bids))
+           (blk (vec-ref (vec-ref fx 0) b))
+           (tm (xa-air-blk-term blk))
            (ta (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br"))
                  (xa-air-term-args tm) nil))
            (ci (if (and (fx= (xa-list-len ta) 3) (eq (xa-air-v-op-tag (nth 0 ta)) 'var)
@@ -1191,29 +1179,40 @@
                          (equal (xa-air-opt-licm-opstr (xa-air-inst-op ci)) "l.ult"))
                   (xa-air-inst-args ci) nil))
            (ls (if (fx= (xa-list-len cas) 2) (xa-air-opt-l-lut-len-spec (nth 1 cas) h body largs fx) nil))
-           (hi (if (null ls) nil
-                 (xa-air-opt-l-lut-idx-hi (nth 0 cas) av-m fx (if (eq (cdr ls) 'pvec3s) 8388608 1048576)))))
-      (if (null hi) (xa-air-opt-l-lut-collect (cdr bids) h body largs fx av-m grp)
-        (let* ((gk (cat (car ls) "|" (str (cdr ls)))) (old (get grp gk))
-               (ne (if (null old) (list (car ls) (cdr ls) hi (list b))
-                     (list (car ls) (cdr ls) (if (> hi (nth 2 old)) hi (nth 2 old)) (cons b (nth 3 old))))))
+           (hi0 (if (null ls) nil (xa-air-opt-l-lut-idx-hi (nth 0 cas) av-m fx (if (eq (cdr ls) 'pvec3s) 8388608 1048576))))
+           (hi (if (or (null ls) (not (null hi0))) hi0 (xa-air-opt-l-lut-dyn-mask (nth 0 cas) h body largs fx 0))))
+      (if (null hi)
+        (xa-air-opt-l-lut-collect (cdr bids) h body largs fx av-m grp)
+        (let* ((gk (if (pairp hi) (cat (car ls) "|" (str (cdr ls)) "|m|" (car hi)) (cat (car ls) "|" (str (cdr ls)))))
+               (old (get grp gk))
+               (nhi
+                 (cond
+                   ((null old) hi)
+                   ((pairp hi)
+                    (cons (car hi) (if (fx> (cdr hi) (cdr (nth 2 old))) (cdr hi) (cdr (nth 2 old)))))
+                   ((> hi (nth 2 old)) hi)
+                   (t (nth 2 old))))
+               (ne (list (car ls) (cdr ls) nhi (if (null old) (list b) (cons b (nth 3 old))))))
           (xa-air-opt-l-lut-collect (cdr bids) h body largs fx av-m (put grp gk ne)))))))
 
-;; Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
+;; Versions one natural loop header `h` for KnownBits/mask-bounded LUT/mutvec bounds checks, returning `new-fn` or nil.
 (def- xa-air-opt-l-lut-try-hdr (h fn fx av-m)
   (let* ((blocks (vec-ref fx 0)) (preds-m (vec-ref fx 3)) (latches (get (vec-ref fx 6) h))
          (body (xa-air-opt-licm-body-wl latches (put (map) h t) preds-m (vec-ref fx 7)))
          (bids (xa-air-opt-licm-body-order (vec-ref fx 4) body nil))
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil)) (hname (xa-air-blk-name (vec-ref blocks h)))
          (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)))
-    (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0)) nil
+    (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0)
+            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m))) nil
       (let* ((lp (vec h body bids (car latches) pre hname nil nil)) (rg (xa-air-opt-loop-region lp fx))
              (defs (xa-air-opt-loop-defs (cdr rg) blocks (map)))
              (out-us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map)))))
         (if (not (null out-us)) nil
           (let* ((largs (xa-air-opt-licm-edge-args latches blocks hname nil))
                  (grp (xa-air-opt-l-lut-collect bids h body largs fx av-m (map)))
-                 (gs (xa-air-opt-l-lut-pick-groups (map-keys grp) grp nil 0 0)))
+                 (sm-p (and (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
+                            (fx<= (xa-list-len bids) 16) (xa-air-opt-l-lut-small-p bids blocks 0 120)))
+                 (gs (xa-air-opt-l-lut-pick-groups (map-keys grp) grp nil 0 0 2 (if sm-p 2 3))))
             (if (null gs) nil
               (let* ((ck-bids (xa-air-opt-l-lut-all-bids gs nil)) (dk (xa-air-opt-loop-disp lp fx (map)))
                      (am (vec-ref dk 2)) (ms0 (xa-air-opt-loop-ms (vec-ref dk 3)))
@@ -1247,7 +1246,7 @@
             (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
             (xa-air-opt-has-handler-p blocks 0 nb)
             (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks)
-            (not (xa-air-opt-bw-has-checks-p blocks 0 3)))
+            (not (xa-air-opt-bw-has-checks-p blocks 0 (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size") 3 2))))
       fn
       (let ((fx (xa-air-opt-loop-fcx fn)))
         (if (null fx) fn
