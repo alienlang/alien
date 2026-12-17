@@ -510,8 +510,13 @@
                     (error "xa-be-wasm: misaligned structured block label")
                     t))
             (ls1 (if close-b (cdr lstack) lstack))
-            (a1 (if close-b (xa-obj-wasm-end acc) acc))
-            (is-lp (not (null (get lend bi))))
+         (a1 (if close-b (xa-obj-wasm-end acc) acc))
+         (hlp (get fx "hloop"))
+         (a1 (if (and (pairp hlp) (not (null (get (nth 2 hlp) bi))))
+               (let ((a1x (xa-be-wasm-sync-pages-if mc (xa-be-wasm-asm a1 (lget (get fx "tb32a")) (gset (xa-be-wasm-g-act))))))
+                 (if (get fx "use-tlim8") (xa-obj-wasm-local-set (get fx "tlim8") (xa-obj-wasm-global-get (xa-be-wasm-g-lim 8) a1x)) a1x))
+               a1))
+         (is-lp (not (null (get lend bi))))
             (sp (if is-lp (get fx "mchk-span") nil))
             (fast-p (not (get fx "fn-compact")))
             (tw-init (if is-lp (let ((im (get fx "tlim-alt-init"))) (if (null im) nil (get im bi))) nil))
@@ -520,13 +525,13 @@
             (invh (if (and is-lp fast-p (not (null sp)) (not (null (get sp "inv-hoist")))) (get (get sp "inv-hoist") bi) nil))
             (ihr (if (null invh) (cons a1a mc) (xa-be-wasm-inv-hoist-emit invh fx-pre mc a1a)))
             (a1b (car ihr)) (mc1 (cdr ihr))
-            (gh (if (and is-lp (not (null sp)) fast-p)
+            (gh (if (and is-lp (not (null sp)) fast-p (or (null hlp) (null (get (nth 0 hlp) bi))))
                   (let ((gm (get sp "ghoist"))) (if (null gm) nil (get gm bi)))
                   nil))
             (hlst (if (and is-lp (not (null sp)))
                     (let ((lh (get sp "lhoist"))) (if (null lh) nil (get lh bi)))
                     nil))
-            (ve (if (and is-lp (null gh) (null hlst) fast-p (not (null sp))
+            (ve (if (and is-lp (null gh) (null hlst) fast-p (not (null sp)) (or (null hlp) (null (get (nth 0 hlp) bi)))
                          (null (get inlif bi)) (null (get inlif (fx+ bi 1))) (null (get nlbl (fx+ bi 1))))
                   (let ((vlh (get sp "vlh"))) (if (null vlh) nil (get vlh bi)))
                   nil)))
@@ -541,8 +546,13 @@
             (xa-be-wasm-scfg-emit-blks blks (fx+ bi 2) nb lend nlbl stgts inlif iskip (car vcl) end-ls fx (cdr vr) (cdr vcl))))
          (t
           (let* ((hr (if (null hlst) (cons a1b mc1) (xa-be-wasm-lhoist-emit-list hlst fx-pre mc1 a1b)))
+                 (hr-a (if (and is-lp (pairp hlp) (not (null (get (nth 0 hlp) bi))))
+                         (xa-be-wasm-asm (car hr)
+                           (gget (xa-be-wasm-g-act)) (ltee (get fx "tb32a"))
+                           (i32 3) (op 115) (ltee (get fx "tb32b")) (gset (xa-be-wasm-g-act)))
+                         (car hr)))
                  (ls2 (if is-lp (cons (cons 'loop bi) ls1) ls1))
-                 (a2 (if is-lp (xa-obj-wasm-loop 64 (car hr)) (car hr)))
+                 (a2 (if is-lp (xa-obj-wasm-loop 64 hr-a) hr-a))
                  (ivh (if is-lp (get fx "iv32-hdr") nil))
                  (iv-r (if (and (not (null ivh)) (fx= (car ivh) bi))
                          (let ((ri (xa-be-wasm-op (list 'var (cdr ivh)) 126 nil fx (cdr hr) a2)))
@@ -2872,3 +2882,73 @@
                     (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
                (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
     (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))
+
+;; True when any block in `rks` contains a direct self-recursive call to `fn-nm`.
+(def- xa-be-wasm-swp-self-rec-p (rks blks fn-nm)
+  (if (null rks) nil
+    (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks (car rks)))) (n (xa-air-v-ninsts insts)))
+      (if (xa-be-wasm-swp-blk-self-p insts 0 n fn-nm) t (xa-be-wasm-swp-self-rec-p (cdr rks) blks fn-nm)))))
+
+(def- xa-be-wasm-swp-blk-self-p (insts i n fn-nm)
+  (if (fx>= i n) nil
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))))
+      (if (and (or (equal op "call") (equal op "call.u")) (equal (xa-air-v-callee-name (xa-air-inst-args ins)) fn-nm))
+        t (xa-be-wasm-swp-blk-self-p insts (fx+ i 1) n fn-nm)))))
+
+;; Profitability gate for Pattern B `'region` shrink-wrapping inside a header-0 loop: allow ONLY when either `pre`
+;; itself loops back to `0` and `pr` is `cold` (so hot iterations stay frame-free), OR `reg` is self-recursive.
+(def xa-be-wasm-swp-reg-ok-p (fn blks pr pks reg succs)
+  (or (and (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks pr)) "cold")
+           (xa-be-wasm-swp-pre-loops-p pks succs))
+      (xa-be-wasm-swp-self-rec-p (map-keys reg) blks (xa-air-fn-name fn))))
+
+(def- xa-be-wasm-swp-pre-loops-p (pks succs)
+  (cond ((null pks) nil) ((xa-air-v-in-list-p 0 (get succs (car pks))) t) (t (xa-be-wasm-swp-pre-loops-p (cdr pks) succs))))
+
+;; Check `insts[i..n)` inside a candidate `hloop` block: returns `(cons ok-p has-ext-p)`.
+(def- xa-be-wasm-hloop-insts-ok (insts i n has-ext)
+  (if (fx>= i n) (cons t has-ext)
+    (let ((op (str (xa-air-inst-op (xa-air-v-inst-at insts i)))))
+      (cond
+        ((or (equal op "call.ext") (equal op "call.ext.raw")) (xa-be-wasm-hloop-insts-ok insts (fx+ i 1) n t))
+        ((xa-set-has op " h.const h.refine l.fix.word l.tag l.add l.ptr.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.shl l.shr l.sar l.select l.val.bits l.ptr.to.i64 l.i64.to.ptr l.val.from.i64 l.fadd l.fsub l.fmul l.fdiv l.fcmp l.fmin l.fmax l.zext l.sext l.trunc l.bitcast l.not l.neg l.clz l.ctz l.popcnt l.bswap l.fsqrt l.ffloor l.fceil l.ftrunc l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.rotr32 ")
+         (xa-be-wasm-hloop-insts-ok insts (fx+ i 1) n has-ext))
+        (t (cons nil nil))))))
+
+(def- xa-be-wasm-hloop-in-rng-p (xs lo hi)
+  (cond ((null xs) t) ((or (fx< (car xs) lo) (fx> (car xs) hi)) nil) (t (xa-be-wasm-hloop-in-rng-p (cdr xs) lo hi))))
+
+;; Verify blocks `bi..le` of a candidate `hloop` `[h, le]` with single exit `e = le + 1`: returns `has-ext-p` or nil.
+(def- xa-be-wasm-hloop-chk (blks infos bi h le e lend has-ext)
+  (if (fx> bi le) has-ext
+    (if (and (fx> bi h) (not (null (get lend bi)))) nil
+      (let* ((b (xa-air-v-blk-at blks bi)) (ins (xa-air-blk-insts b))
+             (tm (xa-air-blk-term b)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
+        (if (or (not (or (equal top "jump") (equal top "br") (equal top "switch")))
+                (not (xa-be-wasm-hloop-in-rng-p (nth 0 (get infos bi)) h e))) nil
+          (let ((ir (xa-be-wasm-hloop-insts-ok ins 0 (xa-air-v-ninsts ins) has-ext)))
+            (if (not (car ir)) nil (xa-be-wasm-hloop-chk blks infos (fx+ bi 1) h le e lend (cdr ir)))))))))
+
+(def- xa-be-wasm-hloop-preds (infos bi nb preds)
+  (if (fx>= bi nb) preds (xa-be-wasm-hloop-preds infos (fx+ bi 1) nb (xa-be-wasm-gc-add-callers (nth 0 (get infos bi)) bi preds))))
+
+;; Scan top-level loops in `bi..nb-1` to plan pure hoisted host-call loops `(list hdr-m blk-m exit-m)`.
+(def- xa-be-wasm-hloop-scan (blks infos bi nb lend inlif iskip preds hm bm em)
+  (if (fx>= bi nb) (if (fx= (map-len hm) 0) nil (list hm bm em))
+    (let ((le (get lend bi)))
+      (if (null le) (xa-be-wasm-hloop-scan blks infos (fx+ bi 1) nb lend inlif iskip preds hm bm em)
+        (let* ((e (fx+ le 1))
+               (ok (and (fx< e nb) (null (get iskip e)) (null (get inlif e))
+                        (let ((ps (get preds e))) (and (pairp ps) (xa-be-wasm-hloop-in-rng-p ps bi le)))
+                        (xa-be-wasm-hloop-chk blks infos bi bi le e lend nil))))
+          (xa-be-wasm-hloop-scan blks infos (fx+ le 1) nb lend inlif iskip preds
+            (if ok (put hm bi t) hm) (if ok (xa-be-wasm-swp-mark bi le bm) bm) (if ok (put em e t) em)))))))
+
+;; O(B+I) planner for pure no-memory/no-trap `call.ext` loops: hoists `$g_act` flip and `memory.size` resync out of the loop.
+(def xa-be-wasm-hloop-plan (blks infos nb scfg k s alloca sw-pro rt-p mc)
+  (if (or (null scfg) rt-p (not (xa-be-wasm-o mc "o2")) (not (xa-be-wasm-has-imp-p mc))
+          (xa-be-wasm-uses-try-p mc) (xa-be-wasm-has-tg-p mc) (not (xa-be-wasm-has-pages-p mc))
+          (not (null sw-pro)) (fx> k 0) (fx> s 0) (fx> (map-len alloca) 0))
+    nil
+    (xa-be-wasm-hloop-scan blks infos 0 nb (nth 1 scfg) (nth 5 scfg) (nth 6 scfg)
+      (xa-be-wasm-hloop-preds infos 0 nb (map)) (map) (map) (map))))
