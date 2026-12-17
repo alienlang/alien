@@ -13,7 +13,7 @@
     '(data "rt_d_w1u_max_batch" "string" "uring: batch exceeds 1024 entries")))
 
 ;; Acquire the mmap slot-table spinlock (matches rt_w1s_ux_lock pattern).
-(def xa-air-rt-w1u-lock-routine ()
+(def- xa-air-rt-w1u-lock-routine ()
   '(routine "rt_w1u_lock" () -> ()
      (attrs noguard)
      (let ((lp ptr (i64->ptr (sym-addr "rt_mmap_tab"))))
@@ -23,19 +23,19 @@
          (spin-hint)))))
 
 ;; Release the mmap slot-table spinlock.
-(def xa-air-rt-w1u-unlock-routine ()
+(def- xa-air-rt-w1u-unlock-routine ()
   '(routine "rt_w1u_unlock" () -> ()
      (attrs noguard)
      (store-rel i64 (i64->ptr (sym-addr "rt_mmap_tab")) 0 0)))
 
 ;; Slot base address: rt_mmap_tab + 8 + slot_idx * 32.
-(def xa-air-rt-w1u-slot-addr-routine ()
+(def- xa-air-rt-w1u-slot-addr-routine ()
   '(routine "rt_w1u_slot_addr" ((idx i64)) -> (i64)
      (attrs noguard)
      (ret (+ (+ (sym-addr "rt_mmap_tab") 8) (shl idx 5)))))
 
 ;; fd-mmap-ro: fstat-guarded read-only mmap into opaque handle (gen<<8|slot_idx).
-(def xa-air-rt-w1u-fd-mmap-ro-routine ()
+(def- xa-air-rt-w1u-fd-mmap-ro-routine ()
   '(routine "rt_b_fd_mmap_ro" ((fd_v val) (len_v val) (off_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 fd_v) 7) 0) (!= (and (val->i64 len_v) 7) 0)
@@ -93,7 +93,7 @@
                            (ret (fix-word (shl (or (shl gen2 8) slot_idx) 3))))))))))))))))
 
 ;; Decode and validate opaque mmap handle under lock. Returns base addr (0 if unmapped/reserved/stale).
-(def xa-air-rt-w1u-handle-decode-routine ()
+(def- xa-air-rt-w1u-handle-decode-routine ()
   '(routine "rt_w1u_handle_decode" ((handle i64) (out ptr)) -> (i64)
      (attrs noguard)
      (let* ((slot_idx i64 (and handle 255))
@@ -108,7 +108,7 @@
            (ret base))))))
 
 ;; fd-munmap: validate handle, require active_readers == 0, clear slot, bump gen, munmap.
-(def xa-air-rt-w1u-fd-munmap-routine ()
+(def- xa-air-rt-w1u-fd-munmap-routine ()
   '(routine "rt_b_fd_munmap" ((handle_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 handle_v) 7) 0) (ret (fix-word (shl -22 3))))
@@ -135,7 +135,7 @@
                  (ret (fix-word (shl rc 3)))))))))))
 
 ;; fd-mmap-len: returns mapped byte length of handle or -EINVAL.
-(def xa-air-rt-w1u-fd-mmap-len-routine ()
+(def- xa-air-rt-w1u-fd-mmap-len-routine ()
   '(routine "rt_b_fd_mmap_len" ((handle_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 handle_v) 7) 0) (ret (fix-word (shl -22 3))))
@@ -151,7 +151,7 @@
              (ret (fix-word (shl mlen 3)))))))))
 
 ;; Internal: peek handle validity and bounds without holding active_readers (prevents leak across GC alloc).
-(def xa-air-rt-w1u-check-range-routine ()
+(def- xa-air-rt-w1u-check-range-routine ()
   '(routine "rt_w1u_check_range" ((handle i64) (off i64) (nbytes i64)) -> (i64)
      (attrs noguard)
      (call-void "rt_w1u_lock")
@@ -163,7 +163,7 @@
            (ret (if (or (u> off mlen) (u> nbytes (- mlen off))) 0 1)))))))
 
 ;; Internal: acquire reader refcount under lock, returning base (0 on failure). Writes mlen to out[0].
-(def xa-air-rt-w1u-acquire-reader-routine ()
+(def- xa-air-rt-w1u-acquire-reader-routine ()
   '(routine "rt_w1u_acquire_reader" ((handle i64) (out ptr)) -> (i64)
      (attrs noguard)
      (call-void "rt_w1u_lock")
@@ -177,7 +177,7 @@
          (ret base)))))
 
 ;; Internal: release reader refcount under lock.
-(def xa-air-rt-w1u-release-reader-routine ()
+(def- xa-air-rt-w1u-release-reader-routine ()
   '(routine "rt_w1u_release_reader" ((handle i64)) -> ()
      (attrs noguard)
      (let* ((slot_idx i64 (and handle 255))
@@ -188,7 +188,7 @@
        (call-void "rt_w1u_unlock"))))
 
 ;; fd-mmap-read-u8: bounds-checked copy from mapped region into fresh u8-vec (allocates before acquiring reader).
-(def xa-air-rt-w1u-fd-mmap-read-u8-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-u8-routine ()
   '(routine "rt_b_fd_mmap_read_u8" ((handle_v val) (off_v val) (rlen_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 handle_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
@@ -218,7 +218,7 @@
                  (ret u8v)))))))))
 
 ;; fd-mmap-read-i64: bounds-checked 8-byte LE i64 load returning full 64-bit value via rt_i64_to_val.
-(def xa-air-rt-w1u-fd-mmap-read-i64-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-i64-routine ()
   '(routine "rt_b_fd_mmap_read_i64" ((handle_v val) (boff_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 handle_v) 7) 0) (!= (and (val->i64 boff_v) 7) 0))
@@ -239,7 +239,7 @@
                (ret (call "rt_i64_to_val" v)))))))))
 
 ;; fd-mmap-read-i64-vec: bulk copy count i64s from mapped region into fresh i64-vec.
-(def xa-air-rt-w1u-fd-mmap-read-i64-vec-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-i64-vec-routine ()
   '(routine "rt_b_fd_mmap_read_i64_vec" ((handle_v val) (boff_v val) (count_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 handle_v) 7) 0) (!= (and (val->i64 boff_v) 7) 0)
@@ -267,7 +267,7 @@
                  (ret iv)))))))))
 
 ;; fd-mmap-read-f64-vec: bulk copy count IEEE-754 f64s from mapped region into fresh f64-vec (subtag 56).
-(def xa-air-rt-w1u-fd-mmap-read-f64-vec-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-f64-vec-routine ()
   '(routine "rt_b_fd_mmap_read_f64_vec" ((handle_v val) (boff_v val) (count_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 handle_v) 7) 0) (!= (and (val->i64 boff_v) 7) 0)
@@ -301,7 +301,7 @@
                    (ret fv))))))))))
 
 ;; Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88).
-(def xa-air-rt-w1u-mmap-read-vec4-routine ()
+(def- xa-air-rt-w1u-mmap-read-vec4-routine ()
   '(routine "rt_w1u_mmap_read_vec4" ((handle_v val) (boff_v val) (count_v val) (subtag i64)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 handle_v) 7) 0) (!= (and (val->i64 boff_v) 7) 0)
@@ -335,17 +335,17 @@
                    (ret vv))))))))))
 
 ;; fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184).
-(def xa-air-rt-w1u-fd-mmap-read-i32-vec-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-i32-vec-routine ()
   '(routine "rt_b_fd_mmap_read_i32_vec" ((handle_v val) (boff_v val) (count_v val)) -> (val)
      (tailcall "rt_w1u_mmap_read_vec4" handle_v boff_v count_v 184)))
 
 ;; fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88).
-(def xa-air-rt-w1u-fd-mmap-read-f32-vec-routine ()
+(def- xa-air-rt-w1u-fd-mmap-read-f32-vec-routine ()
   '(routine "rt_b_fd_mmap_read_f32_vec" ((handle_v val) (boff_v val) (count_v val)) -> (val)
      (tailcall "rt_w1u_mmap_read_vec4" handle_v boff_v count_v 88)))
 
 ;; uring-probe: test Linux io_uring availability by attempting io_uring_setup and closing.
-(def xa-air-rt-w1u-uring-probe-routine ()
+(def- xa-air-rt-w1u-uring-probe-routine ()
   '(routine "rt_b_uring_probe" () -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (let ((params ptr (alloca 120)))
@@ -356,7 +356,7 @@
            (ret (fix-word 0)))))))
 
 ;; Internal: perform pwrite64 batch with EINTR/short-write loops and optional fdatasync.
-(def xa-air-rt-w1u-pwrite-fallback-routine ()
+(def- xa-air-rt-w1u-pwrite-fallback-routine ()
   '(routine "rt_w1u_pwrite_fallback" ((fd i64) (n i64) (bufs_arr i64) (offs_arr i64) (lens_arr i64) (do_sync i64)) -> (i64)
      (attrs noguard)
      (let* ((total i64 0) (i i64 0))
@@ -379,7 +379,7 @@
        (ret total))))
 
 ;; Internal: perform pread64 batch with EINTR/short-read loops.
-(def xa-air-rt-w1u-pread-fallback-routine ()
+(def- xa-air-rt-w1u-pread-fallback-routine ()
   '(routine "rt_w1u_pread_fallback" ((fd i64) (n i64) (bufs_arr i64) (lens_arr i64) (offs_arr i64)) -> (i64)
      (attrs noguard)
      (let ((i i64 0))
@@ -402,7 +402,7 @@
 ;; 12-word info block at info, or a negative errno with nothing left open or mapped. info: [0]sqes [8]sq_entries
 ;; [16]sq_ring [24]sq tail|mask<<32 [32]sq array|cq head<<32 [40]cq_ring [48]cq tail|mask<<32 [56]cqes|sq head<<32
 ;; (ring offsets) [64]sq_ring size [72]cq_ring size [80]sqes size [88]single-mmap flag.
-(def xa-air-rt-w1u-ring-setup-routine ()
+(def- xa-air-rt-w1u-ring-setup-routine ()
   '(routine "rt_w1u_ring_setup" ((entries i64) (info i64)) -> (i64)
      (attrs noguard)
      (let ((params ptr (alloca 120)))
@@ -444,7 +444,7 @@
              (ret ring_fd)))))))
 
 ;; Internal: unmap a ring that rt_w1u_ring_setup mapped (info as it filled it) and close its fd.
-(def xa-air-rt-w1u-ring-unmap-routine ()
+(def- xa-air-rt-w1u-ring-unmap-routine ()
   '(routine "rt_w1u_ring_unmap" ((ring_fd i64) (info i64)) -> ()
      (attrs noguard)
      (let* ((o ptr (i64->ptr info))
@@ -459,7 +459,7 @@
 ;; Internal: one-shot io_uring batch (IORING_OP_WRITE=23 / IORING_OP_READ=22, then fdatasync when asked) on a ring set
 ;; up for this call alone, falling back to pwrite64/pread64 when io_uring is unavailable. rt_w1u_ring_exec_mapped
 ;; reaps every SQE the kernel consumed before the ring is unmapped, so no I/O on the caller's buffers outlives the call.
-(def xa-air-rt-w1u-uring-submit-routine ()
+(def- xa-air-rt-w1u-uring-submit-routine ()
   '(routine "rt_w1u_uring_submit" ((fd i64) (n i64) (bufs_arr i64) (offs_arr i64) (lens_arr i64) (do_sync i64) (is_write i64)) -> (i64)
      (attrs noguard)
      ;; The s32 SQE fd and the kernel's unsigned int fd keep only 32 bits, so fd + k * 2^32 would alias fd: EBADF.
@@ -472,7 +472,7 @@
        (ret rc))))
 
 ;; Check vec tag (5) and header kind (104), returning payload pointer or 0 on mismatch.
-(def xa-air-rt-w1u-check-vec-routine ()
+(def- xa-air-rt-w1u-check-vec-routine ()
   '(routine "rt_w1u_check_vec" ((v val) (out ptr)) -> (i64)
      (attrs noguard)
      (if (!= (and (val->i64 v) 7) 5) (ret 0))
@@ -486,7 +486,7 @@
 
 ;; Internal shared pwrite implementation: rh==0 uses ephemeral ring, rh!=0 uses persistent mapped ring.
 ;; Validates all inputs and prepares stack/mmap scratch BEFORE acquiring persistent ring busy flag.
-(def xa-air-rt-w1u-pwrite-impl-routine ()
+(def- xa-air-rt-w1u-pwrite-impl-routine ()
   '(routine "rt_w1u_pwrite_impl" ((rh i64) (fd_v val) (bufs_v val) (offs_v val) (sync_v val)) -> (val)
      (let* ((fd i64 (sar (val->i64 fd_v) 3))
             (do_sync i64 (sar (val->i64 sync_v) 3))
@@ -541,7 +541,7 @@
                (ret (fix-word (shl rc 3))))))))))
 
 ;; uring-batch-pwrite-sync: validates vec inputs, submits via real io_uring (with pwrite64 fallback).
-(def xa-air-rt-w1u-uring-batch-pwrite-routine ()
+(def- xa-air-rt-w1u-uring-batch-pwrite-routine ()
   '(routine "rt_b_uring_batch_pwrite_sync" ((fd_v val) (bufs_v val) (offs_v val) (sync_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 4)
      (if (or (!= (and (val->i64 fd_v) 7) 0) (!= (and (val->i64 sync_v) 7) 0))
@@ -550,7 +550,7 @@
 
 ;; Internal shared pread implementation: rh==0 uses ephemeral ring, rh!=0 uses persistent mapped ring.
 ;; Pre-allocates all GC output u8-vec buffers BEFORE acquiring persistent ring busy flag (zero GC while busy=1).
-(def xa-air-rt-w1u-pread-impl-routine ()
+(def- xa-air-rt-w1u-pread-impl-routine ()
   '(routine "rt_w1u_pread_impl" ((rh i64) (fd_v val) (lens_v val) (offs_v val)) -> (val)
      (let* ((linfo ptr (alloca 8))
             (oinfo ptr (alloca 8))
@@ -668,7 +668,7 @@
                      (ret out_v)))))))))))
 
 ;; uring-batch-pread-u8: GC-safe batch pread via real io_uring (with pread64 fallback).
-(def xa-air-rt-w1u-uring-batch-pread-u8-routine ()
+(def- xa-air-rt-w1u-uring-batch-pread-u8-routine ()
   '(routine "rt_b_uring_batch_pread_u8" ((fd_v val) (lens_v val) (offs_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 fd_v) 7) 0)
@@ -682,7 +682,7 @@
 ;; Slot: [0]state [8]gen [16]busy [24]ring_fd [32..120] the rt_w1u_ring_setup info block (see uring-open).
 
 ;; Acquire the uring slot-table spinlock.
-(def xa-air-rt-w1u-uring-lock-routine ()
+(def- xa-air-rt-w1u-uring-lock-routine ()
   '(routine "rt_w1u_uring_lock" () -> ()
      (attrs noguard)
      (let ((lp ptr (i64->ptr (sym-addr "rt_uring_tab"))))
@@ -692,13 +692,13 @@
          (spin-hint)))))
 
 ;; Release the uring slot-table spinlock.
-(def xa-air-rt-w1u-uring-unlock-routine ()
+(def- xa-air-rt-w1u-uring-unlock-routine ()
   '(routine "rt_w1u_uring_unlock" () -> ()
      (attrs noguard)
      (store-rel i64 (i64->ptr (sym-addr "rt_uring_tab")) 0 0)))
 
 ;; Uring slot base address: rt_uring_tab + 8 + slot * 128.
-(def xa-air-rt-w1u-uring-slot-addr-routine ()
+(def- xa-air-rt-w1u-uring-slot-addr-routine ()
   '(routine "rt_w1u_uring_slot_addr" ((idx i64)) -> (i64)
      (attrs noguard)
      (ret (+ (+ (sym-addr "rt_uring_tab") 8) (shl idx 7)))))
@@ -706,7 +706,7 @@
 ;; uring-open: set up and mmap a persistent io_uring ring once (with transparent fallback on ENOSYS/EPERM).
 ;; Slot layout (128B): [0]state [8]gen [16]busy [24]ring_fd (-1: pwrite64/pread64 fallback) [32..120] the
 ;; rt_w1u_ring_setup info block (all zero for a fallback slot).
-(def xa-air-rt-w1u-uring-open-routine ()
+(def- xa-air-rt-w1u-uring-open-routine ()
   '(routine "rt_b_uring_open" ((entries_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 entries_v) 7) 0)
@@ -745,7 +745,7 @@
                  (ret (fix-word (shl (or (shl new_gen 8) slot_idx) 3)))))))))))
 
 ;; uring-close: transition state=3 (closing), wait for busy==0, preserve gen, unmap/close outside lock.
-(def xa-air-rt-w1u-uring-close-routine ()
+(def- xa-air-rt-w1u-uring-close-routine ()
   '(routine "rt_b_uring_close" ((handle_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (!= (and (val->i64 handle_v) 7) 0)
@@ -789,7 +789,7 @@
 ;; is not an unreaped ring position of this chunk is consumed but never credited and fails the batch with -EIO. A
 ;; credited write finishes a short completion with pwrite64; a read finishes a short read before EOF with pread64 and
 ;; stores its final length. Ring counters are u32, so the head wraps modulo 2^32.
-(def xa-air-rt-w1u-ring-reap-routine ()
+(def- xa-air-rt-w1u-ring-reap-routine ()
   '(routine "rt_w1u_ring_reap" ((rp i64) (cxp i64)) -> ()
      (attrs noguard)
      (let* ((r ptr (i64->ptr rp))
@@ -856,7 +856,7 @@
 ;; the kernel's until every consumed SQE is reaped. Returns bytes written (writes), 0 (reads) or the first error.
 ;; cx: [0]fd [8]is_write [16]bufs [24]offs [32]lens (this chunk's slices) [40]first ring position [48]count [56]reaped
 ;; [64]bytes written [72]first error [80..208) reaped bitmap (count <= 1024).
-(def xa-air-rt-w1u-ring-chunk-routine ()
+(def- xa-air-rt-w1u-ring-chunk-routine ()
   '(routine "rt_w1u_ring_chunk" ((ring_fd i64) (rp i64) (cxp i64)) -> (i64)
      (attrs noguard)
      (let* ((r ptr (i64->ptr rp))
@@ -928,7 +928,7 @@
 ;; SQEs, each settled by rt_w1u_ring_chunk, so a failed io_uring_enter leaves neither a stale SQE for the next batch
 ;; nor I/O in flight on the caller's buffers. ring_fd<0 falls back to pwrite64/pread64. Returns bytes written (writes),
 ;; 0 (reads) or a negative errno.
-(def xa-air-rt-w1u-ring-exec-mapped-routine ()
+(def- xa-air-rt-w1u-ring-exec-mapped-routine ()
   '(routine "rt_w1u_ring_exec_mapped" ((ring_fd i64) (fd i64) (n i64) (bufs_arr i64) (offs_arr i64)
              (lens_arr i64) (do_sync i64) (is_write i64) (rp i64)) -> (i64)
      (attrs noguard)
@@ -966,7 +966,7 @@
 
 ;; Internal: validate handle & gen, acquire busy=1 (rejecting -EBUSY if busy), execute mapped ring, release busy=0.
 ;; noguard: zero GC allocations and zero traps can ever occur while busy==1!
-(def xa-air-rt-w1u-ring-acquire-exec-routine ()
+(def- xa-air-rt-w1u-ring-acquire-exec-routine ()
   '(routine "rt_w1u_ring_acquire_exec" ((rh i64) (fd i64) (n i64) (bufs_arr i64) (offs_arr i64)
              (lens_arr i64) (do_sync i64) (is_write i64)) -> (i64)
      (attrs noguard)
@@ -995,7 +995,7 @@
              (ret rc)))))))
 
 ;; uring-ring-pwrite-sync: submit batch writes directly on a persistent mapped io_uring ring handle.
-(def xa-air-rt-w1u-uring-ring-pwrite-sync-routine ()
+(def- xa-air-rt-w1u-uring-ring-pwrite-sync-routine ()
   '(routine "rt_b_uring_ring_pwrite_sync" ((rh_v val) (fd_v val) (bufs_v val) (offs_v val) (sync_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 4)
      (if (or (!= (and (val->i64 rh_v) 7) 0) (!= (and (val->i64 fd_v) 7) 0)
@@ -1006,7 +1006,7 @@
        (ret (call "rt_w1u_pwrite_impl" rh fd_v bufs_v offs_v sync_v)))))
 
 ;; uring-ring-pread-u8: submit batch reads directly on a persistent mapped io_uring ring handle.
-(def xa-air-rt-w1u-uring-ring-pread-u8-routine ()
+(def- xa-air-rt-w1u-uring-ring-pread-u8-routine ()
   '(routine "rt_b_uring_ring_pread_u8" ((rh_v val) (fd_v val) (lens_v val) (offs_v val)) -> (val)
      (call-void "rt_w1s_chk_cap" 2)
      (if (or (!= (and (val->i64 rh_v) 7) 0) (!= (and (val->i64 fd_v) 7) 0))

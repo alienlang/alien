@@ -3,14 +3,14 @@
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1s-* prefix, zero non-tail self-recursion)
 
 ;; Classifies an ASCII byte as S-expression whitespace (2), delimiter (1), or atom byte (0).
-(def xa-air-rt-w1s-delim-code (b)
+(def- xa-air-rt-w1s-delim-code (b)
   (cond
     ((or (= b 32) (= b 9) (= b 10) (= b 13)) 2)
     ((or (= b 40) (= b 41) (= b 59) (= b 34) (= b 39) (= b 44) (= b 96)) 1)
     (t 0)))
 
 ;; Builds the 256-byte parse-lisp delimiter classification LUT (rt_d_w1s_pl_delim) from 255 down to 0.
-(def xa-air-rt-w1s-delim-bytes-rev (b acc)
+(def- xa-air-rt-w1s-delim-bytes-rev (b acc)
   (if (< b 0)
     acc
     (xa-air-rt-w1s-delim-bytes-rev (- b 1) (cons (xa-air-rt-w1s-delim-code b) acc))))
@@ -475,7 +475,7 @@
           (xa-air-rt-w1s-hof-routines-part-05)))
 
 ;; Eagerly expanded HOF routines.
-(def xa-air-rt-w1s-hof-routines ()
+(def- xa-air-rt-w1s-hof-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-hof-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ============================================================================
@@ -768,7 +768,7 @@
           (xa-air-rt-w1s-proc-routines-part-04)))
 
 ;; Assembles the proc-routines Alien-S v2 routine bundle (eagerly expanded).
-(def xa-air-rt-w1s-proc-routines ()
+(def- xa-air-rt-w1s-proc-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-proc-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ============================================================================
@@ -1722,11 +1722,11 @@
           (xa-air-rt-w1s-cli-routines-part-11)))
 
 ;; Assembles the cli-routines Alien-S v2 routine bundle (eagerly expanded).
-(def xa-air-rt-w1s-cli-routines ()
+(def- xa-air-rt-w1s-cli-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-cli-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
-(def xa-air-rt-w1s-entropy-routines ()
+(def- xa-air-rt-w1s-entropy-routines ()
   '(
     ;; Return up to 256 bytes. Retry short reads and EINTR, and fail closed on all other errors.
     (routine "rt_b_sys_random_bytes" ((nv val)) -> (val)

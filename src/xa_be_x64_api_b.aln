@@ -1,7 +1,7 @@
 ;;; src/xa_be_x64_api_b.aln -- x86-64 AIR-L Backend Kit: SV/NoGC/NHR/IPRA Analyses, Compile API & W^X JIT (companion shard of src/xa_be_x64_api.aln)
 
 ;; Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
-(def xa-be-x64-sv-scan-blks (blks i n fn-lbl-map deps)
+(def- xa-be-x64-sv-scan-blks (blks i n fn-lbl-map deps)
   (if (fx>= i n)
     (cons t deps)
     (let* ((blk (xa-air-v-blk-at blks i))
@@ -32,7 +32,7 @@
             (t (xa-be-x64-sv-scan-blks blks (fx+ i 1) n fn-lbl-map deps))))))))
 
 ;; Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
-(def xa-be-x64-sv-init-loop (funcs fn-lbl-map sv-m deps)
+(def- xa-be-x64-sv-init-loop (funcs fn-lbl-map sv-m deps)
   (if (null funcs)
     (cons sv-m deps)
     (let* ((fn (car funcs))
@@ -130,7 +130,7 @@
 
 ;; Whitelist non-allocating runtime entries that never read/write `r12`/`r13` (neither inline nor out-of-line)
 ;; and never require GC-rooted argv staging.
-(def xa-be-x64-rt-nhr-p (callee)
+(def- xa-be-x64-rt-nhr-p (callee)
   (and (xa-be-x64-rt-nogc-p callee)
        (not (string-eq-at callee 0 "rt_arena_"))
        (not (xa-be-x64-rt-variadic-p callee))
@@ -159,7 +159,7 @@
        (not (equal callee "rt_b_fx_mod"))))
 
 ;; Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled.
-(def xa-be-x64-leaf-fns (funcs m)
+(def- xa-be-x64-leaf-fns (funcs m)
   (cond
     ((null funcs) m)
     ((xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "no-tc")
@@ -256,7 +256,7 @@
 
 ;; Single-function no-heap-regs check for callers without module-wide facts: succeeds on leaf, RT-nhr-only,
 ;; or purely self-recursive functions.
-(def xa-be-x64-fn-local-nhr-p (air-fn)
+(def- xa-be-x64-fn-local-nhr-p (air-fn)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t nil)))
     (cond
@@ -288,7 +288,7 @@
       (xa-be-x64-ipra-callees (cdr funcs) leaf-m (xa-be-x64-ipra-callees-blks blocks 0 (xa-air-v-nblks blocks) leaf-m m)))))
 
 ;; Block walk of xa-be-x64-ipra-callees.
-(def xa-be-x64-ipra-callees-blks (blocks i n leaf-m m)
+(def- xa-be-x64-ipra-callees-blks (blocks i n leaf-m m)
   (if (fx>= i n)
     m
     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
@@ -296,7 +296,7 @@
         (xa-be-x64-ipra-callees-insts insts 0 (xa-air-v-ninsts insts) leaf-m m)))))
 
 ;; Instruction walk of xa-be-x64-ipra-callees.
-(def xa-be-x64-ipra-callees-insts (insts j n leaf-m m)
+(def- xa-be-x64-ipra-callees-insts (insts j n leaf-m m)
   (if (fx>= j n)
     m
     (let* ((ins (xa-air-v-inst-at insts j))
@@ -314,7 +314,7 @@
 ;; Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
 ;; whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
 ;; which the narrowed clobbers never list).
-(def xa-be-x64-ipra-leaf-set (funcs nhr m)
+(def- xa-be-x64-ipra-leaf-set (funcs nhr m)
   (cond
     ((null funcs) m)
     ((and (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "no-tc") (has nhr (xa-air-fn-name (car funcs)))
@@ -324,7 +324,7 @@
     (t (xa-be-x64-ipra-leaf-set (cdr funcs) nhr m))))
 
 ;; True for the integer and raw-pointer AIR types that travel in GPRs only.
-(def xa-be-x64-ipra-int-ty-p (ty)
+(def- xa-be-x64-ipra-int-ty-p (ty)
   (let ((t0 (if (stringp ty) ty (str ty))))
     (or (equal t0 "i64") (equal t0 "i32") (equal t0 "i16") (equal t0 "i8") (equal t0 "b1") (equal t0 "ptr"))))
 
@@ -366,14 +366,14 @@
              (xa-be-x64-ipra-put-lbls ir mask (vec-ref ipra 2)) (vec-ref ipra 3))))))
 
 ;; String labels defined in a function's IR (its entry label and aliases).
-(def xa-be-x64-ipra-own-lbls (ir m)
+(def- xa-be-x64-ipra-own-lbls (ir m)
   (cond
     ((null ir) m)
     ((and (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))) (xa-be-x64-ipra-own-lbls (cdr ir) (put m (nth 1 (car ir)) t)))
     (t (xa-be-x64-ipra-own-lbls (cdr ir) m))))
 
 ;; Maps every string label defined in `ir` to `mask`.
-(def xa-be-x64-ipra-put-lbls (ir mask m)
+(def- xa-be-x64-ipra-put-lbls (ir mask m)
   (cond
     ((null ir) m)
     ((and (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))) (xa-be-x64-ipra-put-lbls (cdr ir) mask (put m (nth 1 (car ir)) mask)))
@@ -415,11 +415,11 @@
       (if (fx< m 0) -1 (xa-be-x64-ipra-ir-mask (cdr ir) own lbl-m (fxor acc m))))))
 
 ;; Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
-(def xa-be-x64-ipra-gpr-name (r)
+(def- xa-be-x64-ipra-gpr-name (r)
   (case r (0 "rax") (1 "rcx") (2 "rdx") (6 "rsi") (7 "rdi") (8 "r8") (9 "r9") (10 "r10") (else nil)))
 
 ;; Register names for the bits of `mask` among `regs`.
-(def xa-be-x64-ipra-mask-names (regs mask acc)
+(def- xa-be-x64-ipra-mask-names (regs mask acc)
   (cond
     ((null regs) (reverse acc))
     ((fx= (fxand mask (fxshl 1 (car regs))) 0) (xa-be-x64-ipra-mask-names (cdr regs) mask acc))
@@ -438,7 +438,7 @@
               (cdr mir))))))
 
 ;; Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
-(def xa-be-x64-ipra-apply-blks (blocks i n mblks ipra-m valtbl)
+(def- xa-be-x64-ipra-apply-blks (blocks i n mblks ipra-m valtbl)
   (if (fx>= i n)
     mblks
     (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i)))
@@ -450,7 +450,7 @@
 
 ;; Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
 ;; the updated instruction vector.
-(def xa-be-x64-ipra-apply-insts (insts j n minsts ipra-m valtbl)
+(def- xa-be-x64-ipra-apply-insts (insts j n minsts ipra-m valtbl)
   (if (fx>= j n)
     minsts
     (let* ((mi (vec-ref minsts j))
@@ -558,7 +558,7 @@
 ;; Tag one AIR-L function with `"sv-clean-x64"` inside a closed-world standalone ELF when outside `mv-m` (which holds
 ;; every MV producer, every MV caller, every transitive tail-callee of any MV caller, and every non-clean callee when
 ;; closures could be called by an MV caller) and locally proven single-value clean under positive allowlist `rt-m`.
-(def xa-air-ipa-svnm-tag-one-x64 (fn mv-ctx)
+(def- xa-air-ipa-svnm-tag-one-x64 (fn mv-ctx)
   (let* ((mv-m (car mv-ctx)) (rt-m (cdr mv-ctx))
          (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (and (fx> nb 0) (not (xa-air-m4b-in-mvm-p nm mv-m)) (fx<= (xa-list-len (xa-air-fn-rets fn)) 1)
@@ -697,7 +697,7 @@
   (xa-be-x64-compile-fn-with-facts air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil nil))
 
 ;; An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
-(def xa-be-x64-map-or-nil (m)
+(def- xa-be-x64-map-or-nil (m)
   (if (fx= (map-len m) 0) nil m))
 
 ;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask) and
@@ -717,7 +717,7 @@
       r)))
 
 ;; Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
-(def xa-be-x64-r1w-fix-params (params acc)
+(def- xa-be-x64-r1w-fix-params (params acc)
   (if (null params)
     acc
     (let* ((p (car params))
@@ -730,7 +730,7 @@
 (def- xa-be-x64-r1w-opstr (op) (if (stringp op) op (str op)))
 
 ;; Scan `blocks[b..nb)` for bit 1 = call/alloc/wb, bit 2 = `tag0 l.fix.word`, bit 4 = `l.val.bits`.
-(def xa-be-x64-r1w-pneed-insts (insts i n mask)
+(def- xa-be-x64-r1w-pneed-insts (insts i n mask)
   (if (or (fx>= i n) (fx= mask 7))
     mask
     (let* ((ins (vec-ref insts i))
@@ -745,7 +745,7 @@
       (xa-be-x64-r1w-pneed-insts insts (fx+ i 1) n m2))))
 
 ;; True when `blocks[b..nb)` contains a call/alloc safepoint, a `tag0` `l.fix.word`, and an `l.val.bits`.
-(def xa-be-x64-r1w-pneed-p (blocks b nb mask)
+(def- xa-be-x64-r1w-pneed-p (blocks b nb mask)
   (cond ((fx= mask 7) t) ((fx>= b nb) nil)
         (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
              (xa-be-x64-r1w-pneed-p blocks (fx+ b 1) nb (xa-be-x64-r1w-pneed-insts insts 0 (vec-len insts) mask))))))
@@ -1413,7 +1413,7 @@
 ;; Propagate `val`-param taint through `val` select/refine/copy/tag0-fixword and `i64` ops in `insts[j..n)` into
 ;; `(vtm . tm)` (marking sentinel key `0` in `vtm` iff any `tag0` `l.fix.word` consumes a tainted `i64`).
 ;; Skips memory loads (`l.load`/`l.loadx`, which never propagate index low-bits) and `aux.fx`-proving ops.
-(def xa-be-x64-r1w-pt-insts (insts j n vtm tm)
+(def- xa-be-x64-r1w-pt-insts (insts j n vtm tm)
   (if (fx>= j n)
     (cons vtm tm)
     (let* ((ins (vec-ref insts j))
@@ -1452,7 +1452,7 @@
           (xa-be-x64-r1w-pt-insts insts (fx+ j 1) n vtm1 (if taint-p (put tm d0 t) tm)))))))
 
 ;; Propagate `val` and `i64` param taint along one edge `(params, vals)`.
-(def xa-be-x64-r1w-pt-params (params vals vtm tm)
+(def- xa-be-x64-r1w-pt-params (params vals vtm tm)
   (if (or (null params) (null vals)) (cons vtm tm)
     (let* ((p (car params)) (ty (xa-be-x64-r1w-opstr (xa-air-v-param-type p))) (nm (xa-air-v-param-name p)) (v (car vals)))
       (xa-be-x64-r1w-pt-params (cdr params) (cdr vals)
@@ -1461,7 +1461,7 @@
 
 ;; Propagate `(vtm . tm)` across outgoing terminator edges `args` of block `b`, tracking forward reachability (`rmask`)
 ;; and whether any edge targets `bi <= b` or falls outside the 58-bit reachability mask (`has-back`).
-(def xa-be-x64-r1w-pt-edges (args b fn vtm tm has-back rmask)
+(def- xa-be-x64-r1w-pt-edges (args b fn vtm tm has-back rmask)
   (if (null args) (list vtm tm has-back rmask)
     (let* ((a (car args))
            (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
@@ -1477,7 +1477,7 @@
 ;; Sets `has-back` on any handler block (implicit `h.catch.enter` edges), any unreachable/out-of-order block
 ;; (`rmask` bit unset), any edge `bi <= b`, or `nb > 58` so 1-pass termination is strictly restricted to
 ;; all-reachable topological DAGs with zero implicit edges.
-(def xa-be-x64-r1w-pt-blks (blocks b nb fn vtm tm has-back rmask)
+(def- xa-be-x64-r1w-pt-blks (blocks b nb fn vtm tm has-back rmask)
   (if (fx>= b nb) (list vtm tm has-back)
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (hb0 (or has-back (fx>= b 58) (fx= (fxand rmask (fxshl 1 b)) 0)
@@ -1491,7 +1491,7 @@
 
 ;; Fixpoint of `val`-param taint returning the candidate tainted `i64` map (empty when no `tag0` `l.fix.word` consumes it;
 ;; 1 pass on all-reachable handler-free topological DAGs).
-(def xa-be-x64-r1w-pt-fix (blocks nb fn vtm tm)
+(def- xa-be-x64-r1w-pt-fix (blocks nb fn vtm tm)
   (let ((r (xa-be-x64-r1w-pt-blks blocks 0 nb fn vtm tm nil 1)))
     (if (or (not (nth 2 r)) (and (fx= (map-len (nth 0 r)) (map-len vtm)) (fx= (map-len (nth 1 r)) (map-len tm))))
       (if (has (nth 0 r) 0) (nth 1 r) (map))
@@ -1579,7 +1579,7 @@
 ;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
 ;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
 ;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
-(def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+(def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
   (let* ((air-fn0a (xa-be-x64-vsib-fold-fn air-fn00))
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
@@ -1598,7 +1598,7 @@
     (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
 
 ;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
-(def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn00 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
+(def- xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn00 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
   (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
          (air-l-fn0 (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn00 mv-m) air-l-fn00))
          (rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
@@ -1863,19 +1863,6 @@
       nil
       (cat "Post-peephole IR check failed in " (cat fname (cat ": " (xa-be-x64-join-errs (cdr chk))))))))
 
-;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
-  (xa-be-x64-compile-fn-ra-sv-td-nhr air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns 'local))
-
-;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
-(def xa-be-x64-compile-fn-ra-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
-  (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nil))
-
-;; Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
-;; emission with automatic framed retry on negative-rbp access, and IR check.
-(def xa-be-x64-compile-fn-ra (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
-  (xa-be-x64-compile-fn-ra-sv air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil))
-
 ;; Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags.
 (def xa-be-x64-compile-fn-opts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p)
   (xa-be-x64-compile-fn-with-tgt air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)))
@@ -1935,7 +1922,7 @@
   (if (or (null ipra) (not (has (vec-ref ipra 3) (xa-air-fn-name fn)))) ir (cons '(191) ir)))
 
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
-(def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
+(def- xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
     (xa-be-x64-compile-mod-loop-facts funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
       (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) acc)))
@@ -1976,7 +1963,7 @@
 ;;; externals (no MAP_32BIT buffer) go through `movabs r11; jmp r11` veneers or `movabs` loads.
 
 ;; Look up an external host symbol address, failing closed on names missing from `rt_jit_symtab`.
-(def xa-be-x64-jit-lookup-ext (sym ext-tbl)
+(def- xa-be-x64-jit-lookup-ext (sym ext-tbl)
   (let ((hit (get ext-tbl sym)))
     (if (null hit)
       (error (cat "Unknown x86-64 JIT symbol: " (str sym)))
@@ -2042,16 +2029,16 @@
     (xa-be-x64-jit-norm-irs (cdr irs) (cons (xa-norm-insts (car irs)) acc))))
 
 ;; External target of a label operand: a string label not defined by the unit itself, else nil.
-(def xa-be-x64-jit-ext-target (lbl local-lbls)
+(def- xa-be-x64-jit-ext-target (lbl local-lbls)
   (if (and (stringp lbl) (not (has local-lbls lbl))) lbl nil))
 
 ;; Clear the hot and cold code accumulators of an xa-cmod. Plain functions stand in for `xa-cmod-upd` here: that
 ;; macro is defined in a later module, which the single-pass Stage-0 VM cannot expand inside this file.
-(def xa-be-x64-cmod-reset-code (mod)
+(def- xa-be-x64-cmod-reset-code (mod)
   (cons nil (cons nil (cdr (cdr mod)))))
 
 ;; Clear only the hot code accumulator of an xa-cmod, keeping its cold code, id counter, and metadata.
-(def xa-be-x64-cmod-reset-hot (mod)
+(def- xa-be-x64-cmod-reset-hot (mod)
   (cons nil (cdr mod)))
 
 ;; Set the pure flag (metadata slot 20) and `xcmo2` (slot 21) of an xa-cmod, as for sandboxed JIT modules.
@@ -2059,7 +2046,7 @@
   (xa-cmod-with-v mod (put (put (cdr (cdr (cdr mod))) 20 t) 21 o2val)))
 
 ;; First veneer id at or after `id` whose `.Ljit_ven_<id>` label collides with no unit-local or external label.
-(def xa-be-x64-jit-free-ven-id (id local-lbls ext-tbl)
+(def- xa-be-x64-jit-free-ven-id (id local-lbls ext-tbl)
   (let ((vlbl (cat ".Ljit_ven_" (str id))))
     (if (or (has local-lbls vlbl) (has ext-tbl vlbl))
       (xa-be-x64-jit-free-ven-id (fx+ id 1) local-lbls ext-tbl)
@@ -2068,7 +2055,7 @@
 ;; Return (label next-id ven-map ven-rev) for the deduplicated register-free far veneer
 ;; `jmp qword ptr [rip + 2]; ud2; .quad addr` (`FF 25 02 00 00 00 0F 0B` = 796855659068007935 LE + 8-byte addr).
 ;; Preserves every GPR (including r11 live into rt_tail_guard / rt_tail_guard_chk), flags, and stack.
-(def xa-be-x64-jit-add-veneer (sym jc next-id ven-map ven-rev)
+(def- xa-be-x64-jit-add-veneer (sym jc next-id ven-map ven-rev)
   (let ((hit (get ven-map sym)))
     (if (not (null hit))
       (list hit next-id ven-map ven-rev)
@@ -2080,7 +2067,7 @@
 
 ;; Rewrite one branch (`op`/`cc` prefix + external `ext`) as a rel32 form when near, else through a far veneer;
 ;; short rel8 forms are widened since external targets are never within rel8 range.
-(def xa-be-x64-jit-rw-branch (wop cc ext jc next-id ven-map ven-rev acc)
+(def- xa-be-x64-jit-rw-branch (wop cc ext jc next-id ven-map ven-rev acc)
   (let ((addr (xa-be-x64-jit-lookup-ext ext (nth 1 jc))))
     (if (xa-be-x64-jit-rel32-safe-p addr (nth 2 jc))
       (list (cons (if (null cc) (list wop ext) (list wop cc ext)) acc) next-id ven-map ven-rev)
@@ -2091,7 +2078,7 @@
 ;; Rewrite one normalized instruction against the JIT link context `jc` = (local-lbls ext-tbl jitvbase), returning
 ;; (acc next-id ven-map ven-rev): far `lea-rip`/`mov-rrip` become `movabs` (+ load), far `mov-ripr` stores go
 ;; through r11, and external `quad-label` words become absolute quads.
-(def xa-be-x64-jit-rw-ins (ins jc next-id ven-map ven-rev acc)
+(def- xa-be-x64-jit-rw-ins (ins jc next-id ven-map ven-rev acc)
   (let* ((op (car ins))
          (local-lbls (nth 0 jc))
          (ext-tbl (nth 1 jc))
@@ -2246,7 +2233,7 @@
 
 ;; Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 ;; non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target nogc-fns nhr-ctx acc)
+(def- xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target nogc-fns nhr-ctx acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
     (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target nil nogc-fns nhr-ctx)))
@@ -2261,18 +2248,18 @@
 
 ;; Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
 ;; labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
-(def xa-be-x64-jit-par-span () 10000000)
+(def- xa-be-x64-jit-par-span () 10000000)
 
 ;; Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
 ;; cold code, intern order lists, quotes and data, and the chunk's private label-id base.
-(def xa-be-x64-jit-par-cmod (mod base-id)
+(def- xa-be-x64-jit-par-cmod (mod base-id)
   (let ((v (cdr (cdr (cdr mod)))))
     (cons nil (cons nil (cons base-id (put (put (put (put (put v 7 nil) 9 nil) 11 nil) 12 nil) 13 nil))))))
 
 ;; `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
 ;; fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
 ;; what the chunk added (newest first).
-(def xa-be-x64-jit-par-chunk (task)
+(def- xa-be-x64-jit-par-chunk (task)
   (let* ((r (xa-be-x64-jit-compile-irs-seq (at task 1) (at task 3) (at task 4) (at task 2) (at task 5) (at task 6)
               (at task 7) (xa-air-ra-target-x64) (at task 8) (at task 9) nil))
          (cm (cdr r)))
@@ -2280,7 +2267,7 @@
          (xa-cmod-xcmdata cm) (xa-cmod-xcmcold cm) (at task 0) (xa-cmod-xcmid cm))))
 
 ;; Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns nhr-ctx acc)
+(def- xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns nhr-ctx acc)
   (if (null chunks)
     (xa-air-list-to-vec (reverse acc))
     (let ((base (fx+ id0 (fx* (fx+ k 1) (xa-be-x64-jit-par-span)))))
@@ -2289,26 +2276,26 @@
               acc)))))
 
 ;; Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
-(def xa-be-x64-jit-fn-weight-loop (blks i n acc)
+(def- xa-be-x64-jit-fn-weight-loop (blks i n acc)
   (if (fx>= i n)
     acc
     (xa-be-x64-jit-fn-weight-loop blks (fx+ i 1) n
       (fx+ acc (fx+ 1 (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks i))))))))
 
 ;; Weights of `funcs` in order.
-(def xa-be-x64-jit-fn-weights (funcs acc)
+(def- xa-be-x64-jit-fn-weights (funcs acc)
   (if (null funcs)
     (reverse acc)
     (let ((blks (xa-air-fn-blocks (car funcs))))
       (xa-be-x64-jit-fn-weights (cdr funcs) (cons (xa-be-x64-jit-fn-weight-loop blks 0 (xa-air-v-nblks blks) 0) acc)))))
 
 ;; Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
-(def xa-be-x64-jit-par-next-j (c k wt j)
+(def- xa-be-x64-jit-par-next-j (c k wt j)
   (if (and (fx< j k) (fx>= (fx* c k) (fx* j wt))) (xa-be-x64-jit-par-next-j c k wt (fx+ j 1)) j))
 
 ;; Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
 ;; closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
-(def xa-be-x64-jit-par-split (funcs ws k wt c j cur acc)
+(def- xa-be-x64-jit-par-split (funcs ws k wt c j cur acc)
   (if (null funcs)
     (reverse (if (null cur) acc (cons (reverse cur) acc)))
     (let ((c1 (fx+ c (car ws)))
@@ -2319,13 +2306,13 @@
         (xa-be-x64-jit-par-split (cdr funcs) (cdr ws) k wt c1 j cur1 acc)))))
 
 ;; Sum of a weight list.
-(def xa-be-x64-jit-sum (ws acc)
+(def- xa-be-x64-jit-sum (ws acc)
   (if (null ws) acc (xa-be-x64-jit-sum (cdr ws) (fx+ acc (car ws)))))
 
 ;; Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
 ;; that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
 ;; the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
-(def xa-be-x64-jit-par-merge-ord (fwd pfx mod tbl mord ren)
+(def- xa-be-x64-jit-par-merge-ord (fwd pfx mod tbl mord ren)
   (if (null fwd)
     (list tbl mord ren)
     (let* ((it (car fwd))
@@ -2337,7 +2324,7 @@
 
 ;; The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
 ;; numeric), or nil when it carries no label from `ren`.
-(def xa-be-x64-jit-par-ren-lbl (ins ren)
+(def- xa-be-x64-jit-par-ren-lbl (ins ren)
   (let ((op (if (numberp (car ins)) (car ins) (xa-op-id (car ins)))))
     (case op
       ((7 8 9 17 47) (get ren (nth 1 ins)))
@@ -2345,14 +2332,14 @@
       (else nil))))
 
 ;; True when some instruction of `insts` references a label renamed in `ren`.
-(def xa-be-x64-jit-par-ren-hit-p (insts ren)
+(def- xa-be-x64-jit-par-ren-hit-p (insts ren)
   (cond
     ((null insts) nil)
     ((null (xa-be-x64-jit-par-ren-lbl (car insts) ren)) (xa-be-x64-jit-par-ren-hit-p (cdr insts) ren))
     (t t)))
 
 ;; Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
-(def xa-be-x64-jit-par-ren-insts (insts ren acc)
+(def- xa-be-x64-jit-par-ren-insts (insts ren acc)
   (if (null insts)
     (reverse acc)
     (let* ((ins (car insts))
@@ -2366,7 +2353,7 @@
               acc)))))
 
 ;; Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
-(def xa-be-x64-jit-par-ren-irs (irs ren acc)
+(def- xa-be-x64-jit-par-ren-irs (irs ren acc)
   (if (null irs)
     (reverse acc)
     (xa-be-x64-jit-par-ren-irs (cdr irs) ren
@@ -2376,7 +2363,7 @@
 ;; Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
 ;; above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
 ;; sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
-(def xa-be-x64-jit-par-merge (res-vec idx mod syms symord strs strord bigs bigord quos data cold irs-rev)
+(def- xa-be-x64-jit-par-merge (res-vec idx mod syms symord strs strord bigs bigord quos data cold irs-rev)
   (if (fx>= idx (vec-len res-vec))
     (let ((v (cdr (cdr (cdr mod)))))
       (cons (reverse irs-rev)
@@ -2403,7 +2390,7 @@
 ;; `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
 ;; non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
 ;; so chunks never build a second quote object for a label another chunk also references.
-(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod0 fast-ra-p check-p o2-peep-p)
+(def- xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod0 fast-ra-p check-p o2-peep-p)
   (let* ((cmod (xa-cmod-prereg-quote-dm data-map cmod0))
          (ws (xa-be-x64-jit-fn-weights funcs nil))
          (k (xa-be-x64-jit-par-nchunks n))
@@ -2417,7 +2404,7 @@
       (xa-cmod-xcmdata cmod) (xa-cmod-xcmcold cmod) nil)))
 
 ;; Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
-(def xa-be-x64-jit-par-nchunks (n)
+(def- xa-be-x64-jit-par-nchunks (n)
   (let ((k (fx/ n 3)))
     (cond
       ((fx< k 8) 8)

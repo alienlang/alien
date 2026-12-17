@@ -209,7 +209,7 @@
     nil))
 
 ;; Intersect two constant-fact alists `(reg . int|'nz)`, preserving exact constants and joining distinct non-zero facts to `'nz`.
-(def xa-be-a64-peep-const-isect (c1 c2 acc)
+(def- xa-be-a64-peep-const-isect (c1 c2 acc)
   (if (or (null c1) (null c2))
     acc
     (let* ((p (car c1))
@@ -225,20 +225,20 @@
         (t (xa-be-a64-peep-const-isect (cdr c1) c2 acc))))))
 
 ;; Remove key `k` from a single-key alist without allocating when `k` is absent.
-(def xa-be-a64-peep-al-del-key (k al)
+(def- xa-be-a64-peep-al-del-key (k al)
   (if (or (null al) (not (xa-be-x64-peep-al-has-slot-off-p k al)))
     al
     (xa-be-a64-peep-al-del-ext-loop k al nil)))
 
 ;; Kill GPR `d` from `(const-m . tag-m)` pair `kt`.
-(def xa-be-a64-peep-kt-kill (d kt)
+(def- xa-be-a64-peep-kt-kill (d kt)
   (if (or (fx>= d 31) (and (null (car kt)) (null (cdr kt))))
     kt
     (cons (xa-be-a64-peep-al-del-key d (car kt))
           (xa-be-a64-peep-al-del-key d (cdr kt)))))
 
 ;; Kill `d` and optionally bind `(d . cval)` in `const-m` and `(d . tval)` in `tag-m`.
-(def xa-be-a64-peep-kt-set (d cval tval kt)
+(def- xa-be-a64-peep-kt-set (d cval tval kt)
   (if (fx>= d 31)
     kt
     (let* ((c0 (xa-be-a64-peep-al-del-key d (car kt)))
@@ -248,7 +248,7 @@
       (cons c1 t1))))
 
 ;; Filter `tag-m` across a call (`bl`): callee-saved `x19..x25` preserve their low 3 tag bits even across copying GC.
-(def xa-be-a64-peep-tag-keep-cs (tm acc)
+(def- xa-be-a64-peep-tag-keep-cs (tm acc)
   (if (null tm)
     acc
     (let* ((p (car tm))
@@ -258,7 +258,7 @@
         (xa-be-a64-peep-tag-keep-cs (cdr tm) acc)))))
 
 ;; Update `(const-m . tag-m)` across a `bl` call (clearing `const-m` and caller-saved `tag-m`, preserving callee-saved `tag-m`).
-(def xa-be-a64-peep-kt-bl (kt)
+(def- xa-be-a64-peep-kt-bl (kt)
   (if (null (cdr kt))
     (cons nil nil)
     (cons nil (xa-be-a64-peep-tag-keep-cs (cdr kt) nil))))
@@ -349,7 +349,7 @@
          (t nil))))))
 
 ;; Statically evaluate `cmp c, imm` (`0 <= imm <= 4095`, signed fixnum `c`) under ARMv8 condition `cc`; returns `'t`, `'f`, or `'unk`.
-(def xa-be-a64-peep-eval-cmp-cc (cc c imm)
+(def- xa-be-a64-peep-eval-cmp-cc (cc c imm)
   (cond
     ((or (equal cc "eq") (equal cc "e")) (if (fx= c imm) 't 'f))
     ((equal cc "ne") (if (not (fx= c imm)) 't 'f))
@@ -368,7 +368,7 @@
     (t 'unk)))
 
 ;; Skip an optional `(b L_out)` before leading `(lbl L_out)` so un-inverted `b.le L_in; b L_out; L_out:` matches range fusion.
-(def xa-be-a64-peep-range-skip-b (tail l-out)
+(def- xa-be-a64-peep-range-skip-b (tail l-out)
   (if (and (pairp tail) (eq (car (car tail)) 'b) (equal (nth 1 (car tail)) l-out)
            (xa-be-a64-peep-leading-lbl-p (cdr tail) l-out))
     (cdr tail)
@@ -1004,7 +1004,7 @@
                   (and (nth 7 prev) mvclr-p))))))))
 
 ;; Derive branch-sensitive `(taken-kt . fall-kt)` for `(bcond cc tgt)` using `cmp-sig` and `and-m`.
-(def xa-be-a64-peep-refine-bcond (cc cmp-sig and-m kt)
+(def- xa-be-a64-peep-refine-bcond (cc cmp-sig and-m kt)
   (if (null cmp-sig)
     (cons kt kt)
     (let* ((ci (nth 0 cmp-sig))
@@ -1893,7 +1893,7 @@
     (else nil)))
 
 ;; Deduplicate `add-i12`/`sub-i12` via `and-m` and share page-base GPR across adjacent `(add-i12 d rn hi); (ldr d [d, lo]); (add-i12 d2 rn hi)`.
-(def xa-be-a64-peep-add12-cse (op ins r1 and-m)
+(def- xa-be-a64-peep-add12-cse (op ins r1 and-m)
   (let* ((d (nth 1 ins))
          (rn (nth 2 ins))
          (imm (nth 3 ins)))
@@ -2053,18 +2053,12 @@
             (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))))
     (else (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 nil nil nil nil nil (cons nil nil) nil nil edge-m (cons ins acc)))))
 
-;; Single-pass O(n) local peephole optimizer core wrapper delegating to `xa-be-a64-peep-run-r6`.
-(def xa-be-a64-peep-run-loop (xs ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m cmp-sig mvclr-p acc)
-  (xa-be-a64-peep-run-r6 xs
-    (vec ref-m flag-m ret1-m (map) (if (eq has-jtbl-p t) nil has-jtbl-p) (not (xa-be-a64-peep-x16-ue-p xs nil)))
-    safe-slot-min fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m (cons nil nil) cmp-sig mvclr-p (map) acc))
-
 ;; Convert GPR index `0..28` to its 29-bit fixnum liveness bitmask (returns 0 for `x29`/`x30`/`x31`).
 (def xa-be-a64-peep-gbit ((r i64)) -> i64
   (if (and (fx>= r 0) (fx<= r 28)) (fxshl 1 r) 0))
 
 ;; Check whether string `s` begins with ASCII prefix `pfx` without allocating substrings.
-(def xa-be-a64-str-pfx-loop (s pfx i n)
+(def- xa-be-a64-str-pfx-loop (s pfx i n)
   (cond
     ((fx>= i n) t)
     ((fx= (at s i) (at pfx i)) (xa-be-a64-str-pfx-loop s pfx (fx+ i 1) n))
@@ -2116,7 +2110,7 @@
 
 ;; Compute the 29-bit GPR use mask of `(bl lbl)`, honoring noreturn traps, `rt_tail_guard_chk` (`x0, x11`), exact
 ;; per-callee argument masks in `call-use-m`, and fixed-arity runtime helpers while always preserving GC roots.
-(def xa-be-a64-peep-bl-use (lbl bl-use trap-live call-use-m)
+(def- xa-be-a64-peep-bl-use (lbl bl-use trap-live call-use-m)
   (cond
     ((xa-be-a64-peep-noreturn-trap-p lbl) trap-live)
     ((and (not (null call-use-m)) (has call-use-m lbl))
@@ -2325,7 +2319,7 @@
 
 ;; True when `op` is a narrow load (`i8`/`i16`/`i32`, zero- or sign-extending) whose value fits in `[-2^31, 2^32 - 1]`,
 ;; so `(val << 3)` never overflows signed 64-bit arithmetic and preserves all NZCV/sign-bit outcomes under `>> 3`.
-(def xa-be-a64-post-narrow-ld-p (op)
+(def- xa-be-a64-post-narrow-ld-p (op)
   (case op
     ((ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw
       ldrsb-x ldursb-x ldrsb-rx ldrsh-x ldursh-x ldrsh-rx ldrsw-x ldursw-x ldrsw-rx)

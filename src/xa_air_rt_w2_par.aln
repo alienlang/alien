@@ -107,7 +107,7 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Stage-0 tail-recursive list append preserving element order without stack growth.
-(def xa-air-rt-w2p-append (xs ys)
+(def- xa-air-rt-w2p-append (xs ys)
   (xa-obj-wasm-bs (reverse xs) ys))
 
 ;; Tail-recursively folds a list of routine groups into a single reversed accumulator.
@@ -118,24 +118,24 @@
       (xa-obj-wasm-bs (car groups) acc))))
 
 ;; Flattens Wave 2 Parallel routine-group lists in declaration order.
-(def xa-air-rt-w2p-concat (groups)
+(def- xa-air-rt-w2p-concat (groups)
   (reverse (xa-air-rt-w2p-concat-rev groups nil)))
 
 ;; Builds the 256-byte ASCII lowercase map rt_intern_buf_ptr folds 1..4-byte names through (A-Z -> a-z, every
 ;; other byte unchanged, matching rt_w2p_copy_lower) in reverse countdown order.
-(def xa-air-rt-w2p-lc256-rev (i acc)
+(def- xa-air-rt-w2p-lc256-rev (i acc)
   (if (< i 0)
     acc
     (xa-air-rt-w2p-lc256-rev (- i 1) (cons (if (or (< i 65) (> i 90)) i (+ i 32)) acc))))
 
 ;; Appends 8 little-endian mask bytes for one entry of rt_d_w2p_mask8 (low k bytes 255, high 8-k bytes 0).
-(def xa-air-rt-w2p-mask8-entry-rev (k b acc)
+(def- xa-air-rt-w2p-mask8-entry-rev (k b acc)
   (if (< b 0)
     acc
     (xa-air-rt-w2p-mask8-entry-rev k (- b 1) (cons (if (< b k) 255 0) acc))))
 
 ;; Builds the 64-byte little-endian u64 mask table rt_d_w2p_mask8[0..7] = (1 << (8*k)) - 1 for branchless 1..7B loads.
-(def xa-air-rt-w2p-mask8-rev (k acc)
+(def- xa-air-rt-w2p-mask8-rev (k acc)
   (if (< k 0)
     acc
     (xa-air-rt-w2p-mask8-rev (- k 1) (xa-air-rt-w2p-mask8-entry-rev k 7 acc))))
@@ -179,7 +179,7 @@
 ;; Alien-S let* bindings for t = w & 0x7f.. and out = the i64 variable w with every ASCII A-Z byte lane folded to
 ;; a-z: the lane test ((t + 0x3f..) ^ (t + 0x25..)) & ~(w | 0x7f..) is branch-free and exact for all 256 byte
 ;; values (lanes >= 0x80 never fold), matching rt_w2p_copy_lower and rt_d_w2p_lc256.
-(def xa-air-rt-w2p-lc-binds (w tv out)
+(def- xa-air-rt-w2p-lc-binds (w tv out)
   (list (list tv 'i64 (list 'and w 9187201950435737471))
         (list out 'i64
           (list 'or w
@@ -190,7 +190,7 @@
 
 ;; Alien-S let* bindings of the 2..4-byte class word lw: without fold, raw little-endian bytes (using a masked i32
 ;; load for k=3 when str-safe guarantees an Alien string with NUL terminator); with fold, SWAR-lowercased in place.
-(def xa-air-rt-w2p-cls-binds (fold str-safe k)
+(def- xa-air-rt-w2p-cls-binds (fold str-safe k)
   (let ((raw-expr
           (cond
             ((= k 2) '(zext i64 (load i16 bp 0)))
@@ -225,7 +225,7 @@
 ;; indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), filter each node by its
 ;; inline 64-bit hash [cur+16] == h before chasing nvp = [cur+8] (eliminating name-string cache misses on collisions).
 ;; When `peel` is non-nil (hot raw paths), peel the head node so first-hit lookups fall straight through.
-(def xa-air-rt-w2p-sym-probe-opt (peel match miss)
+(def- xa-air-rt-w2p-sym-probe-opt (peel match miss)
   (let ((probe (list 'if '(== (load i64 (i64->ptr cur) 16) h)
                  (list 'let '((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
                    (list 'if match '(ret (i64->val (+ cur 3)))))))
@@ -239,12 +239,8 @@
         (list 'while '(!= cur 0) probe next))
       miss)))
 
-;; Default hot symbol-table probe with peeled head node.
-(def xa-air-rt-w2p-sym-probe (match miss)
-  (xa-air-rt-w2p-sym-probe-opt t match miss))
-
 ;; Alien-S let* bindings computing `out` = non-zero iff any byte lane of qword `w` is an ASCII uppercase letter A-Z.
-(def xa-air-rt-w2p-up-binds (w tv out)
+(def- xa-air-rt-w2p-up-binds (w tv out)
   (list (list tv 'i64 (list 'and w 9187201950435737471))
         (list out 'i64
           (list 'and
@@ -254,7 +250,7 @@
 ;; Miss statement of a class lookup: case-folding lookups insert directly through rt_intern_buf_miss; raw lookups
 ;; tailcall compact cold helpers (rt_w2p_short_miss / rt_w2p_long_miss) that check ASCII A-Z once instead of
 ;; duplicating SWAR uppercase checks into every length arm, keeping hot lookup routines compact for I-cache and ELF diet.
-(def xa-air-rt-w2p-cls-miss (fold nlen twin up-kind)
+(def- xa-air-rt-w2p-cls-miss (fold nlen twin up-kind)
   (let ((ins (xa-air-rt-w2p-miss-tc '(ptr->i64 bp) nlen))
         (retry (list 'tailcall twin '(ptr->i64 bp) 'n)))
     (cond
@@ -270,7 +266,7 @@
 ;; One 1-imul keyed bijective lookup for 0..4B classes (where input fits in 32 bits and multiplier y is independent
 ;; of input bytes, so m = (x_expr ^ seed) * (y_expr | 1), h = m ^ (m >> 32) achieves full SAC avalanche across all
 ;; bucket/HAMT bits without 128-bit mul/umulh), then probes the bucket for `match` or runs `miss`.
-(def xa-air-rt-w2p-sym-lookup-short (peel binds x-expr y-expr match miss)
+(def- xa-air-rt-w2p-sym-lookup-short (peel binds x-expr y-expr match miss)
   (cons 'let*
     (cons (xa-air-rt-w2p-append binds
             (list '(seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
@@ -281,7 +277,7 @@
 
 ;; One 128-bit wymix lookup for 5..16B names (64-bit packed inputs needing full 128-bit product mixing):
 ;; m = wymix(lw ^ seed, y), h = m ^ (m >> 32), then probes the bucket for `match` or runs `miss`.
-(def xa-air-rt-w2p-sym-lookup (peel binds y match miss)
+(def- xa-air-rt-w2p-sym-lookup (peel binds y match miss)
   (cons 'let*
     (cons (xa-air-rt-w2p-append binds
             (list '(seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
@@ -293,13 +289,13 @@
       (xa-air-rt-w2p-sym-probe-opt peel match miss))))
 
 ;; Match test of the 1..4-byte classes: the stored name has length nlen and its word `sword` equals lw.
-(def xa-air-rt-w2p-sym-match (nlen sword)
+(def- xa-air-rt-w2p-sym-match (nlen sword)
   (list 'and (list '== '(load i64 nvp 6) nlen) (list '== sword 'lw)))
 
 ;; Alien-S dispatch over length classes 0..7 for bp and n < 8 (when long-opt is non-nil, n >= 8 branches to long-opt).
 ;; 0..4B hashes lw with 1-imul keyed mix; 5..7B packs the overlapping u32 halves into 64-bit lw and hashes with
 ;; 128-bit wymix(lw ^ seed, seed + K + n) for unbiased SAC across all bits; fold=t SWAR-lowercases first.
-(def xa-air-rt-w2p-intern-short-classes (fold str-safe long-opt)
+(def- xa-air-rt-w2p-intern-short-classes (fold str-safe long-opt)
   (let* ((peel (and (not fold) str-safe))
          (cls4-7
            (list 'if '(== n 4)
@@ -343,7 +339,7 @@
 
 ;; rt_w2p_intern_ptr_core (fold nil), the lock-free bucket-table lookup behind arbitrary-buffer interning, and its
 ;; case-folding twin rt_w2p_intern_fold (fold t): n >= 8 routes to rt_intern_buf_long / rt_w2p_intern_long_fold.
-(def xa-air-rt-w2p-intern-ptr-routine (fold)
+(def- xa-air-rt-w2p-intern-ptr-routine (fold)
   (list 'routine (if fold "rt_w2p_intern_fold" "rt_w2p_intern_ptr_core") '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     (list 'let '((bp ptr (i64->ptr buf)))
@@ -352,7 +348,7 @@
 
 ;; rt_w2p_intern_str_short: compact frameless 2-arg n < 8 bucket-table lookup for known Alien string buffers
 ;; (miss path of rt_str_range_to_sym); omits n >= 8 and uses a masked 32-bit load for n == 3.
-(def xa-air-rt-w2p-intern-str-short-routine ()
+(def- xa-air-rt-w2p-intern-str-short-routine ()
   (list 'routine "rt_w2p_intern_str_short" '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     (list 'let '((bp ptr (i64->ptr buf)))
@@ -361,7 +357,7 @@
 ;; rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks and
 ;; zero-taken-jump fall-through direct-mapped 1..7B cache hit (TC+81920, 1024x16B); 8..512B tailcalls
 ;; rt_intern_buf_long (probing C2 8..16B at TC+98304 and C3 17..32B at TC+106496).
-(def xa-air-rt-w2p-srsym-routine ()
+(def- xa-air-rt-w2p-srsym-routine ()
   '(routine "rt_str_range_to_sym" ((s val) (i val) (j val)) -> (val)
      (attrs noguard)
      (let* ((p i64 (+ (val->i64 s) 14))
@@ -400,7 +396,7 @@
 
 ;; rt_w2p_intern_long_core (fold nil) and its case-folding twin rt_w2p_intern_long_fold (fold t), frameless 2-arg
 ;; 8..16-byte bucket-table lookups hashing lw = q[0], b = q[n-8] with [cur+16]==h filter and lowercase skip-fold.
-(def xa-air-rt-w2p-intern-long-routine (fold)
+(def- xa-air-rt-w2p-intern-long-routine (fold)
   (list 'routine (if fold "rt_w2p_intern_long_fold" "rt_w2p_intern_long_core") '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     (list 'let '((bp ptr (i64->ptr buf)))
@@ -416,13 +412,13 @@
         (xa-air-rt-w2p-cls-miss fold 'n "rt_w2p_intern_long_fold" 'w2)))))
 
 ;; Final let* bindings of the n >= 17-byte hash, from the last two qwords la and lb and the absorbed acc.
-(def xa-air-rt-w2p-sym-hash-tail ()
+(def- xa-air-rt-w2p-sym-hash-tail ()
   '((xa i64 (xor la seed)) (yb i64 (xor lb acc)) (hm i64 (xor (* xa yb) (umulh xa yb))) (h i64 (xor hm (shr hm 32)))))
 
 ;; Alien-S let* binding h, the keyed wymix hash of the n >= 17-byte name at buf, around `body`: acc = seed + K + n
 ;; absorbs each prefix qword before the last 16 bytes via keyed 128-bit wymix(acc, q ^ seed), then finishes with
 ;; 128-bit keyed wymix(q[n-16] ^ seed, q[n-8] ^ acc), h = m ^ (m >> 32).
-(def xa-air-rt-w2p-sym-hash-let (fold body)
+(def- xa-air-rt-w2p-sym-hash-let (fold body)
   (list 'let* '((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
                 (acc i64 (+ (+ seed n) 2135587861))
                 (p i64 buf)
@@ -447,14 +443,14 @@
         body))))
 
 ;; rt_w2p_sym_hash, the case-folding n >= 17-byte name hash (rt_w2p_intern_xlong_fold and the cold string->symbol path).
-(def xa-air-rt-w2p-sym-hash-routine ()
+(def- xa-air-rt-w2p-sym-hash-routine ()
   (list 'routine "rt_w2p_sym_hash" '((buf i64) (n i64)) '-> '(i64)
     '(attrs noguard)
     (xa-air-rt-w2p-sym-hash-let t '((ret h)))))
 
 ;; rt_w2p_intern_xlong_core: compact frameless 2-arg bucket lookup for 17..32B names (miss path of C3 cache).
 ;; Handles 17..24B (3 qwords, 0 loops) and 25..32B (4 qwords, 0 loops) with [cur+16]==h filtering and zero spills.
-(def xa-air-rt-w2p-intern-xlong-core-routine ()
+(def- xa-air-rt-w2p-intern-xlong-core-routine ()
   (list 'routine "rt_w2p_intern_xlong_core" '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     (list 'if '(u<= n 24)
@@ -500,7 +496,7 @@
 
 ;; Compact cold raw-miss helpers shared across 2..7B, 8..16B, and 17..32B symbol lookups: skip the redundant
 ;; case-folding bucket walk whenever the input bytes contain zero ASCII A-Z characters.
-(def xa-air-rt-w2p-raw-miss-routines ()
+(def- xa-air-rt-w2p-raw-miss-routines ()
   (let ((mtc (xa-air-rt-w2p-miss-tc 'buf 'n)))
     (list
       (list 'routine "rt_w2p_short_miss" '((buf i64) (n i64) (lw i64) (h i64)) '-> '(val)
@@ -523,7 +519,7 @@
             (list 'if '(== u 0) mtc '(tailcall "rt_w2p_intern_xlong_fold" buf n))))))))
 
 ;; rt_w2p_intern_xlong, the frameless n >= 17 lookup: 17..32B tailcalls loop-free hash-filtered rt_w2p_intern_xlong_core.
-(def xa-air-rt-w2p-intern-xlong-routine ()
+(def- xa-air-rt-w2p-intern-xlong-routine ()
   (list 'routine "rt_w2p_intern_xlong" '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     '(if (u<= n 32)
@@ -553,7 +549,7 @@
 
 ;; Case-folding n >= 17 lookup (rt_w2p_intern_xlong's retry): hashes via rt_w2p_sym_hash, then compares each
 ;; qword SWAR-lowercased so mixed-case long symbols hit directly without deferring to rt_w2p_intern_ci.
-(def xa-air-rt-w2p-intern-xlong-fold-routine ()
+(def- xa-air-rt-w2p-intern-xlong-fold-routine ()
   (list 'routine "rt_w2p_intern_xlong_fold" '((buf i64) (n i64)) '-> '(val)
     '(attrs noguard)
     (list 'let* '((h i64 (call "rt_w2p_sym_hash" buf n))
@@ -802,7 +798,7 @@
       (xa-air-rt-w2p-stail-g-2)))
 
 ;; Public export returning Wave 2 symbol interning tail routines (eagerly expanded).
-(def xa-air-rt-w2p-sym-tail-routines ()
+(def- xa-air-rt-w2p-sym-tail-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-stail-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_w2p_intern_str_short, rt_intern_buf_long,
@@ -839,7 +835,7 @@
                           tail-rs)))))))))))))
 
 ;; Returns the eagerly expanded symbol interning fast paths.
-(def xa-air-rt-w2p-sym-routines ()
+(def- xa-air-rt-w2p-sym-routines ()
   (xa-air-rt-w2p-sym-routines-with (xa-air-rt-w2p-sym-tail-routines)))
 
 ;; Returns symbol interning fast paths with lazy tail routines.
@@ -1849,11 +1845,11 @@
   (xa-air-rt-w2p-stsym-g-2))
 
 ;; Public export returning Wave 2 actor Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2p-actor-routines ()
+(def- xa-air-rt-w2p-actor-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-actor-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 symbol sweep Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2p-sym-sweep-routines ()
+(def- xa-air-rt-w2p-sym-sweep-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-sweep-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Assemble compact single-threaded symbol interner routines (eagerly expanded).

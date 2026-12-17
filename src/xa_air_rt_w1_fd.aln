@@ -21,21 +21,21 @@
     (list 'data "rt_d_w1r5_qrecip" "raw" (xa-air-rt-w1r5-qrecip-bytes))))
 
 ;; Fold 8 reflected CRC32C (polynomial 0x82F63B78) shift steps into c, for the build-time slicing table.
-(def xa-air-rt-w1f-crc-steps (c k)
+(def- xa-air-rt-w1f-crc-steps (c k)
   (if (fx>= k 8)
     c
     (xa-air-rt-w1f-crc-steps (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 2197175160) (fxshr c 1)) (fx+ k 1))))
 
 
 ;; Build the 256-entry base CRC32C table T0 (byte -> CRC) as a list, accumulating in reverse.
-(def xa-air-rt-w1f-crc-t0 (i acc)
+(def- xa-air-rt-w1f-crc-t0 (i acc)
   (if (fx>= i 256)
     (reverse acc)
     (xa-air-rt-w1f-crc-t0 (fx+ i 1) (cons (xa-air-rt-w1f-crc-steps i 0) acc))))
 
 
 ;; Derive the next slicing table Tk[i] = (Tk-1[i] >> 8) ^ T0[Tk-1[i] & 255] from the previous table list.
-(def xa-air-rt-w1f-crc-next (prev t0v acc)
+(def- xa-air-rt-w1f-crc-next (prev t0v acc)
   (if (null prev)
     (reverse acc)
     (let ((x (car prev)))
@@ -43,7 +43,7 @@
 
 
 ;; Append the little-endian bytes of each u32 in ws onto acc (reversed), for the raw slicing-table data.
-(def xa-air-rt-w1f-crc-le-bytes (ws acc)
+(def- xa-air-rt-w1f-crc-le-bytes (ws acc)
   (if (null ws)
     acc
     (let ((w (car ws)))
@@ -53,7 +53,7 @@
 
 
 ;; Return the 4 KiB slicing-by-4 CRC32C table (T0..T3, 256 LE u32 each) as a raw byte list for the portable loop.
-(def xa-air-rt-w1f-crc-table-bytes ()
+(def- xa-air-rt-w1f-crc-table-bytes ()
   (let* ((t0 (xa-air-rt-w1f-crc-t0 0 nil))
          (t0v (apply vec t0))
          (t1 (xa-air-rt-w1f-crc-next t0 t0v nil))
@@ -63,26 +63,26 @@
                (xa-air-rt-w1f-crc-le-bytes t1 (xa-air-rt-w1f-crc-le-bytes t0 nil)))))))
 
 ;; Fold 8 reflected IEEE 802.3 CRC-32 (polynomial 0xEDB88320) shift steps into c, for build-time tables.
-(def xa-air-rt-w1f-crc-ieee-steps (c k)
+(def- xa-air-rt-w1f-crc-ieee-steps (c k)
   (if (fx>= k 8)
     c
     (xa-air-rt-w1f-crc-ieee-steps (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ k 1))))
 
 
 ;; Build the 256-entry base IEEE CRC-32 table T0 (byte -> CRC) as a list, accumulating in reverse.
-(def xa-air-rt-w1f-crc-ieee-t0 (i acc)
+(def- xa-air-rt-w1f-crc-ieee-t0 (i acc)
   (if (fx>= i 256)
     (reverse acc)
     (xa-air-rt-w1f-crc-ieee-t0 (fx+ i 1) (cons (xa-air-rt-w1f-crc-ieee-steps i 0) acc))))
 
 
 ;; Return the compact 1 KiB IEEE CRC-32 table T0 (256 LE u32s) for wasm32 so web/WASI bundles stay lean.
-(def xa-air-rt-w1f-crc-ieee-t0-bytes ()
+(def- xa-air-rt-w1f-crc-ieee-t0-bytes ()
   (reverse (xa-air-rt-w1f-crc-le-bytes (xa-air-rt-w1f-crc-ieee-t0 0 nil) nil)))
 
 
 ;; Return the 8 KiB slicing-by-8 IEEE CRC-32 table (T0..T7, 256 LE u32 each) for the native portable fallback.
-(def xa-air-rt-w1f-crc-ieee-s8-bytes ()
+(def- xa-air-rt-w1f-crc-ieee-s8-bytes ()
   (let* ((t0 (xa-air-rt-w1f-crc-ieee-t0 0 nil))
          (t0v (apply vec t0))
          (t1 (xa-air-rt-w1f-crc-next t0 t0v nil))

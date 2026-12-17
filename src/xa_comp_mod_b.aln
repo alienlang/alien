@@ -35,7 +35,7 @@
     (xa-push-nops (fx- n 1) (cons (xa-pk1 144) acc))))
 
 ;; Unpack a worker's packed `i64-vec` and shift its relocations by `chunk-vbase` back into the master code accumulator.
-(def xa-par-unpack-pvec (pvec idx plen last rels chunk-vbase acc)
+(def- xa-par-unpack-pvec (pvec idx plen last rels chunk-vbase acc)
   (cond
     ((fx>= idx plen) acc)
     ((and (not (null rels)) (fx= idx (fx- last (car (car rels)))))
@@ -55,13 +55,13 @@
         (xa-par-merge-intern-map (cdr ord) tbl)))))
 
 ;; Push all elements of a vector onto the pre-interning traversal stack.
-(def xa-par-push-vec (v idx acc)
+(def- xa-par-push-vec (v idx acc)
   (if (< idx 0)
     acc
     (xa-par-push-vec v (- idx 1) (cons (at v idx) acc))))
 
 ;; Pre-intern a `case` datum (string, bignum, or non-keyword symbol) into the master module before forking parallel workers.
-(def xa-par-preintern-case-key (k mod)
+(def- xa-par-preintern-case-key (k mod)
   (cond
     ((null k) mod)
     ((stringp k) (cdr (xa-cmod-intern-str k mod)))
@@ -78,13 +78,13 @@
     (t mod)))
 
 ;; Pre-intern a list of `case` datums before parallel compilation.
-(def xa-par-preintern-case-keys (ks mod)
+(def- xa-par-preintern-case-keys (ks mod)
   (if (null (pairp ks))
     mod
     (xa-par-preintern-case-keys (cdr ks) (xa-par-preintern-case-key (car ks) mod))))
 
 ;; Pre-intern all datum keys of `case` clauses and push their clause bodies onto the pre-intern traversal stack.
-(def xa-par-preintern-case-cls (cls mod stk)
+(def- xa-par-preintern-case-cls (cls mod stk)
   (if (null (pairp cls))
     (cons mod stk)
     (let ((cl (car cls)))
@@ -98,7 +98,7 @@
 
 ;; Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
 ;; preserving exact left-to-right literal intern order.
-(def xa-par-preintern-node (cur rem mod)
+(def- xa-par-preintern-node (cur rem mod)
   (cond
     ((pairp cur)
      (let ((hd (car cur))
@@ -452,7 +452,7 @@
 ;; captured variables can be called, `(v0) (v1) ...` --, counts once per enclosing lambda: an upper bound on
 ;; the captured references). Worst-case compile time at the limits is
 ;; ~0.5 s (many distinct quoted symbols dominate). The loop returns t or the error text.
-(def xa-sbx-push-kids (x d ld inq wlim n syms stk)
+(def- xa-sbx-push-kids (x d ld inq wlim n syms stk)
   (if (pairp x)
     (if (>= n wlim)
       "wide"
@@ -462,29 +462,29 @@
     (list stk n syms)))
 
 ;; Check whether a list form's head is a symbol matching `nm` for sandbox source shape/cost guards.
-(def xa-sbx-head-is (form nm)
+(def- xa-sbx-head-is (form nm)
   (if (pairp form)
     (let ((hd (car form)))
       (if (symbolp hd) (equal (str hd) nm) nil))
     nil))
 
 ;; Check whether a form is an n-ary `+`, `-`, or `*` expression subject to the quadratic argument budget.
-(def xa-sbx-arith-head-p (form)
+(def- xa-sbx-arith-head-p (form)
   (cond
     ((xa-sbx-head-is form "+") t)
     ((xa-sbx-head-is form "-") t)
     (t (xa-sbx-head-is form "*"))))
 
 ;; Return the canonical error message for sandbox sources exceeding nesting depth or list-element size limits.
-(def xa-sbx-msg-shape ()
+(def- xa-sbx-msg-shape ()
   "Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)")
 
 ;; Return the canonical error message for sandbox sources exceeding arithmetic, lambda-depth, or capture-budget limits.
-(def xa-sbx-msg-cost ()
+(def- xa-sbx-msg-cost ()
   "Sandbox source too expensive to compile (n-ary + - * argument budget, lambda nesting > 24 or lambda capture budget exceeded)")
 
 ;; Update total element count, quadratic arithmetic weight, and lambda-capture budget after expanding one list node.
-(def xa-sbx-step (r form ld tot wtot lw maxd)
+(def- xa-sbx-step (r form ld tot wtot lw maxd)
   (let ((tot2 (+ tot (nth 1 r))))
     (if (> tot2 10000)
       (xa-sbx-msg-shape)
@@ -497,7 +497,7 @@
           (t (xa-sbx-depth-loop (car r) maxd tot2 w2 lw2)))))))
 
 ;; Iterative worklist checker enforcing nesting depth, list width, total size, lambda depth, and compile-cost budgets on sandbox input.
-(def xa-sbx-depth-loop (stk maxd tot wtot lw)
+(def- xa-sbx-depth-loop (stk maxd tot wtot lw)
   (if (null stk)
     t
     (let* ((top (car stk))
@@ -1414,7 +1414,7 @@
 
 ;; Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 ;; `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-(def xa-fev-apply-bi (hn0 args fuel mem)
+(def- xa-fev-apply-bi (hn0 args fuel mem)
   (let ((hn (if (and (fx> (len hn0) 7) (string-eq-at hn0 0 "__xa_b_")) (sub hn0 7 (len hn0)) hn0))
         (n (xa-fev-plen-lim args 0 fuel)))
     (if (fx< n 0)
@@ -1900,7 +1900,7 @@
       (xa-air-opt-loop-siv-fcks (cdr fcks) (car r) (cdr r)))))
 
 ;; Collect all unique secondary IVs referenced in `cks` and `fcks`.
-(def xa-air-opt-loop-siv-collect (cks fcks)
+(def- xa-air-opt-loop-siv-collect (cks fcks)
   (let ((r (xa-air-opt-loop-siv-cks cks (map) nil))) (xa-air-opt-loop-siv-fcks fcks (car r) (cdr r))))
 
 ;; Collect all overflow-slow block ids of secondary IVs referenced in `cks` and `fcks`.
@@ -1913,7 +1913,7 @@
     (let ((rs (nth 6 (car sivs)))) (xa-air-opt-loop-siv-srs-loop (cdr sivs) (if (null rs) acc (append rs acc))))))
 
 ;; Emit overflow-checked endpoint `[ylo, yhi, ulo, uhi]` for each secondary IV in `sivs` given exact `tm1 = T - 1`.
-(def xa-air-opt-loop-siv-build (sivs lp dk tm1 st fx sm)
+(def- xa-air-opt-loop-siv-build (sivs lp dk tm1 st fx sm)
   (if (null sivs)
     (cons sm st)
     (let* ((sv (car sivs)) (pn (nth 1 sv)) (j (nth 3 sv)) (pval (nth 4 sv)) (dj (nth 5 sv)) (rs (nth 6 sv))
@@ -2554,7 +2554,7 @@
         (t nil)))))
 
 ;; True when `l.storex` index `iop` with scale `sc` (0..8) is statically proven in `[0, 2^59-1]` (non-negative and non-wrapping).
-(def xa-air-opt-l-lut-nonneg-idx-p (iop (sc i64) fx av-m) -> bool
+(def- xa-air-opt-l-lut-nonneg-idx-p (iop (sc i64) fx av-m) -> bool
   (if (fx= sc 0)
     t
     (let ((lim 576460752303423487)

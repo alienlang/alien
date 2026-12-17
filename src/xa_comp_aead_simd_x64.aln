@@ -419,7 +419,7 @@
 ;; AVX2 leaf, 449..511 bytes or any open above 448 bytes (.Lcc_mb): the keystream batch (blocks 1..8 at
 ;; [rsp + 384..895]) stitched with the GPR block 0, whose key is taken before the keystream store overwrites
 ;; [rsp + 384], then the AAD and the payload (.Lcc_tgo).
-(def- xa-simd-cc8-mid (acc)
+(def xa-simd-cc8-mid (acc)
   (let* ((a0 (xa-asm (xa-simd-g1-init (xa-aead-cc8-ld (xa-asm acc (label ".Lcc_mb"))) 912 384) (label ".Lcc_mb_r")))
          (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 384)) (reverse (xa-aead-cc8-dround nil nil nil))))
          (a2 (xa-simd-g1-fin (xa-asm (xa-simd-gm a1 '(131) 5 4 432 '(1)) (jcc "ne" ".Lcc_mb_r")) 912 384)))
@@ -546,7 +546,7 @@
 ;; hashes the input ciphertext (.Lcc_vp, then .Lcc_hrest) and, after its tag verified (.Lcc_dec), XORs the first 512
 ;; bytes (or a whole input below 512 bytes) with that kept keystream and the rest with batches from counter 9. Returns
 ;; 1 through .Lcc_exit.
-(def- xa-simd-cc8-dec (acc)
+(def xa-simd-cc8-dec (acc)
   (let* ((a0 (xa-asm (xa-simd-cc8-vpoly (xa-asm acc (label ".Lcc_tgo") (mov-rm 0 4 912) (mov-rm 0 0 64) (test-rr 0 0)
                                          (jcc "ne" ".Lcc_vp") (jmp ".Lcc_txor")))
                (label ".Lcc_dec")))
@@ -561,7 +561,7 @@
 ;; AVX2 leaf, seal of in_len >= 512 (an open goes to .Lcc_mb): batch 0 (8 blocks) stitched 1:1 with the GPR block-0
 ;; double rounds, XOR and advance, then the Poly1305 key from [rsp + 384], the AAD (rsi/rdi saved at [rsp + 384/392]),
 ;; and the hashing batch loop.
-(def- xa-simd-cc8-vg (acc)
+(def xa-simd-cc8-vg (acc)
   (let* ((a0 (xa-asm (xa-simd-g1-init (xa-aead-cc8-ld (xa-aead-cc8-io (xa-asm acc (label ".Lcc_vg") (mov-rm 0 7 64)
                (test-rr 0 0) (jcc "ne" ".Lcc_mb")))) 912 384) (label ".Lcc_vg_r")))
          (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 384)) (reverse (xa-aead-cc8-dround nil nil nil))))
@@ -974,7 +974,7 @@
 
 ;; Entry label `p`: XOR the [rsp + rem] remaining bytes at [rsi] with the keystream at [rsp + ks] into [rdi], 8 then 1
 ;; bytes at a time, then fall through to label `done` (clobbers rax, rdx, r9, r10; in == out safe).
-(def- xa-simd-ks-tail (acc p rem ks done)
+(def xa-simd-ks-tail (acc p rem ks done)
   (let ((a0 (xa-asm (xa-simd-ldq (xa-asm acc (label p)) 0 4 rem) (mov-rr 9 4) (add-ri 9 ks)
               (label (cat p "8")) (cmp-ri 0 8) (jcc "b" (cat p "1")) (mov-rm 10 6 0))))
     (xa-asm (xa-simd-xorq-m a0 10 9 0) (mov-mr 7 0 10) (add-ri 6 8) (add-ri 7 8) (add-ri 9 8) (sub-ri 0 8)
@@ -1990,7 +1990,7 @@
     (if init l1 (xa-aead-vpor l1 a1 a1 tmp))))
 
 ;; Unroll a `2*n`-entry two-slot scan (`n=4` for 8 entries, `n=8` for 16 entries) with even/odd accumulators, then store.
-(def- xa-ecc-lkp-c2e (acc j n)
+(def xa-ecc-lkp-c2e (acc j n)
   (if (= j n)
     (xa-aead-yst (xa-aead-yst (xa-aead-vpor (xa-aead-vpor acc 0 0 10) 1 1 11) 7 0 0) 7 32 1)
     (let ((a0 (if (= j 0) acc (xa-aead-vx (xa-aead-vx acc 1 1 1 8 254 8 6 -1) 1 1 1 9 254 9 6 -1))))

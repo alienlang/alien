@@ -79,50 +79,14 @@
 ;; Emit `rt_r4_deinterleave_hw(x0=dst, x1=dstr, x2=src, x3=ch, x4=cnt16, x5=mode) -> x0=0`.
 ;; Native ARMv8 NEON `ld2`/`ld3`/`ld4` 16 pixels/iter.
 (def- xa-r4a-deinterleave-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (cons '(add-r 6 0 1)) (cons '(add-r 7 6 1)) (cons '(add-r 8 7 1))
-      (cons '(cmp-i 3 2)) (cons '(bcond "eq" ".Lr4d_2"))
-      (cons '(cmp-i 3 3)) (cons '(bcond "eq" ".Lr4d_3"))
-      (cons '(lbl ".Lr4d_4"))
-      (cons (xa-r4a-r2 1289682944 0 2))
-      (cons (xa-r4a-r2 1015088128 0 0)) (cons (xa-r4a-r2 1015088128 1 6))
-      (cons (xa-r4a-r2 1015088128 2 7)) (cons (xa-r4a-r2 1015088128 3 8))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4d_4")) (cons '(b ".Lr4d_ok"))
-      (cons '(lbl ".Lr4d_2"))
-      (cons (xa-r4a-r2 1289715712 0 2))
-      (cons (xa-r4a-r2 1015088128 0 0)) (cons (xa-r4a-r2 1015088128 1 6))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4d_2")) (cons '(b ".Lr4d_ok"))
-      (cons '(lbl ".Lr4d_3"))
-      (cons (xa-r4a-r2 1289699328 0 2))
-      (cons (xa-r4a-r2 1015088128 0 0)) (cons (xa-r4a-r2 1015088128 1 6))
-      (cons (xa-r4a-r2 1015088128 2 7))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4d_3"))
-      (cons '(lbl ".Lr4d_ok")) (cons '(movz 0 0 0)) (cons '(str-x 31 28 224)) (cons '(ret)))))
+  (cons (list 'lbl lbl)
+    (xa-std-parse-lisp "(add-r 6 0 1) (add-r 7 6 1) (add-r 8 7 1) (cmp-i 3 2) (bcond \"eq\" \".Lr4d_2\") (cmp-i 3 3) (bcond \"eq\" \".Lr4d_3\") (lbl \".Lr4d_4\") (raw-u32 1289683008) (raw-u32 1015088128) (raw-u32 1015088321) (raw-u32 1015088354) (raw-u32 1015088387) (sub-i 4 4 16) (cbnz 4 \".Lr4d_4\") (b \".Lr4d_ok\") (lbl \".Lr4d_2\") (raw-u32 1289715776) (raw-u32 1015088128) (raw-u32 1015088321) (sub-i 4 4 16) (cbnz 4 \".Lr4d_2\") (b \".Lr4d_ok\") (lbl \".Lr4d_3\") (raw-u32 1289699392) (raw-u32 1015088128) (raw-u32 1015088321) (raw-u32 1015088354) (sub-i 4 4 16) (cbnz 4 \".Lr4d_3\") (lbl \".Lr4d_ok\") (movz 0 0 0) (str-x 31 28 224) (ret)")))
 
 ;; Emit `rt_r4_interleave_hw(x0=dst, x1=src, x2=sstr, x3=ch, x4=cnt16, x5=mode) -> x0=0`.
 ;; Native ARMv8 NEON `st2`/`st3`/`st4` 16 pixels/iter.
 (def- xa-r4a-interleave-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (cons '(add-r 6 1 2)) (cons '(add-r 7 6 2)) (cons '(add-r 8 7 2))
-      (cons '(cmp-i 3 2)) (cons '(bcond "eq" ".Lr4i_2"))
-      (cons '(cmp-i 3 3)) (cons '(bcond "eq" ".Lr4i_3"))
-      (cons '(lbl ".Lr4i_4"))
-      (cons (xa-r4a-r2 1019282432 0 1)) (cons (xa-r4a-r2 1019282432 1 6))
-      (cons (xa-r4a-r2 1019282432 2 7)) (cons (xa-r4a-r2 1019282432 3 8))
-      (cons (xa-r4a-r2 1285488640 0 0))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4i_4")) (cons '(b ".Lr4i_ok"))
-      (cons '(lbl ".Lr4i_2"))
-      (cons (xa-r4a-r2 1019282432 0 1)) (cons (xa-r4a-r2 1019282432 1 6))
-      (cons (xa-r4a-r2 1285521408 0 0))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4i_2")) (cons '(b ".Lr4i_ok"))
-      (cons '(lbl ".Lr4i_3"))
-      (cons (xa-r4a-r2 1019282432 0 1)) (cons (xa-r4a-r2 1019282432 1 6))
-      (cons (xa-r4a-r2 1019282432 2 7))
-      (cons (xa-r4a-r2 1285505024 0 0))
-      (cons '(sub-i 4 4 16)) (cons '(cbnz 4 ".Lr4i_3"))
-      (cons '(lbl ".Lr4i_ok")) (cons '(movz 0 0 0)) (cons '(str-x 31 28 224)) (cons '(ret)))))
+  (cons (list 'lbl lbl)
+    (xa-std-parse-lisp "(add-r 6 1 2) (add-r 7 6 2) (add-r 8 7 2) (cmp-i 3 2) (bcond \"eq\" \".Lr4i_2\") (cmp-i 3 3) (bcond \"eq\" \".Lr4i_3\") (lbl \".Lr4i_4\") (raw-u32 1019282464) (raw-u32 1019282625) (raw-u32 1019282658) (raw-u32 1019282691) (raw-u32 1285488640) (sub-i 4 4 16) (cbnz 4 \".Lr4i_4\") (b \".Lr4i_ok\") (lbl \".Lr4i_2\") (raw-u32 1019282464) (raw-u32 1019282625) (raw-u32 1285521408) (sub-i 4 4 16) (cbnz 4 \".Lr4i_2\") (b \".Lr4i_ok\") (lbl \".Lr4i_3\") (raw-u32 1019282464) (raw-u32 1019282625) (raw-u32 1019282658) (raw-u32 1285505024) (sub-i 4 4 16) (cbnz 4 \".Lr4i_3\") (lbl \".Lr4i_ok\") (movz 0 0 0) (str-x 31 28 224) (ret)")))
 
 ;; Emit NEON lane-loader for `rt_r4_macc_u8_hw`: loads 16 u8s from `[x9]` with stride `x10` into `v16`.
 (def- xa-r4a-macc-load (acc)
@@ -346,7 +310,7 @@
 ;;; ============================================================================
 
 ;; Swap an ARMv8 relational condition code for operand-reversed `cmp b, a` (`nil` for non-relational `mi`/`pl`/`vs`/`vc`).
-(def xa-be-a64-swap-rel-cc (cc)
+(def- xa-be-a64-swap-rel-cc (cc)
   (cond
     ((or (equal cc "eq") (equal cc "e")) "eq")
     ((equal cc "ne") "ne")
@@ -361,7 +325,7 @@
     (t nil)))
 
 ;; Fold `(ubfm/sbfm d rn ...) + (cmp-r d other) + <single rel-CC consumer>` -> `(cmp-r-{lsl|lsr|asr} other rn k) + <swapped consumer>`.
-(def xa-be-a64-pp-fold-shift-cmp-l (ins i1 tail lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)
+(def- xa-be-a64-pp-fold-shift-cmp-l (ins i1 tail lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)
   (if (or (null tail) (null flag-m) (not (eq (car i1) 'cmp-r)))
     nil
     (let* ((d (nth 1 ins)) (rn (nth 2 ins)) (sk (xa-be-a64-peep-shift-kind ins)))
@@ -422,7 +386,7 @@
                     (or (fx< r2 0) (fx= (fxand df (fxshl 1 r2)) 0)))))))))
 
 ;; Fold `(mul d ma mb)` + `(add-r/sub-r ...)` into 1-insn `(madd/msub ...)` when `d` is overwritten or dead.
-(def xa-be-a64-pp-fold-mul-one (ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
+(def- xa-be-a64-pp-fold-mul-one (ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
   (if (not (and (eq (car ins) 'mul) (or (eq (car i1) 'add-r) (eq (car i1) 'sub-r))
                 (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31)
                 (fx< (nth 1 i1) 31) (fx< (nth 2 i1) 31) (fx< (nth 3 i1) 31)
@@ -698,7 +662,7 @@
 
 ;; Verify external jump `j` targeting `ret-pos` in `[in-s..in-e]` is a single-entry pure cold diamond entered strictly
 ;; from `[in-s..src-hi]`. Returns `(list use-m def-m ft-tgt)` or nil.
-(def xa-be-a64-cold-diam-info (v j n in-s src-hi jcnt jsrc)
+(def- xa-be-a64-cold-diam-info (v j n in-s src-hi jcnt jsrc)
   (let* ((jins (vec-ref v j))
          (jud (xa-be-a64-peep-live-ud jins 0 0 nil))
          (sb (if (fx= jud 536870911) nil
@@ -723,7 +687,7 @@
 
 ;; Verify every jump in `js` targeting a label inside `[in-s..in-e]` is either internal or a valid pure cold diamond.
 ;; Returns `(list extra-use extra-def extra-ex-m)` or nil.
-(def xa-be-a64-cd-check-jumps (v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m eu ed ex)
+(def- xa-be-a64-cd-check-jumps (v js n in-s in-e src-hi jcnt jsrc lbl-m lin-m eu ed ex)
   (if (null js)
     (list eu ed ex)
     (let ((j (car js)))

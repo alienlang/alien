@@ -33,42 +33,18 @@
   (if (not (stringp nm))
     nil
     (let ((b (xa-acr-p-base-name nm)))
-      (cond
-        ((equal b "__acr_rt_link") (list "rt_acr_link" "actors" 1))
-        ((equal b "__acr_rt_unlink") (list "rt_acr_unlink" "actors" 1))
-        ((equal b "__acr_rt_pid_alive") (list "rt_acr_pid_alive" "actors" 1))
-        ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
-        ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
-        ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))
-        ((equal b "__acr_rt_make_ref") (list "rt_acr_make_ref" "actors" 0))
-        ((equal b "__acr_rt_monotonic_ns") (list "rt_acr_monotonic_ns" "io" 1))
-        ((equal b "__acr_rt_tcp_listen") (list "rt_acr_tcp_listen" "io" 1))
-        ((equal b "__acr_rt_tcp_listen_reuseport") (list "rt_acr_tcp_listen_reuseport" "io" 1))
-        ((equal b "__acr_rt_tcp_accept") (list "rt_acr_tcp_accept" "io" 2))
-        ((equal b "__acr_rt_tcp_connect") (list "rt_acr_tcp_connect" "io" 3))
-        ((equal b "__acr_rt_tcp_read") (list "rt_acr_tcp_read" "io" 3))
-        ((equal b "__acr_rt_tcp_write") (list "rt_acr_tcp_write" "io" 3))
-        ((equal b "__acr_rt_tcp_sendfile") (list "rt_acr_tcp_sendfile" (list "io" "fs-ro") 3))
-        ((equal b "__acr_rt_tcp_close") (list "rt_acr_tcp_close" "io" 1))
-        ((equal b "__acr_rt_tcp_peer_addr") (list "rt_acr_tcp_peer_addr" "io" 1))
-        ((equal b "__acr_rt_signal_arm") (list "rt_acr_signal_arm" "io" 0))
-        ((equal b "__acr_rt_signal_wait") (list "rt_acr_signal_wait" "io" 1))
-        ((equal b "__acr_rt_tcp_owner_cas") (list "rt_acr_tcp_owner_cas" "io" 4))
-        ((equal b "__acr_rt_tcp6_listen") (list "rt_acr_tcp6_listen" "io" 1))
-        ((equal b "__acr_rt_tcp6_listen_reuseport") (list "rt_acr_tcp6_listen_reuseport" "io" 1))
-        ((equal b "__acr_rt_tcp6_connect") (list "rt_acr_tcp6_connect" "io" 3))
-        ((equal b "__acr_rt_udp_bind") (list "rt_acr_udp_bind" "io" 2))
-        ((equal b "__acr_rt_udp_send_to") (list "rt_acr_udp_send_to" "io" 5))
-        ((equal b "__acr_rt_udp_recv_from") (list "rt_acr_udp_recv_from" "io" 3))
-        ((equal b "__acr_rt_udp_recv_batch") (list "rt_acr_udp_recv_batch" "io" 4))
-        ((equal b "__acr_rt_udp_send_batch") (list "rt_acr_udp_send_batch" "io" 5))
-        ((equal b "__acr_rt_udp_set_gro") (list "rt_acr_udp_set_gro" "io" 2))
-        ((equal b "__acr_rt_udp_send_gso") (list "rt_acr_udp_send_gso" "io" 6))
-        ((equal b "__acr_rt_udp_recv_gro") (list "rt_acr_udp_recv_gro" "io" 3))
-        ((equal b "__acr_rt_udp_close") (list "rt_acr_udp_close" "io" 1))
-        ((equal b "__acr_rt_recv_i64_vec") (list "rt_acr_recv_i64_vec" "actors" 1))
-        ((equal b "__acr_rt_recv_f64_vec") (list "rt_acr_recv_f64_vec" "actors" 1))
-        (t nil)))))
+      (if (not (and (fx> (len b) 9) (string-eq-at b 0 "__acr_rt_")))
+        nil
+        (let* ((suf (sub b 9 (len b)))
+               (tbl "|link:a1|unlink:a1|pid_alive:a1|trap_exit:a1|exit_signal:a2|demonitor:a1|make_ref:a0|monotonic_ns:i1|tcp_listen:i1|tcp_listen_reuseport:i1|tcp_accept:i2|tcp_connect:i3|tcp_read:i3|tcp_write:i3|tcp_sendfile:s3|tcp_close:i1|tcp_peer_addr:i1|signal_arm:i0|signal_wait:i1|tcp_owner_cas:i4|tcp6_listen:i1|tcp6_listen_reuseport:i1|tcp6_connect:i3|udp_bind:i2|udp_send_to:i5|udp_recv_from:i3|udp_recv_batch:i4|udp_send_batch:i5|udp_set_gro:i2|udp_send_gso:i6|udp_recv_gro:i3|udp_close:i1|recv_i64_vec:a1|recv_f64_vec:a1|")
+               (key (cat "|" (cat suf ":")))
+               (p (if (or (fx>= (string-find suf "|" 0) 0) (fx>= (string-find suf ":" 0) 0)) -1 (string-find tbl key 0))))
+          (if (fx< p 0)
+            nil
+            (let* ((ci (fx+ p (len key)))
+                   (ck (at tbl ci))
+                   (cap (cond ((fx= ck 97) "actors") ((fx= ck 105) "io") (t (list "io" "fs-ro")))))
+              (list (cat "rt_acr_" suf) cap (fx- (at tbl (fx+ ci 1)) 48)))))))))
 
 ;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
 ;; for an ordinary function (user-fns maps ordinary functions to t and approved stubs to their triple).
@@ -780,10 +756,10 @@
 
 ;; Target number of weight-balanced groups per phase: enough to balance the 8 pool threads while staying
 ;; below pmap-vec's 126-task direct dispatch limit (a group-split pass yields at most 2x + 1 groups).
-(def xa-acr-pg-ntasks () 48)
+(def- xa-acr-pg-ntasks () 48)
 
 ;; Pair every AIR function with its size weight (2 + instruction count per block) in order: (witems . total).
-(def xa-acr-pg-weigh-fns (fns acc tot)
+(def- xa-acr-pg-weigh-fns (fns acc tot)
   (if (null fns)
     (cons (reverse acc) tot)
     (let ((w (xa-air-hfn-weight (car fns))))
@@ -791,7 +767,7 @@
 
 ;; Split weighted items into contiguous groups in order: a group closes once it reaches cap, and an item that would
 ;; push a non-empty group past cap opens a new group, so heavy items run alone. Returns the groups in order.
-(def xa-acr-pg-group-loop (witems cap cur cur-w acc)
+(def- xa-acr-pg-group-loop (witems cap cur cur-w acc)
   (if (null witems)
     (reverse (if (null cur) acc (cons (reverse cur) acc)))
     (let* ((w (car (car witems)))
@@ -807,12 +783,12 @@
         (t (xa-acr-pg-group-loop (cdr witems) cap (cons it cur) nw acc))))))
 
 ;; Group cap for a total weight: total / ntasks, at least 1.
-(def xa-acr-pg-cap (tot ntasks)
+(def- xa-acr-pg-cap (tot ntasks)
   (let ((c (fx/ tot ntasks)))
     (if (fx< c 1) 1 c)))
 
 ;; Partition AIR functions into contiguous weight-balanced groups for ordered pmap-vec dispatch.
-(def xa-acr-pg-fn-groups (fns ntasks)
+(def- xa-acr-pg-fn-groups (fns ntasks)
   (let ((wr (xa-acr-pg-weigh-fns fns nil 0)))
     (xa-acr-pg-group-loop (car wr) (xa-acr-pg-cap (cdr wr) ntasks) nil 0 nil)))
 
