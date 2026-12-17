@@ -33,7 +33,7 @@
           join-array-p array-search-p array-concat-p
           PrimRes PText PBool PNum PTexts PThrow PFatal
           prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop
-          arr-to-num-p dom-parent-map)
+          arr-to-num-p dom-parent-map str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -956,4 +956,136 @@
   (def dom-parent-map ((dom (map str JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
     (if (null ks) acc
       (let* ((k (car ks)) (nd (get dom k)) (acc1 (dom-parent-kids k (jsdomnode-children nd) acc)))
-        (dom-parent-map dom (cdr ks) acc1)))))
+        (dom-parent-map dom (cdr ks) acc1))))
+
+  ;; Concatenate receiver s with all arguments in xs via to-s in O(total bytes), enforcing cap; nil on cap exceeded.
+  (def- (str-concat-go Elem) ((xs (vec Elem)) (i i64) (n i64) (cap i64) (to-s (fn (Elem) str)) (sb !strbuf)) -> (? str)
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((p (funcall to-s (at xs i))))
+        (cond
+          ((fx= (len p) 0) (str-concat-go xs (fx+ i 1) n cap to-s sb))
+          ((fx> (fx+ (strbuf-len sb) (len p)) cap) nil)
+          (t (str-concat-go xs (fx+ i 1) n cap to-s (strbuf-push-str! sb p)))))))
+
+  (def (str-concat-args Elem) ((s str) (xs (vec Elem)) (cap i64) (to-s (fn (Elem) str))) -> (? str)
+    (if (fx= (len xs) 0)
+      s
+      (str-concat-go xs 0 (len xs) cap to-s (strbuf-push-str! (strbuf-new (fx+ (len s) 16)) s))))
+
+  ;; Project RegExp capture group bounds into a vector of host string / missing values.
+  (def (rx-groups-vec Elem) ((s str) (gs (vec (pair i64 i64))) (i i64) (gn i64)
+                             (mk-str (fn (str) Elem)) (missing Elem) (out (vec Elem))) -> (vec Elem)
+    (if (fx>= i gn) out
+      (let ((gp (at gs i)))
+        (rx-groups-vec s gs (fx+ i 1) gn mk-str missing
+          (vec-set out i (if (and (fx>= (car gp) 0) (fx>= (cdr gp) (car gp)) (fx<= (cdr gp) (len s)))
+                           (funcall mk-str (sub s (car gp) (cdr gp))) missing))))))
+
+  ;; Exact base^k as arbitrary-precision int via binary exponentiation.
+  (def- int-pow ((base int) (k i64) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= (fxand k 1) 1) (int-pow (* base base) (fxshr k 1) (* acc base)))
+      (t (int-pow (* base base) (fxshr k 1) acc))))
+
+  ;; Narrow small arbitrary-precision int to fixnum i64.
+  (def- to-fx ((n int)) -> i64 (if (fixnump n) n 0))
+
+  ;; Format non-negative int n in radix r (2..36).
+  (def- int-radix-go ((n int) (r i64) (acc (list i64))) -> (list i64)
+    (if (= n 0) acc
+      (let ((d (to-fx (mod n r))))
+        (int-radix-go (/ n r) r (cons (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)) acc)))))
+
+  (def- bytes-to-str ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-to-str (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  (def- int-to-radix ((n int) (r i64)) -> str
+    (if (= n 0) "0" (bytes-to-str (int-radix-go n r nil) (strbuf-new 32))))
+
+  ;; Dragon4 shortest fractional digits in radix r (2..36) for exact IEEE-754 double remainder.
+  (def- frac-radix-go ((rem int) (den int) (mp int) (mm int) (r i64) (even? bool) (left i64) (sb !strbuf)) -> str
+    (if (or (= rem 0) (fx<= left 0))
+      (strbuf-to-str sb)
+      (let* ((r1 (* rem r)) (mp1 (* mp r)) (mm1 (* mm r))
+             (dig (to-fx (/ r1 den))) (rem1 (mod r1 den))
+             (lo (if even? (<= rem1 mm1) (< rem1 mm1)))
+             (hi (if even? (>= (+ rem1 mp1) den) (> (+ rem1 mp1) den)))
+             (ch (lambda ((d i64)) -> i64 (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
+        (cond
+          ((and (not lo) (not hi))
+           (frac-radix-go rem1 den mp1 mm1 r even? (fx- left 1) (strbuf-push-byte! sb (funcall ch dig))))
+          ((and lo (not hi)) (strbuf-to-str (strbuf-push-byte! sb (funcall ch dig))))
+          ((and hi (not lo)) (strbuf-to-str (strbuf-push-byte! sb (funcall ch (fx+ dig 1)))))
+          (t (let ((d2 (cond ((< (* rem1 2) den) dig) ((> (* rem1 2) den) (fx+ dig 1))
+                             ((fx= (fxand dig 1) 0) dig) (t (fx+ dig 1)))))
+               (strbuf-to-str (strbuf-push-byte! sb (funcall ch d2)))))))))
+
+  ;; Format finite non-zero x in radix r (2..36, r != 10).
+  (def- js-num-to-radix ((x f64) (r i64)) -> str
+    (let* ((neg? (f64< x 0.0)) (ax (if neg? (f64- 0.0 x) x))
+           (bits (f64->bits ax)) (exp (to-fx (/ bits 4503599627370496))) (mant (mod bits 4503599627370496))
+           (sig (if (fx= exp 0) mant (+ mant 4503599627370496)))
+           (e2 (if (fx= exp 0) -1074 (fx- exp 1075)))
+           (body (if (fx>= e2 0)
+                   (int-to-radix (* sig (int-pow 2 e2 1)) r)
+                   (let* ((den (int-pow 2 (fx- 0 e2) 1)) (ip (/ sig den)) (rem (mod sig den)))
+                     (if (= rem 0)
+                       (int-to-radix ip r)
+                       (cat (int-to-radix ip r) "."
+                            (frac-radix-go (* rem 4) (* den 4) 2 (if (and (fx> exp 1) (= mant 0)) 1 2)
+                                           r (= (mod sig 2) 0) 1100 (strbuf-new 64))))))))
+      (if neg? (cat "-" body) body)))
+
+  ;; Repeat "0" k times in O(k).
+  (def- zeros-go ((k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (zeros-go (fx- k 1) (strbuf-push-byte! sb 48))))
+
+  ;; Exact ECMA-262 Number.prototype.toFixed for finite |x| < 1e21 and d in 0..100.
+  (def- js-to-fixed-finite ((x f64) (d i64)) -> str
+    (let* ((neg? (f64< x 0.0)) (ax (if neg? (f64- 0.0 x) x))
+           (ds (if (f64= ax 0.0)
+                 "0"
+                 (let* ((bits (f64->bits ax)) (exp (to-fx (/ bits 4503599627370496))) (mant (mod bits 4503599627370496))
+                        (sig (if (fx= exp 0) mant (+ mant 4503599627370496)))
+                        (e2 (if (fx= exp 0) -1074 (fx- exp 1075))))
+                   (cond
+                     ((fx< e2 -390) "0")
+                     ((fx>= e2 0) (str (* sig (* (int-pow 10 d 1) (int-pow 2 e2 1)))))
+                     (t (let* ((den (int-pow 2 (fx- 0 e2) 1)) (num (* sig (int-pow 10 d 1))))
+                          (str (/ (+ (* num 2) den) (* den 2)))))))))
+           (ds2 (if (fx<= (len ds) d) (cat (zeros-go (fx- (fx+ d 1) (len ds)) (strbuf-new 16)) ds) ds))
+           (end (fx- (len ds2) d))
+           (body (if (fx= d 0) ds2 (cat (sub ds2 0 end) "." (sub ds2 end (len ds2))))))
+      (if neg? (cat "-" body) body)))
+
+  ;; Format a Number receiver (`toString(radix)` and `toFixed(digits)`), returning RangeError / TypeError on invalid calls.
+  (def number-method-ex ((x f64) (m str) (arg (? f64))) -> (res/Result str str)
+    (cond
+      ((equal m "toString")
+       (cond
+         ((null arg) (res/Ok (bi/js-num-to-str x)))
+         ((or (not (f64= arg arg)) (f64< arg 2.0) (not (f64< arg 37.0)))
+          (res/Err "RangeError: toString() radix argument must be between 2 and 36"))
+         (t (let ((r (f64->int (bi/nat-floor arg))))
+              (if (or (fx= r 10) (not (f64= x x)) (f64= x 0.0)
+                      (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308))
+                (res/Ok (bi/js-num-to-str x))
+                (res/Ok (js-num-to-radix x r)))))))
+      ((equal m "toFixed")
+       (cond
+         ((and (not (null arg)) (f64= arg arg) (or (not (f64> arg -1.0)) (not (f64< arg 101.0))))
+          (res/Err "RangeError: toFixed() digits argument must be between 0 and 100"))
+         (t (let ((d (if (or (null arg) (not (f64= arg arg))) 0 (f64->int arg))))
+              (if (or (not (f64= x x)) (not (and (f64< x 1.0e21) (f64> x -1.0e21))))
+                (res/Ok (bi/js-num-to-str x))
+                (res/Ok (js-to-fixed-finite x d)))))))
+      (t (res/Err (cat "TypeError: unsupported method " m)))))
+
+  ;; Full `(fuel . heap)` cost of a string primitive method including RegExp scan surcharge.
+  (def prim-str-cost-full ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (db i64)) -> (pair i64 i64)
+    (let ((base (prim-str-cost meth n ol same? scan-sc db)))
+      (if (or (equal meth "match") (equal meth "replace"))
+        (cons (fx+ (car base) (fx+ 1 (fx+ scan-sc (fx/ n 16)))) (fx+ (cdr base) db))
+        base))))
