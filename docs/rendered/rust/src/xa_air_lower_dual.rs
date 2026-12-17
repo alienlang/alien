@@ -596,7 +596,23 @@ fn xa_air_l_dual_cand_p(d: Val, locals: Val, exports: Val, fn_sigs: Val, cmod: V
                     if (!al_truthy(&(xa_air_l_cw_hook_name_p(nm)))) {
                         if al_truthy(&(al_or(
                                 xa_air_l_dual_f64_p(nth(6, d)),
-                                || ((nth(2, d) == 1) && (pairp(rg) && (tail(rg).is_none() && (head(rg) == "f64"))))
+                                || if ((nth(2, d) == 1) && pairp(rg) && tail(rg).is_none() && (head(rg) == "f64")) {
+                                    true
+                                } else {
+                                    if al_truthy(&(xa_cmod_o2_p(cmod))) {
+                                        if (!al_truthy(&(xa_cmod_opt_size_p(cmod)))) {
+                                            if al_truthy(&(xa_air_l_dual_tvec_p(nth(6, d), 0, None))) {
+                                                (!(al_truthy(&(xa_air_l_dual_self_rec_p(nm, vec![nth(4, d)])))))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
                             ))) {
                             if al_truthy(&(xa_air_l_dual_names_p(nth(9, d), xa_list_len(nth(1, d))))) {
                                 (
@@ -897,7 +913,7 @@ fn xa_air_w13b_mark_worker_sig(sig: Val, kind: Val) -> Val {
         nth(2, sig),
         nth(3, sig),
         nth(4, sig),
-        nth(5, sig),
+        xa_air_l_nth_or_nil(sig, 5),
         sym("w13b-worker"),
         kind
     ]
@@ -998,7 +1014,11 @@ pub fn xa_air_l_dual_finish(defs: Val, sqs: Val, sr: Val, dset: Val, fn_sigs: Va
         fn_sigs
     );
     let fs = xa_air_l_dual_demote_t2_tails(defs, fs0, xa_air_l_dual_t1_cap(cmod));
-    let duals = xa_air_l_dual_chosen(map_keys(live), fs, HashMap::new());
+    let duals = xa_air_l_dual_chosen(map_keys(live), fs, ctx, if (al_truthy(&(xa_cmod_o2_p(cmod))) && (!al_truthy(&(xa_cmod_opt_size_p(cmod))))) {
+        xa_air_l_dual_guards_map(defs, HashMap::new())
+    } else {
+        None
+    }, cmod, HashMap::new());
     let wctx = xa_air_l_dual_ctx(ctx, xa_air_l_dual_filter(map_keys(eu), duals, None, HashMap::new()), HashMap::new(), HashMap::new());
     let rdefs = xa_cwh_apply_defs(
         xa_air_l_cw_rewrite_defs(defs, wctx, tail(sr), cmod, tfn, None),
@@ -1053,13 +1073,22 @@ fn xa_air_l_dual_tail_reach(ks: Val, tm: Val, seen: Val) -> Val {
     }
 }
 
-/// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+/// The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
 // local
-fn xa_air_l_dual_chosen(ks: Val, fs: Val, acc: Val) -> Val {
+fn xa_air_l_dual_chosen(ks: Val, fs: Val, ctx: Val, gmap: Val, cmod: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
-        xa_air_l_dual_chosen(tail(ks), fs, (if (xa_air_l_rcc_of(head(ks), fs)).is_none() { acc } else { xa_sb_put(head(ks), true, acc) }))
+        let nm = head(ks);
+        xa_air_l_dual_chosen(tail(ks), fs, ctx, gmap, cmod, if ((!((xa_air_l_rcc_of(nm, fs)).is_none())) ||
+                (al_truthy(&(xa_cmod_o2_p(cmod))) &&
+                    (!al_truthy(&(xa_cmod_opt_size_p(cmod)))) &&
+                    (!gmap.is_none()) &&
+                    al_truthy(&(xa_air_l_dual_nproven_p(xa_sb_get_val(nm, gmap), xa_sb_get_val(nm, ctx[2]), 0))))) {
+            xa_sb_put(nm, true, acc)
+        } else {
+            acc
+        })
     }
 }
 

@@ -4667,9 +4667,11 @@ private func xaBeX64SwFtProPureP(_ xs: Any?) -> Any? {
     }
 }
 
-private func xaBeX64SwFtInstOkP(_ ins: Any?) -> Any? {
+private func xaBeX64SwFtInstOkP(_ ins: Any?, _ extP: Any?) -> Any? {
     let op = ins.0
-    if ((op == 3 || op == 136) && xaListLen(ins) == 4) {
+    if (extP != nil && ins == [9, "rt_x64_wr_slow"]) {
+        return true
+    } else if ((op == 3 || op == 136) && xaListLen(ins) == 4) {
         let b = nth(1, ins)
         let d = nth(2, ins)
         let src = nth(3, ins)
@@ -4684,7 +4686,7 @@ private func xaBeX64SwFtInstOkP(_ ins: Any?) -> Any? {
             !(xaBeX64SwCsRegP(src) != nil))
     } else {
         let pi = xaBeX64SwPureInfo(ins, nil)
-        return (pi != nil && (pi.0 & 61496) == 0 && (pi.1 & 61496) == 0)
+        return (pi != nil && (pi.0 & ((extP != nil ? 49208 : 61496))) == 0 && (pi.1 & 61496) == 0)
     }
 }
 
@@ -4752,110 +4754,159 @@ private func xaBeX64SwFtSkipEpi(_ xs: Any?, _ nrest: Any?) -> Any? {
     }
 }
 
-/// True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
-private func xaBeX64SwFtBrsOutsideP(_ xs: Any?, _ lslow: Any?, _ pfxLbls: Any?) -> Any? {
-    if (pfxLbls.index(forKey: lslow) != nil) {
-        return nil
-    } else if xs == nil {
+/// True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
+private func xaBeX64SwFtExtOkP(_ xs: Any?, _ pfxLbls: Any?, _ tails: Any?) -> Any? {
+    if xs == nil {
         return true
-    } else if (xs.0.0 == "ft-br" && (pfxLbls.index(forKey: nth(2, xs.0)) != nil)) {
-        return nil
+    } else if xs.0.0 == "ft-br" {
+        let tgt = nth(2, xs.0)
+        if (pfxLbls.index(forKey: tgt) != nil) {
+            return xaBeX64SwFtExtOkP(xs.1, pfxLbls, tails)
+        } else {
+            let tt = tails[tgt]
+            return (tt != nil &&
+                (xaBeX64SwFtFlagsDeadP(tt, tails, 4)) != nil &&
+                (xaBeX64SwFtExtOkP(xs.1, pfxLbls, tails)) != nil)
+        }
     } else {
-        return xaBeX64SwFtBrsOutsideP(xs.1, lslow, pfxLbls)
+        return xaBeX64SwFtExtOkP(xs.1, pfxLbls, tails)
     }
 }
 
-private func xaBeX64SwFtScan(_ xs: Any?, _ k: Any?, _ tails: Any?, _ pfxAcc: Any?, _ pfxLbls: Any?) -> Any? {
-    if (xs == nil || k >= 32) {
+private func xaBeX64SwFtScan(_ xs: Any?, _ k: Any?, _ tails: Any?, _ pfxAcc: Any?, _ pfxLbls: Any?, _ extP: Any?) -> Any? {
+    if (xs == nil || k >= ((extP != nil ? 96 : 32))) {
         return nil
     } else {
         let ins = xs.0
         let r1 = xs.1
         let op = ins.0
-        if (op == 0 && (xaBeX64PeepLocalLblP(nth(1, ins))) != nil) {
+        let hasMv0 = (extP != nil && k > 0 && ins == [150, 224, 0])
+        let epi0 = ((extP != nil && k > 0) ? xaBeX64SwFtSkipEpi((hasMv0 != nil ? r1 : xs), 0) : nil)
+        if (epi0 != nil &&
+            (xaBeX64SwFtNoRefP(epi0, pfxLbls)) != nil &&
+            (xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)) != nil) {
+            return [reverse(pfxAcc), nil, nil, epi0, hasMv0, pfxLbls]
+        } else if (op == 0 && (xaBeX64PeepLocalLblP(nth(1, ins))) != nil) {
             return xaBeX64SwFtScan(
                 r1,
                 k,
                 tails,
                 (ins, pfxAcc),
-                pfxLbls.merging([nth(1, ins): true]) { _, new in new }
+                pfxLbls.merging([nth(1, ins): true]) { _, new in new },
+                extP
             )
         } else if (op == 5 && (xaBeX64PeepLocalLblP(nth(2, ins))) != nil) {
             let tgt = nth(2, ins)
             let hasLbl = (pairp(r1) && r1.0.0 == 0)
             let e0 = (hasLbl != nil ? r1.1 : r1)
             let hasMv = (pairp(e0) && e0.0 == [150, 224, 0])
-            let epiIn = (hasMv != nil ? e0.1 : e0)
-            let remAfterEpi = xaBeX64SwFtSkipEpi(epiIn, 0)
+            let remAfterEpi = xaBeX64SwFtSkipEpi((hasMv != nil ? e0.1 : e0), 0)
             let ttail = tails[tgt]
-            if (remAfterEpi != nil &&
+            if (pfxLbls.index(forKey: tgt) != nil) {
+                return nil
+            } else if (remAfterEpi != nil &&
                 ttail != nil &&
                 (xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) != nil &&
                 (xaBeX64SwFtNoRefP((hasLbl != nil ? r1 : remAfterEpi), pfxLbls)) != nil &&
-                (xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls)) != nil) {
-                return [reverse(pfxAcc), nth(1, ins), tgt, (hasLbl != nil ? r1 : remAfterEpi), hasMv]
-            } else if (ttail != nil && (xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) != nil) {
-                return xaBeX64SwFtScan(r1, k + 1, tails, (["ft-br", nth(1, ins), tgt], pfxAcc), pfxLbls)
+                (xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)) != nil) {
+                return [reverse(pfxAcc), nth(1, ins), tgt, (hasLbl != nil ? r1 : remAfterEpi), hasMv, pfxLbls]
+            } else if (ttail != nil && (extP != nil || (xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) != nil)) {
+                return xaBeX64SwFtScan(r1, k + 1, tails, (["ft-br", nth(1, ins), tgt], pfxAcc), pfxLbls, extP)
             } else {
                 return nil
             }
-        } else if xaBeX64SwFtInstOkP(ins) != nil {
-            return xaBeX64SwFtScan(r1, k + 1, tails, (ins, pfxAcc), pfxLbls)
+        } else if (xaBeX64SwFtInstOkP(ins, extP)) != nil {
+            return xaBeX64SwFtScan(r1, k + 1, tails, (ins, pfxAcc), pfxLbls, extP)
         } else {
             return nil
         }
     }
 }
 
-private func xaBeX64SwFtEmit(_ xs: Any?, _ pro: Any?, _ cmod: Any?, _ pfxAcc: Any?, _ stubsAcc: Any?) -> Any? {
+private func xaBeX64SwFtEmit(_ xs: Any?, _ pro: Any?, _ pfxLbls: Any?, _ cmod: Any?, _ pfxAcc: Any?, _ stubsAcc: Any?, _ seenM: Any?) -> Any? {
     if xs == nil {
         return [reverse(pfxAcc), stubsAcc, cmod]
     } else {
         let ins = xs.0
         if ins.0 == "ft-br" {
-            let lp = xaCmodLabel(".Lswf_", cmod)
-            let slbl = lp.0
-            let st1 = ([7, nth(2, ins)], xaRevPrepend(pro, ([0, slbl], stubsAcc)))
-            return xaBeX64SwFtEmit(xs.1, pro, lp.1, ([5, nth(1, ins), slbl], pfxAcc), st1)
+            let tgt = nth(2, ins)
+            if (pfxLbls.index(forKey: tgt) != nil) {
+                return xaBeX64SwFtEmit(xs.1, pro, pfxLbls, cmod, ([5, nth(1, ins), tgt], pfxAcc), stubsAcc, seenM)
+            } else if stringp(seenM[tgt]) {
+                return xaBeX64SwFtEmit(
+                    xs.1,
+                    pro,
+                    pfxLbls,
+                    cmod,
+                    ([5, nth(1, ins), seenM[tgt]], pfxAcc),
+                    stubsAcc,
+                    seenM
+                )
+            } else {
+                let lp = xaCmodLabel(".Lswf_", cmod)
+                let slbl = lp.0
+                let st1 = ([7, tgt], xaRevPrepend(pro, ([0, slbl], stubsAcc)))
+                return xaBeX64SwFtEmit(
+                    xs.1,
+                    pro,
+                    pfxLbls,
+                    lp.1,
+                    ([5, nth(1, ins), slbl], pfxAcc),
+                    st1,
+                    seenM.merging([tgt: slbl]) { _, new in new }
+                )
+            }
         } else {
-            return xaBeX64SwFtEmit(xs.1, pro, cmod, (ins, pfxAcc), stubsAcc)
+            return xaBeX64SwFtEmit(xs.1, pro, pfxLbls, cmod, (ins, pfxAcc), stubsAcc, seenM)
         }
     }
 }
 
 func xaBeX64SwFallthroughRet(_ ir: Any?, _ prePro: Any?, _ pro: Any?, _ rest: Any?, _ fr: Any?, _ spillM: Any?, _ cmod: Any?) -> Any? {
-    if (xaBeX64FrCountedP(fr) != nil ||
+    let win64P = (cmod != nil && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != nil)
+    let rtP = (pairp(prePro) &&
+        pairp(prePro.0) &&
+        prePro.0.0 == 0 &&
+        stringp(nth(1, prePro.0)) &&
+        (stringEqAt(nth(1, prePro.0), 0, "rt_")) != nil)
+    let extP = (cmod != nil &&
+        xaCmodO2P(cmod) != nil &&
+        !(xaCmodOptSizeP(cmod) != nil) &&
+        !(win64P != nil) &&
+        !(rtP != nil))
+    if ((!(extP != nil) && xaBeX64FrCountedP(fr) != nil) ||
         !(spillM == 0) ||
         xaListLen(pro) > 16 ||
         !(xaBeX64SwFtProPureP(pro) != nil)) {
         return (ir, cmod)
     } else {
         let tails = xaBeX64SwLocalTails(rest, [:])
-        let sc = xaBeX64SwFtScan(rest, 0, tails, nil, [:])
+        let sc = xaBeX64SwFtScan(rest, 0, tails, nil, [:], extP)
         if sc == nil {
             return (ir, cmod)
         } else {
-            let em = xaBeX64SwFtEmit(nth(0, sc), pro, cmod, nil, nil)
+            let em = xaBeX64SwFtEmit(nth(0, sc), pro, nth(5, sc), cmod, nil, nil, [:])
             let pfx = nth(0, em)
             let stubs = reverse(nth(1, em))
             let cmod1 = nth(2, em)
-            let win64P = (cmod != nil && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != nil)
-            if (win64P != nil && stubs != nil) {
+            let cc = nth(1, sc)
+            if ((win64P != nil && stubs != nil) || (xaBeX64FrCountedP(fr) != nil && stubs == nil && cc == nil)) {
                 return (ir, cmod)
             } else {
-                let cc = nth(1, sc)
                 let lslow = nth(2, sc)
                 let rem = nth(3, sc)
                 let hasMv = nth(4, sc)
-                let lp = xaCmodLabel(".Lswp_", cmod1)
-                let plbl = lp.0
-                let cmod2 = lp.1
-                let fallOk = (pairp(rem) && rem.0 == [0, lslow])
-                let slowHdr = (fallOk != nil ? ([0, plbl], pro) : xaAppendFast(([0, plbl], pro), [[7, lslow]]))
-                let retSeq = (hasMv != nil ? [[5, cc, plbl], [150, 224, 0], [21]] : [[5, cc, plbl], [21]])
                 let tail1 = (stubs == nil ? rem : xaAppendFast(rem, stubs))
-                let ir1 = xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1))))
-                return (ir1, cmod2)
+                if cc == nil {
+                    let retSeq = (hasMv != nil ? [[150, 224, 0], [21]] : [[21]])
+                    return (xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, tail1))), cmod1)
+                } else {
+                    let lp = xaCmodLabel(".Lswp_", cmod1)
+                    let plbl = lp.0
+                    let slowHdr = ((pairp(rem) && rem.0 == [0, lslow]) ? ([0, plbl], pro) : xaAppendFast(([0, plbl], pro), [[7, lslow]]))
+                    let retSeq = (hasMv != nil ? [[5, cc, plbl], [150, 224, 0], [21]] : [[5, cc, plbl], [21]])
+                    return (xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1)))), lp.1)
+                }
             }
         }
     }

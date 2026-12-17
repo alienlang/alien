@@ -914,7 +914,7 @@ function xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs0) {
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
   const cliMainP = xaAirM4bMainExportP(cmod0b);
-  const tramp = xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), null, null);
+  const tramp = xaAcrCGcRunGateX64(xaAirM4bTrampolineIrMask(((al_truthy(cliMainP) ? 15359n : 15358n) | (xaAirM4bTrampMaskFromKept(cliMainP, nth(4n, raw), uRefs, bcloRefs0) & 32768n))), null, null);
   const sst1a = xaStreamAddIr(tramp, 4194304n, xaStreamNew(xaElfCodeOff(), null));
   const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
   const sst1 = ((stubs === null) ? sst1a : xaStreamAddIr(stubs, 4194304n, sst1a));
@@ -2418,11 +2418,18 @@ function xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs) {
       ? xaRtX64DetectAvx2Onto(t2b)
       : t2b
   );
+  const t2c1 = (
+    ((!(xaAirRtInListP("rt_x64_u8_copy_avx512", refs) === null)) ||
+      (!(xaAirRtInListP("rt_x64_u8_copy_fast", refs) === null)) ||
+      (!(xaAirRtInListP("rt_w1f_u8_copy_fast", refs) === null)))
+      ? xaRtX64U8CopyAvx512Onto(t2c0)
+      : t2c0
+  );
   const t2c = (
     ((!(xaAirRtInListP("rt_x64_detect_sse41", refs) === null)) ||
       (!(xaAirRtInListP("rt_x64_detect_sha_ni", refs) === null)))
-      ? xaRtX64DetectSse41Onto(t2c0)
-      : t2c0
+      ? xaRtX64DetectSse41Onto(t2c1)
+      : t2c1
   );
   if (((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null)) ||
     (!(xaAirRtInListP("rt_sha1_blocks_shani", refs) === null)))) {

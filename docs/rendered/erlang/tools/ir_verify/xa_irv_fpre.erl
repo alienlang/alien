@@ -2454,6 +2454,7 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "m4b_cstr_len") orelse
         (Nm =:= "m4b_write_u64") orelse
         (Nm =:= "m4b_print_gc_stats") orelse
+        (Nm =:= "m4b_gc_kv") orelse
         (Nm =:= "m4b_parse_cli_dashdash") orelse
         (Nm =:= "m4b_run_cli_call") orelse
         (Nm =:= "rt_gc_entry") orelse
@@ -2462,6 +2463,9 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_tail_guard_ret") orelse
         (Nm =:= "rt_tail_guard_chk") orelse
         (Nm =:= "rt_x64_wr_slow") orelse
+        (Nm =:= "rt_x64_u8_copy_fast") orelse
+        (Nm =:= "rt_x64_u8_copy_avx512") orelse
+        (Nm =:= "rt_x64_sys_time_ns") orelse
         (Nm =:= "rt_call_clo_vec") orelse
         (Nm =:= "rt_catch_barrier") orelse
         (Nm =:= "rt_bad_ret") orelse
@@ -2572,7 +2576,9 @@ xav_fp_hw_avx2_stub_p(Nm) ->
         (Nm =:= "rt_mont_gather_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
         (Nm =:= "rt_crc32_ieee_hw") orelse
-        (Nm =:= "rt_crc32c_hw")).
+        (Nm =:= "rt_crc32c_hw") orelse
+        (Nm =:= "rt_x64_u8_copy_fast") orelse
+        (Nm =:= "rt_x64_u8_copy_avx512")).
 
 %% Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
 %% gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
@@ -3700,7 +3706,13 @@ xav_fp_scan_sexp_syms(X, Ulbl, M) ->
 end, S, true),
             case (S =:= "rt_w1d_vec_writable") of
                 true -> al_put(M1, "rt_x64_wr_slow", true);
-                false -> M1
+                false -> case (S =:= "rt_w1f_u8_copy_fast") of
+                    true -> al_put(M1, "rt_x64_u8_copy_fast", true);
+                    false -> case (S =:= "rt_b_sys_time_ns") of
+                        true -> al_put(M1, "rt_x64_sys_time_ns", true);
+                        false -> M1
+                    end
+                end
             end;
             false -> case is_atom(Hd) of
                 true -> xav_fp_scan_sexp_syms(al_cdr(X), Ulbl, xav_fp_op_syn_targets(al_str(Hd), M));
@@ -3770,7 +3782,14 @@ xav_fp_air_explicit_targets(X, SelfLbl, Ulbl, Iset, M) ->
                     true -> al_str(al_car(al_cdr(Ref)));
                     false -> ""
                 end,
-                Lbl = al_map_get_or(Ulbl, Raw, Raw),
+                Lbl0 = al_map_get_or(Ulbl, Raw, Raw),
+                Lbl = case ((Lbl0 =:= "rt_w1f_u8_copy_fast") andalso maps:is_key("rt_x64_u8_copy_fast", Iset)) of
+                    true -> "rt_x64_u8_copy_fast";
+                    false -> case ((Lbl0 =:= "rt_b_sys_time_ns") andalso maps:is_key("rt_x64_sys_time_ns", Iset)) of
+                        true -> "rt_x64_sys_time_ns";
+                        false -> Lbl0
+                    end
+                end,
                 InlP = ((Lbl =:= "rt_w1d_in_nursery") orelse
                     (Lbl =:= "rt_w1d_vec_writable") orelse
                     (Lbl =:= "rt_w1d_hash_seed")),
@@ -3990,6 +4009,7 @@ xav_fp_cptr_prop(Dst, Cm, Csts, Wl) ->
 % -spec xav_fp_rt_icall_ok_p(string()) -> boolean().
 xav_fp_rt_icall_ok_p(Nm) ->
     ((Nm =:= "rt_b_sys_time_ns") orelse
+        (Nm =:= "rt_x64_sys_time_ns") orelse
         (Nm =:= "rt_b_sys_wall_seconds") orelse
         (Nm =:= "rt_pal_vdso_gettime_raw") orelse
         (Nm =:= "rt_w2p_pmap_chunk_entry") orelse
@@ -4034,7 +4054,8 @@ xav_fp_cptr_step(Nm, KdItem, Ins, Cm, Vbase, TextEnd) ->
     CodeHi = al_wrap((Vbase + TextEnd)),
     case ((Kd =:= icall) andalso
         (not (KdItem =:= user)) andalso
-        (not ((KdItem =:= rt) andalso al_truthy(xav_fp_rt_icall_ok_p(Nm))))) of
+        (not ((KdItem =:= rt) andalso al_truthy(xav_fp_rt_icall_ok_p(Nm)))) andalso
+        (not ((KdItem =:= stub) andalso (Nm =:= "rt_x64_sys_time_ns")))) of
         true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": forbidden indirect call (ff /2) in non-trampoline item"), Cm);
         false -> case ((Kd =:= ijmp) andalso (not (KdItem =:= user))) of
             true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": forbidden indirect jump (ff /4) in non-user item"), Cm);

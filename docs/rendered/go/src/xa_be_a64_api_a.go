@@ -2058,7 +2058,12 @@ func xaAirIpaSvnmCandP(fn any) any {
 		alOr(
 			xaAirVHasAttrP(attrs, "mod-local"),
 			func() any {
-				return (!(xaAirVGetAttr(attrs, "ipa-owner") == nil))
+				return alOr(
+					xaAirVHasAttrP(attrs, "closed-world"),
+					func() any {
+						return (!(xaAirVGetAttr(attrs, "ipa-owner") == nil))
+					},
+				)
 			},
 		),
 		func() any {

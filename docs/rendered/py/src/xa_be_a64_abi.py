@@ -83,7 +83,7 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
     else:
         return xa_set_has(
             rt_name,
-            " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "
+            " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_w1f_u8_copy_fast rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "
         )
 
 # Flat zero-allocation lookup table for all fixed-arity AArch64 runtime helpers (0..12 args; -1 if unknown).
@@ -570,7 +570,11 @@ def xa_be_a64_scan_blk_frame(insts, i, n, mx, hc, hfp):
                 al_equal(op, "call.ext.raw")):
                 return xa_be_a64_scan_blk_frame(insts, al_wrap((i + 1)), n, mx, True, hfp)
             elif al_equal(op, "call.clo"):
-                need = xa_be_a64_max2(0, al_wrap((xa_list_len(xa_air_inst_args(ins)) - 1)))
+                need = (
+                    0
+                    if al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "raw-direct"))
+                    else xa_be_a64_max2(0, al_wrap((xa_list_len(xa_air_inst_args(ins)) - 1)))
+                )
                 return xa_be_a64_scan_blk_frame(insts, al_wrap((i + 1)), n, xa_be_a64_max2(mx, need), True, hfp)
             elif al_equal(op, "call.rt"):
                 args = xa_air_inst_args(ins)
@@ -2605,7 +2609,10 @@ def xa_be_a64_lower_call_core(ins, ctx, st, opstr, args, dsts, valtbl):
             st
         )
     elif al_equal(opstr, "call.clo"):
-        return xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
+        if al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "raw-direct")):
+            return xa_be_a64_emit_call_clo_raw(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
+        else:
+            return xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_a64: " + opstr))
 

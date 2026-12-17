@@ -5293,25 +5293,31 @@ xa_be_x64_sw_ft_pro_pure_p(Xs) ->
     end.
 
 % local
-xa_be_x64_sw_ft_inst_ok_p(Ins) ->
+xa_be_x64_sw_ft_inst_ok_p(Ins, ExtP) ->
     Op = al_car(Ins),
-    case (((Op =:= 3) orelse (Op =:= 136)) andalso (xa_list_len(Ins) =:= 4)) of
-        true -> B = al_nth(1, Ins),
-        D = al_nth(2, Ins),
-        Src = al_nth(3, Ins),
-        (is_number(B) andalso
-            is_number(D) andalso
-            is_number(Src) andalso
-            (not (B =:= 4)) andalso
-            (not (B =:= 5)) andalso
-            (not al_truthy(xa_be_x64_sw_cs_reg_p(B))) andalso
-            (not (Src =:= 4)) andalso
-            (not (Src =:= 5)) andalso
-            (not al_truthy(xa_be_x64_sw_cs_reg_p(Src))));
-        false -> Pi = xa_be_x64_sw_pure_info(Ins, nil),
-        ((not (Pi =:= nil orelse Pi =:= [])) andalso
-            ((al_car(Pi) band 61496) =:= 0) andalso
-            ((al_cdr(Pi) band 61496) =:= 0))
+    case (al_truthy(ExtP) andalso (Ins =:= [9, "rt_x64_wr_slow"])) of
+        true -> true;
+        false -> case (((Op =:= 3) orelse (Op =:= 136)) andalso (xa_list_len(Ins) =:= 4)) of
+            true -> B = al_nth(1, Ins),
+            D = al_nth(2, Ins),
+            Src = al_nth(3, Ins),
+            (is_number(B) andalso
+                is_number(D) andalso
+                is_number(Src) andalso
+                (not (B =:= 4)) andalso
+                (not (B =:= 5)) andalso
+                (not al_truthy(xa_be_x64_sw_cs_reg_p(B))) andalso
+                (not (Src =:= 4)) andalso
+                (not (Src =:= 5)) andalso
+                (not al_truthy(xa_be_x64_sw_cs_reg_p(Src))));
+            false -> Pi = xa_be_x64_sw_pure_info(Ins, nil),
+            ((not (Pi =:= nil orelse Pi =:= [])) andalso
+                ((al_car(Pi) band case al_truthy(ExtP) of
+                    true -> 49208;
+                    false -> 61496
+                end) =:= 0) andalso
+                ((al_cdr(Pi) band 61496) =:= 0))
+        end
     end.
 
 % local
@@ -5383,147 +5389,264 @@ xa_be_x64_sw_ft_skip_epi(Xs, Nrest) ->
         end
     end.
 
-%% True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
+%% True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
 % local
-xa_be_x64_sw_ft_brs_outside_p(Xs, Lslow, PfxLbls) ->
-    case maps:is_key(Lslow, PfxLbls) of
-        true -> nil;
-        false -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> true;
-            false -> case ((al_car(al_car(Xs)) =:= 'ft-br') andalso maps:is_key(al_nth(2, al_car(Xs)), PfxLbls)) of
-                true -> nil;
-                false -> xa_be_x64_sw_ft_brs_outside_p(al_cdr(Xs), Lslow, PfxLbls)
-            end
+xa_be_x64_sw_ft_ext_ok_p(Xs, PfxLbls, Tails) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (al_car(al_car(Xs)) =:= 'ft-br') of
+            true -> Tgt = al_nth(2, al_car(Xs)),
+            case maps:is_key(Tgt, PfxLbls) of
+                true -> xa_be_x64_sw_ft_ext_ok_p(al_cdr(Xs), PfxLbls, Tails);
+                false ->
+                    Tt = maps:get(Tgt, Tails, nil),
+                    case (not (Tt =:= nil orelse Tt =:= [])) of
+                        true ->
+                            case al_truthy(xa_be_x64_sw_ft_flags_dead_p(Tt, Tails, 4)) of
+                                true ->
+                                    xa_be_x64_sw_ft_ext_ok_p(al_cdr(Xs), PfxLbls, Tails);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end;
+            false -> xa_be_x64_sw_ft_ext_ok_p(al_cdr(Xs), PfxLbls, Tails)
         end
     end.
 
 % local
-xa_be_x64_sw_ft_scan(Xs, K, Tails, PfxAcc, PfxLbls) ->
-    case ((Xs =:= nil orelse Xs =:= []) orelse (K >= 32)) of
+xa_be_x64_sw_ft_scan(Xs, K, Tails, PfxAcc, PfxLbls, ExtP) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse
+        (K >= case al_truthy(ExtP) of
+            true -> 96;
+            false -> 32
+        end)) of
         true -> nil;
         false ->
             Ins = al_car(Xs),
             R1 = al_cdr(Xs),
             Op = al_car(Ins),
-            case ((Op =:= 0) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
-                true -> xa_be_x64_sw_ft_scan(R1, K, Tails, al_cons(Ins, PfxAcc), al_put(PfxLbls, al_nth(1, Ins), true));
-                false -> case ((Op =:= 5) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
-                    true -> Tgt = al_nth(2, Ins),
-                    HasLbl = ((is_list(R1) andalso R1 =/= []) andalso (al_car(al_car(R1)) =:= 0)),
-                    E0 = case al_truthy(HasLbl) of
-                        true -> al_cdr(R1);
-                        false -> R1
-                    end,
-                    HasMv = ((is_list(E0) andalso E0 =/= []) andalso (al_car(E0) =:= [150, 224, 0])),
-                    EpiIn = case al_truthy(HasMv) of
-                        true -> al_cdr(E0);
-                        false -> E0
-                    end,
-                    RemAfterEpi = xa_be_x64_sw_ft_skip_epi(EpiIn, 0),
-                    Ttail = maps:get(Tgt, Tails, nil),
-                    case ((not (RemAfterEpi =:= nil orelse RemAfterEpi =:= [])) andalso
-                        (not (Ttail =:= nil orelse Ttail =:= [])) andalso
-                        al_truthy(xa_be_x64_sw_ft_flags_dead_p(Ttail, Tails, 4)) andalso
-                        al_truthy(xa_be_x64_sw_ft_no_ref_p(
-                            case al_truthy(HasLbl) of
-                                true -> R1;
-                                false -> RemAfterEpi
+            HasMv0 = case al_truthy(ExtP) of true -> ((K > 0) andalso (Ins =:= [150, 224, 0])); false -> nil end,
+            Epi0 = case (al_truthy(ExtP) andalso (K > 0)) of
+                true ->
+                    xa_be_x64_sw_ft_skip_epi(
+                        case al_truthy(HasMv0) of
+                            true -> R1;
+                            false -> Xs
+                        end,
+                        0
+                    );
+                false -> nil
+            end,
+            case ((not (Epi0 =:= nil orelse Epi0 =:= [])) andalso
+                al_truthy(xa_be_x64_sw_ft_no_ref_p(Epi0, PfxLbls)) andalso
+                al_truthy(xa_be_x64_sw_ft_ext_ok_p(PfxAcc, PfxLbls, Tails))) of
+                true -> [lists:reverse(PfxAcc), nil, nil, Epi0, HasMv0, PfxLbls];
+                false -> case ((Op =:= 0) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
+                    true -> xa_be_x64_sw_ft_scan(
+                        R1,
+                        K,
+                        Tails,
+                        al_cons(Ins, PfxAcc),
+                        al_put(PfxLbls, al_nth(1, Ins), true),
+                        ExtP
+                    );
+                    false -> case ((Op =:= 5) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                        true -> Tgt = al_nth(2, Ins),
+                        HasLbl = ((is_list(R1) andalso R1 =/= []) andalso (al_car(al_car(R1)) =:= 0)),
+                        E0 = case al_truthy(HasLbl) of
+                            true -> al_cdr(R1);
+                            false -> R1
+                        end,
+                        HasMv = ((is_list(E0) andalso E0 =/= []) andalso (al_car(E0) =:= [150, 224, 0])),
+                        RemAfterEpi = xa_be_x64_sw_ft_skip_epi(
+                            case al_truthy(HasMv) of
+                                true -> al_cdr(E0);
+                                false -> E0
                             end,
-                            PfxLbls
-                        )) andalso
-                        al_truthy(xa_be_x64_sw_ft_brs_outside_p(PfxAcc, Tgt, PfxLbls))) of
-                        true -> [
-                            lists:reverse(PfxAcc),
-                            al_nth(1, Ins),
-                            Tgt,
-                            case al_truthy(HasLbl) of
-                                true -> R1;
-                                false -> RemAfterEpi
-                            end,
-                            HasMv
-                        ];
-                        false -> case ((not (Ttail =:= nil orelse Ttail =:= [])) andalso
-                            al_truthy(xa_be_x64_sw_ft_flags_dead_p(Ttail, Tails, 4))) of
-                            true -> xa_be_x64_sw_ft_scan(
-                                R1,
-                                al_wrap((K + 1)),
-                                Tails,
-                                al_cons(['ft-br', al_nth(1, Ins), Tgt], PfxAcc),
-                                PfxLbls
-                            );
+                            0
+                        ),
+                        Ttail = maps:get(Tgt, Tails, nil),
+                        case maps:is_key(Tgt, PfxLbls) of
+                            true -> nil;
+                            false -> case ((not (RemAfterEpi =:= nil orelse RemAfterEpi =:= [])) andalso
+                                (not (Ttail =:= nil orelse Ttail =:= [])) andalso
+                                al_truthy(xa_be_x64_sw_ft_flags_dead_p(Ttail, Tails, 4)) andalso
+                                al_truthy(xa_be_x64_sw_ft_no_ref_p(
+                                    case al_truthy(HasLbl) of
+                                        true -> R1;
+                                        false -> RemAfterEpi
+                                    end,
+                                    PfxLbls
+                                )) andalso
+                                al_truthy(xa_be_x64_sw_ft_ext_ok_p(PfxAcc, PfxLbls, Tails))) of
+                                true -> [
+                                    lists:reverse(PfxAcc),
+                                    al_nth(1, Ins),
+                                    Tgt,
+                                    case al_truthy(HasLbl) of
+                                        true -> R1;
+                                        false -> RemAfterEpi
+                                    end,
+                                    HasMv,
+                                    PfxLbls
+                                ];
+                                false -> case ((not (Ttail =:= nil orelse Ttail =:= [])) andalso
+                                    (al_truthy(ExtP) orelse al_truthy(xa_be_x64_sw_ft_flags_dead_p(Ttail, Tails, 4)))) of
+                                    true -> xa_be_x64_sw_ft_scan(
+                                        R1,
+                                        al_wrap((K + 1)),
+                                        Tails,
+                                        al_cons(['ft-br', al_nth(1, Ins), Tgt], PfxAcc),
+                                        PfxLbls,
+                                        ExtP
+                                    );
+                                    false -> nil
+                                end
+                            end
+                        end;
+                        false -> case al_truthy(xa_be_x64_sw_ft_inst_ok_p(Ins, ExtP)) of
+                            true -> xa_be_x64_sw_ft_scan(R1, al_wrap((K + 1)), Tails, al_cons(Ins, PfxAcc), PfxLbls, ExtP);
                             false -> nil
                         end
-                    end;
-                    false -> case al_truthy(xa_be_x64_sw_ft_inst_ok_p(Ins)) of
-                        true -> xa_be_x64_sw_ft_scan(R1, al_wrap((K + 1)), Tails, al_cons(Ins, PfxAcc), PfxLbls);
-                        false -> nil
                     end
                 end
             end
     end.
 
 % local
-xa_be_x64_sw_ft_emit(Xs, Pro, Cmod, PfxAcc, StubsAcc) ->
+xa_be_x64_sw_ft_emit(Xs, Pro, PfxLbls, Cmod, PfxAcc, StubsAcc, SeenM) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(PfxAcc), StubsAcc, Cmod];
         false ->
             Ins = al_car(Xs),
             case (al_car(Ins) =:= 'ft-br') of
                 true ->
-                    Lp = xa_cmod_label(".Lswf_", Cmod),
-                    Slbl = al_car(Lp),
-                    St1 = al_cons([7, al_nth(2, Ins)], xa_rev_prepend(Pro, al_cons([0, Slbl], StubsAcc))),
-                    xa_be_x64_sw_ft_emit(al_cdr(Xs), Pro, al_cdr(Lp), al_cons([5, al_nth(1, Ins), Slbl], PfxAcc), St1);
-                false -> xa_be_x64_sw_ft_emit(al_cdr(Xs), Pro, Cmod, al_cons(Ins, PfxAcc), StubsAcc)
+                    Tgt = al_nth(2, Ins),
+                    case maps:is_key(Tgt, PfxLbls) of
+                        true -> xa_be_x64_sw_ft_emit(
+                            al_cdr(Xs),
+                            Pro,
+                            PfxLbls,
+                            Cmod,
+                            al_cons([5, al_nth(1, Ins), Tgt], PfxAcc),
+                            StubsAcc,
+                            SeenM
+                        );
+                        false -> case is_list(maps:get(Tgt, SeenM, nil)) of
+                            true -> xa_be_x64_sw_ft_emit(
+                                al_cdr(Xs),
+                                Pro,
+                                PfxLbls,
+                                Cmod,
+                                al_cons([5, al_nth(1, Ins), maps:get(Tgt, SeenM, nil)], PfxAcc),
+                                StubsAcc,
+                                SeenM
+                            );
+                            false -> Lp = xa_cmod_label(".Lswf_", Cmod),
+                            Slbl = al_car(Lp),
+                            St1 = al_cons([7, Tgt], xa_rev_prepend(Pro, al_cons([0, Slbl], StubsAcc))),
+                            xa_be_x64_sw_ft_emit(
+                                al_cdr(Xs),
+                                Pro,
+                                PfxLbls,
+                                al_cdr(Lp),
+                                al_cons([5, al_nth(1, Ins), Slbl], PfxAcc),
+                                St1,
+                                al_put(SeenM, Tgt, Slbl)
+                            )
+                        end
+                    end;
+                false -> xa_be_x64_sw_ft_emit(al_cdr(Xs), Pro, PfxLbls, Cmod, al_cons(Ins, PfxAcc), StubsAcc, SeenM)
             end
     end.
 
 xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod) ->
-    case (al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
+    Win64P = case (not (Cmod =:= nil orelse Cmod =:= [])) of
+        true ->
+            xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod));
+        false -> nil
+    end,
+    RtP = case (is_list(PrePro) andalso PrePro =/= []) of
+        true ->
+            case al_pairp(al_car(PrePro)) of
+                true ->
+                    case (al_car(al_car(PrePro)) =:= 0) of
+                        true ->
+                            case is_list(al_nth(1, al_car(PrePro))) of
+                                true ->
+                                    string_eq_at(al_nth(1, al_car(PrePro)), 0, "rt_");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    ExtP = case (not (Cmod =:= nil orelse Cmod =:= [])) of
+        true ->
+            case al_truthy(xa_cmod_o2_p(Cmod)) of
+                true ->
+                    ((not al_truthy(xa_cmod_opt_size_p(Cmod))) andalso
+                        (not al_truthy(Win64P)) andalso
+                        (not al_truthy(RtP)));
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case (((not al_truthy(ExtP)) andalso al_truthy(xa_be_x64_fr_counted_p(Fr))) orelse
         (not (SpillM =:= 0)) orelse
         (xa_list_len(Pro) > 16) orelse
         (not al_truthy(xa_be_x64_sw_ft_pro_pure_p(Pro)))) of
         true -> al_cons(Ir, Cmod);
         false ->
             Tails = xa_be_x64_sw_local_tails(Rest, #{}),
-            Sc = xa_be_x64_sw_ft_scan(Rest, 0, Tails, nil, #{}),
+            Sc = xa_be_x64_sw_ft_scan(Rest, 0, Tails, nil, #{}, ExtP),
             case (Sc =:= nil orelse Sc =:= []) of
                 true -> al_cons(Ir, Cmod);
                 false ->
-                    Em = xa_be_x64_sw_ft_emit(al_nth(0, Sc), Pro, Cmod, nil, nil),
+                    Em = xa_be_x64_sw_ft_emit(al_nth(0, Sc), Pro, al_nth(5, Sc), Cmod, nil, nil, #{}),
                     Pfx = al_nth(0, Em),
                     Stubs = lists:reverse(al_nth(1, Em)),
                     Cmod1 = al_nth(2, Em),
-                    Win64P = case (not (Cmod =:= nil orelse Cmod =:= [])) of
-                        true ->
-                            xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod));
-                        false -> nil
-                    end,
-                    case (al_truthy(Win64P) andalso (not (Stubs =:= nil orelse Stubs =:= []))) of
+                    Cc = al_nth(1, Sc),
+                    case ((al_truthy(Win64P) andalso (not (Stubs =:= nil orelse Stubs =:= []))) orelse
+                        (al_truthy(xa_be_x64_fr_counted_p(Fr)) andalso
+                            (Stubs =:= nil orelse Stubs =:= []) andalso
+                            (Cc =:= nil orelse Cc =:= []))) of
                         true -> al_cons(Ir, Cmod);
                         false ->
-                            Cc = al_nth(1, Sc),
                             Lslow = al_nth(2, Sc),
                             Rem = al_nth(3, Sc),
                             HasMv = al_nth(4, Sc),
-                            Lp = xa_cmod_label(".Lswp_", Cmod1),
-                            Plbl = al_car(Lp),
-                            Cmod2 = al_cdr(Lp),
-                            FallOk = ((is_list(Rem) andalso Rem =/= []) andalso (al_car(Rem) =:= [0, Lslow])),
-                            SlowHdr = case al_truthy(FallOk) of
-                                true -> al_cons([0, Plbl], Pro);
-                                false -> xa_append_fast(al_cons([0, Plbl], Pro), [[7, Lslow]])
-                            end,
-                            RetSeq = case al_truthy(HasMv) of
-                                true -> [[5, Cc, Plbl], [150, 224, 0], [21]];
-                                false -> [[5, Cc, Plbl], [21]]
-                            end,
                             Tail1 = case (Stubs =:= nil orelse Stubs =:= []) of
                                 true -> Rem;
                                 false -> xa_append_fast(Rem, Stubs)
                             end,
-                            Ir1 = xa_append_fast(PrePro, xa_append_fast(Pfx, xa_append_fast(RetSeq, xa_append_fast(SlowHdr, Tail1)))),
-                            al_cons(Ir1, Cmod2)
+                            case (Cc =:= nil orelse Cc =:= []) of
+                                true ->
+                                    RetSeq = case al_truthy(HasMv) of
+                                        true -> [[150, 224, 0], [21]];
+                                        false -> [[21]]
+                                    end,
+                                    al_cons(xa_append_fast(PrePro, xa_append_fast(Pfx, xa_append_fast(RetSeq, Tail1))), Cmod1);
+                                false ->
+                                    Lp = xa_cmod_label(".Lswp_", Cmod1),
+                                    Plbl = al_car(Lp),
+                                    SlowHdr = case ((is_list(Rem) andalso Rem =/= []) andalso (al_car(Rem) =:= [0, Lslow])) of
+                                        true -> al_cons([0, Plbl], Pro);
+                                        false -> xa_append_fast(al_cons([0, Plbl], Pro), [[7, Lslow]])
+                                    end,
+                                    RetSeq_1 = case al_truthy(HasMv) of
+                                        true -> [[5, Cc, Plbl], [150, 224, 0], [21]];
+                                        false -> [[5, Cc, Plbl], [21]]
+                                    end,
+                                    al_cons(xa_append_fast(
+    PrePro,
+    xa_append_fast(Pfx, xa_append_fast(RetSeq_1, xa_append_fast(SlowHdr, Tail1)))
+), al_cdr(Lp))
+                            end
                     end
             end
     end.

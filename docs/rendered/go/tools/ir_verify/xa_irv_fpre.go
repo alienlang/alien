@@ -2436,6 +2436,7 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "m4b_cstr_len") ||
 		alEqual(nm, "m4b_write_u64") ||
 		alEqual(nm, "m4b_print_gc_stats") ||
+		alEqual(nm, "m4b_gc_kv") ||
 		alEqual(nm, "m4b_parse_cli_dashdash") ||
 		alEqual(nm, "m4b_run_cli_call") ||
 		alEqual(nm, "rt_gc_entry") ||
@@ -2444,6 +2445,9 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_tail_guard_ret") ||
 		alEqual(nm, "rt_tail_guard_chk") ||
 		alEqual(nm, "rt_x64_wr_slow") ||
+		alEqual(nm, "rt_x64_u8_copy_fast") ||
+		alEqual(nm, "rt_x64_u8_copy_avx512") ||
+		alEqual(nm, "rt_x64_sys_time_ns") ||
 		alEqual(nm, "rt_call_clo_vec") ||
 		alEqual(nm, "rt_catch_barrier") ||
 		alEqual(nm, "rt_bad_ret") ||
@@ -2554,7 +2558,9 @@ func xavFpHwAvx2StubP(nm string) bool {
 		alEqual(nm, "rt_mont_gather_hw") ||
 		alEqual(nm, "rt_adler32_hw") ||
 		alEqual(nm, "rt_crc32_ieee_hw") ||
-		alEqual(nm, "rt_crc32c_hw"))
+		alEqual(nm, "rt_crc32c_hw") ||
+		alEqual(nm, "rt_x64_u8_copy_fast") ||
+		alEqual(nm, "rt_x64_u8_copy_avx512"))
 }
 
 // Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
@@ -3556,6 +3562,10 @@ func xavFpScanSexpSyms(x any, ulbl map[any]any, m map[any]any) map[any]any {
 			m1 := alPut(func() any { if stringp(ul) { return alPut(m, ul, true) }; return m }(), s, true)
 			if alEqual(s, "rt_w1d_vec_writable") {
 				return alNarrow[map[any]any](alPut(m1, "rt_x64_wr_slow", true))
+			} else if alEqual(s, "rt_w1f_u8_copy_fast") {
+				return alNarrow[map[any]any](alPut(m1, "rt_x64_u8_copy_fast", true))
+			} else if alEqual(s, "rt_b_sys_time_ns") {
+				return alNarrow[map[any]any](alPut(m1, "rt_x64_sys_time_ns", true))
 			} else {
 				return m1
 			}
@@ -3625,7 +3635,16 @@ func xavFpAirExplicitTargets(x any, selfLbl string, ulbl map[any]any, iset map[a
 			pairp(alHead(alTail(x)))) {
 			ref := alHead(alTail(x))
 			raw := func() any { if (pairp(ref) && pairp(alTail(ref))) { return alStr(alHead(alTail(ref))) }; return "" }()
-			lbl := alMapGetOr(ulbl, raw, raw)
+			lbl0 := alMapGetOr(ulbl, raw, raw)
+			lbl := func() any {
+				if (alEqual(lbl0, "rt_w1f_u8_copy_fast") && alHas(iset, "rt_x64_u8_copy_fast")) {
+					return "rt_x64_u8_copy_fast"
+				} else if (alEqual(lbl0, "rt_b_sys_time_ns") && alHas(iset, "rt_x64_sys_time_ns")) {
+					return "rt_x64_sys_time_ns"
+				} else {
+					return lbl0
+				}
+			}()
 			inlP := (alEqual(lbl, "rt_w1d_in_nursery") ||
 				alEqual(lbl, "rt_w1d_vec_writable") ||
 				alEqual(lbl, "rt_w1d_hash_seed"))
@@ -3847,6 +3866,7 @@ func xavFpCptrProp(dst int64, cm map[any]any, csts []any, wl []any) struct{ Head
 // local
 func xavFpRtIcallOkP(nm string) bool {
 	return (alEqual(nm, "rt_b_sys_time_ns") ||
+		alEqual(nm, "rt_x64_sys_time_ns") ||
 		alEqual(nm, "rt_b_sys_wall_seconds") ||
 		alEqual(nm, "rt_pal_vdso_gettime_raw") ||
 		alEqual(nm, "rt_w2p_pmap_chunk_entry") ||
@@ -3891,7 +3911,8 @@ func xavFpCptrStep(nm string, kdItem any, ins []any, cm map[any]any, vbase int64
 	codeHi := alWrap((vbase + textEnd))
 	if (alEq(kd, alSym("icall")) &&
 		(!(alEq(kdItem, alSym("user")))) &&
-		(!(alEq(kdItem, alSym("rt")) && alTruthy(xavFpRtIcallOkP(nm))))) {
+		(!(alEq(kdItem, alSym("rt")) && alTruthy(xavFpRtIcallOkP(nm)))) &&
+		(!(alEq(kdItem, alSym("stub")) && alEqual(nm, "rt_x64_sys_time_ns")))) {
 		return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": forbidden indirect call (ff /2) in non-trampoline item"), Tail: cm}
 	} else if (alEq(kd, alSym("ijmp")) && (!(alEq(kdItem, alSym("user"))))) {
 		return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": forbidden indirect jump (ff /4) in non-user item"), Tail: cm}

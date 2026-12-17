@@ -413,7 +413,15 @@ func xaAirM4bStage2RtPrepTbl(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 	rtFnLblMap := nth(3, raw)
 	rtKept := func() any { if alTruthy(usesJitP) { return nil }; return nth(4, raw) }()
 	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0b) })
-	trampIr := func() any { if (alTruthy(compactP) && (!alTruthy(usesJitP))) { return xaAirM4bTrampolineIrMask((xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | func() any { if alTruthy(xaCmodO2P(cmod0b)) { return 8192 }; return 0 }())) }; return xaAirM4bTrampolineIrOpts(cliMainP) }()
+	trampIr := func() any {
+		if (alTruthy(compactP) && (!alTruthy(usesJitP))) {
+			return xaAirM4bTrampolineIrMask((xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | func() any { if alTruthy(xaCmodO2P(cmod0b)) { return 8192 }; return 0 }()))
+		} else if alTruthy(usesJitP) {
+			return xaAirM4bTrampolineIrOpts(cliMainP)
+		} else {
+			return xaAirM4bTrampolineIrMask((func() any { if alTruthy(cliMainP) { return 15359 }; return 15358 }() | (xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) & 49152)))
+		}
+	}()
 	sst1a := xaStreamAddIr(
 		trampIr,
 		4194304,

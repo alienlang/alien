@@ -1,0 +1,174 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: inline certified-affine u8-vec-copy, frameless AVX-512/SSE2 copy tiers,
+;; overlapping memmove semantics, zero-length/OOB traps, write-lo with-arena/GC COW
+;; soundness, frameless shrink-wrapping, dual-entry typed-vec workers, and sys-time-ns.
+
+;; Fill u8-vec `v` of length `n` with deterministic pattern `(i * 37 + seed) & 255`.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) seed) 255)) (fx+ i 1) n seed)))
+
+;; Check that `v[i..n)` equals expected byte `(fn i)` for every index.
+(def- check-nonov-loop ((v &u8-vec) (doff i64) (soff i64) (cnt i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((want (if (and (fx>= i doff) (fx< i (fx+ doff cnt)))
+                  (fxand (fx+ (fx* (fx+ soff (fx- i doff)) 37) 19) 255)
+                  (fxand (fx+ (fx* i 37) 7) 255))))
+      (if (not (fx= (u8-vec-ref v i) want))
+        nil
+        (check-nonov-loop v doff soff cnt (fx+ i 1) n)))))
+
+;; Test non-overlapping `u8-vec-copy` (both zero-offset fast path and non-zero offset path).
+(def- test-nonov-one ((doff i64) (soff i64) (cnt i64)) -> bool
+  (let* ((dlen (fx+ doff (fx+ cnt 96)))
+         (slen (fx+ soff (fx+ cnt 96)))
+         ((dst !u8-vec) (fill-pat (u8-vec-make dlen 0) 0 dlen 7))
+         (src (fill-pat (u8-vec-make slen 0) 0 slen 19))
+         ((out !u8-vec) (if (and (fx= doff 0) (fx= soff 0))
+                          (u8-vec-copy dst 0 src 0 cnt)
+                          (u8-vec-copy dst doff src soff cnt))))
+    (check-nonov-loop out doff soff cnt 0 dlen)))
+
+;; Run non-overlapping tests across all length tiers and alignment residues.
+(def- test-nonov-sizes ((xs (list i64))) -> bool
+  (if (null xs)
+    t
+    (let ((cnt (car xs)))
+      (if (and (test-nonov-one 0 0 cnt)
+               (test-nonov-one 1 3 cnt)
+               (test-nonov-one 7 15 cnt)
+               (test-nonov-one 63 1 cnt)
+               (test-nonov-one 64 32 cnt))
+        (test-nonov-sizes (cdr xs))
+        nil))))
+
+;; Check overlapping `u8-vec-copy` against exact byte-by-byte `memmove` oracle on `orig`.
+(def- check-ov-loop ((out &u8-vec) (orig &u8-vec) (doff i64) (soff i64) (cnt i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((want (if (and (fx>= i doff) (fx< i (fx+ doff cnt)))
+                  (u8-vec-ref orig (fx+ soff (fx- i doff)))
+                  (u8-vec-ref orig i))))
+      (if (not (fx= (u8-vec-ref out i) want))
+        nil
+        (check-ov-loop out orig doff soff cnt (fx+ i 1) n)))))
+
+;; Exercise overlapping `dst == src` copy on forward, backward, and equal offsets.
+(def- test-ov-one ((doff i64) (soff i64) (cnt i64)) -> bool
+  (let* ((mx (if (fx> doff soff) doff soff))
+         (n (fx+ mx (fx+ cnt 64)))
+         ((buf !u8-vec) (fill-pat (u8-vec-make n 0) 0 n 53))
+         (orig (fill-pat (u8-vec-make n 0) 0 n 53))
+         ((out !u8-vec) (u8-vec-copy buf doff buf soff cnt)))
+    (check-ov-loop out orig doff soff cnt 0 n)))
+
+;; Sweep overlapping `dst == src` across critical shift deltas (1..257) for a single length.
+(def- test-ov-deltas ((cnt i64) (ds (list i64))) -> bool
+  (if (null ds)
+    t
+    (let ((d (car ds)))
+      (if (and (test-ov-one 0 d cnt)
+               (test-ov-one d 0 cnt)
+               (test-ov-one 17 (fx+ 17 d) cnt)
+               (test-ov-one (fx+ 17 d) 17 cnt)
+               (test-ov-one 0 0 cnt))
+        (test-ov-deltas cnt (cdr ds))
+        nil))))
+
+;; Run overlapping `dst == src` tests across all SIMD/SSE2/AVX-512 copy length tiers.
+(def- test-ov-sizes ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((test-ov-deltas (car xs) '(1 7 16 63 64 127 128 255 256 257))
+     (test-ov-sizes (cdr xs)))
+    (t nil)))
+
+;; Return true when thunk `f` raises a runtime error under `xa-try`.
+(def- traps-p (f) (!try)
+  (let ((r (xa-try f)))
+    (and (vecp r) (eq (vec-ref r 0) 'err))))
+
+;; Verify zero-length edge cases and out-of-bounds / negative-argument errors.
+(def- test-zero-and-oob () -> bool (!try)
+  (let* (((d0 !u8-vec) (fill-pat (u8-vec-make 64 0) 0 64 11))
+         (s0 (fill-pat (u8-vec-make 64 0) 0 64 23))
+         ((d1 !u8-vec) (u8-vec-copy d0 64 s0 64 0))
+         ((d2 !u8-vec) (u8-vec-copy d1 0 s0 0 0))
+         (z-ok (and (fx= (u8-vec-ref d2 0) 11) (fx= (u8-vec-ref d2 63) (fxand (fx+ (fx* 63 37) 11) 255))))
+         (e1 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) -1 s0 0 4))))
+         (e2 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 0 s0 -1 4))))
+         (e3 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 0 s0 0 -1))))
+         (e4 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 13 s0 0 4))))
+         (e5 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 0 s0 61 4))))
+         (e6 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 17 s0 0 0))))
+         (e7 (traps-p (lambda () (u8-vec-copy (u8-vec-make 16 0) 0 s0 65 0)))))
+    (and z-ok e1 e2 e3 e4 e5 e6 e7)))
+
+;; Force minor GC churn to verify `write-lo` stays synchronized across nursery flips.
+(def- gc-churn ((i i64) (acc i64)) -> i64
+  (if (fx>= i 1500)
+    acc
+    (let ((tmp (u8-vec-make 256 (fxand i 255))))
+      (gc-churn (fx+ i 1) (fx+ acc (u8-vec-ref tmp 0))))))
+
+;; Verify `with-arena` COW isolation (outer pre-arena vector untouched) and post-GC writes.
+(def- test-arena-and-gc () -> bool
+  (let* ((outer (fill-pat (u8-vec-make 128 0) 0 128 3))
+         (src (fill-pat (u8-vec-make 128 0) 0 128 99))
+         (inner-b0 (with-arena
+                     (let ((cp (u8-vec-copy outer 0 src 0 128)))
+                       (u8-vec-ref cp 0))))
+         (outer-ok (and (fx= inner-b0 99) (fx= (u8-vec-ref outer 0) 3)))
+         (ch (gc-churn 0 0))
+         ((post !u8-vec) (fill-pat (u8-vec-make 300 0) 0 300 5))
+         ((post2 !u8-vec) (u8-vec-copy post 0 src 0 128)))
+    (and outer-ok (fx> ch 0) (fx= (u8-vec-ref post2 0) 99) (fx= (u8-vec-ref post2 127) (u8-vec-ref src 127))
+         (fx= (u8-vec-ref post2 128) (fxand (fx+ (fx* 128 37) 5) 255)))))
+
+;; Exported typed-vector leaf exercising dual-entry worker + frameless shrink-wrap.
+(def dual-tvec-step! ((v !i64-vec) (k i64) (d i64)) -> !i64-vec
+  (if (or (fx< (len v) 2) (fx< d 0))
+    (error "bad-step")
+    (i64-vec-set v 1 (fx+ (i64-vec-ref v 1) (fx+ k d)))))
+
+;; Exported non-unique typed-vector leaf exercising both direct worker and guarded closure wrapper.
+(def dual-tvec-read ((v i64-vec) (i i64) (bias i64)) -> i64
+  (fx+ (i64-vec-ref v i) bias))
+
+;; Return `x` with erased static type `any` to test runtime wrapper guards.
+(def- hide (x) (car (list x)))
+
+;; Regression for shrink-wrap live-r11 preservation across cold prologue stub (optional pid send).
+(def tell-opt ((x i64) (p (? pid))) -> i64 (!actors)
+  (if (pidp p) (progn (send p x) 1) 0))
+
+;; Call exported typed-vector defs directly (unguarded workers), via closure (guarded wrapper), and time APIs.
+(def- test-dual-tvec-and-time () -> bool (!try !io !actors)
+  (let* (((v0 !i64-vec) (i64-vec-make 4 10))
+         ((v1 !i64-vec) (dual-tvec-step! v0 5 7))
+         ((v2 !i64-vec) (dual-tvec-step! v1 3 1))
+         (direct-ok (and (fx= (i64-vec-ref v2 1) 26) (fx= (dual-tvec-read v2 1 4) 30)))
+         (f (hide dual-tvec-read))
+         (bad-v (traps-p (lambda () (funcall f (hide "not-vec") 1 2))))
+         (bad-k (traps-p (lambda () (funcall f (i64-vec-make 4 0) (hide "bad") 2))))
+         (bad-d (traps-p (lambda () (funcall f (i64-vec-make 4 0) 1 (hide "bad")))))
+         (sw-ok (and (fx= (tell-opt 42 (self)) 1) (fx= (recv) 42) (fx= (tell-opt 7 nil) 0)))
+         (w0 (sys-wall-seconds))
+         (t0 (sys-time-ns))
+         (t1 (sys-time-ns))
+         (time-ok (and (>= w0 0) (>= t0 0) (>= t1 t0))))
+    (and direct-ok bad-v bad-k bad-d sw-ok time-ok)))
+
+;; Run all u8-vec-copy, arena/GC, shrink-wrap, dual-entry, and sys-time-ns regression checks.
+(def main () -> i64 (!try !io !actors)
+  (let ((ok1 (test-nonov-sizes '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 48 63 64 65 96 127 128 129 192 255 256 257 384 511 512 513 575 576 577 1023 1024 1220 1537)))
+        (ok2 (test-ov-sizes '(0 1 2 4 8 16 32 64 65 128 192 255 256 257 384 512 513 1024 1220)))
+        (ok3 (test-zero-and-oob))
+        (ok4 (test-arena-and-gc))
+        (ok5 (test-dual-tvec-and-time)))
+    (print (list ok1 ok2 ok3 ok4 ok5))
+    0))
+
+(main)

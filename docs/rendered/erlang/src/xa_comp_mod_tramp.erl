@@ -2054,14 +2054,22 @@ end),
         true -> xa_rt_crc32c_hw_onto(A8);
         false -> xa_rt_crc32c_detect_onto(A8)
     end,
-    lists:reverse(A9).
+    A10 = case (not ((Mask band 16384) =:= 0)) of
+        true -> xa_rt_x64_sys_time_ns_onto(A9);
+        false -> A9
+    end,
+    A11 = case (not ((Mask band 32768) =:= 0)) of
+        true -> xa_rt_x64_u8_copy_avx512_onto(A10);
+        false -> A10
+    end,
+    lists:reverse(A11).
 
 %% Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 xa_air_m4b_trampoline_ir_opts(CliMainP) ->
     xa_air_m4b_trampoline_ir_mask(
         case al_truthy(CliMainP) of
-            true -> 7167;
-            false -> 7166
+            true -> 64511;
+            false -> 64510
         end
     ).
 

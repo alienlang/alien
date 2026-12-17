@@ -2049,12 +2049,14 @@ func xaAirM4bTrampolineIrMask(_ mask: Any?) -> Any? {
         }
     }())
     let a9 = (crcP != nil ? xaRtCrc32cHwOnto(a8) : xaRtCrc32cDetectOnto(a8))
-    return reverse(a9)
+    let a10 = (!((mask & 16384) == 0) ? xaRtX64SysTimeNsOnto(a9) : a9)
+    let a11 = (!((mask & 32768) == 0) ? xaRtX64U8CopyAvx512Onto(a10) : a10)
+    return reverse(a11)
 }
 
 /// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 func xaAirM4bTrampolineIrOpts(_ cliMainP: Any?) -> Any? {
-    return xaAirM4bTrampolineIrMask((cliMainP != nil ? 7167 : 7166))
+    return xaAirM4bTrampolineIrMask((cliMainP != nil ? 64511 : 64510))
 }
 
 /// General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

@@ -810,7 +810,27 @@ func xaAirLDualCandP(d any, locals any, exports any, fnSigs any, cmod any, tfn a
 												alOr(
 													xaAirLDualF64P(nth(6, d)),
 													func() any {
-														return (alEqual(nth(2, d), 1) && pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64"))
+														return alOr(
+															(alEqual(nth(2, d), 1) && pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64")),
+															func() any {
+																return alAnd(
+																	xaCmodO2P(cmod),
+																	func() any {
+																		return alAnd(
+																			(!alTruthy(xaCmodOptSizeP(cmod))),
+																			func() any {
+																				return alAnd(
+																					xaAirLDualTvecP(nth(6, d), 0, nil),
+																					func() any {
+																						return (!(alTruthy(xaAirLDualSelfRecP(nm, []any{nth(4, d)}))))
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
 													},
 												),
 												func() any {
@@ -1148,7 +1168,7 @@ func xaAirW13bMarkWorkerSig(sig any, kind any) any {
 		nth(2, sig),
 		nth(3, sig),
 		nth(4, sig),
-		nth(5, sig),
+		xaAirLNthOrNil(sig, 5),
 		alSym("w13b-worker"),
 		kind,
 	}
@@ -1281,7 +1301,14 @@ func xaAirLDualFinish(defs any, sqs any, sr any, dset any, fnSigs any, cmod any,
 		fnSigs,
 	)
 	fs := xaAirLDualDemoteT2Tails(defs, fs0, xaAirLDualT1Cap(cmod))
-	duals := xaAirLDualChosen(mapKeys(live), fs, map[any]any{})
+	duals := xaAirLDualChosen(
+		mapKeys(live),
+		fs,
+		ctx,
+		func() any { if (alTruthy(xaCmodO2P(cmod)) && (!alTruthy(xaCmodOptSizeP(cmod)))) { return xaAirLDualGuardsMap(defs, map[any]any{}) }; return nil }(),
+		cmod,
+		map[any]any{},
+	)
 	wctx := xaAirLDualCtx(
 		ctx,
 		xaAirLDualFilter(mapKeys(eu), duals, nil, map[any]any{}),
@@ -1347,16 +1374,30 @@ func xaAirLDualTailReach(ks any, tm any, seen any) any {
 	}
 }
 
-// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+// The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
 // local
-func xaAirLDualChosen(ks any, fs any, acc any) any {
+func xaAirLDualChosen(ks any, fs any, ctx any, gmap any, cmod any, acc any) any {
 	if (ks == nil) {
 		return acc
 	} else {
+		nm := alHead(ks)
 		return xaAirLDualChosen(
 			alTail(ks),
 			fs,
-			func() any { if (xaAirLRccOf(alHead(ks), fs) == nil) { return acc }; return xaSbPut(alHead(ks), true, acc) }(),
+			ctx,
+			gmap,
+			cmod,
+			func() any {
+				if ((!(xaAirLRccOf(nm, fs) == nil)) ||
+					(alTruthy(xaCmodO2P(cmod)) &&
+						(!alTruthy(xaCmodOptSizeP(cmod))) &&
+						(!(gmap == nil)) &&
+						alTruthy(xaAirLDualNprovenP(xaSbGetVal(nm, gmap), xaSbGetVal(nm, alVecRef(ctx, 2)), 0)))) {
+					return xaSbPut(nm, true, acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }

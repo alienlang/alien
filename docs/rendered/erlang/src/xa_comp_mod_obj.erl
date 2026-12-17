@@ -1916,11 +1916,18 @@ xa_obj_x64_tramps_shaken(TcR15P, AndroidP, Win64P, FfiP, UsesJitP, GcRtP, Bmi2P,
         true -> xa_rt_x64_detect_avx2_onto(T2b);
         false -> T2b
     end,
+    T2c1 = case (al_truthy(UsesJitP) orelse
+        al_truthy(xa_sb_has_p("rt_x64_u8_copy_avx512", RefM)) orelse
+        al_truthy(xa_sb_has_p("rt_x64_u8_copy_fast", RefM)) orelse
+        al_truthy(xa_sb_has_p("rt_w1f_u8_copy_fast", RefM))) of
+        true -> xa_rt_x64_u8_copy_avx512_onto(T2c0);
+        false -> T2c0
+    end,
     T2c = case (al_truthy(UsesJitP) orelse
         al_truthy(xa_sb_has_p("rt_x64_detect_sse41", RefM)) orelse
         al_truthy(xa_sb_has_p("rt_x64_detect_sha_ni", RefM))) of
-        true -> xa_rt_x64_detect_sse41_onto(T2c0);
-        false -> T2c0
+        true -> xa_rt_x64_detect_sse41_onto(T2c1);
+        false -> T2c1
     end,
     T3 = case (al_truthy(UsesJitP) orelse
         al_truthy(xa_sb_has_p("rt_sha256_blocks_shani", RefM)) orelse

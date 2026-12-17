@@ -1887,6 +1887,7 @@ private func xavFpKnownStubP(_ nm: String) -> Bool {
         nm == "m4b_cstr_len" ||
         nm == "m4b_write_u64" ||
         nm == "m4b_print_gc_stats" ||
+        nm == "m4b_gc_kv" ||
         nm == "m4b_parse_cli_dashdash" ||
         nm == "m4b_run_cli_call" ||
         nm == "rt_gc_entry" ||
@@ -1895,6 +1896,9 @@ private func xavFpKnownStubP(_ nm: String) -> Bool {
         nm == "rt_tail_guard_ret" ||
         nm == "rt_tail_guard_chk" ||
         nm == "rt_x64_wr_slow" ||
+        nm == "rt_x64_u8_copy_fast" ||
+        nm == "rt_x64_u8_copy_avx512" ||
+        nm == "rt_x64_sys_time_ns" ||
         nm == "rt_call_clo_vec" ||
         nm == "rt_catch_barrier" ||
         nm == "rt_bad_ret" ||
@@ -2004,7 +2008,9 @@ private func xavFpHwAvx2StubP(_ nm: String) -> Bool {
         nm == "rt_mont_gather_hw" ||
         nm == "rt_adler32_hw" ||
         nm == "rt_crc32_ieee_hw" ||
-        nm == "rt_crc32c_hw")
+        nm == "rt_crc32c_hw" ||
+        nm == "rt_x64_u8_copy_fast" ||
+        nm == "rt_x64_u8_copy_avx512")
 }
 
 /// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
@@ -2893,6 +2899,10 @@ private func xavFpScanSexpSyms(_ x: Any?, _ ulbl: [AnyHashable: Any], _ m: [AnyH
             let m1 = (stringp(ul) ? m.merging([ul: true]) { _, new in new } : m).merging([s: true]) { _, new in new }
             if s == "rt_w1d_vec_writable" {
                 return m1.merging(["rt_x64_wr_slow": true]) { _, new in new }
+            } else if s == "rt_w1f_u8_copy_fast" {
+                return m1.merging(["rt_x64_u8_copy_fast": true]) { _, new in new }
+            } else if s == "rt_b_sys_time_ns" {
+                return m1.merging(["rt_x64_sys_time_ns": true]) { _, new in new }
             } else {
                 return m1
             }
@@ -2956,7 +2966,16 @@ private func xavFpAirExplicitTargets(_ x: Any?, _ selfLbl: String, _ ulbl: [AnyH
             pairp(cadr(x))) {
             let ref = cadr(x)
             let raw = ((pairp(ref) && pairp(ref.1)) ? String(cadr(ref)) : "")
-            let lbl = ulbl[raw, default: raw]
+            let lbl0 = ulbl[raw, default: raw]
+            let lbl = ({
+                if (lbl0 == "rt_w1f_u8_copy_fast" && (iset.index(forKey: "rt_x64_u8_copy_fast") != nil)) {
+                    return "rt_x64_u8_copy_fast"
+                } else if (lbl0 == "rt_b_sys_time_ns" && (iset.index(forKey: "rt_x64_sys_time_ns") != nil)) {
+                    return "rt_x64_sys_time_ns"
+                } else {
+                    return lbl0
+                }
+            }())
             let inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable" || lbl == "rt_w1d_hash_seed")
             let selfTailP = ((hd == "tailcall" || hd == "tailcall.rt") && lbl == selfLbl)
             return xavFpAirExplicitTargets(
@@ -3161,6 +3180,7 @@ private func xavFpCptrProp(_ dst: Int64, _ cm: [AnyHashable: Any], _ csts: [Any]
 /// Trusted template-pinned `rt` items that legitimately invoke a vDSO or closure/worker function pointer via `call r/m`.
 private func xavFpRtIcallOkP(_ nm: String) -> Bool {
     return (nm == "rt_b_sys_time_ns" ||
+        nm == "rt_x64_sys_time_ns" ||
         nm == "rt_b_sys_wall_seconds" ||
         nm == "rt_pal_vdso_gettime_raw" ||
         nm == "rt_w2p_pmap_chunk_entry" ||
@@ -3201,7 +3221,10 @@ private func xavFpCptrStep(_ nm: String, _ kdItem: Any, _ ins: [Any], _ cm: [Any
     let tag = (pairp(rop) ? rop.0 : nil)
     let codeLo = vbase + 192
     let codeHi = vbase + textEnd
-    if (kd == "icall" && !(kdItem == "user") && !(kdItem == "rt" && xavFpRtIcallOkP(nm))) {
+    if (kd == "icall" &&
+        !(kdItem == "user") &&
+        !(kdItem == "rt" && xavFpRtIcallOkP(nm)) &&
+        !(kdItem == "stub" && nm == "rt_x64_sys_time_ns")) {
         return (nm + "@" + String(pc) + ": forbidden indirect call (ff /2) in non-trampoline item", cm)
     } else if (kd == "ijmp" && !(kdItem == "user")) {
         return (nm + "@" + String(pc) + ": forbidden indirect jump (ff /4) in non-user item", cm)

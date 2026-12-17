@@ -823,7 +823,10 @@ function xavAmirRtCoreAllowP(lbl) {
                 al_equal(lbl, "rt_w1d_hash_seed") ||
                 (
                   al_equal(lbl, "rt_w1d_u64_to_val") ||
-                  (al_equal(lbl, "rt_w1d_i64_to_val") || al_equal(lbl, "rt_w1d_val_to_low_u64"))
+                  (
+                    al_equal(lbl, "rt_w1d_i64_to_val") ||
+                    (al_equal(lbl, "rt_w1d_val_to_low_u64") || al_equal(lbl, "rt_w1f_u8_copy_fast"))
+                  )
                 )
               )
             )
@@ -832,7 +835,10 @@ function xavAmirRtCoreAllowP(lbl) {
       }
       case 120n:
       {
-        return al_equal(lbl, "rt_x64_wr_slow");
+        return (
+          al_equal(lbl, "rt_x64_wr_slow") ||
+          (al_equal(lbl, "rt_x64_u8_copy_fast") || al_equal(lbl, "rt_x64_sys_time_ns"))
+        );
       }
       default:
       {
@@ -2907,6 +2913,7 @@ function xavAmirRtArity(tgt) {
     al_equal(tgt, "rt_freeze_const_globals") ||
     al_equal(tgt, "rt_gc_entry") ||
     al_equal(tgt, "rt_x64_wr_slow") ||
+    al_equal(tgt, "rt_x64_sys_time_ns") ||
     al_equal(tgt, "rt_prim_oob") ||
     al_equal(tgt, "rt_prim_oob_val") ||
     al_equal(tgt, "rt_fma_soft_f64") ||
@@ -2981,7 +2988,9 @@ function xavAmirRtArity(tgt) {
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_crc32c_hw") ||
     al_equal(tgt, "rt_sha256_blocks_shani") ||
-    al_equal(tgt, "rt_sha1_blocks_shani"))) {
+    al_equal(tgt, "rt_sha1_blocks_shani") ||
+    al_equal(tgt, "rt_w1f_u8_copy_fast") ||
+    al_equal(tgt, "rt_x64_u8_copy_fast"))) {
     return 3n;
   } else if ((al_equal(tgt, "rt_map_get_str_range") ||
     al_equal(tgt, "rt_str_range_eq") ||

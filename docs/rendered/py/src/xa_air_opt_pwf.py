@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 265 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -61,7 +61,8 @@ def xa_air_pwf_rt_kind(rtn):
     elif (al_equal(rtn, "rt_fbip_u8_vec_set") or
         al_equal(rtn, "rt_fbip_u8_vec_set_u16") or
         al_equal(rtn, "rt_fbip_u8_vec_set_u32") or
-        al_equal(rtn, "rt_fbip_u8_vec_set_u56")):
+        al_equal(rtn, "rt_fbip_u8_vec_set_u56") or
+        al_equal(rtn, "rt_fbip_u8_vec_copy")):
         return sym("u8")
     elif al_truthy(string_eq_at(rtn, 0, "rt_fbip_strbuf_push_")):
         return sym("strbuf")
@@ -144,13 +145,16 @@ def xa_air_pwf_safe_inst_p(ins):
                     if al_num_eq(na, 2)
                     else None
                 ),
-                lambda: (
-                    xa_set_has(
-                        rtn,
-                        " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
-                    )
-                    if al_num_eq(na, 3)
-                    else None
+                lambda: al_or(
+                    (
+                        xa_set_has(
+                            rtn,
+                            " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+                        )
+                        if al_num_eq(na, 3)
+                        else None
+                    ),
+                    lambda: (al_bool(al_num_eq(na, 4)) and al_equal(rtn, "rt_w1f_u8_copy_fast"))
                 )
             )
         )
@@ -4502,9 +4506,36 @@ def xa_air_r8_pure_2f64ldx_p(blks: list[Any], b: int, nb: int, i: int, cnt: int,
             else:
                 return xa_air_r8_pure_2f64ldx_p(blks, b, nb, al_wrap((i + 1)), cnt, msk)
 
+# Fast linear scan for `call.rt rt_b_i64_vec_ref` so fused M4b `-O2` only invokes `xa-air-r2u64-trap-fold-fn` when needed.
+# local
+def xa_air_m4b_has_ivref_p(blks, b: int, nb: int, i: int):
+    if (b >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blks, b))
+        n = al_len(insts)
+        if (i >= n):
+            return xa_air_m4b_has_ivref_p(blks, al_wrap((b + 1)), nb, 0)
+        else:
+            ins = al_vec_ref(insts, i)
+            if (al_equal(xa_air_pwf_op(ins), "call.rt") and
+                al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_b_i64_vec_ref")):
+                return True
+            else:
+                return xa_air_m4b_has_ivref_p(blks, b, nb, al_wrap((i + 1)))
+
 # Targeted post-L-opt unswitch + unroll + win-guard + memfwd + SLP2 + mixed-width memfwd (and pure strided-dot BCE) for fused M4b `-O2`.
 def xa_air_m4b_fused_r2_f64_fn(fn0, lpres):
-    fn = fn0
+    blks0 = xa_air_fn_blocks(fn0)
+    nb0 = (al_len(blks0) if vecp(blks0) else 0)
+    fn = (
+        xa_air_r2u64_trap_fold_fn(fn0)
+        if ((nb0 > 0) and
+            al_truthy(xa_air_opt_loop_enabled_p(fn0)) and
+            (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn0), "opt-size"))) and
+            al_truthy(xa_air_m4b_has_ivref_p(blks0, 0, nb0, 0)))
+        else fn0
+    )
     as_ = xa_air_fn_attrs(fn)
     blks = xa_air_fn_blocks(fn)
     nb = (al_len(blks) if vecp(blks) else 0)

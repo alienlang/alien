@@ -1115,7 +1115,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
                     [&]() -> AlVal {
                       return xa_set_has(
                         fnm,
-                        " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes256_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 "
+                        " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_u8_copy_avx512 rt_x64_u8_copy_fast rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes256_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 "
                       );
                     }
                   );
@@ -1158,7 +1158,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 [[nodiscard]] AlVal xa_air_rt_default_sigs() {
-  const auto s = "rt_gc_entry:n rt_alloc:i rt_alloc_slow:i rt_call_clo:v rt_call_clo_vec:v rt_clone_thread:i rt_jit_invoke_tramp:v rt_sb_longjmp:n rt_sha256_blocks_shani:n rt_sha1_blocks_shani:n rt_crc32c_hw:i rt_x64_detect_avx2_fma:n rt_x64_detect_avx512vl_dq:n rt_x64_detect_sse41:n rt_x64_detect_sha_ni:n rt_aead_hw_probe:i rt_aead_aes128_ecb_hw:i rt_aead_aes256_ecb_hw:i rt_aead_aes_ecb_hw:i rt_aead_aes128_cbcmac_hw:i rt_aead_aes128_ctr_hw:i rt_aead_chacha20_block_hw:i rt_aead_chacha20_xor_hw:i rt_aead_aes128_gcm_hw:i rt_aead_aes256_gcm_hw:i rt_aead_aes128_gcm_fast_hw:i rt_aead_aes256_gcm_fast_hw:i rt_aead_chacha20_avx2:i rt_aead_chacha20_avx512:i rt_aead_aes256_gcm_siv_hw:i rt_argon2_fill_block_avx512:i rt_argon2_fill_block_avx2:i rt_sha512_hw_probe:i rt_wasm_memory_size:i rt_wasm_shadow_avail:i rt_sha512_blocks_hw:i rt_sha512_blocks_avx512:i rt_pqc_hw_probe:i rt_keccak4x_hw:i rt_keccak1x_hw:i rt_keccak1x_avx512:i rt_keccak1x_absorb_avx512:i rt_pqmul_avx2:i rt_ntt_avx2:i rt_ecc_hw_probe:i rt_fe25519_mul_hw:i rt_fe25519_sq_hw:i rt_p256_mont_mul_hw:i rt_p256_mont_sq_hw:i rt_fe25519_add_hw:i rt_fe25519_sub_hw:i rt_p256_add_hw:i rt_p256_sub_hw:i rt_p256_dbl_hw:i rt_p256_madd_hw:i rt_fe25519_ed_dbl_hw:i rt_fe25519_ed_add_hw:i rt_ecc_lookup_hw:i rt_p384_mont_mul_hw:i rt_p384_mont_sq_hw:i rt_p384_add_hw:i rt_p384_sub_hw:i rt_p384_lookup_hw:i rt_modexp_hw_probe:i rt_mont_mul_hw:i rt_mont_sqr_hw:i rt_mont_gather_hw:i rt_mont_rmodn_hw:i rt_ffi_bmi2_probe:i rt_ffi_leb128_dec_bmi2:v rt_ffi_leb128_enc_bmi2:v rt_b_xa_try:v rt_unwind_return:n rt_lib_run_init_on_tc:i rt_lib_run_trim_gc_on_tc:i rt_restore_heap_regs:n xa_init_program:n ";
+  const auto s = "rt_gc_entry:n rt_alloc:i rt_alloc_slow:i rt_call_clo:v rt_call_clo_vec:v rt_clone_thread:i rt_jit_invoke_tramp:v rt_sb_longjmp:n rt_sha256_blocks_shani:n rt_sha1_blocks_shani:n rt_crc32c_hw:i rt_x64_detect_avx2_fma:n rt_x64_detect_avx512vl_dq:n rt_x64_u8_copy_avx512:n rt_x64_u8_copy_fast:n rt_x64_detect_sse41:n rt_x64_detect_sha_ni:n rt_aead_hw_probe:i rt_aead_aes128_ecb_hw:i rt_aead_aes256_ecb_hw:i rt_aead_aes_ecb_hw:i rt_aead_aes128_cbcmac_hw:i rt_aead_aes128_ctr_hw:i rt_aead_chacha20_block_hw:i rt_aead_chacha20_xor_hw:i rt_aead_aes128_gcm_hw:i rt_aead_aes256_gcm_hw:i rt_aead_aes128_gcm_fast_hw:i rt_aead_aes256_gcm_fast_hw:i rt_aead_chacha20_avx2:i rt_aead_chacha20_avx512:i rt_aead_aes256_gcm_siv_hw:i rt_argon2_fill_block_avx512:i rt_argon2_fill_block_avx2:i rt_sha512_hw_probe:i rt_wasm_memory_size:i rt_wasm_shadow_avail:i rt_sha512_blocks_hw:i rt_sha512_blocks_avx512:i rt_pqc_hw_probe:i rt_keccak4x_hw:i rt_keccak1x_hw:i rt_keccak1x_avx512:i rt_keccak1x_absorb_avx512:i rt_pqmul_avx2:i rt_ntt_avx2:i rt_ecc_hw_probe:i rt_fe25519_mul_hw:i rt_fe25519_sq_hw:i rt_p256_mont_mul_hw:i rt_p256_mont_sq_hw:i rt_fe25519_add_hw:i rt_fe25519_sub_hw:i rt_p256_add_hw:i rt_p256_sub_hw:i rt_p256_dbl_hw:i rt_p256_madd_hw:i rt_fe25519_ed_dbl_hw:i rt_fe25519_ed_add_hw:i rt_ecc_lookup_hw:i rt_p384_mont_mul_hw:i rt_p384_mont_sq_hw:i rt_p384_add_hw:i rt_p384_sub_hw:i rt_p384_lookup_hw:i rt_modexp_hw_probe:i rt_mont_mul_hw:i rt_mont_sqr_hw:i rt_mont_gather_hw:i rt_mont_rmodn_hw:i rt_ffi_bmi2_probe:i rt_ffi_leb128_dec_bmi2:v rt_ffi_leb128_enc_bmi2:v rt_b_xa_try:v rt_unwind_return:n rt_lib_run_init_on_tc:i rt_lib_run_trim_gc_on_tc:i rt_restore_heap_regs:n xa_init_program:n ";
   return xa_air_rt_put_sigs_flat(s, int64_t{0}, al_len(s), AlMap{});
 }
 
@@ -3041,6 +3041,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else if (al_equal(kind, al_sym("call-clo-expr"))) {
     const auto ops = xa_air_wproof_term_idxs(vals, nullptr);
     return xa_air_rt_emit1("cc_", "val", "call.clo", ops, st);
+  } else if (al_equal(kind, al_sym("call-clo-raw-expr"))) {
+    const auto ops = xa_air_wproof_term_idxs(vals, nullptr);
+    return xa_air_rt_emit1_attrs(
+      "cc_",
+      "val",
+      "call.clo",
+      ops,
+      al_list(al_list("raw-direct", true)),
+      st
+    );
   } else if (al_equal(kind, al_sym("call-rt-expr"))) {
     const auto fnm = extra;
     const auto h = xa_sb_get(fnm, xa_air_rt_st_sigs(st));
@@ -4662,6 +4672,15 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     );
   } else if (al_equal(hd, "call-clo")) {
     return xa_air_rt_eval_args(al_sym("call-clo-expr"), nullptr, al_tail(form), nullptr, kstk, st);
+  } else if (al_equal(hd, "call-clo-raw")) {
+    return xa_air_rt_eval_args(
+      al_sym("call-clo-raw-expr"),
+      nullptr,
+      al_tail(form),
+      nullptr,
+      kstk,
+      st
+    );
   } else if (al_equal(hd, "call-rt")) {
     return xa_air_rt_eval_args(
       al_sym("call-rt-expr"),

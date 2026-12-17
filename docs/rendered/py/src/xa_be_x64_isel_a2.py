@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1963,6 +1963,32 @@ def xa_be_x64_args_all_gpr_p(args, valtbl):
         else:
             return xa_be_x64_args_all_gpr_p(tail(args), valtbl)
 
+# Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+def xa_be_x64_emit_call_clo_raw(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
+    op_clo = head(args)
+    cargs = tail(args)
+    if ((xa_list_len(cargs) <= 6) and
+        (xa_list_len(dsts) <= 1) and
+        al_truthy(xa_be_x64_args_all_gpr_p(cargs, valtbl))):
+        var_p = al_eq(xa_air_v_op_tag(op_clo), sym("var"))
+        cp = (
+            [cons("r10", loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
+            if al_truthy(var_p)
+            else None
+        )
+        s2 = xa_be_x64_emit_fixed_args_setup(cargs, cp, valtbl, loc_map, vmap, fr, data_map, st)
+        s3 = (
+            s2
+            if al_truthy(var_p)
+            else xa_be_x64_load_op_gpr(op_clo, 10, loc_map, vmap, fr, None, data_map, s2)
+        )
+        return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, (
+            lambda __th_1:
+                (lambda __th_2: xa_be_x64_emit([59, 11], __th_2))(xa_be_x64_emit([2, 11, 10, 4], __th_1))
+        )(s3))
+    else:
+        raise RuntimeError("xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result")
+
 # Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 # falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 def xa_be_x64_emit_call_clo(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
@@ -2066,8 +2092,7 @@ def xa_be_x64_emit_call_clo(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
         return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, __th_2)
 
 # Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-# (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-# only clean TC slots and clobbers r10 and RFLAGS.
+# (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 # local
 def xa_be_x64_emit_nursery_win(ro, lmiss, last_cc, last_lbl, st):
     __th_1 = st
@@ -2223,7 +2248,10 @@ def xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
             lambda __th_1:
                 (
                     lambda __th_2:
-                        xa_be_x64_emit([9, rt_name], __th_2)
+                        xa_be_x64_emit(
+                            [9, ("rt_x64_u8_copy_fast" if al_equal(rt_name, "rt_w1f_u8_copy_fast") else rt_name)],
+                            __th_2
+                        )
                 )(xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1))
         )(st0)
         return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st1)

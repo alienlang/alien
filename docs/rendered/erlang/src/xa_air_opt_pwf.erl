@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 265 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 266 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_ro_op_p/1, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_irr_stk/3, xa_air_pwf_cfg/6, xa_air_pwf_sole_pred/2, xa_air_pwf_local_uses/3, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_ro_fns/2, xa_air_pwf_kill/2, xa_air_pwf_all_same_p/3, xa_air_pwf_fresh/2, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_cold_ids/3, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_run/4, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_names_blk_p/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_fn/1, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_run/6, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_out/3, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_back_preds/3, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_mark_esc_ops/2, xa_air_opt_kd_caller_consts/4, xa_air_opt_kd_eval_cargs/3, xa_air_opt_kd_add_seed/3, xa_air_opt_kd_scan_data_stk/2, xa_air_opt_kd_mod_local_ok_p/1, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_ipa_lsub_site/6, xa_air_ipa_lsub_seed_ps/7, xa_air_ipa_lsub_mod/3, xa_air_kd_post_seed_fn_lp/2, xa_air_kd_post_seed_fn/1, xa_air_r8_has_2f64st_p/5, xa_air_r8_pure_2f64ldx_p/6, xa_air_m4b_fused_r2_f64_fn/2]).
 
@@ -17,7 +17,8 @@ xa_air_pwf_rt_kind(Rtn) ->
                         false -> case ((Rtn =:= "rt_fbip_u8_vec_set") orelse
                             (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
                             (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
-                            (Rtn =:= "rt_fbip_u8_vec_set_u56")) of
+                            (Rtn =:= "rt_fbip_u8_vec_set_u56") orelse
+                            (Rtn =:= "rt_fbip_u8_vec_copy")) of
                             true -> u8;
                             false -> case al_truthy(string_eq_at(Rtn, 0, "rt_fbip_strbuf_push_")) of
                                 true -> strbuf;
@@ -114,13 +115,17 @@ xa_air_pwf_safe_inst_p(Ins) ->
                     end of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case (Na =:= 3) of
+                            case case (Na =:= 3) of
                                 true ->
                                     xa_set_has(
                                         Rtn,
                                         " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
                                     );
                                 false -> nil
+                            end of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    ((Na =:= 4) andalso (Rtn =:= "rt_w1f_u8_copy_fast"))
                             end
                     end
             end;
@@ -6462,9 +6467,41 @@ xa_air_r8_pure_2f64ldx_p(Blks, B, Nb, I, Cnt, Msk) ->
             end
     end.
 
+%% Fast linear scan for `call.rt rt_b_i64_vec_ref` so fused M4b `-O2` only invokes `xa-air-r2u64-trap-fold-fn` when needed.
+% local
+% -spec xa_air_m4b_has_ivref_p(any(), integer(), integer(), integer()) -> any().
+xa_air_m4b_has_ivref_p(Blks, B, Nb, I) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blks, B)),
+            N = al_len(Insts),
+            case (I >= N) of
+                true -> xa_air_m4b_has_ivref_p(Blks, al_wrap((B + 1)), Nb, 0);
+                false ->
+                    Ins = al_at(Insts, I),
+                    case ((xa_air_pwf_op(Ins) =:= "call.rt") andalso
+                        (xa_air_v_callee_name(xa_air_inst_args(Ins)) =:= "rt_b_i64_vec_ref")) of
+                        true -> true;
+                        false -> xa_air_m4b_has_ivref_p(Blks, B, Nb, al_wrap((I + 1)))
+                    end
+            end
+    end.
+
 %% Targeted post-L-opt unswitch + unroll + win-guard + memfwd + SLP2 + mixed-width memfwd (and pure strided-dot BCE) for fused M4b `-O2`.
 xa_air_m4b_fused_r2_f64_fn(Fn0, Lpres) ->
-    Fn = Fn0,
+    Blks0 = xa_air_fn_blocks(Fn0),
+    Nb0 = case (is_tuple(Blks0) andalso element(1, Blks0) =:= al_vec) of
+        true -> al_len(Blks0);
+        false -> 0
+    end,
+    Fn = case ((Nb0 > 0) andalso
+        al_truthy(xa_air_opt_loop_enabled_p(Fn0)) andalso
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn0), "opt-size"))) andalso
+        al_truthy(xa_air_m4b_has_ivref_p(Blks0, 0, Nb0, 0))) of
+        true -> xa_air_r2u64_trap_fold_fn(Fn0);
+        false -> Fn0
+    end,
     As = xa_air_fn_attrs(Fn),
     Blks = xa_air_fn_blocks(Fn),
     Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of

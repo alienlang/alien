@@ -264,11 +264,7 @@ fn xa_air_m4b_stage2_rt_prep_tbl(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
     let rt_fn_lbl_map = nth(3, raw);
     let rt_kept = (if al_truthy(&(uses_jit_p)) { None } else { nth(4, raw) });
     let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0b) } else { None });
-    let tramp_ir = if (al_truthy(&(compact_p)) && (!al_truthy(&(uses_jit_p)))) {
-        xa_air_m4b_trampoline_ir_mask((xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) | (if al_truthy(&(xa_cmod_o2_p(cmod0b))) { 8192 } else { 0 })))
-    } else {
-        xa_air_m4b_trampoline_ir_opts(cli_main_p)
-    };
+    let tramp_ir = (if (al_truthy(&(compact_p)) && (!al_truthy(&(uses_jit_p)))) { xa_air_m4b_trampoline_ir_mask((xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) | (if al_truthy(&(xa_cmod_o2_p(cmod0b))) { 8192 } else { 0 }))) } else { (if al_truthy(&(uses_jit_p)) { xa_air_m4b_trampoline_ir_opts(cli_main_p) } else { xa_air_m4b_trampoline_ir_mask(((if al_truthy(&(cli_main_p)) { 15359 } else { 15358 }) | (xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0) & 49152))) }) });
     let sst1a = xa_stream_add_ir(
         tramp_ir,
         4194304,

@@ -222,7 +222,15 @@ private func xaAirM4bStage2RtPrepTbl(_ uRefs: Any?, _ cmod0b: Any?, _ usesJitP: 
     let rtFnLblMap = nth(3, raw)
     let rtKept = (usesJitP != nil ? nil : nth(4, raw))
     let cliMainP = (!(usesJitP != nil) && xaAirM4bMainExportP(cmod0b) != nil)
-    let trampIr = ((compactP != nil && !(usesJitP != nil)) ? xaAirM4bTrampolineIrMask(xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | ((xaCmodO2P(cmod0b) != nil ? 8192 : 0))) : xaAirM4bTrampolineIrOpts(cliMainP))
+    let trampIr = ({
+        if (compactP != nil && !(usesJitP != nil)) {
+            return xaAirM4bTrampolineIrMask(xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) | ((xaCmodO2P(cmod0b) != nil ? 8192 : 0)))
+        } else if usesJitP != nil {
+            return xaAirM4bTrampolineIrOpts(cliMainP)
+        } else {
+            return xaAirM4bTrampolineIrMask(((cliMainP != nil ? 15359 : 15358)) | (xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) & 49152))
+        }
+    }())
     let sst1a = xaStreamAddIr(
         trampIr,
         4194304,

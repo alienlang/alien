@@ -7054,11 +7054,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
+/// Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
 // local
-[[nodiscard]] AlVal xa_air_r2u64_tf_loop(auto rev_rpo, std::vector<AlVal> blocks, auto blkidx, auto inst_tgts, auto fact_m, auto chg) {
+[[nodiscard]] AlVal xa_air_r2u64_tf_loop(auto rev_rpo, std::vector<AlVal> blocks, auto blkidx, auto inst_tgts, auto fact_m, auto rep_m) {
   if (al_is_null(rev_rpo)) {
-    return al_cons(blocks, chg);
+    return rep_m;
   } else {
     const auto b = al_head(rev_rpo);
     const auto dm = xa_air_r2u64_match_diamond(blocks, b, blkidx, inst_tgts, fact_m);
@@ -7077,7 +7077,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     if (al_is_null(tnm)) {
-      return xa_air_r2u64_tf_loop(al_tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, chg);
+      return xa_air_r2u64_tf_loop(al_tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, rep_m);
     } else {
       const auto blk = al_vec_ref(blocks, b);
       const auto tm = xa_air_blk_term(blk);
@@ -7101,17 +7101,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
       return xa_air_r2u64_tf_loop(
         al_tail(rev_rpo),
-        xa_air_opt_h_merge_blks(
-          blocks,
-          int64_t{0},
-          al_len(blocks),
-          al_put(AlMap{}, b, nblk),
-          nullptr
-        ),
+        blocks,
         blkidx,
         inst_tgts,
         fact_m,
-        true
+        al_put(rep_m, b, nblk)
       );
     }
   }
@@ -7127,7 +7121,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto blkidx = xa_air_fn_blkidx(fn);
     const auto pri = xa_air_opt_blks_pri(blocks, blkidx);
-    const auto r = xa_air_r2u64_tf_loop(
+    const auto rep_m = xa_air_r2u64_tf_loop(
       al_reverse(al_nth(int64_t{1}, pri)),
       blocks,
       blkidx,
@@ -7139,12 +7133,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nb,
         xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), AlMap{})
       ),
-      nullptr
+      AlMap{}
     );
-    if (!al_truthy(al_tail(r))) {
+    if (al_len(rep_m) == int64_t{0}) {
       return fn;
     } else {
-      return xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(fn, al_head(r))));
+      return xa_air_opt_drop_dead_bp_fn(
+        xa_air_opt_l_fn_core(
+          xa_air_opt_rebuild_fn(
+            fn,
+            xa_air_opt_h_merge_blks(blocks, int64_t{0}, nb, rep_m, nullptr)
+          )
+        )
+      );
     }
   }
 }

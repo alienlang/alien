@@ -544,7 +544,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_l_dual_names_p(auto names, auto n);
 [[nodiscard]] AlVal xa_air_l_dual_tail_callees(auto defs, auto fn_sigs, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_tail_reach(auto ks, auto tm, auto seen);
-[[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto acc);
+[[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto ctx, auto gmap, auto cmod, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_sigs_opts(auto ks, auto fs, auto w13b_p);
 [[nodiscard]] AlVal xa_air_l_dual_split(auto defs, auto rdefs, auto duals, auto cmod, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_wrapper(auto d, auto cmod);
@@ -1346,10 +1346,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                         al_or(
                           xa_air_l_dual_f64_p(al_nth(int64_t{6}, d)),
                           [&]() -> AlVal {
-                            return (al_equal(al_nth(int64_t{2}, d), int64_t{1}) &&
-                              al_is_pair(rg) &&
-                              al_is_null(al_tail(rg)) &&
-                              al_equal(al_head(rg), "f64"));
+                            return al_or(
+                              (al_equal(al_nth(int64_t{2}, d), int64_t{1}) &&
+                                al_is_pair(rg) &&
+                                al_is_null(al_tail(rg)) &&
+                                al_equal(al_head(rg), "f64")),
+                              [&]() -> AlVal {
+                                return al_and(
+                                  xa_cmod_o2_p(cmod),
+                                  [&]() -> AlVal {
+                                    return al_and(
+                                      (!al_truthy(xa_cmod_opt_size_p(cmod))),
+                                      [&]() -> AlVal {
+                                        return al_and(
+                                          xa_air_l_dual_tvec_p(al_nth(int64_t{6}, d), int64_t{0}, nullptr),
+                                          [&]() -> AlVal {
+                                            return (!(al_truthy(xa_air_l_dual_self_rec_p(nm, al_list(al_nth(int64_t{4}, d))))));
+                                          }
+                                        );
+                                      }
+                                    );
+                                  }
+                                );
+                              }
+                            );
                           }
                         ),
                         [&]() -> AlVal {
@@ -1706,7 +1726,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{2}, sig),
     al_nth(int64_t{3}, sig),
     al_nth(int64_t{4}, sig),
-    al_nth(int64_t{5}, sig),
+    xa_air_l_nth_or_nil(sig, int64_t{5}),
     al_sym("w13b-worker"),
     kind
   );
@@ -1863,7 +1883,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     fn_sigs
   );
   const auto fs = xa_air_l_dual_demote_t2_tails(defs, fs0, xa_air_l_dual_t1_cap(cmod));
-  const auto duals = xa_air_l_dual_chosen(al_map_keys(live), fs, AlMap{});
+  const auto duals = xa_air_l_dual_chosen(
+    al_map_keys(live),
+    fs,
+    ctx,
+    al_if((al_truthy(xa_cmod_o2_p(cmod)) && (!al_truthy(xa_cmod_opt_size_p(cmod)))), [&]() { return xa_air_l_dual_guards_map(defs, AlMap{}); }, [&]() { return nullptr; }),
+    cmod,
+    AlMap{}
+  );
   const auto wctx = xa_air_l_dual_ctx(
     ctx,
     xa_air_l_dual_filter(al_map_keys(eu), duals, nullptr, AlMap{}),
@@ -1933,16 +1960,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+/// The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
 // local
-[[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto acc) {
+[[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto ctx, auto gmap, auto cmod, auto acc) {
   if (al_is_null(ks)) {
     return acc;
   } else {
+    const auto nm = al_head(ks);
     return xa_air_l_dual_chosen(
       al_tail(ks),
       fs,
-      al_if(al_is_null(xa_air_l_rcc_of(al_head(ks), fs)), [&]() { return acc; }, [&]() { return xa_sb_put(al_head(ks), true, acc); })
+      ctx,
+      gmap,
+      cmod,
+      [&]() -> AlVal {
+        if ((!(al_is_null(xa_air_l_rcc_of(nm, fs)))) ||
+          (al_truthy(xa_cmod_o2_p(cmod)) &&
+            (!al_truthy(xa_cmod_opt_size_p(cmod))) &&
+            (!al_is_null(gmap)) &&
+            al_truthy(xa_air_l_dual_nproven_p(
+              xa_sb_get_val(nm, gmap),
+              xa_sb_get_val(nm, al_at_c<2>(ctx)),
+              int64_t{0}
+            )))) {
+          return xa_sb_put(nm, true, acc);
+        } else {
+          return acc;
+        }
+      }()
     );
   }
 }

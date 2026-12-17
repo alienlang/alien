@@ -5666,6 +5666,21 @@ def xa_air_rt_w1d_pvec_p10():
                 [sym("bv"), sym("i8"), [sym("trunc"), sym("i8"), [sym("call"), "rt_w1d_val_to_u8", sym("init")]]],
                 [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16, sym("n")], 7], -8]],
                 [
+                    sym("a64"),
+                    sym("i64"),
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">="), sym("n"), 512],
+                            [sym("<="), sym("n"), 65536],
+                            [sym("!="), [sym("tc-load"), sym("sandbox")], 2]
+                        ],
+                        1,
+                        0
+                    ]
+                ],
+                [
                     sym("ap"),
                     sym("i64"),
                     [
@@ -5676,21 +5691,19 @@ def xa_air_rt_w1d_pvec_p10():
                     ]
                 ],
                 [
-                    sym("p0"),
+                    sym("xtra"),
                     sym("i64"),
-                    [
-                        sym("call"),
-                        "rt_alloc",
-                        [sym("if"), [sym("!="), sym("ap"), 0], [sym("+"), sym("totb"), 40], sym("totb")]
-                    ]
+                    [sym("if"), [sym("!="), sym("a64"), 0], 72, [sym("if"), [sym("!="), sym("ap"), 0], 40, 0]]
                 ],
+                [sym("p0"), sym("i64"), [sym("call"), "rt_alloc", [sym("+"), sym("totb"), sym("xtra")]]],
+                [sym("am"), sym("i64"), [sym("if"), [sym("!="), sym("a64"), 0], 64, 32]],
                 [
-                    sym("r32"),
+                    sym("rem"),
                     sym("i64"),
                     [
                         sym("if"),
                         [sym("and"), [sym("!="), sym("ap"), 0], [sym("=="), [sym("and"), sym("p0"), 7], 0]],
-                        [sym("and"), [sym("+"), sym("p0"), 16], 31],
+                        [sym("and"), [sym("+"), sym("p0"), 16], [sym("-"), sym("am"), 1]],
                         0
                     ]
                 ],
@@ -5699,12 +5712,21 @@ def xa_air_rt_w1d_pvec_p10():
                     sym("i64"),
                     [
                         sym("if"),
-                        [sym("=="), sym("r32"), 0],
+                        [sym("=="), sym("rem"), 0],
                         0,
-                        [sym("if"), [sym("=="), sym("r32"), 24], 40, [sym("-"), 32, sym("r32")]]
+                        [
+                            sym("if"),
+                            [sym("=="), sym("rem"), [sym("-"), sym("am"), 8]],
+                            [sym("+"), sym("am"), 8],
+                            [sym("-"), sym("am"), sym("rem")]
+                        ]
                     ]
                 ],
-                [sym("tail"), sym("i64"), [sym("if"), [sym("!="), sym("ap"), 0], [sym("-"), 40, sym("pad")], 0]],
+                [
+                    sym("tail"),
+                    sym("i64"),
+                    [sym("if"), [sym("!="), sym("ap"), 0], [sym("-"), sym("xtra"), sym("pad")], 0]
+                ],
                 [sym("p"), sym("i64"), [sym("+"), sym("p0"), sym("pad")]],
                 [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
             ],
@@ -5814,12 +5836,18 @@ def xa_air_rt_w1d_pvec_p10():
                                 [sym("cur0"), sym("i64"), [sym("hp-get")]],
                                 [sym("lim"), sym("i64"), [sym("hl-get")]],
                                 [
-                                    sym("r32"),
+                                    sym("a64"),
+                                    sym("i64"),
+                                    [sym("if"), [sym("and"), [sym(">="), sym("n"), 512], [sym("<="), sym("n"), 65536]], 1, 0]
+                                ],
+                                [sym("am"), sym("i64"), [sym("if"), [sym("!="), sym("a64"), 0], 64, 32]],
+                                [
+                                    sym("rem"),
                                     sym("i64"),
                                     [
                                         sym("if"),
                                         [sym("and"), [sym(">="), sym("n"), 256], [sym("=="), [sym("and"), sym("cur0"), 7], 0]],
-                                        [sym("and"), [sym("+"), sym("cur0"), 16], 31],
+                                        [sym("and"), [sym("+"), sym("cur0"), 16], [sym("-"), sym("am"), 1]],
                                         0
                                     ]
                                 ],
@@ -5828,9 +5856,14 @@ def xa_air_rt_w1d_pvec_p10():
                                     sym("i64"),
                                     [
                                         sym("if"),
-                                        [sym("=="), sym("r32"), 0],
+                                        [sym("=="), sym("rem"), 0],
                                         0,
-                                        [sym("if"), [sym("=="), sym("r32"), 24], 40, [sym("-"), 32, sym("r32")]]
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("rem"), [sym("-"), sym("am"), 8]],
+                                            [sym("+"), sym("am"), 8],
+                                            [sym("-"), sym("am"), sym("rem")]
+                                        ]
                                     ]
                                 ],
                                 [sym("cur"), sym("i64"), [sym("+"), sym("cur0"), sym("pad")]],

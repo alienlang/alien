@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3754,6 +3754,34 @@ func xaBeA64StageArgvRegsLoop(j any, argc any, fr any, st any) any {
 			fr,
 			xaBeA64EmitStoreOff(alSym("x"), j, 29, off, 17, st),
 		)
+	}
+}
+
+// Lower privileged `call.clo` with `raw-direct` attr on AArch64: direct `blr` via closure code slot (vDSO fast path).
+func xaBeA64EmitCallCloRaw(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, useCntM any, st any) any {
+	opClo := alHead(args)
+	cargs := alTail(args)
+	if ((xaListLen(cargs) <= 8) &&
+		(xaListLen(dsts) <= 1) &&
+		alTruthy(xaBeX64ArgsAllGprP(cargs, valtbl))) {
+		varP := alEq(xaAirVOpTag(opClo), alSym("var"))
+		cp := func() any { if alTruthy(varP) { return []any{alCons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))} }; return nil }()
+		s1 := xaBeA64EmitFixedArgsSetup(cargs, cp, valtbl, locMap, vmap, fr, dataMap, st)
+		s2 := func() any { if alTruthy(varP) { return s1 }; return xaBeA64LoadOpGpr(opClo, 9, locMap, vmap, fr, nil, dataMap, s1) }()
+		return xaBeA64EmitRecvResultsEx(
+			dsts,
+			locMap,
+			vmap,
+			fr,
+			useCntM,
+			func() any {
+				__th_1 := s2
+				__th_2 := xaBeA64Emit([]any{alSym("ldur-x"), 16, 9, 4}, __th_1)
+				return xaBeA64Emit([]any{alSym("blr"), 16}, __th_2)
+			}(),
+		)
+	} else {
+		panic("xa-be-a64: raw-direct call.clo requires <=8 GPR args and <=1 result")
 	}
 }
 

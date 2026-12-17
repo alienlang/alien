@@ -1404,10 +1404,45 @@ func xaAirM4bTrampMaskFromKept(cliMainP any, rtKept any, uRefs any, bcloRefs0 an
 			return m9
 		}
 	}()
-	if alTruthy(xaAirRtInListP("rt_has_avx512vl_dq", uRefs)) {
-		return (m10 | 8192)
+	cpP := alOr(
+		xaAirRtInListP("rt_w1f_u8_copy_fast", uRefs),
+		func() any {
+			return alOr(
+				xaSbHasP("rt_w1f_u8_copy_fast", rtKept),
+				func() any {
+					return alOr(
+						xaSbHasP("rt_w1f_u8_copy_avx", rtKept),
+						func() any {
+							return alOr(
+								xaSbHasP("rt_w1f_u8_copy_avx_ret", rtKept),
+								func() any {
+									return alOr(
+										xaSbHasP("rt_x64_u8_copy_avx512", rtKept),
+										func() any {
+											return xaSbHasP("rt_x64_u8_copy_fast", rtKept)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	m11 := func() any { if (alTruthy(cpP) || alTruthy(xaAirRtInListP("rt_has_avx512vl_dq", uRefs))) { return (m10 | 8192) }; return m10 }()
+	m12 := func() any {
+		if (alTruthy(xaSbHasP("rt_b_sys_time_ns", rtKept)) ||
+			alTruthy(xaAirRtInListP("rt_b_sys_time_ns", uRefs))) {
+			return (m11 | 16384)
+		} else {
+			return m11
+		}
+	}()
+	if alTruthy(cpP) {
+		return (m12 | 32768)
 	} else {
-		return m10
+		return m12
 	}
 }
 

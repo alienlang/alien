@@ -1023,10 +1023,37 @@ def xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0):
             al_truthy(xa_air_rt_in_list_p("rt_has_sse41", u_refs)))
         else m9
     )
-    if al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs)):
-        return (m10 | 8192)
+    cp_p = al_or(
+        xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", u_refs),
+        lambda: al_or(
+            xa_sb_has_p("rt_w1f_u8_copy_fast", rt_kept),
+            lambda: al_or(
+                xa_sb_has_p("rt_w1f_u8_copy_avx", rt_kept),
+                lambda: al_or(
+                    xa_sb_has_p("rt_w1f_u8_copy_avx_ret", rt_kept),
+                    lambda: al_or(
+                        xa_sb_has_p("rt_x64_u8_copy_avx512", rt_kept),
+                        lambda: xa_sb_has_p("rt_x64_u8_copy_fast", rt_kept)
+                    )
+                )
+            )
+        )
+    )
+    m11 = (
+        (m10 | 8192)
+        if (al_truthy(cp_p) or al_truthy(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs)))
+        else m10
+    )
+    m12 = (
+        (m11 | 16384)
+        if (al_truthy(xa_sb_has_p("rt_b_sys_time_ns", rt_kept)) or
+            al_truthy(xa_air_rt_in_list_p("rt_b_sys_time_ns", u_refs)))
+        else m11
+    )
+    if al_truthy(cp_p):
+        return (m12 | 32768)
     else:
-        return m10
+        return m12
 
 # Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 def xa_air_m4b_export_p(cmod, nm):

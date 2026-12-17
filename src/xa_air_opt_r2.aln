@@ -1939,25 +1939,27 @@
                            (let* ((wl1 (if (has tb1 cv) rest (cons (list fid (xa-air-r2u64-mti-edge-nf (xa-air-v-op-arg2 (nth 2 tas)) (xa-air-blk-params (vec-ref blocks fid)) nfv1) nfi1 nzt1 path1) rest)))
                                   (wl2 (if (has fb1 cv) wl1 (cons (list tid (xa-air-r2u64-mti-edge-nf (xa-air-v-op-arg2 (nth 1 tas)) (xa-air-blk-params (vec-ref blocks tid)) nfv1) nfi1 nzt1 path1) wl1))))
                              (xa-air-r2u64-must-trap-int wl2 blocks blkidx trap-nm (fx- fuel 1)))))) (t nil)))))))))))
-;; Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
-(def- xa-air-r2u64-tf-loop (rev-rpo (blocks vec) blkidx inst-tgts fact-m chg)
-  (if (null rev-rpo) (cons blocks chg)
+;; Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
+(def- xa-air-r2u64-tf-loop (rev-rpo (blocks vec) blkidx inst-tgts fact-m rep-m)
+  (if (null rev-rpo) rep-m
     (let* ((b (car rev-rpo)) (dm (xa-air-r2u64-match-diamond blocks b blkidx inst-tgts fact-m)) (tnm (if (null dm) nil
                   (let ((pnm (xa-air-v-param-name (nth (nth 4 dm) (xa-air-blk-params (vec-ref blocks (nth 3 dm)))))))
                     (xa-air-r2u64-must-trap-int (list (list (nth 3 dm) (put (map) pnm t) (map) (map) (map))) blocks blkidx nil 48)))))
-      (if (null tnm) (xa-air-r2u64-tf-loop (cdr rev-rpo) blocks blkidx inst-tgts fact-m chg)
+      (if (null tnm) (xa-air-r2u64-tf-loop (cdr rev-rpo) blocks blkidx inst-tgts fact-m rep-m)
         (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)) (tas (xa-air-term-args tm))
                (nblk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
                        (xa-air-mk-term "br" (list (nth 0 tas) (list 'blk-ref tnm nil) (nth 2 tas)) (xa-air-term-src tm) (xa-air-term-attrs tm))
                        (xa-air-blk-attrs blk))))
-          (xa-air-r2u64-tf-loop (cdr rev-rpo) (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (put (map) b nblk) nil) blkidx inst-tgts fact-m t))))))
+          (xa-air-r2u64-tf-loop (cdr rev-rpo) blocks blkidx inst-tgts fact-m (put rep-m b nblk)))))))
 ;; Sub-pass 1: redirects `i64-vec-ref` 61-bit overflow edges directly to `(trap (sym int))` when every path inevitably traps `int`.
 (def- xa-air-r2u64-trap-fold-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))) (if (fx< nb 4) fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
-             (r (xa-air-r2u64-tf-loop (reverse (nth 1 pri)) blocks blkidx (xa-air-dbp-inst-tgts-blks blocks 0 nb (map))
-                  (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))) nil)))
-        (if (not (cdr r)) fn (xa-air-opt-drop-dead-bp-fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car r)))))))))
+             (rep-m (xa-air-r2u64-tf-loop (reverse (nth 1 pri)) blocks blkidx (xa-air-dbp-inst-tgts-blks blocks 0 nb (map))
+                      (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))) (map))))
+        (if (fx= (map-len rep-m) 0) fn
+          (xa-air-opt-drop-dead-bp-fn (xa-air-opt-l-fn-core
+            (xa-air-opt-rebuild-fn fn (xa-air-opt-h-merge-blks blocks 0 nb rep-m nil)))))))))
 ;; Collects syntactic incoming edges `(from-bid . blk-ref-args)` per target block id from terminator ops.
 (def- xa-air-r2u64-in-ops (ops (b i64) blkidx acc)
   (if (null ops) acc (let* ((op (car ops)) (tg (xa-air-v-op-tag op))) (cond ((eq tg 'blk-ref)

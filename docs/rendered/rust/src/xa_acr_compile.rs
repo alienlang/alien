@@ -867,7 +867,7 @@ fn xa_acr_c_stage2_rt(u_refs: Val, cmod0b: Val, bclo_refs0: Val) -> Val {
     let rt_rforms = nth(1, raw);
     let rt_fn_lbl_map = nth(3, raw);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
-    let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None);
+    let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_mask(((if al_truthy(&(cli_main_p)) { 15359 } else { 15358 }) | (xa_air_m4b_tramp_mask_from_kept(cli_main_p, nth(4, raw), u_refs, bclo_refs0) & 32768))), None, None);
     let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(xa_elf_code_off(), None));
     let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
     let sst1 = (if stubs.is_none() { sst1a } else { xa_stream_add_ir(stubs, 4194304, sst1a) });
@@ -2535,11 +2535,18 @@ fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Va
     } else {
         t2b
     };
-    let t2c = if ((!((xa_air_rt_in_list_p("rt_x64_detect_sse41", refs)).is_none())) ||
-            (!((xa_air_rt_in_list_p("rt_x64_detect_sha_ni", refs)).is_none()))) {
-        xa_rt_x64_detect_sse41_onto(t2c0)
+    let t2c1 = if ((!((xa_air_rt_in_list_p("rt_x64_u8_copy_avx512", refs)).is_none())) ||
+            (!((xa_air_rt_in_list_p("rt_x64_u8_copy_fast", refs)).is_none())) ||
+            (!((xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", refs)).is_none()))) {
+        xa_rt_x64_u8_copy_avx512_onto(t2c0)
     } else {
         t2c0
+    };
+    let t2c = if ((!((xa_air_rt_in_list_p("rt_x64_detect_sse41", refs)).is_none())) ||
+            (!((xa_air_rt_in_list_p("rt_x64_detect_sha_ni", refs)).is_none()))) {
+        xa_rt_x64_detect_sse41_onto(t2c1)
+    } else {
+        t2c1
     };
     if ((!((xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none())) ||
         (!((xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs)).is_none()))) {
