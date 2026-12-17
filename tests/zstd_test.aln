@@ -386,9 +386,20 @@
          (reject "singleton Huffman-weight FSE" (z/decompress huff-sing) "zstd: invalid Huffman tree")
          rej-rfse ok-rfse2 ok-cf0 ok-cf1 ok-cf2 ok-fb ok-sb (block-limit-boundaries))))
 
+;; Regression (Opus M2): verifies zstd/decompress-range with surrounding junk bytes and invalid range bounds.
+(def- decompress-range-bounds () -> bool
+  (let* ((f1 (hex "28b52ffd200c6300005a"))
+         (wrap (cat "JUNK-PREFIX!" f1 "!JUNK-SUFFIX"))
+         (st 12) (en (fx+ 12 (len f1))))
+    (and (expect "decompress-range exact slice" (z/decompress-range wrap st en 1024 131072) "ZZZZZZZZZZZZ")
+         (reject "decompress-range negative start" (z/decompress-range wrap -1 en 1024 131072) "zstd: invalid input range")
+         (reject "decompress-range end > len" (z/decompress-range wrap st (fx+ (len wrap) 1) 1024 131072) "zstd: invalid input range")
+         (reject "decompress-range start > end" (z/decompress-range wrap en st 1024 131072) "zstd: invalid input range")
+         (reject "decompress-range empty range" (z/decompress-range wrap st st 1024 131072) "zstd: missing frame"))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

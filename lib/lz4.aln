@@ -58,11 +58,24 @@
                ((nb !u8-vec) (u8-vec-make (fx+ nc 48) 0)))
           (if (fx= o 0) nb (u8-vec-copy nb 0 dst 0 o))))))
 
-  ;; Copies exact slice s[p..end) into affine !u8-vec dst at offset o: one bulk copy for runs >= 64 bytes,
-  ;; otherwise 4-byte/1-byte inline steps.
+  ;; Copies exact slice s[p..end) into affine !u8-vec dst at offset o: AVX2 u8-vec-copy-str for bulk >= 256 B, zero-alloc u32 stores below.
   (def- copy-str-u8! ((dst !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
     (cond
-      ((fx>= (fx- end p) 64) (u8-vec-copy-str dst o (sub s p end)))
+      ((fx>= (fx- end p) 256) (u8-vec-copy-str dst o (sub s p end)))
+      ((fx<= (fx+ p 32) end)
+       (let* (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p)))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (bytes-u32-at s (fx+ p 8))))
+              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ o 12) (bytes-u32-at s (fx+ p 12))))
+              ((d4 !u8-vec) (u8-vec-set-u32 d3 (fx+ o 16) (bytes-u32-at s (fx+ p 16))))
+              ((d5 !u8-vec) (u8-vec-set-u32 d4 (fx+ o 20) (bytes-u32-at s (fx+ p 20))))
+              ((d6 !u8-vec) (u8-vec-set-u32 d5 (fx+ o 24) (bytes-u32-at s (fx+ p 24)))))
+         (copy-str-u8! (u8-vec-set-u32 d6 (fx+ o 28) (bytes-u32-at s (fx+ p 28))) (fx+ o 32) s (fx+ p 32) end)))
+      ((fx<= (fx+ p 16) end)
+       (let* (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p)))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (bytes-u32-at s (fx+ p 8)))))
+         (copy-str-u8! (u8-vec-set-u32 d2 (fx+ o 12) (bytes-u32-at s (fx+ p 12))) (fx+ o 16) s (fx+ p 16) end)))
       ((fx<= (fx+ p 4) end)
        (copy-str-u8! (u8-vec-set-u32 dst o (bytes-u32-at s p)) (fx+ o 4) s (fx+ p 4) end))
       ((fx< p end)
