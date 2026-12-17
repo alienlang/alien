@@ -2461,3 +2461,160 @@
       (add-ri 2 48) (add-ri 7 48) (add-ri 10 48) (add-ri 6 32) (add-ri 11 32)
       (sub-ri 9 4) (jcc "ne" "Lr5p_bil_lp")
       (mov-rr 0 8) (vzeroupper) (jmp 29))))
+
+;;; ============================================================================
+;;; 10. AVX-512VL+DQ (`vpmullq` / `vprolq`) Counted u64 Loop Fast Path
+;;; ============================================================================
+
+;; True when `tdag[i..n)` contains a 64-bit `mul` or non-32 `ror` that benefits from EVEX `vpmullq`/`vprolq`.
+(def- xa-be-x64-avx-evex-dag-p (tdag (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((nd (vec-ref tdag i)) (tag (car nd)))
+      (if (or (and (eq tag 'bin) (eq (nth 1 nd) 'mul))
+              (and (eq tag 'sh) (eq (nth 1 nd) 'ror) (not (fx= (nth 3 nd) 32)) (not (fx= (nth 3 nd) 0))))
+        t (xa-be-x64-avx-evex-dag-p tdag (fx+ i 1) n)))))
+
+;; Allocate `cnt` sequential YMM register vectors for `xs` starting at `nxt`, returning `(list vec-list next-ymm)`.
+(def- xa-be-x64-avx-evex-alloc-n (xs (cnt i64) (nxt i64) acc)
+  (if (fx<= cnt 0) (list (reverse acc) nxt)
+    (let ((r (xa-be-x64-avx-alloc-seq xs nxt nil)))
+      (xa-be-x64-avx-evex-alloc-n xs (fx- cnt 1) (nth 1 r) (cons (nth 0 r) acc)))))
+
+;; Assign EVEX pinned YMMs (zero `mhi-m`, `nv` IV groups, `na` acc groups); slot 1 is `'evex` to signal EVEX emission.
+(def- xa-be-x64-avx-evex-alloc-pins (plan info (nv i64) (na i64))
+  (let* ((iv-vecs (nth 1 plan)) (inv-consts (nth 2 plan)) (acc-roots (nth 3 plan)) (ivs (nth 4 plan))
+         (ones-p (nth 2 info)) (zero-p (nth 3 info))
+         (r0 (xa-be-x64-avx-alloc-seq inv-consts 2 nil)) (n0 (nth 1 r0))
+         (ones-y (if ones-p n0 -1)) (n1 (if ones-p (fx+ n0 1) n0))
+         (zero-y (if zero-p n1 -1)) (n2 (if zero-p (fx+ n1 1) n1))
+         (rd (xa-be-x64-avx-alloc-map (xa-air-wproof-term-idxs ivs nil) n2 (map)))
+         (ri (xa-be-x64-avx-evex-alloc-n iv-vecs nv (nth 1 rd) nil))
+         (ra (xa-be-x64-avx-evex-alloc-n acc-roots na (nth 1 ri) nil))
+         (end-y (nth 1 ra)))
+    (if (fx> end-y 16) nil
+      (let ((fys (xa-be-x64-avx-free-list end-y nil)))
+        (list (vec (nth 0 r0) 'evex ones-y zero-y (nth 0 rd) (car (nth 0 ri)) nil (car (nth 0 ra)) nil fys)
+              (nth 0 ri) (nth 0 ra) fys)))))
+
+;; Chain `iv[g] = iv[g-1] + D` for `g..nv-1` on IV-vector index `i`.
+(def- xa-be-x64-avx-evex-pack-chain (gs (i i64) (yprev i64) (yd i64) acc)
+  (if (null gs) acc
+    (let ((yg (vec-ref (car gs) i)))
+      (xa-be-x64-avx-evex-pack-chain (cdr gs) i yg yd (cons (list 172 yg yprev yd) acc)))))
+
+;; Pack `nv` sequential 4-lane IV vectors `iv0..iv(nv-1)` starting at `pack4(r)` (+D when `shift0-p`).
+(def- xa-be-x64-avx-evex-pack-ivs (iv-vecs (i i64) iv-groups delta-m shift0-p tmp acc)
+  (if (null iv-vecs)
+    acc
+    (let* ((ivk (car iv-vecs))
+           (r (nth 0 ivk))
+           (y0 (vec-ref (car iv-groups) i))
+           (yd (get delta-m r))
+           (a1 (xa-be-x64-avx-pack4 y0 r (nth 1 ivk) (nth 2 ivk) (nth 3 ivk) (nth 4 ivk) tmp acc)))
+      (->> (if shift0-p (cons (list 172 y0 y0 yd) a1) a1)
+        (xa-be-x64-avx-evex-pack-chain (cdr iv-groups) i y0 yd)
+        (xa-be-x64-avx-evex-pack-ivs (cdr iv-vecs)
+          (fx+ i 1)
+          iv-groups
+          delta-m
+          shift0-p
+          tmp)))))
+
+;; Initialize all accumulator groups in `acc-groups` to their reduction identities.
+(def- xa-be-x64-avx-evex-init-accs (acc-roots acc-groups acc)
+  (if (null acc-groups) acc
+    (xa-be-x64-avx-evex-init-accs acc-roots (cdr acc-groups)
+      (xa-be-x64-avx-emit-acc-inits acc-roots 0 (car acc-groups) acc))))
+
+;; Tree-merge 1, 2, or 4 accumulator groups into group 0.
+(def- xa-be-x64-avx-evex-merge-accs (acc-roots acc-groups acc)
+  (let ((n (xa-list-len acc-groups)))
+    (cond
+      ((fx= n 4)
+       (xa-be-x64-avx-merge-accs acc-roots 0 (nth 0 acc-groups) (nth 1 acc-groups)
+         (xa-be-x64-avx-merge-accs acc-roots 0 (nth 1 acc-groups) (nth 3 acc-groups)
+           (xa-be-x64-avx-merge-accs acc-roots 0 (nth 0 acc-groups) (nth 2 acc-groups) acc))))
+      ((fx= n 2) (xa-be-x64-avx-merge-accs acc-roots 0 (nth 0 acc-groups) (nth 1 acc-groups) acc))
+      (t acc))))
+
+;; Emit common EVEX preheader (constants with zero `mhi`, masks, `1*D` deltas, packed IVs, scaled deltas, acc inits).
+(def- xa-be-x64-avx-evex-pre (plan pins iv-groups acc-groups shift0-p (scale-k i64) tmp acc)
+  (->> acc
+    (xa-be-x64-avx-emit-consts (nth 2 plan) 0 (vec-ref pins 0) nil tmp)
+    (xa-be-x64-avx-emit-v256-masks pins)
+    (xa-be-x64-avx-emit-deltas1 (nth 4 plan) (vec-ref pins 4) tmp)
+    (xa-be-x64-avx-evex-pack-ivs (nth 1 plan)
+      0
+      iv-groups
+      (vec-ref pins 4)
+      shift0-p
+      tmp)
+    (xa-be-x64-avx-scale-deltas (nth 4 plan) (vec-ref pins 4) scale-k)
+    (xa-be-x64-avx-evex-init-accs (nth 3 plan) acc-groups)))
+
+;; Emit forward EVEX DAG instruction lists for IV groups `g..nv-1` folding into `acc-groups[g mod na]`.
+(def- xa-be-x64-avx-evex-dags (plan info pins iv-groups acc-groups (g i64) (na i64) fys acc)
+  (if (null iv-groups) (reverse acc)
+    (let ((d (xa-be-x64-avx-emit-v256-dag plan info pins (car iv-groups) (vec-ref pins 4)
+               (nth (fxmod g na) acc-groups) fys nil)))
+      (if (null d) nil (xa-be-x64-avx-evex-dags plan info pins (cdr iv-groups) acc-groups (fx+ g 1) na fys (cons (reverse d) acc))))))
+
+;; Build the fallback tail starting at `l-avx2`: existing AVX2+scalar loop when present, else scalar `orig-rev`.
+(def- xa-be-x64-avx-evex-tail (avx orig-rev l-avx2)
+  (if (null avx)
+    (cons (list 0 l-avx2) (xa-be-x64-avx-retarget-sc orig-rev l-avx2))
+    (cons (list 0 l-avx2) (cdr (car avx)))))
+
+;; Build Pure 256-bit EVEX loop (`nv` = 4, 2, or 1 groups, `nr` = 1 or 2 rounds/iter) using 1-insn `vpmullq`/`vprolq`.
+(def- xa-be-x64-avx-evex-pure-nv (l-hdr latch plan info orig-rev tmp avx cmod (nv i64) (nr i64))
+  (let* ((kind (nth 0 latch)) (cnt (nth 1 latch)) (step (nth 2 latch)) (lim (nth 3 latch)) (u (nth 5 plan))
+         (scale-k (case u (4 nv) (2 2) (else 4))) (vs-raw (* (* nr scale-k) step)) (vstep (fx* (fx* nr scale-k) step))
+         (lim-ok (and (xa-be-x64-i32-fits vs-raw)
+                      (xa-be-x64-i32-fits (* 4 vs-raw))
+                      (xa-be-x64-i32-fits (- 0 (* 4 vs-raw)))
+                      (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim vs-raw))))))
+    (if (not lim-ok) nil
+      (let* ((ap4 (if (fx= nv 4) (xa-be-x64-avx-evex-alloc-pins plan info 4 4) nil))
+             (ap (if (and (not (null ap4)) (fx>= (xa-list-len (nth 3 ap4)) 4)) ap4
+                   (xa-be-x64-avx-evex-alloc-pins plan info nv (if (fx= nv 4) 2 nv)))))
+        (if (null ap) nil
+          (let* ((pins (nth 0 ap)) (iv-gs (nth 1 ap)) (acc-gs (nth 2 ap)) (na (xa-list-len acc-gs))
+                 (vs (xa-be-x64-avx-evex-dags plan info pins iv-gs acc-gs 0 na (nth 3 ap) nil)))
+            (if (null vs) nil
+              (let* ((al (xa-be-x64-avx-alloc-lbls 2 cmod nil)) (ls (car al)) (cm1 (cdr al))
+                     (l-evex (nth 0 ls)) (l-avx2 (nth 1 ls))
+                     (a0 (xa-be-x64-avx-emit-guard kind cnt vstep lim tmp l-avx2 (list (list 0 l-hdr))))
+                     (a1 (cons (list 5 "e" l-avx2) (cons (list 28 tmp tmp) (cons (list 16 tmp "rt_has_avx512vl_dq") a0))))
+                     (a2 (xa-be-x64-avx-evex-pre plan pins iv-gs acc-gs nil scale-k tmp a1))
+                     (a3 (xa-be-x64-avx-emit-bias kind cnt vstep lim tmp a2))
+                     (b0 (xa-be-x64-avx-evex-cat-vs vs (cons (list 0 l-evex) (cons '(191) a3))))
+                     (a4 (if (fx= nr 2) (xa-be-x64-avx-evex-cat-vs vs b0) b0))
+                     (a5 (xa-be-x64-avx-emit-latch kind cnt vstep lim tmp l-evex a4))
+                     (a6 (xa-be-x64-avx-evex-merge-accs (nth 3 plan) acc-gs a5))
+                     (a7 (xa-be-x64-avx-hreduce-accs (nth 3 plan) 0 (nth 0 acc-gs) tmp a6))
+                     (a8 (cons '(105) (xa-be-x64-avx-recover-ivs (nth 4 plan) (nth 1 plan) (nth 0 iv-gs) tmp a7)))
+                     (a9 (xa-be-x64-avx-emit-unbias kind cnt vstep a8)))
+                (cons (xa-rev-prepend a9 (xa-be-x64-avx-evex-tail avx orig-rev l-avx2)) cm1)))))))))
+
+;; Prepend a list of forward instruction lists `vs` onto reversed accumulator `acc`.
+(def- xa-be-x64-avx-evex-cat-vs (vs acc)
+  (if (null vs) acc (xa-be-x64-avx-evex-cat-vs (cdr vs) (xa-rev-prepend (car vs) acc))))
+
+;; Wrap counted u64 loop result `avx` with an `rt_has_avx512vl_dq`-guarded pure 256-bit EVEX fast path (`vpmullq`/`vprolq`).
+(def xa-be-x64-avx-try-evex (l-hdr latch plan info orig-rev tmp avx cmod)
+  (let ((tdag (nth 0 plan)))
+    (if (not (xa-be-x64-avx-evex-dag-p tdag 0 (vec-len tdag)))
+      avx
+      (let* ((cm0 (if (null avx) cmod (cdr avx)))
+             (u4 (fx= (nth 5 plan) 4))
+             (nr (if (and u4 (fx<= (vec-len tdag) 6)) 2 1))
+             (r1 (if u4 (xa-be-x64-avx-evex-pure-nv l-hdr latch plan info orig-rev tmp avx cm0 4 nr) nil))
+             (r2 (cond ((not (null r1)) r1)
+                       ((and u4 (fx= nr 2)) (xa-be-x64-avx-evex-pure-nv l-hdr latch plan info orig-rev tmp avx cm0 4 1))
+                       (t nil)))
+             (r3 (cond ((not (null r2)) r2)
+                       (u4 (xa-be-x64-avx-evex-pure-nv l-hdr latch plan info orig-rev tmp avx cm0 2 1))
+                       (t nil)))
+             (r4 (if (not (null r3)) r3
+                   (xa-be-x64-avx-evex-pure-nv l-hdr latch plan info orig-rev tmp avx cm0 1 1))))
+        (if (null r4) avx r4)))))

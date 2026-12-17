@@ -1918,9 +1918,9 @@
      (cond
        ((equal opstr "v.add")
         (cond ((equal ety "f64") 108) ((equal ety "f32") 123) ((equal ety "i32") 129) ((equal ety "i64") 172) (t nil)))
-       ((equal opstr "v.sub") (cond ((equal ety "f64") 212) ((equal ety "i32") 273) (t nil)))
+       ((equal opstr "v.sub") (cond ((equal ety "f64") 212) ((equal ety "i32") 273) ((equal ety "i64") 249) (t nil)))
        ((equal opstr "v.mul")
-        (cond ((equal ety "f64") 109) ((equal ety "f32") 124) ((equal ety "i32") 130) (t nil)))
+        (cond ((equal ety "f64") 109) ((equal ety "f32") 124) ((equal ety "i32") 130) ((equal ety "i64") 'vpmulq) (t nil)))
        ((equal opstr "v.div") (if (equal ety "f64") 213 nil))
        ((equal opstr "v.cmpeq") (cond ((equal ety "i8") 131) ((equal ety "f64") 'vcmpeqpd) (t nil)))
        ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 268) ((equal ety "i32") 269) ((equal ety "i64") 277) ((equal ety "f64") 'vcmpgtpd) (t nil)))
@@ -1946,6 +1946,46 @@
              (s0 (if f0 st (xa-be-x64-emit (list 128 5 tmp3 t0) st)))
              (s1 (->> s0 (xa-be-x64-emit (list 277 t0 ca cb)) (xa-be-x64-emit (list 278 dx bx ax t0)))))
         (if f0 s1 (xa-be-x64-emit (list 127 t0 5 tmp3) s1))))))
+
+;; True in O(1) when high XMM/YMM `x` (`>= 8`) is unused across the non-ISR SysV fn (bits 16..23 = 1<<(x+8), bit 24 valid).
+(def- xa-be-x64-xmm-hi-unused-p (fr (x i64)) -> bool
+  (and (fx>= x 8) (xa-be-x64-xmm-free-p fr 15) (fx> (vec-len fr) 26)
+       (let ((fl (vec-ref fr 26)))
+         (and (numberp fl) (not (fx= (fxand fl 16777216) 0))
+              (fx= (fxand fl (fxshl 1 (fx+ x 8))) 0)))))
+
+;; Register-resident 32-byte `(vec i64 4)` `v.mul` via exact 3-`vpmuludq` AVX2 sequence:
+;; `lo*lo + ((lo*hi + hi*lo) << 32)` mod 2^64 (reuses `dx` when distinct from `ax`/`bx`, saves live temps in `tmp3`/`tmp1`).
+(def- xa-be-x64-v-fast-i64-mul (dx ax bx fr st)
+  (let* ((same-ab (fx= ax bx))
+         (reuse-dx (and (not (fx= dx ax)) (not (fx= dx bx))))
+         (need-t1 (and (not same-ab) (not reuse-dx)))
+         (t0 (xa-be-x64-pick-xmm-temp fr (list dx ax bx)))
+         (t1 (if need-t1 (xa-be-x64-pick-xmm-temp fr (list dx ax bx t0)) dx))
+         (f0 (xa-be-x64-xmm-free-p fr t0))
+         (f1 (or (not need-t1) (xa-be-x64-xmm-free-p fr t1) (xa-be-x64-xmm-hi-unused-p fr t1)))
+         (tmp3 (xa-be-x64-fr-tmp3 fr))
+         (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (s0 (if f0 st (xa-be-x64-emit (list 128 5 tmp3 t0) st)))
+         (s1 (if f1 s0 (xa-be-x64-emit (list 128 5 tmp1 t1) s0)))
+         (s2 (if same-ab
+               (->> s1
+                 (xa-be-x64-emit (list 255 t0 ax 177))
+                 (xa-be-x64-emit (list 251 t0 t0 ax))
+                 (xa-be-x64-emit (list 254 t0 t0 33))
+                 (xa-be-x64-emit (list 251 dx ax ax))
+                 (xa-be-x64-emit (list 172 dx dx t0)))
+               (->> s1
+                 (xa-be-x64-emit (list 255 t0 ax 177))
+                 (xa-be-x64-emit (list 255 t1 bx 177))
+                 (xa-be-x64-emit (list 251 t0 t0 bx))
+                 (xa-be-x64-emit (list 251 t1 t1 ax))
+                 (xa-be-x64-emit (list 172 t0 t0 t1))
+                 (xa-be-x64-emit (list 254 t0 t0 32))
+                 (xa-be-x64-emit (list 251 dx ax bx))
+                 (xa-be-x64-emit (list 172 dx dx t0)))))
+         (s3 (if f1 s2 (xa-be-x64-emit (list 127 t1 5 tmp1) s2))))
+    (if f0 s3 (xa-be-x64-emit (list 127 t0 5 tmp3) s3))))
 
 ;; Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
 ;; `a op b` in place when dst = a, after a register copy when dst is distinct, and commuted for integer lanes or the
@@ -1976,6 +2016,7 @@
          ((eq opc 'vcmpgtpd) (xa-be-x64-emit (list 270 dx bx ax 1) st))
          ((eq opc 'vpmaxsq) (xa-be-x64-v-fast-i64-minmax nil dx ax bx fr st))
          ((eq opc 'vpminsq) (xa-be-x64-v-fast-i64-minmax t dx ax bx fr st))
+         ((eq opc 'vpmulq) (xa-be-x64-v-fast-i64-mul dx ax bx fr st))
          (t (xa-be-x64-emit (list opc dx ax bx) st))))
       ((fx= dx ax) (xa-be-x64-emit (list opc dx bx) st))
       ((not (fx= dx bx)) (->> st (xa-be-x64-emit (list 152 dx ax)) (xa-be-x64-emit (list opc dx bx))))
