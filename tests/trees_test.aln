@@ -302,6 +302,45 @@
                      (f64= (thist/tree-score (f64-vec-from-list (list ninf 2.5 0.0 0.0)) (f64-vec-make 4 0.0) 0 0) 2.5))))
     (and ok-bins ok-tie ok-ts)))
 
+;; Pins algebraic regression scan against subnormal gap/s false-pruning at tiny gradients and huge lambda2.
+(def- fill-subnorm-x ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((f0 (if (fx< i 70) 0.0 1.0))
+           (f1 (if (fx< i 11) 0.0 1.0))
+           ((v1 !f64-vec) (f64-vec-set v (fx* i 2) f0)))
+      (fill-subnorm-x (f64-vec-set v1 (fx+ (fx* i 2) 1) f1) (fx+ i 1) n))))
+
+(def- fill-subnorm-g ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((val (cond
+                 ((fx< i 11) (f64/ 2.6143220128363413e-157 11.0))
+                 ((fx< i 70) (f64/ (f64- 1.6557573716768932e-156 2.6143220128363413e-157) 59.0))
+                 (t (f64/ (f64- 2.361992852028594e-156 1.6557573716768932e-156) 30.0)))))
+      (fill-subnorm-g (f64-vec-set v i val) (fx+ i 1) n))))
+
+(def- iota-i32 ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) v (iota-i32 (i32-vec-set v i i) (fx+ i 1) n)))
+
+(def- subnormal-fast-scan? () -> bool
+  (let* ((rows 100)
+         (x (fill-subnorm-x (f64-vec-make (fx* rows 2) 0.0) 0 rows))
+         (bins (tbins/bin-matrix x rows 2))
+         (g (fill-subnorm-g (f64-vec-make rows 0.0) 0 rows))
+         (rids (iota-i32 (i32-vec-make rows 0) 0 rows))
+         (opts (thist/make-gbdtoptions 1 1 2 1 1.0 0.0 0.0))
+         (bt (car (thist/build-tree-reg bins g rids rows 2 opts (f64-vec-make rows 0.0))))
+         ;; 6-row huge-lambda2 pin (`max-grad = 1.7706e-109 > 1e-130`, `lambda2 = 1.3637e52`): `gap/s` is subnormal,
+         ;; so removing the `q > 1e-290` guard in `reg-ke` falsely prunes the winning split and returns a leaf.
+         (x6 (f64-vec-from-list (list 1.0 2.0 1.0 2.0 0.0 0.0)))
+         (b6 (tbins/bin-matrix x6 6 1))
+         (g6 (f64-vec-from-list (list 1.7706e-109 0.0 0.0 0.0 -1.7706e-113 0.0)))
+         (r6 (iota-i32 (i32-vec-make 6 0) 0 6))
+         (o6 (thist/make-gbdtoptions 1 1 2 1 1.0 1.3637e52 0.0))
+         (bt6 (car (thist/build-tree-reg b6 g6 r6 6 1 o6 (f64-vec-make 6 0.0)))))
+    (and (fx= (i32-vec-ref (thist/builttree-cfeats bt) 0) 1)
+         (fx= (i32-vec-len (thist/builttree-splits bt6)) 3)
+         (fx>= (i32-vec-ref (thist/builttree-splits bt6) 0) 0))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
@@ -313,4 +352,5 @@
     ((not (bucket-ties?)) (error "KD leaf ties and tiny radius"))
     ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
     ((not (bins-and-hist-edge?)) (error "bins sort-merge and hist tie-break"))
+    ((not (subnormal-fast-scan?)) (error "subnormal algebraic scan pruning"))
     (t "ALL_TESTS_PASSED")))

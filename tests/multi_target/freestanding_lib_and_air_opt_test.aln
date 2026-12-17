@@ -6703,6 +6703,130 @@
                              " st_err=" (at st 2)
                              " irv=" (str (at irv 0)) ":" (at irv 1) " " (at irv 2))) 1))))
 
+;; Generate a 34-local pure-scalar freestanding helper whose frame exceeds 128 B so `[rbp+disp32]->[rsp+disp8]` fires.
+(def- mk-r2s-fs-body ((j i64) (k i64) (acc str)) -> str
+  (if (fx>= j k) acc
+    (let* ((p1 (cat "v" (str (fx- j 1))))
+           (p2 (if (fx= j 1) "b" (cat "v" (str (fx- j 2))))))
+      (mk-r2s-fs-body (fx+ j 1) k
+        (cat acc (cat " (v" (cat (str j) (cat " (fxxor (fxshr " (cat p1 (cat " 1) (fxor " (cat p2 (cat " " (cat (str j) ")))\n")))))))))))))
+
+(def- mk-r2s-fs-rev ((j i64) (k i64) (acc str)) -> str
+  (if (fx< j 0) acc
+    (let ((ri (fx- (fx- k 1) j)) (rp (fx- (fx- k 2) j)))
+      (mk-r2s-fs-rev (fx- j 1) k
+        (cat acc (cat " (r" (cat (str ri) (cat " (fxxor (fxshr r" (cat (str rp) (cat " 1) v" (cat (str j) "))\n")))))))))))
+
+;; Run one synthetic x86-64 MIR helper through `xa-obj-fs-x64-audit-ir` and check expected verdict (`"t"` or `"nil"`).
+(def- check-fs-audit-case ((ir-sexp str) (want str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-obj-fs-x64-audit-ir" "--args" (cat "(" ir-sexp ")")) "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))))
+
+;; Verify positive control and negative reject paths of the freestanding x86-64 `[rsp+disp]` CFG/store audit.
+(def- run-r2s-fs-audit-neg-tests () -> bool !exec
+  (and
+    ;; Positive control: `push rbx; sub rsp, 16` (`foff=24`), store `[rsp+8]` (`[rbp-16]`, disjoint from `rbx` at `-8`).
+    (check-fs-audit-case
+      "((0 \"fs_ok\") (18 5) (1 5 4) (18 3) (12 4 16) (3 4 8 0) (2 3 5 -8) (1 4 5) (19 5) (21))" "t")
+    ;; Negative: negative `[rsp-8]` displacement below stack pointer.
+    (check-fs-audit-case
+      "((0 \"fs_neg_disp\") (18 5) (1 5 4) (18 3) (12 4 16) (3 4 -8 0) (2 3 5 -8) (1 4 5) (19 5) (21))" "nil")
+    ;; Negative: oversized `[rsp+24]` store hitting saved `rbp` at `[rbp+0]`.
+    (check-fs-audit-case
+      "((0 \"fs_hit_rbp\") (18 5) (1 5 4) (18 3) (12 4 16) (3 4 24 0) (2 3 5 -8) (1 4 5) (19 5) (21))" "nil")
+    ;; Negative: `[rsp+16]` store overlapping saved callee-save `rbx` at `[rbp-8]`.
+    (check-fs-audit-case
+      "((0 \"fs_hit_csave\") (18 5) (1 5 4) (18 3) (12 4 16) (3 4 16 0) (2 3 5 -8) (1 4 5) (19 5) (21))" "nil")
+    ;; Negative: CFG join with mismatched `foff` (`sub rsp, 16` vs `sub rsp, 32`).
+    (check-fs-audit-case
+      "((0 \"fs_join_foff\") (28 7 7) (5 \"e\" \"fs_b2\") (18 5) (1 5 4) (12 4 16) (7 \"fs_j\") (0 \"fs_b2\") (18 5) (1 5 4) (12 4 32) (0 \"fs_j\") (3 4 0 0) (1 4 5) (19 5) (21))" "nil")
+    ;; Negative: `push` after `sub rsp, 16` forbidden in canonical prologue.
+    (check-fs-audit-case
+      "((0 \"fs_push_sub\") (18 5) (1 5 4) (12 4 16) (18 3) (3 4 0 0) (2 3 5 -24) (1 4 5) (19 5) (21))" "nil")
+    ;; Negative: partial byte store `(39 4 16 0)` overlapping saved `rbx` slot.
+    (check-fs-audit-case
+      "((0 \"fs_part_csave\") (18 5) (1 5 4) (18 3) (12 4 16) (39 4 16 0) (2 3 5 -8) (1 4 5) (19 5) (21))" "nil")))
+
+;; True when `readelf --debug-dump=info` output `di` defines variable `nm` with a following `DW_AT_location`.
+(def- dwarf-var-has-loc-p ((di str) (nm str)) -> bool
+  (let ((i (string-find di (cat ": " nm "\n") 0)))
+    (if (fx< i 0) nil
+      (let* ((loc (string-find di "DW_AT_location" i))
+             (nxt (string-find di "DW_TAG_" (fx+ i 1))))
+        (and (fx>= loc 0) (or (fx< nxt 0) (fx< loc nxt)))))))
+
+;; Verify (1) x86-64 `--lib --freestanding` large-frame helpers accept `[rsp+disp8]` spills with 0 undefs and live C exec,
+;; (2) freestanding helper audit rejects forged `[rsp+disp]`/join/push-after-sub IR, and
+;; (3) `-g` DWARF preserves deep-frame local variables (`l21..l23`) with `DW_AT_location` and bit-identical `-O2` `.text`.
+(def- run-r2s-fs-and-dwarf-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-fs (cat work "/r2s_fs_big.aln"))
+         (o-fs (cat work "/r2s_fs_big.o"))
+         (c-fs (cat work "/r2s_fs_big.c"))
+         (b-fs (cat work "/r2s_fs_big_bin"))
+         (f-dw (cat work "/r2s_dwarf_big.aln"))
+         (b-dw0 (cat work "/r2s_dwarf_big_o2"))
+         (b-dw (cat work "/r2s_dwarf_big"))
+         (src-fs (cat "(def- big-loop ((i i64) (acc i64)) -> i64\n"
+                   (cat "  (let* ((a (fxand acc 65535)) (b (fxand i 65535)) (v0 (fxxor a b))\n"
+                     (cat (mk-r2s-fs-body 1 34 "")
+                       (cat " (r0 v33)\n"
+                         (cat (mk-r2s-fs-rev 32 34 "")
+                           ") (if (fx= i 0) (if (fx= r33 0) acc acc) (big-loop (fxshr i 1) r33))))\n"
+                           "(def big-fold () -> i64 (big-loop 1024 42))\n"
+                           "(export-c \"r2s_big_fold\" big-fold () -> i64)\n"))))))
+         (src-dw (cat "(def c12 (a b c d e f g h k m n p) (list a b c d e f g h k m n p))\n"
+                      "(def big-gc (a b)\n"
+                      "  (let* ((l0 (cons a b)) (l1 (cons l0 a)) (l2 (cons l1 b)) (l3 (cons l2 l0))\n"
+                      "         (l4 (cons l3 l1)) (l5 (cons l4 l2)) (l6 (cons l5 l3)) (l7 (cons l6 l4))\n"
+                      "         (l8 (cons l7 l5)) (l9 (cons l8 l6)) (l10 (cons l9 l7)) (l11 (cons l10 l8))\n"
+                      "         (l12 (cons l11 l9)) (l13 (cons l12 l10)) (l14 (cons l13 l11)) (l15 (cons l14 l12))\n"
+                      "         (l16 (cons l15 l13)) (l17 (cons l16 l14)) (l18 (cons l17 l15)) (l19 (cons l18 l16))\n"
+                      "         (l20 (cons l19 l17)) (l21 (cons l20 l18)) (l22 (cons l21 l19)) (l23 (cons l22 l20))\n"
+                      "         (z (c12 l0 l2 l4 l6 l8 l10 l12 l14 l16 l18 l20 l22))\n"
+                      "         (z2 (c12 l1 l3 l5 l7 l9 l11 l13 l15 l17 l19 l21 l23))) (cons z z2)))\n"
+                      "(def main () -> i64 (length (car (big-gc 1 2))))\n"))
+         (_ (write-file f-fs src-fs))
+         (_ (write-file f-dw src-dw))
+         (rf (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2"
+                                "--lib-prefix" "r2s_" "--file" f-fs "--out-obj" o-fs) ""))
+         (u (if (fx= (at rf 0) 0) (count-undef-syms o-fs) -1))
+         (cc (sh/which "cc"))
+         (ok-fs
+           (cond
+             ((not (and (fx= (at rf 0) 0) (fx= u 0))) nil)
+             ((null cc) t)
+             (t
+              (let* ((_ (write-file c-fs "extern int r2s_alien_lib_init(void);\nextern long long r2s_big_fold(void);\nint main(void){ if(r2s_alien_lib_init()!=0) return 1; return r2s_big_fold() >= 0 ? 0 : 2; }\n"))
+                     (lr (sh/exec-cmd (list cc "-O2" c-fs o-fs "-o" b-fs) ""))
+                     (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list b-fs) "") (vec 1 "" ""))))
+                (fx= (at rr 0) 0)))))
+         (ok-neg (run-r2s-fs-audit-neg-tests))
+         (rd0 (sh/exec-cmd (list "build/alien" "--file" f-dw "-O2" "--out-elf" b-dw0) ""))
+         (rd (sh/exec-cmd (list "build/alien" "--file" f-dw "-O2" "-g" "--out-elf" b-dw) ""))
+         (re (sh/which "readelf"))
+         (ok-dw
+           (cond
+             ((not (and (fx= (at rd0 0) 0) (fx= (at rd 0) 0))) nil)
+             ((not (fx= (at (sh/exec-cmd (list b-dw) "") 0) 0)) nil)
+             (t
+              (let* ((e0 (read-file b-dw0))
+                     (e1 (read-file b-dw))
+                     (n0 (string-length e0))
+                     (img-eq (and (fx> n0 64) (fx>= (string-length e1) n0)
+                                  (equal (substring e0 64 n0) (substring e1 64 n0)))))
+                (cond
+                  ((not img-eq) nil)
+                  ((null re) t)
+                  (t
+                   (let ((di (sh/exec-cmd (list re "--debug-dump=info" b-dw) "")))
+                     (and (fx= (at di 0) 0)
+                          (dwarf-var-has-loc-p (at di 1) "l21")
+                          (dwarf-var-has-loc-p (at di 1) "l22")
+                          (dwarf-var-has-loc-p (at di 1) "l23"))))))))))
+    (if (and ok-fs ok-neg ok-dw)
+      (progn (print "[PASS] r2s [rsp+disp8] freestanding large-frame helper + audit negs + -g DWARF deep locals (l21..l23) & .text identity") 0)
+      (progn (print-err (cat "[FAIL] r2s fs/dwarf: fs=" (str (at rf 0)) " u=" (str u) " neg=" (str ok-neg) " dw0=" (str (at rd0 0)) " dw=" (str (at rd 0)) " " (at rd 2))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -6768,7 +6892,8 @@
          (rs5b (run-shared-i64-trap-leaf-regress-tests work))
          (r219 (run-swing219-opt-regress-tests work))
          (reb (run-r5ai-eb-sar-hoist-tests))
+         (rr2s (run-r2s-fs-and-dwarf-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 reb)))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb rr2s))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
