@@ -2644,7 +2644,7 @@
          (a1 (if (null tmp64) a0 (xa-obj-wasm-local-tee tmp64 a0)))
          (a2 (xa-be-wasm-asm a1 (gget (xa-be-wasm-g-lim 16)) (op 86) (xa-obj-wasm-br-if 0)))
          (a3 (if (null tmp64) (xa-be-wasm-asm a2 (lget vl) (i64 4101) (op 125)) (xa-obj-wasm-local-get tmp64 a2))))
-    (xa-be-wasm-asm a3 (op 167) (ltee ti) (mem 41 3 4096) (i64 248) (op 131) (i64 sub) (op 82) (xa-obj-wasm-br-if 0))))
+    (xa-be-wasm-asm a3 (op 167) (ltee ti) (mem 45 0 4096) (i32 248) (op 113) (i32 sub) (op 71) (xa-obj-wasm-br-if 0))))
 
 ;; Emit nursery-first short-circuited writable check (`os`/`ob` loaded only on cold nursery miss).
 (def- xa-be-wasm-tv-writable (vl tmp64 ns ne os ob)
