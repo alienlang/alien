@@ -150,7 +150,7 @@
   (let ((p5 '((fbm i64) (dp i64) (rp i64) (pp i64) (rb i64))))
     (xa-air-rt-w1r5-hw-stubs-loop
       (xa-air-rt-tmpl-s1
-        '(("rt_r5_png_unfilter_hw" $x0 t) ("rt_r5_media_ext_hw" $x0 ()) ("rt_r5_inflate_hw" $x0 ())
+        '(("rt_r5_png_unfilter_hw" $x0 t) ("rt_r5_media_ext_hw" $x0 ()) ("rt_r5_resize_hw" $x0 ()) ("rt_r5_inflate_hw" $x0 ())
            ("rt_r5_color_hw" $x0 ()) ("rt_r5_jdec_hw" $x0 ()) ("rt_r5_jenc_hw" $x0 ())
            ("rt_r5_vp8l_xform_hw" ((opm i64) (dp i64) (pp i64) (px i64)) t)
            ("rt_r5_idct8x8_hw" ((dp i64) (stride4 i64) (cp i64) (mode i64)) t)
@@ -195,6 +195,112 @@
                        (set! r (+ x pr))))))))
            (store i8 (i64->ptr dp) i (trunc i8 r)))
          (set! i (+ i 1))))))
+
+;; 64-bit SWAR fallback for flt=12 bpp=5 (4x4 RGBA box downscale; unrolled on windows/wasm32/aarch64, compact 1x SWAR on portable).
+(def- xa-air-rt-w1r5-box4x4-sw-routine ()
+  (let ((swar4
+          '(let* ((m i64 71777214294589695)
+                  (r0 i64 rp) (r1 i64 (+ rp ss)) (r2 i64 (+ r1 ss)) (r3 i64 (+ r2 ss)))
+             (while (u< dp end)
+               (let* ((a0 i64 (load i64 (i64->ptr r0) 0)) (a1 i64 (load i64 (i64->ptr r0) 8))
+                      (rb_s i64 (+ (and a0 m) (and a1 m)))
+                      (ga_s i64 (+ (and (shr a0 8) m) (and (shr a1 8) m)))
+                      (b0 i64 (load i64 (i64->ptr r1) 0)) (b1 i64 (load i64 (i64->ptr r1) 8))
+                      (rb_s2 i64 (+ rb_s (+ (and b0 m) (and b1 m))))
+                      (ga_s2 i64 (+ ga_s (+ (and (shr b0 8) m) (and (shr b1 8) m))))
+                      (c0 i64 (load i64 (i64->ptr r2) 0)) (c1 i64 (load i64 (i64->ptr r2) 8))
+                      (rb_s3 i64 (+ rb_s2 (+ (and c0 m) (and c1 m))))
+                      (ga_s3 i64 (+ ga_s2 (+ (and (shr c0 8) m) (and (shr c1 8) m))))
+                      (d0 i64 (load i64 (i64->ptr r3) 0)) (d1 i64 (load i64 (i64->ptr r3) 8))
+                      (rb_s4 i64 (+ rb_s3 (+ (and d0 m) (and d1 m))))
+                      (ga_s4 i64 (+ ga_s3 (+ (and (shr d0 8) m) (and (shr d1 8) m))))
+                      (rb_t i64 (+ (and rb_s4 4294967295) (shr rb_s4 32)))
+                      (ga_t i64 (+ (and ga_s4 4294967295) (shr ga_s4 32))))
+                 (store i32 (i64->ptr dp) 0
+                   (trunc i32 (or (and (shr (+ rb_t 524296) 4) 16711935)
+                                  (and (shl (+ ga_t 524296) 4) 4278255360))))
+                 (set! r0 (+ r0 16)) (set! r1 (+ r1 16)) (set! r2 (+ r2 16)) (set! r3 (+ r3 16))
+                 (set! dp (+ dp 4))))))
+        (x64c
+          '(let ((m i64 71777214294589695))
+             (while (u< dp end)
+               (let ((rb_s i64 524296) (ga_s i64 524296) (ry i64 0) (rk i64 rp))
+                 (while (< ry 4)
+                   (let ((a0 i64 (load i64 (i64->ptr rk) 0)) (a1 i64 (load i64 (i64->ptr rk) 8)))
+                     (set! rb_s (+ rb_s (+ (and a0 m) (and a1 m))))
+                     (set! ga_s (+ ga_s (+ (and (shr a0 8) m) (and (shr a1 8) m))))
+                     (set! rk (+ rk ss)) (set! ry (+ ry 1))))
+                 (let ((rb_t i64 (+ (zext i64 (trunc i32 rb_s)) (shr rb_s 32)))
+                       (ga_t i64 (+ (zext i64 (trunc i32 ga_s)) (shr ga_s 32))))
+                   (store i32 (i64->ptr dp) 0
+                     (trunc i32 (or (and (shr rb_t 4) 16711935)
+                                    (and (shl ga_t 4) 4278255360)))))
+                 (set! rp (+ rp 16)) (set! dp (+ dp 4)))))))
+    (xa-air-rt-tmpl-s2
+      '(routine "rt_w1r5_box4x4_sw"
+         ((dp i64) (rp i64) (ss i64) (rb i64)) -> nil
+         (attrs noguard)
+         (let ((end i64 (+ dp (shl rb 2))))
+           (impl (portable $__0) (windows $__1) (wasm32 $__1) (aarch64 $__1))
+           (ret)))
+      '($__0 $__1) x64c swar4)))
+
+;; 64-bit SWAR fallback for flt=12 bpp=6 (3:2 RGBA bilinear downscale; unrolled on windows/wasm32/aarch64, compact 1x SWAR on portable).
+(def- xa-air-rt-w1r5-bilin32-sw-routine ()
+  (let ((swar3
+          '(let* ((s0 i64 rp) (s1 i64 (+ rp ss)) (s2 i64 (+ s1 ss))
+                  (d0 i64 dp) (d1 i64 (+ dp ds))
+                  (m i64 71777214294589695) (r8 i64 2251834173947912) (lo i64 4294967295))
+             (while (u< d0 end)
+               (let* ((q0 i64 (load i64 (i64->ptr s1) 0)) (q1 i64 (load i64 (i64->ptr s1) 4))
+                      (qe i64 (or (and q0 lo) (- q1 (and q1 lo))))
+                      (h1r i64 (+ (+ (and q0 m) (and q1 m)) (shl (and qe m) 1)))
+                      (h1g i64 (+ (+ (and (shr q0 8) m) (and (shr q1 8) m)) (shl (and (shr qe 8) m) 1)))
+                      (a0 i64 (load i64 (i64->ptr s0) 0)) (a1 i64 (load i64 (i64->ptr s0) 4))
+                      (ae i64 (or (and a0 lo) (- a1 (and a1 lo))))
+                      (h0r i64 (+ (+ (and a0 m) (and a1 m)) (shl (and ae m) 1)))
+                      (h0g i64 (+ (+ (and (shr a0 8) m) (and (shr a1 8) m)) (shl (and (shr ae 8) m) 1)))
+                      (v0r i64 (+ (+ (+ h0r (shl h0r 1)) h1r) r8))
+                      (v0g i64 (+ (+ (+ h0g (shl h0g 1)) h1g) r8)))
+                 (store i64 (i64->ptr d0) 0
+                   (or (and (shr v0r 4) m) (shl (and (shr v0g 4) m) 8)))
+                 (let* ((b0 i64 (load i64 (i64->ptr s2) 0)) (b1 i64 (load i64 (i64->ptr s2) 4))
+                        (be i64 (or (and b0 lo) (- b1 (and b1 lo))))
+                        (h2r i64 (+ (+ (and b0 m) (and b1 m)) (shl (and be m) 1)))
+                        (h2g i64 (+ (+ (and (shr b0 8) m) (and (shr b1 8) m)) (shl (and (shr be 8) m) 1)))
+                        (v1r i64 (+ (+ (+ h2r (shl h2r 1)) h1r) r8))
+                        (v1g i64 (+ (+ (+ h2g (shl h2g 1)) h1g) r8)))
+                   (store i64 (i64->ptr d1) 0
+                     (or (and (shr v1r 4) m) (shl (and (shr v1g 4) m) 8))))
+                 (set! s0 (+ s0 12)) (set! s1 (+ s1 12)) (set! s2 (+ s2 12))
+                 (set! d0 (+ d0 8)) (set! d1 (+ d1 8))))))
+        (x64c
+          '(let* ((m i64 71777214294589695) (r8 i64 2251834173947912))
+             (while (u< dp end)
+               (let ((h1r i64 0) (h1g i64 0) (k i64 0))
+                 (while (< k 3)
+                   (let* ((sp i64 (if (== k 0) (+ rp ss) (if (== k 1) rp (+ rp (shl ss 1)))))
+                          (a0 i64 (load i64 (i64->ptr sp) 0)) (a1 i64 (load i64 (i64->ptr sp) 4))
+                          (ae i64 (or (zext i64 (trunc i32 a0)) (shl (shr a1 32) 32)))
+                          (hr i64 (+ (+ (and a0 m) (and a1 m)) (shl (and ae m) 1)))
+                          (hg i64 (+ (+ (and (shr a0 8) m) (and (shr a1 8) m)) (shl (and (shr ae 8) m) 1))))
+                     (if (== k 0)
+                       (progn (set! h1r hr) (set! h1g hg))
+                       (let ((vr i64 (+ (+ (+ hr (shl hr 1)) h1r) r8))
+                             (vg i64 (+ (+ (+ hg (shl hg 1)) h1g) r8)))
+                         (store i64 (i64->ptr (if (== k 1) dp (+ dp ds))) 0
+                           (or (and (shr vr 4) m) (shl (and (shr vg 4) m) 8)))))
+                     (set! k (+ k 1)))))
+               (set! rp (+ rp 12)) (set! dp (+ dp 8))))))
+    (xa-air-rt-tmpl-s2
+      '(routine "rt_w1r5_bilin32_sw"
+         ((dp i64) (rp i64) (pp i64) (rb i64)) -> nil
+         (attrs noguard)
+         (let* ((ss i64 (and pp 16777215)) (ds i64 (shr pp 24))
+                (end i64 (+ dp (shl rb 3))))
+           (impl (portable $__0) (windows $__1) (wasm32 $__1) (aarch64 $__1))
+           (ret)))
+      '($__0 $__1) x64c swar3)))
 
 ;; Portable fallback for extended media ops flt 7..8 (pal8 RGB/RGBA LUT expand) and flt 12 (i32-vec -> u8-vec pack).
 ;; Returns 0 on success or -1 if flt 7 encountered a negative (out-of-range) LUT entry.
@@ -345,7 +451,62 @@
                (set! i (+ i 1)))
              (ret out)))))) '($__0 $__1 $__2 $__3 $__4) (list (xa-air-rt-w1r5-ext-params) (xa-air-rt-w1r5-u8v-chk 'dw) (xa-air-rt-w1r5-u8v-chk 'pw) (xa-air-rt-w1r5-fb-chk) (xa-air-rt-w1r5-offs-chk))))
 
-;; Single-row media-pack core (flt 7/8/12, excluding flt=7 bpp=11 pal8_rows and flt=12 bpp=4 alpha_splice).
+;; Checked RGBA resize dispatcher for flt=12 bpp=5 (4x4 box) and bpp=6 (3:2 bilinear); tree-shakes out of single-codec builds.
+(def- xa-air-rt-w1r5-resize-row-ext-routine ()
+  (xa-air-rt-tmpl-subst '(routine "rt_w1r5_resize_row_ext" $__0 -> (val)
+     (let ((dw i64 (val->i64 dst)) (rw i64 (val->i64 raw)) (pw i64 (val->i64 prev)))
+       $__1 $__2 $__3 $__4
+       (let* ((flt i64 (sar (val->i64 flt_v) 3)) (bpp i64 (sar (val->i64 bpp_v) 3))
+              (doff i64 (sar (val->i64 doff_v) 3)) (roff i64 (sar (val->i64 roff_v) 3))
+              (poff i64 (sar (val->i64 poff_v) 3)) (rb i64 (sar (val->i64 rb_v) 3))
+              (dlen i64 (load i64 (i64->ptr dw) 3)) (sb i64 (tc-load sandbox)))
+         (if (or (!= flt 12) (and (!= bpp 5) (!= bpp 6)) (u> doff dlen) (< rb 0))
+           (tailcall "rt_prim_oob_val"))
+         (if (or (!= (and rw 7) 5) (!= (and (load i64 (i64->ptr rw) -5) 248) 248))
+           (tailcall "rt_err_type_val"))
+         (let* ((rlen i64 (load i64 (i64->ptr rw) 3)) (rem_r i64 (- rlen roff))
+                (rem_d i64 (- dlen doff)) (dbytes i64 0) (rbytes i64 0) (bad i64 (if (u> roff rlen) 1 0)))
+           (if (== bad 0)
+             (if (== bpp 5)
+               (progn
+                 (if (or (u> rb (shr rem_r 4)) (u> rb (shr rem_d 2)) (u> poff (udiv (- rem_r (shl rb 4)) 3)))
+                   (set! bad 1))
+                 (set! dbytes (shl rb 2))
+                 (set! rbytes (+ (* 3 poff) (shl rb 4))))
+               (let* ((ss i64 (and poff 16777215)) (ds i64 (shr poff 24)) (s2 i64 (shl ss 1)))
+                 (if (or (u> poff 281474976710655) (u> ds rem_d) (u> rb (shr (- rem_d ds) 3))
+                         (u< ds (shl rb 3)) (u> s2 rem_r) (u> rb (udiv (- rem_r s2) 12)))
+                   (set! bad 1))
+                 (set! dbytes (+ ds (shl rb 3)))
+                 (set! rbytes (+ s2 (* rb 12))))))
+           (if (!= bad 0) (tailcall "rt_prim_oob_val"))
+           (if (== rb 0) (ret dst))
+           (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 rb)))
+           (let* ((r_ov i64 (if (and (== dw rw) (u< roff (+ doff dbytes)) (u< doff (+ roff rbytes))) 1 0))
+                  (in_p i64 (if (and (!= affine 0) (!= sb 2) (== r_ov 0)
+                                     (== (call "rt_w1d_vec_writable" (- dw 5)) 1)) 1 0))
+                  (out val (if (!= in_p 0) dst (call "rt_w1f_clone_u8v" dst dlen sb)))
+                  (dp i64 (+ (+ (val->i64 out) 11) doff))
+                  (rp i64 (+ (+ (val->i64 raw) 11) roff))
+                  (done i64 0))
+             (impl
+               (wasm32 (progn))
+               (windows (progn))
+               (aarch64
+                 (if (!= (and (call "rt_w1f_media_hw_flags") 4) 0)
+                   (let ((hd i64 (call "rt_r5_resize_hw" (or 12 (or (shl bpp 4) 512)) dp rp poff rb)))
+                     (if (> hd 0) (set! done hd)))))
+               (portable
+                 (if (!= (and (call "rt_w1f_media_hw_flags") 4) 0)
+                   (let ((hd i64 (call "rt_r5_png_unfilter_hw" (or 12 (or (shl bpp 4) 512)) dp rp poff rb)))
+                     (if (> hd 0) (set! done hd))))))
+             (if (< done rb)
+               (if (== bpp 5)
+                 (call-void "rt_w1r5_box4x4_sw" (+ dp (shl done 2)) (+ rp (shl done 4)) poff (- rb done))
+                 (call-void "rt_w1r5_bilin32_sw" (+ dp (shl done 3)) (+ rp (* done 12)) poff (- rb done))))
+             (ret out)))))) '($__0 $__1 $__2 $__3 $__4) (list (xa-air-rt-w1r5-ext-params) (xa-air-rt-w1r5-u8v-chk 'dw) (xa-air-rt-w1r5-u8v-chk 'pw) (xa-air-rt-w1r5-fb-chk) (xa-air-rt-w1r5-offs-chk))))
+
+;; Single-row media-pack core (flt 7/8/12, excluding pal8_rows, alpha_splice, and resize_row).
 (def- xa-air-rt-w1r5-media-row-ext-routine ()
   (xa-air-rt-tmpl-subst '(routine "rt_w1r5_media_row_ext" $__0 -> (val)
      (let ((dw i64 (val->i64 dst)) (rw i64 (val->i64 raw)) (pw i64 (val->i64 prev)))
@@ -428,7 +589,7 @@
                  (tailcall "rt_b_u8_vec_make" (i64->val 0) (i64->val 0))))
              (ret out)))))) '($__0 $__1 $__2 $__3 $__4) (list (xa-air-rt-w1r5-ext-params) (xa-air-rt-w1r5-u8v-chk 'dw) (xa-air-rt-w1r5-u8v-chk 'pw) (xa-air-rt-w1r5-fb-chk) (xa-air-rt-w1r5-offs-chk))))
 
-;; General media-ext dispatcher (routes flt=7 bpp=11 to pal8_rows_ext, flt=12 bpp=4 to alpha_splice_ext, else media_row_ext).
+;; General media-ext dispatcher (routes pal8_rows, alpha_splice, resize_row, else media_row_ext).
 (def- xa-air-rt-w1r5-media-ext-routine ()
   '(routine "rt_w1r5_media_ext"
      ((flt_v val) (bpp_v val) (dst val) (doff_v val) (raw val) (roff_v val)
@@ -438,6 +599,8 @@
        (tailcall "rt_w1r5_pal8_rows_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
      (if (and (== (val->i64 flt_v) 96) (== (val->i64 bpp_v) 32))
        (tailcall "rt_w1r5_alpha_splice_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
+     (if (and (== (val->i64 flt_v) 96) (or (== (val->i64 bpp_v) 40) (== (val->i64 bpp_v) 48)))
+       (tailcall "rt_w1r5_resize_row_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
      (tailcall "rt_w1r5_media_row_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine)))
 
 ;; Portable exact scalar YCbCr<->RGB/RGBA fallback for flt 9/10/11.
@@ -825,6 +988,8 @@
      (attrs noguard)
      (if (and (== (val->i64 flt_v) 80) (== (val->i64 bpp_v) 88))
        (tailcall "rt_w1r5_color_strip420_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
+     (if (and (== (val->i64 flt_v) 80) (== (val->i64 bpp_v) 104))
+       (tailcall "rt_w1f_nv12_row" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
      (if (and (== (val->i64 flt_v) 80) (== (val->i64 bpp_v) 120))
        (tailcall "rt_w1r5_vp8_fancy_strip_ext" flt_v bpp_v dst doff_v raw roff_v prev poff_v rb_v affine))
      (if (and (== (val->i64 flt_v) 88) (== (val->i64 bpp_v) 88))
@@ -2573,7 +2738,8 @@
   (append
     (xa-air-rt-w1r5-split-entries
       '(("png_core" . "rt_w1r5_png_core") ("pal8_rows" . "rt_w1r5_pal8_rows_ext")
-        ("alpha_splice" . "rt_w1r5_alpha_splice_ext") ("media_row" . "rt_w1r5_media_row_ext")
+        ("alpha_splice" . "rt_w1r5_alpha_splice_ext") ("resize_row" . "rt_w1r5_resize_row_ext")
+        ("media_row" . "rt_w1r5_media_row_ext")
         ("media_ext" . "rt_w1r5_media_ext") ("color_row" . "rt_w1r5_color_row_ext")
         ("color_strip420" . "rt_w1r5_color_strip420_ext") ("vp8_fancy_strip" . "rt_w1r5_vp8_fancy_strip_ext")
         ("color_strip_rgb420" . "rt_w1r5_color_strip_rgb420_ext") ("color_ext" . "rt_w1r5_color_ext")
@@ -2600,6 +2766,6 @@
   (xa-air-rt-tmpl-subst
     '($x0 ($@ $x1) $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12 $x13 $x14 $x15 $x16 $x17 $x18 $x19 $x20 $x21 $x22
        $x23 $x24 $x25 $x26 $x27 $x28 $x29 $x30 $x31 $x32 $x33 $x34 $x35 $x36 $x37 $x38 $x39 $x40 $x41 $x42
-       $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 ($@ $x55))
-    '($x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12 $x13 $x14 $x15 $x16 $x17 $x18 $x19 $x20 $x21 $x22 $x23 $x24 $x25 $x26 $x27 $x28 $x29 $x30 $x31 $x32 $x33 $x34 $x35 $x36 $x37 $x38 $x39 $x40 $x41 $x42 $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 $x55)
-    (list (xa-air-rt-w1r5-clone-i64v-routine) (xa-air-rt-w1r5-hw-stubs) (xa-air-rt-w1r5-png-sw-routine) (xa-air-rt-w1r5-media-ext-sw-routine) (xa-air-rt-w1r5-pal8-rows-routine) (xa-air-rt-w1r5-pal8-rows-ext-routine) (xa-air-rt-w1r5-alpha-splice-ext-routine) (xa-air-rt-w1r5-media-row-ext-routine) (xa-air-rt-w1r5-media-ext-routine) (xa-air-rt-w1r5-color-sw-routine) (xa-air-rt-w1r5-color420-dir-sw-routine) (xa-air-rt-w1r5-color-strip420-routine) (xa-air-rt-w1r5-vp8-fancy-dir-sw-routine) (xa-air-rt-w1r5-vp8-fancy-strip-routine) (xa-air-rt-w1r5-color-strip-rgb420-routine) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip420_ext" "rt_w1r5_color_strip420" 10 11 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_vp8_fancy_strip_ext" "rt_w1r5_vp8_fancy_strip" 10 15 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip_rgb420_ext" "rt_w1r5_color_strip_rgb420" 11 11 nil) (xa-air-rt-w1r5-color-row-ext-routine) (xa-air-rt-w1r5-color-ext-routine) (xa-air-rt-w1r5-inflate-ext-routine) (xa-air-rt-w1r5-jpeg-emit-ext-routine) (xa-air-rt-w1r5-jpeg-enc-row-ext-routine) (xa-air-rt-w1r5-jpeg-dec-ext-routine) (xa-air-rt-w1r5-vp8l-dec-ext-routine) (xa-air-rt-w1r5-vp8l-xform-u8-routine) (xa-air-rt-w1r5-jpeg-prog-dc-routine) (xa-air-rt-w1r5-jpeg-prog-dc-sc-routine) (xa-air-rt-w1r5-jpeg-prog-safe-routine) (xa-air-rt-w1r5-jpeg-prog-idct-red-routine) (xa-air-rt-w1r5-jpeg-prog-ext-routine) (xa-air-rt-w1r5-vp8-lpf-plane-routine) (xa-air-rt-w1r5-vp8-p0-row-routine) (xa-air-rt-w1r5-vp8-ext-routine) (xa-air-rt-w1r5-png-core-routine) (xa-air-rt-w1r5-png-routine) (xa-air-rt-w1r5-vp8l-avg2-routine) (xa-air-rt-w1r5-vp8l-add-routine) (xa-air-rt-w1r5-vp8l-sad-routine) (xa-air-rt-w1r5-vp8l-clamp-routine) (xa-air-rt-w1r5-vp8l-sw-routine) (xa-air-rt-w1r5-vp8l-routine) (xa-air-rt-w1r5-clamp255-routine) (xa-air-rt-w1r5-idct-sw-routine) (xa-air-rt-w1r5-idct-routine) (xa-air-rt-w1r5-quant1-routine) (xa-air-rt-w1r5-nat-to-zz-routine) (xa-air-rt-w1r5-fdct-sw-routine) (xa-air-rt-w1r5-fdct-chkq-sw-routine) (xa-air-rt-w1r5-fdct-routine) (xa-air-rt-w1r5-clamp-s8-routine) (xa-air-rt-w1r5-adiff-routine) (xa-air-rt-w1r5-vp8-lpf-line-routine) (xa-air-rt-w1r5-vp8-lpf-sw-routine) (xa-air-rt-w1r5-vp8-lpf-routine) (xa-air-rt-w1r5-entries))))
+       $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 $x55 $x56 $x57 ($@ $x58))
+    '($x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12 $x13 $x14 $x15 $x16 $x17 $x18 $x19 $x20 $x21 $x22 $x23 $x24 $x25 $x26 $x27 $x28 $x29 $x30 $x31 $x32 $x33 $x34 $x35 $x36 $x37 $x38 $x39 $x40 $x41 $x42 $x43 $x44 $x45 $x46 $x47 $x48 $x49 $x50 $x51 $x52 $x53 $x54 $x55 $x56 $x57 $x58)
+    (list (xa-air-rt-w1r5-clone-i64v-routine) (xa-air-rt-w1r5-hw-stubs) (xa-air-rt-w1r5-png-sw-routine) (xa-air-rt-w1r5-box4x4-sw-routine) (xa-air-rt-w1r5-bilin32-sw-routine) (xa-air-rt-w1r5-media-ext-sw-routine) (xa-air-rt-w1r5-pal8-rows-routine) (xa-air-rt-w1r5-pal8-rows-ext-routine) (xa-air-rt-w1r5-alpha-splice-ext-routine) (xa-air-rt-w1r5-resize-row-ext-routine) (xa-air-rt-w1r5-media-row-ext-routine) (xa-air-rt-w1r5-media-ext-routine) (xa-air-rt-w1r5-color-sw-routine) (xa-air-rt-w1r5-color420-dir-sw-routine) (xa-air-rt-w1r5-color-strip420-routine) (xa-air-rt-w1r5-vp8-fancy-dir-sw-routine) (xa-air-rt-w1r5-vp8-fancy-strip-routine) (xa-air-rt-w1r5-color-strip-rgb420-routine) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip420_ext" "rt_w1r5_color_strip420" 10 11 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_vp8_fancy_strip_ext" "rt_w1r5_vp8_fancy_strip" 10 15 t) (xa-air-rt-w1r5-color-strip-ext-routine "rt_w1r5_color_strip_rgb420_ext" "rt_w1r5_color_strip_rgb420" 11 11 nil) (xa-air-rt-w1r5-color-row-ext-routine) (xa-air-rt-w1r5-color-ext-routine) (xa-air-rt-w1r5-inflate-ext-routine) (xa-air-rt-w1r5-jpeg-emit-ext-routine) (xa-air-rt-w1r5-jpeg-enc-row-ext-routine) (xa-air-rt-w1r5-jpeg-dec-ext-routine) (xa-air-rt-w1r5-vp8l-dec-ext-routine) (xa-air-rt-w1r5-vp8l-xform-u8-routine) (xa-air-rt-w1r5-jpeg-prog-dc-routine) (xa-air-rt-w1r5-jpeg-prog-dc-sc-routine) (xa-air-rt-w1r5-jpeg-prog-safe-routine) (xa-air-rt-w1r5-jpeg-prog-idct-red-routine) (xa-air-rt-w1r5-jpeg-prog-ext-routine) (xa-air-rt-w1r5-vp8-lpf-plane-routine) (xa-air-rt-w1r5-vp8-p0-row-routine) (xa-air-rt-w1r5-vp8-ext-routine) (xa-air-rt-w1r5-png-core-routine) (xa-air-rt-w1r5-png-routine) (xa-air-rt-w1r5-vp8l-avg2-routine) (xa-air-rt-w1r5-vp8l-add-routine) (xa-air-rt-w1r5-vp8l-sad-routine) (xa-air-rt-w1r5-vp8l-clamp-routine) (xa-air-rt-w1r5-vp8l-sw-routine) (xa-air-rt-w1r5-vp8l-routine) (xa-air-rt-w1r5-clamp255-routine) (xa-air-rt-w1r5-idct-sw-routine) (xa-air-rt-w1r5-idct-routine) (xa-air-rt-w1r5-quant1-routine) (xa-air-rt-w1r5-nat-to-zz-routine) (xa-air-rt-w1r5-fdct-sw-routine) (xa-air-rt-w1r5-fdct-chkq-sw-routine) (xa-air-rt-w1r5-fdct-routine) (xa-air-rt-w1r5-clamp-s8-routine) (xa-air-rt-w1r5-adiff-routine) (xa-air-rt-w1r5-vp8-lpf-line-routine) (xa-air-rt-w1r5-vp8-lpf-sw-routine) (xa-air-rt-w1r5-vp8-lpf-routine) (xa-air-rt-w1r5-entries))))

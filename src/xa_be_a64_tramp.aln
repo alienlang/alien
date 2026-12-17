@@ -814,7 +814,7 @@
     (list mod sst jit-p bclo-seen bclo-acc rt-acc)
     (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
            (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
-           (afn3 (xa-air-opt-l-fn afn2))
+           (afn3 (xa-air-rt-r5-split-fn (xa-air-opt-l-fn afn2)))
            (afn4 (if (null prof) afn3 (xa-air-attach-prof-fid-one afn3 funs top-fn)))
            (blks (xa-air-fn-blocks afn4))
            (nb (xa-air-v-nblks blks))

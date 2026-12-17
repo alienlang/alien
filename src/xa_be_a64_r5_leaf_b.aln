@@ -459,8 +459,8 @@
       xa-r5a-jenc-tok
       xa-r5a-jenc-row-epilogue)))
 
-;; Emit AArch64 NEON 16-pixel NV12/NV21 chroma load (`ld2 {v4.8b,v5.8b}, [x3], #16`) + 2x replicate -> v4..v7 (u16), Y -> v0..v1.
-(def- xa-r5a-nv12-ld (pfx acc)
+;; Emit AArch64 NEON 16-pixel NV12/NV21 chroma load (`ld2 {v4.8b,v5.8b}, [x3], #16`) + 2x replicate -> v4..v7 (u16), raw Y -> v0.16b.
+(def- xa-r5a-nv12-ld-uv (pfx acc)
   (let ((lsw (cat pfx "_sw")) (ldn (cat pfx "_dn")))
     (->> acc
     (xa-sba-s "ru 215973988")
@@ -470,31 +470,50 @@
     (cons (list 'lbl lsw))
     (xa-sba-s "ru 1308899462;ru 1308965028")
     (cons (list 'lbl ldn))
-    (xa-sba-s "q5 5 4;q1 4 4;q5 7 6;q1 6 6;q7 0 2;q5 1 0;q1 0 0"))))
+    (xa-sba-s "q5 5 4;q1 4 4;q5 7 6;q1 6 6;q7 0 2"))))
 
-;; Emit AArch64 NEON `flt 10 bpp=13` 16-pixel semi-planar NV12/NV21 -> RGBA32 (`ld2` + `st4.16b`, 64B/iter).
-;; Entry: x1=dp, x2=yp, x3=uvp, x4=w, x15=subm (0=NV12 studio, 1=NV12 full, 2=NV21 studio, 3=NV21 full).
+;; Emit 8-pixel AArch64 NEON `YuvLibyuvBt601` conversion (`vy.8h`=y1, `vu.8h`=ui, `vv.8h`=vi -> R/G/B u8 in v16/v17/v18).
+(def- xa-r4a-nv12-libyuv8 (vy vu vv is-hi acc)
+  (let ((qop (if is-hi 1847666688 773924864)))
+    (->> acc
+      (cons (list 'v-mov 31 vy))
+      (cons (xa-r4a-r3 1314952192 31 vv 24))
+      (xa-sba-s "r2 1327105024 31 31")
+      (cons (xa-r4a-r2 qop 16 31))
+      (cons (list 'v-mov 31 vy))
+      (cons (xa-r4a-r3 1851823104 31 vu 25))
+      (cons (xa-r4a-r3 1851823104 31 vv 27))
+      (xa-sba-s "r2 1327105024 31 31")
+      (cons (xa-r4a-r2 qop 17 31))
+      (cons (xa-r4a-r2 1326928896 31 vu))
+      (cons (xa-r4a-r3 1314917376 31 vy 31))
+      (xa-sba-s "r2 1327105024 31 31")
+      (cons (xa-r4a-r2 qop 18 31)))))
+
+;; Emit standalone AArch64 NEON `rt_r4_nv12_hw(x0=fbm, x1=dp, x2=yp, x3=uvp, x4=w) -> x0=done` (64B/iter `ld2` + `st4.16b`).
+;; Dedicated `YuvLibyuvBt601` (subm 4=NV12, 6=NV21) leaf so isolated YUV builds stay compact (zero JPEG/VP8 code).
+(def xa-r4a-nv12-ir (lbl)
+  (reverse (->> (list (list 'lbl lbl))
+    (xa-sba-s "ub 6 4 4 63;ub 6 6 60 59;cz 6 .Lnv0;ub 7 0 12 14;tbz 7 2 .Lnv0;tbnz 7 0 .Lnv0;mr 12 6;ru 1325918195;mz 14 1 0;q8 20 14;mz 14 162 0;q8 21 14;mz 14 74 0;q8 22 14;mz 14 1160 0;q3 23 14;mz 14 102 0;q3 24 14;mz 14 25 0;q3 25 14;mz 14 128 0;q3 26 14;mz 14 52 0;q3 27 14;l .Lnv_llp")
+    (xa-r5a-nv12-ld-uv ".Lnv_l")
+    (xa-sba-s "v-sub h8 4 4 26;v-sub h8 5 5 26;v-sub h8 6 6 26;v-sub h8 7 7 26;r3 1847602176 2 0 20;r3 1847606272 3 0 21;r3 1310753792 2 2 3;r2 1863255040 2 2;r3 773898240 28 0 22;r3 1847640064 29 0 22;r3 773853184 28 28 2;r3 1847595008 29 29 2;v-sub h8 28 28 23;v-sub h8 29 29 23")
+    (xa-r4a-nv12-libyuv8 28 4 6 nil)
+    (xa-r4a-nv12-libyuv8 29 5 7 t)
+    (xa-sba-s "ru 1285488688;si 12 12 16;nz 12 .Lnv_llp;mr 0 6;b .Lnv9;l .Lnv0;mz 0 0 0;l .Lnv9;sx 31 28 224;ret"))))
+
+;; Emit AArch64 NEON `flt 10 bpp=13` studio/full NV12/NV21 -> RGBA32 (subm 0=NV12 studio, 1=NV12 full, 2=NV21 studio, 3=NV21 full).
 (def- xa-r5a-nv12-onto (acc)
   (->> acc
-    (xa-sba-s "l .Lq2I;ub 6 4 4 63;ub 6 6 60 59;cz 6 .Lq2;ub 7 15 0 3;mr 12 6;ru 1325918195;tbnz 7 0 .Lq0c")
-    (xa-r5a-dup-s4-full 20 19077)
-    (xa-r5a-dup-s4-full 21 26149)
-    (xa-r5a-dup-s4-full 22 6419)
-    (xa-r5a-dup-s4-full 23 13320)
-    (xa-r5a-dup-s4-full 24 33050)
-    (xa-r5a-dup-s4-full 25 -14234)
-    (xa-r5a-dup-s4-full 26 8708)
-    (xa-sba-s "l .Lq3Z")
-    (xa-r5a-nv12-ld ".Lq5V")
-    (xa-r5a-dup-s4-full 18 -17685)
-    (xa-r5a-vp8-yuv8 0 4 6)
-    (xa-sba-s "v-mov 0 28;v-mov 4 29;v-mov 6 30")
-    (xa-r5a-vp8-yuv8 1 5 7)
-    (xa-sba-s "q2 16 0;q2 17 4;q2 18 6;q6 16 28;q6 17 29;q6 18 30;ru 1285488688;si 12 12 16;nz 12 .Lq3Z;mr 0 6;b .Lq9;l .Lq0c")
+    (xa-sba-s "l .Lq2I;ub 6 4 4 63;ub 6 6 60 59;cz 6 .Lq2;ub 7 15 0 3;mr 12 6;ru 1325918195;tbnz 7 0 .Lq0c;mz 14 19077 0;q3 20 14;mz 14 26149 0;q3 21 14;mz 14 6419 0;q3 22 14;mz 14 13320 0;q3 23 14;mz 14 282 0;q3 24 14;movn 14 14233 0;q3 25 14;mz 14 8708 0;q3 26 14;movn 14 17684 0;q3 2 14;l .Lq3Z")
+    (xa-r5a-nv12-ld-uv ".Lq5V")
+    (xa-sba-s "q5 1 0;q1 0 0")
+    (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
+    (xa-r5a-vp8-yuv8-h8 1 5 7 t)
+    (xa-sba-s "ru 1285488688;si 12 12 16;nz 12 .Lq3Z;mr 0 6;b .Lq9;l .Lq0c")
     (xa-r5a-hoist-jpeg-ycc)
     (xa-sba-s "mz 14 128 0;q3 26 14;l .Lq40")
-    (xa-r5a-nv12-ld ".Lq0c")
-    (xa-sba-s "v-sub h8 4 4 26;v-sub h8 5 5 26;v-sub h8 6 6 26;v-sub h8 7 7 26")
+    (xa-r5a-nv12-ld-uv ".Lq0c")
+    (xa-sba-s "q5 1 0;q1 0 0;v-sub h8 4 4 26;v-sub h8 5 5 26;v-sub h8 6 6 26;v-sub h8 7 7 26")
     (xa-r5a-jpeg-ycc8 0 4 6)
     (xa-sba-s "q2 16 28;q2 17 29;q2 18 30")
     (xa-r5a-jpeg-ycc8 1 5 7)
@@ -744,11 +763,49 @@
       (xa-sba-s "lbl .Lq5p;mov-rr 14 5;movz 15 0 0") (xa-sba-li32 16 2147483648) (xa-sba-cms-loop ".Lq6b" nil)
       (xa-sba-s "lbl .LqB;movn 0 0 0;lbl .Lqh;str-x 31 28 224;ret"))))
 
+;; Emit one output pixel (4x4 RGBA block at byte offset `off`) of AArch64 NEON box4x4 into `vd.8h` ([px0+px2 | px1+px3]).
+(def- xa-r5a-box4x4-px (off vd acc)
+  (->> acc
+    (cons (list 'ldr-q 0 7 off)) (cons (list 'ldr-q 1 8 off))
+    (cons (list 'ldr-q 2 9 off)) (cons (list 'ldr-q 3 10 off))
+    (xa-sba-s "r3 773849088 16 0 1;r3 1847590912 17 0 1;r3 773853184 16 16 2;r3 1847595008 17 17 2;r3 773853184 16 16 3;r3 1847595008 17 17 3")
+    (cons (list 'v-add 'h8 vd 16 17))))
+
+;; Emit one source row (24 B, 0 overread) of AArch64 NEON 3:2 bilinear horizontal pass into (v-lo.8h, v-hi.8h).
+(def- xa-r5a-bilin32-hrow (base v-lo v-hi acc)
+  (->> acc
+    (cons (list 'ldr-q 0 base 0)) (cons (list 'ldr-d 1 base 16))
+    (xa-sba-s "r3 1308631040 2 0 28;r3 1308631040 3 0 29")
+    (cons (xa-r4a-r3 773898240 v-lo 2 30)) (cons (xa-r4a-r3 773853184 v-lo v-lo 3))
+    (cons (xa-r4a-r3 1847640064 v-hi 2 30)) (cons (xa-r4a-r3 1847595008 v-hi v-hi 3))))
+
+;; Emit AArch64 NEON 3:2 bilinear vertical blend `(3*v22+v20+8)>>4` / `(3*v23+v21+8)>>4` and 16B store to [dst-reg].
+(def- xa-r5a-bilin32-vout (dst-reg acc)
+  (->> acc
+    (xa-sba-s "v-add h8 4 22 22;v-add h8 4 4 22;v-add h8 4 4 20;v-add h8 5 23 23;v-add h8 5 5 23;v-add h8 5 5 21;r2 252480512 4 4;r2 1326222336 4 5")
+    (cons (list 'str-q 4 dst-reg 0))))
+
+;; Emit standalone AArch64 NEON `rt_r5_resize_hw(x0=fbm, x1=dp, x2=rp, x3=pp, x4=rb) -> x0=done` for flt=12 bpp=5/6.
+(def- xa-r5a-resize-ir (lbl)
+  (reverse (->> (list (list 'lbl lbl))
+    (xa-sba-s "ub 5 0 4 7;ub 0 0 0 3;ci 0 12;bc ne .Lq7e;ci 5 5;bc eq .Lq7a;ci 5 6;bc eq .Lq7b;b .Lq7e")
+    ;; --- flt=12 bpp=5: 4x4 RGBA box downscale (4 output px / iter, 64B x 4 -> 16B store) ---
+    (xa-sba-s "l .Lq7a;ci 4 4;bc lo .Lq7e;ub 6 4 2 63;ub 6 6 62 61;mr 12 6;mr 7 2;ar 8 7 3;ar 9 8 3;ar 10 9 3;l .Lq7c")
+    (xa-r5a-box4x4-px 0 20) (xa-r5a-box4x4-px 16 21) (xa-r5a-box4x4-px 32 22) (xa-r5a-box4x4-px 48 23)
+    (xa-sba-s "r3 1321216000 16 20 21;r3 1321232384 17 20 21;v-add h8 16 16 17;r3 1321216000 18 22 23;r3 1321232384 19 22 23;v-add h8 18 18 19;r2 252480512 16 16;r2 1326222336 16 18;sq 16 1 0;ai 7 7 64;ai 8 8 64;ai 9 9 64;ai 10 10 64;ai 1 1 16;si 12 12 4;nz 12 .Lq7c;mr 0 6;b .Lq7f")
+    ;; --- flt=12 bpp=6: 3:2 RGBA bilinear downscale (2 pairs = 4px x 2 rows / iter, 24B x 3 -> 16B x 2) ---
+    (xa-sba-s "l .Lq7b;ci 4 2;bc lo .Lq7e;ub 6 4 1 63;ub 6 6 63 62;mr 12 6;ub 14 3 0 23;ub 15 3 24 63;mr 7 2;ar 8 7 14;ar 9 8 14;mr 10 1;ar 11 1 15;si 31 31 32;mz 13 256 0;movk 13 770 1;movk 13 2312 2;movk 13 2826 3;sx 13 31 0;mz 13 3340 0;movk 13 3854 1;movk 13 5396 2;movk 13 5910 3;sx 13 31 8;mz 13 1284 0;movk 13 1798 1;movk 13 1284 2;movk 13 1798 3;sx 13 31 16;mz 13 4368 0;movk 13 4882 1;movk 13 4368 2;movk 13 4882 3;sx 13 31 24;lq 28 31 0;lq 29 31 16;ai 31 31 32;mz 13 3 0;q8 30 13;l .Lq7d")
+    (xa-r5a-bilin32-hrow 8 20 21)
+    (xa-r5a-bilin32-hrow 7 22 23) (xa-r5a-bilin32-vout 10)
+    (xa-r5a-bilin32-hrow 9 22 23) (xa-r5a-bilin32-vout 11)
+    (xa-sba-s "ai 7 7 24;ai 8 8 24;ai 9 9 24;ai 10 10 16;ai 11 11 16;si 12 12 2;nz 12 .Lq7d;mr 0 6;b .Lq7f;l .Lq7e;mz 0 0 0;l .Lq7f;sx 31 28 224;ret"))))
+
 ;; Dispatch R5 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R5 leaf).
 (def xa-a64-r5-media-leaf-ir (fname lbl)
   (cond
     ((equal fname "rt_r5_png_unfilter_hw") (xa-r5a-png-unfilter-ir lbl))
     ((equal fname "rt_r5_media_ext_hw") (xa-r5a-media-ext-ir lbl))
+    ((equal fname "rt_r5_resize_hw") (xa-r5a-resize-ir lbl))
     ((equal fname "rt_r5_inflate_hw") (xa-r5a-inflate-ir lbl))
     ((equal fname "rt_r5_color_hw") (xa-r5a-color-ir lbl))
     ((equal fname "rt_r5_jdec_hw") (xa-r5a-jdec-ir lbl))
