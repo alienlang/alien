@@ -1767,23 +1767,8 @@
       ((csinc csinv) (xav-a64-csp-step-csop op st ins d j cx))
       ;; shifted bitwise/add ops: `b << sh` has low 3 bits == 000 whenever `sh >= 3` or `b` is `tag0` (`sh >= 0`);
       ;; fold two constants on `add-r-lsl`/`sub-r-lsl`, else emit `tag0` when `and-r-lsl` or `a` is `tag0`
-      ((orr-r-lsl add-r-lsl sub-r-lsl eor-r-lsl and-r-lsl)
-       (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)) (sh (xav-i4 ins)))
-         (if (and (not (xav-a64-csp-frame-tok-p a)) (not (xav-a64-csp-frame-tok-p b))
-                  (not (xav-a64-csp-tc-tok-p a)) (not (xav-a64-csp-tc-tok-p b))
-                  (fixnump sh) (fx>= sh 0) (fx< sh 64))
-           (cond
-             ((and (or (eq op 'add-r-lsl) (eq op 'sub-r-lsl)) (pairp a) (eq (car a) 'k) (pairp b) (eq (car b) 'k)
-                   (fixnump (xav-a64-csp-lsl-k48 (cdr a) (cdr b) sh (eq op 'sub-r-lsl))))
-              (xav-a64-csp-gset st d (cons 'k (xav-a64-csp-lsl-k48 (cdr a) (cdr b) sh (eq op 'sub-r-lsl)))))
-             ((and (not (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6)))
-                   (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6)))
-                   (let ((a-t0 (xav-a64-csp-tag0-p a (at cx 6)))
-                         (b-t0 (or (fx>= sh 3) (xav-a64-csp-tag0-p b (at cx 6)))))
-                     (if (eq op 'and-r-lsl) (or a-t0 b-t0) (and a-t0 b-t0))))
-              (xav-a64-csp-gset st d 'tag0))
-             (t (xav-a64-csp-step-mem st ins j cx)))
-           (xav-a64-csp-step-mem st ins j cx))))
+      ((orr-r-lsl add-r-lsl sub-r-lsl eor-r-lsl and-r-lsl and-r-lsr and-r-asr)
+       (xav-a64-csp-step-shift-alu op st ins d j cx))
       ;; a logical immediate with no rotation of a known constant: the constant result; `and-bm` or `tag0`-src `orr-bm`/`eor-bm` on a non-pointer with low 3+ bits clear is `tag0`
       ((and-bm orr-bm eor-bm)
        (let ((c (xav-a64-csp-gtok st (xav-i2 ins) nil))

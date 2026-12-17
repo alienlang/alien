@@ -2499,7 +2499,7 @@
     (let* ((known (xav-a64-gc-known-set mir-fns (map)))
            (noret (xav-a64-gc-noret-set mir-fns cfgm (map) 4))
            (ln (xav-a64-gc-local-nogc mir-fns cfgm sn))
-           (fvx0 (xav-a64-gc-add-fixvecs mir-fns lmod (map)))
+           (fvx0 (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod (map))))
            (fvx (map-fold (lambda ((m xai-str-int-map) (k str) _v) -> xai-str-int-map
                             (put m k (fxor (get-or m k 0) 2048)))
                   fvx0 noret))
@@ -2838,6 +2838,18 @@
                (put tm1a 200 gm))))
           ((and (eq op 'cmp-i) (fixnump d) (fx>= d 0) (fx< d 31) (equal (xav-i2 ins) 0) (has tm0 (fx+ 100 d)))
            (put tm1a 200 (get tm0 (fx+ 100 d))))
+          ((and (eq op 'and-bm) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0)
+                (fx< (xav-i2 ins) 31) (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60))
+           (let* ((rn (xav-i2 ins))
+                  (tm2 (xav-a64-csp-tmap-set-fresh tm1a j d))
+                  (tm3 (map-fold
+                         (lambda ((m map) (k i64) (v i64)) -> map
+                           (if (and (or (fx= k 200) (and (fx>= k 100) (fx< k 131) (not (fx= (fx- k 100) d))))
+                                    (not (fx= (fxand v (xav-bit rn)) 0)))
+                             (put m k (fxor (get-or m k 0) (xav-bit d)))
+                             m))
+                         tm2 tm0)))
+             tm3))
           ((and (eq op 'and-bm) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0)
                 (fx< (xav-i2 ins) 31) (equal (xav-i3 ins) 0) (equal (xav-i4 ins) 2))
            (let* ((rn (xav-i2 ins))

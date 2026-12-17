@@ -274,3 +274,129 @@
              errp
              (bind (okn nn errn) (xav-a64-run-neg-loop (xav-a64-vmk-neg-cases) ltbls ltbls 0)
                (if (null okn) errn (fx+ np nn))))))))))
+
+;; Build an AArch64 GC-R14 dump for mixed `(rets i64 val) (raw-mv)` (`mode`: `'pos`, `'bad-val`, `'raw-x0`).
+(def- xav-a64-rmv-mixed-dump ((fname str) (mode sym)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (x1-ins (if (eq mode 'bad-val) '(mov-rr 1 0) '(movz 1 16 0)))
+         (cins (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                 '(movz 16 1 0) '(stp-off 19 16 29 -2) x1-ins '(movz 0 1 0)
+                 '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+         (use-ins (if (eq mode 'raw-x0) '(mov-rr 19 0) '(add-i 19 1 8)))
+         (minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                  (list 'bl cnm) use-ins '(movz 0 7 0) '(movz 1 7 0) '(bl "rt_b_cons")
+                  '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+    (list 'xa-air-a64-mir-dump "a64-rmv-mixed" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol cnm) '((a val)) '-> '(i64 val) '(attrs raw-mv)
+          '(block entry ((a val)) (= (k i64) (l.add (i 1) (i 0))) (= (z val) (h.const (i 2))) (ret k z)))
+        (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val))
+            (list '= '((r0 i64) (r1 val)) (list 'call (list 'sym (string-to-symbol cnm)) 'a)
+                  '(attr abi ((raw-mv) (params val) (rets i64 val))))
+            '(= (k val) (call.rt (sym rt_b_cons) r1 r1)) '(ret k))))
+      (list
+        (list cnm 1 32 t cins nil
+          (list 'ev 1 (list 'air-fn cnm)
+            '(tier2-v1 (sig (params val) (rets i64 val) (raw-mv)) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+        (list fname 2 80 t minss nil
+          (list 'ev 1 (list 'air-fn fname)
+            '(tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build an AArch64 static-label dump probing inter-procedural `param-ubs` on a 2-hop direct-call-only `ro-set` chain
+;; (`mode`: `'pos`, `'unb-caller`, `'exported`, `'ataken`, `'cycle`).
+(def- xav-a64-pub-ro-dump ((fname str) (mode sym)) -> list
+  (let* ((lnm (cat fname "_leaf"))
+         (mnm (cat fname "_mid"))
+         (snm (cat fname "_sink"))
+         (u2nm (cat fname "_unb"))
+         (c1nm (cat fname "_c1"))
+         (c2nm (cat fname "_c2"))
+         (s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (lins (list (list 'lbl lnm) '(adr-lbl-add 1 "xstr_0" 2) '(ubfm 0 0 60 59) '(sbfm 2 0 3 63)
+                 '(add-i 16 1 14) '(ldr-rd 0 16 2 0) '(fmov-xd 0 0) '(ret)))
+         (mins (list (list 'lbl mnm) (list 'b lnm)))
+         (sins (list (list 'lbl snm) '(movz 5 7 0) '(str-x 5 0 0) '(movz 0 7 0) '(ret)))
+         (cins (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                 '(and-bm 0 0 61 1) (list 'bl mnm) (list 'bl snm)
+                 '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+         (t2-l '(tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+         (extra-mir
+           (cond
+             ((eq mode 'unb-caller)
+              (list (list u2nm 0 0 nil (list (list 'lbl u2nm) (list 'b lnm)) nil (list 'ev 1 (list 'air-fn u2nm) t2-l))))
+             ((eq mode 'ataken)
+              (list (list u2nm 0 0 nil (list (list 'lbl u2nm) (list 'adr-lbl 0 lnm) '(movz 0 7 0) '(ret)) nil
+                      (list 'ev 1 (list 'air-fn u2nm) t2-l))))
+             ((eq mode 'cycle)
+              (list (list c1nm 0 0 nil (list (list 'lbl c1nm) '(cbnz 1 ".Lgo") (list 'b c2nm) '(lbl ".Lgo") (list 'b lnm)) nil
+                      (list 'ev 1 (list 'air-fn c1nm) t2-l))
+                    (list c2nm 0 0 nil (list (list 'lbl c2nm) (list 'b c1nm)) nil
+                      (list 'ev 1 (list 'air-fn c2nm) t2-l))))
+             (t nil)))
+         (mk-stub (lambda ((nm str)) -> list
+                    (list 'func (string-to-symbol nm) '((a val)) '-> '(val) '(attrs) '(block entry ((a val)) (ret a)))))
+         (extra-air
+           (cond
+             ((or (eq mode 'unb-caller) (eq mode 'ataken)) (list (mk-stub u2nm)))
+             ((eq mode 'cycle) (list (mk-stub c1nm) (mk-stub c2nm)))
+             (t nil)))
+         (leaf-attrs (if (eq mode 'exported) '(attrs export) '(attrs)))
+         (lmod (append
+                 (list 'air-module 'm (list 'data 'str_0 'string s64)
+                   (list 'func (string-to-symbol lnm) '((q val)) '-> '(val) leaf-attrs
+                     '(block entry ((q val)) (= (v0 val) (h.const (data str_0))) (ret v0)))
+                   (mk-stub mnm) (mk-stub snm) (mk-stub fname))
+                 extra-air)))
+    (list 'xa-air-a64-mir-dump "a64-pub-ro" nil lmod
+      (append
+        (list (list lnm 0 0 nil lins nil
+                (list 'ev 1 (list 'csp-v1 0 -1
+                              (list 'imap (list 'fn lnm) '(0 0 main 1 7) '(0 1 main 7 8))
+                              '(def) '(use) '(calls))
+                      (list 'air-fn lnm) t2-l))
+              (list mnm 0 0 nil mins nil (list 'ev 1 (list 'air-fn mnm) t2-l))
+              (list snm 0 0 nil sins nil (list 'ev 1 (list 'air-fn snm) t2-l))
+              (list fname 0 16 t cins nil (list 'ev 1 (list 'air-fn fname) t2-l)))
+        extra-mir))))
+
+;; Positive AArch64 IRV regression cases covering mixed raw-mv GFP, param-ubs, and-r-asr/lsr tag0, and and-bm ~7 tmap.
+(def xav-a64-codec-irv-pos-cases () -> list
+  (list
+    (list "a64-pos-rmv-mixed-i64-val" nil (xav-a64-rmv-mixed-dump "xfn_rmvm_p1" 'pos))
+    (list "a64-pos-pub-ro-2hop" nil (xav-a64-pub-ro-dump "xfn_pubr_p1" 'pos))
+    (list "a64-csp-pos-andrasr-tag0" nil
+      (xav-a64-csp-r1574-dump "xfn_arasr_p1"
+        '((orr-bm 10 31 61 31) (movz 11 16 0) (and-r-asr 23 10 11 32) (stur-x 23 29 -24))))
+    (list "a64-csp-pos-andrlsr-tag0" nil
+      (xav-a64-csp-r1574-dump "xfn_arlsr_p1"
+        '((orr-bm 10 31 61 31) (movz 11 16 0) (and-r-lsr 23 10 11 32) (stur-x 23 29 -24))))
+    (list "a64-csp-pos-andbm-m8-tmap-csel" nil
+      (xav-a64-csp-r1574-dump "xfn_abm8_p1"
+        '((movz 19 8 0) (and-bm 10 0 0 2) (and-bm 0 0 61 60) (cmp-i 10 0) (csel 23 0 19 "eq"))))))
+
+;; Negative AArch64 IRV security pins for mixed raw-mv GFP, param-ubs, and-r-asr/lsr tag0, and and-bm ~7 tmap.
+(def xav-a64-codec-irv-neg-cases () -> list
+  (let ((stale "x23 read after a safepoint left it stale")
+        (r1-x19 "R1 violation: raw unboxed value in callee-saved GC root reg x19")
+        (sa-x0 "forbidden static code/data label address passed in x0"))
+    (list
+      (list "a64-neg-rmv-mixed-bad-val" nil (xav-a64-rmv-mixed-dump "xfn_rmvm_n1" 'bad-val) r1-x19)
+      (list "a64-neg-rmv-mixed-raw-x0" nil (xav-a64-rmv-mixed-dump "xfn_rmvm_n2" 'raw-x0) r1-x19)
+      (list "a64-neg-pub-ro-unb-caller" nil (xav-a64-pub-ro-dump "xfn_pubr_n1" 'unb-caller) sa-x0)
+      (list "a64-neg-pub-ro-exported" nil (xav-a64-pub-ro-dump "xfn_pubr_n2" 'exported) sa-x0)
+      (list "a64-neg-pub-ro-ataken" nil (xav-a64-pub-ro-dump "xfn_pubr_n3" 'ataken) sa-x0)
+      (list "a64-neg-pub-ro-cycle" nil (xav-a64-pub-ro-dump "xfn_pubr_n4" 'cycle) sa-x0)
+      (list "a64-csp-neg-andrasr-ptr-r1" nil
+        (xav-a64-csp-r1574-dump "xfn_arasr_n1" '((mov-rr 10 0) (movz 11 16 0) (and-r-asr 23 10 11 32))) stale)
+      (list "a64-csp-neg-andrasr-ptr-r2" nil
+        (xav-a64-csp-r1574-dump "xfn_arasr_n2" '((orr-bm 10 31 61 31) (mov-rr 11 0) (and-r-asr 23 10 11 32))) stale)
+      (list "a64-csp-neg-andrlsr-ptr-r2" nil
+        (xav-a64-csp-r1574-dump "xfn_arlsr_n1" '((orr-bm 10 31 61 31) (mov-rr 11 0) (and-r-lsr 23 10 11 32))) stale)
+      (list "a64-csp-neg-andbm-m8-clob-tag" nil
+        (xav-a64-csp-r1574-dump "xfn_abm8_n1"
+          '((movz 19 8 0) (and-bm 10 0 0 2) (and-bm 10 0 61 60) (cmp-i 10 0) (csel 23 0 19 "eq"))) stale)
+      (list "a64-csp-neg-andbm-m8-wrong-pol" nil
+        (xav-a64-csp-r1574-dump "xfn_abm8_n2"
+          '((movz 19 8 0) (and-bm 10 0 0 2) (and-bm 0 0 61 60) (cmp-i 10 0) (csel 23 19 0 "eq"))) stale))))
