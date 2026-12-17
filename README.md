@@ -14,7 +14,7 @@ Alien is one pure, native, formally verifiable language across systems, database
 Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can browse curated examples rendered in 9 popular syntaxes ([`docs/rendered/`](docs/rendered/README.md)) or render any `.aln` file on demand with `build/alien-render`.
 Its immutable defaults pair **compiler-extracted [Lean 4](https://lean-lang.org/) contracts** directly from pure `.aln` code (`alien --verify` / `alien-lean`) with **hand-written Lean 4 abstract protocol and state-machine models** (`0 sorry`, zero skipped proof steps inside Lean; abstract models verify design invariants rather than emitted machine code).
 
-> Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)**, inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**, and read **[How This Was Built & Status](docs/language-intro.md#how-this-was-built--status)**.
+> Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
@@ -1204,7 +1204,7 @@ make check        # Full gate: test + examples + formal proof verification
 ## Documentation
 
 **Core Language**
-- **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, and Quickstart.
+- **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, [How This Was Built & Status](docs/language-intro.md#how-this-was-built--status), and Quickstart.
 - **[Language Guide](docs/language-guide.md):** Syntax, static typing, ADTs, traits, records, affine `!T`, arenas, and macros.
 - **[Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md):** Architecture survey covering the AIR/MIR compiler, ACR concurrency, stdlib, all 9 pillars, and honest ceilings.
 - **[API & Builtins Reference](docs/api-reference.md):** Builtins, collections, SIMD vectors, actors, and `lib/` index.
