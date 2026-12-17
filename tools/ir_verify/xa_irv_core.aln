@@ -2054,10 +2054,17 @@
 (def- xav-a64-gc-calls-ap-p ((tgts list) (ap map)) -> bool
   (cond ((null tgts) nil) ((has ap (car tgts)) t) (t (xav-a64-gc-calls-ap-p (cdr tgts) ap))))
 
-;; Merge fixvec flags (`fvx`, bit 8) with MIR-verified return-summary map `rp` (bits 0..7, 9, 10, 12..18) into combined `lf` map.
+;; Combine `base` (`fvx` fixvec/rmv-raw bits 8 & 20..27) with `v` (`rp` bits 0..7, 9, 10, 12..18), clearing any lane
+;; marked raw in bits 20..27 (and clearing `nil|fix` bit 9 + `pred0-fix` bit 10 whenever lane 0 is raw).
+(def- xav-a64-gc-lf-entry ((base i64) (v i64)) -> i64
+  (let* ((rawm (fxand (fxshr base 20) 255))
+         (clr (fxor rawm (if (not (fx= (fxand rawm 1) 0)) 1536 0))))
+    (fxor base (fxand (fxand v 521983) (fxxor clr -1)))))
+
+;; Merge fixvec/rmv-raw flags (`fvx`, bits 8 & 20..27) with MIR-verified return-summary map `rp` (bits 0..7, 9, 10, 12..18) into `lf`.
 (def- xav-a64-gc-combine-lf ((rp xai-str-int-map) (fvx xai-str-int-map)) -> xai-str-int-map
   (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
-              (put m k (fxor (get-or m k 0) (fxand v 521983))))
+              (put m k (xav-a64-gc-lf-entry (get-or m k 0) v)))
     fvx rp))
 
 ;; Merge closure-init `(L . (k . pfix-p))` observations `co` into `(values next-cf cseen)`.
@@ -2427,7 +2434,7 @@
                     (rp1 (cond ((not rp-chg) rp) ((fx> nm 0) (put rp fnm nm)) (t (del rp fnm))))
                     (lf1 (if (not rp-chg)
                            lf
-                           (let ((nlv (fxor (get-or fvx fnm 0) (fxand nm 521983))))
+                           (let ((nlv (xav-a64-gc-lf-entry (get-or fvx fnm 0) nm)))
                              (if (fx= nlv 0) (del lf fnm) (put lf fnm nlv)))))
                     (ap-e (get-or ap fnm nil))
                     (ap-chg (and (pairp ap-e) (or (not (fx= (fxand (car ap-e) eg) (car ap-e)))

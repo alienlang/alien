@@ -1526,3 +1526,379 @@
     ;; 507. Wave S7 P1: raw thread-context pointer passed in rdi to rt_err_val must be rejected
     (xav-amir-neg "air-mir-neg-s7-err-val-tc" "xfn_s7_507" 0 t
       (list 0 "xfn_s7_507") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "rt_err_val"))))
+
+;; Build one frameless callee-save push negative test case: `drv` passes an untagged `rbx` pointer to `cal` (plus optional `extra` fns).
+(def- xav-pol-fl-neg-case ((nm str) (cal str) (ngc i64) (cinsts list) (extra list)) -> list
+  (let* ((drv (cat cal "_d"))
+         (df (list drv 0 64 t
+               (list (list 0 drv) '(18 5) '(1 5 4) '(20 0) '(12 4 8) '(3 5 -16 3)
+                 '(14 3 7 -1) (list 9 cal) '(2 3 5 -16) '(1 4 5) '(19 5) '(21)))))
+    (list nm nil (xav-pol-fns-dump (append (list df (list cal ngc 64 t cinsts)) extra))
+      (cat drv "@7: address-derived or raw allocation pointer in rbx passed to " cal))))
+
+;; Positive frameless SysV callee-save push fixtures (with exact stack-check + cold trap + align32, and without stack-check).
+(def xav-pol-pos-fl-cs-cases () -> list
+  (list
+    (list "fl-cs-pos-frameless-push-rbx" nil
+      (xav-pol-fns-dump
+        '(("xfn_flp1_cal" 0 64 nil
+            ((0 "xfn_flp1_cal") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
+             (18 3) (18 14) (191) (10 7 0) (5 "e" 9813) (4 3 0) (4 14 0) (4 0 8) (19 14) (19 3) (21)
+             (0 9813) (9 "rt_prim_oob") (75)))
+          ("xfn_flp1_drv" 0 64 t
+            ((0 "xfn_flp1_drv") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3)
+             (14 3 7 -1) (9 "xfn_flp1_cal") (2 3 5 -16) (1 4 5) (19 5) (21))))))
+    (list "fl-cs-pos-frameless-push-no-stkchk" nil
+      (xav-pol-fns-dump
+        '(("xfn_flp2_cal" 0 64 t
+            ((0 "xfn_flp2_cal") (18 15) (10 7 0) (5 "e" "rt_prim_oob") (4 15 0) (4 0 8) (19 15) (21)))
+          ("xfn_flp2_drv" 0 64 t
+            ((0 "xfn_flp2_drv") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 15)
+             (14 15 7 -1) (9 "xfn_flp2_cal") (2 15 5 -16) (1 4 5) (19 5) (21))))))))
+
+;; Negative MIR fixtures pinning every guard of frameless SysV callee-save `xav-amir-cs-push-save-p`.
+(def xav-pol-neg-fl-cs-cases () -> list
+  (list
+    (xav-pol-fl-neg-case "fl-cs-neg-rsp-read" "xfn_fln1" 0
+      '((0 "xfn_fln1") (18 3) (2 1 4 0) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-rsp-lea" "xfn_fln2" 0
+      '((0 "xfn_fln2") (18 3) (14 1 4 0) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-rsp-write" "xfn_fln3" 0
+      '((0 "xfn_fln3") (18 3) (4 4 0) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-rbp-read" "xfn_fln4" 0
+      '((0 "xfn_fln4") (18 3) (22 5 5) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-mid-pop" "xfn_fln5" 0
+      '((0 "xfn_fln5") (18 3) (4 3 0) (19 3) (4 0 8) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-pop-tailjmp" "xfn_fln5b" 0
+      '((0 "xfn_fln5b") (18 3) (4 3 0) (19 3) (7 "xfn_fln5b_s"))
+      '(("xfn_fln5b_s" 0 32 t ((0 "xfn_fln5b_s") (4 0 8) (21)))))
+    (xav-pol-fl-neg-case "fl-cs-neg-wrong-pop-order" "xfn_fln6" 0
+      '((0 "xfn_fln6") (18 3) (18 14) (4 3 0) (4 14 0) (4 0 8) (19 3) (19 14) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-partial-pop" "xfn_fln7" 0
+      '((0 "xfn_fln7") (18 3) (18 14) (4 3 0) (4 14 0) (4 0 8) (19 14) (4 3 0) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-bare-ret" "xfn_fln8" 0
+      '((0 "xfn_fln8") (18 3) (10 7 0) (5 "e" 9830) (4 3 0) (4 0 8) (19 3) (21) (0 9830) (4 0 16) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-extra-push" "xfn_fln9" 0
+      '((0 "xfn_fln9") (18 3) (4 3 0) (18 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-push-i" "xfn_fln10" 0
+      '((0 "xfn_fln10") (18 3) (4 3 0) (20 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-dup-pro-push" "xfn_fln11" 0
+      '((0 "xfn_fln11") (18 3) (18 3) (4 3 0) (4 0 8) (19 3) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-non-cs-pro-push" "xfn_fln12" 0
+      '((0 "xfn_fln12") (18 3) (18 0) (4 3 0) (4 0 8) (19 0) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-nontrap-call" "xfn_fln13" 0
+      '((0 "xfn_fln13") (18 3) (4 3 0) (9 "xfn_fln13_s") (4 0 8) (19 3) (21))
+      '(("xfn_fln13_s" 0 32 t ((0 "xfn_fln13_s") (4 0 8) (21)))))
+    (xav-pol-fl-neg-case "fl-cs-neg-unwind-call" "xfn_fln14" 0
+      '((0 "xfn_fln14") (18 3) (10 7 0) (5 "e" 9831) (4 3 0) (4 0 8) (19 3) (21) (0 9831) (9 "rt_unwind_return") (75)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-tailjmp" "xfn_fln15" 0
+      '((0 "xfn_fln15") (18 3) (10 7 0) (5 "e" "xfn_fln15_s") (4 3 0) (4 0 8) (19 3) (21))
+      '(("xfn_fln15_s" 0 32 t ((0 "xfn_fln15_s") (4 0 8) (21)))))
+    (xav-pol-fl-neg-case "fl-cs-neg-jmp-entry" "xfn_fln16" 0
+      '((0 "xfn_fln16") (18 3) (4 3 0) (10 7 0) (5 "e" "xfn_fln16") (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-body-read" "xfn_fln17" 0
+      '((0 "xfn_fln17") (18 3) (1 1 3) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-ind-call" "xfn_fln18" 0
+      '((0 "xfn_fln18") (18 3) (4 3 0) (4 10 0) (59 7) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-ind-jmp" "xfn_fln19" 0
+      '((0 "xfn_fln19") (18 3) (4 3 0) (4 10 0) (60 7) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-no-epi" "xfn_fln20" 0
+      '((0 "xfn_fln20") (18 3) (4 3 0) (9 "rt_prim_oob") (75)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-ngc-nonzero" "xfn_fln21" 1
+      '((0 "xfn_fln21") (18 3) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-zero-rw-op" "xfn_fln22" 0
+      '((0 "xfn_fln22") (18 3) (4 3 0) (150 216 2) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-syscall" "xfn_fln23" 0
+      '((0 "xfn_fln23") (18 3) (4 3 0) (53) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-jcc-unwind" "xfn_fln24" 0
+      '((0 "xfn_fln24") (18 3) (10 7 0) (5 "e" "rt_unwind_return") (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-near-stkchk-tc" "xfn_fln25" 0
+      '((0 "xfn_fln25") (70 11 512) (22 4 11) (5 "be" "rt_sb_stack_err") (18 3) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-near-stkchk-cmp" "xfn_fln26" 0
+      '((0 "xfn_fln26") (70 11 504) (10 11 0) (5 "be" "rt_sb_stack_err") (18 3) (4 3 0) (4 0 8) (19 3) (21)) nil)
+    (xav-pol-fl-neg-case "fl-cs-neg-near-stkchk-trap" "xfn_fln27" 0
+      '((0 "xfn_fln27") (70 11 504) (22 4 11) (5 "be" "rt_prim_oob") (18 3) (4 3 0) (4 0 8) (19 3) (21)) nil)))
+
+;; Negative AArch64 MIR-GFP fixtures pinning mixed `raw-mv` non-fixnum `val`, mult-of-8 raw `i64`, and SIMD lane shift.
+(def xav-a64-neg-raw-mv-gfp-cases () -> list
+  (append
+    (xav-a64-neg-raw-mv-gfp-cases-b)
+    (list
+      ;; Mixed `raw-mv` `(i64 val)`: non-fixnum `x1` must NOT get `pfix`, so `add-i 19 1 8` turns raw.
+      (list "a64-neg-raw-mv-i64-val-nonfix-x1" t
+        '(xa-air-a64-mir-dump "a64-test" nil
+           (air-module m
+             (func xfn_f_rmv_nf ((x val)) -> (i64 val) (attrs (conv raw-mv))
+               (block b0 ((x val)) (ret (i 5) x)))
+             (func xfn_caller ((a val)) -> (val) (attrs)
+               (block b0 ((a val))
+                 (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_nf) a)
+                   (attr abi ((raw-mv) (params val) (rets i64 val))))
+                 (= (v2 val) (call.rt (sym rt_b_cons) a a))
+                 (ret r1))))
+           (("xfn_f_rmv_nf" 0 32 t
+             ((lbl "xfn_f_rmv_nf") (mov-rr 1 0) (movz 0 5 0) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+            ("xfn_caller" 1 32 nil
+             ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+              (movz 16 1 0) (stp-off 19 16 29 -2)
+              (bl "xfn_f_rmv_nf") (add-i 19 1 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+              (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+      ;; Mixed `raw-mv` `(i64 val)`: raw `x0 = 8` (multiple of 8!) must stay raw and NEVER get `pfix`.
+      (list "a64-neg-raw-mv-i64-val-raw-x0-mult8" t
+        '(xa-air-a64-mir-dump "a64-test" nil
+           (air-module m
+             (func xfn_f_rmv_m8 ((x val)) -> (i64 val) (attrs (conv raw-mv))
+               (block b0 ((x val)) (= (c1 val) (l.fix.word (i 16)) (attr tag0 t)) (ret (i 8) c1)))
+             (func xfn_caller ((a val)) -> (val) (attrs)
+               (block b0 ((a val))
+                 (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_m8) a)
+                   (attr abi ((raw-mv) (params val) (rets i64 val))))
+                 (= (v2 val) (call.rt (sym rt_b_cons) a a))
+                 (ret r1))))
+           (("xfn_f_rmv_m8" 0 32 t
+             ((lbl "xfn_f_rmv_m8") (movz 0 8 0) (movz 1 16 0) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+            ("xfn_caller" 1 32 nil
+             ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+              (movz 16 1 0) (stp-off 19 16 29 -2)
+              (bl "xfn_f_rmv_m8") (add-i 19 0 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+              (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+      ;; Mixed `raw-mv` `((vec f64 2) val i64)`: SIMD skips GPR lane, so `x1` is raw `i64` even when mult-of-8.
+      (list "a64-neg-raw-mv-simd-i64-x1-raw" t
+        '(xa-air-a64-mir-dump "a64-test" nil
+           (air-module m
+             (func xfn_f_rmv_sv ((x val)) -> ((vec f64 2) val i64) (attrs (conv raw-mv))
+               (block b0 ((x val))
+                 (= (v0 (vec f64 2)) (v.pack (type (vec f64 2)) (f 0.0) (f 0.0)))
+                 (= (c0 val) (l.fix.word (i 8)) (attr tag0 t))
+                 (ret v0 c0 (i 16))))
+             (func xfn_caller ((a val)) -> (val) (attrs)
+               (block b0 ((a val))
+                 (= ((r0 (vec f64 2)) (r1 val) (r2 i64)) (call (sym xfn_f_rmv_sv) a)
+                   (attr abi ((raw-mv) (params val) (rets (vec f64 2) val i64))))
+                 (= (v2 val) (call.rt (sym rt_b_cons) a a))
+                 (ret r1))))
+           (("xfn_f_rmv_sv" 0 32 t
+             ((lbl "xfn_f_rmv_sv") (movz 0 8 0) (movz 1 16 0) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets (vec f64 2) val i64) (raw-mv))
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+            ("xfn_caller" 1 32 nil
+             ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+              (movz 16 1 0) (stp-off 19 16 29 -2)
+              (bl "xfn_f_rmv_sv") (mov-rr 19 1) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+              (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+             (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons"))))
+
+;; Negative AArch64 MIR-GFP fixtures pinning missing `raw-mv` attr, `$u` alias exclusion, and chained raw-to-`val`.
+(def- xav-a64-neg-raw-mv-gfp-cases-b () -> list
+  (list
+    ;; Mixed `(val i64)` without `(conv raw-mv)` must NOT seed `val` lane `pfix`.
+    (list "a64-neg-raw-mv-no-conv-attr" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_nc ((x val)) -> (val i64) (attrs)
+             (block b0 ((x val)) (= (c0 val) (l.fix.word (i 8)) (attr tag0 t)) (ret c0 (i 5))))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret a))))
+         (("xfn_f_rmv_nc" 0 32 t
+           ((lbl "xfn_f_rmv_nc") (movz 0 8 0) (movz 1 5 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val i64) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_nc") (add-i 19 0 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+    ;; Unboxed `$u` alias tagging a `raw-mv` AIR-L function must NOT inherit `val` `pfix` return lanes.
+    (list "a64-neg-raw-mv-dollar-u-alias" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_ua ((x val)) -> (val i64) (attrs (conv raw-mv))
+             (block b0 ((x val)) (= (c0 val) (l.fix.word (i 8)) (attr tag0 t)) (ret c0 (i 5))))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret a))))
+         (("xfn_f_rmv_ua$u" 0 32 t
+           ((lbl "xfn_f_rmv_ua$u") (movz 0 8 0) (movz 1 5 0) (ret)) nil
+           (ev 1 (air-fn "xfn_f_rmv_ua")
+             (tier2-v1 (sig (params val) (rets val i64) (raw-mv))
+               (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_ua$u") (add-i 19 0 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+    ;; Chained `raw-mv` `(i64 val)`: copying callee's raw `x0` (mult-of-8!) into `val` lane `x1` must stay raw in MIR-GFP.
+    (list "a64-neg-raw-mv-chain-raw-to-val" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_c1 ((x val)) -> (i64 val) (attrs (conv raw-mv))
+             (block b0 ((x val)) (= (c1 val) (l.fix.word (i 16)) (attr tag0 t)) (ret (i 8) c1)))
+           (func xfn_f_rmv_c2 ((x val)) -> (i64 val) (attrs (conv raw-mv))
+             (block b0 ((x val))
+               (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_c1) x)
+                 (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (ret r0 r1)))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_c2) a)
+                 (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r1))))
+         (("xfn_f_rmv_c1" 0 32 t
+           ((lbl "xfn_f_rmv_c1") (movz 0 8 0) (movz 1 16 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_f_rmv_c2" 0 32 t
+           ((lbl "xfn_f_rmv_c2") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (bl "xfn_f_rmv_c1") (mov-rr 1 0) (movz 0 5 0) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_c2") (add-i 19 1 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")))
+
+;; Positive AArch64 MIR-GFP fixtures pinning mixed `raw-mv` `(i64 val)`, `(f64 i64 val)`, and `((vec f64 2) val i64)`.
+(def xav-a64-pos-raw-mv-cases () -> list
+  (list
+    (list "a64-pos-raw-mv-i64-val-fix-x1" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_fx ((x val)) -> (i64 val) (attrs (conv raw-mv))
+             (block b0 ((x val)) (= (c1 val) (l.fix.word (i 8)) (attr tag0 t)) (ret (i 5) c1)))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 i64) (r1 val)) (call (sym xfn_f_rmv_fx) a)
+                 (attr abi ((raw-mv) (params val) (rets i64 val))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r1))))
+         (("xfn_f_rmv_fx" 0 32 t
+           ((lbl "xfn_f_rmv_fx") (movz 0 5 0) (movz 1 8 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets i64 val) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_fx") (add-i 19 1 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (list "a64-pos-raw-mv-f64-i64-val-fix-x1" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_fv ((x val)) -> (f64 i64 val) (attrs (conv raw-mv))
+             (block b0 ((x val)) (= (c1 val) (l.fix.word (i 8)) (attr tag0 t)) (ret (f 1.0) (i 5) c1)))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 f64) (r1 i64) (r2 val)) (call (sym xfn_f_rmv_fv) a)
+                 (attr abi ((raw-mv) (params val) (rets f64 i64 val))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r2))))
+         (("xfn_f_rmv_fv" 0 32 t
+           ((lbl "xfn_f_rmv_fv") (movz 0 5 0) (movz 1 8 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets f64 i64 val) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_fv") (add-i 19 1 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (list "a64-pos-raw-mv-simd-val-fix-x0" t
+      '(xa-air-a64-mir-dump "a64-test" nil
+         (air-module m
+           (func xfn_f_rmv_sv2 ((x val)) -> ((vec f64 2) val i64) (attrs (conv raw-mv))
+             (block b0 ((x val))
+               (= (v0 (vec f64 2)) (v.pack (type (vec f64 2)) (f 0.0) (f 0.0)))
+               (= (c0 val) (l.fix.word (i 8)) (attr tag0 t))
+               (ret v0 c0 (i 5))))
+           (func xfn_caller ((a val)) -> (val) (attrs)
+             (block b0 ((a val))
+               (= ((r0 (vec f64 2)) (r1 val) (r2 i64)) (call (sym xfn_f_rmv_sv2) a)
+                 (attr abi ((raw-mv) (params val) (rets (vec f64 2) val i64))))
+               (= (v2 val) (call.rt (sym rt_b_cons) a a))
+               (ret r1))))
+         (("xfn_f_rmv_sv2" 0 32 t
+           ((lbl "xfn_f_rmv_sv2") (movz 0 8 0) (movz 1 5 0) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets (vec f64 2) val i64) (raw-mv))
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_caller" 1 32 nil
+           ((lbl "xfn_caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (movz 16 1 0) (stp-off 19 16 29 -2)
+            (bl "xfn_f_rmv_sv2") (add-i 19 0 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
+                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
+
+;; Direct unit checks on mixed `raw-mv` MIR-GFP: `xav-a64-gc-combine-lf` raw-lane + bits 9/10 masking,
+;; `xav-t2-a64-raw-mv-raw-bits` 8-lane cap (11-lane input), `fvx0` raw-lane seeding inside `xav-a64-gc-mir-fix-mod`,
+;; and `$f64` alias exclusion.
+(def xav-a64-rmv-unit-err () -> (? str)
+  (let* ((lf1 (xav-a64-gc-combine-lf (put (map) "f" 1539) (put (map) "f" (fxshl 1 20))))
+         (lf2 (xav-a64-gc-combine-lf (put (map) "f" 1539) (put (map) "f" (fxshl 2 20))))
+         (r11 (xav-t2-a64-raw-mv-raw-bits '(val val val val val val val val i64 i64 i64) 0 0))
+         (m11 (fxand (fxxor (xav-t2-a64-raw-mv-raw-bits '(val val val val val val val val val val val) 0 0) 255) 255))
+         (lmod '(air-module m
+                  (func xfn_u_c1 ((x val)) -> (i64 val) (attrs (conv raw-mv))
+                    (block b0 ((x val)) (= (c1 val) (l.fix.word (i 16)) (attr tag0 t)) (ret (i 8) c1)))
+                  (func xfn_u_c2 ((x val)) -> (i64 val) (attrs (conv raw-mv))
+                    (block b0 ((x val)) (= (c1 val) (l.fix.word (i 16)) (attr tag0 t)) (ret (i 5) c1)))
+                  (func xfn_u_fa ((x val)) -> (val i64) (attrs (conv raw-mv))
+                    (block b0 ((x val)) (= (c0 val) (l.fix.word (i 8)) (attr tag0 t)) (ret c0 (i 5))))
+                  (func xfn_main ((x val)) -> (val) (attrs)
+                    (block b0 ((x val)) (ret x)))))
+         (mfns '(("xfn_u_c1" 0 32 t ((lbl "xfn_u_c1") (movz 0 8 0) (movz 1 16 0) (ret)) nil
+                  (ev 1 (air-fn "xfn_u_c1")))
+                 ("xfn_u_c2" 1 32 nil
+                  ((lbl "xfn_u_c2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                   (movz 16 1 0) (stur-x 16 29 -8) (movz 16 7 0) (stur-x 16 29 -16)
+                   (bl "xfn_u_c1") (stur-x 0 29 -16) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+                   (movz 0 5 0) (movz 1 16 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+                  (ev 1 (air-fn "xfn_u_c2")))
+                 ("xfn_u_fa$f64" 0 32 t ((lbl "xfn_u_fa$f64") (movz 0 8 0) (movz 1 5 0) (ret)) nil
+                  (ev 1 (air-fn "xfn_u_fa")))
+                 ("xfn_main" 0 32 nil
+                  ((lbl "xfn_main") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (bl "xfn_u_c2") (bl "xfn_u_fa$f64") (movz 0 7 0) (ldp-post 29 30 31 2) (ret)) nil
+                  (ev 1 (air-fn "xfn_main"))))))
+    (bind (_ap rp _cf) (xav-a64-gc-mir-fix-mod mfns lmod (map) (xav-rt-strict-noalloc-set))
+      (cond
+        ((not (fx= (get-or lf1 "f" 0) (fxor (fxshl 1 20) 2)))
+         "rmv unit: combine-lf failed to mask raw lane 0 and bits 9/10 while preserving lane 1")
+        ((not (fx= (get-or lf2 "f" 0) (fxor (fxshl 2 20) 1537)))
+         "rmv unit: combine-lf cleared lane-0 bits 9/10 when only lane 1 was raw")
+        ((not (fx= (get-or rp "xfn_u_c1" 0) 2))
+         "rmv unit: mir-fix-mod failed to return exact lane-1 mask 2 for (i64 val) raw-mv")
+        ((not (fx= (get-or rp "xfn_u_c2" 0) 0))
+         "rmv unit: mir-fix-mod kept rpfix on callee rooting raw x0 from raw-mv call")
+        ((or (not (fx= r11 0)) (not (fx= m11 255)))
+         "rmv unit: raw-mv-raw-bits set bits past the x0..x7 cap")
+        ((not (fx= (get-or rp "xfn_u_fa$f64" 0) 0))
+         "rmv unit: mir-fix-mod seeded rpfix on $f64 alias")
+        (t nil)))))
