@@ -30,9 +30,13 @@
   (def- enter-delivery-prov ((st FsStore) (sid i64) (did i64)) -> (res/Result FsStore str)
     (let* ((rg0 (os-fs-enter-delivery-shared st)) (rg1 (if (res/err-p rg0) rg0 (os-fs-enter-space-barrier-id (res/ok-val rg0) sid))))
       (if (res/err-p rg1) rg1 (os-fs-enter-dom-prov-id (res/ok-val rg1) did))))
+  ;; Scrub hot segments for Space sid (oid==0) or object (sid, oid) on non-clean outcomes.
+  (def- scrub-hot-obj ((out FsOutcome) (sid i64) (oid i64)) -> FsOutcome
+    (scrub-on-nonclean out (lambda ((a HotSegment)) -> bool
+                             (and (fx= (hotsegment-space-id a) sid)
+                                  (or (fx= oid 0) (fx= (hotsegment-obj-id a) oid))))))
   ;; Leave SpaceCommitBarrier, DomainProvLock, and shared delivery guard in reverse order.
-  (def- leave-delivery-prov ((st FsStore) (sid i64) (did i64)) -> FsStore (leave-ds (os-fs-leave-space-barrier-id (os-fs-leave-dom-prov-id st did) sid)))
-  (def- leave-ds ((st FsStore)) -> FsStore (fsoutcome-store (os-fs-leave-delivery-shared st)))
+  (def- leave-delivery-prov ((st FsStore) (sid i64) (did i64)) -> FsStore (fsoutcome-store (os-fs-leave-delivery-shared (os-fs-leave-space-barrier-id (os-fs-leave-dom-prov-id st did) sid))))
   (def os-fs-create-space ((st FsStore) (caller-dom i64) (name str) (owner-dom i64) (min-cls i64) (encrypted bool) (sync-ceiling bool) (max-bytes i64) (max-snap-bytes i64) (max-objs i64) (max-snapshots i64) (max-ckpt-bytes i64) (chunk-size i64)) -> FsOutcome
     (let ((sid (fsstore-next-space-id st)))
       (cond
@@ -68,14 +72,15 @@
                                      (map) (map) (map) (map) (map) (map))))
            (os-fs-publish-atomic st nil (list rec) (put (fsstore-spaces st) sid sp) (fsstore-blobs st)
                                  (fx+ sid 1) (fsstore-next-snap-id st) sid nil
-                                 (lambda ((s1 FsStore)) -> (res/Result (vec any) str) (rebuild-new-space-on s1 sid sp (list rec) sid))))))))
-  ;; Delegate SpaceState updates to shared os_fs_store/os-fs-sp-with.
-  (def- sp-with-commit ((sp SpaceState) (sg i64) (soq i64) (noid i64) (ep i64) (rev bool)
-                        (sync-en bool) (ever-sync bool) (prev-r str) (root str)
-                        (used i64) (sbytes i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor))
-                        (lbls (map str i64)) (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry))
-                        (peers (map str SyncPeerState))) -> SpaceState
-    (os-fs-sp-with sp sg soq noid ep rev sync-en ever-sync prev-r root used sbytes ents flrs lbls snps fcs peers))
+                                 (lambda ((a FsStore)) -> (res/Result (vec any) str) (rebuild-new-space-on a sid sp (list rec) sid))))))))
+  ;; Extract cached (el, tr, sc) from wire-cache when entries pointer matches es0 (el=-1 on miss; non-acyclic at -O2).
+  (def- wc-unpack ((wc0 (map i64 (vec any))) (sid i64) (es0 (map i64 ObjectMeta))) -> (pair (pair i64 (? EntriesTrie)) (? SnapCache))
+    (if (fx< sid 0) (wc-unpack wc0 0 es0)
+      (let ((w (get-or wc0 sid nil)))
+        (if (or (null w) (not (eq (at w 0) es0)))
+          (cons (cons -1 nil) nil)
+          (let ((hl (len w)))
+            (cons (cons (at w 1) (if (fx>= hl 3) (at w 2) nil)) (if (fx>= hl 4) (at w 3) nil)))))))
   (def- build-revoke-space ((st FsStore) (space-id i64)) -> (res/Result (vec any) str)
     (cond
       ((not (has (fsstore-spaces st) space-id)) (res/Err "ERR_NOT_FOUND: missing"))
@@ -90,7 +95,7 @@
              (fcs1 (put (spacestate-fences sp) (os-fs-fence-key 2 space-id) fe))
              (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp)
                                           (os-fs-entries-root (spacestate-entries sp)) (os-fs-fences-root fcs1)))
-             (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp) new-ep t
+             (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp) new-ep t
                                   (spacestate-sync-enabled sp) (spacestate-ever-synced sp) (spacestate-root-cid sp) root1
                                   (spacestate-used-bytes sp) (spacestate-snap-bytes sp) (spacestate-entries sp)
                                   (spacestate-policy-floors sp) (spacestate-labels sp) (spacestate-snapshots sp)
@@ -124,9 +129,9 @@
                     (os-fs-err-clean (if inh st-ex (os-fs-leave-delivery-excl st-ex)) (res/err-err rb))
                     (let* ((v (res/ok-val rb))
                            (tr0 (os-fs-publish-atomic-tracked st-ex (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) t
-                                  (lambda ((s1 FsStore)) -> (res/Result (vec any) str) (build-revoke-space s1 space-id))))
+                                  (lambda ((a FsStore)) -> (res/Result (vec any) str) (build-revoke-space a space-id))))
                            (o0 (car tr0)) (from-s2 (cdr tr0))
-                           (o1 (if from-s2 o0 (scrub-on-nonclean o0 (lambda ((hs HotSegment)) -> bool (fx= (hotsegment-space-id hs) space-id)))))
+                           (o1 (if from-s2 o0 (scrub-hot-obj o0 space-id 0)))
                            (st-f0 (if inh (fsoutcome-store o1) (os-fs-leave-delivery-excl (fsoutcome-store o1))))
                            (st-f (if (and (not from-s2) (fx= (fsoutcome-kind o1) (FS-OUTCOME-INDETERMINATE))
                                           (has (fsstore-spaces st-f0) space-id)
@@ -228,7 +233,7 @@
             (os-fs-err-clean st "ERR_LIMIT: Store next_space_id 52-bit ceiling exhausted"))
            (t
             (let* ((eff-mckpt (if (fx= req-max-ckpt 0) (spacestate-max-ckpt-bytes src) req-max-ckpt))
-                   (all-objs (collect-acc-objs (os-fs-sort-i64 (map-keys (spacestate-entries src))) src nil))
+                   (all-objs (collect-acc-objs (map-keys (spacestate-entries src)) src nil))
                    (vis-ids (acc/os-acc-filter-visible cap (acc/caprecord-slot-epoch cap) dom ctx all-objs 1))
                    (fmin (if (fx> (acc/domainstate-hwm-cls dom) (spacestate-min-cls src))
                            (acc/domainstate-hwm-cls dom) (spacestate-min-cls src)))
@@ -239,7 +244,7 @@
                        (ents1 (at v 0))
                        (flrs1 (at v 1))
                        (used1 (at v 2))
-                       (rlbl (os-fs-rebuild-labels (os-fs-sort-i64 (map-keys ents1)) ents1 (map))))
+                       (rlbl (os-fs-rebuild-labels (map-keys ents1) ents1 (map))))
                   (if (res/err-p rlbl)
                     (os-fs-err-clean st (res/err-err rlbl))
                     (let* ((nsid (fsstore-next-space-id st))
@@ -270,7 +275,7 @@
                            (cpl (if non-empty
                                   (os-fs-encode-commit-payload
                                     (make-commitpayload 1 groot root1 (spacestate-next-obj-id src) 1 fmin 0 0
-                                                        (os-fs-entries-to-put-ops (os-fs-sort-i64 (map-keys ents1)) ents1 nil)
+                                                        (os-fs-entries-to-put-ops (map-keys ents1) ents1 nil)
                                                         nil nil))
                                   ""))
                            (st (if (not rra) (os-fs-gc-dead-caps st now-ms) st)))
@@ -292,8 +297,8 @@
                                                         (map) (map) (map)))
                                (out (os-fs-publish-atomic st nil recs (put (fsstore-spaces st) nsid sp-new)
                                                           (fsstore-blobs st) (fx+ nsid 1) (fsstore-next-snap-id st) nsid nil
-                                                          (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                            (rebuild-new-space-on s1 nsid sp-new recs nsid)))))
+                                                          (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                            (rebuild-new-space-on a nsid sp-new recs nsid)))))
                           (if (and (os-fs-outcome-ok-p out) (fx> (acc/caprecord-lease-exp cap) 0)
                                    (fx< (os-fs-count-dom-slots (fsstore-cap-table (fsoutcome-store out)) caller-dom) 128))
                             (let* ((st-ok (fsoutcome-store out))
@@ -311,7 +316,7 @@
            (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp)
                                         (os-fs-entries-root (spacestate-entries sp))
                                         (os-fs-fences-root (spacestate-fences sp))))
-           (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp) (spacestate-obj-epoch sp)
+           (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp) (spacestate-obj-epoch sp)
                                 (spacestate-op-revoked sp) enabled (or (spacestate-ever-synced sp) enabled)
                                 (spacestate-root-cid sp) root1 (spacestate-used-bytes sp) (spacestate-snap-bytes sp)
                                 (spacestate-entries sp) (spacestate-policy-floors sp) (spacestate-labels sp)
@@ -343,7 +348,7 @@
            (t
             (let ((v (res/ok-val (build-set-sync st space-id enabled))))
               (os-fs-publish-atomic st (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) nil
-                (lambda ((s1 FsStore)) -> (res/Result (vec any) str) (build-set-sync s1 space-id enabled))))))))))
+                (lambda ((a FsStore)) -> (res/Result (vec any) str) (build-set-sync a space-id enabled))))))))))
   ;; Construct the 6:SNAP_OP commit bundle using pre-fetched SpaceState `sp`.
   (def- build-snap-create-with ((st FsStore) (sp SpaceState) (space-id i64) (snap-name str)) -> (res/Result (vec any) str)
     (let* ((soq1 (fx+ (spacestate-snap-op-seq sp) 1))
@@ -355,7 +360,7 @@
            (sbytes1 (fx+ (spacestate-snap-bytes sp)
                          (if (and (not (null wce)) (eq (at wce 0) es))
                            (fx+ 54 (fx+ (len snap-name) (at wce 1))) (os-fs-snapshot-wire-len sr))))
-           (sp1 (sp-with-commit sp (spacestate-space-gen sp) soq1 (spacestate-next-obj-id sp) (spacestate-obj-epoch sp)
+           (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) (spacestate-space-gen sp) soq1 (spacestate-next-obj-id sp) (spacestate-obj-epoch sp)
                                 (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
                                 (spacestate-prev-root-cid sp) (spacestate-root-cid sp) (spacestate-used-bytes sp) sbytes1
                                 es (spacestate-policy-floors sp) (spacestate-labels sp) snps1 (spacestate-fences sp)
@@ -383,16 +388,14 @@
              (os-fs-err-clean st "ERR_RIGHTS: denied"))
             (t
              (let* ((v (res/ok-val (build-snap-create-with st sp space-id snap-name)))
-                    (wc0 (fsstore-wire-cache st)) (wce (get-or wc0 space-id nil)) (es (spacestate-entries sp))
-                    (hit (and (not (null wce)) (eq (at wce 0) es)))
-                    (el0 (if (and (not (null wce)) hit) (at wce 1) (os-fs-entries-wire-len es)))
-                    (tr0 (if (and (not (null wce)) hit (fx>= (len wce) 3)) (at wce 2) nil))
-                    (sc0 (if (and (not (null wce)) hit (fx>= (len wce) 4)) (at wce 3) nil))
-                    (sc1 (os-fs-snap-cache-on-snap-create sc0 (spacestate-snapshots sp) (spacestate-snapshots (get (at v 2) space-id)) es snap-name el0))
-                    (st-w (os-fs-store-with-wire-cache st (put wc0 space-id (vec es el0 tr0 sc1)))))
+                    (wc0 (fsstore-wire-cache st)) (es (spacestate-entries sp))
+                    (up (wc-unpack wc0 space-id es))
+                    (el0 (let ((e (car (car up)))) (if (fx>= e 0) e (os-fs-entries-wire-len es))))
+                    (sc1 (os-fs-snap-cache-on-snap-create (cdr up) (spacestate-snapshots sp) (spacestate-snapshots (get (at v 2) space-id)) es snap-name el0))
+                    (st-w (os-fs-store-with-wire-cache st (put wc0 space-id (vec es el0 (cdr (car up)) sc1)))))
                (os-fs-publish-atomic st-w (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) nil
-                 (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                   (build-snap-create-with s1 (get (fsstore-spaces s1) space-id) space-id snap-name))))))))))
+                 (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                   (build-snap-create-with a (get (fsstore-spaces a) space-id) space-id snap-name))))))))))
 
   (def os-fs-snapshot-delete ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                               (space-id i64) (snap-id i64)) -> FsOutcome
@@ -416,23 +419,23 @@
            ((not (has (spacestate-snapshots sp) snap-id))
             (os-fs-err-clean st "ERR_NOT_FOUND: unknown snapshot"))
            (t
-            (let* ((mk-sd (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                            (let* ((sp0 (get (fsstore-spaces s1) space-id))
+            (let* ((mk-sd (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                            (let* ((sp0 (get (fsstore-spaces a) space-id))
                                    (soq1 (fx+ (spacestate-snap-op-seq sp0) 1))
                                    (snps1 (del (spacestate-snapshots sp0) snap-id))
                                    (sbytes1 (os-fs-snap-delta-bytes snps1 (spacestate-entries sp0)))
-                                   (sp1 (sp-with-commit sp0 (spacestate-space-gen sp0) soq1 (spacestate-next-obj-id sp0)
+                                   (sp1 (os-fs-sp-with sp0 (spacestate-min-cls sp0) (spacestate-space-gen sp0) soq1 (spacestate-next-obj-id sp0)
                                                         (spacestate-obj-epoch sp0) (spacestate-op-revoked sp0)
                                                         (spacestate-sync-enabled sp0) (spacestate-ever-synced sp0)
                                                         (spacestate-prev-root-cid sp0) (spacestate-root-cid sp0)
                                                         (spacestate-used-bytes sp0) sbytes1 (spacestate-entries sp0)
-                                                        (os-fs-prune-policy-floors s1 space-id (spacestate-entries sp0) snps1 (spacestate-policy-floors sp0))
+                                                        (os-fs-prune-policy-floors a space-id (spacestate-entries sp0) snps1 (spacestate-policy-floors sp0))
                                                         (spacestate-labels sp0) snps1 (spacestate-fences sp0) (spacestate-sync-peers sp0)))
                                    (pl (os-fs-encode-snap-op-payload
                                          (make-snapoppayload 2 snap-id soq1 (spacestate-space-gen sp0) (spacestate-root-cid sp0) "")))
                                    (rec (make-logrecord 6 0 0 space-id pl)))
-                              (res/Ok (vec nil (list rec) (put (fsstore-spaces s1) space-id sp1) (fsstore-blobs s1)
-                                           (fsstore-next-space-id s1) (fsstore-next-snap-id s1) snap-id)))))
+                              (res/Ok (vec nil (list rec) (put (fsstore-spaces a) space-id sp1) (fsstore-blobs a)
+                                           (fsstore-next-space-id a) (fsstore-next-snap-id a) snap-id)))))
                    (v (res/ok-val (mk-sd st))))
               (os-fs-publish-atomic st (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) nil mk-sd))))))))
   (def- clamp-rollback-meta ((om ObjectMeta) (live-opt (? ObjectMeta)) (flrs (map i64 PolicyFloor))
@@ -539,7 +542,7 @@
                 (os-fs-err-clean st (res/err-err rd))
                 (let* ((v (res/ok-val rd))
                        (ents1 (at v 0)) (flrs1 (at v 1)) (ops (at v 2)) (used1 (at v 3))
-                       (rlbl (os-fs-rebuild-labels (os-fs-sort-i64 (map-keys ents1)) ents1 (map)))
+                       (rlbl (os-fs-rebuild-labels (map-keys ents1) ents1 (map)))
                        (hot-res (os-fs-hot-reserved-for-space (fsstore-hot-segments st) space-id (spacestate-chunk-size sp))))
                   (cond
                      ((res/err-p rlbl) (os-fs-err-clean st (res/err-err rlbl)))
@@ -549,7 +552,7 @@
                      (let* ((sg1 (fx+ (spacestate-space-gen sp) 1))
                             (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp)
                                                          (os-fs-entries-root ents1) (os-fs-fences-root (spacestate-fences sp))))
-                            (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
+                            (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
                                                  (spacestate-obj-epoch sp) (spacestate-op-revoked sp)
                                                  (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
                                                  (spacestate-root-cid sp) root1 used1
@@ -560,43 +563,60 @@
                                                     (spacestate-obj-epoch sp) (spacestate-min-cls sp)
                                                     (if (spacestate-sync-enabled sp) 1 0) (spacestate-snap-op-seq sp) ops nil nil))
                             (rec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp))))
-                       (scrub-on-nonclean
+                       (scrub-hot-obj
                          (os-fs-publish-atomic st nil (list rec) (put (fsstore-spaces st) space-id sp1) (fsstore-blobs st)
                                                (fsstore-next-space-id st) (fsstore-next-snap-id st) sg1 nil
-                                               (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                 (os-fs-rebuild-commit-on s1 space-id sp1 nil (map) ops nil sg1 t)))
-                         (lambda ((hs HotSegment)) -> bool (fx= (hotsegment-space-id hs) space-id)))))))))))))))
-  ;; O(1) <=16-step incremental Radix-16 trie, wire-len, SnapCache & delta floor hint update for single-object PUT or DEL.
-  (def- cache-trie-op ((st FsStore) (sid i64) (sp SpaceState) (ents1 (map i64 ObjectMeta))
-                       (flrs1 (map i64 PolicyFloor)) (oid i64) (om-b (? str)) (old-wl i64)) -> (pair (pair str i64) FsStore)
-    (let* ((es0 (spacestate-entries sp)) (snps (spacestate-snapshots sp)) (wc0 (fsstore-wire-cache st)) (wce (get-or wc0 sid nil))
-           (hit (and (not (null wce)) (eq (at wce 0) es0)))
-           (tr-hit (if (and (not (null wce)) hit (fx>= (len wce) 3)) (at wce 2) nil))
-           (tr1 (cond
-                  ((not (null tr-hit))
-                   (if (null om-b) (os-fs-trie-del tr-hit oid 0)
-                     (os-fs-trie-put tr-hit oid
-                       (sha256 (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ 6 (len om-b))) "AOSM1") 4) om-b))) 0)))
-                  ((and (not (null om-b)) (fx= (len es0) 0))
-                   (make-entriestrie
-                     (sha256 (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ 6 (len om-b))) "AOSM1") 4) om-b)))
-                     oid nil))
-                  (t (os-fs-trie-from-entries ents1 (map)))))
-           (add-wl (if (null om-b) 0 (len om-b)))
-           (el1 (cond ((and (not (null om-b)) (fx= (len es0) 0)) add-wl)
-                      ((and (not (null wce)) hit) (fx+ (fx- (at wce 1) old-wl) add-wl))
-                      (t (os-fs-entries-wire-len ents1))))
-           (sc0 (if (and (not (null wce)) hit (fx>= (len wce) 4)) (at wce 3) nil))
-           (sc1 (if (fx= (len snps) 0) nil (os-fs-snap-cache-step sc0 snps es0 ents1 (list oid))))
-           (sb1 (if (null sc1) 0 (fx+ (snapcache-meta-len sc1) (snapcache-delta sc1)))))
-      (cons (cons (entriestrie-h tr1) sb1) (os-fs-store-with-wire-cache st (put wc0 sid (vec ents1 el1 tr1 sc1 flrs1 (list oid)))))))
-  ;; Create a new object (authorizes cap BEFORE label/quota checks -> 0 oracle leak; enforces A4 sealed==0,
+                                               (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                 (os-fs-rebuild-commit-on a space-id sp1 nil (map) ops nil sg1 t)))
+                         space-id 0)))))))))))))
+  ;; O(1) <=16-step incremental Radix-16 trie, wire-len, SnapCache, SpaceState & 2:COMMIT record builder for single-object PUT/DEL (non-acyclic at -O2).
+  (def- cache-trie-op ((st FsStore) (sid i64) (sp SpaceState) (ents1 (map i64 ObjectMeta)) (flrs1 (map i64 PolicyFloor))
+                       (lbls1 (map str i64)) (fcs1 (map str FenceEntry)) (peers1 (map str SyncPeerState))
+                       (next-oid i64) (used1 i64) (oid i64) (om (? ObjectMeta)) (old-wl i64)
+                       (cop CommitOp) (fences-l (list FenceEntry))) -> (pair (pair SpaceState LogRecord) FsStore)
+    (if (fx< sid 0)
+      (cache-trie-op st 0 sp ents1 flrs1 lbls1 fcs1 peers1 next-oid used1 oid om old-wl cop fences-l)
+      (let* ((es0 (spacestate-entries sp))
+             (snps (spacestate-snapshots sp))
+             (wc0 (fsstore-wire-cache st))
+             (up (wc-unpack wc0 sid es0))
+             (el0 (car (car up)))
+             (tr-w (cdr (car up)))
+             (tr0
+               (cond
+                 ((not (null tr-w)) tr-w)
+                 ((and (not (null om)) (fx= (len es0) 0))
+                  (make-entriestrie (os-fs-empty-trie-cid) -1 nil))
+                 (t nil)))
+             (tr1 (cond ((null tr0) (os-fs-trie-from-entries ents1 (map)))
+                        ((null om) (os-fs-trie-del tr0 oid 0))
+                        (t (os-fs-trie-put tr0 oid (os-fs-obj-meta-hash om) 0))))
+             (add-wl (if (null om) 0 (os-fs-obj-meta-wire-len om)))
+             (el1 (cond ((and (not (null om)) (fx= (len es0) 0)) add-wl)
+                        ((fx>= el0 0) (fx+ (fx- el0 old-wl) add-wl))
+                        (t (os-fs-entries-wire-len ents1))))
+             (sc1 (if (fx= (len snps) 0) nil (os-fs-snap-cache-step (cdr up) snps es0 ents1 (list oid))))
+             (sb1 (if (null sc1) 0 (fx+ (snapcache-meta-len sc1) (snapcache-delta sc1))))
+             (sg1 (fx+ (spacestate-space-gen sp) 1))
+             (froot (if (fx= (len fcs1) 0) (os-fs-empty-trie-cid) (os-fs-fences-root fcs1)))
+             (root1 (os-fs-space-root-cid sid sg1 (spacestate-root-cid sp) (entriestrie-h tr1) froot))
+             (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) sg1 (spacestate-snap-op-seq sp) next-oid (spacestate-obj-epoch sp)
+                                 (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
+                                 (spacestate-root-cid sp) root1 used1 sb1 ents1 flrs1 lbls1 snps fcs1 peers1))
+             (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 next-oid (spacestate-obj-epoch sp)
+                                     (spacestate-min-cls sp) (if (spacestate-sync-enabled sp) 1 0)
+                                     (spacestate-snap-op-seq sp) (list cop) fences-l nil))
+             (crec (make-logrecord 2 0 0 sid (os-fs-encode-commit-payload cp)))
+             (st-w (os-fs-store-with-wire-cache st (put wc0 sid (vec ents1 el1 tr1 sc1 flrs1 (list oid))))))
+        (cons (cons sp1 crec) st-w))))
+  ;; Create a new object (authorizes cap BEFORE label/quota checks -> 0 oracle leak; enforces A4 sealed==0, non-acyclic at -O2).
   (def os-fs-create ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                      (space-id i64) (type-bit i64) (req-cls i64) (req-sinks i64) (sealed i64)
                      (label str) (tags (list str)) (attrs (map str str)) (payload str)) -> FsOutcome
-    (if (os-fs-store-quarantined-p st)
-      (os-fs-err-clean st "ERR_STATE: store quarantined")
-      (let* ((cap (get-or (fsstore-cap-table st) cap-slot nil))
+    (cond
+      ((fx< space-id -9000000000000000) (os-fs-create st cap-slot caller-dom now-ms 0 type-bit req-cls req-sinks sealed label tags attrs payload))
+      ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
+      (t (let* ((cap (get-or (fsstore-cap-table st) cap-slot nil))
              (dom (get-or (fsstore-domains st) caller-dom nil))
              (sp (get-or (fsstore-spaces st) space-id nil)))
         (if (or (null cap) (null dom) (null sp))
@@ -652,31 +672,19 @@
                               (flrs1 (put fl0 oid pf))
                               (lbls1 (if lbl-empty (spacestate-labels sp)
                                        (put (spacestate-labels sp) (os-fs-label-key caller-dom label) oid)))
-                              (sg1 (fx+ (spacestate-space-gen sp) 1))
-                              (om-b (os-fs-encode-obj-meta om))
-                              (tp (cache-trie-op st-b space-id sp ents1 flrs1 oid om-b 0))
-                              (eroot (car (car tp))) (st-w (cdr tp))
-                              (froot (if (fx= (len fc0) 0) (os-fs-empty-trie-cid) (os-fs-fences-root fc0)))
-                              (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp) eroot froot))
-                              (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (fx+ oid 1) (spacestate-obj-epoch sp)
-                                                   (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                                   (spacestate-root-cid sp) root1 (fx+ (spacestate-used-bytes sp) (len payload))
-                                                   (spacestate-snap-bytes sp) ents1 flrs1 lbls1 (spacestate-snapshots sp)
-                                                   fc0 (spacestate-sync-peers sp)))
                               (use-inl (or fast-inl (and (fx<= (len payload) 4096) (fx= (len nodes) 1))))
+                              (cop (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0))
+                              (tp (cache-trie-op st-b space-id sp ents1 flrs1 lbls1 fc0 (spacestate-sync-peers sp)
+                                                 (fx+ oid 1) (fx+ (spacestate-used-bytes sp) (len payload)) oid om 0 cop nil))
+                              (sp1 (car (car tp))) (crec (cdr (car tp))) (st-w (cdr tp))
                               (blobs1 (if fast-inl (put (fsstore-blobs st-b) cid payload) (os-fs-store-put-nodes nodes (fsstore-blobs st-b))))
-                              (brecs (if use-inl nil (os-fs-blob-nodes-recs nodes space-id nil)))
-                              (cpl-b (let* (((s0 !strbuf) (strbuf-new (fx+ 112 (fx+ (len om-b) (if use-inl (fx+ 2 (len payload)) 0)))))
-                                            ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! s0 sg1) (spacestate-root-cid sp)) root1) (fx+ oid 1)) (spacestate-obj-epoch sp)) (spacestate-min-cls sp)) (if (spacestate-sync-enabled sp) 1 0)) (spacestate-snap-op-seq sp)) 1) 1) om-b) (if use-inl 1 0)))
-                                            ((s2 !strbuf) (if use-inl (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! s1 (fxand (len payload) 255)) (fxand (fxshr (len payload) 8) 255)) payload) s1)))
-                                       (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! s2 0) 0))))
-                              (crec (make-logrecord 2 0 0 space-id cpl-b)))
+                              (brecs (if use-inl nil (os-fs-blob-nodes-recs nodes space-id nil))))
                          (keep-caps-on-clean st (os-fs-publish-atomic st-w brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
                                                blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) oid nil
-                                               (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                 (os-fs-rebuild-commit-on s1 space-id sp1 brecs
+                                               (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                 (os-fs-rebuild-commit-on a space-id sp1 brecs
                                                    (if fast-inl (put (map) cid payload) (os-fs-store-put-nodes nodes (map)))
-                                                   (list (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0)) nil oid nil))))))))))))))))
+                                                   (list cop) nil oid nil)))))))))))))))))
 
   (def os-fs-read ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64))
       -> (pair FsStore (res/Result str str))
@@ -727,6 +735,7 @@
                      (space-id i64) (obj-id i64) (new-cls i64) (new-sinks i64) (new-sealed i64)
                      (new-tags (list str)) (new-attrs (map str str)) (new-payload (? str))) -> FsOutcome
     (cond
+      ((fx< space-id -9000000000000000) (os-fs-update st cap-slot caller-dom now-ms 0 obj-id new-cls new-sinks new-sealed new-tags new-attrs new-payload))
       ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
       ((or (not (has (fsstore-cap-table st) cap-slot)) (not (has (fsstore-domains st) caller-dom))
            (not (has (fsstore-spaces st) space-id))
@@ -804,36 +813,24 @@
                                                        (if (or (fx= new-sealed 1) (fx= (objectmeta-sealed old) 1)) 1 0) pep1))
                                 (ents1 (put (spacestate-entries sp) obj-id om1))
                                 (flrs1 (put (spacestate-policy-floors sp) obj-id pf1))
-                                (sg1 (fx+ (spacestate-space-gen sp) 1))
-                                (tp (cache-trie-op st-b space-id sp ents1 flrs1 obj-id (os-fs-encode-obj-meta om1) (os-fs-obj-meta-wire-len old)))
-                                (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp) (car (car tp)) (os-fs-fences-root (spacestate-fences sp))))
-                                (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
-                                                     (spacestate-obj-epoch sp) (spacestate-op-revoked sp)
-                                                     (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                                     (spacestate-root-cid sp) root1 used1 (cdr (car tp))
-                                                     ents1 flrs1 (spacestate-labels sp) (spacestate-snapshots sp)
-                                                     (spacestate-fences sp) (spacestate-sync-peers sp)))
                                 (use-inl (and has-pl (or (not was-log) (fx< sz1 cs)) (fx<= sz1 4096) (fx= (len nodes) 1)))
+                                (cop (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0))
+                                (tp (cache-trie-op st-b space-id sp ents1 flrs1 (spacestate-labels sp) (spacestate-fences sp)
+                                                   (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 obj-id om1
+                                                   (os-fs-obj-meta-wire-len old) cop nil))
+                                (sp1 (car (car tp))) (crec (cdr (car tp)))
                                 (blobs1 (if has-pl (os-fs-store-put-nodes nodes (fsstore-blobs st-b)) (fsstore-blobs st-b)))
                                 (brecs (if (or (not has-pl) use-inl) nil (os-fs-blob-nodes-recs nodes space-id nil)))
-                                (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 (spacestate-next-obj-id sp)
-                                                        (spacestate-obj-epoch sp) (spacestate-min-cls sp)
-                                                        (if (spacestate-sync-enabled sp) 1 0) (spacestate-snap-op-seq sp)
-                                                        (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0))
-                                                        nil nil))
-                                (crec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp)))
                                 (out (keep-caps-on-clean st (os-fs-publish-atomic (cdr tp) brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
                                                            blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) om1 nil
-                                                           (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                             (os-fs-rebuild-commit-on s1 space-id sp1 brecs (if has-pl (os-fs-store-put-nodes nodes (map)) (map))
-                                                               (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0)) nil om1 nil))))))
-                           (if has-hot
-                             (scrub-on-nonclean out (lambda ((hs HotSegment)) -> bool
-                                                      (and (fx= (hotsegment-space-id hs) space-id) (fx= (hotsegment-obj-id hs) obj-id))))
-                             out)))))))))))))))
+                                                           (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                             (os-fs-rebuild-commit-on a space-id sp1 brecs (if has-pl (os-fs-store-put-nodes nodes (map)) (map))
+                                                               (list cop) nil om1 nil))))))
+                           (if has-hot (scrub-hot-obj out space-id obj-id) out)))))))))))))))
 
   (def os-fs-seal ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64)) -> FsOutcome
     (cond
+      ((fx< space-id -9000000000000000) (os-fs-seal st cap-slot caller-dom now-ms 0 obj-id))
       ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
       ((and (not (fx= caller-dom 1)) (not (fx= caller-dom 2)))
        (os-fs-err-clean st "ERR_RIGHTS: denied"))
@@ -865,31 +862,22 @@
                                           (objectmeta-origin-foreign old) 1 pep1))
                    (ents1 (put (spacestate-entries sp) obj-id om1))
                    (flrs1 (put (spacestate-policy-floors sp) obj-id pf1))
-                   (sg1 (fx+ (spacestate-space-gen sp) 1))
-                   (tp (cache-trie-op st-s space-id sp ents1 flrs1 obj-id (os-fs-encode-obj-meta om1) (os-fs-obj-meta-wire-len old)))
-                   (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp) (car (car tp)) (os-fs-fences-root (spacestate-fences sp))))
-                   (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
-                                        (spacestate-obj-epoch sp) (spacestate-op-revoked sp)
-                                        (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                        (spacestate-root-cid sp) root1 (spacestate-used-bytes sp)
-                                        (spacestate-snap-bytes sp) ents1 flrs1 (spacestate-labels sp)
-                                        (spacestate-snapshots sp) (spacestate-fences sp) (spacestate-sync-peers sp)))
-                   (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 (spacestate-next-obj-id sp)
-                                           (spacestate-obj-epoch sp) (spacestate-min-cls sp)
-                                           (if (spacestate-sync-enabled sp) 1 0) (spacestate-snap-op-seq sp)
-                                           (list (make-commitop 1 om1 0 "" 0)) nil nil))
-                   (crec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp))))
-              (scrub-on-nonclean
+                   (cop (make-commitop 1 om1 0 "" 0))
+                   (tp (cache-trie-op st-s space-id sp ents1 flrs1 (spacestate-labels sp) (spacestate-fences sp)
+                                      (spacestate-sync-peers sp) (spacestate-next-obj-id sp) (spacestate-used-bytes sp)
+                                      obj-id om1 (os-fs-obj-meta-wire-len old) cop nil))
+                   (sp1 (car (car tp))) (crec (cdr (car tp))))
+              (scrub-hot-obj
                 (os-fs-publish-atomic (cdr tp) nil (list crec) (put (fsstore-spaces st-s) space-id sp1) (fsstore-blobs st-s)
                                       (fsstore-next-space-id st-s) (fsstore-next-snap-id st-s) om1 nil
-                                      (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                        (os-fs-rebuild-commit-on s1 space-id sp1 nil (map) (list (make-commitop 1 om1 0 "" 0)) nil om1 nil)))
-                (lambda ((hs HotSegment)) -> bool
-                  (and (fx= (hotsegment-space-id hs) space-id) (fx= (hotsegment-obj-id hs) obj-id)))))))))))
+                                      (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                        (os-fs-rebuild-commit-on a space-id sp1 nil (map) (list cop) nil om1 nil)))
+                space-id obj-id))))))))
   ;; Shared delete / atomic erase helper (preserves PolicyFloor if pinned by open StreamPin; tombstones sync-peers!).
   (def- delete-or-erase ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                          (space-id i64) (obj-id i64) (erase-p bool)) -> FsOutcome
     (cond
+      ((fx< space-id -9000000000000000) (delete-or-erase st cap-slot caller-dom now-ms 0 obj-id erase-p))
       ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
       ((or (not (has (fsstore-cap-table st) cap-slot)) (not (has (fsstore-domains st) caller-dom))
            (not (has (fsstore-spaces st) space-id))
@@ -922,30 +910,20 @@
                         nil))
                   (fcs1 (if (null fe) (spacestate-fences sp) (put (spacestate-fences sp) (os-fs-fence-key 1 obj-id) fe)))
                   (peers1 (if erase-p (os-fs-tombstone-sync-peers obj-id (spacestate-sync-peers sp)) (spacestate-sync-peers sp)))
-                  (sg1 (fx+ (spacestate-space-gen sp) 1))
-                  (tp (cache-trie-op st-s space-id sp ents1 flrs1 obj-id nil (os-fs-obj-meta-wire-len om)))
-                  (root1 (os-fs-space-root-cid space-id sg1 (spacestate-root-cid sp) (car (car tp)) (os-fs-fences-root fcs1)))
                   (used1 (let ((d (fx- (spacestate-used-bytes sp) (objectmeta-size om)))) (if (fx< d 0) 0 d)))
-                  (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
-                                       (spacestate-obj-epoch sp) (spacestate-op-revoked sp)
-                                       (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                       (spacestate-root-cid sp) root1 used1 (cdr (car tp))
-                                       ents1 flrs1 lbls1 (spacestate-snapshots sp) fcs1 peers1))
-                  (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 (spacestate-next-obj-id sp)
-                                          (spacestate-obj-epoch sp) (spacestate-min-cls sp)
-                                          (if (spacestate-sync-enabled sp) 1 0) (spacestate-snap-op-seq sp)
-                                          (list (make-commitop 2 nil 0 "" obj-id))
-                                          (if (null fe) nil (list fe)) nil))
-                  (rec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp))))
-             (scrub-on-nonclean
+                  (cop (make-commitop 2 nil 0 "" obj-id))
+                  (fences-l (if (null fe) nil (list fe)))
+                  (tp (cache-trie-op st-s space-id sp ents1 flrs1 lbls1 fcs1 peers1 (spacestate-next-obj-id sp) used1
+                                     obj-id nil (os-fs-obj-meta-wire-len om) cop fences-l))
+                  (sp1 (car (car tp))) (rec (cdr (car tp))))
+             (scrub-hot-obj
                (keep-caps-on-clean st (os-fs-publish-atomic (cdr tp) nil (list rec) (put (fsstore-spaces st-s) space-id sp1) (fsstore-blobs st-s)
                                      (fsstore-next-space-id st-s) (fsstore-next-snap-id st-s)
                                      (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil
-                                     (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                       (os-fs-rebuild-commit-on s1 space-id sp1 nil (map) (list (make-commitop 2 nil 0 "" obj-id))
-                                         (if (null fe) nil (list fe)) (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil))))
-               (lambda ((hs HotSegment)) -> bool
-                 (and (fx= (hotsegment-space-id hs) space-id) (fx= (hotsegment-obj-id hs) obj-id)))))))))))
+                                     (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                       (os-fs-rebuild-commit-on a space-id sp1 nil (map) (list cop)
+                                         fences-l (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil))))
+               space-id obj-id))))))))
 
   (def os-fs-delete ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64)) -> FsOutcome
     (delete-or-erase st cap-slot caller-dom now-ms space-id obj-id nil))
@@ -983,7 +961,7 @@
                       (not (fx= (fxand (acc/caprecord-sink-mask cap) 1) 1)))
                 (res/Err "ERR_RIGHTS: denied")
                 (let* ((st-b (burn-if-oneshot st1 cap))
-                       (objs (collect-acc-objs (os-fs-sort-i64 (map-keys (spacestate-entries sp))) sp nil))
+                       (objs (collect-acc-objs (map-keys (spacestate-entries sp)) sp nil))
                        (vis (acc/os-acc-filter-visible cap (acc/caprecord-slot-epoch cap) dom ctx objs 33))
                        (d1 (merge-dom-rows dom vis sp (acc/caprecord-sink-mask cap))))
                   (if (null d1) (res/Err "ERR_STATE: provenance overflow")
@@ -1164,7 +1142,7 @@
                                (r-pl (cond
                                        ((txop-has-payload op) (res/Ok (cons t (txop-payload op))))
                                        (fold-h
-                                        (let ((rb (os-fs-read-blob-bytes-with (objectmeta-cid old) (lambda ((c str)) -> (res/Result str str) (os-fs-resolve-blob (fsstore-backend st) (fsstore-media st) blobs (fsstore-blob-locs st) c)))) (hs (get hot hk)))
+                                        (let ((rb (os-fs-read-blob-bytes-with (objectmeta-cid old) (lambda ((a str)) -> (res/Result str str) (os-fs-resolve-blob (fsstore-backend st) (fsstore-media st) blobs (fsstore-blob-locs st) a)))) (hs (get hot hk)))
                                           (if (res/err-p rb) (res/Err (res/err-err rb))
                                             (let* ((ob (res/ok-val rb)) (pl (fx* (fx/ (hotsegment-base-size hs) cs) cs)))
                                               (res/Ok (cons t (cat (sub ob 0 (if (fx> pl (len ob)) (len ob) pl)) (hotsegment-buf hs))))))))
@@ -1250,17 +1228,16 @@
                  (let* ((v (res/ok-val ra))
                         (ents1 (at v 0)) (flrs1 (at v 1)) (blobs1 (at v 2)) (nblobs1 (at v 3)) (cops (at v 4))
                         (brecs (at v 5)) (ct1 (at v 6)) (hot1 (at v 7)) (next-oid (at v 8)) (used1 (at v 9))
-                        (es0 (spacestate-entries sp)) (wc0 (fsstore-wire-cache st)) (wce (get-or wc0 sid nil))
-                        (hit (and (not (null wce)) (eq (at wce 0) es0)))
-                        (rcch (os-fs-apply-commit-caches cops es0 ents1
-                                (if (and (not (null wce)) hit (fx>= (len wce) 3)) (at wce 2) nil)
-                                (if (and (not (null wce)) hit) (at wce 1) -1) (spacestate-labels sp))))
+                        (es0 (spacestate-entries sp)) (wc0 (fsstore-wire-cache st))
+                        (up (wc-unpack wc0 sid es0))
+                        (rcch (os-fs-apply-commit-caches cops es0 ents1 (cdr (car up)) (car (car up)) (spacestate-labels sp))))
                    (cond
                      ((res/err-p rcch) (os-fs-err-clean st (res/err-err rcch)))
                      ((fx> (fx+ used1 (os-fs-hot-reserved-for-space hot1 sid (spacestate-chunk-size sp))) (spacestate-max-bytes sp))
                       (os-fs-err-clean st "ERR_QUOTA: Space max_bytes exceeded"))
                      (t
-                      (let* ((co (res/ok-val rcch)) (tr1 (commitcacheout-tr co)) (oids (commitcacheout-oids co))
+                      (let* ((co (res/ok-val rcch)) (tr1 (car (car co))) (el1 (cdr (car co)))
+                             (lbls1 (car (cdr co))) (oids (cdr (cdr co)))
                              (sg1 (fx+ (spacestate-space-gen sp) 1))
                              (root1 (os-fs-space-root-cid sid sg1 (spacestate-root-cid sp) (entriestrie-h tr1) (os-fs-fences-root (spacestate-fences sp))))
                              (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 next-oid (spacestate-obj-epoch sp)
@@ -1269,23 +1246,20 @@
                         (if (fx> (len cpl) (superblock-max-rec-payload (fsstore-sb st)))
                           (os-fs-err-clean st "ERR_LIMIT: exceeded")
                           (let* ((snps (spacestate-snapshots sp))
-                                 (sc1 (if (fx= (len snps) 0) nil
-                                        (os-fs-snap-cache-step
-                                          (if (and (not (null wce)) hit (fx>= (len wce) 4)) (at wce 3) nil)
-                                          snps es0 ents1 oids)))
+                                 (sc1 (if (fx= (len snps) 0) nil (os-fs-snap-cache-step (cdr up) snps es0 ents1 oids)))
                                  (sb1 (if (null sc1) 0 (fx+ (snapcache-meta-len sc1) (snapcache-delta sc1))))
                                  (st-burned (os-fs-store-with-wire-cache (os-fs-store-with-caps st ct1 (fsstore-next-slot-id st))
-                                              (put wc0 sid (vec ents1 (commitcacheout-el co) tr1 sc1 flrs1 oids))))
+                                              (put wc0 sid (vec ents1 el1 tr1 sc1 flrs1 oids))))
                                  (crec (make-logrecord 2 0 0 sid cpl))
-                                 (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) next-oid (spacestate-obj-epoch sp)
+                                 (sp1 (os-fs-sp-with sp (spacestate-min-cls sp) sg1 (spacestate-snap-op-seq sp) next-oid (spacestate-obj-epoch sp)
                                                       (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                                      (spacestate-root-cid sp) root1 used1 sb1 ents1 flrs1 (commitcacheout-lbls co) snps
+                                                      (spacestate-root-cid sp) root1 used1 sb1 ents1 flrs1 lbls1 snps
                                                       (spacestate-fences sp) (spacestate-sync-peers sp)))
                                  (out (keep-caps-on-clean st (os-fs-publish-atomic st-burned brecs (list crec) (put (fsstore-spaces st-burned) sid sp1)
                                                             blobs1 (fsstore-next-space-id st-burned) (fsstore-next-snap-id st-burned)
                                                             sg1 nil
-                                                            (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                              (os-fs-rebuild-commit-on s1 sid sp1 brecs nblobs1 cops nil sg1 t))))))
+                                                            (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                              (os-fs-rebuild-commit-on a sid sp1 brecs nblobs1 cops nil sg1 t))))))
                             (if (os-fs-outcome-ok-p out)
                               (make-fsoutcome (FS-OUTCOME-OK)
                                 (os-fs-store-with-hot (fsoutcome-store out) hot1 (fsstore-lru-clock (fsoutcome-store out)))
@@ -1293,19 +1267,6 @@
                               out))))))))))))))))
 
   ;; 4. Streams (Pinned Views + ERASE_OBJ) & Broker-Only Sink-16 / UI Terminal Handoff
-
-  (def- store-with-streams ((st FsStore) (ct (map i64 acc/CapRecord)) (dom (? acc/DomainState))
-                            (strs (map i64 acc/StreamHandle)) (pins (map i64 StreamPin)) (nstr i64)) -> FsStore
-    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st)
-                  (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st)
-                  ct (if (null dom) (fsstore-domains st) (put (fsstore-domains st) (acc/domainstate-dom-id dom) dom)) strs (fsstore-hot-segments st)
-                  (fsstore-pending-cids st) pins (fsstore-next-space-id st) (fsstore-next-slot-id st) nstr
-                  (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st)
-                  (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st)
-                  (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
-                  (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
-                  (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   ;; Private worker opening a pinned read stream over live or snapshot object obj-id in Space space-id.
   (def- open-stream-impl ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
@@ -1339,11 +1300,12 @@
                   (if (res/err-p ro)
                     (res/Err (res/err-err ro))
                     (let* ((sr (res/ok-val ro))
-                           (st2 (store-with-streams st1 (acc/streamopenresult-table sr) (acc/streamopenresult-dom sr)
-                                                    (put (fsstore-streams st1) sh-id (acc/streamopenresult-handle sr))
-                                                    (put (fsstore-pinned-views st1) sh-id
-                                                         (make-streampin space-id obj-id (objectmeta-cid om) om))
-                                                    (fx+ sh-id 1))))
+                           (st2 (os-fs-store-with-streams
+                                  (os-fs-set-domain (os-fs-store-with-caps st1 (acc/streamopenresult-table sr) (fsstore-next-slot-id st1))
+                                                    (acc/streamopenresult-dom sr))
+                                  (put (fsstore-streams st1) sh-id (acc/streamopenresult-handle sr))
+                                  (put (fsstore-pinned-views st1) sh-id (make-streampin space-id obj-id (objectmeta-cid om) om))
+                                  (fx+ sh-id 1))))
                       (res/Ok (cons (leave-delivery-prov st2 space-id caller-dom) sh-id))))))))))))
   ;; Open a pinned read stream over live or snapshot object obj-id in Space space-id.
   (def os-fs-open-stream ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64) (snap-id i64))
@@ -1369,8 +1331,8 @@
                 (res/Ok (cons (leave-delivery-prov st1 pin-sid caller-dom) (res/ok-val rb))))))))))
 
   (def os-fs-close-stream ((st FsStore) (stream-id i64)) -> FsStore
-    (os-fs-gc-dead-caps (store-with-streams st (fsstore-cap-table st) nil (del (fsstore-streams st) stream-id)
-                                            (del (fsstore-pinned-views st) stream-id) (fsstore-next-stream-id st)) 0))
+    (os-fs-gc-dead-caps (os-fs-store-with-streams st (del (fsstore-streams st) stream-id)
+                                                  (del (fsstore-pinned-views st) stream-id) (fsstore-next-stream-id st)) 0))
 
   (def os-fs-flow-export ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                           (space-id i64) (obj-id i64) (req-sink i64)) -> (pair FsStore (res/Result str str))
@@ -1416,10 +1378,10 @@
                                 (t r0)))))))
       (if (res/err-p rg) (cons st (res/Err (res/err-err rg)))
         (let* ((st1 (res/ok-val rg))
-               (rel-all (lambda ((sx FsStore)) -> FsStore
+               (rel-all (lambda ((a FsStore)) -> FsStore
                           (leave-delivery-prov
                             (if (and has-recv (not (fx= recv-dom-id caller-dom)))
-                              (os-fs-leave-dom-prov-id sx recv-dom-id) sx)
+                              (os-fs-leave-dom-prov-id a recv-dom-id) a)
                             space-id caller-dom)))
                (cap (get (fsstore-cap-table st1) cap-slot)) (dom (get (fsstore-domains st1) caller-dom))
                (sp (get (fsstore-spaces st1) space-id)) (om (get (spacestate-entries sp) obj-id))
@@ -1599,14 +1561,6 @@
 
   ;; 5. Fast Append-Only Log Segments (Full Writer Liveness, Fail-Closed Cold Mount & LRU)
 
-  (def- max-hot-per-dom ((tier i64)) -> i64 (if (fx= tier 1) 1 4))
-  (def- max-hot-per-store ((tier i64)) -> i64 (if (fx= tier 1) 2 16))
-
-  (def- count-hot-dom ((hm (map str HotSegment)) (did i64)) -> i64
-    (map-fold (lambda ((n i64) (k str) (hs HotSegment)) -> i64
-                (if (fx= (hotsegment-writer-dom hs) did) (fx+ n 1) n))
-              0 hm))
-
   ;; slot-epoch, anc-alive, lease-ok, !op-revoked & append-time provenance for BOTH log-read-range & seal!).
   (def- hot-writer-live-p ((st FsStore) (hs HotSegment) (now-ms i64)) -> bool
     (let ((sid (hotsegment-space-id hs)) (oid (hotsegment-obj-id hs))
@@ -1634,11 +1588,11 @@
 
   (def- pick-lru-victim ((hm (map str HotSegment)) (only-dom i64) (prefer-clean bool)) -> (? str)
     (car (map-fold
-           (lambda ((best (pair (? str) i64)) (k str) (hs HotSegment)) -> (pair (? str) i64)
-             (let ((dom-ok (or (fx= only-dom 0) (fx= (hotsegment-writer-dom hs) only-dom)))
-                   (cl-ok (or (not prefer-clean) (not (hotsegment-dirty hs)))))
-               (if (and dom-ok cl-ok (or (null (car best)) (fx< (hotsegment-lru-tick hs) (cdr best))))
-                 (cons k (hotsegment-lru-tick hs)) best)))
+           (lambda ((a (pair (? str) i64)) (k str) (v HotSegment)) -> (pair (? str) i64)
+             (let ((dom-ok (or (fx= only-dom 0) (fx= (hotsegment-writer-dom v) only-dom)))
+                   (cl-ok (or (not prefer-clean) (not (hotsegment-dirty v)))))
+               (if (and dom-ok cl-ok (or (null (car a)) (fx< (hotsegment-lru-tick v) (cdr a))))
+                 (cons k (hotsegment-lru-tick v)) a)))
            (cons nil 0) hm)))
 
   ;; True O(log_64 N) right-spine Merkle seal: updates ONLY the <=4 right-edge nodes via os-fs-merkle-update-right,
@@ -1665,31 +1619,22 @@
                                          now-ms (fx+ (objectmeta-rev om) 1) (objectmeta-label om)
                                          (objectmeta-tags om) (objectmeta-attrs om)))
                    (ents1 (put (spacestate-entries sp) oid om1))
-                   (sg1 (fx+ (spacestate-space-gen sp) 1))
-                   (tp (cache-trie-op st sid sp ents1 (spacestate-policy-floors sp) oid (os-fs-encode-obj-meta om1) (os-fs-obj-meta-wire-len om)))
-                   (root1 (os-fs-space-root-cid sid sg1 (spacestate-root-cid sp) (car (car tp)) (os-fs-fences-root (spacestate-fences sp))))
                    (used1 (fx+ (fx- (spacestate-used-bytes sp) (objectmeta-size om)) full-len))
-                   (sp1 (sp-with-commit sp sg1 (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp)
-                                        (spacestate-obj-epoch sp) (spacestate-op-revoked sp)
-                                        (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                                        (spacestate-root-cid sp) root1 used1 (cdr (car tp))
-                                        ents1 (spacestate-policy-floors sp) (spacestate-labels sp)
-                                        (spacestate-snapshots sp) (spacestate-fences sp) (spacestate-sync-peers sp)))
                    (use-inl (and (not (spacestate-encrypted sp)) (fx= n-full 0) (not pad-full) (fx< full-len cs) (fx<= full-len 4096)))
+                   (cop (make-commitop 1 om1 (if use-inl 1 0) (if use-inl tail "") 0))
+                   (tp (cache-trie-op st sid sp ents1 (spacestate-policy-floors sp) (spacestate-labels sp) (spacestate-fences sp)
+                                      (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 oid om1
+                                      (os-fs-obj-meta-wire-len om) cop nil))
+                   (sp1 (car (car tp))) (crec (cdr (car tp)))
                    (blobs1 (os-fs-store-put-nodes new-nodes (fsstore-blobs st)))
                    (brecs (if use-inl nil (os-fs-blob-nodes-recs new-nodes sid nil)))
-                   (cp (make-commitpayload sg1 (spacestate-root-cid sp) root1 (spacestate-next-obj-id sp)
-                                           (spacestate-obj-epoch sp) (spacestate-min-cls sp)
-                                           (if (spacestate-sync-enabled sp) 1 0) (spacestate-snap-op-seq sp)
-                                           (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl tail "") 0)) nil nil))
-                   (crec (make-logrecord 2 0 0 sid (os-fs-encode-commit-payload cp)))
                    (pub (os-fs-publish-atomic (cdr tp) brecs (list crec) (put (fsstore-spaces st) sid sp1)
                                               blobs1 (fsstore-next-space-id st) (fsstore-next-snap-id st) full-len nil
-                                              (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                (let* ((nn1 (os-fs-store-filter-new-nodes cand-nodes s1 nil))
+                                              (lambda ((a FsStore)) -> (res/Result (vec any) str)
+                                                (let* ((nn1 (os-fs-store-filter-new-nodes cand-nodes a nil))
                                                        (br1 (if use-inl nil (os-fs-blob-nodes-recs nn1 sid nil))))
-                                                  (os-fs-rebuild-commit-on s1 sid sp1 br1 (os-fs-store-put-nodes nn1 (map))
-                                                    (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl tail "") 0)) nil full-len nil))))))
+                                                  (os-fs-rebuild-commit-on a sid sp1 br1 (os-fs-store-put-nodes nn1 (map))
+                                                    (list cop) nil full-len nil))))))
               (if (not (os-fs-outcome-ok-p pub))
                 pub
                 (let* ((st-p (fsoutcome-store pub))
@@ -1705,10 +1650,13 @@
 
   (def- ensure-hot-slot ((st FsStore) (dom-id i64) (now-ms i64)) -> FsOutcome
     (let* ((hm (fsstore-hot-segments st)) (tier (fsstore-tier st))
+           (dom-cnt (map-fold (lambda ((a i64) (k str) (v HotSegment)) -> i64
+                                (if (fx= (hotsegment-writer-dom v) dom-id) (fx+ a 1) a))
+                              0 hm))
            (v-key (cond
-                    ((fx>= (count-hot-dom hm dom-id) (max-hot-per-dom tier))
+                    ((fx>= dom-cnt (if (fx= tier 1) 1 4))
                      (let ((c (pick-lru-victim hm dom-id t))) (if (null c) (pick-lru-victim hm dom-id nil) c)))
-                    ((fx>= (len (map-keys hm)) (max-hot-per-store tier))
+                    ((fx>= (len hm) (if (fx= tier 1) 2 16))
                      (let ((c (pick-lru-victim hm 0 t))) (if (null c) (pick-lru-victim hm 0 nil) c)))
                     (t nil))))
       (if (null v-key)
@@ -1726,15 +1674,6 @@
                      (os-fs-store-with-hot st-c (del (fsstore-hot-segments st-c) v-key) (fsstore-lru-clock st-c))
                      nil "ERR_STATE: repair_pending_victim_sealed")))
                 (t (make-fsoutcome (fsoutcome-kind so) (fsoutcome-store so) nil (fsoutcome-err so))))))))))
-
-  ;; Append framed entry (u32_le(len) || entry) onto cur-buf in a single strbuf allocation.
-  (def- append-framed-log ((cur-buf str) (entry str)) -> str
-    (let* ((n (len entry))
-           ((sb !strbuf) (strbuf-new (fx+ (len cur-buf) (fx+ 4 n))))
-           ((sb !strbuf) (strbuf-push-str! sb cur-buf))
-           ((sb !strbuf) (strbuf-push-u32! sb n))
-           ((sb !strbuf) (strbuf-push-str! sb entry)))
-      (strbuf-to-str sb)))
 
   ;; Cold/slow path for os-fs-log-append (packed 1-arg vec keeps hot os-fs-log-append frame tiny & spill-free).
   (def- log-append-slow ((args (vec any))) -> FsOutcome
@@ -1865,7 +1804,7 @@
                      (if (fx> need-bytes (spacestate-max-bytes sp))
                        (os-fs-err-clean st "ERR_QUOTA: exceeded")
                        (let* ((clk (fx+ (fsstore-lru-clock st) 1))
-                              (nbuf (append-framed-log cur-buf entry))
+                              (nbuf (cat cur-buf (os-fs-frame-log-entry entry)))
                               (hs1 (make-hotsegment space-id obj-id caller-dom (acc/domainstate-gen dom) cap-slot
                                                     (hotsegment-anc-slots h0) (objectmeta-rev om)
                                                     (acc/domainstate-hwm-cls dom) (acc/domainstate-foreign-hwm dom)
