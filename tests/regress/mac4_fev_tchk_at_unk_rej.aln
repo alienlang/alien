@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must propagate `unk` taint through `at` rather than widening to `any`.
+(def- hb ((v bool)) -> i64 (if v 1 0))
+
+;; Helper passing `at` on a polymorphic lambda call result to a `bool` sink in a dead branch.
+(def- bad ((xs (list i64))) -> i64
+  (if (fx= (len xs) 999) (let ((f (lambda (a) a))) (hb (at (f 1) 0))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil)))
+
+;; Entry point.
+(def main () (m))

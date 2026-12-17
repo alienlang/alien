@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must type `(or nil)` as `nil` rather than `any`.
+(def- bad ((xs (list i64))) -> str
+  (if (fx= (len xs) 999) (or nil) "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil)))
+
+;; Entry point.
+(def main () (m))

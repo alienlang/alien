@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must taint quasiquote lists as `qlist` so `cdr` never erases to `any`.
+(def- bad ((xs (list i64)) (x i64)) -> (list str)
+  (if (fx= (len xs) 999) (cdr `(,x 1)) '("ok")))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil 1)))
+
+;; Entry point.
+(def main () (m))

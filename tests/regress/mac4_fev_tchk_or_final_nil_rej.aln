@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must taint `(or s nil)` with final `nil` after a non-nullable scalar as `qunk`.
+(def- bad ((xs (list i64)) (s str)) -> str
+  (if (fx= (len xs) 999) (or s nil) "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil "a")))
+
+;; Entry point.
+(def main () (m))

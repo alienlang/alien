@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must fail closed when quasiquote `__xa_b_append` mixes two different `(list T)` types.
+(def- bad ((xs (list i64)) (ss (list str))) -> (list i64)
+  (if (fx= (len xs) 999) `(,@xs ,@ss) xs))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil nil)))
+
+;; Entry point.
+(def main () (m))

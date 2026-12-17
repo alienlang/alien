@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must check `str` argument types for `string-to-symbol` in typed helper dead branches.
+(def- bad ((xs (list i64)) (x i64)) -> sym
+  (if (fx= (len xs) 999) (string-to-symbol x) 'ok))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil 1)))
+
+;; Entry point.
+(def main () (m))

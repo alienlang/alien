@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must fail closed when `car` reads a mismatched head prepended via quasiquote `__xa_b_cons`.
+(def- bad ((x i64) (ss (list str))) -> str
+  (if (fx= x 999) (car `(,x ,@ss)) "ok"))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad 1 nil))
+
+;; Entry point.
+(def main () (m))

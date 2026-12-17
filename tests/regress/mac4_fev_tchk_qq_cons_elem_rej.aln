@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must preserve `(list T)` element types across quasiquote `__xa_b_cons` into `car`.
+(def- bad ((x str) (xs (list str))) -> i64
+  (if (fx= (len x) 999) (car `(,x ,@xs)) 1))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad "a" nil))
+
+;; Entry point.
+(def main () (m))
