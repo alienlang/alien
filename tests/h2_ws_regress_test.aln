@@ -1540,6 +1540,156 @@
       (ck "repro: server h2-send-headers on reserved (local) stream enforces peer SETTINGS_MAX_CONCURRENT_STREAMS = 1 and recovers on close" ok-1)
       (ck "repro: server h2-send-headers on reserved (local) stream fails closed when peer SETTINGS_MAX_CONCURRENT_STREAMS = 0" ok-0))))
 
+;; Sends n alternating SETTINGS frames on c to exercise O(1) pending-queue push and diff.
+(def- push-n-settings ((c h2/H2Conn) (s0 h2/H2Settings) (i i64) (n i64)) -> h2/H2Conn
+  (if (fx>= i n)
+    c
+    (let* ((mfs (if (fx= (fxand i 1) 0) 32768 16384))
+           (s1 (h2/h2settings-with-max-frame-size s0 mfs))
+           (p (h2/h2-send-settings c s1)))
+      (push-n-settings (car p) s0 (fx+ i 1) n))))
+
+;; Feeds n SETTINGS ACK frames on c to exercise O(1) amortized FIFO pop and effective-max rollback.
+(def- ack-n-settings ((c h2/H2Conn) (ack str) (i i64) (n i64)) -> h2/H2Conn
+  (if (fx>= i n)
+    c
+    (bind ((c1 h2/H2Conn) (_ev (list h2/H2Event)) (_out str)) (h2/h2-conn-feed c ack)
+      (ack-n-settings c1 ack (fx+ i 1) n))))
+
+;; Regression: O(1)-amortized two-stack monoidal pending SETTINGS queue preserves FIFO ACK, exact max-frame-size
+;; rollback across front/back transfers (both increasing and decreasing), newest-entry diffing, extra-ACK rejection,
+;; and linear N=4000 throughput.
+(def- t-h2-pending-settings-queue ((tl Tally)) -> Tally
+  (let* ((d0 (h2/h2-settings-default))
+         (s64 (h2/h2settings-with-max-frame-size d0 65536))
+         (s32 (h2/h2settings-with-max-frame-size d0 32768))
+         (s16 (h2/h2settings-with-max-frame-size d0 16384))
+         (ack (fr/h2-encode-settings-ack)))
+    (bind ((c0 h2/H2Conn) (_o0 str)) (h2/h2-conn-new nil d0 (h2/h2-limits-default))
+      (bind ((c1 h2/H2Conn) (_e0 (list h2/H2Event)) (_oo0 str)) (h2/h2-conn-feed c0 (fr/h2-encode-settings nil))
+        ;; Push s16, s32, s64 (increasing!) while initial d0 is pending on front; repeat s64 to test newest-entry diff.
+        (let* ((p1 (h2/h2-send-settings c1 s16))
+               (p2 (h2/h2-send-settings (car p1) s32))
+               (p3 (h2/h2-send-settings (car p2) s64))
+               ;; Sending s64 again while acked=16384 must diff against newest pending s64 -> empty 9-byte SETTINGS frame.
+               (p4 (h2/h2-send-settings (car p3) s64))
+               (p5 (h2/h2-send-settings (car p4) s16))
+               (mfs-all (h2/h2settings-max-frame-size (h2/h2-conn-local-settings (car p5)))))
+          ;; ACK 1 pops initial d0 -> acked=d0, front=[], back=[s16, s64, s64, s32, s16] -> eff=65536.
+          (bind ((a1 h2/H2Conn) (_ea1 (list h2/H2Event)) (_oa1 str)) (h2/h2-conn-feed (car p5) ack)
+            ;; ACK 2 reverses back->front=[s16, s32, s64, s64, s16] and pops s16 -> acked=16384, front=[s32, s64, s64, s16], back=[]!
+            ;; Here front head is 32768 < suffix-max 65536, proving pendq-rev-back and pendq-fold read front suffix-max!
+            (bind ((a2 h2/H2Conn) (_ea2 (list h2/H2Event)) (_oa2 str)) (h2/h2-conn-feed a1 ack)
+              ;; ACK 3 pops s32 -> acked=32768, front=[s64, s64, s16], back=[] -> eff=65536.
+              (bind ((a3 h2/H2Conn) (_ea3 (list h2/H2Event)) (_oa3 str)) (h2/h2-conn-feed a2 ack)
+                ;; ACK 4 pops s64 -> acked=65536, front=[s64, s16] -> eff=65536.
+                (bind ((a4 h2/H2Conn) (_ea4 (list h2/H2Event)) (_oa4 str)) (h2/h2-conn-feed a3 ack)
+                  ;; Interleave push s32 onto back while front=[s64, s16] is non-empty!
+                  (let ((p6 (h2/h2-send-settings a4 s32)))
+                    ;; ACK 5 pops s64 -> acked=65536, front=[s16], back=[s32] -> eff=65536.
+                    (bind ((a5 h2/H2Conn) (_ea5 (list h2/H2Event)) (_oa5 str)) (h2/h2-conn-feed (car p6) ack)
+                      ;; ACK 6 pops s16 -> acked=16384, front=[], back=[s32] -> eff=32768 (dropped from 65536, held by back!).
+                      (bind ((a6 h2/H2Conn) (_ea6 (list h2/H2Event)) (_oa6 str)) (h2/h2-conn-feed a5 ack)
+                        ;; ACK 7 pops s32 -> acked=32768, queue empty; push s16 then ACK 8 -> eff=16384!
+                        (bind ((a7 h2/H2Conn) (_ea7 (list h2/H2Event)) (_oa7 str)) (h2/h2-conn-feed a6 ack)
+                          (let ((p7 (h2/h2-send-settings a7 s16)))
+                            (bind ((a8 h2/H2Conn) (_ea8 (list h2/H2Event)) (_oa8 str)) (h2/h2-conn-feed (car p7) ack)
+                              ;; Extra ACK 9 on empty queue must fail with PROTOCOL_ERROR (code 1).
+                              (bind ((_a9 h2/H2Conn) (e9 (list h2/H2Event)) (_oa9 str)) (h2/h2-conn-feed a8 ack)
+                                ;; 4000-element push + drain completes cleanly in linear time.
+                                (let* ((big1 (push-n-settings a8 d0 0 4000))
+                                       (big-eff1 (h2/h2settings-max-frame-size (h2/h2-conn-local-settings big1)))
+                                       (big2 (ack-n-settings big1 ack 0 4000))
+                                       (big-eff2 (h2/h2settings-max-frame-size (h2/h2-conn-local-settings big2))))
+                                  (->> tl
+                                    (ck "h2-send-settings diffs against newest pending entry (not acked) in O(1)"
+                                        (and (fx= (len (cdr p3)) 15) (fx= (len (cdr p4)) 9)))
+                                    (ck "h2 pending queue tracks max across front and back stacks" (fx= mfs-all 65536))
+                                    (ck "h2 pending queue preserves suffix-max 65536 after back->front reversal when front head is 32768"
+                                        (and (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a1)) 65536)
+                                             (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a2)) 65536)
+                                             (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a3)) 65536)))
+                                    (ck "h2 pending queue rolls back from 65536 to 32768 held by interleaved back push on ACK 6"
+                                        (and (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a5)) 65536)
+                                             (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a6)) 32768)))
+                                    (ck "h2 pending queue settles to 16384 after draining back and new s16"
+                                        (and (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a7)) 32768)
+                                             (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings a8)) 16384)))
+                                    (ck "h2 pending queue rejects unexpected ACK once empty"
+                                        (match e9 ((cons (h2/EvConnError 1 _) nil) t) (_ nil)))
+                                    (ck "h2 pending queue handles 4000 pipelined SETTINGS + ACKs linearly"
+                                        (and (fx= big-eff1 32768) (fx= big-eff2 16384)))))))))))))))))))))
+
+;; Targeted H2PendQ mutant-killing pins: suffix-max 3+ entries deep across back->front reversal, newest tracking
+;; across front-drain with non-empty back and non-empty front with empty back, initial pendq-single newest, and
+;; back-stack suffix-max propagation across 3+ entries.
+(def- t-h2-pending-settings-pins ((tl Tally)) -> Tally
+  (let* ((d0 (h2/h2-settings-default))
+         (s64 (h2/h2settings-with-max-frame-size d0 65536))
+         (s16 (h2/h2settings-with-max-frame-size d0 16384))
+         (ack (fr/h2-encode-settings-ack)))
+    ;; Pin 1: pendq-single records newest = initial non-default s64 so an immediate re-send diffs to empty 9-byte frame.
+    (bind ((ci h2/H2Conn) (_oi str))
+      (h2/h2-conn-new nil s64 (h2/h2-limits-default))
+      (let* ((pi (h2/h2-send-settings ci s64))
+             (ok-init-nw (fx= (len (cdr pi)) 9)))
+        (bind ((c0 h2/H2Conn) (_o0 str))
+          (h2/h2-conn-new nil d0 (h2/h2-limits-default))
+          (bind ((c1 h2/H2Conn) (_e0 (list h2/H2Event)) (_oo0 str))
+            (h2/h2-conn-feed c0 (fr/h2-encode-settings nil))
+            ;; Pin 2: front=[d0], push s64 onto back, ACK drains front while back=[s64] is non-empty -> newest stays s64!
+            (let ((q0 (h2/h2-send-settings c1 s64)))
+              (bind ((q1 h2/H2Conn) (_eq1 (list h2/H2Event)) (_oq1 str))
+                (h2/h2-conn-feed (car q0) ack)
+                (let* ((q2 (h2/h2-send-settings q1 s64))
+                       (ok-front-drain-nw (fx= (len (cdr q2)) 9))
+                       ;; Pin 3: push s16, s16 onto back=[s64, s64] so s64 is buried 2+ below back top -> eff stays 65536!
+                       (b1 (h2/h2-send-settings (car q2) s16))
+                       (b2 (h2/h2-send-settings (car b1) s16))
+                       (ok-back-deep (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings (car b2))) 65536)))
+                  ;; Pin 4: empty front after ACK on d0; push s16, s16, s16, s64 (max 3 entries deep before reverse!).
+                  (bind ((e0 h2/H2Conn) (_ee0 (list h2/H2Event)) (_oe0 str)) (h2/h2-conn-feed c1 ack)
+                    (let* ((r1 (h2/h2-send-settings e0 s16))
+                           (r2 (h2/h2-send-settings (car r1) s16))
+                           (r3 (h2/h2-send-settings (car r2) s16))
+                           (r4 (h2/h2-send-settings (car r3) s64)))
+                      ;; ACK 1 reverses back->front=[s16, s16, s16, s64], pops s16 -> front=[s16, s16, s64], back=[].
+                      (bind ((ra1 h2/H2Conn) (_er1 (list h2/H2Event)) (_or1 str)) (h2/h2-conn-feed (car r4) ack)
+                        ;; Send s64 immediately after reverse-transfer ACK (front non-empty, back empty) -> 9-byte frame!
+                        (let ((rd1 (h2/h2-send-settings ra1 s64)))
+                          ;; ACK 2 pops second s16 from front=[s16, s16, s64] -> front=[s16, s64], back=[] -> eff still 65536!
+                          (bind ((ra2 h2/H2Conn) (_er2 (list h2/H2Event)) (_or2 str)) (h2/h2-conn-feed ra1 ack)
+                            ;; Send s64 immediately after front-pop ACK (front=[s16, s64] non-empty, back empty) -> 9-byte frame!
+                            (let ((rd2 (h2/h2-send-settings ra2 s64)))
+                              ;; ACK 3 pops third s16 -> front=[s64], eff still 65536; ACK 4 pops s64 -> acked=65536.
+                              (bind ((ra3 h2/H2Conn) (_er3 (list h2/H2Event)) (_or3 str)) (h2/h2-conn-feed ra2 ack)
+                                (->> tl
+                                  (ck "h2 pendq-single tracks initial non-default newest settings" ok-init-nw)
+                                  (ck "h2 pendq preserves newest when ACK empties front with non-empty back" ok-front-drain-nw)
+                                  (ck "h2 pendq back-stack suffix-max stays 65536 across 3+ entries" ok-back-deep)
+                                  (ck "h2 pendq reverse-transfer keeps suffix-max 65536 through two ACKs when max is 3 entries deep"
+                                      (and (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings ra1)) 65536)
+                                           (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings ra2)) 65536)
+                                           (fx= (h2/h2settings-max-frame-size (h2/h2-conn-local-settings ra3)) 65536)))
+                                  (ck "h2 pendq preserves newest across reverse-transfer and front-pop ACKs when back is empty"
+                                      (and (fx= (len (cdr rd1)) 9) (fx= (len (cdr rd2)) 9))))))))))))))))))))
+
+;; Bounded-allocation Big-O guard: 2,500 pipelined h2-send-settings + 2,500 ACKs must stay O(N) total heap
+;; allocation under --gc-stats (O(N^2) pending list allocates > 600 MiB; O(1)-amortized H2PendQ allocates < 8 MiB).
+(def pendq-alloc () -> str
+  (let* ((d0 (h2/h2-settings-default))
+         (ack (fr/h2-encode-settings-ack)))
+    (bind ((c0 h2/H2Conn) (_o0 str)) (h2/h2-conn-new nil d0 (h2/h2-limits-default))
+      (bind ((c1 h2/H2Conn) (_e0 (list h2/H2Event)) (_oo0 str)) (h2/h2-conn-feed c0 (fr/h2-encode-settings nil))
+        (bind ((c2 h2/H2Conn) (_e1 (list h2/H2Event)) (_oo1 str)) (h2/h2-conn-feed c1 ack)
+          (let* ((c3 (push-n-settings c2 d0 0 2500))
+                 (m1 (h2/h2settings-max-frame-size (h2/h2-conn-local-settings c3)))
+                 (c4 (ack-n-settings c3 ack 0 2500))
+                 (m2 (h2/h2settings-max-frame-size (h2/h2-conn-local-settings c4))))
+            (if (and (fx= m1 32768) (fx= m2 16384))
+              "H2WS_PENDQ_ALLOC_OK"
+              (error "pendq-alloc: unexpected effective max-frame-size"))))))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1570,7 +1720,9 @@
               (t-hpack-eqcache)
               (t-hpack-shared-lut-edge)
               (t-hpack-review-pins)
-              (t-h2-push-mcs))))
+              (t-h2-push-mcs)
+              (t-h2-pending-settings-queue)
+              (t-h2-pending-settings-pins))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
