@@ -40,14 +40,14 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 [`results.json`](results.json) records 11 interleaved pinned rounds (`taskset -c 161`, system `cc` GCC 11.5.0 `-O3`) across all 8 core workloads (`--only json,regex,sha256,hmac,base64,deflate,csv,url --reps 11`). Alien ranks **#1 on 8 of 8 core workloads (100% sweep)**:
 
-- **`json`:** **Alien 112.16 ms (#1)** vs Node 190.56 ms, C `-O3` 203.86 ms, Python 349.34 ms, Go 478.19 ms (**1.70x** vs Node, **1.82x** vs C)
-- **`regex`:** **Alien 3.07 ms (#1)** vs Go 9.49 ms, C `-O3` 19.30 ms, Python 32.54 ms, Node 49.52 ms (**3.09x** vs Go, **6.29x** vs C)
-- **`sha256`:** **Alien 3.43 ms (#1)** vs Go 4.11 ms, C `-O3` 12.63 ms, Python 27.59 ms, Node 45.35 ms (**1.20x** vs Go, **3.68x** vs C)
-- **`hmac`:** **Alien 3.42 ms (#1)** vs Go 4.22 ms, C `-O3` 12.77 ms, Python 27.83 ms, Node 45.85 ms (**1.23x** vs Go, **3.73x** vs C)
-- **`base64`:** **Alien 5.57 ms (#1)** vs C `-O3` 6.67 ms, Rust 8.79 ms, Go 11.93 ms, Python 39.07 ms (**1.20x** vs C, **1.58x** vs Rust)
-- **`deflate`:** **Alien 37.05 ms (#1)** vs Go 73.02 ms, Node 105.50 ms, Python 168.46 ms, Erlang 314.08 ms (**1.97x** vs Go, **2.85x** vs Node)
-- **`csv`:** **Alien 2.83 ms (#1)** vs C `-O3` 2.86 ms, Rust 4.10 ms, Go 14.33 ms, Python 60.55 ms (**1.01x** vs C, **1.45x** vs Rust)
-- **`url`:** **Alien 7.06 ms (#1)** vs C `-O3` 9.78 ms, Go 43.35 ms, Node 124.28 ms, Python 393.28 ms (**1.39x** vs C, **6.14x** vs Go)
+- **`json`:** **Alien 95.68 ms (#1)** vs Node 187.69 ms, C `-O3` 202.50 ms, Python 362.21 ms, Go 475.12 ms (**1.96x** vs Node, **2.12x** vs C)
+- **`regex`:** **Alien 3.16 ms (#1)** vs Go 9.83 ms, C `-O3` 19.48 ms, Python 32.84 ms, Node 49.33 ms (**3.11x** vs Go, **6.16x** vs C)
+- **`sha256`:** **Alien 3.79 ms (#1)** vs Go 4.97 ms, C `-O3` 13.16 ms, Python 28.42 ms, Node 45.73 ms (**1.31x** vs Go, **3.47x** vs C)
+- **`hmac`:** **Alien 3.79 ms (#1)** vs Go 4.69 ms, C `-O3` 13.25 ms, Python 28.85 ms, Node 44.35 ms (**1.24x** vs Go, **3.49x** vs C)
+- **`base64`:** **Alien 4.75 ms (#1)** vs C `-O3` 6.69 ms, Rust 9.15 ms, Go 11.78 ms, Python 39.07 ms (**1.41x** vs C, **1.93x** vs Rust)
+- **`deflate`:** **Alien 34.48 ms (#1)** vs Go 83.89 ms, Node 111.82 ms, Python 173.72 ms, Erlang 350.09 ms (**2.43x** vs Go, **3.24x** vs Node)
+- **`csv`:** **Alien 3.06 ms (#1)** vs C `-O3` 3.19 ms, Rust 4.63 ms, Go 13.46 ms, Python 58.70 ms (**1.04x** vs C, **1.51x** vs Rust)
+- **`url`:** **Alien 6.95 ms (#1)** vs C `-O3` 10.33 ms, Go 42.71 ms, Node 114.44 ms, Python 388.63 ms (**1.49x** vs C, **6.15x** vs Go)
 
 ### DEFLATE follow-up
 

@@ -1,35 +1,35 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.385,
+      "suite_geomean": 1.387,
       "suite_median": 1.322,
       "suites": 139,
       "suites_faster": 122,
-      "workload_geomean": 1.378,
+      "workload_geomean": 1.381,
       "workload_median": 1.228,
       "workload_p25": 1.052,
       "workload_p75": 1.648,
       "workloads": 485,
-      "workloads_faster": 408
+      "workloads_faster": 410
     },
     "c": {
-      "suite_geomean": 1.503,
+      "suite_geomean": 1.50495,
       "suite_median": 1.392,
       "suites": 139,
       "suites_faster": 125,
-      "workload_geomean": 1.482,
+      "workload_geomean": 1.484,
       "workload_median": 1.335,
       "workload_p25": 1.091,
       "workload_p75": 1.764,
       "workloads": 475,
-      "workloads_faster": 418
+      "workloads_faster": 419
     },
     "go": {
-      "suite_geomean": 2.392,
-      "suite_median": 2.328,
+      "suite_geomean": 2.396,
+      "suite_median": 2.329,
       "suites": 138,
       "suites_faster": 137,
-      "workload_geomean": 2.391,
+      "workload_geomean": 2.396,
       "workload_median": 2.237,
       "workload_p25": 1.595,
       "workload_p75": 3.217,
@@ -37,11 +37,11 @@
       "workloads_faster": 459
     },
     "node": {
-      "suite_geomean": 4.972,
+      "suite_geomean": 4.977,
       "suite_median": 4.525,
       "suites": 137,
       "suites_faster": 136,
-      "workload_geomean": 5.095,
+      "workload_geomean": 5.1,
       "workload_median": 4.27,
       "workload_p25": 2.669,
       "workload_p75": 9.459,
@@ -49,11 +49,11 @@
       "workloads_faster": 452
     },
     "python": {
-      "suite_geomean": 23.301,
-      "suite_median": 26.323,
+      "suite_geomean": 23.342,
+      "suite_median": 26.322,
       "suites": 142,
       "suites_faster": 138,
-      "workload_geomean": 18.951,
+      "workload_geomean": 18.984,
       "workload_median": 25.183,
       "workload_p25": 5.622,
       "workload_p75": 67.183,
@@ -61,16 +61,16 @@
       "workloads_faster": 464
     },
     "rust": {
-      "suite_geomean": 1.558,
-      "suite_median": 1.497,
+      "suite_geomean": 1.561,
+      "suite_median": 1.496,
       "suites": 124,
       "suites_faster": 117,
-      "workload_geomean": 1.535,
+      "workload_geomean": 1.537,
       "workload_median": 1.382,
       "workload_p25": 1.121,
       "workload_p75": 1.875,
       "workloads": 414,
-      "workloads_faster": 365
+      "workloads_faster": 366
     }
   },
   "library_baselines": {
@@ -102,12 +102,12 @@
   "methodology": "Equal-suite geometric mean of (rival_time / alien_time) across all checked-in non-pillar bench/*/results.json stdlib suites (1.00x = parity; >1.00x = Alien faster), plus exact geometric means of dedicated production C/C++ library suites (OpenSSL 3.5.9, libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). No outliers removed; no suites cherry-picked.",
   "per_suite": {
     "acoust_room": {
-      "best_native": 1.502,
-      "c": 1.644,
-      "go": 1.952,
-      "node": 2.076,
-      "python": 3.471,
-      "rust": 1.547,
+      "best_native": 1.556,
+      "c": 1.702,
+      "go": 2.01,
+      "node": 2.137,
+      "python": 3.615,
+      "rust": 1.608,
       "workloads": 3
     },
     "aero_vlm": {
@@ -910,12 +910,12 @@
       "workloads": 3
     },
     "prox_opt": {
-      "best_native": 1.209,
-      "c": 1.251,
-      "go": 2.129,
-      "node": 4.652,
-      "python": 16.339,
-      "rust": 1.653,
+      "best_native": 1.263,
+      "c": 1.323,
+      "go": 2.253,
+      "node": 4.936,
+      "python": 18.596,
+      "rust": 1.682,
       "workloads": 3
     },
     "pv_solar": {
@@ -1301,12 +1301,12 @@
       "workloads": 6
     },
     "vib_rotor": {
-      "best_native": 0.921,
-      "c": 0.945,
-      "go": 1.722,
-      "node": 2.106,
-      "python": 205.152,
-      "rust": 1.23,
+      "best_native": 0.974,
+      "c": 0.994,
+      "go": 1.825,
+      "node": 2.224,
+      "python": 216.546,
+      "rust": 1.31,
       "workloads": 3
     },
     "vision": {
@@ -1340,12 +1340,12 @@
       "workloads": 4
     },
     "xlang": {
-      "best_native": 1.513,
-      "c": 2.217,
-      "go": 2.666,
-      "node": 8.038,
-      "python": 9.757,
-      "rust": 1.513,
+      "best_native": 1.657,
+      "c": 2.305,
+      "go": 2.828,
+      "node": 8.059,
+      "python": 9.997,
+      "rust": 1.708,
       "workloads": 8
     },
     "xlsx": {
