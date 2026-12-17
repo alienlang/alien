@@ -857,12 +857,9 @@ static const char RT_CUDA_W4_TURBO_PTX[] =
 #define RT_W4T_MMV_MIN_M 1u
 #endif
 
-/* A100 crossover of 4-warp w4t_mmv_* (16 rows/CTA, 128 threads, half SMEM)
- * against 8-warp w4t_gemv_* (8 rows/CTA, 256 threads): w4t_mmv wins whenever
- * there are enough 16-row CTAs or batch reuse (M >= 2 or N >= 8192). */
-static bool rt_w4t_use_mmv(uint32_t m, uint32_t n, uint32_t k) {
-    (void)n;
-    (void)k;
+/* A100 crossover of 8-warp w4t_mmv_* (16 rows/CTA, 256 threads, pipelined cp.async.ca)
+ * against 8-warp w4t_gemv_* (8 rows/CTA, 256 threads). */
+static bool rt_w4t_use_mmv(uint32_t m) {
     return m >= RT_W4T_MMV_MIN_M;
 }
 
@@ -903,9 +900,7 @@ static bool rt_w4t_ensure_module(RtState *st, char *errcode, char *errbuf, size_
         }
     }
     if (st->cu.cuFuncSetAttribute) {
-        /* 128 KB SMEM + 64 KB L1 carveout: fits 3-4 CTAs/SM at M=8 while keeping L1 large for cp.async.ca. */
-        (void)st->cu.cuFuncSetAttribute(fn[4], 8 /* MAX_DYNAMIC_SHARED_MEMORY_SIZE */, 98304);
-        (void)st->cu.cuFuncSetAttribute(fn[5], 8 /* MAX_DYNAMIC_SHARED_MEMORY_SIZE */, 98304);
+        /* 128 KB SMEM + 64 KB L1 carveout: fits 3-4 CTAs/SM at M=8 (max 34,816 B <= 48 KB default) while keeping L1 large for cp.async.ca. */
         (void)st->cu.cuFuncSetAttribute(fn[4], 9 /* PREFERRED_SHARED_MEMORY_CARVEOUT */, 75);
         (void)st->cu.cuFuncSetAttribute(fn[5], 9 /* PREFERRED_SHARED_MEMORY_CARVEOUT */, 75);
     }
@@ -1040,8 +1035,8 @@ static int rt_w4t_gemv(RtState *st, char **args, char *errcode, char *errbuf, si
     uint32_t dtype = (uint32_t)dt;
     void *params[] = {&p_x, &p_w, &p_s, &p_z, &p_b, &p_r, &p_y, &m, &n, &k, &padded_k, &group, &dtype};
     bool fast = dt != DT_F32 && !zeros && group == 128u && n % 8u == 0 && k % 128u == 0;
-    if (fast && rt_w4t_use_mmv(m, n, k) && (p_x & 15u) == 0) {
-        /* 4-warp batched path: 16 rows/CTA, 128 threads, half SMEM, 2-stage L2::256B prefetch. */
+    if (fast && rt_w4t_use_mmv(m) && (p_x & 15u) == 0) {
+        /* 8-warp batched path: 16 rows/CTA, 256 threads, pipelined cp.async.ca, 2-stage L2::256B prefetch. */
         CUfunction mmv = NULL;
         CUresult r = st->cu.cuModuleGetFunction(&mmv, st->cu.w4t_mod, dt == DT_F16 ? "w4t_mmv_f16" : "w4t_mmv_bf16");
         if (r != CUDA_SUCCESS) {

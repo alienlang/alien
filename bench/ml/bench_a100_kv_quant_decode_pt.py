@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""bench/ml/bench_a100_kv_quant_decode_pt.py -- PyTorch 2.8 SDPA Eager & CGraph baseline + parity reference
-for Llama-3-8B GQA decode (Hq=32, Hkv=8, D=128) across B={1,4,8}, Tkv={2048,8192,16384,32768}.
-Zero numpy dependency (uses pure torch + struct/bytes)."""
+"""bench/ml/bench_a100_kv_quant_decode_pt.py -- PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)
+baseline for Llama-3-8B GQA decode (Hq=32, Hkv=8, D=128) across B={1,4,8}, Tkv={2048,8192,16384,32768}.
+Compares dense BF16 KV cache against Alien's INT8 and FP8-E4M3FN quantized KV caches (~2x KV memory compression).
+Zero numpy dependency (uses pure torch)."""
 
 import argparse
 import json
@@ -83,7 +84,7 @@ def main():
     args = ap.parse_args()
 
     props = torch.cuda.get_device_properties(0)
-    print(f"[PT-SDPA] torch={torch.__version__} GPU={props.name} sm_{props.major}{props.minor}")
+    print(f"[PT-DENSE-BF16-SDPA] PyTorch {torch.__version__} Dense BF16 SDPA (FlashAttention-2 CGraph + Eager) | GPU={props.name} sm_{props.major}{props.minor}")
     results = []
     for name, B, Hq, Hkv, D, Tkv in SHAPES:
         r = bench_sdpa(B, Hq, Hkv, D, Tkv)
@@ -92,7 +93,9 @@ def main():
         print(f"  {name:10s} (B={B}, Tkv={Tkv:5d}): eager={r['eager_us']:7.2f} us  cgraph={r['cgraph_us']:7.2f} us  bf16_bw={r['bf16_bw_gbs']:6.1f} GB/s")
 
     payload = {
-        "framework": "pytorch_sdpa",
+        "framework": "pytorch_2_8_dense_bf16_sdpa_fa2",
+        "label": "PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)",
+        "note": "Dense BF16 KV cache (2x larger KV footprint than Alien INT8/FP8-E4M3FN quantized KV cache)",
         "torch_version": torch.__version__,
         "gpu": props.name,
         "shapes": results,

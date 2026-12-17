@@ -950,6 +950,9 @@ typedef struct {
     /* W4T v2 layout (W4T_PACK_V2 / W4T_GEMV_V2; reads weight bytes once for all M rows). */
     CUmodule w4t_v2_mod;
     CUfunction fn_w4t_v2_pack, fn_w4t_v2_gemv[3];
+    /* Per-RtState fallback RMSNorm module/function (rt_dist_shm_dma.h; unloaded at ctx teardown). */
+    CUmodule dma_rmsnorm_mod;
+    CUfunction dma_rmsnorm_fn;
     /* Native W8A8 SmoothQuant INT8 Tensor Core state (rt_cuda_w8a8.h): opaque ctx + teardown hook */
     void *w8a8;
     void (*w8a8_teardown)(void *st);
