@@ -2849,6 +2849,22 @@
                       (let ((cn (xa-air-v-callee-name (xa-air-term-args tm)))) (if (stringp cn) (cons cn cs1) cs1)) cs1)))
           (xa-be-wasm-ufnl-blks blks (fx+ bi 1) nb mc cs2))))))
 
+;; Build name -> compiled record map over `recs` in O(F) for framed-function checks.
+(def- xa-be-wasm-ufnl-rec-map (recs m)
+  (if (null recs) m
+    (let ((r (car recs))) (xa-be-wasm-ufnl-rec-map (cdr recs) (put m (nth 0 r) r)))))
+
+;; True when compiled record `rec` emits a large shadow frame (`nspec` attached, or sound `nat0 > 2048` upper bound
+;; matching `no-nat-pure` in `xa-be-wasm-mk-fx` since `est-loc <= |ltypes|`, when `has-call` is true).
+(def- xa-be-wasm-ufnl-rec-bad-p (rec has-call)
+  (cond
+    ((null rec) nil)
+    ((not (null (nth 5 rec))) t)
+    ((not has-call) nil)
+    (t (let* ((np (xa-list-len (nth 1 rec)))
+              (np-pad (if (fx> np 4) (fx* 2 (fx- np 4)) 0)))
+         (fx> (xa-be-wasm-native-reserve (fx+ np (fx+ np-pad (xa-list-len (nth 3 rec))))) 2048)))))
+
 ;; Collect direct callee names across instructions `i..n-1`.
 (def- xa-be-wasm-ufnl-inst-cs (insts i n cs)
   (if (fx>= i n) cs
@@ -2857,21 +2873,22 @@
                   (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins)))) (if (stringp cn) (cons cn cs) cs)) cs)))
       (xa-be-wasm-ufnl-inst-cs insts (fx+ i 1) n cs1))))
 
-;; Build `(bad-map . rev-map)` over all functions `fns` for O(F+E) unframed-leaf closure.
-(def- xa-be-wasm-ufnl-build (fns mc bad rev)
+;; Build `(bad-list . rev-map)` over all functions `fns` for O(F+E) unframed-leaf closure.
+(def- xa-be-wasm-ufnl-build (fns rec-m mc bad rev)
   (if (null fns) (cons bad rev)
     (let* ((f (car fns)) (nm (xa-air-fn-name f)) (blks (xa-air-fn-blocks f))
            (r (xa-be-wasm-ufnl-blks blks 0 (xa-air-v-nblks blks) mc nil)))
-      (if (eq r 'bad)
-        (xa-be-wasm-ufnl-build (cdr fns) mc (cons nm bad) rev)
-        (xa-be-wasm-ufnl-build (cdr fns) mc bad (xa-be-wasm-gc-add-callers r nm rev))))))
+      (if (or (eq r 'bad) (xa-be-wasm-ufnl-rec-bad-p (get rec-m nm) (pairp r)))
+        (xa-be-wasm-ufnl-build (cdr fns) rec-m mc (cons nm bad) rev)
+        (xa-be-wasm-ufnl-build (cdr fns) rec-m mc bad (xa-be-wasm-gc-add-callers r nm rev))))))
 
 ;; Compute `ufns` eligible for the steady-state fast export-c bypass: bounded-depth `nogc` `nat-leaf` + `all-d2`
-;; functions with no reachable `l.alloca`/`l.fp.get`/staging on normal return (errors/traps reset via `rt_wasm_reset_state`).
-(def xa-be-wasm-exp-unframed-nl (all-fns ufns mc)
+;; functions with no reachable shadow frame (`l.alloca`/`l.fp.get`/staging/`nat0 > 2048`) on the normal path.
+(def xa-be-wasm-exp-unframed-nl (all-fns ufns recs mc)
   (let* ((nl (get mc "nat-leaf")) (nf (get mc "noframe-nat")) (d2 (if (pairp nf) (nth 2 nf) nil)))
     (if (or (null nl) (null d2)) (map)
-      (let* ((g (xa-be-wasm-ufnl-build all-fns mc nil (map)))
+      (let* ((rec-m (xa-be-wasm-ufnl-rec-map recs (map)))
+             (g (xa-be-wasm-ufnl-build all-fns rec-m mc nil (map)))
              (bad (xa-be-wasm-gc-close (car g) (cdr g) (map))))
         (xa-be-wasm-ufnl-keep ufns nl d2 bad (map))))))
 
@@ -2965,10 +2982,11 @@
                (let ((fbody (if (xa-be-wasm-o mc "no-eh")
                               (xa-be-wasm-asm nil (i32 1) (gset (xa-be-wasm-g-act))
                                 (xa-be-wasm-acc-append direct-call) (i32 0) (gset (xa-be-wasm-g-act)) (ret))
-                              (xa-be-wasm-asm nil (try bt) (xa-be-wasm-acc-append direct-call)
+                              (xa-be-wasm-asm nil (i32 1) (gset (xa-be-wasm-g-act))
+                                (try bt) (xa-be-wasm-acc-append direct-call)
                                 (catch (xa-be-wasm-exit-tag)) (call-fn "rt_wasm_reset_state" mc) (xa-be-wasm-acc-append dflt)
                                 (catch-all) (call-fn "rt_wasm_reset_state" mc) (rethrow 0)
-                                (end) (ret)))))
+                                (end) (i32 0) (gset (xa-be-wasm-g-act)) (ret)))))
                  (xa-be-wasm-asm nil
                    (msize) (gget (xa-be-wasm-g-pages mc)) (op 71)
                    (gget (xa-be-wasm-g-act)) (op 114)

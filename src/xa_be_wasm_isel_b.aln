@@ -948,21 +948,21 @@
              (t (cons nil nil)))))))))
 
 ;; Seed `nat-leaf` candidate map and reverse tail-call edges over all functions `fns` for one bounded-depth layer.
-(def- xa-be-wasm-nl-seed (fns nogc ok-callees bad rev)
+(def- xa-be-wasm-nl-seed (fns known nogc ok-callees bad rev)
   (if (null fns)
     (cons bad rev)
     (let* ((f (car fns)) (nm (xa-air-fn-name f)))
       (if (null (get nogc nm))
-        (xa-be-wasm-nl-seed (cdr fns) nogc ok-callees (cons nm bad) rev)
+        (xa-be-wasm-nl-seed (cdr fns) known nogc ok-callees (cons nm bad) rev)
         (let* ((blks (xa-air-fn-blocks f))
-               (r (xa-be-wasm-nl-scan-blks blks 0 (xa-air-v-nblks blks) nogc ok-callees t nil)))
+               (r (xa-be-wasm-nl-scan-blks blks 0 (xa-air-v-nblks blks) known ok-callees t nil)))
           (if (car r)
-            (xa-be-wasm-nl-seed (cdr fns) nogc ok-callees bad (xa-be-wasm-gc-add-callers (cdr r) nm rev))
-            (xa-be-wasm-nl-seed (cdr fns) nogc ok-callees (cons nm bad) rev)))))))
+            (xa-be-wasm-nl-seed (cdr fns) known nogc ok-callees bad (xa-be-wasm-gc-add-callers (cdr r) nm rev))
+            (xa-be-wasm-nl-seed (cdr fns) known nogc ok-callees (cons nm bad) rev)))))))
 
 ;; Compute one bounded-depth `nat-leaf` layer from already-proven lower-layer set `ok-callees`.
-(def- xa-be-wasm-nl-layer (fns nogc ok-callees)
-  (let* ((sd (xa-be-wasm-nl-seed fns nogc ok-callees nil (map)))
+(def- xa-be-wasm-nl-layer (fns known nogc ok-callees)
+  (let* ((sd (xa-be-wasm-nl-seed fns known nogc ok-callees nil (map)))
          (bad-m (xa-be-wasm-gc-close (car sd) (cdr sd) (map))))
     (xa-be-wasm-gc-complement fns bad-m (map))))
 
@@ -970,10 +970,11 @@
 ;; (acyclic non-tail call DAG of depth <= 3 = at most 4 bounded frames, well inside the 64 KiB+ native red zone,
 ;; closed under tailcalls; covers the 4-layer 2-gen GC scan chain). Callers calling only `nat-leaf` need no stack guard.
 (def xa-be-wasm-nat-leaf-set (fns nogc)
-  (->> (xa-be-wasm-nl-layer fns nogc (map))
-    (xa-be-wasm-nl-layer fns nogc)
-    (xa-be-wasm-nl-layer fns nogc)
-    (xa-be-wasm-nl-layer fns nogc)))
+  (let ((known (xa-be-wasm-fn-name-set fns (map))))
+    (->> (xa-be-wasm-nl-layer fns known nogc (map))
+      (xa-be-wasm-nl-layer fns known nogc)
+      (xa-be-wasm-nl-layer fns known nogc)
+      (xa-be-wasm-nl-layer fns known nogc))))
 
 ;; Scan instructions of one block (see xa-be-wasm-scan-fn).
 (def xa-be-wasm-scan-insts (insts i n mc s r am fpp cp)
