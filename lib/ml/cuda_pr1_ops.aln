@@ -403,7 +403,7 @@
                     (list "pr1_wino1d4_out_f32" (ptc/pr1-wino1d4-out-f32-ptx) 256)
                     (list "pr1_sdpa_bias_bf16_d64" (ptc/pr1-sdpa-bias-bf16-d64-ptx) 128)
                     (list "pr1_sdpa_full_bf16_d128" (ptc/pr1-sdpa-full-bf16-d128-ptx) 128)
-                    (list "pr1_sdpa_causal_f32_d64" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128 51200)
+                    (list "pr1_sdpa_causal_f32_d64" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128 52224)
                     (list "pr1_sdpa_causal_bf16_d64" (ptc/pr1-sdpa-causal-bf16-d64-ptx) 128)))
            (r (load-specs sess specs nil)))
       (if (eq (car r) 'err) r
@@ -820,7 +820,7 @@
                          (list (list q "f32" nq) (list k "f32" nq) (list v "f32" nq) (list o "f32" nq)))))
               (if (eq (car sc) 'err) sc
                 (let ((scale-log2 (f64* scale 1.4426950408889634)))
-                  (rt/rt-kernel-launch-smem sess (pr1ctx-k-sdpa-causal-f32-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) 51200 nil
+                  (rt/rt-kernel-launch-smem sess (pr1ctx-k-sdpa-causal-f32-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) 52224 nil
                     (list (list 'r 'f32 q) (list 'r 'f32 k) (list 'r 'f32 v) (list 'w 'f32 o)
                           (list 's 'u32 s) (list 's 'f32 scale-log2)))))))))))
 
