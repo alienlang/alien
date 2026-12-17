@@ -2135,6 +2135,10 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Zero-copy Host-SHM DDIO (`W=4`): `4 KB` in `37.68 us` (**1.15x** vs `symm_mem`, **8.59x** vs NCCL); `16 KB` in `47.81 us` (**3.19x** vs `symm_mem`, **7.17x** vs NCCL).
   - Medium messages (`W=4`): `64 KB` (**6.86x** vs NCCL) and `256 KB` (**2.94x** vs NCCL).
   - Large NCCL sizes (`1 MB` / `16 MB` / `64 MB`): both route through NCCL (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 with a `<4%` edge on `W=4` `1 MB` ReduceScatter `0.963x` and `W=4` AllReduce `0.978x-0.984x`).
+- **2xA100-SXM4-80GB Full-Range PCIe Collectives + Fused `AllReduce+RMSNorm` (`22/22` wins vs PyTorch `2.8.0+cu128` / NCCL `2.27.3`, [`results_a100_2x80g_multigpu_colls.json`](../bench/ml/results_a100_2x80g_multigpu_colls.json))**:
+  - Vectorized `v4.u32` P2P (`4 KB..512 KB` AR, **1.061x-1.334x**), adaptive-CTA `RtDmaCap` Host-SHM DMA (`64 KB..64 MB` AG/RS & `1 MB..64 MB` AR, **1.078x-1.533x**, up to `4.853 GB/s` busbw), and single-kernel CUDA-Graph `NCCL_ALLREDUCE_RMSNORM_CAPTURE` (`1x4096..16x8192`, **1.126x-1.808x** vs zero-copy out-of-place `libnccl_oop_2.27.3` + `F.rms_norm`).
+- **Single-GPU A100-SXM4-80GB INT8/FP8 Quantized KV-Cache Flash-Decode (`9/9` wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../bench/ml/results_a100_kv_quant_decode.json))**:
+  - `B in {1, 4, 8} x Tkv in {2048, 8192, 16384}` GQA (`Hq=32, Hkv=8, D=128`): **1.180x-1.691x** vs PyTorch SDPA CUDA Graph (**3.31x-6.30x** vs eager), reaching **1,334.6 GB/s** effective INT8 bandwidth at `cos >= 0.99999` (`INT8`) and `cos >= 0.99964` (`FP8`).
 - **Llama-3 8B `BF16` Tensor Parallel (`10/10` wins)**:
   - `TP2` (`1.07x-1.21x` across all 5 cells): `B=1` `8.85` vs `9.72 ms`, `B=8` `10.22` vs `12.32 ms`, `B=32` `15.36` vs `17.94 ms`, `S=128` `30.24` vs `34.43 ms`, `S=512` `104.01` vs `111.41 ms`.
   - `TP4` decode: `B=1` `7.11` vs `10.72 ms` (**1.51x**), `B=8` `10.01` vs `37.04 ms` (**3.70x**), `B=32` `19.01` vs `43.18 ms` (**2.27x**).
