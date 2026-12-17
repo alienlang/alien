@@ -1186,12 +1186,11 @@
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
-       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)` or `(vec f64 4)` result from operands of that
-       ;; type (x86-64 divpd / sqrtpd or AVX vdivpd / vsqrtpd; the 4-lane form is x86-64 only, see
-       ;; xa-air-opt-lv-avx2-strip-fn).
+       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)`, `(vec f64 4)`, or `(vec f64 8)` result
+       ;; (x86-64 divpd/sqrtpd, AVX vdivpd/vsqrtpd, or AVX-512F EVEX zmm; 4/8-lane forms are stripped on non-x86-64).
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "f64")
-                          (or (equal (nth 2 d0ty) 2) (equal (nth 2 d0ty) 4)))
-                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2) or (vec f64 4) dst")))))
+                          (or (equal (nth 2 d0ty) 2) (equal (nth 2 d0ty) 4) (equal (nth 2 d0ty) 8)))
+                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2|4|8) dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((or (equal opstr "v.pack") (equal opstr "v.packh"))
        (xa-air-v-check-pack opstr ndsts d0ty args valtbl fn-name blk-name src errs))

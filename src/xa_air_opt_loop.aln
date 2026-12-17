@@ -2913,3 +2913,63 @@
               (c1 (if (and (pairp a1) (eq (car a1) 'imm-i) (numberp (nth 1 a1)) (not (f64p (nth 1 a1)))) (nth 1 a1) nil)))
          (if (and (numberp c0) (numberp c1)) (+ c0 c1) nil)))
       (t nil))))
+
+;; True when AIR-L function `fn` holds a 512-bit AVX-512 `lv-avx512` select block.
+(def xa-air-opt-lv-avx512-p (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) "lv-avx512"))))
+
+;; Blocks `b..nb-1` with every `attr` select `br c T F` rewritten to unmarked `jump F`.
+(def xa-air-opt-lv-attr-unsel (blocks (b i64) (nb i64) (attr str) acc)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
+      (xa-air-opt-lv-attr-unsel blocks (fx+ b 1) nb attr
+        (cons (if (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) attr) (not (null term))
+                       (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br") (fx= (xa-list-len targs) 3))
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                  (xa-air-opt-loop-jump (nth 2 targs)) nil)
+                blk) acc)))))
+
+;; Names of blocks `b..nb-1` carrying attribute `attr`, as a set.
+(def xa-air-opt-lv-attr-names (blocks (b i64) (nb i64) (attr str) m)
+  (cond ((fx>= b nb) m)
+        ((xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) attr)
+         (xa-air-opt-lv-attr-names blocks (fx+ b 1) nb attr (put m (xa-air-blk-name (vec-ref blocks b)) t)))
+        (t (xa-air-opt-lv-attr-names blocks (fx+ b 1) nb attr m))))
+
+;; Strip every `attr` (`"lv-avx512"` or `"lv-avx2"`) select in `fn` to its fallback arm + CFG/local DCE; fail closed.
+(def xa-air-opt-lv-strip-attr-fn (fn (attr str))
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (if (not (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) attr))) fn
+      (let* ((nb (vec-len blocks)) (rw (xa-air-opt-lv-attr-names blocks 0 nb attr (map)))
+             (f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-opt-lv-attr-unsel blocks 0 nb attr nil)))))
+             (b1 (xa-air-fn-blocks f1)) (n1 (vec-len b1)))
+        (if (xa-air-opt-loop-attr-any-p b1 0 n1 attr)
+          (error (cat "loop-opt: " attr " select not removable in " (str (xa-air-fn-name fn))))
+          (xa-air-opt-rebuild-fn f1 (xa-air-list-to-vec (xa-air-opt-loop-dce-blks b1 0 n1 rw (xa-air-pwf-uses b1 0 n1 (map)) nil))))))))
+
+;; Strip every 512-bit `lv-avx512` select in `fn` to its `lv-avx2` fallback arm (used by AArch64, Wasm32, x64 RA fallback).
+(def xa-air-opt-lv-avx512-strip-fn (fn) (xa-air-opt-lv-strip-attr-fn fn "lv-avx512"))
+
+;; Runtime `avx512vl-dq` select block (`lv-avx512`): branches to `t-nm` when AVX-512F+VL+DQ is live, else `f-nm`.
+(def xa-air-opt-lv-avx512-sel (sel-nm t-nm f-nm taken fx)
+  (let ((e (xa-air-opt-loop-emit (xa-air-opt-loop-ms taken) "lv_h5" "b1" "l.cpu.has" (list (list 'imm-sym "avx512vl-dq")) fx)))
+    (cons (xa-air-mk-blk -1 sel-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr e) 0)))
+            (xa-air-mk-term "br" (list (car e) (list 'blk-ref t-nm nil) (list 'blk-ref f-nm nil)) nil nil) (list "lv-avx512"))
+          (vec-ref (cdr e) 1))))
+
+;; Fresh block names `#(sel512 chk512 p8 vb8 vz8 taken)` for an 8-wide 512-bit AVX-512 tier of loop `lp`.
+(def xa-air-opt-lv-avx512-names (lp fx taken)
+  (let* ((h (vec-ref lp 5)) (bi (vec-ref fx 1))
+         (n0 (xa-air-opt-loop-fresh-blk h "_lv5" 0 bi taken)) (t0 (put taken n0 t))
+         (n1 (xa-air-opt-loop-fresh-blk h "_l5c" 0 bi t0)) (t1 (put t0 n1 t))
+         (n2 (xa-air-opt-loop-fresh-blk h "_vp5" 0 bi t1)) (t2 (put t1 n2 t))
+         (n3 (xa-air-opt-loop-fresh-blk h "_vb5" 0 bi t2)) (t3 (put t2 n3 t))
+         (n4 (xa-air-opt-loop-fresh-blk h "_vz5" 0 bi t3)))
+    (vec n0 n1 n2 n3 n4 (put t3 n4 t))))
+
+;; Emit all 64-byte `'noov`/`'noov2` guards `nvs` into `(conds . ms)` for `chk512`, or nil on failure.
+(def xa-air-opt-lv-noov-chk-all (nvs cx x0 ms conds)
+  (if (null nvs) (cons conds ms)
+    (let ((nv (xa-air-opt-lv-noov-chk (car nvs) cx x0 ms conds)))
+      (if (null nv) nil (xa-air-opt-lv-noov-chk-all (cdr nvs) cx x0 (cdr nv) (car nv))))))

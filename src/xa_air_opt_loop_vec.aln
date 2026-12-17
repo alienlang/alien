@@ -312,40 +312,13 @@
   (let ((blocks (xa-air-fn-blocks fn)))
     (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) "lv-avx2"))))
 
-;; The blocks `b..nb-1` with every `lv-avx2` select `br c A F` replaced by an unmarked `jump F` (its 128-bit arm)
-;; keeping its instructions, as a list.
-(def xa-air-opt-lv-avx2-unsel (blocks (b i64) (nb i64) acc)
-  (if (fx>= b nb) (reverse acc)
-    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
-      (xa-air-opt-lv-avx2-unsel blocks (fx+ b 1) nb
-        (cons (if (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "lv-avx2") (not (null term))
-                       (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br") (fx= (xa-list-len targs) 3))
-                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
-                  (xa-air-opt-loop-jump (nth 2 targs)) nil)
-                blk)
-              acc)))))
-
-;; Function `fn` with every dual-width select statically sent to its 128-bit arm: the 256-bit loops become unreachable
-;; and are removed, and so is the dead CPU test. Run by every backend without 256-bit vectors (AArch64, wasm32) before
-;; lowering, and by x86-64 when a 256-bit value would not stay in a register. A 256-bit arm still reachable afterwards
-;; is a compiler error (fail closed).
+;; Function `fn` with every `lv-avx512` and `lv-avx2` select statically sent to its 128-bit arm.
 (def xa-air-opt-lv-avx2-strip-fn (fn)
-  (if (not (xa-air-opt-lv-avx2-p fn)) fn
-    (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (rw (xa-air-opt-lv-avx2-names blocks 0 nb (map)))
-           (f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-opt-lv-avx2-unsel blocks 0 nb nil)))))
-           (b1 (xa-air-fn-blocks f1)) (n1 (vec-len b1)))
-      (if (xa-air-opt-loop-attr-any-p b1 0 n1 "lv-avx2")
-        (error (cat "loop-opt: AVX2 select not removable in " (str (xa-air-fn-name fn))))
-        (xa-air-opt-rebuild-fn f1
-          (xa-air-list-to-vec (xa-air-opt-loop-dce-blks b1 0 n1 rw (xa-air-pwf-uses b1 0 n1 (map)) nil)))))))
+  (xa-air-opt-lv-strip-attr-fn (xa-air-opt-lv-avx512-strip-fn fn) "lv-avx2"))
 
 ;; Names of the `lv-avx2` blocks of `b..nb-1` as a set.
 (def xa-air-opt-lv-avx2-names (blocks (b i64) (nb i64) m)
-  (cond
-    ((fx>= b nb) m)
-    ((xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "lv-avx2")
-     (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb (put m (xa-air-blk-name (vec-ref blocks b)) t)))
-    (t (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb m))))
+  (xa-air-opt-lv-attr-names blocks b nb "lv-avx2" m))
 
 ;; One condition `no flag of fs is set` (their zero-extensions or-ed together and compared with 0) added to `conds`:
 ;; returns (conds . ms).
@@ -1405,20 +1378,24 @@
                        (vec-ref nm 5) nil vh-args (vec-ref nm 7))))
              (arm4 (xa-air-opt-lv-map-arm fx lp iv spec wide (car l4) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 4)
                      (vec-ref nm 6) vh-args (if no-w2 (vec-ref nm 7) (nth 4 arm2))))
-             (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (nth 4 arm4) fx))
+             (r512 (if (and (equal (vec-ref spec 0) "f64") (fx= wide 4))
+                     (xa-air-opt-lv-map-avx512 fx lp iv spec dk (car l4) scv mdst msrcs vh-args (vec-ref nm 1) (nth 4 arm4)) nil))
+             (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (if (null r512) (nth 4 arm4) (nth 3 r512)) fx))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all)
-                     (xa-air-mk-term "br" (list (car all) (list 'blk-ref (vec-ref nm 1) nil) (list 'blk-ref (vec-ref lp 5) dps))
-                       nil nil)))
+                     (xa-air-mk-term "br" (list (car all) (list 'blk-ref (if (null r512) (vec-ref nm 1) (nth 0 r512)) nil)
+                                                (list 'blk-ref (vec-ref lp 5) dps)) nil nil)))
              (vz (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4)))
              (tail-blks (if no-w2
                           (list (xa-air-mk-blk -1 (vec-ref nm 3) nil (vec)
                                   (xa-air-opt-loop-jump (list 'blk-ref (vec-ref lp 5) dps)) nil))
-                          (list (nth 1 arm2) (nth 0 arm2) (nth 2 arm2)))))
+                          (list (nth 1 arm2) (nth 0 arm2) (nth 2 arm2))))
+             (vhs (if no-w2 (list (nth 3 arm4)) (list (nth 3 arm2) (nth 3 arm4)))))
         (cons (xa-air-opt-lv-avx2-eff
                 (xa-air-opt-loop-assemble fn fx lp (map)
-                  (append (list dblk (car sel) (nth 1 arm4) (nth 0 arm4) (nth 2 arm4) vz) tail-blks)
+                  (append (cons dblk (if (null r512) nil (nth 1 r512)))
+                    (append (list (car sel) (nth 1 arm4) (nth 0 arm4) (nth 2 arm4) vz) tail-blks))
                   (vec-ref dk 0)))
-              (if no-w2 (list (nth 3 arm4)) (list (nth 3 arm2) (nth 3 arm4))))))))
+              (if (null r512) vhs (cons (nth 2 r512) vhs)))))))
 
 ;; The 2-lane (or single-width) map build of xa-air-opt-lv-emit-map-build: broadcasts any scalar operand, builds
 ;; `vhdr`, `vbody`, optional `vexit`, and `dblk`.

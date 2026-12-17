@@ -281,7 +281,7 @@
                 ((and (fx= mkind 2) (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
                  (values nil st (cat fn-name "@" (str idx) ": saved frame link escapes into an XMM register")))
                 (t (xav-amir-step-regs ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc is-jtbl-last l2b rt-tbls code-lbls
-                     rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 65536 0))))
+                     rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 131072 0))))
                      disp be sw))))))))))
 
 ;; Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
@@ -539,8 +539,8 @@
          (rbp-saved (xav-flag-pm flags 4))
          (mkind (fxand mi-bits 15))
          (base (fxand (fxshr mi-bits 4) 15))
-         (width (fxand (fxshr mi-bits 10) 63))
-         (is-uncounted-cs-save (not (fx= (fxand mi-bits 65536) 0)))
+         (width (fxand (fxshr mi-bits 10) 127))
+         (is-uncounted-cs-save (not (fx= (fxand mi-bits 131072) 0)))
          (rerr (if (and (xav-fpm-bare-p fpm)
                         (not (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5) (fx= mkind 7)
                                  (fx= op 17) (fx= op 18) (fx= op 53) (fx= op 54) (fx= op 55)
@@ -649,10 +649,10 @@
          (rbp-saved (xav-flag-pm flags 4))
          (mkind (fxand mi-bits 15))
          (base (fxand (fxshr mi-bits 4) 15))
-         (width (fxand (fxshr mi-bits 10) 63))
+         (width (fxand (fxshr mi-bits 10) 127))
          (is-bd (and (fx>= mkind 1) (fx<= mkind 5)))
          (is-wr (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5)))
-         (is-uncounted-cs-save (not (fx= (fxand mi-bits 65536) 0)))
+         (is-uncounted-cs-save (not (fx= (fxand mi-bits 131072) 0)))
          (w-cs (fxand wmask 49160))
          (saved-cs-regs (fxor (if (xav-flag-pm flags 8) 8 0)
                           (fxor (if (xav-flag-pm flags 16) 16384 0)
@@ -2484,8 +2484,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 290)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..290): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 304)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..304): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
