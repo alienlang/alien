@@ -1710,23 +1710,30 @@
 (def xav-a64-sa-top-sum ((rm i64)) -> vec
   (vec (fxor rm (fxor (fxshl 4294902015 8) (fxor 1099511627776 6597069766656)))
        1099511627775 1099511627775 1099511627775 1099511627775
-       (fxor 1048575 (fxor (fxshl 1023 20) (fxshl 65535 30))) -281474976710657 8589934591 561850441793536 126100789566636031))
+       (fxor 70368744177664 (fxor 1048575 (fxor (fxshl 1023 20) (fxshl 65535 30)))) -281474976710657 8589934591 561850441793536 126100789566636031))
 
 ;; Pointwise union of two 10-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree).
 (def xav-a64-sa-sum-or ((a vec) (b vec)) -> vec
   (let* ((ta (at a 7)) (tb (at b 7))
-         (ha (fxand (fxshr ta 51) 255)) (hb (fxand (fxshr tb 51) 255))
-         (tlo (fxor (fxor (fxand ta 8589934591) (fxand tb 8589934591)) (fxshl (if (fx> ha hb) ha hb) 51)))
-         (pa (not (fx= (fxand ta 2199023255552) 0)))
-         (pb (not (fx= (fxand tb 2199023255552) 0)))
-         (qa (not (fx= (fxand ta 1125899906842624) 0)))
-         (qb (not (fx= (fxand tb 1125899906842624) 0)))
-         (t7a (if (and pa pb (fx= (fxand tlo 4294967296) 0))
-                (fxor tlo (fxor 2199023255552 (fxshl (fxor (fxand (fxshr ta 33) 255) (fxand (fxshr tb 33) 255)) 33)))
-                tlo))
-         (t7 (if (and qa qb (fx= (fxand tlo 4294967296) 0))
-               (fxor t7a (fxor 1125899906842624 (fxshl (fxor (fxand (fxshr ta 42) 255) (fxand (fxshr tb 42) 255)) 42)))
-               t7a)))
+         (t7 (cond
+               ((fx= ta 0) tb)
+               ((fx= tb 0) ta)
+               (t
+                (let* ((ha (fxand (fxshr ta 51) 255)) (hb (fxand (fxshr tb 51) 255))
+                       (tlo (fxor (fxor (fxand ta 8589934591) (fxand tb 8589934591)) (fxshl (if (fx> ha hb) ha hb) 51)))
+                       (pa (not (fx= (fxand ta 2199023255552) 0)))
+                       (pb (not (fx= (fxand tb 2199023255552) 0)))
+                       (qa (not (fx= (fxand ta 1125899906842624) 0)))
+                       (qb (not (fx= (fxand tb 1125899906842624) 0)))
+                       (nowc (and (not (fx= (fxand ta 576460752303423488) 0)) (not (fx= (fxand tb 576460752303423488) 0))))
+                       (ok-ts (or (fx= (fxand tlo 4294967296) 0) nowc))
+                       (t7a (if (and pa pb ok-ts)
+                              (fxor tlo (fxor 2199023255552 (fxshl (fxor (fxand (fxshr ta 33) 255) (fxand (fxshr tb 33) 255)) 33)))
+                              tlo))
+                       (t7b (if (and qa qb ok-ts)
+                              (fxor t7a (fxor 1125899906842624 (fxshl (fxor (fxand (fxshr ta 42) 255) (fxand (fxshr tb 42) 255)) 42)))
+                              t7a)))
+                  (if nowc (fxor t7b 576460752303423488) t7b))))))
     (vec (fxor (at a 0) (at b 0)) (fxor (at a 1) (at b 1)) (fxor (at a 2) (at b 2))
          (fxor (at a 3) (at b 3)) (fxor (at a 4) (at b 4)) (fxor (at a 5) (at b 5))
          (xav-a64-sa-errk-join (at a 6) (at b 6)) t7 (fxor (at a 8) (at b 8)) (fxor (at a 9) (at b 9)))))
@@ -1736,10 +1743,10 @@
   (case op ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i) t) (else nil)))
 
 ;; Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel.
-(def xav-a64-sa-fail-closed ((order list) (sums map)) -> (values map i64 i64 xai-int-int-map i64)
+(def xav-a64-sa-fail-closed ((order list) (sums map)) -> (values map i64 i64 xai-int-int-map i64 i64)
   (let ((top (xav-a64-sa-top-sum 255)))
     (values (xav-list-fold (lambda ((acc map) nm) -> map (put acc nm top)) sums order)
-      (at top 0) 1023 (put (map) -1 1023) (at top 9))))
+      (at top 0) 1023 (put (map) -1 1023) (at top 9) 1099511627775)))
 
 ;; Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
 (def xav-a64-sa-ldp-tcm ((op sym) (r1 i64) (r2 i64) (b i64) (off i64) sp-off (tcm0 i64)) -> i64
@@ -1766,12 +1773,14 @@
         (t (xav-a64-sa-find-x1-spill imap s (fx- j 1)))))))
 
 ;; Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-;; probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
+;; probed `tsink[8..15]` when bit 50 is set, dropping high/wildcard slots when bit 59 proves `tsink` has no `>= 8`/wc).
 (def xav-a64-sa-tsink-mask ((tr i64)) -> i64
-  (let ((lo (if (not (fx= (fxand tr 2199023255552) 0)) (fxand (fxshr tr 33) 255) (fxand tr 255)))
-        (hi (if (not (fx= (fxand tr 1125899906842624) 0)) (fxshl (fxand (fxshr tr 42) 255) 8) (fxand tr 65280)))
-        (hn (fxshl (fxand (fxshr tr 51) 255) 51)))
-    (fxor lo (fxor hi (fxor hn (fxand tr 8589869056))))))
+  (let* ((lo (if (not (fx= (fxand tr 2199023255552) 0)) (fxand (fxshr tr 33) 255) (fxand tr 255)))
+         (hi (if (not (fx= (fxand tr 1125899906842624) 0)) (fxshl (fxand (fxshr tr 42) 255) 8) (fxand tr 65280)))
+         (nowc (not (fx= (fxand tr 576460752303423488) 0)))
+         (hn (if nowc 0 (fxshl (fxand (fxshr tr 51) 255) 51)))
+         (rest (if nowc 0 (fxand tr 8589869056))))
+    (fxor lo (fxor hi (fxor hn rest)))))
 
 ;; Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
 ;; the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
@@ -2055,10 +2064,9 @@
 
 ;; Union all 10-bit parameter dependency lanes packed in summary words `w0` (lanes 0..4) and `w1` (lanes 5..7).
 (def xav-a64-sa-sum-p10-union ((w0 i64) (w1 i64)) -> i64
-  (let* ((a (fxor (fxand w0 1023) (fxor (fxand (fxshr w0 10) 1023)
-              (fxor (fxand (fxshr w0 20) 1023) (fxor (fxand (fxshr w0 30) 1023) (fxand (fxshr w0 40) 1023))))))
-         (b (fxor (fxand w1 1023) (fxor (fxand (fxshr w1 10) 1023) (fxand (fxshr w1 20) 1023)))))
-    (fxor a b)))
+  (let* ((w (fxor w0 w1))
+         (a (fxor w (fxshr w 20))))
+    (fxand (fxor a (fxshr a 10)) 1023)))
 
 ;; Finalize `res[8]` using the no-cleansing probe summary `rno`, keeping only `oc` params reaching a store or return.
 (def xav-a64-sa-finalize-oc ((res vec) (rno vec)) -> vec
@@ -2223,15 +2231,6 @@
          (sab (fxor (fxand sa-b 1073741823) (fxshr sa-b 30)))
          (m (fxor saa sab)))
     (if (fx= m 0) c (xav-a64-merge-oc-loop m saa sab ca cb c))))
-
-;; Additional indirect-call `clo-gen` bits for an address-taken function `nv` whose `oc` params can reach a return.
-(def xav-a64-sa-oc-ataken-gen ((nv vec)) -> i64
-  (let* ((oc (if (fx>= (vec-len nv) 9) (at nv 8) 0))
-         (oc-ret (fxand (fxshr oc 30) 1023)))
-    (if (fx= oc-ret 0)
-      0
-      (fxor 255 (fxor (if (fx= (fxand oc 562949953421312) 0) 0 (fxshl 4294902015 8))
-                  (if (fx= (fxand oc 1125899906842624) 0) 0 1099511627776))))))
 
 ;; Find the single `(lbl Lbody)` immediately above `idx` (within 6 insts, no call/branch/write to `didx`), returning `(values pos lbl)` or `(values -1 nil)`.
 (def- xav-a64-bcs-bce-find-lbl ((imap vec) (j i64) (lim i64) (didx i64))
@@ -2703,7 +2702,7 @@
   (cond ((equal r 31) 1) ((fixnump r) (get-or u r 0)) (t 0)))
 
 ;; Advance GPR unsigned upper-bound map `u` (`0..29 -> exclusive bound > 0`, bit 31 = arithmetic-derived) across one instruction.
-(def- xav-a64-rub-inst ((u xai-int-int-map) (ins list)) -> xai-int-int-map
+(def xav-a64-rub-inst ((u xai-int-int-map) (ins list)) -> xai-int-int-map
   (let ((op (car ins)))
     (case op
       (movz
@@ -2748,11 +2747,11 @@
       (else (xav-a64-rub-kill u (fxand (xav-a64-gpr-write-mask ins) 1073741823) 0)))))
 
 ;; Step `u` across straight-line block instructions `imap[i..e)`.
-(def- xav-a64-rub-blk ((imap vec) (i i64) (e i64) (u xai-int-int-map)) -> xai-int-int-map
+(def xav-a64-rub-blk ((imap vec) (i i64) (e i64) (u xai-int-int-map)) -> xai-int-int-map
   (if (fx>= i e) u (xav-a64-rub-blk imap (fx+ i 1) e (xav-a64-rub-inst u (at imap i)))))
 
 ;; Resolve `(values ok succs ret-ub)` for block `b` (`[s..e)`) of `cfg`; fails closed on unknown branches/tail-calls/unbounded `ret`.
-(def- xav-a64-rub-term ((cfg list) (b i64) (s i64) (e i64) (u xai-int-int-map)) -> (values bool list i64)
+(def xav-a64-rub-term ((cfg list) (b i64) (s i64) (e i64) (u xai-int-int-map)) -> (values bool list i64)
   (let ((imap (nth 0 cfg)) (nb (nth 2 cfg)) (l2b (nth 3 cfg)))
     (if (fx<= e s)
       (if (fx< (fx+ b 1) nb) (values t (list (fx+ b 1)) 0) (values nil nil 0))
@@ -2811,7 +2810,7 @@
                  (put acc r (fxor (fxand (fxor v1 v2) 2147483648) (if (fx> l2 l1) l2 l1))))))))))))
 
 ;; Push successor states `u` onto FIFO worklist `(in-m, qb, inq)`.
-(def- xav-a64-rub-push ((succs list) (u xai-int-int-map) (in-m map) (vis xai-int-int-map) (qb list)
+(def xav-a64-rub-push ((succs list) (u xai-int-int-map) (in-m map) (vis xai-int-int-map) (qb list)
                         (inq xai-int-set)) -> (values map list xai-int-set)
   (if (null succs)
     (values in-m qb inq)
