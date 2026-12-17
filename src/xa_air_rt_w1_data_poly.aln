@@ -875,6 +875,14 @@
             (progn
               (call-void "rt_w1d_sb_charge" (+ 1 (shr la 6)))
               (tailcall "rt_w1d_eq_bytes_val" (+ (val->i64 a) 14) la (+ (val->i64 b) 14) lb)))
+          (if (u<= (- la 1) 7)
+            (let ((d i64 (shl (xor (load i64 (i64->ptr wa) 14) (load i64 (i64->ptr wb) 14)) (shl (- 8 la) 3))))
+              (ret (select (== d 0) (true) (nil)))))
+          (if (u<= la 16)
+            (if (== la 0) (ret (true))
+              (let ((d0 i64 (xor (load i64 (i64->ptr wa) 14) (load i64 (i64->ptr wb) 14)))
+                    (d1 i64 (xor (loadx i64 (i64->ptr wa) la 1 6) (loadx i64 (i64->ptr wb) la 1 6))))
+                (ret (select (== (or d0 d1) 0) (true) (nil))))))
           (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) la (+ wb 14) lb))))
 
     ;; Cold initializer wrapper for the mmap-backed 1-byte string cache (`rt_bss_str_cache[2400..8543]`).
