@@ -23,6 +23,7 @@
 (import ml.exec_rt :as xr)
 (import ml.cuda_fuse_lower :as fz)
 (import ml.plan_recsys_wire :as prw)
+(import ml.cuda_mem_plan :as cmp)
 (import ml.cuda_split_row_vec8 :as v8)
 (import ml.cuda_ln_warp :as lw)
 (import ml.math_pure :as mp)
@@ -183,6 +184,20 @@
     (check "bar relu match" (not (null (prw/bar-match y-bar-r (fz/fz-use-counts (list y-bar-r)) (map)))))
     (check "bar none match" (not (null (prw/bar-match y-bar-n (fz/fz-use-counts (list y-bar-n)) (map)))))
     (check "colsum match" (not (null (prw/colsum-match y-cs (fz/fz-use-counts (list y-cs)) (map)))))
+    (let* ((m-bf (prw/colsum-match y-cs (fz/fz-use-counts (list y-cs)) (map)))
+           (xf16 (ten/tensor-symbolic "xf16" 'f16 '(65536 384)))
+           (y-cs-f16 (mk-colsum xf16))
+           (m-f16 (prw/colsum-match y-cs-f16 (fz/fz-use-counts (list y-cs-f16)) (map))))
+      (if (or (null m-bf) (null m-f16))
+        (error "colsum match returned nil")
+        (let ((ops-bf (xr/colsum-pk-alloc-ops m-bf))
+              (ops-f16 (xr/colsum-pk-alloc-ops m-f16)))
+          (check "CPU lower-colsum-pk! bf16 emits ALLOC ZERO_ONCE (no FILL f32)"
+                 (and (s/contains (car ops-bf) "ALLOC f32 ") (s/contains (car ops-bf) "ZERO_ONCE")
+                      (not (s/contains (car ops-bf) "FILL f32")) (s/contains (cdr ops-bf) "UNINIT")))
+          (check "CPU lower-colsum-pk! f16 emits ALLOC ZERO_ONCE (no FILL f32)"
+                 (and (s/contains (car ops-f16) "ALLOC f32 ") (s/contains (car ops-f16) "ZERO_ONCE")
+                      (not (s/contains (car ops-f16) "FILL f32")) (s/contains (cdr ops-f16) "UNINIT"))))))
     (check "dwdb paired match"
            (let ((gs (prw/dwdb-groups dwdb (fz/fz-use-counts dwdb) (map))))
              (and (fx= (length gs) 1) (not (null (prw/dwdbmatch-db (car gs)))))))
@@ -202,6 +217,7 @@
     (check "axis=1 colsum refused" (null (prw/colsum-match y-ax1-cs (fz/fz-use-counts (list y-ax1-cs)) (map))))
     (check "nil ctx disables match" (null (prw/ams-match y-ams nil (map))))
     (test-colsum-nan-reject!)
+    (test-cuda-mem-plan-zero-once!)
     (print "[PASS] Gate 1b: all 5 pure sequence-op matchers accept valid DAGs and fail closed on invalid shapes/dtypes")
     t))
 
@@ -723,37 +739,97 @@
     (check "all-NaN fails f32-max-diff separation" (not (f64> md 1.0e-2)))
     t))
 
-;; Verifies lower-colsum-pk! structural lowering (ops=3: FILL + ALLOC + 1 pk-cs-1k launch, 0 casts) and
-;; repeated A/B/A PLAN_RUN + CUDA Graph replay (captures=1, replays=2, exact FP64 parity, A2 == A1, B != A1).
+;; True iff any wire line in ops contains substring sub.
+(def- wire-has-substr? ((ops (list str)) (sub str)) -> bool
+  (cond
+    ((null ops) nil)
+    ((s/contains (car ops) sub) t)
+    (t (wire-has-substr? (cdr ops) sub))))
+
+;; Pure CPU regression (Sol HIGH-1): cuda_mem_plan must NEVER elide ALLOC ZERO_ONCE or plain zero-init
+;; ALLOC onto a dirty expired slot (FILL 7.0), and must NEVER let a later UNINIT reuse an expired ZERO_ONCE slot.
+(def- test-cuda-mem-plan-zero-once! () -> bool
+  (let* ((b-zo (list "FILL f32 16 7.0"
+                     "ALLOC f32 16 ZERO_ONCE"
+                     "EW_BINARY add r:1 r:1"))
+         (r-zo (cmp/rewrite-batch b-zo '(2) (map)))
+         (ops-zo (cdr r-zo))
+         (b-plain (list "FILL f32 16 7.0"
+                        "ALLOC f32 16"
+                        "EW_BINARY add r:1 r:1"))
+         (r-plain (cmp/rewrite-batch b-plain '(2) (map)))
+         (ops-plain (cdr r-plain))
+         (b-no-reuse (list "ALLOC f32 16 ZERO_ONCE"
+                           "EW_BINARY add r:0 r:0"
+                           "ALLOC f32 16 UNINIT"
+                           "EW_BINARY add r:2 r:2"))
+         (r-nr (cmp/rewrite-batch b-no-reuse '(3) (map)))
+         (ops-nr (cdr r-nr))
+         (b-uninit (list "FILL f32 16 7.0"
+                         "ALLOC f32 16 UNINIT"
+                         "EW_BINARY add r:1 r:1"))
+         (r-uninit (cmp/rewrite-batch b-uninit '(2) (map)))
+         (ops-uninit (cdr r-uninit)))
+    (check "cuda_mem_plan preserves ALLOC ZERO_ONCE after dirty FILL"
+           (and (fx= (len ops-zo) 3) (wire-has-substr? ops-zo "ALLOC f32 16 ZERO_ONCE")))
+    (check "cuda_mem_plan preserves plain zero-init ALLOC after dirty FILL"
+           (and (fx= (len ops-plain) 3) (equal (nth 1 ops-plain) "ALLOC f32 16")))
+    (check "cuda_mem_plan never lets later UNINIT alias expired ZERO_ONCE slot"
+           (and (fx= (len ops-nr) 4) (wire-has-substr? ops-nr "ALLOC f32 16 UNINIT")))
+    (check "cuda_mem_plan still reuses dirty expired slot for ALLOC UNINIT"
+           (and (fx= (len ops-uninit) 2) (not (wire-has-substr? ops-uninit "ALLOC f32 16 UNINIT"))))
+    t))
+
+;; Executes n alternating A/B replays on a compiled colsum plan, returning the final (A, B) output tensors.
+(def- run-colsum-aba-loop! ((sess rt/RtSession) (pl xr/RtPlan) (ta ten/Tensor) (tb ten/Tensor)
+                           (i i64) (n i64) (last-a any) (last-b any)) -> (pair ten/Tensor ten/Tensor) (!io !net !try)
+  (if (fx>= i n)
+    (cons last-a last-b)
+    (let* ((is-b (fx= (fxmod i 2) 1))
+           (o (car (ok "run colsum ABA" (xr/ml-plan-run! sess pl (list (if is-b tb ta)) nil)))))
+      (if is-b
+        (progn
+          (if (not (null last-b)) (free-tens! sess (list last-b)) nil)
+          (run-colsum-aba-loop! sess pl ta tb (fx+ i 1) n last-a o))
+        (progn
+          (if (not (null last-a)) (free-tens! sess (list last-a)) nil)
+          (run-colsum-aba-loop! sess pl ta tb (fx+ i 1) n o last-b))))))
+
+;; Verifies lower-colsum-pk! structural lowering (ops=3: ALLOC ZERO_ONCE + ALLOC UNINIT + 1 pk-cs-1k launch, 0 casts)
+;; and 100-replay A/B/A PLAN_RUN + CUDA Graph determinism (captures=1, replays=100, exact FP64 parity, A_last == A1, B != A1).
 (def- test-colsum-1k-replay! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((rows 4096) (cols 384) (n (fx* rows cols))
          (va (hdata 19 n 128)) (vb (hdata 83 n 128))
          (ta (up-ten! sess dt (list rows cols) va)) (tb (up-ten! sess dt (list rows cols) vb))
          (sa (ten/tensor-symbolic "cs_rep" dt (list rows cols)))
          (pl (ok "compile colsum replay" (xr/ml-plan-compile! sess (list sa) (list (mk-colsum sa)))))
+         (wops (xr/rtplan-wire-ops pl))
+         (_zo (check (cat "colsum 1k lowers via ALLOC ZERO_ONCE without FILL f32 (" (str dt) ")")
+                     (and (wire-has-substr? wops "ZERO_ONCE")
+                          (not (wire-has-substr? wops "FILL f32")))))
          (_zc (check (cat "colsum 1k replay 0 casts " (str dt)) (fx= 0 (xr/rtplan-n-casts pl))))
          (o1 (car (ok "run colsum A1" (xr/ml-plan-run! sess pl (list ta) nil))))
-         (o2 (car (ok "run colsum B" (xr/ml-plan-run! sess pl (list tb) nil))))
-         (o3 (car (ok "run colsum A2" (xr/ml-plan-run! sess pl (list ta) nil))))
+         (ab (run-colsum-aba-loop! sess pl ta tb 1 101 nil nil))
+         (o-a (car ab)) (o-b (cdr ab))
          (pinfo (str (ok "colsum PLAN_INFO" (rt/rt-plan-info sess (xr/rtplan-plan-id pl)))))
-         (d1 (down-ten! sess o1)) (d2 (down-ten! sess o2)) (d3 (down-ten! sess o3))
+         (d1 (down-ten! sess o1)) (d2 (down-ten! sess o-b)) (d3 (down-ten! sess o-a))
          (e1 (check-colsum-err va d1 rows cols 0 1 0.0))
          (e2 (check-colsum-err vb d2 rows cols 0 1 0.0))
          (e3 (check-colsum-err va d3 rows cols 0 1 0.0))
          (da (f32-max-diff d1 d3 0 cols 0.0))
          (db (f32-max-diff d1 d2 0 cols 0.0)))
     (xr/ml-plan-free! sess pl)
-    (free-tens! sess (list ta tb o1 o2 o3))
+    (free-tens! sess (list ta tb o1 o-a o-b))
     (check (cat "colsum 1k ops=3 (" (str dt) "): " pinfo) (s/contains pinfo "ops=3 "))
     (check (cat "colsum 1k captures=1 (" (str dt) "): " pinfo) (s/contains pinfo "captures=1"))
-    (check (cat "colsum 1k replays=2 (" (str dt) "): " pinfo) (s/contains pinfo "replays=2"))
+    (check (cat "colsum 1k replays=100 (" (str dt) "): " pinfo) (s/contains pinfo "replays=100"))
     (check (cat "colsum 1k A1 finite (" (str dt) ")") (all-finite-p d1 0 cols))
     (check (cat "colsum 1k B finite (" (str dt) ")") (all-finite-p d2 0 cols))
-    (check (cat "colsum 1k A2 finite (" (str dt) ")") (all-finite-p d3 0 cols))
+    (check (cat "colsum 1k A100 finite (" (str dt) ")") (all-finite-p d3 0 cols))
     (check (cat "colsum 1k A1 parity (" (str dt) ") err=" (str e1)) (f64< e1 1.0e-4))
     (check (cat "colsum 1k B parity (" (str dt) ") err=" (str e2)) (f64< e2 1.0e-4))
-    (check (cat "colsum 1k A2 parity (" (str dt) ") err=" (str e3)) (f64< e3 1.0e-4))
-    (check (cat "colsum 1k A2==A1 (" (str dt) ") diff=" (str da)) (f64= da 0.0))
+    (check (cat "colsum 1k A100 parity (" (str dt) ") err=" (str e3)) (f64< e3 1.0e-4))
+    (check (cat "colsum 1k A100==A1 (" (str dt) ") diff=" (str da)) (f64= da 0.0))
     (check (cat "colsum 1k B!=A1 (" (str dt) ") diff=" (str db)) (f64> db 1.0e-2))
     t))
 
@@ -807,6 +883,7 @@
          (_t4 (test-shape! sess 'bf16 8192 768 t))
          (_t5 (test-shape! sess 'bf16 256 40 t))
          (_t6 (test-bar-multitrip! sess))
+         (_t7 (test-colsum-1k-replay! sess 'bf16))
          (_s (rt/rt-stop sess))
          (txt (read-file log)))
     (check (cat "compute-sanitizer " tool ": " txt)
