@@ -242,3 +242,128 @@
                   (xav-elf-bind-form (read-file elf-path) (car forms) comp td)
                   "expected exactly one MIR dump form"))))))
     (if (eq (at r 0) 'ok) (at r 1) (cat "ELF binding error: " (str (at r 1))))))
+
+;; Build a map of `.Ltm_*` tail-merge label -> machine index over `v[i, n)` in one O(n) pass (duplicates -> -1).
+(def xav-a64-csp-tm-lmap ((v vec) (i i64) (n i64) (m map)) -> map
+  (if (fx>= i n)
+    m
+    (let ((ins (at v i)))
+      (xav-a64-csp-tm-lmap v (fx+ i 1) n
+        (if (and (eq (car ins) 'lbl) (stringp (xav-i1 ins)) (xav-str-starts-with-p (xav-i1 ins) ".Ltm_"))
+          (put m (xav-i1 ins) (if (has m (xav-i1 ins)) -1 i))
+          m)))))
+
+;; True when `tgt` is a valid sibling tail-call label for eligible AIR call `pi` (`call`, `call.u`, or `call.rt`).
+(def xav-a64-csp-tail-tgt-ok-p ((prep vec) (pi list) (tgt str)) -> bool
+  (if (xav-str-starts-with-p tgt ".L")
+    nil
+    (let ((op (nth 1 pi))
+          (c (xav-a64-csp-callee (nth 2 pi))))
+      (cond
+        ((member op '("call" "call.u"))
+         (let ((lbl (get-or (at prep 5) c nil)))
+           (and (or (null lbl) (equal tgt lbl)) (not (xav-str-starts-with-p tgt "rt_")))))
+        ((equal op "call.rt") (equal tgt c))
+        (t nil)))))
+
+;; Advance past one pure tail-merged framed epilogue step at `v[j]` (exact `xa-be-a64-peep-merge-epilogues` set
+;; for sibling tail calls), or return -1 if `v[j]` is not a pure epilogue instruction (forbidding calls, branches,
+;; traps, MV publication, and `ret`).
+(def- xav-a64-csp-tm-epi-step ((v vec) (j i64) (n i64)) -> i64
+  (let* ((ins (at v j))
+         (op (car ins)))
+    (cond
+      ((and (eq op 'lbl) (stringp (xav-i1 ins)) (xav-str-starts-with-p (xav-i1 ins) ".Ltm_")) (fx+ j 1))
+      ((or (equal ins '(mov-rr 31 29)) (equal ins '(ldp-post 29 30 31 2))
+           (equal ins '(str-x 31 28 224)))
+       (fx+ j 1))
+      ((and (eq op 'add-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31)) (fx+ j 1))
+      ((and (eq op 'ldp-off) (member (xav-i3 ins) '(29 31))
+            (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 19) (fx<= (xav-i1 ins) 28)
+            (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 19) (fx<= (xav-i2 ins) 28))
+       (fx+ j 1))
+      ((and (member op '(ldur-x ldr-x)) (member (xav-i2 ins) '(29 31))
+            (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 19) (fx<= (xav-i1 ins) 28))
+       (fx+ j 1))
+      ((and (eq op 'ldp-d-off) (member (xav-i3 ins) '(29 31))
+            (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 8) (fx<= (xav-i1 ins) 15)
+            (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 8) (fx<= (xav-i2 ins) 15))
+       (fx+ j 1))
+      ((and (member op '(ldur-d ldr-d)) (member (xav-i2 ins) '(29 31))
+            (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 8) (fx<= (xav-i1 ins) 15))
+       (fx+ j 1))
+      ((and (member op '(sub-i sub-i12)) (equal (xav-i2 ins) 29) (fx< (fx+ j 1) n))
+       (let* ((nx (at v (fx+ j 1)))
+              (nop (car nx))
+              (r (xav-i1 ins)))
+         (if (or (and (eq nop 'ldr-x) (equal (xav-i3 nx) 0) (equal (xav-i2 nx) r)
+                      (fixnump (xav-i1 nx)) (fx>= (xav-i1 nx) 19) (fx<= (xav-i1 nx) 28)
+                      (or (equal r (xav-i1 nx)) (equal r 17)))
+                 (and (eq nop 'ldr-d) (equal (xav-i3 nx) 0) (equal (xav-i2 nx) 17) (equal r 17)
+                      (fixnump (xav-i1 nx)) (fx>= (xav-i1 nx) 8) (fx<= (xav-i1 nx) 15)))
+           (fx+ j 2)
+           -1)))
+      (t -1))))
+
+;; Walk straight-line `.Ltm_*` tail-merged epilogue code from `v[j]` up to `fuel` steps to a matching sibling tail call.
+(def- xav-a64-csp-tm-walk ((prep vec) (pi list) (v vec) (j i64) (n i64) (fuel i64)) -> bool
+  (cond
+    ((or (fx>= j n) (fx<= fuel 0)) nil)
+    ((and (member (car (at v j)) '(b b-far)) (stringp (xav-i1 (at v j))))
+     (xav-a64-csp-tail-tgt-ok-p prep pi (xav-i1 (at v j))))
+    (t
+     (let ((nxt (xav-a64-csp-tm-epi-step v j n)))
+       (if (fx< nxt 0) nil (xav-a64-csp-tm-walk prep pi v nxt n (fx- fuel 1)))))))
+
+;; True when `.Ltm_*` label `tgt` in `lmap` has straight-line epilogue code ending in a matching sibling tail call for `pi`.
+(def xav-a64-csp-tm-tail-ok-p ((prep vec) (pi list) (v vec) (lmap map) (tgt str)) -> bool
+  (let ((idx (get-or lmap tgt -1)))
+    (if (fx< idx 0) nil (xav-a64-csp-tm-walk prep pi v (fx+ idx 1) (vec-len v) 32))))
+
+;; True when hot range `(s e)` holds a matching sibling tail call (direct `b`/`b-far` or `.Ltm_*` tail-merged epilogue);
+;; builds and returns the `.Ltm_*` label map lazily once per function so worst-case lookup stays O(n).
+(def- xav-a64-csp-tail-in-p ((prep vec) (pi list) (v vec) (s i64) (e i64) lmap) -> (values bool (? map))
+  (cond
+    ((fx>= s e) (values nil lmap))
+    ((and (member (car (at v s)) '(b b-far)) (stringp (xav-i1 (at v s))))
+     (let ((tgt (xav-i1 (at v s))))
+       (cond
+         ((xav-a64-csp-tail-tgt-ok-p prep pi tgt) (values t lmap))
+         ((xav-str-starts-with-p tgt ".Ltm_")
+          (let ((lm (if (null lmap) (xav-a64-csp-tm-lmap v 0 (vec-len v) (map)) lmap)))
+            (if (xav-a64-csp-tm-tail-ok-p prep pi v lm tgt) (values t lm) (xav-a64-csp-tail-in-p prep pi v (fx+ s 1) e lm))))
+         (t (xav-a64-csp-tail-in-p prep pi v (fx+ s 1) e lmap)))))
+    (t (xav-a64-csp-tail-in-p prep pi v (fx+ s 1) e lmap))))
+
+;; Bijection rest of A-CSP-1 over block `bi` instructions iv[i, ...), threading lazy `.Ltm_*` `lmap`.
+(def- xav-a64-csp-missing-blk ((prep vec) (af vec) (v vec) (hm map) (cm-cold map) (bound map) (bi i64) (iv vec) (i i64) lmap)
+  -> (values (? str) (? map))
+  (if (fx>= i (vec-len iv))
+    (values nil lmap)
+    (let* ((pi (at iv i))
+           (key (xav-a64-csp-pk bi i))
+           (hr (get-or hm key nil))
+           (bs (get-or bound key nil))
+           (hp (xav-a64-csp-hot-path pi (at af 3))))
+      (if (or (not (xav-a64-csp-eligible-p prep af bi i)) (null hr) (fx>= (nth 0 hr) (nth 1 hr)))
+        (xav-a64-csp-missing-blk prep af v hm cm-cold bound bi iv (fx+ i 1) lmap)
+        (bind (has-tail lm1)
+          (if (null (xav-a64-csp-alist-v hp bs))
+            (xav-a64-csp-tail-in-p prep pi v (nth 0 hr) (xav-a64-csp-blk-end hm bi (vec-len iv) (nth 1 hr)) lmap)
+            (values t lmap))
+          (let ((miss (cond
+                        ((not has-tail) hp)
+                        ((and (equal hp "fast") (null (xav-a64-csp-alist-v "slow" bs))) "slow")
+                        (t nil))))
+            (if (null miss)
+              (xav-a64-csp-missing-blk prep af v hm cm-cold bound bi iv (fx+ i 1) lm1)
+              (values (cat "AIR " (nth 1 pi) " at (" (str bi) " " (str i) ") has no " miss " call record") lm1))))))))
+
+;; Bijection rest of A-CSP-1: every eligible AIR call with a non-empty hot range has its machine call on every path its
+;; lowering requires (a matching direct or `.Ltm_*` tail-merged sibling tail call excused), from block `bi`.
+(def- xav-a64-csp-missing-calls-l ((prep vec) (af vec) (v vec) (hm map) (cm-cold map) (bound map) (bi i64) lmap) -> (? str)
+  (if (fx>= bi (at af 6))
+    nil
+    (let ((b (at (at af 10) bi)))
+      (bind (err lm1) (xav-a64-csp-missing-blk prep af v hm cm-cold bound bi (at b 6) 0 lmap)
+        (if (not (null err)) err (xav-a64-csp-missing-calls-l prep af v hm cm-cold bound (fx+ bi 1) lm1))))))

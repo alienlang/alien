@@ -571,41 +571,9 @@
 (def- xav-a64-csp-blk-end ((hm map) (bi i64) (ni i64) (dflt i64)) -> i64
   (let ((h (get-or hm (xav-a64-csp-pk bi ni) nil))) (if (pairp h) (nth 1 h) dflt)))
 
-;; True when the hot range `(s e)` holds a sibling tail call (`b` / `b-far` to a function label).
-(def- xav-a64-csp-tail-in-p ((v vec) (s i64) (e i64)) -> bool
-  (cond
-    ((fx>= s e) nil)
-    ((and (member (car (at v s)) '(b b-far)) (stringp (xav-i1 (at v s))) (not (xav-str-starts-with-p (xav-i1 (at v s)) ".L"))) t)
-    (t (xav-a64-csp-tail-in-p v (fx+ s 1) e))))
-
-;; Bijection rest of A-CSP-1: every eligible AIR call with a non-empty hot range has its machine call on every path its
-;; lowering requires (a sibling tail call excused), from block `bi`.
+;; Bijection rest of A-CSP-1 (implemented in `xa_irv_elf_bind.aln` with `.Ltm_*` tail-merge support).
 (def- xav-a64-csp-missing-calls ((prep vec) (af vec) (v vec) (hm map) (cm-cold map) (bound map) (bi i64)) -> (? str)
-  (if (fx>= bi (at af 6))
-    nil
-    (let* ((b (at (at af 10) bi))
-           (err (xav-a64-csp-missing-blk prep af v hm cm-cold bound bi (at b 6) 0)))
-      (if (not (null err)) err (xav-a64-csp-missing-calls prep af v hm cm-cold bound (fx+ bi 1))))))
-
-;; xav-a64-csp-missing-calls over the instructions iv[i, ...) of block `bi`.
-(def- xav-a64-csp-missing-blk ((prep vec) (af vec) (v vec) (hm map) (cm-cold map) (bound map) (bi i64) (iv vec) (i i64)) -> (? str)
-  (if (fx>= i (vec-len iv))
-    nil
-    (let* ((pi (at iv i))
-           (key (xav-a64-csp-pk bi i))
-           (hr (get-or hm key nil))
-           (bs (get-or bound key nil))
-           (hp (xav-a64-csp-hot-path pi (at af 3)))
-           (miss (cond
-                   ((not (xav-a64-csp-eligible-p prep af bi i)) nil)
-                   ((or (null hr) (fx>= (nth 0 hr) (nth 1 hr))) nil)
-                   ((and (null (xav-a64-csp-alist-v hp bs))
-                         (not (xav-a64-csp-tail-in-p v (nth 0 hr) (xav-a64-csp-blk-end hm bi (vec-len iv) (nth 1 hr))))) hp)
-                   ((and (equal hp "fast") (null (xav-a64-csp-alist-v "slow" bs))) "slow")
-                   (t nil))))
-      (if (null miss)
-        (xav-a64-csp-missing-blk prep af v hm cm-cold bound bi iv (fx+ i 1))
-        (cat "AIR " (nth 1 pi) " at (" (str bi) " " (str i) ") has no " miss " call record")))))
+  (xav-a64-csp-missing-calls-l prep af v hm cm-cold bound bi nil))
 
 ;;; ---- Sound path-sensitive refinement, entry fixnum guards and multi-path edge renames ----
 

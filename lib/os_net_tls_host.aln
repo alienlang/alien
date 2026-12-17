@@ -708,24 +708,9 @@
     (both-scrubbed bool)
     (fd-closed-once bool))
 
-  ;; Scan characters of an IPv6 literal (hex digits, colons, dots) and count colons.
-  (def- scan-ipv6-lit-loop ((s str) (i i64) (n i64) (colons i64)) -> i64
-    (if (fx>= i n)
-      colons
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 58) (scan-ipv6-lit-loop s (fx+ i 1) n (fx+ colons 1)))
-          ((or (and (fx>= b 48) (fx<= b 57))
-               (and (fx>= b 97) (fx<= b 102))
-               (and (fx>= b 65) (fx<= b 70))
-               (fx= b 46))
-           (scan-ipv6-lit-loop s (fx+ i 1) n colons))
-          (t -1)))))
-
-  ;; True iff s is a syntactic IPv6 literal (2..45 chars, at least 2 colons, hex/colon/dot only).
+  ;; True iff s is a strict RFC 3986/4291 IPv6 literal (full, compressed ::, or canonical IPv4-mapped).
   (def os-net-tls-ipv6-literal-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 2) (fx<= n 45) (fx>= (scan-ipv6-lit-loop s 0 n 0) 2))))
+    (net/acr-ipv6-literal-p s))
 
   ;; Connect an IPv6 TCP socket for PLAIN tcp/http on ZONE-LAN ULA via acr-tcp6-connect-opt (v2 Section 4.2).
   (def os-net-tcp6-connect ((peer-ip6 str) (port i64) (timeout-ms i64))

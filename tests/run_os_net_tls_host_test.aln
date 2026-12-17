@@ -530,6 +530,44 @@
              (ok (and (test-live-tls13-loopback) ok)))
         ok))))
 
+;; 5b. Strict RFC 3986/4291 IPv6 literal validation (rejecting malformed colons, >4-hex groups, zone IDs,
+;; IPvFuture, and leading-zero IPv4 tails) on os-net-tls-ipv6-literal-p, acr-ipv6-lit-range-p, and connect-v6.
+(def- test-ipv6-literal-strict () -> bool !io
+  (let* ((ok t)
+         (good (list "::" "::1" "2001:db8::1" "2001:DB8::1" "fe80::1" "1:2:3:4:5:6:7:8"
+                     "::1:2:3:4:5:6:7" "1:2:3:4:5:6:7::" "::ffff:192.0.2.1" "::FFFF:192.0.2.1"
+                     "1:2:3:4:5:6:1.2.3.4" "1:2:3:4:5::1.2.3.4" "::1.2.3.4"
+                     "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"))
+         (bad (list "" ":" ":1" "1:" ":::" "::.::" "::1::1" "12345::1" "::g"
+                    "1:2:3:4:5:6:7:8:9" "::1:2:3:4:5:6:7:8" "1:2:3:4:5:6:7:8::"
+                    "1:2:3:4:5:6::1.2.3.4" "1.2.3.4" "::ffff:999.0.0.1" "::ffff:1.2.3.256"
+                    "::ffff:01.2.3.4" "::ffff:1.2.3" "::ffff:11..22.3" "::ffff:11.22.33"
+                    "::ffff:1.2.33." "fe80::1%25eth0" "fe80::1%eth0"
+                    "v1.a,b" "..::.." "1::2::3" "1:2:3:4:5:6:7:8:" "1:::"))
+         (ok (chk (all-ipv6-verdict-p good t) "strict IPv6 accepts all valid RFC 3986/4291 literals" ok))
+         (ok (chk (all-ipv6-verdict-p bad nil) "strict IPv6 rejects all malformed literals" ok))
+         (ok (chk (and (net/acr-ipv6-lit-range-p "x[::1]:443" 2 5)
+                       (not (net/acr-ipv6-lit-range-p "x[::1]:443" -1 5))
+                       (not (net/acr-ipv6-lit-range-p "1::" -2 1))
+                       (not (net/acr-ipv6-lit-range-p "::1" 0 4))
+                       (not (net/acr-ipv6-lit-range-p "x[::1]:443" 2 99))
+                       (not (net/acr-ipv6-lit-range-p "x[::ffff:01.2.3.4]" 2 17)))
+                  "acr-ipv6-lit-range-p slice & bounds checks" ok))
+         (c-bad (th/os-net-tls-connect-v6 ":::" 443 "example.com" 1 0 "" nil "http/1.1" 1000 ""))
+         (c-ok (th/os-net-tls-connect-v6 "::1" 443 "example.com" 1 0 "" nil "http/1.1" 1000 ""))
+         (ok (chk (equal c-bad (res/Err "ERR_ARG")) "connect-v6 rejects malformed ::: with ERR_ARG" ok))
+         (ok (chk (equal c-ok (res/Err "ERR_NOSYS")) "connect-v6 admits valid ::1 past IPv6 guard to ERR_NOSYS" ok)))
+    ok))
+
+;; Helper asserting every literal in xs produces want on both os-net-tls-ipv6-literal-p and acr-ipv6-literal-p.
+(def- all-ipv6-verdict-p ((xs (list str)) (want bool)) -> bool
+  (if (null xs)
+    t
+    (let ((s (car xs)))
+      (and (eq (th/os-net-tls-ipv6-literal-p s) want)
+           (eq (net/acr-ipv6-literal-p s) want)
+           (all-ipv6-verdict-p (cdr xs) want)))))
+
 ;; Script entrypoint running all hosted TLS & entropy adapter tests.
 (def xa-cli-main () -> i64 (!io !fs-ro !try !actors)
   (let* ((ok t)
@@ -539,6 +577,7 @@
          (ok (and (test-k15-and-session-facts) ok))
          (ok (and (test-k15-all-key-kinds) ok))
          (ok (and (test-opts-sni-k4-and-entropy) ok))
+         (ok (and (test-ipv6-literal-strict) ok))
          (ok (and (test-live-loopback-or-skip) ok)))
     (if ok
       (progn (print "[PASS] os_net_tls_host: all golden vectors, AOSCA1, K15, option/K4 & entropy tests passed") 0)
