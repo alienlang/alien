@@ -1840,12 +1840,22 @@
   ;; Appends one compact JSON value plus LF directly into out (zero scratch buffer, zero extra copies, single 64 MiB cap);
   ;; returns a 1-byte failure sentinel (codes 1=depth, 2=digits, 3=64-MiB limit) on error, else len >= 2.
   (def (try-stringify-line-into a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
-    (let* ((sh (if (shape-matches-p val shape 0) shape (json-node 'off)))
-           ((o1 !strbuf) (write-val val 0 sh out)))
-      (cond
-        ((fx= (strbuf-len o1) 1) o1)
-        ((fx>= (strbuf-len o1) (max-str-bytes)) (fail-with o1 3))
-        (t (strbuf-push-byte! o1 10)))))
+    (let ((start (strbuf-len out)))
+      (if (fx>= start (max-str-bytes))
+        (fail-with out 3)
+        (let* ((sh (if (shape-matches-p val shape 0) shape (json-node 'off)))
+               ((o1 !strbuf) (write-val val 0 sh out))
+               (n1 (strbuf-len o1)))
+          (cond
+            ((fx= n1 1)
+             (if (fx> start 0)
+               o1
+               (let ((b (byte (strbuf-to-str o1) 0)))
+                 (if (and (fx>= b 1) (fx<= b 4))
+                   (strbuf-push-byte! (strbuf-new 1) (if (fx= b 4) 3 b))
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) b) 10)))))
+            ((fx>= n1 (max-str-bytes)) (fail-with o1 3))
+            (t (strbuf-push-byte! o1 10)))))))
 
   ;; Fast single-pass streaming line emitter for jsonl/filter-encode-lines with its own shape from stringify-shape:
   ;; avoids the duplicate map-has pre-walk when well under 64 MiB (zero-copy rt_fbip_strbuf_to_str freeze on scratch
