@@ -162,64 +162,48 @@
 ;; `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
 (def- xa-air-rt-w1d-sha256-from-mid-raw-routine ()
   '(
-    (routine "rt_w1d_sha256_from_mid_raw" (($x7 st_p hdr_obj mp_i64 mlen pfx out_obj)) val
-      (let*
-        ((scratch ptr (alloca 160)) (mblk ptr (ptr+ scratch 32)) (sptr ptr (i64->ptr st_p)) (hp ptr (i64->ptr (+ hdr_obj 16)))
-          (hlen i64 ($x6 hdr_obj 8)) (mp ptr (i64->ptr mp_i64))
-          ($x2 olen ($x6 out_obj 8) tot_tail (+ hlen mlen) tot_bits_be (bswap64 (shl (+ pfx tot_tail) 3)) shani (call "rt_w1d_sha256_hw_flag")
-            wipe_n 96))
-        ($x3 scratch 0 (load i64 sptr 0) 8 (load i64 sptr 8) 16 (load i64 sptr 16) 24 (load i64 sptr 24))
-        (if (< tot_tail 56)
-          (progn ($x3 mblk 0 0 8 0 16 0 24 0 32 0 40 0 48 0)
-            ($x9 (i 0)
-              (while (<= (+ i 8) hlen) (store i64 mblk i (load i64 hp i)) ($x23 i 8))
-              (while (< i hlen) (store i8 mblk i (load i8 hp i)) ($x23 i 1)))
-            (let ((j i64 0) (dst ptr (ptr+ mblk hlen))) (while (<= (+ j 8) mlen) (store i64 dst j (load i64 mp j)) ($x23 j 8))
-              (while (< j mlen) (store i8 dst j (load i8 mp j)) ($x23 j 1)))
-            ($x4 mblk tot_tail 128) (store i64 mblk 56 tot_bits_be)
-            ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ (ptr->i64 scratch) 32) 1)
-              (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ (ptr->i64 scratch) 32) 1)))
-          ($x9 (fill 0 hpos 0 mpos 0)
-            (set! wipe_n 160)
-            (if (>= hlen 64)
-              ($x9 (nb (shr hlen 6))
-                ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ hdr_obj 16) nb)
-                  (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ hdr_obj 16) nb))
-                (set! hpos (shl nb 6))))
-            (let ((hrem i64 (- hlen hpos)) (hsrc ptr (ptr+ hp hpos)) (hi i64 0))
-              (while (< hi hrem) (store i8 mblk hi (load i8 hsrc hi)) ($x23 hi 1)) (set! fill hrem))
-            (if (> fill 0)
-              ($x9 (need (- 64 fill))
-                (if (>= mlen need)
-                  (let ((k i64 0) (dst ptr (ptr+ mblk fill))) (while (< k need) (store i8 dst k (load i8 mp k)) ($x23 k 1))
-                    ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ (ptr->i64 scratch) 32) 1)
-                      (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ (ptr->i64 scratch) 32) 1))
-                    ($x10 fill 0 mpos need))
-                  (let ((k i64 0) (dst ptr (ptr+ mblk fill))) (while (< k mlen) (store i8 dst k (load i8 mp k)) ($x23 k 1)) ($x23 fill mlen)
-                    (set! mpos mlen)))))
-            (if (>= (- mlen mpos) 64)
-              ($x9 (nb (shr (- mlen mpos) 6))
-                ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ mp_i64 mpos) nb)
-                  (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ mp_i64 mpos) nb))
-                ($x23 mpos (shl nb 6))))
-            (let ((mrem i64 (- mlen mpos)) (msrc ptr (ptr+ mp mpos)) (mi i64 0))
-              (while (< mi mrem) (store i8 mblk (+ fill mi) (load i8 msrc mi)) ($x23 mi 1)) ($x23 fill mrem))
-            ($x4 mblk fill 128)
-            ($x9 (zi (+ fill 1))
-              (if (>= fill 56)
-                (progn (while (< zi 120) ($x4 mblk zi 0) ($x23 zi 1)) (store i64 mblk 120 tot_bits_be)
-                  ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ (ptr->i64 scratch) 32) 2)
-                    (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ (ptr->i64 scratch) 32) 2)))
-                (progn (while (< zi 56) ($x4 mblk zi 0) ($x23 zi 1)) (store i64 mblk 56 tot_bits_be)
-                  ($x12 shani (call-void "rt_sha256_blocks_shani" scratch (+ (ptr->i64 scratch) 32) 1)
-                    (call-void "rt_w1d_sha256_blocks_scalar" scratch (+ (ptr->i64 scratch) 32) 1)))))))
-        (let ((op ptr (i64->ptr (+ out_obj 16))) (wi i64 0))
-          (while (<= (+ wi 4) olen) (store i32 op wi (bswap32 (load i32 scratch wi))) ($x23 wi 4))
-          ($x11 (< wi olen)
-            (store i32 mblk 0 (bswap32 (load i32 scratch wi)))
-            ($x9 (bi 0 rem (- olen wi)) (while (< bi rem) (store i8 op (+ wi bi) (load i8 mblk bi)) ($x23 bi 1)))))
-        ($x9 (base (ptr->i64 scratch) zi 0) (while (< zi wipe_n) (store-rel i64 (i64->ptr (+ base zi)) 0 0) ($x23 zi 8))) (fence)
-        (ret (i64->val (or out_obj 2)))))))
+    (parse-s "rt_w1d_sha256_from_mid_raw" (($x7 st_p hdr_obj mp_i64 mlen pfx out_obj)) (val) (attrs noguard)
+      "(routine \"rt_w1d_sha256_from_mid_raw\" (($x7 st_p hdr_obj mp_i64 mlen pfx out_obj)) -> (val) (attrs noguard)
+      (let* ((scratch ptr (alloca 160)) (mblk ptr (ptr+ scratch 32)) (sptr ptr (i64->ptr st_p))
+      (hp ptr (i64->ptr (+ hdr_obj 16))) (hlen i64 ($x6 hdr_obj 8)) (mp ptr (i64->ptr mp_i64)) ($x2 olen ($x6 out_obj 8)
+      tot_tail (+ hlen mlen) tot_bits_be (bswap64 (shl (+ pfx tot_tail) 3)) shani (call \"rt_w1d_sha256_hw_flag\")
+      wipe_n 96)) ($x3 scratch 0 (load i64 sptr 0) 8 (load i64 sptr 8) 16 (load i64 sptr 16) 24 (load i64 sptr 24))
+      (if (< tot_tail 56) (progn ($x3 mblk 0 0 8 0 16 0 24 0 32 0 40 0 48 0) ($x9 (i 0)
+      (while (<= (+ i 8) hlen) (store i64 mblk i (load i64 hp i)) ($x23 i 8))
+      (while (< i hlen) (store i8 mblk i (load i8 hp i)) ($x23 i 1))) (let ((j i64 0) (dst ptr (ptr+ mblk hlen)))
+      (while (<= (+ j 8) mlen) (store i64 dst j (load i64 mp j)) ($x23 j 8))
+      (while (< j mlen) (store i8 dst j (load i8 mp j)) ($x23 j 1))) ($x4 mblk tot_tail 128)
+      (store i64 mblk 56 tot_bits_be) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ (ptr->i64 scratch) 32) 1)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ (ptr->i64 scratch) 32) 1))) ($x9 (fill 0 hpos 0 mpos 0)
+      (set! wipe_n 160) (if (>= hlen 64) ($x9 (nb (shr hlen 6)) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ hdr_obj 16) nb)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ hdr_obj 16) nb)) (set! hpos (shl nb 6)))) (let
+      ((hrem i64 (- hlen hpos)) (hsrc ptr (ptr+ hp hpos)) (hi i64 0))
+      (while (< hi hrem) (store i8 mblk hi (load i8 hsrc hi)) ($x23 hi 1)) (set! fill hrem)) (if (> fill 0)
+      ($x9 (need (- 64 fill)) (if (>= mlen need) (let ((k i64 0) (dst ptr (ptr+ mblk fill)))
+      (while (< k need) (store i8 dst k (load i8 mp k)) ($x23 k 1)) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ (ptr->i64 scratch) 32) 1)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ (ptr->i64 scratch) 32) 1)) ($x10 fill 0 mpos need))
+      (let ((k i64 0) (dst ptr (ptr+ mblk fill))) (while (< k mlen) (store i8 dst k (load i8 mp k)) ($x23 k 1))
+      ($x23 fill mlen) (set! mpos mlen))))) (if (>= (- mlen mpos) 64) ($x9 (nb (shr (- mlen mpos) 6)) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ mp_i64 mpos) nb)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ mp_i64 mpos) nb)) ($x23 mpos (shl nb 6)))) (let
+      ((mrem i64 (- mlen mpos)) (msrc ptr (ptr+ mp mpos)) (mi i64 0))
+      (while (< mi mrem) (store i8 mblk (+ fill mi) (load i8 msrc mi)) ($x23 mi 1)) ($x23 fill mrem))
+      ($x4 mblk fill 128) ($x9 (zi (+ fill 1)) (if (>= fill 56) (progn (while (< zi 120) ($x4 mblk zi 0) ($x23 zi 1))
+      (store i64 mblk 120 tot_bits_be) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ (ptr->i64 scratch) 32) 2)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ (ptr->i64 scratch) 32) 2))) (progn
+      (while (< zi 56) ($x4 mblk zi 0) ($x23 zi 1)) (store i64 mblk 56 tot_bits_be) ($x12 shani
+      (call-void \"rt_sha256_blocks_shani\" scratch (+ (ptr->i64 scratch) 32) 1)
+      (call-void \"rt_w1d_sha256_blocks_scalar\" scratch (+ (ptr->i64 scratch) 32) 1))))))) (let
+      ((op ptr (i64->ptr (+ out_obj 16))) (wi i64 0))
+      (while (<= (+ wi 4) olen) (store i32 op wi (bswap32 (load i32 scratch wi))) ($x23 wi 4)) ($x11 (< wi olen)
+      (store i32 mblk 0 (bswap32 (load i32 scratch wi)))
+      ($x9 (bi 0 rem (- olen wi)) (while (< bi rem) (store i8 op (+ wi bi) (load i8 mblk bi)) ($x23 bi 1)))))
+      ($x9 (base (ptr->i64 scratch) zi 0) (while (< zi wipe_n) (store-rel i64 (i64->ptr (+ base zi)) 0 0) ($x23 zi 8)))
+      (fence) (ret (i64->val (or out_obj 2)))))")))
 
 ;; Frameless tailcall entrypoint `bytes-sha256-from-midstate(st32, hdr, msg, prefix_bytes, out_len)` plus slow/error helpers.
 (def- xa-air-rt-w1d-sha256-from-mid-builtin ()
@@ -339,12 +323,12 @@
 ;; RFC 9001 Section 5 header protection (AES-128/256-ECB & ChaCha20), AEAD slow dispatch, and RFC 9000 App A.3 PN.
 (def- xa-air-rt-w1d-sslot-quic-ops ()
   '(
-    (routine "rt_w1d_sslot_quic_decode_pn" (($x7 largest trunc_pn pn_len)) i64
-      ($x8 (exp_pn (+ largest 1) pn_win (shl 1 (shl pn_len 3)) pn_hwin (shr pn_win 1) pn_mask (- pn_win 1) lim (shl 1 62) cand
-          (or (and exp_pn (xor pn_mask -1)) (and trunc_pn pn_mask)))
-        ($x14 (and (<= cand (- exp_pn pn_hwin)) (< cand (- lim pn_win))) (+ cand pn_win))
-        ($x14 (and (> cand (+ exp_pn pn_hwin)) (>= cand pn_win)) (- cand pn_win))
-        (ret cand)))
+    (parse-s "rt_w1d_sslot_quic_decode_pn" (($x7 largest trunc_pn pn_len)) (i64) (attrs noguard)
+      "(routine \"rt_w1d_sslot_quic_decode_pn\" (($x7 largest trunc_pn pn_len)) -> (i64) (attrs noguard) ($x8 (
+      exp_pn (+ largest 1) pn_win (shl 1 (shl pn_len 3)) pn_hwin (shr pn_win 1) pn_mask (- pn_win 1) lim (shl 1 62)
+      cand (or (and exp_pn (xor pn_mask -1)) (and trunc_pn pn_mask)))
+      ($x14 (and (<= cand (- exp_pn pn_hwin)) (< cand (- lim pn_win))) (+ cand pn_win))
+      ($x14 (and (> cand (+ exp_pn pn_hwin)) (>= cand pn_win)) (- cand pn_win)) (ret cand)))")
     (routine "rt_w1d_sslot_quic_hp" (($x7 suite fl hpp cep cmode samplep maskp)) -> ()
       (attrs noguard)
       (if (or (== suite 1) (== suite 2))
@@ -386,80 +370,41 @@
 ;; Raw-pointer QUIC v1 packet seal executor (`rt_w1d_sslot_quic_seal_exec`).
 (def- xa-air-rt-w1d-sslot-quic-seal-exec ()
   '(
-    (routine "rt_w1d_sslot_quic_seal_exec" (($x7 suite h pn pn_off pn_len ip pt_len op)) -> (i64)
-      (attrs noguard noinline)
+    (parse-s "rt_w1d_sslot_quic_seal_exec" (($x7 suite h pn pn_off pn_len ip pt_len op)) (i64) (attrs noguard noinline)
+      "(routine \"rt_w1d_sslot_quic_seal_exec\" (($x7 suite h pn pn_off pn_len ip pt_len op)) -> (i64)
+      (attrs noguard noinline) (let* ((fl i64 (call \"rt_w1d_aead_hw_flags\")) (rawbuf ptr (alloca 96))
+      (info ptr (alloca 24)) (acq i64 (call \"rt_w1d_sslot_quic_acquire\" h suite fl rawbuf info))) ($x14 (< acq 0) -1)
       (let*
-        ((fl i64 (call "rt_w1d_aead_hw_flags")) (rawbuf ptr (alloca 96)) (info ptr (alloca 24))
-          (acq i64 (call "rt_w1d_sslot_quic_acquire" h suite fl rawbuf info)))
-        ($x14 (< acq 0) -1)
-        (let*
-          (($x2 cep (load i64 info 0) cmode (load i64 info 8) basep (load i64 info 16) kl (if (== suite 1) 16 32) kp (if (== cmode 2) 0 basep)
-              ivp (if (== cmode 2) (+ cep 40) (+ basep kl)) hpp (if (== cmode 2) (+ cep 1600) (+ basep (+ kl 12))) hdr_len
-              (+ pn_off pn_len))
-            (optr ptr (i64->ptr op)) (iv ptr (i64->ptr ivp)) (b0 i64 (or (and ($x5 optr 0) 252) (- pn_len 1)))
-            (nonce ptr (alloca 16)) (mask ptr (alloca 16)) ($x2 ok 0 mc 0))
-          ($x4 optr 0 b0)
-          (if (== pn_len 4) (store i32 (i64->ptr (+ op pn_off)) 0 (bswap32 (trunc i32 pn)))
-            ($x9 (j 0)
-              (while (< j pn_len) ($x4 (i64->ptr (+ op (+ pn_off j))) 0 (and (shr pn (shl (- (- pn_len 1) j) 3)) 255)) ($x23 j 1))))
-          (store i32 nonce 0 (load i32 iv 0))
-          (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 iv 4)) (zext i64 (bswap32 (trunc i32 (shr pn 32)))))))
-          (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 iv 8)) (zext i64 (bswap32 (trunc i32 pn))))))
-          (if (and (or (== suite 1) (== suite 2)) (!= (and fl 2) 0))
-            (let ((ctx ptr (alloca 112)))
-              ($x3 ctx
-                0
-                kp
-                8
-                (ptr->i64 nonce)
-                16
-                op
-                24
-                hdr_len
-                32
-                ip
-                40
-                pt_len
-                48
-                (+ op hdr_len)
-                56
-                (+ op (+ hdr_len pt_len))
-                64
-                0
-                72
-                fl
-                80
-                12
-                88
-                cep
-                96
-                cmode
-                104
-                0)
-              (set! ok (call "rt_w1d_aes_gcm_hw_cached" ctx suite cmode pt_len)))
-            (set! ok
-              (call "rt_w1d_sslot_quic_aead" suite fl kp cep cmode (ptr->i64 nonce) op hdr_len ip pt_len (+ op hdr_len) (+ op (+ hdr_len pt_len))
-                0)))
-          (if (== ok 1)
-            ($x9 (b0_mask (- 31 (and (shr b0 3) 16)) c5 0)
-              (impl (x86-64 (set! c5 1)) (aarch64 (set! c5 1)) (portable (set! c5 0)))
-              (if (and (or (== suite 1) (== suite 2)) (and (!= (and fl 2) 0) (and (!= c5 0) (!= cep 0))))
-                (let ((ectx ptr (alloca 40))) ($x3 ectx 0 hpp 8 (+ op (+ pn_off 4)) 16 (ptr->i64 mask) 24 (+ cep 1536) 32 cmode)
-                  (if (== suite 1) (call "rt_aead_aes128_ecb_hw" (ptr->i64 ectx)) (call "rt_aead_aes256_ecb_hw" (ptr->i64 ectx))))
-                (call-void "rt_w1d_sslot_quic_hp" suite fl hpp cep cmode (+ op (+ pn_off 4)) (ptr->i64 mask)))
-              ($x4 optr 0 (xor b0 (and ($x5 mask 0) b0_mask)))
-              (if (== pn_len 4)
-                (let ((pptr ptr (i64->ptr (+ op pn_off))))
-                  (store i32 pptr 0 (trunc i32 (xor (zext i64 (load i32 pptr 0)) (zext i64 (load i32 mask 1))))))
-                ($x9 (j 0)
-                  (while (< j pn_len)
-                    (let* ((pptr ptr (i64->ptr (+ op (+ pn_off j)))) (cur i64 ($x5 pptr 0))) ($x4 pptr 0 (xor cur ($x5 mask (+ 1 j)))))
-                    ($x23 j 1))))))
-          (impl (wasm32 (progn)) (portable (set! mc ($x6 (sym-addr "rt_multicore_active") 0))))
-          (if (and (!= cep 0) (or (!= cmode 2) (!= mc 0)))
-            (if (and (== cmode 1) (!= ok 1)) (call-void "rt_w1d_sslot_gcm_abort" cep) (call-void "rt_w1d_sslot_gcm_release" cep cmode)))
-          (if (== basep (ptr->i64 rawbuf)) (call-void "rt_w1d_aead_zero_buf" rawbuf 96)) (store-rel i64 nonce 0 0)
-          (store-rel i64 nonce 8 0) (store-rel i64 mask 0 0) (store-rel i64 mask 8 0) (ret ok))))))
+      (($x2 cep (load i64 info 0) cmode (load i64 info 8) basep (load i64 info 16) kl (if (== suite 1) 16 32) kp
+      (if (== cmode 2) 0 basep) ivp (if (== cmode 2) (+ cep 40) (+ basep kl)) hpp
+      (if (== cmode 2) (+ cep 1600) (+ basep (+ kl 12))) hdr_len (+ pn_off pn_len)) (optr ptr (i64->ptr op))
+      (iv ptr (i64->ptr ivp)) (b0 i64 (or (and ($x5 optr 0) 252) (- pn_len 1))) (nonce ptr (alloca 16))
+      (mask ptr (alloca 16)) ($x2 ok 0 mc 0)) ($x4 optr 0 b0) (if (== pn_len 4)
+      (store i32 (i64->ptr (+ op pn_off)) 0 (bswap32 (trunc i32 pn))) ($x9 (j 0) (while (< j pn_len)
+      ($x4 (i64->ptr (+ op (+ pn_off j))) 0 (and (shr pn (shl (- (- pn_len 1) j) 3)) 255)) ($x23 j 1))))
+      (store i32 nonce 0 (load i32 iv 0))
+      (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 iv 4)) (zext i64 (bswap32 (trunc i32 (shr pn 32)))))))
+      (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 iv 8)) (zext i64 (bswap32 (trunc i32 pn)))))) (if
+      (and (or (== suite 1) (== suite 2)) (!= (and fl 2) 0)) (let ((ctx ptr (alloca 112))) ($x3 ctx 0 kp 8
+      (ptr->i64 nonce) 16 op 24 hdr_len 32 ip 40 pt_len 48 (+ op hdr_len) 56 (+ op (+ hdr_len pt_len)) 64 0 72 fl 80 12
+      88 cep 96 cmode 104 0) (set! ok (call \"rt_w1d_aes_gcm_hw_cached\" ctx suite cmode pt_len))) (set! ok
+      (call \"rt_w1d_sslot_quic_aead\" suite fl kp cep cmode (ptr->i64 nonce) op hdr_len ip pt_len (+ op hdr_len)
+      (+ op (+ hdr_len pt_len)) 0))) (if (== ok 1) ($x9 (b0_mask (- 31 (and (shr b0 3) 16)) c5 0)
+      (impl (x86-64 (set! c5 1)) (aarch64 (set! c5 1)) (portable (set! c5 0))) (if
+      (and (or (== suite 1) (== suite 2)) (and (!= (and fl 2) 0) (and (!= c5 0) (!= cep 0))))
+      (let ((ectx ptr (alloca 40))) ($x3 ectx 0 hpp 8 (+ op (+ pn_off 4)) 16 (ptr->i64 mask) 24 (+ cep 1536) 32 cmode)
+      (if (== suite 1) (call \"rt_aead_aes128_ecb_hw\" (ptr->i64 ectx))
+      (call \"rt_aead_aes256_ecb_hw\" (ptr->i64 ectx))))
+      (call-void \"rt_w1d_sslot_quic_hp\" suite fl hpp cep cmode (+ op (+ pn_off 4)) (ptr->i64 mask)))
+      ($x4 optr 0 (xor b0 (and ($x5 mask 0) b0_mask))) (if (== pn_len 4) (let ((pptr ptr (i64->ptr (+ op pn_off))))
+      (store i32 pptr 0 (trunc i32 (xor (zext i64 (load i32 pptr 0)) (zext i64 (load i32 mask 1)))))) ($x9 (j 0)
+      (while (< j pn_len) (let* ((pptr ptr (i64->ptr (+ op (+ pn_off j)))) (cur i64 ($x5 pptr 0)))
+      ($x4 pptr 0 (xor cur ($x5 mask (+ 1 j))))) ($x23 j 1))))))
+      (impl (wasm32 (progn)) (portable (set! mc ($x6 (sym-addr \"rt_multicore_active\") 0)))) (if
+      (and (!= cep 0) (or (!= cmode 2) (!= mc 0))) (if (and (== cmode 1) (!= ok 1))
+      (call-void \"rt_w1d_sslot_gcm_abort\" cep) (call-void \"rt_w1d_sslot_gcm_release\" cep cmode)))
+      (if (== basep (ptr->i64 rawbuf)) (call-void \"rt_w1d_aead_zero_buf\" rawbuf 96)) (store-rel i64 nonce 0 0)
+      (store-rel i64 nonce 8 0) (store-rel i64 mask 0 0) (store-rel i64 mask 8 0) (ret ok))))")))
 
 ;; Zero-allocation QUIC v1 packet seal builtin entrypoints (`secret-slot-quic-1rtt-seal-into`).
 (def- xa-air-rt-w1d-sslot-quic-seal-into ()
@@ -514,91 +459,47 @@
 ;; Raw-pointer QUIC v1 packet open executor (`rt_w1d_sslot_quic_open_exec`).
 (def- xa-air-rt-w1d-sslot-quic-open-exec ()
   '(
-    (routine "rt_w1d_sslot_quic_open_exec" (($x7 suite h largest pn_off sp op pkt_len)) -> (i64)
-      (attrs noguard noinline)
+    (parse-s "rt_w1d_sslot_quic_open_exec" (($x7 suite h largest pn_off sp op pkt_len)) (i64) (attrs noguard noinline)
+      "(routine \"rt_w1d_sslot_quic_open_exec\" (($x7 suite h largest pn_off sp op pkt_len)) -> (i64)
+      (attrs noguard noinline) (let* ((fl i64 (call \"rt_w1d_aead_hw_flags\")) (rawbuf ptr (alloca 96))
+      (info ptr (alloca 24)) (acq i64 (call \"rt_w1d_sslot_quic_acquire\" h suite fl rawbuf info))) ($x14 (< acq 0) -1)
       (let*
-        ((fl i64 (call "rt_w1d_aead_hw_flags")) (rawbuf ptr (alloca 96)) (info ptr (alloca 24))
-          (acq i64 (call "rt_w1d_sslot_quic_acquire" h suite fl rawbuf info)))
-        ($x14 (< acq 0) -1)
-        (let*
-          (($x2 cep (load i64 info 0) cmode (load i64 info 8) basep (load i64 info 16) kl (if (== suite 1) 16 32) kp (if (== cmode 2) 0 basep)
-              ivp (if (== cmode 2) (+ cep 40) (+ basep kl)) hpp (if (== cmode 2) (+ cep 1600) (+ basep (+ kl 12))))
-            (nonce ptr (alloca 16)) (mask ptr (alloca 16)) (sptr ptr (i64->ptr sp)) (optr ptr (i64->ptr op)) (iv ptr (i64->ptr ivp))
-            (c5 i64 0))
-          (impl (x86-64 (set! c5 1)) (aarch64 (set! c5 1)) (portable (set! c5 0)))
-          (if (and (or (== suite 1) (== suite 2)) (and (!= (and fl 2) 0) (and (!= c5 0) (!= cep 0))))
-            (let ((ectx ptr (alloca 40))) ($x3 ectx 0 hpp 8 (+ sp (+ pn_off 4)) 16 (ptr->i64 mask) 24 (+ cep 1536) 32 cmode)
-              (if (== suite 1) (call "rt_aead_aes128_ecb_hw" (ptr->i64 ectx)) (call "rt_aead_aes256_ecb_hw" (ptr->i64 ectx))))
-            (call-void "rt_w1d_sslot_quic_hp" suite fl hpp cep cmode (+ sp (+ pn_off 4)) (ptr->i64 mask)))
-          ($x8 (prot_b0 ($x5 sptr 0) b0_mask (- 31 (and (shr prot_b0 3) 16)) b0 (xor prot_b0 (and ($x5 mask 0) b0_mask)) pn_len (+ (and b0 3) 1)
-              hdr_len (+ pn_off pn_len) pt_len (- (- pkt_len hdr_len) 16) trunc_pn 0)
-            (if (and (!= op sp) (> pn_off 1)) (memcpy (i64->ptr (+ op 1)) (i64->ptr (+ sp 1)) (- pn_off 1)))
-            ($x4 optr 0 b0)
-            (if (== pn_len 4)
-              (let ((pnb32 i32 (trunc i32 (xor (zext i64 (load i32 (i64->ptr (+ sp pn_off)) 0)) (zext i64 (load i32 mask 1))))))
-                (store i32 (i64->ptr (+ op pn_off)) 0 pnb32) (set! trunc_pn (zext i64 (bswap32 pnb32))))
-              ($x9 (j 0)
-                (while (< j pn_len)
-                  ($x9 (pnb (xor ($x5 (i64->ptr (+ sp (+ pn_off j))) 0) ($x5 mask (+ 1 j))))
-                    (set! trunc_pn (or (shl trunc_pn 8) pnb))
-                    ($x4 (i64->ptr (+ op (+ pn_off j))) 0 pnb))
-                  ($x23 j 1))))
-            ($x8 (full_pn (call "rt_w1d_sslot_quic_decode_pn" largest trunc_pn pn_len) ok 0 aead_ran 0 mc 0)
-              ($x11 (and (>= full_pn 0) (< full_pn (shl 1 62)))
-                (store i32 nonce 0 (load i32 iv 0))
-                (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 iv 4)) (zext i64 (bswap32 (trunc i32 (shr full_pn 32)))))))
-                (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 iv 8)) (zext i64 (bswap32 (trunc i32 full_pn))))))
-                (if (and (or (== suite 1) (== suite 2)) (!= (and fl 2) 0))
-                  (let ((ctx ptr (alloca 112)))
-                    ($x3 ctx
-                      0
-                      kp
-                      8
-                      (ptr->i64 nonce)
-                      16
-                      op
-                      24
-                      hdr_len
-                      32
-                      (+ sp hdr_len)
-                      40
-                      pt_len
-                      48
-                      (+ op hdr_len)
-                      56
-                      (+ sp (+ hdr_len pt_len))
-                      64
-                      1
-                      72
-                      fl
-                      80
-                      12
-                      88
-                      cep
-                      96
-                      cmode
-                      104
-                      0)
-                    (set! ok (call "rt_w1d_aes_gcm_hw_cached" ctx suite cmode pt_len)))
-                  (set! ok
-                    (call "rt_w1d_sslot_quic_aead" suite fl kp cep cmode (ptr->i64 nonce) op hdr_len (+ sp hdr_len) pt_len (+ op hdr_len)
-                      (+ sp (+ hdr_len pt_len)) 1)))
-                (set! aead_ran 1))
-              (impl (wasm32 (progn)) (portable (set! mc ($x6 (sym-addr "rt_multicore_active") 0))))
-              (if (and (!= cep 0) (or (!= cmode 2) (!= mc 0)))
-                (if (and (== cmode 1) (== aead_ran 0)) (call-void "rt_w1d_sslot_gcm_abort" cep) (call-void "rt_w1d_sslot_gcm_release" cep cmode)))
-              (if (== basep (ptr->i64 rawbuf)) (call-void "rt_w1d_aead_zero_buf" rawbuf 96))
-              (store-rel i64 nonce 0 0)
-              (store-rel i64 nonce 8 0)
-              (store-rel i64 mask 0 0)
-              (store-rel i64 mask 8 0)
-              ($x11 (== ok 1)
-                (store i64 (i64->ptr (+ op (- pkt_len 16))) 0 full_pn)
-                (store i32 (i64->ptr (+ op (- pkt_len 8))) 0 (trunc i32 hdr_len))
-                (store i32 (i64->ptr (+ op (- pkt_len 4))) 0 (trunc i32 pt_len))
-                (ret 1))
-              (call-void "rt_w1d_sslot_zero_bytes" optr pkt_len)
-              (ret 0))))))))
+      (($x2 cep (load i64 info 0) cmode (load i64 info 8) basep (load i64 info 16) kl (if (== suite 1) 16 32) kp
+      (if (== cmode 2) 0 basep) ivp (if (== cmode 2) (+ cep 40) (+ basep kl)) hpp
+      (if (== cmode 2) (+ cep 1600) (+ basep (+ kl 12)))) (nonce ptr (alloca 16)) (mask ptr (alloca 16))
+      (sptr ptr (i64->ptr sp)) (optr ptr (i64->ptr op)) (iv ptr (i64->ptr ivp)) (c5 i64 0))
+      (impl (x86-64 (set! c5 1)) (aarch64 (set! c5 1)) (portable (set! c5 0))) (if
+      (and (or (== suite 1) (== suite 2)) (and (!= (and fl 2) 0) (and (!= c5 0) (!= cep 0))))
+      (let ((ectx ptr (alloca 40))) ($x3 ectx 0 hpp 8 (+ sp (+ pn_off 4)) 16 (ptr->i64 mask) 24 (+ cep 1536) 32 cmode)
+      (if (== suite 1) (call \"rt_aead_aes128_ecb_hw\" (ptr->i64 ectx))
+      (call \"rt_aead_aes256_ecb_hw\" (ptr->i64 ectx))))
+      (call-void \"rt_w1d_sslot_quic_hp\" suite fl hpp cep cmode (+ sp (+ pn_off 4)) (ptr->i64 mask))) ($x8 (
+      prot_b0 ($x5 sptr 0) b0_mask (- 31 (and (shr prot_b0 3) 16)) b0 (xor prot_b0 (and ($x5 mask 0) b0_mask))
+      pn_len (+ (and b0 3) 1) hdr_len (+ pn_off pn_len) pt_len (- (- pkt_len hdr_len) 16) trunc_pn 0)
+      (if (and (!= op sp) (> pn_off 1)) (memcpy (i64->ptr (+ op 1)) (i64->ptr (+ sp 1)) (- pn_off 1))) ($x4 optr 0 b0)
+      (if (== pn_len 4) (let
+      ((pnb32 i32 (trunc i32 (xor (zext i64 (load i32 (i64->ptr (+ sp pn_off)) 0)) (zext i64 (load i32 mask 1))))))
+      (store i32 (i64->ptr (+ op pn_off)) 0 pnb32) (set! trunc_pn (zext i64 (bswap32 pnb32)))) ($x9 (j 0)
+      (while (< j pn_len) ($x9 (pnb (xor ($x5 (i64->ptr (+ sp (+ pn_off j))) 0) ($x5 mask (+ 1 j))))
+      (set! trunc_pn (or (shl trunc_pn 8) pnb)) ($x4 (i64->ptr (+ op (+ pn_off j))) 0 pnb)) ($x23 j 1)))) ($x8
+      (full_pn (call \"rt_w1d_sslot_quic_decode_pn\" largest trunc_pn pn_len) ok 0 aead_ran 0 mc 0) ($x11
+      (and (>= full_pn 0) (< full_pn (shl 1 62))) (store i32 nonce 0 (load i32 iv 0))
+      (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 iv 4)) (zext i64 (bswap32 (trunc i32 (shr full_pn 32)))))))
+      (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 iv 8)) (zext i64 (bswap32 (trunc i32 full_pn))))))
+      (if (and (or (== suite 1) (== suite 2)) (!= (and fl 2) 0)) (let ((ctx ptr (alloca 112))) ($x3 ctx 0 kp 8
+      (ptr->i64 nonce) 16 op 24 hdr_len 32 (+ sp hdr_len) 40 pt_len 48 (+ op hdr_len) 56 (+ sp (+ hdr_len pt_len)) 64 1
+      72 fl 80 12 88 cep 96 cmode 104 0) (set! ok (call \"rt_w1d_aes_gcm_hw_cached\" ctx suite cmode pt_len))) (set! ok
+      (call \"rt_w1d_sslot_quic_aead\" suite fl kp cep cmode (ptr->i64 nonce) op hdr_len (+ sp hdr_len) pt_len
+      (+ op hdr_len) (+ sp (+ hdr_len pt_len)) 1))) (set! aead_ran 1))
+      (impl (wasm32 (progn)) (portable (set! mc ($x6 (sym-addr \"rt_multicore_active\") 0)))) (if
+      (and (!= cep 0) (or (!= cmode 2) (!= mc 0))) (if (and (== cmode 1) (== aead_ran 0))
+      (call-void \"rt_w1d_sslot_gcm_abort\" cep) (call-void \"rt_w1d_sslot_gcm_release\" cep cmode)))
+      (if (== basep (ptr->i64 rawbuf)) (call-void \"rt_w1d_aead_zero_buf\" rawbuf 96)) (store-rel i64 nonce 0 0)
+      (store-rel i64 nonce 8 0) (store-rel i64 mask 0 0) (store-rel i64 mask 8 0) ($x11 (== ok 1)
+      (store i64 (i64->ptr (+ op (- pkt_len 16))) 0 full_pn)
+      (store i32 (i64->ptr (+ op (- pkt_len 8))) 0 (trunc i32 hdr_len))
+      (store i32 (i64->ptr (+ op (- pkt_len 4))) 0 (trunc i32 pt_len)) (ret 1))
+      (call-void \"rt_w1d_sslot_zero_bytes\" optr pkt_len) (ret 0))))))")))
 
 ;; Zero-allocation QUIC v1 packet open builtin entrypoints (`secret-slot-quic-1rtt-open-into`).
 (def- xa-air-rt-w1d-sslot-quic-open-into ()
@@ -807,35 +708,16 @@
                 (call-void "rt_fatal_str" (data "rt_d_hkdf_bad_arg"))
                 (ret (nil)))
               (ret (i64->val (or hp0 2))))))))
-    (routine "rt_w1d_hkdf_expand_label_slow" ((sec val) (lbl val) (ctx val) (olen i64)) -> (val)
-      (attrs noguard noinline)
-      (if (== (tc-load sandbox) 2)
-        ($x8 (s0 ($x6 (- (val->i64 sec) 2) 8) l0 ($x6 (- (val->i64 lbl) 2) 8) c0 ($x6 (- (val->i64 ctx) 2) 8))
-          (call-void "rt_w1d_sb_charge" (+ 3 (shr (+ (if (> s0 64) s0 0) (* (shr (+ olen 31) 5) (+ (+ l0 c0) 74))) 6)))))
-      (let*
-        ((out val (call "rt_str_alloc" olen)) (args ptr (alloca 64))
-          ($x2 sk (- (val->i64 sec) 2) lk (- (val->i64 lbl) 2) ck (- (val->i64 ctx) 2)))
-        ($x3 args
-          0
-          (+ sk 16)
-          8
-          ($x6 sk 8)
-          16
-          (+ lk 16)
-          24
-          ($x6 lk 8)
-          32
-          (+ ck 16)
-          40
-          ($x6 ck 8)
-          48
-          (+ (- (val->i64 out) 2) 16)
-          56
-          olen)
-        ($x11 (< (call "rt_zc_hkdf_sha256_expand_label_raw" args) 0)
-          (call-void "rt_fatal_str" (data "rt_d_hkdf_bad_arg"))
-          (ret (nil)))
-        (ret out)))
+    (parse-s "rt_w1d_hkdf_expand_label_slow" ((sec val) (lbl val) (ctx val) (olen i64)) (val) (attrs noguard noinline)
+      "(routine \"rt_w1d_hkdf_expand_label_slow\" ((sec val) (lbl val) (ctx val) (olen i64)) -> (val)
+      (attrs noguard noinline) (if (== (tc-load sandbox) 2) ($x8
+      (s0 ($x6 (- (val->i64 sec) 2) 8) l0 ($x6 (- (val->i64 lbl) 2) 8) c0 ($x6 (- (val->i64 ctx) 2) 8))
+      (call-void \"rt_w1d_sb_charge\" (+ 3 (shr (+ (if (> s0 64) s0 0) (* (shr (+ olen 31) 5) (+ (+ l0 c0) 74))) 6)))))
+      (let* ((out val (call \"rt_str_alloc\" olen)) (args ptr (alloca 64))
+      ($x2 sk (- (val->i64 sec) 2) lk (- (val->i64 lbl) 2) ck (- (val->i64 ctx) 2))) ($x3 args 0 (+ sk 16) 8 ($x6 sk 8)
+      16 (+ lk 16) 24 ($x6 lk 8) 32 (+ ck 16) 40 ($x6 ck 8) 48 (+ (- (val->i64 out) 2) 16) 56 olen) ($x11
+      (< (call \"rt_zc_hkdf_sha256_expand_label_raw\" args) 0) (call-void \"rt_fatal_str\" (data \"rt_d_hkdf_bad_arg\"))
+      (ret (nil))) (ret out)))")
     (routine "rt_b_bytes_hkdf_sha256_expand_label" ((sec val) (lbl val) (ctx val) (olenv val)) val
       ($x9 (ws (val->i64 sec) wl (val->i64 lbl) wc (val->i64 ctx) wo (val->i64 olenv))
         ($x16 (or (!= (and ws 7) 2) (or (!= (and wl 7) 2) (!= (and wc 7) 2))) "rt_w1d_err_not_str_val")

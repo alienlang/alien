@@ -2087,55 +2087,73 @@
         (ret)))))
 
 ;; The f64 beam-block routine bundle with caller-supplied beam-run, beam-search, and code-scan groups (eager or lazy).
-(def- xa-air-rt-w1d-beam-with (br-rs bs-rs cs-rs)
-  (xa-air-rt-w1d-concat
-    (list
-      (xa-air-rt-w1d-beam-core)
-      (xa-air-rt-w1d-beam-merge)
-      br-rs
-      (xa-air-rt-w1d-beam-sort)
-      (xa-air-rt-w1d-beam-pub)
-      (xa-air-rt-w1d-beam-step)
-      bs-rs
-      cs-rs)))
+(def- xa-air-rt-w1d-beam-with (br-rs bs-rs cs-rs lazy-p)
+  (let* ((rest0 (xa-air-rt-w1d-concat
+                  (list
+                    (xa-air-rt-w1d-beam-sort)
+                    (xa-air-rt-w1d-beam-pub)
+                    (xa-air-rt-w1d-beam-step))))
+         (rest1 (if lazy-p
+                  (xa-air-rt-w1n-lazy-list rest0 'w2p nil nil)
+                  (xa-air-rt-w1n-expand-list rest0 nil (xa-air-rt-w1n-stmpl) nil))))
+    (xa-air-rt-w1d-concat
+      (list
+        (xa-air-rt-w1d-beam-core)
+        (xa-air-rt-w1d-beam-merge)
+        br-rs
+        rest1
+        bs-rs
+        cs-rs))))
 
 ;; Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
-(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs aead-rs tail-rs)
-  (->> hlp-rs
-    (xa-append-fast map-rs)
-    (xa-append-fast slice-rs)
-    (xa-append-fast vec-rs)
-    (xa-append-fast (xa-air-rt-w1d-strbuf-freeze-routines))
-    (xa-append-fast pvec-rs)
-    (xa-append-fast u8-2d-rs)
-    (xa-append-fast simd-rs)
-    (xa-append-fast bytes-rs)
-    (xa-append-fast (xa-air-rt-w1d-html-scan-routines))
-    (xa-append-fast beam-rs)
-    (xa-append-fast (xa-air-rt-w1d-rng))
-    (xa-append-fast crypto-rs)
-    (xa-append-fast (xa-air-rt-w1d-poly-routines))
-    (xa-append-fast aead-rs)
-    (xa-append-fast (xa-append-fast (xa-air-rt-w1d-blake2b-routines) tail-rs))))
+(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs poly-rs aead-rs tail-rs lazy-p)
+  (let ((sbf (if lazy-p
+               (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-strbuf-freeze-routines) 'w2p nil nil)
+               (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-strbuf-freeze-routines) nil (xa-air-rt-w1n-stmpl) nil)))
+        (html (if lazy-p
+                (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-html-scan-routines) 'w2p nil nil)
+                (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-html-scan-routines) nil (xa-air-rt-w1n-stmpl) nil)))
+        (rng (if lazy-p
+               (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-rng) 'w2p nil nil)
+               (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-rng) nil (xa-air-rt-w1n-stmpl) nil)))
+        (b2b (if lazy-p (xa-air-rt-w1d-blake2b-routines-lazy) (xa-air-rt-w1d-blake2b-routines))))
+    (->> hlp-rs
+      (xa-append-fast map-rs)
+      (xa-append-fast slice-rs)
+      (xa-append-fast vec-rs)
+      (xa-append-fast sbf)
+      (xa-append-fast pvec-rs)
+      (xa-append-fast u8-2d-rs)
+      (xa-append-fast simd-rs)
+      (xa-append-fast bytes-rs)
+      (xa-append-fast html)
+      (xa-append-fast beam-rs)
+      (xa-append-fast rng)
+      (xa-append-fast crypto-rs)
+      (xa-append-fast poly-rs)
+      (xa-append-fast aead-rs)
+      (xa-append-fast (xa-append-fast b2b tail-rs)))))
 
 ;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
   (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-helper-routines) (xa-air-rt-w1d-map-routines) (xa-air-rt-w1d-slice-routines)
     (xa-air-rt-w1d-vec-make-routines) (xa-air-rt-w1d-pvec-routines) (xa-air-rt-w1d-u8-2d-routines) (xa-air-rt-w1d-x64-simd-routines) (xa-air-rt-w1d-bytes-routines)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-beam-run) nil (xa-air-rt-w1n-stmpl) nil)
-      (xa-air-rt-w1d-beam-search-routines) (xa-air-rt-w1d-code-scan-routines))
-    (xa-air-rt-w1d-crypto-routines) (xa-air-rt-w1d-aead-routines)
+      (xa-air-rt-w1d-beam-search-routines) (xa-air-rt-w1d-code-scan-routines) nil)
+    (xa-air-rt-w1d-crypto-routines) (xa-air-rt-w1d-poly-routines) (xa-air-rt-w1d-aead-routines)
     (xa-air-rt-w1d-concat
       (list (xa-air-rt-w1d-hmac-routines) (xa-air-rt-w1d-sha1-routines) (xa-air-rt-w1d-modexp-routines)
-            (xa-air-rt-w1d-siv-routines) (xa-air-rt-w1d-zc-crypto-routines)))))
+            (xa-air-rt-w1d-siv-routines) (xa-air-rt-w1d-zc-crypto-routines)))
+    nil))
 
 ;; Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 (def xa-air-rt-w1d-routines-lazy ()
   (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-helper-routines-lazy) (xa-air-rt-w1d-map-routines-lazy) (xa-air-rt-w1d-slice-routines-lazy)
     (xa-air-rt-w1d-vec-make-routines-lazy) (xa-air-rt-w1d-pvec-routines-lazy) (xa-air-rt-w1d-u8-2d-routines-lazy) (xa-air-rt-w1d-x64-simd-routines-lazy) (xa-air-rt-w1d-bytes-routines-lazy)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-beam-run) 'w2p nil nil)
-      (xa-air-rt-w1d-beam-search-routines-lazy) (xa-air-rt-w1d-code-scan-routines-lazy))
-    (xa-air-rt-w1d-crypto-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)
+      (xa-air-rt-w1d-beam-search-routines-lazy) (xa-air-rt-w1d-code-scan-routines-lazy) t)
+    (xa-air-rt-w1d-crypto-routines-lazy) (xa-air-rt-w1d-poly-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)
     (xa-air-rt-w1d-concat
-      (list (xa-air-rt-w1d-hmac-routines-lazy) (xa-air-rt-w1d-sha1-routines-lazy) (xa-air-rt-w1d-modexp-routines)
-            (xa-air-rt-w1d-siv-routines-lazy) (xa-air-rt-w1d-zc-crypto-routines-lazy)))))
+      (list (xa-air-rt-w1d-hmac-routines-lazy) (xa-air-rt-w1d-sha1-routines-lazy) (xa-air-rt-w1d-modexp-routines-lazy)
+            (xa-air-rt-w1d-siv-routines-lazy) (xa-air-rt-w1d-zc-crypto-routines-lazy)))
+    t))
