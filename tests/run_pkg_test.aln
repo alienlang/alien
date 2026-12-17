@@ -590,6 +590,34 @@
     (list 'o2 'o2gc)
     (list 'o1 'o2 'o1gc 'o2gc)))
 
+;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
+(def run-wasm32-compact-marker (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
+  (if (pkg-fast-p)
+    tally
+    (let ((node (sh/sys-which "node")))
+      (if (null node)
+        (progn
+          (print (cat "[SKIP] " name " wasm32 compact/no-tail-call -O2: node not found"))
+          tally)
+        (let* ((wout (sh/path-join tmp-dir (cat name "_cmp_w2.wasm")))
+               (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+                        "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                        "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                        ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                        "const lp=e.alien_last_error?e.alien_last_error():0;"
+                        "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                        "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                        "process.exitCode=rc;})"
+                        ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
+               (t1 (run-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call -O2")
+                     (append (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
+                             (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout)))
+                     nil nil tally)))
+          (if (sh/file-p wout)
+            (run-marker-check repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
+              (list node "-e" js wout) nil marker t1)
+            t1))))))
+
 ;; Section pkg: json/path/jsonl and sse/jsonrpc (and the round-16 JSON writer regressions) in every
 ;; mode, Lean 4 extraction of path, and the escape-heavy JSON codec and sse heap bounds (each tests/json_mem_test.aln and tests/sse_mem_test.aln
 ;; case in its own process, PEAK_LIVE <= 96 MiB).
@@ -600,6 +628,12 @@
     (run-modes repo-dir alien "sse_regress --caps none" "tests/sse_regress_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "jsonrpc_regress --caps try" "tests/jsonrpc_regress_test.aln" (list "--caps" "try") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "json_r16 --caps io,try" "tests/json_r16_test.aln" (list "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "sjson_acr_proto_regress --caps io,try --strict-types"
+      "tests/sjson_acr_proto_regress_test.aln" (list "--caps" "io,try" "--strict-types")
+      "sjson_acr_proto_regress_test: PASS (25 checks)" (all-modes))
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "sjson_acr_proto_regress"
+      "tests/sjson_acr_proto_regress_test.aln" (list "--caps" "io,try" "--strict-types")
+      "sjson_acr_proto_regress_test: PASS (25 checks)")
     (run-line-check repo-dir "jsonrpc_regress encoder errors (--caps try)" (list alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/jsonrpc_regress_test.aln" "--run" "main-try") nil "ALL_TRY_TESTS_PASSED")
     (run-marker-check repo-dir
       "path Lean 4 extraction (--lean)"
