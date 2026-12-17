@@ -8,6 +8,7 @@
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
+  (import perf_guard.verdict :as pgv)
 
   ;; ===========================================================================
   ;; Formatting and unit helpers
@@ -140,7 +141,8 @@
   (def count-verdict ((rows (list any)) (v str) (acc i64)) -> i64
     (if (null rows) acc (count-verdict (cdr rows) v (if (equal (at (car rows) 5) v) (fx+ acc 1) acc))))
 
-  ;; Counts IMPROVED rows that --ratchet will lock in (wall/rss/cycles/branch_misses rows need >= 3 samples).
+  ;; Counts IMPROVED rows that --ratchet will lock in (wall/rss/cycles/branch_misses rows need >= 3 samples;
+  ;; multi-threaded parallel-compile RSS is advisory WARN-only and never auto-tightens).
   (def count-ratchetable ((rows (list any)) (acc i64)) -> i64
     (if (null rows)
       acc
@@ -148,7 +150,9 @@
              (c (at r 1))
              (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses") (equal c "rss"))))
         (count-ratchetable (cdr rows)
-                           (if (and (equal (at r 5) "IMPROVED") (or (not noisy) (fx>= (at r 7) 3)))
+                           (if (and (equal (at r 5) "IMPROVED")
+                                    (not (pgv/mt-par-rss-p (at r 0)))
+                                    (or (not noisy) (fx>= (at r 7) 3)))
                              (fx+ acc 1)
                              acc)))))
 
@@ -394,6 +398,7 @@
 
   ;; Partitions metric ids into #(regressions warnings improvements new-ids missing-ids).
   ;; Compiler .max_rss_kb requires n >= 3 on both sides to classify as regression/improvement;
+  ;; multi-threaded parallel-compile RSS (pgv/mt-par-rss-p) is advisory WARN-only and never reports IMPROVED;
   ;; when both reports have perf instruction counts (both-perf), noisy cycles/branch_misses/wall rows
   ;; route regressions to warnings (matching the guard's WARN-only contract).
   (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool) (s2-rat-ok bool)
@@ -425,12 +430,15 @@
                                " (" (fmt-bp bp) ")"))
                     (is-reg (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
                     (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow))))
+                    (mt-par-rss (pgv/mt-par-rss-p k))
                     (rss-short (and (s/ends-with k ".max_rss_kb") (or (fx< bn 3) (fx< hn 3))))
-                    (imp-blocked (or rss-short (and (not s2-rat-ok) (equal k "mem.stage2_self.max_rss_kb"))))
+                    (imp-blocked (or rss-short mt-par-rss (and (not s2-rat-ok) (equal k "mem.stage2_self.max_rss_kb"))))
                     (noisy-warn (and both-perf (noisy-perf-id-p k))))
                (classify-diff (cdr ks) bm hm both-perf s2-rat-ok
-                              (if (and is-reg (not rss-short) (not noisy-warn)) (cons line regs) regs)
+                              (if (and is-reg (not rss-short) (not mt-par-rss) (not noisy-warn)) (cons line regs) regs)
                               (cond
+                                ((and is-reg mt-par-rss)
+                                 (cons (cat line " [mt-par advisory]") warns))
                                 ((and is-reg rss-short)
                                  (cons (cat line " [n=" (str bn) "->" (str hn) " < 3]") warns))
                                 ((and is-reg noisy-warn)
