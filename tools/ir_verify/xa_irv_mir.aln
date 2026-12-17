@@ -944,12 +944,14 @@
 ;;                     bytes, xav-fpm-us; never holds ubnds or slot-13 `cd`/R2-03 fields)
 ;;  11: ubnds         (HAMT map of GPR 0..15 -> exclusive unsigned upper bound u > 0)
 ;;  12: um            (16-bit bitmask of GPRs present in ubnds)
-;;  13: cd            (57-bit packed call-clobber & R2-03 word, kept out of fp-map so P3's empty-fpm fast paths survive:
-;;                     bits 0..15 call-clobbered dead GPR mask, 16..19 multi-value publication word `count | 8*bad`,
-;;                     bit 20 sticky 'clob-spill marker, bits 21..36 R2-03 extra address-provenance GPR mask (`adr`),
-;;                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
-;;                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
-;;                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
+;;  13: cd            (60-bit packed call-clobber, R2-03 & partial-RFLAGS word, kept out of fp-map so P3's empty-fpm
+;;                     fast paths survive: bits 0..15 call-clobbered dead GPR mask, 16..19 multi-value publication word
+;;                     `count | 8*bad`, bit 20 sticky 'clob-spill marker, bits 21..36 R2-03 extra address-provenance
+;;                     GPR mask (`adr`), bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM
+;;                     taint (`k57`), bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word
+;;                     taint (`k59`), bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil`
+;;                     refinement, bit 57 `bt-rr` CF-only taint, bit 58 `mul`/`imul` CF+OF-only taint, bit 59
+;;                     undefined-OF taint after multi-bit immediate shifts or `bsf`/`bsr`)
 ;;  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
 ;;                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
 ;;                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
@@ -963,12 +965,14 @@
 ;; Multi-value publication word `count | 8*bad` (bits 16..19) of a packed state slot-13 word.
 (defmacro xav-cd-mv (cd) `(fxand (fxshr ,cd 16) 15))
 
-;; Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03 bits 21..56, and bt-rr CF-only bit 57.
+;; Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03
+;; bits 21..56, and partial-RFLAGS bits 57..59 (`bt-rr` CF-only, `mul`/`imul` CF+OF-only, and undefined-OF).
 (def xav-cd-pack ((dead i64) (mv i64) (hi i64)) -> i64
-  (fxor dead (fxor (fxshl mv 16) (fxand hi 288230376150663168))))
+  (fxor dead (fxor (fxshl mv 16) (fxand hi 1152921504605798400))))
 
-;; Join two slot-13 words at a CFG merge: dead masks, spill bit, and R2-03 `adr`/`ptr60`/taint bits unite, while
-;; multi-value publication words keep the larger proven count (more registers checked at `ret`) and either bad flag.
+;; Join two slot-13 words at a CFG merge: dead masks, spill bit, R2-03 `adr`/`ptr60`/taint bits, and partial-RFLAGS
+;; bits 57..59 unite, while multi-value publication words keep the larger proven count (more registers checked at `ret`)
+;; and either bad flag.
 (def xav-cd-join ((a i64) (b i64)) -> i64
   (if (fx= a b)
     a
