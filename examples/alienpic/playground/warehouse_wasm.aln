@@ -523,7 +523,9 @@
   (match (whg/guard-aql-sexp qsx)
     ((res/Err msg) (err-json msg))
     ((res/Ok _)
-      (match (aql/dw-aql-bind-sexp tables qsx)
+      (match (if render-only
+               (aql/dw-aql-bind-sexp-keep-schema tables qsx)
+               (aql/dw-aql-bind-sexp tables qsx))
         ((res/Err e) (err-json (dws/dw-err-msg e)))
         ((res/Ok bound)
           (let ((plan (aql/dwaqlbound-plan bound))
