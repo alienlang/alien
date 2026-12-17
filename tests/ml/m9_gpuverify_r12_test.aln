@@ -905,6 +905,13 @@
                        "races with a pending cp-async")
     (emit-both "w4_alias_chain_ok" k-chain-ok)))
 
+;; Build a depth-k alternating (and b0 (if acc b0 (not b0))) expression to verify O(n) mixed-op lowering.
+(def- mk-alt-and-if ((k i64) (acc any)) -> any
+  (if (fx<= k 0)
+    acc
+    (mk-alt-and-if (fx- k 1)
+      (list 'and 'b0 (list 'if acc 'b0 '(not b0))))))
+
 ;; Build a depth-k left-nested impure (and (not (not acc)) (= (at x gi) tx)) expression.
 (def- mk-imp-nested-and ((k i64) (acc any)) -> any
   (if (fx<= k 0)
@@ -991,6 +998,20 @@
            (b-deep (get (cadr sim-deep) "out")))
       (assert-eq "deep nested impure and/not lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-deep) 0))
       (assert-eq "deep nested impure and/not lane 31 == 1" 1 (pvec-ref (sim/simbuf-data b-deep) 31)))
+    ;; Mixed alternating (and b0 (if B_k b0 (not b0))) at depth 512 must lower in O(n) with exact semantics.
+    (let* ((alt-512 (mk-alt-and-if 512 'b0))
+           (k-alt (parse-and-verify "w4-alt-and-if-512"
+                    (list 'def-kernel 'w4_alt_and_if_512
+                          '((out (slice i32 global mut)))
+                          '(:block (32 1 1))
+                          (list 'let '((tx i32 (tid-x)))
+                                (list 'let '((b0 bool (< tx 16)))
+                                      (list 'let (list (list 'r 'bool alt-512))
+                                            '(put! out (cast i64 tx) (if r 1 0))))))))
+           (sim-alt (assert-ok "alt and/if sim-launch" (sim/sim-launch k-alt (list 1 1 1) (list (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))) 200000)))
+           (b-alt (get (cadr sim-alt) "out")))
+      (assert-eq "alt and/if depth 512 lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-alt) 0))
+      (assert-eq "alt and/if depth 512 lane 20 == 0" 0 (pvec-ref (sim/simbuf-data b-alt) 20)))
     (list sp-wid1-pure sp-wid1 sp-chain)))
 
 ;; Verify transitive :alias cp.async WAR rejection, 3D warp-id, and strict PTX label validation.
