@@ -431,6 +431,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--wasm-stack-size <KiB>`:** `wasm32`: shadow root stack size in KiB, `128..16384` (default `1024` KiB; `192` KiB under `--wasm-compact`; 64 KiB red zone preserved; validated against `--wasm-max-pages`).
 - **`--wasm-import-memory`:** `wasm32-web` only: import non-shared `env.memory` with certified `(init-pages, max-pages)` limits and omit section 5 (no defined memory).
 - **`--wasm-embedded`:** `wasm32`: shorthand for `--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip --wasm-min-pages 1` (needs no exception-handling, SIMD, or tail-call Wasm proposal; pure-scalar zero-GC modules compact down to a single 64 KiB page under `--wasm-max-pages 1`).
+  - The exact unstripped 5-flag combination `--wasm-min-pages 1 --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact` activates the same embedded runtime profile (16 KiB default nursery, compact TC/stack, lazy FFI arena) while keeping the custom `name` section.
+  - Callers wanting standard stack or GC sizes alongside those five flags can pass explicit `--wasm-stack-size <KiB>` or `--gc-size <bytes>` (or raise `--wasm-min-pages 2`).
 - **`--freestanding`:** Native Linux ELF64 `--lib --out-obj` (`x86-64-linux`, `aarch64-linux`): fail-closed zero-GC, zero-libc, `0`-undefined-symbol dead-GC shaking (`-nostdlib` linkable; rejects heap-allocating exports, pointer/string FFI, `extern-c` imports, and non-trivial top-level init).
 - **`--emit-header <path>`:** Emit a deterministic C99/C++ header for lifecycle and `(export-c ...)` symbols.
 - **`--emit-modulemap <path>`:** Emit a Clang/Swift `module.modulemap` for the `--emit-header` header.
