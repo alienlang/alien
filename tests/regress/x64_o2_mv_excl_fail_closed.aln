@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for fail-closed handling of tailcall.clo and non-arg0 escaped MV producers
+;; in closed-world sv-clean-x64 exclusion analysis.
+
+(def- mv5-esc (x)
+  (values (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5)))
+
+(def- tc-mv5-g (x) (mv5-esc x))
+(def- tc-mv5-h (x) (tc-mv5-g x))
+
+(def- apply-second (tag f x)
+  (if (= tag 0) (f x) (f (+ x 1))))
+
+(def- sv-work (x)
+  (let* ((a (+ x 1)) (b (+ a 2)) (c (+ b 3)) (d (+ c 4))
+         (e (+ d 5)) (f (+ e 6)) (g (+ f 7)) (h (+ g 8)))
+    (if (> h 0) (+ x 10) (- x 10))))
+
+;; Calls an MV producer then tail-calls a closure (`tailcall.clo`).
+(def- mv-then-tail-clo (f x)
+  (let ((_ (mv5-esc x)))
+    (f x)))
+
+;; Tail-calls an MV producer in one branch and a closure (`tailcall.clo`) in another.
+(def- branch-mv-or-clo (flag f x)
+  (if (= flag 0)
+    (mv5-esc x)
+    (f x)))
+
+(def- apply3 (f a b c)
+  (f a b c))
+
+(def- pick-sv (k)
+  (if (= k 0) (lambda (v) (sv-work v)) (lambda (v) (+ v 1))))
+
+(def main ()
+  (let* (;; Non-arg0 escape of transitive tailcall MV producer `tc-mv5-h`:
+         (r1 (mv-let (a b c d e) (apply-second 0 tc-mv5-h 10) (list a b c d e)))
+         ;; Tailcall.clo after calling MV producer, consumed by mv-let:
+         (f (pick-sv 0))
+         (r2 (mv-let (a b c d e) (mv-then-tail-clo f 10) (list a b c d e)))
+         ;; Function tail-calling MV producer in branch 0 and closure in branch 1:
+         (r3 (mv-let (a b c d e) (branch-mv-or-clo 0 f 20) (list a b c d e)))
+         (r4 (let ((_ (branch-mv-or-clo 0 f 30)))
+               (mv-let (a b c d e) (branch-mv-or-clo 1 f 10) (list a b c d e))))
+         ;; Same mixed-branch function escaped via `apply3` on both branches:
+         (r5 (mv-let (a b c d e) (apply3 branch-mv-or-clo 0 f 40) (list a b c d e)))
+         (r6 (let ((_ (apply3 branch-mv-or-clo 0 f 50)))
+               (mv-let (a b c d e) (apply3 branch-mv-or-clo 1 f 10) (list a b c d e)))))
+    (list (equal r1 '(11 12 13 14 15))
+          (equal r2 '(20 nil nil nil nil))
+          (equal r3 '(21 22 23 24 25))
+          (equal r4 '(20 nil nil nil nil))
+          (equal r5 '(41 42 43 44 45))
+          (equal r6 '(20 nil nil nil nil)))))

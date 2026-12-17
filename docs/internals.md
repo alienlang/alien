@@ -21,7 +21,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
    - [Strict Immutability & Const-Frozen Globals](#strict-immutability--const-frozen-globals)
    - [Adaptive 2-Generation Cheney GC & Per-Thread Nurseries](#adaptive-2-generation-cheney-gc--per-thread-nurseries)
    - [Scoped `(with-arena ...)`, Shared Binaries & Persistent Collections](#scoped-with-arena--shared-binaries--persistent-collections)
-   - [16K Lock-Free SWAR Symbol Table](#16k-lock-free-swar-symbol-table)
+   - [Lock-Free SWAR Symbol Table](#lock-free-swar-symbol-table)
    - [Nestable `xa-try` Runtime Internals](#nestable-xa-try-runtime-internals)
 4. [Concurrency Architecture & Opt-In Green-Actor Runtime (ACR)](#concurrency-architecture--opt-in-green-actor-runtime-acr)
    - [Zero-Copy Borrowed Fork-Join Parallelism](#zero-copy-borrowed-fork-join-parallelism)
@@ -405,12 +405,14 @@ Every `-O2` optimization has **zero impact on pure-by-default semantics or Lean 
 Alien has no mutable variables and no mutable globals. Because user values are strictly immutable:
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
-- Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC). When deep-copying into the perm heap (e.g. AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/xa_air_rt_w1_sys_gc_b.aln#L1803) walks graphs iteratively with an explicit worklist and tail-continuation in O(1) native stack (no recursion depth cap).
+- Post-initialization constant globals live in **immortal read-only memory** (`0` static const roots scanned during GC).
+  - When deep-copying into the perm heap (AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/xa_air_rt_w1_sys_gc_b.aln#L1805) walks graphs iteratively with an explicit worklist in O(1) native stack.
 - A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; if the process is already multicore (parallel compile), [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1367) freezes them into the perm heap before top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool worker, or future can hold a constant that a main-thread GC moves.
 
 ### Init Prefix and Static Quote Images
 
-Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds the quoted constants, then the zero-copy freeze retires that heap prefix ([`rt_w1s_promote_init_prefix`](../src/xa_air_rt_w1_sys_gc_b.aln#L2071)). It is resident in every process, so it sets the startup time and memory floor of every `alien-compiler` run, the compile daemon and every JIT host that links the compiler.
+Everything a program allocates before its first user code runs is its **init prefix**: `xa_init_program` interns every symbol literal and builds quoted constants, then the zero-copy freeze retires that prefix ([`rt_w1s_promote_init_prefix`](../src/xa_air_rt_w1_sys_gc_b.aln#L2073)).
+It stays resident in every process, setting the startup time and memory floor of `alien-compiler`, the compile daemon, and JIT hosts.
 
 - **Static quote DAG images (x86-64 ELF64, Win64 COFF, Linux AArch64 ELF64, and Apple Silicon Mach-O 64)**: pair quotes of at least [`xa-qs-min-cells`](../src/xa_comp_mod_m4b.aln#L16) (4) cons cells skip startup construction. They are globally hash-consed into a compact 8-byte-per-cell packed DAG in `.data` (`xqp_all`), while the unpacked 24-byte heap cells live in zero-on-disk `.bss` (`xa_qs_cells`, `SHT_NOBITS` in ELF64, `IMAGE_SCN_CNT_UNINITIALIZED_DATA` `.bss` in Win64 COFF, and `__DATA,__bss` `S_ZEROFILL` in Mach-O 64) and are materialized once on first access via a spin-locked lazy unpacker (`xa_qs_chk` / `xa_qs_fix`), costing neither init time nor GC heap. On AArch64, [`xa-be-a64-qs-routines-ir`](../src/xa_be_a64.aln#L2053) uses acquire/release ordering (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across frameless leaves and `csel` diamonds.
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
@@ -435,10 +437,11 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Old-generation snapshot pre-tenuring**: on the main heap, before the first major GC, [`rt_w1s_file_str_storage`](../src/xa_air_rt_w1_sys_io.aln#L315) places a snapshot of 64 KiB up to the nursery size directly in the old generation while old-gen occupancy stays within 1.5x the nursery (capped at 48 MiB), so a retained batch of snapshots is never copied out of the nursery. Snapshots that die young then stay until the first major GC, so a read-and-discard loop can peak up to that budget above its nursery-only footprint. The path is skipped for nurseries under 4 MiB, sandboxes and `xa-try` thunks (TC `sandbox` != 0), open `with-arena` scopes, pool, actor and `--lib` heaps, and processes without the nursery reservation (`RLIMIT_AS`/`RLIMIT_DATA` below 16x the reservation, or sandbox workers).
 - **Persistent collections**: built-in 32-way HAMT maps (hardware `popcnt`, zero-alloc no-op `put`, inline empty-map/raw fast paths), persistent 32-way `pvec` vectors (`O(log32 N)`), flat immutable vectors `#(...)`, packed `i64-vec`/`f64-vec`/`f32-vec`/`i32-vec`/`u8-vec`, and zero-copy `slice`.
 
-### 16K Lock-Free SWAR Symbol Table
+### Lock-Free SWAR Symbol Table
 
-- Symbol interning ([`rt_intern_buf`](../src/xa_air_rt_core_str.aln#L656)) uses a **lock-free read-only `16,384`-bucket** hash table with **8-byte SWAR ASCII-lowercase** comparison and per-process **keyed `wymix`** hashing ([`rt_hash_seed`](../src/xa_be_a64_prog_a.aln#L215) seeded from `getrandom` for HashDoS resistance). Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](AIR.md#8-memory-model-and-atomics)).
-- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** stored after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1713)), so a minor collection sweeps only the marked buckets instead of all `16,384` ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L1750)); major collections still walk the whole table.
+- Symbol interning ([`rt_intern_buf`](../src/xa_air_rt_core_str.aln#L656)) uses a **lock-free read-only hash table** (`65,536` native / `16,384` Wasm32 buckets) with **8-byte SWAR ASCII-lowercase** comparison and keyed `wymix` hashing ([`rt_hash_seed`](../src/xa_be_a64_prog_a.aln#L215)).
+  - Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](AIR.md#8-memory-model-and-atomics)).
+- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1706)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L1747)); major GC walks the whole table.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals

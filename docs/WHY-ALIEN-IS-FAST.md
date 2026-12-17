@@ -174,7 +174,7 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
   - Per-thread private heaps eliminate global stop-the-world pauses.
   - Post-init globals freeze into immortal read-only memory (`0` static roots scanned); objects `>= 256 KiB` promote into non-moving Large-Object Space, backed by a bounded process-wide `>= 1 MiB` slab reuse pool (`rt_slab_pool`, `<= 32 MiB`) and zero-copy warm worker leaf handoff (`-35%` wall time on 8-core Morlet CWT and `~1.8x` faster large-object churn).
 - **Scoped pure bump arenas `(with-arena ...)`:** 64-deep thread-local bump stack with `MAP_NORESERVE` nursery expansion; normal exit runs Cheney evacuation on only the live return value and rewinds `hp` in O(1), reclaiming all temporaries without running GC.
-- **16,384-bucket lock-free SWAR symbol table ([`xa_air_rt_core_str.aln`](../src/xa_air_rt_core_str.aln)):** Lock-free reads with 8-byte SWAR ASCII-lowercase compares, `getrandom`-keyed `wymix` hashing, and a young-symbol bitmap so minor GC sweeps only dirty buckets.
+- **65,536-bucket lock-free SWAR symbol table ([`xa_air_rt_core_str.aln`](../src/xa_air_rt_core_str.aln)):** Lock-free reads with 8-byte SWAR ASCII-lowercase compares, `getrandom`-keyed `wymix` hashing, and a young-symbol bitmap so minor GC sweeps only dirty buckets (16,384 buckets on Wasm32).
 
 ### Verified Core Benchmark Evidence ([`bench/results.json`](../bench/results.json))
 

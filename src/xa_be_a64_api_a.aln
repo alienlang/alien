@@ -1016,7 +1016,7 @@
       ir)))
 
 ;; Mark every `'imm-sym` operand inside `ops` (recursing into `blk-ref`/`sw-arm`) as escaped in `bad-m`.
-(def- xa-air-ipa-svnm-esc-ops (ops bad-m)
+(def xa-air-ipa-svnm-esc-ops (ops bad-m)
   (if (null ops)
     bad-m
     (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
