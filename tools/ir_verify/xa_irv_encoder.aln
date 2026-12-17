@@ -321,10 +321,12 @@
       (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
-      ;; 256-bit f64 vsubpd / vdivpd ymm, ymm, ymm (212, 213) and vsqrtpd ymm, ymm (214): every operand crosses the VEX
-      ;; ~R / ~vvvv / ~B extension boundary independently
+      ;; 256-bit f64 vsubpd / vdivpd / vminpd / vmaxpd ymm, ymm, ymm (212, 213, 289, 290) and vsqrtpd ymm, ymm (214):
+      ;; every operand crosses the VEX ~R / ~vvvv / ~B extension boundary independently
       (xav-gen-cross 212 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 213 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 289 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 290 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
@@ -889,17 +891,17 @@
                     "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) "
                     "(268 15 8 12) (269 0 15 8) (270 10 4 10 1) (271 13 10) (272 13 10) "
                     "(273 15 8 12) (274 15 8 7) (275 0 15 5) (276 15 8 12 170) "
-                    "(277 15 8 12) (278 0 15 8 12) (278 15 8 8 15) (21)) ((46 1)) 0)"))
+                    "(277 15 8 12) (278 0 15 8 12) (278 15 8 8 15) (289 15 8 12) (290 0 15 8) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
                    "c4413dfafcc4c10572d007c4c17d72f705c4433d02fcaa"
-                   "c4423d37fcc4c3054cc0c0c4433d4cf8f0c3")))
+                   "c4423d37fcc4c3054cc0c0c4433d4cf8f0c4413d5dfcc4c1055fc0c3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 324) (xav-enc-hex-at-p raw 192 hex 0))
+          (if (and (fx>= (len raw) 334) (xav-enc-hex-at-p raw 192 hex 0))
             (values t "avx2_int_bytes=OK")
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 
