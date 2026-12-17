@@ -2236,7 +2236,9 @@
       (run-modes repo-dir alien "m14_qdecode_hardening_test" "tests/ml/m14_qdecode_hardening_test.aln" nil
         "M14_QDECODE_HARDENING_PASSED" (ml-modes))
       (run-modes repo-dir alien "m14_qdecode_isa_subset_test" "tests/ml/m14_qdecode_isa_subset_test.aln" nil
-        "M14_QDECODE_ISA_SUBSET_PASSED" (list 'o2)))))
+        "M14_QDECODE_ISA_SUBSET_PASSED" (list 'o2))
+      (run-modes repo-dir alien "m43_pr1_cpu_ops_test" "tests/ml/m43_pr1_cpu_ops_test.aln" nil
+        "M43_PR1_CPU_OPS_PASSED" (list 'o2)))))
 
 ;; Dispatches section to run-section plus the M13, M14, and M14 parity suites when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))

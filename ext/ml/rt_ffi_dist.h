@@ -74,7 +74,8 @@ static int32_t ffi_dist_validate_slots(const RtState *st, uint64_t in_h, uint64_
     if (!in || !out) {
         return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale tensor handle in alltoall");
     }
-    if (in->is_mmap || out->is_mmap || in->is_kv_pool || out->is_kv_pool || in->is_metal || out->is_metal) {
+    if (in->is_mmap || out->is_mmap || rt_slot_is_readonly(out) ||
+        in->is_kv_pool || out->is_kv_pool || in->is_metal || out->is_metal) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall rejects mmap, kv_pool, or Metal tensors");
     }
     if (in->is_cuda != st->is_cuda || out->is_cuda != st->is_cuda) {

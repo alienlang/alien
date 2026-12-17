@@ -2272,6 +2272,58 @@ static bool rt_st_wait_buf(RtState *st, RtStState *s, int b) {
 }
 
 /* Streams nbytes at shard offset off into device memory dst (or host memory hdst on CPU sessions). */
+typedef struct {
+    int fd;
+    uint8_t *dst;
+    uint64_t file_off;
+    size_t nbytes;
+    int bad[64];
+} RtStParPreadArgs;
+
+#ifdef ALIEN_ML_RT_TEST_HOOKS
+/* Test-only deterministic mid-transfer short-read fault injector (zero cost in production builds). */
+__attribute__((visibility("default"))) size_t g_rt_st_test_fail_after_bytes = 0;
+#endif
+
+/* Reads exact len bytes at file offset off via pread(2), retrying EINTR; returns false on EOF/truncation/error. */
+static bool rt_st_pread_exact(int fd, uint8_t *dst, uint64_t off, size_t len) {
+    size_t done = 0;
+#ifdef ALIEN_ML_RT_TEST_HOOKS
+    size_t inject_lim = g_rt_st_test_fail_after_bytes;
+#endif
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > (size_t)0x40000000u) chunk = (size_t)0x40000000u;
+#ifdef ALIEN_ML_RT_TEST_HOOKS
+        if (inject_lim > 0u && done + chunk > inject_lim) {
+            if (done >= inject_lim) return false;
+            chunk = inject_lim - done;
+        }
+#endif
+        ssize_t r = pread(fd, dst + done, chunk, (off_t)(off + (uint64_t)done));
+        if (r > 0) {
+            done += (size_t)r;
+#ifdef ALIEN_ML_RT_TEST_HOOKS
+            if (inject_lim > 0u && done >= inject_lim) return false;
+#endif
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false; /* 0 = EOF (same-page or mid-read truncation!), or read error */
+        }
+    }
+    return true;
+}
+
+static void rt_st_par_pread_worker(void *arg, int tid, int nt) {
+    RtStParPreadArgs *a = (RtStParPreadArgs *)arg;
+    size_t off0 = ((a->nbytes * (size_t)tid) / (size_t)nt) & ~(size_t)4095u;
+    size_t off1 = (tid + 1 == nt) ? a->nbytes : (((a->nbytes * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)4095u);
+    if (off1 > off0) {
+        if (!rt_st_pread_exact(a->fd, a->dst + off0, a->file_off + (uint64_t)off0, off1 - off0)) a->bad[tid] = 1;
+    }
+}
+
 static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_t off, uint64_t nbytes,
                          CUdeviceptr dst, void *hdst, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_st_check_size(sh, errcode, errbuf, errsz)) return false;
@@ -2281,13 +2333,44 @@ static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_
     }
     const uint8_t *src = sh->map + off;
     double t0 = rt_st_now();
-    (void)madvise((void *)((uintptr_t)src & ~(uintptr_t)4095), (size_t)nbytes + ((uintptr_t)src & 4095), MADV_WILLNEED);
     if (hdst) {
-        if (!rt_st_guarded_copy(hdst, src, (size_t)nbytes)) {
-            RT_ST_ERR("ERR_IO", "safetensors file pages vanished during load (truncated?)");
+        /* Owned host snapshot via pread(2) (parallelized on st->pool for >= 1 MiB, capped at 8 streams,
+         * with THP hint for >= 2 MiB fresh buffers): catches any truncation including same-4KiB-page
+         * truncation with zero SIGBUS/signal races. Atomic staging applies to CPU SAFETENSORS_LOAD_INTO
+         * (copying into an existing destination slot only after all streams succeed), while fresh
+         * SAFETENSORS_LOAD slots use direct pread into the newly allocated buffer without an extra staging copy. */
+#ifdef MADV_HUGEPAGE
+        if (nbytes >= (2u << 20)) {
+            uintptr_t a0 = (uintptr_t)hdst & ~(uintptr_t)4095u;
+            (void)madvise((void *)a0, (size_t)nbytes + ((uintptr_t)hdst - a0), MADV_HUGEPAGE);
+        }
+#endif
+        bool ok = true;
+        if (nbytes >= (1u << 20)) {
+            rt_pool_init(&st->pool);
+            int nt = st->pool.nthreads;
+            if (nt > 8) nt = 8;
+            if (nt > 1) {
+                RtStParPreadArgs pa;
+                memset(&pa, 0, sizeof(pa));
+                pa.fd = sh->fd;
+                pa.dst = (uint8_t *)hdst;
+                pa.file_off = off;
+                pa.nbytes = (size_t)nbytes;
+                rt_pool_run(&st->pool, nt, rt_st_par_pread_worker, &pa);
+                for (int i = 0; i < nt; ++i) if (pa.bad[i]) ok = false;
+            } else {
+                ok = rt_st_pread_exact(sh->fd, (uint8_t *)hdst, off, (size_t)nbytes);
+            }
+        } else {
+            ok = rt_st_pread_exact(sh->fd, (uint8_t *)hdst, off, (size_t)nbytes);
+        }
+        if (!ok) {
+            RT_ST_ERR("ERR_IO", "safetensors file was truncated or unreadable during load");
             return false;
         }
     } else {
+        (void)madvise((void *)((uintptr_t)src & ~(uintptr_t)4095), (size_t)nbytes + ((uintptr_t)src & 4095), MADV_WILLNEED);
         rt_st_pinned_init(st, s);
         if (s->pinned[0]) {
             uint64_t done = 0;
@@ -2446,8 +2529,8 @@ static int rt_st_launch(RtState *st, CUfunction fn, uint64_t threads, void **par
  * LOAD / LOAD_INTO / LOAD_QUANT_W4
  * ------------------------------------------------------------------------- */
 static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtStTensor *t, RtSlot *dst,
-                              uint64_t elem_off, char *errcode, char *errbuf, size_t errsz) {
-    if (dst->is_mmap || dst->is_kv_pool) {
+                              uint64_t elem_off, bool atomic_stage, char *errcode, char *errbuf, size_t errsz) {
+    if (dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) {
         RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
         return false;
     }
@@ -2472,9 +2555,24 @@ static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtSt
     const RtStShard *sh = &f->shards[t->shard];
     if (!dst->is_cuda) {
         uint8_t *h = (uint8_t *)dst->host_ptr + elem_off * es;
-        if (same) return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, 0, h, errcode, errbuf, errsz);
-        RT_ST_ERR("ERR_UNSUPPORTED", "dtype conversion requires a CUDA session");
-        return false;
+        if (!same) {
+            RT_ST_ERR("ERR_UNSUPPORTED", "dtype conversion requires a CUDA session");
+            return false;
+        }
+        if (atomic_stage) {
+            /* Atomic staging for SAFETENSORS_LOAD_INTO: commit into caller's existing slot ONLY after
+             * all pread streams complete so any mid-transfer EOF/truncation leaves dst 100% untouched. */
+            uint8_t *stg = (uint8_t *)malloc((size_t)nbytes);
+            if (!stg) {
+                RT_ST_ERR("ERR_OOM", "SAFETENSORS_LOAD_INTO staging buffer OOM");
+                return false;
+            }
+            bool ok = rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, 0, stg, errcode, errbuf, errsz);
+            if (ok) memcpy(h, stg, (size_t)nbytes);
+            free(stg);
+            return ok;
+        }
+        return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, 0, h, errcode, errbuf, errsz);
     }
     CUdeviceptr d = dst->dev_ptr + (CUdeviceptr)(elem_off * es);
     if (same) return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, d, NULL, errcode, errbuf, errsz);
@@ -2634,8 +2732,9 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
     uint64_t words = rt_w4t_packed_words(n32, padded_k);
     uint64_t code_words = N * ((K + 7u) / 8u);
     uint64_t nscales = N * (K / (uint64_t)group);
-    if (packed->is_mmap || packed->is_kv_pool || scales->is_mmap || scales->is_kv_pool ||
-        (codes && (codes->is_mmap || codes->is_kv_pool))) {
+    if (packed->is_mmap || rt_slot_is_readonly(packed) || packed->is_kv_pool ||
+        scales->is_mmap || rt_slot_is_readonly(scales) || scales->is_kv_pool ||
+        (codes && (codes->is_mmap || rt_slot_is_readonly(codes) || codes->is_kv_pool))) {
         RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
         return false;
     }
@@ -2737,7 +2836,8 @@ static bool rt_st_quant_w4_slice(RtState *st, RtStState *s, RtStFile *f, const c
     }
     uint64_t code_words = nrows * ((ncols + 7u) / 8u);
     uint64_t nscales = nrows * (ncols / (uint64_t)group);
-    if (codes->is_mmap || codes->is_kv_pool || scales->is_mmap || scales->is_kv_pool) {
+    if (codes->is_mmap || rt_slot_is_readonly(codes) || codes->is_kv_pool ||
+        scales->is_mmap || rt_slot_is_readonly(scales) || scales->is_kv_pool) {
         RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
         return false;
     }
@@ -2822,7 +2922,7 @@ static bool rt_st_load_slice_into(RtState *st, RtStState *s, RtStFile *f, const 
         RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
         return false;
     }
-    if (dst->is_mmap || dst->is_kv_pool) {
+    if (dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) {
         RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
         return false;
     }
@@ -3486,7 +3586,7 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
                 RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_INTO: invalid destination or offset");
                 return -1;
             }
-            if (!rt_st_load_tensor(st, s, f, t, dst, eo, errcode, errbuf, errsz)) return -1;
+            if (!rt_st_load_tensor(st, s, f, t, dst, eo, true, errcode, errbuf, errsz)) return -1;
             if (!dst->is_cuda) rt_wpack_invalidate_slot(st, h, dst->host_ptr);
             s->tensors_loaded++;
             return 1;
@@ -3512,7 +3612,7 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
         char aerr[128];
         int slot = rt_alloc_slot_ex(st, dt, (int64_t)t->numel, false, &h, aerr, sizeof(aerr));
         if (slot < 0) { RT_ST_ERR("ERR_OOM", "%s", aerr); return -1; }
-        if (!rt_st_load_tensor(st, s, f, t, &st->slots[slot], 0, errcode, errbuf, errsz)) {
+        if (!rt_st_load_tensor(st, s, f, t, &st->slots[slot], 0, false, errcode, errbuf, errsz)) {
             rt_free_slot_idx(st, slot);
             return -1;
         }
