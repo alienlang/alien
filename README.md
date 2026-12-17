@@ -99,7 +99,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-metal-boot-showcase.gif">Metal Boot GIF</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a> · <a href="docs/assets/alien-os-bpk-showcase.gif">Boot/Pkg GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-metal-boot-showcase.gif">Metal Boot GIF</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • A three-layer capability OS spanning microkernels, mobile, and desktop, built for speed and formal security.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,239</strong> public Lean proofs.
     </td>
@@ -1044,19 +1044,11 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 
 ![AlienOS vs. Linux: 1:1 Real-Time Bare-Metal /dev/kvm Boot Comparison](docs/assets/alien-os-metal-boot-showcase.gif)
 
-*1:1 real-time bare-metal `/dev/kvm` side-by-side comparison (`800x440`, [`render_metal_boot_gif.aln`](examples/alien_os/desktop_hw/render_metal_boot_gif.aln)) on the same AMD EPYC Genoa CPU: AlienOS boots to its Ring-3 shell in **2.54 ms** (**0.28 ms** warm reset) and brings up its live `1280x800` VirtIO-GPU hardware desktop + TPM 2.0 CRB + Ring-0 Consent + SAK Lock (`174 ms`, `8/8` scenarios) while a minimal `3.9 MB` Linux `7.1` kernel (`quiet`, `pci=off`, `acpi=off`, CMOS RTC emulated, `9.5 KB` `/init`) is still decompressing and takes **1,257 ms** (**495x** slower; **330 ms** / **130x** slower post-decompression init alone) to reach text-only `/init`.**2.54 ms** cold, **0.28 ms** warm dirty-page reset = **5.38x** Linux `unshare`), `COM1` Ring-3 ELF64 W^X & VirtIO-Blk shell, and live `1280x800` VirtIO-GPU hardware scanout (`AlienPic` Ring-3 CR3 isolation, Ring-0 Secure Consent, TPM 2.0 CRB NV anti-rollback, SAK lock blanking, and rogue `#PF` quarantine).*
+*1:1 real-time bare-metal `/dev/kvm` side-by-side comparison (`800x440`, [`render_metal_boot_gif.aln`](examples/alien_os/desktop_hw/render_metal_boot_gif.aln)): AlienOS boots its Ring-3 shell in **2.54 ms** (**0.28 ms** warm reset) and brings up its live `1280x800` VirtIO-GPU hardware desktop with TPM 2.0 CRB, Ring-0 Consent, and SAK Lock (**174 ms**, `8/8` scenarios) while a minimal `3.9 MB` Linux `7.1` kernel (`quiet`, `pci=off`, `acpi=off`, CMOS RTC emulated, `9.5 KB` `/init`) takes **1,257 ms** (**495x** slower; **330 ms** / **130x** slower post-decompression init alone) to reach text-only `/init`.*
 
 ![AlienOS Desktop Shell: Interactive T3-Wasm Capture](docs/assets/alien-os-desktop-showcase.gif)
 
-*Live compiled `T3-Wasm` desktop capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/desktop/render_showcase_gif.aln)) showing TCB Launcher, snap-tiled apps, Camera/Mic Consent overlays, `SecInspector`, and SAK lock teardown.*
-
-![AlienOS Wireless v3+v4 Lab: Zero-Import Wasm32 Showcase](docs/assets/alien-os-wireless-showcase.gif)
-
-*Pure-Alien Wasm32 capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/wireless_lab/render_showcase_gif.aln)) exercising Wi-Fi WPA3/OWE, BLE 5.x, 6LoWPAN, WWAN MBIM failover, and sticky one-way RFKILL.*
-
-![AlienOS Verified Boot, Packages & Keystore: Live Showcase](docs/assets/alien-os-bpk-showcase.gif)
-
-*Pure-Alien capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/bpk_lab/render_showcase_gif.aln)) exercising hybrid Ed25519 + ML-DSA-65 Stage-1 boot, zero-copy `BlobRef` Merkle verification, `os_init` 64-service Kahn DAG planning, `KeystoreCap` `AOSUF1`/`AOSKW1`, `/dev/kvm` + `libtpms` CRB MMIO, and the zero-import Wasm32 inspector ([`examples/alien_os/bpk_lab/`](examples/alien_os/bpk_lab/README.md)).*
+*Live compiled `T3-Wasm` desktop capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/desktop/render_showcase_gif.aln)) showing TCB Launcher, snap-tiled apps, Camera/Mic Consent overlays, `SecInspector`, and SAK lock teardown. More showcases: [Wireless v3+v4 Lab GIF](docs/assets/alien-os-wireless-showcase.gif) · [Verified Boot, Packages & Keystore GIF](docs/assets/alien-os-bpk-showcase.gif).*
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
