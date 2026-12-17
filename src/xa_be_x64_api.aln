@@ -1399,7 +1399,11 @@
                  ir-pp)))))
     (xa-dws-x64-finish-fn
       (let ((ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
-        (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs ir-fin)))
+        (if (or isr-p leaf-cabi-p) ir-fin
+          (let ((ir-pk (xa-be-x64-pack-nil-runs ir-fin)))
+            (if (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))
+              ir-pk
+              (xa-be-x64-rbp-to-rsp-disp8 ir-pk fr)))))
       dbg-m fn-lbl air-l-fn loc-map vmap fr
       (not (eq ir-rcs ir-peep))
       (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
