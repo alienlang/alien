@@ -1,0 +1,208 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Soundness regression suite for fixed-length mutable-vector masked BCE (dynamic
+;; masks, offset masks, resized/aliased rejection, OOB traps) and 32-bit zero-extending
+;; scalar ALU/LEA fusion (wraparound, carry, sign bits, shift >= 32, non-u32 shr,
+;; signed vs lo32 i32-vec loads, and split lo32/hi32 stack reloads).
+
+;; Mutable !i32-vec loop with dynamic mask + offset K (valid when mask+K < len, OOB trap otherwise).
+(def- mut-i32-dyn ((v !i32-vec) (i i64) (n i64) (m i64) (k i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fx+ (fxand (fx* i 1103515245) m) k))
+           (cur (i32-vec-ref v idx))
+           (nxt (fxand (fx+ cur 1) 2147483647)))
+      (mut-i32-dyn (put v idx nxt) (fx+ i 1) n m k))))
+
+;; Mutable !i32-vec loop with loop-header-parameter dynamic mask + constant offset K=4 (exercises `am` mapping).
+(def- mut-i32-hdr-mask ((v !i32-vec) (i i64) (n i64) (m i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fx+ (fxand (fx* i 2654435761) m) 4))
+           (cur (i32-vec-ref v idx)))
+      (mut-i32-hdr-mask (put v idx (fxand (fx+ cur 3) 2147483647)) (fx+ i 1) n m))))
+
+;; Mutable !u8-vec loop with dynamic mask (OOB when mask >= len or mask < 0).
+(def- mut-u8-dyn ((v !u8-vec) (i i64) (n i64) (m i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fxand (fx+ (fx* i 17) 3) m))
+           (cur (u8-vec-ref v idx)))
+      (mut-u8-dyn (put v idx (fxand (fx+ cur 1) 255)) (fx+ i 1) n m))))
+
+;; Mutable !i64-vec loop with dynamic mask.
+(def- mut-i64-dyn ((v !i64-vec) (i i64) (n i64) (m i64)) -> !i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fxand (fx* i 13) m))
+           (cur (i64-vec-ref v idx)))
+      (mut-i64-dyn (put v idx (fx+ cur i)) (fx+ i 1) n m))))
+
+;; Mutable !f64-vec loop with dynamic mask.
+(def- mut-f64-dyn ((v !f64-vec) (i i64) (n i64) (m i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fxand (fx* i 7) m))
+           (cur (f64-vec-ref v idx)))
+      (mut-f64-dyn (put v idx (f64+ cur 1.0)) (fx+ i 1) n m))))
+
+;; Adversarial reallocating loop: replaces v with a shorter vector mid-loop (MUST NOT hoist length!).
+(def- shrink-midloop ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fxand (fx+ (fx* i 5) 3) 7))
+           (cur (i32-vec-ref v idx))
+           ((v1 !i32-vec) (put v idx (fx+ cur 1)))
+           ((v2 !i32-vec) (if (fx= i 2) (i32-vec-make 2 0) v1)))
+      (shrink-midloop v2 (fx+ i 1) n))))
+
+;; Sum signed i32-vec elements (upper 32 bits ARE needed: negative values must stay negative!).
+(def- sum-i32-signed ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (sum-i32-signed v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+;; Exercise all 32-bit zero-extending ALU ops + shift >= 32 + non-u32 shr + sub -2147483648.
+(def- u32-edge-mix (a b)
+  (let* ((s1 (u64-and (u64+ a b) 4294967295))
+         (s2 (u64-and (u64- a b) 4294967295))
+         (s3 (u64-and (u64* a b) 4294967295))
+         (s4 (u64-and (u64* (u64-xor s1 (u64-shr s1 16)) -2048144789) 4294967295))
+         (s5 (u64-and (u64+ s4 (u64-shl s2 1)) 4294967295))
+         (s6 (u64-and (u64+ s5 (u64-shl s3 2)) 4294967295))
+         (s7 (u64-and (u64+ s6 (u64 12345)) 4294967295))
+         (s8 (u64-and (u64- s7 (u64 -2147483648)) 4294967295))
+         (s9 (u64-and (u64-shl s8 1) 4294967295))
+         (s10 (u64-and (u64-shl s8 31) 4294967295))
+         ;; Shift >= 32 MUST zero out (never mod-32 via shl32-ri!).
+         (s11 (u64-and (u64-shl a 32) 4294967295))
+         (s12 (u64-and (u64-shl a 33) 4294967295))
+         ;; Non-u32 right shift MUST shift bits 32..63 into bits 0..31 (never shr32-ri!).
+         (s13 (u64-and (u64-shr a 1) 4294967295))
+         (s14 (u64-and (u64-shr a 31) 4294967295))
+         ;; Proven-u32 right shift & bitwise ops.
+         (s15 (u64-and (u64-shr s4 13) 4294967295))
+         (s16 (u64-and (u64-or (u64-and s9 s10) (u64-xor s13 s14)) 4294967295)))
+    (u64-xor (u64-xor (u64+ s11 s12) (u64+ s15 s16)) (u64+ s7 s8))))
+
+;; Exercise split lo32/hi32 reloads under high register pressure (10 live 64-bit values).
+(def- split-spill-step ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let* ((k0 (u64* (u64 (fx+ i 1)) 14313749767032793493))
+           (k1 (u64* (u64 (fx+ i 2)) 14313749767032793493))
+           (k2 (u64* (u64 (fx+ i 3)) 14313749767032793493))
+           (k3 (u64* (u64 (fx+ i 4)) 14313749767032793493))
+           (k4 (u64* (u64 (fx+ i 5)) 14313749767032793493))
+           (k5 (u64* (u64 (fx+ i 6)) 14313749767032793493))
+           (k6 (u64* (u64 (fx+ i 7)) 14313749767032793493))
+           (k7 (u64* (u64 (fx+ i 8)) 14313749767032793493))
+           (p0 (u64+ (u64-and k0 4294967295) (u64-shr k0 32)))
+           (p1 (u64+ (u64-and k1 4294967295) (u64-shr k1 32)))
+           (p2 (u64+ (u64-and k2 4294967295) (u64-shr k2 32)))
+           (p3 (u64+ (u64-and k3 4294967295) (u64-shr k3 32)))
+           (p4 (u64+ (u64-and k4 4294967295) (u64-shr k4 32)))
+           (p5 (u64+ (u64-and k5 4294967295) (u64-shr k5 32)))
+           (p6 (u64+ (u64-and k6 4294967295) (u64-shr k6 32)))
+           (p7 (u64+ (u64-and k7 4294967295) (u64-shr k7 32))))
+      (split-spill-step (fx+ i 1) n (u64-xor acc (u64+ (u64+ (u64+ p0 p1) (u64+ p2 p3)) (u64+ (u64+ p4 p5) (u64+ p6 p7))))))))
+
+;; Mutable !i32-vec loop with constant mask + offset K=16 (exercises statically non-negative `l.storex` LUT-BCE).
+(def- mut-i32-const-mask ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fx+ (fxand (fx* i 1103515245) 15) 16))
+           (cur (i32-vec-ref v idx))
+           (nxt (fxand (fx+ cur 1) 2147483647)))
+      (mut-i32-const-mask (put v idx nxt) (fx+ i 1) n))))
+
+;; Public helper mixing `u64-and 0xffffffff` (`op 56`) with tagged `val` (`nil`, small fixnums, masked fixnums) across GC.
+(def ext-fn (x y)
+  (let* ((lo (u64-and (u64 (if (numberp x) x 1)) 4294967295))
+         (m (fxand (if (numberp y) y 3) 255))
+         (z (fxxor (fxor m 1) 2))
+         (p (cons nil (cons z (cons m (cons lo nil))))))
+    (if (null (car p)) (fx+ (cadr p) (car (cddr p))) -1)))
+
+;; Exercises `alien-ir-verify` R1 GC-root `vkind` preservation when `op 4`/`31` tagged values coexist with `op 56`.
+(def bad-vk ((n i64) (x i64) acc)
+  (if (fx<= n 0)
+    acc
+    (let* ((u (u64-and (u64+ (u64 x) (u64 n)) 4294967295))
+           (k0 nil)
+           (k1 (fxand x 255))
+           (k2 (fxor k1 5))
+           (k3 (fxxor k2 3))
+           (cell (cons k0 (cons k1 (cons k2 (cons k3 (cons u acc)))))))
+      (bad-vk (fx- n 1) (fx+ x 7) (cons (ext-fn k3 k1) cell)))))
+
+;; Exercises jump-table `ubnds` preservation and CFG-join `u32m` reset (`jcc .Ljoin; shr 32; .Ljoin; u64-and 0xffffffff`).
+(def bad-jtbl ((k i64) (flag i64) x)
+  (let* ((tag (fxand k 7))
+         (merged (if (fx= flag 0) (u64-shr x 32) x))
+         (lo (u64-and merged 4294967295))
+         (sh1 (u64-shr merged 1))
+         (jt (case tag
+               (0 (fx+ (ext-fn k 1) 11))
+               (1 (fx+ (ext-fn k 2) 23))
+               (2 (fx+ (ext-fn k 3) 37))
+               (3 (fx+ (ext-fn k 4) 53))
+               (4 (fx+ (ext-fn k 5) 71))
+               (5 (fx+ (ext-fn k 6) 89))
+               (6 (fx+ (ext-fn k 7) 107))
+               (7 (fx+ (ext-fn k 8) 131))
+               (else 0))))
+    (u64-xor (u64+ (u64 jt) lo) (u64-and sh1 4294967295))))
+
+;; Build an n-element zero f64 list for f64-vec-from-list.
+(def- zeros-f64 ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros-f64 (fx- n 1) (cons 0.0 acc))))
+
+;; Returns 1 if thunk traps with an error, 0 if it succeeds.
+(def- traps? (thunk) -> i64 !try
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'err)) 1 0)))
+
+;; Verify valid mutvec BCE, OOB/negative/zero/realloc traps, signed i32-vec loads, u32 ALU edges, and IRV soundness.
+(def main () -> any !try
+  (let* (((v32 !i32-vec) (mut-i32-dyn (i32-vec-make 32 0) 0 40 15 16))
+         ((vcm !i32-vec) (mut-i32-const-mask (i32-vec-make 32 0) 0 40))
+         ((vhm !i32-vec) (mut-i32-hdr-mask (i32-vec-make 24 0) 0 32 15))
+         ((vu8 !u8-vec) (mut-u8-dyn (u8-vec-make 16 0) 0 40 15))
+         ((v64 !i64-vec) (mut-i64-dyn (i64-vec-make 16 0) 0 20 15))
+         ((vf64 !f64-vec) (mut-f64-dyn (f64-vec-from-list (zeros-f64 16 nil)) 0 20 15))
+         ;; Negative i32-vec signed-extension preservation check.
+         ((vneg !i32-vec) (put (put (put (i32-vec-make 4 0) 0 -1) 1 -2147483648) 2 2147483647))
+         (sneg (sum-i32-signed vneg 0 4 0))
+         ;; Adversarial traps (ALL must return 1).
+         (t1 (traps? (lambda () (mut-i32-dyn (i32-vec-make 16 0) 0 32 16 0))))
+         (t2 (traps? (lambda () (mut-i32-dyn (i32-vec-make 16 0) 0 32 -1 0))))
+         (t3 (traps? (lambda () (mut-i32-dyn (i32-vec-make 16 0) 0 32 15 1))))
+         (t4 (traps? (lambda () (mut-i32-dyn (i32-vec-make 0 0) 0 4 0 0))))
+         (t5 (traps? (lambda () (mut-u8-dyn (u8-vec-make 8 0) 0 32 8))))
+         (t6 (traps? (lambda () (mut-i64-dyn (i64-vec-make 8 0) 0 32 8))))
+         (t7 (traps? (lambda () (mut-f64-dyn (f64-vec-from-list (zeros-f64 8 nil)) 0 32 8))))
+         (t8 (traps? (lambda () (shrink-midloop (i32-vec-make 8 0) 0 10))))
+         (t9 (traps? (lambda () (mut-i32-hdr-mask (i32-vec-make 19 0) 0 32 15))))
+         (t10 (traps? (lambda () (mut-i32-const-mask (i32-vec-make 31 0) 0 40))))
+         ;; 32-bit ALU edge cases: sign bit 0x80000000, max u32 0xffffffff, bit 32 set (0x100000000), negative.
+         (u1 (u32-edge-mix (u64 2147483648) (u64 4294967295)))
+         (u2 (u32-edge-mix (u64 4294967296) (u64 2147483647)))
+         (u3 (u32-edge-mix (u64 -1) (u64 -2147483648)))
+         (u4 (u32-edge-mix (u64 1311768467463790320) (u64 81985529216486895)))
+         (sp (split-spill-step 0 16 (u64 0)))
+         ;; R1 GC-root vkind, external-style val call, jump-table ubnds, and CFG-join u32m reset checks.
+         (vk-res (car (bad-vk 4 19 nil)))
+         (ef-res (ext-fn 123 45))
+         (jt0 (bad-jtbl 3 0 (u64 1311768471758757616)))
+         (jt1 (bad-jtbl 5 1 (u64 1311768471758757616))))
+    (list (i32-vec-ref v32 16) (i32-vec-ref v32 31) (i32-vec-ref vcm 16) (i32-vec-ref vhm 4)
+          (u8-vec-ref vu8 3) (i64-vec-ref v64 0) (int (f64-vec-ref vf64 0))
+          sneg t1 t2 t3 t4 t5 t6 t7 t8 t9 t10
+          (u64-and u1 4294967295) (u64-shr u1 32)
+          (u64-and u2 4294967295) (u64-shr u2 32)
+          (u64-and u3 4294967295) (u64-shr u3 32)
+          (u64-and u4 4294967295) (u64-shr u4 32)
+          (u64-and sp 4294967295) (u64-shr sp 32)
+          vk-res ef-res
+          (u64-and jt0 4294967295) (u64-shr jt0 32)
+          (u64-and jt1 4294967295) (u64-shr jt1 32))))

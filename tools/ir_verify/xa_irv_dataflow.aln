@@ -848,28 +848,28 @@
       ((0 5 6 7 8 20 21 46 47 48 49 50 51 191 267 75 105 186)
        (values 0 0 0 0))
       (1 (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
-      ((2 14 38 135 261) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
+      ((2 14 38 135 261 284 288) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       ((3 39 136) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) 0 0 0))
       (142 (values (xav-bitm (xav-i1 ins)) 0 0 0))
       ((4 15 16 70) (values 0 (xav-bitm (xav-i1 ins)) 0 0))
       (9 (values 0 0 0 0)) ;; handled specially in call transfer
       ((10 13) (values (xav-bitm (xav-i1 ins)) 0 0 0))
-      ((11 12 31 32 33 34 35 36 61 62 137 138 207 183 266)
+      ((11 12 31 32 33 34 35 36 61 62 137 138 207 183 266 285 286)
        (let ((b (xav-bitm (xav-i1 ins)))) (values b b 0 0)))
       ((17 71) (values (xav-bitm (xav-i2 ins)) 0 0 0))
       (18 (values (xav-bitm (xav-i1 ins)) 0 0 0))
       (19 (values 0 (xav-bitm (xav-i1 ins)) 0 0))
       ((22 28 263) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i2 ins))) 0 0 0))
-      ((24 27 163)
+      ((24 27 163 280)
        ;; sub r, r / xor r, r is a zeroing idiom (does not read r!)
        (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
          (if (fx= d s)
            (values 0 (xav-bitm d) 0 0)
            (values (fxor (xav-bitm d) (xav-bitm s)) (xav-bitm d) 0 0))))
-      ((23 25 26 29 30 37)
+      ((23 25 26 29 30 37 279 281 282 283)
        (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
          (values (fxor (xav-bitm d) (xav-bitm s)) (xav-bitm d) 0 0)))
-      ((40 42 44 187 120 246 247)
+      ((40 42 44 187 120 246 247 287)
        (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
       ((41 43 45 188 190 248)
        (values (fxor (xav-bitm (xav-i1 ins)) (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins)))) 0 0 0))
@@ -1150,7 +1150,7 @@
   (let ((op (car ins)))
     (case op
       ;; Unconditional raw producers -> 2 ('raw)
-      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 177 183 235 236 245 246 247 260 261 266 271 272)
+      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 177 183 235 236 245 246 247 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288)
        (let ((d (xav-i1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       (53
@@ -1682,7 +1682,7 @@
       91 92 93 94 95 97 99 100 101 102 114 116 117 118 119 120 135 139 140 141
       143 145 148 150 152 153 154 155 156 157 163 168 169 170 179 180 181 183 184 185 186
       187 189 191 267 192 193 195 196 197 199 200 201 202 203 204 205 206 210 212 213 214 215 216 225 226
-      238 239 240 241 242 245 246 247 249 250 251 252 253 254 255 256 257 258 259 260 261 262 264 265 268 269 270 271 272 273 274 275 276 277 278) t)
+      238 239 240 241 242 245 246 247 249 250 251 252 253 254 255 256 257 258 259 260 261 262 264 265 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288) t)
     (else nil)))
 
 ;; Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.

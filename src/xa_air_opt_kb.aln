@@ -1439,10 +1439,9 @@
     (and (pairp dsts) (null (cdr dsts)) (pairp args) (pairp (cdr args)) (null (cddr args))
          (xa-air-opt-ci64-op-p op)
          (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
+         (not (and (equal op "l.and") (or (equal (car args) '(imm-i 4294967295)) (equal (nth 1 args) '(imm-i 4294967295)))))
          (or (equal (str (xa-air-v-param-type (car dsts))) "i64")
-             (and (equal (str (xa-air-v-param-type (car dsts))) "b1")
-                  (xa-air-opt-l-dp-i64-op-p (car args) valtbl)
-                  (xa-air-opt-l-dp-i64-op-p (nth 1 args) valtbl))))))
+             (and (equal (str (xa-air-v-param-type (car dsts))) "b1") (xa-air-opt-l-dp-i64-op-p (car args) valtbl) (xa-air-opt-l-dp-i64-op-p (nth 1 args) valtbl))))))
 
 ;; Counts non-imm32 `imm-i` occurrences across eligible instructions of a block into `(cnt-m . ord-rev)`.
 (def- xa-air-opt-ci64-count ((insts vec) (i i64) (n i64) valtbl cnt-m ord-rev)
@@ -2947,7 +2946,9 @@
                         (nth 1 da) nil)))
                    (t nil))))
       (if (null src0)
-        (xa-air-lo32-elide-insts insts (fx+ i 1) n valtbl defs u32-m kff-m need64 subst (if chg (cons ins acc) acc) chg)
+        (let ((zins (if (and one (equal dty "i64") (null (xa-air-inst-facts ins))) (xa-air-lo32-sext32-zext ins dsts op args valtbl need64 d0) nil)))
+          (xa-air-lo32-elide-insts insts (fx+ i 1) n valtbl defs u32-m kff-m need64 subst
+            (if (null zins) (if chg (cons ins acc) acc) (cons zins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))) (or chg (not (null zins)))))
         (let* ((src (xa-air-lo32-subst-root src0 subst))
                (nins (xa-air-mk-inst dsts "l.add" (list (list 'var src) (list 'imm-i 0)) nil (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                (acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
