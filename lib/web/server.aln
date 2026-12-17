@@ -175,16 +175,6 @@
     (let ((n (fx- hi lo)))
       (and (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (valid-host-port-p s lo hi 0))))
 
-  ;; Validate bracketed IPv6 literal body s[i..end) (non-empty hex/':'/'.' with at least one ':').
-  (def- valid-ipv6-body-p ((s str) (i i64) (end i64) (has-colon bool)) -> bool
-    (if (fx>= i end)
-      has-colon
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 58) (valid-ipv6-body-p s (fx+ i 1) end t))
-          ((or (host-hex-p b) (fx= b 46)) (valid-ipv6-body-p s (fx+ i 1) end has-colon))
-          (t nil)))))
-
   ;; Validate reg-name host slice s[i..end) (alnum, '.', '-', '_', or %HH; rejects stray '%', ':', '[', ']').
   (def- valid-reg-host-p ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
@@ -205,7 +195,7 @@
       ((fx= (byte s i) 91)
        (let ((rb (bytes-find-byte-in s (fx+ i 1) end 93)))
          (and (fx> rb (fx+ i 1))
-              (valid-ipv6-body-p s (fx+ i 1) rb nil)
+              (wt/valid-ipv6-lit-p s (fx+ i 1) rb)
               (or (fx= (fx+ rb 1) end)
                   (and (fx= (byte s (fx+ rb 1)) 58) (host-port-ok-p s (fx+ rb 2) end))))))
       (t

@@ -23,6 +23,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Hard admission limits and optional content-type allowlist for multipart/form-data uploads.
+  ;; max-header-bytes bounds both the preamble before the opening boundary and each part's header block.
   (struct MultipartCfg
     (max-parts i64)
     (max-part-bytes i64)
@@ -490,13 +491,19 @@
         (t (err-400 "multipart: malformed close boundary terminator")))))
 
   ;; Apply a delim-tail outcome found in the preamble: enter the first part's headers, validate the close delimiter tail,
-  ;; wait for more input, or fail with a 400 naming where the malformed terminator was seen.
-  (def- preamble-step ((st MultipartStream) (tail (pair i64 i64)) (where str))
+  ;; wait for more input (keeping only from delim-pos onward), or fail with a 400 naming where the malformed terminator was seen.
+  (def- preamble-step ((st MultipartStream) (tail (pair i64 i64)) (delim-pos i64) (where str))
     -> (res/Result (pair bool MultipartStream) MultipartErr)
     (let ((kind (car tail))
-          (buf (multipartstream-buf st)))
+          (buf (multipartstream-buf st))
+          (pos (multipartstream-pos st)))
       (cond
-        ((fx= kind 0) (res/Ok (cons nil st)))
+        ((fx= kind 0)
+         (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 0
+                             buf delim-pos (multipartstream-total-bytes st)
+                             (multipartstream-part-count st) "" "" "" nil
+                             (fx+ (multipartstream-cur-bytes st) (fx- delim-pos pos))
+                             (multipartstream-parts st)))))
         ((fx= kind 1)
          (res/Ok (cons t (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 1
                            buf (cdr tail) (multipartstream-total-bytes st)
@@ -507,36 +514,61 @@
                            (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
         (t (err-400 (cat "multipart: malformed " where " boundary terminator"))))))
 
-  ;; Advance StatePreamble (0) looking for initial --boundary (optional transport padding) CRLF or --boundary--.
+  ;; Advance StatePreamble (0) in O(N) time and O(1) memory, discarding scanned preamble bytes except a short overlap tail.
   (def- advance-preamble ((st MultipartStream)) -> (res/Result (pair bool MultipartStream) MultipartErr)
     (let* ((buf (multipartstream-buf st))
            (pos (multipartstream-pos st))
+           (prev-bytes (multipartstream-cur-bytes st))
            (dash (cat "--" (multipartstream-boundary st)))
            (dlen (len dash))
            (n (len buf))
            (rem (fx- n pos)))
-      (if (and (fx>= rem dlen) (string-eq-at buf pos dash))
-        (preamble-step st (delim-tail buf (fx+ pos dlen) n) "initial")
+      (if (and (fx= prev-bytes 0) (fx>= rem dlen) (string-eq-at buf pos dash))
+        (preamble-step st (delim-tail buf (fx+ pos dlen) n) pos "initial")
         (let* ((delim (cat "\r\n" dash))
+               (delim-len (len delim))
                (idx (string-find buf delim pos))
                (max-h (multipartcfg-max-header-bytes (multipartstream-cfg st))))
           (cond
-            ((fx>= idx 0) (preamble-step st (delim-tail buf (fx+ idx (len delim)) n) "preamble"))
-            ((fx> (fx- rem (len delim)) max-h) (err-400 "multipart: preamble exceeds header limit without boundary"))
-            (t (res/Ok (cons nil st))))))))
+            ((fx>= idx 0)
+             (if (fx> (fx+ prev-bytes (fx- idx pos)) max-h)
+               (err-400 "multipart: preamble exceeds max-header-bytes")
+               (preamble-step st (delim-tail buf (fx+ idx delim-len) n) idx "preamble")))
+            ((fx> (fx- (fx+ prev-bytes rem) delim-len) max-h)
+             (err-400 "multipart: preamble exceeds max-header-bytes"))
+            ((and (fx= prev-bytes 0) (fx< rem dlen))
+             (res/Ok (cons nil st)))
+            (t
+             (let* ((keep (if (fx>= rem delim-len) (fx- delim-len 1) rem))
+                    (drop (fx- rem keep))
+                    (keep-pos (fx- n keep)))
+               (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 0
+                                   buf keep-pos (multipartstream-total-bytes st)
+                                   (multipartstream-part-count st) "" "" "" nil (fx+ prev-bytes drop)
+                                   (multipartstream-parts st)))))))))))
 
   ;; Advance StateHeaders (1) until \r\n\r\n, validating part headers, max-parts, and content-type allowlist.
+  ;; When headers are incomplete, stashes unparsed bytes into cur-chunks and keeps only a 3-byte overlap tail in buf.
   (def- advance-headers ((st MultipartStream)) -> (res/Result (pair bool MultipartStream) MultipartErr)
     (let* ((cfg (multipartstream-cfg st))
            (buf (multipartstream-buf st))
            (pos (multipartstream-pos st))
+           (n (len buf))
            (max-h (multipartcfg-max-header-bytes cfg))
            (sep (string-find buf "\r\n\r\n" pos)))
       (cond
         ((fx< sep 0)
-         (if (fx> (fx- (len buf) pos) max-h)
-           (err-413 "multipart: part headers exceed max-header-bytes")
-           (res/Ok (cons nil st))))
+         (let ((rem-len (fx- n pos)))
+           (cond
+             ((fx> rem-len (fx+ max-h 3)) (err-413 "multipart: part headers exceed max-header-bytes"))
+             ((fx= rem-len 0) (res/Ok (cons nil st)))
+             (t
+              (let* ((rem (if (fx= pos 0) buf (sub buf pos n)))
+                     (tail (if (fx> rem-len 3) (sub rem (fx- rem-len 3) rem-len) rem)))
+                (res/Ok (cons nil (make-multipartstream cfg (multipartstream-boundary st) 1
+                                    tail 0 (multipartstream-total-bytes st)
+                                    (multipartstream-part-count st) "" "" "" (list rem) rem-len
+                                    (multipartstream-parts st)))))))))
         ((fx> (fx- sep pos) max-h)
          (err-413 "multipart: part headers exceed max-header-bytes"))
         ((fx>= (multipartstream-part-count st) (multipartcfg-max-parts cfg))
@@ -659,6 +691,39 @@
            ((res/Ok pr) (if (car pr) (stream-advance (cdr pr)) (res/Ok (compact-stream (cdr pr)))))))
         (t (res/Ok (compact-stream st))))))
 
+  ;; Append chunk to a stashed incomplete header block in O(len chunk) time, joining cur-chunks once on \r\n\r\n.
+  (def- feed-headers-chunk ((st MultipartStream) (chunk str)) -> (res/Result MultipartStream MultipartErr)
+    (let* ((cfg (multipartstream-cfg st))
+           (max-h (multipartcfg-max-header-bytes cfg))
+           (tail (multipartstream-buf st))
+           (tlen (len tail))
+           (prev (multipartstream-cur-bytes st))
+           (clen (len chunk))
+           (new-total (fx+ (multipartstream-total-bytes st) clen))
+           (probe (if (fx= tlen 0) chunk (cat tail chunk)))
+           (hit (string-find probe "\r\n\r\n" 0))
+           (chunks1 (if (fx= clen 0) (multipartstream-cur-chunks st) (push-chunk (multipartstream-cur-chunks st) chunk)))
+           (new-bytes (fx+ prev clen)))
+      (cond
+        ((fx>= hit 0)
+         (let ((sep (fx+ (fx- prev tlen) hit)))
+           (cond
+             ((fx> sep max-h) (err-413 "multipart: part headers exceed max-header-bytes"))
+             ((fx> prev (fx- 67108864 clen)) (err-413 "multipart: buffered chunk exceeds 64 MiB string limit"))
+             (t
+              (let* ((full (bytes-concat (reverse chunks1)))
+                     (st1 (make-multipartstream cfg (multipartstream-boundary st) 1
+                            full 0 new-total (multipartstream-part-count st)
+                            "" "" "" nil 0 (multipartstream-parts st))))
+                (stream-advance st1))))))
+        ((fx> new-bytes (fx+ max-h 3)) (err-413 "multipart: part headers exceed max-header-bytes"))
+        (t
+         (let* ((plen (len probe))
+                (tail2 (if (fx> plen 3) (sub probe (fx- plen 3) plen) probe)))
+           (res/Ok (make-multipartstream cfg (multipartstream-boundary st) 1
+                     tail2 0 new-total (multipartstream-part-count st)
+                     "" "" "" chunks1 new-bytes (multipartstream-parts st))))))))
+
   ;; Feed an arbitrary byte chunk into an active MultipartStream, failing closed on limit or syntax violations.
   (def multipart-stream-feed ((st MultipartStream) (chunk str)) -> (res/Result MultipartStream MultipartErr)
     (let* ((cfg (multipartstream-cfg st))
@@ -671,6 +736,8 @@
          (res/Ok (make-multipartstream cfg (multipartstream-boundary st) 3
                    "" 0 (fx+ cur-total clen) (multipartstream-part-count st)
                    "" "" "" nil 0 (multipartstream-parts st))))
+        ((and (fx= (multipartstream-state st) 1) (not (null (multipartstream-cur-chunks st))))
+         (feed-headers-chunk st chunk))
         (t
          (let* ((buf0 (multipartstream-buf st))
                 (pos0 (multipartstream-pos st))
@@ -696,7 +763,8 @@
            (err-400 "multipart: malformed close boundary terminator")))
         (t (err-400 "multipart: truncated stream or missing closing boundary")))))
 
-  ;; Parse a complete multipart/form-data payload in one shot using the identical bounded streaming engine.
+  ;; Parse a complete multipart/form-data payload in one shot using the identical bounded streaming engine
+  ;; (including max-header-bytes enforcement on both preambles and part headers).
   (def multipart-parse ((cfg MultipartCfg) (boundary str) (body str)) -> (res/Result (list MultipartPart) MultipartErr)
     (match (multipart-stream-new cfg boundary)
       ((res/Err e) (res/Err e))
