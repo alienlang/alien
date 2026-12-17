@@ -1,0 +1,258 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Adversarial regression test for closed-world closure devirtualization,
+;; unboxed f64 specialization, and pure read-only PTW runtime helpers.
+
+(struct KernCtx (kf (fn (i64 i64) f64)) (scale f64))
+(struct PolyBox (fn1 (fn (i64) i64)))
+
+;; Mono-target struct-carried closure loop (unboxed f64 + !f64-vec fill).
+(def- fill-kern ((ctx KernCtx) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx< i n)
+    (let ((v (f64* (kernctx-scale ctx) ((kernctx-kf ctx) i (fx- n i)))))
+      (fill-kern ctx (f64-vec-set out i v) (fx+ i 1) n))
+    out))
+
+;; Sum an f64-vec into a deterministic scaled integer checksum.
+(def- sum-f64v ((v f64-vec) (i i64) (n i64) (acc f64)) -> i64
+  (if (fx< i n)
+    (sum-f64v v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))
+    (f64->int (f64* acc 1000.0))))
+
+;; Fill an f64-vec with deterministic non-trivial values.
+(def- init-f64v ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx< i n)
+    (init-f64v (f64-vec-set v i (f64+ 0.25 (f64* 0.125 (f64 i)))) (fx+ i 1) n)
+    v))
+
+;; Direct multi-target helper: called with two distinct lambdas (must not mis-specialize).
+(def- apply-two-direct ((f (fn (i64) i64)) (x i64)) -> i64
+  (fx+ (f x) (f (fx+ x 1))))
+
+;; Struct-carried multi-target helper: receives PolyBox holding two distinct lambdas.
+(def- apply-poly-box ((b PolyBox) (x i64)) -> i64
+  (fx+ ((polybox-fn1 b) x) ((polybox-fn1 b) (fx+ x 2))))
+
+;; Factory returning an escaping closure capturing independent state plus an updater closure.
+(def- make-accum ((init i64) (step i64)) -> (fn (i64) (pair i64 (fn (i64) i64)))
+  (lambda ((d i64)) -> (pair i64 (fn (i64) i64))
+    (let ((next (fx+ init (fx* d step))))
+      (cons next (lambda ((k i64)) -> i64 (fx+ next k))))))
+
+;; Helper invoking escaping closures with distinct captured environments.
+(def- step-accum ((c (fn (i64) (pair i64 (fn (i64) i64)))) (d i64) (k i64)) -> i64
+  (let ((pr (c d)))
+    (fx+ (car pr) ((cdr pr) k))))
+
+;; Recursive higher-order helper invoking a mono-target closure.
+(def- rec-hof ((f (fn (i64) i64)) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (rec-hof f (fx- n 1) (fx+ acc (f n)))))
+
+;; Self-passing recursive higher-order closure (untyped Y-style recursion).
+(def- run-self-rec (n)
+  (let ((rf (lambda (self k)
+              (if (fx<= k 0) 0 (fx+ k (self self (fx- k 1)))))))
+    (rf rf n)))
+
+;; Untyped helper called with a valid lambda, a non-function, and a wrong-arity lambda.
+(def- dyn-call1 (f x)
+  (f x))
+
+;; Untyped helper called exclusively with a 2-arg lambda at arity 1 (must still trap).
+(def- dyn-wrong-arity (f x)
+  (f x))
+
+;; Exported untyped function called internally with one lambda (external non-fn must still trap).
+(def exp-untyped (f x)
+  (f x))
+
+;; Helper exercising GC safepoints inside a mono-target closure under GC64K.
+(def- gc-churn-loop ((f (fn (i64) i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n)
+    (gc-churn-loop f (fx+ i 1) n (fx+ acc (f i)))
+    acc))
+
+;; Build a short fresh list of length k to force nursery allocations inside a closure.
+(def- alloc-list ((k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (alloc-list (fx- k 1) (cons k acc))))
+
+;; Helper testing eq identity preservation for a closure returning a captured boxed f64.
+(def- call-f64-thunk ((f (fn () any)))
+  (f))
+
+;; Pure read-only PTW loop mutating !i32-vec while calling string-eq-at, string-find,
+;; bytes-find-byte, bytes-skip-ws, bytes-find-json-special, u8-vec-sum, and map lookups.
+(def- ptw-ro-scan ((buf !i32-vec) (s str) (u u8-vec) (m (map str i64)) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n)
+    (let* ((eq1 (if (string-eq-at s 2 "foo") 1 0))
+           (f1 (string-find s "bar" 0))
+           (b1 (bytes-find-byte s 0 98))
+           (ws (bytes-skip-ws s 0))
+           (js (bytes-find-json-special s 0 (len s)))
+           (us (u8-vec-sum u))
+           (mv (if (map-has m "k") (map-get m "k") 0))
+           (v (fx+ (fx+ (fx+ eq1 f1) (fx+ b1 ws)) (fx+ (fx+ us js) mv))))
+      (ptw-ro-scan (i32-vec-set buf i (fx+ v i)) s u m (fx+ i 1) n))
+    buf))
+
+;; Sum an i32-vec to verify all lanes of ptw-ro-scan.
+(def- sum-i32v ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n)
+    (sum-i32v v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))
+    acc))
+
+;; Rotating 5-slot self-tail-loop: requires >=5 intra-function passes to converge (guards C1).
+(def- rot5 (e d c b a (n i64)) -> i64
+  (if (fx= n 0)
+    (fx+ 1000 (e 1))
+    (rot5 d c b a (lambda ((x i64)) -> i64 (fx+ x 98)) (fx- n 1))))
+
+;; Helper throwing a second closure through return-val into an enclosing catch-return handler (guards C2).
+(def- catch-bail ()
+  (return-val (lambda ((x i64)) -> i64 (fx+ x 98))))
+
+;; Caller catching a closure from catch-return alongside a default closure (guards C2).
+(def- catch-use ((n i64)) -> i64
+  (let ((f (catch-return (if (fx> n 0) (catch-bail) nil)
+                         (lambda ((x i64)) -> i64 (fx+ x 7)))))
+    (fx+ 1000 (f 1))))
+
+;; Single-result function returning either a tailcall.clo result or a lambda (guards C3).
+(def- pick-tclo (g (n i64))
+  (if (fx> n 0) (g 5) (lambda ((x i64)) -> i64 (fx+ x 7))))
+
+;; Single-result function returning either a tailcall.rt (apply) result or a lambda (guards C3).
+(def- pick-trt (g (n i64))
+  (if (fx> n 0) (apply g (list 5)) (lambda ((x i64)) -> i64 (fx+ x 7))))
+
+;; Invoke closure returned from pick-tclo (must not assume mono-target lambda).
+(def- use-tclo (g (n i64)) -> i64
+  (let ((f (pick-tclo g n)))
+    (fx+ 1000 (f 1))))
+
+;; Invoke closure returned from pick-trt (must not assume mono-target lambda).
+(def- use-trt (g (n i64)) -> i64
+  (let ((f (pick-trt g n)))
+    (fx+ 1000 (f 1))))
+
+;; User-defined exported function with `__air_lam_` prefix: must stay a root (guards C1).
+(def __air_lam_evil (f x n)
+  (if (fx<= n 0) x (__air_lam_evil f (f x) (fx- n 1))))
+
+;; Reproducer B1: f64 param used by arithmetic AND returned directly must preserve eq identity (guards H1).
+(def- call-b1 ((f (fn (f64) any)) (x f64)) -> any (f x))
+(def- run-b1 () -> i64
+  (let* ((orig (f64+ 3.0 0.125))
+         (f (lambda ((x f64)) -> any (if (f64> x 0.0) x 0.0))))
+    (if (eq (call-b1 f orig) orig) 1 0)))
+
+;; Reproducer B2: f64 param compared with `(eq x orig)` must preserve eq identity (guards H1).
+(def- call-b2 ((f (fn (f64) i64)) (x f64)) -> i64 (f x))
+(def- run-b2 () -> i64
+  (let* ((orig (f64+ 5.0 0.25))
+         (f (lambda ((x f64)) -> i64 (if (and (f64= (f64+ x 1.0) 6.25) (eq x orig)) 1 0))))
+    (call-b2 f orig)))
+
+;; Reproducer B3: f64 param stored in `(cons x 7)` must preserve `(eq (car ...) orig)` identity (guards H1).
+(def- call-b3 ((f (fn (f64) (pair f64 i64))) (x f64)) -> (pair f64 i64) (f x))
+(def- run-b3 () -> i64
+  (let* ((orig (f64+ 7.0 0.5))
+         (f (lambda ((x f64)) -> (pair f64 i64) (cons x (f64->int (f64+ x 0.5)))))
+         (pr (call-b3 f orig)))
+    (if (and (eq (car pr) orig) (fx= (cdr pr) 8)) 1 0)))
+
+;; Pure f64->f64 arithmetic closure whose f64 param is exclusively unboxed.
+(def- call-b4 ((f (fn (f64) f64)) (x f64)) -> f64 (f x))
+
+(struct EscBox (f (fn (i64) i64)))
+(struct NestIn (f (fn (i64) i64)))
+(struct NestOut (in NestIn))
+
+;; Invoke closure stored in EscBox (must not assume mono-target after escape/mutation/forgery).
+(def- use-esc (b (x i64)) -> i64 ((escbox-f b) x))
+
+;; Invoke closure stored in NestIn (must not assume mono-target when enclosing NestOut escapes).
+(def- use-nestin (b (x i64)) -> i64 ((nestin-f b) x))
+
+;; Polymorphic helper mutating slot 1 via vec-set on `'top` + struct inputs (guards esc-on-top).
+(def- mut-slot1 (v clo) (vec-set v 1 clo))
+
+;; Entry point running all closure-devirt, error-preservation, GC64K, and PTW-RO checks.
+(def main () (!io !try)
+  (let* ((fv (init-f64v (f64-vec-make 32 0.0) 0 32))
+         (kf (lambda ((i i64) (j i64)) -> f64
+               (f64+ (f64-vec-ref fv (fxand i 31)) (f64-vec-ref fv (fxand j 31)))))
+         (ctx (make-kernctx kf 2.0))
+         (kout (fill-kern ctx (f64-vec-make 32 0.0) 0 32))
+         (r-kern (sum-f64v kout 0 32 0.0))
+         (d1 (apply-two-direct (lambda ((x i64)) -> i64 (fx* x 3)) 5))
+         (d2 (apply-two-direct (lambda ((x i64)) -> i64 (fx+ x 100)) 5))
+         (pb1 (make-polybox (lambda ((x i64)) -> i64 (fx* x x))))
+         (pb2 (make-polybox (lambda ((x i64)) -> i64 (fx- 50 x))))
+         (p1 (apply-poly-box pb1 4))
+         (p2 (apply-poly-box pb2 4))
+         (c1 (make-accum 10 3))
+         (c2 (make-accum 1000 7))
+         (m1 (step-accum c1 5 2))
+         (m2 (step-accum c2 4 9))
+         (m3 (step-accum c1 20 1))
+         (m4 (step-accum c2 3 5))
+         (r-rec (rec-hof (lambda ((x i64)) -> i64 (fx* x 2)) 12 0))
+         (r-self (run-self-rec 15))
+         (lam1 (lambda (x) (fx+ x 7)))
+         (lam2 (lambda (a b) (fx+ a b)))
+         (ok-dyn (dyn-call1 lam1 35))
+         (err-notfn (if (eq (vec-ref (xa-try (lambda () (dyn-call1 42 5))) 0) 'ok) 0 901))
+         (err-arity1 (if (eq (vec-ref (xa-try (lambda () (dyn-call1 lam2 5))) 0) 'ok) 0 902))
+         (err-arity2 (if (eq (vec-ref (xa-try (lambda () (dyn-wrong-arity lam2 5))) 0) 'ok) 0 903))
+         (ok-exp (exp-untyped (lambda (x) (fx* x 4)) 11))
+         (gc-cap (u8-vec-make 16 3))
+         (gc-fn (lambda ((i i64)) -> i64
+                  (let ((xs (alloc-list 24 nil)))
+                    (fx+ (length xs) (u8-vec-ref gc-cap (fxand i 15))))))
+         (r-gc (gc-churn-loop gc-fn 0 400 0))
+         (orig-f (f64+ 3.0 0.125))
+         (f-thunk (lambda () orig-f))
+         (eq-ok (if (eq (call-f64-thunk f-thunk) orig-f) 1 0))
+         (u4 (u8-vec-set (u8-vec-set (u8-vec-make 4 1) 1 2) 2 3))
+         (mp (put (map) "k" 17))
+         (pbuf (ptw-ro-scan (i32-vec-make 32 0) "  foobar" u4 mp 0 32))
+         (r-ptw (sum-i32v pbuf 0 32 0))
+         (f7 (lambda ((x i64)) -> i64 (fx+ x 7)))
+         (r-rot (rot5 f7 f7 f7 f7 f7 10))
+         (r-c1 (catch-use 1))
+         (r-c0 (catch-use 0))
+         (mk98 (lambda (k) (lambda ((x i64)) -> i64 (fx+ x 98))))
+         (r-tc1 (use-tclo mk98 1))
+         (r-tc0 (use-tclo mk98 0))
+         (r-tr1 (use-trt mk98 1))
+         (r-tr0 (use-trt mk98 0))
+         (r-evil (__air_lam_evil (lambda (v) (fx+ v 3)) 10 4))
+         (r-b1 (run-b1))
+         (r-b2 (run-b2))
+         (r-b3 (run-b3))
+         (r-b4 (f64->int (f64* (call-b4 (lambda ((x f64)) -> f64 (f64+ (f64* x x) 1.5)) 2.5) 100.0)))
+         (eb1 (make-escbox (lambda ((x i64)) -> i64 (fx+ x 1))))
+         (exs (list eb1))
+         (eb2 (apply vec-set (list (car exs) 1 (lambda ((x i64)) -> i64 (fx+ x 99)))))
+         (eb3 (let ((_tmp (mut-slot1 (vec 0 0) 0)))
+                (mut-slot1 eb1 (lambda ((x i64)) -> i64 (fx+ x 55)))))
+         (eb4 (vec (vec-ref eb1 0) (lambda ((x i64)) -> i64 (fx+ x 77))))
+         (r-e1 (use-esc eb1 5))
+         (r-e2 (use-esc eb2 5))
+         (r-e3 (use-esc eb3 5))
+         (r-e4 (use-esc eb4 5))
+         (ni1 (make-nestin (lambda ((x i64)) -> i64 (fx+ x 2))))
+         (no1 (make-nestout ni1))
+         (nxs (list no1))
+         (ni2 (apply vec-set (list (nestout-in (car nxs)) 1 (lambda ((x i64)) -> i64 (fx+ x 88)))))
+         (r-n1 (use-nestin ni1 5))
+         (r-n2 (use-nestin ni2 5)))
+    (print (list r-kern d1 d2 p1 p2))
+    (print (list m1 m2 m3 m4 r-rec r-self))
+    (print (list ok-dyn err-notfn err-arity1 err-arity2 ok-exp))
+    (print (list r-gc eq-ok r-ptw))
+    (print (list r-rot r-c1 r-c0 r-tc1 r-tc0 r-tr1 r-tr0))
+    (print (list r-evil r-b1 r-b2 r-b3 r-b4 r-e1 r-e2 r-e3 r-e4 r-n1 r-n2))
+    0))

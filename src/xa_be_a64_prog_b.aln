@@ -904,7 +904,7 @@
              (o0-p (eq prof 'o0))
              (prof-real (if o0-p nil prof))
              (no-inl (or o0-p (not (null prof-real)) (not (null (xa-cmod-trace-fn cmod0)))))
-             (lmod (xa-air-opt-compile-hmod-opts o0-p hmod no-inl))
+             (lmod (xa-air-opt-compile-hmod-cw o0-p hmod no-inl (xa-air-cwclo-cmod-ok-p cmod0)))
              (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
              (lfuncs0 (xa-air-mod-funcs lmod))
              (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs0 fn-lbl-map0 0))
