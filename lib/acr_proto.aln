@@ -413,26 +413,31 @@
   (def proto-concat ((parts (list (Result str str)))) -> (Result str str)
     (concat-loop parts nil))
 
-  ;; Decode a Protobuf field tag starting at pos, validating field number and wire type.
+  ;; Decode a Protobuf field tag starting at pos, validating 5-byte 32-bit varint limit, field number, and wire type.
   (def proto-decode-tag ((buf str) (pos i64)) -> (Result (pair (pair i64 i64) i64) str)
     (match (proto-decode-varint-u64 buf pos)
       ((Err e) (Err e))
       ((Ok p)
        (let* ((u (car p))
+              (next (cdr p))
               (hi (protou64-hi u))
               (lo (protou64-lo u)))
-         (if (not (fx= hi 0))
-           (Err "tag: field number exceeds 32-bit tag range")
-           (let ((fnum (fxshr lo 3))
-                 (wtype (fxand lo 7)))
-             (cond
-               ((or (fx< fnum 1) (fx> fnum 536870911))
-                (Err "tag: field number out of valid range 1..536870911"))
-               ((or (fx= wtype 3) (fx= wtype 4))
-                (Err "tag: deprecated group wire types 3 and 4 are unsupported"))
-               ((and (not (fx= wtype 0)) (not (fx= wtype 1)) (not (fx= wtype 2)) (not (fx= wtype 5)))
-                (Err "tag: invalid wire type"))
-               (t (Ok (cons (cons fnum wtype) (cdr p)))))))))))
+         (cond
+           ((fx> (fx- next pos) 5)
+            (Err "tag: exceeds 5-byte 32-bit tag limit"))
+           ((not (fx= hi 0))
+            (Err "tag: field number exceeds 32-bit tag range"))
+           (t
+            (let ((fnum (fxshr lo 3))
+                  (wtype (fxand lo 7)))
+              (cond
+                ((or (fx< fnum 1) (fx> fnum 536870911))
+                 (Err "tag: field number out of valid range 1..536870911"))
+                ((or (fx= wtype 3) (fx= wtype 4))
+                 (Err "tag: deprecated group wire types 3 and 4 are unsupported"))
+                ((and (not (fx= wtype 0)) (not (fx= wtype 1)) (not (fx= wtype 2)) (not (fx= wtype 5)))
+                 (Err "tag: invalid wire type"))
+                (t (Ok (cons (cons fnum wtype) next)))))))))))
 
   ;; Encode a varint field (int32/int64/uint32/uint64/enum) with field number num, packing
   ;; 1-byte tag + 1..3-byte positive varints into a single bytes-u32 write.

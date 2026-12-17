@@ -506,13 +506,13 @@
             (after-child o3 (write-members m (cdr ks) kids nil cls depth o3)))))))
 
   ;; Explicit work item for O(1)-stack deep compact and pretty JSON encoding past depth 16.
-  (data EncWork
-    (EWVal (val any) (depth i64) (indent i64))
-    (EWVec (v (vec any)) (i i64) (n i64) (depth i64) (indent i64))
-    (EWMap (m (map any any)) (ks (list any)) (first bool) (cls i64) (depth i64) (indent i64)))
+  (data (EncWork a)
+    (EWVal (val a) (depth i64) (indent i64))
+    (EWVec (v (vec a)) (i i64) (n i64) (depth i64) (indent i64))
+    (EWMap (m (map a a)) (ks (list a)) (first bool) (cls i64) (depth i64) (indent i64)))
 
   ;; Emits one formatted object key prefix and separator into out for the O(1)-stack deep encoder.
-  (def- deep-enc-key-prefix ((raw-k any) (first bool) (cls i64) (indent i64) (pretty bool) (out !strbuf)) -> !strbuf
+  (def- (deep-enc-key-prefix a) ((raw-k a) (first bool) (cls i64) (indent i64) (pretty bool) (out !strbuf)) -> !strbuf
     (if (and (fx= cls 2) (not (stringp raw-k)))
       (fail-with out 6)
       (let* ((key (sjson-node raw-k))
@@ -538,9 +538,9 @@
           (t o2)))))
 
   ;; Emits one scalar value into out for the O(1)-stack deep encoder.
-  (def- deep-enc-scalar ((v any) (out !strbuf)) -> !strbuf
+  (def- (deep-enc-scalar a) ((v a) (out !strbuf)) -> !strbuf
     (cond
-      ((stringp v) (write-quoted v out))
+      ((stringp v) (write-quoted (sjson-node v) out))
       ((numberp v) (write-int v out))
       ((eq v '__sjson_true) (strbuf-push-u32! out 1702195828))
       ((eq v '__sjson_false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
@@ -548,7 +548,7 @@
       (t (write-atom v out))))
 
   ;; Strictly self-tail-recursive deep JSON emitter (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- write-deep-loop ((stk (list EncWork)) (pretty bool) (out !strbuf)) -> !strbuf
+  (def- (write-deep-loop a) ((stk (list (EncWork a))) (pretty bool) (out !strbuf)) -> !strbuf
     (if (null stk)
       out
       (let ((w (car stk))
@@ -1176,9 +1176,9 @@
     (values nil (sjson-node (cat msg (str i))) i cache))
 
   ;; Explicit container frame for O(1)-stack deep RFC 8259 decoding past depth 16.
-  (data DecFrame
-    (DFArr (acc (list any)) (cnt i64))
-    (DFObj (m (map str any)) (cnt i64) (key str) (key-off i64)))
+  (data (DecFrame a)
+    (DFArr (acc (list a)) (cnt i64))
+    (DFObj (m (map str a)) (cnt i64) (key str) (key-off i64)))
 
   ;; Parses an object key and ':' starting at s[i..n) for the O(1)-stack deep decoder: (values ok key val-pos cache).
   (def- deep-read-obj-key ((s str) (i i64) (n i64) (cache (vec str))) -> (values bool str i64 (vec str))
@@ -1193,51 +1193,54 @@
               (values t k (skip-ws s (fx+ p1 1) n) c1)))))))
 
   ;; Strictly self-tail-recursive deep JSON value parser (mode 0 = read value at i, mode 1 = deliver cur at i).
-  (def- parse-deep-step ((s str) (i i64) (n i64) (depth i64) (mode i64) (cur any)
-                         (frames (list DecFrame)) (cache (vec str))) -> (values bool any i64 (vec str))
+  (def- (parse-deep-step a) ((s str) (i i64) (n i64) (depth i64) (mode i64) (cur a)
+                             (frames (list (DecFrame a))) (cache (vec str))) -> (values bool a i64 (vec str))
     (cond
       ((fx= mode 0)
        (if (fx>= i n)
-         (values nil "sjson: unexpected end of input" i cache)
+         (values nil (sjson-node "sjson: unexpected end of input") i cache)
          (case (byte s i)
            (34
             (bind ((ok bool) (text str) (next i64) (c1 (vec str))) (parse-string s (fx+ i 1) n cache)
-              (if (not ok) (values nil text next c1) (parse-deep-step s next n depth 1 text frames c1))))
+              (if (not ok)
+                (values nil (sjson-node text) next c1)
+                (parse-deep-step s next n depth 1 (sjson-node text) frames c1))))
            (123
             (if (fx>= depth 128)
-              (values nil "sjson: nesting depth exceeds 128" i cache)
+              (values nil (sjson-node "sjson: nesting depth exceeds 128") i cache)
               (let ((p0 (skip-ws s (fx+ i 1) n)))
                 (cond
-                  ((fx>= p0 n) (values nil "sjson: unterminated object" p0 cache))
-                  ((fx= (byte s p0) 125) (parse-deep-step s (fx+ p0 1) n depth 1 (map) frames cache))
+                  ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated object") p0 cache))
+                  ((fx= (byte s p0) 125) (parse-deep-step s (fx+ p0 1) n depth 1 (sjson-node (map)) frames cache))
                   (t
                    (bind ((kok bool) (k str) (vp i64) (c1 (vec str))) (deep-read-obj-key s p0 n cache)
-                     (if (not kok) (values nil k vp c1)
-                       (parse-deep-step s vp n (fx+ depth 1) 0 nil (cons (DFObj (map) 0 k p0) frames) c1))))))))
+                     (if (not kok)
+                       (values nil (sjson-node k) vp c1)
+                       (parse-deep-step s vp n (fx+ depth 1) 0 cur (cons (DFObj (map) 0 k p0) frames) c1))))))))
            (91
             (if (fx>= depth 128)
-              (values nil "sjson: nesting depth exceeds 128" i cache)
+              (values nil (sjson-node "sjson: nesting depth exceeds 128") i cache)
               (let ((p0 (skip-ws s (fx+ i 1) n)))
                 (cond
-                  ((fx>= p0 n) (values nil "sjson: unterminated array" p0 cache))
-                  ((fx= (byte s p0) 93) (parse-deep-step s (fx+ p0 1) n depth 1 #() frames cache))
-                  (t (parse-deep-step s p0 n (fx+ depth 1) 0 nil (cons (DFArr nil 0) frames) cache))))))
+                  ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated array") p0 cache))
+                  ((fx= (byte s p0) 93) (parse-deep-step s (fx+ p0 1) n depth 1 (sjson-node #()) frames cache))
+                  (t (parse-deep-step s p0 n (fx+ depth 1) 0 cur (cons (DFArr nil 0) frames) cache))))))
            (116
             (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828))
-              (parse-deep-step s (fx+ i 4) n depth 1 '__sjson_true frames cache)
-              (values nil (cat "sjson: invalid literal at offset " (str i)) i cache)))
+              (parse-deep-step s (fx+ i 4) n depth 1 (sjson-node '__sjson_true) frames cache)
+              (values nil (sjson-node (cat "sjson: invalid literal at offset " (str i))) i cache)))
            (102
             (if (and (fx<= (fx+ i 5) n) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101))
-              (parse-deep-step s (fx+ i 5) n depth 1 '__sjson_false frames cache)
-              (values nil (cat "sjson: invalid literal at offset " (str i)) i cache)))
+              (parse-deep-step s (fx+ i 5) n depth 1 (sjson-node '__sjson_false) frames cache)
+              (values nil (sjson-node (cat "sjson: invalid literal at offset " (str i))) i cache)))
            (110
             (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1819047278))
-              (parse-deep-step s (fx+ i 4) n depth 1 '__sjson_null frames cache)
-              (values nil (cat "sjson: invalid literal at offset " (str i)) i cache)))
+              (parse-deep-step s (fx+ i 4) n depth 1 (sjson-node '__sjson_null) frames cache)
+              (values nil (sjson-node (cat "sjson: invalid literal at offset " (str i))) i cache)))
            ((45 48 49 50 51 52 53 54 55 56 57)
-            (bind ((ok bool) (val any) (next i64)) (parse-number s i n)
+            (bind ((ok bool) val (next i64)) (parse-number s i n)
               (if (not ok) (values nil val next cache) (parse-deep-step s next n depth 1 val frames cache))))
-           (else (values nil (cat "sjson: unexpected token at offset " (str i)) i cache)))))
+           (else (values nil (sjson-node (cat "sjson: unexpected token at offset " (str i))) i cache)))))
       ((null frames) (values t cur i cache))
       (t
        (let ((fr (car frames)) (rest (cdr frames)))
@@ -1245,32 +1248,37 @@
            ((DFArr acc cnt)
             (let ((p1 (skip-ws s i n)))
               (cond
-                ((fx>= p1 n) (values nil "sjson: unterminated array" p1 cache))
+                ((fx>= p1 n) (values nil (sjson-node "sjson: unterminated array") p1 cache))
                 ((fx= (byte s p1) 93)
                  (let ((vout (if (fx= cnt 0) (vec cur) (fill-rev-vec acc (vec-make (fx+ cnt 1) cur) (fx- cnt 1)))))
-                   (parse-deep-step s (fx+ p1 1) n (fx- depth 1) 1 vout rest cache)))
+                   (parse-deep-step s (fx+ p1 1) n (fx- depth 1) 1 (sjson-node vout) rest cache)))
                 ((fx= (byte s p1) 44)
                  (let ((p2 (skip-ws s (fx+ p1 1) n)))
                    (if (or (fx>= p2 n) (fx= (byte s p2) 93))
-                     (values nil (cat "sjson: trailing comma or unexpected end in array at offset " (str p1)) p1 cache)
-                     (parse-deep-step s p2 n depth 0 nil (cons (DFArr (cons cur acc) (fx+ cnt 1)) rest) cache))))
-                (t (values nil (cat "sjson: expected ',' or ']' in array at offset " (str p1)) p1 cache)))))
+                     (values nil (sjson-node (cat "sjson: trailing comma or unexpected end in array at offset " (str p1))) p1 cache)
+                     (parse-deep-step s p2 n depth 0 cur (cons (DFArr (cons cur acc) (fx+ cnt 1)) rest) cache))))
+                (t (values nil (sjson-node (cat "sjson: expected ',' or ']' in array at offset " (str p1))) p1 cache)))))
            ((DFObj m cnt key key-off)
             (let ((m2 (put m key cur)))
               (if (fx= (len m2) cnt)
-                (values nil (cat "sjson: duplicate object key at offset " (str key-off)) key-off cache)
+                (values nil (sjson-node (cat "sjson: duplicate object key at offset " (str key-off))) key-off cache)
                 (let ((p3 (skip-ws s i n)))
                   (cond
-                    ((fx>= p3 n) (values nil "sjson: unterminated object" p3 cache))
-                    ((fx= (byte s p3) 125) (parse-deep-step s (fx+ p3 1) n (fx- depth 1) 1 m2 rest cache))
+                    ((fx>= p3 n) (values nil (sjson-node "sjson: unterminated object") p3 cache))
+                    ((fx= (byte s p3) 125) (parse-deep-step s (fx+ p3 1) n (fx- depth 1) 1 (sjson-node m2) rest cache))
                     ((fx= (byte s p3) 44)
                      (let ((p4 (skip-ws s (fx+ p3 1) n)))
                        (if (or (fx>= p4 n) (fx= (byte s p4) 125))
-                         (values nil (cat "sjson: trailing comma or unexpected end in object at offset " (str p3)) p3 cache)
+                         (values nil (sjson-node (cat "sjson: trailing comma or unexpected end in object at offset " (str p3))) p3 cache)
                          (bind ((kok bool) (nk str) (vp i64) (c1 (vec str))) (deep-read-obj-key s p4 n cache)
-                           (if (not kok) (values nil nk vp c1)
-                             (parse-deep-step s vp n depth 0 nil (cons (DFObj m2 (fx+ cnt 1) nk p4) rest) c1))))))
-                    (t (values nil (cat "sjson: expected ',' or '}' in object at offset " (str p3)) p3 cache))))))))))))
+                           (if (not kok)
+                             (values nil (sjson-node nk) vp c1)
+                             (parse-deep-step s vp n depth 0 cur (cons (DFObj m2 (fx+ cnt 1) nk p4) rest) c1))))))
+                    (t (values nil (sjson-node (cat "sjson: expected ',' or '}' in object at offset " (str p3))) p3 cache))))))))))))
+
+  ;; Enters the O(1)-stack deep JSON parser without widening parse-value's shallow fast-path frame.
+  (def- (parse-deep-entry v) ((s str) (i i64) (n i64) (depth i64) (cache (vec str))) -> (values bool v i64 (vec str))
+    (parse-deep-step s i n depth 0 (sjson-node nil) nil cache))
 
   ;; Parses one RFC 8259 JSON value at s[i..n) through a byte jump table and inline 32-bit literal loads.
   (def- (parse-value v) ((s str) (i i64) (n i64) (depth i64) (cache (vec str))) -> (values bool v i64 (vec str))
@@ -1283,16 +1291,12 @@
         (123
          (cond
            ((fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i cache))
-           ((fx>= depth 16)
-            (bind ((ok bool) (val any) (next i64) (c1 (vec str))) (parse-deep-step s i n depth 0 nil nil cache)
-              (values ok (sjson-node val) next c1)))
+           ((fx>= depth 16) (parse-deep-entry s i n depth cache))
            (t (parse-object s (fx+ i 1) n (fx+ depth 1) cache))))
         (91
          (cond
            ((fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i cache))
-           ((fx>= depth 16)
-            (bind ((ok bool) (val any) (next i64) (c1 (vec str))) (parse-deep-step s i n depth 0 nil nil cache)
-              (values ok (sjson-node val) next c1)))
+           ((fx>= depth 16) (parse-deep-entry s i n depth cache))
            (t (parse-array s (fx+ i 1) n (fx+ depth 1) cache))))
         (116
          (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828))
