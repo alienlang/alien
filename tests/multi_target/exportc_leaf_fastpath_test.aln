@@ -52,14 +52,14 @@
   (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
     (if (and (stringp v) (fx> (len v) 0)) v nil)))
 
-;; Exports that must get the TC-free leaf entry.
+;; Exports that must get the TC-free leaf entry (including Tier-1 f64 pure leaf `gen_fadd`).
 (def lfp-leaf-syms () -> (list str)
   (list "leaf_add1" "leaf_fma" "leaf_bitops" "leaf_id" "leaf_u64_id" "leaf_i32" "leaf_u32" "leaf_bool" "leaf_not"
-    "leaf_lt" "leaf_pick" "leaf_abs" "leaf_loop" "leaf_six" "leaf_shl" "leaf_void"))
+    "leaf_lt" "leaf_pick" "leaf_abs" "leaf_loop" "leaf_six" "leaf_shl" "leaf_void" "gen_fadd"))
 
 ;; Exports that must keep the general trampoline (non-fixnum return, f32, error, allocation, extern-c call).
 (def lfp-gen-syms () -> (list str)
-  (list "gen_nil" "gen_fadd" "gen_f32" "gen_err" "gen_alloc" "gen_reent"))
+  (list "gen_nil" "gen_f32" "gen_err" "gen_alloc" "gen_reent"))
 
 ;; Wave 4A-3 framed Tier-1 stack-arg leaf (`gen_seven`: 7 i64 args, 7th arg read-only from `0x10(%rbp)`).
 (def lfp-stk-syms () -> (list str)

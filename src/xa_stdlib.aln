@@ -1430,12 +1430,12 @@
           (bh (car b)))
       (cond
         ((eq ah bh)
-         (let ((at (cdr a))
-               (bt (cdr b)))
+         (let ((ta (cdr a))
+               (tb (cdr b)))
            (cond
-             ((eq at bt) 0)
-             ((and (stringp at) (stringp bt)) (xa-std-cmp-str at bt))
-             (t (xa-std-kcmp-loop (cons (cons at bt) nil))))))
+             ((eq ta tb) 0)
+             ((and (stringp ta) (stringp tb)) (xa-std-cmp-str ta tb))
+             (t (xa-std-kcmp-loop (cons (cons ta tb) nil))))))
         ((and (stringp ah) (stringp bh))
          (let ((c (xa-std-cmp-str ah bh)))
            (if (fx= c 0) (xa-std-kcmp-loop (cons (cons (cdr a) (cdr b)) nil)) c)))

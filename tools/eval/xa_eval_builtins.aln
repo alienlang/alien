@@ -2268,3 +2268,21 @@
         (cons (car p) (cons nt (cons (xae-mod-rw-expr (car tl) lex env) (cdr tl))))
         (cons (car p) (cons nt tl))))
     p))
+
+;; True when `xs` is a proper nil-terminated list.
+(def- xae-proper-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs) (xae-proper-list-p (cdr xs)))
+    (t nil)))
+
+;; Private stdlib key sorter (`xa-std-sort-keys`, matching the compiler's embedded sorter).
+(def xae-b-xa-std-sort-keys (args genv)
+  (let ((ks (xae-arity1 args "xa-std-sort-keys")))
+    (cond
+      ((not (xae-proper-list-p ks))
+       (xae-raise "xa-std-sort-keys expects a proper list"))
+      ((or (null ks) (null (cdr ks))) ks)
+      ((or (xae-genv-plain-maps-p genv) (not (xae-val-has-raw-loop ks (xae-eqt-new))))
+       (xa-std-sort-keys ks))
+      (t (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))))

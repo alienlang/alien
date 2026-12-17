@@ -1888,7 +1888,7 @@
       (xae-raise (cat "Trait error: forbidden internal compiler name " low
                       ": the __xat_ prefix is reserved for trait lowering"))
       (case (sym low)
-        ((xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try)
+        ((xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try xa-std-sort-keys)
          (xae-raise (cat "Reserved internal name: " (str nm))))
         (else t)))))
 
