@@ -1885,19 +1885,19 @@
   (let ((xfn (cat "xfn_" fn)))
     (list 'xa-air-mir-dump-v2 "m4b" nil
       (list 'air-module "m"
-        (list 'func fn '((x val) (y val)) '-> '(val val) '(attrs (conv raw-mv)) '(block entry () (ret x y)))
+        (list 'func fn '((x val) (y val)) '-> '(val val val val) '(attrs (conv raw-mv)) '(block entry () (ret x y x y)))
         (list 'func "caller" '((a val) (b val)) '-> '(val)
           (list 'block 'entry nil
-            (list '= '((r0 val) (r1 val)) (list 'call (list 'sym fsym) 'a 'b)
-              '(attr abi ((raw-mv) (params val val) (rets val val))))
+            (list '= '((r0 val) (r1 val) (r2 val) (r3 val)) (list 'call (list 'sym fsym) 'a 'b)
+              '(attr abi ((raw-mv) (params val val) (rets val val val val))))
             '(ret r1))))
       (list
         (list xfn 0 0 0
           (append (list (list 0 xfn) '(18 5) '(1 5 4) '(20 0) '(12 4 24))
-            (append body '((1 4 5) (19 5) (21))))
+            (append body '((4 1 7) (4 8 7) (1 4 5) (19 5) (21))))
           nil
           (list 'ev 1 (list 'air-fn fn)
-            '(tier2-v1 (sig (params val val) (rets val val) (raw-mv))
+            '(tier2-v1 (sig (params val val) (rets val val val val) (raw-mv))
                (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
         (list "xfn_caller" 1 32 0
           (list '(0 "xfn_caller") '(18 5) '(1 5 4) '(20 1) '(20 7)
