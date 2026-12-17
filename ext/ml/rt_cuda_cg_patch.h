@@ -169,7 +169,13 @@ static bool rt_cgp_load_api(const RtState *st, RtCgPatchApi *a) {
 /* Releases every host allocation of p and destroys its template graph (never the exec). */
 static void rt_cgp_free(RtState *st, RtCgPatch *p) {
     if (!p) return;
-    if (p->graph && st && st->cu.loaded && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(p->graph);
+    if (p->graph && st) {
+        if (st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuGraphDestroy) {
+            (void)st->cu.cuGraphDestroy(p->graph);
+        } else if (st->cu.is_capturing || st->cu.capture_stuck) {
+            (void)rt_cublas_defer_stuck_handle((void *)p->graph);
+        }
+    }
     for (int i = 0; i < p->n_nodes; ++i) {
         free(p->nodes[i].blob);
         free(p->nodes[i].argv);

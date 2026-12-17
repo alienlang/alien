@@ -12706,9 +12706,13 @@ static inline void rt_fa4_sm100_info(
 static inline void rt_fa4_sm100_shutdown(RtState *st, void *vfa4) {
     RtFlashFa4State *fs = (RtFlashFa4State *)vfa4;
     if (!fs) return;
-    if (st && st->cu.loaded && st->cu.cuModuleUnload) {
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (st && st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
         if (fs->cg2_mod) (void)st->cu.cuModuleUnload(fs->cg2_mod);
         if (fs->mod)     (void)st->cu.cuModuleUnload(fs->mod);
+    } else if (cap_blocked) {
+        if (fs->cg2_mod) (void)rt_cublas_defer_stuck_handle((void *)fs->cg2_mod);
+        if (fs->mod)     (void)rt_cublas_defer_stuck_handle((void *)fs->mod);
     }
     if (fs->cu_lib) dlclose(fs->cu_lib);
     free(fs);

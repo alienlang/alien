@@ -694,7 +694,7 @@ def write_scorecard(args: argparse.Namespace) -> int:
     gcc_ver = m_gcc.group(1)
     clg_ver = m_clg.group(1)
 
-    # Verify all 25 expected live GPU 0 edge repros with zero [EDGE FAIL] lines and validated non-negative numeric bounds.
+    # Verify all 29 expected live GPU 0 edge repros with zero [EDGE FAIL] lines and validated non-negative numeric bounds.
     if re.search(r"\[EDGE FAIL\]", edge_txt):
         raise RuntimeError("sdpa_edge_repro.log contains [EDGE FAIL]")
     edge_seen: List[str] = []

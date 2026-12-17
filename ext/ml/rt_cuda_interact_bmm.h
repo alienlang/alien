@@ -428,36 +428,44 @@ static void rt_cuda_interact_bmm_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     if (!st || !st->cu.interact_bmm) return;
     RtInteractBmmState *bs = (RtInteractBmmState *)st->cu.interact_bmm;
-    if (st->cu.loaded && st->cu.cuMemFree_v2) {
-        if (bs->scratch_ptr) {
-            (void)st->cu.cuMemFree_v2(bs->scratch_ptr);
-            bs->scratch_ptr = 0;
-            bs->scratch_bytes = 0;
-        }
-        for (int i = 0; i < bs->n_retired; ++i) {
-            if (bs->retired_ptrs[i]) {
-                (void)st->cu.cuMemFree_v2(bs->retired_ptrs[i]);
-                bs->retired_ptrs[i] = 0;
-            }
-        }
-        bs->n_retired = 0;
-        for (int i = 0; i < bs->n_gws; ++i) {
-            if (bs->gws[i].ptr) (void)st->cu.cuMemFree_v2(bs->gws[i].ptr);
-            bs->gws[i].ptr = 0;
-        }
-        bs->n_gws = 0;
-        for (int i = 0; i < bs->n_gretired; ++i) {
-            if (bs->gretired[i]) (void)st->cu.cuMemFree_v2(bs->gretired[i]);
-            bs->gretired[i] = 0;
-        }
-        bs->n_gretired = 0;
+    bool dev_free_ok = st->cu.loaded && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->cu.capture_stuck;
+    if (bs->scratch_ptr) {
+        if (dev_free_ok) (void)st->cu.cuMemFree_v2(bs->scratch_ptr);
+        bs->scratch_ptr = 0;
+        bs->scratch_bytes = 0;
     }
-    if (bs->scratch_ev && st->cu.loaded && st->cu.cuEventDestroy_v2) {
-        (void)st->cu.cuEventDestroy_v2(bs->scratch_ev);
-        bs->scratch_ev = NULL;
+    for (int i = 0; i < bs->n_retired; ++i) {
+        if (bs->retired_ptrs[i]) {
+            if (dev_free_ok) (void)st->cu.cuMemFree_v2(bs->retired_ptrs[i]);
+            bs->retired_ptrs[i] = 0;
+        }
     }
-    if (bs->mod && st->cu.loaded && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(bs->mod);
+    bs->n_retired = 0;
+    for (int i = 0; i < bs->n_gws; ++i) {
+        if (bs->gws[i].ptr && dev_free_ok) (void)st->cu.cuMemFree_v2(bs->gws[i].ptr);
+        bs->gws[i].ptr = 0;
+    }
+    bs->n_gws = 0;
+    for (int i = 0; i < bs->n_gretired; ++i) {
+        if (bs->gretired[i] && dev_free_ok) (void)st->cu.cuMemFree_v2(bs->gretired[i]);
+        bs->gretired[i] = 0;
+    }
+    bs->n_gretired = 0;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (bs->scratch_ev) {
+        if (st->cu.loaded && !cap_blocked && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(bs->scratch_ev);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)bs->scratch_ev);
+        }
+    }
+    bs->scratch_ev = NULL;
+    if (bs->mod) {
+        if (st->cu.loaded && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(bs->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)bs->mod);
+        }
         bs->mod = NULL;
     }
     free(bs);
@@ -607,14 +615,14 @@ static bool rt_cuda_interact_bmm_graph_scratch(RtState *st, RtInteractBmmState *
         while (alloc < need_bytes && alloc <= SIZE_MAX / 2u) alloc *= 2u;
         if (alloc < need_bytes) alloc = need_bytes;
         CUresult r = rt_cuda_mem_alloc_cap_safe(st, &ptr, alloc);
-        if ((r != CUDA_SUCCESS || !ptr) && alloc != need_bytes) {
+        if (!st->poisoned && (r != CUDA_SUCCESS || !ptr) && alloc != need_bytes) {
             alloc = (need_bytes + 255u) & ~(size_t)255u;
             if (alloc < need_bytes) alloc = need_bytes;
             ptr = 0;
             r = rt_cuda_mem_alloc_cap_safe(st, &ptr, alloc);
         }
         if (r != CUDA_SUCCESS || !ptr) {
-            if (errcode) strcpy(errcode, "ERR_OOM");
+            if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
             if (errbuf && errsz > 0)
                 snprintf(errbuf, errsz, "interact_bmm graph scratch alloc (%zu bytes) failed: %d", alloc, r);
             return false;

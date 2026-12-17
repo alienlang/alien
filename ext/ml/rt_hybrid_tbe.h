@@ -243,15 +243,20 @@ static void ht_release(RtState *st, HtTable *t) {
     /* On failed CUDA teardown, never explicitly release memory potentially
      * still used by DMA. Leave it owned by the retiring CUDA context. Neither
      * backing map below is ever handed to CUDA. */
-    if (st->is_cuda && st->cu.loaded && !st->poisoned && !t->pending) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked && !t->pending) {
         if (t->gpu_cache) (void)st->cu.cuMemFree_v2(t->gpu_cache);
         if (t->gpu_stage) (void)st->cu.cuMemFree_v2(t->gpu_stage);
         if (t->ready) (void)st->cu.cuEventDestroy_v2(t->ready);
         if (t->stage) {
             RtCudaStreamsState *ss = st->streams_state;
-            (void)ss->cuMemFreeHost(t->stage);
+            if (ss && ss->cuMemFreeHost) (void)ss->cuMemFreeHost(t->stage);
         }
-    } else if (!st->is_cuda) free(t->stage);
+    } else if (!st->is_cuda) {
+        free(t->stage);
+    } else if (cap_blocked && t->stage) {
+        (void)rt_cublas_defer_stuck_handle(t->stage);
+    }
     ht_close_map(&t->weights);
     ht_close_map(&t->accum);
     free(t->cpu_cache);
@@ -376,24 +381,28 @@ static void ht_shutdown(RtState *st) {
     if (!hs) return;
     char code[64], msg[256];
     HtError e = {code, msg, sizeof(msg)};
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     bool pending = false;
     for (int i = 0; i < HT_MAX_TABLES; ++i) {
         HtTable *t = &hs->tables[i];
         if (!t->id) continue;
-        if (!st->poisoned && (!st->is_cuda || st->cu.loaded)) (void)ht_flush(st, t, e);
+        if (!st->poisoned && (!st->is_cuda || (st->cu.loaded && !cap_blocked))) (void)ht_flush(st, t, e);
         pending |= t->pending;
         ht_release(st, t);
     }
     /* Every table transfer was drained via its ready event above. Index
      * transfers wait before returning to the dispatcher, or poison it. */
-    if (st->is_cuda && st->cu.loaded && !st->poisoned && !pending) {
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked && !pending) {
         RtCudaStreamsState *ss = st->streams_state;
-        if (hs->indices && ss) (void)ss->cuMemFreeHost(hs->indices);
+        if (hs->indices && ss && ss->cuMemFreeHost) (void)ss->cuMemFreeHost(hs->indices);
         if (hs->producer) (void)st->cu.cuEventDestroy_v2(hs->producer);
         if (hs->indices_ready) (void)st->cu.cuEventDestroy_v2(hs->indices_ready);
         if (hs->index_stream) (void)st->cu.cuStreamDestroy_v2(hs->index_stream);
         if (hs->transfer) (void)st->cu.cuStreamDestroy_v2(hs->transfer);
         if (hs->module) (void)st->cu.cuModuleUnload(hs->module);
+    } else if (cap_blocked) {
+        if (hs->indices) (void)rt_cublas_defer_stuck_handle(hs->indices);
+        if (hs->module) (void)rt_cublas_defer_stuck_handle((void *)hs->module);
     }
     free(hs);
     st->hybrid_tbe_state = NULL;

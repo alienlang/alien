@@ -7466,8 +7466,11 @@ typedef struct {
 static RtOmniState g_rt_omni_state = {0};
 
 static void rt_omni_shutdown(RtState *st) {
-    if (g_rt_omni_state.mod && st && st->is_cuda && st->cu.loaded && st->cu.cuModuleUnload) {
+    if (g_rt_omni_state.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
         (void)st->cu.cuModuleUnload(g_rt_omni_state.mod);
+    } else if (g_rt_omni_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_rt_omni_state.mod);
     }
     memset(&g_rt_omni_state, 0, sizeof(g_rt_omni_state));
 }

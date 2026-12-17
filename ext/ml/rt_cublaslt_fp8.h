@@ -2319,29 +2319,44 @@ static inline void rt_fp8_lt_engine_free(RtState *st, RtFp8LtEngine *eng) {
         if (eng->fp8_pref) lt->pref_destroy(eng->fp8_pref);
         if (eng->fp8_no_ws_pref) lt->pref_destroy(eng->fp8_no_ws_pref);
     }
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool dev_ok = st && st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuMemFree_v2 != NULL;
     for (int i = 0; i < eng->n_streams; ++i) {
-        if (eng->streams[i].workspace) st->cu.cuMemFree_v2(eng->streams[i].workspace);
-        rt_fp8_free_scratch_list(st, eng->streams[i].scratch);
+        if (dev_ok && eng->streams[i].workspace) st->cu.cuMemFree_v2(eng->streams[i].workspace);
+        if (dev_ok) rt_fp8_free_scratch_list(st, eng->streams[i].scratch);
+        else rt_fp8_free_host_scratch_list(eng->streams[i].scratch);
     }
     for (int i = 0; i < RT_MAX_CGRAPHS; ++i) {
-        if (eng->graph_ws[i]) st->cu.cuMemFree_v2(eng->graph_ws[i]);
-        rt_fp8_free_scratch_list(st, eng->graph_scratch[i]);
+        if (dev_ok && eng->graph_ws[i]) st->cu.cuMemFree_v2(eng->graph_ws[i]);
+        if (dev_ok) rt_fp8_free_scratch_list(st, eng->graph_scratch[i]);
+        else rt_fp8_free_host_scratch_list(eng->graph_scratch[i]);
     }
     for (int i = 0; i < eng->n_ext_graph_ws; ++i) {
-        if (eng->ext_graph_ws[i].workspace) st->cu.cuMemFree_v2(eng->ext_graph_ws[i].workspace);
-        rt_fp8_free_scratch_list(st, eng->ext_graph_ws[i].scratch);
+        if (dev_ok && eng->ext_graph_ws[i].workspace) st->cu.cuMemFree_v2(eng->ext_graph_ws[i].workspace);
+        if (dev_ok) rt_fp8_free_scratch_list(st, eng->ext_graph_ws[i].scratch);
+        else rt_fp8_free_host_scratch_list(eng->ext_graph_ws[i].scratch);
     }
     for (int i = 0; i < eng->n_spare_graph_ws; ++i) {
-        if (eng->spare_graph_ws[i]) st->cu.cuMemFree_v2(eng->spare_graph_ws[i]);
+        if (dev_ok && eng->spare_graph_ws[i]) st->cu.cuMemFree_v2(eng->spare_graph_ws[i]);
     }
     for (int i = 0; i < eng->n_spare_graph_scratch; ++i) {
-        rt_fp8_free_scratch_list(st, eng->spare_graph_scratch[i]);
+        if (dev_ok) rt_fp8_free_scratch_list(st, eng->spare_graph_scratch[i]);
+        else rt_fp8_free_host_scratch_list(eng->spare_graph_scratch[i]);
     }
-    rt_fp8_free_scratch_list(st, eng->plan_scratch);
-    rt_fp8_free_scratch_list(st, eng->retired_scratch);
-    if (eng->ev_start && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_start);
-    if (eng->ev_stop && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_stop);
-    if (eng->aux_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(eng->aux_mod);
+    if (dev_ok) {
+        rt_fp8_free_scratch_list(st, eng->plan_scratch);
+        rt_fp8_free_scratch_list(st, eng->retired_scratch);
+    } else {
+        rt_fp8_free_host_scratch_list(eng->plan_scratch);
+        rt_fp8_free_host_scratch_list(eng->retired_scratch);
+    }
+    if (!cap_blocked && st && st->cu.loaded && !st->poisoned) {
+        if (eng->ev_start && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_start);
+        if (eng->ev_stop && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_stop);
+        if (eng->aux_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(eng->aux_mod);
+    } else if (cap_blocked && eng->aux_mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)eng->aux_mod);
+    }
     memset(eng, 0, sizeof(*eng));
 }
 

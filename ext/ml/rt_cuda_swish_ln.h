@@ -21252,9 +21252,13 @@ static inline int rt_cuda_swish_ln_fast_idx(int64_t D) {
 
 static inline void rt_cuda_swish_ln_free(RtState *st, RtSwishLnState *ss) {
     if (!ss) return;
-    if (st && st->cu.cuModuleUnload) {
-        if (ss->mod_sm89) st->cu.cuModuleUnload(ss->mod_sm89);
-        if (ss->mod_sm80) st->cu.cuModuleUnload(ss->mod_sm80);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    if (st && st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+        if (ss->mod_sm89) (void)st->cu.cuModuleUnload(ss->mod_sm89);
+        if (ss->mod_sm80) (void)st->cu.cuModuleUnload(ss->mod_sm80);
+    } else if (cap_blocked) {
+        if (ss->mod_sm89) (void)rt_cublas_defer_stuck_handle((void *)ss->mod_sm89);
+        if (ss->mod_sm80) (void)rt_cublas_defer_stuck_handle((void *)ss->mod_sm80);
     }
     memset(ss, 0, sizeof(*ss));
 }

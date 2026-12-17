@@ -249,7 +249,12 @@ static int rt_cuda_qwen3_tp8_try_dispatch(RtState *st, const char *verb, char **
 
 /* Session teardown: unloads the EP module. */
 static void rt_q3ep_cleanup(RtState *st) {
-    if (g_q3ep.mod && st && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_q3ep.mod);
+    if (g_q3ep.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)st->cu.cuModuleUnload(g_q3ep.mod);
+    } else if (g_q3ep.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)g_q3ep.mod);
+    }
     memset(&g_q3ep, 0, sizeof(g_q3ep));
 }
 
