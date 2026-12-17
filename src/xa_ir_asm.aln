@@ -119,7 +119,8 @@
     ((equal op "vpblendvb-yyyy") 278)
     ((equal op "vminpd-yyy") 289)
     ((equal op "vmaxpd-yyy") 290)
-    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|"))))
+    ((equal op "vfmadd213pd-zzz") 304)
+    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|vmovupd-zm:291|vmovupd-mz:292|vbroadcastsd-zx:293|vbroadcastsd-zm:294|vmovapd-zz:295|vaddpd-zzz:296|vsubpd-zzz:297|vmulpd-zzz:298|vdivpd-zzz:299|vsqrtpd-zz:300|vminpd-zzz:301|vmaxpd-zzz:302|vfmadd231pd-zzz:303|"))))
 
 ;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 (def xa-op-id (op) -> i64
@@ -587,6 +588,9 @@
 ;; Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
 (def xa-ymm-name ((r i64)) -> str (cat "ymm" (str r)))
 
+;; Format a ZMM AVX-512 register index as its Intel/GAS name (zmm0..zmm15).
+(def xa-zmm-name ((r i64)) -> str (cat "zmm" (str r)))
+
 ;; Map a canonical x86-64 condition-code mnemonic (o/no/b/ae/e/ne/be/a/s/ns/l/ge/le/g) to its 4-bit opcode nibble 0..15; fail closed on any other string.
 (def xa-cc-code ((cc str)) -> i64
   (if (fx= (len cc) 0) (error "xa-cc-code: empty condition code")
@@ -961,7 +965,8 @@
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
         164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 192 193 194 195 196 197
         198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
-        249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290)
+        249 250 251 252 253 254 255 256 257 258 259 262 264 265 268 269 270 273 274 275 276 277 278 289 290
+        291 292 293 294 295 296 297 298 299 300 301 302 303 304)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272
@@ -1363,12 +1368,12 @@
   (let ((op (car ins)))
     (case op
       ((2 135 143 245 38 261) (list (nth 2 ins) (nth 3 ins) (case op (2 8) ((135 261) 4) ((143 245) 2) (else 1)) 0))
-      ((81 95 97 106 111 114 121 126 127 134 171)
-       (list (nth 2 ins) (nth 3 ins) (case op ((106 121 127) 32) ((81 97 134 171) 16) ((114 126) 4) (else 8)) 0))
+      ((81 95 97 106 111 114 121 126 127 134 171 291 294)
+       (list (nth 2 ins) (nth 3 ins) (case op (291 64) ((106 121 127) 32) ((81 97 134 171) 16) ((114 126) 4) (else 8)) 0))
       (3 (list (nth 1 ins) (nth 2 ins) 8 1))
       (142 (list (nth 1 ins) (nth 2 ins) 8 (if (or (equal (nth 3 ins) 7) (fx= (fxand (nth 3 ins) 7) 0)) 1 2)))
-      ((39 136 144 96 98 107 115 122 128 151)
-       (list (nth 1 ins) (nth 2 ins) (case op (39 1) (144 2) ((136 115) 4) (96 8) ((98 151) 16) (else 32)) 2))
+      ((39 136 144 96 98 107 115 122 128 151 292)
+       (list (nth 1 ins) (nth 2 ins) (case op (39 1) (144 2) ((136 115) 4) (96 8) ((98 151) 16) (292 64) (else 32)) 2))
       ((72 73 74) (list (nth 1 ins) (nth 2 ins) 8 3)) ((14 288) (list (nth 2 ins) (nth 3 ins) 0 4))
       ((40 42 44 187 196 197 210 120 148 246 247 287) (list (nth 2 ins) nil nil 5))
       ((41 43 45 188 190 211 248) (list (nth 1 ins) nil nil 5)) (else nil))))
@@ -1388,7 +1393,8 @@
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
       164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195
       198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
-      239 240 241 242 249 250 251 252 253 254 255 256 257 258 262 264 265 268 269 270 273 274 275 276 277 278 289 290)
+      239 240 241 242 249 250 251 252 253 254 255 256 257 258 262 264 265 268 269 270 273 274 275 276 277 278 289 290
+      291 292 293 294 295 296 297 298 299 300 301 302 303 304)
      nil)
     (else 'unk)))
 
@@ -2037,6 +2043,7 @@
   (let ((op (car ins)))
     (cond ((fx< op 70) (xa-gas-inst-low op ins)) ((fx< op 120) (xa-gas-inst-mid op ins))
           ((and (fx>= op 279) (fx<= op 288)) (xa-gas-alu32 op ins))
+          ((and (fx>= op 291) (fx<= op 304)) (xa-gas-evex-zmm op ins))
           ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278))) (xa-gas-avx2-int op ins)) (t (xa-gas-inst-high op ins)))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -2067,14 +2074,14 @@
     (xa-cat5 pfx (xa-xmm-name (nth 1 ins)) (cat ", " ptr) m "\n")))
 
 ;; Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
-;; movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+;; movupd / movdqu (xmmword, kinds 0 / 1), vmovupd / vmovdqu (ymmword, kinds 2 / 3), or EVEX vmovupd (zmmword, kind 4).
 (def xa-gas-vsib (ins)
   (let* ((st-p (fx= (car ins) 211)) (k (nth 6 ins)) (r (if st-p (nth 3 ins) (nth 1 ins)))
-         (rn (if (fx>= k 2) (xa-ymm-name r) (xa-xmm-name r)))
-         (m (cat (if (fx>= k 2) "ymmword ptr " "xmmword ptr ")
+         (rn (cond ((fx= k 4) (xa-zmm-name r)) ((fx>= k 2) (xa-ymm-name r)) (t (xa-xmm-name r))))
+         (m (cat (cond ((fx= k 4) "zmmword ptr ") ((fx>= k 2) "ymmword ptr ") (t "xmmword ptr "))
                  (xa-gas-idxmem-disp (if st-p (nth 1 ins) (nth 2 ins)) (if st-p (nth 2 ins) (nth 3 ins))
                    (fxshl 1 (nth 5 ins)) (nth 4 ins))))
-         (mn (case k (0 "  movupd ") (1 "  movdqu ") (2 "  vmovupd ") (else "  vmovdqu "))))
+         (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (else "  vmovdqu "))))
     (if st-p (xa-cat5 mn m ", " rn "\n") (xa-cat5 mn rn ", " m "\n"))))
 
 ;; Render an indexed SIB register-to-memory store with optional displacement in GAS.
@@ -2220,4 +2227,86 @@
     ((285 286) (xa-cat5 (if (fx= op 285) "  shl " "  shr ") (xa-reg32-name (nth 1 ins)) ", " (str (nth 2 ins)) "\n"))
     (287 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
     (288 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; True when `disp` fits EVEX compressed `disp8 * (1 << sh)` (`sh = 6` -> `N = 64` for zmm `vmovupd`, `sh = 3` -> `N = 8` for `vbroadcastsd`).
+(def xa-evex-disp8-p ((disp i64) (sh i64)) -> bool
+  (and (fx= (fxand disp (fx- (fxshl 1 sh) 1)) 0) (>= disp (fx- 0 (fxshl 128 sh))) (<= disp (fxshl 127 sh))))
+
+;; Byte length of the EVEX ModR/M(+SIB)+disp tail for `[base + disp]` with compressed displacement shift `sh`.
+(def xa-evex-mem-tail-len ((base i64) (disp i64) (sh i64)) -> i64
+  (let* ((bl (xa-reg-lo base)) (sib (if (fx= bl 4) 1 0)))
+    (cond ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 1 sib)) ((xa-evex-disp8-p disp sh) (fx+ 2 sib)) (t (fx+ 5 sib)))))
+
+;; Byte length of the EVEX ModR/M+SIB+disp tail for `[base + idx*2^sc + disp]` with compressed displacement shift `sh`.
+(def xa-evex-sib-tail-len ((base i64) (disp i64) (sh i64)) -> i64
+  (cond ((and (fx= disp 0) (not (fx= (xa-reg-lo base) 5))) 2) ((xa-evex-disp8-p disp sh) 3) (t 6)))
+
+;; Build EVEX P0 byte for `zmm0..zmm15` (`R' = 1`, `mm` in `1..2`, `x = 0` when no SIB index).
+(def xa-evex-p0 ((mm i64) (r i64) (x i64) (b i64)) -> i64
+  (fxor (fx+ 16 mm)
+    (fxor (fxshl (fx- 1 (xa-reg-hi r)) 7) (fxor (fxshl (fx- 1 (xa-reg-hi x)) 6) (fxshl (fx- 1 (xa-reg-hi b)) 5)))))
+
+;; Emit EVEX ModR/M + optional rsp/r12 SIB + disp0 / compressed disp8*2^sh / disp32 tail.
+(def xa-enc-evex-mem-tail-raw ((rl i64) (bl i64) (disp i64) (sh i64) acc)
+  (let ((hassib (fx= bl 4)))
+    (cond
+      ((and (fx= disp 0) (not (fx= bl 5)))
+       (let ((mrm (xa-modrm 0 rl bl))) (if hassib (cons (xa-pk2 mrm 36) acc) (cons (xa-pk1 mrm) acc))))
+      ((xa-evex-disp8-p disp sh)
+       (let ((mrm (xa-modrm 1 rl bl)) (d8 (fxand (fxshr disp sh) 255)))
+         (if hassib (cons (xa-pk3 mrm 36 d8) acc) (cons (xa-pk2 mrm d8) acc))))
+      (t
+       (let ((d32 (xa-chk-i32 disp "evex-disp32")) (mrm (xa-modrm 2 rl bl)))
+         (if hassib (cons (xa-pk2-u32 mrm 36 d32) acc) (cons (xa-pk1-u32 mrm d32) acc)))))))
+
+;; Emit EVEX ModR/M + SIB + disp0 / compressed disp8*2^sh / disp32 tail for `[base + idx*2^sc + disp]`.
+(def xa-enc-evex-sib-tail-raw ((rl i64) (b i64) (i i64) (sc i64) (disp i64) (sh i64) acc)
+  (let* ((bl (xa-reg-lo b)) (sib (fx+ (fx+ (fx* sc 64) (fx* (xa-reg-lo i) 8)) bl)))
+    (cond
+      ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) acc))
+      ((xa-evex-disp8-p disp sh) (cons (xa-pk3 (xa-modrm 1 rl 4) sib (fxand (fxshr disp sh) 255)) acc))
+      (t (cons (xa-pk-u32 (xa-chk-i32 disp "evex-sib-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) acc))))))
+
+;; Exact byte length of 512-bit AVX-512F EVEX `f64` opcodes `291..304`.
+(def xa-evex-zmm-size (ins) -> i64
+  (case (car ins)
+    ((291 294) (fx+ 5 (xa-evex-mem-tail-len (nth 2 ins) (nth 3 ins) (if (fx= (car ins) 294) 3 6))))
+    (292 (fx+ 5 (xa-evex-mem-tail-len (nth 1 ins) (nth 2 ins) 6)))
+    (else 6)))
+
+;; Encode 512-bit AVX-512F EVEX `f64` opcodes `291..304` (`zmm0..zmm15`, `W=1`, `LL=10`, `pp=66`, unmasked).
+(def xa-enc-evex-zmm-raw (op ins acc)
+  (case op
+    ((291 294)
+     (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (b (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
+            (bc (fx= op 294)) (hdr (xa-pk5 98 (xa-evex-p0 (if bc 2 1) d 0 b) 253 72 (if bc 25 16))))
+       (xa-enc-evex-mem-tail-raw (xa-reg-lo d) (xa-reg-lo b) (nth 3 ins) (if bc 3 6) (cons hdr acc))))
+    (292
+     (let* ((b (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s (xa-chk-reg16 (nth 3 ins) "evex-zmm"))
+            (hdr (xa-pk5 98 (xa-evex-p0 1 s 0 b) 253 72 17)))
+       (xa-enc-evex-mem-tail-raw (xa-reg-lo s) (xa-reg-lo b) (nth 2 ins) 6 (cons hdr acc))))
+    ((293 295 300)
+     (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
+            (mm (if (fx= op 293) 2 1)) (opc (case op (293 25) (295 40) (else 81))))
+       (cons (xa-pk6 98 (xa-evex-p0 mm d 0 s) 253 72 opc (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))) acc)))
+    ((296 297 298 299 301 302 303 304)
+     (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s1 (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
+            (s2 (xa-chk-reg16 (nth 3 ins) "evex-zmm")) (mm (if (fx>= op 303) 2 1))
+            (opc (case op (296 88) (297 92) (298 89) (299 94) (301 93) (302 95) (303 184) (else 168))))
+       (cons (xa-pk6 98 (xa-evex-p0 mm d 0 s2) (fxor 133 (fxshl (fx- 15 s1) 3)) 72 opc (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc)))
+    (else (xa-x64-mir-unknown-err op))))
+
+;; Render Intel-syntax GAS lines for 512-bit AVX-512F EVEX `f64` opcodes `291..304` (`zmm0..zmm15`).
+(def xa-gas-evex-zmm (op ins) -> str
+  (case op
+    (291 (xa-cat5 "  vmovupd " (xa-zmm-name (nth 1 ins)) ", zmmword ptr " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+    (292 (xa-gas-mr "  vmovupd zmmword ptr " (nth 1 ins) (nth 2 ins) (xa-zmm-name (nth 3 ins))))
+    (293 (xa-cat5 "  vbroadcastsd " (xa-zmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+    (294 (xa-cat5 "  vbroadcastsd " (xa-zmm-name (nth 1 ins)) ", qword ptr " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+    ((295 300) (xa-cat5 (if (fx= op 295) "  vmovapd " "  vsqrtpd ") (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) "\n"))
+    ((296 297 298 299 301 302 303 304)
+     (xa-cat5 (case op (296 "  vaddpd ") (297 "  vsubpd ") (298 "  vmulpd ") (299 "  vdivpd ")
+                (301 "  vminpd ") (302 "  vmaxpd ") (303 "  vfmadd231pd ") (else "  vfmadd213pd "))
+       (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) (xa-cat3 ", " (xa-zmm-name (nth 3 ins)) "\n")))
     (else (xa-x64-mir-unknown-err op))))

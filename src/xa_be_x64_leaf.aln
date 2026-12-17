@@ -876,6 +876,7 @@
       ((or (fx< dx 0) (fx< sx 0)) nil)
       ((fx= tb 16) (xa-be-x64-emit (list 209 dx sx) st))
       ((and (fx= tb 32) (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64")) (xa-be-x64-emit (list 214 dx sx) st))
+      ((and (fx= tb 64) (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64")) (xa-be-x64-emit (list 300 dx sx) st))
       (t nil))))
 
 ;; Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
@@ -973,62 +974,78 @@
       ;; 256-bit -> 128-bit `v.extract` supports spilled 16-byte dsts via `pick-xmm-temp` + save/rest in `xa_be_x64_isel_c`.
       ((and (equal opstr "v.extract") (pairp d0-ty) (eq (car d0-ty) 'vec) (fx= (xa-be-x64-v-bytes d0-ty) 16))
        (let ((k (if (and (pairp rem) (pairp (cdr rem))) (xa-air-v-op-arg1 (nth 1 rem)) -1)))
-         (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)
-             (not (or (equal k 0) (equal k 1))))))
+         (or (not (pairp rem)) (not (fx= (xa-be-x64-v-bytes (xa-air-v-op-type (car rem) valtbl)) 32))
+             (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0) (not (or (equal k 0) (equal k 1))))))
       ;; 256-bit `v.movemask` lowers natively only for i8/i32/f64 lanes with a register-resident YMM source.
       ((equal opstr "v.movemask")
-       (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)
+       (or (not (pairp rem)) (not (fx= (xa-be-x64-v-bytes (xa-air-v-op-type (car rem) valtbl)) 32))
+           (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)
            (let ((ety (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type (car rem) valtbl)))))
              (not (or (equal ety "i8") (equal ety "i32") (equal ety "f64"))))))
       ((and (pairp ds) (fx= (xa-be-x64-ra-op-xmm (list 'var (xa-air-v-dst-name (car ds))) vmap loc-map) -1)) t)
-      ((equal opstr "v.load") (xa-be-x64-wide-mem-bad-p rem (cdr (cdr rem)) vmap loc-map))
+      ((equal opstr "v.load")
+       (let ((tb (xa-be-x64-v-bytes d0-ty)))
+         (or (and (not (fx= tb 32)) (not (and (fx= tb 64) (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64"))))
+             (xa-be-x64-wide-mem-bad-p rem (cdr (cdr rem)) vmap loc-map))))
       ((equal opstr "v.store")
-       (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
-           (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map)))
+       (let* ((vty
+                (cond
+                  (has-ty (xa-air-v-op-arg1 (car args)))
+                  ((pairp (cdr (cdr rem)))
+                   (xa-air-v-op-type (nth 2 rem) valtbl))
+                  (t nil)))
+              (tb (xa-be-x64-v-bytes vty)))
+         (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
+             (and (not (fx= tb 32)) (not (and (fx= tb 64) (equal (nth 0 (xa-be-x64-vec-info vty)) "f64"))))
+             (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map))))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
            (equal opstr "v.min") (equal opstr "v.max")
            (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.xor") (equal opstr "v.or")
            (equal opstr "v.and"))
        (or (not (pairp (cdr args))) (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
-           (null (xa-be-x64-v-binop-opc opstr (nth 0 (xa-be-x64-vec-info d0-ty)) 32))))
+           (null (xa-be-x64-v-binop-opc opstr (nth 0 (xa-be-x64-vec-info d0-ty)) (xa-be-x64-v-bytes d0-ty)))))
       ((equal opstr "v.umulhs")
-       (or (not (fx= (xa-list-len args) 3))
+       (or (not (fx= (xa-list-len args) 3)) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
            (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
            (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32"))))
       ((or (equal opstr "v.shr") (equal opstr "v.shl"))
-       (or (not (fx= (xa-list-len args) 2))
+       (or (not (fx= (xa-list-len args) 2)) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
            (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32"))))
       ((equal opstr "v.fma")
-       (or (not (pairp (cdr (cdr args))))
-           (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
-           (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
-           (fx< (xa-be-x64-ra-op-xmm (nth 2 args) vmap loc-map) 0)
-           (not (or (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64")
-                    (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f32")))))
-      ((equal opstr "v.sqrt") (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
+       (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
+         (or (not (pairp (cdr (cdr args))))
+             (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
+             (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
+             (fx< (xa-be-x64-ra-op-xmm (nth 2 args) vmap loc-map) 0)
+             (not (or (and (fx= tb 64) (equal ety "f64"))
+                      (and (fx= tb 32) (or (equal ety "f64") (equal ety "f32"))))))))
+      ((equal opstr "v.sqrt")
+       (let ((tb (xa-be-x64-v-bytes d0-ty)))
+         (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)
+             (not (and (or (fx= tb 32) (fx= tb 64)) (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64"))))))
       ((equal opstr "v.pack")
-       (or (not (pairp (cdr rem))) (fx< (xa-be-x64-ra-op-xmm (nth 0 rem) vmap loc-map) 0)
+       (or (not (pairp (cdr rem))) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
+           (fx< (xa-be-x64-ra-op-xmm (nth 0 rem) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 rem) vmap loc-map) 0)))
       ((equal opstr "v.extract")
-       (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
+       (or (not (pairp rem)) (not (fx= (xa-be-x64-v-bytes (xa-air-v-op-type (car rem) valtbl)) 32))
+           (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
       ((equal opstr "v.broadcast") (xa-be-x64-wide-bcast-bad-p rem d0-ty vmap loc-map))
       (t t))))
 
-;; True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
-;; under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
-;; `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
-;; variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
-;; general register.
+;; True when a 256/512-bit `v.broadcast` of `(car rem)` into `d0-ty` has no register-resident lowering.
 (def xa-be-x64-wide-bcast-bad-p (rem d0-ty vmap loc-map)
   (if (not (pairp rem))
     t
     (let* ((src (car rem))
            (tag (xa-air-v-op-tag src))
+           (tb (xa-be-x64-v-bytes d0-ty))
            (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
       (cond
+        ((and (not (fx= tb 32)) (not (and (fx= tb 64) (equal ety "f64")))) t)
         ((or (and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 src) 0)) (and (eq tag 'imm-f) (equal (xa-air-v-op-arg1 src) "0.0")))
          nil)
         ((equal ety "f64") (not (or (eq tag 'var) (eq tag 'imm-f))))
@@ -1049,17 +1066,17 @@
       (null (xa-be-x64-v-mem-form (xa-be-x64-ra-op-gpr ob vmap loc-map) (xa-be-x64-ra-op-gpr oo vmap loc-map)
               (eq (xa-air-v-op-tag ob) 'var) (xa-air-v-op-tag oo) oimm d0)))))
 
-;; True when some 256-bit value of AIR-L function `air-fn` (a block parameter included, which moves on edges as a
-;; "ymmN" register) is placed outside the vector registers, or some 256-bit instruction has no register-resident
-;; lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`): a dual-width AVX2 function must then
-;; drop its 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing to compile.
+;; True when some wide (256/512-bit) value of AIR-L function `air-fn` (a block parameter included, which moves on edges
+;; as a "ymmN" register for 256-bit and fails closed for 512-bit) is placed outside the vector registers, or some wide
+;; instruction has no register-resident lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`):
+;; a multi-tier AVX-512/AVX2 function drops its 512-bit then 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing.
 (def xa-be-x64-wide-unlowered-p (air-fn vmap loc-map)
   (let ((blocks (xa-air-fn-blocks air-fn))
         (valtbl (xa-air-fn-valtbl air-fn)))
     (or (xa-be-x64-wide-spill-loop (if (null valtbl) nil (map-keys valtbl)) valtbl vmap loc-map)
         (xa-be-x64-wide-unlowered-blks blocks 0 (vec-len blocks) valtbl vmap loc-map))))
 
-;; True when a 256-bit value among the names `ns` has a location outside the vector registers.
+;; True when a wide (256/512-bit) value among the names `ns` has a location outside the vector registers.
 (def- xa-be-x64-wide-spill-loop (ns valtbl vmap loc-map)
   (cond
     ((null ns) nil)
@@ -1068,11 +1085,16 @@
      t)
     (t (xa-be-x64-wide-spill-loop (cdr ns) valtbl vmap loc-map))))
 
+;; True when any block parameter in `ps` is wider than 32 bytes (512-bit ZMM values are not moved across block edges).
+(def- xa-be-x64-wide-bparams-bad-p (ps)
+  (cond ((null ps) nil) ((fx> (xa-be-x64-v-bytes (xa-air-v-param-type (car ps))) 32) t) (t (xa-be-x64-wide-bparams-bad-p (cdr ps)))))
+
 ;; Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
 (def- xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)
   (cond
     ((fx>= b nb) nil)
-    ((xa-be-x64-wide-unlowered-insts (xa-air-blk-insts (vec-ref blocks b)) 0 valtbl vmap loc-map) t)
+    ((or (xa-be-x64-wide-bparams-bad-p (xa-air-blk-params (vec-ref blocks b)))
+         (xa-be-x64-wide-unlowered-insts (xa-air-blk-insts (vec-ref blocks b)) 0 valtbl vmap loc-map)) t)
     (t (xa-be-x64-wide-unlowered-blks blocks (fx+ b 1) nb valtbl vmap loc-map))))
 
 ;; Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block.
@@ -1083,9 +1105,11 @@
     (t (xa-be-x64-wide-unlowered-insts insts (fx+ i 1) valtbl vmap loc-map))))
 
 ;; SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with float lanes `fl`: 0 movupd, 1 movdqu, 2 vmovupd,
-;; 3 vmovdqu.
+;; 3 vmovdqu, 4 EVEX 512-bit vmovupd.
 (def xa-be-x64-v-kind (tb fl)
-  (fx+ (if (fx= tb 32) 2 0) (if fl 0 1)))
+  (cond
+    ((fx= tb 64) (if fl 4 (error "x64 SIMD: 512-bit SIB move requires float lanes")))
+    (t (fx+ (if (fx= tb 32) 2 0) (if fl 0 1)))))
 
 ;; Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0.
 (def xa-be-x64-v-ext-disp (ext)
@@ -2460,7 +2484,7 @@
         ((and (fx> w 0) (fx< w 16))
          (let ((r (xa-be-x64-fpx-scalarize ins fn n)))
            (xa-be-x64-fpx-rewrite (xa-append-fast (cdr r) (cdr is)) fn blk flags (car r) rev out)))
-        ((and (fx> w 0) (not (fx= w 32))) (error "x64 FP FMA vector width is not representable"))
+        ((and (fx> w 0) (not (fx= w 32)) (not (fx= w 64))) (error "x64 FP FMA vector width is not representable"))
         (t (xa-be-x64-fpx-rewrite (cdr is) fn blk flags n (cons ins rev) out))))))
 
 ;; Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
@@ -2477,41 +2501,45 @@
                           ((and (equal op "l.cpu.has") (xa-be-x64-cpu-has-flag-p (xa-air-inst-args in))) 4) (t 0))))
           (xa-be-x64-fpx-defs bs b (fx+ i 1) d (fxor mask (fxand bit (fxor mask 15)))))))))
 
-;; Is this SSA operand the result of the canonical AVX2/FMA flag read?
-(def- xa-be-x64-fpx-avx-read-p (a defs)
+;; Is this SSA operand a canonical CPU feature read proving AVX-512VL+DQ (`need512` true) or AVX2/FMA (`need512` nil)?
+;; AVX-512VL+DQ proves both AVX-512 and AVX2/FMA; AVX2/FMA never proves AVX-512.
+(def- xa-be-x64-fpx-avx-read-p (a defs need512)
   (let ((v (xa-air-pwf-var a)))
     (if (null v) nil
       (let ((in (xa-sb-get-val v defs)))
         (and in (equal (xa-air-inst-op in) "l.cpu.has")
              (let ((f (xa-air-v-op-arg1 (car (xa-air-inst-args in)))))
-               (and (stringp f) (equal (string-downcase f) "avx2-fma"))))))))
+               (and (stringp f)
+                    (let ((df (string-downcase f)))
+                      (if need512 (equal df "avx512vl-dq")
+                        (or (equal df "avx2-fma") (equal df "avx512vl-dq")))))))))))
 
-;; Return the proven edge's position in a branch, allowing either operand order in the zero comparison.
-(def- xa-be-x64-fpx-guard-edge (tm defs)
+;; Return the proven edge's position in a branch for `need512`, allowing either operand order in the zero comparison.
+(def- xa-be-x64-fpx-guard-edge (tm defs need512)
   (let* ((a (xa-air-term-args tm)) (v (xa-air-pwf-var (car a))))
     (if (or (null v) (not (equal (xa-air-term-op tm) "br"))) nil
       (let* ((in (xa-sb-get-val v defs)) (op (if in (xa-air-inst-op in) nil)) (as (if in (xa-air-inst-args in) nil)))
         (cond
-          ((xa-be-x64-fpx-avx-read-p (car a) defs) 1)
+          ((xa-be-x64-fpx-avx-read-p (car a) defs need512) 1)
           ((and (or (equal op "l.eq") (equal op "l.ne"))
-                (or (and (equal (car as) '(imm-i 0)) (xa-be-x64-fpx-avx-read-p (nth 1 as) defs))
-                    (and (equal (nth 1 as) '(imm-i 0)) (xa-be-x64-fpx-avx-read-p (car as) defs))))
+                (or (and (equal (car as) '(imm-i 0)) (xa-be-x64-fpx-avx-read-p (nth 1 as) defs need512))
+                    (and (equal (nth 1 as) '(imm-i 0)) (xa-be-x64-fpx-avx-read-p (car as) defs need512))))
            (if (equal op "l.ne") 1 2))
           (t nil))))))
 
-;; Compute reachability after removing feature-true edges. Handler entries are independent conservative roots.
-(def- xa-be-x64-fpx-unproven (wl seen bs bi defs)
+;; Compute reachability after removing feature-true edges (`need512` selects AVX-512 vs AVX2). Handler entries are roots.
+(def- xa-be-x64-fpx-unproven (wl seen bs bi defs need512)
   (if (null wl) seen
     (let ((b (car wl)))
-      (if (xa-sb-get-val b seen) (xa-be-x64-fpx-unproven (cdr wl) seen bs bi defs)
+      (if (xa-sb-get-val b seen) (xa-be-x64-fpx-unproven (cdr wl) seen bs bi defs need512)
         (let* ((blk (xa-air-v-blk-at bs b)) (tm (xa-air-blk-term blk))
-               (edge (xa-be-x64-fpx-guard-edge tm defs))
+               (edge (xa-be-x64-fpx-guard-edge tm defs need512))
                (succ (if edge
                        (let* ((r (nth (fx- 3 edge) (xa-air-term-args tm))) (k (xa-sb-get-val (xa-air-v-op-arg1 r) bi))
                               (is (xa-air-blk-insts blk)) (old (if (null k) nil (list k))))
                          (xa-air-opt-blk-succs-insts is 0 (xa-air-v-ninsts is) bi old nil (if old 1 0)))
                        (xa-air-opt-blk-succs blk bi))))
-          (xa-be-x64-fpx-unproven (xa-append-fast succ (cdr wl)) (xa-sb-put b t seen) bs bi defs))))))
+          (xa-be-x64-fpx-unproven (xa-append-fast succ (cdr wl)) (xa-sb-put b t seen) bs bi defs need512))))))
 
 ;; Seed all exceptional entries, even if their only normal predecessor holds a proof.
 (def- xa-be-x64-fpx-entries (bs b rev)
@@ -2541,50 +2569,59 @@
                    ((or (equal e "i8") (equal e "u8")) 1)
                    (t 0))))))
 
-;; True when a runtime AIR instruction uses a 256-bit (32-byte) vector type (AVX2 YMM), requiring `avx2-fma`.
-(def- xa-be-x64-fpx-avx2-seed-p (ins)
+;; Maximum vector byte width (32 for AVX2 YMM, 64 for AVX-512 ZMM, else 0) on a runtime `v.*` instruction.
+(def- xa-be-x64-fpx-vseed-bytes (ins)
   (let ((op (xa-air-inst-op ins)))
-    (and (stringp op) (fx>= (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)
-         (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-           (or (and (pairp ds) (fx= (xa-be-x64-fpx-vec-bytes (xa-air-v-param-type (car ds))) 32))
-               (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)
-                    (fx= (xa-be-x64-fpx-vec-bytes (xa-air-v-op-arg1 (car as))) 32)))))))
+    (if (not (and (stringp op) (fx>= (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)))
+      0
+      (let* ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+             (dw (if (pairp ds) (xa-be-x64-fpx-vec-bytes (xa-air-v-param-type (car ds))) 0))
+             (aw (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type))
+                   (xa-be-x64-fpx-vec-bytes (xa-air-v-op-arg1 (car as))) 0)))
+        (if (fx> aw dw) aw dw)))))
 
-;; Collect seeds, unproven direct calls, and forbidden address references from one program point.
-(def- xa-be-x64-fpx-summary-op (op a ins unproven runtime r)
+;; Collect AVX2/AVX-512 seeds, unproven direct calls, and forbidden address references from one program point.
+(def- xa-be-x64-fpx-summary-op (op a ins u2 u5 runtime r)
   (let* ((rt (or (equal op "call.rt") (equal op "tailcall.rt")))
          (direct (or rt (equal op "call") (equal op "call.u") (equal op "tailcall") (equal op "tailcall.u")))
          (target (if direct (xa-air-v-callee-name a) nil))
-         (seed (and unproven ins (or (fx= (xa-be-x64-fpx-width ins) 32)
-                                     (and runtime (xa-be-x64-fpx-avx2-seed-p ins)))))
+         (fw (if ins (xa-be-x64-fpx-width ins) 0))
+         (vw (if (and runtime ins) (xa-be-x64-fpx-vseed-bytes ins) 0))
+         (s2 (and u2 (or (fx= fw 32) (fx= vw 32))))
+         (s5 (and u5 (or (fx= fw 64) (fx= vw 64))))
          ;; User calls resolve to user labels, even when their spelling matches a runtime entry.
-         (cl (and unproven (or rt runtime) target))
+         (cl (and u2 (or rt runtime) target))
          (refs (xa-be-x64-fpx-symbol-refs (if target (cdr a) a) (at r 2))))
-    (if (or seed cl (not (eq refs (at r 2))))
-      (vec (or (at r 0) seed) (if cl (cons target (at r 1)) (at r 1)) refs) r)))
+    (if (or s2 s5 cl (not (eq refs (at r 2))))
+      (vec (or (at r 0) s2) (if cl (cons target (at r 1)) (at r 1)) refs (or (at r 3) s5)) r)))
 
 ;; Build the precondition summary without trusting labels, routine suffixes or already attached fpre attributes.
-(def- xa-be-x64-fpx-summary-walk (bs b i unproven reachable runtime r)
+(def- xa-be-x64-fpx-summary-walk (bs b i u256 u512 reachable runtime r)
   (if (fx>= b (xa-air-v-nblks bs)) r
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (u (or (null reachable) (xa-sb-get-val b unproven) (not (xa-sb-get-val b reachable)))))
+           (dead (or (null reachable) (not (xa-sb-get-val b reachable))))
+           (u2 (or dead (xa-sb-get-val b u256)))
+           (u5 (or dead (xa-sb-get-val b u512))))
       (if (fx>= i (xa-air-v-ninsts is))
         (let ((tm (xa-air-blk-term blk)))
-          (xa-be-x64-fpx-summary-walk bs (fx+ b 1) 0 unproven reachable runtime
-            (xa-be-x64-fpx-summary-op (xa-air-term-op tm) (xa-air-term-args tm) nil u runtime r)))
+          (xa-be-x64-fpx-summary-walk bs (fx+ b 1) 0 u256 u512 reachable runtime
+            (xa-be-x64-fpx-summary-op (xa-air-term-op tm) (xa-air-term-args tm) nil u2 u5 runtime r)))
         (let ((in (xa-air-v-inst-at is i)))
-          (xa-be-x64-fpx-summary-walk bs b (fx+ i 1) unproven reachable runtime
-            (xa-be-x64-fpx-summary-op (xa-air-inst-op in) (xa-air-inst-args in) in u runtime r)))))))
+          (xa-be-x64-fpx-summary-walk bs b (fx+ i 1) u256 u512 reachable runtime
+            (xa-be-x64-fpx-summary-op (xa-air-inst-op in) (xa-air-inst-args in) in u2 u5 runtime r)))))))
 
 ;; Derive a conservative feature requirement even for dead code, which is still selected and may be emitted.
 (def- xa-be-x64-fpx-summary (fn info runtime)
-  (let ((bs (xa-air-fn-blocks fn)) (initial (vec nil nil nil)))
+  (let ((bs (xa-air-fn-blocks fn)) (initial (vec nil nil nil nil)))
     (if (fx= (fxand (cdr info) 4) 0)
-      (xa-be-x64-fpx-summary-walk bs 0 0 nil nil runtime initial)
-      (let* ((bi (xa-air-fn-blkidx fn)) (entries (xa-be-x64-fpx-entries bs 0 '(0)))
-             (reachable (xa-be-x64-fpx-unproven entries (map) bs bi nil))
-             (u (xa-be-x64-fpx-unproven entries (map) bs bi (car info))))
-        (xa-be-x64-fpx-summary-walk bs 0 0 u reachable runtime initial)))))
+      (xa-be-x64-fpx-summary-walk bs 0 0 nil nil nil runtime initial)
+      (let* ((bi0 (xa-air-fn-blkidx fn))
+             (bi (if (mapp bi0) bi0 (xa-air-fn-blkidx (xa-air-opt-rebuild-fn fn bs))))
+             (entries (xa-be-x64-fpx-entries bs 0 '(0)))
+             (reachable (xa-be-x64-fpx-unproven entries (map) bs bi nil nil))
+             (u256 (xa-be-x64-fpx-unproven entries (map) bs bi (car info) nil))
+             (u512 (xa-be-x64-fpx-unproven entries (map) bs bi (car info) t)))
+        (xa-be-x64-fpx-summary-walk bs 0 0 u256 u512 reachable runtime initial)))))
 
 ;; Summarize all internal runtime bodies before computing the backwards closure of unguarded calls.
 (def- xa-be-x64-fpx-summaries (fns rev)
@@ -2631,10 +2668,11 @@
   (if (null rows) t
     (let* ((fn (car (car rows))) (r (cdr (car rows))) (attrs (xa-air-fn-attrs fn))
            (nm (xa-air-fn-name fn)) (bad (xa-be-x64-fpx-member (at r 2) p)))
-      (if (or bad (and (xa-sb-get-val nm p) (or (xa-air-v-has-attr-p attrs "entry")
+      (if (or bad (at r 3) (and (xa-sb-get-val nm p) (or (xa-air-v-has-attr-p attrs "entry")
                 (xa-air-v-has-attr-p attrs "export") (xa-air-v-has-attr-p attrs "export-c")
                 (not (xa-be-x64-fpx-private-label-p nm)))))
-        (error (cat "external or address-taken restricted x64 runtime entry: " (if bad bad nm)))
+        (error (cat (if (at r 3) "unproven x64 FP feature in " "external or address-taken restricted x64 runtime entry: ")
+                    (if bad bad nm)))
         (xa-be-x64-fpx-check-rows (cdr rows) p)))))
 
 ;; Compute allowed internal preconditions once over the complete lowered runtime, never one template at a time.
@@ -2772,7 +2810,7 @@
              (own (and runtime fp (xa-sb-get-val nm fp)))
              (bad (and fp (xa-be-x64-fpx-member (at r 2) fp)))
              (need (or (at r 0) (and fp (xa-be-x64-fpx-member (at r 1) fp))))
-             (_check (if (or bad (and need (not own))) (error (cat "unproven x64 FP feature in " nm)) t))
+             (_check (if (or bad (at r 3) (and need (not own))) (error (cat "unproven x64 FP feature in " nm)) t))
              (marked (if own (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
                         (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                         (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
