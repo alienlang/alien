@@ -846,13 +846,12 @@
               (ndef (put def-m d0 (list 'select-i64 c-op wa wb))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (put tag0-m d0 t) ci64-m cb1-m not-b1-m
            ndef subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
-      ;; Distribute l.val.bits across outer-block val l.select when both arms are statically fixnum so downstream l.sar
-      ;; distribution & LICM fire without breaking tag-check CSE or AArch64 pfix tracking across calls.
+      ;; Distribute l.val.bits across outer-block val l.select when every leaf arm is statically fixnum (including nested
+      ;; select-val trees) so downstream l.sar distribution & LICM fire without breaking tag-check CSE or AArch64 pfix.
       ((and (not (null d)) (eq (car d) 'select-val) (null attrs)
             (xa-air-opt-l-diff-blk-p (nth 2 d) d0 valtbl)
             (xa-air-opt-l-diff-blk-p (nth 3 d) d0 valtbl)
-            (xa-air-opt-l-val-has-fix-p (nth 2 d) valtbl blocks)
-            (xa-air-opt-l-val-has-fix-p (nth 3 d) valtbl blocks))
+            (xa-air-opt-l-sel-fix-p (list (nth 2 d) (nth 3 d)) valtbl blocks def-m 32))
        (let* ((c-op (nth 1 d)) (sa (nth 2 d)) (sb (nth 3 d))
               (tr1 (xa-air-opt-fresh-var "_sr_vb_" tmp-id valtbl)) (t1 (car tr1))
               (tr2 (xa-air-opt-fresh-var "_sr_vb_" (cdr tr1) valtbl)) (t2 (car tr2))
