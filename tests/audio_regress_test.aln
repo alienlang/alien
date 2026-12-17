@@ -584,27 +584,206 @@
                          ((res/Err _) nil))
                        "cuesheet >255 indexes wrapped or corrupted following track")))))
 
+;; Standard 16-bit mono 44.1 kHz fmt chunk.
+(def- mk-fmt16 () -> str
+  (cat "fmt " (bytes-u32 16) (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 1) 1))
+       (bytes-u32 44100) (bytes-u32 88200)
+       (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 2) 16))))
+
+;; Builds a minimal RF64 WAVE with ds64 data_size=0, fmt, data (size=0xFFFFFFFF), and arbitrary trailing payload.
+(def- mk-rf64-tail ((tail str)) -> str
+  (let* ((ds64 (cat "ds64" (bytes-u32 28) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u32 0)))
+         (dat (cat "data" (bytes-u32 4294967295))))
+    (cat "RF64" (bytes-u32 4294967295) "WAVE" ds64 (mk-fmt16) dat tail)))
+
+;; Builds an RF64 WAVE with custom ds64 data size, data chunk header size, data-before-fmt flag, and payload/tail.
+(def- mk-rf64-custom ((ds64-sz i64) (data-hdr-sz i64) (data-first bool) (mid str) (tail str)) -> str
+  (let* ((ds64 (cat "ds64" (bytes-u32 28) (bytes-u64 0) (bytes-u64 ds64-sz) (bytes-u64 0) (bytes-u32 0)))
+         (fmt (mk-fmt16))
+         (dat (cat "data" (bytes-u32 data-hdr-sz) mid)))
+    (cat "RF64" (bytes-u32 4294967295) "WAVE" ds64 (if data-first (cat dat tail fmt) (cat fmt dat tail)))))
+
+;; Repeats string s n times via doubling.
+(def- rep-str ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+        (t (let ((h (rep-str s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Builds a list of k variable block sizes cycling in 16..31.
+(def- mk-var-bss ((k i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k) (reverse acc) (mk-var-bss k (fx+ i 1) (cons (fx+ 16 (fxand i 15)) acc))))
+
+;; Verifies scanned FLAC frame block sizes match expected list exactly.
+(def- frames-bs-match? ((recs (list ff/FrameRec)) (want (list i64)) (sample i64)) -> bool
+  (cond
+    ((and (null recs) (null want)) t)
+    ((or (null recs) (null want)) nil)
+    (t (let ((fr (car recs)) (w (car want)))
+         (and (fx= (ff/framerec-sample fr) sample)
+              (fx= (ff/framerec-bs fr) w)
+              (frames-bs-match? (cdr recs) (cdr want) (fx+ sample w)))))))
+
+;; True when an unfinalized RF64 with non-ASCII 4CC bytes (b0..b3) + 17000 JUNK chunks stops before the JUNK flood.
+(def- non-ascii-stops? ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (junk-flood str)) -> bool
+  (let* ((bad-hdr (cat (bytes-of (list b0 b1 b2 b3)) (bytes-u32 0)))
+         (bs (mk-rf64-tail (cat bad-hdr junk-flood))))
+    (match (wav/wav-inspect bs)
+      ((res/Ok wi) (and (fx= (wav/wavinfo-frames wi) 0) (null (member "JUNK" (wav/wavinfo-chunks wi)))))
+      (_ nil))))
+
+;; Checks every (b0 b1 b2 b3) tuple in tuples stops before the JUNK flood.
+(def- all-non-ascii-stop? ((tuples (list (list i64))) (junk-flood str)) -> bool
+  (if (null tuples) t
+    (let ((t4 (car tuples)))
+      (and (non-ascii-stops? (nth 0 t4) (nth 1 t4) (nth 2 t4) (nth 3 t4) junk-flood)
+           (all-non-ascii-stop? (cdr tuples) junk-flood)))))
+
+;; Regression: RF64 piped silence stop, all 4CC byte bounds, fmt/ds64/size guards, and printable-then-silence stop.
+(def- check-rf64-and-varbs () -> str
+  (let* ((zero-flood (rep-str (bytes-from-tvec (u8-vec-make 8 0) 0 8) 17000))
+         (junk-flood (rep-str (cat "JUNK" (bytes-u32 0)) 17000))
+         (pipe-zero (mk-rf64-tail zero-flood))
+         (pipe-pcm (mk-rf64-tail (rep-str (bytes-of (list 1 128 255 0 2 129 254 0)) 20000)))
+         (trail-sp (mk-rf64-tail (cat "    " (bytes-u32 0))))
+         (trail-tilde (mk-rf64-tail (cat "~~~~" (bytes-u32 0))))
+         (print-then-sp (mk-rf64-tail (cat "    " (bytes-u32 0) zero-flood)))
+         (print-then-f32 (mk-rf64-tail (cat (bytes-u32 1061372481) (bytes-u32 0) zero-flood)))
+         (print-then-tilde (mk-rf64-tail (cat "~~~~" (bytes-u32 0) zero-flood)))
+         (print-then-junk (mk-rf64-tail (cat "JUNK" (bytes-u32 0) zero-flood)))
+         (print-then-fmt (mk-rf64-tail (cat "fmt " (bytes-u32 0) zero-flood)))
+         (print-then-ds64 (mk-rf64-tail (cat "ds64" (bytes-u32 28) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u32 0) zero-flood)))
+         (print-then-data (mk-rf64-tail (cat "data" (bytes-u32 0) zero-flood)))
+         (at-budget-zero (mk-rf64-tail (cat (rep-str (cat "JUNK" (bytes-u32 0)) 16381) (bytes-from-tvec (u8-vec-make 8 0) 0 8))))
+         (flood-junk (mk-rf64-tail junk-flood))
+         (data-before-fmt (mk-rf64-custom 0 4294967295 t "" (bytes-from-tvec (u8-vec-make 8 0) 0 8)))
+         (ds64-nonzero-flood (mk-rf64-custom 4 4294967295 nil "1234" zero-flood))
+         (size-not-ffff-flood (mk-rf64-custom 0 0 nil "" zero-flood))
+         (riff-zero-flood (cat "RIFF" (bytes-u32 0) "WAVE" (mk-fmt16) "data" (bytes-u32 0) zero-flood))
+         (all-bounds-ok (all-non-ascii-stop?
+                          (list (list 31 65 65 65) (list 127 65 65 65)
+                                (list 65 31 65 65) (list 65 127 65 65)
+                                (list 65 65 31 65) (list 65 65 127 65)
+                                (list 65 65 65 31) (list 65 65 65 127))
+                          junk-flood)))
+    (fails
+      (list (cons (match (wav/wav-decode pipe-zero) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 piped zero silence must decode 0 frames")
+            (cons (match (wav/wav-decode pipe-pcm) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 piped non-ASCII PCM must decode 0 frames")
+            (cons all-bounds-ok "RF64 non-ASCII byte 31/127 at each 4CC position 0..3 must stop walk")
+            (cons (match (wav/wav-inspect trail-sp) ((res/Ok wi) (not (null (member "    " (wav/wavinfo-chunks wi))))) (_ nil))
+                  "RF64 printable space FourCC must still be walked")
+            (cons (match (wav/wav-inspect trail-tilde) ((res/Ok wi) (not (null (member "~~~~" (wav/wavinfo-chunks wi))))) (_ nil))
+                  "RF64 printable tilde FourCC must still be walked")
+            (cons (match (wav/wav-decode print-then-sp) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 space FourCC followed by silence must decode 0 frames")
+            (cons (match (wav/wav-decode print-then-f32) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 printable float32 sample followed by silence must decode 0 frames")
+            (cons (match (wav/wav-decode print-then-tilde) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 tilde FourCC followed by silence must decode 0 frames")
+            (cons (match (wav/wav-decode print-then-junk) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 JUNK chunk followed by silence must decode 0 frames")
+            (cons (match (wav/wav-decode print-then-fmt) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 second fmt chunk followed by silence must keep stop-non-ascii and decode 0 frames")
+            (cons (match (wav/wav-decode print-then-ds64) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 second ds64 chunk followed by silence must keep stop-non-ascii and decode 0 frames")
+            (cons (match (wav/wav-decode print-then-data) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 second data chunk followed by silence must keep stop-non-ascii and decode 0 frames")
+            (cons (match (wav/wav-decode at-budget-zero) ((res/Ok p) (fx= (pcm/pcm-frames p) 0)) (_ nil))
+                  "RF64 non-ASCII stop at exact 16384-chunk boundary must return Ok 0 frames")
+            (cons (match (wav/wav-inspect flood-junk) ((res/Err e) (equal e "wav: too many chunks")) (_ nil))
+                  "RF64 17000 real JUNK chunks must still hit chunk cap")
+            (cons (match (wav/wav-decode data-before-fmt)
+                    ((res/Ok p) (and (fx= (pcm/pcm-rate p) 44100) (fx= (pcm/pcm-frames p) 0))) (_ nil))
+                  "RF64 unfinalized data before fmt must keep walking past non-ASCII chunk to find fmt")
+            (cons (match (wav/wav-inspect ds64-nonzero-flood) ((res/Err e) (equal e "wav: too many chunks")) (_ nil))
+                  "RF64 finalized ds64>0 followed by 17000 zero chunks must hit chunk cap")
+            (cons (match (wav/wav-inspect size-not-ffff-flood) ((res/Err e) (equal e "wav: too many chunks")) (_ nil))
+                  "RF64 data size=0 (not 0xFFFFFFFF) followed by 17000 zero chunks must hit chunk cap")
+            (cons (match (wav/wav-inspect riff-zero-flood) ((res/Err e) (equal e "wav: too many chunks")) (_ nil))
+                  "RIFF 0-byte data followed by 17000 zero chunks must hit chunk cap")))))
+
+;; Best of 2 wall times in ns for encoding p with variable blocksizes bss, or -1 on error.
+(def- flac-varbs-best2 ((p pcm/Pcm) (bss (list i64))) -> i64 !io
+  (let* ((opts (fe/with-blocksizes (fe/enc-level 0) bss))
+         (t0 (sys-time-ns))
+         (n1 (match (fe/flac-encode-opts p opts) ((res/Ok bs) (len bs)) ((res/Err _) -1)))
+         (t1 (sys-time-ns))
+         (n2 (match (fe/flac-encode-opts p opts) ((res/Ok bs) (len bs)) ((res/Err _) -1)))
+         (t2 (sys-time-ns))
+         (d1 (fx- t1 t0)) (d2 (fx- t2 t1)))
+    (if (and (fx> n1 0) (fx> n2 0)) (if (fx< d1 d2) d1 d2) -1)))
+
+;; Regression: FLAC variable-blocksize cyclic cursor exactness and O(N) vs O(N*K) scaling pin.
+(def- check-flac-varbs-scale () -> str !io
+  (let* ((p200 (ipcm 44100 1 16 (sig 200 1 16)))
+         (cyc-ok (match (fe/flac-encode-opts p200 (fe/with-blocksizes (fe/enc-level 0) (list 16 20 32 17)))
+                   ((res/Ok bs)
+                    (match (fm/parse-meta bs)
+                      ((res/Ok m)
+                       (match (flac/flac-scan bs m)
+                         ((res/Ok recs)
+                          (and (frames-bs-match? recs (list 16 20 32 17 16 20 32 17 16 14) 0)
+                               (match (flac/flac-decode bs)
+                                 ((res/Ok p2) (equal (pcm/pcm-samples p2) (pcm/pcm-samples p200)))
+                                 (_ nil))))
+                         (_ nil)))
+                      (_ nil)))
+                   (_ nil)))
+         (p80 (ipcm 44100 1 16 (sig 80 1 16)))
+         (one-ok (match (fe/flac-encode-opts p80 (fe/with-blocksizes (fe/enc-level 0) (list 32)))
+                   ((res/Ok bs)
+                    (match (fm/parse-meta bs)
+                      ((res/Ok m)
+                       (match (flac/flac-scan bs m)
+                         ((res/Ok recs) (frames-bs-match? recs (list 32 32 16) 0))
+                         (_ nil)))
+                      (_ nil)))
+                   (_ nil)))
+         (big-k 12000)
+         (big-n (fx* big-k 20))
+         (zvec (i64-vec-make big-n 0))
+         (pbig (pcm/make-pcm 44100 1 16 16 big-n nil zvec (pcm/empty-f64) 0))
+         (bss-two (list 16 24))
+         (bss-k (mk-var-bss big-k 0 nil))
+         (t-two (flac-varbs-best2 pbig bss-two))
+         (t-k (flac-varbs-best2 pbig bss-k))
+         (dec-ok (match (fe/flac-encode-opts pbig (fe/with-blocksizes (fe/enc-level 0) bss-k))
+                   ((res/Ok bs)
+                    (match (flac/flac-decode bs)
+                      ((res/Ok p2) (fx= (pcm/pcm-frames p2) big-n))
+                      (_ nil)))
+                   (_ nil))))
+    (fails
+      (list (cons cyc-ok "FLAC variable blocksizes must cycle exactly and round-trip")
+            (cons one-ok "FLAC 1-element variable blocksizes must repeat and round-trip")
+            (cons (and (fx>= t-two 0) (fx>= t-k 0) dec-ok) "FLAC large variable blocksizes list must encode and decode cleanly")
+            (cons (fx< t-k (fx* t-two 4))
+                  (cat "FLAC K=12000 variable-blocksize layout not O(N): t_k="
+                       (str (fx/ t-k 1000)) "us vs t_2=" (str (fx/ t-two 1000)) "us"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
 ;; Runs check name under xa-try ("" on success).
 (def- run-check ((name str)) -> str (!io !try)
-  (let ((r (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
-                                    ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h4") (check-h4))
-                                    ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
-                                    ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1)) ((equal name "w2") (check-w2))
-                                    ((equal name "w3") (check-w3)) ((equal name "w4") (check-w4)) ((equal name "w5") (check-w5))
-                                    ((equal name "w6") (check-w6))
-                                    ((equal name "cuesheet-clamp") (check-cuesheet-clamp))
-                                    (t "unknown check"))))))
-    (cond ((equal name "h3") (check-h3))
-          ((eq (at r 0) 'ok) (at r 1))
-          (t (cat "raised: " (str (at r 1)))))))
+  (cond
+    ((equal name "h3") (check-h3))
+    ((equal name "flac-varbs-scale") (check-flac-varbs-scale))
+    (t (let ((r (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
+                                         ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h4") (check-h4))
+                                         ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
+                                         ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1)) ((equal name "w2") (check-w2))
+                                         ((equal name "w3") (check-w3)) ((equal name "w4") (check-w4)) ((equal name "w5") (check-w5))
+                                         ((equal name "w6") (check-w6))
+                                         ((equal name "cuesheet-clamp") (check-cuesheet-clamp))
+                                         ((equal name "rf64-and-varbs") (check-rf64-and-varbs))
+                                         (t "unknown check"))))))
+         (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))))
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
