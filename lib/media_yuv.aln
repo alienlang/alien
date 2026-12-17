@@ -49,10 +49,9 @@
   (def yuv-build-libyuv-lut () -> u8-vec
     (fill-libyuv-lut! (u8-vec-make 256 0) 0))
 
-  ;; Returns exact per-frame/band YUV row scratch bytes B_yuv_row(w) = cap_align(w) + cap_align(4*w) + 704.
+  ;; Returns exact per-frame/band YUV row scratch bytes B_yuv_row(w) = cap_align(7*w) + 896.
   (def yuv-row-scratch-bytes ((w i64)) -> i64
-    (mf/sat-bytes-add (mf/cap-align w)
-      (mf/sat-bytes-add (mf/cap-align (mf/sat-bytes-mul 4 w)) 704)))
+    (mf/sat-bytes-add (mf/cap-align (mf/sat-bytes-mul 7 w)) 896))
 
   ;; Returns exact minimum required destination byte length for a validated YuvIntoPlan.
   (def yuv-into-plan-min-len ((p YuvIntoPlan)) -> i64
@@ -142,76 +141,87 @@
       (i64-vec-set v10 11 sh)))
 
   ;; Builds 3-channel (R, G, B) R4 macc specs for Q14 reference mode mcode (0..3) and chroma stride st-c.
+  ;; R uses 2 lanes (Y, V) and B uses 2 lanes (Y, U), eliminating zero-coefficient chroma loads.
   (def- make-ref-specs ((mcode i64) (w i64) (st-c i64)) -> (values i64-vec i64-vec i64-vec)
     (cond
       ((fx= mcode 0)
-       (values (make-macc-spec 3 w 19077 0 26149 0 1 st-c st-c 0 -3644112 14)
+       (values (make-macc-spec 2 w 19077 26149 0 0 1 st-c 0 0 -3644112 14)
                (make-macc-spec 3 w 19077 -6419 -13320 0 1 st-c st-c 0 2229552 14)
-               (make-macc-spec 3 w 19077 33050 0 0 1 st-c st-c 0 -4527440 14)))
+               (make-macc-spec 2 w 19077 33050 0 0 1 st-c 0 0 -4527440 14)))
       ((fx= mcode 1)
-       (values (make-macc-spec 3 w 16384 0 22970 0 1 st-c st-c 0 -2931968 14)
+       (values (make-macc-spec 2 w 16384 22970 0 0 1 st-c 0 0 -2931968 14)
                (make-macc-spec 3 w 16384 -5638 -11700 0 1 st-c st-c 0 2227456 14)
-               (make-macc-spec 3 w 16384 29032 0 0 1 st-c st-c 0 -3707904 14)))
+               (make-macc-spec 2 w 16384 29032 0 0 1 st-c 0 0 -3707904 14)))
       ((fx= mcode 2)
-       (values (make-macc-spec 3 w 19077 0 29372 0 1 st-c st-c 0 -4056656 14)
+       (values (make-macc-spec 2 w 19077 29372 0 0 1 st-c 0 0 -4056656 14)
                (make-macc-spec 3 w 19077 -3494 -8731 0 1 st-c st-c 0 1267760 14)
-               (make-macc-spec 3 w 19077 34610 0 0 1 st-c st-c 0 -4727120 14)))
+               (make-macc-spec 2 w 19077 34610 0 0 1 st-c 0 0 -4727120 14)))
       (t
-       (values (make-macc-spec 3 w 16384 0 25802 0 1 st-c st-c 0 -3294464 14)
+       (values (make-macc-spec 2 w 16384 25802 0 0 1 st-c 0 0 -3294464 14)
                (make-macc-spec 3 w 16384 -3069 -7670 0 1 st-c st-c 0 1382784 14)
-               (make-macc-spec 3 w 16384 30402 0 0 1 st-c st-c 0 -3883264 14)))))
+               (make-macc-spec 2 w 16384 30402 0 0 1 st-c 0 0 -3883264 14)))))
 
-  ;; R4 SIMD row loop for libyuv BT.601 using contiguous planar scratch (zero per-row allocations).
+  ;; All-stride-1 R4 SIMD loop for libyuv BT.601 (expands chroma row cy once per row pair via 1-lane macc).
   (def- convert-libyuv-r4! ((dst !u8-vec) (doff i64) (dstride i64)
                            (ybuf u8-vec) (ybase i64) (ystride i64)
                            (ubuf u8-vec) (ubase i64) (ustride i64)
                            (vbuf u8-vec) (vbase i64) (vstride i64)
-                           (ylut u8-vec) (yfrac !u8-vec) (planes !u8-vec) (offs !i64-vec)
-                           (sr i64-vec) (sg i64-vec) (sb i64-vec)
-                           (w i64) (y0 i64) (y i64) (y1 i64)) -> !u8-vec
-    (if (fx>= y y1)
-      dst
-      (let* ((cy (fxshr y 1))
-             (yr (mg/plane-row-offset ybase ystride y))
-             (ur (mg/plane-row-offset ubase ustride cy))
-             (vr (mg/plane-row-offset vbase vstride cy))
-             (dr (mg/plane-row-offset doff dstride (fx- y y0)))
-             ((yf1 !u8-vec) (u8-vec-lut256 yfrac 0 ybuf yr ylut w))
-             ((o0 !i64-vec) (i64-vec-set offs 0 yr))
-             ((o1 !i64-vec) (i64-vec-set o0 1 0))
-             ((o2 !i64-vec) (i64-vec-set o1 2 ur))
-             ((o3 !i64-vec) (i64-vec-set o2 3 vr))
-             ((p1 !u8-vec) (u8-vec-macc-u8 planes 0 ybuf yf1 ubuf vbuf o3 sr))
-             ((p2 !u8-vec) (u8-vec-macc-u8 p1 w ybuf yf1 ubuf vbuf o3 sg))
-             ((p3 !u8-vec) (u8-vec-macc-u8 p2 (fxshl w 1) ybuf yf1 ubuf vbuf o3 sb))
-             ((d1 !u8-vec) (u8-vec-interleave dst dr p3 0 w 4 w)))
-        (convert-libyuv-r4! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
-                            vbuf vbase vstride ylut yf1 p3 o3 sr sg sb w y0 (fx+ y 1) y1))))
+                           (ylut u8-vec) (work !u8-vec) (offs !i64-vec)
+                           (su i64-vec) (sr i64-vec) (sg i64-vec) (sb i64-vec)
+                           (w i64) (y0 i64) (last-cy i64) (y i64) (y1 i64)) -> !u8-vec
+    (let ((cy (fxshr y 1)) (uoff (fxshl w 2)) (voff (fx* 5 w)))
+      (cond
+        ((fx>= y y1) dst)
+        ((not (fx= cy last-cy))
+         (let* (((o0 !i64-vec) (i64-vec-set offs 0 (mg/plane-row-offset ubase ustride cy)))
+                ((wk0 !u8-vec) (u8-vec-macc-u8 work uoff ubuf ubuf ubuf ubuf o0 su))
+                ((o1 !i64-vec) (i64-vec-set o0 0 (mg/plane-row-offset vbase vstride cy)))
+                ((wk1 !u8-vec) (u8-vec-macc-u8 wk0 voff vbuf vbuf vbuf vbuf o1 su)))
+           (convert-libyuv-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
+                               vbuf vbase vstride ylut wk1 o1 su sr sg sb w y0 cy y y1)))
+        (t
+         (let* ((yfoff (fx* 6 w))
+                (yr (mg/plane-row-offset ybase ystride y))
+                (dr (mg/plane-row-offset doff dstride (fx- y y0)))
+                ((w1 !u8-vec) (u8-vec-lut256 work yfoff ybuf yr ylut w))
+                ((o0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set offs 0 yr) 1 yfoff) 2 voff))
+                ((w2 !u8-vec) (u8-vec-macc-u8 w1 0 ybuf w1 w1 w1 o0 sr))
+                ((o1 !i64-vec) (i64-vec-set (i64-vec-set o0 2 uoff) 3 voff))
+                ((w3 !u8-vec) (u8-vec-macc-u8 w2 w ybuf w2 w2 w2 o1 sg))
+                ((w4 !u8-vec) (u8-vec-macc-u8 w3 (fxshl w 1) ybuf w3 w3 w3 o1 sb))
+                ((d1 !u8-vec) (u8-vec-interleave dst dr w4 0 w 4 w)))
+           (convert-libyuv-r4! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
+                               vbuf vbase vstride ylut w4 o1 su sr sg sb w y0 cy (fx+ y 1) y1))))))
 
-  ;; R4 SIMD row loop for Q14 reference modes 0..3 using contiguous planar scratch (zero per-row allocations).
+  ;; All-stride-1 R4 SIMD loop for Q14 reference modes 0..3 (expands chroma row cy once per row pair).
   (def- convert-ref-r4! ((dst !u8-vec) (doff i64) (dstride i64)
                         (ybuf u8-vec) (ybase i64) (ystride i64)
                         (ubuf u8-vec) (ubase i64) (ustride i64)
                         (vbuf u8-vec) (vbase i64) (vstride i64)
-                        (planes !u8-vec) (offs !i64-vec)
-                        (sr i64-vec) (sg i64-vec) (sb i64-vec)
-                        (w i64) (y0 i64) (y i64) (y1 i64)) -> !u8-vec
-    (if (fx>= y y1)
-      dst
-      (let* ((cy (fxshr y 1))
-             (yr (mg/plane-row-offset ybase ystride y))
-             (ur (mg/plane-row-offset ubase ustride cy))
-             (vr (mg/plane-row-offset vbase vstride cy))
-             (dr (mg/plane-row-offset doff dstride (fx- y y0)))
-             ((o0 !i64-vec) (i64-vec-set offs 0 yr))
-             ((o1 !i64-vec) (i64-vec-set o0 1 ur))
-             ((o2 !i64-vec) (i64-vec-set o1 2 vr))
-             ((p1 !u8-vec) (u8-vec-macc-u8 planes 0 ybuf ubuf vbuf ybuf o2 sr))
-             ((p2 !u8-vec) (u8-vec-macc-u8 p1 w ybuf ubuf vbuf ybuf o2 sg))
-             ((p3 !u8-vec) (u8-vec-macc-u8 p2 (fxshl w 1) ybuf ubuf vbuf ybuf o2 sb))
-             ((d1 !u8-vec) (u8-vec-interleave dst dr p3 0 w 4 w)))
-        (convert-ref-r4! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
-                         vbuf vbase vstride p3 o2 sr sg sb w y0 (fx+ y 1) y1))))
+                        (work !u8-vec) (offs !i64-vec)
+                        (su i64-vec) (sr i64-vec) (sg i64-vec) (sb i64-vec)
+                        (w i64) (y0 i64) (last-cy i64) (y i64) (y1 i64)) -> !u8-vec
+    (let ((cy (fxshr y 1)) (uoff (fxshl w 2)) (voff (fx* 5 w)))
+      (cond
+        ((fx>= y y1) dst)
+        ((not (fx= cy last-cy))
+         (let* (((o0 !i64-vec) (i64-vec-set offs 0 (mg/plane-row-offset ubase ustride cy)))
+                ((wk0 !u8-vec) (u8-vec-macc-u8 work uoff ubuf ubuf ubuf ubuf o0 su))
+                ((o1 !i64-vec) (i64-vec-set o0 0 (mg/plane-row-offset vbase vstride cy)))
+                ((wk1 !u8-vec) (u8-vec-macc-u8 wk0 voff vbuf vbuf vbuf vbuf o1 su)))
+           (convert-ref-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
+                            vbuf vbase vstride wk1 o1 su sr sg sb w y0 cy y y1)))
+        (t
+         (let* ((yr (mg/plane-row-offset ybase ystride y))
+                (dr (mg/plane-row-offset doff dstride (fx- y y0)))
+                ((o0 !i64-vec) (i64-vec-set (i64-vec-set offs 0 yr) 1 voff))
+                ((w1 !u8-vec) (u8-vec-macc-u8 work 0 ybuf work work work o0 sr))
+                ((o1 !i64-vec) (i64-vec-set (i64-vec-set o0 1 uoff) 2 voff))
+                ((w2 !u8-vec) (u8-vec-macc-u8 w1 w ybuf w1 w1 w1 o1 sg))
+                ((w3 !u8-vec) (u8-vec-macc-u8 w2 (fxshl w 1) ybuf w2 w2 w2 o1 sb))
+                ((d1 !u8-vec) (u8-vec-interleave dst dr w3 0 w 4 w)))
+           (convert-ref-r4! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
+                            vbuf vbase vstride w3 o1 su sr sg sb w y0 cy (fx+ y 1) y1))))))
 
   ;; Scalar fallback row loop for exotic yuv420-888 chroma pixel-stride > 2 (libyuv BT.601).
   (def- row-libyuv-scalar! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
@@ -259,7 +269,7 @@
         (convert-rows-scalar! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
                               vbuf vbase vstride cps mcode w y0 (fx+ y 1) y1))))
 
-  ;; Dispatches resolved Y, U, V plane addresses to R4 planar path (cps 1 or 2) or scalar fallback.
+  ;; Dispatches resolved Y, U, V plane addresses to all-stride-1 R4 planar path (cps 1 or 2) or scalar fallback.
   (def- convert-rows-go! ((dst !u8-vec) (doff i64) (dstride i64)
                           (ybuf u8-vec) (ybase i64) (ystride i64)
                           (ubuf u8-vec) (ubase i64) (ustride i64)
@@ -269,20 +279,21 @@
       (convert-rows-scalar! dst doff dstride ybuf ybase ystride ubuf ubase ustride
                             vbuf vbase vstride cps mcode w y0 y0 y1)
       (let* ((st-c (if (fx= cps 1) -2 -4))
-             ((planes0 !u8-vec) (u8-vec-make (fxshl w 2) 0))
-             ((planes !u8-vec) (u8-vec-fill planes0 (fx* 3 w) w 255))
+             (su (make-macc-spec 1 w 1 0 0 0 st-c 0 0 0 0 0))
+             (wlen (fx* (if (fx= mcode 4) 7 6) w))
+             ((work0 !u8-vec) (u8-vec-make wlen 0))
+             ((work !u8-vec) (u8-vec-fill work0 (fx* 3 w) w 255))
              ((offs !i64-vec) (i64-vec-make 4 0)))
         (if (fx= mcode 4)
           (let* ((lut (if (fx>= (u8-vec-len ylut) 256) ylut (yuv-build-libyuv-lut)))
-                 ((yfrac !u8-vec) (u8-vec-make w 0))
-                 (sr (make-macc-spec 4 w 74 1 0 102 1 1 st-c st-c -14216 6))
-                 (sg (make-macc-spec 4 w 74 1 -25 -52 1 1 st-c st-c 8696 6))
-                 (sb (make-macc-spec 4 w 74 1 128 0 1 1 st-c st-c -17544 6)))
+                 (sr (make-macc-spec 3 w 74 1 102 0 1 1 1 0 -14216 6))
+                 (sg (make-macc-spec 4 w 74 1 -25 -52 1 1 1 1 8696 6))
+                 (sb (make-macc-spec 3 w 74 1 128 0 1 1 1 0 -17544 6)))
             (convert-libyuv-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
-                                vbuf vbase vstride lut yfrac planes offs sr sg sb w y0 y0 y1))
-          (bind ((sr i64-vec) (sg i64-vec) (sb i64-vec)) (make-ref-specs mcode w st-c)
+                                vbuf vbase vstride lut work offs su sr sg sb w y0 -1 y0 y1))
+          (bind ((sr i64-vec) (sg i64-vec) (sb i64-vec)) (make-ref-specs mcode w 1)
             (convert-ref-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
-                             vbuf vbase vstride planes offs sr sg sb w y0 y0 y1))))))
+                             vbuf vbase vstride work offs su sr sg sb w y0 -1 y0 y1))))))
 
   ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst using a prebuilt libyuv y-frac LUT.
   (def yuv-convert-rows-with-lut! ((src mf/Frame) (mode YuvMode) (ylut u8-vec) (y0 i64) (y1 i64)
