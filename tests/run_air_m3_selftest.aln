@@ -1303,7 +1303,50 @@
           (list "sol1_air_eval_f64_text" (list "float-text-dynamic" "Expected integer"))
           (list "sol1_air_eval_map_len" (list "map-count-dynamic" "Expected map")))))
 
-;; Run Step 6 (all 21 counted audit and evaluator parity checks), returning final pass-cnt or -1.
+;; Parse a non-negative decimal integer starting at byte index `i` of `txt`, returning `-1` if no digit is found.
+(def m3-parse-u64-at (txt i acc got)
+  (if (fx>= i (len txt))
+    (if got acc -1)
+    (let ((c (at txt i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (m3-parse-u64-at txt (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t)
+        (if got acc -1)))))
+
+;; Extract `ALLOC_BYTES=<u64>` from `--gc-stats` combined stdout/stderr, returning `-1` when absent.
+(def m3-gc-alloc-bytes (txt)
+  (let ((p (string-find txt "ALLOC_BYTES=" 0)))
+    (if (fx< p 0) -1 (m3-parse-u64-at txt (fx+ p 12) 0 nil))))
+
+;; Verify zero heap allocation on non-root AVL BigInt hits and depth-independent allocation on `xa-air-brs-op-id` hits.
+(def check-audit-r3-brs-hit-alloc (st-comp) (!io !exec)
+  (let* ((ra1 (sh/exec-cmd (list st-comp "--gc-stats" "--call" "xa-air-opt-bigo-avl-hit-probe" "--args" "(8192 1)") ""))
+         (ra2 (sh/exec-cmd (list st-comp "--gc-stats" "--call" "xa-air-opt-bigo-avl-hit-probe" "--args" "(8192 20001)") ""))
+         (rb0 (sh/exec-cmd (list st-comp "--gc-stats" "--call" "xa-air-opt-bigo-brs-hit-probe" "--args" "(8192 20000 0)") ""))
+         (rb1 (sh/exec-cmd (list st-comp "--gc-stats" "--call" "xa-air-opt-bigo-brs-hit-probe" "--args" "(8192 20000 1)") ""))
+         (oa1 (s/rstrip-nl (at ra1 1))) (oa2 (s/rstrip-nl (at ra2 1)))
+         (ob0 (s/rstrip-nl (at rb0 1))) (ob1 (s/rstrip-nl (at rb1 1)))
+         (da (m3-parse-u64-at oa2 1 0 nil)) (db (m3-parse-u64-at ob1 1 0 nil))
+         (ba1 (m3-gc-alloc-bytes (cat (at ra1 1) (at ra1 2))))
+         (ba2 (m3-gc-alloc-bytes (cat (at ra2 1) (at ra2 2))))
+         (bb0 (m3-gc-alloc-bytes (cat (at rb0 1) (at rb0 2))))
+         (bb1 (m3-gc-alloc-bytes (cat (at rb1 1) (at rb1 2))))
+         (bdiff (if (fx>= bb1 bb0) (fx- bb1 bb0) (fx- bb0 bb1)))
+         (ok (and (fx= (at ra1 0) 0) (fx= (at ra2 0) 0) (fx= (at rb0 0) 0) (fx= (at rb1 0) 0)
+                  (s/ends-with oa1 " t)") (s/ends-with oa2 " t)")
+                  (equal ob0 "(0 t)") (s/ends-with ob1 " t)")
+                  (fx>= da 12) (fx>= db 12)
+                  (fx> ba1 0) (fx= ba1 ba2)
+                  (fx> bb0 0) (fx<= bdiff 4096))))
+    (if ok
+      (progn
+        (print (cat "  [PASS] audit-r3-brs-hit-alloc (depth=" (str da) " avl-20k-delta=0B brs-deep-vs-root-delta=" (str bdiff) "B)"))
+        t)
+      (progn
+        (print (cat "FAIL: audit-r3-brs-hit-alloc avl=(" oa1 "/" oa2 " ba=" (str ba1) "/" (str ba2)
+                    ") brs=(" ob0 "/" ob1 " bb=" (str bb0) "/" (str bb1) ")"))
+        nil))))
+
+;; Run Step 6 (all 22 counted audit and evaluator parity checks), returning final pass-cnt or -1.
 (def run-m3-phase6 (w comp st-comp alien eval-bin pass-cnt) (!io !fs !exec)
   (if (and (check-audit-c2 w comp alien eval-bin)
            (check-audit-h2 w comp st-comp alien)
@@ -1314,11 +1357,12 @@
            (check-audit-r2 w comp alien eval-bin)
            (check-audit-r3-linearity w comp)
            (check-audit-r3-fbip w comp)
+           (check-audit-r3-brs-hit-alloc st-comp)
            (check-audit-6k-cgap w comp alien)
            (check-audit-6l-o2audit w comp alien)
            (check-audit-6m-neon w comp alien)
            (check-air-eval-parity w comp alien eval-bin))
-    (fx+ pass-cnt 21)
+    (fx+ pass-cnt 22)
     -1))
 
 ;; Execute the complete AIR M3 selftest suite inside work-dir w, returning process exit code 0 or 1.
