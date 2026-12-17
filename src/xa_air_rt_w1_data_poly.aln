@@ -2566,12 +2566,16 @@
             (x86-64 (progn))
             (aarch64 (progn))
             (portable (set! span (select (> si span) si span))))
-          (let ((wlim i64 (select (<= (- lim si) span) lim (+ si span))))
+          (let ((wlim i64 (select (<= (- lim si) span) lim (+ si span)))
+                (hpi i64 0)
+                (npi i64 0))
             (impl
               (wasm32
+                (set! hpi (ptr->i64 hp))
+                (set! npi (ptr->i64 np))
                 (if (and (< ell per)
                          (or (== ell 0)
-                             (!= (call "rt_w1d_eq_bytes" (ptr->i64 np) (+ (ptr->i64 np) per) ell) 0)))
+                             (!= (call "rt_w1d_eq_bytes" npi (+ npi per) ell) 0)))
                   (progn (set! shift per) (set! nmem (- nlen per)))))
               (portable
                 (if (< ell per)
@@ -2585,9 +2589,10 @@
                 (let ((i i64 i0))
                   (impl
                     (wasm32
-                      (while (< i nlen)
-                        (if (!= (load i8 hp (+ pos i)) (load i8 np i)) (break))
-                        (set! i (+ i 1))))
+                      (let ((hpw ptr (i64->ptr hpi)) (npw ptr (i64->ptr npi)))
+                        (while (< i nlen)
+                          (if (!= (load i8 hpw (+ pos i)) (load i8 npw i)) (break))
+                          (set! i (+ i 1)))))
                     (portable
                       (let ((hp_p ptr (ptr+ hp pos)))
                         (while (and (< i nlen) (== (zext i64 (load i8 hp_p i)) (zext i64 (load i8 np i))))
@@ -2598,9 +2603,10 @@
                       (let ((j i64 (- ell 1)))
                         (impl
                           (wasm32
-                            (while (>= j mem)
-                              (if (!= (load i8 hp (+ pos j)) (load i8 np j)) (break))
-                              (set! j (- j 1))))
+                            (let ((hpw ptr (i64->ptr hpi)) (npw ptr (i64->ptr npi)))
+                              (while (>= j mem)
+                                (if (!= (load i8 hpw (+ pos j)) (load i8 npw j)) (break))
+                                (set! j (- j 1)))))
                           (portable
                             (let ((hp_p ptr (ptr+ hp pos)))
                               (while (and (>= j mem) (== (zext i64 (load i8 hp_p j)) (zext i64 (load i8 np j))))
@@ -2611,7 +2617,7 @@
                       (set! i0 i_nmem))))))
             (if (< wlim lim)
               (impl
-                (wasm32 (tailcall "rt_w1d_sfind_swar" hp np pos lim nlen))
+                (wasm32 (tailcall "rt_w1d_sfind_swar" (i64->ptr hpi) (i64->ptr npi) pos lim nlen))
                 (portable (tailcall "rt_w1d_sfind_verify_resume" hp np pos lim nlen 0 0))))
             (ret (i64->val -8))))))
    ))
