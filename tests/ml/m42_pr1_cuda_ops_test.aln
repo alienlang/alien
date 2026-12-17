@@ -1,0 +1,359 @@
+;;; tests/ml/m42_pr1_cuda_ops_test.aln -- Unit & invariant tests for PR #1 Pure-Alien CUDA PTX modules.
+;;;
+;;; Verifies:
+;;;   * All 31 PTX kernels emitted by ml.cuda_pr1_ptx_elem and ml.cuda_pr1_ptx_tc carry .version 7.0/7.4,
+;;;     .target sm_80, .address_size 64, valid .visible .entry headers, and zero used_bytes_mask pragmas.
+;;;   * Strict IEEE FP32 guarantee: zero manual .approx, .ftz, or .tf32 instructions on every FP32 kernel.
+;;;   * Softmax sentinel safety: all SDPA kernels use -FLT_MAX (0fFF7FFFFF) with zero -1000.0f sentinel,
+;;;     minimax degree-6 subnormal (-150/+24/2^-24) + NaN propagation (setp.neu.f32) in strict-IEEE FP32 SDPA.
+;;;   * Host minimax degree-6 exp2 accuracy, IEEE FP32 subnormal preservation (8.1941e-40), and NaN propagation.
+;;;   * Exact PTX FastDiv math for d in {1, 2, 3, 7, 15, 30, 120, 528, 1056, 2^31-1} and u32 boundary n values.
+;;;   * Fail-closed positive and negative guard coverage across all 16 validators in ml.cuda_pr1_ops.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_pr1_ptx_elem :as pe)
+(import ml.cuda_pr1_ptx_tc :as ptc)
+(import ml.cuda_pr1_ops :as pr1)
+
+;; Fails fast with diagnostic message when cond-p is false.
+(def- assert-true ((cond-p bool) (msg str)) -> i64
+  (if cond-p 0 (error (cat "ASSERT FAILED: " msg))))
+
+(def- assert-ok ((r (pair sym any)) (msg str)) -> i64
+  (assert-true (eq (car r) 'ok) (cat msg ": expected ok, got " (str r))))
+
+(def- assert-err ((r (pair sym any)) (msg str)) -> i64
+  (assert-true (eq (car r) 'err) (cat msg ": expected err, got " (str r))))
+
+;; Validates common PTX 7.x / sm_80 invariants on one emitted kernel string.
+(def- check-ptx ((name str) (ptx str) (strict-f32 bool)) -> i64
+  (assert-true (or (s/contains ptx ".version 7.0") (s/contains ptx ".version 7.4")) (cat name ": missing .version 7.0/7.4"))
+  (assert-true (s/contains ptx ".target sm_80") (cat name ": missing .target sm_80"))
+  (assert-true (s/contains ptx ".address_size 64") (cat name ": missing .address_size 64"))
+  (assert-true (s/contains ptx (cat ".visible .entry " name "(")) (cat name ": missing entry"))
+  (assert-true (null (s/contains ptx "used_bytes_mask")) (cat name ": forbidden used_bytes_mask"))
+  (assert-true (null (s/contains ptx ".tf32")) (cat name ": forbidden TF32"))
+  (if strict-f32
+    (progn
+      (assert-true (null (s/contains ptx ".approx")) (cat name ": forbidden .approx in FP32 kernel"))
+      (assert-true (null (s/contains ptx ".ftz")) (cat name ": forbidden .ftz in FP32 kernel"))
+      0)
+    0))
+
+;; Simulates the exact PTX emit-fdiv instruction sequence (including setp.le.u32 + selp.u32 for d == 1)
+;; using arbitrary-precision BigInt arithmetic so full u32 products (m * n up to 2^64) never overflow fixnum.
+(def- sim-ptx-fdiv ((n i64) (d i64) (m i64) (sh i64)) -> i64
+  (let* ((two32 (* 65536 65536))
+         (t (/ (* m n) two32))
+         (u (+ t (/ (- n t) 2)))
+         (sh1 (fxand (fx- sh 1) 31))
+         (q-raw (/ u (fxshl 1 sh1)))
+         (q (if (fx<= d 1) n q-raw))
+         (rem (- n (* q d))))
+    (assert-true (= q (/ n d)) (cat "fast-div q mismatch d=" (str d) " n=" (str n) " got=" (str q)))
+    (assert-true (= rem (mod n d)) (cat "fast-div rem mismatch d=" (str d) " n=" (str n) " got=" (str rem)))
+    0))
+
+(def- check-fdiv-range ((d i64) (m i64) (sh i64) (n i64) (nmax i64)) -> i64
+  (if (fx> n nmax)
+    0
+    (progn
+      (sim-ptx-fdiv n d m sh)
+      (check-fdiv-range d m sh (fx+ n 1) nmax))))
+
+;; Verifies pr1-fast-div-params on one divisor d across [0..1024] and full u32 boundary values.
+(def- check-fdiv ((d i64)) -> i64
+  (let* ((fd (pe/pr1-fast-div-params d))
+         (dd (nth 0 fd)) (m (nth 1 fd)) (sh (nth 2 fd)))
+    (assert-true (fx= dd d) "fast-div d echo")
+    (check-fdiv-range dd m sh 0 1024)
+    (sim-ptx-fdiv 0 dd m sh)
+    (sim-ptx-fdiv 1 dd m sh)
+    (if (fx> d 1) (sim-ptx-fdiv (fx- d 1) dd m sh) 0)
+    (sim-ptx-fdiv d dd m sh)
+    (sim-ptx-fdiv (fx+ d 1) dd m sh)
+    (sim-ptx-fdiv 2147483647 dd m sh)
+    (sim-ptx-fdiv 4294967295 dd m sh)))
+
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- round-f64 ((x f64)) -> f64 (f64 (int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5)))))
+
+;; Evaluates the degree-6 Chebyshev minimax polynomial of emit-ieee-exp2 on host f64 and verifies
+;; accuracy across normal + subnormal [-149, 0], underflow < -150, and NaN propagation.
+(def- sim-minimax-exp2 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) x)
+    ((f64< x -150.0) 0.0)
+    (t
+     (let* ((sub (f64< x -126.0))
+            (z (if sub (f64+ x 24.0) x))
+            (n (round-f64 z))
+            (f (f64- z n))
+            (p (f64+ 0.0013400428 (f64* f 0.0001546144485)))
+            (p (f64+ 0.009618056938 (f64* f p)))
+            (p (f64+ 0.05550327152 (f64* f p)))
+            (p (f64+ 0.2402265072 (f64* f p)))
+            (p (f64+ 0.6931471825 (f64* f p)))
+            (p (f64+ 1.0 (f64* f p)))
+            (out (f64* p (mp/exp2 n))))
+       (if sub (f64* out (f64/ 1.0 16777216.0)) out)))))
+
+;; Dense fractional-offset minimax verification across [-149, 0] (step 0.05 = 2981 points).
+(def- check-exp2-loop ((i i64) (imax i64)) -> i64
+  (if (fx> i imax)
+    0
+    (let* ((x (f64- 0.0 (f64* (f64 i) 0.05)))
+           (got (sim-minimax-exp2 x))
+           (ref (mp/exp2 x))
+           (rel (f64/ (abs-f64 (f64- got ref)) (max-f64 ref 1e-45))))
+      (assert-true (f64< rel 5e-7) (cat "exp2 rel err too large at x=" (f64->str x) " rel=" (f64->str rel)))
+      (check-exp2-loop (fx+ i 1) imax))))
+
+(def- check-ieee-exp2 () -> i64
+  (check-exp2-loop 0 2980)
+  (let* ((sol-x -129.8400357)
+         (sol-got (sim-minimax-exp2 sol-x))
+         (sol-ref (mp/exp2 sol-x))
+         (sol-rel (f64/ (abs-f64 (f64- sol-got sol-ref)) sol-ref)))
+    (assert-true (f64> sol-got 1e-41) "subnormal must not flush to zero")
+    (assert-true (f64< sol-rel 5e-7) "subnormal 8.1941e-40 accuracy"))
+  (assert-true (f64= (sim-minimax-exp2 -151.0) 0.0) "underflow below -150 -> 0.0")
+  (let ((nan-out (sim-minimax-exp2 (f64/ 0.0 0.0))))
+    (assert-true (not (f64= nan-out nan-out)) "NaN must propagate as NaN"))
+  0)
+
+;; Verifies positive and fail-closed negative controls for every public dispatcher validator in ml.cuda_pr1_ops.
+(def- check-guards () -> i64
+  ;; RoPE
+  (assert-ok (pr1/pr1-validate-rope 'bf16 8 1024 32 128) "rope bf16 ok")
+  (assert-ok (pr1/pr1-validate-rope 'f32 8 1024 16 64) "rope f32 ok")
+  (assert-err (pr1/pr1-validate-rope 'f16 8 1024 16 64) "rope bad dt")
+  (assert-err (pr1/pr1-validate-rope 'bf16 8 1024 32 96) "rope non-pow2 d")
+  (assert-err (pr1/pr1-validate-rope 'bf16 8 1024 32 4096) "rope bf16 d>2048")
+  (assert-err (pr1/pr1-validate-rope 'bf16 65536 1024 32 128) "rope bf16 gridDim.y>65535")
+  (assert-err (pr1/pr1-validate-rope 'f32 0 1024 16 64) "rope b<=0")
+  ;; Pad-1D
+  (assert-ok (pr1/pr1-validate-pad-1d 'bf16 'constant 16 4096 64 64) "pad1d bf16 ok")
+  (assert-ok (pr1/pr1-validate-pad-1d 'f32 'reflect 16 4096 64 64) "pad1d f32 ok")
+  (assert-err (pr1/pr1-validate-pad-1d 'bf16 'reflect 16 4096 64 64) "pad1d bf16+reflect")
+  (assert-err (pr1/pr1-validate-pad-1d 'f32 'constant 16 4096 64 64) "pad1d f32+constant")
+  (assert-err (pr1/pr1-validate-pad-1d 'f32 'reflect 16 64 64 4) "pad1d reflect pl>=L")
+  (assert-err (pr1/pr1-validate-pad-1d 'bf16 'constant 16 100 4 4) "pad1d bf16 unaligned")
+  (assert-err (pr1/pr1-validate-pad-1d 'bf16 'constant 1 4294967296 0 0) "pad1d Lout>u32")
+  (assert-err (pr1/pr1-validate-pad-1d 'f32 'reflect 1 2147483640 0 12) "pad1d reflect L+pr-1>i32_max")
+  ;; Pad-2D
+  (assert-ok (pr1/pr1-validate-pad-2d 'bf16 'constant 32 112 112 4 4) "pad2d bf16 ok")
+  (assert-ok (pr1/pr1-validate-pad-2d 'f32 'reflect 32 112 112 4 4) "pad2d f32 ok")
+  (assert-err (pr1/pr1-validate-pad-2d 'bf16 'reflect 32 112 112 4 4) "pad2d bf16+reflect")
+  (assert-err (pr1/pr1-validate-pad-2d 'f32 'constant 32 112 112 4 4) "pad2d f32+constant")
+  (assert-err (pr1/pr1-validate-pad-2d 'bf16 'constant 32 112 128 4 4) "pad2d bf16 Wo>128")
+  (assert-err (pr1/pr1-validate-pad-2d 'bf16 'constant 65536 16 16 4 4) "pad2d bf16 BC>65535")
+  (assert-err (pr1/pr1-validate-pad-2d 'bf16 'constant 65535 65536 16 4 4) "pad2d bf16 BC*Ho>i32")
+  (assert-err (pr1/pr1-validate-pad-2d 'f32 'reflect 32 4 112 4 4) "pad2d reflect ph>=H")
+  (assert-err (pr1/pr1-validate-pad-2d 'f32 'reflect 1 2147483640 16 12 4) "pad2d reflect H+ph-1>i32_max")
+  ;; Cross-stage and output/input handle aliasing guard
+  (assert-ok (pr1/pr1-check-no-alias "c1d" '(1 2 3) '(4 5 6 7)) "alias distinct handles ok")
+  (assert-err (pr1/pr1-check-no-alias "c1d" '(1 2 3) '(1 5 6 7)) "alias wp==x rejected")
+  (assert-err (pr1/pr1-check-no-alias "c1d" '(1 2 3) '(4 2 6 7)) "alias col==w rejected")
+  (assert-err (pr1/pr1-check-no-alias "c1d" '(1 2 3) '(4 5 3 7)) "alias ym==bias rejected")
+  (assert-err (pr1/pr1-check-no-alias "c1d" '(1 2 3) '(4 5 4 7)) "alias duplicate write handle rejected")
+  (assert-err (pr1/pr1-check-no-alias "wino" '(1 2 3) '(4 5 6 6)) "alias m==y rejected")
+  ;; Conv1D, Conv2D, ConvTranspose2D & SDPA
+  (assert-ok (pr1/pr1-validate-conv1d-dw-f32 16 512 1500 7 3) "dw1d ok")
+  (assert-err (pr1/pr1-validate-conv1d-dw-f32 16 512 1500 65 3) "dw1d k>64")
+  (assert-err (pr1/pr1-validate-conv1d-dw-f32 256 512 1500 7 3) "dw1d B*C>65535")
+  (assert-err (pr1/pr1-validate-conv1d-dw-f32 1 1 4294967296 3 1) "dw1d L=2^32 rejected")
+  (assert-err (pr1/pr1-validate-conv1d-dw-f32 1 1 4294967294 3 2) "dw1d L+2*pad>u32_max rejected")
+  (assert-ok (pr1/pr1-validate-conv1d-gemm 'bf16 8 80 512 3000 3 1 1) "c1d gemm ok")
+  (assert-err (pr1/pr1-validate-conv1d-gemm 'bf16 8 81 512 3000 3 1 1) "c1d bf16 odd ci")
+  (assert-err (pr1/pr1-validate-conv1d-gemm 'f32 8 80 512 3000 3 3 1) "c1d bad stride")
+  (assert-err (pr1/pr1-validate-conv1d-gemm 'bf16 1 65538 65535 32 1 1 0) "c1d Co*Ci*K>u32 rejected")
+  (assert-ok (pr1/pr1-validate-conv1d-k3-wino4-f32 8 256 256 1500) "c1d wino ok")
+  (assert-err (pr1/pr1-validate-conv1d-k3-wino4-f32 8 256 256 1501) "c1d wino L%4!=0")
+  (assert-err (pr1/pr1-validate-conv1d-k3-wino4-f32 100000 65535 64 4) "c1d wino B*Ci>u32 rejected")
+  (assert-err (pr1/pr1-validate-conv1d-k3-wino4-f32 1000 65535 64 400) "c1d wino Ci*P>u32 rejected")
+  (assert-err (pr1/pr1-validate-conv1d-k3-wino4-f32 1 64 65536 4) "c1d wino gy=co>65535 rejected")
+  (assert-err (pr1/pr1-validate-conv1d-k3-wino4-f32 1 64 65535 262152) "c1d wino Co*P>u32 isolated (gy<=65535)")
+  (assert-ok (pr1/pr1-validate-conv2d-1x1-bf16 32 256 256 56 56) "c2d 1x1 ok")
+  (assert-err (pr1/pr1-validate-conv2d-1x1-bf16 32 256 256 7 7) "c2d 1x1 hw%8!=0")
+  (assert-ok (pr1/pr1-validate-conv2d-3x3-bf16 32 128 128 56 56) "c2d 3x3 ok")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-bf16 32 128 64 56 56) "c2d 3x3 co<128")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-bf16 32 128 128 56 60) "c2d 3x3 w%8!=0")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-bf16 1 65536 65536 8 8) "c2d 3x3 Ci*Co=2^32 rejected")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-bf16 1 32 128 536870912 8) "c2d 3x3 H*W==2^32 rejected")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-bf16 1 32 128 4294967289 8) "c2d 3x3 H+7 u32 wrap rejected")
+  (assert-ok (pr1/pr1-validate-conv2d-patch-bf16 64 3 768 224 224 16) "c2d patch ok")
+  (assert-err (pr1/pr1-validate-conv2d-patch-bf16 64 3 768 225 224 16) "c2d patch h%p!=0")
+  (assert-err (pr1/pr1-validate-conv2d-patch-bf16 1 32768 1 256 256 256) "c2d patch K=Ci*P^2>i32_max rejected")
+  (assert-ok (pr1/pr1-validate-conv2d-3x3-wino4-f32 16 64 64 56 56) "c2d wino ok")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-wino4-f32 16 32 64 56 56) "c2d wino ci!=64")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-wino4-f32 67108864 64 64 4 4) "c2d wino B*64>u32 rejected")
+  (assert-err (pr1/pr1-validate-conv2d-3x3-wino4-f32 1 64 64 4294967293 4) "c2d wino H+3 u32 wrap isolated (W=4, P<=i32_max)")
+  (assert-ok (pr1/pr1-validate-convt2d-gemm-f32 16 64 64 32 32 3 5 1 2) "ct2d ok")
+  (assert-err (pr1/pr1-validate-convt2d-gemm-f32 16 64 64 32 32 3 5 3 2) "ct2d ph>=kh")
+  (assert-err (pr1/pr1-validate-convt2d-gemm-f32 16 64 64 32 32 3 5 1 5) "ct2d pw>=kw")
+  (assert-err (pr1/pr1-validate-convt2d-gemm-f32 16 64 64 32 80 3 5 1 2) "ct2d wo+kw-1>73")
+  (assert-err (pr1/pr1-validate-convt2d-gemm-f32 1 65538 65535 8 8 1 1 0 0) "ct2d Co*Ci*Kh*Kw>u32 rejected")
+  (assert-err (pr1/pr1-validate-convt2d-gemm-f32 1 1000000 1 8 8 50 50 0 0) "ct2d K=Ci*Kh*Kw>i32_max rejected")
+  (assert-ok (pr1/pr1-validate-sdpa-fwd 8 16 16 1024 1024 64 0.125) "sdpa fwd ok")
+  (assert-err (pr1/pr1-validate-sdpa-fwd 8 16 3 1024 1024 64 0.125) "sdpa fwd hq%hkv!=0")
+  (assert-err (pr1/pr1-validate-sdpa-fwd 8 16 16 1024 1024 64 -0.125) "sdpa fwd neg scale")
+  (assert-ok (pr1/pr1-validate-sdpa-bias-bf16 8 16 512 512 0.125) "sdpa bias ok")
+  (assert-err (pr1/pr1-validate-sdpa-bias-bf16 8 16 500 512 0.125) "sdpa bias sq%64!=0")
+  (assert-err (pr1/pr1-validate-sdpa-bias-bf16 8 16 512 512 -1.0) "sdpa bias neg scale")
+  (assert-err (pr1/pr1-validate-sdpa-bias-bf16 1 10000000 512 64 0.125) "sdpa bias H*Sq>u32 rejected")
+  (assert-ok (pr1/pr1-validate-sdpa-full-bf16-d128 8 16 1024 1024 0.088388) "sdpa full128 ok")
+  (assert-err (pr1/pr1-validate-sdpa-full-bf16-d128 8 16 1024 96 0.088388) "sdpa full128 sk%64!=0")
+  (assert-err (pr1/pr1-validate-sdpa-full-bf16-d128 8 16 1024 1024 0.0) "sdpa full128 zero scale")
+  (assert-ok (pr1/pr1-validate-sdpa-causal-f32-d64 8 12 512 0.125) "sdpa causal f32 ok")
+  (assert-err (pr1/pr1-validate-sdpa-causal-f32-d64 8 12 48 0.125) "sdpa causal f32 s<64")
+  (assert-ok (pr1/pr1-validate-sdpa-causal-bf16-d64 8 16 1024 0.125) "sdpa causal bf16 ok")
+  (assert-ok (pr1/pr1-validate-sdpa-causal-bf16-d64 1 1 64 1.0e-30) "sdpa causal bf16 min safe scale ok")
+  (assert-err (pr1/pr1-validate-sdpa-causal-bf16-d64 1 1 64 1.0e-39) "sdpa causal bf16 fp32-underflow scale rejected")
+  (assert-err (pr1/pr1-validate-sdpa-causal-bf16-d64 8 16 96 0.125) "sdpa causal bf16 s%64!=0")
+  (assert-err (pr1/pr1-validate-sdpa-causal-bf16-d64 8 16 1024 -0.1) "sdpa causal bf16 neg scale")
+  0)
+
+;; Asserts a (pair sym any) result is (err . msg) containing expected substring needle.
+(def- assert-err-has ((r (pair sym any)) (needle str) (msg str)) -> i64
+  (if (and (eq (car r) 'err) (s/contains (str (cdr r)) needle))
+      0
+      (error (cat "ASSERT ERR(" needle ") FAIL " msg ": got " (str r)))))
+
+;; Resolves runtime daemon path; fails closed if explicit ALIEN_ML_RT / ALIEN_ML_RT_BIN points to a missing file.
+(def- find-rt-bin () -> str (!io !fs-ro !exec)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT"))
+        (e2 (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp e1) (fx> (len e1) 0))
+       (if (sh/file-p e1) e1 (error (cat "ALIEN_ML_RT points to missing binary: " e1))))
+      ((and (stringp e2) (fx> (len e2) 0))
+       (if (sh/file-p e2) e2 (error (cat "ALIEN_ML_RT_BIN points to missing binary: " e2))))
+      (t "ext/ml/build/alien-ml-rt"))))
+
+;; Counts occurrences of exact adjacent PTX instruction pairs where `mul.f32 reg, reg, factor`
+;; immediately follows `sub.f32 reg, ...` on the exact same register, failing if any stray mul exists.
+(def- count-adj-sub-mul ((lines (list str)) (reg str) (factor str) (prev-sub bool) (acc i64)) -> i64
+  (if (null lines)
+      acc
+      (let* ((ln (s/trim (car lines)))
+             (mul-pfx (cat "mul.f32 " reg ", " reg ", " factor))
+             (sub-pfx (cat "sub.f32 " reg ", "))
+             (is-mul (s/starts-with ln mul-pfx))
+             (is-sub (s/starts-with ln sub-pfx)))
+        (if (and is-mul (not prev-sub))
+            -1
+            (count-adj-sub-mul (cdr lines) reg factor is-sub (if is-mul (fx+ acc 1) acc))))))
+
+;; Rejects any pre-max score register scaling `mul.f32 %sK, ..., factor` across all %s registers.
+(def- has-premax-score-mul ((lines (list str)) (factor str)) -> bool
+  (if (null lines)
+      nil
+      (let ((ln (s/trim (car lines))))
+        (if (and (s/starts-with ln "mul.f32 %s") (s/contains ln factor))
+            t
+            (has-premax-score-mul (cdr lines) factor)))))
+
+;; Exercises real public dispatchers & all 3 GEMM -prepare! helpers against a live CPU daemon
+;; session to prove aliasing & shape/GEMM-bound errors fail closed BEFORE any RPC or kernel enqueue.
+(def- check-live-dispatch-guards! ((dc pr1/Pr1Ctx)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((rt-path (find-rt-bin)))
+    (if (not (sh/file-p rt-path))
+        0
+        (let ((sr (rt/rt-start rt-path "cpu")))
+          (assert-ok sr "start cpu daemon for dispatcher guard check")
+          (let ((ds (cdr sr)))
+            (assert-err-has (pr1/pr1-conv1d-gemm! ds dc 'f32 1 2 1 3 4 5 6 1 8 8 32 3 1 1) "alias" "dispatch c1d wp==x alias")
+            (assert-err-has (pr1/pr1-conv1d-gemm-prepare! ds 1 2 1 1 8 8 32 3) "alias" "prepare c1d ym==col alias")
+            (assert-err-has (pr1/pr1-conv1d-gemm-prepare! ds 1 2 3 1 1000000 8 32 3000) "i32" "prepare c1d K>i32_max")
+            (assert-err-has (pr1/pr1-conv2d-patch-bf16-prepare! ds 1 2 2 1 3 8 14 14 16) "alias" "prepare patch ym==w alias")
+            (assert-err-has (pr1/pr1-conv2d-patch-bf16-prepare! ds 1 2 3 1 32768 8 14 14 256) "i32" "prepare patch K>i32_max")
+            (assert-err-has (pr1/pr1-convt2d-gemm-f32-prepare! ds 1 2 1 1 8 8 8 8 3 3) "alias" "prepare ct2d ym==col alias")
+            (assert-err-has (pr1/pr1-convt2d-gemm-f32-prepare! ds 1 2 3 1 1000000 8 8 8 50 50) "i32" "prepare ct2d K>i32_max")
+            (assert-err-has (pr1/pr1-rope-interleaved! ds dc 'f32 1 2 3 1 1 1 64 64) "alias" "dispatch rope y==x alias")
+            (assert-err-has (pr1/pr1-sdpa-causal-bf16-d64! ds dc 1 2 3 2 1 1 64 0.125) "alias" "dispatch sdpa o==k alias")
+            (rt/rt-stop ds)
+            0)))))
+
+;; Verifies all 31 Pure-Alien PR #1 PTX kernels, minimax subnormal/NaN exp2, FastDiv math, and fail-closed guards.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-ptx "pr1_rope_il_bf16" (pe/pr1-rope-il-bf16-ptx) nil)
+  (check-ptx "pr1_rope_il_f32" (pe/pr1-rope-il-f32-ptx) t)
+  (let ((p1b (pe/pr1-pad1d-const-bf16-ptx))
+        (p1f (pe/pr1-pad1d-reflect-f32-ptx))
+        (p2f (pe/pr1-pad2d-reflect-f32-ptx)))
+    (check-ptx "pr1_pad1d_const_bf16" p1b nil)
+    (check-ptx "pr1_pad1d_reflect_f32" p1f t)
+    (check-ptx "pr1_pad2d_reflect_f32" p2f t)
+    (assert-true (s/contains p1b "setp.le.u32 %p7") "pad1d bf16 FastDiv d==1 guard")
+    (assert-true (s/contains p1f "setp.le.u32 %p7") "pad1d f32 FastDiv d==1 guard")
+    (assert-true (s/contains p2f "setp.le.u32 %p7") "pad2d f32 FastDiv d==1 guard"))
+  (check-ptx "pr1_pad2d_const_bf16" (pe/pr1-pad2d-const-bf16-ptx) nil)
+  (check-ptx "pr1_conv1d_dw_f32" (pe/pr1-conv1d-dw-f32-ptx) t)
+  (check-ptx "pr1_im2col1d_bf16" (pe/pr1-im2col1d-bf16-ptx) nil)
+  (check-ptx "pr1_im2col1d_f32" (pe/pr1-im2col1d-f32-ptx) t)
+  (check-ptx "pr1_im2col2d_t_f32" (pe/pr1-im2col2d-t-f32-ptx) t)
+  (check-ptx "pr1_patch_pack_bf16" (pe/pr1-patch-pack-bf16-ptx) nil)
+  (check-ptx "pr1_nhwc_to_nchw_bias_bf16" (pe/pr1-nhwc-to-nchw-bias-bf16-ptx) nil)
+  (check-ptx "pr1_nhwc_to_nchw_bias_f32" (pe/pr1-nhwc-to-nchw-bias-f32-ptx) t)
+  (check-ptx "pr1_bias_add_nchw_bf16" (pe/pr1-bias-add-nchw-bf16-ptx) nil)
+  (check-ptx "pr1_bias_add_nchw_f32" (pe/pr1-bias-add-nchw-f32-ptx) t)
+  (check-ptx "pr1_wpack_3x3_bf16" (pe/pr1-wpack-3x3-bf16-ptx) nil)
+  (check-ptx "pr1_wflip_2d_f32" (pe/pr1-wflip-2d-f32-ptx) t)
+  (check-ptx "pr1_w_to_kci_bf16" (pe/pr1-w-to-kci-bf16-ptx) nil)
+  (check-ptx "pr1_w_to_kci_f32" (pe/pr1-w-to-kci-f32-ptx) t)
+  (check-ptx "pr1_wino4_filter_f32" (ptc/pr1-wino4-filter-f32-ptx) t)
+  (check-ptx "pr1_wino4_input_f32" (ptc/pr1-wino4-input-f32-ptx) t)
+  (check-ptx "pr1_wino4_bgemm_f32_64" (ptc/pr1-wino4-bgemm-f32-64-ptx) t)
+  (check-ptx "pr1_wino4_output_f32" (ptc/pr1-wino4-output-f32-ptx) t)
+  (check-ptx "pr1_wino1d4_filt_f32" (ptc/pr1-wino1d4-filt-f32-ptx) t)
+  (check-ptx "pr1_wino1d4_in_f32" (ptc/pr1-wino1d4-in-f32-ptx) t)
+  (check-ptx "pr1_wino1d4_out_f32" (ptc/pr1-wino1d4-out-f32-ptx) t)
+  (check-ptx "pr1_conv2d_3x3_bf16" (ptc/pr1-conv2d-3x3-bf16-ptx) nil)
+  (let ((sb (ptc/pr1-sdpa-bias-bf16-d64-ptx))
+        (sf (ptc/pr1-sdpa-full-bf16-d128-ptx))
+        (sc (ptc/pr1-sdpa-causal-f32-d64-ptx))
+        (scb (ptc/pr1-sdpa-causal-bf16-d64-ptx)))
+    (check-ptx "pr1_sdpa_bias_bf16_d64" sb nil)
+    (check-ptx "pr1_sdpa_full_bf16_d128" sf nil)
+    (check-ptx "pr1_sdpa_causal_f32_d64" sc t)
+    (check-ptx "pr1_sdpa_causal_bf16_d64" scb nil)
+    (let ((sb-lines (s/split-lines sb))
+          (sc-lines (s/split-lines sc)))
+      (assert-true (and (s/contains sb "0fFF7FFFFF") (null (s/contains sb "0fC47A0000"))
+                        (not (has-premax-score-mul sb-lines "0f3FB8AA3B"))
+                        (fx= (count-adj-sub-mul sb-lines "%ft0" "0f3FB8AA3B" nil 0) 9)
+                        (fx= (count-adj-sub-mul sb-lines "%ft1" "0f3FB8AA3B" nil 0) 9)
+                        (fx= (count-adj-sub-mul sb-lines "%ft2" "0f3FB8AA3B" nil 0) 8)
+                        (fx= (count-adj-sub-mul sb-lines "%ft3" "0f3FB8AA3B" nil 0) 8))
+                   "sdpa bias -FLT_MAX + all 34 log2(e) muls immediately follow matching sub.f32")
+      (assert-true (and (s/contains sf "0fFF7FFFFF") (null (s/contains sf "0fC47A0000"))) "sdpa full128 -FLT_MAX")
+      (assert-true (and (s/contains scb "0fFF7FFFFF") (null (s/contains scb "0fC47A0000"))
+                        (fx= (fx- (len (s/split-str scb "@%p4 selp.f32 %ft0, 0f00000000")) 1) 8)
+                        (fx= (fx- (len (s/split-str scb "@%p4 selp.f32 %ft1, 0f00000000")) 1) 8)
+                        (fx= (fx- (len (s/split-str scb "@%p4 selp.f32 %ft2, 0f00000000")) 1) 8)
+                        (fx= (fx- (len (s/split-str scb "@%p4 selp.f32 %ft3, 0f00000000")) 1) 8))
+                   "sdpa causal bf16 -FLT_MAX + all 4 regs x 8 post-ex2 masked zeroing selects")
+      (assert-true (and (s/contains sc "0fFF7FFFFF")
+                        (not (has-premax-score-mul sc-lines "%fsc"))
+                        (fx= (count-adj-sub-mul sc-lines "%ft0" "%fsc" nil 0) 20)
+                        (s/contains sc "0f39222000") (s/contains sc "0f3AAFA460")
+                        (s/contains sc "0f3C1D950E") (s/contains sc "0f3D635766")
+                        (s/contains sc "0f3E75FDF0") (s/contains sc "0f3F317218")
+                        (s/contains sc "0f3F800000")
+                        (s/contains sc "0f33800000") (s/contains sc "0fC3160000")
+                        (s/contains sc "setp.neu.f32"))
+                   "sdpa causal f32 all 20 post-max scale*log2(e) muls immediately follow sub.f32 + 7 minimax coeffs + subnormals + NaN")))
+  (check-fdiv 1) (check-fdiv 2) (check-fdiv 3) (check-fdiv 7) (check-fdiv 15)
+  (check-fdiv 30) (check-fdiv 120) (check-fdiv 528) (check-fdiv 1056) (check-fdiv 2147483647)
+  (check-ieee-exp2)
+  (check-guards)
+  (let ((dc (pr1/make-pr1ctx 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (check-live-dispatch-guards! dc)
+    (pr1/pr1-ctx-free! dc)
+    (print "M42_PR1_CUDA_OPS_CPU_PASS")
+    0))
