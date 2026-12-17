@@ -107,7 +107,10 @@
         (cons "xa-be-x64-pp-elim-sext32" 3)
         (cons "xa-be-x64-pp-lc-fma" 3)
         (cons "xa-be-x64-switch-jtbl-pick-temp" 3)
-        (cons "xa-be-x64-emit-switch-jtbl-tmp" 16)))
+        (cons "xa-be-x64-emit-switch-jtbl-tmp" 16)
+        (cons "xa-prep-shadow-names" 2)
+        (cons "xa-prep-delim-p" 2)
+        (cons "xa-prep-rename-sub-loop" 5)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
 (def- xacm-find ((es (list any)) (name str)) -> any
@@ -375,6 +378,10 @@
     ((equal name "xa-be-x64-emit-switch-jtbl-tmp")
      (xa-be-x64-emit-switch-jtbl-tmp (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
        (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs)))
+    ((equal name "xa-prep-shadow-names") (xa-prep-shadow-names (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-prep-delim-p") (xa-prep-delim-p (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-prep-rename-sub-loop")
+     (xa-prep-rename-sub-loop (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs)))
     (t (error (cat "alien-compiler: no dispatch for " name)))))
 
 ;; C `main` of object-built compilers: dispatch `--call <fn>` with the packed ELF runtime's argument conventions.
