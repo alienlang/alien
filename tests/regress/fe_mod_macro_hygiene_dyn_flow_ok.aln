@@ -1,0 +1,191 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Module macro hygiene parity across non-flowing data analysis, hole-carrying match patterns,
+;; `(dyn ...)` / `(pack-dyn ...)` specs, and `!`/`&`-prefixed newtypes in templates and return types.
+
+(module m
+  (export helper id-sym Box make-box box-v Buf make-buf buf-val
+          Display Src Iter Result
+          check-list-eq check-helper-eq check-member check-let-chain
+          check-match-data check-match-flow check-ifsome-data check-ifsome-flow
+          match-hole-list match-hole-rec
+          def-show def-show-tp wrap-show-shadow def-mk-disp def-mk-src-shadow
+          def-mk-iter def-mk-iter-hole norm-mk-src-shadow norm-mk-result
+          def-use-buf with-buf def-peek-buf)
+
+  (struct Box (v i64))
+  (newtype Buf !vec val)
+
+  (trait (Display a) (show ((x a)) -> i64))
+  (impl (Display i64)
+    ;; Adds one to an integer display value.
+    (def show ((x i64)) -> i64 (+ x 1)))
+
+  (trait (Src a !e) (read-v ((x a)) -> i64 !e))
+  (impl (Src i64 !pure)
+    ;; Reads one more than the integer source value.
+    (def read-v ((x i64)) -> i64 (+ x 1)))
+
+  (trait (Iter a) (:type Item) (next ((x a)) -> (Item a)))
+  (impl (Iter i64) (:type Item Box)
+    ;; Boxes the incremented integer value.
+    (def next ((x i64)) -> Box (make-box (+ x 1))))
+
+  (trait (Result a) (val-of ((x a)) -> i64))
+  (impl (Result i64)
+    ;; Returns one more than the integer result value.
+    (def val-of ((x i64)) -> i64 (+ x 1)))
+
+  ;; Helper function whose name collides with quoted data symbols and pattern binders.
+  (def helper () -> i64 99)
+
+  ;; Identity helper for macro-time symbol data checks.
+  (def id-sym (s) s)
+
+  ;; Non-flowing `(list 'helper)` inside `eq` must keep `'helper` unrewritten.
+  (defmacro check-list-eq ()
+    (if (eq (car (list 'helper)) 'helper) 1 0))
+
+  ;; Non-flowing helper call `(id-sym 'helper)` inside `eq` must keep `'helper` unrewritten.
+  (defmacro check-helper-eq ()
+    (if (eq (id-sym 'helper) 'helper) 1 0))
+
+  ;; Non-flowing `(member x (list 'helper 'other))` must match plain symbol `helper`.
+  (defmacro check-member (x)
+    (if (member x (list 'helper 'other)) 1 0))
+
+  ;; Non-flowing `let` chain `(a 'helper)` -> `(b (list a))` must not propagate flow back into `a`.
+  (defmacro check-let-chain ()
+    (let ((a 'helper))
+      (let ((b (list a)))
+        (if (eq (car b) 'helper) 1 0))))
+
+  ;; Non-flowing `match` scrutinee whose binder `s` is only compared must keep `'helper` as data.
+  (defmacro check-match-data ()
+    (match (list 'helper)
+      ((list s) (if (eq s 'helper) 1 0))
+      (_ 0)))
+
+  ;; Positive control: flowing `match` binder `s` qualifies `'helper` to `m/helper`.
+  (defmacro check-match-flow ()
+    (match (list 'helper)
+      ((list s) (list s))
+      (_ 0)))
+
+  ;; Non-flowing `if-some` binding compared as data must keep `'helper` unrewritten.
+  (defmacro check-ifsome-data ()
+    (if-some ((s (car (list 'helper))))
+      (if (eq s 'helper) 1 0)
+      0))
+
+  ;; Positive control: flowing `if-some` binding qualifies `'helper` to `m/helper`.
+  (defmacro check-ifsome-flow ()
+    (if-some ((s (car (list 'helper))))
+      (list s)
+      0))
+
+  ;; Hole-carrying list pattern `(list helper ,pat)` must shadow `m/helper` in the arm body.
+  (defmacro match-hole-list (pat e)
+    `(match ,e
+       ((list helper ,pat) helper)
+       (_ 0)))
+
+  ;; Hole-carrying record pattern `(record (:a helper) (:b ,pat))` must shadow `m/helper` in the arm body.
+  (defmacro match-hole-rec (pat e)
+    `(match ,e
+       ((record (:a helper) (:b ,pat)) helper)))
+
+  ;; Template emitting a `(dyn Display)` parameter type.
+  (defmacro def-show (fname)
+    `(def ,fname ((d (dyn Display))) -> i64
+       (show d)))
+
+  ;; Template emitting a `(dyn Display)` parameter type when a type parameter also names `Display`.
+  (defmacro def-show-tp (fname)
+    `(def (,fname Display) ((x Display) (d (dyn Display))) -> i64
+       (show d)))
+
+  ;; Template emitting `(pack-dyn Display ,x)` inside a `let` shadowing `Display`.
+  (defmacro wrap-show-shadow (x)
+    `(let ((Display 123))
+       (show (pack-dyn Display ,x))))
+
+  ;; Template emitting a `-> (dyn Display)` return type.
+  (defmacro def-mk-disp (fname)
+    `(def ,fname ((x i64)) -> (dyn Display)
+       (pack-dyn Display x)))
+
+  ;; Template emitting `-> (dyn (Src !pure))` when parameter `Src` shadows trait `Src`.
+  (defmacro def-mk-src-shadow (fname)
+    `(def ,fname ((Src i64)) -> (dyn (Src !pure))
+       (pack-dyn (Src !pure) Src)))
+
+  ;; Template emitting `-> (dyn (Iter (= (Item) Box)))` with an associated-type binding.
+  (defmacro def-mk-iter (fname)
+    `(def ,fname ((x i64)) -> (dyn (Iter (= (Item) Box)))
+       (pack-dyn (Iter (= (Item) Box)) x)))
+
+  ;; Template emitting `(dyn (Iter (= (Item) ,ty)))` and `(pack-dyn ...)` with an unquote type hole.
+  (defmacro def-mk-iter-hole (fname ty)
+    `(def ,fname ((x i64)) -> (dyn (Iter (= (Item) ,ty)))
+       (pack-dyn (Iter (= (Item) ,ty)) x)))
+
+  ;; Normal module function returning `-> (dyn (Src !pure))` with parameter `Src` shadowing trait `Src`.
+  (def norm-mk-src-shadow ((Src i64)) -> (dyn (Src !pure))
+    (pack-dyn (Src !pure) Src))
+
+  ;; Normal module function returning `-> (dyn Result)` where the trait is named `Result`.
+  (def norm-mk-result ((x i64)) -> (dyn Result)
+    (pack-dyn Result x))
+
+  ;; Template emitting a unique `!Buf` newtype parameter.
+  (defmacro def-use-buf (fname)
+    `(def ,fname ((b !Buf)) -> i64
+       (len (buf-val b))))
+
+  ;; Template emitting a unique `!Buf` newtype `let` binding.
+  (defmacro with-buf (e)
+    `(let (((b !Buf) (make-buf ,e)))
+       (len (buf-val b))))
+
+  ;; Template emitting a borrowed `&Buf` newtype parameter.
+  (defmacro def-peek-buf (fname)
+    `(def ,fname ((b &Buf)) -> i64
+       (len (buf-val b)))))
+
+(import m :as m)
+
+(m/def-show my-show)
+(m/def-show-tp my-show-tp)
+(m/def-mk-disp my-mk-disp)
+(m/def-mk-src-shadow my-mk-src)
+(m/def-mk-iter my-mk-iter)
+(m/def-mk-iter-hole my-mk-iter-hole m/Box)
+(m/def-use-buf my-use-buf)
+(m/def-peek-buf my-peek-buf)
+
+;; Exercises all module macro hygiene and dyn/newtype checks and returns their ordered results.
+(def main () -> (list i64)
+  (let (((b !m/Buf) (m/make-buf (vec 1 2 3))))
+    (list
+      (m/check-list-eq)
+      (m/check-helper-eq)
+      (m/check-member helper)
+      (m/check-let-chain)
+      (m/check-match-data)
+      (m/check-match-flow)
+      (m/check-ifsome-data)
+      (m/check-ifsome-flow)
+      (m/match-hole-list _ (list 42 0))
+      (m/match-hole-rec _ (map ':a 43 ':b 0))
+      (my-show (pack-dyn m/Display 41))
+      (my-show-tp 0 (pack-dyn m/Display 41))
+      (m/wrap-show-shadow 41)
+      (m/show (my-mk-disp 41))
+      (m/read-v (my-mk-src 41))
+      (m/box-v (m/next (my-mk-iter 41)))
+      (m/box-v (m/next (my-mk-iter-hole 41)))
+      (m/read-v (m/norm-mk-src-shadow 41))
+      (m/val-of (m/norm-mk-result 41))
+      (my-use-buf (m/make-buf (vec 1 2 3)))
+      (m/with-buf (vec 1 2 3))
+      (my-peek-buf b))))

@@ -1167,6 +1167,41 @@
     (list (car texpr) (xae-t18b-mod-rw-dyn-spec (cadr texpr) tpset env))
     texpr))
 
+;; Hole-aware template rewriter for effect and `(= (Assoc) Ty)` items inside a `dyn` spec.
+(def xae-mtp-dyn-items (xs mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t
+     (let ((x (car xs)))
+       (xae-mtp-dyn-items (cdr xs) mlex env
+         (cons
+           (cond
+             ((xae-mtp-hole-p x) (xae-mtp-hole x mlex env))
+             ((and (pairp x) (fx= (xae-proper-list-len-loop x 0) 3)
+                   (symbolp (car x)) (equal (string-downcase (str (car x))) "=")
+                   (pairp (cadr x)) (null (cdr (cadr x))))
+              (let* ((a0 (car (cadr x)))
+                     (na0 (cond
+                            ((xae-mtp-hole-p a0) (xae-mtp-hole a0 mlex env))
+                            ((and (symbolp a0) (not (null a0))) (xae-mtp-sym a0 (map) env))
+                            (t a0))))
+                (list (car x) (list na0) (xae-mtp-rw-type (nth 2 x) mlex env))))
+             (t (xae-mtp-opaque x mlex env)))
+           acc))))))
+
+;; Hole-aware template rewriter for a `dyn` trait spec (`Trait` or `(Trait E ... (= (Assoc) Ty) ...)`).
+(def xae-mtp-dyn-spec (spec mlex env)
+  (cond
+    ((xae-mtp-hole-p spec) (xae-mtp-hole spec mlex env))
+    ((and (symbolp spec) (not (null spec))) (xae-mtp-sym spec (map) env))
+    ((and (pairp spec) (or (xae-mtp-hole-p (car spec)) (and (symbolp (car spec)) (not (null (car spec))))))
+     (let* ((hd (car spec))
+            (nhd (if (xae-mtp-hole-p hd) (xae-mtp-hole hd mlex env) (xae-mtp-sym hd (map) env))))
+       (cons nhd (xae-mtp-dyn-items (cdr spec) mlex env nil))))
+    (t (xae-mtp-opaque spec mlex env))))
+
 ;; Module-flattens a `(pack-dyn spec expr)` expression.
 (def xae-t18b-mod-rw-pack-dyn (hd args lex env)
   (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
