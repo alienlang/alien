@@ -1677,6 +1677,75 @@
                         (vp8-prefix-lf-ok? f-vp8m))))))
     (missing-checks checks nil)))
 
+;; Verifies P22 (GIF) and P23 (BMP) production call sites in lib/gif_decode.aln and lib/bmp_decode.aln.
+(def- check-gif-bmp-caller-links ((gd-src str) (bd-src str)) -> (list str)
+  (let* ((strip1 (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+         (gd (strip1 gd-src)) (bd (strip1 bd-src))
+         (f-grh (parse-def-form gd "(def- read-header "))
+         (f-gpi (parse-def-form gd "(def- (parse-image a) "))
+         (f-gpe (parse-def-form gd "(def- (parse-extension a) "))
+         (f-gpr (parse-def-form gd "(def- paint-rows "))
+         (f-gct (parse-def-form gd "(def- clear-tile "))
+         (f-gps (parse-def-form gd "(def- precheck-stream "))
+         (f-bh (parse-def-form bd "(def- header "))
+         (f-bl (parse-def-form bd "(def- layout "))
+         (f-bf (parse-def-form bd "(def- field "))
+         (f-bcm (parse-def-form bd "(def- checked-masks "))
+         (f-bs (parse-def-form bd "(def- sample "))
+         (f-bsr (parse-def-form bd "(def- source-row "))
+         (checks
+           (list
+             (list "gif_decode:read-header:screen-dims-ok" (pred-controls-distinct-branch? f-grh "gg/gif-screen-dims-ok?" ""))
+             (list "gif_decode:read-header:palette-size" (live-call-in-expr? f-grh "gg/gif-palette-size"))
+             (list "gif_decode:parse-image:rect-in-screen" (pred-controls-distinct-branch? f-gpi "gg/gif-rect-in-screen?" ""))
+             (list "gif_decode:parse-image:lzw-min-bits" (exact-guard-branch? f-gpi (list "gg/gif-lzw-min-bits-ok?" (list "byte" "s" "lit"))))
+             (list "gif_decode:precheck-stream:rect-in-screen" (pred-controls-distinct-branch? f-gps "gg/gif-rect-in-screen?" ""))
+             (list "gif_decode:precheck-stream:lzw-min-bits" (exact-guard-branch? f-gps (list "gg/gif-lzw-min-bits-ok?" "mb")))
+             (list "gif_decode:parse-extension:disposal" (live-call-in-expr? f-gpe "gg/gif-disposal-from-flags"))
+             (list "gif_decode:paint-rows:pixel-offset" (live-call-in-expr? f-gpr "gg/gif-pixel-offset"))
+             (list "gif_decode:clear-tile:pixel-offset" (live-call-in-expr? f-gct "gg/gif-pixel-offset"))
+             (list "bmp_decode:header:dib-size-ok" (pred-controls-distinct-branch? f-bh "bg/bmp-dib-size-ok?" ""))
+             (list "bmp_decode:layout:abs-height" (live-call-in-expr? f-bl "bg/bmp-abs-height"))
+             (list "bmp_decode:layout:supported" (pred-controls-distinct-branch? f-bl "bg/bmp-supported?" ""))
+             (list "bmp_decode:layout:row-stride" (live-call-in-expr? f-bl "bg/bmp-row-stride"))
+             (list "bmp_decode:layout:pixel-span-ok" (pred-controls-distinct-branch? f-bl "bg/bmp-pixel-span-ok?" ""))
+             (list "bmp_decode:field:mask-max" (live-call-in-expr? f-bf "bg/bmp-mask-max"))
+             (list "bmp_decode:field:ctz32" (live-call-in-expr? f-bf "bg/bmp-ctz32"))
+             (list "bmp_decode:checked-masks:masks-ok" (exact-guard-branch? f-bcm (list "bg/bmp-masks-ok?" "r" "g" "b" "a" "bits")))
+             (list "bmp_decode:sample:scale-channel" (live-call-in-expr? f-bs "bg/bmp-scale-channel"))
+             (list "bmp_decode:source-row:source-row" (live-call-in-expr? f-bsr "bg/bmp-source-row")))))
+    (missing-checks checks nil)))
+
+;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64).
+(def- run-self-test-gif-bmp ((gd str) (bd str)) -> i64 !io
+  (let* (;; 59) Bypassed gg/gif-rect-in-screen? in parse-image
+         (gd59 (replace-once gd "(not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))" "nil"))
+         (miss59 (check-gif-bmp-caller-links gd59 bd))
+         ;; 60) Bypassed gg/gif-lzw-min-bits-ok? in parse-image
+         (gd60 (replace-once gd "(not (gg/gif-lzw-min-bits-ok? (byte s lit)))" "nil"))
+         (miss60 (check-gif-bmp-caller-links gd60 bd))
+         ;; 61) Bypassed bg/bmp-dib-size-ok? in header
+         (bd61 (replace-once bd "(not (bg/bmp-dib-size-ok? dib))" "nil"))
+         (miss61 (check-gif-bmp-caller-links gd bd61))
+         ;; 62) Bypassed bg/bmp-abs-height in layout
+         (bd62 (replace-once bd "(h (bg/bmp-abs-height raw-h))" "(h raw-h)"))
+         (miss62 (check-gif-bmp-caller-links gd bd62))
+         ;; 63) Bypassed bg/bmp-pixel-span-ok? in layout
+         (bd63 (replace-once bd "(not (bg/bmp-pixel-span-ok? off stop end w h bits))" "nil"))
+         (miss63 (check-gif-bmp-caller-links gd bd63))
+         ;; 64) Bypassed bg/bmp-masks-ok? in checked-masks
+         (bd64 (replace-once bd "(not (bg/bmp-masks-ok? r g b a bits))" "nil"))
+         (miss64 (check-gif-bmp-caller-links gd bd64))
+         (rc (first-fail
+               (list
+                 (cons (str-in-list? "gif_decode:parse-image:rect-in-screen" miss59) " 59: bypassed gif-rect-in-screen? was accepted")
+                 (cons (str-in-list? "gif_decode:parse-image:lzw-min-bits" miss60) " 60: bypassed gif-lzw-min-bits-ok? was accepted")
+                 (cons (str-in-list? "bmp_decode:header:dib-size-ok" miss61) " 61: bypassed bmp-dib-size-ok? was accepted")
+                 (cons (str-in-list? "bmp_decode:layout:abs-height" miss62) " 62: bypassed bmp-abs-height was accepted")
+                 (cons (str-in-list? "bmp_decode:layout:pixel-span-ok" miss63) " 63: bypassed bmp-pixel-span-ok? was accepted")
+                 (cons (str-in-list? "bmp_decode:checked-masks:masks-ok" miss64) " 64: bypassed bmp-masks-ok? was accepted")))))
+    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=64") 0) rc)))
+
 ;; Runs Wave 13 P20..P21 AST dominance, (and nil ...), literal-arg, loop-filter, and closure self-tests (cases 44..56).
 (def- run-self-test-w13 ((jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
   (let* (
@@ -1740,7 +1809,7 @@
                  (cons (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss54) " 54: removed VP8 UV loop-filter in decode-mbs-tile! was accepted")
                  (cons (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize") " 55: prohibited media_resize import in jpeg was accepted")
                  (cons (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb") " 56: prohibited jpeg_thumb import in jpeg was accepted")))))
-    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=58") 0) rc)))
+    (if (fx= rc 0) (run-self-test-gif-bmp (read-file "lib/gif_decode.aln") (read-file "lib/bmp_decode.aln")) rc)))
 
 ;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
 (def- run-self-test-w11-vp8 ((et str) (d4 str) (mf str) (im str) (io str) (ve str) (vb str)
@@ -1834,7 +1903,10 @@
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
                                         (append (check-w11-caller-links et d4 mf im io ve vb)
                                                 (append (check-w13-caller-links jp jt mt vp8)
-                                                        (check-decode-import-closure (decode-only-roots) "" "" nil))))))
+                                                        (append (check-gif-bmp-caller-links
+                                                                  (read-file "lib/gif_decode.aln")
+                                                                  (read-file "lib/bmp_decode.aln"))
+                                                                (check-decode-import-closure (decode-only-roots) "" "" nil)))))))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1984,8 +2056,11 @@
                                           (check-w13-caller-links
                                             (read-file "lib/jpeg.aln") (read-file "lib/jpeg_thumb.aln")
                                             (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_tile.aln"))
-                                          (check-decode-import-closure (decode-only-roots) "" "" nil)))))))
+                                          (append
+                                            (check-gif-bmp-caller-links
+                                              (read-file "lib/gif_decode.aln") (read-file "lib/bmp_decode.aln"))
+                                            (check-decode-import-closure (decode-only-roots) "" "" nil))))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=82") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=102") 0)))))))))))
