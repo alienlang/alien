@@ -297,7 +297,7 @@
         (if (f64= bmax 0.0) obuf
           (let* ((fe0 (istft-ilogb bmax))
                  (fe (if (fx< fe0 -1022) -1022 fe0))
-                 (lo-cut (if (fx> fe -574) (istft-ldexp 1.0 (fx- fe 448)) 0.0))
+                 (lo-cut (if (fx> fe -626) (istft-ldexp 1.0 (fx- fe 448)) 0.0))
                  ((a1 !f64-vec) (istft-unpack-frame rpv ipv off m bits fe t lo-cut has-hi hi-cap
                                                     ucos usin 0 (f64-vec-make (fxshl m 1) 0.0)))
                  (a2 (istft-fft-stages a1 m 2 ftw))
