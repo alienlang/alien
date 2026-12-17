@@ -1079,6 +1079,7 @@
   (let*
     (
          (_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
+         (_sw-live-check (xa-be-x64-sw-live-selftest))
          (_bs-scrub-check (xa-be-x64-backedge-scrub-selftest))
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
