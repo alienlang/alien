@@ -998,7 +998,7 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
   - **Optimizer, branching, WAL & live 6-process cluster swarm (`tests/db/w11_chaos_c7_test.aln`, `1,800` trials):** 500 `aql_opt` oracle plans, 400 branching/merge trials, 400 bulk `OrdTree` trials, 400 3-tier `WalWriter` trials, and 100 live 2x3 `acr_dist_alnr` 2PC/quorum trials.
   - **Fast WAL, GIN, agent memory, HTAP & mTLS cluster swarm (`tests/db/w12_chaos_c8_test.aln`, `2,500` trials):** 500 `wal_fast`, 600 `jsonb_gin`, 500 `ai_memory`, 500 `dw_live_bridge`, and 400 live `acr_dist_alnr` TCP/mTLS + Wasm staging trials.
   - **Pager ceilings, Wasm WAL, HTAP delta, dist AQL & membership swarm (`tests/db/w13_chaos_c9_test.aln`, `3,000` trials):** 600 pager (`pager-open-wb`, `pager-nowal`, `pager-mmap-get`), 600 `embed_wasm_wal` (400 native + 200 live `wasm32 --lib` under Node), 600 `dw_htap_delta`, 600 live 4-shard dist AQL (TCP/mTLS), and 600 live `rf = 3` rolling-membership trials.
-  - **Vacuum, release Wasm, multi-shard HTAP, joins & streams swarm (`tests/db/w14_chaos_c10_test.aln`, `3,500` trials; `strace`/Node `[SKIP]` if absent):**
+  - **Vacuum, release Wasm, multi-shard HTAP, joins & streams swarm (`tests/db/w14_chaos_c10_test.aln`, `3,501` trials; `strace`/Node `[SKIP]` if absent):**
     - 700 `pager_vacuum` / `pschema-vacuum` trials including real `strace` fault injection (`fdatasync` `EIO`, `pwrite64` `ENOSPC`, `renameat` `EIO`/`SIGKILL`).
     - 700 native `--wasm-strip`, ordered-lane load, and `embed_wasm_wal` trials (200 live `wasm32 --lib` under Node).
     - 700 4-/8-shard `dw_dist_htap` + `backup_enc` Suite 1/2 trials.

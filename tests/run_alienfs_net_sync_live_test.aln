@@ -1,5 +1,5 @@
-#!/usr/bin/env alien-run
 ;;; tests/run_alienfs_net_sync_live_test.aln -- Live 2-Node AOSYNC1 Merkle Space Replication & Chaos Suite over Real OS Loopback TCP
+;;; Run: build/alien --acr --lib-dir lib --file tests/run_alienfs_net_sync_live_test.aln --run xa-cli-main
 ;;;
 ;;; Drives two isolated AlienFS FsStore nodes (Node A and Node B) over REAL OS loopback TCP sockets
 ;;; (127.0.0.1:<ephemeral-port> via lib/acr_net.aln) carrying canonical AOSYNC1 frames

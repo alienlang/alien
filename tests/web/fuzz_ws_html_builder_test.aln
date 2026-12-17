@@ -354,7 +354,19 @@
          (check (and (not (null eof)) (fx= (len eof) 0)) "dev-host rejects client above capacity")
          (check (wait-fds base 200) "dev-host capacity stop FD baseline"))))
 
-;; Start the ACR reactor before measuring descriptors so its persistent FDs are not counted as leaks.
+;; Wait until fd-count remains unchanged for `need` consecutive 10 ms samples, failing closed on timeout.
+(def- wait-fds-stable ((prev i64) (streak i64) (need i64) (attempts i64)) -> i64 (!actors !fs-ro)
+  (cond
+    ((fx>= streak need) prev)
+    ((fx<= attempts 0) (error (cat "warmup FD count did not stabilize (last=" (str prev) ")")))
+    (t (nap 10)
+       (let ((cur (fd-count)))
+         (if (fx= cur prev)
+           (wait-fds-stable cur (fx+ streak 1) need (fx- attempts 1))
+           (wait-fds-stable cur 1 need (fx- attempts 1)))))))
+
+;; Warm up the ACR reactor and ALNR worker pool with a completed ping, wait for a stable FD baseline,
+;; and verify a clean 1-client probe server returns to that exact baseline before running lifecycle checks.
 (def- lifecycle-test () -> bool (!io !fs-ro !actors)
   (if (null (sys-stat "/proc/self/fd"))
     (progn (print "[SKIP] socket descriptor accounting: /proc/self/fd not found") t)
@@ -363,13 +375,34 @@
         (error "warmup listener failed")
         (let* ((warm (connect-many (cdr listener) 1 nil))
                (accepted (net/acr-tcp-accept-opt (car listener) 2000)))
-          (if (null accepted) (error "warmup accept failed") (net/acr-tcp-close accepted))
-          (close-many 1 warm)
-          (net/acr-tcp-close (car listener))
-          (nap 50)
-          (let ((base (fd-count)))
-            (lifecycle-cases 5 base (make-service))
-            (capacity-case base)))))))
+          (if (null accepted)
+            (error "warmup accept failed")
+            (let ((raw-peak (fd-count)))
+              (net/acr-tcp-close accepted)
+              (close-many 1 warm)
+              (net/acr-tcp-close (car listener))
+              (check (fx<= (fd-count) (fx- raw-peak 3)) "warmup raw TCP sockets closed")))
+          (let* ((wsvc (make-service))
+                 (wsrv (must (rnet/alnr-server-start 0 1 wsvc)))
+                 (wcli (must (rnet/alnr-client-connect "127.0.0.1" (rnet/alnr-server-port wsrv)
+                               (rpc/rpcservice-id wsvc) (rpc/rpcservice-schema-hash wsvc) 2000)))
+                 (ping-res (rnet/alnr-client-ping wcli "12345678" 2000))
+                 (peak (fd-count)))
+            (check (car ping-res) "warmup ALNR ping")
+            (rnet/alnr-client-close (cdr ping-res))
+            (rnet/alnr-server-stop wsrv)
+            ;; 40 consecutive 10 ms samples (400 ms) exceeds alnr-acc-loop's 250 ms accept-poll timeout.
+            (let ((base (wait-fds-stable (fd-count) 1 40 400)))
+              (check (fx<= base (fx- peak 3)) "warmup ALNR listener and ping sockets closed")
+              (let* ((psvc (make-service))
+                     (psrv (must (rnet/alnr-server-start 0 1 psvc)))
+                     (pfd (connect-many (rnet/alnr-server-port psrv) 1 nil)))
+                (check (wait-fds (fx+ base 3) 200) "warmup probe 1 accepted ALNR client")
+                (close-many 1 pfd)
+                (rnet/alnr-server-stop psrv)
+                (check (wait-fds base 200) "warmup probe ALNR stop FD baseline"))
+              (lifecycle-cases 5 base (make-service))
+              (capacity-case base))))))))
 
 ;; Run separately with --run idle-check to exercise the real 60-second WebSocket deadline.
 (def idle-check () -> i64 (!io !actors)
