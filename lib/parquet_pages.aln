@@ -18,6 +18,8 @@
           DictPage dictpage-buf dictpage-start dictpage-end dictpage-count dictpage-enc
           Scan scan-pages scan-dict scan-budget scan-entries
           SnappyPlain snappyplain-buf snappyplain-entries snappyplain-raw-tot snappyplain-budget try-snappy-plain-chunk
+          PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-comp
+          PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget scan-plain-plan
           scan-chunk fill-levels levels-scan-ok? codec-name)
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
@@ -124,7 +126,7 @@
       ((fx= codec 1) (expect-size (snappy/decompress-range s p end n) n))
       ((fx= codec 2) (expect-size (gunzip (sub s p end) n) n))
       ((fx= codec 5) (expect-size (match (lz4-hadoop s p end n nil 0) ((r/Ok x) (r/Ok x)) (_ (lz4/block-decompress-limit (sub s p end) n))) n))
-      ((fx= codec 6) (expect-size (zstd/decompress-limits (sub s p end) n 134217728) n))
+      ((fx= codec 6) (expect-size (zstd/decompress-range s p end n 134217728) n))
       ((fx= codec 7) (expect-size (z4/block-decompress-range s p end n) n))
       (t (r/Err (cat "parquet: compression codec not supported: " (codec-name codec))))))
 
@@ -283,6 +285,194 @@
       (let (((v !i64-vec) (page-levels (car ps) rep mx out)))
         (if (and (fx> (page-n (car ps)) 0) (fx< (i64-vec-ref v (page-base (car ps))) 0)) v
           (fill-levels (cdr ps) rep mx v)))))
+
+  ;; One validated required PLAIN data page span (V1 or V2, compressed or uncompressed) for zero-alloc streaming decode.
+  (struct PlainSpan (q i64) (e i64) (raw i64) (n i64) (boff i64) (comp bool))
+
+  ;; Validated chunk-wide required PLAIN page plan (supports UNCOMPRESSED, SNAPPY, ZSTD, and LZ4_RAW).
+  (struct PlainPlan (spans (list PlainSpan)) (entries i64) (raw-tot i64) (max-raw i64) (budget Budget))
+
+  ;; Reads an unsigned Thrift Compact varint (at most 5 bytes, value < 2^32) from s[p..end); returns (next-p, val) or (-1, 0).
+  (def- tc-uvar ((s str) (p i64) (end i64) (sh i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= p end) (values -1 0)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= sh 28) (if (fx>= b 16) (values -1 0) (values (fx+ p 1) (fxor acc (fxshl b 28)))))
+          ((fx< b 128) (values (fx+ p 1) (fxor acc (fxshl b sh))))
+          (t (tc-uvar s (fx+ p 1) end (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
+
+  ;; Reads a non-negative zigzag-encoded i32 Thrift Compact varint (<= 5 bytes); returns (next-p, val) or (-1, 0).
+  (def- tc-pos-zz ((s str) (p i64) (end i64)) -> (values i64 i64)
+    (bind ((q i64) (u i64)) (tc-uvar s p end 0 0)
+      (if (or (fx< q 0) (not (fx= (fxand u 1) 0))) (values -1 0)
+        (values q (fxshr u 1)))))
+
+  ;; Skips any Thrift Compact varint up to maxb bytes (3 for i16, 5 for i32, 10 for i64), returning next-p or -1.
+  (def- tc-skip-var ((s str) (p i64) (end i64) (k i64) (maxb i64)) -> i64
+    (cond
+      ((or (fx>= p end) (fx>= k maxb)) -1)
+      ((fx< (byte s p) 128) (fx+ p 1))
+      (t (tc-skip-var s (fx+ p 1) end (fx+ k 1) maxb))))
+
+  ;; Reads one strictly ascending Thrift Compact field header (last < fid <= 32767) at s[p..end);
+  ;; returns (next-p, fid, ftype) with ftype=0 on STOP or -1 on duplicate, out-of-order, or out-of-range ids
+  ;; so non-canonical headers fall back to tc/decode-prefix for exact validation.
+  (def- tc-field-hdr ((s str) (p i64) (end i64) (last i64)) -> (values i64 i64 i64)
+    (if (fx>= p end) (values -1 0 -1)
+      (let ((b (byte s p)))
+        (if (fx= b 0) (values (fx+ p 1) 0 0)
+          (let ((delta (fxshr b 4)) (ft (fxand b 15)))
+            (if (fx> delta 0)
+              (let ((fid (fx+ last delta)))
+                (if (fx> fid 32767) (values -1 0 -1) (values (fx+ p 1) fid ft)))
+              (bind ((q i64) (fid i64)) (tc-pos-zz s (fx+ p 1) end)
+                (if (or (fx< q 0) (fx<= fid last) (fx> fid 32767) (fx> (fx- q (fx+ p 1)) 3))
+                  (values -1 0 -1)
+                  (values q fid ft)))))))))
+
+  ;; Skips a flat Thrift Compact struct (such as optional Statistics: bool/byte/i16/i32/i64/double/binary fields only,
+  ;; bounded to <= 64 fields with strictly ascending ids <= 32767); returns next offset past 0x00 stop or -1 to fall back.
+  (def- tc-skip-flat-struct ((s str) (p i64) (end i64) (last i64) (rem i64)) -> i64
+    (if (fx<= rem 0) -1
+      (bind ((q i64) (fid i64) (ft i64)) (tc-field-hdr s p end last)
+        (cond
+          ((fx< q 0) -1)
+          ((fx= ft 0) q)
+          ((or (fx= ft 1) (fx= ft 2)) (tc-skip-flat-struct s q end fid (fx- rem 1)))
+          ((fx= ft 3) (if (fx>= q end) -1 (tc-skip-flat-struct s (fx+ q 1) end fid (fx- rem 1))))
+          ((fx= ft 4) (let ((q2 (tc-skip-var s q end 0 3))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
+          ((fx= ft 5) (let ((q2 (tc-skip-var s q end 0 5))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
+          ((fx= ft 6) (let ((q2 (tc-skip-var s q end 0 10))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
+          ((fx= ft 7) (if (fx> (fx+ q 8) end) -1 (tc-skip-flat-struct s (fx+ q 8) end fid (fx- rem 1))))
+          ((fx= ft 8)
+           (bind ((q2 i64) (n i64)) (tc-uvar s q end 0 0)
+             (if (or (fx< q2 0) (fx> n (fx- end q2))) -1 (tc-skip-flat-struct s (fx+ q2 n) end fid (fx- rem 1)))))
+          (t -1)))))
+
+  ;; Zero-alloc Thrift Compact parser for V1 DataPageHeader (required PLAIN only, strictly ascending unique fields);
+  ;; returns (next-p, n) or (-1, 0).
+  (def- fast-v1-hdr ((s str) (p i64) (end i64) (last i64) (n i64) (seen i64)) -> (values i64 i64)
+    (bind ((q i64) (fid i64) (ft i64)) (tc-field-hdr s p end last)
+      (cond
+        ((fx< q 0) (values -1 0))
+        ((fx= ft 0) (if (and (fx> n 0) (fx= (fxand seen 3) 3)) (values q n) (values -1 0)))
+        ((and (fx= fid 1) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (fx< q2 0) (values -1 0) (fast-v1-hdr s q2 end fid v (fxor seen 1)))))
+        ((and (fx= fid 2) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0) (fast-v1-hdr s q2 end fid n (fxor seen 2)))))
+        ((and (or (fx= fid 3) (fx= fid 4)) (fx= ft 5))
+         (let ((q2 (tc-skip-var s q end 0 5))) (if (fx< q2 0) (values -1 0) (fast-v1-hdr s q2 end fid n seen))))
+        ((and (fx= fid 5) (fx= ft 12))
+         (let ((q2 (tc-skip-flat-struct s q end 0 64))) (if (fx< q2 0) (values -1 0) (fast-v1-hdr s q2 end fid n seen))))
+        (t (values -1 0)))))
+
+  ;; Zero-alloc Thrift Compact parser for V2 DataPageHeaderV2 (required PLAIN, nulls=0, dl=0, rl=0; requires all
+  ;; 6 mandatory fields 1..6 via seen-mask == 63 and strictly ascending unique ids); returns (next-p, n, is-comp-int).
+  (def- fast-v2-hdr ((s str) (p i64) (end i64) (last i64) (n i64) (rows i64) (seen i64) (comp i64)) -> (values i64 i64 i64)
+    (bind ((q i64) (fid i64) (ft i64)) (tc-field-hdr s p end last)
+      (cond
+        ((fx< q 0) (values -1 0 0))
+        ((fx= ft 0) (if (and (fx= seen 63) (fx> n 0) (fx>= rows 0) (fx<= rows n)) (values q n comp) (values -1 0 0)))
+        ((and (fx= fid 1) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (fx< q2 0) (values -1 0 0) (fast-v2-hdr s q2 end fid v rows (fxor seen 1) comp))))
+        ((and (fx= fid 2) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 2) comp))))
+        ((and (fx= fid 3) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (fx< q2 0) (values -1 0 0) (fast-v2-hdr s q2 end fid n v (fxor seen 4) comp))))
+        ((and (fx= fid 4) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 8) comp))))
+        ((and (fx= fid 5) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 16) comp))))
+        ((and (fx= fid 6) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 32) comp))))
+        ((and (fx= fid 7) (or (fx= ft 1) (fx= ft 2)))
+         (fast-v2-hdr s q end fid n rows seen (if (fx= ft 1) 1 0)))
+        ((and (fx= fid 8) (fx= ft 12))
+         (let ((q2 (tc-skip-flat-struct s q end 0 64))) (if (fx< q2 0) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows seen comp))))
+        (t (values -1 0 0)))))
+
+  ;; Zero-alloc Thrift Compact PageHeader parser for required PLAIN V1/V2 pages without CRC (strictly ascending unique ids);
+  ;; returns (payload-start, raw, size, n, is-comp-int) or (-1, 0, 0, 0, 0) on CRC, dictionary, or unexpected fields.
+  (def- fast-page-hdr ((s str) (p i64) (end i64) (last i64) (kind i64) (raw i64) (size i64) (n i64) (comp i64))
+    -> (values i64 i64 i64 i64 i64)
+    (bind ((q i64) (fid i64) (ft i64)) (tc-field-hdr s p end last)
+      (cond
+        ((fx< q 0) (values -1 0 0 0 0))
+        ((fx= ft 0) (if (and (or (fx= kind 0) (fx= kind 3)) (fx> raw 0) (fx> size 0) (fx> n 0))
+                      (values q raw size n comp) (values -1 0 0 0 0)))
+        ((and (fx= fid 1) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (or (fx< q2 0) (not (or (fx= v 0) (fx= v 3)))) (values -1 0 0 0 0)
+             (fast-page-hdr s q2 end fid v raw size n comp))))
+        ((and (fx= fid 2) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind v size n comp))))
+        ((and (fx= fid 3) (fx= ft 5))
+         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
+           (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind raw v n comp))))
+        ((and (fx= fid 5) (fx= ft 12) (fx= kind 0))
+         (bind ((q2 i64) (nv i64)) (fast-v1-hdr s q end 0 -1 0)
+           (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind raw size nv 1))))
+        ((and (fx= fid 8) (fx= ft 12) (fx= kind 3))
+         (bind ((q2 i64) (nv i64) (cv i64)) (fast-v2-hdr s q end 0 -1 -1 0 1)
+           (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind raw size nv cv))))
+        (t (values -1 0 0 0 0)))))
+
+  ;; Zero-alloc scan of all required PLAIN page headers across codecs 0 (UNCOMPRESSED), 1 (SNAPPY), 6 (ZSTD), 7 (LZ4_RAW),
+  ;; handling both V1 and V2 pages (including V2 is_compressed=false pages) with exact budget and expansion-bomb checks.
+  (def- scan-plain-lp ((s str) (p i64) (end i64) (cnt i64) (tw i64) (codec i64) (pmax i64) (rmax i64)
+                       (entries i64) (pages i64) (raw-tot i64) (inf-tot i64) (mx-raw i64) (acc (list PlainSpan)))
+    -> (? PlainPlan)
+    (cond
+      ((or (fx= p end) (and (fx= entries cnt) (pairp acc)))
+       (let ((need (fx+ inf-tot (fx* 8 (if (fx= tw 0) (fx+ cnt pages) cnt)))))
+         (if (and (fx= entries cnt) (pairp acc) (fx<= need rmax) (fx<= raw-tot (w/string-limit)))
+           (make-plainplan (reverse acc) cnt raw-tot mx-raw (make-budget need pages cnt))
+           nil)))
+      ((or (fx> entries cnt) (fx>= pages pmax)) nil)
+      (t
+       (bind ((q i64) (raw i64) (size i64) (n i64) (ci i64)) (fast-page-hdr s p end 0 -1 -1 -1 -1 1)
+         (if (fx< q 0) nil
+           (let* ((e (fx+ q size))
+                  (is-comp (and (not (fx= codec 0)) (fx= ci 1)))
+                  (inf (if (fx= codec 0) 0 raw))
+                  (size-ok (if is-comp
+                             (cond ((fx= codec 1) (and (fx> size 1) (fx<= raw (fx* 32 (fx- size 1)))))
+                                   ((fx= codec 7) (fx<= raw (fx* 255 size)))
+                                   (t t))
+                             (fx= size raw)))
+                  (tw-ok (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw)))))
+             (if (or (fx> e end) (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
+               nil
+               (scan-plain-lp s e end cnt tw codec pmax rmax (fx+ entries n) (fx+ pages 1)
+                              (fx+ raw-tot raw) (fx+ inf-tot inf) (if (fx> raw mx-raw) raw mx-raw)
+                              (cons (make-plainspan q e raw n raw-tot is-comp) acc)))))))))
+
+  ;; Pre-scans a required PLAIN chunk (codecs 0 UNCOMPRESSED, 1 SNAPPY, 6 ZSTD, 7 LZ4_RAW) with zero Thrift AST allocation;
+  ;; returns nil on any non-PLAIN, nullable, CRC, dictionary, or malformed page so caller falls back to full scan-chunk.
+  ;; PlainPlan.budget carries the exact remaining Budget after charging inflated bytes + chunk-cost + pages + entries.
+  (def scan-plain-plan ((s str) (c m/Chunk) (bg Budget) (tw i64)) -> (? PlainPlan)
+    (let* ((leaf (m/chunk-leaf c)) (cnt (m/chunk-count c)) (codec (m/chunk-codec c)))
+      (if (not (and (or (fx= codec 0) (fx= codec 1) (fx= codec 6) (fx= codec 7))
+                    (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
+                    (fx> cnt 0) (fx<= cnt 8388608) (fx<= cnt (budget-values bg))))
+        nil
+        (let ((pl (scan-plain-lp s (m/chunk-start c) (m/chunk-end c) cnt tw codec (budget-pages bg) (budget-raw bg)
+                                 0 0 0 0 0 nil)))
+          (if (null pl) nil
+            (let ((cost (plainplan-budget pl)))
+              (make-plainplan (plainplan-spans pl) (plainplan-entries pl) (plainplan-raw-tot pl) (plainplan-max-raw pl)
+                              (make-budget (fx- (budget-raw bg) (budget-raw cost))
+                                           (fx- (budget-pages bg) (budget-pages cost))
+                                           (fx- (budget-values bg) (budget-values cost))))))))))
 
   ;; One validated Snappy-compressed PLAIN page span for contiguous direct-to-u8-vec decompression.
   (struct SnappySpan (q i64) (e i64) (raw i64) (boff i64))

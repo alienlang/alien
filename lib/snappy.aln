@@ -5,7 +5,7 @@
 (module snappy
   (import result :as r)
   (import columnar_wire :as w)
-  (export decompress decompress-limit decompress-range decompress-to-u8 decompress-to-u8-cap compress)
+  (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress)
 
   ;; Loads up to four little-endian length or offset bytes whose extent was checked.
   (def- little ((s str) (p i64) (n i64) (i i64) (a i64)) -> i64
@@ -35,10 +35,10 @@
     `(let ((w# (u8-vec-u32-at ,out ,src)))
        (u8-vec-set-u32 ,out ,dst w#)))
 
-  ;; Copies exact k bytes from s[at..at+k) into out[o..o+k) using bulk u8-vec-copy-str for k >= 64, else 16B/4B/1B words.
+  ;; Copies exact k bytes from s[at..at+k) into out[o..o+k) using bulk u8-vec-copy-str for k >= 256, else 16B/4B/1B words.
   (def- copy-lit-slow ((s str) (at i64) (out !u8-vec) (o i64) (k i64)) -> !u8-vec
     (cond
-      ((fx>= k 64) (u8-vec-copy-str out o (sub s at (fx+ at k))))
+      ((fx>= k 256) (u8-vec-copy-str out o (sub s at (fx+ at k))))
       ((fx>= k 16)
        (let* (((o1 !u8-vec) (u8-vec-set-u32 out o (bytes-u32-at s at)))
               ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) (bytes-u32-at s (fx+ at 4))))
@@ -350,25 +350,34 @@
                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) ""
                  (replay-sb s (fx+ p 5) end (strbuf-push-backref! out d k) (fx+ o k) n)))))))))
 
-  ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh affine !u8-vec of length cap + 16
-  ;; (requiring cap >= want; decoded payload in [0..want)), letting multi-page callers append later pages in place via
-  ;; u8-vec-copy without reallocating page 0. Returns empty !u8-vec on any mismatch or malformed input.
-  (def decompress-to-u8-cap ((s str) (start i64) (end i64) (want i64) (cap i64)) -> !u8-vec
-    (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0) (fx>= cap want) (fx<= cap (w/string-limit))))
+  ;; Decodes raw Snappy block s[start, end) of exact declared size want directly into caller-owned affine !u8-vec out
+  ;; (requiring u8-vec-len(out) >= want + 16; decoded payload lands in out[0..want)). Enables L2-resident page-by-page
+  ;; streaming with zero per-page allocation and zero zero-fill; returns empty !u8-vec on any mismatch or error.
+  (def decompress-into-u8! ((s str) (start i64) (end i64) (want i64) (out !u8-vec)) -> !u8-vec
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0)
+                  (fx<= (fx+ want 16) (u8-vec-len out)) (fx<= want (w/string-limit))))
       (u8-vec-make 0 0)
       (bind ((p i64) (n i64)) (w/read-u32-var s start end)
         (cond
           ((or (fx< p 0) (not (fx= n want))) (u8-vec-make 0 0))
-          ((fx= n 0) (if (fx= p end) (u8-vec-make (fx+ cap 16) 0) (u8-vec-make 0 0)))
+          ((fx= n 0) (if (fx= p end) out (u8-vec-make 0 0)))
           ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (u8-vec-make 0 0))
           ((and (fx> n 1048576) (fx> n (fx* 4 (fx- end p))) (fx< (check s p end 0 n 0) 0))
            (u8-vec-make 0 0))
           (t
-           (let ((tag (byte s p)) ((out !u8-vec) (u8-vec-make (fx+ cap 16) 0)))
+           (let ((tag (byte s p)))
              (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
                (if (and (fx= (fxand tag 3) 0) (fx>= at 0) (fx= k n) (fx= k (fx- end at)))
                  (copy-lit-slow s at out 0 n)
                  (replay-u8 s p end out 0 n (not (slow-tag? s p (fx- end 33))))))))))))
+
+  ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh affine !u8-vec of length cap + 16;
+  ;; validates extent, varint header, and 32x expansion-ratio bomb guard BEFORE allocating cap + 16 bytes.
+  (def decompress-to-u8-cap ((s str) (start i64) (end i64) (want i64) (cap i64)) -> !u8-vec
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0) (fx>= cap want) (fx<= cap (w/string-limit))
+                  (or (fx= want 0) (and (fx> (fx- end start) 1) (fx<= want (fx* 32 (fx- (fx- end start) 1)))))))
+      (u8-vec-make 0 0)
+      (decompress-into-u8! s start end want (u8-vec-make (fx+ cap 16) 0))))
 
   ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh u8-vec (length want + 16).
   (def decompress-to-u8 ((s str) (start i64) (end i64) (want i64)) -> u8-vec
