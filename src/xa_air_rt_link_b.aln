@@ -220,18 +220,18 @@
           (if (and (xa-air-rt-rt-may-big-p rt) (not (xa-air-rt-trivial-work-p (if (pairp rec) (nth 3 rec) nil))))
             t (xa-air-rt-exports-compute-big-loop (cdr names) cmod funs ftypes)))))))
 
-;; Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
-(def- xa-air-rt-append-dc-alts (par-p cmod r1 r2 req-no-quos lib-p acc)
-  (if (or par-p (null cmod) (and req-no-quos (not (null (xa-cmod-xcmquos cmod))))) acc
-    (let* ((bigs (xa-cmod-xcmbigord cmod))
-           (s2n-set " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ")
-           (fmt-set " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ")
-           (a1 (if (and (xa-air-rt-bigs-all-small-p bigs 4000) (not (xa-air-rt-refs-in-p r1 s2n-set)) (not (xa-air-rt-refs-in-p r2 s2n-set)))
-                 (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc) acc))
-           (tt (xa-cmod-typtbl cmod)) (ft (if (pairp tt) (car tt) nil))
-           (no-exp (or lib-p (and (not (null ft)) (not (xa-air-rt-exports-compute-big-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft))))))
-      (if (and no-exp (xa-air-rt-bigs-all-small-p bigs 2300) (not (xa-air-rt-refs-in-p r1 fmt-set)) (not (xa-air-rt-refs-in-p r2 fmt-set)))
-        (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad") a1) a1))))
+;; Append sub-quadratic BigInt s2n/fmt/Karatsuba aliases onto `acc` under `-Os` (explicit size-over-speed tradeoff for
+;; huge >=96/256-limb / >=4000-digit BigInts) or when statically unreachable by literals, quotes, refs, or exports.
+;; Delegates non-`-Os` static reachability to `xa-air-rt-append-dc-alts-impl`.
+(def- xa-air-rt-append-dc-alts (par-p cmod r1 r2 no-ext-big-p lib-p acc)
+  (cond
+    ((null cmod) acc)
+    ((xa-cmod-opt-size-p cmod)
+     (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64")
+       (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad")
+         (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc))))
+    ((or par-p (not (fx= (fxand (xa-air-rt-scan-quos-flags (xa-cmod-xcmquos cmod) 0) 2) 0))) acc)
+    (t (xa-air-rt-append-dc-alts-impl cmod r1 r2 no-ext-big-p lib-p acc))))
 
 ;; Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 (def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits acc)
@@ -376,7 +376,7 @@
                       (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
                         (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a5)))
                     a5))
-             (a5d (xa-air-rt-append-dc-alts par-p cmod u-both nil nil nil a5b))
+             (a5d (xa-air-rt-append-dc-alts par-p cmod u-both nil (or cli-main-p all-zero-eff) nil a5b))
              (a6 (xa-air-rt-append-sub-elf-alts bits a5d)))
         (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
@@ -1220,3 +1220,187 @@
       (if (null f)
         (error (cat "xa-air-rt: unknown runtime routine " (car names)))
         (xa-air-rt-names-to-forms (cdr names) m (cons f acc))))))
+
+;; True when equal-length ASCII digit string `s` is lexicographically <= `lim` from index `i` to `n`.
+(def- xa-air-rt-digs-le-p (s lim i n)
+  (if (fx>= i n) t
+    (let ((a (char-code-at s i)) (b (char-code-at lim i)))
+      (cond ((fx< a b) t) ((fx> a b) nil) (t (xa-air-rt-digs-le-p s lim (fx+ i 1) n))))))
+
+;; True when every BigInt literal in `bigord` has magnitude <= 2^64 - 1 (at most two 32-bit limbs).
+(def- xa-air-rt-bigs-all-u64-p (bigord)
+  (if (null bigord) t
+    (let* ((s (cdr (car bigord))) (n (len s))
+           (neg (and (fx> n 0) (fx= (char-code-at s 0) 45)))
+           (d (if neg (sub s 1 n) s)) (dn (len d)))
+      (if (or (fx< dn 20) (and (fx= dn 20) (xa-air-rt-digs-le-p d "18446744073709551615" 0 20)))
+        (xa-air-rt-bigs-all-u64-p (cdr bigord))
+        nil))))
+
+;; True when compiler type code `ty` strictly excludes arbitrary-precision BigInt values (> 64-bit).
+(def- xa-air-rt-scalar-ty-p (ty)
+  (cond
+    ((equal ty 1) t)
+    ((not (stringp ty)) nil)
+    ((xa-set-has ty " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec ") t)
+    ((xa-typ-is-vecn-p ty)
+     (xa-set-has (xa-typ-vecn-kind ty) " u8-vec i32-vec i64-vec f32-vec f64-vec "))
+    ((xa-typ-is-opt-p ty) (xa-air-rt-scalar-ty-p (xa-typ-opt-inner ty)))
+    (t nil)))
+
+;; True when every parameter type in `pts` satisfies `xa-air-rt-scalar-ty-p`.
+(def- xa-air-rt-all-scalar-tys-p (pts)
+  (cond ((null pts) t) ((xa-air-rt-scalar-ty-p (car pts)) (xa-air-rt-all-scalar-tys-p (cdr pts))) (t nil)))
+
+;; True when function `nm` has a checked signature in `ft` whose params all satisfy `xa-air-rt-scalar-ty-p`.
+(def- xa-air-rt-fn-scalar-params-p (nm ft)
+  (if (null ft) nil
+    (let ((thit (xa-sb-get nm ft)))
+      (and (pairp thit) (pairp (cdr thit)) (xa-air-rt-all-scalar-tys-p (car (cdr thit)))))))
+
+;; True when function `nm` has a checked signature in `ft` whose params and return strictly exclude >64-bit BigInts.
+(def- xa-air-rt-fn-scalar-sig-p (nm ft)
+  (if (null ft) nil
+    (let ((thit (xa-sb-get nm ft)))
+      (and (pairp thit) (pairp (cdr thit))
+           (xa-air-rt-scalar-ty-p (cdr (cdr thit)))
+           (xa-air-rt-all-scalar-tys-p (car (cdr thit)))))))
+
+;; Record lowercased parameter or binder symbol names from `vs` (plain symbols or `(var ...)` pairs) into `m`.
+(def- xa-air-rt-kara-bind-vars (vs m)
+  (if (not (pairp vs)) m
+    (let* ((it (car vs))
+           (sy (cond ((symbolp it) it) ((and (pairp it) (symbolp (car it))) (car it)) (t nil))))
+      (xa-air-rt-kara-bind-vars (cdr vs) (if (null sy) m (xa-sb-put (string-downcase (str sy)) t m))))))
+
+;; Scan expression worklist `stk` for BigInt-growing ops (`*`/`+`/`-`) and non-scalar-sig user calls.
+;; Rejects any local/parameter variable call (including `let`-bound lambdas and shadowed builtins) or unknown head.
+;; Each recorded call is `(cons scalar-params-p callee-nm)`. Returns `(cons ops calls)` when ops <= 5, else `nil`.
+(def- xa-air-rt-kara-scan-body (stk funs ft ops calls lvars)
+  (cond
+    ((fx> ops 5) nil)
+    ((null stk) (cons ops calls))
+    (t (let ((e (car stk)) (rem (cdr stk)))
+         (cond
+           ((not (pairp e)) (xa-air-rt-kara-scan-body rem funs ft ops calls lvars))
+           ((not (symbolp (car e))) nil)
+           (t (let* ((s0 (string-downcase (str (car e))))
+                     (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0))
+                     (args (cdr e)))
+                (cond
+                  ((equal s "quote") (xa-air-rt-kara-scan-body rem funs ft ops calls lvars))
+                  ((and (or (equal s "let") (equal s "let*")) (pairp args))
+                   (xa-air-rt-kara-scan-body (xa-push-mc-rhss-safe (car args) (xa-rev-prepend (cdr args) rem))
+                     funs ft ops calls (xa-air-rt-kara-bind-vars (car args) lvars)))
+                  ((and (equal s "case") (pairp args))
+                   (xa-air-rt-kara-scan-body (cons (car args) (xa-ref-scan-push-case (cdr args) rem))
+                     funs ft ops calls lvars))
+                  ((and (or (equal s "mv-let") (equal s "bind") (equal s "lambda")) (pairp args))
+                   (xa-air-rt-kara-scan-body (xa-rev-prepend (cdr args) rem)
+                     funs ft ops calls (xa-air-rt-kara-bind-vars (car args) lvars)))
+                  ((equal s "cond") (xa-air-rt-kara-scan-body (xa-leaf-cond-push args rem) funs ft ops calls lvars))
+                  ((xa-sb-has-p s lvars) nil)
+                  ((xa-set-has s " apply funcall eval string-to-number int f64->int parse-lisp try-parse-lisp set! xa-try map-fold pvec-fold ffi-state-get ffi-state-set ffi-handle-new ffi-handle-get ffi-handle-set ffi-handle-take ffi-handle-put ")
+                   nil)
+                  ((and (equal s0 s) (xa-sb-has-p s funs))
+                   (let ((ncalls (if (xa-air-rt-fn-scalar-sig-p s ft)
+                                   calls (cons (cons (xa-air-rt-fn-scalar-params-p s ft) s) calls))))
+                     (xa-air-rt-kara-scan-body (xa-rev-prepend args rem) funs ft ops ncalls lvars)))
+                  ((xa-set-has s " * + - ")
+                   (let ((k (fx- (xa-list-len args) 1)))
+                     (xa-air-rt-kara-scan-body (xa-rev-prepend args rem) funs ft (fx+ ops (if (fx> k 1) k 1)) calls lvars)))
+                  ((or (not (null (xa-builtin-info s)))
+                       (and (xa-internal-op-name-p s) (not (xa-set-has s " __xa_while __xa_setq __xa_par_run __xa_future ")))
+                       (xa-set-has s " if progn and or values with-arena catch-return return-val __xa_vec_lit "))
+                   (xa-air-rt-kara-scan-body (xa-rev-prepend args rem) funs ft ops calls lvars))
+                  (t nil)))))))))
+
+;; Build `nm -> (ops . tagged-calls)` map for all functions in `names`; returns `nil` if any body bails.
+(def- xa-air-rt-kara-build-info (names funs ft info)
+  (if (null names) info
+    (let* ((nm (car names)) (rec (xa-sb-get-val nm funs))
+           (lvars (xa-air-rt-kara-bind-vars (if (pairp rec) (nth 2 rec) nil) (map)))
+           (res (xa-air-rt-kara-scan-body (if (pairp rec) (nth 3 rec) nil) funs ft 0 nil lvars)))
+      (if (null res) nil (xa-air-rt-kara-build-info (cdr names) funs ft (xa-sb-put nm res info))))))
+
+;; Merge a finished callee depth `d` into parent frame `p` (`(nm cs add mx psp)`): scalar-param callees combine via max,
+;; non-scalar-param callees combine additively.
+(def- xa-air-rt-kara-merge-frame (p sp-p d)
+  (let ((add (nth 2 p)) (mx (nth 3 p)))
+    (list (nth 0 p) (nth 1 p) (if sp-p add (fx+ add d)) (if sp-p (if (fx> d mx) d mx) mx) (nth 4 p))))
+
+;; Tail-recursive memoized DFS bounding each function's BigInt limb-doubling depth <= 5 (2 * 2^5 = 64 < 96 limbs).
+;; Stack frames are `(list nm rem-edges add-acc max-acc parent-sp-p)`.
+(def- xa-air-rt-kara-dfs (stk info memo)
+  (if (null stk) memo
+    (let* ((fr (car stk)) (rest (cdr stk)) (nm (nth 0 fr)) (cs (nth 1 fr))
+           (add (nth 2 fr)) (mx (nth 3 fr)) (tot (fx+ add mx)))
+      (cond
+        ((fx> tot 5) nil)
+        ((null cs)
+         (let ((m1 (xa-sb-put nm tot memo)))
+           (if (null rest) m1
+             (xa-air-rt-kara-dfs (cons (xa-air-rt-kara-merge-frame (car rest) (nth 4 fr) tot) (cdr rest)) info m1))))
+        (t (let* ((ed (car cs)) (sp-p (car ed)) (c (cdr ed)) (cs1 (cdr cs)) (hit (xa-sb-get c memo)))
+             (if (not (null hit))
+               (if (eq (cdr hit) 'visiting) nil
+                 (let ((d (cdr hit)))
+                   (xa-air-rt-kara-dfs
+                     (cons (list nm cs1 (if sp-p add (fx+ add d)) (if sp-p (if (fx> d mx) d mx) mx) (nth 4 fr)) rest)
+                     info memo)))
+               (let ((ci (xa-sb-get-val c info)))
+                 (if (null ci) nil
+                   (xa-air-rt-kara-dfs
+                     (cons (list c (cdr ci) (car ci) 0 sp-p) (cons (list nm cs1 add mx (nth 4 fr)) rest))
+                     info (xa-sb-put c 'visiting memo)))))))))))
+
+;; Verify every function in `names` has BigInt doubling depth <= 5 with zero non-scalar-sig cycles.
+(def- xa-air-rt-kara-check-all (names info memo)
+  (if (null names) memo
+    (let* ((nm (car names)) (hit (xa-sb-get nm memo)))
+      (if (not (null hit))
+        (xa-air-rt-kara-check-all (cdr names) info memo)
+        (let ((ci (xa-sb-get-val nm info)))
+          (if (null ci) nil
+            (let ((m1 (xa-air-rt-kara-dfs (list (list nm (cdr ci) (car ci) 0 nil)) info (xa-sb-put nm 'visiting memo))))
+              (if (null m1) nil (xa-air-rt-kara-check-all (cdr names) info m1)))))))))
+
+;; True when every function depth recorded in `memo` for `names` is at most `lim`.
+(def- xa-air-rt-kara-all-le-p (names memo lim)
+  (if (null names) t
+    (let ((hit (xa-sb-get (car names) memo)))
+      (if (and (not (null hit)) (numberp (cdr hit)) (fx<= (cdr hit) lim))
+        (xa-air-rt-kara-all-le-p (cdr names) memo lim)
+        nil))))
+
+;; True when Karatsuba (`min(na, nb) >= 96` limbs) is provably unreachable in `cmod` (inputs <= 2 limbs, depth <= 5).
+(def- xa-air-rt-no-kara-p (cmod r1 r2 ban-set ft)
+  (and (xa-air-rt-bigs-all-u64-p (xa-cmod-xcmbigord cmod))
+       (not (xa-air-rt-refs-in-p r1 ban-set))
+       (not (xa-air-rt-refs-in-p r2 ban-set))
+       (let* ((funs (xa-cmod-xcmfuns cmod)) (names (xa-cmod-xcmfunord cmod))
+              (ft-ok (if (xa-cmod-no-typecheck-p cmod) nil ft))
+              (info (xa-air-rt-kara-build-info names funs ft-ok (map))))
+         (if (null info) nil
+           (let ((tinfo (xa-air-rt-kara-scan-body (xa-cmod-xcmtops cmod) funs ft-ok 0 nil (map))))
+             (if (null tinfo) nil
+               (let ((memo0 (xa-air-rt-kara-check-all names info (map))))
+                 (if (null memo0) nil
+                   (let ((memo1 (xa-air-rt-kara-dfs (list (list '__top__ (cdr tinfo) (car tinfo) 0 nil)) info memo0)))
+                     (and (not (null memo1))
+                          (xa-air-rt-kara-all-le-p names memo1 (fx- 5 (xa-sb-get-val '__top__ memo1)))))))))))))
+
+;; Static reachability body of `xa-air-rt-append-dc-alts` for non-`-Os` builds with no quoted BigInts or parallelism.
+(def- xa-air-rt-append-dc-alts-impl (cmod r1 r2 no-ext-big-p lib-p acc)
+  (let* ((bigs (xa-cmod-xcmbigord cmod))
+         (s2n-set " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ")
+         (fmt-set " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ")
+         (kara-ban (cat s2n-set "rt_b_f64_to_int rt_clo_f64_to_int rt_call_clo rt_call_clo_vec rt_b_apply rt_clo_apply rt_b_funcall rt_clo_funcall rt_b_map_fold rt_clo_map_fold rt_b_pvec_fold rt_clo_pvec_fold rt_b_xa_try rt_clo_xa_try rt_ffi_state_get rt_clo_ffi_state_get rt_ffi_state_set rt_clo_ffi_state_set rt_ffi_handle_new rt_clo_ffi_handle_new rt_ffi_handle_get rt_clo_ffi_handle_get rt_ffi_handle_set rt_clo_ffi_handle_set rt_ffi_handle_take rt_clo_ffi_handle_take rt_ffi_handle_put rt_clo_ffi_handle_put "))
+         (a1 (if (and (xa-air-rt-bigs-all-small-p bigs 4000) (not (xa-air-rt-refs-in-p r1 s2n-set)) (not (xa-air-rt-refs-in-p r2 s2n-set)))
+               (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc) acc))
+         (tt (xa-cmod-typtbl cmod)) (ft (if (pairp tt) (car tt) nil))
+         (no-exp (or lib-p (and (not (null ft)) (not (xa-air-rt-exports-compute-big-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft)))))
+         (a2 (if (and no-exp (xa-air-rt-bigs-all-small-p bigs 2300) (not (xa-air-rt-refs-in-p r1 fmt-set)) (not (xa-air-rt-refs-in-p r2 fmt-set)))
+               (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad") a1) a1)))
+    (if (and no-ext-big-p (xa-air-rt-no-kara-p cmod r1 r2 kara-ban ft))
+      (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64") a2) a2)))
