@@ -831,7 +831,29 @@
     (xae-eval-raw-d (list hd (car args) (mod (cadr args) 64)) lenv genv d)
     (xae-eval-call-slow hd args lenv genv d)))
 
-;; Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
+;; Unshadowable internal equality fast path for `__xae_b_equal` in generated contract predicates.
+(def- xae-eval-int-equal-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (xae-bind-evaluated-pair (nil args lenv genv d) (a b ng)
+    (cond
+      ((and (numberp a) (numberp b)) (values (= a b) ng))
+      ((and (eq a b) (or (null a) (symbolp a) (stringp a))) (values t ng))
+      (t (values (xae-equal-mode a b (xae-genv-plain-maps-p ng)) ng)))))
+
+;; Unshadowable internal map-get fast path for `__xae_b_map-get` in generated contract predicates.
+(def- xae-eval-int-map-get-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (xae-bind-evaluated-pair (nil args lenv genv d) (m k ng)
+    (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng))
+      (values (get-or m k nil) ng)
+      (values (xae-map-get-mode m k ng) ng))))
+
+;; Unshadowable internal map-has fast path for `__xae_b_map-has` in generated contract predicates.
+(def- xae-eval-int-map-has-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (xae-bind-evaluated-pair (nil args lenv genv d) (m k ng)
+    (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng) (symbolp k))
+      (values (has m k) ng)
+      (values (xae-map-has-eq (xae-expect-map m "map-has") k (xae-genv-plain-maps-p ng)) ng))))
+
+;; Dense integer jump-table dispatch (codes 1..70 from `genv` slot 19) for all secondary hot builtins and special forms.
 (def- xae-eval-special-code-d ((code i64) hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (case code
     (1 (xae-eval-hot-byte-d hd args lenv genv d))
@@ -918,6 +940,11 @@
     (63 (values (apply vec args) genv))
     (64 (xae-eval-internal-builtin-d hd args lenv genv d))
     (65 (xae-eval-literal-shift-d hd args lenv genv d))
+    (66 (bind (a ng) (xae-eval-nt-d (car args) lenv genv d) (values (null a) ng)))
+    (67 (bind (a ng) (xae-eval-nt-d (car args) lenv genv d) (values (xae-mapp a) ng)))
+    (68 (xae-eval-int-equal-d args lenv genv d))
+    (69 (xae-eval-int-map-get-d args lenv genv d))
+    (70 (xae-eval-int-map-has-d args lenv genv d))
     (else (xae-eval-call-slow hd args lenv genv d))))
 
 ;; Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.

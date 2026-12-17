@@ -936,16 +936,216 @@
     "                (tag (lambda () (f-nested-ok out))))))\n"
     "  0)\n(main)\n"))
 
+;; Source corpus pinning `__xa_vec_lit` literal preservation, wrong-kind `vec`/`map`/`pvec` record-merge
+;; Contract-violation parity (not raw runtime errors), borrowed `(&vec Pos)`/`(&map str Pos)` under `--strict-types`,
+;; and shadow-proof `mapp`/`not`/`equal`/`map-has`/`map-get` contract checks in `alien-eval` and compiled builds.
+(def- ctr-veclit-shadow-wk-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type RecV (record (:vs (vec Pos))))\n"
+    "(type RecM (record (:ms (map str Pos))))\n"
+    "(type RecP (record (:ps (pvec Pos))))\n"
+    "(type RecG (record (:p Pos) (:q Pos)))\n"
+    "(def f-vlit ((xs (vec Pos))) #((vec-set xs 0 -999)))\n"
+    "(def f-bor-v ((v (&vec Pos))) -> i64 (at v 0))\n"
+    "(def f-bor-m ((m (&map str Pos))) -> i64 (get-or m \"a\" 0))\n"
+    "(def f-wk-v ((r RecV) (m (map sym str))) (map-merge r m))\n"
+    "(def f-wk-m ((r RecM) (m (map sym str))) (map-merge r m))\n"
+    "(def f-wk-p ((r RecP) (m (map sym str))) (map-merge r m))\n"
+    "(def f-sh-loc ((r RecG) (m (map sym i64)))\n"
+    "  (let ((mapp (lambda (x) nil)) (not (lambda (x) t)) (equal (lambda (a b) nil))\n"
+    "        (map-has (lambda (a b) nil)) (map-get (lambda (a b) 999)))\n"
+    "    (map-merge r m)))\n"
+    "(def cv-tag (f) !try\n"
+    "  (let ((r (xa-try f)))\n"
+    "    (if (and (eq (at r 0) (quote err)) (stringp (at r 1))\n"
+    "             (fx>= (string-find (at r 1) \"Contract violation:\" 0) 0))\n"
+    "      \"cv\" (str r))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((v (vec 1 2))\n"
+    "         (vl (str (f-vlit v)))\n"
+    "         (rv (map (quote :vs) (vec 1)))\n"
+    "         (rm (map (quote :ms) (map \"a\" 1)))\n"
+    "         (rp (map (quote :ps) (pvec-push (pvec-empty) 1)))\n"
+    "         (rg (map (quote :p) 5 (quote :q) 6)))\n"
+    "    (print (cat vl \" \" (str (f-bor-v v)) \" \" (str (f-bor-m (map \"a\" 9))) \" \"\n"
+    "                (cv-tag (lambda () (f-wk-v rv (map (quote :vs) \"oops\")))) \" \"\n"
+    "                (cv-tag (lambda () (f-wk-m rm (map (quote :ms) \"oops\")))) \" \"\n"
+    "                (cv-tag (lambda () (f-wk-p rp (map (quote :ps) \"oops\")))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-loc rg (map (quote :p) -1)))))))\n"
+    "  0)\n(main)\n"))
+
+;; Source corpus pinning top-level `def mapp/not/equal/map-has/map-get/null` shadowing on refined record `map-merge`,
+;; optional record fields, `(? Pos)`, `(? (vec Pos))`, `(? (map str Pos))`, `(vec (? Pos))`, `(map str (? Pos))`,
+;; and nullable record aliases across `alien-eval` and compiled builds.
+(def- ctr-global-shadow-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type RecG (record (:p Pos) (:q Pos) (:o :opt Pos)))\n"
+    "(type OV (? (vec Pos)))\n"
+    "(type OOV (? (? (vec Pos))))\n"
+    "(type ORG (? RecG))\n"
+    "(def null (x) t)\n"
+    "(def mapp (x) nil)\n"
+    "(def not (x) t)\n"
+    "(def equal (a b) nil)\n"
+    "(def map-has (a b) nil)\n"
+    "(def map-get (a b) 999)\n"
+    "(def f-sh-top ((r RecG) (m (map sym i64))) (map-merge r m))\n"
+    "(def f-sh-opt ((x (? Pos))) x)\n"
+    "(def f-sh-ov ((v OV)) v)\n"
+    "(def f-sh-oov ((v OOV)) v)\n"
+    "(def f-sh-ovd ((v (? (vec Pos)))) v)\n"
+    "(def f-sh-om ((m (? (map str Pos)))) m)\n"
+    "(def f-sh-vo ((v (vec (? Pos)))) v)\n"
+    "(def f-sh-mo ((m (map str (? Pos)))) m)\n"
+    "(def f-sh-org ((r ORG)) r)\n"
+    "(def f-sh-ropt ((r RecG)) r)\n"
+    "(def cv-tag (f) !try\n"
+    "  (let ((r (xa-try f)))\n"
+    "    (if (and (eq (at r 0) (quote err)) (stringp (at r 1))\n"
+    "             (fx>= (string-find (at r 1) \"Contract violation\" 0) 0))\n"
+    "      \"cv\" (str r))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((rg (map (quote :p) 5 (quote :q) 6)))\n"
+    "    (print (cat (cv-tag (lambda () (f-sh-top rg (map (quote :p) -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-opt -1))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-ov (vec -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-oov (vec -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-ovd (vec -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-om (map \"a\" -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-vo (vec -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-mo (map \"a\" -1)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-org (map (quote :p) -1 (quote :q) 6)))) \" \"\n"
+    "                (cv-tag (lambda () (f-sh-ropt (map (quote :p) 5 (quote :q) 6 (quote :o) -1)))))))\n"
+    "  0)\n(main)\n"))
+
+;; Source corpus pinning typed generic `(def (null q) ...)` (passing `--strict-types`) and purely lexical `null`
+;; shadowing on nullable scalar, container, return, and write-guard refinement contracts.
+(def- ctr-null-strict-lex-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type OV (? (vec Pos)))\n"
+    "(type RecG (record (:p Pos) (:q Pos)))\n"
+    "(type ORG (? RecG))\n"
+    "(def (null q) ((x q)) -> bool t)\n"
+    "(def f-op ((x (? Pos))) -> (? Pos) x)\n"
+    "(def f-ov ((v OV)) -> OV v)\n"
+    "(def f-om ((m (? (map str Pos)))) -> (? (map str Pos)) m)\n"
+    "(def f-ret ((x i64)) -> (? Pos) x)\n"
+    "(def f-org ((r ORG)) -> ORG r)\n"
+    "(def f-lex-let () -> (? (vec Pos))\n"
+    "  (let ((null (lambda ((y (? (vec i64)))) -> bool t)))\n"
+    "    (let (((v (? (vec Pos))) (vec -1))) v)))\n"
+    "(def f-lex-va ((xs (vec (? Pos))) (ys (vec (? i64)))) -> (vec (? Pos))\n"
+    "  (let ((null (lambda ((y (? i64))) -> bool t)))\n"
+    "    (vec-append xs ys)))\n"
+    "(def f-lex-mm ((m (map str (? Pos))) (m2 (map str (? i64)))) -> (map str (? Pos))\n"
+    "  (let ((null (lambda ((y (? i64))) -> bool t)))\n"
+    "    (map-merge m m2)))\n"
+    "(def cv-tag ((f (fn () i64))) -> str !try\n"
+    "  (let ((r (xa-try f)))\n"
+    "    (if (and (eq (at r 0) (quote err)) (stringp (at r 1))\n"
+    "             (fx>= (string-find (at r 1) \"Contract violation\" 0) 0))\n"
+    "      \"cv\" (str r))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((vo (vec nil 1)) (vb (vec nil -1)) (mo (map \"a\" nil \"k\" 1)) (mb (map \"b\" nil \"c\" -1)))\n"
+    "    (print (cat (cv-tag (lambda () -> i64 (let ((_u (f-op -1))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-ov (vec -1)))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-om (map \"a\" -1)))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-ret -1))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-org (map (quote :p) -1 (quote :q) 6)))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-lex-let))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-lex-va vo vb))) 0))) \" \"\n"
+    "                (cv-tag (lambda () -> i64 (let ((_u (f-lex-mm mo mb))) 0))))))\n"
+    "  0)\n(main)\n"))
+
+;; Eval-only corpus pinning dynamic-key record `put` contract shields (`not` and `equal`, lexical and top-level).
+(def- ctr-eval-dyn-rec-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type RecG (record (:p Pos) (:q Pos)))\n"
+    "(def f-dyn-not ((r RecG) (k sym))\n"
+    "  (let ((not (lambda (x) t)) (equal (lambda (a b) t))) (put r k -1)))\n"
+    "(def f-dyn-eq ((r RecG) (k sym))\n"
+    "  (let ((equal (lambda (a b) nil))) (put r k -1)))\n"
+    "(def cv-tag (f) !try\n"
+    "  (let ((r (xa-try f)))\n"
+    "    (if (and (eq (at r 0) (quote err)) (stringp (at r 1))\n"
+    "             (fx>= (string-find (at r 1) \"Contract violation:\" 0) 0))\n"
+    "      \"cv\" (str r))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((rg (map (quote :p) 5 (quote :q) 6)) (k (quote :p)))\n"
+    "    (print (cat (cv-tag (lambda () (f-dyn-not rg k))) \" \"\n"
+    "                (cv-tag (lambda () (f-dyn-eq rg k))))))\n"
+    "  0)\n(main)\n"))
+
+;; Assert that `alien-eval --eval-file` rejects user code calling an internal `__xa_b_*` / `__xae_b_*` op.
+(def- check-eval-forbid ((eval-bin str) (work str) (tag str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((fp (jpath work (cat tag ".aln")))
+         (_w (write-file fp src))
+         (r (sh/exec-cmd (list eval-bin "--eval-file" fp) ""))
+         (msg (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (has-sub msg "Forbidden internal compiler op in user code"))))
+    (report ok (cat tag " [alien-eval reject]") (cat "rc=" (cat (str (at r 0)) (cat " msg=" (s/trunc msg 160 "...")))))))
+
+;; Verify eval dynamic-key record shields, eval forbidden-op parity, and XAO/auto-XAO/JIT refined-pvec builds.
+(def- check-ctr-eval-and-xao-pins ((alien str) (eval-bin str) (qemu (? str)) (work str)) -> i64 (!io !fs !exec)
+  (let* ((dfp (jpath work "ctr_eval_dyn_rec.aln"))
+         (_wd (write-file dfp (ctr-eval-dyn-rec-src)))
+         (dr (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" dfp) ""))
+         (dg (if (fx= (at dr 0) 0) (first-line (at dr 1)) (cat "eval failed: " (at dr 2))))
+         (f-dyn (report (equal dg "cv cv") "ctr_eval_dyn_rec [alien-eval --check-contracts]" dg))
+         (f-fb (fx+ (check-eval-forbid eval-bin work "eval_fb_null" "(__xa_b_null nil)\n")
+                 (fx+ (check-eval-forbid eval-bin work "eval_fb_mapp" "(__xa_b_mapp (map))\n")
+                   (fx+ (check-eval-forbid eval-bin work "eval_fb_not" "(__xa_b_not nil)\n")
+                     (fx+ (check-eval-forbid eval-bin work "eval_fb_eq" "(__xa_b_equal 1 1)\n")
+                       (fx+ (check-eval-forbid eval-bin work "eval_fb_mhas" "(__xa_b_map-has (map) (quote :a))\n")
+                         (fx+ (check-eval-forbid eval-bin work "eval_fb_mget" "(__xa_b_map-get (map) (quote :a))\n")
+                              (check-eval-forbid eval-bin work "eval_fb_xae" "(__xae_b_null nil)\n"))))))))
+         (pfp (jpath work "ctr_pvec_no_call.aln"))
+         (g-xao (run-mode alien (list "--xao-cache" (jpath work "pvec_xc") "-O1" "--bin")
+                  pfp (jpath work "pvec_xao") nil nil))
+         (g-axao (run-mode alien (list "--auto-xao" "-O1" "--bin")
+                   pfp (jpath work "pvec_axao") nil nil))
+         (jr (sh/exec-cmd (list "build/alien-compiler" "--jit-aln" pfp "--call" "main") ""))
+         (g-jit (if (fx= (at jr 0) 0) (first-line (at jr 1)) (cat "jit failed: " (s/trunc (cat (at jr 1) (at jr 2)) 200 "..."))))
+         (f-xao (fx+ (report (equal g-xao "ok:pvec") "ctr_pvec_no_call [--xao-cache -O1]" g-xao)
+                  (fx+ (report (equal g-axao "ok:pvec") "ctr_pvec_no_call [--auto-xao -O1]" g-axao)
+                       (report (equal g-jit "ok:pvec") "ctr_pvec_no_call [--jit-aln]" g-jit))))
+         (f-a64 (if (null qemu)
+                  0
+                  (let ((g-xa64 (run-mode alien (list "--target" "aarch64-linux" "--xao-cache" (jpath work "pvec_xc_a64") "-O1" "--bin")
+                                  pfp (jpath work "pvec_xao_a64") (list qemu) nil)))
+                    (report (equal g-xa64 "ok:pvec") "ctr_pvec_no_call [aarch64 --xao-cache -O1 qemu]" g-xa64)))))
+    (fx+ f-dyn (fx+ f-fb (fx+ f-xao f-a64)))))
+
+;; Source corpus pinning refined `(pvec Pos)` compilation with zero direct `pvec-*` calls in the unit.
+(def- ctr-pvec-no-call-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def f-pv ((p (pvec Pos))) -> (pvec Pos) p)\n"
+    "(def main () -> i64 !io (print \"ok:pvec\") 0)\n"
+    "(main)\n"))
+
 ;; Verify special-form shadowing immunity, write-builtin redefinition safety, and record/container write-guard pins.
-(def- check-ctr-sf-and-pins-matrix ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+(def- check-ctr-sf-and-pins-matrix ((alien str) (eval-bin str) (qemu (? str)) (work str)) -> i64 (!io !fs !exec)
   (fx+ (run-ctr-modes alien eval-bin work "ctr_sf_locpar" (ctr-sf-shadow-locpar-src) "8 4 8 4" nil)
     (fx+ (run-ctr-modes alien eval-bin work "ctr_sf_top" (ctr-sf-shadow-top-src) "8 4" nil)
       (fx+ (run-ctr-modes alien eval-bin work "ctr_wr_redef" (ctr-write-redef-src) "-1 -2 -3 -4 -5 -6 -7 -8" nil)
         (fx+ (run-ctr-modes alien eval-bin work "ctr_fc_top" (ctr-funcall-top-redef-src) "-12" nil)
           (fx+ (run-ctr-modes alien eval-bin work "ctr_lazy_cache_pins" (ctr-lazy-cache-pins-src)
                  "err err ok:9 err err err err err ok:7" t)
-               (run-ctr-modes alien eval-bin work "ctr_parity_pins" (ctr-parity-pins-src)
-                 "err err ok:-7 ok:-8 err ok:-5 err err err err ok:4 err err err err ok:-11 err err err err ok:-13 err err err err" t)))))))
+            (fx+ (run-ctr-modes alien eval-bin work "ctr_parity_pins" (ctr-parity-pins-src)
+                   "err err ok:-7 ok:-8 err ok:-5 err err err err ok:4 err err err err ok:-11 err err err err ok:-13 err err err err" t)
+              (fx+ (run-ctr-modes alien eval-bin work "ctr_veclit_shadow_wk" (ctr-veclit-shadow-wk-src)
+                     "#((vec-set xs 0 -999)) 1 9 cv cv cv cv" nil)
+                (fx+ (run-ctr-modes alien eval-bin work "ctr_global_shadow" (ctr-global-shadow-src)
+                       "cv cv cv cv cv cv cv cv cv cv" nil)
+                  (fx+ (run-ctr-modes alien eval-bin work "ctr_null_strict_lex" (ctr-null-strict-lex-src)
+                         "cv cv cv cv cv cv cv cv" t)
+                    (fx+ (run-ctr-modes alien eval-bin work "ctr_pvec_no_call" (ctr-pvec-no-call-src) "ok:pvec" t)
+                         (check-ctr-eval-and-xao-pins alien eval-bin qemu work))))))))))))
 
 ;; Entry point: run positive multi-target parity matrix and negative rejection matrix in an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -977,7 +1177,7 @@
              (f5 (check-r758-matrix alien eval-bin work))
              (f6 (check-ctr-cf-matrix alien eval-bin work))
              (f7 (check-ctr-cf-ext-matrix alien eval-bin work))
-             (f8 (check-ctr-sf-and-pins-matrix alien eval-bin work))
+             (f8 (check-ctr-sf-and-pins-matrix alien eval-bin qemu work))
              (tot (fx+ f1 (fx+ f1b (fx+ f1c (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8)))))))))))
         (if (fx= tot 0)
           (progn (print "ALL R434 FRONT-END SOUNDNESS & HYGIENE CHECKS PASSED") 0)

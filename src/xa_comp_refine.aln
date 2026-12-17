@@ -1347,13 +1347,13 @@
            (cons base (xa-ref-conj outer inner))))))))
 
 ;; Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
-;; whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
+;; whose predicate is guarded by `(if (__xa_b_null to) t <pred>)`; nil when unrefined.
 (def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
   (let* ((uw (xa-ref-unwrap-opt rawt 0))
          (r (xa-ref-type-pred-base (car uw) to rtab tnames tpset ctx)))
     (cond
       ((null r) nil)
-      ((> (cdr uw) 0) (cons (xa-ref-rewrap-opt (car r) (cdr uw)) (list 'if (list 'null to) t (cdr r))))
+      ((> (cdr uw) 0) (cons (xa-ref-rewrap-opt (car r) (cdr uw)) (list 'if (list '__xa_b_null to) t (cdr r))))
       (t r))))
 
 ;; Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
