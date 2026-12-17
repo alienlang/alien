@@ -1,0 +1,103 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Cross-target parity and AArch64 A-CSP regression for:
+;; 1. Case-A cold-call shrink-wrap bridge frames nil-scrubbing saved GC slots after reload.
+;; 2. Fused 2-op arithmetic lowering (bfx and+shr / shl+sar, ubfx, shift+ALU, madd) attributing results to ins1.
+;; 3. Retargeted ubfm final writes anchoring the consumer register across safepoints.
+;; 4. Repeated minor GC collections under --gc-size 65536 exercising bridge and fused-alloc live roots.
+
+;; Case 1a: multi-GC-reg checked overflow loop triggering Case-A cold-call bridge for rt_b_ge and rt_add2.
+(def bridge-ovf-loop ((i int) (lim int) (steps i64)) -> int
+  (if (or (fx<= steps 0) (>= i lim))
+    i
+    (bridge-ovf-loop (+ i 1) lim (fx- steps 1))))
+
+;; Case 1b: 3-GC + raw binary search triggering Case-A cold-call bridge for rt_b_vec_ref and rt_b_lt.
+(def bridge-bsearch ((tbl vec) (key int) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (v (vec-ref tbl mid)))
+      (if (< key v)
+        (bridge-bsearch tbl key lo mid)
+        (bridge-bsearch tbl key (fx+ mid 1) hi)))))
+
+;; Case 2 helper returning 5 values (mv-exact) so shifted bitfield packing stays live across rt_alloc.
+(def pack-five ((a i64) (b i64) (c i64) (d i64) (e i64)) -> (values i64 i64 i64 i64 i64)
+  (values (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 4) (fx+ e 5)))
+
+;; Case 2a: fused l.and + l.shr -> ubfm (match-and-shr-ubfx) on an unboxed loop induction variable.
+(def fused-bfx-and-shr ((iv i64-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (i64-vec-ref iv (fxand i 7)))
+           (d (if (fx= (fxand a 0) 0) 16 32))
+           (u0 (fx/ (fxand i 65520) d)))
+      (fused-bfx-and-shr iv n (fx+ i 1) (fx+ acc (fx+ u0 a))))))
+
+;; Case 2b: fused l.shl + l.sar -> sbfm (match-shl-rsh-bfx) preceded by a non-empty add-i.
+(def fused-bfx-shl-rsh ((xs vec) (k vec)) -> vec
+  (let* ((a (fx+ (vec-ref xs 0) 1))
+         (b (fx+ (vec-ref xs 1) 2))
+         (u0 (fxshr (fxshl a 4) 8))
+         (u1 (fxshr (fxshl b 4) 8)))
+    (vec 'bfx k u0 u1 a b)))
+
+;; Case 2c: fused l.mul + l.add -> madd (match-mul-addsub) on tagged fixnums live across rt_alloc.
+(def fused-madd-alloc ((xs vec) (k vec)) -> vec
+  (let* ((a (vec-ref xs 0))
+         (b (vec-ref xs 1))
+         (c (vec-ref xs 2))
+         (u0 (fx+ (fx* a 3) b))
+         (u1 (fx+ (fx* b 5) c))
+         (u2 (fx+ (fx* a b) c)))
+    (vec 'madd k u0 u1 u2 c)))
+
+;; Case 2d: fused l.shl+l.or (orr-r-lsl) and l.mul+l.add feeding tagged fixnums stored across rt_alloc.
+(def fused-pack-alloc ((base i64) (hi i64) (aux i64) (tag-sym sym) (keep vec)) -> vec
+  (bind (r0 r1 r2 r3 r4) (pack-five base hi aux (fx+ base 7) (fx+ hi 11))
+    (let* ((p0 (fxor (fxand base 1048575) (fxshl (fxand r1 65535) 20)))
+           (p1 (fxor (fxand aux 1048575) (fxshl (fxand r4 65535) 20)))
+           (m0 (fx+ (fx* r0 3) r2))
+           (b0 (fxand (fxshr m0 2) 63)))
+      (vec tag-sym keep r0 r3 p0 p1 b0))))
+
+;; Case 3: branchless 0/1 toggle shifted into tagged fixnum and held in a root register across vec-set safepoints.
+(def retarget-ubfm-loop ((arr i32-vec) (n i64) (i i64) (flag i64)) -> i32-vec
+  (if (fx>= i n)
+    arr
+    (let* ((idx (fxand i 7))
+           (cur (i32-vec-ref arr idx))
+           (bit (if (fx= flag 1) 0 1))
+           (a1 (i32-vec-set arr idx (fx+ cur bit)))
+           (nxt (fxand (fx+ idx 1) 7))
+           (a2 (i32-vec-set a1 nxt (fx+ bit (fxand cur 15)))))
+      (retarget-ubfm-loop a2 n (fx+ i 1) (fxxor flag 1)))))
+
+;; Stress GC64K across bridge, fused-pack-alloc, and fused-madd-alloc so >= 10 minor GC collections run.
+(def stress-pack ((k i64) (acc i64) (seed vec) (tbl vec)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let* ((v (fused-pack-alloc (fx+ k 17) (fx+ k 3) (fx+ k 9) 'pkt seed))
+           (xs (vec (fx+ k 11) (fx+ k 19) (fx+ k 29)))
+           (vm (fused-madd-alloc xs v))
+           (vs (fused-bfx-shl-rsh xs vm))
+           (bs (if (fx= (fxand k 255) 0) (bridge-bsearch tbl 35 0 8) 0))
+           (keep (vec (vec-ref v 4) (vec-ref vm 4) (vec-ref vs 2) bs)))
+      (stress-pack (fx- k 1)
+        (fx+ acc (fx+ (fxand (vec-ref v 4) 1023) (fx+ (fxand (vec-ref vm 4) 255) (fx+ (fxand (vec-ref vs 2) 63) bs))))
+        keep tbl))))
+
+(def main () -> i64 (!io)
+  (let* ((big 1152921504606846974)
+         (r1 (bridge-ovf-loop big (+ big 10) 4))
+         (tbl (vec 10 20 30 40 50 60 70 80))
+         (r2 (bridge-bsearch tbl 35 0 8))
+         (r3 (stress-pack 5000 0 (vec 1 2) tbl))
+         (arr (retarget-ubfm-loop (i32-vec-make 8 0) 64 0 0))
+         (r4 (fx+ (i32-vec-ref arr 0) (fx+ (i32-vec-ref arr 3) (i32-vec-ref arr 7))))
+         (iv (i64-vec-from-list (list 12345 23456 34567 45678 56789 67890 78901 89012)))
+         (r5 (fused-bfx-and-shr iv 64 0 0)))
+    (print (cat "r1=" (str r1) " r2=" (str r2) " r3=" (str r3) " r4=" (str r4) " r5=" (str r5)))
+    0))
+
+(main)
