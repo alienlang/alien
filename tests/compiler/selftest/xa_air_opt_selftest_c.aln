@@ -889,6 +889,9 @@
     (xa-air-opt-lv-st-ms-fn "lv_mssame"
       (cat "      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n"
            "      (= (j i64) (l.add i n))\n      (l.storex (type f64) a j (i 8) (i 11) q)\n"))
+    (xa-air-opt-lv-st-ms-fn "lv_mssame_ov"
+      (cat "      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n"
+           "      (l.storex (type f64) a i (i 8) (i 19) q)\n"))
     (xa-air-opt-lv-st-bc-fn "lv_bcf" "f64" "l.fmul")
     (xa-air-opt-lv-st-bc-fn "lv_bci" "i64" "l.add")
     (xa-air-opt-lv-st-mw2)))
@@ -980,13 +983,17 @@
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_w4") "lv-w4-unforce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" 'lv-avx2) 1) "lv-wdiv2-w4")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_msraw" "v.store") 0) "lv-msraw-scalar")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_mssame" "v.store") 0) "lv-mssame-scalar")
+            (xa-air-opt-licm-st-check (and (xa-air-opt-lv-st-dual-ok m "lv_mssame" 4 2)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_mssame" "l.uge") 1))
+              "lv-mssame-noov2")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_mssame_ov" "v.store") 0) "lv-mssame-ov-scalar")
             (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bcf" "l.fcmp") 1)
                                            (fx= (xa-air-opt-lv-st-comm-n m "lv_bcf") 2)
                                            (xa-air-opt-lv-st-dual-ok m "lv_bcf" 2 1))
               "lv-bcf-commute")
             (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bci" "l.fcmp") 0)
-                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bci") 1))
+                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bci") 2)
+                                           (xa-air-opt-lv-st-dual-ok m "lv_bci" 2 1))
               "lv-bci-commute")
             (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_mw2" "v.store") 4)
                                            (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wdisp) 1)
@@ -994,8 +1001,34 @@
               "lv-mw2-slp")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-cache-ok) "lv-cache-cond-soundness"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-cache-ok) "lv-cache-cond-soundness")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-lut-safe-ok) "lv-lut-safe-lsys-rtffi"))
           (xa-air-opt-bw-selftest))))))
+
+;; Regression pin: LUT-BCE versions pure masked loops, but rejects loops containing `l.sys` or `call.rt rt_ffi_*`.
+(def- xa-air-opt-lv-st-lut-safe-ok ()
+  (let* ((mk (lambda (nm mid)
+               (cat "(func " nm " ((v val ((kind i32-vec))) (p val) (m i64) (n i64)) -> (i64) "
+                    "(attrs (effects read write trap div noreturn) (caps io ffi) loop-opt) "
+                    "(block entry ((v val ((kind i32-vec))) (p val) (m i64) (n i64)) (jump (hdr (i 0) (i 0)))) "
+                    "(block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b0 done)) "
+                    "(block b0 () (= (idx i64) (l.and i m)) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult idx ln)) (br ok0 b1 oob)) "
+                    "(block b1 () (= (x i32) (l.loadx (type i32) v idx (i 4) (i 11))) " mid " (= (ok1 b1) (l.ult idx ln)) (br ok1 b2 oob)) "
+                    "(block b2 () (= (y i32) (l.loadx (type i32) v idx (i 4) (i 11))) (= (x64 i64) (l.sext (type i64) x)) "
+                    "(= (y64 i64) (l.sext (type i64) y)) (= (a1 i64) (l.add acc x64)) (= (a2 i64) (l.add a1 y64)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a2))) "
+                    "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc)))")))
+         (src (cat "(air-module lut_sf (attrs privileged)\n"
+                   (mk "lut_ok" "") "\n"
+                   (mk "lut_sys" "(= (sy i64) (l.sys (sym read) (i 0) (i 0) (i 0)))") "\n"
+                   (mk "lut_ffi" "(= (rv val) (call.rt (sym rt_ffi_write_i64) p p))") ")\n"))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil
+      (let* ((fs (xa-air-mod-funcs (cdr pr)))
+             (f0 (nth 0 fs)) (f1 (nth 1 fs)) (f2 (nth 2 fs))
+             (o0 (xa-air-opt-l-lut-bce-fn f0))
+             (o1 (xa-air-opt-l-lut-bce-fn f1))
+             (o2 (xa-air-opt-l-lut-bce-fn f2)))
+        (and (not (eq o0 f0)) (eq o1 f1) (eq o2 f2))))))
 
 ;; Verifies merged-latch BCE on an entry-block 2-latch loop with invariant params + trampoline collapse, merged-latch
 ;; overflow-checked (`l.add.ovf`) IV step forcing, and non-splitting of sibling-branch variable-stride loops.
