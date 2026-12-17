@@ -62,9 +62,11 @@
         (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc rts ab ac hb hc)
         (let* ((dir-p (or (equal op "call") (equal op "call.u") (equal op "call.rt")))
                (nm (if dir-p (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
-               (rt-leaf (and (equal op "call.rt") (stringp nm)
-                             (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm) (and (mapp rts) (not (null (get rts nm)))))))
                (known-p (and dir-p (stringp nm) (not (null (get known nm)))))
+               (rt-leaf (and dir-p (stringp nm)
+                             (or (and (not known-p) (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm)))
+                                 (and (equal op "call.rt")
+                                      (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm) (and (mapp rts) (not (null (get rts nm)))))))))
                (cwrap-sp (and cold-p (xa-be-wasm-safepoint-p ins nogc))))
           (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc rts
             (or ab (and (not rt-leaf) (not known-p))) (if (and known-p (not rt-leaf)) (cons nm ac) ac)
@@ -77,9 +79,12 @@
       (cond
         ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
          (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
-                (rt-leaf (and (equal op "tailcall.rt") (stringp nm)
-                              (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm) (and (mapp rts) (not (null (get rts nm)))))))
-                (known-p (and (stringp nm) (not (null (get known nm))))) (bad (and (not rt-leaf) (not known-p)))
+                (known-p (and (stringp nm) (not (null (get known nm)))))
+                (rt-leaf (and (stringp nm)
+                              (or (and (not known-p) (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm)))
+                                  (and (equal op "tailcall.rt")
+                                       (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm) (and (mapp rts) (not (null (get rts nm)))))))))
+                (bad (and (not rt-leaf) (not known-p)))
                 (info (if (stringp nm) (xa-be-wasm-fn-info nm mc) nil)) (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
                 (real-tc (and (not no-tc-p) (not (null info)) (null tg)
                               (equal fn-res (xa-be-wasm-info-rvts info)) (not (xa-be-wasm-variadic-p nm mc)))))
@@ -900,23 +905,20 @@
 
 ;; Scan blocks `i..n-1` of a `nogc` function for bounded-depth `nat-leaf` eligibility given already-proven `ok-callees`:
 ;; returns `(ok-p . tail-callees)`. Every non-tail call must target a noreturn trap, `rt_wasm_*`, or `ok-callees`.
-(def- xa-be-wasm-nl-blk-calls-ok-p (insts i n ok-callees)
+(def- xa-be-wasm-nl-blk-calls-ok-p (insts i n known ok-callees)
   (if (fx>= i n)
     t
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (str (xa-air-inst-op ins))))
       (if (not (xa-be-a64-ev-call-op-p op))
-        (xa-be-wasm-nl-blk-calls-ok-p insts (fx+ i 1) n ok-callees)
+        (xa-be-wasm-nl-blk-calls-ok-p insts (fx+ i 1) n known ok-callees)
         (let ((nm (if (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                     (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
           (if (and (stringp nm)
                    (or (and (not (null ok-callees)) (not (null (get ok-callees nm))))
-                       (and (equal op "call.rt")
-                            (or (xa-be-a64-csp-ev-noreturn-p nm)
-                                (and (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_")
-                                     (not (xa-set-has nm
-                                            " rt_wasm_retguard rt_wasm_retguard_state rt_wasm_f64_from_num rt_wasm_vref1 rt_wasm_fbip_f64_vec_set_slow ")))))))
-            (xa-be-wasm-nl-blk-calls-ok-p insts (fx+ i 1) n ok-callees)
+                       (and (null (get known nm)) (xa-be-a64-csp-ev-noreturn-p nm))
+                       (and (null (get known nm)) (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_") (xa-be-wasm-rt-nogc-p nm))))
+            (xa-be-wasm-nl-blk-calls-ok-p insts (fx+ i 1) n known ok-callees)
             nil))))))
 
 ;; Scan blocks `i..n-1` of a `nogc` function for `nat-leaf` eligibility: returns `(ok-p . tail-callees)`.
@@ -926,7 +928,7 @@
     (t
      (let* ((b (xa-air-v-blk-at blks i))
             (insts (xa-air-blk-insts b)))
-       (if (not (xa-be-wasm-nl-blk-calls-ok-p insts 0 (xa-air-v-ninsts insts) ok-callees))
+       (if (not (xa-be-wasm-nl-blk-calls-ok-p insts 0 (xa-air-v-ninsts insts) known ok-callees))
          (cons nil nil)
          (let* ((tm (xa-air-blk-term b))
                 (top (if (null tm) "" (str (xa-air-term-op tm)))))
@@ -935,7 +937,7 @@
               (let ((nm (xa-air-v-callee-name (xa-air-term-args tm))))
                 (cond
                   ((not (stringp nm)) (cons nil nil))
-                  ((and (equal top "tailcall.rt") (xa-be-a64-csp-ev-noreturn-p nm))
+                  ((and (null (get known nm)) (xa-be-a64-csp-ev-noreturn-p nm))
                    (xa-be-wasm-nl-scan-blks blks (fx+ i 1) n known ok-callees ok tc))
                   ((not (null (get known nm)))
                    (xa-be-wasm-nl-scan-blks blks (fx+ i 1) n known ok-callees ok (cons nm tc)))
@@ -965,9 +967,11 @@
     (xa-be-wasm-gc-complement fns bad-m (map))))
 
 ;; Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
-;; (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
+;; (acyclic non-tail call DAG of depth <= 3 = at most 4 bounded frames, well inside the 64 KiB+ native red zone,
+;; closed under tailcalls; covers the 4-layer 2-gen GC scan chain). Callers calling only `nat-leaf` need no stack guard.
 (def xa-be-wasm-nat-leaf-set (fns nogc)
   (->> (xa-be-wasm-nl-layer fns nogc (map))
+    (xa-be-wasm-nl-layer fns nogc)
     (xa-be-wasm-nl-layer fns nogc)
     (xa-be-wasm-nl-layer fns nogc)))
 
@@ -1093,7 +1097,8 @@
          (rskip0 (if has-hnd (map) (xa-be-wasm-rskip-plan blks nb across ssync0)))
          (ilb (if (null scfg) nil (nth 4 scfg)))
          (srm (xa-be-wasm-slot-res-map-opt (car sl) across rskip0 uses blks ilb fn-cmp))
-         (w-unck (and rt-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-unchecked")))
+         (w-unck (and rt-p (or (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-unchecked")
+                               (equal (xa-air-fn-name fn) "rt_w1s_gc_scan_obj_2gen"))))
          (vpair (if (or w-unck (xa-be-wasm-o mc "no-simd")
                         (and (not (xa-be-wasm-has-v128-local-p (nth 3 al)))
                              (not (xa-be-wasm-has-v128-local-p (xa-be-wasm-param-vts (xa-air-fn-params fn) nil)))))
