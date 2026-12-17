@@ -1,49 +1,49 @@
 {
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_affinity": "161",
+  "cpu_affinity": "0-165",
   "reps": 11,
   "schema": 1,
   "timing_method": "wait4",
-  "uptime_end": "13:12:02 up 8 days, 19:16,  3 users,  load average: 17.10, 28.81, 25.89",
-  "uptime_start": "13:11:49 up 8 days, 19:16,  3 users,  load average: 18.13, 29.40, 26.05",
+  "uptime_end": "17:01:57 up 7 days,  5:55,  0 users,  load average: 24.99, 21.75, 23.94",
+  "uptime_start": "17:01:45 up 7 days,  5:54,  0 users,  load average: 25.05, 21.60, 23.93",
   "workloads": [
     {
       "arms": [
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 6495,
-          "max_rss_kib": 7600,
+          "cpu_us": 5849,
+          "max_rss_kib": 6300,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 6670669
+          "wall_ns": 6016063
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 12575,
-          "max_rss_kib": 14648,
+          "cpu_us": 12213,
+          "max_rss_kib": 14652,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 12861430
+          "wall_ns": 12500041
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 62480,
-          "max_rss_kib": 65648,
+          "cpu_us": 59142,
+          "max_rss_kib": 62796,
           "runs": 11,
           "version": "v24.19.0",
-          "wall_ns": 63569577
+          "wall_ns": 59207958
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 43583,
-          "max_rss_kib": 30652,
+          "cpu_us": 42477,
+          "max_rss_kib": 30660,
           "runs": 11,
           "version": "Python 3.9.25",
-          "wall_ns": 44301868
+          "wall_ns": 42980161
         }
       ],
       "input_bytes": 4194359,
@@ -73,7 +73,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "nfc"
@@ -83,38 +83,38 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 15351,
-          "max_rss_kib": 10260,
+          "cpu_us": 11945,
+          "max_rss_kib": 10384,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 15620028
+          "wall_ns": 12388604
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 25860,
-          "max_rss_kib": 21308,
+          "cpu_us": 24688,
+          "max_rss_kib": 21284,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 26297261
+          "wall_ns": 25044540
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 77353,
-          "max_rss_kib": 76272,
+          "cpu_us": 73612,
+          "max_rss_kib": 73620,
           "runs": 11,
           "version": "v24.19.0",
-          "wall_ns": 78363613
+          "wall_ns": 73703105
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 168710,
-          "max_rss_kib": 49240,
+          "cpu_us": 159205,
+          "max_rss_kib": 49252,
           "runs": 11,
           "version": "Python 3.9.25",
-          "wall_ns": 170653349
+          "wall_ns": 160409730
         }
       ],
       "input_bytes": 4951091,
@@ -144,7 +144,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "nfc-from-nfd"
@@ -154,38 +154,38 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 14157,
-          "max_rss_kib": 9652,
+          "cpu_us": 11899,
+          "max_rss_kib": 11752,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 14457247
+          "wall_ns": 12144006
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 21121,
-          "max_rss_kib": 21304,
+          "cpu_us": 20499,
+          "max_rss_kib": 21284,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 21653631
+          "wall_ns": 20815559
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 72799,
-          "max_rss_kib": 74944,
+          "cpu_us": 72529,
+          "max_rss_kib": 72120,
           "runs": 11,
           "version": "v24.19.0",
-          "wall_ns": 74553996
+          "wall_ns": 71792998
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 65736,
-          "max_rss_kib": 47916,
+          "cpu_us": 63002,
+          "max_rss_kib": 47924,
           "runs": 11,
           "version": "Python 3.9.25",
-          "wall_ns": 66724672
+          "wall_ns": 63782110
         }
       ],
       "input_bytes": 4194359,
@@ -215,7 +215,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "nfd"
@@ -225,29 +225,29 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 8624,
-          "max_rss_kib": 15900,
+          "cpu_us": 8058,
+          "max_rss_kib": 11756,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 8907526
+          "wall_ns": 8292153
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 12747,
-          "max_rss_kib": 10656,
+          "cpu_us": 12760,
+          "max_rss_kib": 10660,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 13046261
+          "wall_ns": 13070381
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 55969,
-          "max_rss_kib": 45264,
+          "cpu_us": 54499,
+          "max_rss_kib": 45268,
           "runs": 11,
           "version": "Python 3.9.25",
-          "wall_ns": 56892068
+          "wall_ns": 55129664
         }
       ],
       "input_bytes": 4194359,
@@ -281,7 +281,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "casefold"
@@ -291,47 +291,47 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 11213,
-          "max_rss_kib": 15900,
+          "cpu_us": 7969,
+          "max_rss_kib": 11772,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 11464516
+          "wall_ns": 8185070
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 19568,
-          "max_rss_kib": 10664,
+          "cpu_us": 18891,
+          "max_rss_kib": 10656,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 20009573
+          "wall_ns": 19236301
         },
         {
           "arm": "rust",
           "compressed_bytes": 0,
-          "cpu_us": 39328,
-          "max_rss_kib": 9328,
+          "cpu_us": 36782,
+          "max_rss_kib": 9336,
           "runs": 11,
-          "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 39908778
+          "version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "wall_ns": 37205060
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 75416,
-          "max_rss_kib": 74944,
+          "cpu_us": 72054,
+          "max_rss_kib": 72312,
           "runs": 11,
           "version": "v24.19.0",
-          "wall_ns": 76604009
+          "wall_ns": 71805326
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 57141,
-          "max_rss_kib": 45264,
+          "cpu_us": 56520,
+          "max_rss_kib": 45268,
           "runs": 11,
           "version": "Python 3.9.25",
-          "wall_ns": 58105925
+          "wall_ns": 57214546
         }
       ],
       "input_bytes": 4194359,
@@ -357,7 +357,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "upper"
@@ -367,20 +367,20 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 10704,
-          "max_rss_kib": 7708,
+          "cpu_us": 11123,
+          "max_rss_kib": 6296,
           "runs": 11,
           "version": "-O2",
-          "wall_ns": 10992382
+          "wall_ns": 11304199
         },
         {
           "arm": "c-icu",
           "compressed_bytes": 0,
-          "cpu_us": 74098,
-          "max_rss_kib": 8072,
+          "cpu_us": 71325,
+          "max_rss_kib": 8044,
           "runs": 11,
           "version": "ICU 67.1",
-          "wall_ns": 74845336
+          "wall_ns": 71999799
         }
       ],
       "input_bytes": 4194359,
@@ -418,7 +418,7 @@
         },
         {
           "arm": "erlang",
-          "reason": "not implemented by this baseline"
+          "reason": "erl not found"
         }
       ],
       "workload": "graphemes"

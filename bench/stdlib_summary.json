@@ -82,7 +82,7 @@
     },
     "libicu": {
       "faster": 6,
-      "geomean": 2.095,
+      "geomean": 2.3534,
       "label": "C libicu (Unicode 16.0)",
       "workloads": 6
     },
