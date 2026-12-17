@@ -1853,7 +1853,8 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     RtSlot *out = NULL;
     if (into_h) {
         out = rt_lookup_handle(st, into_h);
-        if (!out || out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
+        if (!out || out->is_mmap || rt_slot_is_readonly(out) ||
+            out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
             strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
             snprintf(errbuf, errsz, "bad DIST_ALLREDUCE into handle");
             return false;
