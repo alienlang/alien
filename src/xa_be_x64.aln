@@ -1761,8 +1761,9 @@
 
 ;; Lower an instruction using the opcode already decoded by the MIR block walk.
 (def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns)
-  (let* ((raw-args (xa-air-inst-args ins))
-         (dsts (xa-air-inst-dsts ins))
+  (let* ((isv (vecp ins))
+         (raw-args (if isv (vec-ref ins 3) (nth 3 ins)))
+         (dsts (if isv (vec-ref ins 1) (nth 1 ins)))
          (def-vids
            (cond
              ((null dsts) nil)
