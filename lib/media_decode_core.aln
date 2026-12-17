@@ -74,26 +74,30 @@
     (preflight-work i64)
     (rem-work i64))
 
-  ;; Reads big-endian unsigned 32-bit integer from string s at offset pos.
+  ;; Reads big-endian unsigned 32-bit integer from string s at offset pos via single LE load + byte swap.
   (def- u32be ((s str) (pos i64)) -> i64
-    (fxor (fxshl (byte s pos) 24)
-          (fxor (fxshl (byte s (fx+ pos 1)) 16)
-                (fxor (fxshl (byte s (fx+ pos 2)) 8)
-                      (byte s (fx+ pos 3))))))
+    (let ((v (bytes-u32-at s pos)))
+      (fxor (fxshl (fxand v 255) 24)
+            (fxor (fxshl (fxand v 65280) 8)
+                  (fxor (fxand (fxshr v 8) 65280)
+                        (fxand (fxshr v 24) 255))))))
 
   ;; Container format sniffer: returns 'png, 'webp, 'jpeg, 'gif, 'bmp, or 'unknown.
   (def sniff-format ((data str)) -> sym
     (let ((n (len data)))
       (cond
-        ((and (fx>= n 8)
-              (fx= (byte data 0) 137) (fx= (byte data 1) 80) (fx= (byte data 2) 78) (fx= (byte data 3) 71)
-              (fx= (byte data 4) 13) (fx= (byte data 5) 10) (fx= (byte data 6) 26) (fx= (byte data 7) 10))
-         'png)
+        ((and (fx>= n 8) (fx= (bytes-u32-at data 0) 1196314761) (fx= (bytes-u32-at data 4) 169478669)) 'png)
         ((and (fx>= n 12) (string-eq-at data 0 "RIFF") (string-eq-at data 8 "WEBP")) 'webp)
         ((and (fx>= n 3) (fx= (byte data 0) 255) (fx= (byte data 1) 216) (fx= (byte data 2) 255)) 'jpeg)
         ((and (fx>= n 6) (or (string-eq-at data 0 "GIF87a") (string-eq-at data 0 "GIF89a"))) 'gif)
-        ((and (fx>= n 2) (fx= (byte data 0) 66) (fx= (byte data 1) 77)) 'bmp)
+        ((and (fx>= n 2) (string-eq-at data 0 "BM")) 'bmp)
         (t 'unknown))))
+
+  ;; Conservative vector-of-buffers working bytes: n * (cap-align(elem-sz) + 96) + cap-align(8 * n).
+  (def- vec-table-bytes ((n i64) (elem-sz i64)) -> i64
+    (bsum4 (mf/sat-bytes-mul n (mf/cap-align elem-sz))
+           (mf/cap-align (fx* 8 n))
+           (mf/sat-bytes-mul 96 n) 0))
 
   ;; Raw scanline payload bytes (excluding filter byte) for width w, color type ct, bit depth bd.
   (def- raw-row-bytes ((w i64) (ct i64) (bd i64)) -> i64
@@ -112,10 +116,7 @@
              (ph (pg/a7-pass-h h p))
              (pm (if (or (fx<= pw 0) (fx<= ph 0))
                    0
-                   (let ((rrb (raw-row-bytes pw ct bd)))
-                     (mf/sat-bytes-add
-                       (mf/sat-bytes-mul ph (mf/sat-bytes-add (mf/cap-align rrb) 96))
-                       (mf/sat-bytes-add (mf/cap-align (fx* 8 ph)) 128))))))
+                   (mf/sat-bytes-add (vec-table-bytes ph (raw-row-bytes pw ct bd)) 128))))
         (a7-strip-mem w h ct bd (fx+ p 1) (mf/sat-bytes-add acc pm)))))
 
   ;; Saturating sum of 4 byte terms (keeps cold PNG budget admission compact under -Os).
@@ -200,9 +201,7 @@
                 (b-meta (bsum4 (mf/cap-align (fx* 3 plte-n))
                                (if (and has-trns? (fx= ct 3)) (mf/cap-align plte-n) 0)
                                (mf/sat-bytes-mul 144 idat-cnt) 1024))
-                (b-pages (bsum4 (mf/sat-bytes-mul n-pages (mf/cap-align 32768))
-                                (mf/cap-align (fx* 8 n-pages))
-                                (mf/sat-bytes-mul 96 n-pages) 0))
+                (b-pages (vec-table-bytes n-pages 32768))
                 (b-inf (png-inflate-bytes one-shot? exp-s ne-idat-cnt tot-idat b-pages))
                 (b-inf-live (if one-shot? (mf/cap-align exp-s) b-pages))
                 (b-f2p (if (and one-shot? strip-rec?) (mf/sat-bytes-add b-pages (mf/cap-align 32768)) 0))
@@ -212,9 +211,7 @@
                    (let* ((cr0 (fx/ 67108864 out-rb))
                           (crows (if (fx< cr0 1) 1 cr0))
                           (n-strips (fx/ (fx+ h (fx- crows 1)) crows)))
-                     (bsum4 (mf/sat-bytes-mul n-strips (mf/cap-align (mf/sat-bytes-mul crows out-rb)))
-                            (mf/cap-align (fx* 8 n-strips))
-                            (mf/sat-bytes-mul 96 n-strips) 0))))
+                     (vec-table-bytes n-strips (mf/sat-bytes-mul crows out-rb)))))
                 (b-a7 (if (and (fx= im 1) strip-rec?) (a7-strip-mem w h ct bd 0 0) 0))
                 (b-row (bsum4 (mf/sat-bytes-mul 4 (mf/cap-align (fx+ raw-rb 1)))
                               (mf/sat-bytes-mul 2 (mf/cap-align out-rb)) 8192 b-a7))
