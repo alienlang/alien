@@ -296,7 +296,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
       - Narrowest 4 JAX margins: **1.034x-1.045x**
       - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
-  - A100 43-cell RecSys suite (`36W/7T/0L`, `43/43` faster in raw latency, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved).
+  - A100 43-cell RecSys suite (`40W/3T/0L`, `43/43` faster in raw latency, `43/43` live parity PASS, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved; see [`benchmarks.md`](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks) and [`RECSYS.md`](RECSYS.md)).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
   - 192-vCPU Genoa CPU (PyTorch): up to **1.95x** faster continuous-batch Llama-3.

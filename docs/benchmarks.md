@@ -815,15 +815,18 @@ Dual-scope A100 RecSys benchmark (TF32 disabled for strict IEEE `FP32`, in-proce
   - Best-of-6 valid PyTorch modes (`eager`, manual `CUDAGraph`, `compile(default)`, `compile(max-autotune-no-cudagraphs)`, `compile(reduce-overhead)`, and `compile(max-autotune-no-cudagraphs)+cudagraph`).
   - Compile modes hitting Dynamo recompile limits are rejected; multi-pass PyTorch selection takes the per-mode median across passes and then the minimum across valid modes.
   - Sparse MoE evaluates routed sorted dispatch, fixed-capacity `[E, 1280, D]` batched-matmul dispatch (`1.25x` capacity, `0` drops, all 6 modes), and dense-masked static dispatch, taking the fastest valid arm.
-  - Live relative L2 parity: `3.29e-8` to `6.27e-7` forward/single-grad `FP32`, `1.30e-7` to `5.54e-3` `BF16`/`F16`, and full 5-gradient MMoE train (`1.57e-3` `FP32`, `1.32e-2` `F16`, `3.69e-2` `BF16`).
+  - Live relative L2 parity: `3.29e-8` to `6.27e-7` forward/single-grad `FP32`, `1.26e-7` to `5.54e-3` `BF16`/`F16`, and full 5-gradient MMoE train (`1.57e-3` `FP32`, `1.32e-2` `F16`, `3.69e-2` `BF16`).
   - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw` and `db` FP64 parity is verified in [`m13_cr13_seq_peak_test.aln`](../tests/ml/m13_cr13_seq_peak_test.aln).
 - **10 interleaved `PLAN_RUN` cells (`NVIDIA A100-PG509-200` `40 GiB` vs PyTorch `2.17.0a0`, retained verbatim):** `5` alternating passes of `50` exact per-call synchronized runs (DLRM sparse-Adagrad train is eager-only due to `nonzero()`).
-  - Verified by max relative error `|a-b|/(1+|b|)` (`7.35e-8` to `6.83e-7`; `10/10` live parity re-verified on `A100-80GB`, `max_rel <= 7.91e-7`).
+  - Verified by max relative error `|a-b|/(1+|b|)`: `6.72e-8` to `7.90e-7` on live `A100-80GB` recapture (`10/10` PASS; historical `A100-40GB` retained max was `6.83e-7`).
 
-Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**37 Alien wins, 6 timing ties, 0 PyTorch wins**; **23/23** fused model cells, **10/10** interleaved `PLAN_RUN`, **4/10** sequence ops; faster in raw latency on all `43/43` cells, **43/43 live GPU parity PASS**).
-- Raw JSON: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), merged via [`merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
-- Attribution: same-host 3-pass A/B gains are in `seq_ln_fwd` (`64.96`/`64.82 us`, 40-reg compile-time `1/cols` + `L2::256B`, flipping `seq_ln_fwd_f16` to a win), `seq_colsum` (`36.92`/`36.89 us`, 1024-thread 100%-occupancy `v2.u32`), and `seq_bar_silu` (`93.60`/`93.53 us`, zero-`rem.u32` 2D grid).
-  - Untouched model ops (`dcnv2_infer_{bf16,f16}`, `mmoe_infer_f16`, `mmoe_train_f32`) plus `seq_colsum_f16` wins reflect `A100-80GB`/PyTorch `2.8.0+cu128`.
+Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43` cells, **43/43 live GPU parity PASS**):
+- **Headline:** up to **13.37x** faster (**40 Alien wins, 3 timing ties, 0 PyTorch wins**).
+  - **23/23** fused model wins, **10/10** interleaved `PLAN_RUN` wins, and **7/10** sequence-op wins.
+- **Artifacts:** [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), merged via [`merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
+- **Attribution (isolated same-host 3-pass A/B vs base):**
+  - `ml-plan-compile!` single-kernel 512-thread `pk-cs-1k` colsum lowering cuts `CR16_PLAN colsum` from `40.15 us` to **39.15 us** (`+2.49%`; plan replay includes workspace `FILL` vs `36.50 us` direct kernel).
+  - Default-L2 40-reg warp LayerNorm, coherent `L2::256B` + WB 2-trip `bar_silu`, and 512-thread contiguous `pk-cs-1k` were already on base; the `37W/6T -> 40W/3T` shift on the 3 borderline `~1.03x` sequence cells reflects run-to-run capture variance around the `3.0%` tie band.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-1-light.svg"><img src="assets/bench/ml-recsys-1-light.svg" alt="A100: RecSys Infer (us)" width="390"></picture>
@@ -838,26 +841,56 @@ Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**37 Alien
   - **Jagged HSTU (`Dm=128`, `H=2`, `Dh=64`):** **75.11 us** (`B=16 S=32` infer, **1.42x** vs `106.85 us`) / **224.55 us** (train, **1.58x** vs `353.96 us`); **313.84 us** (`B=64 S=128` infer, **1.40x** vs `439.03 us`) / **958.40 us** (train, **1.27x** vs `1,219.07 us`).
 - **23 Fused RecSys Model Cells (`23/23` wins on `A100-80GB` vs Best-of-6 PyTorch `2.8.0+cu128`, [`bench_a100_recsys_inproc.aln`](../bench/ml/bench_a100_recsys_inproc.aln)):**
   - **DLRM Fused (`6/6` wins, `B=4096`, `26` tables, `D=64`):**
-    - `BF16`: **167.54 us** infer (**2.61x**) / **318.61 us** train (**2.97x**).
-    - `F16`: **162.38 us** infer (**2.66x**) / **313.65 us** train (**1.36x**).
-    - `FP32`: **470.47 us** infer (**1.72x**) / **1,161.47 us** train (**1.23x**).
+    - `BF16` infer: **167.62 us** (**2.60x**).
+    - `BF16` train: **319.05 us** (**2.96x**).
+    - `F16` infer: **162.31 us** (**2.66x**).
+    - `F16` train: **314.23 us** (**1.35x**).
+    - `FP32` infer: **471.63 us** (**1.72x**).
+    - `FP32` train: **1,162.63 us** (**1.23x**).
   - **DCN-V2 Fused (`6/6` wins, `B=4096`, `D=512`, `L=4`):**
-    - `BF16`: **78.99 us** infer (**1.12x**) / **234.26 us** train (**1.24x**).
-    - `F16`: **79.22 us** infer (**1.17x**) / **238.68 us** train (**1.26x**).
-    - `FP32`: **565.17 us** infer (**1.08x**) / **1,707.61 us** train (**1.13x**).
+    - `BF16` infer: **78.86 us** (**1.12x**).
+    - `BF16` train: **234.69 us** (**1.24x**).
+    - `F16` infer: **79.42 us** (**1.17x**).
+    - `F16` train: **238.01 us** (**1.26x**).
+    - `FP32` infer: **564.91 us** (**1.08x**).
+    - `FP32` train: **1,709.02 us** (**1.12x**).
   - **MMoE Packed Fused (`6/6` wins, `B=4096`, `D_in=1024`, `E=8`, `T=4`):**
-    - `BF16`: **239.72 us** infer (**1.07x**) / **772.47 us** train (**1.13x**).
-    - `F16`: **243.50 us** infer (**1.08x**) / **774.42 us** train (**1.07x**).
-    - `FP32`: **2,263.59 us** infer (**1.05x**) / **6,966.42 us** train (**1.04x**).
-  - **Jagged HSTU Stack (`2/2` wins, `B=64`, `S=128`, `L=4`, `Dm=256`):** **310.90 us** `BF16` (**1.24x** vs `386.88 us`) and **1,772.44 us** strict-`FP32` (**1.09x** vs `1,933.89 us`).
-  - **Sparse MoE v2 (`3/3` wins, `T=4096`, `E=8`, `K=2`, `SwiGLU` infer):** **1,551.87 us** strict-`FP32` (**1.23x** vs `1,914.38 us`), **198.54 us** `BF16` (**1.36x** vs `269.35 us`), and **203.36 us** `F16` (**1.35x** vs `274.58 us`).
-- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `4` Alien wins, `6` timing ties, `0` PyTorch wins):**
-  - Wins: `ln_dwdb` (**70.47 / 70.36 us**, **1.47x / 1.49x** vs `103.45 / 104.92 us`; live PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`), `seq_colsum_f16` (**36.89 us**, **1.06x** vs `39.28 us`), and `seq_ln_fwd_f16` (**64.82 us**, **1.03x** vs `66.85 us`).
-  - Per-row headroom vs logged bare zero-math PTX HBM2e floors on this GPU (`32.56 us` 1R, `64.68 us` 1R+1W, `92.58 us` 2R+1W, `121.45 us` 3R+1W):
-    - `bar_silu` (`93.60 / 93.53` vs `96.20 / 93.88 us`) and `ams_silu` (`122.05 / 121.87` vs `123.91 / 124.69 us`) sit at `~99%-100%` of the bare 2R+1W / 3R+1W floors.
-    - `ln_fwd` (`64.96 / 64.82` vs `66.74 / 66.85 us`) sits within `~0.2%-0.4%` of the bare `64.68 us` 1R+1W floor (`PyTorch` is `~3.2%-3.4%` above).
-    - `seq_colsum_bf16` (**Active WIP**: `36.92` vs `37.72 us`) sits `~13.4%` above the bare `32.56 us` 1R floor due to cross-CTA partial writes + fence + atomic ticket + Stage-2 fold.
-- **Correctness:** All `43/43` cells pass live GPU parity vs PyTorch on identical seeded inputs (`7.35e-8`-`6.83e-7` interleaved max rel; `3.29e-8`-`6.27e-7` fused `FP32`, `1.30e-7`-`5.54e-3` `BF16`/`F16`, and `1.57e-3` `FP32` / `1.32e-2` `F16` / `3.69e-2` `BF16` across all 5 MMoE training grads).
+    - `BF16` infer: **238.88 us** (**1.09x**).
+    - `BF16` train: **770.82 us** (**1.13x**).
+    - `F16` infer: **246.36 us** (**1.07x**).
+    - `F16` train: **763.56 us** (**1.09x**).
+    - `FP32` infer: **2,264.51 us** (**1.05x**).
+    - `FP32` train: **6,953.00 us** (**1.04x**).
+  - **Jagged HSTU Stack (`2/2` wins, `B=64`, `S=128`, `L=4`, `Dm=256`):**
+    - `BF16`: **311.22 us** (**1.24x** vs `386.47 us`).
+    - Strict `FP32`: **1,759.88 us** (**1.10x** vs `1,930.22 us`).
+  - **Sparse MoE v2 (`3/3` wins, `T=4096`, `E=8`, `K=2`, `SwiGLU` infer):**
+    - `BF16`: **198.62 us** (**1.35x** vs `268.90 us`).
+    - `F16`: **203.48 us** (**1.34x** vs `273.59 us`).
+    - Strict `FP32`: **1,551.75 us** (**1.23x** vs `1,911.22 us`).
+- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `7` Alien wins, `3` timing ties, `0` PyTorch wins):**
+  - **Wins (`7/10`):**
+    - `seq_ln_dwdb_bf16`: **70.52 us** (**1.46x** vs `102.88 us`; live PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`).
+    - `seq_ln_dwdb_f16`: **70.48 us** (**1.48x** vs `104.45 us`).
+    - `seq_colsum_bf16`: **36.50 us** (**1.03x** vs `37.74 us`, direct kernel; `39.15 us` via `ml-plan-compile!` with workspace `FILL`).
+    - `seq_colsum_f16`: **36.58 us** (**1.07x** vs `39.21 us`).
+    - `seq_ln_fwd_bf16`: **64.77 us** (**1.06x** vs `68.71 us`).
+    - `seq_ln_fwd_f16`: **64.70 us** (**1.03x** vs `66.66 us`).
+    - `seq_bar_silu_bf16`: **93.11 us** (**1.03x** vs `96.26 us`).
+  - **Bare incompressible-random zero-math PTX HBM2e floors (`dev50` / `host1x50`):**
+    - `1R` (`50.33 MB`): `32.27 us` (`1,559.7 GB/s`) / `33.17 us` (`1,517.2 GB/s`).
+    - `1R+1W` (`100.66 MB`): `63.26 us` (`1,591.2 GB/s`) / `64.28 us` (`1,566.1 GB/s`).
+    - `2R+1W` (`150.99 MB`): `91.99 us` (`1,641.5 GB/s`) / `93.00 us` (`1,623.7 GB/s`).
+    - `3R+1W` (`201.33 MB`): `120.31 us` (`1,673.5 GB/s`) / `121.38 us` (`1,658.6 GB/s`).
+  - **Timing ties (`3/10`, `1.01x-1.02x`) & standalone floor headroom:**
+    - `seq_bar_silu_f16` (**93.03 us** vs `93.81 us`, `1.01x` tie): `+0.03%` above bare `host1x50` 2R+1W floor (standalone `bar_silu` microbenchmark: `+0.08%` `dev50` / `+0.01%` `host1x50`).
+    - `seq_ams_silu_bf16` (**121.95 us** vs `124.06 us`, `1.02x` tie): `+0.47%` above bare `host1x50` 3R+1W floor (standalone `ams_silu` microbenchmark: `+0.40%` `dev50` / `+0.31%` `host1x50`).
+    - `seq_ams_silu_f16` (**121.78 us** vs `124.47 us`, `1.02x` tie): `+0.33%` above bare `host1x50` 3R+1W floor.
+    - `seq_ln_fwd_{bf16,f16}` wins vs bare 1R+1W floor: `+0.76%` (`BF16`) / `+0.65%` (`F16`) above bare `host1x50` (standalone `ln_w32`: `+0.77%` `dev50` / `+0.64%` `host1x50`).
+    - `seq_colsum_{bf16,f16}` wins vs bare 1R floor: `+10.04%` (`BF16`) / `+10.28%` (`F16`) above bare `host1x50` (standalone `pk_cs_1k`: `+11.74%` `dev50` / `+11.03%` `host1x50`, partial writes + fence + atomic ticket + Stage-2 fold).
+- **Correctness (`43/43` live GPU parity PASS vs PyTorch on identical seeded inputs):**
+  - Interleaved `PLAN_RUN`: `6.72e-8`-`7.90e-7` live `A100-80GB` recapture max rel (`6.83e-7` historical `A100-40GB`).
+  - Fused & sequence ops: `3.29e-8`-`6.27e-7` `FP32`, `1.26e-7`-`5.54e-3` `BF16`/`F16`, and `1.57e-3` `FP32` / `1.32e-2` `F16` / `3.69e-2` `BF16` across all 5 MMoE train grads.
 
 ### 5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
 

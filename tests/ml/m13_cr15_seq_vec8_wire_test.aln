@@ -41,8 +41,14 @@
 ;; Absolute value.
 (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-;; Larger of two f64.
-(def- fmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+;; Larger of two f64, failing closed to 1.0e30 if either operand is NaN or +/-Inf.
+(def- fmax ((a f64) (b f64)) -> f64
+  (cond
+    ((or (not (f64= a a)) (not (f64= b b))
+         (not (f64< (fabs a) 1.0e300)) (not (f64< (fabs b) 1.0e300)))
+     1.0e30)
+    ((f64< a b) b)
+    (t a)))
 
 ;; Non-negative f64 formatted to 2 decimal places.
 (def- f2 ((x f64)) -> str
@@ -195,6 +201,7 @@
                 (null (prw/dwdb-groups dwdb3d (fz/fz-use-counts dwdb3d) (map)))))
     (check "axis=1 colsum refused" (null (prw/colsum-match y-ax1-cs (fz/fz-use-counts (list y-ax1-cs)) (map))))
     (check "nil ctx disables match" (null (prw/ams-match y-ams nil (map))))
+    (test-colsum-nan-reject!)
     (print "[PASS] Gate 1b: all 5 pure sequence-op matchers accept valid DAGs and fail closed on invalid shapes/dtypes")
     t))
 
@@ -402,17 +409,30 @@
            (err (f64/ (fabs (f64- (at y (fx+ base c)) ref)) den)))
       (check-ln-row x w b y base cols mu rstd (fx+ c 1) (fmax m err)))))
 
-;; Checks column sum for column c against FP64 sum over rows.
+;; True when x is finite (neither NaN nor +/-Inf).
+(def- finite-f64-p ((x f64)) -> bool
+  (and (f64= x x) (f64< (fabs x) 1.0e300)))
+
+;; True when every element in v[i..n) is finite (rejects NaN and +/-Inf).
+(def- all-finite-p ((v f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (finite-f64-p (at v i)) (all-finite-p v (fx+ i 1) n))))
+
+;; Checks column sum for column c against FP64 sum over rows (fails closed to 1e30 on non-finite output).
 (def- check-colsum-col ((x f32-vec) (o f32-vec) (rows i64) (cols i64) (c i64) (r i64) (s f64) (a f64)) -> f64
   (if (fx>= r rows)
-    (f64/ (fabs (f64- (at o c) s)) (fmax a 1.0))
+    (let ((ov (at o c)))
+      (if (not (finite-f64-p ov)) 1.0e30
+        (f64/ (fabs (f64- ov s)) (fmax a 1.0))))
     (let ((v (at x (fx+ (fx* r cols) c))))
       (check-colsum-col x o rows cols c (fx+ r 1) (f64+ s v) (f64+ a (fabs v))))))
 
 ;; Max normalized error across sampled columns of colsum.
 (def- check-colsum-err ((x f32-vec) (o f32-vec) (rows i64) (cols i64) (c i64) (step i64) (m f64)) -> f64
   (if (fx>= c cols) m
-    (check-colsum-err x o rows cols (fx+ c step) step (fmax m (check-colsum-col x o rows cols c 0 0.0 0.0)))))
+    (let ((e (check-colsum-col x o rows cols c 0 0.0 0.0)))
+      (if (not (finite-f64-p e)) 1.0e30
+        (check-colsum-err x o rows cols (fx+ c step) step (fmax m e))))))
 
 ;; Checks dw and db for column c against FP64 reference over rows.
 (def- check-dwdb-col ((dy f32-vec) (x f32-vec) (mu f32-vec) (rs f32-vec) (dw f32-vec) (db f32-vec)
@@ -667,6 +687,76 @@
                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
+;; Max absolute difference between two f32 vectors of length n; returns -1.0 if any entry is non-finite
+;; so both equality (diff == 0.0) and separation (diff > tol) checks fail closed on NaN / Inf.
+(def- f32-max-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n) m
+    (let ((x (at a i)) (y (at b i)))
+      (if (or (not (finite-f64-p x)) (not (finite-f64-p y))) -1.0
+        (f32-max-diff a b (fx+ i 1) n (fmax m (fabs (f64- x y))))))))
+
+;; CPU negative control: an all-NaN output vector must fail finiteness, all 5 op parity checks, and A/B/A diff checks.
+(def- test-colsum-nan-reject! () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (x (f32-vec-make 16 1.0))
+         (w (f32-vec-make 8 1.0))
+         (mu (f32-vec-make 2 0.0))
+         (rs (f32-vec-make 2 1.0))
+         (okv (f32-vec-make 8 2.0))
+         (nan8 (f32-vec-make 8 nan))
+         (nan16 (f32-vec-make 16 nan))
+         (e-ams (check-ams-err 'bf16 x x x nan16 0 16 0.0))
+         (e-bar (check-bar-err 'bf16 'silu x w x nan16 8 0 16 0.0))
+         (e-ln (check-ln-err x w w nan16 8 0 2 0.0))
+         (e-dw (check-dwdb-err x x mu rs nan8 okv 2 8 0 1 0.0))
+         (e-db (check-dwdb-err x x mu rs okv nan8 2 8 0 1 0.0))
+         (pe (check-colsum-err x nan8 2 8 0 1 0.0))
+         (md (f32-max-diff okv nan8 0 8 0.0)))
+    (check "all-NaN fails all-finite-p" (not (all-finite-p nan8 0 8)))
+    (check "all-NaN fails ams parity" (not (f64< e-ams 0.01)))
+    (check "all-NaN fails bar parity" (not (f64< e-bar 0.01)))
+    (check "all-NaN fails ln parity" (not (f64< e-ln 0.01)))
+    (check "all-NaN fails dwdb dw parity" (not (f64< e-dw 1.0e-4)))
+    (check "all-NaN fails dwdb db parity" (not (f64< e-db 1.0e-4)))
+    (check "all-NaN fails colsum parity" (not (f64< pe 1.0e-4)))
+    (check "all-NaN fails f32-max-diff equality" (not (f64= md 0.0)))
+    (check "all-NaN fails f32-max-diff separation" (not (f64> md 1.0e-2)))
+    t))
+
+;; Verifies lower-colsum-pk! structural lowering (ops=3: FILL + ALLOC + 1 pk-cs-1k launch, 0 casts) and
+;; repeated A/B/A PLAN_RUN + CUDA Graph replay (captures=1, replays=2, exact FP64 parity, A2 == A1, B != A1).
+(def- test-colsum-1k-replay! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 4096) (cols 384) (n (fx* rows cols))
+         (va (hdata 19 n 128)) (vb (hdata 83 n 128))
+         (ta (up-ten! sess dt (list rows cols) va)) (tb (up-ten! sess dt (list rows cols) vb))
+         (sa (ten/tensor-symbolic "cs_rep" dt (list rows cols)))
+         (pl (ok "compile colsum replay" (xr/ml-plan-compile! sess (list sa) (list (mk-colsum sa)))))
+         (_zc (check (cat "colsum 1k replay 0 casts " (str dt)) (fx= 0 (xr/rtplan-n-casts pl))))
+         (o1 (car (ok "run colsum A1" (xr/ml-plan-run! sess pl (list ta) nil))))
+         (o2 (car (ok "run colsum B" (xr/ml-plan-run! sess pl (list tb) nil))))
+         (o3 (car (ok "run colsum A2" (xr/ml-plan-run! sess pl (list ta) nil))))
+         (pinfo (str (ok "colsum PLAN_INFO" (rt/rt-plan-info sess (xr/rtplan-plan-id pl)))))
+         (d1 (down-ten! sess o1)) (d2 (down-ten! sess o2)) (d3 (down-ten! sess o3))
+         (e1 (check-colsum-err va d1 rows cols 0 1 0.0))
+         (e2 (check-colsum-err vb d2 rows cols 0 1 0.0))
+         (e3 (check-colsum-err va d3 rows cols 0 1 0.0))
+         (da (f32-max-diff d1 d3 0 cols 0.0))
+         (db (f32-max-diff d1 d2 0 cols 0.0)))
+    (xr/ml-plan-free! sess pl)
+    (free-tens! sess (list ta tb o1 o2 o3))
+    (check (cat "colsum 1k ops=3 (" (str dt) "): " pinfo) (s/contains pinfo "ops=3 "))
+    (check (cat "colsum 1k captures=1 (" (str dt) "): " pinfo) (s/contains pinfo "captures=1"))
+    (check (cat "colsum 1k replays=2 (" (str dt) "): " pinfo) (s/contains pinfo "replays=2"))
+    (check (cat "colsum 1k A1 finite (" (str dt) ")") (all-finite-p d1 0 cols))
+    (check (cat "colsum 1k B finite (" (str dt) ")") (all-finite-p d2 0 cols))
+    (check (cat "colsum 1k A2 finite (" (str dt) ")") (all-finite-p d3 0 cols))
+    (check (cat "colsum 1k A1 parity (" (str dt) ") err=" (str e1)) (f64< e1 1.0e-4))
+    (check (cat "colsum 1k B parity (" (str dt) ") err=" (str e2)) (f64< e2 1.0e-4))
+    (check (cat "colsum 1k A2 parity (" (str dt) ") err=" (str e3)) (f64< e3 1.0e-4))
+    (check (cat "colsum 1k A2==A1 (" (str dt) ") diff=" (str da)) (f64= da 0.0))
+    (check (cat "colsum 1k B!=A1 (" (str dt) ") diff=" (str db)) (f64> db 1.0e-2))
+    t))
+
 ;; Runs live CUDA Gate 2 (or [SKIP] on CPU-only hosts unless ALIEN_ML_REQUIRE_CUDA=1).
 (def- gate2-cuda! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))
@@ -692,6 +782,8 @@
          (test-shape! sess 'bf16 4096 768 t)
          (test-shape! sess 'bf16 65536 384 t)
          (test-shape! sess 'f16 65536 384 t)
+         (test-colsum-1k-replay! sess 'bf16)
+         (test-colsum-1k-replay! sess 'f16)
          (test-dwdb-rank-mismatch! sess)
          (test-bar-multitrip! sess)
          (bench-65536! sess)
