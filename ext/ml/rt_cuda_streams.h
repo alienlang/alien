@@ -2013,6 +2013,7 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!rt_streams_sync_handle(st, s, errcode, errbuf, errsz)) return -1;
         rt_p2p_ar_on_stream_sync(s);
         if (!rt_p2p_ar_check_poison(st, errcode, errbuf, errsz)) return -1;
+        if (!rt_dma_cap_check_poison(st, -1, errcode, errbuf, errsz)) return -1;
         if (sid == 0 && !rt_dma_sync_all(st)) {
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
             snprintf(errbuf, errsz, "STREAM_SYNC: SHM DMA channel fault or CUDA stream error");
@@ -2178,6 +2179,7 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "cuEventSynchronize failed: %d", r);
             return -1;
         }
+        if (!rt_dma_cap_check_poison(st, -1, errcode, errbuf, errsz)) return -1;
         return 1;
     }
 
