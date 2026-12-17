@@ -293,7 +293,8 @@
       (let ((v (f64-vec-ref ws (fx+ n11 i))))
         (nuts-copy-edges! (f64-vec-set (f64-vec-set ws (fx+ n4 i) v) (fx+ n6 i) v) (fx+ i 1) cnt n4 n6 n11))))
 
-  ;; Internal zero-box __pwf NUTS transition initializer using internal unboxed log-unit-k + cos2pi-k in one pass.
+  ;; Internal zero-box __pwf NUTS transition initializer using unboxed log-unit-k + cos2pi-k in one pass;
+  ;; expects ws[n..2n) to hold ismet = 1/sqrt(metric) so momentum is drawn as p_i = z_i * ismet_i without division.
   (def- nuts-init-loop! ((ws !f64-vec) (mb i64) (i i64) (n i64) (h i64) (l i64) (kin f64)) -> !f64-vec
     (if (fx>= i n)
       (let* ((gb (fx- (f64-vec-len ws) 6))
@@ -311,12 +312,13 @@
              (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
              (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4)))
              (z (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2))))
-             (pi (f64/ z (f64-vec-ref ws (fx+ n i))))
+             (pi (f64* z (f64-vec-ref ws (fx+ n i))))
              (vi (f64-vec-ref ws i)))
         (nuts-init-loop! (f64-vec-set ws (fx+ (fxshl n 3) i) pi) mb (fx+ i 1) n h2 l2
           (f64+ kin (f64* pi (f64* pi vi)))))))
 
-  ;; Exported zero-box __pwf NUTS transition initializer (draws p0, computes kin, copies edges, updates RNG & meta).
+  ;; Exported zero-box __pwf NUTS transition initializer (draws p0, computes kin, copies edges, updates RNG & meta;
+  ;; callers must populate ws[n..2n) with ismet = 1/sqrt(metric) before calling).
   (def nuts-init-ws! ((ws !f64-vec) (mb i64) (n i64) (h i64) (l i64)) -> !f64-vec
     (nuts-init-loop! ws mb 0 n h l 0.0))
 
