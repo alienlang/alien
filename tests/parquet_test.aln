@@ -9,6 +9,7 @@
 (import parquet_pages :as pp)
 (import parquet_write :as pw)
 (import parquet_dump :as pd)
+(import thrift_compact :as tc)
 (import result :as r)
 
 ;; Reads a fixture both ways and compares each dump with the expected text.
@@ -473,6 +474,81 @@
          (bomb-ok (null (pp/try-snappy-plain-chunk chunk-bytes chk bg 8))))
     (and hi-ok bomb-ok)))
 
+;; Checks hybrid-encode/hybrid roundtrip across unaligned single-spike vectors for offsets 0..8 and widths 1..12.
+(def- hybrid-unaligned-loop ((off i64) (n i64) (wd i64)) -> bool
+  (if (fx> off 8) t
+    (let* ((v (i64-vec-set (i64-vec-make n 0) off 1))
+           (enc (pb/hybrid-encode v wd)))
+      (and (match (pb/hybrid enc 0 (len enc) wd (fx- (fxshl 1 wd) 1) n)
+             ((r/Ok dec)
+              (and (fx= (len dec) n) (fx= (i64-vec-ref dec off) 1)
+                   (fx= (i64-vec-ref dec (if (fx= off 0) 1 0)) 0)
+                   (fx= (i64-vec-ref dec (fx- n 1)) 0)))
+             (_ nil))
+           (hybrid-unaligned-loop (fx+ off 1) n wd)))))
+
+;; Fills v[i..stop) with val and returns the updated vector.
+(def- vec-fill-range ((v i64-vec) (i i64) (stop i64) (val i64)) -> i64-vec
+  (if (fx>= i stop) v (vec-fill-range (i64-vec-set v i val) (fx+ i 1) stop val)))
+
+;; True when s has length 4 with exact byte values (b0 b1 b2 b3).
+(def- bytes4-eq? ((s str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+  (and (fx= (len s) 4) (fx= (byte s 0) b0) (fx= (byte s 1) b1) (fx= (byte s 2) b2) (fx= (byte s 3) b3)))
+
+;; Verifies Hadoop LZ4 (codec 5) 0-row required pages emit empty 0-byte payloads accepted by parquet_pages/scan-chunk
+;; and that parquet_bits/hybrid-encode preserves exact output on unaligned constant runs across widths and lengths.
+(def- hadoop-lz4-empty-and-hybrid-enc-ok? () -> bool
+  (let* ((c0 (pw/int32-column "a" (i64-vec-make 0 0) nil))
+         (c1 (pw/int32-column "a" (i64-vec-from-list (list 42)) nil))
+         (lz4-empty-ok
+           (match (pw/write (list c0) 5 10)
+             ((r/Ok raw0)
+              (match (tc/decode-prefix raw0 4 (len raw0) 1024)
+                ((r/Ok hp)
+                 (let* ((q (car hp)) (h (cdr hp))
+                        (uncomp (m/i32-field h 2)) (comp (m/i32-field h 3)))
+                   (and (fx= uncomp 0) (fx= comp 0)
+                        (match (pw/write (list c1) 5 10)
+                          ((r/Ok raw1)
+                           (match (pq/open raw0)
+                             ((r/Ok f0)
+                              (match (pq/open raw1)
+                                ((r/Ok f1)
+                                 (let* ((ch0 (pq/chunk-of f0 0 0)) (ch1 (pq/chunk-of f1 0 0)))
+                                   (if (or (null ch0) (null ch1)) nil
+                                     (let* ((pg0 (sub raw0 (m/chunk-start ch0) (m/chunk-end ch0)))
+                                            (pg1 (sub raw1 (m/chunk-start ch1) (m/chunk-end ch1)))
+                                            (comb (cat "PAR1" pg0 pg1))
+                                            (chk (m/make-chunk (m/chunk-leaf ch1) 5 1 4 (len comb) 4 -1 4 (m/no-stats) (list 0) 0)))
+                                       (match (pp/scan-chunk comb chk (pp/make-budget 1048576 100 100))
+                                         ((r/Ok sc) (and (fx= (len (pp/scan-pages sc)) 2) (fx= (pp/scan-entries sc) 1)))
+                                         (_ nil))))))
+                                (_ nil)))
+                             (_ nil)))
+                          (_ nil)))))
+                (_ nil)))
+             (_ nil)))
+         ;; Verify hybrid-encode exact wire encoding across RLE/bit-packed boundary vectors (width 1):
+         ;; [1, 0*23] -> lit8+rle16; [0*8, 1, 0*7] -> rle8+lit8; [1*8, 0*16] -> rle8+rle16; [0*7, 1*9] -> lit8+rle8.
+         (e24 (pb/hybrid-encode (i64-vec-set (i64-vec-make 24 0) 0 1) 1))
+         (e-r8l8 (pb/hybrid-encode (i64-vec-set (i64-vec-make 16 0) 8 1) 1))
+         (e-r8r16 (pb/hybrid-encode (vec-fill-range (i64-vec-make 24 0) 0 8 1) 1))
+         (e-l8r8 (pb/hybrid-encode (vec-fill-range (i64-vec-make 16 0) 7 16 1) 1))
+         (wire-ok (and (bytes4-eq? e24 3 1 32 0)
+                       (bytes4-eq? e-r8l8 16 0 3 1)
+                       (bytes4-eq? e-r8r16 16 1 32 0)
+                       (bytes4-eq? e-l8r8 3 128 16 1)))
+         (v-alt (i64-vec-set (i64-vec-set (i64-vec-make 25 0) 2 1) 16 1))
+         (e-alt (pb/hybrid-encode v-alt 1))
+         (alt-ok (match (pb/hybrid e-alt 0 (len e-alt) 1 1 25)
+                   ((r/Ok dec) (and (fx= (i64-vec-ref dec 2) 1) (fx= (i64-vec-ref dec 16) 1) (fx= (i64-vec-ref dec 24) 0)))
+                   (_ nil))))
+    (and lz4-empty-ok wire-ok alt-ok
+         (hybrid-unaligned-loop 0 24 1)
+         (hybrid-unaligned-loop 0 33 2)
+         (hybrid-unaligned-loop 0 65 8)
+         (hybrid-unaligned-loop 0 37 12))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -504,4 +580,5 @@
       ((not (swing234-parquet-fast-ok?)) "FAIL: parallel writer, fast Snappy, and 12-bit u64 boundaries")
       ((not (lz4-raw-fast-ok?)) "FAIL: LZ4_RAW fast path and NaN/parallel parity")
       ((not (lz4-raw-ratio-and-bomb-ok?)) "FAIL: LZ4_RAW high-ratio round trip and 255x bomb guard")
+      ((not (hadoop-lz4-empty-and-hybrid-enc-ok?)) "FAIL: Hadoop LZ4 0-row empty page and hybrid-encode unaligned runs")
       (t "ALL_TESTS_PASSED"))))
