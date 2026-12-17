@@ -1689,8 +1689,8 @@
 ;; ============================================================================
 
 ;; Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
-;; Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
-(def- xa-air-opt-l-sc-scan-u (rpo (blocks vec) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
+;; Unified sparse `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+(def- xa-air-opt-l-sc-scan-u (rpo (blocks vec) (nblks i64) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
                               (in-edges-m !map) (in-cnt-m !map) (abnormal-m !map) (has-ce-m !map))
   (cond
     ((pairp targs)
@@ -1701,49 +1701,41 @@
                     ((and (eq tag 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref)) (nth 2 a))
                     (t nil)))
             (tid (if (null bref) nil (get blkidx (nth 1 bref)))))
-       (if (null tid)
-         (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil in-edges-m in-cnt-m abnormal-m has-ce-m)
-         (let* ((prev-c (get in-cnt-m tid))
-                (nc (if (null prev-c) 1 (fx+ prev-c 1)))
+       (if (not (and (numberp tid) (fx>= tid 0) (fx< tid nblks)))
+         (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil in-edges-m in-cnt-m abnormal-m has-ce-m)
+         (let* ((cur (get in-cnt-m tid))
+                (nc (if (null cur) 1 (fx+ cur 1)))
                 (has-p (pairp (xa-air-blk-params (vec-ref blocks tid)))))
-           (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil
+           (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b (cdr targs) insts i ni nil
              (if has-p (put in-edges-m tid (cons (nth 2 bref) (get in-edges-m tid))) in-edges-m)
              (put in-cnt-m tid nc) abnormal-m has-ce-m)))))
     ((pairp ab-args)
      (let* ((a (car ab-args))
             (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
             (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (nth 1 ref)) nil)))
-       (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts i ni (cdr ab-args)
+       (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts i ni (cdr ab-args)
          in-edges-m in-cnt-m (if (null s) abnormal-m (put abnormal-m s t)) has-ce-m)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
             (op (xa-air-inst-op ins)))
        (cond
          ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
-          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+          (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
             in-edges-m in-cnt-m abnormal-m (put has-ce-m b t)))
          ((or (equal op "h.case") (eq op 'h.case))
-          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+          (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
             in-edges-m in-cnt-m abnormal-m has-ce-m))
-         (t (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni nil
+         (t (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni nil
               in-edges-m in-cnt-m abnormal-m has-ce-m)))))
-    ((null rpo) (list in-edges-m in-cnt-m abnormal-m has-ce-m))
+    ((null rpo) (list in-edges-m in-cnt-m (if (fx= (map-len abnormal-m) 0) nil abnormal-m) (if (fx= (map-len has-ce-m) 0) nil has-ce-m)))
     (t
      (let* ((nb (car rpo))
             (blk (vec-ref blocks nb))
             (term (xa-air-blk-term blk))
             (is (if scan-body-p (xa-air-blk-insts blk) nil)))
-       (xa-air-opt-l-sc-scan-u (cdr rpo) blocks blkidx scan-body-p nb
+       (xa-air-opt-l-sc-scan-u (cdr rpo) blocks nblks blkidx scan-body-p nb
          (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil
          in-edges-m in-cnt-m abnormal-m has-ce-m)))))
-
-;; Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
-(def- xa-air-opt-l-sc-scan-rpo (rpo blocks blkidx scan-body-p in-edges-m in-cnt-m abnormal-m has-ce-m)
-  (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p 0 nil nil 0 0 nil
-    (if (fx= (map-len in-edges-m) 0) (map) (xa-air-copy-to-umap (map-keys in-edges-m) in-edges-m (map)))
-    (if (fx= (map-len in-cnt-m) 0) (map) (xa-air-copy-to-umap (map-keys in-cnt-m) in-cnt-m (map)))
-    (if (fx= (map-len abnormal-m) 0) (map) (xa-air-copy-to-umap (map-keys abnormal-m) abnormal-m (map)))
-    (if (fx= (map-len has-ce-m) 0) (map) (xa-air-copy-to-umap (map-keys has-ce-m) has-ce-m (map)))))
 
 ;; Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 ;; `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
@@ -1775,38 +1767,51 @@
     ((not (xa-air-opt-l-sc-droppable-fact-p (car facts))) t)
     (t (xa-air-opt-l-sc-protected-fact-p (cdr facts)))))
 
-;; Checks whether every incoming edge slot j passes either self (pname) or a single agreeing 'var name; returns rep or nil.
-(def xa-air-opt-l-sc-check-param (edges j pname rep)
+;; Checks whether every incoming edge's head argument passes either self (`pname`) or a single agreeing `'var` name.
+(def xa-air-opt-l-sc-check-param-hd (edges pname rep)
   (if (null edges)
     rep
-    (let ((arg (nth j (car edges))))
+    (let* ((ea (car edges))
+           (arg (if (pairp ea) (car ea) nil)))
       (if (not (eq (xa-air-v-op-tag arg) 'var))
         nil
         (let ((aname (xa-air-v-op-arg1 arg)))
           (cond
+            ((null aname) nil)
             ((equal aname pname)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname rep))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
             ((null rep)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname aname))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname aname))
             ((equal rep aname)
-             (xa-air-opt-l-sc-check-param (cdr edges) j pname rep))
+             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
             (t nil)))))))
 
-;; Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-;; Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
-(def- xa-air-opt-l-sc-params-loop (bparams j edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m kept-acc mask-acc subst any-drop)
+;; Advances every incoming edge argument list by one parameter slot in O(E) time (order-independent across edges).
+(def- xa-air-opt-l-sc-edges-tail (edges acc)
+  (if (null edges)
+    acc
+    (let ((ea (car edges)))
+      (xa-air-opt-l-sc-edges-tail (cdr edges) (cons (if (pairp ea) (cdr ea) nil) acc)))))
+
+;; Inspects one block's parameters in lockstep with incoming edge lists (O(E * P) total); returns (kept mask subst any-drop mut-m).
+;; Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps lazily.
+(def- xa-air-opt-l-sc-params-loop (bparams edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m kept-acc mask-acc subst any-drop)
   (if (null bparams)
-    (list (reverse kept-acc) (reverse mask-acc) subst any-drop)
+    (list (reverse kept-acc) (reverse mask-acc) subst any-drop mut-m)
     (let* ((p (car bparams))
+           (rem-p (cdr bparams))
            (pname (xa-air-v-param-name p))
            (pty (xa-air-v-param-type p))
            (pfacts (xa-air-v-param-facts p))
            (vfacts (xa-air-v-val-facts pname valtbl))
-           (root-op (xa-word-l-sc-resolve-param pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)))
+           (rr (xa-word-l-sc-resolve-param pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m subst))
+           (root-op (car rr))
+           (mut-m1 (cdr rr))
+           (next-edges (if (pairp rem-p) (xa-air-opt-l-sc-edges-tail edges nil) nil)))
       (if (not (null root-op))
-        (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m
+        (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           kept-acc (cons nil mask-acc) (put subst pname root-op) t)
-        (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks mut-m
+        (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           (cons p kept-acc) (cons t mask-acc) subst any-drop)))))
 
 ;; Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
@@ -1816,17 +1821,17 @@
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (bparams (xa-air-blk-params blk)))
-      (if (or (fx= b 0) (null bparams) (has abnormal-m b)
+      (if (or (fx= b 0) (null bparams) (and (not (null abnormal-m)) (has abnormal-m b))
               (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
         (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
         (let ((edges (get in-edges-m b)))
           (if (null edges)
             (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
             (let* ((bp-set (xa-be-leaf-nnz-pmap bparams (map)))
-                   (pr (xa-air-opt-l-sc-params-loop bparams 0 edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks mut-m nil nil subst nil)))
+                   (pr (xa-air-opt-l-sc-params-loop bparams edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks in-edges-m mut-m nil nil subst nil)))
               (if (null (nth 3 pr))
-                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
-                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m
+                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl (nth 4 pr) drop-m new-bp-m subst)
+                (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl (nth 4 pr)
                   (put drop-m (xa-air-blk-name blk) (nth 1 pr))
                   (put new-bp-m b (nth 0 pr))
                   (nth 2 pr))))))))))
@@ -1924,7 +1929,8 @@
 ;; Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target.
 (def- xa-air-opt-l-sc-merge-chain (b cur-term cur-cold cur-has-ce rev-acc blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m absorbed merged-any)
   (let ((tid (if cur-has-ce nil (xa-air-opt-l-sc-jump-target-id cur-term blkidx))))
-    (if (or (null tid) (fx= tid 0) (fx= tid b) (has absorbed tid) (has abnormal-m tid)
+    (if (or (null tid) (fx<= tid 0) (fx= tid b) (has absorbed tid)
+            (and (not (null abnormal-m)) (has abnormal-m tid))
             (not (equal (get in-cnt-m tid) 1)))
       (list rev-acc cur-term absorbed merged-any)
       (let* ((tblk (xa-air-opt-l-sc-blk-at tid blocks blks-m))
@@ -1943,7 +1949,8 @@
                              (let ((bi (xa-air-blk-insts (xa-air-opt-l-sc-blk-at b blocks blks-m))))
                                (xa-air-l-small-vec-push bi 0 (vec-len bi) nil))))
                  (nrev (xa-air-l-small-vec-push ti 0 (vec-len ti) base-rev)))
-            (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term tblk) cur-cold (has has-ce-m tid) nrev
+            (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term tblk) cur-cold
+              (and (not (null has-ce-m)) (has has-ce-m tid)) nrev
               blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m (put absorbed tid t) t)))))))
 
 ;; Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads).
@@ -1955,7 +1962,8 @@
         (xa-air-opt-l-sc-merge-rpo (cdr rpo) blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m merged-m absorbed)
         (let* ((blk (xa-air-opt-l-sc-blk-at b blocks blks-m))
                (cold-p (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "cold"))
-               (mc (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term blk) cold-p (has has-ce-m b) nil
+               (mc (xa-air-opt-l-sc-merge-chain b (xa-air-blk-term blk) cold-p
+                     (and (not (null has-ce-m)) (has has-ce-m b)) nil
                      blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m absorbed nil)))
           (if (null (nth 3 mc))
             (xa-air-opt-l-sc-merge-rpo (cdr rpo) blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m merged-m absorbed)
@@ -1989,27 +1997,30 @@
     nil
     (let* ((b (car rpo))
            (blk (vec-ref blocks b)))
-      (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk)) (not (has abnormal-m b))
+      (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk))
+               (not (and (not (null abnormal-m)) (has abnormal-m b)))
                (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
                (pairp (get in-edges-m b)))
         t
         (xa-air-opt-l-sc-has-elim-blk-p (cdr rpo) blocks in-edges-m abnormal-m)))))
 
 ;; Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
-;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
+;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair). Passing `'no-pf` as `rr-opt` skips `pair-first`.
 (def xa-air-opt-l-simp-cfg-core (blocks orig-blocks blkidx valtbl rr-opt has-hnd has-hcase)
   (let ((nb (vec-len blocks)))
     (if (fx<= nb 1)
       (list blocks blkidx nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-      (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+      (let* ((no-pf (eq rr-opt 'no-pf))
+             (rr (if (or (null rr-opt) no-pf) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
              (rpo-num (cdr rr))
-             (sc (xa-air-opt-l-sc-scan-rpo rpo blocks blkidx (or has-hnd has-hcase) (map) (map) (map) (map)))
+             (sc (xa-air-opt-l-sc-scan-u rpo blocks nb blkidx (or has-hnd has-hcase) 0 nil nil 0 0 nil
+                   (map) (map) (map) (map)))
              (in-edges-m (nth 0 sc))
              (in-cnt-m (nth 1 sc))
              (abnormal-m (nth 2 sc))
              (has-ce-m (nth 3 sc))
-             (rw (if (or has-hnd has-hcase) nil (xa-air-opt-l-pair-first blocks blkidx in-cnt-m valtbl)))
+             (rw (if (or no-pf has-hnd has-hcase) nil (xa-air-opt-l-pair-first blocks blkidx in-cnt-m valtbl)))
              (bs (if (null rw) blocks (xa-air-opt-h-merge-blks blocks 0 nb rw nil)))
              (rr1 (if (null rw) rr (xa-air-opt-blks-rpo-opt bs blkidx nil)))
              (rpo1 (car rr1))
@@ -2017,8 +2028,7 @@
              (has-el (xa-air-opt-l-sc-has-elim-blk-p rpo1 bs in-edges-m abnormal-m))
              (el (if (not has-el)
                    (list (map) (map) (map))
-                   (let ((mut-m (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl)))
-                     (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl mut-m (map) (map) (map)))))
+                   (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl nil (map) (map) (map))))
              (drop-m (nth 0 el))
              (new-bp-m (nth 1 el))
              (subst (nth 2 el))

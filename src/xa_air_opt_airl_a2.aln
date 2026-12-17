@@ -1326,22 +1326,10 @@
                               (sblks (if (or s1 (null cands)) s1
                                        (xa-air-opt-l-sbpos-try-split-hdr cands blocks preds in-m out-m blkidx info nb))))
                          (if (null sblks) (cons blocks nil) (cons sblks t)))))))))))))))
-;; Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
-(def- xa-air-opt-l-sc-push-edges (edges j wl m)
-  (if (null edges)
-    (cons wl m)
-    (let* ((ea (car edges))
-           (arg (if (fx< j (xa-list-len ea)) (nth j ea) nil)))
-      (if (and (not (null arg)) (eq (xa-air-v-op-tag arg) 'var))
-        (let ((an (xa-air-v-op-arg1 arg)))
-          (if (has m an)
-            (xa-air-opt-l-sc-push-edges (cdr edges) j wl m)
-            (xa-air-opt-l-sc-push-edges (cdr edges) j (cons an wl) (put m an t))))
-        (xa-air-opt-l-sc-push-edges (cdr edges) j wl m)))))
-;; Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
-;; edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
-;; `l.memcpy`, or `l.memset`.
-(def- xa-air-opt-l-sc-mut-wl (wl m valtbl orig-blocks in-edges-m)
+;; Full O(V + E_args) backward worklist closure from mutating base vars across both `h.refine` origins and CFG
+;; block-param edges (`in-edges-m`), lazily indexing each touched block's param->incoming-var map once in lockstep so
+;; no single or composed substitution can feed an immutable value to `l.store.wb`, `l.memcpy`, or `l.memset`.
+(def- xa-air-opt-l-sc-mut-wl (wl m valtbl orig-blocks in-edges-m bp-inc-m)
   (if (null wl)
     m
     (let* ((vn (car wl))
@@ -1353,17 +1341,24 @@
            (ve (get valtbl vn)))
       (if (and (not (null ve)) (equal (str (nth 5 ve)) "param"))
         (let* ((b (nth 3 ve))
-               (edges (get in-edges-m b))
-               (j (if (null edges) -1 (xa-air-h2l-bparam-pos (xa-air-blk-params (vec-ref orig-blocks b)) vn 0)))
-               (p2 (if (fx>= j 0) (xa-air-opt-l-sc-push-edges edges j (car p1) (cdr p1)) p1)))
-          (xa-air-opt-l-sc-mut-wl (car p2) (cdr p2) valtbl orig-blocks in-edges-m))
-        (xa-air-opt-l-sc-mut-wl (car p1) (cdr p1) valtbl orig-blocks in-edges-m)))))
+               (cached (has bp-inc-m b))
+               (bm (if cached
+                     (get bp-inc-m b)
+                     (let ((edges (get in-edges-m b)))
+                       (if (null edges)
+                         (map)
+                         (xa-word-l-sc-blk-inc-map edges (xa-air-blk-params (vec-ref orig-blocks b)) (map))))))
+               (bp-inc-m1 (if cached bp-inc-m (put bp-inc-m b bm)))
+               (p2 (xa-word-l-sc-push-names (get bm vn) (car p1) (cdr p1))))
+          (xa-air-opt-l-sc-mut-wl (car p2) (cdr p2) valtbl orig-blocks in-edges-m bp-inc-m1))
+        (xa-air-opt-l-sc-mut-wl (car p1) (cdr p1) valtbl orig-blocks in-edges-m bp-inc-m)))))
 ;; Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
 (def- xa-air-opt-l-sc-seed-insts (insts i ni wl m)
   (if (fx>= i ni)
     (cons wl m)
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins))
            (base (cond
                    ((equal op "l.store.wb") (nth 1 (xa-air-v-mem-operands args)))
@@ -1387,20 +1382,27 @@
   (let ((seeds (xa-air-opt-l-sc-seed-blks orig-blocks 0 (vec-len orig-blocks) nil (map))))
     (if (null (car seeds))
       (cdr seeds)
-      (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m))))
-;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
-;; values, and also true for immediate scalar constants (`fix`, `nil` tag 7, or `symbol` such as `t`) provided `pname`
-;; is not in `mut-m`.
-(def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
+      (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m (map)))))
+;; Check whether substituting `pname` with `root-nm` preserves AIR verifier immutability rules, lazily building `mut-m`
+;; from `(orig-blocks, in-edges-m, valtbl)` only when `root-nm` is an immutable scalar (`fix`/`nil`/`symbol`).
+;; Returns `(ok . mut-m1)`.
+(def xa-air-opt-l-sc-imm-ok-lazy (pname root-nm ve valtbl orig-blocks in-edges-m mut-m)
   (if (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks))
-    t
-    (and (not (has mut-m pname))
-         (let ((vf (nth 2 ve)))
-           (or (xa-air-opt-tags-has-p vf "fix")
-               (let ((tf (xa-air-v-get-fact vf "tag")))
-                 (and (pairp tf) (equal (cdr tf) 7)))
-               (let ((kf (xa-air-v-get-fact vf "kind")))
-                 (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))))
+    (cons t mut-m)
+    (let* ((vf (nth 2 ve))
+           (scalar-ok
+             (or (xa-air-opt-tags-has-p vf "fix")
+                 (let ((tf (xa-air-v-get-fact vf "tag")))
+                   (and (pairp tf) (equal (cdr tf) 7)))
+                 (let ((kf (xa-air-v-get-fact vf "kind")))
+                   (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))
+      (if (not scalar-ok)
+        (cons nil mut-m)
+        (let ((mm (if (null mut-m) (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl) mut-m)))
+          (cons (not (has mm pname)) mm))))))
+;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules (eager `mut-m` wrapper).
+(def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
+  (car (xa-air-opt-l-sc-imm-ok-lazy pname root-nm ve valtbl orig-blocks nil (if (null mut-m) (map) mut-m))))
 ;;; =====================================================================
 ;;; Wave 3 Compiler-Gap Closure Passes:
 ;;;   1. Closed-World AIR-H Proper-List (`plist`) GFP (`xa-air-ipa-plist-mod`)
