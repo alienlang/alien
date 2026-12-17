@@ -416,7 +416,7 @@
   (let ((plp (list (cons "xa-std-proper-list-p" 1))))
     (if (null (xa-sb-get "__xa_ref_all_pvec_l" funs))
       plp
-      (cons (cons "xa-pvec-len" 1) (cons (cons "xa-pvec-ref" 2) plp)))))
+      (cons (cons "xa-pvec-ok-p" 1) (cons (cons "xa-pvec-len" 1) (cons (cons "xa-pvec-ref" 2) plp))))))
 
 ;; Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
 ;; imports as an extern.
