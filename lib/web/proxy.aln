@@ -570,12 +570,13 @@
 
   ;; Walk one Forwarded header line right-to-left from end down to 0, then continue onto earlier lines.
   ;; Stops at the first untrusted or malformed hop so client bytes further left can never steer element splitting.
+  ;; Returns (values client-ip chain-trusted? proto host walked-ip-chain-ltr).
   (def- walk-fwd-line-rtl ((s str) (end i64) (prev-lines (list str)) (cfg TrustedProxyCfg) (hops-used i64)
-                           (last-valid str) (proto-acc (? str)) (host-acc (? str)))
-    -> (values str bool (? str) (? str))
+                           (last-valid str) (proto-acc (? str)) (host-acc (? str)) (chain (list str)))
+    -> (values str bool (? str) (? str) (list str))
     (let ((max-h (trustedproxycfg-max-hops cfg)))
       (if (fx>= hops-used max-h)
-        (values last-valid nil proto-acc host-acc)
+        (values last-valid nil proto-acc host-acc chain)
         (let* ((c (fwd-prev-comma-rtl s (fx- end 1)))
                (elem-start (fx+ c 1))
                (has-more (or (fx>= c 0) (not (null prev-lines)))))
@@ -583,27 +584,28 @@
             (fwd-parse-elem s elem-start end)
             (let ((ip (if (null raw-for) nil (extract-peer-ip raw-for))))
               (if (null ip)
-                (values last-valid nil proto-acc host-acc)
+                (values last-valid nil proto-acc host-acc chain)
                 (let ((addr (ip-parse ip)))
                   (if (null addr)
-                    (values last-valid nil proto-acc host-acc)
+                    (values last-valid nil proto-acc host-acc chain)
                     (let ((p1 (if (null proto-acc) raw-proto proto-acc))
-                          (h1 (if (null host-acc) raw-host host-acc)))
+                          (h1 (if (null host-acc) raw-host host-acc))
+                          (ch1 (cons ip chain)))
                       (cond
-                        ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1))
+                        ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1 ch1))
                         ((fx>= c 0)
-                         (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1))
+                         (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1 ch1))
                         (t
-                         (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1)))))))))))))
+                         (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1 ch1)))))))))))))
 
   ;; Walk reversed Forwarded header lines right-to-left across trusted proxy hops in one lazy pass.
   (def- walk-fwd-lines-rtl ((lines-rtl (list str)) (cfg TrustedProxyCfg) (hops-used i64)
-                            (last-valid str) (proto-acc (? str)) (host-acc (? str)))
-    -> (values str bool (? str) (? str))
+                            (last-valid str) (proto-acc (? str)) (host-acc (? str)) (chain (list str)))
+    -> (values str bool (? str) (? str) (list str))
     (if (null lines-rtl)
-      (values last-valid (fx> (trustedproxycfg-max-hops cfg) 0) proto-acc host-acc)
+      (values last-valid (fx> (trustedproxycfg-max-hops cfg) 0) proto-acc host-acc chain)
       (let ((h (car lines-rtl)))
-        (walk-fwd-line-rtl h (len h) (cdr lines-rtl) cfg hops-used last-valid proto-acc host-acc))))
+        (walk-fwd-line-rtl h (len h) (cdr lines-rtl) cfg hops-used last-valid proto-acc host-acc chain))))
 
   ;; Validate X-Forwarded-Proto or Forwarded proto= (only when every walked hop is trusted): accepts "http"/"https".
   (def- resolve-forwarded-proto ((xfps (list str)) (fwd-proto (? str)) (xf-trust bool) (fallback str)) -> str
@@ -629,63 +631,79 @@
       ((and xf-trust (not (null fwd-host)) (proxy-valid-authority-p fwd-host)) fwd-host)
       (t fallback)))
 
+  ;; True iff header name k matches already-lowercased lk of length n without allocating when lengths differ.
+  (def- eq-lk ((k str) (lk str) (n i64)) -> bool
+    (and (fx= (len k) n) (or (equal k lk) (equal (wt/ascii-lower k) lk))))
+
+  ;; Collect forwarding headers (xffs/xfps/xfhs wire-order, fwds reversed/RTL) in one pass, honoring Connection stripping.
+  (def- collect-fwd-hdrs ((hs (list (pair str str))) (nom (? (map str bool)))
+                          (xffs (list str)) (fwds (list str)) (xfps (list str)) (xfhs (list str)))
+    -> (values (list str) (list str) (list str) (list str))
+    (if (null hs)
+      (if (null nom)
+        (values (reverse xffs) fwds (reverse xfps) (reverse xfhs))
+        (values (if (has nom "x-forwarded-for") nil (reverse xffs))
+                (if (has nom "forwarded") nil fwds)
+                (if (has nom "x-forwarded-proto") nil (reverse xfps))
+                (if (has nom "x-forwarded-host") nil (reverse xfhs))))
+      (let* ((kv (car hs)) (k (car kv)) (v (cdr kv)) (tl (cdr hs)))
+        (cond
+          ((eq-lk k "x-forwarded-for" 15) (collect-fwd-hdrs tl nom (cons v xffs) fwds xfps xfhs))
+          ((eq-lk k "forwarded" 9) (collect-fwd-hdrs tl nom xffs (cons v fwds) xfps xfhs))
+          ((eq-lk k "x-forwarded-proto" 17) (collect-fwd-hdrs tl nom xffs fwds (cons v xfps) xfhs))
+          ((eq-lk k "x-forwarded-host" 16) (collect-fwd-hdrs tl nom xffs fwds xfps (cons v xfhs)))
+          ((eq-lk k "connection" 10)
+           (collect-fwd-hdrs tl (parse-conn-tokens v 0 (len v) (if (null nom) (map) nom)) xffs fwds xfps xfhs))
+          (t (collect-fwd-hdrs tl nom xffs fwds xfps xfhs))))))
+
+  ;; Resolve ClientInfo (plus RTL XFF tokens or LTR walked Forwarded chain) from Connection-stripped header lists.
+  (def- extract-client-core ((raw-peer str) (peer-ip (? str)) (def-proto str) (def-host str) (cfg TrustedProxyCfg)
+                             (xffs (list str)) (fwds-rtl (list str)) (xfps (list str)) (xfhs (list str)))
+    -> (values ClientInfo (list str))
+    (cond
+      ((null peer-ip) (values (make-clientinfo raw-peer def-proto def-host nil) nil))
+      ((not (ip-trusted-p peer-ip cfg)) (values (make-clientinfo peer-ip def-proto def-host nil) nil))
+      ((and (not (null xffs)) (not (null fwds-rtl))) (values (make-clientinfo peer-ip def-proto def-host t) nil))
+      ((not (null xffs))
+       (let* ((hops-rtl (collect-xff-rtl xffs nil))
+              (wr (walk-xff-rtl hops-rtl cfg 0 peer-ip)))
+         (values (make-clientinfo (car wr) (resolve-forwarded-proto xfps nil (cdr wr) def-proto)
+                   (resolve-forwarded-host xfhs nil (cdr wr) def-host) t) hops-rtl)))
+      ((not (null fwds-rtl))
+       (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)) (ch (list str)))
+         (walk-fwd-lines-rtl fwds-rtl cfg 0 peer-ip nil nil nil)
+         (values (make-clientinfo client-ip (resolve-forwarded-proto nil fwd-p xf-trust def-proto)
+                   (resolve-forwarded-host nil fwd-h xf-trust def-host) t) ch)))
+      (t
+       (let ((tr (fx> (trustedproxycfg-max-hops cfg) 0)))
+         (values (make-clientinfo peer-ip (resolve-forwarded-proto xfps nil tr def-proto)
+                   (resolve-forwarded-host xfhs nil tr def-host) t) nil)))))
+
   ;; Extract client IP, scheme, and host fail-closed: ignores ALL forwarded headers unless peer-addr is trusted,
-  ;; fails closed when XFF and Forwarded mix, isolates Forwarded from X-Forwarded-Proto/Host, and requires full trust.
+  ;; honors RFC 9110 7.6.1 Connection-nominated stripping, fails closed when XFF and Forwarded mix, and requires full trust.
   (def proxy-extract-client ((req wt/WebReq) (cfg TrustedProxyCfg)) -> ClientInfo
-    (let* ((raw-peer (wt/webreq-peer-addr req))
-           (peer-ip (extract-peer-ip raw-peer))
-           (def-proto (req-socket-proto req))
-           (def-host (req-fallback-host req)))
-      (cond
-        ((null peer-ip) (make-clientinfo raw-peer def-proto def-host nil))
-        ((not (ip-trusted-p peer-ip cfg))
-         (make-clientinfo peer-ip def-proto def-host nil))
-        (t
-         (let* ((xffs (wt/req-headers-all req "x-forwarded-for"))
-                (fwds (wt/req-headers-all req "forwarded"))
-                (xfps (wt/req-headers-all req "x-forwarded-proto"))
-                (xfhs (wt/req-headers-all req "x-forwarded-host")))
-           (cond
-             ((and (not (null xffs)) (not (null fwds)))
-              (make-clientinfo peer-ip def-proto def-host t))
-             ((not (null xffs))
-              (let* ((walk-res (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
-                     (client-ip (car walk-res))
-                     (xf-trust (cdr walk-res)))
-                (make-clientinfo client-ip
-                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
-                  (resolve-forwarded-host xfhs nil xf-trust def-host)
-                  t)))
-             ((not (null fwds))
-              (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)))
-                (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)
-                (make-clientinfo client-ip
-                  (resolve-forwarded-proto nil fwd-p xf-trust def-proto)
-                  (resolve-forwarded-host nil fwd-h xf-trust def-host)
-                  t)))
-             (t
-              (let ((xf-trust (fx> (trustedproxycfg-max-hops cfg) 0)))
-                (make-clientinfo peer-ip
-                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
-                  (resolve-forwarded-host xfhs nil xf-trust def-host)
-                  t)))))))))
+    (let* ((raw-peer (wt/webreq-peer-addr req)) (peer-ip (extract-peer-ip raw-peer))
+           (def-proto (req-socket-proto req)) (def-host (req-fallback-host req)))
+      (if (or (null peer-ip) (not (ip-trusted-p peer-ip cfg)))
+        (make-clientinfo (if (null peer-ip) raw-peer peer-ip) def-proto def-host nil)
+        (bind ((xffs (list str)) (fwds-rtl (list str)) (xfps (list str)) (xfhs (list str)))
+          (collect-fwd-hdrs (wt/webreq-headers req) nil nil nil nil nil)
+          (bind ((ci ClientInfo) (_aux (list str)))
+            (extract-client-core raw-peer peer-ip def-proto def-host cfg xffs fwds-rtl xfps xfhs)
+            ci)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9110 7.6.1 Hop-by-Hop Sanitizer & Upstream Forwarding Header Prep
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff lowercase header name lk is one of the standard RFC 9110 7.6.1 hop-by-hop fields.
-  (def proxy-hop-by-hop-p ((name str)) -> bool
-    (let ((lk (wt/ascii-lower name)))
-      (or (equal lk "connection")
-          (equal lk "keep-alive")
-          (equal lk "proxy-authenticate")
-          (equal lk "proxy-authorization")
-          (equal lk "proxy-connection")
-          (equal lk "te")
-          (equal lk "trailer")
-          (equal lk "transfer-encoding")
-          (equal lk "upgrade"))))
+  ;; True iff already-lowercased header name lk is one of the standard RFC 9110 7.6.1 hop-by-hop fields.
+  (def- hop-by-hop-lk-p ((lk str)) -> bool
+    (or (equal lk "connection") (equal lk "keep-alive") (equal lk "proxy-authenticate")
+        (equal lk "proxy-authorization") (equal lk "proxy-connection")
+        (equal lk "te") (equal lk "trailer") (equal lk "transfer-encoding") (equal lk "upgrade")))
+
+  ;; True iff header name is one of the standard RFC 9110 7.6.1 hop-by-hop fields.
+  (def proxy-hop-by-hop-p ((name str)) -> bool (hop-by-hop-lk-p (wt/ascii-lower name)))
 
   ;; Split one Connection header value into lowercased nominated header names added to set m.
   (def- parse-conn-tokens ((s str) (pos i64) (n i64) (m (map str bool))) -> (map str bool)
@@ -697,50 +715,49 @@
              (m1 (if (wt/valid-header-name-p tok) (put m tok t) m)))
         (if (fx< c 0) m1 (parse-conn-tokens s (fx+ c 1) n m1)))))
 
-  ;; Collect all header names nominated by every Connection header in hs.
-  (def- collect-conn-nominated ((hs (list (pair str str))) (m (map str bool))) -> (map str bool)
+  ;; Collect all header names nominated by every Connection header in hs, returning nil when none exist.
+  (def- collect-conn-nominated ((hs (list (pair str str))) (m (? (map str bool)))) -> (? (map str bool))
     (if (null hs)
       m
-      (let* ((kv (car hs))
-             (lk (wt/ascii-lower (car kv))))
-        (if (equal lk "connection")
-          (collect-conn-nominated (cdr hs) (parse-conn-tokens (cdr kv) 0 (len (cdr kv)) m))
+      (let ((kv (car hs)))
+        (if (eq-lk (car kv) "connection" 10)
+          (collect-conn-nominated (cdr hs) (parse-conn-tokens (cdr kv) 0 (len (cdr kv)) (if (null m) (map) m)))
           (collect-conn-nominated (cdr hs) m)))))
 
   ;; Filter out all RFC 9110 7.6.1 hop-by-hop fields and any field nominated inside Connection headers.
-  (def- strip-hop-loop ((hs (list (pair str str))) (nom (map str bool)) (acc (list (pair str str))))
+  (def- strip-hop-loop ((hs (list (pair str str))) (nom (? (map str bool))) (acc (list (pair str str))))
     -> (list (pair str str))
     (if (null hs)
       (reverse acc)
-      (let* ((kv (car hs))
-             (lk (wt/ascii-lower (car kv))))
-        (if (or (proxy-hop-by-hop-p lk) (has nom lk))
+      (let* ((kv (car hs)) (lk (wt/ascii-lower (car kv))))
+        (if (or (hop-by-hop-lk-p lk) (and (not (null nom)) (has nom lk)))
           (strip-hop-loop (cdr hs) nom acc)
           (strip-hop-loop (cdr hs) nom (cons kv acc))))))
 
   ;; Strip all RFC 9110 7.6.1 hop-by-hop headers PLUS every header listed in any Connection header.
   (def proxy-strip-hop-by-hop ((headers (list (pair str str)))) -> (list (pair str str))
-    (strip-hop-loop headers (collect-conn-nominated headers (map)) nil))
+    (strip-hop-loop headers (collect-conn-nominated headers nil) nil))
 
-  ;; Drop proxy-rebuilt forwarding/framing headers and any invalid header names/values (anti-CRLF).
-  (def- filter-upstream-hdrs ((hs (list (pair str str))) (acc (list (pair str str))) (via-acc (list str)))
-    -> (pair (list (pair str str)) (list str))
+  ;; One-pass RFC 9110 7.6.1 hop-by-hop strip + CRLF filter + forwarding header extraction.
+  (def- scan-upstream-hdrs ((hs (list (pair str str))) (nom (? (map str bool)))
+                            (acc (list (pair str str))) (via-acc (list str))
+                            (xffs (list str)) (fwds (list str)) (xfps (list str)) (xfhs (list str)))
+    -> (values (list (pair str str)) (list str) (list str) (list str) (list str) (list str))
     (if (null hs)
-      (cons (reverse acc) (reverse via-acc))
-      (let* ((kv (car hs))
-             (k (car kv))
-             (v (cdr kv))
-             (lk (wt/ascii-lower k)))
+      (values (reverse acc) (reverse via-acc) (reverse xffs) fwds (reverse xfps) (reverse xfhs))
+      (let* ((kv (car hs)) (k (car kv)) (v (cdr kv)) (lk (wt/ascii-lower k)) (tl (cdr hs)))
         (cond
-          ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v)))
-           (filter-upstream-hdrs (cdr hs) acc via-acc))
-          ((or (equal lk "host") (equal lk "content-length") (equal lk "expect")
-               (equal lk "x-forwarded-for") (equal lk "x-forwarded-proto")
-               (equal lk "x-forwarded-host") (equal lk "forwarded"))
-           (filter-upstream-hdrs (cdr hs) acc via-acc))
-          ((equal lk "via")
-           (filter-upstream-hdrs (cdr hs) acc (cons (wt/trim-ows v) via-acc)))
-          (t (filter-upstream-hdrs (cdr hs) (cons kv acc) via-acc))))))
+          ((or (hop-by-hop-lk-p lk) (and (not (null nom)) (has nom lk)))
+           (scan-upstream-hdrs tl nom acc via-acc xffs fwds xfps xfhs))
+          ((equal lk "x-forwarded-for") (scan-upstream-hdrs tl nom acc via-acc (cons v xffs) fwds xfps xfhs))
+          ((equal lk "forwarded") (scan-upstream-hdrs tl nom acc via-acc xffs (cons v fwds) xfps xfhs))
+          ((equal lk "x-forwarded-proto") (scan-upstream-hdrs tl nom acc via-acc xffs fwds (cons v xfps) xfhs))
+          ((equal lk "x-forwarded-host") (scan-upstream-hdrs tl nom acc via-acc xffs fwds xfps (cons v xfhs)))
+          ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))
+               (equal lk "host") (equal lk "content-length") (equal lk "expect"))
+           (scan-upstream-hdrs tl nom acc via-acc xffs fwds xfps xfhs))
+          ((equal lk "via") (scan-upstream-hdrs tl nom acc (cons (wt/trim-ows v) via-acc) xffs fwds xfps xfhs))
+          (t (scan-upstream-hdrs tl nom (cons kv acc) via-acc xffs fwds xfps xfhs))))))
 
   ;; Join non-empty strings with ", " into a single string.
   (def- join-comma ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -752,46 +769,51 @@
           (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
             (join-comma (cdr xs) nil (strbuf-push-str! sb1 x)))))))
 
-  ;; Collect only syntactically valid IPs from incoming X-Forwarded-For left-to-right (anti-CRLF/injection).
-  (def- valid-xff-ips ((tokens (list str)) (acc (list str))) -> (list str)
-    (if (null tokens)
-      (reverse acc)
-      (let ((tok (car tokens)))
-        (if (ip-valid-p tok)
-          (valid-xff-ips (cdr tokens) (cons tok acc))
-          (valid-xff-ips (cdr tokens) acc)))))
+  ;; Collect syntactically valid IPs from RTL X-Forwarded-For tokens into wire-order LTR (anti-CRLF/injection).
+  (def- valid-xff-ips-rtl ((tokens-rtl (list str)) (acc (list str))) -> (list str)
+    (if (null tokens-rtl)
+      acc
+      (let ((tok (car tokens-rtl)))
+        (valid-xff-ips-rtl (cdr tokens-rtl) (if (ip-valid-p tok) (cons tok acc) acc)))))
+
+  ;; Build sanitized upstream headers and resolved ClientInfo in one pass over req headers (RFC 9110 7.6.1).
+  ;; For trusted peers with max-hops > 0, X-Forwarded-For relays all valid prior tokens in wire order plus peer-ip,
+  ;; while Forwarded (when XFF is absent) relays only the walked hop chain up to max-hops plus peer-ip.
+  (def- prepare-upstream-inner ((req wt/WebReq) (cfg TrustedProxyCfg) (via-name str))
+    -> (values (list (pair str str)) ClientInfo)
+    (let* ((raw-peer (wt/webreq-peer-addr req)) (peer-ip (extract-peer-ip raw-peer)) (hs (wt/webreq-headers req)))
+      (bind ((base (list (pair str str))) (prev-vias (list str))
+             (xffs (list str)) (fwds-rtl (list str)) (xfps (list str)) (xfhs (list str)))
+        (scan-upstream-hdrs hs (collect-conn-nominated hs nil) nil nil nil nil nil nil)
+        (bind ((ci ClientInfo) (aux (list str)))
+          (extract-client-core raw-peer peer-ip (req-socket-proto req) (req-fallback-host req)
+            cfg xffs fwds-rtl xfps xfhs)
+          (let* ((self-via (cat "1.1 " (if (wt/valid-header-name-p via-name) via-name "alienweb")))
+                 (raw-via (join-comma (append prev-vias (list self-via)) t (strbuf-new 64)))
+                 (via-val (if (wt/valid-header-val-p raw-via) raw-via self-via))
+                 (xff-list
+                   (cond
+                     ((and (clientinfo-trusted-p ci) (fx> (trustedproxycfg-max-hops cfg) 0))
+                      (let ((prior
+                              (cond
+                                ((not (null xffs))
+                                 (valid-xff-ips-rtl (if (null aux) (collect-xff-rtl xffs nil) aux) nil))
+                                ((not (null fwds-rtl)) aux)
+                                (t nil))))
+                        (if (null peer-ip) prior (append prior (list peer-ip)))))
+                     ((null peer-ip) nil)
+                     (t (list peer-ip))))
+                 (raw-xff (join-comma xff-list t (strbuf-new 64)))
+                 (xff-val (cond ((wt/valid-header-val-p raw-xff) raw-xff) ((null peer-ip) "") (t peer-ip)))
+                 (h1 (if (fx> (len xff-val) 0) (append base (list (cons "x-forwarded-for" xff-val))) base))
+                 (h2 (append h1 (list (cons "x-forwarded-proto" (clientinfo-proto ci)))))
+                 (h3 (if (fx> (len (clientinfo-host ci)) 0)
+                       (append h2 (list (cons "x-forwarded-host" (clientinfo-host ci)))) h2)))
+            (values (append h3 (list (cons "via" via-val))) ci))))))
 
   ;; Build sanitized upstream request headers: strips hop-by-hop + CRLF, appends clean X-Forwarded-* and Via.
   (def proxy-prepare-upstream-headers ((req wt/WebReq) (cfg TrustedProxyCfg) (via-name str)) -> (list (pair str str))
-    (let* ((ci (proxy-extract-client req cfg))
-           (peer-ip (extract-peer-ip (wt/webreq-peer-addr req)))
-           (stripped (proxy-strip-hop-by-hop (wt/webreq-headers req)))
-           (fv (filter-upstream-hdrs stripped nil nil))
-           (base (car fv))
-           (prev-vias (cdr fv))
-           (pseudo (if (wt/valid-header-name-p via-name) via-name "alienweb"))
-           (self-via (cat "1.1 " pseudo))
-           (raw-via (join-comma (append prev-vias (list self-via)) t (strbuf-new 64)))
-           (via-val (if (wt/valid-header-val-p raw-via) raw-via self-via))
-           (xff-list
-             (cond
-               ((clientinfo-trusted-p ci)
-                (let ((prior (valid-xff-ips (reverse (collect-xff-rtl (wt/req-headers-all req "x-forwarded-for") nil)) nil)))
-                  (if (null peer-ip) prior (append prior (list peer-ip)))))
-               ((null peer-ip) nil)
-               (t (list peer-ip))))
-           (raw-xff (join-comma xff-list t (strbuf-new 64)))
-           (xff-val
-             (cond
-               ((wt/valid-header-val-p raw-xff) raw-xff)
-               ((null peer-ip) "")
-               (t peer-ip)))
-           (h1 (if (fx> (len xff-val) 0) (append base (list (cons "x-forwarded-for" xff-val))) base))
-           (h2 (append h1 (list (cons "x-forwarded-proto" (clientinfo-proto ci)))))
-           (h3 (if (fx> (len (clientinfo-host ci)) 0)
-                 (append h2 (list (cons "x-forwarded-host" (clientinfo-host ci))))
-                 h2)))
-      (append h3 (list (cons "via" via-val)))))
+    (bind ((hdrs (list (pair str str))) (_ci ClientInfo)) (prepare-upstream-inner req cfg via-name) hdrs))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure Upstream Selector & Passive Circuit Breaker State Machine
@@ -1175,24 +1197,24 @@
     (let ((vst (validate-proxy-req req)))
       (if (fx> vst 0)
         (res/Err vst)
-        (let* ((meth (wt/webreq-method req))
-               (path (wt/webreq-path req))
-               (rq (wt/webreq-raw-query req))
-               (target (if (fx= (len rq) 0) path (cat path "?" rq)))
-               (body (match (wt/webreq-body req) ((wt/ReqEmpty) "") ((wt/ReqBytes b) b)))
-               (hdrs (proxy-prepare-upstream-headers req tcfg via))
-               (ci (proxy-extract-client req tcfg))
-               (host-v (if (fx> (len (clientinfo-host ci)) 0) (clientinfo-host ci) (target-host-header tgt)))
-               ((sb0 !strbuf) (strbuf-new 512))
-               ((sb1 !strbuf) (strbuf-push-str! sb0 (cat meth " " target " HTTP/1.1\r\nHost: " host-v "\r\n")))
-               ((sb2 !strbuf) (push-hdrs! hdrs sb1))
-               ((sb3 !strbuf) (strbuf-push-str! sb2 "Connection: close\r\n"))
-               ((sb4 !strbuf) (if (or (fx> (len body) 0)
-                                      (not (or (equal meth "GET") (equal meth "HEAD") (equal meth "OPTIONS"))))
-                                (strbuf-push-str! sb3 (cat "Content-Length: " (str (len body)) "\r\n\r\n"))
-                                (strbuf-push-str! sb3 "\r\n")))
-               ((sb5 !strbuf) (if (fx> (len body) 0) (strbuf-push-str! sb4 body) sb4)))
-          (res/Ok (strbuf-to-str sb5))))))
+        (bind ((hdrs (list (pair str str))) (ci ClientInfo))
+          (prepare-upstream-inner req tcfg via)
+          (let* ((meth (wt/webreq-method req))
+                 (path (wt/webreq-path req))
+                 (rq (wt/webreq-raw-query req))
+                 (target (if (fx= (len rq) 0) path (cat path "?" rq)))
+                 (body (match (wt/webreq-body req) ((wt/ReqEmpty) "") ((wt/ReqBytes b) b)))
+                 (host-v (if (fx> (len (clientinfo-host ci)) 0) (clientinfo-host ci) (target-host-header tgt)))
+                 ((sb0 !strbuf) (strbuf-new 512))
+                 ((sb1 !strbuf) (strbuf-push-str! sb0 (cat meth " " target " HTTP/1.1\r\nHost: " host-v "\r\n")))
+                 ((sb2 !strbuf) (push-hdrs! hdrs sb1))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 "Connection: close\r\n"))
+                 ((sb4 !strbuf) (if (or (fx> (len body) 0)
+                                        (not (or (equal meth "GET") (equal meth "HEAD") (equal meth "OPTIONS"))))
+                                  (strbuf-push-str! sb3 (cat "Content-Length: " (str (len body)) "\r\n\r\n"))
+                                  (strbuf-push-str! sb3 "\r\n")))
+                 ((sb5 !strbuf) (if (fx> (len body) 0) (strbuf-push-str! sb4 body) sb4)))
+            (res/Ok (strbuf-to-str sb5)))))))
 
   ;; Write all bytes of data to fd under absolute deadline dl-ns, returning 0 on success, 504 on timeout, 502 on error.
   (def- upstream-write-all ((fd i64) (data str) (off i64) (n i64) (dl-ns i64)) -> i64 !io
@@ -1574,8 +1596,12 @@
                       (let* ((hdrs1 (if (and (fx> (len body) 0) (not (has-content-type-p hdrs0)))
                                       (cons (cons "content-type" "application/octet-stream") hdrs0)
                                       hdrs0))
-                             (resp (wt/make-webresp status hdrs1 nil
-                                     (if (fx= (len body) 0) (wt/RespEmpty) (wt/RespBytes body)) nil)))
+                             (rbody (cond
+                                      ((and is-head (not (fx= status 204)))
+                                       (wt/RespHeadLen (if has-cl cl -1)))
+                                      ((fx= (len body) 0) (wt/RespEmpty))
+                                      (t (wt/RespBytes body))))
+                             (resp (wt/make-webresp status hdrs1 nil rbody nil)))
                         (match (wt/validate-resp-headers resp)
                           ((res/Ok _) (FwdOk resp))
                           ((res/Err _) (FwdUpstreamErr 502))))))))))))))))
