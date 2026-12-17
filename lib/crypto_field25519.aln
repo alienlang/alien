@@ -232,9 +232,15 @@
   (def x25519-clamp-scalar ((k str)) -> str
     (x25519-clamp-loop k 0 (strbuf-new 32)))
 
+  ;; Execute the fused X25519 VM program (ladder + inversion + in-place 100-lane wipe + exit stack scrub),
+  ;; sanitize output lanes to 52-bit fixnums, and encode the 32-byte little-endian u-coordinate.
+  (def- x25519-finish ((st !i64-vec)) -> str
+    (let* (((st !i64-vec) (x25519-run st x25519))
+           ((out i64-vec) (x25519-san st)))
+      (fp5-to-bytes (at out 100) (at out 101) (at out 102) (at out 103) (at out 104))))
+
   ;; Compute the raw RFC 7748 value on two 32-byte strings in a single field VM call. The caller owns length and
-  ;; all-zero checks. Clamps k inline into 8 u32 lanes, runs the fused ladder + inversion + in-place lane wipe,
-  ;; scrubs dead stack frames once, and sanitizes the wiped output vector for CT fixnum safety.
+  ;; all-zero checks. Clamps k inline into 8 u32 lanes, then delegates VM execution and encoding to x25519-finish.
   (def x25519-raw ((k str) (u str)) -> str
     (let* ((u0 (fxand (bytes-u56-at u 0) 2251799813685247))
            (u1 (fxand (fxshr (bytes-u56-at u 6) 3) 2251799813685247))
@@ -249,10 +255,8 @@
            ((st !i64-vec) (put (put (put (put st 96 (bytes-u32-at k 16))
                                          97 (bytes-u32-at k 20))
                                     98 (bytes-u32-at k 24))
-                               99 (fxor (fxand (bytes-u32-at k 28) 2147483647) 1073741824)))
-           ((st !i64-vec) (x25519-run st x25519))
-           ((out i64-vec) (x25519-san st)))
-      (fp5-to-bytes (at out 100) (at out 101) (at out 102) (at out 103) (at out 104))))
+                               99 (fxor (fxand (bytes-u32-at k 28) 2147483647) 1073741824))))
+      (x25519-finish st)))
 
   ;; Fused extended Edwards doubling of (x=0, y=4, z=8, tt=12) repeated n times (plus T = E H when want-t).
   (def- ed-dbl-prog ((n int) (want-t bool)) -> (list int)
