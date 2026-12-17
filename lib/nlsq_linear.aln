@@ -14,9 +14,10 @@
     (if (fx>= i m) acc
       (let ((v (f64-vec-ref r i))) (cost-norm2-1 r (fx+ i 1) m (f64+ acc (f64* (f64* 0.5 v) v))))))
 
-  ;; Single-latch 4-way #505-BCE 0.5*||r||^2 using pairwise tree (cuts loop-carried addsd latency 4x, keeps (0.5*v)*v!).
+  ;; Single-latch 4-way #505-BCE 0.5*||r||^2 using pairwise tree (skips tail call when m % 4 == 0, keeps (0.5*v)*v!).
   (def- cost-norm2-loop ((r &f64-vec) (i i64) (end4 i64) (m i64) (acc f64)) -> f64
-    (if (fx>= i end4) (cost-norm2-1 r i m acc)
+    (if (fx>= i end4)
+      (if (fx>= i m) acc (cost-norm2-1 r i m acc))
       (let* ((v3 (f64-vec-ref r (fx+ i 3))) (v2 (f64-vec-ref r (fx+ i 2)))
              (v1 (f64-vec-ref r (fx+ i 1))) (v0 (f64-vec-ref r i))
              (p0 (f64* (f64* v0 0.5) v0)) (p1 (f64* (f64* v1 0.5) v1))
@@ -385,18 +386,18 @@
           (norm-inf-loop v (fx+ i 1) n (if (f64> a acc) a acc))
           a))))
 
-  ;; A max norm for componentwise step and gradient termination (returns NaN on OOB range or NaN lane).
+  ;; A max norm for componentwise step and gradient termination (returns NaN on OOB range or NaN lane; balanced max tree for n=4).
   (def norm-inf ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (cond
       ((or (fx< i 0) (fx< n i) (fx> n (f64-vec-len v))) (f64/ 0.0 0.0))
       ((not (f64= acc acc)) acc)
       ((and (fx= i 0) (fx= n 4))
-       (let* ((x0 (f64-vec-ref v 0)) (a0 (if (f64> x0 0.0) x0 (f64- 0.0 x0)))
+       (let* ((x3 (f64-vec-ref v 3)) (a3 (if (f64> x3 0.0) x3 (f64- 0.0 x3)))
+              (x0 (f64-vec-ref v 0)) (a0 (if (f64> x0 0.0) x0 (f64- 0.0 x0)))
               (x1 (f64-vec-ref v 1)) (a1 (if (f64> x1 0.0) x1 (f64- 0.0 x1)))
               (x2 (f64-vec-ref v 2)) (a2 (if (f64> x2 0.0) x2 (f64- 0.0 x2)))
-              (x3 (f64-vec-ref v 3)) (a3 (if (f64> x3 0.0) x3 (f64- 0.0 x3)))
-              (m0 (if (f64> a0 acc) a0 acc)) (m1 (if (f64> a1 m0) a1 m0))
-              (m2 (if (f64> a2 m1) a2 m1)) (m3 (if (f64> a3 m2) a3 m2))
+              (m01 (if (f64> a0 a1) a0 a1)) (m23 (if (f64> a2 a3) a2 a3))
+              (m03 (if (f64> m01 m23) m01 m23)) (m (if (f64> m03 acc) m03 acc))
               (s (f64+ (f64+ a0 a1) (f64+ a2 a3))))
-         (if (f64= s s) m3 s)))
+         (if (f64= s s) m s)))
       (t (norm-inf-loop v i n acc)))))
