@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 266 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -569,7 +569,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(rtn, "rt_fbip_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
     al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set_u56")) {
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy")) {
     return al_sym("u8");
   } else if (al_string_eq_at(rtn, int64_t{0}, "rt_fbip_strbuf_push_")) {
     return al_sym("strbuf");
@@ -668,13 +669,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             }
           ),
           [&]() -> AlVal {
-            return al_and(
-              (na == int64_t{3}),
+            return al_or(
+              al_and(
+                (na == int64_t{3}),
+                [&]() -> AlVal {
+                  return xa_set_has(
+                    rtn,
+                    " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+                  );
+                }
+              ),
               [&]() -> AlVal {
-                return xa_set_has(
-                  rtn,
-                  " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
-                );
+                return ((na == int64_t{4}) && al_equal(rtn, "rt_w1f_u8_copy_fast"));
               }
             );
           }
@@ -7369,9 +7375,42 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Fast linear scan for `call.rt rt_b_i64_vec_ref` so fused M4b `-O2` only invokes `xa-air-r2u64-trap-fold-fn` when needed.
+// local
+[[nodiscard]] AlVal xa_air_m4b_has_ivref_p(auto blks, int64_t b, int64_t nb, int64_t i) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blks, b));
+    const auto n = al_len(insts);
+    if (i >= n) {
+      return xa_air_m4b_has_ivref_p(blks, al_fx_add(b, int64_t{1}), nb, int64_t{0});
+    } else {
+      const auto ins = al_vec_ref(insts, i);
+      if (al_equal(xa_air_pwf_op(ins), "call.rt") &&
+        al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_b_i64_vec_ref")) {
+        return true;
+      } else {
+        return xa_air_m4b_has_ivref_p(blks, b, nb, al_fx_add(i, int64_t{1}));
+      }
+    }
+  }
+}
+
 /// Targeted post-L-opt unswitch + unroll + win-guard + memfwd + SLP2 + mixed-width memfwd (and pure strided-dot BCE) for fused M4b `-O2`.
 [[nodiscard]] AlVal xa_air_m4b_fused_r2_f64_fn(auto fn0, [[maybe_unused]] auto lpres) {
-  const auto fn = fn0;
+  const auto blks0 = xa_air_fn_blocks(fn0);
+  const auto nb0 = (al_is_vec(blks0) ? al_len(blks0) : int64_t{0});
+  const auto fn = [&]() -> AlVal {
+    if ((nb0 > int64_t{0}) &&
+      al_truthy(xa_air_opt_loop_enabled_p(fn0)) &&
+      (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn0), "opt-size")))) &&
+      al_truthy(xa_air_m4b_has_ivref_p(blks0, int64_t{0}, nb0, int64_t{0}))) {
+      return xa_air_r2u64_trap_fold_fn(fn0);
+    } else {
+      return fn0;
+    }
+  }();
   const auto as = xa_air_fn_attrs(fn);
   const auto blks = xa_air_fn_blocks(fn);
   const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});

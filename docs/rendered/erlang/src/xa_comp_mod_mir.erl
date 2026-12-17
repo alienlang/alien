@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 174 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 10 effectful]
 -module(alien_mod).
 -export([xa_air_lean_code_loop/5, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_index/1, xa_comp_tmpl_index_fast/2, xa_comp_tmpl_materialize_pieces/2, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_live_data_select/1, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_o0/1, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_eval/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_shani_needed_p/1, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_rt_detect_avx512_onto/1, xa_rt_detect_calls_onto/2, xa_rt_detect_defs_onto/2, xa_rt_detect_sse41_onto/1, xa_rt_x64_detect_sse41_onto/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_collect_codeacc_lbls/2, xa_air_m4b_collect_udata_lbls/2, xa_air_m4b_rt_data_opts_tbl/3, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_shaken_tbl/4, xa_air_m4b_rt_data_shaken/3, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/6, xa_m4b_build_rt_air_v1/1, xa_m4b_apply_zero_stub_lbls/2, xa_m4b_verify_grounding/1]).
 
@@ -787,15 +787,17 @@ xa_comp_tmpl_index(Texts) ->
 xa_comp_tmpl_index_fast(Texts, O2P) ->
     xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}, #{}, O2P, true).
 
-%% Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+%% Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
 % local
-xa_comp_tmpl_scan_rec_pieces(Lut, S, I, End, Need) ->
-    case ((Need =:= all) orelse (I >= End)) of
-        true -> Need;
+% !unique: Bm: !i64-vec, -> !i64-vec
+% -spec xa_comp_tmpl_scan_rec_pieces(any(), any(), any(), any(), list(integer())) -> list(integer()).
+xa_comp_tmpl_scan_rec_pieces(Lut, S, I, End, Bm) ->
+    case ((I >= End) orelse (al_at(Bm, 128) =:= -2)) of
+        true -> Bm;
         false ->
             P = string_find(S, " #", I),
             case ((P < 0) orelse (P >= End)) of
-                true -> Need;
+                true -> Bm;
                 false ->
                     J = al_wrap((P + 4)),
                     case ((J =< End) andalso ((J =:= End) orelse (al_at(S, J) =:= 32))) of
@@ -803,127 +805,139 @@ xa_comp_tmpl_scan_rec_pieces(Lut, S, I, End, Need) ->
                             A = al_at(Lut, al_at(S, al_wrap((P + 2)))),
                             B = al_at(Lut, al_at(S, al_wrap((P + 3)))),
                             case ((A bor B) > 63) of
-                                true -> all;
+                                true -> i64_vec_set(Bm, 128, -2);
                                 false ->
                                     K = (A bor al_wrap((B bsl 6))),
-                                    xa_comp_tmpl_scan_rec_pieces(
-                                        Lut,
-                                        S,
-                                        J,
-                                        End,
-                                        case maps:is_key(K, Need) of
-                                            true -> Need;
-                                            false -> al_put(Need, K, true)
-                                        end
-                                    )
+                                    Wi = (K bsr 5),
+                                    Bit = al_wrap((1 bsl ((K band 31) band 63))),
+                                    W = al_at(Bm, Wi),
+                                    Bm1 = case ((W band Bit) =:= 0) of
+                                        true -> i64_vec_set(Bm, Wi, (W bor Bit));
+                                        false -> Bm
+                                    end,
+                                    Bm2 = case (K > al_at(Bm1, 128)) of
+                                        true -> i64_vec_set(Bm1, 128, K);
+                                        false -> Bm1
+                                    end,
+                                    xa_comp_tmpl_scan_rec_pieces(Lut, S, J, End, Bm2)
                             end;
-                        false -> all
+                        false -> i64_vec_set(Bm, 128, -2)
                     end
             end
     end.
 
-%% Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+%% Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`.
 % local
-xa_comp_tmpl_scan_starts_pieces(Starts, Subs, Lut, NeedM) ->
+% !unique: Bm: !i64-vec, -> !i64-vec
+% -spec xa_comp_tmpl_scan_offs(any(), any(), any(), list(integer())) -> list(integer()).
+xa_comp_tmpl_scan_offs(Offs, S, Lut, Bm) ->
+    case ((Offs =:= nil orelse Offs =:= []) orelse (al_at(Bm, 128) =:= -2)) of
+        true -> Bm;
+        false ->
+            Off = al_car(Offs),
+            xa_comp_tmpl_scan_offs(
+                al_cdr(Offs),
+                S,
+                Lut,
+                xa_comp_tmpl_scan_rec_pieces(Lut, S, Off, string_find(S, "\n", Off), Bm)
+            )
+    end.
+
+%% Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead).
+% local
+% !unique: Bks: !vec, -> !vec
+% -spec xa_comp_tmpl_bucket_starts(any(), any(), list()) -> list().
+xa_comp_tmpl_bucket_starts(Starts, Subs, Bks) ->
     case (Starts =:= nil orelse Starts =:= []) of
-        true -> NeedM;
+        true -> Bks;
         false ->
             St = al_car(Starts),
             Sh = (St band 15),
-            Sb = al_at(Subs, Sh),
-            Pcs = al_at(Sb, 2),
-            case (is_tuple(Pcs) andalso element(1, Pcs) =:= al_vec) of
-                true -> xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, NeedM);
+            case al_vecp(al_at(al_at(Subs, Sh), 2)) of
+                true -> xa_comp_tmpl_bucket_starts(al_cdr(Starts), Subs, Bks);
                 false ->
-                    S = al_at(Sb, 0),
-                    Off = (St bsr 4),
-                    End = string_find(S, "\n", Off),
-                    Rec = al_sub(S, Off, End),
-                    Cur0 = maps:get(Sh, NeedM, nil),
-                    Cur = case (Cur0 =:= nil orelse Cur0 =:= []) of
-                        true -> #{};
-                        false -> Cur0
-                    end,
-                    Nxt = xa_comp_tmpl_scan_rec_pieces(Lut, Rec, 0, al_len(Rec), Cur),
-                    xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, al_put(NeedM, Sh, Nxt))
+                    xa_comp_tmpl_bucket_starts(
+                        al_cdr(Starts),
+                        Subs,
+                        vec_set(Bks, Sh, al_cons((St bsr 4), al_at(Bks, Sh)))
+                    )
             end
     end.
 
-%% Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
-%% `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+%% Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 % local
-xa_comp_tmpl_pieces_sel(Lut, S, I, End, Need, Idx, Rem, Acc) ->
-    case ((I >= End) orelse ((not (Need =:= all)) andalso (Rem =< 0))) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false -> case ((Need =:= all) orelse maps:is_key(Idx, Need)) of
-            true -> R = xa_comp_tmpl_run_direct(Lut, S, I, End, 0, nil),
-            xa_comp_tmpl_pieces_sel(
-                Lut,
-                S,
-                al_nth(0, R),
-                End,
-                Need,
-                al_wrap((Idx + 1)),
-                al_wrap((Rem - 1)),
-                al_cons(al_cons(al_nth(1, R), lists:reverse(al_nth(2, R))), Acc)
-            );
-            false -> Sp = string_find(S, " ", I),
-            J = case ((Sp < 0) orelse (Sp > End)) of
-                true -> End;
-                false -> Sp
-            end,
-            xa_comp_tmpl_pieces_sel(
-                Lut,
-                S,
-                al_wrap((J + 1)),
-                End,
-                Need,
-                al_wrap((Idx + 1)),
-                Rem,
-                al_cons(nil, Acc)
-            )
+% !unique: Pv: !vec
+% -spec xa_comp_tmpl_pieces_sel(any(), any(), any(), any(), any(), any(), any(), list()) -> any().
+xa_comp_tmpl_pieces_sel(Lut, S, I, End, Bm, Mx, Idx, Pv) ->
+    case (Idx > Mx) of
+        true -> Pv;
+        false -> case (I >= End) of
+            true -> xa_air_m4b_tmpl_corrupt();
+            false -> case ((al_at(Bm, (Idx bsr 5)) band al_wrap((1 bsl ((Idx band 31) band 63)))) =:= 0) of
+                true -> Sp = string_find(S, " ", I),
+                J = case ((Sp < 0) orelse (Sp > End)) of
+                    true -> End;
+                    false -> Sp
+                end,
+                xa_comp_tmpl_pieces_sel(Lut, S, al_wrap((J + 1)), End, Bm, Mx, al_wrap((Idx + 1)), Pv);
+                false -> R = xa_comp_tmpl_run_direct(Lut, S, I, End, 0, nil),
+                xa_comp_tmpl_pieces_sel(
+                    Lut,
+                    S,
+                    al_nth(0, R),
+                    End,
+                    Bm,
+                    Mx,
+                    al_wrap((Idx + 1)),
+                    vec_set(Pv, Idx, al_cons(al_nth(1, R), lists:reverse(al_nth(2, R))))
+                )
+            end
         end
     end.
 
-%% Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+%% Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 % local
-xa_comp_tmpl_mat_subs(Subs, K, N, Lut, NeedM, Acc) ->
+xa_comp_tmpl_mat_subs(Subs, K, N, Lut, Bks, Acc) ->
     case (K >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
         false ->
             Sub = al_at(Subs, K),
             Pcs = al_at(Sub, 2),
             case (is_tuple(Pcs) andalso element(1, Pcs) =:= al_vec) of
-                true -> xa_comp_tmpl_mat_subs(Subs, al_wrap((K + 1)), N, Lut, NeedM, al_cons(Sub, Acc));
+                true -> xa_comp_tmpl_mat_subs(Subs, al_wrap((K + 1)), N, Lut, Bks, al_cons(Sub, Acc));
                 false ->
-                    Need = case (NeedM =:= all) of
-                        true -> all;
-                        false -> maps:get(K, NeedM, nil)
-                    end,
-                    Pv = case ((Need =:= nil orelse Need =:= []) orelse ((not (Need =:= all)) andalso (al_len(Need) =:= 0))) of
-                        true -> al_vec([]);
-                        false ->
-                            xa_comp_tmpl_pieces_sel(
-                                Lut,
-                                al_at(Sub, 0),
-                                al_car(Pcs),
-                                al_cdr(Pcs),
-                                Need,
-                                0,
-                                case (Need =:= all) of
-                                    true -> 1;
-                                    false -> al_len(Need)
-                                end,
-                                nil
-                            )
+                    S = al_at(Sub, 0),
+                    Pv = case (Bks =:= all) of
+                        true -> xa_comp_tmpl_pieces(Lut, S, al_car(Pcs), al_cdr(Pcs), nil);
+                        false -> case al_null(al_at(Bks, K)) of
+                            true -> al_vec([]);
+                            false -> Bm = xa_comp_tmpl_scan_offs(al_at(Bks, K), S, Lut, i64_vec_set(al_vec(lists:duplicate(129, 0)), 128, -1)),
+                            Mx = al_at(Bm, 128),
+                            case (Mx =:= -2) of
+                                true -> xa_comp_tmpl_pieces(Lut, S, al_car(Pcs), al_cdr(Pcs), nil);
+                                false -> case (Mx < 0) of
+                                    true -> al_vec([]);
+                                    false -> xa_comp_tmpl_pieces_sel(
+                                        Lut,
+                                        S,
+                                        al_car(Pcs),
+                                        al_cdr(Pcs),
+                                        Bm,
+                                        Mx,
+                                        0,
+                                        xa_air_mk_vec_fill(al_wrap((Mx + 1)), nil)
+                                    )
+                                end
+                            end
+                        end
                     end,
                     xa_comp_tmpl_mat_subs(
                         Subs,
                         al_wrap((K + 1)),
                         N,
                         Lut,
-                        NeedM,
-                        al_cons(al_vec([al_at(Sub, 0), al_at(Sub, 1), Pv, al_at(Sub, 3)]), Acc)
+                        Bks,
+                        al_cons(al_vec([S, al_at(Sub, 1), Pv, al_at(Sub, 3)]), Acc)
                     )
             end
     end.
@@ -953,25 +967,18 @@ xa_comp_tmpl_materialize_pieces(Index, Starts) ->
     Subs = al_at(Index, 0),
     N = al_len(Subs),
     Lut = al_at(Index, 4),
-    NeedM = xa_comp_tmpl_scan_starts_pieces(Starts, Subs, Lut, #{}),
-    case (al_len(NeedM) =:= 0) of
-        true ->
-            case ((N > 0) andalso al_vecp(al_at(al_at(Subs, 0), 2))) of
-                true -> Index;
-                false ->
-                    al_vec([
-                        xa_comp_tmpl_mat_subs(Subs, 0, N, Lut, NeedM, nil),
-                        al_at(Index, 1),
-                        al_at(Index, 2),
-                        al_at(Index, 3),
-                        Lut,
-                        al_at(Index, 5),
-                        al_at(Index, 6)
-                    ])
-            end;
+    case ((N > 0) andalso al_vecp(al_at(al_at(Subs, 0), 2))) of
+        true -> Index;
         false ->
             al_vec([
-                xa_comp_tmpl_mat_subs(Subs, 0, N, Lut, NeedM, nil),
+                xa_comp_tmpl_mat_subs(
+                    Subs,
+                    0,
+                    N,
+                    Lut,
+                    xa_comp_tmpl_bucket_starts(Starts, Subs, xa_air_mk_vec_fill(N, nil)),
+                    nil
+                ),
                 al_at(Index, 1),
                 al_at(Index, 2),
                 al_at(Index, 3),
@@ -2885,7 +2892,8 @@ xa_air_m4b_rt_data_fpx_flags(Acc) ->
     _Th3 = xa_rt_data_q("rt_has_f16c", 0, _Th2),
     _Th4 = xa_rt_data_q("rt_has_sse41", 0, _Th3),
     _Th5 = xa_rt_data_q("rt_has_avx512vl_dq", 0, _Th4),
-    xa_rt_data_q("rt_bss_str_cache", 0, _Th5).
+    _Th6 = xa_rt_data_q("rt_vdso_clock_fn", 0, _Th5),
+    xa_rt_data_q("rt_bss_str_cache", 0, _Th6).
 
 %% Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 %% enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.
@@ -4726,9 +4734,17 @@ xa_m4b_pin_tramp_mask(CliMainP, Tbl) ->
         true -> (M10 bor 4096);
         false -> M10
     end,
-    case is_number(xa_lbl_get_val("m4b_detect_avx512vl_dq", Tbl)) of
+    M12 = case is_number(xa_lbl_get_val("m4b_detect_avx512vl_dq", Tbl)) of
         true -> (M11 bor 8192);
         false -> M11
+    end,
+    M13 = case is_number(xa_lbl_get_val("rt_x64_sys_time_ns", Tbl)) of
+        true -> (M12 bor 16384);
+        false -> M12
+    end,
+    case is_number(xa_lbl_get_val("rt_x64_u8_copy_fast", Tbl)) of
+        true -> (M13 bor 32768);
+        false -> M13
     end.
 
 %% Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators

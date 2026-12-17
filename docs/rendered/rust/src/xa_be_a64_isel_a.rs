@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3198,6 +3198,35 @@ fn xa_be_a64_stage_argv_regs_loop(j: Val, argc: Val, fr: Val, st: Val) -> Val {
     } else {
         let off = xa_be_a64_gc_slot_off(al_wrap((xa_be_a64_fr_stage_start(fr) + al_wrap((al_wrap((argc - 1)) - j)))));
         xa_be_a64_stage_argv_regs_loop(al_wrap((j + 1)), argc, fr, xa_be_a64_emit_store_off(sym("x"), j, 29, off, 17, st))
+    }
+}
+
+/// Lower privileged `call.clo` with `raw-direct` attr on AArch64: direct `blr` via closure code slot (vDSO fast path).
+pub fn xa_be_a64_emit_call_clo_raw(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, use_cnt_m: Val, st: Val) -> Val {
+    let op_clo = head(args);
+    let cargs = tail(args);
+    if ((xa_list_len(cargs) <= 8) &&
+        (xa_list_len(dsts) <= 1) &&
+        al_truthy(&(xa_be_x64_args_all_gpr_p(cargs, valtbl)))) {
+        let var_p = al_eq(xa_air_v_op_tag(op_clo), sym("var"));
+        let cp = if al_truthy(&(var_p)) {
+            vec![cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
+        } else {
+            None
+        };
+        let s1 = xa_be_a64_emit_fixed_args_setup(cargs, cp, valtbl, loc_map, vmap, fr, data_map, st);
+        let s2 = if al_truthy(&(var_p)) {
+            s1
+        } else {
+            xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, s1)
+        };
+        xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, {
+            let __th_1 = s2;
+            let __th_2 = xa_be_a64_emit(vec![sym("ldur-x"), 16, 9, 4], __th_1);
+            xa_be_a64_emit(vec![sym("blr"), 16], __th_2)
+        })
+    } else {
+        panic!("{}", "xa-be-a64: raw-direct call.clo requires <=8 GPR args and <=1 result");
     }
 }
 

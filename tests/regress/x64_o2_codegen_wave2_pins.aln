@@ -16,13 +16,17 @@
       (let ((j (string-find txt "\n  (func " (fx+ i 1))))
         (sub txt i (if (fx< j 0) (len txt) j))))))
 
-;; Extract function `name` text from an `objdump -d` listing, or "" when absent.
-(def- dis-fn ((txt str) (name str)) -> str
+;; Extract single symbol `name` text from an `objdump -d` listing, or "" when absent.
+(def- dis-fn-one ((txt str) (name str)) -> str
   (let ((i (string-find txt (cat "<" name ">:\n") 0)))
     (if (fx< i 0)
       ""
       (let ((j (string-find txt "\n\n" i)))
         (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; Extract function `name` text (plus any dual-entry `<name>.lambda0` worker) from an `objdump -d` listing.
+(def- dis-fn ((txt str) (name str)) -> str
+  (cat (dis-fn-one txt name) (dis-fn-one txt (cat name ".lambda0"))))
 
 ;; True when `pat` occurs in `s`.
 (def- has-str ((s str) (pat str)) -> bool

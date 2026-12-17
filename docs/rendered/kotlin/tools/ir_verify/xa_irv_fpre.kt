@@ -2208,6 +2208,7 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "m4b_cstr_len" ||
         nm == "m4b_write_u64" ||
         nm == "m4b_print_gc_stats" ||
+        nm == "m4b_gc_kv" ||
         nm == "m4b_parse_cli_dashdash" ||
         nm == "m4b_run_cli_call" ||
         nm == "rt_gc_entry" ||
@@ -2216,6 +2217,9 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "rt_tail_guard_ret" ||
         nm == "rt_tail_guard_chk" ||
         nm == "rt_x64_wr_slow" ||
+        nm == "rt_x64_u8_copy_fast" ||
+        nm == "rt_x64_u8_copy_avx512" ||
+        nm == "rt_x64_sys_time_ns" ||
         nm == "rt_call_clo_vec" ||
         nm == "rt_catch_barrier" ||
         nm == "rt_bad_ret" ||
@@ -2325,7 +2329,9 @@ private fun xavFpHwAvx2StubP(nm: String): Boolean {
         nm == "rt_mont_gather_hw" ||
         nm == "rt_adler32_hw" ||
         nm == "rt_crc32_ieee_hw" ||
-        nm == "rt_crc32c_hw")
+        nm == "rt_crc32c_hw" ||
+        nm == "rt_x64_u8_copy_fast" ||
+        nm == "rt_x64_u8_copy_avx512")
 }
 
 // Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
@@ -3356,10 +3362,19 @@ private fun xavFpScanSexpSyms(x: Any?, ulbl: Map<Any?, Any?>, m: Map<Any?, Any?>
                     val s = cadr(x).toString()
                     val ul = ulbl[s]
                     val m1 = ((if (stringp(ul)) (m + (ul to true)) else m) + (s to true))
-                    if (s == "rt_w1d_vec_writable") {
-                        return (m1 + ("rt_x64_wr_slow" to true))
-                    } else {
-                        return m1
+                    when {
+                        s == "rt_w1d_vec_writable" -> {
+                            return (m1 + ("rt_x64_wr_slow" to true))
+                        }
+                        s == "rt_w1f_u8_copy_fast" -> {
+                            return (m1 + ("rt_x64_u8_copy_fast" to true))
+                        }
+                        s == "rt_b_sys_time_ns" -> {
+                            return (m1 + ("rt_x64_sys_time_ns" to true))
+                        }
+                        else -> {
+                            return m1
+                        }
                     }
                 }
                 symbolp(hd) -> {
@@ -3411,7 +3426,20 @@ private fun xavFpAirExplicitTargets(x: Any?, selfLbl: String, ulbl: Map<Any?, An
                 pairp(cadr(x))) -> {
                 val ref = cadr(x)
                 val raw = if (pairp(ref) && pairp(ref.second)) cadr(ref).toString() else ""
-                val lbl = ulbl.getOrDefault(raw, raw)
+                val lbl0 = ulbl.getOrDefault(raw, raw)
+                val lbl = run {
+                    when {
+                        (lbl0 == "rt_w1f_u8_copy_fast" && iset.containsKey("rt_x64_u8_copy_fast")) -> {
+                            "rt_x64_u8_copy_fast"
+                        }
+                        (lbl0 == "rt_b_sys_time_ns" && iset.containsKey("rt_x64_sys_time_ns")) -> {
+                            "rt_x64_sys_time_ns"
+                        }
+                        else -> {
+                            lbl0
+                        }
+                    }
+                }
                 val inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable" || lbl == "rt_w1d_hash_seed")
                 val selfTailP = ((hd == "tailcall" || hd == "tailcall.rt") && lbl == selfLbl)
                 return xavFpAirExplicitTargets(
@@ -3635,6 +3663,7 @@ private fun xavFpCptrProp(dst: Long, cm: Map<Any?, Any?>, csts: List<Any?>, wl: 
 // Trusted template-pinned `rt` items that legitimately invoke a vDSO or closure/worker function pointer via `call r/m`.
 private fun xavFpRtIcallOkP(nm: String): Boolean {
     return (nm == "rt_b_sys_time_ns" ||
+        nm == "rt_x64_sys_time_ns" ||
         nm == "rt_b_sys_wall_seconds" ||
         nm == "rt_pal_vdso_gettime_raw" ||
         nm == "rt_w2p_pmap_chunk_entry" ||
@@ -3676,7 +3705,10 @@ private fun xavFpCptrStep(nm: String, kdItem: Any?, ins: List<Any?>, cm: Map<Any
     val codeLo = vbase + 192L
     val codeHi = vbase + textEnd
     when {
-        (kd == "icall" && !(kdItem == "user") && !(kdItem == "rt" && xavFpRtIcallOkP(nm))) -> {
+        (kd == "icall" &&
+            !(kdItem == "user") &&
+            !(kdItem == "rt" && xavFpRtIcallOkP(nm)) &&
+            !(kdItem == "stub" && nm == "rt_x64_sys_time_ns")) -> {
             return Pair(nm + "@" + pc.toString() + ": forbidden indirect call (ff /2) in non-trampoline item", cm)
         }
         (kd == "ijmp" && !(kdItem == "user")) -> {

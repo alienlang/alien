@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 10 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -610,82 +610,94 @@ def xa_comp_tmpl_index(texts):
 def xa_comp_tmpl_index_fast(texts, o2_p):
     return xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {}, {}, o2_p, True)
 
-# Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+# Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
 # local
-def xa_comp_tmpl_scan_rec_pieces(lut, s, i, end, need):
-    if (al_eq(need, sym("all")) or (i >= end)):
-        return need
+# !unique: bm: !i64-vec, -> !i64-vec
+def xa_comp_tmpl_scan_rec_pieces(lut, s, i, end, bm: list[int]) -> list[int]:
+    if ((i >= end) or al_num_eq(bm[128], -2)):
+        return bm
     else:
         p = string_find(s, " #", i)
         if ((p < 0) or (p >= end)):
-            return need
+            return bm
         else:
             j = al_wrap((p + 4))
             if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
                 a = al_at(lut, al_at(s, al_wrap((p + 2))))
                 b = al_at(lut, al_at(s, al_wrap((p + 3))))
                 if ((a | b) > 63):
-                    return sym("all")
+                    return i64_vec_set(bm, 128, -2)
                 else:
                     k = (a | al_wrap((b << 6)))
-                    return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, (need if (k in need) else map_put(need, k, True)))
+                    wi = (k >> 5)
+                    bit = al_wrap((1 << ((k & 31) & 63)))
+                    w = al_vec_ref(bm, wi)
+                    bm1: list[int] = (i64_vec_set(bm, wi, (w | bit)) if al_num_eq((w & bit), 0) else bm)  # !unique
+                    bm2: list[int] = (i64_vec_set(bm1, 128, k) if (k > bm1[128]) else bm1)  # !unique
+                    return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, bm2)
             else:
-                return sym("all")
+                return i64_vec_set(bm, 128, -2)
 
-# Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+# Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`.
 # local
-def xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, need_m):
+# !unique: bm: !i64-vec, -> !i64-vec
+def xa_comp_tmpl_scan_offs(offs, s, lut, bm: list[int]) -> list[int]:
+    if ((offs is None) or al_num_eq(bm[128], -2)):
+        return bm
+    else:
+        off = head(offs)
+        return xa_comp_tmpl_scan_offs(tail(offs), s, lut, xa_comp_tmpl_scan_rec_pieces(lut, s, off, string_find(s, "\n", off), bm))
+
+# Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead).
+# local
+# !unique: bks: !vec, -> !vec
+def xa_comp_tmpl_bucket_starts(starts, subs, bks: list[Any]) -> list[Any]:
     if (starts is None):
-        return need_m
+        return bks
     else:
         st = head(starts)
         sh = (st & 15)
-        sb = al_at(subs, sh)
-        pcs = al_at(sb, 2)
-        if vecp(pcs):
-            return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, need_m)
+        if vecp(al_at(al_at(subs, sh), 2)):
+            return xa_comp_tmpl_bucket_starts(tail(starts), subs, bks)
         else:
-            s = al_at(sb, 0)
-            off = (st >> 4)
-            end = string_find(s, "\n", off)
-            rec = al_sub(s, off, end)
-            cur0 = need_m.get(sh)
-            cur = ({} if (cur0 is None) else cur0)
-            nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, 0, al_len(rec), cur)
-            return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, map_put(need_m, sh, nxt))
+            return xa_comp_tmpl_bucket_starts(tail(starts), subs, vec_set(bks, sh, cons((st >> 4), al_at(bks, sh))))
 
-# Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
-# `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+# Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 # local
-def xa_comp_tmpl_pieces_sel(lut, s, i, end, need, idx, rem, acc):
-    if ((i >= end) or ((not al_eq(need, sym("all"))) and (rem <= 0))):
-        return xa_air_list_to_vec(reverse(acc))
-    elif (al_eq(need, sym("all")) or (idx in need)):
-        r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
-        return xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), al_wrap((rem - 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
-    else:
+# !unique: pv: !vec
+def xa_comp_tmpl_pieces_sel(lut, s, i, end, bm, mx, idx, pv: list[Any]):
+    if (idx > mx):
+        return pv
+    elif (i >= end):
+        return xa_air_m4b_tmpl_corrupt()
+    elif al_num_eq((al_vec_ref(bm, (idx >> 5)) & al_wrap((1 << ((idx & 31) & 63)))), 0):
         sp = string_find(s, " ", i)
         j = (end if ((sp < 0) or (sp > end)) else sp)
-        return xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), rem, cons(None, acc))
+        return xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, bm, mx, al_wrap((idx + 1)), pv)
+    else:
+        r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
+        return xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, bm, mx, al_wrap((idx + 1)), vec_set(pv, idx, cons(nth(1, r), reverse(nth(2, r)))))
 
-# Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+# Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 # local
-def xa_comp_tmpl_mat_subs(subs, k, n, lut, need_m, acc):
+def xa_comp_tmpl_mat_subs(subs, k, n, lut, bks, acc):
     if (k >= n):
         return xa_air_list_to_vec(reverse(acc))
     else:
         sub = al_at(subs, k)
         pcs = al_at(sub, 2)
         if vecp(pcs):
-            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons(sub, acc))
+            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, bks, cons(sub, acc))
         else:
-            need = (sym("all") if al_eq(need_m, sym("all")) else need_m.get(k))
-            pv = (
-                []
-                if ((need is None) or ((not al_eq(need, sym("all"))) and al_num_eq(al_len(need), 0)))
-                else xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, (1 if al_eq(need, sym("all")) else al_len(need)), None)
-            )
-            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons([al_at(sub, 0), al_at(sub, 1), pv, al_at(sub, 3)], acc))
+            s = al_at(sub, 0)
+            pv = (xa_comp_tmpl_pieces(lut, s, head(pcs), tail(pcs), None) if al_eq(bks, sym("all")) else ([] if (al_at(bks, k) is None) else (
+                lambda bm:
+                    (
+                        lambda mx:
+                            (xa_comp_tmpl_pieces(lut, s, head(pcs), tail(pcs), None) if al_num_eq(mx, -2) else ([] if (mx < 0) else xa_comp_tmpl_pieces_sel(lut, s, head(pcs), tail(pcs), bm, mx, 0, xa_air_mk_vec_fill(al_wrap((mx + 1)), None))))
+                    )(bm[128])
+            )(xa_comp_tmpl_scan_offs(al_at(bks, k), s, lut, i64_vec_set(([0] * 129), 128, -1)))))
+            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, bks, cons([s, al_at(sub, 1), pv, al_at(sub, 3)], acc))
 
 # Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
 # local
@@ -711,23 +723,11 @@ def xa_comp_tmpl_materialize_pieces(index, starts):
     subs = al_at(index, 0)
     n = al_len(subs)
     lut = al_at(index, 4)
-    need_m = xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, {})
-    if al_num_eq(al_len(need_m), 0):
-        if ((n > 0) and vecp(al_at(al_at(subs, 0), 2))):
-            return index
-        else:
-            return [
-                xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
-                al_at(index, 1),
-                al_at(index, 2),
-                al_at(index, 3),
-                lut,
-                al_at(index, 5),
-                al_at(index, 6)
-            ]
+    if ((n > 0) and vecp(al_at(al_at(subs, 0), 2))):
+        return index
     else:
         return [
-            xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
+            xa_comp_tmpl_mat_subs(subs, 0, n, lut, xa_comp_tmpl_bucket_starts(starts, subs, xa_air_mk_vec_fill(n, None)), None),
             al_at(index, 1),
             al_at(index, 2),
             al_at(index, 3),
@@ -2117,7 +2117,8 @@ def xa_air_m4b_rt_data_fpx_flags(acc):
     __th_3 = xa_rt_data_q("rt_has_f16c", 0, __th_2)
     __th_4 = xa_rt_data_q("rt_has_sse41", 0, __th_3)
     __th_5 = xa_rt_data_q("rt_has_avx512vl_dq", 0, __th_4)
-    return xa_rt_data_q("rt_bss_str_cache", 0, __th_5)
+    __th_6 = xa_rt_data_q("rt_vdso_clock_fn", 0, __th_5)
+    return xa_rt_data_q("rt_bss_str_cache", 0, __th_6)
 
 # Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 # enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.
@@ -3423,10 +3424,12 @@ def xa_m4b_pin_tramp_mask(cli_main_p, tbl):
     m9 = ((m8 | 512) if numberp(xa_lbl_get_val("rt_crc32c_hw", tbl)) else m8)
     m10 = ((m9 | 2048) if numberp(xa_lbl_get_val("rt_x64_wr_slow", tbl)) else m9)
     m11 = ((m10 | 4096) if numberp(xa_lbl_get_val("m4b_detect_sse41", tbl)) else m10)
-    if numberp(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl)):
-        return (m11 | 8192)
+    m12 = ((m11 | 8192) if numberp(xa_lbl_get_val("m4b_detect_avx512vl_dq", tbl)) else m11)
+    m13 = ((m12 | 16384) if numberp(xa_lbl_get_val("rt_x64_sys_time_ns", tbl)) else m12)
+    if numberp(xa_lbl_get_val("rt_x64_u8_copy_fast", tbl)):
+        return (m13 | 32768)
     else:
-        return m11
+        return m13
 
 # Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 # and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.

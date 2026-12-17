@@ -4315,11 +4315,30 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
                     sym("$x9"),
                     vec![sym("fn"), vec![sym("call"), "rt_pal_vdso_lookup", vec![sym("call"), "rt_pal_vdso_ehdr"]]],
                     vec![
-                        sym("store-rel"),
-                        sym("i64"),
-                        vec![sym("i64->ptr"), sym("entry")],
-                        0,
-                        vec![sym("$x13"), sym("fn"), -2, sym("fn")]
+                        sym("let"),
+                        vec![vec![sym("pub"), sym("i64"), vec![sym("$x13"), sym("fn"), -2, sym("fn")]]],
+                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("entry")], 0, sym("pub")],
+                        vec![
+                            sym("impl"),
+                            vec![
+                                sym("static"),
+                                vec![
+                                    sym("impl"),
+                                    vec![
+                                        sym("x86-64"),
+                                        vec![
+                                            sym("store-rel"),
+                                            sym("i64"),
+                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_vdso_clock_fn"]],
+                                            0,
+                                            sym("pub")
+                                        ]
+                                    ],
+                                    vec![sym("portable"), vec![sym("progn")]]
+                                ]
+                            ],
+                            vec![sym("portable"), vec![sym("progn")]]
+                        ]
                     ],
                     vec![sym("ret"), sym("fn")]
                 ]
@@ -4397,7 +4416,7 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
                                             vec![
                                                 sym("val->i64"),
                                                 vec![
-                                                    sym("call-clo"),
+                                                    sym("call-clo-raw"),
                                                     vec![sym("i64->val"), vec![sym("or"), sym("clo"), 4]],
                                                     vec![sym("i64->val"), sym("clk")],
                                                     vec![sym("i64->val"), sym("ts_i")]
@@ -4425,7 +4444,12 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
             None,
             sym("->"),
             vec![sym("val")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![sym("attrs"), sym("noguard"), sym("sv-nomv")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("call-void"), "rt_w1s_chk_cap", 1]
+            ],
             vec![
                 sym("let"),
                 vec![vec![sym("tot"), sym("i64"), 0]],
@@ -4445,6 +4469,17 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
                             vec![
                                 sym("$x9"),
                                 vec![sym("sec"), vec![sym("$x6"), sym("ts-i"), 0], sym("ns"), vec![sym("$x6"), sym("ts-i"), 8]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("and"), vec![sym("u<"), sym("sec"), 1152921504], vec![sym("u<"), sym("ns"), 1000000000]],
+                                    vec![
+                                        sym("ret"),
+                                        vec![
+                                            sym("fix-word"),
+                                            vec![sym("shl"), vec![sym("+"), vec![sym("*"), sym("sec"), 1000000000], sym("ns")], 3]
+                                        ]
+                                    ]
+                                ],
                                 vec![
                                     sym("if"),
                                     vec![

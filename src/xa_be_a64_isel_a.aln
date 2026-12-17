@@ -2325,6 +2325,17 @@
     (let ((off (xa-be-a64-gc-slot-off (fx+ (xa-be-a64-fr-stage-start fr) (fx- (fx- argc 1) j)))))
       (xa-be-a64-stage-argv-regs-loop (fx+ j 1) argc fr (xa-be-a64-emit-store-off 'x j 29 off 17 st)))))
 
+;; Lower privileged `call.clo` with `raw-direct` attr on AArch64: direct `blr` via closure code slot (vDSO fast path).
+(def xa-be-a64-emit-call-clo-raw (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)
+  (let* ((op-clo (car args)) (cargs (cdr args)))
+    (if (and (fx<= (xa-list-len cargs) 8) (fx<= (xa-list-len dsts) 1) (xa-be-x64-args-all-gpr-p cargs valtbl))
+      (let* ((var-p (eq (xa-air-v-op-tag op-clo) 'var))
+             (cp (if var-p (list (cons "x9" (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op-clo))))) nil))
+             (s1 (xa-be-a64-emit-fixed-args-setup cargs cp valtbl loc-map vmap fr data-map st))
+             (s2 (if var-p s1 (xa-be-a64-load-op-gpr op-clo 9 loc-map vmap fr nil data-map s1))))
+        (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m (->> s2 (xa-be-a64-emit (list 'ldur-x 16 9 4)) (xa-be-a64-emit (list 'blr 16)))))
+      (error "xa-be-a64: raw-direct call.clo requires <=8 GPR args and <=1 result"))))
+
 ;; Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 ;; falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 (def xa-be-a64-emit-call-clo-ex (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)

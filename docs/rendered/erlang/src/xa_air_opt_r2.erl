@@ -5940,12 +5940,12 @@ xa_air_r2u64_must_trap_int(Wl, Blocks, Blkidx, TrapNm, Fuel) ->
         end
     end.
 
-%% Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
+%% Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
 % local
 % -spec xa_air_r2u64_tf_loop(any(), list(), any(), any(), any(), any()) -> any().
-xa_air_r2u64_tf_loop(RevRpo, Blocks, Blkidx, InstTgts, FactM, Chg) ->
+xa_air_r2u64_tf_loop(RevRpo, Blocks, Blkidx, InstTgts, FactM, RepM) ->
     case (RevRpo =:= nil orelse RevRpo =:= []) of
-        true -> al_cons(Blocks, Chg);
+        true -> RepM;
         false ->
             B = al_car(RevRpo),
             Dm = xa_air_r2u64_match_diamond(Blocks, B, Blkidx, InstTgts, FactM),
@@ -5962,7 +5962,7 @@ xa_air_r2u64_tf_loop(RevRpo, Blocks, Blkidx, InstTgts, FactM, Chg) ->
                     )
             end,
             case (Tnm =:= nil orelse Tnm =:= []) of
-                true -> xa_air_r2u64_tf_loop(al_cdr(RevRpo), Blocks, Blkidx, InstTgts, FactM, Chg);
+                true -> xa_air_r2u64_tf_loop(al_cdr(RevRpo), Blocks, Blkidx, InstTgts, FactM, RepM);
                 false ->
                     Blk = al_at(Blocks, B),
                     Tm = xa_air_blk_term(Blk),
@@ -5980,14 +5980,7 @@ xa_air_r2u64_tf_loop(RevRpo, Blocks, Blkidx, InstTgts, FactM, Chg) ->
                         ),
                         xa_air_blk_attrs(Blk)
                     ),
-                    xa_air_r2u64_tf_loop(
-                        al_cdr(RevRpo),
-                        xa_air_opt_h_merge_blks(Blocks, 0, al_len(Blocks), al_put(#{}, B, Nblk), nil),
-                        Blkidx,
-                        InstTgts,
-                        FactM,
-                        true
-                    )
+                    xa_air_r2u64_tf_loop(al_cdr(RevRpo), Blocks, Blkidx, InstTgts, FactM, al_put(RepM, B, Nblk))
             end
     end.
 
@@ -6001,17 +5994,17 @@ xa_air_r2u64_trap_fold_fn(Fn) ->
         false ->
             Blkidx = xa_air_fn_blkidx(Fn),
             Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
-            R = xa_air_r2u64_tf_loop(
+            RepM = xa_air_r2u64_tf_loop(
                 lists:reverse(al_nth(1, Pri)),
                 Blocks,
                 Blkidx,
                 xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
                 xa_air_uiv_fact_refs(Fn, Blocks, 0, Nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(Fn), #{})),
-                nil
+                #{}
             ),
-            case (not al_truthy(al_cdr(R))) of
+            case (al_len(RepM) =:= 0) of
                 true -> Fn;
-                false -> xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, al_car(R))))
+                false -> xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, xa_air_opt_h_merge_blks(Blocks, 0, Nb, RepM, nil))))
             end
     end.
 

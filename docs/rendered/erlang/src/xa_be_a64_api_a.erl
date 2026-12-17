@@ -1825,6 +1825,7 @@ xa_air_ipa_svnm_cand_p(Fn) ->
     Attrs = xa_air_fn_attrs(Fn),
     Blks = xa_air_fn_blocks(Fn),
     case (al_truthy(xa_air_v_has_attr_p(Attrs, "mod-local")) orelse
+        al_truthy(xa_air_v_has_attr_p(Attrs, "closed-world")) orelse
         (not al_null(xa_air_v_get_attr(Attrs, "ipa-owner")))) of
         true ->
             case (not al_truthy(xa_air_v_has_attr_p(Attrs, "entry"))) of

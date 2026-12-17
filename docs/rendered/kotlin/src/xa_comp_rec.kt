@@ -5742,9 +5742,12 @@ private fun xaBeX64SwFtProPureP(xs: Any?): Any? {
     }
 }
 
-private fun xaBeX64SwFtInstOkP(ins: Any?): Any? {
+private fun xaBeX64SwFtInstOkP(ins: Any?, extP: Any?): Any? {
     val op = ins.first
     when {
+        (extP != null && ins == listOf(9L, "rt_x64_wr_slow")) -> {
+            return true
+        }
         ((op == 3L || op == 136L) && xaListLen(ins) == 4L) -> {
             val b = nth(1L, ins)
             val d = nth(2L, ins)
@@ -5761,7 +5764,9 @@ private fun xaBeX64SwFtInstOkP(ins: Any?): Any? {
         }
         else -> {
             val pi = xaBeX64SwPureInfo(ins, null)
-            return (pi != null && (pi.first and 61496L) == 0L && (pi.second and 61496L) == 0L)
+            return (pi != null &&
+                (pi.first and (if (extP != null) 49208L else 61496L)) == 0L &&
+                (pi.second and 61496L) == 0L)
         }
     }
 }
@@ -5849,61 +5854,89 @@ private fun xaBeX64SwFtSkipEpi(xs: Any?, nrest: Any?): Any? {
     }
 }
 
-// True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
-private fun xaBeX64SwFtBrsOutsideP(xs: Any?, lslow: Any?, pfxLbls: Any?): Any? {
+// True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
+private fun xaBeX64SwFtExtOkP(xs: Any?, pfxLbls: Any?, tails: Any?): Any? {
     when {
-        pfxLbls.containsKey(lslow) -> {
-            return null
-        }
         xs == null -> {
             return true
         }
-        (xs.first.first == "ft-br" && pfxLbls.containsKey(nth(2L, xs.first))) -> {
-            return null
+        xs.first.first == "ft-br" -> {
+            val tgt = nth(2L, xs.first)
+            if (pfxLbls.containsKey(tgt)) {
+                return xaBeX64SwFtExtOkP(xs.second, pfxLbls, tails)
+            } else {
+                val tt = tails[tgt]
+                return (tt != null &&
+                    (xaBeX64SwFtFlagsDeadP(tt, tails, 4L)) != null &&
+                    (xaBeX64SwFtExtOkP(xs.second, pfxLbls, tails)) != null)
+            }
         }
         else -> {
-            return xaBeX64SwFtBrsOutsideP(xs.second, lslow, pfxLbls)
+            return xaBeX64SwFtExtOkP(xs.second, pfxLbls, tails)
         }
     }
 }
 
-private fun xaBeX64SwFtScan(xs: Any?, k: Any?, tails: Any?, pfxAcc: Any?, pfxLbls: Any?): Any? {
-    if (xs == null || k >= 32L) {
+private fun xaBeX64SwFtScan(xs: Any?, k: Any?, tails: Any?, pfxAcc: Any?, pfxLbls: Any?, extP: Any?): Any? {
+    if (xs == null || k >= (if (extP != null) 96L else 32L)) {
         return null
     } else {
         val ins = xs.first
         val r1 = xs.second
         val op = ins.first
+        val hasMv0 = (extP != null && k > 0L && ins == listOf(150L, 224L, 0L))
+        val epi0 = if (extP != null && k > 0L) xaBeX64SwFtSkipEpi(if (hasMv0 != null) r1 else xs, 0L) else null
         when {
+            (epi0 != null &&
+                (xaBeX64SwFtNoRefP(epi0, pfxLbls)) != null &&
+                (xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)) != null) -> {
+                return listOf(reverse(pfxAcc), null, null, epi0, hasMv0, pfxLbls)
+            }
             (op == 0L && (xaBeX64PeepLocalLblP(nth(1L, ins))) != null) -> {
-                return xaBeX64SwFtScan(r1, k, tails, Pair(ins, pfxAcc), (pfxLbls + (nth(1L, ins) to true)))
+                return xaBeX64SwFtScan(r1, k, tails, Pair(ins, pfxAcc), (pfxLbls + (nth(1L, ins) to true)), extP)
             }
             (op == 5L && (xaBeX64PeepLocalLblP(nth(2L, ins))) != null) -> {
                 val tgt = nth(2L, ins)
                 val hasLbl = (pairp(r1) && r1.first.first == 0L)
                 val e0 = if (hasLbl != null) r1.second else r1
                 val hasMv = (pairp(e0) && e0.first == listOf(150L, 224L, 0L))
-                val epiIn = if (hasMv != null) e0.second else e0
-                val remAfterEpi = xaBeX64SwFtSkipEpi(epiIn, 0L)
+                val remAfterEpi = xaBeX64SwFtSkipEpi(if (hasMv != null) e0.second else e0, 0L)
                 val ttail = tails[tgt]
                 when {
+                    pfxLbls.containsKey(tgt) -> {
+                        return null
+                    }
                     (remAfterEpi != null &&
                         ttail != null &&
                         (xaBeX64SwFtFlagsDeadP(ttail, tails, 4L)) != null &&
                         (xaBeX64SwFtNoRefP(if (hasLbl != null) r1 else remAfterEpi, pfxLbls)) != null &&
-                        (xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls)) != null) -> {
-                        return listOf(reverse(pfxAcc), nth(1L, ins), tgt, if (hasLbl != null) r1 else remAfterEpi, hasMv)
+                        (xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)) != null) -> {
+                        return listOf(
+                            reverse(pfxAcc),
+                            nth(1L, ins),
+                            tgt,
+                            if (hasLbl != null) r1 else remAfterEpi,
+                            hasMv,
+                            pfxLbls
+                        )
                     }
-                    (ttail != null && (xaBeX64SwFtFlagsDeadP(ttail, tails, 4L)) != null) -> {
-                        return xaBeX64SwFtScan(r1, k + 1L, tails, Pair(listOf("ft-br", nth(1L, ins), tgt), pfxAcc), pfxLbls)
+                    (ttail != null && (extP != null || (xaBeX64SwFtFlagsDeadP(ttail, tails, 4L)) != null)) -> {
+                        return xaBeX64SwFtScan(
+                            r1,
+                            k + 1L,
+                            tails,
+                            Pair(listOf("ft-br", nth(1L, ins), tgt), pfxAcc),
+                            pfxLbls,
+                            extP
+                        )
                     }
                     else -> {
                         return null
                     }
                 }
             }
-            xaBeX64SwFtInstOkP(ins) != null -> {
-                return xaBeX64SwFtScan(r1, k + 1L, tails, Pair(ins, pfxAcc), pfxLbls)
+            (xaBeX64SwFtInstOkP(ins, extP)) != null -> {
+                return xaBeX64SwFtScan(r1, k + 1L, tails, Pair(ins, pfxAcc), pfxLbls, extP)
             }
             else -> {
                 return null
@@ -5912,55 +5945,103 @@ private fun xaBeX64SwFtScan(xs: Any?, k: Any?, tails: Any?, pfxAcc: Any?, pfxLbl
     }
 }
 
-private fun xaBeX64SwFtEmit(xs: Any?, pro: Any?, cmod: Any?, pfxAcc: Any?, stubsAcc: Any?): Any? {
+private fun xaBeX64SwFtEmit(xs: Any?, pro: Any?, pfxLbls: Any?, cmod: Any?, pfxAcc: Any?, stubsAcc: Any?, seenM: Any?): Any? {
     if (xs == null) {
         return listOf(reverse(pfxAcc), stubsAcc, cmod)
     } else {
         val ins = xs.first
         if (ins.first == "ft-br") {
-            val lp = xaCmodLabel(".Lswf_", cmod)
-            val slbl = lp.first
-            val st1 = Pair(listOf(7L, nth(2L, ins)), xaRevPrepend(pro, Pair(listOf(0L, slbl), stubsAcc)))
-            return xaBeX64SwFtEmit(xs.second, pro, lp.second, Pair(listOf(5L, nth(1L, ins), slbl), pfxAcc), st1)
+            val tgt = nth(2L, ins)
+            when {
+                pfxLbls.containsKey(tgt) -> {
+                    return xaBeX64SwFtEmit(
+                        xs.second,
+                        pro,
+                        pfxLbls,
+                        cmod,
+                        Pair(listOf(5L, nth(1L, ins), tgt), pfxAcc),
+                        stubsAcc,
+                        seenM
+                    )
+                }
+                stringp(seenM[tgt]) -> {
+                    return xaBeX64SwFtEmit(
+                        xs.second,
+                        pro,
+                        pfxLbls,
+                        cmod,
+                        Pair(listOf(5L, nth(1L, ins), seenM[tgt]), pfxAcc),
+                        stubsAcc,
+                        seenM
+                    )
+                }
+                else -> {
+                    val lp = xaCmodLabel(".Lswf_", cmod)
+                    val slbl = lp.first
+                    val st1 = Pair(listOf(7L, tgt), xaRevPrepend(pro, Pair(listOf(0L, slbl), stubsAcc)))
+                    return xaBeX64SwFtEmit(
+                        xs.second,
+                        pro,
+                        pfxLbls,
+                        lp.second,
+                        Pair(listOf(5L, nth(1L, ins), slbl), pfxAcc),
+                        st1,
+                        (seenM + (tgt to slbl))
+                    )
+                }
+            }
         } else {
-            return xaBeX64SwFtEmit(xs.second, pro, cmod, Pair(ins, pfxAcc), stubsAcc)
+            return xaBeX64SwFtEmit(xs.second, pro, pfxLbls, cmod, Pair(ins, pfxAcc), stubsAcc, seenM)
         }
     }
 }
 
 fun xaBeX64SwFallthroughRet(ir: Any?, prePro: Any?, pro: Any?, rest: Any?, fr: Any?, spillM: Any?, cmod: Any?): Any? {
-    if (xaBeX64FrCountedP(fr) != null ||
+    val win64P = (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null)
+    val rtP = (pairp(prePro) &&
+        pairp(prePro.first) &&
+        prePro.first.first == 0L &&
+        stringp(nth(1L, prePro.first)) &&
+        (stringEqAt(nth(1L, prePro.first), 0L, "rt_")) != null)
+    val extP = (cmod != null &&
+        xaCmodO2P(cmod) != null &&
+        !(xaCmodOptSizeP(cmod) != null) &&
+        !(win64P != null) &&
+        !(rtP != null))
+    if ((!(extP != null) && xaBeX64FrCountedP(fr) != null) ||
         !(spillM == 0L) ||
         xaListLen(pro) > 16L ||
         !(xaBeX64SwFtProPureP(pro) != null)) {
         return Pair(ir, cmod)
     } else {
         val tails = xaBeX64SwLocalTails(rest, emptyMap())
-        val sc = xaBeX64SwFtScan(rest, 0L, tails, null, emptyMap())
+        val sc = xaBeX64SwFtScan(rest, 0L, tails, null, emptyMap(), extP)
         if (sc == null) {
             return Pair(ir, cmod)
         } else {
-            val em = xaBeX64SwFtEmit(nth(0L, sc), pro, cmod, null, null)
+            val em = xaBeX64SwFtEmit(nth(0L, sc), pro, nth(5L, sc), cmod, null, null, emptyMap())
             val pfx = nth(0L, em)
             val stubs = reverse(nth(1L, em))
             val cmod1 = nth(2L, em)
-            val win64P = (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null)
-            if (win64P != null && stubs != null) {
+            val cc = nth(1L, sc)
+            if ((win64P != null && stubs != null) ||
+                (xaBeX64FrCountedP(fr) != null && stubs == null && cc == null)) {
                 return Pair(ir, cmod)
             } else {
-                val cc = nth(1L, sc)
                 val lslow = nth(2L, sc)
                 val rem = nth(3L, sc)
                 val hasMv = nth(4L, sc)
-                val lp = xaCmodLabel(".Lswp_", cmod1)
-                val plbl = lp.first
-                val cmod2 = lp.second
-                val fallOk = (pairp(rem) && rem.first == listOf(0L, lslow))
-                val slowHdr = if (fallOk != null) Pair(listOf(0L, plbl), pro) else xaAppendFast(Pair(listOf(0L, plbl), pro), listOf(listOf(7L, lslow)))
-                val retSeq = if (hasMv != null) listOf(listOf(5L, cc, plbl), listOf(150L, 224L, 0L), listOf(21L)) else listOf(listOf(5L, cc, plbl), listOf(21L))
                 val tail1 = if (stubs == null) rem else xaAppendFast(rem, stubs)
-                val ir1 = xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1))))
-                return Pair(ir1, cmod2)
+                if (cc == null) {
+                    val retSeq = if (hasMv != null) listOf(listOf(150L, 224L, 0L), listOf(21L)) else listOf(listOf(21L))
+                    return Pair(xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, tail1))), cmod1)
+                } else {
+                    val lp = xaCmodLabel(".Lswp_", cmod1)
+                    val plbl = lp.first
+                    val slowHdr = if (pairp(rem) && rem.first == listOf(0L, lslow)) Pair(listOf(0L, plbl), pro) else xaAppendFast(Pair(listOf(0L, plbl), pro), listOf(listOf(7L, lslow)))
+                    val retSeq = if (hasMv != null) listOf(listOf(5L, cc, plbl), listOf(150L, 224L, 0L), listOf(21L)) else listOf(listOf(5L, cc, plbl), listOf(21L))
+                    return Pair(xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1)))), lp.second)
+                }
             }
         }
     }

@@ -1693,12 +1693,20 @@ fn xa_obj_x64_tramps_shaken(tc_r15_p: Val, android_p: Val, win64_p: Val, ffi_p: 
     } else {
         t2b
     };
+    let t2c1 = if (al_truthy(&(uses_jit_p)) ||
+            al_truthy(&(xa_sb_has_p("rt_x64_u8_copy_avx512", ref_m))) ||
+            al_truthy(&(xa_sb_has_p("rt_x64_u8_copy_fast", ref_m))) ||
+            al_truthy(&(xa_sb_has_p("rt_w1f_u8_copy_fast", ref_m)))) {
+        xa_rt_x64_u8_copy_avx512_onto(t2c0)
+    } else {
+        t2c0
+    };
     let t2c = if (al_truthy(&(uses_jit_p)) ||
             al_truthy(&(xa_sb_has_p("rt_x64_detect_sse41", ref_m))) ||
             al_truthy(&(xa_sb_has_p("rt_x64_detect_sha_ni", ref_m)))) {
-        xa_rt_x64_detect_sse41_onto(t2c0)
+        xa_rt_x64_detect_sse41_onto(t2c1)
     } else {
-        t2c0
+        t2c1
     };
     let t3 = if (al_truthy(&(uses_jit_p)) ||
             al_truthy(&(xa_sb_has_p("rt_sha256_blocks_shani", ref_m))) ||

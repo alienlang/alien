@@ -1070,10 +1070,25 @@ func xaAirM4bTrampMaskFromKept(_ cliMainP: Any?, _ rtKept: Any?, _ uRefs: Any?, 
             return m9
         }
     }())
-    if (xaAirRtInListP("rt_has_avx512vl_dq", uRefs)) != nil {
-        return m10 | 8192
+    let cpP = ((xaAirRtInListP("rt_w1f_u8_copy_fast", uRefs)) != nil ||
+        (xaSbHasP("rt_w1f_u8_copy_fast", rtKept)) != nil ||
+        (xaSbHasP("rt_w1f_u8_copy_avx", rtKept)) != nil ||
+        (xaSbHasP("rt_w1f_u8_copy_avx_ret", rtKept)) != nil ||
+        (xaSbHasP("rt_x64_u8_copy_avx512", rtKept)) != nil ||
+        (xaSbHasP("rt_x64_u8_copy_fast", rtKept)) != nil)
+    let m11 = ((cpP != nil || (xaAirRtInListP("rt_has_avx512vl_dq", uRefs)) != nil) ? m10 | 8192 : m10)
+    let m12 = ({
+        if ((xaSbHasP("rt_b_sys_time_ns", rtKept)) != nil ||
+            (xaAirRtInListP("rt_b_sys_time_ns", uRefs)) != nil) {
+            return m11 | 16384
+        } else {
+            return m11
+        }
+    }())
+    if cpP != nil {
+        return m12 | 32768
     } else {
-        return m10
+        return m12
     }
 }
 

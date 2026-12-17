@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2171,6 +2171,33 @@ func xaBeX64ArgsAllGprP(args any, valtbl any) any {
 	}
 }
 
+// Lower privileged `call.clo` with `raw-direct` attr: bypass tag/arity checks and rt_call_clo slow stub (vDSO fast path).
+func xaBeX64EmitCallCloRaw(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {
+	opClo := alHead(args)
+	cargs := alTail(args)
+	if ((xaListLen(cargs) <= 6) &&
+		(xaListLen(dsts) <= 1) &&
+		alTruthy(xaBeX64ArgsAllGprP(cargs, valtbl))) {
+		varP := alEq(xaAirVOpTag(opClo), alSym("var"))
+		cp := func() any { if alTruthy(varP) { return []any{alCons("r10", alGet(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))} }; return nil }()
+		s2 := xaBeX64EmitFixedArgsSetup(cargs, cp, valtbl, locMap, vmap, fr, dataMap, st)
+		s3 := func() any { if alTruthy(varP) { return s2 }; return xaBeX64LoadOpGpr(opClo, 10, locMap, vmap, fr, nil, dataMap, s2) }()
+		return xaBeX64EmitRecvResults(
+			dsts,
+			locMap,
+			vmap,
+			fr,
+			func() any {
+				__th_1 := s3
+				__th_2 := xaBeX64Emit([]any{2, 11, 10, 4}, __th_1)
+				return xaBeX64Emit([]any{59, 11}, __th_2)
+			}(),
+		)
+	} else {
+		panic("xa-be-x64: raw-direct call.clo requires <=6 GPR args and <=1 result")
+	}
+}
+
 // Lower call.clo / h.mv.call: inline tag-4 + arity check with direct indirect call for <=6 GPR args,
 // falling back to GC-staged argv + rt_call_clo for variadic, mismatched, or multi-value calls.
 func xaBeX64EmitCallClo(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {
@@ -2246,8 +2273,7 @@ func xaBeX64EmitCallClo(dsts any, args any, locMap any, vmap any, fr any, valtbl
 }
 
 // Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
-// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
-// only clean TC slots and clobbers r10 and RFLAGS.
+// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (pinned nursery end) taking `j<last-cc> last-lbl`.
 // local
 func xaBeX64EmitNurseryWin(ro any, lmiss any, lastCc any, lastLbl any, st any) any {
 	__th_1 := st
@@ -2392,7 +2418,13 @@ func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl 
 		st1 := func() any {
 			__th_1 := st0
 			__th_2 := xaBeX64EmitFixedArgsSetup(cargs, nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
-			return xaBeX64Emit([]any{9, rtName}, __th_2)
+			return xaBeX64Emit(
+				[]any{
+					9,
+					func() any { if alEqual(rtName, "rt_w1f_u8_copy_fast") { return "rt_x64_u8_copy_fast" }; return rtName }(),
+				},
+				__th_2,
+			)
 		}()
 		return xaBeX64EmitRecvResults(dsts, locMap, vmap, fr, st1)
 	}

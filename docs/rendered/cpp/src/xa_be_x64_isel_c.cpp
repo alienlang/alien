@@ -3067,10 +3067,27 @@ inline std::string al_string_downcase(std::string s) {
       );
     }
   } else if (al_equal(opstr, "call.rt")) {
+    const auto td = al_if((al_len(ctx) > int64_t{13}), [&]() { return al_at_c<13>(ctx); }, [&]() { return nullptr; });
+    const auto flm = al_at_c<0>(ctx);
+    const auto acr_mode = al_or(
+      xa_cmod_acr_preempt_p(al_nth(int64_t{2}, st)),
+      [&]() -> AlVal {
+        return (al_is_map(flm) && (al_has(flm, "__acr_b_self") || al_has(flm, "rt_acr_gc_run")));
+      }
+    );
+    const auto a1 = [&]() -> AlVal {
+      if (al_is_null(td) &&
+        (!al_truthy(acr_mode)) &&
+        al_equal(xa_air_v_callee_name(args), "rt_b_sys_time_ns")) {
+        return al_cons(al_list(al_sym("imm-sym"), "rt_x64_sys_time_ns"), al_tail(args));
+      } else {
+        return args;
+      }
+    }();
     return xa_be_x64_mv_post_clear(
       dsts,
       rdsts,
-      xa_be_x64_emit_call_rt(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+      xa_be_x64_emit_call_rt(rdsts, a1, loc_map, vmap, fr, valtbl, data_map, st)
     );
   } else if (al_equal(opstr, "call.ext")) {
     const auto td = al_if((al_len(ctx) > int64_t{13}), [&]() { return al_at_c<13>(ctx); }, [&]() { return nullptr; });
@@ -3082,7 +3099,7 @@ inline std::string al_string_downcase(std::string s) {
     return xa_be_x64_mv_post_clear(
       dsts,
       rdsts,
-      xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+      al_if(al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "raw-direct")), [&]() { return xa_be_x64_emit_call_clo_raw(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st); }, [&]() { return xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st); })
     );
   } else {
     throw std::runtime_error(al_str(al_cat("Unsupported AIR-L instruction in xa_be_x64: ", opstr)));

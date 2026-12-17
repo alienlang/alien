@@ -1672,12 +1672,20 @@ function xaObjX64TrampsShaken(tcR15P: unknown, androidP: unknown, win64P: unknow
       ? xaRtX64DetectAvx2Onto(t2b)
       : t2b
   );
+  const t2c1 = (
+    (al_truthy(usesJitP) ||
+      al_truthy(xaSbHasP("rt_x64_u8_copy_avx512", refM)) ||
+      al_truthy(xaSbHasP("rt_x64_u8_copy_fast", refM)) ||
+      al_truthy(xaSbHasP("rt_w1f_u8_copy_fast", refM)))
+      ? xaRtX64U8CopyAvx512Onto(t2c0)
+      : t2c0
+  );
   const t2c = (
     (al_truthy(usesJitP) ||
       al_truthy(xaSbHasP("rt_x64_detect_sse41", refM)) ||
       al_truthy(xaSbHasP("rt_x64_detect_sha_ni", refM)))
-      ? xaRtX64DetectSse41Onto(t2c0)
-      : t2c0
+      ? xaRtX64DetectSse41Onto(t2c1)
+      : t2c1
   );
   const t3 = (
     (al_truthy(usesJitP) ||

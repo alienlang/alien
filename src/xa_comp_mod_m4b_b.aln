@@ -145,11 +145,15 @@
          (rt-fn-lbl-map (nth 3 raw))
          (rt-kept (if uses-jit-p nil (nth 4 raw)))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
-         (tramp-ir (if (and compact-p (not uses-jit-p))
-                     (xa-air-m4b-trampoline-ir-mask
-                       (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0)
-                             (if (xa-cmod-o2-p cmod0b) 8192 0)))
-                     (xa-air-m4b-trampoline-ir-opts cli-main-p)))
+         (tramp-ir (cond
+                     ((and compact-p (not uses-jit-p))
+                      (xa-air-m4b-trampoline-ir-mask
+                        (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0)
+                              (if (xa-cmod-o2-p cmod0b) 8192 0))))
+                     (uses-jit-p (xa-air-m4b-trampoline-ir-opts cli-main-p))
+                     (t (xa-air-m4b-trampoline-ir-mask
+                          (fxor (if cli-main-p 15359 15358)
+                                (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0) 49152))))))
          (sst1a (xa-stream-add-ir tramp-ir 4194304
                   (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
          (sst1 (if uses-jit-p

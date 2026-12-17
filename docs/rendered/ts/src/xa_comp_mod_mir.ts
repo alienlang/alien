@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 174 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -702,94 +702,110 @@ export function xaCompTmplIndexFast(texts: unknown, o2P: unknown): unknown {
   return xaCompTmplIndexOpts(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map(), o2P, true);
 }
 
-/** Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token). */
+/** Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`). */
 // local
-function xaCompTmplScanRecPieces(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown): unknown {
-  if ((al_eq(need, sym("all")) || (i >= end))) {
-    return need;
+/** @unique bm: !i64-vec, -> !i64-vec */
+function xaCompTmplScanRecPieces(lut: unknown, s: unknown, i: unknown, end: unknown, bm: bigint[]): bigint[] {
+  if (((i >= end) || (al_vec_ref(bm, 128n) === -2n))) {
+    return bm;
   } else {
     const p = stringFind(s, " #", i);
     if (((p < 0n) || (p >= end))) {
-      return need;
+      return bm;
     } else {
       const j = al_wrap((p + 4n));
       if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
         const a = al_at(lut, al_at(s, al_wrap((p + 2n))));
         const b = al_at(lut, al_at(s, al_wrap((p + 3n))));
         if (((a | b) > 63n)) {
-          return sym("all");
+          return i64VecSet(bm, 128n, -2n);
         } else {
           const k = (a | al_wrap((b << 6n)));
-          return xaCompTmplScanRecPieces(lut, s, j, end, (need.has(k) ? need : mapPut(need, k, true)));
+          const wi = (k >> 5n);
+          const bit = al_wrap((1n << ((k & 31n) & 63n)));
+          const w = al_vec_ref(bm, wi);
+          const bm1: bigint[] = (((w & bit) === 0n) ? i64VecSet(bm, wi, (w | bit)) : bm); // !unique
+          const bm2: bigint[] = ((k > al_vec_ref(bm1, 128n)) ? i64VecSet(bm1, 128n, k) : bm1); // !unique
+          return xaCompTmplScanRecPieces(lut, s, j, end, bm2);
         }
       } else {
-        return sym("all");
+        return i64VecSet(bm, 128n, -2n);
       }
     }
   }
 }
 
-/** Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link. */
+/** Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`. */
 // local
-function xaCompTmplScanStartsPieces(starts: unknown, subs: unknown, lut: unknown, needM: unknown): unknown {
+/** @unique bm: !i64-vec, -> !i64-vec */
+function xaCompTmplScanOffs(offs: unknown, s: unknown, lut: unknown, bm: bigint[]): bigint[] {
+  if (((offs === null) || (al_vec_ref(bm, 128n) === -2n))) {
+    return bm;
+  } else {
+    const off = head(offs);
+    return xaCompTmplScanOffs(tail(offs), s, lut, xaCompTmplScanRecPieces(lut, s, off, stringFind(s, "\n", off), bm));
+  }
+}
+
+/** Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead). */
+// local
+/** @unique bks: !vec, -> !vec */
+function xaCompTmplBucketStarts(starts: unknown, subs: unknown, bks: readonly unknown[]): readonly unknown[] {
   if ((starts === null)) {
-    return needM;
+    return bks;
   } else {
     const st = head(starts);
     const sh = (st & 15n);
-    const sb = al_at(subs, sh);
-    const pcs = al_at(sb, 2n);
-    if (vecp(pcs)) {
-      return xaCompTmplScanStartsPieces(tail(starts), subs, lut, needM);
+    if (vecp(al_at(al_at(subs, sh), 2n))) {
+      return xaCompTmplBucketStarts(tail(starts), subs, bks);
     } else {
-      const s = al_at(sb, 0n);
-      const off = (st >> 4n);
-      const end = stringFind(s, "\n", off);
-      const rec = al_sub(s, off, end);
-      const cur0 = (needM.get(sh) ?? null);
-      const cur = ((cur0 === null) ? new Map() : cur0);
-      const nxt = xaCompTmplScanRecPieces(lut, rec, 0n, al_len(rec), cur);
-      return xaCompTmplScanStartsPieces(tail(starts), subs, lut, mapPut(needM, sh, nxt));
+      return xaCompTmplBucketStarts(tail(starts), subs, vecSet(bks, sh, cons((st >> 4n), al_at(bks, sh))));
     }
   }
 }
 
-/**
- * Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
- * `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
- */
+/** Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`. */
 // local
-function xaCompTmplPiecesSel(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown, idx: unknown, rem: unknown, acc: unknown): unknown {
-  if (((i >= end) || ((!(al_eq(need, sym("all")))) && (rem <= 0n)))) {
-    return xaAirListToVec(reverse(acc));
-  } else if ((al_eq(need, sym("all")) || need.has(idx))) {
-    const r = xaCompTmplRunDirect(lut, s, i, end, 0n, null);
-    return xaCompTmplPiecesSel(lut, s, nth(0n, r), end, need, al_wrap((idx + 1n)), al_wrap((rem - 1n)), cons(cons(nth(1n, r), reverse(nth(2n, r))), acc));
-  } else {
+/** @unique pv: !vec */
+function xaCompTmplPiecesSel(lut: unknown, s: unknown, i: unknown, end: unknown, bm: unknown, mx: unknown, idx: unknown, pv: readonly unknown[]): unknown {
+  if ((idx > mx)) {
+    return pv;
+  } else if ((i >= end)) {
+    return xaAirM4bTmplCorrupt();
+  } else if (((al_vec_ref(bm, (idx >> 5n)) & al_wrap((1n << ((idx & 31n) & 63n)))) === 0n)) {
     const sp = stringFind(s, " ", i);
     const j = (((sp < 0n) || (sp > end)) ? end : sp);
-    return xaCompTmplPiecesSel(lut, s, al_wrap((j + 1n)), end, need, al_wrap((idx + 1n)), rem, cons(null, acc));
+    return xaCompTmplPiecesSel(lut, s, al_wrap((j + 1n)), end, bm, mx, al_wrap((idx + 1n)), pv);
+  } else {
+    const r = xaCompTmplRunDirect(lut, s, i, end, 0n, null);
+    return xaCompTmplPiecesSel(lut, s, nth(0n, r), end, bm, mx, al_wrap((idx + 1n)), vecSet(pv, idx, cons(nth(1n, r), reverse(nth(2n, r)))));
   }
 }
 
-/** Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`). */
+/** Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`). */
 // local
-function xaCompTmplMatSubs(subs: unknown, k: unknown, n: unknown, lut: unknown, needM: unknown, acc: unknown): unknown {
+function xaCompTmplMatSubs(subs: unknown, k: unknown, n: unknown, lut: unknown, bks: unknown, acc: unknown): unknown {
   if ((k >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
     const sub = al_at(subs, k);
     const pcs = al_at(sub, 2n);
     if (vecp(pcs)) {
-      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, needM, cons(sub, acc));
+      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, bks, cons(sub, acc));
     } else {
-      const need = (al_eq(needM, sym("all")) ? sym("all") : (needM.get(k) ?? null));
-      const pv = (
-        ((need === null) || ((!(al_eq(need, sym("all")))) && (al_len(need) === 0n)))
-          ? []
-          : xaCompTmplPiecesSel(lut, al_at(sub, 0n), head(pcs), tail(pcs), need, 0n, (al_eq(need, sym("all")) ? 1n : al_len(need)), null)
-      );
-      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, needM, cons([al_at(sub, 0n), al_at(sub, 1n), pv, al_at(sub, 3n)], acc));
+      const s = al_at(sub, 0n);
+      const pv = (al_eq(bks, sym("all")) ? xaCompTmplPieces(lut, s, head(pcs), tail(pcs), null) : ((al_at(bks, k) === null) ? [] : (() => {
+        const bm = xaCompTmplScanOffs(al_at(bks, k), s, lut, i64VecSet(new Array(al_idx(129n)).fill(0n), 128n, -1n));
+        const mx = al_vec_ref(bm, 128n);
+        if ((mx === -2n)) {
+          return xaCompTmplPieces(lut, s, head(pcs), tail(pcs), null);
+        } else if ((mx < 0n)) {
+          return [];
+        } else {
+          return xaCompTmplPiecesSel(lut, s, head(pcs), tail(pcs), bm, mx, 0n, xaAirMkVecFill(al_wrap((mx + 1n)), null));
+        }
+      })()));
+      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, bks, cons([s, al_at(sub, 1n), pv, al_at(sub, 3n)], acc));
     }
   }
 }
@@ -820,24 +836,11 @@ export function xaCompTmplMaterializePieces(index: unknown, starts: unknown): un
   const subs = al_at(index, 0n);
   const n = al_len(subs);
   const lut = al_at(index, 4n);
-  const needM = xaCompTmplScanStartsPieces(starts, subs, lut, new Map());
-  if ((al_len(needM) === 0n)) {
-    if (((n > 0n) && vecp(al_at(al_at(subs, 0n), 2n)))) {
-      return index;
-    } else {
-      return [
-        xaCompTmplMatSubs(subs, 0n, n, lut, needM, null),
-        al_at(index, 1n),
-        al_at(index, 2n),
-        al_at(index, 3n),
-        lut,
-        al_at(index, 5n),
-        al_at(index, 6n)
-      ];
-    }
+  if (((n > 0n) && vecp(al_at(al_at(subs, 0n), 2n)))) {
+    return index;
   } else {
     return [
-      xaCompTmplMatSubs(subs, 0n, n, lut, needM, null),
+      xaCompTmplMatSubs(subs, 0n, n, lut, xaCompTmplBucketStarts(starts, subs, xaAirMkVecFill(n, null)), null),
       al_at(index, 1n),
       al_at(index, 2n),
       al_at(index, 3n),
@@ -2317,7 +2320,8 @@ function xaAirM4bRtDataFpxFlags(acc: unknown): unknown {
   const __th_3 = xaRtDataQ("rt_has_f16c", 0n, __th_2);
   const __th_4 = xaRtDataQ("rt_has_sse41", 0n, __th_3);
   const __th_5 = xaRtDataQ("rt_has_avx512vl_dq", 0n, __th_4);
-  return xaRtDataQ("rt_bss_str_cache", 0n, __th_5);
+  const __th_6 = xaRtDataQ("rt_vdso_clock_fn", 0n, __th_5);
+  return xaRtDataQ("rt_bss_str_cache", 0n, __th_6);
 }
 
 /**
@@ -3816,10 +3820,12 @@ function xaM4bPinTrampMask(cliMainP: unknown, tbl: unknown): unknown {
   const m9 = (numberp(xaLblGetVal("rt_crc32c_hw", tbl)) ? (m8 | 512n) : m8);
   const m10 = (numberp(xaLblGetVal("rt_x64_wr_slow", tbl)) ? (m9 | 2048n) : m9);
   const m11 = (numberp(xaLblGetVal("m4b_detect_sse41", tbl)) ? (m10 | 4096n) : m10);
-  if (numberp(xaLblGetVal("m4b_detect_avx512vl_dq", tbl))) {
-    return (m11 | 8192n);
+  const m12 = (numberp(xaLblGetVal("m4b_detect_avx512vl_dq", tbl)) ? (m11 | 8192n) : m11);
+  const m13 = (numberp(xaLblGetVal("rt_x64_sys_time_ns", tbl)) ? (m12 | 16384n) : m12);
+  if (numberp(xaLblGetVal("rt_x64_u8_copy_fast", tbl))) {
+    return (m13 | 32768n);
   } else {
-    return m11;
+    return m13;
   }
 }
 

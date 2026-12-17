@@ -3886,25 +3886,8 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         } else {
             return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
         }
-    } else if (!(xaAirH2lStSzP(st0) != nil) &&
-        dst != nil &&
-        xaWordU8setWidth(cname) > 0 &&
-        xaListLen(args) == 4 &&
-        xaAirVOpTag(nth(1, args)) == "var" &&
-        xaAirVOpType(nth(1, args), valtbl) == "val" &&
-        xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirVOpType(nth(3, args), valtbl) == "val") {
-        let w = xaWordU8setWidth(cname)
-        let kv = xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec")
-        let ck = xaAirH2lConstNonnegIdx(
-            nth(2, args),
-            nil,
-            xaAirH2lConstFixnum(nth(2, args), valtbl, blocks),
-            268435450
-        )
-        let ki = (ck != nil || (xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)) != nil)
-        let kx = xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks)
-        return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
+    } else if (xaAirH2lWordU8mutP(cname, args, valtbl, dst, st0)) != nil {
+        return xaAirH2lWordEmitU8mut(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
     } else if (!(xaAirH2lStSzP(st0) != nil) &&
         cname == "rt_fbip_strbuf_push_byte" &&
         dst != nil &&

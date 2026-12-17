@@ -4493,9 +4493,11 @@ def xa_be_x64_sw_ft_pro_pure_p(xs):
             return None
 
 # local
-def xa_be_x64_sw_ft_inst_ok_p(ins):
+def xa_be_x64_sw_ft_inst_ok_p(ins, ext_p):
     op = head(ins)
-    if ((al_num_eq(op, 3) or al_num_eq(op, 136)) and al_num_eq(xa_list_len(ins), 4)):
+    if (al_truthy(ext_p) and al_equal(ins, [9, "rt_x64_wr_slow"])):
+        return True
+    elif ((al_num_eq(op, 3) or al_num_eq(op, 136)) and al_num_eq(xa_list_len(ins), 4)):
         b = nth(1, ins)
         d = nth(2, ins)
         src = nth(3, ins)
@@ -4525,7 +4527,10 @@ def xa_be_x64_sw_ft_inst_ok_p(ins):
         pi = xa_be_x64_sw_pure_info(ins, None)
         return (
             al_bool((not (pi is None))) and
-            (al_bool(al_num_eq((head(pi) & 61496), 0)) and al_bool(al_num_eq((tail(pi) & 61496), 0)))
+            (
+                al_bool(al_num_eq((head(pi) & (49208 if al_truthy(ext_p) else 61496)), 0)) and
+                al_bool(al_num_eq((tail(pi) & 61496), 0))
+            )
         )
 
 # local
@@ -4593,105 +4598,171 @@ def xa_be_x64_sw_ft_skip_epi(xs, nrest):
     else:
         return None
 
-# True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`.
+# True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry.
 # local
-def xa_be_x64_sw_ft_brs_outside_p(xs, lslow, pfx_lbls):
-    if (lslow in pfx_lbls):
-        return None
-    elif (xs is None):
+def xa_be_x64_sw_ft_ext_ok_p(xs, pfx_lbls, tails):
+    if (xs is None):
         return True
-    elif (al_eq(head(head(xs)), sym("ft-br")) and (nth(2, head(xs)) in pfx_lbls)):
-        return None
+    elif al_eq(head(head(xs)), sym("ft-br")):
+        tgt = nth(2, head(xs))
+        if (tgt in pfx_lbls):
+            return xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
+        else:
+            tt = tails.get(tgt)
+            return (
+                (
+                    xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
+                    if al_truthy(xa_be_x64_sw_ft_flags_dead_p(tt, tails, 4))
+                    else None
+                )
+                if (not (tt is None))
+                else None
+            )
     else:
-        return xa_be_x64_sw_ft_brs_outside_p(tail(xs), lslow, pfx_lbls)
+        return xa_be_x64_sw_ft_ext_ok_p(tail(xs), pfx_lbls, tails)
 
 # local
-def xa_be_x64_sw_ft_scan(xs, k, tails, pfx_acc, pfx_lbls):
-    if ((xs is None) or (k >= 32)):
+def xa_be_x64_sw_ft_scan(xs, k, tails, pfx_acc, pfx_lbls, ext_p):
+    if ((xs is None) or (k >= (96 if al_truthy(ext_p) else 32))):
         return None
     else:
         ins = head(xs)
         r1 = tail(xs)
         op = head(ins)
-        if (al_num_eq(op, 0) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
-            return xa_be_x64_sw_ft_scan(r1, k, tails, cons(ins, pfx_acc), map_put(pfx_lbls, nth(1, ins), True))
+        has_mv0 = ((al_bool((k > 0)) and al_equal(ins, [150, 224, 0])) if al_truthy(ext_p) else None)
+        epi0 = (
+            xa_be_x64_sw_ft_skip_epi((r1 if al_truthy(has_mv0) else xs), 0)
+            if (al_truthy(ext_p) and (k > 0))
+            else None
+        )
+        if ((not (epi0 is None)) and
+            al_truthy(xa_be_x64_sw_ft_no_ref_p(epi0, pfx_lbls)) and
+            al_truthy(xa_be_x64_sw_ft_ext_ok_p(pfx_acc, pfx_lbls, tails))):
+            return [reverse(pfx_acc), None, None, epi0, has_mv0, pfx_lbls]
+        elif (al_num_eq(op, 0) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+            return xa_be_x64_sw_ft_scan(r1, k, tails, cons(ins, pfx_acc), map_put(pfx_lbls, nth(1, ins), True), ext_p)
         elif (al_num_eq(op, 5) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins)))):
             tgt = nth(2, ins)
             has_lbl = (pairp(r1) and al_bool(al_num_eq(head(head(r1)), 0)))
             e0 = (tail(r1) if al_truthy(has_lbl) else r1)
             has_mv = (pairp(e0) and al_equal(head(e0), [150, 224, 0]))
-            epi_in = (tail(e0) if al_truthy(has_mv) else e0)
-            rem_after_epi = xa_be_x64_sw_ft_skip_epi(epi_in, 0)
+            rem_after_epi = xa_be_x64_sw_ft_skip_epi((tail(e0) if al_truthy(has_mv) else e0), 0)
             ttail = tails.get(tgt)
-            if ((not (rem_after_epi is None)) and
+            if (tgt in pfx_lbls):
+                return None
+            elif ((not (rem_after_epi is None)) and
                 (not (ttail is None)) and
                 al_truthy(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4)) and
                 al_truthy(xa_be_x64_sw_ft_no_ref_p((r1 if al_truthy(has_lbl) else rem_after_epi), pfx_lbls)) and
-                al_truthy(xa_be_x64_sw_ft_brs_outside_p(pfx_acc, tgt, pfx_lbls))):
-                return [reverse(pfx_acc), nth(1, ins), tgt, (r1 if al_truthy(has_lbl) else rem_after_epi), has_mv]
-            elif ((not (ttail is None)) and al_truthy(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4))):
-                return xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons([sym("ft-br"), nth(1, ins), tgt], pfx_acc), pfx_lbls)
+                al_truthy(xa_be_x64_sw_ft_ext_ok_p(pfx_acc, pfx_lbls, tails))):
+                return [
+                    reverse(pfx_acc),
+                    nth(1, ins),
+                    tgt,
+                    (r1 if al_truthy(has_lbl) else rem_after_epi),
+                    has_mv,
+                    pfx_lbls
+                ]
+            elif ((not (ttail is None)) and
+                (al_truthy(ext_p) or al_truthy(xa_be_x64_sw_ft_flags_dead_p(ttail, tails, 4)))):
+                return xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons([sym("ft-br"), nth(1, ins), tgt], pfx_acc), pfx_lbls, ext_p)
             else:
                 return None
-        elif al_truthy(xa_be_x64_sw_ft_inst_ok_p(ins)):
-            return xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(ins, pfx_acc), pfx_lbls)
+        elif al_truthy(xa_be_x64_sw_ft_inst_ok_p(ins, ext_p)):
+            return xa_be_x64_sw_ft_scan(r1, al_wrap((k + 1)), tails, cons(ins, pfx_acc), pfx_lbls, ext_p)
         else:
             return None
 
 # local
-def xa_be_x64_sw_ft_emit(xs, pro, cmod, pfx_acc, stubs_acc):
+def xa_be_x64_sw_ft_emit(xs, pro, pfx_lbls, cmod, pfx_acc, stubs_acc, seen_m):
     if (xs is None):
         return [reverse(pfx_acc), stubs_acc, cmod]
     else:
         ins = head(xs)
         if al_eq(head(ins), sym("ft-br")):
-            lp = xa_cmod_label(".Lswf_", cmod)
-            slbl = head(lp)
-            st1 = cons([7, nth(2, ins)], xa_rev_prepend(pro, cons([0, slbl], stubs_acc)))
-            return xa_be_x64_sw_ft_emit(tail(xs), pro, tail(lp), cons([5, nth(1, ins), slbl], pfx_acc), st1)
+            tgt = nth(2, ins)
+            if (tgt in pfx_lbls):
+                return xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons([5, nth(1, ins), tgt], pfx_acc), stubs_acc, seen_m)
+            elif stringp(seen_m.get(tgt)):
+                return xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons([5, nth(1, ins), seen_m.get(tgt)], pfx_acc), stubs_acc, seen_m)
+            else:
+                lp = xa_cmod_label(".Lswf_", cmod)
+                slbl = head(lp)
+                st1 = cons([7, tgt], xa_rev_prepend(pro, cons([0, slbl], stubs_acc)))
+                return xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, tail(lp), cons([5, nth(1, ins), slbl], pfx_acc), st1, map_put(seen_m, tgt, slbl))
         else:
-            return xa_be_x64_sw_ft_emit(tail(xs), pro, cmod, cons(ins, pfx_acc), stubs_acc)
+            return xa_be_x64_sw_ft_emit(tail(xs), pro, pfx_lbls, cmod, cons(ins, pfx_acc), stubs_acc, seen_m)
 
 def xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod):
-    if (al_truthy(xa_be_x64_fr_counted_p(fr)) or
+    win64_p = (xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)) if (not (cmod is None)) else None)
+    rt_p = (
+        (
+            (
+                (string_eq_at(nth(1, head(pre_pro)), 0, "rt_") if stringp(nth(1, head(pre_pro))) else None)
+                if al_num_eq(head(head(pre_pro)), 0)
+                else None
+            )
+            if pairp(head(pre_pro))
+            else None
+        )
+        if pairp(pre_pro)
+        else None
+    )
+    ext_p = (
+        (
+            (
+                al_bool((not al_truthy(xa_cmod_opt_size_p(cmod)))) and
+                (al_bool((not al_truthy(win64_p))) and al_bool((not al_truthy(rt_p))))
+            )
+            if al_truthy(xa_cmod_o2_p(cmod))
+            else None
+        )
+        if (not (cmod is None))
+        else None
+    )
+    if (((not al_truthy(ext_p)) and al_truthy(xa_be_x64_fr_counted_p(fr))) or
         (not al_num_eq(spill_m, 0)) or
         (xa_list_len(pro) > 16) or
         (not al_truthy(xa_be_x64_sw_ft_pro_pure_p(pro)))):
         return cons(ir, cmod)
     else:
         tails = xa_be_x64_sw_local_tails(rest, {})
-        sc = xa_be_x64_sw_ft_scan(rest, 0, tails, None, {})
+        sc = xa_be_x64_sw_ft_scan(rest, 0, tails, None, {}, ext_p)
         if (sc is None):
             return cons(ir, cmod)
         else:
-            em = xa_be_x64_sw_ft_emit(nth(0, sc), pro, cmod, None, None)
+            em = xa_be_x64_sw_ft_emit(nth(0, sc), pro, nth(5, sc), cmod, None, None, {})
             pfx = nth(0, em)
             stubs = reverse(nth(1, em))
             cmod1 = nth(2, em)
-            win64_p = (xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)) if (not (cmod is None)) else None)
-            if (al_truthy(win64_p) and (not (stubs is None))):
+            cc = nth(1, sc)
+            if ((al_truthy(win64_p) and (not (stubs is None))) or
+                (al_truthy(xa_be_x64_fr_counted_p(fr)) and (stubs is None) and (cc is None))):
                 return cons(ir, cmod)
             else:
-                cc = nth(1, sc)
                 lslow = nth(2, sc)
                 rem = nth(3, sc)
                 has_mv = nth(4, sc)
-                lp = xa_cmod_label(".Lswp_", cmod1)
-                plbl = head(lp)
-                cmod2 = tail(lp)
-                fall_ok = (pairp(rem) and al_equal(head(rem), [0, lslow]))
-                slow_hdr = (
-                    cons([0, plbl], pro)
-                    if al_truthy(fall_ok)
-                    else xa_append_fast(cons([0, plbl], pro), [[7, lslow]])
-                )
-                ret_seq = ([[5, cc, plbl], [150, 224, 0], [21]] if al_truthy(has_mv) else [[5, cc, plbl], [21]])
                 tail1 = (rem if (stubs is None) else xa_append_fast(rem, stubs))
-                ir1 = xa_append_fast(
-                    pre_pro,
-                    xa_append_fast(pfx, xa_append_fast(ret_seq, xa_append_fast(slow_hdr, tail1)))
-                )
-                return cons(ir1, cmod2)
+                if (cc is None):
+                    ret_seq = ([[150, 224, 0], [21]] if al_truthy(has_mv) else [[21]])
+                    return cons(xa_append_fast(pre_pro, xa_append_fast(pfx, xa_append_fast(ret_seq, tail1))), cmod1)
+                else:
+                    lp = xa_cmod_label(".Lswp_", cmod1)
+                    plbl = head(lp)
+                    slow_hdr = (
+                        cons([0, plbl], pro)
+                        if (pairp(rem) and al_equal(head(rem), [0, lslow]))
+                        else xa_append_fast(cons([0, plbl], pro), [[7, lslow]])
+                    )
+                    ret_seq = ([[5, cc, plbl], [150, 224, 0], [21]] if al_truthy(has_mv) else [[5, cc, plbl], [21]])
+                    return cons(
+                        xa_append_fast(
+                            pre_pro,
+                            xa_append_fast(pfx, xa_append_fast(ret_seq, xa_append_fast(slow_hdr, tail1)))
+                        ),
+                        tail(lp)
+                    )
 
 # True when `a` is defined by `(l.add x y)` where one operand equals `b` and `srng` proves both `x, y >= 0`
 # with `hi(x) + hi(y) <= 2^63 - 1` (no unsigned 64-bit wrap), so `(l.ult a b)` is statically `'false`.

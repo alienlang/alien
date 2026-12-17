@@ -4107,11 +4107,30 @@ function xaAirRtPalVdsoClock(): unknown {
           sym("$x9"),
           [sym("fn"), [sym("call"), "rt_pal_vdso_lookup", [sym("call"), "rt_pal_vdso_ehdr"]]],
           [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("entry")],
-            0n,
-            [sym("$x13"), sym("fn"), -2n, sym("fn")]
+            sym("let"),
+            [[sym("pub"), sym("i64"), [sym("$x13"), sym("fn"), -2n, sym("fn")]]],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("entry")], 0n, sym("pub")],
+            [
+              sym("impl"),
+              [
+                sym("static"),
+                [
+                  sym("impl"),
+                  [
+                    sym("x86-64"),
+                    [
+                      sym("store-rel"),
+                      sym("i64"),
+                      [sym("i64->ptr"), [sym("sym-addr"), "rt_vdso_clock_fn"]],
+                      0n,
+                      sym("pub")
+                    ]
+                  ],
+                  [sym("portable"), [sym("progn")]]
+                ]
+              ],
+              [sym("portable"), [sym("progn")]]
+            ]
           ],
           [sym("ret"), sym("fn")]
         ]
@@ -4178,7 +4197,7 @@ function xaAirRtPalVdsoClock(): unknown {
                       [
                         sym("val->i64"),
                         [
-                          sym("call-clo"),
+                          sym("call-clo-raw"),
                           [sym("i64->val"), [sym("or"), sym("clo"), 4n]],
                           [sym("i64->val"), sym("clk")],
                           [sym("i64->val"), sym("ts_i")]
@@ -4203,7 +4222,12 @@ function xaAirRtPalVdsoClock(): unknown {
       null,
       sym("->"),
       [sym("val")],
-      [sym("call-void"), "rt_w1s_chk_cap", 1n],
+      [sym("attrs"), sym("noguard"), sym("sv-nomv")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("call-void"), "rt_w1s_chk_cap", 1n]
+      ],
       [
         sym("let"),
         [[sym("tot"), sym("i64"), 0n]],
@@ -4223,6 +4247,14 @@ function xaAirRtPalVdsoClock(): unknown {
               [
                 sym("$x9"),
                 [sym("sec"), [sym("$x6"), sym("ts-i"), 0n], sym("ns"), [sym("$x6"), sym("ts-i"), 8n]],
+                [
+                  sym("if"),
+                  [sym("and"), [sym("u<"), sym("sec"), 1152921504n], [sym("u<"), sym("ns"), 1000000000n]],
+                  [
+                    sym("ret"),
+                    [sym("fix-word"), [sym("shl"), [sym("+"), [sym("*"), sym("sec"), 1000000000n], sym("ns")], 3n]]
+                  ]
+                ],
                 [
                   sym("if"),
                   [

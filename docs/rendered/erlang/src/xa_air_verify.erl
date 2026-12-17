@@ -3750,14 +3750,19 @@ xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, 
                                                 Errs
                                             );
                                             false -> case al_truthy(xa_air_v_extra_typing_op_p(Opstr)) of
-                                                true -> case al_truthy(xa_air_v_extra_typing_p(
-                                                    Opstr,
-                                                    xa_air_inst_args(Inst),
-                                                    xa_air_inst_dsts(Inst),
-                                                    Valtbl,
-                                                    DataMap,
-                                                    FnMap
-                                                )) of
+                                                true -> case (al_truthy(xa_air_v_extra_typing_p(
+                                                        Opstr,
+                                                        xa_air_inst_args(Inst),
+                                                        xa_air_inst_dsts(Inst),
+                                                        Valtbl,
+                                                        DataMap,
+                                                        FnMap
+                                                    )) andalso
+                                                    ((not (Opstr =:= "call.clo")) orelse
+                                                        (not al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Inst), "raw-direct"))) orelse
+                                                        (al_truthy(PrivP) andalso
+                                                            (xa_list_len(al_cdr(xa_air_inst_args(Inst))) =< 6) andalso
+                                                            (xa_list_len(xa_air_inst_dsts(Inst)) =< 1)))) of
                                                     true ->
                                                         case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
                                                             true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);

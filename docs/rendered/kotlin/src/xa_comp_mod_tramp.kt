@@ -2091,12 +2091,14 @@ fun xaAirM4bTrampolineIrMask(mask: Any?): Any? {
         }
     }
     val a9 = if (crcP != null) xaRtCrc32cHwOnto(a8) else xaRtCrc32cDetectOnto(a8)
-    return reverse(a9)
+    val a10 = if (!((mask and 16384L) == 0L)) xaRtX64SysTimeNsOnto(a9) else a9
+    val a11 = if (!((mask and 32768L) == 0L)) xaRtX64U8CopyAvx512Onto(a10) else a10
+    return reverse(a11)
 }
 
 // Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 fun xaAirM4bTrampolineIrOpts(cliMainP: Any?): Any? {
-    return xaAirM4bTrampolineIrMask(if (cliMainP != null) 7167L else 7166L)
+    return xaAirM4bTrampolineIrMask(if (cliMainP != null) 64511L else 64510L)
 }
 
 // General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

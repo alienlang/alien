@@ -1089,7 +1089,11 @@ func xaAcrCStage2Rt(uRefs any, cmod0b any, bcloRefs0 any) any {
 	rtRforms := nth(1, raw)
 	rtFnLblMap := nth(3, raw)
 	cliMainP := xaAirM4bMainExportP(cmod0b)
-	tramp := xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), nil, nil)
+	tramp := xaAcrCGcRunGateX64(
+		xaAirM4bTrampolineIrMask((func() any { if alTruthy(cliMainP) { return 15359 }; return 15358 }() | (xaAirM4bTrampMaskFromKept(cliMainP, nth(4, raw), uRefs, bcloRefs0) & 32768))),
+		nil,
+		nil,
+	)
 	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(xaElfCodeOff(), nil))
 	stubs := xaAirM4bNonjitStubsIr(nth(4, raw))
 	sst1 := func() any { if (stubs == nil) { return sst1a }; return xaStreamAddIr(stubs, 4194304, sst1a) }()
@@ -3031,12 +3035,21 @@ func xaAcrX64ShaniTrampIr(t2 any, rtMod any, optFns any, userLfuncs any) any {
 			return t2b
 		}
 	}()
+	t2c1 := func() any {
+		if ((!(xaAirRtInListP("rt_x64_u8_copy_avx512", refs) == nil)) ||
+			(!(xaAirRtInListP("rt_x64_u8_copy_fast", refs) == nil)) ||
+			(!(xaAirRtInListP("rt_w1f_u8_copy_fast", refs) == nil))) {
+			return xaRtX64U8CopyAvx512Onto(t2c0)
+		} else {
+			return t2c0
+		}
+	}()
 	t2c := func() any {
 		if ((!(xaAirRtInListP("rt_x64_detect_sse41", refs) == nil)) ||
 			(!(xaAirRtInListP("rt_x64_detect_sha_ni", refs) == nil))) {
-			return xaRtX64DetectSse41Onto(t2c0)
+			return xaRtX64DetectSse41Onto(t2c1)
 		} else {
-			return t2c0
+			return t2c1
 		}
 	}()
 	if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) ||

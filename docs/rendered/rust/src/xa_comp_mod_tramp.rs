@@ -2059,12 +2059,14 @@ pub fn xa_air_m4b_trampoline_ir_mask(mask: Val) -> Val {
         }
     } });
     let a9 = (if al_truthy(&(crc_p)) { xa_rt_crc32c_hw_onto(a8) } else { xa_rt_crc32c_detect_onto(a8) });
-    reverse(a9)
+    let a10 = (if (!((mask & 16384) == 0)) { xa_rt_x64_sys_time_ns_onto(a9) } else { a9 });
+    let a11 = (if (!((mask & 32768) == 0)) { xa_rt_x64_u8_copy_avx512_onto(a10) } else { a10 });
+    reverse(a11)
 }
 
 /// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 pub fn xa_air_m4b_trampoline_ir_opts(cli_main_p: Val) -> Val {
-    xa_air_m4b_trampoline_ir_mask((if al_truthy(&(cli_main_p)) { 7167 } else { 7166 }))
+    xa_air_m4b_trampoline_ir_mask((if al_truthy(&(cli_main_p)) { 64511 } else { 64510 }))
 }
 
 /// General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

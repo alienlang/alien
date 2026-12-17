@@ -650,10 +650,11 @@ private fun xavAmirRtCoreAllowP(lbl: String): Boolean {
                     lbl == "rt_w1d_hash_seed" ||
                     lbl == "rt_w1d_u64_to_val" ||
                     lbl == "rt_w1d_i64_to_val" ||
-                    lbl == "rt_w1d_val_to_low_u64")
+                    lbl == "rt_w1d_val_to_low_u64" ||
+                    lbl == "rt_w1f_u8_copy_fast")
             }
             120L -> {
-                return lbl == "rt_x64_wr_slow"
+                return (lbl == "rt_x64_wr_slow" || lbl == "rt_x64_u8_copy_fast" || lbl == "rt_x64_sys_time_ns")
             }
             else -> {
                 return null
@@ -2607,6 +2608,7 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_freeze_const_globals" ||
             tgt == "rt_gc_entry" ||
             tgt == "rt_x64_wr_slow" ||
+            tgt == "rt_x64_sys_time_ns" ||
             tgt == "rt_prim_oob" ||
             tgt == "rt_prim_oob_val" ||
             tgt == "rt_fma_soft_f64" ||
@@ -2684,7 +2686,9 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_str_range_to_sym" ||
             tgt == "rt_crc32c_hw" ||
             tgt == "rt_sha256_blocks_shani" ||
-            tgt == "rt_sha1_blocks_shani") -> {
+            tgt == "rt_sha1_blocks_shani" ||
+            tgt == "rt_w1f_u8_copy_fast" ||
+            tgt == "rt_x64_u8_copy_fast") -> {
             return 3L
         }
         (tgt == "rt_map_get_str_range" || tgt == "rt_str_range_eq" || tgt == "rt_clone_thread") -> {

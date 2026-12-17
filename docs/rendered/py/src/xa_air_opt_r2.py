@@ -4386,11 +4386,11 @@ def xa_air_r2u64_must_trap_int(wl, blocks: list[Any], blkidx, trap_nm, fuel: int
                 else:
                     return None
 
-# Sub-pass 1 reverse-RPO loop redirecting proven-trapping `i64-vec-ref` overflow edges to `(trap int)`.
+# Sub-pass 1 reverse-RPO loop collecting rewritten blocks in sparse `rep-m` (O(n) single merge at end).
 # local
-def xa_air_r2u64_tf_loop(rev_rpo, blocks: list[Any], blkidx, inst_tgts, fact_m, chg):
+def xa_air_r2u64_tf_loop(rev_rpo, blocks: list[Any], blkidx, inst_tgts, fact_m, rep_m):
     if (rev_rpo is None):
-        return cons(blocks, chg)
+        return rep_m
     else:
         b = head(rev_rpo)
         dm = xa_air_r2u64_match_diamond(blocks, b, blkidx, inst_tgts, fact_m)
@@ -4403,7 +4403,7 @@ def xa_air_r2u64_tf_loop(rev_rpo, blocks: list[Any], blkidx, inst_tgts, fact_m, 
             )(xa_air_v_param_name(nth(nth(4, dm), xa_air_blk_params(al_vec_ref(blocks, nth(3, dm))))))
         )
         if (tnm is None):
-            return xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, chg)
+            return xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, rep_m)
         else:
             blk = al_vec_ref(blocks, b)
             tm = xa_air_blk_term(blk)
@@ -4421,7 +4421,7 @@ def xa_air_r2u64_tf_loop(rev_rpo, blocks: list[Any], blkidx, inst_tgts, fact_m, 
                 ),
                 xa_air_blk_attrs(blk)
             )
-            return xa_air_r2u64_tf_loop(tail(rev_rpo), xa_air_opt_h_merge_blks(blocks, 0, al_len(blocks), map_put({}, b, nblk), None), blkidx, inst_tgts, fact_m, True)
+            return xa_air_r2u64_tf_loop(tail(rev_rpo), blocks, blkidx, inst_tgts, fact_m, map_put(rep_m, b, nblk))
 
 # Sub-pass 1: redirects `i64-vec-ref` 61-bit overflow edges directly to `(trap (sym int))` when every path inevitably traps `int`.
 # local
@@ -4433,11 +4433,11 @@ def xa_air_r2u64_trap_fold_fn(fn):
     else:
         blkidx = xa_air_fn_blkidx(fn)
         pri = xa_air_opt_blks_pri(blocks, blkidx)
-        r = xa_air_r2u64_tf_loop(reverse(nth(1, pri)), blocks, blkidx, xa_air_dbp_inst_tgts_blks(blocks, 0, nb, {}), xa_air_uiv_fact_refs(fn, blocks, 0, nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), {})), None)
-        if (not al_truthy(tail(r))):
+        rep_m = xa_air_r2u64_tf_loop(reverse(nth(1, pri)), blocks, blkidx, xa_air_dbp_inst_tgts_blks(blocks, 0, nb, {}), xa_air_uiv_fact_refs(fn, blocks, 0, nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), {})), {})
+        if al_num_eq(al_len(rep_m), 0):
             return fn
         else:
-            return xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(fn, head(r))))
+            return xa_air_opt_drop_dead_bp_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(fn, xa_air_opt_h_merge_blks(blocks, 0, nb, rep_m, None))))
 
 # Collects syntactic incoming edges `(from-bid . blk-ref-args)` per target block id from terminator ops.
 # local

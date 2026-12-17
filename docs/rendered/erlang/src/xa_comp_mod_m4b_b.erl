@@ -315,14 +315,21 @@ xa_air_m4b_stage2_rt_prep_tbl(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitN
     end,
     CliMainP = case (not al_truthy(UsesJitP)) of true -> xa_air_m4b_main_export_p(Cmod0b); false -> nil end,
     TrampIr = case (al_truthy(CompactP) andalso (not al_truthy(UsesJitP))) of
-        true ->
-            xa_air_m4b_trampoline_ir_mask(
-                (xa_air_m4b_tramp_mask_from_kept(CliMainP, RtKept, URefs, BcloRefs0) bor case al_truthy(xa_cmod_o2_p(Cmod0b)) of
-                    true -> 8192;
-                    false -> 0
-                end)
-            );
-        false -> xa_air_m4b_trampoline_ir_opts(CliMainP)
+        true -> xa_air_m4b_trampoline_ir_mask(
+            (xa_air_m4b_tramp_mask_from_kept(CliMainP, RtKept, URefs, BcloRefs0) bor case al_truthy(xa_cmod_o2_p(Cmod0b)) of
+                true -> 8192;
+                false -> 0
+            end)
+        );
+        false -> case al_truthy(UsesJitP) of
+            true -> xa_air_m4b_trampoline_ir_opts(CliMainP);
+            false -> xa_air_m4b_trampoline_ir_mask(
+                (case al_truthy(CliMainP) of
+                    true -> 15359;
+                    false -> 15358
+                end bor (xa_air_m4b_tramp_mask_from_kept(CliMainP, RtKept, URefs, BcloRefs0) band 49152))
+            )
+        end
     end,
     Sst1a = xa_stream_add_ir(
         TrampIr,
