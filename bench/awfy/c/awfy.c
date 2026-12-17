@@ -1,6 +1,8 @@
-// Self-contained faithful C11 implementation of the 11 Are We Fast Yet benchmarks
-// (adapted from smarr/are-we-fast-yet, MIT license).
+// Self-contained faithful C11 implementation of all 14 Are We Fast Yet benchmarks
+// plus fairness diagnostic variants (StorageArena, StorageArenaUnzero, PermuteNoFold,
+// MicroIntLoop, MicroArrXform; adapted from smarr/are-we-fast-yet, MIT license).
 // Compile: clang -O3 -ffp-contract=off -std=c11 bench/awfy/c/awfy.c -lm -o awfy_c
+// Or GCC:  gcc   -O3 -ffp-contract=off -std=c11 bench/awfy/c/awfy.c -lm -o awfy_c
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -11,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "rap_payload.h"
 
 typedef struct {
   int32_t seed;
@@ -903,6 +907,1137 @@ static bool run_deltablue(int32_t n) {
   return ok;
 }
 
+// Diagnostic: Permute with non-constant depth preventing GCC IPA-CP recursive constant folding
+static bool run_permute_nofold(int32_t inner) {
+  bool ok = true;
+  for (int32_t it = 0; it < inner; ++it) {
+    PermuteSolver p = {0, {0, 0, 0, 0, 0, 0}};
+    volatile int32_t pn = 6;
+    permute_rec(&p, pn);
+    ok = ok && (p.count == 8660);
+  }
+  return ok;
+}
+
+// Diagnostic: Storage with a simple bump-pointer arena (bulk reset per tree)
+typedef struct {
+  ArrayTree *base;
+  size_t pos;
+  size_t cap;
+} StorageArenaBuf;
+
+static volatile uintptr_t g_storage_arena_sink = 0;
+
+static inline ArrayTree *storage_arena_alloc(StorageArenaBuf *a, size_t n, bool zero) {
+  if (__builtin_expect(a->pos + n > a->cap, 0)) abort();
+  ArrayTree *p = a->base + a->pos;
+  a->pos += n;
+  if (zero) memset(p, 0, n * sizeof(ArrayTree));
+  return p;
+}
+
+static ArrayTree *build_tree_arena(int32_t depth, SomRandom *rng, int32_t *count,
+                                   StorageArenaBuf *a, bool zero_leaf) {
+  *count += 1;
+  if (depth == 1) {
+    int32_t n = (rng_next(rng) % 10) + 1;
+    return storage_arena_alloc(a, (size_t)n, zero_leaf);
+  }
+  ArrayTree *arr = storage_arena_alloc(a, 4, false);
+  for (int i = 0; i < 4; ++i) {
+    arr[i].children = build_tree_arena(depth - 1, rng, count, a, zero_leaf);
+  }
+  return arr;
+}
+
+static bool run_storage_arena(int32_t inner, bool zero_leaf) {
+  const size_t cap = 65536;
+  StorageArenaBuf a = {(ArrayTree *)malloc(cap * sizeof(ArrayTree)), 0, cap};
+  bool ok = true;
+  for (int32_t it = 0; it < inner; ++it) {
+    a.pos = 0;
+    SomRandom rng = {74755};
+    int32_t count = 0;
+    ArrayTree *t = build_tree_arena(7, &rng, &count, &a, zero_leaf);
+    g_storage_arena_sink ^= (uintptr_t)t + (uintptr_t)t[0].children;
+    ok = ok && (count == 5461);
+  }
+  free(a.base);
+  return ok;
+}
+
+// 12. CD (Collision Detector) -- Matched flat-arena Red-Black Tree C11 port
+typedef struct {
+  int32_t left, right, parent, color; // 0=B, 1=R
+  int32_t key;
+  double x, y, z;
+} CdIRbtNode;
+
+typedef struct {
+  CdIRbtNode *nodes;
+  int32_t root, n_nodes, cap;
+} CdIRbt;
+
+static void cd_irbt_init(CdIRbt *t, int32_t cap) {
+  t->cap = cap + 4;
+  t->nodes = (CdIRbtNode *)calloc((size_t)(t->cap + 1), sizeof(CdIRbtNode));
+  t->root = 0;
+  t->n_nodes = 0;
+}
+
+static void cd_irbt_free(CdIRbt *t) { free(t->nodes); }
+
+static void cd_irbt_grow(CdIRbt *t) {
+  int32_t nc = t->cap * 2;
+  t->nodes = (CdIRbtNode *)realloc(t->nodes, (size_t)(nc + 1) * sizeof(CdIRbtNode));
+  t->cap = nc;
+}
+
+static void cd_irbt_rot_left(CdIRbt *t, int32_t x) {
+  CdIRbtNode *ns = t->nodes;
+  int32_t y = ns[x].right;
+  ns[x].right = ns[y].left;
+  if (ns[y].left) ns[ns[y].left].parent = x;
+  ns[y].parent = ns[x].parent;
+  if (!ns[x].parent) t->root = y;
+  else if (x == ns[ns[x].parent].left) ns[ns[x].parent].left = y;
+  else ns[ns[x].parent].right = y;
+  ns[y].left = x;
+  ns[x].parent = y;
+}
+
+static void cd_irbt_rot_right(CdIRbt *t, int32_t y) {
+  CdIRbtNode *ns = t->nodes;
+  int32_t x = ns[y].left;
+  ns[y].left = ns[x].right;
+  if (ns[x].right) ns[ns[x].right].parent = y;
+  ns[x].parent = ns[y].parent;
+  if (!ns[y].parent) t->root = x;
+  else if (y == ns[ns[y].parent].left) ns[ns[y].parent].left = x;
+  else ns[ns[y].parent].right = x;
+  ns[x].right = y;
+  ns[y].parent = x;
+}
+
+static int32_t cd_irbt_put(CdIRbt *t, int32_t key, double x, double y, double z,
+                           bool *was_new, double *ox, double *oy, double *oz) {
+  if (t->n_nodes + 1 >= t->cap) cd_irbt_grow(t);
+  CdIRbtNode *ns = t->nodes;
+  int32_t p = 0, cur = t->root;
+  while (cur) {
+    p = cur;
+    if (key < ns[cur].key) cur = ns[cur].left;
+    else if (key > ns[cur].key) cur = ns[cur].right;
+    else {
+      *was_new = false;
+      *ox = ns[cur].x; *oy = ns[cur].y; *oz = ns[cur].z;
+      ns[cur].x = x; ns[cur].y = y; ns[cur].z = z;
+      return cur;
+    }
+  }
+  int32_t zid = ++t->n_nodes;
+  ns[zid] = (CdIRbtNode){0, 0, p, 1, key, x, y, z};
+  if (!p) t->root = zid;
+  else if (key < ns[p].key) ns[p].left = zid;
+  else ns[p].right = zid;
+  *was_new = true;
+  *ox = x; *oy = y; *oz = z;
+  int32_t n = zid;
+  while (n != t->root && ns[ns[n].parent].color == 1) {
+    int32_t par = ns[n].parent;
+    int32_t gp = ns[par].parent;
+    if (par == ns[gp].left) {
+      int32_t u = ns[gp].right;
+      if (u && ns[u].color == 1) {
+        ns[par].color = 0; ns[u].color = 0; ns[gp].color = 1; n = gp;
+      } else {
+        if (n == ns[par].right) {
+          n = par; cd_irbt_rot_left(t, n); par = ns[n].parent; gp = ns[par].parent;
+        }
+        ns[par].color = 0; ns[gp].color = 1; cd_irbt_rot_right(t, gp);
+      }
+    } else {
+      int32_t u = ns[gp].left;
+      if (u && ns[u].color == 1) {
+        ns[par].color = 0; ns[u].color = 0; ns[gp].color = 1; n = gp;
+      } else {
+        if (n == ns[par].left) {
+          n = par; cd_irbt_rot_right(t, n); par = ns[n].parent; gp = ns[par].parent;
+        }
+        ns[par].color = 0; ns[gp].color = 1; cd_irbt_rot_left(t, gp);
+      }
+    }
+  }
+  ns[t->root].color = 0;
+  return zid;
+}
+
+static int32_t cd_irbt_find(const CdIRbt *t, int32_t key) {
+  const CdIRbtNode *ns = t->nodes;
+  int32_t cur = t->root;
+  while (cur) {
+    if (key < ns[cur].key) cur = ns[cur].left;
+    else if (key > ns[cur].key) cur = ns[cur].right;
+    else return cur;
+  }
+  return 0;
+}
+
+static int32_t cd_irbt_min(const CdIRbt *t, int32_t x) {
+  if (!x) return 0;
+  while (t->nodes[x].left) x = t->nodes[x].left;
+  return x;
+}
+
+static int32_t cd_irbt_succ(const CdIRbt *t, int32_t x) {
+  const CdIRbtNode *ns = t->nodes;
+  if (ns[x].right) return cd_irbt_min(t, ns[x].right);
+  int32_t p = ns[x].parent;
+  while (p && x == ns[p].right) { x = p; p = ns[p].parent; }
+  return p;
+}
+
+typedef struct {
+  int32_t left, right, parent, color;
+  double kx, ky;
+  int32_t head, tail, count;
+} CdVRbtNode;
+
+typedef struct {
+  int32_t mid, next;
+} CdVListNode;
+
+typedef struct {
+  CdVRbtNode *nodes;
+  int32_t root, n_nodes, cap;
+  CdVListNode *list;
+  int32_t n_list, lcap;
+} CdVRbt;
+
+static void cd_vrbt_init(CdVRbt *t, int32_t cap, int32_t lcap) {
+  t->cap = cap + 4;
+  t->lcap = lcap + 4;
+  t->nodes = (CdVRbtNode *)malloc((size_t)(t->cap + 1) * sizeof(CdVRbtNode));
+  t->list = (CdVListNode *)malloc((size_t)(t->lcap + 1) * sizeof(CdVListNode));
+  t->root = 0;
+  t->n_nodes = 0;
+  t->n_list = 0;
+}
+
+static void cd_vrbt_free(CdVRbt *t) { free(t->nodes); free(t->list); }
+
+static inline int cd_v2_cmp(double ax, double ay, double bx, double by) {
+  if (ax < bx) return -1;
+  if (ax > bx) return 1;
+  if (ay < by) return -1;
+  if (ay > by) return 1;
+  return 0;
+}
+
+static void cd_vrbt_rot_left(CdVRbt *t, int32_t x) {
+  CdVRbtNode *ns = t->nodes;
+  int32_t y = ns[x].right;
+  ns[x].right = ns[y].left;
+  if (ns[y].left) ns[ns[y].left].parent = x;
+  ns[y].parent = ns[x].parent;
+  if (!ns[x].parent) t->root = y;
+  else if (x == ns[ns[x].parent].left) ns[ns[x].parent].left = y;
+  else ns[ns[x].parent].right = y;
+  ns[y].left = x;
+  ns[x].parent = y;
+}
+
+static void cd_vrbt_rot_right(CdVRbt *t, int32_t y) {
+  CdVRbtNode *ns = t->nodes;
+  int32_t x = ns[y].left;
+  ns[y].left = ns[x].right;
+  if (ns[x].right) ns[ns[x].right].parent = y;
+  ns[x].parent = ns[y].parent;
+  if (!ns[y].parent) t->root = x;
+  else if (y == ns[ns[y].parent].left) ns[ns[y].parent].left = x;
+  else ns[ns[y].parent].right = x;
+  ns[x].right = y;
+  ns[y].parent = x;
+}
+
+static int32_t cd_vrbt_put(CdVRbt *t, double kx, double ky, bool *was_new) {
+  if (t->n_nodes + 1 >= t->cap) {
+    t->cap *= 2;
+    t->nodes = (CdVRbtNode *)realloc(t->nodes, (size_t)(t->cap + 1) * sizeof(CdVRbtNode));
+  }
+  CdVRbtNode *ns = t->nodes;
+  int32_t p = 0, cur = t->root;
+  int c = 0;
+  while (cur) {
+    p = cur;
+    c = cd_v2_cmp(kx, ky, ns[cur].kx, ns[cur].ky);
+    if (c < 0) cur = ns[cur].left;
+    else if (c > 0) cur = ns[cur].right;
+    else { *was_new = false; return cur; }
+  }
+  int32_t z = ++t->n_nodes;
+  ns[z] = (CdVRbtNode){0, 0, p, 1, kx, ky, 0, 0, 0};
+  if (!p) t->root = z;
+  else if (c < 0) ns[p].left = z;
+  else ns[p].right = z;
+  *was_new = true;
+  int32_t n = z;
+  while (n != t->root && ns[ns[n].parent].color == 1) {
+    int32_t par = ns[n].parent, gp = ns[par].parent;
+    if (par == ns[gp].left) {
+      int32_t u = ns[gp].right;
+      if (u && ns[u].color == 1) {
+        ns[par].color = 0; ns[u].color = 0; ns[gp].color = 1; n = gp;
+      } else {
+        if (n == ns[par].right) {
+          n = par; cd_vrbt_rot_left(t, n); par = ns[n].parent; gp = ns[par].parent;
+        }
+        ns[par].color = 0; ns[gp].color = 1; cd_vrbt_rot_right(t, gp);
+      }
+    } else {
+      int32_t u = ns[gp].left;
+      if (u && ns[u].color == 1) {
+        ns[par].color = 0; ns[u].color = 0; ns[gp].color = 1; n = gp;
+      } else {
+        if (n == ns[par].left) {
+          n = par; cd_vrbt_rot_right(t, n); par = ns[n].parent; gp = ns[par].parent;
+        }
+        ns[par].color = 0; ns[gp].color = 1; cd_vrbt_rot_left(t, gp);
+      }
+    }
+  }
+  ns[t->root].color = 0;
+  return z;
+}
+
+static inline void cd_vrbt_append(CdVRbt *t, int32_t vid, int32_t mid) {
+  if (t->n_list + 1 >= t->lcap) {
+    t->lcap *= 2;
+    t->list = (CdVListNode *)realloc(t->list, (size_t)(t->lcap + 1) * sizeof(CdVListNode));
+  }
+  int32_t e = ++t->n_list;
+  t->list[e] = (CdVListNode){mid, 0};
+  CdVRbtNode *nd = &t->nodes[vid];
+  if (!nd->head) nd->head = nd->tail = e;
+  else { t->list[nd->tail].next = e; nd->tail = e; }
+  nd->count++;
+}
+
+static inline double cd_voxel_coord(double v) {
+  double r = (double)((int64_t)(v / 2.0)) * 2.0;
+  if (r > v) r -= 2.0;
+  return r;
+}
+
+static inline bool cd_is_in_voxel(double vx, double vy, double x0, double y0, double x1, double y1) {
+  if (vx > 1000.0 || vx < 0.0 || vy > 1000.0 || vy < 0.0) return false;
+  double xv = x1 - x0, yv = y1 - y0;
+  if (xv == 0.0) {
+    if (!(vx <= x0 + 0.5 && x0 - 0.5 <= vx + 2.0)) return false;
+    if (yv == 0.0) return vy <= y0 + 0.5 && y0 - 0.5 <= vy + 2.0;
+    double ay = (vy - 0.5 - y0) / yv, by = (vy + 2.5 - y0) / yv;
+    double loy = yv < 0.0 ? by : ay, hiy = yv < 0.0 ? ay : by;
+    return loy <= 1.0 && 0.0 <= hiy;
+  }
+  double ax = (vx - 0.5 - x0) / xv, bx = (vx + 2.5 - x0) / xv;
+  double lox = xv < 0.0 ? bx : ax, hix = xv < 0.0 ? ax : bx;
+  if (!(lox <= 1.0 && 0.0 <= hix)) return false;
+  if (yv == 0.0) return vy <= y0 + 0.5 && y0 - 0.5 <= vy + 2.0;
+  double ay = (vy - 0.5 - y0) / yv, by = (vy + 2.5 - y0) / yv;
+  double loy = yv < 0.0 ? by : ay, hiy = yv < 0.0 ? ay : by;
+  return loy <= 1.0 && 0.0 <= hiy && loy <= hix && lox <= hiy;
+}
+
+typedef struct { double ox, oy, oz, nx, ny, nz; } CdMotion;
+
+static inline bool cd_find_intersection(const CdMotion *m1, const CdMotion *m2,
+                                        double *rx, double *ry, double *rz) {
+  double v1x = m1->nx - m1->ox, v1y = m1->ny - m1->oy, v1z = m1->nz - m1->oz;
+  double v2x = m2->nx - m2->ox, v2y = m2->ny - m2->oy, v2z = m2->nz - m2->oz;
+  double dvx = v2x - v1x, dvy = v2y - v1y, dvz = v2z - v1z;
+  double a = dvx * dvx + dvy * dvy + dvz * dvz;
+  if (a != 0.0) {
+    double ix = m2->ox - m1->ox, iy = m2->oy - m1->oy, iz = m2->oz - m1->oz;
+    double b = 2.0 * (dvx * ix + dvy * iy + dvz * iz);
+    double c = (ix * ix + iy * iy + iz * iz) - 1.0;
+    double disc = b * b - 4.0 * a * c;
+    if (disc < 0.0) return false;
+    double sd = sqrt(disc);
+    double t1 = (-b - sd) / (2.0 * a), t2 = (-b + sd) / (2.0 * a);
+    if (t1 <= t2 && t1 <= 1.0 && 0.0 <= t2) {
+      double tv = t1 <= 0.0 ? 0.0 : t1;
+      double x = 0.5 * ((m1->ox + v1x * tv) + (m2->ox + v2x * tv));
+      double y = 0.5 * ((m1->oy + v1y * tv) + (m2->oy + v2y * tv));
+      double z = 0.5 * ((m1->oz + v1z * tv) + (m2->oz + v2z * tv));
+      if (x >= 0.0 && x <= 1000.0 && y >= 0.0 && y <= 1000.0 && z >= 0.0 && z <= 10.0) {
+        *rx = x; *ry = y; *rz = z;
+        return true;
+      }
+    }
+    return false;
+  }
+  double dx = m2->ox - m1->ox, dy = m2->oy - m1->oy, dz = m2->oz - m1->oz;
+  if (sqrt(dx * dx + dy * dy + dz * dz) <= 1.0) {
+    *rx = 0.5 * (m1->ox + m2->ox);
+    *ry = 0.5 * (m1->oy + m2->oy);
+    *rz = 0.5 * (m1->oz + m2->oz);
+    return true;
+  }
+  return false;
+}
+
+static bool run_cd(int32_t n) {
+  CdIRbt state, seen;
+  cd_irbt_init(&state, n);
+  cd_irbt_init(&seen, n);
+  double *fpos = (double *)malloc((size_t)(n * 3) * sizeof(double));
+  CdMotion *motions = (CdMotion *)malloc((size_t)n * sizeof(CdMotion));
+  double *stk = (double *)malloc(256 * sizeof(double));
+  int32_t stk_cap = 128;
+  int32_t *red = (int32_t *)malloc((size_t)(n + 16) * sizeof(int32_t));
+  int32_t red_cap = n + 16;
+  int32_t total = 0;
+
+  for (int32_t frame = 0; frame < 200; ++frame) {
+    double tm = (double)frame / 10.0;
+    for (int32_t i = 0; i < n; i += 2) {
+      double s2 = sin(tm) * 2.0, c2 = cos(tm) * 2.0;
+      double base = (double)(i * 3);
+      fpos[i * 3] = tm; fpos[i * 3 + 1] = c2 + base; fpos[i * 3 + 2] = 10.0;
+      if (i + 1 < n) {
+        fpos[(i + 1) * 3] = tm; fpos[(i + 1) * 3 + 1] = s2 + base; fpos[(i + 1) * 3 + 2] = 10.0;
+      }
+    }
+    seen.root = 0;
+    seen.n_nodes = 0;
+    for (int32_t i = 0; i < n; ++i) {
+      bool wn = false;
+      double ox = 0.0, oy = 0.0, oz = 0.0;
+      double nx = fpos[i * 3], ny = fpos[i * 3 + 1], nz = fpos[i * 3 + 2];
+      cd_irbt_put(&state, i, nx, ny, nz, &wn, &ox, &oy, &oz);
+      bool wn2 = false;
+      double dx = 0.0, dy = 0.0, dz = 0.0;
+      cd_irbt_put(&seen, i, 1.0, 0.0, 0.0, &wn2, &dx, &dy, &dz);
+      motions[i] = (CdMotion){ox, oy, oz, nx, ny, nz};
+    }
+    for (int32_t cur = cd_irbt_min(&state, state.root); cur; cur = cd_irbt_succ(&state, cur)) {
+      if (!cd_irbt_find(&seen, state.nodes[cur].key)) {
+        return false;
+      }
+    }
+    CdVRbt vm, vsn;
+    cd_vrbt_init(&vm, n * 3 + 16, n * 4 + 16);
+    cd_vrbt_init(&vsn, 32, 1);
+    for (int32_t mid = 0; mid < n; ++mid) {
+      double x0 = motions[mid].ox, y0 = motions[mid].oy;
+      double x1 = motions[mid].nx, y1 = motions[mid].ny;
+      vsn.root = 0;
+      vsn.n_nodes = 0;
+      stk[0] = cd_voxel_coord(x0);
+      stk[1] = cd_voxel_coord(y0);
+      int32_t sp = 1;
+      while (sp > 0) {
+        --sp;
+        double vx = stk[sp * 2], vy = stk[sp * 2 + 1];
+        if (!cd_is_in_voxel(vx, vy, x0, y0, x1, y1)) continue;
+        bool wn = false;
+        cd_vrbt_put(&vsn, vx, vy, &wn);
+        if (!wn) continue;
+        bool wn_vm = false;
+        int32_t vid = cd_vrbt_put(&vm, vx, vy, &wn_vm);
+        cd_vrbt_append(&vm, vid, mid);
+        if (sp + 8 > stk_cap) {
+          stk_cap *= 2;
+          stk = (double *)realloc(stk, (size_t)(stk_cap * 2) * sizeof(double));
+        }
+        double xm = vx - 2.0, xp = vx + 2.0, ym = vy - 2.0, yp = vy + 2.0;
+        double *p = stk + sp * 2;
+        p[0] = xp; p[1] = yp; p[2] = xp; p[3] = ym;
+        p[4] = xm; p[5] = yp; p[6] = xm; p[7] = ym;
+        p[8] = vx; p[9] = yp; p[10] = vx; p[11] = ym;
+        p[12] = xp; p[13] = vy; p[14] = xm; p[15] = vy;
+        sp += 8;
+      }
+    }
+    int32_t nred = 0;
+    int32_t cur = vm.root;
+    if (cur) while (vm.nodes[cur].left) cur = vm.nodes[cur].left;
+    while (cur) {
+      if (vm.nodes[cur].count > 1) {
+        if (nred >= red_cap) {
+          red_cap *= 2;
+          red = (int32_t *)realloc(red, (size_t)red_cap * sizeof(int32_t));
+        }
+        red[nred++] = cur;
+      }
+      if (vm.nodes[cur].right) {
+        cur = vm.nodes[cur].right;
+        while (vm.nodes[cur].left) cur = vm.nodes[cur].left;
+      } else {
+        int32_t p = vm.nodes[cur].parent;
+        while (p && cur == vm.nodes[p].right) { cur = p; p = vm.nodes[p].parent; }
+        cur = p;
+      }
+    }
+    int32_t ccnt = 0;
+    for (int32_t ri = 0; ri < nred; ++ri) {
+      int32_t hd = vm.nodes[red[ri]].head;
+      for (int32_t e1 = hd; e1; e1 = vm.list[e1].next) {
+        int32_t m1 = vm.list[e1].mid;
+        for (int32_t e2 = vm.list[e1].next; e2; e2 = vm.list[e2].next) {
+          double rx = 0.0, ry = 0.0, rz = 0.0;
+          if (cd_find_intersection(&motions[m1], &motions[vm.list[e2].mid], &rx, &ry, &rz)) {
+            ccnt++;
+          }
+        }
+      }
+    }
+    total += ccnt;
+    cd_vrbt_free(&vm);
+    cd_vrbt_free(&vsn);
+  }
+  free(red); free(stk); free(motions); free(fpos);
+  cd_irbt_free(&seen); cd_irbt_free(&state);
+  if (n == 1000 || n == 500) return total == 14484;
+  if (n == 250) return total == 10830;
+  if (n == 200) return total == 8655;
+  if (n == 100) return total == 4305;
+  if (n == 10) return total == 390;
+  if (n == 2) return total == 42;
+  return total > 0;
+}
+
+// 13. Havlak -- Matched CSR + Union-Find flat-arena C11 port
+typedef struct {
+  int32_t n_nodes, start_node, n_edges, ecap;
+  int32_t *eu, *ev;
+  int32_t *out_off, *out_dst, *in_off, *in_src;
+} HavlakCfg;
+
+static void havlak_cfg_init(HavlakCfg *c, int32_t ecap) {
+  memset(c, 0, sizeof(*c));
+  c->start_node = -1;
+  c->ecap = ecap;
+  c->eu = (int32_t *)malloc((size_t)ecap * sizeof(int32_t));
+  c->ev = (int32_t *)malloc((size_t)ecap * sizeof(int32_t));
+}
+
+static void havlak_cfg_free(HavlakCfg *c) {
+  free(c->eu); free(c->ev);
+  free(c->out_off); free(c->out_dst); free(c->in_off); free(c->in_src);
+}
+
+static inline void havlak_cfg_create_node(HavlakCfg *c, int32_t id) {
+  if (id + 1 > c->n_nodes) c->n_nodes = id + 1;
+  if (c->start_node < 0) c->start_node = id;
+}
+
+static inline void havlak_cfg_add_edge(HavlakCfg *c, int32_t u, int32_t v) {
+  havlak_cfg_create_node(c, u);
+  havlak_cfg_create_node(c, v);
+  if (c->n_edges >= c->ecap) {
+    c->ecap *= 2;
+    c->eu = (int32_t *)realloc(c->eu, (size_t)c->ecap * sizeof(int32_t));
+    c->ev = (int32_t *)realloc(c->ev, (size_t)c->ecap * sizeof(int32_t));
+  }
+  c->eu[c->n_edges] = u;
+  c->ev[c->n_edges] = v;
+  c->n_edges++;
+}
+
+static void havlak_cfg_build_csr(HavlakCfg *c) {
+  int32_t n = c->n_nodes, m = c->n_edges;
+  free(c->out_off); free(c->out_dst); free(c->in_off); free(c->in_src);
+  c->out_off = (int32_t *)calloc((size_t)(n + 1), sizeof(int32_t));
+  c->in_off = (int32_t *)calloc((size_t)(n + 1), sizeof(int32_t));
+  c->out_dst = (int32_t *)malloc((size_t)(m + 1) * sizeof(int32_t));
+  c->in_src = (int32_t *)malloc((size_t)(m + 1) * sizeof(int32_t));
+  for (int32_t i = 0; i < m; ++i) {
+    c->out_off[c->eu[i] + 1]++;
+    c->in_off[c->ev[i] + 1]++;
+  }
+  for (int32_t i = 0; i < n; ++i) {
+    c->out_off[i + 1] += c->out_off[i];
+    c->in_off[i + 1] += c->in_off[i];
+  }
+  int32_t *oc = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  int32_t *ic = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  memcpy(oc, c->out_off, (size_t)n * sizeof(int32_t));
+  memcpy(ic, c->in_off, (size_t)n * sizeof(int32_t));
+  for (int32_t i = 0; i < m; ++i) {
+    c->out_dst[oc[c->eu[i]]++] = c->ev[i];
+    c->in_src[ic[c->ev[i]]++] = c->eu[i];
+  }
+  free(oc); free(ic);
+}
+
+static int32_t havlak_build_diamond(HavlakCfg *c, int32_t s) {
+  havlak_cfg_add_edge(c, s, s + 1);
+  havlak_cfg_add_edge(c, s, s + 2);
+  havlak_cfg_add_edge(c, s + 1, s + 3);
+  havlak_cfg_add_edge(c, s + 2, s + 3);
+  return s + 3;
+}
+
+static int32_t havlak_build_straight(HavlakCfg *c, int32_t s, int32_t n) {
+  for (int32_t i = 0; i < n; ++i) havlak_cfg_add_edge(c, s + i, s + i + 1);
+  return s + n;
+}
+
+static int32_t havlak_build_base_loop(HavlakCfg *c, int32_t from) {
+  int32_t h = havlak_build_straight(c, from, 1);
+  int32_t d1 = havlak_build_diamond(c, h);
+  int32_t d11 = havlak_build_straight(c, d1, 1);
+  int32_t d2 = havlak_build_diamond(c, d11);
+  int32_t f = havlak_build_straight(c, d2, 1);
+  havlak_cfg_add_edge(c, d2, d11);
+  havlak_cfg_add_edge(c, d1, h);
+  havlak_cfg_add_edge(c, f, from);
+  return havlak_build_straight(c, f, 1);
+}
+
+typedef struct {
+  int32_t n_loops, lcap, n_bbs, bcap;
+  int32_t *parent, *header, *nesting, *bbs;
+} HavlakLsg;
+
+static void havlak_lsg_init(HavlakLsg *g, int32_t lcap, int32_t bcap) {
+  g->n_loops = 1; g->lcap = lcap + 4; g->n_bbs = 0; g->bcap = bcap + 4;
+  g->parent = (int32_t *)malloc((size_t)g->lcap * sizeof(int32_t));
+  g->header = (int32_t *)malloc((size_t)g->lcap * sizeof(int32_t));
+  g->nesting = (int32_t *)calloc((size_t)g->lcap, sizeof(int32_t));
+  g->bbs = (int32_t *)malloc((size_t)g->bcap * sizeof(int32_t));
+  g->parent[0] = -1;
+  g->header[0] = -1;
+}
+
+static void havlak_lsg_free(HavlakLsg *g) {
+  free(g->parent); free(g->header); free(g->nesting); free(g->bbs);
+}
+
+static inline int32_t havlak_lsg_new_loop(HavlakLsg *g, int32_t hdr, int32_t need_bb) {
+  if (g->n_loops >= g->lcap) {
+    g->lcap *= 2;
+    g->parent = (int32_t *)realloc(g->parent, (size_t)g->lcap * sizeof(int32_t));
+    g->header = (int32_t *)realloc(g->header, (size_t)g->lcap * sizeof(int32_t));
+    g->nesting = (int32_t *)realloc(g->nesting, (size_t)g->lcap * sizeof(int32_t));
+  }
+  if (g->n_bbs + need_bb + 2 >= g->bcap) {
+    while (g->n_bbs + need_bb + 2 >= g->bcap) g->bcap *= 2;
+    g->bbs = (int32_t *)realloc(g->bbs, (size_t)g->bcap * sizeof(int32_t));
+  }
+  int32_t id = g->n_loops++;
+  g->parent[id] = 0; g->header[id] = hdr; g->nesting[id] = 0;
+  if (hdr >= 0) g->bbs[g->n_bbs++] = hdr;
+  return id;
+}
+
+static inline int32_t havlak_uf_find(int32_t *par, int32_t x) {
+  int32_t r = x;
+  while (par[r] != r) r = par[r];
+  while (par[x] != r) { int32_t nx = par[x]; par[x] = r; x = nx; }
+  return r;
+}
+
+static void havlak_find_loops(const HavlakCfg *cfg, HavlakLsg *lsg) {
+  int32_t size = cfg->n_nodes;
+  if (cfg->start_node < 0 || size == 0) return;
+  int32_t ecap = cfg->n_edges * 2 + 32;
+  size_t total_ints = (size_t)size * 11 + (size_t)ecap * 2 + 16;
+  int32_t *buf = (int32_t *)malloc(total_ints * sizeof(int32_t));
+  int32_t *num = buf;
+  int32_t *hdr = num + size;
+  int32_t *type = hdr + size;
+  int32_t *last = type + size;
+  int32_t *par = last + size;
+  int32_t *bb = par + size;
+  int32_t *lp = bb + size;
+  int32_t *bph = lp + size;
+  int32_t *nbh = bph + size;
+  int32_t *pool = nbh + size;
+  int32_t *pstamp = pool + size;
+  int32_t *ev = pstamp + size;
+  int32_t *en = ev + ecap;
+  int32_t en_cnt = 1;
+
+  for (int32_t i = 0; i < size; ++i) {
+    num[i] = -1; hdr[i] = 0; type[i] = 1; last[i] = 0;
+    par[i] = i; bb[i] = -1; lp[i] = 0; bph[i] = 0; nbh[i] = 0; pstamp[i] = 0;
+  }
+  int32_t cur_dfs = 0, sp = 0;
+  int32_t *dfs_u = pool, *dfs_ei = pstamp;
+  num[cfg->start_node] = cur_dfs;
+  bb[cur_dfs] = cfg->start_node;
+  dfs_u[0] = cfg->start_node;
+  dfs_ei[0] = cfg->out_off[cfg->start_node];
+  sp = 1;
+  while (sp > 0) {
+    int32_t u = dfs_u[sp - 1];
+    int32_t ei = dfs_ei[sp - 1];
+    int32_t end = cfg->out_off[u + 1];
+    if (ei < end) {
+      dfs_ei[sp - 1] = ei + 1;
+      int32_t v = cfg->out_dst[ei];
+      if (num[v] == -1) {
+        ++cur_dfs;
+        num[v] = cur_dfs;
+        bb[cur_dfs] = v;
+        dfs_u[sp] = v;
+        dfs_ei[sp] = cfg->out_off[v];
+        ++sp;
+      }
+    } else {
+      last[num[u]] = cur_dfs;
+      --sp;
+    }
+  }
+  memset(pstamp, 0, (size_t)size * sizeof(int32_t));
+
+  for (int32_t w = 0; w < size; ++w) {
+    int32_t node_w = bb[w];
+    if (node_w < 0) { type[w] = 5; continue; }
+    for (int32_t ei = cfg->in_off[node_w]; ei < cfg->in_off[node_w + 1]; ++ei) {
+      int32_t v = num[cfg->in_src[ei]];
+      if (v < 0) continue;
+      if (v >= w && v <= last[w]) {
+        ev[en_cnt] = v; en[en_cnt] = bph[w]; bph[w] = en_cnt++;
+      } else {
+        ev[en_cnt] = v; en[en_cnt] = nbh[w]; nbh[w] = en_cnt++;
+      }
+    }
+  }
+
+  int32_t epoch = 0;
+  for (int32_t w = size - 1; w >= 0; --w) {
+    int32_t bpe = bph[w];
+    if (!bpe || bb[w] < 0) continue;
+    int32_t pe = ++epoch;
+    int32_t plen = 0;
+    for (int32_t e = bpe; e; e = en[e]) {
+      int32_t v = ev[e];
+      if (v != w) {
+        int32_t r = havlak_uf_find(par, v);
+        if (pstamp[r] != pe) { pstamp[r] = pe; pool[plen++] = r; }
+      } else {
+        type[w] = 3;
+      }
+    }
+    if (plen > 0) type[w] = 2;
+    int32_t last_w = last[w];
+    for (int32_t wi = 0; wi < plen; ++wi) {
+      int32_t x = pool[wi];
+      for (int32_t e = nbh[x]; e; e = en[e]) {
+        int32_t ydash = havlak_uf_find(par, ev[e]);
+        if (!(ydash >= w && ydash <= last_w)) {
+          type[w] = 4;
+          ev[en_cnt] = ydash; en[en_cnt] = nbh[w]; nbh[w] = en_cnt++;
+        } else if (ydash != w && pstamp[ydash] != pe) {
+          pstamp[ydash] = pe;
+          pool[plen++] = ydash;
+        }
+      }
+    }
+    if (plen > 0 || type[w] == 3) {
+      int32_t lid = havlak_lsg_new_loop(lsg, bb[w], plen);
+      lp[w] = lid + 1;
+      for (int32_t i = 0; i < plen; ++i) {
+        int32_t nd = pool[i];
+        hdr[nd] = w; par[nd] = w;
+        if (lp[nd]) lsg->parent[lp[nd] - 1] = lid;
+        else lsg->bbs[lsg->n_bbs++] = bb[nd];
+      }
+    }
+  }
+  free(buf);
+}
+
+static bool run_havlak(int32_t inner) {
+  HavlakCfg c1, c2;
+  havlak_cfg_init(&c1, 32);
+  havlak_cfg_create_node(&c1, 0);
+  havlak_build_base_loop(&c1, 0);
+  havlak_cfg_create_node(&c1, 1);
+  havlak_cfg_add_edge(&c1, 0, 2);
+  havlak_cfg_build_csr(&c1);
+
+  havlak_cfg_init(&c2, 7840);
+  havlak_cfg_create_node(&c2, 0);
+  havlak_build_base_loop(&c2, 0);
+  havlak_cfg_create_node(&c2, 1);
+  havlak_cfg_add_edge(&c2, 0, 2);
+  int32_t n = 2;
+  for (int32_t p = 0; p < 10; ++p) {
+    int32_t n1 = n + 1;
+    havlak_cfg_create_node(&c2, n1);
+    havlak_cfg_add_edge(&c2, 2, n1);
+    int32_t cur = n1;
+    for (int32_t i = 0; i < 10; ++i) {
+      int32_t top = cur;
+      cur = havlak_build_straight(&c2, cur, 1);
+      for (int32_t j = 0; j < 5; ++j) cur = havlak_build_base_loop(&c2, cur);
+      int32_t btm = havlak_build_straight(&c2, cur, 1);
+      havlak_cfg_add_edge(&c2, cur, top);
+      cur = btm;
+    }
+    havlak_cfg_add_edge(&c2, cur, 1);
+    n = cur;
+  }
+  havlak_cfg_build_csr(&c2);
+
+  HavlakLsg lsg;
+  havlak_lsg_init(&lsg, 1608 + inner * 3, 12000 + inner * 10);
+  for (int32_t i = 0; i < inner; ++i) havlak_find_loops(&c1, &lsg);
+  havlak_find_loops(&c2, &lsg);
+  int32_t chk = 0;
+  for (int32_t i = 0; i < 50; ++i) {
+    HavlakLsg tmp;
+    havlak_lsg_init(&tmp, 1608, 12000);
+    havlak_find_loops(&c2, &tmp);
+    chk += tmp.n_loops;
+    havlak_lsg_free(&tmp);
+  }
+  for (int32_t i = 1; i < lsg.n_loops; ++i) {
+    int32_t d = 0, p = lsg.parent[i];
+    while (p > 0) { ++d; p = lsg.parent[p]; }
+    lsg.nesting[i] = d + 1;
+  }
+  bool expected = (inner == 15000) ? (lsg.n_loops == 46602)
+                : (inner == 1500)  ? (lsg.n_loops == 6102)
+                : (inner == 150)   ? (lsg.n_loops == 2052)
+                : (inner == 15)    ? (lsg.n_loops == 1647)
+                : (inner == 1)     ? (lsg.n_loops == 1605)
+                : (lsg.n_loops > 0);
+  bool ok = (chk == 80100) && (c2.n_nodes == 5213) && expected;
+  havlak_lsg_free(&lsg);
+  havlak_cfg_free(&c2);
+  havlak_cfg_free(&c1);
+  return ok;
+}
+
+// 14. Json -- Matched flat-arena JsonPureStringParser + 32-slot HashIndexTable
+typedef struct {
+  uint8_t *tags;
+  int32_t *node_a, *node_b;
+  int32_t n_nodes, ncap;
+  char *strbuf;
+  int32_t *str_off, *str_len;
+  int32_t n_strs, scap, sbuf_pos, sbuf_cap;
+  int32_t *elems;
+  int32_t n_elems, ecap;
+  int32_t *okv;
+  int32_t n_okv, kcap;
+  int32_t *ometa_a, *ometa_b;
+  uint8_t *oht;
+  int32_t n_objs, ocap;
+  int32_t root;
+} AwfyJsonDom;
+
+static void awfy_jdom_init(AwfyJsonDom *d, size_t n) {
+  int32_t nc = (int32_t)(n >> 2); if (nc < 64) nc = 64;
+  int32_t sc = (int32_t)(n >> 3); if (sc < 64) sc = 64;
+  d->ncap = nc; d->n_nodes = 0;
+  d->tags = (uint8_t *)malloc((size_t)nc);
+  d->node_a = (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+  d->node_b = (int32_t *)malloc((size_t)nc * sizeof(int32_t));
+  d->scap = sc; d->n_strs = 0;
+  d->sbuf_cap = (int32_t)(n + 64); d->sbuf_pos = 0;
+  d->strbuf = (char *)malloc((size_t)d->sbuf_cap);
+  d->str_off = (int32_t *)malloc((size_t)sc * sizeof(int32_t));
+  d->str_len = (int32_t *)malloc((size_t)sc * sizeof(int32_t));
+  d->ecap = sc; d->n_elems = 0;
+  d->elems = (int32_t *)malloc((size_t)sc * sizeof(int32_t));
+  d->kcap = sc; d->n_okv = 0;
+  d->okv = (int32_t *)malloc((size_t)(sc * 2) * sizeof(int32_t));
+  d->ocap = sc >> 1; if (d->ocap < 32) d->ocap = 32; d->n_objs = 0;
+  d->ometa_a = (int32_t *)malloc((size_t)d->ocap * sizeof(int32_t));
+  d->ometa_b = (int32_t *)malloc((size_t)d->ocap * sizeof(int32_t));
+  d->oht = (uint8_t *)calloc((size_t)(d->ocap * 32), 1);
+  d->root = -1;
+}
+
+static void awfy_jdom_free(AwfyJsonDom *d) {
+  free(d->tags); free(d->node_a); free(d->node_b);
+  free(d->strbuf); free(d->str_off); free(d->str_len);
+  free(d->elems); free(d->okv); free(d->ometa_a); free(d->ometa_b); free(d->oht);
+}
+
+static inline int32_t awfy_jdom_add_node(AwfyJsonDom *d, uint8_t tag, int32_t a, int32_t b) {
+  if (d->n_nodes >= d->ncap) {
+    d->ncap *= 2;
+    d->tags = (uint8_t *)realloc(d->tags, (size_t)d->ncap);
+    d->node_a = (int32_t *)realloc(d->node_a, (size_t)d->ncap * sizeof(int32_t));
+    d->node_b = (int32_t *)realloc(d->node_b, (size_t)d->ncap * sizeof(int32_t));
+  }
+  int32_t id = d->n_nodes++;
+  d->tags[id] = tag; d->node_a[id] = a; d->node_b[id] = b;
+  return id;
+}
+
+static inline int32_t awfy_jdom_add_str(AwfyJsonDom *d, const char *p, int32_t len) {
+  if (d->n_strs >= d->scap) {
+    d->scap *= 2;
+    d->str_off = (int32_t *)realloc(d->str_off, (size_t)d->scap * sizeof(int32_t));
+    d->str_len = (int32_t *)realloc(d->str_len, (size_t)d->scap * sizeof(int32_t));
+  }
+  if (d->sbuf_pos + len > d->sbuf_cap) {
+    while (d->sbuf_pos + len > d->sbuf_cap) d->sbuf_cap *= 2;
+    d->strbuf = (char *)realloc(d->strbuf, (size_t)d->sbuf_cap);
+  }
+  int32_t id = d->n_strs++;
+  d->str_off[id] = d->sbuf_pos; d->str_len[id] = len;
+  memcpy(d->strbuf + d->sbuf_pos, p, (size_t)len);
+  d->sbuf_pos += len;
+  return id;
+}
+
+typedef struct { int32_t kind, base, ksid; } AwfyJFrame;
+typedef struct { int32_t ksid, vnd; } AwfyJItem;
+
+static void awfy_parse_json(const char *s, size_t n, AwfyJsonDom *d) {
+  awfy_jdom_init(d, n);
+  AwfyJFrame *frames = (AwfyJFrame *)malloc(128 * sizeof(AwfyJFrame));
+  int32_t fcap = 128, fsp = 0;
+  AwfyJItem *items = (AwfyJItem *)malloc(512 * sizeof(AwfyJItem));
+  int32_t icap = 512, isp = 0;
+  size_t pos = 0;
+  int32_t line = 1, line_off = -1;
+  int32_t st = 0, last_nd = -1;
+
+  for (;;) {
+    if (st == 0) {
+      while (pos < n && (uint8_t)s[pos] <= 32) {
+        char c = s[pos];
+        if (c == ' ' || c == '\t' || c == '\r') pos++;
+        else if (c == '\n') { line++; line_off = (int32_t)pos; pos++; }
+        else break;
+      }
+      if (pos >= n) break;
+      uint8_t ch = (uint8_t)s[pos];
+      if (ch == '"') {
+        size_t start = ++pos;
+        while (pos < n) {
+          uint8_t b = (uint8_t)s[pos];
+          if (b == '"' || b == '\\' || b < 0x20) break;
+          pos++;
+        }
+        if (pos >= n || s[pos] != '"') break;
+        int32_t sid = awfy_jdom_add_str(d, s + start, (int32_t)(pos - start));
+        pos++;
+        last_nd = awfy_jdom_add_node(d, 3, sid, 0);
+        st = 2;
+      } else if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        size_t start = pos;
+        if (s[pos] == '-') pos++;
+        while (pos < n && s[pos] >= '0' && s[pos] <= '9') pos++;
+        if (pos < n && s[pos] == '.') { pos++; while (pos < n && s[pos] >= '0' && s[pos] <= '9') pos++; }
+        if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) {
+          pos++;
+          if (pos < n && (s[pos] == '+' || s[pos] == '-')) pos++;
+          while (pos < n && s[pos] >= '0' && s[pos] <= '9') pos++;
+        }
+        int32_t sid = awfy_jdom_add_str(d, s + start, (int32_t)(pos - start));
+        last_nd = awfy_jdom_add_node(d, 4, sid, 0);
+        st = 2;
+      } else if (ch == '{') {
+        if (fsp >= fcap) { fcap *= 2; frames = (AwfyJFrame *)realloc(frames, (size_t)fcap * sizeof(AwfyJFrame)); }
+        frames[fsp++] = (AwfyJFrame){2, isp, 0};
+        pos++; st = 1;
+      } else if (ch == '[') {
+        if (fsp >= fcap) { fcap *= 2; frames = (AwfyJFrame *)realloc(frames, (size_t)fcap * sizeof(AwfyJFrame)); }
+        frames[fsp++] = (AwfyJFrame){1, isp, 0};
+        pos++; st = 0;
+      } else if (ch == 't' && pos + 4 <= n && memcmp(s + pos, "true", 4) == 0) {
+        pos += 4; last_nd = awfy_jdom_add_node(d, 1, 0, 0); st = 2;
+      } else if (ch == 'f' && pos + 5 <= n && memcmp(s + pos, "false", 5) == 0) {
+        pos += 5; last_nd = awfy_jdom_add_node(d, 2, 0, 0); st = 2;
+      } else if (ch == 'n' && pos + 4 <= n && memcmp(s + pos, "null", 4) == 0) {
+        pos += 4; last_nd = awfy_jdom_add_node(d, 0, 0, 0); st = 2;
+      } else if (ch == ']' && fsp > 0 && frames[fsp - 1].kind == 1 && isp == frames[fsp - 1].base) {
+        fsp--; pos++;
+        last_nd = awfy_jdom_add_node(d, 5, d->n_elems, 0);
+        st = 2;
+      } else break;
+    } else if (st == 1) {
+      while (pos < n && (uint8_t)s[pos] <= 32) {
+        char c = s[pos];
+        if (c == ' ' || c == '\t' || c == '\r') pos++;
+        else if (c == '\n') { line++; line_off = (int32_t)pos; pos++; }
+        else break;
+      }
+      if (pos >= n) break;
+      uint8_t ch = (uint8_t)s[pos];
+      if (ch == '"') {
+        size_t start = ++pos;
+        while (pos < n && s[pos] != '"' && s[pos] != '\\' && (uint8_t)s[pos] >= 0x20) pos++;
+        if (pos >= n || s[pos] != '"') break;
+        int32_t sid = awfy_jdom_add_str(d, s + start, (int32_t)(pos - start));
+        pos++;
+        frames[fsp - 1].ksid = sid;
+        while (pos < n && (uint8_t)s[pos] <= 32) pos++;
+        if (pos >= n || s[pos] != ':') break;
+        pos++; st = 0;
+      } else if (ch == '}' && fsp > 0 && isp == frames[fsp - 1].base) {
+        fsp--; pos++;
+        int32_t oid = d->n_objs++;
+        if (oid >= d->ocap) {
+          int32_t old = d->ocap; d->ocap *= 2;
+          d->ometa_a = (int32_t *)realloc(d->ometa_a, (size_t)d->ocap * sizeof(int32_t));
+          d->ometa_b = (int32_t *)realloc(d->ometa_b, (size_t)d->ocap * sizeof(int32_t));
+          d->oht = (uint8_t *)realloc(d->oht, (size_t)(d->ocap * 32));
+          memset(d->oht + old * 32, 0, (size_t)(old * 32));
+        }
+        d->ometa_a[oid] = d->n_okv; d->ometa_b[oid] = 0;
+        last_nd = awfy_jdom_add_node(d, 6, oid, 0);
+        st = 2;
+      } else break;
+    } else {
+      while (pos < n && (uint8_t)s[pos] <= 32) {
+        char c = s[pos];
+        if (c == ' ' || c == '\t' || c == '\r') pos++;
+        else if (c == '\n') { line++; line_off = (int32_t)pos; pos++; }
+        else break;
+      }
+      if (pos >= n) { if (fsp == 0) d->root = last_nd; break; }
+      if (fsp == 0) break;
+      if (isp >= icap) { icap *= 2; items = (AwfyJItem *)realloc(items, (size_t)icap * sizeof(AwfyJItem)); }
+      AwfyJFrame *fr = &frames[fsp - 1];
+      items[isp++] = (AwfyJItem){fr->ksid, last_nd};
+      uint8_t ch = (uint8_t)s[pos];
+      if (fr->kind == 1) {
+        if (ch == ',') { pos++; st = 0; }
+        else if (ch == ']') {
+          int32_t cnt = isp - fr->base;
+          int32_t els = d->n_elems;
+          if (els + cnt > d->ecap) {
+            while (els + cnt > d->ecap) d->ecap *= 2;
+            d->elems = (int32_t *)realloc(d->elems, (size_t)d->ecap * sizeof(int32_t));
+          }
+          for (int32_t i = 0; i < cnt; ++i) d->elems[els + i] = items[fr->base + i].vnd;
+          d->n_elems = els + cnt;
+          isp = fr->base; fsp--; pos++;
+          last_nd = awfy_jdom_add_node(d, 5, els, cnt);
+          st = 2;
+        } else break;
+      } else {
+        if (ch == ',') { pos++; st = 1; }
+        else if (ch == '}') {
+          int32_t cnt = isp - fr->base;
+          int32_t oid = d->n_objs++;
+          if (oid >= d->ocap) {
+            int32_t old = d->ocap; d->ocap *= 2;
+            d->ometa_a = (int32_t *)realloc(d->ometa_a, (size_t)d->ocap * sizeof(int32_t));
+            d->ometa_b = (int32_t *)realloc(d->ometa_b, (size_t)d->ocap * sizeof(int32_t));
+            d->oht = (uint8_t *)realloc(d->oht, (size_t)(d->ocap * 32));
+            memset(d->oht + old * 32, 0, (size_t)(old * 32));
+          }
+          int32_t kvs = d->n_okv;
+          if (kvs + cnt > d->kcap) {
+            while (kvs + cnt > d->kcap) d->kcap *= 2;
+            d->okv = (int32_t *)realloc(d->okv, (size_t)(d->kcap * 2) * sizeof(int32_t));
+          }
+          uint8_t *ht = d->oht + oid * 32;
+          for (int32_t i = 0; i < cnt; ++i) {
+            int32_t ksid = items[fr->base + i].ksid;
+            d->okv[(kvs + i) * 2] = ksid;
+            d->okv[(kvs + i) * 2 + 1] = items[fr->base + i].vnd;
+            int32_t slot = (d->str_len[ksid] * 1402589) & 31;
+            if (i < 255) ht[slot] = (uint8_t)(i + 1);
+          }
+          d->n_okv = kvs + cnt;
+          d->ometa_a[oid] = kvs; d->ometa_b[oid] = cnt;
+          isp = fr->base; fsp--; pos++;
+          last_nd = awfy_jdom_add_node(d, 6, oid, cnt);
+          st = 2;
+        } else break;
+      }
+    }
+  }
+  (void)line; (void)line_off;
+  free(items); free(frames);
+}
+
+static int32_t awfy_jdom_obj_get(const AwfyJsonDom *d, int32_t id, const char *name) {
+  int32_t nlen = (int32_t)strlen(name);
+  int32_t oid = d->node_a[id];
+  int32_t kvs = d->ometa_a[oid], cnt = d->ometa_b[oid];
+  int32_t slot = (nlen * 1402589) & 31;
+  int32_t h = (int32_t)d->oht[oid * 32 + slot] - 1;
+  if (h >= 0 && h < cnt) {
+    int32_t ksid = d->okv[(kvs + h) * 2];
+    if (d->str_len[ksid] == nlen &&
+        memcmp(d->strbuf + d->str_off[ksid], name, (size_t)nlen) == 0) {
+      return d->okv[(kvs + h) * 2 + 1];
+    }
+  }
+  for (int32_t i = cnt - 1; i >= 0; --i) {
+    int32_t ksid = d->okv[(kvs + i) * 2];
+    if (d->str_len[ksid] == nlen &&
+        memcmp(d->strbuf + d->str_off[ksid], name, (size_t)nlen) == 0) {
+      return d->okv[(kvs + i) * 2 + 1];
+    }
+  }
+  return -1;
+}
+
+static bool run_json(int32_t inner) {
+  bool ok = true;
+  for (int32_t it = 0; it < inner; ++it) {
+    AwfyJsonDom dom;
+    awfy_parse_json(AWFY_RAP_JSON, AWFY_RAP_JSON_LEN, &dom);
+    bool v = false;
+    if (dom.root >= 0 && dom.tags[dom.root] == 6) {
+      int32_t head = awfy_jdom_obj_get(&dom, dom.root, "head");
+      int32_t ops = awfy_jdom_obj_get(&dom, dom.root, "operations");
+      v = (head >= 0 && dom.tags[head] == 6 &&
+           ops >= 0 && dom.tags[ops] == 5 && dom.node_b[ops] == 156);
+    }
+    awfy_jdom_free(&dom);
+    ok = ok && v;
+  }
+  return ok;
+}
+
+// Diagnostic microbenchmarks (overflow-check & auto-vectorization fairness bounds)
+__attribute__((noinline))
+static int64_t micro_int_loop_core(int64_t n, int64_t x0) {
+  int64_t x = x0;
+  int64_t acc = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    x = (x * 48271LL + 12345LL) & 0x3fffffffLL;
+    acc += (x ^ (i * 3LL));
+  }
+  return acc;
+}
+
+static bool run_micro_int_loop(int32_t inner) {
+  volatile int64_t vn = (int64_t)inner;
+  volatile int64_t vx0 = 1234567LL;
+  int64_t chk = micro_int_loop_core(vn, vx0);
+  return inner == 50000000 ? (chk == 26842625133000448LL) : (chk != 0);
+}
+
+__attribute__((noinline))
+static int64_t micro_arr_xform_core(int32_t *a, int64_t n, int64_t reps) {
+  for (int64_t r = 0; r < reps; ++r) {
+    for (int64_t i = 0; i < n; ++i) {
+      int32_t v = a[i];
+      a[i] = (int32_t)(((v * 3 + 7) ^ (int32_t)(i * 13)) & 0x3fffffff);
+    }
+  }
+  int64_t sum = 0;
+  for (int64_t i = 0; i < n; ++i) sum += a[i];
+  return sum;
+}
+
+static bool run_micro_arr_xform(int32_t reps) {
+  const int64_t n = 1000000LL;
+  int32_t *a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  for (int64_t i = 0; i < n; ++i) a[i] = (int32_t)(i & 1023);
+  int64_t chk = micro_arr_xform_core(a, n, (int64_t)reps);
+  free(a);
+  return reps == 100 ? (chk == 536238367997536LL) : (chk != 0);
+}
+
 static bool dispatch(const char *name, int32_t inner) {
   if (strcmp(name, "Richards") == 0) return run_richards(inner);
   if (strcmp(name, "DeltaBlue") == 0) return run_deltablue(inner);
@@ -911,10 +2046,18 @@ static bool dispatch(const char *name, int32_t inner) {
   if (strcmp(name, "Sieve") == 0) return run_sieve(inner);
   if (strcmp(name, "Queens") == 0) return run_queens(inner);
   if (strcmp(name, "Permute") == 0) return run_permute(inner);
+  if (strcmp(name, "PermuteNoFold") == 0) return run_permute_nofold(inner);
   if (strcmp(name, "Towers") == 0) return run_towers(inner);
   if (strcmp(name, "Bounce") == 0) return run_bounce(inner);
   if (strcmp(name, "List") == 0) return run_list(inner);
   if (strcmp(name, "Storage") == 0) return run_storage(inner);
+  if (strcmp(name, "StorageArena") == 0) return run_storage_arena(inner, true);
+  if (strcmp(name, "StorageArenaUnzero") == 0) return run_storage_arena(inner, false);
+  if (strcmp(name, "CD") == 0) return run_cd(inner);
+  if (strcmp(name, "Havlak") == 0) return run_havlak(inner);
+  if (strcmp(name, "Json") == 0) return run_json(inner);
+  if (strcmp(name, "MicroIntLoop") == 0) return run_micro_int_loop(inner);
+  if (strcmp(name, "MicroArrXform") == 0) return run_micro_arr_xform(inner);
   return false;
 }
 
