@@ -222,9 +222,15 @@
           tokens))
       tokens))
 
+  ;; Returns the optional 4th token flag on an ALLOC op ("UNINIT", "ZERO_ONCE", or "").
+  (def- alloc-flag ((tokens Tokens)) -> str
+    (let ((tok (nth 3 tokens)))
+      (if (null tok) "" (car tok))))
+
   ;; Thread logical-to-physical register assignments through the wire schedule in O(N) using flat vectors.
-  ;; Reused intervals disappear as ALLOC op lines. BATCH_RUN expires each
-  ;; physical register at its final reference, including during stream capture.
+  ;; Only UNINIT ALLOCs may reuse expired dirty slots (plain zero-init ALLOCs may only alias an immediately
+  ;; overwriting alias_cuda_op_* kernel via inplace-input); ZERO_ONCE ALLOCs are plan-owned persistent
+  ;; scratch and are never elided or placed in the expiry/layout pools.
   (def- assign-slots ((ops (list Tokens)) (i i64) (n i64) (next i64) (uses i64-vec)
                       (kinds (map i64 i64)) (fallbacks (map i64 i64))
                       (layouts (!vec (? Layout))) (expiry (!vec (list i64)))
@@ -234,17 +240,24 @@
       (let* ((tokens (car ops))
              (layout (result-layout tokens n layouts))
              (alloc (equal (car (car tokens)) "ALLOC"))
+             (aflag (if alloc (alloc-flag tokens) ""))
+             (uninit (and alloc (equal aflag "UNINIT")))
+             (zero-once (and alloc (equal aflag "ZERO_ONCE")))
+             (eff-layout (if zero-once nil layout))
              (input
                (cond
-                 ((null layout) nil)
+                 ((null eff-layout) nil)
                  (alloc
-                  (inplace-input (cadr ops) i layout n kinds uses layouts))
+                  (inplace-input (cadr ops) i eff-layout n kinds uses layouts))
                  (t nil)))
              (slot
                (cond
-                 ((null layout) nil)
-                 ((and alloc (fx> (cdr layout) 0))
-                  (or input (if (fx> i 0) (released-slot (vec-ref expiry (fx- i 1)) layout n layouts) nil)))
+                 ((null eff-layout) nil)
+                 ((and alloc (fx> (cdr eff-layout) 0))
+                  (or input
+                      (if (and uninit (fx> i 0))
+                        (released-slot (vec-ref expiry (fx- i 1)) eff-layout n layouts)
+                        nil)))
                  (t nil)))
              ((expiry0 (!vec (list i64)))
                (if (null input)
@@ -259,9 +272,9 @@
                      ""))
              (phys (if (null slot) next (i64-vec-ref regs slot)))
              ((regs1 !i64-vec) (i64-vec-set regs i phys))
-             ((layouts1 (!vec (? Layout))) (if layout (vec-set layouts i layout) layouts))
+             ((layouts1 (!vec (? Layout))) (if eff-layout (vec-set layouts i eff-layout) layouts))
              (u-end (let ((u (i64-vec-ref uses i))) (if (fx< u 0) i u)))
-             ((expiry1 (!vec (list i64))) (if layout (expire-reg i u-end n expiry0) expiry0)))
+             ((expiry1 (!vec (list i64))) (if eff-layout (expire-reg i u-end n expiry0) expiry0)))
         (if (null slot)
           (assign-slots (cdr ops) (fx+ i 1) n (fx+ next 1) uses kinds fallbacks layouts1 expiry1 regs1
             (cons line acc))
