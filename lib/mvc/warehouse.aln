@@ -219,7 +219,7 @@
              ((res/Err e) (res/Err e))
              ((res/Ok tbl)
               (let ((tmap (put (map) tname tbl)))
-                (match (aql/dw-aql-parse-plan tmap aql-str)
+                (match (aql/dw-aql-parse-plan-keep-schema tmap aql-str)
                   ((res/Err e) (res/Err (dws/dw-err-msg e)))
                   ((res/Ok bound)
                    (match (sqlr/dw-render-query dialect tmap (aql/dwaqlbound-plan bound))
