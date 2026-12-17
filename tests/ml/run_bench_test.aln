@@ -292,6 +292,8 @@
          (par-seqtol (sh/path-join dir "m_par_seqtol.json"))
          (prov-badgpu (sh/path-join dir "m_prov_badgpu.json"))
          (prov-badptv (sh/path-join dir "m_prov_badptv.json"))
+         (prov-badkey1 (sh/path-join dir "m_prov_badkey1.json"))
+         (prov-badkey2 (sh/path-join dir "m_prov_badkey2.json"))
          (prov-notf32 (sh/path-join dir "m_prov_notf32.json"))
          (out-a (sh/path-join dir "m_out_a.json"))
          (out-b (sh/path-join dir "m_out_b.json"))
@@ -309,6 +311,8 @@
     (sh/write-atomic par-seqtol (merge-pt-json 1 1 1 1 "false" "PASS" "1.0e-7" "0.02" ms-std) 384)
     (sh/write-atomic prov-badgpu "{\"hardware\":{\"fused_33_cells\":{\"gpu\":\"FAKE-GPU\"}}}\n" 384)
     (sh/write-atomic prov-badptv "{\"software\":{\"pytorch_fused_33_cells\":\"9.9.9\"}}\n" 384)
+    (sh/write-atomic prov-badkey1 "{\"hardware\":{\"fused_33_cells\":{\"arch\":\"sm_80\"}}}\n" 384)
+    (sh/write-atomic prov-badkey2 "{\"software\":{\"driver_version\":\"580.126.09\"}}\n" 384)
     (sh/write-atomic prov-notf32 "{\"software\":{\"pytorch_interleaved_10_cells_retained\":\"2.17.0a0\"}}\n" 384)
     ;; Sol M1: arm-suffixed alias rename merges identically; duplicate arm-suffixed alias fails closed.
     (let ((out-a2 (sh/path-join dir "m_out_a2.json")))
@@ -338,6 +342,12 @@
     (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
                                       "--provenance-extra" prov-badptv "--out" out-c)
       "contradicts pytorch passes")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                      "--provenance-extra" prov-badkey1 "--out" out-c)
+      "unexpected key 'arch'")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                      "--provenance-extra" prov-badkey2 "--out" out-c)
+      "unexpected key 'driver_version'")
     (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
                                        "--provenance-extra" prov-notf32 "--git-commit" "abc1234"
                                        "--date-utc" "2026-12-17T00:00:00Z" "--out" out-c))

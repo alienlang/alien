@@ -2213,11 +2213,14 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)n_in);
     if (cg_alias) rt_plan_cg_destroy(st, pl);
+    bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
+    if (cg_dirty_zo && !st->cu.is_capturing) rt_plan_cg_destroy(st, pl);
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
-                   st->plan_cgraph_mode >= 0 && !cg_alias;
+                   st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)n_in);
     bool cg_bind_cap = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)n_in) && cg_sig;
-    if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured && rt_plan_ref_handles_live(st, pl) &&
+    if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
+          rt_plan_ref_handles_live(st, pl) &&
           rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) {
         return 0;
     }
@@ -6379,6 +6382,185 @@ static void st_cuda_mock(void) {
             ffi_unlock();
             st_check(pc_after_dlp == 1, "DLPack PLAN_FREE decrements live_plan_cgraph_count (2 -> 1)");
         }
+        /* End-to-end ALLOC ZERO_ONCE PLAN_CREATE_INLINE + 6x PLAN_RUN (1 capture + 5 replays) +
+         * dirty-scratch replay guard + PLAN_FREE under the real context-tracking CUDA driver mock. */
+        {
+            const float zo_in[4] = {1.5f, 2.5f, 3.5f, 4.5f};
+            uint64_t hz = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_F32, zo_in, 4, &hz) == RT_FFI_OK && hz > 0,
+                     "ZERO_ONCE e2e mock upload input");
+            setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+            uint64_t pid_zo = st_op(
+                st, "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0");
+            st_check(pid_zo > 0, "ZERO_ONCE e2e PLAN_CREATE_INLINE succeeds");
+            int64_t zo_ins[1] = {(int64_t)hz};
+            for (int ri = 0; ri < 6; ++ri) {
+                int64_t zo_outs[1] = {0};
+                int32_t zo_nout = 0;
+                float zo_got[4] = {0};
+                uint64_t zo_nb = 0;
+                st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid_zo, zo_ins, 1, zo_outs, 1, &zo_nout, 0u) ==
+                                 RT_FFI_OK &&
+                             zo_nout == 1 && zo_outs[0] > 0,
+                         "ZERO_ONCE e2e PLAN_RUN succeeds");
+                st_check(alien_ml_ffi_download(st, (uint64_t)zo_outs[0], zo_got, sizeof(zo_got), &zo_nb) == RT_FFI_OK &&
+                             zo_nb == sizeof(zo_got) && zo_got[0] == 1.5f && zo_got[3] == 4.5f,
+                         "ZERO_ONCE e2e PLAN_RUN returns exact input+0 output");
+                st_check(alien_ml_ffi_free(st, (uint64_t)zo_outs[0]) == RT_FFI_OK, "ZERO_ONCE e2e free output");
+            }
+            const float zo_garbage[4] = {99.0f, 88.0f, 77.0f, 66.0f};
+            ffi_lock();
+            RtCompiledPlan *pl_zo = rt_st ? rt_plan_lookup(rt_st, (int)pid_zo) : NULL;
+            uint64_t zo_caps = pl_zo ? pl_zo->cg_captures : 0u;
+            uint64_t zo_reps = pl_zo ? pl_zo->cg_replays : 0u;
+            CUdeviceptr zo_ptr = (pl_zo && pl_zo->ops[0].dscratch) ? pl_zo->ops[0].dscratch->ptr : 0;
+            bool zo_in_cg_scratch = false;
+            for (int si = 0; pl_zo && si < pl_zo->cg_n_scratch; ++si) {
+                if (pl_zo->cg_scratch_bufs[si].dev_ptr == zo_ptr) zo_in_cg_scratch = true;
+            }
+            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
+                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
+                rt_plan_scratch_mark_dirty(pl_zo);
+            }
+            bool zo_o1_dirty = rt_plan_has_dirty_zero_once(pl_zo);
+            ffi_unlock();
+            st_check(zo_caps == 1u && zo_reps == 5u && zo_ptr != 0 && !zo_in_cg_scratch && zo_o1_dirty,
+                     "ZERO_ONCE e2e captures=1 replays=5, borrowed dscratch excluded from cg_scratch_bufs, O(1) dirty=true");
+            /* 1) FFI dirty-scratch PLAN_RUN must destroy stale graph, overwrite garbage with 0, recapture (1->2). */
+            int64_t zo_outs2[1] = {0};
+            int32_t zo_nout2 = 0;
+            float zo_got2[4] = {0};
+            uint64_t zo_nb2 = 0;
+            st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid_zo, zo_ins, 1, zo_outs2, 1, &zo_nout2, 0u) ==
+                             RT_FFI_OK &&
+                         zo_nout2 == 1 && zo_outs2[0] > 0,
+                     "ZERO_ONCE e2e FFI dirty-scratch PLAN_RUN forces clean recapture");
+            st_check(alien_ml_ffi_download(st, (uint64_t)zo_outs2[0], zo_got2, sizeof(zo_got2), &zo_nb2) == RT_FFI_OK &&
+                         zo_got2[0] == 1.5f && zo_got2[3] == 4.5f,
+                     "ZERO_ONCE e2e FFI dirty-scratch recapture returns exact re-zeroed output");
+            st_check(alien_ml_ffi_free(st, (uint64_t)zo_outs2[0]) == RT_FFI_OK, "ZERO_ONCE e2e free FFI recapture output");
+            ffi_lock();
+            uint64_t zo_caps2 = pl_zo ? pl_zo->cg_captures : 0u;
+            bool zo_clean2 = pl_zo && !rt_plan_has_dirty_zero_once(pl_zo) &&
+                             pl_zo->ops[0].dscratch && !pl_zo->ops[0].dscratch->dirty;
+            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
+                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
+                rt_plan_scratch_mark_dirty(pl_zo);
+            }
+            ffi_unlock();
+            st_check(zo_caps2 == 2u && zo_clean2,
+                     "ZERO_ONCE e2e FFI dirty replay guard incremented captures 1->2 and cleared O(1) dirty flag");
+            /* 2) Daemon RPC PLAN_RUN dirty-scratch replay guard must re-zero garbage and recapture (2->3). */
+            char rcmd[128], rresp[256];
+            size_t rlen = 0;
+            snprintf(rcmd, sizeof(rcmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_zo, hz);
+            st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE e2e daemon RPC dirty-scratch PLAN_RUN forces clean recapture");
+            uint64_t rpc_hout = 0;
+            st_check(sscanf(rresp, "OK %*s %" PRIu64, &rpc_hout) == 1 && rpc_hout > 0,
+                     "ZERO_ONCE e2e daemon RPC PLAN_RUN parsed output handle");
+            float zo_got3[4] = {0};
+            uint64_t zo_nb3 = 0;
+            st_check(alien_ml_ffi_download(st, rpc_hout, zo_got3, sizeof(zo_got3), &zo_nb3) == RT_FFI_OK &&
+                         zo_got3[0] == 1.5f && zo_got3[3] == 4.5f,
+                     "ZERO_ONCE e2e daemon RPC dirty-scratch recapture returns exact re-zeroed output");
+            st_check(alien_ml_ffi_free(st, rpc_hout) == RT_FFI_OK, "ZERO_ONCE e2e free daemon RPC output");
+            ffi_lock();
+            uint64_t zo_caps3 = pl_zo ? pl_zo->cg_captures : 0u;
+            bool zo_clean3 = pl_zo && !rt_plan_has_dirty_zero_once(pl_zo);
+            CUdeviceptr p_hz = 0, p_ho = 0;
+            uint64_t zo_stream = (uint64_t)(uintptr_t)rt_st->cu.stream;
+            if (rt_lookup_handle(rt_st, hz)) p_hz = rt_lookup_handle(rt_st, hz)->dev_ptr;
+            if (rt_lookup_handle(rt_st, ho)) p_ho = rt_lookup_handle(rt_st, ho)->dev_ptr;
+            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
+                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
+                rt_plan_scratch_mark_dirty(pl_zo);
+            }
+            ffi_unlock();
+            st_check(zo_caps3 == 3u && zo_clean3 && p_hz && p_ho,
+                     "ZERO_ONCE e2e daemon RPC dirty guard incremented captures 2->3 and cleared O(1) dirty flag");
+            /* 3) DLPack alien_ml_dlpack_plan_run_ptrs dirty-scratch replay guard must re-zero and recapture (3->4). */
+            RtDlPtrArg zdlp_in[1] = {{(uint64_t)p_hz, 4, RT_FFI_F32, 0u}};
+            RtDlPtrArg zdlp_out[1] = {{(uint64_t)p_ho, 4, RT_FFI_F32, 0u}};
+            st_check(alien_ml_dlpack_plan_run_ptrs(st, (int64_t)pid_zo, zo_stream, 1, zdlp_in, 1, zdlp_out, 0u) ==
+                         RT_FFI_OK,
+                     "ZERO_ONCE e2e DLPack dirty-scratch plan_run_ptrs forces clean recapture");
+            float zo_got4[4] = {0};
+            uint64_t zo_nb4 = 0;
+            st_check(alien_ml_ffi_download(st, ho, zo_got4, sizeof(zo_got4), &zo_nb4) == RT_FFI_OK &&
+                         zo_got4[0] == 1.5f && zo_got4[3] == 4.5f,
+                     "ZERO_ONCE e2e DLPack dirty-scratch recapture returns exact re-zeroed output");
+            ffi_lock();
+            uint64_t zo_caps4 = pl_zo ? pl_zo->cg_captures : 0u;
+            bool zo_clean4 = pl_zo && !rt_plan_has_dirty_zero_once(pl_zo);
+            ffi_unlock();
+            st_check(zo_caps4 == 4u && zo_clean4,
+                     "ZERO_ONCE e2e DLPack dirty guard incremented captures 3->4 and cleared O(1) dirty flag");
+            /* 4) Sol M1 regression: failed run inside caller CGRAPH_BEGIN marks live captured plan dirty;
+             * a subsequent clean caller CGRAPH_BEGIN capture MUST NOT call rt_plan_cg_destroy mid-capture,
+             * must complete capture cleanly, replay exact output, and free with 0 leaks. */
+            const int32_t bad_i32[4] = {1, 2, 3, 4};
+            uint64_t hz_bad = 0;
+            st_check(alien_ml_ffi_upload(st, RT_FFI_I32, bad_i32, 4, &hz_bad) == RT_FFI_OK && hz_bad > 0,
+                     "ZERO_ONCE Sol M1 upload wrong-dtype handle");
+            st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", rresp, sizeof(rresp), &rlen) == RT_FFI_OK &&
+                         strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_BEGIN #1");
+            snprintf(rcmd, sizeof(rcmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_zo, hz_bad);
+            st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "ERR ", 4) == 0,
+                     "ZERO_ONCE Sol M1 wrong-dtype PLAN_RUN inside caller CGRAPH_BEGIN fails & marks dirty");
+            st_check(st_rpc(st, "V1 1 CGRAPH_END", rresp, sizeof(rresp), &rlen) == RT_FFI_OK &&
+                         strncmp(rresp, "ERR ", 4) == 0,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_END #1 cleanly aborts failed capture");
+            ffi_lock();
+            bool still_cap_and_dirty = pl_zo && pl_zo->cg_captured && rt_plan_has_dirty_zero_once(pl_zo);
+            ffi_unlock();
+            st_check(still_cap_and_dirty,
+                     "ZERO_ONCE Sol M1 plan stays cg_captured && zero_once_dirty after failed capture #1");
+            /* Clean caller CGRAPH_BEGIN while pl_zo->cg_captured && zero_once_dirty is live. */
+            st_check(st_rpc(st, "V1 1 CGRAPH_BEGIN", rresp, sizeof(rresp), &rlen) == RT_FFI_OK &&
+                         strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 clean caller CGRAPH_BEGIN #2 while dirty graph live");
+            snprintf(rcmd, sizeof(rcmd), "V1 1 PLAN_RUN %" PRIu64 " 1 %" PRIu64 " 0", pid_zo, hz);
+            st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 daemon PLAN_RUN inside caller CGRAPH_BEGIN #2 defers teardown & succeeds");
+            uint64_t cg_hout1 = 0;
+            st_check(sscanf(rresp, "OK %*s %" PRIu64, &cg_hout1) == 1 && cg_hout1 > 0,
+                     "ZERO_ONCE Sol M1 parsed captured daemon output handle");
+            int64_t cg_outs[1] = {0};
+            int32_t cg_nout = 0;
+            st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid_zo, zo_ins, 1, cg_outs, 1, &cg_nout, 0u) ==
+                             RT_FFI_OK &&
+                         cg_nout == 1 && cg_outs[0] > 0,
+                     "ZERO_ONCE Sol M1 FFI PLAN_RUN inside caller CGRAPH_BEGIN #2 defers teardown & succeeds");
+            st_check(st_rpc(st, "V1 1 CGRAPH_END", rresp, sizeof(rresp), &rlen) == RT_FFI_OK &&
+                         strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 clean caller CGRAPH_END #2 succeeds");
+            uint64_t gid2 = 0;
+            st_check(sscanf(rresp, "OK %*s %" PRIu64, &gid2) == 1 && gid2 > 0,
+                     "ZERO_ONCE Sol M1 parsed caller graph id #2");
+            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_RUN %" PRIu64 " 1", gid2);
+            st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_RUN #2 succeeds");
+            float zo_got5[4] = {0};
+            uint64_t zo_nb5 = 0;
+            st_check(alien_ml_ffi_download(st, cg_hout1, zo_got5, sizeof(zo_got5), &zo_nb5) == RT_FFI_OK &&
+                         zo_got5[0] == 1.5f && zo_got5[3] == 4.5f,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_RUN #2 produces exact output");
+            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_FREE %" PRIu64, gid2);
+            st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_FREE #2 succeeds");
+            st_check(alien_ml_ffi_free(st, cg_hout1) == RT_FFI_OK &&
+                         alien_ml_ffi_free(st, (uint64_t)cg_outs[0]) == RT_FFI_OK &&
+                         alien_ml_ffi_free(st, hz_bad) == RT_FFI_OK,
+                     "ZERO_ONCE Sol M1 free caller-capture handles");
+            unsetenv("ALIEN_ML_PLAN_CGRAPH");
+            char zcmd[64];
+            snprintf(zcmd, sizeof(zcmd), "V1 1 PLAN_FREE %" PRIu64, pid_zo);
+            st_check(st_rpc(st, zcmd, outp, sizeof(outp), &pn) == RT_FFI_OK && strncmp(outp, "OK ", 3) == 0,
+                     "ZERO_ONCE e2e PLAN_FREE destroys graph and frees dscratch without double-free");
+            st_check(alien_ml_ffi_free(st, hz) == RT_FFI_OK, "ZERO_ONCE e2e free input handle");
+        }
         st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
                      alien_ml_ffi_free(st, ho) == RT_FFI_OK,
                  "CR12-W4 mock free inputs/output");
@@ -7345,6 +7527,160 @@ static void st_pr1_runtime_invariants(void) {
     (void)alien_ml_ffi_destroy(s);
 }
 
+static int g_st_zo_allocs = 0;
+static int g_st_zo_frees = 0;
+static int g_st_zo_memsets = 0;
+static CUdeviceptr g_st_zo_next_ptr = (CUdeviceptr)0x20000000u;
+
+static CUresult st_zo_mem_alloc(CUdeviceptr *p, size_t bytes) {
+    g_st_zo_allocs++;
+    *p = g_st_zo_next_ptr;
+    g_st_zo_next_ptr += (CUdeviceptr)(((bytes + 255u) & ~(size_t)255u) + 256u);
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_zo_mem_free(CUdeviceptr p) {
+    if (p) g_st_zo_frees++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_zo_memset_d8(CUdeviceptr p, unsigned char v, size_t n, CUstream s) {
+    (void)p; (void)v; (void)n; (void)s;
+    g_st_zo_memsets++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_zo_stream_sync(CUstream s) {
+    (void)s;
+    return CUDA_SUCCESS;
+}
+
+/* Verifies ALLOC <dt> <n> ZERO_ONCE parser guards, warm-up zeroing, 0-memset graph capture,
+ * dirty-on-error re-zeroing, eager/caller-capture fallback, and 0-leak plan teardown. */
+static void st_alloc_zero_once(void) {
+    RtState *mst = (RtState *)calloc(1, sizeof(RtState));
+    st_check(mst != NULL, "alloc mock RtState for ALLOC ZERO_ONCE selftest");
+    if (!mst) return;
+    mst->is_cuda = true;
+    mst->cu.loaded = true;
+    mst->cu.is_mock = true;
+    mst->cu.cuMemAlloc_v2 = st_zo_mem_alloc;
+    mst->cu.cuMemFree_v2 = st_zo_mem_free;
+    mst->cu.cuMemsetD8Async = st_zo_memset_d8;
+    mst->cu.cuStreamSynchronize = st_zo_stream_sync;
+    mst->handle_seed = 1u;
+
+    /* 1. Parser & PLAN_CREATE validation: invalid flag, trailing token, overflow, and output rejection. */
+    char eb[256] = {0}, ec[64] = {0};
+    RtPlanOp op;
+    char *t_badflag[] = {"ALLOC", "f32", "16", "BOGUS"};
+    memset(&op, 0, sizeof(op));
+    st_check(!rt_plan_parse_alloc(mst, t_badflag, 4, &op, eb, sizeof(eb)),
+             "ALLOC ZERO_ONCE rejects unknown flag");
+    char *t_extra[] = {"ALLOC", "f32", "16", "ZERO_ONCE", "EXTRA"};
+    memset(&op, 0, sizeof(op));
+    st_check(!rt_plan_parse_alloc(mst, t_extra, 5, &op, eb, sizeof(eb)),
+             "ALLOC ZERO_ONCE rejects trailing token");
+    char *t_ovf[] = {"ALLOC", "f32", "4611686018427387904", "ZERO_ONCE"};
+    memset(&op, 0, sizeof(op));
+    st_check(!rt_plan_parse_alloc(mst, t_ovf, 4, &op, eb, sizeof(eb)),
+             "ALLOC ZERO_ONCE rejects byte-size overflow");
+
+    int failed_at = -1, pid = 0;
+    const char *bad_out_body = "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nALLOC f32 16 ZERO_ONCE";
+    st_check(!rt_plan_create_buf(mst, bad_out_body, strlen(bad_out_body), &pid, &failed_at, ec, eb, sizeof(eb)) &&
+             strstr(eb, "cannot be a plan output") != NULL && pid == 0,
+             "PLAN_CREATE rejects ALLOC ZERO_ONCE as a plan output");
+
+    /* 2. Valid plan with ALLOC f32 64 ZERO_ONCE + ALLOC f32 4 UNINIT (output). */
+    const char *ok_body = "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\nALLOC f32 64 ZERO_ONCE\nALLOC f32 4 UNINIT";
+    failed_at = -1; pid = 0;
+    ec[0] = '\0'; eb[0] = '\0';
+    st_check(rt_plan_create_buf(mst, ok_body, strlen(ok_body), &pid, &failed_at, ec, eb, sizeof(eb)) && pid > 0,
+             "PLAN_CREATE allocates op->dscratch for ALLOC ZERO_ONCE on CUDA");
+    RtCompiledPlan *pl = rt_plan_lookup(mst, pid);
+    st_check(pl != NULL && pl->has_zero_once && !pl->zero_once_dirty && pl->ops[0].dscratch != NULL,
+             "ZERO_ONCE sets has_zero_once=true, zero_once_dirty=false, and allocates op->dscratch");
+    if (!pl) { free(mst); return; }
+
+    g_st_zo_allocs = 0; g_st_zo_frees = 0; g_st_zo_memsets = 0;
+
+    /* 3. Warm-up dry run allocates dscratch once and zeroes once; freeing borrowed slot keeps dscratch. */
+    mst->plan_warmup_dry = true;
+    uint64_t wh = 0;
+    st_check(rt_plan_exec_alloc(mst, &pl->ops[0], &wh, ec, eb, sizeof(eb)) && wh != 0 &&
+             g_st_zo_allocs == 1 && g_st_zo_memsets == 1 && g_st_zo_frees == 0 &&
+             mst->slots[rt_handle_slot(wh)].is_external && !pl->ops[0].dscratch->dirty,
+             "ZERO_ONCE warm-up allocates & zeroes dscratch once via borrowed slot");
+    rt_free_slot_idx(mst, rt_handle_slot(wh));
+    mst->plan_warmup_dry = false;
+    st_check(g_st_zo_frees == 0 && mst->active_handles == 0,
+             "freeing borrowed ZERO_ONCE slot does not free dscratch and keeps active_handles=0");
+
+    /* 4. Pre-capture reset re-zeroes dscratch outside capture; own capture emits 0 memsets and 0 allocs. */
+    st_check(rt_plan_zero_once_reset(mst, pl) && g_st_zo_memsets == 2 && !pl->ops[0].dscratch->dirty,
+             "rt_plan_zero_once_reset zeroes dscratch once before capture");
+    mst->cu.is_capturing = true;
+    mst->plan_own_capture = true;
+    uint64_t ch = 0;
+    st_check(rt_plan_exec_alloc(mst, &pl->ops[0], &ch, ec, eb, sizeof(eb)) && ch != 0 &&
+             g_st_zo_allocs == 1 && g_st_zo_memsets == 2 &&
+             mst->slots[rt_handle_slot(ch)].dev_ptr == pl->ops[0].dscratch->ptr,
+             "ZERO_ONCE inside plan_own_capture emits 0 memsets and reuses dscratch");
+    rt_free_slot_idx(mst, rt_handle_slot(ch));
+    mst->cu.is_capturing = false;
+    mst->plan_own_capture = false;
+
+    /* 5. Marking dirty on error/abort sets O(1) zero_once_dirty, forces capture fail-closed, and resets cleanly. */
+    rt_plan_scratch_mark_dirty(pl);
+    st_check(pl->ops[0].dscratch->dirty && rt_plan_has_dirty_zero_once(pl),
+             "rt_plan_scratch_mark_dirty marks ZERO_ONCE scratch & O(1) plan flag dirty");
+    mst->cu.is_capturing = true;
+    mst->plan_own_capture = true;
+    uint64_t bad_ch = 0;
+    st_check(!rt_plan_exec_alloc(mst, &pl->ops[0], &bad_ch, ec, eb, sizeof(eb)) && bad_ch == 0,
+             "dirty ZERO_ONCE fails closed if capture runs without reset");
+    mst->cu.is_capturing = false;
+    mst->plan_own_capture = false;
+    mst->plan_warmup_dry = true;
+    uint64_t wh2 = 0;
+    st_check(rt_plan_exec_alloc(mst, &pl->ops[0], &wh2, ec, eb, sizeof(eb)) && wh2 != 0 &&
+             g_st_zo_allocs == 1 && g_st_zo_memsets == 3 && !pl->ops[0].dscratch->dirty,
+             "dirty ZERO_ONCE re-zeroes on next warm-up without reallocating");
+    rt_free_slot_idx(mst, rt_handle_slot(wh2));
+    mst->plan_warmup_dry = false;
+    st_check(rt_plan_zero_once_reset(mst, pl) && !rt_plan_has_dirty_zero_once(pl) && g_st_zo_memsets == 4,
+             "rt_plan_zero_once_reset clears O(1) zero_once_dirty flag");
+
+    /* 6. Eager CUDA run & caller-managed outer CGRAPH_BEGIN fall back to normal zeroed pooled slots. */
+    uint64_t eh = 0;
+    st_check(rt_plan_exec_alloc(mst, &pl->ops[0], &eh, ec, eb, sizeof(eb)) && eh != 0 &&
+             !mst->slots[rt_handle_slot(eh)].is_external &&
+             mst->slots[rt_handle_slot(eh)].dev_ptr != pl->ops[0].dscratch->ptr &&
+             g_st_zo_memsets == 5,
+             "eager ZERO_ONCE allocates independent zeroed slot without touching dscratch");
+    rt_free_slot_idx(mst, rt_handle_slot(eh));
+
+    mst->cu.is_capturing = true;
+    mst->plan_own_capture = false;
+    uint64_t ogh = 0;
+    st_check(rt_plan_exec_alloc(mst, &pl->ops[0], &ogh, ec, eb, sizeof(eb)) && ogh != 0 &&
+             !mst->slots[rt_handle_slot(ogh)].is_external && g_st_zo_memsets == 6,
+             "caller-managed CGRAPH_BEGIN ZERO_ONCE allocates normal zeroed pooled slot");
+    rt_free_slot_idx(mst, rt_handle_slot(ogh));
+    mst->cu.is_capturing = false;
+
+    /* 7. Plan teardown + pool drain releases every device allocation cleanly with 0 leaks. */
+    for (int pi = 1; pi < RT_MAX_PLANS; ++pi) {
+        if (mst->plans[pi] == pl) mst->plans[pi] = NULL;
+    }
+    st_check(rt_plan_free_with_cg(mst, pl), "rt_plan_free_with_cg releases ZERO_ONCE dscratch");
+    rt_plan_pool_trim(mst, 0);
+    st_check(g_st_zo_frees == g_st_zo_allocs && mst->active_handles == 0,
+             "ZERO_ONCE teardown frees all device allocations with 0 leaks and active_handles=0");
+    free(mst);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -7373,6 +7709,7 @@ int main(int argc, char **argv) {
     st_safetensors_sigbus();
     st_lt_graph_workspace_lease_reclaim();
     st_pr1_runtime_invariants();
+    st_alloc_zero_once();
     st_sigbus_race();
     st_sigbus_resethand();
     st_sigbus_async();
