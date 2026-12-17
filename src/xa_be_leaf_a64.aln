@@ -1404,11 +1404,11 @@
       (vec 'leaf-clone fast desc tier tags stk-cls)
       nil)))
 
-;; Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+;; Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`.
 (def- xa-be-a64-leaf-entry-guards (c-sym slow)
-  (list (list 'cbnz 9 slow) '(ldar-b 9 9) '(adr-lbl 9 "rt_lib_init_errbuf")
-        (list 'cbnz 9 slow) '(ldar-x 9 9) '(adr-lbl 9 "rt_lib_err_active")
-        (list 'bcond "ne" slow) '(cmp-i 9 1) '(ldar-x 9 9) '(adr-lbl 9 "rt_lib_init_state") (list 'lbl c-sym)))
+  (list (list 'cbnz 10 slow) '(orr-r 10 10 9) '(ldar-b 9 9) '(adr-lbl 9 "rt_lib_init_errbuf")
+        '(orr-r 10 10 9) '(ldar-x 9 9) '(adr-lbl 9 "rt_lib_err_active")
+        '(sub-i 10 9 1) '(ldar-x 9 9) '(adr-lbl 9 "rt_lib_init_state") (list 'lbl c-sym)))
 
 ;; Three-symbol AArch64 leaf (Section 3.6): `c-sym` (acquire loads of the lifecycle globals and the per-tag entry
 ;; checks branching to `xa_lf_slow_<c-sym>` before touching any argument register; Tier 1 then packs), the fast body,

@@ -442,7 +442,8 @@
                   (b (char-code-at lut (char-code-at s (fx+ p 3)))))
               (if (fx> (fxor a b) 63)
                 'all
-                (xa-comp-tmpl-scan-rec-pieces lut s j end (put need (fxor a (fxshl b 6)) t))))
+                (let ((k (fxor a (fxshl b 6))))
+                  (xa-comp-tmpl-scan-rec-pieces lut s j end (if (has need k) need (put need k t))))))
             'all))))))
 
 ;; Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
@@ -451,28 +452,33 @@
     need-m
     (let* ((st (car starts))
            (sh (fxand st 15))
-           (sub (at subs sh))
-           (pcs (at sub 2)))
+           (sb (at subs sh))
+           (pcs (at sb 2)))
       (if (vecp pcs)
         (xa-comp-tmpl-scan-starts-pieces (cdr starts) subs lut need-m)
-        (let* ((s (at sub 0))
+        (let* ((s (at sb 0))
                (off (fxshr st 4))
                (end (string-find s "\n" off))
+               (rec (sub s off end))
                (cur0 (get need-m sh))
                (cur (if (null cur0) (map) cur0))
-               (nxt (xa-comp-tmpl-scan-rec-pieces lut s off end cur)))
+               (nxt (xa-comp-tmpl-scan-rec-pieces lut rec 0 (len rec) cur)))
           (xa-comp-tmpl-scan-starts-pieces (cdr starts) subs lut (put need-m sh nxt)))))))
 
-;; Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
-(def- xa-comp-tmpl-pieces-sel (lut s i end need idx acc)
+;; Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+;; `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+(def- xa-comp-tmpl-pieces-sel (lut s i end need idx rem acc)
   (cond
-    ((fx>= i end) (xa-air-list-to-vec (reverse acc)))
+    ((or (fx>= i end) (and (not (eq need 'all)) (fx<= rem 0)))
+     (xa-air-list-to-vec (reverse acc)))
     ((or (eq need 'all) (has need idx))
      (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
-       (xa-comp-tmpl-pieces-sel lut s (nth 0 r) end need (fx+ idx 1) (cons (cons (nth 1 r) (reverse (nth 2 r))) acc))))
+       (xa-comp-tmpl-pieces-sel lut s (nth 0 r) end need (fx+ idx 1) (fx- rem 1)
+         (cons (cons (nth 1 r) (reverse (nth 2 r))) acc))))
     (t
-     (let ((j (xa-comp-tmpl-skip-to-sp s i end)))
-       (xa-comp-tmpl-pieces-sel lut s (fx+ j 1) end need (fx+ idx 1) (cons nil acc))))))
+     (let* ((sp (string-find s " " i))
+            (j (if (or (fx< sp 0) (fx> sp end)) end sp)))
+       (xa-comp-tmpl-pieces-sel lut s (fx+ j 1) end need (fx+ idx 1) rem (cons nil acc))))))
 
 ;; Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
 (def- xa-comp-tmpl-mat-subs (subs k n lut need-m acc)
@@ -485,7 +491,8 @@
         (let* ((need (if (eq need-m 'all) 'all (get need-m k)))
                (pv (if (or (null need) (and (not (eq need 'all)) (fx= (map-len need) 0)))
                      (vec)
-                     (xa-comp-tmpl-pieces-sel lut (at sub 0) (car pcs) (cdr pcs) need 0 nil))))
+                     (xa-comp-tmpl-pieces-sel lut (at sub 0) (car pcs) (cdr pcs) need 0
+                       (if (eq need 'all) 1 (map-len need)) nil))))
           (xa-comp-tmpl-mat-subs subs (fx+ k 1) n lut need-m
             (cons (vec (at sub 0) (at sub 1) pv (at sub 3)) acc)))))))
 

@@ -961,7 +961,14 @@ func xaCompTmplScanRecPieces(lut any, s any, i any, end any, need any) any {
 				if ((a | b) > 63) {
 					return alSym("all")
 				} else {
-					return xaCompTmplScanRecPieces(lut, s, j, end, alPut(need, (a | alWrap(alShl(b, 6))), true))
+					k := (a | alWrap(alShl(b, 6)))
+					return xaCompTmplScanRecPieces(
+						lut,
+						s,
+						j,
+						end,
+						func() any { if alHas(need, k) { return need }; return alPut(need, k, true) }(),
+					)
 				}
 			} else {
 				return alSym("all")
@@ -978,26 +985,28 @@ func xaCompTmplScanStartsPieces(starts any, subs any, lut any, needM any) any {
 	} else {
 		st := alHead(starts)
 		sh := (st & 15)
-		sub := alAt(subs, sh)
-		pcs := alAt(sub, 2)
+		sb := alAt(subs, sh)
+		pcs := alAt(sb, 2)
 		if vecp(pcs) {
 			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, needM)
 		} else {
-			s := alAt(sub, 0)
+			s := alAt(sb, 0)
 			off := alShr(st, 4)
 			end := stringFind(s, "\n", off)
+			rec := alSub(s, off, end)
 			cur0 := alGet(needM, sh)
 			cur := func() any { if (cur0 == nil) { return map[any]any{} }; return cur0 }()
-			nxt := xaCompTmplScanRecPieces(lut, s, off, end, cur)
+			nxt := xaCompTmplScanRecPieces(lut, rec, 0, alLen(rec), cur)
 			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, alPut(needM, sh, nxt))
 		}
 	}
 }
 
-// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
 // local
-func xaCompTmplPiecesSel(lut any, s any, i any, end any, need any, idx any, acc any) any {
-	if (i >= end) {
+func xaCompTmplPiecesSel(lut any, s any, i any, end any, need any, idx any, rem any, acc any) any {
+	if ((i >= end) || ((!(alEq(need, alSym("all")))) && (rem <= 0))) {
 		return xaAirListToVec(reverse(acc))
 	} else if (alEq(need, alSym("all")) || alHas(need, idx)) {
 		r := xaCompTmplRunDirect(lut, s, i, end, 0, nil)
@@ -1008,11 +1017,22 @@ func xaCompTmplPiecesSel(lut any, s any, i any, end any, need any, idx any, acc 
 			end,
 			need,
 			alWrap((idx + 1)),
+			alWrap((rem - 1)),
 			alCons(alCons(nth(1, r), reverse(nth(2, r))), acc),
 		)
 	} else {
-		j := xaCompTmplSkipToSp(s, i, end)
-		return xaCompTmplPiecesSel(lut, s, alWrap((j + 1)), end, need, alWrap((idx + 1)), alCons(nil, acc))
+		sp := stringFind(s, " ", i)
+		j := func() any { if ((sp < 0) || (sp > end)) { return end }; return sp }()
+		return xaCompTmplPiecesSel(
+			lut,
+			s,
+			alWrap((j + 1)),
+			end,
+			need,
+			alWrap((idx + 1)),
+			rem,
+			alCons(nil, acc),
+		)
 	}
 }
 
@@ -1028,7 +1048,22 @@ func xaCompTmplMatSubs(subs any, k any, n any, lut any, needM any, acc any) any 
 			return xaCompTmplMatSubs(subs, alWrap((k + 1)), n, lut, needM, alCons(sub, acc))
 		} else {
 			need := func() any { if alEq(needM, alSym("all")) { return alSym("all") }; return alGet(needM, k) }()
-			pv := func() any { if ((need == nil) || ((!(alEq(need, alSym("all")))) && (alLen(need) == 0))) { return []any{} }; return xaCompTmplPiecesSel(lut, alAt(sub, 0), alHead(pcs), alTail(pcs), need, 0, nil) }()
+			pv := func() any {
+				if ((need == nil) || ((!(alEq(need, alSym("all")))) && (alLen(need) == 0))) {
+					return []any{}
+				} else {
+					return xaCompTmplPiecesSel(
+						lut,
+						alAt(sub, 0),
+						alHead(pcs),
+						alTail(pcs),
+						need,
+						0,
+						func() any { if alEq(need, alSym("all")) { return 1 }; return alLen(need) }(),
+						nil,
+					)
+				}
+			}()
 			return xaCompTmplMatSubs(
 				subs,
 				alWrap((k + 1)),

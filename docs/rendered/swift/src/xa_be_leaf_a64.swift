@@ -2726,17 +2726,17 @@ func xaBeA64LeafUAssemble(_ cSym: Any?, _ ps: Any?, _ r: Any?, _ tags: Any?, _ s
     }
 }
 
-/// Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+/// Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`.
 private func xaBeA64LeafEntryGuards(_ cSym: Any?, _ slow: Any?) -> Any? {
     return [
-        ["cbnz", 9, slow],
+        ["cbnz", 10, slow],
+        ["orr-r", 10, 10, 9],
         ["ldar-b", 9, 9],
         ["adr-lbl", 9, "rt_lib_init_errbuf"],
-        ["cbnz", 9, slow],
+        ["orr-r", 10, 10, 9],
         ["ldar-x", 9, 9],
         ["adr-lbl", 9, "rt_lib_err_active"],
-        ["bcond", "ne", slow],
-        ["cmp-i", 9, 1],
+        ["sub-i", 10, 9, 1],
         ["ldar-x", 9, 9],
         ["adr-lbl", 9, "rt_lib_init_state"],
         ["lbl", cSym]
