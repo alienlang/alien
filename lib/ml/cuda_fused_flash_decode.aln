@@ -2,9 +2,11 @@
 ;;; GQA/MQA/MHA Attention with Optional Softcap & Paged KV-Cache (m41).
 ;;;
 ;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra.uni, 0 stack, 0 spills, 0 atomics).
-;;; Kernels (10 kernels x sm_80/sm_90 = 20 PTX modules):
-;;;   * ffd_splitk_tc_{d128,paged_d128}_{bf16,f16} (via ml.cuda_fused_flash_decode_tc): TensorCore
-;;;     mma.sync.m16n8k16 GQA 1..8 D=128 BF16/FP16 contiguous & paged 3-slot cp.async ring (block=64).
+;;; Kernels (24 kernels x sm_80/sm_90 = 48 PTX modules):
+;;;   * ffd_splitk_tc{,f,2w,2wf}_{d128,paged_d128}_{bf16,f16} (4-warp 6 CTAs/SM & 2-warp 11 CTAs/SM,
+;;;     80-reg branchless full-tile fast + tail-safe general) &
+;;;     ffd_splitk_reduce_tc_{bf16,f16} (8-warp, block=256, 1-barrier overlapped-load reduce)
+;;;     via ml.cuda_fused_flash_decode_tc: TensorCore mma.sync.m16n8k16 GQA 1..8 D=128 BF16/FP16.
 ;;;   * ffd_splitk_attn_{bf16,f16,f32}: 2-stage Split-K Flash-Decoding over T_kv in [1, 131072]
 ;;;     with GQA/MQA/MHA head grouping (Hq % Hkv == 0), D in [16, 256], optional tanh softcap,
 ;;;     and contiguous or paged KV-cache (block_table[B, max_blocks], page_size P).
@@ -738,15 +740,20 @@
             "L_RD_RET:"
             "  ret; }")))))
 
-  ;; Return all 14 PTX kernels for arch ("sm_80" or "sm_90"): w2 + w1 TensorCore (bf16/f16 x contig/paged) + generic split/reduce.
+  ;; Return all 24 PTX kernels for arch ("sm_80" or "sm_90").
   (def ffd-all-kernels-for ((arch str)) -> (list FfdKernel)
     (check-arch! arch)
     (append
       (flatmap (lambda ((dt sym))
                  (list (make-ffdkernel (tc/ffd-tc-name dt nil) (tc/ffd-tc-ptx arch dt nil) (tc/ffd-tc-threads))
                        (make-ffdkernel (tc/ffd-tc-name dt t) (tc/ffd-tc-ptx arch dt t) (tc/ffd-tc-threads))
-                       (make-ffdkernel (tc/ffd-tc-w1-name dt nil) (tc/ffd-tc-w1-ptx arch dt nil) (tc/ffd-tc-w1-threads))
-                       (make-ffdkernel (tc/ffd-tc-w1-name dt t) (tc/ffd-tc-w1-ptx arch dt t) (tc/ffd-tc-w1-threads))))
+                       (make-ffdkernel (tc/ffd-tc-fast-name dt nil) (tc/ffd-tc-fast-ptx arch dt nil) (tc/ffd-tc-threads))
+                       (make-ffdkernel (tc/ffd-tc-fast-name dt t) (tc/ffd-tc-fast-ptx arch dt t) (tc/ffd-tc-threads))
+                       (make-ffdkernel (tc/ffd-tc2w-name dt nil) (tc/ffd-tc2w-ptx arch dt nil) (tc/ffd-tc2w-threads))
+                       (make-ffdkernel (tc/ffd-tc2w-name dt t) (tc/ffd-tc2w-ptx arch dt t) (tc/ffd-tc2w-threads))
+                       (make-ffdkernel (tc/ffd-tc2w-fast-name dt nil) (tc/ffd-tc2w-fast-ptx arch dt nil) (tc/ffd-tc2w-threads))
+                       (make-ffdkernel (tc/ffd-tc2w-fast-name dt t) (tc/ffd-tc2w-fast-ptx arch dt t) (tc/ffd-tc2w-threads))
+                       (make-ffdkernel (tc/ffd-tc-reduce-name dt) (tc/ffd-tc-reduce-ptx arch dt) (tc/ffd-tc-reduce-threads))))
                (list 'bf16 'f16))
       (flatmap (lambda ((dt sym))
                  (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
@@ -764,6 +771,34 @@
   (def ffd-input-keys () -> (list str) (list "q" "k_cache" "v_cache" "block_table"))
   (def ffd-output-keys () -> (list str) (list "out" "lse"))
 
+  ;; Return true when c qualifies for the D=128 GQA 1..8 TensorCore fast path.
+  (def- use-tc-p ((c FlashDecodeCfg)) -> bool
+    (let* ((dt (flashdecodecfg-dt c)) (hq (flashdecodecfg-n-q-heads c))
+           (hkv (flashdecodecfg-n-kv-heads c)) (d (flashdecodecfg-head-dim c))
+           (pg (flashdecodecfg-paged c)) (ps (flashdecodecfg-page-size c))
+           (gqa (fx/ hq hkv)))
+      (and (or (eq dt 'bf16) (eq dt 'f16)) (fx= d 128)
+           (fx>= gqa 1) (fx<= gqa 8) (fx= hq (fx* gqa hkv))
+           (not (f64> (flashdecodecfg-softcap c) 7.006492321624085e-46))
+           (or (not pg) (and (fx>= ps 16) (fx= (fxmod ps 16) 0))))))
+
+  ;; Select 2-warp TC geometry (11 CTAs/SM = 1188 CTAs/wave) when total CTAs exceed 1 wave of 4-warp TC (648).
+  (def- use-tc2w-p ((c FlashDecodeCfg)) -> bool
+    (fx> (fx* (fx* (flashdecodecfg-batch c) (flashdecodecfg-n-kv-heads c)) (flashdecodecfg-n-splits c)) 648))
+
+  ;; Return true when every non-empty split is an exact multiple of the TC tile size (16 for 2w, 32 for 4w).
+  (def- use-tc-fast-p ((c FlashDecodeCfg) (use-2w bool)) -> bool
+    (let ((tkv (flashdecodecfg-kv-len c)) (s (flashdecodecfg-n-splits c)))
+      (if use-2w (fx= (fxmod tkv 16) 0) (fx= (fxmod tkv (fx* 32 s)) 0))))
+
+  ;; Select the exact TensorCore split kernel name for c.
+  (def- tc-split-name-of ((c FlashDecodeCfg)) -> str
+    (let* ((dt (flashdecodecfg-dt c)) (pg (flashdecodecfg-paged c))
+           (use-2w (use-tc2w-p c)) (fast (use-tc-fast-p c use-2w)))
+      (if use-2w
+        (if fast (tc/ffd-tc2w-fast-name dt pg) (tc/ffd-tc2w-name dt pg))
+        (if fast (tc/ffd-tc-fast-name dt pg) (tc/ffd-tc-name dt pg)))))
+
   ;; Build Split-K Flash-Decoding PLAN_CREATE bundle.
   (def ffd-plan-build ((c FlashDecodeCfg) (refs (map str str)) (kids (map str i64))) -> FfdPlan
     (check-cfg! c)
@@ -771,32 +806,27 @@
            (hq (flashdecodecfg-n-q-heads c)) (hkv (flashdecodecfg-n-kv-heads c))
            (d (flashdecodecfg-head-dim c)) (tkv (flashdecodecfg-kv-len c))
            (s (flashdecodecfg-n-splits c))
+           (pg (flashdecodecfg-paged c)) (ps (flashdecodecfg-page-size c))
+           (use-tc (use-tc-p c)) (use-2w (and use-tc (use-tc2w-p c)))
+           (po-dt (if use-tc dt 'f32))
            (rq (mr/pe-ref-of "ffd" refs "q")) (rk (mr/pe-ref-of "ffd" refs "k_cache"))
            (rv (mr/pe-ref-of "ffd" refs "v_cache")) (rbt (mr/pe-ref-of "ffd" refs "block_table"))
            (bhqs (fx* (fx* b hq) s))
-           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 (fx* bhqs d) nil)) (r-po (mr/pe-last-reg p1))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) po-dt (fx* bhqs d) nil)) (r-po (mr/pe-last-reg p1))
            (p2 (mr/pe-alloc p1 'f32 bhqs nil)) (r-pl (mr/pe-last-reg p2))
            (p3 (mr/pe-alloc p2 dt (fx* (fx* b hq) d) nil)) (r-o (mr/pe-last-reg p3))
            (p4 (mr/pe-alloc p3 'f32 (fx* b hq) nil)) (r-lse (mr/pe-last-reg p4))
-           (pg (flashdecodecfg-paged c)) (ps (flashdecodecfg-page-size c))
-           (gqa (fx/ hq hkv))
-           (use-tc (and (or (eq dt 'bf16) (eq dt 'f16)) (fx= d 128)
-                        (fx>= gqa 1) (fx<= gqa 8) (fx= hq (fx* gqa hkv))
-                        (not (f64> (flashdecodecfg-softcap c) 7.006492321624085e-46))
-                        (or (not pg) (and (fx>= ps 16) (fx= (fxmod ps 16) 0)))))
-           (use-w1 (and use-tc (tc/ffd-tc-use-w1-p b hkv s)))
+           (tc-nm (if use-tc (tc-split-name-of c) ""))
+           (tc-bx (if use-2w (tc/ffd-tc2w-threads) (tc/ffd-tc-threads)))
            (p5 (if use-tc
-                 (mr/pe-klaunch "ffd" p4 kids
-                   (if use-w1 (tc/ffd-tc-w1-name dt pg) (tc/ffd-tc-name dt pg))
-                   (list s hkv b)
-                   (if use-w1 (tc/ffd-tc-w1-threads) (tc/ffd-tc-threads))
+                 (mr/pe-klaunch "ffd" p4 kids tc-nm (list s hkv b) tc-bx
                    (if pg
                      (list (rd dt rq) (rd dt rk) (rd dt rv) (cat "r:i32:" rbt)
-                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (wr dt (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
                            (_cu/u32a b) (_cu/u32a hq) (_cu/u32a hkv) (_cu/u32a tkv) (_cu/u32a s) (_cu/u32a ps)
                            (f32a (flashdecodecfg-scale c)))
                      (list (rd dt rq) (rd dt rk) (rd dt rv)
-                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (wr dt (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
                            (_cu/u32a b) (_cu/u32a hq) (_cu/u32a hkv) (_cu/u32a tkv) (_cu/u32a s)
                            (f32a (flashdecodecfg-scale c)))))
                  (mr/pe-klaunch "ffd" p4 kids (ffd-split-name dt) (list s hq b) 128
@@ -805,10 +835,15 @@
                          (_cu/u32a b) (_cu/u32a hq) (_cu/u32a hkv) (_cu/u32a d) (_cu/u32a tkv) (_cu/u32a s)
                          (_cu/u32a (if pg 1 0)) (_cu/u32a (if pg ps 0))
                          (f32a (flashdecodecfg-scale c)) (f32a (flashdecodecfg-softcap c))))))
-           (p6 (mr/pe-klaunch "ffd" p5 kids (ffd-reduce-name dt) (list hq b 1) 128
-                 (list (cat "r:f32:" (mr/pe-rref r-po)) (cat "r:f32:" (mr/pe-rref r-pl))
-                       (wr dt (mr/pe-rref r-o)) (cat "w:f32:" (mr/pe-rref r-lse))
-                       (_cu/u32a b) (_cu/u32a hq) (_cu/u32a d) (_cu/u32a s))))
+           (p6 (if use-tc
+                 (mr/pe-klaunch "ffd" p5 kids (tc/ffd-tc-reduce-name dt) (list hq b 1) (tc/ffd-tc-reduce-threads)
+                   (list (rd dt (mr/pe-rref r-po)) (cat "r:f32:" (mr/pe-rref r-pl))
+                         (wr dt (mr/pe-rref r-o)) (cat "w:f32:" (mr/pe-rref r-lse))
+                         (_cu/u32a b) (_cu/u32a hq) (_cu/u32a d) (_cu/u32a s)))
+                 (mr/pe-klaunch "ffd" p5 kids (ffd-reduce-name dt) (list hq b 1) 128
+                   (list (cat "r:f32:" (mr/pe-rref r-po)) (cat "r:f32:" (mr/pe-rref r-pl))
+                         (wr dt (mr/pe-rref r-o)) (cat "w:f32:" (mr/pe-rref r-lse))
+                         (_cu/u32a b) (_cu/u32a hq) (_cu/u32a d) (_cu/u32a s)))))
            (oregs (list r-o r-lse)) (onames (ffd-output-keys)))
       (make-ffdplan (reverse (mr/mpe-rev p6)) oregs onames (_cu/zip-reg-map onames oregs (map)))))
 
@@ -819,21 +854,29 @@
              (r (funcall load-k (ffdkernel-name k) (ffdkernel-ptx k) (ffdkernel-threads k))))
         (if (not (eq (car r) 'ok)) r (load-ks! load-k (cdr ks) (put acc (ffdkernel-name k) (cdr r)))))))
 
+  ;; Build the single TensorCore split kernel descriptor needed for c on arch.
+  (def- tc-split-kernel-for ((arch str) (c FlashDecodeCfg)) -> FfdKernel
+    (let* ((dt (flashdecodecfg-dt c)) (pg (flashdecodecfg-paged c))
+           (use-2w (use-tc2w-p c)) (fast (use-tc-fast-p c use-2w)))
+      (if use-2w
+        (if fast
+          (make-ffdkernel (tc/ffd-tc2w-fast-name dt pg) (tc/ffd-tc2w-fast-ptx arch dt pg) (tc/ffd-tc2w-threads))
+          (make-ffdkernel (tc/ffd-tc2w-name dt pg) (tc/ffd-tc2w-ptx arch dt pg) (tc/ffd-tc2w-threads)))
+        (if fast
+          (make-ffdkernel (tc/ffd-tc-fast-name dt pg) (tc/ffd-tc-fast-ptx arch dt pg) (tc/ffd-tc-threads))
+          (make-ffdkernel (tc/ffd-tc-name dt pg) (tc/ffd-tc-ptx arch dt pg) (tc/ffd-tc-threads))))))
+
   (def (ffd-plan-compile-for! !e)
     ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c FlashDecodeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
     (check-arch! arch) (check-cfg! c)
-    (let* ((dt (flashdecodecfg-dt c)) (pg (flashdecodecfg-paged c))
-           (base-ks (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
-                          (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
-           (use-w1 (tc/ffd-tc-use-w1-p (flashdecodecfg-batch c) (flashdecodecfg-n-kv-heads c) (flashdecodecfg-n-splits c)))
-           (ks (if (or (eq dt 'bf16) (eq dt 'f16))
-                 (cons (if use-w1
-                         (make-ffdkernel (tc/ffd-tc-w1-name dt pg) (tc/ffd-tc-w1-ptx arch dt pg) (tc/ffd-tc-w1-threads))
-                         (make-ffdkernel (tc/ffd-tc-name dt pg) (tc/ffd-tc-ptx arch dt pg) (tc/ffd-tc-threads)))
-                       base-ks)
-                 base-ks))
+    (let* ((dt (flashdecodecfg-dt c))
+           (ks (if (use-tc-p c)
+                 (list (tc-split-kernel-for arch c)
+                       (make-ffdkernel (tc/ffd-tc-reduce-name dt) (tc/ffd-tc-reduce-ptx arch dt) (tc/ffd-tc-reduce-threads)))
+                 (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
+                       (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128))))
            (lr (load-ks! load-k ks (map))))
       (if (not (eq (car lr) 'ok)) lr
         (let* ((kids (cdr lr)) (pl (ffd-plan-build c refs kids))
