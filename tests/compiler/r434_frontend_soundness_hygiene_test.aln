@@ -513,6 +513,440 @@
                                       (check-reject alien work 40 "r758 strict neg: append dotted-pair arg" '("--strict-types" "-O2") n11 "argument to append expected list, got (pair i64 i64)")))))))))))))
     (fx+ fpos fneg)))
 
+;; Verify container/record refinement write-guards across control-flow, binding, slice/delete, and get-or receivers
+;; in both `alien --check-contracts -O2 --verify-ir` and `alien-eval --check-contracts`, plus zero-false-positive pins.
+(def- check-ctr-cf-matrix ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((hdr "(type Pos (i64 x (> x 0)))\n(type R (record (:a Pos) &open))\n")
+         (t1 (cat hdr "(def f ((m (map str Pos))) -> i64 (get (map-put (map-del m \"x\") \"y\" -1) \"y\"))\n(def main () -> i64 (f (map \"x\" 1 \"y\" 2)))\n(main)\n"))
+         (t2 (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-take xs 2) 0 -2) 0))\n(def main () -> i64 (f (vec 1 2 3)))\n(main)\n"))
+         (t3 (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-sub xs 0 2) 0 -2) 0))\n(def main () -> i64 (f (vec 1 2 3)))\n(main)\n"))
+         (t4 (cat hdr "(def f ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (let* ((zs (if c xs ys)) (ws (vec-set zs 0 -3))) (vec-ref ws 0)))\n(def main () -> i64 (f (vec 1 2) (vec 3 4) t))\n(main)\n"))
+         (t5 (cat hdr "(def f ((r R) (c bool)) -> i64 (get (put (cond (c r) (t r)) (quote :a) -5) (quote :a)))\n(def main () -> i64 (f (map (quote :a) 10) t))\n(main)\n"))
+         (t6 (cat hdr "(def f ((xs (vec Pos)) (ys (vec Pos)) (k i64)) -> i64 (vec-ref (vec-set (case k (1 xs) (else ys)) 0 -4) 0))\n(def main () -> i64 (f (vec 1 2) (vec 3 4) 1))\n(main)\n"))
+         (t7 (cat hdr "(def f ((xs (vec Pos)) (ys (vec Pos))) -> i64 (vec-ref (vec-set (match 1 (1 xs) (_ ys)) 0 -4) 0))\n(def main () -> i64 (f (vec 1 2) (vec 3 4)))\n(main)\n"))
+         (t8 (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (let ((k 1)) xs) 0 -4) 0))\n(def main () -> i64 (f (vec 1 2)))\n(main)\n"))
+         (t9 (cat hdr "(def f ((opt (? (vec Pos))) (fb (vec Pos))) -> i64 (vec-ref (vec-set (or opt fb) 0 -4) 0))\n(def main () -> i64 (f nil (vec 1 2)))\n(main)\n"))
+         (t10 (cat hdr "(def f ((r R) (c bool)) -> i64 (get (map-merge (if c r r) (map (quote :a) -77)) (quote :a)))\n(def main () -> i64 (f (map (quote :a) 5) t))\n(main)\n"))
+         (t11 (cat hdr "(def f ((vv (vec (vec Pos))) (fb (vec Pos))) -> i64 (vec-ref (vec-set (vec-get-or vv 0 fb) 0 -6) 0))\n(def main () -> i64 (f (vec (vec 1 2)) (vec 3 4)))\n(main)\n"))
+         (t12 (cat hdr "(def f ((m (map str (vec Pos))) (fb (vec Pos))) -> i64 (vec-ref (vec-set (get-or m \"k\" fb) 0 -6) 0))\n(def main () -> i64 (f (map \"k\" (vec 1 2)) (vec 3 4)))\n(main)\n"))
+         (t13 (cat hdr "(def f ((opt (? (vec Pos))) (fb (vec Pos))) -> i64 (vec-ref (vec-set (if-some (v opt) v fb) 0 -7) 0))\n(def main () -> i64 (f (vec 1 2) (vec 3 4)))\n(main)\n"))
+         (t14 (cat hdr "(def f ((ls (list (vec Pos)))) -> i64 (vec-ref (vec-set (nth 0 ls) 0 -8) 0))\n(def main () -> i64 (f (list (vec 1 2))))\n(main)\n"))
+         (t15 (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (with-arena xs) 0 -9) 0))\n(def main () -> i64 (f (vec 1 2)))\n(main)\n"))
+         (ok-src (jpath work "ctr_cf_ok.aln"))
+         (_wo (write-file ok-src
+                (cat hdr
+                  "(def f-mix ((xs (vec Pos)) (plain (vec i64)) (c bool)) -> i64 (vec-ref (vec-set (if c xs plain) 0 -99) 0))\n"
+                  "(def f-shd ((xs (vec Pos))) -> i64 (vec-ref (vec-set (let ((xs (vec 3 4))) xs) 0 -88) 0))\n"
+                  "(def f-vgo ((vv (vec (vec Pos)))) -> i64 (vec-ref (vec-set (vec-get-or vv 99 (vec 3 4)) 0 -77) 0))\n"
+                  "(def f-ok ((xs (vec Pos)) (ys (vec Pos)) (m (map str Pos)) (r R)) -> i64\n"
+                  "  (fx+ (vec-ref (vec-set (if t (vec-take xs 2) ys) 0 11) 0)\n"
+                  "    (fx+ (get (map-put (map-del m \"x\") \"y\" 22) \"y\")\n"
+                  "         (get (put (cond (t r) (t r)) (quote :a) 33) (quote :a)))))\n"
+                  "(def main () -> i64 !io\n"
+                  "  (let ((v (vec 1 2)) (m (map \"x\" 1 \"y\" 2)) (r (map (quote :a) 5)))\n"
+                  "    (print (cat (str (f-mix v (vec 3 4) nil)) \" \" (str (f-shd v)) \" \"\n"
+                  "                (str (f-vgo (vec v))) \" \" (str (f-ok v v m r))))\n"
+                  "    0))\n(main)\n")))
+         (want "-99 -88 -77 66")
+         (ev (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" ok-src "--call" "main") ""))
+         (evg (if (fx= (at ev 0) 0) (first-line (at ev 1)) (cat "eval failed: " (at ev 2))))
+         (g2 (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") ok-src (jpath work "ctr_cf_ok") nil nil))
+         (fok (fx+ (report (equal evg want) "ctr-cf zero-false-positive & valid writes [alien-eval --check-contracts]" evg)
+                   (report (equal g2 want) "ctr-cf zero-false-positive & valid writes [x86-64 -O2 --check-contracts --verify-ir]" g2)))
+         (f1 (fx+ (check-ctr-fail-both alien eval-bin work 101 "ctr-cf: map-del write-guard" t1 "failed refinement check")
+               (fx+ (check-ctr-fail-both alien eval-bin work 102 "ctr-cf: vec-take write-guard" t2 "failed refinement check")
+                 (fx+ (check-ctr-fail-both alien eval-bin work 103 "ctr-cf: vec-sub write-guard" t3 "failed refinement check")
+                   (fx+ (check-ctr-fail-both alien eval-bin work 104 "ctr-cf: let*+if receiver write-guard" t4 "failed refinement check")
+                     (fx+ (check-ctr-fail-both alien eval-bin work 105 "ctr-cf: cond record write-guard" t5 "failed refinement check")
+                       (fx+ (check-ctr-fail-both alien eval-bin work 106 "ctr-cf: case receiver write-guard" t6 "failed refinement check")
+                         (fx+ (check-ctr-fail-both alien eval-bin work 107 "ctr-cf: match receiver write-guard" t7 "failed refinement check")
+                              (check-ctr-fail-both alien eval-bin work 108 "ctr-cf: let receiver write-guard" t8 "failed refinement check")))))))))
+         (f2 (fx+ (check-ctr-fail-both alien eval-bin work 109 "ctr-cf: or nullable+nonnull write-guard" t9 "failed refinement check")
+               (fx+ (check-ctr-fail-both alien eval-bin work 110 "ctr-cf: map-merge if record write-guard" t10 "failed refinement check")
+                 (fx+ (check-ctr-fail-both alien eval-bin work 111 "ctr-cf: vec-get-or write-guard" t11 "failed refinement check")
+                   (fx+ (check-ctr-fail-both alien eval-bin work 112 "ctr-cf: get-or write-guard" t12 "failed refinement check")
+                     (fx+ (check-ctr-fail-both alien eval-bin work 113 "ctr-cf: if-some receiver write-guard" t13 "failed refinement check")
+                       (fx+ (check-ctr-fail-both alien eval-bin work 114 "ctr-cf: nth list elem write-guard" t14 "failed refinement check")
+                            (check-ctr-fail-both alien eval-bin work 115 "ctr-cf: with-arena receiver write-guard" t15 "failed refinement check")))))))))
+    (fx+ fok (fx+ f1 f2))))
+
+;; Build a balanced binary `(if c ... ...)` expression tree of depth `d` with leaf expression `leaf`.
+(def- mk-if-tree ((d i64) (leaf str)) -> str
+  (if (fx<= d 0)
+    leaf
+    (let ((sub (mk-if-tree (fx- d 1) leaf)))
+      (cat "(if c " (cat sub (cat " " (cat sub ")")))))))
+
+;; Build `n` `(cond ((= k i) arm) ... (t tail))` clauses in O(n) using `string-join`.
+(def- mk-cond-arms ((i i64) (n i64) (arm str) (acc (list str))) -> (list str)
+  (if (fx> i n)
+    (reverse acc)
+    (mk-cond-arms (fx+ i 1) n arm (cons (cat "((= k " (cat (str i) (cat ") " (cat arm ")")))) acc))))
+
+;; Source corpus pinning zero false-positive traps when user top-level definitions shadow interpreted builtins/control names.
+(def- ctr-top-redef-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def reverse (v) -> (vec i64) (vec 70 80))\n"
+    "(def vec-take ((v (vec i64)) (n i64)) -> (vec i64) (vec 71 81))\n"
+    "(def vec-drop ((v (vec i64)) (n i64)) -> (vec i64) (vec 72 82))\n"
+    "(def vec-sub ((v (vec i64)) (a i64) (b i64)) -> (vec i64) (vec 73 83))\n"
+    "(def vec-tail ((v (vec i64))) -> (vec i64) (vec 74 84))\n"
+    "(def nth ((i i64) (ls (list (vec Pos)))) -> (vec i64) (vec 75 85))\n"
+    "(def map-del ((m (map str Pos)) (k str)) -> (map str i64) (map \"y\" 9))\n"
+    "(def vec-get-or ((vv (vec (vec Pos))) (i i64) (d (vec Pos))) -> (vec i64) (vec 76 86))\n"
+    "(def get-or ((m (map str (vec Pos))) (k str) (d (vec Pos))) -> (vec i64) (vec 77 87))\n"
+    "(def map-get-or ((m (map str (vec Pos))) (k str) (d (vec Pos))) -> (vec i64) (vec 78 88))\n"
+    "(def list-head-or ((ls (list (vec Pos))) (d (vec Pos))) -> (vec i64) (vec 79 89))\n"
+    "(def when ((c bool) (v (vec i64))) -> (vec i64) (vec 80 90))\n"
+    "(def unless ((c bool) (v (vec i64))) -> (vec i64) (vec 81 91))\n"
+    "(def f-all ((xs (vec Pos)) (vv (vec (vec Pos))) (ls (list (vec Pos))) (mp (map str Pos)) (mv (map str (vec Pos)))) -> str\n"
+    "  (let ((r1 (vec-ref (vec-set (reverse xs) 0 -1) 0))\n"
+    "        (r2 (vec-ref (vec-set (vec-take xs 1) 0 -2) 0))\n"
+    "        (r3 (vec-ref (vec-set (vec-drop xs 1) 0 -3) 0))\n"
+    "        (r4 (vec-ref (vec-set (vec-sub xs 0 1) 0 -4) 0))\n"
+    "        (r5 (vec-ref (vec-set (vec-tail xs) 0 -5) 0))\n"
+    "        (r6 (vec-ref (vec-set (nth 0 ls) 0 -6) 0))\n"
+    "        (r7 (get (map-put (map-del mp \"x\") \"y\" -7) \"y\"))\n"
+    "        (r8 (vec-ref (vec-set (vec-get-or vv 0 xs) 0 -8) 0))\n"
+    "        (r9 (vec-ref (vec-set (get-or mv \"k\" xs) 0 -9) 0))\n"
+    "        (r10 (vec-ref (vec-set (map-get-or mv \"k\" xs) 0 -10) 0))\n"
+    "        (r11 (vec-ref (vec-set (list-head-or ls xs) 0 -11) 0))\n"
+    "        (r12 (vec-ref (vec-set (when t xs) 0 -12) 0))\n"
+    "        (r13 (vec-ref (vec-set (unless nil xs) 0 -13) 0)))\n"
+    "    (cat (number-to-string r1) \" \" (number-to-string r2) \" \" (number-to-string r3)\n"
+    "      \" \" (number-to-string r4) \" \" (number-to-string r5) \" \" (number-to-string r6)\n"
+    "      \" \" (number-to-string r7) \" \" (number-to-string r8) \" \" (number-to-string r9)\n"
+    "      \" \" (number-to-string r10) \" \" (number-to-string r11) \" \" (number-to-string r12)\n"
+    "      \" \" (number-to-string r13))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((v (vec 1 2)))\n"
+    "    (print (f-all v (vec v) (list v) (map \"x\" 1) (map \"k\" v))) 0))\n(main)\n"))
+
+;; Verify sibling-operand scope isolation (`vec-append`/`map-merge`), user/shadowed `error` and builtin redefinitions,
+;; wide-branch & deep-tree inference preservation, and `match`/`if-match`/`bind`/`mv-let` shadowing pins.
+(def- check-ctr-cf-ext-matrix ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((hdr "(type Pos (i64 x (> x 0)))\n")
+         (h1-vb (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-append (bind (xs) (values (vec 1 2)) xs) xs) 0 -9) 0))\n(def main () -> i64 (f (vec 3 4)))\n(main)\n"))
+         (h1-vl (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-append (let ((xs (vec 1 2))) xs) xs) 0 -9) 0))\n(def main () -> i64 (f (vec 3 4)))\n(main)\n"))
+         (h1-va (cat hdr "(def f ((xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-append (bind (zs) (values (vec 1 2)) zs) xs) 0 -9) 0))\n(def main () -> i64 (f (vec 3 4)))\n(main)\n"))
+         (h1-mb (cat hdr "(def f ((m (map str Pos))) -> i64 (get (map-put (map-merge (bind (m) (values (map \"a\" 1)) m) m) \"b\" -9) \"b\"))\n(def main () -> i64 (f (map \"x\" 2)))\n(main)\n"))
+         (h1-ml (cat hdr "(def f ((m (map str Pos))) -> i64 (get (map-put (map-merge (let ((m (map \"a\" 1))) m) m) \"b\" -9) \"b\"))\n(def main () -> i64 (f (map \"x\" 2)))\n(main)\n"))
+         (h1-vp (cat hdr "(def f ((plain (vec i64)) (xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-append plain xs) 0 -9) 0))\n(def main () -> i64 (f (vec 1 2) (vec 3 4)))\n(main)\n"))
+         (m1-bi (cat hdr "(def f ((xs (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (if c xs (error \"boom\")) 0 -9) 0))\n(def main () -> i64 (f (vec 1 2) t))\n(main)\n"))
+         (m1-bo (cat hdr "(def f ((opt (? (vec Pos)))) -> i64 (vec-ref (vec-set (or opt (error \"boom\")) 0 -9) 0))\n(def main () -> i64 (f (vec 1 2)))\n(main)\n"))
+         (m1-bv (cat hdr "(def f ((vv (vec (vec Pos))) (c bool)) -> i64 (vec-ref (vec-set (if c (vec-ref vv 0) (vec-get-or vv 0 (error \"boom\"))) 0 -9) 0))\n(def main () -> i64 (f (vec (vec 1 2)) t))\n(main)\n"))
+         (m2-c64 (cat hdr "(def f ((xs (vec Pos)) (k i64)) -> i64 (vec-ref (vec-set (cond "
+                   (cat (string-join (mk-cond-arms 1 63 "xs" nil) " ") " (t xs)) 0 -9) 0))\n(def main () -> i64 (f (vec 1 2) 999))\n(main)\n")))
+         (m2-t127 (cat hdr "(def f ((xs (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set "
+                    (cat (mk-if-tree 6 "xs") " 0 -9) 0))\n(def main () -> i64 (f (vec 1 2) t))\n(main)\n")))
+         (err-top-src (jpath work "ctr_cf_top_err.aln"))
+         (_wt (write-file err-top-src
+                (cat hdr
+                  "(def error ((v (vec i64))) -> (vec i64) v)\n"
+                  "(def f-if ((xs (vec Pos))) -> i64 (vec-ref (vec-set (if nil xs (error (vec 1 2))) 0 -9) 0))\n"
+                  "(def f-or ((xs (vec Pos))) -> i64 (vec-ref (vec-set (or nil (error (vec 1 2)) xs) 0 -8) 0))\n"
+                  "(def f-vgo ((vv (vec (vec Pos)))) -> i64 (vec-ref (vec-set (vec-get-or vv 99 (error (vec 1 2))) 0 -7) 0))\n"
+                  "(def main () -> i64 !io (let ((v (vec 3 4))) (print (cat (str (f-if v)) \" \" (str (f-or v)) \" \" (str (f-vgo (vec v))))) 0))\n(main)\n")))
+         (redef-top-src (jpath work "ctr_cf_top_redef.aln"))
+         (_wr (write-file redef-top-src (ctr-top-redef-src)))
+         (pos-src (jpath work "ctr_cf_ext_pos.aln"))
+         (_wp (write-file pos-src
+                (cat hdr
+                  "(def f-let-err ((xs (vec Pos)) (vv (vec (vec Pos)))) -> i64\n"
+                  "  (let ((error (lambda ((v (vec i64))) -> (vec i64) v)))\n"
+                  "    (fx+ (vec-ref (vec-set (if nil xs (error (vec 1 2))) 0 -10) 0)\n"
+                  "      (fx+ (vec-ref (vec-set (or nil (error (vec 1 2)) xs) 0 -20) 0)\n"
+                  "           (vec-ref (vec-set (vec-get-or vv 99 (error (vec 1 2))) 0 -30) 0)))))\n"
+                  "(def f-par-err ((xs (vec Pos)) (error (fn ((vec i64)) (vec i64)))) -> i64\n"
+                  "  (vec-ref (vec-set (if nil xs (error (vec 1 2))) 0 -11) 0))\n"
+                  "(def f-mat-err ((xs (vec Pos))) -> i64\n"
+                  "  (vec-ref (vec-set (match (cons (lambda ((v (vec i64))) -> (vec i64) v) 1) ((cons error _) (error (vec 1 2))) (_ xs)) 0 -12) 0))\n"
+                  "(def f-msh ((xs (vec Pos))) -> i64\n"
+                  "  (vec-ref (vec-set (match (cons (vec 3 4) 1) ((cons xs _) xs) (_ xs)) 0 -66) 0))\n"
+                  "(def f-ifmsh ((xs (vec Pos))) -> i64\n"
+                  "  (vec-ref (vec-set (if-match (cons xs _) (cons (vec 3 4) 1) xs xs) 0 -65) 0))\n"
+                  "(def f-bsh ((xs (vec Pos))) -> i64\n"
+                  "  (bind (xs) (values (vec 7 8)) (vec-ref (vec-set xs 0 -63) 0)))\n"
+                  "(def f-mvsh ((xs (vec Pos))) -> i64\n"
+                  "  (vec-ref (vec-set (mv-let (xs q) (values (vec 7 8) 1) (if (> q 0) xs (vec 9 10))) 0 -62) 0))\n"
+                  "(def f-wide-ok ((xs (vec Pos)) (k i64)) -> i64 (vec-ref (vec-set (cond "
+                  (string-join (mk-cond-arms 1 64 "xs" nil) " ") " (t (vec 3 4))) 0 -64) 0))\n"
+                  "(def main () -> i64 !io\n"
+                  "  (let ((v (vec 1 2)) (id (lambda ((z (vec i64))) -> (vec i64) z)))\n"
+                  "    (print (cat (str (f-let-err v (vec v))) \" \" (str (f-par-err v id)) \" \" (str (f-mat-err v))\n"
+                  "                \" \" (str (f-msh v)) \" \" (str (f-ifmsh v)) \" \" (str (f-bsh v))\n"
+                  "                \" \" (str (f-mvsh v)) \" \" (str (f-wide-ok v 999)))) 0))\n(main)\n")))
+         (ev1 (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" err-top-src "--call" "main") ""))
+         (g1e (if (fx= (at ev1 0) 0) (first-line (at ev1 1)) (cat "eval failed: " (at ev1 2))))
+         (g1c (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") err-top-src (jpath work "ctr_top_err") nil nil))
+         (ev3 (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" redef-top-src "--call" "main") ""))
+         (g3e (if (fx= (at ev3 0) 0) (first-line (at ev3 1)) (cat "eval failed: " (at ev3 2))))
+         (g3c (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") redef-top-src (jpath work "ctr_top_redef") nil nil))
+         (ev2 (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" pos-src "--call" "main") ""))
+         (g2e (if (fx= (at ev2 0) 0) (first-line (at ev2 1)) (cat "eval failed: " (at ev2 2))))
+         (g2c (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") pos-src (jpath work "ctr_ext_pos") nil nil))
+         (redef-want "-1 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -12 -13")
+         (fpos (fx+ (report (equal g1e "-9 -8 -7") "ctr-cf-ext: top-level user def error [alien-eval --check-contracts]" g1e)
+                 (fx+ (report (equal g1c "-9 -8 -7") "ctr-cf-ext: top-level user def error [alien -O2 --check-contracts]" g1c)
+                   (fx+ (report (equal g3e redef-want) "ctr-cf-ext: top-level user def builtins/when/unless [alien-eval --check-contracts]" g3e)
+                     (fx+ (report (equal g3c redef-want) "ctr-cf-ext: top-level user def builtins/when/unless [alien -O2 --check-contracts]" g3c)
+                       (fx+ (report (equal g2e "-60 -11 -12 -66 -65 -63 -62 -64") "ctr-cf-ext: shadowed error, match/bind/mv-let shadow & wide-cond pos [alien-eval]" g2e)
+                            (report (equal g2c "-60 -11 -12 -66 -65 -63 -62 -64") "ctr-cf-ext: shadowed error, match/bind/mv-let shadow & wide-cond pos [alien -O2]" g2c)))))))
+         (fn1 (fx+ (check-ctr-fail-both alien eval-bin work 201 "ctr-cf-ext: vec-append bind-shadow sibling op2" h1-vb "failed refinement check")
+                (fx+ (check-ctr-fail-both alien eval-bin work 202 "ctr-cf-ext: vec-append let-shadow sibling op2" h1-vl "failed refinement check")
+                  (fx+ (check-ctr-fail-both alien eval-bin work 203 "ctr-cf-ext: vec-append alpha-rename control" h1-va "failed refinement check")
+                    (fx+ (check-ctr-fail-both alien eval-bin work 204 "ctr-cf-ext: map-merge bind-shadow sibling op2" h1-mb "failed refinement check")
+                      (fx+ (check-ctr-fail-both alien eval-bin work 205 "ctr-cf-ext: map-merge let-shadow sibling op2" h1-ml "failed refinement check")
+                           (check-ctr-fail-both alien eval-bin work 206 "ctr-cf-ext: vec-append typed-plain + refined" h1-vp "failed refinement check")))))))
+         (fn2 (fx+ (check-ctr-fail-both alien eval-bin work 207 "ctr-cf-ext: builtin error bottom on if" m1-bi "failed refinement check")
+                (fx+ (check-ctr-fail-both alien eval-bin work 208 "ctr-cf-ext: builtin error bottom on or" m1-bo "failed refinement check")
+                  (fx+ (check-ctr-fail-both alien eval-bin work 209 "ctr-cf-ext: builtin error bottom on vec-get-or" m1-bv "failed refinement check")
+                    (fx+ (check-ctr-fail-both alien eval-bin work 210 "ctr-cf-ext: 64-arm cond write-guard" m2-c64 "failed refinement check")
+                         (check-ctr-fail-both alien eval-bin work 211 "ctr-cf-ext: 127-node binary if tree write-guard" m2-t127 "failed refinement check")))))))
+    (fx+ fpos (fx+ fn1 fn2))))
+
+;; Source corpus pinning special-form write-guard preservation under param and local shadowing, plus user loop-named fns.
+(def- ctr-sf-shadow-locpar-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def fp-progn ((progn i64) (xs (vec Pos))) -> i64 (vec-ref (vec-set (progn xs) 0 -1) 0))\n"
+    "(def fp-if ((if i64) (xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (if c xs ys) 0 -1) 0))\n"
+    "(def fp-or ((or i64) (opt (? (vec Pos))) (xs (vec Pos))) -> i64 (vec-ref (vec-set (or opt xs) 0 -1) 0))\n"
+    "(def fp-and ((and i64) (xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (or (and c xs) ys) 0 -1) 0))\n"
+    "(def fp-cond ((cond i64) (xs (vec Pos)) (ys (vec Pos))) -> i64 (vec-ref (vec-set (cond ((> cond 0) xs) (t ys)) 0 -1) 0))\n"
+    "(def fp-case ((case i64) (xs (vec Pos)) (ys (vec Pos))) -> i64 (vec-ref (vec-set (case case (1 xs) (else ys)) 0 -1) 0))\n"
+    "(def fp-match ((match i64) (xs (vec Pos)) (ys (vec Pos))) -> i64 (vec-ref (vec-set (match match (1 xs) (_ ys)) 0 -1) 0))\n"
+    "(def fp-arena ((with-arena i64) (xs (vec Pos))) -> i64 (vec-ref (vec-set (with-arena xs) 0 -1) 0))\n"
+    "(def fp-for ((for (fn ((vec i64) i64) i64)) (xs (vec Pos))) -> i64 (for xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def fp-dolist ((dolist (fn ((vec i64) i64) i64)) (xs (vec Pos))) -> i64 (dolist xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def fp-dotimes ((dotimes (fn ((vec i64) i64) i64)) (xs (vec Pos))) -> i64 (dotimes xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def fp-do ((do (fn ((vec i64) i64) i64)) (xs (vec Pos))) -> i64 (do xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def fl-progn ((xs (vec Pos))) -> i64 (let ((progn 1)) (vec-ref (vec-set (progn xs) 0 -1) 0)))\n"
+    "(def fl-if ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (let ((if 1)) (vec-ref (vec-set (if c xs ys) 0 -1) 0)))\n"
+    "(def fl-or ((opt (? (vec Pos))) (xs (vec Pos))) -> i64 (let ((or 1)) (vec-ref (vec-set (or opt xs) 0 -1) 0)))\n"
+    "(def fl-and ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (let ((and 1)) (vec-ref (vec-set (or (and c xs) ys) 0 -1) 0)))\n"
+    "(def fl-cond ((xs (vec Pos)) (ys (vec Pos))) -> i64 (let ((cond 1)) (vec-ref (vec-set (cond ((> cond 0) xs) (t ys)) 0 -1) 0)))\n"
+    "(def fl-case ((xs (vec Pos)) (ys (vec Pos))) -> i64 (let ((case 1)) (vec-ref (vec-set (case case (1 xs) (else ys)) 0 -1) 0)))\n"
+    "(def fl-match ((xs (vec Pos)) (ys (vec Pos))) -> i64 (let ((match 1)) (vec-ref (vec-set (match match (1 xs) (_ ys)) 0 -1) 0)))\n"
+    "(def fl-arena ((xs (vec Pos))) -> i64 (let ((with-arena 1)) (vec-ref (vec-set (with-arena xs) 0 -1) 0)))\n"
+    "(def fl-for ((xs (vec Pos))) -> i64 (let ((for (lambda ((a (vec i64)) (b i64)) -> i64 b))) (for xs (vec-ref (vec-set xs 0 -1) 0))))\n"
+    "(def fl-dolist ((xs (vec Pos))) -> i64 (let ((dolist (lambda ((a (vec i64)) (b i64)) -> i64 b))) (dolist xs (vec-ref (vec-set xs 0 -1) 0))))\n"
+    "(def fl-dotimes ((xs (vec Pos))) -> i64 (let ((dotimes (lambda ((a (vec i64)) (b i64)) -> i64 b))) (dotimes xs (vec-ref (vec-set xs 0 -1) 0))))\n"
+    "(def fl-do ((xs (vec Pos))) -> i64 (let ((do (lambda ((a (vec i64)) (b i64)) -> i64 b))) (do xs (vec-ref (vec-set xs 0 -1) 0))))\n"
+    "(def chk ((f (fn () i64))) -> i64 !try (if (eq (at (xa-try f) 0) (quote err)) 1 0))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((v (vec 1 2)) (cb (lambda ((a (vec i64)) (b i64)) -> i64 b))\n"
+    "         (s1 (+ (+ (+ (chk (lambda () (fp-progn 1 v))) (chk (lambda () (fp-if 1 v v t))))\n"
+    "                   (+ (chk (lambda () (fp-or 1 nil v))) (chk (lambda () (fp-and 1 v v t)))))\n"
+    "                (+ (+ (chk (lambda () (fp-cond 1 v v))) (chk (lambda () (fp-case 1 v v))))\n"
+    "                   (+ (chk (lambda () (fp-match 1 v v))) (chk (lambda () (fp-arena 1 v)))))))\n"
+    "         (s2 (+ (+ (chk (lambda () (fp-for cb v))) (chk (lambda () (fp-dolist cb v))))\n"
+    "                (+ (chk (lambda () (fp-dotimes cb v))) (chk (lambda () (fp-do cb v))))))\n"
+    "         (s3 (+ (+ (+ (chk (lambda () (fl-progn v))) (chk (lambda () (fl-if v v t))))\n"
+    "                   (+ (chk (lambda () (fl-or nil v))) (chk (lambda () (fl-and v v t)))))\n"
+    "                (+ (+ (chk (lambda () (fl-cond v v))) (chk (lambda () (fl-case v v))))\n"
+    "                   (+ (chk (lambda () (fl-match v v))) (chk (lambda () (fl-arena v)))))))\n"
+    "         (s4 (+ (+ (chk (lambda () (fl-for v))) (chk (lambda () (fl-dolist v))))\n"
+    "                (+ (chk (lambda () (fl-dotimes v))) (chk (lambda () (fl-do v)))))))\n"
+    "    (print (cat (str s1) \" \" (str s2) \" \" (str s3) \" \" (str s4))) 0))\n(main)\n"))
+
+;; Source corpus pinning special-form write-guard preservation under top-level user definitions of the same names.
+(def- ctr-sf-shadow-top-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def progn ((x i64)) -> i64 x)\n(def if ((a i64) (b i64) (c i64)) -> i64 a)\n"
+    "(def or ((a i64) (b i64)) -> i64 a)\n(def and ((a i64) (b i64)) -> i64 a)\n"
+    "(def cond ((x i64)) -> i64 x)\n(def case ((x i64)) -> i64 x)\n"
+    "(def match ((x i64)) -> i64 x)\n(def with-arena ((x i64)) -> i64 x)\n"
+    "(def for ((a (vec i64)) (b i64)) -> i64 b)\n(def dolist ((a (vec i64)) (b i64)) -> i64 b)\n"
+    "(def dotimes ((a (vec i64)) (b i64)) -> i64 b)\n(def do ((a (vec i64)) (b i64)) -> i64 b)\n"
+    "(def ft-progn ((xs (vec Pos))) -> i64 (vec-ref (vec-set (progn xs) 0 -1) 0))\n"
+    "(def ft-if ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (if c xs ys) 0 -1) 0))\n"
+    "(def ft-or ((opt (? (vec Pos))) (xs (vec Pos))) -> i64 (vec-ref (vec-set (or opt xs) 0 -1) 0))\n"
+    "(def ft-and ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (or (and c xs) ys) 0 -1) 0))\n"
+    "(def ft-cond ((xs (vec Pos)) (ys (vec Pos)) (c bool)) -> i64 (vec-ref (vec-set (cond (c xs) (t ys)) 0 -1) 0))\n"
+    "(def ft-case ((xs (vec Pos)) (ys (vec Pos)) (k i64)) -> i64 (vec-ref (vec-set (case k (1 xs) (else ys)) 0 -1) 0))\n"
+    "(def ft-match ((xs (vec Pos)) (ys (vec Pos)) (k i64)) -> i64 (vec-ref (vec-set (match k (1 xs) (_ ys)) 0 -1) 0))\n"
+    "(def ft-arena ((xs (vec Pos))) -> i64 (vec-ref (vec-set (with-arena xs) 0 -1) 0))\n"
+    "(def ft-for ((xs (vec Pos))) -> i64 (for xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def ft-dolist ((xs (vec Pos))) -> i64 (dolist xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def ft-dotimes ((xs (vec Pos))) -> i64 (dotimes xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def ft-do ((xs (vec Pos))) -> i64 (do xs (vec-ref (vec-set xs 0 -1) 0)))\n"
+    "(def chk ((f (fn () i64))) -> i64 !try (if (eq (at (xa-try f) 0) (quote err)) 1 0))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((v (vec 1 2))\n"
+    "         (s1 (+ (+ (+ (chk (lambda () (ft-progn v))) (chk (lambda () (ft-if v v t))))\n"
+    "                   (+ (chk (lambda () (ft-or nil v))) (chk (lambda () (ft-and v v t)))))\n"
+    "                (+ (+ (chk (lambda () (ft-cond v v t))) (chk (lambda () (ft-case v v 1))))\n"
+    "                   (+ (chk (lambda () (ft-match v v 1))) (chk (lambda () (ft-arena v)))))))\n"
+    "         (s2 (+ (+ (chk (lambda () (ft-for v))) (chk (lambda () (ft-dolist v))))\n"
+    "                (+ (chk (lambda () (ft-dotimes v))) (chk (lambda () (ft-do v)))))))\n"
+    "    (print (cat (str s1) \" \" (str s2))) 0))\n(main)\n"))
+
+;; Source corpus pinning zero false traps when top-level user definitions redefine write builtins (`vec-set`, `put`,
+;; `vec-push`, `vec-append`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+(def- ctr-write-redef-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def vec-set ((v (vec i64)) (i i64) (x i64)) -> i64 x)\n"
+    "(def put ((v (vec i64)) (i i64) (x i64)) -> i64 x)\n"
+    "(def vec-push ((v (vec i64)) (x i64)) -> i64 x)\n"
+    "(def vec-append ((a (vec i64)) (b (vec i64))) -> i64 -4)\n"
+    "(def map-put ((m (map str i64)) (k str) (x i64)) -> i64 x)\n"
+    "(def pvec-set ((v (pvec i64)) (i i64) (x i64)) -> i64 x)\n"
+    "(def pvec-push ((v (pvec i64)) (x i64)) -> i64 x)\n"
+    "(def map-merge ((a (map str i64)) (b (map str i64))) -> i64 -8)\n"
+    "(def f-wr ((xs (vec Pos)) (mp (map str Pos)) (pv (pvec Pos))) -> str\n"
+    "  (let ((r1 (vec-set xs 0 -1)) (r2 (put xs 0 -2)) (r3 (vec-push xs -3))\n"
+    "        (r4 (vec-append xs (vec -9))) (r5 (map-put mp \"a\" -5))\n"
+    "        (r6 (pvec-set pv 0 -6)) (r7 (pvec-push pv -7)) (r8 (map-merge mp (map \"a\" -9))))\n"
+    "    (cat (str r1) \" \" (str r2) \" \" (str r3) \" \" (str r4) \" \"\n"
+    "         (str r5) \" \" (str r6) \" \" (str r7) \" \" (str r8))))\n"
+    "(def main () -> i64 !io\n"
+    "  (print (f-wr (vec 1 2) (map \"a\" 1) (pvec-empty))) 0)\n(main)\n"))
+
+;; Source corpus pinning zero false traps when a top-level user definition redefines `funcall` (without redefining `vec-set`).
+(def- ctr-funcall-top-redef-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(def funcall ((f (fn ((vec i64) i64 i64) (vec i64))) (v (vec i64)) (i i64) (x i64)) -> i64 x)\n"
+    "(def f-fc-top ((xs (vec Pos))) -> i64 (funcall vec-set xs 0 -12))\n"
+    "(def main () -> i64 !io (print (str (f-fc-top (vec 1 2)))) 0)\n(main)\n"))
+
+;; Source corpus pinning generic cache isolation, disagreeing-branch join absorption, vec-append left-operand check,
+;; refined map-key check, vec-push, funcall write/shadowing, record del/get-field, tpset record-alias shadowing,
+;; and partial/wrong-kind record map-merge with refined container fields.
+(def- ctr-parity-pins-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type Neg (i64 x (< x 0)))\n"
+    "(type Vs (vec Pos))\n"
+    "(type PlainVec (vec i64))\n"
+    "(type Rctr (record (:a Pos) (:v (vec Pos)) &open))\n"
+    "(type Rdel (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type Rsh (record (:a Pos) &open))\n"
+    "(type Rsh2 Rsh)\n"
+    "(type Rwk (record (:a Pos) (:v (vec Pos)) (:l (list Pos)) (:m (map str Pos)) (:p (pvec Pos)) &open))\n"
+    "(def (g-vs Vs) ((x Vs)) -> Vs x)\n"
+    "(def (g-safe A) ((xs Vs) (y A)) -> i64 (vec-ref (vec-set xs 0 -1) 0))\n"
+    "(def f-prime-rsh2 ((r Rsh2)) -> i64 (get r (quote :a)))\n"
+    "(def (g-tpsh Rsh) ((r Rsh2) (y Rsh)) -> i64 (let ((_u y)) (get (put r (quote :a) -13) (quote :a))))\n"
+    "(def f-after-gvs ((xs Vs)) -> i64 (vec-ref (vec-set xs 0 -1) 0))\n"
+    "(def f-plain-al ((xs Vs) (ps PlainVec) (qs PlainVec)) -> i64 (let ((_k (vec-ref xs 0))) (vec-ref (vec-set qs 0 -7) 0)))\n"
+    "(def f-lam-shd ((xs (vec Pos))) -> i64 ((lambda ((xs (vec i64))) -> i64 (vec-ref (vec-set xs 0 -8) 0)) (vec 1 2)))\n"
+    "(def f-lam-trk () -> i64 ((lambda ((ys (vec Pos))) -> i64 (vec-ref (vec-set ys 0 -1) 0)) (vec 1 2)))\n"
+    "(def f-disagree ((xs (vec Pos)) (zs (vec Neg)) (c bool)) -> i64 (vec-ref (vec-set (if c xs zs) 0 -5) 0))\n"
+    "(def f-va-left ((plain (vec i64)) (xs (vec Pos))) -> i64 (vec-ref (vec-set (vec-append plain xs) 0 1) 0))\n"
+    "(def f-mkey-mp ((m (map Pos i64))) -> i64 (get (map-put m -3 10) -3))\n"
+    "(def f-mkey-p ((m (map Pos i64))) -> i64 (get (put m -3 10) -3))\n"
+    "(def f-vpush ((xs (vec Pos))) -> i64 (vec-ref (vec-push xs -4) 2))\n"
+    "(def f-rm-ok ((r Rctr) (c bool)) -> i64 (get (map-merge (if c r r) (map (quote :a) 4)) (quote :a)))\n"
+    "(def f-rm-ba ((r Rctr) (c bool)) -> i64 (get (map-merge (if c r r) (map (quote :a) -4)) (quote :a)))\n"
+    "(def f-rm-bv ((r Rctr) (c bool)) -> i64 (get (map-merge (if c r r) (map (quote :v) (vec -1))) (quote :a)))\n"
+    "(def f-fc-vs ((xs (vec Pos))) -> i64 (vec-ref (funcall vec-set xs 0 -1) 0))\n"
+    "(def f-fc-put ((m (map str Pos))) -> i64 (get (funcall put m \"a\" -1) \"a\"))\n"
+    "(def f-fc-loc ((xs (vec Pos))) -> i64\n"
+    "  (let ((funcall (lambda ((f (fn ((vec i64) i64 i64) (vec i64))) (v (vec i64)) (i i64) (x i64)) -> i64 x)))\n"
+    "    (funcall vec-set xs 0 -11)))\n"
+    "(def f-del-rec ((r Rdel)) -> i64 (get (put (del r (quote :o)) (quote :a) -1) (quote :a)))\n"
+    "(def f-mdel-rec ((r Rdel)) -> i64 (get (put (map-del r (quote :o)) (quote :a) -1) (quote :a)))\n"
+    "(def f-get-rf ((r Rctr)) -> i64 (vec-ref (vec-set (get r (quote :v)) 0 -1) 0))\n"
+    "(def f-mget-rf ((r Rctr)) -> i64 (vec-ref (vec-set (map-get r (quote :v)) 0 -1) 0))\n"
+    "(def f-wk-v ((r Rwk)) -> i64 (get (map-merge r (map (quote :v) 5)) (quote :a)))\n"
+    "(def f-wk-l ((r Rwk)) -> i64 (get (map-merge r (map (quote :l) 5)) (quote :a)))\n"
+    "(def f-wk-m ((r Rwk)) -> i64 (get (map-merge r (map (quote :m) 5)) (quote :a)))\n"
+    "(def f-wk-p ((r Rwk)) -> i64 (get (map-merge r (map (quote :p) 5)) (quote :a)))\n"
+    "(def tag ((f (fn () i64))) -> str !try\n"
+    "  (let ((r (xa-try f))) (if (eq (at r 0) (quote err)) \"err\" (cat \"ok:\" (str (at r 1))))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((_g (g-vs 7)) (v (vec 1 2)) (zn (vec -1 -2)) (m (map 1 10)) (ms (map \"a\" 1))\n"
+    "         (rc (map (quote :a) 5 (quote :v) (vec 1 2)))\n"
+    "         (rd (map (quote :a) 5 (quote :o) 1))\n"
+    "         (rs (map (quote :a) 5))\n"
+    "         (rw (map (quote :a) 5 (quote :v) (vec 1) (quote :l) (list 1) (quote :m) (map \"k\" 1) (quote :p) (pvec-push (pvec-empty) 1))))\n"
+    "    (let ((_pr (f-prime-rsh2 rs)))\n"
+    "      (print (cat (tag (lambda () (f-after-gvs v))) \" \" (tag (lambda () (g-safe v 1))) \" \"\n"
+    "                  (tag (lambda () (f-plain-al v (vec 1 2) (vec 3 4)))) \" \" (tag (lambda () (f-lam-shd v))) \" \"\n"
+    "                  (tag (lambda () (f-lam-trk))) \" \" (tag (lambda () (f-disagree v zn nil))) \" \"\n"
+    "                  (tag (lambda () (f-va-left (vec -5 2) v))) \" \" (tag (lambda () (f-mkey-mp m))) \" \"\n"
+    "                  (tag (lambda () (f-mkey-p m))) \" \" (tag (lambda () (f-vpush v))) \" \"\n"
+    "                  (tag (lambda () (f-rm-ok rc t))) \" \" (tag (lambda () (f-rm-ba rc t))) \" \"\n"
+    "                  (tag (lambda () (f-rm-bv rc t))) \" \" (tag (lambda () (f-fc-vs v))) \" \"\n"
+    "                  (tag (lambda () (f-fc-put ms))) \" \" (tag (lambda () (f-fc-loc v))) \" \"\n"
+    "                  (tag (lambda () (f-del-rec rd))) \" \" (tag (lambda () (f-mdel-rec rd))) \" \"\n"
+    "                  (tag (lambda () (f-get-rf rc))) \" \" (tag (lambda () (f-mget-rf rc))) \" \"\n"
+    "                  (tag (lambda () (g-tpsh rs 9))) \" \" (tag (lambda () (f-wk-v rw))) \" \"\n"
+    "                  (tag (lambda () (f-wk-l rw))) \" \" (tag (lambda () (f-wk-m rw))) \" \"\n"
+    "                  (tag (lambda () (f-wk-p rw))))))\n"
+    "    0))\n(main)\n"))
+
+;; Run one batched contract-check corpus across `-O1`, `-O2 --verify-ir`, and `alien-eval` (plus optional `--strict-types`).
+(def- run-ctr-modes ((alien str) (eval-bin str) (work str) (tag str) (src str) (want str) (strict-p bool)) -> i64 (!io !fs !exec)
+  (let* ((fp (jpath work (cat tag ".aln")))
+         (_w (write-file fp src))
+         (ev (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" fp) ""))
+         (ge (if (fx= (at ev 0) 0) (first-line (at ev 1)) (cat "eval failed: " (at ev 2))))
+         (g1 (run-mode alien (list "-O1" "--check-contracts" "--bin") fp (jpath work (cat tag "_o1")) nil nil))
+         (g2 (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") fp (jpath work (cat tag "_o2")) nil nil))
+         (gs (if strict-p
+               (run-mode alien (list "--strict-types" "-O2" "--check-contracts" "--verify-ir" "--bin")
+                 fp (jpath work (cat tag "_st")) nil nil)
+               want)))
+    (fx+ (report (equal ge want) (cat tag " [alien-eval --check-contracts]") ge)
+      (fx+ (report (equal g1 want) (cat tag " [alien -O1 --check-contracts]") g1)
+        (fx+ (report (equal g2 want) (cat tag " [alien -O2 --check-contracts --verify-ir]") g2)
+             (if strict-p (report (equal gs want) (cat tag " [alien --strict-types -O2 --check-contracts]") gs) 0))))))
+
+;; Source corpus pinning lazy module-cache fallback on `quote`/`quasiquote`-named params, binder-free `def`-only
+;; aliases (with a `def-` populating the cache), binder-after-`quote` bodies, and transitive nested record aliases.
+(def- ctr-lazy-cache-pins-src () -> str
+  (cat
+    "(type Pos (i64 x (> x 0)))\n"
+    "(type VsDm (vec Pos))\n"
+    "(type VsQ (vec Pos))\n"
+    "(type Mq (map str Pos))\n"
+    "(type VsB (vec Pos))\n"
+    "(type RdefOnly (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type Rq (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type RqOk (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type Rqq (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type Rinner (record (:a Pos) (:o :opt i64) &open))\n"
+    "(type Router (record (:in Rinner) (:z i64) &open))\n"
+    "(def- h-dm ((xs VsDm)) -> i64 (vec-ref xs 0))\n"
+    "(def- h-snd ((x i64) (y i64)) -> i64 y)\n"
+    "(def f-def-only ((r RdefOnly)) -> i64 (get (put r (quote :a) -1) (quote :a)))\n"
+    "(def f-qpar ((quote Rq)) -> i64 (get (put quote (quote :a) -1) (quote :a)))\n"
+    "(def f-qpar-ok ((quote RqOk)) -> i64 (get (put quote (quote :a) 9) (quote :a)))\n"
+    "(def f-qqpar ((quasiquote Rqq)) -> i64 (get (put quasiquote (quote :a) -1) (quote :a)))\n"
+    "(def f-qvpar ((quote VsQ)) -> i64 (vec-ref (vec-set quote 0 -1) 0))\n"
+    "(def f-qmpar ((quote Mq)) -> i64 (get (put quote \"k\" -1) \"k\"))\n"
+    "(def f-qbind ((quote i64)) -> i64 (h-snd quote (let (((ys VsB) (vec 1 2))) (vec-ref (vec-set ys 0 -1) 0))))\n"
+    "(def f-nested ((o Router)) -> i64 (get (put (get o (quote :in)) (quote :a) -1) (quote :a)))\n"
+    "(def f-nested-ok ((o Router)) -> i64 (get (put (get o (quote :in)) (quote :a) 7) (quote :a)))\n"
+    "(def tag ((f (fn () i64))) -> str !try\n"
+    "  (let ((r (xa-try f))) (if (eq (at r 0) (quote err)) \"err\" (cat \"ok:\" (str (at r 1))))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((v (vec 1 2)) (m (map \"k\" 1)) (_d (h-dm v)) (rec (map (quote :a) 5))\n"
+    "         (out (map (quote :in) rec (quote :z) 1)))\n"
+    "    (print (cat (tag (lambda () (f-def-only rec))) \" \" (tag (lambda () (f-qpar rec))) \" \"\n"
+    "                (tag (lambda () (f-qpar-ok rec))) \" \" (tag (lambda () (f-qqpar rec))) \" \"\n"
+    "                (tag (lambda () (f-qvpar v))) \" \" (tag (lambda () (f-qmpar m))) \" \"\n"
+    "                (tag (lambda () (f-qbind 1))) \" \" (tag (lambda () (f-nested out))) \" \"\n"
+    "                (tag (lambda () (f-nested-ok out))))))\n"
+    "  0)\n(main)\n"))
+
+;; Verify special-form shadowing immunity, write-builtin redefinition safety, and record/container write-guard pins.
+(def- check-ctr-sf-and-pins-matrix ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (fx+ (run-ctr-modes alien eval-bin work "ctr_sf_locpar" (ctr-sf-shadow-locpar-src) "8 4 8 4" nil)
+    (fx+ (run-ctr-modes alien eval-bin work "ctr_sf_top" (ctr-sf-shadow-top-src) "8 4" nil)
+      (fx+ (run-ctr-modes alien eval-bin work "ctr_wr_redef" (ctr-write-redef-src) "-1 -2 -3 -4 -5 -6 -7 -8" nil)
+        (fx+ (run-ctr-modes alien eval-bin work "ctr_fc_top" (ctr-funcall-top-redef-src) "-12" nil)
+          (fx+ (run-ctr-modes alien eval-bin work "ctr_lazy_cache_pins" (ctr-lazy-cache-pins-src)
+                 "err err ok:9 err err err err err ok:7" t)
+               (run-ctr-modes alien eval-bin work "ctr_parity_pins" (ctr-parity-pins-src)
+                 "err err ok:-7 ok:-8 err ok:-5 err err err err ok:4 err err err err ok:-11 err err err err ok:-13 err err err err" t)))))))
+
 ;; Entry point: run positive multi-target parity matrix and negative rejection matrix in an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "r434_fe_"
@@ -541,7 +975,10 @@
              (f3 (check-r690-matrix alien eval-bin work))
              (f4 (check-r710-matrix alien eval-bin work))
              (f5 (check-r758-matrix alien eval-bin work))
-             (tot (fx+ f1 (fx+ f1b (fx+ f1c (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+             (f6 (check-ctr-cf-matrix alien eval-bin work))
+             (f7 (check-ctr-cf-ext-matrix alien eval-bin work))
+             (f8 (check-ctr-sf-and-pins-matrix alien eval-bin work))
+             (tot (fx+ f1 (fx+ f1b (fx+ f1c (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8)))))))))))
         (if (fx= tot 0)
           (progn (print "ALL R434 FRONT-END SOUNDNESS & HYGIENE CHECKS PASSED") 0)
           (progn (print (cat "R434 FRONT-END CHECKS FAILED: " (str tot))) 1))))))
