@@ -35,7 +35,7 @@
     ((not (null items))
      (let* ((it (car items))
             (r (cond
-                 ((eq (car it) 'parse-s) (car (xa-std-parse-lisp (nth 5 it))))
+                 ((eq (car it) 'parse-s) (xa-air-rt-parse-s-eval it))
                  ((eq (nth 3 it) '->) it)
                  (t
                   (let ((e (xa-air-rt-w1d-hamt-find (nth 2 it) tmpls)))
@@ -665,7 +665,7 @@
 ;; Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
 (def xa-air-rt-w1d-hamt-b-expand-one (it tmpls-m)
   (cond
-    ((stringp it) (car (xa-std-parse-lisp it)))
+    ((or (stringp it) (and (pairp it) (eq (car it) 'parse-s))) (xa-air-rt-parse-s-eval it))
     ((eq (nth 3 it) '->) it)
     (t
      (let ((e (get tmpls-m (nth 2 it))))

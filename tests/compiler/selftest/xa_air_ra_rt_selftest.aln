@@ -557,6 +557,140 @@
                   (equal c17 '("read" "open" "madvise")))))
     (if ok e13 (cons "xa-air-rt-pal-ffi-sub / xa-air-rt-sub-rows / xa-acr-rt-core-expand edge-case failed" e13))))
 
+;; Extract `(attrs ...)` from a normalized `(routine nm ps -> rets [attrs] ...)` form, or nil.
+(def- xa-air-rt-st-routine-attrs (f)
+  (let ((r5 (cdr (cdr (cdr (cdr (cdr f)))))))
+    (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil)))
+
+;; Extract the first body form of a normalized `(routine nm ps -> rets [attrs] body...)` form, or nil.
+(def- xa-air-rt-st-routine-b0 (f)
+  (let* ((r5 (cdr (cdr (cdr (cdr (cdr f))))))
+         (body (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5)))
+    (if (pairp body) (car body) nil)))
+
+;; Verify every string-backed `(xa-lazy-rt kind src)` shell in `forms` is plain Alien-S (no `~` encoding) and
+;; matches its expanded `(routine ...)` header `(name params rets attrs)` exactly. Returns `(cnt . err-or-nil)`.
+(def- xa-air-rt-st-check-parse-s-hdrs (forms cache cnt)
+  (if (null forms)
+    (cons cnt nil)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'routine) (eq (nth 3 f) '->))
+        (let ((b0 (xa-air-rt-st-routine-b0 f)))
+          (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt) (stringp (nth 2 b0)))
+            (let* ((src (nth 2 b0))
+                   (plain-ok (and (fx> (len src) 0) (not (equal (char-code-at src 0) 126))))
+                   (ec (xa-air-rt-w1n-expand-lazy-tag-cached b0 cache))
+                   (ef (car ec))
+                   (cache1 (cdr ec))
+                   (hdr-ok (and plain-ok
+                                (pairp ef) (eq (car ef) 'routine) (eq (nth 3 ef) '->)
+                                (equal (nth 1 f) (nth 1 ef))
+                                (equal (nth 2 f) (nth 2 ef))
+                                (equal (nth 4 f) (nth 4 ef))
+                                (equal (xa-air-rt-st-routine-attrs f) (xa-air-rt-st-routine-attrs ef)))))
+              (if hdr-ok
+                (xa-air-rt-st-check-parse-s-hdrs (cdr forms) cache1 (fx+ cnt 1))
+                (cons cnt (cat "parse-s header parity failed for " (str (nth 1 f))))))
+            (xa-air-rt-st-check-parse-s-hdrs (cdr forms) cache cnt)))
+        (xa-air-rt-st-check-parse-s-hdrs (cdr forms) cache cnt)))))
+
+;; Unwrap any `(parse-s ...)` shells inside raw list `xs` into parsed `(routine ...)` ASTs for parity checks.
+(def- xa-air-rt-st-unwrap-parse-s (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((it (car xs)))
+      (xa-air-rt-st-unwrap-parse-s (cdr xs)
+        (cons (if (and (pairp it) (eq (car it) 'parse-s)) (xa-air-rt-parse-s-eval it) it) acc)))))
+
+;; Find a `(parse-s name ...)` or `(routine name ...)` entry by exact string `nm` in raw list `xs`.
+(def- xa-air-rt-st-find-raw (xs nm)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (equal (nth 1 (car xs)) nm)) (car xs))
+    (t (xa-air-rt-st-find-raw (cdr xs) nm))))
+
+;; Verify every Wasm32 zero-bloat routine name in `nms` exists in `by-name` as an uncompressed `(routine ...)` AST
+;; (never backed by a `(parse-s ...)` string payload).
+(def- xa-air-rt-st-check-wasm-eb (nms by-name)
+  (if (null nms)
+    nil
+    (let* ((nm (car nms))
+           (f (get by-name nm)))
+      (if (null f)
+        (cat "missing Wasm32 zero-bloat routine " nm)
+        (let ((b0 (xa-air-rt-st-routine-b0 f)))
+          (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt) (stringp (nth 2 b0)))
+            (cat "Wasm32 zero-bloat routine must not be parse-s: " nm)
+            (xa-air-rt-st-check-wasm-eb (cdr nms) by-name)))))))
+
+;; Index routine forms in `forms` into map `m` by exact routine name.
+(def- xa-air-rt-st-index-routines (forms m)
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (xa-air-rt-st-index-routines (cdr forms)
+        (if (and (pairp f) (eq (car f) 'routine) (stringp (nth 1 f))) (put m (nth 1 f) f) m)))))
+
+;; Selftest group: pin `(parse-s ...)` header parity, `xa-air-rt-pal-ext-walk` AST parity, and Wasm32 zero-bloat invariants.
+(def- xa-air-rt-selftest-parse-s-invariants (e13)
+  (let* ((lazy-all (xa-append-fast (xa-air-rt-full-merged-forms-lazy) (xa-air-rt-pal-win-routines-lazy)))
+         (hdr-res (xa-air-rt-st-check-parse-s-hdrs lazy-all (map) 0))
+         (e14 (cond
+                ((not (null (cdr hdr-res))) (cons (cdr hdr-res) e13))
+                ((fx< (car hdr-res) 350) (cons "parse-s header parity checked fewer than 350 shells" e13))
+                (t e13)))
+         ;; Synthetic PAL AST parity: comments, string literals, escaped quotes, bar-escaped |call\-ext|, and mixed/upper case.
+         (syn-ps (list 'parse-s "rt_st_pal_syn" nil '(i64) '(attrs noguard)
+                   (cat "(routine \"rt_st_pal_syn\" () -> (i64) (attrs noguard)\n"
+                        "  ; (call-ext-raw \"fake_cmt\" 0)\n"
+                        "  (let ((s1 i64 (data \"(call-ext-raw \\\"fake_str\\\" 0)\"))\n"
+                        "        (s2 i64 (data \"a\\\\\\\" (call-ext \\\"fake_esc\\\") b\")))\n"
+                        "    (call-ext-raw \"real_a\" 0)\n"
+                        "    (ret (call-ext-ty i64 \"real_b\" 1))))")))
+         (syn-bar (list 'parse-s "rt_st_pal_bar" nil '(i64) '(attrs noguard)
+                    "(routine \"rt_st_pal_bar\" () -> (i64) (attrs noguard) (ret (|call\\-ext|-raw \"bar_sym\" 0)))"))
+         (syn-mixed (list 'parse-s "rt_st_pal_mixed" nil '(i64) '(attrs noguard)
+                      "(routine \"rt_st_pal_mixed\" () -> (i64) (attrs noguard) (ret (CaLl-Ext-Raw \"mixed_sym\" 0)))"))
+         (syn-upper (list 'parse-s "rt_st_pal_upper" nil '(i64) '(attrs noguard)
+                      "(routine \"rt_st_pal_upper\" () -> (i64) (attrs noguard) (ret (CALL-EXT-RAW \"upper_sym\" 0)))"))
+         (syn-noext '(parse-s "rt_st_pal_none" () (i64) (attrs noguard) "(routine \"rt_st_pal_none\" () -> (i64) (attrs noguard) (ret 0))"))
+         (syn-got (xa-air-rt-pal-ext-names-loop (list syn-ps syn-bar syn-mixed syn-upper syn-noext) nil))
+         (syn-ast (xa-air-rt-pal-ext-names-loop
+                    (list (xa-air-rt-parse-s-eval syn-ps) (xa-air-rt-parse-s-eval syn-bar)
+                          (xa-air-rt-parse-s-eval syn-mixed) (xa-air-rt-parse-s-eval syn-upper)
+                          (xa-air-rt-parse-s-eval syn-noext))
+                    nil))
+         (crc-raw (xa-air-rt-st-find-raw (xa-air-rt-w1f-part-02) "rt_crc32c_raw"))
+         (crc-got (if (null crc-raw) nil (xa-air-rt-pal-ext-names-loop (list crc-raw) nil)))
+         (crc-ast (if (null crc-raw) nil (xa-air-rt-pal-ext-names-loop (list (xa-air-rt-parse-s-eval crc-raw)) nil)))
+         (pal-raw (xa-air-rt-pal-concat
+                    (list (xa-air-rt-pal-vdso-resolver) (xa-air-rt-pal-vdso-clock) (xa-air-rt-pal-core-raw)
+                          (xa-air-rt-pal-fs-raw) (xa-air-rt-pal-sync-net-raw) (xa-air-rt-pal-compat-raw)
+                          (xa-air-rt-pal-mut-bytes-core) (xa-air-rt-pal-mut-bytes-write)
+                          (xa-air-rt-pal-darwin-reuse-routines) (xa-air-rt-pal-lib-trim-routines)
+                          (xa-air-rt-pal-lib-exit-trim-routines) (xa-air-rt-pal-lib-fast-routines) (xa-air-rt-pal-lib-raw)
+                          (xa-air-rt-pal-lib-shared-raw))))
+         (pal-ok (equal (xa-air-rt-pal-import-names)
+                        (xa-air-rt-pal-ext-names-loop (xa-air-rt-st-unwrap-parse-s pal-raw nil) nil)))
+         (win-ok (equal (xa-air-rt-pal-win-import-names)
+                        (xa-air-rt-pal-ext-names-loop (xa-air-rt-st-unwrap-parse-s (xa-air-rt-pal-win-raw) nil) nil)))
+         (e15 (if (and (equal syn-got '("upper_sym" "mixed_sym" "bar_sym" "real_b" "real_a"))
+                       (equal syn-got syn-ast)
+                       (not (null crc-raw))
+                       (equal crc-got crc-ast)
+                       (equal crc-got '("getauxval" "getenv"))
+                       pal-ok
+                       win-ok)
+                e14
+                (cons "xa-air-rt-pal-ext-walk AST parity check failed on parse-s / bar-escape / mixed-case / rt_crc32c_raw / PAL / Win64" e14)))
+         ;; Pin the 12 Wasm32 zero-bloat routines referenced by xa-be-wasm-eb-names as uncompressed (routine ...) forms.
+         (wasm-m (xa-air-rt-st-index-routines
+                   (xa-append-fast (xa-air-rt-full-merged-forms-for-lazy (xa-tgt-lookup "wasm32-wasi"))
+                     (xa-append-fast (xa-be-wasm-rt-override-routines) (xa-be-wasm-rt-sys-routines)))
+                   (map)))
+         (wasm-err (xa-air-rt-st-check-wasm-eb (xa-be-wasm-eb-names) wasm-m)))
+    (if (null wasm-err) e15 (cons wasm-err e15))))
+
 ;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 (def xa-air-rt-selftest ()
   (let* ((m-x64 (xa-air-rt-core-mod "x86-64"))
@@ -566,7 +700,8 @@
                 (xa-air-rt-selftest-grow-eqset m-x64 m-a64)
                 (xa-air-rt-selftest-m4b-checks)
                 (xa-air-rt-selftest-misc-checks)
-                (xa-air-rt-selftest-sub-edges))))
+                (xa-air-rt-selftest-sub-edges)
+                (xa-air-rt-selftest-parse-s-invariants))))
     (if (null e13)
       (list t "xa-air-rt-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
       (list nil "xa-air-rt-selftest" (reverse e13)))))
