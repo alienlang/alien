@@ -8,45 +8,13 @@
 ;; Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
 ;; into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
 (def xa-air-rt-w1s-gc-copy-slot (op chdr tg dst-base dst-off maj-p)
-  (list 'if (list '!= chdr 6152)
-    (list 'if (list '!= (list 'and chdr 1) 0)
-      (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or (list '- chdr 1) tg))
-      (list 'let (list (list 'ctot 'i64 (list 'shr chdr 8)))
-        (list 'if '(u>= ctot 40)
-          (cons 'progn
-            (append
-              (if maj-p
-                (list
-                  (list 'if '(u>= ctot 262144)
-                    (list 'if (list '!= (list 'and (list 'shr 2156005508 (list 'shr (list 'and chdr 248) 3)) 1) 0)
-                      '(ret (ptr->i64 to_p) scan))))
-                nil)
-              (list
-                (list 'store 'i64 'to_p 0 chdr)
-                (list 'let '((off i64 (- ctot 32)))
-                  (list 'while '(> off 8)
-                    (list 'vstore '(vec i8 16) 'to_p 'off (list 'vload '(vec i8 16) op 'off))
-                    (list 'vstore '(vec i8 16) 'to_p '(+ off 16) (list 'vload '(vec i8 16) op '(+ off 16)))
-                    '(set! off (- off 32)))
-                  (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-                  (list 'vstore '(vec i8 16) 'to_p 24 (list 'vload '(vec i8 16) op 24))))))
-          (list 'progn
-            (list 'store 'i64 'to_p 0 chdr)
-            (list 'if '(== ctot 24)
-              (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-              (list 'if '(== ctot 32)
-                (list 'progn (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8))
-                      (list 'vstore '(vec i8 16) 'to_p 16 (list 'vload '(vec i8 16) op 16)))
-                (list 'if '(== ctot 16) (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8)))))))
-        (list 'store 'i64 op 0 '(or (ptr->i64 to_p) 1))
-        (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or '(ptr->i64 to_p) tg))
-        '(set! to_p (ptr+ to_p ctot))))
-    (list 'let '((np i64 (ptr->i64 to_p)))
-      '(store i64 to_p 0 6152)
-      (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-      (list 'store 'i64 op 0 '(or np 1))
-      (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or 'np tg))
-      '(set! to_p (ptr+ to_p 24)))))
+  (let ((mp (if maj-p
+              (xa-std-parse-lisp "(if (u>= ctot 262144) (if (!= (and (shr 2156005508 (shr (and $h 248) 3)) 1) 0) (ret (ptr->i64 to_p) scan)))")
+              nil)))
+    (xa-air-rt-tmpl-p
+      "(if (!= $h 6152) (if (!= (and $h 1) 0) (store i64 (i64->ptr $b) $o (or (- $h 1) $t)) (let ((ctot i64 (shr $h 8))) (if (u>= ctot 40) (progn ($@ $m) (store i64 to_p 0 $h) (let ((off i64 (- ctot 32))) (while (> off 8) (vstore (vec i8 16) to_p off (vload (vec i8 16) $p off)) (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) $p (+ off 16))) (set! off (- off 32))) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (vstore (vec i8 16) to_p 24 (vload (vec i8 16) $p 24)))) (progn (store i64 to_p 0 $h) (if (== ctot 24) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (if (== ctot 32) (progn (store i64 to_p 8 (load i64 $p 8)) (vstore (vec i8 16) to_p 16 (vload (vec i8 16) $p 16))) (if (== ctot 16) (store i64 to_p 8 (load i64 $p 8))))))) (store i64 $p 0 (or (ptr->i64 to_p) 1)) (store i64 (i64->ptr $b) $o (or (ptr->i64 to_p) $t)) (set! to_p (ptr+ to_p ctot)))) (let ((np i64 (ptr->i64 to_p))) (store i64 to_p 0 6152) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (store i64 $p 0 (or np 1)) (store i64 (i64->ptr $b) $o (or np $t)) (set! to_p (ptr+ to_p 24))))"
+      "$p $h $t $b $o $m"
+      (list op chdr tg dst-base dst-off (if (null mp) nil (xa-air-rt-tmpl-s1 mp '$h chdr))))))
 
 ;; Single-slot moving-pointer copy helper for zero-spill major Cheney scans (no sbin).
 (def- xa-air-rt-w1s-gc-major-fast-slot (ov-expr dst-base dst-off)
@@ -333,148 +301,47 @@
 
 ;; Second dynamic AST builder (keeps both helpers well below the 150-LOC fn cap; zero static xa_qs_cells).
 (def- xa-air-rt-gc-form-b (k)
-  (cond
-    ((fx= k 0)
-     (list 'routine "rt_w1s_arena_exit_dirty" (list (list 'v 'val)) '-> (list 'val) (list 'attrs 'noguard)
-       (list 'let*
-         (list (list 'd 'i64 (list 'tc-load 'arena-depth)) (list 'tc 'i64 (list 'tc-load 'base))
-               (list 'nd 'i64 (list '- 'd 1)) (list 'e 'i64 (list '+ (list '+ 'tc 63424) (list 'shl 'nd 5))))
-         (list 'call-void "rt_w1s_sync_arenas" 'e 0)
-         (list 'tc-store 'arena-depth 'nd)
-         (list 'if (list '> 'nd 0)
-           (list 'let (list (list 'o 'i64 (list '- 'e 32)))
-             (list 'tc-store 'arena-base (list 'load 'i64 (list 'i64->ptr 'o) 0))
-             (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'nd 8 0))
-             (list 'store 'i64 (list 'i64->ptr 'o) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'o) 16) 1))
-             (list 'ret 'v)))
-         (list 'tc-store 'arena-base 0)
-         (list 'tailcall "rt_w1s_arena_maybe_shrink" 'v 'tc (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 73768)) 0) 0))))
-    ((fx= k 1)
-     (list 'routine "rt_w1s_sbin_sweep" (list (list 'tc 'i64)) '-> (list 'i64) (list 'attrs 'noguard)
-       (list 'let (list (list 'tb 'i64 (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69648)) 0)) (list 'lv 'i64 0))
-         (list 'if (list '!= 'tb 0)
-           (list 'let (list (list 'ln 'i64 (list 'load 'i64 (list 'i64->ptr 'tb) 8)) (list 'ep 'i64 (list '+ 'tb 16)) (list 'i 'i64 0) (list 'w 'i64 0))
-             (list 'while (list '< 'i 'ln)
-               (list 'let (list (list 'mk 'i64 (list 'loadx 'i64 (list 'i64->ptr 'ep) 'i 8 0)))
-                 (list 'if (list '!= (list 'and 'mk 1) 0)
-                   (list 'let (list (list 'm 'i64 (list 'and 'mk -2)))
-                     (list 'storex 'i64 (list 'i64->ptr 'ep) 'w 8 0 'm)
-                     (list 'set! 'lv (list '+ 'lv (list 'load 'i64 (list 'i64->ptr 'm) 0)))
-                     (list 'set! 'w (list '+ 'w 1)))
-                   (list 'call-void "rt_w1s_slab_drop_tc" 'tc 'mk)))
-               (list 'set! 'i (list '+ 'i 1)))
-             (list 'if (list '== 'w 0)
-               (list 'let (list (list 'tb2 'i64 (list 'call "rt_w1s_sbin_bytes" (list 'load 'i64 (list 'i64->ptr 'tb) 0))))
-                 (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69648)) 0 0)
-                 (list 'impl
-                   (list 'apple (list 'call-void "rt_pal_munmap_raw" 'tb 'tb2))
-                   (list 'portable (list 'sys-void 'munmap 'tb 'tb2))))
-               (list 'progn
-                 (list 'store 'i64 (list 'i64->ptr 'tb) 8 'w)
-                 (list 'if (list '!= 'w 'ln) (list 'call-void "rt_w1s_sbin_reindex" 'tb 'w))))
-             (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0 0)
-             (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0 0)))
-         (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 'lv)
-         (list 'ret 'lv))))
-    ((fx= k 2)
-     (list 'routine "rt_arena_exit_mv" nil '-> nil (list 'attrs 'noguard)
-       (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
-         (list 'if (list '== 'd 0) (list 'ret))
-         (list 'let*
-           (list (list 'tc 'i64 (list 'tc-load 'base)) (list 'nd 'i64 (list '- 'd 1)) (list 'a 'i64 (list '+ 'tc 63424))
-                 (list 'nb 'i64 (list 'if (list '== 'nd 0) 0 (list 'load 'i64 (list 'i64->ptr (list '+ 'a (list 'shl (list '- 'nd 1) 5))) 0))))
-           (list 'call-void "rt_w1s_sync_arenas" (list '+ 'a (list 'shl 'nd 5)) 0)
-           (list 'tc-store 'arena-depth 'nd)
-           (list 'tc-store 'arena-base 'nb)
-           (list 'if (list '> 'nd 0)
-             (list 'let (list (list 'o 'i64 (list '+ 'a (list 'shl (list '- 'nd 1) 5))))
-               (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'nd 8 0))
-               (list 'store 'i64 (list 'i64->ptr 'o) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'o) 16) 1))
-               (list 'ret))
-             (list 'tailcall "rt_w1s_nursery_shrink"))))))
-    (t
-     (list 'routine "rt_arena_unwind_to_depth" (list (list 'td 'i64) (list 'md 'i64)) '-> nil (list 'attrs 'noguard)
-       (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
-         (list 'if (list 'u<= 'd 'td) (list 'ret))
-         (list 'let*
-           (list (list 'tc 'i64 (list 'tc-load 'base)) (list 'a 'i64 (list '+ 'tc 63424)) (list 'dr 'i64 'md) (list 'k 'i64 'td))
-           (list 'call-void "rt_w1s_sync_arenas" (list '+ 'a (list 'shl 'td 5)) 0)
-           (list 'while (list '< 'k 'd)
-             (list 'let (list (list 'f 'i64 (list 'load 'i64 (list 'i64->ptr (list '+ 'a (list 'shl 'k 5))) 16)))
-               (list 'if (list '!= (list 'and 'f 3) 0) (list 'set! 'dr 1)))
-             (list 'set! 'k (list '+ 'k 1)))
-           (list 'tc-store 'arena-depth 'td)
-           (list 'if (list '== 'td 0) (list 'progn (list 'tc-store 'arena-base 0) (list 'ret)))
-           (list 'let (list (list 'e 'i64 (list '+ 'a (list 'shl (list '- 'td 1) 5))))
-             (list 'tc-store 'arena-base (list 'load 'i64 (list 'i64->ptr 'e) 0))
-             (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'td 8 0))
-             (list 'if (list '!= 'dr 0) (list 'store 'i64 (list 'i64->ptr 'e) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'e) 16) 1))))))))))
+  (car (xa-std-parse-lisp
+    (cond
+      ((fx= k 0)
+       "(routine \"rt_w1s_arena_exit_dirty\" ((v val)) -> (val) (attrs noguard) (let* ((d i64 (tc-load arena-depth)) (tc i64 (tc-load base)) (nd i64 (- d 1)) (e i64 (+ (+ tc 63424) (shl nd 5)))) (call-void \"rt_w1s_sync_arenas\" e 0) (tc-store arena-depth nd) (if (> nd 0) (let ((o i64 (- e 32))) (tc-store arena-base (load i64 (i64->ptr o) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0)) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret v))) (tc-store arena-base 0) (tailcall \"rt_w1s_arena_maybe_shrink\" v tc (load i64 (i64->ptr (+ tc 73768)) 0) 0)))")
+      ((fx= k 1)
+       "(routine \"rt_w1s_sbin_sweep\" ((tc i64)) -> (i64) (attrs noguard) (let ((tb i64 (load i64 (i64->ptr (+ tc 69648)) 0)) (lv i64 0)) (if (!= tb 0) (let ((ln i64 (load i64 (i64->ptr tb) 8)) (ep i64 (+ tb 16)) (i i64 0) (w i64 0)) (while (< i ln) (let ((mk i64 (loadx i64 (i64->ptr ep) i 8 0))) (if (!= (and mk 1) 0) (let ((m i64 (and mk -2))) (storex i64 (i64->ptr ep) w 8 0 m) (set! lv (+ lv (load i64 (i64->ptr m) 0))) (set! w (+ w 1))) (call-void \"rt_w1s_slab_drop_tc\" tc mk))) (set! i (+ i 1))) (if (== w 0) (let ((tb2 i64 (call \"rt_w1s_sbin_bytes\" (load i64 (i64->ptr tb) 0)))) (store i64 (i64->ptr (+ tc 69648)) 0 0) (impl (apple (call-void \"rt_pal_munmap_raw\" tb tb2)) (portable (sys-void munmap tb tb2)))) (progn (store i64 (i64->ptr tb) 8 w) (if (!= w ln) (call-void \"rt_w1s_sbin_reindex\" tb w)))) (store i64 (i64->ptr (+ tc 69704)) 0 0) (store i64 (i64->ptr (+ tc 69712)) 0 0))) (store i64 (i64->ptr (+ tc 69992)) 0 lv) (ret lv)))")
+      ((fx= k 2)
+       "(routine \"rt_arena_exit_mv\" () -> () (attrs noguard) (let ((d i64 (tc-load arena-depth))) (if (== d 0) (ret)) (let* ((tc i64 (tc-load base)) (nd i64 (- d 1)) (a i64 (+ tc 63424)) (nb i64 (if (== nd 0) 0 (load i64 (i64->ptr (+ a (shl (- nd 1) 5))) 0)))) (call-void \"rt_w1s_sync_arenas\" (+ a (shl nd 5)) 0) (tc-store arena-depth nd) (tc-store arena-base nb) (if (> nd 0) (let ((o i64 (+ a (shl (- nd 1) 5)))) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0)) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret)) (tailcall \"rt_w1s_nursery_shrink\")))))")
+      (t
+       "(routine \"rt_arena_unwind_to_depth\" ((td i64) (md i64)) -> () (attrs noguard) (let ((d i64 (tc-load arena-depth))) (if (u<= d td) (ret)) (let* ((tc i64 (tc-load base)) (a i64 (+ tc 63424)) (dr i64 md) (k i64 td)) (call-void \"rt_w1s_sync_arenas\" (+ a (shl td 5)) 0) (while (< k d) (let ((f i64 (load i64 (i64->ptr (+ a (shl k 5))) 16))) (if (!= (and f 3) 0) (set! dr 1))) (set! k (+ k 1))) (tc-store arena-depth td) (if (== td 0) (progn (tc-store arena-base 0) (ret))) (let ((e i64 (+ a (shl (- td 1) 5)))) (tc-store arena-base (load i64 (i64->ptr e) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) td 8 0)) (if (!= dr 0) (store i64 (i64->ptr e) 16 (or (load i64 (i64->ptr e) 16) 1)))))))")))))
 
 ;; Single dynamic AST builder for Wave 2 GC/LOS/arena peak-tracking forms using TC Page 17 offsets
 ;; (69968=peak-live, 69976=peak-los, 69984=peak-arena, 69992=los-live; zero static xa_qs_cells .bss).
 (def xa-air-rt-gc-form (k a b)
   (cond
     ((fx= k 0)
-     (list 'let (list (list 'x 'i64 (list '- 'cur_hp 'saved_hp)) (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69984))))
-       (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x))))
+     (car (xa-std-parse-lisp "(let ((x i64 (- cur_hp saved_hp)) (p ptr (i64->ptr (+ tc 69984)))) (if (u> x (load i64 p 0)) (store i64 p 0 x)))")))
     ((fx= k 1)
-     (list 'let*
-       (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968)))
-             (list 'mbytes 'i64 (list 'load 'i64 (list 'i64->ptr 'm) 0))
-             (list 'x 'i64 (list '+ (list 'load 'i64 'p 24) 'mbytes))
-             (list 'y 'i64 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 168)) 0) 'x)))
-       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0) a))
-       (list 'store 'i64 'p 24 'x)
-       (list 'if (list 'u> 'x (list 'load 'i64 'p 8)) (list 'store 'i64 'p 8 'x))
-       (list 'if (list 'u> 'y (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'y))
-       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0) 1))))
+     (xa-air-rt-tmpl-p "(let* ((p ptr (i64->ptr (+ tc 69968))) (mbytes i64 (load i64 (i64->ptr m) 0)) (x i64 (+ (load i64 p 24) mbytes)) (y i64 (+ (load i64 (i64->ptr (+ tc 168)) 0) x))) (store i64 (i64->ptr (+ tc 69704)) 0 (+ (load i64 (i64->ptr (+ tc 69704)) 0) $a)) (store i64 p 24 x) (if (u> x (load i64 p 8)) (store i64 p 8 x)) (if (u> y (load i64 p 0)) (store i64 p 0 y)) (store i64 (i64->ptr (+ tc 69712)) 0 (+ (load i64 (i64->ptr (+ tc 69712)) 0) 1)))" "$a" (list a)))
     ((fx= k 2)
-     (if b
-       (list 'let*
-         (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968)))
-               (list 'x 'i64 a)
-               (list 'y 'i64 (list '+ 'x (list 'load 'i64 'p 24))))
-         (list 'tc-store 'gc-bytes-live 'x)
-         (list 'if (list 'u> 'y (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'y)))
-       (list 'let (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968))) (list 'x 'i64 a))
-         (list 'tc-store 'gc-bytes-live 'x)
-         (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x)))))
+     (xa-air-rt-tmpl-p
+       (if b
+         "(let* ((p ptr (i64->ptr (+ tc 69968))) (x i64 $a) (y i64 (+ x (load i64 p 24)))) (tc-store gc-bytes-live x) (if (u> y (load i64 p 0)) (store i64 p 0 y)))"
+         "(let ((p ptr (i64->ptr (+ tc 69968))) (x i64 $a)) (tc-store gc-bytes-live x) (if (u> x (load i64 p 0)) (store i64 p 0 x)))")
+       "$a" (list a)))
     ((fx= k 3)
-     (list
-       (list 'let (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968))))
-         (list 'if (list 'u> 'live_t (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'live_t))
-         (list 'if (list 'u> 'live_los (list 'load 'i64 'p 8)) (list 'store 'i64 'p 8 'live_los)))))
+     (xa-std-parse-lisp "(let ((p ptr (i64->ptr (+ tc 69968)))) (if (u> live_t (load i64 p 0)) (store i64 p 0 live_t)) (if (u> live_los (load i64 p 8)) (store i64 p 8 live_los)))"))
     ((fx= k 4)
-     (list 'progn (list 'store 'i64 'sb 2936 (list 'tc-load 'gc-bytes-live))
-       (list 'store 'i64 'sb 2944 (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0))))
+     (car (xa-std-parse-lisp "(progn (store i64 sb 2936 (tc-load gc-bytes-live)) (store i64 sb 2944 (load i64 (i64->ptr (+ tc 69992)) 0)))")))
     ((fx= k 5)
-     (list 'progn (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 0) (list 'tc-store 'gc-bytes-live 0)))
+     (car (xa-std-parse-lisp "(progn (store i64 (i64->ptr (+ tc 69992)) 0 0) (tc-store gc-bytes-live 0))")))
     ((fx= k 6)
-     (list 'progn (list 'tc-store 'gc-bytes-live (list 'load 'i64 'sb 2936))
-       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 (list 'load 'i64 'sb 2944))))
+     (car (xa-std-parse-lisp "(progn (tc-store gc-bytes-live (load i64 sb 2936)) (store i64 (i64->ptr (+ tc 69992)) 0 (load i64 sb 2944)))")))
     ((fx= k 7)
-     (list 'routine "rt_w1s_sync_arenas" (list (list 'tc 'i64) (list 'b 'i64)) '-> nil (list 'attrs 'noguard)
-       (list 'if (list '== 'b 0)
-         (list 'let (list (list 's 'i64 (list 'load 'i64 (list 'i64->ptr 'tc) 0)) (list 'c 'i64 (list 'hp-get)))
-           (list 'if (list 'and (list 'u>= 's (list 'tc-load 'nursery-start)) (list 'u<= 'c (list 'tc-load 'nursery-end)) (list 'u> 'c 's))
-             (list 'let (list (list 'x 'i64 (list '- 'c 's)) (list 'p 'ptr (list 'i64->ptr (list '+ (list 'tc-load 'base) 69984))))
-               (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x)))))
-         (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
-           (list 'if (list '!= 'd 0)
-             (list 'progn
-               (list 'tc-store 'arena-base 'b)
-               (list 'let (list (list 'e 'i64 (list '+ 'tc 63424)) (list 'i 'i64 0))
-                 (list 'while (list '< 'i 'd)
-                   (list 'store 'i64 (list 'i64->ptr 'e) 0 'b)
-                   (list 'set! 'e (list '+ 'e 32))
-                   (list 'set! 'i (list '+ 'i 1))))))))))
+     (car (xa-std-parse-lisp "(routine \"rt_w1s_sync_arenas\" ((tc i64) (b i64)) -> () (attrs noguard) (if (== b 0) (let ((s i64 (load i64 (i64->ptr tc) 0)) (c i64 (hp-get))) (if (and (u>= s (tc-load nursery-start)) (u<= c (tc-load nursery-end)) (u> c s)) (let ((x i64 (- c s)) (p ptr (i64->ptr (+ (tc-load base) 69984)))) (if (u> x (load i64 p 0)) (store i64 p 0 x))))) (let ((d i64 (tc-load arena-depth))) (if (!= d 0) (progn (tc-store arena-base b) (let ((e i64 (+ tc 63424)) (i i64 0)) (while (< i d) (store i64 (i64->ptr e) 0 b) (set! e (+ e 32)) (set! i (+ i 1)))))))))")))
     ((fx= k 8) (xa-air-rt-gc-form-b 0))
     ((fx= k 10) (xa-air-rt-gc-form-b 1))
     ((fx= k 11) (xa-air-rt-gc-form-b 2))
     ((fx= k 12) (xa-air-rt-gc-form-b 3))
     (t
-     (list 'if (list '> (list 'tc-load 'arena-depth) 0)
-       (list 'call-void "rt_w1s_sync_arenas" (list '+ 'tc 63424) 0)))))
+     (car (xa-std-parse-lisp "(if (> (tc-load arena-depth) 0) (call-void \"rt_w1s_sync_arenas\" (+ tc 63424) 0))")))))
 
 ;; Part 2 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 7 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-02 ()
@@ -855,131 +722,41 @@
 
 ;; Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-05 ()
-  (list
-    (list 'routine "rt_w1s_evac_copy_mem" '((dp ptr) (sp ptr) (totb i64)) '-> '()
-      '(attrs noguard)
-      (list 'if (list 'u>= 'totb 32)
-        (list 'let (list (list 'end 'i64 (list '- 'totb 32)) '(off i64 0))
-          (list 'while (list 'u< 'off 'end)
-            (xa-w1s-vcpy16 'dp 'sp 'off)
-            (list 'let (list (list 'i 'i64 (list '+ 'off 16))) (xa-w1s-vcpy16 'dp 'sp 'i))
-            (list 'set! 'off (list '+ 'off 32)))
-          (xa-w1s-vcpy16 'dp 'sp 'end)
-          (xa-w1s-vcpy16 'dp 'sp (list '+ 'end 16))
-          '(ret)))
-      (list 'if (list 'u>= 'totb 16)
-        (list 'let (list (list 'end 'i64 (list '- 'totb 16)))
-          (xa-w1s-vcpy16 'dp 'sp 0) (xa-w1s-vcpy16 'dp 'sp 'end) '(ret)))
-      (list 'if (list '== 'totb 8)
-        (list 'store 'i64 'dp 0 (list 'load 'i64 'sp 0))))
-    ;; Fused Cheney BFS arena evacuator: copies reachable objects in [a_s, a_e) into old-gen, invoking rt_rem_slot
-    ;; only for references to older nursery objects outside [a_s, a_e). A full remembered set is grown before that
-    ;; call; a failed growth undoes the evacuation (rt_w1s_arena_evac_abort) and raises.
-    (list 'routine "rt_w1s_arena_evac_val" '((v_i i64) (a_s i64) (a_e i64)) '-> '(i64)
-      '(attrs noguard)
-      '(impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret v_i)))))
-      (list 'let*
-        '((tc i64 (tc-load base))
-          (ob0 i64 (tc-load old-bump))
-          (root_i i64 (or ob0 (and v_i 7)))
-          (asz i64 (- a_e a_s))
-          (ns i64 (tc-load nursery-start))
-          (ne i64 (tc-load nursery-end))
-          (nsz i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
-          (scan i64 ob0)
-          (to_p i64 ob0))
-        '(let* ((rop ptr (i64->ptr (- v_i (and v_i 7))))
-                (rtot i64 (shr (load i64 rop 0) 8)))
-           (call-void "rt_w1s_evac_copy_mem" (i64->ptr ob0) rop rtot)
-           (store i64 rop 0 (or ob0 1))
-           (set! to_p (+ ob0 rtot)))
-        (list 'while '(u< scan to_p)
-          (xa-w1s-evac-scan-step
-            (list 'while '(u< sb se)
-              (list 'let* '((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7)))
-                (list 'if '(u< (- tg 1) 6)
-                  (list 'let '((obj i64 (- ov tg)))
-                    (list 'if '(u< (- obj a_s) asz)
-                      (list 'let* '((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0)))
-                        (list 'if '(!= (and chdr 1) 0)
-                          '(store i64 (i64->ptr sb) 0 (or (- chdr 1) tg))
-                          (list 'let '((ctot i64 (shr chdr 8)))
-                            (xa-w1s-evac-copy-fast 'to_p 'op 'chdr 'ctot)
-                            '(store i64 op 0 (or to_p 1))
-                            '(store i64 (i64->ptr sb) 0 (or to_p tg))
-                            '(set! to_p (+ to_p ctot)))))
-                      '(if (u< (- obj ns) nsz)
-                         (progn
-                           (if (or (== (tc-load remset-buf) 0) (>= (tc-load remset-count) (tc-load remset-cap)))
-                             (if (== (call "rt_w1s_rem_try_grow") 0)
-                               (progn (call-void "rt_w1s_arena_evac_abort" v_i ob0 to_p a_s asz) (ret root_i))))
-                           (call-void "rt_rem_slot" sb ov)))))))
-              '(set! sb (+ sb 8)))))
-        '(tc-store old-bump to_p)
-        '(call-void "rt_w1s_sb_charge_evac" tc (- to_p ob0))
-        '(call-void "rt_w1s_arena_do_reset" tc a_s)
-        '(ret root_i)))
-    ;; Single-pass nursery-compacting Cheney BFS evacuator: copies reachable objects in [a_s, a_e) into disjoint
-    ;; free nursery scratch [a_e, scr_lim) (where scr_lim <= min(hl, nursery-end)) using post-slide forwarding headers
-    ;; (or (- dst asz) 1). Returns 1 on success after sliding [a_e, to_p) down to [a_s, a_s + live) and resetting hp
-    ;; to a_s + live (zero old-gen promotion, zero remset writes; relocated root is (or a_s (and v_i 7))). If live
-    ;; bytes exceed scr_lim - a_e, unwinds all forwarded headers via rt_w1s_evac_unfwd_bfs and returns 0; if any
-    ;; reachable object is a HAMT map (header 6312), returns 2 on a root hit or small (< 4 KiB) child prefix, or 3
-    ;; after unwinding a substantial (>= 4 KiB) child prefix so maps defensively evacuate to old-gen (arming cooldown
-    ;; only when meaningful copy work was discarded), preserving rt_fbip_map_put's own_lo = m + 1 invariant.
-    (list 'routine "rt_w1s_arena_evac_nur" '((v_i i64) (a_s i64) (a_e i64) (scr_lim i64)) '-> '(i64)
-      '(attrs noguard)
-      (list 'let*
-        '((asz i64 (- a_e a_s))
-          (rop ptr (i64->ptr (- v_i (and v_i 7))))
-          (rhdr i64 (load i64 rop 0))
-          (rtot i64 (shr rhdr 8)))
-        '(if (== rhdr 6312) (ret 2))
-        '(if (u> rtot (- scr_lim a_e)) (ret 0))
-        '(call-void "rt_w1s_evac_copy_mem" (i64->ptr a_e) rop rtot)
-        '(store i64 rop 0 (or a_s 1))
-        (list 'let* '((to_p i64 (+ a_e rtot)) (scan i64 a_e))
-          (list 'while '(u< scan to_p)
-            (xa-w1s-evac-scan-step
-              (list 'while '(u< sb se)
-                (list 'let* '((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7)))
-                  (list 'if '(u< (- tg 1) 6)
-                    (list 'let '((obj i64 (- ov tg)))
-                      (list 'if '(u< (- obj a_s) asz)
-                        (list 'let* '((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0)))
-                          (list 'if '(!= (and chdr 1) 0)
-                            '(store i64 (i64->ptr sb) 0 (or (- chdr 1) tg))
-                            (list 'let '((ctot i64 (shr chdr 8)))
-                              '(if (or (== chdr 6312) (u> ctot (- scr_lim to_p)))
-                                 (progn
-                                   (call-void "rt_w1s_evac_unfwd_bfs" v_i a_e to_p a_s asz asz)
-                                   (ret (if (== chdr 6312) (if (u>= (- to_p a_e) 4096) 3 2) 0))))
-                              (xa-w1s-evac-copy-fast 'to_p 'op 'chdr 'ctot)
-                              '(let ((fin i64 (- to_p asz)))
-                                 (store i64 op 0 (or fin 1))
-                                 (store i64 (i64->ptr sb) 0 (or fin tg)))
-                              '(set! to_p (+ to_p ctot)))))))))
-                '(set! sb (+ sb 8)))))
-          '(let ((evac_bytes i64 (- to_p a_e)))
-             (call-void "rt_w1s_evac_copy_mem" (i64->ptr a_s) (i64->ptr a_e) evac_bytes)
-             (call-void "rt_w1s_arena_do_reset" (tc-load base) (+ a_s evac_bytes))
-             (ret 1)))))
-    ;; Pointer-slot window [sb, se) of the heap object at p with header hdr, by the subtag rules of the
-    ;; rt_w1s_arena_evac_val scan (sb == se for a pointer-free subtag).
-    '(routine "rt_w1s_evac_slots" ((p i64) (hdr i64)) -> (i64 i64)
-       (attrs noguard)
-       (let ((sub i64 (and hdr 248)) (sb i64 p) (se i64 p))
-         (if (== sub 8)
-           (progn (set! sb (+ p 8)) (set! se (+ p 24)))
-           (if (or (== sub 232) (== sub 32))
-             (progn (set! sb (+ p (if (== sub 32) 32 16))) (set! se (+ p (shr hdr 8))))
-             (if (== sub 104)
-               (progn (set! sb (+ p 16)) (set! se (+ (+ p 16) (shl (load i64 (i64->ptr p) 8) 3))))
-               (if (== sub 168)
-                 (progn (set! sb (+ p 16)) (set! se (+ p 24)))
-                 (if (or (== sub 64) (!= (and (shr 38306088 (shr sub 3)) 1) 0))
-                   (progn (set! sb (+ p 8)) (set! se (+ p 16))))))))
-         (ret sb se)))))
+  (let ((cp (xa-w1s-evac-copy-fast 'to_p 'op 'chdr 'ctot)))
+    (list
+      (xa-air-rt-tmpl-p
+        "(routine \"rt_w1s_evac_copy_mem\" ((dp ptr) (sp ptr) (totb i64)) -> () (attrs noguard) (if (u>= totb 32) (let ((end i64 (- totb 32)) (off i64 0)) (while (u< off end) $c0 (let ((i i64 (+ off 16))) $c1) (set! off (+ off 32))) $c2 $c3 (ret))) (if (u>= totb 16) (let ((end i64 (- totb 16))) $c4 $c2 (ret))) (if (== totb 8) (store i64 dp 0 (load i64 sp 0))))"
+        "$c0 $c1 $c2 $c3 $c4"
+        (list (xa-w1s-vcpy16 'dp 'sp 'off) (xa-w1s-vcpy16 'dp 'sp 'i) (xa-w1s-vcpy16 'dp 'sp 'end)
+              (xa-w1s-vcpy16 'dp 'sp '(+ end 16)) (xa-w1s-vcpy16 'dp 'sp 0)))
+      (xa-air-rt-tmpl-p
+        "(routine \"rt_w1s_arena_evac_val\" ((v_i i64) (a_s i64) (a_e i64)) -> (i64) (attrs noguard) (impl (apple (if (!= (call \"rt_pal_darwin_reuse_old\") 0) (progn (call-void \"rt_gc_oom\") (ret v_i))))) (let* ((tc i64 (tc-load base)) (ob0 i64 (tc-load old-bump)) (root_i i64 (or ob0 (and v_i 7))) (asz i64 (- a_e a_s)) (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (nsz i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0)) (scan i64 ob0) (to_p i64 ob0)) (let* ((rop ptr (i64->ptr (- v_i (and v_i 7)))) (rtot i64 (shr (load i64 rop 0) 8))) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr ob0) rop rtot) (store i64 rop 0 (or ob0 1)) (set! to_p (+ ob0 rtot))) (while (u< scan to_p) $sc) (tc-store old-bump to_p) (call-void \"rt_w1s_sb_charge_evac\" tc (- to_p ob0)) (call-void \"rt_w1s_arena_do_reset\" tc a_s) (ret root_i)))"
+        "$sc"
+        (list (xa-w1s-evac-scan-step
+                (xa-air-rt-tmpl-p
+                  "(while (u< sb se) (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7))) (if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (u< (- obj a_s) asz) (let* ((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0))) (if (!= (and chdr 1) 0) (store i64 (i64->ptr sb) 0 (or (- chdr 1) tg)) (let ((ctot i64 (shr chdr 8))) $cp (store i64 op 0 (or to_p 1)) (store i64 (i64->ptr sb) 0 (or to_p tg)) (set! to_p (+ to_p ctot))))) (if (u< (- obj ns) nsz) (progn (if (or (== (tc-load remset-buf) 0) (>= (tc-load remset-count) (tc-load remset-cap))) (if (== (call \"rt_w1s_rem_try_grow\") 0) (progn (call-void \"rt_w1s_arena_evac_abort\" v_i ob0 to_p a_s asz) (ret root_i)))) (call-void \"rt_rem_slot\" sb ov))))))) (set! sb (+ sb 8)))"
+                  "$cp" (list cp)))))
+      (xa-air-rt-tmpl-p
+        "(routine \"rt_w1s_arena_evac_nur\" ((v_i i64) (a_s i64) (a_e i64) (scr_lim i64)) -> (i64) (attrs noguard) (let* ((asz i64 (- a_e a_s)) (rop ptr (i64->ptr (- v_i (and v_i 7)))) (rhdr i64 (load i64 rop 0)) (rtot i64 (shr rhdr 8))) (if (== rhdr 6312) (ret 2)) (if (u> rtot (- scr_lim a_e)) (ret 0)) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_e) rop rtot) (store i64 rop 0 (or a_s 1)) (let* ((to_p i64 (+ a_e rtot)) (scan i64 a_e)) (while (u< scan to_p) $sc) (let ((evac_bytes i64 (- to_p a_e))) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr a_s) (i64->ptr a_e) evac_bytes) (call-void \"rt_w1s_arena_do_reset\" (tc-load base) (+ a_s evac_bytes)) (ret 1)))))"
+        "$sc"
+        (list (xa-w1s-evac-scan-step
+                (xa-air-rt-tmpl-p
+                  "(while (u< sb se) (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7))) (if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (u< (- obj a_s) asz) (let* ((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0))) (if (!= (and chdr 1) 0) (store i64 (i64->ptr sb) 0 (or (- chdr 1) tg)) (let ((ctot i64 (shr chdr 8))) (if (or (== chdr 6312) (u> ctot (- scr_lim to_p))) (progn (call-void \"rt_w1s_evac_unfwd_bfs\" v_i a_e to_p a_s asz asz) (ret (if (== chdr 6312) (if (u>= (- to_p a_e) 4096) 3 2) 0)))) $cp (let ((fin i64 (- to_p asz))) (store i64 op 0 (or fin 1)) (store i64 (i64->ptr sb) 0 (or fin tg))) (set! to_p (+ to_p ctot))))))))) (set! sb (+ sb 8)))"
+                  "$cp" (list cp)))))
+      '(routine "rt_w1s_evac_slots" ((p i64) (hdr i64)) -> (i64 i64)
+         (attrs noguard)
+         (let ((sub i64 (and hdr 248)) (sb i64 p) (se i64 p))
+           (if (== sub 8)
+             (progn (set! sb (+ p 8)) (set! se (+ p 24)))
+             (if (or (== sub 232) (== sub 32))
+               (progn (set! sb (+ p (if (== sub 32) 32 16))) (set! se (+ p (shr hdr 8))))
+               (if (== sub 104)
+                 (progn (set! sb (+ p 16)) (set! se (+ (+ p 16) (shl (load i64 (i64->ptr p) 8) 3))))
+                 (if (== sub 168)
+                   (progn (set! sb (+ p 16)) (set! se (+ p 24)))
+                   (if (or (== sub 64) (!= (and (shr 38306088 (shr sub 3)) 1) 0))
+                     (progn (set! sb (+ p 8)) (set! se (+ p 16))))))))
+           (ret sb se))))))
 
 ;; Part 6 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-06 ()

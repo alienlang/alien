@@ -62,19 +62,9 @@
 
 ;; Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 (def- xa-air-rt-w1d-b2b-g (va vb vc vd jx jy)
-  (list
-    (list 'set! va (list '+ (list '+ va vb) (list 'load 'i64 'bp (list 'zext 'i64 (list 'load 'i8 'sp jx)))))
-    (list 'set! vd (list 'xor vd va))
-    (list 'set! vd (list 'or (list 'shr vd 32) (list 'shl vd 32)))
-    (list 'set! vc (list '+ vc vd))
-    (list 'set! vb (list 'xor vb vc))
-    (list 'set! vb (list 'or (list 'shr vb 24) (list 'shl vb 40)))
-    (list 'set! va (list '+ (list '+ va vb) (list 'load 'i64 'bp (list 'zext 'i64 (list 'load 'i8 'sp jy)))))
-    (list 'set! vd (list 'xor vd va))
-    (list 'set! vd (list 'or (list 'shr vd 16) (list 'shl vd 48)))
-    (list 'set! vc (list '+ vc vd))
-    (list 'set! vb (list 'xor vb vc))
-    (list 'set! vb (list 'or (list 'shr vb 63) (list 'shl vb 1)))))
+  (xa-air-rt-tmpl-p
+    "((set! $a (+ (+ $a $b) (load i64 bp (zext i64 (load i8 sp $x))))) (set! $d (xor $d $a)) (set! $d (or (shr $d 32) (shl $d 32))) (set! $c (+ $c $d)) (set! $b (xor $b $c)) (set! $b (or (shr $b 24) (shl $b 40))) (set! $a (+ (+ $a $b) (load i64 bp (zext i64 (load i8 sp $y))))) (set! $d (xor $d $a)) (set! $d (or (shr $d 16) (shl $d 48))) (set! $c (+ $c $d)) (set! $b (xor $b $c)) (set! $b (or (shr $b 63) (shl $b 1))))"
+    "$a $b $c $d $x $y" (list va vb vc vd jx jy)))
 
 ;; Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
 (def- xa-air-rt-w1d-b2b-round ()
@@ -245,19 +235,9 @@
 
 ;; Emit one RFC 9106 Argon2 GB(va, vb, vc, vd) quarter-round in native 64-bit i64 arithmetic.
 (def- xa-air-rt-w1d-a2-gb (va vb vc vd)
-  (list
-    (list 'set! va (list '+ (list '+ va vb) (list 'shl (list '* (list 'and va 4294967295) (list 'and vb 4294967295)) 1)))
-    (list 'set! vd (list 'xor vd va))
-    (list 'set! vd (list 'or (list 'shr vd 32) (list 'shl vd 32)))
-    (list 'set! vc (list '+ (list '+ vc vd) (list 'shl (list '* (list 'and vc 4294967295) (list 'and vd 4294967295)) 1)))
-    (list 'set! vb (list 'xor vb vc))
-    (list 'set! vb (list 'or (list 'shr vb 24) (list 'shl vb 40)))
-    (list 'set! va (list '+ (list '+ va vb) (list 'shl (list '* (list 'and va 4294967295) (list 'and vb 4294967295)) 1)))
-    (list 'set! vd (list 'xor vd va))
-    (list 'set! vd (list 'or (list 'shr vd 16) (list 'shl vd 48)))
-    (list 'set! vc (list '+ (list '+ vc vd) (list 'shl (list '* (list 'and vc 4294967295) (list 'and vd 4294967295)) 1)))
-    (list 'set! vb (list 'xor vb vc))
-    (list 'set! vb (list 'or (list 'shr vb 63) (list 'shl vb 1)))))
+  (xa-air-rt-tmpl-p
+    "((set! $a (+ (+ $a $b) (shl (* (and $a 4294967295) (and $b 4294967295)) 1))) (set! $d (xor $d $a)) (set! $d (or (shr $d 32) (shl $d 32))) (set! $c (+ (+ $c $d) (shl (* (and $c 4294967295) (and $d 4294967295)) 1))) (set! $b (xor $b $c)) (set! $b (or (shr $b 24) (shl $b 40))) (set! $a (+ (+ $a $b) (shl (* (and $a 4294967295) (and $b 4294967295)) 1))) (set! $d (xor $d $a)) (set! $d (or (shr $d 16) (shl $d 48))) (set! $c (+ (+ $c $d) (shl (* (and $c 4294967295) (and $d 4294967295)) 1))) (set! $b (xor $b $c)) (set! $b (or (shr $b 63) (shl $b 1))))"
+    "$a $b $c $d" (list va vb vc vd)))
 
 ;; Flatten all eight RFC 9106 Argon2 P quarter-rounds (four column, four diagonal) over v0..v15.
 (def- xa-air-rt-w1d-a2-p-ops ()

@@ -28,11 +28,11 @@
 
 ;; Name of the template one default method of a trait is published under: the shared naming contract's z-encoded
 ;; trait and method base name, in the reserved `__xat_` namespace no source definition can take.
-(def xa-trxu-tdef-name (tlow m)
+(def- xa-trxu-tdef-name (tlow m)
   (cat "__xat_tdef_" (cat (xa-tr-zenc tlow) (cat "_" (xa-tr-zenc (xa-tr-base-name (string-downcase m)))))))
 
 ;; Tests whether a lowered name is a default-method template.
-(def xa-trxu-tdef-name-p (nm)
+(def- xa-trxu-tdef-name-p (nm)
   (and (stringp nm) (> (len nm) 11) (equal (sub nm 0 11) "__xat_tdef_")))
 
 ;; Tests whether a head names a parameterized-impl transport record or its refusal.
@@ -57,7 +57,7 @@
       (xa-trxu-note-vfields tlow (xa-trxu-meta-vdecls vs raws nil) (xa-tr-low-list tps nil) ctx))))
 
 ;; `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
-(def xa-trxu-note-vfields (tlow vds tvs ctx)
+(def- xa-trxu-note-vfields (tlow vds tvs ctx)
   (if (null vds)
     ctx
     (xa-trxu-note-vfields tlow (cdr vds) tvs
@@ -65,7 +65,7 @@
 
 ;; Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
 ;; variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
-(def xa-trxu-meta-vdecls (vs raws acc)
+(def- xa-trxu-meta-vdecls (vs raws acc)
   (if (or (null (pairp vs)) (null (pairp raws)))
     (reverse acc)
     (let* ((v (car vs))
@@ -77,7 +77,7 @@
         (if ok (cons (cons (string-to-symbol (car v)) (xa-trxu-zip-fields (xa-nth-safe 2 v) (cdr r) nil)) acc) acc)))))
 
 ;; `(name type)` field entries from parallel name and raw type lists.
-(def xa-trxu-zip-fields (ns ts acc)
+(def- xa-trxu-zip-fields (ns ts acc)
   (if (or (null ns) (null ts))
     (reverse acc)
     (xa-trxu-zip-fields (cdr ns) (cdr ts) (cons (list (car ns) (car ts)) acc))))
@@ -90,7 +90,7 @@
 ;;; ---- producer: default-method templates (Pass A) ------------------------------------------
 
 ;; Lowercase names of the traits a unit declares at its top level (module flattening already ran).
-(def xa-trxu-own-traits (forms acc)
+(def- xa-trxu-own-traits (forms acc)
   (cond
     ((null (pairp forms)) (reverse acc))
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (xa-mpat-hn (car forms)) "trait")
@@ -111,7 +111,7 @@
           (cons (xa-append-fast (car r) (car tr)) (xa-avl-put " ?tdefs" (cdr tr) (cdr r))))))))
 
 ;; Walks the declared traits: `(templates . infos)`.
-(def xa-trxu-tdef-traits (ts ctx defs infos)
+(def- xa-trxu-tdef-traits (ts ctx defs infos)
   (if (null ts)
     (cons (reverse defs) (reverse infos))
     (let* ((trec (xa-trmp-trec (car ts) ctx))
@@ -119,7 +119,7 @@
       (xa-trxu-tdef-traits (cdr ts) ctx (car r) (cdr r)))))
 
 ;; Adds the template of each defaulted method record of one trait.
-(def xa-trxu-tdef-methods (recs tlow trec defs infos)
+(def- xa-trxu-tdef-methods (recs tlow trec defs infos)
   (cond
     ((null recs) (cons defs infos))
     ((null (xa-nth-safe 7 (car recs))) (xa-trxu-tdef-methods (cdr recs) tlow trec defs infos))
@@ -133,7 +133,7 @@
 ;; for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
 ;; follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
 ;; type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
-(def xa-trxu-tdef-def (nm tlow trec mrec)
+(def- xa-trxu-tdef-def (nm tlow trec mrec)
   (let* ((tps (xa-trmp-trec-tps trec))
          (eps (xa-tref-trec-eps trec))
          (vs (xa-append-fast (xa-mac-strs-to-syms tps nil) (xa-mac-strs-to-syms eps nil)))
@@ -148,14 +148,14 @@
 
 ;; Drops the default-method templates from a unit's forms before its own Pass B: they exist only to be published
 ;; (and planned), never compiled or checked in the declaring unit, whose impls inherit defaults through Pass A.
-(def xa-trxu-drop-tdefs (forms acc)
+(def- xa-trxu-drop-tdefs (forms acc)
   (cond
     ((null forms) (reverse acc))
     ((xa-trxu-tdef-name-p (xa-tgx-def-name (xa-tgx-unwrap (car forms)))) (xa-trxu-drop-tdefs (cdr forms) acc))
     (t (xa-trxu-drop-tdefs (cdr forms) (cons (car forms) acc)))))
 
 ;; Tests whether any form of a list is a default-method template.
-(def xa-trxu-has-tdefs-p (forms)
+(def- xa-trxu-has-tdefs-p (forms)
   (cond
     ((null forms) nil)
     ((xa-trxu-tdef-name-p (xa-tgx-def-name (xa-tgx-unwrap (car forms)))) t)
@@ -174,7 +174,7 @@
     (t nil)))
 
 ;; Tests whether a trait body holds a default method entry.
-(def xa-trxu-any-dmethod-p (ms)
+(def- xa-trxu-any-dmethod-p (ms)
   (cond
     ((null (pairp ms)) nil)
     ((xa-tr-dmethod-p (car ms)) t)
@@ -183,7 +183,7 @@
 ;;; ---- producer: planning ---------------------------------------------------------------------
 
 ;; Every `__xat_bimpl_` and `__xat_tdef_` template of an expanded unit, by name.
-(def xa-trxu-spec-table (forms acc)
+(def- xa-trxu-spec-table (forms acc)
   (if (null (pairp forms))
     acc
     (let* ((f (xa-tgx-unwrap (car forms)))
@@ -193,7 +193,7 @@
 
 ;; The parameterized impls the unit lowered itself, `((trait comp targets ivars) ...)`: Wave-T15 records with a
 ;; mangled component (seeded ones have none) and Wave-T11 `p:` records of single-parameter traits.
-(def xa-trxu-local-pimpls (ks ctx acc)
+(def- xa-trxu-local-pimpls (ks ctx acc)
   (if (null ks)
     (reverse acc)
     (let ((k (car ks)))
@@ -204,7 +204,7 @@
           (t acc))))))
 
 ;; Adds the local records of one `pp:` entry.
-(def xa-trxu-pp-recs (tlow recs acc)
+(def- xa-trxu-pp-recs (tlow recs acc)
   (cond
     ((null (pairp recs)) acc)
     ((stringp (nth 4 (car recs)))
@@ -212,7 +212,7 @@
     (t (xa-trxu-pp-recs tlow (cdr recs) acc))))
 
 ;; Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
-(def xa-trxu-p-rec (k rec ctx acc)
+(def- xa-trxu-p-rec (k rec ctx acc)
   (let* ((parts (xa-tr-k2-split k 2))
          (tlow (if (null parts) "" (car parts)))
          (trec (xa-trmp-trec tlow ctx)))
@@ -221,44 +221,44 @@
       (cons (list tlow (xa-tr-zenc (cdr parts)) (list (nth 2 rec)) (nth 0 rec)) acc))))
 
 ;; Lowercase, list-shaped impl variables `(("a" "ord") ...)` of a `((name . traits) ...)` declaration.
-(def xa-trxu-pub-ivars (ivs acc)
+(def- xa-trxu-pub-ivars (ivs acc)
   (if (null (pairp ivs))
     (reverse acc)
     (xa-trxu-pub-ivars (cdr ivs) (cons (cons (string-downcase (car (car ivs))) (xa-tr-low-list (cdr (car ivs)) nil)) acc))))
 
 ;; Looks up the templates of a list of names, skipping absent ones.
-(def xa-trxu-pick-defs (names stab acc)
+(def- xa-trxu-pick-defs (names stab acc)
   (if (null names)
     (reverse acc)
     (let ((hit (xa-avl-get (car names) stab)))
       (xa-trxu-pick-defs (cdr names) stab (if (null hit) acc (cons (cdr hit) acc))))))
 
 ;; Method template names of one parameterized impl: one per method of its trait.
-(def xa-trxu-bimpl-names (recs tlow comp acc)
+(def- xa-trxu-bimpl-names (recs tlow comp acc)
   (if (null recs)
     (reverse acc)
     (xa-trxu-bimpl-names (cdr recs) tlow comp (cons (xa-tr-bimpl-name tlow comp (nth 0 (car recs))) acc))))
 
 ;; Template closure of several root templates: `(templates . functions)` as `xa-tgx-closure` returns it.
-(def xa-trxu-roots-closure (defs dtab work fs)
+(def- xa-trxu-roots-closure (defs dtab work fs)
   (if (null defs)
     (xa-tgx-closure work dtab nil fs)
     (let ((r (xa-tgx-classify (xa-tgx-def-syms (car defs)) "" dtab work fs)))
       (xa-trxu-roots-closure (cdr defs) dtab (car r) (cdr r)))))
 
 ;; Link list of a group of templates: one entry per ordinary unit function any of their bodies names.
-(def xa-trxu-group-links (defs dtab privmap)
+(def- xa-trxu-group-links (defs dtab privmap)
   (xa-tgx-links (xa-avl-keys-stk (list (xa-tgx-syms (xa-std-undeco-rev defs nil) nil)) nil) "" dtab privmap nil))
 
 ;; Sorted union of the free references of a group of templates.
-(def xa-trxu-group-frees (defs dtab acc)
+(def- xa-trxu-group-frees (defs dtab acc)
   (if (null defs)
     (xa-avl-keys-stk (list acc) nil)
     (xa-trxu-group-frees (cdr defs) dtab (xa-str-list-to-avl (xa-tgx-frees (car defs) dtab) acc))))
 
 ;; Plans the parameterized impls of a unit: `(records templates functions)`, the transport (or refusal) records and
 ;; the template and function sets grown by the closures of the published ones.
-(def xa-trxu-plan-pimpls (pis stab dtab privmap ctx ts fs acc)
+(def- xa-trxu-plan-pimpls (pis stab dtab privmap ctx ts fs acc)
   (if (null pis)
     (list (reverse acc) ts fs)
     (let* ((pi (car pis))
@@ -284,11 +284,11 @@
               acc)))))))
 
 ;; Reason a template cannot be published: the first function of its closure no sibling unit can link.
-(def xa-trxu-refusal (nk)
+(def- xa-trxu-refusal (nk)
   (cat "it calls " (cat nk ", which no sibling unit can link (a private top-level helper, or a variadic or effect-polymorphic one)")))
 
 ;; Plans the default-method templates of a unit (`" ?tdefs"` infos): `(records templates functions)`.
-(def xa-trxu-plan-tdefs (tds stab dtab privmap ts fs acc)
+(def- xa-trxu-plan-tdefs (tds stab dtab privmap ts fs acc)
   (if (null tds)
     (list (reverse acc) ts fs)
     (let* ((td (car tds))
@@ -346,12 +346,12 @@
       (t (error (cat "Impl error: impl of trait " (cat tdisp (cat " for " (cat tydisp (cat " is missing method " (nth 1 mrec)))))))))))
 
 ;; A method record whose default body is one call of the published template with the method's parameters.
-(def xa-trxu-fwd-mrec (mrec tname)
+(def- xa-trxu-fwd-mrec (mrec tname)
   (list (nth 0 mrec) (nth 1 mrec) (nth 2 mrec) (nth 3 mrec) (nth 4 mrec) (nth 5 mrec) nil
     (list (cons (sym tname) (xa-trxu-param-syms (nth 2 mrec) nil)))))
 
 ;; Parameter name symbols of a `(name . type)` list.
-(def xa-trxu-param-syms (ps acc)
+(def- xa-trxu-param-syms (ps acc)
   (if (null (pairp ps)) (reverse acc) (xa-trxu-param-syms (cdr ps) (cons (sym (car (car ps))) acc))))
 
 ;; Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
@@ -374,7 +374,7 @@
           (t (cons r acc)))))))
 
 ;; One import-shape record per template of a group.
-(def xa-trxu-norm-defs (defs links frees acc)
+(def- xa-trxu-norm-defs (defs links frees acc)
   (if (null (pairp defs))
     acc
     (xa-trxu-norm-defs (cdr defs) nil frees (cons (list '__xa_tgen_meta (xa-tgx-def-name (car defs)) t (car defs) links frees) acc))))
@@ -397,13 +397,13 @@
           (t ctx))))))
 
 ;; Records the owning module of each template of a group (none for a top-level impl).
-(def xa-trxu-owners (defs own ctx)
+(def- xa-trxu-owners (defs own ctx)
   (cond
     ((or (null (pairp defs)) (equal own "")) ctx)
     (t (xa-trxu-owners (cdr defs) own (xa-avl-put (cat "io:" (xa-tgx-def-name (car defs))) own ctx)))))
 
 ;; Makes one sibling parameterized impl instantiable here.
-(def xa-trxu-seed-pimpl (r ctx)
+(def- xa-trxu-seed-pimpl (r ctx)
   (let* ((tlow (nth 1 r))
          (trec (xa-trmp-trec tlow ctx)))
     (cond
@@ -412,7 +412,7 @@
       (t (xa-trxu-seed-p1 tlow (nth 3 r) (nth 4 r) ctx)))))
 
 ;; Wave-T11 path: registers `p:<trait>|<ctor>` exactly as `xa-tr-lower-pimpl` would for a local impl.
-(def xa-trxu-seed-p1 (tlow targets ivars ctx)
+(def- xa-trxu-seed-p1 (tlow targets ivars ctx)
   (let* ((tysym (car targets))
          (chead (xa-tr-ty-head tysym))
          (pkey (cat "p:" (xa-tr-k2 tlow (if (null chead) "" chead)))))
@@ -426,7 +426,7 @@
       (t (xa-avl-put pkey (list ivars (xa-tr-lows (cdr tysym) nil) tysym (xa-tr-ty-show tysym)) ctx)))))
 
 ;; Tests whether a list holds only non-nil symbols.
-(def xa-trxu-sym-list-p (xs)
+(def- xa-trxu-sym-list-p (xs)
   (cond
     ((null xs) t)
     ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (xa-trxu-sym-list-p (cdr xs)))
@@ -437,7 +437,7 @@
 ;; twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
 ;; transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
 ;; seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
-(def xa-trxu-seed-pp (tlow r ctx)
+(def- xa-trxu-seed-pp (tlow r ctx)
   (let* ((comp (nth 2 r))
          (old (xa-avl-get (cat "pp:" tlow) ctx))
          (sp (xa-trxu-split-pp (if (null old) nil (cdr old)) comp nil nil))
@@ -456,7 +456,7 @@
 
 ;; The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
 ;; constructor `chead`, among interface metas, or nil.
-(def xa-trxu-find-old-pimpl (tlow chead ifm)
+(def- xa-trxu-find-old-pimpl (tlow chead ifm)
   (cond
     ((or (null chead) (null (pairp ifm))) nil)
     ((and (equal (xa-mpat-hn (car ifm)) "__xa_impl_meta") (equal (xa-list-len (car ifm)) 5)
@@ -486,7 +486,7 @@
           (xa-trmp-note-ip tlow pats tydisp ctx))))))
 
 ;; Splits a `pp:` list into `(matching-seeded-record . others)`.
-(def xa-trxu-split-pp (recs comp hit acc)
+(def- xa-trxu-split-pp (recs comp hit acc)
   (cond
     ((null (pairp recs)) (cons hit (reverse acc)))
     ((and (null hit) (null (nth 4 (car recs))) (equal (xa-trmp-patterns-comp (nth 0 (car recs)) nil) comp))
@@ -516,23 +516,23 @@
   (and (stringp s) (> (len s) 0) (equal s (string-downcase s)) (xa-tr-qual-name-ok-p s) (null (xa-tr-reserved-name-p s))))
 
 ;; Validates a mangled component: a non-empty string of lowercase letters, digits and `_`.
-(def xa-trxu-comp-p (s)
+(def- xa-trxu-comp-p (s)
   (and (stringp s) (> (len s) 0) (xa-trxu-comp-loop s 0 (len s))))
 
 ;; Byte loop of `xa-trxu-comp-p`.
-(def xa-trxu-comp-loop (s i n)
+(def- xa-trxu-comp-loop (s i n)
   (cond
     ((>= i n) t)
     ((or (xa-tr-mangle-ok-p (at s i)) (equal (at s i) 95)) (xa-trxu-comp-loop s (+ i 1) n))
     (t nil)))
 
 ;; Validates an owner slot: "" or a valid module name.
-(def xa-trxu-owner-p (s)
+(def- xa-trxu-owner-p (s)
   (and (stringp s) (or (equal s "") (xa-mod-valid-name-p s))))
 
 ;; Validates the impl variable slot: proper lists of non-empty lowercase strings, distinct variable names without a
 ;; module qualifier, each constraint a valid trait name.
-(def xa-trxu-ivars-p (es seen)
+(def- xa-trxu-ivars-p (es seen)
   (cond
     ((null es) t)
     ((null (pairp es)) nil)
@@ -543,7 +543,7 @@
     (t nil)))
 
 ;; Tests whether a proper list holds only non-empty lowercase strings.
-(def xa-trxu-strs-p (xs)
+(def- xa-trxu-strs-p (xs)
   (cond
     ((null xs) t)
     ((and (pairp xs) (stringp (car xs)) (> (len (car xs)) 0) (equal (car xs) (string-downcase (car xs))))
@@ -551,12 +551,12 @@
     (t nil)))
 
 ;; Validates the target slot: a non-empty proper list of type expressions.
-(def xa-trxu-targets-p (ts)
+(def- xa-trxu-targets-p (ts)
   (and (pairp ts) (xa-asm-proper-list-p ts) (xa-trmp-tgx-tyx-p (list ts))))
 
 ;; Validates one parameterized-impl method template: a proper definition whose header names a template of this
 ;; impl (`__xat_bimpl_<trait>_<comp>_<m>`) over valid generic parameters, with proper parameters and a body.
-(def xa-trxu-bdef-p (f pfx)
+(def- xa-trxu-bdef-p (f pfx)
   (and (pairp f) (xa-asm-proper-list-p f) (>= (xa-list-len f) 4) (symbolp (car f)) (not (null (car f)))
        (xa-str-in (string-downcase (str (car f))) "def" "def-" "defun" "defun-local")
        (pairp (nth 1 f)) (xa-asm-proper-list-p (nth 1 f)) (symbolp (car (nth 1 f))) (not (null (car (nth 1 f))))
@@ -567,7 +567,7 @@
        (xa-tgx-has-body-p (cdr (cdr (cdr f))))))
 
 ;; Validates every template of a group, with distinct names.
-(def xa-trxu-bdefs-p (ds pfx seen)
+(def- xa-trxu-bdefs-p (ds pfx seen)
   (cond
     ((null ds) t)
     ((null (pairp ds)) nil)
@@ -577,7 +577,7 @@
 
 ;; Validates a transported group's link list: Wave-T14 entry shapes (`xa-tgx-valid-links-p` per entry, against the
 ;; entry's own module), and a private entry only for a module-qualified function of the owning module.
-(def xa-trxu-links-p (ls own)
+(def- xa-trxu-links-p (ls own)
   (cond
     ((null ls) t)
     ((null (pairp ls)) nil)
@@ -615,7 +615,7 @@
         (t nil)))))
 
 ;; Validates a published default-method name: a non-empty lowercase base name outside `__xat_`.
-(def xa-trxu-meth-p (s)
+(def- xa-trxu-meth-p (s)
   (and (stringp s) (> (len s) 0) (equal s (string-downcase s)) (< (string-find s "/" 0) 0) (null (xa-tr-reserved-name-p s))))
 
 ;;; ---- interface: inherited default methods of concrete impls ---------------------------------
@@ -643,19 +643,19 @@
           (t (xa-rev-prepend (xa-trxu-xinh-stubs f h tlow ifm) add-rev)))))))
 
 ;; Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
-(def xa-trxu-inh-walk (fs forms ifm acc)
+(def- xa-trxu-inh-walk (fs forms ifm acc)
   (let ((add-rev (xa-trxu-inh-walk-rev fs forms ifm nil)))
     (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 
 ;; The sibling trait record of `tlow` among interface metas, or nil.
-(def xa-trxu-find-trait-meta (tlow ifm)
+(def- xa-trxu-find-trait-meta (tlow ifm)
   (cond
     ((null (pairp ifm)) nil)
     ((and (xa-str-in (xa-mpat-hn (car ifm)) "__xa_trait_meta" "__xa_trait_meta2") (equal (nth 1 (car ifm)) tlow)) (car ifm))
     (t (xa-trxu-find-trait-meta tlow (cdr ifm)))))
 
 ;; Method names whose defaults a sibling published for `tlow`.
-(def xa-trxu-tdef-methods-of (tlow ifm acc)
+(def- xa-trxu-tdef-methods-of (tlow ifm acc)
   (cond
     ((null (pairp ifm)) acc)
     ((and (equal (xa-mpat-hn (car ifm)) "__xa_tdef_meta") (equal (nth 1 (car ifm)) tlow))
@@ -665,7 +665,7 @@
 ;; Stubs of the sibling defaults one concrete impl inherits: the trait's method signature with its parameters
 ;; instantiated at the impl's targets and its projections at the impl's associated type bindings. An impl whose
 ;; targets are not all named types is invalid (its compile reports why), so it publishes none.
-(def xa-trxu-xinh-stubs (f h tlow ifm)
+(def- xa-trxu-xinh-stubs (f h tlow ifm)
   (let* ((tm (if (xa-trxu-sym-list-p (cdr h)) (xa-trxu-find-trait-meta tlow ifm) nil))
          (dms (if (null tm) nil (xa-trxu-tdef-methods-of tlow ifm nil))))
     (if (null dms)
@@ -682,7 +682,7 @@
 
 ;; Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
 ;; slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
-(def xa-trxu-xinh-sigma (f s)
+(def- xa-trxu-xinh-sigma (f s)
   (xa-trxu-impl-sigma f (if (pairp s) (nth 1 s) nil)))
 
 ;; Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
@@ -693,7 +693,7 @@
     nil))
 
 ;; One stub per published default method the impl does not define.
-(def xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
+(def- xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
   (if (null (pairp ms))
     (reverse acc)
     (let ((nm (xa-tr-base-name (string-downcase (nth 0 (car ms))))))
@@ -713,7 +713,7 @@
     (cons 'def (cons nm (cons ps (cons '-> (cons (xa-tref-subst (xa-trxu-subst (nth 2 mt) env bm) sg) tail)))))))
 
 ;; Typed parameters `((x T) ...)` of a stub.
-(def xa-trxu-stub-params (ps env bm sg acc)
+(def- xa-trxu-stub-params (ps env bm sg acc)
   (if (null (pairp ps))
     (reverse acc)
     (xa-trxu-stub-params (cdr ps) env bm sg
@@ -721,7 +721,7 @@
 
 ;; Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 ;; base name) inside a published type expression.
-(def xa-trxu-subst (ty env bm)
+(def- xa-trxu-subst (ty env bm)
   (cond
     ((null ty) ty)
     ((symbolp ty) (let ((hit (xa-avl-get (string-downcase (str ty)) env))) (if (null hit) ty (cdr hit))))
@@ -730,11 +730,11 @@
     (t ty)))
 
 ;; Indirection keeping `xa-trxu-subst` free of non-tail direct self-recursion.
-(def xa-trxu-subst1 (ty env bm)
+(def- xa-trxu-subst1 (ty env bm)
   (xa-trxu-subst ty env bm))
 
 ;; Binding entry of an associated type name, matched by lowercase base name.
-(def xa-trxu-bind-of (s bm)
+(def- xa-trxu-bind-of (s bm)
   (cond
     ((null (pairp bm)) nil)
     ((equal (xa-tr-base-name (string-downcase (car (car bm)))) (xa-tr-base-name (string-downcase (str s)))) (car bm))
@@ -749,7 +749,7 @@
     (xa-trxu-metas-inh (cdr metas) forms ifm (cons (xa-trxu-meta-inh (car metas) forms ifm) acc))))
 
 ;; One record of `xa-trxu-metas-inh`.
-(def xa-trxu-meta-inh (m forms ifm)
+(def- xa-trxu-meta-inh (m forms ifm)
   (let* ((h (xa-mpat-hn m))
          (conc (or (and (equal h "__xa_impl_meta") (equal (xa-list-len m) 4))
                    (and (equal h "__xa_impl_meta2") (null (nth 4 m)))))
@@ -764,12 +764,12 @@
           (cons (nth 0 m) (cons (nth 1 m) (cons (nth 2 m) (cons ms2 (cdr (cdr (cdr (cdr m)))))))))))))
 
 ;; Default method base names of a trait: from the unit's own trait form, else from sibling default records.
-(def xa-trxu-defaulted-of (tlow forms ifm)
+(def- xa-trxu-defaulted-of (tlow forms ifm)
   (let ((tf (xa-trmp-find-trait-form tlow forms)))
     (if tf (xa-trxu-form-defaults (cdr (cdr tf)) nil) (xa-trxu-tdef-methods-of tlow ifm nil))))
 
 ;; Base names of the default method entries of a trait body.
-(def xa-trxu-form-defaults (ms acc)
+(def- xa-trxu-form-defaults (ms acc)
   (cond
     ((null (pairp ms)) acc)
     ((xa-tr-dmethod-p (car ms))
@@ -777,7 +777,7 @@
     (t (xa-trxu-form-defaults (cdr ms) acc))))
 
 ;; Mangled-name prefix `__xat_impl_<trait>_<comp>_` of an impl record, from one `("<m>" "<mangled>")` entry.
-(def xa-trxu-mangled-pfx (e)
+(def- xa-trxu-mangled-pfx (e)
   (let* ((m (xa-tr-zenc (xa-tr-base-name (nth 0 e))))
          (mg (nth 1 e)))
     (if (and (stringp mg) (> (len mg) (len m)) (equal (sub mg (- (len mg) (len m)) (len mg)) m))
@@ -814,7 +814,7 @@
 
 ;; `((low name text sig-text body) ...)` of every generated function of a unit, its text normalized as
 ;; `xa-trmp-gid-of` normalizes it.
-(def xa-trxu-gen-list (names funs sigs objid acc)
+(def- xa-trxu-gen-list (names funs sigs objid acc)
   (if (null names)
     (reverse acc)
     (let* ((nm (car names))
@@ -829,18 +829,18 @@
             (cons (list low nm (xa-trmp-unprefix (format-sexp body) objid 0 "") stx body) acc)))))))
 
 ;; Lowercase name set of a generated list.
-(def xa-trxu-gen-set (gen acc)
+(def- xa-trxu-gen-set (gen acc)
   (if (null gen) acc (xa-trxu-gen-set (cdr gen) (xa-avl-put (nth 0 (car gen)) t acc))))
 
 ;; Maps each generated function to the sorted generated names its body mentions.
-(def xa-trxu-ref-map (gen gset acc)
+(def- xa-trxu-ref-map (gen gset acc)
   (if (null gen)
     acc
     (let ((ms (xa-trxu-mentions (list (nth 4 (car gen))) gset nil)))
       (xa-trxu-ref-map (cdr gen) gset (xa-avl-put (nth 0 (car gen)) (xa-avl-keys-stk (list ms) nil) acc)))))
 
 ;; Explicit-stack walk collecting the lowercase symbol and string atoms of a form that name generated functions.
-(def xa-trxu-mentions (stk gset acc)
+(def- xa-trxu-mentions (stk gset acc)
   (if (null stk)
     acc
     (let ((x (car stk)))
@@ -852,7 +852,7 @@
         (t (xa-trxu-mentions (cdr stk) gset acc))))))
 
 ;; Names reachable from a worklist through at least one reference edge, as an AVL set.
-(def xa-trxu-reach (work rmap seen)
+(def- xa-trxu-reach (work rmap seen)
   (if (null work)
     seen
     (let ((h (xa-avl-get (car work) rmap)))
@@ -860,14 +860,14 @@
         (xa-str-list-to-avl (if (null h) nil (cdr h)) seen)))))
 
 ;; Pushes the names of a list not yet in `seen` onto a worklist.
-(def xa-trxu-push-new (xs seen work)
+(def- xa-trxu-push-new (xs seen work)
   (cond
     ((null xs) work)
     ((xa-sb-has-p (car xs) seen) (xa-trxu-push-new (cdr xs) seen work))
     (t (xa-trxu-push-new (cdr xs) seen (cons (car xs) work)))))
 
 ;; Assigns the group identity of every recursive generated function not yet assigned.
-(def xa-trxu-group-loop (gen rmap all tbl)
+(def- xa-trxu-group-loop (gen rmap all tbl)
   (cond
     ((null gen) tbl)
     ((xa-sb-has-p (nth 0 (car gen)) tbl) (xa-trxu-group-loop (cdr gen) rmap all tbl))
@@ -881,11 +881,11 @@
            (xa-trxu-group-loop (cdr gen) rmap full (xa-trxu-group-put mem tbl))))))))
 
 ;; Index `low -> entry` of the generated list (built once, at the first function it is needed for).
-(def xa-trxu-all-gen (gen acc)
+(def- xa-trxu-all-gen (gen acc)
   (if (null gen) acc (xa-trxu-all-gen (cdr gen) (xa-avl-put (nth 0 (car gen)) (car gen) acc))))
 
 ;; Entries of the strongly connected component of `v`: `v` and every name it reaches that reaches it back.
-(def xa-trxu-scc-members (ks v rmap full acc)
+(def- xa-trxu-scc-members (ks v rmap full acc)
   (cond
     ((null ks) acc)
     ((or (equal (car ks) v) (xa-sb-has-p v (xa-trxu-reach (list (car ks)) rmap nil)))
@@ -897,19 +897,19 @@
 ;; member references made anonymous, then by name; member references replaced by their local index; the group
 ;; text hashed with the member's own index, so two units' groups fold member by member exactly when the whole
 ;; groups agree.
-(def xa-trxu-group-put (mem tbl)
+(def- xa-trxu-group-put (mem tbl)
   (let* ((ord (xa-trxu-order mem))
          (txt (xa-trxu-group-text ord ord 0 "")))
     (xa-trxu-group-assign ord txt 0 tbl)))
 
 ;; Members sorted by `(signature, anonymized body, name)`. Each key renders a member's text once per group member,
 ;; which is quadratic in the group size; trait instances form small groups.
-(def xa-trxu-order (mem)
+(def- xa-trxu-order (mem)
   (let ((km (xa-trxu-order-keys mem mem nil)))
     (xa-trmp-env-vals (xa-avl-keys-stk (list km) nil) km nil)))
 
 ;; AVL map from each member's sort key to its entry.
-(def xa-trxu-order-keys (ms all acc)
+(def- xa-trxu-order-keys (ms all acc)
   (if (null ms)
     acc
     (let ((e (car ms)))
@@ -917,11 +917,11 @@
         (xa-avl-put (cat (nth 3 e) (cat " |b " (cat (xa-trxu-anon (nth 2 e) all "#<grp>") (cat " |n " (nth 0 e))))) e acc)))))
 
 ;; A text with every whole-token occurrence of each member's name replaced by `rep`.
-(def xa-trxu-anon (s ms rep)
+(def- xa-trxu-anon (s ms rep)
   (if (null ms) s (xa-trxu-anon (xa-trxu-replace s (nth 1 (car ms)) rep 0 "") (cdr ms) rep)))
 
 ;; Replaces every whole-token occurrence of `pat` in `s` (delimited by start, end, space, quote or a paren).
-(def xa-trxu-replace (s pat rep i acc)
+(def- xa-trxu-replace (s pat rep i acc)
   (let ((j (if (equal (len pat) 0) -1 (string-find s pat i))))
     (cond
       ((< j 0) (cat acc (sub s i (len s))))
@@ -930,14 +930,14 @@
       (t (xa-trxu-replace s pat rep (+ j (len pat)) (cat acc (sub s i (+ j (len pat)))))))))
 
 ;; Tests whether position `k` of `s` is outside it or a token delimiter.
-(def xa-trxu-delim-p (s k)
+(def- xa-trxu-delim-p (s k)
   (or (< k 0) (>= k (len s))
       (let ((c (at s k))) (or (equal c 32) (equal c 34) (equal c 40) (equal c 41) (equal c 10) (equal c 58)))))
 
 ;; Canonical text of an ordered group: each member's name, signature and body with member references as local
 ;; indices. The names keep two groups whose bodies agree but whose members are different symbols (`{even, odd1}`
 ;; against `{even, odd2}`) apart; references outside the group stay spelled by name in the bodies.
-(def xa-trxu-group-text (ord all i acc)
+(def- xa-trxu-group-text (ord all i acc)
   (if (null ord)
     acc
     (xa-trxu-group-text (cdr ord) all (+ i 1)
@@ -945,11 +945,11 @@
         (cat " |b " (xa-trxu-index-refs (nth 2 (car ord)) all 0))))))))))
 
 ;; A member text with each member name replaced by `#<grp:i>`, `i` its position in the order.
-(def xa-trxu-index-refs (s all i)
+(def- xa-trxu-index-refs (s all i)
   (if (null all) s (xa-trxu-index-refs (xa-trxu-replace s (nth 1 (car all)) (cat "#<grp:" (cat (str i) ">")) 0 "") (cdr all) (+ i 1))))
 
 ;; Records `low -> identity` for each ordered member.
-(def xa-trxu-group-assign (ord txt i tbl)
+(def- xa-trxu-group-assign (ord txt i tbl)
   (if (null ord)
     tbl
     (xa-trxu-group-assign (cdr ord) txt (+ i 1)
@@ -958,14 +958,14 @@
 ;;; ---- transport target checks -------------------------------------------------------------
 
 ;; Tests whether every string of a list is a valid published trait name.
-(def xa-trxu-tnames-p (xs)
+(def- xa-trxu-tnames-p (xs)
   (cond
     ((null xs) t)
     ((xa-trxu-tname-p (car xs)) (xa-trxu-tnames-p (cdr xs)))
     (t nil)))
 
 ;; Tests whether every impl variable of a slot occurs in the targets.
-(def xa-trxu-ivars-in-p (es ts)
+(def- xa-trxu-ivars-in-p (es ts)
   (cond
     ((null (pairp es)) t)
     ((xa-sb-has-p (car (car es)) (xa-tgx-syms (list ts) nil)) (xa-trxu-ivars-in-p (cdr es) ts))
@@ -988,7 +988,7 @@
 
 ;; Tests whether a parameterized impl can be transported: its targets mangle to its own component under
 ;; `xa-trxu-targets-comp` (an exotic target such as a record type is refused instead).
-(def xa-trxu-pimpl-shape-ok-p (comp targets ivars)
+(def- xa-trxu-pimpl-shape-ok-p (comp targets ivars)
   (equal (xa-trxu-targets-comp targets (xa-tr-low-list (xa-tr-binder-syms ivars nil) nil) nil) comp))
 
 ;; Drops the Wave-T18E records of traits a module keeps private, exactly as `xa-xif-pub-trait-metas` drops their
@@ -1031,7 +1031,7 @@
           ctx)))))
 
 ;; Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
-(def xa-trxu-seed-sig (nm stub0 ifm ctx)
+(def- xa-trxu-seed-sig (nm stub0 ifm ctx)
   (let* ((stub1 (if (null ifm) stub0 (let ((ex (xa-expand-type-aliases-if (list stub0) ifm))) (if (pairp ex) (car ex) stub0))))
          (specs (xa-trdyn-collect (list stub1) nil 'all))
          (ctx0 (if (null specs) ctx (xa-trdyn-note-noms (xa-trdyn-collect (list stub1) nil ctx) ctx)))
@@ -1045,14 +1045,14 @@
         (if (and (symbolp hn) (not (null hn))) (xa-avl-put (cat "xf:" (string-downcase (str hn))) sig c1) c1)))))
 
 ;; `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
-(def xa-trxu-stub-sig (stub hdr)
+(def- xa-trxu-stub-sig (stub hdr)
   (let* ((sig (if (pairp (cdr (cdr stub))) (xa-split-defun-sig (cdr (cdr (cdr stub)))) nil))
          (tpset (if (pairp hdr) (xa-str-list-to-avl (xa-fev-sym-names (cdr hdr) nil) nil) nil))
          (ret (if (and sig (nth 0 sig)) (nth 1 sig) nil)))
     (if (null ret) nil (list (nth 2 stub) (if (xa-tr-ty-open-p ret tpset) nil ret) tpset ret))))
 
 ;; True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
-(def xa-trxu-plain-hdr-p (xs)
+(def- xa-trxu-plain-hdr-p (xs)
   (cond
     ((null xs) t)
     ((and (symbolp (car xs)) (not (null (car xs))) (not (equal (at (str (car xs)) 0) 58))) (xa-trxu-plain-hdr-p (cdr xs)))

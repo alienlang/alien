@@ -123,11 +123,11 @@
   (xa-sba-s "mz 12 257 0;movk 12 257 1;movk 12 257 2;movk 12 257 3;mz 13 32896 0;movk 13 32896 1;movk 13 32896 2;movk 13 32896 3" acc))
 
 ;; Save or restore callee-saved NEON d8..d15 at [sp+off .. off+56] (`op` = 'str-d or 'ldr-d).
-(def- xa-r5a-ldst-d8 (op off k acc)
+(def xa-r5a-ldst-d8 (op off k acc)
   (if (>= k 8) acc (xa-r5a-ldst-d8 op off (+ k 1) (cons (list op (+ 8 k) 31 (+ off (* k 8))) acc))))
 
 ;; Hoist all 11 IJG 8x8 FDCT .4s constants into v8..v15, v29..v31 ONCE per call (used by fdct8x8 and jenc).
-(def- xa-r5a-idct8-load-k (acc)
+(def xa-r5a-idct8-load-k (acc)
   (->> acc
     (xa-r5a-dup-s4 8 4433) (xa-r5a-dup-s4 9 -10704) (xa-r5a-dup-s4 10 10703)
     (xa-r5a-dup-s4 11 -11363) (xa-r5a-dup-s4 12 9633) (xa-r5a-dup-s4 13 -6436)

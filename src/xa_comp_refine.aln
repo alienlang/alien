@@ -133,7 +133,7 @@
 
 ;; Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
 ;; from silently compiling as an unconstrained type.
-(def- xa-ref-chk-spec (kind texpr ctx)
+(def xa-ref-chk-spec (kind texpr ctx)
   (if (equal kind 1)
     (error (cat "Type error: refinement binder must be a variable symbol in " (cat ctx (cat ": " (format-sexp texpr)))))
     t))

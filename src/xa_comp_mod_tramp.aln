@@ -3,7 +3,7 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build & SSE4.1 probe).
-(def xa-air-m4b-tramp-start-prefix-ir-opts (dd-p sse41-p acc)
+(def- xa-air-m4b-tramp-start-prefix-ir-opts (dd-p sse41-p acc)
   (->> acc
     xa-air-m4b-tramp-start-prefix-ir-a
     (xa-air-m4b-tramp-start-prefix-ir-b-opts dd-p sse41-p)))
@@ -13,7 +13,7 @@
   (xa-air-m4b-tramp-start-prefix-ir-opts t t acc))
 
 ;; Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
-(def xa-air-m4b-tramp-start-prefix-ir-a (acc)
+(def- xa-air-m4b-tramp-start-prefix-ir-a (acc)
   (xa-asm acc
     (label "_start")
     (mov-rm 7 4 0)
@@ -112,7 +112,7 @@
     (label ".Lm4b_pre_dn")))
 
 ;; Segment B of `xa-air-m4b-tramp-start-prefix-ir`: continues `_start` (`.Lm4b_env_nogc` .. `.Lm4b_chk_climain`).
-(def xa-air-m4b-tramp-start-prefix-ir-b-opts (dd-p sse41-p acc)
+(def- xa-air-m4b-tramp-start-prefix-ir-b-opts (dd-p sse41-p acc)
   (let* ((a0 (xa-asm acc
     ;; Alloc 131072B TC via mmap + arch_prctl(ARCH_SET_GS=4097, tc)
     (mov-ri 7 0)
@@ -206,7 +206,7 @@
   (xa-asm acc (mov-ri 7 2) (lea-rip 6 msg-lbl) (add-ri 6 2) (call "rt_write_cstr")))
 
 ;; Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
-(def xa-air-m4b-tramp-start-custom-ir (acc)
+(def- xa-air-m4b-tramp-start-custom-ir (acc)
   (xa-asm acc
     (mov-rr 7 0) (mov-ri 6 0) (mov-rr 2 4) (call "rt_call_clo") (mov-rr 14 0)
     (xa-air-m4b-tramp-prof-gc-epi ".Lm4b_climain_gc" ".Lm4b_climain_exit")
@@ -215,13 +215,13 @@
     (mov-rr 7 14) (sar-ri 7 3) (jmp ".Lm4b_do_exit")))
 
 ;; Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon.
-(def xa-air-m4b-tramp-start-generic-ir (acc)
+(def- xa-air-m4b-tramp-start-generic-ir (acc)
   (xa-asm acc
     (label ".Lm4b_nocli") (call "rt_cli_validate_flags") (call "m4b_run_cli_call")
     (xa-air-m4b-tramp-prof-gc-epi ".Lm4b_nocli_gc" ".Lm4b_exit0")))
 
 ;; Terminate with the selected status, or report startup heap mapping failure.
-(def xa-air-m4b-tramp-start-exit-ir (acc)
+(def- xa-air-m4b-tramp-start-exit-ir (acc)
   (xa-asm acc
     (label ".Lm4b_exit0")
     (mov-ri 7 0)
@@ -240,17 +240,13 @@
     (syscall)))
 
 ;; Emit M4b low-level startup/CLI helpers with optional `m4b_parse_cli_dashdash` (only needed when `cli-args` is live).
-(def xa-air-m4b-tramp-cli-helpers-ir-opts (dd-p sse41-p acc)
+(def- xa-air-m4b-tramp-cli-helpers-ir-opts (dd-p sse41-p acc)
   (let* ((a0 (xa-air-m4b-tramp-cli-helpers-ir-a acc))
          (a (xa-air-m4b-tramp-cli-helpers-ir-b (xa-rt-detect-defs-onto sse41-p a0))))
     (if dd-p (xa-air-m4b-tramp-cli-helpers-ir-c a) a)))
 
-;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
-(def xa-air-m4b-tramp-cli-helpers-ir (acc)
-  (xa-air-m4b-tramp-cli-helpers-ir-opts t t acc))
-
 ;; Emit the startup feature detector and the C-string equality helper.
-(def xa-air-m4b-tramp-cli-helpers-ir-a (acc)
+(def- xa-air-m4b-tramp-cli-helpers-ir-a (acc)
   (let* ((a (xa-asm acc
     (label "m4b_detect_cpu_features")
     (call "m4b_detect_sse42")
@@ -353,7 +349,7 @@
     (ret))))
 
 ;; Segment B of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_cstr_len`, `m4b_write_u64`, `m4b_print_gc_stats`.
-(def xa-air-m4b-tramp-cli-helpers-ir-b (acc)
+(def- xa-air-m4b-tramp-cli-helpers-ir-b (acc)
   (xa-asm acc
     ;; m4b_cstr_len(rdi=s) -> rax
     (label "m4b_cstr_len")
@@ -423,7 +419,7 @@
     (pop 14) (pop 3) (pop 5) (ret)))
 
 ;; Segment C of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_parse_cli_dashdash`.
-(def xa-air-m4b-tramp-cli-helpers-ir-c (acc)
+(def- xa-air-m4b-tramp-cli-helpers-ir-c (acc)
   (xa-asm acc
     ;; m4b_parse_cli_dashdash(): build rt_user_cli_list from args after "--"
     (label "m4b_parse_cli_dashdash")
@@ -522,7 +518,7 @@
       (xa-air-m4b-cli-flags-loop (cdr specs) a2))))
 
 ;; Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
-(def xa-air-m4b-tramp-cli-call-ir (acc)
+(def- xa-air-m4b-tramp-cli-call-ir (acc)
   (->> acc
     xa-air-m4b-tramp-cli-call-ir-a
     xa-air-m4b-tramp-cli-call-ir-b
@@ -750,7 +746,7 @@
   (xa-air-m4b-tramp-clo-ir-shaken acc tc-r15-p t t t t))
 
 ;; Segment A core of `rt_call_clo` (without `rt_tail_guard`, emitted conditionally by caller).
-(def xa-air-m4b-tramp-clo-ir-core-a (acc)
+(def- xa-air-m4b-tramp-clo-ir-core-a (acc)
   (xa-asm acc
     ;; rt_call_clo(rdi=clo, rsi=argc, rdx=argv)
     (label "rt_call_clo")
@@ -816,7 +812,7 @@
     (jmp-r 11)))
 
 ;; Segment B of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo_vec`.
-(def xa-air-m4b-tramp-clo-ir-opts-b (acc)
+(def- xa-air-m4b-tramp-clo-ir-opts-b (acc)
   (xa-asm acc
     ;; rt_call_clo_vec(rdi=clo, rsi=args_vec)
     (label "rt_call_clo_vec")
@@ -944,13 +940,13 @@
       (mov-rgs 11 360) (jmp-r 11))))
 
 ;; Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
-(def xa-air-m4b-tramp-try-unwind-ir (acc)
+(def- xa-air-m4b-tramp-try-unwind-ir (acc)
   (xa-air-m4b-tramp-try-unwind-ir-opts acc nil))
 
 ;; Emit the M4b unwind and try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
 ;; (ffi-cleanup-top) at try entry and, when the try catches a trap, unwinds the c-str buffers marshaled inside the
 ;; thunk back to that saved top (static builds never marshal C strings and keep the plain trampoline).
-(def xa-air-m4b-tramp-try-unwind-ir-opts (acc ffi-p)
+(def- xa-air-m4b-tramp-try-unwind-ir-opts (acc ffi-p)
   (->> acc
     xa-air-m4b-tramp-try-ir-a
     (xa-air-m4b-tramp-try-ffi-save ffi-p)
@@ -960,7 +956,7 @@
 
 ;; Try trampoline segment A: rt_catch_barrier, rt_bad_ret, rt_unwind_return, and rt_b_xa_try entry through the
 ;; TC state saves into its frame.
-(def xa-air-m4b-tramp-try-ir-a (acc)
+(def- xa-air-m4b-tramp-try-ir-a (acc)
   (xa-asm acc
     ;; rt_catch_barrier(): preserve all caller regs, push barrier onto gs:[208]
     (label "rt_catch_barrier")
@@ -1059,12 +1055,12 @@
     (xa-air-m4b-tc-save-loop 8 (xa-air-m4b-try-tc-pairs t))))
 
 ;; Save TC[70064] (ffi-cleanup-top) into the free try-frame slot [rbp-224] when ffi-p.
-(def xa-air-m4b-tramp-try-ffi-save (ffi-p acc)
+(def- xa-air-m4b-tramp-try-ffi-save (ffi-p acc)
   (if ffi-p (xa-asm acc (mov-rgs 8 70064) (mov-mr 5 -224 8)) acc))
 
 ;; Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
 ;; rt_try_catch TC restore.
-(def xa-air-m4b-tramp-try-ir-b (acc)
+(def- xa-air-m4b-tramp-try-ir-b (acc)
   (let ((rpairs (xa-air-m4b-try-tc-pairs nil)))
     (xa-asm acc
       (call "rt_catch_barrier")
@@ -1092,7 +1088,7 @@
       (mov-ri 8 0) (mov-gsr 200 8))))
 
 ;; On a caught trap, unwind the c-str cleanup list back to the top saved at try entry when ffi-p.
-(def xa-air-m4b-tramp-try-ffi-unwind (ffi-p acc)
+(def- xa-air-m4b-tramp-try-ffi-unwind (ffi-p acc)
   (if ffi-p
     (xa-asm acc
       (mov-rgs 0 70064)
@@ -1104,7 +1100,7 @@
     acc))
 
 ;; Try trampoline segment C: arena unwind, result vector build, epilogue, and the error entry stubs.
-(def xa-air-m4b-tramp-try-ir-c (acc)
+(def- xa-air-m4b-tramp-try-ir-c (acc)
   (xa-asm acc
     (mov-rgs 0 65496)
     (mov-rm 1 5 -136)
@@ -1140,7 +1136,7 @@
 ;; Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
 ;; The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
 ;; to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
-(def xa-air-m4b-patch-r15-try-loop (ir acc)
+(def- xa-air-m4b-patch-r15-try-loop (ir acc)
   (if (null ir)
     (reverse acc)
     (let ((ins (car ir)))
@@ -1197,7 +1193,7 @@
 
 ;; Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 ;; Under tc-r15 (Win64/Android), !jit is denied and r15 is never touched.
-(def xa-air-m4b-tramp-par-sb-ir-opts (acc tc-r15-p)
+(def- xa-air-m4b-tramp-par-sb-ir-opts (acc tc-r15-p)
   (if tc-r15-p
     (xa-asm acc
       (label "rt_clone_thread") (mov-ri 0 -38) (ret)
@@ -1206,7 +1202,7 @@
     (xa-air-m4b-tramp-par-sb-ir acc)))
 
 ;; Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
-(def xa-air-m4b-tramp-par-sb-ir (acc)
+(def- xa-air-m4b-tramp-par-sb-ir (acc)
   (->> acc
     xa-air-m4b-tramp-clone-only-ir
     (xa-air-m4b-tramp-sblj-onto nil)
@@ -1333,7 +1329,7 @@
     (ret)))
 
 ;; Emit only `rt_clone_thread(rdi=entry, rsi=arg, rdx=child_stack_top, rcx=tc_ptr) -> rax=tid` (Linux `clone`).
-(def xa-air-m4b-tramp-clone-only-ir (acc)
+(def- xa-air-m4b-tramp-clone-only-ir (acc)
   (xa-asm acc
     (label "rt_clone_thread")
     (and-ri 2 -16) (sub-ri 2 32)
@@ -1354,7 +1350,7 @@
     (label ".Lm4b_ct_parent") (ret)))
 
 ;; Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
-(def xa-air-m4b-tramp-sblj-raw-ir (acc tc-r15-p)
+(def- xa-air-m4b-tramp-sblj-raw-ir (acc tc-r15-p)
   (xa-asm (xa-air-m4b-tramp-sblj-onto tc-r15-p acc)
     (label "rt_jit_invoke_tramp")
     (cmp-ri 1 0) (jcc "ne" ".Lm4b_jit_raw_deny")
@@ -1423,7 +1419,7 @@
 ;;; Pure instructions only (zero inline data in .text); respects ALIEN_NO_BMI2=1 for A/B testing.
 
 ;; Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
-(def xa-rt-bmi2-env-key () "ALIEN_NO_BMI2=")
+(def- xa-rt-bmi2-env-key () "ALIEN_NO_BMI2=")
 
 ;; Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
 ;; (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
@@ -1728,7 +1724,7 @@
       (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td)) (not (xa-tgt-android-p td)))))
 
 ;; Report whether `ret-ty` is a scalar C return type supported by the zero-copy `c-str` leaf wrapper.
-(def xa-ffi-cstr-ret-ok-p (ret-ty)
+(def- xa-ffi-cstr-ret-ok-p (ret-ty)
   (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32" "bool" "void")))
 
 ;; Report whether `ret-ty` requires the AIR-L closure to prove a tagged fixnum return value.
@@ -1736,7 +1732,7 @@
   (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32")))
 
 ;; Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return.
-(def xa-ffi-cstr-sig-ok-p (params ret-ty n has-cstr)
+(def- xa-ffi-cstr-sig-ok-p (params ret-ty n has-cstr)
   (if (null params)
     (xa-ffi-cstr-ret-ok-p ret-ty)
     (let ((fty (xa-be-x64-param-fty (car params))))
@@ -1997,7 +1993,7 @@
     (if (not (null s)) s (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))))
 
 ;; Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
-(def xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
+(def- xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
   (let* ((params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (c-sym (xa-ffi-exp-c-sym d))

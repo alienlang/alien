@@ -9,7 +9,7 @@
 
 ;; Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
 ;; deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
-(def xa-air-m4b-unpack-fused-loop (raw-vec idx n chunks-rev jit-p bseen bacc rseen racc qs-cells)
+(def- xa-air-m4b-unpack-fused-loop (raw-vec idx n chunks-rev jit-p bseen bacc rseen racc qs-cells)
   (if (fx>= idx n)
     (list (xa-air-list-to-vec (reverse chunks-rev)) jit-p (reverse bacc) racc qs-cells)
     (let* ((it (at raw-vec idx))
@@ -129,11 +129,6 @@
   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p
     (if compact-p (xa-air-rt-standalone-jit-alts) nil) t))
 
-;; Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
-;; A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
-(def xa-air-m4b-stage2-rt-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p)
-  (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p nil))
-
 ;; `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
 (def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
   (let* ((bclo-tbl (if (null bclo-tbl0) (xa-air-rt-bclo-table) bclo-tbl0))
@@ -213,7 +208,7 @@
   (xa-air-m4b-stage1-user-mt forms caps-str shk pure o2 nil))
 
 ;; `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
-(def xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
+(def- xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 mt-opts nil))
 
 ;; Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
@@ -322,7 +317,7 @@
 ;; True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 ;; so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
 ;; Get the named export's membership without rebuilding the full ordered exports list.
-(def xa-air-m4b-jit-note-p (uses-jit-p cmod)
+(def- xa-air-m4b-jit-note-p (uses-jit-p cmod)
   (and uses-jit-p
        (xa-sb-has-p "xa-jit-compile" (xa-cmod-xcmfuns cmod))
        (xa-str-in-list-p "xa-jit-compile" (xa-cmod-xcmfunord cmod))
@@ -363,7 +358,7 @@
 
 ;; Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 ;; sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
-(def xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
+(def- xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (o2 (xa-cmod-o2-p cmod))
          (no-inl (xa-air-m4b-no-inline-p cmod prof))
@@ -394,21 +389,21 @@
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 ;; more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
 ;; byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
-(def xa-air-m4b-overlap-elf (mod1c mres0 o2 prof) (!jit !fs-ro !try)
+(def- xa-air-m4b-overlap-elf (mod1c mres0 o2 prof) (!jit !fs-ro !try)
   (let* ((chk0 (if (and o2 (xa-o2-precheck-applies-p mod1c)) (list 'o2pre mod1c mres0) nil))
          (tl (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null chk0)) (null chk0)))
          (chk (if (null chk0) (cdr tl) chk0)))
     (xa-compile-air-m4b-cmod-elf-chk (car tl) prof chk)))
 
 ;; Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime.
-(def xa-air-m4b-jit-bi-name-p (nm)
+(def- xa-air-m4b-jit-bi-name-p (nm)
   (or (equal nm "xa-jit-call")
       (equal nm "xa-jit-sandbox")
       (equal nm "xa-jit-sandbox-stats")
       (equal nm "xa-jit-sandbox-isolated")))
 
 ;; Check whether any symbol inside an S-expression binder/pattern tree matches a JIT builtin name.
-(def xa-air-m4b-sexp-has-jit-bi-p (stk)
+(def- xa-air-m4b-sexp-has-jit-bi-p (stk)
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -421,7 +416,7 @@
         (t (xa-air-m4b-sexp-has-jit-bi-p rem))))))
 
 ;; Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`.
-(def xa-air-m4b-scan-let-bnds (bnds stk)
+(def- xa-air-m4b-scan-let-bnds (bnds stk)
   (cond
     ((null (pairp bnds)) (cons nil stk))
     ((pairp (car bnds))
@@ -432,21 +427,21 @@
     (t (xa-air-m4b-scan-let-bnds (cdr bnds) stk))))
 
 ;; Push test and body expressions of every `cond` clause onto `stk` without treating clauses as call forms.
-(def xa-air-m4b-push-cond-cls (cls stk)
+(def- xa-air-m4b-push-cond-cls (cls stk)
   (cond
     ((null (pairp cls)) stk)
     ((pairp (car cls)) (xa-air-m4b-push-cond-cls (cdr cls) (xa-air-l-rcc-push-all (car cls) stk)))
     (t (xa-air-m4b-push-cond-cls (cdr cls) stk))))
 
 ;; Push body expressions of every `case` clause onto `stk`, skipping quoted datum key heads.
-(def xa-air-m4b-push-case-cls (cls stk)
+(def- xa-air-m4b-push-case-cls (cls stk)
   (cond
     ((null (pairp cls)) stk)
     ((pairp (car cls)) (xa-air-m4b-push-case-cls (cdr cls) (xa-air-l-rcc-push-all (cdr (car cls)) stk)))
     (t (xa-air-m4b-push-case-cls (cdr cls) stk))))
 
 ;; Scan an unquoted expression worklist for unshadowed `(xa-jit-call ...)` / `(xa-jit-sandbox* ...)` calls.
-(def xa-air-m4b-expr-jit-scan (stk found)
+(def- xa-air-m4b-expr-jit-scan (stk found)
   (if (null stk)
     found
     (let ((x (car stk))
@@ -482,7 +477,7 @@
                  (t (xa-air-m4b-expr-jit-scan (xa-air-l-rcc-push-all tl rem) found)))))))))))
 
 ;; Scan reachable module functions for any unshadowed call to a JIT builtin so full RT linking can overlap user codegen.
-(def xa-air-m4b-defuns-jit-call-p (names funs)
+(def- xa-air-m4b-defuns-jit-call-p (names funs)
   (if (null names)
     nil
     (let* ((frec (cdr (xa-sb-get (car names) funs)))
@@ -511,7 +506,7 @@
 
 ;; Check whether an AIR operand list contains an `imm-sym` (including nested `blk-ref`/`sw-arm` args) referencing any
 ;; JIT/sandbox runtime routine, closure, or AIR-H sandbox builtin name.
-(def xa-air-m4b-ops-jit-p (ops)
+(def- xa-air-m4b-ops-jit-p (ops)
   (if (null ops)
     nil
     (let* ((o (car ops))
@@ -528,14 +523,14 @@
         (t (xa-air-m4b-ops-jit-p (cdr ops)))))))
 
 ;; Check whether any instruction in a block instruction vector references a JIT runtime symbol.
-(def xa-air-m4b-insts-jit-p (insts i n)
+(def- xa-air-m4b-insts-jit-p (insts i n)
   (cond
     ((fx>= i n) nil)
     ((xa-air-m4b-ops-jit-p (xa-air-inst-args (at insts i))) t)
     (t (xa-air-m4b-insts-jit-p insts (fx+ i 1) n))))
 
 ;; Check whether any block of a lowered AIR function references a JIT runtime symbol.
-(def xa-air-m4b-blks-jit-p (blks i n)
+(def- xa-air-m4b-blks-jit-p (blks i n)
   (if (fx>= i n)
     nil
     (let* ((b (at blks i))
@@ -546,7 +541,7 @@
         (xa-air-m4b-blks-jit-p blks (fx+ i 1) n)))))
 
 ;; Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference).
-(def xa-air-m4b-hfuncs-jit-p (fns)
+(def- xa-air-m4b-hfuncs-jit-p (fns)
   (if (null fns)
     nil
     (let* ((fn (car fns))
@@ -559,7 +554,7 @@
 ;; Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream).
 ;; Supports `hoist-bclo = 'raw` (avoids cloning the 521-entry bclo HAMT across workers) and optional 7th `wopts` flag
 ;; `want-meta` returning `(nm fn-params b0-params)` for post-wave `hrel` validation.
-(def xa-air-m4b-par-fused-hfunc-chunk (task)
+(def- xa-air-m4b-par-fused-hfunc-chunk (task)
   (let* ((base-id (nth 0 task))
          (chunk-hfuncs (nth 1 task))
          (cmodw (nth 2 task))
@@ -623,7 +618,7 @@
 
 ;; Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns
 ;; RT data, parses the template table, links all routines (with live fallback), packs bytes, and builds JIT sym candidates.
-(def xa-comp-rt-par-full-worker (task)
+(def- xa-comp-rt-par-full-worker (task)
   (let* ((base-id (nth 0 task))
          (mod1b (nth 1 task))
          (rt-fast (xa-comp-rt-full-fast))
@@ -666,7 +661,7 @@
 
 ;; Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
 ;; frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
-(def xa-air-m4b-unified-worker (task)
+(def- xa-air-m4b-unified-worker (task)
   (let ((tag (car task)))
     (cond
       ((eq tag 'tychk) (xa-air-run-deferred-chk (cdr task)))
@@ -676,7 +671,7 @@
       (t (car (xa-air-m4b-par-fused-chunk (cdr task)))))))
 
 ;; Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks; `tag` is `nil`, `'def`, or `('o1 o1-base allows)`.
-(def xa-air-m4b-mk-def-tasks (chunks k id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag acc)
+(def- xa-air-m4b-mk-def-tasks (chunks k id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts tag acc)
   (if (null chunks)
     (reverse acc)
     (let* ((is-o1 (and (pairp tag) (eq (car tag) 'o1)))
@@ -693,7 +688,7 @@
       (xa-air-m4b-mk-def-tasks (cdr chunks) (fx+ k 1) id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nt (cons item acc)))))
 
 ;; Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil).
-(def xa-air-m4b-mk-hfn-tasks (chunks k id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts tag acc)
+(def- xa-air-m4b-mk-hfn-tasks (chunks k id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts tag acc)
   (if (null chunks)
     (reverse acc)
     (let* ((raw (list (+ id0 (* (+ k 1) 10000000)) (car chunks) cmodw data-kinds fn-lbl-map data-map top-fn wopts))
@@ -702,7 +697,7 @@
 
 ;; `pmap-vec` worker for a non-JIT fused wave: dispatches deferred type check (`tychk`), runtime prep (`rtprep`),
 ;; `bclo-tbl` construction (`bclotbl`), `ipa-hrel`/`kd-seeds`, order-preserving small-module buckets, and fused chunks.
-(def xa-air-m4b-chk-wave-worker (task)
+(def- xa-air-m4b-chk-wave-worker (task)
   (let ((tag (car task)))
     (cond
       ((eq tag 'tychk) (xa-air-run-deferred-chk (cdr task)))
@@ -729,7 +724,7 @@
 ;; template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
 ;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
 ;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
-(def xa-air-m4b-rt-prep (task)
+(def- xa-air-m4b-rt-prep (task)
   (xa-air-m4b-rt-prep-index task (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts))))
 
 ;; `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it).
@@ -758,7 +753,7 @@
   (if (xa-air-rt-static-target-p "x86-64") (xa-air-rt-pal-nonffi-label-set pal (map)) (map)))
 
 ;; Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
-(def xa-air-vec-from-loop (v i k acc)
+(def- xa-air-vec-from-loop (v i k acc)
   (if (fx<= k i)
     (xa-air-list-to-vec acc)
     (xa-air-vec-from-loop v i (fx- k 1) (cons (at v (fx- k 1)) acc))))
@@ -796,7 +791,7 @@
          (cons (xa-air-vec-from-loop rv 2 (fx+ n 2) nil) (at rv 1)))))))
 
 ;; Tag every task of `tasks[0..i]` with `tag`, preserving order.
-(def xa-air-m4b-tag-tasks-loop (tasks tag i acc)
+(def- xa-air-m4b-tag-tasks-loop (tasks tag i acc)
   (if (fx< i 0)
     acc
     (xa-air-m4b-tag-tasks-loop tasks tag (fx- i 1) (cons (cons tag (at tasks i)) acc))))
@@ -859,7 +854,7 @@
 ;; Execute User chunks, optional Top chunk, and the full RT worker for full-JIT builds, then emit the deterministic
 ;; ELF64. Multi-core builds run in one `pmap-vec` wave (zero wave barriers); low-worker builds (`<= 4` workers with
 ;; `k-user > 16`) stream 16-chunk waves so finished chunk inputs/outputs free before peak heap.
-(def xa-air-m4b-finish-unified-jit (cmodp top-fn user-tasks top-task k-user id-base chk) (!fs-ro !try)
+(def- xa-air-m4b-finish-unified-jit (cmodp top-fn user-tasks top-task k-user id-base chk) (!fs-ro !try)
   (let* ((has-top (not (null top-task)))
          (rt-off (if has-top (fx+ k-user 1) k-user))
          (cmodw-rt (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
@@ -1047,12 +1042,12 @@
     (xa-air-opt-h-inline-count-insts-blks bs 0 (vec-len bs) 0)))
 
 ;; Summed AIR-H instruction count of `fns`.
-(def- xa-air-m4b-fns-insts (fns acc)
+(def xa-air-m4b-fns-insts (fns acc)
   (if (null fns) acc (xa-air-m4b-fns-insts (cdr fns) (fx+ acc (xa-air-m4b-fn-insts (car fns))))))
 
 ;; One thin pass over `fns`: rewrite each function whose loop-carrying status equals `loops` with the thin callees `tc`,
 ;; keeping a rewrite only while the summed instruction growth fits `room`. Returns `(fns room changed)`.
-(def- xa-air-m4b-thin-pass (fns tc thin loops room changed acc)
+(def xa-air-m4b-thin-pass (fns tc thin loops room changed acc)
   (if (null fns)
     (list (reverse acc) room changed)
     (let* ((fn (car fns))
@@ -1290,7 +1285,7 @@
 
 ;; Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
 ;; both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
-(def xa-air-m4b-o2-inline-pick (cmod plan0 top-fn)
+(def- xa-air-m4b-o2-inline-pick (cmod plan0 top-fn)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
          (plan (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0))
@@ -1315,7 +1310,7 @@
 
 ;; Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
 ;; `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions, overlapped small path below).
-(def xa-air-m4b-o1-opt-single-pass (cmod plan0 chk) (!fs-ro !try)
+(def- xa-air-m4b-o1-opt-single-pass (cmod plan0 chk) (!fs-ro !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (pk (xa-air-m4b-o1-opt-pick cmod plan0 top-fn))
          (final-cmod (nth 0 pk))
@@ -1328,7 +1323,7 @@
 
 ;; Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
 ;; wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
-(def xa-air-m4b-o1-opt-pick (cmod plan0 top-fn)
+(def- xa-air-m4b-o1-opt-pick (cmod plan0 top-fn)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0)))
@@ -1504,7 +1499,7 @@
          (xa-air-m4b-finish-hmod-chk cmod0 top-fn prof inline-p no-inl hmod nil chk))))))
 
 ;; Verify the fully optimized module before emission and request post-RA checks for every user function.
-(def xa-air-m4b-finish-hmod-ir (cmod0 top-fn prof inline-p no-inl hmod verify-ir)
+(def- xa-air-m4b-finish-hmod-ir (cmod0 top-fn prof inline-p no-inl hmod verify-ir)
   (xa-air-m4b-finish-hmod-chk cmod0 top-fn prof inline-p no-inl hmod verify-ir nil))
 
 ;; Order-preserving small-module M4b backend overlapping `chk`, `bclo-tbl`, `kd-seeds`, and per-function AIR opt waves.
@@ -1917,7 +1912,7 @@
       (cons a0 ms))))
 
 ;; Resolve constant tagged fixnum word `(* k 8)` from the loop preheader's edge argument for a tagged IV, else nil.
-(def xa-air-opt-loop-pre-b0-imm (lp iv fx)
+(def- xa-air-opt-loop-pre-b0-imm (lp iv fx)
   (let* ((hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
          (pidx (xa-air-opt-sf-param-pos (xa-air-blk-params hblk) (vec-ref iv 1) 0))
          (pblk (vec-ref (vec-ref fx 0) (vec-ref lp 4)))
@@ -2076,7 +2071,7 @@
 
 ;; Scan all module `hfuncs` building `(esc-map . const-arg-map)` for sound whole-module PTW entry `(range k k)` facts.
 ;; Skips the redundant `cfix` pre-pass on single-block functions where forward SSA order already defines every `h.const` first.
-(def xa-air-pwf-ptw-scan-cargs (fns esc cam)
+(def- xa-air-pwf-ptw-scan-cargs (fns esc cam)
   (if (null fns) (cons esc cam)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn))
            (nb (if (vecp bs) (vec-len bs) 0))
@@ -2198,7 +2193,7 @@
 ;; Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 ;; BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 ;; When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-(def xa-air-pwf-ptw-apply-cargs (fns esc cam wtbl acc)
+(def- xa-air-pwf-ptw-apply-cargs (fns esc cam wtbl acc)
   (if (null fns) (reverse acc)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
            (wp-pin (and (not (null wtbl))
@@ -2708,7 +2703,7 @@
       (xa-air-m4b-kds-fns (cdr fns) (car r) (cdr r)))))
 
 ;; Fast `(esc-m . seed-m)` collector mirroring `xa-air-opt-kd-collect-seeds` without `xa-air-ipa-hrel-mod`.
-(def xa-air-m4b-kd-scan-only (fns data)
+(def- xa-air-m4b-kd-scan-only (fns data)
   (xa-air-m4b-kds-fns fns (xa-air-opt-kd-scan-data-stk data (map)) (map)))
 
 ;; Run fused `'def` tasks in parallel with `'bclotbl` (+ lazy template index) and optional `'tychk`, returning `(raw-vec . (bclo-tbl . tmpl-idx))`.

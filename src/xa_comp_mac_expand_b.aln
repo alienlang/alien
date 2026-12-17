@@ -1,7 +1,7 @@
 ;;; src/xa_comp_mac_expand_b.aln -- Sandbox AST validation, --pure syntax validation, and macro-expansion tail helpers (companion shard of src/xa_comp_mac_expand.aln)
 
 ;; Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
-(def xa-sb-std-or-int-name-p (s)
+(def- xa-sb-std-or-int-name-p (s)
   (let ((low (string-downcase s)))
     (or
       (and (>= (len low) 7) (equal (sub low 0 7) "xa-std-"))
@@ -30,7 +30,7 @@
         (xa-sb-check-no-std-redef (cdr forms))))))
 
 ;; Verifies a list is proper and bounded by `lim` elements under sandbox AST resource limits.
-(def xa-sb-check-proper-list (xs lim)
+(def- xa-sb-check-proper-list (xs lim)
   (cond
     ((null xs) t)
     ((<= lim 0) (error "Sandbox quoted literal too large"))
@@ -38,7 +38,7 @@
     (t (error "Sandbox improper list in code position"))))
 
 ;; Explicit-stack quota checker bounding quoted-datum size (<=4096 conses) and nesting depth (<=128) in sandbox mode.
-(def xa-sb-check-quoted-loop (qstk qcnt)
+(def- xa-sb-check-quoted-loop (qstk qcnt)
   (cond
     ((> qcnt 4096) (error "Sandbox quoted literal too large"))
     ((null qstk) qcnt)
@@ -55,7 +55,7 @@
          (t (xa-sb-check-quoted-loop rem qcnt)))))))
 
 ;; Validates a quoted literal against sandbox depth/size caps and charges its nodes to the 32,768 total AST budget.
-(def xa-sb-check-quoted (datum depth nodes)
+(def- xa-sb-check-quoted (datum depth nodes)
   (let* ((qcnt (xa-sb-check-quoted-loop (list (cons datum depth)) 0))
          (nn (+ nodes (+ qcnt 1))))
     (if (> nn 32768)
@@ -64,7 +64,7 @@
 
 ;; Walks a quasiquoted `__xa_vec_lit` element list under sandbox quotas, queueing depth-0 `,@` splices as code
 ;; and other elements individually without treating tail sublists as dotted unquote/quasiquote forms.
-(def xa-sb-check-qq-vec (xs d qqd qstk astk nodes qcnt)
+(def- xa-sb-check-qq-vec (xs d qqd qstk astk nodes qcnt)
   (cond
     ((> qcnt 4096) (error "Sandbox quoted literal too large"))
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
@@ -83,7 +83,7 @@
          (xa-sb-check-qq-vec rest d qqd (cons (list el (+ d 1) qqd) qstk) astk (+ nodes 1) (+ qcnt 1)))))))
 
 ;; Sandbox AST quota validator for `quasiquote` templates that bounds literal nodes while queueing depth-0 unquotes.
-(def xa-sb-check-qq-loop (qstk astk nodes qcnt)
+(def- xa-sb-check-qq-loop (qstk astk nodes qcnt)
   (cond
     ((> qcnt 4096) (error "Sandbox quoted literal too large"))
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
@@ -136,7 +136,7 @@
                  (xa-sb-check-qq-loop (cons (list hd (+ d 1) qqd) s1) astk (+ nodes 1) (+ qcnt 1))))))))))))
 
 ;; Pushes a proper list's elements onto the sandbox AST check stack while enforcing the 32,768-node budget.
-(def xa-sb-push-list-checked (xs depth stk nodes)
+(def- xa-sb-push-list-checked (xs depth stk nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null xs) (cons stk nodes))
@@ -145,7 +145,7 @@
      (xa-sb-push-list-checked (cdr xs) depth (cons (cons (car xs) depth) stk) (+ nodes 1)))))
 
 ;; Validates type/struct declaration subtrees against sandbox proper-list, depth (<=128), and total node limits.
-(def xa-sb-check-decl-loop (dstk nodes)
+(def- xa-sb-check-decl-loop (dstk nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null dstk) nodes)
@@ -162,7 +162,7 @@
             (xa-sb-check-decl-loop (car pr) (cdr pr)))))))))
 
 ;; Validates `let`/`let*` bindings and optional type annotations under sandbox AST depth and node caps.
-(def xa-sb-check-let-bnds (bnds depth stk nodes)
+(def- xa-sb-check-let-bnds (bnds depth stk nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null bnds) (cons stk nodes))
@@ -187,7 +187,7 @@
              (t (error "Sandbox improper list in code position")))))))))
 
 ;; Validates `cond` clause shapes and charges their subexpressions to the sandbox AST node budget.
-(def xa-sb-check-cond-cls (cls depth stk nodes)
+(def- xa-sb-check-cond-cls (cls depth stk nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null cls) (cons stk nodes))
@@ -200,7 +200,7 @@
            (xa-sb-check-cond-cls (cdr cls) depth (car pr) (cdr pr))))))))
 
 ;; Validates `case` key datums as quoted literals and queues clause bodies under sandbox AST caps.
-(def xa-sb-check-case-cls (cls depth stk nodes)
+(def- xa-sb-check-case-cls (cls depth stk nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null cls) (cons stk nodes))
@@ -214,7 +214,7 @@
            (xa-sb-check-case-cls (cdr cls) depth (car pr) (cdr pr))))))))
 
 ;; Pushes pattern constructor arguments onto the sandbox pattern-complexity stack while counting `or` arity.
-(def xa-sb-push-pat-args (xs depth ordepth pstk nodes arms)
+(def- xa-sb-push-pat-args (xs depth ordepth pstk nodes arms)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null xs) (list pstk nodes arms))
@@ -224,7 +224,7 @@
 
 ;; Enforces sandbox limits on match patterns: depth <=128, `or` arity <=16, `or` nesting <=4, and Cartesian
 ;; product <=64.
-(def xa-sb-check-pat-loop (pstk nodes orprod)
+(def- xa-sb-check-pat-loop (pstk nodes orprod)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null pstk) (cons nodes orprod))
@@ -267,7 +267,7 @@
                 (xa-sb-check-pat-loop (car pr) (nth 1 pr) orprod))))))))))
 
 ;; Validates all `match` clauses under sandbox pattern-expansion (total product <=256) and AST node caps.
-(def xa-sb-check-match-cls (cls depth stk nodes ormult)
+(def- xa-sb-check-match-cls (cls depth stk nodes ormult)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null cls) (list stk nodes ormult))
@@ -285,7 +285,7 @@
                (xa-sb-check-match-cls (cdr cls) depth (car pr) (cdr pr) nm)))))))))
 
 ;; Validates `recv-match` patterns, `:when` guards, bodies, and `:after` arms under sandbox complexity limits.
-(def xa-sb-check-recv-cls (cls depth stk nodes ormult)
+(def- xa-sb-check-recv-cls (cls depth stk nodes ormult)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null cls) (list stk nodes ormult))
@@ -317,7 +317,7 @@
                    (xa-sb-check-recv-cls (cdr cls) depth (car pr) (cdr pr) nm)))))))))))
 
 ;; Validates typed `lambda`/`bind`/`mv-let` binders (bare symbols or 2-element `(sym Type)` pairs) under sandbox AST limits.
-(def xa-sb-check-lam-params (ps depth nodes)
+(def- xa-sb-check-lam-params (ps depth nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null ps) nodes)
@@ -333,7 +333,7 @@
 
 ;; Validates typed `defun` parameters (including optional type expressions and refinement predicates) under
 ;; sandbox caps.
-(def xa-sb-check-typed-params (ps depth nodes)
+(def- xa-sb-check-typed-params (ps depth nodes)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null ps) nodes)
@@ -355,7 +355,7 @@
          (t (error "Sandbox improper list in code position")))))))
 
 ;; Ensures sandboxed `data` declarations do not define ADT variants shadowing `xa-std-*` or `__xa_*` names.
-(def xa-sb-check-data-vars (vs)
+(def- xa-sb-check-data-vars (vs)
   (cond
     ((null vs) t)
     ((null (pairp vs)) (error "Sandbox improper list in code position"))
@@ -371,7 +371,7 @@
          (xa-sb-check-data-vars (cdr vs)))))))
 
 ;; Per-special-form sandbox AST validator checking proper-list shapes, stdlib redefinition bans, and complexity caps.
-(def xa-sb-ast-form (hd hn args depth rem nodes ormult)
+(def- xa-sb-ast-form (hd hn args depth rem nodes ormult)
   (cond
     ((equal hn "quote")
      (if (or (null (pairp args)) (not (null (cdr args))))
@@ -471,7 +471,7 @@
        (xa-sb-ast-loop (car pr) (cdr pr) ormult)))))
 
 ;; Explicit-stack sandbox AST validation driver enforcing max depth (128), max nodes (32,768), and match expansion caps.
-(def xa-sb-ast-loop (stk nodes ormult)
+(def- xa-sb-ast-loop (stk nodes ormult)
   (cond
     ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
     ((null stk) nodes)
@@ -511,7 +511,7 @@
       (xa-pure-param-names (cdr ps) nacc))))
 
 ;; Queues parameter refinement predicates onto the `--pure` syntax check stack under the function's parameter scope.
-(def xa-pure-push-param-preds (ps bnd stk)
+(def- xa-pure-push-param-preds (ps bnd stk)
   (if (null ps)
     stk
     (let* ((p (car ps))
@@ -522,7 +522,7 @@
       (xa-pure-push-param-preds (cdr ps) bnd ns))))
 
 ;; Queues `let`/`par-let` initializer RHSs under outer scope and body forms under the extended lexical scope.
-(def xa-pure-push-let (bnds bnd body stk acc)
+(def- xa-pure-push-let (bnds bnd body stk acc)
   (if (null bnds)
     (xa-pure-push-items body (xa-sym-set-add-list acc bnd) nil stk)
     (let ((b (car bnds)))
@@ -533,7 +533,7 @@
         (xa-pure-push-let (cdr bnds) bnd body stk acc)))))
 
 ;; Queues `let*` initializer RHSs sequentially with incrementally extended lexical scope before checking the body.
-(def xa-pure-push-letstar (bnds bnd body stk)
+(def- xa-pure-push-letstar (bnds bnd body stk)
   (if (null bnds)
     (xa-pure-push-items body bnd nil stk)
     (let ((b (car bnds)))
@@ -544,7 +544,7 @@
         (xa-pure-push-letstar (cdr bnds) bnd body stk)))))
 
 ;; Queues all test and body subforms of `cond` clauses onto the `--pure` syntax check stack.
-(def xa-pure-push-cond (cls bnd stk)
+(def- xa-pure-push-cond (cls bnd stk)
   (if (null cls)
     stk
     (let* ((cl (car cls))
@@ -552,7 +552,7 @@
       (xa-pure-push-cond (cdr cls) bnd ns))))
 
 ;; Queues `case` clause body expressions for `--pure` syntax checking while skipping datum keys.
-(def xa-pure-push-case (cls bnd stk)
+(def- xa-pure-push-case (cls bnd stk)
   (if (null cls)
     stk
     (let* ((cl (car cls))
@@ -560,7 +560,7 @@
       (xa-pure-push-case (cdr cls) bnd ns))))
 
 ;; Queues `match`/`recv-match` clause guards, bodies, and `:after` timeouts with pattern-bound variables in scope.
-(def xa-pure-push-match (cls bnd isrecv stk)
+(def- xa-pure-push-match (cls bnd isrecv stk)
   (if (null cls)
     stk
     (let ((cl (car cls)))
@@ -586,13 +586,13 @@
 
 ;; Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 ;; `--pure` checking.
-(def xa-pure-top-skip-p (hn)
+(def- xa-pure-top-skip-p (hn)
   (xa-set-has hn
     " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "))
 
 ;; Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed
 ;; `lambda`/`bind` params.
-(def xa-pure-syntax-loop (stk)
+(def- xa-pure-syntax-loop (stk)
   (if (null stk)
     t
     (let* ((it (car stk))
@@ -699,7 +699,7 @@
     nil))
 
 ;; Tail-recursive validator for `lambda`/`bind`/`mv-let` binder lists accepting bare non-nil symbols or 2-elem `(sym Type)` without `!` unique types.
-(def xa-pure-id-chk-loop (ps)
+(def- xa-pure-id-chk-loop (ps)
   (cond
     ((null ps) t)
     ((null (pairp ps)) (error "Malformed lambda/bind parameter specification"))

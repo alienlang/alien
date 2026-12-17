@@ -7,7 +7,7 @@
 
 ;; Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 ;; (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
-(def xa-fncap-init-cands (names fncaps funs info globs stypes acc)
+(def- xa-fncap-init-cands (names fncaps funs info globs stypes acc)
   (if (null names)
     acc
     (let* ((fn (car names))
@@ -31,7 +31,7 @@
                     (xa-fncap-init-cands (cdr names) fncaps funs info globs stypes (xa-sb-put fn (cons t pidxs) acc))))))))))))
 
 ;; Pushes `let` RHS expressions onto the call-site verification stack.
-(def xa-fncap-s-push-let-rhss (bnds sh all-lex stk)
+(def- xa-fncap-s-push-let-rhss (bnds sh all-lex stk)
   (if (null bnds)
     stk
     (let* ((b (car bnds))
@@ -41,7 +41,7 @@
       (xa-fncap-s-push-let-rhss (cdr bnds) sh all-lex s1))))
 
 ;; Pushes sequential `let*` RHS expressions onto the call-site verification stack, returning `(final-sh final-lex . stk)`.
-(def xa-fncap-s-push-letstar (bnds sh all-lex stk)
+(def- xa-fncap-s-push-letstar (bnds sh all-lex stk)
   (if (null bnds)
     (cons (cons sh all-lex) stk)
     (let* ((b (car bnds))
@@ -54,7 +54,7 @@
       (xa-fncap-s-push-letstar (cdr bnds) nsh nlex s1))))
 
 ;; Pushes `cond` clause expressions onto the call-site verification stack.
-(def xa-fncap-s-push-cond (cls sh all-lex stk)
+(def- xa-fncap-s-push-cond (cls sh all-lex stk)
   (if (null cls)
     stk
     (let* ((cl (car cls))
@@ -63,7 +63,7 @@
 
 ;; Tests whether one argument passed to a candidate pure HO function is statically pure and indirection-free (a function
 ;; with effect-typed callback parameters never is: the candidate calls it with unchecked arguments).
-(def xa-fncap-pure-ho-arg-p (arg sh all-lex cur-fn cur-pmap target-fn target-idx funs info globs fncaps stypes)
+(def- xa-fncap-pure-ho-arg-p (arg sh all-lex cur-fn cur-pmap target-fn target-idx funs info globs fncaps stypes)
   (cond
     ((and (not (null cur-fn)) (equal cur-fn target-fn) (symbolp arg) (null (xa-sb-has-p (str arg) sh)))
      (let ((ph (xa-avl-get (str arg) cur-pmap)))
@@ -93,7 +93,7 @@
     (t nil)))
 
 ;; Verifies every dynamically-called parameter index of `target-fn` receives a statically pure argument at one call site.
-(def xa-fncap-cand-args-ok-p (pidxs args sh all-lex cur-fn cur-pmap target-fn funs info globs fncaps stypes)
+(def- xa-fncap-cand-args-ok-p (pidxs args sh all-lex cur-fn cur-pmap target-fn funs info globs fncaps stypes)
   (cond
     ((null pidxs) t)
     ((xa-fncap-pure-ho-arg-p (nth (car pidxs) args) sh all-lex cur-fn cur-pmap target-fn (car pidxs) funs info globs fncaps stypes)
@@ -101,7 +101,7 @@
     (t nil)))
 
 ;; Walks expressions to disqualify any candidate HO function that escapes as a value or receives a non-pure arg.
-(def xa-fncap-verify-sites-loop (stk cur-fn cur-pmap funs info globs fncaps stypes cands)
+(def- xa-fncap-verify-sites-loop (stk cur-fn cur-pmap funs info globs fncaps stypes cands)
   (if (or (null stk) (null cands))
     cands
     (let* ((it (car stk))
@@ -186,7 +186,7 @@
                      (xa-fncap-verify-sites-loop (xa-pure-push-items args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps stypes cands)))))))))))))
 
 ;; Runs call-site and escape verification for candidate pure HO functions across all module function bodies.
-(def xa-fncap-verify-all-fns (names funs info globs fncaps stypes cands)
+(def- xa-fncap-verify-all-fns (names funs info globs fncaps stypes cands)
   (if (or (null names) (null cands))
     cands
     (let* ((fn (car names))
@@ -201,7 +201,7 @@
 
 ;; Computes verified pure-HO candidates for whole-program `has-ee` builds (functions whose only dynamic calls
 ;; target unshadowed parameters, never escape as values, and receive only statically pure indirection-free args).
-(def xa-fncap-safe-ind-info (names funs info globs fncaps stypes xcmtops)
+(def- xa-fncap-safe-ind-info (names funs info globs fncaps stypes xcmtops)
   (->> nil
     (xa-fncap-init-cands names fncaps funs info globs stypes)
     (xa-fncap-verify-all-fns names funs info globs fncaps stypes)
@@ -257,7 +257,7 @@
         (t (xa-fncap-mark-targs-clo-ok rem info globs acc))))))
 
 ;; Records `" ?xcok <name>"` for every verified effect-typed/effect-poly `'fn` argument across all functions in `info`.
-(def xa-fncap-mark-all-clo-ok (names info globs acc)
+(def- xa-fncap-mark-all-clo-ok (names info globs acc)
   (if (null names)
     acc
     (let ((rec (xa-sb-get-val (car names) info)))
@@ -269,7 +269,7 @@
 ;; Records `" ?xsafe <fn>" -> pidxs` in `globs` for every verified pure higher-order candidate in `safe-info` (its
 ;; dynamically called parameter indices), so `xa-gtyp-chk-pure-ho-args` checks each argument passed there against the
 ;; types the checker inferred, including the parameters of an unannotated lambda, which this pass cannot see.
-(def xa-fncap-mark-safe (names safe-info acc)
+(def- xa-fncap-mark-safe (names safe-info acc)
   (if (null names)
     acc
     (let ((ce (xa-sb-get-val (car names) safe-info)))
@@ -370,13 +370,13 @@
   (xa-sb-has-p uid (car dead)))
 
 ;; Marks unique variable id `uid` as consumed in `dead` (idempotently recording it in both map and branch log).
-(def xa-uq-dead-mark (uid dead)
+(def- xa-uq-dead-mark (uid dead)
   (if (xa-uq-dead-has-p uid dead)
     dead
     (cons (xa-sb-put uid t (car dead)) (cons uid (cdr dead)))))
 
 ;; Joins consumed uids produced inside a branch (stopping at pre-branch tail) into acc.
-(def xa-uq-dead-join (br-uids stop-uids acc)
+(def- xa-uq-dead-join (br-uids stop-uids acc)
   (if (or (null br-uids) (eq br-uids stop-uids))
     acc
     (xa-uq-dead-join (cdr br-uids) stop-uids (xa-uq-dead-mark (car br-uids) acc))))
@@ -384,19 +384,19 @@
 ;; Extracts the lexical variable ownership AVL map from slot 0 of a uniqueness environment.
 (def xa-uq-env-vars (env) (nth 0 env))
 ;; Extracts the enclosing `__xa_while` loop nesting depth from slot 1 of a uniqueness environment.
-(def xa-uq-env-ldepth (env) (nth 1 env))
+(def- xa-uq-env-ldepth (env) (nth 1 env))
 ;; Extracts the enclosing `with-arena` nesting depth from slot 2 of a uniqueness environment.
-(def xa-uq-env-adepth (env) (nth 2 env))
+(def- xa-uq-env-adepth (env) (nth 2 env))
 ;; Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
 ;; binds, so only an outer `!T` variable (uid below it) counts as captured.
 (def xa-uq-env-lamfloor (env) (nth 3 env))
 
 ;; Replaces slot 0 (`vars`) in a uniqueness environment while preserving loop/arena/lambda depths.
-(def xa-uq-env-set-vars (env nvars)
+(def- xa-uq-env-set-vars (env nvars)
   (list nvars (xa-uq-env-ldepth env) (xa-uq-env-adepth env) (xa-uq-env-lamfloor env)))
 
 ;; Binds a list of non-unique (shared) variables into `vars` with monotonically increasing uids.
-(def xa-uq-bind-shared-list (syms vars ld ad uid)
+(def- xa-uq-bind-shared-list (syms vars ld ad uid)
   (if (null syms)
     (cons vars uid)
     (let ((nm (str (car syms))))
@@ -413,7 +413,7 @@
       (xa-uq-bind-params (cdr params) rpu (xa-avl-put nm ent vars) (+ uid 1)))))
 
 ;; Consumes a `'uvar` ownership token into `'ufresh` (rejecting double-use or consuming outer unique vars inside loops).
-(def xa-uq-consume-any (val env dead fn)
+(def- xa-uq-consume-any (val env dead fn)
   (if (and (pairp val) (eq (car val) 'uvar))
     (let* ((ubase (nth 1 val))
            (vuid (nth 2 val))
@@ -428,11 +428,11 @@
     (cons val dead)))
 
 ;; True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
-(def xa-uq-vecx-base-p (base)
+(def- xa-uq-vecx-base-p (base)
   (xa-str-in base "vec" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))
 
 ;; Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
-(def xa-uq-vecx-res-base (args env)
+(def- xa-uq-vecx-res-base (args env)
   (if (and (pairp args) (symbolp (car args)))
     (let ((hit (xa-avl-get (str (car args)) (xa-uq-env-vars env))))
       (if (null hit)
@@ -444,7 +444,7 @@
 
 ;; Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
 ;; verifying container base type.
-(def xa-uq-consume-to-uniq (val want msg env dead)
+(def- xa-uq-consume-to-uniq (val want msg env dead)
   (cond
     ((eq val 'err)
      (cons (if (equal want "!any") 'err (list 'ufresh want)) dead))
@@ -568,14 +568,14 @@
     (t -1)))
 
 ;; Arguments of a call except the one at index tidx, in order.
-(def xa-uq-drop-nth (args tidx i acc)
+(def- xa-uq-drop-nth (args tidx i acc)
   (cond
     ((null args) (reverse acc))
     ((equal i tidx) (xa-uq-drop-nth (cdr args) tidx (+ i 1) acc))
     (t (xa-uq-drop-nth (cdr args) tidx (+ i 1) (cons (car args) acc)))))
 
 ;; Borrow pairs `bs` without those naming variable `nm`, in order.
-(def xa-uq-drop-borrow-nm (bs nm acc)
+(def- xa-uq-drop-borrow-nm (bs nm acc)
   (cond
     ((null bs) (reverse acc))
     ((equal (cdr (car bs)) nm) (xa-uq-drop-borrow-nm (cdr bs) nm acc))
@@ -609,7 +609,7 @@
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 ;; base type it returns.
-(def xa-uq-upd-result-base (hn vbase)
+(def- xa-uq-upd-result-base (hn vbase)
   (cond
     ((equal hn "i64-vec-set") "i64-vec")
     ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy") (equal hn "ffi-read-f64-vec-into!")) "f64-vec")
@@ -677,7 +677,7 @@
     (if (null h) (xa-sb-get (string-downcase fname) utbl) h)))
 
 ;; Checks whether a named function requires any `!unique` parameter in `utbl`.
-(def xa-uq-has-uniq-param-p (fname state)
+(def- xa-uq-has-uniq-param-p (fname state)
   (let ((uhit (xa-uq-utbl-get fname (nth 1 state))))
     (and (not (null uhit))
       (not (null (cdr uhit)))
@@ -735,7 +735,7 @@
 
 ;; Recognizes compiler-generated `(__xa_par_ref gsym idx)` extraction forms inside `par-let` to restore `!T`
 ;; fresh ownership.
-(def xa-uq-par-ref-form-p (rhs)
+(def- xa-uq-par-ref-form-p (rhs)
   (and (pairp rhs)
     (symbolp (car rhs))
     (equal (str (car rhs)) "__xa_par_ref")
@@ -824,7 +824,7 @@
 
 ;; Initiates parallel `let` uniqueness checking by evaluating initializers sequentially under outer `env`
 ;; before binding all vars.
-(def xa-uq-eval-let (bnds body env dead uid kstk state)
+(def- xa-uq-eval-let (bnds body env dead uid kstk state)
   (if (null bnds)
     (xa-uq-eval-seq body env dead uid kstk state)
     (let ((b0 (car bnds)))
@@ -833,7 +833,7 @@
         (xa-uq-eval (nth 1 b0) nil env dead uid (cons (list 'let-bnd b0 nil (cdr bnds) body env) kstk) state)))))
 
 ;; Initiates sequential `let*` uniqueness checking binding each initializer's ownership before evaluating the next.
-(def xa-uq-eval-letstar (bnds body env dead uid kstk state)
+(def- xa-uq-eval-letstar (bnds body env dead uid kstk state)
   (if (null bnds)
     (xa-uq-eval-seq body env dead uid kstk state)
     (let ((b0 (car bnds)))
@@ -842,7 +842,7 @@
         (xa-uq-eval (nth 1 b0) nil env dead uid (cons (list 'letstar-bnd b0 (cdr bnds) body env) kstk) state)))))
 
 ;; Uniqueness checker step for `if`: borrows bare-symbol conditions and branches on the pre-branch `dead` state.
-(def xa-uq-eval-if (args env dead uid kstk state)
+(def- xa-uq-eval-if (args env dead uid kstk state)
   (let ((argc (xa-list-len args)))
     (if (or (< argc 2) (> argc 3))
       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'drop-shared env) kstk) state)
@@ -851,7 +851,7 @@
         (xa-uq-eval tst (symbolp tst) env dead uid (cons (list 'if-thn (nth 1 args) els (equal argc 3) env) kstk) state)))))
 
 ;; Uniqueness checker driver for `cond` threading test-consumed `dead` states and joining consumed uids across arms.
-(def xa-uq-eval-cond (cls env tdead rootuids accdead accval uid kstk state)
+(def- xa-uq-eval-cond (cls env tdead rootuids accdead accval uid kstk state)
   (if (null cls)
     (let ((fdead (if (null accdead) tdead (xa-uq-dead-join (cdr tdead) rootuids accdead))))
       (xa-uq-cont (if (null accdead) 'shared (xa-uq-join-vals accval 'shared)) fdead uid kstk state))
@@ -869,14 +869,14 @@
             state))))))
 
 ;; Uniqueness checker entry for `case`: borrows bare-symbol keys before branching across arms via `xa-uq-eval-case-cls`.
-(def xa-uq-eval-case (args env dead uid kstk state)
+(def- xa-uq-eval-case (args env dead uid kstk state)
   (if (null (pairp args))
     (xa-uq-cont 'shared dead uid kstk state)
     (let ((keye (car args)))
       (xa-uq-eval keye (symbolp keye) env dead uid (cons (list 'case-key (cdr args) env) kstk) state))))
 
 ;; Evaluates every `case` clause against the pre-branch `dead` state and joins their consumed sets and ownership values.
-(def xa-uq-eval-case-cls (cls hasdef predead accdead accval env uid kstk state)
+(def- xa-uq-eval-case-cls (cls hasdef predead accdead accval env uid kstk state)
   (if (null cls)
     (let* ((fdead
              (cond
@@ -899,7 +899,7 @@
 
 ;; Uniqueness checker step for short-circuiting `and`/`or` (borrowing prefix symbol tests in `and` and
 ;; joining consumed sets).
-(def xa-uq-eval-andor (isand args borrow-p env dead uid kstk state)
+(def- xa-uq-eval-andor (isand args borrow-p env dead uid kstk state)
   (cond
     ((null args) (xa-uq-cont 'shared dead uid kstk state))
     ((null (cdr args))
@@ -989,7 +989,7 @@
 ;; Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
 ;; borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 ;; `!T` owners), guards `v` against sibling consumption, and returns fresh.
-(def xa-uq-eval-vec-push (bhn args env dead uid kstk state)
+(def- xa-uq-eval-vec-push (bhn args env dead uid kstk state)
   (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows ro-arg env nil))
          (rbase (xa-uq-vecx-res-base args env))
@@ -1080,7 +1080,7 @@
 ;; `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
 ;; function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
 ;; spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
-(def xa-uq-apply-vec-p (bhn args env state)
+(def- xa-uq-apply-vec-p (bhn args env state)
   (and (equal bhn "apply") (pairp args) (pairp (cdr args)) (symbolp (car args))
        (let ((fnm (str (car args))))
          (or (equal fnm "__xa_b_vec")
@@ -1092,7 +1092,7 @@
 ;; True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
 ;; `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
 ;; vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
-(def xa-uq-plain-fresh-call-p (e env state)
+(def- xa-uq-plain-fresh-call-p (e env state)
   (and (pairp e) (symbolp (car e)) (not (null (car e)))
        (let* ((hn (str (car e)))
               (bhn (xa-bi-name hn))
@@ -1107,7 +1107,7 @@
 ;; `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
 ;; unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
 ;; handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
-(def xa-uq-cont-vmk (kind fr val dead uid rem state)
+(def- xa-uq-cont-vmk (kind fr val dead uid rem state)
   (cond
     ((eq kind 'vmk-init)
      (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state)))
@@ -1122,7 +1122,7 @@
 
 ;; Evaluates in-place container updaters (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`),
 ;; consuming the target and propagating `'ufresh`.
-(def xa-uq-eval-upd (hn args argc tidx env dead uid kstk state)
+(def- xa-uq-eval-upd (hn args argc tidx env dead uid kstk state)
   (let ((targ (nth tidx args)))
     (cond
       ((symbolp targ)
@@ -1214,7 +1214,7 @@
 
 ;; Branch continuation handler for `xa-uq-eval` joining consumed uid sets and ownership tokens across `if`,
 ;; `cond`, and `case` arms.
-(def xa-uq-cont2 (kind fr val dead uid rem state)
+(def- xa-uq-cont2 (kind fr val dead uid rem state)
   (cond
     ((eq kind 'if-thn)
      (let* ((env (nth 4 fr))
@@ -1284,7 +1284,7 @@
 
 ;; Call/short-circuit continuation handler for `xa-uq-eval` managing `and`/`or`, `!T` call arguments,
 ;; borrows, and return-ownership frames.
-(def xa-uq-cont3 (kind fr val dead uid rem state)
+(def- xa-uq-cont3 (kind fr val dead uid rem state)
   (cond
     ((eq kind 'andor)
      (let* ((isand (nth 1 fr))
@@ -1340,7 +1340,7 @@
 ;; `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
 ;; place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
 ;; own fallback too) always returns a freshly allocated vector, an empty one included.
-(def xa-uq-cont4 (kind fr val dead uid rem state)
+(def- xa-uq-cont4 (kind fr val dead uid rem state)
   (cond
     ((eq kind 'upd-sym-axpy)
      (let* ((targ (nth 1 fr))
@@ -1392,7 +1392,7 @@
        (xa-uq-cont (if (null resbase) 'shared (list 'ufresh resbase)) dead uid rem state)))))
 
 ;; Binds all parallel `let` variables (shared or `!T`) into `vars` with fresh monotonic uids.
-(def xa-uq-bind-let-list (pairs vars ld ad uid)
+(def- xa-uq-bind-let-list (pairs vars ld ad uid)
   (if (null pairs)
     (cons vars uid)
     (let* ((p (car pairs))
@@ -1407,14 +1407,14 @@
     (and (not (null uhit)) (not (null (cdr uhit))) (xa-uq-any-nonnull-p (car (cdr uhit))))))
 
 ;; Inserts `nm` and its lowercased spelling into the `(sym-map . low-map)` lookup pair for `!unique`-param functions.
-(def xa-uq-upset-add (nm sm lm)
+(def- xa-uq-upset-add (nm sm lm)
   (let* ((low (string-downcase nm))
          (sm1 (put sm (sym nm) t))
          (sm2 (if (equal low nm) sm1 (put sm1 (sym low) t))))
     (cons sm2 (put lm low t))))
 
 ;; Builds the `(sym-map . low-map)` pair from an explicit list of candidate `!unique`-param function names.
-(def xa-uq-upset-from-list (fns utbl sm lm)
+(def- xa-uq-upset-from-list (fns utbl sm lm)
   (if (null fns)
     (if (fx= (map-len sm) 0) nil (cons sm lm))
     (let ((fn (car fns)))
@@ -1424,7 +1424,7 @@
         (xa-uq-upset-from-list (cdr fns) utbl sm lm)))))
 
 ;; Fallback builder scanning all non-metadata keys of `utbl` for `!unique`-param functions.
-(def xa-uq-upset-from-keys (ks utbl sm lm)
+(def- xa-uq-upset-from-keys (ks utbl sm lm)
   (if (null ks)
     (if (fx= (map-len sm) 0) nil (cons sm lm))
     (let ((k (car ks)))
@@ -1435,7 +1435,7 @@
         (xa-uq-upset-from-keys (cdr ks) utbl sm lm)))))
 
 ;; Builds the module's `(sym-map . low-map)` of `!unique`-param functions (or `nil` when none exist).
-(def xa-uq-build-upset (utbl)
+(def- xa-uq-build-upset (utbl)
   (cond
     ((null utbl) nil)
     ((xa-sb-has-p " ?saw_fnmeta" utbl)
@@ -1443,7 +1443,7 @@
     (t (xa-uq-upset-from-keys (map-keys utbl) utbl (map) (map)))))
 
 ;; Tests whether symbol `a` matches any `!unique`-param function name (exact or case-folded).
-(def xa-uq-sym-in-upset-p (a sm lm)
+(def- xa-uq-sym-in-upset-p (a sm lm)
   (if (has sm a)
     t
     (let* ((s (str a))
@@ -1451,7 +1451,7 @@
       (and (xa-str-has-upper-p s 0 n) (has lm (string-downcase s))))))
 
 ;; Spine-walking step testing whether any symbol in a non-datum expression list mentions a `!unique`-param function.
-(def xa-uq-mentions-spine (e stk sm lm)
+(def- xa-uq-mentions-spine (e stk sm lm)
   (cond
     ((pairp e)
      (let ((a (car e)))
@@ -1466,7 +1466,7 @@
     (t (xa-uq-mentions-loop stk sm lm))))
 
 ;; Explicit-stack scan testing whether an expression list mentions any `!unique`-param function (including `(quote f)`).
-(def xa-uq-mentions-loop (stk sm lm)
+(def- xa-uq-mentions-loop (stk sm lm)
   (if (null stk)
     nil
     (let ((e (car stk)))
@@ -1514,11 +1514,11 @@
               (xa-uq-check-funs-fast (cdr names) funs utbl globs stypes saw-hasu hasu-map upset))))))))
 
 ;; `pmap-vec` worker entry checking uniqueness over one slice of functions (returns `t` or raises on first error).
-(def xa-uq-check-chunk-worker (task)
+(def- xa-uq-check-chunk-worker (task)
   (xa-uq-check-funs-fast (at task 0) (at task 1) (at task 2) (at task 3) (at task 4) (at task 5) (at task 6) (at task 7)))
 
 ;; Builds the vector of chunk tasks for parallel `xa-uq-check-funs-par`.
-(def xa-uq-mk-check-tasks (chunks funs utbl globs stypes saw-hasu hasu-map upset acc)
+(def- xa-uq-mk-check-tasks (chunks funs utbl globs stypes saw-hasu hasu-map upset acc)
   (if (null chunks)
     (xa-air-list-to-vec (reverse acc))
     (xa-uq-mk-check-tasks (cdr chunks) funs utbl globs stypes saw-hasu hasu-map upset
@@ -1541,7 +1541,7 @@
       (xa-uq-check-funs-fast names funs utbl globs stypes saw-hasu hasu-map upset))))
 
 ;; Runs affine/linear uniqueness and `with-arena` purity checking across top-level expressions.
-(def xa-uq-check-tops-loop (tops funs utbl globs stypes dead uid)
+(def- xa-uq-check-tops-loop (tops funs utbl globs stypes dead uid)
   (if (null tops)
     t
     (let* ((e (car tops))
@@ -1550,7 +1550,7 @@
       (xa-uq-check-tops-loop (cdr tops) funs utbl globs stypes (cdr c) (nth 2 res)))))
 
 ;; Decodes an external `.xao2` ` ?xu <fn>` bitmask into a parameter-uniqueness list (`"!any"` for set bits).
-(def xa-uq-mask-to-pu (umask idx ar acc)
+(def- xa-uq-mask-to-pu (umask idx ar acc)
   (if (>= idx ar)
     (reverse acc)
     (let ((is-u (if (< idx 60) (not (equal (fxand umask (fxshl 1 idx)) 0)) nil)))
@@ -1590,7 +1590,7 @@
       (xa-bor-build-ext ks globs funs utbl (xa-uq-build-tbl-loop ks globs funs utbl)))))
 
 ;; Fallback scan checking whether any entry in `utbl` holds a non-nil uniqueness signature.
-(def xa-uq-utbl-any-nonnil-p (ks utbl)
+(def- xa-uq-utbl-any-nonnil-p (ks utbl)
   (cond
     ((null ks) nil)
     ((not (null (xa-sb-get-val (car ks) utbl))) t)
@@ -1692,42 +1692,42 @@
 ;;; ============================================================================
 
 ;; Rest-map entry of a name: `(fixed-count . lambda-p)`, or `nil` when the name is not a variadic callee.
-(def xa-rstl-get (nm rmap)
+(def- xa-rstl-get (nm rmap)
   (let ((hit (xa-sb-get nm rmap)))
     (if (null hit) nil (cdr hit))))
 
 ;; Fixed-parameter count of a rest-map entry, or `-1` for a plain or shadowed name.
-(def xa-rstl-k (ent)
+(def- xa-rstl-k (ent)
   (if (null ent) -1 (car ent)))
 
 ;; Shadows a binder name so a local binding of a variadic function name never packs its call sites.
-(def xa-rstl-mask (nm rmap)
+(def- xa-rstl-mask (nm rmap)
   (xa-sb-put nm (cons -1 nil) rmap))
 
 ;; Shadows one binder spec (bare `x` or typed `(x T)`) in the rest map.
-(def xa-rstl-mask-binder (b rmap)
+(def- xa-rstl-mask-binder (b rmap)
   (let ((nm (xa-chk-binder-name b)))
     (if (null nm) rmap (xa-rstl-mask (str nm) rmap))))
 
 ;; Shadows every binder of a `lambda`, `bind`, or `mv-let` parameter list.
-(def xa-rstl-mask-binders (bs rmap)
+(def- xa-rstl-mask-binders (bs rmap)
   (if (null (pairp bs))
     rmap
     (xa-rstl-mask-binders (cdr bs) (xa-rstl-mask-binder (car bs) rmap))))
 
 ;; Drops the `&rest` marker from a parameter list, leaving the rest binder as the final fixed parameter.
-(def xa-rstl-strip-loop (ps acc)
+(def- xa-rstl-strip-loop (ps acc)
   (cond
     ((null (pairp ps)) (reverse acc))
     ((xa-rest-marker-p (car ps)) (xa-rstl-strip-loop (cdr ps) acc))
     (t (xa-rstl-strip-loop (cdr ps) (cons (car ps) acc)))))
 
 ;; Compiled parameter list of a variadic function or lambda: the `&rest` marker names no slot of its own.
-(def xa-rstl-strip-params (ps)
+(def- xa-rstl-strip-params (ps)
   (if (< (xa-rest-marker-idx ps 0) 0) ps (xa-rstl-strip-loop ps nil)))
 
 ;; Fixed-parameter count a `(lambda ...)` literal declares before `&rest`, or `-1` when it is not variadic.
-(def xa-rstl-lam-ridx (e)
+(def- xa-rstl-lam-ridx (e)
   (if (and (pairp e) (xa-asm-proper-list-p e) (symbolp (car e))
         (equal (string-downcase (str (car e))) "lambda")
         (pairp (cdr e)) (xa-asm-proper-list-p (nth 1 e)))
@@ -1735,18 +1735,18 @@
     -1))
 
 ;; Builds the rest list of one call site: `nil` for no extra arguments, else a shadow-proof `list` call.
-(def xa-rstl-pack (xs)
+(def- xa-rstl-pack (xs)
   (if (null xs) nil (cons '__xa_b_list xs)))
 
 ;; Splits a call's argument list after the `k` fixed arguments, returning `(fixed . extra)`.
-(def xa-rstl-split (args k acc)
+(def- xa-rstl-split (args k acc)
   (if (or (<= k 0) (null (pairp args)))
     (cons (reverse acc) args)
     (xa-rstl-split (cdr args) (- k 1) (cons (car args) acc))))
 
 ;; Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 ;; `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
-(def xa-rstl-rebuild (shape args)
+(def- xa-rstl-rebuild (shape args)
   (if (equal (car shape) "d")
     (cons (cdr shape) args)
     (cons (car (cdr shape)) (cons (cdr (cdr shape)) args))))
@@ -1755,7 +1755,7 @@
 ;; check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, a `list` call naming the builtin
 ;; (no local binder and no module function or global called `list`, see `xa-rstl-mask-user-builtins`), and
 ;; a quoted proper list are the only shapes proven here.
-(def xa-rstl-tail-proper-p (e rmap)
+(def- xa-rstl-tail-proper-p (e rmap)
   (cond
     ((null e) t)
     ((null (pairp e)) nil)
@@ -1773,47 +1773,47 @@
 ;; call shape has no runtime `apply` op left to raise it, so the runtime one is called on a tail that is
 ;; certain to fail, which words the error exactly as the evaluator does. `error` and `str` never run: they
 ;; only give this branch the diverging type the call's result type needs.
-(def xa-rstl-apply-raise ()
+(def- xa-rstl-apply-raise ()
   (list '__xa_b_error
     (list '__xa_b_str (list '__xa_b_apply '__xa_b_list '__xa_rest_apply_tail))))
 
 ;; Wraps a lowered `apply` body in the proper-list guard, leaving a statically proven tail untouched.
-(def xa-rstl-apply-guard (body proper)
+(def- xa-rstl-apply-guard (body proper)
   (if proper
     body
     (list 'if (list 'xa-std-proper-list-p '__xa_rest_apply_tail) body (xa-rstl-apply-raise))))
 
 ;; Rewrites `(apply f a1 ... an L)` when every fixed argument is supplied syntactically: the surplus
 ;; leading arguments are appended in front of `L` to form the packed rest list.
-(def xa-rstl-apply-wide (shape lead k tail)
+(def- xa-rstl-apply-wide (shape lead k tail)
   (let* ((sp (xa-rstl-split lead k nil))
          (extra (cdr sp))
          (rst (if (null extra) tail (list '__xa_b_append (xa-rstl-pack extra) tail))))
     (xa-rstl-rebuild shape (xa-append-fast (car sp) (list rst)))))
 
 ;; Temporary name holding the i-th leading argument of a narrow `apply` rewrite.
-(def xa-rstl-tmp-sym (i)
+(def- xa-rstl-tmp-sym (i)
   (string-to-symbol (cat "__xa_rest_apply_a" (str i))))
 
 ;; Binds each leading `apply` argument to its own temporary, in source order, so hoisting the rest list
 ;; out in front of them cannot reorder their side effects.
-(def xa-rstl-apply-bnds (lead i acc)
+(def- xa-rstl-apply-bnds (lead i acc)
   (if (null (pairp lead))
     (reverse acc)
     (xa-rstl-apply-bnds (cdr lead) (+ i 1) (cons (list (xa-rstl-tmp-sym i) (car lead)) acc))))
 
 ;; The temporaries standing in for the leading `apply` arguments, in order.
-(def xa-rstl-apply-names (lead i acc)
+(def- xa-rstl-apply-names (lead i acc)
   (if (null (pairp lead))
     (reverse acc)
     (xa-rstl-apply-names (cdr lead) (+ i 1) (cons (xa-rstl-tmp-sym i) acc))))
 
 ;; Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
-(def xa-rstl-tail-sym (i)
+(def- xa-rstl-tail-sym (i)
   (if (= i 0) '__xa_rest_apply_tail (string-to-symbol (cat "__xa_rest_apply_t" (str i)))))
 
 ;; Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
-(def xa-rstl-step-cars (i n acc)
+(def- xa-rstl-step-cars (i n acc)
   (if (>= i n)
     (reverse acc)
     (xa-rstl-step-cars (+ i 1) n (cons (list '__xa_b_car (xa-rstl-tail-sym i)) acc))))
@@ -1822,7 +1822,7 @@
 ;; exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
 ;; `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
 ;; on an un-narrowed non-list tail inside dead branches.
-(def xa-rstl-apply-err-n (shape k got)
+(def- xa-rstl-apply-err-n (shape k got)
   (list '__xa_b_error
     (cat "Arity mismatch: "
       (cat (if (equal (car shape) "d") (str (cdr shape)) "function")
@@ -1833,7 +1833,7 @@
 
 ;; Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
 ;; variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
-(def xa-rstl-apply-short-loop (shape k nlead i acc)
+(def- xa-rstl-apply-short-loop (shape k nlead i acc)
   (if (< i 0)
     acc
     (let* ((ti (xa-rstl-tail-sym i))
@@ -1847,7 +1847,7 @@
 ;; the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
 ;; `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
 ;; plus the final packed rest list.
-(def xa-rstl-apply-narrow (shape lead need tail proper)
+(def- xa-rstl-apply-narrow (shape lead need tail proper)
   (let* ((nlead (xa-list-len lead))
          (bnds (xa-append-fast (xa-rstl-apply-bnds lead 0 nil)
                  (list (list '__xa_rest_apply_tail tail))))
@@ -1862,7 +1862,7 @@
 ;; A tail that is not statically a proper list is bound to a temporary and checked once before it is
 ;; sliced or forwarded: the packed call shape replaces the runtime `apply` op, so without that check a
 ;; non-list or dotted tail would silently land in the rest slot instead of raising.
-(def xa-rstl-mk-apply (shape args k rmap)
+(def- xa-rstl-mk-apply (shape args k rmap)
   (let* ((n (- (xa-list-len args) 1))
          (sp (xa-rstl-split args n nil))
          (lead (car sp))
@@ -1884,14 +1884,14 @@
            nil))))))
 
 ;; Packs a direct or `funcall` variadic call site from its rewritten argument list.
-(def xa-rstl-mk-call (shape args k)
+(def- xa-rstl-mk-call (shape args k)
   (let ((sp (xa-rstl-split args k nil)))
     (xa-rstl-rebuild shape (xa-append-fast (car sp) (list (xa-rstl-pack (cdr sp)))))))
 
 ;; Raises the diagnostic for a `&rest` function or lambda value that leaves the statically packable call
 ;; positions. Its compiled signature is the packed `fixed + 1` one, so letting the reference escape would
 ;; call it against the un-packed source shape.
-(def xa-rstl-escape-err ()
+(def- xa-rstl-escape-err ()
   (error
     (cat "Type error: a &rest function or lambda must be called directly, through funcall/apply, "
       "or bound by let/let*; it cannot escape as a value")))
@@ -1905,13 +1905,13 @@
 ;;; rewritten initializer back into its `__xa_uniq` tag.
 
 ;; Rewrites a list of expressions, then hands the rebuilt list to the frame on top of the stack.
-(def xa-rstl-list (xs rmap kstk)
+(def- xa-rstl-list (xs rmap kstk)
   (if (null (pairp xs))
     (xa-rstl-cont nil kstk)
     (xa-rstl-expr (car xs) rmap (cons (list 0 nil (cdr xs) rmap) kstk))))
 
 ;; Rewrites the callee of a `funcall`/`apply`, where a `&rest` lambda name or literal is a legal operand.
-(def xa-rstl-callee (e rmap kstk)
+(def- xa-rstl-callee (e rmap kstk)
   (cond
     ((symbolp e) (xa-rstl-cont e kstk))
     ((>= (xa-rstl-lam-ridx e) 0) (xa-rstl-lambda e rmap kstk))
@@ -1921,7 +1921,7 @@
 ;; The marker is validated here because stripping it runs before the typechecker sees the lambda. The
 ;; `-> RetType` and capability prefixes are spliced back untouched: a type expression is not an expression,
 ;; so walking it would pack or reject a type whose head happens to name a variadic function.
-(def xa-rstl-lambda (e rmap kstk)
+(def- xa-rstl-lambda (e rmap kstk)
   (let* ((ps (nth 1 e))
          (ridx (xa-rest-marker-idx ps 0))
          (_sh (if (< ridx 0) t (xa-chk-rest-tail (xa-nth-cdr-safe (+ ridx 1) ps))))
@@ -1934,14 +1934,14 @@
       (cons (list 1 pre) kstk))))
 
 ;; The `n`-th tail of a list, or `nil` when the list is shorter (used to reach a `&rest` tail).
-(def xa-nth-cdr-safe (n xs)
+(def- xa-nth-cdr-safe (n xs)
   (cond
     ((<= n 0) xs)
     ((pairp xs) (xa-nth-cdr-safe (- n 1) (cdr xs)))
     (t nil)))
 
 ;; Rewrites `let`/`let*` bindings left to right, threading `&rest` lambda bindings into the body scope.
-(def xa-rstl-let (hd bnds body rmap-init rmap-body star kstk)
+(def- xa-rstl-let (hd bnds body rmap-init rmap-body star kstk)
   (if (null (pairp bnds))
     (xa-rstl-list body rmap-body (cons (list 1 (list hd nil)) kstk))
     (let ((b0 (car bnds)))
@@ -1952,7 +1952,7 @@
 
 ;; Unwraps the `__xa_uniq` tag the macro rewriter puts around a typed `let`/`let*` initializer, returning
 ;; the initializer it wraps or `nil` when the expression is not such a wrapper.
-(def xa-rstl-uniq-inner (e)
+(def- xa-rstl-uniq-inner (e)
   (if (and (pairp e) (xa-asm-proper-list-p e) (symbolp (car e))
         (equal (str (car e)) "__xa_uniq")
         (equal (xa-list-len e) 4))
@@ -1961,13 +1961,13 @@
 
 ;; Fixed-parameter count a `let`/`let*` initializer declares, seen through the `__xa_uniq` tag a typed
 ;; binder adds, or `-1` when the initializer is not a `&rest` lambda.
-(def xa-rstl-init-ridx (e)
+(def- xa-rstl-init-ridx (e)
   (let ((k (xa-rstl-lam-ridx e)))
     (if (>= k 0) k (xa-rstl-lam-ridx (xa-rstl-uniq-inner e)))))
 
 ;; Rewrites a `let` binding initializer, where a `&rest` lambda literal is a legal right-hand side, both
 ;; bare and inside the `__xa_uniq` tag a typed binder wraps it in.
-(def xa-rstl-init (e rmap kstk)
+(def- xa-rstl-init (e rmap kstk)
   (let ((inner (xa-rstl-uniq-inner e)))
     (cond
       ((>= (xa-rstl-lam-ridx e) 0) (xa-rstl-lambda e rmap kstk))
@@ -1978,7 +1978,7 @@
 
 ;; Binds one `let`/`let*` variable in the body scope: a `&rest` lambda initializer records its fixed
 ;; count so its call sites pack, every other initializer only shadows the name.
-(def xa-rstl-bind-var (bvar k rmap)
+(def- xa-rstl-bind-var (bvar k rmap)
   (let ((nm (xa-chk-binder-name bvar)))
     (cond
       ((null nm) rmap)
@@ -1986,7 +1986,7 @@
       (t (xa-rstl-mask (str nm) rmap)))))
 
 ;; Rewrites `case` clause bodies, keeping each clause's datum head intact.
-(def xa-rstl-case-cls (pfx done todo rmap kstk)
+(def- xa-rstl-case-cls (pfx done todo rmap kstk)
   (if (null (pairp todo))
     (xa-rstl-cont (xa-append-fast pfx (reverse done)) kstk)
     (let ((cl (car todo)))
@@ -1996,7 +1996,7 @@
           (cons (list 5 pfx done (cdr todo) rmap (car cl)) kstk))))))
 
 ;; Rewrites `cond` clauses, where the test and every body form is an ordinary expression.
-(def xa-rstl-cond-cls (pfx done todo rmap kstk)
+(def- xa-rstl-cond-cls (pfx done todo rmap kstk)
   (if (null (pairp todo))
     (xa-rstl-cont (xa-append-fast pfx (reverse done)) kstk)
     (let ((cl (car todo)))
@@ -2005,7 +2005,7 @@
         (xa-rstl-list cl rmap (cons (list 7 pfx done (cdr todo) rmap) kstk))))))
 
 ;; Fixed-parameter count of a `funcall`/`apply` callee expression, or `-1` when it is not variadic.
-(def xa-rstl-callee-k (e rmap)
+(def- xa-rstl-callee-k (e rmap)
   (cond
     ((symbolp e) (xa-rstl-k (xa-rstl-get (str e) rmap)))
     ((pairp e) (xa-rstl-lam-ridx e))
@@ -2013,7 +2013,7 @@
 
 ;; Call shape a rewritten variadic callee rebuilds into: a direct call for a module function named by a
 ;; symbol, otherwise a shadow-proof `funcall` on the closure value.
-(def xa-rstl-callee-shape (orig rewritten rmap)
+(def- xa-rstl-callee-shape (orig rewritten rmap)
   (let ((ent (if (symbolp orig) (xa-rstl-get (str orig) rmap) nil)))
     (if (and (symbolp orig) (not (null ent)) (null (cdr ent)))
       (cons "d" orig)
@@ -2021,7 +2021,7 @@
 
 ;; Rejects a `&rest` function used as a `->>` pipeline step, where the threaded value would silently
 ;; become one more fixed argument instead of a packed rest element.
-(def xa-rstl-thread-chk (steps rmap)
+(def- xa-rstl-thread-chk (steps rmap)
   (if (null (pairp steps))
     t
     (let* ((s (car steps))
@@ -2036,7 +2036,7 @@
 ;; Rewrites one expression, packing every statically known variadic call site it contains. A `&rest`
 ;; lambda literal in head position is an immediate application, so it packs like a `funcall` instead of
 ;; being walked as an escaping operand.
-(def xa-rstl-expr (e rmap kstk)
+(def- xa-rstl-expr (e rmap kstk)
   (cond
     ((symbolp e)
      (if (>= (xa-rstl-k (xa-rstl-get (str e) rmap)) 0)
@@ -2052,7 +2052,7 @@
 
 ;; True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
 ;; `funcall` or `apply` names that value instead of the builtin.
-(def xa-rstl-shadowed-p (nm rmap)
+(def- xa-rstl-shadowed-p (nm rmap)
   (not (null (xa-sb-get nm rmap))))
 
 ;; Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms
@@ -2061,7 +2061,7 @@
 ;; function masked by `xa-rstl-mask-user-builtins`) names that value, not the builtin: the call is an
 ;; ordinary call whose operands are all ordinary arguments, so a `&rest` name among them escapes exactly
 ;; as it would into any other function.
-(def xa-rstl-form (hd hn args rmap kstk)
+(def- xa-rstl-form (hd hn args rmap kstk)
   (cond
     ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-rstl-cont (cons hd args) kstk))
     ((equal hn "lambda")
@@ -2092,7 +2092,7 @@
          (xa-rstl-list args rmap (cons (list 3 (cons "d" hd) k nil rmap) kstk)))))))
 
 ;; Continuation handler rebuilding each rewritten form and packing the variadic call sites.
-(def xa-rstl-cont (val kstk)
+(def- xa-rstl-cont (val kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
@@ -2143,14 +2143,14 @@
          (xa-rstl-cont (xa-append-fast (nth 1 fr) (cons val (nth 2 fr))) rem))))))
 
 ;; Rewrites one top-level expression or function body form list.
-(def xa-rstl-body (body rmap)
+(def- xa-rstl-body (body rmap)
   (xa-rstl-list body rmap nil))
 
 ;; Collects variadic functions as rest-map entries keyed by function name, reading the fixed-parameter
 ;; counts `xa-scan-record-rest` (own definitions) and `xa-xif-apply-sig-if` (imported sibling signatures)
 ;; stored under `" ?rest:<name>"`. A name already in `acc` that carries no entry is masked, so a local
 ;; non-variadic definition shadows a same-named imported variadic one instead of packing its call sites.
-(def xa-rstl-collect (names st0 acc)
+(def- xa-rstl-collect (names st0 acc)
   (if (null names)
     acc
     (let* ((fn (car names))
@@ -2184,7 +2184,7 @@
 ;; even inside a `quote` or `#(...)` sub-template (`` `#(,x) `` and `` `(quote ,x) `` both evaluate `x`), so
 ;; nothing in the template is skipped as a datum: every atom is tested, and nested lists and raw vectors wait on
 ;; the template's own worklist `qs`. A `&rest` symbol that is only template data is a harmless false positive.
-(def xa-rstl-has-rest-qq (e qs stk)
+(def- xa-rstl-has-rest-qq (e qs stk)
   (cond
     ((pairp e)
      (let ((a (car e)))
@@ -2200,7 +2200,7 @@
 ;; Walks the clauses of a `case` form for `xa-rstl-has-rest-loop`, mirroring `xa-rstl-case-cls`: a clause head
 ;; is a datum, possibly the symbol `quote` (a clause written `'(...)` matches the symbol `quote`), so only that
 ;; head is skipped and every body form is pushed as code instead of the clause being skipped as a quoted list.
-(def xa-rstl-has-rest-case (cls stk)
+(def- xa-rstl-has-rest-case (cls stk)
   (cond
     ((null (pairp cls)) (if (eq cls '&rest) t (xa-rstl-has-rest-loop stk)))
     ((pairp (car cls)) (xa-rstl-has-rest-case (cdr cls) (xa-tgx-push-elems (cdr (car cls)) stk)))
@@ -2209,7 +2209,7 @@
 
 ;; Walks one list spine for `xa-rstl-has-rest-loop`: an atom element or dotted tail is tested on the spot and
 ;; every nested list is pushed for the outer loop.
-(def xa-rstl-has-rest-spine (e stk)
+(def- xa-rstl-has-rest-spine (e stk)
   (cond
     ((pairp e)
      (let ((a (car e)))
@@ -2221,12 +2221,12 @@
     (t (xa-rstl-has-rest-loop stk))))
 
 ;; True for a `(quote ...)` or `(__xa_vec_lit ...)` literal, whose contents are data rather than code.
-(def xa-rstl-datum-form-p (e)
+(def- xa-rstl-datum-form-p (e)
   (let ((h (car e)))
     (or (eq h 'quote) (eq h '__xa_vec_lit))))
 
 ;; True when any function body or top-level form still contains a `&rest` lambda.
-(def xa-rstl-any-lam-rest-p (names funs tops)
+(def- xa-rstl-any-lam-rest-p (names funs tops)
   (cond
     ((xa-rstl-has-rest-loop tops) t)
     ((null names) nil)
@@ -2238,7 +2238,7 @@
 
 ;; Lowers one function record: compiled parameters lose the `&rest` marker, the recorded arity becomes
 ;; `fixed + 1`, and the body's variadic call sites pack their extra arguments.
-(def xa-rstl-fn-loop (names funs rmap)
+(def- xa-rstl-fn-loop (names funs rmap)
   (if (null names)
     funs
     (let* ((fn (car names))
@@ -2252,7 +2252,7 @@
 
 ;; Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
 ;; own rest-map entry).
-(def xa-rstl-mask-user-name (nm funs globs rmap)
+(def- xa-rstl-mask-user-name (nm funs globs rmap)
   (if (and (or (xa-sb-has-p nm funs) (xa-sb-has-p nm globs)) (null (xa-rstl-get nm rmap)))
     (xa-rstl-mask nm rmap)
     rmap))
@@ -2260,7 +2260,7 @@
 ;; Rest map the rewrite runs with: a module function or global named `list`, `apply` or `funcall` shadows
 ;; the builtin, so the name is masked. `xa-rstl-tail-proper-p` then stops taking a `(list ...)` tail of
 ;; `apply` as a proven proper list, and a call through a user `apply`/`funcall` is an ordinary call.
-(def xa-rstl-mask-user-builtins (funs globs rmap)
+(def- xa-rstl-mask-user-builtins (funs globs rmap)
   (xa-rstl-mask-user-name "funcall" funs globs
     (xa-rstl-mask-user-name "apply" funs globs (xa-rstl-mask-user-name "list" funs globs rmap))))
 
@@ -2308,7 +2308,7 @@
           (xa-chk-trait-args (cdr args) rem))))))
 
 ;; Counts the `!`-prefixed effect parameters of one declaration's type-parameter list.
-(def xa-gtyp-ev-neff (tps n)
+(def- xa-gtyp-ev-neff (tps n)
   (if (null (pairp tps))
     n
     (xa-gtyp-ev-neff (cdr tps)
@@ -2322,7 +2322,7 @@
 ;; Folds one normalized operand base into the exactness class of an arithmetic or comparison call: `exact` while
 ;; every known operand is `i64`/`int`, `f64` while every one is `f64`, nil while none is known, and `bad` on a
 ;; `num` operand or an exact-with-float mix, both of which the runtime, `alien-verify` and Lean 4 reject.
-(def xa-num-exact-join (acc t0)
+(def- xa-num-exact-join (acc t0)
   (cond
     ((eq acc 'bad) 'bad)
     ((equal t0 "num") 'bad)
@@ -2331,7 +2331,7 @@
     (t acc)))
 
 ;; The one diagnostic both passes raise when an arithmetic or comparison call mixes exactness.
-(def xa-num-exact-err (fname hn)
+(def- xa-num-exact-err (fname hn)
   (error (cat "Type error in " (cat fname (cat ": operands of " (cat hn " must be all exact integers or all f64"))))))
 
 ;; Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
@@ -2348,7 +2348,7 @@
     (if (equal hn "=") dyn (xa-gtyp-chk-num-args hn args state dyn))))
 
 ;; Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization.
-(def xa-typ-num-fold (args env state acc)
+(def- xa-typ-num-fold (args env state acc)
   (if (null (pairp args))
     acc
     (xa-typ-num-fold (cdr args) env state

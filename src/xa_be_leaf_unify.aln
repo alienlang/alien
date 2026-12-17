@@ -364,15 +364,15 @@
         (xa-be-leaf-rw-uf-bind pn (xa-be-leaf-rw-vname arg) arg ds1) (cons pn pns)))))
 (def- xa-be-leaf-ub-r10s-flat-pns (pns ds sm)
   (if (null pns) sm
-    (let* ((pn (car pns)) (r (xa-be-leaf-rw-uf-res-op (list 'var pn) ds)))
+    (let* ((pn (car pns)) (r (xa-be-leaf-rw-uf-res-op (xa-air-vop pn) ds)))
       (xa-be-leaf-ub-r10s-flat-pns (cdr pns) (nth 1 r) (put sm pn (nth 0 r))))))
 (def- xa-be-leaf-ub-r10s-clr-ops-map (os clrs acc)
   (cond ((null os) (reverse acc))
     ((and (pairp (car os)) (eq (car (car os)) 'blk-ref) (has clrs (nth 1 (car os))))
-     (xa-be-leaf-ub-r10s-clr-ops-map (cdr os) clrs (cons (list 'blk-ref (nth 1 (car os)) nil) acc)))
+     (xa-be-leaf-ub-r10s-clr-ops-map (cdr os) clrs (cons (xa-air-bref0 (nth 1 (car os))) acc)))
     ((and (pairp (car os)) (eq (car (car os)) 'sw-arm) (pairp (nth 2 (car os))) (has clrs (nth 1 (nth 2 (car os)))))
      (xa-be-leaf-ub-r10s-clr-ops-map (cdr os) clrs
-       (cons (list 'sw-arm (nth 1 (car os)) (list 'blk-ref (nth 1 (nth 2 (car os))) nil)) acc)))
+       (cons (list 'sw-arm (nth 1 (car os)) (xa-air-bref0 (nth 1 (nth 2 (car os))))) acc)))
     (t (xa-be-leaf-ub-r10s-clr-ops-map (cdr os) clrs (cons (car os) acc)))))
 (def- xa-be-leaf-ub-r10s-multi-flush (ref clrs ds pns rp vb vb-chg log)
   (if (fx= (map-len clrs) 0) ref
@@ -1414,7 +1414,7 @@
 (def- xa-be-leaf-ub-val-dsts (is acc)
   (if (null is) acc (xa-be-leaf-ub-val-dsts (cdr is) (xa-be-leaf-ub-val-names (xa-air-inst-dsts (car is)) acc))))
 (def- xa-be-leaf-ub-names-fx-p (ref an bn ns)
-  (cond ((null ns) t) ((or (xa-be-leaf-iv-z (xa-be-leaf-rw-av an bn (list 'var (car ns))))
+  (cond ((null ns) t) ((or (xa-be-leaf-iv-z (xa-be-leaf-rw-av an bn (xa-air-vop (car ns))))
              (xa-be-leaf-ub-ro-val-p ref an (car ns)))
          (xa-be-leaf-ub-names-fx-p ref an bn (cdr ns)))
         (t nil)))

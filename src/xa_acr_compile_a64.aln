@@ -645,7 +645,7 @@
             (xa-acr-a64-max-frame mf ir-list) sv-m))))))
 
 ;; Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.
-(def xa-acr-a64-par-compile-user-chunk (task)
+(def- xa-acr-a64-par-compile-user-chunk (task)
   (let* ((base-id (nth 0 task))
          (chunk-funcs (nth 1 task))
          (cmod (nth 2 task))
@@ -934,7 +934,7 @@
 
 ;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
 ;; which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
-(def xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
+(def- xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
   (cond
     ((not gate-p) ir)
     ((null ir) (reverse acc))

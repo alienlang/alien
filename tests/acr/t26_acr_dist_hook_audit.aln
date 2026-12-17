@@ -95,9 +95,14 @@
   (let ((t0 (sys-time-ns)))
     (if (fx= t0 0) 0 (fx+ fd 1))))
 
-;; Phase 1: the call must run the function's own body.
+;; Ordinary function whose `__acr_rt_` suffix contains table delimiters (`:` and `|`), ensuring hook-table lookup rejects it.
+(def- __acr_rt_link:a1|unlink:a1|pid_alive ((x i64)) -> i64
+  (fx+ x 1))
+
+;; Phase 1: ordinary functions whose names mimic hooks must run their own bodies.
 (def- phase-suffix-name () !io
-  (assert-ok "suffix-name: ordinary call" (equal (my__acr_rt_tcp_close 41) 42)))
+  (assert-ok "suffix-name: ordinary call" (equal (my__acr_rt_tcp_close 41) 42))
+  (assert-ok "delim-name: ordinary call" (equal (__acr_rt_link:a1|unlink:a1|pid_alive 41) 42)))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 2: pre-listen pids stay local after node-listen

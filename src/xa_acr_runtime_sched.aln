@@ -965,101 +965,11 @@
 
 ;; Build the YIELD_PARK / YIELD_PARK_RECV commit, TC/stack detachment, and Dekker lane recheck.
 (def- xa-acr-rt-sched-worker-park ()
-  `(let* ((park_dl i64 (@l (+ atc 122936) 0))
-          (stk_c i64 (@l act 40)) (ssz_c i64 (@l act 48))
-          (detach i64 (if (and (== yk 6)
-                               (!= (@gla "acr_slab_enabled") 0)
-                               (!= stk_c 0))
-                        (if (and (> (@gl "acr_tc_attached")
-                                    (@gl "acr_tc_eff_cap"))
-                                 (== (@la act 168) 0)
-                                 (== (shr (@la act 152) 48) 0)
-                                 (!= (@la act 192) 2)
-                                 (!= (call "rt_acr_tc_clean" atc) 0))
-                          1 0)
-                        0))
-          (b i64 (+ (+ stk_c (@l act 48)) 2560)) (blk_c i64 (@l act 248))
-          (sdet i64 0))
-    ;; Transfer live send-cache pin to worker send cache before detaching TC so fan-in stays hot.
-    (if (!= detach 0)
-      (let ((sc_act i64 (@l (+ atc 122944) 0))
-            (sc_lid i64 (@l (+ atc 122952) 0)))
-        (if (!= sc_act 0)
-          (progn
-            (@s (+ atc 122944) 0 0) (@s (+ atc 122952) 0 0)
-            (if (and (!= sc_act act) (!= (@la sc_act 88) 0))
-              (call-void "rt_acr_wsc_set" w sc_act sc_lid) (call-void "rt_acr_desc_release" sc_act))))))
-    (if (and (!= detach 0) (== blk_c 0)) (set! blk_c (call "rt_acr_park_evac_direct" act atc)))
-    (if (and (!= detach 0) (!= blk_c 0)) (set! sdet (call "rt_acr_stk_detach" act atc blk_c)))
-    (if (and (!= detach 0) (== sdet 0)) (call-void "rt_acr_tc_snapshot" atc b 0))
-    (let ((mlk i64 (+ act 64))
-          (wake_p i64 0))
-      ;; Strict lock order: act.mbox_lock -> w.lock.
-      (@spin mlk)
-      (if (!= detach 0) (@s act 32 0)) (if (!= sdet 0) (@s act 40 0))
-      (let* ((gh i64 (@la act 152))
-             (ready i64 (if (or (!= (@l act 168) 0)
-                                (!= (shr gh 48) 0)
-                                (== (@la act 192) 2)) 1 0)))
-        (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (@l act 144) 0))
-          (progn
-            (@s act 128 0) (@s act 120 (+ (@l act 120) 1))
-            ;; Unarmed actors (gh == 0) publish state 4 with plain store-rel; armed ones Dekker-recheck glane.
-            (if (== gh 0)
-              (@sr act 16 4)
-              (progn
-                (xchg i64 (i64->ptr act) 16 4)
-                (if (!= (shr (@la act 152) 48) 0)
-                  (if (== sim 0)
-                    (progn
-                      (@s act 16 0) ,(xa-acr-cl-push-form 'w 'act nil)
-                      (set! wake_p 1))
-                    (progn
-                      (@spin w)
-                      (@s act 16 0) (call-void "rt_acr_runq_push_locked" w act)
-                      (if (!= (@l w 8) (@l w 16)) (set! wake_p 1)) (@unspin w)))))))
-          (if (and (!= ready 0) (== (@l act 144) 0) (== sim 0))
-            (progn
-              (@s act 16 0) (@s act 128 0)
-              ,(xa-acr-cl-push-form 'w 'act nil)
-              (set! wake_p 1))
-            (progn
-              (@spin w)
-              (if (!= ready 0)
-                (progn
-                  (call-void "rt_acr_timer_remove_locked" w act) (@s act 16 0)
-                  (@s act 128 0)
-                  (if (== sim 0)
-                    ,(xa-acr-cl-push-form 'w 'act t)
-                    (call-void "rt_acr_runq_push_locked" w act)) (let ((wp_cl i64 0))
-                    ,(xa-acr-cl-len-set-form 'w 'wp_cl)
-                    (if (or (!= (@l w 8) (@l w 16)) (> wp_cl 1)) (set! wake_p 1))))
-                (progn
-                  (@s act 120 (+ (@l act 120) 1))
-                  (let ((gl_hit i64 0))
-                    (if (== gh 0)
-                      (@sr act 16 4)
-                      (progn
-                        (xchg i64 (i64->ptr act) 16 4)
-                        (if (!= (shr (@la act 152) 48) 0) (set! gl_hit 1))))
-                    (if (or (!= gl_hit 0) (== (call "rt_acr_park_timer_locked" w act park_dl) 0))
-                      (progn
-                        (call-void "rt_acr_timer_remove_locked" w act) (@s act 16 0)
-                        (@s act 128 0)
-                        (if (== sim 0)
-                          ,(xa-acr-cl-push-form 'w 'act t)
-                          (call-void "rt_acr_runq_push_locked" w act)) (let ((wp_cl2 i64 0))
-                          ,(xa-acr-cl-len-set-form 'w 'wp_cl2)
-                          (if (or (!= (@l w 8) (@l w 16)) (> wp_cl2 1)) (set! wake_p 1))))))))
-              (@unspin w)))))
-      (@unspin mlk)
-      (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
-      (if (!= sdet 0)
-        (let ((cn i64 (+ b 896)))
-          (call-void "rt_acr_free_actor_region" stk_c 0 cn
-            (+ cn (@gla "acr_nursery_bytes"))
-            ssz_c)))
-      (if (!= wake_p 0) (call-void "rt_acr_wake_sleeping_peer" w)))))
+  (xa-air-rt-tmpl-p
+    "(let* ((park_dl i64 (@l (+ atc 122936) 0)) (stk_c i64 (@l act 40)) (ssz_c i64 (@l act 48)) (detach i64 (if (and (== yk 6) (!= (@gla \"acr_slab_enabled\") 0) (!= stk_c 0)) (if (and (> (@gl \"acr_tc_attached\") (@gl \"acr_tc_eff_cap\")) (== (@la act 168) 0) (== (shr (@la act 152) 48) 0) (!= (@la act 192) 2) (!= (call \"rt_acr_tc_clean\" atc) 0)) 1 0) 0)) (b i64 (+ (+ stk_c (@l act 48)) 2560)) (blk_c i64 (@l act 248)) (sdet i64 0)) (if (!= detach 0) (let ((sc_act i64 (@l (+ atc 122944) 0)) (sc_lid i64 (@l (+ atc 122952) 0))) (if (!= sc_act 0) (progn (@s (+ atc 122944) 0 0) (@s (+ atc 122952) 0 0) (if (and (!= sc_act act) (!= (@la sc_act 88) 0)) (call-void \"rt_acr_wsc_set\" w sc_act sc_lid) (call-void \"rt_acr_desc_release\" sc_act)))))) (if (and (!= detach 0) (== blk_c 0)) (set! blk_c (call \"rt_acr_park_evac_direct\" act atc))) (if (and (!= detach 0) (!= blk_c 0)) (set! sdet (call \"rt_acr_stk_detach\" act atc blk_c))) (if (and (!= detach 0) (== sdet 0)) (call-void \"rt_acr_tc_snapshot\" atc b 0)) (let ((mlk i64 (+ act 64)) (wake_p i64 0)) (@spin mlk) (if (!= detach 0) (@s act 32 0)) (if (!= sdet 0) (@s act 40 0)) (let* ((gh i64 (@la act 152)) (ready i64 (if (or (!= (@l act 168) 0) (!= (shr gh 48) 0) (== (@la act 192) 2)) 1 0))) (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (@l act 144) 0)) (progn (@s act 128 0) (@s act 120 (+ (@l act 120) 1)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (if (== sim 0) (progn (@s act 16 0) $p0 (set! wake_p 1)) (progn (@spin w) (@s act 16 0) (call-void \"rt_acr_runq_push_locked\" w act) (if (!= (@l w 8) (@l w 16)) (set! wake_p 1)) (@unspin w))))))) (if (and (!= ready 0) (== (@l act 144) 0) (== sim 0)) (progn (@s act 16 0) (@s act 128 0) $p0 (set! wake_p 1)) (progn (@spin w) (if (!= ready 0) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) (let ((wp_cl i64 0)) $l1 (if (or (!= (@l w 8) (@l w 16)) (> wp_cl 1)) (set! wake_p 1)))) (progn (@s act 120 (+ (@l act 120) 1)) (let ((gl_hit i64 0)) (if (== gh 0) (@sr act 16 4) (progn (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (set! gl_hit 1)))) (if (or (!= gl_hit 0) (== (call \"rt_acr_park_timer_locked\" w act park_dl) 0)) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 16 0) (@s act 128 0) (if (== sim 0) $p1 (call-void \"rt_acr_runq_push_locked\" w act)) (let ((wp_cl2 i64 0)) $l2 (if (or (!= (@l w 8) (@l w 16)) (> wp_cl2 1)) (set! wake_p 1)))))))) (@unspin w))))) (@unspin mlk) (if (!= detach 0) (call-void \"rt_acr_tc_put\" atc)) (if (!= sdet 0) (let ((cn i64 (+ b 896))) (call-void \"rt_acr_free_actor_region\" stk_c 0 cn (+ cn (@gla \"acr_nursery_bytes\")) ssz_c))) (if (!= wake_p 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"
+    "$p0 $p1 $l1 $l2"
+    (list (xa-acr-cl-push-form 'w 'act nil) (xa-acr-cl-push-form 'w 'act t)
+          (xa-acr-cl-len-set-form 'w 'wp_cl) (xa-acr-cl-len-set-form 'w 'wp_cl2))))
 
 ;; Build the context switch and post-switch yield handling.
 (def- xa-acr-rt-sched-worker-dispatch ()

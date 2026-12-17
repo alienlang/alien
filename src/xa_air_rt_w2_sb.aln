@@ -73,16 +73,11 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Tail-recursively flattens reversed routine-group lists while preserving routine order.
-(def xa-air-rt-w2s-concat-rev (rev-lists acc)
+(def- xa-air-rt-w2s-concat-rev (rev-lists acc)
   (if (null rev-lists)
     acc
     (xa-air-rt-w2s-concat-rev (cdr rev-lists)
       (xa-obj-wasm-bs (reverse (car rev-lists)) acc))))
-
-;; Concatenates a list of routine-form lists in order; each shard-local part aggregator uses it to splice
-;; per-part `def-` helpers back into one bundle `equal` to the original single quoted list.
-(def xa-air-rt-w2s-concat (parts)
-  (xa-air-rt-w2s-concat-rev (reverse parts) nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 2 Sandbox Static Data Forms
@@ -1498,27 +1493,27 @@
   (xa-air-rt-w2s-qsp-g-1))
 
 ;; Public export returning Wave 2 isolate codec Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-iso-codec-routines ()
+(def- xa-air-rt-w2s-iso-codec-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-ic-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 isolate lifecycle Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-iso-routines ()
+(def- xa-air-rt-w2s-iso-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-iso-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 sandbox JIT helper Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-jit-helpers ()
+(def- xa-air-rt-w2s-jit-helpers ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-jit-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 sandbox pool Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-pool-routines ()
+(def- xa-air-rt-w2s-pool-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-pool-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 nursery THP Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-nursery-thp-routines ()
+(def- xa-air-rt-w2s-nursery-thp-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-thp-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Public export returning Wave 2 qs prefault Alien-S v2 routines (eagerly expanded).
-(def xa-air-rt-w2s-qs-prefault-routines ()
+(def- xa-air-rt-w2s-qs-prefault-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w2s-qsp-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------

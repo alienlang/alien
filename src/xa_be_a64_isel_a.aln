@@ -7,7 +7,7 @@
 ;;; ============================================================================
 
 ;; Save callee-saved root GPRs into counted GC slots, pairing adjacent slots into `stp-off` when in simm7 range.
-(def xa-be-a64-save-regs-onto-gc (regs idx st)
+(def- xa-be-a64-save-regs-onto-gc (regs idx st)
   (if (null regs)
     st
     (let ((rid0 (xa-be-a64-gpr-id (car regs)))
@@ -43,7 +43,7 @@
   (xa-be-a64-init-nil-slots-loop-reg 16 idx lim st))
 
 ;; Fill aligned runs of four counted root slots with one pair of 128-bit nil vectors.
-(def xa-be-a64-init-nil-quads (idx end st)
+(def- xa-be-a64-init-nil-quads (idx end st)
   (if (fx>= idx end)
     st
     (let ((off (xa-be-a64-gc-slot-off (fx+ idx 3))))
@@ -116,7 +116,7 @@
           (xa-be-a64-emit-load-off wk r0 29 off0 17 st))))))
 
 ;; When `(prof-fid N)` is set, increment `xpc_N_c` and record entry `CNTVCT_EL0` counter in the frame.
-(def xa-be-a64-emit-prof-entry (fr st)
+(def- xa-be-a64-emit-prof-entry (fr st)
   (let ((fid (xa-be-a64-fr-prof-fid fr)))
     (if (null fid)
       st
@@ -161,7 +161,7 @@
         (xa-be-a64-fn-entry-aliases (cdr attrs) acc)))))
 
 ;; Emit label definitions for all extra function entry aliases.
-(def xa-be-a64-emit-entry-aliases (aliases st)
+(def- xa-be-a64-emit-entry-aliases (aliases st)
   (if (null aliases)
     st
     (xa-be-a64-emit-entry-aliases (cdr aliases) (xa-be-a64-emit (list 'lbl (car aliases)) st))))
@@ -360,7 +360,7 @@
              (if (null loc) extras (cons (list eidx rk loc) extras)))))))))
 
 ;; Load each overflow parameter from `[x28 + 512 + 8*eidx]` into its allocated GPR, FPR, or stack slot.
-(def xa-be-a64-load-extra-params-loop (extras fr st)
+(def- xa-be-a64-load-extra-params-loop (extras fr st)
   (if (null extras)
     st
     (let* ((it (car extras))
@@ -690,14 +690,14 @@
     (t nil)))
 
 ;; Check whether an integer immediate encodes directly in a single `cmp-i`/`cmn-i`/`cmp-i12`/`cmn-i12` instruction.
-(def xa-be-a64-cmp-imm-fits-p (v)
+(def- xa-be-a64-cmp-imm-fits-p (v)
   (and (numberp v) (not (f64p v))
        (or (and (>= v -4095) (<= v 4095))
            (and (>= v -16773120) (<= v 16773120)
                 (fx= (mod (if (< v 0) (- 0 v) v) 4096) 0)))))
 
 ;; Emit a single-instruction `cmp-i`/`cmn-i`/`cmp-i12`/`cmn-i12` comparing GPR `rn` with immediate `v`, or nil.
-(def xa-be-a64-mk-cmp-imm (rn v)
+(def- xa-be-a64-mk-cmp-imm (rn v)
   (cond
     ((and (>= v 0) (<= v 4095)) (list 'cmp-i rn v))
     ((and (< v 0) (>= v -4095)) (list 'cmn-i rn (- 0 v)))
@@ -721,7 +721,7 @@
     (cons cc st1)))
 
 ;; Emit an integer comparison (`cmp-i`/`cmn-i`/`cmp-i12`/`cmn-i12`, or `cmp-r`) into NZCV flags without clobbering live vregs.
-(def xa-be-a64-emit-cmp-flags (forbid op-a op-b loc-map vmap fr data-map st)
+(def- xa-be-a64-emit-cmp-flags (forbid op-a op-b loc-map vmap fr data-map st)
   (let* ((a-var-p (eq (xa-air-v-op-tag op-a) 'var))
          (b-var-p (eq (xa-air-v-op-tag op-b) 'var))
          (a-xloc (if a-var-p (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr) nil))
@@ -962,11 +962,11 @@
          (xa-be-a64-store-gpr dst-xloc rd))))))
 
 ;; Verify one GPR id is a valid non-scratch register (`0..30` excluding `x16`/`x17`) for register-offset loads/stores.
-(def xa-be-a64-reg-ok-p (r)
+(def- xa-be-a64-reg-ok-p (r)
   (and (fx>= r 0) (fx<= r 30) (not (fx= r 16)) (not (fx= r 17))))
 
 ;; Emit one register-offset load `[base, idx, LSL #scale]` into `dst-xloc` (supporting GPR, FP, b1, and signed/unsigned widths).
-(def xa-be-a64-emit-regoff-load (dst-xloc mty zext-p base idx sbit fr st)
+(def- xa-be-a64-emit-regoff-load (dst-xloc mty zext-p base idx sbit fr st)
   (cond
     ((or (equal mty "f64") (equal mty "f32"))
      (let ((dx (xa-be-a64-op-fpr-id dst-xloc))
@@ -1078,7 +1078,7 @@
   (xa-be-a64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
 ;; Load an operand into an FPR using `tmp-gpr` for constants, narrowing f64 immediates via `fcvt-sd` for f32.
-(def xa-be-a64-load-op-fpr-typed-with-tmp (op ety freg tmp-gpr loc-map vmap fr data-map st)
+(def- xa-be-a64-load-op-fpr-typed-with-tmp (op ety freg tmp-gpr loc-map vmap fr data-map st)
   (let ((st1 (xa-be-a64-load-op-fpr-with-tmp op freg tmp-gpr loc-map vmap fr data-map st)))
     (if (and (equal ety "f32") (not (eq (xa-air-v-op-tag op) 'var)))
       (xa-be-a64-emit (list 'fcvt-sd freg freg) st1)
@@ -1328,7 +1328,7 @@
         (xa-be-a64-load-gpr tmp1 t0 s5)))))
 
 ;; Extract an i32-bounded immediate displacement for indexed addressing, or nil if dynamic.
-(def xa-be-a64-disp-imm (op-disp)
+(def- xa-be-a64-disp-imm (op-disp)
   (cond
     ((null op-disp) 0)
     ((and (eq (xa-air-v-op-tag op-disp) 'imm-i)
@@ -1337,12 +1337,12 @@
     (t nil)))
 
 ;; Verify base and index GPRs are valid non-scratch registers (0..30 excluding x16/x17) for register-offset loads/stores.
-(def xa-be-a64-reg-off-regs-ok-p (bg ig)
+(def- xa-be-a64-reg-off-regs-ok-p (bg ig)
   (and (fx>= bg 0) (fx<= bg 30) (not (fx= bg 16)) (not (fx= bg 17))
        (fx>= ig 0) (fx<= ig 30) (not (fx= ig 16)) (not (fx= ig 17))))
 
 ;; Return the natural byte width (1, 2, 4, or 8) of an AIR scalar memory type.
-(def xa-be-a64-mty-access-size (mty)
+(def- xa-be-a64-mty-access-size (mty)
   (cond
     ((or (equal mty "f64") (equal mty "i64") (equal mty "val") (equal mty "ptr")) 8)
     ((or (equal mty "f32") (equal mty "i32")) 4)
@@ -1538,7 +1538,7 @@
   (if (fx> (vec-len ctx) 10) (get (at ctx 10) ipos) nil))
 
 ;; Find the highest raw save slot index across one cold-safepoint position's save entries, at least `mx`.
-(def xa-be-a64-pairs-max-raw (pairs mx)
+(def- xa-be-a64-pairs-max-raw (pairs mx)
   (cond
     ((null pairs) mx)
     ((xa-air-ra-raw-slot-p (nth 1 (car pairs)))
@@ -1592,7 +1592,7 @@
     (list (nth 0 st) (xa-be-a64-emit-csp-saves-cold-onto saves fr (nth 1 st)) (nth 2 st))))
 
 ;; Emit cold-path reloads followed by GC-save-slot nil scrubbing onto codegen state.
-(def xa-be-a64-emit-csp-restores-cold (saves fr st)
+(def- xa-be-a64-emit-csp-restores-cold (saves fr st)
   (if (null saves)
     st
     (let* ((c1 (xa-be-a64-emit-csp-reloads-cold-onto saves fr (nth 1 st)))
@@ -1849,7 +1849,7 @@
         (xa-be-a64-store-gpr dst-xloc 0 st8)))))
 
 ;; Initialize captured environment slots of a newly allocated closure via `rt_rem_slot` write barriers.
-(def xa-be-a64-emit-fill-clo-env (envs idx fr st)
+(def- xa-be-a64-emit-fill-clo-env (envs idx fr st)
   (if (null envs)
     st
     (let ((clo-off (xa-be-a64-stage-slot-off fr 0))
@@ -1879,7 +1879,7 @@
         (xa-be-a64-move-op-to-xloc (cons 'mem off) (car args) loc-map vmap fr nil data-map st)))))
 
 ;; Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
-(def xa-be-a64-scrub-stage-slots-loop (idx cnt fr st)
+(def- xa-be-a64-scrub-stage-slots-loop (idx cnt fr st)
   (if (fx>= idx cnt)
     st
     (let ((off (xa-be-a64-stage-slot-off fr idx)))
@@ -1974,7 +1974,7 @@
              reg-pairs imm-regs (cons (list eidx 'gpr op) extras))))))))
 
 ;; Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
-(def xa-be-a64-store-extra-call-args-loop (extras last-c loc-map vmap fr data-map st)
+(def- xa-be-a64-store-extra-call-args-loop (extras last-c loc-map vmap fr data-map st)
   (if (null extras)
     st
     (let* ((it (car extras))
@@ -2027,7 +2027,7 @@
            (xa-be-a64-store-extra-call-args-loop (cdr extras) nil loc-map vmap fr data-map st1)))))))
 
 ;; Spill overflow call arguments into `[x28 + 512..]` and store the qword count in `[x28 + 200]`.
-(def xa-be-a64-store-extra-call-args (extras n-qwords loc-map vmap fr data-map st)
+(def- xa-be-a64-store-extra-call-args (extras n-qwords loc-map vmap fr data-map st)
   (if (null extras)
     st
     (->> st
@@ -2068,7 +2068,7 @@
 
 ;; MV Return / Receive (MV_REG_COUNT = 8 -> x0..x7; overflow 8+ in [x28 + 232..])
 ;; Map multi-value return index 0..7 to its AAPCS64 return GPR (`"x0"`..`"x7"`).
-(def xa-be-a64-mv-reg-for-idx (i)
+(def- xa-be-a64-mv-reg-for-idx (i)
   (case i (0 "x0") (1 "x1") (2 "x2") (3 "x3") (4 "x4") (5 "x5") (6 "x6") (7 "x7") (else nil)))
 
 ;; Fill live secondary multi-value destinations with tagged nil when the callee returned a single value.
@@ -2081,7 +2081,7 @@
         st))))
 
 ;; Build parcopy pairs moving secondary return values (`x1..x7`) into live destination locations.
-(def xa-be-a64-mv-build-parcopy-1to7 (raw-locs lives idx acc)
+(def- xa-be-a64-mv-build-parcopy-1to7 (raw-locs lives idx acc)
   (cond
     ((or (null raw-locs) (null lives) (fx>= idx 8)) (reverse acc))
     ((car lives)
@@ -2090,7 +2090,7 @@
     (t (xa-be-a64-mv-build-parcopy-1to7 (cdr raw-locs) (cdr lives) (fx+ idx 1) acc))))
 
 ;; Check whether any live flag in `lives` is truthy within the first `cnt` entries.
-(def xa-be-a64-any-live-in-n-p (lives cnt)
+(def- xa-be-a64-any-live-in-n-p (lives cnt)
   (cond
     ((or (null lives) (fx<= cnt 0)) nil)
     ((car lives) t)
@@ -2247,7 +2247,7 @@
 
 ;; Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs,
 ;; marking zero-use destinations dead when `use-cnt-m` is supplied.
-(def xa-be-a64-split-recv-dsts-ex (dsts loc-map vmap fr use-cnt-m fidx gpr-ra gpr-xl gpr-live fp-pairs)
+(def- xa-be-a64-split-recv-dsts-ex (dsts loc-map vmap fr use-cnt-m fidx gpr-ra gpr-xl gpr-live fp-pairs)
   (if (null dsts)
     (list (reverse gpr-ra) (reverse gpr-xl) (reverse gpr-live) (reverse fp-pairs))
     (let* ((d (car dsts))
@@ -2489,10 +2489,6 @@
                     (xa-be-a64-emit (list 'bl rt-name)))))
          (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st1))))))
 
-;; Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup (fail-closed fast-p=nil).
-(def xa-be-a64-emit-call-rt-ex (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)
-  (xa-be-a64-emit-call-rt-opts dsts args loc-map vmap fr valtbl data-map use-cnt-m nil st))
-
 ;; Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
 ;; `x0..x7` / `d0..d7` (+ Tier-1 `d16..d23` / Tier-2 `[sp + 8*j]` when `ins` carries `(attr abi ...)`).
 (def xa-be-a64-call-stage-args (ins args valtbl loc-map vmap fr data-map st)
@@ -2520,7 +2516,7 @@
       (xa-air-int-tier2-bytes (xa-be-x64-tier2-max-blks blks 0 (vec-len blks) (xa-air-ra-target-a64) 0)))))
 
 ;; True when AArch64 MIR list `xs` loads any incoming Tier-2 parameter from `[x29 + disp]` (`disp >= 16`).
-(def xa-be-a64-ir-has-tier2-in-p (xs)
+(def- xa-be-a64-ir-has-tier2-in-p (xs)
   (if (null xs)
     nil
     (let* ((ins (car xs))
@@ -2543,7 +2539,7 @@
     (t nil)))
 
 ;; Split AArch64 entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
-(def xa-be-a64-entry-split-v2 (params pos lay loc-map vmap live-m target reg-pairs extras t2-loads has-ex)
+(def- xa-be-a64-entry-split-v2 (params pos lay loc-map vmap live-m target reg-pairs extras t2-loads has-ex)
   (if (null params)
     (list (reverse reg-pairs) (reverse extras) has-ex (reverse t2-loads))
     (let* ((p (car params))
@@ -2575,7 +2571,7 @@
            reg-pairs extras t2-loads has-ex))))))
 
 ;; Emit loads for incoming Tier-2 stack parameters from `[x29 + 16 + 8*j]` into their AArch64 RA locations.
-(def xa-be-a64-load-tier2-params (t2-loads fr st)
+(def- xa-be-a64-load-tier2-params (t2-loads fr st)
   (if (null t2-loads)
     st
     (let* ((it (car t2-loads))
@@ -2608,7 +2604,7 @@
         (xa-be-a64-load-tier2-params t2-loads fr)))))
 
 ;; Split AArch64 call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras max-e t2-stores)`.
-(def xa-be-a64-split-call-args-lay (args pos lay vmap loc-map target reg-pairs imm-regs extras max-e t2-stores)
+(def- xa-be-a64-split-call-args-lay (args pos lay vmap loc-map target reg-pairs imm-regs extras max-e t2-stores)
   (if (null args)
     (list (reverse reg-pairs) (reverse imm-regs) (reverse extras) max-e (reverse t2-stores))
     (let* ((op (car args))
@@ -2639,7 +2635,7 @@
            reg-pairs imm-regs extras max-e t2-stores))))))
 
 ;; Store AArch64 Tier-2 call arguments into `[sp + 8*j]` using only `x16` (before Tier-1/ABI register parcopy).
-(def xa-be-a64-store-tier2-args (t2-stores loc-map vmap fr data-map st)
+(def- xa-be-a64-store-tier2-args (t2-stores loc-map vmap fr data-map st)
   (if (null t2-stores)
     st
     (let* ((it (car t2-stores))
@@ -2684,7 +2680,7 @@
         (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
 
 ;; Build parcopy pairs for direct `raw-mv` GPR results (`x0..x7`, no marker check, no nil clamp, no mv-roots).
-(def xa-be-a64-raw-mv-gpr-pairs (ra-locs lives idx acc)
+(def- xa-be-a64-raw-mv-gpr-pairs (ra-locs lives idx acc)
   (cond
     ((or (null ra-locs) (null lives)) (reverse acc))
     ((fx>= idx 8) (error (cat "A64 raw-mv GPR recv overflow: max 8 regs, got idx " (str idx))))
@@ -2694,7 +2690,7 @@
     (t (xa-be-a64-raw-mv-gpr-pairs (cdr ra-locs) (cdr lives) (fx+ idx 1) acc))))
 
 ;; Receive `raw-mv` call results directly from `d0..d7` and `x0..x7` via parallel copies (zero TC access).
-(def xa-be-a64-emit-recv-raw-mv (dsts loc-map vmap fr use-cnt-m st)
+(def- xa-be-a64-emit-recv-raw-mv (dsts loc-map vmap fr use-cnt-m st)
   (if (null dsts)
     st
     (let* ((sp (xa-be-a64-split-recv-dsts-ex dsts loc-map vmap fr use-cnt-m 0 nil nil nil nil))
@@ -2712,7 +2708,7 @@
         (xa-be-a64-emit-parcopy-movs gpr-movs fr st1)))))
 
 ;; Scan AArch64 MIR `ir-list` before the first call for `[x29 + 16 + 8*j]` Tier-2 entry loads (single or paired).
-(def xa-be-a64-t2-scan-entry (xs idx start end acc)
+(def- xa-be-a64-t2-scan-entry (xs idx start end acc)
   (if (null xs)
     (list start end (reverse acc))
     (let* ((ins (car xs))
@@ -2733,7 +2729,7 @@
         (t (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
 
 ;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` (single or paired stores).
-(def xa-be-a64-t2-scan-calls (xs idx cur-stores acc)
+(def- xa-be-a64-t2-scan-calls (xs idx cur-stores acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))

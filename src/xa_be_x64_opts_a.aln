@@ -2,7 +2,7 @@
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
 ;; Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
-(def xa-be-x64-lv-arity-use-mask (k)
+(def- xa-be-x64-lv-arity-use-mask (k)
   (case k
     (0 13360)
     (1 13488)
@@ -446,7 +446,7 @@
   (xa-be-x64-lv-sweep blks (fx- nb 1) nb (i64-vec-make nb -1) 0 nil))
 ;; Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination is dead
 ;; (respecting stack-only loads for non-faulting safety and requiring flags dead for flag-setting ops).
-(def xa-be-x64-lv-dead-def-p (ins live)
+(def- xa-be-x64-lv-dead-def-p (ins live)
   (let ((op (car ins)))
     (case op
       ((1 4 14 15 16 56 70 141 148 287 288)
@@ -466,7 +466,7 @@
       (else nil))))
 ;; Retarget a single-def producer instruction's destination GPR from `r` to `dst`, returning the rewritten
 ;; instruction (or `'drop` if `(1 dst dst)`), or nil when `ins` is not a retargetable producer of `r`.
-(def xa-be-x64-lv-retarget-prod (ins r dst flag-free-only-p)
+(def- xa-be-x64-lv-retarget-prod (ins r dst flag-free-only-p)
   (let ((op (car ins)))
     (case op
       (1 (if (fx= (nth 1 ins) r) (if (fx= dst (nth 2 ins)) 'drop (list 1 dst (nth 2 ins))) nil))
@@ -492,7 +492,7 @@
        (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list 77 dst (nth 2 ins) (nth 3 ins)) nil))
       (else nil))))
 ;; Retarget a 2-op read-modify-write ALU instruction on `r` to operate on `dst` (when `dst` is not its rhs).
-(def xa-be-x64-lv-retarget-rmw (ins r dst)
+(def- xa-be-x64-lv-retarget-rmw (ins r dst)
   (let ((op (car ins)))
     (case op
       ((11 12 31 32 33 34 35 36)
@@ -506,7 +506,7 @@
       (else nil))))
 ;; Fold `(14 r base disp)` into a directly following memory op `ins1` whose base is `r` (when `r` is dead after `ins1`,
 ;; even when `dst != r`), returning the folded memory op or nil.
-(def xa-be-x64-lv-fold-lea-mem (r base disp ins1)
+(def- xa-be-x64-lv-fold-lea-mem (r base disp ins1)
   (let ((op1 (car ins1)))
     (cond
       ((and (or (fx= op1 2) (fx= op1 38) (fx= op1 135) (fx= op1 143) (fx= op1 245) (fx= op1 261))
@@ -548,7 +548,7 @@
       (t (xa-be-x64-lv-fold-lea-idx r base disp ins1)))))
 ;; True when the value a `lea r, ...` leaves in `r` is dead after memory op `o0` (`l0` = live after `o0`): `r` is not
 ;; live there, or `o0` is a load or `lea-sib` overwriting `r` after forming its address from it.
-(def xa-be-x64-lv-lea-dies-p (r o0 l0)
+(def- xa-be-x64-lv-lea-dies-p (r o0 l0)
   (or (fx= (fxand l0 (fxshl 1 r)) 0)
       (and (pairp o0)
            (case (car o0)
@@ -592,7 +592,7 @@
          (if (xa-be-x64-i32-fits sum) (list 148 (nth 1 ins1) (nth 2 ins1) base (nth 4 ins1) sum) nil)))
       (t nil))))
 ;; Check whether a flag-free instruction `ins` touches (reads or writes) register `r` (for `setcc+cmovcc` collapse).
-(def xa-be-x64-lv-transp-touches-p (ins r)
+(def- xa-be-x64-lv-transp-touches-p (ins r)
   (let ((op (car ins)))
     (case op
       ((4 15 16) (fx= (nth 1 ins) r))
@@ -600,12 +600,12 @@
       (148 (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
       (else t))))
 ;; Check whether `ins` is a pure flag-free GPR/load op safe to keep across `setcc+movzx+test+cmovcc` collapse.
-(def xa-be-x64-lv-cmov-transp-p (ins)
+(def- xa-be-x64-lv-cmov-transp-p (ins)
   (case (car ins)
     ((1 2 4 14 15 16 38 135 143 245 261 148) t)
     (else nil)))
 ;; Scan up to `rem` flag-transparent instructions after `test r, r` to find a `(76 "e"|"ne" dst src)` with flags dead.
-(def xa-be-x64-lv-find-cmov-post (xs ls rem post-acc)
+(def- xa-be-x64-lv-find-cmov-post (xs ls rem post-acc)
   (if (null xs)
     nil
     (let* ((x (car xs))
@@ -620,7 +620,7 @@
         (t nil)))))
 
 ;; Scan up to `rem` flag-transparent instructions (not touching `r`) after `movzx-rb r` to find `(28 r r)` + `cmovcc`.
-(def xa-be-x64-lv-find-cmov-pre (r xs ls rem pre-acc)
+(def- xa-be-x64-lv-find-cmov-pre (r xs ls rem pre-acc)
   (if (null xs)
     nil
     (let* ((x (car xs))
@@ -695,7 +695,7 @@
 
 ;; Scan up to `steps` straight-line instructions after `(3 5 off 11)` for a reload `(2 r_use 5 off)` where a free
 ;; caller-saved GPR can cache `[rbp+off]` in place of `r11`, avoiding the store-to-load reload stall.
-(def xa-be-x64-lv-sc-find (xs ls off steps busy-m mid-rev)
+(def- xa-be-x64-lv-sc-find (xs ls off steps busy-m mid-rev)
   (if (or (null xs) (fx<= steps 0))
     nil
     (let* ((x (car xs))
@@ -829,7 +829,7 @@
 
 ;; Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 ;; returning `(list nlive new-out new-lives)` or nil.
-(def xa-be-x64-lv-try-mov-next2 (ins op rem o0 o1 l1 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-try-mov-next2 (ins op rem o0 o1 l1 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (if (not (pairp o1))
     nil
     (let ((o1-op (car o1)))
@@ -1137,7 +1137,7 @@
 ;; live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 ;; `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 ;; `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-(def xa-be-x64-lv-rewrite-blk (rev-insts (live i64) out out-lives lbl-to-bid live-in-m call-arity-m (ret-mask i64) safe-slot-min nz-r local-slot-m)
+(def- xa-be-x64-lv-rewrite-blk (rev-insts (live i64) out out-lives lbl-to-bid live-in-m call-arity-m (ret-mask i64) safe-slot-min nz-r local-slot-m)
   (if (null rev-insts)
     (xa-be-x64-lv-finish-blk nz-r out out-lives)
     (let* ((ins0 (car rev-insts))
@@ -1300,7 +1300,7 @@
 
 ;; `mov r, s` peephole: fold `and r,m; cmp r,k; jcc` into `test s,m; jcc` (for k=0 or single-bit k=m) or
 ;; `lea r,[s-k]; test r,m; jcc`, and substitute source `s` into `o0` when `r` dies or `o0` overwrites `r`.
-(def xa-be-x64-lv-rw-mov (ins rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-rw-mov (ins rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r (nth 1 ins))
         (s (nth 2 ins)))
     (cond
@@ -1346,7 +1346,7 @@
       (t (xa-be-x64-lv-fold-mov-rmw-st r s rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)))))
 
 ;; Attempt to rewrite `o0` by substituting source `s` for `r` (when `r` is dead in `l0`, or `o0` overwrites `r`).
-(def xa-be-x64-lv-rw-mov-subst (o0 o0-op r s r-dead-p)
+(def- xa-be-x64-lv-rw-mov-subst (o0 o0-op r s r-dead-p)
   (case o0-op
     ((10 13) (if (and r-dead-p (fx= (nth 1 o0) r)) (list o0-op s (nth 2 o0)) nil))
     (31 (if (and r-dead-p (fx= (nth 1 o0) r)
@@ -1511,7 +1511,7 @@
         (else (xa-be-x64-br-clean-loop r1 pending ins has-lj acc))))))
 
 ;; Return `(cleaned-ir . has-local-jmp)` to let the caller skip stub analysis on straight-line code.
-(def- xa-be-x64-br-clean (ir)
+(def xa-be-x64-br-clean (ir)
   (xa-be-x64-br-clean-loop ir ir nil nil nil))
 
 ;; Scan IR to count direct branch refs to local labels, detect fallthrough/aliased labels, and mark indirect targets.
@@ -1621,7 +1621,7 @@
 
 ;; True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
 ;; into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.
-(def xa-be-x64-xs-scalar-ir-p (xs seen)
+(def- xa-be-x64-xs-scalar-ir-p (xs seen)
   (if (null xs)
     seen
     (case (xa-be-x64-xs-class (car (car xs)))
@@ -1631,7 +1631,7 @@
 
 ;; Packed scalar-view XMM effect of an allowed op: bits 0..15 = registers read, bits 16..31 = registers whose low lane
 ;; is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
-(def xa-be-x64-xs-ud (ins)
+(def- xa-be-x64-xs-ud (ins)
   (case (car ins)
     ((79 92 95 114 180 196 197) (fxshl 1 (fx+ 16 (nth 1 ins))))
     ((80 93) (fxshl 1 (nth 2 ins)))
@@ -1646,7 +1646,7 @@
 
 ;; Scalar-view XMM liveness before `ins` from the 16-bit mask `live` after it. Branches, calls and returns make every
 ;; XMM register live (their targets and callees are not analysed); labels pass liveness through to the fallthrough.
-(def xa-be-x64-xs-live-before (ins live)
+(def- xa-be-x64-xs-live-before (ins live)
   (let ((cls (xa-be-x64-xs-class (car ins))))
     (cond
       ((fx= cls 2) 65535)
@@ -1656,14 +1656,14 @@
       (t live))))
 
 ;; The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
-(def xa-be-x64-xs-dst (ins)
+(def- xa-be-x64-xs-dst (ins)
   (case (car ins)
     ((79 86 87 88 89 90 92 94 95 114 116 117 118 119 152 161 162 168 180 184 185 196 197 262) (nth 1 ins))
     (else -1)))
 
 ;; True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
 ;; copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
-(def xa-be-x64-xs-pure-def-p (ins)
+(def- xa-be-x64-xs-pure-def-p (ins)
   (case (car ins)
     ((79 94 152 180) t)
     ((95 114) (and (fx= (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
@@ -1672,7 +1672,7 @@
 
 ;; Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
 ;; `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
-(def xa-be-x64-xs-retarget (ins b)
+(def- xa-be-x64-xs-retarget (ins b)
   (case (car ins)
     ((79 92 90 94 116 152 180) (list (car ins) b (nth 2 ins)))
     (262 (list 262 b (nth 2 ins) (nth 3 ins)))
@@ -1683,7 +1683,7 @@
 ;; Fold `ins` with the instruction `o0` emitted right after it (`l0` = XMM live after `o0`): `movsd d, s; sqrtsd d, d`
 ;; becomes `sqrtsd d, s`, and a pure producer of `a` whose value `o0` = `movsd b, a` copies on while `a` dies is
 ;; retargeted to write `b`. Returns the replacement for both instructions, `'drop` when both vanish, or nil.
-(def xa-be-x64-xs-pair-rw (ins o0 l0)
+(def- xa-be-x64-xs-pair-rw (ins o0 l0)
   (let ((op (car ins))
         (op0 (car o0)))
     (cond
@@ -1706,7 +1706,7 @@
 
 ;; Emit `ins` (a scalar `movsd d, s` register copy becomes the full-width `movdqa d, s`, which register renaming
 ;; eliminates and which carries no false dependency on `d`) or fold it into the next emitted instruction.
-(def xa-be-x64-xs-bwd-pair (ins rem live out outl)
+(def- xa-be-x64-xs-bwd-pair (ins rem live out outl)
   (let* ((o0 (if (pairp out) (car out) nil))
          (l0 (if (pairp outl) (car outl) 65535))
          (n (if (null o0) nil (xa-be-x64-xs-pair-rw ins o0 l0))))
@@ -1719,7 +1719,7 @@
 
 ;; Backward block-local scalar XMM liveness rewrite of reversed IR `rev` (`live` = XMM live after `(car rev)`, `outl`
 ;; parallels `out` with each instruction's live-after mask): drops self copies and dead pure defs, then folds pairs.
-(def xa-be-x64-xs-bwd (rev live out outl)
+(def- xa-be-x64-xs-bwd (rev live out outl)
   (if (null rev)
     out
     (let* ((ins (car rev))
@@ -1735,26 +1735,26 @@
         (t (xa-be-x64-xs-bwd-pair ins (cdr rev) live out outl))))))
 
 ;; Drop every `(key . x)` fact of alist `m` whose XMM register is `x`.
-(def xa-be-x64-xs-kill-reg (m x acc)
+(def- xa-be-x64-xs-kill-reg (m x acc)
   (cond ((null m) acc) ((fx= (cdr (car m)) x) (xa-be-x64-xs-kill-reg (cdr m) x acc)) (t (xa-be-x64-xs-kill-reg (cdr m) x (cons (car m) acc)))))
 
 ;; Drop every register-equality fact `(a . b)` of alist `m` naming XMM register `x` on either side.
-(def xa-be-x64-xs-kill-eq (m x acc)
+(def- xa-be-x64-xs-kill-eq (m x acc)
   (cond ((null m) acc) ((or (fx= (car (car m)) x) (fx= (cdr (car m)) x)) (xa-be-x64-xs-kill-eq (cdr m) x acc)) (t (xa-be-x64-xs-kill-eq (cdr m) x (cons (car m) acc)))))
 
 ;; Drop every slot fact `(off . x)` whose 8-byte slot `[rbp + off]` overlaps the written bytes `[k, k + w)`.
-(def xa-be-x64-xs-kill-slot (m k w acc)
+(def- xa-be-x64-xs-kill-slot (m k w acc)
   (cond
     ((null m) acc)
     ((let ((off (car (car m)))) (and (fx< off (fx+ k w)) (fx< k (fx+ off 8)))) (xa-be-x64-xs-kill-slot (cdr m) k w acc))
     (t (xa-be-x64-xs-kill-slot (cdr m) k w (cons (car m) acc)))))
 
 ;; The XMM register a slot fact records for `[rbp + off]`, or -1.
-(def xa-be-x64-xs-slot-get (m off)
+(def- xa-be-x64-xs-slot-get (m off)
   (cond ((null m) -1) ((fx= (car (car m)) off) (cdr (car m))) (t (xa-be-x64-xs-slot-get (cdr m) off))))
 
 ;; True when equality alist `m` records that XMM registers `a` and `b` hold the same low lane.
-(def xa-be-x64-xs-eq-p (m a b)
+(def- xa-be-x64-xs-eq-p (m a b)
   (cond
     ((null m) nil)
     ((let ((p (car m))) (or (and (fx= (car p) a) (fx= (cdr p) b)) (and (fx= (car p) b) (fx= (cdr p) a)))) t)
@@ -1762,7 +1762,7 @@
 
 ;; Collapse `(4/15/16 cr val); (1 t s); (1 s cr); (1 cr t)` (or symmetric `(1 t cr); (1 cr s); (1 s t)`) with dead `t`
 ;; into `(1 cr s); (4/15/16 s val)`, eliminating 2-cycle parallel-copy swaps after rematerialized return constants.
-(def xa-be-x64-lv-fold-const-swap (ins op rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-fold-const-swap (ins op rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (if (and (or (fx= op 4) (fx= op 15) (fx= op 16)) (pairp (cdr out)) (pairp (cdr (cdr out))))
     (let* ((cr (nth 1 ins)) (t0 (nth 1 o0)) (s0 (nth 2 o0)) (o1 (nth 1 out)) (o2 (nth 2 out)) (l2 (nth 2 out-lives))
            (s (cond
@@ -1792,7 +1792,7 @@
 
 ;; Handle `(14 r base disp)` folds in `lv-rewrite-blk`: preserve cached spill reg across `lea; test; jcc; reload`,
 ;; or fold `lea` directly into a following memory/SIB op (at distance 0 or across 1..2 independent pure/load ops).
-(def xa-be-x64-lv-rw-lea (ins rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-rw-lea (ins rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let* ((r (nth 1 ins)) (base (nth 2 ins)) (disp (nth 3 ins))
          (f0 (if (xa-be-x64-lv-lea-dies-p r o0 l0) (xa-be-x64-lv-fold-lea-mem r base disp o0) nil)))
     (cond
@@ -1838,7 +1838,7 @@
 ;; The frame bytes `(off . width)` that `ins` stores at `[rbp + off]`, `'all` when it may write any frame slot
 ;; (rbp-based indexed stores and atomics, string moves, writing rbp or letting the frame address escape), else nil.
 ;; Stores through any other base register never reach the unescaped frame, as in the forward GPR slot cache.
-(def xa-be-x64-xs-frame-write (ins)
+(def- xa-be-x64-xs-frame-write (ins)
   (case (car ins)
     ((3 142 96) (if (fx= (nth 1 ins) 5) (cons (nth 2 ins) 8) nil))
     ((136 115) (if (fx= (nth 1 ins) 5) (cons (nth 2 ins) 4) nil))
@@ -1854,7 +1854,7 @@
 
 ;; Same-block XMM fact update for an instruction kept as is: kill slot facts its frame store overlaps and every fact
 ;; about the XMM register it writes, then record a frame spill `movsd [rbp + off], x` (off within `smin..-8`).
-(def xa-be-x64-xs-fwd-step (ins smin sm em)
+(def- xa-be-x64-xs-fwd-step (ins smin sm em)
   (let* ((w (xa-be-x64-xs-frame-write ins))
          (sm1 (cond ((eq w 'all) nil) ((null w) sm) (t (xa-be-x64-xs-kill-slot sm (car w) (cdr w) nil))))
          (x (xa-be-x64-xs-dst ins))
@@ -1869,7 +1869,7 @@
 ;; slot whose spilled value still sits in an XMM register becomes a register copy (or vanishes), and a copy between
 ;; registers already holding the same low lane vanishes. Labels, calls, jumps and returns clear every fact; frame
 ;; slots are raw (non-GC) scalar spills, so no copying-GC update can reach them.
-(def xa-be-x64-xs-fwd (xs smin sm em acc)
+(def- xa-be-x64-xs-fwd (xs smin sm em acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -2346,7 +2346,7 @@
       (xa-be-x64-avx-interleave (cdr slanes) (cdr tk) (fx- n-rem 1) (car tk)))))
 
 ;; Collect bitmask of GPRs referenced as `(reg . r)` inside `inv-consts`.
-(def- xa-be-x64-avx-inv-reg-mask (ics m)
+(def xa-be-x64-avx-inv-reg-mask (ics m)
   (if (null ics) m (let ((ck (car ics))) (xa-be-x64-avx-inv-reg-mask (cdr ics) (if (eq (car ck) 'reg) (fxor m (fxshl 1 (cdr ck))) m)))))
 
 ;; Collect all caller-saved GPRs in `cands` whose bit is 0 in `mask`.

@@ -45,90 +45,13 @@
 ;; Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
 ;; Validate before touching either stack or TC; restore d8..d15 with paired loads.
 (def xa-acr-a64-switch-ir ()
-  (list
-    (list 'lbl "rt_acr_a64_ctx_switch")
-    (list 'lbl "rt_acr_ctx_switch")
-    ;; Reject null pointers and wrong alignment before publishing an outgoing frame.
-    (list 'cbz 0 "rt_acr_a64_ctx_switch.fail")
-    (list 'cbz 1 "rt_acr_a64_ctx_switch.fail")
-    (list 'cbz 2 "rt_acr_a64_ctx_switch.fail")
-    (list 'orr-r 9 0 2)
-    (list 'tst-bm 9 0 2)
-    (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
-    (list 'mov-rr 9 31)
-    (list 'orr-r 9 9 1)
-    (list 'tst-bm 9 0 3)
-    (list 'bcond "ne" "rt_acr_a64_ctx_switch.fail")
-
-    ;; Save outgoing AAPCS64 + Alien callee-saved GPRs (x29, x30, x19..x27) and FP (d8..d15).
-    ;; Allocates 160-byte 16-byte-aligned frame (`-20 * 8 = -160`).
-    (list 'stp-pre 29 30 31 -20)
-    (list 'stp-off 19 20 31 2)
-    (list 'stp-off 21 22 31 4)
-    (list 'stp-off 23 24 31 6)
-    (list 'stp-off 25 26 31 8)
-    (list 'stp-off 27 31 31 10)
-    ;; Save and restore only the low 64 bits of v8..v15, as required by AAPCS64.
-    (list 'stp-d-off 8 9 31 12)
-    (list 'stp-d-off 10 11 31 14)
-    (list 'stp-d-off 12 13 31 16)
-    (list 'stp-d-off 14 15 31 18)
-
-    ;; Store outgoing saved sp to [out_sp_ptr].
-    (list 'mov-rr 9 31)
-    (list 'str-x 9 0 0)
-
-    ;; TC and Linux TLS agree, just as at stock Alien process and thread startup.
-    (list 'mov-rr 28 2)
-    (list 'msr-tpidr 28)
-
-    ;; Switch stack pointer to incoming saved_sp.
-    (list 'mov-rr 31 1)
-
-    ;; Restore the incoming callee-saves and deallocate the frame.
-    (list 'ldp-d-off 8 9 31 12)
-    (list 'ldp-d-off 10 11 31 14)
-    (list 'ldp-d-off 12 13 31 16)
-    (list 'ldp-d-off 14 15 31 18)
-    (list 'ldr-x 27 31 80)
-    (list 'ldp-off 25 26 31 8)
-    (list 'ldp-off 23 24 31 6)
-    (list 'ldp-off 21 22 31 4)
-    (list 'ldp-off 19 20 31 2)
-    (list 'ldp-post 29 30 31 20)
-    (list 'ret)
-
-    ;; Deterministic fail-stop: exit_group(125) without mutating sp or x28.
-    (list 'lbl "rt_acr_a64_ctx_switch.fail")
-    (list 'movz 0 125 0)
-    (list 'movz 8 94 0)
-    (list 'svc 0)
-    (list 'b "rt_acr_a64_ctx_switch.fail")))
+  (xa-std-parse-lisp "(lbl \"rt_acr_a64_ctx_switch\") (lbl \"rt_acr_ctx_switch\") (cbz 0 \"rt_acr_a64_ctx_switch.fail\") (cbz 1 \"rt_acr_a64_ctx_switch.fail\") (cbz 2 \"rt_acr_a64_ctx_switch.fail\") (orr-r 9 0 2) (tst-bm 9 0 2) (bcond \"ne\" \"rt_acr_a64_ctx_switch.fail\") (mov-rr 9 31) (orr-r 9 9 1) (tst-bm 9 0 3) (bcond \"ne\" \"rt_acr_a64_ctx_switch.fail\") (stp-pre 29 30 31 -20) (stp-off 19 20 31 2) (stp-off 21 22 31 4) (stp-off 23 24 31 6) (stp-off 25 26 31 8) (stp-off 27 31 31 10) (stp-d-off 8 9 31 12) (stp-d-off 10 11 31 14) (stp-d-off 12 13 31 16) (stp-d-off 14 15 31 18) (mov-rr 9 31) (str-x 9 0 0) (mov-rr 28 2) (msr-tpidr 28) (mov-rr 31 1) (ldp-d-off 8 9 31 12) (ldp-d-off 10 11 31 14) (ldp-d-off 12 13 31 16) (ldp-d-off 14 15 31 18) (ldr-x 27 31 80) (ldp-off 25 26 31 8) (ldp-off 23 24 31 6) (ldp-off 21 22 31 4) (ldp-off 19 20 31 2) (ldp-post 29 30 31 20) (ret) (lbl \"rt_acr_a64_ctx_switch.fail\") (movz 0 125 0) (movz 8 94 0) (svc 0) (b \"rt_acr_a64_ctx_switch.fail\")"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_trampoline, which extracts (entry_fn, arg0)
 ;; from (x19, x20), zeroes x29 (terminal FP), initializes Alien GC root registers (x19..x22) to
 ;; canonical nil (7), invokes entry_fn(arg0) via blr, and fail-stops with exit_group(124) on return.
-(def xa-acr-a64-trampoline-ir ()
-  (list
-    (list 'lbl "rt_acr_a64_ctx_trampoline")
-    ;; Entered via `ret` from rt_acr_a64_ctx_switch with sp = stack_top (16B aligned),
-    ;; x19 = entry_fn, x20 = arg0, x21..x22 = 7, x23..x25 = 0, x26 = hl, x27 = hp, d8..d15 = 0.
-    (list 'mov-rr 16 19)
-    (list 'mov-rr 0 20)
-    (list 'cbz 16 "rt_acr_a64_ctx_trampoline.trap")
-    ;; Zero FP and initialize all four Alien GC root registers (x19..x22) to canonical nil (7).
-    (list 'movz 29 0 0)
-    (list 'movz 19 7 0)
-    (list 'movz 20 7 0)
-    (list 'movz 21 7 0)
-    (list 'movz 22 7 0)
-    (list 'blr 16)
-    ;; Fresh green context entry functions must never return; fail-stop via exit_group(124).
-    (list 'lbl "rt_acr_a64_ctx_trampoline.trap")
-    (list 'movz 0 124 0)
-    (list 'movz 8 94 0)
-    (list 'svc 0)
-    (list 'b "rt_acr_a64_ctx_trampoline.trap")))
+(def- xa-acr-a64-trampoline-ir ()
+  (xa-std-parse-lisp "(lbl \"rt_acr_a64_ctx_trampoline\") (mov-rr 16 19) (mov-rr 0 20) (cbz 16 \"rt_acr_a64_ctx_trampoline.trap\") (movz 29 0 0) (movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0) (blr 16) (lbl \"rt_acr_a64_ctx_trampoline.trap\") (movz 0 124 0) (movz 8 94 0) (svc 0) (b \"rt_acr_a64_ctx_trampoline.trap\")"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=arg0, x3=tc_ptr).
 ;; Validates stack_top (non-null, 16B aligned), entry_fn (non-null), and tc_ptr (non-null, 8B aligned),
@@ -136,48 +59,7 @@
 ;; x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn, x20=arg0, x21/x22=7, x26=[tc_ptr+24], x27=[tc_ptr+16],
 ;; x29=0, and d8..d15=0, returning init_sp in x0.
 (def xa-acr-a64-init-frame-ir ()
-  (list
-    (list 'lbl "rt_acr_a64_ctx_init_frame")
-    ;; Validate preconditions; return 0 on any invalid input.
-    (list 'cbz 0 "rt_acr_a64_ctx_init_frame.bad")
-    (list 'tst-bm 0 0 3)
-    (list 'bcond "ne" "rt_acr_a64_ctx_init_frame.bad")
-    (list 'cbz 1 "rt_acr_a64_ctx_init_frame.bad")
-    (list 'cbz 3 "rt_acr_a64_ctx_init_frame.bad")
-    (list 'tst-bm 3 0 2)
-    (list 'bcond "ne" "rt_acr_a64_ctx_init_frame.bad")
-
-    ;; Reserve 160-byte 16-byte-aligned frame below stack_top: x9 = stack_top - 160.
-    (list 'sub-i 9 0 160)
-    ;; [x9 + 0] = x29 = 0, [x9 + 8] = x30 = &rt_acr_a64_ctx_trampoline
-    (list 'adr-lbl 10 "rt_acr_a64_ctx_trampoline")
-    (list 'stp-off 31 10 9 0)
-    ;; [x9 + 16] = x19 = entry_fn, [x9 + 24] = x20 = arg0
-    (list 'stp-off 1 2 9 2)
-    ;; [x9 + 32] = x21 = 7 (nil), [x9 + 40] = x22 = 7 (nil)
-    (list 'movz 10 7 0)
-    (list 'stp-off 10 10 9 4)
-    ;; [x9 + 48] = x23 = 0, [x9 + 56] = x24 = 0
-    (list 'stp-off 31 31 9 6)
-    ;; [x9 + 64] = x25 = 0, [x9 + 72] = x26 = hl ([tc_ptr + 24])
-    (list 'ldr-x 11 3 24)
-    (list 'stp-off 31 11 9 8)
-    ;; [x9 + 80] = x27 = hp ([tc_ptr + 16]), [x9 + 88] = pad = 0
-    (list 'ldr-x 12 3 16)
-    (list 'stp-off 12 31 9 10)
-    ;; [x9 + 96..152] = d8..d15 = 0
-    (list 'stp-off 31 31 9 12)
-    (list 'stp-off 31 31 9 14)
-    (list 'stp-off 31 31 9 16)
-    (list 'stp-off 31 31 9 18)
-
-    ;; Return init_sp in x0.
-    (list 'mov-rr 0 9)
-    (list 'ret)
-
-    (list 'lbl "rt_acr_a64_ctx_init_frame.bad")
-    (list 'movz 0 0 0)
-    (list 'ret)))
+  (xa-std-parse-lisp "(lbl \"rt_acr_a64_ctx_init_frame\") (cbz 0 \"rt_acr_a64_ctx_init_frame.bad\") (tst-bm 0 0 3) (bcond \"ne\" \"rt_acr_a64_ctx_init_frame.bad\") (cbz 1 \"rt_acr_a64_ctx_init_frame.bad\") (cbz 3 \"rt_acr_a64_ctx_init_frame.bad\") (tst-bm 3 0 2) (bcond \"ne\" \"rt_acr_a64_ctx_init_frame.bad\") (sub-i 9 0 160) (adr-lbl 10 \"rt_acr_a64_ctx_trampoline\") (stp-off 31 10 9 0) (stp-off 1 2 9 2) (movz 10 7 0) (stp-off 10 10 9 4) (stp-off 31 31 9 6) (ldr-x 11 3 24) (stp-off 31 11 9 8) (ldr-x 12 3 16) (stp-off 12 31 9 10) (stp-off 31 31 9 12) (stp-off 31 31 9 14) (stp-off 31 31 9 16) (stp-off 31 31 9 18) (mov-rr 0 9) (ret) (lbl \"rt_acr_a64_ctx_init_frame.bad\") (movz 0 0 0) (ret)"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=hp, x3=hl),
 ;; matching the x86-64 ACR runtime 4-arg ABI used by acr-runtime.aln. Validates stack_top (non-null,
@@ -185,73 +67,17 @@
 ;; Synthesizes a 160-byte 16B-aligned frame seeding x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn,
 ;; x20=0, x21/x22=7, x26=hl, x27=hp, x29=0, and d8..d15=0, returning init_sp in x0.
 (def xa-acr-a64-rt-init-frame-ir ()
-  (list
-    (list 'lbl "rt_acr_ctx_init_frame")
-    (list 'cbz 0 "rt_acr_ctx_init_frame.fail")
-    (list 'tst-bm 0 0 3)
-    (list 'bcond "ne" "rt_acr_ctx_init_frame.fail")
-    (list 'cbz 1 "rt_acr_ctx_init_frame.fail")
-
-    ;; Reserve 160-byte 16-byte-aligned frame below stack_top: x9 = stack_top - 160.
-    (list 'sub-i 9 0 160)
-    ;; [x9 + 0] = x29 = 0, [x9 + 8] = x30 = &rt_acr_a64_ctx_trampoline
-    (list 'adr-lbl 10 "rt_acr_a64_ctx_trampoline")
-    (list 'stp-off 31 10 9 0)
-    ;; [x9 + 16] = x19 = entry_fn, [x9 + 24] = x20 = 0
-    (list 'stp-off 1 31 9 2)
-    ;; [x9 + 32] = x21 = 7 (nil), [x9 + 40] = x22 = 7 (nil)
-    (list 'movz 10 7 0)
-    (list 'stp-off 10 10 9 4)
-    ;; [x9 + 48] = x23 = 0, [x9 + 56] = x24 = 0
-    (list 'stp-off 31 31 9 6)
-    ;; [x9 + 64] = x25 = 0, [x9 + 72] = x26 = hl (x3)
-    (list 'stp-off 31 3 9 8)
-    ;; [x9 + 80] = x27 = hp (x2), [x9 + 88] = pad = 0
-    (list 'stp-off 2 31 9 10)
-    ;; [x9 + 96..152] = d8..d15 = 0
-    (list 'stp-off 31 31 9 12)
-    (list 'stp-off 31 31 9 14)
-    (list 'stp-off 31 31 9 16)
-    (list 'stp-off 31 31 9 18)
-
-    ;; Return init_sp in x0.
-    (list 'mov-rr 0 9)
-    (list 'ret)
-
-    ;; Deterministic fail-stop: exit_group(125).
-    (list 'lbl "rt_acr_ctx_init_frame.fail")
-    (list 'movz 0 125 0)
-    (list 'movz 8 94 0)
-    (list 'svc 0)
-    (list 'b "rt_acr_ctx_init_frame.fail")))
+  (xa-std-parse-lisp "(lbl \"rt_acr_ctx_init_frame\") (cbz 0 \"rt_acr_ctx_init_frame.fail\") (tst-bm 0 0 3) (bcond \"ne\" \"rt_acr_ctx_init_frame.fail\") (cbz 1 \"rt_acr_ctx_init_frame.fail\") (sub-i 9 0 160) (adr-lbl 10 \"rt_acr_a64_ctx_trampoline\") (stp-off 31 10 9 0) (stp-off 1 31 9 2) (movz 10 7 0) (stp-off 10 10 9 4) (stp-off 31 31 9 6) (stp-off 31 3 9 8) (stp-off 2 31 9 10) (stp-off 31 31 9 12) (stp-off 31 31 9 14) (stp-off 31 31 9 16) (stp-off 31 31 9 18) (mov-rr 0 9) (ret) (lbl \"rt_acr_ctx_init_frame.fail\") (movz 0 125 0) (movz 8 94 0) (svc 0) (b \"rt_acr_ctx_init_frame.fail\")"))
 
 ;; Emit forward AArch64 assembler IR for the rt_acr_poll fast path.
 ;; Decrements TC+122880 (30 << 12 = 122880) in x17 and tail-branches to rt_acr_poll_slow when <= 0.
-(def xa-acr-a64-poll-ir ()
-  (list
-    (list 'lbl "rt_acr_poll")
-    (list 'add-i12 16 28 30)
-    (list 'ldr-x 17 16 0)
-    (list 'subs-i 17 17 1)
-    (list 'str-x 17 16 0)
-    (list 'bcond "gt" "rt_acr_poll.ok")
-    (list 'b "rt_acr_poll_slow")
-    (list 'lbl "rt_acr_poll.ok")
-    (list 'ret)))
+(def- xa-acr-a64-poll-ir ()
+  (xa-std-parse-lisp "(lbl \"rt_acr_poll\") (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond \"gt\" \"rt_acr_poll.ok\") (b \"rt_acr_poll_slow\") (lbl \"rt_acr_poll.ok\") (ret)"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
 ;; Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
-(def xa-acr-a64-madvise-ir ()
-  (list
-    (list 'lbl "rt_acr_madvise")
-    (list 'movz 8 233 0)
-    (list 'svc 0)
-    (list 'ret)
-    ;; rt_acr_sys_mremap(x0..x4) -> x0, SYS_mremap = 216: page-table moves of linear packed-vector sends.
-    (list 'lbl "rt_acr_sys_mremap")
-    (list 'movz 8 216 0)
-    (list 'svc 0)
-    (list 'ret)))
+(def- xa-acr-a64-madvise-ir ()
+  (xa-std-parse-lisp "(lbl \"rt_acr_madvise\") (movz 8 233 0) (svc 0) (ret) (lbl \"rt_acr_sys_mremap\") (movz 8 216 0) (svc 0) (ret)"))
 
 ;; Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 (def- xa-acr-a64-desc-release-ir ()

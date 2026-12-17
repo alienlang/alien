@@ -1950,7 +1950,7 @@
     (t nil)))
 
 ;; Allocate a fresh SSA name `_af_<k>` absent from `valtbl` and `used`. Returns `(list name next-k used1)`.
-(def- xa-air-opt-l-af-fresh (pfx k valtbl used)
+(def xa-air-opt-l-af-fresh (pfx k valtbl used)
   (let ((nm (cat pfx (str k))))
     (if (or (has valtbl nm) (has used nm))
       (xa-air-opt-l-af-fresh pfx (fx+ k 1) valtbl used)
@@ -2761,7 +2761,7 @@
            (xa-air-opt-l-af-targets-safe-p (cdr arms) dref cids blkidx))))))
 
 ;; Allocate a fresh block name `_afb_<k>` absent from `blkidx` and `bused`.
-(def- xa-air-opt-l-af-fresh-blk (k blkidx bused)
+(def xa-air-opt-l-af-fresh-blk (k blkidx bused)
   (let ((nm (cat "_afb_" (str k))))
     (if (or (has blkidx nm) (has bused nm))
       (xa-air-opt-l-af-fresh-blk (fx+ k 1) blkidx bused)

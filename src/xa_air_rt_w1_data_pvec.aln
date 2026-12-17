@@ -19,7 +19,7 @@
 ;; Scans from `max(0, start)` 8 bytes at a time (SWAR zero-byte test of `word xor target*0x01..01`: borrows
 ;; only mark lanes above a match, so the lowest marked lane is the first match), then byte by byte; a target
 ;; outside 0..255 can never match a byte, so it returns -1 at once. All reads are checked and proven in bounds.
-(def xa-air-rt-w1d-find-byte-raw-routine ()
+(def- xa-air-rt-w1d-find-byte-raw-routine ()
   (xa-air-rt-s-expand
     '(def rt_w1d_find_byte_raw ((bytes (slice u8)) (start i64) (target i64)) -> i64
        (let* ((n i64 (len bytes))

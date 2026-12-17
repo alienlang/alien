@@ -67,6 +67,10 @@
        (if (null hit) tmpl (cdr hit))))
     (t tmpl)))
 
+;; Parse S-expression template string `s` and instantiate space-separated key symbols in `ks` with `vals` (0 static .bss).
+(def xa-air-rt-tmpl-p (s ks vals)
+  (xa-air-rt-tmpl-subst (car (xa-std-parse-lisp s)) (xa-std-parse-lisp ks) vals))
+
 ;; Direct 1-hole template substitution avoiding `(list ...)` allocation at the call site.
 (def xa-air-rt-tmpl-s1 (tmpl k0 v0)
   (xa-air-rt-tmpl-subst tmpl (cons k0 nil) (cons v0 nil)))
@@ -99,7 +103,7 @@
             (cons b (xa-air-rt-w1d-rep-rev 0 7 acc))))))))))
 
 ;; Tail-recursively encodes 32-bit unsigned integers into reversed little-endian bytes for static tables.
-(def xa-air-rt-w1d-u32s-to-le-rev (xs acc)
+(def- xa-air-rt-w1d-u32s-to-le-rev (xs acc)
   (if (null xs)
     acc
     (let* ((w (car xs))
@@ -183,7 +187,7 @@
   (xa-air-rt-w1d-mask8-bytes-loop 0 nil))
 
 ;; Tail-recursively zero-extends 32-bit constants to 64-bit little-endian bytes in reverse order.
-(def xa-air-rt-w1d-u32s-to-u64-le-rev (xs acc)
+(def- xa-air-rt-w1d-u32s-to-u64-le-rev (xs acc)
   (if (null xs)
     acc
     (let* ((w (car xs))
@@ -200,7 +204,7 @@
 
 ;; Generates one unrolled Alien-S v2 SHA-256 compression round, reading bswapped input pairs
 ;; for rounds 0..15 or expanding the message schedule W[t] on the fly for rounds 16..63.
-(def xa-air-rt-w1d-sha-round-form (idx is-sched stvars)
+(def- xa-air-rt-w1d-sha-round-form (idx is-sched stvars)
   (let* ((va (nth 0 stvars))
          (vb (nth 1 stvars))
          (vc (nth 2 stvars))
@@ -351,43 +355,23 @@
 
 ;; SHA-256 H0/K tables, scanner LUTs, and data-structure error/formatting strings.
 (def xa-air-rt-w1d-data ()
-  (let* ((sha-k-vals
-           (list 1116352408 1899447441 3049323471 3921009573
-                 961987163 1508970993 2453635748 2870763221
-                 3624381080 310598401 607225278 1426881987
-                 1925078388 2162078206 2614888103 3248222580
-                 3835390401 4022224774 264347078 604807628
-                 770255983 1249150122 1555081692 1996064986
-                 2554220882 2821834349 2952996808 3210313671
-                 3336571891 3584528711 113926993 338241895
-                 666307205 773529912 1294757372 1396182291
-                 1695183700 1986661051 2177026350 2456956037
-                 2730485921 2820302411 3259730800 3345764771
-                 3516065817 3600352804 4094571909 275423344
-                 430227734 506948616 659060556 883997877
-                 958139571 1322822218 1537002063 1747873779
-                 1955562222 2024104815 2227730452 2361852424
-                 2428436474 2756734187 3204031479 3329325298))
+  (let* ((sha-k-vals (xa-std-parse-lisp "1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221 3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580 3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986 2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895 666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037 2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344 430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779 1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298"))
          (raw-tables
-           (xa-air-rt-tmpl-subst
-             '((data "rt_d_empty_map_raw" "raw" (168 24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0))
-                (data "rt_d_byte_strs" "raw" $x0) (data "rt_d_sha_h0" "raw" $x1) (data "rt_d_sha_k" "raw" $x2)
-                (data "rt_d_sha_k64" "raw" $x3) (data "rt_d_lut_ws" "raw" $x4)
-                (data "rt_d_lut_delim" "raw" $x5) (data "rt_d_simd_ws" "raw" $x6)
-                (data "rt_d_simd_hmask" "raw" $x7) (data "rt_d_simd_atom_k" "raw" $x8)
-                (data "rt_d_bit32" "raw" $x9) (data "rt_d_hmac_consts" "raw" $x10)
-                (data "rt_d_crc32c_s8" "raw" $x11) (data "rt_d_mask8_idx" "raw" $x12))
-             '($x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12)
-             (list (xa-air-rt-w1d-byte-strs-rev 255 nil) (xa-air-rt-w1d-u32s-to-le
-                 (list 1779033703 3144134277 1013904242 2773480762
-                       1359893119 2600822924 528734635 1541459225)) (xa-air-rt-w1d-u32s-to-le sha-k-vals) (xa-air-rt-w1d-u32s-to-u64-le sha-k-vals) (xa-air-rt-w1d-lut256-rev 255 (list 9 10 13 32) nil) (xa-air-rt-w1d-lut256-rev 255 (list 9 10 13 32 34 39 40 41 44 59 96) nil) (xa-air-rt-w1d-splats32-rev (reverse (list 9 10 13 32)) nil) (xa-air-rt-w1d-hmask-rev 32 nil) (xa-air-rt-w1d-splats32-rev (reverse (list 211 59 96)) nil) (xa-air-rt-w1d-u32s-to-le
-                 (list 1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768
-                       65536 131072 262144 524288 1048576 2097152 4194304 8388608
-                       16777216 33554432 67108864 134217728 268435456 536870912 1073741824 2147483648)) (xa-air-rt-w1d-rep-rev 54 16
-                 (xa-air-rt-w1d-rep-rev 92 16
-                   (cons 128 (xa-air-rt-w1d-rep-rev 0 29 (list 3 0))))) (xa-air-rt-w1d-crc32c-s8-bytes) (xa-air-rt-w1d-mask8-bytes))))
-         (strs
-           (xa-air-rt-w1d-msg-data)))
+           (xa-air-rt-tmpl-p
+             "((data \"rt_d_empty_map_raw\" \"raw\" (168 24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0)) (data \"rt_d_byte_strs\" \"raw\" $x0) (data \"rt_d_sha_h0\" \"raw\" $x1) (data \"rt_d_sha_k\" \"raw\" $x2) (data \"rt_d_sha_k64\" \"raw\" $x3) (data \"rt_d_lut_ws\" \"raw\" $x4) (data \"rt_d_lut_delim\" \"raw\" $x5) (data \"rt_d_simd_ws\" \"raw\" $x6) (data \"rt_d_simd_hmask\" \"raw\" $x7) (data \"rt_d_simd_atom_k\" \"raw\" $x8) (data \"rt_d_bit32\" \"raw\" $x9) (data \"rt_d_hmac_consts\" \"raw\" $x10) (data \"rt_d_crc32c_s8\" \"raw\" $x11) (data \"rt_d_mask8_idx\" \"raw\" $x12))"
+             "$x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9 $x10 $x11 $x12"
+             (list (xa-air-rt-w1d-byte-strs-rev 255 nil)
+               (xa-air-rt-w1d-u32s-to-le (xa-std-parse-lisp "1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225"))
+               (xa-air-rt-w1d-u32s-to-le sha-k-vals) (xa-air-rt-w1d-u32s-to-u64-le sha-k-vals)
+               (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32") nil)
+               (xa-air-rt-w1d-lut256-rev 255 (xa-std-parse-lisp "9 10 13 32 34 39 40 41 44 59 96") nil)
+               (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "32 13 10 9") nil)
+               (xa-air-rt-w1d-hmask-rev 32 nil)
+               (xa-air-rt-w1d-splats32-rev (xa-std-parse-lisp "96 59 211") nil)
+               (xa-air-rt-w1d-u32s-to-le (xa-std-parse-lisp "1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576 2097152 4194304 8388608 16777216 33554432 67108864 134217728 268435456 536870912 1073741824 2147483648"))
+               (xa-air-rt-w1d-rep-rev 54 16 (xa-air-rt-w1d-rep-rev 92 16 (cons 128 (xa-air-rt-w1d-rep-rev 0 29 (list 3 0)))))
+               (xa-air-rt-w1d-crc32c-s8-bytes) (xa-air-rt-w1d-mask8-bytes))))
+         (strs (xa-air-rt-w1d-msg-data)))
     (xa-air-rt-w1d-concat
       (list raw-tables strs (xa-air-rt-w1d-html-data) (xa-air-rt-w1d-aead-data)
             (xa-air-rt-w1d-blake2b-data) (xa-air-rt-w1d-sha1-data)
@@ -713,12 +697,12 @@
       (xa-air-rt-w1d-helper-part-04))))
 
 ;; Public export assembling Wave 1 Data helper routines (eagerly expanded).
-(def xa-air-rt-w1d-helper-routines ()
+(def- xa-air-rt-w1d-helper-routines ()
   (xa-air-rt-w1d-helper-with
     (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-helper-part-02) nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;; Lazy helper routines keeping compacted part-02 unexpanded until reachable.
-(def xa-air-rt-w1d-helper-routines-lazy ()
+(def- xa-air-rt-w1d-helper-routines-lazy ()
   (xa-air-rt-w1d-helper-with
     (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-helper-part-02) 'w2p nil nil)))
 
@@ -730,7 +714,7 @@
 ;; the f64 param sc) over n lanes: four W-byte vector steps per iteration, single vector steps, then scalar lanes via
 ;; `tail`. W = 32 (AVX/AVX2, ending in vzeroupper) or 16 (SSE2); when `ret-res` is true, carries and returns `res` for
 ;; frameless tail-call dispatch. The 16-byte body is also the AArch64 arm (NEON).
-(def xa-air-rt-w1d-x64-ew-routine (rname vop vt w sh-grp sh-vec msk esz bcast tail ret-res)
+(def- xa-air-rt-w1d-x64-ew-routine (rname vop vt w sh-grp sh-vec msk esz bcast tail ret-res)
   (let* ((step (if bcast
                  (xa-air-rt-tmpl-s2 '(vstore $x0 d OFF ($x1 (vload $x0 x OFF) vs)) '($x0 $x1) vt vop)
                  (xa-air-rt-tmpl-s2
@@ -788,19 +772,19 @@
             (list (list 'portable ret-form)))))))
 
 ;; Replaces the OFF placeholder of a vector step template with a byte offset.
-(def xa-air-rt-w1d-x64-subst-off (step off)
+(def- xa-air-rt-w1d-x64-subst-off (step off)
   (xa-air-rt-w1d-x64-subst-sym step 'OFF off))
 
 ;; Replaces symbol `from` with `to` throughout a nested statement template (explicit-stack tree walk).
-(def xa-air-rt-w1d-x64-subst-sym (form from to)
+(def- xa-air-rt-w1d-x64-subst-sym (form from to)
   (car (xa-air-rt-w1d-x64-subst-sym-list (list form) from to)))
 
 ;; Replaces symbol `from` with `to` in every form of a list of templates, rebuilding nested lists iteratively.
-(def xa-air-rt-w1d-x64-subst-sym-list (forms from to)
+(def- xa-air-rt-w1d-x64-subst-sym-list (forms from to)
   (xa-air-rt-w1d-x64-subst-walk (list (cons forms nil)) from to))
 
 ;; Explicit-stack tree rebuild for `xa-air-rt-w1d-x64-subst-sym-list`: each frame is (pending . done-reversed).
-(def xa-air-rt-w1d-x64-subst-walk (stk from to)
+(def- xa-air-rt-w1d-x64-subst-walk (stk from to)
   (let* ((fr (car stk))
          (pending (car fr))
          (done (cdr fr)))
@@ -858,20 +842,20 @@
         (cons (list 'routine (car s) ps '-> rets '(attrs noguard) (list 'xa-lazy-rt 'x64-ew s)) acc)))))
 
 ;; Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
-(def xa-air-rt-w1d-x64-ew-routines ()
+(def- xa-air-rt-w1d-x64-ew-routines ()
   (xa-air-rt-w1d-x64-ew-loop (xa-air-rt-w1d-x64-ew-specs) nil))
 
 ;; Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
-(def xa-air-rt-w1d-x64-ew-routines-lazy ()
+(def- xa-air-rt-w1d-x64-ew-routines-lazy ()
   (xa-air-rt-w1d-x64-ew-lazy-loop (xa-air-rt-w1d-x64-ew-specs) nil))
 
 ;; Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
-(def xa-air-rt-w1d-a64-shared ()
+(def- xa-air-rt-w1d-a64-shared ()
   (list "rt_w1x_f64_sum_sse" "rt_w1x_f64_dot_sse" "rt_w1x_f64_axpy_sse" "rt_w1x_f64_mul_add1_sse"))
 
 ;; Gives each routine form named in `names` an aarch64 `impl` arm equal to its x86-64 arm; others pass through. Raises
 ;; unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
-(def xa-air-rt-w1d-share-x64-arms (names forms acc)
+(def- xa-air-rt-w1d-share-x64-arms (names forms acc)
   (if (null forms)
     (if (xa-air-rt-w1d-all-once-p names acc)
       (reverse acc)
@@ -881,20 +865,20 @@
         (cons (if (xa-air-dual-str-mem-p (nth 1 f) names) (xa-air-rt-w1d-add-a64-arm f) f) acc)))))
 
 ;; Number of routine forms in `forms` named `name`.
-(def xa-air-rt-w1d-name-count (forms name n)
+(def- xa-air-rt-w1d-name-count (forms name n)
   (if (null forms)
     n
     (xa-air-rt-w1d-name-count (cdr forms) name (if (equal (nth 1 (car forms)) name) (fx+ n 1) n))))
 
 ;; Whether every name in `names` names exactly one routine form in `forms`.
-(def xa-air-rt-w1d-all-once-p (names forms)
+(def- xa-air-rt-w1d-all-once-p (names forms)
   (cond
     ((null names) t)
     ((not (= (xa-air-rt-w1d-name-count forms (car names) 0) 1)) nil)
     (t (xa-air-rt-w1d-all-once-p (cdr names) forms))))
 
 ;; Whether an `impl` arm list already has an arm for target symbol `tgt`.
-(def xa-air-rt-w1d-has-arm-p (arms tgt)
+(def- xa-air-rt-w1d-has-arm-p (arms tgt)
   (cond
     ((null arms) nil)
     ((and (pairp (car arms)) (eq (car (car arms)) tgt)) t)
@@ -902,7 +886,7 @@
 
 ;; Inserts `(aarch64 . S)` right after the `(x86-64 . S)` arm of a `(routine name params -> rets (attrs ...) (impl ...))`
 ;; form, raising if the form does not have that shape or already has an aarch64 arm.
-(def xa-air-rt-w1d-add-a64-arm (f)
+(def- xa-air-rt-w1d-add-a64-arm (f)
   (let* ((impl (nth 6 f))
          (x86 (if (and (pairp impl) (eq (car impl) 'impl)) (nth 1 impl) nil)))
     (if (not (and (pairp x86) (eq (car x86) 'x86-64) (= (xa-list-len f) 7)
@@ -1831,7 +1815,7 @@
   (xa-append-fast (xa-air-rt-w1d-simd-extra-a) (xa-air-rt-w1d-simd-extra-b)))
 
 ;; Public export assembling x64 SIMD routines in exact template order (eagerly expanded).
-(def xa-air-rt-w1d-x64-simd-routines ()
+(def- xa-air-rt-w1d-x64-simd-routines ()
   (xa-air-rt-w1d-concat
     (list
       (xa-air-rt-w1d-x64-ew-routines)
@@ -1840,7 +1824,7 @@
       (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-x64-simd-extra-raw) nil (xa-air-rt-w1n-stmpl) nil))))
 
 ;; Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order).
-(def xa-air-rt-w1d-x64-simd-routines-lazy ()
+(def- xa-air-rt-w1d-x64-simd-routines-lazy ()
   (xa-air-rt-w1d-concat
     (list
       (xa-air-rt-w1d-x64-ew-routines-lazy)

@@ -34,7 +34,7 @@
 
 ;; Pushes each type argument of a `("g"/"m" name args)` term onto `xa-gtyp-eff-claim-pol-p`'s worklist using
 ;; that parameter's computed variance (`'strict` pushes both polarities, `'contra` flips `pos`).
-(def xa-gtyp-claim-push-g (name args pos idx subst rem)
+(def- xa-gtyp-claim-push-g (name args pos idx subst rem)
   (if (null (pairp args))
     rem
     (let* ((m (xa-gtyp-inv-mode-at name (xa-gtyp-inv-mode name) idx subst))
@@ -126,7 +126,7 @@
     (and (not (null rs)) (not (null (xa-sb-has-p key rs))))))
 
 ;; `subst` with unification variable key `key` marked rigid (`xa-gtyp-rigid-key-p`) and logged in `" ?rigid-log"`.
-(def xa-gtyp-rigid-mark (key subst)
+(def- xa-gtyp-rigid-mark (key subst)
   (let ((rs (get subst " ?rigid")))
     (if (and (not (null rs)) (xa-sb-has-p key rs))
       subst
@@ -136,7 +136,7 @@
 ;; The binding key of the chain end of the raw term `r` when `r` is a bound, non-rigid unification variable whose binding
 ;; holds bottom (`xa-gtyp-has-bot-p`), else nil: such a FLEXIBLE binding only ever took values in, so a further value
 ;; refills its bottom slots (`xa-gtyp-bot-fill`).
-(def xa-gtyp-flex-bot-key (r subst)
+(def- xa-gtyp-flex-bot-key (r subst)
   (if (and (xa-gtyp-tag-p r "uv") (pairp (cdr r)) (not (null (get subst (xa-gtyp-uv-key (nth 1 r))))))
     (let ((key (xa-gtyp-uv-key (nth 1 (xa-gtyp-uv-chain-end r subst)))))
       (if (and (null (xa-gtyp-rigid-key-p key subst)) (xa-gtyp-has-bot-p (get subst key) subst)) key nil))
@@ -171,7 +171,7 @@
   (xa-gtyp-absorb-deep-loop (list t2) subst 0))
 
 ;; Worker of `xa-gtyp-absorb-unk-deep` over a worklist of type terms (bounded by 4x `xa-gtyp-size-lim` nodes).
-(def xa-gtyp-absorb-deep-loop (stk subst n)
+(def- xa-gtyp-absorb-deep-loop (stk subst n)
   (if (null stk)
     subst
     (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
@@ -218,11 +218,11 @@
   (xa-gtyp-nom-tbl-claim-p t0 " ?enclaims" subst))
 
 ;; The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
-(def xa-gtyp-nom-pol-claim-p (t0 pos subst)
+(def- xa-gtyp-nom-pol-claim-p (t0 pos subst)
   (if pos (xa-gtyp-nom-claim-p t0 subst) (xa-gtyp-nom-negclaim-p t0 subst)))
 
 ;; True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
-(def xa-gtyp-nom-tbl-claim-p (t0 key subst)
+(def- xa-gtyp-nom-tbl-claim-p (t0 key subst)
   (let ((tbl (if (null subst) nil (get subst key))))
     (and (not (null tbl))
       (let ((nm (xa-gtyp-claim-nom-name t0)))
@@ -230,20 +230,20 @@
 
 ;; True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked effect-carrying in `subst`
 ;; (`" ?efftp"`, seeded by `xa-gtyp-init-dyn` for the generic re-check `xa-gtyp-eff-tp-recheck` runs on claiming calls).
-(def xa-gtyp-tp-marked-p (nm subst)
+(def- xa-gtyp-tp-marked-p (nm subst)
   (let ((ms (if (null subst) nil (get subst " ?efftp")))
         (root (xa-gtyp-tp-root-name nm)))
     (and (not (null ms)) (not (equal root "")) (xa-sb-has-p root ms))))
 
 ;; True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked as owing a negative effect
 ;; obligation (`" ?effntp"`): the re-check of a generic a call instantiates with such a type, as `(launder pure-g)`.
-(def xa-gtyp-tp-nmarked-p (nm subst)
+(def- xa-gtyp-tp-nmarked-p (nm subst)
   (let ((ms (if (null subst) nil (get subst " ?effntp")))
         (root (xa-gtyp-tp-root-name nm)))
     (and (not (null ms)) (not (equal root "")) (xa-sb-has-p root ms))))
 
 ;; Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
-(def xa-gtyp-var-join (v1 v2)
+(def- xa-gtyp-var-join (v1 v2)
   (cond
     ((eq v1 'none) v2)
     ((eq v2 'none) v1)
@@ -251,7 +251,7 @@
     (t 'inv)))
 
 ;; Composes an enclosing polarity `outer` with a nested parameter variance `inner` (`contra * contra = cov`).
-(def xa-gtyp-var-compose (outer inner)
+(def- xa-gtyp-var-compose (outer inner)
   (cond
     ((or (eq outer 'none) (eq inner 'none)) 'none)
     ((or (eq outer 'inv) (eq inner 'inv) (eq outer 'invt) (eq inner 'invt)) 'inv)
@@ -260,12 +260,12 @@
     (t 'cov)))
 
 ;; Builds a list of `n` `'none` entries as the initial variance vector for a generic struct or ADT.
-(def xa-gtyp-tvar-init-list (n acc)
+(def- xa-gtyp-tvar-init-list (n acc)
   (if (<= n 0) acc (xa-gtyp-tvar-init-list (- n 1) (cons 'none acc))))
 
 ;; Collects `(name tparams raw-fields)` records for every generic `" ?typmeta:<name>"` in `st0` and seeds
 ;; `tbl` with all-`'none` variance lists, returning `(decls . tbl)`.
-(def xa-gtyp-tvar-decls (keys st0 decls tbl)
+(def- xa-gtyp-tvar-decls (keys st0 decls tbl)
   (if (null keys)
     (cons decls tbl)
     (let ((k (car keys)))
@@ -283,21 +283,21 @@
         (xa-gtyp-tvar-decls (cdr keys) st0 decls tbl)))))
 
 ;; Reads back the ordered variance list for `tps` from `vmap`.
-(def xa-gtyp-tvar-vmap-read (tps vmap acc)
+(def- xa-gtyp-tvar-vmap-read (tps vmap acc)
   (if (null tps)
     (reverse acc)
     (let ((hit (xa-avl-get (car tps) vmap)))
       (xa-gtyp-tvar-vmap-read (cdr tps) vmap (cons (if (null hit) 'inv (cdr hit)) acc)))))
 
 ;; Pushes each raw type expression in `xs` onto worklist `rem` with polarity `pol` (skipping `'none`).
-(def xa-gtyp-tvar-push-pol (xs pol rem)
+(def- xa-gtyp-tvar-push-pol (xs pol rem)
   (if (or (null (pairp xs)) (eq pol 'none))
     rem
     (xa-gtyp-tvar-push-pol (cdr xs) pol (cons (cons (car xs) pol) rem))))
 
 ;; Pushes arguments `args` of a user generic application using its current parameter variances `vs` composed
 ;; with `pol`, skipping positions whose composed variance is `'none`.
-(def xa-gtyp-tvar-push-nom (args vs pol rem)
+(def- xa-gtyp-tvar-push-nom (args vs pol rem)
   (if (or (null (pairp args)) (null (pairp vs)))
     rem
     (let ((p1 (xa-gtyp-var-compose pol (car vs))))
@@ -305,7 +305,7 @@
         (if (eq p1 'none) rem (cons (cons (car args) p1) rem))))))
 
 ;; Marks every parameter in `tps` as `'inv` (fail-closed fallback on worklist budget exhaustion).
-(def xa-gtyp-tvar-all-inv (tps acc)
+(def- xa-gtyp-tvar-all-inv (tps acc)
   (if (null tps) acc (xa-gtyp-tvar-all-inv (cdr tps) (xa-avl-put (car tps) 'inv acc))))
 
 ;; Explicit-stack walk over `(raw-type . polarity)` items updating `vmap` for one generic struct or ADT under
@@ -365,7 +365,7 @@
           (xa-gtyp-tvar-walk (cons (cons (car x) 'inv) (cons (cons (cdr x) 'inv) rem)) tps tbl vmap (+ n 1))))))))
 
 ;; One fixpoint pass over all generic struct/ADT declarations `decls`, returning `(changed-p . updated-tbl)`.
-(def xa-gtyp-tvar-pass (decls tbl changed)
+(def- xa-gtyp-tvar-pass (decls tbl changed)
   (if (null decls)
     (cons changed tbl)
     (let* ((d (car decls))
@@ -382,13 +382,13 @@
 
 ;; Iterates `xa-gtyp-tvar-pass` to a least fixpoint over the height-2 variance lattice (cycle-safe on recursive
 ;; and mutually recursive generic structs and ADTs).
-(def xa-gtyp-tvar-fix (decls tbl)
+(def- xa-gtyp-tvar-fix (decls tbl)
   (let ((r (xa-gtyp-tvar-pass decls tbl nil)))
     (if (car r) (xa-gtyp-tvar-fix decls (cdr r)) (cdr r))))
 
 ;; Computes the field-use variance table (`name -> (v0 v1 ...)`) for all generic structs and ADTs in `st0`,
 ;; or `nil` when none exist.
-(def xa-gtyp-tvar-noms (keys st0)
+(def- xa-gtyp-tvar-noms (keys st0)
   (let ((dt (xa-gtyp-tvar-decls keys st0 nil nil)))
     (if (null (car dt)) nil (xa-gtyp-tvar-fix (car dt) (cdr dt)))))
 
@@ -445,12 +445,12 @@
 ;; every pending declaration's fields both ways under the current tables, enters it into the table of each reading
 ;; that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
 ;; per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
-(def xa-gtyp-claim-fix (decls ptbl ntbl tvtbl)
+(def- xa-gtyp-claim-fix (decls ptbl ntbl tvtbl)
   (let ((r (xa-gtyp-claim-pass decls ptbl ntbl tvtbl nil nil)))
     (if (nth 0 r) (xa-gtyp-claim-fix (nth 3 r) (nth 1 r) (nth 2 r) tvtbl) (cons ptbl ntbl))))
 
 ;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
-(def xa-gtyp-claim-pass (decls ptbl ntbl tvtbl moved pend)
+(def- xa-gtyp-claim-pass (decls ptbl ntbl tvtbl moved pend)
   (if (null decls)
     (list moved ptbl ntbl pend)
     (let* ((d (car decls))
@@ -474,7 +474,7 @@
 
 ;; Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
 ;; effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
-(def xa-gtyp-eff-tp-bound (tps tmap subst acc neg)
+(def- xa-gtyp-eff-tp-bound (tps tmap subst acc neg)
   (if (null tps)
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
@@ -488,7 +488,7 @@
 ;; declaring no result type returns the type inferred for its body, `grhit` from `grtbl` (`xa-gtyp-inf-ret-tp-out-p`).
 ;; A parameter met only in plain argument positions such as `(xs (list A))` only receives values, so the body, which
 ;; sees it rigid, can never hand a forged one to code trusting its instantiation.
-(def xa-gtyp-tp-out-filter (tps ghit grhit acc)
+(def- xa-gtyp-tp-out-filter (tps ghit grhit acc)
   (cond
     ((null tps) (reverse acc))
     ((or (null ghit)
@@ -501,7 +501,7 @@
 ;; its body, `grhit` (rigid parameters read `("tp" nm)`): it occurs there at a positive or invariant position
 ;; (`xa-gtyp-res-tp-out-p`), or the inferred result is missing (`any`) or widened (`xa-gtyp-widened-p`), which fails
 ;; closed. `(def (sneak A) ((x A) (y any)) (mv-let ((r A)) y r))` returns its rigid `A` while declaring nothing.
-(def xa-gtyp-inf-ret-tp-out-p (nm grhit)
+(def- xa-gtyp-inf-ret-tp-out-p (nm grhit)
   (or (null grhit) (xa-gtyp-widened-p grhit) (xa-gtyp-res-tp-out-p nm (list (cons grhit 'pos)) 0)))
 
 ;; `xa-gtyp-raw-tp-out-p` over resolved type terms: true when the rigid parameter `("tp" nm)` occurs at a positive or
@@ -509,7 +509,7 @@
 ;; the builtin immutable containers keep it, any other application (a user nominal, `pid`) is invariant, and an
 ;; unknown form or a budget past 4x `xa-gtyp-size-lim` answers true (fails closed). An unbound variable of an inferred
 ;; result is generalized at every call (`xa-gtyp-fresh-uvs-eval`), so it never carries the parameter.
-(def xa-gtyp-res-tp-out-p (nm stk n)
+(def- xa-gtyp-res-tp-out-p (nm stk n)
   (cond
     ((null stk) nil)
     ((> n (* 4 (xa-gtyp-size-lim))) t)
@@ -543,12 +543,12 @@
          (t t))))))
 
 ;; Flips a raw-type polarity across a function parameter (`'both` stays).
-(def xa-gtyp-raw-pol-flip (pol)
+(def- xa-gtyp-raw-pol-flip (pol)
   (cond ((eq pol 'pos) 'neg) ((eq pol 'neg) 'pos) (t 'both)))
 
 ;; True when type parameter `nm` occurs at a positive or invariant position of the `(raw-type . polarity)`
 ;; worklist `stk`; a budget past 4x `xa-gtyp-size-lim` answers true (fails closed).
-(def xa-gtyp-raw-tp-out-p (nm stk n)
+(def- xa-gtyp-raw-tp-out-p (nm stk n)
   (cond
     ((null stk) nil)
     ((> n (* 4 (xa-gtyp-size-lim))) t)
@@ -575,7 +575,7 @@
          (t (xa-gtyp-raw-tp-out-p nm (xa-nt-gref-push-pol x 'both rem) (+ n 1))))))))
 
 ;; True when every type-parameter name in `tps` is in AVL set `done`.
-(def xa-gtyp-str-list-in-avl-p (tps done)
+(def- xa-gtyp-str-list-in-avl-p (tps done)
   (cond
     ((null tps) t)
     ((or (null done) (null (xa-sb-has-p (car tps) done))) nil)
@@ -589,7 +589,7 @@
 ;; is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
 ;; marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
 ;; `w`, advanced by the re-check when `state` has a budget.
-(def xa-gtyp-eff-tp-recheck (fn frec ghit tpavl neg state w)
+(def- xa-gtyp-eff-tp-recheck (fn frec ghit tpavl neg state w)
   (let* ((st0a (vec-ref state 3))
          (funs (vec-ref state 1))
          (grtbl (vec-ref state 5))
@@ -623,7 +623,7 @@
 ;; them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
 ;; compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
 ;; are inferred. Returns `dyn`, its work clock advanced in a sandbox.
-(def xa-gtyp-eff-tp-chk-call (hn tps tmap state dyn)
+(def- xa-gtyp-eff-tp-chk-call (hn tps tmap state dyn)
   (if (or (null tps) (not (null (vec-ref state 6))))
     dyn
     (let* ((st0 (vec-ref state 3))
@@ -645,7 +645,7 @@
 ;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
 ;; or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 ;; `dyn`, its work clock advanced in a sandbox.
-(def xa-gtyp-eff-tp-recheck-if (hn frec ghit bound0 neg state dyn)
+(def- xa-gtyp-eff-tp-recheck-if (hn frec ghit bound0 neg state dyn)
   (if (null bound0)
     dyn
     (let ((bound (xa-gtyp-lr-plain-list bound0 nil))
@@ -676,7 +676,7 @@
       (xa-gtyp-eff-tp-drain-loop refs state dyn))))
 
 ;; Worker of `xa-gtyp-eff-tp-drain`.
-(def xa-gtyp-eff-tp-drain-loop (refs state dyn)
+(def- xa-gtyp-eff-tp-drain-loop (refs state dyn)
   (if (null refs)
     dyn
     (let ((r (car refs)))
@@ -697,7 +697,7 @@
 ;; `"h"` terms and the element of a length-indexed vector (`(sneak (vec x x) z)` binds `A` to `("vn" "vec" x 2)`)
 ;; included: true when a term of `stk` holds an unbound variable with id >= `min_gid`. A budget past 4x
 ;; `xa-gtyp-size-lim` nodes answers true (fails closed).
-(def xa-gtyp-has-uv-ge-deep-p (stk min_gid subst n)
+(def- xa-gtyp-has-uv-ge-deep-p (stk min_gid subst n)
   (if (null stk)
     nil
     (let ((t0 (xa-gtyp-deref (car stk) subst))
@@ -729,7 +729,7 @@
 ;; Renames each type parameter's binding in `tmap` through `uvmap` (keys are printed variable ids) at any depth
 ;; (`xa-gtyp-uv-rename`): `(sneak (list x) z)` in a `let`-polymorphic lambda binds `A` to `("g" "list" (x))`, whose
 ;; `x` must become the use's fresh copy too, or the use's bindings never reach the re-check.
-(def xa-gtyp-eff-remap-tmap (tps tmap uvmap subst acc)
+(def- xa-gtyp-eff-remap-tmap (tps tmap uvmap subst acc)
   (if (null tps)
     acc
     (let* ((k (car tps))
@@ -740,12 +740,12 @@
 ;; Type `t0`, resolved under `subst`, with every unbound unification variable that `uvmap` renames (keys are printed
 ;; variable ids) replaced by its copy wherever it occurs: the renamings are added to `subst` as bindings of the old
 ;; variables (`xa-gtyp-uv-ren-subst`), which `xa-gtyp-resolve-eval` then substitutes through every constructor.
-(def xa-gtyp-uv-rename (t0 uvmap subst)
+(def- xa-gtyp-uv-rename (t0 uvmap subst)
   (if (null t0) nil (xa-gtyp-resolve-eval t0 (xa-gtyp-uv-ren-subst (list t0) uvmap subst subst 0) nil)))
 
 ;; `ren` (initially `subst`) extended with a binding of each unbound variable reachable from the terms of `stk`
 ;; under `subst` that `uvmap` renames, to its copy (bounded by 4x `xa-gtyp-size-lim` visited nodes).
-(def xa-gtyp-uv-ren-subst (stk uvmap subst ren n)
+(def- xa-gtyp-uv-ren-subst (stk uvmap subst ren n)
   (if (null stk)
     ren
     (let ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
@@ -771,7 +771,7 @@
 
 ;; Reports whether a type term contains any flow-refined rigid parameter `("tp" name kind)` or a
 ;; heterogeneous list type that records its element types.
-(def xa-gtyp-has-vec-tp-p (stk)
+(def- xa-gtyp-has-vec-tp-p (stk)
   (if (null stk)
     nil
     (let ((t0 (car stk))
@@ -1219,7 +1219,7 @@
 
 ;; Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
 ;; subset of the expected one, and anything else falls back to the invariant unify path.
-(def xa-gtyp-unify-eff-cov (t2 rem subst n)
+(def- xa-gtyp-unify-eff-cov (t2 rem subst n)
   (let ((ea (xa-gtyp-deref (car t2) subst))
         (eb (xa-gtyp-deref (cdr t2) subst)))
     (if (and (xa-gtyp-tag-p ea "eff") (xa-gtyp-tag-p eb "eff"))
@@ -1232,7 +1232,7 @@
 ;; literal type `t2`, whose recorded slots a tuple check reads as exact claims: equal-length slots pair up, other
 ;; recorded slots fail, and unknown slots pass only when no slot of `t2` makes a definite effect claim
 ;; (`xa-gtyp-eff-cast-bad-p`), binding `t2`'s open variables to `any` like any other unknown actual.
-(def xa-gtyp-unify-het-slots (ls1 t2 rem subst n)
+(def- xa-gtyp-unify-het-slots (ls1 t2 rem subst n)
   (cond
     ((and (pairp ls1) (equal (xa-list-len ls1) (xa-list-len (nth 2 t2))))
      (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs ls1 (nth 2 t2) rem) subst n))
@@ -1243,7 +1243,7 @@
 ;; Unifies the recorded literal slot types `ls1` of an actual vector (nil when unknown) against the recorded slots `ls2`
 ;; of an expected `("g" "vec" (E) ls2)` term `t2` (exact per-slot claims a tuple check reads): equal-length slots pair
 ;; up, other recorded slots fail, and unknown slots pass only when no slot makes a claim (`xa-gtyp-claim-bot-p`).
-(def xa-gtyp-unify-lit-slots (ls1 ls2 t2 rem subst n)
+(def- xa-gtyp-unify-lit-slots (ls1 ls2 t2 rem subst n)
   (cond
     ((and (pairp ls1) (equal (xa-list-len ls1) (xa-list-len ls2)))
      (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs ls1 ls2 rem) subst n))
@@ -1252,7 +1252,7 @@
     (t (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep t2 subst) n))))
 
 ;; True when the raw term `r` is a bound unification variable whose chain end is rigid (`xa-gtyp-rigid-key-p`).
-(def xa-gtyp-rigid-raw-p (r subst)
+(def- xa-gtyp-rigid-raw-p (r subst)
   (and (not (null (get subst (xa-gtyp-uv-key (nth 1 r)))))
     (xa-gtyp-rigid-key-p (xa-gtyp-uv-key (nth 1 (xa-gtyp-uv-chain-end r subst))) subst)))
 
@@ -1265,7 +1265,7 @@
   (and (null (get subst " ?probe")) (xa-gtyp-bot-sink-loop (list (cons a e)) subst 0 nil)))
 
 ;; True when some argument type of `as` would put a value into a bottom slot of the matching receiver type in `es`.
-(def xa-gtyp-bot-sinks-bad-p (as es subst)
+(def- xa-gtyp-bot-sinks-bad-p (as es subst)
   (cond
     ((or (null (pairp as)) (null (pairp es))) nil)
     ((xa-gtyp-bot-sink-bad-p (car as) (car es) subst) t)
@@ -1273,7 +1273,7 @@
 
 ;; Worker of `xa-gtyp-bot-sink-bad-p` over `(source . receiver)` pairs aligned structurally; mismatched shapes stop the
 ;; walk there (the unifier itself decides whether they fit).
-(def xa-gtyp-bot-sink-loop (stk subst n seen)
+(def- xa-gtyp-bot-sink-loop (stk subst n seen)
   (if (null stk)
     nil
     (let* ((ra (car (car stk)))
@@ -1325,7 +1325,7 @@
     (xa-gtyp-unify-or-some-plain t1 ms subst n)))
 
 ;; Plain member-by-member union matching when no active length-indexed disjunction is present.
-(def xa-gtyp-unify-or-some-plain (t1 ms subst n)
+(def- xa-gtyp-unify-or-some-plain (t1 ms subst n)
   (if (null ms)
     (cons nil subst)
     (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
@@ -1335,14 +1335,14 @@
         (xa-gtyp-unify-or-some-plain t1 (cdr ms) subst (+ n 1))))))
 
 ;; Checks that every member of an actual closed union is accepted by some member of the expected union.
-(def xa-gtyp-unify-or-all (ss ms subst n)
+(def- xa-gtyp-unify-or-all (ss ms subst n)
   (if (null ss)
     (cons t subst)
     (let ((r (xa-gtyp-unify-or-some (car ss) ms subst n)))
       (if (car r) (xa-gtyp-unify-or-all (cdr ss) ms (cdr r) (+ n 1)) (cons nil subst)))))
 
 ;; Upcasts a closed union to one non-union expected type: sound only when every member satisfies it.
-(def xa-gtyp-unify-or-every (ss tk subst n)
+(def- xa-gtyp-unify-or-every (ss tk subst n)
   (if (null ss)
     (cons t subst)
     (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
@@ -1400,14 +1400,14 @@
 
 ;; True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
 ;; function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
-(def xa-gtyp-eff-opaque-atom-ok-p (s)
+(def- xa-gtyp-eff-opaque-atom-ok-p (s)
   (or (xa-sym-lit-p s)
     (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "strbuf" "ext-bytes" "mut-bytes" "pid")
     (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
     (xa-str-in s "vec" "list" "pvec" "map" "pair" "tuple" "future" "__err__")))
 
 ;; Builtin generic container constructors whose type arguments alone determine effect opacity.
-(def xa-gtyp-eff-opaque-builtin-g-p (nm)
+(def- xa-gtyp-eff-opaque-builtin-g-p (nm)
   (xa-str-in nm "vec" "list" "pvec" "map" "pair" "tuple" "pid" "future"))
 
 ;; True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`).
@@ -1420,7 +1420,7 @@
 ;; Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
 ;; nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
 ;; checked directly on the worklist).
-(def xa-gtyp-eff-opaque-tmap (tps acc)
+(def- xa-gtyp-eff-opaque-tmap (tps acc)
   (if (null tps)
     acc
     (xa-gtyp-eff-opaque-tmap (cdr tps) (xa-avl-put (car tps) "i64" acc))))
@@ -1428,7 +1428,7 @@
 ;; Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
 ;; already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
 ;; effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
-(def xa-gtyp-eff-opaque-nom-expand (nm targs has-args rem st0 seen)
+(def- xa-gtyp-eff-opaque-nom-expand (nm targs has-args rem st0 seen)
   (if (xa-sb-has-p nm seen)
     (cons nil (cons rem seen))
     (let ((tm (if (null st0) nil (xa-sb-get-val (cat " ?typmeta:" nm) st0))))
@@ -1488,7 +1488,7 @@
 ;; Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
 ;; is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
 ;; union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
-(def xa-gtyp-gradual-union-ok-p (da db subst)
+(def- xa-gtyp-gradual-union-ok-p (da db subst)
   (let ((st0 (xa-sb-get-val " ?st0" subst)))
     (cond
       ((and (or (null da) (equal da "__err__")) (xa-gtyp-or-p db))
@@ -1502,7 +1502,7 @@
 ;; is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
 ;; sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
 ;; meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
-(def xa-gtyp-inv-arg-ok-p (a b subst)
+(def- xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
@@ -1619,7 +1619,7 @@
 ;;; unanalyzable declaration settles on invariant.
 
 ;; True when `tps` declares at least one effect parameter (a `"!e"` entry).
-(def xa-gtyp-has-effparam-p (tps)
+(def- xa-gtyp-has-effparam-p (tps)
   (cond
     ((null (pairp tps)) nil)
     ((and (stringp (car tps)) (fx> (len (car tps)) 1) (fx= (at (car tps) 0) 33)) t)
@@ -1627,7 +1627,7 @@
 
 ;; `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
 ;; variant field types flattened, forming the input of the variance fixpoint.
-(def xa-gtyp-effvar-decls (keys st0 acc)
+(def- xa-gtyp-effvar-decls (keys st0 acc)
   (if (null keys)
     acc
     (let ((k (car keys)))
@@ -1643,7 +1643,7 @@
         (xa-gtyp-effvar-decls (cdr keys) st0 acc)))))
 
 ;; Flips the polarity of a stored function's parameter position; an invariant position stays invariant.
-(def xa-gtyp-ev-flip (pol)
+(def- xa-gtyp-ev-flip (pol)
   (cond
     ((eq pol 'pos) 'neg)
     ((eq pol 'neg) 'pos)
@@ -1651,7 +1651,7 @@
 
 ;; Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
 ;; effect slot keeps `pol`, every other slot is invariant.
-(def xa-gtyp-ev-push-nom (args flags pol rem)
+(def- xa-gtyp-ev-push-nom (args flags pol rem)
   (if (null (pairp args))
     rem
     (xa-gtyp-ev-push-nom (cdr args) (if (pairp flags) (cdr flags) nil) pol
@@ -1659,7 +1659,7 @@
 
 ;; Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
 ;; parameter occurring at a non-covariant position.
-(def xa-gtyp-ev-scan (stk tbl bad n)
+(def- xa-gtyp-ev-scan (stk tbl bad n)
   (if (null stk)
     bad
     (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
@@ -1703,7 +1703,7 @@
 
 ;; Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
 ;; and every value type parameter stays invariant (`nil`).
-(def xa-gtyp-ev-flags (tps bad acc)
+(def- xa-gtyp-ev-flags (tps bad acc)
   (if (null (pairp tps))
     (reverse acc)
     (xa-gtyp-ev-flags (cdr tps) bad
@@ -1713,7 +1713,7 @@
         acc))))
 
 ;; One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`.
-(def xa-gtyp-ev-pass (decls tbl changed)
+(def- xa-gtyp-ev-pass (decls tbl changed)
   (if (null decls)
     (cons changed tbl)
     (let* ((d (car decls))
@@ -1734,7 +1734,7 @@
       (if (car r) (xa-gtyp-ev-fix decls (cdr r) (fx- rounds 1)) (cdr r)))))
 
 ;; Seeds every declaration's effect parameters as covariant before the fixpoint demotes them.
-(def xa-gtyp-ev-seed (decls tbl)
+(def- xa-gtyp-ev-seed (decls tbl)
   (if (null decls)
     tbl
     (xa-gtyp-ev-seed (cdr decls)
@@ -1810,7 +1810,7 @@
                  (t 'strict))))))))))
 
 ;; Applies the variance `mode` to one container or nominal type-argument position.
-(def xa-gtyp-inv-arg-mode-ok-p (mode a b subst)
+(def- xa-gtyp-inv-arg-mode-ok-p (mode a b subst)
   (cond
     ((eq mode 'strict) (xa-gtyp-inv-eq-loop (list (cons a b)) subst))
     ((eq mode 'contra) (xa-gtyp-cov-arg-ok-p b a subst))
@@ -1853,7 +1853,7 @@
 
 ;; True when any position of `name` requires a post-unification variance re-check (`'strict` always, because
 ;; `xa-gtyp-inv-eq-loop` skips nested open variables; `'inv`/`'contra` when either top-level argument is open).
-(def xa-gtyp-needs-recheck-p (name mode as bs subst idx)
+(def- xa-gtyp-needs-recheck-p (name mode as bs subst idx)
   (if (or (null as) (null bs))
     nil
     (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
@@ -1867,7 +1867,7 @@
 
 ;; Queues a re-check of an invariant or contravariant container/nominal's arguments under the live substitution,
 ;; below the argument pairs so it runs after them.
-(def xa-gtyp-inv-recheck-push (name mode as bs subst rem)
+(def- xa-gtyp-inv-recheck-push (name mode as bs subst rem)
   (if (xa-gtyp-needs-recheck-p name mode as bs subst 0)
     (cons (cons 'xa-gtyp-inv-recheck (list name mode as bs)) rem)
     rem))
@@ -1875,7 +1875,7 @@
 ;; True when any invariant (`'strict`) or contravariant (`'contra`) argument position of two same-head generic
 ;; applications disagrees structurally (or pairs gradual `any` with an effect-claiming type), excluding nominal
 ;; `("eff" ...)` arguments so `xa-gtyp-join-eval` keeps raising the direct invariant-effect error on them.
-(def xa-gtyp-args-split-p (name mode as bs subst idx)
+(def- xa-gtyp-args-split-p (name mode as bs subst idx)
   (if (or (null as) (null bs))
     nil
     (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
@@ -1965,7 +1965,7 @@
   (xa-gtyp-lit-bot-loop (list t0) 0))
 
 ;; Worker of `xa-gtyp-lit-bot-p` walking every cons cell of the pending terms `stk`.
-(def xa-gtyp-lit-bot-loop (stk n)
+(def- xa-gtyp-lit-bot-loop (stk n)
   (cond
     ((null stk) nil)
     ((> n (* 4 (xa-gtyp-size-lim))) t)
@@ -1980,7 +1980,7 @@
 
 ;; Worker of `xa-gtyp-has-bot-p`; a bound `("uv" id)` cell also queues the binding it dereferences to, once per variable
 ;; (`seen`), so a binding shared through an exponential DAG of variables is walked a single time.
-(def xa-gtyp-has-bot-loop (stk subst n seen)
+(def- xa-gtyp-has-bot-loop (stk subst n seen)
   (cond
     ((null stk) nil)
     ((> n (* 4 (xa-gtyp-size-lim))) t)
@@ -2004,13 +2004,13 @@
 ;; keeps `e` keeps it with each bottom slot replaced by `a`'s matching slot; otherwise `car`, `Some-v` and friends
 ;; would read a concrete (say `!io`-carrying) value back as bottom, which every type accepts. Slots `a` does not line
 ;; up with become gradual `any`, and function parameters keep `e`'s (contravariant) types.
-(def xa-gtyp-bot-fill (a e subst)
+(def- xa-gtyp-bot-fill (a e subst)
   (xa-gtyp-bot-fill-ev a e subst nil 0 nil))
 
 ;; Constraint form of `xa-gtyp-bot-fill` for a value of type `e` (a bound variable's binding) that flowed into `a`: each
 ;; bottom slot takes `a`'s matching slot, so later values for the variable must also fit it, while slots `a` leaves
 ;; unknown or unaligned stay bottom, as `a` constrains nothing there.
-(def xa-gtyp-bot-narrow (a e subst)
+(def- xa-gtyp-bot-narrow (a e subst)
   (xa-gtyp-bot-fill-ev a e subst nil 0 t))
 
 ;; Worker of `xa-gtyp-bot-fill` / `xa-gtyp-bot-narrow` (`cm`) over the continuation stack `kstk`, counting visited nodes
@@ -2134,7 +2134,7 @@
 ;; Slot types of actual `da` lined up with the type arguments of the `"g"`/`"m"` term `de` for `xa-gtyp-bot-fill`: the
 ;; same constructor's arguments, the head of a one-cell `(pair A nil)` for a list element, a list's element and the
 ;; list itself for a pair, or a vector literal's slots for a tuple; nil (every slot unknown) otherwise.
-(def xa-gtyp-bot-fill-align (de da subst)
+(def- xa-gtyp-bot-fill-align (de da subst)
   (let ((args (nth 2 de))
         (nm (nth 1 de)))
     (cond
@@ -2159,7 +2159,7 @@
 
 ;; The part of the other side `da` that lines up with the `"g"`/`"m"` term `de` in `xa-gtyp-bot-fill-ev`: the payload of a
 ;; nullable `(? T)`, the only closed-union member with `de`'s constructor and name (nil when none or several), or `da`.
-(def xa-gtyp-bot-fill-same-head (de da subst)
+(def- xa-gtyp-bot-fill-same-head (de da subst)
   (cond
     ((xa-gtyp-tag-p da "?") (xa-gtyp-bot-fill-same-head de (xa-gtyp-deref (nth 1 da) subst) subst))
     ((xa-gtyp-or-p da) (xa-gtyp-bot-fill-or-member de (nth 1 da) subst nil))
@@ -2167,7 +2167,7 @@
 
 ;; The only member of the closed union `ms` sharing the constructor and name of the `"g"`/`"m"` term `de` (the one met so
 ;; far is `found`), else nil.
-(def xa-gtyp-bot-fill-or-member (de ms subst found)
+(def- xa-gtyp-bot-fill-or-member (de ms subst found)
   (if (null ms)
     found
     (let ((m (xa-gtyp-deref (car ms) subst)))
@@ -2178,7 +2178,7 @@
         (t nil)))))
 
 ;; Literal slot types of actual `da` lined up with the literal slot list of the `"g"`/`"m"` vector term `de`, else nil.
-(def xa-gtyp-bot-fill-alits (de da)
+(def- xa-gtyp-bot-fill-alits (de da)
   (let ((ls (xa-nth-safe 3 de)))
     (cond
       ((or (not (pairp ls)) (not (pairp da))) nil)
@@ -2192,7 +2192,7 @@
 
 ;; Slot types of actual `da` lined up with the recorded slots of the heterogeneous vector term `de`, else nil (a
 ;; heterogeneous list records a set of distinct element types, which has no slots to line up).
-(def xa-gtyp-bot-fill-hlits (de da)
+(def- xa-gtyp-bot-fill-hlits (de da)
   (let ((ls (nth 2 de)))
     (cond
       ((or (not (equal (nth 1 de) "vec")) (not (pairp da))) nil)
@@ -2228,7 +2228,7 @@
 
 ;; The last unification variable on the binding chain from the bound variable term `tp`: the one bound to a term that
 ;; is not itself a bound variable, whose binding every alias on the chain shares.
-(def xa-gtyp-uv-chain-end (tp subst)
+(def- xa-gtyp-uv-chain-end (tp subst)
   (let ((v (get subst (xa-gtyp-uv-key (nth 1 tp)))))
     (if (and (xa-gtyp-tag-p v "uv") (pairp (cdr v)) (not (null (get subst (xa-gtyp-uv-key (nth 1 v))))))
       (xa-gtyp-uv-chain-end v subst)
@@ -2238,7 +2238,7 @@
 ;; holds bottom (`xa-gtyp-has-bot-p`) and its values flow into a known receiver `to` (neither `any`, bottom,
 ;; `"__het__"` nor an open variable): the variable is then narrowed to the receiver's slot types once the pair unifies
 ;; (`xa-gtyp-bot-rebind-push`), so a later value cannot refill a slot a receiver already constrained.
-(def xa-gtyp-bot-rebind-p (r to tb subst)
+(def- xa-gtyp-bot-rebind-p (r to tb subst)
   (and (xa-gtyp-tag-p r "uv") (pairp (cdr r))
     (not (null (get subst (xa-gtyp-uv-key (nth 1 r)))))
     (null (xa-gtyp-rigid-raw-p r subst))
@@ -2250,7 +2250,7 @@
 ;; Queues the `'xa-gtyp-bot-rebind` marker below a pair (it runs once the pair unified) narrowing the actual-side
 ;; variable of `(car pr)` to the receiver `t2` (`xa-gtyp-bot-narrow`), so `(app (None) pf (Some r))` of
 ;; `(def (app A) ((x A) (f (fn (A) i64)) (y A)) ...)` cannot hand an `!io` router to a `pf` typed for `!pure` ones.
-(def xa-gtyp-bot-rebind-push (pr t1 t2 subst rem)
+(def- xa-gtyp-bot-rebind-push (pr t1 t2 subst rem)
   (cons (cons 'xa-gtyp-bot-rebind (list 'bot (nth 1 (xa-gtyp-uv-chain-end (car pr) subst)) t2 t1 t)) rem))
 
 ;; True when `h` is a heterogeneous vector literal type recording its per-slot types, which a tuple check reads as
@@ -2297,7 +2297,7 @@
 
 ;; Reports whether parameter type `ta` is a definite subtype of `tb`, so a contravariant parameter meet can keep the
 ;; stricter side: a non-empty `(pair A (list A))` under `(list A)`, bare `pair` under `list`, and `T` under `(? T)`.
-(def xa-gtyp-param-sub-p (ta tb subst)
+(def- xa-gtyp-param-sub-p (ta tb subst)
   (let ((da (xa-gtyp-deref ta subst))
         (db (xa-gtyp-deref tb subst)))
     (cond
@@ -2320,19 +2320,19 @@
 ;; general unification of `xa-gtyp-meet-param-list`. Keeping the pair side unchecked would let
 ;; `(if c f1 f2)` of `f1 ((xs (list (Router !pure))))` and `f2 ((p (pair (Router !io) (list (Router !io)))))` take an
 ;; `!io` router for `f1`, or a `(pair str (list str))` for a `(list i64)`.
-(def xa-gtyp-meet-list-pair (da db dyn)
+(def- xa-gtyp-meet-list-pair (da db dyn)
   (cond
     ((xa-gtyp-list-pair-shapes-p da db) (xa-gtyp-meet-pair-fit db da dyn))
     ((xa-gtyp-list-pair-shapes-p db da) (xa-gtyp-meet-pair-fit da db dyn))
     (t nil)))
 
 ;; True when `dl` is a `("g" "list" (E))` term and `dp` a `("g" "pair" (A B))` term.
-(def xa-gtyp-list-pair-shapes-p (dl dp)
+(def- xa-gtyp-list-pair-shapes-p (dl dp)
   (and (xa-gtyp-g-p dl "list") (equal (xa-list-len (nth 2 dl)) 1)
     (xa-gtyp-tag-p dp "g") (equal (nth 1 dp) "pair") (equal (xa-list-len (nth 2 dp)) 2)))
 
 ;; `(dp . dyn)`, `dp` resolved, when the pair parameter type `dp` unifies into the list parameter type `dl`, else nil.
-(def xa-gtyp-meet-pair-fit (dp dl dyn)
+(def- xa-gtyp-meet-pair-fit (dp dl dyn)
   (let ((ur (xa-gtyp-unify-one dp dl dyn)))
     (if (car ur) (cons (xa-gtyp-resolve-eval dp (car (cdr ur)) nil) (cdr ur)) nil)))
 
@@ -2367,7 +2367,7 @@
                  nil)))))))))
 
 ;; Unindexed widening of a length-indexed vector term, used when a branch join cannot keep the length.
-(def xa-gtyp-vn-wide (d)
+(def- xa-gtyp-vn-wide (d)
   (if (equal (nth 1 d) "vec") (list "g" "vec" (list (nth 2 d))) (nth 1 d)))
 
 ;; Joins a length-indexed vector with another type. The join never invents an element type: equal kind,
@@ -2388,7 +2388,7 @@
 
 ;; Element term of a non-indexed vector partner (`(vec T)`), or the marker `'none` when the partner claims
 ;; nothing about its elements, so a join can tell "unknown element" from "different element".
-(def xa-gtyp-join-vn-other-elem (dother)
+(def- xa-gtyp-join-vn-other-elem (dother)
   (if (and (xa-gtyp-tag-p dother "g") (equal (nth 1 dother) "vec")
         (equal (xa-list-len (nth 2 dother)) 1))
     (car (nth 2 dother))
