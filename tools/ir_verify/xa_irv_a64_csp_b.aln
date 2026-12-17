@@ -964,6 +964,22 @@
        (cat "duplicate def anchor of " nm " does not write " (nth 3 a)))
       (t nil))))
 
+;; True when `r` in `[0, 31)` is proven to be a pre-bump `mov-rr r 27` copy inside `v[hs, j)`, followed by a write
+;; to `x27` and no subsequent write to `r` or call before `j`.
+(def- xav-a64-csp-vmk-prebump-loop ((v vec) (hs i64) (k i64) (r i64) (bumped bool)) -> bool
+  (if (fx< k hs)
+    nil
+    (let ((ins (at v k)))
+      (cond
+        ((and (eq (car ins) 'mov-rr) (equal (xav-i1 ins) r) (equal (xav-i2 ins) 27)) bumped)
+        ((member (car ins) '(bl blr)) nil)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit r)) 0)) nil)
+        (t (xav-a64-csp-vmk-prebump-loop v hs (fx- k 1) r
+             (or bumped (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 27)) 0)))))))))
+
+(def- xav-a64-csp-vmk-prebump-p ((v vec) (hs i64) (j i64) r) -> bool
+  (and (fixnump r) (fx>= r 0) (fx< r 31) (xav-a64-csp-vmk-prebump-loop v hs (fx- j 1) r nil)))
+
 ;; xav-a64-csp-anchor-err of a main, fast, slow or cold path anchor.
 (def- xav-a64-csp-main-anchor-err ((af vec) (v vec) (ov vec) (bound map) (sp vec) (nm str) (ds list) (a list) (loc str) (hm map) (cm map)) -> (? str)
   (let* ((path (xav-a64-csp-path (nth 0 a)))
@@ -982,10 +998,18 @@
       ((not (fx= (nth 2 a) (nth 2 ds))) (cat "def anchor of " nm " names result position " (str (nth 2 a))))
       ((fx< slot 0) (cat "def location " loc " of " nm " is no register"))
       ((and (xav-a64-csp-call-op-p op) (fx= (nth 2 ds) 0))
-       (if (and (equal (xav-a64-csp-alist-v path (get-or bound (xav-a64-csp-pk (nth 0 ds) (nth 1 ds)) nil)) (cons j path))
-                (equal loc (if fp-p "d0" "x0")))
-         nil
-         (cat "def of call result " nm " is not its machine call writing " (if fp-p "d0" "x0"))))
+       (let* ((pk (xav-a64-csp-pk (nth 0 ds) (nth 1 ds)))
+              (bs (get-or bound pk nil))
+              (hr (get-or hm pk nil)))
+         (if (or (and (equal (xav-a64-csp-alist-v path bs) (cons j path))
+                      (equal loc (if fp-p "d0" "x0")))
+                 (and (not fp-p) (equal op "call.rt") (equal (xav-a64-csp-callee (nth 2 pi)) "rt_b_vec_make")
+                      (equal path "main") (equal loc "x0")
+                      (null (xav-a64-csp-alist-v "main" bs)) (pairp (xav-a64-csp-alist-v "rt-cold" bs))
+                      (eq (car ins) 'add-i) (equal (xav-i1 ins) 0) (equal (xav-i3 ins) 5)
+                      (pairp hr) (xav-a64-csp-vmk-prebump-p v (nth 0 hr) j (xav-i2 ins))))
+           nil
+           (cat "def of call result " nm " is not its machine call writing " (if fp-p "d0" "x0")))))
       ((and (xav-a64-csp-call-op-p op) (equal (xav-a64-csp-alist-v path (get-or bound (xav-a64-csp-pk (nth 0 ds) (nth 1 ds)) nil)) (cons j path)))
        (if (equal loc (xav-a64-csp-abi-res (nth 0 pi) (nth 2 ds) 0 0 0)) nil (cat "def of call result " nm " at its call is not its ABI result register")))
       ((and (member (car ins) '(bl blr)) (equal (xav-a64-csp-head (nth 1 (get-or cm j (list j '(air) 0)))) "air"))
