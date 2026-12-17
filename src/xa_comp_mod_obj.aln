@@ -2070,9 +2070,19 @@
     (t (let ((blks (xa-air-fn-blocks (car fns))))
          (xa-obj-wc-mod-insts (cdr fns) lim (xa-obj-wc-count-blks blks 0 (xa-air-v-nblks blks) acc))))))
 
-;; Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
-;; or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
-(def- xa-obj-wc-stamp-cold (fns ninst-m maxb-m lr-m peeled hot acc)
+;; Sum AIR-H instruction count of hot non-straight-init functions, stopping early once `acc > lim`.
+(def- xa-obj-wc-hot-insts (fns ninst-m maxb-m lr-m peeled hot lim acc)
+  (cond
+    ((or (null fns) (fx> acc lim)) acc)
+    (t (let* ((fnm (str (xa-air-fn-name (car fns))))
+              (ni (get ninst-m fnm))
+              (mb (get maxb-m fnm))
+              (straight-init (and (numberp mb) (fx>= mb 80) (not (has lr-m fnm)) (has peeled fnm)))
+              (add (if (and (numberp ni) (has hot fnm) (not straight-init)) ni 0)))
+         (xa-obj-wc-hot-insts (cdr fns) ninst-m maxb-m lr-m peeled hot lim (fx+ acc add))))))
+
+;; Apply `"opt-size"` to cold acyclic setup functions (or every cold/straight-init function when `all-cold-p` is set).
+(def- xa-obj-wc-stamp-cold (fns ninst-m maxb-m lr-m peeled hot all-cold-p acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
@@ -2083,35 +2093,36 @@
            ;; Acyclic functions dominated by a single >=80-inst straight-line init block expand 5-10x under -O2
            ;; inlining and can exceed the 8 KiB compact-TC single-frame native-reserve cap, so keep them opt-size.
            (straight-init (and (numberp mb) (fx>= mb 80) (not (has lr-m fnm)) (has peeled fnm)))
-           (cold-big (and (numberp ni) (fx> ni 100) (or (not (has hot fnm)) straight-init)
-                          (not (xa-air-v-has-attr-p at "opt-size"))))
-           (nfn (if cold-big
+           (cold-p (and (or (not (has hot fnm)) straight-init)
+                        (or all-cold-p (and (numberp ni) (fx> ni 100)))
+                        (not (xa-air-v-has-attr-p at "opt-size"))))
+           (nfn (if cold-p
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                     (cons "opt-size" at))
                   fn)))
-      (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot (cons nfn acc)))))
+      (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot all-cold-p (cons nfn acc)))))
 
-;; Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
-;; straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
-(def- xa-obj-wc-cold-optsize-fns (fns)
-  (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
-         (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
-         (peeled (xa-obj-wc-kahn (xa-obj-wc-zero-indeg fns (nth 3 cg) nil) (nth 2 cg) (nth 3 cg) (map)))
-         (seed (xa-obj-wc-seed-hot fns (nth 4 cg) peeled (map) nil))
-         (hot (xa-obj-wc-hot-bfs (cdr seed) (nth 2 cg) (nth 5 cg) (nth 6 cg) nil (car seed))))
-    (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot nil)))
-
-;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
-;; get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
-;; larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
+;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) and
+;; medium modules (`<= 12000` total with `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while
+;; stamping `"opt-size"` on cold/setup functions; larger modules keep `"wasm-compact"` to hold size and stack budgets.
 (def xa-obj-wasm-compact-o2-mod (mod)
-  (let ((fns (xa-air-mod-funcs mod)))
-    (if (fx> (xa-obj-wc-mod-insts fns 2500 0) 2500)
+  (let* ((fns (xa-air-mod-funcs mod))
+         (tot (xa-obj-wc-mod-insts fns 12000 0)))
+    (if (fx> tot 12000)
       (xa-obj-add-fn-attr-mod mod "wasm-compact")
-      (xa-air-mk-mod (xa-air-mod-name mod) (xa-air-mod-data mod)
-        (xa-obj-wc-cold-optsize-fns fns) (xa-air-mod-attrs mod)))))
+      (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
+             (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
+             (peeled (xa-obj-wc-kahn (xa-obj-wc-zero-indeg fns (nth 3 cg) nil) (nth 2 cg) (nth 3 cg) (map)))
+             (seed (xa-obj-wc-seed-hot fns (nth 4 cg) peeled (map) nil))
+             (hot (xa-obj-wc-hot-bfs (cdr seed) (nth 2 cg) (nth 5 cg) (nth 6 cg) nil (car seed)))
+             (hi (if (fx<= tot 2500) 1 (xa-obj-wc-hot-insts fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot 2500 0))))
+        (if (and (fx> hi 0) (fx<= hi 2500))
+          (xa-air-mk-mod (xa-air-mod-name mod) (xa-air-mod-data mod)
+            (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot (fx> tot 2500) nil)
+            (xa-air-mod-attrs mod))
+          (xa-obj-add-fn-attr-mod mod "wasm-compact"))))))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.

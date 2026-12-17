@@ -759,8 +759,21 @@
                (xa-be-wasm-recv ds 126 nil fx a3))))
     (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr r2) a4)) (cdr r2))))
 
-;; Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
-;; Writes directly to `dn`'s i64 local when non-slot-resident to avoid redundant `tb -> dn` copies.
+;; Zero `n` 8-byte GC shadow slots inline at local `tsb` (unrolled `i64.store 0` for `n <= 4`, else `memory.fill`).
+(def xa-be-wasm-inline-zero-slots (tsb n acc)
+  (cond
+    ((fx<= n 0) acc)
+    ((fx> n 4) (xa-be-wasm-asm acc (lget tsb) (i32 0) (i32 (fx* 8 n)) (mfill)))
+    (t (xa-be-wasm-inline-zero-slots-loop tsb 0 n acc))))
+
+;; Unrolled `i64.store 0` helper for `xa-be-wasm-inline-zero-slots` (`k..n-1`).
+(def- xa-be-wasm-inline-zero-slots-loop (tsb k n acc)
+  (if (fx>= k n) acc
+    (xa-be-wasm-inline-zero-slots-loop tsb (fx+ k 1) n
+      (xa-be-wasm-asm acc (lget tsb) (i64 0) (mem 55 3 (fx* 8 k))))))
+
+;; Lower l.alloc: inline bump fast path for hot non-compact `-O2 --wasm-compact` user functions, else outlined
+;; `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`. Writes directly to `dn`'s i64 local when non-slot-resident.
 (def xa-be-wasm-emit-alloc (ins bi ii fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (op-n (nth 0 args))
@@ -773,8 +786,9 @@
          (direct-p (and (null sk) (fx= (xa-be-wasm-lvt dn fx) 126)))
          (dl (if direct-p (get (get fx "loc") dn) tb))
          (imm-p (xa-be-wasm-alloc-imm-p op-n))
-         (try-info (xa-be-wasm-fn-info "__wasm_try_alloc" mc))
-         (hdr-info (xa-be-wasm-fn-info "__wasm_alloc_hdr" mc))
+         (out-alloc-p (or (not (xa-be-wasm-o mc "compact")) (get fx "fn-compact") (get fx "rt-p")))
+         (try-info (if out-alloc-p (xa-be-wasm-fn-info "__wasm_try_alloc" mc) nil))
+         (hdr-info (if out-alloc-p (xa-be-wasm-fn-info "__wasm_alloc_hdr" mc) nil))
          (slow-idx (nth 0 (xa-be-wasm-fn-info "rt_alloc_slow" mc))))
     (if (and imm-p (eq (xa-air-v-op-tag op-h) 'imm-i) (not (xa-be-wasm-any-local-val-p xs fx)) (not (null hdr-info)))
       (let* ((sz (xa-be-wasm-align (xa-air-v-op-arg1 op-n) 8))
@@ -2090,15 +2104,15 @@
          (t (let ((cp (xa-obj-wasm-pp-copy-imm 16 (cdr xs) (cons 16 acc))))
               (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk ldepth (cdr cp)))))))
     ((or (fx= (car xs) 33) (fx= (car xs) 34))
-     (let* ((ta (if (and outl-p (fx= ldepth 0)) (xa-be-wasm-match-tee xs) nil))
+     (let* ((ta (if (and (eq outl-p t) (fx= ldepth 0)) (xa-be-wasm-match-tee xs) nil))
             (m (if (null ta) nil (xa-be-wasm-peep-shl3-chk (nth 0 ta) (nth 1 ta) (nth 2 ta) stub-m acc))))
        (if (not (null m))
          (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
          (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
            (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk ldepth (cdr cp))))))
     ((fx= (car xs) 66)
-     (let ((m (or (if (and outl-p (fx= ldepth 0)) (xa-be-wasm-peep-tag-chk (cdr xs) stub-m acc) nil)
-                  (xa-be-wasm-peep-vec-wr (cdr xs) stub-m acc))))
+     (let ((m (or (if (and (eq outl-p t) (fx= ldepth 0)) (xa-be-wasm-peep-tag-chk (cdr xs) stub-m acc) nil)
+                  (if (not (null outl-p)) (xa-be-wasm-peep-vec-wr (cdr xs) stub-m acc) nil))))
        (if (not (null m))
          (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
          (let ((cp (xa-obj-wasm-pp-copy-imm 66 (cdr xs) (cons 66 acc))))
