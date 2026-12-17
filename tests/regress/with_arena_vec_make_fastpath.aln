@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for with-arena + (vec-make n init) immediate-init fast path & heap-pointer init remset soundness.
+;; Exercises n = 0, 1, 4, 8, 10, 24 (inline fast path), n = 25, 100 (rt_b_vec_make + rt_w1x_fill64),
+;; immediate init (nil, fixnum, bool) inside with-arena, heap-pointer init (string/pair/vec) inside with-arena
+;; surviving GC & arena escape, and error traps on negative/non-integer length.
+
+;; Check all slots of v have length n and equal exp.
+(def- check-all-eq ((v any) (i i64) (n i64) (exp any)) -> bool
+  (if (fx>= i n)
+    t
+    (if (equal (at v i) exp)
+      (check-all-eq v (fx+ i 1) n exp)
+      nil)))
+
+;; Run immediate-init vec-make inside with-arena for lengths spanning 0..100.
+(def- test-arena-imm-loop ((ns any) (i i64) (m i64) (ok bool)) -> bool
+  (if (fx>= i m)
+    ok
+    (let* ((n (at ns i))
+           (r (with-arena
+                (let ((v1 (vec-make n nil))
+                      (v2 (vec-make n 42))
+                      (v3 (vec-make n t)))
+                  (and (fx= (len v1) n) (check-all-eq v1 0 n nil)
+                       (fx= (len v2) n) (check-all-eq v2 0 n 42)
+                       (fx= (len v3) n) (check-all-eq v3 0 n t))))))
+      (test-arena-imm-loop ns (fx+ i 1) m (and ok r)))))
+
+;; Build a vector filled with a heap-allocated object inside with-arena and escape it via return.
+(def- test-arena-heap-escape ((k i64) (acc bool)) -> bool
+  (if (fx<= k 0)
+    acc
+    (let* ((outer (cat "outer-" (str k)))
+           (escaped (with-arena
+                      (let ((v (vec-make 6 outer))
+                            (big (vec-make 32 (cons outer k))))
+                        (if (and (fx= (len v) 6) (equal (at v 5) outer)
+                                 (fx= (len big) 32) (equal (car (at big 31)) outer))
+                          (vec-make 4 outer)
+                          nil)))))
+      (test-arena-heap-escape (fx- k 1)
+        (and acc (not (null escaped)) (fx= (len escaped) 4) (check-all-eq escaped 0 4 outer))))))
+
+;; Allocate garbage to force nursery churn while holding an escaped heap-init vector.
+(def- churn-loop ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let ((v (vec-make 16 k)))
+      (churn-loop (fx- k 1) (fx+ acc (len v))))))
+
+;; Dynamic-typed wrapper so runtime bad-tag & negative-n slow-path traps are exercised.
+(def- dyn-vec-make ((n any) (v any)) -> any
+  (vec-make n v))
+
+;; Entrypoint: verify immediate-init arena fast path, heap-init remset soundness, and error traps.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((ns (vec 0 1 2 4 7 8 10 23 24 25 64 100))
+         (ok1 (test-arena-imm-loop ns 0 (len ns) t))
+         (ok2 (test-arena-heap-escape 64 t))
+         (kept (with-arena (vec-make 12 (cat "keep-" "alive"))))
+         (ch (churn-loop 500 0))
+         (ok3 (and (fx= ch 8000) (fx= (len kept) 12) (check-all-eq kept 0 12 "keep-alive")))
+         (e1 (xa-try (lambda () (dyn-vec-make -1 nil))))
+         (e2 (xa-try (lambda () (dyn-vec-make "bad" nil))))
+         (ok4 (and (eq (at e1 0) 'err) (eq (at e2 0) 'err))))
+    (if (and ok1 ok2 ok3 ok4)
+      (progn (print "PASS: with_arena_vec_make_fastpath") 0)
+      (progn (print (cat "FAIL: ok1=" (str ok1) " ok2=" (str ok2) " ok3=" (str ok3) " ok4=" (str ok4))) 1))))
