@@ -72,12 +72,12 @@
 ;;;   Work-Steal Pool & Futures:
 ;;;     rt_pool_lock          (8B, init 0)
 ;;;     rt_pool_inited        (8B, init 0)
-;;;     rt_pool_nworkers      (8B, init 0)
-;;;     rt_pool_wake_seq      (8B, init 0)
+;;;     rt_pool_nworkers      (8B, init 0; capped <= 15 <= 255 so worker arg packs wid[0..7] | init_gen[8..63])
+;;;     rt_pool_wake_seq      (8B, init 0; low 32b futex seq counter, high 32b parked sleeper count)
 ;;;     rt_pool_l0_lock       (8B, init 0)
-;;;     rt_pool_l0_job        (8B, init 0)
+;;;     rt_pool_l0_job        (8B, init 0; [job+16] == -1 enables sticky 1:1 worker affinity when jn == nw + 1)
 ;;;     rt_pool_l0_gen        (8B, init 0)
-;;;     rt_pool_l0_done       (8B, init 0)
+;;;     rt_pool_l0_done       (8B, init 0; low 30b completed worker count, bit 30 = main futex-waiter flag)
 ;;;     rt_pool_l0_scratch    (8B, init 0)
 ;;;     rt_pool_l0_inline_job (2112B, init 0; 64B hdr + 128 in + 128 out qwords)
 ;;;     rt_pool_l1_lock       (8B, init 0)
@@ -808,7 +808,7 @@
 ;; Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_w2p_intern_str_short, rt_intern_buf_long,
 ;; rt_w2p_intern_xlong with its 17..32B core and case-folding twins, rt_w2p_intern_empty, rt_intern_buf,
 ;; string->symbol, and the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
-(def xa-air-rt-w2p-sym-routines ()
+(def- xa-air-rt-w2p-sym-routines-with (tail-rs)
   (cons (xa-air-rt-w2p-sym-hash-routine)
     (xa-air-rt-w2p-append
       (list
@@ -836,7 +836,15 @@
                     (cons (xa-air-rt-w2p-intern-ptr-routine t)
                       (cons (xa-air-rt-w2p-intern-ptr-routine nil)
                         (cons (xa-air-rt-w2p-srsym-routine)
-                          (xa-air-rt-w2p-sym-tail-routines))))))))))))))
+                          tail-rs)))))))))))))
+
+;; Returns the eagerly expanded symbol interning fast paths.
+(def xa-air-rt-w2p-sym-routines ()
+  (xa-air-rt-w2p-sym-routines-with (xa-air-rt-w2p-sym-tail-routines)))
+
+;; Returns symbol interning fast paths with lazy tail routines.
+(def- xa-air-rt-w2p-sym-routines-lazy ()
+  (xa-air-rt-w2p-sym-routines-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-stail-raw) 'w2p nil nil)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Actors, Mailboxes, Monitors & Spawn
@@ -1776,10 +1784,14 @@
           (set! w (+ w 1)))
         (ret any_surv)))))
 
-;; Compact Wave 2 single-threaded symbol routines (part 1).
-(def- xa-air-rt-w2p-stsym-g-1 ()
-  (xa-std-parse-lisp
-    "(routine \"rt_st_sym_hash\" (($x7 buf n)) i64 (let ((h i64 (load i64 (i64->ptr (sym-addr \"rt_hash_seed\")) 0)) (i i64 0)) (while (< i n) (let* ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))) (set! h (* (xor h c) 1099511628211)) (set! i (+ i 1)))) (ret (xor h (shr h 33))))) (routine \"rt_st_intern_probe\" (($x7 cur_in buf n h ci)) val ($x9 (cur cur_in) (while (!= cur 0) (if (== (load i64 (i64->ptr cur) 16) h) ($x8 (nm (- (load i64 (i64->ptr cur) 8) 2) nlen (load i64 (i64->ptr nm) 8)) (if (== nlen n) ($x9 (k 0 eqp 1) (while (< k n) ($x8 (c0 (zext i64 (load i8 (i64->ptr buf) k)) c (if (and (!= ci 0) (>= c0 65) (<= c0 90)) (+ c0 32) c0)) (if (!= c (zext i64 (load i8 (i64->ptr (+ nm 16)) k))) (progn (set! eqp 0) (break)))) (set! k (+ k 1))) (if (!= eqp 0) (ret (i64->val (or cur 3)))))))) (set! cur (load i64 (i64->ptr cur) 24))) (ret (nil)))) (routine \"rt_st_intern_str\" ((n i64)) -> (val) (if (== (tc-load arena-depth) 0) (tailcall \"rt_str_alloc\" n)) (let* (($x2 sz (and (+ (+ n 16) 8) -8) p (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) ($x3 pp 0 (or (shl sz 8) 16) 8 n (- sz 8) 0) (ret (i64->val (or p 2))))) (routine \"rt_st_intern_link\" ((nm val) (h i64)) -> (val) (let* (($x2 in_ar (if (!= (tc-load arena-depth) 0) 1 0) p (if (!= in_ar 0) (call \"rt_old_alloc\" 32) (call \"rt_alloc\" 32))) (pp ptr (i64->ptr p)) ($x2 bkt (and h 65535))) ($x52 bkt (and h 16383)) ($x8 (slot_a (+ (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) (shl bkt 3)) head (load i64 (i64->ptr slot_a) 0)) (store i64 pp 0 8216) (store val pp 8 nm) ($x3 pp 16 h 24 head) (store i64 (i64->ptr slot_a) 0 p) (if (!= in_ar 0) (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 2)) (call-void \"rt_w2p_sym_young\" bkt)) (ret (i64->val (or p 3)))))) (routine \"rt_st_intern_buf_ptr\" (($x7 buf n)) -> (val) (if (<= n 512) ($x9 (tmp_i (ptr->i64 (alloca 512)) h (load i64 (i64->ptr (sym-addr \"rt_hash_seed\")) 0) i 0) (while (< i n) ($x8 (c0 (zext i64 (load i8 (i64->ptr buf) i)) c (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)) ($x4 (i64->ptr tmp_i) i c) (set! h (* (xor h c) 1099511628211)) (set! i (+ i 1)))) (set! h (xor h (shr h 33))) ($x8 (bkts (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) bkt (and h 65535) boff 524288) (impl (wasm32 ($x10 bkt (and h 16383) boff 131072)) (portable (progn))) ($x8 (slot_a (+ bkts (shl bkt 3)) head (load i64 (i64->ptr slot_a) 0)) (if (!= head 0) (let ((hit val (call \"rt_st_intern_probe\" head tmp_i n h 0))) (if (!= (val->i64 hit) 7) (ret hit)))) ($x16 (== n 0) \"rt_st_intern_link\" (load val (i64->ptr (sym-addr \"rt_val_empty_str\")) 0) h) ($x13 (tc-load arena-depth) ($x8 (ssz (and (+ n 24) -8) hp (hp-get) end ($x40 hp ssz 32)) (if (and (u>= end hp) (u<= end (hl-get))) (let* ((sp ptr (i64->ptr hp)) (yp i64 (+ hp ssz)) (ypp ptr (i64->ptr yp)) (wa i64 (+ (+ bkts boff) (shl (shr bkt 6) 3)))) (hp-set end) ($x3 sp 0 ($x28 ssz 8 16) 8 n (- ssz 8) 0) (memcpy (ptr+ sp 16) (i64->ptr tmp_i) n) ($x3 ypp 0 8216 8 (or hp 2) 16 h 24 head) (store i64 (i64->ptr slot_a) 0 yp) (store i64 (i64->ptr wa) 0 ($x20 ($x6 wa 0) 1 (and bkt 63))) (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1)) (ret (i64->val (or yp 3))))))) (let ((nm val (call \"rt_st_intern_str\" n))) (memcpy (i64->ptr (+ (- (val->i64 nm) 2) 16)) (i64->ptr tmp_i) n) (tailcall \"rt_st_intern_link\" nm h)))))) ($x8 (h (call \"rt_st_sym_hash\" buf n) bkts (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0) bkt2 (and h 65535)) ($x52 bkt2 (and h 16383)) ($x8 (head (load i64 (i64->ptr (+ bkts (shl bkt2 3))) 0)) (if (!= head 0) (let ((hit val (call \"rt_st_intern_probe\" head buf n h 1))) (if (!= (val->i64 hit) 7) (ret hit)))) (let ((nm val (call \"rt_st_intern_str\" n)) (i i64 0)) (while (< i n) (let* ((c0 i64 (zext i64 (load i8 (i64->ptr buf) i))) (c i64 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))) (store i8 (i64->ptr (+ (- (val->i64 nm) 2) 16)) i (trunc i8 c)) (set! i (+ i 1)))) (tailcall \"rt_st_intern_link\" nm h)))))"))
+;; Lazy parse-one Alien-S v2 specs for single-threaded symbol interner helpers.
+(def- xa-air-rt-w2p-stsym-specs ()
+  '(
+    ("rt_st_sym_hash" ((buf i64) (n i64)) (i64) (attrs noguard) "(routine\"rt_st_sym_hash\"((buf i64)(n i64))->(i64)(attrs noguard)(let((h i64(load i64(i64->ptr(sym-addr\"rt_hash_seed\"))0))(i i64 0))(while(< i n)(let*((c0 i64(zext i64(load i8(i64->ptr buf)i)))(c i64(if(and(>= c0 65)(<= c0 90))(+ c0 32)c0)))(set! h(*(xor h c)1099511628211))(set! i(+ i 1))))(ret(xor h(shr h 33)))))")
+    ("rt_st_intern_probe" ((cur_in i64) (buf i64) (n i64) (h i64) (ci i64)) (val) (attrs noguard) "(routine\"rt_st_intern_probe\"((cur_in i64)(buf i64)(n i64)(h i64)(ci i64))->(val)(attrs noguard)(let((cur i64 cur_in))(while(!= cur 0)(if(==(load i64(i64->ptr cur)16)h)(let*((nm i64(-(load i64(i64->ptr cur)8)2))(nlen i64(load i64(i64->ptr nm)8)))(if(== nlen n)(let((k i64 0)(eqp i64 1))(while(< k n)(let*((c0 i64(zext i64(load i8(i64->ptr buf)k)))(c i64(if(and(!= ci 0)(>= c0 65)(<= c0 90))(+ c0 32)c0)))(if(!= c(zext i64(load i8(i64->ptr(+ nm 16))k)))(progn(set! eqp 0)(break))))(set! k(+ k 1)))(if(!= eqp 0)(ret(i64->val(or cur 3))))))))(set! cur(load i64(i64->ptr cur)24)))(ret(nil))))")
+    ("rt_st_intern_str" ((n i64)) (val) nil "(routine\"rt_st_intern_str\"((n i64))->(val)(if(==(tc-load arena-depth)0)(tailcall\"rt_str_alloc\"n))(let*((sz i64(and(+(+ n 16)8)-8))(p i64(call\"rt_old_alloc\"sz))(pp ptr(i64->ptr p)))(store i64 pp 0(or(shl sz 8)16))(store i64 pp 8 n)(store i64 pp(- sz 8)0)(ret(i64->val(or p 2)))))")
+    ("rt_st_intern_link" ((nm val) (h i64)) (val) nil "(routine\"rt_st_intern_link\"((nm val)(h i64))->(val)(let*((in_ar i64(if(!=(tc-load arena-depth)0)1 0))(p i64(if(!= in_ar 0)(call\"rt_old_alloc\"32)(call\"rt_alloc\"32)))(pp ptr(i64->ptr p))(bkt i64(and h 65535)))(impl(wasm32(set! bkt(and h 16383)))(portable(progn)))(let*((slot_a i64(+(load i64(i64->ptr(sym-addr\"rt_sym_buckets\"))0)(shl bkt 3)))(head i64(load i64(i64->ptr slot_a)0)))(store i64 pp 0 8216)(store val pp 8 nm)(store i64 pp 16 h)(store i64 pp 24 head)(store i64(i64->ptr slot_a)0 p)(if(!= in_ar 0)(tc-store weak-sym-dirty(or(tc-load weak-sym-dirty)2))(call-void\"rt_w2p_sym_young\"bkt))(ret(i64->val(or p 3))))))")
+    ("rt_st_intern_buf_ptr" ((buf i64) (n i64)) (val) nil "(routine\"rt_st_intern_buf_ptr\"((buf i64)(n i64))->(val)(if(<= n 512)(let((tmp_i i64(ptr->i64(alloca 512)))(h i64(load i64(i64->ptr(sym-addr\"rt_hash_seed\"))0))(i i64 0))(while(< i n)(let*((c0 i64(zext i64(load i8(i64->ptr buf)i)))(c i64(if(and(>= c0 65)(<= c0 90))(+ c0 32)c0)))(store i8(i64->ptr tmp_i)i(trunc i8 c))(set! h(*(xor h c)1099511628211))(set! i(+ i 1))))(set! h(xor h(shr h 33)))(let*((bkts i64(load i64(i64->ptr(sym-addr\"rt_sym_buckets\"))0))(bkt i64(and h 65535))(boff i64 524288))(impl(wasm32(set! bkt(and h 16383))(set! boff 131072))(portable(progn)))(let*((slot_a i64(+ bkts(shl bkt 3)))(head i64(load i64(i64->ptr slot_a)0)))(if(!= head 0)(let((hit val(call\"rt_st_intern_probe\"head tmp_i n h 0)))(if(!=(val->i64 hit)7)(ret hit))))(if(== n 0)(tailcall\"rt_st_intern_link\"(load val(i64->ptr(sym-addr\"rt_val_empty_str\"))0)h))(if(==(tc-load arena-depth)0)(let*((ssz i64(and(+ n 24)-8))(hp i64(hp-get))(end i64(+(+ hp ssz)32)))(if(and(u>= end hp)(u<= end(hl-get)))(let*((sp ptr(i64->ptr hp))(yp i64(+ hp ssz))(ypp ptr(i64->ptr yp))(wa i64(+(+ bkts boff)(shl(shr bkt 6)3))))(hp-set end)(store i64 sp 0(or(shl ssz 8)16))(store i64 sp 8 n)(store i64 sp(- ssz 8)0)(memcpy(ptr+ sp 16)(i64->ptr tmp_i)n)(store i64 ypp 0 8216)(store i64 ypp 8(or hp 2))(store i64 ypp 16 h)(store i64 ypp 24 head)(store i64(i64->ptr slot_a)0 yp)(store i64(i64->ptr wa)0(or(load i64(i64->ptr wa)0)(shl 1(and bkt 63))))(tc-store weak-sym-dirty(or(tc-load weak-sym-dirty)1))(ret(i64->val(or yp 3)))))))(let((nm val(call\"rt_st_intern_str\"n)))(memcpy(i64->ptr(+(-(val->i64 nm)2)16))(i64->ptr tmp_i)n)(tailcall\"rt_st_intern_link\"nm h))))))(let*((h i64(call\"rt_st_sym_hash\"buf n))(bkts i64(load i64(i64->ptr(sym-addr\"rt_sym_buckets\"))0))(bkt2 i64(and h 65535)))(impl(wasm32(set! bkt2(and h 16383)))(portable(progn)))(let*((head i64(load i64(i64->ptr(+ bkts(shl bkt2 3)))0)))(if(!= head 0)(let((hit val(call\"rt_st_intern_probe\"head buf n h 1)))(if(!=(val->i64 hit)7)(ret hit))))(let((nm val(call\"rt_st_intern_str\"n))(i i64 0))(while(< i n)(let*((c0 i64(zext i64(load i8(i64->ptr buf)i)))(c i64(if(and(>= c0 65)(<= c0 90))(+ c0 32)c0)))(store i8(i64->ptr(+(-(val->i64 nm)2)16))i(trunc i8 c))(set! i(+ i 1))))(tailcall\"rt_st_intern_link\"nm h)))))")))
 
 ;; Compact Wave 2 single-threaded symbol routines (part 2).
 (def- xa-air-rt-w2p-stsym-g-2 ()
@@ -1834,8 +1846,7 @@
 
 ;; Raw compact single-threaded symbol routine group for w2_par.
 (def- xa-air-rt-w2p-stsym-raw ()
-  (append (xa-air-rt-w2p-stsym-g-1)
-      (xa-air-rt-w2p-stsym-g-2)))
+  (xa-air-rt-w2p-stsym-g-2))
 
 ;; Public export returning Wave 2 actor Alien-S v2 routines (eagerly expanded).
 (def xa-air-rt-w2p-actor-routines ()
@@ -1847,7 +1858,8 @@
 
 ;; Assemble compact single-threaded symbol interner routines (eagerly expanded).
 (def- xa-air-rt-w2p-st-sym-core ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-stsym-raw) nil (xa-air-rt-w1n-stmpl) nil))
+  (append (xa-air-rt-w1d-parse-one-loop (xa-air-rt-w2p-stsym-specs) nil)
+    (xa-air-rt-w1n-expand-list (xa-air-rt-w2p-stsym-raw) nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Parallel Routine Aggregator
@@ -1872,10 +1884,11 @@
   (xa-air-rt-w2p-concat
     (list (xa-air-rt-w2p-lock-codec-routines-lazy)
           (xa-air-rt-w2p-xfer-routines-lazy)
-          (xa-air-rt-w2p-sym-routines)
+          (xa-air-rt-w2p-sym-routines-lazy)
           (xa-air-rt-w2p-pool-routines-lazy)
           (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-actor-raw) 'w2p nil nil)
           (xa-air-rt-w2p-tcp-routines-lazy)
           (xa-air-rt-w2p-pool-grow-routines-lazy)
           (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-sweep-raw) 'w2p nil nil)
-          (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-stsym-raw) 'w2p nil nil))))
+          (append (xa-air-rt-w1d-parse-one-lazy-loop (xa-air-rt-w2p-stsym-specs) nil)
+            (xa-air-rt-w1n-lazy-list (xa-air-rt-w2p-stsym-raw) 'w2p nil nil)))))
