@@ -15,8 +15,8 @@
       "parity_overlay": "Overlay /tmp/pt_parity.json onto /tmp/merged_recsys.json without modifying timing medians or raw timing JSONs: for each fused_recsys_results row set parity, parity_rel_l2, and parity_max_abs from the matching /tmp/pt_parity.json row, recompute summary.all_parity_pass and fused_summary.all_parity_pass as the logical AND of all per-cell parity == \"PASS\", and populate the top-level parity summary block."
     },
     "base_commit": "712a3525a0e09009a3fabd8dadc688c81d831e8d",
-    "capture_commit": "gpu/wave1-a100-sweep",
-    "validation_commit": "gpu/wave1-a100-sweep",
+    "capture_commit": "eb2ade059",
+    "validation_commit": "4160637e5",
     "interleaved_source_commit": "a74d2f1d5120535fd7b48eaad9d098d12a8e24eb",
     "clean_archive_build": true,
     "ext_ml_manifest_sha256": "a66c2abc73c61a5de49ca22734e020851c364ccebbf0f67f3a47aa9e1ff3ff44",
