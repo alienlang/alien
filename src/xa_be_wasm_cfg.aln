@@ -603,8 +603,20 @@
 (def- xa-be-wasm-mchk-xkey (bnm inm sc)
   (cat (str bnm) (cat (bytes-byte 0) (cat (str inm) (cat (bytes-byte 0) (str sc))))))
 
+;; Record affine alias `dn = vn + c` into `aff` (chaining through `aff[vn]` within `[-4096, 4096]`).
+;; When `nonval-p` is true (function-wide `aff`), reject GC-traced `dn` or `vn` in `valtbl` so moving GC
+;; across safepoints can never invalidate or transitively corrupt cross-safepoint normalization.
+(def- xa-be-wasm-mchk-aff-put (aff dn vn c nonval-p valtbl)
+  (if (and nonval-p (or (not (xa-be-wasm-mchk-nonval-p dn valtbl))
+                        (not (xa-be-wasm-mchk-nonval-p vn valtbl))))
+    aff
+    (let* ((p (get aff vn))
+           (rn (if (null p) vn (car p)))
+           (d (+ (if (null p) 0 (cdr p)) c)))
+      (if (and (>= d -4096) (<= d 4096)) (put aff dn (cons rn d)) aff))))
+
 ;; Record 64-bit SSA affine aliases (`l.val.bits`/`l.val.from.i64`/`l.mov`/`l.ptr.to.i64`/`l.i64.to.ptr`/`h.refine`, `(tag0)` `l.fix.word`, `l.add`/`l.sub`/`l.ptr.add` with small const) into `aff`.
-(def- xa-be-wasm-mchk-aff-inst (ins aff)
+(def- xa-be-wasm-mchk-aff-inst (ins aff nonval-p valtbl)
   (let ((dsts (xa-air-inst-dsts ins)))
     (if (or (null dsts) (pairp (cdr dsts)) (not (xa-be-wasm-vlh-i64-ty-p (xa-air-v-param-type (car dsts)))))
       aff
@@ -616,9 +628,7 @@
                (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "h.refine")
                (and (equal op "l.fix.word") (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "tag0")))
            (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
-             (let* ((vn (str (xa-air-v-op-arg1 (car args))))
-                    (p (get aff vn)))
-               (put aff dn (if (null p) (cons vn 0) p)))
+             (xa-be-wasm-mchk-aff-put aff dn (str (xa-air-v-op-arg1 (car args))) 0 nonval-p valtbl)
              aff))
           ((or (equal op "l.add") (equal op "l.sub") (equal op "l.ptr.add"))
            (if (not (and (pairp args) (pairp (cdr args))))
@@ -634,27 +644,24 @@
                               (t 0)))
                     (c (if sub-p (- 0 c0) c0)))
                (if (and (not (null vop)) (>= c -4096) (<= c 4096))
-                 (let* ((vn (str (xa-air-v-op-arg1 vop)))
-                        (p (get aff vn))
-                        (rn (if (null p) vn (car p)))
-                        (d (+ (if (null p) 0 (cdr p)) c)))
-                   (if (and (>= d -4096) (<= d 4096)) (put aff dn (cons rn d)) aff))
+                 (xa-be-wasm-mchk-aff-put aff dn (str (xa-air-v-op-arg1 vop)) c nonval-p valtbl)
                  aff))))
           (t aff))))))
 
-;; Collect SSA affine index map across instructions `ii..n-1` of a block.
-(def- xa-be-wasm-mchk-aff-insts (insts ii n aff)
+;; Collect non-GC SSA affine map across instructions `ii..n-1` of a block.
+(def- xa-be-wasm-mchk-aff-insts (insts ii n valtbl aff)
   (if (fx>= ii n)
     aff
-    (xa-be-wasm-mchk-aff-insts insts (fx+ ii 1) n (xa-be-wasm-mchk-aff-inst (xa-air-v-inst-at insts ii) aff))))
+    (xa-be-wasm-mchk-aff-insts insts (fx+ ii 1) n valtbl
+      (xa-be-wasm-mchk-aff-inst (xa-air-v-inst-at insts ii) aff t valtbl))))
 
-;; Collect SSA affine index map across blocks `bi..nb-1`.
-(def- xa-be-wasm-mchk-aff-blks (blks bi nb aff)
+;; Collect non-GC SSA affine map across blocks `bi..nb-1`.
+(def- xa-be-wasm-mchk-aff-blks (blks bi nb valtbl aff)
   (if (fx>= bi nb)
     aff
     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
-      (xa-be-wasm-mchk-aff-blks blks (fx+ bi 1) nb
-        (xa-be-wasm-mchk-aff-insts insts 0 (xa-air-v-ninsts insts) aff)))))
+      (xa-be-wasm-mchk-aff-blks blks (fx+ bi 1) nb valtbl
+        (xa-be-wasm-mchk-aff-insts insts 0 (xa-air-v-ninsts insts) valtbl aff)))))
 
 ;; True when SSA name string `nm` is not GC-traced in `valtbl` (so its value never changes across safepoints).
 (def- xa-be-wasm-mchk-nonval-p (nm valtbl)
@@ -671,20 +678,20 @@
   (let ((ap (if (and (not (null aff)) (or (= sc 1) (= sc 2) (= sc 4) (= sc 8))) (get aff inm0) nil)))
     (if (null ap) (cons inm0 k0) (cons (car ap) (+ k0 (* (cdr ap) sc))))))
 
-;; Normalize `(inm0, sc, k0)` preferring safepoint-local `baff`, then function-wide `aff`.
+;; Normalize `(inm0, sc, k0)` preferring safepoint-local `baff`, then function-wide non-GC `aff`.
 (def- xa-be-wasm-mchk-norm-idx2 (inm0 sc k0 baff aff)
   (let ((bp (if (and (not (null baff)) (or (= sc 1) (= sc 2) (= sc 4) (= sc 8))) (get baff inm0) nil)))
     (if (not (null bp))
       (cons (car bp) (+ k0 (* (cdr bp) sc)))
       (xa-be-wasm-mchk-norm-idx inm0 sc k0 aff))))
 
-;; Normalize base `(bnm0, k0)` through safepoint-local `baff` (and global `aff` for non-GC roots).
-(def- xa-be-wasm-mchk-norm-base (bnm0 k0 baff aff valtbl)
+;; Normalize base `(bnm0, k0)` through safepoint-local `baff`, then function-wide non-GC `aff`.
+(def- xa-be-wasm-mchk-norm-base (bnm0 k0 baff aff)
   (let ((bp (if (null baff) nil (get baff bnm0))))
     (if (not (null bp))
       (cons (car bp) (+ k0 (cdr bp)))
       (let ((gp (if (null aff) nil (get aff bnm0))))
-        (if (and (not (null gp)) (xa-be-wasm-mchk-nonval-p (car gp) valtbl))
+        (if (not (null gp))
           (cons (car gp) (+ k0 (cdr gp)))
           (cons bnm0 k0))))))
 
@@ -703,7 +710,7 @@
          (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag off) 'imm-i))
            (let* ((k0 (xa-air-v-op-arg1 off))
                   (w (xa-be-wasm-mem-width mty))
-                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff valtbl))
+                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff))
                   (k (cdr nb)))
              (if (and (>= k -1073741824) (<= (+ k w) 1073741824))
                (list (car nb) k w t k0)
@@ -720,7 +727,7 @@
          (if (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag off) 'imm-i))
            (let* ((k0 (xa-air-v-op-arg1 off))
                   (w (xa-be-wasm-mem-width mty))
-                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff valtbl))
+                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff))
                   (k (cdr nb)))
              (if (and (>= k -1073741824) (<= (+ k w) 1073741824))
                (list (car nb) k w nil k0)
@@ -739,7 +746,7 @@
            (let* ((sc (xa-air-v-op-arg1 sop))
                   (k0 (xa-air-v-op-arg1 off))
                   (w (xa-be-wasm-mem-width mty))
-                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff valtbl))
+                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff))
                   (nm (xa-be-wasm-mchk-norm-idx2 (str (xa-air-v-op-arg1 iop)) sc (cdr nb) baff aff))
                   (k (cdr nm)))
              (if (and (>= k -1073741824) (<= (+ k w) 1073741824))
@@ -760,7 +767,7 @@
            (let* ((sc (xa-air-v-op-arg1 sop))
                   (k0 (xa-air-v-op-arg1 off))
                   (w (xa-be-wasm-mem-width mty))
-                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff valtbl))
+                  (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 bop)) k0 baff aff))
                   (nm (xa-be-wasm-mchk-norm-idx2 (str (xa-air-v-op-arg1 iop)) sc (cdr nb) baff aff))
                   (k (cdr nm)))
              (if (and (>= k -1073741824) (<= (+ k w) 1073741824))
@@ -830,7 +837,7 @@
     (let ((ins (xa-air-v-inst-at insts ii)))
       (if (xa-be-wasm-safepoint-p ins ng)
         (xa-be-wasm-mchk-pre insts (fx+ ii 1) n ng valtbl aff (map) (put accs ii 'sp))
-        (let* ((baff1 (xa-be-wasm-mchk-aff-inst ins baff))
+        (let* ((baff1 (xa-be-wasm-mchk-aff-inst ins baff nil nil))
                (acc (xa-be-wasm-mchk-access ins valtbl aff baff1))
                (tag (cond
                       ((not (null acc)) acc)
@@ -1426,7 +1433,7 @@
          (lend (if (null scfg) (map) (nth 1 scfg)))
          (ilb (if (null scfg) nil (nth 4 scfg)))
          (lhs (if (or (null scfg) (fx= (map-len lend) 0)) nil (map-keys lend)))
-         (aff (xa-be-wasm-mchk-aff-blks blks 0 nb (map)))
+         (aff (xa-be-wasm-mchk-aff-blks blks 0 nb valtbl (map)))
          (sar3 (if (null lhs) (map) (xa-be-wasm-lh-sar3-blks blks 0 nb aff (map))))
          (lh-r (if (null lhs)
                  (list (map) (map) (map) (map))

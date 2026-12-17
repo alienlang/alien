@@ -1110,7 +1110,7 @@
          (ilb (if (null scfg) nil (nth 4 scfg)))
          (srm (xa-be-wasm-slot-res-map-opt (car sl) across rskip0 uses blks ilb fn-cmp))
          (vpair (xa-be-wasm-vpair-plan blks nb (nth 1 al) valtbl uses srm (car sl)))
-         (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (xa-be-wasm-mc-nogrow mc) valtbl (car vpair) fn-cmp rt-p mc))
+         (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (xa-be-wasm-mc-nogrow mc) lvtbl (car vpair) fn-cmp rt-p mc))
          (use-tlim8 (xa-be-wasm-use-tlim8-p fn-cmp rt-p scfg ilb blks nb (car mchk) valtbl mc))
          (k (cdr sl))
          (fn-nm (xa-air-fn-name fn))
