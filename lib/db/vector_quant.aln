@@ -81,13 +81,21 @@
                         (bytes-from-tvec (f32-vec-make 1 (f64* (metric-ns mc) (f32-vec-dot v v))) 0 1)
                         (pad-bytes (fx- rw (fx+ dim 1))))))
 
-  ;; Row byte strings of prepared vectors i..0, prepended in order.
-  (def- rows-bytes ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64) (i i64) (acc (list str))) -> (list str)
-    (if (fx< i 0) acc (rows-bytes mc vs dim rw (fx- i 1) (cons (row-bytes mc (vec-ref vs i) dim rw) acc))))
+  ;; Copy n lanes of src[0..n) into dst[off..off+n).
+  (def- f32-copy-at ((src f32-vec) (i i64) (n i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n) dst (f32-copy-at src (fx+ i 1) n off (f32-vec-set dst (fx+ off i) (f32-vec-ref src i)))))
 
-  ;; Contiguous augmented slab of the prepared vectors (row r at lanes [r*rw, (r+1)*rw)).
+  ;; Fill rows i..n-1 of contiguous augmented slab dst directly (zero 64 MiB string cap).
+  (def- slab-fill ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (let* ((v (vec-ref vs i)) (off (fx* i rw)) (ns (metric-ns mc))
+             (nv (if (f64= ns 0.0) 0.0 (f64* ns (f32-vec-dot v v))))
+             ((d1 !f32-vec) (f32-copy-at v 0 dim off dst)))
+        (slab-fill mc vs dim rw (fx+ i 1) n (if (f64= nv 0.0) d1 (f32-vec-set d1 (fx+ off dim) nv))))))
+
+  ;; Contiguous augmented slab of the prepared vectors (row r at lanes [r*rw, (r+1)*rw), zero 64 MiB string cap).
   (def- slab-of ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64)) -> f32-vec
-    (bytes-to-f32-vec (bytes-concat (rows-bytes mc vs dim rw (fx- (len vs) 1) nil)) 0 (fx* (len vs) rw)))
+    (slab-fill mc vs dim rw 0 (len vs) (f32-vec-make (fx* (len vs) rw) 0.0)))
 
   ;; Fill reusable augmented query form dst in-place for slice v[voff..voff+dsub): -ds*v, then ns, then zeros.
   (def- qform-into ((v f32-vec) (voff i64) (vlen i64) (dsub i64) (ns f64) (mds f64) (i i64) (rw i64) (dst !f32-vec))
@@ -425,7 +433,7 @@
   ;; scanned per query and oversample (>= 1) Hamming candidates per result reranked exactly.
   (def bq1-build ((metric vec/VecDist) (dim i64) (ids i64-vec) (data (vec f32-vec)) (nlist i64) (nprobe i64) (oversample i64))
       -> Bq1Index
-    (if (or (fx<= dim 0) (fx> dim 65536))
+    (if (or (fx<= dim 0) (fx> dim 65536) (fx> (len data) (fx/ 134217724 (row-width dim))))
       (empty-bq1 metric)
       (let* ((mc (metric-code metric))
              (vs (prep-all mc dim data (fx- (len data) 1) nil))
@@ -614,7 +622,7 @@
       (let* ((mm (imax 1 (_cu/imin m (imax 1 dim))))
              (ds (fx/ (fx+ dim (fx- mm 1)) mm))
              (srw (row-width ds)))
-        (if (fx> mm (fx/ 16777216 (fx* 256 srw)))
+        (if (or (fx> mm (fx/ 16777216 (fx* 256 srw))) (fx> (len data) (fx/ 134217724 (imax mm (row-width dim)))))
           (empty-pq8 metric)
           (let* ((mc (metric-code metric))
                  (vs (prep-all mc dim data (fx- (len data) 1) nil))
@@ -742,9 +750,14 @@
   (def- seal ((body str)) -> str (cat body (dbt/enc-u32 (bytes-crc32c body 0 (len body)))))
 
   ;; Encode a BQ1 index: header (kind 1, metric, dim, n, oversample, nlist, nprobe) then the coarse centroid, list
-  ;; offset, code, id and slab sections (returns "" for a forged/invalid Bq1Index).
+  ;; offset, code, id and slab sections (returns "" for a forged, invalid, or >64 MiB Bq1Index).
   (def bq1-encode ((ix Bq1Index)) -> str
-    (if (not (bq1-valid? ix))
+    (if (or (not (bq1-valid? ix))
+            (fx> (fx+ 64 (fx+ (fx* 4 (f32-vec-len (bq1index-cents ix)))
+                              (fx+ (fx* 8 (i64-vec-len (bq1index-offs ix)))
+                                   (fx+ (u8-vec-len (bq1index-codes ix))
+                                        (fx+ (fx* 8 (bq1index-n ix)) (fx* 4 (f32-vec-len (bq1index-flat ix))))))))
+                 67108864))
       ""
       (seal (bytes-concat (list "AVQ1" (u64b 1) (u64b (bq1index-mc ix)) (u64b (bq1index-dim ix)) (u64b (bq1index-n ix))
                             (u64b (bq1index-oversample ix)) (u64b (bq1index-nlist ix)) (u64b (bq1index-nprobe ix))
@@ -755,9 +768,13 @@
                             (bytes-from-tvec (bq1index-flat ix) 0 (f32-vec-len (bq1index-flat ix))))))))
 
   ;; Encode a PQ8 index: header (kind 2, metric, dim, n, m, rerank) then centroid, codes, ids and slab sections
-  ;; (returns "" for a forged/invalid Pq8Index).
+  ;; (returns "" for a forged, invalid, or >64 MiB Pq8Index).
   (def pq8-encode ((ix Pq8Index)) -> str
-    (if (not (pq8-valid? ix))
+    (if (or (not (pq8-valid? ix))
+            (fx> (fx+ 56 (fx+ (fx* 4 (f32-vec-len (pq8index-cents ix)))
+                              (fx+ (u8-vec-len (pq8index-codes ix))
+                                   (fx+ (fx* 8 (pq8index-n ix)) (fx* 4 (f32-vec-len (pq8index-flat ix)))))))
+                 67108864))
       ""
       (seal (bytes-concat (list "AVQ1" (u64b 2) (u64b (pq8index-mc ix)) (u64b (pq8index-dim ix)) (u64b (pq8index-n ix))
                             (u64b (pq8index-m ix)) (u64b (pq8index-rerank ix))
@@ -857,7 +874,9 @@
            (m (field-at b 36))
            (rr (field-at b 44)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok m) (fx>= m 1) (fx<= m dim)
-                    (field-ok rr) (slab-ok n dim)
+                    (field-ok rr)
+                    (if (fx> rr 0) (slab-ok n dim)
+                      (and (fx<= dim 65536) (fx<= n (fx/ 134217724 (imax m (row-width dim))))))
                     (fx<= m (fx/ 16777216 (fx* 256 (row-width (fx/ (fx+ dim (fx- m 1)) m)))))))
         (res/Err (corrupt "bad header"))
         (pq8-body b mc dim n m rr))))
