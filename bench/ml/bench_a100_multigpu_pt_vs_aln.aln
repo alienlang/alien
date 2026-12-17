@@ -114,17 +114,18 @@
 ;; Workload 1: Collective Microbenchmark (W=2 & W=4, BF16)
 ;; ---------------------------------------------------------------------------
 
-;; Benchmarks AllReduce BF16 for bytes using CUDA Graph capture+replay (Direct P2P or NCCL).
+;; Benchmarks AllReduce BF16 for bytes using CUDA Graph capture+replay (Direct P2P, Host-SHM DMA, or NCCL).
 (def- bench-ar-size! ((sess rt/RtSession) (pg i64) (rank i64) (w i64) (seq i64)
                      (bytes i64) (warmup i64) (iters i64)) -> i64 (!io !net !try)
   (let* ((n (fx/ bytes 2))
          (hin (fill! sess "bf16" n "0.25"))
          (hout (alloc! sess "bf16" n))
-         (path (s/trim (str (ok! "ar warm" (rpc! sess (cat "DIST_P2P_ALLREDUCE " (str pg) " " (str hin) " " (str hout) " sum"))))))
+         (verb (cat "NCCL_ALLREDUCE_CAPTURE " (str pg) " " (str hin) " " (str hout) " sum"))
+         (path (s/trim (str (ok! "ar warm" (rpc! sess verb)))))
          (_sy0 (ok! "sy0" (rt/rt-sync sess)))
          (_b0 (ok! "bar0" (rt/rt-dist-barrier sess pg seq)))
          (_cb (ok! "cgb" (rpc! sess "CGRAPH_BEGIN")))
-         (_op (ok! "ar cap" (rpc! sess (cat "DIST_P2P_ALLREDUCE " (str pg) " " (str hin) " " (str hout) " sum"))))
+         (_op (ok! "ar cap" (rpc! sess verb)))
          (gid (rpc-i64! sess "CGRAPH_END" "cge"))
          (_w (ok! "ar w" (rpc! sess (cat "CGRAPH_RUN " (str gid) " 1 " (str warmup)))))
          (_b1 (ok! "bar1" (rt/rt-dist-barrier sess pg (fx+ seq 1))))
@@ -152,7 +153,7 @@
          (verb (if is-ag
                  (cat "NCCL_ALLGATHER_CAPTURE " (str pg) " " (str hin) " " (str hout))
                  (cat "NCCL_REDUCESCATTER_CAPTURE " (str pg) " " (str hin) " " (str hout) " sum")))
-         (_w0 (ok! "agrs warm" (rpc! sess verb)))
+         (path (s/trim (str (ok! "agrs warm" (rpc! sess verb)))))
          (_sy0 (ok! "sy0" (rt/rt-sync sess)))
          (_b0 (ok! "bar0" (rt/rt-dist-barrier sess pg seq)))
          (_cb (ok! "cgb" (rpc! sess "CGRAPH_BEGIN")))
@@ -171,7 +172,7 @@
     (if (fx= rank 0)
       (print-err (cat "METRIC coll " (if is-ag "allgather" "reducescatter")
                       " w=" (str w) " bytes=" (str total-bytes)
-                      " path=nccl us=" (fmt4 us) " busbw_gbs=" (fmt4 busbw)))
+                      " path=" path " us=" (fmt4 us) " busbw_gbs=" (fmt4 busbw)))
       nil)
     (fx+ seq 3)))
 
