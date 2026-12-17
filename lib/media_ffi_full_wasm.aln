@@ -82,22 +82,29 @@
        (or (fx<= (fx+ p1 n1) p2)
            (fx<= (fx+ p2 n2) p1))))
 
-;; Zeroes all 24 bytes of a validated meta_ptr buffer.
-(def- zero-meta! ((meta-ptr int)) -> i64 !ffi
-  (ffi-write-bytes meta-ptr 24 (u8-vec-make 24 0))
-  0)
+;; Zeroes n bytes at ptr, records error msg, and returns rc.
+(def- fail-zero! ((ptr int) (n i64) (rc i64) (msg str)) -> i64 !ffi
+  (ffi-write-bytes ptr n (u8-vec-make n 0))
+  (set-err rc msg))
 
-;; Writes 6x u32 LE metadata words into a validated 24-byte meta_ptr buffer.
-(def- write-meta! ((meta-ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 24 0))
+;; Writes up to 8 u32 LE words into a validated n-byte (16/24/32) linear-memory buffer.
+(def- write-u32-buf! ((ptr int) (n i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                      (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
          ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
          ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
          ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
          ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
          ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
-         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5)))
-    (ffi-write-bytes meta-ptr 24 b6)
+         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5))
+         ((b7 !u8-vec) (u8-vec-set-u32 b6 24 w6))
+         ((b8 !u8-vec) (u8-vec-set-u32 b7 28 w7)))
+    (ffi-write-bytes ptr n (if (fx= n 32) b8 (u8-vec-copy (u8-vec-make n 0) 0 b8 0 n)))
     0))
+
+;; Writes 6x u32 LE metadata words into a validated 24-byte meta_ptr buffer.
+(def- write-meta! ((meta-ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64)) -> i64 !ffi
+  (write-u32-buf! meta-ptr 24 w0 w1 w2 w3 w4 w5 0 0))
 
 ;; Returns true iff substring needle occurs in haystack.
 (def- has-sub? ((hay str) (needle str)) -> bool
@@ -120,20 +127,12 @@
     -3
     -6))
 
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= 2^60 - 1.
-(def- read-u60-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= (fxand hi 4026531840) 0)
+;; Decodes a 64-bit LE word at off into (values val ok?) requiring (hi & hi-mask) == 0.
+(def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> (values i64 bool)
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx= (fxand hi hi-mask) 0)
       (values (fxor lo (fxshl hi 32)) t)
-      (values 0 nil))))
-
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= UINT32_MAX.
-(def- read-u32w-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= hi 0)
-      (values lo t)
       (values 0 nil))))
 
 ;; Decoded 56-byte wire limits struct.
@@ -149,12 +148,12 @@
 
 ;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
 (def- parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
-  (bind (mw ok0) (read-u32w-le raw 0)
-    (bind (mh ok1) (read-u32w-le raw 8)
-      (bind (mpx ok2) (read-u60-le raw 16)
-        (bind (mb ok3) (read-u60-le raw 24)
-          (bind (mfr ok4) (read-u32w-le raw 32)
-            (bind (minb ok5) (read-u32w-le raw 40)
+  (bind (mw ok0) (read-u64-masked raw 0 4294967295)
+    (bind (mh ok1) (read-u64-masked raw 8 4294967295)
+      (bind (mpx ok2) (read-u64-masked raw 16 4026531840)
+        (bind (mb ok3) (read-u64-masked raw 24 4026531840)
+          (bind (mfr ok4) (read-u64-masked raw 32 4294967295)
+            (bind (minb ok5) (read-u64-masked raw 40 4294967295)
               (let ((f-lo (bytes-u32-at raw 48))
                     (moutb (bytes-u32-at raw 52)))
                 (cond
@@ -210,7 +209,7 @@
 (def- decode-run ((in-ptr int) (in-n i64) (wl WireLimits) (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi
   (let ((eff-in (if (fx< (wirelimits-minb wl) 67108864) (wirelimits-minb wl) 67108864)))
     (if (fx> in-n eff-in)
-      (progn (zero-meta! meta-ptr) (set-err -3 "amm: input exceeds effective max_input_bytes"))
+      (fail-zero! meta-ptr 24 -3 "amm: input exceeds effective max_input_bytes")
       (let* ((data (ffi-read-str in-ptr in-n))
              (flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
                                     (wirelimits-mpx wl) (wirelimits-mb wl)))
@@ -220,14 +219,13 @@
                      (wirelimits-mfr wl)))
              (omode (if (wirelimits-auto-orient wl) 'all 'none)))
         (match (mdc/decode-image-raster-limits-only-opts data mlim omode t)
-          ((res/Err e)
-           (progn (zero-meta! meta-ptr) (set-err (classify-decode-err e) e)))
+          ((res/Err e) (fail-zero! meta-ptr 24 (classify-decode-err e) e))
           ((res/Ok dm)
            (let* ((fr (mdc/decodedmedia-frame dm))
                   (buf (mf/frame-buffer fr 0))
                   (blen (u8-vec-len buf)))
              (if (fx> blen out-cap)
-               (progn (zero-meta! meta-ptr) (set-err -3 "amm: decoded raster exceeds out_cap"))
+               (fail-zero! meta-ptr 24 -3 "amm: decoded raster exceeds out_cap")
                (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
                  (let* ((ori (mdc/decodedmedia-orientation dm))
                         (app (if (mdc/decodedmedia-orientation-applied dm) 1 0))
@@ -262,7 +260,7 @@
       (check-span-live! meta-ptr 24)
       (let ((lraw (ffi-read-str limits-ptr 56)))
         (match (parse-wire-limits lraw)
-          ((res/Err e) (progn (zero-meta! meta-ptr) (set-err -1 e)))
+          ((res/Err e) (fail-zero! meta-ptr 24 -1 e))
           ((res/Ok wl) (decode-run in-ptr in-n wl out-ptr ocap meta-ptr)))))))
 
 ;; Clamps encoded output byte ceiling to [1024, 64 MiB].
@@ -296,12 +294,12 @@
                   (quality int) (wl WireLimits) (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi
   (cond
     ((not (in-range? dst-fmt 1 4))
-     (progn (zero-meta! meta-ptr) (set-err -2 "amm: unsupported destination format")))
+     (fail-zero! meta-ptr 24 -2 "amm: unsupported destination format"))
     ((or (not (in-range? pix-fmt 1 3))
          (not (in-range? quality 0 100))
          (not (in-range? w 1 4294967295))
          (not (in-range? h 1 4294967295)))
-     (progn (zero-meta! meta-ptr) (set-err -1 "amm: invalid encode scalar argument")))
+     (fail-zero! meta-ptr 24 -1 "amm: invalid encode scalar argument"))
     (t
      (let* ((pf (to-fx pix-fmt))
             (df (to-fx dst-fmt))
@@ -315,21 +313,20 @@
             (need-bytes (if over-256m 0 (fx* px-prod ch))))
        (cond
          ((and (fx= pf 3) (or (fx= df 3) (fx= df 4)))
-          (progn (zero-meta! meta-ptr) (set-err -1 "amm: RGBA8 not supported by JPEG or WebP-VP8")))
+          (fail-zero! meta-ptr 24 -1 "amm: RGBA8 not supported by JPEG or WebP-VP8"))
          ((or over-256m (not (fx= (to-fx pix-len) need-bytes)))
-          (progn (zero-meta! meta-ptr) (set-err -1 "amm: pixel buffer length mismatch")))
+          (fail-zero! meta-ptr 24 -1 "amm: pixel buffer length mismatch"))
          ((or (fx> wi (wirelimits-mw wl)) (fx> hi (wirelimits-mh wl))
               (fx> px-prod (wirelimits-mpx wl)) (fx> need-bytes (wirelimits-mb wl)))
-          (progn (zero-meta! meta-ptr) (set-err -3 "amm: image exceeds encode limits")))
+          (fail-zero! meta-ptr 24 -3 "amm: image exceeds encode limits"))
          (t
           (let ((buf (ffi-read-bytes pix-ptr need-bytes)))
             (match (encode-dispatch buf wi hi ch cs df q wl)
-              ((res/Err e)
-               (progn (zero-meta! meta-ptr) (set-err (classify-encode-err e) e)))
+              ((res/Err e) (fail-zero! meta-ptr 24 (classify-encode-err e) e))
               ((res/Ok encoded)
                (let ((elen (len encoded)))
                  (if (or (fx> elen (wirelimits-moutb wl)) (fx> elen out-cap))
-                   (progn (zero-meta! meta-ptr) (set-err -3 "amm: encoded output exceeds capacity"))
+                   (fail-zero! meta-ptr 24 -3 "amm: encoded output exceeds capacity")
                    (progn
                      (ffi-write-bytes out-ptr out-cap encoded)
                      (write-meta! meta-ptr wi hi ch pf df elen)
@@ -348,7 +345,7 @@
       (check-span-live! meta-ptr 24)
       (let ((lraw (ffi-read-str limits-ptr 56)))
         (match (parse-wire-limits lraw)
-          ((res/Err e) (progn (zero-meta! meta-ptr) (set-err -1 e)))
+          ((res/Err e) (fail-zero! meta-ptr 24 -1 e))
           ((res/Ok wl)
            (encode-run pix-ptr pix-len w h pix-fmt dst-fmt quality wl out-ptr ocap meta-ptr)))))))
 
@@ -502,27 +499,11 @@
 ;; Writes 8x u32 LE words into a validated 32-byte linear-memory buffer.
 (def- write-u32x8! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
                     (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
-         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
-         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
-         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
-         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
-         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5))
-         ((b7 !u8-vec) (u8-vec-set-u32 b6 24 w6))
-         ((b8 !u8-vec) (u8-vec-set-u32 b7 28 w7)))
-    (ffi-write-bytes ptr 32 b8)
-    0))
+  (write-u32-buf! ptr 32 w0 w1 w2 w3 w4 w5 w6 w7))
 
 ;; Writes 4x u32 LE words into a validated 16-byte linear-memory buffer.
 (def- write-u32x4! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 16 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
-         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
-         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
-         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3)))
-    (ffi-write-bytes ptr 16 b4)
-    0))
+  (write-u32-buf! ptr 16 w0 w1 w2 w3 0 0 0 0))
 
 ;; Returns true iff (in, out, meta) spans are all valid and pairwise disjoint.
 (def- spans3-ok? ((in-ptr int) (in-len int) (out-ptr int) (out-cap int) (m-ptr int) (m-len int)) -> bool
@@ -533,11 +514,6 @@
        (spans-disjoint? out-ptr out-cap m-ptr m-len)
        (spans-disjoint? out-ptr out-cap in-ptr in-len)
        (spans-disjoint? m-ptr m-len in-ptr in-len)))
-
-;; Zeroes 32 bytes at a validated out_meta8_ptr buffer.
-(def- zero-u32x8! ((ptr int)) -> i64 !ffi
-  (ffi-write-bytes ptr 32 (u8-vec-make 32 0))
-  0)
 
 ;; Writes normalized frame pixels into out_ptr and 8x u32 LE metadata into m_ptr; returns +1 ok or -3 on size-discovery.
 (def- emit-frame-meta8! ((fr mf/Frame) (ori i64) (app i64) (out-ptr int) (ocap i64)
@@ -563,11 +539,10 @@
       (check-span-live! in-ptr in-n)
       (check-span-live! out-meta8-ptr 32)
       (if (fx> in-n 67108864)
-        (progn (zero-u32x8! out-meta8-ptr) (set-err -3 "amm: input exceeds 64 MiB probe limit"))
+        (fail-zero! out-meta8-ptr 32 -3 "amm: input exceeds 64 MiB probe limit")
         (let ((data (ffi-read-str in-ptr in-n)))
           (match (mt/media-probe data (mt/tile-default-limits))
-            ((res/Err e)
-             (progn (zero-u32x8! out-meta8-ptr) (set-err (classify-decode-err e) e)))
+            ((res/Err e) (fail-zero! out-meta8-ptr 32 (classify-decode-err e) e))
             ((res/Ok pr)
              (write-u32x8! out-meta8-ptr
                            (probe-fmt-code (mt/mediaprobe-format pr))
@@ -593,14 +568,13 @@
       (cond
         ((or (not (in-range? rx 0 32768)) (not (in-range? ry 0 32768))
              (not (in-range? rw 1 32768)) (not (in-range? rh 1 32768)))
-         (progn (zero-u32x8! out-meta8-ptr) (set-err -1 "amm: invalid ROI coordinates")))
+         (fail-zero! out-meta8-ptr 32 -1 "amm: invalid ROI coordinates"))
         ((fx> in-n 67108864)
-         (progn (zero-u32x8! out-meta8-ptr) (set-err -3 "amm: input exceeds 64 MiB limit")))
+         (fail-zero! out-meta8-ptr 32 -3 "amm: input exceeds 64 MiB limit"))
         (t
          (let ((data (ffi-read-str in-ptr in-n)))
            (match (mt/media-decode-region data (to-fx rx) (to-fx ry) (to-fx rw) (to-fx rh) (mt/tile-default-limits))
-             ((res/Err e)
-              (progn (zero-u32x8! out-meta8-ptr) (set-err (classify-decode-err e) e)))
+             ((res/Err e) (fail-zero! out-meta8-ptr 32 (classify-decode-err e) e))
              ((res/Ok fr)
               (emit-frame-meta8! fr 1 0 out-ptr ocap out-meta8-ptr "amm: decoded region exceeds out_cap")))))))))
 
@@ -614,11 +588,10 @@
       (check-span-live! out-ptr ocap)
       (check-span-live! out-lens4-ptr 16)
       (if (fx> in-n 67108864)
-        (progn (write-u32x4! out-lens4-ptr 0 0 0 0) (set-err -3 "amm: input exceeds 64 MiB extract_meta limit"))
+        (fail-zero! out-lens4-ptr 16 -3 "amm: input exceeds 64 MiB extract_meta limit")
         (let ((data (ffi-read-str in-ptr in-n)))
           (match (mm/media-extract-meta data (mm/meta-default-limits))
-            ((res/Err e)
-             (progn (write-u32x4! out-lens4-ptr 0 0 0 0) (set-err (classify-decode-err e) e)))
+            ((res/Err e) (fail-zero! out-lens4-ptr 16 (classify-decode-err e) e))
             ((res/Ok m)
              (let* ((icc (mm/mediameta-icc m))
                     (exif (mm/mediameta-exif m))
@@ -649,18 +622,17 @@
       (check-span-live! out-meta8-ptr 32)
       (cond
         ((fx> in-n 67108864)
-         (progn (zero-u32x8! out-meta8-ptr) (set-err -3 "amm: input exceeds 64 MiB limit")))
+         (fail-zero! out-meta8-ptr 32 -3 "amm: input exceeds 64 MiB limit"))
         ((or (not (in-range? flags 0 1))
              (not (in-range? max-w 1 65535))
              (not (in-range? max-h 1 65535)))
-         (progn (zero-u32x8! out-meta8-ptr) (set-err -1 "amm: invalid thumbnail flags or dimensions")))
+         (fail-zero! out-meta8-ptr 32 -1 "amm: invalid thumbnail flags or dimensions"))
         (t
          (let* ((data (ffi-read-str in-ptr in-n))
                 (auto-ori (fx= (to-fx flags) 1))
                 (tlim (mt/tile-default-limits)))
            (match (mt/media-decode-thumbnail-meta data (to-fx max-w) (to-fx max-h) auto-ori tlim)
-             ((res/Err e)
-              (progn (zero-u32x8! out-meta8-ptr) (set-err (classify-decode-err e) e)))
+             ((res/Err e) (fail-zero! out-meta8-ptr 32 (classify-decode-err e) e))
              ((res/Ok tr)
               (emit-frame-meta8! (mt/thumbresult-frame tr) (mt/thumbresult-orientation tr)
                                  (if (mt/thumbresult-orient-applied tr) 1 0)
