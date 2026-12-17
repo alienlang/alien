@@ -577,13 +577,15 @@
   ;; Body bytes still missing for the current message once its header block is complete (0 otherwise), or the body
   ;; bytes of a rejected block still to discard, so a shell can read exactly that many bytes.
   (def framer-wanted ((fr Framer)) -> i64
-    (let ((buf (framer-buf fr))
-          (p (framer-pos fr))
-          (mode (framer-mode fr)))
+    (let* ((buf (framer-buf fr))
+           (n (len buf))
+           (mode (framer-mode fr))
+           (p (if (fx= mode 5) (max-i 0 (framer-pos fr)) (clamp (framer-pos fr) 0 n)))
+           (aux (clamp (framer-aux fr) 0 (body-cap))))
       (cond
-        ((fx= mode 0) (wanted-loop buf (len buf) p (hdr-new)))
-        ((fx= mode 5) (max-i 0 (fx- (framer-aux fr) p)))
-        ((fx= mode 4) (max-i 0 (fx- (framer-aux fr) (fx- (len buf) p))))
+        ((fx= mode 0) (wanted-loop buf n p (hdr-new)))
+        ((fx= mode 5) (max-i 0 (fx- aux p)))
+        ((fx= mode 4) (max-i 0 (fx- aux (fx- n p))))
         (t 0))))
 
   ;; Header walk of framer-wanted (dropping leading blank lines before a block, like frame-hdr-loop).
@@ -1095,12 +1097,16 @@
   (def- patctx-fn ((cx PatCtx)) -> (fn (str) bool)
     (lambda ((nm str)) -> bool (ctor-name-p cx nm)))
 
-  ;; Import of a document whose alias is a.
-  (def- imp-by-alias ((imps (list Imp)) (a str)) -> (r/Option Imp)
-    (cond
-      ((null imps) (r/None))
-      ((equal (imp-alias (car imps)) a) (r/Some (car imps)))
-      (t (imp-by-alias (cdr imps) a))))
+  ;; First import of a document whose effective qualifier prefix is a and that exposes sym.
+  (def- imp-by-alias ((imps (list Imp)) (a str) (sym str)) -> (r/Option Imp)
+    (if (null imps)
+      (r/None)
+      (let* ((im (car imps))
+             (al (imp-alias im))
+             (pfx (if (fx> (len al) 0) al (imp-mod im))))
+        (if (and (equal pfx a) (or (fx= (len al) 0) (null (imp-only im)) (str-member sym (imp-only im))))
+          (r/Some im)
+          (imp-by-alias (cdr imps) a sym)))))
 
   ;; Import of module m.
   (def- imp-by-mod ((imps (list Imp)) (m str)) -> (r/Option Imp)
@@ -1129,11 +1135,12 @@
             (res res))
           (unqualified-def srv (cdr imps) name)))))
 
-  ;; Resolution of a qualified alias/name symbol.
+  ;; Resolution of a qualified alias/name or mod/name symbol (respecting :only when :as is given).
   (def- resolve-qualified ((srv Server) (d Doc) (name str) (slash i64)) -> Res
-    (match (imp-by-alias (index-imps (doc-idx d)) (sub name 0 slash))
-      ((r/Some im) (module-def srv (imp-mod im) (sub name (fx+ slash 1) (len name))))
-      (_ (RNone))))
+    (let ((sym (sub name (fx+ slash 1) (len name))))
+      (match (imp-by-alias (index-imps (doc-idx d)) (sub name 0 slash) sym)
+        ((r/Some im) (module-def srv (imp-mod im) sym))
+        (_ (RNone)))))
 
   ;; Resolves the symbol name at offset off of document d: qualified import, local binder, document definition,
   ;; unqualified import, imported module name, then builtin docs.
@@ -1553,7 +1560,7 @@
         (refs-all srv (cdr docs) key name lo hi
           (if (null cs) acc
             (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
-              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) acc))))))
+              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) (map) acc))))))
 
   ;; Tokens from index i starting within [lo, hi] spelled name or alias/name (no bare "/name"), in order; monomorphic.
   (def- tok-cands ((toks (vec Tok)) (name str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
@@ -1566,22 +1573,33 @@
            (tok-cands toks name lo hi (fx+ i 1) (cons tk acc)))
           (t (tok-cands toks name lo hi (fx+ i 1) acc))))))
 
-  ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk, others go through resolve.
+  ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk; qualified names memoize res-key.
   (def- refs-keep ((srv Server) (d Doc) (key str) (name str) (gk str) (cs (list Tok)) (ps (list (pair (pair i64 i64) (pair i64 i64))))
-                    (bs (list LB)) (acc (list Json))) -> (list Json)
+                    (bs (list LB)) (memo (map str str)) (acc (list Json))) -> (list Json)
     (if (null cs)
       acc
-      (let* ((tk (car cs))
-             (k (cond ((or (null bs) (not (equal (tok-text tk) name))) (res-key (resolve srv d (tok-text tk) (tok-s tk))))
-                      ((lb-found (car bs)) (res-key (RLocal (car bs) name)))
-                      (t gk))))
-        (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs))
-          (if (equal k key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
+      (let* ((tk (car cs)) (tx (tok-text tk))
+             (km (if (and (not (null bs)) (equal tx name))
+                   (cons (if (lb-found (car bs)) (res-key (RLocal (car bs) name)) gk) memo)
+                   (match (r/map-get-opt memo tx)
+                     ((r/Some v) (cons v memo))
+                     (_ (let ((v (res-key (resolve srv d tx (tok-s tk))))) (cons v (put memo tx v))))))))
+        (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs)) (cdr km)
+          (if (equal (car km) key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
 
-  ;; Documents searched for references: open documents plus loaded modules that are not open.
+  ;; Collects open-document module set and overlays them (first URI wins, matching open-module) onto mods in O(D).
+  (def- open-mods ((docs (list Doc)) (open (map str bool)) (mods (map str Lmod))) -> (pair (map str bool) (map str Lmod))
+    (if (null docs)
+      (cons open mods)
+      (let* ((d (car docs)) (m (index-mod (doc-idx d))))
+        (if (and (fx> (len m) 0) (not (has open m)))
+          (open-mods (cdr docs) (put open m t) (put mods m (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d))))
+          (open-mods (cdr docs) open mods)))))
+
+  ;; Documents searched for references or workspace symbols: open docs plus non-open loaded modules in O(D + M).
   (def- search-docs ((srv Server)) -> (list Doc)
-    (append (doc-list srv (map-keys (server-docs srv)) nil)
-            (mod-docs srv (map-keys (server-mods srv)) nil)))
+    (let ((ds (doc-list srv (map-keys (server-docs srv)) nil)))
+      (append ds (mod-docs srv (map-keys (server-mods srv)) (car (open-mods ds (map) (map))) nil))))
 
   ;; Open documents in URI order.
   (def- doc-list ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
@@ -1590,21 +1608,21 @@
       (doc-list srv (cdr ks) (match (doc-get srv (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
 
   ;; Document views of loaded modules that are not open.
-  (def- mod-docs ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
+  (def- mod-docs ((srv Server) (ks (list str)) (open (map str bool)) (acc (list Doc))) -> (list Doc)
     (if (null ks)
       (reverse acc)
-      (mod-docs srv (cdr ks)
+      (mod-docs srv (cdr ks) open
         (match (r/map-get-opt (server-mods srv) (car ks))
-          ((r/Some m) (if (r/some-p (open-module srv (car ks) (map-keys (server-docs srv)))) acc (cons (lmod-doc m) acc)))
+          ((r/Some m) (if (has open (car ks)) acc (cons (lmod-doc m) acc)))
           (_ acc)))))
 
-  ;; Removes the location equal to decl (by URI and start) from locs.
-  (def- drop-decl ((locs (list Json)) (uri str) (start Json) (acc (list Json))) -> (list Json)
+  ;; Removes the location equal to decl (by URI and encoded start position) from locs.
+  (def- drop-decl ((locs (list Json)) (uri str) (start-js str) (acc (list Json))) -> (list Json)
     (cond
       ((null locs) (reverse acc))
-      ((and (equal (jget-str (car locs) "uri" "") uri) (equal (json-encode (jmember (jmember (car locs) "range") "start")) (json-encode start)))
-       (drop-decl (cdr locs) uri start acc))
-      (t (drop-decl (cdr locs) uri start (cons (car locs) acc)))))
+      ((and (equal (jget-str (car locs) "uri" "") uri) (equal (json-encode (jmember (jmember (car locs) "range") "start")) start-js))
+       (drop-decl (cdr locs) uri start-js acc))
+      (t (drop-decl (cdr locs) uri start-js (cons (car locs) acc)))))
 
   ;; textDocument/references.
   (def- on-references ((srv Server) (id Json) (p Json)) -> Step
@@ -1618,15 +1636,18 @@
               (let* ((x (cdr tr))
                      (key (res-key x))
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
+                     (ds (match x ((RDef _ _ _ _ _) (doc-list srv (map-keys (server-docs srv)) nil)) ((RBuiltin _) (doc-list srv (map-keys (server-docs srv)) nil)) (_ nil)))
+                     (om (if (null ds) (cons (map) (server-mods srv)) (open-mods ds (map) (server-mods srv))))
+                     (rsrv (if (null ds) srv (server-with-docs (server-with-mods srv (cdr om)) (map))))
                      (locs (match x
                              ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
-                             ((RDef df _ _ _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) 0 -1 nil)))
-                             ((RBuiltin b) (reverse (refs-all srv (doc-list srv (map-keys (server-docs srv)) nil) key (bdoc-name b) 0 -1 nil)))
+                             ((RDef df _ _ _ _) (reverse (refs-all rsrv (append ds (mod-docs srv (map-keys (server-mods srv)) (car om) nil)) key (def-name df) 0 -1 nil)))
+                             ((RBuiltin b) (reverse (refs-all rsrv ds key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
                 (st-resp srv id (JArr (if (or incl (match decl ((JNull) t) (_ nil)))
                                         locs
-                                        (drop-decl locs (jget-str decl "uri" "") (jmember (jmember decl "range") "start") nil))))))
+                                        (drop-decl locs (jget-str decl "uri" "") (json-encode (jmember (jmember decl "range") "start")) nil))))))
              (_ (st-resp srv id (JArr nil))))))
         (_ (st-resp srv id (JArr nil))))))
 
@@ -1653,7 +1674,7 @@
                     (t (map-keys (index-names idx))))))
       (names-defs (index-names idx) names nil)))
 
-  ;; Candidates from every import of the document.
+  ;; Candidates from every import of the document (both unqualified and mod/sym for unaliased imports).
   (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
     (if (null imps)
       acc
@@ -1662,8 +1683,9 @@
           (match (find-module srv (imp-mod im))
             ((r/Some lm)
              (if (fx> (len (imp-alias im)) 0)
-               (cands-defs (module-exports lm nil) (cat (imp-alias im) "/") "2" pfx acc)
-               (cands-defs (module-exports lm (imp-only im)) "" "2" pfx acc)))
+               (cands-defs (module-exports lm (imp-only im)) (cat (imp-alias im) "/") "2" pfx acc)
+               (let ((acc1 (cands-defs (module-exports lm (imp-only im)) "" "2" pfx acc)))
+                 (cands-defs (module-exports lm nil) (cat (imp-mod im) "/") "2" pfx acc1))))
             (_ acc))))))
 
   ;; Builtin and keyword docs as candidates.
