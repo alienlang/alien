@@ -905,6 +905,13 @@
                        "races with a pending cp-async")
     (emit-both "w4_alias_chain_ok" k-chain-ok)))
 
+;; Build a depth-k left-nested impure (and (not (not acc)) (= (at x gi) tx)) expression.
+(def- mk-imp-nested-and ((k i64) (acc any)) -> any
+  (if (fx<= k 0)
+    acc
+    (mk-imp-nested-and (fx- k 1)
+      (list 'and (list 'not (list 'not acc)) (list '= '(at x gi) 'tx)))))
+
 ;; Verify (warp-id) on :block (64 1 1) uses exact dynamic 3D mad.lo.u32 (safe under (16,4,1) launch)
 ;; and multi-operand and/or chains preserve exact parity.
 (def- test-w4-warp-id-1d-and-chains () -> (list any)
@@ -960,6 +967,30 @@
     (assert-eq "16x4x1 launch warp-id lane 32 == 1" 1 (pvec-ref (sim/simbuf-data b16x4) 32))
     (assert-eq "16x4x1 launch warp-id lane 63 == 1" 1 (pvec-ref (sim/simbuf-data b16x4) 63))
     (check-sim-ptx-parity "w4-and-or-chain" k-chain sp-chain (list 1 1 1) mk-chain 0 (list "out"))
+    ;; Improper nested boolean list must return malformed expression error (not crash).
+    (assert-err-substr "improper nested and rejected"
+      (fe/parse-kernel
+        (list 'def-kernel 'w4_bad_nested_and
+              '((out (slice i32 global mut)))
+              '(:block (32 1 1))
+              (list 'let '((tx i32 (tid-x)))
+                    (list 'let (list (list 'b 'bool (list 'or '(= tx 0) (cons 'and (cons '(> tx 1) 'flag)))))
+                          '(put! out (cast i64 tx) (if b 1 0))))))
+      "malformed expression")
+    ;; Deep left-nested impure and/or/not chain (depth 128) must lower cleanly in O(n) with exact semantics.
+    (let* ((deep-imp (mk-imp-nested-and 128 '(>= tx 0)))
+           (k-deep (parse-and-verify "w4-deep-nested-imp-and"
+                     (list 'def-kernel 'w4_deep_nested_imp_and
+                           '((x (slice i32 global)) (out (slice i32 global mut)))
+                           '(:block (32 1 1))
+                           (list 'let '((tx i32 (tid-x)))
+                                 (list 'let '((gi i64 (cast i64 tx)))
+                                       (list 'let (list (list 'b 'bool deep-imp))
+                                             '(put! out gi (if b 1 0))))))))
+           (sim-deep (assert-ok "deep nested impure sim-launch" (sim/sim-launch k-deep (list 1 1 1) (funcall mk-chain) 200000)))
+           (b-deep (get (cadr sim-deep) "out")))
+      (assert-eq "deep nested impure and/not lane 0 == 1" 1 (pvec-ref (sim/simbuf-data b-deep) 0))
+      (assert-eq "deep nested impure and/not lane 31 == 1" 1 (pvec-ref (sim/simbuf-data b-deep) 31)))
     (list sp-wid1-pure sp-wid1 sp-chain)))
 
 ;; Verify transitive :alias cp.async WAR rejection, 3D warp-id, and strict PTX label validation.

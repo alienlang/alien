@@ -2365,13 +2365,9 @@ typedef struct {
     CUfunction fn_zc_red_f32;
 } RtDmaCap;
 
-typedef struct {
-    uint64_t dma_gen[RT_MAX_DIST_GROUPS];
-    uint32_t pg_mask;
-} RtDmaCapGraphRec;
+_Static_assert(RT_MAX_DIST_GROUPS <= 16, "RtCudaGraph.dma_gen capacity");
 
 static RtDmaCap g_dma_cap[RT_MAX_DIST_GROUPS];
-static RtDmaCapGraphRec g_dma_cap_graphs[RT_MAX_CGRAPHS];
 static _Atomic uint64_t g_dma_cap_gen_seq = 0;
 
 static inline RtDmaCapCtl *rt_dma_cap_ctl(RtDmaCap *c) { return (RtDmaCapCtl *)c->map; }
@@ -3965,15 +3961,18 @@ static bool rt_dma_cap_sync(RtState *st, int pg_id) {
     return ok;
 }
 
-static void rt_dma_cap_graph_clear_cap(void) {
+static void rt_dma_cap_graph_clear_cap(RtState *st) {
     for (int pg_id = 0; pg_id < RT_MAX_DIST_GROUPS; ++pg_id) {
-        g_dma_cap[pg_id].cap_has_prev = false;
+        if (!st || !g_dma_cap[pg_id].st || g_dma_cap[pg_id].st == st) {
+            g_dma_cap[pg_id].cap_has_prev = false;
+        }
     }
 }
 
-static void rt_dma_cap_graph_release(int slot) {
-    if (slot > 0 && slot < RT_MAX_CGRAPHS) {
-        memset(&g_dma_cap_graphs[slot], 0, sizeof(g_dma_cap_graphs[slot]));
+static void rt_dma_cap_graph_release(RtState *st, int slot) {
+    if (st && slot > 0 && slot < RT_MAX_CGRAPHS) {
+        st->cgraphs[slot].dma_pg_mask = 0u;
+        memset(st->cgraphs[slot].dma_gen, 0, sizeof(st->cgraphs[slot].dma_gen));
     }
 }
 
@@ -3981,19 +3980,19 @@ static void rt_dma_cap_graph_note(RtState *st, int pg_id, uint64_t dma_gen) {
     if (!st || !st->cu.is_capturing || dma_gen == 0u) return;
     int slot = st->cu.capturing_gid;
     if (slot <= 0 || slot >= RT_MAX_CGRAPHS || pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return;
-    g_dma_cap_graphs[slot].dma_gen[pg_id] = dma_gen;
-    g_dma_cap_graphs[slot].pg_mask |= (1u << pg_id);
+    st->cgraphs[slot].dma_gen[pg_id] = dma_gen;
+    st->cgraphs[slot].dma_pg_mask |= (1u << pg_id);
 }
 
 static bool rt_dma_cap_graph_validate(RtState *st, int slot, char *errcode, char *errbuf, size_t errsz) {
-    if (slot <= 0 || slot >= RT_MAX_CGRAPHS) return true;
-    const RtDmaCapGraphRec *rec = &g_dma_cap_graphs[slot];
-    uint32_t mask = rec->pg_mask;
+    if (!st || slot <= 0 || slot >= RT_MAX_CGRAPHS) return true;
+    const RtCudaGraph *g = &st->cgraphs[slot];
+    uint32_t mask = g->dma_pg_mask;
     if (mask == 0u) return true;
     for (int pg_id = 0; pg_id < RT_MAX_DIST_GROUPS; ++pg_id) {
         if ((mask & (1u << pg_id)) == 0u) continue;
         RtDmaCap *c = &g_dma_cap[pg_id];
-        if (c->state != RT_DMA_READY || c->dma_gen == 0u || c->dma_gen != rec->dma_gen[pg_id] ||
+        if (c->state != RT_DMA_READY || c->dma_gen == 0u || c->dma_gen != g->dma_gen[pg_id] ||
             !c->map || (c->st && c->st != st) || !g_dist_groups[pg_id].active ||
             g_dist_groups[pg_id].aborted || rt_dist_group_foreign(pg_id)) {
             if (errcode) strcpy(errcode, "ERR_DIST_INVALID");
@@ -4020,8 +4019,7 @@ static bool rt_dma_cap_graph_validate(RtState *st, int slot, char *errcode, char
 static bool rt_dma_cap_graph_wait_ev(RtState *st, int slot, CUstream stream,
                                      char *errcode, char *errbuf, size_t errsz) {
     if (!st || st->cu.is_capturing || slot <= 0 || slot >= RT_MAX_CGRAPHS) return true;
-    const RtDmaCapGraphRec *rec = &g_dma_cap_graphs[slot];
-    uint32_t mask = rec->pg_mask;
+    uint32_t mask = st->cgraphs[slot].dma_pg_mask;
     if (mask == 0u) return true;
     for (int pg_id = 0; pg_id < RT_MAX_DIST_GROUPS; ++pg_id) {
         if ((mask & (1u << pg_id)) == 0u) continue;
@@ -4042,8 +4040,7 @@ static bool rt_dma_cap_graph_wait_ev(RtState *st, int slot, CUstream stream,
 static bool rt_dma_cap_graph_post_launch(RtState *st, int slot, CUstream stream,
                                          char *errcode, char *errbuf, size_t errsz) {
     if (!st || st->cu.is_capturing || slot <= 0 || slot >= RT_MAX_CGRAPHS) return true;
-    const RtDmaCapGraphRec *rec = &g_dma_cap_graphs[slot];
-    uint32_t mask = rec->pg_mask;
+    uint32_t mask = st->cgraphs[slot].dma_pg_mask;
     if (mask == 0u) return true;
     for (int pg_id = 0; pg_id < RT_MAX_DIST_GROUPS; ++pg_id) {
         if ((mask & (1u << pg_id)) == 0u) continue;
