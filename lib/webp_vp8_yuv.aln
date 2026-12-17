@@ -8,15 +8,10 @@
   ;; R5 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels
   ;; ---------------------------------------------------------------------------
 
-  ;; Splices per-pixel alpha[i..n) into channel 3 of packed RGBA8 out[0..4*n).
-  (def- splice-alpha! ((out !u8-vec) (alpha u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (splice-alpha! (u8-vec-set out (fx+ (fxshl i 2) 3) (u8-vec-ref alpha i)) alpha (fx+ i 1) n)))
-
-  ;; Single-pass R5 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (reuses row-0 U/V in uvp on odd rows).
-  (def- vp8-fancy-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
-                            (y-st i64) (uv-st i64) (cw i64) (ch i64) (y i64) (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
+  ;; Single-pass R5 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (reuses row-0 U/V in uvp on odd rows; splices alpha L1-hot).
+  (def- vp8-fancy-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-alpha bool)
+                            (w i64) (h i64) (y-st i64) (uv-st i64) (cw i64) (ch i64) (y i64)
+                            (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
     (if (fx>= y h)
       out
       (let* ((cy (fxshr y 1))
@@ -34,12 +29,17 @@
              ((p2 !u8-vec) (u8-vec-copy p1 cw u-pl o1 cw))
              ((p3 !u8-vec) (if (fx= odd 0) (u8-vec-copy p2 cw2 v-pl o0 cw) p2))
              ((p4 !u8-vec) (u8-vec-copy p3 cw3 v-pl o1 cw))
-             ((out1 !u8-vec) (u8-vec-png-unfilter-row 10 5 out (fxshl (fx* y w) 2) y-pl (fx* y y-st) p4 0 w)))
-        (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch (fx+ y 1) p4 out1))))
+             (px-off (fx* y w))
+             (row-off (fxshl px-off 2))
+             ((out1 !u8-vec) (u8-vec-png-unfilter-row 10 5 out row-off y-pl (fx* y y-st) p4 0 w))
+             ((out2 !u8-vec) (if has-alpha
+                               (u8-vec-png-unfilter-row 12 4 out1 row-off alpha px-off alpha 0 w)
+                               out1)))
+        (vp8-fancy-r5-rows! y-pl u-pl v-pl alpha has-alpha w h y-st uv-st cw ch (fx+ y 1) p4 out2))))
 
-  ;; Paired-row R5 flt=9 bpp=5 nearest-neighbor YUV420 -> RGBA8 loop (reuses replicated U/V across rows y and y+1).
-  (def- vp8-nearest-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
-                              (y-st i64) (uv-st i64) (cw i64) (y i64)
+  ;; Paired-row R5 flt=9 bpp=5 nearest-neighbor YUV420 -> RGBA8 loop (reuses U/V across rows y and y+1; splices alpha L1-hot).
+  (def- vp8-nearest-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-alpha bool)
+                              (w i64) (h i64) (y-st i64) (uv-st i64) (cw i64) (y i64)
                               (scr !u8-vec) (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
     (if (fx>= y h)
       out
@@ -48,14 +48,25 @@
              ((u1 !u8-vec) (u8-vec-interleave uvp 0 s1 0 cw 2 cw))
              ((s2 !u8-vec) (u8-vec-copy (u8-vec-copy s1 0 v-pl o cw) cw v-pl o cw))
              ((u2 !u8-vec) (u8-vec-interleave u1 w s2 0 cw 2 cw))
-             ((out1 !u8-vec) (u8-vec-png-unfilter-row 9 5 out (fxshl (fx* y w) 2) y-pl (fx* y y-st) u2 0 w))
+             (px0 (fx* y w))
+             (ro0 (fxshl px0 2))
+             ((out1 !u8-vec) (u8-vec-png-unfilter-row 9 5 out ro0 y-pl (fx* y y-st) u2 0 w))
+             ((out1a !u8-vec) (if has-alpha
+                                (u8-vec-png-unfilter-row 12 4 out1 ro0 alpha px0 alpha 0 w)
+                                out1))
              (y1 (fx+ y 1))
-             ((out2 !u8-vec) (if (fx< y1 h)
-                               (u8-vec-png-unfilter-row 9 5 out1 (fxshl (fx* y1 w) 2) y-pl (fx* y1 y-st) u2 0 w)
-                               out1)))
-        (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw (fx+ y 2) s2 u2 out2))))
+             ((out2 !u8-vec)
+              (if (fx< y1 h)
+                (let* ((px1 (fx+ px0 w))
+                       (ro1 (fxshl px1 2))
+                       ((o2 !u8-vec) (u8-vec-png-unfilter-row 9 5 out1a ro1 y-pl (fx* y1 y-st) u2 0 w)))
+                  (if has-alpha
+                    (u8-vec-png-unfilter-row 12 4 o2 ro1 alpha px1 alpha 0 w)
+                    o2))
+                out1a)))
+        (vp8-nearest-r5-rows! y-pl u-pl v-pl alpha has-alpha w h y-st uv-st cw (fx+ y 2) s2 u2 out2))))
 
-  ;; Shared R5 SIMD YUV420 -> RGBA8 driver (bit-exact fancy or nearest, splicing optional alpha plane).
+  ;; Shared R5 SIMD YUV420 -> RGBA8 driver (bit-exact fancy or nearest, splicing optional alpha plane per row).
   (def- yuv-to-rgba-r5 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                         (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
     (let ((cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1)) (alen (u8-vec-len alpha)))
@@ -67,15 +78,14 @@
               (and (fx> alen 0) (fx< alen (fx* w h))))
         (u8-vec-make 0 0)
         (let* ((npx (fx* w h))
-               ((o0 !u8-vec) (u8-vec-make (fxshl npx 2) 0))
-               ((o1 !u8-vec)
-                (if fancy
-                  (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
-                                      (u8-vec-make (fxshl cw 2) 0) o0)
-                  (vp8-nearest-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw 0
-                                        (u8-vec-make (fxshl cw 1) 0)
-                                        (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0))))
-          (if (fx> alen 0) (splice-alpha! o1 alpha 0 npx) o1)))))
+               (has-alpha (fx> alen 0))
+               ((o0 !u8-vec) (u8-vec-make (fxshl npx 2) 0)))
+          (if fancy
+            (vp8-fancy-r5-rows! y-pl u-pl v-pl alpha has-alpha w h y-st uv-st cw ch 0
+                                (u8-vec-make (fxshl cw 2) 0) o0)
+            (vp8-nearest-r5-rows! y-pl u-pl v-pl alpha has-alpha w h y-st uv-st cw 0
+                                  (u8-vec-make (fxshl cw 1) 0)
+                                  (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0))))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.

@@ -1875,15 +1875,11 @@
                              (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 10 20 30) (strbuf-new 4))))
                              (mk-chunk "IEND" "")))
          (rgb16-trns-plte (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 16 2 0))
-                               (mk-chunk "tRNS" (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6)))
-                               (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
-                               (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 1 0 2 0 3) (strbuf-new 7))))
-                               (mk-chunk "IEND" "")))
+                               (mk-chunk "tRNS" (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6))) (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                               (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0 1 0 2 0 3) (strbuf-new 7)))) (mk-chunk "IEND" "")))
          (rgb-plte-trns (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
-                             (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
-                             (mk-chunk "tRNS" (bytes-of (list 0 10 0 20 0 30) (strbuf-new 6)))
-                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 10 20 30) (strbuf-new 4))))
-                             (mk-chunk "IEND" ""))))
+                             (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3))) (mk-chunk "tRNS" (bytes-of (list 0 10 0 20 0 30) (strbuf-new 6)))
+                             (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 10 20 30) (strbuf-new 4)))) (mk-chunk "IEND" ""))))
     (and (err-eq? (png/png-decode rgb-trns-plte) "png: PLTE chunk after tRNS")
          (err-eq? (png/png-decode rgb16-trns-plte) "png: PLTE chunk after tRNS")
          (ok-any? (png/png-decode rgb-plte-trns)))))
@@ -1949,19 +1945,23 @@
          (err-eq? (pz/zlib-inflate-png zd0-bad 0 (len zd0-bad) 316) "deflate: invalid distance too far back")
          (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 32 32 z32-bad-adler)) "png: zlib: adler-32 mismatch"))))
 
-;; Verifies truncated single-IDAT PNG with valid continuation/EOB in 4-byte CRC trailer and corrupt 2 KiB 1024x512 RGBA8 IDAT.
+;; Verifies truncated single-IDAT PNG with valid continuation/EOB in CRC trailer, corrupt 2 KiB IDAT, and stored-block EOF-before-cap.
 (def- test-r5-trunc-crc-and-bad2m () -> bool
   (let* ((zt (cat (bytes-of (list 120 1 99 96 98 96) (strbuf-new 6)) (bytes-from-tvec (u8-vec-make 293 96) 0 293)))
          (crc (pz/crc32-range 0 (cat "IDAT" zt) 0 303))
          (ad (adler32-update 1 (u8-vec-set (u8-vec-make 297 0) 1 2) 0 297))
          (zfull (cat zt (bytes-of (list 0 0) (strbuf-new 2)) (strbuf-to-str (push-be32 (strbuf-new 4) ad))))
-         (z-bad2m (cat (bytes-of (list 120 156 5 0) (strbuf-new 4)) (bytes-from-tvec (u8-vec-make 2044 255) 0 2044))))
+         (z-bad2m (cat (bytes-of (list 120 156 5 0) (strbuf-new 4)) (bytes-from-tvec (u8-vec-make 2044 255) 0 2044)))
+         (g1 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))))
+         (p-eof (cat g1 (mk-chunk "IDAT" (bytes-of (list 120 1 1 3 0 252 255) (strbuf-new 7))) (mk-chunk "IEND" "")))
+         (p-lim (cat g1 (mk-chunk "IDAT" (bytes-of (list 120 1 1 3 0 252 255 0 0 0) (strbuf-new 10))) (mk-chunk "IEND" ""))))
     (and (fx= (fxand (fxshr crc 24) 255) 0) (fx= (fxand (fxshr crc 16) 3) 0)
          (ok-any? (pz/zlib-inflate-png zfull 0 305 297))
          (err-eq? (pz/zlib-inflate-png zfull 0 299 297) "deflate: unexpected end of stream")
          (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 8 9 zt)) "png: deflate: unexpected end of stream")
-         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 1024 512 z-bad2m))
-                  "png: deflate: invalid code length code lengths"))))
+         (err-eq? (png/png-decode-image p-eof) "png: deflate: unexpected end of stream")
+         (err-eq? (png/png-decode-image p-lim) "png: deflate: output exceeds limit")
+         (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 1024 512 z-bad2m)) "png: deflate: invalid code length code lengths"))))
 
 ;; Runs all png pure tests.
 (def main () -> str
