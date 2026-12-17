@@ -74,18 +74,18 @@
            ((and (fx> r j) (fx< r n)) (col-below-ok li (fx+ p 1) end j n))
            (t 0))))))
 
-  ;; Single-pass zero-divsd validation + backward snw run-length fill (st == 9 counts k=0..n-1 -> j=n-1-k, always >= 0!).
+  ;; Single-pass zero-divsd validation + backward snw run-length fill (6 GPRs: st packed in jn top 4 bits -> 0 fbip, 0 wrs!).
   (def- chol-cols-sn-ok ((snw !i32-vec) (lp i32-vec) (li i32-vec) (lx f64-vec)
-                         (jn i64) (st i64) (pp i64)) -> !i32-vec
-    (let ((j (fxshr jn 26)) (n (fxand jn 67108863)))
+                         (jstn i64) (pp i64)) -> !i32-vec
+    (let ((st (fxshr jstn 52)) (j (fxand (fxshr jstn 26) 67108863)) (n (fxand jstn 67108863)))
       (cond
         ((fx= st 9)
          (if (fx>= j n) snw
            (let* ((idx (fx- (fx- n 1) j)) (f (i32-vec-ref snw idx)))
-             (chol-cols-sn-ok (i32-vec-set snw idx pp) lp li lx (fx+ jn 67108864) 9 (if (fx= f 1) (fx+ pp 1) 1)))))
+             (chol-cols-sn-ok (i32-vec-set snw idx pp) lp li lx (fx+ jstn 67108864) (if (fx= f 1) (fx+ pp 1) 1)))))
         ((fx>= j n)
          (if (and (fx= st 1) (fx> n 0))
-           (chol-cols-sn-ok (i32-vec-set snw n 1) lp li lx n 9 1)
+           (chol-cols-sn-ok (i32-vec-set snw n 1) lp li lx (fxor (fxshl 9 52) n) 1)
            (i32-vec-set snw n st)))
         (t
          (let ((p0 (i32-vec-ref lp j)) (p1 (i32-vec-ref lp (fx+ j 1))) (nnz (i32-vec-len li)))
@@ -107,8 +107,11 @@
                             (t (col-below-ok li (fx+ p0 1) p1 j n)))))
                 (if (fx= cst 0)
                   (i32-vec-set snw n 0)
-                  (let (((sn1 !i32-vec) (if (fx= cst 3) (i32-vec-set snw j 1) snw)))
-                    (chol-cols-sn-ok sn1 lp li lx (fx+ jn 67108864) (if (fx= cst 2) 2 1) (fxor (fxshl p0 28) p1))))))))))))
+                  (let (((sn1 !i32-vec) (if (fx= cst 3) (i32-vec-set snw j 1) snw))
+                        (nst (if (fx= cst 2) 2 1)))
+                    (chol-cols-sn-ok sn1 lp li lx
+                      (fxor (fxshl nst 52) (fxor (fxshl (fx+ j 1) 26) n))
+                      (fxor (fxshl p0 28) p1))))))))))))
 
   ;; Read-only column validator for sd-validate-chol-factor-inv (zero allocations, zero stores -> a64-o2 MIR clean!).
   (def- chol-cols-ok ((lp i32-vec) (li i32-vec) (lx f64-vec) (j i64) (n i64) (nnz i64) (st i64)) -> i64
@@ -569,7 +572,7 @@
              (a2 (f64- a1 (f64* (f64-vec-ref y (fx+ d2 r)) l2))))
         (block-dot3-acc (f64-vec-set acc r (f64- a2 (f64* (f64-vec-ref y (fx+ d3 r)) l3))) y d1 d2 d3 l1 l2 l3 (fx+ r 1)))))
 
-  ;; Zero-TLS-spill 6-GPR canonical backward accumulator (8-contig / 8-arb / 4-contig / 3-acc / 2-acc / 1-acc).
+  ;; Zero-TLS-spill 6-GPR canonical backward accumulator (8-contig / 8-arb / 4-contig / 4-arb / 3-acc / 2-acc / 1-acc).
   (def- block-ltcol-canon ((li i32-vec) (lx f64-vec) (acc !f64-vec) (y &f64-vec) (p i64) (end i64)) -> !f64-vec
     (let ((m (f64-vec-len acc)))
       (cond
@@ -620,19 +623,61 @@
       (let ((m (f64-vec-len acc)))
         (block-ltcol-gen li lx (block-dot-acc acc y (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m) y (fx+ p 1) end))))
 
-  ;; Backward solve L^T Y = Y over columns j down to 0 with singleton fast path and zero-TLS-spill 6-GPR accumulator.
+  ;; Fused 1-pass 256-bit AVX2 in-place L^T solve for cnt==4 (44% of 2D grid cols: 0 block-copy-to, 0 acc, 0 block-store-div!).
+  (def- block-lt-4 ((y !f64-vec) (s i64) (d12 i64) (d34 i64)
+                    (l1 f64) (l2 f64) (l3 f64) (l4 f64) (dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y
+      (let* ((d1 (fxshr d12 26)) (d2 (fxand d12 67108863)) (d3 (fxshr d34 26)) (d4 (fxand d34 67108863)) (ks (fx+ s r))
+             (a1 (f64- (f64-vec-ref y ks) (f64* (f64-vec-ref y (fx+ d1 r)) l1)))
+             (a2 (f64- a1 (f64* (f64-vec-ref y (fx+ d2 r)) l2)))
+             (a3 (f64- a2 (f64* (f64-vec-ref y (fx+ d3 r)) l3)))
+             (a4 (f64- a3 (f64* (f64-vec-ref y (fx+ d4 r)) l4))))
+        (block-lt-4 (f64-vec-set y ks (f64/ a4 dv)) s d12 d34 l1 l2 l3 l4 dv (fx+ r 1) m))))
+
+  ;; Fused init 4-way arbitrary 256-bit AVX2 backward accumulation: acc[r] = y[s+r] - sum_{1..4} (eliminates block-copy-to!).
+  (def- block-dot4-arb-init ((acc !f64-vec) (y &f64-vec) (s i64) (d12 i64) (d34 i64)
+                             (l1 f64) (l2 f64) (l3 f64) (l4 f64) (r i64)) -> !f64-vec
+    (if (fx>= r (f64-vec-len acc)) acc
+      (let* ((d1 (fxshr d12 26)) (d2 (fxand d12 67108863)) (d3 (fxshr d34 26)) (d4 (fxand d34 67108863))
+             (a1 (f64- (f64-vec-ref y (fx+ s r)) (f64* (f64-vec-ref y (fx+ d1 r)) l1)))
+             (a2 (f64- a1 (f64* (f64-vec-ref y (fx+ d2 r)) l2)))
+             (a3 (f64- a2 (f64* (f64-vec-ref y (fx+ d3 r)) l3))))
+        (block-dot4-arb-init (f64-vec-set acc r (f64- a3 (f64* (f64-vec-ref y (fx+ d4 r)) l4)))
+          y s d12 d34 l1 l2 l3 l4 (fx+ r 1)))))
+
+  ;; Backward solve L^T Y = Y over columns j down to 0: lean 1-pass AVX2 block-lt-4 for cnt==4 (44% of cols!) + fused init for cnt>=5!
   (def- block-ltsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (acc !f64-vec)
                        (j i64) (m i64) (canon-p bool)) -> !f64-vec
     (if (fx< j 0)
       y
-      (let* ((p0 (i32-vec-ref lp j)) (p1 (i32-vec-ref lp (fx+ j 1))) (s (fx* j m)) (dv (f64-vec-ref lx p0)))
-        (if (fx= (fx+ p0 1) p1)
-          (block-ltsolve lp li lx (block-div-row y s dv 0 m) acc (fx- j 1) m canon-p)
-          (let* (((acc1 !f64-vec) (block-copy-to y s acc 0 m))
-                 ((acc2 !f64-vec) (if canon-p (block-ltcol-canon li lx acc1 y (fx+ p0 1) p1)
-                                    (block-ltcol-gen li lx acc1 y (fx+ p0 1) p1)))
-                 ((y1 !f64-vec) (block-store-div acc2 y s dv 0 m)))
-            (block-ltsolve lp li lx y1 acc2 (fx- j 1) m canon-p))))))
+      (let* ((p0 (i32-vec-ref lp j)) (p1 (i32-vec-ref lp (fx+ j 1))) (s (fx* j m))
+             (dv (f64-vec-ref lx p0)) (q (fx+ p0 1)) (cnt (fx- p1 q)))
+        (cond
+          ((fx<= cnt 0)
+           (block-ltsolve lp li lx (block-div-row y s dv 0 m) acc (fx- j 1) m canon-p))
+          ((and canon-p (fx= cnt 4))
+           (let ((d12 (fxor (fxshl (fx* (i32-vec-ref li q) m) 26) (fx* (i32-vec-ref li (fx+ q 1)) m)))
+                 (d34 (fxor (fxshl (fx* (i32-vec-ref li (fx+ q 2)) m) 26) (fx* (i32-vec-ref li (fx+ q 3)) m))))
+             (block-ltsolve lp li lx
+               (block-lt-4 y s d12 d34 (f64-vec-ref lx q) (f64-vec-ref lx (fx+ q 1))
+                 (f64-vec-ref lx (fx+ q 2)) (f64-vec-ref lx (fx+ q 3)) dv 0 m)
+               acc (fx- j 1) m canon-p)))
+          ((and canon-p (fx>= cnt 5))
+           (let* ((i0 (i32-vec-ref li q))
+                  ((acc1 !f64-vec)
+                   (block-dot4-arb-init acc y s
+                     (fxor (fxshl (fx* i0 m) 26) (fx* (i32-vec-ref li (fx+ q 1)) m))
+                     (fxor (fxshl (fx* (i32-vec-ref li (fx+ q 2)) m) 26) (fx* (i32-vec-ref li (fx+ q 3)) m))
+                     (f64-vec-ref lx q) (f64-vec-ref lx (fx+ q 1)) (f64-vec-ref lx (fx+ q 2)) (f64-vec-ref lx (fx+ q 3)) 0))
+                  ((acc2 !f64-vec) (block-ltcol-canon li lx acc1 y (fx+ q 4) p1))
+                  ((y1 !f64-vec) (block-store-div acc2 y s dv 0 m)))
+             (block-ltsolve lp li lx y1 acc2 (fx- j 1) m canon-p)))
+          (t
+           (let* (((acc1 !f64-vec) (block-copy-to y s acc 0 m))
+                  ((acc2 !f64-vec) (if canon-p (block-ltcol-canon li lx acc1 y q p1)
+                                     (block-ltcol-gen li lx acc1 y q p1)))
+                  ((y1 !f64-vec) (block-store-div acc2 y s dv 0 m)))
+             (block-ltsolve lp li lx y1 acc2 (fx- j 1) m canon-p)))))))
 
   ;; Scatters 4 RHS columns simultaneously (unpacked loop vars, descending y[o+3..o] -> 1 BCE!).
   (def- block-scatter4 ((invp i32-vec) (y f64-vec) (x0 !f64-vec) (x1 !f64-vec) (x2 !f64-vec) (x3 !f64-vec)
@@ -699,7 +744,7 @@
                  ((not (amd/sparse-vec-finite-p lx))
                   (res/Err "sparse_direct: factor contains non-finite values"))
                  (t
-                  (let* ((snw (chol-cols-sn-ok (i32-vec-make (fx+ n 1) 0) lp li lx n 1 0))
+                  (let* ((snw (chol-cols-sn-ok (i32-vec-make (fx+ n 1) 0) lp li lx (fxor (fxshl 1 52) n) 0))
                          (cst (i32-vec-ref snw n)))
                     (if (fx= cst 0)
                       (res/Err "sparse_direct: invalid Cholesky diagonal")
