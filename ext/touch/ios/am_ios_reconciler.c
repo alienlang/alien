@@ -48,6 +48,7 @@ typedef struct {
   uint32_t node_id;
   uint8_t kind;
   uint8_t frame_role;
+  uint16_t subtree_h;
   uint32_t parent_id;
   uint32_t *children;
   uint32_t child_count, child_cap;
@@ -107,6 +108,7 @@ struct AmIosHost {
   int32_t w3_vp_w, w3_vp_h, w3_safe_top, w3_safe_bot, w3_safe_left, w3_safe_right, w3_kb_bot;
   bool w3_has_env;
   bool pending_w3_env;
+  bool pending_scale_rollback;
   int32_t prev_scale_q4;
   int32_t pend_w3_w, pend_w3_h, pend_w3_st, pend_w3_sb, pend_w3_sl, pend_w3_sr, pend_w3_kb;
   /* §A.5.4 bounded 16-cap drop-newest deep-link FIFO. */
@@ -357,6 +359,7 @@ static int tree_create(ShadowTree *t, uint32_t id, uint8_t kind, uint32_t op) {
   n->node_id = id;
   n->kind = kind;
   n->frame_role = AM_ROLE_DETACHED_NEW;
+  n->subtree_h = 1U;
   n->last_create = op;
   n->scroll_content_h = am_prop_i32_default(AM_PROP_SCROLL_CONTENT_H);
   return AM_OK;
@@ -464,6 +467,29 @@ static uint32_t height(const ShadowTree *t, uint32_t id, uint32_t guard) {
   return best + 1U;
 }
 
+/* subtree_h is a monotone upper bound on exact subtree height (never shrunk on
+ * remove_child, so REMOVE_CHILD stays O(K_parent)). Always walk the full
+ * ancestor chain without early-stop: lazy exact recomputation on a subtree root
+ * can leave a descendant's stale bound larger than its parent's exact height. */
+static bool subtree_h_grow(ShadowTree *t, uint32_t id, uint16_t min_h) {
+  for (uint32_t k = 0; id != 0U && k <= AM_MAX_TREE_DEPTH; ++k) {
+    const ShadowNode *cn = node_find_c(t, id);
+    if (!cn)
+      return true;
+    if (min_h > cn->subtree_h) {
+      ShadowNode *sn = node_stage(t, id);
+      if (!sn)
+        return false;
+      sn->subtree_h = min_h;
+      id = sn->parent_id;
+    } else {
+      id = cn->parent_id;
+    }
+    min_h++;
+  }
+  return true;
+}
+
 /* Both writes may grow the stage vector. Acquire pointers only after both
  * entries are staged, so realloc cannot invalidate either pointer. */
 static bool stage_pair(ShadowTree *t, uint32_t pid, uint32_t cid,
@@ -504,8 +530,15 @@ static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid,
        c->frame_role != AM_ROLE_DETACHED_NEW) || at > p->child_count ||
       p->child_count >= AM_MAX_CHILDREN || ancestor(t, cid, pid))
     return AM_ERR_INVALID;
-  if (up_depth(t, pid) + height(t, cid, 0) > AM_MAX_TREE_DEPTH)
-    return AM_ERR_INVALID;
+  uint32_t ud = up_depth(t, pid);
+  if (ud + (uint32_t)c->subtree_h > AM_MAX_TREE_DEPTH) {
+    uint32_t exact_h = height(t, cid, 0U);
+    if (exact_h > AM_MAX_TREE_DEPTH)
+      return AM_ERR_INVALID;
+    c->subtree_h = (uint16_t)exact_h;
+    if (ud + exact_h > AM_MAX_TREE_DEPTH)
+      return AM_ERR_INVALID;
+  }
   if (!children_write(p, p->child_count + 1U))
     return AM_ERR_OOM;
   if (at < p->child_count)
@@ -516,6 +549,9 @@ static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid,
   c->parent_id = pid;
   c->reparented = true;
   c->frame_role = AM_ROLE_CHILD;
+  uint16_t need_h = (uint16_t)(c->subtree_h + 1U);
+  if (!subtree_h_grow(t, pid, need_h))
+    return AM_ERR_OOM;
   return AM_OK;
 }
 static int remove_child(ShadowTree *t, uint32_t pid, uint32_t cid) {
@@ -1794,6 +1830,11 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
     } else {
       h->display_scale_q4 = h->prev_scale_q4;
     }
+  }
+  if (h->pending_scale_rollback) {
+    h->pending_scale_rollback = false;
+    if (out != AM_OK)
+      h->display_scale_q4 = h->prev_scale_q4;
   }
   h->apply_in_progress = false;
   /* Clear bulk_update_in_progress BEFORE destroy_now: writing to the flag
