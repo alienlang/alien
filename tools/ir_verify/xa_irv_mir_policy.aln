@@ -1499,9 +1499,11 @@
                     (xav-reg-ok-p (xav-i1 ins1)) (numberp (xav-i2 ins1)) (not (f64p (xav-i2 ins1)))
                     (xav-i32-ok-p (xav-i2 ins1)))
                (values (xav-i1 ins1) cc0 nil))
+              ((and (fx= op1 61) (xav-reg-ok-p (xav-i1 ins1)))
+               (values (xav-i1 ins1) cc0 nil))
               ((and (or (fx= op1 34) (fx= op1 35) (fx= op1 36))
                     (xav-reg-ok-p (xav-i1 ins1)) (fixnump (xav-i2 ins1))
-                    (not (fx= (fxand (xav-i2 ins1) 63) 0)))
+                    (fx>= (xav-i2 ins1) 1) (fx<= (xav-i2 ins1) 63))
                (values (xav-i1 ins1) cc0 nil))
               (t (values -1 "" nil)))))))))
 
