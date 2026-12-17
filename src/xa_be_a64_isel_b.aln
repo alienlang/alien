@@ -1817,7 +1817,7 @@
     (cond
       ((fx= c0 108) ;; 'l': low-level ops
        (xa-be-a64-lower-inst-op-low ins ipos ctx st opstr args dsts data-map loc-map vmap fr valtbl d0 d0-ty d0-xloc))
-      ((fx= c0 99) (xa-be-a64-lower-inst-op-c ins ctx st opstr args dsts valtbl)) ;; 'c': call, call.u, call.rt, call.clo
+      ((fx= c0 99) (xa-be-a64-lower-inst-op-c ins air-fn ctx st opstr args dsts valtbl)) ;; 'c': call, call.u, call.rt, call.clo
       ((fx= c0 104) ;; 'h': h.const, h.refine, h.mv.call, h.clo.new, h.arena.*, h.catch.*
        (cond
          ((equal opstr "h.const")
