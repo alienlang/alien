@@ -2555,28 +2555,27 @@
     ((not (fx= (fxand mask (xav-bit r)) 0)) (xav-a64-csp-mark-tag0-lanes (put st r 'tag0) (fx+ r 1) mask))
     (t (xav-a64-csp-mark-tag0-lanes st (fx+ r 1) mask))))
 
-;; Step `(csel rd r1 r2 cc)` in A-CSP: returns `'tag0` when both arms are `tag0` (or guarded by active NZCV `tmap[200]`),
-;; returns `'fxk` (GC-safe non-heap, NOT `'tag0`) for canonical MV-receive cascade `tmap[201]/tmap[203]` with `7`/`15`
-;; fallback, else records both operand tokens (depth 1).
+;; Step `(csel rd r1 r2 cc)` in A-CSP: returns `'tag0` when both arms are `tag0` (or guarded by active NZCV `tmap[200]`)
+;; or for a MIR-GFP-proven canonical MV-receive cascade (`tmap[201]` bit `d` proves `tc[224] == caller_fp && tc[216] > d`,
+;; so the `"gt"` arm `r1` is always taken and the `7`/`15` fallback is unreachable), else records both operand tokens (depth 1).
 (def xav-a64-csp-step-csel ((st vec) (ins list) (d i64) (cx vec)) -> vec
   (let* ((r1 (xav-i2 ins)) (r2 (xav-i3 ins)) (cc (xav-i4 ins))
          (a (xav-a64-csp-gtok st r1 nil)) (b (xav-a64-csp-gtok st r2 nil))
          (tm (at st 67))
          (fxm (get-or tm 200 0))
-         (mv-base (and (equal cc "gt") (fixnump d) (fx>= d 1) (fx<= d 7) (equal r1 d)
-                       (fx= (get-or tm 203 -1) d)
-                       (not (fx= (fxand (get-or tm 201 0) (xav-bit d)) 0))
+         (mv-base (and (equal cc "gt") (fixnump r1) (fx>= r1 1) (fx<= r1 7)
+                       (fx= (get-or tm 203 -1) r1)
+                       (not (fx= (fxand (get-or tm 201 0) (xav-bit r1)) 0))
                        (xav-a64-csp-tag0-p a (at cx 6))))
-         (mv-t0 (and mv-base (xav-a64-csp-tag0-p b (at cx 6))))
-         (mv-fxk (and mv-base (pairp b) (eq (car b) 'k) (or (fx= (cdr b) 7) (fx= (cdr b) 15))))
+         (mv-ok (and mv-base (or (xav-a64-csp-tag0-p b (at cx 6))
+                                 (and (pairp b) (eq (car b) 'k) (or (fx= (cdr b) 7) (fx= (cdr b) 15))))))
          (a-t0 (or (xav-a64-csp-tag0-p a (at cx 6))
                    (and (or (equal cc "eq") (equal cc "e")) (fixnump r1) (fx>= r1 0) (fx< r1 31)
                         (not (fx= (fxand fxm (xav-bit r1)) 0)))))
          (b-t0 (or (xav-a64-csp-tag0-p b (at cx 6))
                    (and (equal cc "ne") (fixnump r2) (fx>= r2 0) (fx< r2 31)
                         (not (fx= (fxand fxm (xav-bit r2)) 0)))))
-         (tok (cond ((or mv-t0 (and a-t0 b-t0)) 'tag0)
-                    (mv-fxk 'fxk)
+         (tok (cond ((or mv-ok (and a-t0 b-t0)) 'tag0)
                     (t (xav-a64-csp-csel-tok a b (at cx 6))))))
     (xav-a64-csp-gset st d tok)))
 
@@ -2788,8 +2787,9 @@
                      (or (and (fx= prev 0) (or (equal cc "eq") (equal cc "e")))
                          (and (fx> prev 0) (equal cc "gt") (fx> k prev))))))
          (put tm 203 (xav-i2 ins)))
-        ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 28)
-              (or (equal (xav-i3 ins) 216) (equal (xav-i3 ins) 224)))
+        ((and (member op '(str-x stur-x stp-off stp-pre stp-post str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb))
+              (not (let ((b (if (member op '(stp-off stp-pre stp-post)) (xav-i3 ins) (xav-i2 ins))))
+                     (and (fixnump b) (or (fx= b 29) (fx= b 31))))))
          (del (del (del (del tm 201) 202) 203) 204))
         (t tm)))))
 
