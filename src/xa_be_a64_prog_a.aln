@@ -115,22 +115,14 @@
 ;; Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2.
 (def- xa-be-a64-sha256-k64-bytes ()
   (xa-be-a64-u32-list-bytes-loop
-    (list 1116352408 1899447441 3049323471 3921009573
-          961987163 1508970993 2453635748 2870763221
-          3624381080 310598401 607225278 1426881987
-          1925078388 2162078206 2614888103 3248222580
-          3835390401 4022224774 264347078 604807628
-          770255983 1249150122 1555081692 1996064986
-          2554220882 2821834349 2952996808 3210313671
-          3336571891 3584528711 113926993 338241895
-          666307205 773529912 1294757372 1396182291
-          1695183700 1986661051 2177026350 2456956037
-          2730485921 2820302411 3259730800 3345764771
-          3516065817 3600352804 4094571909 275423344
-          430227734 506948616 659060556 883997877
-          958139571 1322822218 1537002063 1747873779
-          1955562222 2024104815 2227730452 2361852424
-          2428436474 2756734187 3204031479 3329325298)
+    '(1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+      3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+      3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+      2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+      666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+      2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+      430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+      1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298)
     nil))
 
 ;; Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
@@ -265,7 +257,7 @@
 ;; targets. Static zero-libc ELF binaries never reference any of them.
 (def xa-be-a64-rt-data-pal (apple-p)
   (xa-append-fast
-    '((align8) (lbl "rt_perm_chunk_head") (u64 0) (lbl "rt_lib_lifecycle_lock") (u64 0) (lbl "rt_lib_init_state") (u64 0) (lbl "rt_lib_err_active") (u64 0) (lbl "rt_lib_init_owner") (u64 0) (lbl "rt_lib_tc_count") (u64 0) (lbl "rt_lib_tc_key") (u64 0) (lbl "rt_lib_thr_live") (u64 0) (lbl "rt_lib_stopping") (u64 0) (lbl "rt_pool_stop") (u64 0) (lbl "rt_lib_orphan_msgs") (u64 0) (lbl "rt_has_fsgsbase") (u64 0) (lbl "rt_lib_pool_thr") (zeros 128) (lbl "rt_lib_init_errbuf") (zeros 256) (lbl "rt_lib_leaf_gate") (zeros 16))
+    '((align8) (lbl "rt_perm_chunk_head") (u64 0) (lbl "rt_lib_lifecycle_lock") (u64 0) (lbl "rt_lib_init_state") (u64 0) (lbl "rt_lib_err_active") (u64 0) (lbl "rt_lib_init_owner") (u64 0) (lbl "rt_lib_tc_count") (u64 0) (lbl "rt_lib_tc_key") (u64 0) (lbl "rt_lib_thr_live") (u64 0) (lbl "rt_lib_stopping") (u64 0) (lbl "rt_pool_stop") (u64 0) (lbl "rt_lib_orphan_msgs") (u64 0) (lbl "rt_lib_mod_list") (u64 0) (lbl "rt_lib_root_mod_list") (u64 0) (lbl "rt_lib_init_active_desc") (u64 0) (lbl "rt_lib_init_wait_key") (u64 0) (lbl "rt_lib_mod_init_owner") (u64 0) (lbl "rt_lib_mod_init_depth") (u64 0) (lbl "rt_lib_key_readers") (u64 0) (lbl "rt_has_fsgsbase") (u64 0) (lbl "rt_lib_pool_thr") (zeros 128) (lbl "rt_lib_init_errbuf") (zeros 256) (lbl "rt_lib_leaf_gate") (zeros 16))
     (if apple-p
       '((align16) (lbl "rt_pal_futex_table") (zeros 8192))
       nil)))
