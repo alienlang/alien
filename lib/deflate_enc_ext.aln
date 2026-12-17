@@ -454,7 +454,7 @@
   (def enc-filt-run ((s str) (lv i64) (mask i64) (prefix str) (suffix str)) -> str
     (let* ((n (len s))
            ((w !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 53761 mask) 0) 3 n) 4 mask))
-           (cap (h/imax 256 (h/imin (fx+ n 64) 24576)))
+           (cap (h/imax 256 (h/imin (fx+ n 64) 30720)))
            ((sb !strbuf) (if (fx= (len prefix) 0)
                            (strbuf-new cap)
                            (strbuf-push-str! (strbuf-new (fx+ cap (len prefix))) prefix))))
