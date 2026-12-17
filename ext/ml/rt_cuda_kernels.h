@@ -1570,6 +1570,11 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.w4t_v2_mod);
             st->cu.w4t_v2_mod = NULL;
         }
+        if (st->cu.dma_rmsnorm_mod) {
+            st->cu.cuModuleUnload(st->cu.dma_rmsnorm_mod);
+            st->cu.dma_rmsnorm_mod = NULL;
+            st->cu.dma_rmsnorm_fn = NULL;
+        }
         if (st->cu.q3_mod) {
             st->cu.cuModuleUnload(st->cu.q3_mod);
             st->cu.q3_mod = NULL;

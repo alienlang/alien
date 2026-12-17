@@ -1532,7 +1532,6 @@
 
   ;; Single-pass statistics + affine + pack over nw words (%w0..nw-1) with hoisted w (%w16..), b (%w32..) and
   ;; optional pre-SiLU (kept in FP32 without intermediate 16-bit rounding, yielding higher precision than unfused).
-  ;; Adjacent-pair mean sum (x_{2q} + x_{2q+1}) halves FADD chain depth while preserving [1, -1, 2^-24] cancellation.
   (def- ln-pk-warp-body ((dt sym) (nw i64) (pre-silu bool)) -> (list str)
     (append
       (lfor nw (lambda ((q i64)) -> (list str)
@@ -1542,11 +1541,9 @@
                              (v8/pk-silu x0 "%f26")
                              (v8/pk-silu x1 "%f27"))
                      (ln-pk-widen2 dt (_cu/rg "w" q) x0 x1)))))
-      (list (_cu/ins "add.f32 %f30, %x0, %x1"))
-      (lfor (fx- nw 1) (lambda ((k i64)) -> (list str)
-                         (let ((q (fx+ k 1)))
-                           (list (_cu/ins (cat "add.f32 %f31, " (_cu/rg "x" (fx* 2 q)) ", " (_cu/rg "x" (fx+ (fx* 2 q) 1))))
-                                 (_cu/ins "add.f32 %f30, %f30, %f31")))))
+      (list (_cu/ins "mov.f32 %f30, 0f00000000"))
+      (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)
+                         (list (_cu/ins (cat "add.f32 %f30, %f30, " (_cu/rg "x" i))))))
       (ln-pk-bfly-n 32 "%f30")
       (list (_cu/ins "mul.f32 %f32, %f30, %f102") (_cu/ins "mov.f32 %f34, 0f00000000") (_cu/ins "mov.f32 %f35, 0f00000000"))
       (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)

@@ -1,9 +1,14 @@
 ;;; bench/ml/bench_a100_kv_quant_decode.aln -- Matched A100 INT8 & FP8-E4M3FN KV-Cache Flash-Decode Benchmark
 ;;;
-;;; Benchmarks Alien INT8-KV Flash-Decode (sf16), Alien FP8-E4M3FN-KV Flash-Decode (sf16),
-;;; and Alien BF16 PagedAttention Flash-Decode on Llama-3-8B GQA (Hq=32, Hkv=8, D=128)
+;;; Benchmarks Alien INT8-KV Flash-Decode (sf16, ~2x KV-cache memory compression),
+;;; Alien FP8-E4M3FN-KV Flash-Decode (sf16, ~2x KV-cache memory compression), and
+;;; Alien BF16 PagedAttention Flash-Decode on Llama-3-8B GQA (Hq=32, Hkv=8, D=128)
 ;;; across B={1,4,8}, Tkv={2048,8192,16384,32768} inside 100x-amortized CUDA Graphs,
-;;; plus strict BF16-vs-INT8 and BF16-vs-FP8 cosine and relative-L2 numerical parity checks.
+;;; timed via pure GPU CUDA events (last_batch_ms / reps) to match the rival
+;;; PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager) harness.
+;;; Every benchmark case populates BF16, INT8, and FP8 KV pools with real deterministic
+;;; random K & V tensors (FILL_RAND bf16 -> pa-kv-write! / kvq-write-int8! / kvq-write-fp8!)
+;;; before timing, and verifies non-zero finite output L2 norm and strict cosine parity.
 
 (import str :as s)
 (import sh :as sh)
@@ -16,9 +21,16 @@
 (def- m! ((ctx str) (r (pair sym any))) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
 
-;; Returns monotonic wall time in milliseconds.
-(def- tms () -> f64 !io
-  (f64/ (f64 (sys-time-ns)) 1000000.0))
+;; Reads a float field from the daemon INFO map (e.g. GPU CUDA-event last_batch_ms).
+(def- info-f64! ((sess rt/RtSession) (k str)) -> f64 (!io !net !try)
+  (let ((raw (get-or (m! "info" (rt/rt-info sess)) k "")))
+    (if (fx= (len raw) 0)
+      (error (cat "missing INFO field: " k))
+      (f64 raw))))
+
+;; Allocates and fills a deterministic pseudorandom BF16 GPU tensor via FILL_RAND.
+(def- fill-rand-bf16! ((sess rt/RtSession) (numel i64) (seed i64) (scale str)) -> i64 (!io !net !try)
+  (m! "fill-rand" (rt/rt-rpc-i64 sess (cat "FILL_RAND bf16 " (str numel) " " (str seed) " " scale) "fill-rand")))
 
 ;; Formats f64 with 2 decimal places.
 (def- f2 ((x f64)) -> str
@@ -49,23 +61,23 @@
 (def- rep-i64 ((n i64) (val i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (rep-i64 (fx- n 1) val (cons val acc))))
 
-;; Builds deterministic non-constant (list f64) for parity testing.
-(def- gen-sin-list ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (let* ((h (fxmod (fx+ (fx* i 1103515245) (fx* seed 12345)) 65536))
-           (val (f64* scale (f64- (f64/ (f64 h) 32768.0) 1.0))))
-      (gen-sin-list (fx+ i 1) n seed scale (cons val acc)))))
+;; Returns true if x is a finite f64 (neither NaN nor +/-Inf).
+(def- finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64< x 1.0e300) (f64> x -1.0e300)))
 
-;; Computes (cosine . rel-l2) between two f32-vec buffers of equal length.
-(def- cos-l2-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64) (nd f64)) -> (pair f64 f64)
+;; Computes (cosine rel-l2 l2-a l2-b all-finite) between two f32-vec buffers of equal length.
+(def- vec-stats-loop ((a f32-vec) (b f32-vec) (i i64) (n i64)
+                      (dot f64) (na f64) (nb f64) (nd f64) (ok bool)) -> (list any)
   (if (fx>= i n)
-    (let ((denom (f64* (f64sqrt na) (f64sqrt nb))))
-      (cons (if (f64> denom 0.0) (f64/ dot denom) 0.0)
-            (if (f64> na 0.0) (f64sqrt (f64/ nd na)) 0.0)))
-    (let* ((xa (f32-vec-ref a i)) (xb (f32-vec-ref b i)) (df (f64- xa xb)))
-      (cos-l2-loop a b (fx+ i 1) n
-                   (f64+ dot (f64* xa xb)) (f64+ na (f64* xa xa))
-                   (f64+ nb (f64* xb xb)) (f64+ nd (f64* df df))))))
+    (let* ((la (f64sqrt na)) (lb (f64sqrt nb)) (denom (f64* la lb)))
+      (list (if (f64> denom 0.0) (f64/ dot denom) 0.0)
+            (if (f64> na 0.0) (f64sqrt (f64/ nd na)) 0.0)
+            la lb ok))
+    (let* ((xa (f32-vec-ref a i)) (xb (f32-vec-ref b i)) (df (f64- xa xb))
+           (fin (and ok (finite-p xa) (finite-p xb))))
+      (vec-stats-loop a b (fx+ i 1) n
+                      (f64+ dot (f64* xa xb)) (f64+ na (f64* xa xa))
+                      (f64+ nb (f64* xb xb)) (f64+ nd (f64* df df)) fin))))
 
 ;; Captures reps copies of BF16 PagedAttention decode inside a CUDA Graph.
 (def- cap-bf16! ((sess rt/RtSession) (out i64) (q i64) (kc i64) (vc i64) (bt i64) (cl i64)
@@ -95,23 +107,28 @@
     ((and (not (f64> c a)) (not (f64> a b))) a)
     (t c)))
 
-;; Times a 100x CUDA Graph over 3 passes and returns median per-call latency in microseconds.
+;; Measures one CUDA Graph replay using pure GPU CUDA-event elapsed time (last_batch_ms * 1000 / reps).
+(def- cg-event-us! ((sess rt/RtSession) (gid i64) (reps i64)) -> f64 (!io !net !try)
+  (m! "run" (cg/cg-run! sess gid t 1))
+  (let ((ms (info-f64! sess "last_batch_ms")))
+    (if (not (f64> ms 0.0))
+      (error (cat "invalid GPU event last_batch_ms=" (str ms)))
+      (f64/ (f64* ms 1000.0) (f64 reps)))))
+
+;; Times a reps-amortized CUDA Graph over 3 GPU-event passes after warmup and returns median us/call.
 (def- time-cg-us! ((sess rt/RtSession) (gid i64) (reps i64)) -> f64 (!io !net !try)
   (m! "w0" (cg/cg-run! sess gid t 20))
-  (let* ((t0 (tms)) (_ (m! "p1" (cg/cg-run! sess gid t 1))) (d1 (f64/ (f64* (f64- (tms) t0) 1000.0) (f64 reps)))
-         (t1 (tms)) (_ (m! "p2" (cg/cg-run! sess gid t 1))) (d2 (f64/ (f64* (f64- (tms) t1) 1000.0) (f64 reps)))
-         (t2 (tms)) (_ (m! "p3" (cg/cg-run! sess gid t 1))) (d3 (f64/ (f64* (f64- (tms) t2) 1000.0) (f64 reps))))
+  (let* ((d1 (cg-event-us! sess gid reps))
+         (d2 (cg-event-us! sess gid reps))
+         (d3 (cg-event-us! sess gid reps)))
     (med3 d1 d2 d3)))
 
-;; Runs strict numerical parity check on B=1, Hq=32, Hkv=8, D=128, Tkv=512 (non-constant inputs).
+;; Runs strict numerical parity check on B=1, Hq=32, Hkv=8, D=128, Tkv=512 (non-constant FILL_RAND inputs).
 (def- check-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((b 1) (hq 32) (hkv 8) (d 128) (tkv 512) (bs 16) (mb (fx/ tkv bs)) (sc (f64/ 1.0 (f64sqrt (f64 d))))
-         (q-host (gen-sin-list 0 (fx* b (fx* hq d)) 11 0.8 nil))
-         (k-host (gen-sin-list 0 (fx* tkv (fx* hkv d)) 23 0.7 nil))
-         (v-host (gen-sin-list 0 (fx* tkv (fx* hkv d)) 37 0.7 nil))
-         (q-h (m! "qu" (rt/rt-upload-bf16 sess q-host)))
-         (kn-h (m! "ku" (rt/rt-upload-bf16 sess k-host)))
-         (vn-h (m! "vu" (rt/rt-upload-bf16 sess v-host)))
+         (q-h (fill-rand-bf16! sess (fx* b (fx* hq d)) 11 "0.8"))
+         (kn-h (fill-rand-bf16! sess (fx* tkv (fx* hkv d)) 23 "0.7"))
+         (vn-h (fill-rand-bf16! sess (fx* tkv (fx* hkv d)) 37 "0.7"))
          (slots (m! "sl" (pa/pa-upload-i32! sess (iota-loop 0 tkv nil))))
          (bt (m! "bt" (pa/pa-upload-i32! sess (iota-loop 0 mb nil))))
          (cl (m! "cl" (pa/pa-upload-i32! sess (list tkv))))
@@ -132,12 +149,15 @@
     (let* ((ref-v (m! "dlb" (rt/rt-download-bf16 sess o-bf)))
            (i8-v (m! "dli" (rt/rt-download-bf16 sess o-i8)))
            (f8-v (m! "dlf" (rt/rt-download-bf16 sess o-f8)))
-           (pi8 (cos-l2-loop ref-v i8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0))
-           (pf8 (cos-l2-loop ref-v f8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0)))
-      (print (cat "[PARITY B=1 Tkv=512] INT8 vs BF16: cos=" (f5 (car pi8)) " rel_l2=" (f5 (cdr pi8))
-                  " | FP8 vs BF16: cos=" (f5 (car pf8)) " rel_l2=" (f5 (cdr pf8))))
-      (if (or (f64< (car pi8) 0.999) (f64< (car pf8) 0.995))
-        (error "KV-Quant parity threshold failed!")
+           (si8 (vec-stats-loop ref-v i8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0 t))
+           (sf8 (vec-stats-loop ref-v f8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0 t)))
+      (print (cat "[PARITY B=1 Tkv=512] INT8 vs BF16: cos=" (f5 (at si8 0)) " rel_l2=" (f5 (at si8 1))
+                  " l2=" (f2 (at si8 3)) " | FP8 vs BF16: cos=" (f5 (at sf8 0)) " rel_l2=" (f5 (at sf8 1))
+                  " l2=" (f2 (at sf8 3))))
+      (if (or (not (at si8 4)) (not (at sf8 4))
+              (not (f64> (at si8 2) 0.0)) (not (f64> (at si8 3) 0.0)) (not (f64> (at sf8 3) 0.0))
+              (f64< (at si8 0) 0.999) (f64< (at sf8 0) 0.995))
+        (error "KV-Quant parity threshold or finite non-zero norm check failed!")
         nil))
     (m! "f1" (rt/rt-free sess q-h)) (m! "f2" (rt/rt-free sess kn-h)) (m! "f3" (rt/rt-free sess vn-h))
     (m! "f4" (rt/rt-free sess slots)) (m! "f5" (rt/rt-free sess bt)) (m! "f6" (rt/rt-free sess cl))
@@ -147,46 +167,86 @@
     t))
 
 ;; Benchmarks one (name, B, Hq, Hkv, D, Tkv) shape for Alien BF16, INT8-KV, and FP8-KV Flash-Decode.
+;; Initializes all three KV pools with real random K & V via pa-kv-write! / kvq-write-int8! / kvq-write-fp8!
+;; before timing, uses pure GPU CUDA-event timing (last_batch_ms / reps), and verifies non-zero outputs.
 (def- bench-shape! ((sess rt/RtSession) (nm str) (b i64) (hq i64) (hkv i64) (d i64) (tkv i64)) -> str (!io !fs !net !try)
   (let* ((bs 16)
          (mb (fx/ tkv bs))
          (nblks (fx* b mb))
+         (ntok (fx* b tkv))
          (sc (f64/ 1.0 (f64sqrt (f64 d))))
-         (q-h (m! "q" (rt/rt-fill sess "bf16" (fx* b (fx* hq d)) 0.1)))
-         (o-h (m! "o" (cg/cg-alloc! sess "bf16" (fx* b (fx* hq d)))))
+         (q-h (fill-rand-bf16! sess (fx* b (fx* hq d)) (fx+ 101 ntok) "0.8"))
+         (kn-h (fill-rand-bf16! sess (fx* ntok (fx* hkv d)) (fx+ 211 ntok) "0.7"))
+         (vn-h (fill-rand-bf16! sess (fx* ntok (fx* hkv d)) (fx+ 307 ntok) "0.7"))
+         (slots (m! "sl" (pa/pa-upload-i32! sess (iota-loop 0 ntok nil))))
          (bt (m! "bt" (pa/pa-upload-i32! sess (iota-loop 0 nblks nil))))
          (cl (m! "cl" (pa/pa-upload-i32! sess (rep-i64 b tkv nil))))
-         ;; BF16 paged KV pool
-         (kc-bf (m! "kcb" (rt/rt-fill sess "bf16" (fx* nblks (fx* hkv (fx* bs d))) 0.05)))
-         (vc-bf (m! "vcb" (rt/rt-fill sess "bf16" (fx* nblks (fx* hkv (fx* bs d))) 0.05)))
-         ;; Quantized KV pool (f16 scales)
-         (pool (m! "pq" (kvq/kvq-alloc-pool! sess nblks hkv bs d "f16")))
-         (kc-q (at pool 0)) (vc-q (at pool 1)) (ks-q (at pool 2)) (vs-q (at pool 3))
+         ;; Separate outputs so we verify non-zero norms and INT8/FP8 vs BF16 parity on every shape
+         (o-bf (m! "ob" (cg/cg-alloc! sess "bf16" (fx* b (fx* hq d)))))
+         (o-i8 (m! "oi" (cg/cg-alloc! sess "bf16" (fx* b (fx* hq d)))))
+         (o-f8 (m! "of" (cg/cg-alloc! sess "bf16" (fx* b (fx* hq d)))))
+         ;; Allocate and populate BF16, INT8, and FP8 paged KV pools with real quantized K & V data
+         (kc-bf (m! "kcb" (cg/cg-alloc! sess "bf16" (fx* nblks (fx* hkv (fx* bs d))))))
+         (vc-bf (m! "vcb" (cg/cg-alloc! sess "bf16" (fx* nblks (fx* hkv (fx* bs d))))))
+         (pool-i8 (m! "pi8" (kvq/kvq-alloc-pool! sess nblks hkv bs d "f16")))
+         (pool-f8 (m! "pf8" (kvq/kvq-alloc-pool! sess nblks hkv bs d "f16")))
+         (_wb (m! "wb" (pa/pa-kv-write! sess kn-h vn-h kc-bf vc-bf slots hkv d bs)))
+         (_wi (m! "wi" (kvq/kvq-write-int8! sess kn-h vn-h
+                                            (at pool-i8 0) (at pool-i8 1) (at pool-i8 2) (at pool-i8 3)
+                                            slots hkv d bs)))
+         (_wf (m! "wf" (kvq/kvq-write-fp8! sess kn-h vn-h
+                                           (at pool-f8 0) (at pool-f8 1) (at pool-f8 2) (at pool-f8 3)
+                                           slots hkv d bs)))
+         (_sinit (m! "si" (rt/rt-sync sess)))
+         ;; Release staging buffers prior to timing
+         (_fkn (m! "fkn" (rt/rt-free sess kn-h)))
+         (_fvn (m! "fvn" (rt/rt-free sess vn-h)))
+         (_fsl (m! "fsl" (rt/rt-free sess slots)))
          (reps 100)
-         ;; Warmup + capture BF16
-         (_w0 (m! "wb" (pa/pa-decode! sess o-h q-h kc-bf vc-bf bt cl b hq hkv d bs mb sc)))
+         ;; Warmup + capture + GPU-event time BF16
+         (_w0 (m! "wb0" (pa/pa-decode! sess o-bf q-h kc-bf vc-bf bt cl b hq hkv d bs mb sc)))
          (_s0 (m! "s0" (rt/rt-sync sess)))
          (_b0 (m! "b0" (cg/cg-begin! sess)))
-         (_c0 (cap-bf16! sess o-h q-h kc-bf vc-bf bt cl b hq hkv d mb sc reps))
+         (_c0 (cap-bf16! sess o-bf q-h kc-bf vc-bf bt cl b hq hkv d mb sc reps))
          (g-bf (m! "e0" (cg/cg-end! sess)))
          (us-bf (time-cg-us! sess g-bf reps))
          (_fg0 (m! "fg0" (cg/cg-free! sess g-bf)))
-         ;; Warmup + capture INT8
-         (_w1 (m! "wi" (kvq/kvq-decode-int8! sess o-h q-h kc-q vc-q ks-q vs-q bt cl b hq hkv d bs mb sc)))
+         ;; Warmup + capture + GPU-event time INT8
+         (_w1 (m! "wi0" (kvq/kvq-decode-int8! sess o-i8 q-h
+                                              (at pool-i8 0) (at pool-i8 1) (at pool-i8 2) (at pool-i8 3)
+                                              bt cl b hq hkv d bs mb sc)))
          (_s1 (m! "s1" (rt/rt-sync sess)))
          (_b1 (m! "b1" (cg/cg-begin! sess)))
-         (_c1 (cap-kvq! sess nil o-h q-h kc-q vc-q ks-q vs-q bt cl b hq hkv d mb sc reps))
+         (_c1 (cap-kvq! sess nil o-i8 q-h
+                        (at pool-i8 0) (at pool-i8 1) (at pool-i8 2) (at pool-i8 3)
+                        bt cl b hq hkv d mb sc reps))
          (g-i8 (m! "e1" (cg/cg-end! sess)))
          (us-i8 (time-cg-us! sess g-i8 reps))
          (_fg1 (m! "fg1" (cg/cg-free! sess g-i8)))
-         ;; Warmup + capture FP8
-         (_w2 (m! "wf" (kvq/kvq-decode-fp8! sess o-h q-h kc-q vc-q ks-q vs-q bt cl b hq hkv d bs mb sc)))
+         ;; Warmup + capture + GPU-event time FP8
+         (_w2 (m! "wf0" (kvq/kvq-decode-fp8! sess o-f8 q-h
+                                             (at pool-f8 0) (at pool-f8 1) (at pool-f8 2) (at pool-f8 3)
+                                             bt cl b hq hkv d bs mb sc)))
          (_s2 (m! "s2" (rt/rt-sync sess)))
          (_b2 (m! "b2" (cg/cg-begin! sess)))
-         (_c2 (cap-kvq! sess t o-h q-h kc-q vc-q ks-q vs-q bt cl b hq hkv d mb sc reps))
+         (_c2 (cap-kvq! sess t o-f8 q-h
+                        (at pool-f8 0) (at pool-f8 1) (at pool-f8 2) (at pool-f8 3)
+                        bt cl b hq hkv d mb sc reps))
          (g-f8 (m! "e2" (cg/cg-end! sess)))
          (us-f8 (time-cg-us! sess g-f8 reps))
          (_fg2 (m! "fg2" (cg/cg-free! sess g-f8)))
+         ;; Verify non-zero finite outputs and INT8/FP8 parity on the real timed outputs
+         (ref-v (m! "dlb" (rt/rt-download-bf16 sess o-bf)))
+         (i8-v (m! "dli" (rt/rt-download-bf16 sess o-i8)))
+         (f8-v (m! "dlf" (rt/rt-download-bf16 sess o-f8)))
+         (si8 (vec-stats-loop ref-v i8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0 t))
+         (sf8 (vec-stats-loop ref-v f8-v 0 (f32-vec-len ref-v) 0.0 0.0 0.0 0.0 t))
+         (_chk (if (or (not (at si8 4)) (not (at sf8 4))
+                       (not (f64> (at si8 2) 0.0)) (not (f64> (at si8 3) 0.0)) (not (f64> (at sf8 3) 0.0))
+                       (f64< (at si8 0) 0.998) (f64< (at sf8 0) 0.994))
+                 (error (cat "Benchmark output validation failed on " nm
+                             " int8_cos=" (f5 (at si8 0)) " fp8_cos=" (f5 (at sf8 0))))
+                 nil))
          ;; Bandwidth calculations
          (q-bytes (f64 (kvq/kvq-pool-bytes nblks hkv bs d "f16")))
          (bf-bytes (f64 (kvq/kvq-bf16-pool-bytes nblks hkv bs d)))
@@ -195,17 +255,17 @@
          (bw-f8 (f64/ q-bytes (f64* us-f8 1000.0))))
     (print (cat "  " nm " (B=" (str b) ", Tkv=" (str tkv) "): "
                 "BF16=" (f2 us-bf) " us (" (f2 bw-bf) " GB/s) | "
-                "INT8=" (f2 us-i8) " us (" (f2 bw-i8) " GB/s) | "
-                "FP8=" (f2 us-f8) " us (" (f2 bw-f8) " GB/s)"))
-    (m! "fr1" (rt/rt-free sess q-h)) (m! "fr2" (rt/rt-free sess o-h))
-    (m! "fr3" (rt/rt-free sess bt))  (m! "fr4" (rt/rt-free sess cl))
-    (m! "fr5" (rt/rt-free sess kc-bf)) (m! "fr6" (rt/rt-free sess vc-bf))
-    (m! "fr7" (kvq/kvq-free-pool! sess pool))
+                "INT8=" (f2 us-i8) " us (" (f2 bw-i8) " GB/s, cos=" (f5 (at si8 0)) ") | "
+                "FP8=" (f2 us-f8) " us (" (f2 bw-f8) " GB/s, cos=" (f5 (at sf8 0)) ")"))
+    (m! "fr1" (rt/rt-free sess q-h)) (m! "fr2" (rt/rt-free sess bt)) (m! "fr3" (rt/rt-free sess cl))
+    (m! "fr4" (rt/rt-free sess o-bf)) (m! "fr5" (rt/rt-free sess o-i8)) (m! "fr6" (rt/rt-free sess o-f8))
+    (m! "fr7" (rt/rt-free sess kc-bf)) (m! "fr8" (rt/rt-free sess vc-bf))
+    (m! "fr9" (kvq/kvq-free-pool! sess pool-i8)) (m! "fr10" (kvq/kvq-free-pool! sess pool-f8))
     (cat "{\"name\":\"" nm "\",\"B\":" (str b) ",\"Hq\":" (str hq) ",\"Hkv\":" (str hkv)
          ",\"D\":" (str d) ",\"Tkv\":" (str tkv)
-         ",\"bf16_us\":" (f2 us-bf) ",\"bf16_gbs\":" (f2 bw-bf)
-         ",\"int8_us\":" (f2 us-i8) ",\"int8_gbs\":" (f2 bw-i8)
-         ",\"fp8_us\":" (f2 us-f8) ",\"fp8_gbs\":" (f2 bw-f8) "}")))
+         ",\"bf16_us\":" (f2 us-bf) ",\"bf16_gbs\":" (f2 bw-bf) ",\"bf16_l2\":" (f2 (at si8 2))
+         ",\"int8_us\":" (f2 us-i8) ",\"int8_gbs\":" (f2 bw-i8) ",\"int8_cos\":" (f5 (at si8 0))
+         ",\"fp8_us\":" (f2 us-f8) ",\"fp8_gbs\":" (f2 bw-f8) ",\"fp8_cos\":" (f5 (at sf8 0)) "}")))
 
 ;; Entry point for matched A100 INT8/FP8/BF16 KV-Quant Flash-Decode benchmark.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -216,7 +276,7 @@
          (info (m! "in" (rt/rt-info sess)))
          (dev (get-or info "device_name" "unknown"))
          (sm (get-or info "sm_arch" "unknown")))
-    (print (cat "[ALN-KVQ] GPU=" dev " (" sm ") Llama-3-8B GQA Hq=32 Hkv=8 D=128 (f16 scales, 100x CUDA Graph)"))
+    (print (cat "[ALN-KVQ] GPU=" dev " (" sm ") Llama-3-8B GQA Hq=32 Hkv=8 D=128 (f16 scales, ~2x KV compression vs Dense BF16, 100x CUDA Graph, GPU CUDA-event timing)"))
     (check-parity! sess)
     (let* ((r1 (bench-shape! sess "B1_T2048"  1 32 8 128 2048))
            (r2 (bench-shape! sess "B1_T8192"  1 32 8 128 8192))
@@ -227,7 +287,10 @@
            (r7 (bench-shape! sess "B4_T16384" 4 32 8 128 16384))
            (r8 (bench-shape! sess "B8_T2048"  8 32 8 128 2048))
            (r9 (bench-shape! sess "B8_T8192"  8 32 8 128 8192))
-           (js (cat "{\"framework\":\"alien_ml_kv_quant\",\"gpu\":\"" dev "\",\"sm_arch\":\"" sm
+           (js (cat "{\"framework\":\"alien_ml_kv_quant\",\"timing\":\"cuda_event_last_batch_ms\""
+                    ",\"kv_init\":\"fill_rand_bf16_quantized\""
+                    ",\"rival\":\"PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)\""
+                    ",\"gpu\":\"" dev "\",\"sm_arch\":\"" sm
                     "\",\"shapes\":[" (string-join (list r1 r2 r3 r4 r5 r6 r7 r8 r9) ",") "]}\n")))
       (if (fx> (len out-json) 0)
         (progn (write-file out-json js) (print (cat "[ALN-KVQ] Written " out-json)))
