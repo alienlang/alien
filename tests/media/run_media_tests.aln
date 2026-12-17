@@ -209,6 +209,8 @@
        (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R4_SIMD_OK record"))
       ((equal marker "MEDIA_R5_SIMD_OK")
        (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_SIMD_OK record"))
+      ((equal marker "MEDIA_R5_M1I_JDEC_OK")
+       (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_M1I_JDEC_OK record"))
       ((equal marker "MEDIA_R5_POOL_CAP_OK")
        (if (keys-exact? (cdr ws) (list "threads" "sum" "fut")) "" "fields are not exactly threads= sum= fut="))
       ((equal marker "MEDIA_ORACLES_OK")
