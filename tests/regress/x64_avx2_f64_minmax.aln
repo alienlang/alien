@@ -1,0 +1,353 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Exhaustive IEEE-754 NaN, sNaN, signed-zero, infinity, and subnormal soundness
+;; suite for 256-bit AVX2 vminpd/vmaxpd (opcodes 289/290) across Family-3 maps,
+;; Family-6 depth-2 clamp trees, SLP in-place clamps, multi-store dual-scale-hv,
+;; and non-fusable f64<=/f64>= selects.
+
+;; Distinct 11-element IEEE-754 f64 universe: +qNaN, -qNaN, +sNaN, -Inf, -1.0,
+;; -subnormal, -0.0, +0.0, +subnormal, +1.0, +Inf.
+(def- edge-vals () -> (list f64)
+  (list
+    (bits->f64 9221120237041090561)
+    (bits->f64 18444492273895866370)
+    (bits->f64 9218868437227405315)
+    (bits->f64 18442240474082181120)
+    -1.0
+    (bits->f64 9223372036854775809)
+    -0.0
+    0.0
+    (bits->f64 1)
+    1.0
+    (bits->f64 9218868437227405312)))
+
+;; Build paired vectors (va . vb) covering all 11x11 = 121 ordered pairs plus 2 extra tail lanes (len 123).
+(def- build-pairs ((xs (list f64))) -> (pair f64-vec f64-vec)
+  (let* ((k (len xs))
+         (vxs (f64-vec-from-list xs))
+         (n (fx+ (fx* k k) 2)))
+    (build-pairs-loop vxs k 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+
+;; Tail-recursive fill for build-pairs.
+(def- build-pairs-loop ((vxs f64-vec) (k i64) (idx i64) (n i64) (va !f64-vec) (vb !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx>= idx n)
+    (cons va vb)
+    (let* ((m (fxmod idx (fx* k k)))
+           (ai (fx/ m k))
+           (bi (fxmod m k)))
+      (build-pairs-loop vxs k (fx+ idx 1) n
+        (f64-vec-set va idx (f64-vec-ref vxs ai))
+        (f64-vec-set vb idx (f64-vec-ref vxs bi))))))
+
+;; Family-3 2-vec min: out[i] = (if (f64< a[i] b[i]) a[i] b[i]) -> vminpd.
+(def- vec-min-lt ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-min-lt a b (fx+ i 1) n (f64-vec-set out i (if (f64< x y) x y))))))
+
+;; Family-3 2-vec max: out[i] = (if (f64> a[i] b[i]) a[i] b[i]) -> vmaxpd.
+(def- vec-max-gt ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-max-gt a b (fx+ i 1) n (f64-vec-set out i (if (f64> x y) x y))))))
+
+;; Family-3 swapped lt: out[i] = (if (f64< a[i] b[i]) b[i] a[i]) -> vmaxpd(b, a).
+(def- vec-swap-lt ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-swap-lt a b (fx+ i 1) n (f64-vec-set out i (if (f64< x y) y x))))))
+
+;; Family-3 swapped gt: out[i] = (if (f64> a[i] b[i]) b[i] a[i]) -> vminpd(b, a).
+(def- vec-swap-gt ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-swap-gt a b (fx+ i 1) n (f64-vec-set out i (if (f64> x y) y x))))))
+
+;; Non-fusable ordered f64<= select: MUST return a on (-0.0, +0.0) and b on (NaN, 1.0).
+(def- vec-min-le ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-min-le a b (fx+ i 1) n (f64-vec-set out i (if (or (f64< x y) (f64= x y)) x y))))))
+
+;; Non-fusable ordered f64>= select: MUST return a on (-0.0, +0.0) and b on (NaN, 1.0).
+(def- vec-max-ge ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-max-ge a b (fx+ i 1) n (f64-vec-set out i (if (or (f64> x y) (f64= x y)) x y))))))
+
+;; Non-fusable unordered f64<= select `(not (f64> x y))`: MUST return a on (-0.0, +0.0) and a on (NaN, 1.0).
+(def- vec-min-ule ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-min-ule a b (fx+ i 1) n (f64-vec-set out i (if (not (f64> x y)) x y))))))
+
+;; Non-fusable unordered f64>= select `(not (f64< x y))`: MUST return a on (-0.0, +0.0) and a on (NaN, 1.0).
+(def- vec-max-uge ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+      (vec-max-uge a b (fx+ i 1) n (f64-vec-set out i (if (not (f64< x y)) x y))))))
+
+;; Family-3 scalar-broadcast min(a[i], sc): returns sc on tie or NaN.
+(def- vec-min-sc-r ((a f64-vec) (sc f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)))
+      (vec-min-sc-r a sc (fx+ i 1) n (f64-vec-set out i (if (f64< x sc) x sc))))))
+
+;; Family-3 scalar-broadcast min(sc, a[i]): returns a[i] on tie or NaN (must NOT swap!).
+(def- vec-min-sc-l ((a f64-vec) (sc f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)))
+      (vec-min-sc-l a sc (fx+ i 1) n (f64-vec-set out i (if (f64< sc x) sc x))))))
+
+;; Family-3 scalar-broadcast max(a[i], sc): returns sc on tie or NaN.
+(def- vec-max-sc-r ((a f64-vec) (sc f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)))
+      (vec-max-sc-r a sc (fx+ i 1) n (f64-vec-set out i (if (f64> x sc) x sc))))))
+
+;; Family-3 scalar-broadcast max(sc, a[i]): returns a[i] on tie or NaN (must NOT swap!).
+(def- vec-max-sc-l ((a f64-vec) (sc f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (f64-vec-ref a i)))
+      (vec-max-sc-l a sc (fx+ i 1) n (f64-vec-set out i (if (f64> sc x) sc x))))))
+
+;; Family-6 depth-2 clamp tree: out[i] = min(max(a[i], lo), hi) -> vmaxpd + vminpd.
+(def- vec-clamp-tree ((a f64-vec) (lo f64) (hi f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((x (f64-vec-ref a i))
+           (m (if (f64> x lo) x lo))
+           (c (if (f64< m hi) m hi)))
+      (vec-clamp-tree a lo hi (fx+ i 1) n (f64-vec-set out i c)))))
+
+;; Family-6 depth-2 swapped clamp tree: out[i] = min(hi, max(lo, a[i])) -> vmaxpd + vminpd.
+(def- vec-clamp-tree-sw ((a f64-vec) (lo f64) (hi f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((x (f64-vec-ref a i))
+           (m (if (f64> lo x) lo x))
+           (c (if (f64< hi m) hi m)))
+      (vec-clamp-tree-sw a lo hi (fx+ i 1) n (f64-vec-set out i c)))))
+
+;; SLP in-place single-store clamp: kk[i] = min(kk[i], hi) -> vminpd.
+(def- vec-inplace-min ((hi f64) (i i64) (n i64) (kk !f64-vec)) -> f64-vec
+  (if (fx>= i n) kk
+    (let ((x (f64-vec-ref kk i)))
+      (vec-inplace-min hi (fx+ i 1) n (f64-vec-set kk i (if (f64< x hi) x hi))))))
+
+;; SLP multi-store 2-plane clamp + scale kernel -> vminpd + 2x vmulpd.
+(def- dual-scale-hv-test ((hi f64) (n i64) (i i64) (end i64) (pk !f64-vec)) -> f64-vec
+  (if (fx>= i end) pk
+    (let* ((ni (fx+ n i))
+           (k0 (f64-vec-ref pk (fx+ ni n)))
+           (k (if (f64< k0 hi) k0 hi))
+           (a (f64-vec-ref pk i))
+           (b (f64-vec-ref pk ni)))
+      (dual-scale-hv-test hi n (fx+ i 1) end
+        (f64-vec-set (f64-vec-set pk i (f64* a k)) ni (f64* b k))))))
+
+;; SLP multi-store fused sqrt/div + vminpd + 2x vmulpd kernel matching lib/prox_pdhg.aln dual-proj-hv.
+(def- dual-proj-hv-test ((radius f64) (hi f64) (n i64) (nw i64) (i i64) (end i64)
+                         (pk !f64-vec) (uu &f64-vec)) -> f64-vec
+  (if (fx>= i end) pk
+    (let* ((ni (fx+ n i)) (ub (f64-vec-ref uu ni))
+           (a (f64+ (f64-vec-ref pk i) (f64* (f64- (f64-vec-ref uu (fx+ ni 1)) ub) 0.35)))
+           (b (f64+ (f64-vec-ref pk ni) (f64* (f64- (f64-vec-ref uu (fx+ nw i)) ub) 0.35)))
+           (k0 (f64/ radius (f64sqrt (f64+ (f64* a a) (f64* b b)))))
+           (k (if (f64< k0 hi) k0 hi)))
+      (dual-proj-hv-test radius hi n nw (fx+ i 1) end
+        (f64-vec-set (f64-vec-set pk i (f64* a k)) ni (f64* b k)) uu))))
+
+;; Reference scalar bit-exact oracle for mode 0..5 without vectorizable loop structure.
+(def- ref-op ((mode i64) (x f64) (y f64)) -> f64
+  (cond
+    ((fx= mode 0) (if (f64< x y) x y))
+    ((fx= mode 1) (if (f64> x y) x y))
+    ((fx= mode 2) (if (f64< x y) y x))
+    ((fx= mode 3) (if (f64> x y) y x))
+    ((fx= mode 4) (if (or (f64< x y) (f64= x y)) x y))
+    ((fx= mode 5) (if (or (f64> x y) (f64= x y)) x y))
+    ((fx= mode 6) (if (not (f64> x y)) x y))
+    (t (if (not (f64< x y)) x y))))
+
+;; Count lanes whose 64-bit IEEE-754 representation disagrees with ref-op(mode, va[i], vb[i]).
+(def- diff-pairs ((mode i64) (va f64-vec) (vb f64-vec) (got f64-vec) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((eb (f64->bits (ref-op mode (f64-vec-ref va i) (f64-vec-ref vb i))))
+           (gb (f64->bits (f64-vec-ref got i))))
+      (diff-pairs mode va vb got (fx+ i 1) n (if (= eb gb) bad (fx+ bad 1))))))
+
+;; Count lanes whose 64-bit IEEE-754 representation disagrees with scalar op against constant sc.
+(def- diff-sc ((mode i64) (va f64-vec) (sc f64) (got f64-vec) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x (f64-vec-ref va i))
+           (exp (cond ((fx= mode 0) (if (f64< x sc) x sc))
+                      ((fx= mode 1) (if (f64< sc x) sc x))
+                      ((fx= mode 2) (if (f64> x sc) x sc))
+                      (t (if (f64> sc x) sc x))))
+           (eb (f64->bits exp))
+           (gb (f64->bits (f64-vec-ref got i))))
+      (diff-sc mode va sc got (fx+ i 1) n (if (= eb gb) bad (fx+ bad 1))))))
+
+;; Count lanes whose 64-bit representation disagrees with depth-2 clamp (sw=nil: min(max(x,lo),hi), sw=t: min(hi,max(lo,x))).
+(def- diff-clamp ((sw bool) (va f64-vec) (lo f64) (hi f64) (got f64-vec) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x (f64-vec-ref va i))
+           (exp (if sw
+                  (let ((m (if (f64> lo x) lo x))) (if (f64< hi m) hi m))
+                  (let ((m (if (f64> x lo) x lo))) (if (f64< m hi) m hi))))
+           (eb (f64->bits exp))
+           (gb (f64->bits (f64-vec-ref got i))))
+      (diff-clamp sw va lo hi got (fx+ i 1) n (if (= eb gb) bad (fx+ bad 1))))))
+
+;; Copy f64-vec into a fresh mutable !f64-vec for in-place tests.
+(def- clone-f64 ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= i n) out (clone-f64 src (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src i)))))
+
+;; Run all 4 scalar-broadcast shapes + in-place clamp across every scalar in scs.
+(def- check-all-scs ((va f64-vec) (n i64) (scs (list f64)) (bad i64)) -> i64
+  (if (null scs) bad
+    (let* ((sc (car scs))
+           (r0 (vec-min-sc-r va sc 0 n (f64-vec-make n 0.0)))
+           (r1 (vec-min-sc-l va sc 0 n (f64-vec-make n 0.0)))
+           (r2 (vec-max-sc-r va sc 0 n (f64-vec-make n 0.0)))
+           (r3 (vec-max-sc-l va sc 0 n (f64-vec-make n 0.0)))
+           (r4 (vec-inplace-min sc 0 n (clone-f64 va 0 n (f64-vec-make n 0.0))))
+           (b1 (fx+ bad
+                 (fx+ (diff-sc 0 va sc r0 0 n 0)
+                   (fx+ (diff-sc 1 va sc r1 0 n 0)
+                     (fx+ (diff-sc 2 va sc r2 0 n 0)
+                       (fx+ (diff-sc 3 va sc r3 0 n 0)
+                            (diff-sc 0 va sc r4 0 n 0))))))))
+      (check-all-scs va n (cdr scs) b1))))
+
+;; Run both depth-2 clamp trees across a list of (lo . hi) pairs.
+(def- check-all-clamps ((va f64-vec) (n i64) (pairs (list (pair f64 f64))) (bad i64)) -> i64
+  (if (null pairs) bad
+    (let* ((lo (car (car pairs)))
+           (hi (cdr (car pairs)))
+           (r0 (vec-clamp-tree va lo hi 0 n (f64-vec-make n 0.0)))
+           (r1 (vec-clamp-tree-sw va lo hi 0 n (f64-vec-make n 0.0)))
+           (b1 (fx+ bad (fx+ (diff-clamp nil va lo hi r0 0 n 0) (diff-clamp t va lo hi r1 0 n 0)))))
+      (check-all-clamps va n (cdr pairs) b1))))
+
+;; Fill 3*n packed buffer for dual-scale-hv-test with deterministic edge + finite values.
+(def- fill-dshv ((xs f64-vec) (k i64) (n i64) (i i64) (pk !f64-vec)) -> !f64-vec
+  (if (fx>= i n) pk
+    (let* ((a (f64-vec-ref xs (fxmod i k)))
+           (b (f64-vec-ref xs (fxmod (fx+ (fx* i 3) 1) k)))
+           (c (f64-vec-ref xs (fxmod (fx+ (fx* i 5) 2) k)))
+           (ni (fx+ n i)))
+      (fill-dshv xs k n (fx+ i 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set pk i a) ni b) (fx+ ni n) c)))))
+
+;; Verify dual-scale-hv-test output against scalar formula across all lanes [0..n).
+(def- verify-dshv ((orig f64-vec) (got f64-vec) (hi f64) (n i64) (i i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((ni (fx+ n i))
+           (k0 (f64-vec-ref orig (fx+ ni n)))
+           (k (if (f64< k0 hi) k0 hi))
+           (ea (f64* (f64-vec-ref orig i) k))
+           (eb (f64* (f64-vec-ref orig ni) k))
+           (ga (f64-vec-ref got i))
+           (gb (f64-vec-ref got ni))
+           (ok-a (if (and (not (f64= ea ea)) (not (f64= ga ga))) t (= (f64->bits ea) (f64->bits ga))))
+           (ok-b (if (and (not (f64= eb eb)) (not (f64= gb gb))) t (= (f64->bits eb) (f64->bits gb)))))
+      (verify-dshv orig got hi n (fx+ i 1) (fx+ bad (fx+ (if ok-a 0 1) (if ok-b 0 1)))))))
+
+;; Sweep dual-scale-hv-test over boundary lengths {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 65}.
+(def- check-dshv-lens ((xs f64-vec) (k i64) (lens (list i64)) (hi f64) (bad i64)) -> i64
+  (if (null lens) bad
+    (let* ((n (car lens))
+           (orig (fill-dshv xs k n 0 (f64-vec-make (fx* 3 n) 0.0)))
+           (got (dual-scale-hv-test hi n 0 n (clone-f64 orig 0 (fx* 3 n) (f64-vec-make (fx* 3 n) 0.0)))))
+      (check-dshv-lens xs k (cdr lens) hi (fx+ bad (verify-dshv orig got hi n 0 0))))))
+
+;; Verify fused dual-proj-hv-test across zero-gradient (k0=+Inf -> min(+Inf,1.0)=1.0), finite, and boundary cases.
+(def- check-dual-proj-hv ((n i64) (w i64)) -> i64
+  (let* ((ps (fx+ n 8))
+         (pk-init (fill-dphv-pk (f64-vec-make (fx* 2 ps) 0.0) ps n 0))
+         (uu-init (fill-dphv-uu (f64-vec-make (fx* 2 ps) 0.0) ps n 0))
+         (end (fx- n w))
+         (got (dual-proj-hv-test 0.13 1.0 ps (fx+ ps w) 0 end
+                (clone-f64 pk-init 0 (fx* 2 ps) (f64-vec-make (fx* 2 ps) 0.0)) uu-init)))
+    (verify-dphv pk-init uu-init got 0.13 1.0 ps (fx+ ps w) 0 end 0)))
+
+;; Fill pk planes with zero-gradient, small, and large dual candidates for dual-proj-hv-test.
+(def- fill-dphv-pk ((pk !f64-vec) (ps i64) (n i64) (i i64)) -> f64-vec
+  (if (fx>= i n) pk
+    (let* ((m (fxmod i 5))
+           (a (cond ((fx= m 0) 0.0) ((fx= m 1) -0.0) ((fx= m 2) 0.5) ((fx= m 3) -2.0) (t 1.0e-100)))
+           (b (cond ((fx= m 0) 0.0) ((fx= m 1) 0.0) ((fx= m 2) -0.5) ((fx= m 3) 3.0) (t -1.0e-100))))
+      (fill-dphv-pk (f64-vec-set (f64-vec-set pk i a) (fx+ ps i) b) ps n (fx+ i 1)))))
+
+;; Fill uu[ps..ps+n) with zero-gradient runs and step edges for dual-proj-hv-test.
+(def- fill-dphv-uu ((uu !f64-vec) (ps i64) (n i64) (i i64)) -> f64-vec
+  (if (fx>= i n) uu
+    (let ((v (if (fx= (fxmod i 5) 0) 0.0 (f64* 0.25 (f64 (fx- (fxmod i 7) 3))))))
+      (fill-dphv-uu (f64-vec-set uu (fx+ ps i) v) ps n (fx+ i 1)))))
+
+;; Bitwise verify dual-proj-hv-test against exact scalar formula.
+(def- verify-dphv ((pk f64-vec) (uu f64-vec) (got f64-vec) (radius f64) (hi f64)
+                   (ps i64) (nw i64) (i i64) (end i64) (bad i64)) -> i64
+  (if (fx>= i end) bad
+    (let* ((ni (fx+ ps i)) (ub (f64-vec-ref uu ni))
+           (a (f64+ (f64-vec-ref pk i) (f64* (f64- (f64-vec-ref uu (fx+ ni 1)) ub) 0.35)))
+           (b (f64+ (f64-vec-ref pk ni) (f64* (f64- (f64-vec-ref uu (fx+ nw i)) ub) 0.35)))
+           (k0 (f64/ radius (f64sqrt (f64+ (f64* a a) (f64* b b)))))
+           (k (if (f64< k0 hi) k0 hi))
+           (ok-a (= (f64->bits (f64* a k)) (f64->bits (f64-vec-ref got i))))
+           (ok-b (= (f64->bits (f64* b k)) (f64->bits (f64-vec-ref got ni)))))
+      (verify-dphv pk uu got radius hi ps nw (fx+ i 1) end (fx+ bad (fx+ (if ok-a 0 1) (if ok-b 0 1)))))))
+
+;; Entrypoint: returns all-zero mismatch counts + exact key bit witnesses.
+(def main () -> list
+  (let* ((xs (edge-vals))
+         (vxs (f64-vec-from-list xs))
+         (k (len xs))
+         (prs (build-pairs xs))
+         (va (car prs))
+         (vb (cdr prs))
+         (n (f64-vec-len va))
+         (m-lt (vec-min-lt va vb 0 n (f64-vec-make n 0.0)))
+         (m-gt (vec-max-gt va vb 0 n (f64-vec-make n 0.0)))
+         (m-slt (vec-swap-lt va vb 0 n (f64-vec-make n 0.0)))
+         (m-sgt (vec-swap-gt va vb 0 n (f64-vec-make n 0.0)))
+         (m-le (vec-min-le va vb 0 n (f64-vec-make n 0.0)))
+         (m-ge (vec-max-ge va vb 0 n (f64-vec-make n 0.0)))
+         (m-ule (vec-min-ule va vb 0 n (f64-vec-make n 0.0)))
+         (m-uge (vec-max-uge va vb 0 n (f64-vec-make n 0.0)))
+         (qn (bits->f64 9221120237041090561))
+         (ninf (bits->f64 18442240474082181120))
+         (pinf (bits->f64 9218868437227405312))
+         (scs (list 0.0 -0.0 1.0 -1.0 qn ninf pinf (bits->f64 1)))
+         (clamps (list (cons -0.0 0.0) (cons 0.0 -0.0) (cons -0.5 0.5) (cons qn 1.0) (cons -1.0 qn)))
+         (lens (list 0 1 2 3 4 5 7 8 9 15 16 17 65))
+         ;; Spot-check pair (-0.0, +0.0) at index 6*11 + 7 = 73: lt/gt return +0.0 (0), le/ge return -0.0 (sign bit).
+         (idx-np (fx+ (fx* 6 k) 7))
+         ;; Spot-check pair (+0.0, -0.0) at index 7*11 + 6 = 83: lt/gt return -0.0, le/ge return +0.0.
+         (idx-pn (fx+ (fx* 7 k) 6))
+         ;; Spot-check pair (+qNaN, 1.0) at index 0*11 + 9 = 9: all return 1.0.
+         (idx-n1 9)
+         ;; Spot-check pair (1.0, +qNaN) at index 9*11 + 0 = 99: all return +qNaN bits.
+         (idx-1n (fx* 9 k)))
+    (list
+      (diff-pairs 0 va vb m-lt 0 n 0)
+      (diff-pairs 1 va vb m-gt 0 n 0)
+      (diff-pairs 2 va vb m-slt 0 n 0)
+      (diff-pairs 3 va vb m-sgt 0 n 0)
+      (diff-pairs 4 va vb m-le 0 n 0)
+      (diff-pairs 5 va vb m-ge 0 n 0)
+      (diff-pairs 6 va vb m-ule 0 n 0)
+      (diff-pairs 7 va vb m-uge 0 n 0)
+      (check-all-scs va n scs 0)
+      (check-all-clamps va n clamps 0)
+      (check-dshv-lens vxs k lens 1.0 0)
+      (check-dshv-lens vxs k lens -0.0 0)
+      (check-dshv-lens vxs k lens 0.0 0)
+      (check-dual-proj-hv 65 8)
+      (list (f64->bits (f64-vec-ref m-lt idx-np))
+            (f64->bits (f64-vec-ref m-gt idx-np))
+            (f64->bits (f64-vec-ref m-le idx-np))
+            (f64->bits (f64-vec-ref m-ge idx-np))
+            (f64->bits (f64-vec-ref m-lt idx-pn))
+            (f64->bits (f64-vec-ref m-le idx-pn))
+            (f64->bits (f64-vec-ref m-lt idx-n1))
+            (f64->bits (f64-vec-ref m-lt idx-1n))))))
