@@ -207,15 +207,129 @@ static bool rt_cublas_init(RtState *st) {
     return true;
 }
 
+/* Process-lifetime deferred owner for handles abandoned while a CUDA Graph capture exit was
+ * unconfirmed (is_capturing || capture_stuck): cuBLAS/cuBLASLt handles (cublasDestroy_v2
+ * implicitly calls cudaDeviceSynchronize) and NCCL communicators when ncclCommAbort is
+ * unavailable. The first 256 handles live in a zero-allocation static inline buffer; additional
+ * handles spill into a growable heap array rooted at process lifetime (0 Valgrind/LSan lost
+ * bytes). On host OOM during overflow growth, the drop counter is incremented and false is
+ * returned (CUDA driver context teardown at process exit remains the fallback owner). */
+#define RT_CUBLAS_STUCK_INLINE_CAP 256u
+static pthread_mutex_t g_cublas_stuck_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *volatile g_cublas_stuck_inline[RT_CUBLAS_STUCK_INLINE_CAP];
+static size_t g_cublas_stuck_inline_len = 0;
+static void *volatile *volatile g_cublas_stuck_heap = NULL;
+static size_t g_cublas_stuck_heap_len = 0;
+static size_t g_cublas_stuck_heap_cap = 0;
+static size_t g_cublas_stuck_dropped = 0;
+#if !defined(_WIN32)
+static pthread_mutex_t g_cublas_dso_pin_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_cublas_stuck_dso_pinned = 0;
+
+/* Pins our DSO in process memory once (without holding g_cublas_stuck_mu across dladdr/dlopen)
+ * so a subsequent dlclose() cannot unmap g_cublas_stuck_inline / g_cublas_stuck_heap and there is
+ * zero lock-order inversion with the dynamic loader lock. */
+static void rt_cublas_pin_self_dso_once(void) {
+    if (__atomic_load_n(&g_cublas_stuck_dso_pinned, __ATOMIC_ACQUIRE) != 0) return;
+    pthread_mutex_lock(&g_cublas_dso_pin_mu);
+    if (__atomic_load_n(&g_cublas_stuck_dso_pinned, __ATOMIC_RELAXED) == 0) {
+        void (*fn)(void) = rt_cublas_pin_self_dso_once;
+        void *addr = NULL;
+        memcpy(&addr, &fn, sizeof(addr));
+        Dl_info dli;
+        memset(&dli, 0, sizeof(dli));
+        if (dladdr(addr, &dli) != 0 &&
+            dli.dli_fname != NULL && dli.dli_fname[0] != '\0' && dli.dli_fbase != NULL) {
+            void *pin = dlopen(dli.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+            if (pin) dlclose(pin);
+            (void)dlerror();
+        }
+        __atomic_store_n(&g_cublas_stuck_dso_pinned, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_cublas_dso_pin_mu);
+}
+#endif
+
+static bool rt_cublas_defer_stuck_handle(void *h) {
+    if (!h) return true;
+#if !defined(_WIN32)
+    rt_cublas_pin_self_dso_once();
+#endif
+    bool ok = true;
+    pthread_mutex_lock(&g_cublas_stuck_mu);
+    if (g_cublas_stuck_inline_len < RT_CUBLAS_STUCK_INLINE_CAP) {
+        g_cublas_stuck_inline[g_cublas_stuck_inline_len++] = h;
+    } else {
+        if (g_cublas_stuck_heap_len >= g_cublas_stuck_heap_cap) {
+            size_t new_cap = g_cublas_stuck_heap_cap ? g_cublas_stuck_heap_cap * 2u : 256u;
+            void *volatile *cur = g_cublas_stuck_heap;
+            void *volatile *grown = NULL;
+            if (new_cap > g_cublas_stuck_heap_cap && new_cap <= SIZE_MAX / sizeof(void *)) {
+                grown = (void *volatile *)realloc((void *)(uintptr_t)cur, new_cap * sizeof(void *));
+            }
+            if (!grown) {
+                g_cublas_stuck_dropped++;
+                ok = false;
+            } else {
+                g_cublas_stuck_heap = grown;
+                g_cublas_stuck_heap_cap = new_cap;
+            }
+        }
+        if (ok) {
+            void *volatile *heap = g_cublas_stuck_heap;
+            heap[g_cublas_stuck_heap_len++] = h;
+        }
+    }
+    pthread_mutex_unlock(&g_cublas_stuck_mu);
+    return ok;
+}
+
+static inline size_t rt_cublas_stuck_handle_count(void) {
+    pthread_mutex_lock(&g_cublas_stuck_mu);
+    size_t n = g_cublas_stuck_inline_len + g_cublas_stuck_heap_len;
+    pthread_mutex_unlock(&g_cublas_stuck_mu);
+    return n;
+}
+
+static inline void *rt_cublas_stuck_handle_at(size_t idx) {
+    void *h = NULL;
+    pthread_mutex_lock(&g_cublas_stuck_mu);
+    if (idx < g_cublas_stuck_inline_len) {
+        h = g_cublas_stuck_inline[idx];
+    } else {
+        size_t eidx = idx - g_cublas_stuck_inline_len;
+        void *volatile *heap = g_cublas_stuck_heap;
+        if (eidx < g_cublas_stuck_heap_len && heap) {
+            h = heap[eidx];
+        }
+    }
+    pthread_mutex_unlock(&g_cublas_stuck_mu);
+    return h;
+}
+
+static inline size_t rt_cublas_stuck_handle_dropped(void) {
+    pthread_mutex_lock(&g_cublas_stuck_mu);
+    size_t n = g_cublas_stuck_dropped;
+    pthread_mutex_unlock(&g_cublas_stuck_mu);
+    return n;
+}
+
 static void rt_cublas_shutdown(RtState *st) {
-    if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasDestroy_v2) {
-        (void)st->cublas.cublasDestroy_v2(st->cublas.handle);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->cublas.loaded && st->cublas.handle) {
+        if (!cap_blocked && st->cublas.cublasDestroy_v2) {
+            (void)st->cublas.cublasDestroy_v2(st->cublas.handle);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)st->cublas.handle);
+        }
         st->cublas.handle = NULL;
     }
     /* The workspace outlives the handle (destroy may still flush work that uses it); every CUDA
      * Graph that captured a cuBLAS GEMM was destroyed before this runs (rt_cuda_shutdown). */
     for (int i = 0; i < st->cublas.n_ws; ++i) {
-        if (st->cublas.ws[i].ptr && st->cu.loaded && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(st->cublas.ws[i].ptr);
+        if (!cap_blocked && st->cublas.ws[i].ptr && st->cu.loaded && st->cu.cuMemFree_v2) {
+            (void)st->cu.cuMemFree_v2(st->cublas.ws[i].ptr);
+        }
         st->cublas.ws[i].ptr = 0;
     }
     st->cublas.n_ws = 0;

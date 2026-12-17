@@ -784,7 +784,12 @@ static bool rt_llama3_kernel_error(CUresult result, const char *op, char *errcod
 }
 
 static void rt_llama3_kernels_destroy(RtState *st, RtLlama3Kernels *ops) {
-    if (ops->mod) st->cu.cuModuleUnload(ops->mod);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (ops->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(ops->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)ops->mod);
+    }
     *ops = (RtLlama3Kernels){0};
 }
 

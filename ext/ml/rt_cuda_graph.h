@@ -253,7 +253,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes);
 
 /* Drains pre-capture blocks FREEd during the capture that just ended. */
 static void rt_cgraph_drain_deferred_frees(RtState *st, int gid) {
-    if (st->cu.is_capturing) return;
+    if (st->cu.is_capturing || st->cu.capture_stuck) return;
     int n = st->n_deferred_frees;
     st->n_deferred_frees = 0;
     for (int i = 0; i < n; ++i) {
@@ -268,23 +268,226 @@ static void rt_cgraph_drain_deferred_frees(RtState *st, int gid) {
     }
 }
 
+#ifndef CUDA_ERROR_OUT_OF_MEMORY
+#define CUDA_ERROR_OUT_OF_MEMORY 2
+#endif
+#ifndef CUDA_ERROR_UNKNOWN
+#define CUDA_ERROR_UNKNOWN 999
+#endif
+
+/* Strict O(1) zero-allocation splice of an owned private-workspace chunk onto the deferred queue. */
+static void rt_cuda_defer_private_ws_chunk(RtState *st, RtDeferredWsChunk *ch) {
+    if (!st || !ch) return;
+    ch->next = NULL;
+    if (st->cu.deferred_private_ws_tail) {
+        st->cu.deferred_private_ws_tail->next = ch;
+    } else {
+        st->cu.deferred_private_ws_head = ch;
+    }
+    st->cu.deferred_private_ws_tail = ch;
+}
+
+/* Releases all deferred graph-private capture workspaces outside capture in strict O(total_ptrs).
+ * Detaches the chunk queue first so failed pointers are never retried, frees healthy siblings
+ * on error, optionally sets st->poisoned on failure, and frees every chunk header cleanly. */
+static bool rt_cuda_drain_deferred_private_ws_ex(RtState *st, bool poison_on_err) {
+    if (!st || st->cu.is_capturing || st->cu.capture_stuck) return true;
+    RtDeferredWsChunk *ch = st->cu.deferred_private_ws_head;
+    st->cu.deferred_private_ws_head = NULL;
+    st->cu.deferred_private_ws_tail = NULL;
+    bool ok = true;
+    while (ch) {
+        RtDeferredWsChunk *next = ch->next;
+        for (int i = 0; i < ch->count; ++i) {
+            CUdeviceptr p = ch->ptrs[i];
+            if (!p || !st->cu.cuMemFree_v2) continue;
+            if (st->cu.cuMemFree_v2(p) != CUDA_SUCCESS) {
+                if (poison_on_err) st->poisoned = true;
+                ok = false;
+            }
+        }
+        free(ch);
+        ch = next;
+    }
+    return ok;
+}
+
+static bool rt_cuda_drain_deferred_private_ws(RtState *st) {
+    return rt_cuda_drain_deferred_private_ws_ex(st, true);
+}
+
+/* Teardown helper: releases deferred chunk headers + restore_quarantine_slot, freeing device
+ * pointers only when dev_free_ok (never while capture is active or stuck). */
+static void rt_cuda_free_deferred_private_ws_chunks(RtState *st, bool dev_free_ok) {
+    if (!st) return;
+    RtDeferredWsChunk *ch = st->cu.deferred_private_ws_head;
+    st->cu.deferred_private_ws_head = NULL;
+    st->cu.deferred_private_ws_tail = NULL;
+    while (ch) {
+        RtDeferredWsChunk *next = ch->next;
+        if (dev_free_ok && st->cu.cuMemFree_v2) {
+            for (int i = 0; i < ch->count; ++i) {
+                if (ch->ptrs[i]) (void)st->cu.cuMemFree_v2(ch->ptrs[i]);
+            }
+        }
+        free(ch);
+        ch = next;
+    }
+    free(st->cu.restore_quarantine_slot);
+    st->cu.restore_quarantine_slot = NULL;
+}
+
 /* cuMemAlloc is a "potentially unsafe" call that invalidates a THREAD_LOCAL capture;
- * switch this thread to relaxed mode just for the allocation. */
+ * switch this thread to relaxed mode just for the allocation. Pre-reserves a 1-slot
+ * quarantine chunk before allocating so a capture-mode restore failure quarantines any
+ * newly allocated block in strict O(1) with zero host allocation and zero mid-capture frees. */
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes) {
+    if (!st || st->poisoned || st->cu.capture_stuck) return CUDA_ERROR_UNKNOWN;
     if (!st->cu.is_capturing || !st->cu.cuThreadExchangeStreamCaptureMode) {
         return st->cu.cuMemAlloc_v2(p, bytes);
+    }
+    if (!st->cu.restore_quarantine_slot) {
+        RtDeferredWsChunk *q = (RtDeferredWsChunk *)malloc(sizeof(RtDeferredWsChunk) + sizeof(CUdeviceptr));
+        if (!q) return CUDA_ERROR_OUT_OF_MEMORY;
+        q->next = NULL;
+        q->count = 0;
+        q->cap = 1;
+        q->ptrs[0] = 0;
+        st->cu.restore_quarantine_slot = q;
     }
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     CUresult r = st->cu.cuThreadExchangeStreamCaptureMode(&mode);
     if (r != CUDA_SUCCESS) return r;
     CUresult ar = st->cu.cuMemAlloc_v2(p, bytes);
-    (void)st->cu.cuThreadExchangeStreamCaptureMode(&mode);
+    CUresult rr = st->cu.cuThreadExchangeStreamCaptureMode(&mode);
+    if (rr != CUDA_SUCCESS) {
+        st->poisoned = true;
+        if (ar == CUDA_SUCCESS && p && *p) {
+            RtDeferredWsChunk *q = st->cu.restore_quarantine_slot;
+            st->cu.restore_quarantine_slot = NULL;
+            q->next = NULL;
+            q->count = 1;
+            q->ptrs[0] = *p;
+            rt_cuda_defer_private_ws_chunk(st, q);
+            *p = 0;
+        }
+        return (ar != CUDA_SUCCESS) ? ar : rr;
+    }
     return ar;
 }
 
-static void rt_cgraph_release_pinned_pool(RtState *st, int gid) {
-    if (!st || gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
+/* Overflow-checked append of a graph-private workspace block (never aliased by any other graph). */
+static bool rt_cgraph_pin_private(RtCudaGraph *cg, CUdeviceptr p) {
+    if (!cg) return false;
+    RtDeferredWsChunk *ch = cg->private_ws;
+    if (!ch || ch->count >= ch->cap) {
+        int cur_cap = ch ? ch->cap : 0;
+        if (cur_cap < 0 || cur_cap > INT_MAX / 2) return false;
+        int ncap = cur_cap ? cur_cap * 2 : 8;
+        if ((size_t)ncap > (SIZE_MAX - sizeof(RtDeferredWsChunk)) / sizeof(CUdeviceptr)) return false;
+        size_t pbytes = sizeof(RtDeferredWsChunk) + (size_t)ncap * sizeof(CUdeviceptr);
+        bool was_null = (ch == NULL);
+        RtDeferredWsChunk *nch = (RtDeferredWsChunk *)realloc(ch, pbytes);
+        if (!nch) return false;
+        if (was_null) {
+            nch->next = NULL;
+            nch->count = 0;
+        }
+        nch->cap = ncap;
+        cg->private_ws = nch;
+        ch = nch;
+    }
+    ch->ptrs[ch->count++] = p;
+    return true;
+}
+
+/* Size classes keep workspace growth logarithmic, including during a capture. */
+static size_t rt_cg_ws_capacity(size_t need) {
+    size_t alloc = (size_t)1 << 20;
+    while (alloc < need && alloc <= SIZE_MAX / 2u) alloc *= 2u;
+    return alloc < need ? need : alloc;
+}
+
+/* Graph-private capture scratch allocator: records every allocated block in cg->private_ws so it
+ * is freed directly in O(count) on CGRAPH_FREE, capture abort, CGRAPH_END failure, or
+ * rt_cgraph_shutdown_all without scanning other graphs' pinned_pool/owned tables.
+ * When ws != NULL, reuses ws->dev_ptr if need <= ws->alloc_bytes; when ws == NULL (table overflow
+ * fallback), allocates a fresh private block directly so parallel branches still never alias. */
+static CUdeviceptr rt_cg_capture_ws_entry(RtState *st, int gid, CudaPoolEntry *ws, size_t need) {
+    if (!st || gid <= 0 || gid >= RT_MAX_CGRAPHS) return 0;
+    if (ws && ws->dev_ptr && need <= ws->alloc_bytes) return ws->dev_ptr;
     RtCudaGraph *cg = &st->cgraphs[gid];
+    size_t capacity = rt_cg_ws_capacity(need);
+    if (!st->cu.cuThreadExchangeStreamCaptureMode || !rt_cgraph_pin_private(cg, 0)) return 0;
+    CUdeviceptr ptr = 0;
+    if (rt_cuda_mem_alloc_cap_safe(st, &ptr, capacity) != CUDA_SUCCESS || !ptr) {
+        size_t exact = rt_cuda_align_alloc(need);
+        if (st->poisoned || exact >= capacity || rt_cuda_mem_alloc_cap_safe(st, &ptr, exact) != CUDA_SUCCESS || !ptr) {
+            cg->private_ws->count--;
+            return 0;
+        }
+        capacity = exact;
+    }
+    cg->private_ws->ptrs[cg->private_ws->count - 1] = ptr;
+    if (ws) *ws = (CudaPoolEntry){ .dev_ptr = ptr, .alloc_bytes = capacity };
+    st->cuda_allocs++;
+    return ptr;
+}
+
+/* Per-(graph, capture_stream) scratch lookup/allocation. Sequential captures on the same
+ * (gid, stream) reuse/grow one entry (zero unbounded bloat for serial multi-layer graphs);
+ * parallel branches captured on distinct streams (e.g. via STREAM_CAP_SET) receive strictly
+ * disjoint buffers. If > RT_CG_MAX_CAP_STREAMS distinct streams capture in one graph, falls
+ * back to a fresh private block in cg->private_ws so it still never aliases. */
+static CUdeviceptr rt_cg_capture_stream_ws(RtState *st, int gid, RtCgStreamWsTable *tbl,
+                                           CUstream stream, size_t need) {
+    if (!st || !tbl || gid <= 0 || gid >= RT_MAX_CGRAPHS) return 0;
+    for (int i = 0; i < tbl->count; ++i) {
+        if (tbl->entries[i].stream == stream) {
+            return rt_cg_capture_ws_entry(st, gid, &tbl->entries[i].ws, need);
+        }
+    }
+    if (tbl->count < RT_CG_MAX_CAP_STREAMS) {
+        RtCgStreamWs *e = &tbl->entries[tbl->count];
+        e->stream = stream;
+        memset(&e->ws, 0, sizeof(e->ws));
+        CUdeviceptr ptr = rt_cg_capture_ws_entry(st, gid, &e->ws, need);
+        if (ptr) tbl->count++;
+        return ptr;
+    }
+    return rt_cg_capture_ws_entry(st, gid, NULL, need);
+}
+
+static bool rt_cgraph_release_pinned_pool(RtState *st, int gid) {
+    if (!st || gid <= 0 || gid >= RT_MAX_CGRAPHS) return true;
+    RtCudaGraph *cg = &st->cgraphs[gid];
+    bool ok = true;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    /* Release or O(1)-splice graph-private capture workspaces directly without scanning other
+     * graphs. Never invoke cuMemFree_v2 while a capture is active or stuck. */
+    if (cg->private_ws) {
+        if (cg->private_ws->count > 0) {
+            if (cap_blocked) {
+                rt_cuda_defer_private_ws_chunk(st, cg->private_ws);
+                cg->private_ws = NULL;
+            } else {
+                for (int i = 0; i < cg->private_ws->count; ++i) {
+                    CUdeviceptr p = cg->private_ws->ptrs[i];
+                    if (!p || !st->cu.cuMemFree_v2) continue;
+                    if (st->cu.cuMemFree_v2(p) != CUDA_SUCCESS) {
+                        st->poisoned = true;
+                        ok = false;
+                    }
+                }
+                free(cg->private_ws);
+                cg->private_ws = NULL;
+            }
+        } else {
+            free(cg->private_ws);
+            cg->private_ws = NULL;
+        }
+    }
+    if (!cap_blocked && !rt_cuda_drain_deferred_private_ws(st)) ok = false;
     free(cg->flash_handles);
     cg->flash_handles = NULL;
     cg->n_flash_handles = cg->flash_handle_capacity = 0;
@@ -305,14 +508,14 @@ static void rt_cgraph_release_pinned_pool(RtState *st, int gid) {
             continue;
         }
         if (st->cu_pool_len < rt_cu_pool_limit(st) &&
-            (st->cu.is_capturing || (st->cu_pool_bytes <= limit && e.alloc_bytes <= limit - st->cu_pool_bytes))) {
+            (cap_blocked || (st->cu_pool_bytes <= limit && e.alloc_bytes <= limit - st->cu_pool_bytes))) {
             st->cu_pool[st->cu_pool_len++] = e;
             st->cu_pool_bytes += e.alloc_bytes;
-        } else if (st->cu.is_capturing && st->cu.capturing_gid != gid &&
+        } else if (cap_blocked && st->cu.capturing_gid != gid &&
                    st->cu.capturing_gid > 0 && st->cu.capturing_gid < RT_MAX_CGRAPHS) {
             if (!rt_cgraph_pin(st, st->cu.capturing_gid, e.dev_ptr, e.alloc_bytes))
                 rt_cgraph_pin_fallback(st, e.dev_ptr, e.alloc_bytes, false);
-        } else if (st->cu.cuMemFree_v2) {
+        } else if (!cap_blocked && st->cu.cuMemFree_v2) {
             (void)st->cu.cuMemFree_v2(e.dev_ptr);
         }
     }
@@ -320,6 +523,7 @@ static void rt_cgraph_release_pinned_pool(RtState *st, int gid) {
     cg->pinned_pool = NULL;
     cg->n_pinned_pool = 0;
     cg->cap_pinned_pool = 0;
+    return ok;
 }
 
 /* Drops every resource of graph slot gid (exec, pinned blocks, ownership list) and frees the slot. */
@@ -344,7 +548,10 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     }
     rt_dist_graph_release(st, gid);
     rt_dma_cap_graph_release(st, gid);
-    rt_cgraph_release_pinned_pool(st, gid);
+    bool pool_ok = rt_cgraph_release_pinned_pool(st, gid);
+    memset(&cg->kv_quant_ws, 0, sizeof(cg->kv_quant_ws));
+    memset(&cg->paged_attn_ws, 0, sizeof(cg->paged_attn_ws));
+    memset(&cg->lora_ws, 0, sizeof(cg->lora_ws));
     free(cg->owned);
     cg->owned = NULL;
     cg->n_owned = 0;
@@ -377,7 +584,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
             st->cublaslt->reap_pending = false;
         }
     }
-    return true;
+    return pool_ok && !st->poisoned;
 }
 
 static bool rt_sk_cgraph_validate(RtState *st, const RtCudaGraph *cg,
@@ -490,33 +697,74 @@ static bool rt_cu_aux_join(RtState *st, char *errcode, char *errbuf, size_t errs
     return true;
 }
 
+#ifndef RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED
+#define RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED 904
+#endif
+
+/* Confirms that driver stream capture has truly ended on end_s (and any side streams on UNJOINED)
+ * before clearing st->cu.is_capturing or permitting any cuMemFree_v2 calls. */
+static bool rt_cgraph_confirm_capture_ended(RtState *st, CUstream end_s, CUresult end_rc,
+                                            bool *unjoined_clean_out) {
+    if (unjoined_clean_out) *unjoined_clean_out = false;
+    if (end_rc == CUDA_SUCCESS || end_rc == RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) {
+        return true;
+    }
+    if (end_rc == RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED) {
+        bool any_stuck = rt_streams_cleanup_unjoined(st, end_s);
+        if (!any_stuck) {
+            if (unjoined_clean_out) *unjoined_clean_out = true;
+            return true;
+        }
+        return false;
+    }
+    if (st && st->cu.cuStreamGetCaptureInfo_v2 && end_s) {
+        int cap_st = 0;
+        if (st->cu.cuStreamGetCaptureInfo_v2(end_s, &cap_st, NULL, NULL, NULL, NULL) == CUDA_SUCCESS &&
+            cap_st == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Ends an in-progress capture without instantiating it (failed RPC mid-capture, client
  * disconnect), so the stream never stays wedged in capture mode. Joins any forked
  * side streams back to cap_origin_stream first so cuStreamEndCapture never fails with
- * CUDA_ERROR_STREAM_CAPTURE_UNJOINED (904) and poisons the session. */
+ * CUDA_ERROR_STREAM_CAPTURE_UNJOINED (904) and poisons the session. Never clears
+ * is_capturing or invokes cuMemFree_v2 until driver capture exit is confirmed. */
 static bool rt_cgraph_abort_capture(RtState *st) {
-    if (!st || !st->cu.is_capturing) return false;
+    if (!st || !st->cu.is_capturing || st->cu.capture_stuck) return false;
     rt_cu_aux_force_join(st);
     int gid = st->cu.capturing_gid;
     rt_streams_rejoin_captured(st);
     CUstream end_s = st->cu.cap_origin_stream ? st->cu.cap_origin_stream : st->cu.stream;
     CUgraph graph = NULL;
-    CUresult er = CUDA_SUCCESS;
+    CUresult er = CUDA_ERROR_UNKNOWN;
     if (st->cu.cuStreamEndCapture) er = st->cu.cuStreamEndCapture(end_s, &graph);
     if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
+    bool unjoined_clean = false;
+    bool ended = rt_cgraph_confirm_capture_ended(st, end_s, er, &unjoined_clean);
+    if (!ended) {
+        st->poisoned = true;
+        st->cu.capture_stuck = true;
+        rt_dist_graph_abort_stuck(gid);
+        return false;
+    }
     rt_dma_cap_graph_clear_cap(st);
     st->cu.is_capturing = false;
+    st->cu.capture_stuck = false;
     st->cu.cap_origin_stream = NULL;
     st->cu.cap_origin_sid = 0;
     st->cu.cap_origin_id = 0;
     st->cu.capturing_gid = 0;
     st->cu.ts_cap = 0u;
-    if (er != CUDA_SUCCESS && er != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) {
+    if (er != CUDA_SUCCESS && er != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED && !unjoined_clean) {
         st->poisoned = true;
     }
     rt_dist_graph_note_abort(gid);
     (void)rt_cgraph_discard(st, gid);
     rt_cgraph_drain_deferred_frees(st, 0);
+    (void)rt_cuda_drain_deferred_private_ws(st);
     return true;
 }
 
@@ -615,14 +863,15 @@ static inline bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, siz
     return rt_cgraph_begin_decl(st, -1, errcode, errbuf, errsz);
 }
 
-#ifndef RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED
-#define RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED 904
-#endif
-
 static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cgraph_supported(st) || !st->cu.is_capturing) {
         if (st && st->is_cuda && !st->cu.is_capturing) rt_dist_graph_join_pending(st, errbuf, errsz);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "no active CUDA Graph capture");
+        return -1;
+    }
+    if (st->cu.capture_stuck) {
+        rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                       "CUDA Graph capture is stuck active; session poisoned");
         return -1;
     }
     int slot = st->cu.capturing_gid;
@@ -646,21 +895,30 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     CUgraph graph = NULL;
     CUresult r = st->cu.cuStreamEndCapture(end_s, &graph);
     bool unjoined_clean = false;
-    if (r == RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED) {
-        unjoined_clean = !rt_streams_cleanup_unjoined(st, end_s);
+    bool ended = rt_cgraph_confirm_capture_ended(st, end_s, r, &unjoined_clean);
+    if (!ended) {
+        if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
+        st->poisoned = true;
+        st->cu.capture_stuck = true;
+        rt_dist_graph_abort_stuck(slot);
+        if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamEndCapture left capture active: %d", r);
+        return -1;
     }
     rt_dma_cap_graph_clear_cap(st);
     st->cu.is_capturing = false;
+    st->cu.capture_stuck = false;
     st->cu.cap_origin_stream = NULL;
     st->cu.cap_origin_sid = 0;
     st->cu.cap_origin_id = 0;
     st->cu.capturing_gid = 0;
     st->cu.ts_cap = 0u;
     if (r != CUDA_SUCCESS || !graph) {
-        if (graph) (void)st->cu.cuGraphDestroy(graph);
+        if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
         (void)rt_dist_graph_end_verify(st, slot, false, errcode, errbuf, errsz);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
+        (void)rt_cuda_drain_deferred_private_ws(st);
         if (r != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED && !unjoined_clean) st->poisoned = true;
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamEndCapture failed: %d", r);
@@ -671,6 +929,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         (void)rt_dist_graph_end_verify(st, slot, false, errcode, errbuf, errsz);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
+        (void)rt_cuda_drain_deferred_private_ws(st);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "discarded incomplete CUDA Graph capture");
         return -1;
     }
@@ -682,6 +941,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         (void)st->cu.cuGraphDestroy(graph);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
+        (void)rt_cuda_drain_deferred_private_ws(st);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "cannot reserve CUDA Graph pin list");
         return -1;
     }
@@ -694,6 +954,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
             (void)st->cu.cuGraphDestroy(graph);
             (void)rt_cgraph_discard(st, slot);
             rt_cgraph_drain_deferred_frees(st, 0);
+            (void)rt_cuda_drain_deferred_private_ws(st);
             rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "cannot retain CUDA Graph handle snapshot");
             return -1;
         }
@@ -711,6 +972,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         if (exec) (void)st->cu.cuGraphExecDestroy(exec);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
+        (void)rt_cuda_drain_deferred_private_ws(st);
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuGraphInstantiateWithFlags failed: %d", r);
         return -1;
@@ -726,12 +988,21 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     }
     st->cu_pool_len = 0;
     st->cu_pool_bytes = 0;
-    if (!rt_dist_graph_end_verify(st, slot, pre_ok, errcode, errbuf, errsz)) {
+    bool drain_ok = rt_cuda_drain_deferred_private_ws_ex(st, false);
+    if (!rt_dist_graph_end_verify(st, slot, pre_ok && drain_ok, errcode, errbuf, errsz)) {
+        if (!drain_ok) st->poisoned = true;
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
-        if (!errcode[0] && pre_c[0]) { strcpy(errcode, pre_c); snprintf(errbuf, errsz, "%s", pre_b); }
+        if (!drain_ok) {
+            rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                           "deferred CUDA Graph workspace release failed");
+        } else if (errcode && !errcode[0] && pre_c[0]) {
+            strcpy(errcode, pre_c);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", pre_b);
+        }
         return -1;
     }
+    if (!drain_ok) st->poisoned = true;
     rt_cgraph_drain_deferred_frees(st, slot);
     if (st->cublaslt && st->cublaslt->reap_pending) {
         rt_cublaslt_drain_reclaimable(st);
@@ -890,7 +1161,8 @@ static bool rt_cgraph_free(RtState *st, int id, char *errcode, char *errbuf, siz
                               "CUDA Graph sync failed; storage retained");
     }
     if (!rt_cgraph_discard(st, slot)) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA Graph destroy failed; storage quarantined");
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                              "CUDA Graph destroy or workspace release failed; session poisoned");
     }
     return true;
 }
@@ -922,26 +1194,84 @@ static bool rt_cuda_copy_into(RtState *st, RtSlot *src, RtSlot *dst,
     return true;
 }
 
+static CUresult rt_cuda_mem_free_stuck_noop(CUdeviceptr p) {
+    (void)p;
+    return CUDA_SUCCESS;
+}
+
+static CUresult rt_cuda_graph_exec_destroy_stuck_noop(CUgraphExec e) {
+    (void)e;
+    return CUDA_SUCCESS;
+}
+
+static CUresult rt_cuda_stream_sync_stuck_noop(CUstream s) {
+    (void)s;
+    return CUDA_SUCCESS;
+}
+
+static CUresult rt_cuda_event_sync_stuck_noop(CUevent e) {
+    (void)e;
+    return CUDA_SUCCESS;
+}
+
 /* Teardown step 0: end any open capture, then drain all streams before freeing graph
  * blocks and modules. */
 static void rt_cgraph_shutdown_all_prepare(RtState *st) {
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
+    if (st->cu.is_capturing || st->cu.capture_stuck) {
+        /* Driver never confirmed capture exit: quarantine every device free, graph-exec
+         * destroy, and stream/event synchronize across ALL teardown paths (cuBLAS, cuBLASLt,
+         * interact_bmm, colred, plans, slots, serving/model engines, streams, PA/KVQ/LoRA)
+         * while still allowing every teardown to release its host allocations cleanly with
+         * zero leaks. */
+        st->cu.cuMemFree_v2 = rt_cuda_mem_free_stuck_noop;
+        if (st->cu.cuGraphExecDestroy) {
+            st->cu.cuGraphExecDestroy = rt_cuda_graph_exec_destroy_stuck_noop;
+        }
+        if (st->cu.cuStreamSynchronize) {
+            st->cu.cuStreamSynchronize = rt_cuda_stream_sync_stuck_noop;
+        }
+        if (st->cu.cuEventSynchronize) {
+            st->cu.cuEventSynchronize = rt_cuda_event_sync_stuck_noop;
+        }
+        return;
+    }
     (void)rt_streams_drain_all(st, true);
 }
 
 /* Teardown: destroys every live CUDA Graph exec and frees its pinned/owned/flash-ref state,
  * then frees any deferred external-input blocks. Must run before any module, library handle or
- * workspace that captured nodes reference is released (rt_cuda_shutdown calls it first). */
+ * workspace that captured nodes reference is released (rt_cuda_shutdown calls it first).
+ * Never invokes cuGraphExecDestroy or cuMemFree_v2 while a capture is active or stuck, while
+ * still freeing all host arrays/chunk headers to prevent host leaks. */
 static void rt_cgraph_shutdown_all(RtState *st) {
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool dev_free_ok = !cap_blocked && st->cu.cuMemFree_v2 != NULL;
     for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
         RtCudaGraph *cg = &st->cgraphs[g];
         if (!cg->in_use) continue;
         rt_dist_graph_release(st, g);
         rt_dma_cap_graph_release(st, g);
-        if (cg->exec && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(cg->exec);
-        for (int p = 0; p < cg->n_pinned_pool; ++p) {
-            if (cg->pinned_pool[p].dev_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cg->pinned_pool[p].dev_ptr);
+        /* A live exec skipped under an unconfirmed capture exit stays owned by the process-lifetime
+         * deferred list instead of being dropped with the slot. */
+        if (cg->exec) {
+            if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cg->exec);
+            else if (st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(cg->exec);
+        }
+        if (cg->private_ws) {
+            if (dev_free_ok) {
+                for (int p = 0; p < cg->private_ws->count; ++p) {
+                    if (cg->private_ws->ptrs[p]) (void)st->cu.cuMemFree_v2(cg->private_ws->ptrs[p]);
+                }
+            }
+            free(cg->private_ws);
+            cg->private_ws = NULL;
+        }
+        if (dev_free_ok) {
+            for (int p = 0; p < cg->n_pinned_pool; ++p) {
+                if (cg->pinned_pool[p].dev_ptr) (void)st->cu.cuMemFree_v2(cg->pinned_pool[p].dev_ptr);
+            }
         }
         free(cg->pinned_pool);
         free(cg->flash_handles);
@@ -950,10 +1280,11 @@ static void rt_cgraph_shutdown_all(RtState *st) {
         memset(cg, 0, sizeof(*cg));
     }
     for (int i = 0; i < st->n_deferred_frees; ++i) {
-        if (st->deferred_frees[i].dev_ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(st->deferred_frees[i].dev_ptr);
+        if (dev_free_ok && st->deferred_frees[i].dev_ptr) (void)st->cu.cuMemFree_v2(st->deferred_frees[i].dev_ptr);
         st->deferred_frees[i].dev_ptr = 0;
     }
     st->n_deferred_frees = 0;
+    rt_cuda_free_deferred_private_ws_chunks(st, dev_free_ok);
     st->live_cgraph_count = 0;
 }
 

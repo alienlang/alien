@@ -16234,7 +16234,14 @@ static void rt_cuda_rl_teardown(void *vp) {
     RtState *st = (RtState *)vp;
     if (!st || !st->cu.rl_ctx) return;
     RtRlCtx *cx = (RtRlCtx *)st->cu.rl_ctx;
-    if (cx->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (cx->mod) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(cx->mod);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+        }
+    }
     free(cx);
     st->cu.rl_ctx = NULL;
     st->cu.rl_teardown = NULL;

@@ -20030,9 +20030,17 @@ static void rt_flx_teardown(void *vst) {
         if (p->la) lt->layout_destroy(p->la);
         if (p->op) lt->op_destroy(p->op);
     }
-    if (fx->scratch) st->cu.cuMemFree_v2(fx->scratch);
-    if (fx->attn_mod) st->cu.cuModuleUnload(fx->attn_mod);
-    if (fx->mod) st->cu.cuModuleUnload(fx->mod);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cu_ok && fx->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(fx->scratch);
+    if (fx->attn_mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(fx->attn_mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)fx->attn_mod);
+    }
+    if (fx->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(fx->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)fx->mod);
+    }
     free(fx);
     st->cu.flux = NULL;
     st->cu.flux_teardown = NULL;

@@ -172,16 +172,21 @@ static bool rt_hr_eligible(RtState *st, const RtDistGroup *pg, const RtSlot *in,
 
 /* Releases a channel's mapping, registration, stream and events (its streams are idle). */
 static void rt_hr_free(RtState *st, RtHrChan *c) {
-    bool cuda_ok = st->cu.loaded && !st->poisoned;
-    if (cuda_ok && c->dn) (void)st->cu.cuStreamSynchronize(c->dn);
-    if (c->reg) (void)g_osg.cuMemHostUnregister(c->map);
-    if (c->map) munmap(c->map, c->bytes);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (cuda_ok && c->dn && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(c->dn);
+    if (cuda_ok && c->reg && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->map);
+    /* Keep still-CUDA-registered host mappings mapped under stuck capture to avoid GPU DMA page faults. */
+    if (c->map && (!c->reg || !cap_blocked)) munmap(c->map, c->bytes);
     if (c->linked) shm_unlink(c->shm_name);
-    if (cuda_ok && c->ev_in) (void)st->cu.cuEventDestroy_v2(c->ev_in);
-    if (cuda_ok && c->ev_out) (void)st->cu.cuEventDestroy_v2(c->ev_out);
-    if (cuda_ok && c->dn) (void)st->cu.cuStreamDestroy_v2(c->dn);
-    if (cuda_ok && c->scratch) (void)st->cu.cuMemFree_v2(c->scratch);
-    if (c->stage) (void)g_osg.cuMemFreeHost(c->stage);
+    if (cuda_ok && c->ev_in && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_in);
+    if (cuda_ok && c->ev_out && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(c->ev_out);
+    if (cuda_ok && c->dn && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(c->dn);
+    if (cuda_ok && c->scratch && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->scratch);
+    if (c->stage) {
+        if (cuda_ok && g_osg.cuMemFreeHost) (void)g_osg.cuMemFreeHost(c->stage);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(c->stage);
+    }
     memset(c, 0, sizeof(*c));
 }
 

@@ -50,8 +50,11 @@ static void rt_jba_shutdown(RtState *st) {
     RtJbaState *s = st->jba_state;
     if (!s) return;
     /* Normal RPCs leave no launches in flight. If FFI could not bind this
-     * context for teardown, cu.loaded is false and only host metadata is freed. */
-    if (st->cu.loaded && s->offsets) (void)st->cu.cuMemFree_v2(s->offsets);
+     * context for teardown or capture exit is unconfirmed, only host metadata is freed. */
+    if (st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && s->offsets &&
+        st->cu.cuMemFree_v2) {
+        (void)st->cu.cuMemFree_v2(s->offsets);
+    }
     rt_cuda_jag_bmm_attn_free(st, &s->engine);
     free(s);
     st->jba_state = NULL;

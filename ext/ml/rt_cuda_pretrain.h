@@ -28484,13 +28484,18 @@ static void rt_cuda_pretrain_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtPretrainCtx *cx = (RtPretrainCtx *)st->cu.pretrain;
     if (!cx) return;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int i = 0; i < cx->n_part; ++i) {
-        if (st->cu.loaded && cx->part[i].ptr && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->part[i].ptr);
-        if (st->cu.loaded && cx->part[i].gptr && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->part[i].gptr);
+        if (cu_ok && cx->part[i].ptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cx->part[i].ptr);
+        if (cu_ok && cx->part[i].gptr && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cx->part[i].gptr);
     }
     for (int i = 0; i < cx->n_gretired; ++i)
-        if (st->cu.loaded && cx->gretired[i] && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->gretired[i]);
-    if (st->cu.loaded && cx->mod) st->cu.cuModuleUnload(cx->mod);
+        if (cu_ok && cx->gretired[i] && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(cx->gretired[i]);
+    if (cx->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(cx->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+    }
     free(cx);
     st->cu.pretrain = NULL;
     st->cu.pretrain_teardown = NULL;

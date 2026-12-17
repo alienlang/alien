@@ -604,6 +604,8 @@ static bool rt_l3pp_rowpar(RtLlama3Call c, RtLlama3Model *m, int i, int w, CUdev
 static void rt_l3pp_close(RtState *st, RtLlama3Model *m) {
     RtL3pp *p = m->pp;
     if (!p) return;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int i = 0; p->rp && i < p->per; i++)
         for (int r = 0; r < p->W; r++) {
             rt_llama3_free_matrix(st, &p->rp[i].o[r]);
@@ -611,9 +613,16 @@ static void rt_l3pp_close(RtState *st, RtLlama3Model *m) {
         }
     CUdeviceptr bufs[] = {p->part, p->shard_in, p->recs, p->staging, p->rstaging};
     for (size_t b = 0; b < sizeof(bufs) / sizeof(bufs[0]); b++) rt_llama3_free(st, bufs[b]);
-    for (int e = 0; e < 3; e++)
-        if (p->ev[e]) (void)st->cu.cuEventDestroy_v2(p->ev[e]);
-    if (p->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(p->mod);
+    for (int e = 0; e < 3; e++) {
+        if (p->ev[e]) {
+            if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(p->ev[e]);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)p->ev[e]);
+        }
+    }
+    if (p->mod) {
+        if (cu_ok && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(p->mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)p->mod);
+    }
     free(p->rp);
     free(p);
     m->pp = NULL;

@@ -812,24 +812,30 @@ static inline void rt_fx_preload(RtState *st) {
 /* Session teardown: frees the staging buffers and the module (called with the context current). */
 static void rt_fx_shutdown(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded) return;
-    if (g_fx.dbuf && st->cu.cuMemFree_v2 && !st->poisoned) (void)st->cu.cuMemFree_v2(g_fx.dbuf);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    bool can_cu = !st->poisoned && !cap_blocked;
+    if (g_fx.dbuf && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.dbuf);
     for (int i = 0; i < g_fx.n_retired; ++i) {
-        if (g_fx.retired[i] && st->cu.cuMemFree_v2 && !st->poisoned) (void)st->cu.cuMemFree_v2(g_fx.retired[i]);
+        if (g_fx.retired[i] && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.retired[i]);
         g_fx.retired[i] = 0;
     }
     g_fx.n_retired = 0;
-    if (g_fx.preconn && st->cu.cuMemFree_v2 && !st->poisoned) (void)st->cu.cuMemFree_v2(g_fx.preconn);
+    if (g_fx.preconn && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.preconn);
     g_fx.preconn = 0;
-    if (g_fx.adbuf && st->cu.cuMemFree_v2 && !st->poisoned) (void)st->cu.cuMemFree_v2(g_fx.adbuf);
+    if (g_fx.adbuf && st->cu.cuMemFree_v2 && can_cu) (void)st->cu.cuMemFree_v2(g_fx.adbuf);
     g_fx.adbuf = 0;
-    if (g_fx.vd_host && g_fx.cuMemFreeHost) (void)g_fx.cuMemFreeHost(g_fx.vd_host);
+    if (g_fx.vd_host) {
+        if (g_fx.cuMemFreeHost && can_cu) (void)g_fx.cuMemFreeHost(g_fx.vd_host);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_fx.vd_host);
+    }
     g_fx.vd_host = NULL;
     g_fx.vd_dev = 0;
     g_fx.dbuf = 0;
     g_fx.dbuf_bytes = 0;
     if (g_fx.hbuf) {
         if (g_fx.hbuf_pinned) {
-            if (g_fx.cuMemFreeHost) (void)g_fx.cuMemFreeHost(g_fx.hbuf);
+            if (g_fx.cuMemFreeHost && can_cu) (void)g_fx.cuMemFreeHost(g_fx.hbuf);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_fx.hbuf);
         } else {
             free(g_fx.hbuf);
         }
@@ -837,7 +843,10 @@ static void rt_fx_shutdown(RtState *st) {
     }
     g_fx.hbuf_mapped = false;
     g_fx.hbuf_dev = 0;
-    if (g_fx.mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(g_fx.mod);
+    if (g_fx.mod) {
+        if (st->cu.cuModuleUnload && can_cu) (void)st->cu.cuModuleUnload(g_fx.mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)g_fx.mod);
+    }
     g_fx.mod = NULL;
     g_fx.mod_tried = false;
 }

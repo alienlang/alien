@@ -10019,11 +10019,18 @@ static bool rt_moe_sync_ok(RtState *st, CUresult status, const char *operation, 
 }
 
 static void rt_moe_batch_free(RtState *st, RtMoeBatch *batch) {
-    if (batch->pending) (void)st->cu.cuEventSynchronize(batch->consumed);
-    if (batch->consumed) st->cu.cuEventDestroy_v2(batch->consumed);
-    if (batch->uploaded) st->cu.cuEventDestroy_v2(batch->uploaded);
-    if (batch->device) st->cu.cuMemFree_v2(batch->device);
-    if (batch->host) batch->host_free(batch->host);
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool can_cu = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    if (can_cu) {
+        if (batch->pending && batch->consumed && st->cu.cuEventSynchronize)
+            (void)st->cu.cuEventSynchronize(batch->consumed);
+        if (batch->consumed && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(batch->consumed);
+        if (batch->uploaded && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(batch->uploaded);
+        if (batch->device && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(batch->device);
+        if (batch->host && batch->host_free) (void)batch->host_free(batch->host);
+    } else if (cap_blocked && batch->host) {
+        (void)rt_cublas_defer_stuck_handle(batch->host);
+    }
     *batch = (RtMoeBatch){.probed = true};
 }
 
@@ -10136,7 +10143,14 @@ static void rt_moe_shutdown(RtState *st) {
     RtCudaMoe *ctx = st->cu.moe;
     if (!ctx) return;
     rt_moe_batch_free(st, &ctx->batch);
-    if (ctx->module) st->cu.cuModuleUnload(ctx->module);
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (ctx->module) {
+        if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(ctx->module);
+        } else if (cap_blocked) {
+            (void)rt_cublas_defer_stuck_handle((void *)ctx->module);
+        }
+    }
     free(ctx);
     st->cu.moe = NULL;
 }

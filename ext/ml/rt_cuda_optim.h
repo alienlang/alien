@@ -1809,19 +1809,27 @@ static void rt_cuda_optim_ctx_free(void *p) {
     RtOptimCtx *cx = (RtOptimCtx *)p;
     if (!cx) return;
     RtState *st = cx->st;
+    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool cu_ok = st && st->cu.loaded && !st->poisoned && !cap_blocked;
     for (int i = 0; i < RT_OPTIM_MAX_LISTS; ++i) {
         RtOptimList *l = &cx->lists[i];
-        if (l->desc_dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(l->desc_dev);
+        if (cu_ok && l->desc_dev && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(l->desc_dev);
         if (l->in_use) rt_optim_list_reset(l);
     }
     for (int i = 0; i < cx->n_zombies; ++i) {
-        if (cx->zombies[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->zombies[i].dev);
+        if (cu_ok && cx->zombies[i].dev && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->zombies[i].dev);
     }
-    if (cx->multi_step_dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->multi_step_dev);
-    if (cx->train.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->train.mod);
-    if (cx->topt.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->topt.mod);
+    if (cu_ok && cx->multi_step_dev && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->multi_step_dev);
+    if (cx->train.mod) {
+        if (cu_ok && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->train.mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->train.mod);
+    }
+    if (cx->topt.mod) {
+        if (cu_ok && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->topt.mod);
+        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)cx->topt.mod);
+    }
     for (int i = 0; i < RT_TRAIN_MAX_LISTS; ++i) {
-        if (cx->tspans[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->tspans[i].dev);
+        if (cu_ok && cx->tspans[i].dev && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->tspans[i].dev);
         free(cx->tspans[i].recs);
     }
     free(cx->zombies);

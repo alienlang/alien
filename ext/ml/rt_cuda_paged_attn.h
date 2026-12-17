@@ -31,9 +31,11 @@
  * (B, H, max_blocks_per_seq); the real per-sequence context lengths are read
  * on-device, so a captured decode step can be replayed for growing
  * context_lens / slot_mapping (updated in place via COPY_INTO) without
- * re-capture. The split-KV workspace is grow-only and never freed while the
- * session lives (retired buffers are kept until teardown), so captured graphs
- * never reference freed memory.
+ * re-capture. Eager launches use per-stream scratch reclaimed deterministically
+ * on STREAM_FREE (and at teardown); captured graphs allocate graph- and
+ * capture-stream-private scratch tracked in cg->private_ws and deferred in
+ * O(1) chunk-splicing during capture, or freed directly in O(count) outside
+ * capture on CGRAPH_FREE, capture abort, or shutdown so replays never alias or UAF.
  *
  * RPC verbs (rt_cuda_paged_attn_try_dispatch):
  *   PAGED_KV_WRITE k_new v_new k_cache v_cache slot_mapping H_kv D block_size
@@ -1270,7 +1272,7 @@ typedef struct {
     CUfunction fn_reduce_bf16;
     CUmodule dec_mod[RT_PA_NVAR];
     CUfunction dec_fn[RT_PA_NVAR];
-    RtPaStreamWs sws[RT_MAX_STREAMS + 1];
+    RtPaStreamWs sws[RT_MAX_STREAMS + 4];
     int n_sws;
     int num_sms;
 } RtPagedAttnState;
@@ -1284,12 +1286,19 @@ typedef struct {
 static void rt_cuda_paged_attn_teardown(RtState *st) {
     RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
     if (!pa) return;
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
     if (st->cu.loaded) {
         for (int i = 0; i < RT_PA_NVAR; ++i) {
-            if (pa->dec_mod[i]) st->cu.cuModuleUnload(pa->dec_mod[i]);
+            if (pa->dec_mod[i]) {
+                if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(pa->dec_mod[i]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)pa->dec_mod[i]);
+            }
         }
-        if (pa->base_mod) st->cu.cuModuleUnload(pa->base_mod);
-        if (st->cu.cuMemFree_v2) {
+        if (pa->base_mod) {
+            if (!cap_blocked && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(pa->base_mod);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)pa->base_mod);
+        }
+        if (st->cu.cuMemFree_v2 && !cap_blocked) {
             for (int s = 0; s < pa->n_sws; ++s) {
                 if (pa->sws[s].ws) st->cu.cuMemFree_v2(pa->sws[s].ws);
             }
@@ -1397,61 +1406,43 @@ static CUfunction rt_pa_ensure_decode(RtState *st, RtPagedAttnState *pa, int bf1
     return fn;
 }
 
-/* True while stream s can still receive work: the session stream, the S11 default/comm streams or
- * a live user stream. STREAM_FREE synchronizes a stream before destroying it. */
-static bool rt_pa_stream_live(const RtState *st, CUstream s) {
-    if (s == st->cu.stream) return true;
-    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
-    if (!ss) return false;
-    if (s == ss->default_stream || (ss->has_comm_stream && s == ss->comm_stream)) return true;
-    for (int i = 0; i < RT_MAX_STREAMS; ++i) {
-        if (ss->stream_used[i] && ss->streams[i] == s) return true;
-    }
-    return false;
-}
-
-static size_t rt_pa_ws_capacity(size_t need) {
-    size_t alloc = (size_t)1 << 20;
-    while (alloc < need && alloc <= SIZE_MAX / 2u) alloc *= 2u;
-    return alloc < need ? need : alloc;
-}
-
-/* Graph-private split-KV scratch: distinct per captured graph so concurrent replays on
- * different streams never race, and automatically freed on CGRAPH_FREE or capture abort. */
-static CUdeviceptr rt_pa_capture_ws(RtState *st, int gid, CudaPoolEntry *ws, size_t need) {
-    if (ws->dev_ptr && need <= ws->alloc_bytes) return ws->dev_ptr;
-    RtCudaGraph *cg = &st->cgraphs[gid];
-    size_t capacity = rt_pa_ws_capacity(need);
-    if (!st->cu.cuThreadExchangeStreamCaptureMode || !rt_cgraph_pin(st, gid, 0, capacity)) return 0;
-    CUdeviceptr ptr = 0;
-    if (rt_cuda_mem_alloc_cap_safe(st, &ptr, capacity) != CUDA_SUCCESS || !ptr) {
-        size_t exact = rt_cuda_align_alloc(need);
-        if (exact >= capacity || rt_cuda_mem_alloc_cap_safe(st, &ptr, exact) != CUDA_SUCCESS || !ptr) {
-            cg->n_pinned_pool--;
-            return 0;
+/* Deterministic STREAM_FREE hook: immediately releases eager scratch owned by a destroyed stream. */
+static CUresult rt_cuda_paged_attn_on_stream_free(RtState *st, CUstream stream) {
+    if (!st || !stream || !st->cu.paged_attn) return CUDA_SUCCESS;
+    RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
+    CUresult first_err = CUDA_SUCCESS;
+    for (int s = 0; s < pa->n_sws;) {
+        if (pa->sws[s].stream != stream) {
+            ++s;
+            continue;
         }
-        capacity = exact;
+        if (pa->sws[s].ws && st->cu.loaded && st->cu.cuMemFree_v2) {
+            CUresult r = st->cu.cuMemFree_v2(pa->sws[s].ws);
+            if (r != CUDA_SUCCESS) {
+                st->poisoned = true;
+                if (first_err == CUDA_SUCCESS) first_err = r;
+            }
+        }
+        pa->sws[s] = pa->sws[--pa->n_sws];
     }
-    *ws = (CudaPoolEntry){ .dev_ptr = ptr, .alloc_bytes = capacity };
-    cg->pinned_pool[cg->n_pinned_pool - 1] = *ws;
-    st->cuda_allocs++;
-    return ptr;
+    return first_err;
 }
 
 static bool rt_pa_reclaim_dead_streams(RtState *st, RtPagedAttnState *pa) {
     for (int s = 0; s < pa->n_sws;) {
         RtPaStreamWs *sw = &pa->sws[s];
-        if (rt_pa_stream_live(st, sw->stream)) {
+        if (rt_stream_is_live(st, sw->stream)) {
             ++s;
             continue;
         }
-        if (sw->ws && st->cu.cuMemFree_v2(sw->ws) != CUDA_SUCCESS) return false;
+        CUdeviceptr p = sw->ws;
         *sw = pa->sws[--pa->n_sws];
+        if (p && st->cu.cuMemFree_v2(p) != CUDA_SUCCESS) return false;
     }
     return true;
 }
 
-/* Per-stream eager scratch + graph-private capture scratch (zero cross-stream/cross-graph aliasing). */
+/* Per-stream eager scratch + per-(graph, capture_stream) capture scratch (zero aliasing). */
 static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) {
@@ -1463,8 +1454,11 @@ static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t nee
             }
         }
         CUdeviceptr ptr = (gid > 0 && gid < RT_MAX_CGRAPHS)
-            ? rt_pa_capture_ws(st, gid, &st->cgraphs[gid].paged_attn_ws, need) : 0;
-        if (!ptr) rt_pa_set_err(errcode, "ERR_OOM", errbuf, errsz, "paged attention graph workspace unavailable");
+            ? rt_cg_capture_stream_ws(st, gid, &st->cgraphs[gid].paged_attn_ws, st->cu.stream, need) : 0;
+        if (!ptr) {
+            rt_pa_set_err(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM",
+                          errbuf, errsz, "paged attention graph workspace unavailable");
+        }
         return ptr;
     }
     RtPaStreamWs *sw = NULL;
@@ -1494,7 +1488,7 @@ static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t nee
         sw->ws = 0;
         sw->ws_bytes = 0;
     }
-    size_t alloc = rt_pa_ws_capacity(need);
+    size_t alloc = rt_cg_ws_capacity(need);
     CUdeviceptr ptr = 0;
     if (st->cu.cuMemAlloc_v2(&ptr, alloc) != CUDA_SUCCESS || !ptr) {
         alloc = need;
@@ -1541,8 +1535,7 @@ static bool rt_pa_make_plan(int bf16, int B, int Hq, int Hkv, int D, int mbps, i
         int64_t np_want = wave / units;
         if (np_want < 1) np_want = 1;
         int64_t pb = (mbps + np_want - 1) / np_want;
-        int64_t min_pb = (units <= 16) ? 8 : 8;
-        if (pb < min_pb) pb = min_pb;
+        if (pb < 8) pb = 8;
         PB = (int)pb;
     } else if (bf16) {
         int64_t wave = (int64_t)5 * num_sms;

@@ -258,7 +258,14 @@ static void rt_cuda_cast_unbind(RtState *st) {
         }
     }
     pthread_mutex_unlock(&g_rt_cuda_cast_mu);
-    if (mod && st->cu.loaded && st->cu.cuModuleUnload) st->cu.cuModuleUnload(mod);
+    if (mod) {
+        bool can_cu = st && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck;
+        if (can_cu && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(mod);
+        } else if (st && (st->cu.is_capturing || st->cu.capture_stuck)) {
+            (void)rt_cublas_defer_stuck_handle((void *)mod);
+        }
+    }
 }
 
 /* Runs one f32 / bf16 / f16 cast of n elements from in_p into out_p on the session stream.

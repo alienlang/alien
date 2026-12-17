@@ -5836,8 +5836,12 @@ static void rt_cuda_rq_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     if (!st || !st->cu.rq_state) return;
     RtRqState *rq = (RtRqState *)st->cu.rq_state;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && rq->mod && st->cu.cuModuleUnload) {
+    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && !st->poisoned && !cap_blocked &&
+        rq->mod && st->cu.cuModuleUnload) {
         (void)st->cu.cuModuleUnload(rq->mod);
+    } else if (cap_blocked && rq->mod) {
+        (void)rt_cublas_defer_stuck_handle((void *)rq->mod);
     }
     free(rq);
     st->cu.rq_state = NULL;

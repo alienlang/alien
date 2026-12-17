@@ -286,6 +286,53 @@ static void rt_dist_graph_note_abort(int gid) {
     rt_dg_set_pending(known ? dg->pg : dg->try_pg, known ? dg->gen : dg->try_gen);
 }
 
+/* Capture-safe peer-abort helper for stuck captures: when capture exit is unconfirmed and the
+ * session is poisoned, no later CGRAPH_END can run to join peers. Abort TCP ring fds and the
+ * NCCL communicator via ncclCommAbort (never blocking ncclCommDestroy, without enqueueing
+ * new CUDA stream work) so peer ranks fail promptly instead of hanging until timeout. */
+static void rt_dist_graph_abort_pg_stuck(int pg_id, uint64_t gen) {
+    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return;
+    if (g_dg_pending.on && g_dg_pending.pg == pg_id) {
+        g_dg_pending.on = false;
+    }
+    RtDistGroup *pg = &g_dist_groups[pg_id];
+    if (!pg->active || g_dist_close_gen[pg_id] != gen) return;
+    rt_dist_abort_group(pg);
+    if (pg->is_nccl && pg->nccl_comm) {
+        ncclResult_t (*fn_abort)(ncclComm_t) =
+            g_nccl.ncclCommAbort ? g_nccl.ncclCommAbort : g_nccl_p2p.ncclCommAbort;
+        if (!fn_abort) {
+            rt_nccl_p2p_resolve(NULL);
+            fn_abort = g_nccl_p2p.ncclCommAbort;
+        }
+        if (fn_abort) {
+            (void)fn_abort(pg->nccl_comm);
+            pg->nccl_comm = NULL;
+        }
+    }
+}
+
+static void rt_dist_graph_abort_stuck(int gid) {
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
+    RtDistGraph *dg = &g_dgraph[gid];
+    if (dg->pg >= 0 && (dg->n > 0 || dg->declared)) {
+        rt_dist_graph_abort_pg_stuck(dg->pg, dg->gen);
+    }
+    if (dg->try_pg >= 0) {
+        rt_dist_graph_abort_pg_stuck(dg->try_pg, dg->try_gen);
+    }
+    for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
+        if (dg->used & (1u << g)) {
+            rt_dist_graph_abort_pg_stuck(g, dg->used_gen[g]);
+        }
+    }
+    dg->pg = -1;
+    dg->try_pg = -1;
+    dg->declared = false;
+    dg->n = 0;
+    dg->used = 0;
+}
+
 /* C4 (review MEDIUM-2): true for a collective (or comm-lane) verb issued while an aborted capture's peers are still
  * capturing (g_dg_pending, no capture open on this rank): it is refused locally until CGRAPH_END / CGRAPH_BEGIN. */
 static inline bool rt_dist_graph_pending_refuses(const RtState *st, const char *verb) {
