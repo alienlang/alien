@@ -2175,45 +2175,45 @@
       ((94 95 96 97 98 152 168 180) (xav-zero-guard-skip-xmm imap s (fx- k 1)))
       (else k))))
 
-;; Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
-;; guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
-;; fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
-;; r == imm on ZF=1; 64-bit `(31 r imm)` (`and r, imm`) and `(25|26|27 r s)` (`or/and/xor r, s`) leave the written
-;; r == 0 on ZF=1 without constraining prior copies (`copies-p` nil); `(140 cc r) (141 r)` (setcc + movzx, with optional
-;; pure flag-preserving XMM ops before the jcc) leave r == 0 where cc is false (fallthrough of cc, target of neg(cc)).
+;; Zero-equality guard shape ending at jcc `i0` in `[s, ...)`: `(values r pol copies-p)` with guarded reg `r` (-1 if
+;; none), ZF=1 jcc polarity `pol` ("e": target, "ne": fallthrough), and whether prior copies share the proof (`copies-p`).
+;; `(28 r r)` / `(10 r imm)` prove r==0 or r==imm; 64-bit ALU/neg `(11|12|31|32|33 r imm)`, `(23..27 r s)`, `(61 r)` and
+;; shifts `(34..36 r 1..63)` leave r==0 with `copies-p` nil; `(140 cc r) (141 r)` leave r==0 where cc is false.
 (def- xav-zero-guard-shape ((imap xai-inst-vec) (s i64) (i0 i64)) -> (values i64 str bool)
   (let ((k (xav-zero-guard-skip-xmm imap s (fx- i0 1))))
-    (if (fx< k s)
-      (values -1 "" nil)
-      (let* ((cc0 (nth 1 (at imap i0))) (ins1 (at imap k)) (op1 (car ins1)))
-        (cond
-          ((and (fx= op1 28) (numberp (nth 1 ins1)) (equal (nth 1 ins1) (nth 2 ins1))) (values (nth 1 ins1) cc0 t))
-          ((and (fx= op1 10) (numberp (nth 1 ins1)) (numberp (nth 2 ins1)) (not (f64p (nth 2 ins1)))
-                (xav-i32-ok-p (nth 2 ins1)) (fx= (fxand (nth 2 ins1) 7) 0))
-           (values (nth 1 ins1) cc0 t))
-          ((and (fx= op1 31) (numberp (nth 1 ins1)) (numberp (nth 2 ins1)) (not (f64p (nth 2 ins1)))
-                (xav-i32-ok-p (nth 2 ins1)))
-           (values (nth 1 ins1) cc0 nil))
-          ((and (or (fx= op1 25) (fx= op1 26) (fx= op1 27))
-                (xav-reg-ok-p (nth 1 ins1)) (xav-reg-ok-p (nth 2 ins1)))
-           (values (nth 1 ins1) cc0 nil))
-          ((and (fx= op1 141) (numberp (nth 1 ins1)) (fx>= (fx- k 1) s))
-           (let ((ins2 (at imap (fx- k 1))) (r (nth 1 ins1)))
-             (cond
-               ((not (and (fx= (car ins2) 140) (stringp (nth 1 ins2)) (equal (nth 2 ins2) r))) (values -1 "" nil))
-               ((equal cc0 (nth 1 ins2)) (values r "ne" nil))
-               ((equal cc0 (xav-cc-neg (nth 1 ins2))) (values r "e" nil))
-               (t (values -1 "" nil)))))
-          ((and (fx= op1 140) (stringp (nth 1 ins1)) (numberp (nth 2 ins1)) (fx>= (fx- k 2) s))
-           (let ((ins2 (at imap (fx- k 1))) (ins3 (at imap (fx- k 2))) (r (nth 2 ins1)))
-             (cond
-               ((not (and (or (fx= (car ins2) 10) (fx= (car ins2) 22))
-                          (fx= (car ins3) 163) (equal (nth 1 ins3) r) (equal (nth 2 ins3) r)))
-                (values -1 "" nil))
-               ((equal cc0 (nth 1 ins1)) (values r "ne" nil))
-               ((equal cc0 (xav-cc-neg (nth 1 ins1))) (values r "e" nil))
-               (t (values -1 "" nil)))))
-          (t (values -1 "" nil)))))))
+    (if (fx< k s) (values -1 "" nil)
+      (let* ((cc0 (nth 1 (at imap i0))) (ins1 (at imap k)) (op1 (car ins1)) (r1 (nth 1 ins1)))
+        (case op1
+          (28 (if (and (xav-reg-ok-p r1) (equal r1 (nth 2 ins1))) (values r1 cc0 t) (values -1 "" nil)))
+          (10 (if (and (xav-reg-ok-p r1) (xav-i32-ok-p (nth 2 ins1)) (fx= (fxand (nth 2 ins1) 7) 0))
+                (values r1 cc0 t) (values -1 "" nil)))
+          ((11 12 31 32 33) (if (and (xav-reg-ok-p r1) (xav-i32-ok-p (nth 2 ins1))) (values r1 cc0 nil) (values -1 "" nil)))
+          ((23 24 25 26 27) (if (and (xav-reg-ok-p r1) (xav-reg-ok-p (nth 2 ins1))) (values r1 cc0 nil) (values -1 "" nil)))
+          (61 (if (xav-reg-ok-p r1) (values r1 cc0 nil) (values -1 "" nil)))
+          ((34 35 36)
+           (if (and (xav-reg-ok-p r1) (fixnump (nth 2 ins1)) (fx>= (nth 2 ins1) 1) (fx<= (nth 2 ins1) 63))
+             (values r1 cc0 nil) (values -1 "" nil)))
+          (141
+           (if (and (numberp r1) (fx>= (fx- k 1) s))
+             (let ((ins2 (at imap (fx- k 1))))
+               (cond
+                 ((not (and (fx= (car ins2) 140) (stringp (nth 1 ins2)) (equal (nth 2 ins2) r1))) (values -1 "" nil))
+                 ((equal cc0 (nth 1 ins2)) (values r1 "ne" nil))
+                 ((equal cc0 (xav-cc-neg (nth 1 ins2))) (values r1 "e" nil))
+                 (t (values -1 "" nil))))
+             (values -1 "" nil)))
+          (140
+           (if (and (stringp r1) (numberp (nth 2 ins1)) (fx>= (fx- k 2) s))
+             (let ((ins2 (at imap (fx- k 1))) (ins3 (at imap (fx- k 2))) (r (nth 2 ins1)))
+               (cond
+                 ((not (and (or (fx= (car ins2) 10) (fx= (car ins2) 22))
+                            (fx= (car ins3) 163) (equal (nth 1 ins3) r) (equal (nth 2 ins3) r)))
+                  (values -1 "" nil))
+                 ((equal cc0 r1) (values r "ne" nil))
+                 ((equal cc0 (xav-cc-neg r1)) (values r "e" nil))
+                 (t (values -1 "" nil))))
+             (values -1 "" nil)))
+          (else (values -1 "" nil)))))))
 
 ;; Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
 ;; `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, `(31 r imm)` leaving the written
