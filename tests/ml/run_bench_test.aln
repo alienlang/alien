@@ -253,6 +253,188 @@
     (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--bogus")) 2 "unknown argument: --bogus")
     t))
 
+;; Builds a minimal valid Alien fused JSON fixture for merge_a100_recsys.aln tests.
+(def- merge-aln-json ((km i64) (ks i64) (m-bk i64) (s-bk i64)) -> str
+  (cat "{\"windows\":15,\"k_model\":" (str km) ",\"k_seq\":" (str ks) ",\"rows\":["
+       "{\"name\":\"dlrm_b4096_infer_f32\",\"family\":\"dlrm\",\"mode\":\"infer\",\"dtype\":\"f32\",\"alien_us\":100.0,\"batch_k\":" (str m-bk) "},"
+       "{\"name\":\"seq_colsum_bf16\",\"family\":\"seq_ops\",\"mode\":\"kernel\",\"dtype\":\"bf16\",\"alien_us\":36.0,\"batch_k\":" (str s-bk) "}]}\n"))
+
+;; Builds a minimal valid PyTorch fused or parity JSON fixture for merge_a100_recsys.aln tests.
+(def- merge-pt-json ((km i64) (ks i64) (m-bk i64) (s-bk i64) (tf32 str) (pstat str)
+                     (pl2 str) (seq-l2 str) (modes-json str)) -> str
+  (cat "{\"torch_version\":\"2.8.0\",\"cuda_driver_version\":\"580.126.09\",\"gpu\":\"NVIDIA PG509-210\","
+       "\"vram_gib\":79,\"compute_cap\":\"8.0\",\"sm_arch\":\"sm_80\",\"tf32_enabled\":" tf32 ","
+       "\"windows\":15,\"k_model\":" (str km) ",\"k_seq\":" (str ks) ",\"rows\":["
+       "{\"name\":\"dlrm_b4096_infer_f32\",\"family\":\"dlrm\",\"mode\":\"infer\",\"dtype\":\"f32\","
+       "\"pytorch_us\":150.0,\"pytorch_modes\":" modes-json ",\"batch_k\":" (str m-bk) ","
+       "\"parity_status\":\"" pstat "\",\"parity_rel_l2\":" pl2 ",\"parity_max_abs\":1.0e-7},"
+       "{\"name\":\"seq_colsum_bf16\",\"family\":\"seq_ops\",\"mode\":\"kernel\",\"dtype\":\"bf16\","
+       "\"pytorch_us\":40.0,\"pytorch_modes\":" modes-json ",\"batch_k\":" (str s-bk) ","
+       "\"parity_status\":\"" pstat "\",\"parity_rel_l2\":" seq-l2 ",\"parity_max_abs\":1.0e-4}]}\n"))
+
+;; Builds a minimal interleaved JSON fixture with configurable mode map and parity_max_rel.
+(def- merge-int-json ((modes-json str) (pmr str)) -> str
+  (cat "{\"results\":[{\"name\":\"dlrm_b32_infer_f32\",\"alien_us\":58.0,\"pytorch_us\":" modes-json
+       ",\"parity\":\"PASS\",\"parity_max_rel\":" pmr "}]}\n"))
+
+;; Runs merge_a100_recsys.aln compiled binary and asserts non-zero failure containing needle.
+(def- expect-merge-fail ((dir str) (bin str) (args (list str)) (needle str)) -> bool !exec
+  (let ((res (invoke dir bin nil args)))
+    (if (and (not (fx= (at res 0) 0)) (s/contains (cat (at res 1) (at res 2)) needle))
+      t
+      (error (cat "merge_a100_recsys CLI: expected failure containing '" needle "', got " (format-sexp res))))))
+
+;; Verifies Sparse MoE arm-suffixed alias canonicalization + duplicate rejection and prov-extra fused metadata pinning.
+(def- test-merge-a100-recsys-r8 ((dir str) (mbin str) (aln-ok str) (pt-ok str) (int-ok1 str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pt-moe1 (sh/path-join dir "m_pt_moe1.json"))
+         (pt-moe2 (sh/path-join dir "m_pt_moe2.json"))
+         (pt-moedup (sh/path-join dir "m_pt_moedup.json"))
+         (par-seqtol (sh/path-join dir "m_par_seqtol.json"))
+         (prov-badgpu (sh/path-join dir "m_prov_badgpu.json"))
+         (prov-badptv (sh/path-join dir "m_prov_badptv.json"))
+         (prov-notf32 (sh/path-join dir "m_prov_notf32.json"))
+         (out-a (sh/path-join dir "m_out_a.json"))
+         (out-b (sh/path-join dir "m_out_b.json"))
+         (out-c (sh/path-join dir "m_out_c.json"))
+         (ms-std "{\"eager\":180.0,\"cudagraph\":150.0}"))
+    (sh/write-atomic pt-moe1
+      (merge-pt-json 10 50 10 50 "false" "PASS" "1.0e-7" "1.0e-5"
+        "{\"eager(sorted-moe)\":180.0,\"torch.compile(default)(sorted-moe)\":150.0}") 384)
+    (sh/write-atomic pt-moe2
+      (merge-pt-json 10 50 10 50 "false" "PASS" "1.0e-7" "1.0e-5"
+        "{\"eager(sorted-moe)\":180.0,\"compile_default(sorted-moe)\":150.0}") 384)
+    (sh/write-atomic pt-moedup
+      (merge-pt-json 10 50 10 50 "false" "PASS" "1.0e-7" "1.0e-5"
+        "{\"torch.compile(default)(sorted-moe)\":150.0,\"compile_default(sorted-moe)\":155.0}") 384)
+    (sh/write-atomic par-seqtol (merge-pt-json 1 1 1 1 "false" "PASS" "1.0e-7" "0.02" ms-std) 384)
+    (sh/write-atomic prov-badgpu "{\"hardware\":{\"fused_33_cells\":{\"gpu\":\"FAKE-GPU\"}}}\n" 384)
+    (sh/write-atomic prov-badptv "{\"software\":{\"pytorch_fused_33_cells\":\"9.9.9\"}}\n" 384)
+    (sh/write-atomic prov-notf32 "{\"software\":{\"pytorch_interleaved_10_cells_retained\":\"2.17.0a0\"}}\n" 384)
+    ;; Sol M1: arm-suffixed alias rename merges identically; duplicate arm-suffixed alias fails closed.
+    (let ((out-a2 (sh/path-join dir "m_out_a2.json")))
+      (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-moe1 "--interleaved" int-ok1
+                                         "--git-commit" "abc1234" "--date-utc" "2026-12-17T00:00:00Z" "--out" out-a))
+        0 "MERGED ")
+      (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-moe2 "--interleaved" int-ok1
+                                         "--git-commit" "abc1234" "--date-utc" "2026-12-17T00:00:00Z" "--out" out-a2))
+        0 "MERGED ")
+      (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-moe1 "--pytorch" pt-moe2 "--interleaved" int-ok1
+                                         "--git-commit" "abc1234" "--date-utc" "2026-12-17T00:00:00Z" "--out" out-b))
+        0 "MERGED ")
+      (let ((ta (sh/read-file-or out-a ""))
+            (ta2 (sh/read-file-or out-a2 ""))
+            (tb (sh/read-file-or out-b "")))
+        (if (and (equal ta ta2)
+                 (s/contains tb "\"torch.compile(default)(sorted-moe)\": 150.00")
+                 (s/contains tb "best-of-2 PyTorch modes: eager, torch.compile(default);")
+                 (s/contains ta "\"torch.compile(default)(sorted-moe)\": 150.00"))
+          t (error (cat "merge_a100_recsys CLI: Sparse MoE arm-suffixed alias mismatch: " tb)))))
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-moedup "--interleaved" int-ok1 "--out" out-c)
+      "duplicate canonical pytorch mode")
+    ;; Sol M2 + Opus L2: prov-extra contradicting fused gpu/torch_version fails; omitting tf32_enabled still emits it.
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                      "--provenance-extra" prov-badgpu "--out" out-c)
+      "contradicts pytorch passes")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                      "--provenance-extra" prov-badptv "--out" out-c)
+      "contradicts pytorch passes")
+    (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                       "--provenance-extra" prov-notf32 "--git-commit" "abc1234"
+                                       "--date-utc" "2026-12-17T00:00:00Z" "--out" out-c))
+      0 "MERGED ")
+    (let ((tc (sh/read-file-or out-c "")))
+      (if (and (s/contains tc "\"pytorch_fused_33_cells\": \"2.8.0\"")
+               (s/contains tc "\"pytorch_interleaved_10_cells_retained\": \"2.17.0a0\"")
+               (s/contains tc "\"tf32_enabled\": false"))
+        t (error (cat "merge_a100_recsys CLI: omitted tf32_enabled dropped fused software fields: " tc))))
+    ;; Opus L1: seq_colsum_bf16 uses 1e-3 f32-output parity tolerance (0.02 must fail closed).
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--parity" par-seqtol
+                                      "--interleaved" int-ok1 "--out" out-c)
+      "PASS parity row exceeds tolerance")
+    t))
+
+;; Compiles bench/ml/merge_a100_recsys.aln and pins positive/negative Sol M1/M2/L3 and Opus L1-L3 assertions.
+(def- test-merge-a100-recsys-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (resolve-alien-bin repo))
+         (mbin (sh/path-join dir "merge_a100_recsys_bin"))
+         (aln-ok (sh/path-join dir "m_aln_ok.json"))
+         (aln-badbk (sh/path-join dir "m_aln_badbk.json"))
+         (pt-ok (sh/path-join dir "m_pt_ok.json"))
+         (pt-tf32t (sh/path-join dir "m_pt_tf32t.json"))
+         (par-badtol (sh/path-join dir "m_par_badtol.json"))
+         (par-badmode (sh/path-join dir "m_par_badmode.json"))
+         (int-ok1 (sh/path-join dir "m_int_ok1.json"))
+         (int-ok2 (sh/path-join dir "m_int_ok2.json"))
+         (int-dup (sh/path-join dir "m_int_dup.json"))
+         (int-badtol (sh/path-join dir "m_int_badtol.json"))
+         (prov-null (sh/path-join dir "m_prov_null.json"))
+         (prov-ret (sh/path-join dir "m_prov_ret.json"))
+         (out-p (sh/path-join dir "m_out.json"))
+         (ms-std "{\"eager\":180.0,\"cudagraph\":150.0}"))
+    (if (null alien-bin) (error "benchmark CLI: could not locate alien binary to build merge_a100_recsys.aln") nil)
+    (let ((bres (sh/exec-in-dir repo nil
+                  (list alien-bin "-O1" "--lib-dir" "lib"
+                        "--file" "bench/ml/merge_a100_recsys.aln" "--bin" mbin) "")))
+      (if (not (fx= (at bres 0) 0))
+        (error (cat "benchmark CLI: failed to build merge_a100_recsys.aln: " (at bres 1) (at bres 2)))
+        nil))
+    (sh/write-atomic aln-ok (merge-aln-json 10 50 10 50) 384)
+    (sh/write-atomic aln-badbk (merge-aln-json 10 50 999 50) 384)
+    (sh/write-atomic pt-ok (merge-pt-json 10 50 10 50 "false" "PASS" "1.0e-7" "1.0e-5" ms-std) 384)
+    (sh/write-atomic pt-tf32t (merge-pt-json 10 50 10 50 "true" "PASS" "1.0e-7" "1.0e-5" ms-std) 384)
+    (sh/write-atomic par-badtol (merge-pt-json 1 1 1 1 "false" "PASS" "0.9" "1.0e-5" ms-std) 384)
+    (sh/write-atomic par-badmode (merge-pt-json 1 1 1 1 "false" "PASS" "1.0e-7" "1.0e-5" "{\"eager\":-5.0,\"cudagraph\":150.0}") 384)
+    (sh/write-atomic int-ok1 (merge-int-json "{\"eager\":200.0,\"compile\":60.0}" "1.0e-7") 384)
+    (sh/write-atomic int-ok2 (merge-int-json "{\"eager\":210.0,\"compile_reduce_overhead\":80.0}" "2.0e-7") 384)
+    (sh/write-atomic int-dup (merge-int-json "{\"eager\":200.0,\"compile\":55.0,\"compile_reduce_overhead\":100.0}" "1.0e-7") 384)
+    (sh/write-atomic int-badtol (merge-int-json "{\"eager\":200.0}" "0.9") 384)
+    (sh/write-atomic prov-null "{\"interleaved_retained\":null}\n" 384)
+    (sh/write-atomic prov-ret "{\"interleaved_retained\":\"retained verbatim 5-round median\"}\n" 384)
+    ;; Negative pins: Sol M1 (batch_k=999 vs k_model=10; malformed parity timing), Sol M2 (dup alias), Opus L1/L2.
+    (expect-merge-fail dir mbin (list "--alien" aln-badbk "--pytorch" pt-ok "--interleaved" int-ok1 "--out" out-p)
+      "row batch_k mismatch vs declared protocol")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--parity" par-badmode "--interleaved" int-ok1 "--out" out-p)
+      "invalid mode timing value")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-dup "--out" out-p)
+      "duplicate canonical pytorch mode")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--parity" par-badtol "--interleaved" int-ok1 "--out" out-p)
+      "PASS parity row exceeds tolerance")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-badtol "--out" out-p)
+      "PASS interleaved row exceeds tolerance")
+    (expect-merge-fail dir mbin (list "--alien" aln-ok "--pytorch" pt-ok "--pytorch" pt-tf32t "--interleaved" int-ok1 "--out" out-p)
+      "tf32_enabled mismatch")
+    ;; Positive pins: cross-pass alias canonicalization, tf32_enabled=true emission, dynamic modes, Sol L3 null vs valid retention.
+    (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-tf32t "--interleaved" int-ok1 "--interleaved" int-ok2
+                                       "--git-commit" "abc1234" "--date-utc" "2026-12-17T00:00:00Z" "--out" out-p))
+      0 "MERGED ")
+    (let ((txt1 (sh/read-file-or out-p "")))
+      (if (and (s/contains txt1 "\"tf32_enabled\": true")
+               (s/contains txt1 "\"torch.compile(reduce-overhead)\": 70.00")
+               (s/contains txt1 "for the 2 fused/sequence cells and 2 passes for the 1 interleaved PLAN_RUN cells")
+               (s/contains txt1 "best-of-2 PyTorch modes: cudagraph, eager;")
+               (not (s/contains txt1 "torch.compile(max-autotune-no-cudagraphs)")))
+        t (error (cat "merge_a100_recsys CLI: unexpected positive output (tf32/alias/counts): " txt1))))
+    (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                       "--provenance-extra" prov-null "--git-commit" "abc1234"
+                                       "--date-utc" "2026-12-17T00:00:00Z" "--out" out-p))
+      0 "MERGED ")
+    (let ((txt2 (sh/read-file-or out-p "")))
+      (if (and (s/contains txt2 "\"tf32_enabled\": false")
+               (s/contains txt2 "and 1 pass for the 1 interleaved PLAN_RUN cells")
+               (not (s/contains txt2 "retained 5-round median"))
+               (not (s/contains txt2 "\"interleaved_retained\"")))
+        t (error (cat "merge_a100_recsys CLI: null interleaved_retained leaked retention wording: " txt2))))
+    (expect (invoke dir mbin nil (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok1
+                                       "--provenance-extra" prov-ret "--git-commit" "abc1234"
+                                       "--date-utc" "2026-12-17T00:00:00Z" "--out" out-p))
+      0 "MERGED ")
+    (let ((txt3 (sh/read-file-or out-p "")))
+      (if (and (s/contains txt3 "and retained 5-round median for the 1 interleaved PLAN_RUN cells")
+               (not (s/contains txt3 "5 passes"))
+               (s/contains txt3 "\"interleaved_retained\": \"retained verbatim 5-round median\""))
+        t (error (cat "merge_a100_recsys CLI: valid interleaved_retained missing expected wording: " txt3))))
+    (test-merge-a100-recsys-r8 dir mbin aln-ok pt-ok int-ok1)))
+
 ;; Verifies CLI codes, fresh JSON, caller-relative paths, matching backends and scratch cleanup.
 (def- test-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((runner (sh/path-join repo "bench/ml/run_bench.sh"))
@@ -305,7 +487,8 @@
       (error "benchmark CLI: success did not publish fresh reports or leaked staged JSON"))
     (test-infer-and-skip dir runner env opts)
     (test-docs-updater-hook repo dir json stage)
-    (test-bench-infer-cli repo dir)))
+    (test-bench-infer-cli repo dir)
+    (test-merge-a100-recsys-cli repo dir)))
 
 ;; Runs the benchmark CLI checks and removes fixtures on all exits.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

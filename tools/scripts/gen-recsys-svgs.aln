@@ -97,7 +97,7 @@
          (wb (bar-w b mx)))
     (cat
       "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" label "</text>\n"
-      "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
+      "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"500\" fill=\"#57606a\">"
       "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-us a) "</tspan> vs "
       "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-us b) " " unit "</tspan></text>\n"
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
