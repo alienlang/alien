@@ -211,7 +211,7 @@
         (if (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))
           (join-child (at wd 1) p) ""))))
 
-  ;; Walk every lexical prefix of an output path via sys-lstat, rejecting any symlink ancestor/leaf, directory leaf, or missing parent.
+  ;; Walk every lexical prefix of an output path via sys-lstat, rejecting any symlink ancestor/leaf, directory/special leaf, or missing parent.
   (def- safe-pfx-loop ((stk (list str)) (segs (list str))) -> bool (!fs-ro !try)
     (if (null segs) t
       (let ((seg (car segs)) (rem (cdr segs)))
@@ -224,9 +224,9 @@
                  ((null st) (null rem))
                  (t (let ((fmt (fxand (at st 2) 61440)))
                       (cond
-                        ((fx= fmt 40960) nil)
                         ((fx= fmt 16384) (and (not (null rem)) (safe-pfx-loop (cons full stk) rem)))
-                        (t (null rem))))))))))))
+                        ((fx= fmt 32768) (null rem))
+                        (t nil)))))))))))
 
   ;; True when output path p is non-empty, control-byte-free, has no trailing '/' or '.'/'..' leaf, and traverses zero symlinks.
   (def out-path-safe-p ((p str)) -> bool (!fs-ro !try)
