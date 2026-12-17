@@ -3283,7 +3283,6 @@ func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, tcR15P any, o
 			[]any{16, 10, "rt_lib_err_active"},
 			[]any{25, 11, 10},
 			[]any{16, 10, "rt_lib_init_errbuf"},
-			[]any{31, 10, 255},
 			[]any{25, 11, 10},
 		},
 		nil,

@@ -2919,7 +2919,6 @@ def xa_ffi_cstr_emit_tramp(c_sym, flbl, params, ret_ty, tc_r15_p, on_err, l_cl0,
             [16, 10, "rt_lib_err_active"],
             [25, 11, 10],
             [16, 10, "rt_lib_init_errbuf"],
-            [31, 10, 255],
             [25, 11, 10]
         ],
         None

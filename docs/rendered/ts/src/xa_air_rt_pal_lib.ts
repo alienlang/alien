@@ -96,7 +96,12 @@ function xaAirRtPalLibLifecycleState(): unknown {
                 ]
               ]
             ],
-            [sym("$x4"), [sym("i64->ptr"), [sym("+"), sym("dst"), sym("i")]], 0n, 0n]
+            [
+              sym("if"),
+              [sym("=="), sym("i"), 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dst")], 0n, 0n],
+              [sym("$x4"), [sym("i64->ptr"), [sym("+"), sym("dst"), sym("i")]], 0n, 0n]
+            ]
           ]
         ]
       ]
@@ -1099,13 +1104,7 @@ function xaAirRtPalLibInitAndAttach(): unknown {
                           sym("progn"),
                           [sym("$x48"), [sym("sym-addr"), "rt_const_frozen"], 0n, 1n],
                           [sym("$x48"), [sym("sym-addr"), "rt_multicore_active"], 0n, 1n],
-                          [
-                            sym("store"),
-                            sym("i8"),
-                            [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_errbuf"]],
-                            0n,
-                            [sym("trunc"), sym("i8"), 0n]
-                          ],
+                          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_errbuf"]], 0n, 0n],
                           [sym("$x48"), sym("ist"), 0n, 1n]
                         ],
                         [sym("$x48"), sym("ist"), 0n, [sym("if"), [sym("=="), sym("rc"), -4n], 0n, sym("rc")]]

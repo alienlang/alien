@@ -2430,8 +2430,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_lib_err_active"), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{10}), _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_lib_init_errbuf"), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{31}, int64_t{10}, int64_t{255}), _x_th_6);
-    return al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{10}), _x_th_7);
+    return al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{10}), _x_th_6);
   }();
   const auto g1 = al_cons(al_list(int64_t{5}, "ne", l_slow), xa_be_x64_leaf_chk_args_td(eps, win64_p, g0));
   const auto g2 = xa_be_x64_leaf_tag_args_td(eps, int64_t{0}, int64_t{0}, int64_t{0}, win64_p, g1);

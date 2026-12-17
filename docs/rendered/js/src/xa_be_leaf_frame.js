@@ -4287,16 +4287,12 @@ function xaBeX64LeafEmitTramp3(cSym, alienFn, params, retTy, onErr, cl, td, tags
     const __th_3 = cons([16n, 0n, "rt_lib_err_active"], __th_2);
     const __th_4 = cons([25n, 11n, 0n], __th_3);
     const __th_5 = cons([16n, 10n, "rt_lib_init_errbuf"], __th_4);
-    const __th_6 = cons([31n, 10n, 255n], __th_5);
-    const __th_7 = cons([25n, 11n, 10n], __th_6);
-    return cons([5n, "ne", lSlow], __th_7);
+    const __th_6 = cons([25n, 11n, 10n], __th_5);
+    return cons([5n, "ne", lSlow], __th_6);
   })();
   const g2 = (al_truthy(rawP) ? g1 : ((!(stkCls === null)) ? xaBeX64LeafTagCls(stkCls, tags, win64P, g1) : xaBeX64LeafTagArgsTd(eps, 0n, 0n, 0n, win64P, g1)));
   if (al_equal(head(slow0), [0n, cSym])) {
-    return xaRevPrepend(
-      g2,
-      cons([51n], xaAppendFast(al_vec_ref(cl, 1n), cons([51n], cons([0n, lSlow], tail(slow0)))))
-    );
+    return xaRevPrepend(g2, xaAppendFast(al_vec_ref(cl, 1n), cons([51n], cons([0n, lSlow], tail(slow0)))));
   } else {
     throw new Error(("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " + cSym));
   }
@@ -4871,7 +4867,6 @@ function xaBeX64LeafZcTrampTry(d, flbl, idx, td) {
     const g1 = [
       [5n, "ne", lSlow],
       [25n, 11n, 10n],
-      [31n, 10n, 255n],
       [16n, 10n, "rt_lib_init_errbuf"],
       [25n, 11n, 0n],
       [16n, 0n, "rt_lib_err_active"],
@@ -4882,7 +4877,7 @@ function xaBeX64LeafZcTrampTry(d, flbl, idx, td) {
     ];
     const fast = xaBeX64LeafZcFastBody(cSym, head(m), tail(m));
     if (al_equal(head(slow0), [0n, cSym])) {
-      return xaRevPrepend(g1, cons([51n], xaAppendFast(fast, cons([51n], cons([0n, lSlow], tail(slow0))))));
+      return xaRevPrepend(g1, xaAppendFast(fast, cons([51n], cons([0n, lSlow], tail(slow0)))));
     } else {
       throw new Error(("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " + cSym));
     }

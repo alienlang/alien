@@ -4382,9 +4382,8 @@ func xaBeX64LeafEmitTramp3(cSym any, alienFn any, params any, retTy any, onErr a
 		__th_3 := alCons([]any{16, 0, "rt_lib_err_active"}, __th_2)
 		__th_4 := alCons([]any{25, 11, 0}, __th_3)
 		__th_5 := alCons([]any{16, 10, "rt_lib_init_errbuf"}, __th_4)
-		__th_6 := alCons([]any{31, 10, 255}, __th_5)
-		__th_7 := alCons([]any{25, 11, 10}, __th_6)
-		return alCons([]any{5, "ne", lSlow}, __th_7)
+		__th_6 := alCons([]any{25, 11, 10}, __th_5)
+		return alCons([]any{5, "ne", lSlow}, __th_6)
 	}()
 	g2 := func() any {
 		if alTruthy(rawP) {
@@ -4398,7 +4397,7 @@ func xaBeX64LeafEmitTramp3(cSym any, alienFn any, params any, retTy any, onErr a
 	if alEqual(alHead(slow0), []any{0, cSym}) {
 		return xaRevPrepend(
 			g2,
-			alCons([]any{51}, xaAppendFast(alVecRef(cl, 1), alCons([]any{51}, alCons([]any{0, lSlow}, alTail(slow0))))),
+			xaAppendFast(alVecRef(cl, 1), alCons([]any{51}, alCons([]any{0, lSlow}, alTail(slow0)))),
 		)
 	} else {
 		panic(alCat("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: ", cSym))
@@ -4980,7 +4979,6 @@ func xaBeX64LeafZcTrampTry(d any, flbl any, idx any, td any) any {
 		g1 := []any{
 			[]any{5, "ne", lSlow},
 			[]any{25, 11, 10},
-			[]any{31, 10, 255},
 			[]any{16, 10, "rt_lib_init_errbuf"},
 			[]any{25, 11, 0},
 			[]any{16, 0, "rt_lib_err_active"},
@@ -4991,10 +4989,7 @@ func xaBeX64LeafZcTrampTry(d any, flbl any, idx any, td any) any {
 		}
 		fast := xaBeX64LeafZcFastBody(cSym, alHead(m), alTail(m))
 		if alEqual(alHead(slow0), []any{0, cSym}) {
-			return xaRevPrepend(
-				g1,
-				alCons([]any{51}, xaAppendFast(fast, alCons([]any{51}, alCons([]any{0, lSlow}, alTail(slow0))))),
-			)
+			return xaRevPrepend(g1, xaAppendFast(fast, alCons([]any{51}, alCons([]any{0, lSlow}, alTail(slow0)))))
 		} else {
 			panic(alCat("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: ", cSym))
 		}
