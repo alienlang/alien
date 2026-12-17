@@ -808,11 +808,10 @@
            (s (flashdecodecfg-n-splits c))
            (pg (flashdecodecfg-paged c)) (ps (flashdecodecfg-page-size c))
            (use-tc (use-tc-p c)) (use-2w (and use-tc (use-tc2w-p c)))
-           (po-dt (if use-tc dt 'f32))
            (rq (mr/pe-ref-of "ffd" refs "q")) (rk (mr/pe-ref-of "ffd" refs "k_cache"))
            (rv (mr/pe-ref-of "ffd" refs "v_cache")) (rbt (mr/pe-ref-of "ffd" refs "block_table"))
            (bhqs (fx* (fx* b hq) s))
-           (p1 (mr/pe-alloc (mr/make-mpe nil 0) po-dt (fx* bhqs d) nil)) (r-po (mr/pe-last-reg p1))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 (fx* bhqs d) nil)) (r-po (mr/pe-last-reg p1))
            (p2 (mr/pe-alloc p1 'f32 bhqs nil)) (r-pl (mr/pe-last-reg p2))
            (p3 (mr/pe-alloc p2 dt (fx* (fx* b hq) d) nil)) (r-o (mr/pe-last-reg p3))
            (p4 (mr/pe-alloc p3 'f32 (fx* b hq) nil)) (r-lse (mr/pe-last-reg p4))
@@ -822,11 +821,11 @@
                  (mr/pe-klaunch "ffd" p4 kids tc-nm (list s hkv b) tc-bx
                    (if pg
                      (list (rd dt rq) (rd dt rk) (rd dt rv) (cat "r:i32:" rbt)
-                           (wr dt (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
                            (_cu/u32a b) (_cu/u32a hq) (_cu/u32a hkv) (_cu/u32a tkv) (_cu/u32a s) (_cu/u32a ps)
                            (f32a (flashdecodecfg-scale c)))
                      (list (rd dt rq) (rd dt rk) (rd dt rv)
-                           (wr dt (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
+                           (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
                            (_cu/u32a b) (_cu/u32a hq) (_cu/u32a hkv) (_cu/u32a tkv) (_cu/u32a s)
                            (f32a (flashdecodecfg-scale c)))))
                  (mr/pe-klaunch "ffd" p4 kids (ffd-split-name dt) (list s hq b) 128
@@ -837,7 +836,7 @@
                          (f32a (flashdecodecfg-scale c)) (f32a (flashdecodecfg-softcap c))))))
            (p6 (if use-tc
                  (mr/pe-klaunch "ffd" p5 kids (tc/ffd-tc-reduce-name dt) (list hq b 1) (tc/ffd-tc-reduce-threads)
-                   (list (rd dt (mr/pe-rref r-po)) (cat "r:f32:" (mr/pe-rref r-pl))
+                   (list (cat "r:f32:" (mr/pe-rref r-po)) (cat "r:f32:" (mr/pe-rref r-pl))
                          (wr dt (mr/pe-rref r-o)) (cat "w:f32:" (mr/pe-rref r-lse))
                          (_cu/u32a b) (_cu/u32a hq) (_cu/u32a d) (_cu/u32a s)))
                  (mr/pe-klaunch "ffd" p5 kids (ffd-reduce-name dt) (list hq b 1) 128
