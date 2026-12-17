@@ -30,20 +30,6 @@ static inline RT_PR1_AVX512_FN __mmask16 rt_pr1_m16(int64_t rem) {
 static inline bool rt_pr1_has_avx512(void) { return false; }
 #endif
 
-static inline const RtSlot *rt_cfo_slot(RtCfoCtx *c, int i) {
-    RtSlot *s = NULL;
-    return rt_cfo_ref(c, i, &s) ? s : NULL;
-}
-
-static inline const RtSlot *rt_cfo_opt_slot(RtCfoCtx *c, int i) {
-    RtSlot *s = NULL;
-    return rt_cfo_opt_ref(c, i, &s) ? s : NULL;
-}
-
-static inline bool rt_cfo_is_absent_tok(const char *tok) {
-    return tok && (strcmp(tok, "0") == 0 || strcmp(tok, "none") == 0);
-}
-
 static inline RtSlot *rt_cfo_alloc_out(RtCfoCtx *c, RtDtype dt, int64_t n) {
     RtSlot *out = NULL;
     return rt_cfo_alloc(c, dt, n, false, &out) ? out : NULL;
@@ -538,15 +524,16 @@ static void rt_pr1_pad1d_worker(void *arg, int tid, int nt) {
     size_t in_rb = (size_t)a->n * a->es;
     size_t out_rb = (size_t)a->out_n * a->es;
     for (int64_t r = r0; r < r1; ++r)
-        rt_pr1_pad1d_row(a->src + (size_t)r * in_rb, a->dst + (size_t)r * out_rb,
+        rt_pr1_pad1d_row(a->src ? a->src + (size_t)r * in_rb : NULL, a->dst + (size_t)r * out_rb,
                          a->n, a->pad_l, a->pad_r, a->es, a->reflect);
 }
 
 static bool rt_cfo_pad_1d(RtCfoCtx *c) {
     if (c->ntoks != 7) return rt_cfo_fail(c, "ERR_PARSE", "CPU_PAD_1D expects x outer n pad_l pad_r is_reflect");
-    const RtSlot *x = rt_cfo_slot(c, 1);
+    RtSlot *x = NULL;
+    if (!rt_cfo_ref(c, 1, &x)) return false;
     int64_t outer = 0, n = 0, pad_l = 0, pad_r = 0, refl = 0;
-    if (!x || !rt_parse_i64(c->toks[2], &outer) || !rt_parse_i64(c->toks[3], &n) ||
+    if (!rt_parse_i64(c->toks[2], &outer) || !rt_parse_i64(c->toks[3], &n) ||
         !rt_parse_i64(c->toks[4], &pad_l) || !rt_parse_i64(c->toks[5], &pad_r) ||
         !rt_parse_i64(c->toks[6], &refl))
         return rt_cfo_fail(c, "ERR_PARSE", "bad CPU_PAD_1D args");
@@ -602,7 +589,7 @@ static void rt_pr1_pad2d_worker(void *arg, int tid, int nt) {
                 if (sh < 0) sh = -sh;
                 else if (sh >= a->h) sh = 2 * a->h - 2 - sh;
             }
-            const uint8_t *sr = a->src + (size_t)o * in_plane + (size_t)sh * in_rb;
+            const uint8_t *sr = a->src ? a->src + (size_t)o * in_plane + (size_t)sh * in_rb : NULL;
             rt_pr1_pad1d_row(sr, dr, a->w, a->pad_w, a->pad_w, a->es, a->reflect);
         }
         if (++oh == a->out_h) { oh = 0; ++o; }
@@ -611,9 +598,10 @@ static void rt_pr1_pad2d_worker(void *arg, int tid, int nt) {
 
 static bool rt_cfo_pad_2d(RtCfoCtx *c) {
     if (c->ntoks != 8) return rt_cfo_fail(c, "ERR_PARSE", "CPU_PAD_2D expects x outer h w pad_h pad_w is_reflect");
-    const RtSlot *x = rt_cfo_slot(c, 1);
+    RtSlot *x = NULL;
+    if (!rt_cfo_ref(c, 1, &x)) return false;
     int64_t outer = 0, h = 0, w = 0, ph = 0, pw = 0, refl = 0;
-    if (!x || !rt_parse_i64(c->toks[2], &outer) || !rt_parse_i64(c->toks[3], &h) ||
+    if (!rt_parse_i64(c->toks[2], &outer) || !rt_parse_i64(c->toks[3], &h) ||
         !rt_parse_i64(c->toks[4], &w) || !rt_parse_i64(c->toks[5], &ph) ||
         !rt_parse_i64(c->toks[6], &pw) || !rt_parse_i64(c->toks[7], &refl))
         return rt_cfo_fail(c, "ERR_PARSE", "bad CPU_PAD_2D args");
@@ -742,9 +730,10 @@ static void rt_pr1_rope_worker(void *arg, int tid, int nt) {
 static bool rt_cfo_rope_interleaved(RtCfoCtx *c) {
     if (c->ntoks != 8)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_ROPE_INTERLEAVED expects x cos sin outer seq half_d cos_outer_stride");
-    const RtSlot *x = rt_cfo_slot(c, 1), *cs = rt_cfo_slot(c, 2), *sn = rt_cfo_slot(c, 3);
+    RtSlot *x = NULL, *cs = NULL, *sn = NULL;
+    if (!rt_cfo_ref(c, 1, &x) || !rt_cfo_ref(c, 2, &cs) || !rt_cfo_ref(c, 3, &sn)) return false;
     int64_t outer = 0, seq = 0, hd = 0, cos_os = 0;
-    if (!x || !cs || !sn || !rt_parse_i64(c->toks[4], &outer) || !rt_parse_i64(c->toks[5], &seq) ||
+    if (!rt_parse_i64(c->toks[4], &outer) || !rt_parse_i64(c->toks[5], &seq) ||
         !rt_parse_i64(c->toks[6], &hd) || !rt_parse_i64(c->toks[7], &cos_os))
         return rt_cfo_fail(c, "ERR_PARSE", "bad CPU_ROPE_INTERLEAVED args");
     if ((x->dtype != DT_F32 && x->dtype != DT_F64) || cs->dtype != x->dtype || sn->dtype != x->dtype)
@@ -922,16 +911,18 @@ static void rt_pr1_sdpa_bias_worker(void *arg, int tid, int nt) {
 static bool rt_cfo_sdpa_bias_fwd(RtCfoCtx *c) {
     if (c->ntoks != 14)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_SDPA_BIAS_FWD expects q k v bias BH Sq Sk D causal scale b_bh_st b_sq_st b_sk_st");
-    const RtSlot *qs = rt_cfo_slot(c, 1), *ks = rt_cfo_slot(c, 2), *vs = rt_cfo_slot(c, 3), *bs = rt_cfo_slot(c, 4);
+    RtSlot *qs = NULL, *ks = NULL, *vs = NULL, *bs = NULL;
+    if (!rt_cfo_ref(c, 1, &qs) || !rt_cfo_ref(c, 2, &ks) || !rt_cfo_ref(c, 3, &vs) || !rt_cfo_ref(c, 4, &bs))
+        return false;
     int64_t BH = 0, Sq = 0, Sk = 0, D = 0, causal = 0, b_bh = 0, b_sq = 0, b_sk = 0;
     double sc = 0.0;
-    if (!qs || !ks || !vs || !bs ||
-        !rt_parse_i64(c->toks[5], &BH) || !rt_parse_i64(c->toks[6], &Sq) ||
+    if (!rt_parse_i64(c->toks[5], &BH) || !rt_parse_i64(c->toks[6], &Sq) ||
         !rt_parse_i64(c->toks[7], &Sk) || !rt_parse_i64(c->toks[8], &D) ||
-        !rt_parse_i64(c->toks[9], &causal) || !rt_cfo_f64(c, 10, &sc) ||
+        !rt_parse_i64(c->toks[9], &causal) ||
         !rt_parse_i64(c->toks[11], &b_bh) || !rt_parse_i64(c->toks[12], &b_sq) ||
         !rt_parse_i64(c->toks[13], &b_sk))
         return rt_cfo_fail(c, "ERR_PARSE", "bad CPU_SDPA_BIAS_FWD args");
+    if (!rt_cfo_f64(c, 10, &sc)) return false;
     if ((qs->dtype != DT_F32 && qs->dtype != DT_F64) || ks->dtype != qs->dtype ||
         vs->dtype != qs->dtype || bs->dtype != qs->dtype)
         return rt_cfo_fail(c, "ERR_DTYPE", "CPU_SDPA_BIAS_FWD requires matching f32/f64 slots");
@@ -975,11 +966,129 @@ static bool rt_cfo_sdpa_bias_fwd(RtCfoCtx *c) {
 
 /* ---- 5. CPU_CONV1D_FWD (Depthwise AVX-512 + Dense Tiled im2col+SGEMM) ---- */
 typedef struct {
+    int64_t lo, hi;
+} RtPr1Nf1d;
+
+typedef struct {
+    int64_t kh_lo, kh_hi, kw_lo, kw_hi;
+} RtPr1Nf2d;
+
+/* Fast IEEE-754 exponent check for non-finite f32 values (Inf/NaN), trap-free on sNaN. */
+#if RT_PR1_CAN_AVX512
+static RT_PR1_AVX512_FN bool rt_pr1_has_any_nf_f32_avx512(const float *w, int64_t n) {
+    const __m512i vexp = _mm512_set1_epi32(0x7f800000);
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m512i v0 = _mm512_and_si512(_mm512_loadu_si512((const void *)(w + i)), vexp);
+        __m512i v1 = _mm512_and_si512(_mm512_loadu_si512((const void *)(w + i + 16)), vexp);
+        __m512i v2 = _mm512_and_si512(_mm512_loadu_si512((const void *)(w + i + 32)), vexp);
+        __m512i v3 = _mm512_and_si512(_mm512_loadu_si512((const void *)(w + i + 48)), vexp);
+        __mmask16 m = (__mmask16)(_mm512_cmpeq_epi32_mask(v0, vexp) |
+                                  _mm512_cmpeq_epi32_mask(v1, vexp) |
+                                  _mm512_cmpeq_epi32_mask(v2, vexp) |
+                                  _mm512_cmpeq_epi32_mask(v3, vexp));
+        if (__builtin_expect(m != 0, 0)) return true;
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m512i v = _mm512_and_si512(_mm512_loadu_si512((const void *)(w + i)), vexp);
+        if (__builtin_expect(_mm512_cmpeq_epi32_mask(v, vexp) != 0, 0)) return true;
+    }
+    for (; i < n; ++i) {
+        uint32_t u = 0u;
+        memcpy(&u, &w[i], sizeof(u));
+        if (__builtin_expect((u & 0x7f800000u) == 0x7f800000u, 0)) return true;
+    }
+    return false;
+}
+#endif
+
+static bool rt_pr1_has_any_nf_f32(const float *w, int64_t n) {
+#if RT_PR1_CAN_AVX512
+    if (rt_pr1_has_avx512() && n >= 16) return rt_pr1_has_any_nf_f32_avx512(w, n);
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t u = 0u;
+        memcpy(&u, &w[i], sizeof(u));
+        if (__builtin_expect((u & 0x7f800000u) == 0x7f800000u, 0)) return true;
+    }
+    return false;
+}
+
+/* Computes per-output-channel [lo, hi] non-finite weight bounds ONCE per call (O(|W|), independent of batch B).
+ * Sets *out_bounds = NULL with zero allocation when all weights are finite; returns false only on OOM. */
+static bool rt_pr1_scan_nf_1d(const float *w, int64_t Cout, int64_t inner_cin, int64_t K,
+                              RtPr1Nf1d **out_bounds) {
+    *out_bounds = NULL;
+    int64_t stride_co = inner_cin * K;
+    int64_t total = Cout * stride_co;
+    if (__builtin_expect(!rt_pr1_has_any_nf_f32(w, total), 1)) return true;
+    if ((size_t)Cout > SIZE_MAX / sizeof(RtPr1Nf1d)) return false;
+    RtPr1Nf1d *b = (RtPr1Nf1d *)malloc((size_t)Cout * sizeof(RtPr1Nf1d));
+    if (!b) return false;
+    for (int64_t co = 0; co < Cout; ++co) {
+        int64_t nf_lo = K, nf_hi = -1;
+        const float *wco = w + co * stride_co;
+        for (int64_t ci = 0; ci < inner_cin; ++ci) {
+            const float *wr = wco + ci * K;
+            for (int64_t k = 0; k < K; ++k) {
+                if (__builtin_expect(!isfinite(wr[k]), 0)) {
+                    if (k < nf_lo) nf_lo = k;
+                    if (k > nf_hi) nf_hi = k;
+                }
+            }
+        }
+        b[co].lo = nf_lo;
+        b[co].hi = nf_hi;
+    }
+    *out_bounds = b;
+    return true;
+}
+
+/* Computes per-output-channel 2D non-finite weight bounding box ONCE per call (O(|W|), independent of batch B).
+ * Sets *out_bounds = NULL with zero allocation when all weights are finite; returns false only on OOM. */
+static bool rt_pr1_scan_nf_2d(const float *w, int64_t Cout, int64_t Cin, int64_t Kh, int64_t Kw,
+                              RtPr1Nf2d **out_bounds) {
+    *out_bounds = NULL;
+    int64_t k2 = Kh * Kw;
+    int64_t stride_co = Cin * k2;
+    int64_t total = Cout * stride_co;
+    if (__builtin_expect(!rt_pr1_has_any_nf_f32(w, total), 1)) return true;
+    if ((size_t)Cout > SIZE_MAX / sizeof(RtPr1Nf2d)) return false;
+    RtPr1Nf2d *b = (RtPr1Nf2d *)malloc((size_t)Cout * sizeof(RtPr1Nf2d));
+    if (!b) return false;
+    for (int64_t co = 0; co < Cout; ++co) {
+        int64_t kh_lo = Kh, kh_hi = -1, kw_lo = Kw, kw_hi = -1;
+        const float *wco = w + co * stride_co;
+        for (int64_t ci = 0; ci < Cin; ++ci) {
+            const float *wc = wco + ci * k2;
+            for (int64_t kh = 0; kh < Kh; ++kh) {
+                const float *wr = wc + kh * Kw;
+                for (int64_t kw = 0; kw < Kw; ++kw) {
+                    if (__builtin_expect(!isfinite(wr[kw]), 0)) {
+                        if (kh < kh_lo) kh_lo = kh;
+                        if (kh > kh_hi) kh_hi = kh;
+                        if (kw < kw_lo) kw_lo = kw;
+                        if (kw > kw_hi) kw_hi = kw;
+                    }
+                }
+            }
+        }
+        b[co].kh_lo = kh_lo;
+        b[co].kh_hi = kh_hi;
+        b[co].kw_lo = kw_lo;
+        b[co].kw_hi = kw_hi;
+    }
+    *out_bounds = b;
+    return true;
+}
+
+typedef struct {
     const float *x, *w, *bias;
     float *y;
     int64_t B, Cin, Lin, Cout, K, Lout, stride, pad, groups;
     float *col_buf;
     size_t col_stride;
+    const RtPr1Nf1d *nf_bounds;
 } RtPr1Conv1dArgs;
 
 #if RT_PR1_CAN_AVX512
@@ -1032,12 +1141,23 @@ static void rt_pr1_conv1d_dw_worker(void *arg, int tid, int nt) {
         const float *wr = a->w + ch * K;
         float *yr = a->y + bc * Lout;
         float bv = a->bias ? a->bias[ch] : 0.0f;
+        /* Per-channel non-finite weight bounds [nf_lo, nf_hi] computed once per call before worker dispatch. */
+        int64_t nf_lo = K, nf_hi = -1;
+        if (a->nf_bounds) {
+            nf_lo = a->nf_bounds[ch].lo;
+            nf_hi = a->nf_bounds[ch].hi;
+        }
+        bool has_nf = nf_hi >= 0;
         /* Left boundary (clipped tap interval [k0, k1) -> O(output * overlap) even for L=1, pad=K-1!) */
         for (int64_t o = 0; o < o_lo; ++o) {
-            float acc = 0.0f;
             int64_t base = o * st - pad;
             int64_t k0 = base < 0 ? -base : 0;
             int64_t k1 = Lin - base < K ? Lin - base : K;
+            if (__builtin_expect(has_nf && (k0 >= k1 || nf_lo < k0 || nf_hi >= k1), 0)) {
+                yr[o] = (float)NAN;
+                continue;
+            }
+            float acc = 0.0f;
             for (int64_t k = k0; k < k1; ++k) acc += xr[base + k] * wr[k];
             yr[o] = acc + bv;
         }
@@ -1057,10 +1177,14 @@ static void rt_pr1_conv1d_dw_worker(void *arg, int tid, int nt) {
         }
         /* Right boundary (clipped tap interval [k0, k1) -> O(output * overlap)!) */
         for (int64_t o2 = o_hi; o2 < Lout; ++o2) {
-            float acc = 0.0f;
             int64_t base = o2 * st - pad;
             int64_t k0 = base < 0 ? -base : 0;
             int64_t k1 = Lin - base < K ? Lin - base : K;
+            if (__builtin_expect(has_nf && (k0 >= k1 || nf_lo < k0 || nf_hi >= k1), 0)) {
+                yr[o2] = (float)NAN;
+                continue;
+            }
+            float acc = 0.0f;
             for (int64_t k = k0; k < k1; ++k) acc += xr[base + k] * wr[k];
             yr[o2] = acc + bv;
         }
@@ -1212,10 +1336,21 @@ static void rt_pr1_conv1d_sparse_worker(void *arg, int tid, int nt) {
         const float *wco = a->w + co * Cin * K;
         float *yb = a->y + (b * a->Cout + co) * Lout;
         float bv = a->bias ? a->bias[co] : 0.0f;
+        /* Per-channel non-finite weight bounds [nf_lo, nf_hi] computed once per call before worker dispatch. */
+        int64_t nf_lo = K, nf_hi = -1;
+        if (a->nf_bounds) {
+            nf_lo = a->nf_bounds[co].lo;
+            nf_hi = a->nf_bounds[co].hi;
+        }
+        bool has_nf = nf_hi >= 0;
         for (int64_t o = 0; o < Lout; ++o) {
             int64_t base = o * st - pad;
             int64_t k0 = base < 0 ? -base : 0;
             int64_t k1 = Lin - base < K ? Lin - base : K;
+            if (__builtin_expect(has_nf && (k0 >= k1 || nf_lo < k0 || nf_hi >= k1), 0)) {
+                yb[o] = (float)NAN;
+                continue;
+            }
             float acc = 0.0f;
             if (k0 < k1) {
                 int64_t len = k1 - k0;
@@ -1234,10 +1369,10 @@ static void rt_pr1_conv1d_sparse_worker(void *arg, int tid, int nt) {
 static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
     if (c->ntoks != 12)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_CONV1D_FWD expects x w bias_opt B Cin Lin Cout K stride pad groups");
-    const RtSlot *xs = rt_cfo_slot(c, 1), *ws = rt_cfo_slot(c, 2), *bs = rt_cfo_opt_slot(c, 3);
+    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
+    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs)) return false;
     int64_t B = 0, Cin = 0, Lin = 0, Cout = 0, K = 0, st = 0, pad = 0, grp = 0;
-    if (!xs || !ws || (!rt_cfo_is_absent_tok(c->toks[3]) && !bs) ||
-        !rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
+    if (!rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
         !rt_parse_i64(c->toks[6], &Lin) || !rt_parse_i64(c->toks[7], &Cout) ||
         !rt_parse_i64(c->toks[8], &K) || !rt_parse_i64(c->toks[9], &st) ||
         !rt_parse_i64(c->toks[10], &pad) || !rt_parse_i64(c->toks[11], &grp))
@@ -1264,11 +1399,15 @@ static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
         int64_t BC = B * Cin;
         if (nt > BC) nt = (int)BC;
         if (BC < 2 || (double)yel * (double)K < 32768.0) nt = 1;
+        RtPr1Nf1d *nf_bounds = NULL;
+        if (pad > 0 && !rt_pr1_scan_nf_1d((const float *)ws->host_ptr, Cout, 1, K, &nf_bounds))
+            return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV1D_FWD nf_bounds OOM");
         RtPr1Conv1dArgs a = { (const float *)xs->host_ptr, (const float *)ws->host_ptr,
                               bs ? (const float *)bs->host_ptr : NULL, (float *)out->host_ptr,
-                              B, Cin, Lin, Cout, K, lout, st, pad, grp, NULL, 0 };
+                              B, Cin, Lin, Cout, K, lout, st, pad, grp, NULL, 0, nf_bounds };
         if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv1d_dw_worker, &a);
         else rt_pr1_conv1d_dw_worker(&a, 0, 1);
+        free(nf_bounds);
         return true;
     }
     /* Sparse-overlap direct clipped path: route pure-padding shapes (act_taps == 0) and truly sparse shapes
@@ -1278,11 +1417,15 @@ static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
         int64_t tot_jobs = B * Cout;
         if (nt > tot_jobs) nt = (int)tot_jobs;
         if (tot_jobs < 2 || (double)tot_jobs * (double)Cin * act_taps_1d < 65536.0) nt = 1;
+        RtPr1Nf1d *nf_bounds = NULL;
+        if (pad > 0 && !rt_pr1_scan_nf_1d((const float *)ws->host_ptr, Cout, Cin, K, &nf_bounds))
+            return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV1D_FWD nf_bounds OOM");
         RtPr1Conv1dArgs a = { (const float *)xs->host_ptr, (const float *)ws->host_ptr,
                               bs ? (const float *)bs->host_ptr : NULL, (float *)out->host_ptr,
-                              B, Cin, Lin, Cout, K, lout, st, pad, grp, NULL, 0 };
+                              B, Cin, Lin, Cout, K, lout, st, pad, grp, NULL, 0, nf_bounds };
         if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv1d_sparse_worker, &a);
         else rt_pr1_conv1d_sparse_worker(&a, 0, 1);
+        free(nf_bounds);
         return true;
     }
     const int64_t NTILE = 64;
@@ -1298,7 +1441,7 @@ static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
     float *col_buf = raw_col ? (float *)(void *)(((uintptr_t)raw_col + 63u) & ~(uintptr_t)63u) : NULL;
     RtPr1Conv1dArgs a = { (const float *)xs->host_ptr, (const float *)ws->host_ptr,
                           bs ? (const float *)bs->host_ptr : NULL, (float *)out->host_ptr,
-                          B, Cin, Lin, Cout, K, lout, st, pad, grp, col_buf, col_stride };
+                          B, Cin, Lin, Cout, K, lout, st, pad, grp, col_buf, col_stride, NULL };
     if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv1d_dense_worker, &a);
     else rt_pr1_conv1d_dense_worker(&a, 0, 1);
     return true;
@@ -1312,6 +1455,7 @@ typedef struct {
     float *col_buf;
     size_t col_stride;
     int64_t ntile_s, co_tile;
+    const RtPr1Nf2d *nf_bounds;
 } RtPr1Conv2dArgs;
 
 static inline void rt_pr1_im2col_2d_strip(const float *xb, int64_t Hin, int64_t Win,
@@ -1625,19 +1769,38 @@ static void rt_pr1_conv2d_sparse_worker(void *arg, int tid, int nt) {
         const float *wco = a->w + co * Cin * k2;
         float *yb = a->y + (b * a->Cout + co) * sout;
         float bv = a->bias ? a->bias[co] : 0.0f;
+        /* Per-channel 2D non-finite weight bounding box computed once per call before worker dispatch. */
+        int64_t nf_kh_lo = Kh, nf_kh_hi = -1, nf_kw_lo = Kw, nf_kw_hi = -1;
+        if (a->nf_bounds) {
+            nf_kh_lo = a->nf_bounds[co].kh_lo;
+            nf_kh_hi = a->nf_bounds[co].kh_hi;
+            nf_kw_lo = a->nf_bounds[co].kw_lo;
+            nf_kw_hi = a->nf_bounds[co].kw_hi;
+        }
+        bool has_nf = nf_kh_hi >= 0;
         for (int64_t oh = 0; oh < Hout; ++oh) {
             int64_t ih0 = oh * sh - ph;
             int64_t kh0 = ih0 < 0 ? -ih0 : 0;
             int64_t kh1 = Hin - ih0 < Kh ? Hin - ih0 : Kh;
             float *yr = yb + oh * Wout;
             if (kh0 >= kh1) {
-                for (int64_t ow = 0; ow < Wout; ++ow) yr[ow] = bv;
+                float fill_v = has_nf ? (float)NAN : bv;
+                for (int64_t ow = 0; ow < Wout; ++ow) yr[ow] = fill_v;
+                continue;
+            }
+            bool row_nf = has_nf && (nf_kh_lo < kh0 || nf_kh_hi >= kh1);
+            if (__builtin_expect(row_nf, 0)) {
+                for (int64_t ow = 0; ow < Wout; ++ow) yr[ow] = (float)NAN;
                 continue;
             }
             for (int64_t ow = 0; ow < Wout; ++ow) {
                 int64_t iw0 = ow * sw - pw;
                 int64_t kw0 = iw0 < 0 ? -iw0 : 0;
                 int64_t kw1 = Win - iw0 < Kw ? Win - iw0 : Kw;
+                if (__builtin_expect(has_nf && (kw0 >= kw1 || nf_kw_lo < kw0 || nf_kw_hi >= kw1), 0)) {
+                    yr[ow] = (float)NAN;
+                    continue;
+                }
                 float acc = 0.0f;
                 if (kw0 < kw1) {
                     int64_t wlen = kw1 - kw0;
@@ -1663,13 +1826,14 @@ static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *
                                      int64_t Cout, int64_t Kh, int64_t Kw,
                                      int64_t sh, int64_t sw, int64_t ph, int64_t pw,
                                      size_t scratch_prefix_bytes) {
-    int64_t hp = 0, wp2 = 0, hout = 0, wout = 0, sout = 0, t1 = 0, yel = 0, k2 = 0, KK = 0;
+    int64_t hp = 0, wp2 = 0, hout = 0, wout = 0, sout = 0, t1 = 0, yel = 0, k2 = 0, KK = 0, wel = 0;
     if (B < 1 || Cin < 1 || Hin < 1 || Win < 1 || Cout < 1 || Kh < 1 || Kw < 1 ||
         sh < 1 || sw < 1 || ph < 0 || pw < 0 ||
         __builtin_add_overflow(Hin, ph, &hp) || __builtin_add_overflow(hp, ph, &hp) || hp < Kh ||
         __builtin_add_overflow(Win, pw, &wp2) || __builtin_add_overflow(wp2, pw, &wp2) || wp2 < Kw ||
-        !rt_lv_mul_i64(Kh, Kw, &k2) || !rt_lv_mul_i64(Cin, k2, &KK))
+        !rt_lv_mul_i64(Kh, Kw, &k2) || !rt_lv_mul_i64(Cin, k2, &KK) || !rt_lv_mul_i64(Cout, KK, &wel))
         return rt_cfo_fail(c, "ERR_INVALID_ARG", "invalid conv2d spatial dimensions");
+    (void)wel;
     hout = 1 + (hp - Kh) / sh;
     wout = 1 + (wp2 - Kw) / sw;
     if (!rt_lv_mul_i64(hout, wout, &sout) || !rt_lv_mul_i64(B, Cout, &t1) || !rt_lv_mul_i64(t1, sout, &yel))
@@ -1687,11 +1851,17 @@ static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *
         int64_t tot_jobs = B * Cout;
         if (nt > tot_jobs) nt = (int)tot_jobs;
         if (tot_jobs < 2 || (double)tot_jobs * (double)Cin * act_taps_2d < 65536.0) nt = 1;
+        RtPr1Nf2d *nf_bounds = NULL;
+        if ((ph > 0 || pw > 0) && !rt_pr1_scan_nf_2d(wp, Cout, Cin, Kh, Kw, &nf_bounds)) {
+            rt_qd_scratch_trim(c->st);
+            return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV2D_FWD nf_bounds OOM");
+        }
         RtPr1Conv2dArgs a = { xp, wp, bp, (float *)out->host_ptr,
                               B, Cin, Hin, Win, Cout, Kh, Kw, sh, sw, ph, pw, hout, wout,
-                              NULL, 0u, 0, 0 };
+                              NULL, 0u, 0, 0, nf_bounds };
         if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv2d_sparse_worker, &a);
         else rt_pr1_conv2d_sparse_worker(&a, 0, 1);
+        free(nf_bounds);
         rt_qd_scratch_trim(c->st);
         return true;
     }
@@ -1709,7 +1879,7 @@ static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *
         float *col_buf = (float *)(void *)(((uintptr_t)(raw + scratch_prefix_bytes) + 63u) & ~(uintptr_t)63u);
         RtPr1Conv2dArgs a = { xp, wp, bp, (float *)out->host_ptr,
                               B, Cin, Hin, Win, Cout, Kh, Kw, sh, sw, ph, pw, hout, wout,
-                              col_buf, p_stride, ntile_s, Cout };
+                              col_buf, p_stride, ntile_s, Cout, NULL };
         if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv2d_gemm_co_worker, &a);
         else rt_pr1_conv2d_gemm_co_worker(&a, 0, 1);
         rt_qd_scratch_trim(c->st);
@@ -1730,7 +1900,7 @@ static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *
     float *col_buf = col_bytes > 0u ? (float *)(void *)(((uintptr_t)(scr + scratch_prefix_bytes) + 63u) & ~(uintptr_t)63u) : NULL;
     RtPr1Conv2dArgs a = { xp, wp, bp, (float *)out->host_ptr,
                           B, Cin, Hin, Win, Cout, Kh, Kw, sh, sw, ph, pw, hout, wout,
-                          col_buf, col_stride, ntile_s, co_tile };
+                          col_buf, col_stride, ntile_s, co_tile, NULL };
     if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_conv2d_worker, &a);
     else rt_pr1_conv2d_worker(&a, 0, 1);
     rt_qd_scratch_trim(c->st);
@@ -1747,10 +1917,10 @@ static bool rt_pr1_run_conv2d_f32(RtCfoCtx *c, const float *xp, const float *wp,
 static bool rt_cfo_conv2d_fwd(RtCfoCtx *c) {
     if (c->ntoks != 15)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_CONV2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw sh sw ph pw");
-    const RtSlot *xs = rt_cfo_slot(c, 1), *ws = rt_cfo_slot(c, 2), *bs = rt_cfo_opt_slot(c, 3);
+    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
+    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs)) return false;
     int64_t B = 0, Cin = 0, Hin = 0, Win = 0, Cout = 0, Kh = 0, Kw = 0, sh = 0, sw = 0, ph = 0, pw = 0;
-    if (!xs || !ws || (!rt_cfo_is_absent_tok(c->toks[3]) && !bs) ||
-        !rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
+    if (!rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
         !rt_parse_i64(c->toks[6], &Hin) || !rt_parse_i64(c->toks[7], &Win) ||
         !rt_parse_i64(c->toks[8], &Cout) || !rt_parse_i64(c->toks[9], &Kh) ||
         !rt_parse_i64(c->toks[10], &Kw) || !rt_parse_i64(c->toks[11], &sh) ||
@@ -1855,10 +2025,10 @@ static void rt_pr1_conv_t2d_col2im_worker(void *arg, int tid, int nt) {
 static bool rt_cfo_conv_transpose2d_fwd(RtCfoCtx *c) {
     if (c->ntoks != 13)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_CONV_TRANSPOSE2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw ph pw");
-    const RtSlot *xs = rt_cfo_slot(c, 1), *ws = rt_cfo_slot(c, 2), *bs = rt_cfo_opt_slot(c, 3);
+    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
+    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs)) return false;
     int64_t B = 0, Cin = 0, Hin = 0, Win = 0, Cout = 0, Kh = 0, Kw = 0, ph = 0, pw = 0;
-    if (!xs || !ws || (!rt_cfo_is_absent_tok(c->toks[3]) && !bs) ||
-        !rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
+    if (!rt_parse_i64(c->toks[4], &B) || !rt_parse_i64(c->toks[5], &Cin) ||
         !rt_parse_i64(c->toks[6], &Hin) || !rt_parse_i64(c->toks[7], &Win) ||
         !rt_parse_i64(c->toks[8], &Cout) || !rt_parse_i64(c->toks[9], &Kh) ||
         !rt_parse_i64(c->toks[10], &Kw) || !rt_parse_i64(c->toks[11], &ph) ||
@@ -2690,7 +2860,7 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
             }
             int fe = ilogb(bmax);
             if (fe < -1022) fe = -1022;
-            double lo_cut = (multi_band && fe > -574) ? ldexp(1.0, fe - 448) : 0.0;
+            double lo_cut = (multi_band && fe > -626) ? ldexp(1.0, fe - 448) : 0.0;
             const double *src_r = rf, *src_i = imf;
             if (multi_band) {
                 for (int64_t k = 0; k <= M; ++k) {
@@ -2783,10 +2953,10 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
 static bool rt_cfo_istft_f64(RtCfoCtx *c) {
     if (c->ntoks != 8)
         return rt_cfo_fail(c, "ERR_PARSE", "CPU_ISTFT_F64 expects re im win n_fft hop center out_len");
-    const RtSlot *res = rt_cfo_slot(c, 1), *ims = rt_cfo_slot(c, 2), *ws = rt_cfo_slot(c, 3);
+    RtSlot *res = NULL, *ims = NULL, *ws = NULL;
+    if (!rt_cfo_ref(c, 1, &res) || !rt_cfo_ref(c, 2, &ims) || !rt_cfo_ref(c, 3, &ws)) return false;
     int64_t n_fft = 0, hop = 0, center = 0, req_len = 0;
-    if (!res || !ims || !ws ||
-        !rt_parse_i64(c->toks[4], &n_fft) || !rt_parse_i64(c->toks[5], &hop) ||
+    if (!rt_parse_i64(c->toks[4], &n_fft) || !rt_parse_i64(c->toks[5], &hop) ||
         !rt_parse_i64(c->toks[6], &center) || !rt_parse_i64(c->toks[7], &req_len))
         return rt_cfo_fail(c, "ERR_PARSE", "bad CPU_ISTFT_F64 args");
     if (res->dtype != DT_F64 || ims->dtype != DT_F64 || ws->dtype != DT_F64)
