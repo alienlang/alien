@@ -316107,25 +316107,33 @@ AJ U2 ^ !AJ0 xA8w
               (if (> sl 0) (memcpy (i64->ptr dp) (i64->ptr (+ (- hd 2) 16)) sl)) (set! dp (+ dp sl)) (set! c2 (load i64 (i64->ptr (- c2 1)) 16))))
           (ret out))))))
 
-;; Build fast bump-pointer `rt_alloc_vecK_wasm` (0 shadow-stack roots on fast path) + cold `rt_alloc_vecK_slow`.
-(def- xa-be-wasm-diet-mk-alloc-vec-rt (k params)
+;; Build `rt_alloc_vecK_wasm`: fast bump-pointer + cold `rt_alloc_vecK_slow` split under `--wasm-embedded` (`emb-p`),
+;; or a single compact `rt_alloc`-backed routine under plain `--wasm-compact` to avoid duplicating `K` slow stubs.
+(def- xa-be-wasm-diet-mk-alloc-vec-rt (k params emb-p)
   (let* ((sz (fx+ 16 (fx* 8 k))) (hdr (fxor (fxshl sz 8) 104))
          (pds (xa-be-wasm-diet-val-params params nil))
          (sts (xa-be-wasm-diet-vec-stores params 16 nil))
-         (snm (cat "rt_alloc_vec" (cat (str k) "_slow"))))
-    (list
-      (list 'routine (cat "rt_alloc_vec" (cat (str k) "_wasm")) pds '-> '(val)
-        (list 'let* (list '(cur i64 (hp-get)) (list 'nxt 'i64 (list '+ 'cur sz)))
-          (list 'if '(u<= nxt (hl-get))
-            (list 'progn '(hp-set nxt)
-              (cons 'let (cons '((pp ptr (i64->ptr cur)))
-                (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
-                  (xa-append-fast sts '((ret (i64->val (or cur 5)))))))))))
-          (cons 'tailcall (cons snm params))))
-      (list 'routine snm pds '-> '(val)
-        (cons 'let* (cons (list (list 'p 'i64 (list 'call "rt_alloc_slow" sz)) '(pp ptr (i64->ptr p)))
-          (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
-            (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))))
+         (wnm (cat "rt_alloc_vec" (cat (str k) "_wasm"))))
+    (if (not emb-p)
+      (list
+        (list 'routine wnm pds '-> '(val)
+          (cons 'let* (cons (list (list 'p 'i64 (list 'call "rt_alloc" sz)) '(pp ptr (i64->ptr p)))
+            (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
+              (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))
+      (let ((snm (cat "rt_alloc_vec" (cat (str k) "_slow"))))
+        (list
+          (list 'routine wnm pds '-> '(val)
+            (list 'let* (list '(cur i64 (hp-get)) (list 'nxt 'i64 (list '+ 'cur sz)))
+              (list 'if '(u<= nxt (hl-get))
+                (list 'progn '(hp-set nxt)
+                  (cons 'let (cons '((pp ptr (i64->ptr cur)))
+                    (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
+                      (xa-append-fast sts '((ret (i64->val (or cur 5)))))))))))
+              (cons 'tailcall (cons snm params))))
+          (list 'routine snm pds '-> '(val)
+            (cons 'let* (cons (list (list 'p 'i64 (list 'call "rt_alloc_slow" sz)) '(pp ptr (i64->ptr p)))
+              (cons (list 'store 'i64 'pp 0 hdr) (cons (list 'store 'i64 'pp 8 k)
+                (xa-append-fast sts '((ret (i64->val (or p 5)))))))))))))))
 
 ;; Wrap parameter symbol list `ps` into `((p val) ...)` declarations.
 (def- xa-be-wasm-diet-val-params (ps acc)
@@ -316136,11 +316144,11 @@ AJ U2 ^ !AJ0 xA8w
   (if (null ps) (reverse acc)
     (xa-be-wasm-diet-vec-stores (cdr ps) (fx+ off 8) (cons (list 'store 'val 'pp off (car ps)) acc))))
 
-;; Build all `(rt_alloc_vecK_wasm rt_alloc_vecK_slow)` pairs from spec list `((k p ...) ...)`.
-(def- xa-be-wasm-diet-mk-alloc-vecs (specs acc)
+;; Build all `rt_alloc_vecK_wasm` (and optional `rt_alloc_vecK_slow` when `emb-p`) routines from `((k p ...) ...)`.
+(def- xa-be-wasm-diet-mk-alloc-vecs (specs emb-p acc)
   (if (null specs) acc
-    (xa-be-wasm-diet-mk-alloc-vecs (cdr specs)
-      (xa-append-fast (xa-be-wasm-diet-mk-alloc-vec-rt (car (car specs)) (cdr (car specs))) acc))))
+    (xa-be-wasm-diet-mk-alloc-vecs (cdr specs) emb-p
+      (xa-append-fast (xa-be-wasm-diet-mk-alloc-vec-rt (car (car specs)) (cdr (car specs)) emb-p) acc))))
 
 ;; Build deduplicated `rt_tvec_set_<tag>_wasm` + `rt_b_<tag>_vec_set` + `rt_fbip_<tag>_vec_set` routines.
 (def- xa-be-wasm-diet-mk-tvec-set (tag sub err-fn conv-ty conv-fn st-ty stride st-expr)
@@ -316165,9 +316173,10 @@ AJ U2 ^ !AJ0 xA8w
         '(attrs noguard) (list 'tailcall wnm 'v 'idx 'val_v 1)))))
 
 ;; Compact Wasm32 fixed-size vec allocators and deduplicated `rt_b_*` / `rt_fbip_*` typed-vector setters under `--wasm-compact`.
-(def- xa-be-wasm-diet-compact-vec-routines ()
+(def- xa-be-wasm-diet-compact-vec-routines (emb-p)
   (xa-be-wasm-diet-mk-alloc-vecs
     '((1 a) (2 a b) (3 a b c) (4 a b c d) (5 a b c d e) (6 a b c d e f) (7 a b c d e f g) (8 a b c d e f g h))
+    emb-p
     (cons '(routine "rt_tvec_copy_wasm" ((v val)) -> (val)
              (let* ((totb i64 (shr (load i64 (i64->ptr (- (val->i64 v) 5)) 0) 8)) (p i64 (call "rt_alloc" totb)))
                (memcpy (i64->ptr p) (i64->ptr (- (val->i64 v) 5)) totb)
@@ -316899,7 +316908,7 @@ AJ U2 ^ !AJ0 xA8w
          (r0b0 (xa-append-fast (xa-be-wasm-diet-compact-gc-loops cmem-p uses-try emb-p)
                  (xa-append-fast (xa-be-wasm-diet-compact-gc-run emb-p adapt-p peak-p cmem-p max-b)
                    (xa-append-fast (xa-be-wasm-diet-compact-heap-routines)
-                     (xa-append-fast (xa-be-wasm-diet-compact-vec-routines)
+                     (xa-append-fast (xa-be-wasm-diet-compact-vec-routines emb-p)
                        (xa-append-fast (xa-be-wasm-diet-compact-fbip-beam-routines) r0a))))))
          (r0b (if compact-p (xa-append-fast (xa-be-wasm-diet-compact-sha256-routine) r0b0) r0b0))
          (r0c (if (not (null (get caps "has-map"))) r0b
@@ -462229,7 +462238,7 @@ AJ U2 ^ !AJ0 xA8w
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td)
                   (if (eq o2-real t)
-                    (xa-obj-wasm-compact-o2-mod hmod1)
+                    (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (xa-obj-wasm-embedded-p td) 12000 2500))
                     (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
                   hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm"))
@@ -462446,13 +462455,14 @@ AJ U2 ^ !AJ0 xA8w
                   fn)))
       (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot all-cold-p (cons nfn acc)))))
 
-;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) and
-;; medium modules (`<= 12000` total with `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while
-;; stamping `"opt-size"` on cold/setup functions; larger modules keep `"wasm-compact"` to hold size and stack budgets.
-(def xa-obj-wasm-compact-o2-mod (mod)
+;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate with explicit module-inst cap `max-tot`:
+;; compact modules (`<= 2500` AIR-H insts) and medium `--wasm-embedded` modules (`<= max-tot` total with
+;; `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while stamping `"opt-size"` on cold/setup
+;; functions; larger modules (and medium plain `--wasm-compact` modules) keep `"wasm-compact"` to hold size budgets.
+(def xa-obj-wasm-compact-o2-mod-cap (mod max-tot)
   (let* ((fns (xa-air-mod-funcs mod))
-         (tot (xa-obj-wc-mod-insts fns 12000 0)))
-    (if (fx> tot 12000)
+         (tot (xa-obj-wc-mod-insts fns max-tot 0)))
+    (if (fx> tot max-tot)
       (xa-obj-add-fn-attr-mod mod "wasm-compact")
       (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
              (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
@@ -462465,6 +462475,9 @@ AJ U2 ^ !AJ0 xA8w
             (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot (fx> tot 2500) nil)
             (xa-air-mod-attrs mod))
           (xa-obj-add-fn-attr-mod mod "wasm-compact"))))))
+
+;; Default `--wasm-embedded` entry point for `xa-obj-wasm-compact-o2-mod-cap` (medium-module cap 12000 insts).
+(def xa-obj-wasm-compact-o2-mod (mod) (xa-obj-wasm-compact-o2-mod-cap mod 12000))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
@@ -462536,6 +462549,10 @@ AJ U2 ^ !AJ0 xA8w
 ;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
 (def xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
+
+;; True when a wasm32 descriptor carries the --wasm-embedded preset in its slot-8 option map.
+(def xa-obj-wasm-embedded-p (td)
+  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "embedded"))))))
 
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
