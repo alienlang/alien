@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 174 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 173 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1665,11 +1665,6 @@ function xaStrListToSb(xs: unknown, m: unknown): unknown {
   } else {
     return xaStrListToSb(tail(xs), xaSbPut(head(xs), true, m));
   }
-}
-
-/** Emit the 24-byte exports terminator carrying the in-bounds `BTBL` sentinel (`1112817986`) in its second qword. */
-export function xaEmitExportsBtblTermOnto(acc: unknown): unknown {
-  return xaAsm(acc, quadData(0n), quadData(1112817986n), quadData(0n));
 }
 
 /** Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch. */

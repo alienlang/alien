@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 279 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 278 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -128,26 +128,6 @@ def xa_be_leaf_iv_z(v):
 # The top word `(top_s, top_u, Z = false)`.
 def xa_be_leaf_iv_top():
     return [xa_be_leaf_iv_smin(), xa_be_leaf_iv_smax(), 0, xa_be_leaf_iv_umax(), None]
-
-# One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
-# cross-view inference), and `Z` rounds both views inward to multiples of 8.
-def xa_be_leaf_iv_bridge(lo, hi, ulo, uhi, z):
-    p0 = al_bool((lo >= 0))
-    u1lo = ((lo if (ulo < lo) else ulo) if al_truthy(p0) else ulo)
-    u1hi = ((uhi if (uhi < hi) else hi) if al_truthy(p0) else uhi)
-    smax = xa_be_leaf_iv_smax()
-    p1 = al_bool((u1hi <= smax))
-    s1lo = ((u1lo if (lo < u1lo) else lo) if al_truthy(p1) else lo)
-    s1hi = ((hi if (hi < u1hi) else u1hi) if al_truthy(p1) else hi)
-    if al_truthy(z):
-        return [
-            xa_be_leaf_iv_ceil8(s1lo),
-            xa_be_leaf_iv_floor8(s1hi),
-            xa_be_leaf_iv_ceil8(u1lo),
-            xa_be_leaf_iv_floor8(u1hi)
-        ]
-    else:
-        return [s1lo, s1hi, u1lo, u1hi]
 
 # Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
 # local
