@@ -657,7 +657,7 @@ static const char *rt_bulk_parse(RtState *st, const uint8_t *buf, size_t size, b
         e->slot = rt_lookup_handle_raw(st, e->handle);
         if (!e->slot) return "ERR_STALE_HANDLE stale bulk upload target";
         if (e->slot->dtype != e->dt || e->slot->numel != e->numel || e->slot->nbytes != e->bytes ||
-            e->slot->is_mmap || e->slot->is_kv_pool) return "ERR_INVALID_ARG invalid bulk upload target";
+            e->slot->is_mmap || rt_slot_is_readonly(e->slot) || e->slot->is_kv_pool) return "ERR_INVALID_ARG invalid bulk upload target";
         for (size_t j = 0; j < i; ++j) {
             if (b->entries[j].slot == e->slot) return "ERR_INVALID_ARG duplicate bulk upload target";
         }

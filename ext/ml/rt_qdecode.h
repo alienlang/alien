@@ -863,12 +863,24 @@ static void *rt_qd_scratch(RtState *st, size_t need) {
     return st->qd_scratch;
 }
 
-/* Releases the session's activation scratch. */
+/* Trims oversized one-shot scratch allocations (> 32 MiB) so idle sessions do not retain peak bursts. */
+static inline void rt_qd_scratch_trim(RtState *st) {
+    if (st && st->qd_scratch_cap > ((size_t)32u << 20)) {
+        free(st->qd_scratch);
+        st->qd_scratch = NULL;
+        st->qd_scratch_cap = 0;
+    }
+}
+
+/* Releases the session's activation scratch and cached iSTFT twiddle table. */
 static void rt_qd_scratch_free(RtState *st) {
     if (!st) return;
     free(st->qd_scratch);
     st->qd_scratch = NULL;
     st->qd_scratch_cap = 0;
+    free(st->istft_tw_buf);
+    st->istft_tw_buf = NULL;
+    st->istft_tw_nfft = 0;
 }
 
 /* Kernel tier of this process: the best compiled tier, capped by ALIEN_ML_QGEMM_IMPL=scalar|avx2 (cached). */
@@ -1078,7 +1090,8 @@ static bool rt_qd_op_pack_file(RtState *st, const char *fmt_s, const char *path,
         return rt_qd_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_QD_PACK_FILE needs n >= 1 and k a multiple of 32");
     if (heads < 0 || (heads > 0 && (n % heads != 0 || (n / heads) % 2 != 0)))
         return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE heads must split n into even head rows");
-    if (!sc_slot || sc_slot->dtype != DT_F16 || sc_slot->is_mmap || sc_slot->is_kv_pool || !sc_slot->host_ptr)
+    if (!sc_slot || sc_slot->dtype != DT_F16 || sc_slot->is_mmap || rt_slot_is_readonly(sc_slot) ||
+        sc_slot->is_kv_pool || !sc_slot->host_ptr)
         return rt_qd_err(errcode, errbuf, errsz, "BAD_DTYPE", "CPU_QD_PACK_FILE scale slot must be writable f16");
     int64_t nb = k / RT_QD_QK, np = rt_qd_alloc_panels(n), raw_n = 0, nbp = 0, w_n = 0, sc_n = 0;
     if (__builtin_mul_overflow(n, nb, &raw_n) || __builtin_mul_overflow(raw_n, rt_qd_raw_block_bytes(f), &raw_n) ||

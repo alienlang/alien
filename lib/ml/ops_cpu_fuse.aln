@@ -1,0 +1,219 @@
+;;; lib/ml/ops_cpu_fuse.aln -- Pure CPU fusion eligibility and metadata helpers for PR #1 ML ops
+;;;
+;;; 100% pure (--caps none). Computes validated CpuFusion argument lists for t-pad-1d, t-pad-2d,
+;;; t-rope-interleaved, t-sdpa (no-bias and broadcastable additive bias), t-conv1d, t-conv2d, and
+;;; t-conv-transpose2d without enlarging lib/ml/ops.aln past its 2,000 LOC cap.
+
+(module ml.ops_cpu_fuse
+  (import ml.num :as num)
+  (import common_util :as _cu)
+  (import ml.tensor :as ten)
+  (export pad-1d-fuse-spec pad-2d-fuse-spec rope-interleaved-fuse-spec
+          sdpa-general-fuse-spec conv1d-fuse-spec conv2d-fuse-spec conv-transpose2d-fuse-spec
+          istft-f64-prep rt-cpu-args-p reflect-pad-indices conv1d-stride-ids)
+
+  ;; Appends two i64 lists preserving order.
+  (def- append-i64-ocf ((xs (list i64)) (ys (list i64))) -> (list i64)
+    (if (null xs) ys (cons (car xs) (append-i64-ocf (cdr xs) ys))))
+
+  ;; Builds a descending i64 index list [start, start-1, ..., start-count+1] onto acc.
+  (def- rev-range-i64 ((start i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) (reverse acc) (rev-range-i64 (fx- start 1) (fx- count 1) (cons start acc))))
+
+  ;; Builds an ascending i64 index list [i, i+1, ..., lim-1] onto acc.
+  (def- fwd-range-i64 ((i i64) (lim i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i lim) (reverse acc) (fwd-range-i64 (fx+ i 1) lim (cons i acc))))
+
+  ;; Builds a 1D reflect-pad index list [pad-l..1, 0..n-1, n-2..n-1-pad-r].
+  (def reflect-pad-indices ((n i64) (pad-l i64) (pad-r i64)) -> (list i64)
+    (append-i64-ocf (rev-range-i64 pad-l pad-l nil)
+                    (append-i64-ocf (fwd-range-i64 0 n nil) (rev-range-i64 (fx- n 2) pad-r nil))))
+
+  ;; Builds strided im2col indices [o*stride + k] for 1D convolution output length lout.
+  (def conv1d-stride-ids ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= o lout) (reverse acc))
+      ((fx>= k ks) (conv1d-stride-ids (fx+ o 1) lout 0 ks stride acc))
+      (t (conv1d-stride-ids o lout (fx+ k 1) ks stride (cons (fx+ (fx* o stride) k) acc)))))
+
+  ;; Returns t iff x, w, and optional bias are all live runtime-backed tensors (enabling O(1) fused CPU dispatch).
+  (def rt-cpu-args-p ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))) -> bool
+    (and (ten/tensor-is-rt-p x) (ten/tensor-is-rt-p w)
+         (or (null b-opt) (ten/tensor-is-rt-p b-opt))))
+
+  ;; Multiplies all elements of integer list xs onto acc.
+  (def- prod-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod-i64 (cdr xs) (fx* acc (car xs)))))
+
+  ;; Returns the first n elements of xs.
+  (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+
+  ;; Drops the first n elements of xs.
+  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; Returns t iff every element in xs equals 1.
+  (def- all-ones-p ((xs (list i64))) -> bool
+    (cond ((null xs) t) ((fx= (car xs) 1) (all-ones-p (cdr xs))) (t nil)))
+
+  ;; Returns (verb inputs args) for CPU_PAD_1D when eligible (non-empty f32/f64), else nil.
+  (def pad-1d-fuse-spec ((x ten/Tensor) (pad-l i64) (pad-r i64) (is-refl bool)) -> any
+    (let* ((dt (ten/tensor-dtype x))
+           (sh (ten/tensor-shape x))
+           (rk (length sh))
+           (n (_cu/nth-i64 sh (fx- rk 1)))
+           (numel (ten/tensor-numel x)))
+      (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx> numel 0) (fx> n 0))
+        (list 'pad-1d (list x) (list (fx/ numel n) n pad-l pad-r is-refl))
+        nil)))
+
+  ;; Returns (verb inputs args) for CPU_PAD_2D when eligible (non-empty f32/f64), else nil.
+  (def pad-2d-fuse-spec ((x ten/Tensor) (pad-h i64) (pad-w i64) (is-refl bool)) -> any
+    (let* ((dt (ten/tensor-dtype x))
+           (sh (ten/tensor-shape x))
+           (rk (length sh))
+           (h (_cu/nth-i64 sh (fx- rk 2)))
+           (w (_cu/nth-i64 sh (fx- rk 1)))
+           (hw (fx* h w))
+           (numel (ten/tensor-numel x)))
+      (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx> numel 0) (fx> hw 0))
+        (list 'pad-2d (list x) (list (fx/ numel hw) h w pad-h pad-w is-refl))
+        nil)))
+
+  ;; Returns (verb inputs args) for CPU_ROPE_INTERLEAVED when cos/sin match rank & broadcast cleanly over leading dims.
+  (def rope-interleaved-fuse-spec ((x ten/Tensor) (c ten/Tensor) (s ten/Tensor)) -> any
+    (let* ((dt (ten/tensor-dtype x))
+           (xsh (ten/tensor-shape x))
+           (csh (ten/tensor-shape c))
+           (ssh (ten/tensor-shape s))
+           (rk (length xsh))
+           (seq (_cu/nth-i64 xsh (fx- rk 2)))
+           (d (_cu/nth-i64 xsh (fx- rk 1)))
+           (hd (fxshr d 1))
+           (numel (ten/tensor-numel x)))
+      (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (eq (ten/tensor-dtype c) dt) (eq (ten/tensor-dtype s) dt)
+                    (fx> numel 0) (fx> seq 0) (fx> hd 0) (_cu/cpu-shape-eq csh ssh)))
+        nil
+        (let* ((outer (fx/ numel (fx* seq d)))
+               (crk (length csh))
+               (lead-x (take-i64 xsh (fx- rk 2)))
+               (c-last2 (if (fx>= crk 2) (drop-i64 csh (fx- crk 2)) nil))
+               (c-lead (if (fx>= crk 2) (take-i64 csh (fx- crk 2)) nil)))
+          (cond
+            ((not (and (fx>= crk 2) (fx<= crk rk)
+                       (fx= (car c-last2) seq) (fx= (cadr c-last2) hd)))
+             nil)
+            ((all-ones-p c-lead)
+             (list 'rope-interleaved (list x c s) (list outer seq hd 0)))
+            ((and (fx= crk rk) (_cu/cpu-shape-eq c-lead lead-x))
+             (list 'rope-interleaved (list x c s) (list outer seq hd (fx* seq hd))))
+            (t nil))))))
+
+  ;; Computes (b-bh-st b-sq-st b-sk-st) for bias tensor broadcasting into [lead..., Sq, Sk], or nil if non-strided.
+  (def- sdpa-bias-strides ((bsh (list i64)) (q-lead (list i64)) (sq i64) (sk i64)) -> any
+    (let* ((brk (length bsh))
+           (lrk (length q-lead))
+           (rk (fx+ lrk 2)))
+      (if (fx> brk rk) nil
+        (let* ((pad-n (fx- rk brk))
+               (b-lead (if (fx> brk 2) (take-i64 bsh (fx- brk 2)) nil))
+               (b-sq (cond ((fx>= brk 2) (_cu/nth-i64 bsh (fx- brk 2))) (t 1)))
+               (b-sk (cond ((fx>= brk 1) (_cu/nth-i64 bsh (fx- brk 1))) (t 1)))
+               (bsk-st (if (fx= b-sk 1) 0 1))
+               (bsq-st (if (fx= b-sq 1) 0 b-sk)))
+          (cond
+            ((not (and (or (fx= b-sq 1) (fx= b-sq sq)) (or (fx= b-sk 1) (fx= b-sk sk)))) nil)
+            ((all-ones-p b-lead) (list 0 bsq-st bsk-st))
+            ((and (fx= pad-n 0) (_cu/cpu-shape-eq b-lead q-lead))
+             (list (fx* b-sq b-sk) bsq-st bsk-st))
+            (t nil))))))
+
+  ;; Returns (verb inputs args) for CPU_SDPA_FWD (no bias) or CPU_SDPA_BIAS_FWD (broadcastable bias) on f32/f64.
+  (def sdpa-general-fuse-spec ((qw ten/Tensor) (kw ten/Tensor) (vw ten/Tensor)
+                               (bias-opt (? ten/Tensor)) (causal bool) (scale f64)) -> any
+    (let* ((dt (ten/tensor-dtype qw))
+           (qsh (ten/tensor-shape qw))
+           (ksh (ten/tensor-shape kw))
+           (vsh (ten/tensor-shape vw))
+           (rk (length qsh)))
+      (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (fx>= rk 3)
+                    (fx> (ten/tensor-numel qw) 0) (fx> (ten/tensor-numel kw) 0)
+                    (_cu/cpu-shape-eq ksh vsh)))
+        nil
+        (let* ((q-lead (take-i64 qsh (fx- rk 2)))
+               (bh (prod-i64 q-lead 1))
+               (sq (_cu/nth-i64 qsh (fx- rk 2)))
+               (sk (_cu/nth-i64 ksh (fx- rk 2)))
+               (d (_cu/nth-i64 qsh (fx- rk 1)))
+               (sc (if (eq dt 'f32) (num/f32-round scale) scale)))
+          (cond
+            ((not (and (fx> bh 0) (fx> sq 0) (fx> sk 0) (fx> d 0)
+                       (num/f64-finite-p sc) (f64> sc 0.0)))
+             nil)
+            ((null bias-opt)
+             (list 'sdpa-fwd (list qw kw vw) (list bh sq sk d causal sc)))
+            ((not (eq (ten/tensor-dtype bias-opt) dt)) nil)
+            (t
+             (let ((st (sdpa-bias-strides (ten/tensor-shape bias-opt) q-lead sq sk)))
+               (if (null st) nil
+                 (list 'sdpa-bias-fwd (list qw kw vw bias-opt)
+                       (list bh sq sk d causal sc (car st) (cadr st) (car (cddr st))))))))))))
+
+  ;; Returns (verb inputs args) for CPU_CONV1D_FWD on f32 (dense groups=1 or depthwise groups=Cin=Cout).
+  (def conv1d-fuse-spec ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
+                         (bsz i64) (cin i64) (lin i64) (cout i64) (ks i64)
+                         (stride i64) (pad i64) (groups i64)) -> any
+    (if (and (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+             (or (null b-opt) (eq (ten/tensor-dtype b-opt) 'f32))
+             (or (fx= groups 1) (and (fx= groups cin) (fx= cout cin))))
+      (list 'conv1d-fwd (list x w b-opt) (list bsz cin lin cout ks stride pad groups))
+      nil))
+
+  ;; Returns (verb inputs args) for CPU_CONV2D_FWD on f32.
+  (def conv2d-fuse-spec ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
+                         (bsz i64) (cin i64) (hin i64) (win i64) (cout i64)
+                         (khs i64) (kws i64) (sh i64) (sw i64) (ph i64) (pw i64)) -> any
+    (if (and (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+             (or (null b-opt) (eq (ten/tensor-dtype b-opt) 'f32)))
+      (list 'conv2d-fwd (list x w b-opt) (list bsz cin hin win cout khs kws sh sw ph pw))
+      nil))
+
+  ;; Returns (verb inputs args) for CPU_CONV_TRANSPOSE2D_FWD on f32.
+  (def conv-transpose2d-fuse-spec ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))
+                                   (bsz i64) (cin i64) (hin i64) (win i64) (cout i64)
+                                   (khs i64) (kws i64) (ph i64) (pw i64)) -> any
+    (if (and (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+             (or (null b-opt) (eq (ten/tensor-dtype b-opt) 'f32)))
+      (list 'conv-transpose2d-fwd (list x w b-opt) (list bsz cin hin win cout khs kws ph pw))
+      nil))
+
+  ;; Validates f64 iSTFT inputs and returns (eff-len . (verb inputs args)) for CPU_ISTFT_F64.
+  (def istft-f64-prep ((re ten/Tensor) (im ten/Tensor) (win ten/Tensor)
+                       (n-fft i64) (hop i64) (center bool) (out-len i64)) -> (pair i64 any)
+    (let* ((rsh (ten/tensor-shape re))
+           (ish (ten/tensor-shape im))
+           (wsh (ten/tensor-shape win))
+           (exp-bins (fx+ (fxshr n-fft 1) 1)))
+      (cond
+        ((not (and (eq (ten/tensor-dtype re) 'f64) (eq (ten/tensor-dtype im) 'f64)
+                   (eq (ten/tensor-dtype win) 'f64)))
+         (error "t-istft: requires f64 spectrum and window tensors"))
+        ((or (fx< n-fft 2) (fx> n-fft 65536) (not (fx= (fxand n-fft (fx- n-fft 1)) 0)))
+         (error "t-istft: n-fft must be a power of 2 in [2, 65536]"))
+        ((or (fx< hop 1) (fx> hop n-fft) (fx< out-len 0))
+         (error "t-istft: invalid hop or output length"))
+        ((or (not (fx= (length rsh) 2)) (not (_cu/cpu-shape-eq rsh ish))
+             (not (fx= (cadr rsh) exp-bins)) (fx<= (car rsh) 0))
+         (error "t-istft: re/im must have shape [n_frames, n_fft/2 + 1]"))
+        ((or (not (fx= (length wsh) 1)) (fx< (car wsh) 1) (fx> (car wsh) n-fft))
+         (error "t-istft: window must be 1D with length in [1, n_fft]"))
+        (t
+         (let* ((n-frames (car rsh))
+                (raw-len (fx+ n-fft (fx* (fx- n-frames 1) hop)))
+                (trim (if center (fxshr n-fft 1) 0))
+                (avail (fx- raw-len (fx* 2 trim)))
+                (eff-len (if (fx> out-len 0) out-len avail)))
+           (if (or (fx< eff-len 1) (fx> (fx+ trim eff-len) raw-len))
+             (error "t-istft: output length exceeds synthesis span")
+             (cons eff-len (list 'istft-f64 (list re im win) (list n-fft hop center eff-len))))))))))
