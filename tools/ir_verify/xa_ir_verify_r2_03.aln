@@ -1593,11 +1593,65 @@
       (list 4 0 2) (list 3 5 -24 0) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_str_eq")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
+;; Resolve an aligned 8-byte frame-slot offset for base `rbp` (5) or fixed-`rsp` (4) given exit `rsp-end <= 0` (`1` = unknown).
+(def xav-fx-frame-off (base disp (rsp-end i64)) -> i64
+  (cond
+    ((not (numberp disp)) 1)
+    ((equal base 5) disp)
+    ((and (equal base 4) (fx<= rsp-end 0) (fx>= disp 0)) (fx+ rsp-end disp))
+    (t 1)))
+
+;; Advance `rbp`-relative `rsp` offset `ro <= 0` (`1` = unknown/unframed) across one x86-64 MIR instruction `ins`.
+(def xav-eqi-step-rsp ((ins list) (ro i64)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((equal ins '(1 5 4)) 0)
+      ((equal ins '(1 4 5)) (if (fx<= ro 0) 0 1))
+      ((or (fx= op 18) (fx= op 20)) (if (fx<= ro 0) (fx- ro 8) 1))
+      ((fx= op 19)
+       (if (and (fx<= ro 0) (not (equal (xav-i1 ins) 4)) (not (equal (xav-i1 ins) 5)) (fx<= (fx+ ro 8) 0))
+         (fx+ ro 8) 1))
+      ((and (fx= op 12) (equal (xav-i1 ins) 4) (numberp (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+       (if (fx<= ro 0) (fx- ro (xav-i2 ins)) 1))
+      ((and (fx= op 11) (equal (xav-i1 ins) 4) (numberp (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+       (if (and (fx<= ro 0) (fx<= (fx+ ro (xav-i2 ins)) 0)) (fx+ ro (xav-i2 ins)) 1))
+      ((or (fx= op 9) (fx= op 59)) ro)
+      (t (let ((wm (xav-gpr-write-superset ins)))
+           (if (and (fx<= ro 0) (fx= (fxand wm 48) 0)) ro 1))))))
+
+;; Compute exact `rbp`-relative `rsp` at the end of block `[s, e)` from entry state `st0`, or `1` if unframed/unknown.
+(def- xav-fx-blk-out-rsp-loop ((imap xai-inst-vec) (i i64) (e i64) (rsp i64) (framed bool)) -> i64
+  (if (fx>= i e)
+    (if framed rsp 1)
+    (let* ((ins (at imap i)) (op (car ins)))
+      (cond
+        ((equal ins '(1 5 4)) (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e 0 t))
+        ((equal ins '(1 4 5)) (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e 0 framed))
+        ((or (fx= op 18) (fx= op 20)) (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e (fx- rsp 8) framed))
+        ((fx= op 19)
+         (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e (fx+ rsp 8)
+           (and framed (not (equal (xav-i1 ins) 4)) (not (equal (xav-i1 ins) 5)) (fx<= (fx+ rsp 8) 0))))
+        ((and (fx= op 12) (equal (xav-i1 ins) 4) (numberp (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+         (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e (fx- rsp (xav-i2 ins)) framed))
+        ((and (fx= op 11) (equal (xav-i1 ins) 4) (numberp (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+         (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e (fx+ rsp (xav-i2 ins)) (and framed (fx<= (fx+ rsp (xav-i2 ins)) 0))))
+        ((or (fx= op 9) (fx= op 59))
+         (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e rsp framed))
+        (t
+         (let ((wm (xav-gpr-write-superset ins)))
+           (xav-fx-blk-out-rsp-loop imap (fx+ i 1) e rsp
+             (and framed (fx= (fxand wm 48) 0)))))))))
+
+;; Wrapper returning `rbp`-relative exit `rsp <= 0` for block `[s, e)` from `st0`, or `1` when unframed/unknown.
+;; `st0[0]` is `entry_rsp`-relative while `rbp` sits at `entry_rsp - 8`, so `rbp`-relative `rsp` is `st0[0] + 8`.
+(def xav-fx-blk-out-rsp ((imap xai-inst-vec) (s i64) (e i64) st0) -> i64
+  (xav-fx-blk-out-rsp-loop imap s e (fx+ (at st0 0) 8) (xav-flag-pm (at st0 2) 1)))
+
 ;; Walk backward in `[s, j]` from a fixnum tag test on `tr` to find a preceding `(25 tr r2)` (`or tr, r2`),
-;; skipping only aligned 8-byte `[rbp+off]` frame-slot stores (`op 3` / `op 142`, recording every overwritten
-;; offset in `killed`) and pure non-store single-GPR ops (`xav-fx-slot-skip-p`, recording every written GPR
-;; bit in `ekm`). Returns `(values or-idx ekm killed)`, with `or-idx = -1` if no sound `or` is reached.
-(def xav-fx-guard-find-or ((imap xai-inst-vec) (s i64) (j i64) (tr i64) (ekm i64) (killed xai-int-list))
+;; skipping only aligned 8-byte `[rbp+off]`/`[rsp+disp]` frame-slot stores (`op 3` / `op 142`, recording every
+;; overwritten `rbp`-relative offset in `killed`) and pure non-store single-GPR ops (`xav-fx-slot-skip-p`, recording
+;; every written GPR bit in `ekm`). Returns `(values or-idx ekm killed)`, with `or-idx = -1` if no sound `or` is reached.
+(def xav-fx-guard-find-or ((imap xai-inst-vec) (s i64) (j i64) (tr i64) (ekm i64) (killed xai-int-list) (rsp-end i64))
   -> (values i64 i64 xai-int-list)
   (if (fx< j s)
     (values -1 ekm killed)
@@ -1607,16 +1661,16 @@
         ((and (fx= op 25) (equal (xav-i1 ins) tr)
               (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 16))
          (values j ekm killed))
-        ((and (or (fx= op 3) (fx= op 142)) (equal (xav-i1 ins) 5))
-         (let ((off (xav-i2 ins)))
-           (if (and (numberp off) (fx= (fxand off 7) 0) (fx<= off -16))
-             (xav-fx-guard-find-or imap s (fx- j 1) tr ekm (cons off killed))
+        ((or (fx= op 3) (fx= op 142))
+         (let ((off (xav-fx-frame-off (xav-i1 ins) (xav-i2 ins) rsp-end)))
+           (if (and (fx= (fxand off 7) 0) (fx<= off -16))
+             (xav-fx-guard-find-or imap s (fx- j 1) tr ekm (cons off killed) rsp-end)
              (values -1 ekm killed))))
         ((xav-fx-slot-skip-p ins tr)
          (let ((wm (xav-gpr-write-superset ins)))
-           (if (or (fx= wm 65535) (not (fx= (fxand wm (fxor (xav-bitm tr) 32)) 0)))
+           (if (or (fx= wm 65535) (not (fx= (fxand wm (fxor (xav-bitm tr) 48)) 0)))
              (values -1 ekm killed)
-             (xav-fx-guard-find-or imap s (fx- j 1) tr (fxor ekm wm) killed))))
+             (xav-fx-guard-find-or imap s (fx- j 1) tr (fxor ekm wm) killed rsp-end))))
         (t (values -1 ekm killed))))))
 
 ;; Expected rejection reasons for `xav-air-neg-str-eq-cases`.
@@ -1659,11 +1713,248 @@
       (list 4 2 7) (list 28 7 7) (list 5 "e" 10) (list 1 2 7) (list 0 10)
       (list 1 11 6) (list 25 11 2) (list 1 9 11) (list 13 11 7) (list 5 "ne" 20)
       (list 1 0 9) (list 23 0 9) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; Fixed-rsp `[rsp+32]` (= `[rbp-160]`, disjoint from `[rbp-40]`) spill between `or` and `test 7` (from rbp->rsp pass).
+    (cons "air-mir-pos-or-spill-rsp-disp8"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (list "xfn_orsp_pos_rsp" 2 192 t
+          (list
+            (list 0 "xfn_orsp_pos_rsp") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
+            (list 3 5 -40 11) (list 25 11 2) (list 3 4 32 11) (list 13 11 7) (list 5 "ne" 20)
+            (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 3 5 -40 0) (list 2 2 5 -40)
+            (list 1 6 2) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Closure tag-4 guard with deep `[rsp+32]` (= `[rbp-160]`) spill/reload propagated via `xav-slot-eq-step`.
+    (cons "air-mir-pos-clo-slot-eq-rsp-disp8"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (list "xfn_clo_pos_rsp" 2 192 t
+          (list
+            (list 0 "xfn_clo_pos_rsp") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 3 4 32 7) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 10 4 32) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Non-entry block closure tag-4 guard with `[rsp+32]` (= `[rbp-160]`) spill: pins block-entry `ro0` in `xav-slot-eq-sim`.
+    (cons "air-mir-pos-clo-slot-eq-rsp-nonentry"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (list "xfn_clo_pos_rsp2" 2 192 t
+          (list
+            (list 0 "xfn_clo_pos_rsp2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 7 10) (list 0 10)
+            (list 3 4 32 7) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 10 5 -160) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Materialized-flag slot guard (`f == tr == rax`) with unrelated `[rsp+32]` (= `[rbp-160]`) store before `test rax, rax`.
+    (cons "air-mir-pos-flag-slot-rsp-disp8"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (list "xfn_flsp_pos_rsp" 2 192 t
+          (list
+            (list 0 "xfn_flsp_pos_rsp") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 142 5 -56 7) (list 2 0 5 -56) (list 13 0 7) (list 140 "e" 0) (list 141 0)
+            (list 142 4 32 7) (list 28 0 0) (list 5 "e" 20)
+            (list 2 1 5 -56) (list 14 2 1 8) (list 3 5 -24 2) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))))
+
+;; Hostile negative MIR fixtures pinning fixed-rsp offset tracking across `xav-fx-blk-out-rsp`, `xav-eqi-step-rsp`,
+;; `xav-fx-guard-slot-scan`, and `xav-fx-flag-slot-find`.
+(def- xav-air-neg-rsp-cases () -> list
+  (list
+    ;; `push 7; pop r10` inside guarded block before `[rsp+48]` store aliasing `[rbp-40]`: pins push/pop in `xav-fx-blk-out-rsp`.
+    (xav-amir-neg "air-mir-neg-or-spill-rsp-push-pop" "xfn_rspn_1" 2 t
+      (list 0 "xfn_rspn_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
+      (list 20 7) (list 19 10)
+      (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
+      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; `sub rsp, 16; add rsp, 16` inside guarded block before `[rsp+48]` (= `[rbp-40]`): pins `add rsp` in `xav-fx-blk-out-rsp`.
+    (xav-amir-neg "air-mir-neg-or-spill-rsp-sub-add" "xfn_rspn_2" 2 t
+      (list 0 "xfn_rspn_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
+      (list 12 4 16) (list 11 4 16)
+      (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
+      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; Multi-block entry (`st0[0] + 8` carries exact `rbp`-relative `rsp` into successor block without `mov rbp, rsp`).
+    (xav-amir-neg "air-mir-neg-or-spill-rsp-blk-entry" "xfn_rspn_3" 2 t
+      (list 0 "xfn_rspn_3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 4 11 7) (list 7 10)
+      (list 0 10) (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
+      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; Closure CFI: `push 7; pop r10`, store nil at `[rbp-168]`, store guarded closure `rdi` via `[rsp+32]` (= `[rbp-160]`);
+    ;; Block 1 loads `[rbp-168]` (nil): must NOT match closure (pins `pop` tracking in `xav-eqi-step-rsp`).
+    (cons "air-mir-neg-clo-slot-eq-rsp-push-pop-lo"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_4" 2 192 t
+          (list
+            (list 0 "xfn_rspn_4") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 20 7) (list 19 10) (list 4 6 7) (list 3 5 -168 6) (list 3 4 32 7)
+            (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 10 5 -168) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Closure CFI: `push 7; pop r10`, store nil at `[rbp-152]`, store guarded closure `rdi` via `[rsp+32]` (= `[rbp-160]`);
+    ;; Block 1 loads `[rbp-152]` (nil): must NOT match closure (pins `push` tracking in `xav-eqi-step-rsp`).
+    (cons "air-mir-neg-clo-slot-eq-rsp-push-pop-hi"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_5" 2 192 t
+          (list
+            (list 0 "xfn_rspn_5") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 20 7) (list 19 10) (list 4 6 7) (list 3 5 -152 6) (list 3 4 32 7)
+            (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 10 5 -152) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Closure CFI: `sub rsp, 16; add rsp, 16`, store nil at `[rbp-176]`, store guarded closure `rdi` via `[rsp+32]` (= `[rbp-160]`);
+    ;; Block 1 loads `[rbp-176]` (nil): must NOT match closure (pins `add rsp` tracking in `xav-eqi-step-rsp`).
+    (cons "air-mir-neg-clo-slot-eq-rsp-sub-add"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_6" 2 192 t
+          (list
+            (list 0 "xfn_rspn_6") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 12 4 16) (list 11 4 16) (list 4 6 7) (list 3 5 -176 6) (list 3 4 32 7)
+            (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 10 5 -176) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; `xav-fx-guard-slot-scan` reloads `[rsp+24]` (= `[rbp-168]`): must NOT refine adjacent `[rbp-160]` (+8 off).
+    (cons "air-mir-neg-slot-scan-rsp-off-hi"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_7" 2 192 t
+          (list
+            (list 0 "xfn_rspn_7") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 4 6 7) (list 3 5 -168 7) (list 3 5 -160 6) (list 2 11 4 24) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 0 5 -160) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; `xav-fx-guard-slot-scan` reloads `[rsp+24]` (= `[rbp-168]`): must NOT refine adjacent `[rbp-176]` (-8 off).
+    (cons "air-mir-neg-slot-scan-rsp-off-lo"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_8" 2 192 t
+          (list
+            (list 0 "xfn_rspn_8") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 4 6 7) (list 3 5 -168 7) (list 3 5 -176 6) (list 2 11 4 24) (list 13 11 7) (list 5 "ne" 20)
+            (list 2 0 5 -176) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Materialized-flag slot guard with intervening `[rsp+48]` (= `[rbp-40]`) clobber: pins `xav-fx-flag-slot-find`.
+    (xav-amir-neg "air-mir-neg-flag-slot-rsp-clobber" "xfn_rspn_9" 2 t
+      (list 0 "xfn_rspn_9") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 3 5 -40 7) (list 2 11 5 -40) (list 13 11 7) (list 140 "e" 9) (list 141 9)
+      (list 3 4 48 6) (list 28 9 9) (list 5 "e" 20)
+      (list 2 0 5 -40) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; `sub rsp, 16` inside guarded block before `[rsp+64]` (= `[rbp-40]`) clobber: pins `sub rsp` in `xav-fx-blk-out-rsp`.
+    (xav-amir-neg "air-mir-neg-or-spill-rsp-sub-only" "xfn_rspn_10" 2 t
+      (list 0 "xfn_rspn_10") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
+      (list 12 4 16) (list 3 5 -40 11) (list 25 11 2) (list 3 4 64 6) (list 13 11 7) (list 5 "ne" 20)
+      (list 11 4 16) (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2")
+      (list 7 30) (list 0 20) (list 11 4 16) (list 0 30)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; Closure CFI: `(142 4 32 7)` (`[rsp+32]` = `[rbp-160]`) overwrites guarded closure slot with nil: pins `op 142` kill.
+    (cons "air-mir-neg-clo-slot-eq-rsp-kill-op142"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_rspn_11" 2 192 t
+          (list
+            (list 0 "xfn_rspn_11") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 168)
+            (list 3 4 32 7) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" 20)
+            (list 142 4 32 7) (list 2 10 5 -160) (list 2 11 10 4) (list 59 11)
+            (list 0 20) (list 4 0 7)
+            (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))))
+
+;; Expected rejection reasons for `xav-air-neg-rsp-cases`.
+(def- xav-air-neg-rsp-expected () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-or-spill-rsp-push-pop" "xfn_rspn_1@25: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-or-spill-rsp-sub-add" "xfn_rspn_2@25: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-or-spill-rsp-blk-entry" "xfn_rspn_3@21: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-clo-slot-eq-rsp-push-pop-lo" "xfn_rspn_4@17: unverified call-r target r11: not the code word of a tag-4-guarded closure")
+    (cons "air-mir-neg-clo-slot-eq-rsp-push-pop-hi" "xfn_rspn_5@17: unverified call-r target r11: not the code word of a tag-4-guarded closure")
+    (cons "air-mir-neg-clo-slot-eq-rsp-sub-add" "xfn_rspn_6@17: unverified call-r target r11: not the code word of a tag-4-guarded closure")
+    (cons "air-mir-neg-slot-scan-rsp-off-hi" "xfn_rspn_7@17: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-slot-scan-rsp-off-lo" "xfn_rspn_8@17: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-flag-slot-rsp-clobber" "xfn_rspn_9@20: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-or-spill-rsp-sub-only" "xfn_rspn_10@25: raw/unboxed value passed in rsi to rt_add2")
+    (cons "air-mir-neg-clo-slot-eq-rsp-kill-op142" "xfn_rspn_11@14: unverified call-r target r11: not the code word of a tag-4-guarded closure")))
+
+;; Build a Tier-2 x86-64 `raw-mv` must-def MIR dump with callee `fn` (body `body`) whose `rdx` return is rooted across `rt_alloc`.
+(def- xav-t2-rmv-rsp-dump ((fn str) (fsym sym) (body list)) -> list
+  (let ((xfn (cat "xfn_" fn)))
+    (list 'xa-air-mir-dump-v2 "m4b" nil
+      (list 'air-module "m"
+        (list 'func fn '((x val) (y val)) '-> '(val val) '(attrs (conv raw-mv)) '(block entry () (ret x y)))
+        (list 'func "caller" '((a val) (b val)) '-> '(val)
+          (list 'block 'entry nil
+            (list '= '((r0 val) (r1 val)) (list 'call (list 'sym fsym) 'a 'b)
+              '(attr abi ((raw-mv) (params val val) (rets val val))))
+            '(ret r1))))
+      (list
+        (list xfn 0 0 0
+          (append (list (list 0 xfn) '(18 5) '(1 5 4) '(20 0) '(12 4 24))
+            (append body '((1 4 5) (19 5) (21))))
+          nil
+          (list 'ev 1 (list 'air-fn fn)
+            '(tier2-v1 (sig (params val val) (rets val val) (raw-mv))
+               (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+        (list "xfn_caller" 1 32 0
+          (list '(0 "xfn_caller") '(18 5) '(1 5 4) '(20 1) '(20 7)
+            (list 9 xfn) '(3 5 -16 2) '(4 7 16) '(9 "rt_alloc") '(2 0 5 -16) '(1 4 5) '(19 5) '(21))
+          nil
+          '(ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params val val) (rets val) legacy)
+               (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Hostile Tier-2 `raw-mv` must-def negative MIR fixtures pinning fail-closed unknown-`rsp` stores (`sub/add rsp, 0`),
+;; `push imm` offset advance, and `op 142` `[rsp+disp]` slot offset arithmetic via `rbp`-relative reloads.
+(def- xav-air-neg-t2-rsp-cases () -> list
+  (list
+    ;; `sub rsp, 0` after call drops `rsp-off` to unknown: storing clobbered `rdx` to `[rsp+8]` must clear tracked slots.
+    (cons "air-mir-neg-t2-sub0-after-call"
+      (xav-t2-rmv-rsp-dump "f_rmv_s0a" 'f_rmv_s0a
+        '((3 5 -24 7) (9 "rt_b_cons") (12 4 0) (3 4 8 2) (2 2 5 -24))))
+    ;; `add rsp, 0` after call drops `rsp-off` to unknown: storing clobbered `rdx` to `[rsp+8]` must clear tracked slots.
+    (cons "air-mir-neg-t2-add0-after-call"
+      (xav-t2-rmv-rsp-dump "f_rmv_a0a" 'f_rmv_a0a
+        '((3 5 -24 7) (9 "rt_b_cons") (11 4 0) (3 4 8 2) (2 2 5 -24))))
+    ;; `sub rsp, 0` before call drops `rsp-off` to unknown: post-call clobbered `[rsp+8]` store must clear `[rbp-24]`.
+    (cons "air-mir-neg-t2-sub0-before-call"
+      (xav-t2-rmv-rsp-dump "f_rmv_s0b" 'f_rmv_s0b
+        '((3 5 -24 7) (12 4 0) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))))
+    ;; `sub rsp, 0` in prologue before `[rbp-24]` store: post-call clobbered `[rsp+8]` store must still clear `[rbp-24]`.
+    (cons "air-mir-neg-t2-sub0-prologue"
+      (xav-t2-rmv-rsp-dump "f_rmv_s0p" 'f_rmv_s0p
+        '((12 4 0) (3 5 -24 7) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))))
+    ;; `push 0` in prologue shifts `[rsp+8]` to `[rbp-24]`: clobbered `[rsp+8]` store + `[rbp-24]` reload pins `op 20` `-8`.
+    (cons "air-mir-neg-t2-pushi-clob-rbp-reload"
+      (xav-t2-rmv-rsp-dump "f_rmv_pi" 'f_rmv_pi
+        '((3 5 -24 7) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))))
+    ;; `op 142` imm store to `[rsp+8]` (= `[rbp-24]`) must NOT mark `[rbp-16]` (+8 off) defined.
+    (cons "air-mir-neg-t2-op142-rsp-off-hi"
+      (xav-t2-rmv-rsp-dump "f_rmv_i142h" 'f_rmv_i142h
+        '((9 "rt_b_cons") (3 5 -16 2) (142 4 8 7) (2 2 5 -16))))
+    ;; `op 142` imm store to `[rsp+8]` (= `[rbp-24]`) must NOT mark `[rbp-32]` (-8 off) defined.
+    (cons "air-mir-neg-t2-op142-rsp-off-lo"
+      (xav-t2-rmv-rsp-dump "f_rmv_i142l" 'f_rmv_i142l
+        '((9 "rt_b_cons") (3 5 -32 2) (142 4 8 7) (2 2 5 -32))))))
+
+;; Expected rejection reasons for `xav-air-neg-t2-rsp-cases`.
+(def- xav-air-neg-t2-rsp-expected () -> xai-str-pair-list
+  (let ((r "R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"))
+    (list
+      (cons "air-mir-neg-t2-sub0-after-call" r)
+      (cons "air-mir-neg-t2-add0-after-call" r)
+      (cons "air-mir-neg-t2-sub0-before-call" r)
+      (cons "air-mir-neg-t2-sub0-prologue" r)
+      (cons "air-mir-neg-t2-pushi-clob-rbp-reload" r)
+      (cons "air-mir-neg-t2-op142-rsp-off-hi" r)
+      (cons "air-mir-neg-t2-op142-rsp-off-lo" r))))
 
 ;; Hostile negative MIR fixtures pinning every soundness guard in `xav-fx-guard-find-or`.
 (def xav-air-neg-or-spill-cases () -> list
-  (list
+  (append (list
     ;; Intervening op 3 store clobbers `[rbp-40]` with untested nil (`rsi=7`): must NOT refine `[rbp-40]`.
     (xav-amir-neg "air-mir-neg-or-spill-clobber-slot-op3" "xfn_orsp_neg_1" 2 t
       (list 0 "xfn_orsp_neg_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -1723,11 +2014,12 @@
       (list 4 2 7) (list 28 7 7) (list 5 "e" 10) (list 1 2 7) (list 0 10)
       (list 1 11 6) (list 25 9 2) (list 13 11 7) (list 5 "ne" 20)
       (list 23 2 2) (list 1 6 2) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+    (append (xav-air-neg-rsp-cases) (xav-air-neg-t2-rsp-cases))))
 
 ;; Expected rejection reasons for `xav-air-neg-or-spill-cases`.
 (def xav-air-neg-or-spill-expected () -> xai-str-pair-list
-  (list
+  (append (list
     (cons "air-mir-neg-or-spill-clobber-slot-op3" "xfn_orsp_neg_1@23: raw/unboxed value passed in rsi to rt_add2")
     (cons "air-mir-neg-or-spill-clobber-slot-op142" "xfn_orsp_neg_2@22: raw/unboxed value passed in rsi to rt_add2")
     (cons "air-mir-neg-or-spill-clobber-r2" "xfn_orsp_neg_3@15: raw/unboxed value passed in rsi to rt_add2")
@@ -1736,4 +2028,73 @@
     (cons "air-mir-neg-or-spill-rsp-alias-store" "xfn_orsp_neg_6@23: raw/unboxed value passed in rsi to rt_add2")
     (cons "air-mir-neg-or-spill-partial-store" "xfn_orsp_neg_7@23: raw/unboxed value passed in rsi to rt_add2")
     (cons "air-mir-neg-or-spill-clobber-r2-slot" "xfn_orsp_neg_8@22: raw/unboxed value passed in rsi to rt_add2")
-    (cons "air-mir-neg-or-spill-or-other-dst" "xfn_orsp_neg_9@19: raw/unboxed value passed in rsi to rt_add2")))
+    (cons "air-mir-neg-or-spill-or-other-dst" "xfn_orsp_neg_9@19: raw/unboxed value passed in rsi to rt_add2"))
+    (append (xav-air-neg-rsp-expected) (xav-air-neg-t2-rsp-expected))))
+
+;; Bitmask of the first `nv` x86-64 GPR return registers (`rax=0, rdx=2, rcx=1, r8=8`).
+(def xav-t2-x64-ret-mask ((nv i64)) -> i64
+  (cond
+    ((fx<= nv 0) 0)
+    ((fx= nv 1) 1)
+    ((fx= nv 2) 5)
+    ((fx= nv 3) 7)
+    (t 263)))
+
+;; Update must-defined GPR bitmask `defs` across x86-64 direct call `(9 tgt)` using `cand`, `mvmin`, and `(rax-only . cca-set)`.
+(def xav-t2-x64-call-defs (tgt (defs i64) cand mvmin rt-p) -> i64
+  (cond
+    ((equal tgt "rt_x64_wr_slow")
+     (fxand defs 63487))
+    ((and (stringp tgt) (has (car rt-p) tgt))
+     (fxor defs 1))
+    ((and (stringp tgt) (has (cdr rt-p) tgt))
+     (fxor (fxand defs 65465) 1))
+    ((and (stringp tgt) (xav-str-ends-with-p tgt "$f64"))
+     (fxand defs 61480))
+    (t
+     (let* ((ntgt (if (stringp tgt) (xav-norm-callee-fn tgt) nil))
+            (c1 (if (and (stringp ntgt) (has cand ntgt)) (get cand ntgt) 1))
+            (c2 (if (and (stringp ntgt) (has mvmin ntgt)) (get mvmin ntgt) 1))
+            (cnv (if (fx> c1 c2) c1 c2)))
+       (fxor (fxand defs 61480) (xav-t2-x64-ret-mask cnv))))))
+
+;; Intersect two frame-slot sets (`disp -> t`).
+(def xav-t2-set-inter (a b)
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
+    (map)
+    (map-fold (lambda (acc k _v) (if (has b k) (put acc k t) acc)) (map) a)))
+
+;; Retain only tracked frame slots at or above `min-off` (dropping slots released below `rsp`).
+(def xav-t2-slots-ge (slots (min-off i64))
+  (if (fx= (map-len slots) 0)
+    slots
+    (map-fold (lambda (acc k _v) (if (fx>= k min-off) (put acc k t) acc)) (map) slots)))
+
+;; Propagate `(vec out-defs out-slots out-rsp)` to every CFG successor in `succs` using must-def meet, returning `(values in-m wl)`.
+(def xav-t2-cfg-meet-succs (succs (out-defs i64) out-slots (out-rsp i64) in-m wl)
+  (if (not (pairp succs))
+    (values in-m wl)
+    (let ((s (car succs)))
+      (if (not (has in-m s))
+        (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots out-rsp (put in-m s (vec out-defs out-slots out-rsp)) (cons s wl))
+        (let* ((old (get in-m s))
+               (od (at old 0))
+               (os (at old 1))
+               (or0 (at old 2))
+               (nd (fxand od out-defs))
+               (ns (xav-t2-set-inter os out-slots))
+               (nr (if (fx= or0 out-rsp) or0 1)))
+          (if (and (fx= nd od) (fx= (map-len ns) (map-len os)) (fx= nr or0))
+            (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots out-rsp in-m wl)
+            (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots out-rsp (put in-m s (vec nd ns nr)) (cons s wl))))))))
+
+;; Seed every address-taken local label block `(15 dst lbl)` in `imap[i..n)` with zero must-def state `(vec 0 {} 1)`
+;; into `(values in-m wl)` so catch handlers and their post-join successors are checked by `xav-t2-cfg-wl`.
+(def xav-t2-seed-x64-addr-blks (imap (i i64) (n i64) l2b in-m wl)
+  (if (fx>= i n)
+    (values in-m wl)
+    (let* ((ins (vec-ref imap i))
+           (hb (xav-t2-inst-addr-blk "x64" ins l2b)))
+      (if (and (fx>= hb 0) (not (has in-m hb)))
+        (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b (put in-m hb (vec 0 (map) 1)) (cons hb wl))
+        (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b in-m wl)))))
