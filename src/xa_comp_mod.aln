@@ -1934,6 +1934,128 @@
               (closed (xa-air-m4b-tail-bfs (map-keys m1) bmap rt-m m1)))
          (if (null closed) nil (cons closed rt-m)))))))
 
+;; Scan instructions of one AIR block for MV producers, escaped symbol refs, multi-dst calls, and direct calls.
+(def- xa-air-m4b-hfn-scan-insts (insts (i i64) (n i64) mv-p md-p esc-m calls)
+  (if (fx>= i n) (list mv-p md-p esc-m calls)
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+           (args (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+           (is-call (or (equal op "call") (equal op "call.u"))) (is-rt (equal op "call.rt"))
+           (md1 (or md-p (and (pairp ds) (pairp (cdr ds)) (not (and is-call (xa-air-int-call-raw-mv-p ins))))))
+           (c0 (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)) (str (xa-air-v-op-arg1 (car args))) nil))
+           (mv1 (or mv-p (and is-rt (equal c0 "rt_ffi_f64_dot_norm_ptr"))))
+           (esc1 (xa-air-ipa-svnm-esc-ops (if (and (or is-call is-rt) (not (null c0))) (cdr args) args) esc-m)))
+      (xa-air-m4b-hfn-scan-insts insts (fx+ i 1) n mv1 md1 esc1 (if (and is-call (not (null c0))) (cons c0 calls) calls)))))
+
+;; Scan blocks of one AIR function returning `(list mv-p md-p esc-m calls tcs bad-p)`
+;; where `tcs` keeps all direct tailcall targets and `bad-p` flags any non-allowlisted terminator.
+(def- xa-air-m4b-hfn-scan-blks (blks (b i64) (nb i64) rt-m raw-mv-p mv-p md-p esc-m calls tcs bad-p)
+  (if (fx>= b nb) (list mv-p md-p esc-m calls tcs bad-p)
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk))
+           (ir (xa-air-m4b-hfn-scan-insts ins 0 (vec-len ins) mv-p md-p esc-m calls))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (targs (if (null tm) nil (xa-air-term-args tm)))
+           (is-tc (or (equal top "tailcall") (equal top "tailcall.u"))) (is-tcrt (equal top "tailcall.rt"))
+           (tc-nm (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)) (str (xa-air-v-op-arg1 (car targs))) nil))
+           (esc2 (xa-air-ipa-svnm-esc-ops (if (and (or is-tc is-tcrt) (not (null tc-nm))) (cdr targs) targs) (nth 2 ir)))
+           (mv1 (or (nth 0 ir) (and is-tcrt (equal tc-nm "rt_ffi_f64_dot_norm_ptr"))
+                    (and (not raw-mv-p) (or (equal top "ret") (equal top "h.catch-ret")) (fx> (xa-list-len targs) 1))))
+           (md1 (or (nth 1 ir) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")))
+           (tcs1 (if (and is-tc (not (null tc-nm))) (cons tc-nm tcs) tcs))
+           (bad1 (or bad-p
+                     (cond (is-tc (null tc-nm))
+                           (is-tcrt (or (null tc-nm) (not (has rt-m tc-nm))))
+                           ((or (null tm) (equal top "ret") (equal top "jump") (equal top "br")
+                                (equal top "switch") (equal top "trap") (equal top "unreachable")
+                                (equal top "h.catch-ret")) nil)
+                           (t t)))))
+      (xa-air-m4b-hfn-scan-blks blks (fx+ b 1) nb rt-m raw-mv-p mv1 md1 esc2 (nth 3 ir) tcs1 bad1))))
+
+;; Record reverse edges `c -> nm` in `rev-m` for O(V+E) backward `m0` propagation over `raw-mv` calls and direct tailcalls.
+(def- xa-air-m4b-hfn-rev-add (cs nm rev-m)
+  (if (null cs) rev-m (xa-air-m4b-hfn-rev-add (cdr cs) nm (put rev-m (car cs) (cons nm (get rev-m (car cs)))))))
+
+;; Collect per-function MV/call/tailcall/bad-term/escape/reverse-edge facts over AIR function list `fns`.
+(def- xa-air-m4b-hfn-mv-scan (fns rt-m fset m0 md-m esc-m calls-m tcs-m bad-m rev-m)
+  (if (null fns) (list fset m0 md-m esc-m calls-m tcs-m bad-m rev-m)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn))
+           (rmv (xa-air-int-fn-raw-mv-p fn))
+           (mv0 (or (and (not rmv) (fx> (xa-list-len (xa-air-fn-rets fn)) 1)) (xa-air-v-has-attr-p at "var-results")))
+           (sr (xa-air-m4b-hfn-scan-blks blks 0 (vec-len blks) rt-m rmv mv0 nil esc-m nil nil nil))
+           (cs (nth 3 sr)) (tcs (nth 4 sr)) (bad (nth 5 sr))
+           (r1 (if (pairp tcs) (xa-air-m4b-hfn-rev-add tcs nm rev-m) rev-m))
+           (r2 (if (and rmv (pairp cs)) (xa-air-m4b-hfn-rev-add cs nm r1) r1)))
+      (xa-air-m4b-hfn-mv-scan (cdr fns) rt-m (put fset nm t)
+        (if (nth 0 sr) (put m0 nm t) m0) (if (nth 1 sr) (put md-m nm t) md-m) (nth 2 sr)
+        (if (null cs) calls-m (put calls-m nm cs)) (if (null tcs) tcs-m (put tcs-m nm tcs))
+        (if bad (put bad-m nm t) bad-m) r2))))
+
+;; True when any string in `xs` is present in `m`.
+(def- xa-air-m4b-any-in-map-p (xs m) -> bool
+  (cond ((null xs) nil) ((has m (car xs)) t) (t (xa-air-m4b-any-in-map-p (cdr xs) m))))
+
+;; Close `m0` backwards over `rev-m` (`raw-mv` callers and direct tailcallers) via O(V+E) worklist BFS.
+(def- xa-air-m4b-hfn-rev-step (ps m0 wl)
+  (cond ((null ps) (cons m0 wl))
+        ((has m0 (car ps)) (xa-air-m4b-hfn-rev-step (cdr ps) m0 wl))
+        (t (xa-air-m4b-hfn-rev-step (cdr ps) (put m0 (car ps) t) (cons (car ps) wl)))))
+
+(def- xa-air-m4b-hfn-rev-bfs (wl rev-m m0)
+  (if (null wl) m0
+    (let* ((ps (get rev-m (car wl))) (r (if (null ps) (cons m0 (cdr wl)) (xa-air-m4b-hfn-rev-step ps m0 (cdr wl)))))
+      (xa-air-m4b-hfn-rev-bfs (cdr r) rev-m (car r)))))
+
+;; Seed `(m1 . wl)` with `m0`, every `md-m` fn, and every fn whose direct calls or tailcalls target `m0` (O(V+E)).
+(def- xa-air-m4b-hfn-seed-m1 (fset m0 md-m calls-m tcs-m)
+  (map-fold
+    (lambda (st nm _v)
+      (if (has m0 nm)
+        (cons (car st) (cons nm (cdr st)))
+        (if (or (has md-m nm)
+                (xa-air-m4b-any-in-map-p (get calls-m nm) m0)
+                (xa-air-m4b-any-in-map-p (get tcs-m nm) m0))
+          (cons (put (car st) nm t) (cons nm (cdr st)))
+          st)))
+    (cons m0 nil) fset))
+
+;; Add direct tailcallees `ks` into `(excl . wl)`, failing closed (`nil`) if any target is missing from `fset`.
+(def- xa-air-m4b-hfn-tbfs-add (ks fset excl wl)
+  (if (null ks) (cons excl wl)
+    (let ((k (car ks)))
+      (cond ((not (has fset k)) nil)
+            ((has excl k) (xa-air-m4b-hfn-tbfs-add (cdr ks) fset excl wl))
+            (t (xa-air-m4b-hfn-tbfs-add (cdr ks) fset (put excl k t) (cons k wl)))))))
+
+;; Forward BFS closure over `tcs-m` from `wl`; returns closed exclusion map or `nil` on `bad-m` or unknown tailcall.
+(def- xa-air-m4b-hfn-tbfs (wl fset tcs-m bad-m excl)
+  (if (null wl) excl
+    (let* ((nm (car wl)) (rem (cdr wl)))
+      (if (has bad-m nm)
+        nil
+        (let ((tcs (get tcs-m nm)))
+          (if (null tcs)
+            (xa-air-m4b-hfn-tbfs rem fset tcs-m bad-m excl)
+            (let ((r (xa-air-m4b-hfn-tbfs-add tcs fset excl rem)))
+              (if (null r) nil (xa-air-m4b-hfn-tbfs (cdr r) fset tcs-m bad-m (car r))))))))))
+
+;; Build closed-world standalone ELF `(excl-m . rt-m)` context over AIR functions `fns` for `"sv-clean-x64"` tagging
+;; in strict O(V+E) time (unordered `map-fold`, zero `map-keys` sorts).
+(def xa-air-m4b-build-hfn-mv-excl-map (fns)
+  (let* ((rt-m (xa-air-ipa-svnm-x64-rt-map))
+         (sc (xa-air-m4b-hfn-mv-scan fns rt-m (map) (map) (map) (map) (map) (map) (map) (map)))
+         (fset (nth 0 sc)) (m0 (nth 1 sc)) (md-m (nth 2 sc)) (esc-m (nth 3 sc))
+         (calls-m (nth 4 sc)) (tcs-m (nth 5 sc)) (bad-m (nth 6 sc)) (rev-m (nth 7 sc)))
+    (if (fx= (map-len m0) 0) (cons m0 rt-m)
+      (let* ((m0-wl (map-fold (lambda (acc k _v) (cons k acc)) nil m0))
+             (m0c (xa-air-m4b-hfn-rev-bfs m0-wl rev-m m0)))
+        (if (map-fold (lambda (hit k _v) (or hit (has esc-m k))) nil m0c) nil
+          (let* ((s1 (xa-air-m4b-hfn-seed-m1 fset m0c md-m calls-m tcs-m))
+                 (closed (xa-air-m4b-hfn-tbfs (cdr s1) fset tcs-m bad-m (car s1))))
+            (if (null closed) nil
+              (cons (if (fx= (map-len bad-m) 0)
+                      closed
+                      (map-fold (lambda (m k _v) (put m k t)) closed bad-m))
+                    rt-m))))))))
+
 ;; Add relocation target label names from a worker chunk's `rels` list into map `m`.
 (def- xa-m4b-lit-rels (rels m)
   (if (null rels)
