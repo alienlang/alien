@@ -2390,8 +2390,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 278) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..278 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 288) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..288 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2430,11 +2430,11 @@
                   (xa-be-x64-i32-fits (nth 2 ins)))
            errs
            (cons (cat "invalid reg-imm32 operand at #" (str idx)) errs)))
-        ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137) (fx= op 183))
+        ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137) (fx= op 183) (fx= op 285) (fx= op 286))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins))
                   (numberp (nth 2 ins))
-                  (fx>= (nth 2 ins) 0)
-                  (fx<= (nth 2 ins) 63))
+                  (fx>= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 1 0))
+                  (fx<= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 31 63)))
            errs
            (cons (cat "invalid shift/rot imm operand at #" (str idx)) errs)))
         ((or (fx= op 15) (fx= op 16) (fx= op 180))
@@ -2463,7 +2463,7 @@
          (if (and (numberp (nth 1 ins)) (xa-be-x64-i32-fits (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
            errs
            (cons (cat "invalid mov-gsr operand at #" (str idx)) errs)))
-        ((fx= op 77)
+        ((or (fx= op 77) (fx= op 284))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
                   (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins)))
            errs
@@ -2474,7 +2474,7 @@
 (def xa-be-x64-chk-one-inst-ext (ins op idx errs)
   (case op
     ((1 22 23 24 25 26 27 28 263 29 30 37 56 69 78 189 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94
-      99 100 101 102 116 117 118 119 132 133 139 163 152 153 154 156 158 159 160 240 241 242
+      99 100 101 102 116 117 118 119 132 133 139 163 152 153 154 156 158 159 160 240 241 242 279 280 281 282 283
       164 165 166 167 168 169 170 173 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 214)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))) errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
@@ -2498,7 +2498,7 @@
               (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
        errs (cons (cat "invalid xxi imm8 operand at #" (str idx)) errs)))
     (261 (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 4) (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins)) (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (xa-be-x64-i32-fits (nth 3 ins))) errs (cons (cat "invalid movsxd-rm32 operand at #" (str idx)) errs)))
-    ((2 14 38 81 95 97 114 135 143 245 106 111 121 126 127 134 171)
+    ((2 14 38 81 95 97 114 135 143 245 106 111 121 126 127 134 171 288)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))) errs
        (cons (cat "invalid mem load operand at #" (str idx)) errs)))
     ((3 39 72 73 74 96 98 115 136 144 107 122 128 151)
@@ -2512,7 +2512,7 @@
            (if (and (numberp wty) (or (fx= wty 8) (fx= wty 16) (fx= wty 32))
                     (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
              errs (cons (cat "invalid movsx-rr operand at #" (str idx)) errs))))
-    (148 (let ((sc (nth 4 ins)) (dp (nth 5 ins)))
+    ((148 287) (let ((sc (nth 4 ins)) (dp (nth 5 ins)))
            (cond
              ((not (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins))))
               (cons (cat "invalid lea-sib reg at #" (str idx)) errs))

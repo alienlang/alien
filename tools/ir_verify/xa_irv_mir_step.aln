@@ -12,24 +12,26 @@
      (xav-amir-step-fpm-fast ,ins ,prev-ins ,rsp ,framed ,fpm ,l2b ,rmask ,wmask ,code-lbls ,nhr-cs3)))
 
 ;; Update partial-RFLAGS taint bits in `cd`: bit 57 (`bt-rr`, op 263, CF-only), bit 58 (`imul-rr`/`mul-r`/`imul-r`/
-;; `imul-rri`, ops 37/63/64/77, CF+OF-only), and bit 59 (OF-undefined: immediate shifts 34/35/36 by 2..63 after bit
-;; 57/58, or `bsf`/`bsr` 78/139 after bit 58). Complete writers (incl. `rdseed` 236 and 1-bit shifts) clear bits 57..59.
+;; `imul-rri`/`imul32-rr`/`imul32-rri`, ops 37/63/64/77/283/284, CF+OF-only), and bit 59 (OF-undefined: immediate
+;; shifts 34/35/36 by 2..63 after bit 57/58, `shl32`/`shr32` 285/286 by 2..31, or `bsf`/`bsr` 78/139 after bit 58).
+;; Complete writers (`10..13`, `22..33`, `279..282`, `rdseed` 236, 1-bit shifts) clear bits 57..59.
 (def- xav-amir-step-pflags ((cd i64) (ins list) (op-f i64)) -> i64
   (cond
     ((fx= op-f 263) (fxor cd 144115188075855872))
-    ((or (fx= op-f 37) (fx= op-f 63) (fx= op-f 64) (fx= op-f 77))
+    ((or (fx= op-f 37) (fx= op-f 63) (fx= op-f 64) (fx= op-f 77) (fx= op-f 283) (fx= op-f 284))
      (fxor (fxand cd (fxxor 720575940379279360 -1)) 288230376151711744))
-    ((or (fx= op-f 34) (fx= op-f 35) (fx= op-f 36))
+    ((or (fx= op-f 34) (fx= op-f 35) (fx= op-f 36) (fx= op-f 285) (fx= op-f 286))
      (let ((k (xav-i2 ins)))
        (cond
          ((or (not (fixnump k)) (fx= k 0)) cd)
          ((fx= k 1) (fxand cd (fxxor 1008806316530991104 -1)))
-         ((not (fx= (fxand cd 432345564227567616) 0))
+         ((or (fx= op-f 285) (fx= op-f 286) (not (fx= (fxand cd 432345564227567616) 0)))
           (fxor (fxand cd (fxxor 432345564227567616 -1)) 576460752303423488))
          (t cd))))
     ((and (or (fx= op-f 78) (fx= op-f 139)) (not (fx= (fxand cd 288230376151711744) 0)))
      (fxor (fxand cd (fxxor 288230376151711744 -1)) 576460752303423488))
     ((or (and (fx>= op-f 10) (fx<= op-f 13)) (and (fx>= op-f 22) (fx<= op-f 33))
+         (and (fx>= op-f 279) (fx<= op-f 282))
          (fx= op-f 9) (fx= op-f 59) (fx= op-f 61) (fx= op-f 69) (fx= op-f 72)
          (fx= op-f 74) (fx= op-f 91) (fx= op-f 163) (fx= op-f 235) (fx= op-f 236) (fx= op-f 266))
      (fxand cd (fxxor 1008806316530991104 -1)))
@@ -2480,8 +2482,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 278)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..278): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 288)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..288): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
