@@ -3446,18 +3446,18 @@ export function xaBeA64LeafUAssemble(cSym: unknown, ps: unknown, r: unknown, tag
   }
 }
 
-/** Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register. */
+/** Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`. */
 // local
 function xaBeA64LeafEntryGuards(cSym: unknown, slow: unknown): unknown {
   return [
-    [sym("cbnz"), 9n, slow],
+    [sym("cbnz"), 10n, slow],
+    [sym("orr-r"), 10n, 10n, 9n],
     [sym("ldar-b"), 9n, 9n],
     [sym("adr-lbl"), 9n, "rt_lib_init_errbuf"],
-    [sym("cbnz"), 9n, slow],
+    [sym("orr-r"), 10n, 10n, 9n],
     [sym("ldar-x"), 9n, 9n],
     [sym("adr-lbl"), 9n, "rt_lib_err_active"],
-    [sym("bcond"), "ne", slow],
-    [sym("cmp-i"), 9n, 1n],
+    [sym("sub-i"), 10n, 9n, 1n],
     [sym("ldar-x"), 9n, 9n],
     [sym("adr-lbl"), 9n, "rt_lib_init_state"],
     [sym("lbl"), cSym]

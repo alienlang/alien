@@ -765,7 +765,14 @@ private func xaCompTmplScanRecPieces(_ lut: Any?, _ s: Any?, _ i: Any?, _ end: A
                 if (a | b) > 63 {
                     return "all"
                 } else {
-                    return xaCompTmplScanRecPieces(lut, s, j, end, need.merging([a | (b << 6): true]) { _, new in new })
+                    let k = a | (b << 6)
+                    return xaCompTmplScanRecPieces(
+                        lut,
+                        s,
+                        j,
+                        end,
+                        ((need.index(forKey: k) != nil) ? need : need.merging([k: true]) { _, new in new })
+                    )
                 }
             } else {
                 return "all"
@@ -781,25 +788,27 @@ private func xaCompTmplScanStartsPieces(_ starts: Any?, _ subs: Any?, _ lut: Any
     } else {
         let st = starts.0
         let sh = st & 15
-        let sub = subs[Int(sh)]
-        let pcs = sub[2]
+        let sb = subs[Int(sh)]
+        let pcs = sb[2]
         if vecp(pcs) {
             return xaCompTmplScanStartsPieces(starts.1, subs, lut, needM)
         } else {
-            let s = sub[0]
+            let s = sb[0]
             let off = st >> 4
             let end = stringFind(s, "\n", off)
+            let rec = sub(s, off, end)
             let cur0 = needM[sh]
             let cur = (cur0 == nil ? [:] : cur0)
-            let nxt = xaCompTmplScanRecPieces(lut, s, off, end, cur)
+            let nxt = xaCompTmplScanRecPieces(lut, rec, 0, Int64(rec.count), cur)
             return xaCompTmplScanStartsPieces(starts.1, subs, lut, needM.merging([sh: nxt]) { _, new in new })
         }
     }
 }
 
-/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
-private func xaCompTmplPiecesSel(_ lut: Any?, _ s: Any?, _ i: Any?, _ end: Any?, _ need: Any?, _ idx: Any?, _ acc: Any?) -> Any? {
-    if i >= end {
+/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+/// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+private func xaCompTmplPiecesSel(_ lut: Any?, _ s: Any?, _ i: Any?, _ end: Any?, _ need: Any?, _ idx: Any?, _ rem: Any?, _ acc: Any?) -> Any? {
+    if (i >= end || (!(need == "all") && rem <= 0)) {
         return xaAirListToVec(reverse(acc))
     } else if (need == "all" || (need.index(forKey: idx) != nil)) {
         let r = xaCompTmplRunDirect(lut, s, i, end, 0, nil)
@@ -810,11 +819,13 @@ private func xaCompTmplPiecesSel(_ lut: Any?, _ s: Any?, _ i: Any?, _ end: Any?,
             end,
             need,
             idx + 1,
+            rem - 1,
             ((nth(1, r), reverse(nth(2, r))), acc)
         )
     } else {
-        let j = xaCompTmplSkipToSp(s, i, end)
-        return xaCompTmplPiecesSel(lut, s, j + 1, end, need, idx + 1, (nil, acc))
+        let sp = stringFind(s, " ", i)
+        let j = ((sp < 0 || sp > end) ? end : sp)
+        return xaCompTmplPiecesSel(lut, s, j + 1, end, need, idx + 1, rem, (nil, acc))
     }
 }
 
@@ -829,7 +840,22 @@ private func xaCompTmplMatSubs(_ subs: Any?, _ k: Any?, _ n: Any?, _ lut: Any?, 
             return xaCompTmplMatSubs(subs, k + 1, n, lut, needM, (sub, acc))
         } else {
             let need = (needM == "all" ? "all" : needM[k])
-            let pv = ((need == nil || (!(need == "all") && Int64(need.count) == 0)) ? [] : xaCompTmplPiecesSel(lut, sub[0], pcs.0, pcs.1, need, 0, nil))
+            let pv = ({
+                if (need == nil || (!(need == "all") && Int64(need.count) == 0)) {
+                    return []
+                } else {
+                    return xaCompTmplPiecesSel(
+                        lut,
+                        sub[0],
+                        pcs.0,
+                        pcs.1,
+                        need,
+                        0,
+                        (need == "all" ? 1 : Int64(need.count)),
+                        nil
+                    )
+                }
+            }())
             return xaCompTmplMatSubs(subs, k + 1, n, lut, needM, ([sub[0], sub[1], pv, sub[3]], acc))
         }
     }

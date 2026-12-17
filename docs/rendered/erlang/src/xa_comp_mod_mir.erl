@@ -804,7 +804,18 @@ xa_comp_tmpl_scan_rec_pieces(Lut, S, I, End, Need) ->
                             B = al_at(Lut, al_at(S, al_wrap((P + 3)))),
                             case ((A bor B) > 63) of
                                 true -> all;
-                                false -> xa_comp_tmpl_scan_rec_pieces(Lut, S, J, End, al_put(Need, (A bor al_wrap((B bsl 6))), true))
+                                false ->
+                                    K = (A bor al_wrap((B bsl 6))),
+                                    xa_comp_tmpl_scan_rec_pieces(
+                                        Lut,
+                                        S,
+                                        J,
+                                        End,
+                                        case maps:is_key(K, Need) of
+                                            true -> Need;
+                                            false -> al_put(Need, K, true)
+                                        end
+                                    )
                             end;
                         false -> all
                     end
@@ -819,28 +830,30 @@ xa_comp_tmpl_scan_starts_pieces(Starts, Subs, Lut, NeedM) ->
         false ->
             St = al_car(Starts),
             Sh = (St band 15),
-            Sub = al_at(Subs, Sh),
-            Pcs = al_at(Sub, 2),
+            Sb = al_at(Subs, Sh),
+            Pcs = al_at(Sb, 2),
             case (is_tuple(Pcs) andalso element(1, Pcs) =:= al_vec) of
                 true -> xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, NeedM);
                 false ->
-                    S = al_at(Sub, 0),
+                    S = al_at(Sb, 0),
                     Off = (St bsr 4),
                     End = string_find(S, "\n", Off),
+                    Rec = al_sub(S, Off, End),
                     Cur0 = maps:get(Sh, NeedM, nil),
                     Cur = case (Cur0 =:= nil orelse Cur0 =:= []) of
                         true -> #{};
                         false -> Cur0
                     end,
-                    Nxt = xa_comp_tmpl_scan_rec_pieces(Lut, S, Off, End, Cur),
+                    Nxt = xa_comp_tmpl_scan_rec_pieces(Lut, Rec, 0, al_len(Rec), Cur),
                     xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, al_put(NeedM, Sh, Nxt))
             end
     end.
 
-%% Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+%% Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+%% `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
 % local
-xa_comp_tmpl_pieces_sel(Lut, S, I, End, Need, Idx, Acc) ->
-    case (I >= End) of
+xa_comp_tmpl_pieces_sel(Lut, S, I, End, Need, Idx, Rem, Acc) ->
+    case ((I >= End) orelse ((not (Need =:= all)) andalso (Rem =< 0))) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
         false -> case ((Need =:= all) orelse maps:is_key(Idx, Need)) of
             true -> R = xa_comp_tmpl_run_direct(Lut, S, I, End, 0, nil),
@@ -851,10 +864,24 @@ xa_comp_tmpl_pieces_sel(Lut, S, I, End, Need, Idx, Acc) ->
                 End,
                 Need,
                 al_wrap((Idx + 1)),
+                al_wrap((Rem - 1)),
                 al_cons(al_cons(al_nth(1, R), lists:reverse(al_nth(2, R))), Acc)
             );
-            false -> J = xa_comp_tmpl_skip_to_sp(S, I, End),
-            xa_comp_tmpl_pieces_sel(Lut, S, al_wrap((J + 1)), End, Need, al_wrap((Idx + 1)), al_cons(nil, Acc))
+            false -> Sp = string_find(S, " ", I),
+            J = case ((Sp < 0) orelse (Sp > End)) of
+                true -> End;
+                false -> Sp
+            end,
+            xa_comp_tmpl_pieces_sel(
+                Lut,
+                S,
+                al_wrap((J + 1)),
+                End,
+                Need,
+                al_wrap((Idx + 1)),
+                Rem,
+                al_cons(nil, Acc)
+            )
         end
     end.
 
@@ -875,7 +902,20 @@ xa_comp_tmpl_mat_subs(Subs, K, N, Lut, NeedM, Acc) ->
                     end,
                     Pv = case ((Need =:= nil orelse Need =:= []) orelse ((not (Need =:= all)) andalso (al_len(Need) =:= 0))) of
                         true -> al_vec([]);
-                        false -> xa_comp_tmpl_pieces_sel(Lut, al_at(Sub, 0), al_car(Pcs), al_cdr(Pcs), Need, 0, nil)
+                        false ->
+                            xa_comp_tmpl_pieces_sel(
+                                Lut,
+                                al_at(Sub, 0),
+                                al_car(Pcs),
+                                al_cdr(Pcs),
+                                Need,
+                                0,
+                                case (Need =:= all) of
+                                    true -> 1;
+                                    false -> al_len(Need)
+                                end,
+                                nil
+                            )
                     end,
                     xa_comp_tmpl_mat_subs(
                         Subs,
