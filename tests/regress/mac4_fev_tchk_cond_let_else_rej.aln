@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must not treat a let-bound `else` variable as a default `cond` clause.
+(def- bad ((xs (list i64)) (b bool)) -> i64
+  (if (fx= (len xs) 999) (let ((else b)) (cond (else 1))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil t)))
+
+;; Entry point.
+(def main () (m))

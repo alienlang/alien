@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must join test-only `cond` clause types into the `cond` accumulator.
+(def- hl ((ys (list i64))) -> i64 (len ys))
+
+;; Helper passing a test-only `cond` expression to a typed list helper in a dead branch.
+(def- bad ((xs (list i64)) (x i64)) -> i64
+  (if (fx= (len xs) 999) (hl (cond (x))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad nil 1))
+
+;; Entry point.
+(def main () (m))
