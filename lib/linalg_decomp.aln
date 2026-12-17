@@ -1559,7 +1559,7 @@
                               (f64-vec-set e (fx- n 2) (f64-vec-ref (vec-ref arows (fx- n 2)) (fx- n 1)))
                               e))
              ((q0 (!vec f64-vec)) (tridiag-build-q v-cols taus 0 n (vec-make n (empty-f64v)))))
-        (tql-outer-loop d e1 q0 0 0 n))
+        (lc/tridiag-steqr-vecs d e1 q0 n "linalg: sym-eig failed to converge"))
       (let* ((k1 (fx+ k 1))
              ((v0 !f64-vec) (lc/copy-f64-into (vec-ref arows k) k1 (f64-vec-make n 0.0) k1 0 (fx- n k1)))
              (hr (householder-reflector v0 k1 n))
@@ -1574,60 +1574,6 @@
             (tridiag-and-tql arows1 (vec-set v-cols k v1) (f64-vec-set taus k tau)
               (f64-vec-set e k alpha) k1 n))))))
 
-  ;; Finds smallest m >= l where e[m] is negligible relative to |d[m]| + |d[m+1]| (borrows d and e).
-  (def- tql-find-split ((d &f64-vec) (e &f64-vec) (m i64) (n1 i64)) -> i64
-    (if (fx>= m n1)
-      n1
-      (let* ((dd (f64+ (fabs (f64-vec-ref d m)) (fabs (f64-vec-ref d (fx+ m 1)))))
-             (em (fabs (f64-vec-ref e m))))
-        (if (or (f64= em 0.0) (not (f64> em (f64* (lc/mat-eps) dd))))
-          m
-          (tql-find-split d e (fx+ m 1) n1)))))
-
-  ;; Pure self-tail-recursive implicit QL loop + bulge chase (chasing = t during chase; O(1) Wasm32 stack).
-  (def- tql-loop ((chasing bool) (d !f64-vec) (e !f64-vec) (q-cols (!vec f64-vec)) (cur f64-vec)
-                  (i i64) (l i64) (m i64) (s f64) (c f64) (p f64) (g f64)
-                  (iter i64) (n i64)) -> (res/Result (pair f64-vec (vec f64-vec)) str)
-    (cond
-      (chasing
-       (if (fx< i l)
-         (tql-loop nil (f64-vec-set d l (f64- (f64-vec-ref d l) p))
-                   (f64-vec-set (f64-vec-set e l g) m 0.0)
-                   (vec-set q-cols l cur) cur 0 l 0 0.0 0.0 0.0 0.0 (fx+ iter 1) n)
-         (let* ((ei (f64-vec-ref e i)) (f (f64* s ei)) (b (f64* c ei))
-                (r (lc/f64-hypot f g)) (i1 (fx+ i 1))
-                ((e1 !f64-vec) (f64-vec-set e i1 r)))
-           (if (f64= r 0.0)
-             (tql-loop nil (f64-vec-set d i1 (f64- (f64-vec-ref d i1) p))
-                       (f64-vec-set e1 m 0.0) (vec-set q-cols i1 cur) cur 0 l 0 0.0 0.0 0.0 0.0 (fx+ iter 1) n)
-             (let* ((ns (f64/ f r)) (nc (f64/ g r))
-                    (g1 (f64- (f64-vec-ref d i1) p)) (di (f64-vec-ref d i))
-                    (r2 (f64+ (f64* (f64- di g1) ns) (f64* 2.0 (f64* nc b))))
-                    (np (f64* ns r2))
-                    ((d1 !f64-vec) (f64-vec-set d i1 (f64+ g1 np)))
-                    (ng (f64- (f64* nc r2) b))
-                    (qi (vec-ref q-cols i))
-                    (nqi1 (f64-vec-axpy ns qi (f64-vec-scale cur nc)))
-                    (nqi (f64-vec-axpy (f64- 0.0 ns) cur (f64-vec-scale qi nc))))
-               (tql-loop t d1 e1 (vec-set q-cols i1 nqi1) nqi (fx- i 1) l m ns nc np ng iter n))))))
-      ((fx>= l n) (res/Ok (sort-val-cols d q-cols 0 n t)))
-      (t
-       (let ((nm (tql-find-split d e l (fx- n 1))))
-         (cond
-           ((fx= nm l) (tql-loop nil d e q-cols cur 0 (fx+ l 1) 0 0.0 0.0 0.0 0.0 0 n))
-           ((fx>= iter 80) (res/Err "linalg: sym-eig failed to converge"))
-           (t
-            (let* ((dl (f64-vec-ref d l)) (dl1 (f64-vec-ref d (fx+ l 1))) (el (f64-vec-ref e l))
-                   (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el))) (r0 (lc/f64-hypot g0 1.0))
-                   (ng (f64+ (f64- (f64-vec-ref d nm) dl) (f64/ el (f64+ g0 (lc/f64-copysign r0 g0)))))
-                   (qm (vec-ref q-cols nm)))
-              (tql-loop t d e q-cols qm (fx- nm 1) l nm 1.0 1.0 0.0 ng iter n))))))))
-
-  ;; Implicit QL outer entrypoint preserving existing callers.
-  (def- tql-outer-loop ((d !f64-vec) (e !f64-vec) (q-cols (!vec f64-vec)) (l i64) (iter i64) (n i64))
-    -> (res/Result (pair f64-vec (vec f64-vec)) str)
-    (tql-loop nil d e q-cols (empty-f64v) 0 l 0 0.0 0.0 0.0 0.0 iter n))
-
   ;; Finds index in [j, n) with smallest (if asc-p) or largest (if not asc-p) value in borrowed vals.
   (def- find-extreme-idx ((vals &f64-vec) (j i64) (n i64) (asc-p bool) (best-i i64) (best-v f64)) -> i64
     (if (fx>= j n)
@@ -1636,21 +1582,6 @@
         (if (if asc-p (f64< v best-v) (f64> v best-v))
           (find-extreme-idx vals (fx+ j 1) n asc-p j v)
           (find-extreme-idx vals (fx+ j 1) n asc-p best-i best-v)))))
-
-  ;; Selection-sorts paired affine (vals, cols) in place by vals (zero pointer-vector copies).
-  (def- sort-val-cols ((vals !f64-vec) (cols (!vec f64-vec)) (i i64) (n i64) (asc-p bool))
-    -> (pair f64-vec (vec f64-vec))
-    (if (fx>= i (fx- n 1))
-      (cons vals cols)
-      (let ((k (find-extreme-idx vals (fx+ i 1) n asc-p i (f64-vec-ref vals i))))
-        (if (fx= k i)
-          (sort-val-cols vals cols (fx+ i 1) n asc-p)
-          (let ((vi (f64-vec-ref vals i)) (vk (f64-vec-ref vals k))
-                (ci (vec-ref cols i)) (ck (vec-ref cols k)))
-            (sort-val-cols
-              (f64-vec-set (f64-vec-set vals i vk) k vi)
-              (vec-set (vec-set cols i ck) k ci)
-              (fx+ i 1) n asc-p))))))
 
   ;; Computes symmetric eigendecomposition A = V * diag(values) * V^T with ascending eigenvalues.
   (def sym-eig ((a lc/Matrix)) -> (res/Result SymEigResult str)

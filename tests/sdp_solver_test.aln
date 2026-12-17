@@ -607,6 +607,172 @@
     (check (f64< (lc/f64-abs me3) 1.0e-3) "rank1 high-cond tred2 assoc")
     (fx+ (quant (f64+ v32 (f64+ v35 v48)) 1000.0) (quant (f64+ v53 vc24) 1000.0))))
 
+;; Computes b^k for nonnegative fixnum k.
+(def- pow-f64-k ((b f64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (pow-f64-k b (fx- k 1) (f64* acc b))))
+
+;; Builds an n x n flat symmetric zero-diagonal graded chain with e[i] = r^i (reversed if rev-p).
+(def- fill-graded-zero! ((a !f64-vec) (i i64) (n i64) (cur f64) (r f64) (rev-p bool)) -> f64-vec
+  (if (fx>= i (fx- n 1)) a
+    (let* ((p (if rev-p (fx- (fx- n 1) i) i))
+           (q (if rev-p (fx- p 1) (fx+ p 1))))
+      (fill-graded-zero! (f64-vec-set (f64-vec-set a (fx+ (fx* p n) q) cur) (fx+ (fx* q n) p) cur)
+        (fx+ i 1) n (f64* cur r) r rev-p))))
+
+;; Builds an n x n flat strictly SPD graded tridiagonal: d[i] = r^i, e[i] = 0.5*sqrt(d[i])*sqrt(d[i+1]).
+(def- fill-graded-spd! ((a !f64-vec) (i i64) (n i64) (cur f64) (r f64) (rev-p bool)) -> f64-vec
+  (if (fx>= i n) a
+    (let* ((p (if rev-p (fx- (fx- n 1) i) i))
+           ((a1 !f64-vec) (f64-vec-set a (fx+ (fx* p n) p) cur))
+           ((a2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (let ((q (if rev-p (fx- p 1) (fx+ p 1)))
+                                  (ev (f64* 0.5 (f64* (f64sqrt cur) (f64sqrt (f64* cur r))))))
+                              (f64-vec-set (f64-vec-set a1 (fx+ (fx* p n) q) ev) (fx+ (fx* q n) p) ev))
+                            a1)))
+      (fill-graded-spd! a2 (fx+ i 1) n (f64* cur r) r rev-p))))
+
+;; Builds an n x n flat V-shaped symmetric graded tridiagonal (large at both ends, tiny in middle).
+(def- fill-graded-v! ((a !f64-vec) (i i64) (n i64) (r f64) (spd-p bool)) -> f64-vec
+  (if (fx>= i n) a
+    (let* ((k0 (let ((b (fx- (fx- n 1) i))) (if (fx< i b) i b)))
+           (di (if spd-p (pow-f64-k r k0 1.0) 0.0))
+           ((a1 !f64-vec) (f64-vec-set a (fx+ (fx* i n) i) di))
+           ((a2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (let* ((i1 (fx+ i 1))
+                                   (ev (if spd-p
+                                         (let* ((k1 (let ((b (fx- (fx- n 1) i1))) (if (fx< i1 b) i1 b)))
+                                                (di1 (pow-f64-k r k1 1.0)))
+                                           (f64* 0.5 (f64* (f64sqrt di) (f64sqrt di1))))
+                                         (let ((ke (let ((b (fx- (fx- n 2) i))) (if (fx< i b) i b))))
+                                           (pow-f64-k r ke 1.0)))))
+                              (f64-vec-set (f64-vec-set a1 (fx+ (fx* i n) i1) ev) (fx+ (fx* i1 n) i) ev))
+                            a1)))
+      (fill-graded-v! a2 (fx+ i 1) n r spd-p))))
+
+;; Regression: sdp-sym-eig, sdp-min-eig, and sdp-project-psd on graded chains, SPD sign preservation,
+;; V-shaped bottlenecks, and tiny sub-1e-300 decoupled blocks.
+(def- test-graded-eig-regressions ((lim sc/SdpLimits)) -> i64
+  (let* ((c6 (fill-graded-zero! (f64-vec-make 36 0.0) 0 6 1.0 1.0e-50 nil))
+         (c7 (fill-graded-zero! (f64-vec-make 49 0.0) 0 7 1.0 1.0e-40 nil))
+         (c15 (fill-graded-zero! (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 nil))
+         (s7r (fill-graded-spd! (f64-vec-make 49 0.0) 0 7 1.0 1.0e-20 t))
+         (s15f (fill-graded-spd! (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 nil))
+         (s15r (fill-graded-spd! (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 t))
+         (v30 (fill-graded-v! (f64-vec-make 900 0.0) 0 30 1.0e-15 t))
+         (zv30 (fill-graded-v! (f64-vec-make 900 0.0) 0 30 1.0e-15 nil))
+         ;; Decoupled 3x3 with a 1e-305 block alongside 1.0 (verifies tql2-split has no 1e-300 floor)
+         (btiny (f64-vec-from-list (list 1.0 0.0 0.0  0.0 0.0 1.0e-305  0.0 1.0e-305 0.0)))
+         ;; 8x8 matrix (n >= 8 -> tql1-outer-fast) with a 1e-200 off-diagonal block (verifies de2-safe? avoids e^2 underflow)
+         (b8tiny (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                   (f64-vec-make 64 0.0) 0 1.0) 9 1.0) 18 1.0) 27 1.0) 36 1.0) 45 1.0) 55 1.0e-200) 62 1.0e-200))
+         (m-c6 (must (sc/sdp-min-eig c6 6 lim)))
+         (m-c7 (must (sc/sdp-min-eig c7 7 lim)))
+         (m-s7r (must (sc/sdp-min-eig s7r 7 lim)))
+         (m-b8 (must (sc/sdp-min-eig b8tiny 8 lim)))
+         (e-c15 (must (sc/sdp-sym-eig c15 15 lim)))
+         (e-s15f (must (sc/sdp-sym-eig s15f 15 lim)))
+         (e-s15r (must (sc/sdp-sym-eig s15r 15 lim)))
+         (e-v30 (must (sc/sdp-sym-eig v30 30 lim)))
+         (e-zv30 (must (sc/sdp-sym-eig zv30 30 lim)))
+         (p-zv30 (must (sc/sdp-project-psd zv30 30 lim)))
+         (e-btiny (must (sc/sdp-sym-eig btiny 3 lim)))
+         (wsf (sc/sdpeig-values e-s15f))
+         (wsr (sc/sdpeig-values e-s15r))
+         (wbt (sc/sdpeig-values e-btiny)))
+    (check (near? m-c6 -1.0 1.0e-12) "sdp-min-eig c6")
+    (check (near? m-c7 -1.0 1.0e-12) "sdp-min-eig c7")
+    (check (f64> m-s7r 0.0) "sdp-min-eig spd-rev-7 strictly positive")
+    (check (f64< m-b8 -9.0e-201) "sdp-min-eig 8x8 1e-200 block de2-safe")
+    (check (near? (f64-vec-ref (sc/sdpeig-values e-c15) 0) -1.0 1.0e-12) "sdp-sym-eig c15")
+    (check (f64> (f64-vec-ref wsf 0) 0.0) "sdp-sym-eig s15f positive")
+    (check (f64> (f64-vec-ref wsr 0) 0.0) "sdp-sym-eig s15r positive")
+    (check (near? (f64/ (f64-vec-ref wsf 12) 6.666666666666667e-41) 1.0 1.0e-11) "sdp-sym-eig s15f w12")
+    (check (near? (f64/ (f64-vec-ref wsr 12) 6.666666666666667e-41) 1.0 1.0e-11) "sdp-sym-eig s15r w12")
+    (check (f64> (f64-vec-ref (sc/sdpeig-values e-v30) 0) 0.0) "sdp-sym-eig v30 positive")
+    (check (near? (f64-vec-ref (sc/sdpeig-values e-zv30) 0) -1.0 1.0e-12) "sdp-sym-eig zv30")
+    (check (near? (f64-vec-ref (sc/sdppsdproj-values p-zv30) 0) -1.0 1.0e-12) "sdp-project-psd zv30")
+    (check (f64< (f64-vec-ref wbt 0) -9.0e-306) "sdp-sym-eig 1e-305 block min")
+    (check (f64> (f64-vec-ref wbt 1) 9.0e-306) "sdp-sym-eig 1e-305 block mid")
+    (quant (f64- (f64-vec-ref (sc/sdpeig-values e-c15) 14) m-c6) 1000.0)))
+
+;; Builds an n x n flat W-shaped strictly SPD graded tridiagonal (large at ends and midpoint, tiny at quarter points).
+(def- fill-graded-w-spd! ((a !f64-vec) (i i64) (n i64) (r f64)) -> f64-vec
+  (if (fx>= i n)
+    a
+    (let* ((mid (fx/ n 2))
+           (d0
+             (let* ((b (fx- (fx- n 1) i))
+                    (m (if (fx< i mid) (fx- mid i) (fx- i mid)))
+                    (x (if (fx< i b) i b)))
+               (if (fx< x m) x m)))
+           (di (pow-f64-k r d0 1.0))
+           ((a1 !f64-vec) (f64-vec-set a (fx+ (fx* i n) i) di))
+           ((a2 !f64-vec)
+             (if (fx< (fx+ i 1) n)
+               (let* ((i1 (fx+ i 1))
+                      (d1
+                        (let* ((b (fx- (fx- n 1) i1))
+                               (m (if (fx< i1 mid) (fx- mid i1) (fx- i1 mid)))
+                               (x (if (fx< i1 b) i1 b)))
+                          (if (fx< x m) x m)))
+                      (di1 (pow-f64-k r d1 1.0))
+                      (ev (f64* 0.5 (f64* (f64sqrt di) (f64sqrt di1)))))
+                 (f64-vec-set (f64-vec-set a1 (fx+ (fx* i n) i1) ev) (fx+ (fx* i1 n) i) ev))
+               a1)))
+      (fill-graded-w-spd! a2 (fx+ i 1) n r))))
+
+;; Regression: sdp-min-eig small-n tiny couplings (5e-324, 1e-320, 1e-110 chain), W-shaped n=30 SPD,
+;; monotone n=20 SPD, reversed n=8 / forward n=9 relative accuracy, and de2-safe diagonal guard.
+(def- test-min-eig-small-and-spd-bisect ((lim sc/SdpLimits)) -> i64
+  (let* (;; Small-n tiny-coupling matrices (must return -1.0, never -sqrt(5) or corrupted rotation)
+         (sub1 (f64-vec-from-list (list 0.0 1.0 0.0  1.0 0.0 5.0e-324  0.0 5.0e-324 0.0)))
+         (sub2 (f64-vec-from-list (list 0.0 1.0 0.0  1.0 0.0 1.0e-320  0.0 1.0e-320 0.0)))
+         ;; n=6 with normal entries > 1e-140 whose QL chase products reach subnormal range
+         (sub6 (fill-graded-zero! (f64-vec-make 36 0.0) 0 6 1.0 1.0e-110 nil))
+         ;; W-shaped n=30 r=1e-20 strictly SPD graded chain (true lambda_min = 3.7950009160825806e-142)
+         (w30 (fill-graded-w-spd! (f64-vec-make 900 0.0) 0 30 1.0e-20))
+         ;; Monotone n=20 r=1e-10 strictly SPD chain (true lambda_min = 5.2499999995261874e-191)
+         (s20 (fill-graded-spd! (f64-vec-make 400 0.0) 0 20 1.0 1.0e-10 nil))
+         ;; Scaled n=20 SPD chain with lambda_min near 2e-200 (d[0]=4e-10, r=1e-10 -> 2.1e-200)
+         (s20b (fill-graded-spd! (f64-vec-make 400 0.0) 0 20 4.0e-10 1.0e-10 nil))
+         ;; Reversed n=8 and forward n=9 SPD graded chains (verifies exact relative accuracy via Sturm bisection)
+         (s8r (fill-graded-spd! (f64-vec-make 64 0.0) 0 8 1.0 1.0e-20 t))
+         (s9f (fill-graded-spd! (f64-vec-make 81 0.0) 0 9 1.0 1.0e-20 nil))
+         ;; Near-singular 3x3 SPD matrix exercising multi-step exponential bracket shrink in tridiag-bisect-lo
+         (ns3 (f64-vec-from-list (list 1.0 0.707106781186547 0.0  0.707106781186547 1.0 0.707106781186547  0.0 0.707106781186547 1.0)))
+         ;; Decoupled 3x3 SPD block (diag 1.0 + near-singular 1e-305 2x2) exercising subnormal step-reset in tridiag-bisect-lo
+         (sub-spd3 (f64-vec-from-list (list 1.0 0.0 0.0  0.0 1.0e-305 9.99999999999e-306  0.0 9.99999999999e-306 1.0e-305)))
+         ;; 8x8 matrix with tiny nonzero diagonal 1e-200
+         (d8tiny (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                   (f64-vec-make 64 0.0) 0 1.0) 9 1.0) 18 1.0) 27 1.0) 36 1.0) 45 1.0) 54 1.0) 63 1.0e-200))
+         (m-sub1 (must (sc/sdp-min-eig sub1 3 lim)))
+         (m-sub2 (must (sc/sdp-min-eig sub2 3 lim)))
+         (m-sub6 (must (sc/sdp-min-eig sub6 6 lim)))
+         (m-w30 (must (sc/sdp-min-eig w30 30 lim)))
+         (m-s20 (must (sc/sdp-min-eig s20 20 lim)))
+         (m-s20b (must (sc/sdp-min-eig s20b 20 lim)))
+         (m-s8r (must (sc/sdp-min-eig s8r 8 lim)))
+         (m-s9f (must (sc/sdp-min-eig s9f 9 lim)))
+         (m-ns3 (must (sc/sdp-min-eig ns3 3 lim)))
+         (m-subspd3 (must (sc/sdp-min-eig sub-spd3 3 lim)))
+         (m-d8 (must (sc/sdp-min-eig d8tiny 8 lim))))
+    (check (near? m-sub1 -1.0 1.0e-13) "sdp-min-eig 3x3 5e-324 coupling")
+    (check (near? m-sub2 -1.0 1.0e-13) "sdp-min-eig 3x3 1e-320 coupling")
+    (check (near? m-sub6 -1.0 1.0e-13) "sdp-min-eig 6x6 1e-110 chain")
+    (check (f64> m-w30 0.0) "sdp-min-eig W-shaped n=30 positive")
+    (check (near? (f64/ m-w30 3.7950009160825806e-142) 1.0 1.0e-12) "sdp-min-eig W-shaped n=30 exact")
+    (check (f64> m-s20 0.0) "sdp-min-eig SPD n=20 positive")
+    (check (near? (f64/ m-s20 5.2499999995261874e-191) 1.0 1.0e-12) "sdp-min-eig SPD n=20 exact")
+    (check (f64> m-s20b 0.0) "sdp-min-eig SPD n=20 2e-200 positive")
+    (check (near? (f64/ m-s20b 2.099999999810475e-200) 1.0 1.0e-12) "sdp-min-eig SPD n=20 2e-200 exact")
+    (check (near? (f64/ m-s8r 5.625e-141) 1.0 1.0e-12) "sdp-min-eig spd-rev-8 relative accuracy")
+    (check (near? (f64/ m-s9f 5.5555555555555522e-161) 1.0 1.0e-12) "sdp-min-eig spd-fwd-9 relative accuracy")
+    (check (f64> m-ns3 0.0) "sdp-min-eig near-singular 3x3 positive")
+    (check (f64> m-subspd3 0.0) "sdp-min-eig subnormal 3x3 SPD positive")
+    (check (near? (f64/ m-subspd3 1.0e-317) 1.0 1.0e-3) "sdp-min-eig subnormal 3x3 SPD exact")
+    (check (near? (f64/ m-d8 1.0e-200) 1.0 1.0e-12) "sdp-min-eig 8x8 1e-200 diag de2-safe")
+    (quant (f64- m-sub2 m-sub1) 1000.0)))
+
 ;; Runs every exact analytical, duality-certified, and review-regression oracle with deterministic transcript.
 (def main () -> str
   (let* ((lim (sc/sdp-default-limits))
@@ -618,6 +784,8 @@
          (h6 (test-sos-oracle lim))
          (h7 (test-ipm-scale-regressions lim))
          (h8 (test-admm-and-eig-regressions lim))
-         (h9 (test-direct-psd-regressions lim)))
+         (h9 (test-direct-psd-regressions lim))
+         (h10 (test-graded-eig-regressions lim))
+         (h11 (test-min-eig-small-and-spd-bisect lim)))
     (cat "SDP_ORACLES_OK " (str h1) " " (str h2) " " (str h3) " " (str h4) " "
-      (str h5) " " (str h6) " " (str h7) " " (str h8) " " (str h9) " ALL_TESTS_PASSED")))
+      (str h5) " " (str h6) " " (str h7) " " (str h8) " " (str h9) " " (str h10) " " (str h11) " ALL_TESTS_PASSED")))
