@@ -40,7 +40,8 @@
         (list "tests/media/webp_anim_enc_test.aln" "MEDIA_WEBP_ANIM_ENC_OK")
         (list "tests/media/meta_test.aln" "MEDIA_META_OK")
         (list "tests/media/tile_test.aln" "MEDIA_TILE_OK")
-        (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")))
+        (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")
+        (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -197,7 +198,7 @@
            (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK")
            (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
            (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK")
-           (equal marker "MEDIA_JPEG_THUMB_OK"))
+           (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_GIF_BMP_HARDENING_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_WEBP_VP8_OK")
        (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
@@ -829,9 +830,9 @@
            (st (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--self-test") ""))
            (st-rec (terminal-record (at st 1))))
       (cond
-        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=82")))
+        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=102")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=58")))
+        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=64")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
         (t (let ((k (+ (child-skips r) (child-skips st))))
              (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))

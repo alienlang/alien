@@ -1,0 +1,82 @@
+;;; lib/gif_geom.aln -- Pure scalar GIF87a/GIF89a screen, frame-rect, LZW, and interlace geometry (P22).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, zero allocations.
+
+(module gif_geom
+  (export gif-palette-size gif-screen-dims-ok? gif-rect-in-screen? gif-pixel-offset
+          gif-lzw-min-bits-ok? gif-lzw-clear gif-lzw-eoi gif-lzw-next-width
+          gif-interlace-start gif-interlace-step gif-interlace-pass-rows gif-interlace-dst-y
+          gif-disposal-from-flags)
+
+  ;; Clamps x above by cap, used to keep screen dimension and byte caps within 61-bit fixnum safety bounds.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Extracts the color table entry count (0 or 2..256 power of two) from a GIF screen or image packed byte.
+  (def gif-palette-size ((flags i64)) -> i64
+    (if (fx= (fxand flags 128) 0) 0 (fxshl 2 (fxand flags 7))))
+
+  ;; True iff logical screen dimensions (sw, sh) satisfy positive, u16, pixel-count, and RGBA byte limits.
+  (def gif-screen-dims-ok? ((sw i64) (sh i64) (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> bool
+    (let ((cw (min2 max-w 65535))
+          (ch (min2 max-h 65535))
+          (cpx (min2 max-px 8388608))
+          (cb (min2 max-bytes 33554432)))
+      (and (fx>= sw 1) (fx<= sw cw)
+           (fx>= sh 1) (fx<= sh ch)
+           (fx<= (fx* sw sh) cpx)
+           (fx<= (fx* (fx* sw sh) 4) cb))))
+
+  ;; True iff image sub-rectangle (left, top, fw, fh) is non-empty and contained in logical screen (sw, sh).
+  (def gif-rect-in-screen? ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64)) -> bool
+    (and (fx>= sw 1) (fx<= sw 65535)
+         (fx>= sh 1) (fx<= sh 65535)
+         (fx>= left 0) (fx<= left 65535)
+         (fx>= top 0) (fx<= top 65535)
+         (fx>= fw 1) (fx<= fw sw)
+         (fx>= fh 1) (fx<= fh sh)
+         (fx<= (fx+ left fw) sw)
+         (fx<= (fx+ top fh) sh)))
+
+  ;; Byte offset of tile-local pixel (x, y) inside a contiguous RGBA8 logical screen canvas of width sw.
+  (def gif-pixel-offset ((sw i64) (left i64) (top i64) (x i64) (y i64)) -> i64
+    (fxshl (fx+ (fx* (fx+ top y) sw) (fx+ left x)) 2))
+
+  ;; True iff GIF LZW minimum code size lies in the spec range 2..8.
+  (def gif-lzw-min-bits-ok? ((min-bits i64)) -> bool
+    (and (fx>= min-bits 2) (fx<= min-bits 8)))
+
+  ;; GIF LZW clear code 2^min-bits for valid min-bits in 2..8, else 0.
+  (def gif-lzw-clear ((min-bits i64)) -> i64
+    (if (gif-lzw-min-bits-ok? min-bits) (fxshl 1 min-bits) 0))
+
+  ;; GIF LZW end-of-information code 2^min-bits + 1 for valid min-bits in 2..8, else 0.
+  (def gif-lzw-eoi ((min-bits i64)) -> i64
+    (if (gif-lzw-min-bits-ok? min-bits) (fx+ (fxshl 1 min-bits) 1) 0))
+
+  ;; Next LZW code width after inserting dictionary slot next, capped at the 12-bit (4096-entry) GIF ceiling.
+  (def gif-lzw-next-width ((width i64) (next i64)) -> i64
+    (if (and (fx>= width 3) (fx< width 12) (fx= next (fxshl 1 width))) (fx+ width 1) width))
+
+  ;; Starting row index for GIF89a four-pass interlacing pass p in 0..3 (0, 4, 2, 1).
+  (def gif-interlace-start ((pass i64)) -> i64
+    (cond ((fx= pass 0) 0) ((fx= pass 1) 4) ((fx= pass 2) 2) (t 1)))
+
+  ;; Row stride between consecutive rows of GIF89a interlace pass p in 0..3 (8, 8, 4, 2).
+  (def gif-interlace-step ((pass i64)) -> i64
+    (cond ((or (fx= pass 0) (fx= pass 1)) 8) ((fx= pass 2) 4) (t 2)))
+
+  ;; Number of rows emitted by GIF89a interlace pass p in 0..3 for a tile of height fh.
+  (def gif-interlace-pass-rows ((fh i64) (pass i64)) -> i64
+    (cond
+      ((fx= pass 0) (if (fx<= fh 0) 0 (fxshr (fx+ fh 7) 3)))
+      ((fx= pass 1) (if (fx<= fh 4) 0 (fxshr (fx+ (fx- fh 4) 7) 3)))
+      ((fx= pass 2) (if (fx<= fh 2) 0 (fxshr (fx+ (fx- fh 2) 3) 2)))
+      (t (if (fx<= fh 1) 0 (fxshr fh 1)))))
+
+  ;; Tile-local destination row y for the py-th row of GIF89a interlace pass p in 0..3.
+  (def gif-interlace-dst-y ((pass i64) (py i64)) -> i64
+    (fx+ (gif-interlace-start pass) (fx* py (gif-interlace-step pass))))
+
+  ;; Extracts the 3-bit GIF89a Graphic Control Extension disposal method (0..7) from the GCE packed byte.
+  (def gif-disposal-from-flags ((flags i64)) -> i64
+    (fxand (fxshr flags 2) 7)))

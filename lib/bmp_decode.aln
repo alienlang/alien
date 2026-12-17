@@ -7,6 +7,7 @@
   (import image :as img)
   (import image_codec :as c)
   (import bmp_rle :as rle)
+  (import bmp_geom :as bg)
 
   ;; Checked BMP header and file geometry, prior to loading tables or allocating the output.
   (struct Spec (s str) (first i64) (end i64) (dib i64) (width i64) (height i64) (top-down bool)
@@ -18,41 +19,26 @@
   ;; Four nonoverlapping channel fields; missing alpha uses a default of 255.
   (struct Masks (r Field) (g Field) (b Field) (a Field))
 
-  ;; Recognizes BMP depths supported by the packed raster decoder.
-  (def- supported ((bits i64) (codec i64) (top bool)) -> bool
-    (cond ((fx= codec 0) (or (fx= bits 1) (fx= bits 4) (fx= bits 8) (fx= bits 16) (fx= bits 24) (fx= bits 32)))
-          ((fx= codec 1) (and (not top) (fx= bits 8)))
-          ((fx= codec 2) (and (not top) (fx= bits 4)))
-          ((or (fx= codec 3) (fx= codec 6)) (or (fx= bits 16) (fx= bits 32)))
-          (t nil)))
-
-  ;; Computes the palette size only for a supported indexed depth.
-  (def- colors ((bits i64) (used i64)) -> i64
-    (cond
-      ((fx> bits 8) 0)
-      ((fx= used 0) (fxshl 1 bits))
-      (t used)))
-
   ;; Validates layout arithmetic before constructing a descriptor or allocating raster buffers.
   (def- layout ((s str) (off i64) (end i64) (dib i64) (lim c/CodecLimits)) -> (res/Result Spec str)
     (let* ((core (fx= dib 12))
            (w (if core (c/u16le s 18) (c/signed32 (c/u32le s 18))))
            (raw-h (if core (c/u16le s 20) (c/signed32 (c/u32le s 22))))
-           (top (fx< raw-h 0)) (h (if top (fx- 0 raw-h) raw-h))
+           (top (fx< raw-h 0)) (h (bg/bmp-abs-height raw-h))
            (planes (c/u16le s (if core 22 26))) (bits (c/u16le s (if core 24 28)))
            (codec (if core 0 (c/u32le s 30))) (n (c/raster-bytes w h lim)))
-      (if (or (not (fx= planes 1)) (fx< n 0) (not (supported bits codec top)))
+      (if (or (not (fx= planes 1)) (fx< n 0) (not (bg/bmp-supported? bits codec top)))
         (res/Err "bmp: invalid raster geometry or unsupported bit depth/compression")
-        (let* ((used (if core 0 (c/u32le s 46))) (nc (colors bits used))
+        (let* ((used (if core 0 (c/u32le s 46))) (nc (bg/bmp-palette-colors bits used))
                (compressed (or (fx= codec 1) (fx= codec 2)))
                (image-bytes (if compressed (c/u32le s 34) 0))
                (stop (if (fx= image-bytes 0) end (fx+ off image-bytes)))
-               (stride (fxshl (fxshr (fx+ (fx* bits w) 31) 5) 2))
+               (stride (bg/bmp-row-stride w bits))
                (table-end (fx+ (fx+ 14 dib) (fx* nc (if core 3 4)))))
           (cond
             ((and (fx<= bits 8) (fx> nc (fxshl 1 bits))) (res/Err "bmp: invalid palette size"))
             ((or (fx< off table-end) (fx> stop end) (fx> off stop)) (res/Err "bmp: invalid pixel offset"))
-            ((and (not compressed) (fx> stride (fx/ (fx- stop off) h))) (res/Err "bmp: truncated pixel data"))
+            ((and (not compressed) (not (bg/bmp-pixel-span-ok? off stop end w h bits))) (res/Err "bmp: truncated pixel data"))
             (t (res/Ok (make-spec s off stop dib w h top bits codec nc n stride))))))))
 
   ;; Bounds the DIB and the declared file span, accepting core/info/v2/v3/v4/v5 DIB lengths.
@@ -62,29 +48,21 @@
         (res/Err "bmp: invalid or oversized file")
         (let* ((dib (c/u32le s 14)) (off (c/u32le s 10)) (size (c/u32le s 2))
                (end (if (fx= size 0) n size)))
-          (if (or (not (or (fx= dib 12) (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124)))
+          (if (or (not (bg/bmp-dib-size-ok? dib))
                   (fx> end n) (fx> off end) (fx> (fx+ 14 dib) off))
             (res/Err "bmp: invalid DIB header or file length")
             (layout s off end dib lim))))))
 
-  ;; Counts trailing zero bits of a proven nonzero mask.
-  (def- trailing ((bits i64) (n i64)) -> i64
-    (if (fx= (fxand bits 1) 1) n (trailing (fxshr bits 1) (fx+ n 1))))
-
-  ;; Checks that the mask is contiguous and within the pixel word.
+  ;; Checks that the mask is contiguous and within the pixel word using O(1) bmp_geom bitfield helpers.
   (def- field ((mask i64) (bits i64)) -> Field
-    (if (or (fx= mask 0) (fx>= mask (fxshl 1 bits))) (make-field 0 0)
-      (let* ((sh (trailing mask 0)) (v (fxshr mask sh)))
-        (make-field sh (if (fx= (fxand v (fx+ v 1)) 0) v 0)))))
+    (let ((m (bg/bmp-mask-max mask bits)))
+      (if (fx<= m 0) (make-field 0 0) (make-field (bg/bmp-ctz32 mask) m))))
 
   ;; Verifies all active masks and rejects overlapping or non-contiguous channels.
   (def- checked-masks ((r i64) (g i64) (b i64) (a i64) (bits i64)) -> (res/Result Masks str)
-    (let ((rf (field r bits)) (gf (field g bits)) (bf (field b bits)) (af (field a bits)))
-      (if (or (fx= (field-max rf) 0) (fx= (field-max gf) 0) (fx= (field-max bf) 0)
-              (and (not (fx= a 0)) (fx= (field-max af) 0))
-              (not (fx= (fxand r g) 0)) (not (fx= (fxand (fxor r g) b) 0))
-              (not (fx= (fxand (fxor (fxor r g) b) a) 0)))
-        (res/Err "bmp: invalid or overlapping channel masks") (res/Ok (make-masks rf gf bf af)))))
+    (if (not (bg/bmp-masks-ok? r g b a bits))
+      (res/Err "bmp: invalid or overlapping channel masks")
+      (res/Ok (make-masks (field r bits) (field g bits) (field b bits) (field a bits)))))
 
   ;; Reads masks inline in v4/v5 or immediately after the v3 header. RGB16 defaults to 5:5:5.
   (def- masks ((sp Spec)) -> (res/Result Masks str)
@@ -105,9 +83,7 @@
   ;; Scales a checked bitfield to a byte with round-to-nearest.
   (def- sample ((pixel i64) (f Field) (default i64)) -> i64
     (let* ((m (field-max f)) (v (fxand (fxshr pixel (field-shift f)) m)))
-      (cond ((fx= m 0) default)
-            ((fx= m 255) v)
-            (t (fx/ (fx+ (fx* v 255) (fxshr m 1)) m)))))
+      (bg/bmp-scale-channel v m default)))
 
   ;; Converts a packed source word to low-to-high RGBA.
   (def- word-pixel ((v i64) (m Masks) (alpha i64)) -> i64
@@ -136,7 +112,7 @@
 
   ;; Supplies the source row without reversing any input buffer.
   (def- source-row ((sp Spec) (y i64)) -> i64
-    (if (spec-top-down sp) y (fx- (fx- (spec-height sp) 1) y)))
+    (bg/bmp-source-row (spec-height sp) (spec-top-down sp) y))
 
   ;; Resolves one truecolor pixel from an already validated row.
   (def- true-pixel ((s str) (p i64) (bits i64) (m Masks) (keep-alpha bool)) -> i64
