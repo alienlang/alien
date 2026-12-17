@@ -155981,6 +155981,68 @@ BJ U2 ^ !BJ0 xA8w
               ((has rmap (nth 5 e)) (put go orv (nth 2 e)))
               (t go))))))
 
+;; Tail-recursive postorder compiler for arbitrary `i32` elementwise map expression trees (up to 24 steps).
+;; Returns `(list 'i32t ops bases scs has-iv-p)` or nil.
+(def- xa-air-opt-lv-i32t-walk (stk vals ops bases scs has-iv has-self (nid i64) (left i64) dstop lp iv fx)
+  (cond
+    ((fx< left 0) nil)
+    ((null stk)
+     (if (and (fx= (xa-list-len vals) 1) (or has-iv has-self (pairp bases)))
+       (list 'i32t (reverse ops) (reverse bases) (reverse scs) has-iv) nil))
+    ((eq (car (car stk)) 'emit)
+     (let ((vop (nth 1 (car stk))) (b (car vals)) (a (car (cdr vals))))
+       (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid (cdr (cdr vals))) (cons (list nid 'bin vop a b) ops)
+         bases scs has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx)))
+    (t
+     (let* ((a (xa-air-opt-lv-follow-1pred (nth 1 (car stk)) lp fx)) (tag-p (nth 2 (car stk)))
+            (lb0 (xa-air-opt-lv-i32-load a tag-p lp iv fx))
+            (lb (if (and (null lb0) (not tag-p)) (xa-air-opt-lv-loadx-op a "i32" 4 11 "i32-vec" lp iv fx) lb0))
+            (iv-p (if tag-p (and (vec-ref iv 2) (xa-air-opt-loop-x-p a (vec-ref iv 1) t fx))
+                    (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)))
+            (op (xa-air-opt-loop-def-op a fx)) (args (xa-air-opt-loop-def-args a fx))
+            (vop (xa-air-opt-lv-map-vop op "i32"))
+            (tsc (if tag-p (xa-air-opt-lv-i32t-tag-sc a lp fx) nil)))
+       (cond
+         ((not (null lb))
+          (if (equal lb dstop)
+            (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'self) ops)
+              bases scs has-iv t (fx+ nid 1) (fx- left 1) dstop lp iv fx)
+            (let ((bi (xa-air-opt-lv-i32t-intern lb bases)))
+              (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'vec (car bi)) ops)
+                (cdr bi) scs has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))))
+         (iv-p
+          (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'iv) ops)
+            bases scs t has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))
+         ((and tag-p (equal op "l.shl") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
+          (xa-air-opt-lv-i32t-walk (cons (list 'eval (nth 0 args) nil) (cdr stk)) vals ops
+            bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))
+         ((or (not (null tsc)) (and (not tag-p) (xa-air-opt-loop-inv-i64-p a lp fx)))
+          (let ((si (xa-air-opt-lv-i32t-intern (if tag-p tsc (cons a nil)) scs)))
+            (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'sc (car si)) ops)
+              bases (cdr si) has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx)))
+         ((and (not (null vop)) (fx= (xa-list-len args) 2))
+          (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (mul-t (and tag-p (equal op "l.mul")))
+                 (u0 (and mul-t (xa-air-opt-lv-i32t-untag-p a0 lp iv fx)))
+                 (u1 (and mul-t (not u0) (xa-air-opt-lv-i32t-untag-p a1 lp iv fx))))
+            (if (and mul-t (not u0) (not u1)) nil
+              (xa-air-opt-lv-i32t-walk
+                (cons (list 'eval a0 (if mul-t (not u0) tag-p))
+                  (cons (list 'eval a1 (if mul-t (not u1) tag-p)) (cons (list 'emit vop) (cdr stk))))
+                vals ops bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))))
+         (t nil))))))
+
+;; Matches a general `i32` elementwise expression tree under `(l.trunc i32 [(l.sar _ 3)] expr)` for `i32-vec` maps.
+(def xa-air-opt-lv-match-i32t (val dstop lp iv fx)
+  (let* ((v1 (xa-air-opt-lv-follow-1pred val lp fx))
+         (tr-p (and (equal (xa-air-opt-loop-def-op v1 fx) "l.trunc")
+                    (equal (str (nth 1 (nth 0 (xa-air-opt-loop-def-args v1 fx)))) "i32")))
+         (ta (if tr-p (nth 1 (xa-air-opt-loop-def-args v1 fx)) nil))
+         (tag-p (and tr-p (equal (xa-air-opt-loop-def-op ta fx) "l.sar")
+                     (equal (nth 1 (xa-air-opt-loop-def-args ta fx)) (list 'imm-i 3))))
+         (root (if tag-p (nth 0 (xa-air-opt-loop-def-args ta fx)) ta)))
+    (if (not tr-p) nil
+      (xa-air-opt-lv-i32t-walk (list (list 'eval root tag-p)) nil nil nil nil nil nil 0 24 dstop lp iv fx))))
+
 ;;; xa_air_opt_licm.aln -- AIR-L natural-loop loop-invariant code motion (Stage-0 pure ALIEN Lisp)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
 ;;; Zero defvar, setq, while, macros, lambda, or non-tail recursion.
@@ -162953,9 +163015,12 @@ BJ U2 ^ !BJ0 xA8w
                  (e3a (if (and oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
                         (xa-air-opt-lv-map-expr (nth 5 sargs) ety kind sc lp iv fx)
                         nil))
-                 (e3 (if (and (null e3a) (equal ety "i8") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
-                       (xa-air-opt-lv-match-u8-sel (nth 5 sargs) dstop lp iv fx)
-                       e3a))
+                 (e3b (if (and (null e3a) (equal ety "i8") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
+                        (xa-air-opt-lv-match-u8-sel (nth 5 sargs) dstop lp iv fx)
+                        e3a))
+                 (e3 (if (and (null e3b) (equal ety "i32") oinv (or pwf-ok (and inv-ok (fx= (xa-list-len bids) 2))))
+                       (xa-air-opt-lv-match-i32t (nth 5 sargs) dstop lp iv fx)
+                       e3b))
                  ;; Family 6 diamonds add blocks: an invariant dst then needs its one store in the latch block.
                  (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (fx= (car st) (vec-ref lp 3)))))
                          (xa-air-opt-lv-mmt-expr (nth 5 sargs) ety kind sc lp iv fx)
@@ -163132,6 +163197,7 @@ BJ U2 ^ !BJ0 xA8w
     ((eq (car expr) 'fused) (xa-air-opt-lv-fused-bases (nth 2 expr) nil))
     ((eq (car expr) 'mmt) (xa-air-ipa-fwd-names (xa-air-opt-lv-mmt-leaves (nth 1 expr) 'vec nil) nil))
     ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng)) (if (eq (nth 1 expr) 'self) nil (list (nth 1 expr))))
+    ((eq (car expr) 'i32t) (nth 2 expr))
     (t
      (let ((l0 (nth 2 expr)) (l1 (nth 3 expr)))
        (append (if (eq (car l0) 'vec) (list (nth 1 l0)) nil)
@@ -163286,7 +163352,7 @@ BJ U2 ^ !BJ0 xA8w
          4 0))
       ((equal ety "f32") (if (or (equal vop "v.add") (equal vop "v.mul")) 8 0))
       ((equal ety "i64") (if (or bits-p (equal vop "v.add") (equal vop "v.sub") (equal vop "v.and") (equal vop "v.mul")) 4 0))
-      ((equal ety "i32") (if bits-p 8 0))
+      ((equal ety "i32") (if (or bits-p (eq (car expr) 'i32t)) 8 0))
       ((equal ety "i8") (if bits-p 32 0))
       (t 0))))
 
@@ -163315,6 +163381,8 @@ BJ U2 ^ !BJ0 xA8w
          (bc (cond
                ((eq (car (vec-ref spec 7)) 'fused)
                 (xa-air-opt-lv-fused-bcast msc vty (xa-air-opt-loop-ms (nth 5 vh)) fx nil))
+               ((eq (car (vec-ref spec 7)) 'i32t)
+                (xa-air-opt-lv-i32t-prep msc (nth 4 (vec-ref spec 7)) mdst w vty (xa-air-opt-loop-ms (nth 5 vh)) fx))
                ((null msc) (cons nil (xa-air-opt-loop-ms (nth 5 vh))))
                (t (xa-air-opt-loop-emit (xa-air-opt-loop-ms (nth 5 vh)) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) msc) fx))))
          (spw (vec (vec-ref spec 0) (vec-ref spec 1) (vec-ref spec 2) w (vec-ref spec 4) (vec-ref spec 5) (vec-ref spec 6)
@@ -163334,15 +163402,22 @@ BJ U2 ^ !BJ0 xA8w
 ;; scalar loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 (def xa-air-opt-lv-emit-map-dual (fn fx lp iv spec dk pr mdst msrcs conds ms)
   (let* ((expr (vec-ref spec 7))
-         (scv (if (eq (car expr) 'fused)
-                (let ((fm (xa-air-opt-lv-fused-mat (nth 2 expr) lp fx (vec-ref dk 2) ms nil)))
-                  (if (null fm) nil (list (car fm) conds (cdr fm))))
-                (xa-air-opt-lv-map-sc-val (vec-ref spec 0) expr lp fx (vec-ref dk 2) conds ms)))
+         (scv (cond ((eq (car expr) 'fused)
+                     (let ((fm (xa-air-opt-lv-fused-mat (nth 2 expr) lp fx (vec-ref dk 2) ms nil)))
+                       (if (null fm) nil (list (car fm) conds (cdr fm)))))
+                    ((eq (car expr) 'i32t)
+                     (xa-air-opt-lv-i32t-mat-scs (nth 3 expr) lp fx (vec-ref dk 2) conds ms nil))
+                    (t (xa-air-opt-lv-map-sc-val (vec-ref spec 0) expr lp fx (vec-ref dk 2) conds ms))))
          (wide (xa-air-opt-lv-map-wide spec)))
     (if (null scv) nil
       (let* ((l4 (xa-air-opt-loop-emit (nth 2 scv) "lv_v4" "i64" "l.sub"
                    (list (vec-ref pr 2) (list 'imm-i (fx* wide (vec-ref iv 5)))) fx))
-             (all (xa-air-opt-loop-all (nth 1 scv) (cdr l4) fx))
+             (c8 (if (and (eq (car expr) 'i32t) (nth 4 expr))
+                   (let* ((b0 (xa-air-opt-loop-b0 iv dk (cdr l4) fx)))
+                     (xa-air-opt-loop-emit (cdr b0) "lv_c8" "b1" "l.le" (list (car b0) (car l4)) fx))
+                   nil))
+             (all (xa-air-opt-loop-all (if (null c8) (nth 1 scv) (cons (car c8) (nth 1 scv)))
+                    (if (null c8) (cdr l4) (cdr c8)) fx))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref (cdr all) 1)))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil)) (pwf-idx (vec-ref spec 6))
              (vh-args (if (fx>= pwf-idx 0) (xa-air-opt-l-fmm-put dps pwf-idx (list 'imm-i 1) 0 nil) dps))
@@ -163484,6 +163559,8 @@ BJ U2 ^ !BJ0 xA8w
          (comp (cond ((eq (car expr) 'fused) nil)
                  ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng))
                   (xa-air-opt-lv-u8-sel-body expr mdst msrcs vsc (car off) vty (cdr off) fx))
+                 ((eq (car expr) 'i32t)
+                  (xa-air-opt-lv-i32t-body (nth 1 expr) mdst msrcs (car vsc) (cdr vsc) xv iv (car off) vty (cdr off) (map) nil nil fx))
                  ((eq (car expr) 'axpy)
                  (let* ((la (xa-air-opt-loop-emit (cdr off) "lv_la" vty "v.load" (list (list 'imm-type vty) (nth 0 msrcs) (car off)) fx))
                         (lb (xa-air-opt-loop-emit (cdr la) "lv_lb" vty "v.load" (list (list 'imm-type vty) (nth 1 msrcs) (car off)) fx))
@@ -164911,6 +164988,33 @@ BJ U2 ^ !BJ0 xA8w
              (qv (xa-air-opt-lv-lin-mul-root pr cx 0)) (sd (if (null qv) nil (xa-air-opt-lv-match-sdiv qv cx))))
         (if (and (pairp sd) (equal (car sd) x) (equal (xa-air-opt-lv-lin-mul pr qv cx 0) (cdr sd)))
           (list x (cdr sd) qv) nil)))))
+
+;; Materializes `i32t` invariant scalar list `scs` (`((op . tag-p) ...)`) in dispatch: returns `(list vals conds ms)` or nil.
+(def xa-air-opt-lv-i32t-mat-scs (scs lp fx am conds ms acc)
+  (if (null scs) (list (reverse acc) conds ms)
+    (let ((r (xa-air-opt-loop-mat (car (car scs)) lp fx am ms 0)))
+      (if (null r) nil
+        (let ((su (if (cdr (car scs)) (xa-air-opt-loop-emit (cdr r) "lv_su" "i64" "l.sar" (list (car r) (list 'imm-i 3)) fx) r)))
+          (xa-air-opt-lv-i32t-mat-scs (cdr scs) lp fx am conds (cdr su) (cons (car su) acc)))))))
+
+;; Emits `l.store (type i32) mdst (11 + 4*k) (l.trunc i32 k)` for `k = 0..w-1` in an `i32t` arm preheader.
+(def- xa-air-opt-lv-i32t-ramp-st (mdst (k i64) (w i64) ms fx)
+  (if (fx>= k w) ms
+    (let* ((tk (xa-air-opt-loop-emit ms "lv_rk" "i32" "l.trunc" (list (list 'imm-type "i32") (list 'imm-i k)) fx))
+           (st (xa-air-mk-inst nil "l.store" (list (list 'imm-type "i32") mdst (list 'imm-i (fx+ 11 (fx* k 4))) (car tk)) nil nil nil)))
+      (xa-air-opt-lv-i32t-ramp-st mdst (fx+ k 1) w
+        (vec (cons st (vec-ref (cdr tk) 0)) (vec-ref (cdr tk) 1) (vec-ref (cdr tk) 2)) fx))))
+
+;; Arm preheader prep for `i32t`: broadcasts each materialized scalar and, when `has-iv-p`, builds `[0..w-1]`
+;; via save/store/load/restore on the verified-writable, in-bounds `mdst[0..w-1]`. Returns `((ramp . vscs) . ms)`.
+(def xa-air-opt-lv-i32t-prep (scs has-iv mdst (w i64) vty ms fx)
+  (let* ((bc (xa-air-opt-lv-fused-bcast scs vty ms fx nil)) (vscs (car bc)) (ms0 (cdr bc)))
+    (if (not has-iv) (cons (cons nil vscs) ms0)
+      (let* ((sv (xa-air-opt-loop-emit ms0 "lv_rs" vty "v.load" (list (list 'imm-type vty) mdst (list 'imm-i 11)) fx))
+             (ms1 (xa-air-opt-lv-i32t-ramp-st mdst 0 w (cdr sv) fx))
+             (rp (xa-air-opt-loop-emit ms1 "lv_rp" vty "v.load" (list (list 'imm-type vty) mdst (list 'imm-i 11)) fx))
+             (rst (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) mdst (list 'imm-i 11) (car sv)) nil nil nil)))
+        (cons (cons (car rp) vscs) (vec (cons rst (vec-ref (cdr rp) 0)) (vec-ref (cdr rp) 1) (vec-ref (cdr rp) 2)))))))
 
 ;;; xa_air_opt_loop_vec_u8.aln -- Family 4b `u8-vec` signed-byte / masked-u7 dot vectorization (Stage-0)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
@@ -173862,6 +173966,33 @@ BJ U2 ^ !BJ0 xA8w
            ((pairp sx) (xa-air-opt-lv-i32-add-c (list 'o "v.add" (car sx) ny) (cdr sx)))
            ((pairp sy) (xa-air-opt-lv-i32-add-c (list 'o "v.add" nx (car sy)) (cdr sy)))
            (t (list 'o vop nx ny))))))))
+
+;; Intern `item` into reversed list `xs` by `equal`, returning `(idx . new-xs)`.
+(def xa-air-opt-lv-i32t-intern (item xs)
+  (xa-air-opt-lv-i32t-intern-loop item (reverse xs) 0 xs))
+(def- xa-air-opt-lv-i32t-intern-loop (item fs (k i64) xs)
+  (cond ((null fs) (cons k (cons item xs)))
+        ((equal (car fs) item) (cons k xs))
+        (t (xa-air-opt-lv-i32t-intern-loop item (cdr fs) (fx+ k 1) xs))))
+
+;; True when `a` is an untagged `i32` operand suitable as the untagged factor of a tagged `l.mul` (`v * (8*c)`).
+(def xa-air-opt-lv-i32t-untag-p (a lp iv fx)
+  (or (not (null (xa-air-opt-lv-i32-load a nil lp iv fx)))
+      (not (null (xa-air-opt-lv-loadx-op a "i32" 4 11 "i32-vec" lp iv fx)))
+      (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)
+      (and (xa-air-opt-loop-inv-i64-p a lp fx)
+           (let ((k (xa-air-opt-loop-imm a))) (or (not (numberp k)) (not (fx= (fxand k 7) 0)))))))
+
+;; True when `a` is a tagged-by-8 invariant scalar (immediate multiple of 8, or `l.val.bits` of a `fix` var).
+(def xa-air-opt-lv-i32t-tag-sc (a lp fx)
+  (let ((k (xa-air-opt-loop-imm a)))
+    (cond ((and (numberp k) (fx= (fxand k 7) 0)) (cons (list 'imm-i (fxshr k 3)) nil))
+          ((and (xa-air-opt-loop-inv-i64-p a lp fx) (equal (xa-air-opt-loop-def-op a fx) "l.val.bits"))
+           (let ((ba (xa-air-opt-loop-def-args a fx)))
+             (if (and (fx= (xa-list-len ba) 1) (xa-air-opt-licm-var-p (car ba))
+                      (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 (car ba)) (vec-ref fx 2)) "fix"))
+               (cons a t) nil)))
+          (t nil))))
 
 ;;; xa_air_opt_kb.aln -- AIR-L known-bits and range analysis: constant-table bounds-check elision and tagged
 ;;; shift/mask chain folding (Stage-0 pure ALIEN Lisp)
@@ -185805,6 +185936,31 @@ BJ U2 ^ !BJ0 xA8w
            (let* ((fp (xa-air-opt-r5-post-fn fn)) (fc (xa-air-r8-cd-strided-bce-fn fp)))
              (if (eq fc fp) fc0 fc)))))
       (t fn))))
+
+;; Emits the vector body for an `i32t` postorder op list: returns `(list res nil nil ms)`.
+(def xa-air-opt-lv-i32t-body (ops mdst msrcs ramp vscs xv iv off vty ms env iv-v last fx)
+  (if (null ops) (list last nil nil ms)
+    (let* ((e (car ops)) (id (nth 0 e)) (k (nth 1 e)))
+      (cond
+        ((eq k 'self)
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) mdst off) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
+        ((eq k 'vec)
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) (nth (nth 2 e) msrcs) off) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
+        ((eq k 'sc)
+         (let ((sv (nth (nth 2 e) vscs)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty ms (put env id sv) iv-v sv fx)))
+        ((eq k 'iv)
+         (if (not (null iv-v))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty ms (put env id iv-v) iv-v iv-v fx)
+           (let* ((u (if (vec-ref iv 2) (xa-air-opt-loop-emit ms "lv_iu" "i64" "l.sar" (list xv (list 'imm-i 3)) fx) (cons xv ms)))
+                  (vb (xa-air-opt-loop-emit (cdr u) "lv_ib" vty "v.broadcast" (list (list 'imm-type vty) (car u)) fx))
+                  (vi (xa-air-opt-loop-emit (cdr vb) "lv_iv" vty "v.add" (list (car vb) ramp) fx)))
+             (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr vi) (put env id (car vi)) (car vi) (car vi) fx))))
+        (t
+         (let ((r (xa-air-opt-loop-emit ms "lv_vr" vty (nth 2 e) (list (get env (nth 3 e)) (get env (nth 4 e))) fx)))
+           (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))))))
 
 ;;; xa_air_ra.aln -- Shared AIR MIR Register Allocator, Liveness, Parallel-Copy Resolver & M1 Benchmark Prototype
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, zero defvar/setq/while/lambda/macros, xa-air-ra- namespace)
