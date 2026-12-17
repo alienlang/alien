@@ -1,0 +1,356 @@
+;;; bench/ml/bench_cpu_pr1_ops.aln -- CPU benchmark for all PR #1 ops (istft, conv1d, conv2d,
+;;; conv_transpose2d, sdpa, rope_interleaved, pad1d/2d, FFI safetensors) matching bench_cpu_pr1_ops.py.
+;;;
+;;; Build (link against libalien_ml_rt.so for zero-IPC FFI safetensors + daemon/plan CPU execution):
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_cpu_pr1_ops.aln \
+;;;     --link-exe /tmp/bench_cpu_pr1_ops --link-lib alien_ml_rt --link-dir ext/ml/build
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import result :as res)
+(import fft :as fft)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.cpu_lower :as cl)
+(import ml.runtime_ffi :as rtf)
+(import ml.rt_ffi_gpu :as fg)
+
+;; Unwraps (ok . val) or raises with label.
+(def- ok! ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_cpu_pr1_ops [" lbl "]: " (format-sexp r)))))
+
+;; Unwraps res/Result or raises with label.
+(def- rok! ((lbl str) (r any)) -> any
+  (match r
+    ((res/Ok v) v)
+    ((res/Err msg) (error (cat "bench_cpu_pr1_ops [" lbl "]: " msg)))))
+
+;; Builds deterministic f32-vec matching bench_cpu_pr1_ops.py make_f32(shape, seed).
+(def- fill-det-f32 ((v !f32-vec) (i i64) (n i64) (s f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((val (f64* (mp/sin (f64+ (f64* (f64 i) 0.017) s)) 0.5))
+           ((v2 !f32-vec) (put v i val)))
+      (fill-det-f32 v2 (fx+ i 1) n s))))
+
+;; Computes total element count of shape.
+(def- shape-numel ((sh (list i64)) (acc i64)) -> i64
+  (if (null sh) acc (shape-numel (cdr sh) (fx* acc (car sh)))))
+
+;; Uploads deterministic f32 tensor directly onto in-process RtFfiSession and returns rt-backed Tensor.
+(def- make-rt-f32! ((sess rtf/RtFfiSession) (sh (list i64)) (seed i64)) -> ten/Tensor !ffi
+  (let* ((n (shape-numel sh 1))
+         (fv (fill-det-f32 (f32-vec-make n 0.0) 0 n (f64* (f64 seed) 0.37)))
+         (h (ok! "upload f32" (rtf/rtf-upload-f32 sess fv))))
+    (ten/tensor-from-rt-handle h 'f32 sh)))
+
+;; Computes sum and l2 of an f32-vec for live parity verification against PyTorch.
+(def- f32-stats-loop ((v f32-vec) (i i64) (n i64) (sum f64) (sq f64)) -> (pair f64 f64)
+  (if (fx>= i n) (cons sum (f64sqrt sq))
+    (let ((x (f32-vec-ref v i)))
+      (f32-stats-loop v (fx+ i 1) n (f64+ sum x) (f64+ sq (f64* x x))))))
+
+;; Computes sum and l2 of an f64-vec for live parity verification against PyTorch.
+(def- f64-stats-loop ((v f64-vec) (i i64) (n i64) (sum f64) (sq f64)) -> (pair f64 f64)
+  (if (fx>= i n) (cons sum (f64sqrt sq))
+    (let ((x (f64-vec-ref v i)))
+      (f64-stats-loop v (fx+ i 1) n (f64+ sum x) (f64+ sq (f64* x x))))))
+
+;; Builds a summary stats map from an in-process f32 tensor handle.
+(def- rt-stats! ((sess rtf/RtFfiSession) (h i64)) -> (map str any) !ffi
+  (let* ((fv (ok! "dl f32" (rtf/rtf-download-f32 sess h)))
+         (n (f32-vec-len fv))
+         (st (f32-stats-loop fv 0 n 0.0 0.0)))
+    (map "n" n "sum" (car st) "l2" (cdr st)
+         "first4" (vec (if (fx> n 0) (f32-vec-ref fv 0) 0.0)
+                       (if (fx> n 1) (f32-vec-ref fv 1) 0.0)
+                       (if (fx> n 2) (f32-vec-ref fv 2) 0.0)
+                       (if (fx> n 3) (f32-vec-ref fv 3) 0.0)))))
+
+;; Builds a summary stats map from an f64-vec.
+(def- f64-stats ((v f64-vec)) -> (map str any)
+  (let* ((n (f64-vec-len v))
+         (st (f64-stats-loop v 0 n 0.0 0.0)))
+    (map "n" n "sum" (car st) "l2" (cdr st)
+         "first4" (vec (if (fx> n 0) (f64-vec-ref v 0) 0.0)
+                       (if (fx> n 1) (f64-vec-ref v 1) 0.0)
+                       (if (fx> n 2) (f64-vec-ref v 2) 0.0)
+                       (if (fx> n 3) (f64-vec-ref v 3) 0.0)))))
+
+;; Builds synthetic audio signal matching bench_cpu_pr1_ops.py make_stft_inputs.
+(def- make-audio-loop ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((fi (f64 i))
+           (val (f64+ (mp/sin (f64* fi 0.013)) (f64* 0.5 (mp/cos (f64* fi 0.037)))))
+           ((v2 !f64-vec) (f64-vec-set v i val)))
+      (make-audio-loop v2 (fx+ i 1) n))))
+
+;; Reflect-pads signal x on both sides by pad samples (matching torch.stft center=True).
+(def- reflect-pad-f64-loop ((src f64-vec) (dst !f64-vec) (n i64) (pad i64) (i i64) (tot i64)) -> f64-vec
+  (if (fx>= i tot) dst
+    (let* ((si (cond ((fx< i pad) (fx- pad i))
+                     ((fx>= i (fx+ pad n)) (fx- (fx- (fx* 2 n) 2) (fx- i pad)))
+                     (t (fx- i pad))))
+           ((dst2 !f64-vec) (f64-vec-set dst i (f64-vec-ref src si))))
+      (reflect-pad-f64-loop src dst2 n pad (fx+ i 1) tot))))
+
+;; Optionally writes raw tensor handle bytes to <dump-dir>/<name>.bin for true elementwise parity verification.
+(def- dump-handle-if! ((sess rtf/RtFfiSession) (h i64) (dump-dir str) (name str)) -> bool (!ffi !fs)
+  (if (fx> (len dump-dir) 0)
+    (let ((raw (ok! "dl bytes" (rtf/rtf-download-bytes sess h))))
+      (write-file (sh/path-join dump-dir (cat name ".bin")) raw)
+      t)
+    t))
+
+;; Benchmarks fused CPU_ISTFT_F64 (ops/t-istft) over f64 RT tensors (matching torch.istft).
+(def- bench-istft-ml! ((sess rtf/RtFfiSession) (name str) (n-fft i64) (hop i64) (sig-len i64)
+                       (warmup i64) (reps i64) (dump-dir str)) -> (map str any) (!ffi !io !fs)
+  (let* ((sig (make-audio-loop (f64-vec-make sig-len 0.0) 0 sig-len))
+         (pad (fxshr n-fft 1))
+         (psig (reflect-pad-f64-loop sig (f64-vec-make (fx+ sig-len (fx* 2 pad)) 0.0) sig-len pad 0 (fx+ sig-len (fx* 2 pad))))
+         (win (rok! "hann" (fft/window-hann-periodic n-fft)))
+         (spec (rok! "stft" (fft/stft psig n-fft hop win)))
+         (nf (fft/stftresult-frames spec))
+         (nb (fft/stftresult-bins spec))
+         (h-re (ok! "up re" (rtf/rtf-upload-f64 sess (fft/stftresult-re spec))))
+         (h-im (ok! "up im" (rtf/rtf-upload-f64 sess (fft/stftresult-im spec))))
+         (h-win (ok! "up win" (rtf/rtf-upload-f64 sess win)))
+         (t-re (ten/tensor-from-rt-handle h-re 'f64 (list nf nb)))
+         (t-im (ten/tensor-from-rt-handle h-im 'f64 (list nf nb)))
+         (t-win (ten/tensor-from-rt-handle h-win 'f64 (list n-fft)))
+         (ins (list t-re t-im t-win))
+         (out-expr (ops/t-istft t-re t-im t-win n-fft hop t sig-len))
+         (pl (ok! (cat "plan-compile " name)
+                  (cl/plan-compile-via ins (list out-expr)
+                    (lambda ((tn ten/Tensor)) (upload-pure-ffi! sess tn))
+                    (lambda ((ni i64) (or-l (list i64)) (ops-l (list str))) (rtf/rtf-plan-create sess ni or-l ops-l))
+                    (lambda ((h i64)) (rtf/rtf-free sess h))
+                    pr1-fallback)))
+         (pid (at pl 0))
+         (temp-hs (at pl 4))
+         (in-hs (list h-re h-im h-win))
+         (med (plan-run-loop! sess pid in-hs warmup reps 1 nil))
+         (outs-p (ok! (cat "plan-parity " name) (rtf/rtf-plan-run-direct sess pid in-hs nil)))
+         (_dp (dump-handle-if! sess (car outs-p) dump-dir name))
+         (fv (ok! "dl f64" (rtf/rtf-download-f64 sess (car outs-p))))
+         (st (f64-stats fv))
+         (_fp (ok! "free parity out" (rtf/rtf-free sess (car outs-p))))
+         (_fpl (ok! "plan-free" (rtf/rtf-plan-free sess pid)))
+         (_ft (free-handles! sess temp-hs))
+         (_fi (free-handles! sess in-hs)))
+    (print (cat "ALN " (strx/pad-right name 30 " ") "  f64=" (strx/fmt-f64-2 med) " ms"))
+    (map "name" name "category" "istft" "alien_ms" med "stats" st)))
+
+;; Extracts rt handles from a list of rt-backed tensors.
+(def- tensor-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (list i64)
+  (if (null ts) (reverse acc) (tensor-handles (cdr ts) (cons (ten/tensor-rt-handle (car ts)) acc))))
+
+;; Frees a list of raw handles on an in-process RtFfiSession.
+(def- free-handles! ((sess rtf/RtFfiSession) (hs (list i64))) -> bool !ffi
+  (if (null hs) t (progn (ok! "free" (rtf/rtf-free sess (car hs))) (free-handles! sess (cdr hs)))))
+
+;; Uploads a pure tensor (scalar fill or small i64 index tensor) onto an in-process RtFfiSession.
+(def- upload-pure-ffi! ((sess rtf/RtFfiSession) (tn ten/Tensor)) -> (pair sym any) !ffi
+  (let ((dt (ten/tensor-dtype tn)))
+    (cond
+      ((eq dt 'f32) (rtf/rtf-upload-f32 sess (f32-vec-from-list (ten/tensor-to-list tn))))
+      ((eq dt 'f64) (rtf/rtf-upload-f64 sess (f64-vec-from-list (ten/tensor-to-list tn))))
+      ((eq dt 'i64) (rtf/rtf-upload-i64 sess (i64-vec-from-list (ten/tensor-to-list tn))))
+      ((eq dt 'i32) (rtf/rtf-upload-i32 sess (i32-vec-from-list (ten/tensor-to-list tn))))
+      (t (cons 'err "upload-pure-ffi!: unsupported dtype")))))
+
+;; Runs inner iterations of a compiled plan (freeing each output) for jitter-free sub-50us timing.
+(def- plan-run-inner! ((sess rtf/RtFfiSession) (pid i64) (in-hs (list i64)) (k i64)) -> bool !ffi
+  (if (fx<= k 0) t
+    (let* ((outs (ok! "plan run" (rtf/rtf-plan-run-direct sess pid in-hs nil)))
+           (_fr (ok! "free out" (rtf/rtf-free sess (car outs)))))
+      (plan-run-inner! sess pid in-hs (fx- k 1)))))
+
+;; Tail-recursive timing loop for compiled in-process FFI plans (zero AF_UNIX socket IPC).
+(def- plan-run-loop! ((sess rtf/RtFfiSession) (pid i64) (in-hs (list i64))
+                      (warm i64) (reps i64) (inner i64) (acc (list f64))) -> f64 (!ffi !io)
+  (cond
+    ((fx> warm 0)
+     (progn (plan-run-inner! sess pid in-hs inner) (plan-run-loop! sess pid in-hs (fx- warm 1) reps inner acc)))
+    ((fx<= reps 0)
+     (let ((m (strx/median-f64 acc))) (if (null m) 0.0 m)))
+    (t
+     (let* ((t0 (sys-time-ns))
+            (_r (plan-run-inner! sess pid in-hs inner))
+            (t1 (sys-time-ns)))
+       (plan-run-loop! sess pid in-hs 0 (fx- reps 1) inner
+                       (cons (f64/ (f64/ (f64 (fx- t1 t0)) 1.0e6) (f64 inner)) acc))))))
+
+;; Pure fallback callback for plan-compile-via (all PR #1 ops lower natively in cpu_lower).
+(def- pr1-fallback ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                    (attrs any) (ops (list str)) (nr i64)) -> any
+  (cons 'err (cat "pr1-bench: unexpected fallback op " (symbol-to-string op))))
+
+;; Benchmarks a compiled in-process FFI RtPlan taking rt-backed input tensors and returning 1 output tensor.
+(def- bench-plan-op! ((sess rtf/RtFfiSession) (name str) (cat-name str)
+                      (ins (list ten/Tensor)) (out-expr ten/Tensor)
+                      (warmup i64) (reps i64) (inner i64) (dump-dir str)) -> (map str any) (!ffi !io !fs)
+  (let* ((pl (ok! (cat "plan-compile " name)
+                  (cl/plan-compile-via ins (list out-expr)
+                    (lambda ((tn ten/Tensor)) (upload-pure-ffi! sess tn))
+                    (lambda ((ni i64) (or-l (list i64)) (ops-l (list str))) (rtf/rtf-plan-create sess ni or-l ops-l))
+                    (lambda ((h i64)) (rtf/rtf-free sess h))
+                    pr1-fallback)))
+         (pid (at pl 0))
+         (temp-hs (at pl 4))
+         (in-hs (tensor-handles ins nil))
+         (med (plan-run-loop! sess pid in-hs warmup reps inner nil))
+         (outs-p (ok! (cat "plan-parity " name) (rtf/rtf-plan-run-direct sess pid in-hs nil)))
+         (_dp (dump-handle-if! sess (car outs-p) dump-dir name))
+         (st (rt-stats! sess (car outs-p)))
+         (_fp (ok! "free parity out" (rtf/rtf-free sess (car outs-p))))
+         (_fpl (ok! "plan-free" (rtf/rtf-plan-free sess pid)))
+         (_ft (free-handles! sess temp-hs))
+         (_fi (free-handles! sess in-hs)))
+    (print (cat "ALN " (strx/pad-right name 30 " ") "  f32=" (strx/fmt-f64-2 med) " ms"))
+    (map "name" name "category" cat-name "alien_ms" med "stats" st)))
+
+;; Tail-recursive timing loop for full SAFETENSORS_OPEN + LOAD (8T pread owned snapshot) + CLOSE + FREE lifecycle.
+(def- st-run-loop! ((sess rtf/RtFfiSession) (st-path str) (warm i64) (reps i64) (acc (list f64)))
+  -> f64 (!ffi !io)
+  (cond
+    ((fx> warm 0)
+     (let* ((sid (car (strx/split-ws (strx/trim (ok! "st open" (rtf/rtf-rpc sess (cat "SAFETENSORS_OPEN " st-path)))))))
+            (lh (strx/parse-int-strict (car (strx/split-ws (strx/trim (ok! "st load" (rtf/rtf-rpc sess (cat "SAFETENSORS_LOAD " sid " w f32"))))))))
+            (_cl (ok! "st close" (rtf/rtf-rpc sess (cat "SAFETENSORS_CLOSE " sid))))
+            (_fl (ok! "free loaded" (rtf/rtf-free sess lh))))
+       (st-run-loop! sess st-path (fx- warm 1) reps acc)))
+    ((fx<= reps 0)
+     (let ((m (strx/median-f64 acc))) (if (null m) 0.0 m)))
+    (t
+     (let* ((t0 (sys-time-ns))
+            (sid (car (strx/split-ws (strx/trim (ok! "st open" (rtf/rtf-rpc sess (cat "SAFETENSORS_OPEN " st-path)))))))
+            (lh (strx/parse-int-strict (car (strx/split-ws (strx/trim (ok! "st load" (rtf/rtf-rpc sess (cat "SAFETENSORS_LOAD " sid " w f32"))))))))
+            (_cl (ok! "st close" (rtf/rtf-rpc sess (cat "SAFETENSORS_CLOSE " sid))))
+            (_fl (ok! "free loaded" (rtf/rtf-free sess lh)))
+            (t1 (sys-time-ns)))
+       (st-run-loop! sess st-path 0 (fx- reps 1) (cons (f64/ (f64 (fx- t1 t0)) 1.0e6) acc))))))
+
+;; Benchmarks full FFI SAFETENSORS_OPEN / LOAD (8T pread owned snapshot) / CLOSE / FREE on a 64 MiB tensor file.
+(def- bench-safetensors-ffi! ((sess rtf/RtFfiSession) (dir str) (warmup i64) (reps i64) (dump-dir str))
+  -> (map str any) (!ffi !io !fs !net !try)
+  (let* ((st-path (sh/path-join dir "weights64m.safetensors"))
+         (n-f32 16777216)
+         (h-src (ok! "ffi upload src" (rtf/rtf-upload-f32 sess (f32-vec-make n-f32 0.25))))
+         (wid (strx/trim (ok! "st save begin" (rtf/rtf-rpc sess (cat "SAFETENSORS_SAVE_BEGIN " st-path)))))
+         (_sa (ok! "st save add" (rtf/rtf-rpc sess (cat "SAFETENSORS_SAVE_ADD " wid " w:4096x4096 " (str h-src)))))
+         (_sc (ok! "st save commit" (rtf/rtf-rpc sess (cat "SAFETENSORS_SAVE_COMMIT " wid))))
+         (_fs (ok! "free src" (rtf/rtf-free sess h-src)))
+         (med (st-run-loop! sess st-path warmup reps nil))
+         (sid-p (car (strx/split-ws (strx/trim (ok! "st open p" (rtf/rtf-rpc sess (cat "SAFETENSORS_OPEN " st-path)))))))
+         (lh-p (strx/parse-int-strict (car (strx/split-ws (strx/trim (ok! "st load p" (rtf/rtf-rpc sess (cat "SAFETENSORS_LOAD " sid-p " w f32"))))))))
+         (_cl-p (ok! "st close p" (rtf/rtf-rpc sess (cat "SAFETENSORS_CLOSE " sid-p))))
+         (_dp (dump-handle-if! sess lh-p dump-dir "safetensors_load_64mb"))
+         (st-p (rt-stats! sess lh-p))
+         (_fl-p (ok! "free loaded p" (rtf/rtf-free sess lh-p))))
+    (print (cat "ALN " (strx/pad-right "safetensors_load_64mb" 30 " ") "  ffi=" (strx/fmt-f64-2 med) " ms"))
+    (map "name" "safetensors_load_64mb" "category" "safetensors" "alien_ms" med "stats" st-p)))
+
+;; Returns value after CLI flag key, or dflt.
+(def- cli-opt ((args (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((null args) dflt)
+    ((and (equal (car args) key) (pairp (cdr args))) (cadr args))
+    (t (cli-opt (cdr args) key dflt))))
+
+;; Entry point running all PR #1 CPU ops benchmarks and writing JSON output.
+(def main () -> i64 (!ffi !io !fs !fs-ro !net !exec !try)
+  (let* ((argv (cdr (sys-argv)))
+         (threads (let ((v (strx/parse-int-strict (cli-opt argv "--threads" "8")))) (if (fixnump v) v 8)))
+         (out-json (cli-opt argv "--out-json" ""))
+         (dump-dir (cli-opt argv "--dump-dir" ""))
+         (_mkd (if (fx> (len dump-dir) 0) (sh/mkdir-p dump-dir) nil))
+         (warmup (let ((v (strx/parse-int-strict (cli-opt argv "--warmup" "3")))) (if (fixnump v) v 3)))
+         (reps (let ((v (strx/parse-int-strict (cli-opt argv "--reps" "11")))) (if (fixnump v) v 11)))
+         (sess (ok! "rtf-start" (rtf/rtf-start "cpu" threads)))
+         (tmp (sh/mktemp-dir "pr1-bench."))
+         ;; 2. Conv1d
+         (c1-x (make-rt-f32! sess '(1 80 3000) 1))
+         (c1-w (make-rt-f32! sess '(384 80 3) 2))
+         (c1-b (make-rt-f32! sess '(384) 3))
+         (r5 (bench-plan-op! sess "conv1d_whisper_stem1_s1" "conv1d" (list c1-x c1-w c1-b) (ops/t-conv1d c1-x c1-w c1-b 1 1 1) warmup reps 1 dump-dir))
+         (c2-x (make-rt-f32! sess '(1 384 3000) 1))
+         (c2-w (make-rt-f32! sess '(384 384 3) 2))
+         (c2-b (make-rt-f32! sess '(384) 3))
+         (r6 (bench-plan-op! sess "conv1d_whisper_stem2_s2" "conv1d" (list c2-x c2-w c2-b) (ops/t-conv1d c2-x c2-w c2-b 2 1 1) warmup reps 1 dump-dir))
+         (c3-x (make-rt-f32! sess '(1 256 1000) 1))
+         (c3-w (make-rt-f32! sess '(512 256 7) 2))
+         (c3-b (make-rt-f32! sess '(512) 3))
+         (r7 (bench-plan-op! sess "conv1d_audio_wide_k7_s1" "conv1d" (list c3-x c3-w c3-b) (ops/t-conv1d c3-x c3-w c3-b 1 3 1) warmup reps 1 dump-dir))
+         (c4-x (make-rt-f32! sess '(1 256 1000) 1))
+         (c4-w (make-rt-f32! sess '(256 1 7) 2))
+         (c4-b (make-rt-f32! sess '(256) 3))
+         (r8 (bench-plan-op! sess "conv1d_depthwise_k7_s1" "conv1d" (list c4-x c4-w c4-b) (ops/t-conv1d c4-x c4-w c4-b 1 3 256) warmup reps 20 dump-dir))
+         ;; 3. Conv2d + ConvTranspose2d
+         (d1-x (make-rt-f32! sess '(1 64 56 56) 4))
+         (d1-w (make-rt-f32! sess '(128 64 3 3) 5))
+         (d1-b (make-rt-f32! sess '(128) 6))
+         (r9 (bench-plan-op! sess "conv2d_3x3_s1_56" "conv2d" (list d1-x d1-w d1-b) (ops/t-conv2d d1-x d1-w d1-b 1 1 1 1) warmup reps 1 dump-dir))
+         (d2-x (make-rt-f32! sess '(1 256 28 28) 4))
+         (d2-w (make-rt-f32! sess '(256 256 1 1) 5))
+         (d2-b (make-rt-f32! sess '(256) 6))
+         (r10 (bench-plan-op! sess "conv2d_1x1_s1_28" "conv2d" (list d2-x d2-w d2-b) (ops/t-conv2d d2-x d2-w d2-b 1 1 0 0) warmup reps 1 dump-dir))
+         (d3-x (make-rt-f32! sess '(1 3 224 224) 4))
+         (d3-w (make-rt-f32! sess '(768 3 16 16) 5))
+         (d3-b (make-rt-f32! sess '(768) 6))
+         (r11 (bench-plan-op! sess "conv2d_vit_patch16_224" "conv2d" (list d3-x d3-w d3-b) (ops/t-conv2d d3-x d3-w d3-b 16 16 0 0) warmup reps 1 dump-dir))
+         (t1-x (make-rt-f32! sess '(1 64 32 32) 7))
+         (t1-w (make-rt-f32! sess '(64 64 3 3) 8))
+         (t1-b (make-rt-f32! sess '(64) 9))
+         (r12 (bench-plan-op! sess "conv_t2d_3x3_s1_32" "conv_transpose2d" (list t1-x t1-w t1-b) (ops/t-conv-transpose2d t1-x t1-w t1-b 1 1) warmup reps 1 dump-dir))
+         (t2-x (make-rt-f32! sess '(1 32 32 32) 7))
+         (t2-w (make-rt-f32! sess '(32 64 3 5) 8))
+         (t2-b (make-rt-f32! sess '(64) 9))
+         (r13 (bench-plan-op! sess "conv_t2d_3x5_s1_32" "conv_transpose2d" (list t2-x t2-w t2-b) (ops/t-conv-transpose2d t2-x t2-w t2-b 1 2) warmup reps 1 dump-dir))
+         ;; 4. SDPA
+         (s1-q (make-rt-f32! sess '(1 8 512 64) 10))
+         (s1-k (make-rt-f32! sess '(1 8 512 64) 11))
+         (s1-v (make-rt-f32! sess '(1 8 512 64) 12))
+         (r14 (bench-plan-op! sess "sdpa_noncausal_s512_d64" "sdpa" (list s1-q s1-k s1-v) (ops/t-sdpa s1-q s1-k s1-v nil nil) warmup reps 1 dump-dir))
+         (s2-q (make-rt-f32! sess '(1 8 512 64) 10))
+         (s2-k (make-rt-f32! sess '(1 8 512 64) 11))
+         (s2-v (make-rt-f32! sess '(1 8 512 64) 12))
+         (r15 (bench-plan-op! sess "sdpa_causal_s512_d64" "sdpa" (list s2-q s2-k s2-v) (ops/t-sdpa s2-q s2-k s2-v nil t) warmup reps 1 dump-dir))
+         (s3-q (make-rt-f32! sess '(1 8 1024 64) 10))
+         (s3-k (make-rt-f32! sess '(1 8 1024 64) 11))
+         (s3-v (make-rt-f32! sess '(1 8 1024 64) 12))
+         (r16 (bench-plan-op! sess "sdpa_causal_s1024_d64" "sdpa" (list s3-q s3-k s3-v) (ops/t-sdpa s3-q s3-k s3-v nil t) warmup reps 1 dump-dir))
+         (s4-q (make-rt-f32! sess '(1 8 512 64) 10))
+         (s4-k (make-rt-f32! sess '(1 8 512 64) 11))
+         (s4-v (make-rt-f32! sess '(1 8 512 64) 12))
+         (s4-b0 (fill-det-f32 (f32-vec-make 262144 0.0) 0 262144 (f64* 13.0 0.37)))
+         (s4-b (ten/tensor-from-rt-handle (ok! "up s4b" (rtf/rtf-upload-f32 sess (f32-vec-scale s4-b0 0.25))) 'f32 '(1 1 512 512)))
+         (r17 (bench-plan-op! sess "sdpa_bias_s512_d64" "sdpa" (list s4-q s4-k s4-v s4-b) (ops/t-sdpa s4-q s4-k s4-v s4-b nil) warmup reps 1 dump-dir))
+         ;; 5. RoPE interleaved + Pad 1D/2D (batched inner=20 for sub-25us jitter-free medians)
+         (rp-x (make-rt-f32! sess '(1 16 1024 64) 14))
+         (rp-c (make-rt-f32! sess '(1 1 1024 32) 15))
+         (rp-s (make-rt-f32! sess '(1 1 1024 32) 16))
+         (r18 (bench-plan-op! sess "rope_interleaved_h16_s1024_d64" "rope" (list rp-x rp-c rp-s) (ops/t-rope-interleaved rp-x rp-c rp-s) warmup reps 20 dump-dir))
+         (p1-x (make-rt-f32! sess '(1 256 4096) 17))
+         (r19 (bench-plan-op! sess "pad1d_const_c256_l4096" "pad" (list p1-x) (ops/t-pad-1d p1-x 64 64 'constant) warmup reps 20 dump-dir))
+         (p1r-x (make-rt-f32! sess '(1 256 4096) 17))
+         (r20 (bench-plan-op! sess "pad1d_reflect_c256_l4096" "pad" (list p1r-x) (ops/t-pad-1d p1r-x 64 64 'reflect) warmup reps 20 dump-dir))
+         (p2-x (make-rt-f32! sess '(1 64 128 128) 18))
+         (r21 (bench-plan-op! sess "pad2d_const_c64_128" "pad" (list p2-x) (ops/t-pad-2d p2-x 4 4 'constant) warmup reps 20 dump-dir))
+         (p2r-x (make-rt-f32! sess '(1 64 128 128) 18))
+         (r22 (bench-plan-op! sess "pad2d_reflect_c64_128" "pad" (list p2r-x) (ops/t-pad-2d p2r-x 4 4 'reflect) warmup reps 20 dump-dir))
+         ;; 1. Fused CPU_ISTFT_F64 (ops/t-istft, 8-thread AVX-512 Stockham IRFFT + OLA)
+         (r1 (bench-istft-ml! sess "istft_512_16k" 512 128 16000 warmup reps dump-dir))
+         (r2 (bench-istft-ml! sess "istft_1024_48k" 1024 256 48000 warmup reps dump-dir))
+         (r3 (bench-istft-ml! sess "istft_2048_160k" 2048 512 160000 warmup reps dump-dir))
+         (r4 (bench-istft-ml! sess "istft_4096_480k" 4096 1024 480000 warmup reps dump-dir))
+         ;; 6. FFI safetensors 64 MiB load (8-stream pread owned snapshot, full open+load+close+free lifecycle)
+         (r23 (bench-safetensors-ffi! sess tmp 2 9 dump-dir))
+         (_st (ok! "rtf-stop" (rtf/rtf-stop sess)))
+         (_rm (sh/rm-rf tmp))
+         (all (vec r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22 r23)))
+    (if (fx> (len out-json) 0)
+      (write-file out-json (sjson/encode-pretty (map "rows" all)))
+      nil)
+    0))

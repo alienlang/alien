@@ -1,0 +1,369 @@
+;;; tests/ml/m43_pr1_cpu_ops_test.aln -- Regression tests for PR #1 CPU ops, portable O(N log N) t-istft eval,
+;;; and hardened C FFI suite.
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import fft :as fft)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.graph :as gr)
+
+;; Unwraps res/Result or raises with context label.
+(def- rok! ((lbl str) (r any)) -> any
+  (match r
+    ((res/Ok v) v)
+    ((res/Err msg) (error (cat "m43 [" lbl "]: " msg)))))
+
+;; Builds synthetic deterministic signal of length n.
+(def- mk-sig ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64+ (f64* 0.6 (mp/sin (f64* (f64 i) 0.17))) (f64* 0.4 (mp/cos (f64* (f64 i) 0.31))))))
+      (mk-sig (f64-vec-set v i x) (fx+ i 1) n))))
+
+;; Converts an f64-vec into a list of f64 values.
+(def- f64v-to-list ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (f64v-to-list v (fx+ i 1) n (cons (f64-vec-ref v i) acc))))
+
+;; Computes maximum absolute difference between a Tensor's f64 list and an f64-vec.
+(def- max-diff-list-f64v ((xs (list any)) (v f64-vec) (i i64) (acc f64)) -> f64
+  (if (null xs) acc
+    (let* ((d (f64- (car xs) (f64-vec-ref v i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-diff-list-f64v (cdr xs) v (fx+ i 1) (if (f64> ad acc) ad acc)))))
+
+;; Returns the i-th f64 element of a small test list.
+(def- lref ((xs (list any)) (i i64)) -> f64
+  (if (fx<= i 0) (car xs) (lref (cdr xs) (fx- i 1))))
+
+;; Verifies portable linear-FBIP O(N log N) ml-eval-pure on ops/t-istft (centered, uncentered, 1e200, subnormal, overlap, zero-win, scaling).
+(def- test-portable-t-istft! () -> bool (!io !try)
+  (let* ((nfft 64)
+         (hop 16)
+         (sig (mk-sig (f64-vec-make 256 0.0) 0 256))
+         (win (rok! "hann" (fft/window-hann-periodic nfft)))
+         (sp (rok! "stft" (fft/stft sig nfft hop win)))
+         (nf (fft/stftresult-frames sp))
+         (nb (fft/stftresult-bins sp))
+         (ref-c (rok! "ref-c" (fft/istft-opts sp nfft hop win t 0)))
+         (ref-u (rok! "ref-u" (fft/istft-opts sp nfft hop win nil 0)))
+         (t-re (ten/tensor-from-f64-list (list nf nb) (f64v-to-list (fft/stftresult-re sp) 0 (fx* nf nb) nil)))
+         (t-im (ten/tensor-from-f64-list (list nf nb) (f64v-to-list (fft/stftresult-im sp) 0 (fx* nf nb) nil)))
+         (t-w (ten/tensor-from-f64-list (list nfft) (f64v-to-list win 0 nfft nil)))
+         (ev-c (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop t 0)))
+         (ev-u (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop nil 0)))
+         (dc (max-diff-list-f64v (ten/tensor-to-list ev-c) ref-c 0 0.0))
+         (du (max-diff-list-f64v (ten/tensor-to-list ev-u) ref-u 0 0.0))
+         (w-huge (f64-vec-scale win 1.0e200))
+         (t-wh (ten/tensor-from-f64-list (list nfft) (f64v-to-list w-huge 0 nfft nil)))
+         (ev-h (ten/ml-eval-pure (ops/t-istft t-re t-im t-wh nfft hop t 0)))
+         (h0 (car (ten/tensor-to-list ev-h)))
+         (exp0 (f64* (f64-vec-ref ref-c 0) 1.0e-200))
+         (dh (let ((x (f64- h0 exp0))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+         ;; Pure-Alien extreme iSTFT checks: 4-pt DBL_MAX, DBL_TRUE_MIN, tiny-overlap, [1e200,1,1,1], 2-pt zero window
+         (dmax 1.7976931348623157e308)
+         (dmin (bits->f64 1))
+         (bigx (bits->f64 (u64-shl (u64+ 1022 1023) 52)))
+         (ev-dm (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmax dmax dmax))
+                                               (ten/tensor-zeros '(1 3) 'f64)
+                                               (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
+         (dm-xs (ten/tensor-to-list ev-dm))
+         (dm-ok (and (f64= (lref dm-xs 0) dmax) (f64= (lref dm-xs 1) 0.0)
+                     (f64= (lref dm-xs 2) 0.0) (f64= (lref dm-xs 3) 0.0)))
+         (ev-sm (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmin dmin dmin))
+                                               (ten/tensor-zeros '(1 3) 'f64)
+                                               (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
+         (sm-xs (ten/tensor-to-list ev-sm))
+         (sm-ok (and (f64= (lref sm-xs 0) dmin) (f64= (lref sm-xs 1) 0.0)
+                     (f64= (lref sm-xs 2) 0.0) (f64= (lref sm-xs 3) 0.0)))
+         (ev-ov (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(2 3) (list bigx (f64- 0.0 bigx) bigx 0.0 0.0 0.0))
+                                               (ten/tensor-zeros '(2 3) 'f64)
+                                               (ten/tensor-from-f64-list '(4) (list 1.0 2.0 dmin 1.0)) 4 1 nil 0)))
+         (ov-xs (ten/tensor-to-list ev-ov))
+         (ov2 (lref ov-xs 2))
+         (ov-exp (f64/ (bits->f64 (u64-shl (u64+ -52 1023) 52)) 4.0))
+         (ov-ok (f64< (let ((d (f64- ov2 ov-exp))) (if (f64< d 0.0) (f64- 0.0 d) d)) (f64* 1.0e-12 ov-exp)))
+         (ev-loc (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0))
+                                                (ten/tensor-zeros '(1 3) 'f64)
+                                                (ten/tensor-from-f64-list '(4) '(1.0e200 1.0 1.0 1.0)) 4 4 nil 0)))
+         (loc-xs (ten/tensor-to-list ev-loc))
+         (loc-ok (and (f64< (let ((d (f64- (lref loc-xs 0) 1.0e-200))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-212)
+                      (f64< (let ((d (f64- (lref loc-xs 1) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)
+                      (f64< (let ((d (f64- (lref loc-xs 2) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)
+                      (f64< (let ((d (f64- (lref loc-xs 3) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-12)))
+         (z2-res (xa-try (lambda () (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0))
+                                                                   (ten/tensor-zeros '(1 2) 'f64)
+                                                                   (ten/tensor-from-f64-list '(2) '(0.0 0.0)) 2 1 nil 0)))))
+         (z2-err (eq (at z2-res 0) 'err))
+         ;; Regression: mixed-scale [3e-320, 0, 3e-320] + i[0, DBL_MAX, 0] -> exact [1.5e-320, -0.5*DBL_MAX, 1.5e-320, +0.5*DBL_MAX]!
+         (ev-mx (ten/ml-eval-pure (ops/t-istft (ten/tensor-from-f64-list '(1 3) '(3.0e-320 0.0 3.0e-320))
+                                               (ten/tensor-from-f64-list '(1 3) (list 0.0 dmax 0.0))
+                                               (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0)))
+         (mx-xs (ten/tensor-to-list ev-mx))
+         (mx-ok (and (f64= (lref mx-xs 0) 1.5e-320) (f64= (lref mx-xs 1) (f64* -0.5 dmax))
+                     (f64= (lref mx-xs 2) 1.5e-320) (f64= (lref mx-xs 3) (f64* 0.5 dmax))))
+         ;; Linear-scaling smoke check: nf=512 must complete swiftly (O(N log N), not quadratic!)
+         (t0 (sys-time-ns))
+         (t-re512 (ten/tensor-full '(512 33) 'f64 1.0))
+         (t-im512 (ten/tensor-zeros '(512 33) 'f64))
+         (ev512 (ten/ml-eval-pure (ops/t-istft t-re512 t-im512 t-w 64 16 t 0)))
+         (ms512 (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
+    (if (not (and (f64< dc 1.0e-12) (f64< du 1.0e-12) dm-ok sm-ok ov-ok loc-ok z2-err mx-ok
+                  (f64< dh (f64* 1.0e-10 (if (f64< exp0 0.0) (f64- 0.0 exp0) exp0)))
+                  (fx= (ten/tensor-numel ev512) 8176)
+                  (f64< ms512 2000.0)))
+      (error (cat "m43 portable t-istft failed: dc=" (str dc) " du=" (str du) " dm-ok=" (str dm-ok)
+                  " sm-ok=" (str sm-ok) " ov-ok=" (str ov-ok) " loc-ok=" (str loc-ok)
+                  " z2-err=" (str z2-err) " mx-ok=" (str mx-ok) " ms512=" (str ms512)))
+      (progn (print (cat "  [PASS] portable linear-FBIP ml-eval-pure ops/t-istft (DBL_MAX + DBL_TRUE_MIN + overlap + mixed-scale + [1e200,1,1,1] + 2pt-zero + nf=512 in " (s/fmt-f64-2 ms512) " ms)")) t))))
+
+;; Resolves libalien_ml_rt.so directory (honoring ALIEN_ML_RT_LIB_DIR or ALIEN_ML_RT parent dir, failing closed if missing).
+(def- resolve-rt-lib-dir () -> str (!fs-ro !exec)
+  (let* ((e-dir (sh/getenv "ALIEN_ML_RT_LIB_DIR"))
+         (e-bin (sh/getenv "ALIEN_ML_RT"))
+         (cand (cond
+                 ((and (stringp e-dir) (fx> (len e-dir) 0)) e-dir)
+                 ((and (stringp e-bin) (fx> (len e-bin) 0)) (sh/dirname e-bin))
+                 (t "ext/ml/build"))))
+    (if (sh/file-p (sh/path-join cand "libalien_ml_rt.so"))
+      cand
+      (error (cat "m43_pr1_cpu_ops_test: required libalien_ml_rt.so not found in " cand " (build via make ml-runtime)")))))
+
+;; Builds and runs tests/ml/m43_pr1_cpu_ops_c_test.c against libalien_ml_rt.so (fails closed if missing!).
+(def- test-c-ffi-suite! () -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (cond ((sh/which "gcc") "gcc") ((sh/which "cc") "cc") ((sh/which "clang") "clang") (t nil))))
+    (if (null cc)
+      (progn (print "[SKIP] m43_pr1_cpu_ops_c_test: C compiler not found") t)
+      (let* ((lib-dir (resolve-rt-lib-dir))
+             (tmp (sh/mktemp-dir "m43_c_test"))
+             (bin (sh/path-join tmp "m43_c_test"))
+             (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
+                                    "-Iext/ml" "tests/ml/m43_pr1_cpu_ops_c_test.c"
+                                    (cat "-L" lib-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir) "-lm"
+                                    "-o" bin) ""))
+             (crc (at cr 0)))
+        (if (not (fx= crc 0))
+          (progn (sh/rm-rf tmp) (error (cat "m43 C compile failed: " (at cr 2))))
+          (let* ((rr (sh/exec-cmd (list bin) ""))
+                 (rrc (at rr 0))
+                 (out (at rr 1))
+                 (err (at rr 2)))
+            (sh/rm-rf tmp)
+            (if (and (fx= rrc 0) (s/contains out "M43_PR1_CPU_OPS_C_PASSED"))
+              (progn (print (s/rstrip-nl out)) t)
+              (error (cat "m43 C test failed (rc=" (str rrc) "): " out "\n" err)))))))))
+
+;; Verifies pure-Alien edge regressions: spread iSTFT, [DBL_MAX,4,-DBL_MAX] multi-band OLA,
+;; and overlap-aware t-conv-transpose2d with +Inf corner weight (both f32 and f64!).
+(def- test-pure-r8-edges! () -> bool (!io)
+  (let* ((dmax 1.7976931348623157e308)
+         (pinf (f64/ 1.0 0.0))
+         (ev-m1 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list '(1 5) '(1.0e-100 0.0 1.0e100 0.0 -2.0e100))
+                               (ten/tensor-zeros '(1 5) 'f64)
+                               (ten/tensor-from-f64-list '(8) '(1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
+         (m1-xs (ten/tensor-to-list ev-m1))
+         (m1-ok (and (f64< (let ((d (f64- (lref m1-xs 0) 1.25e-101))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-114)
+                     (f64< (let ((d (f64- (lref m1-xs 4) 1.25e-101))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-114)))
+         (ev-m2 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list '(3 3) (list dmax 0.0 0.0 4.0 0.0 0.0 (f64- 0.0 dmax) 0.0 0.0))
+                               (ten/tensor-zeros '(3 3) 'f64)
+                               (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 1 nil 0)))
+         (m2-xs (ten/tensor-to-list ev-m2))
+         (third (f64/ 1.0 3.0))
+         (m2-ok (and (f64< (let ((d (f64- (lref m2-xs 2) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
+                     (f64< (let ((d (f64- (lref m2-xs 3) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
+         (ct-x32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 1.0 1.0 1.0)))
+         (ct-w32 (ten/tensor-from-f32-list '(1 1 3 3) (list pinf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (ct-y32 (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d ct-x32 ct-w32 nil 1 1))))
+         (ct32-ok (and (f64> (lref ct-y32 0) 1.0e300) (f64= (lref ct-y32 1) 0.0)
+                       (f64= (lref ct-y32 2) 0.0) (f64= (lref ct-y32 3) 0.0)))
+         (ct-x64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 1.0 1.0 1.0)))
+         (ct-w64 (ten/tensor-from-f64-list '(1 1 3 3) (list pinf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (ct-y64 (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d ct-x64 ct-w64 nil 1 1))))
+         (ct64-ok (and (f64> (lref ct-y64 0) 1.0e300) (f64= (lref ct-y64 1) 0.0)
+                       (f64= (lref ct-y64 2) 0.0) (f64= (lref ct-y64 3) 0.0))))
+    (if (not (and m1-ok m2-ok ct32-ok ct64-ok))
+      (error (cat "m43 pure edges failed: m1=" (str m1-ok) " m2=" (str m2-ok)
+                  " ct32=" (str ct32-ok) " ct64=" (str ct64-ok)))
+      (progn (print "  [PASS] pure edges: spread iSTFT + multi-band OLA 1/3 + ConvT2d Inf (f32+f64)") t))))
+
+;; Exact power of two 2^e for e in [-1022, 1023] via IEEE-754 exponent bits.
+(def- pow2-f64 ((e i64)) -> f64
+  (bits->f64 (u64-shl (u64+ e 1023) 52)))
+
+;; Verifies autograd VJPs (f32 + f64 ConvTranspose2d, Conv1d, Conv2d), unfused vs fused ml-run! on rt-handle inputs,
+;; gr/ml-capture on ConvTranspose2d, O(N^2) pure f64 1x1*32x32 ConvTranspose2d, and iSTFT spread/bucket/subnormal edges.
+(def- test-pure-portability-and-edges! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* (;; 1. iSTFT spread/bucket/subnormal edges: [0.5, 0, 2^497, 0, -2^498], [2^500, 4, -2^500], fmax=1e-149/fmin=2^-994
+         (p497 (pow2-f64 497)) (p498 (pow2-f64 498)) (p500 (pow2-f64 500))
+         (ev-m4 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list 0.5 0.0 p497 0.0 (f64- 0.0 p498)))
+                               (ten/tensor-zeros (list 1 5) 'f64)
+                               (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
+         (m4-xs (ten/tensor-to-list ev-m4))
+         (m4-ok (and (f64< (let ((d (f64- (lref m4-xs 0) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
+                     (f64< (let ((d (f64- (lref m4-xs 4) 0.0625))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
+         (ev-m5 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list (list 3 3) (list p500 0.0 0.0 4.0 0.0 0.0 (f64- 0.0 p500) 0.0 0.0))
+                               (ten/tensor-zeros (list 3 3) 'f64)
+                               (ten/tensor-from-f64-list (list 4) (list 1.0 1.0 1.0 1.0)) 4 1 nil 0)))
+         (m5-xs (ten/tensor-to-list ev-m5))
+         (third (f64/ 1.0 3.0))
+         (m5-ok (and (f64< (let ((d (f64- (lref m5-xs 2) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)
+                     (f64< (let ((d (f64- (lref m5-xs 3) third))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-15)))
+         (fmin-sub (pow2-f64 -994))
+         (ev-l1 (ten/ml-eval-pure
+                  (ops/t-istft (ten/tensor-from-f64-list (list 1 5) (list fmin-sub 0.0 1.0e-149 0.0 -2.0e-149))
+                               (ten/tensor-zeros (list 1 5) 'f64)
+                               (ten/tensor-from-f64-list (list 8) (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) 8 8 nil 0)))
+         (l1-xs (ten/tensor-to-list ev-l1))
+         (l1-exp (pow2-f64 -997))
+         (l1-ok (f64< (let ((d (f64- (lref l1-xs 0) l1-exp))) (if (f64< d 0.0) (f64- 0.0 d) d)) (pow2-f64 -1010)))
+         ;; 2. Regression: O(N^2) pure f64 1x1 * 32x32 t-conv-transpose2d
+         (ct-t0 (sys-time-ns))
+         (ct-big (ten/ml-eval-pure
+                   (ops/t-conv-transpose2d (ten/tensor-from-f64-list (list 1 1 1 1) (list 2.0))
+                                           (ten/tensor-full (list 1 1 32 32) 'f64 3.0) nil 0 0)))
+         (ct-ms (f64/ (f64 (fx- (sys-time-ns) ct-t0)) 1.0e6))
+         (ct-big-ok (and (fx= (ten/tensor-numel ct-big) 1024)
+                         (f64= (car (ten/tensor-to-list ct-big)) 6.0)
+                         (f64< ct-ms 100.0)))
+         ;; 3. Regression: autograd VJP on f32 & f64 t-conv-transpose2d (with bias + pad=1) vs finite differences!
+         (x64 (ten/tensor-from-f64-list (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (w64 (ten/tensor-from-f64-list (list 1 1 3 3) (list 0.5 -0.25 0.1 0.2 0.3 -0.4 0.7 -0.1 0.6)))
+         (b64 (ten/tensor-from-f64-list (list 1) (list 0.25)))
+         (gs64 (ag/grad (lambda (ps)
+                          (let ((y (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 1 1)))
+                            (ops/t-sum (ops/t-mul y y) nil nil)))
+                        (list x64 w64 b64)))
+         (dx64 (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs64))))
+         (dw64 (ten/tensor-to-list (ten/ml-eval-pure (nth 1 gs64))))
+         (db64 (ten/tensor-to-list (ten/ml-eval-pure (nth 2 gs64))))
+         (eps 1.0e-6)
+         (loss-ct (lambda (x w b)
+                    (car (ten/tensor-to-list
+                           (ten/ml-eval-pure
+                             (let ((y (ops/t-conv-transpose2d x w b 1 1)))
+                               (ops/t-sum (ops/t-mul y y) nil nil)))))))
+         (fd-x0 (f64/ (f64- (loss-ct (ten/tensor-from-f64-list (list 1 1 2 2) (list (f64+ 1.0 eps) 2.0 3.0 4.0)) w64 b64)
+                            (loss-ct (ten/tensor-from-f64-list (list 1 1 2 2) (list (f64- 1.0 eps) 2.0 3.0 4.0)) w64 b64))
+                      (f64* 2.0 eps)))
+         (fd-w4 (f64/ (f64- (loss-ct x64 (ten/tensor-from-f64-list (list 1 1 3 3) (list 0.5 -0.25 0.1 0.2 (f64+ 0.3 eps) -0.4 0.7 -0.1 0.6)) b64)
+                            (loss-ct x64 (ten/tensor-from-f64-list (list 1 1 3 3) (list 0.5 -0.25 0.1 0.2 (f64- 0.3 eps) -0.4 0.7 -0.1 0.6)) b64))
+                      (f64* 2.0 eps)))
+         (fd-b0 (f64/ (f64- (loss-ct x64 w64 (ten/tensor-from-f64-list (list 1) (list (f64+ 0.25 eps))))
+                            (loss-ct x64 w64 (ten/tensor-from-f64-list (list 1) (list (f64- 0.25 eps)))))
+                      (f64* 2.0 eps)))
+         (ad64-ok (and (f64< (let ((d (f64- (lref dx64 0) fd-x0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-5)
+                       (f64< (let ((d (f64- (lref dw64 4) fd-w4))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-5)
+                       (f64< (let ((d (f64- (lref db64 0) fd-b0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-5)))
+         (gs32 (ag/grad (lambda (ps)
+                          (let ((y (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 1 1)))
+                            (ops/t-sum (ops/t-mul y y) nil nil)))
+                        (list (ops/t-cast x64 'f32) (ops/t-cast w64 'f32) (ops/t-cast b64 'f32))))
+         (dx32 (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs32))))
+         (ad32-ok (f64< (let ((d (f64- (lref dx32 0) fd-x0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-4))
+         ;; 4. gr/ml-capture on t-conv-transpose2d succeeds with primitive nodes!
+         (cap-r (gr/ml-capture "m43_ct2d" 1
+                               (lambda (ps) (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 1 1))
+                               (list (list "x" 'f32 (list 1 1 2 2)) (list "w" 'f32 (list 1 1 3 3))) nil))
+         (cap-ok (eq (car cap-r) 'ok))
+         ;; 5. Unfused ex/ml-run-fused! (cpu-fused=nil) on rt-handle inputs for t-conv1d, t-conv2d, t-conv-transpose2d!
+         (rt-env (sh/getenv "ALIEN_ML_RT"))
+         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env "ext/ml/build/alien-ml-rt"))
+         (sr (rt/rt-start rt-bin "cpu"))
+         (unfused-ok
+           (if (eq (car sr) 'err) nil
+             (let* ((sess (cdr sr))
+                    (rx1 (cdr (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list (list 1 1 4) (list 1.0 2.0 3.0 4.0)))))
+                    (rw1 (cdr (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list (list 1 1 3) (list 1.0 0.5 -1.0)))))
+                    (rx2 (cdr (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list (list 1 1 3 3) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))))
+                    (rw2 (cdr (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 -1.0 0.5 2.0)))))
+                    (r-u (ex/ml-run-fused! sess
+                           (list (ops/t-conv1d rx1 rw1 nil 1 1 1)
+                                 (ops/t-conv2d rx2 rw2 nil 1 1 0 0)
+                                 (ops/t-conv-transpose2d rx2 rw2 nil 0 0))
+                           nil nil))
+                    (r-f (ex/ml-run! sess
+                           (list (ops/t-conv1d rx1 rw1 nil 1 1 1)
+                                 (ops/t-conv2d rx2 rw2 nil 1 1 0 0)
+                                 (ops/t-conv-transpose2d rx2 rw2 nil 0 0))
+                           nil))
+                    (ok (if (or (eq (car r-u) 'err) (eq (car r-f) 'err))
+                          nil
+                          (let* ((u0 (cdr (ex/ml-to-host-list! sess (nth 0 (cdr r-u)))))
+                                 (f0 (cdr (ex/ml-to-host-list! sess (nth 0 (cdr r-f)))))
+                                 (u1 (cdr (ex/ml-to-host-list! sess (nth 1 (cdr r-u)))))
+                                 (f1 (cdr (ex/ml-to-host-list! sess (nth 1 (cdr r-f)))))
+                                 (u2 (cdr (ex/ml-to-host-list! sess (nth 2 (cdr r-u)))))
+                                 (f2 (cdr (ex/ml-to-host-list! sess (nth 2 (cdr r-f))))))
+                            (and (equal u0 f0) (equal u1 f1) (equal u2 f2))))))
+               (rt/rt-stop sess)
+               ok))))
+    (if (not (and m4-ok m5-ok l1-ok ct-big-ok ad64-ok ad32-ok cap-ok unfused-ok))
+      (error (cat "m43 portability/edges failed: m4=" (str m4-ok) " m5=" (str m5-ok) " l1=" (str l1-ok)
+                  " ct-big=" (str ct-big-ok) " ad64=" (str ad64-ok) " ad32=" (str ad32-ok)
+                  " cap=" (str cap-ok) " unfused=" (str unfused-ok)))
+      (progn
+        (print (cat "  [PASS] portability & edges: iSTFT spread/OLA/subnormal + pure f64 32x32 ConvT2d ("
+                    (str ct-ms) " ms) + ag/grad f32/f64 + gr/ml-capture + unfused==fused rt-handle"))
+        t))))
+
+;; Verifies O(Kh*Kw) 128x128 ConvTranspose2d autograd backward AND exact pure f16/bf16 rounding parity!
+(def- test-pure-ad-and-dtypes! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* (;; 1. 128x128 ConvTranspose2d ag/grad (dx + dw) runs via O(Kh*Kw) deferred VJP without blowing MAX_BATCH_OPS!
+         (t0 (sys-time-ns))
+         (x128 (ten/tensor-full (list 1 1 128 128) 'f32 1.0))
+         (w3 (ten/tensor-full (list 1 1 3 3) 'f32 0.5))
+         (gs128 (ag/grad (lambda (ps)
+                           (ops/t-sum (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 1 1) nil nil))
+                         (list x128 w3)))
+         (rt-env (sh/getenv "ALIEN_ML_RT"))
+         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env "ext/ml/build/alien-ml-rt"))
+         (sr (rt/rt-start rt-bin "cpu"))
+         (ad128-ok
+           (if (eq (car sr) 'err) nil
+             (let* ((sess (cdr sr))
+                    (rr (ex/ml-run! sess (list (nth 0 gs128) (nth 1 gs128)) nil))
+                    (ok (if (eq (car rr) 'err) nil
+                          (let* ((dx (cdr (ex/ml-to-host-list! sess (nth 0 (cdr rr)))))
+                                 (dw (cdr (ex/ml-to-host-list! sess (nth 1 (cdr rr))))))
+                            ;; Interior pixel sees 9 taps of 0.5 -> 4.5; center kernel tap sees 128*128 = 16384!
+                            (and (fx= (length dx) 16384) (fx= (length dw) 9)
+                                 (f64= (lref dx 129) 4.5) (f64= (lref dw 4) 16384.0))))))
+               (rt/rt-stop sess)
+               ok)))
+         (ad128-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6))
+         ;; 2. Pure f16 & bf16 t-conv-transpose2d rounding parity: 1*(-1) + 0.1 -> -0.89990234375 (f16), -0.8984375 (bf16)!
+         (x16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list 1.0)) 'f16))
+         (w16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list -1.0)) 'f16))
+         (b16 (ops/t-cast (ten/tensor-from-f64-list (list 1) (list 0.1)) 'f16))
+         (y16 (car (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d x16 w16 b16 0 0)))))
+         (xb16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list 1.0)) 'bf16))
+         (wb16 (ops/t-cast (ten/tensor-from-f64-list (list 1 1 1 1) (list -1.0)) 'bf16))
+         (bb16 (ops/t-cast (ten/tensor-from-f64-list (list 1) (list 0.1)) 'bf16))
+         (yb16 (car (ten/tensor-to-list (ten/ml-eval-pure (ops/t-conv-transpose2d xb16 wb16 bb16 0 0)))))
+         (f16-ok (f64= y16 -0.89990234375))
+         (bf16-ok (f64= yb16 -0.8984375)))
+    (if (not (and ad128-ok f16-ok bf16-ok))
+      (error (cat "m43 AD/dtype failed: ad128=" (str ad128-ok) " y16=" (str y16) " yb16=" (str yb16)))
+      (progn
+        (print (cat "  [PASS] 128x128 ConvT2d ag/grad (" (str ad128-ms) " ms) + exact pure f16/bf16 rounding parity"))
+        t))))
+
+;; Entrypoint for M43 PR #1 CPU ops regression suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M43 PR #1 CPU Ops Regression Suite ===")
+  (test-portable-t-istft!)
+  (test-pure-r8-edges!)
+  (test-pure-portability-and-edges!)
+  (test-pure-ad-and-dtypes!)
+  (test-c-ffi-suite!)
+  (print "M43_PR1_CPU_OPS_PASSED")
+  0)
