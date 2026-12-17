@@ -1,0 +1,85 @@
+;; Are We Fast Yet: Storage (with-arena variant for allocator fairness audit)
+;; Identical depth-7 quadtree allocation to bench/awfy/aln/Storage.aln, wrapping each
+;; inner tree build in a scoped pure `with-arena` region, verifying 5461 nodes.
+
+;; Advance SOM linear congruential RNG state.
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1309) 13849) 65535))
+
+;; Recursively build a depth-`depth` 4-ary random tree, returning `(values tree next-seed node-count)`.
+(def- build-tree ((depth i64) (seed i64) (cnt i64)) -> (values any i64 i64)
+  (let ((c1 (fx+ cnt 1)))
+    (if (fx= depth 1)
+      (let* ((s1 (rng-next seed))
+             (n (fx+ (fxmod s1 10) 1)))
+        (values (vec-make n nil) s1 c1))
+      (bind (a0 s1 c2) (build-tree (fx- depth 1) seed c1)
+        (bind (a1 s2 c3) (build-tree (fx- depth 1) s1 c2)
+          (bind (a2 s3 c4) (build-tree (fx- depth 1) s2 c3)
+            (bind (a3 s4 c5) (build-tree (fx- depth 1) s3 c4)
+              (values (vec a0 a1 a2 a3) s4 c5))))))))
+
+;; Run `n` fresh depth-7 quadtree allocations inside scoped `with-arena`, verifying 5461 nodes each time.
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (let ((cnt (with-arena (bind (_tree _s c) (build-tree 7 74755 0) c))))
+      (run-inner (fx+ i 1) n (and ok (fx= cnt 5461))))))
+
+;; Sift element `i` down in max-heap `v[0..n-1]` in-place (FBIP !i64-vec) in O(log n).
+(def- heap-sift ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (let* ((l (fx+ (fx* 2 i) 1))
+         (r (fx+ l 1))
+         (m1 (if (and (fx< l n) (fx> (i64-vec-ref v l) (i64-vec-ref v i))) l i))
+         (m (if (and (fx< r n) (fx> (i64-vec-ref v r) (i64-vec-ref v m1))) r m1)))
+    (if (fx= m i)
+      v
+      (let ((vi (i64-vec-ref v i))
+            (vm (i64-vec-ref v m)))
+        (heap-sift (i64-vec-set (i64-vec-set v i vm) m vi) m n)))))
+
+;; Build max-heap over `v[0..n-1]` in-place in O(n).
+(def- heap-build ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx< i 0) v (heap-build (heap-sift v i n) (fx- i 1) n)))
+
+;; Extract max elements from `v[0..end]` in-place in O(n log n) to sort ascending.
+(def- heap-drain ((v !i64-vec) (end i64)) -> !i64-vec
+  (if (fx<= end 0)
+    v
+    (let ((v0 (i64-vec-ref v 0))
+          (ve (i64-vec-ref v end)))
+      (heap-drain (heap-sift (i64-vec-set (i64-vec-set v 0 ve) end v0) 0 end) (fx- end 1)))))
+
+;; Copy `src[i..n-1]` into a unique `!i64-vec` destination in O(n).
+(def- copy-uniq ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (copy-uniq src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Sort timing samples ascending in-place in O(n log n) via FBIP `!i64-vec` heapsort.
+(def- sort-vec ((v i64-vec) (n i64)) -> !i64-vec
+  (let (((u !i64-vec) (copy-uniq v (i64-vec-make n 0) 0 n)))
+    (if (fx<= n 1) u (heap-drain (heap-build u (fx- (fx/ n 2) 1) n) (fx- n 1)))))
+
+;; Run `outer` timed StorageArena rounds, recording elapsed microseconds.
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+;; CLI entrypoint matching bench/awfy/aln conventions: args[1]=outer (default 9), args[2]=inner (default 1000).
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer0 (if (fx> (len args) 1) (int (at args 1)) 9))
+         (outer (if (fx< outer0 1) 1 (if (fx> outer0 256) 256 outer0)))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1000))
+         (_w1 (run-inner 0 inner t))
+         (_w2 (run-inner 0 inner t))
+         (_w3 (run-inner 0 inner t)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT StorageArena median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
