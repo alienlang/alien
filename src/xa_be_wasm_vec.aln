@@ -1087,7 +1087,7 @@
   (if (not (xa-be-wasm-o mc "compact"))
     mc
     (let* ((cnt-m (xa-be-wasm-promo-scan-recs recs (map)))
-           (gbase (fx+ (if (xa-be-wasm-has-tg-p mc) 30 28) (if (xa-be-wasm-has-imp-p mc) 1 0)))
+           (gbase (fx+ (if (xa-be-wasm-has-tg-p mc) 30 28) (if (xa-be-wasm-has-pages-p mc) 1 0)))
            (has-t (let ((c (get cnt-m "rt_val_t"))) (and (not (null c)) (fx>= c 2))))
            (has-e (let ((c (get cnt-m "rt_val_empty_str"))) (and (not (null c)) (fx>= c 2))))
            (g1 (if has-t (fx+ gbase 1) gbase))

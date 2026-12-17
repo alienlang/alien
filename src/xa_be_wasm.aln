@@ -1685,9 +1685,9 @@
 (def xa-be-wasm-restore-imp-rec (mc acc)
   (xa-be-wasm-restore-imp-rec-at 0 1 mc acc))
 
-;; Update the cached page-count global `$g_pages` when host imports are present.
+;; Update the cached page-count global `$g_pages` when present (`has-imp`, `lib-p`, or `has-exps`).
 (def xa-be-wasm-sync-pages-g (mc acc)
-  (if (xa-be-wasm-has-imp-p mc)
+  (if (xa-be-wasm-has-pages-p mc)
     (xa-be-wasm-asm acc (msize) (gset (xa-be-wasm-g-pages mc)))
     acc))
 
@@ -2089,7 +2089,7 @@
 ;; active extern-c host import), lazily push an 80B recovery record via `rt_wasm_reenter_push` (under EH, catch stack
 ;; overflow and return `dflt`); if `$act == 1` (uncatchable trap killed previous activation), reset state; set `$act = 1`.
 (def xa-be-wasm-enter-dflt (dflt mc acc)
-  (let* ((sync (if (xa-be-wasm-has-imp-p mc)
+  (let* ((sync (if (xa-be-wasm-has-pages-p mc)
                  (xa-be-wasm-asm acc (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end))
                  (xa-be-wasm-asm acc (call-fn "rt_wasm_sync_memlim" mc))))
          (push-fr (if (xa-be-wasm-o mc "no-eh")
@@ -2225,32 +2225,7 @@
                     (xa-be-wasm-mcu-marshals-nogc-p nogc mc)))
              (xa-be-wasm-exp-nogc-int-p d))
       (xa-be-wasm-gen-export-mcu csym pvts rvt ps info ret mc)
-      (let* ((fx (put (put (xa-be-wasm-gen-fx nwp (if (fx> np 0) np 1)) "has-hnd" t) "res" (if (null rvt) nil (list rvt))))
-             (sv (fx+ nwp 13))
-             (bt (if (null rvt) 64 rvt))
-             (call (let ((a (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-slots 0 np fx nil))))
-                     (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a)
-                       (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info a)))))
-             (init-cl (let ((c0 (xa-be-wasm-asm nil
-                                  (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
-                                  (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0) (i32 2) (gset (xa-be-wasm-g-inited)))))
-                        (if (xa-be-wasm-uses-leaf-err-p mc) (xa-be-wasm-asm c0 (i64 0) (gset (xa-be-wasm-g-leaf-err))) c0)))
-             (init-fr (if (xa-be-wasm-o mc "o2")
-                        (xa-be-wasm-asm nil
-                          (gget (xa-be-wasm-g-inited)) (i32 2) (op 71)
-                          (if 64)
-                          (gget (xa-be-wasm-g-inited)) (i32 2) (op 72) (if 64) (call-fn "__wasm_rt_init" mc) (end)
-                          (xa-be-wasm-acc-append init-cl)
-                          (end))
-                        (xa-be-wasm-asm nil (call-fn "__wasm_rt_init" mc) (xa-be-wasm-acc-append init-cl))))
-             (body (xa-be-wasm-asm nil
-                     (xa-be-wasm-acc-append init-fr)
-                     (xa-be-wasm-pro fx mc)
-                     (xa-be-wasm-exp-params ps 0 fx mc)
-                     (xa-be-wasm-acc-append call)
-                     (xa-be-wasm-ffi-out ret mc)))
-             (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil) mc)))
-        (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (xa-be-wasm-state-locals)) a0)))))
+      (xa-be-wasm-gen-export-body d csym pvts rvt ps np nwp info ret mc))))
 
 ;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
 ;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
@@ -2766,7 +2741,7 @@
                 (xa-be-wasm-mput "flm-any" fn-lbl-map) (xa-be-wasm-mput "wo" (nth 8 td)) (xa-be-wasm-mput "mcu-nogc" mcu-ok) (xa-be-wasm-mput "compact-tc" ctc-ok) (xa-be-wasm-mput "wleaf-map" (cdr wl-pr))
                 (xa-be-wasm-mput "fixret" (if (and lib-p (null (get caps "uses-heap")) (null (get caps "has-big")) (not (null (nth 8 td))) (not (null (get (nth 8 td) "no-eh"))))
                                             (xa-be-wasm-fixret-set ufns exps bclo-flbls fn-lbl-map cmod1) (map)))
-                (xa-be-wasm-mput "par-workers" (xa-be-wasm-read-par-workers))
+                (xa-be-wasm-mput "has-exps" (pairp exps)) (xa-be-wasm-mput "par-workers" (xa-be-wasm-read-par-workers))
                 (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
          (mc0b (if wasi
                  (car (xa-be-wasm-reg-named (list (list "wasi_fd_write" nil nil) (list "wasi_fd_read" nil nil)
@@ -2812,7 +2787,7 @@
          (gi (xa-be-wasm-gen-init-program-diet top-fn all-pre-air mc2p))
          (mc3 (cdr gi))
          (rti (xa-be-wasm-gen-rt-init mc3))
-         (exp-recs (xa-be-wasm-gen-exports exps (xa-be-wasm-mput "wleaf-recs" (xa-be-wasm-index-wleaf-recs (car cu) (map)) mc3) nil))
+         (exp-recs (xa-be-wasm-gen-exports exps (xa-be-wasm-mput "exp-uf-nl" (xa-be-wasm-exp-unframed-nl all-air-fns ufns mc3) (xa-be-wasm-mput "wleaf-recs" (xa-be-wasm-index-wleaf-recs (car cu) (map)) mc3)) nil))
          (gens (if lib-p
                  exp-recs
                  (cons (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3) exp-recs)))
@@ -2913,7 +2888,7 @@
                      (xa-be-wasm-g64 0) (xa-be-wasm-g64 (- memlim 1)) (xa-be-wasm-g64 (- memlim 2)) (xa-be-wasm-g64 (- memlim 4))
                      (xa-be-wasm-g64 (- memlim 8)) (xa-be-wasm-g64 (- memlim 16)) (xa-be-wasm-g32 0) (xa-be-wasm-g64 0)))
          (g1 (if (xa-be-wasm-has-tg-p mc) (append base (list (xa-be-wasm-g64 0) (xa-be-wasm-g64 0))) base))
-         (g2 (if (xa-be-wasm-has-imp-p mc)
+         (g2 (if (xa-be-wasm-has-pages-p mc)
                (append g1 (list (xa-be-wasm-g32 (/ (+ memlim 4096) 65536))))
                g1))
          (pn (get mc "promo-n")))

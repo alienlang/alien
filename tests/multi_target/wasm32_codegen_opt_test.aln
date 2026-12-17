@@ -1109,6 +1109,106 @@
                          (cat (vec-ref r1 1) "|" (vec-ref r2 1)))))))
     (fx+ f0 (fx+ f1 f2))))
 
+;; Fixture exercising Wave 5 zero-frame + unframed-leaf fast-path export-c wrappers alongside heap alloc + host imports.
+(def- exp-fast-src () -> str
+  (cat "(extern-c host-cb \"host_cb\" ((x i64)) -> i64)\n"
+       "(def empty () -> i64 0)\n"
+       "(def add-i32 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def add-u32 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def add-i64 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def is-pos ((x i64)) -> bool (fx> x 0))\n"
+       "(def noop-void () -> i64 0)\n"
+       "(def id-int (x) x)\n"
+       "(def id-i64 ((x i64)) -> i64 x)\n"
+       "(def boom () -> i64 !dyn (error \"fast-boom\"))\n"
+       "(def boom2 ((x i64)) -> i64 !dyn (if (fx< x 0) (error \"fast-boom\" x) x))\n"
+       "(def framed-sum ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (car (cons n nil)) (framed-sum (fx- n 1)))))\n"
+       "(def alloc-sum ((x i64)) -> i64 (car (cons (fx+ x 1) nil)))\n"
+       "(def call-cb ((x i64)) -> i64 !ffi (host-cb x))\n"
+       "(export-c \"empty\" empty () -> i64)\n"
+       "(export-c \"add_i32\" add-i32 ((a i32) (b i32)) -> i32)\n"
+       "(export-c \"add_u32\" add-u32 ((a u32) (b u32)) -> u32)\n"
+       "(export-c \"add_i64\" add-i64 ((a i64) (b i64)) -> i64)\n"
+       "(export-c \"id_int\" id-int ((x i64)) -> i64)\n"
+       "(export-c \"id_i64\" id-i64 ((x i64)) -> i64)\n"
+       "(export-c \"is_pos\" is-pos ((x i64)) -> bool)\n"
+       "(export-c \"noop_void\" noop-void () -> void)\n"
+       "(export-c \"boom\" boom () -> i64)\n"
+       "(export-c \"boom2\" boom2 ((x i32)) -> i32)\n"
+       "(export-c \"framed_sum\" framed-sum ((n i32)) -> i32)\n"
+       "(export-c \"alloc_sum\" alloc-sum ((x i64)) -> i64)\n"
+       "(export-c \"call_cb\" call-cb ((x i64)) -> i64)\n"))
+
+;; JS harness verifying Wave 5 export-c fast paths, repeated error reset (0 shadow-stack leak), BigInt edges, grow, and re-entrancy.
+(def- exp-fast-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "const noeh = process.argv[3] === 'noeh';\n"
+       "let inst = null;\n"
+       "const mod = new WebAssembly.Module(bytes);\n"
+       "inst = new WebAssembly.Instance(mod, { env: { host_cb: (x) => {\n"
+       "  const a = inst.exports.empty();\n"
+       "  const b = inst.exports.add_i32(10, 20);\n"
+       "  return x + a + BigInt(b);\n"
+       "} } });\n"
+       "const e = inst.exports;\n"
+       "const cstr = (p) => { if (!p) return ''; const u = new Uint8Array(e.memory.buffer); let q = p; while (u[q]) q++; return Buffer.from(u.subarray(p, q)).toString(); };\n"
+       "let ok = (e.empty() === 0n && e.empty() === 0n);\n"
+       "ok = ok && (e.add_i32(-5, 12) === 7 && e.add_u32(4000000000, 100) === -294967196);\n"
+       "ok = ok && (e.add_i64(100000000000n, 23456n) === 100000023456n);\n"
+       "for (const v of [0n, 1n, -1n, 1152921504606846975n, -1152921504606846976n]) {\n"
+       "  ok = ok && (e.id_i64(v) === v);\n"
+       "}\n"
+       "for (const v of [0n, 1n, -1n, 1152921504606846975n, -1152921504606846976n, 1152921504606846976n, -1152921504606846977n, 9223372036854775807n, -9223372036854775808n]) {\n"
+       "  ok = ok && (e.id_int(v) === v);\n"
+       "}\n"
+       "ok = ok && (e.is_pos(5n) === 1 && e.is_pos(0n) === 0 && e.is_pos(-1n) === 0);\n"
+       "e.noop_void();\n"
+       "ok = ok && (e.alloc_sum(41n) === 42n && e.framed_sum(20) === 210);\n"
+       "ok = ok && (e.call_cb(12n) === 42n);\n"
+       "e.memory.grow(2);\n"
+       "ok = ok && (e.empty() === 0n && e.alloc_sum(99n) === 100n);\n"
+       "const trig = (fn) => { if (noeh) { try { fn(); return false; } catch (_) { return cstr(e.alien_last_error()).length > 0; } } else { fn(); return cstr(e.alien_last_error()).length > 0; } };\n"
+       "ok = ok && trig(() => e.boom()) && (e.empty() === 0n) && (cstr(e.alien_last_error()) === '');\n"
+       "ok = ok && trig(() => e.add_i32(2147483647, 1)) && (e.empty() === 0n) && (cstr(e.alien_last_error()) === '');\n"
+       "for (let i = 0; i < 4000; i++) {\n"
+       "  if (!trig(() => e.boom())) { ok = false; break; }\n"
+       "  if (!trig(() => e.boom2(-1))) { ok = false; break; }\n"
+       "}\n"
+       "ok = ok && (e.framed_sum(30) === 465) && (e.empty() === 0n) && (cstr(e.alien_last_error()) === '');\n"
+       "let hasMsize = 0; for (let i = 0; i + 1 < bytes.length; i++) if (bytes[i] === 0x3f && bytes[i + 1] === 0x00) hasMsize++;\n"
+       "ok = ok && (hasMsize >= 4);\n"
+       "console.log(ok ? 'EXPFAST_OK' : 'EXPFAST_FAIL');\n"))
+
+;; Verify Wave 5 fast export-c wrappers under both `--wasm-embedded` and default EH `--lib` on Node and Bun.
+(def- run-export-fast-suite ((alien str) (tdir str) node bun) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "exp_fast.aln"))
+         (rjs (sh/path-join tdir "exp_fast.js"))
+         (wemb (sh/path-join tdir "exp_fast_emb.wasm"))
+         (wdef (sh/path-join tdir "exp_fast_def.wasm"))
+         (_w1 (write-file src (exp-fast-src)))
+         (_w2 (write-file rjs (exp-fast-js)))
+         (c1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--file" src "--out-obj" wemb) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--file" src "--out-obj" wdef) ""))
+         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0))
+                     "wave5 export-c fast bypass + inline scalar marshal compile (emb + fast)"
+                     (cat (vec-ref c1 2) "|" (vec-ref c2 2))))
+         (f1 (if (or (not (fx= f0 0)) (null node)) 0
+               (let* ((r1 (sh/exec-cmd (list node rjs wemb "noeh") ""))
+                      (r2 (sh/exec-cmd (list node rjs wdef "eh") "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "EXPFAST_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK"))
+                         "wave5 export-c fast bypass + error/grow/reenter recovery node parity"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2))))))
+         (f2 (if (or (not (fx= f0 0)) (null bun)) 0
+               (let* ((r1 (sh/exec-cmd (list bun rjs wemb "noeh") ""))
+                      (r2 (sh/exec-cmd (list bun rjs wdef "eh") "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "EXPFAST_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "EXPFAST_OK"))
+                         "wave5 export-c fast bypass + error/grow/reenter recovery bun parity"
+                         (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2)))))))
+    (fx+ f0 (fx+ f1 f2))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1142,7 +1242,8 @@
          (f13 (run-w3-lane3-suite alien js tdir node bun))
          (f14 (run-w4-lane2-suite alien js tdir node bun))
          (f15 (run-swp-across-and-ssp-suite alien js tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 f15))))))))))))))))
+         (f16 (run-export-fast-suite alien tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 f16)))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
