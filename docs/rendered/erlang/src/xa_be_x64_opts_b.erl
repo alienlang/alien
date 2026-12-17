@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_mv_fwd_elim/3, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv_ex/10, xa_be_x64_peephole_sv_ex2/11, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved_ex/6, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_trap_body_p/3, xa_be_x64_sw_collect_exits/9, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_drop_mvclr/2, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold_loop/4, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_ccw_cold_gcs_ok_p/6, xa_be_x64_cold_call_wrap/9, xa_be_x64_crf_ins_cs_mask/1, xa_be_x64_pp_lbl_tails/2, xa_be_x64_lf_emit_fold4/6, xa_be_x64_lf_has_mul_p/1, xa_be_x64_lf_build_hyb64/10, xa_be_x64_lf_build_pipe64/9]).
+-export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_mv_fwd_elim/3, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv_ex/10, xa_be_x64_peephole_sv_ex2/11, xa_be_x64_ins_rbp_min_off/3, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_min_rbp_off/3, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved_ex/6, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_trap_body_p/3, xa_be_x64_sw_collect_exits/9, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_drop_mvclr/2, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold_loop/4, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_ccw_cold_gcs_ok_p/6, xa_be_x64_cold_call_wrap/9, xa_be_x64_crf_ins_cs_mask/1, xa_be_x64_pp_lbl_tails/2, xa_be_x64_lf_emit_fold4/6, xa_be_x64_lf_has_mul_p/1, xa_be_x64_lf_build_hyb64/10, xa_be_x64_lf_build_pipe64/9]).
 
 %% Prescan `xs` for `(150 224 0)` MV-marker clears and absence of `h.catch.enter` (`(71 208 _)`) or raw TC-base
 %% loads (`(70 _ 0)` which could indirectly alias `gs:[224]` through memory ops).
@@ -451,28 +451,72 @@ xa_be_x64_peephole_sv_ex2(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, Cold
             xa_be_x64_dead_slot_stores(P4n, Fr, SafeSlotMin, HasFpGetP)
     end.
 
-%% Check whether any instruction in `ir` addresses `[rbp + disp]` with `disp < limit` (O(1) jump-table dispatch).
-xa_be_x64_ins_rbp_below_p(Ins, Limit) ->
+%% Track the lowest negative `[rbp + disp]` offset referenced by `ins` (starting from `cur <= limit0`),
+%% returning `'bail` if `ins` computes an address below `limit0` (`lea`), has a non-numeric `rbp` disp, or uses `[rbp + idx]`.
+xa_be_x64_ins_rbp_min_off(Ins, Cur, Limit0) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
-        true -> nil;
+        true -> Cur;
         false ->
             case al_car(Ins) of
-                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 81; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 106; AlCase_1 =:= 111; AlCase_1 =:= 114; AlCase_1 =:= 121; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 134; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 171 -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) < Limit));
-                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39; AlCase_2 =:= 72; AlCase_2 =:= 73; AlCase_2 =:= 74; AlCase_2 =:= 96; AlCase_2 =:= 98; AlCase_2 =:= 107; AlCase_2 =:= 115; AlCase_2 =:= 122; AlCase_2 =:= 128; AlCase_2 =:= 136; AlCase_2 =:= 142; AlCase_2 =:= 144; AlCase_2 =:= 151 -> ((al_nth(1, Ins) =:= 5) andalso is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) < Limit));
-                AlCase_3 when AlCase_3 =:= 148; AlCase_3 =:= 40; AlCase_3 =:= 42; AlCase_3 =:= 44; AlCase_3 =:= 187; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 210; AlCase_3 =:= 120; AlCase_3 =:= 246; AlCase_3 =:= 247 -> ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5));
-                AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 190; AlCase_4 =:= 211; AlCase_4 =:= 248 -> ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5));
-                _ -> nil
+                14 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        case (is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) >= Limit0)) of
+                            true -> Cur;
+                            false -> bail
+                        end;
+                    false -> Cur
+                end;
+                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 38; AlCase_1 =:= 81; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 106; AlCase_1 =:= 111; AlCase_1 =:= 114; AlCase_1 =:= 121; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 134; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 171 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        D = al_nth(3, Ins),
+                        case (not is_number(D)) of
+                            true -> bail;
+                            false -> case (D < Cur) of
+                                true -> D;
+                                false -> Cur
+                            end
+                        end;
+                    false -> Cur
+                end;
+                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39; AlCase_2 =:= 72; AlCase_2 =:= 73; AlCase_2 =:= 74; AlCase_2 =:= 96; AlCase_2 =:= 98; AlCase_2 =:= 107; AlCase_2 =:= 115; AlCase_2 =:= 122; AlCase_2 =:= 128; AlCase_2 =:= 136; AlCase_2 =:= 142; AlCase_2 =:= 144; AlCase_2 =:= 151 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        D_1 = al_nth(2, Ins),
+                        case (not is_number(D_1)) of
+                            true -> bail;
+                            false -> case (D_1 < Cur) of
+                                true -> D_1;
+                                false -> Cur
+                            end
+                        end;
+                    false -> Cur
+                end;
+                AlCase_3 when AlCase_3 =:= 148; AlCase_3 =:= 40; AlCase_3 =:= 42; AlCase_3 =:= 44; AlCase_3 =:= 187; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 210; AlCase_3 =:= 120; AlCase_3 =:= 246; AlCase_3 =:= 247 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
+                    true -> bail;
+                    false -> Cur
+                end;
+                AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 190; AlCase_4 =:= 211; AlCase_4 =:= 248 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+                    true -> bail;
+                    false -> Cur
+                end;
+                _ -> Cur
             end
     end.
 
-%% Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
-xa_be_x64_ir_uses_rbp_below_p(Ir, Limit) ->
+%% Check whether an x86-64 IR instruction accesses `[rbp + disp]` below `limit` (or computes dynamic/unknown `rbp` offsets).
+xa_be_x64_ins_rbp_below_p(Ins, Limit) ->
+    R = xa_be_x64_ins_rbp_min_off(Ins, Limit, Limit),
+    ((R =:= bail) orelse (R < Limit)).
+
+%% Single-pass O(n) scan returning the lowest `[rbp + disp]` offset referenced in `ir` (capped at `cur`), or `'bail`.
+xa_be_x64_ir_min_rbp_off(Ir, Cur, Limit0) ->
     case (Ir =:= nil orelse Ir =:= []) of
-        true -> nil;
-        false -> case al_truthy(xa_be_x64_ins_rbp_below_p(al_car(Ir), Limit)) of
-            true -> true;
-            false -> xa_be_x64_ir_uses_rbp_below_p(al_cdr(Ir), Limit)
-        end
+        true -> Cur;
+        false ->
+            Nx = xa_be_x64_ins_rbp_min_off(al_car(Ir), Cur, Limit0),
+            case (Nx =:= bail) of
+                true -> bail;
+                false -> xa_be_x64_ir_min_rbp_off(al_cdr(Ir), Nx, Limit0)
+            end
     end.
 
 %% Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
@@ -507,7 +551,8 @@ xa_be_x64_patch_prologue_sub(Xs, OldSub, NewSub, SeenPro, Acc) ->
             end
     end.
 
-%% Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
+%% Shrink a framed function's prologue `sub rsp` to the deepest referenced scratch slot (trims unused `tmp0..tmp3`
+%% regions individually by 16/32/48/64 B in one O(n) pass when `alloca` and Tier-2 outgoing args are absent).
 xa_be_x64_trim_frame(IrList, Fr) ->
     PosProf = xa_be_x64_fr_pos_after_prof(Fr),
     TopUsed = xa_be_x64_fr_top_used(Fr),
@@ -519,13 +564,17 @@ xa_be_x64_trim_frame(IrList, Fr) ->
         true -> IrList;
         false ->
             OldRawSub = xa_be_x64_fr_raw_sub(Fr),
-            NewTot = xa_be_x64_align_up(PosProf, 16),
-            NewRawSub = al_wrap((NewTot - TopUsed)),
-            case ((NewRawSub >= 0) andalso
-                (NewRawSub < OldRawSub) andalso
-                (not al_truthy(xa_be_x64_ir_uses_rbp_below_p(IrList, al_wrap((0 - PosProf)))))) of
-                true -> xa_be_x64_patch_prologue_sub(IrList, OldRawSub, NewRawSub, nil, nil);
-                false -> IrList
+            Limit0 = al_wrap((0 - PosProf)),
+            MinOff = xa_be_x64_ir_min_rbp_off(IrList, Limit0, Limit0),
+            case (MinOff =:= bail) of
+                true -> IrList;
+                false ->
+                    NewTot = xa_be_x64_align_up(al_wrap((0 - MinOff)), 16),
+                    NewRawSub = al_wrap((NewTot - TopUsed)),
+                    case ((NewRawSub >= 0) andalso (NewRawSub < OldRawSub)) of
+                        true -> xa_be_x64_patch_prologue_sub(IrList, OldRawSub, NewRawSub, nil, nil);
+                        false -> IrList
+                    end
             end
     end.
 

@@ -793,7 +793,38 @@
                            (xa-be-a64-ir-has-exact-op-p p-ovl-q (list 'ldur-q 0 29 -64))
                            (xa-be-a64-ir-has-exact-op-p p-ovl-x (list 'ldur-x 0 29 -16))
                            (xa-be-a64-ins-fp-below-p (list 'add-r 1 2 29) -8)
-                           (xa-be-a64-ins-fp-below-p (list 'ldr-rx 1 2 29 0) -8)))
+                           (xa-be-a64-ins-fp-below-p (list 'ldr-rx 1 2 29 0) -8)
+                           ;; Partial tmp0..tmp3 frame trimming on AArch64 (16/32/48/64 B savings, real scaled -2/+2
+                           ;; FP/LR prologue, multi-ref min-order, scaled stp-off/stp-q-off partial+full trim,
+                           ;; unaligned rounding, sub-i boundary, sub-i12/sub-ext/non-numeric bail, alloca/tier2 exclusions).
+                           (let* ((fr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (map) -32 -48 -64 -80 80 nil nil nil nil 0 0 nil 16 nil 0))
+                                  (fr-al (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (map) -32 -48 -64 -80 80 nil nil nil nil 0 -96 nil 16 nil 0))
+                                  (fr-t2 (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (map) -32 -48 -64 -80 80 nil nil nil nil 0 0 nil 16 nil 32))
+                                  (mk (lambda (b) (append (list (list 'lbl "f") (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31) (list 'sub-i 31 31 80)) b (list (list 'mov-rr 31 29) (list 'ldp-post 29 30 31 2) (list 'ret)))))
+                                  (sub-of (lambda (ir) (let ((i (nth 3 ir))) (if (and (pairp i) (eq (car i) 'sub-i)) (nth 3 i) -1)))))
+                             (and (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -16))) fr)) 16)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -24))) fr)) 32)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -32))) fr)) 32)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -48))) fr)) 48)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -64))) fr)) 64)
+                                  ;; Deep ref followed by shallow ref must preserve minimum (-64, not last -16).
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -64) (list 'stur-x 0 29 -16))) fr)) 64)
+                                  ;; Scaled paired accesses: stp-off (8B scale: -6 -> -48, trims to 48),
+                                  ;; stp-q-off (16B scale: -3 -> -48 trims to 48 killing bailout & drop mutants; -5 -> -80 keeps 80).
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stp-off 0 1 29 -6))) fr)) 48)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stp-q-off 0 1 29 -3))) fr)) 48)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stp-q-off 0 1 29 -5))) fr)) 80)
+                                  ;; Boundary sub-i at limit0 (16 -> -16) allowed; sub-i 17/32, sub-i12, sub-ext, add-r, non-numeric disp bail.
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'sub-i 0 29 16))) fr)) 16)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'sub-i 0 29 17))) fr)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'sub-i 0 29 32))) fr)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'sub-i12 0 29 1))) fr)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'sub-ext 0 29 1 0))) fr)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'add-r 0 1 29))) fr)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (list (list 'lbl "f") (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31) (list 'sub-i 31 31 80) (list 'stur-x 0 29 'sym) (list 'mov-rr 31 29) (list 'ldp-post 29 30 31 2) (list 'ret)) fr)) 80)
+                                  ;; Exclusions: alloca-base < 0 and tier2-out-bytes > 0 skip trim.
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -16))) fr-al)) 80)
+                                  (fx= (sub-of (xa-be-a64-trim-frame (mk (list (list 'stur-x 0 29 -16))) fr-t2)) 80)))))
          ;; 6. Negative checker test: ldp with rt1 == rt2 rejected
          (bad-ldp (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'ldp-off 1 1 29 -2) (list 'ret)) nil 0 t)))
     (list p-out peep-ok peep-snd-ok bad-ldp)))

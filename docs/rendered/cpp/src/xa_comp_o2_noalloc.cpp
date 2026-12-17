@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -405,6 +406,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -5814,6 +5816,172 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_o2_f64abi_count_f64(al_tail(params), rpt, xa_avl_put(p, true, seen), nf64);
       }
     }
+  }
+}
+
+/// Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is a `(fix)`-param `(l.val.bits p)` in `b0`,
+/// recording `srcv -> ins` in `h-m` so each hoisted untag is spliced immediately after `v`'s def without splitting `b0`'s `br`.
+// local
+[[nodiscard]] AlVal xa_air_r5ai_eb_sar_iv(std::vector<AlVal> iv, int64_t i, int64_t n, auto b0_defs, auto seen_sar, auto sub_m, auto drop_m, auto h_m) {
+  if (i >= n) {
+    return al_list(seen_sar, sub_m, drop_m, h_m);
+  } else {
+    const auto ins = al_vec_ref(iv, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    const auto ok = (al_equal(op, "l.sar") &&
+      al_is_pair(ds) &&
+      al_is_null(al_tail(ds)) &&
+      al_equal(al_str(xa_air_v_param_type(al_head(ds))), "i64") &&
+      al_is_null(xa_air_inst_facts(ins)) &&
+      al_is_null(xa_air_inst_attrs(ins)) &&
+      (xa_list_len(as) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var")) &&
+      al_equal(al_nth(int64_t{1}, as), sexp(al_sym("imm-i"), int64_t{3})) &&
+      al_has(b0_defs, xa_air_v_op_arg1(al_nth(int64_t{0}, as))));
+    if (!al_truthy(ok)) {
+      return xa_air_r5ai_eb_sar_iv(
+        iv,
+        al_fx_add(i, int64_t{1}),
+        n,
+        b0_defs,
+        seen_sar,
+        sub_m,
+        drop_m,
+        h_m
+      );
+    } else {
+      const auto srcv = xa_air_v_op_arg1(al_nth(int64_t{0}, as));
+      const auto dn = xa_air_v_dst_name(al_head(ds));
+      const auto prev = al_get(seen_sar, srcv);
+      if (!al_is_null(prev)) {
+        return xa_air_r5ai_eb_sar_iv(
+          iv,
+          al_fx_add(i, int64_t{1}),
+          n,
+          b0_defs,
+          seen_sar,
+          al_put(sub_m, dn, al_list(al_sym("var"), prev)),
+          al_put(drop_m, dn, true),
+          h_m
+        );
+      } else {
+        return xa_air_r5ai_eb_sar_iv(
+          iv,
+          al_fx_add(i, int64_t{1}),
+          n,
+          b0_defs,
+          al_put(seen_sar, srcv, dn),
+          sub_m,
+          al_put(drop_m, dn, true),
+          al_put(h_m, srcv, ins)
+        );
+      }
+    }
+  }
+}
+
+/// Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`.
+[[nodiscard]] AlVal xa_air_r5ai_eb_sar_blks(std::vector<AlVal> blks, int64_t b, int64_t nb, auto b0_defs, auto seen_sar, auto sub_m, auto drop_m, auto h_m) {
+  if (b >= nb) {
+    return al_list(sub_m, drop_m, h_m);
+  } else {
+    const auto blk = al_vec_ref(blks, b);
+    const auto at = xa_air_blk_attrs(blk);
+    const auto skip = al_or(
+      xa_air_v_has_attr_p(at, "cold"),
+      [&]() -> AlVal {
+        return al_or(
+          xa_air_v_has_attr_p(at, "pwf-cold"),
+          [&]() -> AlVal {
+            return xa_air_v_has_attr_p(at, "handler");
+          }
+        );
+      }
+    );
+    if (al_truthy(skip)) {
+      return xa_air_r5ai_eb_sar_blks(
+        blks,
+        al_fx_add(b, int64_t{1}),
+        nb,
+        b0_defs,
+        seen_sar,
+        sub_m,
+        drop_m,
+        h_m
+      );
+    } else {
+      const auto iv = xa_air_blk_insts(blk);
+      const auto r = xa_air_r5ai_eb_sar_iv(iv, int64_t{0}, al_len(iv), b0_defs, seen_sar, sub_m, drop_m, h_m);
+      return xa_air_r5ai_eb_sar_blks(
+        blks,
+        al_fx_add(b, int64_t{1}),
+        nb,
+        b0_defs,
+        al_nth(int64_t{0}, r),
+        al_nth(int64_t{1}, r),
+        al_nth(int64_t{2}, r),
+        al_nth(int64_t{3}, r)
+      );
+    }
+  }
+}
+
+/// Collect `b0` `(l.val.bits fix_param)` defs and any existing `(l.sar v 3)` already in `b0`.
+[[nodiscard]] AlVal xa_air_r5ai_eb_b0_info(std::vector<AlVal> iv, int64_t i, int64_t n, auto fp_m, auto defs, auto sars) {
+  if (i >= n) {
+    return al_cons(defs, sars);
+  } else {
+    const auto ins = al_vec_ref(iv, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    const auto dn = [&]() -> AlVal {
+      if (al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_equal(al_str(xa_air_v_param_type(al_head(ds))), "i64")) {
+        return xa_air_v_dst_name(al_head(ds));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto fx_vb = ((!al_is_null(dn)) &&
+      al_equal(op, "l.val.bits") &&
+      (xa_list_len(as) == int64_t{1}) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+      al_has(fp_m, xa_air_v_op_arg1(al_head(as))));
+    const auto d1 = al_if(al_truthy(fx_vb), [&]() { return al_put(defs, dn, true); }, [&]() { return defs; });
+    const auto s1 = [&]() -> AlVal {
+      if ((!al_is_null(dn)) &&
+        al_equal(op, "l.sar") &&
+        (xa_list_len(as) == int64_t{2}) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var")) &&
+        al_equal(al_nth(int64_t{1}, as), sexp(al_sym("imm-i"), int64_t{3}))) {
+        return al_put(sars, xa_air_v_op_arg1(al_nth(int64_t{0}, as)), dn);
+      } else {
+        return sars;
+      }
+    }();
+    return xa_air_r5ai_eb_b0_info(iv, al_fx_add(i, int64_t{1}), n, fp_m, d1, s1);
+  }
+}
+
+/// Splice each hoisted `(l.sar d 3)` in `h-m` immediately after the `b0` instruction defining `d`.
+[[nodiscard]] AlVal xa_air_r5ai_eb_ins_sars(std::vector<AlVal> iv, int64_t i, int64_t n, auto h_m, auto acc) {
+  if (i >= n) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    const auto ins = al_vec_ref(iv, i);
+    const auto d = xa_air_sroa_dst1(ins);
+    const auto hi = al_if(al_is_null(d), [&]() { return nullptr; }, [&]() { return al_get(h_m, d); });
+    return xa_air_r5ai_eb_ins_sars(
+      iv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      h_m,
+      al_if(al_is_null(hi), [&]() { return al_cons(ins, acc); }, [&]() { return al_cons(hi, al_cons(ins, acc)); })
+    );
   }
 }
 

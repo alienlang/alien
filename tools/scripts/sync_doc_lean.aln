@@ -280,7 +280,7 @@
       (put bnmap base (vec pub tot))))
 
   ;; Tallies live Lean files into bucket, per-file, basename, and os/extract totals (deduplicating inline prelude).
-  (def- sdl-tally-verify-files ((root str) (files (list str)) (pre-pub i64)
+  (def- sdl-tally-verify-files ((root str) (files (list str)) (pre-pub i64) (pre-tot i64)
                                 (bmap (map str (vec i64))) (fmap (map str (vec i64)))
                                 (bnmap (map str (vec i64))) (ex-pub i64) (ex-tot i64)
                                 (tf i64) (tp i64) (tt i64)
@@ -290,23 +290,24 @@
       (let* ((rel (car files))
              (rd (sdl-read-safe-file root rel)))
         (if (not (eq (car rd) 'ok))
-          (sdl-tally-verify-files root (cdr files) pre-pub bmap fmap bnmap ex-pub ex-tot
+          (sdl-tally-verify-files root (cdr files) pre-pub pre-tot bmap fmap bnmap ex-pub ex-tot
             tf tp tt (cons (str (cdr rd)) errs))
           (let* ((info (sdl-analyze-lean-text (str (cdr rd))))
                  (raw-pub (at info 0))
                  (raw-tot (at info 1))
                  (clean (str (at info 2)))
                  (key (sdl-bucket-key rel))
-                 (inline-pre (and (not (equal key "(root)")) (fx> pre-pub 0)
+                 (inline-pre (and (not (equal rel "bench/verify/AlienPrelude.lean"))
+                                  (fx> pre-pub 0) (fx> pre-tot 0)
                                   (not (s/contains clean "import AlienPrelude"))
                                   (s/contains clean "def aFxWrap")
-                                  (fx>= raw-pub pre-pub)))
+                                  (fx>= raw-pub pre-pub) (fx>= raw-tot pre-tot)))
                  (pub (if inline-pre (fx- raw-pub pre-pub) raw-pub))
-                 (tot (if inline-pre (fx- raw-tot pre-pub) raw-tot))
+                 (tot (if inline-pre (fx- raw-tot pre-tot) raw-tot))
                  (is-ex (s/starts-with rel "bench/verify/os/extract/"))
                  (f1 (put fmap rel (vec pub tot)))
                  (bn1 (sdl-put-bname bnmap (sdl-basename rel) pub tot)))
-            (sdl-tally-verify-files root (cdr files) pre-pub
+            (sdl-tally-verify-files root (cdr files) pre-pub pre-tot
               (sdl-add-bucket bmap key 1 pub tot) f1 bn1
               (if is-ex (fx+ ex-pub pub) ex-pub)
               (if is-ex (fx+ ex-tot tot) ex-tot)
@@ -1333,8 +1334,10 @@
                     (walk-errs (reverse (cdr walked)))
                     (pre-rd (sdl-read-safe-file root "bench/verify/AlienPrelude.lean"))
                     (pre-errs (if (eq (car pre-rd) 'err) (list (str (cdr pre-rd))) nil))
-                    (pre-pub (if (eq (car pre-rd) 'ok) (at (sdl-analyze-lean-text (str (cdr pre-rd))) 0) 0))
-                    (live (sdl-tally-verify-files root (car walked) pre-pub (map) (map) (map) 0 0 0 0 0 nil))
+                    (pre-info (if (eq (car pre-rd) 'ok) (sdl-analyze-lean-text (str (cdr pre-rd))) (vec 0 0 "")))
+                    (pre-pub (at pre-info 0))
+                    (pre-tot (at pre-info 1))
+                    (live (sdl-tally-verify-files root (car walked) pre-pub pre-tot (map) (map) (map) 0 0 0 0 0 nil))
                     (tally-errs (reverse (at live 4)))
                     (vs-lines (s/split-lines (str (cdr vs-rd))))
                     (parsed (sdl-parse-inv-loop vs-lines 1 nil nil t nil nil nil nil nil -1 -1 -1 (map) 0 0 0 -1 -1 -1 0))
