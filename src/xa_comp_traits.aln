@@ -67,13 +67,13 @@
   (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))))
 
 ;; Lowercase hex digit of one nibble, the alphabet of the `z<hh>` byte escape.
-(def xa-tr-hex-digit (v)
+(def- xa-tr-hex-digit (v)
   (sub "0123456789abcdef" v (+ v 1)))
 
 ;; Z-encodes a lowercased component byte by byte: `z` doubles to `zz`, `[a-y0-9]` is kept and any other byte
 ;; becomes `z` plus its two hex digits. Decoding is left to right and unambiguous (a `z` is followed by `z` or by
 ;; a hex digit), and the result never contains `_`, the separator of every generated name.
-(def xa-tr-zenc-loop (s i n acc)
+(def- xa-tr-zenc-loop (s i n acc)
   (if (>= i n)
     acc
     (let ((c (at s i)))
@@ -90,7 +90,7 @@
     (xa-tr-zenc-loop low 0 (len low) "")))
 
 ;; Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
-(def xa-tr-hex-val (c)
+(def- xa-tr-hex-val (c)
   (cond
     ((and (>= c 48) (<= c 57)) (- c 48))
     ((and (>= c 97) (<= c 102)) (- c 87))
@@ -113,7 +113,7 @@
 
 ;; Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
 ;; (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
-(def xa-tr-helper-trait-off (nm)
+(def- xa-tr-helper-trait-off (nm)
   (cond
     ((and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_")) 11)
     ((and (> (len nm) 12) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 12) "__xat_bimpl_")) 12)
@@ -184,7 +184,7 @@
   (and (not (null nm)) (> (len nm) 12) (equal (sub nm 0 12) "__xat_bimpl_")))
 
 ;; Appends one `_<component>` per concrete type argument of a monomorphized instance.
-(def xa-tr-spec-sfx (comps acc)
+(def- xa-tr-spec-sfx (comps acc)
   (if (null comps)
     acc
     (xa-tr-spec-sfx (cdr comps) (cat acc (cat "_" (car comps))))))
@@ -236,11 +236,11 @@
 
 ;; Canonical spelling of a type expression: every `(record ...)` inside it with its fields sorted by key label
 ;; (`&open`, its row variable and `!record` kept, via Feature B's `xa-rec-sort-raw`); the identity when none.
-(def xa-tr-rec-canon (ty)
+(def- xa-tr-rec-canon (ty)
   (if (xa-tr-has-rec-p (list ty)) (xa-rec-sort-raw ty) ty))
 
 ;; Explicit-stack test for a `record` / `!record` head anywhere inside a type expression.
-(def xa-tr-has-rec-p (stk)
+(def- xa-tr-has-rec-p (stk)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-tr-has-rec-p (cdr stk)))
@@ -257,7 +257,7 @@
     (t (xa-tr-unstruct-list ty tvs nil))))
 
 ;; Spine walk of `xa-tr-unstruct`, preserving a dotted tail.
-(def xa-tr-unstruct-list (xs tvs acc)
+(def- xa-tr-unstruct-list (xs tvs acc)
   (cond
     ((null xs) (reverse acc))
     ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
@@ -287,7 +287,7 @@
   (xa-tr-ty-comp-1 (xa-tr-unstruct (xa-tr-rec-canon ty) nil)))
 
 ;; Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference.
-(def xa-tr-ty-comp-1 (ty)
+(def- xa-tr-ty-comp-1 (ty)
   (let ((nm (xa-tr-tyname ty)))
     (cond
       ((not (null nm)) (xa-tr-zenc nm))
@@ -297,7 +297,7 @@
       (t nil))))
 
 ;; Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`).
-(def xa-tr-ty-comp-args (xs acc)
+(def- xa-tr-ty-comp-args (xs acc)
   (cond
     ((null xs) acc)
     ((or (null (pairp xs)) (null acc)) nil)
@@ -309,7 +309,7 @@
 ;; rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
 ;; name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
 ;; `xa-trdyn-thunk` reject.
-(def xa-tr-ty-arg-comp (x)
+(def- xa-tr-ty-arg-comp (x)
   (let ((c (xa-tr-ty-comp-1 x)))
     (cond
       ((not (null c)) c)
@@ -317,7 +317,7 @@
       (t (xa-tr-zenc (format-sexp x))))))
 
 ;; Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates.
-(def xa-tr-ty-comp-join (acc c)
+(def- xa-tr-ty-comp-join (acc c)
   (if (null c) nil (cat acc (cat "_" c))))
 
 ;; Arity of a built-in impl target constructor, or -1 when the head names no built-in container. These are the
@@ -329,7 +329,7 @@
     (t -1)))
 
 ;; Diagnostic for a structured impl target whose constructor is applied to the wrong number of arguments.
-(def xa-tr-ctor-arity-err (h n tdisp tydisp)
+(def- xa-tr-ctor-arity-err (h n tdisp tydisp)
   (error (cat "Impl error: target " (cat tydisp (cat " of trait " (cat tdisp
     (cat " applies " (cat h (cat " to " (cat (str n) " type arguments"))))))))))
 
@@ -351,7 +351,7 @@
 ;; `__xa_type_meta` records of the sibling interface `xa-tr-seed-ctx` stashed, with the struct and ADT names they
 ;; may not shadow. Pass A runs before the alias pass, so it expands trait signatures, impl signatures and field
 ;; types with the same tables the alias pass then applies to the rest of the program.
-(def xa-tr-alias-env (forms ctx)
+(def- xa-tr-alias-env (forms ctx)
   (let* ((hit (xa-avl-get " ?ifm" ctx))
          (ifm (if (null hit) nil (cdr hit))))
     (if (null (xa-ta-has-alias-p forms ifm))
@@ -363,7 +363,7 @@
 
 ;; Re-reads every trait seeded from a sibling interface through the alias tables, so a sibling's signature written
 ;; against an alias it exports compares like this unit's own (expansion is idempotent on expanded types).
-(def xa-tr-exp-seeded (ks ctx)
+(def- xa-tr-exp-seeded (ks ctx)
   (if (null ks)
     ctx
     (let* ((k (car ks))
@@ -387,7 +387,7 @@
         tvs))))
 
 ;; Expands the declared type of every `(name . type)` parameter pair.
-(def xa-tr-exp-params (ps tvs ctx acc)
+(def- xa-tr-exp-params (ps tvs ctx acc)
   (if (null (pairp ps))
     (reverse acc)
     (xa-tr-exp-params (cdr ps) tvs ctx (cons (cons (car (car ps)) (xa-tr-exp-ty (cdr (car ps)) tvs ctx)) acc))))
@@ -418,7 +418,7 @@
     (t (xa-tr-hdr-tvs (cdr hdr) acc))))
 
 ;; Tests whether any `!`-prefixed uniqueness or effect token appears inside a type expression.
-(def xa-tr-has-bang-loop (stk)
+(def- xa-tr-has-bang-loop (stk)
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -443,7 +443,7 @@
     (t ty)))
 
 ;; Indirection keeping `xa-tr-subst-tp` free of non-tail direct self-recursion.
-(def xa-tr-subst-tp1 (ty tp tysym)
+(def- xa-tr-subst-tp1 (ty tp tysym)
   (xa-tr-subst-tp ty tp tysym))
 
 ;; Substitutes a whole type-parameter environment inside a declared type expression.
@@ -457,13 +457,13 @@
     (t ty)))
 
 ;; Indirection keeping `xa-tr-subst-env` free of non-tail direct self-recursion.
-(def xa-tr-subst-one (ty tyenv)
+(def- xa-tr-subst-one (ty tyenv)
   (xa-tr-subst-env ty tyenv))
 
 ;;; ---- normalized effect clauses --------------------------------------------
 
 ;; Flattens a `(!io !fs)` capability list into lowercase names for order-insensitive comparison.
-(def xa-tr-norm-effs-loop (xs acc)
+(def- xa-tr-norm-effs-loop (xs acc)
   (cond
     ((null xs) (reverse acc))
     ((pairp xs) (xa-tr-norm-effs-loop (cdr xs) (cons (string-downcase (str (car xs))) acc)))
@@ -491,7 +491,7 @@
 
 ;; Validates one typed trait method parameter, returning `(name . type)`. A parameter may not be named `result`,
 ;; the name a contract gives the return value: carried onto an impl, an `ensures` clause would read the argument.
-(def xa-tr-parse-param (p mdisp tdisp)
+(def- xa-tr-parse-param (p mdisp tdisp)
   (if (and (pairp p) (xa-asm-proper-list-p p) (symbolp (car p)) (pairp (cdr p)) (null (cdr (cdr p))))
     (if (equal (string-downcase (str (car p))) "result")
       (error (cat "Trait error: method " (cat mdisp (cat " of trait " (cat tdisp
@@ -501,7 +501,7 @@
       (cat " of trait " (cat tdisp " requires typed parameters ((x a) ...)")))))))
 
 ;; Tests whether a parameter list binds the name `result`.
-(def xa-tr-params-bind-result-p (ps)
+(def- xa-tr-params-bind-result-p (ps)
   (cond
     ((null (pairp ps)) nil)
     ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "result")) t)
@@ -509,7 +509,7 @@
     (t (xa-tr-params-bind-result-p (cdr ps)))))
 
 ;; Collects and validates the typed parameter list of one trait method.
-(def xa-tr-parse-params (ps mdisp tdisp seen acc)
+(def- xa-tr-parse-params (ps mdisp tdisp seen acc)
   (cond
     ((null ps) (reverse acc))
     ((null (pairp ps))
@@ -549,7 +549,7 @@
 
 ;; Validates the contract clauses that may follow a trait method's return type and effect clause: each must be a
 ;; `(requires e)`, `(ensures e)` or `(decreases e ...)` form; anything else is a malformed effect clause.
-(def xa-tr-chk-contracts (cs mdisp tdisp)
+(def- xa-tr-chk-contracts (cs mdisp tdisp)
   (cond
     ((null cs) t)
     ((and (pairp cs) (pairp (car cs)) (xa-asm-proper-list-p (car cs)) (symbolp (car (car cs)))
@@ -614,7 +614,7 @@
 
 ;; Splits the leading `requires` / `ensures` / `decreases` clauses off a default method body, returning
 ;; `(contract-clauses . remaining-body)`.
-(def xa-tr-split-ctrs (body acc)
+(def- xa-tr-split-ctrs (body acc)
   (if (and (pairp body) (pairp (car body)) (symbolp (car (car body))) (not (null (car (car body))))
         (xa-str-in (string-downcase (str (car (car body)))) "requires" "ensures" "decreases"))
     (xa-tr-split-ctrs (cdr body) (cons (car body) acc))
@@ -625,7 +625,7 @@
 ;; is held to the same rules as a required method (declared return type, typed parameters, no `!unique`, a
 ;; parameter at the trait's own type parameter). The record's eighth slot keeps the body, which an impl that
 ;; omits the method inherits at its own target type.
-(def xa-tr-parse-dmethod (m tdisp tp)
+(def- xa-tr-parse-dmethod (m tdisp tp)
   (let* ((mdisp (str (nth 1 m)))
          (sig (xa-split-defun-sig (cdr (cdr (cdr m)))))
          (_r (if (nth 0 sig)
@@ -755,7 +755,7 @@
     slow))
 
 ;; Validates every entry of a `:super` clause, dropping a repeated supertrait.
-(def xa-tr-super-names (es disp tp low ctx acc)
+(def- xa-tr-super-names (es disp tp low ctx acc)
   (if (null (pairp es))
     (reverse acc)
     (let ((s (xa-tr-super-name (car es) disp tp low ctx)))
@@ -763,12 +763,12 @@
 
 ;; Direct supertraits recorded for one trait, nil for a trait with none and for one seeded from a sibling
 ;; interface (the XIF1 metadata carries no supertrait slot, so a seeded trait is read as having none).
-(def xa-tr-supers-of (tlow ctx)
+(def- xa-tr-supers-of (tlow ctx)
   (let ((h (xa-avl-get (cat "t:" tlow) ctx)))
     (if (null h) nil (xa-nth-safe 3 (cdr h)))))
 
 ;; Breadth-first supertrait closure of a work list, each trait visited once and the walk bounded.
-(def xa-tr-super-close (work ctx seen acc n)
+(def- xa-tr-super-close (work ctx seen acc n)
   (cond
     ((or (null (pairp work)) (> n (xa-tr-super-cap))) (reverse acc))
     ((xa-sb-has-p (car work) seen) (xa-tr-super-close (cdr work) ctx seen acc (+ n 1)))
@@ -846,7 +846,7 @@
       (xa-tr-add-fields owner (cdr fields) tvs ctx1))))
 
 ;; Records every ADT variant constructor and its accessors under the owning data type.
-(def xa-tr-add-variants (tlow vars tvs ctx)
+(def- xa-tr-add-variants (tlow vars tvs ctx)
   (if (null (pairp vars))
     ctx
     (let* ((v (car vars))
@@ -900,7 +900,7 @@
         (xa-tr-collect-types (cdr forms) ctx)))))
 
 ;; Collects and validates every `(trait ...)` declaration of the program.
-(def xa-tr-collect-traits (forms ctx)
+(def- xa-tr-collect-traits (forms ctx)
   (if (null forms)
     ctx
     (let ((f (car forms)))
@@ -925,7 +925,7 @@
 
 ;; Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
 ;; `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
-(def xa-tr-hps-names (hps acc)
+(def- xa-tr-hps-names (hps acc)
   (cond
     ((null (pairp hps)) (reverse acc))
     ((pairp (car hps)) (xa-tr-hps-names (cdr hps) (cons (string-downcase (str (car (car hps)))) acc)))
@@ -955,12 +955,12 @@
 
 ;; Generated name of one lowered impl method: the shared `__xat_impl_` contract for a concrete target, or the
 ;; `__xat_bimpl_` template name when `hps` names the type parameters of a parameterized impl.
-(def xa-tr-method-sym (tlow tycomp mlow hps)
+(def- xa-tr-method-sym (tlow tycomp mlow hps)
   (sym (if (null hps) (xa-tr-impl-name-c tlow tycomp mlow) (xa-tr-bimpl-name tlow tycomp mlow))))
 
 ;; Header of one lowered impl method: the bare helper name, or a constrained generic header over the type
 ;; parameters of a parameterized impl.
-(def xa-tr-method-hdr (nm hps)
+(def- xa-tr-method-hdr (nm hps)
   (if (null hps) nm (cons nm hps)))
 
 ;; Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
@@ -1025,7 +1025,7 @@
 
 ;; Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
 ;; `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
-(def xa-tr-ctr-binds (tps ips acc)
+(def- xa-tr-ctr-binds (tps ips acc)
   (if (or (null (pairp tps)) (null (pairp ips)))
     (reverse acc)
     (let* ((tn (car (car tps)))
@@ -1055,12 +1055,12 @@
           ", which an impl parameter of the same name shadows there; rename that parameter"))))))))))))
 
 ;; Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
-(def xa-tr-pname-set (tps acc)
+(def- xa-tr-pname-set (tps acc)
   (if (null (pairp tps)) acc (xa-tr-pname-set (cdr tps) (xa-avl-put (car (car tps)) t acc))))
 
 ;; First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
 ;; that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
-(def xa-tr-ctr-capture-hit (cs tset iset refs tn)
+(def- xa-tr-ctr-capture-hit (cs tset iset refs tn)
   (cond
     ((null (pairp cs)) nil)
     ((and (pairp (car cs)) (symbolp (car (car cs))) (xa-str-in (string-downcase (str (car (car cs)))) "requires" "ensures"))
@@ -1070,7 +1070,7 @@
 
 ;; `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
 ;; with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
-(def xa-tr-capture-preds (ps tset iset refs tn)
+(def- xa-tr-capture-preds (ps tset iset refs tn)
   (if (null (pairp ps))
     nil
     (let* ((ns (if refs (xa-ref-free-refs (car ps) tn) (xa-ref-hy-heads (car ps) tn)))
@@ -1079,18 +1079,18 @@
 
 ;; The unit's ADT variant names under `__data_var:`, the key the refinement scans read (`xa-ref-collect-vars`), as Pass
 ;; A records them under `" ?rtn"`, or nil.
-(def xa-tr-ref-tn (ctx)
+(def- xa-tr-ref-tn (ctx)
   (let ((h (xa-avl-get " ?rtn" ctx))) (if (null h) nil (cdr h))))
 
 ;; First key of `ks` that `iset` binds and `tset` does not, or nil.
-(def xa-tr-capture-key (ks tset iset)
+(def- xa-tr-capture-key (ks tset iset)
   (cond
     ((null ks) nil)
     ((and (not (null (xa-sb-has-p (car ks) iset))) (null (xa-sb-has-p (car ks) tset))) (car ks))
     (t (xa-tr-capture-key (cdr ks) tset iset))))
 
 ;; Wraps every predicate of one contract clause in the `let` of `binds`.
-(def xa-tr-wrap-preds (ps binds acc)
+(def- xa-tr-wrap-preds (ps binds acc)
   (if (null (pairp ps))
     (reverse acc)
     (xa-tr-wrap-preds (cdr ps) binds (cons (list 'let binds (car ps)) acc))))
@@ -1133,7 +1133,7 @@
   (if (null (pairp xs)) xs (xa-tr-dm-list xs tp tysym nil)))
 
 ;; Rewrites each element of a form's spine, preserving a dotted tail.
-(def xa-tr-dm-list (xs tp tysym acc)
+(def- xa-tr-dm-list (xs tp tysym acc)
   (cond
     ((null xs) (reverse acc))
     ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
@@ -1141,7 +1141,7 @@
 
 ;; Rewrites one expression, descending into the binding forms that carry type annotations and stopping at
 ;; quoted data.
-(def xa-tr-dm-expr (x tp tysym)
+(def- xa-tr-dm-expr (x tp tysym)
   (if (null (pairp x))
     x
     (let ((hn (if (symbolp (car x)) (string-downcase (str (car x))) nil)))
@@ -1159,20 +1159,20 @@
 
 ;; Rewrites one `let`/`let*`/`par-let` binding list: a typed `((x T) init)` binder substitutes `T` and every
 ;; initializer is rewritten, while the binder's own name is left exactly as written.
-(def xa-tr-dm-bnds (bs tp tysym acc)
+(def- xa-tr-dm-bnds (bs tp tysym acc)
   (if (null (pairp bs))
     (reverse acc)
     (xa-tr-dm-bnds (cdr bs) tp tysym (cons (xa-tr-dm-bnd (car bs) tp tysym) acc))))
 
 ;; Rewrites one binding entry's binder and initializer.
-(def xa-tr-dm-bnd (b tp tysym)
+(def- xa-tr-dm-bnd (b tp tysym)
   (if (null (pairp b))
     b
     (cons (xa-tr-dm-binder (car b) tp tysym) (xa-tr-dm-list (cdr b) tp tysym nil))))
 
 ;; Rewrites one binder: `(x T)` and `(x T pred)` substitute `T` (and rewrite the refinement predicate); a bare
 ;; `x` is a value name and is never substituted, so a local spelled like the type parameter keeps its name.
-(def xa-tr-dm-binder (v tp tysym)
+(def- xa-tr-dm-binder (v tp tysym)
   (if (and (pairp v) (pairp (cdr v)))
     (cons (car v)
       (cons (xa-tr-subst-tp (nth 1 v) tp tysym) (xa-tr-dm-list (cdr (cdr v)) tp tysym nil)))
@@ -1186,12 +1186,12 @@
     (t (xa-tr-dm-binders (cdr ps) tp tysym (cons (xa-tr-dm-binder (car ps) tp tysym) acc)))))
 
 ;; Rewrites a nested `lambda`: its typed parameters, then its optional `-> R` return annotation and body.
-(def xa-tr-dm-lambda (x tp tysym)
+(def- xa-tr-dm-lambda (x tp tysym)
   (cons (car x)
     (cons (xa-tr-dm-binders (nth 1 x) tp tysym nil) (xa-tr-dm-lam-rest (cdr (cdr x)) tp tysym))))
 
 ;; Rewrites a lambda's optional `-> R` return annotation and then everything after it.
-(def xa-tr-dm-lam-rest (rest tp tysym)
+(def- xa-tr-dm-lam-rest (rest tp tysym)
   (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
     (cons (car rest)
       (cons (xa-tr-subst-tp (nth 1 rest) tp tysym) (xa-tr-dm-list (cdr (cdr rest)) tp tysym nil)))
@@ -1262,11 +1262,11 @@
         (xa-avl-put (cat "im:" owner) mangled ctx1)))))
 
 ;; Records one impl of the program for the supertrait check that runs once the whole top level is lowered.
-(def xa-tr-note-impl (tlow tdisp tysym tydisp pat ctx)
+(def- xa-tr-note-impl (tlow tdisp tysym tydisp pat ctx)
   (xa-avl-put " ?impls" (cons (list tlow tdisp tysym tydisp pat) (xa-tr-impl-notes ctx)) ctx))
 
 ;; The impl records noted so far, in reverse declaration order.
-(def xa-tr-impl-notes (ctx)
+(def- xa-tr-impl-notes (ctx)
   (let ((h (xa-avl-get " ?impls" ctx))) (if (null h) nil (cdr h))))
 
 ;; Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`. The target is a
@@ -1353,7 +1353,7 @@
 
 ;; Lowercase names of the target arguments of a parameterized impl `(C a b)`, or nil when any argument is not a
 ;; distinct type parameter the impl declares: a blanket impl abstracts over its whole target, never over part.
-(def xa-tr-targ-names (xs tps seen acc)
+(def- xa-tr-targ-names (xs tps seen acc)
   (cond
     ((null xs) (reverse acc))
     ((null (pairp xs)) nil)
@@ -1427,7 +1427,7 @@
 ;;; ---- Pass A: validate traits, lower impls, drop declarations ---------------
 
 ;; Tests whether any header parameter carries a `(a Trait ...)` constraint list.
-(def xa-tr-cparam-list-p (ps)
+(def- xa-tr-cparam-list-p (ps)
   (cond
     ((null ps) nil)
     ((null (pairp ps)) nil)
@@ -1452,7 +1452,7 @@
 
 ;; Lowercase names of the fields of a struct or of one ADT variant (`f` or `(f T)` entries): every generated
 ;; accessor and updater name is derived from one of them.
-(def xa-tr-field-names (fields acc)
+(def- xa-tr-field-names (fields acc)
   (if (null (pairp fields))
     acc
     (let* ((fl (car fields))
@@ -1463,7 +1463,7 @@
       (xa-tr-field-names (cdr fields) (if (null nm) acc (cons nm acc))))))
 
 ;; Lowercase names the variants of one `data` declaration bind: each constructor and its field names.
-(def xa-tr-variant-names (vars acc)
+(def- xa-tr-variant-names (vars acc)
   (if (null (pairp vars))
     acc
     (let ((v (car vars)))
@@ -1476,14 +1476,14 @@
 
 ;; Lowercase names of the methods a trait declaration introduces as global call names, a default method's own
 ;; name included (its entry is headed by the `def` keyword, not by the method name).
-(def xa-tr-method-names (ms acc)
+(def- xa-tr-method-names (ms acc)
   (if (null (pairp ms))
     acc
     (xa-tr-method-names (cdr ms) (xa-tr-cons-method-name (car ms) acc))))
 
 ;; Name one trait body entry binds as a global call name, or the accumulator unchanged for an entry that binds
 ;; none (the `:super` keyword and the supertrait clauses that follow it).
-(def xa-tr-cons-method-name (m acc)
+(def- xa-tr-cons-method-name (m acc)
   (cond
     ((xa-tr-dmethod-p m) (cons (string-downcase (str (nth 1 m))) acc))
     ((and (pairp m) (symbolp (car m)) (not (null (car m)))) (cons (string-downcase (str (car m))) acc))
@@ -1493,7 +1493,7 @@
 ;; with its fields, variants and variant fields, a type alias, or a trait with its methods. A form left wrapped
 ;; by module flattening is read through its `__xa_mod_top` wrapper. Every name a generated helper (`make-`, `-p`,
 ;; accessor, updater, constructor) can be derived from is included.
-(def xa-tr-binder-names (f)
+(def- xa-tr-binder-names (f)
   (if (null (and (pairp f) (symbolp (car f)) (pairp (cdr f))))
     nil
     (let ((hn (string-downcase (str (car f))))
@@ -1512,7 +1512,7 @@
         (t nil)))))
 
 ;; First name of a list that intrudes on the reserved `__xat_` namespace, or nil.
-(def xa-tr-first-reserved (nms)
+(def- xa-tr-first-reserved (nms)
   (cond
     ((null nms) nil)
     ((xa-tr-reserved-name-p (car nms)) (car nms))
@@ -1522,7 +1522,7 @@
 ;; a definition, an ADT constructor or field, a struct, macro, FFI import or alias so named would otherwise
 ;; silently take the place of a generated impl helper or specialization. Only binders are rejected, so a program
 ;; may still call a generated name by the shared naming contract.
-(def xa-tr-chk-reserved (forms)
+(def- xa-tr-chk-reserved (forms)
   (if (null forms)
     t
     (let ((bad (xa-tr-first-reserved (xa-tr-binder-names (car forms)))))
@@ -1535,7 +1535,7 @@
 ;; `xa-prep-std-forms` after a full expansion, and user source can never spell an `__xa_` form. The sandbox and
 ;; JIT front ends re-scan their own expansion through `xa-scan-top-loop`, so this marks a second run in which
 ;; every `__xat_` definition is a helper the first run generated.
-(def xa-tr-prepared-p (forms)
+(def- xa-tr-prepared-p (forms)
   (cond
     ((null forms) nil)
     ((and (pairp (car forms)) (equal (car (car forms)) '__xa_std_begin)) t)
@@ -1577,7 +1577,7 @@
 ;; Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
 ;; or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
 ;; privacy, so its methods may call the module's own private helpers exactly as its functions do.
-(def xa-tr-impl-owner (f)
+(def- xa-tr-impl-owner (f)
   (xa-tr-impl-owner-loop (cdr f)))
 
 ;; First module prefix a method definition inside an impl block carries, skipping the header forms that
@@ -1594,7 +1594,7 @@
 ;; Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
 ;; `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
 ;; say which module's private helpers their bodies may call.
-(def xa-tr-note-owners (ds owner ctx)
+(def- xa-tr-note-owners (ds owner ctx)
   (if (null ds)
     ctx
     (let ((nm (xa-tr-def-name (car ds))))
@@ -1610,7 +1610,7 @@
   (if (null tmod) ctx (xa-tr-note-owners ds tmod ctx)))
 
 ;; Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
-(def xa-tr-lower-loop (forms ctx acc)
+(def- xa-tr-lower-loop (forms ctx acc)
   (if (null forms)
     (cons (reverse acc) ctx)
     (let ((f (car forms)))
@@ -1639,7 +1639,7 @@
       (and (pairp ty) head (xa-sb-has-p (cat "p:" (xa-tr-k2 tlow head)) ctx)))))
 
 ;; Fails closed when one impl's target type implements the trait but not every supertrait the trait requires.
-(def xa-tr-chk-super-list (ss rec ctx)
+(def- xa-tr-chk-super-list (ss rec ctx)
   (cond
     ((null ss) t)
     ((xa-tr-super-ok-p (car ss) rec ctx) (xa-tr-chk-super-list (cdr ss) rec ctx))
@@ -1649,7 +1649,7 @@
 
 ;; Tests one supertrait obligation of one impl. A concrete impl asks only whether its target implements the
 ;; supertrait; a parameterized impl is held to the same obligation structurally, over its whole constructor.
-(def xa-tr-super-ok-p (slow rec ctx)
+(def- xa-tr-super-ok-p (slow rec ctx)
   (let ((ty (nth 2 rec))
         (cps (xa-nth-safe 4 rec)))
     (if (null cps)
@@ -1672,7 +1672,7 @@
 
 ;; Tests that every element constraint the supertrait's parameterized impl places on its type argument in one
 ;; position is already carried by the bound this impl declares on the parameter in that position.
-(def xa-tr-entail-args (stps targs cps ctx)
+(def- xa-tr-entail-args (stps targs cps ctx)
   (cond
     ((null stps) t)
     ((null (pairp targs)) nil)
@@ -1692,7 +1692,7 @@
 ;; once the whole top level is lowered, so an `(impl (Eq T) ...)` may be written after the `(impl (Ord T) ...)`
 ;; whose supertrait it satisfies, and a parameterized target is satisfied by a parameterized supertrait impl of
 ;; the same constructor.
-(def xa-tr-chk-supers (notes ctx)
+(def- xa-tr-chk-supers (notes ctx)
   (if (null notes)
     t
     (let ((_c (xa-tr-chk-super-list (xa-tr-all-supers (nth 0 (car notes)) ctx) (car notes) ctx)))
@@ -1714,7 +1714,7 @@
 ;; Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
 ;; fifth `((requires ...) (ensures ...) ...)` slot when the method declares contracts, so an impl in a sibling
 ;; unit carries the trait's contracts exactly as an impl in the declaring unit does.
-(def xa-tr-meta-methods (recs acc)
+(def- xa-tr-meta-methods (recs acc)
   (if (null recs)
     (reverse acc)
     (let* ((r (car recs))
@@ -1758,7 +1758,7 @@
       (t (list '__xa_impl_meta tlow tylow ms)))))
 
 ;; Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-(def xa-tr-impl-meta-methods (ds tlow tylow bp acc)
+(def- xa-tr-impl-meta-methods (ds tlow tylow bp acc)
   (if (null (pairp ds))
     (reverse acc)
     (let* ((d (car ds))
@@ -1789,7 +1789,7 @@
 
 ;; Accumulates one metadata record, dropping the nil a malformed declaration yields (the unit's own compile
 ;; reports it; interface derivation never turns a diagnostic into a crash).
-(def xa-tr-cons-meta (m acc)
+(def- xa-tr-cons-meta (m acc)
   (if (null m) acc (cons m acc)))
 
 ;; Exposes a unit's own trait and impl metadata for cross-unit seeding, nil for the common unit that declares
@@ -1800,7 +1800,7 @@
     (xa-tr-metas-loop forms (xa-tr-collect-traits forms (xa-avl-put " ?iface" t (xa-tr-alias-env forms nil))) nil)))
 
 ;; Cheap gate: does the unit declare any `trait` or `impl` of its own?
-(def xa-tr-decl-p (forms)
+(def- xa-tr-decl-p (forms)
   (cond
     ((null forms) nil)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (pairp (cdr (car forms)))
@@ -1819,7 +1819,7 @@
     (xa-tr-add-methods recs tlow ctx1)))
 
 ;; Lowercases the supertrait names of a seeded trait record; the trait table holds every trait name lowercased.
-(def xa-tr-seed-supers (ss acc)
+(def- xa-tr-seed-supers (ss acc)
   (cond
     ((null (pairp ss)) (reverse acc))
     ((stringp (car ss)) (xa-tr-seed-supers (cdr ss) (cons (string-downcase (car ss)) acc)))
@@ -1827,7 +1827,7 @@
 
 ;; Rebuilds the method records of a seeded trait, recomputing each dispatch index and keeping the contracts its
 ;; optional fifth slot carries.
-(def xa-tr-seed-methods (ms tp acc)
+(def- xa-tr-seed-methods (ms tp acc)
   (if (null ms)
     (reverse acc)
     (let* ((m (car ms))
@@ -1882,7 +1882,7 @@
     (t nil)))
 
 ;; Validates the method list of a seeded `__xa_trait_meta` record (four slots, or five with contracts).
-(def xa-tr-valid-methods-p (ms)
+(def- xa-tr-valid-methods-p (ms)
   (cond
     ((null ms) t)
     ((null (pairp ms)) nil)
@@ -1933,7 +1933,7 @@
 
 ;; Records the variant constructors of a sibling ADT (`(("<variant>" tag (field ...) ...) ...)` of its
 ;; `__xa_data_meta`) so a constructor call there infers the data type, as for a local `data` declaration.
-(def xa-tr-seed-variants (vs tlow ctx)
+(def- xa-tr-seed-variants (vs tlow ctx)
   (cond
     ((null (pairp vs)) ctx)
     ((and (pairp (car vs)) (stringp (car (car vs))))
@@ -2002,7 +2002,7 @@
 
 ;; Maps every definition name of an expanded unit to its form (a later definition wins, as it does when compiled);
 ;; generated `__xat_` names (impl helpers, blanket templates) never cross a unit boundary this way.
-(def xa-tgx-def-table (forms acc)
+(def- xa-tgx-def-table (forms acc)
   (if (null (pairp forms))
     acc
     (let* ((f (xa-tgx-unwrap (car forms)))
@@ -2011,12 +2011,12 @@
         (if (or (null nm) (xa-tr-reserved-name-p nm)) acc (xa-avl-put nm f acc))))))
 
 ;; Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
-(def xa-tgx-pub-p (f nm privmap)
+(def- xa-tgx-pub-p (f nm privmap)
   (and (xa-str-in (string-downcase (str (car f))) "def" "defun")
        (or (null privmap) (null (xa-mod-priv-hit nm privmap)))))
 
 ;; Tests whether a definition is a trait-constrained generic template.
-(def xa-tgx-tmpl-p (f)
+(def- xa-tgx-tmpl-p (f)
   (xa-tr-cparam-hdr-p (nth 1 f)))
 
 ;; Pushes every element of a (possibly dotted) list onto a walk stack, a non-nil dotted tail included.
@@ -2068,7 +2068,7 @@
 ;; Tests whether an ordinary function a template calls can be linked from a sibling unit: a private one only when
 ;; module-qualified, and never a variadic or effect-polymorphic definition whose calling convention an untyped
 ;; extern call cannot reproduce (its `&rest` packing and effect instantiation live in the defining unit).
-(def xa-tgx-linkable-p (nm f privmap)
+(def- xa-tgx-linkable-p (nm f privmap)
   (let ((hdr (nth 1 f))
         (ps (nth 2 f)))
     (and (xa-asm-proper-list-p ps)
@@ -2077,7 +2077,7 @@
          (or (xa-tgx-pub-p f nm privmap) (> (string-find nm "/" 0) 0)))))
 
 ;; Names of the public constrained generics of a unit, the roots of everything it publishes.
-(def xa-tgx-pub-roots (ks dtab privmap acc)
+(def- xa-tgx-pub-roots (ks dtab privmap acc)
   (if (null ks)
     (reverse acc)
     (let ((f (cdr (xa-avl-get (car ks) dtab))))
@@ -2086,7 +2086,7 @@
 
 ;; Unions the closures of the roots whose closure is entirely linkable: `(templates functions refused)`, where
 ;; `refused` pairs every other root with the first function of its closure a sibling unit cannot link.
-(def xa-tgx-plan-roots (roots dtab privmap ts fs bad)
+(def- xa-tgx-plan-roots (roots dtab privmap ts fs bad)
   (if (null roots)
     (list ts fs (reverse bad))
     (let* ((c (xa-tgx-closure (list (car roots)) dtab nil nil))
@@ -2106,7 +2106,7 @@
 
 ;; `(__xa_tgen_none "<name>" "<reason>")` records for the public constrained generics a unit cannot publish, so a
 ;; sibling that calls one gets this diagnostic at compile time instead of an unresolved symbol at link time.
-(def xa-tgx-none-records (bad acc)
+(def- xa-tgx-none-records (bad acc)
   (if (null bad)
     (reverse acc)
     (xa-tgx-none-records (cdr bad)
@@ -2120,7 +2120,7 @@
 ;; body-less signature stub (parameters, return type and capability spec), from which a caller's Pass B infers the
 ;; types the call returns and its compile records the unique, typed and effectful signature, exactly as a sibling's
 ;; `S` line would (`xa-tgx-ext-items`).
-(def xa-tgx-link-entry (nm f privmap)
+(def- xa-tgx-link-entry (nm f privmap)
   (let* ((ps (nth 2 f))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (caps (if (nth 2 sig) (car (car (xa-parse-fn-cap-spec-in (nth 3 sig) nil))) nil))
@@ -2139,7 +2139,7 @@
         (if (or (null hit) (xa-tgx-tmpl-p (cdr hit))) acc (cons (xa-tgx-link-entry (car ks) (cdr hit) privmap) acc))))))
 
 ;; Builds the `__xa_tgen_meta` records of a set of template names.
-(def xa-tgx-records (ks dtab privmap acc)
+(def- xa-tgx-records (ks dtab privmap acc)
   (if (null ks)
     (reverse acc)
     (let ((f (cdr (xa-avl-get (car ks) dtab))))
@@ -2160,12 +2160,12 @@
     (xa-tgx-frees-keep (xa-avl-keys-stk (list (xa-tgx-lower-set (cdr fv) nil)) nil) dtab nil)))
 
 ;; Lowercases a list of names into an AVL set.
-(def xa-tgx-lower-set (xs acc)
+(def- xa-tgx-lower-set (xs acc)
   (if (null xs) acc (xa-tgx-lower-set (cdr xs) (xa-avl-put (string-downcase (str (car xs))) t acc))))
 
 ;; Keeps the free names that are not definitions of the template's own unit (templates and linked functions
 ;; travel by their own records), nor the reserved `__xat_` names Pass B generates.
-(def xa-tgx-frees-keep (ks dtab acc)
+(def- xa-tgx-frees-keep (ks dtab acc)
   (cond
     ((null ks) (reverse acc))
     ((or (not (null (xa-avl-get (car ks) dtab))) (xa-tr-reserved-name-p (car ks)) (equal (car ks) ""))
@@ -2173,7 +2173,7 @@
     (t (xa-tgx-frees-keep (cdr ks) dtab (cons (car ks) acc)))))
 
 ;; The private functions of a set, which the defining unit must compile as linkable symbols.
-(def xa-tgx-private-fns (ks dtab privmap acc)
+(def- xa-tgx-private-fns (ks dtab privmap acc)
   (if (null ks)
     (reverse acc)
     (xa-tgx-private-fns (cdr ks) dtab privmap
@@ -2224,7 +2224,7 @@
 ;; Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
 ;; (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
 ;; table as `(forms . ctx)`, or nil when it uses no traits.
-(def xa-tgx-iface-pre-b (forms0 ifm pins) !jit
+(def- xa-tgx-iface-pre-b (forms0 ifm pins) !jit
   (let* ((mf0 (xa-expand-program-if forms0 ifm))
          (mf (if (xa-mod-has-forms-p mf0) (xa-expand-modules-if mf0 ifm) mf0))
          (ifa (xa-append-fast ifm pins)))
@@ -2246,7 +2246,7 @@
     (t (xa-tgx-iface-records-core forms0 ifm pins privmap))))
 
 ;; Untrapped body of `xa-tgx-iface-records`.
-(def xa-tgx-iface-records-core (forms0 ifm pins privmap) !jit
+(def- xa-tgx-iface-records-core (forms0 ifm pins privmap) !jit
   (let ((pre (xa-tgx-iface-pre-b forms0 ifm pins)))
     (if (null pre) nil (car (xa-tgx-plan (car pre) privmap (cdr pre))))))
 
@@ -2275,18 +2275,18 @@
            (xa-trxu-pimpl-head-p (string-downcase (str (car m)))))))
 
 ;; Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
-(def xa-tgx-none-p (m)
+(def- xa-tgx-none-p (m)
   (equal (string-downcase (str (car m))) "__xa_tgen_none"))
 
 ;; Splits Wave-T14 records into `(templates . refusals)`.
-(def xa-tgx-split-none (recs ts ns)
+(def- xa-tgx-split-none (recs ts ns)
   (cond
     ((null recs) (cons (reverse ts) (reverse ns)))
     ((xa-tgx-none-p (car recs)) (xa-tgx-split-none (cdr recs) ts (cons (car recs) ns)))
     (t (xa-tgx-split-none (cdr recs) (cons (car recs) ts) ns))))
 
 ;; Rejects this unit's call of a constrained generic its defining unit could not publish, with that unit's reason.
-(def xa-tgx-chk-none (ns used)
+(def- xa-tgx-chk-none (ns used)
   (cond
     ((null ns) t)
     ((xa-sb-has-p (nth 1 (car ns)) used)
@@ -2302,7 +2302,7 @@
 ;; Tests whether an imported template or linked function is private to its unit: its record says so, or it is
 ;; module-qualified and its module's `__xa_mod_meta` (when this unit sees it) does not export it, which wins over a
 ;; record claiming otherwise.
-(def xa-tgx-priv-p (nm pub mods)
+(def- xa-tgx-priv-p (nm pub mods)
   (or (null pub)
       (let ((m (xa-tr-name-mod nm)))
         (if (null m)
@@ -2312,7 +2312,7 @@
 
 ;; Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
 ;; in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
-(def xa-tgx-chk-capture (nm own)
+(def- xa-tgx-chk-capture (nm own)
   (if (xa-sb-has-p nm own)
     (error (cat "Trait error: this unit defines " (cat nm
       ", which a constrained generic of a separately compiled unit calls; rename the local definition")))
@@ -2322,7 +2322,7 @@
 ;; private module member, a private stdlib override): the instance would call this unit's local definition instead
 ;; of the one every other instance of the same specialization calls. A public definition is the one global symbol of
 ;; that name in the manifest, so it is exactly what the reference means in every unit.
-(def xa-tgx-chk-capture-all (names own)
+(def- xa-tgx-chk-capture-all (names own)
   (if (null (pairp names))
     t
     (let* ((hit (xa-avl-get (car names) own))
@@ -2331,7 +2331,7 @@
 
 ;; Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
 ;; entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
-(def xa-tgx-link-privs (ls own mods priv)
+(def- xa-tgx-link-privs (ls own mods priv)
   (if (null (pairp ls))
     priv
     (let* ((e (car ls))
@@ -2340,12 +2340,12 @@
       (xa-tgx-link-privs (cdr ls) own mods (if (xa-tgx-priv-p (nth 0 e) (nth 4 e) mods) (xa-avl-put (nth 0 e) t priv) priv)))))
 
 ;; Prepends the signature stubs of one template's link list onto `acc`.
-(def xa-tgx-link-stubs (ls acc)
+(def- xa-tgx-link-stubs (ls acc)
   (if (null (pairp ls)) acc (xa-tgx-link-stubs (cdr ls) (cons (nth 5 (car ls)) acc))))
 
 ;; Collects the imported template definitions with the signature stubs of the functions they link, and the private
 ;; names among them: `(defs . private-set)`.
-(def xa-tgx-imports (recs own mods defs priv)
+(def- xa-tgx-imports (recs own mods defs priv)
   (if (null recs)
     (cons (reverse defs) priv)
     (let* ((r (car recs))
@@ -2357,7 +2357,7 @@
         (xa-tgx-link-privs (nth 4 r) own mods priv1)))))
 
 ;; First name of a sorted list that a private set holds, or nil.
-(def xa-tgx-first-priv (ks priv)
+(def- xa-tgx-first-priv (ks priv)
   (cond
     ((null ks) nil)
     ((xa-sb-has-p (car ks) priv) (car ks))
@@ -2412,12 +2412,12 @@
     (if (null globs) nil (xa-sb-get-val " ?tgx-keep" globs))))
 
 ;; Tests whether a value is an integer in `[lo, hi)` (fixnum bounds, so the value is a fixnum).
-(def xa-tgx-fx-in-p (x lo hi)
+(def- xa-tgx-fx-in-p (x lo hi)
   (and (numberp x) (null (f64p x)) (>= x lo) (< x hi)))
 
 ;; Validates one generic header entry of a published template: a bare type or effect parameter, or a constrained
 ;; `(a Trait ...)` list of symbols.
-(def xa-tgx-valid-tp-p (x)
+(def- xa-tgx-valid-tp-p (x)
   (or (and (symbolp x) (not (null x)))
       (and (pairp x) (xa-asm-proper-list-p x) (pairp (cdr x)) (xa-mtp-syms-p x))))
 
@@ -2476,24 +2476,24 @@
 ;; plain or generic header without trait constraints) with `ar` parameters and no `&rest` tail.
 ;; Validates the tail of a signature stub after its parameter list: an optional `-> <ret>`, an optional capability
 ;; spec (a `!cap` symbol or a proper list of them), then the `nil` body and nothing else.
-(def xa-tgx-valid-stub-tail-p (xs)
+(def- xa-tgx-valid-stub-tail-p (xs)
   (let* ((r1 (if (and (pairp xs) (equal (car xs) '->) (pairp (cdr xs))) (cdr (cdr xs)) xs))
          (r2 (if (and (pairp r1) (pairp (cdr r1)) (xa-tgx-cap-spec-p (car r1))) (cdr r1) r1)))
     (and (pairp r2) (null (car r2)) (null (cdr r2)))))
 
 ;; A capability spec: a `!cap` symbol or a non-empty proper list of them.
-(def xa-tgx-cap-spec-p (x)
+(def- xa-tgx-cap-spec-p (x)
   (or (xa-sym-bang-p x)
       (and (pairp x) (xa-asm-proper-list-p x) (xa-tgx-all-bang-p x))))
 
 ;; Tests whether a proper list holds only `!`-prefixed symbols.
-(def xa-tgx-all-bang-p (xs)
+(def- xa-tgx-all-bang-p (xs)
   (cond
     ((null xs) t)
     ((xa-sym-bang-p (car xs)) (xa-tgx-all-bang-p (cdr xs)))
     (t nil)))
 
-(def xa-tgx-valid-stub-p (st nm ar)
+(def- xa-tgx-valid-stub-p (st nm ar)
   (and (pairp st) (xa-asm-proper-list-p st) (symbolp (car st)) (equal (car st) 'defun)
        (>= (xa-list-len st) 4) (xa-tgx-valid-stub-tail-p (cdr (cdr (cdr st))))
        (let ((hdr (nth 1 st)))
@@ -2538,7 +2538,7 @@
     (xa-tgx-chk-stubs-loop extra used ctx nil)))
 
 ;; Builds one stub per imported template definition whose check-copy name `used` holds.
-(def xa-tgx-chk-stubs-loop (defs used ctx acc)
+(def- xa-tgx-chk-stubs-loop (defs used ctx acc)
   (if (null defs)
     (reverse acc)
     (let* ((nm (xa-tgx-def-name (car defs)))
@@ -2547,7 +2547,7 @@
         (if (and hit (xa-sb-has-p (xa-tr-chk-name nm) used)) (cons (xa-tgx-chk-stub nm (cdr hit) ctx) acc) acc)))))
 
 ;; The check-copy stub of one imported template from its Pass B signature record `g`.
-(def xa-tgx-chk-stub (nm g ctx)
+(def- xa-tgx-chk-stub (nm g ctx)
   (let* ((ab (xa-trmp-chk-tps nm g (xa-avl-put " ?abs" t (xa-tr-abs-tps (nth 10 g) (nth 8 g) nil)) ctx))
          (hps (xa-append-fast (xa-mac-strs-to-syms (nth 10 g) nil) (xa-append-fast (cdr ab) (xa-tr-eff-syms (nth 11 g) nil))))
          (nhdr (cons (sym (xa-tr-chk-name nm)) hps))
@@ -2565,7 +2565,7 @@
     (if (null recs) items (xa-append-fast items (xa-tgx-link-sig-items recs (xa-tgx-sig-names items nil) nil)))))
 
 ;; Names the `xif-sig` items of an item list declare, as an AVL set.
-(def xa-tgx-sig-names (items acc)
+(def- xa-tgx-sig-names (items acc)
   (cond
     ((null items) acc)
     ((and (xa-xif-item-kind-p (car items) "xif-sig") (stringp (nth 1 (car items))))
@@ -2573,7 +2573,7 @@
     (t (xa-tgx-sig-names (cdr items) acc))))
 
 ;; Builds the `xif-sig` items of the link lists of a record list, skipping names `seen` already holds.
-(def xa-tgx-link-sig-items (recs seen acc)
+(def- xa-tgx-link-sig-items (recs seen acc)
   (cond
     ((null recs) (reverse acc))
     ((xa-tgx-none-p (car recs)) (xa-tgx-link-sig-items (cdr recs) seen acc))
@@ -2582,7 +2582,7 @@
        (xa-tgx-link-sig-items (cdr recs) (car r) (cdr r))))))
 
 ;; Adds one link list's `xif-sig` items: `(seen . acc)`.
-(def xa-tgx-link-sig-one (ls seen acc)
+(def- xa-tgx-link-sig-one (ls seen acc)
   (cond
     ((null (pairp ls)) (cons seen acc))
     ((xa-sb-has-p (nth 0 (car ls)) seen) (xa-tgx-link-sig-one (cdr ls) seen acc))
@@ -2623,7 +2623,7 @@
       (cons (sub k (+ c 1) e) (sub k (+ e 1) (len k))))))
 
 ;; True when every method of a trait carries a local or cross-unit default body, allowing an empty `(impl ...)` block.
-(def xa-tr-all-default-p (recs tlow ctx)
+(def- xa-tr-all-default-p (recs tlow ctx)
   (cond
     ((null recs) t)
     ((or (not (null (xa-nth-safe 7 (car recs)))) (xa-trxu-tdef-known-p tlow (nth 0 (car recs)) ctx))

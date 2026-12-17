@@ -16,7 +16,7 @@
 
 ;; Records any `__xm_`, `__pl_`, or `__th_` symbol (case-insensitively) into the used-name AVL set so
 ;; macro gensyms never collide with user identifiers.
-(def xa-mac-used-sym (item names)
+(def- xa-mac-used-sym (item names)
   (let* ((raw (str item))
          (n (len raw)))
     (if (and (fx>= n 5) (fx= (at raw 0) 95) (fx= (at raw 1) 95) (fx= (at raw 4) 95))
@@ -28,7 +28,7 @@
       names)))
 
 ;; Inner list-walking step of `xa-mac-used-names` that checks the 5-char `__*_` prefix inline before calling `xa-mac-used-sym`.
-(def xa-mac-used-list (xs rest names)
+(def- xa-mac-used-list (xs rest names)
   (cond
     ((pairp xs)
      (let ((hd (car xs))
@@ -108,7 +108,7 @@
 
 ;; Case-normalized fallback for `xa-mac-has-match-loop` that detects macro-expandable forms on mixed-case
 ;; or `_`-prefixed heads and resumes the worklist scan.
-(def xa-mac-has-match-str (hn args rem)
+(def- xa-mac-has-match-str (hn args rem)
   (cond
     ((or (equal hn "match")
        (equal hn "bind")
@@ -275,7 +275,7 @@
         (t nil)))))
 
 ;; Recognizes the shape of a closed union form `(or T1 T2 ...)`: a proper list with at least two arguments.
-(def xa-ret-or-union-shape-p (p0)
+(def- xa-ret-or-union-shape-p (p0)
   (and (pairp p0)
     (symbolp (car p0))
     (not (null (car p0)))
@@ -287,7 +287,7 @@
 ;; symbol (`i64`), a quoted symbol literal (`'get`), the nullable `nil` member, a builtin container application, an
 ;; application of a user type declared in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own
 ;; arguments are pushed in turn.
-(def xa-ret-or-type-args-loop (stk ctx)
+(def- xa-ret-or-type-args-loop (stk ctx)
   (if (null stk)
     t
     (let ((a (car stk))
@@ -381,14 +381,14 @@
     (equal low "ffi")))
 
 ;; Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata.
-(def xa-fmt-cap-list-loop (xs acc)
+(def- xa-fmt-cap-list-loop (xs acc)
   (if (null xs)
     (cat acc ")")
     (let ((sep (if (equal (len acc) 1) "" " ")))
       (xa-fmt-cap-list-loop (cdr xs) (cat acc (cat sep (str (car xs))))))))
 
 ;; Validates one `!cap` or declared `!e` effect variable annotation against `effset`, returning `('cap . low)` or `('evar . low)`.
-(def xa-parse-one-cap-in (sym effset)
+(def- xa-parse-one-cap-in (sym effset)
   (if (null (symbolp sym))
     (error (cat "Unknown capability annotation: " (str sym)))
     (let ((raw (str sym)))
@@ -403,7 +403,7 @@
             (t (error (cat "Unknown capability annotation: " raw)))))))))
 
 ;; Validates a list of `!cap`/`!e` capability annotations against `effset`, partitioning them into `(caps evars)`.
-(def xa-parse-cap-list-in (xs effset caps evs)
+(def- xa-parse-cap-list-in (xs effset caps evs)
   (cond
     ((null xs) (list (reverse caps) (reverse evs)))
     ((null (pairp xs))
@@ -449,7 +449,7 @@
     (list reqs enss decs body)))
 
 ;; Wraps a return expression in runtime `ensures` checks triggering `__xa_contract_fail` on failure.
-(def xa-wrap-ensures-loop (revs fname acc)
+(def- xa-wrap-ensures-loop (revs fname acc)
   (if (null revs)
     acc
     (let* ((msg (cat "Contract violation: ensures in " fname))
@@ -457,7 +457,7 @@
       (xa-wrap-ensures-loop (cdr revs) fname nacc))))
 
 ;; Wraps a function body in runtime `requires` precondition checks triggering `__xa_contract_fail`.
-(def xa-wrap-requires-loop (revs fname acc)
+(def- xa-wrap-requires-loop (revs fname acc)
   (if (null revs)
     acc
     (let* ((msg (cat "Contract violation: requires in " fname))
@@ -465,7 +465,7 @@
       (xa-wrap-requires-loop (cdr revs) fname nacc))))
 
 ;; Wraps a function body in runtime non-negativity checks for `decreases` termination measures.
-(def xa-wrap-decreases-loop (revs fname acc)
+(def- xa-wrap-decreases-loop (revs fname acc)
   (if (null revs)
     acc
     (let* ((msg (cat "Contract violation: decreases < 0 in " fname))
@@ -483,7 +483,7 @@
 ;; The predicate and nonempty guard make the same-element update total on valid input.
 ;; A `strbuf` has no `-ref`/`-set` pair and stays appendable when empty, so it is always cloned into a fresh builder
 ;; from a `strbuf-to-str` snapshot taken through the builtin closure (never the consuming FBIP `strbuf-to-str`).
-(def xa-cc-copy-vec (v base)
+(def- xa-cc-copy-vec (v base)
   (if (equal base "strbuf")
     (list 'if (list '__xa_b_strbufp v)
       (list '__xa_b_strbuf-push-str! (list '__xa_b_strbuf-new 0)
@@ -499,7 +499,7 @@
 
 ;; Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and
 ;; deletion of a fresh identity key give the body a new HAMT header; its older shared nodes are not FBIP-owned.
-(def xa-cc-copy-map (v)
+(def- xa-cc-copy-map (v)
   (let ((key '__xa_cc_key))
     (list 'if (list '__xa_b_mapp v)
       (list 'let (list (list key (list 'lambda nil nil)))
@@ -517,7 +517,7 @@
        (pairp (cdr (cdr (cdr e)))) (eq (nth 3 e) 'cc-borrow) (null (cdr (cdr (cdr (cdr e)))))))
 
 ;; Unions two parameter-provenance string lists without duplicates.
-(def xa-cc-pset-union (a b)
+(def- xa-cc-pset-union (a b)
   (cond
     ((null a) b)
     ((null b) a)
@@ -525,7 +525,7 @@
     (t (xa-cc-pset-union (cdr a) (cons (car a) b)))))
 
 ;; Initializes provenance env mapping each `!T` parameter name to `(name)` and non-unique params to `nil`.
-(def xa-cc-mut-init-env (params pu env)
+(def- xa-cc-mut-init-env (params pu env)
   (if (null params)
     env
     (let* ((nm (str (car params)))
@@ -540,21 +540,21 @@
     (xa-cc-mut-shadow-syms (cdr syms) (xa-avl-put (str (car syms)) nil env))))
 
 ;; Marks parameter provenances for every argument passed to a callee's `!T` parameter slot.
-(def xa-cc-mut-mark-call (pvals pu mut)
+(def- xa-cc-mut-mark-call (pvals pu mut)
   (if (or (null pvals) (null pu))
     mut
     (let ((mut1 (if (stringp (car pu)) (xa-str-list-to-avl (car pvals) mut) mut)))
       (xa-cc-mut-mark-call (cdr pvals) (cdr pu) mut1))))
 
 ;; Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
-(def xa-cc-mut-seq (forms env mut kstk state)
+(def- xa-cc-mut-seq (forms env mut kstk state)
   (cond
     ((null forms) (xa-cc-mut-cont nil mut kstk state))
     ((null (cdr forms)) (xa-cc-mut-eval (car forms) env mut kstk state))
     (t (xa-cc-mut-eval (car forms) env mut (cons (list 'seq (cdr forms) env) kstk) state))))
 
 ;; Starts parallel `let` provenance evaluation, binding all evaluated RHS provenances before scanning `body`.
-(def xa-cc-mut-eval-let (bnds body oenv cenv mut kstk state)
+(def- xa-cc-mut-eval-let (bnds body oenv cenv mut kstk state)
   (if (null bnds)
     (xa-cc-mut-seq body cenv mut kstk state)
     (let ((b0 (car bnds)))
@@ -565,7 +565,7 @@
           state)))))
 
 ;; Starts sequential `let*` provenance evaluation, extending `cenv` after each binding RHS.
-(def xa-cc-mut-eval-letstar (bnds body cenv mut kstk state)
+(def- xa-cc-mut-eval-letstar (bnds body cenv mut kstk state)
   (if (null bnds)
     (xa-cc-mut-seq body cenv mut kstk state)
     (let ((b0 (car bnds)))
@@ -576,7 +576,7 @@
           state)))))
 
 ;; Evaluates `cond` clauses in the mutation-provenance scan, unioning all arm provenances.
-(def xa-cc-mut-eval-cond (cls env acc mut kstk state)
+(def- xa-cc-mut-eval-cond (cls env acc mut kstk state)
   (if (null cls)
     (xa-cc-mut-cont acc mut kstk state)
     (let ((cl (car cls)))
@@ -585,7 +585,7 @@
         (xa-cc-mut-eval (car cl) env mut (cons (list 'cond-tst cl (cdr cls) env acc) kstk) state)))))
 
 ;; Evaluates `case` clauses in the mutation-provenance scan, unioning all arm provenances.
-(def xa-cc-mut-eval-case (cls env acc mut kstk state)
+(def- xa-cc-mut-eval-case (cls env acc mut kstk state)
   (if (null cls)
     (xa-cc-mut-cont acc mut kstk state)
     (let ((cl (car cls)))
@@ -594,7 +594,7 @@
         (xa-cc-mut-seq (cdr cl) env mut (cons (list 'case-cl (cdr cls) env acc) kstk) state)))))
 
 ;; Evaluates `or` operands left-to-right in the mutation-provenance scan, unioning their provenances.
-(def xa-cc-mut-eval-or (args env acc mut kstk state)
+(def- xa-cc-mut-eval-or (args env acc mut kstk state)
   (if (null args)
     (xa-cc-mut-cont acc mut kstk state)
     (xa-cc-mut-eval (car args) env mut (cons (list 'or-arg (cdr args) env acc) kstk) state)))
@@ -628,7 +628,7 @@
               (t (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
-(def xa-cc-mut-eval (expr env mut kstk state)
+(def- xa-cc-mut-eval (expr env mut kstk state)
   (cond
     ((or (null expr) (numberp expr) (stringp expr) (eq expr t))
      (xa-cc-mut-cont nil mut kstk state))
@@ -700,7 +700,7 @@
               (xa-cc-mut-eval (car args) env mut (cons (list 'call-arg hn nil (cdr args) env) kstk) state)))))))))
 
 ;; Continuation machine for `xa-cc-mut-eval`, returning `(provenance . mutated-param-set)` when `kstk` empties.
-(def xa-cc-mut-cont (pval mut kstk state)
+(def- xa-cc-mut-cont (pval mut kstk state)
   (if (null kstk)
     (cons pval mut)
     (let* ((fr (car kstk))
@@ -750,7 +750,7 @@
              (xa-cc-mut-eval (car todo) env mut (cons (list 'call-arg (nth 1 fr) ndone (cdr todo) env) rem) state))))))))
 
 ;; Checks whether any unique parameter appearing free in `ensures` was consumed in the body.
-(def xa-cc-any-consumed-free-p (params pu dead free uid)
+(def- xa-cc-any-consumed-free-p (params pu dead free uid)
   (cond
     ((or (null params) (null pu)) nil)
     ((and (car pu) (xa-uq-dead-has-p uid dead) (xa-sb-has-p (str (car params)) free)) t)
@@ -777,7 +777,7 @@
 
 ;; Copies only array/map values that may be mutated in place; non-mutating moves and direct returns only rebind ownership.
 ;; Postconditions still see the entry value and run after the body, in their original order.
-(def xa-cc-copy-binds-loop (params pu dead val free mut uid acc)
+(def- xa-cc-copy-binds-loop (params pu dead val free mut uid acc)
   (if (or (null params) (null pu))
     (reverse acc)
     (let* ((p (car params))
@@ -798,7 +798,7 @@
 
 ;; Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
 ;; callee, so a postcondition reading it needs no pre-state copy.
-(def xa-cc-copy-binds-u (fname params pu enss body results state)
+(def- xa-cc-copy-binds-u (fname params pu enss body results state)
   (if (null pu)
     nil
     (let* ((pset (xa-o2-uniq-param-names params pu nil))
@@ -817,7 +817,7 @@
           (xa-cc-copy-binds-loop params pu dead (car r) free mut 1 nil))))))
 
 ;; Skip the ownership walk when no unique parameter appears free in a postcondition.
-(def xa-cc-any-free-p (params pu free)
+(def- xa-cc-any-free-p (params pu free)
   (cond
     ((or (null params) (null pu)) nil)
     ((and (car pu) (xa-sb-has-p (str (car params)) free)) t)
@@ -911,7 +911,7 @@
   (if (pairp spec) (car spec) spec))
 
 ;; Extracts and normalizes a field's optional type annotation within the active type and generic scope.
-(def xa-mac-field-type-in (spec stbl tpset)
+(def- xa-mac-field-type-in (spec stbl tpset)
   (if (and (pairp spec) (pairp (cdr spec)))
     (let ((_vchk (xa-chk-not-values-type (nth 1 spec))))
       (xa-norm-type-in (nth 1 spec) stbl nil tpset nil))
@@ -977,7 +977,7 @@
 ;; Allocates a unique base integer tag for an ADT from its lowercased name. Under separate compilation the linker pins
 ;; the base (`__data_base_pin:<name>`, seeded from `__xa_data_base`) to the whole-program allocation, failing closed if
 ;; another type already holds that base in this unit.
-(def xa-data-alloc-base-tag (tname stbl)
+(def- xa-data-alloc-base-tag (tname stbl)
   (let* ((low (string-downcase tname))
          (pin (xa-avl-get (cat "__data_base_pin:" low) stbl)))
     (if (null pin)
@@ -988,7 +988,7 @@
           (error (cat "Data error: pinned ADT tag base " (cat (str (cdr pin)) (cat " of " (cat low (cat " is taken by " (cdr owner))))))))))))
 
 ;; Collects and validates normalized field types for a struct or ADT variant.
-(def xa-mac-struct-ftypes-in (fields stbl tpset acc)
+(def- xa-mac-struct-ftypes-in (fields stbl tpset acc)
   (if (null fields)
     (reverse acc)
     (xa-mac-struct-ftypes-in (cdr fields) stbl tpset (cons (xa-mac-field-type-in (car fields) stbl tpset) acc))))
@@ -1112,17 +1112,17 @@
     (t (let ((_b (xa-bor-chk-type-name nm))) (xa-rec-chk-decl-name nm)))))
 
 ;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
-(def xa-mac-shad-bi-p (nm)
+(def- xa-mac-shad-bi-p (nm)
   (xa-str-in nm "vec" "vecp" "vec-len" "vec-ref" "vec-set" "eq" "fx=" "numberp" ">=" "<" "error"))
 
 ;; Marks a shadowed builtin name inside `stbl` so generated struct/ADT helpers emit its unshadowable `__xa_b_` alias.
-(def xa-mac-mark-shad-bi (nm stbl)
+(def- xa-mac-mark-shad-bi (nm stbl)
   (if (and (not (null nm)) (xa-mac-shad-bi-p nm))
     (xa-avl-put (cat "__shad_bi:" nm) t stbl)
     stbl))
 
 ;; Records accessor and updater names that can shadow builtins in generated helpers.
-(def xa-mac-mark-field-shad (owner fields isstruct stbl)
+(def- xa-mac-mark-field-shad (owner fields isstruct stbl)
   (if (null (pairp fields))
     stbl
     (let* ((field (xa-mac-field-name (car fields)))
@@ -1132,7 +1132,7 @@
       (xa-mac-mark-field-shad owner (cdr fields) isstruct s2))))
 
 ;; Records variant constructor, predicate and accessor names that shadow generated helper builtins.
-(def xa-mac-mark-data-shad (vars stbl)
+(def- xa-mac-mark-data-shad (vars stbl)
   (if (null (pairp vars))
     stbl
     (let* ((v (car vars))
@@ -1146,7 +1146,7 @@
       (xa-mac-mark-data-shad (cdr vars) s3))))
 
 ;; Returns the builtin symbol `nm`, or its unshadowable `__xa_b_<nm>` alias whenever user code shadows `nm`.
-(def xa-mac-bi-sym (nm stbl)
+(def- xa-mac-bi-sym (nm stbl)
   (if (not (null (xa-sb-has-p (cat "__shad_bi:" nm) stbl)))
     (sym (cat "__xa_b_" nm))
     (sym nm)))
@@ -1274,7 +1274,7 @@
     (xa-nt-collect-bodies forms (xa-nt-collect-bases forms st1))))
 
 ;; Extracts the ordered list of field name symbols from a struct or variant field-spec list.
-(def xa-mac-struct-fnames (fields acc)
+(def- xa-mac-struct-fnames (fields acc)
   (if (null fields)
     (reverse acc)
     (xa-mac-struct-fnames (cdr fields) (cons (xa-mac-field-name (car fields)) acc))))
@@ -1289,18 +1289,18 @@
 
 ;; Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 ;; which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-(def xa-mac-struct-update-fields (i count updated refop fts stbl acc)
+(def- xa-mac-struct-update-fields (i count updated refop fts stbl acc)
   (if (> i count)
     (reverse acc)
     (xa-mac-struct-update-fields (+ i 1) count updated refop (if (pairp fts) (cdr fts) nil) stbl
       (cons (if (equal i updated) '__xa_snv (xa-nt-raw-read refop i (if (pairp fts) (car fts) nil) stbl)) acc))))
 
 ;; Wraps a generated struct/ADT function name with generic type parameters when `tpsyms` is non-empty.
-(def xa-mac-gen-hdr (sym0 tpsyms)
+(def- xa-mac-gen-hdr (sym0 tpsyms)
   (if (null tpsyms) sym0 (cons sym0 tpsyms)))
 
 ;; Collects the `!e` effect-parameter symbols of a generated type header, in declaration order.
-(def xa-mac-gen-eff-syms (tpsyms acc)
+(def- xa-mac-gen-eff-syms (tpsyms acc)
   (if (null tpsyms)
     (reverse acc)
     (xa-mac-gen-eff-syms (cdr tpsyms)
@@ -1308,7 +1308,7 @@
 
 ;; Capability annotation a generated struct/ADT helper carries: the type's own effect parameters, so an
 ;; effect-carrying field may be constructed, read, or updated without `!dyn`; `nil` when there are none.
-(def xa-mac-gen-caps (tpsyms)
+(def- xa-mac-gen-caps (tpsyms)
   (let ((es (xa-mac-gen-eff-syms tpsyms nil)))
     (cond
       ((null es) nil)
@@ -1334,7 +1334,7 @@
 
 ;; Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 ;; ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-(def xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop mkop tag nf allf stbl acc)
+(def- xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop mkop tag nf allf stbl acc)
   (if (null fields)
     acc
     (let* ((sp (car fields))
@@ -1400,7 +1400,7 @@
     (xa-mac-struct-field-fns nstr ptsym tpsyms fields 1 accop mkop tag nf fields stbl (cons predfn (cons mkfn (cons metafn acc))))))
 
 ;; Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
-(def xa-mac-data-field-fns (vname tsym tpsyms tagk nf fspecs idx tpset stbl acc)
+(def- xa-mac-data-field-fns (vname tsym tpsyms tagk nf fspecs idx tpset stbl acc)
   (if (null fspecs)
     acc
     (let* ((sp (car fspecs))
@@ -1429,7 +1429,7 @@
       (xa-mac-data-field-fns vname tsym tpsyms tagk nf (cdr fspecs) (+ idx 1) tpset stbl (cons accfn acc)))))
 
 ;; Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
-(def xa-mac-data-expand-vars (vars tsym tpsyms base idx tpset stbl acc)
+(def- xa-mac-data-expand-vars (vars tsym tpsyms base idx tpset stbl acc)
   (if (null vars)
     acc
     (let* ((v (car vars))

@@ -133,7 +133,7 @@
   (if (fx> (vec-len ctx) 11) (get (at ctx 11) ipos) nil))
 
 ;; Highest raw save slot index in the pairs of one save-plan position, at least `mx`.
-(def xa-be-x64-pairs-max-raw (pairs mx)
+(def- xa-be-x64-pairs-max-raw (pairs mx)
   (cond
     ((null pairs) mx)
     ((xa-air-ra-raw-slot-p (nth 1 (car pairs)))
@@ -146,21 +146,21 @@
 
 ;; Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 ;; preserve into its save slot (GPRs by mov, FP values by movsd).
-(def xa-be-x64-emit-csp-saves-cold (saves fr st)
+(def- xa-be-x64-emit-csp-saves-cold (saves fr st)
   (xa-be-x64-emit-csp-saves-in t saves fr st))
 
 ;; Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
 ;; reset to nil so no stale root outlives the call.
-(def xa-be-x64-emit-csp-restores-cold (saves fr st)
+(def- xa-be-x64-emit-csp-restores-cold (saves fr st)
   (xa-be-x64-emit-csp-restores-in t saves fr st))
 
 ;; Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
-(def xa-be-x64-emit-in (cold-p ins st)
+(def- xa-be-x64-emit-in (cold-p ins st)
   (if cold-p (xa-be-x64-emit-cold ins st) (xa-be-x64-emit ins st)))
 
 ;; Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
 ;; the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
-(def xa-be-x64-emit-csp-saves-in (cold-p saves fr st)
+(def- xa-be-x64-emit-csp-saves-in (cold-p saves fr st)
   (if (null saves)
     st
     (let* ((sv (car saves))
@@ -196,7 +196,7 @@
 
 ;; Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
 ;; stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
-(def xa-be-x64-emit-csp-restores-in (cold-p saves fr st)
+(def- xa-be-x64-emit-csp-restores-in (cold-p saves fr st)
   (xa-be-x64-emit-csp-scrubs-in cold-p saves fr (xa-be-x64-emit-csp-reloads-in cold-p saves fr st)))
 
 ;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
@@ -387,7 +387,7 @@
               (cons 3 st1))))))))
 
 ;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
-(def xa-be-x64-emit-alloc-hdr (r-dst hdr st)
+(def- xa-be-x64-emit-alloc-hdr (r-dst hdr st)
   (if (xa-be-x64-i32-fits hdr)
     (xa-be-x64-emit (list 142 r-dst 0 hdr) st)
     (->> st
@@ -539,7 +539,7 @@
 
 ;; Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 ;; batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
-(def xa-be-x64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
+(def- xa-be-x64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
          (r-dst (if (fx>= dg 0) dg 0)))
     (if batch-member-p
@@ -698,7 +698,7 @@
 
 ;; Fill the freshly-bumped object's body [rax+8 .. rax+size-8] from `fill-slot`, then (when fill is a heap val)
 ;; emit an rt_rem_slot write-barrier loop so an old-gen or arena-rooted allocation remains sound.
-(def xa-be-x64-emit-alloc-fill-post (dst-xloc op-hdr val-fill-p tmp0 tmp1 tmp2 tmp3 fill-slot fill-stage-off st6)
+(def- xa-be-x64-emit-alloc-fill-post (dst-xloc op-hdr val-fill-p tmp0 tmp1 tmp2 tmp3 fill-slot fill-stage-off st6)
   (let* ((lloop-r (xa-be-x64-new-lbl ".Lalfill_" st6))
          (lloop (car lloop-r))
          (lfend-r (xa-be-x64-new-lbl ".Lalfdn_" (cdr lloop-r)))
@@ -724,7 +724,7 @@
 
 ;; When the fill value is a heap val and the allocation is old-gen (rt_alloc_large) or arena-rooted,
 ;; walk the filled slots emitting rt_rem_slot write barriers to keep remembered sets sound.
-(def xa-be-x64-emit-alloc-fill-wb (dst-xloc op-hdr tmp1 tmp2 tmp3 fill-stage-off st7)
+(def- xa-be-x64-emit-alloc-fill-wb (dst-xloc op-hdr tmp1 tmp2 tmp3 fill-stage-off st7)
   (let* ((lwb-r (xa-be-x64-new-lbl ".Lalwb_" st7))
          (lwb (car lwb-r))
          (lwbn-r (xa-be-x64-new-lbl ".Lalwbn_" (cdr lwb-r)))
@@ -818,7 +818,7 @@
        (xa-be-x64-scrub-stage-slots-loop 0 cnt fr st1)))))
 
 ;; Tail-recursive loop storing tagged nil (r11=7) into each staged GC slot.
-(def xa-be-x64-scrub-stage-slots-loop (idx cnt fr st)
+(def- xa-be-x64-scrub-stage-slots-loop (idx cnt fr st)
   (if (fx>= idx cnt)
     st
     (let ((off (xa-be-x64-stage-slot-off fr idx)))
@@ -912,7 +912,7 @@
       (xa-be-x64-emit (list 150 200 n-qwords)))))
 
 ;; Store each overflow call argument into its gs:[512 + 8*idx] slot without clobbering saved t0.
-(def xa-be-x64-store-extra-call-args-loop (extras t0 tmp0 loc-map vmap fr data-map st)
+(def- xa-be-x64-store-extra-call-args-loop (extras t0 tmp0 loc-map vmap fr data-map st)
   (if (null extras)
     st
     (let* ((it (car extras))
@@ -989,11 +989,11 @@
 
 ;; Receive 1 or multiple return values into dsts
 ;; Map multi-value return index 0..3 to its x86-64 return GPR (rax, rdx, rcx, r8).
-(def xa-be-x64-mv-reg-for-idx (i)
+(def- xa-be-x64-mv-reg-for-idx (i)
   (case i (0 "rax") (1 "rdx") (2 "rcx") (3 "r8") (else nil)))
 
 ;; Fill live excess multi-value destination slots with tagged nil when a callee returned a single value.
-(def xa-be-x64-emit-recv-fill-nil-xlocs (xlocs lives st)
+(def- xa-be-x64-emit-recv-fill-nil-xlocs (xlocs lives st)
   (if (or (null xlocs) (null lives))
     st
     (xa-be-x64-emit-recv-fill-nil-xlocs (cdr xlocs) (cdr lives)
@@ -1153,7 +1153,7 @@
         (t (xa-be-x64-emit-mv-gpr-recv-core gpr-ra gpr-xl gpr-live fr nil st1))))))
 
 ;; True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy).
-(def xa-be-x64-dsts-unused-p (dsts use-cnt-m)
+(def- xa-be-x64-dsts-unused-p (dsts use-cnt-m)
   (cond
     ((null dsts) t)
     ((not (null (xa-be-x64-use-cnt use-cnt-m (xa-air-v-dst-name (car dsts))))) nil)
@@ -1197,7 +1197,7 @@
       (xa-be-x64-emit (list 150 224 0)))))
 
 ;; Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
-(def xa-be-x64-emit-recv-exact-4plus (xlocs lives idx st)
+(def- xa-be-x64-emit-recv-exact-4plus (xlocs lives idx st)
   (cond
     ((or (null xlocs) (null lives)) st)
     ((not (xa-be-x64-mv-off-ok-p idx))
@@ -1394,7 +1394,7 @@
     (if w-fall-p st1 (xa-be-x64-emit (list 7 wlbl) st1))))
 
 ;; True when AIR-L fact list `fs` proves a non-pointer immediate (`fix`, `(tag 0)`, or `(tag 7)` when `allow-tag7`).
-(def xa-be-x64-facts-imm-p (fs allow-tag7)
+(def- xa-be-x64-facts-imm-p (fs allow-tag7)
   (cond
     ((null fs) nil)
     ((let ((f (car fs)))
@@ -1537,7 +1537,7 @@
   (xa-be-x64-emit-call-rt-opts dsts args loc-map vmap fr valtbl data-map t st))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).
-(def xa-be-x64-count-c-args (cargs valtbl ng nf)
+(def- xa-be-x64-count-c-args (cargs valtbl ng nf)
   (if (null cargs)
     (cons ng nf)
     (let* ((oty (xa-air-v-op-type (car cargs) valtbl))
@@ -1547,7 +1547,7 @@
         (xa-be-x64-count-c-args (cdr cargs) valtbl (fx+ ng 1) nf)))))
 
 ;; Store the single raw C-ABI return value (rax or xmm0) into optional destination without touching gs:.
-(def xa-be-x64-emit-recv-c-ret (dsts loc-map vmap fr st)
+(def- xa-be-x64-emit-recv-c-ret (dsts loc-map vmap fr st)
   (if (null dsts)
     st
     (let* ((d0 (car dsts))
@@ -1587,22 +1587,22 @@
            (cons (list idx "stack" so 8 op nil) acc)))))))
 
 ;; Map x86-64 C-ABI GPR slot index to register name for SysV (rdi..r9) or Win64 (rcx,rdx,r8,r9).
-(def xa-be-x64-c-gpr-name (slot win64-p)
+(def- xa-be-x64-c-gpr-name (slot win64-p)
   (if win64-p
     (case slot (0 "rcx") (1 "rdx") (2 "r8") (else "r9"))
     (case slot (0 "rdi") (1 "rsi") (2 "rdx") (3 "rcx") (4 "r8") (else "r9"))))
 
 ;; Map Win64 GPR slot index 0..3 to hardware register number (rcx=1, rdx=2, r8=8, r9=9).
-(def xa-be-x64-win64-gpr-id (slot)
+(def- xa-be-x64-win64-gpr-id (slot)
   (case slot (0 1) (1 2) (2 8) (else 9)))
 
 ;; Map FPR slot index 0..7 to XMM register name ("xmm0".."xmm7").
-(def xa-be-x64-c-fpr-name (slot)
+(def- xa-be-x64-c-fpr-name (slot)
   (case slot (0 "xmm0") (1 "xmm1") (2 "xmm2") (3 "xmm3")
              (4 "xmm4") (5 "xmm5") (6 "xmm6") (else "xmm7")))
 
 ;; Store all stack-classified C-ABI arguments into [rsp + shadow-bytes + stack-off] before reg parcopy.
-(def xa-be-x64-store-c-stack-args (items shadow-bytes loc-map vmap fr data-map st)
+(def- xa-be-x64-store-c-stack-args (items shadow-bytes loc-map vmap fr data-map st)
   (if (null items)
     st
     (let* ((it (car items))
@@ -1627,7 +1627,7 @@
           (xa-be-x64-store-c-stack-args (cdr items) shadow-bytes loc-map vmap fr data-map st2))))))
 
 ;; Split register-classified C-ABI args into parallel-copy pairs and immediate loads.
-(def xa-be-x64-split-c-reg-args (items win64-p vmap loc-map reg-pairs imm-regs)
+(def- xa-be-x64-split-c-reg-args (items win64-p vmap loc-map reg-pairs imm-regs)
   (if (null items)
     (cons (reverse reg-pairs) (reverse imm-regs))
     (let* ((it (car items))
@@ -1647,7 +1647,7 @@
               reg-pairs (cons (cons dname op) imm-regs))))))))
 
 ;; Duplicate Win64 variadic float arguments in slots 0..3 into their matching GPR (rcx/rdx/r8/r9).
-(def xa-be-x64-win64-dup-var-floats (items nfixed st)
+(def- xa-be-x64-win64-dup-var-floats (items nfixed st)
   (if (null items)
     st
     (let* ((it (car items))
@@ -1660,7 +1660,7 @@
         (xa-be-x64-win64-dup-var-floats (cdr items) nfixed st)))))
 
 ;; Emit register C-ABI argument setup (parcopy + immediates + Win64 variadic float duplication).
-(def xa-be-x64-emit-c-reg-args (items win64-p nfixed loc-map vmap fr data-map st)
+(def- xa-be-x64-emit-c-reg-args (items win64-p nfixed loc-map vmap fr data-map st)
   (let* ((sp (xa-be-x64-split-c-reg-args items win64-p vmap loc-map nil nil))
          (reg-pairs (car sp))
          (imm-regs (cdr sp))
@@ -1847,7 +1847,7 @@
 ;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
 ;; skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
 ;; does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
-(def xa-be-x64-emit-call-ext (dsts args loc-map vmap fr valtbl data-map st)
+(def- xa-be-x64-emit-call-ext (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
          (cargs (cdr (cdr args)))

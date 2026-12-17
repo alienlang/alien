@@ -7,11 +7,11 @@
 ;;; ============================================================================
 
 ;; Return true if GPR `r` appears as destination or source in register-copy alist `al`.
-(def xa-be-x64-peep-al-has-copy-p (r al)
+(def- xa-be-x64-peep-al-has-copy-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
 
 ;; Tail-recursively remove GPR `r` from copy alist `al`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
-(def xa-be-x64-peep-al-del-copy-loop (r al peer acc)
+(def- xa-be-x64-peep-al-del-copy-loop (r al peer acc)
   (if (null al) acc
     (let ((p (car al)))
       (cond
@@ -29,11 +29,11 @@
   (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al -1 acc)))
 
 ;; Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
-(def xa-be-x64-peep-al-has-and-p (r al)
+(def- xa-be-x64-peep-al-has-and-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (car (cdr (car al))) r)) t) (t (xa-be-x64-peep-al-has-and-p r (cdr al)))))
 
 ;; Tail-recursively filter cached `and`-mask facts involving GPR `r`.
-(def xa-be-x64-peep-al-del-and-loop (r al acc)
+(def- xa-be-x64-peep-al-del-and-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-and-loop r (cdr al) (if (or (fx= (car p) r) (fx= (car (cdr p)) r)) acc (cons p acc))))))
@@ -43,11 +43,11 @@
   (if (and (null acc) (not (xa-be-x64-peep-al-has-and-p r al))) al (xa-be-x64-peep-al-del-and-loop r al acc)))
 
 ;; Return true if any stack-slot cache entry currently maps to GPR `r`.
-(def xa-be-x64-peep-al-has-slot-reg-p (r al)
+(def- xa-be-x64-peep-al-has-slot-reg-p (r al)
   (cond ((null al) nil) ((fx= (cdr (car al)) r) t) (t (xa-be-x64-peep-al-has-slot-reg-p r (cdr al)))))
 
 ;; Tail-recursively filter stack-slot cache entries whose cached value resides in GPR `r`.
-(def xa-be-x64-peep-al-del-slot-reg-loop (r al acc)
+(def- xa-be-x64-peep-al-del-slot-reg-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (if (fx= (cdr p) r) acc (cons p acc))))))
@@ -69,7 +69,7 @@
         (cons (if (fx= (cdr e) r) (cons (car e) p) e) acc)))))
 
 ;; Transfer stack-slot entries cached in `r` to a live copy peer in `cm`, else drop them (zero-alloc when absent).
-(def- xa-be-x64-peep-al-xfer-slot-reg (r cm sm)
+(def xa-be-x64-peep-al-xfer-slot-reg (r cm sm)
   (if (or (null sm) (not (xa-be-x64-peep-al-has-slot-reg-p r sm))) sm
     (let ((p (if (null cm) -1 (xa-be-x64-peep-copy-peer r cm))))
       (if (and (fx>= p 0) (not (fx= p 4)) (not (fx= p 5)))
@@ -85,7 +85,7 @@
   (cond ((null al) nil) ((fx= (car (car al)) off) t) (t (xa-be-x64-peep-al-has-slot-off-p off (cdr al)))))
 
 ;; Tail-recursively filter the stack-slot cache entry for frame offset `off`.
-(def xa-be-x64-peep-al-del-slot-off-loop (off al acc)
+(def- xa-be-x64-peep-al-del-slot-off-loop (off al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-slot-off-loop off (cdr al) (if (fx= (car p) off) acc (cons p acc))))))
@@ -106,7 +106,7 @@
 
 ;; Drops leading local labels that no jump references (fallthrough-only block entries) from an IR suffix
 ;; (`ref-m` is the `(referenced-labels . flag-users)` pair of `xa-be-x64-peep-label-info`).
-(def xa-be-x64-peep-skip-unref-lbls (xs ref-m)
+(def- xa-be-x64-peep-skip-unref-lbls (xs ref-m)
   (if (and (pairp xs) (fx= (car (car xs)) 0)
            (xa-be-x64-peep-local-lbl-p (nth 1 (car xs)))
            (not (has (car ref-m) (nth 1 (car xs)))))
@@ -386,7 +386,7 @@
         (else ins)))))
 
 ;; Preserve a non-nested base flag fact (`cmp-ri`/`cmp-rr`/`test-ri`/`test-rr`) across a flag-free def of GPR `d`.
-(def xa-be-x64-peep-base-flags-on-def (lf d)
+(def- xa-be-x64-peep-base-flags-on-def (lf d)
   (if (or (null lf) (eq (car lf) 'logic)) nil
     (case (car lf)
       ((cmp-ri test-ri) (if (fx= (nth 1 lf) d) nil lf))
@@ -395,7 +395,7 @@
 
 ;; Preserve non-logic `last-flags` (`cmp-ri`/`cmp-rr`/`test-ri`/`test-rr`/`setcc`) across flag-free defs that do not
 ;; modify any compared register; `'logic` is invalidated to preserve existing `test`-after-`mov` expectations.
-(def xa-be-x64-peep-flags-on-def (last-flags d)
+(def- xa-be-x64-peep-flags-on-def (last-flags d)
   (cond
     ((or (null last-flags) (eq (car last-flags) 'logic)) nil)
     ((eq (car last-flags) 'setcc)
@@ -404,7 +404,7 @@
     (t (xa-be-x64-peep-base-flags-on-def last-flags d))))
 
 ;; Upsert `(r . v)` into `const-m`, removing any prior binding for `r` (and skipping rsp/rbp).
-(def xa-be-x64-peep-const-set (r v const-m)
+(def- xa-be-x64-peep-const-set (r v const-m)
   (if (or (fx= r 4) (fx= r 5)) const-m
     (cons (cons r v) (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off r const-m nil)))))
 
@@ -442,7 +442,7 @@
 
 ;; Refine `const-m` along the taken and fallthrough edges of `(5 cc tgt)` using `last-flags` (`cmp-ri`, `test-rr`,
 ;; `logic`, and `setcc+movzx` boolean flags); returns `(cons taken-const-m fall-const-m)`.
-(def xa-be-x64-peep-branch-consts (cc last-flags const-m)
+(def- xa-be-x64-peep-branch-consts (cc last-flags const-m)
   (if (null last-flags)
     (cons const-m const-m)
     (let* ((is-sc (eq (car last-flags) 'setcc))
@@ -489,7 +489,7 @@
 
 ;; Drop a dead `cmp`/`test` immediately at the head of reversed `acc` after folding a statically not-taken `jcc`,
 ;; provided RFLAGS is dead in `r1`.
-(def xa-be-x64-peep-trim-dead-cmp (acc r1 flag-m)
+(def- xa-be-x64-peep-trim-dead-cmp (acc r1 flag-m)
   (if (and (pairp acc)
            (let ((op0 (car (car acc))))
              (or (fx= op0 10) (fx= op0 13) (fx= op0 22) (fx= op0 28)))
@@ -506,13 +506,13 @@
 
 ;; Recognize complete arithmetic flag overwrites and AIR ABI calls/returns/indirect tailcalls, which pass no flags.
 ;; Return true if `op` overwrites RFLAGS without reading it (O(1) jump-table dispatch).
-(def xa-be-x64-peep-flag-sink-p (op)
+(def- xa-be-x64-peep-flag-sink-p (op)
   (case op
     ((9 10 11 12 13 21 22 23 24 25 26 27 28 31 32 33 59 60 69 91 163 266 279 280 281 282) t)
     (else nil)))
 
 ;; Allow straight-line copies and address calculations between a zero and its flag overwrite.
-(def xa-be-x64-peep-flag-transp-p (op)
+(def- xa-be-x64-peep-flag-transp-p (op)
   (case op
     ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 267 56 70 71 245 246 247 248 285 286 287 288
       79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197 261
@@ -552,7 +552,7 @@
         (t nil)))))
 
 ;; Strictly check whether ins1 unconditionally overwrites GPR d without reading d.
-(def xa-be-x64-peep-overwrites-gpr-p (ins1 d)
+(def- xa-be-x64-peep-overwrites-gpr-p (ins1 d)
   (let ((op1 (car ins1)))
     (cond
       ((fx= op1 1) (and (fx= (nth 1 ins1) d) (not (fx= (nth 2 ins1) d))))
@@ -563,7 +563,7 @@
       (t nil))))
 
 ;; Clean up fallthrough jmp/jcc or jcc-over-jmp at the tail of acc immediately before label lbl.
-(def xa-be-x64-peep-trim-acc-lbl (acc lbl)
+(def- xa-be-x64-peep-trim-acc-lbl (acc lbl)
   (if (null acc)
     acc
     (let* ((p0 (car acc))
@@ -632,7 +632,7 @@
       (t nil))))
 
 ;; Retarget an address calculation copied back to its base when the next instruction kills the temporary.
-(def xa-be-x64-peep-fold-lea-copy (ins rest)
+(def- xa-be-x64-peep-fold-lea-copy (ins rest)
   (let* ((mv (car rest))
          (tmp (nth 1 ins))
          (base (nth 2 ins)))
@@ -659,11 +659,11 @@
         (xa-be-x64-peep-al-isect (cdr a1) a2 acc)))))
 
 ;; Extract the back-edge map from a bare map/nil or the peephole configuration vector.
-(def xa-be-x64-peep-cfg-bm (cfg)
+(def- xa-be-x64-peep-cfg-bm (cfg)
   (if (vecp cfg) (vec-ref cfg 0) cfg))
 
 ;; Record `(list copy-m slot-m const-m)` along a forward local edge to `tgt` into `edge-cm` (intersecting on join).
-(def xa-be-x64-peep-record-edge-ex (tgt copy-m slot-m const-m back-m edge-cm)
+(def- xa-be-x64-peep-record-edge-ex (tgt copy-m slot-m const-m back-m edge-cm)
   (let ((bm (xa-be-x64-peep-cfg-bm back-m)))
     (if (or (null bm) (not (xa-be-x64-peep-local-lbl-p tgt)) (has bm tgt))
       edge-cm
@@ -709,7 +709,7 @@
        (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str ")))
 
 ;; Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
-(def xa-be-x64-peep-fold-leasib-load (ins ins1)
+(def- xa-be-x64-peep-fold-leasib-load (ins ins1)
   (let* ((r (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (sc (nth 4 ins)) (op1 (car ins1))
          (sop (cond ((and (fx= op1 2) (fx= sc 3)) 44) ((and (fx= op1 2) (fx= sc 0)) 187)
                     ((and (fx= op1 135) (fx= sc 2)) 42) ((and (fx= op1 135) (fx= sc 0)) 247) ((and (fx= op1 261) (fx= sc 2)) 120)
@@ -810,7 +810,7 @@
       (t nil))))
 
 ;; Dispatch remaining (less-common) opcode arms of `xa-be-x64-peep-run-ex` to keep the main dispatcher under 150 LOC.
-(def xa-be-x64-peep-run-ex-tail (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-run-ex-tail (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (case op
     (3
      (let ((base (cadr ins)) (off (nth 2 ins)) (r (nth 3 ins)))
@@ -967,13 +967,13 @@
       (and (fx= op 136) (fx>= w 32))))
 
 ;; True when GPR `d` is neither a multi-value return register (rax/rcx/rdx/r8) nor callee-saved/frame/stack reg.
-(def- xa-be-x64-peep-dead-at-ret-p (d)
+(def xa-be-x64-peep-dead-at-ret-p (d)
   (and (not (fx= d 0)) (not (fx= d 1)) (not (fx= d 2)) (not (fx= d 8))
        (not (fx= d 3)) (not (fx= d 4)) (not (fx= d 5))
        (not (fx= d 12)) (not (fx= d 13)) (not (fx= d 14)) (not (fx= d 15))))
 
 ;; True when GPR `d` is immediately dead (overwritten without being read, or function returns with d dead) in `xs`.
-(def- xa-be-x64-peep-dead-after-p (d xs (fuel i64))
+(def xa-be-x64-peep-dead-after-p (d xs (fuel i64))
   (if (or (null xs) (fx<= fuel 0))
     nil
     (let* ((ins (car xs)) (op (car ins)))
@@ -1048,7 +1048,7 @@
          (t nil))))))
 
 ;; `(145 w d s)` arm: drop redundant movsx before narrow stores (or 8-bit `and 255`) by forwarding `s` directly.
-(def xa-be-x64-peep-arm-145 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-arm-145 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((w (cadr ins)) (d (nth 2 ins)) (s (nth 3 ins))
          (sk (xa-be-x64-peep-145-skip w d s r1 acc ref-m)))
     (cond
@@ -1203,7 +1203,7 @@
         (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))))
 
 ;; Continuation of `xa-be-x64-peep-run-ex-tail`: remaining opcode arms.
-(def xa-be-x64-peep-run-ex-tail-b (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-run-ex-tail-b (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (case op
     (76
      (let* ((d (nth 2 ins))
@@ -1352,7 +1352,7 @@
     (else (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p nil nil nil nil nil back-m edge-cm (cons ins acc)))))
 
 ;; `(0 lbl)` arm: drop unreferenced local labels and refresh alias/const/slot state at join points from edge records.
-(def xa-be-x64-peep-arm-0 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-arm-0 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((lbl (cadr ins))
          (fall-p (and (pairp acc)
                       (let ((pop (car (car acc))))
@@ -1514,7 +1514,7 @@
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
 ;; `(2 r base off)` load arm.
-(def xa-be-x64-peep-arm-2 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-arm-2 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((r (cadr ins)) (base (nth 2 ins)) (off (nth 3 ins))
          (sp-p (and (fx= base 5) (fx< off 0) (fx>= off safe-slot-min)))
          (cached (if (and sp-p (not (null slot-m))) (xa-air-ra-alist-get-int off slot-m) nil)))
@@ -1580,7 +1580,7 @@
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m fl-km last-flags back-m ecm1 (cons ins acc))))))))))
 
 ;; `(14 d base disp)` lea-disp arm.
-(def xa-be-x64-peep-arm-14 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-arm-14 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let ((folded (if (pairp r1)
                   (or (xa-be-x64-peep-fold-lea-copy ins r1)
                       (xa-be-x64-peep-fold-lea-load ins (car r1)))
@@ -1660,7 +1660,7 @@
 
 ;; Bail out of unref-label skipping whenever `ir` contains any jump table (47), RIP-relative/address-taken label
 ;; reference (15/16/17/180), or debug location anchor (50).
-(def- xa-be-x64-pp-has-indirect-lbl-p (xs)
+(def xa-be-x64-pp-has-indirect-lbl-p (xs)
   (cond ((null xs) nil)
         ((let ((op (car (car xs))))
            (or (fx= op 47) (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 180) (fx= op 50))) t)
@@ -2075,7 +2075,7 @@
        (t nil)))
     (else nil)))
 
-(def xa-be-x64-pp-try-r2-ex3 (ins r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
+(def- xa-be-x64-pp-try-r2-ex3 (ins r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (let ((op (car ins)))
     (case op
       ((4 22 43 136)
@@ -2200,7 +2200,7 @@
 (def- xa-be-x64-pp-scg-ok-p (ins (c i64))
   (and (pairp ins) (member (car ins) '(1 2 3 4 14 135 136 148)) (not (member c (cdr ins)))))
 
-(def xa-be-x64-pp-try-r2-ex (ins r1 lt-m ref-m no-mv-ret-p)
+(def- xa-be-x64-pp-try-r2-ex (ins r1 lt-m ref-m no-mv-ret-p)
   (xa-be-x64-pp-try-r2-ex3 ins r1 lt-m ref-m nil nil 0 no-mv-ret-p))
 
 (def xa-be-x64-pp-try-r2 (ins r1 lt-m no-mv-ret-p)
@@ -2362,7 +2362,7 @@
            (t nil))))))
 
 ;; Standalone R2 post-liveness micro-peephole loop; tracks `chg` so `xa-be-x64-pp-r2-pass` preserves pointer identity when unchanged.
-(def xa-be-x64-pp-r2-loop-ex3 (xs lt-m ref-m st32-m lpos-m (cur-i i64) single-ret-p acc chg)
+(def- xa-be-x64-pp-r2-loop-ex3 (xs lt-m ref-m st32-m lpos-m (cur-i i64) single-ret-p acc chg)
   (if (null xs) (cons (if chg (reverse acc) nil) chg)
     (let* ((ins (car xs)) (r1 (cdr xs))
            (dead-sc (and (fx= (car ins) 140) (pairp r1) (fx= (car (car r1)) 141)

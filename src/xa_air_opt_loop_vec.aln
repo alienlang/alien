@@ -2962,7 +2962,7 @@
 (def xa-air-opt-lv-ilog2 (d (k i64)) (if (< d 2) k (xa-air-opt-lv-ilog2 (/ d 2) (fx+ k 1))))
 
 ;; Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
-(def- xa-air-opt-lv-match-srem (rem cx)
+(def xa-air-opt-lv-match-srem (rem cx)
   (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3))
          (as (if (and (xa-air-opt-licm-var-p rem) (equal (xa-air-opt-loop-def-op rem fx) "l.sub"))
                (xa-air-opt-loop-def-args rem fx) nil)))

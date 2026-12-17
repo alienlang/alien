@@ -3,7 +3,7 @@
 
 ;; Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
 ;; its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
-(def xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
+(def- xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
   (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
     (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
 
@@ -826,7 +826,7 @@
            uvset erase-uv rem))))))
 
 ;; Explicit-stack walk classifying occurrences of `uid` in `pt` against actual `at`: 0 none, 1 all bottom, 2 value.
-(def xa-gtyp-occ-bot-loop (stk uid subst st)
+(def- xa-gtyp-occ-bot-loop (stk uid subst st)
   (if (or (null stk) (fx= st 2)) st
     (let* ((pt (car (car stk))) (at (cdr (car stk))) (rem (cdr stk)))
       (if (not (pairp pt))
@@ -1067,7 +1067,7 @@
 
 ;; Pre-checks that every closed-union member in `ms` is concrete (not `any` or an open `uv`) and fits a fresh
 ;; instantiation of the 1-arg generic callee described by cons `spec`, without side effects on failure.
-(def xa-gtyp-gen-union-fits-p (ms spec dyn)
+(def- xa-gtyp-gen-union-fits-p (ms spec dyn)
   (if (null ms)
     t
     (let ((dm (xa-gtyp-deref (car ms) (car dyn))))

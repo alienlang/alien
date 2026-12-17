@@ -2561,7 +2561,7 @@
     (t (xa-be-a64-ev-next-run (cdr hs) bid s))))
 
 ;; True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
-(def- xa-be-a64-ev-writes-p (ins loc)
+(def xa-be-a64-ev-writes-p (ins loc)
   (let ((ds (xa-be-a64-ev-dst-regs ins))) (and (pairp ds) (or (equal loc "") (not (null (member loc ds)))))))
 
 ;; Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single

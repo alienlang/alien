@@ -23,7 +23,7 @@
         (xa-air-rt-reg-entry-aliases (cdr aliases) arity acc)))))
 
 ;; Inserts each entry-alias symbol into the (label nil arity) dispatch map.
-(def xa-air-rt-reg-entry-names (names arity acc)
+(def- xa-air-rt-reg-entry-names (names arity acc)
   (if (null names)
     acc
     (let ((s (str (car names))))
@@ -44,7 +44,7 @@
 
 ;; Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
 ;; prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
-(def xa-air-rt-full-data-forms ()
+(def- xa-air-rt-full-data-forms ()
   (xa-air-rt-full-data-forms-pal (xa-air-rt-pal-data)))
 
 ;; `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
@@ -99,14 +99,14 @@
     (xa-air-rt-add-tramp-flat s 0 (len s) m)))
 
 ;; True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
-(def xa-air-rt-target-x64-sysv-p (target)
+(def- xa-air-rt-target-x64-sysv-p (target)
   (let ((ch (xa-air-rt-target-chain target)))
     (and (not (null (xa-air-rt-in-list-p "x86-64" ch)))
          (null (xa-air-rt-in-list-p "windows" ch)))))
 
 ;; True when `target` is a non-Apple, non-Windows, non-freestanding AArch64 target whose backend substitutes the
 ;; hand-written AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
-(def xa-air-rt-target-a64-hw-aead-p (target)
+(def- xa-air-rt-target-a64-hw-aead-p (target)
   (let ((ch (xa-air-rt-target-chain target)))
     (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
       (null (xa-air-rt-in-list-p "windows" ch))
@@ -114,7 +114,7 @@
       (not (xa-air-rt-target-apple-p target)))))
 
 ;; True when `target` is an Apple arm64 target (macOS, iOS, or iOS Simulator) with mandatory ARMv8.0-Crypto AEAD.
-(def xa-air-rt-target-apple-a64-p (target)
+(def- xa-air-rt-target-apple-a64-p (target)
   (let ((ch (xa-air-rt-target-chain target)))
     (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
          (xa-air-rt-target-apple-p target))))
@@ -203,7 +203,7 @@
   (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms-lazy) (map))))
 
 ;; Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
-(def xa-air-rt-bclo-add-specs (specs m)
+(def- xa-air-rt-bclo-add-specs (specs m)
   (if (null specs)
     m
     (let* ((sp (car specs))
@@ -265,7 +265,7 @@
     (t nil)))
 
 ;; Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
-(def xa-air-rt-new-bclo-p (lbl tbl seen)
+(def- xa-air-rt-new-bclo-p (lbl tbl seen)
   (and (fx>= (len lbl) 7) (fx= (char-code-at lbl 0) 114) (string-eq-at lbl 0 "rt_clo_")
        (xa-sb-has-p lbl tbl) (not (xa-sb-has-p lbl seen))))
 
@@ -291,7 +291,7 @@
 
 ;; Walks a list spine and deferred work stack without allocating cons cells for list traversal or 2-element AIR
 ;; operands, preserving exact left-to-right pair order and right-to-left vector element order with compact code.
-(def xa-air-rt-scan-list-bclos (xs stk tbl seen acc)
+(def- xa-air-rt-scan-list-bclos (xs stk tbl seen acc)
   (cond
     ((null xs)
      (if (null stk)
@@ -339,7 +339,7 @@
   (xa-air-rt-scan-list-bclos stk nil tbl seen acc))
 
 ;; Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
-(def xa-air-rt-collect-insts-bclos (insts i n tbl seen acc)
+(def- xa-air-rt-collect-insts-bclos (insts i n tbl seen acc)
   (if (fx>= i n)
     (cons seen acc)
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -411,7 +411,7 @@
     (t "rt_err_type")))
 
 ;; Adds both the underlying builtin function and rt_clo_* label referenced by an h.clo.new callee.
-(def xa-air-rt-shake-add-clo-ref (cname acc)
+(def- xa-air-rt-shake-add-clo-ref (cname acc)
   (let* ((subnm (if (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__xa_b_"))
                   (sub cname 7 (len cname))
                   cname))
@@ -540,7 +540,7 @@
   (xa-air-rt-shake-fn-refs-inst-opts ins t acc))
 
 ;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
-(def xa-air-rt-shake-fn-refs-term (tm acc)
+(def- xa-air-rt-shake-fn-refs-term (tm acc)
   (if (null tm)
     acc
     (let* ((op0 (xa-air-term-op tm))
@@ -576,10 +576,6 @@
     acc
     (xa-air-rt-shake-scan-insts-opts insts (fx+ i 1) n fpx-soft-p
       (xa-air-rt-shake-fn-refs-inst-opts (xa-air-v-inst-at insts i) fpx-soft-p acc))))
-
-;; Collects runtime routine references across all instructions in a basic block.
-(def xa-air-rt-shake-scan-insts (insts i n acc)
-  (xa-air-rt-shake-scan-insts-opts insts i n t acc))
 
 ;; Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`.
 (def- xa-air-rt-shake-scan-blks-opts (blks i n fpx-soft-p acc)
@@ -712,7 +708,7 @@
 ;; Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
 ;; Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
 ;; explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
-(def xa-air-rt-qflags-to-roots (flags f64-p acc)
+(def- xa-air-rt-qflags-to-roots (flags f64-p acc)
   (let* ((a00 (if (not (fx= (fxand flags 32) 0)) (cons "rt_f64_box" acc) acc))
          (a0 (if (not (fx= (fxand flags 1) 0)) (cons (if f64-p "rt_b_f64" "rt_f64_box") a00) a00))
          (a1 (if (not (fx= (fxand flags 2) 0)) (cons "rt_cstr_to_num" a0) a0))
@@ -807,7 +803,7 @@
     (t (xa-air-rt-scan-fns-immf-p (cdr fns)))))
 
 ;; Maps each (entry ...) alias label back to its canonical defining routine name.
-(def xa-air-rt-shake-collect-entry-names (names canon alias-m)
+(def- xa-air-rt-shake-collect-entry-names (names canon alias-m)
   (if (null names)
     alias-m
     (xa-air-rt-shake-collect-entry-names (cdr names) canon
@@ -824,7 +820,7 @@
         (xa-air-rt-shake-reg-attr-aliases (cdr attrs) canon alias-m)))))
 
 ;; Enqueues only initializer expressions from let/let* bindings during raw AST dependency scanning.
-(def xa-air-rt-raw-push-let-inits (bs stk)
+(def- xa-air-rt-raw-push-let-inits (bs stk)
   (if (null bs)
     stk
     (let ((b (car bs)))
@@ -1138,13 +1134,13 @@
 
 ;; Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
 ;; 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
-(def- xa-air-rt-no-flt-elf-alts ()
+(def xa-air-rt-no-flt-elf-alts ()
   (cons '("rt_b_f64" . "rt_lib_stop_threads_nopar")
     (cons '("rt_f64_parse_str" . "rt_lib_stop_threads_nopar")
       (cons '("rt_f64_box" . "rt_lib_stop_threads_nopar") (xa-air-rt-no-flt-except-parse-alts)))))
 
 ;; Closed-world static-ELF aliases for programs with no reachable `future`/`force` (`!fut-p`).
-(def- xa-air-rt-no-fut-elf-alts ()
+(def xa-air-rt-no-fut-elf-alts ()
   '(("rt_w1s_fut_weak_sweep" . "rt_lib_actor_detach_nopar")
     ("rt_w1s_fut_weak_release_all" . "rt_lib_actor_detach_nopar")
     ("rt_w2p_fut_drain_dead" . "rt_lib_actor_detach_nopar")
@@ -1162,7 +1158,7 @@
     ("rt_w1s_arena_grow" . "rt_pal_futex_table_init")))
 
 ;; Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
-(def- xa-air-rt-cli-min-elf-alts ()
+(def xa-air-rt-cli-min-elf-alts ()
   (cons '("rt_b_vec" . "rt_pal_futex_table_init")
     (cons '("rt_w1s_file_str_storage" . "rt_pal_futex_table_init")
       (xa-air-rt-no-arena-elf-alts))))
@@ -1194,11 +1190,11 @@
     (t (xa-air-rt-refs-use-apply-p (cdr refs)))))
 
 ;; True when substring `pat` occurs anywhere in string `s`.
-(def- xa-air-rt-diet-has-sub-p (s pat)
+(def xa-air-rt-diet-has-sub-p (s pat)
   (fx>= (string-find s pat 0) 0))
 
 ;; Accumulate lower 8 capability bits (flt, fut, f64v, f32v, i64v, i32v, u8v, slice) for symbol `nm`.
-(def- xa-air-rt-diet-ref-bits-lo (nm bits)
+(def xa-air-rt-diet-ref-bits-lo (nm bits)
   (let* ((b0 (if (or (xa-air-rt-diet-has-sub-p nm "f64") (xa-air-rt-diet-has-sub-p nm "f32")
                      (xa-air-rt-diet-has-sub-p nm "f16") (xa-air-rt-diet-has-sub-p nm "ryu")
                      (xa-air-rt-diet-has-sub-p nm "parse_lisp")

@@ -646,10 +646,6 @@
            (lbl (xa-be-x64-leaf-first-lbl ir)))
       (xa-be-x64-leaf-index (cdr funcs) (cdr irs) (if (stringp lbl) (put m lbl (cons (car funcs) ir)) m)))))
 
-;; Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
-;; export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
-(def- xa-be-x64-emit-export-c-tramps-loop-opt (exps lib-pfx td fn-lbl-map idx out-p acc)
-  (xa-be-x64-emit-export-c-tramps-loop-opt2 exps lib-pfx td fn-lbl-map idx out-p nil nil acc))
 (def- xa-be-x64-emit-export-c-tramps-loop-opt2 (exps lib-pfx td fn-lbl-map idx out-p used-out-p align-p acc)
   (if (null exps)
     (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
@@ -2144,16 +2140,22 @@
     (let ((o (car ops)))
       (xa-sbx-rrs zmm-p (cdr ops)
         (if (numberp (car o)) (xa-sbx-rrk zmm-p (car o) (cadr o) (nth 2 o) (nth 3 o) (nth 4 o) (nth 5 o) (nth 6 o) (if (> (length o) 7) (nth 7 o) 0) acc) (xa-sbx-raw (cdr o) acc))))))
+;; Resolve register slot `x` against register base `base` (`100..105` -> `base + x - 100`).
+(def- xa-sbx-rb (base x) (if (fx>= x 100) (fx+ base (fx- x 100)) x))
 ;; Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
-(def- xa-sbx-rr-str (zmm-p s i n acc)
+(def- xa-sbx-rr-str (zmm-p base s i n acc)
   (if (fx>= i n) acc
     (let* ((sc (string-find s ";" i)) (e (if (fx< sc 0) n sc))
            (acc2 (if (fx= (at s i) 114) (xa-sbx-raw (xa-sbx-ints s (fx+ i 2) e nil) acc)
                    (let* ((o (xa-sbx-ints s i e nil)) (ol (length o)))
-                     (xa-sbx-rrk zmm-p (car o) (cadr o) (nth 2 o) (nth 3 o) (nth 4 o) (nth 5 o) (if (> ol 6) (nth 6 o) -1) (if (> ol 7) (nth 7 o) 0) acc)))))
-      (xa-sbx-rr-str zmm-p s (fx+ e 1) n acc2))))
+                     (xa-sbx-rrk zmm-p (car o) (cadr o) (xa-sbx-rb base (nth 2 o)) (nth 3 o)
+                       (xa-sbx-rb base (nth 4 o)) (xa-sbx-rb base (nth 5 o))
+                       (if (> ol 6) (nth 6 o) -1) (if (> ol 7) (nth 7 o) 0) acc)))))
+      (xa-sbx-rr-str zmm-p base s (fx+ e 1) n acc2))))
 ;; Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
-(def- xa-sbx-rs (zmm-p s acc) (xa-sbx-rr-str zmm-p s 0 (len s) acc))
+(def- xa-sbx-rs (zmm-p s acc) (xa-sbx-rr-str zmm-p 0 s 0 (len s) acc))
+;; Emit semicolon-delimited EVEX/VEX instruction string `s` with base-relative registers `100+k` -> `base+k`.
+(def- xa-sbx-rsb (zmm-p base s acc) (xa-sbx-rr-str zmm-p base s 0 (len s) acc))
 ;; Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
 (def- xa-sbx-mem (zmm-p store-p reg base disp64 acc)
   (let* ((opc (if store-p 127 111)) (m (+ (if (> disp64 0) 64 0) (* (mod reg 8) 8) (mod base 8)))
@@ -2172,31 +2174,41 @@
 (def- xa-sbx-load-tbl (dst s acc) (xa-sbx-mem t nil dst 4 0 (xa-sbx-tbl-st (xa-sbx-ints s 0 (len s) nil) 0 acc)))
 ;; Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
 (def- xa-sbx-mulhi (zmm-p dst src mulr sh t0 t1 acc)
-  (if zmm-p
-    (let ((a0 (xa-sbx-rrs t (list (list 1 0 0 112 t1 src 245) (list 1 1 src 244 t0 mulr -1) (list 1 1 t1 244 t1 mulr -1) (list 1 1 t0 115 2 t0 32) (list 1 0 0 111 t0 t1 -1 5)) acc)))
-      (if (= sh 32) (xa-sbx-rr t 1 0 0 111 dst t0 -1 a0) (xa-sbx-rr t 1 0 dst 114 2 t0 (- sh 32) a0)))
-    (xa-sbx-rrs nil (list (list 1 0 0 112 t1 src 245) (list 1 1 src 244 t0 mulr -1) (list 1 1 t1 244 t1 mulr -1) (list 1 1 t0 115 2 t0 sh) (list 1 1 t1 115 2 t1 sh) (list 1 1 t1 115 6 t1 32) (list 1 0 t0 235 dst t1 -1)) acc)))
+  (let* ((a0 (xa-sbx-rr zmm-p 1 0 0 112 t1 src 245 acc))
+         (a1 (xa-sbx-rr zmm-p 1 1 src 244 t0 mulr -1 a0))
+         (a2 (xa-sbx-rr zmm-p 1 1 t1 244 t1 mulr -1 a1)))
+    (if zmm-p
+      (let* ((a3 (xa-sbx-rr t 1 1 t0 115 2 t0 32 a2))
+             (a4 (xa-sbx-rrk t 1 0 0 111 t0 t1 -1 5 a3)))
+        (if (= sh 32) (xa-sbx-rr t 1 0 0 111 dst t0 -1 a4) (xa-sbx-rr t 1 0 dst 114 2 t0 (- sh 32) a4)))
+      (->> a2 (xa-sbx-rr nil 1 1 t0 115 2 t0 sh) (xa-sbx-rr nil 1 1 t1 115 2 t1 sh)
+        (xa-sbx-rr nil 1 1 t1 115 6 t1 32) (xa-sbx-rr nil 1 0 t0 235 dst t1 -1)))))
 ;; Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
 (def- xa-sbx-hmax (zmm-p vreg l-lp acc)
   (xa-asm (xa-sbx-mem zmm-p t vreg 4 0 acc) (xor-rr 0 0) (mov-ri 10 0) (label l-lp) (add-rr 10 4) (mov-rm32 11 10 0) (sub-rr 10 4) (cmp-rr 11 0) (cmovcc "a" 0 11) (add-ri 10 4) (cmp-ri 10 (if zmm-p 64 32)) (jcc "b" l-lp)))
-;; Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
-(def- xa-sbx-d2p-fast (zmm-p b0 b1 b2 b3 b4 acc)
-  (let* ((a0 (if zmm-p (xa-sbx-raws "197 196 69 249" (xa-sbx-rrs t (list (list 1 0 b0 254 b4 29 -1) (list 3 0 b4 30 1 30 6)) acc)) acc))
-         (a0 (xa-sbx-rrs zmm-p (list (list 1 0 b0 114 6 b0 2) (list 1 0 b0 254 b0 8 -1)) a0))
-         (a1 (->> a0 (xa-sbx-mulhi zmm-p b1 b0 9 42 b2 b3) (xa-sbx-rrs zmm-p (list (list 2 0 b1 64 b2 10 -1) (list 1 0 b0 250 b0 b2 -1) (list 1 0 b0 235 b0 7 -1)))
-               (xa-sbx-mulhi zmm-p b2 b0 11 32 b3 b4) (xa-sbx-rrs zmm-p (list (list 2 0 b2 64 b3 12 -1) (list 1 0 b0 250 b0 b3 -1) (list 1 0 b0 114 2 b0 2))))))
-    (if zmm-p
-      (xa-sbx-rrs t (list (list 3 0 b0 30 2 15 6) (list 2 0 b0 64 b3 13 -1) (list 1 0 b3 254 b3 14 -1) (list 1 0 b3 114 2 b3 16) (list 2 0 b3 54 b4 25 -1) (list 1 0 b0 250 b0 b4 -1) (list 2 0 b1 64 b1 6 -1) (list 1 0 b1 254 b1 b2 -1) (list 1 0 b1 254 b1 28 -1 2) (list 1 0 b1 250 b1 27 -1) (list 1 0 b3 250 b3 26 -1 2) (list 1 0 b1 114 6 b1 9) (list 1 0 b3 114 6 b3 5) (list 3 0 b3 37 b0 b1 254)) a1)
-      (xa-sbx-rrs nil (list (list 2 0 b0 64 b0 13 -1) (list 1 0 b0 254 b0 14 -1) (list 1 0 b3 114 2 b0 16) (list 1 0 b0 114 6 b0 16) (list 1 0 b0 114 2 b0 16) (list 2 0 b0 64 b0 15 -1) (list 1 0 b0 114 2 b0 26) (list 1 0 b4 114 2 7 1) (list 1 0 b0 254 b0 b4 -1) (list 1 0 b3 254 b4 7 -1) (list 1 0 b4 114 2 b4 4) (list 2 0 b1 64 b1 6 -1) (list 1 0 b1 254 b1 b2 -1) (list 1 0 b1 254 b1 b4 -1) (list 1 0 b2 114 6 6 5) (list 1 0 b1 250 b1 b2 -1) (list 1 0 b2 114 6 b4 3) (list 1 0 b4 114 6 b4 2) (list 1 0 b2 254 b2 b4 -1) (list 1 0 b3 250 b3 b2 -1) (list 1 0 b1 114 6 b1 9) (list 1 0 b3 114 6 b3 5) (list 1 0 b1 235 b1 b3 -1) (list 1 0 b1 235 b0 b0 -1)) a1))))
-;; Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
-(def- xa-sbx-p2d-zmm-step (b0 b1 b2 b3 b4 b5 acc)
-  (xa-sbx-rrs t (list (list 1 0 b0 219 b5 10 -1) (list 3 0 b5 30 1 11 0) (list 'r 197 204 69 241) (list 1 0 b1 114 4 b0 9) (list 1 0 b2 114 2 b0 5) (list 1 0 b2 219 b2 6 -1) (list 1 0 b0 219 b0 7 -1) (list 1 0 b1 254 b5 16 -1) (list 3 0 b5 30 1 15 6) (list 2 0 b2 54 b4 17 -1) (list 1 0 b0 250 b5 18 -1) (list 3 0 b5 30 2 b4 5) (list 'r 197 196 69 249 197 196 69 250) (list 2 0 b2 54 b3 29 -1) (list 3 0 b2 30 2 14 1) (list 1 0 b1 250 b1 18 -1 2) (list 1 0 b1 254 b1 8 -1) (list 1 0 b4 114 2 b1 2) (list 2 0 b4 64 b5 9 -1) (list 1 0 b5 114 2 b5 21) (list 1 0 b4 250 b4 b5 -1) (list 1 0 b5 114 2 b5 2) (list 1 0 b4 254 b4 b5 -1) (list 2 0 b1 64 b1 12 -1) (list 1 0 b1 254 b1 b4 -1) (list 1 0 b3 254 b3 b0 -1) (list 1 0 b1 254 b0 b3 -1) (list 1 0 b0 250 b0 13 -1)) acc))
+;; Emit one Neri-Schneider `days -> packed` vector step using 5 consecutive vector regs `b0..b0+4`
+;; (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+(def- xa-sbx-d2p-fast (zmm-p b0 acc)
+  (let* ((a0 (if zmm-p (xa-sbx-rsb t b0 "1 0 100 254 104 29;3 0 104 30 1 30 6;r 197 196 69 249" acc) acc))
+         (a1 (->> (xa-sbx-rsb zmm-p b0 "1 0 100 114 6 100 2;1 0 100 254 100 8" a0)
+               (xa-sbx-mulhi zmm-p (fx+ b0 1) b0 9 42 (fx+ b0 2) (fx+ b0 3))
+               (xa-sbx-rsb zmm-p b0 "2 0 101 64 102 10;1 0 100 250 100 102;1 0 100 235 100 7")
+               (xa-sbx-mulhi zmm-p (fx+ b0 2) b0 11 32 (fx+ b0 3) (fx+ b0 4))
+               (xa-sbx-rsb zmm-p b0 "2 0 102 64 103 12;1 0 100 250 100 103;1 0 100 114 2 100 2"))))
+    (xa-sbx-rsb zmm-p b0
+      (if zmm-p
+        "3 0 100 30 2 15 6;2 0 100 64 103 13;1 0 103 254 103 14;1 0 103 114 2 103 16;2 0 103 54 104 25;1 0 100 250 100 104;2 0 101 64 101 6;1 0 101 254 101 102;1 0 101 254 101 28 -1 2;1 0 101 250 101 27;1 0 103 250 103 26 -1 2;1 0 101 114 6 101 9;1 0 103 114 6 103 5;3 0 103 37 100 101 254"
+        "2 0 100 64 100 13;1 0 100 254 100 14;1 0 103 114 2 100 16;1 0 100 114 6 100 16;1 0 100 114 2 100 16;2 0 100 64 100 15;1 0 100 114 2 100 26;1 0 104 114 2 7 1;1 0 100 254 100 104;1 0 103 254 104 7;1 0 104 114 2 104 4;2 0 101 64 101 6;1 0 101 254 101 102;1 0 101 254 101 104;1 0 102 114 6 6 5;1 0 101 250 101 102;1 0 102 114 6 104 3;1 0 104 114 6 104 2;1 0 102 254 102 104;1 0 103 250 103 102;1 0 101 114 6 101 9;1 0 103 114 6 103 5;1 0 101 235 101 103;1 0 101 235 100 100")
+      a1)))
+;; Emit one 16-lane AVX-512 `packed -> days` step using 6 consecutive vector regs `b0..b0+5` and Feb-29 flag `k6`.
+(def- xa-sbx-p2d-zmm-step (b0 acc)
+  (xa-sbx-rsb t b0 "1 0 100 219 105 10;3 0 105 30 1 11 0;r 197 204 69 241;1 0 101 114 4 100 9;1 0 102 114 2 100 5;1 0 102 219 102 6;1 0 100 219 100 7;1 0 101 254 105 16;3 0 105 30 1 15 6;2 0 102 54 104 17;1 0 100 250 105 18;3 0 105 30 2 104 5;r 197 196 69 249 197 196 69 250;2 0 102 54 103 29;3 0 102 30 2 14 1;1 0 101 250 101 18 -1 2;1 0 101 254 101 8;1 0 104 114 2 101 2;2 0 104 64 105 9;1 0 105 114 2 105 21;1 0 104 250 104 105;1 0 105 114 2 105 2;1 0 104 254 104 105;2 0 101 64 101 12;1 0 101 254 101 104;1 0 103 254 103 100;1 0 101 254 100 103;1 0 100 250 100 13" acc))
 ;; Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
 (def- xa-sbx-p2d-arm (zmm-p lb acc)
   (if zmm-p
     (let* ((a0 (->> (xa-asm acc (label (+ lb 5)) (cmp-ri 7 1) (jcc "ne" (+ lb 10)) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8)) (xa-sbx-raws "197 196 71 255") (xa-sbx-load-tbl 17 "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0") (xa-sbx-load-tbl 29 "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0") (xa-sbx-bcasts t "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1")))
-           (a1 (xa-asm (->> (xa-asm (->> (xa-asm a0 (label (+ lb 6)) (cmp-ri 9 32) (jcc "b" (+ lb 7))) (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-mem t nil 23 10 1) (xa-sbx-p2d-zmm-step 0 1 2 3 4 5) (xa-sbx-p2d-zmm-step 23 24 25 26 27 28) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 92)) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 23 11 1)) (add-ri 10 128) (add-ri 11 128) (sub-ri 9 32) (jcc "ne" (+ lb 6)) (label (+ lb 7)) (cmp-ri 9 0) (jcc "e" (+ lb 8))))
-           (a2 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (xa-sbx-mem t t 0 11 0 (xa-asm (->> a1 (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-p2d-zmm-step 0 1 2 3 4 5) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 93))) (label (+ lb 8)))) (jcc "ne" 98) (jmp 99))))
+           (a1 (xa-asm (->> (xa-asm (->> (xa-asm a0 (label (+ lb 6)) (cmp-ri 9 32) (jcc "b" (+ lb 7))) (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-mem t nil 23 10 1) (xa-sbx-p2d-zmm-step 0) (xa-sbx-p2d-zmm-step 23) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 92)) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 23 11 1)) (add-ri 10 128) (add-ri 11 128) (sub-ri 9 32) (jcc "ne" (+ lb 6)) (label (+ lb 7)) (cmp-ri 9 0) (jcc "e" (+ lb 8))))
+           (a2 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (xa-sbx-mem t t 0 11 0 (xa-asm (->> a1 (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-p2d-zmm-step 0) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 93))) (label (+ lb 8)))) (jcc "ne" 98) (jmp 99))))
       (xa-asm a2 (label 91) (mov-ri 1 32) (cmp-rr 9 1) (cmovcc "b" 1 9) (shl-ri 1 2) (mov-rr 0 10) (add-rr 1 10) (label 94) (movsxd-rm32 7 0 0) (and-ri 7 511) (cmp-ri 7 93) (jcc "b" 95) (cmp-ri 7 95) (jcc "a" 95) (cmp-ri 7 93) (jcc "ne" 98) (movsxd-rm32 7 0 0) (sar-ri 7 9) (add-ri 7 3200) (test-ri 7 3) (jcc "ne" 98) (mov-rr 2 7) (shr-ri 2 2) (imul-rri 2 2 83887) (shr-ri 2 21) (mov-rr 6 2) (imul-rri 6 6 100) (cmp-rr 6 7) (jcc "ne" 95) (test-ri 2 3) (jcc "ne" 98) (label 95) (add-ri 0 4) (cmp-rr 0 1) (jcc "b" 94) (mov-ri 7 1) (cmp-ri 9 32) (jcc "ae" 92) (jmp 93)))
     (let* ((a0 (xa-sbx-bcasts nil "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14" (xa-asm acc (label (+ lb 5)) (cmp-ri 7 1) (jcc "ne" (+ lb 10)) (mov-rr 10 2) (mov-rr 9 8))))
            (a1 (xa-asm (xa-sbx-rs nil "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0" (xa-sbx-mem nil nil 0 10 0 (xa-asm a0 (label (+ lb 6))))) (add-ri 10 32) (sub-ri 9 8) (jcc "ne" (+ lb 6))))
@@ -2216,15 +2228,15 @@
                             (xa-sbx-raws "197 248 146 232 197 196 71 255") (xa-sbx-load-tbl 25 "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0")
                             (xa-sbx-bcasts t "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275")))
                       (z1 (xa-asm (->> (xa-asm z0 (label (+ lb 1)) (cmp-ri 9 32) (jcc "b" (+ lb 3))) (xa-sbx-mem t nil 0 10 0) (xa-sbx-mem t nil 16 10 1)
-                                    (xa-sbx-d2p-fast t 0 1 2 3 4) (xa-sbx-d2p-fast t 16 17 18 19 20) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 16 11 1))
+                                    (xa-sbx-d2p-fast t 0) (xa-sbx-d2p-fast t 16) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 16 11 1))
                             (add-ri 10 128) (add-ri 11 128) (sub-ri 9 32) (jcc "ne" (+ lb 1)) (label (+ lb 3)) (cmp-ri 9 0) (jcc "e" (+ lb 4)))))
-                 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (->> z1 (xa-sbx-mem t nil 0 10 0) (xa-sbx-d2p-fast t 0 1 2 3 4) (xa-sbx-mem t t 0 11 0)) (label (+ lb 4)))) (jcc "ne" 98) (jmp 99)))
+                 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (->> z1 (xa-sbx-mem t nil 0 10 0) (xa-sbx-d2p-fast t 0) (xa-sbx-mem t t 0 11 0)) (label (+ lb 4)))) (jcc "ne" 98) (jmp 99)))
                (let* ((y1 (xa-asm (xa-sbx-rs nil "1 0 0 254 0 1;2 0 2 63 2 0"
                             (xa-sbx-mem nil nil 0 10 0 (xa-asm (xa-sbx-bcasts nil "1 1887938 2 0" (xa-asm acc (label lb) (cmp-ri 7 0) (jcc "ne" (+ lb 5)) (mov-rr 10 2) (mov-rr 9 8))) (label (+ lb 1)))))
                             (add-ri 10 32) (sub-ri 9 8) (jcc "ne" (+ lb 1))))
                       (y2 (xa-sbx-bcasts nil "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345"
                             (xa-asm (xa-sbx-hmax nil 2 (+ lb 2) y1) (mov-ri 11 74217275) (cmp-rr 0 11) (jcc "a" 98) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8)))))
-                 (xa-asm (->> (xa-asm y2 (label (+ lb 4))) (xa-sbx-mem nil nil 0 10 0) (xa-sbx-d2p-fast nil 0 1 2 3 4) (xa-sbx-mem nil t 0 11 0)) (add-ri 10 32) (add-ri 11 32) (sub-ri 9 8) (jcc "ne" (+ lb 4)) (jmp 99))))))
+                 (xa-asm (->> (xa-asm y2 (label (+ lb 4))) (xa-sbx-mem nil nil 0 10 0) (xa-sbx-d2p-fast nil 0) (xa-sbx-mem nil t 0 11 0)) (add-ri 10 32) (add-ri 11 32) (sub-ri 9 8) (jcc "ne" (+ lb 4)) (jmp 99))))))
     (->> (xa-sbx-p2d-arm zmm-p lb a0)
       (xa-sbx-op-arm zmm-p (+ lb 10) (+ lb 11) (+ lb 12) 2 t "4 -2147483648 5 -1" "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4")
       (xa-sbx-op-arm zmm-p (+ lb 12) (+ lb 13) (+ lb 14) 3 t "" "2 0 0 57 0 1")

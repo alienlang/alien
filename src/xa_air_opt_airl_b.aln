@@ -1673,7 +1673,7 @@
           (cons (xa-air-opt-h-pre-apply gb 0 nb (nth 0 pr) (nth 1 pr) (nth 2 pr) nil) t))))))
 
 ;; GVN + jump-threading with explicit `vtrack-p` control (disabled on `-O1` to keep fast-compile overhead zero).
-(def- xa-air-opt-gvn-jt-v (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p)
+(def xa-air-opt-gvn-jt-v (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p)
   (let* ((g (xa-air-opt-gvn-opt-aux-v blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p))
          (gb (nth 0 g))
          (aux (nth 4 g))
@@ -2918,7 +2918,7 @@
 
 ;; Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
 ;; also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
-(def xa-air-opt-l-sbpos-bind-set-loop (params eargs old-s cur-s fix-fact-p)
+(def- xa-air-opt-l-sbpos-bind-set-loop (params eargs old-s cur-s fix-fact-p)
   (if (null params)
     cur-s
     (let* ((p (car params))

@@ -1829,7 +1829,7 @@
       (if (null v) (xa-air-h2l-vs-gen-prev root (cdr kts) avail) v))))
 
 ;; Walk block instructions in order, recording verified vector shapes and redundant reads.
-(def- xa-air-h2l-vs-insts (insts i n subst valtbl blocks data-map cse-ok avail ml plain vne acc)
+(def- xa-air-h2l-vs-insts ((insts vec) (i i64) (n i64) subst valtbl blocks data-map cse-ok avail ml plain vne (acc vec))
   (if (fx>= i n)
     (cons (list avail ml plain) acc)
     (let* ((ins (vec-ref insts i))

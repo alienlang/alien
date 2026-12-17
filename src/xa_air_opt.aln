@@ -35,7 +35,7 @@
       (if (>= r 1152921504606846976) (- r m) r))))
 
 ;; Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
-(def xa-air-opt-pow2-exp-loop (n p (k i64)) -> i64
+(def- xa-air-opt-pow2-exp-loop (n p (k i64)) -> i64
   (cond
     ((> k 60) -1)
     ((= n p) k)
@@ -111,7 +111,7 @@
   (get (vec-ref fm 0) vn))
 
 ;; Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
-(def xa-air-opt-fmap-put ((fm vec) (vn str) (flist list)) -> vec
+(def- xa-air-opt-fmap-put ((fm vec) (vn str) (flist list)) -> vec
   (if (null flist)
     fm
     (let* ((m (vec-ref fm 0))
@@ -200,7 +200,7 @@
   (if (mapp k2) (has k2 k) (xa-air-opt-lca-mem-p k k2)))
 
 ;; Intersects only the delta keys modified since the LCA of two persistent fact-maps.
-(def xa-air-opt-fmap-inter-delta ((k1s xa-air-opt-str-list) k2 (seen !map) (m1 map) (m2 map) (acc vec)) -> vec
+(def- xa-air-opt-fmap-inter-delta ((k1s xa-air-opt-str-list) k2 (seen !map) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null k1s)
     acc
     (let ((vn (car k1s)))
@@ -218,7 +218,7 @@
                   (xa-air-opt-fmap-put acc vn common))))))))))
 
 ;; Fallback cap only when two maps share no common ancestor within 512 log steps.
-(def xa-air-opt-join-limit () -> i64 1536)
+(def- xa-air-opt-join-limit () -> i64 1536)
 
 ;; Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
 (def xa-air-opt-fmap-inter ((fm1 vec) (fm2 vec)) -> vec
@@ -292,7 +292,7 @@
     (vec nm nlog (fx+ (vec-ref pm 2) 1))))
 
 ;; Intersects delta keys modified since the LCA of two persistent scalar maps.
-(def xa-air-opt-pmap-inter-delta ((k1s xa-air-opt-str-list) k2 (seen !map) (m1 map) (m2 map) (acc vec)) -> vec
+(def- xa-air-opt-pmap-inter-delta ((k1s xa-air-opt-str-list) k2 (seen !map) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null k1s)
     acc
     (let ((k (car k1s)))
@@ -364,7 +364,7 @@
       (if (null rep) opnd (xa-air-opt-subst-resolve rep subst (fx+ steps 1))))))
 
 ;; Rewrites a target's edge arguments only when an actual copy substitution is present.
-(def xa-air-opt-subst-blkref (opnd subst)
+(def- xa-air-opt-subst-blkref (opnd subst)
   (if (and (pairp opnd) (eq (car opnd) 'blk-ref))
     (let* ((args (nth 2 opnd))
            (nargs (xa-air-opt-subst-ops-if-changed args args subst)))
@@ -492,7 +492,7 @@
           (cons next (xa-air-opt-gvn-prefix insts 0 i nil)))))))
 
 ;; True when some block parameter carries a `len-of` fact naming a substituted value.
-(def xa-air-opt-subst-params-need-p (ps subst)
+(def- xa-air-opt-subst-params-need-p (ps subst)
   (cond
     ((null ps) nil)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cdr (cdr (car ps))))
@@ -508,7 +508,7 @@
     (xa-air-opt-subst-params-loop ps subst nil)))
 
 ;; Tail-recursive list loop backing xa-air-opt-subst-params.
-(def xa-air-opt-subst-params-loop (ps subst acc)
+(def- xa-air-opt-subst-params-loop (ps subst acc)
   (if (null ps)
     (reverse acc)
     (let ((p (car ps)))
@@ -583,12 +583,6 @@
              (if full-p (cons nblk blk-acc) nil) bps b is 0 (vec-len is) nil nil nil
              valtbl valord-rev vid (if full-p (put blkidx bname b) blkidx))))))))
 
-;; Renumbers blocks contiguously from 0 while rebuilding blkidx, valtbl, and valord.
-(def xa-air-opt-rebuild-blks-loop (blocks b nb blk-acc valtbl valord-rev vid blkidx)
-  (xa-air-opt-rebuild-u blocks b nb t blk-acc nil b nil 0 0 nil nil nil
-    (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid
-    (if (fx= (map-len blkidx) 0) (map) (xa-air-copy-to-umap (map-keys blkidx) blkidx (map)))))
-
 ;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx after IR rewrites.
 (def xa-air-opt-rebuild-fn (fn blocks)
   (let ((bi (xa-air-opt-rebuild-u blocks 0 (vec-len blocks) t nil nil 0 nil 0 0 nil nil nil (map) nil 0 (map))))
@@ -613,7 +607,7 @@
         blocks (nth 0 vr) (nth 1 vr) blkidx (xa-air-fn-attrs fn)))))
 
 ;; Scans terminator or h.catch.enter operands for blk-ref and sw-arm targets, deduplicating in first-seen order.
-(def xa-air-opt-blk-succs-args (args blkidx acc seen cnt)
+(def- xa-air-opt-blk-succs-args (args blkidx acc seen cnt)
   (if (null args)
     (list acc seen cnt)
     (let* ((a (car args))
@@ -792,7 +786,7 @@
 ;; Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
 ;; exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
 ;; distinct target.
-(def xa-air-opt-blk-succs-2 (args blkidx s1 s2)
+(def- xa-air-opt-blk-succs-2 (args blkidx s1 s2)
   (if (null args)
     (cond
       ((null s1) nil)
@@ -824,7 +818,7 @@
       (xa-air-opt-blk-succs-gen blk blkidx scan-insts-p))))
 
 ;; General case of xa-air-opt-blk-succs-opt.
-(def xa-air-opt-blk-succs-gen (blk blkidx scan-insts-p)
+(def- xa-air-opt-blk-succs-gen (blk blkidx scan-insts-p)
   (if (null blkidx)
     nil
     (let* ((term (xa-air-blk-term blk))
@@ -893,7 +887,7 @@
 
 ;; Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
 ;; vector of successor lists indexed by block id, or a block -> successors map).
-(def xa-air-opt-succs-at (succs s blocks blkidx scan-insts-p)
+(def- xa-air-opt-succs-at (succs s blocks blkidx scan-insts-p)
   (cond
     ((null succs) (xa-air-opt-blk-succs-opt (vec-ref blocks s) blkidx scan-insts-p))
     ((vecp succs) (vec-ref succs s))
@@ -1062,7 +1056,7 @@
 
 ;; Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass
 ;; (only into a non-nil `id-map`).
-(def xa-air-opt-prune-renum-loop (blocks b nb rpo-num next-id blk-acc blkidx id-map)
+(def- xa-air-opt-prune-renum-loop (blocks b nb rpo-num next-id blk-acc blkidx id-map)
   (cond
     ((fx>= b nb) (list (xa-air-list-to-vec (reverse blk-acc)) blkidx id-map))
     ((or (fx= b 0) (xa-air-opt-rn-has rpo-num b))
@@ -1119,7 +1113,7 @@
       (fxor op-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil))))))
 
 ;; Computes base and explicit effects; unknown opcodes conservatively have every effect.
-(def xa-air-opt-inst-eff-mask (inst) -> i64
+(def- xa-air-opt-inst-eff-mask (inst) -> i64
   (let ((info (xa-air-op-info (xa-air-inst-op inst))))
     (if (null info) 511 (xa-air-opt-inst-eff-with-info inst info))))
 
@@ -1161,7 +1155,7 @@
         (t nil)))))
 
 ;; Tests effects only after all destinations are known dead; retain every original DCE exclusion.
-(def- xa-air-opt-dce-dead-effects-p (inst single)
+(def xa-air-opt-dce-dead-effects-p (inst single)
   (let* ((op (xa-air-inst-op inst))
          (opstr (if (stringp op) op (str op))))
     (or (and single (null (xa-air-inst-attrs inst)) (xa-air-opt-dce-pure-fast-p opstr))
@@ -1211,7 +1205,7 @@
             (t (xa-air-opt-count-uses-ops rem uses-m))))))))
 
 ;; Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
-(def xa-air-opt-count-uses-insts ((insts vec) (i i64) (n i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
+(def- xa-air-opt-count-uses-insts ((insts vec) (i i64) (n i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (fx>= i n)
     uses-m
     (xa-air-opt-count-uses-insts insts (fx+ i 1) n
@@ -1305,7 +1299,7 @@
     (t nil)))
 
 ;; Extracts the low-3-bit runtime value tag (0..7) implied by a single fact, or -1 if unknown.
-(def xa-air-opt-h-fact-tag (f)
+(def- xa-air-opt-h-fact-tag (f)
   (cond
     ((equal f "fix") 0)
     ((and (pairp f) (equal (car f) "tag")) (nth 1 f))
@@ -1322,12 +1316,12 @@
       (if (fx>= tg 0) tg (xa-air-opt-h-facts-known-tag (cdr flist))))))
 
 ;; Checks whether a kind belongs to the vec family (vec, raw-f64-struct, or raw-i64-struct).
-(def xa-air-opt-h-vec-subkind-p (k)
+(def- xa-air-opt-h-vec-subkind-p (k)
   (let ((kn (xa-air-h2l-norm-kind k)))
     (or (equal kn "vec") (equal kn "raw-f64-struct") (equal kn "raw-i64-struct"))))
 
 ;; Maps a normalized AIR-H kind name to its runtime 3-bit value tag, or -1 if union/unknown.
-(def xa-air-opt-h-kind-tag (k)
+(def- xa-air-opt-h-kind-tag (k)
   (let ((kn (xa-air-h2l-norm-kind k)))
     (cond
       ((equal kn "fix") 0)
@@ -1337,12 +1331,12 @@
          (if (null ki) -1 (nth 1 ki)))))))
 
 ;; Verifies that a kind name is recognized (concrete tag or number/list union) before claiming disjointness.
-(def xa-air-opt-h-known-kind-p (k)
+(def- xa-air-opt-h-known-kind-p (k)
   (let ((kn (xa-air-h2l-norm-kind k)))
     (or (equal kn "number") (equal kn "list") (fx>= (xa-air-opt-h-kind-tag kn) 0))))
 
 ;; Tests whether a proven kind satisfies a target kind check, respecting vec/list/number subkinds.
-(def xa-air-opt-h-kind-satisfy-p (kk kind)
+(def- xa-air-opt-h-kind-satisfy-p (kk kind)
   (let ((k1 (xa-air-h2l-norm-kind kk))
         (k2 (xa-air-h2l-norm-kind kind)))
     (cond
@@ -1382,7 +1376,7 @@
 
 ;; Tests whether two recognized AIR-H kinds are provably disjoint (handling union kinds and tag-5 subkinds)
 ;; so h.is can safely fold to false.
-(def xa-air-opt-h-kind-disjoint-p (kk kind)
+(def- xa-air-opt-h-kind-disjoint-p (kk kind)
   (let ((k1 (xa-air-h2l-norm-kind kk))
         (k2 (xa-air-h2l-norm-kind kind)))
     (cond
@@ -1444,7 +1438,7 @@
 
 ;; Propagate non-negative `srng` bounds from `(l.shl base 3)` (`"shl3:<v>" -> base` in `ptr-m`) back to `base`.
 ;; Sound because `"shl3:"` is recorded only for fit61 `base` (`base * 8` cannot wrap signed i64).
-(def xa-air-opt-l-dp-srng-unshl3-var (opnd ptr-m srng)
+(def- xa-air-opt-l-dp-srng-unshl3-var (opnd ptr-m srng)
   (if (or (fx= (map-len ptr-m) 0) (not (eq (xa-air-v-op-tag opnd) 'var)))
     srng
     (let* ((vn (xa-air-v-op-arg1 opnd))
@@ -1493,7 +1487,7 @@
       (t nil))))
 
 ;; Common dominating `ref:` root for parameter index `j` across all predecessors `ps` (using `exit-m`), or nil.
-(def xa-air-opt-dp-join-param-root (ps j tname blocks exit-m root)
+(def- xa-air-opt-dp-join-param-root (ps j tname blocks exit-m root)
   (if (null ps)
     root
     (let* ((pid (car ps))
@@ -1811,7 +1805,7 @@
     (xa-air-opt-loop-st-count blocks (fx+ b 1) nb op (xa-air-opt-loop-st-blk-count (vec-ref blocks b) op acc))))
 
 ;; Adds one block's share of xa-air-opt-loop-st-count to a count.
-(def xa-air-opt-loop-st-blk-count (blk op (acc i64))
+(def- xa-air-opt-loop-st-blk-count (blk op (acc i64))
   (cond
     ((stringp op) (xa-air-opt-loop-st-nop-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) op acc))
     ((xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) (str op)) (fx+ acc 1))
@@ -2277,7 +2271,7 @@
               (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn (xa-air-opt-l-append-blks merged 0 nb extra nil))))))))))
 
 ;; Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
-(def xa-air-pwf-ro-rt-ok-p (rtn)
+(def- xa-air-pwf-ro-rt-ok-p (rtn)
   (and (stringp rtn)
        (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
            (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
@@ -2324,7 +2318,7 @@
                 (xa-air-opt-l-ic-self-guard-p bypass-args (xa-air-inst-args ci) arm-insts na))))))
 
 ;; Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
-(def xa-air-pwf-ro-scan-insts (insts i n cs)
+(def- xa-air-pwf-ro-scan-insts (insts i n cs)
   (if (fx>= i n)
     (cons t cs)
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -2340,7 +2334,7 @@
         (t (cons nil nil))))))
 
 ;; Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
-(def xa-air-pwf-ro-scan-blks (blocks b nb cs)
+(def- xa-air-pwf-ro-scan-blks (blocks b nb cs)
   (if (fx>= b nb)
     (cons t cs)
     (let* ((blk (vec-ref blocks b))
@@ -2360,7 +2354,7 @@
             (t (cons nil nil))))))))
 
 ;; Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
-(def xa-air-pwf-ro-cands (fns acc)
+(def- xa-air-pwf-ro-cands (fns acc)
   (if (null fns)
     acc
     (let* ((fn (car fns))
@@ -2376,7 +2370,7 @@
   (cond ((null cs) t) ((not (has m (car cs))) nil) (t (xa-air-pwf-ro-cs-in-p (cdr cs) m))))
 
 ;; Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
-(def xa-air-pwf-ro-prune (ks m chg)
+(def- xa-air-pwf-ro-prune (ks m chg)
   (if (null ks)
     (cons m chg)
     (let ((nm (car ks)))
@@ -2389,7 +2383,7 @@
   (xa-air-pwf-ro-gfp-loop (xa-air-pwf-ro-cands fns (map)) 16))
 
 ;; Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
-(def xa-air-pwf-ro-gfp-loop (m rounds)
+(def- xa-air-pwf-ro-gfp-loop (m rounds)
   (if (fx<= rounds 0)
     (map)
     (let ((pr (xa-air-pwf-ro-prune (map-keys m) m nil)))
@@ -2609,7 +2603,7 @@
 ;; short trips never dirty YMM and widened loads never cross an OS page boundary), `pf-blk` (routes `< lanes` page-tail
 ;; starts directly into `vp-nm` when `pno & plt`, else scalar `H`), and `init-blk` (vector broadcasts).
 ;; Returns `(list ent-blk pre-blk pf-blk init-blk ppvs vlim vb-op taken)`.
-(def- xa-air-opt-lv-ffi-i64-pre (ent-nm pre-nm pf-nm ini-nm vhdr-nm vp-nm (lanes i64) lp iv spec fx mbase lim dps taken)
+(def- xa-air-opt-lv-ffi-i64-pre (ent-nm pre-nm pf-nm ini-nm vhdr-nm vp-nm (lanes i64) (lp vec) (iv vec) (spec vec) (fx vec) mbase lim dps taken)
   (let* ((vty (list 'vec "i64" lanes)) (mode (vec-ref spec 0)) (kind (vec-ref spec 2))
          (rop (vec-ref spec 3)) (aidx (vec-ref spec 5)) (c (vec-ref iv 5)) (span (fx* lanes c))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
@@ -2663,7 +2657,7 @@
 
 ;; Emit one `lanes`-wide (`2` or `4`) page-chunked FFI `i64` reduction arm `(list blks taken ent-nm pre-nm vhdr-nm)`.
 ;; Emits `(v.zeroupper)` in `exit-blk` when `lanes == 4`. Keeps `(l.i64.to.ptr)` inside `body-blk` (ACR Rule P1 safe).
-(def- xa-air-opt-lv-ffi-i64-arm (pfx (lanes i64) lp iv spec fx dk mbase lim dps taken)
+(def- xa-air-opt-lv-ffi-i64-arm (pfx (lanes i64) (lp vec) (iv vec) (spec vec) (fx vec) dk mbase lim dps taken)
   (let* ((vty (list 'vec "i64" lanes)) (mode (vec-ref spec 0)) (vop (vec-ref spec 4))
          (ent-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) (cat pfx "_n") 0 (vec-ref fx 1) taken))
          (pre-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) (cat pfx "_p") 0 (vec-ref fx 1) (put taken ent-nm t)))
@@ -2722,7 +2716,7 @@
 ;; Emit 2-block page-crossing scalar peel loop (`vp-nm` + `vpb-nm`): runs 1..(lanes-1) scalar iterations when a vector
 ;; page ends short of a 4 KiB boundary on unaligned starts, trapping cleanly via `H` on 61-bit overflow and immediately
 ;; re-entering `pre-nm` on the next 4 KiB page. Returns `(list vp-blk vpb-blk taken)`.
-(def- xa-air-opt-lv-ffi-i64-peel (vp-nm vpb-nm pre-nm (lanes i64) lp iv mbase lim spec fx taken)
+(def- xa-air-opt-lv-ffi-i64-peel (vp-nm vpb-nm pre-nm (lanes i64) (lp vec) (iv vec) mbase lim (spec vec) (fx vec) taken)
   (let* ((mode (vec-ref spec 0)) (kind (vec-ref spec 2)) (rop (vec-ref spec 3)) (min-p (equal (vec-ref spec 4) "v.min"))
          (aidx (vec-ref spec 5)) (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (rp (xa-air-opt-loop-name-vals hps fx (map) taken))
@@ -2764,7 +2758,7 @@
 
 ;; Horizontal reduction + 61-bit overflow replay check + `v.zeroupper` (when `lanes == 4`) + 4 KiB page-continuation
 ;; (`vc-nm`/`vc2-nm`) and page-crossing scalar peel (`vp-nm`/`vpb-nm`): returns `(list blks taken)`.
-(def- xa-air-opt-lv-ffi-i64-exit (ve-nm vc-nm vc2-nm vp-nm vpb-nm pre-nm (lanes i64) lp iv ppvs mbase lim spec vty fx taken)
+(def- xa-air-opt-lv-ffi-i64-exit (ve-nm vc-nm vc2-nm vp-nm vpb-nm pre-nm (lanes i64) (lp vec) (iv vec) ppvs mbase lim (spec vec) vty (fx vec) taken)
   (let* ((mode (vec-ref spec 0)) (kind (vec-ref spec 2)) (rop (vec-ref spec 3)) (vop (vec-ref spec 4))
          (min-p (equal vop "v.min")) (aidx (vec-ref spec 5)) (vty2 (list 'vec "i64" 2))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))

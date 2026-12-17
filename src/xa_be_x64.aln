@@ -72,7 +72,7 @@
   (xa-be-x64-join-errs-loop errs ""))
 
 ;; Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1.
-(def xa-be-x64-hex-digit ((cc i64)) -> i64
+(def- xa-be-x64-hex-digit ((cc i64)) -> i64
   (cond
     ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
     ((and (fx>= cc 97) (fx<= cc 102)) (fx+ 10 (fx- cc 97)))
@@ -93,7 +93,7 @@
   (if (> u 9223372036854775807) (- u 18446744073709551616) u))
 
 ;; Parse a "0x..." hex float bit-pattern literal into a signed 64-bit bit pattern.
-(def xa-be-x64-parse-hex-i64 (s)
+(def- xa-be-x64-parse-hex-i64 (s)
   (xa-be-x64-u64-to-i64 (xa-be-x64-parse-hex-loop s 2 (len s) 0)))
 
 ;; Map symbolic IEEE-754 special float literals (+inf, -inf, nan) to their
@@ -121,7 +121,7 @@
 
 ;; Iterative stack machine that rewrites maps and vectors inside quoted AIR data
 ;; into tagged __xa_map_lit / __xa_vec_lit lists consumable by xa-cmod-add-quote.
-(def xa-be-x64-norm-qval-loop (stk valstk)
+(def- xa-be-x64-norm-qval-loop (stk valstk)
   (if (null stk)
     (if (pairp valstk) (car valstk) nil)
     (let* ((cmd (car stk))
@@ -157,7 +157,7 @@
         (t (xa-be-x64-norm-qval-loop rem valstk))))))
 
 ;; Pop k normalized elements off the value stack and wrap them in a __xa_vec_lit form.
-(def xa-be-x64-norm-qval-take (k rem valstk acc)
+(def- xa-be-x64-norm-qval-take (k rem valstk acc)
   (if (fx<= k 0)
     (xa-be-x64-norm-qval-loop rem (cons (cons '__xa_vec_lit acc) valstk))
     (xa-be-x64-norm-qval-take (fx- k 1) rem (cdr valstk) (cons (car valstk) acc))))
@@ -243,7 +243,7 @@
 
 ;; Fast O(1) char-bucketed arity lookup for `rt_b_*` fixed-arity runtime helpers (returns -1 if unknown).
 ;; Dispatches to -lo (buckets 'a'..'i') or -hi (buckets 'l'..'x') to stay under the 150-LOC fn cap.
-(def xa-be-x64-rt-fixed-arity-b (rt-name)
+(def- xa-be-x64-rt-fixed-arity-b (rt-name)
   (let ((c5 (char-code-at rt-name 5)))
     (if (fx< c5 108)
       (xa-be-x64-rt-fixed-arity-b-lo rt-name c5)
@@ -259,7 +259,7 @@
       (if (fx>= a 0) a (xa-word-rt-arity rt-name)))))
 
 ;; Lookup table for non-`rt_b_*` fixed-arity runtime helpers, or -1 if unknown.
-(def xa-be-x64-rt-fixed-arity-2 (rt-name)
+(def- xa-be-x64-rt-fixed-arity-2 (rt-name)
   (xa-kv-uint rt-name " rt_alloc:1 rt_add2:2 rt_add2_fold:2 rt_alloc_clo:4 rt_arena_enter:0 rt_arena_exit_mv:0 rt_arena_exit:1 rt_arena_unwind_to:2 rt_arena_unwind_to_depth:2 rt_cmp:2 rt_cmp_i:2 rt_cstr_to_num:2 rt_call_clo_vec:2 rt_call_clo:3 rt_crc32c_hw:3 rt_clone_thread:4 rt_div2:2 rt_equal_bool:2 rt_err_i32_rng:0 rt_err_u8_rng:0 rt_ffi_state_get:0 rt_ffi_null_ptr:0 rt_ffi_ptr_null_p:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_f64_box:1 rt_f64_box_slow:1 rt_f64_to_str_raw:1 rt_fbip_reverse:1 rt_ffi_alloc_buf:1 rt_ffi_state_set:1 rt_ffi_secret_alloc:1 rt_ffi_handle_new:1 rt_ffi_handle_get:1 rt_ffi_handle_take:1 rt_ffi_handle_poison:1 rt_ffi_handle_free:1 rt_ffi_handle_valid_p:1 rt_ffi_bmi2_probe:1 rt_ffi_free_buf:2 rt_ffi_zeroize:2 rt_ffi_cbytes_to_val:2 rt_ffi_cmutbytes_to_val:2 rt_ffi_cbytes_view_to_val:2 rt_ffi_handle_set:2 rt_ffi_handle_put:2 rt_ffi_crc32c:2 rt_ffi_read_i32_vec:2 rt_fbip_vec_set:3 rt_fbip_map_put:3 rt_fbip_ffi_read_f64_vec_into:3 rt_ffi_f64_dot_ptr_u:3 rt_ffi_read_f64_u:2 rt_ffi_read_f32_u:2 rt_ffi_write_f64_u:2 rt_ffi_write_f32_u:2 rt_ffi_err_int_ovf:0 rt_ffi_crc32:3 rt_ffi_xxh64:3 rt_ffi_read_bytes_into:3 rt_fbip_ffi_read_bytes_into:3 rt_ffi_read_i32_vec_into:3 rt_fbip_ffi_read_i32_vec_into:3 rt_ffi_write_i32_vec:3 rt_ffi_find_byte:4 rt_fbip_f64_vec_axpy_u:2 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 rt_i64_to_val:1 rt_jit_invoke_tramp:7 rt_mul2:2 rt_mod2:2 rt_mul2_fold:2 rt_map_get_str_range:4 rt_neg:1 rt_prim_oob:0 rt_prim_oob_val:0 rt_rem_slot:2 rt_sub2:2 rt_str_append2:2 rt_sub2_fold:2 rt_sb_longjmp:1 rt_slice_chk:3 rt_str_range_to_str:3 rt_str_range_to_sym:3 rt_sha256_blocks_shani:3 rt_sha1_blocks_shani:3 rt_str_range_eq:4 rt_unwind_return:1 rt_u64_to_val:1 rt_val_to_i64:1 rt_val_to_raw_i64:1 rt_vref_f64s:2 rt_vref_i64s:2 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_u8_copy_avx512:3 rt_x64_u8_copy_fast:3 rt_x64_sys_time_ns:0 rt_w1f_u8_copy_fast:3 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 "))
 
 ;;; ============================================================================
@@ -348,7 +348,7 @@
 ;; Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
 (def xa-be-x64-fr-saved-raw-offs (fr) (vec-ref fr 8))
 ;; Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
-(def xa-be-x64-fr-raw-map (fr) (vec-ref fr 9))
+(def- xa-be-x64-fr-raw-map (fr) (vec-ref fr 9))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
 (def xa-be-x64-fr-tmp0 (fr) (vec-ref fr 10))
 ;; Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
@@ -418,7 +418,7 @@
                (< (xa-air-v-op-arg1 (nth 1 a)) 64)))))))
 
 ;; Verify all switch arm keys are fixnum-sized integers and find their [min, max] bounds.
-(def xa-be-x64-switch-jtbl-scan (arms scrut-val-p mn mx n)
+(def- xa-be-x64-switch-jtbl-scan (arms scrut-val-p mn mx n)
   (if (null arms)
     (list n mn mx)
     (let ((key (xa-air-v-op-arg1 (car arms))))
@@ -473,7 +473,7 @@
         (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec simd-m max-idx (or has-simd simd-p) xm1 (cons loc locs))))))
 
 ;; Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-(def xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
+(def- xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
   (cond
     ((fx> i max-idx) (cons (reverse s16-acc) (reverse s8-acc)))
     ((has simd-m i)
@@ -482,21 +482,21 @@
      (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m s16-acc (cons i s8-acc)))))
 
 ;; Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-(def xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
+(def- xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 16)))
       (xa-be-x64-map-16b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
 
 ;; Assign 8-byte negative rbp offsets to each scalar raw spill slot.
-(def xa-be-x64-map-8b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
+(def- xa-be-x64-map-8b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 8)))
       (xa-be-x64-map-8b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
 
 ;; Unwrap RA saved-root entries into a plain list of callee-saved GPR names.
-(def xa-be-x64-extract-root-regs (saved-roots (acc xa-be-x64-str-list)) -> xa-be-x64-str-list
+(def- xa-be-x64-extract-root-regs (saved-roots (acc xa-be-x64-str-list)) -> xa-be-x64-str-list
   (if (null saved-roots)
     (reverse acc)
     (let* ((it (car saved-roots))
@@ -504,7 +504,7 @@
       (xa-be-x64-extract-root-regs (cdr saved-roots) (cons r acc)))))
 
 ;; Assign 8-byte negative rbp save offsets for callee-saved roots in uncounted frames.
-(def xa-be-x64-map-saved-regs ((regs xa-be-x64-str-list) (base-pos i64) (acc xa-be-x64-reg-off-list)) -> xa-be-x64-reg-off-list
+(def- xa-be-x64-map-saved-regs ((regs xa-be-x64-str-list) (base-pos i64) (acc xa-be-x64-reg-off-list)) -> xa-be-x64-reg-off-list
   (if (null regs)
     (reverse acc)
     (let ((npos (fx+ base-pos 8)))
@@ -553,7 +553,7 @@
         (xa-be-x64-count-params-kinds (cdr params) (fx+ gcnt 1) fcnt)))))
 
 ;; Count GPR versus FP/SIMD call arguments to detect extra-arg staging needs.
-(def xa-be-x64-count-args-kinds (args (gcnt i64) (fcnt i64) valtbl) -> xa-be-x64-i64-pair
+(def- xa-be-x64-count-args-kinds (args (gcnt i64) (fcnt i64) valtbl) -> xa-be-x64-i64-pair
   (if (null args)
     (cons gcnt fcnt)
     (let* ((oty (xa-air-v-op-type (car args) valtbl))
@@ -563,7 +563,7 @@
         (xa-be-x64-count-args-kinds (cdr args) (fx+ gcnt 1) fcnt valtbl)))))
 
 ;; Check whether a resolved parallel-copy sequence touches frame-relative scratch slots.
-(def xa-be-x64-movs-need-tmp-p (movs)
+(def- xa-be-x64-movs-need-tmp-p (movs)
   (cond
     ((null movs) nil)
     ((let ((d (nth 1 (car movs)))
@@ -576,14 +576,14 @@
     (t (xa-be-x64-movs-need-tmp-p (cdr movs)))))
 
 ;; Check whether any RA-generated parallel copy in the function requires frame scratch slots.
-(def xa-be-x64-parcopies-need-tmp-p (pcs)
+(def- xa-be-x64-parcopies-need-tmp-p (pcs)
   (cond
     ((null pcs) nil)
     ((xa-be-x64-movs-need-tmp-p (nth 2 (car pcs))) t)
     (t (xa-be-x64-parcopies-need-tmp-p (cdr pcs)))))
 
 ;; Compute GC-rooted staging qwords required by tailcall.clo, variadic tailcall.rt, or user trap.
-(def xa-be-x64-term-stage-need (term)
+(def- xa-be-x64-term-stage-need (term)
   (if (null term)
     0
     (let ((op (str (xa-air-term-op term)))
@@ -610,14 +610,14 @@
          (or (equal f "avx2-fma") (equal f "f16c") (equal f "sse41")))))
 
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
-(def xa-be-x64-inst-may-use-tmp-p (ins)
+(def- xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
     (or (xa-set-has op " l.bswap l.rotr32 l.fence l.sys l.xchg l.xadd l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.cmpeq v.cmpgt v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
         (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins)))))))
 
 ;; Conservatively detect terminators (multi-arg tailcalls, jump-table switches, MV ret)
 ;; that may require rbp-relative scratch slots.
-(def xa-be-x64-term-may-use-tmp-p (tm valtbl nojt)
+(def- xa-be-x64-term-may-use-tmp-p (tm valtbl nojt)
   (if (null tm)
     nil
     (let ((op (str (xa-air-term-op tm)))
@@ -633,7 +633,7 @@
           (and (equal op "ret") (fx> (xa-list-len args) 1))))))
 
 ;; Check whether any instruction in a block may use frame scratch slots.
-(def xa-be-x64-blk-uses-tmp-p (insts i n)
+(def- xa-be-x64-blk-uses-tmp-p (insts i n)
   (cond
     ((fx>= i n) nil)
     ((xa-be-x64-inst-may-use-tmp-p (xa-air-v-inst-at insts i)) t)
@@ -641,7 +641,7 @@
 
 ;; Check whether any block or terminator in a function may require rbp-relative scratch slots (nojt: a `leaf-nojt` fn,
 ;; whose small switches lower without jump tables; see xa-be-x64-switch-jtbl-info-fn).
-(def xa-be-x64-fn-uses-tmp-p (blks i n valtbl nojt)
+(def- xa-be-x64-fn-uses-tmp-p (blks i n valtbl nojt)
   (if (fx>= i n)
     nil
     (let* ((blk (xa-air-v-blk-at blks i))
@@ -653,7 +653,7 @@
 
 ;; Single-pass scan for (cons max-stage flags) over a block's instructions;
 ;; flags bits: 1=has-call, 2=has-alloca, 4=has-fp-get, 8=has-switch.
-(def xa-be-x64-scan-blk-frame (insts i n mx fl)
+(def- xa-be-x64-scan-blk-frame (insts i n mx fl)
   (if (fx>= i n)
     (cons mx fl)
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -755,7 +755,7 @@
 
 ;; Concrete x86-64 operand of RA location `loc` for vreg record `vr` (nil when it has none here, so
 ;; `xa-be-x64-vreg-loc` falls back to its checked slow path).
-(def xa-be-x64-xloc-of-loc (loc vr rmap1 tmp0 tmp1)
+(def- xa-be-x64-xloc-of-loc (loc vr rmap1 tmp0 tmp1)
   (cond
     ((stringp loc)
      (let ((gid (xa-be-x64-gpr-id loc)))
@@ -785,7 +785,7 @@
 
 ;; Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function
 ;; (the fallback form of `xa-be-x64-build-xloc-vec` for vreg tables whose ids are not their indices).
-(def xa-be-x64-build-xloc-map (vregs i n loc-map rmap1 tmp0 tmp1 acc)
+(def- xa-be-x64-build-xloc-map (vregs i n loc-map rmap1 tmp0 tmp1 acc)
   (if (fx>= i n)
     acc
     (let* ((vr (vec-ref vregs i))
@@ -1228,7 +1228,7 @@
 
 ;; Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
 ;; uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
-(def xa-be-x64-load-xmm (xloc xreg fr st)
+(def- xa-be-x64-load-xmm (xloc xreg fr st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
     (cond
@@ -1248,11 +1248,11 @@
       (t st))))
 
 ;; Construct a width-appropriate XMM save instruction (movups if SIMD is active, else movsd).
-(def xa-be-x64-xmm-save-ins (fr base disp xreg)
+(def- xa-be-x64-xmm-save-ins (fr base disp xreg)
   (list (if (xa-be-x64-fr-has-simd fr) 98 96) base disp xreg))
 
 ;; Construct a width-appropriate XMM restore instruction (movups if SIMD is active, else movsd).
-(def xa-be-x64-xmm-rest-ins (fr xreg base disp)
+(def- xa-be-x64-xmm-rest-ins (fr xreg base disp)
   (list (if (xa-be-x64-fr-has-simd fr) 97 95) xreg base disp))
 
 ;; True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
@@ -1310,7 +1310,7 @@
       (t st))))
 
 ;; Narrow a widened 256-bit location to its 128-bit view: `ymm` -> `xmm` register, `mem-ymm` temp -> `mem-simd`.
-(def xa-be-x64-narrow-xloc (xloc)
+(def- xa-be-x64-narrow-xloc (xloc)
   (cond
     ((eq (car xloc) 'ymm) (cons 'xmm (cdr xloc)))
     ((eq (car xloc) 'mem-ymm) (cons 'mem-simd (cdr xloc)))
@@ -1386,7 +1386,7 @@
 
 ;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
 ;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
-(def xa-be-x64-emit-raw-str-data (lbl payload cm)
+(def- xa-be-x64-emit-raw-str-data (lbl payload cm)
   (let ((n (len payload)))
     (->> cm
       (xa-cmod-emit-data (list 50))
@@ -1446,7 +1446,7 @@
   (if (vecp v) (xa-be-x64-vec-to-list-loop v 0 (vec-len v) nil) v))
 
 ;; Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`.
-(def xa-be-x64-load-const-tvec (kind payload reg st)
+(def- xa-be-x64-load-const-tvec (kind payload reg st)
   (let* ((lp (xa-be-x64-new-data-lbl "xbx_dtv_" st)) (lbl (car lp)) (st1 (cdr lp))
          (xs (if (null payload) nil (xa-be-x64-vec-to-list payload))) (n (xa-list-len xs))
          (knum (cond ((equal kind "u8-vec") 248) ((equal kind "i32-vec") 184) (t 136)))
@@ -1607,7 +1607,7 @@
         (if (null xloc) (xa-be-x64-vreg-loc-slow vname (xa-air-ra-vmap-get vmap vname) loc-map fr) xloc)))))
 
 ;; Checked resolution of a vreg (`vid`: its id, nil when unknown) with no pre-resolved operand.
-(def xa-be-x64-vreg-loc-slow (vname vid loc-map fr)
+(def- xa-be-x64-vreg-loc-slow (vname vid loc-map fr)
   (if (null vid)
     (error (cat "Unknown AIR vreg: " vname))
     (let ((loc (get loc-map vid)))
@@ -1740,7 +1740,7 @@
               (cons (xa-air-ra-mk-use vid 'any) acc))))))))
 
 ;; Fast path when an instruction has NO fixed-register operand constraints in a function with FP/SIMD vregs.
-(def xa-be-x64-mir-add-uses-nofixed (raw-args vmap vrep-m acc)
+(def- xa-be-x64-mir-add-uses-nofixed (raw-args vmap vrep-m acc)
   (if (null raw-args)
     (reverse acc)
     (let ((a (car raw-args)))
@@ -1757,7 +1757,7 @@
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
 
 ;; Detect whether any vreg in the function has FP or SIMD representation so integer-only functions skip vrep-m lookups.
-(def xa-be-x64-vregs-has-fp-p (vregs i n)
+(def- xa-be-x64-vregs-has-fp-p (vregs i n)
   (if (fx>= i n)
     nil
     (let ((rep (xa-air-ra-vreg-rep (vec-ref vregs i))))
@@ -1767,7 +1767,7 @@
 
 ;; Translate AIR operand uses into MIR RA use constraints (SysV call/ret regs, rax for div/mulh/cas,
 ;; rcx for shifts, rdi/rsi/rdx for memcpy, Linux syscall regs), relaxing duplicate fixed uses of one vreg.
-(def xa-be-x64-mir-add-uses-raw (raw-args raw-idx vmap vrep-m ucfg gidx fidx fixed-seen acc)
+(def- xa-be-x64-mir-add-uses-raw (raw-args raw-idx vmap vrep-m ucfg gidx fidx fixed-seen acc)
   (if (null raw-args)
     (reverse acc)
     (let ((a (car raw-args)))
@@ -1821,7 +1821,7 @@
 ;; Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
 ;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
 ;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
-(def xa-be-x64-mir-v-tie-idx (opstr raw-args dsts)
+(def- xa-be-x64-mir-v-tie-idx (opstr raw-args dsts)
   (cond
     ((equal opstr "v.fma")
      (if (and (fx= (xa-list-len raw-args) 3)
@@ -1841,7 +1841,7 @@
     (t nil)))
 
 ;; Fast-path def list builder for integer/val-only functions (no FP/SIMD vregs, skips vrep-m lookups).
-(def xa-be-x64-mir-build-defs-int (dvids idx fixed0 trets n-trets call-or-ret tied0-ok gidx acc)
+(def- xa-be-x64-mir-build-defs-int (dvids idx fixed0 trets n-trets call-or-ret tied0-ok gidx acc)
   (if (null dvids)
     (reverse acc)
     (let* ((vid (car dvids))
@@ -1857,7 +1857,7 @@
         (cons (xa-air-ra-mk-def vid con) acc)))))
 
 ;; Attach x86-64 RA definition constraints across both GPR and FP/SIMD vregs.
-(def xa-be-x64-mir-build-defs-loop (dvids idx vrep-m fixed0 trets n-trets tfp call-or-ret tied0-ok gidx fidx acc lay)
+(def- xa-be-x64-mir-build-defs-loop (dvids idx vrep-m fixed0 trets n-trets tfp call-or-ret tied0-ok gidx fidx acc lay)
   (cond
     ((null vrep-m)
      (xa-be-x64-mir-build-defs-int dvids idx fixed0 trets n-trets call-or-ret tied0-ok gidx acc))
@@ -1892,7 +1892,7 @@
       (if call-p (xa-air-ra-tgt-fp target) nil) call-p nil 0 0 nil lay)))
 
 ;; Returns the x86-64 register clobber list for an `l.*` op with decoded constraint mask `con` (shared by MIR lowering and LSR).
-(def xa-be-x64-mir-l-clobbers-con (opstr (c2 i64) (con i64) raw-args all-caller-clobs)
+(def- xa-be-x64-mir-l-clobbers-con (opstr (c2 i64) (con i64) raw-args all-caller-clobs)
   (let ((ukind (fxand con 7)))
     (cond
       ((and (fx= c2 97) (equal opstr "l.alloc")) '("rax" "rcx"))
@@ -2131,7 +2131,7 @@
     (t (xa-be-x64-cold-csp-ok-p blocks (fx+ i 1) n))))
 
 ;; True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
-(def xa-be-x64-insts-open-region-p (insts i n)
+(def- xa-be-x64-insts-open-region-p (insts i n)
   (cond
     ((fx>= i n) nil)
     ((let ((op (str (xa-air-inst-op (xa-air-v-inst-at insts i)))))

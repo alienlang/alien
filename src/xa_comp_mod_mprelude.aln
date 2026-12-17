@@ -7,7 +7,7 @@
 ;;; ============================================================================
 
 ;; Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
-(def xa-xao-add-mod-exps (mname syms acc)
+(def- xa-xao-add-mod-exps (mname syms acc)
   (if (null (pairp syms))
     acc
     (let ((s (car syms)))
@@ -17,7 +17,7 @@
         (xa-xao-add-mod-exps mname (cdr syms) acc)))))
 
 ;; Scan a `(module <name> ...)` body for `(export ...)` clauses to determine which macros are exported.
-(def xa-xao-scan-mod-exps (mname body acc)
+(def- xa-xao-scan-mod-exps (mname body acc)
   (if (null (pairp body))
     acc
     (let ((f (car body)))
@@ -27,7 +27,7 @@
         (xa-xao-scan-mod-exps mname (cdr body) acc)))))
 
 ;; Collect all exported `<mod>/<sym>` names across every `(module ...)` block in a compilation unit.
-(def xa-xao-unit-mod-exports (forms acc)
+(def- xa-xao-unit-mod-exports (forms acc)
   (if (null (pairp forms))
     acc
     (let ((f (car forms)))
@@ -59,7 +59,7 @@
         (xa-xao-collect-priv-rmap (cdr forms) uid rmap)))))
 
 ;; CPS helper alpha-renaming elements of a proper or dotted list during cross-unit XAO macro prelude mangling.
-(def xa-xao-arw-list (xs rmap lex kstk)
+(def- xa-xao-arw-list (xs rmap lex kstk)
   (cond
     ((null xs) (xa-xao-arw-co nil kstk))
     ((pairp xs)
@@ -67,13 +67,13 @@
     (t (xa-xao-arw-ev xs rmap lex kstk))))
 
 ;; Element-by-element XAO alpha-renamer for `__xa_vec_lit` inside quasiquote templates.
-(def xa-xao-arw-qq-vec (xs depth rmap lex kstk)
+(def- xa-xao-arw-qq-vec (xs depth rmap lex kstk)
   (if (null (pairp xs))
     (xa-xao-arw-co xs kstk)
     (xa-xao-arw-qq (car xs) depth rmap lex (cons (list 14 (cdr xs) depth rmap lex) kstk))))
 
 ;; CPS helper alpha-renaming only unquoted expressions inside `quasiquote` templates for XAO macro preludes.
-(def xa-xao-arw-qq (form depth rmap lex kstk)
+(def- xa-xao-arw-qq (form depth rmap lex kstk)
   (if (null (pairp form))
     (xa-xao-arw-co form kstk)
     (let ((hd (car form))
@@ -95,7 +95,7 @@
          (xa-xao-arw-qq hd depth rmap lex (cons (list 3 tl depth rmap lex) kstk)))))))
 
 ;; CPS helper alpha-renaming `let`/`let*`/`par-let` binding RHSs and bodies while respecting lexical shadowing.
-(def xa-xao-arw-let-step (hd nd td body blex is-st olex rmap kstk)
+(def- xa-xao-arw-let-step (hd nd td body blex is-st olex rmap kstk)
   (if (null td)
     (xa-xao-arw-list body rmap blex (cons (list 1 (list hd (reverse nd))) kstk))
     (let ((b0 (car td))
@@ -112,7 +112,7 @@
          (xa-xao-arw-list body rmap blex (cons (list 1 (list hd (xa-append-fast (reverse nd) td))) kstk)))))))
 
 ;; CPS helper alpha-renaming `case` clause bodies while leaving datum heads untouched.
-(def xa-xao-arw-case (cls rmap lex kstk)
+(def- xa-xao-arw-case (cls rmap lex kstk)
   (if (null (pairp cls))
     (xa-xao-arw-co cls kstk)
     (let ((cl (car cls)))
@@ -121,7 +121,7 @@
         (xa-xao-arw-co cls kstk)))))
 
 ;; CPS helper alpha-renaming `match`/`recv-match` clauses while shadowing pattern-bound variables.
-(def xa-xao-arw-match-cl (cl done rest isrecv rmap lex kstk)
+(def- xa-xao-arw-match-cl (cl done rest isrecv rmap lex kstk)
   (if (or (null (pairp cl)) (null (pairp (cdr cl))))
     (xa-xao-arw-co cl (cons (list 8 done rest isrecv rmap lex) kstk))
     (let ((pat (car cl))
@@ -134,7 +134,7 @@
           (xa-xao-arw-list crem rmap nlex (cons (list 7 done rest pat isrecv rmap lex) kstk)))))))
 
 ;; CPS-style AST alpha-renamer substituting unit-mangled `__xam_p<uid>_<name>` helper names across macro/helper bodies.
-(def xa-xao-arw-ev (expr rmap lex kstk)
+(def- xa-xao-arw-ev (expr rmap lex kstk)
   (cond
     ((symbolp expr)
      (let ((sn (string-downcase (str expr))))
@@ -178,7 +178,7 @@
             (xa-xao-arw-list args rmap lex (cons (list 1 (list nhd)) kstk)))))))))
 
 ;; Continuation dispatcher for the CPS XAO macro-prelude alpha-renamer.
-(def xa-xao-arw-co (val kstk)
+(def- xa-xao-arw-co (val kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
@@ -244,17 +244,17 @@
         (t (xa-xao-arw-co (xa-xao-append-dotted (nth 1 fr) val) rem))))))
 
 ;; Prepend a proper list prefix onto an arbitrary (possibly dotted) tail.
-(def xa-xao-append-dotted (xs tl)
+(def- xa-xao-append-dotted (xs tl)
   (xa-obj-wasm-bs (reverse xs) tl))
 
 ;; Alpha-rename a sequence of expressions under a unit's mangling map and lexical scope.
-(def xa-xao-arw-exprs (exprs rmap lex acc)
+(def- xa-xao-arw-exprs (exprs rmap lex acc)
   (if (null exprs)
     (reverse acc)
     (xa-xao-arw-exprs (cdr exprs) rmap lex (cons (xa-xao-arw-ev (car exprs) rmap lex nil) acc))))
 
 ;; Alpha-rename refinement-predicate expressions inside a parameter list while preserving dotted tails.
-(def xa-xao-arw-params-loop (ps rmap lex acc)
+(def- xa-xao-arw-params-loop (ps rmap lex acc)
   (if (null (pairp ps))
     (if (null ps) (reverse acc) (xa-xao-append-dotted (reverse acc) ps))
     (let ((p (car ps)))
@@ -264,13 +264,13 @@
         (xa-xao-arw-params-loop (cdr ps) rmap lex (cons p acc))))))
 
 ;; Alpha-rename a return-type refinement predicate (with `result` shadowed).
-(def xa-xao-arw-ret (rt rmap lex)
+(def- xa-xao-arw-ret (rt rmap lex)
   (if (xa-umac-ret-ref-p rt)
     (list (car rt) (xa-xao-arw-ev (nth 1 rt) rmap (xa-avl-put "result" t lex) nil))
     rt))
 
 ;; Rewrite a unit helper function definition to its mangled `__xam_p<uid>_<name>` symbol and alpha-rename its body.
-(def xa-xao-arw-def-form (f rmap)
+(def- xa-xao-arw-def-form (f rmap)
   (if (null rmap)
     f
     (let* ((hdr (nth 1 f))
@@ -294,7 +294,7 @@
       (cons out-hd (cons out-hdr (cons nps nrest))))))
 
 ;; Alpha-rename a `defmacro` body so references to unit helpers target their mangled prelude copies.
-(def xa-xao-arw-mac-form (mf rmap)
+(def- xa-xao-arw-mac-form (mf rmap)
   (if (null rmap)
     mf
     (let* ((ps (nth 2 mf))
@@ -331,7 +331,7 @@
         (xa-xao-collect-pub-rmap (cdr forms) uid rmap)))))
 
 ;; Copy entries for `ks` from one AVL map into another.
-(def xa-xao-merge-avl-keys (ks src dst)
+(def- xa-xao-merge-avl-keys (ks src dst)
   (if (null ks)
     dst
     (let* ((k (car ks))
@@ -339,7 +339,7 @@
       (xa-xao-merge-avl-keys (cdr ks) src (if (null hit) dst (xa-avl-put k (cdr hit) dst))))))
 
 ;; Overlay a unit's private mangling map on top of the shared public mangling map.
-(def xa-xao-merge-avl (over base)
+(def- xa-xao-merge-avl (over base)
   (if (null over)
     base
     (xa-xao-merge-avl-keys (xa-avl-keys-stk (list over) nil) over base)))
@@ -406,7 +406,7 @@
                  (xa-xao-run-base-waves nforms base-mset nid (+ pass-num 1) allow-pre (nth 3 bo)))))))))))
 
 ;; Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
-(def xa-xao-expand-priv-mod-macs-with (um mod-exps sib-forms) !jit
+(def- xa-xao-expand-priv-mod-macs-with (um mod-exps sib-forms) !jit
   (let* ((sp (xa-xao-split-unit-macs um mod-exps nil nil nil))
          (pmacs (nth 0 sp))
          (emacs (nth 1 sp))
@@ -531,7 +531,7 @@
       (xa-xao-mod-metas-to-entries (cdr ms) (cons (cdr m) acc)))))
 
 ;; Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names.
-(def xa-xao-merge-unit-mods (ms seen acc)
+(def- xa-xao-merge-unit-mods (ms seen acc)
   (if (null ms)
     (cons seen acc)
     (let* ((m (car ms))
@@ -541,7 +541,7 @@
         (xa-xao-merge-unit-mods (cdr ms) (xa-avl-put mnm t seen) (cons m acc))))))
 
 ;; Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`.
-(def xa-xao-prescan-mods (units seen acc)
+(def- xa-xao-prescan-mods (units seen acc)
   (if (null units)
     (reverse acc)
     (let ((u (car units)))
@@ -552,7 +552,7 @@
         (xa-xao-prescan-mods (cdr units) seen acc)))))
 
 ;; Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
-(def xa-xao-other-mod-metas (forms all-mods acc)
+(def- xa-xao-other-mod-metas (forms all-mods acc)
   (if (null all-mods)
     (reverse acc)
     (let* ((m (car all-mods))
@@ -562,11 +562,11 @@
         (xa-xao-other-mod-metas forms (cdr all-mods) (cons m acc))))))
 
 ;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-(def xa-xao-other-mods-for-unit (forms all-mods acc)
+(def- xa-xao-other-mods-for-unit (forms all-mods acc)
   (xa-mod-ifm-mods (xa-xao-other-mod-metas forms all-mods acc) nil))
 
 ;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
-(def xa-xao-unit-defines-mod-p (forms mnm)
+(def- xa-xao-unit-defines-mod-p (forms mnm)
   (if (null forms)
     nil
     (let ((f (car forms)))
@@ -576,7 +576,7 @@
         (xa-xao-unit-defines-mod-p (cdr forms) mnm)))))
 
 ;; Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
-(def xa-xao-collect-unit-priv-macs (forms uid mod-exps rmap acc)
+(def- xa-xao-collect-unit-priv-macs (forms uid mod-exps rmap acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -586,20 +586,20 @@
         (xa-xao-collect-unit-priv-macs (cdr forms) uid mod-exps rmap acc)))))
 
 ;; Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
-(def xa-xao-filter-other-uid (tforms self-uid acc)
+(def- xa-xao-filter-other-uid (tforms self-uid acc)
   (if (null tforms)
     (reverse acc)
     (let ((it (car tforms)))
       (xa-xao-filter-other-uid (cdr tforms) self-uid (if (equal (car it) self-uid) acc (cons it acc))))))
 
 ;; Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
-(def xa-xao-strip-alias-defs (aliases acc)
+(def- xa-xao-strip-alias-defs (aliases acc)
   (if (null aliases)
     (reverse acc)
     (xa-xao-strip-alias-defs (cdr aliases) (cons (nth 3 (car aliases)) acc))))
 
 ;; Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
-(def xa-xao-dedup-tagged-helpers (tforms seen acc)
+(def- xa-xao-dedup-tagged-helpers (tforms seen acc)
   (if (null tforms)
     (cons seen (reverse acc))
     (let* ((it (car tforms))
@@ -618,7 +618,7 @@
 
 ;; Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
 ;; expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
-(def xa-xao-pass1a-units (units uid pub-rmap uinfo-acc outer-types outer-mods)
+(def- xa-xao-pass1a-units (units uid pub-rmap uinfo-acc outer-types outer-mods)
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
     (let* ((u0 (xa-norm-vec-lits (car units)))
@@ -635,7 +635,7 @@
         (cons (list uid mod-exps um0 priv-rmap hasm) uinfo-acc) outer-types outer-mods))))
 
 ;; Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
-(def xa-xao-index-pass1a (uinfos pub-rmap hmap tmap pub-raw)
+(def- xa-xao-index-pass1a (uinfos pub-rmap hmap tmap pub-raw)
   (if (null uinfos)
     (list hmap tmap pub-raw)
     (let* ((ui (car uinfos))
@@ -646,14 +646,14 @@
       (xa-xao-index-pass1a (cdr uinfos) pub-rmap (nth 0 hr) (nth 1 hr) (cdr (nth 2 hr))))))
 
 ;; Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
-(def xa-xao-mark-uids (tforms self-uid acc)
+(def- xa-xao-mark-uids (tforms self-uid acc)
   (if (null tforms)
     acc
     (let ((u (car (car tforms))))
       (xa-xao-mark-uids (cdr tforms) self-uid (if (equal u self-uid) acc (xa-avl-put (str u) t acc))))))
 
 ;; Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
-(def xa-xao-pass1b-needed-uids (uinfos pub-rmap0 hmap tmap acc)
+(def- xa-xao-pass1b-needed-uids (uinfos pub-rmap0 hmap tmap acc)
   (if (null uinfos)
     acc
     (let* ((ui (car uinfos))
@@ -675,20 +675,20 @@
           (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap (xa-xao-mark-uids h0 uid acc1)))))))
 
 ;; Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
-(def xa-xao-arw-mac-list (ms uid rmap acc)
+(def- xa-xao-arw-mac-list (ms uid rmap acc)
   (if (null ms)
     (reverse acc)
     (xa-xao-arw-mac-list (cdr ms) uid rmap (cons (cons uid (xa-xao-arw-mac-form (car ms) rmap)) acc))))
 
 ;; True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
-(def xa-xao-has-pending-sib-p (tforms self-uid pending)
+(def- xa-xao-has-pending-sib-p (tforms self-uid pending)
   (cond
     ((null tforms) nil)
     ((and (not (equal (car (car tforms)) self-uid)) (not (null (xa-avl-get (str (car (car tforms))) pending)))) t)
     (t (xa-xao-has-pending-sib-p (cdr tforms) self-uid pending))))
 
 ;; Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
-(def xa-xao-pass1b-pending-init (uinfos need-uids acc)
+(def- xa-xao-pass1b-pending-init (uinfos need-uids acc)
   (if (null uinfos)
     acc
     (let* ((ui (car uinfos))
@@ -702,7 +702,7 @@
 
 ;; One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
 ;; Returns `(list uinfos2 new-pending changed-p)`.
-(def xa-xao-pass1b-wave (uinfos pub-rmap0 hmap tmap pub-raw pending force pend-acc chg acc) !jit
+(def- xa-xao-pass1b-wave (uinfos pub-rmap0 hmap tmap pub-raw pending force pend-acc chg acc) !jit
   (if (null uinfos)
     (list (reverse acc) pend-acc chg)
     (let* ((ui (car uinfos))
@@ -732,7 +732,7 @@
                 (cons (list uid mod-exps um priv-rmap1 hasm) acc)))))))))
 
 ;; Rebuild the shared public mangling map across all units after Pass 1b waves finish.
-(def xa-xao-pass1b-finish (uinfos pub-rmap acc)
+(def- xa-xao-pass1b-finish (uinfos pub-rmap acc)
   (if (null uinfos)
     (cons pub-rmap (reverse acc))
     (let* ((ui (car uinfos))
@@ -743,7 +743,7 @@
 
 ;; Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
 ;; can call a sibling helper whose own body relies on that sibling's private macro.
-(def xa-xao-pass1b-fixpt (uinfos pub-rmap0 hmap tmap pub-raw pending round) !jit
+(def- xa-xao-pass1b-fixpt (uinfos pub-rmap0 hmap tmap pub-raw pending round) !jit
   (if (or (null pending) (>= round 16))
     uinfos
     (let* ((w (xa-xao-pass1b-wave uinfos pub-rmap0 hmap tmap pub-raw pending nil nil nil nil))
@@ -774,7 +774,7 @@
 
 ;; Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
 ;; exported macros (`emmap`) a private macro's helpers call while being defined.
-(def xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap emmap seen acc)
+(def- xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap emmap seen acc)
   (if (null uinfos)
     acc
     (let* ((ui (car uinfos))
@@ -816,7 +816,7 @@
         (cons ext-refs need-full)))))
 
 ;; Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
-(def xa-xao-unit-has-unqual-import-stk (stk)
+(def- xa-xao-unit-has-unqual-import-stk (stk)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-xao-unit-has-unqual-import-stk (cdr stk)))
@@ -833,7 +833,7 @@
          (t (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))))))))
 
 ;; True when an `(import M ...)` option list carries `:as`.
-(def xa-xao-imp-has-as-p (opts)
+(def- xa-xao-imp-has-as-p (opts)
   (cond
     ((null (pairp opts)) nil)
     ((and (symbolp (car opts)) (equal (string-downcase (str (car opts))) ":as")) t)
@@ -870,7 +870,7 @@
     (t (xa-xao-sym-in-list-p target (cdr xs)))))
 
 ;; Filter symbols down to ADT constructors registered in the unit-tagged helper map.
-(def xa-xao-filter-tagged-data-syms (syms hmap acc)
+(def- xa-xao-filter-tagged-data-syms (syms hmap acc)
   (if (null syms)
     acc
     (let* ((nm (car syms))
@@ -1030,7 +1030,7 @@
         (xa-xao-macgen-set (cdr tmacs) acc)))))
 
 ;; Find top-level calls to macro-generating macros in a unit so their generated `defmacro`s can be harvested.
-(def xa-xao-pick-top-calls (forms mgset acc)
+(def- xa-xao-pick-top-calls (forms mgset acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -1088,7 +1088,7 @@
               (xa-xao-harvest-macgen-units (cdr uinfos) mgset base-forms base-mset rmaps (car pk) (cdr pk)))))))))
 
 ;; Strip type/refinement wrappers from a parameter list to build forwarding alias definitions.
-(def xa-xao-param-names-only (ps acc)
+(def- xa-xao-param-names-only (ps acc)
   (if (null (pairp ps))
     (reverse acc)
     (let ((p (car ps)))
@@ -1097,7 +1097,7 @@
 ;; Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
 ;; value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
 ;; (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
-(def xa-xao-param-args-only (ps acc)
+(def- xa-xao-param-args-only (ps acc)
   (cond
     ((null (pairp ps)) (reverse acc))
     ((xa-xif-rest-marker-p (car ps)) (xa-xao-param-args-only (cdr ps) acc))
@@ -1108,7 +1108,7 @@
 ;; Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
 ;; list it received is spread back into the target's rest slot; a plain call would hand that list on as
 ;; one more extra argument and the variadic lowering would pack it a second time.
-(def xa-xao-alias-call (msym ps pargs)
+(def- xa-xao-alias-call (msym ps pargs)
   (if (< (xa-rest-marker-idx ps 0) 0)
     (cons msym pargs)
     (cons 'apply (cons msym pargs))))
@@ -1206,7 +1206,7 @@
       (xa-xao-wrap-pre-items (cdr tforms) (cons (list 'xao-pre-item (car it) (cdr it)) acc)))))
 
 ;; Build an AVL set of lowercase macro names from unit-tagged macro records.
-(def xa-xao-mac-names-set (tmacs acc)
+(def- xa-xao-mac-names-set (tmacs acc)
   (if (null tmacs)
     acc
     (let ((mnm (string-downcase (str (nth 1 (cdr (car tmacs)))))))
@@ -1267,7 +1267,7 @@
 
 ;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
 ;; including cross-unit pure helpers called by module-private `defmacro`s.
-(def xa-xao-macro-prelude-with-types (units outer-types outer-mods) !jit
+(def- xa-xao-macro-prelude-with-types (units outer-types outer-mods) !jit
   (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types outer-mods))
          (pub-rmap (car p1))
          (uinfos (cdr p1))
@@ -1312,7 +1312,7 @@
             (xa-append-fast items (xa-append-fast mg-aliases (cdr pal)))))))))
 
 ;; Validate that every entry in `srcs` is a string and count the list length before parallel parsing.
-(def xa-xao-check-unit-srcs (srcs n)
+(def- xa-xao-check-unit-srcs (srcs n)
   (cond
     ((null srcs) n)
     ((null (pairp srcs)) (error "Malformed XAO unit source entry"))
@@ -1320,14 +1320,14 @@
     (t (xa-xao-check-unit-srcs (cdr srcs) (fx+ n 1)))))
 
 ;; Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
-(def xa-xao-parse-unit-worker (s)
+(def- xa-xao-parse-unit-worker (s)
   (let ((parsed (xa-std-parse-lisp s)))
     (if (xa-ast-exceeds-depth-p parsed 200)
       '__xa_deep_unit
       parsed)))
 
 ;; Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread.
-(def xa-xao-vec-to-list-rev (v srcv i acc)
+(def- xa-xao-vec-to-list-rev (v srcv i acc)
   (if (fx< i 0)
     acc
     (let* ((it (at v i))
@@ -1346,7 +1346,7 @@
     (xa-xao-parse-unit-srcs-seq srcs acc)))
 
 ;; Sequential fallback parsing unit source strings into S-expression lists.
-(def xa-xao-parse-unit-srcs-seq (srcs acc)
+(def- xa-xao-parse-unit-srcs-seq (srcs acc)
   (cond
     ((null srcs) (reverse acc))
     ((null (pairp srcs)) (error "Malformed XAO unit source entry"))
@@ -1361,7 +1361,7 @@
   (xa-xao-macro-prelude (xa-xao-parse-unit-srcs unit-srcs nil)))
 
 ;; Build an AVL set of original function names covered by a list of `xao-pre-alias` items.
-(def xa-xao-alias-names-set (aliases acc)
+(def- xa-xao-alias-names-set (aliases acc)
   (if (null aliases)
     acc
     (xa-xao-alias-names-set (cdr aliases) (xa-avl-put (nth 2 (car aliases)) t acc))))
@@ -1409,7 +1409,7 @@
         (xa-xao-unit-fn-names (cdr forms) acc)))))
 
 ;; Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
-(def xa-xao-is-mangled-helper-p (f)
+(def- xa-xao-is-mangled-helper-p (f)
   (let ((fn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
                      (equal (string-downcase (str (car f))) "def"))
               (xa-def-hdr-name (nth 1 f))
@@ -1438,7 +1438,7 @@
         (error "Malformed XAO macro prelude item")))))
 
 ;; Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
-(def xa-xao-read-pre-types (entries acc)
+(def- xa-xao-read-pre-types (entries acc)
   (cond
     ((null entries) acc)
     ((not (pairp entries)) (error "Malformed XAO macro prelude type headers"))
@@ -1531,7 +1531,7 @@
       (xa-xao-put-type-ext-syms (cdr syms) hmap tmap (if (null tag) acc (xa-avl-put tag t acc))))))
 
 ;; True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
-(def xa-xao-alias-hit-p (hit)
+(def- xa-xao-alias-hit-p (hit)
   (and (pairp hit) (pairp (cdr hit)) (pairp (cdr (cdr hit))) (symbolp (car (cdr (cdr hit))))
        (equal (string-downcase (str (car (cdr (cdr hit))))) "type")))
 
@@ -1589,7 +1589,7 @@
       (xa-air-pick-top-fn-pfx funs ext-map pfx (fx+ idx 1)))))
 
 ;; Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
-(def xa-air-build-fn-lbl-map-loop (names cmod acc)
+(def- xa-air-build-fn-lbl-map-loop (names cmod acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -1649,7 +1649,7 @@
         (xa-sb-put lbl (list kind payload) acc)))))
 
 ;; Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
-(def xa-air-extra-pub-std-p (nm)
+(def- xa-air-extra-pub-std-p (nm)
   (or (equal nm "map-get-or")
       (equal nm "get-or")
       (equal nm "vec-get-or")
@@ -1659,7 +1659,7 @@
 
 ;; Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
 ;; functions vs user-defined roots.
-(def xa-air-embedded-std-fn-p (nm locals)
+(def- xa-air-embedded-std-fn-p (nm locals)
   (let ((n (len nm)))
     (or (and (fx>= n 7) (equal (sub nm 0 7) "xa-std-"))
         (and (fx>= n 8) (equal (sub nm 0 8) "xa-pvec-") (xa-sb-get-val nm locals))
@@ -1668,7 +1668,7 @@
         (xa-air-extra-pub-std-p nm))))
 
 ;; Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
-(def xa-air-collect-user-roots (names locals acc)
+(def- xa-air-collect-user-roots (names locals acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
@@ -1677,7 +1677,7 @@
 
 ;; Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a
 ;; symbol needs; 64 marks a direct reference to an embedded stdlib function (`xa-std-*`), which needs the stdlib embedded.
-(def xa-air-hook-mask-sym (sn0 mask)
+(def- xa-air-hook-mask-sym (sn0 mask)
   (let ((sn (xa-bi-name sn0)))
     (cond
       ((equal sn "parse-lisp") (fxor mask 1))
@@ -1715,7 +1715,7 @@
 ;; Walks forms (including raw `#(...)` vectors before normalization) for a reference to `apply`, the only head
 ;; whose variadic lowering can emit a runtime proper-list guard; quasiquoted vector templates evaluate unquoted
 ;; elements, so raw vectors are searched too.
-(def xa-air-has-apply-loop (stk)
+(def- xa-air-has-apply-loop (stk)
   (if (null stk)
     nil
     (let ((e (car stk))
@@ -1790,7 +1790,7 @@
 
 ;; True when post-expansion `pforms` contains an explicit top-level `(export ...)` form (as opposed to
 ;; `export-c`/`ffi-callback` entries that the scanner also appends to `xcmexports` for closed-world safety).
-(def xa-air-shake-has-export-p (pforms)
+(def- xa-air-shake-has-export-p (pforms)
   (cond
     ((null pforms) nil)
     ((and (pairp (car pforms)) (eq (car (car pforms)) 'export)) t)
@@ -1876,7 +1876,7 @@
 ;; Drops unreachable imported module exports (`mod/fn`) only when `(module ...)` expansion ran (`has-mod`) and
 ;; entry-unit or explicit `export-c` roots exist (`has-entry`), keeping module-free `|a/b|` defs and standalone
 ;; `(module ...)` units intact.
-(def xa-air-shake-all-std-u (mod mod-info)
+(def- xa-air-shake-all-std-u (mod mod-info)
   (let ((funs (xa-cmod-xcmfuns mod)))
     (if (null funs)
       mod
@@ -1901,12 +1901,12 @@
             (xa-cmod-with-v mod (put v 1 kept))))))))
 
 ;; Backwards-compatible wrapper for `xa-air-shake-all-std-u` when no pre-expansion module provenance is supplied.
-(def xa-air-shake-all-std (mod)
+(def- xa-air-shake-all-std (mod)
   (xa-air-shake-all-std-u mod nil))
 
 ;; Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
 ;; their definitions are public. A user override of a public stdlib name remains a normal export.
-(def xa-air-shake-pub-roots (names locals st acc)
+(def- xa-air-shake-pub-roots (names locals st acc)
   (if (null names)
     (reverse acc)
     (let* ((nm (car names))
@@ -1963,7 +1963,7 @@
 
 ;; Collect, in source order, user functions missing from the retained subsequence. A user override of a
 ;; prelude name is still user code and must go through the same dead-definition checking.
-(def xa-air-dropped-user-fns (names kept locals st acc)
+(def- xa-air-dropped-user-fns (names kept locals st acc)
   (cond
     ((null names) (reverse acc))
     ((and (pairp kept) (equal (car names) (car kept)))
@@ -2095,7 +2095,7 @@
 
 ;; Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
 ;; non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
-(def xa-air-mt-std-roots (mt-opts mod std-roots)
+(def- xa-air-mt-std-roots (mt-opts mod std-roots)
   (if (null mt-opts)
     std-roots
     (let* ((ffi (xa-cmod-ffi mod))
@@ -2114,7 +2114,7 @@
     (cons (xa-trace-cache-retcounts (car tr)) (cdr tr))))
 
 ;; Standard AIR frontend preparation wrapper with stdlib hooks enabled.
-(def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
+(def- xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
 ;; Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
@@ -2233,7 +2233,7 @@
   (xa-air-opt-compile-hmod-opts fast-p hmod nil))
 
 ;; Optimize, verify AIR-H, lower H-to-L, optimize AIR-L, and verify AIR-L (enforcing verifier checks for sandbox/caps builds).
-(def xa-air-opt-verify-hmod-opts (sb hmod no-inline-p)
+(def- xa-air-opt-verify-hmod-opts (sb hmod no-inline-p)
   (let ((hor (if sb (xa-air-ok hmod) (xa-air-opt-h-mod-opts hmod no-inline-p))))
     (if (xa-air-err-p hor)
       (error (cdr hor))
@@ -2258,14 +2258,14 @@
   (xa-air-opt-verify-hmod-opts sb hmod nil))
 
 ;; Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
-(def xa-str-last-byte (s ch i)
+(def- xa-str-last-byte (s ch i)
   (cond
     ((< i 0) -1)
     ((equal (char-code-at s i) ch) i)
     (t (xa-str-last-byte s ch (- i 1)))))
 
 ;; True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
-(def xa-str-digits-from-p (s i n)
+(def- xa-str-digits-from-p (s i n)
   (cond
     ((fx>= i n) t)
     ((let ((c (char-code-at s i))) (and (fx>= c 48) (fx<= c 57)))
@@ -2273,7 +2273,7 @@
     (t nil)))
 
 ;; Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name.
-(def xa-air-strip-sroa-env (fname)
+(def- xa-air-strip-sroa-env (fname)
   (let* ((n (len fname))
          (us (xa-str-last-byte fname 95 (fx- n 1)))
          (p (fx- us 6)))
@@ -2294,7 +2294,7 @@
       nil)))
 
 ;; Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`.
-(def xa-air-lbl-user-fid (name fn-lbl-map)
+(def- xa-air-lbl-user-fid (name fn-lbl-map)
   (let ((hit (if (or (null name) (null fn-lbl-map)) nil (xa-sb-get name fn-lbl-map))))
     (if (and (not (null hit)) (pairp (cdr (cdr (cdr (cdr hit))))))
       (nth 3 (cdr hit))
@@ -2367,7 +2367,7 @@
         (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)))))
 
 ;; True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label.
-(def xa-air-lam-pair-p (e)
+(def- xa-air-lam-pair-p (e)
   (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)) (fx> (len (nth 1 e)) 10) (string-eq-at (nth 1 e) 0 "xclo_lam_f")))
 
 ;; Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.

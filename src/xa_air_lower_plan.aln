@@ -46,7 +46,7 @@
        (fx= (fxand (xa-air-l-st-fncaps st) 256) 0)))
 
 ;; Return `((pure t))` when closure calls are statically known pure, otherwise `nil`.
-(def xa-air-l-clo-call-attrs (st)
+(def- xa-air-l-clo-call-attrs (st)
   (if (xa-air-l-pure-clo-ok-p st) (list (list "pure" t)) nil))
 
 ;; Recognize a `case` catch-all clause key (`t` or `else`).
@@ -55,7 +55,7 @@
       (and (symbolp hd) (equal (symbol-to-string hd) "else"))))
 
 ;; Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`).
-(def xa-air-l-is-cond-default-p (tst env fn-sigs)
+(def- xa-air-l-is-cond-default-p (tst env fn-sigs)
   (or (and (eq tst t) (xa-air-l-kw-free-p "t" env fn-sigs))
       (and (symbolp tst) (equal (symbol-to-string tst) "else") (xa-air-l-kw-free-p "else" env fn-sigs))
       (and (symbolp tst) (equal (symbol-to-string tst) "otherwise") (xa-air-l-kw-free-p "otherwise" env fn-sigs))))
@@ -89,7 +89,7 @@
 
 ;; Check whether `args` of an `and` condition is the exact shadow-proof 61-bit fixnum guard pattern
 ;; `((__xa_b_numberp x) (__xa_b_not (__xa_b_f64p x)) (__xa_b_>= x -2^60) (__xa_b_<= x 2^60-1))`, returning `x` or nil.
-(def xa-air-l-cond-fixnum-and-sym (args)
+(def- xa-air-l-cond-fixnum-and-sym (args)
   (if (not (fx= (xa-list-len args) 4))
     nil
     (let ((c0 (nth 0 args)))
@@ -119,7 +119,7 @@
             nil))))))
 
 ;; Return the immutable lexical variable name of symbol expression `e` when `allow` is true, else nil.
-(def xa-air-l-cond-ref-sym (allow e env)
+(def- xa-air-l-cond-ref-sym (allow e env)
   (if (and allow (symbolp e) (not (null e)) (not (eq e t)))
     (let* ((sn (symbol-to-string e))
            (vh (xa-sb-get-val sn env)))
@@ -127,7 +127,7 @@
     nil))
 
 ;; Return the proven non-nil refinement kind of an elided `opt:<inner>` parameter named by symbol `e`, else nil.
-(def xa-air-l-known-opt-kind (e env st)
+(def- xa-air-l-known-opt-kind (e env st)
   (let ((fb (xa-air-l-st-fbip st)))
     (if (or (not (pairp fb)) (not (pairp (cdr fb))) (not (pairp (cdr (cdr fb))))
             (not (symbolp e)) (null e) (eq e t))
@@ -257,14 +257,14 @@
 
 ;; True for a well-formed `let`/`let*` (proper binding list, every binding parseable, no duplicate `let` names) that
 ;; binds no `__xa_setq`-assigned name (whose mutable slot would add block arguments to the condition's edges).
-(def xa-air-l-cond-let-ok-p (seq-p args st)
+(def- xa-air-l-cond-let-ok-p (seq-p args st)
   (and (pairp args)
        (xa-air-proper-list-p (car args))
        (xa-air-l-cond-let-binds-ok-p (car args) (xa-air-l-st-setqnames st))
        (or seq-p (not (xa-air-err-p (xa-air-l-check-let-binds (car args) (map)))))))
 
 ;; True when every binding parses and none of the bound names is in the setq name set `sq`.
-(def xa-air-l-cond-let-binds-ok-p (bs sq)
+(def- xa-air-l-cond-let-binds-ok-p (bs sq)
   (if (null bs)
     t
     (let ((bn (xa-air-l-let-bind-name (car bs))))
@@ -274,7 +274,7 @@
 
 ;; Lower a well-formed `let`/`let*` in test position: bindings evaluate exactly as in value position, then the body
 ;; runs in test position (`xa-air-l-eval-cond-body`) and the branch scopes revert to `env`.
-(def xa-air-l-eval-cond-let (seq-p args env true-blk false-blk allow-t allow-f kstk st)
+(def- xa-air-l-eval-cond-let (seq-p args env true-blk false-blk allow-t allow-f kstk st)
   (let ((bs (car args))
         (body (cdr args)))
     (if (null bs)
@@ -288,7 +288,7 @@
           st)))))
 
 ;; Emit a chain of `h.null?`/`h.eq`/`h.equal` branches testing a `case` subject against one clause's literal keys.
-(def xa-air-l-eval-case-keys (keys subj hit-blk next-blk env kstk st)
+(def- xa-air-l-eval-case-keys (keys subj hit-blk next-blk env kstk st)
   (if (null keys)
     (let ((st1 (xa-air-l-close-blk (xa-air-l-jump-term next-blk nil st) st)))
       (xa-air-l-cont (list 'case-keys-done) kstk st1))
@@ -401,13 +401,13 @@
                  st1)))))))))
 
 ;; Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
-(def xa-air-l-ffi-inline-p (rt-name)
+(def- xa-air-l-ffi-inline-p (rt-name)
   (and (stringp rt-name) (fx>= (len rt-name) 14) (string-eq-at rt-name 0 "rt_ffi_")
        (xa-set-has rt-name
          " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be ")))
 
 ;; Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
-(def- xa-air-l-emit-ffi-base-off (base wo st)
+(def xa-air-l-emit-ffi-base-off (base wo st)
   (let* ((ptr (xa-air-l-emit1-attrs "ffp" "ptr" "l.i64.to.ptr" (list (list 'var base)) (list (list "cap" "ffi")) st))
          (off (xa-air-l-emit1 "ffo" "i64" "l.sar" (list (list 'var wo) (list 'imm-i 3)) (cdr ptr))))
     (list (car ptr) (car off) (cdr off))))
@@ -441,7 +441,7 @@
 
 ;; Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
 ;; `b-cold` on failure and returning `(wv . st)` in the open fast block.
-(def xa-air-l-emit-ffi-val-guard (vv u8-p b-cold st)
+(def- xa-air-l-emit-ffi-val-guard (vv u8-p b-cold st)
   (let* ((wvr (xa-air-l-emit1 "fvw" "i64" "l.val.bits" (list (list 'var vv)) st))
          (wv (car wvr))
          (vtg (xa-air-l-emit1 "fvt" "i64" "l.and" (list (list 'var wv) (list 'imm-i 7)) (cdr wvr)))
@@ -958,7 +958,7 @@
     (t nil)))
 
 ;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
-(def xa-air-l-emit-call1-attrs (fname vargs rg0 attrs st)
+(def- xa-air-l-emit-call1-attrs (fname vargs rg0 attrs st)
   (let* ((rfact (xa-air-l-retguard-fact rg0))
          (cargs (cons (list 'imm-sym fname) vargs)))
     (cond
@@ -999,7 +999,7 @@
 
 ;; Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
 ;; proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
-(def xa-air-l-sacc-refine-field (v rg0 st)
+(def- xa-air-l-sacc-refine-field (v rg0 st)
   (let ((f (xa-air-l-retguard-fact rg0)))
     (if (null f)
       (cons v st)
@@ -1007,7 +1007,7 @@
 
 ;; Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
 ;; leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
-(def xa-air-l-sacc-load (obj k st)
+(def- xa-air-l-sacc-load (obj k st)
   (let* ((bf (xa-air-l-fresh-blk "safl_" st))
          (st1 (->> (cdr bf)
                 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bf) nil)) nil nil))
@@ -1018,7 +1018,7 @@
 
 ;; Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
 ;; own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
-(def xa-air-l-emit-sacc-proven (k rg0 obj st)
+(def- xa-air-l-emit-sacc-proven (k rg0 obj st)
   (let* ((fr (xa-air-l-sacc-load obj k st))
          (gr (if (null rg0) fr (xa-air-l-emit-one-retguard-nonopt (car fr) rg0 (cdr fr)))))
     (cons (car gr) (xa-air-l-sacc-note (car gr) rg0 (cdr gr)))))
@@ -1026,7 +1026,7 @@
 ;; Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
 ;; return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
 ;; Returns `(result . st)`.
-(def xa-air-l-emit-sacc-checked (fname k nf tag rg0 obj st)
+(def- xa-air-l-emit-sacc-checked (fname k nf tag rg0 obj st)
   (let* ((bfld (xa-air-l-fresh-blk "sash_" st))
          (bok (xa-air-l-fresh-blk "saok_" (cdr bfld)))
          (bslow (xa-air-l-fresh-blk "sasl_" (cdr bok)))
@@ -1098,7 +1098,7 @@
 
 ;; Evaluate call argument expressions left-to-right via the continuation stack and append pre-evaluated
 ;; trailing values (used by `->>`).
-(def xa-air-l-eval-args-last (exprs last-vs env tag data kstk st)
+(def- xa-air-l-eval-args-last (exprs last-vs env tag data kstk st)
   (if (null exprs)
     (xa-air-l-finish-args tag data last-vs env kstk st)
     (xa-air-l-eval (car exprs) env nil 1
@@ -1128,13 +1128,13 @@
 
 ;; Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
 ;; `lambda` whose capabilities are checked directly on its `h.clo.new`.
-(def xa-air-l-direct-callee-p (s env fn-sigs)
+(def- xa-air-l-direct-callee-p (s env fn-sigs)
   (or (xa-air-l-direct-callee-sym-p s env fn-sigs)
       (and (pairp s) (xa-air-proper-list-p s) (xa-air-l-sym-eq (car s) "lambda")
            (pairp (cdr s)) (xa-air-l-kw-free-p "lambda" env fn-sigs))))
 
 ;; Format a compile-time call arity mismatch error.
-(def xa-air-l-arity-err (name lo hi argc)
+(def- xa-air-l-arity-err (name lo hi argc)
   (xa-air-err
     (cat "Arity mismatch: "
       (cat name
@@ -1321,21 +1321,21 @@
          (xa-air-l-push-setq-proper (cdr xs) orig (if (pairp e) (cons e acc) acc))))))
 
 ;; Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
-(def xa-air-l-push-cond-scan (cls acc)
+(def- xa-air-l-push-cond-scan (cls acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
       (xa-air-l-push-cond-scan (cdr cls) (if (pairp cl) (xa-air-l-push-setq-proper cl acc acc) acc)))))
 
 ;; Queue all `case` clause body forms onto the `__xa_setq` scanner worklist.
-(def xa-air-l-push-case-scan (cls acc)
+(def- xa-air-l-push-case-scan (cls acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
       (xa-air-l-push-case-scan (cdr cls) (if (pairp cl) (xa-air-l-push-setq-proper (cdr cl) acc acc) acc)))))
 
 ;; Find `__xa_setq` targets without descending into quoted data or nested lambdas.
-(def xa-air-l-scan-setq-loop (stk acc)
+(def- xa-air-l-scan-setq-loop (stk acc)
   (if (null stk)
     acc
     (let ((e (car stk)) (rem (cdr stk)))
@@ -1374,14 +1374,14 @@
   (xa-air-l-scan-setq-loop body nil))
 
 ;; Push every expression in a list onto a scope-aware AST worklist paired with the current bound-names set.
-(def xa-air-l-push-bound-all (xs bnd acc)
+(def- xa-air-l-push-bound-all (xs bnd acc)
   (if (null xs)
     acc
     (xa-air-l-push-bound-all (cdr xs) bnd (cons (list (car xs) bnd) acc))))
 
 ;; Queue `let`/`let*` RHS expressions with their active bound-name set and return the extended sequential
 ;; binding set.
-(def xa-air-l-push-let-bnd (bs seq-p bnd acc)
+(def- xa-air-l-push-let-bnd (bs seq-p bnd acc)
   (if (null bs)
     (cons bnd acc)
     (let ((bn (xa-air-l-let-bind-name (car bs))))
@@ -1392,7 +1392,7 @@
           (xa-air-l-push-let-bnd (cdr bs) seq-p nb s1))))))
 
 ;; Queue `cond` clause test and body forms paired with the current lexical bound-name set.
-(def xa-air-l-push-cond-bnd (cls bnd acc)
+(def- xa-air-l-push-cond-bnd (cls bnd acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
@@ -1402,7 +1402,7 @@
           (xa-air-l-push-bound-all (cdr cl) bnd (cons (list (car cl) bnd) acc)))))))
 
 ;; Queue `case` clause body forms paired with the current lexical bound-name set.
-(def xa-air-l-push-case-bnd (cls bnd acc)
+(def- xa-air-l-push-case-bnd (cls bnd acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
@@ -1412,7 +1412,7 @@
 
 ;; Queue `->>` step symbols and subexpressions paired with the current lexical bound-name set for
 ;; free-variable analysis.
-(def xa-air-l-push-thread-bnd (steps bnd acc)
+(def- xa-air-l-push-thread-bnd (steps bnd acc)
   (if (null steps)
     acc
     (let* ((s (car steps))
@@ -1519,7 +1519,7 @@
 
 ;; Emit `l.load` instructions at offsets `36 + 8*i` from `l.clo.self` to unpack captured closure
 ;; variables into the lambda entry environment.
-(def xa-air-l-emit-lam-caps-loop (caps self-clo idx env st)
+(def- xa-air-l-emit-lam-caps-loop (caps self-clo idx env st)
   (if (null caps)
     (cons env st)
     (let* ((orig-nm (car (car caps)))
@@ -1530,21 +1530,21 @@
       (xa-air-l-emit-lam-caps-loop (cdr caps) self-clo (fx+ idx 1) (car br) (cdr br)))))
 
 ;; Mint a unique lifted lambda function name `__air_lam_<root>_<id>` avoiding collisions with existing signatures.
-(def xa-air-l-fresh-lam-name (root-fn lam-id fn-sigs)
+(def- xa-air-l-fresh-lam-name (root-fn lam-id fn-sigs)
   (let ((cand (xa-cat4 "__air_lam_" root-fn "_" (number-to-string lam-id))))
     (if (null (xa-sb-has-p cand fn-sigs))
       (cons cand (fx+ lam-id 1))
       (xa-air-l-fresh-lam-name root-fn (fx+ lam-id 1) fn-sigs))))
 
 ;; Extract `(var <ssa>)` operands for captured outer values to pass into `h.clo.new`.
-(def xa-air-l-cap-vars-loop (caps acc)
+(def- xa-air-l-cap-vars-loop (caps acc)
   (if (null caps)
     (reverse acc)
     (xa-air-l-cap-vars-loop (cdr caps) (cons (list 'var (cdr (car caps))) acc))))
 
 ;; Extract a compiler-injected leading `(__xa_lam_ret "<kind>")` return-guard directive from a lambda body,
 ;; returning `(cons kind-str remaining-body)` or `(cons nil body0)` when absent.
-(def xa-air-l-extract-lam-ret (body0)
+(def- xa-air-l-extract-lam-ret (body0)
   (if (and (pairp body0) (pairp (cdr body0)))
     (let ((hd (car body0)))
       (if (and (pairp hd) (xa-air-proper-list-p hd) (fx= (xa-list-len hd) 2)
@@ -1647,7 +1647,7 @@
 ;; Unbox raw-f64-struct constructor fields: an `h.check` of kind `f64` (trapping with `type` like a field type guard;
 ;; dropped when the field is proven f64) then `h.f64.unbox`, which reuses the raw register of a same-block f64 result
 ;; whose box H->L lowering then elides.
-(def xa-air-l-unbox-f64-loop (vnames st acc)
+(def- xa-air-l-unbox-f64-loop (vnames st acc)
   (if (null vnames)
     (cons (reverse acc) st)
     (let* ((v (car vnames))
@@ -1657,7 +1657,7 @@
 
 ;; Store unboxed `f64` or `i64` field values sequentially at byte offsets `16 + 8*i` of a freshly
 ;; allocated raw struct.
-(def xa-air-l-store-raw-fields (mty p uvars idx st)
+(def- xa-air-l-store-raw-fields (mty p uvars idx st)
   (if (null uvars)
     st
     (let ((st1 (xa-air-l-emit-0 "l.store"
@@ -1673,7 +1673,7 @@
 
 ;; Lower `__xa_raw_f64_struct`: unbox f64 fields, allocate a subtag-120 object, store its tag and unboxed
 ;; fields, and tag as pointer 5.
-(def xa-air-l-emit-raw-f64-struct (tag-q vnames st)
+(def- xa-air-l-emit-raw-f64-struct (tag-q vnames st)
   (let* ((ur (xa-air-l-unbox-f64-loop vnames st nil))
          (uvars (car ur))
          (st1 (cdr ur))
@@ -1691,7 +1691,7 @@
 
 ;; Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 ;; raw-i64-struct fields.
-(def xa-air-l-unbox-i64-loop (vnames st acc)
+(def- xa-air-l-unbox-i64-loop (vnames st acc)
   (if (null vnames)
     (cons (reverse acc) st)
     (let* ((v (car vnames))
@@ -1734,7 +1734,7 @@
 
 ;; Lower `__xa_raw_i64_struct`: unbox i64 fields, allocate a subtag-152 object, store its tag and unboxed
 ;; fields, and tag as pointer 5.
-(def xa-air-l-emit-raw-i64-struct (tag-q vnames st)
+(def- xa-air-l-emit-raw-i64-struct (tag-q vnames st)
   (let* ((ur (xa-air-l-unbox-i64-loop vnames st nil))
          (rvars (car ur))
          (st1 (cdr ur))
@@ -1752,13 +1752,13 @@
 
 ;; Lower constant-index `__xa_raw_f64_ref` on a raw f64 struct known to hold field `ci`: load the field and box it with
 ;; `h.f64.box` (elided by H->L lowering when only same-block f64 consumers use it).
-(def xa-air-l-emit-raw-known-f64-ref (obj-v ci st)
+(def- xa-air-l-emit-raw-known-f64-ref (obj-v ci st)
   (let ((fvr (xa-air-l-emit1 "rfv" "f64" "l.load" (list (list 'imm-type "f64") (list 'var obj-v) (list 'imm-i (fx+ 11 (fx* (fx- ci 1) 8)))) st)))
     (xa-air-l-emit1 "rfb" "val" "h.f64.box" (list (list 'var (car fvr))) (cdr fvr))))
 
 ;; Lower constant-index `__xa_raw_i64_ref` on a raw i64 struct known to hold field `ci`: load the field and box it as a
 ;; fixnum, or as a bignum through cold `rt_i64_to_val` when it does not fit.
-(def xa-air-l-emit-raw-known-i64-ref (obj-v ci st)
+(def- xa-air-l-emit-raw-known-i64-ref (obj-v ci st)
   (let* ((rvr (xa-air-l-emit1 "rrv" "i64" "l.load" (list (list 'imm-type "i64") (list 'var obj-v) (list 'imm-i (fx+ 11 (fx* (fx- ci 1) 8)))) st))
          (rv (car rvr))
          (shr (xa-air-l-fresh-val "rsh_" (cdr rvr)))
@@ -1837,7 +1837,7 @@
 
 ;; One xa-air-l-uniq-walk step: the unique container kind leaf `e` yields, `'div` for a form that never returns, the
 ;; `(expr . shadow)` items (join arms, an update target, a `__xa_uniq` initializer) that decide its kind, or nil.
-(def xa-air-l-uniq-step (e sh env st)
+(def- xa-air-l-uniq-step (e sh env st)
   (cond
     ((symbolp e) (xa-air-l-uniq-sym-sh e sh env st))
     ((not (and (pairp e) (symbolp (car e)) (not (null (car e))) (xa-air-proper-list-p e))) nil)
@@ -1845,7 +1845,7 @@
 
 ;; Kind a symbol leaf owns: a walked `let` binder shadows the function scope (a `!T` binder owns its kind, a plain
 ;; binder none); any other name owns what xa-air-l-uniq-sym-base finds for it in the function scope.
-(def xa-air-l-uniq-sym-sh (e sh env st)
+(def- xa-air-l-uniq-sym-sh (e sh env st)
   (let ((nm (if (or (null e) (eq e t)) "" (symbol-to-string e))))
     (if (and (not (equal nm "")) (xa-sb-has-p nm sh))
       (let ((k (xa-sb-get-val nm sh))) (if (equal k "") nil k))
@@ -1873,7 +1873,7 @@
 
 ;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
 ;; `__xa_b_error` alias, the `match` fallthrough), or nil.
-(def xa-air-l-uniq-bi-step (bn args argc sh env st)
+(def- xa-air-l-uniq-bi-step (bn args argc sh env st)
   (let* ((fp (xa-air-l-uniq-fresh-base bn argc))
          (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
     (cond
@@ -1885,7 +1885,7 @@
 
 ;; Value arms of a `cond` whose every clause has a body and whose last test is an unshadowed `t`, `else` or
 ;; `otherwise` (a catch-all for codegen and the uniqueness checker alike, so no fallthrough yields nil), else nil.
-(def xa-air-l-uniq-cond-arms (cls sh env st acc)
+(def- xa-air-l-uniq-cond-arms (cls sh env st acc)
   (cond
     ((not (and (pairp cls) (pairp (car cls)) (xa-air-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
     ((pairp (cdr cls))
@@ -1895,13 +1895,13 @@
 
 ;; True for a `cond` test codegen (xa-air-l-is-cond-default-p) and the uniqueness checker both take as unconditional,
 ;; with no walked `let` binder shadowing the keyword.
-(def xa-air-l-uniq-catch-all-p (tst sh env st)
+(def- xa-air-l-uniq-catch-all-p (tst sh env st)
   (and (symbolp tst) (not (null tst))
        (xa-air-l-is-cond-default-p tst env (xa-air-l-st-fnsigs st))
        (not (xa-sb-has-p (symbol-to-string tst) sh))))
 
 ;; Value arms of `case` clauses that all have a body, the last one a `t`/`else` default, else nil.
-(def xa-air-l-uniq-case-arms (cls sh acc)
+(def- xa-air-l-uniq-case-arms (cls sh acc)
   (cond
     ((not (and (pairp cls) (pairp (car cls)) (xa-air-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
     ((pairp (cdr cls)) (xa-air-l-uniq-case-arms (cdr cls) sh (cons (cons (xa-air-l-last-car (cdr (car cls))) sh) acc)))
@@ -1909,7 +1909,7 @@
     (t nil)))
 
 ;; Body value of a walked `let`/`let*` as one arm whose shadow adds the binders, else nil for a malformed form.
-(def xa-air-l-uniq-let-arm (args sh st)
+(def- xa-air-l-uniq-let-arm (args sh st)
   (if (and (pairp args) (pairp (cdr args)) (xa-air-proper-list-p (car args)))
     (let ((sh2 (xa-air-l-uniq-let-shadow (car args) sh (xa-air-l-st-setqnames st))))
       (if (eq sh2 'bad) nil (list (cons (xa-air-l-last-car (cdr args)) sh2))))
@@ -1917,14 +1917,14 @@
 
 ;; Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
 ;; binds them shared), else nil for a malformed form or an empty body.
-(def xa-air-l-uniq-mvlet-arm (args sh)
+(def- xa-air-l-uniq-mvlet-arm (args sh)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-air-proper-list-p (car args)))
     (let ((sh2 (xa-air-l-uniq-plain-shadow (car args) sh)))
       (if (eq sh2 'bad) nil (list (cons (xa-air-l-last-car (cdr (cdr args))) sh2))))
     nil))
 
 ;; Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
-(def xa-air-l-uniq-plain-shadow (vars sh)
+(def- xa-air-l-uniq-plain-shadow (vars sh)
   (cond
     ((null vars) sh)
     ((or (not (symbolp (car vars))) (null (car vars))) 'bad)
@@ -1933,7 +1933,7 @@
 ;; Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
 ;; `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
 ;; none (""); `'bad` for a malformed binding.
-(def xa-air-l-uniq-let-shadow (bnds sh sq)
+(def- xa-air-l-uniq-let-shadow (bnds sh sq)
   (if (null bnds)
     sh
     (let ((b0 (xa-air-l-let-bind-name (car bnds))))
@@ -1945,7 +1945,7 @@
 
 ;; Kind a `!T` binder's `(__xa_uniq "kind" init ...)` initializer casts to, else "" (a contract's non-copying rebind of
 ;; a `cc-borrow` read owns nothing, see xa-cc-borrow-read-p).
-(def xa-air-l-uniq-init-kind (rhs)
+(def- xa-air-l-uniq-init-kind (rhs)
   (if (and (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (equal (symbol-to-string (car rhs)) "__xa_uniq")
            (pairp (cdr rhs)) (pairp (cdr (cdr rhs))) (stringp (nth 1 rhs)) (not (xa-cc-borrow-read-p (nth 2 rhs))))
     (nth 1 rhs)
@@ -1954,7 +1954,7 @@
 ;; Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag via `h.is`, refine to the exact raw-struct kind
 ;; after the subtag check, verify header size, load and box the raw field (with overflow-to-bignum for i64), or
 ;; fall back to `rt_b_vec_ref`.
-(def xa-air-l-emit-raw-checked-ref (sub obj-v ci st)
+(def- xa-air-l-emit-raw-checked-ref (sub obj-v ci st)
   (let* ((reqb (fx+ 16 (fx* ci 8)))
          (off (fx+ 11 (fx* (fx- ci 1) 8)))
          (kstr (if (fx= sub 120) "raw-f64-struct" "raw-i64-struct"))
@@ -2018,7 +2018,7 @@
     (t (xa-air-l-symcase-ascii-p s (fx+ i 1) n))))
 
 ;; Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped).
-(def xa-air-l-symcase-byte-at (s sel)
+(def- xa-air-l-symcase-byte-at (s sel)
   (cond
     ((fx>= sel 0) (char-code-at s sel))
     ((fx= sel -1) (char-code-at s (fx- (len s) 1)))
@@ -2029,14 +2029,14 @@
     (t (char-code-at s (fxshr (len s) 1)))))
 
 ;; Pack symbol length and up to two sampled bytes into a compact hash pre-key.
-(def xa-air-l-symcase-key (s sel1 sel2)
+(def- xa-air-l-symcase-key (s sel1 sel2)
   (let* ((n (len s))
          (b1 (if (null sel1) 0 (xa-air-l-symcase-byte-at s sel1)))
          (b2 (if (null sel2) 0 (xa-air-l-symcase-byte-at s sel2))))
     (fx+ (fxshl n 16) (fx+ (fxshl b1 8) b2))))
 
 ;; Combine symbol length and three sampled bytes via shifts and XOR when two bytes cannot disambiguate all keys.
-(def xa-air-l-symcase-key3 (s sel1 sel2 sel3)
+(def- xa-air-l-symcase-key3 (s sel1 sel2 sel3)
   (let* ((n (len s))
          (b1 (xa-air-l-symcase-byte-at s sel1))
          (b2 (xa-air-l-symcase-byte-at s sel2))
@@ -2044,13 +2044,13 @@
     (fxxor (fxxor (fxxor (fxshl n 18) (fxshl b1 11)) (fxshl b2 5)) b3)))
 
 ;; Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint).
-(def xa-air-l-symcase-cands-loop (cur lim acc)
+(def- xa-air-l-symcase-cands-loop (cur lim acc)
   (if (fx>= cur lim)
     (reverse (cons -2 (cons -1 acc)))
     (xa-air-l-symcase-cands-loop (fx+ cur 1) lim (cons cur acc))))
 
 ;; Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names.
-(def xa-air-l-symcase-clamp-cands-loop (cur lim acc)
+(def- xa-air-l-symcase-clamp-cands-loop (cur lim acc)
   (if (fx>= cur lim)
     (reverse acc)
     (xa-air-l-symcase-clamp-cands-loop (fx+ cur 1) lim (cons (fx- -100 cur) acc))))
@@ -2062,7 +2062,7 @@
     (xa-air-l-symcase-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry.
-(def xa-air-l-symcase-pair-keys (syms sel1 sel2 seen acc)
+(def- xa-air-l-symcase-pair-keys (syms sel1 sel2 seen acc)
   (if (null syms)
     (reverse acc)
     (let* ((it (car syms))
@@ -2072,7 +2072,7 @@
         (xa-air-l-symcase-pair-keys (cdr syms) sel1 sel2 (xa-sb-put k t seen) (cons (cons k it) acc))))))
 
 ;; Test whether a 3-byte selector triple assigns a unique pre-key to every symbol entry.
-(def xa-air-l-symcase-pair-keys3 (syms sel1 sel2 sel3 seen acc)
+(def- xa-air-l-symcase-pair-keys3 (syms sel1 sel2 sel3 seen acc)
   (if (null syms)
     (reverse acc)
     (let* ((it (car syms))
@@ -2082,7 +2082,7 @@
         (xa-air-l-symcase-pair-keys3 (cdr syms) sel1 sel2 sel3 (xa-sb-put k t seen) (cons (cons k it) acc))))))
 
 ;; Search pairs of byte-offset selectors for a collision-free symbol pre-key.
-(def xa-air-l-symcase-find-sels2 (syms c1 rem2 allc)
+(def- xa-air-l-symcase-find-sels2 (syms c1 rem2 allc)
   (cond
     ((null c1) nil)
     ((null rem2)
@@ -2097,7 +2097,7 @@
          (xa-air-l-symcase-find-sels2 syms c1 (cdr rem2) allc))))))
 
 ;; Try single byte-offset selectors first before falling back to 2-byte selector pairs.
-(def xa-air-l-symcase-find-sels1 (syms cands allc)
+(def- xa-air-l-symcase-find-sels1 (syms cands allc)
   (if (null cands)
     (xa-air-l-symcase-find-sels2 syms allc (if (pairp allc) (cdr allc) nil) allc)
     (let ((res (xa-air-l-symcase-pair-keys syms (car cands) nil nil nil)))
@@ -2106,7 +2106,7 @@
         (xa-air-l-symcase-find-sels1 syms (cdr cands) allc)))))
 
 ;; Search ordered selector triples from the candidate list for a collision-free 3-byte pre-key.
-(def xa-air-l-symcase-find-sels3 (syms c1 c2 c3)
+(def- xa-air-l-symcase-find-sels3 (syms c1 c2 c3)
   (cond
     ((null c1) nil)
     ((or (null c2) (null (cdr c2)))
@@ -2123,7 +2123,7 @@
          (xa-air-l-symcase-find-sels3 syms c1 c2 (cdr c3)))))))
 
 ;; Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
-(def xa-air-l-symcase-find-sels (syms minlen maxlen)
+(def- xa-air-l-symcase-find-sels (syms minlen maxlen)
   (let ((res0 (xa-air-l-symcase-pair-keys syms nil nil nil nil)))
     (if (not (null res0))
       (list nil nil nil res0)
@@ -2142,11 +2142,11 @@
                   (if (and (pairp tc) (pairp (cdr tc))) (cdr (cdr tc)) nil))))))))))
 
 ;; Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing.
-(def xa-air-l-symcase-next-pow2 (n p)
+(def- xa-air-l-symcase-next-pow2 (n p)
   (if (fx>= p n) p (xa-air-l-symcase-next-pow2 n (fx* p 2))))
 
 ;; Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot.
-(def xa-air-l-symcase-try-slots (klist mask mult sh smap)
+(def- xa-air-l-symcase-try-slots (klist mask mult sh smap)
   (if (null klist)
     smap
     (let* ((it (car klist))
@@ -2157,7 +2157,7 @@
         (xa-air-l-symcase-try-slots (cdr klist) mask mult sh (xa-sb-put slot (cdr it) smap))))))
 
 ;; Search candidate right-shift amounts for a collision-free multiplicative perfect hash.
-(def xa-air-l-symcase-try-shifts (klist mask mult shifts)
+(def- xa-air-l-symcase-try-shifts (klist mask mult shifts)
   (if (null shifts)
     nil
     (let* ((sh (car shifts))
@@ -2167,7 +2167,7 @@
         (xa-air-l-symcase-try-shifts klist mask mult (cdr shifts))))))
 
 ;; Search candidate hash multipliers for a collision-free slot mapping.
-(def xa-air-l-symcase-try-mults (klist mask mults shifts)
+(def- xa-air-l-symcase-try-mults (klist mask mults shifts)
   (if (null mults)
     nil
     (let* ((mult (car mults))
@@ -2177,7 +2177,7 @@
         (xa-air-l-symcase-try-mults klist mask (cdr mults) shifts)))))
 
 ;; Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash.
-(def xa-air-l-symcase-try-ms (klist ms mults shifts)
+(def- xa-air-l-symcase-try-ms (klist ms mults shifts)
   (if (null ms)
     nil
     (let* ((m (car ms))
@@ -2187,7 +2187,7 @@
         (xa-air-l-symcase-try-ms klist (cdr ms) mults shifts)))))
 
 ;; Solve an O(1) multiplicative perfect hash `(sel1 sel2 msz mult sh smap sel3)` for a symbol `case`, or nil.
-(def xa-air-l-symcase-solve (syms cnt minlen maxlen)
+(def- xa-air-l-symcase-solve (syms cnt minlen maxlen)
   (let ((sels (xa-air-l-symcase-find-sels syms minlen maxlen)))
     (if (null sels)
       nil
@@ -2216,7 +2216,7 @@
           (list sel1 sel2 (car sol) (nth 1 sol) (nth 2 sol) (nth 3 sol) sel3))))))
 
 ;; Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
-(def xa-air-l-symcase-prefix-slots (syms mask slots)
+(def- xa-air-l-symcase-prefix-slots (syms mask slots)
   (if (null syms)
     slots
     (let* ((it (car syms))
@@ -2229,7 +2229,7 @@
           (xa-sb-put k (cons (cdr it) bucket) slots))))))
 
 ;; Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
-(def xa-air-l-symcase-prefix (syms cnt)
+(def- xa-air-l-symcase-prefix (syms cnt)
   (if (and (fx>= cnt 12) (fx<= cnt 64))
     (let* ((n (xa-air-l-symcase-next-pow2 (fx* cnt 2) 32))
            (slots (xa-air-l-symcase-prefix-slots syms (fx- n 1) (map))))
@@ -2237,7 +2237,7 @@
     nil))
 
 ;; Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
-(def xa-air-l-case-scan-keys (keys arm-idx pst kept-p)
+(def- xa-air-l-case-scan-keys (keys arm-idx pst kept-p)
   (if (null keys)
     (cons kept-p pst)
     (let* ((k (car keys))
@@ -2310,7 +2310,7 @@
            (list seen-sym seen-fx seen-nil t-arm pi nonphf fi (cons (list 'other k arm-idx) all-rev)) t))))))
 
 ;; Scan `case` clauses up to the first default clause; return `(pst arms def-body)` or nil on malformed syntax.
-(def xa-air-l-case-scan-clauses (cls pst arms-rev next-arm)
+(def- xa-air-l-case-scan-clauses (cls pst arms-rev next-arm)
   (if (null cls)
     (list pst (reverse arms-rev) nil)
     (let ((cl (car cls))
@@ -2334,7 +2334,7 @@
                      (xa-air-l-case-scan-clauses rem (cdr kr) arms-rev next-arm))))))))))))
 
 ;; Keep only keys that can still match in the fallback chain after tag-partitioned symbol PHF and/or fixnum dispatch.
-(def xa-air-l-case-filter-rem (items use-sym use-fx acc)
+(def- xa-air-l-case-filter-rem (items use-sym use-fx acc)
   (if (null items)
     (reverse acc)
     (let* ((it (car items))
@@ -2394,7 +2394,7 @@
             (list arms def-body sym-spec fx-spec rem-items)))))))
 
 ;; Allocate one shared arm block per reachable `case` clause and return `(arm-blk-map arm-blks st)`.
-(def xa-air-l-case-alloc-arms (arms ab-map ab-acc st)
+(def- xa-air-l-case-alloc-arms (arms ab-map ab-acc st)
   (if (null arms)
     (list ab-map (reverse ab-acc) st)
     (let* ((a (car arms))
@@ -2403,7 +2403,7 @@
       (xa-air-l-case-alloc-arms (cdr arms) (xa-sb-put (car a) ab ab-map) (cons (cons ab (cdr a)) ab-acc) (cdr br)))))
 
 ;; Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`).
-(def xa-air-l-symcase-emit-byte (nm ln lm1-opt sel st)
+(def- xa-air-l-symcase-emit-byte (nm ln lm1-opt sel st)
   (cond
     ((fx>= sel 0)
      (let ((rb (xa-air-l-emit1 "csb" "i8" "l.load"
@@ -2437,7 +2437,7 @@
        (xa-air-l-emit1 "csbz" "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car rb))) (cdr rb))))))
 
 ;; Emit AIR-L instructions computing the packed length+bytes hash pre-key matching `xa-air-l-symcase-key`/`key3`.
-(def xa-air-l-symcase-emit-key (nm ln lm1-opt sel1 sel2 sel3 st)
+(def- xa-air-l-symcase-emit-key (nm ln lm1-opt sel1 sel2 sel3 st)
   (if (not (null sel3))
     (let* ((k0 (xa-air-l-emit1 "csk" "i64" "l.shl" (list (list 'var ln) (list 'imm-i 18)) st))
            (b1 (xa-air-l-symcase-emit-byte nm ln lm1-opt sel1 (cdr k0)))
@@ -2460,7 +2460,7 @@
           (xa-air-l-emit1 "csk" "i64" "l.or" (list (list 'var (car k1)) (list 'var (car b2))) (cdr b2)))))))
 
 ;; Build dense `sw-arm` entries for all `0..lim-1` PHF slots, allocating a verification block for each occupied slot.
-(def xa-air-l-symcase-build-slots (idx lim smap ab-map miss-b margs sw-acc sb-acc st)
+(def- xa-air-l-symcase-build-slots (idx lim smap ab-map miss-b margs sw-acc sb-acc st)
   (if (fx>= idx lim)
     (list (reverse sw-acc) (reverse sb-acc) st)
     (let ((hit (xa-sb-get-val idx smap)))
@@ -2476,7 +2476,7 @@
             (cdr br)))))))
 
 ;; Emit exact `h.eq` symbol verification blocks for every occupied PHF slot.
-(def xa-air-l-symcase-emit-slot-blks (sblks subj miss-b st)
+(def- xa-air-l-symcase-emit-slot-blks (sblks subj miss-b st)
   (if (null sblks)
     st
     (let* ((it (car sblks))
@@ -2490,7 +2490,7 @@
       (xa-air-l-symcase-emit-slot-blks (cdr sblks) subj miss-b st2))))
 
 ;; Emit the linear `h.eq` tail chain for excluded non-PHF symbol keys (empty, >= 256 bytes, or non-ASCII).
-(def xa-air-l-symcase-emit-nonphf (items subj ab-map def-b st)
+(def- xa-air-l-symcase-emit-nonphf (items subj ab-map def-b st)
   (let* ((it (car items))
          (rem (cdr items))
          (ab (xa-sb-get-val (nth 1 it) ab-map))
@@ -2507,7 +2507,7 @@
           (xa-air-l-symcase-emit-nonphf rem subj ab-map def-b))))))
 
 ;; Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback.
-(def xa-air-l-symcase-prefix-arms (idx n slots miss-b margs arms checks st)
+(def- xa-air-l-symcase-prefix-arms (idx n slots miss-b margs arms checks st)
   (if (fx>= idx n)
     (list (reverse arms) checks st)
     (let* ((bucket (xa-sb-get-val idx slots))
@@ -2517,7 +2517,7 @@
         (if (null bucket) checks (cons (cons (car b) bucket) checks)) (cdr b)))))
 
 ;; Compare the interned symbol, not just the hash, so an unlisted name can never select a case body.
-(def xa-air-l-symcase-prefix-checks (checks subj ab-map miss-b st)
+(def- xa-air-l-symcase-prefix-checks (checks subj ab-map miss-b st)
   (if (null checks)
     st
     (let ((entry (car checks)))
@@ -2527,7 +2527,7 @@
         (xa-air-l-symcase-prefix-checks (cdr checks) subj ab-map miss-b)))))
 
 ;; Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero.
-(def xa-air-l-symcase-emit-prefix (nm ln subj sol ab-map miss-b st)
+(def- xa-air-l-symcase-emit-prefix (nm ln subj sol ab-map miss-b st)
   (let* ((n (nth 1 sol))
          (br (xa-air-l-symcase-emit-byte nm ln nil 0 st))
          (lr (xa-air-l-emit1 "cspl" "i64" "l.shl" (list (list 'var ln) (list 'imm-i 2)) (cdr br)))
@@ -2541,7 +2541,7 @@
     (xa-air-l-symcase-prefix-checks (nth 1 ar) subj ab-map miss-b st1)))
 
 ;; Emit the O(1) symbol dispatch subgraph and check its candidate names by identity.
-(def xa-air-l-symcase-emit (sym-b subj sym-spec ab-map def-b st)
+(def- xa-air-l-symcase-emit (sym-b subj sym-spec ab-map def-b st)
   (let* ((sol (nth 0 sym-spec))
          (t-arm (nth 3 sym-spec))
          (nonphf (nth 4 sym-spec))
@@ -2571,7 +2571,7 @@
       (xa-air-l-symcase-emit-nonphf nonphf subj ab-map def-b (xa-air-l-open-blk-mut miss-b nil nil st2)))))
 
 ;; Emit the multiplicative PHF when the bounded prefix buckets are unsuitable.
-(def xa-air-l-symcase-emit-phf (nm ln subj sym-spec ab-map miss-b st)
+(def- xa-air-l-symcase-emit-phf (nm ln subj sym-spec ab-map miss-b st)
   (let* ((sol (nth 0 sym-spec))
          (minlen (nth 1 sym-spec))
          (maxlen (nth 2 sym-spec))
@@ -2617,7 +2617,7 @@
     (xa-air-l-symcase-emit-slot-blks sblks subj miss-b st3)))
 
 ;; Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key.
-(def xa-air-l-case-fx-merge (a b acc)
+(def- xa-air-l-case-fx-merge (a b acc)
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -2627,7 +2627,7 @@
      (xa-air-l-case-fx-merge a (cdr b) (cons (car b) acc)))))
 
 ;; Perform one pairwise merge pass over a list of sorted fixnum-key runs.
-(def xa-air-l-case-fx-merge-pass (runs acc)
+(def- xa-air-l-case-fx-merge-pass (runs acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -2636,14 +2636,14 @@
        (cons (xa-air-l-case-fx-merge (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Sort `(key . arm-idx)` runs to a single ascending list using bottom-up merge sort.
-(def xa-air-l-case-fx-sort-loop (runs)
+(def- xa-air-l-case-fx-sort-loop (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-air-l-case-fx-sort-loop (xa-air-l-case-fx-merge-pass runs nil)))))
 
 ;; Build `sw-arm` operands mapping each fixnum `(key . arm-idx)` entry to its shared arm block.
-(def xa-air-l-case-fx-mk-arms (items ab-map margs acc)
+(def- xa-air-l-case-fx-mk-arms (items ab-map margs acc)
   (if (null items)
     (reverse acc)
     (let* ((it (car items))
@@ -2689,7 +2689,7 @@
              arr kv ab-map def-b st1)))))))
 
 ;; Emit fixnum `case` dispatch inside `int-b`: unbox `k`, then emit a dense/small `switch` or O(log n) balanced BST.
-(def xa-air-l-case-fx-emit (int-b subj bits-opt fx-spec ab-map def-b st)
+(def- xa-air-l-case-fx-emit (int-b subj bits-opt fx-spec ab-map def-b st)
   (let* ((fx-items (nth 0 fx-spec))
          (fx-cnt (nth 1 fx-spec))
          (fx-min (nth 2 fx-spec))
@@ -2713,7 +2713,7 @@
         (xa-air-l-case-fx-emit-bst (list (list int-b 0 fx-cnt t)) arr (car kr) ab-map def-b (cdr kr))))))
 
 ;; Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item.
-(def xa-air-l-case-emit-rem-test (it subj st)
+(def- xa-air-l-case-emit-rem-test (it subj st)
   (let ((kd (nth 0 it))
         (k (nth 1 it)))
     (cond
@@ -2733,7 +2733,7 @@
          (xa-air-l-emit1 "c" "b1" "h.equal" (list (list 'var subj) (list 'var (car r0))) (cdr r0)))))))
 
 ;; Emit the remaining linear chain over keys not handled by symbol PHF or fixnum dispatch, falling through to `def-b`.
-(def xa-air-l-case-emit-rem-chain (items subj ab-map def-b st)
+(def- xa-air-l-case-emit-rem-chain (items subj ab-map def-b st)
   (let* ((it (car items))
          (rem (cdr items))
          (ab (xa-sb-get-val (nth 2 it) ab-map))

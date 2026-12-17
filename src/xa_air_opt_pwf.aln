@@ -196,7 +196,7 @@
 ;; True when block `blk` ends in the update's `sandbox != 2` check: `br (l.ne (l.tc.load sandbox) 2) _ FAIL`.
 (def- xa-air-pwf-sb-check-p (blk fname defs)
   (let* ((c (xa-air-pwf-br-cond blk fname))
-         (ne (if (null c) nil (xa-air-pwf-def-of (list 'var c) "l.ne" defs)))
+         (ne (if (null c) nil (xa-air-pwf-def-of (xa-air-vop c) "l.ne" defs)))
          (nargs (if (null ne) nil (xa-air-inst-args ne)))
          (ld (if (and (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-sink-imm-is-p (nth 1 nargs) 2))
                (xa-air-pwf-def-of (nth 0 nargs) "l.tc.load" defs) nil))
@@ -208,7 +208,7 @@
 ;; otherwise: `which` 'tag is `((l.val.bits v) & 7) == 5`, 'sub is `((l.load i64 v -5) & 248) == want`.
 (def- xa-air-pwf-guard-p (blk fname v which want defs)
   (let* ((c (xa-air-pwf-br-cond blk fname))
-         (eq-ins (if (null c) nil (xa-air-pwf-def-of (list 'var c) "l.eq" defs)))
+         (eq-ins (if (null c) nil (xa-air-pwf-def-of (xa-air-vop c) "l.eq" defs)))
          (eargs (if (null eq-ins) nil (xa-air-inst-args eq-ins)))
          (and-ins (if (and (fx= (xa-list-len eargs) 2) (xa-air-opt-licm-sink-imm-is-p (nth 1 eargs) want))
                     (xa-air-pwf-def-of (nth 0 eargs) "l.and" defs) nil))
@@ -403,9 +403,9 @@
     (let* ((e (car es))
            (pf (xa-air-pwf-arg-proof e j (car sts)))
            (op (cond
-                 ((or (null pf) (not (eq (car pf) kind))) (list 'imm-i 0))
-                 ((eq (cdr pf) t) (list 'imm-i 1))
-                 (t (list 'var (cdr pf))))))
+                 ((or (null pf) (not (eq (car pf) kind))) (xa-air-iop 0))
+                 ((eq (cdr pf) t) (xa-air-iop 1))
+                 (t (xa-air-vop (cdr pf))))))
       (xa-air-pwf-flag-args (cdr es) (cdr sts) j kind (cons (cons (xa-air-pwf-ekey (nth 0 e) (nth 1 e)) op) acc)))))
 
 ;; Edge key of arm `arm` (0 jump, 1/2 br true/false) of block `p`.
@@ -709,7 +709,7 @@
   (if (null recs)
     (reverse acc)
     (let ((a (xa-air-h2l-trap-find key (nth 3 (car recs)))))
-      (xa-air-pwf-rec-args (cdr recs) key (cons (if (null a) (list 'imm-i 0) (cdr a)) acc)))))
+      (xa-air-pwf-rec-args (cdr recs) key (cons (if (null a) (xa-air-iop 0) (cdr a)) acc)))))
 
 ;; Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended.
 (def- xa-air-pwf-ref-args (ref p arm blkidx bflags)
@@ -717,8 +717,7 @@
          (recs (if (null tg) nil (get bflags tg))))
     (if (null recs)
       ref
-      (list 'blk-ref (xa-air-v-op-arg1 ref)
-        (xa-append-fast (xa-air-v-op-arg2 ref) (xa-air-pwf-rec-args recs (xa-air-pwf-ekey p arm) nil))))))
+      (xa-air-bref (xa-air-v-op-arg1 ref) (xa-append-fast (xa-air-v-op-arg2 ref) (xa-air-pwf-rec-args recs (xa-air-pwf-ekey p arm) nil))))))
 
 ;; Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
 ;; header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
@@ -809,7 +808,7 @@
          (n (xa-air-v-ninsts insts))
          (term (xa-air-blk-term hb))
          (k (xa-air-pwf-sb-tail insts (xa-air-pwf-var (car (xa-air-term-args term))) uses))
-         (pref (list 'blk-ref (xa-air-blk-name (vec-ref bv (nth 2 s))) nil)))
+         (pref (xa-air-bref0 (xa-air-blk-name (vec-ref bv (nth 2 s))))))
     (if (eq (cdr dec) t)
       (list fl
         (xa-air-mk-blk h (xa-air-blk-name hb) (xa-air-blk-params hb) (xa-air-pwf-take insts 0 (fx- n k) nil nil)
@@ -817,11 +816,10 @@
         nil)
       (let* ((tr (xa-air-pwf-fresh "pwt_" fl))
              (br (xa-air-pwf-fresh "pwfb_" (cdr tr)))
-             (tst (xa-air-mk-inst (list (list (car tr) "b1")) "l.eq" (list (list 'var (cdr dec)) (list 'imm-i 0))
-                    nil nil nil)))
+             (tst (xa-air-mk-i2 (car tr) "b1" "l.eq" (xa-air-vop (cdr dec)) (xa-air-iop 0))))
         (list (cdr br)
           (xa-air-mk-blk h (xa-air-blk-name hb) (xa-air-blk-params hb) (xa-air-pwf-take insts 0 (fx- n k) (list tst) nil)
-            (xa-air-mk-term "br" (list (list 'var (car tr)) (list 'blk-ref (car br) nil) pref) (xa-air-term-src term) nil)
+            (xa-air-mk-term "br" (list (xa-air-vop (car tr)) (xa-air-bref0 (car br)) pref) (xa-air-term-src term) nil)
             (xa-air-blk-attrs hb))
           (xa-air-mk-blk nid (car br) nil (xa-air-pwf-take insts (fx- n k) n nil nil) term (list "pwf-cold")))))))
 
@@ -883,7 +881,7 @@
     (let ((o (cdr (car args))))
       (xa-air-pwf-sanitize-args (cdr args) names
         (cons (if (and (eq (xa-air-v-op-tag o) 'var) (not (has names (xa-air-v-op-arg1 o))))
-                (cons (car (car args)) (list 'imm-i 0))
+                (cons (car (car args)) (xa-air-iop 0))
                 (car args))
               acc)))))
 
@@ -1012,7 +1010,7 @@
     (let* ((o (car targs))
            (ix (if (and (pairp o) (eq (xa-air-v-op-tag o) 'blk-ref)) (get cm (xa-air-v-op-arg1 o)) nil)))
       (xa-air-pwf-uncarry-targs (cdr targs) cm
-        (cons (if (null ix) o (list 'blk-ref (xa-air-v-op-arg1 o) (xa-air-pwf-drop-idx (xa-air-v-op-arg2 o) 0 ix nil)))
+        (cons (if (null ix) o (xa-air-bref (xa-air-v-op-arg1 o) (xa-air-pwf-drop-idx (xa-air-v-op-arg2 o) 0 ix nil)))
               acc)))))
 
 ;; Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
@@ -1053,7 +1051,7 @@
 
 ;; Substitution map that replaces each flag name of `ns` by the immediate 0.
 (def- xa-air-pwf-zero-subst (ns m)
-  (if (null ns) m (xa-air-pwf-zero-subst (cdr ns) (put m (car ns) (list 'imm-i 0)))))
+  (if (null ns) m (xa-air-pwf-zero-subst (cdr ns) (put m (car ns) (xa-air-iop 0)))))
 
 ;; Revoke every loop-carried writable flag of AIR-L function `fn`: the `pwfc-` flag parameters of each cycle header
 ;; are removed with their edge arguments, every use becomes 0 and each site test on one jumps to its full checks,
@@ -1718,16 +1716,16 @@
     ((let ((e (car es)))
        (and (equal (nth 1 e) hn) (xa-air-opt-licm-sink-var-is-p (nth (nth 2 e) args) (nth 3 e))
             (xa-air-opt-licm-sink-var-is-p (nth (nth 5 e) args) (nth 4 e))))
-     (xa-air-pwf-memo-rw-args hn (xa-air-pwf-memo-set-nth args (nth 2 (car es)) (list 'var nv) 0 nil) (cdr es) nv))
+     (xa-air-pwf-memo-rw-args hn (xa-air-pwf-memo-set-nth args (nth 2 (car es)) (xa-air-vop nv) 0 nil) (cdr es) nv))
     (t (xa-air-pwf-memo-rw-args hn args (cdr es) nv))))
 
 ;; Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
 ;; arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
 (def- xa-air-pwf-memo-rw-op (op es nv)
   (cond
-    ((eq (xa-air-v-op-tag op) 'blk-ref) (list 'blk-ref (nth 1 op) (xa-air-pwf-memo-rw-args (nth 1 op) (nth 2 op) es nv)))
+    ((eq (xa-air-v-op-tag op) 'blk-ref) (xa-air-bref (nth 1 op) (xa-air-pwf-memo-rw-args (nth 1 op) (nth 2 op) es nv)))
     ((and (eq (xa-air-v-op-tag op) 'sw-arm) (eq (xa-air-v-op-tag (nth 2 op)) 'blk-ref))
-     (let ((br (nth 2 op))) (list 'sw-arm (nth 1 op) (list 'blk-ref (nth 1 br) (xa-air-pwf-memo-rw-args (nth 1 br) (nth 2 br) es nv)))))
+     (let ((br (nth 2 op))) (list 'sw-arm (nth 1 op) (xa-air-bref (nth 1 br) (xa-air-pwf-memo-rw-args (nth 1 br) (nth 2 br) es nv)))))
     (t op)))
 
 ;; Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
@@ -2791,7 +2789,7 @@
       (if (and (equal top "tailcall") (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym)
                (equal (str (xa-air-v-op-arg1 (car tas))) self))
         (let ((ea (cdr tas)))
-          (if (and (fx< idx (xa-list-len ea)) (equal (nth idx ea) (list 'var pn)))
+          (if (and (fx< idx (xa-list-len ea)) (equal (nth idx ea) (xa-air-vop pn)))
             (xa-air-kd-hop2-inv-p blks (fx+ b 1) nb self idx pn) nil))
         (xa-air-kd-hop2-inv-p blks (fx+ b 1) nb self idx pn)))))
 
@@ -2961,10 +2959,10 @@
     (let* ((e (car ops)) (id (nth 0 e)) (k (nth 1 e)))
       (cond
         ((eq k 'self)
-         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) mdst off) fx)))
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (xa-air-top vty) mdst off) fx)))
            (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
         ((eq k 'vec)
-         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) (nth (nth 2 e) msrcs) off) fx)))
+         (let ((r (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (xa-air-top vty) (nth (nth 2 e) msrcs) off) fx)))
            (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr r) (put env id (car r)) iv-v (car r) fx)))
         ((eq k 'sc)
          (let ((sv (nth (nth 2 e) vscs)))
@@ -2972,8 +2970,8 @@
         ((eq k 'iv)
          (if (not (null iv-v))
            (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty ms (put env id iv-v) iv-v iv-v fx)
-           (let* ((u (if (vec-ref iv 2) (xa-air-opt-loop-emit ms "lv_iu" "i64" "l.sar" (list xv (list 'imm-i 3)) fx) (cons xv ms)))
-                  (vb (xa-air-opt-loop-emit (cdr u) "lv_ib" vty "v.broadcast" (list (list 'imm-type vty) (car u)) fx))
+           (let* ((u (if (vec-ref iv 2) (xa-air-opt-loop-emit ms "lv_iu" "i64" "l.sar" (list xv (xa-air-iop 3)) fx) (cons xv ms)))
+                  (vb (xa-air-opt-loop-emit (cdr u) "lv_ib" vty "v.broadcast" (list (xa-air-top vty) (car u)) fx))
                   (vi (xa-air-opt-loop-emit (cdr vb) "lv_iv" vty "v.add" (list (car vb) ramp) fx)))
              (xa-air-opt-lv-i32t-body (cdr ops) mdst msrcs ramp vscs xv iv off vty (cdr vi) (put env id (car vi)) (car vi) (car vi) fx))))
         (t
