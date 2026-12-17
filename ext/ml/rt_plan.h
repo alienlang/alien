@@ -266,6 +266,10 @@ struct RtCompiledPlan {
     /* Set at PLAN_CREATE when a run updates caller-visible tensors in place (TBE_BWD_ADAGRAD on
      * non-register weights / accumulators): once its graph launched, a run is never retried. */
     bool cg_mutates_ext;
+    /* Cached O(1) flags for POP_ALLOC ZERO_ONCE persistent scratch: has_zero_once is fixed at
+     * PLAN_CREATE; zero_once_dirty is set on error/abort and cleared only by rt_plan_zero_once_reset. */
+    bool has_zero_once;
+    bool zero_once_dirty;
     uint64_t cg_captures;
     uint64_t cg_replays;
     /* CR5-W1: rerouted column-reduction launches of successful eager / capture runs (counted when
@@ -363,10 +367,19 @@ struct RtCompiledPlan {
 };
 
 /* A failed or aborted run (graph launch / replay, capture or eager op) may have stopped between the
- * TBE gradient accumulate and the update kernel that re-zeroes those rows: force a re-zero. */
+ * TBE gradient accumulate / ZERO_ONCE kernel and its self-reset: force a re-zero before reuse. */
 static void rt_plan_scratch_mark_dirty(RtCompiledPlan *pl) {
-    for (int i = 0; pl && pl->ops && i < pl->n_ops; ++i)
+    if (!pl) return;
+    if (pl->has_zero_once) pl->zero_once_dirty = true;
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i)
         if (pl->ops[i].dscratch) pl->ops[i].dscratch->dirty = true;
+}
+
+/* Strictly O(1): true iff any POP_ALLOC ZERO_ONCE persistent scratch in pl is marked dirty and
+ * must be re-zeroed (by dropping the captured graph and running rt_plan_zero_once_reset) before
+ * any CUDA Graph replay. */
+static bool rt_plan_has_dirty_zero_once(const RtCompiledPlan *pl) {
+    return pl && pl->zero_once_dirty;
 }
 
 /* CR9-W3: PLAN_RUN ASYNC may skip its join only on the session default stream with no user streams,
@@ -1276,22 +1289,38 @@ bad:
 }
 
 /* CR3-W1 begin */
-/* ALLOC <dtype> <numel>: a zero-filled plan register (e.g. the index output of TOPK_F32 or a
- * KERNEL_LAUNCH 'w' buffer). The byte size is checked here, so a run fails only on OOM. */
-static bool rt_plan_parse_alloc(char **toks, int ntoks, RtPlanOp *op, char *errbuf, size_t errsz) {
+/* ALLOC <dtype> <numel> [UNINIT|ZERO_ONCE]: allocates a plan register. Default (dims[1]=0) zeroes
+ * on every run; UNINIT (dims[1]=1) skips zeroing; ZERO_ONCE (dims[1]=2) binds a plan-owned
+ * persistent dscratch buffer on CUDA that is zeroed before capture (zero memset nodes inside the
+ * CUDA Graph) and re-zeroed whenever marked dirty on error/abort (falling back to normal pooled
+ * zero-init on eager or caller-captured runs). Kernels consuming a ZERO_ONCE buffer MUST restore
+ * any read-before-write scratch state (such as self-resetting Last-CTA atomic counters) back to
+ * zero before returning so consecutive CUDA Graph replays remain deterministic. Byte size overflow
+ * is rejected at PLAN_CREATE. */
+static bool rt_plan_parse_alloc(const RtState *st, char **toks, int ntoks, RtPlanOp *op, char *errbuf, size_t errsz) {
     size_t nbytes = 0, es = 0;
     if ((ntoks != 3 && ntoks != 4) || !rt_parse_dtype(toks[1], &op->dtype) || (es = rt_dtype_size(op->dtype)) == 0 ||
         !rt_parse_i64(toks[2], &op->dims[0]) || op->dims[0] < 0 ||
         __builtin_mul_overflow((size_t)op->dims[0], es, &nbytes) || nbytes > RT_MAX_SLOT_BYTES) {
-        snprintf(errbuf, errsz, "bad plan ALLOC (expects ALLOC <dtype> <numel> [UNINIT])");
+        snprintf(errbuf, errsz, "bad plan ALLOC (expects ALLOC <dtype> <numel> [UNINIT|ZERO_ONCE])");
         return false;
     }
     if (ntoks == 4) {
-        if (strcmp(toks[3], "UNINIT") != 0) {
-            snprintf(errbuf, errsz, "bad plan ALLOC flag (expected UNINIT)");
+        if (strcmp(toks[3], "UNINIT") == 0) {
+            op->dims[1] = 1;
+        } else if (strcmp(toks[3], "ZERO_ONCE") == 0) {
+            op->dims[1] = 2;
+            if (st && st->is_cuda && op->dims[0] > 0) {
+                op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch));
+                if (!op->dscratch) {
+                    snprintf(errbuf, errsz, "OOM");
+                    return false;
+                }
+            }
+        } else {
+            snprintf(errbuf, errsz, "bad plan ALLOC flag (expected UNINIT or ZERO_ONCE)");
             return false;
         }
-        op->dims[1] = 1;
     }
     op->kind = POP_ALLOC;
     return true;
@@ -1332,11 +1361,140 @@ static bool rt_plan_parse_topk(const RtState *st, char **toks, int ntoks, int n_
     return true;
 }
 
-/* Executes ALLOC: zero-filled on both backends (cuMemsetD8Async is a capturable memset node), so
- * a register never exposes recycled pool bytes. A failed fill releases the slot (no handle leak). */
+/* Wraps a plan-owned persistent CUDA device buffer in a borrowed slot (is_external=true,
+ * ext_free_fn=NULL) so rt_free_slot_idx releases the slot without recycling or freeing dev_ptr. */
+static int rt_alloc_borrowed_cuda_slot(RtState *st, RtDtype dt, int64_t numel, size_t nbytes,
+                                       CUdeviceptr dev_ptr, uint64_t *out_h, char *errbuf, size_t errsz) {
+    int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
+    if (slot >= RT_MAX_SLOTS) {
+        snprintf(errbuf, errsz, "slot table full");
+        return -1;
+    }
+    RtSlot *s = &st->slots[slot];
+    if (st->free_slot_head) st->free_slot_head = s->next_free;
+    else st->last_new_slot = slot;
+    s->gen = rt_advance_gen(s->gen == 0 ? st->handle_seed : s->gen);
+    s->in_use = true;
+    s->epoch = st->epoch_depth;
+    s->dtype = dt;
+    s->numel = numel;
+    s->nbytes = nbytes;
+    s->alloc_bytes = 0;
+    s->is_cuda = true;
+    s->is_kv_pool = false;
+    s->is_vocab = false;
+    s->arena_owned = false;
+    s->is_mmap = false;
+    s->mmap_writable = false;
+    s->host_ptr = NULL;
+    s->dev_ptr = dev_ptr;
+    s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
+    s->flash_delta_ready = 0;
+    s->flash_delta_o_ptr = 0;
+    s->flash_delta_do_ptr = 0;
+    s->flash_delta_self_ptr = 0;
+    s->is_metal = false;
+    s->metal_handle = 0;
+    s->is_external = true;
+    s->ext_free_fn = NULL;
+    s->ext_free_ctx = NULL;
+    s->dl_pin = NULL;
+    st->active_handles++;
+    st->active_bytes += nbytes;
+    if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
+    if (out_h) *out_h = rt_make_handle(slot, s->gen);
+    return slot;
+}
+
+/* Re-zeroes every POP_ALLOC ZERO_ONCE persistent dscratch buffer on CUDA OUTSIDE graph capture
+ * (after warm-up sync, before cuStreamBeginCapture_v2) so the captured graph needs 0 memset nodes
+ * and starts its first launch with a guaranteed all-zero scratch buffer. */
+static bool rt_plan_zero_once_reset(RtState *st, RtCompiledPlan *pl) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !pl || !pl->ops || !pl->has_zero_once)
+        return true;
+    bool any = false;
+    char ec[64] = {0}, eb[128] = {0};
+    for (int i = 0; i < pl->n_ops; ++i) {
+        RtPlanOp *op = &pl->ops[i];
+        if (op->kind != POP_ALLOC || op->dims[1] != 2 || op->dims[0] <= 0 || !op->dscratch) continue;
+        size_t es = rt_dtype_size(op->dtype);
+        size_t nbytes = 0;
+        if (es == 0 || __builtin_mul_overflow((size_t)op->dims[0], es, &nbytes) || nbytes > RT_MAX_SLOT_BYTES) {
+            op->dscratch->dirty = true;
+            pl->zero_once_dirty = true;
+            return false;
+        }
+        bool odd_half = (op->dtype == DT_BF16 || op->dtype == DT_F16) && ((op->dims[0] & 1) != 0);
+        size_t zbytes = nbytes + (odd_half ? 2u : 0u);
+        bool fresh = false;
+        if (!rt_cuda_scratch_ensure(st, op->dscratch, zbytes, &fresh, ec, eb, sizeof(eb))) {
+            op->dscratch->dirty = true;
+            pl->zero_once_dirty = true;
+            return false;
+        }
+        if (st->cu.cuMemsetD8Async(op->dscratch->ptr, 0, zbytes, st->cu.stream) != CUDA_SUCCESS) {
+            op->dscratch->dirty = true;
+            pl->zero_once_dirty = true;
+            return false;
+        }
+        op->dscratch->dirty = false;
+        any = true;
+    }
+    if (any && rt_cuda_sync(st) != CUDA_SUCCESS) {
+        rt_plan_scratch_mark_dirty(pl);
+        return false;
+    }
+    pl->zero_once_dirty = false;
+    return true;
+}
+
+/* Executes ALLOC: default (dims[1]=0) zero-fills every run; UNINIT (dims[1]=1) skips zeroing;
+ * ZERO_ONCE (dims[1]=2) uses plan-owned op->dscratch during plan warm-up/capture (0 memset nodes
+ * recorded in CUDA Graphs) and normal pooled zero-init on eager or caller-captured runs. */
 static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
                                char *errcode, char *errbuf, size_t errsz) {
-    bool zero_init = (op->dims[1] == 0);
+    if (op->dims[1] == 2 && st->is_cuda && op->dims[0] > 0 && op->dscratch &&
+        (st->plan_warmup_dry || (st->cu.is_capturing && st->plan_own_capture))) {
+        size_t es = rt_dtype_size(op->dtype);
+        size_t nbytes = 0;
+        if (es == 0 || __builtin_mul_overflow((size_t)op->dims[0], es, &nbytes) || nbytes > RT_MAX_SLOT_BYTES) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "plan ALLOC ZERO_ONCE byte size overflow");
+            return false;
+        }
+        bool odd_half = (op->dtype == DT_BF16 || op->dtype == DT_F16) && ((op->dims[0] & 1) != 0);
+        size_t zbytes = nbytes + (odd_half ? 2u : 0u);
+        if (st->plan_warmup_dry && !st->cu.is_capturing) {
+            bool fresh = false;
+            if (!rt_cuda_scratch_ensure(st, op->dscratch, zbytes, &fresh, errcode, errbuf, errsz)) {
+                op->dscratch->dirty = true;
+                return false;
+            }
+            if (fresh || op->dscratch->dirty) {
+                if (st->cu.cuMemsetD8Async(op->dscratch->ptr, 0, zbytes, st->cu.stream) != CUDA_SUCCESS) {
+                    op->dscratch->dirty = true;
+                    strcpy(errcode, "ERR_CUDA");
+                    snprintf(errbuf, errsz, "plan ALLOC ZERO_ONCE initial zero fill failed");
+                    return false;
+                }
+                op->dscratch->dirty = false;
+            }
+        } else {
+            if (!op->dscratch->ptr || op->dscratch->bytes < zbytes || op->dscratch->dirty) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "plan ALLOC ZERO_ONCE scratch not prepared before capture");
+                return false;
+            }
+        }
+        int bslot = rt_alloc_borrowed_cuda_slot(st, op->dtype, op->dims[0], nbytes,
+                                                op->dscratch->ptr, out_h, errbuf, errsz);
+        if (bslot < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
+        return true;
+    }
+    bool zero_init = (op->dims[1] != 1);
     int slot = rt_alloc_slot_ex(st, op->dtype, op->dims[0], zero_init, out_h, errbuf, errsz);
     if (slot < 0) {
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
@@ -2238,7 +2396,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         return true;
     }
     /* CR3-W1 begin */
-    if (strcmp(v, "ALLOC") == 0) return rt_plan_parse_alloc(toks, ntoks, op, errbuf, errsz);
+    if (strcmp(v, "ALLOC") == 0) return rt_plan_parse_alloc(st, toks, ntoks, op, errbuf, errsz);
     if (strcmp(v, "TOPK_F32") == 0)
         return rt_plan_parse_topk(st, toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     /* CR3-W1 end */
@@ -3174,6 +3332,16 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     }
     free(copy);
     for (uint64_t i = 0; i < k; ++i) {
+        if (ops[i].kind == POP_ALLOC && ops[i].dims[1] == 2) {
+            if (is_out[i]) {
+                *failed_at = (int)i;
+                free(last_use); free(is_out); rt_plan_free_struct(pl);
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "plan ALLOC ZERO_ONCE cannot be a plan output");
+                return false;
+            }
+            if (ops[i].dscratch) pl->has_zero_once = true;
+        }
         if (ops[i].kind == POP_KERNEL_LAUNCH && ops[i].klaunch && ops[i].klaunch->smem_bytes > 0u) {
             errcode[0] = '\0';
             errbuf[0] = '\0';
@@ -4925,8 +5093,10 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* CR3-W1: bound-input move bookkeeping runs on signature hits and misses alike. A capture forced
      * by the bind policy (a bound input moved while the signature still matched, or a pending bind)
      * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
+    bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
+    if (cg_dirty_zo && !st->cu.is_capturing) rt_plan_cg_destroy(st, pl);
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
-                   st->plan_cgraph_mode >= 0 && !cg_alias;
+                   st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)ni);
     bool cg_bind_capture = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)ni) && cg_sig;
     if (cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
@@ -5140,7 +5310,7 @@ cg_replay_fail:
                 }
             }
             st->plan_pool_limit = 0;
-            if (!warm_ok || st->poisoned) prep_ok = false;
+            if (!warm_ok || st->poisoned || !rt_plan_zero_once_reset(st, pl)) prep_ok = false;
         }
         /* Use a separate synthetic slot for every input position, even if caller
          * handles alias. Captured params must refer to that position's persistent buffer. */
@@ -5351,13 +5521,15 @@ plan_exec:
             if (is_out[i] || !reg_h[i]) continue;
             RtSlot *rs = rt_lookup_handle(st, reg_h[i]);
             if (rs) {
-                if (pl->cg_n_scratch < RT_PLAN_MAX_CG_BUFS) {
-                    pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
-                    pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
-                    pl->cg_n_scratch++;
-                    rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
-                } else {
-                    cg_scratch_overflow = true;
+                if (!rs->is_external && rs->dev_ptr != 0) {
+                    if (pl->cg_n_scratch < RT_PLAN_MAX_CG_BUFS) {
+                        pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
+                        pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
+                        pl->cg_n_scratch++;
+                        rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
+                    } else {
+                        cg_scratch_overflow = true;
+                    }
                 }
                 rt_free_slot_idx(st, rt_handle_slot(reg_h[i]));
             }
@@ -5433,6 +5605,7 @@ plan_exec:
             for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "plan output copy after the first CUDA Graph launch failed");
+            rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
             rt_plan_scratch_mark_dirty(pl);
             goto plan_failed;
         }
@@ -5440,6 +5613,7 @@ plan_exec:
             for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "CUDA plan sync after the first CUDA Graph launch failed");
+            rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
             rt_plan_scratch_mark_dirty(pl);
             goto plan_failed;
         }
