@@ -2055,7 +2055,7 @@ static void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, doub
     }
 #undef RT_PR1_CHK_BIN
     if (bad) { *bad_out = 1; return; }
-    if (extreme_out && (ext || (fmin_nz < DBL_MAX && fmax > fmin_nz * 0x1p449))) { *extreme_out = 1; return; }
+    if (extreme_out && (ext || (fmin_nz < DBL_MAX && fmax > fmin_nz * 0x1p447))) { *extreme_out = 1; return; }
     const double *st_tw = tw + 2 * M;
     int64_t s = 1, m = M;
     while (m >= 4) {
@@ -2270,7 +2270,7 @@ static __attribute__((noinline)) RT_PR1_AVX512_FN void rt_pr1_istft_batch8_avx51
         _mm512_store_pd(ai + mk * 8, _mm512_sub_pd(ti, ei));
     }
 #undef RT_PR1_VCHK
-    ext_m |= _mm512_cmp_pd_mask(vfmax, _mm512_mul_pd(vfmin_nz, _mm512_set1_pd(0x1p449)), _CMP_GT_OQ);
+    ext_m |= _mm512_cmp_pd_mask(vfmax, _mm512_mul_pd(vfmin_nz, _mm512_set1_pd(0x1p447)), _CMP_GT_OQ);
     if (__builtin_expect(bad_m != 0, 0)) { *bad_out = 1; return; }
     if (__builtin_expect(ext_m != 0, 0)) { *extreme_out = 1; return; }
     /* 3. Pure vertical 8-frame Radix-4 / Radix-2 DIF Stockham IFFT (zero cross-lane shuffles!). */
@@ -2673,7 +2673,7 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
             if (ai0 > 0.0 && ai0 < fmin_nz) fmin_nz = ai0;
         }
         if (fmax == 0.0) continue;
-        bool multi_band = (fmin_nz < DBL_MAX) && (ilogb(fmax) - ilogb(fmin_nz) > 450);
+        bool multi_band = (fmin_nz < DBL_MAX) && (ilogb(fmax) - ilogb(fmin_nz) >= 448);
         int64_t fbase = f * hop;
         double hi_cap = HUGE_VAL;
         for (int band = 0; band < 7; ++band) {
@@ -2690,7 +2690,7 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
             }
             int fe = ilogb(bmax);
             if (fe < -1022) fe = -1022;
-            double lo_cut = (multi_band && fe > -572) ? ldexp(1.0, fe - 450) : 0.0;
+            double lo_cut = (multi_band && fe > -574) ? ldexp(1.0, fe - 448) : 0.0;
             const double *src_r = rf, *src_i = imf;
             if (multi_band) {
                 for (int64_t k = 0; k <= M; ++k) {

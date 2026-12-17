@@ -892,10 +892,8 @@
              (t
               (values 'done ref nil ops1 nr1 temp-hs)))))
         ((or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d))
-         (let ((exp (ops/expand-conv-op tn)))
-           (if (null exp)
-             (values 'err "cpu-lower: failed to expand conv op" nil ops nr temp-hs)
-             (values 'push (cons 'alias exp) (list exp) ops nr temp-hs))))
+         (let ((exp (funcall (cdr (car (reverse attrs))) op inputs attrs (ten/tensor-dtype tn))))
+           (values 'push (cons 'alias exp) (list exp) ops nr temp-hs)))
         ((or (eq op 'matmul) (eq op 'bmm))
          (cpu-step-visit-matmul inputs ops nr memo temp-hs))
         ((or (eq op 'where) (ew/cpu-ew-binary-p op))
