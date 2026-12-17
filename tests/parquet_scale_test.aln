@@ -102,6 +102,26 @@
          (r/err-p (pw/write (list (pw/binary-column "b" (list half half) nil)) 0 10))
          (r/err-p (pw/write (list (pw/binary-column "b" (list half half) nil)) 1 1)))))
 
+;; Encodes v with hybrid-encode reps times and returns total output bytes.
+(def- hybrid-reps ((v i64-vec) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0) acc (hybrid-reps v (fx- reps 1) (fx+ acc (len (b/hybrid-encode v 1))))))
+
+;; Best of k timings for reps calls to hybrid-encode on v.
+(def- hybrid-best ((v i64-vec) (reps i64) (k i64) (acc i64)) -> i64 !io
+  (if (fx<= k 0) acc
+    (let* ((t0 (sys-time-ns))
+           (n (hybrid-reps v reps 0))
+           (d (fx- (sys-time-ns) t0)))
+      (if (fx<= n 0) -1 (hybrid-best v reps (fx- k 1) (if (fx< d acc) d acc))))))
+
+;; Self-relative scaling pin: unaligned [1, 0, ...] must stay within 3x of aligned [0, 0, ...] (step-1 regresses ~8x).
+(def- hybrid-step-scale-ok? () -> bool !io
+  (let* ((v0 (i64-vec-make 262144 0))
+         (v1 (i64-vec-set (i64-vec-make 262144 0) 0 1))
+         (t0 (hybrid-best v0 6 5 999999999999))
+         (t1 (hybrid-best v1 6 5 999999999999)))
+    (and (fx> t0 0) (fx> t1 0) (fx<= t1 (fx* t0 3)))))
+
 ;; Writes a snappy and an uncompressed 200k-row file, then gates decode time and bomb rejection time.
 (def main () -> str !io
   (let* ((n 200000) (cols (table n))
@@ -111,6 +131,6 @@
          (tb (bomb-time (bomb-inputs) snappy 5 999999999999))
          (text (cat " plain_ms=" (str (fx/ tp 1000000)) " snappy_ms=" (str (fx/ ts 1000000)) " bombs_us=" (str (fx/ tb 1000)))))
     (cat (if (and (fx> (len plain) 0) (fx> (len snappy) 0) (fx>= tp 0) (fx>= ts 0) (fx>= tb 0)
-                  (fx< tp 120000000) (fx< ts 400000000) (fx< tb 25000000) (oversize-ok?))
+                  (fx< tp 120000000) (fx< ts 400000000) (fx< tb 25000000) (oversize-ok?) (hybrid-step-scale-ok?))
            "PARQUET_SCALE_OK" "FAIL: parquet scale or bomb guard")
          text)))

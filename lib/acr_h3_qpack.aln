@@ -1028,16 +1028,19 @@
       (let ((m (qpacksecref-min-ref (car rs))))
         (refs-min-abs (cdr rs) (if (fx< m best) m best)))))
 
-  ;; Minimum referenced absolute index across all streams in unacked, bounded above by best.
-  (def- unacked-min-abs ((ua (map i64 (list QpackSecRef))) (ks (list i64)) (best i64)) -> i64
-    (if (null ks) best (unacked-min-abs ua (cdr ks) (refs-min-abs (get ua (car ks)) best))))
+  ;; Top-level map-fold callback computing minimum referenced abs index across all streams (zero closure allocation).
+  (def- unacked-min-fold ((acc i64) (_sid i64) (rs (list QpackSecRef))) -> i64
+    (refs-min-abs rs acc))
 
-  ;; Exclusive upper bound on absolute indices safe to evict (never evict unacked or >= known-received).
-  (def- safe-evict-limit ((tbl QpackTable) (cur-min-abs i64)) -> i64
-    (let* ((kr (qpacktable-known-received tbl))
-           (u (if (fx<= (qpacktable-unacked-count tbl) 0) kr
-                (unacked-min-abs (qpacktable-unacked tbl) (map-keys (qpacktable-unacked tbl)) kr))))
-      (if (and (fx>= cur-min-abs 0) (fx< cur-min-abs u)) cur-min-abs u)))
+  ;; Minimum referenced absolute index across all streams in unacked, folded directly without map-keys allocation.
+  (def- unacked-min-abs ((ua (map i64 (list QpackSecRef))) (best i64)) -> i64
+    (map-fold unacked-min-fold best ua))
+
+  ;; Exclusive upper bound on absolute indices safe to evict from prior unacked sections (invariant across one section).
+  (def- base-evict-limit ((tbl QpackTable)) -> i64
+    (let ((kr (qpacktable-known-received tbl)))
+      (if (fx<= (qpacktable-unacked-count tbl) 0) kr
+        (unacked-min-abs (qpacktable-unacked tbl) kr))))
 
   ;; True when evicting only entries strictly below lim suffices to bring table size <= target.
   (def- can-evict-to ((entries (map i64 QpackEntry)) (size i64) (dropped i64) (lim i64) (target i64)) -> bool
@@ -1052,15 +1055,13 @@
   (def- refs-blocking-p ((rs (list QpackSecRef)) (kr i64)) -> bool
     (cond ((null rs) nil) ((fx> (qpacksecref-ric (car rs)) kr) t) (t (refs-blocking-p (cdr rs) kr))))
 
-  ;; Count streams with at least one potentially blocking unacknowledged section.
-  (def- count-blocked-loop ((ua (map i64 (list QpackSecRef))) (ks (list i64)) (kr i64) (acc i64)) -> i64
-    (if (null ks) acc
-      (count-blocked-loop ua (cdr ks) kr (if (refs-blocking-p (get ua (car ks)) kr) (fx+ acc 1) acc))))
-
   ;; Number of currently potentially-blocking streams tracked by encoder table tbl (RFC 9204 Section 2.1.2).
   (def qpack-table-blocked-count ((tbl QpackTable)) -> i64
     (if (fx<= (qpacktable-unacked-count tbl) 0) 0
-      (count-blocked-loop (qpacktable-unacked tbl) (map-keys (qpacktable-unacked tbl)) (qpacktable-known-received tbl) 0)))
+      (let ((kr (qpacktable-known-received tbl)))
+        (map-fold (lambda ((acc i64) (_sid i64) (rs (list QpackSecRef))) -> i64
+                    (if (refs-blocking-p rs kr) (fx+ acc 1) acc))
+                  0 (qpacktable-unacked tbl)))))
 
   ;; True when stream sid is permitted to emit a blocking section (RIC > known-received) under max-blocked.
   (def- can-block-stream ((tbl QpackTable) (sid i64)) -> bool
@@ -1078,18 +1079,18 @@
       (cat (qpack-encode-str 32 3 name use-huff ht) (qpack-encode-str 0 7 value use-huff ht))))
 
   ;; Encode one field line with safe eviction and peer blocked-stream enforcement; tracks (max-abs . min-abs).
-  ;; Returns (tbl . (inst-str . (field-line-str . (max-abs . min-abs)))).
+  ;; base-ev-lim caches (base-evict-limit tbl) lazily on the first eviction check (-1 while uncomputed).
+  ;; Returns (values tbl inst-str field-line-str base-ev-lim max-abs min-abs).
   (def- enc-field-dyn ((tbl QpackTable) (base i64) (name str) (value str) (use-huff bool)
-                       (can-block bool) (max-abs i64) (min-abs i64))
-    -> (pair QpackTable (pair str (pair str (pair i64 i64))))
+                       (can-block bool) (base-ev-lim i64) (max-abs i64) (min-abs i64))
+    -> (values QpackTable str str i64 i64 i64)
     (let* ((ht (qpacktable-huff tbl))
-           (fast (enc-field-fast name value))
-           (mm (cons max-abs min-abs)))
+           (fast (enc-field-fast name value)))
       (if (fx> (len fast) 0)
-        (cons tbl (cons "" (cons fast mm)))
+        (values tbl "" fast base-ev-lim max-abs min-abs)
         (let ((sexact (qpack-static-find name value t)))
           (if (fx>= sexact 0)
-            (cons tbl (cons "" (cons (qpack-encode-int 192 6 sexact) mm)))
+            (values tbl "" (qpack-encode-int 192 6 sexact) base-ev-lim max-abs min-abs)
             (let* ((tbl1 (qpack-ensure-indexed tbl))
                    (max-ref (if can-block (fx- (qpacktable-insert-count tbl1) 1) (fx- (qpacktable-known-received tbl1) 1)))
                    (dexact (qpack-table-find-upto tbl1 max-ref name value)))
@@ -1099,18 +1100,22 @@
                                (qpack-encode-int 16 4 (fx- dexact base))))
                        (nmax (if (fx> dexact max-abs) dexact max-abs))
                        (nmin (if (or (fx< min-abs 0) (fx< dexact min-abs)) dexact min-abs)))
-                  (cons tbl1 (cons "" (cons line (cons nmax nmin)))))
+                  (values tbl1 "" line base-ev-lim nmax nmin))
                 (let* ((esz (qpack-entry-size name value))
                        (cap (qpacktable-cap tbl1))
                        (sni (qpack-static-find name "" nil))
                        (lit (enc-lit-field sni name value use-huff ht))
                        (already (and (not can-block) (fx>= (qpack-table-find tbl1 name value t) 0)))
-                       (ev-lim (safe-evict-limit tbl1 min-abs))
-                       (safe-ins (and (not already) (fx> cap 0) (fx<= esz cap)
-                                      (can-evict-to (qpacktable-entries tbl1) (qpacktable-size tbl1)
-                                        (qpacktable-dropped-count tbl1) ev-lim (fx- cap esz)))))
+                       (try-ins (and (not already) (fx> cap 0) (fx<= esz cap)))
+                       (need-evict (and try-ins (fx> (qpacktable-size tbl1) (fx- cap esz))))
+                       (bel (if (and need-evict (fx< base-ev-lim 0)) (base-evict-limit tbl1) base-ev-lim))
+                       (safe-ins (and try-ins
+                                      (or (not need-evict)
+                                          (let ((ev-lim (if (and (fx>= min-abs 0) (fx< min-abs bel)) min-abs bel)))
+                                            (can-evict-to (qpacktable-entries tbl1) (qpacktable-size tbl1)
+                                              (qpacktable-dropped-count tbl1) ev-lim (fx- cap esz)))))))
                   (if (not safe-ins)
-                    (cons tbl1 (cons "" (cons lit mm)))
+                    (values tbl1 "" lit bel max-abs min-abs)
                     (let* ((dni (if (fx>= sni 0) -1 (qpack-table-find tbl1 name "" nil)))
                            (inst (cond
                                    ((fx>= sni 0) (qpack-enc-insert-name-ref t sni value use-huff ht))
@@ -1120,18 +1125,19 @@
                                    (t (qpack-enc-insert-literal name value use-huff ht))))
                            (t2 (qpack-table-insert tbl1 name value)))
                       (cond
-                        ((null t2) (cons tbl1 (cons "" (cons lit mm))))
-                        ((not can-block) (cons t2 (cons inst (cons lit mm))))
+                        ((null t2) (values tbl1 "" lit bel max-abs min-abs))
+                        ((not can-block) (values t2 inst lit bel max-abs min-abs))
                         (t
                          (let* ((nabs (fx- (qpacktable-insert-count t2) 1))
                                 (line (qpack-encode-int 16 4 (fx- nabs base)))
                                 (nmax (if (fx> nabs max-abs) nabs max-abs))
                                 (nmin (if (or (fx< min-abs 0) (fx< nabs min-abs)) nabs min-abs)))
-                           (cons t2 (cons inst (cons line (cons nmax nmin)))))))))))))))))
+                           (values t2 inst line bel nmax nmin))))))))))))))
 
   ;; Fold dynamic field line encoding across fields with fixed Base = initial insert-count.
   (def- enc-fields-dyn-loop ((tbl QpackTable) (sid i64) (base i64) (fs (list (pair str str))) (use-huff bool)
-                             (can-block bool) (insts (list str)) (lines (list str)) (max-abs i64) (min-abs i64)) -> QpackEncRes
+                             (can-block bool) (base-ev-lim i64) (insts (list str)) (lines (list str))
+                             (max-abs i64) (min-abs i64)) -> QpackEncRes
     (if (null fs)
       (let* ((ric (if (fx< max-abs 0) 0 (fx+ max-abs 1)))
              (eric (qpack-encode-ric (qpacktable-peer-max-cap tbl) ric))
@@ -1147,21 +1153,19 @@
                          (fx+ (qpacktable-unacked-count tbl) 1))))))
         (make-qpackencres tbl2 (bytes-concat (reverse insts))
           (cat prefix (bytes-concat (reverse lines))) ric))
-      (let* ((f (car fs))
-             (r (enc-field-dyn tbl base (car f) (cdr f) use-huff can-block max-abs min-abs))
-             (t2 (car r))
-             (inst (car (cdr r)))
-             (line (car (cdr (cdr r))))
-             (mm (cdr (cdr (cdr r)))))
-        (enc-fields-dyn-loop t2 sid base (cdr fs) use-huff can-block
-          (if (fx> (len inst) 0) (cons inst insts) insts) (cons line lines) (car mm) (cdr mm)))))
+      (let ((f (car fs)))
+        (bind ((t2 QpackTable) (inst str) (line str) (bel2 i64) (nmax i64) (nmin i64))
+          (enc-field-dyn tbl base (car f) (cdr f) use-huff can-block base-ev-lim max-abs min-abs)
+          (enc-fields-dyn-loop t2 sid base (cdr fs) use-huff can-block bel2
+            (if (fx> (len inst) 0) (cons inst insts) insts) (cons line lines) nmax nmin)))))
 
   ;; Encode a field section for stream sid using QPACK dynamic table tbl (static-only when cap == 0
   ;; or when tracked unacknowledged sections reach max-unacked-sections).
   (def qpack-encode-section-stream ((tbl QpackTable) (sid i64) (fields (list (pair str str))) (use-huff bool)) -> QpackEncRes
     (if (or (fx<= (qpacktable-cap tbl) 0) (fx>= (qpacktable-unacked-count tbl) (max-unacked-sections)))
       (make-qpackencres tbl "" (qpack-encode-field-section-static fields) 0)
-      (enc-fields-dyn-loop tbl sid (qpacktable-insert-count tbl) fields use-huff (can-block-stream tbl sid) nil nil -1 -1)))
+      (enc-fields-dyn-loop tbl sid (qpacktable-insert-count tbl) fields use-huff (can-block-stream tbl sid)
+        -1 nil nil -1 -1)))
 
   ;; Encode a field section using QPACK dynamic table tbl without an explicit stream id (sid = -1).
   (def qpack-encode-section-dyn ((tbl QpackTable) (fields (list (pair str str))) (use-huff bool)) -> QpackEncRes

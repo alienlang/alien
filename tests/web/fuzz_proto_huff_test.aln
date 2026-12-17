@@ -1345,6 +1345,17 @@
              (hpack-alt-loop (cdr er) (fx+ i 1) k))))
         (_ nil)))))
 
+;; Builds n distinct miss headers after one pinned dynamic anchor header for QPACK eviction-hoist regression.
+(def- qpack-pinned-hdrs ((sec i64) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) (cons (cons "x-anchor" "pinned") (reverse acc))
+    (qpack-pinned-hdrs sec (fx+ i 1) n (cons (cons (cat "x-s" (str sec) "-h" (str i)) (cat "val-" (str i))) acc))))
+
+;; Encodes n sections across distinct streams while keeping entry 0 pinned in unacked (verifies hoisted base-evict-limit).
+(def- qpack-pinned-sections ((tbl qpack/QpackTable) (s i64) (n i64)) -> qpack/QpackTable
+  (if (fx>= s n) tbl
+    (let ((er (qpack/qpack-encode-section-stream tbl s (qpack-pinned-hdrs s 0 49 nil) nil)))
+      (qpack-pinned-sections (qpack/qpackencres-tbl er) (fx+ s 1) n))))
+
 ;; Scaling regression: verifies O(N + H) exact-hit batches and O(K log N) / O(K) alternating
 ;; decoder-insert / encoder-lookup steps on both QPACK and HPACK stay bounded without quadratic rebuilds.
 (def- test-hpack-qpack-scaling () -> bool
@@ -1355,6 +1366,48 @@
          (qhits (rep-hdr 12000 (cons "x-k" "0") nil))
          (qer (qpack/qpack-encode-section-stream qt1 1 qhits nil))
          (qack (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl qer) (qpack/qpack-enc-section-ack 1)))
+         ;; Pinned-unacked eviction safety + blocked-count regression across 200 distinct streams x 50 fields
+         (qp0 (qpack/qpack-table-new-encoder 128 128 300))
+         (qp1 (if (null qp0) nil (qpack-pinned-sections qp0 0 200)))
+         (qpin-ok (and (not (null qp1))
+                       (fx= (qpack/qpacktable-unacked-count qp1) 200)
+                       (fx= (qpack/qpack-table-blocked-count qp1) 200)
+                       (fx= (qpack/qpacktable-dropped-count qp1) 0)))
+         ;; Intra-section eviction guard: acknowledge entry 0 (kr=1, base-ev-lim=1), then encode a section referencing
+         ;; entry 0 (min-abs=0) followed by a second large header that would evict entry 0 if min-abs were ignored.
+         (qs0 (qpack/qpack-table-new-encoder 96 96 16))
+         (qintra-ok
+           (if (null qs0) nil
+             (let* ((e0 (qpack/qpack-encode-section-stream qs0 1
+                          (list (cons "x-first-entry" "11111111111111111")) nil))
+                    (t0a (qpack/qpackstreamres-tbl
+                           (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl e0) (qpack/qpack-enc-section-ack 1))))
+                    (e1 (qpack/qpack-encode-section-stream t0a 7
+                          (list (cons "x-first-entry" "11111111111111111")
+                                (cons "x-second-entry" "22222222222222222")) nil))
+                    (t1 (qpack/qpackencres-tbl e1))
+                    (dr0 (qpack/qpack-apply-encoder-stream (qpack/qpack-table-new 96 16)
+                           (cat (qpack/qpack-enc-set-cap 96) (qpack/qpackencres-enc-insts e0) (qpack/qpackencres-enc-insts e1))))
+                    (dec (qpack/qpack-decode-section-dyn (qpack/qpackstreamres-tbl dr0) (qpack/qpackencres-block e1))))
+               (and (fx= (qpack/qpacktable-known-received t0a) 1)
+                    (fx= (qpack/qpacktable-dropped-count t1) 0)
+                    (fx= (qpack/qpackdecres-status dec) 0)
+                    (equal (qpack/qpackdecres-fields dec)
+                           (list (cons "x-first-entry" "11111111111111111")
+                                 (cons "x-second-entry" "22222222222222222")))))))
+         ;; Cross-stream unacked eviction guard: ICI raises kr=1 while stream 1 still holds unacked min-ref=0;
+         ;; stream 2's large new header must NOT evict entry 0 (kills skipping unacked-min-abs in base-evict-limit).
+         (qcross-ok
+           (if (null qs0) nil
+             (let* ((e0 (qpack/qpack-encode-section-stream qs0 1
+                          (list (cons "x-first-entry" "11111111111111111")) nil))
+                    (t0i (qpack/qpackstreamres-tbl
+                           (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl e0) (qpack/qpack-enc-ic-inc 1))))
+                    (e2 (qpack/qpack-encode-section-stream t0i 2
+                          (list (cons "x-second-entry" "22222222222222222")) nil)))
+               (and (fx= (qpack/qpacktable-known-received t0i) 1)
+                    (fx= (qpack/qpacktable-unacked-count t0i) 1)
+                    (fx= (qpack/qpacktable-dropped-count (qpack/qpackencres-tbl e2)) 0)))))
          (hc1 (hpack-fill-dec (h2hp/acr-h2-hpack-new 165000) 0 4000))
          (hhits (rep-hdr 12000 (cons "x-h" "0") nil))
          (hpack-ok
@@ -1373,7 +1426,49 @@
                    (fx= (qpack/qpackstreamres-err qack) 0)))
          (chk "qpack-scaling-alternating-ok"
               (qpack-alt-loop (qpack/qpackstreamres-tbl qack) ht 0 1500))
+         (chk "qpack-pinned-unacked-hoist-ok" qpin-ok)
+         (chk "qpack-intra-section-evict-guard-ok" qintra-ok)
+         (chk "qpack-cross-stream-unacked-evict-guard-ok" qcross-ok)
          (chk "hpack-scaling-exact-hit-and-alternating-ok" hpack-ok))))
+
+;; Encodes n single-header sections on distinct streams without decoder acknowledgements.
+(def- qpack-noack-loop ((tbl qpack/QpackTable) (i i64) (n i64)) -> qpack/QpackTable
+  (if (fx>= i n) tbl
+    (let ((er (qpack/qpack-encode-section-stream tbl (fx+ i 1)
+                (list (cons "x-h" (cat "val-" (str i)))) nil)))
+      (qpack-noack-loop (qpack/qpackencres-tbl er) (fx+ i 1) n))))
+
+;; Pins known-received eviction upper bounds (no-unacked and unacked fold start) and blocked-count RIC == kr edge.
+(def- test-qpack-evict-bounds () -> bool
+  (let* ((ta0 (qpack/qpack-table-new-encoder 128 128 0))
+         (ta1 (if (null ta0) nil (qpack-noack-loop ta0 0 6)))
+         (pin-a (and (not (null ta1))
+                     (fx= (qpack/qpacktable-insert-count ta1) 3)
+                     (fx= (qpack/qpacktable-dropped-count ta1) 0)
+                     (fx= (qpack/qpacktable-unacked-count ta1) 0)))
+         (tb0 (qpack/qpack-table-new-encoder 128 128 1))
+         (pin-bc
+           (if (null tb0) nil
+             (let* ((e0 (qpack/qpack-encode-section-stream tb0 1 (list (cons "x-h0" "vvvv0")) nil))
+                    (e1 (qpack/qpack-encode-section-stream (qpack/qpackencres-tbl e0) 3 (list (cons "x-h1" "vvvv1")) nil))
+                    (ta (qpack/qpackstreamres-tbl
+                          (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl e1) (qpack/qpack-enc-section-ack 1))))
+                    (e2 (qpack/qpack-encode-section-stream ta 2 (list (cons "x-h2" "vvvv2")) nil))
+                    (e3 (qpack/qpack-encode-section-stream (qpack/qpackencres-tbl e2) 4 (list (cons "x-h3" "vvvv3")) nil))
+                    (t3 (qpack/qpackencres-tbl e3))
+                    (e4 (qpack/qpack-encode-section-stream t3 5 (list (cons "x-h4" "vvvv4")) nil))
+                    (t4 (qpack/qpackencres-tbl e4))
+                    (tc (qpack/qpackstreamres-tbl
+                          (qpack/qpack-apply-decoder-stream t4 (qpack/qpack-enc-ic-inc 2)))))
+               (and (fx= (qpack/qpacktable-known-received ta) 1)
+                    (fx= (qpack/qpacktable-dropped-count t3) 1)
+                    (fx= (qpack/qpacktable-insert-count t3) 4)
+                    (fx= (qpack/qpacktable-dropped-count t4) 1)
+                    (fx= (qpack/qpacktable-insert-count t4) 4)
+                    (fx= (qpack/qpacktable-known-received tc) 3)
+                    (fx= (qpack/qpack-table-blocked-count tc) 0))))))
+    (and (chk "qpack-evict-no-unacked-kr-bound" pin-a)
+         (chk "qpack-evict-unacked-kr-fold-and-blocked-eq-kr" pin-bc))))
 
 ;; Entry point: run every fuzz family; any property violation raises with its label.
 (def main () -> i64
@@ -1382,6 +1477,7 @@
            (test-hpack-qpack-mixed-index)
            (test-qpack-avl-pred)
            (test-hpack-qpack-scaling)
+           (test-qpack-evict-bounds)
            (test-jwt-claims)
            (test-jwt-mw)
            (cookie-fuzz-loop 0 300 777)
