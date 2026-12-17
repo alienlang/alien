@@ -256,6 +256,9 @@ def time_cuda_graph(fn, warmup: int, reps: int, trials: int, cg_k: int) -> Tuple
     return median_linear(ms_list), ms_list, y_cap
 
 
+WARMUP_REPLAYS = 10
+
+
 def bench_cell(cell: Dict[str, Any], idx: int, data_dir: str | None, trials: int, reps: int,
                cg_k: int, try_compile: bool) -> Dict[str, Any]:
     dev = torch.device("cuda:0")
@@ -265,18 +268,23 @@ def bench_cell(cell: Dict[str, Any], idx: int, data_dir: str | None, trials: int
     inp = make_inputs(cell, 1000 + idx, dev)
 
     eager_fn = make_runner(cell, inp)
-    ms_eager, tr_eager, eager_out = time_cuda_graph(eager_fn, warmup=10, reps=reps, trials=trials, cg_k=cg_k)
-    best_ms, best_tr, best_mode, ref_out = ms_eager, tr_eager, "eager_cgraph", eager_out
-    compiled_ms: float | None = None
+    ms_eager, tr_eager, eager_out = time_cuda_graph(
+        eager_fn, warmup=WARMUP_REPLAYS, reps=reps, trials=trials, cg_k=cg_k
+    )
+    eager_r = round(ms_eager, 5)
+    best_ms, best_tr, best_mode, ref_out = eager_r, tr_eager, "eager_cgraph", eager_out
+    compiled_r: float | None = None
     compile_error: str | None = None
 
     if try_compile:
         try:
             comp_fn = torch.compile(make_runner(cell, inp), fullgraph=True, mode="max-autotune-no-cudagraphs")
-            ms_c, tr_c, comp_out = time_cuda_graph(comp_fn, warmup=10, reps=reps, trials=trials, cg_k=cg_k)
-            compiled_ms = ms_c
-            if ms_c < best_ms:
-                best_ms, best_tr, best_mode, ref_out = ms_c, tr_c, "compile_max_autotune_cgraph", comp_out
+            ms_c, tr_c, comp_out = time_cuda_graph(
+                comp_fn, warmup=WARMUP_REPLAYS, reps=reps, trials=trials, cg_k=cg_k
+            )
+            compiled_r = round(ms_c, 5)
+            if compiled_r <= eager_r:
+                best_ms, best_tr, best_mode, ref_out = compiled_r, tr_c, "compile_max_autotune_cgraph", comp_out
         except Exception as exc:
             compile_error = f"{type(exc).__name__}: {exc}"
             print(f"[pt] WARN compile failed on {cell['id']}: {compile_error}", file=sys.stderr)
@@ -294,17 +302,48 @@ def bench_cell(cell: Dict[str, Any], idx: int, data_dir: str | None, trials: int
         "id": cell["id"],
         "op": cell["op"],
         "dtype": cell["dtype"],
-        "ms_median": round(best_ms, 5),
+        "ms_median": best_ms,
         "trials_ms": [round(x, 5) for x in best_tr],
         "mode": best_mode,
-        "eager_ms": round(ms_eager, 5),
+        "eager_ms": eager_r,
         "out_shape": list(ref_out.shape),
     }
-    if compiled_ms is not None:
-        row["compiled_ms"] = round(compiled_ms, 5)
+    if compiled_r is not None:
+        row["compiled_ms"] = compiled_r
     if compile_error is not None:
         row["compile_error"] = compile_error
     return row
+
+
+def _expected_out_shape(c: Dict[str, Any]) -> List[int]:
+    """Computes the exact canonical output tensor shape directly from a CELLS spec entry."""
+    op = c["op"]
+    if op == "lt_gemm_acc":
+        return [c["M"], c["N"]]
+    if op == "conv1d":
+        lo = (c["L"] + 2 * c["p"] - c["K"]) // c["s"] + 1
+        return [c["B"], c["Co"], lo]
+    if op == "conv2d":
+        ho = (c["H"] + 2 * c["ph"] - c["Kh"]) // c["sh"] + 1
+        wo = (c["W"] + 2 * c["pw"] - c["Kw"]) // c["sw"] + 1
+        return [c["B"], c["Co"], ho, wo]
+    if op == "conv_transpose2d":
+        ho = c["H"] - 1 - 2 * c["ph"] + c["Kh"]
+        wo = c["W"] - 1 - 2 * c["pw"] + c["Kw"]
+        return [c["B"], c["Co"], ho, wo]
+    if op == "sdpa":
+        return [c["B"], c["H"], c["Sq"], c["D"]]
+    if op == "rope_interleaved":
+        return [c["B"], c["S"], c["H"], c["D"]]
+    if op == "pad_1d":
+        return [c["B"], c["C"], c["L"] + c["pl"] + c["pr"]]
+    if op == "pad_2d":
+        return [c["B"], c["C"], c["H"] + 2 * c["ph"], c["W"] + 2 * c["pw"]]
+    raise RuntimeError(f"unsupported op for out_shape: {op!r}")
+
+
+def _norm_gpu_name(name: str) -> str:
+    return re.sub(r"[\s_]+", " ", name.strip()).lower()
 
 
 def _parity_limits(dt: str, ref_max: float = 1.0) -> Tuple[float, float, float]:
@@ -345,7 +384,10 @@ def check_parity(data_dir: str, cell_ids: List[str] | None) -> int:
         if not passed:
             ok_all = False
         report.append({"id": cell["id"], "dtype": dt, "max_abs": max_abs, "rel_l2": rel_l2, "cos": cos, "pass": passed})
-        print(f"[{'PASS' if passed else 'FAIL'}] {cell['id']:22s} dt={dt:4s} max_abs={max_abs:.3e} (tol={tol_abs:.2e}) rel_l2={rel_l2:.3e} cos={cos:.8f}")
+        print(
+            f"[{'PASS' if passed else 'FAIL'}] {cell['id']:22s} dt={dt:4s} "
+            f"max_abs={max_abs:.3e} (tol={tol_abs:.2e}) ref_max={ref_max:.6e} rel_l2={rel_l2:.3e} cos={cos:.8f}"
+        )
     if not report:
         print("ERROR: cell filter matched 0 cells", file=sys.stderr)
         return 1
@@ -376,6 +418,10 @@ EXPECTED_PTX_ARCHS = ("sm_80", "sm_86", "sm_89", "sm_90", "sm_100")
 EXPECTED_EDGE_REPROS = (
     "conv1d_alias_guard", "undersized_slot_guard", "bias_m2048", "bias_m1e4", "bias_m2p98e38",
     "causal_f32_m3e38", "full128_unif", "causal64_unif", "causal64_scale_1e-30", "f32_subnormal", "f32_nan_prop",
+    "full128_q65280", "causal64_q65280", "full128_sc1e30", "causal64_sc1e30",
+    "full128_m3p2e40", "causal64_m3p2e40", "full128_m1e8", "causal64_m1e8",
+    "full128_m1e11", "causal64_m1e11", "full128_sc1e20_pm1e20", "causal64_sc1e20_pm1e20",
+    "im2col1d_bf16_ci_non8", "tr_bias_bf16_co_non4_odd_s",
 )
 STRICT_ONE_EDGE_LIMITS: Dict[str, float] = {
     "bias_m2048": 1e-3,
@@ -384,6 +430,20 @@ STRICT_ONE_EDGE_LIMITS: Dict[str, float] = {
     "causal_f32_m3e38": 1e-6,
     "full128_unif": 1e-3,
     "causal64_unif": 1e-3,
+    "full128_q65280": 1e-3,
+    "causal64_q65280": 1e-3,
+    "full128_sc1e30": 1e-3,
+    "causal64_sc1e30": 1e-3,
+    "full128_m3p2e40": 1e-3,
+    "causal64_m3p2e40": 1e-3,
+    "full128_m1e8": 1e-3,
+    "causal64_m1e8": 1e-3,
+    "full128_m1e11": 1e-3,
+    "causal64_m1e11": 1e-3,
+    "full128_sc1e20_pm1e20": 1e-3,
+    "causal64_sc1e20_pm1e20": 1e-3,
+    "im2col1d_bf16_ci_non8": 2e-2,
+    "tr_bias_bf16_co_non4_odd_s": 2e-2,
 }
 
 
@@ -501,14 +561,14 @@ def write_scorecard(args: argparse.Namespace) -> int:
     pt_gpu = str(pt.get("gpu_name") or pt.get("gpu") or "").strip()
     if not pt_gpu:
         raise RuntimeError("missing gpu_name/gpu in pt_full.json")
-    if gpu_board.lower() not in pt_gpu.lower() and pt_gpu.lower() not in gpu_board.lower():
-        raise RuntimeError(f"GPU mismatch between pt_full.json ({pt_gpu!r}) and build.log GPU0 ({gpu_board!r})")
     m_dev = re.search(r"device_name=(\S+)", str(aln.get("stats", "")))
-    if m_dev:
-        aln_gpu = m_dev.group(1).replace("_", " ").strip()
-        if gpu_board.lower() not in aln_gpu.lower() and aln_gpu.lower() not in gpu_board.lower():
-            raise RuntimeError(f"GPU mismatch between aln_full.json ({aln_gpu!r}) and build.log GPU0 ({gpu_board!r})")
-    gpu_label = pt_gpu if gpu_board in pt_gpu else f"{pt_gpu} ({gpu_board})"
+    if not m_dev or not m_dev.group(1).strip():
+        raise RuntimeError("missing device_name= in aln_full.json stats")
+    aln_gpu = m_dev.group(1).replace("_", " ").strip()
+    nb, np_g, na_g = _norm_gpu_name(gpu_board), _norm_gpu_name(pt_gpu), _norm_gpu_name(aln_gpu)
+    if nb != np_g or nb != na_g:
+        raise RuntimeError(f"GPU mismatch across sources: build.log={gpu_board!r}, pt={pt_gpu!r}, aln={aln_gpu!r}")
+    gpu_label = pt_gpu
     sm_arch = str(aln.get("sm_arch", ""))
     if not sm_arch:
         m_sm = re.search(r"sm_arch=(sm_\d+)", str(aln.get("stats", "")))
@@ -541,11 +601,13 @@ def write_scorecard(args: argparse.Namespace) -> int:
         raise RuntimeError("missing PACK_PTX summary line in build.log")
     ptx_packed_str = f"packed={m_pack.group(1)} skipped={m_pack.group(2)} ratio={m_pack.group(3)}"
 
-    # Verify matched K-op CG capture protocol between PyTorch and Alien captures.
-    for fld in ("cg_k", "reps", "trials"):
-        if pt.get(fld) != aln.get(fld) or not isinstance(pt.get(fld), int) or pt[fld] <= 0:
-            raise RuntimeError(f"capture protocol mismatch/invalid on {fld}: pt={pt.get(fld)} vs aln={aln.get(fld)}")
-    n_trials = int(pt["trials"])
+    # Verify matched K-op CG capture protocol (warmup, cg_k, reps, trials) between PyTorch and Alien captures.
+    for fld in ("warmup", "cg_k", "reps", "trials"):
+        pv, av = pt.get(fld), aln.get(fld)
+        if type(pv) is not int or type(av) is not int or pv != av or pv <= 0:
+            raise RuntimeError(f"capture protocol mismatch/invalid on {fld}: pt={pv!r} vs aln={av!r}")
+    matched_warmup = pt["warmup"]
+    n_trials = pt["trials"]
 
     # Parse and enforce active_handles == 0 and active_bytes == 0 from Alien INFO stats.
     aln_stats = str(aln.get("stats", ""))
@@ -631,7 +693,7 @@ def write_scorecard(args: argparse.Namespace) -> int:
     gcc_ver = m_gcc.group(1)
     clg_ver = m_clg.group(1)
 
-    # Verify all 11 expected live GPU 0 edge repros with zero [EDGE FAIL] lines and validated non-negative numeric bounds.
+    # Verify all 25 expected live GPU 0 edge repros with zero [EDGE FAIL] lines and validated non-negative numeric bounds.
     if re.search(r"\[EDGE FAIL\]", edge_txt):
         raise RuntimeError("sdpa_edge_repro.log contains [EDGE FAIL]")
     edge_seen: List[str] = []
@@ -687,7 +749,7 @@ def write_scorecard(args: argparse.Namespace) -> int:
     expected_dts = {c["id"]: c["dtype"] for c in CELLS}
     parity: Dict[str, Any] = {}
     for m in re.finditer(
-        r"^\[(PASS|FAIL)\]\s+(\S+)\s+dt=(\S+)\s+max_abs=(\S+)\s+\(tol=(\S+)\)\s+rel_l2=(\S+)\s+cos=(\S+)$",
+        r"^\[(PASS|FAIL)\]\s+(\S+)\s+dt=(\S+)\s+max_abs=(\S+)\s+\(tol=(\S+)\)\s+ref_max=(\S+)\s+rel_l2=(\S+)\s+cos=(\S+)$",
         parity_txt,
         re.M,
     ):
@@ -697,24 +759,29 @@ def write_scorecard(args: argparse.Namespace) -> int:
         if cid not in expected_dts or dt_tok != expected_dts[cid]:
             raise RuntimeError(f"unexpected parity cell/dtype: {cid} dt={dt_tok}")
         max_abs = float(m.group(4))
-        tol = float(m.group(5))
-        rel_l2 = float(m.group(6))
-        cos_f64 = float(m.group(7))
-        _, tol_l2, tol_cos = _parity_limits(dt_tok)
+        logged_tol = float(m.group(5))
+        ref_max = float(m.group(6))
+        rel_l2 = float(m.group(7))
+        cos_f64 = float(m.group(8))
+        if not (math.isfinite(ref_max) and ref_max >= 1.0):
+            raise RuntimeError(f"invalid ref_max for {cid}: {ref_max}")
+        tol_abs, tol_l2, tol_cos = _parity_limits(dt_tok, ref_max)
+        if not math.isfinite(logged_tol) or abs(logged_tol - tol_abs) > 1e-2 * tol_abs:
+            raise RuntimeError(f"logged tol mismatch for {cid}: logged={logged_tol} vs recomputed={tol_abs}")
         ok = (
             st_tok == "PASS"
-            and math.isfinite(max_abs) and math.isfinite(tol) and math.isfinite(rel_l2) and math.isfinite(cos_f64)
-            and max_abs >= 0.0 and tol > 0.0 and rel_l2 >= 0.0
-            and max_abs <= tol and rel_l2 <= tol_l2 and cos_f64 >= tol_cos
+            and math.isfinite(max_abs) and math.isfinite(rel_l2) and math.isfinite(cos_f64)
+            and max_abs >= 0.0 and rel_l2 >= 0.0
+            and max_abs <= tol_abs and rel_l2 <= tol_l2 and tol_cos <= cos_f64 <= 1.0001
         )
         if not ok:
             raise RuntimeError(
-                f"parity check failed for {cid}: status={st_tok} max_abs={max_abs} tol={tol} "
+                f"parity check failed for {cid}: status={st_tok} max_abs={max_abs} tol={tol_abs} "
                 f"rel_l2={rel_l2} (lim={tol_l2}) cos={cos_f64} (lim={tol_cos})"
             )
         parity[cid] = {
             "max_abs": max_abs,
-            "max_abs_tol": tol,
+            "max_abs_tol": round(tol_abs, 6),
             "rel_l2": rel_l2,
             "cos_f64": cos_f64,
             "parity_ok": ok,
@@ -756,8 +823,9 @@ def write_scorecard(args: argparse.Namespace) -> int:
         if p.get("mode") not in ("eager_cgraph", "compile_max_autotune_cgraph"):
             raise RuntimeError(f"pt:{cid} unexpected mode: {p.get('mode')!r}")
         osh = p.get("out_shape")
-        if not isinstance(osh, list) or not osh or not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in osh):
-            raise RuntimeError(f"pt:{cid} invalid out_shape: {osh!r}")
+        exp_sh = _expected_out_shape(spec)
+        if not isinstance(osh, list) or not all(type(v) is int for v in osh) or osh != exp_sh:
+            raise RuntimeError(f"pt:{cid} out_shape mismatch: got {osh!r} vs expected {exp_sh!r}")
         if p.get("compile_error"):
             raise RuntimeError(f"pt:{cid} had torch.compile error: {p.get('compile_error')!r}")
         p_logged = _check_pos_finite(p.get("ms_median"), f"pt:{cid}:ms_median")
@@ -771,12 +839,14 @@ def write_scorecard(args: argparse.Namespace) -> int:
         p_eager_ms = _check_pos_finite(p.get("eager_ms"), f"pt:{cid}:eager_ms")
         p_comp_ms = _check_pos_finite(p.get("compiled_ms"), f"pt:{cid}:compiled_ms")
         expected_best = min(p_eager_ms, p_comp_ms)
-        if abs(p_ms - expected_best) > 2e-5 * max(1.0, expected_best):
+        if abs(p_ms - expected_best) > 1e-12 * max(1.0, expected_best):
             raise RuntimeError(f"pt:{cid} best ms={p_ms} != min(eager={p_eager_ms}, compiled={p_comp_ms})")
-        if p["mode"] == "compile_max_autotune_cgraph" and p_comp_ms > p_eager_ms + 2e-5:
-            raise RuntimeError(f"pt:{cid} mode=compile_max_autotune_cgraph but compiled_ms={p_comp_ms} > eager_ms={p_eager_ms}")
-        if p_ms > p_eager_ms + 1e-6:
-            raise RuntimeError(f"pt:{cid} invalid eager_ms={p_eager_ms} vs best={p_ms}")
+        expected_mode = "compile_max_autotune_cgraph" if p_comp_ms <= p_eager_ms else "eager_cgraph"
+        if p["mode"] != expected_mode:
+            raise RuntimeError(
+                f"pt:{cid} mode={p['mode']!r} inconsistent with eager_ms={p_eager_ms}, compiled_ms={p_comp_ms} "
+                f"(expected {expected_mode!r})"
+            )
         sp = p_ms / a_ms
         spe = p_eager_ms / a_ms
         delta_us = round((a_ms - p_ms) * 1000.0, 3)
@@ -846,7 +916,8 @@ def write_scorecard(args: argparse.Namespace) -> int:
         "tie_rule": "Standard Alien A100 3% tie rule: speedup >= 1.03x = win, 0.97x <= speedup < 1.03x = tie, speedup < 0.97x = wip.",
         "capture_protocol": (
             f"Matched K={pt['cg_k']} multi-op CUDA Graph capture ({pt['cg_k']} op invocations inside 1 graph "
-            f"x {pt['reps']} replays = {pt['cg_k'] * pt['reps']} ops/trial, {n_trials} trials median, 10 warmup replays) "
+            f"x {pt['reps']} replays = {pt['cg_k'] * pt['reps']} ops/trial, {n_trials} trials median, "
+            f"{matched_warmup} warmup replays) "
             f"on both PyTorch {pt['torch_version']} (native auto-backend SDPA + torch.compile max-autotune-no-cudagraphs "
             "across all 24 cells) and Alien-ML (SET_TF32 0, strict IEEE FP32)."
         ),
@@ -993,6 +1064,7 @@ def main() -> int:
         "cuda_version": torch.version.cuda,
         "cudnn_version": torch.backends.cudnn.version(),
         "gpu_name": torch.cuda.get_device_name(0),
+        "warmup": WARMUP_REPLAYS,
         "cg_k": cg_k,
         "reps": reps,
         "trials": trials,

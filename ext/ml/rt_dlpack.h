@@ -138,7 +138,8 @@ RT_FFI_API int32_t alien_ml_ctx_pool_stats(RtFfiState *st, RtDlPoolStats *out);
 RT_FFI_API int32_t alien_ml_dlpack_plan_patch_stats(RtFfiState *st, int64_t plan_id, RtDlPlanPatchStats *out);
 
 /* Loads a PTX kernel directly from memory (no temp blob file) for use in compiled plans
- * (KERNEL_LAUNCH inside PLAN_CREATE_INLINE). Writes the kernel id into *out_kid. */
+ * (KERNEL_LAUNCH inside PLAN_CREATE_INLINE). smem_bytes specifies dynamic shared memory opt-in bytes
+ * to pre-configure before CUDA Graph capture (0 = no dynamic opt-in). Writes the kernel id into *out_kid. */
 RT_FFI_API int32_t alien_ml_dlpack_load_ptx(RtFfiState *st, const char *name,
                                             uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
                                             const char *ptx, uint64_t ptx_len, int32_t *out_kid);
