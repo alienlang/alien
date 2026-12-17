@@ -30,8 +30,7 @@
         (t (xa-cli-o2-loop rest))))))
 
 ;; True when `-O2` or `--O2` was passed after `--` to the native compiler process.
-(def xa-cli-o2-p () (!io !try)
-  (xa-cli-o2-loop (xa-cli-argv-after-dd)))
+(def xa-cli-o2-p () (!io !try) (xa-cli-o2-loop (xa-cli-argv-after-dd)))
 
 ;; Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 (def- xa-cli-acr-loop (av mode)
@@ -45,8 +44,7 @@
         (t (xa-cli-acr-loop rest mode))))))
 
 ;; Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-(def xa-cli-acr-mode () (!io !try)
-  (xa-cli-acr-loop (xa-cli-argv-after-dd) nil))
+(def xa-cli-acr-mode () (!io !try) (xa-cli-acr-loop (xa-cli-argv-after-dd) nil))
 
 ;; Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
 (def- xa-xao-acr-stub-params (i n ps vt vo)
@@ -57,9 +55,7 @@
 
 ;; Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
 (def- xa-xao-acr-stub-rets (n tys ops)
-  (if (fx<= n 0)
-    (cons tys ops)
-    (xa-xao-acr-stub-rets (fx- n 1) (cons "val" tys) (cons (list 'imm-nil) ops))))
+  (if (fx<= n 0) (cons tys ops) (xa-xao-acr-stub-rets (fx- n 1) (cons "val" tys) (cons (list 'imm-nil) ops))))
 
 ;; Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 ;; `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
@@ -83,9 +79,7 @@
 
 ;; Keep the first `n` elements of `xs` in order.
 (def xa-xao-take-n (xs n acc)
-  (if (or (fx<= n 0) (null xs))
-    (reverse acc)
-    (xa-xao-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (xa-xao-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 ;; module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
@@ -139,10 +133,8 @@
     (let* ((ins (car xs))
            (op (if (pairp ins) (car ins) -1))
            (nins (cond
-                   ((or (equal op 0) (equal op 7) (equal op 8))
-                    (list op (xa-xao-acr-loc-lbl (nth 1 ins) objid)))
-                   ((or (equal op 5) (equal op 6))
-                    (list op (nth 1 ins) (xa-xao-acr-loc-lbl (nth 2 ins) objid)))
+                   ((or (equal op 0) (equal op 7) (equal op 8)) (list op (xa-xao-acr-loc-lbl (nth 1 ins) objid)))
+                   ((or (equal op 5) (equal op 6)) (list op (nth 1 ins) (xa-xao-acr-loc-lbl (nth 2 ins) objid)))
                    (t ins))))
       (xa-xao-acr-loc-ir (cdr xs) objid (cons nins acc)))))
 
@@ -212,8 +204,7 @@
          (buf (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx buf))
          (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
          (buf (xa-air-xao-x64-quotes-buf (nth 2 pi) qenv buf))
-         (has-top (or (not (null (xa-cmod-xcmtops smod2)))
-                      (xa-sb-has-p top-fn fn-lbl-map)))
+         (has-top (or (not (null (xa-cmod-xcmtops smod2))) (xa-sb-has-p top-fn fn-lbl-map)))
          (topcode (if has-top (xa-asm nil (call (xa-be-x64-fn-lbl top-fn fn-lbl-map))) nil))
          (split-p (and allowskip (null (xa-cmod-sandbox-p smod2))))
          (tpr (cond
@@ -414,12 +405,9 @@
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
          (cmod1 (xa-cmod-upd (nth 1 rt-pl) :code nil))
-         (need-init (or (not (null (xa-cmod-xcmquos cmod1)))
-                        (not (null (xa-cmod-xcmsymord cmod1)))
+         (need-init (or (not (null (xa-cmod-xcmquos cmod1))) (not (null (xa-cmod-xcmsymord cmod1)))
                         (not (null (xa-cmod-xcmbigord cmod1)))))
-         (ipr (if need-init
-                (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map))
-                (cons cmod1 nil)))
+         (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
          (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir) (xa-air-m4b-jit-compat-ir)))
@@ -435,8 +423,7 @@
          (extra-c (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)))
          (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) extra-c))
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
-                     (xa-air-m4b-collect-data-lbls rt-data0
-                       (xa-lbl-put "xa_bss_base" t nil))))
+                     (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
          (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
          (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs jit-syms) extra-c))
          (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
@@ -452,18 +439,15 @@
       (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
 
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
-(def xa-compile-rt-xao-air-x64 ()
-  (xa-compile-rt-xao-air-x64-fmt nil))
+(def xa-compile-rt-xao-air-x64 () (xa-compile-rt-xao-air-x64-fmt nil))
 
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
-(def xa-compile-rt-xao7-air-x64 ()
-  (xa-compile-rt-xao-air-x64-fmt t))
+(def xa-compile-rt-xao7-air-x64 () (xa-compile-rt-xao-air-x64-fmt t))
 
 ;; Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
 (def- xa-xao-acr-rt-manifest ()
   (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
-                      (xa-append-fast (xa-acr-dio-forms)
-                        (xa-append-fast (xa-acr-reactor-forms) (xa-acr-par-forms)))))
+                      (xa-append-fast (xa-acr-dio-forms) (xa-append-fast (xa-acr-reactor-forms) (xa-acr-par-forms)))))
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
                      (xa-append-fast (xa-acr-dio-expected-sigs)
                        (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs)))))
@@ -480,14 +464,12 @@
          (all-relocs (xa-append-fast (xa-acr-rt-reloc-targets)
                        (xa-append-fast (xa-acr-dio-reloc-targets)
                          (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets))))))
-    (xa-acr-mk-manifest "xa_acr_xao_runtime"
-      all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
+    (xa-acr-mk-manifest "xa_acr_xao_runtime" all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
 
 ;; Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
 (def- xa-xao-acr-gc-gate (ir seen acc)
   (cond
-    ((null ir)
-     (if seen (reverse acc) (error "acr-xao: rt_gc_entry call to rt_gc_run missing")))
+    ((null ir) (if seen (reverse acc) (error "acr-xao: rt_gc_entry call to rt_gc_run missing")))
     ((or (equal (car ir) (list 9 "rt_gc_run")) (equal (car ir) (list "call" "rt_gc_run")))
      (xa-xao-acr-gc-gate (cdr ir) t (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
     (t (xa-xao-acr-gc-gate (cdr ir) seen (cons (car ir) acc)))))
@@ -553,12 +535,9 @@
          (opt-pl (if (xa-air-err-p opt-res) (error (cdr opt-res)) (cdr opt-res)))
          (opt-irs (nth 0 opt-pl))
          (cmod1 (xa-cmod-upd (nth 1 opt-pl) :code nil))
-         (need-init (or (not (null (xa-cmod-xcmquos cmod1)))
-                        (not (null (xa-cmod-xcmsymord cmod1)))
+         (need-init (or (not (null (xa-cmod-xcmquos cmod1))) (not (null (xa-cmod-xcmsymord cmod1)))
                         (not (null (xa-cmod-xcmbigord cmod1)))))
-         (ipr (if need-init
-                (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map))
-                (cons cmod1 nil)))
+         (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
          (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir) nil nil) (xa-air-m4b-jit-compat-ir)))
@@ -576,8 +555,7 @@
          (extra-c (xa-append-fast (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)) acr-data))
          (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) extra-c))
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
-                     (xa-air-m4b-collect-data-lbls rt-data0
-                       (xa-lbl-put "xa_bss_base" t nil))))
+                     (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
          (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
          (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs jit-syms) extra-c))
          (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
@@ -593,12 +571,10 @@
       (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
 
 ;; Compile the x86-64 ACR runtime into a `_runtime` `XAO1` text object.
-(def xa-compile-rt-acr-xao-air-x64 ()
-  (xa-compile-rt-acr-xao-air-x64-fmt nil))
+(def xa-compile-rt-acr-xao-air-x64 () (xa-compile-rt-acr-xao-air-x64-fmt nil))
 
 ;; Compile the x86-64 ACR runtime into a `_runtime` `XAO7` binary object.
-(def xa-compile-rt-acr-xao7-air-x64 ()
-  (xa-compile-rt-acr-xao-air-x64-fmt t))
+(def xa-compile-rt-acr-xao7-air-x64 () (xa-compile-rt-acr-xao-air-x64-fmt t))
 
 ;; Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled.
 (def xa-compile-stdlib-xao-air-x64 () (!jit !io !try)
@@ -628,8 +604,7 @@
 ;;; ---------------------------------------------------------------------------
 ;; Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 ;; `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
-(def- xa-trm-hdr-tp (p)
-  (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p) p))
+(def- xa-trm-hdr-tp (p) (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p) p))
 
 ;; Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
 (def- xa-trm-hdr-bare-tail (ps acc)
@@ -645,22 +620,18 @@
     hdr))
 
 ;; Test whether a top-level form head names a function definition that can appear as an impl method.
-(def xa-trm-def-head-p (hn)
-  (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
+(def xa-trm-def-head-p (hn) (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
 
 ;; Test whether a top-level form is a `(trait ...)` declaration.
-(def- xa-trm-trait-form-p (f)
-  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")))
+(def- xa-trm-trait-form-p (f) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")))
 
 ;; Test whether a top-level form is an `(impl ...)` block.
-(def xa-trm-impl-form-p (f)
-  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "impl")))
+(def xa-trm-impl-form-p (f) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "impl")))
 
 ;; Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
 ;; whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 ;; itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
-(def xa-trm-impl-constrained-p (f)
-  (and (pairp f) (xa-trmp-pimpl-form-p f)))
+(def xa-trm-impl-constrained-p (f) (and (pairp f) (xa-trmp-pimpl-form-p f)))
 
 ;; The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
 ;; when the block carries none.
@@ -674,8 +645,7 @@
 ;; parameterized impl lowers exactly the same methods an unparameterized one does.
 (def xa-trm-impl-method-forms (f)
   (cond
-    ((xa-trm-impl-constrained-p f)
-     (if (pairp (cdr (cdr f))) (cdr (cdr (cdr f))) nil))
+    ((xa-trm-impl-constrained-p f) (if (pairp (cdr (cdr f))) (cdr (cdr (cdr f))) nil))
     ((pairp (cdr f)) (cdr (cdr f)))
     (t nil)))
 
@@ -684,8 +654,7 @@
 (def xa-trm-trait-members (ms acc)
   (cond
     ((null (pairp ms)) (reverse acc))
-    ((xa-tr-super-kw-p (car ms))
-     (xa-trm-trait-members (if (pairp (cdr ms)) (cdr (cdr ms)) nil) acc))
+    ((xa-tr-super-kw-p (car ms)) (xa-trm-trait-members (if (pairp (cdr ms)) (cdr (cdr ms)) nil) acc))
     (t (xa-trm-trait-members (cdr ms) (cons (car ms) acc)))))
 
 ;; Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
@@ -721,13 +690,11 @@
 ;; Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
 ;; gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
 ;; is the very symbol the unit defines and the `__xa_impl_meta` record names.
-(def xa-trm-impl-fn-name (trait type method)
-  (xa-tr-impl-name trait type method))
+(def xa-trm-impl-fn-name (trait type method) (xa-tr-impl-name trait type method))
 
 ;; Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
 ;; generics and trait calls even when only a dispatch site names it.
-(def xa-trm-impl-fn-p (nm)
-  (and (stringp nm) (fx>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
+(def xa-trm-impl-fn-p (nm) (and (stringp nm) (fx>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
 
 ;; Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
 ;; a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
@@ -747,8 +714,7 @@
 ;; (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 ;; body; a malformed method yields nil so the unit's own compile diagnoses it.
 (def- xa-trm-lower-method (m trait type)
-  (if (and (pairp m) (symbolp (car m)) (xa-asm-proper-list-p m)
-           (pairp (cdr m)) (pairp (cdr (cdr m)))
+  (if (and (pairp m) (symbolp (car m)) (xa-asm-proper-list-p m) (pairp (cdr m)) (pairp (cdr (cdr m)))
            (xa-trm-def-head-p (string-downcase (str (car m)))))
     (let* ((hdr (nth 1 m))
            (nm (xa-def-hdr-name hdr)))
@@ -792,8 +758,7 @@
   (if (null (pairp ms))
     acc
     (let ((nm (xa-trm-trait-member-name (car ms))))
-      (xa-trm-trait-method-names-loop (cdr ms)
-        (if (null nm) acc (cons (string-downcase (str nm)) acc))))))
+      (xa-trm-trait-method-names-loop (cdr ms) (if (null nm) acc (cons (string-downcase (str nm)) acc))))))
 
 ;; Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each
 ;; Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
@@ -834,9 +799,7 @@
     (if (null exps)
       mod
       (let ((impls (xa-trm-impl-roots (xa-cmod-xcmfunord mod) nil)))
-        (if (null impls)
-          mod
-          (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 16 (xa-append-fast exps impls))))))))
+        (if (null impls) mod (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 16 (xa-append-fast exps impls))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Cross-module interface (consumed by the incremental .xao linker).
@@ -871,8 +834,7 @@
 
 ;; Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
 ;; it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
-(def xa-xif-rest-marker-p (p)
-  (and (symbolp p) (not (null p)) (equal (string-downcase (str p)) "&rest")))
+(def xa-xif-rest-marker-p (p) (and (symbolp p) (not (null p)) (equal (string-downcase (str p)) "&rest")))
 
 ;; Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
 ;; is counted once, as the definition itself binds it.
@@ -900,14 +862,12 @@
   (or (and (numberp x) (null (f64p x)) (>= x 0))
       (and (pairp x) (xa-asm-proper-list-p x) (symbolp (car x)) (not (null (car x)))
            (let ((op (str (car x))))
-             (and (or (equal op "+") (equal op "-") (equal op "*"))
-                  (pairp (cdr x)) (pairp (cdr (cdr x))))))))
+             (and (or (equal op "+") (equal op "-") (equal op "*")) (pairp (cdr x)) (pairp (cdr (cdr x))))))))
 
 ;; True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement.
 (def xa-xif-lenvec-ret-p (rawret)
   (and (pairp rawret) (xa-asm-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
-       (symbolp (car rawret)) (not (null (car rawret)))
-       (xa-xif-lenvec-head-p (string-downcase (str (car rawret))))
+       (symbolp (car rawret)) (not (null (car rawret))) (xa-xif-lenvec-head-p (string-downcase (str (car rawret))))
        (or (not (pairp (nth 1 rawret))) (xa-xif-len-index-p (nth 1 rawret)))))
 
 ;; Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
@@ -919,25 +879,17 @@
 ;; type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
 ;; such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
 (def xa-xif-strip-ret-ref (rawret fntpset)
-  (if (and (pairp rawret)
-           (xa-asm-proper-list-p rawret)
-           (pairp (cdr rawret))
-           (null (cdr (cdr rawret)))
-           (pairp (nth 1 rawret))
-           (null (xa-xif-lenvec-ret-p rawret)))
+  (if (and (pairp rawret) (xa-asm-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
+           (pairp (nth 1 rawret)) (null (xa-xif-lenvec-ret-p rawret)))
     (let* ((t0 (car rawret))
            (p0 (nth 1 rawret))
            (res-is-tp (and (not (null fntpset)) (not (null (xa-sb-has-p "result" fntpset)))))
            (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
       (cond
-        ((and (symbolp t0) (or (equal (string-downcase (str t0)) "values")
-                               (equal (string-downcase (str t0)) "fn")
-                               (equal (string-downcase (str t0)) "struct")
-                               (equal (string-downcase (str t0)) "?")
-                               (equal (string-downcase (str t0)) "or")
-                               (equal (string-downcase (str t0)) "tuple")
-                               (equal (string-downcase (str t0)) "future")
-                               (equal (string-downcase (str t0)) "record")
+        ((and (symbolp t0) (or (equal (string-downcase (str t0)) "values") (equal (string-downcase (str t0)) "fn")
+                               (equal (string-downcase (str t0)) "struct") (equal (string-downcase (str t0)) "?")
+                               (equal (string-downcase (str t0)) "or") (equal (string-downcase (str t0)) "tuple")
+                               (equal (string-downcase (str t0)) "future") (equal (string-downcase (str t0)) "record")
                                (equal (string-downcase (str t0)) "!record")))
          rawret)
         ((xa-xif-union-type-arg-p p0 ment-res) rawret)
@@ -948,10 +900,7 @@
 ;; True when the second item of a 2-element return spec is a closed union type argument rather than a
 ;; refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
 (def- xa-xif-union-type-arg-p (p0 ment-res)
-  (and (null ment-res)
-    (pairp p0)
-    (symbolp (car p0))
-    (equal (string-downcase (str (car p0))) "or")))
+  (and (null ment-res) (pairp p0) (symbolp (car p0)) (equal (string-downcase (str (car p0))) "or")))
 
 ;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 ;; vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
@@ -978,22 +927,15 @@
     (let ((x (car stk))
           (rem (cdr stk)))
       (cond
-        ((and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "fn")
-              (pairp (cdr x)) (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x))))
-              (let ((ef (nth 3 x)))
-                (or (xa-sym-bang-p ef) (and (pairp ef) (xa-sym-bang-p (car ef))))))
+        ((and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "fn") (pairp (cdr x))
+              (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x))))
+              (let ((ef (nth 3 x))) (or (xa-sym-bang-p ef) (and (pairp ef) (xa-sym-bang-p (car ef))))))
          t)
-        ((pairp x)
-         (xa-xif-raw-has-fn-eff-p (cons (car x) (cons (cdr x) rem))))
+        ((pairp x) (xa-xif-raw-has-fn-eff-p (cons (car x) (cons (cdr x) rem))))
         (t (xa-xif-raw-has-fn-eff-p rem))))))
 
 ;; Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
-(def- xa-xif-esc-line-rep (c)
-  (cond
-    ((equal c 92) "\\\\")
-    ((equal c 10) "\\n")
-    ((equal c 13) "\\r")
-    (t nil)))
+(def- xa-xif-esc-line-rep (c) (cond ((equal c 92) "\\\\") ((equal c 10) "\\n") ((equal c 13) "\\r") (t nil)))
 
 ;; Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
 (def- xa-xif-esc-line-loop (s i n start acc)
@@ -1005,19 +947,13 @@
         (xa-xif-esc-line-loop s (+ i 1) n (+ i 1) (cons r (cons (sub s start i) acc)))))))
 
 ;; Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
-(def- xa-xif-esc-line (s)
-  (xa-xif-esc-line-loop s 0 (len s) 0 nil))
+(def- xa-xif-esc-line (s) (xa-xif-esc-line-loop s 0 (len s) 0 nil))
 
 ;; Return the last element of a non-empty list, or `nil` if empty.
-(def- xa-xif-last-form (xs)
-  (cond
-    ((null (pairp xs)) nil)
-    ((null (cdr xs)) (car xs))
-    (t (xa-xif-last-form (cdr xs)))))
+(def- xa-xif-last-form (xs) (cond ((null (pairp xs)) nil) ((null (cdr xs)) (car xs)) (t (xa-xif-last-form (cdr xs)))))
 
 ;; Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
-(def- xa-xif-mk-anys (n acc)
-  (if (<= n 0) acc (xa-xif-mk-anys (- n 1) (cons 'any acc))))
+(def- xa-xif-mk-anys (n acc) (if (<= n 0) acc (xa-xif-mk-anys (- n 1) (cons 'any acc))))
 
 ;; Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
 (def- xa-xif-body-mv-count-stk (stk)
@@ -1029,9 +965,7 @@
         (let ((hn (string-downcase (str (car e))))
               (args (cdr e)))
           (cond
-            ((equal hn "values")
-             (let ((n (xa-list-len args)))
-               (if (> n 1) n (xa-xif-body-mv-count-stk rem))))
+            ((equal hn "values") (let ((n (xa-list-len args))) (if (> n 1) n (xa-xif-body-mv-count-stk rem))))
             ((or (equal hn "progn") (equal hn "with-arena"))
              (let ((laste (xa-xif-last-form args)))
                (xa-xif-body-mv-count-stk (if (null laste) rem (cons laste rem)))))
@@ -1064,9 +998,7 @@
 
 ;; Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
 (def- xa-xif-canon-vlin-list (xs acc)
-  (if (null (pairp xs))
-    (reverse acc)
-    (xa-xif-canon-vlin-list (cdr xs) (cons (xa-xif-canon-vlin-raw1 (car xs)) acc))))
+  (if (null (pairp xs)) (reverse acc) (xa-xif-canon-vlin-list (cdr xs) (cons (xa-xif-canon-vlin-raw1 (car xs)) acc))))
 
 ;; Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
 (def- xa-xif-canon-vlin-rec (items acc)
@@ -1116,8 +1048,7 @@
         ((and (xa-xao-t21-lenvec-head-p hs) (equal (xa-list-len ty) 2))
          (let ((l0 (nth 1 ty)))
            (list (car ty) (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
-        ((xa-xao-t21-rec-head-p hs)
-         (cons (car ty) (xa-xif-canon-vlin-rec (cdr ty) nil)))
+        ((xa-xao-t21-rec-head-p hs) (cons (car ty) (xa-xif-canon-vlin-rec (cdr ty) nil)))
         ((and (equal hs "fn") (pairp (cdr ty)) (pairp (cdr (cdr ty))))
          (let ((ps (if (xa-asm-proper-list-p (nth 1 ty)) (xa-xif-canon-vlin-list (nth 1 ty) nil) (nth 1 ty)))
                (rt (xa-xif-canon-vlin-raw1 (nth 2 ty))))
@@ -1127,8 +1058,7 @@
         (t (cons (car ty) (xa-xif-canon-vlin-list (cdr ty) nil)))))))
 
 ;; Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
-(def- xa-xif-canon-vlin-raw1 (ty)
-  (xa-xif-canon-vlin-raw ty))
+(def- xa-xif-canon-vlin-raw1 (ty) (xa-xif-canon-vlin-raw ty))
 
 ;; Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
 (def- xa-xif-canon-vlin-params (ps acc)
@@ -1207,8 +1137,7 @@
               ;; A Wave-T9C impl helper keeps its capability spec too: no source scan sees the lowered name, so the
               ;; linker reads a caller's extern mask for it from this stub (`xal-xif-seed-impl-caps`).
               (keep-cap (and hascap
-                             (or (and isgenfn (xa-xif-hdr-has-effvar-p (cdr hdr)))
-                                 (xa-xif-raw-has-fn-eff-p rawtypes)
+                             (or (and isgenfn (xa-xif-hdr-has-effvar-p (cdr hdr))) (xa-xif-raw-has-fn-eff-p rawtypes)
                                  (xa-trm-impl-fn-p fname))))
               (stub (cond
                       ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
@@ -1240,9 +1169,7 @@
        (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
 ;; Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
-(def xa-xif-sig-line (f stypes isgen)
-  (let ((pr (xa-xif-sig-line-pair f stypes isgen)))
-    (if (null pr) nil (car pr))))
+(def xa-xif-sig-line (f stypes isgen) (let ((pr (xa-xif-sig-line-pair f stypes isgen))) (if (null pr) nil (car pr))))
 
 ;; Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
 (def- xa-xif-sig-lines-t21 (defs stypes isgen seen acc t21p)
@@ -1264,16 +1191,11 @@
 ;; Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 ;; tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
 (def- xa-xif-def-shape-ok-p (f)
-  (and (xa-asm-proper-list-p f)
-       (pairp (cdr f))
-       (pairp (cdr (cdr f)))
-       (xa-asm-proper-list-p (nth 2 f))))
+  (and (xa-asm-proper-list-p f) (pairp (cdr f)) (pairp (cdr (cdr f))) (xa-asm-proper-list-p (nth 2 f))))
 
 ;; Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
 (def- xa-xif-variant-names (vmeta acc)
-  (if (null vmeta)
-    acc
-    (xa-xif-variant-names (cdr vmeta) (cons (string-downcase (str (car (car vmeta)))) acc))))
+  (if (null vmeta) acc (xa-xif-variant-names (cdr vmeta) (cons (string-downcase (str (car (car vmeta)))) acc))))
 
 ;; Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
 (def- xa-xif-meta-triggers (metas acc)
@@ -1281,12 +1203,10 @@
     acc
     (let ((m (car metas)))
       (cond
-        ((or (equal (car m) '__xa_mod_meta) (equal (car m) '__xa_data_base))
-         (xa-xif-meta-triggers (cdr metas) acc))
+        ((or (equal (car m) '__xa_mod_meta) (equal (car m) '__xa_data_base)) (xa-xif-meta-triggers (cdr metas) acc))
         ((equal (car m) '__xa_data_meta)
          (xa-xif-meta-triggers (cdr metas) (xa-xif-variant-names (nth 3 m) (cons (string-downcase (str (nth 1 m))) acc))))
-        (t
-         (xa-xif-meta-triggers (cdr metas) (cons (string-downcase (str (nth 1 m))) acc)))))))
+        (t (xa-xif-meta-triggers (cdr metas) (cons (string-downcase (str (nth 1 m))) acc)))))))
 
 ;; Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
 (def- xa-xif-def-triggers (defs acc)
@@ -1299,10 +1219,8 @@
   (if (null forms)
     (cons seen acc)
     (let ((f (car forms)))
-      (if (and (pairp f)
-            (symbolp (car f))
-            (let ((hn (string-downcase (str (car f)))))
-              (or (equal hn "module") (equal hn "__xa_mod_meta")))
+      (if (and (pairp f) (symbolp (car f))
+            (let ((hn (string-downcase (str (car f))))) (or (equal hn "module") (equal hn "__xa_mod_meta")))
             (pairp (cdr f)))
         (let ((mp (string-downcase (str (nth 1 f)))))
           (if (null (xa-avl-get mp seen))
@@ -1325,14 +1243,11 @@
 (def- xa-xif-meta-lines (metas acc)
   (if (null metas)
     acc
-    (xa-xif-meta-lines (cdr metas)
-      (cons (cat "M " (xa-xif-esc-line (xa-std-format-sexp (car metas))) "\n") acc))))
+    (xa-xif-meta-lines (cdr metas) (cons (cat "M " (xa-xif-esc-line (xa-std-format-sexp (car metas))) "\n") acc))))
 
 ;; Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
 (def- xa-xif-join-names ((ns xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
-  (if (null ns)
-    acc
-    (xa-xif-join-names (cdr ns) (cons (cat " " (xa-xao-esc (car ns))) acc))))
+  (if (null ns) acc (xa-xif-join-names (cdr ns) (cons (cat " " (xa-xao-esc (car ns))) acc))))
 
 ;; Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 ;; a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
@@ -1352,12 +1267,9 @@
            (let* ((tail (cdr (cdr (cdr f))))
                   (sig (xa-split-defun-sig tail)))
              (cond
-               ((and (car sig) (nth 2 sig))
-                (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) (nth 3 sig) nil))
-               ((car sig)
-                (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) nil))
-               ((nth 2 sig)
-                (list (car f) (nth 1 f) (nth 2 f) (nth 3 sig) nil))
+               ((and (car sig) (nth 2 sig)) (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) (nth 3 sig) nil))
+               ((car sig) (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) nil))
+               ((nth 2 sig) (list (car f) (nth 1 f) (nth 2 f) (nth 3 sig) nil))
                (t (list (car f) (nth 1 f) (nth 2 f) nil))))
            f))
         ((and (equal hn "module") (pairp (cdr f)))
@@ -1370,8 +1282,7 @@
     f))
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
-(def xa-xao-iface (forms0) (!jit !try)
-  (xa-xao-iface-core forms0 nil nil t nil))
+(def xa-xao-iface (forms0) (!jit !try) (xa-xao-iface-core forms0 nil nil t nil))
 
 ;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 ;; unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
@@ -1399,10 +1310,8 @@
     (let ((x (car stk))
           (rem (cdr stk)))
       (cond
-        ((symbolp x)
-         (xa-xif-collect-type-syms rem (if (null x) acc (xa-avl-put (string-downcase (str x)) t acc))))
-        ((pairp x)
-         (xa-xif-collect-type-syms (cons (car x) (cons (cdr x) rem)) acc))
+        ((symbolp x) (xa-xif-collect-type-syms rem (if (null x) acc (xa-avl-put (string-downcase (str x)) t acc))))
+        ((pairp x) (xa-xif-collect-type-syms (cons (car x) (cons (cdr x) rem)) acc))
         (t (xa-xif-collect-type-syms rem acc))))))
 
 ;; Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
@@ -1533,10 +1442,7 @@
 
 ;;; Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
 ;; Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
-(def xa-xif-item-kind-p (it kind)
-  (and (pairp it)
-    (symbolp (car it))
-    (equal (string-downcase (str (car it))) kind)))
+(def xa-xif-item-kind-p (it kind) (and (pairp it) (symbolp (car it)) (equal (string-downcase (str (car it))) kind)))
 
 ;; Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
 ;; linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
@@ -1589,18 +1495,15 @@
         ((and (pairp x) (symbolp (car x)) (pairp (cdr x)))
          (let ((hs (string-downcase (str (car x)))))
            (cond
-             ((xa-set-has hs " vec !vec list pvec map !map pair slice fn ? tuple future values ")
-              t)
+             ((xa-set-has hs " vec !vec list pvec map !map pair slice fn ? tuple future values ") t)
              ((xa-xif-lenvec-head-p hs) t)
-             ((equal hs "struct")
-              (xa-xif-raw-has-param-p rem stypes))
+             ((equal hs "struct") (xa-xif-raw-has-param-p rem stypes))
              (t
               (let ((tm (if (null stypes) nil (xa-sb-get-val (cat " ?typmeta:" hs) stypes))))
                 (if (and (not (null tm)) (> (nth 0 tm) 0))
                   t
                   (xa-xif-raw-has-param-p (xa-rev-prepend (cdr x) rem) stypes)))))))
-        ((pairp x)
-         (xa-xif-raw-has-param-p (cons (car x) (cons (cdr x) rem)) stypes))
+        ((pairp x) (xa-xif-raw-has-param-p (cons (car x) (cons (cdr x) rem)) stypes))
         (t (xa-xif-raw-has-param-p rem stypes))))))
 
 ;; Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
@@ -1619,8 +1522,7 @@
 
 ;; Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 ;; (strictly: an unknown bare name is not assumed to be a struct).
-(def- xa-xif-type-known-p (rawt stypes fntpset)
-  (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t))
+(def- xa-xif-type-known-p (rawt stypes fntpset) (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t))
 
 ;; Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 ;; struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
@@ -1637,10 +1539,8 @@
     (reverse acc)
     (let ((p (car ps)))
       (cond
-        ((null (and (pairp p) (pairp (cdr p))))
-         (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons p acc)))
-        ((stringp (nth 1 p))
-         (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons (car p) acc)))
+        ((null (and (pairp p) (pairp (cdr p)))) (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons p acc)))
+        ((stringp (nth 1 p)) (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons (car p) acc)))
         (t
          (let ((_ok (xa-xif-chk-known-type (nth 1 p) stypes fntpset name)))
            (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons p acc))))))))
@@ -1672,10 +1572,7 @@
          (rawret (if ret-ok rawret0 nil))
          (rtype (if ret-ok (xa-norm-type-val-in rawret stypes t fntpset t) 0))
          (runiq (if (and (car sig) (xa-type-is-unique-p rawret0)) (xa-type-unique-base rawret0) nil))
-         (sname (cond
-                  (isgenfn (str (car hdr)))
-                  ((symbolp hdr) (str hdr))
-                  (t name)))
+         (sname (cond (isgenfn (str (car hdr))) ((symbolp hdr) (str hdr)) (t name)))
          (rawptypes (nth 4 pr))
          (_effok (xa-validate-fn-type-effs (if ret-ok (cons rawret rawptypes) rawptypes) effset))
          (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) effset) nil))
@@ -1715,8 +1612,7 @@
          (ft (if (null tt) nil (car tt)))
          (st (if (null tt) nil (car (cdr tt))))
          (st1 (xa-sb-put (cat " ?rest:" name) ridx st)))
-    (xa-cmod-set-typtbl mod
-      (list ft (xa-sb-put " ?rest_ext" (cons name (xa-sb-get-val " ?rest_ext" st1)) st1)))))
+    (xa-cmod-set-typtbl mod (list ft (xa-sb-put " ?rest_ext" (cons name (xa-sb-get-val " ?rest_ext" st1)) st1)))))
 
 ;; Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 (def- xa-xif-put-extft (name ptypes rtype hastyp mod)
@@ -1806,8 +1702,7 @@
       (xa-tgx-mark-mod linked))))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-(def- xa-uxd-ws-p ((ch i64)) -> bool
-  (or (equal ch 32) (equal ch 9) (equal ch 13)))
+(def- xa-uxd-ws-p ((ch i64)) -> bool (or (equal ch 32) (equal ch 9) (equal ch 13)))
 
 ;; Advance an index past leading horizontal whitespace in a daemon manifest line.
 (def- xa-uxd-skip-ws-l ((s str) (i i64) (end i64)) -> i64
@@ -1831,9 +1726,7 @@
     (t (cat dir (cat "/" rel)))))
 
 ;; Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
-(def- xa-uxd-regfile-p (p) !fs-ro
-  (let ((st (sys-stat p)))
-    (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
+(def- xa-uxd-regfile-p (p) !fs-ro (let ((st (sys-stat p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
 
 ;; Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
 (def- xa-uxd-man-loop (text pos n mdir acc) !fs-ro
@@ -1847,9 +1740,7 @@
       (if (or (>= l0 l1) (equal (char-code-at text l0) 35))
         (xa-uxd-man-loop text nxt n mdir acc)
         (let* ((entry (sub text l0 l1))
-               (fpath (if (equal (char-code-at entry 0) 47)
-                        entry
-                        (xa-uxd-join-path mdir entry))))
+               (fpath (if (equal (char-code-at entry 0) 47) entry (xa-uxd-join-path mdir entry))))
           (if (null (xa-uxd-regfile-p fpath))
             (cons nil (cat "manifest entry not found: " entry))
             (let ((pforms (xa-std-parse-lisp (read-file fpath))))
@@ -1871,17 +1762,13 @@
       (xa-uxd-one-line-loop s (+ i 1) n (cons p acc)))))
 
 ;; Sanitize an arbitrary message string into a single-line daemon response.
-(def- xa-uxd-one-line ((s str)) -> str
-  (xa-uxd-one-line-loop s 0 (len s) nil))
+(def- xa-uxd-one-line ((s str)) -> str (xa-uxd-one-line-loop s 0 (len s) nil))
 
 ;; Write a bounded-timeout reply to a client Unix socket fd and close it.
-(def- xa-uxd-reply-close (cfd msg) !net
-  (let ((_ (unix-write-bounded cfd msg 2000)))
-    (unix-close cfd)))
+(def- xa-uxd-reply-close (cfd msg) !net (let ((_ (unix-write-bounded cfd msg 2000))) (unix-close cfd)))
 
 ;; Verify a single capability token requested for daemon eval is empty or `none`.
-(def- xa-uxd-eval-cap-safe-p ((c str)) -> bool
-  (or (equal c "") (equal c "none")))
+(def- xa-uxd-eval-cap-safe-p ((c str)) -> bool (or (equal c "") (equal c "none")))
 
 ;; Verify every comma-separated capability token in a daemon eval request is safe (`none`).
 (def- xa-uxd-eval-caps-list-ok-p ((xs xa-comp-str-list)) -> bool
@@ -1895,14 +1782,11 @@
   (cond
     ((null caps) t)
     ((stringp caps)
-     (if (or (equal caps "") (equal caps "none"))
-       t
-       (xa-uxd-eval-caps-list-ok-p (xa-split-comma caps))))
+     (if (or (equal caps "") (equal caps "none")) t (xa-uxd-eval-caps-list-ok-p (xa-split-comma caps))))
     (t nil)))
 
 ;; Check that a daemon compile request path is a non-empty absolute path starting with `/`.
-(def- xa-uxd-absolute-path-p (path)
-  (and (stringp path) (> (len path) 0) (equal (char-code-at path 0) 47)))
+(def- xa-uxd-absolute-path-p (path) (and (stringp path) (> (len path) 0) (equal (char-code-at path 0) 47)))
 
 ;; Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 ;; read/parse its source or manifest.
@@ -1916,16 +1800,14 @@
               (out-path (nth 2 req))
               (is-man (nth 9 req)))
          (cond
-           ((or (null (xa-uxd-absolute-path-p src-path))
-              (null (xa-uxd-absolute-path-p out-path))
+           ((or (null (xa-uxd-absolute-path-p src-path)) (null (xa-uxd-absolute-path-p out-path))
               (null (xa-uxd-absolute-path-p (nth 12 req))))
             (cons nil "bad compile paths"))
            ((let ((st (sys-lstat out-path)))
               (and (pairp st) (not (fx= (fxand (nth 2 st) 61440) 32768))))
             (cons nil "refusing symlink or non-regular output path"))
            (is-man (xa-uxd-read-manifest src-path (nth 12 req)))
-           ((null (xa-uxd-regfile-p src-path))
-            (cons nil "file not found"))
+           ((null (xa-uxd-regfile-p src-path)) (cons nil "file not found"))
            (t (cons t (xa-std-parse-lisp (read-file src-path))))))))))
 
 ;; Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
@@ -1944,12 +1826,10 @@
     (cat "OK " (cat (str (car packed)) "\n"))))
 
 ;; Error payload of a failed `xa-try` (or an error message) as text.
-(def- xa-uxd-err-text (v)
-  (if (stringp v) v (format-sexp v)))
+(def- xa-uxd-err-text (v) (if (stringp v) v (format-sexp v)))
 
 ;; Single-line `ERR <msg>` daemon reply for an error payload.
-(def- xa-uxd-err-line (v)
-  (cat "ERR " (cat (xa-uxd-one-line (xa-uxd-err-text v)) "\n")))
+(def- xa-uxd-err-line (v) (cat "ERR " (cat (xa-uxd-one-line (xa-uxd-err-text v)) "\n")))
 
 ;; Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 (def- xa-uxd-compile-air-reply (req fpm) (!jit !try !fs)
@@ -1971,8 +1851,7 @@
              (tc-mode (cond ((eq tc-raw 'strict) 'strict) ((not (null tc-raw)) t) (t nil))))
         (cond
           ((null (stringp fn-name)) (cons nil "bad eval fn name"))
-          ((null (xa-uxd-eval-caps-ok-p caps))
-           (cons nil "eval daemon forbids requested capability"))
+          ((null (xa-uxd-eval-caps-ok-p caps)) (cons nil "eval daemon forbids requested capability"))
           (t
            (let* ((max-bytes (if (and (numberp mb-raw) (> mb-raw 0)) (if (> mb-raw 67108864) 67108864 mb-raw) 1048576))
                   (max-steps (if (and (numberp ms-raw) (> ms-raw 0)) (if (> ms-raw 10000000) 10000000 ms-raw) 1000000))
@@ -1987,9 +1866,7 @@
 ;; Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 (def- xa-uxd-run-eval (line) !jit
   (let ((parsed (xa-std-parse-lisp line)))
-    (if (or (null (pairp (car parsed)))
-          (cdr parsed)
-          (not (eq (car (car parsed)) 'eval)))
+    (if (or (null (pairp (car parsed))) (cdr parsed) (not (eq (car (car parsed)) 'eval)))
       "ERR bad eval request"
       (let ((p (xa-uxd-eval-parse (car parsed))))
         (if (null (car p))
@@ -2002,8 +1879,7 @@
                 (cat "ERR " (xa-uxd-one-line (if (stringp value) value (format-sexp value))))))))))))
 
 ;; Entry point invoked in an isolated `prlimit`/`timeout` subprocess (`--call xa-uxd-eval-worker`) to run one eval line from stdin.
-(def xa-uxd-eval-worker () (!io !jit)
-  (xa-uxd-run-eval (read-line)))
+(def xa-uxd-eval-worker () (!io !jit) (xa-uxd-run-eval (read-line)))
 
 ;; Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
 (def- xa-uxd-eval-tc-mode ((line str))
@@ -2055,8 +1931,7 @@
 (def- xa-uxd-dispatch-control (cfd line fingerprint) (!exec !net)
   (cond
     ((equal line "(ping)") (let ((_ (xa-uxd-reply-close cfd "PONG\n"))) t))
-    ((equal line "(identity)")
-     (let ((_ (xa-uxd-reply-close cfd (cat "PONG " (cat fingerprint "\n"))))) t))
+    ((equal line "(identity)") (let ((_ (xa-uxd-reply-close cfd (cat "PONG " (cat fingerprint "\n"))))) t))
     ((equal line "(quit)") (let ((_ (xa-uxd-reply-close cfd "BYE\n"))) nil))
     ((> (len line) 65535) (let ((_ (xa-uxd-reply-close cfd "ERR daemon request too large\n"))) t))
     ((string-eq-at line 0 "(eval ") (let ((_ (xa-uxd-handle-eval cfd line))) t))
@@ -2074,10 +1949,7 @@
         t))))
 
 ;; Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
-(def- xa-uxd-shutdown (lfd sock-path) (!net !fs)
-  (let* ((_ (unix-close lfd))
-         (_2 (sys-unlink sock-path)))
-    0))
+(def- xa-uxd-shutdown (lfd sock-path) (!net !fs) (let* ((_ (unix-close lfd)) (_2 (sys-unlink sock-path))) 0))
 
 ;; Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
 (def- xa-uxd-loop-air (lfd sock-path fingerprint) (!exec !net !try !fs !jit)
@@ -2093,10 +1965,7 @@
 
 ;; Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
 (def- xa-uxd-self-fingerprint () !exec
-  (let ((identity (sys-exec
-                   (list "/bin/sh" "-c"
-                     "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\"")
-                   "")))
+  (let ((identity (sys-exec (list "/bin/sh" "-c" "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\"") "")))
     (if (not (equal (car identity) 0))
       (error "could not fingerprint running compiler")
       (let ((fp (cadr identity))) (sub fp 0 (- (len fp) 1))))))
@@ -2106,17 +1975,14 @@
 (def xa-unix-daemon-serve-air (sock-path) (!exec !net !try !fs !jit)
   (let* ((fingerprint (xa-uxd-self-fingerprint))
          (lfd (unix-listen sock-path)))
-    (if (null lfd)
-      (error (cat "unix-listen failed: " sock-path))
-      (xa-uxd-loop-air lfd sock-path fingerprint))))
+    (if (null lfd) (error (cat "unix-listen failed: " sock-path)) (xa-uxd-loop-air lfd sock-path fingerprint))))
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
 
 ;; Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
-(def- xa-lean-nat (n)
-  (if (and (numberp n) (>= n 0)) (str n) "999"))
+(def- xa-lean-nat (n) (if (and (numberp n) (>= n 0)) (str n) "999"))
 
 ;; Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
 (def- xa-lean-int (n)
@@ -2126,8 +1992,7 @@
     (t (str n))))
 
 ;; Emit a `.invalidOp` Lean 4 `RawEncCheck` record so unrecognized/unresolved IR opcodes fail verification closed.
-(def xa-lean-push-invalid (op acc)
-  (cons (cat ".invalidOp " (xa-lean-nat op)) acc))
+(def xa-lean-push-invalid (op acc) (cons (cat ".invalidOp " (xa-lean-nat op)) acc))
 
 ;; Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
 (def- xa-lean-push-br (op lbl nextva tbl acc)
@@ -2187,8 +2052,7 @@
     (cons (cat p1 (xa-lean-int imm)) acc)))
 
 ;; Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
-(def- xa-lean-push-movimm (dst imm acc)
-  (cons (xa-cat4 ".movImm64 " (xa-lean-nat dst) " " (xa-lean-int imm)) acc))
+(def- xa-lean-push-movimm (dst imm acc) (cons (xa-cat4 ".movImm64 " (xa-lean-nat dst) " " (xa-lean-int imm)) acc))
 
 ;; Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
 ;; (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
@@ -2216,19 +2080,16 @@
       (7 (xa-lean-push-br 7 (nth 1 ins) (+ va 5) tbl acc))
       (8 (xa-lean-push-br8 8 (nth 1 ins) (+ va 2) tbl acc))
       (9 (xa-lean-push-br 9 (nth 1 ins) (+ va 5) tbl acc))
-      ((10 11 12 13 31 32 33 70 266)
-        (xa-lean-push-aluimm op (nth 1 ins) (nth 2 ins) acc))
+      ((10 11 12 13 31 32 33 70 266) (xa-lean-push-aluimm op (nth 1 ins) (nth 2 ins) acc))
       ((15 16)
         (let ((a1 (xa-lean-push-regreg op (nth 1 ins) (nth 1 ins) acc)))
           (xa-lean-push-br op (nth 2 ins) (+ va 7) tbl a1)))
       (17
         (let ((a1 (xa-lean-push-regreg 17 (nth 2 ins) (nth 2 ins) acc)))
           (xa-lean-push-br 17 (nth 1 ins) (+ va 7) tbl a1)))
-      ((18 19 57 58 59 60 61 62 63 64 65 66 238 67 138 207)
-        (xa-lean-push-regreg op (nth 1 ins) (nth 1 ins) acc))
+      ((18 19 57 58 59 60 61 62 63 64 65 66 238 67 138 207) (xa-lean-push-regreg op (nth 1 ins) (nth 1 ins) acc))
       (20 (xa-lean-push-aluimm 20 0 (nth 1 ins) acc))
-      ((34 35 36 137 183 285 286)
-        (xa-lean-push-shiftimm op (nth 1 ins) (nth 2 ins) acc))
+      ((34 35 36 137 183 285 286) (xa-lean-push-shiftimm op (nth 1 ins) (nth 2 ins) acc))
       (40 (xa-lean-push-sib 40 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
       (41 (xa-lean-push-sib 41 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
       (42 (xa-lean-push-sib 42 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 (xa-idx-disp ins) acc))
@@ -2281,10 +2142,7 @@
       (xa-lean-fmt-items-loop (cdr items) nil (cons (xa-cat3 pfx (car items) "\n") acc)))))
 
 ;; Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
-(def- xa-lean-fmt-checks (items)
-  (if (null items)
-    "  []\n"
-    (xa-lean-fmt-items-loop items t nil)))
+(def- xa-lean-fmt-checks (items) (if (null items) "  []\n" (xa-lean-fmt-items-loop items t nil)))
 
 ;; Wrap collected `RawEncCheck` items into a complete Lean 4 file proving `verifyRawIRStream` and `allRawEncBoundsOK`.
 (def xa-lean-format-live-ir (items)
@@ -2303,13 +2161,7 @@
       (let ((tail (if (fx< start n) (cons (sub s start n) acc) acc)))
         (xa-join-rev (cons "\"" tail))))
     (let* ((c (char-code-at s i))
-           (esc (case c
-                  (92 "\\\\")
-                  (34 "\\\"")
-                  (10 "\\n")
-                  (13 "\\r")
-                  (9 "\\t")
-                  (else nil))))
+           (esc (case c (92 "\\\\") (34 "\\\"") (10 "\\n") (13 "\\r") (9 "\\t") (else nil))))
       (if (null esc)
         (xa-ir-sexp-esc-loop s (fx+ i 1) start n acc)
         (let* ((a1 (if (null acc) (cons "\"" acc) acc))
@@ -2317,8 +2169,7 @@
           (xa-ir-sexp-esc-loop s (fx+ i 1) (fx+ i 1) n (cons esc a2)))))))
 
 ;; Serialize a string as a double-quoted escaped S-expression literal.
-(def xa-ir-sexp-esc (s)
-  (xa-ir-sexp-esc-loop s 0 0 (len s) nil))
+(def xa-ir-sexp-esc (s) (xa-ir-sexp-esc-loop s 0 0 (len s) nil))
 
 ;; Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
 (def- xa-ir-sexp-arg (v)
@@ -2341,11 +2192,7 @@
   (let ((op (car ins)))
     (if (fx= op 48)
       (let* ((arg (nth 1 ins))
-             (n
-               (cond
-                 ((stringp arg) (len arg))
-                 ((numberp arg) arg)
-                 (t 0))))
+             (n (cond ((stringp arg) (len arg)) ((numberp arg) arg) (t 0))))
         (xa-cat3 "(48 " (str n) ")\n"))
       (let ((args (cdr ins)))
         (if (null args)
@@ -2371,14 +2218,10 @@
     (xa-ir-sexp-list-loop (cdr insts) (cons (xa-ir-sexp-inst (car insts)) acc))))
 
 ;; Serialize an IR instruction sequence as a parenthesized S-expression list.
-(def xa-ir-sexp-list (insts)
-  (if (null insts)
-    "()"
-    (xa-ir-sexp-list-loop insts (cons "(\n" nil))))
+(def xa-ir-sexp-list (insts) (if (null insts) "()" (xa-ir-sexp-list-loop insts (cons "(\n" nil))))
 
 ;; Assemble a raw code-IR instruction list directly into a minimal packed ELF64 binary (used by encoder/oracle tests).
-(def xa-assemble-raw-ir-elf (codeinsts)
-  (xa-emit-elf-packed codeinsts nil 0))
+(def xa-assemble-raw-ir-elf (codeinsts) (xa-emit-elf-packed codeinsts nil 0))
 
 ;; Emit GNU assembler (`.s`) text for a raw code-IR instruction list to `out-path`.
 (def xa-emit-raw-ir-gas-to (codeinsts out-path) !fs-rw
@@ -2387,17 +2230,11 @@
     "OK"))
 
 ;; Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
-(def- xa-enc-chunk-len (ch)
-  (cond
-    ((stringp ch) (len ch))
-    ((< ch 0) (- 0 ch))
-    (t (fxshr ch 56))))
+(def- xa-enc-chunk-len (ch) (cond ((stringp ch) (len ch)) ((< ch 0) (- 0 ch)) (t (fxshr ch 56))))
 
 ;; Sum the encoded byte lengths of all chunks produced for a single IR instruction.
 (def xa-enc-chunks-len (chs acc)
-  (if (null chs)
-    acc
-    (xa-enc-chunks-len (cdr chs) (+ acc (xa-enc-chunk-len (car chs))))))
+  (if (null chs) acc (xa-enc-chunks-len (cdr chs) (+ acc (xa-enc-chunk-len (car chs))))))
 
 ;; Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
 (def- xa-check-enc-sizes-loop (insts pos codeend tbl idx)
@@ -2444,19 +2281,16 @@
 
 ;; SHA-256 round constants.
 (def- xa-xif-sha-k ()
-  (vec
-    1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
-    3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
-    3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
-    2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
-    666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
-    2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
-    430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
-    1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298))
+  (vec 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221 3624381080 310598401
+    607225278 1426881987 1925078388 2162078206 2614888103 3248222580 3835390401 4022224774 264347078 604807628
+    770255983 1249150122 1555081692 1996064986 2554220882 2821834349 2952996808 3210313671 3336571891 3584528711
+    113926993 338241895 666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+    2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344 430227734 506948616
+    659060556 883997877 958139571 1322822218 1537002063 1747873779 1955562222 2024104815 2227730452 2361852424
+    2428436474 2756734187 3204031479 3329325298))
 
 ;; 32-bit right rotation of `x` by `n`.
-(def- xa-xif-rotr (x n)
-  (fxor (fxshr x n) (fxshl (fxand x (fx- (fxshl 1 n) 1)) (fx- 32 n))))
+(def- xa-xif-rotr (x n) (fxor (fxshr x n) (fxshl (fxand x (fx- (fxshl 1 n) 1)) (fx- 32 n))))
 
 ;; Padded message of `s` as a byte vector (a multiple of 64 bytes).
 (def- xa-xif-sha-pad (s)
@@ -2518,12 +2352,10 @@
     (xa-join-rev (xa-xif-sha-hex-loop hs nil))))
 
 ;; Hex digits of every state word of `hs`, consed in order for xa-join-rev.
-(def- xa-xif-sha-hex-loop (hs acc)
-  (if (null hs) acc (xa-xif-sha-hex-loop (cdr hs) (xa-xif-sha-hex8 (car hs) 7 acc))))
+(def- xa-xif-sha-hex-loop (hs acc) (if (null hs) acc (xa-xif-sha-hex-loop (cdr hs) (xa-xif-sha-hex8 (car hs) 7 acc))))
 
 ;; True for one record field `(key ...)` whose key is `k`.
-(def xa-xif-abi-field-p (f k)
-  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) k)))
+(def xa-xif-abi-field-p (f k) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) k)))
 
 ;; Field `(k ...)` of `abi-entry` record `m`, else nil.
 (def- xa-xif-abi-field (m k)
@@ -2533,8 +2365,7 @@
     (t (xa-xif-abi-field (cdr m) k))))
 
 ;; True for an `(abi-entry ...)` record form.
-(def- xa-xif-abi-entry-p (m)
-  (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) "abi-entry")))
+(def- xa-xif-abi-entry-p (m) (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) "abi-entry")))
 
 ;; Record fields of `m` (after the head and the two names) without the `obj` field.
 (def- xa-xif-abi-no-obj (fs acc)
@@ -2550,8 +2381,7 @@
     0 16))
 
 ;; Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`.
-(def xa-xif-abi-entry-wsym (m)
-  (cat "__air_w_" (cat (xa-xif-abi-entry-h16 m) (cat "_" (nth 1 m)))))
+(def xa-xif-abi-entry-wsym (m) (cat "__air_w_" (cat (xa-xif-abi-entry-h16 m) (cat "_" (nth 1 m)))))
 
 ;; True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
 (def- xa-xif-abi-reps-p (xs)
@@ -2628,8 +2458,7 @@
 
 ;; Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
 ;; stale record and calls the checked entry; items without any record come back unchanged (`eq`).
-(def xa-xif-abi-entry-stale-items (items)
-  (if (xa-xif-abi-any-p items) (xa-xif-abi-entry-stale-loop items nil) items))
+(def xa-xif-abi-entry-stale-items (items) (if (xa-xif-abi-any-p items) (xa-xif-abi-entry-stale-loop items nil) items))
 
 ;; True when some item of `items` is an `abi-entry` record.
 (def- xa-xif-abi-any-p (items)
@@ -2647,15 +2476,10 @@
   (if (fx>= i n)
     acc
     (let ((c (char-code-at s i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (xa-xao-parse-uid-loop s (fx+ i 1) n (+ (* acc 10) (- c 48)))
-        0))))
+      (if (and (fx>= c 48) (fx<= c 57)) (xa-xao-parse-uid-loop s (fx+ i 1) n (+ (* acc 10) (- c 48))) 0))))
 
 ;; Convert a unit-index string argument into its non-negative integer unit id.
-(def- xa-xao-parse-uid (s)
-  (if (and (stringp s) (fx> (len s) 0))
-    (xa-xao-parse-uid-loop s 0 (len s) 0)
-    0))
+(def- xa-xao-parse-uid (s) (if (and (stringp s) (fx> (len s) 0)) (xa-xao-parse-uid-loop s 0 (len s) 0) 0))
 
 ;; Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
 (def- xa-xao-unit-has-import-stk (stk)
@@ -2672,8 +2496,7 @@
          (t (xa-xao-unit-has-import-stk (cons rest (cdr stk)))))))))
 
 ;; Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
-(def- xa-xao-unit-has-import-p (forms)
-  (xa-xao-unit-has-import-stk (list forms)))
+(def- xa-xao-unit-has-import-p (forms) (xa-xao-unit-has-import-stk (list forms)))
 
 ;; Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
 (def- xa-xao-mod-export-set (body acc)
@@ -2703,8 +2526,7 @@
            t
            (let* ((mnm (string-downcase (str (nth 1 f))))
                   (all-s (xa-umac-all-syms-loop (list (cdr (cdr (cdr f)))) nil)))
-             (if (or (xa-umac-reserved-p mnm)
-                     (not (null (xa-avl-get mnm exps)))
+             (if (or (xa-umac-reserved-p mnm) (not (null (xa-avl-get mnm exps)))
                      (xa-xao-sym-in-list-p "defmacro" all-s))
                t
                (xa-xao-mod-body-exp-mac-p (cdr body) exps)))))
@@ -2777,8 +2599,7 @@
            (skip (if (car it)
                    (or (not (null (xa-avl-get nm tmap)))
                        (xa-str-in nm "i64" "f64" "bool" "str" "sym" "any" "vec" "list" "map" "pair" "pvec" "slice" "fn"))
-                   (or (not (null (xa-avl-get nm hmap)))
-                       (not (null (xa-avl-get nm mmap)))
+                   (or (not (null (xa-avl-get nm hmap))) (not (null (xa-avl-get nm mmap)))
                        (xa-xao-special-form-p nm)))))
       (xa-xao-collect-todo-ext-refs (cdr todo) hmap tmap mmap (if skip acc (xa-avl-put nm t acc))))))
 
@@ -2810,13 +2631,11 @@
          (mods (if hasm (xa-xao-mod-metas-to-entries (car (xa-mod-unit-iface u0 nil)) nil) nil))
          (pub-defs (xa-xao-collect-pub-defs u0 nil)))
     (cond
-      ((null (xa-umac-has-defmacro-p u0))
-       (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
+      ((null (xa-umac-has-defmacro-p u0)) (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
       ((null (xa-xao-unit-has-exp-mac-p u0))
        (let ((pr (xa-xao-priv-mac-ext-refs u0 types-avl)))
          (list (list 'xao-unit-pre types mods nil nil (cdr pr) pub-defs (car pr)))))
-      ((xa-xao-unit-has-import-p u0)
-       (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
+      ((xa-xao-unit-has-import-p u0) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
       (t
        (let* ((uid (xa-xao-parse-uid uid-str))
               (p1 (xa-xao-pass1-units (list u0) uid nil nil types-avl nil))
