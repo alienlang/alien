@@ -548,7 +548,33 @@
                          (if (fx= ar 1) " type argument, got " " type arguments, got ") (str n)))
          (xae-validate-targ-list-pos args (xae-lookup-tdecl-params tail smap) nil tail smap tpset effset))))))
 
-;; Rewrite a `!`- or `&`-prefixed type symbol inside a module, qualifying non-builtin user newtype names.
+;; Collects lowercased names of desugared newtype carrier structs declared directly inside a module body.
+(def xae-t21a-mod-nt-carriers (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (xae-t21a-mod-nt-carriers (cdr forms)
+        (if (xae-t21a-carrier-p f)
+          (let* ((hdr (cadr f))
+                 (h (if (pairp hdr) (car hdr) hdr)))
+            (if (and (symbolp h) (not (null h)))
+              (put acc (string-downcase (str h)) t)
+              acc))
+          acc)))))
+
+;; True when unqualified lowercased `tlow` resolves to a declared newtype carrier in the current module
+;; (env slot 13) or an unqualified imported module (`modmap` `mrec` slot 5).
+(def xae-t21a-mod-newtype-p ((tlow str) env) -> bool
+  (if (and (not (null (at env 0))) (has (at env 2) tlow))
+    (has (vec-get-or env 13 (map)) tlow)
+    (let ((uhit (get (at env 4) tlow)))
+      (if (null uhit)
+        nil
+        (let ((mrec (get (at env 6) (car uhit))))
+          (and (not (null mrec)) (has (vec-get-or mrec 5 (map)) tlow)))))))
+
+;; Rewrite a `!`- or `&`-prefixed type symbol inside a module, qualifying non-builtin user newtype names while
+;; preserving effect specifiers and record markers unless the name is a declared module newtype.
 (def xae-t21a-mod-rw-qual-sym (texpr tpset env)
   (let* ((s (str texpr))
          (low (string-downcase s))
@@ -559,8 +585,9 @@
              (tail (sub s 1 n))
              (tlow (sub low 1 n)))
         (if (or (xae-type-fbip-base-p tlow) (equal tlow "record") (equal tlow "strbuf")
-                (equal tlow "rest") (equal tlow "open") (equal tlow "pure")
-                (xae-cap-name-valid-p tlow))
+                (and (or (equal tlow "rest") (equal tlow "open") (equal tlow "pure")
+                         (xae-cap-name-valid-p tlow))
+                     (not (xae-t21a-mod-newtype-p tlow env))))
           texpr
           (let ((rw (xae-mod-rw-sym (sym tail) tpset t env)))
             (if (equal (string-downcase (str rw)) tlow)

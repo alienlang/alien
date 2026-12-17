@@ -99,12 +99,14 @@
 (def xae-mfl-lookup-args (xs fl fv acc)
   (xae-mfl-lookup-args-in xs fl (xae-mfl-any-quote-p xs) fv acc))
 
-;; (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
-(def xae-mfl-list-args (xs fv acc)
-  (if (and (pairp xs) (xae-mfl-definer-quote-p (car xs)) (pairp (cdr xs)))
-    (xae-mfl-list (cdr (cdr xs)) t fv
-      (xae-mfl-sub (nth 1 xs) (not (xae-mfl-quote-form-p (nth 1 xs))) fv acc))
-    (xae-mfl-list xs t fv acc)))
+;; (list 'def 'name ...) builds a definition: the quoted name belongs to the use site (only when flowing).
+(def xae-mfl-list-args (xs fl fv acc)
+  (cond
+    ((null fl) (xae-mfl-list xs nil fv acc))
+    ((and (pairp xs) (xae-mfl-definer-quote-p (car xs)) (pairp (cdr xs)))
+     (xae-mfl-list (cdr (cdr xs)) t fv
+       (xae-mfl-sub (nth 1 xs) (not (xae-mfl-quote-form-p (nth 1 xs))) fv acc)))
+    (t (xae-mfl-list xs t fv acc))))
 
 ;; Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
 (def xae-mfl-push-vec (v i depth stk)
@@ -163,32 +165,35 @@
       (xae-mfl-body-clauses (cdr cls) fl fv
         (if (pairp cl) (xae-mfl-list (cdr cl) fl fv acc) acc)))))
 
-;; Propagates flow to a let binding's initializer only if the bound variable itself is in the flowing-names set.
-(def xae-mfl-let-bnds (bnds fv acc)
+;; Propagates flow to a let binding's initializer only if `fl` holds and the bound variable is in `fv`.
+(def xae-mfl-let-bnds (bnds fl fv acc)
   (if (null (pairp bnds))
     acc
     (let ((b (car bnds)))
-      (xae-mfl-let-bnds (cdr bnds) fv
+      (xae-mfl-let-bnds (cdr bnds) fl fv
         (if (and (pairp b) (pairp (cdr b)))
           (xae-mfl-sub (nth 1 b)
-            (xae-mfl-name-in-p (if (pairp (car b)) (car (car b)) (car b)) fv)
+            (and fl (xae-mfl-name-in-p (if (pairp (car b)) (car (car b)) (car b)) fv))
             fv acc)
           acc)))))
 
 ;; Records flowing call nodes/callee names and routes argument flow according to consume/derive/lookup/list rules.
 (def xae-mfl-call (e hd hn tl fl fv acc)
-  (let ((acc1 (if (and fl (not (null hd))) (cons e (cons hn acc)) acc)))
+  (let* ((rvh (get fv " rvh"))
+         (fl1 (or fl (and (not (null rvh))
+                          (or (has rvh hn) (equal hn "funcall") (equal hn "apply")))))
+         (acc1 (if (and fl1 (not (null hd))) (cons e (cons hn acc)) acc)))
     (cond
       ((xae-mfl-consume-p hn) (xae-mfl-list tl nil fv acc1))
-      ((xae-mfl-derive-p hn) (xae-mfl-list tl fl fv acc1))
-      ((xae-mfl-lookup-p hn) (xae-mfl-lookup-args tl fl fv acc1))
+      ((xae-mfl-derive-p hn) (xae-mfl-list tl fl1 fv acc1))
+      ((xae-mfl-lookup-p hn) (xae-mfl-lookup-args tl fl1 fv acc1))
       ((or (equal hn "map-get-or") (equal hn "get-or"))
        (if (and (pairp tl) (pairp (cdr tl)))
-         (let ((acc2 (xae-mfl-lookup-args (list (car tl) (cadr tl)) fl fv acc1)))
-           (xae-mfl-list (cddr tl) fl fv acc2))
-         (xae-mfl-list tl fl fv acc1)))
-      ((equal hn "list") (xae-mfl-list-args tl fv acc1))
-      (t (xae-mfl-list tl t fv acc1)))))
+         (let ((acc2 (xae-mfl-lookup-args (list (car tl) (cadr tl)) fl1 fv acc1)))
+           (xae-mfl-list (cddr tl) fl1 fv acc2))
+         (xae-mfl-list tl fl1 fv acc1)))
+      ((equal hn "list") (xae-mfl-list-args tl fl1 fv acc1))
+      (t (xae-mfl-list tl fl1 fv acc1)))))
 
 ;; Core flow-analysis visitor collecting quasiquote/quoted-symbol template nodes and flowing variable/helper names.
 (def xae-mfl-expr (e fl fv acc)
@@ -200,7 +205,7 @@
      (let ((hd (car e))
            (tl (cdr e)))
        (if (null (symbolp hd))
-         (xae-mfl-list e t fv acc)
+         (xae-mfl-list e fl fv acc)
          (let ((hn (string-downcase (str hd))))
            (cond
              ((equal hn "__xa_vec_lit") acc)
@@ -217,12 +222,24 @@
              ((equal hn "cond") (xae-mfl-clauses tl fl fv acc))
              ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
               (if (pairp tl)
-                (xae-mfl-list (cdr tl) fl fv (xae-mfl-let-bnds (car tl) fv acc))
+                (xae-mfl-list (cdr tl) fl fv (xae-mfl-let-bnds (car tl) fl fv acc))
+                acc))
+             ((or (equal hn "if-some") (equal hn "when-some"))
+              (if (pairp tl)
+                (let* ((spec (car tl))
+                       (bnds (if (and (pairp spec) (symbolp (car spec))) (list spec) spec)))
+                  (xae-mfl-list (cdr tl) fl fv (xae-mfl-let-bnds bnds fl fv acc)))
+                acc))
+             ((or (equal hn "if-match") (equal hn "when-match"))
+              (if (and (pairp tl) (pairp (cdr tl)))
+                (xae-mfl-list (cdr (cdr tl)) fl fv
+                  (xae-mfl-pat-dflts (list (car tl)) fl fv
+                    (xae-mfl-sub (nth 1 tl) (and fl (xae-mfl-pat-in-fv-p (list (car tl)) fv)) fv acc)))
                 acc))
              ((or (equal hn "bind") (equal hn "mv-let"))
               (if (and (pairp tl) (pairp (cdr tl)))
                 (xae-mfl-list (cdr (cdr tl)) fl fv
-                  (xae-mfl-sub (nth 1 tl) (xae-mfl-names-in-p (car tl) fv) fv acc))
+                  (xae-mfl-sub (nth 1 tl) (and fl (xae-mfl-names-in-p (car tl) fv)) fv acc))
                 acc))
              ((equal hn "lambda")
               (if (pairp tl)
@@ -240,11 +257,14 @@
                 acc))
              ((equal hn "match")
               (if (pairp tl)
-                (xae-mfl-body-clauses (cdr tl) fl fv (xae-mfl-sub (car tl) t fv acc))
+                (xae-mfl-body-clauses (cdr tl) fl fv
+                  (xae-mfl-match-dflts (cdr tl) fl fv
+                    (xae-mfl-sub (car tl) (and fl (xae-mfl-match-in-fv-p (cdr tl) fv)) fv acc)))
                 acc))
              ((equal hn "recv-match") (xae-mfl-body-clauses tl fl fv acc))
+             ((equal hn "return-val") (xae-mfl-list tl t fv acc))
              ((or (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
-                  (equal hn "catch-return") (equal hn "return-val") (equal hn "with-arena")
+                  (equal hn "catch-return") (equal hn "with-arena")
                   (equal hn "future") (equal hn "->>"))
               (xae-mfl-list tl fl fv acc))
              (t (xae-mfl-call e hd hn tl fl fv acc)))))))))
@@ -291,16 +311,6 @@
     ((car (car specs)) t)
     (t (xae-mfl-has-macro-p (cdr specs)))))
 
-;; Runs one flow-analysis pass over all module macros and any helper functions currently marked flowing.
-(def xae-mfl-pass (specs fv acc)
-  (if (null specs)
-    acc
-    (let ((sp (car specs)))
-      (xae-mfl-pass (cdr specs) fv
-        (if (or (nth 0 sp) (not (null (get fv (nth 1 sp)))))
-          (xae-mfl-body-loop (nth 2 sp) fv acc)
-          acc)))))
-
 ;; Adds newly discovered flowing variable and helper names into the fixpoint set fv.
 (def xae-mfl-grow (acc fv)
   (cond
@@ -316,19 +326,57 @@
     ((pairp (car acc)) (xae-mfl-nodes (cdr acc) (cons (car acc) out)))
     (t (xae-mfl-nodes (cdr acc) out))))
 
-;; Iterates flow-analysis passes until the flowing-names set reaches a fixpoint, returning (fv . template-nodes).
-(def xae-mfl-fix (specs fv)
-  (let* ((acc (xae-mfl-pass specs fv nil))
-         (nf (xae-mfl-grow acc fv)))
-    (if (eq nf fv)
-      (cons fv (xae-mfl-nodes acc nil))
-      (xae-mfl-fix specs nf))))
+;; Maps each helper function name defined in `specs` to the list of its body-form sequences.
+(def xae-mfl-helper-bodies (specs acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xae-mfl-helper-bodies (cdr specs)
+        (if (nth 0 sp)
+          acc
+          (let ((nm (nth 1 sp)))
+            (put acc nm (cons (nth 2 sp) (get acc nm)))))))))
 
-;; (flowing-names . template-nodes) of a module body (list of forms)
+;; Collects all macro body-form sequences from `specs` to seed the helper-flow worklist.
+(def xae-mfl-macro-bodies (specs acc)
+  (if (null specs)
+    acc
+    (let ((sp (car specs)))
+      (xae-mfl-macro-bodies (cdr specs)
+        (if (nth 0 sp) (cons (nth 2 sp) acc) acc)))))
+
+;; Runs a per-function/macro local fixpoint over `body` so local variable names never bleed across sibling macros.
+(def xae-mfl-spec-fix (body lv)
+  (let* ((acc (xae-mfl-body-loop body lv nil))
+         (nlv (xae-mfl-grow acc lv)))
+    (if (eq nlv lv)
+      (cons lv (xae-mfl-nodes acc nil))
+      (xae-mfl-spec-fix body nlv))))
+
+;; Promotes newly reached helper names from `ks` into `hfv` and enqueues each helper's bodies onto `wl` once.
+(def xae-mfl-enqueue-helpers (ks hmap hfv wl)
+  (if (null ks)
+    (cons hfv wl)
+    (let* ((k (car ks))
+           (hb (get hmap k)))
+      (if (and (not (null hb)) (null (get hfv k)))
+        (xae-mfl-enqueue-helpers (cdr ks) hmap (put hfv k t) (xae-mtp-rev-onto hb wl))
+        (xae-mfl-enqueue-helpers (cdr ks) hmap hfv wl)))))
+
+;; Worklist closure analyzing each macro body and each reachable helper body at most once.
+(def xae-mfl-wl (wl hmap seed hfv nodes)
+  (if (null wl)
+    (cons hfv nodes)
+    (let* ((sr (xae-mfl-spec-fix (car wl) seed))
+           (st (xae-mfl-enqueue-helpers (map-keys (car sr)) hmap hfv (cdr wl))))
+      (xae-mfl-wl (cdr st) hmap seed (car st) (xae-mtp-rev-onto (cdr sr) nodes)))))
+
+;; (flowing-helpers . template-nodes) of a module body (list of forms)
 (def xae-mfl-module (forms)
   (let ((specs (xae-mfl-specs forms nil)))
     (if (xae-mfl-has-macro-p specs)
-      (xae-mfl-fix specs (map))
+      (let ((hmap (xae-mfl-helper-bodies specs (map))))
+        (xae-mfl-wl (xae-mfl-macro-bodies specs nil) hmap (xae-mfl-rv-seed specs hmap) (map) nil))
       (cons (map) nil))))
 
 ;;; ---- scope-aware template walker ----
@@ -404,13 +452,18 @@
     (reverse acc)
     (xae-mtp-rw-type-list (cdr xs) mlex env (cons (xae-mtp-rw-type (car xs) mlex env) acc))))
 
-;; Rewrites a type expression inside a macro template, honoring unquote holes, active generic tparams, and fn effect clauses.
+;; Rewrites a type expression inside a macro template, honoring unquote holes, `(dyn Spec)`, active generic tparams, and fn effect clauses.
 (def xae-mtp-rw-type (texpr mlex env)
   (cond
     ((null texpr) nil)
     ((xae-mtp-hole-p texpr) (xae-mtp-hole texpr mlex env))
     ((symbolp texpr) (xae-mod-rw-type texpr (xae-mod-env-tpset env) env))
     ((xae-t12-quote-type-p texpr) (xae-mtp-opaque texpr mlex env))
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr)))
+          (equal (string-downcase (str (car texpr))) "dyn")
+          (not (has (xae-mod-env-tpset env) "dyn"))
+          (pairp (cdr texpr)) (null (cddr texpr)))
+     (list (car texpr) (xae-mtp-dyn-spec (cadr texpr) mlex env)))
     ((and (xae-t12-refine-shape-p texpr)
           (xae-t12-mod-refine-base-p (car texpr) (xae-mod-env-tpset env) env))
      (cons (xae-mtp-rw-type (car texpr) mlex env) (xae-mtp-opaque (cdr texpr) mlex env)))
@@ -505,7 +558,7 @@
                (t0-non-atomic (and (symbolp t0) (not (null t0))
                                    (let ((ts (string-downcase (str t0))))
                                      (or (equal ts "values") (equal ts "fn") (equal ts "function")
-                                         (equal ts "struct") (equal ts "?") (equal ts "tuple") (xae-t15-record-head-p ts)))))
+                                         (equal ts "struct") (equal ts "dyn") (equal ts "?") (equal ts "tuple") (xae-t15-record-head-p ts)))))
                (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
           (cond
             ((and (pairp t0) (not (xae-mtp-hole-p t0))
@@ -525,7 +578,7 @@
              (let ((ts (string-downcase (str t0))))
                (cond
                  ((or (equal ts "values") (equal ts "?") (xae-t15-record-head-p ts)) (xae-mtp-rw-rtype rawret mlex env rsc))
-                 ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "tuple"))
+                 ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "dyn") (equal ts "tuple"))
                   (xae-mtp-rw-type rawret mlex env))
                  ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                       (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
@@ -784,8 +837,8 @@
     ((pairp (car stk)) (xae-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     (t (xae-mtp-pat-has-hole (cdr stk)))))
 
-;; Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
-;; `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
+;; Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)`,
+;; `(: pat T)`, and `(:k :opt pat [dflt])`) except constructor heads, quoted data, `_`, `t`, and `nil`.
 (def xae-mtp-pat-syms (stk sc)
   (cond
     ((null stk) sc)
@@ -800,8 +853,8 @@
        (if (and (symbolp (car p)) (not (null (car p))))
          (let ((hs (string-downcase (str (car p)))))
            (cond
-             ((or (equal hs "quote") (equal hs "__xa_vec_lit"))
-              (xae-mtp-pat-syms rem sc))
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-mtp-pat-syms rem sc))
+             ((or (equal hs "unquote") (equal hs "unquote-splicing")) (xae-mtp-pat-syms rem sc))
              ((and (equal hs ":") (pairp (cdr p)))
               (xae-mtp-pat-syms (cons (car (cdr p)) rem) sc))
              ((and (fx> (len hs) 1) (fx= (at hs 0) 58))
@@ -815,9 +868,11 @@
                       (equal (string-downcase (str (car (cdr p)))) ":opt")
                       (pairp (cdr (cdr p))))
                  (xae-mtp-pat-syms (cons (car (cdr (cdr p))) rem) sc))
-                (t (xae-mtp-pat-syms (cons (cdr p) rem) sc))))
-             (t (xae-mtp-pat-syms (cons (cdr p) rem) sc))))
-         (xae-mtp-pat-syms (cons (car p) (cons (cdr p) rem)) sc))))
+                (t (xae-mtp-pat-syms (xae-mfl-push-pat-list (cdr p) rem) sc))))
+             ((and (not (null (cdr p))) (not (pairp (cdr p))))
+              (xae-mtp-pat-syms (cons (car p) (cons (cdr p) rem)) sc))
+             (t (xae-mtp-pat-syms (xae-mfl-push-pat-list (cdr p) rem) sc))))
+         (xae-mtp-pat-syms (xae-mfl-push-pat-list p rem) sc))))
     (t (xae-mtp-pat-syms (cdr stk) sc))))
 
 ;; Rewrites template match/recv-match clauses (including :after and hole-carrying patterns) with per-arm scopes.
@@ -839,7 +894,7 @@
               (cons (list (car (car cl)) (xae-mtp-sub (nth 1 (car cl)) sc mlex env))
                 (xae-mtp-list (cdr cl) sc mlex env)))
              ((xae-mtp-pat-has-hole (list (car cl)))
-              (cons (xae-mtp-opaque (car cl) mlex env)
+              (cons (xae-mtp-hole-pat (car cl) sc mlex env)
                 (xae-mtp-list (cdr cl) (xae-mtp-pat-syms (list (car cl)) sc) mlex env)))
              (t
               (let ((pr (xae-mod-pat-eval (car cl) nil env sc)))
@@ -892,7 +947,7 @@
            (nscrut (xae-mtp-sub (nth 2 f) sc mlex env))
            (rest (cdr (cdr (cdr f))))
            (pr (if (xae-mtp-pat-has-hole (list pat))
-                 (cons (xae-mtp-opaque pat mlex env) (xae-mtp-pat-syms (list pat) sc))
+                 (cons (xae-mtp-hole-pat pat sc mlex env) (xae-mtp-pat-syms (list pat) sc))
                  (xae-mod-pat-eval pat nil env sc)))
            (npat (car pr))
            (psc (cdr pr)))
@@ -943,6 +998,11 @@
             f))
          ((equal hn "recv-match")
           (cons (car f) (xae-mtp-match-cls (cdr f) t sc mlex env nil)))
+         ((and (equal hn "pack-dyn") (null (has sc "pack-dyn"))
+               (pairp (cdr f)) (pairp (cdr (cdr f))) (null (cdr (cdr (cdr f)))))
+          (cons (car f)
+            (cons (xae-mtp-dyn-spec (nth 1 f) mlex env)
+              (xae-mtp-list (cdr (cdr f)) sc mlex env))))
          ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
               (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
               (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
@@ -1309,7 +1369,8 @@
 ;; the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
 (def xae-mod-env-mt (env)
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env) (vec-get-or env 12 (map))))
+       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env)
+       (vec-get-or env 12 (map)) (vec-get-or env 13 (map))))
 
 ;; names of the module's function definitions that some flowing position names (they get a macro-time copy)
 (def xae-mfl-copyset (forms fv acc)
@@ -1677,12 +1738,12 @@
                     (mfl (xae-mfl-module (cddr f)))
                     (menv (vec mname (at mrec 1) (at mrec 2) (at mrec 3) (map) (map) (at env 6) nil (cdr mfl) (car mfl)
                             (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))) (map)
-                            outer-types)))
+                            outer-types (vec-get-or mrec 5 (map)))))
                (xae-mod-rw-top-list-u outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xae-mod-process-import f curmod (at env 1) (at env 4) (at env 5) (at env 6)))
                     (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9)
-                            (at env 10) (vec-get-or env 11 (map)) (vec-get-or env 12 (map)))))
+                            (at env 10) (vec-get-or env 11 (map)) (vec-get-or env 12 (map)) (vec-get-or env 13 (map)))))
                (xae-mod-rw-top-list-u outer-types (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)

@@ -1922,7 +1922,8 @@
                            (sc (xae-mod-scan-body outer-types mod-exptyps (cddr f) mname nil (map) local-types (map)))
                            (exps (xae-mod-add-trait-exports (at sc 0) (xae-mod-trait-exp-map (cddr f) mname (map)) nil))
                            (expmap (xae-mod-verify-exports exps (at sc 1) mname (map)))
-                           (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map)))))
+                           (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map))
+                                   (xae-t21a-mod-nt-carriers (cddr f) (map)))))
                       (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) (put modmap mname mrec) topdefs toptypes topadt)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (if (pairp (cdr f))
@@ -2138,7 +2139,102 @@
 ;; Returns a copy of a module rewrite env with its active function type-parameter set replaced on slot 11.
 (def xae-mod-env-with-tpset ((env vec) (tpset xae-str-set)) -> vec
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset (vec-get-or env 12 (map))))
+       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset
+       (vec-get-or env 12 (map)) (vec-get-or env 13 (map))))
+
+;; Pushes elements of proper or improper list `xs` onto worklist `stk`.
+(def xae-mfl-push-xs (xs stk)
+  (if (pairp xs) (xae-mfl-push-xs (cdr xs) (cons (car xs) stk)) stk))
+
+;; True when any list node reachable from `stk` (outside `quote`/`__xa_vec_lit`) calls `return-val`.
+(def xae-mfl-has-rv-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xae-mfl-has-rv-p (cdr stk)))
+    (t
+     (let ((e (car stk))
+           (rem (cdr stk)))
+       (if (and (symbolp (car e)) (not (null (car e))))
+         (let ((hn (string-downcase (str (car e)))))
+           (cond
+             ((equal hn "return-val") t)
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-mfl-has-rv-p rem))
+             (t (xae-mfl-has-rv-p (xae-mfl-push-xs (cdr e) rem)))))
+         (xae-mfl-has-rv-p (xae-mfl-push-xs e rem)))))))
+
+;; True when any non-macro helper body in `specs` contains a `return-val` form.
+(def xae-mfl-specs-rv-p (specs)
+  (cond
+    ((null specs) nil)
+    ((and (null (nth 0 (car specs))) (xae-mfl-has-rv-p (nth 2 (car specs)))) t)
+    (t (xae-mfl-specs-rv-p (cdr specs)))))
+
+;; Builds the per-body seed carrying the helper-name map under reserved key `" rvh"` when any helper uses `return-val`.
+(def xae-mfl-rv-seed (specs hmap)
+  (if (xae-mfl-specs-rv-p specs)
+    (put (map) " rvh" hmap)
+    (map)))
+
+;; Rewrites a list of sub-patterns inside a hole-carrying template pattern, preserving improper and hole tails.
+(def xae-mtp-hole-pat-list (xs sc mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t (xae-mtp-hole-pat-list (cdr xs) sc mlex env (cons (xae-mtp-hole-pat (car xs) sc mlex env) acc)))))
+
+;; Rewrites field specs inside a hole-carrying template `(record ...)` pattern.
+(def xae-mtp-hole-pat-rec (xs sc mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t
+     (let* ((sp (car xs))
+            (nsp
+              (cond
+                ((xae-mtp-hole-p sp) (xae-mtp-hole sp mlex env))
+                ((and (pairp sp) (symbolp (car sp)) (fx> (len (str (car sp))) 1) (fx= (at (str (car sp)) 0) 58))
+                 (cond
+                   ((null (cdr sp)) sp)
+                   ((and (pairp (cdr sp)) (symbolp (nth 1 sp))
+                         (equal (string-downcase (str (nth 1 sp))) ":opt") (pairp (cddr sp)))
+                    (cons (car sp) (cons (nth 1 sp) (cons (xae-mtp-hole-pat (nth 2 sp) sc mlex env)
+                                                      (xae-mtp-list (cdr (cddr sp)) sc mlex env)))))
+                   (t (cons (car sp) (xae-mtp-hole-pat-list (cdr sp) sc mlex env nil)))))
+                (t (xae-mtp-opaque sp mlex env)))))
+       (xae-mtp-hole-pat-rec (cdr xs) sc mlex env (cons nsp acc))))))
+
+;; Rewrites a hole-carrying template pattern: qualifies struct/ADT constructor heads, nullary variants, typed
+;; pattern types, and record defaults while keeping pattern binders untouched and rewriting unquote holes.
+(def xae-mtp-hole-pat (pat sc mlex env)
+  (cond
+    ((xae-mtp-hole-p pat) (xae-mtp-hole pat mlex env))
+    ((symbolp pat)
+     (let ((sn (string-downcase (str pat))))
+       (if (and (not (null pat)) (not (or (equal sn "_") (equal sn "nil") (equal sn "t")))
+                (or (fx>= (xae-mod-last-slash sn 0 -1) 0)
+                    (xae-mod-is-adt-ctor-p sn (at env 4) env)))
+         (xae-mtp-sym pat (map) env)
+         pat)))
+    ((null (pairp pat)) pat)
+    (t
+     (let ((hd (car pat)))
+       (cond
+         ((xae-mtp-hole-p hd)
+          (cons (xae-mtp-hole hd mlex env) (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil)))
+         ((and (symbolp hd) (not (null hd)))
+          (let ((hn (string-downcase (str hd))))
+            (cond
+              ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-mtp-opaque pat mlex env))
+              ((and (equal hn ":") (pairp (cdr pat)) (pairp (cddr pat)) (null (cdr (cddr pat))))
+               (list hd (car (xae-mtp-hole-pat-list (list (nth 1 pat)) sc mlex env nil))
+                 (xae-mtp-rw-type (nth 2 pat) mlex env)))
+              ((equal hn "record") (cons hd (xae-mtp-hole-pat-rec (cdr pat) sc mlex env nil)))
+              ((or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
+               (cons hd (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil)))
+              (t (cons (xae-mtp-sym hd (map) env) (xae-mtp-hole-pat-list (cdr pat) sc mlex env nil))))))
+         (t (xae-mtp-opaque pat mlex env)))))))
 
 ;; Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
 ;; A singleton type and a refinement's binder and predicates are not type references, so only a refinement's base is qualified.

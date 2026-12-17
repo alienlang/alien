@@ -1154,7 +1154,7 @@
         (cons
           (if (and (pairp x) (fx= (xae-proper-list-len-loop x 0) 3) (symbolp (car x))
                    (equal (string-downcase (str (car x))) "=")
-                   (pairp (cadr x)) (symbolp (car (cadr x))))
+                   (pairp (cadr x)) (null (cdr (cadr x))) (symbolp (car (cadr x))))
             (list (car x)
                   (list (xae-mod-rw-sym (car (cadr x)) (map) nil env))
                   (xae-mod-rw-type (nth 2 x) tpset env))
@@ -1166,6 +1166,106 @@
   (if (and (pairp (cdr texpr)) (null (cddr texpr)))
     (list (car texpr) (xae-t18b-mod-rw-dyn-spec (cadr texpr) tpset env))
     texpr))
+
+;; Hole-aware template rewriter for effect and `(= (Assoc) Ty)` items inside a `dyn` spec.
+(def xae-mtp-dyn-items (xs mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t
+     (let ((x (car xs)))
+       (xae-mtp-dyn-items (cdr xs) mlex env
+         (cons
+           (cond
+             ((xae-mtp-hole-p x) (xae-mtp-hole x mlex env))
+             ((and (pairp x) (fx= (xae-proper-list-len-loop x 0) 3)
+                   (symbolp (car x)) (equal (string-downcase (str (car x))) "=")
+                   (pairp (cadr x)) (null (cdr (cadr x))))
+              (let* ((a0 (car (cadr x)))
+                     (na0 (cond
+                            ((xae-mtp-hole-p a0) (xae-mtp-hole a0 mlex env))
+                            ((and (symbolp a0) (not (null a0))) (xae-mtp-sym a0 (map) env))
+                            (t a0))))
+                (list (car x) (list na0) (xae-mtp-rw-type (nth 2 x) mlex env))))
+             (t (xae-mtp-opaque x mlex env)))
+           acc))))))
+
+;; Hole-aware template rewriter for a `dyn` trait spec (`Trait` or `(Trait E ... (= (Assoc) Ty) ...)`).
+(def xae-mtp-dyn-spec (spec mlex env)
+  (cond
+    ((xae-mtp-hole-p spec) (xae-mtp-hole spec mlex env))
+    ((and (symbolp spec) (not (null spec))) (xae-mtp-sym spec (map) env))
+    ((and (pairp spec) (or (xae-mtp-hole-p (car spec)) (and (symbolp (car spec)) (not (null (car spec))))))
+     (let* ((hd (car spec))
+            (nhd (if (xae-mtp-hole-p hd) (xae-mtp-hole hd mlex env) (xae-mtp-sym hd (map) env))))
+       (cons nhd (xae-mtp-dyn-items (cdr spec) mlex env nil))))
+    (t (xae-mtp-opaque spec mlex env))))
+
+;; Pushes every element of a sub-pattern list (including an improper dotted tail, stopping at an unquote hole) onto `stk`.
+(def xae-mfl-push-pat-list (xs stk)
+  (cond
+    ((null xs) stk)
+    ((xae-mtp-hole-p xs) stk)
+    ((pairp xs) (xae-mfl-push-pat-list (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; True when any string in `ks` is present in `fv`.
+(def xae-mfl-some-in-p (ks fv)
+  (cond
+    ((null ks) nil)
+    ((not (null (get fv (car ks)))) t)
+    (t (xae-mfl-some-in-p (cdr ks) fv))))
+
+;; Explicit-stack check returning true when any variable bound by a `match`/`if-match` pattern is in `fv`.
+(def xae-mfl-pat-in-fv-p (stk fv)
+  (if (fx= (len fv) 0)
+    nil
+    (xae-mfl-some-in-p (map-keys (xae-mtp-pat-syms stk (map))) fv)))
+
+;; True when any clause pattern in a `match` binds a variable currently in `fv`.
+(def xae-mfl-match-in-fv-p (cls fv)
+  (cond
+    ((null (pairp cls)) nil)
+    ((and (pairp (car cls)) (xae-mfl-pat-in-fv-p (list (car (car cls))) fv)) t)
+    (t (xae-mfl-match-in-fv-p (cdr cls) fv))))
+
+;; Explicit-stack walk propagating flow into `(:k :opt pat dflt)` record-pattern defaults when `pat` binds into `fv`.
+(def xae-mfl-pat-dflts (stk fl fv acc)
+  (if (null stk)
+    acc
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null (pairp p)) (xae-mfl-pat-dflts rem fl fv acc))
+        ((and (symbolp (car p)) (not (null (car p))))
+         (let ((hs (string-downcase (str (car p)))))
+           (cond
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-mfl-pat-dflts rem fl fv acc))
+             ((and (equal hs ":") (pairp (cdr p))) (xae-mfl-pat-dflts (cons (car (cdr p)) rem) fl fv acc))
+             ((and (fx> (len hs) 1) (fx= (at hs 0) 58))
+              (if (and (pairp (cdr p)) (symbolp (car (cdr p)))
+                       (equal (string-downcase (str (car (cdr p)))) ":opt")
+                       (pairp (cdr (cdr p))))
+                (let ((pat (car (cdr (cdr p))))
+                      (dtail (cdr (cdr (cdr p)))))
+                  (xae-mfl-pat-dflts (cons pat rem) fl fv
+                    (if (pairp dtail)
+                      (xae-mfl-sub (car dtail) (and fl (xae-mfl-pat-in-fv-p (list pat) fv)) fv acc)
+                      acc)))
+                (xae-mfl-pat-dflts (xae-mfl-push-pat-list (cdr p) rem) fl fv acc)))
+             ((and (not (null (cdr p))) (not (pairp (cdr p))))
+              (xae-mfl-pat-dflts (cons (car p) (cons (cdr p) rem)) fl fv acc))
+             (t (xae-mfl-pat-dflts (xae-mfl-push-pat-list (cdr p) rem) fl fv acc)))))
+        (t (xae-mfl-pat-dflts (xae-mfl-push-pat-list p rem) fl fv acc))))))
+
+;; Walks optional record-pattern defaults across every clause of a `match` form.
+(def xae-mfl-match-dflts (cls fl fv acc)
+  (if (null (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (xae-mfl-match-dflts (cdr cls) fl fv
+        (if (pairp cl) (xae-mfl-pat-dflts (list (car cl)) fl fv acc) acc)))))
 
 ;; Module-flattens a `(pack-dyn spec expr)` expression.
 (def xae-t18b-mod-rw-pack-dyn (hd args lex env)

@@ -1336,7 +1336,7 @@
            (xa-ret-mentions-result-loop rem)))
         ((pairp expr)
          (let ((hd (car expr)))
-           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
+           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (string-downcase (str hd)) "dyn") (equal (str hd) "__xa_vec_lit")))
              (xa-ret-mentions-result-loop rem)
              (xa-ret-mentions-result-loop (cons (car expr) (cons (cdr expr) rem))))))
         (t (xa-ret-mentions-result-loop rem))))))
