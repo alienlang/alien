@@ -1876,13 +1876,10 @@
     (sim/os-fs-sim-collect-cid-set-snps snps acc))
 
   (def os-fs-hot-key ((sid i64) (oid i64)) -> str
-    (cond
-      ((and (fx= sid 1) (fx>= oid 1) (fx<= oid 8))
-       (case oid (1 "1:1") (2 "1:2") (3 "1:3") (4 "1:4") (5 "1:5") (6 "1:6") (7 "1:7") (t "1:8")))
-      ((and (fx>= sid 0) (fx<= sid 9) (fx>= oid 0) (fx<= oid 9))
-       (let (((sb !strbuf) (strbuf-new 3)))
-         (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 sid)) 58) (fx+ 48 oid)))))
-      (t (cat (str sid) ":" (str oid)))))
+    (if (and (fx>= sid 0) (fx<= sid 9) (fx>= oid 0) (fx<= oid 9))
+      (let (((sb !strbuf) (strbuf-new 3)))
+        (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 sid)) 58) (fx+ 48 oid))))
+      (cat (str sid) ":" (str oid))))
   (def- entry-ctr-ok-f ((ok bool) (k i64) (om ObjectMeta)) -> bool
     (and ok (fx<= (objectmeta-policy-epoch om) 4503599627370495) (fx<= (objectmeta-rev om) 4503599627370495)
             (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
