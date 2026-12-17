@@ -1407,7 +1407,8 @@
          (jp (strip1 jp-raw)) (js (strip1 js-raw)) (jc (strip1 jc-raw)) (ji (strip1 ji-raw))
          (jh (strip1 jh-raw)) (im (strip1 im-raw)) (mg (strip1 mg-raw)) (md (strip1 md-raw)) (je (strip1 je-raw))
          (f-cfg (parse-def-form jp "(def- check-frame-geom "))
-         (f-hsos (parse-def-form jp "(def- handle-sos "))
+         (f-hsos (parse-def-form jp "(def- handle-sos-ex "))
+         (f-hsos-w (parse-def-form jp "(def- handle-sos "))
          (f-psos (parse-def-form jp "(def- parse-sos-comps "))
          (f-bas (parse-def-form js "(def- base-ac-sym "))
          (f-bar (parse-def-form js "(def- base-ac-reg "))
@@ -1423,7 +1424,9 @@
              (list "jpeg:check-frame-geom:p12"
                    (exact-guard-branch? f-cfg (list "mg/jpeg-mcu-bounds-ok" "w" "h" "nf" "h1" "v1" "h2" "v2" "h3" "v3" "h4" "v4" "prog" "max-bytes")))
              (list "jpeg:handle-sos:p13"
-                   (exact-guard-branch? f-hsos (list "mg/jpeg-scan-spec-ok" "prog" "ns" "ss" "se" "ah" "al" "1")))
+                   (and (exact-guard-branch? f-hsos (list "mg/jpeg-scan-spec-ok" "prog" "ns" "ss" "se" "ah" "al" "1"))
+                        (live-exact-unshadowed? (def-body-expr f-hsos-w)
+                                                (list "handle-sos-ex" "data" "n" "off" "end" "st" "rem-work" "nil") nil)))
              (list "jpeg:parse-sos-comps:p13"
                    (exact-guard-branch? f-psos (list "mg/jpeg-scan-spec-ok" "prog" "ns" "ss" "se" "ah" "al" "blk-sum")))
              (list "jpeg_scan:base-ac-sym:p13-zrl"
@@ -1642,7 +1645,8 @@
          (jp (strip1 jp-src)) (jt (strip1 jt-src)) (mt (strip1 mt-src)) (vp8 (strip1 vp8-src))
          (f-jds (parse-def-form jt "(def jpeg-decode-scaled-work "))
          (f-jds-b (def-body-expr f-jds))
-         (f-sof (parse-def-form jp "(def- parse-sof-region-scaled "))
+         (f-sof (parse-def-form jp "(def- parse-sof-core "))
+         (f-sof-rs (parse-def-form jp "(def- parse-sof-region-scaled "))
          (f-tj (parse-def-form mt "(def- thumb-jpeg "))
          (f-tj-b (def-body-expr f-tj))
          (f-vp8r (parse-def-form mt "(def- decode-webp-vp8-region-rw "))
@@ -1651,6 +1655,7 @@
          (f-vp8p (def-body-expr (parse-def-form vp8 "(def vp8-decode-yuv-prefix ")))
          (f-vp8m (def-body-expr (parse-def-form vp8 "(def- decode-mbs-tile! ")))
          (prog-pat (list "and" "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
+         (prog-pat-sof (list "and" (list "fx>=" "mwb" "0") "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
          (checks
            (list
              (list "jpeg_thumb:jpeg-decode-scaled-work:scale-ok"
@@ -1659,7 +1664,11 @@
                    (and (live-exact-unshadowed? f-jds-b (list "jtg/jpeg-scaled-dim" "w" "eff-s") nil)
                         (live-exact-unshadowed? f-jds-b (list "jtg/jpeg-scaled-dim" "h" "eff-s") nil)))
              (list "jpeg:parse-sof-region-scaled:prog-work-ok"
-                   (exact-guard-branch? f-sof prog-pat))
+                   (and (exact-guard-branch? f-sof prog-pat-sof)
+                        (live-exact-unshadowed? (def-body-expr f-sof-rs)
+                                                (list "parse-sof-core" "data" "off" "end" "prog" "st" "nil"
+                                                      (list "img/image-default-limits") "max-w" "max-h" "mwb")
+                                                nil)))
              (list "media_tile:thumb-jpeg:choose-scale"
                    (live-exact-unshadowed? f-tj-b (list "jtg/jpeg-choose-scale" "w" "h" "ori" "auto-orient" "max-w" "max-h")
                                            (list "auto-orient" "max-w" "max-h")))
@@ -1752,9 +1761,9 @@
          ;; 44) Removed scale-ok guard in jpeg-decode-scaled-work
          (jt44 (replace-once jt "(not (jtg/jpeg-scale-ok? scale))" "nil"))
          (miss44 (check-w13-caller-links jp jt44 mt vp8))
-         ;; 45) (and nil ...) wrapper around prog-work-ok in parse-sof-region-scaled
-         (jp45 (replace-once jp "(and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
-                             "(and nil (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
+         ;; 45) (and nil ...) wrapper around prog-work-ok in parse-sof-core
+         (jp45 (replace-once jp "(and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
+                             "(and nil (and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
          (miss45 (check-w13-caller-links jp45 jt mt vp8))
          ;; 46) Literal 67108864 arg substitution for mwb in parse-sof-region-scaled
          (jp46 (replace-once jp "(jtg/tile-prog-work-ok? w mv tot-blks nf mwb)"
