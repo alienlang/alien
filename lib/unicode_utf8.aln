@@ -5,8 +5,8 @@
 ;;; of an ill-formed sequence with U+FFFD (Unicode 16.0 section 3.9, the WHATWG Encoding Standard practice).
 
 (module unicode_utf8
-  (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 flush-prefix valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
-          prev-start ascii-step w2? w3? w4?)
+  (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 push-cp3! flush-prefix flush-gap! valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
+          prev-start ascii-step ascii-step7 w2? w3? w3x2? w4?)
   (import result :as res)
 
   ;; The runtime string size limit, 64 MiB.
@@ -49,6 +49,10 @@
   (defmacro w3? (w)
     `(fx= (fxand ,w 12632304) 8421600))
 
+  ;; True when word w starts with two consecutive three-byte sequences (1110xxxx 10xxxxxx 10xxxxxx x2).
+  (defmacro w3x2? (w)
+    `(fx= (fxand ,w 211934905417968) 141291010687200))
+
   ;; True when word w has the bit pattern of a four-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx).
   (defmacro w4? (w)
     `(fx= (fxand ,w 3233857784) 2155905264))
@@ -65,6 +69,37 @@
          ((fx> (fxand w# 32768) 0) (fx+ i# 1))
          ((fx> (fxand w# 8388608) 0) (fx+ i# 2))
          (t (fx+ i# 3)))))
+
+  ;; Offset just past the ASCII prefix of 7-byte word w at byte i (requires i + 7 <= n, n == (len s), byte 0 ASCII):
+  ;; hardware i64-ctz locates any non-ASCII byte in 1..6, and sustained runs (>= 14 B) enter AVX2 bytes-find-non-ascii.
+  (defmacro ascii-step7 (s n i w)
+    `(let* ((s# ,s) (n# ,n) (i# ,i) (m# (fxand ,w 36170086419038336)))
+       (if (fx= m# 0)
+         (if (and (fx<= (fx+ i# 14) n#) (fx= (fxand (bytes-u56-at s# (fx+ i# 7)) 36170086419038336) 0))
+           (bytes-find-non-ascii s# (fx+ i# 14))
+           (fx+ i# 7))
+         (fx+ i# (fxshr (i64-ctz m#) 3)))))
+
+  ;; Inline 3-byte UTF-8 push for BMP scalar cp (2048..65535) avoiding cross-module call overhead.
+  (defmacro push-cp3! (out cp)
+    `(let ((cp# ,cp))
+       (strbuf-push-byte!
+         (strbuf-push-u16! ,out (fxor (fxor 224 (fxshr cp# 12)) (fxshl (fxor 128 (fxand (fxshr cp# 6) 63)) 8)))
+         (fxor 128 (fxand cp# 63)))))
+
+  ;; Inline prefix flush with fast paths for 0..4 byte unchanged gaps (eliminating short rt_fbip_strbuf_push_slice calls).
+  (defmacro flush-gap! (s n pos copied sh out)
+    `(let ((s# ,s) (n# ,n) (pos# ,pos) (cop# ,copied) ((out# !strbuf) ,out))
+       (if (fx= cop# 0)
+         (strbuf-push-slice! (strbuf-new (fx+ n# (fxshr n# ,sh))) s# 0 pos#)
+         (let ((gap# (fx- pos# cop#)))
+           (cond
+             ((fx= gap# 0) out#)
+             ((fx= gap# 1) (strbuf-push-byte! out# (byte s# cop#)))
+             ((fx= gap# 2) (strbuf-push-u16! out# (bytes-u16-at s# cop#)))
+             ((fx= gap# 3) (strbuf-push-byte! (strbuf-push-u16! out# (bytes-u16-at s# cop#)) (byte s# (fx+ cop# 2))))
+             ((fx= gap# 4) (strbuf-push-u32! out# (bytes-u32-at s# cop#)))
+             (t (strbuf-push-slice! out# s# cop# pos#)))))))
 
   ;; Start of the code point that ends just before byte j > 0 of well-formed text.
   (def prev-start ((s str) (j i64)) -> i64
