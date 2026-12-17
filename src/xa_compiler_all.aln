@@ -36986,7 +36986,7 @@
          (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))
              (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod)) (not (xa-cmod-out-obj-p cmod))
                   (xa-air-l-dual-tvec-p (nth 6 d) 0 nil)
-                  (xa-air-l-dual-tvec-ok-p nm (if (pairp (nth 4 d)) (nth 4 d) nil) 0 nil)))
+                  (xa-air-l-dual-tvec-ok-p nm (if (pairp (nth 4 d)) (nth 4 d) nil))))
          (xa-air-l-dual-names-p (nth 9 d) (xa-list-len (nth 1 d)))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm) fn-sigs))
          (not (xa-sb-has-p (xa-air-l-dual-wname nm)
@@ -470332,29 +470332,26 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-air-l-dual-guards-map (defs acc)
   (if (null defs) acc (xa-air-l-dual-guards-map (cdr defs) (if (stringp (nth 0 (car defs))) (xa-sb-put (nth 0 (car defs)) (nth 6 (car defs)) acc) acc))))
 
-;; Prepend up to `lim` pair elements of list `xs` onto worklist `stk`, returning `'over` if more than `lim` pairs exist.
-(def- xa-air-l-dual-push-pairs (xs stk lim)
+;; Prepend all pair elements of list `xs` onto worklist `stk` without copying `stk` (O(|xs|) linear traversal).
+(def- xa-air-l-dual-push-pairs (xs stk)
   (cond
     ((not (pairp xs)) stk)
-    ((pairp (car xs)) (if (fx<= lim 0) 'over (xa-air-l-dual-push-pairs (cdr xs) (cons (car xs) stk) (fx- lim 1))))
-    (t (xa-air-l-dual-push-pairs (cdr xs) stk lim))))
+    ((pairp (car xs)) (xa-air-l-dual-push-pairs (cdr xs) (cons (car xs) stk)))
+    (t (xa-air-l-dual-push-pairs (cdr xs) stk))))
 
-;; Single-pass linear gate (early-exiting past 96 list forms) for `-O2` typed-vec dual-entry: non-self-recursive,
-;; compact (<= 96 list forms), and directly accesses a packed vector so guard elimination avoids cloning loop wrappers.
-(def xa-air-l-dual-tvec-ok-p (nm stk nodes has-op)
+;; Single-pass O(N) non-self-recursion gate for `-O2` typed-vec dual-entry (pair-only worklist, skips `quote`):
+;; keeps self-recursive loops on their single checked entry while letting non-recursive multi-guard functions share
+;; one unguarded worker (avoiding duplicated `__fx`/`__air_u` clones and runtime container-guard overhead).
+(def xa-air-l-dual-tvec-ok-p (nm stk)
   (cond
-    ((or (eq stk 'over) (fx> nodes 96)) nil)
-    ((null stk) has-op)
-    ((not (pairp (car stk))) (xa-air-l-dual-tvec-ok-p nm (cdr stk) nodes has-op))
+    ((null stk) t)
+    ((not (pairp (car stk))) (xa-air-l-dual-tvec-ok-p nm (cdr stk)))
     (t
      (let* ((e (car stk)) (hd (car e)) (hs (if (and (symbolp hd) (not (null hd))) (symbol-to-string hd) "")))
        (cond
          ((equal hs nm) nil)
-         ((equal hs "quote") (xa-air-l-dual-tvec-ok-p nm (cdr stk) (fx+ nodes 1) has-op))
-         (t
-          (let ((op-p (or has-op (and (fx>= (len hs) 2)
-                        (xa-set-has hs " i64-vec-ref i64-vec-set u8-vec-ref u8-vec-set u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy f64-vec-ref f64-vec-set i32-vec-ref i32-vec-set f32-vec-ref f32-vec-set at put ")))))
-            (xa-air-l-dual-tvec-ok-p nm (xa-air-l-dual-push-pairs e (cdr stk) (fx- 96 nodes)) (fx+ nodes 1) op-p))))))))
+         ((equal hs "quote") (xa-air-l-dual-tvec-ok-p nm (cdr stk)))
+         (t (xa-air-l-dual-tvec-ok-p nm (xa-air-l-dual-push-pairs e (cdr stk)))))))))
 
 ;; Subset of dual-entry candidate map `dset` whose definitions carry an `f64` parameter or single `f64` return guard.
 (def xa-air-l-dual-f64-dset (defs dset acc)
