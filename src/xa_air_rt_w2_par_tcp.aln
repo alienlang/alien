@@ -1318,7 +1318,9 @@
           (call-void "rt_spin_lock" plk)
           (let-mv ((wsz0 i64) (mfl0 i64)) (call "rt_w2p_pool_nursery_sz")
             ($x9 (nw (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0)
-                 nid (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0) failed 0)
+                 nid (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)
+                 gen0 (shl (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0) 8)
+                 failed 0)
               (while (< nw tgt)
                 ($x9 (blk (sys mmap 0 2228224 3 34 -1 0) ns 0 wsz wsz0 mfl mfl0)
                   (if (or (<= blk 0) (u> blk -4096)) (progn (set! failed 1) (break)))
@@ -1348,7 +1350,7 @@
                         (impl
                           (apple
                             ($x8 (hout (ptr->i64 (alloca 8))
-                                 rc (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_pool_worker_entry") 0 tc hout 0))
+                                 rc (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_pool_worker_entry") (or gen0 (+ nw 1)) tc hout 0))
                               (set! tid
                                 (if (< rc 0)
                                   rc
@@ -1357,11 +1359,11 @@
                                     ($x20 ($x6 hout 0) 1 63))))))
                           (android
                             ($x8 (hout (ptr->i64 (alloca 8))
-                                 rc (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc hout))
+                                 rc (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") (or gen0 (+ nw 1)) tc hout))
                               (set! tid (if (< rc 0) rc ($x6 hout 0)))))
                           (portable
                             (set! tid
-                              (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0))))
+                              (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") (or gen0 (+ nw 1)) blk 2097152 tc 0))))
                         ($x11 (u> tid -4096) (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 nw)
                           (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os))) (sys-void munmap ns wsz)
                           (sys-void munmap blk 2228224) (set! failed 1) (break))
@@ -1390,10 +1392,10 @@
       ($x8 (ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end)
            ks (and (+ ns 3145727) -2097152) nlen (and (- ne ks) -4096) olen (and (- oe os) -4096))
         (if (== ns 0) (ret -1))
-        (if (and (u> ne ks) (> nlen 0)) ($x12 (sys madvise ks nlen 4) (ret -1)))
+        (if (and (!= os 0) (u> ne ks) (> nlen 0)) ($x12 (sys madvise ks nlen 4) (ret -1)))
         (if (and (!= os 0) (u> oe os) (> olen 0)) ($x12 (sys madvise os olen 4) (ret -1)))
         (call-void "rt_w2p_poa_drop" (+ (tc-load base) 69952))
-        (ret gen)))))
+        ($x9 (_dr (call "rt_w1s_slab_pool_op" 2 0 0)) (ret gen))))))
 
 ;; Raw compact cross-thread transfer routine group for w2_par_tcp.
 (def- xa-air-rt-w2p-xfer-raw ()
