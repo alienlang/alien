@@ -1138,7 +1138,7 @@
                     args)))
          (xa-be-x64-mv-post-clear dsts rdsts
            (xa-be-x64-emit-call-rt-opts rdsts a1 loc-map vmap fr valtbl data-map
-             (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size")) st))))
+             (and (not acr-mode) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))) st))))
       ((equal opstr "call.ext")
        (let ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil)))
          (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td st)))
