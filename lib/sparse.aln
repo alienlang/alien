@@ -203,9 +203,9 @@
        (scan-d4-8 ap (fx+ i 8) nr8 (fx+ k 32)))
       (t i)))
 
-  ;; 6-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-5 runs [i, end6)
-  ;; (batches 30 parallel gathers before y stores with <= 12 live XMMs -> 0 spills, exact divisor of 198-row interior runs!).
-  (def- leaf-run5-u6 ((ai i32-vec) (ad f64-vec) (x &f64-vec) (y !f64-vec) (i i64) (end6 i64) (kadj i64)) -> !f64-vec
+  ;; 6-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-5 runs [i, end6) (y FIRST -> __pwf!;
+  ;; batches 30 parallel gathers before y stores with <= 12 live XMMs -> 0 spills, exact divisor of 198-row interior runs!).
+  (def- leaf-run5-u6 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec) (i i64) (end6 i64) (kadj i64)) -> !f64-vec
     (if (fx>= i end6) y
       (let* ((k (fx+ kadj (fx* 5 i)))
              (s0 (d5-row ad ai x k))
@@ -214,32 +214,31 @@
              (s3 (d5-row ad ai x (fx+ k 15)))
              (s4 (d5-row ad ai x (fx+ k 20)))
              (s5 (d5-row ad ai x (fx+ k 25))))
-        (leaf-run5-u6 ai ad x
-                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y i s0)
+        (leaf-run5-u6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y i s0)
                                                                                       (fx+ i 1) s1)
                                                                          (fx+ i 2) s2)
                                                             (fx+ i 3) s3)
                                                (fx+ i 4) s4)
                                   (fx+ i 5) s5)
-                      (fx+ i 6) end6 kadj))))
+                      ai ad x (fx+ i 6) end6 kadj))))
 
-  ;; 2-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-4 runs [i, end2).
-  (def- leaf-run4-u2 ((ai i32-vec) (ad f64-vec) (x &f64-vec) (y !f64-vec) (i i64) (end2 i64) (kadj i64)) -> !f64-vec
+  ;; 2-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-4 runs [i, end2) (y FIRST -> __pwf!).
+  (def- leaf-run4-u2 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec) (i i64) (end2 i64) (kadj i64)) -> !f64-vec
     (if (fx>= i end2) y
       (let* ((k (fx+ kadj (fx* 4 i)))
              (s0 (d4-row ad ai x k))
              (s1 (d4-row ad ai x (fx+ k 4))))
-        (leaf-run4-u2 ai ad x (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) (fx+ i 2) end2 kadj))))
+        (leaf-run4-u2 (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) ai ad x (fx+ i 2) end2 kadj))))
 
   ;; Entry-order left-to-right CSR row dot product for degree > 5 rows (bit-exact with scipy csr_matvec and raw sparse_core).
-  (def- row-dot-gen ((ai i32-vec) (ad f64-vec) (x &f64-vec) (k i64) (end i64) (acc f64)) -> f64
+  (def- row-dot-gen ((ai &i32-vec) (ad &f64-vec) (x &f64-vec) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end)
       acc
       (row-dot-gen ai ad x (fx+ k 1) end (f64+ acc (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k)))))))
 
   ;; 2-accumulator balanced-tree row dot product, an exact copy of sparse_core fast-row-dot2 (the sealed-matrix order
   ;; for rows of more than 5 entries), so validated matrices keep their sparse_core summation bit for bit.
-  (def- row-dot-tree ((ai i32-vec) (ad f64-vec) (x &f64-vec) (k i64) (end i64) (a0 f64) (a1 f64)) -> f64
+  (def- row-dot-tree ((ai &i32-vec) (ad &f64-vec) (x &f64-vec) (k i64) (end i64) (a0 f64) (a1 f64)) -> f64
     (cond
       ((fx<= (fx+ k 16) end)
        (let ((s0 (f64+ (f64+ (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k)))
@@ -304,15 +303,9 @@
         (scan-d5-6 ap e0 (fx- lim 5) ke0)
         e0)))
 
-  ;; End of the verified degree-4 run starting at row i (a multiple of 8 rows past i; i when none) within bounded lim.
-  (def- run4-end ((ap &i32-vec) (i i64) (lim i64) (k0 i64)) -> i64
-    (if (and (fx<= (fx+ i 8) lim) (fx= (i32-vec-ref ap (fx+ i 3)) (fx+ k0 12)) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k0 8)))
-      (scan-d4-8 ap i (fx- lim 7) k0)
-      i))
-
   ;; Fused monotonicity-validating CSR row driver over rows [i, nr) writing y[i - off]: proves indptr monotonicity
   ;; ap[i] <= ... <= ap[nr] == kmax inline with zero separate indptr-monotone pass (caller validated ai[k0..kmax) in [0, nc)).
-  (def- drv ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x &f64-vec) (y !f64-vec)
+  (def- drv ((y !f64-vec) (ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec)
             (i i64) (nr i64) (k0 i64) (kmax i64) (off i64) (tr bool)) -> !f64-vec
     (if (fx>= i nr)
       (if (fx= k0 kmax) y (spmv-err-vec (fx- nr off)))
@@ -328,20 +321,29 @@
                       (lim (if (fx< m nr) m nr))
                       (e2 (run5-end ap i lim k0)))
                  (if (fx> e2 i)
-                   (drv ap ai ad x (leaf-run5-u6 ai ad x y (fx- i off) (fx- e2 off) (fx- k0 (fx* 5 (fx- i off))))
-                        e2 nr (fx+ k0 (fx* 5 (fx- e2 i))) kmax off tr)
-                   (drv ap ai ad x (f64-vec-set y (fx- i off) (d5-row ad ai x k0)) (fx+ i 1) nr k1 kmax off tr))))
+                   (drv (leaf-run5-u6 y ai ad x (fx- i off) (fx- e2 off) (fx- k0 (fx* 5 (fx- i off))))
+                        ap ai ad x e2 nr (fx+ k0 (fx* 5 (fx- e2 i))) kmax off tr)
+                   (drv (f64-vec-set y (fx- i off) (d5-row ad ai x k0)) ap ai ad x (fx+ i 1) nr k1 kmax off tr))))
               ((fx= d 4)
                (let* ((m (fx+ i (fxshr (fx- kmax k0) 2)))
                       (lim (if (fx< m nr) m nr))
-                      (e (if (and (fx<= (fx+ i 8) lim) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k0 8)))
-                           (run4-end ap i lim k0) i)))
-                 (if (fx> e i)
-                   (drv ap ai ad x (leaf-run4-u2 ai ad x y (fx- i off) (fx- e off) (fx- k0 (fxshl (fx- i off) 2)))
-                        e nr (fx+ k0 (fxshl (fx- e i) 2)) kmax off tr)
-                   (drv ap ai ad x (f64-vec-set y (fx- i off) (d4-row ad ai x k0)) (fx+ i 1) nr k1 kmax off tr))))
-              (t (drv ap ai ad x (f64-vec-set y (fx- i off) (row-other ai ad x k0 k1 d tr))
-                      (fx+ i 1) nr k1 kmax off tr))))))))
+                      (e (if (and (fx<= (fx+ i 8) lim)
+                                  (fx= (i32-vec-ref ap (fx+ i 3)) (fx+ k0 12))
+                                  (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k0 8)))
+                           (scan-d4-8 ap i (fx- lim 7) k0)
+                           i)))
+                 (cond
+                   ((fx> e i)
+                    (drv (leaf-run4-u2 y ai ad x (fx- i off) (fx- e off) (fx- k0 (fxshl (fx- i off) 2)))
+                         ap ai ad x e nr (fx+ k0 (fxshl (fx- e i) 2)) kmax off tr))
+                   ((and (fx<= (fx+ i 2) lim) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k0 8)))
+                    (let ((iy (fx- i off)))
+                      (drv (f64-vec-set (f64-vec-set y iy (d4-row ad ai x k0)) (fx+ iy 1) (d4-row ad ai x k1))
+                           ap ai ad x (fx+ i 2) nr (fx+ k0 8) kmax off tr)))
+                   (t
+                    (drv (f64-vec-set y (fx- i off) (d4-row ad ai x k0)) ap ai ad x (fx+ i 1) nr k1 kmax off tr)))))
+              (t (drv (f64-vec-set y (fx- i off) (row-other ai ad x k0 k1 d tr))
+                      ap ai ad x (fx+ i 1) nr k1 kmax off tr))))))))
 
   ;; Binary search for the first row r in [lo, hi] with ap[r] >= target (nnz-balanced strip boundary).
   (def- ap-lb ((ap i32-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -351,9 +353,9 @@
           (ap-lb ap (fx+ mid 1) hi target)
           (ap-lb ap lo mid target)))))
 
-  ;; Copies src[0..cnt) into dst[off..off+cnt) in an affine loop that auto-vectorizes to AVX2.
-  (def- copy-strip! ((src &f64-vec) (dst !f64-vec) (off i64) (k i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt) dst (copy-strip! src (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off (fx+ k 1) cnt)))
+  ;; Copies src[0..cnt) into dst[off..off+cnt) in an affine AVX2 loop (dst FIRST -> __pwf!).
+  (def- copy-strip! ((dst !f64-vec) (off i64) (src &f64-vec) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) dst (copy-strip! (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx+ k 1) cnt)))
 
   ;; Executes one nnz-balanced parallel strip [r0, r1) with fused per-strip indptr monotonicity, 1-pass AVX2 column bounds, and finiteness.
   (def- par-strip-work ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec)
@@ -364,12 +366,12 @@
         (if (and (fx>= k0 0) (fx<= k0 nnz)) (f64-vec-make 0 0.0) (f64-vec-make 1 0.0))
         (let ((k1 (i32-vec-ref ap r1)))
           (if (and (fx>= k0 0) (fx<= k0 k1) (fx<= k1 nnz) (cols-in-range? ai k0 k1 nc))
-            (let ((part (drv ap ai ad x (f64-vec-make cnt 0.0) r0 r1 k0 k1 r0 tr)))
+            (let ((part (drv (f64-vec-make cnt 0.0) ap ai ad x r0 r1 k0 k1 r0 tr)))
               (if (and (fx= (f64-vec-len part) cnt) (sc/vec-finite-p part)) part (f64-vec-make 0 0.0)))
             (f64-vec-make 0 0.0))))))
 
-  ;; Single-barrier 8-way par-let parallel SpMV: tapers the late-starting inline main-thread branch p7 for medium
-  ;; matrices (nnz <= 524,288) so workers and main meet at the join barrier together, staying equal 1/8 for huge matrices.
+  ;; Single-closure 8-strip pmap-vec parallel SpMV with bit-packed (r0<<26)|r1 bounds and parallel pool_decode_par unpack;
+  ;; tapers p7 for medium matrices (nnz <= 524,288) so main and workers converge cleanly, staying equal 1/8 for large matrices.
   (def- run-par8-into ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec) (y !f64-vec)
                        (nr i64) (nc i64) (nnz i64) (tr bool)) -> !f64-vec
     (let* ((med (fx<= nnz 524288))
@@ -379,32 +381,32 @@
            (s40 (ap-lb ap s3 nr (if med (fxshr (fx* 36 nnz) 6) (fxshr (fx* 4 nnz) 3)))) (s4 (if (fx< s40 s3) s3 s40))
            (s50 (ap-lb ap s4 nr (if med (fxshr (fx* 45 nnz) 6) (fxshr (fx* 5 nnz) 3)))) (s5 (if (fx< s50 s4) s4 s50))
            (s60 (ap-lb ap s5 nr (if med (fxshr (fx* 54 nnz) 6) (fxshr (fx* 6 nnz) 3)))) (s6 (if (fx< s60 s5) s5 s60))
-           (s70 (ap-lb ap s6 nr (if med (fxshr (fx* 62 nnz) 6) (fxshr (fx* 7 nnz) 3)))) (s7 (if (fx< s70 s6) s6 s70)))
-      (par-let ((p0 (par-strip-work ap ai ad x 0 s1 nnz nc tr))
-                (p1 (par-strip-work ap ai ad x s1 s2 nnz nc tr))
-                (p2 (par-strip-work ap ai ad x s2 s3 nnz nc tr))
-                (p3 (par-strip-work ap ai ad x s3 s4 nnz nc tr))
-                (p4 (par-strip-work ap ai ad x s4 s5 nnz nc tr))
-                (p5 (par-strip-work ap ai ad x s5 s6 nnz nc tr))
-                (p6 (par-strip-work ap ai ad x s6 s7 nnz nc tr))
-                (p7 (par-strip-work ap ai ad x s7 nr nnz nc tr)))
-        (if (and (fx= (f64-vec-len p0) s1)
-                 (fx= (f64-vec-len p1) (fx- s2 s1))
-                 (fx= (f64-vec-len p2) (fx- s3 s2))
-                 (fx= (f64-vec-len p3) (fx- s4 s3))
-                 (fx= (f64-vec-len p4) (fx- s5 s4))
-                 (fx= (f64-vec-len p5) (fx- s6 s5))
-                 (fx= (f64-vec-len p6) (fx- s7 s6))
-                 (fx= (f64-vec-len p7) (fx- nr s7)))
-          (let* (((y0 !f64-vec) (copy-strip! p0 y 0 0 s1))
-                 ((y1 !f64-vec) (copy-strip! p1 y0 s1 0 (fx- s2 s1)))
-                 ((y2 !f64-vec) (copy-strip! p2 y1 s2 0 (fx- s3 s2)))
-                 ((y3 !f64-vec) (copy-strip! p3 y2 s3 0 (fx- s4 s3)))
-                 ((y4 !f64-vec) (copy-strip! p4 y3 s4 0 (fx- s5 s4)))
-                 ((y5 !f64-vec) (copy-strip! p5 y4 s5 0 (fx- s6 s5)))
-                 ((y6 !f64-vec) (copy-strip! p6 y5 s6 0 (fx- s7 s6))))
-            (copy-strip! p7 y6 s7 0 (fx- nr s7)))
-          (spmv-err-vec nr)))))
+           (s70 (ap-lb ap s6 nr (if med (fxshr (fx* 62 nnz) 6) (fxshr (fx* 7 nnz) 3)))) (s7 (if (fx< s70 s6) s6 s70))
+           (ps (pmap-vec (lambda ((rng i64)) -> f64-vec
+                           (par-strip-work ap ai ad x (fxshr rng 26) (fxand rng 67108863) nnz nc tr))
+                         (vec s1
+                              (fxor (fxshl s1 26) s2) (fxor (fxshl s2 26) s3) (fxor (fxshl s3 26) s4)
+                              (fxor (fxshl s4 26) s5) (fxor (fxshl s5 26) s6) (fxor (fxshl s6 26) s7)
+                              (fxor (fxshl s7 26) nr))))
+           (p0 (vec-ref ps 0)) (p1 (vec-ref ps 1)) (p2 (vec-ref ps 2)) (p3 (vec-ref ps 3))
+           (p4 (vec-ref ps 4)) (p5 (vec-ref ps 5)) (p6 (vec-ref ps 6)) (p7 (vec-ref ps 7)))
+      (if (and (fx= (f64-vec-len p0) s1)
+               (fx= (f64-vec-len p1) (fx- s2 s1))
+               (fx= (f64-vec-len p2) (fx- s3 s2))
+               (fx= (f64-vec-len p3) (fx- s4 s3))
+               (fx= (f64-vec-len p4) (fx- s5 s4))
+               (fx= (f64-vec-len p5) (fx- s6 s5))
+               (fx= (f64-vec-len p6) (fx- s7 s6))
+               (fx= (f64-vec-len p7) (fx- nr s7)))
+        (let* (((y0 !f64-vec) (copy-strip! y 0 p0 0 s1))
+               ((y1 !f64-vec) (copy-strip! y0 s1 p1 0 (fx- s2 s1)))
+               ((y2 !f64-vec) (copy-strip! y1 s2 p2 0 (fx- s3 s2)))
+               ((y3 !f64-vec) (copy-strip! y2 s3 p3 0 (fx- s4 s3)))
+               ((y4 !f64-vec) (copy-strip! y3 s4 p4 0 (fx- s5 s4)))
+               ((y5 !f64-vec) (copy-strip! y4 s5 p5 0 (fx- s6 s5)))
+               ((y6 !f64-vec) (copy-strip! y5 s6 p6 0 (fx- s7 s6))))
+          (copy-strip! y6 s7 p7 0 (fx- nr s7)))
+        (spmv-err-vec nr))))
 
   ;; Fast generic CSR SpMV for nr >= 64 into reusable unique y: validates header in O(1), checks columns in [0, nc)
   ;; via 1-pass AVX2 bitmask + sum, and fuses indptr monotonicity inside drv (zero seal trust for safety);
@@ -419,12 +421,12 @@
                (nnz (f64-vec-len ad))
                (tr (sc/csr-sealed-p a)))
           (if (cols-in-range? ai 0 nnz nc)
-            (let (((y1 !f64-vec) (drv ap ai ad x y 0 nr 0 nnz 0 tr)))
+            (let (((y1 !f64-vec) (drv y ap ai ad x 0 nr 0 nnz 0 tr)))
               (if (and (fx= (f64-vec-len y1) nr) (sc/vec-finite-p y1)) y1 (spmv-err-vec nr)))
             (spmv-err-vec nr)))
         (sc/csr-spmv-into a x y))))
 
-  ;; 8-strip single-barrier par-let generic CSR SpMV into reusable unique y, bit-identical to fast-spmv-into.
+  ;; 8-strip pmap-vec generic CSR SpMV into reusable unique y, bit-identical to fast-spmv-into.
   (def- fast-spmv-par-into ((a sc/CsrMatrix) (x f64-vec) (y !f64-vec)) -> !f64-vec
     (let* ((nr (sc/csrmatrix-nrows a))
            (ad (sc/csrmatrix-data a))
