@@ -665,12 +665,12 @@
                    (or (xa-air-v-has-fact-p (nth 2 e) "fix")
                        (xa-air-v-has-fact-p (nth 2 e) "nogc-imm")))))))
 
-;; Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
-;; Excludes allocating `rt_wasm_*` helpers (`retguard*`, `f64_from_num`, `vref1`, `fbip_f64_vec_set_slow`).
+;; Runtime routines proven not to collect (fail-closed wasm allowlist, `rt_rem_slot`, and AArch64 kit's nogc list).
+;; Allocating or unknown `rt_wasm_*` helpers (`retguard*`, `f64_from_num`, `vref1`, `fbip_f64_vec_set_slow`,
+;; `try_msg`, `leaf_cold`, `gc_scan_fp`, or any future routine) fail closed as GC safepoints.
 (def xa-be-wasm-rt-nogc-p (nm)
-  (or (and (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_")
-           (not (xa-set-has nm
-                  " rt_wasm_retguard rt_wasm_retguard_state rt_wasm_f64_from_num rt_wasm_vref1 rt_wasm_fbip_f64_vec_set_slow ")))
+  (or (xa-set-has nm
+        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_brk_grow rt_wasm_gc_free_probe rt_wasm_gc_unfwd rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_write_all ")
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
