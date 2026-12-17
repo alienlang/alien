@@ -2774,7 +2774,7 @@
                         0 mc0))
                  mc0))
          (rt-all-fns (xa-append-fast rfns own-fns)) (all-air-fns (xa-append-fast ufns rt-all-fns)) (nogc0 (xa-be-wasm-nogc-set all-air-fns))
-         (mc0c (->> mc0b (xa-be-wasm-mput "nogc" nogc0) (xa-be-wasm-mput "nogrow" (xa-be-wasm-nogrow-set all-air-fns))
+         (mc0c (->> mc0b (xa-be-wasm-mput "nogc" nogc0) (xa-be-wasm-mput "nogrow" (let ((ng0 (xa-be-wasm-nogrow-set all-air-fns))) (if (xa-be-wasm-o mc0b "o2") (xa-be-wasm-ng-tag-ret0 ufns ng0) ng0)))
                  (xa-be-wasm-mput "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0)) (xa-be-wasm-mput "rt-safe" (xa-be-wasm-rt-safe-set rt-all-fns))
                  (xa-be-wasm-mput "rt-set" (xa-be-wasm-fn-name-set rt-all-fns (map))) (xa-be-wasm-mput "tsb-need" (xa-be-wasm-tsb-need-set all-air-fns rt-all-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map (xa-be-wasm-o mc0b "compact")))
                  (xa-be-wasm-mput "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map))))
