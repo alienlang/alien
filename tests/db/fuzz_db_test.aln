@@ -724,6 +724,99 @@
          (fx= (gr/graph-edge-count s2 1 'links_to) 1)
          (fx= (gr/graph-edge-count s3 1 'links_to) 0))))
 
+;; Commit count sequential db-exec-txn puts while SI leases remain pinned.
+(def- si-hist-exec-puts ((eng st/DbEngine) (i i64) (end i64)) -> st/DbEngine
+  (if (fx>= i end) eng
+    (let ((r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i 10))))))
+      (match (st/db-exec-txn eng (lambda ((tx st/DbTxn))
+                                   (match (st/db-txn-put tx 1 r)
+                                     ((res/Ok tx1) (res/Ok (cons tx1 i)))
+                                     ((res/Err e) (res/Err e)))))
+        ((res/Ok tup) (si-hist-exec-puts (at tup 0) (fx+ i 1) end))
+        ((res/Err _) eng)))))
+
+;; Commit count sequential SI transactions while an older lease remains pinned.
+(def- si-hist-si-commits ((eng st/DbEngine) (i i64) (end i64)) -> st/DbEngine
+  (if (fx>= i end) eng
+    (let* ((p (st/db-begin-si eng i 100000))
+           (r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i 20))))))
+      (match (st/db-txn-put (cdr p) 1 r)
+        ((res/Err _) (car p))
+        ((res/Ok tx1)
+         (match (st/db-commit-si (car p) tx1 i)
+           ((res/Ok pr) (si-hist-si-commits (car pr) (fx+ i 1) end))
+           ((res/Err _) (car p))))))))
+
+;; Call db-prune-history n times with a stationary watermark to pin the fast-exit against O(H) regressions.
+(def- si-prune-repeat ((eng st/DbEngine) (n i64)) -> st/DbEngine
+  (if (fx<= n 0) eng (si-prune-repeat (st/db-prune-history eng) (fx- n 1))))
+
+;; Regression test for stationary-watermark db-prune-history fast-exit and multi-lease watermark advancement.
+(def- fuzz-si-history-prune () -> bool !io
+  (let* ((sc (dbt/make-tableschema 1 "kv" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+               nil 'full))
+         (e0 (match (st/db-exec-txn (st/db-empty-engine "0123456789abcdef" 0)
+                      (lambda ((tx st/DbTxn))
+                        (match (st/db-txn-create-table tx sc)
+                          ((res/Ok tx1) (res/Ok (cons tx1 0)))
+                          ((res/Err e) (res/Err e)))))
+               ((res/Ok tup) (at tup 0))
+               ((res/Err _) (st/db-empty-engine "0123456789abcdef" 0))))
+         ;; First lease aligns min-retained-tx with current tx-id (1).
+         (p1 (st/db-begin-si e0 100 1000))
+         (e1 (car p1)) (tx1 (cdr p1)) (lid1 (st/dbtxn-lease-id tx1))
+         (align-ok (fx= (st/dbengine-min-retained-tx e1) 1))
+         ;; 50 normal db-exec-txn writes + 50 sequential db-commit-si writes while lid1 stays open.
+         (e2 (si-hist-exec-puts e1 10 60))
+         (p2 (st/db-begin-si e2 100 1000))
+         (e3 (car p2)) (tx2 (cdr p2)) (lid2 (st/dbtxn-lease-id tx2))
+         (e4 (si-hist-si-commits e3 60 110))
+         ;; Stationary watermark keeps all 100 history entries intact so ww-conflict on key 10 still fails closed!
+         (hist-len-ok (and (fx= (st/dbengine-min-retained-tx e4) 1) (fx= (len (st/dbengine-history e4)) 100)))
+         (conflict-ok (match (st/db-txn-put tx1 1 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 999))))
+                        ((res/Ok txc) (match (st/db-commit-si e4 txc 200) ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+                        ((res/Err _) nil)))
+         ;; Disjoint write on tx1 succeeds and drops lid1, advancing watermark to lid2 (tx 51) and pruning 50 entries!
+         (disj-res (match (st/db-txn-put tx1 1 (dbt/make-dbrow 9999 (vec (dbt/DbInt 9999) (dbt/DbInt 1))))
+                     ((res/Ok txd) (st/db-commit-si e4 txd 200))
+                     ((res/Err e) (res/Err e))))
+         (adv-ok (match disj-res
+                   ((res/Ok pr)
+                    (let ((e5 (car pr)))
+                      (and (fx= (st/dbengine-min-retained-tx e5) 51)
+                           (fx= (len (st/dbengine-history e5)) 51)
+                           ;; Releasing lid2 empties leases and clears history completely.
+                           (let ((e6 (st/db-release-lease e5 lid2)))
+                             (and (null (st/dbengine-history e6))
+                                  (fx= (st/dbengine-min-retained-tx e6) (st/dbsnap-tx-id (st/dbengine-snap e6))))))))
+                   ((res/Err _) nil)))
+         ;; Also test db-begin-si and db-prune-history updating min-retained-tx when history is empty on a pre-stamped snap.
+         (pre-snap (st/make-dbsnap "0123456789abcdef" 5 5 (st/dbsnap-tables (st/dbengine-snap e0))
+                                   (st/dbsnap-name-to-id (st/dbengine-snap e0))))
+         (e-pre (st/make-dbengine pre-snap nil 0 (map) 1 nil 0))
+         (pre-align-ok (fx= (st/dbengine-min-retained-tx (car (st/db-begin-si e-pre 100 1000))) 5))
+         (ep1 (st/db-prune-history e-pre))
+         (e-pre-ls (st/make-dbengine pre-snap nil 0 (put (map) 1 (st/make-snaplease 3 999)) 2 nil 0))
+         (ep2 (st/db-prune-history e-pre-ls))
+         (empty-prune-ok (and (fx= (st/dbengine-min-retained-tx ep1) 5) (null (st/dbengine-history ep1))
+                              (fx= (st/dbengine-min-retained-tx ep2) 3) (null (st/dbengine-history ep2))))
+         ;; Also test db-prune-expired advancing watermark when lid1 expires at now=1500.
+         (e-exp (st/db-prune-expired (car (st/db-begin-si e4 1200 1000)) 1500))
+         (exp-ok (and (fx= (st/dbengine-min-retained-tx e-exp) 101) (null (st/dbengine-history e-exp))))
+         ;; Pin stationary-watermark fast-exit: 2000 prunes over a 2000-entry history must stay far faster than building it.
+         (t0 (sys-time-ns))
+         (e-big (si-hist-exec-puts e1 1000 3000))
+         (t1 (sys-time-ns))
+         (e-pr (si-prune-repeat e-big 2000))
+         (t2 (sys-time-ns))
+         (t-build (fx- t1 t0))
+         (t-prune (fx- t2 t1))
+         (fast-prune-ok (and (fx= (len (st/dbengine-history e-pr)) 2000)
+                             (fx= (st/dbengine-min-retained-tx e-pr) 1)
+                             (fx< t-prune (fx* 2 (if (fx> t-build 5000000) t-build 5000000))))))
+    (and align-ok pre-align-ok empty-prune-ok hist-len-ok conflict-ok adv-ok exp-ok fast-prune-ok)))
+
 ;; Execute every deterministic fuzz phase and return zero only when all invariants hold; otherwise exit nonzero via
 ;; tk/finish!.
 (def main () -> i64 (!io !try)
@@ -731,7 +824,7 @@
          (bulk-ok (check "bulk tree deletion and refill" (fuzz-bulk 4283 200)))
          (bin-ok (check "WAL, manifest, checkpoint corruption boundary" (fuzz-binary)))
          (si-ok (check "MVCC FCW-SI schedules and indexes"
-                        (and (fuzz-si-loop 19 200) (fuzz-si-adversarial))))
+                        (and (fuzz-si-loop 19 200) (fuzz-si-adversarial) (fuzz-si-history-prune))))
          (multi-ok (check "multi-table SI differential" (fuzz-multi-si)))
          (sql-snap (sql-snap-loop (base-snap) 0 25))
          (sql-ok (check "SQL rendering and AQL aggregate differential" (fuzz-sql-loop sql-snap 0 200)))
