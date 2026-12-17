@@ -1870,11 +1870,18 @@ function xaBeX64LowerCallOp(ins, ctx, st, opstr, args, dsts, dataMap, locMap, vm
       return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1));
     }
   } else if (al_equal(opstr, "call.rt")) {
-    return xaBeX64MvPostClear(
-      dsts,
-      rdsts,
-      xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+    const td = ((al_len(ctx) > 13n) ? al_vec_ref(ctx, 13n) : null);
+    const flm = al_vec_ref(ctx, 0n);
+    const acrMode = al_or(
+      xaCmodAcrPreemptP(nth(2n, st)),
+      () => (mapp(flm) && (al_bool(flm.has("__acr_b_self")) || al_bool(flm.has("rt_acr_gc_run"))))
     );
+    const a1 = (
+      ((td === null) && (!al_truthy(acrMode)) && al_equal(xaAirVCalleeName(args), "rt_b_sys_time_ns"))
+        ? cons([sym("imm-sym"), "rt_x64_sys_time_ns"], tail(args))
+        : args
+    );
+    return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitCallRt(rdsts, a1, locMap, vmap, fr, valtbl, dataMap, st));
   } else if (al_equal(opstr, "call.ext")) {
     const td = ((al_len(ctx) > 13n) ? al_vec_ref(ctx, 13n) : null);
     return xaBeX64EmitCallExtTd(dsts, args, locMap, vmap, fr, valtbl, dataMap, td, st);
@@ -1885,7 +1892,11 @@ function xaBeX64LowerCallOp(ins, ctx, st, opstr, args, dsts, dataMap, locMap, vm
     return xaBeX64MvPostClear(
       dsts,
       rdsts,
-      xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+      (
+        al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "raw-direct"))
+          ? xaBeX64EmitCallCloRaw(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+          : xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+      )
     );
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));

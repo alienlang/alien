@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 122 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5219,6 +5219,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
       fr,
       xa_be_a64_emit_store_off(al_sym("x"), j, int64_t{29}, off, int64_t{17}, st)
     );
+  }
+}
+
+/// Lower privileged `call.clo` with `raw-direct` attr on AArch64: direct `blr` via closure code slot (vDSO fast path).
+[[nodiscard]] AlVal xa_be_a64_emit_call_clo_raw(auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto valtbl, auto data_map, auto use_cnt_m, auto st) {
+  const auto op_clo = al_head(args);
+  const auto cargs = al_tail(args);
+  if ((xa_list_len(cargs) <= int64_t{8}) &&
+    (xa_list_len(dsts) <= int64_t{1}) &&
+    al_truthy(xa_be_x64_args_all_gpr_p(cargs, valtbl))) {
+    const auto var_p = al_eq(xa_air_v_op_tag(op_clo), al_sym("var"));
+    const auto cp = al_if(al_truthy(var_p), [&]() { return al_list(al_cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))); }, [&]() { return nullptr; });
+    const auto s1 = xa_be_a64_emit_fixed_args_setup(cargs, cp, valtbl, loc_map, vmap, fr, data_map, st);
+    const auto s2 = al_if(al_truthy(var_p), [&]() { return s1; }, [&]() { return xa_be_a64_load_op_gpr(op_clo, int64_t{9}, loc_map, vmap, fr, nullptr, data_map, s1); });
+    return xa_be_a64_emit_recv_results_ex(
+      dsts,
+      loc_map,
+      vmap,
+      fr,
+      use_cnt_m,
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = s2;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("ldur-x"), int64_t{16}, int64_t{9}, int64_t{4}), _x_th_1);
+        return xa_be_a64_emit(al_list(al_sym("blr"), int64_t{16}), _x_th_2);
+      }()
+    );
+  } else {
+    throw std::runtime_error(al_str("xa-be-a64: raw-direct call.clo requires <=8 GPR args and <=1 result"));
   }
 }
 

@@ -1711,13 +1711,23 @@ private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffi
             t2b
         }
     }
+    val t2c1 = run {
+        if (usesJitP != null ||
+            (xaSbHasP("rt_x64_u8_copy_avx512", refM)) != null ||
+            (xaSbHasP("rt_x64_u8_copy_fast", refM)) != null ||
+            (xaSbHasP("rt_w1f_u8_copy_fast", refM)) != null) {
+            xaRtX64U8CopyAvx512Onto(t2c0)
+        } else {
+            t2c0
+        }
+    }
     val t2c = run {
         if (usesJitP != null ||
             (xaSbHasP("rt_x64_detect_sse41", refM)) != null ||
             (xaSbHasP("rt_x64_detect_sha_ni", refM)) != null) {
-            xaRtX64DetectSse41Onto(t2c0)
+            xaRtX64DetectSse41Onto(t2c1)
         } else {
-            t2c0
+            t2c1
         }
     }
     val t3 = run {

@@ -2281,6 +2281,9 @@ fun xavAmirRtNhrSafeP(tgt: String, strictNoalloc: XaiStrSet): Boolean {
         !(tgt == "rt_w1d_vec_writable") &&
         !(tgt == "rt_w1d_strbuf_writable") &&
         !(tgt == "rt_x64_wr_slow") &&
+        !(tgt == "rt_w1f_u8_copy_fast") &&
+        !(tgt == "rt_x64_u8_copy_fast") &&
+        !(tgt == "rt_x64_u8_copy_avx512") &&
         !(tgt == "rt_w1d_hash_seed") &&
         !(tgt == "rt_b_fx_sub_v") &&
         !(tgt == "rt_b_equal") &&

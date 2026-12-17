@@ -2590,7 +2590,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_or(
       xa_air_v_has_attr_p(attrs, "mod-local"),
       [&]() -> AlVal {
-        return (!(al_is_null(xa_air_v_get_attr(attrs, "ipa-owner"))));
+        return al_or(
+          xa_air_v_has_attr_p(attrs, "closed-world"),
+          [&]() -> AlVal {
+            return (!(al_is_null(xa_air_v_get_attr(attrs, "ipa-owner"))));
+          }
+        );
       }
     ),
     [&]() -> AlVal {

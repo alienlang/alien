@@ -2781,7 +2781,12 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, f
     elif (al_equal(opstr, "l.tc.load") or al_equal(opstr, "l.tc.store")):
         return xa_air_v_check_tc_op(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, priv_p, fn_name, blk_name, xa_air_inst_src(inst), errs)
     elif al_truthy(xa_air_v_extra_typing_op_p(opstr)):
-        if al_truthy(xa_air_v_extra_typing_p(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, data_map, fn_map)):
+        if (al_truthy(xa_air_v_extra_typing_p(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, data_map, fn_map)) and
+            ((not al_equal(opstr, "call.clo")) or
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(inst), "raw-direct"))) or
+                (al_truthy(priv_p) and
+                    (xa_list_len(tail(xa_air_inst_args(inst))) <= 6) and
+                    (xa_list_len(xa_air_inst_dsts(inst)) <= 1)))):
             if al_truthy(xa_air_v_any_call_op_p(opstr)):
                 return xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
             else:

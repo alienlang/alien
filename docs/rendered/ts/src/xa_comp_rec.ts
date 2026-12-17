@@ -5118,9 +5118,11 @@ function xaBeX64SwFtProPureP(xs: unknown): unknown {
 }
 
 // local
-function xaBeX64SwFtInstOkP(ins: unknown): unknown {
+function xaBeX64SwFtInstOkP(ins: unknown, extP: unknown): unknown {
   const op = head(ins);
-  if ((((op === 3n) || (op === 136n)) && (xaListLen(ins) === 4n))) {
+  if ((al_truthy(extP) && al_equal(ins, [9n, "rt_x64_wr_slow"]))) {
+    return true;
+  } else if ((((op === 3n) || (op === 136n)) && (xaListLen(ins) === 4n))) {
     const b = nth(1n, ins);
     const d = nth(2n, ins);
     const src = nth(3n, ins);
@@ -5150,7 +5152,10 @@ function xaBeX64SwFtInstOkP(ins: unknown): unknown {
     const pi = xaBeX64SwPureInfo(ins, null);
     return (
       al_bool((!(pi === null))) &&
-      (al_bool(((head(pi) & 61496n) === 0n)) && al_bool(((tail(pi) & 61496n) === 0n)))
+      (
+        al_bool(((head(pi) & (al_truthy(extP) ? 49208n : 61496n)) === 0n)) &&
+        al_bool(((tail(pi) & 61496n) === 0n))
+      )
     );
   }
 }
@@ -5222,51 +5227,70 @@ function xaBeX64SwFtSkipEpi(xs: unknown, nrest: unknown): unknown {
   }
 }
 
-/** True when neither `lslow` nor any `ft-br` target in `xs` points to a label inside `pfx-lbls`. */
+/** True when every external `ft-br` target in `xs` (not in `pfx-lbls`) exists in `tails` with dead flags on entry. */
 // local
-function xaBeX64SwFtBrsOutsideP(xs: unknown, lslow: unknown, pfxLbls: unknown): unknown {
-  if (pfxLbls.has(lslow)) {
-    return null;
-  } else if ((xs === null)) {
+function xaBeX64SwFtExtOkP(xs: unknown, pfxLbls: unknown, tails: unknown): unknown {
+  if ((xs === null)) {
     return true;
-  } else if ((al_eq(head(head(xs)), sym("ft-br")) && pfxLbls.has(nth(2n, head(xs))))) {
-    return null;
+  } else if (al_eq(head(head(xs)), sym("ft-br"))) {
+    const tgt = nth(2n, head(xs));
+    if (pfxLbls.has(tgt)) {
+      return xaBeX64SwFtExtOkP(tail(xs), pfxLbls, tails);
+    } else {
+      const tt = (tails.get(tgt) ?? null);
+      return (
+        (!(tt === null))
+          ? (
+            al_truthy(xaBeX64SwFtFlagsDeadP(tt, tails, 4n))
+              ? xaBeX64SwFtExtOkP(tail(xs), pfxLbls, tails)
+              : null
+          )
+          : null
+      );
+    }
   } else {
-    return xaBeX64SwFtBrsOutsideP(tail(xs), lslow, pfxLbls);
+    return xaBeX64SwFtExtOkP(tail(xs), pfxLbls, tails);
   }
 }
 
 // local
-function xaBeX64SwFtScan(xs: unknown, k: unknown, tails: unknown, pfxAcc: unknown, pfxLbls: unknown): unknown {
-  if (((xs === null) || (k >= 32n))) {
+function xaBeX64SwFtScan(xs: unknown, k: unknown, tails: unknown, pfxAcc: unknown, pfxLbls: unknown, extP: unknown): unknown {
+  if (((xs === null) || (k >= (al_truthy(extP) ? 96n : 32n)))) {
     return null;
   } else {
     const ins = head(xs);
     const r1 = tail(xs);
     const op = head(ins);
-    if (((op === 0n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
-      return xaBeX64SwFtScan(r1, k, tails, cons(ins, pfxAcc), mapPut(pfxLbls, nth(1n, ins), true));
+    const hasMv0 = (al_truthy(extP) ? (al_bool((k > 0n)) && al_equal(ins, [150n, 224n, 0n])) : null);
+    const epi0 = ((al_truthy(extP) && (k > 0n)) ? xaBeX64SwFtSkipEpi((al_truthy(hasMv0) ? r1 : xs), 0n) : null);
+    if (((!(epi0 === null)) &&
+      al_truthy(xaBeX64SwFtNoRefP(epi0, pfxLbls)) &&
+      al_truthy(xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)))) {
+      return [reverse(pfxAcc), null, null, epi0, hasMv0, pfxLbls];
+    } else if (((op === 0n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      return xaBeX64SwFtScan(r1, k, tails, cons(ins, pfxAcc), mapPut(pfxLbls, nth(1n, ins), true), extP);
     } else if (((op === 5n) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
       const tgt = nth(2n, ins);
       const hasLbl = (pairp(r1) && al_bool((head(head(r1)) === 0n)));
       const e0 = (al_truthy(hasLbl) ? tail(r1) : r1);
       const hasMv = (pairp(e0) && al_equal(head(e0), [150n, 224n, 0n]));
-      const epiIn = (al_truthy(hasMv) ? tail(e0) : e0);
-      const remAfterEpi = xaBeX64SwFtSkipEpi(epiIn, 0n);
+      const remAfterEpi = xaBeX64SwFtSkipEpi((al_truthy(hasMv) ? tail(e0) : e0), 0n);
       const ttail = (tails.get(tgt) ?? null);
-      if (((!(remAfterEpi === null)) &&
+      if (pfxLbls.has(tgt)) {
+        return null;
+      } else if (((!(remAfterEpi === null)) &&
         (!(ttail === null)) &&
         al_truthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4n)) &&
         al_truthy(xaBeX64SwFtNoRefP((al_truthy(hasLbl) ? r1 : remAfterEpi), pfxLbls)) &&
-        al_truthy(xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls)))) {
-        return [reverse(pfxAcc), nth(1n, ins), tgt, (al_truthy(hasLbl) ? r1 : remAfterEpi), hasMv];
-      } else if (((!(ttail === null)) && al_truthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4n)))) {
-        return xaBeX64SwFtScan(r1, al_wrap((k + 1n)), tails, cons([sym("ft-br"), nth(1n, ins), tgt], pfxAcc), pfxLbls);
+        al_truthy(xaBeX64SwFtExtOkP(pfxAcc, pfxLbls, tails)))) {
+        return [reverse(pfxAcc), nth(1n, ins), tgt, (al_truthy(hasLbl) ? r1 : remAfterEpi), hasMv, pfxLbls];
+      } else if (((!(ttail === null)) && (al_truthy(extP) || al_truthy(xaBeX64SwFtFlagsDeadP(ttail, tails, 4n))))) {
+        return xaBeX64SwFtScan(r1, al_wrap((k + 1n)), tails, cons([sym("ft-br"), nth(1n, ins), tgt], pfxAcc), pfxLbls, extP);
       } else {
         return null;
       }
-    } else if (al_truthy(xaBeX64SwFtInstOkP(ins))) {
-      return xaBeX64SwFtScan(r1, al_wrap((k + 1n)), tails, cons(ins, pfxAcc), pfxLbls);
+    } else if (al_truthy(xaBeX64SwFtInstOkP(ins, extP))) {
+      return xaBeX64SwFtScan(r1, al_wrap((k + 1n)), tails, cons(ins, pfxAcc), pfxLbls, extP);
     } else {
       return null;
     }
@@ -5274,55 +5298,97 @@ function xaBeX64SwFtScan(xs: unknown, k: unknown, tails: unknown, pfxAcc: unknow
 }
 
 // local
-function xaBeX64SwFtEmit(xs: unknown, pro: unknown, cmod: unknown, pfxAcc: unknown, stubsAcc: unknown): unknown {
+function xaBeX64SwFtEmit(xs: unknown, pro: unknown, pfxLbls: unknown, cmod: unknown, pfxAcc: unknown, stubsAcc: unknown, seenM: unknown): unknown {
   if ((xs === null)) {
     return [reverse(pfxAcc), stubsAcc, cmod];
   } else {
     const ins = head(xs);
     if (al_eq(head(ins), sym("ft-br"))) {
-      const lp = xaCmodLabel(".Lswf_", cmod);
-      const slbl = head(lp);
-      const st1 = cons([7n, nth(2n, ins)], xaRevPrepend(pro, cons([0n, slbl], stubsAcc)));
-      return xaBeX64SwFtEmit(tail(xs), pro, tail(lp), cons([5n, nth(1n, ins), slbl], pfxAcc), st1);
+      const tgt = nth(2n, ins);
+      if (pfxLbls.has(tgt)) {
+        return xaBeX64SwFtEmit(tail(xs), pro, pfxLbls, cmod, cons([5n, nth(1n, ins), tgt], pfxAcc), stubsAcc, seenM);
+      } else if (stringp((seenM.get(tgt) ?? null))) {
+        return xaBeX64SwFtEmit(tail(xs), pro, pfxLbls, cmod, cons([5n, nth(1n, ins), (seenM.get(tgt) ?? null)], pfxAcc), stubsAcc, seenM);
+      } else {
+        const lp = xaCmodLabel(".Lswf_", cmod);
+        const slbl = head(lp);
+        const st1 = cons([7n, tgt], xaRevPrepend(pro, cons([0n, slbl], stubsAcc)));
+        return xaBeX64SwFtEmit(tail(xs), pro, pfxLbls, tail(lp), cons([5n, nth(1n, ins), slbl], pfxAcc), st1, mapPut(seenM, tgt, slbl));
+      }
     } else {
-      return xaBeX64SwFtEmit(tail(xs), pro, cmod, cons(ins, pfxAcc), stubsAcc);
+      return xaBeX64SwFtEmit(tail(xs), pro, pfxLbls, cmod, cons(ins, pfxAcc), stubsAcc, seenM);
     }
   }
 }
 
 export function xaBeX64SwFallthroughRet(ir: unknown, prePro: unknown, pro: unknown, rest: unknown, fr: unknown, spillM: unknown, cmod: unknown): unknown {
-  if ((al_truthy(xaBeX64FrCountedP(fr)) ||
+  const win64P = ((!(cmod === null)) ? xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) : null);
+  const rtP = (
+    pairp(prePro)
+      ? (
+        pairp(head(prePro))
+          ? (
+            (head(head(prePro)) === 0n)
+              ? (stringp(nth(1n, head(prePro))) ? stringEqAt(nth(1n, head(prePro)), 0n, "rt_") : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const extP = (
+    (!(cmod === null))
+      ? (
+        al_truthy(xaCmodO2P(cmod))
+          ? (
+            al_bool((!al_truthy(xaCmodOptSizeP(cmod)))) &&
+            (al_bool((!al_truthy(win64P))) && al_bool((!al_truthy(rtP))))
+          )
+          : null
+      )
+      : null
+  );
+  if ((((!al_truthy(extP)) && al_truthy(xaBeX64FrCountedP(fr))) ||
     (!(spillM === 0n)) ||
     (xaListLen(pro) > 16n) ||
     (!al_truthy(xaBeX64SwFtProPureP(pro))))) {
     return cons(ir, cmod);
   } else {
     const tails = xaBeX64SwLocalTails(rest, new Map());
-    const sc = xaBeX64SwFtScan(rest, 0n, tails, null, new Map());
+    const sc = xaBeX64SwFtScan(rest, 0n, tails, null, new Map(), extP);
     if ((sc === null)) {
       return cons(ir, cmod);
     } else {
-      const em = xaBeX64SwFtEmit(nth(0n, sc), pro, cmod, null, null);
+      const em = xaBeX64SwFtEmit(nth(0n, sc), pro, nth(5n, sc), cmod, null, null, new Map());
       const pfx = nth(0n, em);
       const stubs = reverse(nth(1n, em));
       const cmod1 = nth(2n, em);
-      const win64P = ((!(cmod === null)) ? xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) : null);
-      if ((al_truthy(win64P) && (!(stubs === null)))) {
+      const cc = nth(1n, sc);
+      if (((al_truthy(win64P) && (!(stubs === null))) ||
+        (al_truthy(xaBeX64FrCountedP(fr)) && (stubs === null) && (cc === null)))) {
         return cons(ir, cmod);
       } else {
-        const cc = nth(1n, sc);
         const lslow = nth(2n, sc);
         const rem = nth(3n, sc);
         const hasMv = nth(4n, sc);
-        const lp = xaCmodLabel(".Lswp_", cmod1);
-        const plbl = head(lp);
-        const cmod2 = tail(lp);
-        const fallOk = (pairp(rem) && al_equal(head(rem), [0n, lslow]));
-        const slowHdr = (al_truthy(fallOk) ? cons([0n, plbl], pro) : xaAppendFast(cons([0n, plbl], pro), [[7n, lslow]]));
-        const retSeq = (al_truthy(hasMv) ? [[5n, cc, plbl], [150n, 224n, 0n], [21n]] : [[5n, cc, plbl], [21n]]);
         const tail1 = ((stubs === null) ? rem : xaAppendFast(rem, stubs));
-        const ir1 = xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1))));
-        return cons(ir1, cmod2);
+        if ((cc === null)) {
+          const retSeq = (al_truthy(hasMv) ? [[150n, 224n, 0n], [21n]] : [[21n]]);
+          return cons(xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, tail1))), cmod1);
+        } else {
+          const lp = xaCmodLabel(".Lswp_", cmod1);
+          const plbl = head(lp);
+          const slowHdr = (
+            (pairp(rem) && al_equal(head(rem), [0n, lslow]))
+              ? cons([0n, plbl], pro)
+              : xaAppendFast(cons([0n, plbl], pro), [[7n, lslow]])
+          );
+          const retSeq = (al_truthy(hasMv) ? [[5n, cc, plbl], [150n, 224n, 0n], [21n]] : [[5n, cc, plbl], [21n]]);
+          return cons(
+            xaAppendFast(prePro, xaAppendFast(pfx, xaAppendFast(retSeq, xaAppendFast(slowHdr, tail1)))),
+            tail(lp)
+          );
+        }
       }
     }
   }

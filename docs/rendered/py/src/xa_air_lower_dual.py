@@ -537,8 +537,21 @@ def xa_air_l_dual_cand_p(d, locals, exports, fn_sigs, cmod, tfn):
                             if al_truthy(al_or(
                                 xa_air_l_dual_f64_p(nth(6, d)),
                                 lambda: (
-                                    al_equal(nth(2, d), 1) and
-                                    (pairp(rg) and (al_bool((tail(rg) is None)) and al_equal(head(rg), "f64")))
+                                    True
+                                    if (al_equal(nth(2, d), 1) and pairp(rg) and (tail(rg) is None) and al_equal(head(rg), "f64"))
+                                    else (
+                                        (
+                                            (
+                                                al_bool((not al_truthy(xa_air_l_dual_self_rec_p(nm, [nth(4, d)]))))
+                                                if al_truthy(xa_air_l_dual_tvec_p(nth(6, d), 0, None))
+                                                else None
+                                            )
+                                            if (not al_truthy(xa_cmod_opt_size_p(cmod)))
+                                            else None
+                                        )
+                                        if al_truthy(xa_cmod_o2_p(cmod))
+                                        else None
+                                    )
                                 )
                             ))
                             else None
@@ -791,7 +804,7 @@ def xa_air_w13b_mark_worker_sig(sig, kind):
         nth(2, sig),
         nth(3, sig),
         nth(4, sig),
-        nth(5, sig),
+        xa_air_l_nth_or_nil(sig, 5),
         sym("w13b-worker"),
         kind
     ]
@@ -878,7 +891,11 @@ def xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn):
         fn_sigs
     )
     fs = xa_air_l_dual_demote_t2_tails(defs, fs0, xa_air_l_dual_t1_cap(cmod))
-    duals = xa_air_l_dual_chosen(map_keys(live), fs, {})
+    duals = xa_air_l_dual_chosen(map_keys(live), fs, ctx, (
+        xa_air_l_dual_guards_map(defs, {})
+        if (al_truthy(xa_cmod_o2_p(cmod)) and (not al_truthy(xa_cmod_opt_size_p(cmod))))
+        else None
+    ), cmod, {})
     wctx = xa_air_l_dual_ctx(ctx, xa_air_l_dual_filter(map_keys(eu), duals, None, {}), {}, {})
     rdefs = xa_cwh_apply_defs(
         xa_air_l_cw_rewrite_defs(defs, wctx, tail(sr), cmod, tfn, None),
@@ -928,13 +945,22 @@ def xa_air_l_dual_tail_reach(ks, tm, seen):
         cs = xa_sb_get_val(head(ks), tm)
         return xa_air_l_dual_tail_reach((tail(ks) if (cs is None) else xa_append_fast(map_keys(cs), tail(ks))), tm, xa_sb_put(head(ks), True, seen))
 
-# The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+# The names among `ks` given a raw position in `fs`, or (under `-O2` non-`-Os`) >=2 proven guarded parameters in `ctx`.
 # local
-def xa_air_l_dual_chosen(ks, fs, acc):
+def xa_air_l_dual_chosen(ks, fs, ctx, gmap, cmod, acc):
     if (ks is None):
         return acc
     else:
-        return xa_air_l_dual_chosen(tail(ks), fs, (acc if (xa_air_l_rcc_of(head(ks), fs) is None) else xa_sb_put(head(ks), True, acc)))
+        nm = head(ks)
+        return xa_air_l_dual_chosen(tail(ks), fs, ctx, gmap, cmod, (
+            xa_sb_put(nm, True, acc)
+            if ((not (xa_air_l_rcc_of(nm, fs) is None)) or
+                (al_truthy(xa_cmod_o2_p(cmod)) and
+                    (not al_truthy(xa_cmod_opt_size_p(cmod))) and
+                    (not (gmap is None)) and
+                    al_truthy(xa_air_l_dual_nproven_p(xa_sb_get_val(nm, gmap), xa_sb_get_val(nm, ctx[2]), 0))))
+            else acc
+        ))
 
 # Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 # to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).

@@ -4367,13 +4367,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if (al_truthy(xa_air_v_extra_typing_op_p(opstr))) {
     if (al_truthy(xa_air_v_extra_typing_p(
-      opstr,
-      xa_air_inst_args(inst),
-      xa_air_inst_dsts(inst),
-      valtbl,
-      data_map,
-      fn_map
-    ))) {
+        opstr,
+        xa_air_inst_args(inst),
+        xa_air_inst_dsts(inst),
+        valtbl,
+        data_map,
+        fn_map
+      )) &&
+      ((!(al_equal(opstr, "call.clo"))) ||
+        (!(al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(inst), "raw-direct")))) ||
+        (al_truthy(priv_p) &&
+          (xa_list_len(al_tail(xa_air_inst_args(inst))) <= int64_t{6}) &&
+          (xa_list_len(xa_air_inst_dsts(inst)) <= int64_t{1})))) {
       if (al_truthy(xa_air_v_any_call_op_p(opstr))) {
         return xa_air_v_check_inst_typing_sys(
           inst,

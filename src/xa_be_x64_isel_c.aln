@@ -1129,8 +1129,15 @@
            (xa-be-x64-emit-recv-exact rdsts loc-map vmap fr st1)
            (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))))
       ((equal opstr "call.rt")
-       (xa-be-x64-mv-post-clear dsts rdsts
-         (xa-be-x64-emit-call-rt rdsts args loc-map vmap fr valtbl data-map st)))
+       (let* ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil))
+              (flm (vec-ref ctx 0))
+              (acr-mode (or (xa-cmod-acr-preempt-p (nth 2 st))
+                            (and (mapp flm) (or (has flm "__acr_b_self") (has flm "rt_acr_gc_run")))))
+              (a1 (if (and (null td) (not acr-mode) (equal (xa-air-v-callee-name args) "rt_b_sys_time_ns"))
+                    (cons (list 'imm-sym "rt_x64_sys_time_ns") (cdr args))
+                    args)))
+         (xa-be-x64-mv-post-clear dsts rdsts
+           (xa-be-x64-emit-call-rt rdsts a1 loc-map vmap fr valtbl data-map st))))
       ((equal opstr "call.ext")
        (let ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil)))
          (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td st)))
@@ -1139,7 +1146,9 @@
          (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map td st)))
       ((equal opstr "call.clo")
        (xa-be-x64-mv-post-clear dsts rdsts
-         (xa-be-x64-emit-call-clo rdsts args loc-map vmap fr valtbl data-map st)))
+         (if (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "raw-direct")
+           (xa-be-x64-emit-call-clo-raw rdsts args loc-map vmap fr valtbl data-map st)
+           (xa-be-x64-emit-call-clo rdsts args loc-map vmap fr valtbl data-map st))))
       (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
 )
 

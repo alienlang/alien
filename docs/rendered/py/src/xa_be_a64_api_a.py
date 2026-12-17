@@ -1607,7 +1607,10 @@ def xa_air_ipa_svnm_cand_p(fn):
         )
         if al_truthy(al_or(
             xa_air_v_has_attr_p(attrs, "mod-local"),
-            lambda: al_bool((not (xa_air_v_get_attr(attrs, "ipa-owner") is None)))
+            lambda: al_or(
+                xa_air_v_has_attr_p(attrs, "closed-world"),
+                lambda: al_bool((not (xa_air_v_get_attr(attrs, "ipa-owner") is None)))
+            )
         ))
         else None
     )

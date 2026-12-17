@@ -2312,6 +2312,9 @@ xav_amir_rt_nhr_safe_p(Tgt, StrictNoalloc) ->
                         (not (Tgt =:= "rt_w1d_vec_writable")) andalso
                         (not (Tgt =:= "rt_w1d_strbuf_writable")) andalso
                         (not (Tgt =:= "rt_x64_wr_slow")) andalso
+                        (not (Tgt =:= "rt_w1f_u8_copy_fast")) andalso
+                        (not (Tgt =:= "rt_x64_u8_copy_fast")) andalso
+                        (not (Tgt =:= "rt_x64_u8_copy_avx512")) andalso
                         (not (Tgt =:= "rt_w1d_hash_seed")) andalso
                         (not (Tgt =:= "rt_b_fx_sub_v")) andalso
                         (not (Tgt =:= "rt_b_equal")) andalso

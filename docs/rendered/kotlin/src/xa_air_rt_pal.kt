@@ -3797,7 +3797,32 @@ private fun xaAirRtPalVdsoClock(): Any? {
                 listOf(
                     "\$x9",
                     listOf("fn", listOf("call", "rt_pal_vdso_lookup", listOf("call", "rt_pal_vdso_ehdr"))),
-                    listOf("store-rel", "i64", listOf("i64->ptr", "entry"), 0L, listOf("\$x13", "fn", -2L, "fn")),
+                    listOf(
+                        "let",
+                        listOf(listOf("pub", "i64", listOf("\$x13", "fn", -2L, "fn"))),
+                        listOf("store-rel", "i64", listOf("i64->ptr", "entry"), 0L, "pub"),
+                        listOf(
+                            "impl",
+                            listOf(
+                                "static",
+                                listOf(
+                                    "impl",
+                                    listOf(
+                                        "x86-64",
+                                        listOf(
+                                            "store-rel",
+                                            "i64",
+                                            listOf("i64->ptr", listOf("sym-addr", "rt_vdso_clock_fn")),
+                                            0L,
+                                            "pub"
+                                        )
+                                    ),
+                                    listOf("portable", listOf("progn"))
+                                )
+                            ),
+                            listOf("portable", listOf("progn"))
+                        )
+                    ),
                     listOf("ret", "fn")
                 )
             )
@@ -3863,7 +3888,7 @@ private fun xaAirRtPalVdsoClock(): Any? {
                                             listOf(
                                                 "val->i64",
                                                 listOf(
-                                                    "call-clo",
+                                                    "call-clo-raw",
                                                     listOf("i64->val", listOf("or", "clo", 4L)),
                                                     listOf("i64->val", "clk"),
                                                     listOf("i64->val", "ts_i")
@@ -3888,7 +3913,12 @@ private fun xaAirRtPalVdsoClock(): Any? {
             null,
             "->",
             listOf("val"),
-            listOf("call-void", "rt_w1s_chk_cap", 1L),
+            listOf("attrs", "noguard", "sv-nomv"),
+            listOf(
+                "if",
+                listOf("==", listOf("tc-load", "sandbox"), 2L),
+                listOf("call-void", "rt_w1s_chk_cap", 1L)
+            ),
             listOf(
                 "let",
                 listOf(listOf("tot", "i64", 0L)),
@@ -3908,6 +3938,14 @@ private fun xaAirRtPalVdsoClock(): Any? {
                             listOf(
                                 "\$x9",
                                 listOf("sec", listOf("\$x6", "ts-i", 0L), "ns", listOf("\$x6", "ts-i", 8L)),
+                                listOf(
+                                    "if",
+                                    listOf("and", listOf("u<", "sec", 1152921504L), listOf("u<", "ns", 1000000000L)),
+                                    listOf(
+                                        "ret",
+                                        listOf("fix-word", listOf("shl", listOf("+", listOf("*", "sec", 1000000000L), "ns"), 3L))
+                                    )
+                                ),
                                 listOf(
                                     "if",
                                     listOf(

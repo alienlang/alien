@@ -1861,10 +1861,23 @@ pub fn xa_be_x64_lower_call_op(ins: Val, ctx: Val, st: Val, opstr: Val, args: Va
             xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_recv_results(rdsts, loc_map, vmap, fr, st1))
         }
     } else if (opstr == "call.rt") {
+        let td = (if (ctx.len() > 13) { ctx[13] } else { None });
+        let flm = ctx[0];
+        let acr_mode = al_or(
+            xa_cmod_acr_preempt_p(nth(2, st)),
+            || (mapp(flm) && (flm.contains_key("__acr_b_self") || flm.contains_key("rt_acr_gc_run")))
+        );
+        let a1 = if (td.is_none() &&
+                (!al_truthy(&(acr_mode))) &&
+                (xa_air_v_callee_name(args) == "rt_b_sys_time_ns")) {
+            cons(vec![sym("imm-sym"), "rt_x64_sys_time_ns"], tail(args))
+        } else {
+            args
+        };
         xa_be_x64_mv_post_clear(
             dsts,
             rdsts,
-            xa_be_x64_emit_call_rt(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            xa_be_x64_emit_call_rt(rdsts, a1, loc_map, vmap, fr, valtbl, data_map, st)
         )
     } else if (opstr == "call.ext") {
         let td = (if (ctx.len() > 13) { ctx[13] } else { None });
@@ -1876,7 +1889,11 @@ pub fn xa_be_x64_lower_call_op(ins: Val, ctx: Val, st: Val, opstr: Val, args: Va
         xa_be_x64_mv_post_clear(
             dsts,
             rdsts,
-            xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            if al_truthy(&(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "raw-direct"))) {
+                xa_be_x64_emit_call_clo_raw(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            } else {
+                xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            }
         )
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));

@@ -5126,29 +5126,8 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                                     true -> xa_air_h2l_emit_packed_set_direct(Ek, Args, Dst, St0);
                                                     false -> xa_air_h2l_emit_packed_set(Ek, Args, Kv, Ki, Kx, Dst, St0)
                                                 end;
-                                                false -> case ((not al_truthy(xa_air_h2l_st_sz_p(St0))) andalso
-                                                    (not (Dst =:= nil orelse Dst =:= [])) andalso
-                                                    (xa_word_u8set_width(Cname) > 0) andalso
-                                                    (xa_list_len(Args) =:= 4) andalso
-                                                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                                                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                                                    (xa_air_v_op_type(al_nth(3, Args), Valtbl) =:= "val")) of
-                                                    true -> W = xa_word_u8set_width(Cname),
-                                                    Kv_1 = xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "u8-vec"),
-                                                    Ck = xa_air_h2l_const_nonneg_idx(
-                                                        al_nth(2, Args),
-                                                        nil,
-                                                        xa_air_h2l_const_fixnum(al_nth(2, Args), Valtbl, Blocks),
-                                                        268435450
-                                                    ),
-                                                    Ki_1 = case (not (Ck =:= nil orelse Ck =:= [])) of
-                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                        _ ->
-                                                            xa_air_h2l_arg_fix_p(2, Ak2, OrigArgs, Args, Kmap, Valtbl, Blocks)
-                                                    end,
-                                                    Kx_1 = xa_air_h2l_arg_fix_p(3, nil, OrigArgs, Args, Kmap, Valtbl, Blocks),
-                                                    xa_air_h2l_word_emit_u8set(W, Args, Kv_1, Ki_1, Kx_1, Ck, Dst, St0);
+                                                false -> case al_truthy(xa_air_h2l_word_u8mut_p(Cname, Args, Valtbl, Dst, St0)) of
+                                                    true -> xa_air_h2l_word_emit_u8mut(Cname, Args, OrigArgs, Ak1, Ak2, Kmap, Valtbl, Blocks, Dst, St0);
                                                     false -> case ((not al_truthy(xa_air_h2l_st_sz_p(St0))) andalso
                                                         (Cname =:= "rt_fbip_strbuf_push_byte") andalso
                                                         (not (Dst =:= nil orelse Dst =:= [])) andalso

@@ -3225,7 +3225,12 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap 
 			errs,
 		)
 	} else if alTruthy(xaAirVExtraTypingOpP(opstr)) {
-		if alTruthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) {
+		if (alTruthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) &&
+			((!(alEqual(opstr, "call.clo"))) ||
+				(!(alTruthy(xaAirVHasAttrP(xaAirInstAttrs(inst), "raw-direct")))) ||
+				(alTruthy(privP) &&
+					(xaListLen(alTail(xaAirInstArgs(inst))) <= 6) &&
+					(xaListLen(xaAirInstDsts(inst)) <= 1)))) {
 			if alTruthy(xaAirVAnyCallOpP(opstr)) {
 				return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
 			} else {

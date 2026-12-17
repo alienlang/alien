@@ -2012,7 +2012,9 @@ private fun xaAirIpaSvnmInstsOkP(insts: Any?, i: Long, n: Long): Any? {
 private fun xaAirIpaSvnmCandP(fn: Any?): Any? {
     val attrs = xaAirFnAttrs(fn)
     val blks = xaAirFnBlocks(fn)
-    return (((xaAirVHasAttrP(attrs, "mod-local")) != null || (xaAirVGetAttr(attrs, "ipa-owner")) != null) &&
+    return (((xaAirVHasAttrP(attrs, "mod-local")) != null ||
+            (xaAirVHasAttrP(attrs, "closed-world")) != null ||
+            (xaAirVGetAttr(attrs, "ipa-owner")) != null) &&
         !((xaAirVHasAttrP(attrs, "entry")) != null) &&
         !((xaAirVHasAttrP(attrs, "ffi-export")) != null) &&
         !((xaAirVHasAttrP(attrs, "no-tc")) != null) &&

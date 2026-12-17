@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 10 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -944,124 +944,140 @@ func xaCompTmplIndexFast(texts any, o2P any) any {
 	)
 }
 
-// Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+// Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
 // local
-func xaCompTmplScanRecPieces(lut any, s any, i any, end any, need any) any {
-	if (alEq(need, alSym("all")) || (i >= end)) {
-		return need
+// !unique: bm: !i64-vec, -> !i64-vec
+func xaCompTmplScanRecPieces(lut any, s any, i any, end any, bm []int64) []int64 {
+	if ((i >= end) || (alVecRef(bm, 128) == -2)) {
+		return bm
 	} else {
 		p := stringFind(s, " #", i)
 		if ((p < 0) || (p >= end)) {
-			return need
+			return bm
 		} else {
 			j := alWrap((p + 4))
 			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
 				a := alAt(lut, alAt(s, alWrap((p + 2))))
 				b := alAt(lut, alAt(s, alWrap((p + 3))))
 				if ((a | b) > 63) {
-					return alSym("all")
+					return i64VecSet(bm, 128, -2)
 				} else {
 					k := (a | alWrap(alShl(b, 6)))
-					return xaCompTmplScanRecPieces(
-						lut,
-						s,
-						j,
-						end,
-						func() any { if alHas(need, k) { return need }; return alPut(need, k, true) }(),
-					)
+					wi := alShr(k, 5)
+					bit := alWrap(alShl(1, (k & 31)))
+					w := alVecRef(bm, wi)
+					var bm1 []int64 = func() any { if ((w & bit) == 0) { return i64VecSet(bm, wi, (w | bit)) }; return bm }() // !unique
+					var bm2 []int64 = func() any { if (k > alVecRef(bm1, 128)) { return i64VecSet(bm1, 128, k) }; return bm1 }() // !unique
+					return xaCompTmplScanRecPieces(lut, s, j, end, bm2)
 				}
 			} else {
-				return alSym("all")
+				return i64VecSet(bm, 128, -2)
 			}
 		}
 	}
 }
 
-// Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+// Scan all record offsets `offs` in one shard `s`, setting referenced pool bits and max index in `bm`.
 // local
-func xaCompTmplScanStartsPieces(starts any, subs any, lut any, needM any) any {
+// !unique: bm: !i64-vec, -> !i64-vec
+func xaCompTmplScanOffs(offs any, s any, lut any, bm []int64) []int64 {
+	if ((offs == nil) || (alVecRef(bm, 128) == -2)) {
+		return bm
+	} else {
+		off := alHead(offs)
+		return xaCompTmplScanOffs(
+			alTail(offs),
+			s,
+			lut,
+			xaCompTmplScanRecPieces(lut, s, off, stringFind(s, "\n", off), bm),
+		)
+	}
+}
+
+// Bucket deferred routine starts by shard index into `bks` (one offset list per shard, zero HAMT overhead).
+// local
+// !unique: bks: !vec, -> !vec
+func xaCompTmplBucketStarts(starts any, subs any, bks []any) []any {
 	if (starts == nil) {
-		return needM
+		return bks
 	} else {
 		st := alHead(starts)
 		sh := (st & 15)
-		sb := alAt(subs, sh)
-		pcs := alAt(sb, 2)
-		if vecp(pcs) {
-			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, needM)
+		if vecp(alAt(alAt(subs, sh), 2)) {
+			return xaCompTmplBucketStarts(alTail(starts), subs, bks)
 		} else {
-			s := alAt(sb, 0)
-			off := alShr(st, 4)
-			end := stringFind(s, "\n", off)
-			rec := alSub(s, off, end)
-			cur0 := alGet(needM, sh)
-			cur := func() any { if (cur0 == nil) { return map[any]any{} }; return cur0 }()
-			nxt := xaCompTmplScanRecPieces(lut, rec, 0, alLen(rec), cur)
-			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, alPut(needM, sh, nxt))
+			return xaCompTmplBucketStarts(
+				alTail(starts),
+				subs,
+				vecSet(bks, sh, alCons(alShr(st, 4), alAt(bks, sh))),
+			)
 		}
 	}
 }
 
-// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
-// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+// Decode only pool pieces `0..mx` whose bit is set in `bm` into `pv`, skipping unused tokens via SIMD `string-find`.
 // local
-func xaCompTmplPiecesSel(lut any, s any, i any, end any, need any, idx any, rem any, acc any) any {
-	if ((i >= end) || ((!(alEq(need, alSym("all")))) && (rem <= 0))) {
-		return xaAirListToVec(reverse(acc))
-	} else if (alEq(need, alSym("all")) || alHas(need, idx)) {
+// !unique: pv: !vec
+func xaCompTmplPiecesSel(lut any, s any, i any, end any, bm any, mx any, idx any, pv []any) any {
+	if (idx > mx) {
+		return pv
+	} else if (i >= end) {
+		return xaAirM4bTmplCorrupt()
+	} else if ((alVecRef(bm, alShr(idx, 5)) & alWrap(alShl(1, (idx & 31)))) == 0) {
+		sp := stringFind(s, " ", i)
+		j := func() any { if ((sp < 0) || (sp > end)) { return end }; return sp }()
+		return xaCompTmplPiecesSel(lut, s, alWrap((j + 1)), end, bm, mx, alWrap((idx + 1)), pv)
+	} else {
 		r := xaCompTmplRunDirect(lut, s, i, end, 0, nil)
 		return xaCompTmplPiecesSel(
 			lut,
 			s,
 			nth(0, r),
 			end,
-			need,
+			bm,
+			mx,
 			alWrap((idx + 1)),
-			alWrap((rem - 1)),
-			alCons(alCons(nth(1, r), reverse(nth(2, r))), acc),
-		)
-	} else {
-		sp := stringFind(s, " ", i)
-		j := func() any { if ((sp < 0) || (sp > end)) { return end }; return sp }()
-		return xaCompTmplPiecesSel(
-			lut,
-			s,
-			alWrap((j + 1)),
-			end,
-			need,
-			alWrap((idx + 1)),
-			rem,
-			alCons(nil, acc),
+			vecSet(pv, idx, alCons(nth(1, r), reverse(nth(2, r)))),
 		)
 	}
 }
 
-// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
 // local
-func xaCompTmplMatSubs(subs any, k any, n any, lut any, needM any, acc any) any {
+func xaCompTmplMatSubs(subs any, k any, n any, lut any, bks any, acc any) any {
 	if (k >= n) {
 		return xaAirListToVec(reverse(acc))
 	} else {
 		sub := alAt(subs, k)
 		pcs := alAt(sub, 2)
 		if vecp(pcs) {
-			return xaCompTmplMatSubs(subs, alWrap((k + 1)), n, lut, needM, alCons(sub, acc))
+			return xaCompTmplMatSubs(subs, alWrap((k + 1)), n, lut, bks, alCons(sub, acc))
 		} else {
-			need := func() any { if alEq(needM, alSym("all")) { return alSym("all") }; return alGet(needM, k) }()
+			s := alAt(sub, 0)
 			pv := func() any {
-				if ((need == nil) || ((!(alEq(need, alSym("all")))) && (alLen(need) == 0))) {
+				if alEq(bks, alSym("all")) {
+					return xaCompTmplPieces(lut, s, alHead(pcs), alTail(pcs), nil)
+				} else if (alAt(bks, k) == nil) {
 					return []any{}
 				} else {
-					return xaCompTmplPiecesSel(
-						lut,
-						alAt(sub, 0),
-						alHead(pcs),
-						alTail(pcs),
-						need,
-						0,
-						func() any { if alEq(need, alSym("all")) { return 1 }; return alLen(need) }(),
-						nil,
-					)
+					bm := xaCompTmplScanOffs(alAt(bks, k), s, lut, i64VecSet(i64VecMake(129, 0), 128, -1))
+					mx := alVecRef(bm, 128)
+					if (mx == -2) {
+						return xaCompTmplPieces(lut, s, alHead(pcs), alTail(pcs), nil)
+					} else if (mx < 0) {
+						return []any{}
+					} else {
+						return xaCompTmplPiecesSel(
+							lut,
+							s,
+							alHead(pcs),
+							alTail(pcs),
+							bm,
+							mx,
+							0,
+							xaAirMkVecFill(alWrap((mx + 1)), nil),
+						)
+					}
 				}
 			}()
 			return xaCompTmplMatSubs(
@@ -1069,8 +1085,8 @@ func xaCompTmplMatSubs(subs any, k any, n any, lut any, needM any, acc any) any 
 				alWrap((k + 1)),
 				n,
 				lut,
-				needM,
-				alCons([]any{alAt(sub, 0), alAt(sub, 1), pv, alAt(sub, 3)}, acc),
+				bks,
+				alCons([]any{s, alAt(sub, 1), pv, alAt(sub, 3)}, acc),
 			)
 		}
 	}
@@ -1102,24 +1118,18 @@ func xaCompTmplMaterializePieces(index any, starts any) any {
 	subs := alAt(index, 0)
 	n := alLen(subs)
 	lut := alAt(index, 4)
-	needM := xaCompTmplScanStartsPieces(starts, subs, lut, map[any]any{})
-	if (alLen(needM) == 0) {
-		if ((n > 0) && vecp(alAt(alAt(subs, 0), 2))) {
-			return index
-		} else {
-			return []any{
-				xaCompTmplMatSubs(subs, 0, n, lut, needM, nil),
-				alAt(index, 1),
-				alAt(index, 2),
-				alAt(index, 3),
-				lut,
-				alAt(index, 5),
-				alAt(index, 6),
-			}
-		}
+	if ((n > 0) && vecp(alAt(alAt(subs, 0), 2))) {
+		return index
 	} else {
 		return []any{
-			xaCompTmplMatSubs(subs, 0, n, lut, needM, nil),
+			xaCompTmplMatSubs(
+				subs,
+				0,
+				n,
+				lut,
+				xaCompTmplBucketStarts(starts, subs, xaAirMkVecFill(n, nil)),
+				nil,
+			),
 			alAt(index, 1),
 			alAt(index, 2),
 			alAt(index, 3),
@@ -2935,7 +2945,8 @@ func xaAirM4bRtDataFpxFlags(acc any) any {
 	__th_3 := xaRtDataQ("rt_has_f16c", 0, __th_2)
 	__th_4 := xaRtDataQ("rt_has_sse41", 0, __th_3)
 	__th_5 := xaRtDataQ("rt_has_avx512vl_dq", 0, __th_4)
-	return xaRtDataQ("rt_bss_str_cache", 0, __th_5)
+	__th_6 := xaRtDataQ("rt_vdso_clock_fn", 0, __th_5)
+	return xaRtDataQ("rt_bss_str_cache", 0, __th_6)
 }
 
 // Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
@@ -4717,10 +4728,12 @@ func xaM4bPinTrampMask(cliMainP any, tbl any) any {
 	m9 := func() any { if numberp(xaLblGetVal("rt_crc32c_hw", tbl)) { return (m8 | 512) }; return m8 }()
 	m10 := func() any { if numberp(xaLblGetVal("rt_x64_wr_slow", tbl)) { return (m9 | 2048) }; return m9 }()
 	m11 := func() any { if numberp(xaLblGetVal("m4b_detect_sse41", tbl)) { return (m10 | 4096) }; return m10 }()
-	if numberp(xaLblGetVal("m4b_detect_avx512vl_dq", tbl)) {
-		return (m11 | 8192)
+	m12 := func() any { if numberp(xaLblGetVal("m4b_detect_avx512vl_dq", tbl)) { return (m11 | 8192) }; return m11 }()
+	m13 := func() any { if numberp(xaLblGetVal("rt_x64_sys_time_ns", tbl)) { return (m12 | 16384) }; return m12 }()
+	if numberp(xaLblGetVal("rt_x64_u8_copy_fast", tbl)) {
+		return (m13 | 32768)
 	} else {
-		return m11
+		return m13
 	}
 }
 

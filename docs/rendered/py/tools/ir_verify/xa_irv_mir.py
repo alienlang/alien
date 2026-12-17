@@ -2132,30 +2132,39 @@ def xav_amir_rt_nhr_safe_p(tgt: str, strict_noalloc: XaiStrSet) -> bool:
                                 (
                                     al_bool((not al_equal(tgt, "rt_x64_wr_slow"))) and
                                     (
-                                        al_bool((not al_equal(tgt, "rt_w1d_hash_seed"))) and
+                                        al_bool((not al_equal(tgt, "rt_w1f_u8_copy_fast"))) and
                                         (
-                                            al_bool((not al_equal(tgt, "rt_b_fx_sub_v"))) and
+                                            al_bool((not al_equal(tgt, "rt_x64_u8_copy_fast"))) and
                                             (
-                                                al_bool((not al_equal(tgt, "rt_b_equal"))) and
+                                                al_bool((not al_equal(tgt, "rt_x64_u8_copy_avx512"))) and
                                                 (
-                                                    al_bool((not al_equal(tgt, "rt_equal_bool"))) and
+                                                    al_bool((not al_equal(tgt, "rt_w1d_hash_seed"))) and
                                                     (
-                                                        al_bool((not al_equal(tgt, "rt_b_assoc"))) and
+                                                        al_bool((not al_equal(tgt, "rt_b_fx_sub_v"))) and
                                                         (
-                                                            al_bool((not al_equal(tgt, "rt_b_member"))) and
+                                                            al_bool((not al_equal(tgt, "rt_b_equal"))) and
                                                             (
-                                                                al_bool((not al_equal(tgt, "rt_b_map_get"))) and
+                                                                al_bool((not al_equal(tgt, "rt_equal_bool"))) and
                                                                 (
-                                                                    al_bool((not al_equal(tgt, "rt_b_map_has"))) and
+                                                                    al_bool((not al_equal(tgt, "rt_b_assoc"))) and
                                                                     (
-                                                                        al_bool((not al_equal(tgt, "rt_b_map_get_raw"))) and
+                                                                        al_bool((not al_equal(tgt, "rt_b_member"))) and
                                                                         (
-                                                                            al_bool((not al_equal(tgt, "rt_b_map_has_raw"))) and
+                                                                            al_bool((not al_equal(tgt, "rt_b_map_get"))) and
                                                                             (
-                                                                                al_bool((not al_equal(tgt, "rt_b_map_get_sym_raw"))) and
+                                                                                al_bool((not al_equal(tgt, "rt_b_map_has"))) and
                                                                                 (
-                                                                                    al_bool((not al_equal(tgt, "rt_b_map_has_sym_raw"))) and
-                                                                                    al_bool((not al_truthy(string_eq_at(tgt, 0, "rt_arena_"))))
+                                                                                    al_bool((not al_equal(tgt, "rt_b_map_get_raw"))) and
+                                                                                    (
+                                                                                        al_bool((not al_equal(tgt, "rt_b_map_has_raw"))) and
+                                                                                        (
+                                                                                            al_bool((not al_equal(tgt, "rt_b_map_get_sym_raw"))) and
+                                                                                            (
+                                                                                                al_bool((not al_equal(tgt, "rt_b_map_has_sym_raw"))) and
+                                                                                                al_bool((not al_truthy(string_eq_at(tgt, 0, "rt_arena_"))))
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

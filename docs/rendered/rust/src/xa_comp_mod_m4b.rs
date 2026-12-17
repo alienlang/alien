@@ -1125,10 +1125,37 @@ pub fn xa_air_m4b_tramp_mask_from_kept(cli_main_p: Val, rt_kept: Val, u_refs: Va
     } else {
         m9
     };
-    if al_truthy(&(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs))) {
+    let cp_p = al_or(
+        xa_air_rt_in_list_p("rt_w1f_u8_copy_fast", u_refs),
+        || al_or(
+            xa_sb_has_p("rt_w1f_u8_copy_fast", rt_kept),
+            || al_or(
+                xa_sb_has_p("rt_w1f_u8_copy_avx", rt_kept),
+                || al_or(
+                    xa_sb_has_p("rt_w1f_u8_copy_avx_ret", rt_kept),
+                    || al_or(
+                        xa_sb_has_p("rt_x64_u8_copy_avx512", rt_kept),
+                        || xa_sb_has_p("rt_x64_u8_copy_fast", rt_kept)
+                    )
+                )
+            )
+        )
+    );
+    let m11 = if (al_truthy(&(cp_p)) || al_truthy(&(xa_air_rt_in_list_p("rt_has_avx512vl_dq", u_refs)))) {
         (m10 | 8192)
     } else {
         m10
+    };
+    let m12 = if (al_truthy(&(xa_sb_has_p("rt_b_sys_time_ns", rt_kept))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_b_sys_time_ns", u_refs)))) {
+        (m11 | 16384)
+    } else {
+        m11
+    };
+    if al_truthy(&(cp_p)) {
+        (m12 | 32768)
+    } else {
+        m12
     }
 }
 
