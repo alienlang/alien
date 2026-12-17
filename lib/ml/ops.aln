@@ -1898,20 +1898,20 @@
                     (conv2d-prim x w b-opt bsz cin hin win cout khs kws hout wout stride-h stride-w pad-h pad-w dt)
                     spec))))))))))
 
-  ;; Accumulates overlap-only stride-1 ConvTranspose2d slices (pads AFTER multiply so 0*Inf never occurs).
+  ;; Accumulates overlap-only stride-1 ConvTranspose2d slices over clipped [kh0, kh1) x [kw0, kw1) taps (O(1) on center-cropped 1x1!).
   (def- conv-t2d-ov-loop ((x ten/Tensor) (w ten/Tensor) (bsz i64) (cin i64) (cout i64)
                          (hin i64) (win i64) (hout i64) (wout i64) (ph i64) (pw i64)
-                         (kh i64) (kw i64) (khs i64) (kws i64) (acc (? ten/Tensor))) -> (? ten/Tensor)
+                         (kh i64) (kw i64) (kw0 i64) (kh1 i64) (kw1 i64) (acc (? ten/Tensor))) -> (? ten/Tensor)
     (cond
-      ((fx>= kh khs) acc)
-      ((fx>= kw kws) (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw (fx+ kh 1) 0 khs kws acc))
+      ((fx>= kh kh1) acc)
+      ((fx>= kw kw1) (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw (fx+ kh 1) kw0 kw0 kh1 kw1 acc))
       (t
        (let* ((ih0 (let ((t0 (fx- ph kh))) (if (fx< t0 0) 0 t0)))
               (ih1 (let ((t0 (fx- (fx+ hout ph) kh))) (if (fx> t0 hin) hin t0)))
               (iw0 (let ((t0 (fx- pw kw))) (if (fx< t0 0) 0 t0)))
               (iw1 (let ((t0 (fx- (fx+ wout pw) kw))) (if (fx> t0 win) win t0))))
          (if (or (fx>= ih0 ih1) (fx>= iw0 iw1))
-           (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) khs kws acc)
+           (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) kw0 kh1 kw1 acc)
            (let* ((sh (fx- ih1 ih0)) (sw (fx- iw1 iw0))
                   (x2 (ten/t-reshape (ten/t-permute (ten/t-slice (ten/t-slice x 2 ih0 ih1) 3 iw0 iw1) (list 0 2 3 1))
                                      (list (fx* bsz (fx* sh sw)) cin)))
@@ -1920,7 +1920,7 @@
                   (p-w (t-pad-1d p4 (fx- (fx+ iw0 kw) pw) (fx- wout (fx- (fx+ iw1 kw) pw)) 'constant))
                   (p-hw (ten/t-transpose (t-pad-1d (ten/t-transpose p-w 2 3)
                                                    (fx- (fx+ ih0 kh) ph) (fx- hout (fx- (fx+ ih1 kh) ph)) 'constant) 2 3)))
-             (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) khs kws
+             (conv-t2d-ov-loop x w bsz cin cout hin win hout wout ph pw kh (fx+ kw 1) kw0 kh1 kw1
                                (if (null acc) p-hw (t-add acc p-hw)))))))))
 
   ;; Expands a deferred conv op ('conv1d-f32, 'conv2d-f32, or 'conv-transpose2d) on explicit inputs to primitive ops.
@@ -1945,7 +1945,9 @@
                 (acc-f64 (or (eq dt 'f16) (eq dt 'bf16)))
                 (x0 (if acc-f64 (t-cast x 'f64) x)) (w0 (if acc-f64 (t-cast w 'f64) w))
                 (b0 (if (and acc-f64 (not (null b-opt))) (t-cast b-opt 'f64) b-opt))
-                (y0 (conv-t2d-ov-loop x0 w0 bsz cin cout hin win hout wout ph pw 0 0 khs kws nil))
+                (kh0 (if (fx< (fx+ (fx- ph hin) 1) 0) 0 (fx+ (fx- ph hin) 1))) (kh1 (if (fx> (fx+ ph hout) khs) khs (fx+ ph hout)))
+                (kw0 (if (fx< (fx+ (fx- pw win) 1) 0) 0 (fx+ (fx- pw win) 1))) (kw1 (if (fx> (fx+ pw wout) kws) kws (fx+ pw wout)))
+                (y0 (if (or (fx>= kh0 kh1) (fx>= kw0 kw1)) nil (conv-t2d-ov-loop x0 w0 bsz cin cout hin win hout wout ph pw kh0 kw0 kw0 kh1 kw1 nil)))
                 (y1 (if (null y0) (ten/tensor-zeros (list bsz cout hout wout) (if acc-f64 'f64 dt)) y0))
                 (yb (if (null b0) y1 (t-add y1 (ten/t-reshape b0 (list 1 cout 1 1))))))
            (if acc-f64 (t-cast yb dt) yb))))))
@@ -1953,10 +1955,8 @@
   ;; Expands a deferred conv tensor node ('conv1d-f32/'conv2d-f32/'conv-transpose2d) to primitives, or returns nil.
   (def expand-conv-op ((tn ten/Tensor)) -> (? ten/Tensor)
     (let ((nd (ten/tensor-node tn)))
-      (if (and (pairp nd) (eq (car nd) 'op)
-               (or (eq (cadr nd) 'conv1d-f32) (eq (cadr nd) 'conv2d-f32) (eq (cadr nd) 'conv-transpose2d)))
-        (expand-conv-with (cadr nd) (at nd 2) (at nd 3) (ten/tensor-dtype tn))
-        nil)))
+      (if (and (pairp nd) (eq (car nd) 'op) (or (eq (cadr nd) 'conv1d-f32) (eq (cadr nd) 'conv2d-f32) (eq (cadr nd) 'conv-transpose2d)))
+        (expand-conv-with (cadr nd) (at nd 2) (at nd 3) (ten/tensor-dtype tn)) nil)))
 
   ;; Pure stride-1 transposed 2D convolution across all float dtypes (O(N^2) pure scatter + f32 CPU_CONV_TRANSPOSE2D_FWD).
   (def t-conv-transpose2d ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))

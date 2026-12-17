@@ -1251,10 +1251,6 @@
                  (sin (fast-uop 'cos dt sh (car inputs)))
                  (else (fast-uop 'neg dt sh (fast-uop 'sin dt sh (car inputs)))))))
 
-  ;; Returns the trailing element of a non-empty list.
-  (def- attrs-tail-elem ((xs any)) -> any
-    (if (null (cdr xs)) (car xs) (attrs-tail-elem (cdr xs))))
-
   ;; Computes VJP for deferred conv ops ('conv1d-f32, 'conv2d-f32, 'conv-transpose2d) via the op-attached expander
   ;; so backward stays O(Kh * Kw) without linking conv lowering into ML apps that never build conv nodes.
   (def- vjp-conv-deferred ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
@@ -1270,7 +1266,7 @@
            (b-act (and has-b (active-has active coll-p b-opt))))
       (if (not (or x-act w-act b-act))
         grads
-        (let* ((exp-fn (cdr (attrs-tail-elem attrs)))
+        (let* ((exp-fn (cdr (car (reverse attrs))))
                (gs (cdr (value-and-vjp (lambda (ps) (funcall exp-fn op ps attrs dt)) inputs dout)))
                ((g1 (!map any ten/Tensor)) (accum-when x-act grads x (car gs)))
                ((g2 (!map any ten/Tensor)) (accum-when w-act g1 w (cadr gs))))
