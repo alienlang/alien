@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Direct host macro evaluator parity for valid typed helpers using quasiquote, append, and cons.
+(def- mk-add ((x i64)) -> list `(+ ,x 1))
+
+;; Typed helper using `append` with `nil` and `(list i64)`.
+(def- app-i64 ((xs (list i64))) -> (list i64) (append nil xs nil))
+
+;; Typed helper using `cons` onto `(list i64)`.
+(def- cons-i64 ((x i64) (xs (list i64))) -> (list i64) (cons x xs))
+
+;; Typed helper using 0-arg `append`.
+(def- app-empty () -> list (append))
+
+;; Macro combining all four typed helpers.
+(defmacro m (x)
+  `(list ,(mk-add x)
+         (quote ,(app-i64 (cons-i64 x nil)))
+         (quote ,(app-empty))))
+
+;; Entry point.
+(def main () (m 41))

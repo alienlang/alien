@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must exclude unannotated lambda parameters when typing `cons` onto `(list T)`.
+(def- bad ((bs (list bool))) -> (list bool)
+  (let ((f (lambda (u) `(,u ,@bs))))
+    (if (fx= (len bs) 999) (f 1) bs)))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil)))
+
+;; Entry point.
+(def main () (m))

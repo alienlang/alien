@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must join the final `or` operand with the prior accumulator rather than dropping it.
+(def- hls ((ys (list str))) -> i64 (len ys))
+
+;; Helper returning a polymorphic `or` ending in `(list str)` into a typed helper sink.
+(def- bad ((xs (list i64)) (ls (list str))) -> i64
+  (if (fx= (len xs) 999) (let ((f (lambda (a) (or a ls)))) (hls (f xs))) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (list 'quote (bad nil nil)))
+
+;; Entry point.
+(def main () (m))
