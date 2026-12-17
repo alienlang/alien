@@ -371,32 +371,37 @@
 ;; Top-level test driver.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((user-tmp (ff-user-tmp))
-         (tmp (if (null user-tmp) (cat "/tmp/alien_ffi_fast_bulk_" (str (sys-time-ns))) user-tmp))
-         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
-         (alien "build/alien")
-         (st0 (cons 0 0)))
-    (print "=== FFI fast-path + bulk builtins regression (perf/ffi-fast-inline-and-bulk) ===")
-    ;; 1. Static uniqueness / typing regressions.
-    (let* ((st1 (ff-static-loop (ff-static-cases) alien tmp st0))
-           ;; 2. alien-eval error-message regressions.
-           (st2 (ff-eval-loop (ff-eval-cases) st1))
-           ;; 3. Live x86-64 Linux -O1 and -O2 runs (requires gcc).
-           (has-gcc (not (null (ff-which "gcc"))))
-           (st3 (if (not has-gcc) (ff-skip st2 "x64-live-O1" "gcc")
-                  (let ((r (ff-live alien tmp "ffi_O1" "-O1")))
-                    (ff-check st2 "x64-live-O1" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
-           (st4 (if (not has-gcc) (ff-skip st3 "x64-live-O2" "gcc")
-                  (let ((r (ff-live alien tmp "ffi_O2" "-O2")))
-                    (ff-check st3 "x64-live-O2" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
-           ;; 4. GC64K parity: rerun the -O2 binary under ALIEN_GC_SIZE=65536.
-           (st5 (if (not has-gcc) (ff-skip st4 "x64-live-O2-gc64k" "gcc")
-                  (let ((r (ff-live-gc64k tmp "ffi_O2")))
-                    (ff-check st4 "x64-live-O2-gc64k" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
-           ;; 5. AArch64 cross-compile (compile-only is enough to catch backend regressions).
-           (r-a64 (ff-xcompile-a64 alien tmp))
-           (st6 (ff-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
-           (rc (ff-summary st6)))
-      ;; Keep tmp dir after failures or when the caller set $ALIEN_MT_TMPDIR; drop a passing run's own tmp.
-      (if (and (fx= rc 0) (null user-tmp))
-        (progn (sys-exec (list "sh" "-c" "rm -rf -- \"$1\"" "sh" tmp) "") rc)
-        rc))))
+         (resolved (sh/resolve-scratch-dir user-tmp "alien_ffi_fast_bulk")))
+    (if (null resolved)
+      (progn
+        (print-err (cat "[FAIL] refusing unsafe ALIEN_MT_TMPDIR: " (if (null user-tmp) "<mktemp-failed>" user-tmp)))
+        1)
+      (let* ((tmp (car resolved))
+             (own (cdr resolved))
+             (alien "build/alien")
+             (st0 (cons 0 0)))
+        (print "=== FFI fast-path + bulk builtins regression (perf/ffi-fast-inline-and-bulk) ===")
+        ;; 1. Static uniqueness / typing regressions.
+        (let* ((st1 (ff-static-loop (ff-static-cases) alien tmp st0))
+               ;; 2. alien-eval error-message regressions.
+               (st2 (ff-eval-loop (ff-eval-cases) st1))
+               ;; 3. Live x86-64 Linux -O1 and -O2 runs (requires gcc).
+               (has-gcc (not (null (ff-which "gcc"))))
+               (st3 (if (not has-gcc) (ff-skip st2 "x64-live-O1" "gcc")
+                      (let ((r (ff-live alien tmp "ffi_O1" "-O1")))
+                        (ff-check st2 "x64-live-O1" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
+               (st4 (if (not has-gcc) (ff-skip st3 "x64-live-O2" "gcc")
+                      (let ((r (ff-live alien tmp "ffi_O2" "-O2")))
+                        (ff-check st3 "x64-live-O2" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
+               ;; 4. GC64K parity: rerun the -O2 binary under ALIEN_GC_SIZE=65536.
+               (st5 (if (not has-gcc) (ff-skip st4 "x64-live-O2-gc64k" "gcc")
+                      (let ((r (ff-live-gc64k tmp "ffi_O2")))
+                        (ff-check st4 "x64-live-O2-gc64k" (ff-ok-marker r "FFI_FAST_BULK_OK")))))
+               ;; 5. AArch64 cross-compile (compile-only is enough to catch backend regressions).
+               (r-a64 (ff-xcompile-a64 alien tmp))
+               (st6 (ff-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
+               (rc (ff-summary st6)))
+          ;; Keep the run's child dir after a failure; drop a passing run's own child dir.
+          (if (and (fx= rc 0) own)
+            (progn (sh/rm-rf tmp) rc)
+            rc))))))

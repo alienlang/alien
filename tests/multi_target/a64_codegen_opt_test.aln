@@ -4,6 +4,7 @@
 ;;; Linux default LL/SC + --a64-lse / ALIEN_A64_LSE=1, shifted-register ALU fusion, fmsub precision &
 ;;; encoding, ldp/stp pairing, and multi-threaded QEMU contention parity.
 
+(import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 
@@ -523,7 +524,7 @@
   (print "=== MT6-C2: AArch64 LSE Atomics & Peephole Codegen Test Suite ===")
   (let* ((od (ac-find-objdump))
          (qemu (ac-find-qemu))
-         (tmp (s/trim (nth 1 (ac-sh "mktemp -d /tmp/a64_codegen_opt_XXXXXX"))))
+         (tmp (sh/mktemp-dir "a64_codegen_opt"))
          (st0 (list 0 0 0))
          (st1 (ac-test-encodings st0 od tmp))
          (st2 (ac-test-fmsub-exec st1 od qemu tmp))
@@ -532,7 +533,7 @@
          (st4 (ac-test-peephole-diff st3 od qemu tmp))
          (st5 (ac-test-mt-contention st4 qemu tmp))
          (st6 (ac-test-xao-lse-and-cli st5 qemu tmp))
-         (_rm (ac-sh (cat "rm -rf \"" tmp "\"")))
+         (_rm (sh/rm-rf tmp))
          (p (nth 0 st6)) (f (nth 1 st6)) (k (nth 2 st6)))
     (print (cat "=== SUMMARY: PASS=" (str p) " FAIL=" (str f) " SKIP=" (str k) " ==="))
     (if (fx> f 0) 1 0)))
