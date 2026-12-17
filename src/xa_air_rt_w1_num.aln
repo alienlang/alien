@@ -400,6 +400,7 @@
   (let* ((a2 (car (cdr (cdr it))))
          (a3 (cdr (cdr (cdr it))))
          (r (cond
+              ((eq (car it) 'parse-s) (xa-air-rt-w1n-norm-hdr (car (xa-std-parse-lisp (nth 5 it)))))
               ((and (pairp a3) (eq (car a3) '->)) it)
               ((numberp a2)
                (let ((e (xa-air-rt-w1n-num-lookup a2 nvec)))
@@ -443,6 +444,10 @@
 
 ;; Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
 (def- xa-air-rt-w1n-lazy-one (it kind nvec)
+  (if (eq (car it) 'parse-s)
+    (let* ((p0 (nth 2 it))
+           (ps (if (xa-air-rt-w1n-params-has-x7-p p0) (xa-air-rt-w1n-exp-param-list p0 nil) p0)))
+      (xa-air-rt-w1n-make-shell (nth 1 it) ps (nth 3 it) (nth 4 it) kind (nth 5 it)))
   (let* ((nm (car (cdr it)))
          (a2 (car (cdr (cdr it))))
          (a3 (cdr (cdr (cdr it)))))
@@ -474,7 +479,7 @@
              (ltag (list 'xa-lazy-rt kind it)))
         (if (null at)
           (list 'routine nm ps '-> rets ltag)
-          (list 'routine nm ps '-> rets at ltag))))))
+          (list 'routine nm ps '-> rets at ltag)))))))
 
 ;; Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
 (def- xa-air-rt-w1n-lazy-loop (rs kind nvec acc)
@@ -507,21 +512,25 @@
   (cond
     ((not (null items))
      (let* ((it (car items))
-            (r (if (eq (nth 3 it) '->)
-                 (if (null hdr-m)
-                   (let* ((r5 (cdr (cdr (cdr (cdr (cdr it))))))
-                          (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil)))
-                     (xa-air-rt-w1n-make-shell (nth 1 it) (nth 2 it) (nth 4 it) at kind it))
-                   it)
-                 (let* ((h (get hdr-m (nth 2 it)))
-                        (_ (if (null h) (error "xa-air-rt-w1n-lazy-tmpl-parts: unknown template")))
-                        (p0 (nth 1 h))
-                        (ps (cond
-                              ((eq p0 'arg0) (nth 3 it))
-                              ((and (pairp p0) (eq (car p0) 'app-p3)) (append (cdr p0) (list (nth 3 it))))
-                              ((and (pairp p0) (eq (car p0) 'app-ev)) (append (cdr p0) (list (list (nth 3 it) 'val))))
-                              (t p0))))
-                   (xa-air-rt-w1n-make-shell (nth 1 it) ps (nth 2 h) (nth 3 h) kind it)))))
+            (r (cond
+                 ((eq (car it) 'parse-s)
+                  (xa-air-rt-w1n-make-shell (nth 1 it) (nth 2 it) (nth 3 it) (nth 4 it) kind (nth 5 it)))
+                 ((eq (nth 3 it) '->)
+                  (if (null hdr-m)
+                    (let* ((r5 (cdr (cdr (cdr (cdr (cdr it))))))
+                           (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil)))
+                      (xa-air-rt-w1n-make-shell (nth 1 it) (nth 2 it) (nth 4 it) at kind it))
+                    it))
+                 (t
+                  (let* ((h (get hdr-m (nth 2 it)))
+                         (_ (if (null h) (error "xa-air-rt-w1n-lazy-tmpl-parts: unknown template")))
+                         (p0 (nth 1 h))
+                         (ps (cond
+                               ((eq p0 'arg0) (nth 3 it))
+                               ((and (pairp p0) (eq (car p0) 'app-p3)) (append (cdr p0) (list (nth 3 it))))
+                               ((and (pairp p0) (eq (car p0) 'app-ev)) (append (cdr p0) (list (list (nth 3 it) 'val))))
+                               (t p0))))
+                    (xa-air-rt-w1n-make-shell (nth 1 it) ps (nth 2 h) (nth 3 h) kind it))))))
        (xa-air-rt-w1n-lazy-tmpl-parts parts (cdr items) kind hdr-m (cons r acc))))
     ((null parts) (reverse acc))
     (t (xa-air-rt-w1n-lazy-tmpl-parts (cdr parts) (car parts) kind hdr-m acc))))
@@ -531,7 +540,8 @@
   (let* ((s0 (get cm "smap"))
          (smap1 (if (null s0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) s0))
          (cm1 (if (null s0) (put cm "smap" smap1) cm))
-         (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it) it)))
+         (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it)
+                (if (stringp it) (car (xa-std-parse-lisp it)) it))))
     (cond
       ((eq kind 'w1n)
        (let ((v0 (get cm1 "w1n")))
