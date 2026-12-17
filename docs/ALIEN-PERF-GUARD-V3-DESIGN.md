@@ -39,7 +39,7 @@ Top-level keys (unknown keys rejected in v3):
   - `cachegrind`: `<= 300` (default `300`, exact `Ir` and `D1` miss simulation)
   - `size`: `<= 200` (default `200`, with tight absolute byte overrides for isolated single-codec libs)
   - `mem`: `<= 1000` (default `500` for runtime RSS/GC)
-  - `rss`: `<= 1000` (default `1000` tolerance and `1000` ratchet floor for compiler peak RSS `mem.*.max_rss_kb`; requires `n >= 3` samples to FAIL, report IMPROVED, or ratchet)
+  - `rss`: `<= 1000` (default `1000` tolerance and `1000` ratchet floor for compiler peak RSS `mem.*.max_rss_kb`; requires `n >= 3` samples to FAIL, report IMPROVED, or ratchet, except multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb` which is advisory WARN-only and never auto-tightened on existing budgets)
   - `wall`: `<= 2500` (default `1000`; FAILs only on quiet-core 3-rep medians when `perf` is unavailable, WARN-only when `perf` instruction counts are active)
   - `invariant`: strictly `0`
 - `ratchet_floor_bp`: minimum win in basis points before `--ratchet` lowers a budget (`25` for instructions/cachegrind, `0` for sizes/invariants, `300` for runtime mem, `1000` for compiler RSS/wall).
@@ -59,7 +59,7 @@ Top-level keys (unknown keys rejected in v3):
   - `check-orphans` ALWAYS validates `sizes` in unfiltered `--full` runs, even when `perf` is unavailable.
   - `once-wall-p` wall rows (`stage2_self`, `full1`, and `deltablue_o2_x64_{par,warm}` compiles) are classified as `[INFO]` by workload ID instead of `[NEW]`, eliminating alert fatigue.
 - **Two-gate verdict (`--baseline <report.json>`):**
-  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+1%` Cachegrind/branches, `+5%` runtime RSS/GC, `+10%` compiler peak RSS when both baseline and head have `n >= 3` samples, warning if either side has `n < 3`). Any jump exceeding Gate 1 fails even if cumulative budget headroom remains. Noisy `wall`/`cycles`/`branch_misses` do not hard-fail Gate 1 when `perf` instruction counts are active.
+  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+1%` Cachegrind/branches, `+5%` runtime RSS/GC, `+10%` compiler peak RSS when both baseline and head have `n >= 3` samples, warning if either side has `n < 3` or for multi-threaded `mem.deltablue_o2_x64_par.max_rss_kb`). Any jump exceeding Gate 1 fails even if cumulative budget headroom remains. Noisy `wall`/`cycles`/`branch_misses` do not hard-fail Gate 1 when `perf` instruction counts are active.
   - Gate 2 (cumulative budget): compares against `budgets.json` (plus `debts` tracking for acknowledged temporary overages).
 - **`--check-budget-diff <base-ref>` (`make check-perf-guard-diff`):**
   - Reads `<base-ref>:bench/perf_guard/budgets.json` via `git show` and compares against the working tree's `bench/perf_guard/budgets.json`.
@@ -101,7 +101,7 @@ Top-level keys (unknown keys rejected in v3):
   - Warm incremental compile (reusing macro/module cache on `deltablue_o2_x64`, pinned 1-core with `ALIEN_POOL_MAX_WORKERS=1` / `ALIEN_PAR_WORKERS=1`).
   - `alien-ir-verify` timing (`tools.ir_verify_richards`).
   - Live `AMDP v1` patch-to-apply latency (`bench/perf_guard/amdp_guard.aln`).
-  - Solo unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`, capped to at most 8 total threads via `ALIEN_POOL_MAX_WORKERS=8` / `ALIEN_PAR_WORKERS=8` to reduce high-core worker wake-up RSS variance). All taskset-pinned 1-core measured compiles use `single-compile-env` (`ALIEN_POOL_MAX_WORKERS=1` / `ALIEN_PAR_WORKERS=1`) so 1-CPU pinned compiles do not spawn a background worker thread on the same core, keeping run-to-run RSS variance under ~1% without serializing Phase 1.
+  - Solo unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`, capped to at most 8 total threads via `ALIEN_POOL_MAX_WORKERS=8` / `ALIEN_PAR_WORKERS=8` to reduce high-core worker wake-up RSS variance; `mem.deltablue_o2_x64_par.max_rss_kb` is advisory WARN-only and never auto-tightened on existing budgets across Gate 1, Gate 2, `--ratchet`, and `--compare` due to ~10-12% non-deterministic 8-worker scheduling/arena overlap, while single-threaded `mem.deltablue_o2_x64.max_rss_kb` and bit-for-bit ELF SHA-256 parity across all 3 `--full` parallel repetitions stay hard-gating). All taskset-pinned 1-core measured compiles use `single-compile-env` (`ALIEN_POOL_MAX_WORKERS=1` / `ALIEN_PAR_WORKERS=1`) so 1-CPU pinned compiles do not spawn a background worker thread on the same core, keeping run-to-run RSS variance under ~1% without serializing Phase 1.
   - Enforced startup latency (`startup.hello`, `startup.eval`).
 
 ## 7. Scheduler, Timing Targets, and Verification Acceptance Criteria

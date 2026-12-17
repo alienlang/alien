@@ -679,8 +679,8 @@
                                   (cat "runtime." id ".cg_d1m") (at v 1)))))
         (cdr cgs) res))))
 
-;; Runs an unpinned solo parallel-compile probe across 1..max-reps (3 in --full when maxrss is available,
-;; else 1) with an 8-thread worker-pool cap (par-compile-env), verifying SHA-256 identity across repetitions.
+;; Runs an unpinned solo parallel-compile probe across 1..max-reps (3 in --full, 1 in --quick) with an
+;; 8-thread worker-pool cap (par-compile-env), enforcing bit-for-bit ELF SHA-256 identity across repetitions.
 (def- run-par-compile-reps ((cfg any) (st any) (d any) (rep i64) (max-reps i64)) -> any (!io !fs-ro !fs !exec !try)
   (if (fx> rep max-reps)
     st
@@ -695,7 +695,9 @@
            (st1 (cond
                   ((or (not (fx= (at r 1) 0)) (not (nonempty-p out)))
                    (pgm/add-err st (cat "devloop " id " rep " (str rep) " failed: " (pgm/tail-text (at r 3)))))
-                  ((and (fx> rep 1) (nonempty-p out1p)
+                  ((and (fx> rep 1) (not (nonempty-p out1p)))
+                   (pgm/add-err st (cat "devloop " id ": rep 1 ELF missing before repetition " (str rep) " SHA-256 check")))
+                  ((and (fx> rep 1)
                         (not (equal (pgf/file-sha256 out) (pgf/file-sha256 out1p))))
                    (pgm/add-err st (cat "devloop " id ": repetition " (str rep) " SHA-256 differs from rep 1")))
                   (t (absorb-pmu cfg st tid (cat "compile." id) r t want-rss)))))
@@ -711,8 +713,7 @@
            (out (compile-out cfg id 1))
            (tid (cat "c:" id ":1")))
       (if (equal kind "par-compile")
-        (let ((mr (if (and (pgm/rss-ok-p cfg) (pgc/member-str id (pgc/rss-compiles))) (get cfg "reps") 1)))
-          (run-and-absorb-devloop cfg (run-par-compile-reps cfg st d 1 mr) (cdr ds)))
+        (run-and-absorb-devloop cfg (run-par-compile-reps cfg st d 1 (get cfg "reps")) (cdr ds))
         ;; warm-compile: seed cache dir, hash seed ELF, remove seed ELF, then measure 2nd compile and verify hash.
         (let* ((cdir (cat (get cfg "work") "/warm_cache_" id))
                (_mk (sh/mkdir-p cdir))
