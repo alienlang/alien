@@ -1469,71 +1469,75 @@
                     (put cands ck ent))
                   nil)))))))))
 
-;; Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-(def xa-be-wasm-lh-collect-all-blks (blks bi le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)
+;; Collect all eligible `l.loadx`/`l.storex`/`l.load`/`l.store`/32B-`vpair` candidates across blocks `bi..le`.
+(def xa-be-wasm-lh-collect-all-blks (blks bi le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)
   (if (fx> bi le)
     cands
     (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
            (c2 (xa-be-wasm-lh-collect-insts insts 0 (xa-air-v-ninsts insts) bi t
-                 iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)))
-      (xa-be-wasm-lh-collect-all-blks blks (fx+ bi 1) le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos c2))))
+                 iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos cands)))
+      (xa-be-wasm-lh-collect-all-blks blks (fx+ bi 1) le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos c2))))
 
 ;; Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
 (def xa-be-wasm-lh-commit-v (cks cands iv-sym lim-op step le-p skip vp-skip hacc)
   (if (null cks)
     (list skip vp-skip hacc)
     (let* ((e (get cands (car cks)))
-           (lo (nth 3 e)) (hi (nth 4 e)))
+           (lo (nth 3 e)) (hi (nth 4 e))
+           (has-d (fx>= (xa-list-len e) 10))
+           (d-op (if has-d (nth 8 e) nil))
+           (d-sub (if has-d (nth 9 e) nil)))
       (if (and (nth 6 e) (>= lo -2147483648) (<= hi 2147483647) (<= (- hi lo) 4096) (> hi lo))
         (xa-be-wasm-lh-commit-v (cdr cks) cands iv-sym lim-op step le-p
           (xa-obj-x64-str-set (nth 5 e) skip)
           (xa-obj-x64-str-set (nth 7 e) vp-skip)
-          (cons (list (nth 0 e) iv-sym lim-op (nth 1 e) (nth 2 e) step lo hi le-p) hacc))
+          (cons (list (nth 0 e) iv-sym lim-op (nth 1 e) (nth 2 e) step lo hi le-p d-op d-sub) hacc))
         (xa-be-wasm-lh-commit-v (cdr cks) cands iv-sym lim-op step le-p skip vp-skip hacc)))))
 
 ;; Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
 (def xa-be-wasm-lh-plan-loop (blks lh le body-bi bidx all-hs iv-sym iv-nm lim-norm step le-p
-                              trap-ok ninsts defs hpm inv-map valtbl aff sar3 vp-pos skip vp-skip lhoist ghoist)
-  (let ((cm1 (if trap-ok
+                              trap-ok ninsts defs hpm inv-map valtbl aff sar3 vadd vp-pos skip vp-skip lhoist ghoist)
+  (let ((cm1 (if (and trap-ok (numberp step) (xa-be-wasm-lh-step-ok-p step))
                (let ((c1 (xa-be-wasm-lh-collect-chain blks body-bi lh le bidx iv-nm defs hpm inv-map valtbl aff
-                           (xa-be-wasm-lh-sar3-zero (map-keys sar3) sar3 (map)) vp-pos (map))))
+                           (xa-be-wasm-lh-sar3-zero (map-keys sar3) sar3 (map)) nil vp-pos (map))))
                  (xa-be-wasm-lh-commit-v (map-keys c1) c1 iv-sym lim-norm step le-p skip vp-skip nil))
                nil)))
     (cond
       ((and (not (null cm1)) (not (null (nth 2 cm1))))
        (list (nth 0 cm1) (nth 1 cm1) (put lhoist lh (nth 2 cm1)) ghoist))
       ((and (xa-be-wasm-lh-innermost-p all-hs lh le) (fx<= ninsts 80))
-       (let* ((c2 (xa-be-wasm-lh-collect-all-blks blks (fx+ lh 1) le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos (map)))
+       (let* ((c2 (xa-be-wasm-lh-collect-all-blks blks (fx+ lh 1) le iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos (map)))
               (cm2 (xa-be-wasm-lh-commit-v (map-keys c2) c2 iv-sym lim-norm step le-p (map) (map) nil)))
          (if (null (nth 2 cm2))
            (list skip vp-skip lhoist ghoist)
            (list skip vp-skip lhoist (put ghoist lh (list (nth 2 cm2) (nth 0 cm2) (nth 1 cm2)))))))
       (t (list skip vp-skip lhoist ghoist)))))
 
-;; Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`).
+;; Apply optional loop-invariant index offset `+/- d-op` to top-of-stack `iv` value.
+(def- xa-be-wasm-ghoist-apply-d (d-op d-sub fx mc acc)
+  (if (null d-op)
+    (cons acc mc)
+    (let ((rd (xa-be-wasm-op d-op 126 nil fx mc acc)))
+      (cons (xa-obj-wasm-op (if d-sub 125 124) (car rd)) (cdr rd)))))
+
+;; Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`/`hi`).
 (def- xa-be-wasm-ghoist-emit-one-chk (ent iv-op tb fx mc acc first-p)
   (let* ((base-op (list 'var (nth 0 ent)))
-         (sc (nth 3 ent))
-         (sh (nth 4 ent))
-         (lo (nth 6 ent))
-         (span (- (nth 7 ent) lo))
+         (sc (nth 3 ent)) (sh (nth 4 ent)) (lo (nth 6 ent)) (span (- (nth 7 ent) lo))
+         (d-op (nth 9 ent)) (d-sub (nth 10 ent))
          (r0 (xa-be-wasm-op base-op 126 nil fx mc acc))
          (r1 (xa-be-wasm-op iv-op 126 nil fx (cdr r0) (car r0)))
-         (a1 (->> (xa-be-wasm-lhoist-scale sc sh (car r1))
-               (xa-obj-wasm-op 124)
-               (xa-obj-wasm-i64-const (- lo 4096))
-               (xa-obj-wasm-op 124)
+         (r1d (xa-be-wasm-ghoist-apply-d d-op d-sub fx (cdr r1) (car r1)))
+         (a1 (->> (xa-be-wasm-lhoist-scale sc sh (car r1d))
+               (xa-obj-wasm-op 124) (xa-obj-wasm-i64-const (- lo 4096)) (xa-obj-wasm-op 124)
                (xa-be-wasm-chk-limit-fx span fx)))
          (a1b (if first-p a1 (xa-obj-wasm-op 114 a1)))
-         (r2 (xa-be-wasm-op base-op 126 nil fx (cdr r1) a1b))
-         (a2 (->> (xa-obj-wasm-local-get tb (car r2))
-               (xa-be-wasm-lhoist-scale sc sh)
-               (xa-obj-wasm-op 124)
-               (xa-obj-wasm-i64-const (- lo 4096))
-               (xa-obj-wasm-op 124)
-               (xa-be-wasm-chk-limit-fx span fx)
-               (xa-obj-wasm-op 114))))
-    (cons a2 (cdr r2))))
+         (r2 (xa-be-wasm-op base-op 126 nil fx (cdr r1d) a1b))
+         (r2d (xa-be-wasm-ghoist-apply-d d-op d-sub fx (cdr r2) (xa-obj-wasm-local-get tb (car r2))))
+         (a2 (->> (xa-be-wasm-lhoist-scale sc sh (car r2d))
+               (xa-obj-wasm-op 124) (xa-obj-wasm-i64-const (- lo 4096)) (xa-obj-wasm-op 124)
+               (xa-be-wasm-chk-limit-fx span fx) (xa-obj-wasm-op 114))))
+    (cons a2 (cdr r2d))))
 
 ;; Emit OR-ed OOB checks for every hoisted span in `hlst`, leaving `0` iff all spans are in `[4096, g_memlim)`.
 (def- xa-be-wasm-ghoist-emit-chks (hlst iv-op tb fx mc acc first-p)
@@ -1545,10 +1549,7 @@
 ;; Emit non-trapping preheader boolean guard (`i32` 1 = all hoisted spans safe for fast loop, 0 = run slow fallback).
 (def xa-be-wasm-ghoist-emit-guard (hlst fx mc acc)
   (let* ((e0 (car hlst))
-         (iv-op (list 'var (nth 1 e0)))
-         (lim-op (nth 2 e0))
-         (step (nth 5 e0))
-         (le-p (nth 8 e0))
+         (iv-op (list 'var (nth 1 e0))) (lim-op (nth 2 e0)) (step (nth 5 e0)) (le-p (nth 8 e0))
          (is-imm (eq (xa-air-v-op-tag lim-op) 'imm-i))
          (tb (get fx "tb"))
          (r0 (xa-be-wasm-op iv-op 126 nil fx mc acc))
@@ -1556,21 +1557,80 @@
          (a1 (xa-obj-wasm-op (if le-p 87 83) (car r1)))
          (r2 (xa-be-wasm-op iv-op 126 nil fx (cdr r1) a1))
          (a2 (->> (car r2) (xa-obj-wasm-i64-const -34359738368) (xa-obj-wasm-op 89) (xa-obj-wasm-op 113)))
-         (r3 (if is-imm
-               (cons a2 (cdr r2))
+         (r3 (if is-imm (cons a2 (cdr r2))
                (let ((rl (xa-be-wasm-op lim-op 126 nil fx (cdr r2) a2)))
-                 (cons (->> (car rl) (xa-obj-wasm-i64-const 34359738368) (xa-obj-wasm-op 87) (xa-obj-wasm-op 113))
-                       (cdr rl)))))
-         (a-if (xa-obj-wasm-if 127 (car r3)))
-         (rmx (xa-be-wasm-lhoist-push-ivmax iv-op lim-op step le-p fx (cdr r3) a-if))
+                 (cons (->> (car rl) (xa-obj-wasm-i64-const 34359738368) (xa-obj-wasm-op 87) (xa-obj-wasm-op 113)) (cdr rl)))))
+         (r3b (if (not (pairp step)) r3
+                (let* ((rs1 (xa-be-wasm-op step 126 nil fx (cdr r3) (car r3)))
+                       (as1 (->> (car rs1) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-op 85) (xa-obj-wasm-op 113)))
+                       (rs2 (xa-be-wasm-op step 126 nil fx (cdr rs1) as1)))
+                  (cons (->> (car rs2) (xa-obj-wasm-i64-const 34359738368) (xa-obj-wasm-op 87) (xa-obj-wasm-op 113)) (cdr rs2)))))
+         (a-if (xa-obj-wasm-if 127 (car r3b)))
+         (rmx (if (and (numberp step) (xa-be-wasm-lh-step-ok-p step))
+                (xa-be-wasm-lhoist-push-ivmax iv-op lim-op step le-p fx (cdr r3b) a-if)
+                (let ((rl2 (xa-be-wasm-op lim-op 126 nil fx (cdr r3b) a-if)))
+                  (cons (if le-p (car rl2) (xa-obj-wasm-op 125 (xa-obj-wasm-i64-const 1 (car rl2)))) (cdr rl2)))))
          (amx (xa-obj-wasm-local-set tb (car rmx)))
          (rc (xa-be-wasm-ghoist-emit-chks hlst iv-op tb fx (cdr rmx) amx t))
-         (a-end (->> (car rc)
-                  (xa-obj-wasm-op 69)
-                  (xa-obj-wasm-else)
-                  (xa-obj-wasm-i32-const 0)
-                  (xa-obj-wasm-end))))
+         (a-end (->> (car rc) (xa-obj-wasm-op 69) (xa-obj-wasm-else) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-end))))
     (cons a-end (cdr rc))))
+
+;; Map AIR i64 comparison op and `exit-true` sense to Wasm loop-body-entry opcode, or -1.
+(def xa-be-wasm-invh-cmp-op (cop inv-p)
+  (xa-be-wasm-str-case cop
+    ("l.eq" (if inv-p 82 81)) ("l.ne" (if inv-p 81 82)) ("l.lt" (if inv-p 89 83)) ("l.ge" (if inv-p 83 89))
+    ("l.ult" (if inv-p 90 84)) ("l.uge" (if inv-p 84 90)) ("l.gt" (if inv-p 87 85)) ("l.le" (if inv-p 85 87))
+    ("l.ugt" (if inv-p 88 86)) ("l.ule" (if inv-p 86 88)) (else -1)))
+
+;; True when `nm` is loop-invariant in `[lh, le]` (`def-blk` outside `[lh, le]` or invariant header param).
+(def xa-be-wasm-invh-inv-p (nm lh le def-blk inv-map)
+  (let ((db (get def-blk nm))) (or (null db) (fx< db lh) (fx> db le) (and (fx= db lh) (not (null (get inv-map nm)))))))
+
+;; Normalize header-comparison operand `opnd` through zero-offset `aff` if preheader-evaluable, else nil.
+(def xa-be-wasm-invh-copnd (opnd lh le def-blk hpm aff valtbl)
+  (cond ((eq (xa-air-v-op-tag opnd) 'imm-i) opnd)
+        ((eq (xa-air-v-op-tag opnd) 'var)
+         (let* ((nm0 (str (xa-air-v-op-arg1 opnd))) (ap (get aff nm0))
+                (nm (if (and (not (null ap)) (= (cdr ap) 0)) (car ap) nm0))
+                (db (get def-blk nm))
+                (ok (or (null db) (fx< db lh) (fx> db le) (not (null (get hpm nm))))))
+           (if (not (and ok (xa-be-wasm-vlh-i64-ty-p (xa-air-v-op-type opnd valtbl)))) nil
+             (if (equal nm nm0) opnd
+               (let ((sym (xa-be-wasm-lh-i64-sym nm valtbl))) (if (null sym) nil (list 'var sym)))))))
+        (t nil)))
+
+;; Intersect header param invariance across back-edges `es`.
+(def xa-be-wasm-invh-inv-edges (es hps inv-map)
+  (if (null es) inv-map (xa-be-wasm-invh-inv-edges (cdr es) hps (xa-be-wasm-lh-keep-inv hps (car es) inv-map))))
+
+;; Follow unconditional forward `(jump nxt ...)` chain from `cur` inside `(lh, le]` collecting guarded invariant checks.
+(def xa-be-wasm-invh-body (blks cur lh le bidx def-blk inv-map aff skip spans valtbl hs)
+  (let* ((b (xa-air-v-blk-at blks cur)) (insts (xa-air-blk-insts b))
+         (r (xa-be-wasm-invh-scan insts 0 (xa-air-v-ninsts insts) cur lh le t def-blk inv-map aff skip spans valtbl hs))
+         (tm (xa-air-blk-term b)))
+    (if (and (nth 0 r) (not (null tm)) (equal (str (xa-air-term-op tm)) "jump"))
+      (let ((nxt (get bidx (str (xa-air-v-op-arg1 (nth 0 (xa-air-term-args tm)))))))
+        (if (and (not (null nxt)) (fx> nxt cur) (fx<= nxt le))
+          (xa-be-wasm-invh-body blks nxt lh le bidx def-blk inv-map aff (nth 2 r) spans valtbl (nth 1 r))
+          (cons (nth 1 r) (nth 2 r))))
+      (cons (nth 1 r) (nth 2 r)))))
+
+;; Emit a list of fixed-offset loop-invariant bounds checks `(bsym kmin slen)` with OOB trap branches.
+(def- xa-be-wasm-invh-emit-chks (xs fx mc acc)
+  (if (null xs) (cons acc mc)
+    (let* ((e (car xs)) (r0 (xa-be-wasm-op (list 'var (nth 0 e)) 126 nil fx mc acc))
+           (a1 (->> (car r0) (xa-obj-wasm-i64-const (- (nth 1 e) 4096)) (xa-obj-wasm-op 124)
+                 (xa-be-wasm-chk-limit-fx (nth 2 e) fx) (xa-be-wasm-oob-br))))
+      (xa-be-wasm-invh-emit-chks (cdr xs) fx (cdr r0) a1))))
+
+;; Emit hoisted loop-invariant preheader checks `(list hdr-hs cond-spec body-hs)` before `loop`.
+(def xa-be-wasm-inv-hoist-emit (ent fx mc acc)
+  (let* ((rh (xa-be-wasm-invh-emit-chks (nth 0 ent) fx mc acc)) (cs (nth 1 ent)) (bhs (nth 2 ent)))
+    (if (or (null cs) (null bhs)) rh
+      (let* ((ra (xa-be-wasm-op (nth 1 cs) 126 nil fx (cdr rh) (car rh)))
+             (rb (xa-be-wasm-op (nth 2 cs) 126 nil fx (cdr ra) (car ra)))
+             (r2 (xa-be-wasm-invh-emit-chks bhs fx (cdr rb) (xa-obj-wasm-if 64 (xa-obj-wasm-op (nth 0 cs) (car rb))))))
+        (cons (xa-obj-wasm-end (car r2)) (cdr r2))))))
 
 ;; Emit blocks `cur..end-bi` inside an already-opened innermost `(loop 64)`, preserving `lstack` and `inlif`.
 (def- xa-be-wasm-scfg-emit-range (blks cur hdr-bi end-bi nlbl inlif iskip lstack fx mc acc)
