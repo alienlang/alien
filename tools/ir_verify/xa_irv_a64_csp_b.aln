@@ -1444,12 +1444,12 @@
          (facts (map-fold (lambda ((m map) (j i64) r) -> map (put m j (xav-a64-csp-call-fact af r))) (map) cm))
          (eqv (xav-a64-csp-eqv af al))
          (fvs (if (fx>= (vec-len prep) 9) (at prep 8) (map)))
-         (gcs (xav-a64-csp-gc-names eqv af fvs))
+         (rpfix (if (fx> (vec-len prep) 7) (at prep 7) (map)))
+         (gcs (xav-a64-csp-gc-names eqv af fvs v cm rpfix))
          (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
          (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
          (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
          (smap (if (vecp af) (xav-a64-csp-lsel-map af eqv gcs consts) (map)))
-         (rpfix (if (fx> (vec-len prep) 7) (at prep 7) (map)))
          (apfix (if (fx>= (vec-len prep) 10) (at prep 9) (map)))
          (clofix (if (fx>= (vec-len prep) 11) (at prep 10) (map)))
          (ape (if (stringp (nth 0 fent)) (get-or apfix (nth 0 fent) nil) nil))
@@ -1457,7 +1457,8 @@
          (epg (if (pairp ape) (car ape) 0))
          (epe (if (pairp ape) (cdr ape) 0))
          (cx0 (vec cdm facts (if (vecp af) (at af 3) nil) nn (map)
-                   (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap rpfix clom))
+                   (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap rpfix clom
+                   (if (vecp af) (xav-a64-csp-air-tag0 af eqv) nil)))
          (li (if (vecp af) (xav-a64-csp-live-in af) nil))
          (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
                   (get-or dm -2 (map)) (if (vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe) nil)
@@ -1609,9 +1610,25 @@
             (if (has fv-vars vr) (list vr lhs-r (if sh3 1 8)) nil))
           nil)))))
 
+;; Seed 8-byte-aligned SSA roots from single-result direct AIR `call` sites whose MIR target is proven in `rpfix` (bit 0).
+(def- xav-a64-csp-fv-rpfix-a8 ((af vec) (eqv map) (v vec) (cm map) (rpfix map)) -> map
+  (map-fold
+    (lambda ((acc map) (j i64) r) -> map
+      (let ((ins (at v j)) (tag (nth 1 r)))
+        (if (and (eq (car ins) 'bl) (stringp (xav-i1 ins))
+                 (not (fx= (fxand (get-or rpfix (xav-i1 ins) 0) 1) 0))
+                 (pairp tag) (eq (car tag) 'air))
+          (let* ((pi (xav-a64-csp-air-ins af (nth 1 tag) (nth 2 tag)))
+                 (ds (if (pairp pi) (nth 0 pi) nil)))
+            (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))
+                     (equal (nth 1 pi) "call") (equal (cdr (car ds)) "val"))
+              (put acc (xav-a64-csp-root eqv (car (car ds)) 16) t) acc))
+          acc)))
+    (map) cm))
+
 ;; Mark proven elements of immutable all-fixnum `(data NAME vec #(...))` literals (`rt_b_vec_ref`, in-bounds `l.load`,
 ;; and unique-pred `l.ult`-guarded 8-byte-aligned `l.loadx`) as `tag0` in `m`.
-(def- xav-a64-csp-fv-tag0 ((af vec) (eqv map) (fix-vecs map) (m map)) -> map
+(def- xav-a64-csp-fv-tag0 ((af vec) (eqv map) (fix-vecs map) (v vec) (cm map) (rpfix map) (m map)) -> map
   (if (fx= (map-len fix-vecs) 0)
     m
     (let ((fv-vars
@@ -1647,7 +1664,8 @@
                            (lambda ((m2 map) e) -> map (put m2 (car e) (fx+ (get-or m2 (car e) 0) 1)))
                            acc (at (at af 7) (at b 0))))
                        (map) (at af 1)))
-               (a8 (xav-a64-csp-fv-align8-loop af eqv (xav-a64-csp-fv-bp-inc af eqv) (map) 12))
+               (a8 (xav-a64-csp-fv-align8-loop af eqv (xav-a64-csp-fv-bp-inc af eqv)
+                     (xav-a64-csp-fv-rpfix-a8 af eqv v cm rpfix) 12))
                (tbr (xav-list-fold
                       (lambda ((acc map) b) -> map
                         (let ((term (at b 4)) (es (at (at af 7) (at b 0))))
@@ -1700,12 +1718,64 @@
 ;; value (mapped to `b1`), and proven elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`).
 ;; General tag-000 provenance is never granted from unverified AIR syntax: only MIR instructions, MIR branch guards,
 ;; and MIR-GFP interprocedural fixnum facts produce `'tag0` / `(f0 . names)` tokens.
-(def- xav-a64-csp-gc-names ((eqv map) af (fix-vecs map)) -> map
+(def- xav-a64-csp-gc-names ((eqv map) af (fix-vecs map) (v vec) (cm map) (rpfix map)) -> map
   (if (vecp af)
     (let ((m0 (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m))
                 (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))))
-      (xav-a64-csp-fv-tag0 af eqv fix-vecs m0))
+      (xav-a64-csp-fv-tag0 af eqv fix-vecs v cm rpfix m0))
     (map)))
+
+;; True when token `x` is a provably non-pointer integer (`tag0`, `fxk`, `(k . C)`, `(f0 . _)`, `'ni`/`(ni . _)`,
+;; `(np . _)`, `b1` value token, or `csel` of two such tokens); false for raw loads `(i . _)` and untracked `val`s.
+(def xav-a64-csp-pure-np-tok-p (x (gcs map)) -> bool
+  (cond
+    ((or (eq x 'ni) (eq x 'tag0) (eq x 'fxk)) t)
+    ((not (pairp x)) nil)
+    ((or (eq (car x) 'ni) (eq (car x) 'np) (eq (car x) 'f0) (eq (car x) 'k)) t)
+    ((eq (car x) 'csel)
+     (and (xav-a64-csp-pure-np-tok-p (nth 1 x) gcs) (xav-a64-csp-pure-np-tok-p (nth 2 x) gcs)))
+    (t (xav-a64-csp-fxk-p x gcs))))
+
+;; True when every GPR in bitmask `m` (from `r`) holds a provably non-pointer integer token in `st`.
+(def xav-a64-csp-mask-all-np-p ((st vec) (m i64) (r i64) (gcs map)) -> bool
+  (cond
+    ((or (fx>= r 31) (fx= m 0)) t)
+    ((and (not (fx= (fxand m (xav-bit r)) 0)) (not (xav-a64-csp-pure-np-tok-p (at st r) gcs))) nil)
+    (t (xav-a64-csp-mask-all-np-p st m (fx+ r 1) gcs))))
+
+;; True when `op` is a pure integer ALU/bitop/shift instruction that cannot conjure a GC pointer from non-pointer inputs.
+(def xav-a64-csp-pure-np-alu-p ((op sym)) -> bool
+  (not (null (member op '(mul madd msub neg-r mvn-r rev32 rev rbit sdiv udiv udiv32
+                          and-r bic-r and-bm and-bm0 ubfm sbfm lsrv asrv ror-i32 ror-i64 rorv rorv32)))))
+
+;; SSA roots in `af` whose AIR definition is syntactically tag-0 (`l.shl _ (i k>=3)`, `l.and`/`l.const` tag-0,
+;; or closed tag-0 ops via `xav-a64-csp-fv-inst-a8-p`), without trusting `(attr tag0 t)`.
+(def- xav-a64-csp-air-tag0 ((af vec) (eqv map)) -> map
+  (xav-list-fold
+    (lambda ((m map) b) -> map
+      (xav-list-fold
+        (lambda ((m2 map) (pi list)) -> map
+          (let ((ds (nth 0 pi)))
+            (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))
+                     (or (xav-a64-csp-fv-inst-a8-p pi eqv m2)
+                         (and (equal (nth 1 pi) "l.const") (fx= (xav-list-len (nth 2 pi)) 1)
+                              (xav-a64-csp-fv-op-a8-p (car (nth 2 pi)) eqv m2))))
+              (put m2 (xav-a64-csp-root eqv (car (car ds)) 16) t)
+              m2)))
+        m (at b 3)))
+    (map) (at af 1)))
+
+;; True when def-anchor token `dt` may soundly inherit `'np` from proven non-pointer machine token `t0`
+;; (weak fused non-GC or AIR-proven-tag0 anchor on `'ni`/`(ni . _)`, or strong non-GC anchor on `'ni`/`(k . _)`).
+(def xav-a64-csp-np-anchor-ok-p (t0 (dt pair) (gcs map) t0a) -> bool
+  (let ((k0 (car dt)) (nm0 (cdr dt)))
+    (and (stringp nm0)
+         (or (and (eq k0 'w) (or (not (has gcs nm0)) (and (mapp t0a) (has t0a nm0))))
+             (and (eq k0 'v) (not (has gcs nm0))))
+         (or (eq t0 'ni)
+             (and (pairp t0)
+                  (or (eq (car t0) 'ni)
+                      (and (eq (car t0) 'k) (not (has gcs nm0)))))))))
 
 ;; Token names a GC slot may hold: the identity-class root (xav-a64-csp-eqv) of every `val`-typed value (an
 ;; `l.fix.word` of a tag-0 word or a re-typing copy reuses its operand's bits).

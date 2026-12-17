@@ -1222,6 +1222,7 @@
                      ((and (xav-a64-csp-tag0-p a gcs) (xav-a64-csp-tag0-p b gcs)
                            (or (eq (car a) 'f0) (eq (car b) 'f0) (not (xav-a64-csp-tag0-p (xav-a64-csp-tmk 'w inter) gcs))))
                       'f0)
+                     ((and (eq (car a) 'np) (eq (car b) 'np)) 'np)
                      ((and (eq (car a) 'v) (eq (car b) 'v)) 'v)
                      (t 'w))
                    inter)))
@@ -1240,6 +1241,7 @@
     ((and (or (xav-a64-csp-gc-safe-p a gcs) (eq a 'eroot) (and (pairp a) (eq (car a) 'e) (fx>= (cdr a) 19) (fx<= (cdr a) 22)))
           (or (xav-a64-csp-gc-safe-p b gcs) (eq b 'eroot) (and (pairp b) (eq (car b) 'e) (fx>= (cdr b) 19) (fx<= (cdr b) 22)))) 'eroot)
     ((or (xav-a64-csp-dp-join-p a gcs) (xav-a64-csp-dp-join-p b gcs)) 'dp)
+    ((and (xav-a64-csp-pure-np-tok-p a gcs) (xav-a64-csp-pure-np-tok-p b gcs)) 'ni)
     (t 'unk)))
 
 ;; True for a word no path makes a heap pointer: nil, t, a fixnum constant, a `b1` value or tag-0 fixnum (`gcs` maps
@@ -1274,7 +1276,7 @@
 ;; `(kind . (NAME ...))` for the several SSA values whose bits one word holds; nil for any other token.
 (def- xav-a64-csp-tnames (x) -> list
   (cond
-    ((not (and (pairp x) (or (eq (car x) 'v) (eq (car x) 'w) (eq (car x) 'f0)))) nil)
+    ((not (and (pairp x) (or (eq (car x) 'v) (eq (car x) 'w) (eq (car x) 'f0) (eq (car x) 'np)))) nil)
     ((stringp (cdr x)) (list (cdr x)))
     (t (cdr x))))
 
@@ -1555,7 +1557,7 @@
   (cond
     ((or (fx>= r lim) (fx= m 0)) st)
     ((fx= (fxand m (xav-bit r)) 0) (xav-a64-csp-fresh-loop st m (fx+ r 1) lim base x))
-    (t (xav-a64-csp-fresh-loop (put st (fx+ base r) (if (and (pairp x) (or (eq (car x) 'i) (eq (car x) 'dp))) (cons (car x) (fx+ (fx* (cdr x) 64) (fx+ base r))) x))
+    (t (xav-a64-csp-fresh-loop (put st (fx+ base r) (if (and (pairp x) (or (eq (car x) 'i) (eq (car x) 'dp) (eq (car x) 'ni))) (cons (car x) (fx+ (fx* (cdr x) 64) (fx+ base r))) x))
          (fx- m (xav-bit r)) (fx+ r 1) lim base x))))
 
 ;; Frame word map `fm` after a store of bytes [lo, hi): every overlapped word dropped, then the aligned 8-byte words
@@ -1710,14 +1712,17 @@
               (x (cond
                    ((and (equal x0 fr) (fx= (fxand k 7) 0) (xav-a64-csp-tag0-p src (at cx 6))) 'tag0)
                    ((and (equal x0 fr) (xav-a64-csp-ptr-src-p src (at cx 2) (at cx 6))) (cons 'dp (cdr fr)))
+                   ((and (equal x0 fr) (xav-a64-csp-pure-np-tok-p src (at cx 6))) (cons 'ni (cdr fr)))
                    (t x0))))
          (if (equal d 31) (put st 31 x) (xav-a64-csp-gset st d x))))
       ((add-r sub-r adds-r subs-r)
        (let* ((a (xav-a64-csp-gtok st (xav-i2 ins) nil))
               (b (xav-a64-csp-gtok st (xav-i3 ins) nil))
               (x0 (xav-a64-csp-tadd-r a b (member op '(sub-r subs-r)) fr (at cx 6)))
-              (x (if (and (equal x0 fr) (or (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6)) (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6))))
-                   (cons 'dp (cdr fr)) x0)))
+              (x (cond
+                   ((and (equal x0 fr) (or (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6)) (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6)))) (cons 'dp (cdr fr)))
+                   ((and (equal x0 fr) (xav-a64-csp-pure-np-tok-p a (at cx 6)) (xav-a64-csp-pure-np-tok-p b (at cx 6))) (cons 'ni (cdr fr)))
+                   (t x0))))
          (xav-a64-csp-gset st d x)))
       (mul
        (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
@@ -1903,15 +1908,19 @@
          (s2 (xav-list-fold (lambda ((s vec) d) -> vec
                               (let* ((sl (car (cdr d)))
                                      (src (xav-a64-csp-copy-src st ins sl))
-                                     (tk (if (and (xav-a64-csp-tag0-p (at s0 sl) (at cx 6)) (pairp (car d)) (member (car (car d)) '(v w)))
-                                           (cons 'f0 (cdr (car d)))
-                                           (car d)))
+                                     (tk (cond
+                                           ((and (xav-a64-csp-tag0-p (at s0 sl) (at cx 6)) (pairp (car d)) (member (car (car d)) '(v w)))
+                                            (cons 'f0 (cdr (car d))))
+                                           ((and (pairp (car d)) (not (xav-a64-csp-fxk-p (car d) (at cx 6)))
+                                                 (xav-a64-csp-np-anchor-ok-p (at s0 sl) (car d) (at cx 6) (at cx 10)))
+                                            (cons 'np (cdr (car d))))
+                                           (t (car d))))
                                      (specs (if (and (fx> (vec-len cx) 7) (pairp (car d))) (get-or (at cx 7) (cdr (car d)) nil) nil)))
                                 (cond
                                   ((or (xav-a64-csp-frame-tok-p (at s0 sl)) (xav-a64-csp-tc-tok-p (at s0 sl))) s)
                                   ((pairp specs) (xav-a64-csp-apply-lsel s s0 sl tk src specs (at cx 6) (cdr (car d)) (cdr (cdr d))))
                                   ((pairp (xav-a64-csp-tnames src)) s)
-                                  ((and (pairp src) (eq (car src) 'i))
+                                  ((and (pairp src) (or (eq (car src) 'i) (eq (car src) 'ni)))
                                    (xav-a64-csp-subst-tok (put (xav-a64-csp-kill-if s (cdr (car d)) (cdr (cdr d)) (at cx 6)) sl tk) src tk))
                                   (t (put (xav-a64-csp-kill-if s (cdr (car d)) (cdr (cdr d)) (at cx 6)) sl tk)))))
                s1 (get-or (at cx 0) j nil)))
@@ -2209,7 +2218,7 @@
 ;; Detect a dual shrink-wrapped prologue split at `ecut`: returns `(values ok ti te fe)` where `[ti..te)` and
 ;; `[ecut+1..fe)` are the two exclusive prologue copies (neither containing `idx` nor reachable from any loop).
 (def- xav-a64-bcs-sw-pro ((imap vec) (ecut i64) (n i64) (idx i64) (lmap xai-str-int-map) (reach (? xai-int-int-map))
-                          (l2b xai-str-int-map) (ind-blks pair)) -> (values bool i64 i64 i64)
+                          (l2b xai-str-int-map) (sbm vec)) -> (values bool i64 i64 i64)
   (if (or (fx>= ecut n) (fx< idx ecut))
     (values nil -1 -1 -1)
     (let* ((ins (at imap ecut)) (op (car ins)))
@@ -2219,7 +2228,7 @@
                (ti (if (null tg) -1 (get-or lmap tg -1))))
           (if (or (fx< ti 2) (fx<= (fx- ti 1) ecut) (null tg)
                   (not (case (car (at imap (fx- ti 2))) ((b b-far ret br brk) t) (else nil)))
-                  (not (fx= (xav-a64-bcs-sole-br imap 0 n tg -1 l2b ind-blks) ecut)))
+                  (not (fx= (xav-a64-bcs-sole-br-at sbm l2b tg) ecut)))
             (values nil -1 -1 -1)
             (let ((te (xav-a64-bcs-sw-end imap ti n idx lmap reach))
                   (fe (xav-a64-bcs-sw-end imap (fx+ ecut 1) n idx lmap reach)))
@@ -2378,21 +2387,6 @@
         (not (null (member bi (cdr ind-blks))))
         (and (null (cdr ind-blks)) (xav-a64-bcs-has-br-p imap 0 (vec-len imap))))))
 
-;; Find sole branch targeting normalized label `lbl` in `imap[k..n)` (`-1` if none, `-2` if multiple, address-taken, or indirectly targeted).
-(def- xav-a64-bcs-sole-br ((imap vec) (k i64) (n i64) (lbl str) (found i64) (l2b xai-str-int-map) (ind-blks pair)) -> i64
-  (cond
-    ((and (fx= k 0) (xav-a64-bcs-ind-hit-p imap lbl l2b ind-blks)) -2)
-    ((fx>= k n) found)
-    (t
-     (let* ((ins (at imap k)) (op (car ins))
-            (adr (and (case op ((adr-lbl adr-lbl-add) t) (else nil)) (equal (xav-lbl-key (xav-i2 ins)) lbl)))
-            (tg (xav-a64-bcs-br-tgt ins)))
-       (cond
-         (adr -2)
-         ((and (not (null tg)) (equal tg lbl))
-          (if (fx>= found 0) -2 (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl k l2b ind-blks)))
-         (t (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl found l2b ind-blks)))))))
-
 ;; True when `imap[k..lim)` contains no control-flow or call instruction.
 (def- xav-a64-bcs-straight-p ((imap vec) (k i64) (lim i64)) -> bool
   (cond
@@ -2406,7 +2400,7 @@
 ;; Match the negative-index wrap-around diamond at `(lbl M)` (`imap[k]`): fallthrough `(cmp-r r0 rlen); (bcond "cs" S)`
 ;; (with optional `(mov-rr didx r0)` before `(lbl M)`) and sole branch `pj` `(cmp-r didx rlen); (bcond "cc" M)` from
 ;; straight-line block `S`. Returns `(values didx rlen si pj ck)` where `ck` is the fallthrough `cmp-r` index.
-(def- xav-a64-bcs-neg-idx-merge ((imap vec) (k i64) (l2b xai-str-int-map) (ind-blks pair)) -> (values i64 i64 i64 i64 i64)
+(def- xav-a64-bcs-neg-idx-merge ((imap vec) (k i64) (l2b xai-str-int-map) (sbm vec)) -> (values i64 i64 i64 i64 i64)
   (if (or (fx< k 2) (not (eq (car (at imap k)) 'lbl)))
     (values -1 -1 -1 -1 -1)
     (let* ((mk (xav-lbl-key (xav-i1 (at imap k))))
@@ -2426,7 +2420,7 @@
                     (or (not has-mv) (equal (xav-i2 m1) (xav-i1 c1)))))
         (values -1 -1 -1 -1 -1)
         (let ((didx (if has-mv (xav-i1 m1) (xav-i1 c1))) (rlen (xav-i2 c1)) (sk (xav-lbl-key (xav-i2 b1)))
-              (pj (xav-a64-bcs-sole-br imap 0 n mk -1 l2b ind-blks)))
+              (pj (xav-a64-bcs-sole-br-at sbm l2b mk)))
           (if (not (and (stringp sk) (not (fx= didx rlen)) (fx>= pj 2)
                         (eq (car (at imap pj)) 'bcond) (equal (xav-i1 (at imap pj)) "cc")
                         (eq (car (at imap (fx- pj 1))) 'cmp-r) (equal (xav-i1 (at imap (fx- pj 1))) didx)
@@ -2435,7 +2429,7 @@
             (let ((si (xav-a64-bcs-find-lbl imap 0 n sk)))
               (if (and (fx>= si 1) (fx< si pj) (fx<= (fx- pj si) 8)
                        (case (car (at imap (fx- si 1))) ((b b-far ret br brk) t) (else nil))
-                       (fx= (xav-a64-bcs-sole-br imap 0 n sk -1 l2b ind-blks) bi)
+                       (fx= (xav-a64-bcs-sole-br-at sbm l2b sk) bi)
                        (xav-a64-bcs-straight-p imap (fx+ si 1) pj))
                 (values didx rlen si pj ck)
                 (values -1 -1 -1 -1 -1)))))))))
@@ -2444,7 +2438,7 @@
 ;; `0 <= didx` and `didx + req < len(rstr)`. Requires `rlen` unwritten up to `idx` and never crosses arbitrary labels.
 (def- xav-a64-bcs-find-chk ((imap vec) (j i64) (lim i64) (idx i64) (ecut i64) (didx i64) (rfix i64) (req i64) (fm i64)
                             (lm xai-int-int-map) (lm-ent xai-int-int-map) (sp-ent xai-int-int-map)
-                            (has-lo bool) (max-m i64) (allow-lbl bool) (l2b xai-str-int-map) (ind-blks pair)) -> bool
+                            (has-lo bool) (max-m i64) (allow-lbl bool) (l2b xai-str-int-map) (sbm vec)) -> bool
   (cond
     ((and has-lo (fx>= max-m req)) t)
     ((fx< j lim) nil)
@@ -2459,12 +2453,12 @@
                        (fx- j 3) (fx- j 2))))
             (cond
               ((and (fx>= sl 0) (equal r1 didx))
-               (xav-a64-bcs-find-chk imap (fx- j 2) lim idx ecut didx rfix req fm lm lm-ent sp-ent t (if (fx> sl max-m) sl max-m) allow-lbl l2b ind-blks))
+               (xav-a64-bcs-find-chk imap (fx- j 2) lim idx ecut didx rfix req fm lm lm-ent sp-ent t (if (fx> sl max-m) sl max-m) allow-lbl l2b sbm))
               ((and (fx>= sl 0) (fx>= ak 0) (eq (car (at imap ak)) 'add-i)
                     (equal (xav-i1 (at imap ak)) r1) (equal (xav-i2 (at imap ak)) didx)
                     (fixnump (xav-i3 (at imap ak))) (fx> (xav-i3 (at imap ak)) 0))
                (let ((m1 (fx+ sl (xav-i3 (at imap ak)))))
-                 (xav-a64-bcs-find-chk imap (fx- ak 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b ind-blks)))
+                 (xav-a64-bcs-find-chk imap (fx- ak 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b sbm)))
               ((and (fx>= sl 0) (fx>= rfix 0) (fx>= j 3) (eq (car (at imap (fx- j 2))) 'sbfm)
                     (equal (xav-i1 (at imap (fx- j 2))) r1) (equal (xav-i3 (at imap (fx- j 2))) 3)
                     (equal (xav-i4 (at imap (fx- j 2))) 63) (eq (car (at imap (fx- j 3))) 'add-i)
@@ -2473,10 +2467,10 @@
                     (fx> (xav-i3 (at imap (fx- j 3))) 0) (fx= (fxand (xav-i3 (at imap (fx- j 3))) 7) 0)
                     (not (xav-a64-bcs-reg-written-p imap (fx- j 2) idx rfix)))
                (let ((m1 (fx+ sl (fxshr (xav-i3 (at imap (fx- j 3))) 3))))
-                 (xav-a64-bcs-find-chk imap (fx- j 4) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b ind-blks)))
-              (t (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo max-m allow-lbl l2b ind-blks)))))
+                 (xav-a64-bcs-find-chk imap (fx- j 4) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b sbm)))
+              (t (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo max-m allow-lbl l2b sbm)))))
          ((and (eq op 'lbl) allow-lbl (not has-lo))
-          (bind (md mr si pj ck) (if (fx= req 0) (xav-a64-bcs-neg-idx-merge imap j l2b ind-blks) (values -1 -1 -1 -1 -1))
+          (bind (md mr si pj ck) (if (fx= req 0) (xav-a64-bcs-neg-idx-merge imap j l2b sbm) (values -1 -1 -1 -1 -1))
             (cond
               ((and (fx>= si 0) (fx= md didx)
                     (bind (_sp1 lm-pre)
@@ -2490,23 +2484,27 @@
               ((and (fx>= max-m req) (fx> j 0)
                     (case (car (at imap (fx- j 1))) ((b b-far ret br brk) t) (else nil)))
                (let* ((lk (xav-lbl-key (xav-i1 ins)))
-                      (pj2 (if (stringp lk) (xav-a64-bcs-sole-br imap 0 (vec-len imap) lk -1 l2b ind-blks) -1)))
+                      (pj2 (if (stringp lk) (xav-a64-bcs-sole-br-at sbm l2b lk) -1)))
                  (and (fx> pj2 0)
                       (xav-a64-bcs-find-chk imap (fx- pj2 1) (if (fx> (fx- pj2 12) 0) (fx- pj2 12) 0)
-                        (if (fx<= pj2 ecut) ecut pj2) ecut didx -1 0 fm lm-ent lm-ent sp-ent nil -1 nil l2b ind-blks))))
+                        (if (fx<= pj2 ecut) ecut pj2) ecut didx -1 0 fm lm-ent lm-ent sp-ent nil -1 nil l2b sbm))))
+              ((and (fx> j 0) (not (case (car (at imap (fx- j 1))) ((b b-far ret br brk) t) (else nil)))
+                    (xav-a64-bcs-split-merge-ok-p imap j ecut didx req fm lm-ent sp-ent l2b sbm))
+               t)
               (t nil))))
          ((case op ((lbl bl blr b b-far ret br brk) t) (else nil)) nil)
          ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit didx)) 0))
-          (if (and (fx= req 0) (eq op 'add-i) (equal (xav-i1 ins) didx) (fixnump (xav-i2 ins))
-                   (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 8))
-            (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut (xav-i2 ins) -1 (xav-i3 ins) fm lm lm-ent sp-ent nil -1 nil l2b ind-blks)
+          (if (and (eq op 'add-i) (equal (xav-i1 ins) didx) (fixnump (xav-i2 ins))
+                   (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 8)
+                   (fx<= (fx+ req (xav-i3 ins)) 16))
+            (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut (xav-i2 ins) -1 (fx+ req (xav-i3 ins)) fm lm lm-ent sp-ent nil -1 nil l2b sbm)
             nil))
-         (t (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo max-m allow-lbl l2b ind-blks)))))))
+         (t (xav-a64-bcs-find-chk imap (fx- j 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent has-lo max-m allow-lbl l2b sbm)))))))
 
 ;; Scan straight-line backward `[lim..j]` (crossing only a verified negative-index diamond where `base` is unwritten)
 ;; for `(add-i base rstr 13/14)`.
 (def- xav-a64-bcs-find-base-blk ((imap vec) (j i64) (lim i64) (base i64) (w i64)
-                                 (l2b xai-str-int-map) (ind-blks pair)) -> (values i64 i64 i64)
+                                 (l2b xai-str-int-map) (sbm vec)) -> (values i64 i64 i64)
   (if (fx< j lim)
     (values -1 -1 0)
     (let* ((ins (at imap j)) (op (car ins)))
@@ -2516,25 +2514,25 @@
               (or (equal (xav-i3 ins) 14) (and (equal (xav-i3 ins) 13) (fx= w 8))))
          (values j (xav-i2 ins) (xav-i3 ins)))
         ((eq op 'lbl)
-         (bind (md _r si pj ck) (xav-a64-bcs-neg-idx-merge imap j l2b ind-blks)
+         (bind (md _r si pj ck) (xav-a64-bcs-neg-idx-merge imap j l2b sbm)
            (if (and (fx>= si 0) (or (fx= ck (fx- j 2)) (not (fx= md base)))
                     (not (xav-a64-bcs-reg-written-p imap (fx+ si 1) pj base)))
-             (xav-a64-bcs-find-base-blk imap ck lim base w l2b ind-blks)
+             (xav-a64-bcs-find-base-blk imap ck lim base w l2b sbm)
              (values -1 -1 0))))
         ((case op ((b b-far bl blr ret br brk) t) (else nil)) (values -1 -1 0))
         ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit base)) 0)) (values -1 -1 0))
-        (t (xav-a64-bcs-find-base-blk imap (fx- j 1) lim base w l2b ind-blks))))))
+        (t (xav-a64-bcs-find-base-blk imap (fx- j 1) lim base w l2b sbm))))))
 
 ;; Locate dominating `(add-i base rstr 13/14)` in `idx`'s basic block (or across a verified negative-index diamond)
 ;; or the dominating entry block `[1..ecut)` (requiring `base` never written on any path able to reach `idx`).
 (def- xav-a64-bcs-find-base ((imap vec) (idx i64) (ecut i64) (bstart i64) reach (base i64) (w i64)
-                             (l2b xai-str-int-map) (ind-blks pair)) -> (values i64 i64 i64)
+                             (l2b xai-str-int-map) (sbm vec)) -> (values i64 i64 i64)
   (let ((lim (if (fx> (fx- idx 80) 1) (fx- idx 80) 1)))
-    (bind (jb rstr off) (xav-a64-bcs-find-base-blk imap (fx- idx 1) lim base w l2b ind-blks)
+    (bind (jb rstr off) (xav-a64-bcs-find-base-blk imap (fx- idx 1) lim base w l2b sbm)
       (cond
         ((fx>= jb 1) (values jb rstr off))
         ((fx>= bstart ecut)
-         (bind (jb2 rstr2 off2) (xav-a64-bcs-find-base-blk imap (fx- ecut 1) 1 base w l2b ind-blks)
+         (bind (jb2 rstr2 off2) (xav-a64-bcs-find-base-blk imap (fx- ecut 1) 1 base w l2b sbm)
            (if (and (fx>= jb2 1)
                     (not (xav-a64-bcs-reg-written-reach-p imap (fx+ jb2 1) (vec-len imap)
                            (xav-a64-bcs-blk-start imap (fx+ jb2 1)) reach base)))
@@ -2793,13 +2791,13 @@
 
 ;; Classify string payload load at `imap[i]`: `1` = self-contained bounded `ro` load, `2` = CFG-sound `bcs` read, `0` = none.
 (def xav-a64-sa-str-pay-ld-k ((op sym) (ins list) (imap vec) (i i64) sp-off (xlens xai-str-int-map)
-                              (vbase i64) (no-oc bool) (l2b xai-str-int-map) (ind-blks pair)) -> i64
+                              (vbase i64) (no-oc bool) (l2b xai-str-int-map) (ind-blks pair) sbm) -> i64
   (cond
     ((not (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh)))
      0)
     ((xav-a64-ro-sa-load-ok-p ins sp-off) 1)
-    ((and (not no-oc) (fx> (map-len xlens) 0) (equal (xav-i4 ins) 0)
-          (xav-a64-sa-bc-str-read-p imap i (xav-i2 ins) (xav-i3 ins) (xav-a64-load-width op) sp-off vbase l2b ind-blks))
+    ((and (not no-oc) (fx> (map-len xlens) 0) (equal (xav-i4 ins) 0) (vecp sbm)
+          (xav-a64-sa-bc-str-read-p imap i (xav-i2 ins) (xav-i3 ins) (xav-a64-load-width op) sp-off vbase l2b ind-blks sbm))
      2)
     (t 0)))
 
@@ -2890,7 +2888,7 @@
 ;; True when `(ldr-r{b,h,w,x} d base didx 0)` at `imap[idx]` is a CFG-sound in-bounds read of an unshifted tag-2 string
 ;; payload (`base = rstr + 14` with `didx + w - 1 < [rstr + 6]`, or `base = rstr + 13` with `w == 8` and `didx + 6 < [rstr + 6]`).
 (def xav-a64-sa-bc-str-read-p ((imap vec) (idx i64) (base i64) (didx i64) (w i64) sp-off (vbase i64)
-                               (l2b xai-str-int-map) (ind-blks pair)) -> bool
+                               (l2b xai-str-int-map) (ind-blks pair) (sbm vec)) -> bool
   (if (or (fx< idx 3) (fx< base 0) (fx>= base 28) (fx< didx 0) (fx>= didx 30) (fx= base didx))
     nil
     (let* ((n (vec-len imap))
@@ -2902,8 +2900,8 @@
                (fm (xav-a64-bcs-fa-mask imap n 2684354560 8)))
           (bind (lmap reach) (xav-a64-bcs-reach-info imap n bstart)
             (let ((ecut (xav-a64-bcs-entry-cut imap 1 n lmap reach)))
-              (bind (sw-ok sw-ti sw-te sw-fe) (xav-a64-bcs-sw-pro imap ecut n idx lmap reach l2b ind-blks)
-                (bind (jb rstr off) (xav-a64-bcs-find-base imap idx ecut bstart reach base w l2b ind-blks)
+              (bind (sw-ok sw-ti sw-te sw-fe) (xav-a64-bcs-sw-pro imap ecut n idx lmap reach l2b sbm)
+                (bind (jb rstr off) (xav-a64-bcs-find-base imap idx ecut bstart reach base w l2b sbm)
                   (if (or (fx< jb 1)
                           (and (not (fx= rstr base)) (xav-a64-sa-reg-shifted-p sp-off rstr))
                           (and (not (fx= (fxand vbase 1024) 0))
@@ -2929,9 +2927,9 @@
                                   nil
                                   (or (let ((lim (if (fx> (fx- idx 16) 0) (fx- idx 16) 0))
                                             (rfix (xav-a64-bcs-fix-src imap (fx- idx 1) (if (fx> (fx- idx 16) bstart) (fx- idx 16) bstart) didx)))
-                                        (xav-a64-bcs-find-chk imap (fx- idx 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent nil -1 t l2b ind-blks))
+                                        (xav-a64-bcs-find-chk imap (fx- idx 1) lim idx ecut didx rfix req fm lm lm-ent sp-ent nil -1 t l2b sbm))
                                       (and (fx= req 0)
-                                           (xav-a64-bcs-bce-loop-p imap idx jb didx rstr oreg ssl l2b ind-blks))))))))))))))))))))
+                                           (xav-a64-bcs-bce-loop-p imap idx jb didx rstr oreg ssl l2b ind-blks sbm))))))))))))))))))))
 
 ;; True when an `N=0` AArch64 logical bitmask immediate `(immr, imms)` clears all low 3 bits `(w & 7) == 0`.
 (def xav-a64-gc-bm0-fix-p ((immr i64) (imms i64)) -> bool

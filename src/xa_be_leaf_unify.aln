@@ -23,6 +23,7 @@
       ((eq rule 'R1) (xa-be-leaf-rw-r1 ref0 a))
       ((eq rule 'R1b) (xa-be-leaf-rw-r1b ref0 a))
       ((eq rule 'R1bt) (xa-be-leaf-rw-r1bt ref0 a))
+      ((eq rule 'R1c) (xa-be-leaf-rw-r1c ref0))
       ((eq rule 'R2) (xa-be-leaf-rw-r2 ref0 a))
       ((eq rule 'R2z) (xa-be-leaf-rw-r2z ref0 a))
       ((eq rule 'R3) (xa-be-leaf-rw-r3 ref0 a))
@@ -382,28 +383,29 @@
 ;; elim (R10s), delete dead code, then rewrite every cold/trap block strictly inside PRE to `(trap "leaf_bail")`.
 (def xa-be-leaf-ub-round (s r)
   (let* ((s0 (xa-be-leaf-ub-warm (list (xa-be-leaf-rw-dirty (put (nth 0 s) "round" r)) (nth 1 s) nil (nth 3 s))))
+         (has-bigs (fx> (map-len (get (nth 0 s0) "bigs")) 0))
          (km (xa-be-leaf-ub-keep-w2-map (nth 0 s0)))
          (s1 (xa-be-leaf-ub-try-each s0 r 'R1
                (xa-be-leaf-rw-unseen (xa-be-leaf-ub-blks-by-top (nth 0 s0) (get (nth 0 s0) "order") "br") km nil)))
-         (has-sa (or (fx> (map-len (get (nth 0 s1) "bigs")) 0)
-                     (pairp (xa-be-leaf-ub-insts-where (nth 0 s1) (get (nth 0 s1) "order") '("l.alloc") "ptr" nil))))
-         (s1s (if has-sa (xa-be-leaf-ub-try-each s1 r 'R10s (xa-be-leaf-ub-sp-blks (nth 0 s1))) s1))
+         (s1c (if (get (nth 0 s1) "no-r1c") s1
+                (let ((sr (if (xa-be-leaf-rw-r1c-elig-p (nth 0 s1)) (xa-be-leaf-ub-try s1 (list r 'R1c)) nil)))
+                  (if (and sr (eq (nth 1 sr) (nth 1 s1))) sr
+                    (let ((st (or sr s1))) (cons (put (nth 0 st) "no-r1c" t) (cdr st)))))))
+         (has-sa (or has-bigs (pairp (xa-be-leaf-ub-insts-where (nth 0 s1c) (get (nth 0 s1c) "order") '("l.alloc") "ptr" nil))))
+         (s1s (if has-sa (xa-be-leaf-ub-try-each s1c r 'R10s (xa-be-leaf-ub-sp-blks (nth 0 s1c))) s1c))
          (s1a (xa-be-leaf-ub-try-each s1s r 'R5s (xa-be-leaf-ub-insts-where (nth 0 s1s) (get (nth 0 s1s) "order") '("l.alloc") "ptr" nil)))
          (r517 (if (and (fx> r 1) (get (nth 0 s1a) "no-r5a17")) (cons nil nil)
                  (xa-be-leaf-ub-r5a17-cands (nth 0 s1a) (get (nth 0 s1a) "order") nil
                    (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (let ((c (get (nth 0 s1a) "caps"))) (if (null c) 0 c))) nil nil)))
-         (s1a1 (if (and (null (car r517)) (null (cdr r517)))
-                 (list (put (nth 0 s1a) "no-r5a17" t) (nth 1 s1a) (nth 2 s1a) (nth 3 s1a)) s1a))
+         (s1a1 (if (and (null (car r517)) (null (cdr r517))) (cons (put (nth 0 s1a) "no-r5a17" t) (cdr s1a)) s1a))
          (s1a2 (if (pairp (car r517)) (xa-be-leaf-ub-try-each s1a1 r 'R5a (car r517)) s1a1))
          (s1a30 (if (pairp (cdr r517)) (xa-be-leaf-ub-try-each s1a2 r 'R17 (cdr r517)) s1a2))
          ;; When R17 expanded a builtin with an R4 u64 seed diamond (e.g. rt_ffi_xxh64), run R11u immediately
          ;; before the next round's R1 folds fixnum-seeded tags, unlocking all 2^64 u64 seeds in Tier 1.
          (s1a3 (if (eq (nth 1 s1a30) (nth 1 s1a2)) s1a30 (xa-be-leaf-ub-carriers s1a30 r (get (nth 0 s1a30) "params"))))
-         (s1u (if (fx> (map-len (get (nth 0 s1a3) "bigs")) 0) (xa-be-leaf-ub-try s1a3 (list r 'R5u64a)) s1a3))
-         (s1b (if (fx> (map-len (get (nth 0 s1u) "bigs")) 0)
-                (xa-be-leaf-ub-try-each s1u r 'R1b (xa-be-leaf-ub-blks-by-top (nth 0 s1u) (get (nth 0 s1u) "order") "br"))
-                s1u))
-         (s1bt (if (and (not (nth 2 s1u)) (fx> (map-len (get (nth 0 s1b) "bigs")) 0))
+         (s1u (if has-bigs (xa-be-leaf-ub-try s1a3 (list r 'R5u64a)) s1a3))
+         (s1b (if has-bigs (xa-be-leaf-ub-try-each s1u r 'R1b (xa-be-leaf-ub-blks-by-top (nth 0 s1u) (get (nth 0 s1u) "order") "br")) s1u))
+         (s1bt (if (and (not (nth 2 s1u)) has-bigs)
                  (xa-be-leaf-ub-try-each s1b r 'R1bt (xa-be-leaf-ub-blks-by-top (nth 0 s1b) (get (nth 0 s1b) "order") "br"))
                  s1b))
          (s2 (xa-be-leaf-ub-try-each s1bt r 'R3 (xa-be-leaf-ub-r3-cands (nth 0 s1bt))))

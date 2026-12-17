@@ -1221,7 +1221,7 @@
       (else (values (fxor dirty (xav-a64-fp-cs-wmask ins)) saves)))))
 
 ;; Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction.
-(def- xav-a64-step-ubnds ((ins list) (ubnds xai-int-int-map) (um i64) (wmask i64)) -> (values xai-int-int-map i64)
+(def xav-a64-step-ubnds ((ins list) (ubnds xai-int-int-map) (um i64) (wmask i64)) -> (values xai-int-int-map i64)
   (let ((op (car ins)))
     (case op
       (movz
@@ -1282,8 +1282,8 @@
        (let ((bl (get-or xlens (xav-i2 ins) -1)))
          (put c0 (xav-i1 ins) (if (and (fx>= bl 0) (fx<= bl 16777215)) (fx- -281474976720000 bl) -281474976710668))))
       ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx< (xav-i1 ins) 31) (fx< (xav-i2 ins) 31)
-            (not (fx= (xav-a64-xstr-step-add op ins (get-or c0 (xav-i2 ins) 0)) 0)))
-       (put c0 (xav-i1 ins) (xav-a64-xstr-step-add op ins (get-or c0 (xav-i2 ins) 0))))
+            (not (fx= (xav-a64-xstr-step-add-ex op ins (get-or c0 (xav-i2 ins) 0)) 0)))
+       (put c0 (xav-i1 ins) (xav-a64-xstr-step-add-ex op ins (get-or c0 (xav-i2 ins) 0))))
       ((and (or (eq op 'movz) (eq op 'movn)) (fx< (xav-i1 ins) 31))
        (xav-a64-put-k48 c0 (xav-i1 ins) (xav-a64-movw-lo op (xav-i2 ins) (xav-i3 ins))
          (xav-a64-movw-hi op (xav-i2 ins) (xav-i3 ins))))
@@ -1994,13 +1994,13 @@
                         (let ((nsaves (if (and (at st 2) (not nfps)) (map) nsaves1)))
                           (bind (nub num)
                             (if (or (fx= (fxand wmask 2147483647) 0)
-                                    (and (fx= (at st 7) 0)
+                                    (and (fx= (at st 7) 0) (not (has (at st 13) 7000))
                                          (case op ((mov-rr movn movk add-i sub-i add-i12 sub-i12 adds-i subs-i orr-bm eor-bm
                                                            sbfm neg-r mvn-r add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv
                                                            csel ldur-x ldr-x ldp-off adr-lbl adr-lbl-add) t)
                                            (else nil))))
                               (values (at st 6) (at st 7))
-                              (xav-a64-step-ubnds ins (at st 6) (at st 7) wmask))
+                              (xav-a64-step-ubnds-ctx ins st wmask ctx))
                             (bind (ntc nstk nunk nctop nccand ncrec)
                               (if (and (fx= nsp (at st 0)) (eq nfr (at st 1)) (fx= nfpo (at st 3))
                                        (or (fx= (fxand wmask 2147483647) 0)
@@ -2056,7 +2056,7 @@
                                                         (if (not (fx= (fxand csa 2199023255552) 0)) 33554432 0))
                                                       f2))
                                                (nconsts
-                                                 (let ((nc1 (if (and (not nonst-gpr) (has nconsts1 4000))
+                                                 (let ((nc1 (if (and (not nonst-gpr) (or (has nconsts1 4000) (has nconsts1 7000)))
                                                               (xav-a64-consts-slot-inval nconsts1 ins st) nconsts1)))
                                                    (case op
                                                      ((bl csel cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
@@ -2148,7 +2148,7 @@
 ;; Apply `(r < u)` to `st`, also tightening `sr` to `u - c` when `imap[i0 - 2]` is `(add-i r sr c)` on non-wrapping `sr`,
 ;; or tightening an adjacent same-block `(mov-rr d r)` / `(mov-rr r sr)` copy to `u`.
 (def- xav-a64-st-with-ubnd-add ((st vec) (imap vec) (s i64) (i0 i64) (r i64) (u i64)) -> vec
-  (let ((st1 (xav-a64-st-with-ubnd st r u)))
+  (let ((st1 (xav-a64-st-with-ubnd-slot (xav-a64-st-with-ubnd st r u) imap s i0 r u)))
     (if (fx< i0 (fx+ s 2))
       st1
       (let ((p2 (at imap (fx- i0 2))))
@@ -2164,7 +2164,7 @@
           (t st1))))))
 
 ;; Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
-(def- xav-a64-st-with-ubnd ((st vec) (r i64) (u i64)) -> vec
+(def xav-a64-st-with-ubnd ((st vec) (r i64) (u i64)) -> vec
   (bind (nu nm) (xav-a64-ubnd-tighten (at st 6) (at st 7) r u)
     (put (put (xav-a64-st-clone st) 6 nu) 7 nm)))
 
@@ -2274,13 +2274,13 @@
                      (values (xav-a64-st-promote-crec st r) st))
                     (t (values st st)))))
                ((and (eq op1 'cmp-r) (fx< (xav-i1 ins1) 31) (fx< (xav-i2 ins1) 31) (has (at st 13) (xav-i2 ins1)))
-                (let ((r (xav-i1 ins1)) (k (get (at st 13) (xav-i2 ins1))))
+                (let ((r (xav-i1 ins1)) (rc (xav-i2 ins1)) (k (get (at st 13) (xav-i2 ins1))))
                   (cond
                     ((or (fx<= k 0) (fx> k 1073741824)) (values st st))
-                    ((or (equal cc "hi") (equal cc "a")) (values st (xav-a64-st-with-ubnd st r (fx+ k 1))))
-                    ((or (equal cc "ls") (equal cc "be")) (values (xav-a64-st-with-ubnd st r (fx+ k 1)) st))
-                    ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) (values st (xav-a64-st-with-ubnd st r k)))
-                    ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) (values (xav-a64-st-with-ubnd st r k) st))
+                    ((or (equal cc "hi") (equal cc "a")) (values st (xav-a64-st-with-ubnd-add-k st imap s i0 r rc (fx+ k 1))))
+                    ((or (equal cc "ls") (equal cc "be")) (values (xav-a64-st-with-ubnd-add-k st imap s i0 r rc (fx+ k 1)) st))
+                    ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) (values st (xav-a64-st-with-ubnd-add-k st imap s i0 r rc k)))
+                    ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) (values (xav-a64-st-with-ubnd-add-k st imap s i0 r rc k) st))
                     (t (values st st)))))
                (t (values st st)))))))
       (t (values st st)))))

@@ -2822,3 +2822,47 @@
              (cons t (cons br (cons (list 'ccmp-i other 0 4 cc) (cdr (cddr rev1)))))
              (cons chg0 rev1))))
         (t (cons chg0 rev1))))))
+
+;; True when AArch64 instructions `ia` (at `i-a`, or `-1` if outside `iv`) and `ib` (at `i-b`) in `iv` match in opcode
+;; and shift amount, or form a peephole-fused shifted<->unshifted pair with matching pre-shift direction and amount.
+(def xa-be-a64-ev-sh-match-p (iv ia i-a ib i-b)
+  (let* ((tab '((add-r-lsl add-r lsl . 4) (add-r-lsr add-r lsr . 4) (add-r-asr add-r asr . 4)
+                (sub-r-lsl sub-r lsl . 4) (sub-r-lsr sub-r lsr . 4) (sub-r-asr sub-r asr . 4)
+                (and-r-lsl and-r lsl . 4) (and-r-lsr and-r lsr . 4) (and-r-asr and-r asr . 4)
+                (orr-r-lsl orr-r lsl . 4) (orr-r-lsr orr-r lsr . 4) (orr-r-asr orr-r asr . 4)
+                (eor-r-lsl eor-r lsl . 4) (eor-r-lsr eor-r lsr . 4) (eor-r-asr eor-r asr . 4)
+                (cmp-r-lsl cmp-r lsl . 3) (cmp-r-lsr cmp-r lsr . 3) (cmp-r-asr cmp-r asr . 3)
+                (tst-r-lsl tst-r lsl . 3) (tst-r-lsr tst-r lsr . 3) (tst-r-asr tst-r asr . 3)))
+         (ea (assoc (car ia) tab)) (eb (assoc (car ib) tab)))
+    (cond
+      ((eq (car ia) (car ib)) (or (null ea) (equal (nth (cdr (cddr ea)) ia) (nth (cdr (cddr eb)) ib))))
+      ((or (and ea (eq (nth 1 ea) (car ib))) (and eb (eq (nth 1 eb) (car ia))))
+       (let* ((fwd (and ea (eq (nth 1 ea) (car ib))))
+              (i (if fwd i-b i-a)) (ui (if fwd ib ia))
+              (e (if fwd ea eb)) (sh-ins (if fwd ia ib))
+              (op (car ui)))
+         (or (fx< i 0)
+             (let ((r1 (case op ((add-r and-r orr-r eor-r) (nth 2 ui)) (tst-r (nth 1 ui)) (else -1)))
+                   (r2 (case op ((add-r sub-r and-r orr-r eor-r) (nth 3 ui)) ((cmp-r tst-r) (nth 2 ui)) (else -1)))
+                   (lim (if (fx> i 16) (fx- i 16) 0)) (dir (nth 2 e)) (amt (nth (cdr (cddr e)) sh-ins)))
+               (or (xa-be-a64-ev-pre-sh1 iv (fx- i 1) lim r1 dir amt)
+                   (xa-be-a64-ev-pre-sh1 iv (fx- i 1) lim r2 dir amt))))))
+      (t nil))))
+
+;; Backward straight-line scan `iv[lim..j]` for a defining `ubfm`/`sbfm` matching `(dir, amt)` on register `r`.
+(def- xa-be-a64-ev-pre-sh1 (iv j lim r dir amt)
+  (if (or (fx< j lim) (not (numberp r)) (fx< r 0) (fx>= r 29))
+    nil
+    (let* ((ins (at iv j)) (op (car ins)) (rd (nth 1 ins)))
+      (cond
+        ((or (member op '(lbl bl blr ret br brk)) (xa-be-a64-ev-br-p ins)) nil)
+        ((and (equal rd r) (or (eq op 'ubfm) (eq op 'sbfm)))
+         (let ((imr (nth 3 ins)) (ims (nth 4 ins)))
+           (or (and (eq op 'ubfm) (eq dir 'lsr) (equal ims 63) (equal imr amt))
+               (and (eq op 'sbfm) (eq dir 'asr) (equal ims 63) (equal imr amt))
+               (and (eq op 'ubfm) (eq dir 'lsl) (numberp imr) (fx>= imr 1)
+                    (equal ims (fx- imr 1)) (equal (fx- 64 imr) amt)))))
+        ((and (equal rd r) (eq op 'mov-rr))
+         (xa-be-a64-ev-pre-sh1 iv (fx- j 1) lim (nth 2 ins) dir amt))
+        ((xa-be-a64-ev-writes-p ins (cat "x" (str r))) nil)
+        (t (xa-be-a64-ev-pre-sh1 iv (fx- j 1) lim r dir amt))))))
