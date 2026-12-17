@@ -928,6 +928,268 @@
       (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x4 0) 1.0e-270) 1.0)) 1.0e-12) "qr u32 2e-270 x0")
       t)))
 
+;; Builds an n x n symmetric graded tridiagonal with d=0 and e[i] = r^i (reversed when rev-p).
+(def- mk-zero-chain-loop ((m !f64-vec) (i i64) (n i64) (cur f64) (r f64) (rev-p bool)) -> lc/Matrix
+  (if (fx>= i (fx- n 1))
+    (lc/make-matrix n n m)
+    (let* ((p (if rev-p (fx- (fx- n 1) i) i))
+           (q (if rev-p (fx- p 1) (fx+ p 1))))
+      (mk-zero-chain-loop
+        (f64-vec-set (f64-vec-set m (fx+ (fx* p n) q) cur) (fx+ (fx* q n) p) cur)
+        (fx+ i 1) n (f64* cur r) r rev-p))))
+
+;; Builds an n x n strictly SPD graded tridiagonal: d[i] = r^i, e[i] = 0.5*sqrt(d[i])*sqrt(d[i+1]).
+(def- mk-spd-chain-loop ((m !f64-vec) (i i64) (n i64) (cur f64) (r f64) (rev-p bool)) -> lc/Matrix
+  (if (fx>= i n)
+    (lc/make-matrix n n m)
+    (let* ((p (if rev-p (fx- (fx- n 1) i) i))
+           ((m1 !f64-vec) (f64-vec-set m (fx+ (fx* p n) p) cur))
+           ((m2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (let ((q (if rev-p (fx- p 1) (fx+ p 1)))
+                                  (ev (f64* 0.5 (f64* (f64sqrt cur) (f64sqrt (f64* cur r))))))
+                              (f64-vec-set (f64-vec-set m1 (fx+ (fx* p n) q) ev) (fx+ (fx* q n) p) ev))
+                            m1)))
+      (mk-spd-chain-loop m2 (fx+ i 1) n (f64* cur r) r rev-p))))
+
+;; Builds an n x n V-shaped symmetric graded tridiagonal (large at both ends, tiny in middle).
+(def- mk-v-chain-loop ((m !f64-vec) (i i64) (n i64) (r f64) (spd-p bool)) -> lc/Matrix
+  (if (fx>= i n)
+    (lc/make-matrix n n m)
+    (let* ((k0 (let ((b (fx- (fx- n 1) i))) (if (fx< i b) i b)))
+           (di (if spd-p (pow-f64-int r k0 1.0) 0.0))
+           ((m1 !f64-vec) (f64-vec-set m (fx+ (fx* i n) i) di))
+           ((m2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (let* ((i1 (fx+ i 1))
+                                   (ev (if spd-p
+                                         (let* ((k1 (let ((b (fx- (fx- n 1) i1))) (if (fx< i1 b) i1 b)))
+                                                (di1 (pow-f64-int r k1 1.0)))
+                                           (f64* 0.5 (f64* (f64sqrt di) (f64sqrt di1))))
+                                         (let ((ke (let ((b (fx- (fx- n 2) i))) (if (fx< i b) i b))))
+                                           (pow-f64-int r ke 1.0)))))
+                              (f64-vec-set (f64-vec-set m1 (fx+ (fx* i n) i1) ev) (fx+ (fx* i1 n) i) ev))
+                            m1)))
+      (mk-v-chain-loop m2 (fx+ i 1) n r spd-p))))
+
+;; Computes b^k for nonnegative fixnum k.
+(def- pow-f64-int ((b f64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (pow-f64-int b (fx- k 1) (f64* acc b))))
+
+;; Verifies ||A*V - V*diag(w)||_inf / max(1, ||A||_inf) <= tol and ||V^T*V - I||_inf <= tol.
+(def- check-sym-eig-cert ((a lc/Matrix) (tol f64) (label str)) -> la/SymEigResult
+  (let* ((er (match (la/sym-eig a)
+               ((r/Ok res) res)
+               ((r/Err msg) (error (cat "FAIL sym-eig " label ": " msg)))))
+         (n (lc/matrix-rows a))
+         (w (la/symeigresult-values er))
+         (v (la/symeigresult-vectors er))
+         (av (ok-m (la/mat-mul a v) (cat label " A*V")))
+         (vt (ok-m (la/mat-transpose v) (cat label " V^T")))
+         (vtv (ok-m (la/mat-mul vt v) (cat label " V^T*V")))
+         (eye (ok-m (la/mat-eye n) (cat label " eye")))
+         (orth (ok-f (la/mat-norm-inf (ok-m (la/mat-sub vtv eye) (cat label " orth"))) (cat label " orth-n")))
+         (anrm (ok-f (la/mat-norm-inf a) (cat label " anrm")))
+         (rerr (sym-eig-max-res (lc/matrix-data av) (lc/matrix-data v) w n 0 0.0)))
+    (progn
+      (assert-true (f64< orth tol) (cat label " orthogonality"))
+      (assert-true (f64< rerr (f64* tol (if (f64> anrm 1.0) anrm 1.0))) (cat label " residual"))
+      er)))
+
+;; Computes max_{i,j} |(A*V)[i,j] - V[i,j]*w[j]| over flat n x n row-major buffers.
+(def- sym-eig-max-res ((av f64-vec) (v f64-vec) (w f64-vec) (n i64) (idx i64) (mx f64)) -> f64
+  (if (fx>= idx (fx* n n))
+    mx
+    (let* ((c (fxmod idx n))
+           (d (rm/f64-abs (f64- (f64-vec-ref av idx) (f64* (f64-vec-ref v idx) (f64-vec-ref w c))))))
+      (sym-eig-max-res av v w n (fx+ idx 1) (if (f64> d mx) d mx)))))
+
+;; Regression: graded symmetric chains (forward, reverse, V-shaped, SPD, and decoupled subnormal blocks)
+;; must converge with exact orthogonality and no spurious negative eigenvalues on strictly SPD inputs.
+(def- test-sym-eig-graded-and-subnormal () -> bool
+  (let* ((z6f (mk-zero-chain-loop (f64-vec-make 36 0.0) 0 6 1.0 1.0e-50 nil))
+         (z6r (mk-zero-chain-loop (f64-vec-make 36 0.0) 0 6 1.0 1.0e-50 t))
+         (z15f (mk-zero-chain-loop (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 nil))
+         (z15r (mk-zero-chain-loop (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 t))
+         (z10s (mk-zero-chain-loop (f64-vec-make 100 0.0) 0 10 1.0 1.0e-40 nil))
+         (s15f (mk-spd-chain-loop (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 nil))
+         (s15r (mk-spd-chain-loop (f64-vec-make 225 0.0) 0 15 1.0 1.0e-20 t))
+         (v30 (mk-v-chain-loop (f64-vec-make 900 0.0) 0 30 1.0e-15 t))
+         (zv30 (mk-v-chain-loop (f64-vec-make 900 0.0) 0 30 1.0e-15 nil))
+         ;; Decoupled block-diagonal: diag(1.0) + 4x4 subnormal tridiagonal (overall amax=1.0 -> tests per-block scaling)
+         (bsub (ok-m (la/mat-new 5 5 (f64-vec-from-list (list
+                 1.0 0.0 0.0 0.0 0.0
+                 0.0 0.0 1.0e-315 0.0 0.0
+                 0.0 1.0e-315 0.0 1.0e-315 0.0
+                 0.0 0.0 1.0e-315 0.0 1.0e-315
+                 0.0 0.0 0.0 1.0e-315 0.0))) "bsub"))
+         ;; Single irreducible block (bmax=1.0) whose QR step produces x=y=1e-320 in steqr-givens (kills subnormal Givens mutants)
+         (gsub (ok-m (la/mat-new 4 4 (f64-vec-from-list (list
+                 0.0 1.0 0.0 0.0
+                 1.0 0.0 1.0e-240 0.0
+                 0.0 1.0e-240 0.0 1.0e-80
+                 0.0 0.0 1.0e-80 0.0))) "gsub"))
+         (e-z6f (check-sym-eig-cert z6f 1.0e-13 "z6f"))
+         (e-z6r (check-sym-eig-cert z6r 1.0e-13 "z6r"))
+         (e-z15f (check-sym-eig-cert z15f 1.0e-13 "z15f"))
+         (e-z15r (check-sym-eig-cert z15r 1.0e-13 "z15r"))
+         (e-z10s (check-sym-eig-cert z10s 1.0e-13 "z10s subnorm givens"))
+         (e-s15f (check-sym-eig-cert s15f 1.0e-13 "s15f"))
+         (e-s15r (check-sym-eig-cert s15r 1.0e-13 "s15r"))
+         (e-v30 (check-sym-eig-cert v30 1.0e-13 "v30"))
+         (e-zv30 (check-sym-eig-cert zv30 1.0e-13 "zv30"))
+         (e-bsub (check-sym-eig-cert bsub 1.0e-13 "bsub"))
+         (e-gsub (check-sym-eig-cert gsub 1.0e-13 "gsub"))
+         (wsf (la/symeigresult-values e-s15f))
+         (wsr (la/symeigresult-values e-s15r))
+         (wv30 (la/symeigresult-values e-v30))
+         (wbs (la/symeigresult-values e-bsub)))
+    (progn
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-z6f) 0) 1.0)) 1.0e-13) "z6f min=-1")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-z6r) 0) 1.0)) 1.0e-13) "z6r min=-1")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-z15f) 0) 1.0)) 1.0e-13) "z15f min=-1")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref (la/symeigresult-values e-z15f) 1) -1.0e-40) 1.0)) 1.0e-12) "z15f w1=-1e-40")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-z15r) 0) 1.0)) 1.0e-13) "z15r min=-1")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-z10s) 0) 1.0)) 1.0e-13) "z10s min=-1")
+      (assert-true (f64> (f64-vec-ref wsf 0) 0.0) "s15f strictly positive")
+      (assert-true (f64> (f64-vec-ref wsr 0) 0.0) "s15r strictly positive")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wsf 0) (f64-vec-ref wsr 0)) 1.0)) 1.0e-12) "s15 fwd/rev w0 parity")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wsf 12) 6.666666666666667e-41) 1.0)) 1.0e-12) "s15f w12=2/3e-40")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wsr 12) 6.666666666666667e-41) 1.0)) 1.0e-12) "s15r w12=2/3e-40")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wsf 13) 7.5e-21) 1.0)) 1.0e-12) "s15f w13=3/4e-20")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wsr 13) 7.5e-21) 1.0)) 1.0e-12) "s15r w13=3/4e-20")
+      (assert-true (f64> (f64-vec-ref wv30 0) 0.0) "v30 strictly positive")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref wv30 0) 5.333333333333333e-211) 1.0)) 1.0e-11) "v30 min=8/15e-210")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-zv30) 0) 1.0)) 1.0e-13) "zv30 min=-1")
+      ;; Golden-ratio eigenvalues of 4x4 path graph P_4 scaled by 1e-315: +-1.618033988749895e-315, +-0.618033988749895e-315
+      (assert-true (f64< (f64-vec-ref wbs 0) -1.5e-315) "bsub subnormal min eig")
+      (assert-true (f64> (f64-vec-ref wbs 3) 1.5e-315) "bsub subnormal max eig")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref wbs 4) 1.0)) 1.0e-14) "bsub unit eig")
+      (assert-true (f64< (rm/f64-abs (f64+ (f64-vec-ref (la/symeigresult-values e-gsub) 0) 1.0)) 1.0e-13) "gsub min=-1")
+      t)))
+
+;; Builds identity column vectors for direct tridiag-steqr-vecs testing.
+(def- mk-steqr-eye-q ((q (!vec f64-vec)) (i i64) (n i64)) -> (!vec f64-vec)
+  (if (fx>= i n) q
+    (mk-steqr-eye-q (vec-set q i (f64-vec-set (f64-vec-make n 0.0) i 1.0)) (fx+ i 1) n)))
+
+;; Finds minimum value in a non-empty f64-vec.
+(def- vec-min-f64 ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) acc
+    (let ((x (f64-vec-ref v i)))
+      (vec-min-f64 v (fx+ i 1) (if (f64< x acc) x acc)))))
+
+;; Finds maximum value in a non-empty f64-vec.
+(def- vec-max-f64 ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) acc
+    (let ((x (f64-vec-ref v i)))
+      (vec-max-f64 v (fx+ i 1) (if (f64> x acc) x acc)))))
+
+;; Regression: direct public tridiag-steqr-vecs and tridiag-steqr-vals entrypoints must guard
+;; vector lengths, non-finite inputs, split-test overflow near 1e308, eigenvalue overflow to Inf,
+;; and subnormal Givens/per-block scaling on both vecs and vals engines.
+(def- test-steqr-direct-guards-and-overflow () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         ;; Overflow-safe split test: d=[1e308, 1e308], e=[5e307] -> eigenvalues [5e307, 1.5e308]
+         ((d-big1 !f64-vec) (f64-vec-from-list (list 1.0e308 1.0e308)))
+         ((e-big1 !f64-vec) (f64-vec-from-list (list 5.0e307)))
+         ((q-big1 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 2 (f64-vec-make 0 0.0)) 0 2))
+         (r-big1 (lc/tridiag-steqr-vecs d-big1 e-big1 q-big1 2 "ovf-split"))
+         ((d-big2 !f64-vec) (f64-vec-from-list (list 1.0e308 1.0e308)))
+         ((e-big2 !f64-vec) (f64-vec-from-list (list 5.0e307)))
+         (r-big2 (lc/tridiag-steqr-vals d-big2 e-big2 2 "ovf-split"))
+         ;; Output eigenvalue overflow: d=[1.7e308, -1.7e308], e=[1e308] -> true +-1.97e308 overflows -> Err
+         ((d-ovf1 !f64-vec) (f64-vec-from-list (list 1.7e308 -1.7e308)))
+         ((e-ovf1 !f64-vec) (f64-vec-from-list (list 1.0e308)))
+         ((q-ovf1 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 2 (f64-vec-make 0 0.0)) 0 2))
+         (r-ovf1 (lc/tridiag-steqr-vecs d-ovf1 e-ovf1 q-ovf1 2 "ovf-out"))
+         ((d-ovf2 !f64-vec) (f64-vec-from-list (list 1.7e308 -1.7e308)))
+         ((e-ovf2 !f64-vec) (f64-vec-from-list (list 1.0e308)))
+         (r-ovf2 (lc/tridiag-steqr-vals d-ovf2 e-ovf2 2 "ovf-out"))
+         ;; NaN in e: d=[1, 0, 2], e=[NaN, 1] -> Err
+         ((d-nan1 !f64-vec) (f64-vec-from-list (list 1.0 0.0 2.0)))
+         ((e-nan1 !f64-vec) (f64-vec-from-list (list nan 1.0)))
+         ((q-nan1 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 3 (f64-vec-make 0 0.0)) 0 3))
+         (r-nan1 (lc/tridiag-steqr-vecs d-nan1 e-nan1 q-nan1 3 "nan-e"))
+         ((d-nan2 !f64-vec) (f64-vec-from-list (list 1.0 0.0 2.0)))
+         ((e-nan2 !f64-vec) (f64-vec-from-list (list nan 1.0)))
+         (r-nan2 (lc/tridiag-steqr-vals d-nan2 e-nan2 3 "nan-e"))
+         ;; Inf in d -> Err
+         ((d-inf1 !f64-vec) (f64-vec-from-list (list inf 0.0)))
+         ((e-inf1 !f64-vec) (f64-vec-from-list (list 1.0)))
+         ((q-inf1 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 2 (f64-vec-make 0 0.0)) 0 2))
+         (r-inf1 (lc/tridiag-steqr-vecs d-inf1 e-inf1 q-inf1 2 "inf-d"))
+         ((d-inf2 !f64-vec) (f64-vec-from-list (list inf 0.0)))
+         ((e-inf2 !f64-vec) (f64-vec-from-list (list 1.0)))
+         (r-inf2 (lc/tridiag-steqr-vals d-inf2 e-inf2 2 "inf-d"))
+         ;; NaN in n=1 d -> Err
+         ((d-nan3 !f64-vec) (f64-vec-from-list (list nan)))
+         ((e-nan3 !f64-vec) (f64-vec-make 0 0.0))
+         (r-nan3 (lc/tridiag-steqr-vals d-nan3 e-nan3 1 "nan-1"))
+         ;; Vector-length bounds & negative n -> Err (no OOB panic)
+         ((d-oob1 !f64-vec) (f64-vec-make 1 0.0)) ((e-oob1 !f64-vec) (f64-vec-make 1 0.0))
+         ((q-oob1 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 2 (f64-vec-make 0 0.0)) 0 2))
+         (r-oob-d (lc/tridiag-steqr-vecs d-oob1 e-oob1 q-oob1 2 "short-d"))
+         ((d-oob2 !f64-vec) (f64-vec-make 3 0.0)) ((e-oob2 !f64-vec) (f64-vec-make 1 0.0))
+         ((q-oob2 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 3 (f64-vec-make 0 0.0)) 0 3))
+         (r-oob-e (lc/tridiag-steqr-vecs d-oob2 e-oob2 q-oob2 3 "short-e"))
+         ((d-oob3 !f64-vec) (f64-vec-make 2 0.0)) ((e-oob3 !f64-vec) (f64-vec-make 1 0.0))
+         ((q-oob3 (!vec f64-vec)) (mk-steqr-eye-q (vec-make 1 (f64-vec-make 0 0.0)) 0 1))
+         (r-oob-q (lc/tridiag-steqr-vecs d-oob3 e-oob3 q-oob3 2 "short-q"))
+         ((d-oob4 !f64-vec) (f64-vec-make 2 0.0)) ((e-oob4 !f64-vec) (f64-vec-make 0 0.0))
+         (r-oob-ev (lc/tridiag-steqr-vals d-oob4 e-oob4 2 "short-ev"))
+         ((d-neg !f64-vec) (f64-vec-make 2 0.0)) ((e-neg !f64-vec) (f64-vec-make 1 0.0))
+         (r-neg (lc/tridiag-steqr-vals d-neg e-neg -1 "neg-n"))
+         ;; Oversized workspace buffers (>= n / >= n-1) must succeed cleanly
+         ((d-over !f64-vec) (f64-vec-from-list (list 2.0 4.0 99.0 99.0)))
+         ((e-over !f64-vec) (f64-vec-from-list (list 1.0 99.0 99.0)))
+         ((q-over (!vec f64-vec)) (mk-steqr-eye-q (vec-make 4 (f64-vec-make 0 0.0)) 0 4))
+         (r-over (lc/tridiag-steqr-vecs d-over e-over q-over 2 "over-ok"))
+         ;; Direct steqr-vals on subnormal Givens pair (gsub) and decoupled subnormal block (bsub)
+         ((d-gsub !f64-vec) (f64-vec-from-list (list 0.0 0.0 0.0 0.0)))
+         ((e-gsub !f64-vec) (f64-vec-from-list (list 1.0 1.0e-240 1.0e-80)))
+         (r-gsub (lc/tridiag-steqr-vals d-gsub e-gsub 4 "gsub-v"))
+         ((d-bsub !f64-vec) (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0)))
+         ((e-bsub !f64-vec) (f64-vec-from-list (list 0.0 1.0e-315 1.0e-315 1.0e-315)))
+         (r-bsub (lc/tridiag-steqr-vals d-bsub e-bsub 5 "bsub-v")))
+    (progn
+      (match r-big1
+        ((r/Err m) (error (cat "r-big1 failed: " m)))
+        ((r/Ok pr)
+         (let ((w (car pr)))
+           (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref w 0) 5.0e307) 1.0)) 1.0e-13) "big1 w0=5e307")
+           (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref w 1) 1.5e308) 1.0)) 1.0e-13) "big1 w1=1.5e308"))))
+      (match r-big2
+        ((r/Err m) (error (cat "r-big2 failed: " m)))
+        ((r/Ok w)
+         (assert-true (f64< (rm/f64-abs (f64- (f64/ (vec-min-f64 w 1 (f64-vec-ref w 0)) 5.0e307) 1.0)) 1.0e-13) "big2 min=5e307")
+         (assert-true (f64< (rm/f64-abs (f64- (f64/ (vec-max-f64 w 1 (f64-vec-ref w 0)) 1.5e308) 1.0)) 1.0e-13) "big2 max=1.5e308")))
+      (assert-true (r/err-p r-ovf1) "ovf1 vecs Err")
+      (assert-true (r/err-p r-ovf2) "ovf2 vals Err")
+      (assert-true (r/err-p r-nan1) "nan1 vecs Err")
+      (assert-true (r/err-p r-nan2) "nan2 vals Err")
+      (assert-true (r/err-p r-inf1) "inf1 vecs Err")
+      (assert-true (r/err-p r-inf2) "inf2 vals Err")
+      (assert-true (r/err-p r-nan3) "nan3 n=1 Err")
+      (assert-true (r/err-p r-oob-d) "oob-d Err")
+      (assert-true (r/err-p r-oob-e) "oob-e Err")
+      (assert-true (r/err-p r-oob-q) "oob-q Err")
+      (assert-true (r/err-p r-oob-ev) "oob-ev Err")
+      (assert-true (r/err-p r-neg) "neg-n Err")
+      (match r-over
+        ((r/Err m) (error (cat "r-over failed: " m)))
+        ((r/Ok pr)
+         (let ((w (car pr)))
+           (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref w 0) (f64- 3.0 (f64sqrt 2.0)))) 1.0e-13) "over w0"))))
+      (match r-gsub
+        ((r/Err m) (error (cat "r-gsub failed: " m)))
+        ((r/Ok w)
+         (assert-true (f64< (rm/f64-abs (f64+ (vec-min-f64 w 1 (f64-vec-ref w 0)) 1.0)) 1.0e-13) "gsub vals min=-1")))
+      (match r-bsub
+        ((r/Err m) (error (cat "r-bsub failed: " m)))
+        ((r/Ok w)
+         (assert-true (f64< (vec-min-f64 w 1 (f64-vec-ref w 0)) -1.5e-315) "bsub vals subnormal min")))
+      t)))
+
 ;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -942,6 +1204,8 @@
     (test-chol)
     (test-qr)
     (test-sym-eig)
+    (test-sym-eig-graded-and-subnormal)
+    (test-steqr-direct-guards-and-overflow)
     (test-svd-rank-cond)
     (test-hostile)
     (test-review-regressions)
