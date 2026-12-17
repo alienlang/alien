@@ -275,26 +275,99 @@
   (def MAX-SEQLOCK-RETRIES () -> i64 8)
 
   ;; One lock-free HAL seqlock double-read sample carrying the full 128-bit restore identity.
-  (struct HalEntropySnap
-    (seq-before i64) (seq-after i64)
-    (restore-id-lo i64) (restore-id-hi i64)
-    (reseed-epoch i64) (health-ok bool) (post-restore-reseeded bool))
+  (type HalEntropySnap (pair (pair (pair i64 i64) (pair i64 i64)) (pair i64 (pair bool bool))))
+  ;; Construct a HalEntropySnap value.
+  (def make-halentropysnap ((seq-before i64) (seq-after i64) (restore-id-lo i64) (restore-id-hi i64)
+                            (reseed-epoch i64) (health-ok bool) (post-restore-reseeded bool)) -> HalEntropySnap
+    (cons (cons (cons seq-before seq-after) (cons restore-id-lo restore-id-hi))
+          (cons reseed-epoch (cons health-ok post-restore-reseeded))))
+  ;; True iff x has HalEntropySnap shape.
+  (def (halentropysnap-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return seq-before of HalEntropySnap.
+  (def halentropysnap-seq-before ((s HalEntropySnap)) -> i64 (car (car (car s))))
+  ;; Return seq-after of HalEntropySnap.
+  (def halentropysnap-seq-after ((s HalEntropySnap)) -> i64 (cdr (car (car s))))
+  ;; Return restore-id-lo of HalEntropySnap.
+  (def halentropysnap-restore-id-lo ((s HalEntropySnap)) -> i64 (car (cdr (car s))))
+  ;; Return restore-id-hi of HalEntropySnap.
+  (def halentropysnap-restore-id-hi ((s HalEntropySnap)) -> i64 (cdr (cdr (car s))))
+  ;; Return reseed-epoch of HalEntropySnap.
+  (def halentropysnap-reseed-epoch ((s HalEntropySnap)) -> i64 (car (cdr s)))
+  ;; Return health-ok of HalEntropySnap.
+  (def halentropysnap-health-ok ((s HalEntropySnap)) -> bool (car (cdr (cdr s))))
+  ;; Return post-restore-reseeded of HalEntropySnap.
+  (def halentropysnap-post-restore-reseeded ((s HalEntropySnap)) -> bool (cdr (cdr (cdr s))))
 
   ;; Immutable derived-state dependency stored on TcpConn, ResolveRecord, and TlsHandshakeState.
-  (struct EntropyDep (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64))
+  (type EntropyDep (pair i64 (pair i64 i64)))
+  ;; Construct an EntropyDep value.
+  (def make-entropydep ((restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64)) -> EntropyDep
+    (cons restore-id-lo (cons restore-id-hi reseed-epoch)))
+  ;; True iff x has EntropyDep shape.
+  (def (entropydep-p a) ((x a)) -> bool (and (pairp x) (pairp (cdr x))))
+  ;; Return restore-id-lo of EntropyDep.
+  (def entropydep-restore-id-lo ((d EntropyDep)) -> i64 (car d))
+  ;; Return restore-id-hi of EntropyDep.
+  (def entropydep-restore-id-hi ((d EntropyDep)) -> i64 (car (cdr d)))
+  ;; Return reseed-epoch of EntropyDep.
+  (def entropydep-reseed-epoch ((d EntropyDep)) -> i64 (cdr (cdr d)))
 
   ;; One-use draw ticket returned by hal-entropy-draw-bytes-v2.
-  (struct EntropyDrawTicket (bytes str) (dep EntropyDep) (draw-seq i64))
+  (type EntropyDrawTicket (pair str (pair EntropyDep i64)))
+  ;; Construct an EntropyDrawTicket value.
+  (def make-entropydrawticket ((bytes str) (dep EntropyDep) (draw-seq i64)) -> EntropyDrawTicket
+    (cons bytes (cons dep draw-seq)))
+  ;; True iff x has EntropyDrawTicket shape.
+  (def (entropydrawticket-p a) ((x a)) -> bool (and (pairp x) (pairp (cdr x))))
+  ;; Return bytes of EntropyDrawTicket.
+  (def entropydrawticket-bytes ((tkt EntropyDrawTicket)) -> str (car tkt))
+  ;; Return dep of EntropyDrawTicket.
+  (def entropydrawticket-dep ((tkt EntropyDrawTicket)) -> EntropyDep (car (cdr tkt)))
+  ;; Return draw-seq of EntropyDrawTicket.
+  (def entropydrawticket-draw-seq ((tkt EntropyDrawTicket)) -> i64 (cdr (cdr tkt)))
 
   ;; Result bundle for hal-entropy-draw-bytes-v2-checked carrying scrubbed state even on error (L5).
   (struct HalEntropyDrawOut
     (ok bool) (code str) (state HalEntropyStateV2) (ticket (? EntropyDrawTicket)))
 
   ;; Companion v2 single-owner entropy state (v1 HalEntropyState remains untouched for v1 callers).
-  (struct HalEntropyStateV2
-    (qualified bool) (source-kind i64) (hw-available bool) (health-ok bool) (fault-injected bool)
-    (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64) (post-restore-reseeded bool)
-    (pool-bytes str) (cursor i64) (draws i64))
+  (type HalEntropyStateV2
+    (pair (pair (pair bool i64) (pair bool (pair bool bool)))
+          (pair (pair (pair i64 i64) (pair i64 bool)) (pair str (pair i64 i64)))))
+  ;; Construct a HalEntropyStateV2 value.
+  (def make-halentropystatev2 ((qualified bool) (source-kind i64) (hw-available bool) (health-ok bool)
+                               (fault-injected bool) (restore-id-lo i64) (restore-id-hi i64)
+                               (reseed-epoch i64) (post-restore-reseeded bool)
+                               (pool-bytes str) (cursor i64) (draws i64)) -> HalEntropyStateV2
+    (cons (cons (cons qualified source-kind) (cons hw-available (cons health-ok fault-injected)))
+          (cons (cons (cons restore-id-lo restore-id-hi) (cons reseed-epoch post-restore-reseeded))
+                (cons pool-bytes (cons cursor draws)))))
+  ;; True iff x has HalEntropyStateV2 shape.
+  (def (halentropystatev2-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return qualified of HalEntropyStateV2.
+  (def halentropystatev2-qualified ((s HalEntropyStateV2)) -> bool (car (car (car s))))
+  ;; Return source-kind of HalEntropyStateV2.
+  (def halentropystatev2-source-kind ((s HalEntropyStateV2)) -> i64 (cdr (car (car s))))
+  ;; Return hw-available of HalEntropyStateV2.
+  (def halentropystatev2-hw-available ((s HalEntropyStateV2)) -> bool (car (cdr (car s))))
+  ;; Return health-ok of HalEntropyStateV2.
+  (def halentropystatev2-health-ok ((s HalEntropyStateV2)) -> bool (car (cdr (cdr (car s)))))
+  ;; Return fault-injected of HalEntropyStateV2.
+  (def halentropystatev2-fault-injected ((s HalEntropyStateV2)) -> bool (cdr (cdr (cdr (car s)))))
+  ;; Return restore-id-lo of HalEntropyStateV2.
+  (def halentropystatev2-restore-id-lo ((s HalEntropyStateV2)) -> i64 (car (car (car (cdr s)))))
+  ;; Return restore-id-hi of HalEntropyStateV2.
+  (def halentropystatev2-restore-id-hi ((s HalEntropyStateV2)) -> i64 (cdr (car (car (cdr s)))))
+  ;; Return reseed-epoch of HalEntropyStateV2.
+  (def halentropystatev2-reseed-epoch ((s HalEntropyStateV2)) -> i64 (car (cdr (car (cdr s)))))
+  ;; Return post-restore-reseeded of HalEntropyStateV2.
+  (def halentropystatev2-post-restore-reseeded ((s HalEntropyStateV2)) -> bool (cdr (cdr (car (cdr s)))))
+  ;; Return pool-bytes of HalEntropyStateV2.
+  (def halentropystatev2-pool-bytes ((s HalEntropyStateV2)) -> str (car (cdr (cdr s))))
+  ;; Return cursor of HalEntropyStateV2.
+  (def halentropystatev2-cursor ((s HalEntropyStateV2)) -> i64 (car (cdr (cdr (cdr s)))))
+  ;; Return draws of HalEntropyStateV2.
+  (def halentropystatev2-draws ((s HalEntropyStateV2)) -> i64 (cdr (cdr (cdr (cdr s)))))
 
   ;; True iff src-kind is a qualified HW-HAL Section 5.3 production source (rejects 0 and 99).
   (def hal-entropy-prod-source-p ((src-kind i64)) -> bool

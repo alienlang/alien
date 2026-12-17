@@ -1738,72 +1738,74 @@
                     (t 14))))
         (wire-size-ifcs (cdr xs) is-v4 is-v5 (fx+ acc row)))))
 
-  ;; Project domain, interface, resolver, and grant rows into acyclic v6 validation tuples.
-  (def- proj-doms ((xs (list NetDomainSpec)) (acc (list v6/V6DomProj))) -> (list v6/V6DomProj)
-    (if (null xs) (reverse acc)
+  ;; Collect trusted net_recv_ok=1 domain IDs directly (zero V6DomProj allocation).
+  (def- trusted-recv-doms ((xs (list NetDomainSpec)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc
       (let ((d (car xs)))
-        (proj-doms (cdr xs) (cons (v6/make-v6domproj (netdomainspec-dom-id d) (netdomainspec-untrusted d)
-                                                     (netdomainspec-net-recv-ok d)) acc)))))
+        (trusted-recv-doms (cdr xs)
+                           (if (and (not (netdomainspec-untrusted d)) (netdomainspec-net-recv-ok d))
+                             (cons (netdomainspec-dom-id d) acc) acc)))))
 
-  ;; Project interface rows (v4 or v5) into acyclic v6 interface tuples.
-  (def- proj-ifcs ((xs (list NetInterfaceSpec)) (v5s (list v6/NetInterfaceSpecV5))
-                   (acc (list v6/V6IfcProj))) -> (list v6/V6IfcProj)
+  ;; True iff any interface (v5 or legacy) forbids TCP listeners (OWE unauthenticated AP or WWAN link_kind=2).
+  (def- has-listen-forbid-ifc-p ((xs (list NetInterfaceSpec)) (v5s (list v6/NetInterfaceSpecV5))) -> bool
     (cond
       ((not (null v5s))
        (let ((r (car v5s)))
-         (proj-ifcs xs (cdr v5s)
-                    (cons (v6/make-v6ifcproj (v6/netinterfacespecv5-ifc-id r) (v6/netinterfacespecv5-link-kind r)
-                                             (v6/netinterfacespecv5-addr-v4 r) (v6/netinterfacespecv5-prefix-len-v4 r)
-                                             (v6/netinterfacespecv5-gateway-v4 r) (v6/netinterfacespecv5-mtu r)
-                                             (not (fx= (fxand (v6/netinterfacespecv5-wl-ifc-flags r) 16) 0))) acc))))
+         (or (not (fx= (fxand (v6/netinterfacespecv5-wl-ifc-flags r) 16) 0))
+             (fx= (v6/netinterfacespecv5-link-kind r) 2)
+             (has-listen-forbid-ifc-p xs (cdr v5s)))))
       ((not (null xs))
-       (let ((r (car xs)))
-         (proj-ifcs (cdr xs) nil
-                    (cons (v6/make-v6ifcproj (netinterfacespec-ifc-id r) (netinterfacespec-link-kind r)
-                                             (netinterfacespec-addr r) (netinterfacespec-prefix-len r)
-                                             (netinterfacespec-gateway r) (netinterfacespec-mtu r) nil) acc))))
-      (t (reverse acc))))
+       (or (fx= (netinterfacespec-link-kind (car xs)) 2) (has-listen-forbid-ifc-p (cdr xs) nil)))
+      (t nil)))
 
-  ;; Project resolver rows into acyclic v6 validation tuples.
-  (def- proj-res ((xs (list NetResolverSpec)) (acc (list v6/V6ResolverProj))) -> (list v6/V6ResolverProj)
-    (if (null xs) (reverse acc)
+  ;; Reverse a short resolver list tail-recursively so raw-v6-resolvers emits rows in forward order.
+  (def- rev-v6-res ((xs (list NetResolverSpec)) (acc (list NetResolverSpec))) -> (list NetResolverSpec)
+    (if (null xs) acc (rev-v6-res (cdr xs) (cons (car xs) acc))))
+
+  ;; Project resolver rows in forward order to raw tuples (zero V6ResolverProj struct allocation).
+  (def- raw-v6-resolvers ((xs (list NetResolverSpec)) (acc (list (pair i64 (pair i64 (pair i64 str))))))
+    -> (list (pair i64 (pair i64 (pair i64 str))))
+    (if (null xs) acc
       (let ((r (car xs)))
-        (proj-res (cdr xs)
-                  (cons (v6/make-v6resolverproj (netresolverspec-resolver-id r) (netresolverspec-mode r)
-                                                (netresolverspec-tls-mode r) (netresolverspec-port r)
-                                                (netresolverspec-path r)) acc)))))
+        (raw-v6-resolvers (cdr xs)
+                          (cons (cons (netresolverspec-mode r)
+                                      (cons (netresolverspec-tls-mode r)
+                                            (cons (netresolverspec-port r) (netresolverspec-path r)))) acc)))))
 
-  ;; Project grant rows into acyclic v6 validation tuples.
-  (def- proj-grants ((xs (list NetGrantSpec)) (acc (list v6/V6GrantProj))) -> (list v6/V6GrantProj)
-    (if (null xs) (reverse acc)
-      (let ((g (car xs)))
-        (proj-grants (cdr xs)
-                     (cons (v6/make-v6grantproj (netgrantspec-dom-id g) (netgrantspec-zone-mask g)
-                                                (netgrantspec-sink-mask g) (netgrantspec-scheme-mask g)
-                                                (netgrantspec-tls-mode g) (netgrantspec-port-min g)
-                                                (netgrantspec-port-max g) (netgrantspec-max-conns g)
-                                                (netgrantspec-max-redirects g)) acc)))))
+  ;; Single-pass grant scan for V16..V24: returns (any-https-tls . (browser-zero-redir . lo-grants)).
+  (def- scan-v6-grants ((xs (list NetGrantSpec)) (any-h bool) (br-z bool)
+                        (lo (list (pair i64 (pair i64 i64)))))
+    -> (pair bool (pair bool (list (pair i64 (pair i64 i64)))))
+    (if (null xs)
+      (cons any-h (cons br-z lo))
+      (let* ((g (car xs))
+             (h1 (or any-h (and (not (fx= (fxand (netgrantspec-scheme-mask g) 1) 0))
+                                (fx>= (netgrantspec-tls-mode g) 1) (fx<= (netgrantspec-tls-mode g) 3))))
+             (b1 (and br-z (or (not (fx= (netgrantspec-dom-id g) 5)) (fx= (netgrantspec-max-redirects g) 0))))
+             (l1 (if (and (fx= (netgrantspec-zone-mask g) 1) (fx= (netgrantspec-sink-mask g) 8)
+                          (fx= (netgrantspec-scheme-mask g) 16))
+                   (cons (cons (netgrantspec-dom-id g)
+                               (cons (netgrantspec-port-min g) (netgrantspec-port-max g))) lo)
+                   lo)))
+        (scan-v6-grants (cdr xs) h1 b1 l1))))
 
-  ;; Project resolver and grant rows into acyclic v6 tuples and run V16..V24.
+  ;; Run V16..V24 validation directly over NetPolicy tables without V6*Proj wrapper allocations.
   (def- validate-v6-ext ((p NetPolicy) (ca-zero bool)) -> (res/Result bool str)
     (let* ((ext0 (netpolicy-v6-ext p))
            (ext (if (null ext0) (v6/make-netpolicyv6ext-empty) ext0))
-           (gf (netpolicy-global-flags p))
+           (gf (netpolicy-global-flags p)) (vf (v6/netpolicyv6ext-v6-ext-flags ext))
+           (back (netpolicy-backend p))
            (is-wl (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) (GFLAG-ALLOW-WIRELESS)))
            (allow-v6 (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6)))
-           (v5r (if is-wl
-                  (v6/v6-validate-v5-interfaces (v6/netpolicyv6ext-v5-interfaces ext) allow-v6
-                                                (v6/netpolicyv6ext-v6-ext-flags ext) (netpolicy-backend p)
-                                                (len (netpolicy-resolvers p)) nil)
-                  (res/Ok t))))
-      (if (res/err-p v5r)
-        v5r
-        (v6/v6-validate-all ext (netpolicy-profile p) (netpolicy-backend p) gf ca-zero
-                            (proj-doms (netpolicy-domains p) nil)
-                            (proj-ifcs (netpolicy-interfaces p)
-                                       (if is-wl (v6/netpolicyv6ext-v5-interfaces ext) nil) nil)
-                            (proj-res (netpolicy-resolvers p) nil)
-                            (proj-grants (netpolicy-grants p) nil)))))
+           (v5s (if is-wl (v6/netpolicyv6ext-v5-interfaces ext) nil))
+           (v5r (if is-wl (v6/v6-validate-v5-interfaces v5s allow-v6 vf back (len (netpolicy-resolvers p)) nil) (res/Ok t))))
+      (if (res/err-p v5r) v5r
+        (let ((gs (scan-v6-grants (netpolicy-grants p) nil t nil)))
+          (v6/v6-validate-all-raw ext (netpolicy-profile p) back gf ca-zero
+                                  (trusted-recv-doms (netpolicy-domains p) nil)
+                                  (has-listen-forbid-ifc-p (netpolicy-interfaces p) v5s)
+                                  (raw-v6-resolvers (rev-v6-res (netpolicy-resolvers p) nil) nil)
+                                  (car gs) (car (cdr gs)) (cdr (cdr gs)))))))
 
   ;; Validate a NetPolicy against all static boot rules V1..V24 (fail-closed) in a single pass
   ;; combining canonical order (V3), table counts (V11/V14), rule checks, and wire size (V1 <= 65,536 B).

@@ -137,10 +137,31 @@
   (def TCP-DEFAULT-MSS-V6 () -> i64 1220)
 
   ;; Out-of-order reassembly segment.
-  (struct TcpOooSeg (seq i64) (payload str))
+  (type TcpOooSeg (pair i64 str))
+  ;; Construct a TcpOooSeg value.
+  (def make-tcpoooseg ((seq i64) (payload str)) -> TcpOooSeg (cons seq payload))
+  ;; True iff x has TcpOooSeg shape.
+  (def (tcpoooseg-p a) ((x a)) -> bool (pairp x))
+  ;; Return seq of TcpOooSeg.
+  (def tcpoooseg-seq ((s TcpOooSeg)) -> i64 (car s))
+  ;; Return payload of TcpOooSeg.
+  (def tcpoooseg-payload ((s TcpOooSeg)) -> str (cdr s))
 
   ;; Birth-classified TX byte range covering tx-buf.
-  (struct TcpTxRange (off i64) (len i64) (class i64) (record-id i64))
+  (type TcpTxRange (pair (pair i64 i64) (pair i64 i64)))
+  ;; Construct a TcpTxRange value.
+  (def make-tcptxrange ((off i64) (n i64) (cls i64) (record-id i64)) -> TcpTxRange
+    (cons (cons off n) (cons cls record-id)))
+  ;; True iff x has TcpTxRange shape.
+  (def (tcptxrange-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return off of TcpTxRange.
+  (def tcptxrange-off ((r TcpTxRange)) -> i64 (car (car r)))
+  ;; Return len of TcpTxRange.
+  (def tcptxrange-len ((r TcpTxRange)) -> i64 (cdr (car r)))
+  ;; Return class of TcpTxRange.
+  (def tcptxrange-class ((r TcpTxRange)) -> i64 (car (cdr r)))
+  ;; Return record-id of TcpTxRange.
+  (def tcptxrange-record-id ((r TcpTxRange)) -> i64 (cdr (cdr r)))
 
   ;; Separate bounded TIME-WAIT tombstone surviving interface fence and recovery.
   (struct TcpTwEntry
@@ -150,7 +171,18 @@
     (slot-revoked-flag bool) (anc-lease-alive-flag bool))
 
   ;; Bounded TIME-WAIT tombstone table with open-time slot reservations.
-  (struct TcpTwTable (max-entries i64) (reserved i64) (entries (list TcpTwEntry)))
+  (type TcpTwTable (pair (pair i64 i64) (list TcpTwEntry)))
+  ;; Construct a TcpTwTable value.
+  (def make-tcptwtable ((max-entries i64) (reserved i64) (entries (list TcpTwEntry))) -> TcpTwTable
+    (cons (cons max-entries reserved) entries))
+  ;; True iff x has TcpTwTable shape.
+  (def (tcptwtable-p a) ((x a)) -> bool (and (pairp x) (pairp (car x))))
+  ;; Return max-entries of TcpTwTable.
+  (def tcptwtable-max-entries ((tbl TcpTwTable)) -> i64 (car (car tbl)))
+  ;; Return reserved count of TcpTwTable.
+  (def tcptwtable-reserved ((tbl TcpTwTable)) -> i64 (cdr (car tbl)))
+  ;; Return entries list of TcpTwTable.
+  (def tcptwtable-entries ((tbl TcpTwTable)) -> (list TcpTwEntry) (cdr tbl))
 
   ;; Parsed TCP segment header + payload.
   (struct TcpSegment
@@ -191,8 +223,20 @@
     (TcpNotifyState (tcp-id i64) (tcp-gen i64) (new-state i64) (err-code str)))
 
   ;; Result bundle returned by every pure TCP state-machine step.
-  (struct TcpStepOut
-    (conn TcpConn) (tw-table TcpTwTable) (cmds (list TcpOutCmd)) (err-code str))
+  (type TcpStepOut (pair (pair TcpConn TcpTwTable) (pair (list TcpOutCmd) str)))
+  ;; Construct a TcpStepOut value.
+  (def make-tcpstepout ((conn TcpConn) (tw-table TcpTwTable) (cmds (list TcpOutCmd)) (err-code str)) -> TcpStepOut
+    (cons (cons conn tw-table) (cons cmds err-code)))
+  ;; True iff x has TcpStepOut shape.
+  (def (tcpstepout-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return conn of TcpStepOut.
+  (def tcpstepout-conn ((o TcpStepOut)) -> TcpConn (car (car o)))
+  ;; Return tw-table of TcpStepOut.
+  (def tcpstepout-tw-table ((o TcpStepOut)) -> TcpTwTable (cdr (car o)))
+  ;; Return cmds of TcpStepOut.
+  (def tcpstepout-cmds ((o TcpStepOut)) -> (list TcpOutCmd) (car (cdr o)))
+  ;; Return err-code of TcpStepOut.
+  (def tcpstepout-err-code ((o TcpStepOut)) -> str (cdr (cdr o)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Byte Encoding, Checksum & Wire Segment Codec
@@ -801,7 +845,10 @@
                 (chunk-len (tx-range-chunk-limit (tcpconn-tx-ranges c) flight raw-len)))
            (if (or (fx<= chunk-len 0) (fx> chunk-len unsent))
              (cons c (reverse cmds-rev))
-             (let* ((seg-data (sub (tcpconn-tx-buf c) flight (fx+ flight chunk-len)))
+             (let* ((tx-cur (tcpconn-tx-buf c))
+                    (seg-data (if (and (fx= flight 0) (fx= chunk-len (len tx-cur)))
+                                tx-cur
+                                (sub tx-cur flight (fx+ flight chunk-len))))
                     (seq (tcpconn-snd-nxt c))
                     (use-claim (and (fx>= flight new-claim-off) (not (fx= first-out-kind (ta/TCP-OUT-CLAIMED-TX)))))
                     (out-k (if use-claim first-out-kind (ta/TCP-OUT-CLAIMED-TX)))
@@ -881,7 +928,7 @@
                                   (tcpconn-snd-wnd c) (tcpconn-snd-wl1 c) (tcpconn-snd-wl2 c)
                                   (tcpconn-max-snd-wnd c) (tcpconn-rcv-nxt c) (tcpconn-rcv-right-edge c)
                                   (tcpconn-rx-credit-used c) (tcpconn-tx-sent-data c) (tcpconn-tx-acked-data c)
-                                  (cat (tcpconn-tx-buf c) payload)
+                                  (if (fx= off 0) payload (cat (tcpconn-tx-buf c) payload))
                                   (append (tcpconn-tx-ranges c) (list rng))
                                   (tcpconn-rx-buf c) (tcpconn-ooo-segs c)
                                   (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) (tcpconn-rto-ms c)
@@ -1250,7 +1297,11 @@
                (rem-flight (fx- flight acked-data))
                (fin-acked (and (tcpconn-fin-sent c) (fx> delta flight)))
                (fin-unacked (and (tcpconn-fin-sent c) (not fin-acked)))
-               (tx2 (sub (tcpconn-tx-buf c) acked-data (len (tcpconn-tx-buf c))))
+               (tx-cur (tcpconn-tx-buf c))
+               (tx2 (cond
+                      ((fx= acked-data 0) tx-cur)
+                      ((fx= acked-data (len tx-cur)) "")
+                      (t (sub tx-cur acked-data (len tx-cur)))))
                (rng2 (shrink-tx-ranges (tcpconn-tx-ranges c) acked-data nil))
                (cwnd2 (ta/os-net-tcp-cc-step 0 (tcpconn-cwnd c) (tcpconn-ssthresh c)
                                              acked-data flight (tcpconn-mss c) (tcpconn-tx-cap c)))

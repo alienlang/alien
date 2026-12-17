@@ -123,13 +123,27 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Itemized caller-owned static buffers for the single-connection T1-TLS profile.
-  (struct T1TlsStaticBufs
-    (tls-bufs tls/TlsBackingBufs)
-    (plaintext-out tls/TlsByteSpan)
-    (k17-stage tls/TlsByteSpan)
-    (tcp-tx-cap i64)
-    (tcp-rx-cap i64)
-    (tw-cap i64))
+  (type T1TlsStaticBufs
+    (pair (pair tls/TlsBackingBufs (pair tls/TlsByteSpan tls/TlsByteSpan)) (pair i64 (pair i64 i64))))
+  ;; Construct a T1TlsStaticBufs value.
+  (def make-t1tlsstaticbufs ((tls-bufs tls/TlsBackingBufs) (plaintext-out tls/TlsByteSpan)
+                             (k17-stage tls/TlsByteSpan) (tcp-tx-cap i64) (tcp-rx-cap i64)
+                             (tw-cap i64)) -> T1TlsStaticBufs
+    (cons (cons tls-bufs (cons plaintext-out k17-stage)) (cons tcp-tx-cap (cons tcp-rx-cap tw-cap))))
+  ;; True iff x has T1TlsStaticBufs shape.
+  (def (t1tlsstaticbufs-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return tls-bufs of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-tls-bufs ((b T1TlsStaticBufs)) -> tls/TlsBackingBufs (car (car b)))
+  ;; Return plaintext-out of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-plaintext-out ((b T1TlsStaticBufs)) -> tls/TlsByteSpan (car (cdr (car b))))
+  ;; Return k17-stage of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-k17-stage ((b T1TlsStaticBufs)) -> tls/TlsByteSpan (cdr (cdr (car b))))
+  ;; Return tcp-tx-cap of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-tcp-tx-cap ((b T1TlsStaticBufs)) -> i64 (car (cdr b)))
+  ;; Return tcp-rx-cap of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-tcp-rx-cap ((b T1TlsStaticBufs)) -> i64 (car (cdr (cdr b))))
+  ;; Return tw-cap of T1TlsStaticBufs.
+  (def t1tlsstaticbufs-tw-cap ((b T1TlsStaticBufs)) -> i64 (cdr (cdr (cdr b))))
 
   ;; Owned T1-TLS executor loop state composing shared NetPipeState with TCP, TLS, HAL link & entropy.
   (struct T1TlsLoopState
@@ -233,22 +247,18 @@
          (fx<= (T1-TLS-LOGICAL-TOTAL-BYTES) (T1-TLS-ENVELOPE-CAP-BYTES))
          (fx= (T1-TLS-SPARE-BYTES) 1552)))
 
-  ;; Build a filled n-byte string by doubling a 16-byte seed to avoid 2x strbuf garbage on the GC heap.
-  (def- double-bytes-loop ((s str) (n i64)) -> str
-    (let ((slen (len s)))
-      (cond
-        ((fx>= slen n) (if (fx= slen n) s (sub s 0 n)))
-        ((fx<= (fx* slen 2) n) (double-bytes-loop (cat s s) n))
-        (t (cat s (sub s 0 (fx- n slen)))))))
+  ;; Push n copies of 16-byte chunk s onto !strbuf in one linear pass (zero intermediate GC garbage).
+  (def- push-rep-str! ((sb !strbuf) (s str) (rem i64)) -> !strbuf
+    (if (fx<= rem 0) sb (push-rep-str! (strbuf-push-str! sb s) s (fx- rem 1))))
 
   ;; Touch every itemized backing buffer page so smaps measurements include live buffer residency.
   (def t1-tls-touch-backing-pages ((bufs T1TlsStaticBufs)) -> T1TlsStaticBufs
     (let* ((tb (t1tlsstaticbufs-tls-bufs bufs))
            (s16 "0123456789abcdef")
-           (b4k (double-bytes-loop s16 4096))
+           (b4k (strbuf-to-str (push-rep-str! (strbuf-new 4096) s16 256)))
            (b8k (cat b4k b4k))
            (b16k (cat b8k b8k))
-           (b16656 (cat b16k (sub b4k 0 272)))
+           (b16656 (strbuf-to-str (push-rep-str! (strbuf-push-str! (strbuf-new 16656) b16k) s16 17)))
            (rx (tls/tls-span-write (tls/tlsbackingbufs-rx-record tb) b16656 (tls/TLS-RX-RECORD-BUF-SIZE)))
            (tx (tls/tls-span-write (tls/tlsbackingbufs-tx-record tb) b16656 (tls/TLS-TX-RECORD-BUF-SIZE)))
            (hs (tls/tls-span-write (tls/tlsbackingbufs-handshake tb) b16k (tls/TLS-HANDSHAKE-BUF-SIZE)))
@@ -420,15 +430,26 @@
                      (res/Err (pipe/piperesult-code s5))
                      (res/Ok (cons (pipe/piperesult-pipe s5) (cons cid rt)))))))))))))
 
-  ;; Internal bundle returned by open-tcp-tls-and-s6 / live-open-tcp-tls-s6 threading post-draw
-  ;; entropy state and allocated ephemeral local port forward into the exchange & returned state.
-  (struct LiveOpenRes
-    (pp pipe/NetPipeState)
-    (tls tls/TlsSansIoState)
-    (tcp tcp/TcpConn)
-    (tw tcp/TcpTwTable)
-    (entropy ent/HalEntropyStateV2)
-    (local-port i64))
+  ;; Internal tuple returned by open-tcp-tls-and-s6 / live-open-tcp-tls-s6 (no struct symbol overhead).
+  (type LiveOpenRes
+    (pair (pair pipe/NetPipeState tls/TlsSansIoState)
+          (pair (pair tcp/TcpConn tcp/TcpTwTable) (pair ent/HalEntropyStateV2 i64))))
+  ;; Construct LiveOpenRes tuple.
+  (def- make-liveopenres ((pp pipe/NetPipeState) (tls-st tls/TlsSansIoState) (c tcp/TcpConn)
+                          (tw tcp/TcpTwTable) (e ent/HalEntropyStateV2) (lport i64)) -> LiveOpenRes
+    (cons (cons pp tls-st) (cons (cons c tw) (cons e lport))))
+  ;; Extract pipe state from LiveOpenRes.
+  (def- liveopenres-pp ((r LiveOpenRes)) -> pipe/NetPipeState (car (car r)))
+  ;; Extract TLS state from LiveOpenRes.
+  (def- liveopenres-tls ((r LiveOpenRes)) -> tls/TlsSansIoState (cdr (car r)))
+  ;; Extract TCP connection from LiveOpenRes.
+  (def- liveopenres-tcp ((r LiveOpenRes)) -> tcp/TcpConn (car (car (cdr r))))
+  ;; Extract TCP TIME-WAIT table from LiveOpenRes.
+  (def- liveopenres-tw ((r LiveOpenRes)) -> tcp/TcpTwTable (cdr (car (cdr r))))
+  ;; Extract updated entropy state from LiveOpenRes.
+  (def- liveopenres-entropy ((r LiveOpenRes)) -> ent/HalEntropyStateV2 (car (cdr (cdr r))))
+  ;; Extract allocated ephemeral local port from LiveOpenRes.
+  (def- liveopenres-local-port ((r LiveOpenRes)) -> i64 (cdr (cdr (cdr r))))
 
   ;; Derive IP address family (4 or 6) directly from RouteChoice src-addr.
   (def- route-family ((rt route/RouteChoice)) -> i64
@@ -588,12 +609,14 @@
                                               (tls/tlstcpstepoutcome-tw p2)
                                               (pipe/piperesult-code s6))
                                             (res/Err (pipe/piperesult-code s6)))
-                                          (res/Ok (make-liveopenres
-                                                    (pipe/piperesult-pipe s6)
-                                                    (tls/tlstcpstepoutcome-tls p2)
-                                                    (tls/tlstcpstepoutcome-tcp p2)
-                                                    (tls/tlstcpstepoutcome-tw p2)
-                                                    e2 lport))))))))))))))))))))))))
+                                          (let ((acked (ack-tcp-tx-ring
+                                                         (tls/tlstcpstepoutcome-tcp p2)
+                                                         (tls/tlstcpstepoutcome-tw p2) (fx+ now-ms 16))))
+                                            (res/Ok (make-liveopenres
+                                                      (pipe/piperesult-pipe s6)
+                                                      (tls/tlstcpstepoutcome-tls p2)
+                                                      (car acked) (cdr acked)
+                                                      e2 lport)))))))))))))))))))))))))
 
   ;; Simulate peer TCP ACK clearing tx-buf so bounded 8 KiB TX ring can drain multi-chunk requests.
   (def- ack-tcp-tx-ring ((c tcp/TcpConn) (tw tcp/TcpTwTable) (now-ms i64)) -> (pair tcp/TcpConn tcp/TcpTwTable)
@@ -619,13 +642,12 @@
          (if (not (equal (tls/tlstcpstepoutcome-err-code p) ""))
            (res/Err (tls/tlstcpstepoutcome-err-code p))
            (let* ((tls1 (tls/tlstcpstepoutcome-tls p))
-                  (c1 (tls/tlstcpstepoutcome-tcp p))
-                  (tw1 (tls/tlstcpstepoutcome-tw p)))
+                  (acked (ack-tcp-tx-ring (tls/tlstcpstepoutcome-tcp p)
+                                          (tls/tlstcpstepoutcome-tw p) (fx+ now-ms 1))))
              (if (null (tls/tlssansiostate-tx-queue tls1))
-               (res/Ok (cons tls1 (cons c1 tw1)))
-               (let ((acked (ack-tcp-tx-ring c1 tw1 (fx+ now-ms 1))))
-                 (pump-all-tx tls1 (car acked) (cdr acked) (fx+ now-ms 2) lo hi rep hok
-                              (fx- iters 1))))))))))
+               (res/Ok (cons tls1 acked))
+               (pump-all-tx tls1 (car acked) (cdr acked) (fx+ now-ms 2) lo hi rep hok
+                            (fx- iters 1)))))))))
 
   ;; Reserve S8 TX ticket (os-net-tx-chunk-ok + AlienFS egress), claim H-TX, seal & pump over TLS+TCP,
   ;; then retire the spent TxTicket.
@@ -688,7 +710,7 @@
                              (fresh-time abi/NetTimeInterval) (rx-acc i64))
     -> (res/Result (pair (pair tls/TlsSansIoState T1TlsStaticBufs)
                          (pair h1c/Http1CodecStep i64)) str)
-    (let* ((rem (sub raw off (len raw)))
+    (let* ((rem (if (fx= off 0) raw (sub raw off (len raw))))
            (fo (tls/tls-sans-io-feed-ciphertext tls-st rem (len rem) t fresh-time))
            (fe (tls/tlsfeedoutcome-err-code fo)))
       (if (not (equal fe ""))
@@ -716,7 +738,7 @@
       (if (fx<= rem 0)
         (res/Ok pp)
         (let* ((n (if (fx> rem 4096) 4096 rem))
-               (chunk (sub body off (fx+ off n)))
+               (chunk (if (and (fx= off 0) (fx= n (len body))) body (sub body off (fx+ off n))))
                (pub (core/net-publish-rx-chunk (pipe/netpipestate-broker pp) hid hgen chunk))
                (code (abi/netoutcome-code (cs/netcallresult-outcome pub))))
           (if (not (equal code ""))
@@ -753,7 +775,7 @@
                  (pu (cs/netstagedreq-url staged))
                  (req-head (cs/netstagedreq-serialized staged))
                  (req-body (cs/netstagedreq-body staged))
-                 (req-wire (cat req-head req-body))
+                 (req-wire (if (fx= (len req-body) 0) req-head (cat req-head req-body)))
                  (e0 (t1tlsloopstate-entropy st1))
                  (lo (ent/halentropystatev2-restore-id-lo e0))
                  (hi (ent/halentropystatev2-restore-id-hi e0))
@@ -887,53 +909,66 @@
   ;; 4. /proc/self/smaps Anonymous rw-p GC mmap Residency Helper (Section 7.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff s starts with prefix p.
-  (def- starts-with-p ((s str) (p str)) -> bool
-    (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+  ;; Find first index of byte ch strictly within txt[i..hi), or -1 if absent (O(hi-i), zero alloc).
+  (def- find-byte-range ((txt str) (i i64) (hi i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i hi) -1)
+      ((fx= (byte txt i) ch) i)
+      (t (find-byte-range txt (fx+ i 1) hi ch))))
 
-  ;; True iff line contains substring needle.
-  (def- contains-p ((s str) (needle str)) -> bool
-    (fx>= (string-find s needle 0) 0))
+  ;; Loop checking whether needle occurs strictly inside txt[i..lim+len(needle)) (O(hi-lo), zero alloc).
+  (def- range-has-loop ((txt str) (i i64) (lim i64) (needle str)) -> bool
+    (cond
+      ((fx> i lim) nil)
+      ((string-eq-at txt i needle) t)
+      (t (range-has-loop txt (fx+ i 1) lim needle))))
 
-  ;; Parse first non-negative decimal integer found in s starting at idx.
-  (def- parse-first-uint ((s str) (i i64) (started bool) (acc i64)) -> i64
-    (if (fx>= i (len s))
+  ;; True iff substring needle appears completely within txt[lo..hi) (strictly bounded O(hi-lo), zero alloc).
+  (def- range-has-p ((txt str) (lo i64) (hi i64) (needle str)) -> bool
+    (let ((nlen (len needle)))
+      (if (fx> nlen (fx- hi lo)) nil (range-has-loop txt lo (fx- hi nlen) needle))))
+
+  ;; Parse first non-negative decimal integer found in txt[i..end) (zero allocation).
+  (def- parse-first-uint-range ((txt str) (i i64) (end i64) (started bool) (acc i64)) -> i64
+    (if (fx>= i end)
       acc
-      (let ((c (byte s i)))
+      (let ((c (byte txt i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
-           (parse-first-uint s (fx+ i 1) t (fx+ (fx* acc 10) (fx- c 48))))
+           (parse-first-uint-range txt (fx+ i 1) end t (fx+ (fx* acc 10) (fx- c 48))))
           (started acc)
-          (t (parse-first-uint s (fx+ i 1) nil 0))))))
+          (t (parse-first-uint-range txt (fx+ i 1) end nil 0))))))
 
-  ;; True iff line is a /proc/self/smaps VMA header line (hex address range `lo-hi ` before first space,
-  ;; matching ALL permission modes including non-readable guard VMAs such as `---p`).
-  (def- smaps-vma-hdr-p ((line str)) -> bool
-    (let ((sp (string-find line " " 0))
-          (dash (string-find line "-" 0)))
-      (and (fx> sp 2) (fx> dash 0) (fx< dash sp) (not (contains-p (sub line 0 sp) ":")))))
+  ;; True iff txt[lo..hi) is a /proc/self/smaps VMA header line (hex address range `lo-hi ` before
+  ;; first space, matching ALL permission modes including non-readable guard VMAs such as `---p`).
+  (def- smaps-vma-hdr-range-p ((txt str) (lo i64) (hi i64)) -> bool
+    (let ((sp (find-byte-range txt lo hi 32)))
+      (if (fx<= sp (fx+ lo 2))
+        nil
+        (let ((dash (find-byte-range txt lo sp 45)))
+          (and (fx> dash lo) (fx< (find-byte-range txt lo sp 58) 0))))))
 
-  ;; True iff a /proc/self/smaps header line describes an anonymous rw-p mmap region (no pathname).
-  (def- smaps-anon-rwp-hdr-p ((line str)) -> bool
-    (and (contains-p line " rw-p ")
-         (contains-p line " 00:00 0")
-         (not (contains-p line "/"))
-         (not (contains-p line "["))))
+  ;; True iff /proc/self/smaps header line txt[lo..hi) describes an anonymous rw-p mmap region.
+  (def- smaps-anon-rwp-range-p ((txt str) (lo i64) (hi i64)) -> bool
+    (and (range-has-p txt lo hi " rw-p ")
+         (range-has-p txt lo hi " 00:00 0")
+         (fx< (find-byte-range txt lo hi 47) 0)
+         (fx< (find-byte-range txt lo hi 91) 0)))
 
-  ;; Split text into lines by '\n' and sum Rss (kB -> bytes) over anonymous rw-p GC mmap regions.
+  ;; Zero-allocation line scanner summing Rss (kB -> bytes) over anonymous rw-p GC mmap regions.
   (def- smaps-sum-loop ((txt str) (pos i64) (in-anon bool) (rss-kb i64)) -> i64
     (let ((n (len txt)))
       (if (fx>= pos n)
         (fx* rss-kb 1024)
         (let* ((nl (string-find txt "\n" pos))
                (end (if (fx< nl 0) n nl))
-               (line (sub txt pos end))
                (nxt (if (fx< nl 0) n (fx+ nl 1))))
           (cond
-            ((smaps-vma-hdr-p line)
-             (smaps-sum-loop txt nxt (smaps-anon-rwp-hdr-p line) rss-kb))
-            ((and in-anon (starts-with-p line "Rss:"))
-             (smaps-sum-loop txt nxt in-anon (fx+ rss-kb (parse-first-uint line 4 nil 0))))
+            ((smaps-vma-hdr-range-p txt pos end)
+             (smaps-sum-loop txt nxt (smaps-anon-rwp-range-p txt pos end) rss-kb))
+            ((and in-anon (fx>= (fx- end pos) 4) (string-eq-at txt pos "Rss:"))
+             (smaps-sum-loop txt nxt in-anon
+                             (fx+ rss-kb (parse-first-uint-range txt (fx+ pos 4) end nil 0))))
             (t (smaps-sum-loop txt nxt in-anon rss-kb)))))))
 
   ;; Pure helper: sum anonymous rw-p GC mmap resident bytes from a /proc/self/smaps text snippet.
