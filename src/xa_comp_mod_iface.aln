@@ -336,7 +336,7 @@
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod0 (xa-air-opt-compile-hmod nil hmod))
+         (lmod0 (xa-air-opt-compile-hmod-cw nil hmod nil nil))
          (lmod (if acr-mode (xa-xao-acr-rewrite-lmod lmod0 mod1ty ext-sigs preempt-p) lmod0))
          (verify-ir (xa-cli-verify-ir-p))
          (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))

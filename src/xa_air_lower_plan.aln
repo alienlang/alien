@@ -1633,7 +1633,7 @@
                        (lam-caps (xa-air-l-st-rcaps st-end))
                        (lam-fn (xa-air-mk-fn lam-name params rets 0 lam-caps
                                  (xa-air-list-to-vec (nth 0 bi))
-                                 (nth 1 bi) (nth 2 bi) (nth 3 bi) (if (fx< retcnt 0) (list "var-results") nil)))
+                                 (nth 1 bi) (nth 2 bi) (nth 3 bi) (if (fx< retcnt 0) '("mod-local" "var-results") '("mod-local"))))
                        (fn-sigs1 (xa-sb-put lam-name (list (xa-list-len params) retcnt lam-caps rguards) (xa-air-l-st-fnsigs st-end)))
                        (nlifted (cons lam-fn (xa-air-l-st-lifted st-end)))
                        ;; Restore outer fn state while keeping shared module fields

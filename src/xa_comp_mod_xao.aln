@@ -1837,7 +1837,7 @@
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
          (data-map (xa-be-x64-build-data-map-loop mod-data (map)))
-         (lmod (xa-air-opt-compile-hmod nil hmod))
+         (lmod (xa-air-opt-compile-hmod-cw nil hmod nil nil))
          (verify-ir (xa-cli-verify-ir-p))
          (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))
@@ -2128,3 +2128,869 @@
     acc
     (let ((fs (xa-modcache-read-forms-file mc-dir comp-fp (car paths))))
       (xa-modcache-read-forms-loop mc-dir comp-fp (cdr paths) (xa-append-fast acc fs)))))
+
+;;; ============================================================================
+;;; Closed-World Single-Target Closure Devirtualization & Unboxed-f64 Specialization
+;;; ============================================================================
+;;; Whole-module bounded worklist 0-CFA over AIR-H for closed-world -O2 executables.
+;;; Tracks closure targets across direct calls, closure captures, and immutable boxed
+;;; structs (`__struct_*`), then unpacks mono-target lambdas into private `__cwclo_*`
+;;; helpers with proven capture/argument facts and unboxed `f64` params/returns.
+
+;; True when `s` starts with `"__struct_"` (a compiler-synthesized boxed struct tag symbol).
+(def- xa-air-cwclo-struct-sym-p (s)
+  (and (stringp s) (fx> (len s) 9) (string-eq-at s 0 "__struct_")))
+
+;; Extract struct tag name from `('struct S)` or `('ext-or ('struct S))`, else nil.
+(def- xa-air-cwclo-struct-of (v)
+  (cond
+    ((and (pairp v) (eq (car v) 'struct)) (nth 1 v))
+    ((and (pairp v) (eq (car v) 'ext-or) (pairp (nth 1 v)) (eq (car (nth 1 v)) 'struct)) (nth 1 (nth 1 v)))
+    (t nil)))
+
+;; True when function `nm` has reached its per-function worklist pop cap (`>= 8`, fail-closed).
+(def xa-air-cwclo-sat-p (pops-m nm)
+  (let ((c (get pops-m nm))) (and (not (null c)) (fx>= c 8))))
+
+;; Join two non-`ext-or` abstract values (`nil`, `'ext-arg`, `('clo L nc)`, `('struct S)`, `'top`).
+(def- xa-air-cwclo-join-core (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    ((or (eq a 'top) (eq b 'top)) 'top)
+    ((equal a b) a)
+    (t 'top)))
+
+;; Join two abstract 0-CFA values in the flat height-3 lattice (`nil`, `'ext-arg`, `('clo L nc)`,
+;; `('struct S)`, `('ext-or inner)`, `'top`).
+(def- xa-air-cwclo-join (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    ((or (eq a 'top) (eq b 'top)) 'top)
+    ((equal a b) a)
+    ((eq a 'ext-arg)
+     (if (and (pairp b) (eq (car b) 'ext-or)) b (list 'ext-or b)))
+    ((eq b 'ext-arg)
+     (if (and (pairp a) (eq (car a) 'ext-or)) a (list 'ext-or a)))
+    ((or (and (pairp a) (eq (car a) 'ext-or)) (and (pairp b) (eq (car b) 'ext-or)))
+     (let* ((ia (if (and (pairp a) (eq (car a) 'ext-or)) (nth 1 a) a))
+            (ib (if (and (pairp b) (eq (car b) 'ext-or)) (nth 1 b) b))
+            (j (xa-air-cwclo-join-core ia ib)))
+       (if (eq j 'top) 'top (list 'ext-or j))))
+    (t 'top)))
+
+;; Narrow an abstract value across `(h.check (kind closure) x)` or `(h.refine x (fact (kind closure)))`:
+;; external `--call` arguments cannot be tag-4 closures, so `'ext-arg` traps (`nil`) and `('ext-or X)` drops it.
+(def- xa-air-cwclo-narrow-clo (v)
+  (cond
+    ((null v) nil)
+    ((eq v 'top) 'top)
+    ((eq v 'ext-arg) nil)
+    ((and (pairp v) (eq (car v) 'clo)) v)
+    ((and (pairp v) (eq (car v) 'ext-or))
+     (let ((in (nth 1 v)))
+       (cond ((eq in 'top) 'top) ((and (pairp in) (eq (car in) 'clo)) in) (t nil))))
+    (t nil)))
+
+;; Build `"a#b"` composite key for parameter, capture, and struct-field tables.
+(def xa-air-cwclo-key2 (a (k i64))
+  (cat a (cat "#" (str k))))
+
+;; True when any instruction in `insts[i..n)` is a closure call (`call.clo` or `call.rt rt_b_funcall`)
+;; or calls a JIT/eval runtime routine. Returns `'jit` on JIT, `t` on closure call, else `acc`.
+(def- xa-air-cwclo-scan-elig-insts (insts (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "call.clo") (xa-air-cwclo-scan-elig-insts insts (fx+ i 1) n t))
+        ((equal op "call.rt")
+         (let ((rtn (xa-air-v-callee-name args)))
+           (cond
+             ((and (stringp rtn)
+                   (or (string-eq-at rtn 0 "rt_b_xa_jit") (equal rtn "rt_b_xa_eval")
+                       (string-eq-at rtn 0 "rt_acr_")))
+              'jit)
+             ((equal rtn "rt_b_funcall") (xa-air-cwclo-scan-elig-insts insts (fx+ i 1) n t))
+             (t (xa-air-cwclo-scan-elig-insts insts (fx+ i 1) n acc)))))
+        (t (xa-air-cwclo-scan-elig-insts insts (fx+ i 1) n acc))))))
+
+;; Scan blocks `b..nb-1` for closure call sites and forbidden JIT calls.
+(def- xa-air-cwclo-scan-elig-blks (blocks (b i64) (nb i64) acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-air-cwclo-scan-elig-insts insts 0 (vec-len insts) acc)))
+      (if (eq r 'jit)
+        'jit
+        (let* ((term (xa-air-blk-term blk))
+               (top (if (null term) "" (str (xa-air-term-op term)))))
+          (xa-air-cwclo-scan-elig-blks blocks (fx+ b 1) nb (if (equal top "tailcall.clo") t r)))))))
+
+;; Screen module `funcs` for closed-world -O2 closure devirtualization eligibility; returns `t` only when
+;; at least one `-O2` closure call exists and no forbidden FFI/JIT/compact/profile/trace/ACR attrs appear.
+(def xa-air-cwclo-mod-ok-loop (funcs has-lo has-clo)
+  (if (null funcs)
+    (and has-lo has-clo)
+    (let* ((fn (car funcs))
+           (at (xa-air-fn-attrs fn))
+           (bad (or (xa-air-v-has-attr-p at "ffi-export")
+                    (xa-air-v-has-attr-p at "ffi-cb")
+                    (xa-air-v-has-attr-p at "abi-entry")
+                    (xa-air-v-has-attr-p at "opt-size")
+                    (xa-air-v-has-attr-p at "wasm-compact")
+                    (xa-air-v-has-attr-p at "prof")
+                    (xa-air-v-has-attr-p at "prof-id")
+                    (xa-air-v-has-attr-p at "prof-fid")
+                    (xa-air-v-has-attr-p at "trace")
+                    (xa-air-v-has-attr-p at "acr-preempt"))))
+      (if bad
+        nil
+        (let* ((blks (xa-air-fn-blocks fn))
+               (r (xa-air-cwclo-scan-elig-blks blks 0 (vec-len blks) nil)))
+          (if (eq r 'jit)
+            nil
+            (xa-air-cwclo-mod-ok-loop (cdr funcs)
+              (or has-lo (xa-air-v-has-attr-p at "loop-opt"))
+              (or has-clo (not (null r))))))))))
+
+;; True when `lfn` can be unpacked for `nc` captures (`0..6`, single `val` result, all `val` params, no handlers,
+;; no forbidden attrs, and valid `l.clo.self` usage).
+(def- xa-air-cwclo-lam-ok-p (lfn (nc i64))
+  (if (or (null lfn) (fx< nc 0) (fx> nc 6) (not (xa-air-sroa-lam-ok-p lfn)))
+    nil
+    (let* ((blks (xa-air-fn-blocks lfn))
+           (nb (vec-len blks)))
+      (and (fx> nb 0)
+           (not (xa-air-ipa-has-handler-p blks 0 nb))
+           (if (fx= nc 0)
+             (fx= (map-len (xa-air-sroa-self-scan blks 0 nb (map))) 0)
+             (not (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb (xa-air-fn-blkidx lfn))))))))
+
+;; Check whether any `mod-data` entry is a raw/closure item or holds a `__struct_*` symbol (poisoning it in `bad-s`).
+(def- xa-air-cwclo-scan-data-wl (wl bad-s (fuel i64))
+  (cond
+    ((null wl) bad-s)
+    ((fx<= fuel 0) 'overflow)
+    (t
+     (let ((v (car wl)) (rest (cdr wl)))
+       (cond
+         ((null v) (xa-air-cwclo-scan-data-wl rest bad-s (fx- fuel 1)))
+         ((symbolp v)
+          (let ((s (symbol-to-string v)))
+            (xa-air-cwclo-scan-data-wl rest
+              (if (xa-air-cwclo-struct-sym-p s) (put bad-s s t) bad-s)
+              (fx- fuel 1))))
+         ((stringp v)
+          (xa-air-cwclo-scan-data-wl rest
+            (if (xa-air-cwclo-struct-sym-p v) (put bad-s v t) bad-s)
+            (fx- fuel 1)))
+         ((pairp v) (xa-air-cwclo-scan-data-wl (cons (car v) (cons (cdr v) rest)) bad-s (fx- fuel 1)))
+         ((vecp v) (xa-air-cwclo-scan-data-wl (xa-air-pwf-ptw-esc-push-vec v 0 (vec-len v) rest) bad-s (fx- fuel 1)))
+         (t (xa-air-cwclo-scan-data-wl rest bad-s (fx- fuel 1))))))))
+
+;; Scan `mod-data` for raw/closure payloads (returning `'fail`) or quoted `__struct_*` symbols (poisoned in `bad-s`).
+(def xa-air-cwclo-scan-data (items bad-s)
+  (if (or (null items) (eq bad-s 'overflow) (eq bad-s 'fail))
+    bad-s
+    (let* ((it (car items))
+           (kind (str (nth 1 it)))
+           (pay (nth 2 it)))
+      (cond
+        ((or (equal kind "raw") (equal kind "clo") (equal kind "closure")) 'fail)
+        ((or (equal kind "string") (equal kind "bytes") (equal kind "bigint") (equal kind "f64"))
+         (xa-air-cwclo-scan-data (cdr items) bad-s))
+        (t (xa-air-cwclo-scan-data (cdr items) (xa-air-cwclo-scan-data-wl (list pay) bad-s 4096)))))))
+
+;; Record local `(h.const (sym __struct_*))`, `(h.const (i K))`, and `l.clo.self` definitions in one block.
+(def- xa-air-cwclo-fn-consts-insts (insts (i i64) (n i64) ssyms cints selfs)
+  (if (fx>= i n)
+    (list ssyms cints selfs)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (d0 (xa-air-sroa-dst1 ins)))
+      (cond
+        ((and (not (null d0)) (equal op "l.clo.self"))
+         (xa-air-cwclo-fn-consts-insts insts (fx+ i 1) n ssyms cints (put selfs d0 t)))
+        ((and (not (null d0)) (equal op "h.const") (pairp args))
+         (let ((tg (xa-air-v-op-tag (car args)))
+               (a1 (xa-air-v-op-arg1 (car args))))
+           (cond
+             ((and (eq tg 'imm-sym) (xa-air-cwclo-struct-sym-p (str a1)))
+              (xa-air-cwclo-fn-consts-insts insts (fx+ i 1) n (put ssyms d0 (str a1)) cints selfs))
+             ((and (eq tg 'imm-i) (numberp a1) (not (f64p a1)))
+              (xa-air-cwclo-fn-consts-insts insts (fx+ i 1) n ssyms (put cints d0 a1) selfs))
+             (t (xa-air-cwclo-fn-consts-insts insts (fx+ i 1) n ssyms cints selfs)))))
+        (t (xa-air-cwclo-fn-consts-insts insts (fx+ i 1) n ssyms cints selfs))))))
+
+;; Collect `(ssyms cints selfs)` across all blocks of a function (SSA names are function-unique).
+(def- xa-air-cwclo-fn-consts-blks (blocks (b i64) (nb i64) ssyms cints selfs)
+  (if (fx>= b nb)
+    (list ssyms cints selfs)
+    (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
+           (r (xa-air-cwclo-fn-consts-insts insts 0 (vec-len insts) ssyms cints selfs)))
+      (xa-air-cwclo-fn-consts-blks blocks (fx+ b 1) nb (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Poison any struct-tag symbol variable in `ops` (from index `skip` if `skip >= 0`) inside `bad-s`.
+(def- xa-air-cwclo-poison-ssym-ops (ops (idx i64) (skip i64) ssyms bad-s)
+  (if (null ops)
+    bad-s
+    (let* ((op (car ops))
+           (tg (xa-air-v-op-tag op)))
+      (cond
+        ((fx= idx skip) (xa-air-cwclo-poison-ssym-ops (cdr ops) (fx+ idx 1) skip ssyms bad-s))
+        ((eq tg 'var)
+         (let ((s (get ssyms (xa-air-v-op-arg1 op))))
+           (xa-air-cwclo-poison-ssym-ops (cdr ops) (fx+ idx 1) skip ssyms (if (null s) bad-s (put bad-s s t)))))
+        ((eq tg 'blk-ref)
+         (xa-air-cwclo-poison-ssym-ops (xa-append-fast (nth 2 op) (cdr ops)) (fx+ idx 1) skip ssyms bad-s))
+        ((and (pairp op) (eq (car op) 'sw-arm))
+         (xa-air-cwclo-poison-ssym-ops (cons (nth 2 op) (cdr ops)) (fx+ idx 1) skip ssyms bad-s))
+        (t (xa-air-cwclo-poison-ssym-ops (cdr ops) (fx+ idx 1) skip ssyms bad-s))))))
+
+;; Collect every `'var` operand name inside `ops` (recursing into `'blk-ref` and `'sw-arm`) into map `m`.
+(def- xa-air-cwclo-mark-vars-ops (ops m)
+  (if (null ops)
+    m
+    (let* ((op (car ops))
+           (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'var) (xa-air-cwclo-mark-vars-ops (cdr ops) (put m (xa-air-v-op-arg1 op) t)))
+        ((eq tg 'blk-ref) (xa-air-cwclo-mark-vars-ops (xa-append-fast (nth 2 op) (cdr ops)) m))
+        ((and (pairp op) (eq (car op) 'sw-arm)) (xa-air-cwclo-mark-vars-ops (cons (nth 2 op) (cdr ops)) m))
+        (t (xa-air-cwclo-mark-vars-ops (cdr ops) m))))))
+
+;; Check one block's instructions for struct-tag escapes, `h.clo.new` targets, and non-`h.eq`/`h.ne` var uses.
+(def- xa-air-cwclo-pre-insts (insts (i i64) (n i64) ssyms bad-s taken non-eq)
+  (if (fx>= i n)
+    (list bad-s taken non-eq)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (is-eq (or (equal op "h.eq") (equal op "h.ne")))
+           (nt (if (and (equal op "h.clo.new") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                 (put taken (str (xa-air-v-op-arg1 (car args))) t)
+                 taken))
+           (nbad (cond
+                   (is-eq bad-s)
+                   ((equal op "h.vec.new") (xa-air-cwclo-poison-ssym-ops args 0 0 ssyms bad-s))
+                   (t (xa-air-cwclo-poison-ssym-ops args 0 -1 ssyms bad-s))))
+           (nneq (if is-eq non-eq (xa-air-cwclo-mark-vars-ops args non-eq))))
+      (xa-air-cwclo-pre-insts insts (fx+ i 1) n ssyms nbad nt nneq))))
+
+;; Pre-scan blocks of one function for struct-tag escapes, `h.clo.new` targets, and non-`h.eq`/`h.ne` var uses.
+(def- xa-air-cwclo-pre-blks (blocks (b i64) (nb i64) ssyms bad-s taken non-eq)
+  (if (fx>= b nb)
+    (list bad-s taken non-eq)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-air-cwclo-pre-insts insts 0 (vec-len insts) ssyms bad-s taken non-eq))
+           (term (xa-air-blk-term blk))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (nbad (if (null term) (nth 0 r) (xa-air-cwclo-poison-ssym-ops targs 0 -1 ssyms (nth 0 r))))
+           (nneq (if (null term) (nth 2 r) (xa-air-cwclo-mark-vars-ops targs (nth 2 r)))))
+      (xa-air-cwclo-pre-blks blocks (fx+ b 1) nb ssyms nbad (nth 1 r) nneq))))
+
+;; Pre-scan all functions building `(fn-map consts-map bad-s taken roots)`.
+;; Only attributes (`mod-local` set on `def-` and lifted lambdas, `closed-world` on W13-B workers) exclude roots.
+(def xa-air-cwclo-prescan (funcs fm cm bad-s taken roots)
+  (if (null funcs)
+    (list fm cm bad-s taken (reverse roots))
+    (let* ((fn (car funcs))
+           (nm (xa-air-fn-name fn))
+           (at (xa-air-fn-attrs fn))
+           (blks (xa-air-fn-blocks fn))
+           (nb (vec-len blks))
+           (cs (xa-air-cwclo-fn-consts-blks blks 0 nb (map) (map) (map)))
+           (pr (xa-air-cwclo-pre-blks blks 0 nb (nth 0 cs) bad-s taken (map)))
+           (cs1 (list (nth 0 cs) (nth 1 cs) (nth 2 cs) (nth 2 pr)))
+           (is-root (and (not (xa-air-v-has-attr-p at "mod-local"))
+                         (not (xa-air-v-has-attr-p at "closed-world")))))
+      (xa-air-cwclo-prescan (cdr funcs) (put fm nm fn) (put cm nm cs1) (nth 0 pr) (nth 1 pr)
+        (if is-root (cons nm roots) roots)))))
+
+;; Register reverse dependency `key -> fnm` in `(dep-m . dep-seen)` without duplicate list entries.
+(def- xa-air-cwclo-add-dep (key fnm dep-m dep-seen)
+  (let ((dk (cat key (cat "@" fnm))))
+    (if (has dep-seen dk)
+      (cons dep-m dep-seen)
+      (cons (put dep-m key (cons fnm (get dep-m key))) (put dep-seen dk t)))))
+
+;; Push `nm` onto back of amortized O(1) FIFO queue `q` (`(front . back)`).
+(def- xa-air-cwclo-q-push (q nm)
+  (cons (car q) (cons nm (cdr q))))
+
+;; Enqueue every non-saturated function in `fns` into FIFO worklist `(q . in-wl)` if not already queued.
+(def- xa-air-cwclo-enq-list-p (fns pops-m q in-wl)
+  (if (null fns)
+    (cons q in-wl)
+    (let ((nm (car fns)))
+      (if (or (has in-wl nm) (xa-air-cwclo-sat-p pops-m nm))
+        (xa-air-cwclo-enq-list-p (cdr fns) pops-m q in-wl)
+        (xa-air-cwclo-enq-list-p (cdr fns) pops-m (xa-air-cwclo-q-push q nm) (put in-wl nm t))))))
+
+;; Enqueue every function in `fns` into initial FIFO worklist `(q . in-wl)` without duplicates.
+(def xa-air-cwclo-enq-list (fns q in-wl)
+  (xa-air-cwclo-enq-list-p fns (map) q in-wl))
+
+;; Enqueue single non-saturated function `nm` if present in `fm` and not already in `in-wl`.
+(def- xa-air-cwclo-enq1 (nm fm pops-m q in-wl)
+  (if (or (null nm) (not (has fm nm)) (has in-wl nm) (xa-air-cwclo-sat-p pops-m nm))
+    (cons q in-wl)
+    (cons (xa-air-cwclo-q-push q nm) (put in-wl nm t))))
+
+;; Poison struct tag `s` in `bad-s` (slot 5) and wake non-saturated readers registered on `"bad:" + s`.
+(def- xa-air-cwclo-poison-one (st s)
+  (let ((bs (vec-ref st 5)))
+    (if (or (null s) (has bs s))
+      st
+      (let ((q (xa-air-cwclo-enq-list-p (get (vec-ref st 7) (cat "bad:" s)) (vec-ref st 17) (vec-ref st 9) (vec-ref st 10))))
+        (vec-set (vec-set (vec-set st 5 (put bs s t)) 9 (car q)) 10 (cdr q))))))
+
+;; Propagate struct escape/poisoning across `wl` and nested child structs in `s-kids` (slot 16).
+;; When `mut-top` (slot 14) is set, poisons each tag into `bad-s` (slot 5); else records in `esc-s` (slot 6).
+(def- xa-air-cwclo-esc-wl (wl st)
+  (if (null wl)
+    st
+    (let ((s (car wl)) (rest (cdr wl)))
+      (cond
+        ((null s) (xa-air-cwclo-esc-wl rest st))
+        ((vec-ref st 14)
+         (if (has (vec-ref st 5) s)
+           (xa-air-cwclo-esc-wl rest st)
+           (let* ((st1 (xa-air-cwclo-poison-one st s))
+                  (kids (get (vec-ref st1 16) s)))
+             (xa-air-cwclo-esc-wl (if (null kids) rest (xa-append-fast (map-keys kids) rest)) st1))))
+        ((or (has (vec-ref st 5) s) (has (vec-ref st 6) s))
+         (xa-air-cwclo-esc-wl rest st))
+        (t
+         (let* ((st1 (vec-set st 6 (put (vec-ref st 6) s t)))
+                (kids (get (vec-ref st1 16) s)))
+           (xa-air-cwclo-esc-wl (if (null kids) rest (xa-append-fast (map-keys kids) rest)) st1)))))))
+
+;; Poison struct tag `s` in `bad-s` and mark its nested child structs escaped (or poisoned if `mut-top`).
+(def- xa-air-cwclo-poison-struct (st s)
+  (if (or (null s) (has (vec-ref st 5) s))
+    st
+    (let* ((st1 (xa-air-cwclo-poison-one st s))
+           (kids (get (vec-ref st1 16) s)))
+      (if (null kids) st1 (xa-air-cwclo-esc-wl (map-keys kids) st1)))))
+
+;; Set `mut-top = t` (slot 14) and poison every escaped struct tag in `esc-s` (slot 6) and nested children into `bad-s`.
+(def- xa-air-cwclo-trigger-mut-top (st)
+  (if (vec-ref st 14)
+    st
+    (let ((ks (map-keys (vec-ref st 6))))
+      (xa-air-cwclo-esc-wl ks (vec-set (vec-set st 14 t) 6 (map))))))
+
+;; If joining `old` and `nv` yields `'top`, mark any struct tag lost into `'top` as escaped (or poisoned if `mut-top`).
+(def- xa-air-cwclo-esc-on-top (old nv jn st)
+  (if (not (eq jn 'top))
+    st
+    (let* ((s1 (xa-air-cwclo-struct-of old))
+           (s2 (xa-air-cwclo-struct-of nv))
+           (st1 (if (null s1) st (xa-air-cwclo-esc-wl (list s1) st))))
+      (if (null s2) st1 (xa-air-cwclo-esc-wl (list s2) st1)))))
+
+;; Record nested struct containment `parent -> child` in `s-kids` (slot 16); immediately propagate if `parent` escaped/poisoned.
+(def- xa-air-cwclo-add-kid (st parent child)
+  (let* ((sk (vec-ref st 16))
+         (km0 (get sk parent))
+         (km (if (null km0) (map) km0)))
+    (if (has km child)
+      st
+      (let ((st1 (vec-set st 16 (put sk parent (put km child t)))))
+        (if (or (has (vec-ref st1 5) parent) (has (vec-ref st1 6) parent))
+          (xa-air-cwclo-esc-wl (list child) st1)
+          st1)))))
+
+;; Update map `m[key]` by joining `nv`; preserves the `esc-s` invariant when a struct tag joins into `'top`.
+;; State `st` is `#(param-m ret-m cap-m field-m reach-m bad-s esc-s dep-m dep-seen wl in-wl fm cm taken mut-top steps s-kids pops-m)`.
+(def- xa-air-cwclo-upd-cell (st (slot i64) key nv dep-key direct-fn)
+  (let* ((m (vec-ref st slot))
+         (old (get m key))
+         (jn (xa-air-cwclo-join old nv))
+         (st0 (xa-air-cwclo-esc-on-top old nv jn st)))
+    (if (equal jn old)
+      st0
+      (let* ((m1 (put (vec-ref st0 slot) key jn))
+             (pops (vec-ref st0 17))
+             (q0 (cons (vec-ref st0 9) (vec-ref st0 10)))
+             (q1 (if (null direct-fn) q0 (xa-air-cwclo-enq1 direct-fn (vec-ref st0 11) pops (car q0) (cdr q0))))
+             (q2 (if (null dep-key) q1 (xa-air-cwclo-enq-list-p (get (vec-ref st0 7) dep-key) pops (car q1) (cdr q1)))))
+        (vec-set (vec-set (vec-set st0 slot m1) 9 (car q2)) 10 (cdr q2))))))
+
+;; Record reverse dependency `dep-key -> fnm` in `st` (slots 7, 8).
+(def- xa-air-cwclo-rec-dep (st dep-key fnm)
+  (let ((dr (xa-air-cwclo-add-dep dep-key fnm (vec-ref st 7) (vec-ref st 8))))
+    (vec-set (vec-set st 7 (car dr)) 8 (cdr dr))))
+
+;; Mark any struct tag carried by operands `ops` (and nested child structs) as escaped (or poisoned if `mut-top`).
+(def- xa-air-cwclo-mark-esc-ops (ops lm st)
+  (if (null ops)
+    st
+    (let* ((a (car ops))
+           (v (if (eq (xa-air-v-op-tag a) 'var) (get lm (xa-air-v-op-arg1 a)) nil))
+           (s (xa-air-cwclo-struct-of v)))
+      (xa-air-cwclo-mark-esc-ops (cdr ops) lm (if (null s) st (xa-air-cwclo-esc-wl (list s) st))))))
+
+;; True when `op` is a read-only inspection/predicate op that never stores or escapes a struct operand.
+(def- xa-air-cwclo-ro-op-p (op)
+  (or (equal op "h.is") (equal op "h.eq") (equal op "h.ne") (equal op "h.null?") (equal op "h.vec.len")
+      (equal op "h.const") (equal op "l.load") (equal op "l.loadx")
+      (equal op "l.val.bits") (equal op "l.tag") (equal op "l.untag")))
+
+;; True when `op` / `args` can mutate a `val` slot of a boxed vector or heap object (`vec-set`, `put`, `val` store).
+(def- xa-air-cwclo-mut-op-p (op args)
+  (or (equal op "h.vec.set") (equal op "h.vec.set.reuse") (equal op "l.store.wb")
+      (and (or (equal op "l.store") (equal op "l.storex"))
+           (pairp args) (equal (xa-air-sroa-imm-type (car args)) "val"))
+      (and (equal op "call.rt")
+           (let ((rtn (xa-air-v-callee-name args)))
+             (or (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set") (equal rtn "rt_b_put"))))))
+
+;; True when `op` / `args` is an external, indirect, syscall, or non-read-only runtime call that could mutate an escaped struct.
+(def- xa-air-cwclo-opaque-mut-op-p (op args)
+  (or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ind")
+      (equal op "syscall") (equal op "l.syscall") (equal op "h.mv.call")
+      (and (equal op "call.rt")
+           (let ((rtn (xa-air-v-callee-name args)))
+             (not (and (stringp rtn) (xa-air-ptw-ro-rt-p rtn)))))))
+
+;; Evaluate one operand `opnd` in local SSA map `lm` (non-var operands yield `'top`).
+(def- xa-air-cwclo-eval-op (opnd lm)
+  (if (eq (xa-air-v-op-tag opnd) 'var)
+    (get lm (xa-air-v-op-arg1 opnd))
+    'top))
+
+;; Join call arguments `cargs` into `param-m` of callee `cn` and ensure `cn` is reachable and queued.
+;; For a saturated callee (`pops >= 8`), escapes any struct argument directly without re-enqueueing `cn`.
+(def- xa-air-cwclo-feed-args (cn cargs (idx i64) lm st)
+  (cond
+    ((xa-air-cwclo-sat-p (vec-ref st 17) cn)
+     (xa-air-cwclo-mark-esc-ops cargs lm st))
+    ((null cargs)
+     (let ((rm (vec-ref st 4)))
+       (if (has rm cn)
+         st
+         (let ((q (xa-air-cwclo-enq1 cn (vec-ref st 11) (vec-ref st 17) (vec-ref st 9) (vec-ref st 10))))
+           (vec-set (vec-set (vec-set st 4 (put rm cn t)) 9 (car q)) 10 (cdr q))))))
+    (t
+     (let* ((av (xa-air-cwclo-eval-op (car cargs) lm))
+            (st1 (if (null av) st (xa-air-cwclo-upd-cell st 0 (xa-air-cwclo-key2 cn idx) av nil cn))))
+       (xa-air-cwclo-feed-args cn (cdr cargs) (fx+ idx 1) lm st1)))))
+
+;; Join capture operands `caps` into `cap-m` of lambda `ln` and ensure `ln` is reachable and queued.
+;; For a saturated lambda (`pops >= 8`), escapes any struct capture directly without re-enqueueing `ln`.
+(def- xa-air-cwclo-feed-caps (ln caps (idx i64) lm st)
+  (cond
+    ((xa-air-cwclo-sat-p (vec-ref st 17) ln)
+     (xa-air-cwclo-mark-esc-ops caps lm st))
+    ((null caps)
+     (let ((rm (vec-ref st 4)))
+       (if (has rm ln)
+         st
+         (let ((q (xa-air-cwclo-enq1 ln (vec-ref st 11) (vec-ref st 17) (vec-ref st 9) (vec-ref st 10))))
+           (vec-set (vec-set (vec-set st 4 (put rm ln t)) 9 (car q)) 10 (cdr q))))))
+    (t
+     (let* ((av (xa-air-cwclo-eval-op (car caps) lm))
+            (st1 (if (null av) st (xa-air-cwclo-upd-cell st 2 (xa-air-cwclo-key2 ln idx) av (cat "cap:" (xa-air-cwclo-key2 ln idx)) ln))))
+       (xa-air-cwclo-feed-caps ln (cdr caps) (fx+ idx 1) lm st1)))))
+
+;; Join struct field operands `fields` (starting at slot 1) into `field-m` of struct tag `stag` and record nested structs.
+(def- xa-air-cwclo-feed-fields (stag fields (slot i64) lm st)
+  (if (null fields)
+    st
+    (let* ((av (xa-air-cwclo-eval-op (car fields) lm))
+           (cs (xa-air-cwclo-struct-of av))
+           (st0 (if (null cs) st (xa-air-cwclo-add-kid st stag cs)))
+           (fk (xa-air-cwclo-key2 stag slot))
+           (st1 (if (null av) st0 (xa-air-cwclo-upd-cell st0 3 fk av (cat "fld:" fk) nil))))
+      (xa-air-cwclo-feed-fields stag (cdr fields) (fx+ slot 1) lm st1))))
+
+;; Read abstract value of struct slot `(stag, slot)` in `st`, recording reverse deps on both `fld:` and `bad:`.
+(def- xa-air-cwclo-read-field (st stag (slot i64) fnm wide-p)
+  (if wide-p
+    (cons 'top st)
+    (let* ((fk (xa-air-cwclo-key2 stag slot))
+           (st1 (xa-air-cwclo-rec-dep (xa-air-cwclo-rec-dep st (cat "fld:" fk) fnm) (cat "bad:" stag) fnm))
+           (v (if (has (vec-ref st1 5) stag) 'top (get (vec-ref st1 3) fk))))
+      (cons v st1))))
+
+;; Set local SSA result `d0` in `lm` when `d0` is non-nil and `val`-typed.
+(def- xa-air-cwclo-set-dst (ins v lm)
+  (let ((dsts (xa-air-inst-dsts ins)))
+    (if (and (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-param-type (car dsts))) "val"))
+      (let ((dn (xa-air-v-dst-name (car dsts))))
+        (if (null v) lm (put lm dn v)))
+      (xa-air-cwclo-set-dsts-top dsts lm))))
+
+;; Mark every `val` dst in `dsts` as `'top` in `lm` (used for multi-value calls).
+(def- xa-air-cwclo-set-dsts-top (dsts lm)
+  (if (null dsts)
+    lm
+    (let ((d (car dsts)))
+      (xa-air-cwclo-set-dsts-top (cdr dsts)
+        (if (equal (str (xa-air-v-param-type d)) "val") (put lm (xa-air-v-dst-name d) 'top) lm)))))
+
+;; Step `h.vec.ref` / `rt_b_vec_ref` on base value `bv` and optional constant index `iv`, guarding slot-0 and dynamic reads.
+(def- xa-air-cwclo-step-vref (ins bv iv non-eq fnm lm st wide-p)
+  (cond
+    ((null bv) (list t lm st))
+    ((and (pairp bv) (eq (car bv) 'struct) (numberp iv) (fx>= iv 1))
+     (let ((rr (xa-air-cwclo-read-field st (nth 1 bv) iv fnm wide-p)))
+       (list t (xa-air-cwclo-set-dst ins (car rr) lm) (cdr rr))))
+    (t
+     (let* ((s (xa-air-cwclo-struct-of bv))
+            (d0 (xa-air-sroa-dst1 ins))
+            (leak (and (not (null d0)) (has non-eq d0)))
+            (st1 (cond
+                   ((null s) st)
+                   ((and (numberp iv) (fx= iv 0)) (if leak (xa-air-cwclo-poison-struct st s) st))
+                   (t (let* ((kids (get (vec-ref st 16) s))
+                             (st0 (if (null kids) st (xa-air-cwclo-esc-wl (map-keys kids) st))))
+                        (if leak (xa-air-cwclo-poison-struct st0 s) st0))))))
+       (list t (xa-air-cwclo-set-dst ins 'top lm) st1)))))
+
+;; Step one mutating op (`h.vec.set`, `l.store.wb`, `rt_b_vec_set`, etc.), poisoning direct struct or all `esc-s`.
+(def- xa-air-cwclo-step-mut (ins op args lm st)
+  (let* ((bop (cond
+                ((or (equal op "l.store") (equal op "l.store.wb") (equal op "l.storex")) (nth 1 args))
+                ((equal op "call.rt") (nth 1 args))
+                (t (car args))))
+         (bv (xa-air-cwclo-eval-op bop lm))
+         (bs (xa-air-cwclo-struct-of bv))
+         (st1 (cond
+                ((not (null bs)) (xa-air-cwclo-poison-struct st bs))
+                ((or (eq bv 'top) (eq bv 'ext-arg)) (xa-air-cwclo-trigger-mut-top st))
+                (t st))))
+    (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-mark-esc-ops args lm st1))))
+
+;; Step one instruction `ins` during 0-CFA analysis of `fnm`; returns `(list alive-p lm st)`.
+;; Sets `alive-p = nil` if `(h.check (kind closure) x)` narrows to `'bot` (unconditionally traps on all live paths).
+(def- xa-air-cwclo-step-inst (ins fnm ssyms cints selfs non-eq lm st wide-p)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins)))
+    (cond
+      ((equal op "l.copy")
+       (list t (xa-air-cwclo-set-dst ins (xa-air-cwclo-eval-op (car args) lm) lm) st))
+      ((equal op "h.refine")
+       (let* ((av (xa-air-cwclo-eval-op (car args) lm))
+              (f1 (if (pairp (cdr args)) (nth 1 args) nil))
+              (is-clo (and (pairp f1) (eq (car f1) 'imm-fact) (equal (nth 1 f1) '("kind" "closure"))))
+              (nv (if is-clo (xa-air-cwclo-narrow-clo av) av)))
+         (list t (xa-air-cwclo-set-dst ins nv lm) st)))
+      ((equal op "h.check")
+       (let* ((k0 (car args))
+              (av (xa-air-cwclo-eval-op (nth 1 args) lm))
+              (is-clo (and (pairp k0) (eq (car k0) 'imm-kind) (equal (str (nth 1 k0)) "closure"))))
+         (if is-clo
+           (let ((nv (xa-air-cwclo-narrow-clo av)))
+             (if (null nv)
+               (list nil lm st)
+               (list t (xa-air-cwclo-set-dst ins nv lm) st)))
+           (list t (xa-air-cwclo-set-dst ins av lm) st))))
+      ((and (equal op "l.select") (fx= (xa-list-len args) 3))
+       (let* ((v1 (xa-air-cwclo-eval-op (nth 1 args) lm))
+              (v2 (xa-air-cwclo-eval-op (nth 2 args) lm))
+              (nv (xa-air-cwclo-join v1 v2)))
+         (list t (xa-air-cwclo-set-dst ins nv lm) (xa-air-cwclo-esc-on-top v1 v2 nv st))))
+      ((and (equal op "h.clo.new") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+       (let* ((ln (str (xa-air-v-op-arg1 (car args))))
+              (caps (cdr args))
+              (nc (xa-list-len caps))
+              (lfn (get (vec-ref st 11) ln))
+              (ok (xa-air-cwclo-lam-ok-p lfn nc))
+              (st1 (if (null lfn)
+                     (xa-air-cwclo-mark-esc-ops caps lm (xa-air-cwclo-trigger-mut-top st))
+                     (xa-air-cwclo-feed-caps ln caps 0 lm st))))
+         (list t (xa-air-cwclo-set-dst ins (if ok (list 'clo ln nc) 'top) lm) st1)))
+      ((and (equal op "h.vec.new") (pairp args))
+       (let* ((a0 (car args))
+              (stag (if (eq (xa-air-v-op-tag a0) 'var) (get ssyms (xa-air-v-op-arg1 a0)) nil)))
+         (if (null stag)
+           (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-mark-esc-ops args lm st))
+           (let ((st1 (xa-air-cwclo-feed-fields stag (cdr args) 1 lm st)))
+             (list t (xa-air-cwclo-set-dst ins (list 'struct stag) lm) st1)))))
+      ((and (equal op "l.load") (fx= (xa-list-len args) 3) (equal (xa-air-sroa-imm-type (nth 0 args)) "val")
+            (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
+       (let* ((bn (xa-air-v-op-arg1 (nth 1 args)))
+              (off (xa-air-v-op-arg1 (nth 2 args))))
+         (cond
+           ((and (has selfs bn) (fx>= off 36) (fx= (fxmod (fx- off 36) 8) 0))
+            (let ((ck (xa-air-cwclo-key2 fnm (fx/ (fx- off 36) 8))))
+              (if wide-p
+                (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-esc-on-top (get (vec-ref st 2) ck) 'top 'top st))
+                (let ((st1 (xa-air-cwclo-rec-dep st (cat "cap:" ck) fnm)))
+                  (list t (xa-air-cwclo-set-dst ins (get (vec-ref st1 2) ck) lm) st1)))))
+           ((fx= off 11)
+            (let* ((s (xa-air-cwclo-struct-of (get lm bn)))
+                   (d0 (xa-air-sroa-dst1 ins))
+                   (st1 (if (and (not (null s)) (not (null d0)) (has non-eq d0)) (xa-air-cwclo-poison-struct st s) st)))
+              (list t (xa-air-cwclo-set-dst ins 'top lm) st1)))
+           ((and (fx>= off 19) (fx= (fxmod (fx- off 11) 8) 0))
+            (let ((bv (get lm bn)))
+              (cond
+                ((null bv) (list t lm st))
+                ((and (pairp bv) (eq (car bv) 'struct))
+                 (let ((rr (xa-air-cwclo-read-field st (nth 1 bv) (fx/ (fx- off 11) 8) fnm wide-p)))
+                   (list t (xa-air-cwclo-set-dst ins (car rr) lm) (cdr rr))))
+                (t (list t (xa-air-cwclo-set-dst ins 'top lm) st)))))
+           (t (list t (xa-air-cwclo-set-dst ins 'top lm) st)))))
+      ((and (or (equal op "h.vec.ref") (and (equal op "call.rt") (equal (xa-air-v-callee-name args) "rt_b_vec_ref")))
+            (fx>= (xa-list-len args) (if (equal op "h.vec.ref") 2 3)))
+       (let* ((bop (if (equal op "h.vec.ref") (nth 0 args) (nth 1 args)))
+              (iop (if (equal op "h.vec.ref") (nth 1 args) (nth 2 args)))
+              (iv (cond
+                    ((eq (xa-air-v-op-tag iop) 'imm-i) (xa-air-v-op-arg1 iop))
+                    ((eq (xa-air-v-op-tag iop) 'var) (get cints (xa-air-v-op-arg1 iop)))
+                    (t nil))))
+         (xa-air-cwclo-step-vref ins (xa-air-cwclo-eval-op bop lm) iv non-eq fnm lm st wide-p)))
+      ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+       (let* ((cn (str (xa-air-v-op-arg1 (car args))))
+              (cfn (get (vec-ref st 11) cn)))
+         (if (null cfn)
+           (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-mark-esc-ops (cdr args) lm (xa-air-cwclo-trigger-mut-top st)))
+           (let ((st1 (xa-air-cwclo-feed-args cn (cdr args) 0 lm st)))
+             (if wide-p
+               (list t (xa-air-cwclo-set-dst ins 'top lm) st1)
+               (let* ((st2 (xa-air-cwclo-rec-dep st1 (cat "ret:" cn) fnm))
+                      (rv (if (equal (xa-air-fn-rets cfn) '("val")) (get (vec-ref st2 1) cn) 'top)))
+                 (list t (xa-air-cwclo-set-dst ins rv lm) st2)))))))
+      ((xa-air-cwclo-mut-op-p op args)
+       (xa-air-cwclo-step-mut ins op args lm st))
+      ((xa-air-cwclo-opaque-mut-op-p op args)
+       (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-mark-esc-ops args lm (xa-air-cwclo-trigger-mut-top st))))
+      ((xa-air-cwclo-ro-op-p op)
+       (list t (xa-air-cwclo-set-dst ins 'top lm) st))
+      (t
+       (list t (xa-air-cwclo-set-dst ins 'top lm) (xa-air-cwclo-mark-esc-ops args lm st))))))
+
+;; Join `'top` into every `val` parameter of a block in `(list lm chg st)`, escaping any overwritten struct tag.
+(def- xa-air-cwclo-bps-top (bps lm chg st)
+  (if (null bps)
+    (list lm chg st)
+    (let* ((p (car bps))
+           (pty (str (xa-air-v-param-type p))))
+      (if (not (equal pty "val"))
+        (xa-air-cwclo-bps-top (cdr bps) lm chg st)
+        (let* ((pn (xa-air-v-param-name p))
+               (old (get lm pn))
+               (st1 (xa-air-cwclo-esc-on-top old 'top 'top st)))
+          (if (eq old 'top)
+            (xa-air-cwclo-bps-top (cdr bps) lm chg st1)
+            (xa-air-cwclo-bps-top (cdr bps) (put lm pn 'top) t st1)))))))
+
+;; Mark every `'blk-ref` / `'sw-arm` target in instruction `ops` live in `live-m` and join `'top` into its `val` params.
+(def- xa-air-cwclo-inst-blkrefs (ops blocks blkidx lm live-m chg st)
+  (if (null ops)
+    (list lm live-m chg st)
+    (let* ((op (car ops))
+           (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let* ((bi (get blkidx (nth 1 op)))
+                (was-live (and (not (null bi)) (has live-m bi)))
+                (nlive (if (null bi) live-m (put live-m bi t)))
+                (pr (if (null bi) (list lm nil st)
+                      (xa-air-cwclo-bps-top (xa-air-blk-params (vec-ref blocks bi)) lm nil st))))
+           (xa-air-cwclo-inst-blkrefs (cdr ops) blocks blkidx (nth 0 pr) nlive
+             (or chg (nth 1 pr) (and (not (null bi)) (not was-live))) (nth 2 pr))))
+        ((and (pairp op) (eq (car op) 'sw-arm))
+         (xa-air-cwclo-inst-blkrefs (cons (nth 2 op) (cdr ops)) blocks blkidx lm live-m chg st))
+        (t (xa-air-cwclo-inst-blkrefs (cdr ops) blocks blkidx lm live-m chg st))))))
+
+;; Step all instructions `i..n-1` of a live block; halts early if a `h.check (kind closure)` unconditionally traps,
+;; and marks `h.catch.enter`/`l.catch.enter`/`h.case` handler targets live with `'top` parameters.
+(def- xa-air-cwclo-step-insts (insts (i i64) (n i64) blocks blkidx fnm ssyms cints selfs non-eq lm live-m chg st wide-p)
+  (if (fx>= i n)
+    (list t lm live-m chg st)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (br (if (or (equal op "h.catch.enter") (equal op "l.catch.enter") (equal op "h.case"))
+                 (xa-air-cwclo-inst-blkrefs (xa-air-inst-args ins) blocks blkidx lm live-m chg st)
+                 (list lm live-m chg st)))
+           (r (xa-air-cwclo-step-inst ins fnm ssyms cints selfs non-eq (nth 0 br) (nth 3 br) wide-p)))
+      (if (not (nth 0 r))
+        (list nil (nth 1 r) (nth 1 br) (nth 2 br) (nth 2 r))
+        (xa-air-cwclo-step-insts insts (fx+ i 1) n blocks blkidx fnm ssyms cints selfs non-eq
+          (nth 1 r) (nth 1 br) (nth 2 br) (nth 2 r) wide-p)))))
+
+;; Join `'top` into `ret-m[fnm]` when `fn` returns a single `val` (for opaque tail exits or saturation).
+(def- xa-air-cwclo-ret-top (st fnm fn-rets)
+  (if (equal fn-rets '("val"))
+    (xa-air-cwclo-upd-cell st 1 fnm 'top (cat "ret:" fnm) nil)
+    st))
+
+;; Propagate edge arguments `eargs` into target block's parameters in `(list lm chg st)`.
+(def- xa-air-cwclo-edge-args (bps eargs lm chg st)
+  (if (or (null bps) (null eargs))
+    (list lm chg st)
+    (let* ((p (car bps))
+           (pty (str (xa-air-v-param-type p))))
+      (if (not (equal pty "val"))
+        (xa-air-cwclo-edge-args (cdr bps) (cdr eargs) lm chg st)
+        (let* ((pn (xa-air-v-param-name p))
+               (old (get lm pn))
+               (av (xa-air-cwclo-eval-op (car eargs) lm))
+               (jn (xa-air-cwclo-join old av))
+               (st1 (xa-air-cwclo-esc-on-top old av jn st)))
+          (if (equal jn old)
+            (xa-air-cwclo-edge-args (cdr bps) (cdr eargs) lm chg st1)
+            (xa-air-cwclo-edge-args (cdr bps) (cdr eargs) (put lm pn jn) t st1)))))))
+
+;; Walk terminator operands `ops` propagating block-reference edges into `(list lm live-m chg st)`.
+(def- xa-air-cwclo-term-edges (ops blocks blkidx lm live-m chg st)
+  (if (null ops)
+    (list lm live-m chg st)
+    (let* ((op (car ops))
+           (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let* ((bn (nth 1 op))
+                (bi (get blkidx bn))
+                (was-live (and (not (null bi)) (has live-m bi)))
+                (nlive (if (null bi) live-m (put live-m bi t)))
+                (er (if (null bi) (list lm nil st)
+                      (xa-air-cwclo-edge-args (xa-air-blk-params (vec-ref blocks bi)) (nth 2 op) lm nil st))))
+           (xa-air-cwclo-term-edges (cdr ops) blocks blkidx (nth 0 er) nlive
+             (or chg (nth 1 er) (and (not (null bi)) (not was-live))) (nth 2 er))))
+        ((and (pairp op) (eq (car op) 'sw-arm))
+         (xa-air-cwclo-term-edges (cons (nth 2 op) (cdr ops)) blocks blkidx lm live-m chg st))
+        (t (xa-air-cwclo-term-edges (cdr ops) blocks blkidx lm live-m chg st))))))
+
+;; Step block terminator `term` of `fnm`: updates `ret-m`, `tailcall` callees, or CFG successor edges.
+;; Every external/indirect/non-RO `tailcall*` triggers `mut-top` (poisoning `esc-s`) and joins `'top` into `ret-m[fnm]`.
+(def- xa-air-cwclo-step-term (term fnm fn-rets blocks blkidx lm live-m st wide-p)
+  (if (null term)
+    (list lm live-m nil st)
+    (let* ((top (str (xa-air-term-op term)))
+           (targs (xa-air-term-args term)))
+      (cond
+        ((equal top "ret")
+         (cond
+           (wide-p (list lm live-m nil (xa-air-cwclo-ret-top st fnm fn-rets)))
+           ((and (equal fn-rets '("val")) (pairp targs))
+            (let ((rv (xa-air-cwclo-eval-op (car targs) lm)))
+              (list lm live-m nil (if (null rv) st (xa-air-cwclo-upd-cell st 1 fnm rv (cat "ret:" fnm) nil)))))
+           (t (list lm live-m nil st))))
+        ((and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+         (let* ((cn (str (xa-air-v-op-arg1 (car targs))))
+                (cfn (get (vec-ref st 11) cn)))
+           (if (null cfn)
+             (list lm live-m nil (xa-air-cwclo-ret-top (xa-air-cwclo-mark-esc-ops (cdr targs) lm (xa-air-cwclo-trigger-mut-top st)) fnm fn-rets))
+             (let* ((st1 (xa-air-cwclo-feed-args cn (cdr targs) 0 lm st))
+                    (st2 (cond
+                           (wide-p (xa-air-cwclo-ret-top st1 fnm fn-rets))
+                           ((equal fn-rets '("val"))
+                            (let* ((s2 (xa-air-cwclo-rec-dep st1 (cat "ret:" cn) fnm))
+                                   (rv (if (equal (xa-air-fn-rets cfn) '("val")) (get (vec-ref s2 1) cn) 'top)))
+                              (if (null rv) s2 (xa-air-cwclo-upd-cell s2 1 fnm rv (cat "ret:" fnm) nil))))
+                           (t st1))))
+               (list lm live-m nil st2)))))
+        ((or (equal top "tailcall.ind") (equal top "tailcall.ext")
+             (and (equal top "tailcall.rt")
+                  (let ((rtn (xa-air-v-callee-name targs)))
+                    (not (and (stringp rtn) (xa-air-ptw-ro-rt-p rtn))))))
+         (list lm live-m nil (xa-air-cwclo-ret-top (xa-air-cwclo-mark-esc-ops targs lm (xa-air-cwclo-trigger-mut-top st)) fnm fn-rets)))
+        ((or (equal top "tailcall.clo") (equal top "tailcall.rt") (equal top "h.catch-ret"))
+         (list lm live-m nil (xa-air-cwclo-ret-top (xa-air-cwclo-mark-esc-ops targs lm st) fnm fn-rets)))
+        (t
+         (xa-air-cwclo-term-edges targs blocks blkidx lm live-m nil st))))))
+
+;; Seed entry block 0 `val` parameters of `fn` from `param-m` (`'top` if `wide-p`/`taken`, `'ext-arg` if `is-root`),
+;; returning `(lm . st)` and escaping any struct tag widened to `'top`.
+(def- xa-air-cwclo-seed-entry (ps (idx i64) fnm param-m is-taken is-root wide-p lm st)
+  (if (null ps)
+    (cons lm st)
+    (let* ((p (car ps))
+           (pty (str (xa-air-v-param-type p))))
+      (if (not (equal pty "val"))
+        (xa-air-cwclo-seed-entry (cdr ps) (fx+ idx 1) fnm param-m is-taken is-root wide-p lm st)
+        (let* ((v0 (get param-m (xa-air-cwclo-key2 fnm idx)))
+               (v1 (cond
+                     ((or wide-p is-taken) 'top)
+                     (is-root (xa-air-cwclo-join 'ext-arg v0))
+                     (t v0)))
+               (st1 (if (eq v1 'top) (xa-air-cwclo-esc-on-top v0 'top 'top st) st)))
+          (xa-air-cwclo-seed-entry (cdr ps) (fx+ idx 1) fnm param-m is-taken is-root wide-p
+            (if (null v1) lm (put lm (xa-air-v-param-name p) v1)) st1))))))
+
+;; One forward pass across live blocks `b..nb-1` of `fn`; returns `(list lm live-m chg st)`.
+(def- xa-air-cwclo-fn-pass (blocks (b i64) (nb i64) blkidx fnm fn-rets ssyms cints selfs non-eq lm live-m chg st wide-p)
+  (cond
+    ((fx>= b nb) (list lm live-m chg st))
+    ((not (has live-m b))
+     (xa-air-cwclo-fn-pass blocks (fx+ b 1) nb blkidx fnm fn-rets ssyms cints selfs non-eq lm live-m chg st wide-p))
+    (t
+     (let* ((blk (vec-ref blocks b))
+            (insts (xa-air-blk-insts blk))
+            (ir (xa-air-cwclo-step-insts insts 0 (vec-len insts) blocks blkidx fnm ssyms cints selfs non-eq lm live-m chg st wide-p)))
+       (if (not (nth 0 ir))
+         (xa-air-cwclo-fn-pass blocks (fx+ b 1) nb blkidx fnm fn-rets ssyms cints selfs non-eq
+           (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) wide-p)
+         (let ((tr (xa-air-cwclo-step-term (xa-air-blk-term blk) fnm fn-rets blocks blkidx (nth 1 ir) (nth 2 ir) (nth 4 ir) wide-p)))
+           (xa-air-cwclo-fn-pass blocks (fx+ b 1) nb blkidx fnm fn-rets ssyms cints selfs non-eq
+             (nth 0 tr) (nth 1 tr) (or (nth 3 ir) (nth 2 tr)) (nth 3 tr) wide-p)))))))
+
+;; Iterate local block propagation inside `fn` to a true fixed point (up to `rem` passes); returns `'overflow` fail-closed
+;; if block-parameter or liveness state is still changing when `rem` expires.
+(def- xa-air-cwclo-fn-loop (blocks nb blkidx fnm fn-rets ssyms cints selfs non-eq lm live-m (rem i64) st wide-p)
+  (let ((r (xa-air-cwclo-fn-pass blocks 0 nb blkidx fnm fn-rets ssyms cints selfs non-eq lm live-m nil st wide-p)))
+    (cond
+      ((not (nth 2 r)) (list (nth 0 r) (nth 1 r) (nth 3 r)))
+      ((fx<= rem 1) 'overflow)
+      (t (xa-air-cwclo-fn-loop blocks nb blkidx fnm fn-rets ssyms cints selfs non-eq
+           (nth 0 r) (nth 1 r) (fx- rem 1) (nth 3 r) wide-p)))))
+
+;; Analyze one function `fn` in `st` (with fail-closed `'top` widening when `wide-p` is set); returns `(list lm live-m st1)` or `'overflow`.
+(def- xa-air-cwclo-analyze-one-w (fn st wide-p)
+  (let* ((fnm (xa-air-fn-name fn))
+         (at (xa-air-fn-attrs fn))
+         (blks (xa-air-fn-blocks fn))
+         (nb (vec-len blks))
+         (cs (get (vec-ref st 12) fnm))
+         (is-taken (has (vec-ref st 13) fnm))
+         (is-root (and (not (xa-air-v-has-attr-p at "mod-local"))
+                       (not (xa-air-v-has-attr-p at "closed-world"))))
+         (sr (xa-air-cwclo-seed-entry (xa-air-blk-params (vec-ref blks 0)) 0 fnm (vec-ref st 0) is-taken is-root wide-p (map) st)))
+    (xa-air-cwclo-fn-loop blks nb (xa-air-fn-blkidx fn) fnm (xa-air-fn-rets fn)
+      (nth 0 cs) (nth 1 cs) (nth 2 cs) (nth 3 cs) (car sr) (put (map) 0 t) 64 (cdr sr) wide-p)))
+
+;; Analyze one function `fn` at fixpoint (normal mode) for site collection.
+(def xa-air-cwclo-analyze-one (fn st)
+  (xa-air-cwclo-analyze-one-w fn st nil))
+
+;; Bounded FIFO worklist 0-CFA fixpoint driver over reachable functions (capped at `<= 8` pops per function, failing closed
+;; on pop 8 via `'top` widening so total module IR visits stay strictly `O(I)`).
+(def xa-air-cwclo-wl-run (st (max-steps i64))
+  (let* ((q (vec-ref st 9))
+         (fr0 (car q))
+         (bk0 (cdr q))
+         (fr (if (pairp fr0) fr0 (reverse bk0)))
+         (bk (if (pairp fr0) bk0 nil)))
+    (cond
+      ((null fr) st)
+      ((fx>= (vec-ref st 15) max-steps) 'overflow)
+      (t
+       (let* ((nm (car fr))
+              (pops (vec-ref st 17))
+              (pc (let ((v (get pops nm))) (if (null v) 0 v)))
+              (st0 (vec-set (vec-set st 9 (cons (cdr fr) bk)) 10 (del (vec-ref st 10) nm))))
+         (if (fx>= pc 8)
+           (xa-air-cwclo-wl-run st0 max-steps)
+           (let* ((pc1 (fx+ pc 1))
+                  (wide-p (fx>= pc1 8))
+                  (st1 (vec-set (vec-set st0 15 (fx+ (vec-ref st0 15) 1)) 17 (put pops nm pc1)))
+                  (fn (get (vec-ref st1 11) nm)))
+             (if (null fn)
+               (xa-air-cwclo-wl-run st1 max-steps)
+               (let ((ar (xa-air-cwclo-analyze-one-w fn st1 wide-p)))
+                 (if (eq ar 'overflow)
+                   'overflow
+                   (xa-air-cwclo-wl-run (nth 2 ar) max-steps)))))))))))
