@@ -2381,7 +2381,7 @@
                (not (fx= (at gst-ldp 14) b19))
                (not (fx= (map-len (at gst-ldp 15)) 0)))
            "gc ldp-post 29 30 31 unit: failed to update rr/nfx/am/pf/cs/om for x29/x30 while preserving x19")
-          (t nil))))))))))
+          (t (xav-a64-rmv-unit-err)))))))))))
 
 ;; Build an AIR-bound `-v2` A-CSP dump with `ngc = 2`, saving `x19` and `x23..x25`, running `body` (on `val` args
 ;; `x0..x4`) before `rt_b_cons` and a read of `x23` (pins copy-ID collision, `subs-i`/`subs-r`, `csel` `"ne"`, and `csel` `r2` copy-ID).
