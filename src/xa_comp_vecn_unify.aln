@@ -14,13 +14,13 @@
 
 ;; Expands a length slot under `subst` into a bounded work form `(list c0 terms)`
 ;; for solving and canonicalization; returns `nil` on budget overflow or unknown `nil`.
-(def xa-vlu-subst-work (slot subst)
+(def- xa-vlu-subst-work (slot subst)
   (xa-vlu-subst-work-n slot subst 16))
 
 ;; Depth-bounded worker of `xa-vlu-subst-work` following flexible variable chains safely.
-(def xa-vlu-subst-work-n (slot subst depth)
+(def- xa-vlu-subst-work-n (slot subst depth)
   (cond
-    ((or (null slot) (<= depth 0)) nil)
+    ((or (null slot) (fx<= depth 0)) nil)
     ((xa-vecn-int-lit-p slot) (if (xa-vlin-in-bound-p slot 1073741824) (list slot nil) nil))
     ((xa-vecn-len-rigid-p slot) (list 0 (list (cons slot 1))))
     ((xa-vecn-len-var-p slot)
@@ -28,261 +28,146 @@
        (cond
          ((null d) nil)
          ((xa-vecn-len-var-p d) (list 0 (list (cons d 1))))
-         (t (xa-vlu-subst-work-n d subst (- depth 1))))))
+         (t (xa-vlu-subst-work-n d subst (fx- depth 1))))))
     ((xa-vlin-p slot)
      (let ((c0 (nth 1 slot)))
        (if (xa-vlin-in-bound-p c0 1073741824)
-         (xa-vlu-subst-terms (nth 2 slot) subst (- depth 1) (list c0 nil))
+         (xa-vlu-subst-terms (nth 2 slot) subst (fx- depth 1) (list c0 nil))
          nil)))
     (t nil)))
 
 ;; Accumulates substituted linear terms into a work form using intermediate work arithmetic.
-(def xa-vlu-subst-terms (ts subst depth acc)
+(def- xa-vlu-subst-terms (ts subst depth acc)
   (cond
     ((null acc) nil)
     ((null ts) acc)
     (t
-     (let* ((it (car ts))
-            (vw (xa-vlu-subst-work-n (car it) subst depth))
-            (sw (xa-vlin-work-scale vw (cdr it))))
-       (xa-vlu-subst-terms (cdr ts) subst depth (xa-vlin-work-add acc sw))))))
+     (let ((it (car ts)))
+       (xa-vlu-subst-terms (cdr ts) subst depth
+         (xa-vlin-work-add acc (xa-vlin-work-scale (xa-vlu-subst-work-n (car it) subst depth) (cdr it))))))))
 
-;; Dereferences any canonical length slot under `subst`, folding bound variables inside `"lin"`
-;; and returning `nil` if a length variable resolved to `any` or overflowed the canonical bound.
+;; Dereferences any canonical length slot under `subst`, folding bound variables inside `"lin"`.
 (def xa-vlu-deref-len (l subst)
   (cond
-    ((xa-vecn-int-lit-p l) l)
-    ((xa-vecn-len-rigid-p l) l)
+    ((or (xa-vecn-int-lit-p l) (xa-vecn-len-rigid-p l)) l)
     ((xa-vecn-len-var-p l)
      (let ((d (xa-gtyp-deref l subst)))
-       (cond
-         ((null d) nil)
-         ((xa-vlin-p d) (xa-vlin-work-slot (xa-vlu-subst-work d subst)))
-         (t d))))
+       (cond ((null d) nil) ((xa-vlin-p d) (xa-vlin-work-slot (xa-vlu-subst-work d subst))) (t d))))
     ((xa-vlin-p l) (xa-vlin-work-slot (xa-vlu-subst-work l subst)))
     (t l)))
 
-;; Refreshes every variable inside a `"lin"` slot via `tmap` and `uvmap`, returning `(slot uvmap gid)`.
-(def xa-vlu-fresh-len (l tmap uvmap gid)
-  (xa-vlu-fresh-terms (nth 2 l) tmap uvmap gid (list (nth 1 l) nil)))
-
-;; Worker of `xa-vlu-fresh-len` threading `uvmap`, `gid`, and the accumulated work form.
-(def xa-vlu-fresh-terms (ts tmap uvmap gid wacc)
+;; Maps variable freshening (`poly-p` nil: `tmap`) or poly-UV instantiation (`poly-p` t: `min-gid`) over `"lin"` terms.
+(def- xa-vlu-map-terms (ts poly-p arg uvmap gid wacc)
   (cond
     ((null wacc) (list nil uvmap gid))
     ((null ts) (list (xa-vlin-work-slot wacc) uvmap gid))
     (t
      (let* ((it (car ts))
-            (fr (xa-vecn-fresh-len (car it) tmap uvmap gid))
-            (fw (xa-vlin-parts (nth 0 fr)))
-            (sw (xa-vlin-work-scale fw (cdr it))))
-       (xa-vlu-fresh-terms (cdr ts) tmap (nth 1 fr) (nth 2 fr) (xa-vlin-work-add wacc sw))))))
+            (fr (if poly-p (xa-vlu-inst-poly-len (car it) arg uvmap gid) (xa-vecn-fresh-len (car it) arg uvmap gid)))
+            (sw (xa-vlin-work-scale (xa-vlin-parts (nth 0 fr)) (cdr it))))
+       (xa-vlu-map-terms (cdr ts) poly-p arg (nth 1 fr) (nth 2 fr) (xa-vlin-work-add wacc sw))))))
+
+;; Refreshes every variable inside a `"lin"` slot via `tmap` and `uvmap`, returning `(slot uvmap gid)`.
+(def xa-vlu-fresh-len (l tmap uvmap gid)
+  (xa-vlu-map-terms (nth 2 l) nil tmap uvmap gid (list (nth 1 l) nil)))
 
 ;; Instantiates lambda-local length UVs (`uid >= min_gid`) inside an atomic or compound length slot.
 (def xa-vlu-inst-poly-len (l min-gid uvmap gid)
   (cond
-    ((and (xa-vecn-len-var-p l) (>= (nth 1 l) min-gid))
-     (let* ((uk (str (nth 1 l)))
-            (uh (xa-avl-get uk uvmap)))
-       (if (not (null uh))
-         (list (cdr uh) uvmap gid)
-         (let ((nv (list "uv" gid)))
-           (list nv (xa-avl-put uk nv uvmap) (+ gid 1))))))
-    ((xa-vlin-p l) (xa-vlu-inst-poly-terms (nth 2 l) min-gid uvmap gid (list (nth 1 l) nil)))
+    ((and (xa-vecn-len-var-p l) (fx>= (nth 1 l) min-gid))
+     (let* ((uk (str (nth 1 l))) (uh (xa-sb-get-val uk uvmap)))
+       (if uh (list uh uvmap gid)
+         (let ((nv (list "uv" gid))) (list nv (xa-avl-put uk nv uvmap) (fx+ gid 1))))))
+    ((xa-vlin-p l) (xa-vlu-map-terms (nth 2 l) t min-gid uvmap gid (list (nth 1 l) nil)))
     (t (list l uvmap gid))))
 
-;; Worker of `xa-vlu-inst-poly-len` over `"lin"` coefficient terms.
-(def xa-vlu-inst-poly-terms (ts min-gid uvmap gid wacc)
-  (cond
-    ((null wacc) (list nil uvmap gid))
-    ((null ts) (list (xa-vlin-work-slot wacc) uvmap gid))
-    (t
-     (let* ((it (car ts))
-            (ir (xa-vlu-inst-poly-len (car it) min-gid uvmap gid))
-            (sw (xa-vlin-work-scale (xa-vlin-parts (nth 0 ir)) (cdr it))))
-       (xa-vlu-inst-poly-terms (cdr ts) min-gid (nth 1 ir) (nth 2 ir) (xa-vlin-work-add wacc sw))))))
+;; Scans canonical `"lin"` terms for a flex UV with `uid >= min-gid` (when `min-gid >= 0`) or membership in `uvset`.
+(def- xa-vlu-terms-uv-p (ts min-gid uvset)
+  (if (null ts) nil
+    (let ((v (car (car ts))))
+      (if (and (xa-vecn-len-var-p v)
+               (if (fx>= min-gid 0) (fx>= (nth 1 v) min-gid) (xa-sb-has-p (str (nth 1 v)) uvset)))
+        t
+        (xa-vlu-terms-uv-p (cdr ts) min-gid uvset)))))
 
 ;; Tests whether a length slot contains any unbound flexible variable with `uid >= min_gid`.
 (def xa-vlu-len-has-uv-ge-p (l min-gid subst)
   (let ((d (xa-vlu-deref-len l subst)))
     (cond
-      ((xa-vecn-len-var-p d) (>= (nth 1 d) min-gid))
-      ((xa-vlin-p d) (xa-vlu-terms-uv-ge-p (nth 2 d) min-gid))
+      ((xa-vecn-len-var-p d) (fx>= (nth 1 d) min-gid))
+      ((xa-vlin-p d) (xa-vlu-terms-uv-p (nth 2 d) min-gid nil))
       (t nil))))
-
-;; Worker of `xa-vlu-len-has-uv-ge-p` scanning canonical `"lin"` terms.
-(def xa-vlu-terms-uv-ge-p (ts min-gid)
-  (cond
-    ((null ts) nil)
-    ((and (xa-vecn-len-var-p (car (car ts))) (>= (nth 1 (car (car ts))) min-gid)) t)
-    (t (xa-vlu-terms-uv-ge-p (cdr ts) min-gid))))
 
 ;; Tests whether a length slot mentions any flexible variable whose id string is in `uvset`.
 (def xa-vlu-len-has-uv-in-p (l uvset)
   (cond
     ((null uvset) nil)
     ((xa-vecn-len-var-p l) (not (null (xa-sb-has-p (str (nth 1 l)) uvset))))
-    ((xa-vlin-p l) (xa-vlu-terms-uv-in-p (nth 2 l) uvset))
+    ((xa-vlin-p l) (xa-vlu-terms-uv-p (nth 2 l) -1 uvset))
     (t nil)))
 
-;; Worker of `xa-vlu-len-has-uv-in-p` scanning `"lin"` terms.
-(def xa-vlu-terms-uv-in-p (ts uvset)
-  (cond
-    ((null ts) nil)
-    ((and (xa-vecn-len-var-p (car (car ts))) (not (null (xa-sb-has-p (str (nth 1 (car (car ts)))) uvset)))) t)
-    (t (xa-vlu-terms-uv-in-p (cdr ts) uvset))))
-
-;; Records `uv-key -> param-name` entries from a call's `tmap` for C4/C5/C6 diagnostic spelling.
-(def xa-vlu-tmap-names (tmap acc)
-  (if (null tmap) acc (xa-vlu-tmap-names-loop (map-keys tmap) tmap acc)))
-
-;; Worker of `xa-vlu-tmap-names` iterating over `tmap` keys.
-(def xa-vlu-tmap-names-loop (ks tmap acc)
-  (if (null ks)
-    acc
-    (let* ((nm (car ks))
-           (v (get tmap nm)))
+;; Worker of `xa-vlu-note-tmap-names` iterating over `tmap` keys.
+(def- xa-vlu-tmap-names-loop (ks tmap acc)
+  (if (null ks) acc
+    (let* ((nm (car ks)) (v (get tmap nm)))
       (xa-vlu-tmap-names-loop (cdr ks) tmap
         (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) (xa-gtyp-lr-plain nm) acc) acc)))))
 
 ;; Merges `tmap` length display names into `subst`'s `" ?vlnames"` map when `tmap` is non-empty.
 (def xa-vlu-note-tmap-names (tmap subst)
-  (if (null tmap)
-    subst
-    (let ((nm (xa-vlu-tmap-names tmap (if (null subst) nil (get subst " ?vlnames")))))
+  (if (null tmap) subst
+    (let ((nm (xa-vlu-tmap-names-loop (map-keys tmap) tmap (if (null subst) nil (get subst " ?vlnames")))))
       (if (null nm) subst (xa-avl-put " ?vlnames" nm subst)))))
 
 ;; Looks up the diagnostic display name of a flexible variable, falling back to `"_"`.
-(def xa-vlu-uv-disp-name (u names)
+(def- xa-vlu-uv-disp-name (u names)
   (let ((hit (if (null names) nil (xa-avl-get (xa-gtyp-uv-key (nth 1 u)) names))))
-    (if (not (null hit)) (cdr hit) "_")))
+    (if hit (cdr hit) "_")))
 
 ;; Replaces flexible variables inside a `"lin"` term list with their display strings for printing.
-(def xa-vlu-map-disp-terms (ts names acc)
-  (if (null ts)
-    (reverse acc)
-    (let* ((it (car ts))
-           (v (car it))
-           (nv (cond
-                 ((xa-vecn-len-var-p v) (xa-vlu-uv-disp-name v names))
-                 ((xa-vecn-len-rigid-p v) (nth 1 v))
-                 (t v))))
+(def- xa-vlu-map-disp-terms (ts names acc)
+  (if (null ts) (reverse acc)
+    (let* ((it (car ts)) (v (car it))
+           (nv (cond ((xa-vecn-len-var-p v) (xa-vlu-uv-disp-name v names))
+                     ((xa-vecn-len-rigid-p v) (nth 1 v))
+                     (t v))))
       (xa-vlu-map-disp-terms (cdr ts) names (cons (cons nv (cdr it)) acc)))))
 
 ;; Formats a canonical length slot for user diagnostics, preserving signed ints and named variables.
-(def xa-vlu-fmt-slot (slot names)
+(def- xa-vlu-fmt-slot (slot names)
   (cond
     ((null slot) "_")
     ((xa-vecn-int-lit-p slot) (str slot))
     ((xa-vecn-len-rigid-p slot) (nth 1 slot))
     ((xa-vecn-len-var-p slot) (xa-vlu-uv-disp-name slot names))
-    ((xa-vlin-p slot)
-     (let ((mapped (xa-vlu-map-disp-terms (nth 2 slot) names nil)))
-       (xa-vlin-fmt-user (list "lin" (nth 1 slot) mapped))))
+    ((xa-vlin-p slot) (xa-vlin-fmt-user (list "lin" (nth 1 slot) (xa-vlu-map-disp-terms (nth 2 slot) names nil))))
     (t (str slot))))
 
-;; Formats a length slot after dereferencing under `subst`, keeping `_` for unbound flexible vars
-;; to preserve Wave-T12 argument diagnostics while printing `"lin"` slots in user-facing form.
+;; Formats a length slot after dereferencing under `subst`, keeping `_` for unbound flexible vars.
 (def xa-vlu-fmt-len (l subst)
   (xa-vlu-fmt-slot (xa-vlu-deref-len l subst) nil))
 
+;; Bounded explicit-stack walker over compound type constructors for `"vn"` detection (`find-p` t) or absorption (`find-p` nil).
+(def- xa-vlu-vn-walk (stk subst find-p acc n)
+  (if (or (null stk) (fx> n 256)) acc
+    (let ((t0 (xa-gtyp-deref (car stk) subst)) (rem (cdr stk)) (n1 (fx+ n 1)))
+      (cond
+        ((not (pairp t0)) (xa-vlu-vn-walk rem subst find-p acc n1))
+        ((equal (car t0) "vn")
+         (if find-p t
+           (xa-vlu-vn-walk (cons (nth 2 t0) rem) subst nil
+             (xa-vlu-tx-absorb-len (xa-vlu-deref-len (nth 3 t0) subst) acc) n1)))
+        (t (xa-vlu-vn-walk (xa-gtyp-push-sub-kids t0 rem) subst find-p acc n1))))))
+
 ;; Tests whether a generic type term contains any `"vn"` length-indexed vector (bounded explicit stack).
 (def xa-vlu-type-has-vn-p (tp subst)
-  (xa-vlu-has-vn-loop (list tp) subst 0))
+  (xa-vlu-vn-walk (list tp) subst t nil 0))
 
-;; Worker of `xa-vlu-type-has-vn-p` walking compound generic type constructors.
-(def xa-vlu-has-vn-loop (stk subst n)
-  (if (or (null stk) (> n 256))
-    nil
-    (let ((t0 (xa-gtyp-deref (car stk) subst))
-          (rem (cdr stk))
-          (n1 (+ n 1)))
-      (cond
-        ((not (pairp t0)) (xa-vlu-has-vn-loop rem subst n1))
-        ((equal (car t0) "vn") t)
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (xa-vlu-has-vn-loop (xa-rev-prepend (nth 2 t0) rem) subst n1))
-        ((equal (car t0) "fn")
-         (xa-vlu-has-vn-loop (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst n1))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-vlu-has-vn-loop (xa-rev-prepend (nth 1 t0) rem) subst n1))
-        ((equal (car t0) "?") (xa-vlu-has-vn-loop (cons (nth 1 t0) rem) subst n1))
-        ((equal (car t0) "u") (xa-vlu-has-vn-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst n1))
-        (t (xa-vlu-has-vn-loop rem subst n1))))))
-
-;; Widens any `"vn"` in a call result `r0` whose length still mentions an unbound UV from `terms`,
-;; so an expected return type at the caller can never bind or invent a callee length variable.
+;; Widens any `"vn"` in a call result `r0` whose length still mentions an unbound UV from `terms`.
 (def xa-vlu-widen-call-ret (r0 terms)
-  (if (not (pairp r0))
-    r0
+  (if (not (pairp r0)) r0
     (let ((uvset (xa-gtyp-collect-uvs-loop terms nil)))
-      (if (null uvset) r0 (xa-vlu-widen-vn-eval r0 uvset nil)))))
-
-;; Explicit-stack walker widening only `"vn"` slots whose length contains a UV in `uvset`.
-(def xa-vlu-widen-vn-eval (t0 uvset kstk)
-  (cond
-    ((not (pairp t0)) (xa-vlu-widen-vn-cont t0 uvset kstk))
-    ((equal (car t0) "vn")
-     (let ((len0 (if (xa-vlu-len-has-uv-in-p (nth 3 t0) uvset) nil (nth 3 t0))))
-       (xa-vlu-widen-vn-eval (nth 2 t0) uvset (cons (list 10 (nth 1 t0) len0 (xa-nth-safe 4 t0)) kstk))))
-    ((or (equal (car t0) "g") (equal (car t0) "m"))
-     (let ((as (nth 2 t0)))
-       (if (null as)
-         (xa-vlu-widen-vn-cont t0 uvset kstk)
-         (xa-vlu-widen-vn-eval (car as) uvset (cons (list 0 (car t0) (nth 1 t0) nil (cdr as)) kstk)))))
-    ((equal (car t0) "fn")
-     (let ((ps (nth 1 t0)) (rt (nth 2 t0)) (ef (xa-gtyp-fn-eff t0)))
-       (if (null ps)
-         (xa-vlu-widen-vn-eval rt uvset (cons (list 2 nil ef) kstk))
-         (xa-vlu-widen-vn-eval (car ps) uvset (cons (list 1 nil (cdr ps) rt ef) kstk)))))
-    ((equal (car t0) "values")
-     (let ((ts (nth 1 t0)))
-       (if (null ts)
-         (xa-vlu-widen-vn-cont t0 uvset kstk)
-         (xa-vlu-widen-vn-eval (car ts) uvset (cons (list 5 nil (cdr ts) (xa-nth-safe 2 t0)) kstk)))))
-    ((equal (car t0) "?") (xa-vlu-widen-vn-eval (nth 1 t0) uvset (cons (list 6) kstk)))
-    ((xa-gtyp-or-p t0)
-     (let ((ms (nth 1 t0)))
-       (xa-vlu-widen-vn-eval (car ms) uvset (cons (list 9 nil (cdr ms) (xa-nth-safe 2 t0)) kstk))))
-    ((equal (car t0) "u") (xa-vlu-widen-vn-eval (nth 1 t0) uvset (cons (list 3 (nth 2 t0)) kstk)))
-    (t (xa-vlu-widen-vn-cont t0 uvset kstk))))
-
-;; Continuation dispatcher for `xa-vlu-widen-vn-eval`.
-(def xa-vlu-widen-vn-cont (val uvset kstk)
-  (if (null kstk)
-    val
-    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
-      (cond
-        ((equal kind 0)
-         (let ((ndone (cons val (nth 3 fr))) (rest (nth 4 fr)))
-           (if (null rest)
-             (xa-vlu-widen-vn-cont (list (nth 1 fr) (nth 2 fr) (reverse ndone)) uvset rem)
-             (xa-vlu-widen-vn-eval (car rest) uvset (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr rest)) rem)))))
-        ((equal kind 1)
-         (let ((ndone (cons val (nth 1 fr))) (rest (nth 2 fr)))
-           (if (null rest)
-             (xa-vlu-widen-vn-eval (nth 3 fr) uvset (cons (list 2 (reverse ndone) (nth 4 fr)) rem))
-             (xa-vlu-widen-vn-eval (car rest) uvset (cons (list 1 ndone (cdr rest) (nth 3 fr) (nth 4 fr)) rem)))))
-        ((equal kind 2) (xa-vlu-widen-vn-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) uvset rem))
-        ((equal kind 3) (xa-vlu-widen-vn-eval (nth 1 fr) uvset (cons (list 4 val) rem)))
-        ((equal kind 4) (xa-vlu-widen-vn-cont (list "u" (nth 1 fr) val) uvset rem))
-        ((equal kind 5)
-         (let ((ndone (cons val (nth 1 fr))) (rest (nth 2 fr)) (expl (nth 3 fr)))
-           (if (null rest)
-             (xa-vlu-widen-vn-cont (if expl (list "values" (reverse ndone) t) (list "values" (reverse ndone))) uvset rem)
-             (xa-vlu-widen-vn-eval (car rest) uvset (cons (list 5 ndone (cdr rest) expl) rem)))))
-        ((equal kind 9)
-         (let ((ndone (cons val (nth 1 fr))) (rest (nth 2 fr)) (inf (nth 3 fr)))
-           (if (null rest)
-             (xa-vlu-widen-vn-cont (xa-gtyp-mk-or-k (reverse ndone) inf) uvset rem)
-             (xa-vlu-widen-vn-eval (car rest) uvset (cons (list 9 ndone (cdr rest) inf) rem)))))
-        ((equal kind 10)
-         (xa-vlu-widen-vn-cont
-           (if (null (nth 2 fr))
-             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
-             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
-           uvset rem))
-        (t (xa-vlu-widen-vn-cont (xa-gtyp-mk-opt val) uvset rem))))))
+      (if (null uvset) r0 (xa-gtyp-erase-uvset-eval r0 uvset nil nil)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Section 2: body signature non-negativity facts
@@ -293,11 +178,11 @@
   (if (null subst) nil (get subst " ?vlfacts")))
 
 ;; Adds `l` to `acc` only when it is a compound length whose non-negativity is not already syntactic.
-(def xa-vlu-add-fact (l acc)
+(def- xa-vlu-add-fact (l acc)
   (if (and (xa-vlin-p l) (null (xa-vlin-nonneg-syn-p l))) (cons l acc) acc))
 
 ;; Collects guaranteed non-negativity facts from top-level non-nullable `"vn"` parameter types.
-(def xa-vlu-param-facts (pts acc)
+(def- xa-vlu-param-facts (pts acc)
   (if (null pts)
     acc
     (let ((p (car pts)))
@@ -305,15 +190,15 @@
         (if (xa-gtyp-vn-p p) (xa-vlu-add-fact (nth 3 p) acc) acc)))))
 
 ;; Collects guaranteed non-negativity facts from a function's return type (guarded at entry).
-(def xa-vlu-ret-facts (ret acc)
+(def- xa-vlu-ret-facts (ret acc)
   (cond
     ((xa-gtyp-vn-p ret) (xa-vlu-add-fact (nth 3 ret) acc))
-    ((and (pairp ret) (equal (car ret) "?")) (xa-vlu-ret-facts (nth 1 ret) acc))
+    ((xa-gtyp-tag-p ret "?") (xa-vlu-ret-facts (nth 1 ret) acc))
     ((xa-gtyp-or-p ret) (xa-vlu-ret-or-facts (nth 1 ret) acc))
     (t acc)))
 
 ;; Collects guaranteed non-negativity facts from every `"vn"` member of a union return type.
-(def xa-vlu-ret-or-facts (ms acc)
+(def- xa-vlu-ret-or-facts (ms acc)
   (if (null ms) acc (xa-vlu-ret-or-facts (cdr ms) (xa-vlu-ret-facts (car ms) acc))))
 
 ;; Attaches the enclosing definition's entry-guarded length facts to `dyn` under `" ?vlfacts"`.
@@ -332,7 +217,7 @@
     (cons (xa-avl-put " ?vltx" (list nil nil outer nil) s0) (cdr dyn))))
 
 ;; Restores the outer transaction slot after a transaction finishes or rolls back.
-(def xa-vlu-tx-restore (subst outer)
+(def- xa-vlu-tx-restore (subst outer)
   (xa-avl-put " ?vltx" outer subst))
 
 ;; Records one length equation `(actual expected)` into the active transaction in `subst`.
@@ -341,14 +226,14 @@
     (xa-avl-put " ?vltx" (list (cons (list l1 l2) (nth 0 tx)) (nth 1 tx) (nth 2 tx) (nth 3 tx)) subst)))
 
 ;; Marks every flexible variable inside length slot `l` as absorbed by a gradual argument.
-(def xa-vlu-tx-absorb-len (l abs)
+(def- xa-vlu-tx-absorb-len (l abs)
   (cond
     ((xa-vecn-len-var-p l) (xa-avl-put (xa-gtyp-uv-key (nth 1 l)) t abs))
     ((xa-vlin-p l) (xa-vlu-tx-absorb-terms (nth 2 l) abs))
     (t abs)))
 
 ;; Worker of `xa-vlu-tx-absorb-len` over `"lin"` terms.
-(def xa-vlu-tx-absorb-terms (ts abs)
+(def- xa-vlu-tx-absorb-terms (ts abs)
   (if (null ts)
     abs
     (xa-vlu-tx-absorb-terms (cdr ts) (xa-vlu-tx-absorb-len (car (car ts)) abs))))
@@ -356,157 +241,632 @@
 ;; Marks flexible length variables inside a single length slot `l` as absorbed when a tx is active.
 (def xa-vlu-tx-absorb-slot (l subst)
   (let ((tx (if (null subst) nil (get subst " ?vltx"))))
-    (if (null tx)
-      subst
-      (let ((abs1 (xa-vlu-tx-absorb-len (xa-vlu-deref-len l subst) (nth 1 tx))))
-        (xa-avl-put " ?vltx" (list (nth 0 tx) abs1 (nth 2 tx) (nth 3 tx)) subst)))))
+    (if (null tx) subst
+      (xa-avl-put " ?vltx"
+        (list (nth 0 tx) (xa-vlu-tx-absorb-len (xa-vlu-deref-len l subst) (nth 1 tx)) (nth 2 tx) (nth 3 tx))
+        subst))))
 
 ;; Marks every flexible length variable in `tk` as absorbed when a length transaction is active.
 (def xa-vlu-tx-absorb-type (tk subst)
   (let ((tx (if (null subst) nil (get subst " ?vltx"))))
-    (if (null tx)
-      subst
-      (let ((abs1 (xa-vlu-tx-absorb-loop (list tk) subst (nth 1 tx) 0)))
-        (xa-avl-put " ?vltx" (list (nth 0 tx) abs1 (nth 2 tx) (nth 3 tx)) subst)))))
-
-;; Explicit-stack walker recording all `"vn"` length variables inside a skipped gradual parameter type.
-(def xa-vlu-tx-absorb-loop (stk subst abs n)
-  (if (or (null stk) (> n 256))
-    abs
-    (let ((t0 (xa-gtyp-deref (car stk) subst))
-          (rem (cdr stk))
-          (n1 (+ n 1)))
-      (cond
-        ((not (pairp t0)) (xa-vlu-tx-absorb-loop rem subst abs n1))
-        ((equal (car t0) "vn")
-         (xa-vlu-tx-absorb-loop (cons (nth 2 t0) rem) subst
-           (xa-vlu-tx-absorb-len (xa-vlu-deref-len (nth 3 t0) subst) abs) n1))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (xa-vlu-tx-absorb-loop (xa-rev-prepend (nth 2 t0) rem) subst abs n1))
-        ((equal (car t0) "fn")
-         (xa-vlu-tx-absorb-loop (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst abs n1))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-vlu-tx-absorb-loop (xa-rev-prepend (nth 1 t0) rem) subst abs n1))
-        ((equal (car t0) "?") (xa-vlu-tx-absorb-loop (cons (nth 1 t0) rem) subst abs n1))
-        ((equal (car t0) "u") (xa-vlu-tx-absorb-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst abs n1))
-        (t (xa-vlu-tx-absorb-loop rem subst abs n1))))))
+    (if (null tx) subst
+      (xa-avl-put " ?vltx"
+        (list (nth 0 tx) (xa-vlu-vn-walk (list tk) subst nil (nth 1 tx) 0) (nth 2 tx) (nth 3 tx))
+        subst))))
 
 ;; Exact integer division of signed `x` by positive `d > 0`, returning `nil` when `d` does not divide `x`.
-(def xa-vlu-div-exact (x d)
-  (cond
-    ((equal x 0) 0)
-    ((> x 0) (let ((q (/ x d))) (if (equal (* q d) x) q nil)))
-    (t (let* ((ax (- 0 x)) (q (/ ax d))) (if (equal (* q d) ax) (- 0 q) nil)))))
+(def- xa-vlu-div-exact (x d)
+  (if (fx= (fxmod x d) 0) (fx/ x d) nil))
 
 ;; Divides every coefficient in `ts` by positive `d > 0`, returning `(t . quotients)` or `nil`.
-(def xa-vlu-div-terms (ts d acc)
-  (if (null ts)
-    (cons t (reverse acc))
-    (let* ((it (car ts))
-           (q (xa-vlu-div-exact (cdr it) d)))
-      (if (null q)
-        nil
-        (xa-vlu-div-terms (cdr ts) d (cons (cons (car it) q) acc))))))
+(def- xa-vlu-div-terms (ts d acc)
+  (if (null ts) (cons t (reverse acc))
+    (let* ((it (car ts)) (q (xa-vlu-div-exact (cdr it) d)))
+      (if (null q) nil (xa-vlu-div-terms (cdr ts) d (cons (cons (car it) q) acc))))))
 
 ;; Partitions work-form terms into `(flex-terms . rigid-terms)`.
-(def xa-vlu-split-flex (ts flex rest)
-  (if (null ts)
-    (cons (reverse flex) (reverse rest))
+(def- xa-vlu-split-flex (ts flex rest)
+  (if (null ts) (cons (reverse flex) (reverse rest))
     (let ((it (car ts)))
       (if (xa-vecn-len-var-p (car it))
         (xa-vlu-split-flex (cdr ts) (cons it flex) rest)
         (xa-vlu-split-flex (cdr ts) flex (cons it rest))))))
 
-;; Solves `a * u + (c0 + rest) = 0` for the single unbound flexible variable `u`, enforcing
-;; exact divisibility, canonical bounds, and non-negativity under `facts`.
-(def xa-vlu-solve-one-var (c0 u a rest facts)
-  (let* ((d (if (> a 0) a (- 0 a)))
-         (rhs (xa-vlin-work-scale (list c0 rest) (if (> a 0) -1 1)))
+;; Solves `a * u + (c0 + rest) = 0` for single flexible variable `u`, enforcing exact divisibility and non-negativity.
+(def- xa-vlu-solve-one-var (c0 u a rest facts)
+  (let* ((d (if (fx> a 0) a (fx- 0 a)))
+         (rhs (if (null rest) (list (if (fx> a 0) (fx- 0 c0) c0) nil)
+                (xa-vlin-work-scale (list c0 rest) (if (fx> a 0) -1 1))))
          (qc (if (null rhs) nil (xa-vlu-div-exact (car rhs) d)))
          (qt (if (null qc) nil (xa-vlu-div-terms (nth 1 rhs) d nil))))
     (cond
-      ((null rhs) (list 'budget))
-      ((or (null qc) (null qt)) (list 'mismatch))
+      ((null rhs) '(budget))
+      ((or (null qc) (null qt)) '(mismatch))
       (t
        (let ((sol (xa-vlin-work-slot (list qc (cdr qt)))))
          (cond
-           ((null sol) (list 'budget))
+           ((null sol) '(budget))
            ((xa-vlin-nonneg-p sol facts) (list 'bind u sol))
            (t (list 'neg sol u))))))))
 
-;; Runs one elimination pass over pending equations, binding every 1-variable equation found.
-(def xa-vlu-solve-pass (eqs subst facts rem prog)
-  (if (null eqs)
-    (list 'pass subst (reverse rem) prog)
-    (let* ((eq0 (car eqs))
-           (l1 (nth 0 eq0))
-           (l2 (nth 1 eq0))
-           (w1 (xa-vlu-subst-work l1 subst))
-           (w2 (xa-vlu-subst-work l2 subst))
-           (diff (if (and w1 w2) (xa-vlin-work-add w1 (xa-vlin-work-scale w2 -1)) nil)))
-      (if (null diff)
-        (list 'budget l1 l2)
-        (let* ((sp (xa-vlu-split-flex (nth 1 diff) nil nil))
-               (fl (car sp))
-               (rg (cdr sp))
-               (c0 (car diff)))
+;; Normalizes equation `eq0` under `subst` into `(diff s1 s2)` where `diff = w1 - w2`, or `nil` on budget overflow.
+(def- xa-vlu-eq-diff (eq0 subst)
+  (let* ((w1 (xa-vlu-subst-work (nth 0 eq0) subst)) (w2 (xa-vlu-subst-work (nth 1 eq0) subst))
+         (diff (if (and w1 w2) (xa-vlin-work-add w1 (xa-vlin-work-scale w2 -1)) nil)))
+    (if (null diff) nil (list diff (xa-vlin-work-slot w1) (xa-vlin-work-slot w2)))))
+
+;; Exact absolute value supporting both fixnums and arbitrary-precision integers.
+(def- xa-vlu-abs (x) (if (< x 0) (- 0 x) x))
+
+;; Exact Euclidean GCD for non-negative integers (fixnum or BigInt).
+(def- xa-vlu-bgcd (a b) (if (= b 0) a (xa-vlu-bgcd b (mod a b))))
+
+;; Single-pass Diophantine and orthant check for one row `c0 + sum(c_i * x_i) = 0`.
+;; Returns `(g . imp-p)` where `imp-p` is true iff the row has no non-negative integer root.
+(def- xa-vlu-row-scan (c0 ts g pos neg)
+  (if (null ts)
+    (cons g (or (and (> g 1) (not (= (mod c0 g) 0))) (and (> c0 0) pos) (and (< c0 0) neg)))
+    (let ((c (cdr (car ts))))
+      (xa-vlu-row-scan c0 (cdr ts) (xa-vlu-bgcd g (xa-vlu-abs c)) (and pos (> c 0)) (and neg (< c 0))))))
+
+;; Builds `(sig . reduced-terms)` for normalized work-form terms `ts` scaled by `sgn / g`.
+(def- xa-vlu-sig-str (ts g sgn sacc tacc)
+  (if (null ts) (cons (xa-std-join-rev sacc) (reverse tacc))
+    (let* ((it (car ts)) (c (* sgn (/ (cdr it) g))))
+      (xa-vlu-sig-str (cdr ts) g sgn
+        (cons "," (cons (str c) (cons ":" (cons (xa-vlin-key (car it)) sacc))))
+        (cons (cons (car it) c) tacc)))))
+
+;; Single-pass row collector/deduplicator: expands remaining equations under `subst`, stores primitive sign-canonical
+;; rows, and rejects 1-row GCD/orthant and duplicate-signature constant contradictions in `O(R)`.
+(def- xa-vlu-prep-rows (eqs subst seen acc)
+  (if (null eqs) (cons 'rows (reverse acc))
+    (let* ((eq0 (car eqs)) (ed (xa-vlu-eq-diff eq0 subst)))
+      (if (null ed) (xa-vlu-prep-rows (cdr eqs) subst seen acc)
+        (let* ((diff (nth 0 ed)) (c0 (car diff)) (ts (nth 1 diff))
+               (e1 (if (null (nth 1 ed)) (nth 0 eq0) (nth 1 ed)))
+               (e2 (if (null (nth 2 ed)) (nth 1 eq0) (nth 2 ed))))
+          (cond
+            ((null ts)
+             (if (= c0 0) (xa-vlu-prep-rows (cdr eqs) subst seen acc) (list 'mismatch e1 e2)))
+            (t
+             (let* ((sc (xa-vlu-row-scan c0 ts 0 t t)) (g (car sc)))
+               (if (cdr sc) (list 'mismatch e1 e2)
+                 (let* ((sgn (if (< (cdr (car ts)) 0) -1 1))
+                        (sr (xa-vlu-sig-str ts g sgn nil nil))
+                        (sig (car sr))
+                        (kc (* sgn (/ c0 g)))
+                        (hit (xa-avl-get sig seen)))
+                   (cond
+                     ((null hit)
+                      (xa-vlu-prep-rows (cdr eqs) subst (xa-avl-put sig kc seen) (cons (list (list kc (cdr sr)) e1 e2 sig) acc)))
+                     ((= (cdr hit) kc) (xa-vlu-prep-rows (cdr eqs) subst seen acc))
+                     (t (list 'mismatch e1 e2)))))))))))))
+
+;; Indexes `rows` into `(rmap vmap idxs)` by ordinal and variable key in `O(R)` for connected-component BFS.
+(def- xa-vlu-index-rows (rows idx rmap vmap idxs ts)
+  (cond
+    ((pairp ts)
+     (let ((vk (xa-vlin-key (car (car ts)))))
+       (xa-vlu-index-rows rows idx rmap (xa-avl-put vk (cons (fx- idx 1) (xa-sb-get-val vk vmap)) vmap) idxs (cdr ts))))
+    ((null rows) (list rmap vmap (reverse idxs)))
+    (t
+     (let ((r (car rows)))
+       (xa-vlu-index-rows (cdr rows) (fx+ idx 1) (xa-avl-put idx r rmap) vmap (cons idx idxs) (nth 1 (nth 0 r)))))))
+
+;; Explicit-stack BFS extracting one connected component of rows sharing variables.
+(def- xa-vlu-comp-bfs (q rmap vmap vis-r vis-v comp ts js)
+  (cond
+    ((pairp js)
+     (let ((j (car js)))
+       (if (xa-sb-has-p j vis-r)
+         (xa-vlu-comp-bfs q rmap vmap vis-r vis-v comp ts (cdr js))
+         (xa-vlu-comp-bfs (cons j q) rmap vmap (xa-avl-put j t vis-r) vis-v comp ts (cdr js)))))
+    ((pairp ts)
+     (let ((vk (xa-vlin-key (car (car ts)))))
+       (if (xa-sb-has-p vk vis-v)
+         (xa-vlu-comp-bfs q rmap vmap vis-r vis-v comp (cdr ts) nil)
+         (xa-vlu-comp-bfs q rmap vmap vis-r (xa-avl-put vk t vis-v) comp (cdr ts) (xa-sb-get-val vk vmap)))))
+    ((null q) (list (reverse comp) vis-r vis-v))
+    (t
+     (let ((r (xa-sb-get-val (car q) rmap)))
+       (xa-vlu-comp-bfs (cdr q) rmap vmap vis-r vis-v (cons r comp) (nth 1 (nth 0 r)) nil)))))
+
+;; Extracts all connected components of size `>= 2` from indexed rows in `O(R)`.
+(def- xa-vlu-extract-comps (idxs rmap vmap vis-r vis-v acc)
+  (if (null idxs) (reverse acc)
+    (let ((i (car idxs)))
+      (if (xa-sb-has-p i vis-r)
+        (xa-vlu-extract-comps (cdr idxs) rmap vmap vis-r vis-v acc)
+        (let* ((cr (xa-vlu-comp-bfs (list i) rmap vmap (xa-avl-put i t vis-r) vis-v nil nil nil))
+               (comp (nth 0 cr)))
+          (xa-vlu-extract-comps (cdr idxs) rmap vmap (nth 1 cr) (nth 2 cr)
+            (if (and (pairp comp) (pairp (cdr comp))) (cons comp acc) acc)))))))
+
+;; Inserts `(col . coeff)` into ascending integer-sorted sparse term list `ts`.
+(def- xa-vlu-sp-ins (c val ts pre)
+  (cond
+    ((null ts) (xa-rev-prepend pre (list (cons c val))))
+    ((fx< c (car (car ts))) (xa-rev-prepend pre (cons (cons c val) ts)))
+    (t (xa-vlu-sp-ins c val (cdr ts) (cons (car ts) pre)))))
+
+;; Looks up coefficient of key `c` in sparse term list `ts` (0 if absent).
+(def- xa-vlu-sp-get (ts c)
+  (cond ((null ts) 0) ((fx= (car (car ts)) c) (cdr (car ts))) (t (xa-vlu-sp-get (cdr ts) c))))
+
+;; Linear merge of two sorted sparse lists computing `s1 * t1 + s2 * t2`, optionally reduced mod `md`, dropping zeros.
+(def- xa-vlu-sp-merge (t1 s1 t2 s2 md acc)
+  (if (and (null t1) (null t2)) (reverse acc)
+    (let* ((k1 (if t1 (car (car t1)) -1)) (k2 (if t2 (car (car t2)) -1))
+           (tk1 (and t1 (or (null t2) (fx<= k1 k2))))
+           (tk2 (and t2 (or (null t1) (fx<= k2 k1))))
+           (v0 (+ (if tk1 (* s1 (cdr (car t1))) 0) (if tk2 (* s2 (cdr (car t2))) 0)))
+           (v (if md (mod v0 md) v0)))
+      (xa-vlu-sp-merge (if tk1 (cdr t1) t1) s1 (if tk2 (cdr t2) t2) s2 md
+        (if (= v 0) acc (cons (cons (if tk1 k1 k2) v) acc))))))
+
+;; Divides every coefficient in sparse list `ts` by exact divisor `d` (or negates when `d = -1`).
+(def- xa-vlu-sp-div (ts d acc)
+  (if (null ts) (reverse acc)
+    (xa-vlu-sp-div (cdr ts) d (cons (cons (car (car ts)) (/ (cdr (car ts)) d)) acc))))
+
+;; Unified exact sparse row combiner for RREF, Simplex tableau, and Simplex objective (self-recursive GCD scan so `-O2`
+;; keeps one shared copy instead of duplicating it across 5 callers).
+;; Pass `g = nil` on initial call; returns `(cons (cons nrhs nts) nd0)`.
+(def- xa-vlu-sp-comb (r1 r2 col d0 g nrhs nts cur)
+  (cond
+    ((null g)
+     (let ((rb (xa-vlu-sp-get (cdr r1) col)))
+       (if (= rb 0) (cons r1 d0)
+         (let* ((pa (xa-vlu-sp-get (cdr r2) col))
+                (cg (xa-vlu-bgcd (xa-vlu-abs pa) (xa-vlu-abs rb)))
+                (neg (< pa 0))
+                (s1 (/ (if neg (- 0 pa) pa) cg))
+                (s2 (/ (if neg rb (- 0 rb)) cg))
+                (rh (+ (* s1 (car r1)) (* s2 (car r2))))
+                (nd (if d0 (* d0 s1) 0))
+                (ts (xa-vlu-sp-merge (cdr r1) s1 (cdr r2) s2 nil nil)))
+           (xa-vlu-sp-comb r1 r2 col (if d0 nd nil) (xa-vlu-bgcd (xa-vlu-abs rh) nd) rh ts ts)))))
+    ((null cur)
+     (if (> g 1)
+       (cons (cons (/ nrhs g) (xa-vlu-sp-div nts g nil)) (if d0 (/ d0 g) nil))
+       (cons (cons nrhs nts) d0)))
+    (t (xa-vlu-sp-comb r1 r2 col d0 (xa-vlu-bgcd g (xa-vlu-abs (cdr (car cur)))) nrhs nts (cdr cur)))))
+
+;; Sorts component rows by canonical signature `sig` (`O(m^2)` for `m <= 48`, fused insertion sort).
+(def- xa-vlu-sort-comp (comp cur sorted pre)
+  (cond
+    ((pairp cur)
+     (cond
+       ((null sorted) (xa-vlu-sort-comp comp nil (xa-rev-prepend pre (list cur)) nil))
+       ((xa-rec-str-lt (nth 3 cur) (nth 3 (car sorted)))
+        (xa-vlu-sort-comp comp nil (xa-rev-prepend pre (cons cur sorted)) nil))
+       (t (xa-vlu-sort-comp comp cur (cdr sorted) (cons (car sorted) pre)))))
+    ((null comp) sorted)
+    (t (xa-vlu-sort-comp (cdr comp) (car comp) sorted nil))))
+
+;; Order-invariant Hadamard bound check: tests `max(1, sum |rhs_i|)^2 * prod ||A_i||_2^2 <= lim` over live rows `0..m-1`.
+(def- xa-vlu-h2-ok-p (i m rmap dead ts r2 p b1 lim)
+  (cond
+    ((pairp ts)
+     (let ((v (cdr (car ts)))) (xa-vlu-h2-ok-p i m rmap dead (cdr ts) (+ r2 (* v v)) p b1 lim)))
+    ((> r2 0)
+     (let ((p1 (* p r2)))
+       (if (> p1 lim) nil (xa-vlu-h2-ok-p (fx+ i 1) m rmap dead nil 0 p1 b1 lim))))
+    ((fx>= i m) (let ((be (if (= b1 0) 1 b1))) (<= (* p (* be be)) lim)))
+    ((xa-sb-has-p i dead) (xa-vlu-h2-ok-p (fx+ i 1) m rmap dead nil 0 p b1 lim))
+    (t
+     (let ((row (xa-sb-get-val i rmap)))
+       (xa-vlu-h2-ok-p i m rmap dead (cdr row) 0 p (+ b1 (xa-vlu-abs (car row))) lim)))))
+
+;; Packs component `comp` into `(rmap crm cdeg cvars olist-rev n)` using compact column ids `0..n-1`.
+(def- xa-vlu-pack-comp (rows ridx ts vmap cvars n rmap crm cdeg olist cur)
+  (cond
+    ((pairp ts)
+     (let* ((it (car ts)) (v (car it)) (vk (xa-vlin-key v)) (hit (xa-avl-get vk vmap))
+            (c (if hit (cdr hit) n))
+            (cd0 (xa-sb-get-val c cdeg)))
+       (xa-vlu-pack-comp rows ridx (cdr ts)
+         (if hit vmap (xa-avl-put vk c vmap)) (if hit cvars (xa-avl-put c v cvars)) (if hit n (fx+ n 1))
+         rmap (xa-avl-put c (cons ridx (xa-sb-get-val c crm)) crm)
+         (xa-avl-put c (fx+ (if cd0 cd0 0) 1) cdeg) olist (xa-vlu-sp-ins c (cdr it) cur nil))))
+    ((pairp cur)
+     (let ((row (cons (- 0 (car (nth 0 (car rows)))) cur)))
+       (xa-vlu-pack-comp (cdr rows) (fx+ ridx 1) nil vmap cvars n (xa-avl-put ridx row rmap) crm cdeg (cons row olist) nil)))
+    ((null rows) (list rmap crm cdeg cvars olist n))
+    (t (xa-vlu-pack-comp rows ridx (nth 1 (nth 0 (car rows))) vmap cvars n rmap crm cdeg olist nil))))
+
+;; Adjusts live row degrees in `cdeg` by `delta` (`+1`, `-1`, or `0`), optionally registers `rj >= 0` in `crm`,
+;; and pushes newly degree-1 columns onto `q`; returns `(list crm cdeg q)`.
+(def- xa-vlu-cdeg-crm (ts delta rj crm cdeg q)
+  (if (null ts) (list crm cdeg q)
+    (let* ((c (car (car ts)))
+           (crm1 (if (fx>= rj 0) (xa-avl-put c (cons rj (xa-sb-get-val c crm)) crm) crm)))
+      (if (fx= delta 0)
+        (xa-vlu-cdeg-crm (cdr ts) 0 rj crm1 cdeg q)
+        (let* ((d0 (xa-sb-get-val c cdeg)) (d1 (fx+ (if d0 d0 0) delta)))
+          (xa-vlu-cdeg-crm (cdr ts) delta rj crm1 (xa-avl-put c d1 cdeg)
+            (if (and (fx< delta 0) (fx= d1 1)) (cons c q) q)))))))
+
+;; Collects initial degree-1 cols (`ci < n`) and peels all degree-1 columns in `O(nnz log n)` to expose the unique 2-core.
+(def- xa-vlu-peel (ci n q pc rs rmap crm cdeg dead rem pivs)
+  (cond
+    ((fx< ci n)
+     (let ((d (xa-sb-get-val ci cdeg)))
+       (xa-vlu-peel (fx+ ci 1) n (if (and d (fx= d 1)) (cons ci q) q) -1 nil rmap crm cdeg dead rem pivs)))
+    ((pairp rs)
+     (let ((rj (car rs)))
+       (if (xa-sb-has-p rj dead)
+         (xa-vlu-peel ci n q pc (cdr rs) rmap crm cdeg dead rem pivs)
+         (let ((row (xa-sb-get-val rj rmap)))
+           (if (and row (not (= (xa-vlu-sp-get (cdr row) pc) 0)))
+             (let ((cd (xa-vlu-cdeg-crm (cdr row) -1 -1 crm cdeg q)))
+               (xa-vlu-peel ci n (nth 2 cd) -1 nil rmap crm (nth 1 cd) (xa-avl-put rj t dead) (fx- rem 1) (cons (cons rj pc) pivs)))
+             (xa-vlu-peel ci n q pc (cdr rs) rmap crm cdeg dead rem pivs))))))
+    ((null q) (list cdeg dead rem pivs))
+    (t
+     (let* ((c (car q)) (d (xa-sb-get-val c cdeg)))
+       (if (and d (fx= d 1))
+         (xa-vlu-peel ci n (cdr q) c (xa-sb-get-val c crm) rmap crm cdeg dead rem pivs)
+         (xa-vlu-peel ci n (cdr q) -1 nil rmap crm cdeg dead rem pivs))))))
+
+;; Eliminates pivot `(prow, pc)` from live rows `rj != i` (forward mode when `cdeg` non-nil) or all rows `rj != i` (RREF).
+(def- xa-vlu-sp-elim (rs i prow pc rmap crm cdeg dead q seen)
+  (if (null rs) (list 'ok rmap crm cdeg dead q)
+    (let ((rj (car rs)))
+      (if (or (fx= rj i) (and cdeg (xa-sb-has-p rj dead)) (xa-sb-has-p rj seen))
+        (xa-vlu-sp-elim (cdr rs) i prow pc rmap crm cdeg dead q seen)
+        (let* ((seen1 (xa-avl-put rj t seen)) (old (xa-sb-get-val rj rmap)))
+          (if (or (null old) (= (xa-vlu-sp-get (cdr old) pc) 0))
+            (xa-vlu-sp-elim (cdr rs) i prow pc rmap crm cdeg dead q seen1)
+            (let ((nr (car (xa-vlu-sp-comb old prow pc nil nil 0 nil nil))))
+              (if (null cdeg)
+                (let ((u (xa-vlu-cdeg-crm (cdr nr) 0 rj crm nil nil)))
+                  (xa-vlu-sp-elim (cdr rs) i prow pc (xa-avl-put rj nr rmap) (nth 0 u) nil dead q seen1))
+                (let ((cd1 (xa-vlu-cdeg-crm (cdr old) -1 -1 crm cdeg q)))
+                  (if (null (cdr nr))
+                    (if (= (car nr) 0)
+                      (xa-vlu-sp-elim (cdr rs) i prow pc (xa-avl-put rj nil rmap) crm (nth 1 cd1) (xa-avl-put rj t dead) (nth 2 cd1) seen1)
+                      '(mismatch))
+                    (let ((cd2 (xa-vlu-cdeg-crm (cdr nr) 1 rj crm (nth 1 cd1) (nth 2 cd1))))
+                      (xa-vlu-sp-elim (cdr rs) i prow pc (xa-avl-put rj nr rmap)
+                        (nth 0 cd2) (nth 1 cd2) dead (nth 2 cd2) seen1))))))))))))
+
+;; Peel + min-degree sparse forward elimination (`O(R log R)` on stars, hubs, trees, chains, cycles, and ladders).
+(def- xa-vlu-sp-fwd (q i m rmap crm cdeg dead pivs scan best bd)
+  (cond
+    ((pairp scan)
+     (let* ((c (car (car scan))) (d0 (xa-sb-get-val c cdeg)) (d (if d0 d0 0)))
+       (if (or (fx< best 0) (fx< d bd))
+         (xa-vlu-sp-fwd q i m rmap crm cdeg dead pivs (cdr scan) c d)
+         (xa-vlu-sp-fwd q i m rmap crm cdeg dead pivs (cdr scan) best bd))))
+    ((fx>= best 0)
+     (let* ((row (xa-sb-get-val i rmap))
+            (cd (xa-vlu-cdeg-crm (cdr row) -1 -1 crm cdeg nil))
+            (er (xa-vlu-sp-elim (xa-sb-get-val best crm) i row best rmap crm (nth 1 cd) (xa-avl-put i t dead) (nth 2 cd) nil)))
+       (if (eq (car er) 'ok)
+         (xa-vlu-sp-fwd (nth 5 er) (fx+ i 1) m (nth 1 er) (nth 2 er) (nth 3 er) (nth 4 er) (cons (cons i best) pivs) nil -1 0)
+         er)))
+    ((pairp q)
+     (let ((pl (xa-vlu-peel 0 0 q -1 nil rmap crm cdeg dead 0 pivs)))
+       (xa-vlu-sp-fwd nil i m rmap crm (nth 0 pl) (nth 1 pl) (nth 3 pl) nil -1 0)))
+    ((fx>= i m) (list 'ok rmap crm pivs))
+    ((xa-sb-has-p i dead) (xa-vlu-sp-fwd nil (fx+ i 1) m rmap crm cdeg dead pivs nil -1 0))
+    (t
+     (let ((row (xa-sb-get-val i rmap)))
+       (if (or (null row) (null (cdr row)))
+         (xa-vlu-sp-fwd nil (fx+ i 1) m rmap crm cdeg (xa-avl-put i t dead) pivs nil -1 0)
+         (xa-vlu-sp-fwd nil i m rmap crm cdeg dead pivs (cdr row) -1 0))))))
+
+;; Backward RREF elimination over `pivs` followed by 1-term root scan (order-invariant `'neg`/`'mismatch` for small comps).
+(def- xa-vlu-rref-chk (rem all-pivs rmap crm cvars e1 e2 back-p)
+  (cond
+    ((null rem) (if back-p (xa-vlu-rref-chk all-pivs all-pivs rmap crm cvars e1 e2 nil) '(ok)))
+    (back-p
+     (let* ((p (car rem)) (ri (car p)) (pc (cdr p)) (prow (xa-sb-get-val ri rmap))
+            (er (xa-vlu-sp-elim (xa-sb-get-val pc crm) ri prow pc rmap crm nil nil nil nil)))
+       (xa-vlu-rref-chk (cdr rem) all-pivs (nth 1 er) (nth 2 er) cvars e1 e2 t)))
+    (t
+     (let* ((p (car rem)) (pc (cdr p)) (row (xa-sb-get-val (car p) rmap)) (ts (if row (cdr row) nil)))
+       (if (or (null ts) (pairp (cdr ts)))
+         (xa-vlu-rref-chk (cdr rem) all-pivs rmap crm cvars e1 e2 nil)
+         (let* ((rhs (car row)) (pa0 (cdr (car ts))) (q (/ rhs pa0)))
+           (cond
+             ((not (= (* q pa0) rhs)) (list 'mismatch e1 e2))
+             ((< q 0)
+              (let ((v (xa-sb-get-val pc cvars)))
+                (if (xa-vecn-len-var-p v) (list 'neg q v) (list 'mismatch e1 e2))))
+             (t (xa-vlu-rref-chk (cdr rem) all-pivs rmap crm cvars e1 e2 nil)))))))))
+
+;; Builds Phase I sparse tableau `(tab obj)` directly from original rows `olist`, adding artificial `s_i` to each row.
+(def- xa-vlu-spx-build (rs art tab orhs ots)
+  (if (null rs) (cons (reverse tab) (cons orhs ots))
+    (let* ((r (car rs)) (neg-p (< (car r) 0))
+           (nrhs (if neg-p (- 0 (car r)) (car r)))
+           (nts (if neg-p (xa-vlu-sp-merge (cdr r) -1 nil 0 nil nil) (cdr r)))
+           (ntsa (xa-vlu-sp-ins art 1 nts nil))
+           (mots (xa-vlu-sp-merge ots 1 nts 1 nil nil)))
+      (xa-vlu-spx-build (cdr rs) (fx+ art 1) (cons (cons art (cons nrhs ntsa)) tab) (+ orhs nrhs) mots))))
+
+;; Bland's rule entering column: first `(e . c)` in sorted `ts` with `e < maxc` and `c > 0`, else `-1`.
+(def- xa-vlu-spx-enter (ts maxc)
+  (cond
+    ((or (null ts) (fx>= (car (car ts)) maxc)) -1)
+    ((> (cdr (car ts)) 0) (car (car ts)))
+    (t (xa-vlu-spx-enter (cdr ts) maxc))))
+
+;; Bland's rule leaving row: scans `tab`, picking min `rhs / T_{i,ec}` for `T_{i,ec} > 0`, tie-breaking by smallest `bcol`.
+(def- xa-vlu-spx-leave (tab ec best br bt)
+  (if (null tab) best
+    (let* ((ent (car tab)) (r (cdr ent)) (tv (xa-vlu-sp-get (cdr r) ec)))
+      (if (<= tv 0)
+        (xa-vlu-spx-leave (cdr tab) ec best br bt)
+        (let* ((rv (car r))
+               (win (or (null best)
+                        (let ((lhs (* rv bt)) (rhs (* br tv)))
+                          (or (< lhs rhs) (and (= lhs rhs) (fx< (car ent) (car best))))))))
+          (xa-vlu-spx-leave (cdr tab) ec (if win ent best) (if win rv br) (if win tv bt)))))))
+
+;; Pivots every row of `tab` against leaving row `(lbcol . lrow)` on entering column `ec`.
+(def- xa-vlu-spx-piv-tab (tab lbcol lrow ec acc)
+  (if (null tab) (reverse acc)
+    (let ((ent (car tab)))
+      (if (fx= (car ent) lbcol)
+        (xa-vlu-spx-piv-tab (cdr tab) lbcol lrow ec (cons (cons ec lrow) acc))
+        (let ((cb (xa-vlu-sp-comb (cdr ent) lrow ec nil nil 0 nil nil)))
+          (xa-vlu-spx-piv-tab (cdr tab) lbcol lrow ec (cons (cons (car ent) (car cb)) acc)))))))
+
+;; Exact sparse integer Simplex with Bland's anti-cycling rule (`mode 0`: stop on `orhs <= 0`; `mode 1`: `orhs < 0`).
+(def- xa-vlu-spx-run (tab obj d0 maxc budget mode)
+  (cond
+    ((and (fx= mode 0) (<= (car obj) 0)) (list 'zero tab obj budget))
+    ((and (fx= mode 1) (< (car obj) 0)) (list 'pos tab obj budget))
+    ((fx<= budget 0) '(budget))
+    (t
+     (let ((ec (xa-vlu-spx-enter (cdr obj) maxc)))
+       (if (fx< ec 0) (list 'opt tab obj budget)
+         (let ((lent (xa-vlu-spx-leave tab ec nil 0 0)))
+           (if (null lent) (list 'unbounded tab ec budget)
+             (let* ((ntab (xa-vlu-spx-piv-tab tab (car lent) (cdr lent) ec nil))
+                    (ocb (xa-vlu-sp-comb obj (cdr lent) ec d0 nil 0 nil nil)))
+               (xa-vlu-spx-run ntab (car ocb) (cdr ocb) maxc (fx- budget 1) mode)))))))))
+
+;; Strips artificial rows (`bcol >= n`) and columns (`col >= n`) from `tab` after driving out degenerate artificials.
+(def- xa-vlu-strip-tab (tab n ts0 b0 rhs0 tacc acc)
+  (cond
+    ((and (pairp ts0) (fx< (car (car ts0)) n))
+     (xa-vlu-strip-tab tab n (cdr ts0) b0 rhs0 (cons (car ts0) tacc) acc))
+    ((fx>= b0 0)
+     (xa-vlu-strip-tab tab n nil -1 0 nil (cons (cons b0 (cons rhs0 (reverse tacc))) acc)))
+    ((null tab) (reverse acc))
+    (t (let ((ent (car tab)))
+         (if (fx>= (car ent) n)
+           (xa-vlu-strip-tab (cdr tab) n nil -1 0 nil acc)
+           (xa-vlu-strip-tab (cdr tab) n (cdr (cdr ent)) (car ent) (car (cdr ent)) nil acc))))))
+
+;; Drives out degenerate artificial basic rows (`bcol >= n`, `rhs = 0`) and strips artificial columns from `tab`.
+(def- xa-vlu-clean-art (rem tab n)
+  (if (null rem)
+    (xa-vlu-strip-tab tab n nil -1 0 nil nil)
+    (let* ((ent (car rem)) (bcol (car ent)) (ts (cdr (cdr ent))))
+      (if (or (fx< bcol n) (null ts) (fx>= (car (car ts)) n))
+        (xa-vlu-clean-art (cdr rem) tab n)
+        (let* ((ec (car (car ts)))
+               (lrow (if (< (cdr (car ts)) 0)
+                       (cons (- 0 (car (cdr ent))) (xa-vlu-sp-merge ts -1 nil 0 nil nil))
+                       (cdr ent)))
+               (ntab (xa-vlu-spx-piv-tab tab bcol lrow ec nil)))
+          (xa-vlu-clean-art ntab ntab n))))))
+
+;; Marks basic variables with `rhs > 0` (or negative coeff along unbounded ray `ec >= 0`) as witnessed positive in `pos`.
+(def- xa-vlu-mark-pos (tab pos ec)
+  (if (null tab) pos
+    (let* ((ent (car tab)) (r (cdr ent))
+           (ok (or (> (car r) 0) (and (fx>= ec 0) (< (xa-vlu-sp-get (cdr r) ec) 0)))))
+      (xa-vlu-mark-pos (cdr tab) (if ok (xa-avl-put (car ent) t pos) pos) ec))))
+
+;; Builds sparse Minimal-Face objective `sum_{j not in pos} x_j` and eliminates basic variables against `tab`.
+(def- xa-vlu-z0-prep (j n pos ots tab obj d0)
+  (cond
+    ((fx< j n)
+     (xa-vlu-z0-prep (fx+ j 1) n pos (if (xa-sb-has-p j pos) ots (cons (cons j 1) ots)) tab obj d0))
+    ((null obj)
+     (if (null ots) 'done (xa-vlu-z0-prep n n pos nil tab (cons 0 (reverse ots)) 1)))
+    ((null tab) (cons obj d0))
+    (t (let* ((ent (car tab)) (cb (xa-vlu-sp-comb obj (cdr ent) (car ent) d0 nil 0 nil nil)))
+         (xa-vlu-z0-prep n n pos nil (cdr tab) (car cb) (cdr cb))))))
+
+;; Single-LP Minimal Face loop: witnesses all variables capable of being `> 0` on `{Ax=b, x>=0}`, proving the rest `= 0`.
+(def- xa-vlu-spx-z0 (tab pos n budget)
+  (let ((eo (xa-vlu-z0-prep 0 n pos nil tab nil 1)))
+    (cond
+      ((eq eo 'done) pos)
+      (t
+       (let ((sr (xa-vlu-spx-run tab (car eo) (cdr eo) n budget 1)))
+         (cond
+           ((eq (car sr) 'budget) nil)
+           ((eq (car sr) 'opt) pos)
+           ((eq (car sr) 'pos)
+            (xa-vlu-spx-z0 (nth 1 sr) (xa-vlu-mark-pos (nth 1 sr) pos -1) n (nth 3 sr)))
+           (t
+            (let* ((nt (nth 1 sr)) (ec (nth 2 sr)))
+              (xa-vlu-spx-z0 nt (xa-vlu-mark-pos nt (xa-avl-put ec t pos) ec) n (fx- (nth 3 sr) 1))))))))))
+
+;; Filters `olist` to `pos` (`pos` non-nil) and runs fraction-free Bareiss elimination to find `(D . basis-rows)`.
+(def- xa-vlu-bar-loop (rows prev basis pv pc pts acc pos)
+  (cond
+    ((not (null pos))
+     (cond
+       ((pairp pts)
+        (let ((it (car pts)))
+          (xa-vlu-bar-loop rows prev basis pv pc (cdr pts) (if (xa-sb-has-p (car it) pos) (cons it acc) acc) pos)))
+       ((fx= pv 1)
+        (let ((f (reverse acc)))
+          (xa-vlu-bar-loop (cdr rows) prev (if (pairp f) (cons (cons (cons (car (car rows)) f) f) basis) basis) 0 0 nil nil pos)))
+       ((null rows) (xa-vlu-bar-loop basis 1 nil 0 0 nil nil nil))
+       (t (xa-vlu-bar-loop rows prev basis 1 0 (cdr (car rows)) nil pos))))
+    ((pairp pts)
+     (if (null rows)
+       (xa-vlu-bar-loop acc pv basis 0 0 nil nil nil)
+       (let* ((ent (car rows)) (tsj (cdr ent)) (rv (xa-vlu-sp-get tsj pc))
+              (mrg (xa-vlu-sp-merge tsj pv pts (- 0 rv) nil nil))
+              (nts (if (= prev 1) mrg (xa-vlu-sp-div mrg prev nil))))
+         (xa-vlu-bar-loop (cdr rows) prev basis pv pc pts (if (pairp nts) (cons (cons (car ent) nts) acc) acc) nil))))
+    ((null rows) (cons (xa-vlu-abs prev) basis))
+    ((pairp (cdr (car rows)))
+     (let* ((pr (car rows)) (p0 (cdr pr)))
+       (xa-vlu-bar-loop (cdr rows) prev (cons (car pr) basis) (cdr (car p0)) (car (car p0)) p0 nil nil)))
+    (t (xa-vlu-bar-loop (cdr rows) prev basis 0 0 nil nil nil))))
+
+;; Builds modulo-`d` transposed ascending columns and RHS vector for row-basis `rbasis` (`k` counting down to 0).
+(def- xa-vlu-hnf-build (rbasis k ts d cmap bacc ks cacc)
+  (cond
+    ((pairp ts)
+     (let* ((it (car ts)) (c (car it)) (vm (mod (cdr it) d)))
+       (xa-vlu-hnf-build rbasis k (cdr ts) d
+         (if (= vm 0) cmap (xa-avl-put c (cons (cons (fx+ k 1) vm) (xa-sb-get-val c cmap)) cmap))
+         bacc nil nil)))
+    ((pairp rbasis)
+     (let* ((row (car rbasis)) (bm (mod (car row) d)))
+       (xa-vlu-hnf-build (cdr rbasis) (fx- k 1) (cdr row) d cmap
+         (if (= bm 0) bacc (cons (cons k bm) bacc)) nil nil)))
+    ((fx>= k -1)
+     (xa-vlu-hnf-build nil -2 nil d cmap bacc (if (null cmap) nil (xa-avl-keys-stk (list cmap) nil)) nil))
+    ((pairp ks)
+     (xa-vlu-hnf-build nil -2 nil d cmap bacc (cdr ks) (cons (xa-sb-get-val (car ks) cmap) cacc)))
+    (t (cons cacc bacc))))
+
+;; Determinant-bounded Modulo-`d` Column HNF + exact forward substitution deciding `exists x' in Z^k: M x' = b`.
+(def- xa-vlu-hnf-loop (b row r d scan best bv others zeros)
+  (cond
+    ((pairp scan)
+     (let ((c (car scan)))
+       (if (and (pairp c) (fx= (car (car c)) row))
+         (let ((av (cdr (car c))))
+           (if (or (null best) (< av bv))
+             (xa-vlu-hnf-loop b row r d (cdr scan) c av (if (null best) others (cons best others)) zeros)
+             (xa-vlu-hnf-loop b row r d (cdr scan) best bv (cons c others) zeros)))
+         (xa-vlu-hnf-loop b row r d (cdr scan) best bv others (if (pairp c) (cons c zeros) zeros)))))
+    ((pairp others)
+     (let* ((cj (car others)) (q (/ (cdr (car cj)) bv))
+            (mc (xa-vlu-sp-merge cj 1 best (- 0 q) d nil))
+            (z1 (if (pairp mc) (cons mc zeros) zeros)))
+       (if (pairp (cdr others))
+         (xa-vlu-hnf-loop b row r d nil best bv (cdr others) z1)
+         (xa-vlu-hnf-loop b row r d (cons best z1) nil 0 nil nil))))
+    (t
+     (let ((br (if (and (pairp b) (fx= (car (car b)) row)) (cdr (car b)) 0)))
+       (if (not (= (mod br bv) 0)) 'mismatch
+         (let ((row1 (fx+ row 1)))
+           (if (fx>= row1 r) 'ok
+             (let ((mb (if (= br 0) b (xa-vlu-sp-merge b 1 best (- 0 (/ br bv)) d nil))))
+               (xa-vlu-hnf-loop mb row1 r d (cons (list (cons row1 d)) zeros) nil 0 nil nil)))))))))
+
+;; Runs Step 2 (Simplex Phase I + Minimal Face `Z_0`) and Step 3 (Bareiss + Modulo-`D` Column HNF) on `olist-rev`.
+(def- xa-vlu-check-poly (olist-rev m n e1 e2)
+  (let* ((bd (xa-vlu-spx-build olist-rev n nil 0 nil))
+         (p1 (xa-vlu-spx-run (car bd) (cdr bd) 1 n 4096 0)))
+    (cond
+      ((eq (car p1) 'budget) '(ok))
+      ((and (eq (car p1) 'opt) (> (car (nth 2 p1)) 0)) (list 'mismatch e1 e2))
+      (t
+       (let* ((tab1 (xa-vlu-clean-art (nth 1 p1) (nth 1 p1) n))
+              (pos (xa-vlu-spx-z0 tab1 (xa-vlu-mark-pos tab1 nil -1) n 4096)))
+         (if (null pos) '(ok)
+           (let* ((br (xa-vlu-bar-loop olist-rev 1 nil 0 0 nil nil pos))
+                  (d (car br)) (basis (cdr br)))
+             (if (or (null basis) (= d 1)) '(ok)
+               (let* ((r (xa-list-len basis))
+                      (tr (xa-vlu-hnf-build basis (fx- r 1) nil d nil nil nil nil)))
+                 (if (eq (xa-vlu-hnf-loop (cdr tr) 0 r d (cons (list (cons 0 d)) (car tr)) nil 0 nil nil) 'mismatch)
+                   (list 'mismatch e1 e2) '(ok)))))))))))
+
+;; Decides order-invariant consistency of one connected component using order-invariant Hadamard bounds,
+;; `O(R log R)` degree-1 peeling + min-degree elimination, full RREF (within cap), Simplex Phase I/`Z_0`, and Mod-D HNF.
+(def- xa-vlu-check-comp (comp)
+  (let* ((m (xa-list-len comp))
+         (comp1 (if (fx<= m 48) (xa-vlu-sort-comp comp nil nil nil) comp))
+         (pk (xa-vlu-pack-comp comp1 0 nil nil nil 0 nil nil nil nil nil))
+         (rmap (nth 0 pk)) (crm (nth 1 pk)) (cdeg (nth 2 pk)) (cvars (nth 3 pk)) (olist-rev (nth 4 pk)) (n (nth 5 pk))
+         (e1 (nth 1 (car comp1))) (e2 (nth 2 (car comp1)))
+         (b 1125899906842624) (b2 (* b b)) (b4 (* b2 b2)) (lim (* b4 (* b4 b4)))
+         (small (and (fx<= m 48) (fx<= n 64)))
+         (pl (xa-vlu-peel 0 n nil -1 nil rmap crm cdeg nil m nil))
+         (dead1 (nth 1 pl)))
+    (if (or (and (null small) (fx<= (nth 2 pl) 0)) (null (xa-vlu-h2-ok-p 0 m rmap (if small nil dead1) nil 0 1 0 lim)))
+      '(ok)
+      (let ((fw (xa-vlu-sp-fwd nil 0 m rmap crm (nth 0 pl) dead1 (if small (nth 3 pl) nil) nil -1 0)))
+        (cond
+          ((not (eq (car fw) 'ok)) (list 'mismatch e1 e2))
+          ((null small) '(ok))
+          (t
+           (let ((sc (xa-vlu-rref-chk (nth 3 fw) (nth 3 fw) (nth 1 fw) (nth 2 fw) cvars e1 e2 t)))
+             (if (not (eq (car sc) 'ok)) sc (xa-vlu-check-poly olist-rev m n e1 e2)))))))))
+
+;; Verifies consistency of every independent connected component in `comps`.
+(def- xa-vlu-check-comps (comps)
+  (if (null comps) '(ok)
+    (let ((r (xa-vlu-check-comp (car comps))))
+      (if (eq (car r) 'ok) (xa-vlu-check-comps (cdr comps)) r))))
+
+;; Runs one pass of 1-variable elimination over pending equations, binding every solved flexible variable.
+(def- xa-vlu-solve-pass (eqs subst facts rem prog)
+  (if (null eqs) (list 'pass subst (reverse rem) prog)
+    (let* ((eq0 (car eqs)) (l1 (nth 0 eq0)) (l2 (nth 1 eq0)) (ed (xa-vlu-eq-diff eq0 subst)))
+      (if (null ed) (list 'budget l1 l2)
+        (let* ((diff (nth 0 ed)) (e1 (if (null (nth 1 ed)) l1 (nth 1 ed))) (e2 (if (null (nth 2 ed)) l2 (nth 2 ed)))
+               (sp (xa-vlu-split-flex (nth 1 diff) nil nil)) (fl (car sp)) (rg (cdr sp)) (c0 (car diff)))
           (cond
             ((null fl)
-             (if (and (equal c0 0) (null rg))
+             (if (and (= c0 0) (null rg))
                (xa-vlu-solve-pass (cdr eqs) subst facts rem prog)
-               (let ((s1 (xa-vlin-work-slot w1)) (s2 (xa-vlin-work-slot w2)))
-                 (list 'mismatch (if (null s1) l1 s1) (if (null s2) l2 s2)))))
+               (list 'mismatch e1 e2)))
             ((null (cdr fl))
-             (let* ((u (car (car fl)))
-                    (a (cdr (car fl)))
-                    (sr (xa-vlu-solve-one-var c0 u a rg facts))
-                    (tag (car sr)))
+             (let* ((sr (xa-vlu-solve-one-var c0 (car (car fl)) (cdr (car fl)) rg facts)) (tag (car sr)))
                (cond
                  ((eq tag 'bind)
                   (xa-vlu-solve-pass (cdr eqs) (xa-vecn-bind-len (nth 1 sr) (nth 2 sr) subst) facts rem t))
-                 ((eq tag 'neg) (list 'neg (nth 1 sr) (nth 2 sr)))
-                 (t
-                  (let ((s1 (xa-vlin-work-slot w1)) (s2 (xa-vlin-work-slot w2)))
-                    (list tag (if (null s1) l1 s1) (if (null s2) l2 s2)))))))
+                 ((eq tag 'neg) sr)
+                 (t (list tag e1 e2)))))
             (t (xa-vlu-solve-pass (cdr eqs) subst facts (cons eq0 rem) prog))))))))
 
-;; Repeats one-variable elimination to a fixed point, returning `(ok subst rem)` or an error tuple.
-(def xa-vlu-solve-fix (eqs subst facts)
+;; Repeats 1-variable elimination to a fixed point, returning `(ok subst rem)` or an error tuple.
+(def- xa-vlu-solve-fix-core (eqs subst facts)
   (let ((pr (xa-vlu-solve-pass eqs subst facts nil nil)))
-    (if (not (eq (car pr) 'pass))
-      pr
-      (let ((s1 (nth 1 pr))
-            (rem (nth 2 pr))
-            (prog (nth 3 pr)))
-        (if (or (null rem) (null prog))
-          (list 'ok s1 rem)
-          (xa-vlu-solve-fix rem s1 facts))))))
+    (cond
+      ((not (eq (car pr) 'pass)) pr)
+      ((or (null (nth 2 pr)) (null (nth 3 pr))) (list 'ok (nth 1 pr) (nth 2 pr)))
+      (t (xa-vlu-solve-fix-core (nth 2 pr) (nth 1 pr) facts)))))
+
+;; Runs 1-variable elimination to a fixed point and verifies order-invariant consistency of remaining equations.
+(def- xa-vlu-solve-fix (eqs subst facts)
+  (let ((res (xa-vlu-solve-fix-core eqs subst facts)))
+    (if (not (and (eq (car res) 'ok) (pairp (nth 2 res)))) res
+      (let ((pr (xa-vlu-prep-rows (nth 2 res) (nth 1 res) nil nil)))
+        (cond
+          ((not (eq (car pr) 'rows)) pr)
+          ((or (null (cdr pr)) (null (cdr (cdr pr)))) res)
+          (t
+           (let* ((ix (xa-vlu-index-rows (cdr pr) 0 nil nil nil nil))
+                  (ec (xa-vlu-check-comps (xa-vlu-extract-comps (nth 2 ix) (nth 0 ix) (nth 1 ix) nil nil nil))))
+             (if (eq (car ec) 'ok) res ec))))))))
 
 ;; Tests whether any flexible variable in `fl` was touched by a gradual argument in `absorbed`.
-(def xa-vlu-any-absorbed-p (fl absorbed)
+(def- xa-vlu-any-absorbed-p (fl absorbed)
   (cond
     ((or (null fl) (null absorbed)) nil)
     ((not (null (xa-sb-has-p (xa-gtyp-uv-key (nth 1 (car (car fl)))) absorbed))) t)
     (t (xa-vlu-any-absorbed-p (cdr fl) absorbed))))
 
-;; Checks remaining equations after fixed point: absorbs equations touching gradual arguments
-;; and reports C4 for underdetermined equations among fully indexed arguments.
-(def xa-vlu-chk-rem (rem subst absorbed)
-  (if (null rem)
-    (list 'ok)
-    (let* ((eq0 (car rem))
-           (l1 (nth 0 eq0))
-           (l2 (nth 1 eq0))
-           (w1 (xa-vlu-subst-work l1 subst))
-           (w2 (xa-vlu-subst-work l2 subst))
-           (diff (if (and w1 w2) (xa-vlin-work-add w1 (xa-vlin-work-scale w2 -1)) nil)))
-      (if (null diff)
-        (list 'budget l1 l2)
-        (let ((fl (car (xa-vlu-split-flex (nth 1 diff) nil nil))))
+;; Checks remaining equations after fixed point: absorbs gradual-touched equations and reports C4 for underdetermined ones.
+(def- xa-vlu-chk-rem (rem subst absorbed)
+  (if (null rem) (list 'ok)
+    (let* ((eq0 (car rem)) (ed (xa-vlu-eq-diff eq0 subst)))
+      (if (null ed) (list 'budget (nth 0 eq0) (nth 1 eq0))
+        (let ((fl (car (xa-vlu-split-flex (nth 1 (nth 0 ed)) nil nil))))
           (if (xa-vlu-any-absorbed-p fl absorbed)
             (xa-vlu-chk-rem (cdr rem) subst absorbed)
-            (list 'underdet (xa-vlin-work-slot w1) (xa-vlin-work-slot w2)
-              (car (nth 0 fl)) (car (nth 1 fl)))))))))
+            (list 'underdet (nth 1 ed) (nth 2 ed) (car (nth 0 fl)) (car (nth 1 fl)))))))))
 
 ;; Tests whether any union member in `ms` contains a length-indexed `"vn"` vector.
 (def xa-vlu-or-has-vn-p (ms subst)
@@ -516,14 +876,14 @@
     (t (xa-vlu-or-has-vn-p (cdr ms) subst))))
 
 ;; Merges all keys from absorbed-UV map `src` into `dst`.
-(def xa-vlu-abs-merge (src dst)
+(def- xa-vlu-abs-merge (src dst)
   (cond
     ((null src) dst)
     ((null dst) src)
     (t (xa-str-list-to-avl (map-keys src) dst))))
 
 ;; Strips probe substitutions from collected union branches, leaving `(eqs abs disjs t1 m)`.
-(def xa-vlu-strip-branches (bs acc)
+(def- xa-vlu-strip-branches (bs acc)
   (if (null bs)
     (reverse acc)
     (let ((b (car bs)))
@@ -532,15 +892,15 @@
 
 ;; Probes every member of an expected union `(or ...)` under `" ?vlrec"` recording mode,
 ;; keeping only branches that unify and stay locally feasible against `outer-eqs`.
-(def xa-vlu-or-some-probe (t1 ms subst outer-eqs n acc)
+(def- xa-vlu-or-some-probe (t1 ms subst outer-eqs n acc)
   (if (null ms)
     (reverse acc)
-    (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
-           (m (car ms))
+    (let* ((_c (xa-gtyp-size-chk n (fx* 4 (xa-gtyp-size-lim))))
+           (m (car ms)) (n1 (fx+ n 1))
            (sprobe (xa-avl-put " ?vlrec" t (xa-avl-put " ?vltx" (list nil nil nil nil) subst)))
            (r (xa-gtyp-unify-loop-n (list (cons t1 m)) sprobe n)))
       (if (null (car r))
-        (xa-vlu-or-some-probe t1 (cdr ms) subst outer-eqs (+ n 1) acc)
+        (xa-vlu-or-some-probe t1 (cdr ms) subst outer-eqs n1 acc)
         (let* ((bs (cdr r))
                (btx (get bs " ?vltx"))
                (beqs (reverse (nth 0 btx)))
@@ -548,7 +908,7 @@
                (sbase (xa-avl-put " ?vlrec" nil (xa-vlu-tx-restore subst nil)))
                (ok (or (null check-eqs)
                      (eq (car (xa-vlu-solve-fix check-eqs sbase (xa-vlu-facts sbase))) 'ok))))
-          (xa-vlu-or-some-probe t1 (cdr ms) subst outer-eqs (+ n 1)
+          (xa-vlu-or-some-probe t1 (cdr ms) subst outer-eqs n1
             (if ok (cons (list beqs (nth 1 btx) (nth 3 btx) bs t1 m) acc) acc)))))))
 
 ;; Handles `xa-gtyp-unify-or-some` inside an active length transaction: prunes infeasible
@@ -573,7 +933,7 @@
          (cons t (xa-avl-put " ?vltx" (list (nth 0 tx) (nth 1 tx) (nth 2 tx) (cons d (nth 3 tx))) subst)))))))
 
 ;; Filters branches of one disjunction to those locally feasible under `(subst, rem, facts)`.
-(def xa-vlu-filter-branches (bs subst rem facts acc last-err)
+(def- xa-vlu-filter-branches (bs subst rem facts acc last-err)
   (if (null bs)
     (cons (reverse acc) last-err)
     (let* ((b (car bs))
@@ -584,7 +944,7 @@
 
 ;; Selects the disjunction with the fewest feasible branches (MRV + unit propagation: 0 prunes
 ;; immediately, 1 resolves deterministically without branching). Returns `(best-bs others err)`.
-(def xa-vlu-pick-disj (disjs subst rem facts before best-c best-bs best-others last-err)
+(def- xa-vlu-pick-disj (disjs subst rem facts before best-c best-bs best-others last-err)
   (if (null disjs)
     (list best-bs best-others last-err)
     (let* ((d (car disjs))
@@ -594,15 +954,15 @@
            (cnt (xa-list-len fbs))
            (others (xa-append-fast (reverse before) (cdr disjs))))
       (cond
-        ((equal cnt 0) (list nil others err1))
-        ((or (< best-c 0) (< cnt best-c))
-         (if (equal cnt 1)
+        ((fx= cnt 0) (list nil others err1))
+        ((or (fx< best-c 0) (fx< cnt best-c))
+         (if (fx= cnt 1)
            (list fbs others err1)
            (xa-vlu-pick-disj (cdr disjs) subst rem facts (cons d before) cnt fbs others err1)))
         (t (xa-vlu-pick-disj (cdr disjs) subst rem facts (cons d before) best-c best-bs best-others err1))))))
 
 ;; Pushes candidate search states for each feasible branch onto `work` in source order.
-(def xa-vlu-push-branch-states (rbs subst rem abs others replays work)
+(def- xa-vlu-push-branch-states (rbs subst rem abs others replays work)
   (if (null rbs)
     work
     (let* ((b (car rbs))
@@ -614,7 +974,7 @@
       (xa-vlu-push-branch-states (cdr rbs) subst rem abs others replays (cons st work)))))
 
 ;; Replays value-type unification pairs for every chosen union branch after lengths commit.
-(def xa-vlu-replay-pairs (replays subst)
+(def- xa-vlu-replay-pairs (replays subst)
   (if (null replays)
     (cons t subst)
     (let* ((pr (car replays))
@@ -626,38 +986,31 @@
 
 ;; Explicit-stack bounded backtracking search with MRV unit propagation over deferred union
 ;; length disjunctions. Returns `(t . subst')` on the first consistent assignment or `(nil . err)`.
-(def xa-vlu-search-disjs (work budget last-err)
+(def- xa-vlu-search-disjs (work budget last-err)
   (cond
-    ((null work) (cons nil (if (null last-err) (list 'mismatch nil nil) last-err)))
-    ((<= budget 0) (cons nil (list 'budget nil nil)))
+    ((null work) (cons nil (if (null last-err) '(mismatch nil nil) last-err)))
+    ((fx<= budget 0) (cons nil '(budget nil nil)))
     (t
-     (let* ((st (car work))
-            (rest-work (cdr work))
-            (subst (nth 0 st))
-            (eqs (nth 1 st))
-            (abs (nth 2 st))
-            (disjs (nth 3 st))
-            (replays (nth 4 st))
+     (let* ((st (car work)) (rest-work (cdr work)) (b1 (fx- budget 1))
+            (subst (nth 0 st)) (eqs (nth 1 st)) (abs (nth 2 st))
+            (disjs (nth 3 st)) (replays (nth 4 st))
             (facts (xa-vlu-facts subst))
             (res (if (null eqs) (list 'ok subst nil) (xa-vlu-solve-fix eqs subst facts))))
        (if (not (eq (car res) 'ok))
-         (xa-vlu-search-disjs rest-work (- budget 1) res)
-         (let ((s1 (nth 1 res))
-               (rem (nth 2 res)))
+         (xa-vlu-search-disjs rest-work b1 res)
+         (let ((s1 (nth 1 res)) (rem (nth 2 res)))
            (if (null disjs)
              (let ((cr (xa-vlu-chk-rem rem s1 abs)))
                (if (not (eq (car cr) 'ok))
-                 (xa-vlu-search-disjs rest-work (- budget 1) cr)
+                 (xa-vlu-search-disjs rest-work b1 cr)
                  (let ((rr (xa-vlu-replay-pairs (reverse replays) s1)))
-                   (if (car rr)
-                     rr
-                     (xa-vlu-search-disjs rest-work (- budget 1) (cdr rr))))))
+                   (if (car rr) rr (xa-vlu-search-disjs rest-work b1 (cdr rr))))))
              (let ((pk (xa-vlu-pick-disj disjs s1 rem facts nil -1 nil nil last-err)))
                (if (null (nth 0 pk))
-                 (xa-vlu-search-disjs rest-work (- budget 1) (nth 2 pk))
+                 (xa-vlu-search-disjs rest-work b1 (nth 2 pk))
                  (xa-vlu-search-disjs
                    (xa-vlu-push-branch-states (reverse (nth 0 pk)) s1 rem abs (nth 1 pk) replays rest-work)
-                   (- budget 1) (nth 2 pk)))))))))))
+                   b1 (nth 2 pk)))))))))))
 
 ;; Non-raising commit of the active transaction on `dyn`: returns `(t . dyn')` on success or `(nil . err)`.
 (def xa-vlu-tx-commit (dyn)
@@ -699,41 +1052,25 @@
         (eq (car res) 'ok)))))
 
 ;; Raises the exact Wave-T21 C4, C5, C6, or C7 diagnostic for a failed length transaction.
-(def xa-vlu-tx-raise (err subst)
-  (let ((tag (car err))
-        (names (if (null subst) nil (get subst " ?vlnames"))))
+(def- xa-vlu-tx-raise (err subst)
+  (let ((tag (car err)) (names (if (null subst) nil (get subst " ?vlnames"))))
     (cond
       ((eq tag 'underdet)
-       (let* ((a1 (nth 1 err))
-              (a2 (nth 2 err))
+       (let* ((a1 (nth 1 err)) (a2 (nth 2 err))
               (s1 (xa-vlu-fmt-slot (if (xa-vlin-p a2) a2 a1) names))
-              (s2 (xa-vlu-fmt-slot (if (xa-vlin-p a2) a1 a2) names))
-              (u1 (xa-vlu-uv-disp-name (nth 3 err) names))
-              (u2 (xa-vlu-uv-disp-name (nth 4 err) names)))
-         (error
-           (cat "Type error: underdetermined length: cannot solve "
-             (cat s1 (cat " = " (cat s2
-               (cat " for both " (cat u1 (cat " and " (cat u2 "; give one argument a known length")))))))))))
+              (s2 (xa-vlu-fmt-slot (if (xa-vlin-p a2) a1 a2) names)))
+         (error (xa-cat5 "Type error: underdetermined length: cannot solve " s1 " = " s2
+                  (xa-cat5 " for both " (xa-vlu-uv-disp-name (nth 3 err) names) " and "
+                    (xa-vlu-uv-disp-name (nth 4 err) names) "; give one argument a known length")))))
       ((eq tag 'neg)
-       (error
-         (cat "Type error: length "
-           (cat (xa-vlu-fmt-slot (nth 1 err) names)
-             (cat " inferred for " (cat (xa-vlu-uv-disp-name (nth 2 err) names) " may be negative"))))))
+       (error (xa-cat5 "Type error: length " (xa-vlu-fmt-slot (nth 1 err) names)
+                " inferred for " (xa-vlu-uv-disp-name (nth 2 err) names) " may be negative")))
       ((eq tag 'budget)
-       (error
-         (cat "Type error: length "
-           (cat (xa-vlu-fmt-slot (if (xa-vlin-p (nth 2 err)) (nth 2 err) (nth 1 err)) names)
-             " exceeds the length budget"))))
+       (error (xa-cat3 "Type error: length " (xa-vlu-fmt-slot (if (xa-vlin-p (nth 2 err)) (nth 2 err) (nth 1 err)) names) " exceeds the length budget")))
       ((eq tag 'replay)
-       (error
-         (cat "Type error: argument expected "
-           (cat (xa-gtyp-fmt-eval (nth 2 err) subst nil)
-             (cat ", got " (xa-gtyp-fmt-eval (nth 1 err) subst nil))))))
+       (error (xa-cat4 "Type error: argument expected " (xa-gtyp-fmt-eval (nth 2 err) subst nil) ", got " (xa-gtyp-fmt-eval (nth 1 err) subst nil))))
       (t
-       (error
-         (cat "Type error: length mismatch: "
-           (cat (xa-vlu-fmt-slot (nth 2 err) names)
-             (cat " vs " (xa-vlu-fmt-slot (nth 1 err) names)))))))))
+       (error (xa-cat4 "Type error: length mismatch: " (xa-vlu-fmt-slot (nth 2 err) names) " vs " (xa-vlu-fmt-slot (nth 1 err) names)))))))
 
 ;; Commits the active transaction on `dyn` or raises the exact C4/C5/C6/C7 diagnostic.
 (def xa-vlu-tx-commit-or-raise (dyn)
@@ -742,32 +1079,26 @@
 
 ;; Runs `xa-gtyp-chk-arg-pairs` with `tmap` display names installed for length diagnostics.
 (def xa-vlu-chk-arg-pairs-tmap (hn args exps tmap state dyn)
-  (if (null tmap)
-    (xa-gtyp-chk-arg-pairs hn args exps state dyn)
-    (let* ((s0 (car dyn))
-           (prev (if (null s0) nil (get s0 " ?vlnames")))
-           (dyn1 (cons (xa-vlu-note-tmap-names tmap s0) (cdr dyn)))
-           (dyn2 (xa-gtyp-chk-arg-pairs hn args exps state dyn1)))
+  (if (null tmap) (xa-gtyp-chk-arg-pairs hn args exps state dyn)
+    (let* ((s0 (car dyn)) (prev (if (null s0) nil (get s0 " ?vlnames")))
+           (dyn2 (xa-gtyp-chk-arg-pairs hn args exps state (cons (xa-vlu-note-tmap-names tmap s0) (cdr dyn)))))
       (cons (xa-avl-put " ?vlnames" prev (car dyn2)) (cdr dyn2)))))
 
-;; Replaces unknown-tail parameter slots carrying `"vn"` (without definite effect claims) with `nil`
-;; so gradual absorption handles them cleanly instead of flagging C4 on partial prefix arguments.
-(def xa-vlu-apply-unk-tail (ps npre subst acc)
-  (if (null ps)
-    (reverse acc)
+;; Replaces unknown-tail `"vn"` parameter slots (without definite effect claims) with `nil` for gradual absorption.
+(def- xa-vlu-apply-unk-tail (ps npre subst acc)
+  (if (null ps) (reverse acc)
     (let ((p (car ps)))
-      (xa-vlu-apply-unk-tail (cdr ps) (- npre 1) subst
-        (cons (if (and (<= npre 0) (xa-vlu-type-has-vn-p p subst) (null (xa-gtyp-eff-cast-bad-p p subst))) nil p) acc)))))
+      (xa-vlu-apply-unk-tail (cdr ps) (fx- npre 1) subst
+        (cons (if (and (fx<= npre 0) (xa-vlu-type-has-vn-p p subst) (null (xa-gtyp-eff-cast-bad-p p subst))) nil p) acc)))))
 
-;; Handles `(apply fn ...)` when `ft0` mentions a length-indexed vector: reconstructs exact args
-;; when possible and widens unresolved lengths when the spread tail is unknown.
+;; Handles `(apply fn ...)` when `ft0` mentions a length-indexed vector, widening unresolved lengths on unknown tail.
 (def xa-vlu-apply-vn (hn ft0 args-orig arg-vals env state dyn)
   (let* ((rem-orig (if (pairp args-orig) (cdr args-orig) nil))
          (ap (xa-gtyp-apply-args ft0 (cdr arg-vals) rem-orig env state dyn)))
     (if (nth 3 ap)
       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
       (let* ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg-vals) rem-orig (nth 1 ft0) env state (nth 2 ap)))
-             (npre (if (pairp (cdr arg-vals)) (- (xa-list-len (cdr arg-vals)) 1) 0))
+             (npre (if (pairp (cdr arg-vals)) (fx- (xa-list-len (cdr arg-vals)) 1) 0))
              (av (xa-vlu-apply-unk-tail (nth 0 ap) npre (car dyn1) nil))
              (r (xa-gtyp-call-fn-type hn ft0 av (nth 1 ap) env state dyn1)))
         (cons (xa-vlu-widen-call-ret (car r) (list ft0)) (cdr r))))))
@@ -776,43 +1107,47 @@
 ;;; Section 4: length expressions and length-aware vector builtins
 ;;; ----------------------------------------------------------------------------
 
-;; Verifies that `raw-hn` resolves to its builtin identity (not shadowed locally, in module defs,
-;; or by an imported function signature).
-(def xa-vlu-unshadowed-bi-p (raw-hn env state)
+;; Raises a formatted vector-builtin argument type error for enclosing function `fn` and builtin `hn`.
+(def- xa-vlu-arg-err (fn hn msg)
+  (error (xa-cat5 "Type error in " fn ": argument to " hn msg)))
+
+;; Raises `"Type error in <fn>: argument to <hn> expected <exp>, got <got>"`.
+(def- xa-vlu-exp-err (fn hn exp got)
+  (xa-vlu-arg-err fn hn (xa-cat4 " expected " exp ", got " got)))
+
+;; Closes heterogeneous element list `es` into a union under strict mode or when carrying pids/effects/neg-obligations.
+(def- xa-vlu-close-elems (es subst)
+  (if (or (xa-gtyp-subst-strict-p subst) (xa-gtyp-any-typed-pid-p es subst)
+          (xa-gtyp-type-has-eff-p es) (xa-gtyp-any-neg-p es subst))
+    (xa-gtyp-mk-or (xa-gtyp-resolve-list es subst nil))
+    nil))
+
+;; Verifies that `raw-hn` resolves to its builtin identity (not shadowed locally or in module defs/sigs).
+(def- xa-vlu-unshadowed-bi-p (raw-hn env state)
   (or (xa-bi-alias-p raw-hn)
-    (and (null (xa-avl-get raw-hn (car env)))
-      (null (xa-sb-has-p raw-hn (vec-ref state 1)))
-      (null (xa-gtyp-raw-signature raw-hn state))
-      (null (xa-sb-has-p raw-hn (vec-ref state 2))))))
+    (and (null (xa-avl-get raw-hn (car env))) (null (xa-sb-has-p raw-hn (vec-ref state 1)))
+      (null (xa-gtyp-raw-signature raw-hn state)) (null (xa-sb-has-p raw-hn (vec-ref state 2))))))
 
 ;; Maps a vector-length builtin name to the vector family it measures (`'any` for polymorphic `len`).
-(def xa-vlu-len-bi-kind (bn)
+(def- xa-vlu-len-bi-kind (bn)
   (cond
     ((equal bn "len") 'any)
-    ((equal bn "vec-len") "vec")
-    ((equal bn "f64-vec-len") "f64-vec")
-    ((equal bn "i64-vec-len") "i64-vec")
-    ((equal bn "f32-vec-len") "f32-vec")
-    ((equal bn "i32-vec-len") "i32-vec")
-    ((equal bn "u8-vec-len") "u8-vec")
+    ((xa-str-in bn "vec-len" "f64-vec-len" "i64-vec-len" "f32-vec-len" "i32-vec-len" "u8-vec-len")
+     (sub bn 0 (fx- (len bn) 4)))
     (t nil)))
 
 ;; Looks up the indexed length slot of a variable symbol `vsym` when `lk` matches its vector family.
-(def xa-vlu-var-vec-len (vsym lk env subst)
-  (if (or (null (symbolp vsym)) (null vsym))
-    nil
+(def- xa-vlu-var-vec-len (vsym lk env subst)
+  (if (or (null (symbolp vsym)) (null vsym)) nil
     (let ((bh (xa-avl-get (str vsym) (car env))))
-      (if (null bh)
-        nil
+      (if (null bh) nil
         (let ((tv (xa-gtyp-deref (cdr bh) subst)))
           (cond
-            ((and (xa-gtyp-vn-p tv) (or (eq lk 'any) (equal lk (nth 1 tv))))
-             (xa-vlu-subst-work (nth 3 tv) subst))
-            ((and (pairp tv) (equal (car tv) "g") (equal (nth 1 tv) "vec")
+            ((and (xa-gtyp-vn-p tv) (or (eq lk 'any) (equal lk (nth 1 tv)))) (xa-vlu-subst-work (nth 3 tv) subst))
+            ((and (xa-gtyp-tag-p tv "g") (equal (nth 1 tv) "vec")
                   (or (eq lk 'any) (equal lk "vec")) (not (null (xa-gtyp-vec-lit-len tv))))
              (list (xa-gtyp-vec-lit-len tv) nil))
-            ((and (pairp tv) (equal (car tv) "g") (equal (nth 1 tv) "tuple")
-                  (or (eq lk 'any) (equal lk "vec")))
+            ((and (xa-gtyp-g-p tv "tuple") (or (eq lk 'any) (equal lk "vec")))
              (list (xa-list-len (nth 2 tv)) nil))
             (t nil)))))))
 
@@ -821,54 +1156,41 @@
   (xa-vlin-work-slot (xa-vlu-le-eval expr env state subst 1 0 nil)))
 
 ;; Explicit-stack evaluator for `xa-vlu-len-expr` (bounded at depth <= 8, nodes <= 32).
-(def xa-vlu-le-eval (expr env state subst depth nodes kstk)
-  (if (or (> depth 8) (>= nodes 32))
-    nil
-    (let ((n1 (+ nodes 1)))
+(def- xa-vlu-le-eval (expr env state subst depth nodes kstk)
+  (if (or (fx> depth 8) (fx>= nodes 32)) nil
+    (let ((n1 (fx+ nodes 1)))
       (cond
         ((xa-vecn-int-lit-p expr)
-         (if (xa-vlin-in-bound-p expr 1048576)
-           (xa-vlu-le-cont (list expr nil) env state subst depth n1 kstk)
-           nil))
+         (if (xa-vlin-in-bound-p expr 1048576) (xa-vlu-le-cont (list expr nil) env state subst depth n1 kstk) nil))
         ((and (symbolp expr) (not (null expr)))
          (let* ((nm (str expr))
-                (mset (vec-ref state 4))
-                (lh (if (xa-sb-has-p nm mset) nil (xa-avl-get (cat " ?le:" nm) (cdr env)))))
-           (if (and (not (null lh)) (not (null (cdr lh))))
-             (xa-vlu-le-cont (xa-vlu-subst-work (cdr lh) subst) env state subst depth n1 kstk)
-             nil)))
+                (lv (if (xa-sb-has-p nm (vec-ref state 4)) nil (xa-sb-get-val (cat " ?le:" nm) (cdr env)))))
+           (if lv (xa-vlu-le-cont (xa-vlu-subst-work lv subst) env state subst depth n1 kstk) nil)))
         ((and (pairp expr) (symbolp (car expr)) (xa-asm-proper-list-p expr))
-         (let* ((raw-hn (string-downcase (str (car expr))))
-                (args (cdr expr))
-                (argc (xa-list-len args)))
-           (if (null (xa-vlu-unshadowed-bi-p raw-hn env state))
-             nil
-             (let* ((bn (xa-bi-name raw-hn))
-                    (lk (if (equal argc 1) (xa-vlu-len-bi-kind bn) nil)))
+         (let* ((raw-hn (string-downcase (str (car expr)))) (args (cdr expr)) (argc (xa-list-len args)))
+           (if (null (xa-vlu-unshadowed-bi-p raw-hn env state)) nil
+             (let* ((bn (xa-bi-name raw-hn)) (lk (if (fx= argc 1) (xa-vlu-len-bi-kind bn) nil)) (d1 (fx+ depth 1)))
                (cond
-                 ((not (null lk))
+                 (lk
                   (let ((w (xa-vlu-var-vec-len (car args) lk env subst)))
-                    (if (null w) nil (xa-vlu-le-cont w env state subst depth n1 kstk))))
-                 ((and (equal bn "+") (>= argc 2) (<= argc 8))
-                  (xa-vlu-le-eval (car args) env state subst (+ depth 1) n1
-                    (cons (list 'add (list 0 nil) (cdr args) depth) kstk)))
-                 ((and (equal bn "-") (equal argc 2))
-                  (xa-vlu-le-eval (car args) env state subst (+ depth 1) n1
-                    (cons (list 'sub1 (nth 1 args) depth) kstk)))
-                 ((and (equal bn "*") (equal argc 2))
-                  (cond
-                    ((and (xa-vecn-int-lit-p (car args)) (>= (car args) 0) (<= (car args) 1048576))
-                     (xa-vlu-le-eval (nth 1 args) env state subst (+ depth 1) n1
-                       (cons (list 'mul (car args) depth) kstk)))
-                    ((and (xa-vecn-int-lit-p (nth 1 args)) (>= (nth 1 args) 0) (<= (nth 1 args) 1048576))
-                     (xa-vlu-le-eval (car args) env state subst (+ depth 1) n1
-                       (cons (list 'mul (nth 1 args) depth) kstk)))
-                    (t nil)))
+                    (if w (xa-vlu-le-cont w env state subst depth n1 kstk) nil)))
+                 ((and (equal bn "+") (fx>= argc 2) (fx<= argc 8))
+                  (xa-vlu-le-eval (car args) env state subst d1 n1 (cons (list 'add '(0 nil) (cdr args) depth) kstk)))
+                 ((and (equal bn "-") (fx= argc 2))
+                  (xa-vlu-le-eval (car args) env state subst d1 n1 (cons (list 'sub1 (nth 1 args) depth) kstk)))
+                 ((and (equal bn "*") (fx= argc 2))
+                  (let ((a0 (car args)) (a1 (nth 1 args)))
+                    (cond
+                      ((and (xa-vlin-in-bound-p a0 1048576) (fx>= a0 0))
+                       (xa-vlu-le-eval a1 env state subst d1 n1 (cons (list 'mul a0 depth) kstk)))
+                      ((and (xa-vlin-in-bound-p a1 1048576) (fx>= a1 0))
+                       (xa-vlu-le-eval a0 env state subst d1 n1 (cons (list 'mul a1 depth) kstk)))
+                      (t nil))))
                  (t nil))))))
         (t nil)))))
 
 ;; Continuation step of `xa-vlu-le-eval` combining `+`, `-`, and literal `*` work forms.
-(def xa-vlu-le-cont (w env state subst depth nodes kstk)
+(def- xa-vlu-le-cont (w env state subst depth nodes kstk)
   (cond
     ((null w) nil)
     ((null kstk) w)
@@ -876,40 +1198,31 @@
      (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
        (cond
          ((eq kind 'add)
-          (let ((acc1 (xa-vlin-work-add (nth 1 fr) w))
-                (todo (nth 2 fr)))
+          (let ((acc1 (xa-vlin-work-add (nth 1 fr) w)) (todo (nth 2 fr)) (fd (nth 3 fr)))
             (cond
               ((null acc1) nil)
-              ((null todo) (xa-vlu-le-cont acc1 env state subst (nth 3 fr) nodes rem))
-              (t (xa-vlu-le-eval (car todo) env state subst (+ (nth 3 fr) 1) nodes
-                   (cons (list 'add acc1 (cdr todo) (nth 3 fr)) rem))))))
+              ((null todo) (xa-vlu-le-cont acc1 env state subst fd nodes rem))
+              (t (xa-vlu-le-eval (car todo) env state subst (fx+ fd 1) nodes (cons (list 'add acc1 (cdr todo) fd) rem))))))
          ((eq kind 'sub1)
-          (xa-vlu-le-eval (nth 1 fr) env state subst (+ (nth 2 fr) 1) nodes
-            (cons (list 'sub2 w (nth 2 fr)) rem)))
+          (xa-vlu-le-eval (nth 1 fr) env state subst (fx+ (nth 2 fr) 1) nodes (cons (list 'sub2 w (nth 2 fr)) rem)))
          ((eq kind 'sub2)
-          (xa-vlu-le-cont (xa-vlin-work-add (nth 1 fr) (xa-vlin-work-scale w -1))
-            env state subst (nth 2 fr) nodes rem))
-         (t
-          (xa-vlu-le-cont (xa-vlin-work-scale w (nth 1 fr))
-            env state subst (nth 2 fr) nodes rem)))))))
+          (xa-vlu-le-cont (xa-vlin-work-add (nth 1 fr) (xa-vlin-work-scale w -1)) env state subst (nth 2 fr) nodes rem))
+         (t (xa-vlu-le-cont (xa-vlin-work-scale w (nth 1 fr)) env state subst (nth 2 fr) nodes rem)))))))
 
 ;; Records `vn`'s length-expression value in `env` when `vn` is never assigned via `setq`.
 (def xa-vlu-env-bind-len (vn rhs evalenv mset state subst env)
-  (if (not (null (xa-sb-has-p vn mset)))
-    env
+  (if (xa-sb-has-p vn mset) env
     (let ((l (xa-vlu-len-expr rhs evalenv state subst)))
       (if (null l) env (cons (car env) (put (cdr env) (cat " ?le:" vn) l))))))
 
 ;; Recognizes the six Wave-T21 length-aware vector builtins at their exact arities.
 (def xa-vlu-bi-p (hn argc)
-  (cond
-    ((and (equal argc 2) (xa-str-in hn "vec-append" "vec-push" "vec-take" "vec-drop")) t)
-    ((and (equal argc 3) (equal hn "vec-sub")) t)
-    ((and (equal argc 1) (equal hn "vec-tail")) t)
-    (t nil)))
+  (or (and (fx= argc 2) (xa-str-in hn "vec-append" "vec-push" "vec-take" "vec-drop"))
+      (and (fx= argc 3) (equal hn "vec-sub"))
+      (and (fx= argc 1) (equal hn "vec-tail"))))
 
 ;; Checks whether a closed-union member list consists solely of one vector family, returning `(fam elem nil nil)`.
-(def xa-vlu-or-vec-info (ms subst fam elem)
+(def- xa-vlu-or-vec-info (ms subst fam elem)
   (if (null ms)
     (if (null fam) 'bad (list fam elem nil nil))
     (let ((mi (xa-vlu-vec-info (xa-gtyp-deref (car ms) subst) subst)))
@@ -918,280 +1231,186 @@
         ((null fam) (xa-vlu-or-vec-info (cdr ms) subst (nth 0 mi) (nth 1 mi)))
         ((not (equal fam (nth 0 mi))) 'bad)
         (t
-         (let ((e1
-                 (cond
-                   ((equal elem (nth 1 mi)) elem)
-                   ((and (not (null elem)) (not (null (nth 1 mi)))
-                         (or (xa-gtyp-subst-strict-p subst)
-                             (xa-gtyp-any-typed-pid-p (list elem (nth 1 mi)) subst)
-                             (xa-gtyp-type-has-eff-p (list elem (nth 1 mi)))
-                             (xa-gtyp-any-neg-p (list elem (nth 1 mi)) subst)))
-                    (xa-gtyp-mk-or (xa-gtyp-resolve-list (list elem (nth 1 mi)) subst nil)))
-                   (t nil))))
+         (let ((e1 (cond ((equal elem (nth 1 mi)) elem)
+                         ((and (not (null elem)) (not (null (nth 1 mi)))) (xa-vlu-close-elems (list elem (nth 1 mi)) subst))
+                         (t nil))))
            (xa-vlu-or-vec-info (cdr ms) subst fam e1)))))))
 
-;; Classifies a dereferenced operand for the six vector builtins into `(list fam elem len empty-p)`,
-;; `'unk` (gradual/open UV), `'err` (bottom), or `'bad` (provably non-vector).
-(def xa-vlu-vec-info (t0 subst)
+;; Classifies a dereferenced operand for vector builtins into `(list fam elem len empty-p)`, `'unk`, `'err`, or `'bad`.
+(def- xa-vlu-vec-info (t0 subst)
   (cond
     ((null t0) 'unk)
     ((equal t0 "__err__") 'err)
-    ((and (pairp t0) (equal (car t0) "uv")) 'unk)
-    ((xa-gtyp-vn-p t0)
-     (let ((vl (xa-vlu-deref-len (nth 3 t0) subst)))
-       (list (nth 1 t0) (nth 2 t0) vl (and (equal (nth 1 t0) "vec") (null (nth 2 t0)) (equal vl 0)))))
-    ((equal t0 "vec") (list "vec" nil nil nil))
+    ((equal t0 "vec") '("vec" nil nil nil))
     ((xa-vecn-packed-kind-p t0) (list t0 (xa-vecn-packed-elem t0) nil nil))
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "vec") (equal (xa-list-len (nth 2 t0)) 1))
-     (let ((ll (xa-gtyp-vec-lit-len t0)))
-       (list "vec" (car (nth 2 t0)) ll (eq (xa-nth-safe 3 t0) 'empty))))
-    ((and (pairp t0) (equal (car t0) "h") (equal (nth 1 t0) "vec"))
-     (let ((ls (xa-nth-safe 2 t0)))
-       (list "vec" (if (pairp ls) (xa-vlu-tuple-elem ls subst) nil) (if (pairp ls) (xa-list-len ls) nil) nil)))
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "tuple"))
-     (let ((es (nth 2 t0)))
-       (list "vec" (xa-vlu-tuple-elem es subst) (xa-list-len es) (null es))))
-    ((and (pairp t0) (equal (car t0) "tp") (equal (xa-gtyp-tp-ref-kind t0) "vec"))
-     (list "vec" nil nil nil))
-    ((xa-gtyp-or-p t0) (xa-vlu-or-vec-info (nth 1 t0) subst nil nil))
-    (t 'bad)))
+    ((not (pairp t0)) 'bad)
+    (t
+     (let ((c0 (car t0)) (c1 (if (pairp (cdr t0)) (nth 1 t0) nil)))
+       (cond
+         ((equal c0 "uv") 'unk)
+         ((xa-gtyp-vn-p t0)
+          (let ((vl (xa-vlu-deref-len (nth 3 t0) subst)))
+            (list c1 (nth 2 t0) vl (and (equal c1 "vec") (null (nth 2 t0)) (equal vl 0)))))
+         ((and (equal c0 "g") (equal c1 "vec") (fx= (xa-list-len (nth 2 t0)) 1))
+          (list "vec" (car (nth 2 t0)) (xa-gtyp-vec-lit-len t0) (eq (xa-nth-safe 3 t0) 'empty)))
+         ((and (equal c0 "h") (equal c1 "vec"))
+          (let ((ls (xa-nth-safe 2 t0)))
+            (list "vec" (if (pairp ls) (xa-vlu-tuple-elem ls subst) nil) (if (pairp ls) (xa-list-len ls) nil) nil)))
+         ((and (equal c0 "g") (equal c1 "tuple"))
+          (let ((es (nth 2 t0))) (list "vec" (xa-vlu-tuple-elem es subst) (xa-list-len es) (null es))))
+         ((and (equal c0 "tp") (equal (xa-gtyp-tp-ref-kind t0) "vec")) '("vec" nil nil nil))
+         ((xa-gtyp-or-p t0) (xa-vlu-or-vec-info c1 subst nil nil))
+         (t 'bad))))))
 
-;; Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
-;; under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
-(def xa-vlu-tuple-elem (es subst)
-  (if (null es)
-    nil
+;; Common element type of a tuple or het-vec when all slots agree nominally, closing via `xa-vlu-close-elems` else `nil`.
+(def- xa-vlu-tuple-elem (es subst)
+  (if (null es) nil
     (let ((same (xa-vlu-tuple-elem-loop (cdr es) (xa-gtyp-deref (car es) subst) subst)))
-      (cond
-        ((not (null same)) same)
-        ((or (xa-gtyp-subst-strict-p subst)
-             (xa-gtyp-any-typed-pid-p es subst)
-             (xa-gtyp-type-has-eff-p es)
-             (xa-gtyp-any-neg-p es subst))
-         (xa-gtyp-mk-or (xa-gtyp-resolve-list es subst nil)))
-        (t nil)))))
+      (if same same (xa-vlu-close-elems es subst)))))
 
 ;; Worker of `xa-vlu-tuple-elem`.
-(def xa-vlu-tuple-elem-loop (es e0 subst)
-  (cond
-    ((null es) e0)
-    ((equal (xa-gtyp-deref (car es) subst) e0) (xa-vlu-tuple-elem-loop (cdr es) e0 subst))
-    (t nil)))
+(def- xa-vlu-tuple-elem-loop (es e0 subst)
+  (cond ((null es) e0) ((equal (xa-gtyp-deref (car es) subst) e0) (xa-vlu-tuple-elem-loop (cdr es) e0 subst)) (t nil)))
 
 ;; Builds a length-indexed vector type when `len` is valid and non-negativity is entailed, else unindexed.
-(def xa-vlu-mk-vec-res (fam elem len facts)
+(def- xa-vlu-mk-vec-res (fam elem len facts)
   (cond
-    ((and (not (null len)) (xa-vlin-nonneg-p len facts))
-     (xa-gtyp-mk-vn-k fam elem len 'inf))
+    ((and (not (null len)) (xa-vlin-nonneg-p len facts)) (xa-gtyp-mk-vn-k fam elem len 'inf))
     ((not (equal fam "vec")) fam)
     ((null elem) "vec")
     (t (list "g" "vec" (list elem)))))
 
 ;; Unifies two `"vec"` element types nominally and invariantly for `vec-append`, returning `(elem . dyn')`.
-(def xa-vlu-elem-unify-nom (e1 e2 empty1 empty2 state dyn)
-  (let ((d1 (xa-gtyp-deref e1 (car dyn)))
-        (d2 (xa-gtyp-deref e2 (car dyn))))
+(def- xa-vlu-elem-unify-nom (e1 e2 empty1 empty2 state dyn)
+  (let* ((sub (car dyn)) (d1 (xa-gtyp-deref e1 sub)) (d2 (xa-gtyp-deref e2 sub)))
     (cond
       ((and empty1 (null d1)) (cons d2 dyn))
       ((and empty2 (null d2)) (cons d1 dyn))
       ((and (null d1) (null d2)) (cons nil dyn))
-      ((null d1)
-       (if (xa-gtyp-eff-claim-neg-p d2 (car dyn))
-         (error (cat "Type error in " (cat (vec-ref state 0) ": argument to vec-append cannot erase effect obligation")))
-         (cons nil dyn)))
-      ((null d2)
-       (if (xa-gtyp-eff-claim-neg-p d1 (car dyn))
-         (error (cat "Type error in " (cat (vec-ref state 0) ": argument to vec-append cannot erase effect obligation")))
+      ((or (null d1) (null d2))
+       (if (xa-gtyp-eff-claim-neg-p (if (null d1) d2 d1) sub)
+         (xa-vlu-arg-err (vec-ref state 0) "vec-append" " cannot erase effect obligation")
          (cons nil dyn)))
       (t
-       (let ((u1 (xa-gtyp-unify-one d1 d2 dyn)))
-         (if (null (car u1))
-           (error (cat "Type error in " (cat (vec-ref state 0)
-             (cat ": argument to vec-append element type mismatch: "
-               (cat (xa-gtyp-fmt-eval d1 (car dyn) nil) (cat " vs " (xa-gtyp-fmt-eval d2 (car dyn) nil)))))))
-           (let* ((dyn1 (cdr u1))
-                  (u2 (xa-gtyp-unify-one d2 d1 dyn1)))
-             (if (and (car u2) (xa-gtyp-inv-eq-loop (list (cons d1 d2)) (car (cdr u2))))
-               (let ((dyn2 (cdr u2)))
-                 (cons (xa-gtyp-resolve-eval (xa-gtyp-bot-keep d1 d2 (car dyn2)) (car dyn2) nil) dyn2))
-               (error (cat "Type error in " (cat (vec-ref state 0)
-                 (cat ": argument to vec-append element type mismatch: "
-                   (cat (xa-gtyp-fmt-eval d1 (car dyn) nil) (cat " vs " (xa-gtyp-fmt-eval d2 (car dyn) nil)))))))))))))))
+       (let* ((u1 (xa-gtyp-unify-one d1 d2 dyn))
+              (u2 (if (car u1) (xa-gtyp-unify-one d2 d1 (cdr u1)) nil)))
+         (if (and (not (null u2)) (car u2) (xa-gtyp-inv-eq-loop (list (cons d1 d2)) (car (cdr u2))))
+           (let ((dyn2 (cdr u2)))
+             (cons (xa-gtyp-resolve-eval (xa-gtyp-bot-keep d1 d2 (car dyn2)) (car dyn2) nil) dyn2))
+           (xa-vlu-arg-err (vec-ref state 0) "vec-append"
+             (xa-cat4 " element type mismatch: " (xa-gtyp-fmt-eval d1 sub nil) " vs " (xa-gtyp-fmt-eval d2 sub nil)))))))))
 
 ;; Types `(vec-append a b)` across all six vector families with nominal invariant element unification.
-(def xa-vlu-eval-append (arg-vals state dyn)
-  (let* ((subst (car dyn))
-         (d1 (xa-gtyp-deref (nth 0 arg-vals) subst))
-         (d2 (xa-gtyp-deref (nth 1 arg-vals) subst))
-         (i1 (xa-vlu-vec-info d1 subst))
-         (i2 (xa-vlu-vec-info d2 subst)))
+(def- xa-vlu-eval-append (arg-vals state dyn)
+  (let* ((subst (car dyn)) (d1 (xa-gtyp-deref (nth 0 arg-vals) subst)) (d2 (xa-gtyp-deref (nth 1 arg-vals) subst))
+         (i1 (xa-vlu-vec-info d1 subst)) (i2 (xa-vlu-vec-info d2 subst)))
     (cond
-      ((eq i1 'bad)
-       (error (cat "Type error in " (cat (vec-ref state 0)
-         (cat ": argument to vec-append expected vector, got " (xa-gtyp-fmt-eval d1 subst nil))))))
-      ((eq i2 'bad)
-       (error (cat "Type error in " (cat (vec-ref state 0)
-         (cat ": argument to vec-append expected vector, got " (xa-gtyp-fmt-eval d2 subst nil))))))
+      ((or (eq i1 'bad) (eq i2 'bad))
+       (xa-vlu-exp-err (vec-ref state 0) "vec-append" "vector" (xa-gtyp-fmt-eval (if (eq i1 'bad) d1 d2) subst nil)))
       ((and (not (pairp i1)) (not (pairp i2)))
        (cons (if (or (eq i1 'err) (eq i2 'err)) "__err__" nil) dyn))
-      ((not (pairp i1))
-       (let ((f2 (nth 0 i2)))
-         (if (and (equal f2 "vec") (xa-gtyp-eff-claim-neg-p (nth 1 i2) subst))
-           (error (cat "Type error in " (cat (vec-ref state 0) ": argument to vec-append cannot erase effect obligation")))
-           (cons (if (equal f2 "vec") "vec" f2) dyn))))
-      ((not (pairp i2))
-       (let ((f1 (nth 0 i1)))
-         (if (and (equal f1 "vec") (xa-gtyp-eff-claim-neg-p (nth 1 i1) subst))
-           (error (cat "Type error in " (cat (vec-ref state 0) ": argument to vec-append cannot erase effect obligation")))
-           (cons (if (equal f1 "vec") "vec" f1) dyn))))
+      ((or (not (pairp i1)) (not (pairp i2)))
+       (let ((info (if (pairp i1) i1 i2)))
+         (if (and (equal (nth 0 info) "vec") (xa-gtyp-eff-claim-neg-p (nth 1 info) subst))
+           (xa-vlu-arg-err (vec-ref state 0) "vec-append" " cannot erase effect obligation")
+           (cons (nth 0 info) dyn))))
       ((not (equal (nth 0 i1) (nth 0 i2)))
-       (error (cat "Type error in " (cat (vec-ref state 0)
-         (cat ": argument to vec-append expected "
-           (cat (nth 0 i1) (cat ", got " (xa-gtyp-fmt-eval d2 subst nil))))))))
+       (xa-vlu-exp-err (vec-ref state 0) "vec-append" (nth 0 i1) (xa-gtyp-fmt-eval d2 subst nil)))
       (t
        (let* ((fam (nth 0 i1))
               (er (if (equal fam "vec")
                     (xa-vlu-elem-unify-nom (nth 1 i1) (nth 1 i2) (nth 3 i1) (nth 3 i2) state dyn)
                     (cons (nth 1 i1) dyn)))
-              (dyn1 (cdr er))
-              (l1 (nth 2 i1))
-              (l2 (nth 2 i2))
+              (dyn1 (cdr er)) (l1 (nth 2 i1)) (l2 (nth 2 i2))
               (lsum (if (and (not (null l1)) (not (null l2))) (xa-vlin-add l1 l2) nil)))
          (cons (xa-vlu-mk-vec-res fam (car er) lsum (xa-vlu-facts (car dyn1))) dyn1))))))
 
 ;; Types `(vec-push v x)` across all six vector families, returning `(fam (+ L 1))` when `v` is indexed.
-(def xa-vlu-eval-push (args-orig arg-vals state dyn)
-  (let* ((subst (car dyn))
-         (d0 (xa-gtyp-deref (nth 0 arg-vals) subst))
-         (tx (nth 1 arg-vals))
-         (info (xa-vlu-vec-info d0 subst)))
+(def- xa-vlu-eval-push (args-orig arg-vals state dyn)
+  (let* ((subst (car dyn)) (d0 (xa-gtyp-deref (nth 0 arg-vals) subst)) (info (xa-vlu-vec-info d0 subst)))
     (cond
-      ((eq info 'bad)
-       (error (cat "Type error in " (cat (vec-ref state 0)
-         (cat ": argument to vec-push expected vector, got " (xa-gtyp-fmt-eval d0 subst nil))))))
+      ((eq info 'bad) (xa-vlu-exp-err (vec-ref state 0) "vec-push" "vector" (xa-gtyp-fmt-eval d0 subst nil)))
       ((not (pairp info))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args-orig nil state dyn)))
          (cons (if (eq info 'err) "__err__" nil) dyn)))
       (t
-       (let* ((fam (nth 0 info))
-              (elem (nth 1 info))
-              (len0 (nth 2 info))
-              (empty0 (nth 3 info))
-              (_sl (xa-gtyp-chk-strict-lam-args args-orig
-                     (if (and (equal fam "vec") (not (null elem))) (list nil elem) nil) state dyn))
-              (er (xa-vlu-push-chk-elem fam elem empty0 tx state dyn))
-              (dyn1 (cdr er))
-              (l1 (if (null len0) nil (xa-vlin-add len0 1))))
-         (cons (xa-vlu-mk-vec-res fam (car er) l1 (xa-vlu-facts (car dyn1))) dyn1))))))
+       (let* ((fam (nth 0 info)) (elem (nth 1 info)) (len0 (nth 2 info))
+              (_sl (xa-gtyp-chk-strict-lam-args args-orig (if (and (equal fam "vec") (not (null elem))) (list nil elem) nil) state dyn))
+              (er (xa-vlu-push-chk-elem fam elem (nth 3 info) (nth 1 arg-vals) state dyn))
+              (dyn1 (cdr er)))
+         (cons (xa-vlu-mk-vec-res fam (car er) (if (null len0) nil (xa-vlin-add len0 1)) (xa-vlu-facts (car dyn1))) dyn1))))))
 
 ;; Checks the pushed element `tx` against `fam`/`elem`, returning `(result-elem . dyn')`.
-(def xa-vlu-push-chk-elem (fam elem empty0 tx state dyn)
-  (let ((dt (xa-gtyp-deref tx (car dyn))))
+(def- xa-vlu-push-chk-elem (fam elem empty0 tx state dyn)
+  (let* ((sub (car dyn)) (dt (xa-gtyp-deref tx sub)) (de (xa-gtyp-deref elem sub)))
     (cond
-      ((or (equal fam "f64-vec") (equal fam "f32-vec"))
-       (let ((ur (xa-gtyp-compat-one tx "num" dyn)))
-         (if (car ur)
-           (cons "f64" (cdr ur))
-           (error (cat "Type error in " (cat (vec-ref state 0)
-             (cat ": argument to vec-push expected num, got " (xa-gtyp-fmt-eval tx (car dyn) nil))))))))
       ((not (equal fam "vec"))
-       (let ((ur (xa-gtyp-compat-one tx "i64" dyn)))
-         (if (car ur)
-           (cons "i64" (cdr ur))
-           (error (cat "Type error in " (cat (vec-ref state 0)
-             (cat ": argument to vec-push expected i64, got " (xa-gtyp-fmt-eval tx (car dyn) nil))))))))
-      ((and empty0 (null (xa-gtyp-deref elem (car dyn))))
-       (cons (if (equal dt "__err__") nil dt) dyn))
-      ((null (xa-gtyp-deref elem (car dyn)))
-       (if (xa-gtyp-eff-claim-neg-p tx (car dyn))
-         (error (cat "Type error in " (cat (vec-ref state 0) ": argument to vec-push cannot erase effect obligation")))
+       (let* ((fp (or (equal fam "f64-vec") (equal fam "f32-vec"))) (want (if fp "num" "i64"))
+              (ur (xa-gtyp-compat-one tx want dyn)))
+         (if (car ur) (cons (if fp "f64" "i64") (cdr ur))
+           (xa-vlu-exp-err (vec-ref state 0) "vec-push" want (xa-gtyp-fmt-eval tx sub nil)))))
+      ((and empty0 (null de)) (cons (if (equal dt "__err__") nil dt) dyn))
+      ((null de)
+       (if (xa-gtyp-eff-claim-neg-p tx sub)
+         (xa-vlu-arg-err (vec-ref state 0) "vec-push" " cannot erase effect obligation")
          (cons nil dyn)))
       (t
-       (let* ((exp (xa-gtyp-bot-exp tx elem (car dyn)))
-              (ur (xa-gtyp-compat-one tx exp dyn)))
+       (let ((ur (xa-gtyp-compat-one tx (xa-gtyp-bot-exp tx elem sub) dyn)))
          (if (car ur)
            (let ((dyn1 (cdr ur)))
              (cons (xa-gtyp-resolve-eval (xa-gtyp-bot-keep tx elem (car dyn1)) (car dyn1) nil) dyn1))
-           (error (cat "Type error in " (cat (vec-ref state 0)
-             (cat ": argument to vec-push expected "
-               (cat (xa-gtyp-fmt-eval elem (car dyn) nil) (cat ", got " (xa-gtyp-fmt-eval tx (car dyn) nil)))))))))))))
+           (xa-vlu-exp-err (vec-ref state 0) "vec-push" (xa-gtyp-fmt-eval elem sub nil) (xa-gtyp-fmt-eval tx sub nil))))))))
 
 ;; Verifies an index argument of `vec-sub`/`vec-take`/`vec-drop` fits `i64`.
-(def xa-vlu-chk-idx-arg (hn ta state dyn)
+(def- xa-vlu-chk-idx-arg (hn ta state dyn)
   (let ((ur (xa-gtyp-compat-one ta "i64" dyn)))
-    (if (car ur)
-      (cdr ur)
-      (error (cat "Type error in " (cat (vec-ref state 0)
-        (cat ": argument to " (cat hn (cat " expected i64, got " (xa-gtyp-fmt-eval ta (car dyn) nil))))))))))
+    (if (car ur) (cdr ur) (xa-vlu-exp-err (vec-ref state 0) hn "i64" (xa-gtyp-fmt-eval ta (car dyn) nil)))))
 
-;; Types `vec-sub`, `vec-take`, `vec-drop`, and `vec-tail`, returning an indexed slice length only
-;; when `0 <= lo`, `lo <= hi`, and `hi <= L` are all entailed under body facts.
-(def xa-vlu-eval-slice (hn argc args-orig arg-vals env state dyn)
-  (let* ((subst (car dyn))
-         (d0 (xa-gtyp-deref (nth 0 arg-vals) subst))
-         (info (xa-vlu-vec-info d0 subst)))
+;; Types `vec-sub`, `vec-take`, `vec-drop`, and `vec-tail`, keeping indexed slice lengths only when bounds are entailed.
+(def- xa-vlu-eval-slice (hn argc args-orig arg-vals env state dyn)
+  (let* ((subst (car dyn)) (d0 (xa-gtyp-deref (nth 0 arg-vals) subst)) (info (xa-vlu-vec-info d0 subst)))
     (if (eq info 'bad)
-      (error (cat "Type error in " (cat (vec-ref state 0)
-        (cat ": argument to " (cat hn (cat " expected vector, got " (xa-gtyp-fmt-eval d0 subst nil)))))))
-      (let* ((dyn1 (cond
-                     ((equal hn "vec-sub")
-                      (xa-vlu-chk-idx-arg hn (nth 2 arg-vals) state (xa-vlu-chk-idx-arg hn (nth 1 arg-vals) state dyn)))
-                     ((or (equal hn "vec-take") (equal hn "vec-drop"))
-                      (xa-vlu-chk-idx-arg hn (nth 1 arg-vals) state dyn))
-                     (t dyn))))
+      (xa-vlu-exp-err (vec-ref state 0) hn "vector" (xa-gtyp-fmt-eval d0 subst nil))
+      (let ((dyn1 (cond
+                    ((equal hn "vec-sub") (xa-vlu-chk-idx-arg hn (nth 2 arg-vals) state (xa-vlu-chk-idx-arg hn (nth 1 arg-vals) state dyn)))
+                    ((or (equal hn "vec-take") (equal hn "vec-drop")) (xa-vlu-chk-idx-arg hn (nth 1 arg-vals) state dyn))
+                    (t dyn))))
         (if (not (pairp info))
           (cons (if (eq info 'err) "__err__" nil) dyn1)
-          (let* ((fam (nth 0 info))
-                 (elem (nth 1 info))
-                 (vlen (nth 2 info))
-                 (s1 (car dyn1))
-                 (facts (xa-vlu-facts s1))
-                 (lo (cond
-                       ((equal hn "vec-sub") (xa-vlu-len-expr (nth 1 args-orig) env state s1))
-                       ((equal hn "vec-take") 0)
-                       ((equal hn "vec-drop") (xa-vlu-len-expr (nth 1 args-orig) env state s1))
-                       (t 1)))
-                 (hi (cond
-                       ((equal hn "vec-sub") (xa-vlu-len-expr (nth 2 args-orig) env state s1))
-                       ((equal hn "vec-take") (xa-vlu-len-expr (nth 1 args-orig) env state s1))
-                       (t vlen)))
+          (let* ((vlen (nth 2 info)) (s1 (car dyn1)) (facts (xa-vlu-facts s1))
+                 (lo (cond ((or (equal hn "vec-sub") (equal hn "vec-drop")) (xa-vlu-len-expr (nth 1 args-orig) env state s1))
+                           ((equal hn "vec-take") 0) (t 1)))
+                 (hi (cond ((equal hn "vec-sub") (xa-vlu-len-expr (nth 2 args-orig) env state s1))
+                           ((equal hn "vec-take") (xa-vlu-len-expr (nth 1 args-orig) env state s1))
+                           (t vlen)))
                  (dres (if (and (not (null vlen)) (not (null lo)) (not (null hi))) (xa-vlin-sub hi lo) nil))
                  (dtop (if (null dres) nil (xa-vlin-sub vlen hi)))
                  (ok (and (not (null dres)) (not (null dtop))
-                          (xa-vlin-nonneg-p lo facts)
-                          (xa-vlin-nonneg-p dres facts)
-                          (xa-vlin-nonneg-p dtop facts))))
-            (cons (xa-vlu-mk-vec-res fam elem (if ok dres nil) facts) dyn1)))))))
+                          (xa-vlin-nonneg-p lo facts) (xa-vlin-nonneg-p dres facts) (xa-vlin-nonneg-p dtop facts))))
+            (cons (xa-vlu-mk-vec-res (nth 0 info) (nth 1 info) (if ok dres nil) facts) dyn1)))))))
 
-;; Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
-;; operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
-;; negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
-;; `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
-;; bare `vec`.
+;; Dispatches the six Wave-T21 length-aware vector builtins in the generic checker, enforcing `vecp`-tp obligations.
 (def xa-vlu-eval-bi (hn argc args-orig arg-vals env state dyn)
   (let* ((tps (xa-vlu-tp-operands hn argc arg-vals (car dyn)))
          (_ng (xa-vlu-tp-neg-chk hn tps state dyn))
          (res (cond
-                ((and (equal hn "vec-append") (equal argc 2)) (xa-vlu-eval-append arg-vals state dyn))
-                ((and (equal hn "vec-push") (equal argc 2)) (xa-vlu-eval-push args-orig arg-vals state dyn))
+                ((and (equal hn "vec-append") (fx= argc 2)) (xa-vlu-eval-append arg-vals state dyn))
+                ((and (equal hn "vec-push") (fx= argc 2)) (xa-vlu-eval-push args-orig arg-vals state dyn))
                 (t (xa-vlu-eval-slice hn argc args-orig arg-vals env state dyn)))))
     (if (and (pairp tps) (vec-ref state 10) (not (equal (car res) "__err__")))
       (cons (xa-gtyp-tp-derived (car tps) "#vx" "vec") (cdr res))
       res)))
 
-;; The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
-;; vector of `vec-append`.
-(def xa-vlu-tp-operands (hn argc arg-vals subst)
+;; The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`.
+(def- xa-vlu-tp-operands (hn argc arg-vals subst)
   (let* ((d0 (xa-gtyp-deref (nth 0 arg-vals) subst))
-         (d1 (if (and (equal hn "vec-append") (equal argc 2)) (xa-gtyp-deref (nth 1 arg-vals) subst) nil))
+         (d1 (if (and (equal hn "vec-append") (fx= argc 2)) (xa-gtyp-deref (nth 1 arg-vals) subst) nil))
          (r1 (if (xa-gtyp-vec-tp-p d1) (list d1) nil)))
     (if (xa-gtyp-vec-tp-p d0) (cons d0 r1) r1)))
 
-;; Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
-;; effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
-(def xa-vlu-tp-neg-chk (hn tps state dyn)
-  (if (null tps)
-    t
+;; Refuses vector builtin `hn` copying elements of a type-parameter operand owing a negative effect obligation.
+(def- xa-vlu-tp-neg-chk (hn tps state dyn)
+  (if (null tps) t
     (let ((_r (xa-gtyp-vecref-neg-chk hn (car tps) nil state (cons nil dyn))))
       (xa-vlu-tp-neg-chk hn (cdr tps) state dyn))))
 
@@ -1203,56 +1422,33 @@
     ((xa-typ-is-tup-p t0) "vec")
     ((and (stringp t0) (or (equal t0 "vec") (xa-vecn-packed-kind-p t0))) t0)
     ((xa-typ-is-opt-p t0) (xa-vlu-mono-vec-kind (xa-typ-opt-inner t0)))
-    ((and (pairp t0) (eq (car t0) 'opt)) 'unk)
-    ((xa-norm-or-desc-p t0) 'unk)
+    ((or (and (pairp t0) (eq (car t0) 'opt)) (xa-norm-or-desc-p t0)) 'unk)
     (t 'bad)))
+
+;; Validates an `i64` index argument `arg` for mono-checker vector builtin `hn`.
+(def- xa-vlu-mono-chk-i64 (hn arg env state)
+  (let ((ti (xa-typ-infer-val arg env state)))
+    (if (xa-typ-compat-p ti 1) t (xa-vlu-exp-err (car state) hn "i64" (xa-typ-name ti)))))
 
 ;; Validates arguments of the six vector builtins in the default mono checker.
 (def xa-vlu-mono-chk-bi (hn argc args env state)
-  (let* ((t0 (xa-typ-infer-val (nth 0 args) env state))
-         (k0 (xa-vlu-mono-vec-kind t0)))
+  (let* ((t0 (xa-typ-infer-val (nth 0 args) env state)) (k0 (xa-vlu-mono-vec-kind t0)))
     (cond
-      ((eq k0 'bad)
-       (error (cat "Type error in " (cat (car state)
-         (cat ": argument to " (cat hn (cat " expected vector, got " (xa-typ-name t0))))))))
-      ((and (equal hn "vec-append") (equal argc 2))
-       (let* ((t1 (xa-typ-infer-val (nth 1 args) env state))
-              (k1 (xa-vlu-mono-vec-kind t1)))
+      ((eq k0 'bad) (xa-vlu-exp-err (car state) hn "vector" (xa-typ-name t0)))
+      ((and (equal hn "vec-append") (fx= argc 2))
+       (let* ((t1 (xa-typ-infer-val (nth 1 args) env state)) (k1 (xa-vlu-mono-vec-kind t1)))
          (cond
-           ((eq k1 'bad)
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-append expected vector, got " (xa-typ-name t1))))))
-           ((and (stringp k0) (stringp k1) (not (equal k0 k1)))
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-append expected " (cat k0 (cat ", got " (xa-typ-name t1))))))))
+           ((eq k1 'bad) (xa-vlu-exp-err (car state) "vec-append" "vector" (xa-typ-name t1)))
+           ((and (stringp k0) (stringp k1) (not (equal k0 k1))) (xa-vlu-exp-err (car state) "vec-append" k0 (xa-typ-name t1)))
            (t t))))
-      ((and (equal hn "vec-push") (equal argc 2))
+      ((and (equal hn "vec-push") (fx= argc 2))
        (let ((t1 (xa-typ-infer-val (nth 1 args) env state)))
-         (cond
-           ((and (stringp k0) (or (equal k0 "f64-vec") (equal k0 "f32-vec"))
-                 (not (xa-typ-compat-p t1 "num")))
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-push expected num, got " (xa-typ-name t1))))))
-           ((and (stringp k0) (not (equal k0 "vec")) (not (or (equal k0 "f64-vec") (equal k0 "f32-vec")))
-                 (not (xa-typ-compat-p t1 1)))
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-push expected i64, got " (xa-typ-name t1))))))
-           (t t))))
-      ((and (equal hn "vec-sub") (equal argc 3))
-       (let ((t1 (xa-typ-infer-val (nth 1 args) env state))
-             (t2 (xa-typ-infer-val (nth 2 args) env state)))
-         (cond
-           ((not (xa-typ-compat-p t1 1))
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-sub expected i64, got " (xa-typ-name t1))))))
-           ((not (xa-typ-compat-p t2 1))
-            (error (cat "Type error in " (cat (car state)
-              (cat ": argument to vec-sub expected i64, got " (xa-typ-name t2))))))
-           (t t))))
-      ((and (or (equal hn "vec-take") (equal hn "vec-drop")) (equal argc 2))
-       (let ((t1 (xa-typ-infer-val (nth 1 args) env state)))
-         (if (xa-typ-compat-p t1 1)
-           t
-           (error (cat "Type error in " (cat (car state)
-             (cat ": argument to " (cat hn (cat " expected i64, got " (xa-typ-name t1))))))))))
+         (if (and (stringp k0) (not (equal k0 "vec")))
+           (let ((fp (or (equal k0 "f64-vec") (equal k0 "f32-vec"))))
+             (if (xa-typ-compat-p t1 (if fp "num" 1)) t (xa-vlu-exp-err (car state) "vec-push" (if fp "num" "i64") (xa-typ-name t1))))
+           t)))
+      ((and (equal hn "vec-sub") (fx= argc 3))
+       (and (xa-vlu-mono-chk-i64 hn (nth 1 args) env state) (xa-vlu-mono-chk-i64 hn (nth 2 args) env state)))
+      ((and (or (equal hn "vec-take") (equal hn "vec-drop")) (fx= argc 2))
+       (xa-vlu-mono-chk-i64 hn (nth 1 args) env state))
       (t t))))
