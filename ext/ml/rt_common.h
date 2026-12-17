@@ -1122,7 +1122,7 @@ typedef struct {
     uint64_t ref_allocations;
     uint64_t cap_seq; /* capture order: later graphs may reference blocks owned by earlier ones */
     /* Non-overlapping engine workspaces pinned for the lifetime of this graph. */
-    CudaPoolEntry kv_quant_ws, lora_ws;
+    CudaPoolEntry kv_quant_ws, lora_ws, paged_attn_ws;
     /* Captured lazy embedding history pushes for fail-closed overflow checks on replay. */
     uint64_t emb_hist_handle, emb_tstate_handle;
     int emb_hist_cap, emb_hist_pushes;
