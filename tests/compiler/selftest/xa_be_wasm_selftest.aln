@@ -2417,6 +2417,48 @@
          (ok4 (and (not (null fx4)) (not (null (get (get fx4 "mchk-skip") (fx+ 4294967296 2)))))))
     (and ok0 ok1 ok2 ok3 ok4)))
 
+;; Verify allocating `rt_wasm_*` helpers (`rt_wasm_vref1`, `rt_wasm_fbip_f64_vec_set_slow`, `rt_wasm_f64_from_num`,
+;; `rt_wasm_retguard*`) are excluded from `xa-be-wasm-rt-nogc-p`, treated as GC safepoints, exclude callers from
+;; `xa-be-wasm-nogc-set`, and mark `uses-heap`/`has-vec` in `xa-be-wasm-caps-rt-name`.
+(def- xa-be-wasm-st-vref1-nogc-checks ()
+  (let* ((ok-neg (and (not (xa-be-wasm-rt-nogc-p "rt_wasm_vref1"))
+                      (not (xa-be-wasm-rt-nogc-p "rt_wasm_fbip_f64_vec_set_slow"))
+                      (not (xa-be-wasm-rt-nogc-p "rt_wasm_f64_from_num"))
+                      (not (xa-be-wasm-rt-nogc-p "rt_wasm_retguard"))
+                      (not (xa-be-wasm-rt-nogc-p "rt_wasm_retguard_state"))))
+         (ok-pos (and (xa-be-wasm-rt-nogc-p "rt_wasm_vref0")
+                      (xa-be-wasm-rt-nogc-p "rt_wasm_bswap64")))
+         (i-vr1 (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_wasm_vref1")) nil nil nil))
+         (i-fb (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_wasm_fbip_f64_vec_set_slow")) nil nil nil))
+         (i-vr0 (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_wasm_vref0")) nil nil nil))
+         (ok-sp (and (xa-be-wasm-safepoint-p i-vr1 (map))
+                     (xa-be-wasm-safepoint-p i-fb (map))
+                     (not (xa-be-wasm-safepoint-p i-vr0 (map)))))
+         (pm (xa-air-parse-mod
+               '(air-module m
+                  (func leaf_vr1 ((s val)) -> (val)
+                    (block entry ((s val))
+                      (= (r val) (call.rt (sym rt_wasm_vref1) s))
+                      (ret r)))
+                  (func caller_vr1 ((s val)) -> (val)
+                    (block entry ((s val))
+                      (= (r val) (call (sym leaf_vr1) s))
+                      (ret r)))
+                  (func leaf_vr0 ((s val)) -> (val)
+                    (block entry ((s val))
+                      (= (r val) (call.rt (sym rt_wasm_vref0) s))
+                      (ret r))))))
+         (fns (if (xa-air-err-p pm) nil (xa-air-mod-funcs (cdr pm))))
+         (ng (if (null fns) (map) (xa-be-wasm-nogc-set fns)))
+         (ok-ng (and (pairp fns)
+                     (null (get ng "leaf_vr1"))
+                     (null (get ng "caller_vr1"))
+                     (not (null (get ng "leaf_vr0")))))
+         (cm (xa-be-wasm-caps-rt-name "rt_wasm_vref1" (map)))
+         (ok-caps (and (not (null (get cm "uses-heap")))
+                       (not (null (get cm "has-vec"))))))
+    (and ok-neg ok-pos ok-sp ok-ng ok-caps)))
+
 ;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
 ;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
 ;; O(N) reverse-indexed copy forwarding including multi-copy invalidation (M13), O(min(|a|,|b|)) set-union,
@@ -2486,8 +2528,9 @@
          (ok-vsn (xa-be-wasm-st-vshadow-norm-checks))
          (ok-emi (xa-be-wasm-st-entry-mv-ipa-checks))
          (ok-med (xa-be-wasm-st-wc-hot-med-checks))
+         (ok-vr1 (xa-be-wasm-st-vref1-nogc-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2500,5 +2543,5 @@
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
                     " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi) " med=" (str ok-med)
-                    " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
+                    " vr1=" (str ok-vr1) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
