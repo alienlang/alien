@@ -2927,14 +2927,14 @@
           (fx- -281474995000000 (fx+ blen 1))
           0)))))
 
-;; Compute AArch64 `x0..x7` raw-GPR bitmask (`1 << gi` for non-`val` GPR lanes, skipping `f64`/`f32`, capped at 8).
-(def- xav-t2-a64-raw-mv-raw-bits (rreps (gi i64) (rm i64)) -> i64
+;; Compute AArch64 `x0..x7` raw/unreturned-GPR bitmask (`1 << gi` for non-`val` and unreturned GPR lanes, skipping FP/SIMD, capped at 8).
+(def xav-t2-a64-raw-mv-raw-bits (rreps (gi i64) (rm i64)) -> i64
   (if (or (not (pairp rreps)) (fx>= gi 8))
-    rm
-    (let ((id (xav-air-id (car rreps))))
+    (if (fx>= gi 8) rm (fxor rm (fxand (fxshl 255 gi) 255)))
+    (let ((r (car rreps)))
       (cond
-        ((or (equal id "f64") (equal id "f32")) (xav-t2-a64-raw-mv-raw-bits (cdr rreps) gi rm))
-        ((equal id "val") (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) rm))
+        ((or (xav-t2-rep-fp-p r) (xav-t2-rep-simd-p r)) (xav-t2-a64-raw-mv-raw-bits (cdr rreps) gi rm))
+        ((equal (xav-air-id r) "val") (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) rm))
         (t (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) (fxor rm (fxshl 1 gi))))))))
 
 ;; Fold bound AIR-L `raw-mv` raw-GPR return masks (`bits 20..27`) into AArch64 GC-verifier map `lf` and clear their `pfix` bits.

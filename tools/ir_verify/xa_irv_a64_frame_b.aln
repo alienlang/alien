@@ -1674,9 +1674,9 @@
     ((and (pairp (car blks)) (equal (xav-air-id (car (car blks))) "block") (fx>= (xav-list-len (car blks)) 4)) t)
     (t (xav-a64-gc-has-blk-p (cdr blks)))))
 
-;; Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to their
-;; optimistic return-summary mask (`1537` for single-`val`: `pfix` bit 0 + `nil|fix` bit 9 + `pred0-fix` bit 10;
-;; `(1 << nret) - 1` for multi-value) for MIR-GFP narrowing.
+;; Collect all defined AIR-L functions (with >= 1 block) having `val`, all-`val` MV, or mixed `raw-mv` return signatures
+;; mapped to their optimistic return-summary mask (`1537` for single-`val`, `(1 << nret) - 1` + `mvp` for all-`val` MV,
+;; or `"val"`-lane GPR bitmask for mixed `raw-mv`) for MIR-GFP narrowing.
 (def- xav-a64-gc-air-fn-masks (afns (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp afns))
     acc
@@ -1687,8 +1687,15 @@
                        ((and (pairp rtys) (xav-a64-gc-all-val-rtys-p rtys))
                         (let ((k (xav-list-len rtys))) (if (fx> k 8) 8 k)))
                        (t 0)))
-           (ok (and (fx> nret 0) (xav-a64-gc-has-blk-p (cdr (cdr (cdr (cdr f)))))))
-           (m0 (if (fx= nret 1) 1537 (fxor (fx- (xav-bit nret) 1) (fxshl (fx- (xav-bit nret) 2) 11)))))
+           (parts (if (and (fx= nret 0) (pairp rtys) (pairp f)) (xav-t2-air-fn-parts f) nil))
+           (rmv-vm (if (and (not (null parts)) (xav-t2-conv-has-p (xav-t2-air-conv (nth 2 parts)) "raw-mv"))
+                     (fxand (fxxor (xav-t2-a64-raw-mv-raw-bits rtys 0 0) 255) 255)
+                     0))
+           (m0 (cond
+                 ((fx= nret 1) 1537)
+                 ((fx> nret 1) (fxor (fx- (xav-bit nret) 1) (fxshl (fx- (xav-bit nret) 2) 11)))
+                 (t rmv-vm)))
+           (ok (and (fx> m0 0) (xav-a64-gc-has-blk-p (cdr (cdr (cdr (cdr f))))))))
       (xav-a64-gc-air-fn-masks (cdr afns) (if (and (stringp fnm) ok) (put acc fnm m0) acc)))))
 
 ;; Map verified AIR-L optimistic return masks in `air-fix` onto MIR labels of `fents`.
