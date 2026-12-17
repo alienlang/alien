@@ -802,6 +802,113 @@
     (chk st (and kp-ok kp-prot-rej xml-dos-rej ch-ok pux-ok csv-col-rej rk1-big-rej anc-mismatch-rej r-cap-ok)
          "Track R3 Core Red-Team Regressions (KeePass <Value/>/comment/History/RecycleBin/Protected/CDATA, Chrome CSV+32B TOTP, 1PUX accounts, CSV/XML/RK1 DoS, AOSVLT2 anchor, Relay cap) ALL SEALED")))
 
+;; KeePass XML CDATA smuggling, canonical Recycle Bin UUID, mixed/split CDATA, and PI regressions.
+(def- run-keepass-cdata-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((e-live (cat "<Entry><String><Key>Title</Key><Value>Live</Value></String>"
+                      "<String><Key>URL</Key><Value>https://live.example</Value></String>"
+                      "<String><Key>Password</Key><Value>LIVE_PW</Value></String></Entry>"))
+         (e-del (cat "<Entry><String><Key>Title</Key><Value>Del</Value></String>"
+                     "<String><Key>URL</Key><Value>https://del.example</Value></String>"
+                     "<String><Key>Password</Key><Value>DEAD</Value></String></Entry>"))
+         (mk-kp (lambda ((m str) (g str)) -> str (cat "<KeePassFile><Meta>" m "</Meta><Root>" g "</Root></KeePassFile>")))
+         (mk-pw (lambda ((v str)) -> str
+                  (cat "<KeePassFile><Root><Group><Entry>"
+                       "<String><Key>Title</Key><Value>Bank</Value></String>"
+                       "<String><Key>URL</Key><Value>https://bank.example</Value></String>"
+                       "<String><Key>Password</Key><Value>" v "</Value></String></Entry></Group></Root></KeePassFile>")))
+         (rb-u "RB1111111111111111111A==")
+         (rb-m (cat "<RecycleBinUUID>" rb-u "</RecycleBinUUID>"))
+         (ok0 (lambda ((x str)) -> bool
+                (let ((r (vimp/vlt-import-keepass-xml x 5000))) (and (res/ok-p r) (fx= (len (res/ok-val r)) 0)))))
+         (ok1 (lambda ((x str) (want str)) -> bool
+                (let ((r (vimp/vlt-import-keepass-xml x 5000)))
+                  (and (res/ok-p r) (fx= (len (res/ok-val r)) 1)
+                       (equal (abi/vaultplainentry-secret (car (res/ok-val r))) want)))))
+         (errp (lambda ((x str)) -> bool (res/err-p (vimp/vlt-import-keepass-xml x 5000))))
+         ;; All KeePass CDATA scan sites (RecycleBin, History, Entry, String, Key, Value, UUID):
+         (c1 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><UUID>" rb-u "</UUID><Notes><![CDATA[</Group>]]></Notes>" e-del "</Group>"))))
+         (c2 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><Notes><![CDATA[memo]]></Notes><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (c3 (funcall ok1 (cat "<KeePassFile><Root><Group><Entry>"
+                               "<String><Key>Title</Key><Value>Live</Value></String>"
+                               "<String><Key>URL</Key><Value>https://live.example</Value></String>"
+                               "<String><Key>Password</Key><Value>LIVE_PW</Value></String>"
+                               "<History><Entry><String><Key>Notes</Key><Value><![CDATA[</History>]]></Value></String></Entry>"
+                               e-del "</History></Entry></Group></Root></KeePassFile>") "LIVE_PW"))
+         (c4 (funcall ok0 (funcall mk-kp "" (cat "<Group><Notes><![CDATA[" e-del "]]></Notes></Group>"))))
+         (c5 (funcall errp (cat "<KeePassFile><Root><Group><Entry>"
+                                "<String><Key>Title</Key><Value>Bank</Value></String>"
+                                "<String><Key>URL</Key><Value>https://bank.example</Value></String>"
+                                "<String><Key>Notes</Key><Value><![CDATA[</Value></String><String><Key>Password</Key><Value>SPOOF</Value></String>]]></Value></String>"
+                                "</Entry></Group></Root></KeePassFile>")))
+         (c6 (funcall ok1 (funcall mk-pw "<![CDATA[pw</Value>end]]>") "pw</Value>end"))
+         (c7 (funcall ok1 (cat "<KeePassFile><Root><Group><Entry>"
+                               "<String><Key>Title</Key><Value>B</Value></String>"
+                               "<String><Key>URL</Key><Value>https://b.example</Value></String>"
+                               "<String><Key>Password</Key><![CDATA[<Value>FAKE</Value>]]><Value>REAL</Value></String>"
+                               "</Entry></Group></Root></KeePassFile>") "REAL"))
+         (c8 (funcall errp (cat "<KeePassFile><Root><Group><Entry>"
+                                "<String><Key>Title</Key><Value>B</Value></String>"
+                                "<String><Key>URL</Key><Value>https://b.example</Value></String>"
+                                "<![CDATA[<String><Key>Password</Key><Value>SPOOF</Value></String>]]>"
+                                "</Entry></Group></Root></KeePassFile>")))
+         (c9 (funcall ok1 (cat "<KeePassFile><Root><Group><Entry>"
+                               "<String><Key>Title</Key><Value>B</Value></String>"
+                               "<String><Key>URL</Key><Value>https://b.example</Value></String>"
+                               "<String><Key>Notes</Key><![CDATA[<Key>Password</Key>]]><Value>N</Value></String>"
+                               "<String><Key>Password</Key><Value>REAL</Value></String>"
+                               "</Entry></Group></Root></KeePassFile>") "REAL"))
+         (c10 (funcall ok1 (cat "<KeePassFile><Root><Group><Entry>"
+                                "<String><Key>Title</Key><Value>B</Value></String>"
+                                "<String><Key>URL</Key><Value>https://b.example</Value></String>"
+                                "<String><![CDATA[<Value>]]><Key>Password</Key><Value>REAL</Value></String>"
+                                "</Entry></Group></Root></KeePassFile>") "REAL"))
+         (c11 (funcall ok1 (funcall mk-kp rb-m
+                             (cat "<Group><UUID>LIVE11111111111111111A==</UUID>"
+                                  "<Notes><![CDATA[<Group><UUID>" rb-u "</UUID>]]></Notes>" e-live "</Group>")) "LIVE_PW"))
+         (c12 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><Name><![CDATA[<Group>]]></Name><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (c13 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><Name><![CDATA[<Entry>]]></Name><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (c14 (funcall ok1 (funcall mk-kp rb-m
+                             (cat "<Group><Notes><![CDATA[<UUID>" rb-u "</UUID>]]></Notes>"
+                                  "<UUID>LIVE11111111111111111A==</UUID>" e-live "</Group>")) "LIVE_PW"))
+         (c15 (funcall ok0 (funcall mk-kp (cat "<DatabaseName><![CDATA[<RecycleBinUUID>DECOY</RecycleBinUUID>]]></DatabaseName>" rb-m)
+                             (cat "<Group><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (c16 (funcall ok1 (cat "<KeePassFile><Root><Group><Entry>"
+                                "<String><Key>Title</Key><Value>Live</Value></String>"
+                                "<String><Key>URL</Key><Value>https://live.example</Value></String>"
+                                "<String><Key>Notes</Key><Value><![CDATA[<History>]]></Value></String>"
+                                "<String><Key>Password</Key><Value>LIVE_PW</Value></String></Entry></Group></Root></KeePassFile>") "LIVE_PW"))
+         (c17 (funcall ok0 (funcall mk-kp "<RecycleBinUUID><![CDATA[RB</UUID></RecycleBinUUID>]]></RecycleBinUUID>"
+                             (cat "<Group><UUID><![CDATA[RB</UUID></RecycleBinUUID>]]></UUID>" e-del "</Group>"))))
+         (s1 (chk st (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17)
+                  "KeePass XML CDATA tag-smuggling regressions across all 14 scan sites"))
+         ;; Canonical Recycle Bin UUID spellings: CDATA, entity, whitespace, <UUID >/<UUID attr>, mixed, prefix tag.
+         (u1 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><UUID><![CDATA[" rb-u "]]></UUID>" e-del "</Group>"))))
+         (u2 (funcall ok0 (funcall mk-kp (cat "<RecycleBinUUID><![CDATA[" rb-u "]]></RecycleBinUUID>")
+                            (cat "<Group><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (u3 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><UUID>RB1111111111111111111A&#61;&#61;</UUID>" e-del "</Group>"))))
+         (u4 (funcall ok0 (funcall mk-kp "<RecycleBinUUID>RB1111111111111111111A&#61;&#61;</RecycleBinUUID>"
+                            (cat "<Group><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (u5 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><UUID>  " rb-u " \n </UUID>" e-del "</Group>"))))
+         (u6 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><UUID >" rb-u "</UUID>" e-del "</Group>"))))
+         (u7 (funcall ok0 (funcall mk-kp "<RecycleBinUUID >RB1111111111111111111A==</RecycleBinUUID>"
+                            (cat "<Group><UUID id=\"1\">RB1111111111111111111A<![CDATA[=]]>&#61;</UUID>" e-del "</Group>"))))
+         (u8 (funcall ok0 (funcall mk-kp rb-m (cat "<Group><GroupName>Trash</GroupName><UUIDx>NO</UUIDx><UUID>" rb-u "</UUID>" e-del "</Group>"))))
+         (s2 (chk s1 (and u1 u2 u3 u4 u5 u6 u7 u8)
+                  "KeePass Recycle Bin UUID canonicalization (CDATA, entity, whitespace, <UUID >, mixed, prefix tag)"))
+         ;; Mixed/split CDATA values and XML processing-instruction stripping:
+         (v1 (funcall ok1 (funcall mk-pw "a<![CDATA[b]]>c") "abc"))
+         (v2 (funcall ok1 (funcall mk-pw "<![CDATA[a]]]]><![CDATA[>b]]>") "a]]>b"))
+         (v3 (funcall ok1 (funcall mk-pw "<![CDATA[a]]><![CDATA[b]]>") "ab"))
+         (v4 (funcall ok1 (funcall mk-pw " <![CDATA[pw]]> ") " pw "))
+         (v5 (funcall ok1 (funcall mk-pw "a&amp;<![CDATA[&amp;]]>b") "a&&amp;b"))
+         (p1 (funcall ok0 (cat "<?xml version=\"1.0\"?><KeePassFile><Root><Group><?pi " e-del "?></Group></Root></KeePassFile>")))
+         (p2 (funcall errp "<?pi unclosed<KeePassFile></KeePassFile>"))
+         (p3 (funcall ok1 (funcall mk-pw "<![CDATA[<?pi keep?>]]>") "<?pi keep?>"))
+         (p4 (funcall errp "<!-- unclosed<KeePassFile></KeePassFile>"))
+         (p5 (funcall errp "<![CDATA[unclosed<KeePassFile></KeePassFile>")))
+    (chk s2 (and v1 v2 v3 v4 v5 p1 p2 p3 p4 p5)
+         "KeePass mixed/split CDATA value concatenation & XML processing-instruction stripping")))
+
 (def- has-flag-p ((args (list str)) (f str)) -> bool
   (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
 
@@ -816,8 +923,9 @@
          (t6 (run-v2-store-and-relay-tests t5))
          (t7 (run-pq-hybrid-tests t6))
          (t8 (run-r3-core-regressions t7))
-         (pass (car t8))
-         (fail (cdr t8)))
+         (t9 (run-keepass-cdata-regressions t8))
+         (pass (car t9))
+         (fail (cdr t9)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
