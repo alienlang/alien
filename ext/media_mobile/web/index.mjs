@@ -2,11 +2,11 @@
  * Alien Mobile Media Web / Wasm32 SDK (Wave 12).
  *
  * - Zero host imports verified on WebAssembly.Module.imports(mod).
- * - Exact 22-export (decode-only), legacy 27-export (W12 full), or 28-export (W13 full) allowlist verified.
+ * - Exact 22-export (decode-only), 27-export (W12 full rebuilt with alien_gc_stats), or 28-export (W13 full) allowlist verified with kind checking (older pre-alien_gc_stats binaries fail closed and must be rebuilt).
  * - Calls alien_lib_init() once at startup.
  * - Pre-allocates fixed 16 MiB input + 16 MiB output + metadata exchange buffers once via alien_wasm_alloc.
  * - Normalizes all i32 pointers with >>> 0 and reacquires views over exports.memory.buffer after every Wasm call.
- * - Poisons and discards the Wasm instance on BOTH WebAssembly.RuntimeError AND any 0 trap sentinel return.
+ * - Poisons and discards the Wasm instance on BOTH WebAssembly.RuntimeError AND any trap sentinel return (0 on operational exports, -8 on amm_wasm_last_error_copy).
  */
 
 export const AMM_OK = 0;
@@ -172,37 +172,50 @@ export function encodeWireLimits(limits = {}) {
   return buf;
 }
 
+const DECODE_EXPORT_SET = new Set(DECODE_EXPORTS);
+const FULL_W12_EXPORT_SET = new Set(FULL_W12_EXPORTS);
+const FULL_EXPORT_SET = new Set(FULL_EXPORTS);
+
+function matchesExactExports(exps, targetSet) {
+  if (exps.length !== targetSet.size) return false;
+  const seen = new Set();
+  for (let i = 0; i < exps.length; i++) {
+    const exp = exps[i];
+    const expectedKind = exp.name === 'memory' ? 'memory' : 'function';
+    if (exp.kind !== expectedKind || !targetSet.has(exp.name) || seen.has(exp.name)) {
+      return false;
+    }
+    seen.add(exp.name);
+  }
+  return seen.size === targetSet.size;
+}
+
 function verifyExactExports(mod, expectedProfile) {
-  const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
-  const decodeSet = [...DECODE_EXPORTS].sort();
-  const fullW12Set = [...FULL_W12_EXPORTS].sort();
-  const fullSet = [...FULL_EXPORTS].sort();
-  const matches = (target) =>
-    actual.length === target.length && actual.every((name, idx) => name === target[idx]);
+  const exps = WebAssembly.Module.exports(mod);
 
   if (expectedProfile === 0) {
-    if (!matches(decodeSet)) {
+    if (!matchesExactExports(exps, DECODE_EXPORT_SET)) {
       throw new AlienMediaError(
         AMM_ERR_INVALID_ARG,
-        `decode wasm export allowlist mismatch (got ${actual.length}, expected ${decodeSet.length})`,
+        `decode wasm export allowlist mismatch (got ${exps.length}, expected ${DECODE_EXPORT_SET.size})`,
       );
     }
     return 0;
   }
   if (expectedProfile === 1) {
-    if (!matches(fullSet) && !matches(fullW12Set)) {
+    if (!matchesExactExports(exps, FULL_EXPORT_SET) && !matchesExactExports(exps, FULL_W12_EXPORT_SET)) {
       throw new AlienMediaError(
         AMM_ERR_INVALID_ARG,
-        `full wasm export allowlist mismatch (got ${actual.length}, expected ${fullW12Set.length} or ${fullSet.length})`,
+        `full wasm export allowlist mismatch (got ${exps.length}, expected ${FULL_W12_EXPORT_SET.size} or ${FULL_EXPORT_SET.size})`,
       );
     }
     return 1;
   }
-  if (matches(decodeSet)) return 0;
-  if (matches(fullSet) || matches(fullW12Set)) return 1;
+  if (matchesExactExports(exps, DECODE_EXPORT_SET)) return 0;
+  if (matchesExactExports(exps, FULL_EXPORT_SET) || matchesExactExports(exps, FULL_W12_EXPORT_SET)) return 1;
   throw new AlienMediaError(
     AMM_ERR_INVALID_ARG,
-    `wasm export allowlist mismatch (got ${actual.length} exports; expected ${decodeSet.length} decode, ${fullW12Set.length} W12 full, or ${fullSet.length} W13 full)`,
+    `wasm export allowlist mismatch (got ${exps.length} exports; expected ${DECODE_EXPORT_SET.size} decode, ${FULL_W12_EXPORT_SET.size} W12 full, or ${FULL_EXPORT_SET.size} W13 full)`,
   );
 }
 
@@ -364,8 +377,11 @@ export class AlienMediaWasm {
     } catch (err) {
       this._poison(`amm: amm_wasm_last_error_copy threw: ${err?.message ?? String(err)}`);
     }
+    if (copiedRaw === BigInt(-AMM_ERR_TRAPPED) || copiedRaw === -AMM_ERR_TRAPPED) {
+      this._poison('amm: amm_wasm_last_error_copy returned -8 trap sentinel');
+    }
     if (copiedRaw === 0n || copiedRaw === 0) {
-      this._poison('amm: amm_wasm_last_error_copy returned 0 trap sentinel for non-empty error');
+      this._poison('amm: amm_wasm_last_error_copy returned 0 bytes for non-empty error');
     }
     const copied = Number(copiedRaw);
     if (!Number.isSafeInteger(copied) || copied < 0 || copied > cap) {
