@@ -820,30 +820,28 @@
                    (st2 (cdr (erl/emit-op (cdr em) line))))
               (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
 
-  ;; Lowers a 16-bit column sum as Stage 1 + Stage 2 128-bit split-row PTX launches (+ CAST when 16-bit out).
+  ;; Lowers a 16-bit column sum as ONE single-kernel Last-CTA 128-bit PTX launch (pk-cs-1k) with a
+  ;; zero-initialized f32 workspace (+ CAST when 16-bit out), capturing cleanly in CUDA Graphs.
   (def- lower-colsum-pk! ((sess rt/RtSession) (m prw/ColsumMatch) (st erl/LowerState) (key (pair i64 i64)))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((rk1 (ensure-wired-ptx! sess st (prw/colsum-s1-key m) (prw/colsum-s1-ptx m) 256)))
-      (if (not (eq (car rk1) 'ok))
-        rk1
-        (let ((rk2 (ensure-wired-ptx! sess (cdr (cdr rk1)) (prw/colsum-s2-key) (prw/colsum-s2-ptx) 512)))
-          (if (not (eq (car rk2) 'ok))
-            rk2
-            (let ((rx (lower-node! sess (prw/colsummatch-x m) (cdr (cdr rk2)))))
-              (if (eq (car rx) 'err)
-                rx
-                (let* ((cols (prw/colsummatch-cols m))
-                       (ep (erl/emit-op (cdr (cdr rx)) (cat "ALLOC f32 " (str (fx* (prw/colsum-splits m) cols)) " UNINIT")))
-                       (eo (erl/emit-op (cdr ep) (cat "ALLOC f32 " (str cols) " UNINIT")))
-                       (l1 (erc/fmt-cuda-launch (car (cdr rk1)) (prw/colsum-s1-grid m) '(256 1 1)
-                                                (prw/colsum-s1-args m (car (cdr rx)) (car ep))))
-                       (l2 (erc/fmt-cuda-launch (car (cdr rk2)) (prw/colsum-s2-grid m) '(512 1 1)
-                                                (prw/colsum-s2-args m (car ep) (car eo))))
-                       (st2 (cdr (erl/emit-op (cdr (erl/emit-op (cdr eo) l1)) l2))))
-                  (if (eq (prw/colsummatch-out-dt m) 'f32)
-                    (cons 'ok (cons (car eo) (erl/memo-put st2 key (car eo))))
-                    (let ((ec (erl/emit-op st2 (cat "CAST " (str (prw/colsummatch-out-dt m)) " " (car eo)))))
-                      (cons 'ok (cons (car ec) (erl/memo-put (cdr ec) key (car ec))))))))))))))
+    (let* ((blk (prw/colsum-1k-block))
+           (rk (ensure-wired-ptx! sess st (prw/colsum-1k-key m) (prw/colsum-1k-ptx m) (car blk))))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((rx (lower-node! sess (prw/colsummatch-x m) (cdr (cdr rk)))))
+          (if (eq (car rx) 'err)
+            rx
+            (let* ((cols (prw/colsummatch-cols m))
+                   (ep (erl/emit-op (cdr (cdr rx))
+                                    (cat "FILL f32 " (str (prw/colsum-1k-part-elems m)) " 0.0")))
+                   (eo (erl/emit-op (cdr ep) (cat "ALLOC f32 " (str cols) " UNINIT")))
+                   (l1 (erc/fmt-cuda-launch (car (cdr rk)) (prw/colsum-1k-grid m) blk
+                                            (prw/colsum-1k-args m (car (cdr rx)) (car ep) (car eo))))
+                   (st2 (cdr (erl/emit-op (cdr eo) l1))))
+              (if (eq (prw/colsummatch-out-dt m) 'f32)
+                (cons 'ok (cons (car eo) (erl/memo-put st2 key (car eo))))
+                (let ((ec (erl/emit-op st2 (cat "CAST " (str (prw/colsummatch-out-dt m)) " " (car eo)))))
+                  (cons 'ok (cons (car ec) (erl/memo-put (cdr ec) key (car ec))))))))))))
 
   ;; Lowers one LayerNorm dw (+ optional paired db) match as Stage 1 + Stage 2 128-bit split-row PTX launches.
   (def- lower-dwdb-one! ((sess rt/RtSession) (m prw/DwdbMatch) (st erl/LowerState)) -> (pair sym any)
