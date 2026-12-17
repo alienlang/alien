@@ -124,8 +124,10 @@
 
 ;; Pure-Alien ELF64 symtab parser returning `#(def-global-map undef-rt-list all-rt-hidden-bool)`.
 (def- elf-find-symtab ((b str) (shoff i64) (shnum i64) (i i64)) -> i64
-  (if (fx>= i shnum) -1
-    (if (fx= (u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) 2) i (elf-find-symtab b shoff shnum (fx+ i 1)))))
+  (cond
+    ((fx>= i shnum) -1)
+    ((fx= (u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) 2) i)
+    (t (elf-find-symtab b shoff shnum (fx+ i 1)))))
 
 (def- elf-scan-loop ((b str) (soff i64) (esz i64) (stroff i64) (strend i64) (i i64) (n i64) (defs (map str bool)) (und (list str)) (hid bool)) -> (vec any)
   (if (fx>= i n)
@@ -1171,6 +1173,64 @@
       (if (equal nm ".rela.eh_frame") (fx/ (u64 b (fx+ h 32)) 24)
         (elf-eh-fde-loop b sho shn str-off (fx+ i 1))))))
 
+;; Regression test: --lib-shared-rt + --emit-lib-rt --rt-from with builtin closures (rt_clo_*), maps (rt_hash_seed),
+;; AArch64 adrp-lbl data references, and Apple iOS implied --lib (without passing explicit --lib).
+(def- test-shared-rt-bclo-map-ios ((alien str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (src (cat wd "/m_clo_map.aln"))
+         (_w (write-file src
+               (cat "(def call1 ((f (fn (str) i64)) (s str)) -> i64 (funcall f s))\n"
+                    "(def call-not ((f (fn (bool) bool)) (x bool)) -> bool (funcall f x))\n"
+                    "(def clo-and-map ((n i64) (s str)) -> i64\n"
+                    "  (let* ((m (put (put (map) \"k\" n) s (call1 string-length s)))\n"
+                    "         (sum (apply + (list (get m \"k\") (get m s) 10)))\n"
+                    "         (neg (if (call-not not nil) 1 0)))\n"
+                    "    (fx+ sum neg)))\n"
+                    "(export-c \"clo_and_map\" clo-and-map ((n i64) (s c-str)) -> i64 :on-error -77)\n")))
+         (ox (cat wd "/cm_x64.o")) (rx (cat wd "/cm_rt_x64.o"))
+         (oa (cat wd "/cm_a64.o")) (ra (cat wd "/cm_rt_a64.o"))
+         (oi (cat wd "/cm_ios.o")) (ri (cat wd "/cm_rt_ios.o"))
+         (cx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--lib-shared-rt" "-O2" "--lib-prefix" "cm_" "--file" src "--out-obj" ox) ""))
+         (crx (if (fx= (at cx 0) 0) (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--rt-from" ox "--out-obj" rx) "") (vec 1 "" (at cx 2))))
+         (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--lib-shared-rt" "-O2" "--lib-prefix" "cm_" "--file" src "--out-obj" oa) ""))
+         (cra (if (fx= (at ca 0) 0) (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--emit-lib-rt" "--rt-from" oa "--out-obj" ra) "") (vec 1 "" (at ca 2))))
+         (ci (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib-shared-rt" "-O2" "--lib-prefix" "cm_" "--file" src "--out-obj" oi) ""))
+         (cri (if (fx= (at ci 0) 0) (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--emit-lib-rt" "--rt-from" oi "--out-obj" ri) "") (vec 1 "" (at ci 2))))
+         (a-ok (and (fx= (at ca 0) 0) (fx= (at cra 0) 0)
+                    (let ((ms (parse-obj-syms oa nil)) (rs (parse-obj-syms ra nil)))
+                      (and (has (at rs 0) "rt_clo_string_length") (has (at rs 0) "rt_clo_add") (has (at rs 0) "rt_clo_not")
+                           (equal (first-missing (at ms 1) (at rs 0)) "")))))
+         (i-ok (and (fx= (at ci 0) 0) (fx= (at cri 0) 0)
+                    (let ((ms (parse-obj-syms oi t)) (rs (parse-obj-syms ri t)))
+                      (and (has (at rs 0) "rt_clo_string_length") (has (at rs 0) "rt_clo_add") (has (at rs 0) "rt_clo_not")
+                           (equal (first-missing (at ms 1) (at rs 0)) "")))))
+         (f1 (->> f0
+               (chk (and (fx= (at cx 0) 0) (fx= (at crx 0) 0))
+                 "x86-64 --lib-shared-rt + --rt-from compiles builtin closures (rt_clo_*) and map hashing (rt_hash_seed)"
+                 (cat (at cx 2) (at crx 2)))
+               (chk a-ok "aarch64-linux --lib-shared-rt + --rt-from resolves adrp-lbl rt_clo_* symbols cleanly"
+                 (cat (at ca 2) (at cra 2)))
+               (chk i-ok "aarch64-apple-ios implied --lib works with --lib-shared-rt/--emit-lib-rt and resolves rt_clo_* cleanly"
+                 (cat (at ci 2) (at cri 2))))))
+    (if (and (stringp cc) (fx= (at cx 0) 0) (fx= (at crx 0) 0))
+      (let* ((hc (cat wd "/host_cm.c")) (he (cat wd "/host_cm_exe"))
+             (_wh (write-file hc
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int32_t cm_alien_lib_thread_detach(void);\n"
+                         "extern int32_t cm_alien_lib_shutdown(void);\n"
+                         "extern const char *cm_alien_last_error(void);\n"
+                         "extern int64_t clo_and_map(int64_t n, const char *s);\n"
+                         "int main(void) {\n"
+                         "  if (clo_and_map(100, \"hello\") != 116 || cm_alien_last_error() != NULL) return 1;\n"
+                         "  if (cm_alien_lib_thread_detach() != 0 || cm_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"SHARED_RT_BCLO_MAP_OK\\n\"); return 0;\n}\n")))
+             (cl (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" hc ox rx "-o" he) ""))
+             (rl (if (fx= (at cl 0) 0) (sh/exec-cmd (list he) "") (vec 1 "" (at cl 2)))))
+        (chk (and (fx= (at cl 0) 0) (fx= (at rl 0) 0) (s/contains (at rl 1) "SHARED_RT_BCLO_MAP_OK"))
+          "x86-64 live C host executes --lib-shared-rt builtin closures (rt_clo_*) + map hashing (rt_hash_seed)"
+          (cat (at cl 2) (at rl 1) (at rl 2)) f1))
+      f1)))
+
 ;; Verify a 256-function `--lib-shared-rt` module emits full `.eh_frame` FDE coverage (`>= 256` FDEs).
 (def- test-large-shared-eh ((alien str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((sp (cat wd "/many256.aln")) (op (cat wd "/many256.o"))
@@ -1181,9 +1241,10 @@
                         (str-off (u64 b (fx+ sho (fx+ (fx* strx 64) 24)))))
                    (elf-eh-fde-loop b sho shn str-off 0))
                  0)))
-    (chk (and (fx= (at c1 0) 0) (fx>= fdes 256))
-      (cat "x86-64 256-export --lib-shared-rt module emits O(F log F) .eh_frame with " (str fdes) " FDEs (>= 256)")
-      (cat "fdes=" (str fdes) " " (at c1 2)) f0)))
+    (test-shared-rt-bclo-map-ios alien wd
+      (chk (and (fx= (at c1 0) 0) (fx>= fdes 256))
+        (cat "x86-64 256-export --lib-shared-rt module emits O(F log F) .eh_frame with " (str fdes) " FDEs (>= 256)")
+        (cat "fdes=" (str fdes) " " (at c1 2)) f0))))
 
 ;; Encode an unsigned little-endian `n`-byte integer as a byte string.
 (def- wr-le ((v i64) (n i64) (acc str)) -> str

@@ -350,6 +350,16 @@
     (assert-err "pa-block-table-flat negative max-blocks" (cpa/pa-block-table-flat nil -1))
     (let ((rsm (xa-try (lambda () (cpa/pa-slot-mapping (list (list 0) (list 1)) (list 0) 16)))))
       (assert-true "pa-slot-mapping mismatched lengths errors" (not (eq (at rsm 0) 'ok))))
+    ;; ext/ml/rt_cuda_paged_attn.h: RT_PA_REDUCE_PTX and rt_pa_emit_merge must use 64-bit tmp/mp/lp offsets (no 32-bit NP*D wrap).
+    (let ((pa-hdr (read-file "ext/ml/rt_cuda_paged_attn.h")))
+      (assert-true "RT_PA_REDUCE_PTX uses 64-bit %rdbase"
+                   (fx>= (string-find pa-hdr "mul.wide.u32 %rdbase, %row, %np;" 0) 0))
+      (assert-true "RT_PA_REDUCE_PTX has no 32-bit %base wrap"
+                   (fx< (string-find pa-hdr "mul.lo.u32 %base, %row, %np;" 0) 0))
+      (assert-true "rt_pa_emit_merge uses 64-bit mul.wide.u32 for tmp/mp/lp"
+                   (fx>= (string-find pa-hdr "mul.wide.u32 %%rdt, %%t0, %%np;" 0) 0))
+      (assert-true "rt_pa_emit_merge has no 32-bit mad.lo.u32 wrap"
+                   (fx< (string-find pa-hdr "mad.lo.u32 %%t0, %%t0, %%np, %%pidx;" 0) 0)))
     (assert-handles! "after test-cuda-paged-attn!" sess-sock 0)
     (print "  [PASS] cuda_paged_attn.aln")))
 

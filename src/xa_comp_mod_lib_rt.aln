@@ -67,42 +67,50 @@
 
 ;; True when all parameters of export `d` fit in registers (zero stack-passed args) for `isa` and `win64-p`.
 (def- xa-lrt-reg-args-only-p (ps isa win64-p gi fi)
-  (if (null ps) t (let* ((fty (xa-be-x64-param-fty (car ps))) (is-fp (or (equal fty "f64") (equal fty "f32")))) (cond
-        ((or (equal fty "c-str") (equal fty "c-bytes") (equal fty "c-mut-bytes") (equal fty "c-ptr") (equal fty "val") (equal fty "any")) nil) (win64-p
-         (if (fx>= (fx+ gi fi) 4) nil (xa-lrt-reg-args-only-p (cdr ps) isa t (fx+ gi 1) fi))) ((equal isa "x86-64") (if is-fp
-           (if (fx>= fi 8) nil (xa-lrt-reg-args-only-p (cdr ps) isa nil gi (fx+ fi 1)))
-           (if (fx>= gi 6) nil (xa-lrt-reg-args-only-p (cdr ps) isa nil (fx+ gi 1) fi)))) (t (if is-fp
-           (if (fx>= fi 8) nil (xa-lrt-reg-args-only-p (cdr ps) isa nil gi (fx+ fi 1)))
-           (if (fx>= gi 8) nil (xa-lrt-reg-args-only-p (cdr ps) isa nil (fx+ gi 1) fi))))))))
+  (if (null ps)
+    t
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (is-fp (or (equal fty "f64") (equal fty "f32"))))
+      (cond
+        ((or (equal fty "c-str") (equal fty "c-bytes") (equal fty "c-bytes-view") (equal fty "c-mut-bytes") (equal fty "c-ptr") (equal fty "val") (equal fty "any")) nil)
+        (win64-p (if (fx>= (fx+ gi fi) 4) nil (xa-lrt-reg-args-only-p (cdr ps) isa t (fx+ gi 1) fi)))
+        (is-fp (if (fx>= fi 8) nil (xa-lrt-reg-args-only-p (cdr ps) isa nil gi (fx+ fi 1))))
+        ((fx>= gi (if (equal isa "x86-64") 6 8)) nil)
+        (t (xa-lrt-reg-args-only-p (cdr ps) isa nil (fx+ gi 1) fi))))))
 
 ;; True when an Alien param type `(nty, raw-ty)` is strictly a 61-bit fixnum (`i64`/`fixnum`), so out-of-range always traps.
 (def- xa-lrt-alien-fixnum-param-p (nty raw-ty)
   (or (equal nty 1) (let ((ratom (xa-ffi-raw-type-atom raw-ty))) (or (equal ratom "i64") (equal ratom "fixnum")))))
 
-;; Verify that every 64-bit integer/pointer FFI parameter of export `d` binds to a strict Alien `i64` fixnum parameter.
-(def- xa-lrt-range-params-fixnum-p (ps norm-ps raw-ps)
-  (if (null ps) t (let* ((fty (xa-be-x64-param-fty (car ps))) (nty (if (pairp norm-ps) (car norm-ps) 0))
-           (rty (if (pairp raw-ps) (car raw-ps) nil))
-           (need61 (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))))
-      (if (and need61 (not (xa-lrt-alien-fixnum-param-p nty rty))) nil (xa-lrt-range-params-fixnum-p (cdr ps)
-          (if (pairp norm-ps) (cdr norm-ps) nil) (if (pairp raw-ps) (cdr raw-ps) nil))))))
+;; True when `tag-tail` shifts register `reg` by 3 (`shl-ri reg 3` on x64, `ubfm reg reg 61 60` on a64).
+(def- xa-lrt-tag-tail-shifts-reg-p (xs reg isa)
+  (cond
+    ((null xs) nil)
+    ((let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+       (if (equal isa "x86-64")
+         (and (equal op 34) (equal (nth 1 ins) reg) (equal (nth 2 ins) 3))
+         (and (eq op 'ubfm) (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) 61) (equal (nth 4 ins) 60)))) t)
+    (t (xa-lrt-tag-tail-shifts-reg-p (cdr xs) reg isa))))
 
-;; True when export `d` has at least one 64-bit integer/pointer FFI parameter (`i64`/`int`/`u64`/`c-ptr`).
-(def- xa-lrt-has-64-int-param-p (ps)
-  (cond ((null ps) nil) ((let ((fty (xa-be-x64-param-fty (car ps))))
-       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))) t) (t (xa-lrt-has-64-int-param-p (cdr ps)))))
+;; Walk `ps`: when `chk-p` is nil return t iff any 64-bit param is shifted in `tag-tail`; when `chk-p` is t verify every such param is Alien `i64`/`fixnum`.
+(def- xa-lrt-scan-64-params (ps norm-ps raw-ps gi tag-tail isa win64-p chk-p)
+  (if (null ps)
+    chk-p
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (ngi (if (or (equal fty "f64") (equal fty "f32")) gi (fx+ gi 1)))
+           (dst (if (equal isa "x86-64") (nth gi (if win64-p '(1 2 8 9) '(7 6 2 1 8 9))) gi))
+           (hit (and (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))
+                     (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa))))
+      (cond
+        ((and hit (not chk-p)) t)
+        ((and hit (not (xa-lrt-alien-fixnum-param-p (if (pairp norm-ps) (car norm-ps) 0) (if (pairp raw-ps) (car raw-ps) nil)))) nil)
+        (t (xa-lrt-scan-64-params (cdr ps) (if (pairp norm-ps) (cdr norm-ps) nil)
+             (if (pairp raw-ps) (cdr raw-ps) nil) ngi tag-tail isa win64-p chk-p))))))
 
-;; True when tagging instruction list `xs` shifts any integer parameter by 3 (`shl-ri 3` on x64, `ubfm ... 61 60` on a64).
-(def- xa-lrt-tag-tail-shifts-fix-p (xs isa)
-  (cond ((null xs) nil) ((let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))) (if (equal isa "x86-64")
-         (and (equal op 34) (equal (nth 2 ins) 3)) (and (eq op 'ubfm) (equal (nth 3 ins) 61) (equal (nth 4 ins) 60)))) t)
-    (t (xa-lrt-tag-tail-shifts-fix-p (cdr xs) isa))))
-
-;; True when `entry-body` of export `d` performs 61-bit fixnum range checking (handles coalesced x64 and AArch64 guards).
-(def- xa-lrt-has-64-range-chk-p (d entry-body slow-lbl isa)
-  (let ((n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0))) (and (xa-lrt-has-64-int-param-p (xa-ffi-exp-params d)) (fx> n-br 0)
-         (or (xa-lrt-tag-tail-shifts-fix-p (xa-lrt-entry-tag-tail entry-body slow-lbl) isa)
-             (fx> n-br 1)))))
+;; True when `entry-body` of export `d` performs 61-bit fixnum range checking on at least one tagged 64-bit integer param.
+(def- xa-lrt-has-64-range-chk-p (d entry-body slow-lbl isa win64-p)
+  (and (fx> (xa-lrt-count-slow-branches entry-body slow-lbl 0) 0)
+       (xa-lrt-scan-64-params (xa-ffi-exp-params d) nil nil 0 (xa-lrt-entry-tag-tail entry-body slow-lbl) isa win64-p nil)))
 
 ;; True when `entry-body` of export `d` makes zero calls/indirect jumps, has no forbidden refs, and only branches to local defs / `slow-lbl` / `fast-lbl`.
 (def- xa-lrt-entry-clean-loop (xs allow-defs isa)
@@ -135,16 +143,16 @@
       ((not (xa-lrt-reg-args-only-p ps isa win64-p 0 0)) nil) ((or (null entry-body) (null fast-body)) nil)
       ((fx<= (xa-lrt-count-slow-branches entry-body slow-lbl 0) 0) nil)
       ((not (xa-lrt-entry-clean-p entry-body fast-lbl slow-lbl isa)) nil) ((not (xa-lrt-tag-tail-pure-p tag-tail isa)) nil)
-      ((not (xa-lrt-fast-clean-p fast-body bail-lbl isa)) nil) ((not (xa-lrt-has-64-range-chk-p d entry-body slow-lbl isa)) t) (t
+      ((not (xa-lrt-fast-clean-p fast-body bail-lbl isa)) nil) ((not (xa-lrt-has-64-range-chk-p d entry-body slow-lbl isa win64-p)) t) (t
        (let* ((afn (string-downcase (str (xa-ffi-exp-alien-fn d)))) (tt (xa-cmod-typtbl cmod)) (ftypes (if (pairp tt) (car tt) nil))
               (stypes (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) nil)) (ft (if (null ftypes) nil (xa-sb-get-val afn ftypes)))
               (norm-ps (if (pairp ft) (car ft) nil)) (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
-              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-range-params-fixnum-p ps norm-ps raw-ps))))))
+              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-scan-64-params ps norm-ps raw-ps 0 tag-tail isa win64-p t))))))
 
 ;; True when any export in `exps` performs a 61-bit range check requiring per-thread overflow error reporting.
-(def- xa-lrt-any-rng-p (exps exp-map isa)
+(def- xa-lrt-any-rng-p (exps exp-map isa win64-p)
   (cond ((null exps) nil) ((let* ((d (car exps)) (cs (xa-ffi-exp-c-sym d)))
-       (xa-lrt-has-64-range-chk-p d (get exp-map cs) (xa-be-leaf-slow-lbl cs) isa)) t) (t (xa-lrt-any-rng-p (cdr exps) exp-map isa))))
+       (xa-lrt-has-64-range-chk-p d (get exp-map cs) (xa-be-leaf-slow-lbl cs) isa win64-p)) t) (t (xa-lrt-any-rng-p (cdr exps) exp-map isa win64-p))))
 
 ;; Verify every export in `exps` satisfies `xa-lrt-exp-pure-leaf-p` in O(E) using `exp-map`.
 (def- xa-lrt-all-exps-pure-leaf-p (exps cmod exp-map isa win64-p)
@@ -179,28 +187,42 @@
 
 ;; Emit x86-64 error return sequence (popping frame or adjusting Win64 rsp) for `ret-ty` and `on-err`.
 (def- xa-lrt-x64-ret-err (ret-ty on-err win64-p acc)
-  (let* ((v (if (numberp on-err) on-err 0)) (a1 (cond ((equal ret-ty "void") acc)
-               ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(168 0 0) acc)) ((= v 0) (cons '(27 0 0) acc))
-               (t (cons (list 4 0 v) acc)))) (a2 (cons (if win64-p '(11 4 40) '(19 5)) a1))) (cons '(21) a2)))
+  (let ((v (if (numberp on-err) on-err 0)))
+    (->>
+      (cond ((equal ret-ty "void") acc)
+((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(168 0 0) acc)) ((= v 0) (cons '(27 0 0) acc))
+(t (cons (list 4 0 v) acc)))
+      (cons (if win64-p '(11 4 40) '(19 5)))
+      (cons '(21)))))
 
-;; Emit x86-64 61-bit range checks for tagged-fixnum `i64`/`u64`/`c-ptr` params, branching to `ovf-lbl`.
-(def- xa-lrt-x64-range-chks (ps gi win64-p ovf-lbl acc)
-  (if (null ps) acc (let* ((fty (xa-be-x64-param-fty (car ps))) (is-fp (or (equal fty "f64") (equal fty "f32")))
-           (reg (nth gi (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))) (ngi (if (and is-fp (not win64-p)) gi (fx+ gi 1)))) (cond
-        ((or (equal fty "i64") (equal fty "int")) (xa-lrt-x64-range-chks (cdr ps) ngi win64-p ovf-lbl
+;; Emit x86-64 61-bit range checks ONLY for 64-bit integer params whose tag-tail shifts their destination GPR by 3.
+(def- xa-lrt-x64-range-chks (ps pos gi win64-p tag-tail ovf-lbl acc)
+  (if (null ps)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (ngi (if (or (equal fty "f64") (equal fty "f32")) gi (fx+ gi 1)))
+           (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
+           (reg (nth (if win64-p pos gi) regs))
+           (sh (xa-lrt-tag-tail-shifts-reg-p tag-tail (nth gi regs) "x86-64")))
+      (cond
+        ((and sh (or (equal fty "i64") (equal fty "int")))
+         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl
            (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((34 11 3) (36 11 3)))
-                    (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl))))) ((or (equal fty "u64") (equal fty "c-ptr"))
-         (xa-lrt-x64-range-chks (cdr ps) ngi win64-p ovf-lbl (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
-                    (cons (list 5 "ne" ovf-lbl))))) (t (xa-lrt-x64-range-chks (cdr ps) ngi win64-p ovf-lbl acc))))))
+             (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl)))))
+        ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
+         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl
+           (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
+             (cons (list 5 "ne" ovf-lbl)))))
+        (t (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl acc))))))
 
 ;; Emit tiny x86-64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
 (def- xa-lrt-x64-leaf-slow (d entry-body win64-p)
   (let* ((c-sym (xa-ffi-exp-c-sym d)) (fast-lbl (xa-be-leaf-fast-lbl c-sym))
          (slow-lbl (xa-be-leaf-slow-lbl c-sym)) (ovf-lbl (cat ".Lpl_ovf_" c-sym)) (err-lbl (cat ".Lpl_err_" c-sym))
-         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "x86-64")) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
+         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "x86-64" win64-p)) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (if win64-p (list '(12 4 40) (list 0 slow-lbl)) (list '(1 5 4) '(18 5) (list 0 slow-lbl))))
          (a1 (->> a0 (xa-rev-prepend '((9 "rt_leaf_slow_enter") (28 0 0))) (cons (list 5 "ne" err-lbl))))
-         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) 0 win64-p ovf-lbl a1) a1))
+         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) 0 0 win64-p tag-tail ovf-lbl a1) a1))
          (a4 (cons (list 9 fast-lbl) (xa-rev-prepend tag-tail a2))) (a5 (cons '(21) (cons (if win64-p '(11 4 40) '(19 5)) a4)))
          (a6 (if has-rng (->> a5 (cons (list 0 ovf-lbl)) (cons '(9 "rt_pl_set_ovf_err"))) a5)))
     (reverse (xa-lrt-x64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) win64-p (cons (list 0 err-lbl) a6)))))
@@ -353,7 +375,7 @@
 ;; Emit a complete zero-GC x86-64 ELF64 or Win64 COFF `.o` for a pure-leaf `--lib` module.
 (def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map eb-p) (!fs-ro !try)
   (let* ((win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
-         (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps exp-map "x86-64"))
+         (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps exp-map "x86-64" win64-p))
          (life-ir (xa-lrt-x64-leaf-lifecycle lib-pfx has-rng win64-p eb-p))
          (exps-ir (xa-lrt-x64-rewrite-exps exps exp-map win64-p nil)) (ncode (xa-norm-insts (xa-append-fast life-ir exps-ir)))
          (ndata (xa-norm-insts (xa-lrt-x64-leaf-data cmod has-rng eb-p))) (ext-syms (cond ((not has-rng) nil)
@@ -377,27 +399,42 @@
                ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc)))
                (t (xa-be-a64-emit-imm64-onto 0 v acc))))) (cons '(ret) (cons '(ldp-post 29 30 31 2) a1))))
 
-;; Emit AArch64 61-bit range checks for tagged-fixnum `i64`/`u64`/`c-ptr` params, branching to `ovf-lbl`.
-(def- xa-lrt-a64-range-chks (ps gi ovf-lbl acc)
-  (if (null ps) acc (let* ((fty (xa-be-x64-param-fty (car ps))) (is-fp (or (equal fty "f64") (equal fty "f32")))) (cond
-        (is-fp (xa-lrt-a64-range-chks (cdr ps) gi ovf-lbl acc)) ((or (equal fty "i64") (equal fty "int"))
-         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) ovf-lbl
+;; Emit AArch64 61-bit range checks ONLY for 64-bit integer params whose tag-tail shifts `x<gi>` by 3.
+(def- xa-lrt-a64-range-chks (ps gi tag-tail ovf-lbl acc)
+  (if (null ps)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car ps)))
+           (sh (and (not (or (equal fty "f64") (equal fty "f32"))) (xa-lrt-tag-tail-shifts-reg-p tag-tail gi "aarch64"))))
+      (cond
+        ((or (equal fty "f64") (equal fty "f32")) (xa-lrt-a64-range-chks (cdr ps) gi tag-tail ovf-lbl acc))
+        ((and sh (or (equal fty "i64") (equal fty "int")))
+         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl
            (->> acc (cons (list 'sbfm 9 gi 0 60)) (cons (list 'cmp-r 9 gi)) (cons (list 'bcond "ne" ovf-lbl)))))
-        ((or (equal fty "u64") (equal fty "c-ptr")) (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) ovf-lbl
+        ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
+         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl
            (->> acc (cons (list 'ubfm 9 gi 60 63)) (cons (list 'cbnz 9 ovf-lbl)))))
-        (t (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) ovf-lbl acc))))))
+        (t (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl acc))))))
 
 ;; Emit tiny AArch64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
 (def- xa-lrt-a64-leaf-slow (d entry-body)
-  (let* ((c-sym (xa-ffi-exp-c-sym d)) (fast-lbl (xa-be-leaf-fast-lbl c-sym)) (slow-lbl (xa-be-leaf-slow-lbl c-sym))
-         (ovf-lbl (cat ".Lpl_a64_ovf_" c-sym)) (err-lbl (cat ".Lpl_a64_err_" c-sym))
-         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "aarch64")) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
+  (let* ((c-sym (xa-ffi-exp-c-sym d))
+         (fast-lbl (xa-be-leaf-fast-lbl c-sym))
+         (slow-lbl (xa-be-leaf-slow-lbl c-sym))
+         (ovf-lbl (cat ".Lpl_a64_ovf_" c-sym))
+         (err-lbl (cat ".Lpl_a64_err_" c-sym))
+         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "aarch64" nil))
+         (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (list '(mov-rr 29 31) '(stp-pre 29 30 31 -2) (list 'lbl slow-lbl)))
          (a1 (->> a0 (cons '(bl "rt_leaf_slow_enter")) (cons (list 'cbnz 9 err-lbl))))
-         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) 0 ovf-lbl a1) a1)) (a3 (xa-rev-prepend tag-tail a2))
-         (a4 (->> a3 (cons (list 'bl fast-lbl)) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))) (a5 (if has-rng
-               (->> a4 (cons (list 'lbl ovf-lbl)) (cons '(bl "rt_pl_set_ovf_err"))) a4)) (a6 (cons (list 'lbl err-lbl) a5)))
-    (reverse (xa-lrt-a64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) a6))))
+         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) 0 tag-tail ovf-lbl a1) a1))
+         (a3 (xa-rev-prepend tag-tail a2))
+         (a4 (->> a3 (cons (list 'bl fast-lbl)) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))))
+    (->>
+      (if has-rng
+(->> a4 (cons (list 'lbl ovf-lbl)) (cons '(bl "rt_pl_set_ovf_err"))) a4)
+      (cons (list 'lbl err-lbl))
+      (xa-lrt-a64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d))
+      reverse)))
 
 ;; Rewrite AArch64 exports in O(E) using pre-indexed `exp-map`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
 (def- xa-lrt-a64-rewrite-exps (exps exp-map acc)
@@ -541,7 +578,7 @@
 
 ;; Build AArch64 zero-GC pure-leaf IR tuple `(code data bss-sz gdefs bss-lbls dbg ext-syms)` for `xa-obj-a64-build-bundle`.
 (def- xa-lrt-build-a64-pure-leaf-ir (cmod exps lib-pfx exp-map eb-p)
-  (let* ((has-rng (xa-lrt-any-rng-p exps exp-map "aarch64")) (life-ir (xa-lrt-a64-leaf-lifecycle lib-pfx has-rng eb-p))
+  (let* ((has-rng (xa-lrt-any-rng-p exps exp-map "aarch64" nil)) (life-ir (xa-lrt-a64-leaf-lifecycle lib-pfx has-rng eb-p))
          (exps-ir (xa-lrt-a64-rewrite-exps exps exp-map nil)) (code-all (xa-append-fast life-ir exps-ir))
          (data-all (xa-be-a64-x86data-to-a64-loop (xa-lrt-x64-leaf-data cmod has-rng eb-p) nil))
          (ext-syms (if has-rng '("pthread_key_create" "pthread_getspecific" "pthread_setspecific" "pthread_key_delete") nil))
@@ -842,9 +879,11 @@
 
 ;; Split a comma-separated path argument in O(L) via start-index slicing, prepending non-empty tokens onto `acc`.
 (def xa-lrt-split-commas (s start i n acc)
-  (if (fx>= i n) (if (fx> i start) (cons (sub s start i) acc) acc) (if (fx= (char-code-at s i) 44)
-      (xa-lrt-split-commas s (fx+ i 1) (fx+ i 1) n (if (fx> i start) (cons (sub s start i) acc) acc))
-      (xa-lrt-split-commas s start (fx+ i 1) n acc))))
+  (cond
+    ((fx>= i n) (if (fx> i start) (cons (sub s start i) acc) acc))
+    ((fx= (char-code-at s i) 44)
+     (xa-lrt-split-commas s (fx+ i 1) (fx+ i 1) n (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xa-lrt-split-commas s start (fx+ i 1) n acc))))
 
 ;;; ============================================================================
 ;;; 4. Pillar B: Known Runtime Symbol Set & Shared-RT Module Compilation
@@ -855,10 +894,6 @@
   (if (null forms) m (let* ((f (car forms)) (hd (if (pairp f) (xa-air-rt-kw-str (car f)) ""))
            (nm (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil))) (xa-lrt-add-raw-forms (cdr forms)
         (if (and (stringp nm) (or (equal hd "routine") (equal hd "data"))) (put m nm t) m)))))
-
-;; Insert every `rt_clo_<k>` builtin closure label from `bclo-tbl` keys into map `m`.
-(def- xa-lrt-add-bclo-names (ks m)
-  (if (null ks) m (xa-lrt-add-bclo-names (cdr ks) (put m (cat "rt_clo_" (car ks)) t))))
 
 ;; Insert all string keys of map `src` into map `dst`.
 (def- xa-lrt-merge-keys (ks dst)
@@ -881,28 +916,22 @@
 ;; Populate `dst` directly with every legitimate runtime `rt_*` symbol for `td` (fail-closed allowlist for `--lib-shared-rt`).
 (def xa-lrt-add-known-rt-syms (td dst)
   (let* ((forms (xa-air-rt-full-merged-forms-for-lazy td)) (m0 (xa-lrt-add-raw-forms forms dst))
-         (m1 (xa-lrt-add-bclo-names (map-keys (xa-air-rt-bclo-table)) m0))
-         (m2 (xa-lrt-merge-keys (map-keys (xa-air-rt-default-sigs)) m1)) (extras (cons (xa-lrt-a64-attach-sym td)
-                   (cons (xa-lrt-x64-enter-sym td) '("rt_lib_shared_init_mod" "rt_lib_shared_shutdown" "rt_lib_shared_attach_tc"
-                       "rt_lib_init_eh_personality" "rt_lib_shared_attach_eh_personality" "rt_lib_export_eh_personality" "rt_lib_init_park_eh_personality"
-                       "rt_lib_run_mod_init_on_tc" "rt_lib_freeze_mod_range" "rt_lib_mod_list"
-                       "rt_lib_root_mod_list" "rt_lib_init_active_desc" "rt_lib_init_wait_key" "rt_lib_mod_init_owner" "rt_lib_mod_init_depth" "rt_lib_key_readers"
-                       "rt_lib_init_state" "rt_lib_err_active" "rt_lib_init_errbuf" "rt_lib_tc_key" "rt_lib_leaf_gate"
-                       "rt_lib_lifecycle_lock" "rt_lib_init_owner" "rt_lib_tc_count" "rt_lib_thr_live"
-                       "rt_lib_stopping" "rt_pool_stop" "rt_lib_orphan_msgs" "rt_has_fsgsbase"
-                       "rt_lib_pool_thr" "rt_perm_chunk_head" "rt_val_t" "rt_val_empty_str"
-                       "rt_str_empty" "rt_static_roots_start" "rt_static_roots_end" "rt_const_frozen"
-                       "rt_multicore_active" "rt_has_avx2_fma" "rt_has_sse42" "rt_has_sha_ni"
-                       "rt_has_sse41" "rt_has_f16c" "rt_has_avx512vl_dq" "rt_catch_barrier"
-                       "rt_tail_guard" "rt_tail_guard_chk" "rt_try_catch" "rt_bad_ret"
-                       "rt_x64_wr_slow" "rt_thr_pthread_start" "rt_err_i64_r0" "rt_err_i64_r1"
-                       "rt_err_i64_r2" "rt_err_i64_r3" "rt_err_i64_r4" "rt_err_i64_r5"
-                       "rt_err_i64_r6" "rt_err_i64_r7" "rt_err_i64_r8" "rt_err_i64_r9"
-                       "rt_err_i64_r10" "rt_err_i64_r11" "rt_err_i64_r12" "rt_err_i64_r13"
-                       "rt_err_i64_r14" "rt_err_i64_r15" "rt_cons_slow" "rt_f64_xmm0_to_int"
-                       "rt_bytes_notstr" "rt_ffi_state_root" "rt_ext_bytes_reg_ptr"
-                       "rt_ext_bytes_state" "rt_ext_bytes_default_reg" "rt_mut_bytes_gen"
-                       "rt_slab_pool" "rt_media_hw_flags" "rt_opt_sbworker"))))) (xa-obj-x64-str-set extras m2)))
+         (m1 (xa-lrt-merge-keys (map-keys (xa-air-rt-bclo-table)) m0))
+         (m2 (xa-lrt-merge-keys (map-keys (xa-air-rt-default-sigs)) m1))
+         (m3 (xa-obj-x64-collect-defs (xa-norm-insts (xa-air-m4b-rt-data-pal-for td))
+               (xa-obj-x64-collect-defs (xa-norm-insts (xa-air-m4b-rt-data-opts nil nil)) m2)))
+         (extras (cons (xa-lrt-a64-attach-sym td)
+                   (cons (xa-lrt-x64-enter-sym td)
+                     '("rt_lib_run_mod_init_on_tc" "rt_b_not" "rt_parse_lisp_val"
+                       "rt_sb_catch" "rt_sb_catch_a64" "rt_ntt_a64" "rt_pqmul_a64"
+                       "rt_catch_barrier" "rt_tail_guard" "rt_tail_guard_chk" "rt_tail_guard_ret"
+                       "rt_try_catch" "rt_bad_ret" "rt_x64_wr_slow" "rt_thr_pthread_start"
+                       "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
+                       "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
+                       "rt_err_i64_r8" "rt_err_i64_r9" "rt_err_i64_r10" "rt_err_i64_r11"
+                       "rt_err_i64_r12" "rt_err_i64_r13" "rt_err_i64_r14" "rt_err_i64_r15"
+                       "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr")))))
+    (xa-obj-x64-str-set extras m3)))
 
 ;; Strip `(call "rt_freeze_const_globals")` / `(bl "rt_freeze_const_globals")` from per-module `xa_init_program` IR
 ;; in `--lib-shared-rt` mode (`rt_lib_run_mod_init_on_tc` freezes this module's exact range via `rt_lib_freeze_mod_range`).
@@ -1057,7 +1086,7 @@
 ;; Return the target label string of an AArch64 code or data form (excluding condition-code strings), or nil.
 (def- xa-lrt-a64-form-lbl (f)
   (if (not (pairp f)) nil (case (car f) ((b bl u64-lbl addr) (if (stringp (nth 1 f)) (nth 1 f) nil))
-      ((bcond bcond-far cbz cbnz cbz-far cbnz-far adr-lbl adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl)
+      ((bcond bcond-far cbz cbnz cbz-far cbnz-far adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl)
        (if (stringp (nth 2 f)) (nth 2 f) nil)) ((tbz tbnz tbz-far tbnz-far adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
        (if (stringp (nth 3 f)) (nth 3 f) nil)) (u64 (if (stringp (nth 1 f)) (nth 1 f) nil)) (else nil))))
 
@@ -1180,11 +1209,12 @@
     "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err" "rt_prim_oob" "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
     "rt_pal_stack_limit_raw" "rt_pal_futex_table_init" "rt_pal_futex_table_destroy" "rt_pal_exit"))
 
-;; Extract builtin closure keys (e.g. `"car"` from `"rt_clo_car"`) referenced in `syms`, failing closed on unknown `rt_clo_*`.
+;; Extract builtin closure keys (e.g. `"rt_clo_car"`) referenced in `syms`, failing closed on unknown `rt_clo_*`.
 (def- xa-lrt-bclo-keys-from-syms (syms bclo-tbl acc)
   (if (null syms) acc (let ((s (car syms))) (if (and (stringp s) (fx> (len s) 7) (string-eq-at s 0 "rt_clo_"))
-        (let ((k (sub s 7 (len s)))) (if (has bclo-tbl k) (xa-lrt-bclo-keys-from-syms (cdr syms) bclo-tbl (cons k acc))
-            (error (cat "--rt-from: unknown builtin closure symbol " s)))) (xa-lrt-bclo-keys-from-syms (cdr syms) bclo-tbl acc)))))
+        (if (has bclo-tbl s) (xa-lrt-bclo-keys-from-syms (cdr syms) bclo-tbl (cons s acc))
+            (error (cat "--rt-from: unknown builtin closure symbol " s)))
+        (xa-lrt-bclo-keys-from-syms (cdr syms) bclo-tbl acc)))))
 
 ;; Fail closed if x86-64 `--rt-from` objects require a mismatched platform or TC ABI (Linux `%gs` vs Linux `r15` vs Android `r15`).
 (def- xa-lrt-check-x64-abi-match (syms td)
@@ -1204,8 +1234,11 @@
 
 ;; Verify every requested `rt_*` symbol from `--rt-from` is defined in emitted runtime `def-m`.
 (def- xa-lrt-check-req-defined (syms def-m)
-  (if (null syms) t (if (has def-m (car syms)) (xa-lrt-check-req-defined (cdr syms) def-m)
-      (error (cat "--emit-lib-rt: unresolved --rt-from runtime symbol: " (car syms))))))
+  (cond
+    ((null syms) t)
+    ((has def-m (car syms)) (xa-lrt-check-req-defined (cdr syms) def-m))
+    (t
+     (error (cat "--emit-lib-rt: unresolved --rt-from runtime symbol: " (car syms))))))
 
 ;; Collect all non-JIT, non-ACR, non-CLI runtime routine names for full reusable `--emit-lib-rt` (when `--rt-from` omitted).
 (def- xa-lrt-full-lib-rt-roots (forms acc)
@@ -1224,47 +1257,65 @@
 
 ;; Emit x86-64 shared runtime object `alien_rt.o` for `--emit-lib-rt` (shaken to `--rt-from` or full compact-lib).
 (def- xa-lrt-emit-lib-rt-x64 (td rt-from-paths) (!fs-ro !try)
-  (let* ((tc-r15-p (xa-tgt-tc-r15-p td)) (android-p (xa-tgt-android-p td)) (ra-tgt (xa-air-ra-target-for-x64-td td))
-         (bclo-tbl (xa-air-rt-bclo-table)) (has-from (pairp rt-from-paths))
+  (let* ((tc-r15-p (xa-tgt-tc-r15-p td))
+         (android-p (xa-tgt-android-p td))
+         (ra-tgt (xa-air-ra-target-for-x64-td td))
+         (bclo-tbl (xa-air-rt-bclo-table))
+         (has-from (pairp rt-from-paths))
          (req-syms (if has-from (xa-lrt-scan-undef-rt-syms rt-from-paths td (map) nil) nil))
          (_abi-chk (if has-from (xa-lrt-check-x64-abi-match req-syms td) t))
          (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-full-merged-forms-for-lazy td) nil)))
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (map-keys bclo-tbl)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (core-roots (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots))) (extra-roots (xa-append-fast req-syms core-roots))
-         (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil)) (link-mode (cons 'compact-lib obj-alts))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t)) (rt-pr (xa-air-rt-shaken-mod-from-refs-mode td u-refs0 extra-roots nil link-mode))
-         (rt-mod (car rt-pr)) (rt-lbl-map (cdr rt-pr)) (rt-fns (xa-air-mod-funcs rt-mod))
+         (core-roots (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots)))
+         (extra-roots (xa-append-fast req-syms core-roots))
+         (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil))
+         (link-mode (cons 'compact-lib obj-alts))
+         (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t))
+         (rt-pr (xa-air-rt-shaken-mod-from-refs-mode td u-refs0 extra-roots nil link-mode))
+         (rt-mod (car rt-pr))
+         (rt-lbl-map (cdr rt-pr))
+         (rt-fns (xa-air-mod-funcs rt-mod))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-dm (xa-air-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
-         (cmod1 (xa-air-preintern-data-loop (xa-air-mod-data rt-mod) cmod0)) (pswap (xa-obj-x64-android-pthread-swap tc-r15-p rt-fns))
-         (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod1 ra-tgt td)) (cmod3 (car rr)) (rt-irs (cdr rr))
-         (entry-ir (xa-lrt-x64-rt-shared-tramps td tc-r15-p)) (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
+         (cmod1 (xa-air-preintern-data-loop (xa-air-mod-data rt-mod) cmod0))
+         (pswap (xa-obj-x64-android-pthread-swap tc-r15-p rt-fns))
+         (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod1 ra-tgt td))
+         (cmod3 (car rr))
+         (rt-irs (cdr rr))
+         (entry-ir (xa-lrt-x64-rt-shared-tramps td tc-r15-p))
+         (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
          (pre-refs (->> req-m (xa-obj-x64-collect-ref-lbls entry-ir) (xa-obj-x64-irs-collect-ref-lbls rt-irs)
                      (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl)))
          (tramp-base (xa-obj-x64-tramps-shaken tc-r15-p android-p nil t (not has-from)
                        t (xa-rt-ffi-bmi2-needed-p-fns rt-fns) pre-refs (cdr pswap)))
          (pthr-ir (xa-obj-x64-pthr-ir nil tc-r15-p (not has-from) pre-refs nil))
          (stub-refs (xa-obj-x64-collect-ref-lbls pthr-ir (xa-obj-x64-collect-ref-lbls tramp-base pre-refs)))
-         (cstubs (xa-obj-x64-compact-stubs-live obj-alts rt-fns stub-refs (map) nil)) (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir (xa-append-fast tramp-base cstubs) pthr-ir (xa-obj-flatten-irs-rev rt-irs nil)) nil))
+         (cstubs (xa-obj-x64-compact-stubs-live obj-alts rt-fns stub-refs (map) nil))
+         (code-all (xa-obj-flatten-irs-rev
+(list entry-ir (xa-append-fast tramp-base cstubs) pthr-ir (xa-obj-flatten-irs-rev rt-irs nil)) nil))
          (ncode (xa-norm-insts code-all))
          (udata (xa-build-user-data-shaken cmod3 (put (xa-obj-x64-collect-ref-lbls ncode req-m) "xa_exports_table" t)))
          (live-lbls (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-collect-ref-lbls udata req-m)))
          (rt-base (if has-from (xa-air-m4b-rt-data-shaken bclo-refs nil live-lbls) (xa-air-m4b-rt-data-opts bclo-refs nil)))
          (rt-pal0 (xa-air-m4b-rt-data-pal-for td))
          (rt-pal (if has-from (xa-obj-x64-shake-pal-data rt-pal0 live-lbls nil nil nil) rt-pal0))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49)) (rt-bss-labels (cddr rt-split))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49))
+         (rt-bss-labels (cddr rt-split))
          (ndata (xa-norm-insts (car rt-split)))
          (def-m (->> (put (map) "xa_bss_base" t)
                   (xa-rt-bss-bind-labels rt-bss-labels 0) (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata)))
-         (ext-syms (xa-lrt-x64-collect-all-exts ncode ndata def-m)) (_rchk (if has-from (xa-lrt-check-req-defined req-syms def-m) t))
+         (ext-syms (xa-lrt-x64-collect-all-exts ncode ndata def-m))
+         (_rchk (if has-from (xa-lrt-check-req-defined req-syms def-m) t))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td nil td)))
-         (gdefs (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil))
-         (bopts (list (cons 'lib-p t) (cons 'lib-pfx "") (cons 'rt-bss-labels rt-bss-labels)
-                      (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target td)))
-         (bundle (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts))))
-    (xa-dwarf-obj-add-eh-only (xa-obj-elf-emit bundle))))
+         (gdefs (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil)))
+    (->>
+      (list (cons 'lib-p t) (cons 'lib-pfx "") (cons 'rt-bss-labels rt-bss-labels)
+            (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target td))
+      (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms)
+      xa-obj-mark-ro-ok
+      xa-obj-elf-emit
+      xa-dwarf-obj-add-eh-only)))
 
 ;; Emit AArch64 shared runtime object `alien_rt.o` for `--emit-lib-rt` (ELF64 Android/Linux or Apple Mach-O64).
 (def- xa-lrt-emit-lib-rt-a64 (td minos sdk rt-from-paths) (!fs-ro !try)
@@ -1324,32 +1375,36 @@
 
 ;; Validate `--lib-shared-rt` / `--emit-lib-rt` / `--rt-from` CLI option invariants, returning `t`.
 (def xa-lrt-validate-cli-opts (opts td0 lib-p fs-p)
-  (let ((sr (not (null (get opts "lib-shared-rt")))) (er (not (null (get opts "emit-lib-rt")))) (rf (get opts "rt-from-rev"))
-        (rf-set (not (null (get opts "rt-from-set")))) (acr (not (null (get opts "acr")))) (sb (not (null (get opts "sandbox"))))
-        (fp (get opts "file")) (mp (or (get opts "manifest") (get opts "aln-manifest"))) (vir (not (null (get opts "verify-ir"))))
-        (eh (get opts "emit-header")) (em (get opts "emit-modulemap")) (mc (get opts "mod-cache"))) (cond
-      ((and sr er) (error "Target error: --lib-shared-rt and --emit-lib-rt are mutually exclusive"))
-      ((and (or sr er) (not lib-p)) (error "Target error: --lib-shared-rt/--emit-lib-rt requires --lib"))
-      ((and (or sr er) fs-p) (error "Target error: --lib-shared-rt/--emit-lib-rt cannot be combined with --freestanding"))
-      ((and (or sr er) acr) (error "Target error: --lib-shared-rt/--emit-lib-rt cannot be combined with --acr"))
-      ((and (or sr er) sb) (error "Target error: --lib-shared-rt/--emit-lib-rt cannot be combined with --sandbox"))
-      ((and er vir) (error "Target error: --emit-lib-rt does not support --verify-ir"))
-      ((and er (or (not (null (get opts "debug-comp-dir"))) (pairp (get opts "debug-src")) (pairp (get opts "debug-rt"))
-                   (not (null (get opts "debug-rt-root"))) (pairp (get opts "debug-map"))))
-       (error "Target error: --emit-lib-rt does not support -g / --debug-* options"))
-      ((and er (stringp mc) (fx> (len mc) 0)) (error "Target error: --emit-lib-rt does not support --mod-cache"))
-      ((and er (stringp eh) (fx> (len eh) 0)) (error "Target error: --emit-lib-rt does not support --emit-header"))
-      ((and er (stringp em) (fx> (len em) 0)) (error "Target error: --emit-lib-rt does not support --emit-modulemap"))
-      ((and er (stringp fp) (fx> (len fp) 0)) (error "Target error: --emit-lib-rt does not accept --file"))
-      ((and er (stringp mp) (fx> (len mp) 0)) (error "Target error: --emit-lib-rt does not accept --aln-manifest"))
-      ((and (or sr er) (not (null (get opts "leaf-twin"))))
-       (error "Target error: --lib-shared-rt/--emit-lib-rt does not support --leaf-twin-elf/--leaf-twin-manifest"))
-      ((and (or rf-set (pairp rf)) (not er)) (error "Target error: --rt-from requires --emit-lib-rt"))
-      ((and rf-set (null rf)) (error "Target error: --rt-from requires at least one object file path")) ((and (or sr er)
-            (or (null td0) (xa-tgt-wasm-p td0) (xa-tgt-coff-p td0) (equal (xa-tgt-os td0) "none")
-                (and (xa-tgt-apple-p td0) (not (equal (xa-tgt-isa td0) "aarch64")))))
-       (error (cat "Target error: --lib-shared-rt/--emit-lib-rt is not supported on target "
-                (if (null td0) (str (get opts "target")) (xa-tgt-name td0))))) (t t))))
+  (let* ((sr (not (null (get opts "lib-shared-rt")))) (er (not (null (get opts "emit-lib-rt")))) (any-sr (or sr er))
+         (rf (get opts "rt-from-rev")) (rf-set (not (null (get opts "rt-from-set"))))
+         (fp (get opts "file")) (mp (or (get opts "manifest") (get opts "aln-manifest")))
+         (eh (get opts "emit-header")) (em (get opts "emit-modulemap")) (mc (get opts "mod-cache"))
+         (msg (cond
+                ((and sr er) "--lib-shared-rt and --emit-lib-rt are mutually exclusive")
+                ((and any-sr (not lib-p)) "--lib-shared-rt/--emit-lib-rt requires --lib")
+                ((and any-sr fs-p) "--lib-shared-rt/--emit-lib-rt cannot be combined with --freestanding")
+                ((and any-sr (not (null (get opts "acr")))) "--lib-shared-rt/--emit-lib-rt cannot be combined with --acr")
+                ((and any-sr (not (null (get opts "sandbox")))) "--lib-shared-rt/--emit-lib-rt cannot be combined with --sandbox")
+                ((and er (not (null (get opts "verify-ir")))) "--emit-lib-rt does not support --verify-ir")
+                ((and er (or (not (null (get opts "debug-comp-dir"))) (pairp (get opts "debug-src")) (pairp (get opts "debug-rt"))
+                             (not (null (get opts "debug-rt-root"))) (pairp (get opts "debug-map"))))
+                 "--emit-lib-rt does not support -g / --debug-* options")
+                ((and er (stringp mc) (fx> (len mc) 0)) "--emit-lib-rt does not support --mod-cache")
+                ((and er (stringp eh) (fx> (len eh) 0)) "--emit-lib-rt does not support --emit-header")
+                ((and er (stringp em) (fx> (len em) 0)) "--emit-lib-rt does not support --emit-modulemap")
+                ((and er (stringp fp) (fx> (len fp) 0)) "--emit-lib-rt does not accept --file")
+                ((and er (stringp mp) (fx> (len mp) 0)) "--emit-lib-rt does not accept --aln-manifest")
+                ((and any-sr (not (null (get opts "leaf-twin"))))
+                 "--lib-shared-rt/--emit-lib-rt does not support --leaf-twin-elf/--leaf-twin-manifest")
+                ((and (or rf-set (pairp rf)) (not er)) "--rt-from requires --emit-lib-rt")
+                ((and rf-set (null rf)) "--rt-from requires at least one object file path")
+                ((and any-sr
+                      (or (null td0) (xa-tgt-wasm-p td0) (xa-tgt-coff-p td0) (equal (xa-tgt-os td0) "none")
+                          (and (xa-tgt-apple-p td0) (not (equal (xa-tgt-isa td0) "aarch64")))))
+                 (cat "--lib-shared-rt/--emit-lib-rt is not supported on target "
+                   (if (null td0) (str (get opts "target")) (xa-tgt-name td0))))
+                (t nil))))
+    (if (null msg) t (error (cat "Target error: " msg)))))
 
 ;; Check whether two existing paths refer to the same inode/file (fast `sys-stat` pre-filter, `test -ef` for symlinks/hard links).
 (def- xa-lrt-paths-alias-p (out-p out-st in-p) (!fs-ro !exec !try)

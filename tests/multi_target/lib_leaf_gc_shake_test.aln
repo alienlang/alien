@@ -86,11 +86,10 @@
       (macho-scan-syms b so sto ste (fx+ i 1) n uc1 gc1))))
 
 (def- macho-find-text ((b str) (pos i64) (rem i64)) -> i64
-  (if (fx<= rem 0)
-    -1
-    (if (equal (cstr b pos (fx+ pos 16)) "__text")
-      (u64 b (fx+ pos 40))
-      (macho-find-text b (fx+ pos 80) (fx- rem 1)))))
+  (cond
+    ((fx<= rem 0) -1)
+    ((equal (cstr b pos (fx+ pos 16)) "__text") (u64 b (fx+ pos 40)))
+    (t (macho-find-text b (fx+ pos 80) (fx- rem 1)))))
 
 (def- macho-walk-cmds ((b str) (pos i64) (rem i64) (ts i64) (lc i64)) -> (vec i64)
   (if (fx<= rem 0)
@@ -112,11 +111,10 @@
 
 ;; Inspect Win64 COFF `.obj`: returns `(vec text-sz undef-cnt gc-cnt)`.
 (def- coff-find-text ((b str) (pos i64) (rem i64)) -> i64
-  (if (fx<= rem 0)
-    -1
-    (if (equal (cstr b pos (fx+ pos 8)) ".text")
-      (u32 b (fx+ pos 16))
-      (coff-find-text b (fx+ pos 40) (fx- rem 1)))))
+  (cond
+    ((fx<= rem 0) -1)
+    ((equal (cstr b pos (fx+ pos 8)) ".text") (u32 b (fx+ pos 16)))
+    (t (coff-find-text b (fx+ pos 40) (fx- rem 1)))))
 
 (def- coff-scan-syms ((b str) (so i64) (sto i64) (blen i64) (i i64) (n i64) (uc i64) (gc i64)) -> (vec i64)
   (if (fx>= i n)
@@ -406,6 +404,38 @@
       "x86-64 32-thread concurrent overflow/last_error polling + shutdown completes without drain livelock"
       (cat (at cs 2) (at rs 1) (at rs 2)) f0)))
 
+;; Regression test for mixed `(i32, raw-u64-mod u64)` pure-leaf dead-GC shaking (0 undefs, 0 GC, cold == warm parity).
+(def- test-mixed-raw-u64-leaf ((alien str) (cc (? str)) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((msrc (cat wd "/leaf_mix_u64.aln"))
+         (_wm (write-file msrc
+                (cat "(def u64-mix ((a i64) (b int)) -> int (u64+ (u64-and b 255) (fxand a 255)))\n"
+                     "(export-c \"u64_mix\" u64-mix ((a i32) (b u64)) -> u64 :on-error 999)\n")))
+         (f1 (->> f0
+               (check-target alien msrc wd "x86-64-linux" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "aarch64-linux-android" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "aarch64-apple-ios" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "x86-64-pc-windows-msvc" "-O2" 6144 0 "mixu64"))))
+    (if (stringp cc)
+      (let* ((mc (cat wd "/host_mix_u64.c"))
+             (me (cat wd "/host_mix_u64_exe"))
+             (_wc (write-file mc
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int32_t pl_alien_lib_shutdown(void);\n"
+                         "extern const char *pl_alien_last_error(void);\n"
+                         "extern uint64_t u64_mix(int32_t a, uint64_t b);\n"
+                         "int main(void) {\n"
+                         "  uint64_t cold = u64_mix(10, UINT64_MAX);\n"
+                         "  uint64_t warm = u64_mix(10, UINT64_MAX);\n"
+                         "  if (cold != 265 || warm != 265 || pl_alien_last_error() != NULL) return 1;\n"
+                         "  if (pl_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"LEAF_MIX_U64_OK\\n\"); return 0;\n}\n")))
+             (cm (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" mc (cat wd "/leaf_mixu64_x86-64-linux.o") "-o" me) ""))
+             (rm (if (fx= (at cm 0) 0) (sh/exec-cmd (list me) "") (vec 1 "" (at cm 2)))))
+        (chk (and (fx= (at cm 0) 0) (fx= (at rm 0) 0) (s/contains (at rm 1) "LEAF_MIX_U64_OK"))
+          "x86-64 mixed (i32, raw-u64-mod u64) pure-leaf shakes to 0 undefs/0 GC and preserves UINT64_MAX cold == warm parity"
+          (cat (at cm 2) (at rm 1) (at rm 2)) f1))
+      f1)))
+
 ;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -517,7 +547,8 @@
                (chk (and (not (fx= (at dx 0) 0)) (s/contains (cat (at dx 1) (at dx 2)) "collides with"))
                  "pure-leaf x86-64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at dx 1) (at dx 2)))
                (chk (and (not (fx= (at da 0) 0)) (s/contains (cat (at da 1) (at da 2)) "collides with"))
-                 "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))))
+                 "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))
+               (test-mixed-raw-u64-leaf alien cc wd)))
          (_rm (sh/rm-rf wd)))
     (if (fx= f3 0)
       (progn (print "=== lib_leaf_gc_shake_test: ALL PASSED ===") 0)
