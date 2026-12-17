@@ -62,6 +62,9 @@ class CommBackend:
         self.native = use_native_nccl
         self.lib: Optional[ctypes.CDLL] = None
         self.comm: Optional[ctypes.c_void_p] = None
+        self.oop_nccl_checked = False
+        self.oop_nccl_version = ""
+        self.oop_nccl_backend = ""
         self.symm_ok = False
         self.symm_group = None
         self.symm_buf: Optional[torch.Tensor] = None
@@ -196,12 +199,67 @@ class CommBackend:
             raise RuntimeError(f"ncclAllReduce failed: {rc}")
         return t
 
-    def _ensure_oop_nccl(self) -> None:
+    def _load_nccl_lib(self) -> Optional[ctypes.CDLL]:
+        """Finds libnccl preferring PyTorch's bundled nvidia.nccl wheel, then env/process/system."""
+        cands: List[Optional[str]] = []
+        try:
+            import nvidia.nccl as _nv_nccl  # type: ignore
+
+            nv_dir = os.path.dirname(getattr(_nv_nccl, "__file__", "") or "")
+            if nv_dir:
+                p = os.path.join(nv_dir, "lib", "libnccl.so.2")
+                if os.path.exists(p):
+                    cands.append(p)
+        except Exception:
+            pass
+        env_p = os.environ.get("ALIEN_ML_NCCL_LIB")
+        if env_p:
+            cands.append(env_p)
+        cands.append(None)  # Process-loaded / statically-linked NCCL symbols via RTLD_DEFAULT
+        found = ctypes.util.find_library("nccl")
+        if found:
+            cands.append(found)
+        cands.append("libnccl.so.2")
+        for cand in cands:
+            try:
+                lib = ctypes.CDLL(cand)
+                if hasattr(lib, "ncclAllReduce") and hasattr(lib, "ncclCommInitRank") and hasattr(lib, "ncclGetUniqueId"):
+                    return lib
+            except OSError:
+                continue
+        return None
+
+    def _query_nccl_version(self, lib: ctypes.CDLL) -> str:
+        try:
+            lib.ncclGetVersion.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.ncclGetVersion.restype = ctypes.c_int
+            ver = ctypes.c_int(0)
+            if lib.ncclGetVersion(ctypes.byref(ver)) == 0 and ver.value > 0:
+                v = ver.value
+                major = v // 10000 if v >= 10000 else v // 1000
+                minor = (v % 10000) // 100 if v >= 10000 else (v % 1000) // 100
+                patch = v % 100
+                return f"{major}.{minor}.{patch}"
+        except Exception:
+            pass
+        return "unknown"
+
+    def _ensure_oop_nccl(self) -> bool:
         """Initializes raw libnccl comm for zero-copy out-of-place ncclAllReduce(sendbuf, recvbuf)."""
         if self.lib is not None and self.comm is not None:
-            return
-        lib_path = os.environ.get("ALIEN_ML_NCCL_LIB") or ctypes.util.find_library("nccl") or "libnccl.so.2"
-        lib = ctypes.CDLL(lib_path)
+            if not self.oop_nccl_version:
+                self.oop_nccl_version = self._query_nccl_version(self.lib)
+            if not self.oop_nccl_backend:
+                self.oop_nccl_backend = f"libnccl_oop_{self.oop_nccl_version}"
+            return True
+        if self.oop_nccl_checked:
+            return False
+        self.oop_nccl_checked = True
+        lib = self._load_nccl_lib()
+        if lib is None:
+            self.oop_nccl_version = ".".join(str(x) for x in torch.cuda.nccl.version())
+            self.oop_nccl_backend = f"torch_dist_copy_inplace_{self.oop_nccl_version}"
+            return False
         lib.ncclGetUniqueId.argtypes = [ctypes.POINTER(NcclUniqueId)]
         lib.ncclGetUniqueId.restype = ctypes.c_int
         lib.ncclCommInitRank.argtypes = [
@@ -238,25 +296,30 @@ class CommBackend:
             raise RuntimeError(f"ncclCommInitRank failed: {rc}")
         self.lib = lib
         self.comm = comm
+        self.oop_nccl_version = self._query_nccl_version(lib)
+        self.oop_nccl_backend = f"libnccl_oop_{self.oop_nccl_version}"
+        return True
 
     def all_reduce_bf16_oop(
         self, send_t: torch.Tensor, recv_t: torch.Tensor, stream: Optional[torch.cuda.Stream] = None
     ) -> torch.Tensor:
-        """Out-of-place ncclAllReduce(send_t -> recv_t) so fixed inputs never drift across graph replays."""
-        self._ensure_oop_nccl()
-        st = stream if stream is not None else torch.cuda.current_stream()
-        rc = self.lib.ncclAllReduce(
-            ctypes.c_void_p(send_t.data_ptr()),
-            ctypes.c_void_p(recv_t.data_ptr()),
-            send_t.numel(),
-            NCCL_BF16,
-            NCCL_SUM,
-            self.comm,
-            ctypes.c_void_p(st.cuda_stream),
-        )
-        if rc != 0:
-            raise RuntimeError(f"ncclAllReduce oop failed: {rc}")
-        return recv_t
+        """Out-of-place AllReduce(send_t -> recv_t) so fixed inputs never drift across graph replays."""
+        if self._ensure_oop_nccl():
+            st = stream if stream is not None else torch.cuda.current_stream()
+            rc = self.lib.ncclAllReduce(
+                ctypes.c_void_p(send_t.data_ptr()),
+                ctypes.c_void_p(recv_t.data_ptr()),
+                send_t.numel(),
+                NCCL_BF16,
+                NCCL_SUM,
+                self.comm,
+                ctypes.c_void_p(st.cuda_stream),
+            )
+            if rc != 0:
+                raise RuntimeError(f"ncclAllReduce oop failed: {rc}")
+            return recv_t
+        recv_t.copy_(send_t)
+        return self.all_reduce_bf16(recv_t, stream=stream)
 
     def all_gather_bf16(
         self, out: torch.Tensor, inp: torch.Tensor, stream: Optional[torch.cuda.Stream] = None
@@ -560,9 +623,14 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         us = (total_ms * 1000.0) / (n_rep * unroll)
         busbw = (nbytes / (us * 1e3)) * 2.0 * (world - 1) / world
         if rank == 0:
-            out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {"us": round(us, 4), "busbw_gbs": round(busbw, 4)}
+            out_metrics[f"ar_rmsnorm_w{world}_{rows}x{cols}"] = {
+                "us": round(us, 4),
+                "busbw_gbs": round(busbw, 4),
+                "backend": comm.oop_nccl_backend,
+                "nccl_version": comm.oop_nccl_version,
+            }
             print(
-                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path=nccl_oop_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
+                f"METRIC pt coll ar_rmsnorm w={world} shape={rows}x{cols} bytes={nbytes} path={comm.oop_nccl_backend}_10x_plus_rmsnorm us={us:.4f} busbw_gbs={busbw:.4f}",
                 flush=True,
             )
         del g, inp_ref, t_chk, y_chk, send_bufs, recv_bufs, y_outs, res, w
