@@ -347,6 +347,26 @@
      (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb (put m (xa-air-blk-name (vec-ref blocks b)) t)))
     (t (xa-air-opt-lv-avx2-names blocks (fx+ b 1) nb m))))
 
+;; One condition `no flag of fs is set` (their zero-extensions or-ed together and compared with 0) added to `conds`:
+;; returns (conds . ms).
+(def xa-air-opt-lv-u-noflags (fs ms fx conds)
+  (if (null fs) (cons conds ms)
+    (let* ((o (xa-air-opt-loop-fold "l.or" fs ms fx))
+           (e (xa-air-opt-loop-emit (cdr o) "lv_nf" "b1" "l.eq" (list (car o) (list 'imm-i 0)) fx)))
+      (cons (cons (car e) conds) (cdr e)))))
+
+;; Fresh block names #(d2 sel p4 p2 vb4 vb2 vz taken) of a dual-width rewrite of loop `lp`, `taken` extended with all.
+(def xa-air-opt-lv-u-dual-names (lp fx taken)
+  (let* ((h (vec-ref lp 5)) (bi (vec-ref fx 1))
+         (n0 (xa-air-opt-loop-fresh-blk h "_lve" 0 bi taken)) (t0 (put taken n0 t))
+         (n1 (xa-air-opt-loop-fresh-blk h "_lvx" 0 bi t0)) (t1 (put t0 n1 t))
+         (n2 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t1)) (t2 (put t1 n2 t))
+         (n3 (xa-air-opt-loop-fresh-blk h "_vp" 0 bi t2)) (t3 (put t2 n3 t))
+         (n4 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t3)) (t4 (put t3 n4 t))
+         (n5 (xa-air-opt-loop-fresh-blk h "_vb" 0 bi t4)) (t5 (put t4 n5 t))
+         (n6 (xa-air-opt-loop-fresh-blk h "_vz" 0 bi t5)))
+    (vec n0 n1 n2 n3 n4 n5 n6 (put t5 n6 t))))
+
 ;;; ============================================================================
 ;;; 1. Family 1: Byte-Equal-Count Reduction (16-wide v16i8)
 ;;; ============================================================================
@@ -2557,10 +2577,11 @@
     (cond
       ((not (and (eq (vec-ref iv 8) 'add) (or s1-p s2-p s8-p) (xa-air-opt-lv-pure-blk-p hblk))) nil)
       (s8-p
-       (if (and closed-trap
-                (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
-                (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
-         (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil))
+       (let ((r8 (if (and closed-trap
+                          (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
+                          (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
+                   (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil)))
+         (cond ((not (null r8)) r8) ((and closed (not no-map)) (xa-air-opt-lv-s-try fn fx lp iv)) (t nil))))
       (s2-p
        (let ((mm2 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
          (if (not (null mm2))
