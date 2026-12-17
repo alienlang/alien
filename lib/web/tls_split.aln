@@ -22,7 +22,7 @@
     TlsAccMsg TlsStopReply
     TlsWebServer make-tlswebserver tlswebserver-port tlswebserver-stop-pids
     tls-web-server-start tls-web-server-start-opts tls-web-server-port
-    tls-web-server-stop tls-web-server-stop-deadline tls-head-scan-chunk)
+    tls-web-server-stop tls-web-server-stop-deadline tls-head-scan-chunk tls-h2-authority-ok-p)
 
   (import result :as res)
   (import crypto :as crypto)
@@ -253,14 +253,71 @@
                (h2/acr-h2-response st hm0
                  (h2-body-bytes resp (or (equal meth "HEAD") (wt/resp-status-bodyless-p st))))))))))))
 
-  ;; Route one H2 request: TRACE -> 405 before the handler runs; otherwise the handler sees a fresh ReqEnv
-  ;; (wall clock and its own 128-bit CSP nonce) and its response passes the webresp-to-h2 checks.
+  ;; Strict RFC 9110 port check (1..65535, 1..5 ASCII digits, no leading zero) over s[lo..hi).
+  (def- h2-port-digits-ok-p ((s str) (lo i64) (hi i64) (acc i64)) -> bool
+    (if (fx>= lo hi)
+      (and (fx>= acc 1) (fx<= acc 65535))
+      (let ((b (byte s lo)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (h2-port-digits-ok-p s (fx+ lo 1) hi (fx+ (fx* acc 10) (fx- b 48)))
+          nil))))
+
+  ;; True iff s[lo..hi) is a strict non-zero port 1..65535 matching H1/H3 server rules.
+  (def- h2-port-ok-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (and (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (h2-port-digits-ok-p s lo hi 0))))
+
+  ;; True iff byte b is an ASCII hex digit.
+  (def- h2-hex-p ((b i64)) -> bool
+    (let ((lc (fxor b 32)))
+      (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)))))
+
+  ;; True iff s[i..end) contains only valid reg-name host bytes (alnum, '.', '-', '_', or %HH) matching H1/H3.
+  (def- h2-reg-host-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let* ((b (byte s i)) (lc (fxor b 32)))
+        (cond
+          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 122))
+               (fx= b 46) (fx= b 45) (fx= b 95))
+           (h2-reg-host-ok-p s (fx+ i 1) end))
+          ((and (fx= b 37) (fx<= (fx+ i 3) end) (h2-hex-p (byte s (fx+ i 1))) (h2-hex-p (byte s (fx+ i 2))))
+           (h2-reg-host-ok-p s (fx+ i 3) end))
+          (t nil)))))
+
+  ;; True iff H2 :authority or Host value matches AlienWeb HTTP/1.1 Host rules: <= 256 B, strict
+  ;; non-zero port 1..65535, and bracketed IP-literals restricted to strict RFC 3986 IPv6 (rejecting
+  ;; RFC 6874 %25 zone IDs and RFC 3986 IPvFuture to prevent H2 vs H1/H3 authority validation drift).
+  (def tls-h2-authority-ok-p ((au str)) -> bool
+    (let ((n (len au)))
+      (cond
+        ((fx= n 0) t)
+        ((fx> n 256) nil)
+        ((fx= (byte au 0) 91)
+         (let ((rb (bytes-find-byte au 1 93)))
+           (and (fx> rb 1)
+                (net/acr-ipv6-lit-range-p au 1 rb)
+                (or (fx= (fx+ rb 1) n)
+                    (and (fx= (byte au (fx+ rb 1)) 58) (h2-port-ok-p au (fx+ rb 2) n))))))
+        (t
+         (let ((col (bytes-find-byte au 0 58)))
+           (if (fx< col 0)
+             (h2-reg-host-ok-p au 0 n)
+             (and (fx> col 0) (fx< (bytes-find-byte au (fx+ col 1) 58) 0)
+                  (h2-reg-host-ok-p au 0 col)
+                  (h2-port-ok-p au (fx+ col 1) n))))))))
+
+  ;; Route one H2 request: TRACE -> 405 and strict H1/H3 authority parity -> 400 before the handler runs;
+  ;; otherwise the handler sees a fresh ReqEnv (wall clock and 128-bit CSP nonce) and validated WebResp.
   (def- (dispatch-h2-req !e) ((hreq h2/H2ReqMap) (peer-cert str) (wall-off-s i64) (ctx H2FastCtx)
                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> h2/H2RespMap (!io !fs-ro !e)
-    (let ((meth (h2/acr-h2-req-method hreq)))
-      (if (equal meth "TRACE")
-        (h2fastctx-trace-resp ctx)
-        (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert ctx) (tls-req-env wall-off-s)) ctx))))
+    (let* ((meth (h2/acr-h2-req-method hreq))
+           (au0 (h2/acr-h2-req-authority hreq))
+           (au (if (fx> (len au0) 0) au0 (get-or (h2/acr-h2-req-headers hreq) "host" ""))))
+      (cond
+        ((equal meth "TRACE") (h2fastctx-trace-resp ctx))
+        ((not (tls-h2-authority-ok-p au)) (h2-plain-resp 400 "Bad Request"))
+        (t (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert ctx) (tls-req-env wall-off-s)) ctx)))))
 
   ;; Scan one incoming TLS header chunk against the <=3-byte overlap tail without copying cstr.
   ;; Returns (hend . next-tail): hend >= 0 is the exact stream offset of "\r\n\r\n", or -1 if absent.
