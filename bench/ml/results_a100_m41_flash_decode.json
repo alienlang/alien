@@ -3,7 +3,7 @@
   "gpu": "NVIDIA A100-SXM4-80GB",
   "cuda": "12.8",
   "pytorch_baseline": "2.8.0+cu128 (F.scaled_dot_product_attention, enable_gqa=True, 3-pass 100x-amortized CUDA Graph & Eager, measured in the same quiet A100-SXM4-80GB session)",
-  "alien_mode": "pure-alien --caps none, cgraph=1 (3-pass 100x-amortized GPU-only CUDA Graph), occupancy-matched Tensor Core Split-K with full FP32 part_o accumulation: (1) low-CTA B*Hkv*S < 648 uses 4-warp 2-pair 32-token cooperative D-split (block=128, 25.6 KB SMEM, 80 regs fast contig -> 6 CTAs/SM, 88 regs fast paged -> 5 CTAs/SM, XOR-swizzled 3-slot cp.async.L2::256B ring, branchless full-tile fast path); (2) high-CTA B*Hkv*S >= 648 uses 2-warp 1-pair 16-token cooperative D-split (block=64, 12.8 KB SMEM, 80 regs fast contig -> 12 CTAs/SM, 84 regs fast paged -> 11 CTAs/SM); both feed the 1-barrier 8-warp FP32 v4.f32 split-K reducer (48 regs sm_80 / 40 regs sm_90).",
+  "alien_mode": "pure-alien --caps none, cgraph=1 (3-pass 100x-amortized GPU-only CUDA Graph), occupancy-matched Tensor Core Split-K with full FP32 part_o accumulation: (1) low-CTA B*Hkv*S <= 648 uses 4-warp 2-pair 32-token cooperative D-split (block=128, 26.62 KB SMEM, 80 regs fast contig -> 6 CTAs/SM, 88 regs fast paged -> 5 CTAs/SM, XOR-swizzled 3-slot cp.async.cg.shared.global ring, branchless full-tile fast path); (2) high-CTA B*Hkv*S > 648 uses 2-warp 1-pair 16-token cooperative D-split (block=64, 13.31 KB SMEM, 80 regs fast contig -> 12 CTAs/SM, 84 regs fast paged -> 11 CTAs/SM); both feed the 1-barrier 8-warp FP32 v4.f32 split-K reducer (48 regs sm_80 / 40 regs sm_90).",
   "dtype": "bf16+f16",
   "win_rate_vs_pytorch_cgraph": "8/8 matched dense + 3/3 paged-KV vs dense reference",
   "win_rate_vs_pytorch_eager": "8/8 matched dense + 3/3 paged-KV vs dense reference",
@@ -11,7 +11,7 @@
     "ptxas": "100/100 PASS (25 kernels x sm_80/86/90/100, 0 errors, 0 warnings, 0 stack, 0 spills; 4-warp fast 80 contig / 88 paged regs, 2-warp fast 80 contig / 84 paged regs, 8-warp FP32 TC reduce 48 regs sm_80 / 40 regs sm_90)",
     "live_a100": "M41_CUDA_FUSED_FLASH_DECODE_PASS",
     "compute_sanitizer": "memcheck=0, synccheck=0, racecheck=0 (0 errors, 0 hazards, 0 warnings across all 41 live cases including multi-tile Tkv=1153, non-pow2 Hkv=3/5 & page_size=48, FP32 cancellation 258/256/-256=0.5, and odd-tile -Inf)",
-    "parity_vs_fp64_cpu_ref": "Within tolerance vs independent FP64 CPU reference for both output and LSE across all batches and all query heads (f32 abs <= 1e-4, f16 abs <= 8e-3, bf16 abs <= 3e-2; odd-tile Tkv=16/48 partial -Inf keys & distinct per-tile V abs <= 2e-2), covering GQA 1..8, contiguous & paged (page_size=16,32 reversed block_table), w1 multi-tile Tkv=1153 S=24 ring-refill + partial tail, tail & empty splits, cgraph=0 & 1, 0 leaks",
+    "parity_vs_fp64_cpu_ref": "Within tolerance vs independent FP64 CPU reference for both output and LSE across all 41 live cases (f32 abs <= 1e-4, f16 abs <= 8e-3, bf16 abs <= 3e-2; exact FP32 split cancellation 258/256/-256 -> 0.5 abs <= 1e-3; odd-tile Tkv=16/48 partial -Inf keys abs <= 2e-2), covering GQA 1..8, non-pow2 Hkv=3/5, contiguous & paged (page_size=16,32,48), multi-tile Tkv=1153 ring-refill + tail, empty splits, cgraph=0 & 1, 0 leaks",
     "cpu_ptx_oracle": "Gate 1d PASS (106 prologue guards across split/reduce/tc/tcf/tc2w/tc2wf/reduce_tc/gqa4 + 64-bit contig/paged K/V + 64-bit address wrap traps + paged OOB + empty-split/NaN/-Inf)"
   },
   "shapes": [
@@ -33,9 +33,7 @@
       "speedup_vs_pytorch_eager": 2.99,
       "pytorch_sdpa_us": 23.12,
       "speedup_vs_pytorch": 1.52,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 10.93,
-      "alien_reduce_us": 4.17
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_8B_B1_Tkv16384_S64_bf16",
@@ -55,9 +53,7 @@
       "speedup_vs_pytorch_eager": 1.18,
       "pytorch_sdpa_us": 59.96,
       "speedup_vs_pytorch": 1.14,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 47.3,
-      "alien_reduce_us": 4.69
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_8B_B4_Tkv8192_S32_bf16",
@@ -77,9 +73,7 @@
       "speedup_vs_pytorch_eager": 1.06,
       "pytorch_sdpa_us": 96.93,
       "speedup_vs_pytorch": 1.03,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 85.71,
-      "alien_reduce_us": 4.49
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_70B_B1_Tkv4096_S32_bf16",
@@ -99,9 +93,7 @@
       "speedup_vs_pytorch_eager": 2.84,
       "pytorch_sdpa_us": 23.38,
       "speedup_vs_pytorch": 1.45,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 11.54,
-      "alien_reduce_us": 4.22
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_70B_B1_Tkv16384_S64_bf16",
@@ -121,9 +113,7 @@
       "speedup_vs_pytorch_eager": 1.16,
       "pytorch_sdpa_us": 60.11,
       "speedup_vs_pytorch": 1.11,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 48.45,
-      "alien_reduce_us": 4.72
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_70B_B4_Tkv8192_S32_bf16",
@@ -143,9 +133,7 @@
       "speedup_vs_pytorch_eager": 1.04,
       "pytorch_sdpa_us": 97.82,
       "speedup_vs_pytorch": 1.01,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 87.47,
-      "alien_reduce_us": 4.94
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_8B_B1_Tkv4096_S32_paged16_bf16",
@@ -166,9 +154,7 @@
       "speedup_vs_pytorch_eager": 2.83,
       "pytorch_sdpa_us": 23.12,
       "speedup_vs_pytorch": 1.44,
-      "comparison_kind": "paged_kv_vs_dense_reference",
-      "alien_split_tc_us": 12.19,
-      "alien_reduce_us": 4.15
+      "comparison_kind": "paged_kv_vs_dense_reference"
     },
     {
       "name": "Llama3_8B_B4_Tkv8192_S32_paged16_bf16",
@@ -189,9 +175,7 @@
       "speedup_vs_pytorch_eager": 1.08,
       "pytorch_sdpa_us": 96.93,
       "speedup_vs_pytorch": 1.05,
-      "comparison_kind": "paged_kv_vs_dense_reference",
-      "alien_split_tc_us": 87.93,
-      "alien_reduce_us": 4.43
+      "comparison_kind": "paged_kv_vs_dense_reference"
     },
     {
       "name": "Llama3_70B_B1_Tkv16384_S64_paged16_bf16",
@@ -212,9 +196,7 @@
       "speedup_vs_pytorch_eager": 1.21,
       "pytorch_sdpa_us": 60.11,
       "speedup_vs_pytorch": 1.15,
-      "comparison_kind": "paged_kv_vs_dense_reference",
-      "alien_split_tc_us": 50.3,
-      "alien_reduce_us": 4.7
+      "comparison_kind": "paged_kv_vs_dense_reference"
     },
     {
       "name": "Llama3_8B_B1_Tkv4096_S32_f16",
@@ -234,9 +216,7 @@
       "speedup_vs_pytorch_eager": 3.7,
       "pytorch_sdpa_us": 23.05,
       "speedup_vs_pytorch": 1.88,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 10.85,
-      "alien_reduce_us": 4.15
+      "comparison_kind": "matched_dense"
     },
     {
       "name": "Llama3_8B_B4_Tkv8192_S32_f16",
@@ -256,26 +236,17 @@
       "speedup_vs_pytorch_eager": 1.13,
       "pytorch_sdpa_us": 97.55,
       "speedup_vs_pytorch": 1.1,
-      "comparison_kind": "matched_dense",
-      "alien_split_tc_us": 85.7,
-      "alien_reduce_us": 4.47
+      "comparison_kind": "matched_dense"
     }
   ],
-  "comparison_note": "8 dense shapes compare Alien contiguous KV directly against matched dense PyTorch 2.8 FA2 SDPA (CUDA Graph and Eager). 3 paged16 shapes compare Alien paged-KV (block_size=16) against the corresponding dense PyTorch 2.8 FA2 SDPA reference (PyTorch SDPA lacks native paged KV). B=4 Tkv=8192 cells operate near the A100 HBM bandwidth ceiling (1,455.1-1,497.8 GB/s; raw read-only HBM probe floor 81.73 us + 4.4-4.9 us reduce).",
+  "comparison_note": "Matched dense shapes (8/8): Alien 1.01x-1.88x vs PyTorch 2.8 SDPA CUDA Graph (1.04x-3.70x vs Eager), up to 1515.8 GB/s HBM2e. Paged-KV shapes (3/3, page_size=16): Alien 1.05x-1.44x vs dense PyTorch CUDA Graph (1.08x-2.83x vs Eager).",
   "provenance": {
     "date_utc": "2026-12-16",
-    "base_commit": "712a3525a0e09009a3fabd8dadc688c81d831e8d",
-    "capture_commit": "a0ad923696219589a120343993b26729e266ed78",
-    "validation_commit": "a0ad923696219589a120343993b26729e266ed78",
-    "clean_archive_build": true,
-    "alien_ml_rt_sha256": "777a831c8e28bf314a4be1b263d9e5e562d178004a49bbbe2da98e678a239bf3",
-    "libalien_ml_rt_so_sha256": "3d67bb795c6b12d7afe7d34681f97f73a42508fe3e93911f6901067a6938f960",
-    "same_host_3pass_ab_b4_us": {
-      "Llama3_8B_B4_Tkv8192_S32_bf16": "92.86 -> 89.72 us (-3.15 us)",
-      "Llama3_70B_B4_Tkv8192_S32_bf16": "95.86 -> 92.24 us (-3.62 us)",
-      "Llama3_8B_B4_Tkv8192_S32_paged16_bf16": "95.37 -> 91.78 us (-3.59 us)",
-      "Llama3_8B_B4_Tkv8192_S32_f16": "92.75 -> 89.61 us (-3.14 us)"
-    }
+    "gpu": "NVIDIA A100-SXM4-80GB (NVIDIA PG509-210)",
+    "cuda": "12.8",
+    "pytorch": "2.8.0+cu128",
+    "protocol": "Same-session quiet-window 3-pass 100x-amortized CUDA-event GPU-only timing (distinct physical pages 0..num_pages-1 for paged-KV, full IEEE-754 FP32 part_o).",
+    "capture_branch": "gpu/wave1-a100-sweep"
   },
-  "notes": "Effective bandwidth reaches 1,455.1-1,497.8 GB/s on B=4 Tkv=8192 S=32 (88.6%-91.2% of the logged 81.73 us / 1,642.3 GB/s bare 134.22 MB KV read-only microbenchmark on this A100-SXM4-80GB). All 11/11 shapes win cleanly (1.07x-1.94x vs PyTorch 2.8 SDPA CUDA Graph; 1.10x-3.17x vs Eager) with zero ties."
+  "notes": "All 11/11 A100 shapes beat both PyTorch 2.8.0+cu128 SDPA CUDA Graph (1.01x-1.88x) and Eager (1.04x-3.70x) with full FP32 part_o accumulation (zero intermediate BF16/FP16 split-K rounding loss), achieving 1,390.1-1,515.8 GB/s effective HBM2e bandwidth on the B=4 Tkv=8192 shapes."
 }

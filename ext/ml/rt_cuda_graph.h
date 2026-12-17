@@ -6,6 +6,7 @@
 #include "rt_common.h"
 
 /* Forward declarations: RtDmaCap CUDA Graph lifecycle & poison hooks (rt_dist_shm_dma.h). */
+static void rt_dma_cap_graph_clear_cap(void);
 static void rt_dma_cap_graph_release(int slot);
 static bool rt_dma_cap_graph_validate(RtState *st, int slot, char *errcode, char *errbuf, size_t errsz);
 static bool rt_dma_cap_graph_wait_ev(RtState *st, int slot, CUstream stream, char *errcode, char *errbuf, size_t errsz);
@@ -487,6 +488,7 @@ static bool rt_cgraph_abort_capture(RtState *st) {
     CUresult er = CUDA_SUCCESS;
     if (st->cu.cuStreamEndCapture) er = st->cu.cuStreamEndCapture(end_s, &graph);
     if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
+    rt_dma_cap_graph_clear_cap();
     st->cu.is_capturing = false;
     st->cu.cap_origin_stream = NULL;
     st->cu.cap_origin_sid = 0;
@@ -536,6 +538,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
     }
     rt_dist_graph_release(st, slot);
     rt_dma_cap_graph_release(slot);
+    rt_dma_cap_graph_clear_cap();
     rt_dist_graph_clear_pending();
     /* CR9-W1: a capture cannot load a module. When the CAST kernels are off or missing, preload the half
      * module of the legacy CAST fallback now (non-fatal: a later load inside the capture fails closed). */
@@ -626,6 +629,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     if (r == RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED) {
         unjoined_clean = !rt_streams_cleanup_unjoined(st, end_s);
     }
+    rt_dma_cap_graph_clear_cap();
     st->cu.is_capturing = false;
     st->cu.cap_origin_stream = NULL;
     st->cu.cap_origin_sid = 0;

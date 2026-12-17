@@ -852,12 +852,14 @@
   (assert-err-substr "digit-leading PTX label rejected" (pp/ptx-parse (ptx-with-label "123:")) "invalid PTX label")
   (assert-err-substr "hyphen PTX label rejected" (pp/ptx-parse (ptx-with-label "bad-label:")) "invalid PTX label")
   (assert-err-substr "comma PTX label rejected" (pp/ptx-parse (ptx-with-label "foo,bar:")) "invalid PTX label")
-  (assert-err-substr "register-like PTX label rejected" (pp/ptx-parse (ptx-with-label "%r0:")) "invalid PTX label")
+  (assert-err-substr "bare percent PTX label rejected" (pp/ptx-parse (ptx-with-label "%:")) "invalid PTX label")
   (assert-err-substr "bare underscore PTX label rejected" (pp/ptx-parse (ptx-with-label "_:")) "invalid PTX label")
   (assert-err-substr "bare dollar PTX label rejected" (pp/ptx-parse (ptx-with-label "$:")) "invalid PTX label")
   (assert-ok "valid L_0 PTX label accepted" (pp/ptx-parse (ptx-with-label "L_0:")))
   (assert-ok "valid $L__BB0_1 PTX label accepted" (pp/ptx-parse (ptx-with-label "$L__BB0_1:")))
   (assert-ok "valid _loop1 PTX label accepted" (pp/ptx-parse (ptx-with-label "_loop1:")))
+  (assert-ok "valid %L PTX label and branch accepted" (pp/ptx-parse (ptx-with-label "    bra %L;\n%L:")))
+  (assert-ok "valid %0 PTX label and branch accepted" (pp/ptx-parse (ptx-with-label "    bra %0;\n%0:")))
   t)
 
 ;; Verify reversed multi-hop :alias cp.async WAR detection and non-interference on unaliased slices.
