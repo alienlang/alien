@@ -676,7 +676,7 @@
                (ret))))
     (xa-qs-fix-ir a0)))
 
-;; Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
+;; Emit Win64 `xa_init_program` plus lazy 6B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 ;; and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 (def xa-obj-coff-init-program-ir-qs (cmod top-fn tc-r15-p)
   (let* ((qmod0 (cons nil (cons nil (cdr (cdr cmod)))))
