@@ -639,7 +639,7 @@
            ((or (equal mty "i32") (equal mty "f32")) 'swpal-w)
            (t 'swpal-x)))))
 
-;; Lower atomic `cas`, `xadd`, or `xchg` via single-instruction ARMv8.1-A LSE (`casal`/`ldaddal`/`swpal`).
+;; Lower SC atomic `cas`, `xadd`, or `xchg` via ARMv8.1-A LSE (`casal`/`ldaddal`/`swpal`) + trailing `dmb ish`.
 (def- xa-be-a64-emit-atomic-lse (kind mty dsts args loc-map vmap fr data-map st)
   (let* ((op-base (nth 0 args))
          (op-off (nth 1 args))
@@ -714,9 +714,12 @@
                (->> s3
                  (xa-be-a64-emit (list 'mov-rr 16 t1))
                  (xa-be-a64-emit (list lse-op 16 t0 t2))
+                 (xa-be-a64-emit (list 'dmb-ish))
                  (xa-be-a64-emit (list 'cmp-r 16 t1))
                  (xa-be-a64-emit (list 'cset 17 "eq")))
-               (xa-be-a64-emit (list lse-op t0 16 t2) s3)))
+               (->> s3
+                 (xa-be-a64-emit (list lse-op t0 16 t2))
+                 (xa-be-a64-emit (list 'dmb-ish)))))
          (s5a (->> s4
                 (xa-be-a64-emit (list 'mov-rr t2 16))
                 (xa-be-a64-emit-store-off 'x t2 29 tmp3 16)))
