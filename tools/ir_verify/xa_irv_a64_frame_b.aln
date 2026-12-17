@@ -1698,7 +1698,7 @@
            (ok (and (fx> m0 0) (xav-a64-gc-has-blk-p (cdr (cdr (cdr (cdr f))))))))
       (xav-a64-gc-air-fn-masks (cdr afns) (if (and (stringp fnm) ok) (put acc fnm m0) acc)))))
 
-;; Map verified AIR-L optimistic return masks in `air-fix` onto MIR labels of `fents`.
+;; Map verified AIR-L optimistic return masks in `air-fix` onto MIR labels of `fents` (excluding unboxed `$u`/`$f64`).
 (def- xav-a64-gc-map-fixret-mir ((fents list) (air-fix xai-str-int-map) (acc xai-str-int-map)) -> xai-str-int-map
   (if (null fents)
     acc
@@ -1706,8 +1706,9 @@
            (mnm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
            (ev (if (and (pairp fe) (fx>= (xav-list-len fe) 7)) (nth 6 fe) nil))
            (anm (if (and (pairp ev) (eq (car ev) 'ev)) (xav-t2-find-air-fn-tag ev) nil))
-           (m (cond ((and (stringp anm) (has air-fix anm)) (get air-fix anm))
-                    ((and (stringp mnm) (has air-fix mnm)) (get air-fix mnm))
+           (m (cond ((or (not (stringp mnm)) (xav-str-ends-with-p mnm "$u") (xav-str-ends-with-p mnm "$f64")) 0)
+                    ((and (stringp anm) (has air-fix anm)) (get air-fix anm))
+                    ((has air-fix mnm) (get air-fix mnm))
                     (t 0))))
       (xav-a64-gc-map-fixret-mir (cdr fents) air-fix (if (and (fx> m 0) (stringp mnm)) (put acc mnm m) acc)))))
 
