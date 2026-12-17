@@ -421,11 +421,11 @@
 
   ;; Copy up to min(cap, max-len, len(src)) bytes into a caller-owned destination span (zero overflow).
   (def tls-span-write ((sp TlsByteSpan) (src str) (max-len i64)) -> TlsByteSpan
-    (let* ((cap (tlsbytespan-cap sp))
-           (slen (len src))
-           (n (min2 cap (min2 (if (fx> max-len 0) max-len 0) slen)))
-           (dat (if (fx= n slen) src (sub src 0 n))))
-      (make-tlsbytespan (tlsbytespan-region-id sp) cap n dat nil)))
+    (let ((cap (tlsbytespan-cap sp))
+          (slen (len src)))
+      (if (and (fx<= slen cap) (fx<= slen max-len))
+        (make-tlsbytespan (tlsbytespan-region-id sp) cap slen src nil)
+        (tls-span-write-trunc sp src cap (min2 cap (min2 (if (fx> max-len 0) max-len 0) slen))))))
 
   ;; Zero and drop all contents of a caller-owned byte span.
   (def tls-span-scrub ((sp TlsByteSpan)) -> TlsByteSpan
@@ -1757,56 +1757,61 @@
                     (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0))))
       (make-tlswipedproof (tlswipedproof-ctx-id wp) ok)))
 
-  ;; Validate a provider TlsPortOutcome: on TlsFatal, verify wiped-confirmed, ctx-id, and all-zero out-span.
-  (def- check-v2-outcome ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
-                          (out-span TlsByteSpan) (res TlsPortOutcome)) -> TlsPortOutcome
-    (match res
-      ((TlsFatal wp sp e)
-       (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx))
-         res
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE")))
-      (_ res)))
+  ;; Cold helper slicing src[0..n) when tls-span-write clamps to cap or max-len.
+  (def- tls-span-write-trunc ((sp TlsByteSpan) (src str) (cap i64) (n i64)) -> TlsByteSpan
+    (make-tlsbytespan (tlsbytespan-region-id sp) cap n (if (fx= n (len src)) src (sub src 0 n)) nil))
 
-  ;; Checked affine seal path enforcing per-suite TL3 (os-net-tls-seq-ok) and TL5
-  ;; (os-net-tls-ku-order-ok) before invoking provider seal-key-update or seal-app;
-  ;; never fabricates wiped-confirmed without calling the provider.
+  ;; Cold helper scrubbing ctx and out-span into a TlsFatal outcome.
+  (def- v2-fail-scrub ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (out-span TlsByteSpan) (code str)) -> TlsPortOutcome
+    (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) code))
+
+  ;; Cold validator for a TlsFatal outcome witness: confirms wiped proof, ctx-id, and zeroed out-span.
+  (def- check-v2-fatal ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (out-span TlsByteSpan)
+                        (res TlsPortOutcome) (wp TlsWipedProof) (sp TlsByteSpan)) -> TlsPortOutcome
+    (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx)) res (v2-fail-scrub port ctx out-span "ERR_STATE")))
+
+  ;; Cold path for tls-v2-seal-tx-checked handling KeyUpdate sealing, non-GCM suites, and fail-closed scrubs.
+  (def- tls-v2-seal-tx-slow ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (plaintext str) (peer-ku-pending bool)
+                             (tx-uncommitted-cipher-len i64) (sealing-ku bool)
+                             (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
+    (let ((eff-lim (tls-v2-effective-limit ctx)))
+      (cond
+        ((tlscryptoctx-wiped ctx) (v2-fail-scrub port ctx out-span "ERR_STATE"))
+        ((not (tacc/os-net-tls-ku-order-ok (b01 peer-ku-pending) tx-uncommitted-cipher-len (b01 sealing-ku)))
+         (v2-fail-scrub port ctx out-span "ERR_STATE"))
+        ((or (fx<= eff-lim 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx) eff-lim)))
+         (v2-fail-scrub port ctx out-span "ERR_LIMIT"))
+        (t
+         (let ((out (if sealing-ku
+                      ((tlssansioportv2-seal-key-update port) ctx nil out-span out-cap)
+                      ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap))))
+           (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out)))))))
+
+  ;; Checked affine seal path enforcing per-suite TL3 (os-net-tls-seq-ok) and TL5 (os-net-tls-ku-order-ok)
+  ;; before invoking provider seal-key-update or seal-app (zero fabricated wipes).
   (def tls-v2-seal-tx-checked ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
                                (plaintext str) (peer-ku-pending bool)
                                (tx-uncommitted-cipher-len i64) (sealing-ku bool)
                                (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
-    (let ((eff-lim (tls-v2-effective-limit ctx)))
-      (cond
-        ((tlscryptoctx-wiped ctx)
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
-        ((not (tacc/os-net-tls-ku-order-ok
-                (b01 peer-ku-pending) tx-uncommitted-cipher-len (b01 sealing-ku)))
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
-        ((or (fx<= eff-lim 0)
-             (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx) eff-lim)))
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_LIMIT"))
-        (sealing-ku
-         (check-v2-outcome
-           port ctx out-span
-           ((tlssansioportv2-seal-key-update port) ctx nil out-span out-cap)))
-        (t
-         (check-v2-outcome
-           port ctx out-span
-           ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap))))))
+    (let ((plim (tlscryptoctx-aead-limit ctx)) (seq (tlscryptoctx-tx-seq ctx)))
+      (if (and (not (tlscryptoctx-wiped ctx)) (not peer-ku-pending) (not sealing-ku)
+               (fx= tx-uncommitted-cipher-len 0) (fx= (tlscryptoctx-cipher-suite-id ctx) (TLS-SUITE-GCM))
+               (fx> plim 0) (fx<= plim (tacc/TLS-AEAD-LIMIT-GCM)) (fx>= seq 0) (fx< seq plim))
+        (let ((out ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap)))
+          (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out)))
+        (tls-v2-seal-tx-slow port ctx plaintext peer-ku-pending tx-uncommitted-cipher-len sealing-ku out-span out-cap))))
 
   ;; Checked affine open-app path enforcing per-suite TL3 (os-net-tls-seq-ok) before invoking open-app.
   (def tls-v2-open-app-checked ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (rec-bytes str)
                                 (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
     (let ((eff-lim (tls-v2-effective-limit ctx)))
       (cond
-        ((tlscryptoctx-wiped ctx)
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
-        ((or (fx<= eff-lim 0)
-             (not (tacc/os-net-tls-seq-ok (tlscryptoctx-rx-seq ctx) eff-lim)))
-         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_LIMIT"))
+        ((tlscryptoctx-wiped ctx) (v2-fail-scrub port ctx out-span "ERR_STATE"))
+        ((or (fx<= eff-lim 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-rx-seq ctx) eff-lim)))
+         (v2-fail-scrub port ctx out-span "ERR_LIMIT"))
         (t
-         (check-v2-outcome
-           port ctx out-span
-           ((tlssansioportv2-open-app port) ctx rec-bytes out-span out-cap))))))
+         (let ((out ((tlssansioportv2-open-app port) ctx rec-bytes out-span out-cap)))
+           (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out)))))))
 
   ;; True iff two TlsCryptoCtx snapshots are identical on ALL observable affine state fields
   ;; including slot-handle and cipher-suite-id (prevents silent key-slot aliasing on TlsRetryable).
