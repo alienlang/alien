@@ -38,7 +38,8 @@
 ;; Default options map.
 (def- default-opts () -> any
   (map "help" nil "step" nil "good" "" "bad" "" "metric" "" "threshold" -1 "has-threshold" nil
-       "mode" "quick" "heavy" nil "only" "" "guard-script" "tools/scripts/check_perf_guard.aln" "error" ""))
+       "mode" "quick" "heavy" nil "only" "" "guard-script" "tools/scripts/check_perf_guard.aln"
+       "staged-awfy-dir" "" "staged-mini-file" "" "error" ""))
 
 ;; Parses CLI arguments into an options map.
 (def- parse-args ((as (list str)) (o any)) -> any
@@ -55,6 +56,10 @@
      (parse-args (cdr (cdr as)) (put o "metric" (car (cdr as)))))
     ((and (equal (car as) "--guard-script") (pairp (cdr as)))
      (parse-args (cdr (cdr as)) (put o "guard-script" (car (cdr as)))))
+    ((and (equal (car as) "--staged-awfy-dir") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "staged-awfy-dir" (car (cdr as)))))
+    ((and (equal (car as) "--staged-mini-file") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "staged-mini-file" (car (cdr as)))))
     ((and (equal (car as) "--mode") (pairp (cdr as)))
      (let ((m (car (cdr as))))
        (if (or (equal m "quick") (equal m "full"))
@@ -122,8 +127,9 @@
   (fixed-point-lines-p (s/split-lines out)))
 
 ;; Runs guard once; if --quick matches no workload OR omits the requested full-only metric, retries with --full.
-(def- exec-guard-metric ((gscript str) (mode str) (heavy bool) (only str) (jout str) (metric str)) -> (vec any) (!fs-ro !exec !try)
-  (let* ((r1 (sh/exec-cmd (guard-argv gscript mode heavy only jout) ""))
+(def- exec-guard-metric ((gscript str) (mode str) (heavy bool) (only str) (jout str) (metric str)
+                         (staged-awfy str) (staged-mini str)) -> (vec any) (!fs-ro !exec !try)
+  (let* ((r1 (sh/exec-cmd (guard-argv gscript mode heavy only jout staged-awfy staged-mini) ""))
          (v1 (if (fx= (at r1 0) 2) -1 (read-metric-from-report jout metric)))
          (retry-full (and (equal mode "quick")
                           (or (and (fx= (at r1 0) 2)
@@ -131,7 +137,7 @@
                               (and (not (fx= (at r1 0) 2)) (fx< v1 0))))))
     (if (not retry-full)
       (vec (at r1 0) v1)
-      (let* ((r2 (sh/exec-cmd (guard-argv gscript "full" heavy only jout) ""))
+      (let* ((r2 (sh/exec-cmd (guard-argv gscript "full" heavy only jout staged-awfy staged-mini) ""))
              (v2 (if (fx= (at r2 0) 2) -1 (read-metric-from-report jout metric))))
         (vec (at r2 0) v2)))))
 
@@ -166,20 +172,37 @@
         (find-row-val rows metric (fx+ i 1))))))
 
 ;; Builds argv for check_perf_guard.aln for one bisect evaluation step.
-;; Passes --allow-unbudgeted --skip-workload-check so bisect works cleanly across v2->v3 commit boundaries,
-;; --awfy-dir <staged>/awfy so pre-v3.0.9 commits measure exact frozen AWFY sources without writing AWFY
-;; files into the checkout, and --stage2-solo whenever heavy is set.
-(def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)) -> (list str) !fs-ro
-  (let* ((staged-awfy (cat (sh/dirname gscript) "/awfy"))
-         (base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
+;; Only forwards explicit driver-staged --awfy-dir / --mini-file paths (standalone --step never picks up
+;; incidental files beside the guard script, and driver mode fails closed with exit 125 if staged files vanish).
+(def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)
+                  (staged-awfy str) (staged-mini str)) -> (list str)
+  (let* ((base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
                      "--allow-unbudgeted" "--skip-workload-check"))
-         (with-awfy (if (sh/dir-p staged-awfy) (append base (list "--awfy-dir" staged-awfy)) base))
-         (with-h (if heavy (append with-awfy (list "--heavy" "--stage2-solo")) with-awfy))
+         (with-awfy (if (equal staged-awfy "") base (append base (list "--awfy-dir" staged-awfy))))
+         (with-mini (if (equal staged-mini "") with-awfy (append with-awfy (list "--mini-file" staged-mini))))
+         (with-h (if heavy (append with-mini (list "--heavy" "--stage2-solo")) with-mini))
          (with-only (if (equal only "") with-h (append with-h (list "--only" only)))))
     (append with-only (list "--json-out" json-out))))
 
-;; Executes one bisect step: unconditionally rebuilds all tools with make -B, runs guard, judges metric.
-;; AWFY staging stays outside the moving checkout (never writing into bench/perf_guard/awfy/).
+;; Caught file/directory usability probes so missing, ELOOP, or mode-000 EACCES staged inputs skip cleanly
+;; (rc 125) BEFORE make -B can classify a revision.
+(def- safe-readable-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> bool (and (sh/file-p p) (stringp (read-file p)))))))
+    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+
+(def- safe-awfy-files-readable-p ((dir str) (names (list str))) -> bool (!fs-ro !try)
+  (cond
+    ((null names) t)
+    ((safe-readable-file-p (cat dir "/" (car names))) (safe-awfy-files-readable-p dir (cdr names)))
+    (t nil)))
+
+(def- safe-staged-awfy-p ((dir str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> bool (sh/dir-p dir)))))
+    (and (eq (at tr 0) 'ok) (not (null (at tr 1)))
+         (safe-awfy-files-readable-p dir (pgm/canonical-awfy-files)))))
+
+;; Executes one bisect step: validates staged inputs are readable FIRST (before make -B can classify a revision),
+;; then unconditionally rebuilds all tools with make -B, runs guard, and judges metric.
 (def- run-step ((o any)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((metric (get o "metric"))
          (thresh (get o "threshold"))
@@ -187,37 +210,44 @@
          (mode (if heavy "full" (get o "mode")))
          (only (infer-only metric (get o "only")))
          (gscript (get o "guard-script"))
-         (rb (sh/exec-cmd (list "make" "-B" "build/alien-compiler" "build/alien"
-                                "build/alien-run" "build/alien-eval" "build/alien-ir-verify") "")))
+         (s-awfy (get o "staged-awfy-dir"))
+         (s-mini (get o "staged-mini-file")))
     (cond
-      ((and (not (fx= (at rb 0) 0))
-            (equal metric "invariant.stage2_fixed_point")
-            (fx<= thresh 0)
-            (or (fixed-point-build-fail-p (at rb 1)) (fixed-point-build-fail-p (at rb 2))))
-       (progn (print "[BISECT] BAD: Stage-2/Stage-3 fixed-point verification failed during make -B") 1))
-      ((not (fx= (at rb 0) 0))
-       (progn (print (cat "[BISECT] build failed (rc=" (str (at rb 0)) "); skipping commit")) 125))
-      ((not (sh/file-p gscript))
-       (progn (print (cat "[BISECT] guard script missing (" gscript "); skipping commit")) 125))
-      (t (let* ((wdir (sh/mktemp-dir "alien-bisect-pg-"))
-                (jout (cat wdir "/report.json"))
-                (gv (exec-guard-metric gscript mode heavy only jout metric))
-                (grc (at gv 0))
-                (val (at gv 1))
-                (_rm (xa-try (lambda () -> any (sh/rm-rf wdir)))))
+      ((not (safe-readable-file-p gscript))
+       (progn (print (cat "[BISECT] guard script missing or unreadable (" gscript "); skipping commit")) 125))
+      ((and (not (equal s-awfy "")) (not (safe-staged-awfy-p s-awfy)))
+       (progn (print (cat "[BISECT] staged AWFY dir missing or incomplete/unreadable (" s-awfy "); skipping commit")) 125))
+      ((and (not (equal s-mini "")) (not (safe-readable-file-p s-mini)))
+       (progn (print (cat "[BISECT] staged mini_alien.aln missing or unreadable (" s-mini "); skipping commit")) 125))
+      (t (let ((rb (sh/exec-cmd (list "make" "-B" "build/alien-compiler" "build/alien"
+                                      "build/alien-run" "build/alien-eval" "build/alien-ir-verify") "")))
            (cond
-             ((or (fx= grc 2) (fx< val 0))
-              (progn
-                (print (cat "[BISECT] metric " metric " unavailable or harness error (guard rc=" (str grc) "); skipping commit"))
-                125))
-             ((fx<= val thresh)
-              (progn
-                (print (cat "[BISECT] GOOD: " metric " = " (s/fmt-commas val) " <= " (s/fmt-commas thresh)))
-                0))
-             (t
-              (progn
-                (print (cat "[BISECT] BAD: " metric " = " (s/fmt-commas val) " > " (s/fmt-commas thresh)))
-                1))))))))
+             ((and (not (fx= (at rb 0) 0))
+                   (equal metric "invariant.stage2_fixed_point")
+                   (fx<= thresh 0)
+                   (or (fixed-point-build-fail-p (at rb 1)) (fixed-point-build-fail-p (at rb 2))))
+              (progn (print "[BISECT] BAD: Stage-2/Stage-3 fixed-point verification failed during make -B") 1))
+             ((not (fx= (at rb 0) 0))
+              (progn (print (cat "[BISECT] build failed (rc=" (str (at rb 0)) "); skipping commit")) 125))
+             (t (let* ((wdir (sh/mktemp-dir "alien-bisect-pg-"))
+                       (jout (cat wdir "/report.json"))
+                       (gv (exec-guard-metric gscript mode heavy only jout metric s-awfy s-mini))
+                       (grc (at gv 0))
+                       (val (at gv 1))
+                       (_rm (xa-try (lambda () -> any (sh/rm-rf wdir)))))
+                  (cond
+                    ((or (fx= grc 2) (fx< val 0))
+                     (progn
+                       (print (cat "[BISECT] metric " metric " unavailable or harness error (guard rc=" (str grc) "); skipping commit"))
+                       125))
+                    ((fx<= val thresh)
+                     (progn
+                       (print (cat "[BISECT] GOOD: " metric " = " (s/fmt-commas val) " <= " (s/fmt-commas thresh)))
+                       0))
+                    (t
+                     (progn
+                       (print (cat "[BISECT] BAD: " metric " = " (s/fmt-commas val) " > " (s/fmt-commas thresh)))
+                       1)))))))))))
 
 ;; Extracts expected filename -> sha256 map strictly for the exact 11 canonical AWFY filenames (ignoring any
 ;; alias or traversal entries in budgets.json workloads). Returns nil if any canonical entry is missing.
@@ -230,14 +260,19 @@
      (awfy-canon-shas (cdr names) wl (put acc (car names) (get wl (cat "bench/perf_guard/awfy/" (car names))))))
     (t nil)))
 
-;; Loads the pinned SHA-256 digests for the exact 11 canonical AWFY files from bench/perf_guard/budgets.json.
-(def- load-pinned-awfy-shas () -> any (!fs-ro !try)
+;; Loads the pinned SHA-256 digests for the exact 11 canonical AWFY files plus mini_alien.aln from budgets.json.
+(def- load-pinned-workloads () -> any (!fs-ro !try)
   (let ((tr (xa-try (lambda () -> str (read-file "bench/perf_guard/budgets.json")))))
     (if (not (eq (at tr 0) 'ok))
       nil
       (let ((d (js/decode (at tr 1))))
         (if (and (eq (car d) 'ok) (mapp (cdr d)) (mapp (get (cdr d) "workloads")))
-          (awfy-canon-shas (pgm/canonical-awfy-files) (get (cdr d) "workloads") (make-map))
+          (let* ((wl (get (cdr d) "workloads"))
+                 (aw (awfy-canon-shas (pgm/canonical-awfy-files) wl (make-map)))
+                 (ms (get wl "bench/perf_guard/mini_alien.aln")))
+            (if (and (mapp aw) (stringp ms) (fx= (len ms) 64))
+              (vec aw ms)
+              nil))
           nil)))))
 
 ;; Strictly resolves canonical existing directory path via realpath -e -z; returns "" on any failure (fail-closed).
@@ -271,8 +306,9 @@
                 ((canon-inside-p cd1 cr) (progn (xa-try (lambda () -> any (sh/rm-rf cd1))) ""))
                 (t cd1)))))))))
 
-;; Stages bisect_perf_guard.aln, check_perf_guard.aln, perf_guard/, and SHA-256-verified vendored AWFY files
-;; strictly outside the moving checkout so bisecting across pre-v3.0.9 commits preserves exact frozen AWFY inputs.
+;; Stages bisect_perf_guard.aln, check_perf_guard.aln, perf_guard/, and SHA-256-verified vendored AWFY +
+;; mini_alien.aln files strictly outside the moving checkout so bisecting across pre-v3.0.9/e1411eb61 commits
+;; preserves exact frozen inputs.
 (def- stage-driver-scripts () -> str (!io !fs-ro !fs !exec !try)
   (let* ((root (or (sh/cwd) "."))
          (sdir (mk-out-of-tree-stage-dir root)))
@@ -281,9 +317,10 @@
       (let* ((r (sh/exec-cmd (list "cp" "-R" "tools/scripts/bisect_perf_guard.aln"
                                    "tools/scripts/check_perf_guard.aln"
                                    "tools/scripts/perf_guard" sdir) ""))
-             (shas (load-pinned-awfy-shas))
-             (aw-ok (if (and (fx= (at r 0) 0) (mapp shas))
-                      (pgm/bisect-stage-awfy "." (cat sdir "/awfy") shas)
+             (pw (load-pinned-workloads))
+             (aw-ok (if (and (fx= (at r 0) 0) (vecp pw))
+                      (and (pgm/bisect-stage-awfy "." (cat sdir "/awfy") (at pw 0))
+                           (pgm/bisect-stage-file "." "mini_alien.aln" (cat sdir "/mini_alien.aln") (at pw 1)))
                       nil)))
         (if (and (fx= (at r 0) 0) aw-ok)
           sdir
@@ -296,6 +333,8 @@
          (base (list "git" "bisect" "run" "./build/alien-run" "--lib-dir" "lib"
                      bscript "--step"
                      "--guard-script" gscript
+                     "--staged-awfy-dir" (cat sdir "/awfy")
+                     "--staged-mini-file" (cat sdir "/mini_alien.aln")
                      "--metric" (get o "metric")
                      "--threshold" (str (get o "threshold"))
                      "--mode" (get o "mode")))
