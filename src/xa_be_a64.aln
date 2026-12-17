@@ -1754,7 +1754,7 @@
         (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind seen acc)))))
 
 ;; True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
-(def- xa-be-a64-has-a32-p (forms)
+(def xa-be-a64-has-a32-p (forms)
   (cond ((null forms) nil)
         ((and (pairp (car forms)) (eq (car (car forms)) 'align32)) t)
         (t (xa-be-a64-has-a32-p (cdr forms)))))
@@ -2129,7 +2129,7 @@
 
 ;; Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
 ;; Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
-(def- xa-be-a64-collect-pad-ends (forms (pos i64) acc)
+(def xa-be-a64-collect-pad-ends (forms (pos i64) acc)
   (if (null forms)
     acc
     (let* ((f (car forms))

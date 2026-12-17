@@ -259138,7 +259138,7 @@ BJ U2 ^ !BJ0 xA8w
         (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind seen acc)))))
 
 ;; True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
-(def- xa-be-a64-has-a32-p (forms)
+(def xa-be-a64-has-a32-p (forms)
   (cond ((null forms) nil)
         ((and (pairp (car forms)) (eq (car (car forms)) 'align32)) t)
         (t (xa-be-a64-has-a32-p (cdr forms)))))
@@ -259513,7 +259513,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
 ;; Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
-(def- xa-be-a64-collect-pad-ends (forms (pos i64) acc)
+(def xa-be-a64-collect-pad-ends (forms (pos i64) acc)
   (if (null forms)
     acc
     (let* ((f (car forms))
@@ -267552,7 +267552,7 @@ BJ U2 ^ !BJ0 xA8w
         (xa-be-a64-shift-sdefs (cdr sdefs) cvbase (put gtbl nm (cons vaddr t)))))))
 
 ;; Place all parallel-compiled packed code chunks contiguously starting at `code-off` and build the global symbol table.
-(def- xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
+(def xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
   (if (null chunks)
     (list pos gtbl (reverse rev-placed))
     (let* ((ch (car chunks))
@@ -267565,7 +267565,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-be-a64-shift-chunks-loop (cdr chunks) (+ pos cpos) vbase gtbl1 (cons (list pvec rels cvbase) rev-placed)))))
 
 ;; Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
-(def- xa-be-a64-qs-chk-unpaired (prev-qs)
+(def xa-be-a64-qs-chk-unpaired (prev-qs)
   (if (not (null prev-qs))
     (error (cat "xa-be-a64-resolve-rels: unpaired qs-chk guard for: " (str (cdr prev-qs))))
     nil))
@@ -288069,7 +288069,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-be-a64-collect-rels-lbls (cdr rels) (if (stringp lbl) (xa-sb-put lbl t m) m)))))
 
 ;; Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
-(def- xa-be-a64-collect-chunks-rel-lbls (chunks m)
+(def xa-be-a64-collect-chunks-rel-lbls (chunks m)
   (if (null chunks)
     m
     (xa-be-a64-collect-chunks-rel-lbls (cdr chunks)
@@ -288293,7 +288293,7 @@ BJ U2 ^ !BJ0 xA8w
     (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
 
 ;; Merge the top-init fused worker result into the main AArch64 fused payload while keeping its code chunks separate.
-(def- xa-be-a64-merge-top-fused (top-res mpl new-id)
+(def xa-be-a64-merge-top-fused (top-res mpl new-id)
   (cond
     ((null top-res)
      (list nil (nth 1 mpl) (nth 2 mpl) (nth 3 mpl) (nth 4 mpl)))
@@ -296219,6 +296219,358 @@ BJ U2 ^ !BJ0 xA8w
              (d-mf (if m-mf (xa-be-a64-x86data-to-a64-loop (xa-be-x64-jit-boot-str-ir ".Ljb_mf" "Match failure") nil) nil)))
         (cons (xa-append-fast code-forms (xa-append-fast s-val (xa-append-fast s-ma s-mf)))
               (xa-append-fast udata (xa-append-fast d-ma d-mf)))))))
+
+;;; ============================================================================
+;;; Fused Parallel AArch64 Object Compiler (Large Whole-Program `.o` Builds)
+;;; ============================================================================
+
+;; Build a sparse `widx -> u32` patch map from `(widx . word)` relocation pairs.
+(def- xa-be-a64-obj-patch-map (patches m)
+  (if (null patches)
+    m
+    (let ((p (car patches)))
+      (xa-be-a64-obj-patch-map (cdr patches) (put m (car p) (cdr p))))))
+
+;; Serialize packed AArch64 words `pvec[i..n)` with sparse `pmap` overrides into 1024-word string blocks,
+;; enforcing zero raw Linux `svc` instructions on Apple targets.
+(def- xa-be-a64-obj-pvec-loop ((pvec i64-vec) (i i64) (n i64) pmap apple-p blk (nblk i64) done)
+  (cond
+    ((fx>= i n)
+     (bytes-concat (reverse (if (null blk) done (cons (bytes-concat (reverse blk)) done)))))
+    ((fx>= nblk 1024)
+     (xa-be-a64-obj-pvec-loop pvec i n pmap apple-p nil 0 (cons (bytes-concat (reverse blk)) done)))
+    (t
+     (let* ((ov (get pmap i))
+            (w (if (null ov) (fxand (i64-vec-ref pvec i) 4294967295) (fxand ov 4294967295))))
+       (if (and apple-p (fx= (fxand w 4292870175) 3556769793))
+         (error "Apple targets forbid raw Linux svc instruction")
+         (xa-be-a64-obj-pvec-loop pvec (fx+ i 1) n pmap apple-p
+           (cons (bytes-u32 w) blk) (fx+ nblk 1) done))))))
+
+;; Materialize one packed AArch64 code chunk `pvec` with patches into a flat binary string.
+(def- xa-be-a64-obj-pvec-bytes ((pvec i64-vec) patches apple-p)
+  (xa-be-a64-obj-pvec-loop pvec 0 (i64-vec-len pvec) (xa-be-a64-obj-patch-map patches (map)) apple-p nil 0 nil))
+
+;; Merge user-chunk `sdefs` shifted by `cvbase` into `text-lbls` (failing on duplicates) and accumulate local `func` syms.
+(def- xa-be-a64-obj-merge-sdefs (sdefs (cvbase i64) lbls seen acc)
+  (if (null sdefs)
+    (list lbls seen acc)
+    (let* ((ent (car sdefs))
+           (nm (car ent))
+           (off (fx+ cvbase (cdr ent))))
+      (if (has lbls nm)
+        (error (cat "Duplicate AArch64 label: " (str nm)))
+        (xa-be-a64-obj-merge-sdefs (cdr sdefs) cvbase (put lbls nm (cons off t))
+          (if (or (not (stringp nm)) (has seen nm)) seen (put seen nm t))
+          (if (or (not (stringp nm)) (has seen nm)) acc (cons (xa-obj-mk-sym nm 'text off 0 'func) acc)))))))
+
+;; Place packed user chunks starting at `pos` into `(list end-pos text-lbls u-tdefs placed)`.
+(def- xa-be-a64-obj-place-chunks (chunks (pos i64) lbls seen tdefs-acc rev-placed)
+  (if (null chunks)
+    (list pos lbls (reverse tdefs-acc) (reverse rev-placed))
+    (let* ((ch (car chunks))
+           (cpos (nth 0 ch))
+           (mr (xa-be-a64-obj-merge-sdefs (nth 3 ch) pos lbls seen tdefs-acc)))
+      (xa-be-a64-obj-place-chunks (cdr chunks) (fx+ pos cpos) (nth 0 mr) (nth 1 mr) (nth 2 mr)
+        (cons (list (nth 1 ch) (nth 2 ch) pos) rev-placed)))))
+
+;; Register a synthetic local `.Lxa_blk_c<off>` symbol for chunk-internal `-off` adrp targets, returning `(sym syn-m syn-defs)`.
+(def- xa-be-a64-obj-syn-sym ((abs-off i64) syn-m syn-defs)
+  (let ((sym (cat ".Lxa_blk_c" (str abs-off))))
+    (if (has syn-m sym)
+      (list sym syn-m syn-defs)
+      (list sym (put syn-m sym t) (cons (xa-obj-mk-sym sym 'text abs-off 0 'func) syn-defs)))))
+
+;; Convert one chunk's deferred relocations into `(patches trels-acc ext-set exts-acc syn-m syn-defs)`.
+(def- xa-be-a64-obj-chunk-rels (rels (cvbase i64) oenv prev-qs patches trels ext-set exts syn-m syn-defs)
+  (if (null rels)
+    (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
+      (list patches trels ext-set exts syn-m syn-defs))
+    (let* ((rel (car rels))
+           (kind (nth 0 rel))
+           (widx (nth 1 rel))
+           (lbl (nth 2 rel))
+           (extra (nth 3 rel))
+           (pc (fx+ cvbase (fxshl widx 2)))
+           (tl (vec-ref oenv 0))
+           (dl (vec-ref oenv 1))
+           (bl (vec-ref oenv 2))
+           (qs-set (vec-ref oenv 3)))
+      (cond
+        ((eq kind 'qs-chk)
+         (let* ((_u (xa-be-a64-qs-chk-unpaired prev-qs))
+                (_q (if (has qs-set lbl) nil (error (cat "xa-be-a64-obj-chunk-rels: unexpected qs-chk: " (str lbl)))))
+                (tgt (xa-be-a64-lookup-lbl "xa_qs_chk" tl t))
+                (w (xa-be-a64-branch-delta-word 2483027968 (fx- tgt (fx+ pc 4)) "xa_qs_chk")))
+           (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv (cons widx lbl)
+             (cons (cons (fx+ widx 1) w) patches) trels ext-set exts syn-m syn-defs)))
+        ((eq kind 'b26)
+         (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
+           (if (has tl lbl)
+             (let* ((tgt (xa-be-a64-lookup-lbl lbl tl t))
+                    (w (xa-be-a64-branch-delta-word extra (fx- tgt pc) lbl)))
+               (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
+                 (cons (cons widx w) patches) trels ext-set exts syn-m syn-defs))
+             (let* ((rk (if (fx= extra 2483027968) 'a64-call26 'a64-jump26))
+                    (tr (xa-obj-mk-treloc pc rk 'ext lbl 0 (fx+ pc 4)))
+                    (es1 (if (has ext-set lbl) ext-set (put ext-set lbl t)))
+                    (ex1 (if (has ext-set lbl) exts (cons lbl exts))))
+               (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
+                 (cons (cons widx extra) patches) (cons tr trels) es1 ex1 syn-m syn-defs)))))
+        ((or (eq kind 'adrp2-ldr) (eq kind 'adrp2-ldr-off))
+         (let* ((off-p (eq kind 'adrp2-ldr-off))
+                (_g (cond
+                      (off-p (xa-be-a64-qs-chk-unpaired prev-qs))
+                      ((has qs-set lbl)
+                       (if (and (not (null prev-qs)) (fx= (fx+ (car prev-qs) 3) widx) (equal (cdr prev-qs) lbl))
+                         nil
+                         (error (cat "xa-be-a64-obj-chunk-rels: unguarded static quote load: " (str lbl)))))
+                      (t (xa-be-a64-qs-chk-unpaired prev-qs))))
+                (sr (if off-p (xa-be-a64-obj-syn-sym (fx+ cvbase lbl) syn-m syn-defs) (list lbl syn-m syn-defs)))
+                (sym (nth 0 sr))
+                (sk (if off-p 'text (xa-be-a64-obj-sym-kind sym tl dl bl ext-set)))
+                (li (xa-be-a64-obj-ldst-info nil 64))
+                (rt (xa-be-a64-chk-reg31 extra "adrp-ldr rt"))
+                (w0 (xa-be-a64-u32 (fxor 2415919104 rt)))
+                (w1 (xa-be-a64-ldst-scaled-word (car li) rt rt 0 8))
+                (tr0 (xa-obj-mk-treloc pc 'a64-adrp sk sym 0 (fx+ pc 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pc 4) (cdr li) sk sym 0 (fx+ pc 8))))
+           (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
+             (cons (cons (fx+ widx 1) w1) (cons (cons widx w0) patches))
+             (cons tr1 (cons tr0 trels)) ext-set exts (nth 1 sr) (nth 2 sr))))
+        ((or (eq kind 'adrp2-str) (eq kind 'adrp2-str-off))
+         (let* ((off-p (eq kind 'adrp2-str-off))
+                (_u (xa-be-a64-qs-chk-unpaired prev-qs))
+                (_q (if (and (not off-p) (has qs-set lbl)) (error (cat "xa-be-a64-obj-chunk-rels: unguarded static quote ref: " (str lbl))) nil))
+                (sr (if off-p (xa-be-a64-obj-syn-sym (fx+ cvbase lbl) syn-m syn-defs) (list lbl syn-m syn-defs)))
+                (sym (nth 0 sr))
+                (sk (if off-p 'text (xa-be-a64-obj-sym-kind sym tl dl bl ext-set)))
+                (li (xa-be-a64-obj-ldst-info t 64))
+                (rt (xa-be-a64-chk-reg31 (car extra) "adrp-str rt"))
+                (rd (xa-be-a64-chk-reg31 (cdr extra) "adrp-str rd"))
+                (w0 (xa-be-a64-u32 (fxor 2415919104 rd)))
+                (w1 (xa-be-a64-ldst-scaled-word (car li) rt rd 0 8))
+                (tr0 (xa-obj-mk-treloc pc 'a64-adrp sk sym 0 (fx+ pc 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pc 4) (cdr li) sk sym 0 (fx+ pc 8))))
+           (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
+             (cons (cons (fx+ widx 1) w1) (cons (cons widx w0) patches))
+             (cons tr1 (cons tr0 trels)) ext-set exts (nth 1 sr) (nth 2 sr))))
+        ((or (eq kind 'adrp2) (eq kind 'adrp2-off) (eq kind 'adrp2-add) (eq kind 'adrp2-add-off))
+         (let* ((off-p (or (eq kind 'adrp2-off) (eq kind 'adrp2-add-off)))
+                (add-p (or (eq kind 'adrp2-add) (eq kind 'adrp2-add-off)))
+                (_u (xa-be-a64-qs-chk-unpaired prev-qs))
+                (_q (if (and (not off-p) (has qs-set lbl)) (error (cat "xa-be-a64-obj-chunk-rels: unguarded static quote ref: " (str lbl))) nil))
+                (sr (if off-p (xa-be-a64-obj-syn-sym (fx+ cvbase lbl) syn-m syn-defs) (list lbl syn-m syn-defs)))
+                (sym (nth 0 sr))
+                (sk (if off-p 'text (xa-be-a64-obj-sym-kind sym tl dl bl ext-set)))
+                (rd (xa-be-a64-chk-reg31 (if add-p (car extra) extra) "adrp rd"))
+                (addend (if add-p (cdr extra) 0))
+                (w0 (xa-be-a64-u32 (fxor 2415919104 rd)))
+                (w1 (xa-be-a64-imm12-word 2432696320 rd rd 0))
+                (tr0 (xa-obj-mk-treloc pc 'a64-adrp sk sym addend (fx+ pc 4)))
+                (tr1 (xa-obj-mk-treloc (fx+ pc 4) 'a64-add-lo12 sk sym addend (fx+ pc 8))))
+           (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
+             (cons (cons (fx+ widx 1) w1) (cons (cons widx w0) patches))
+             (cons tr1 (cons tr0 trels)) ext-set exts (nth 1 sr) (nth 2 sr))))
+        (t
+         (error (cat "xa-be-a64-obj-chunk-rels: unknown reloc kind: " (str kind))))))))
+
+;; Patch and serialize all placed user code chunks into `(list bytes-list trels-rev ext-set exts-rev syn-defs)`.
+(def- xa-be-a64-obj-encode-chunks (placed oenv apple-p b-acc trels ext-set exts syn-m syn-defs)
+  (if (null placed)
+    (list (reverse b-acc) trels ext-set exts syn-defs)
+    (let* ((pl (car placed))
+           (cr (xa-be-a64-obj-chunk-rels (nth 1 pl) (nth 2 pl) oenv nil nil trels ext-set exts syn-m syn-defs))
+           (bs (xa-be-a64-obj-pvec-bytes (nth 0 pl) (nth 0 cr) apple-p)))
+      (xa-be-a64-obj-encode-chunks (cdr placed) oenv apple-p (cons bs b-acc)
+        (nth 1 cr) (nth 2 cr) (nth 3 cr) (nth 4 cr) (nth 5 cr)))))
+
+;; Emit a relocatable AArch64 ObjBundle from laid-out RT prefix IR `rt-code0` plus packed user code chunks `user-chunks`.
+(def- xa-be-a64-emit-obj-bundle-chunks (rt-code0 user-chunks data-forms0 bss-size0 global-defs tgt-desc opts)
+  (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
+         (data-forms (car dsplit))
+         (ubss-sz (cadr dsplit))
+         (ubss-base (if (fx> ubss-sz 0) (xa-be-a64-align-up bss-size0 16) bss-size0))
+         (bss-size (fx+ ubss-base ubss-sz))
+         (qs-set (xa-be-a64-qs-roots-set data-forms nil (map)))
+         (rt-code (if (fx> (map-len qs-set) 0) (xa-be-a64-qs-rewrite-obj-code rt-code0 qs-set nil) rt-code0))
+         (cinfo (xa-be-a64-layout-code-fixpoint rt-code 0 0))
+         (rt-end0 (nth 0 cinfo))
+         (rt-pad (xa-be-a64-align-pad rt-end0 32))
+         (rt-end (fx+ rt-end0 rt-pad))
+         (w-rt (nth 2 cinfo))
+         (rt-tdefs (xa-be-a64-obj-collect-defs w-rt 'text (nth 1 cinfo) 'func (map) nil))
+         (pl (xa-be-a64-obj-place-chunks user-chunks rt-end (nth 1 cinfo) (map) nil nil))
+         (text-lbls (nth 1 pl))
+         (u-tdefs (nth 2 pl))
+         (placed (nth 3 pl))
+         (dlay (xa-be-a64-layout-loop data-forms 0 0 nil (map)))
+         (data-lbls (cdr dlay))
+         (extra-bss0 (xa-be-a64-obj-opt opts 'bss-lbls nil))
+         (extra-bss (if (fx> ubss-sz 0) (xa-be-a64-qs-shift-bss-pairs (cddr dsplit) ubss-base extra-bss0) extra-bss0))
+         (bss-pairs (cons (cons "xa_bss_base" 0) extra-bss))
+         (bss-lbls (xa-o2-fwd-alist-to-map bss-pairs (map)))
+         (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
+         (rt-res (xa-be-a64-obj-encode-code w-rt 0 text-lbls data-lbls bss-lbls (map) apple-p nil nil nil))
+         (rt-pad-b (if (fx> rt-pad 0) (xa-obj-chunks-str (xa-be-a64-push-nops-enc (fxshr rt-pad 2) nil)) ""))
+         (ext-set0 (xa-obj-x64-str-set (nth 2 rt-res) (map)))
+         (oenv (vec text-lbls data-lbls bss-lbls qs-set))
+         (uc-res (xa-be-a64-obj-encode-chunks placed oenv apple-p nil (reverse (nth 1 rt-res)) ext-set0 (reverse (nth 2 rt-res)) (map) nil))
+         (text-bytes (bytes-concat (cons (nth 0 rt-res) (cons rt-pad-b (nth 0 uc-res)))))
+         (all-exts (reverse (nth 3 uc-res)))
+         (dres (xa-be-a64-obj-encode-data data-forms 0 text-lbls data-lbls bss-lbls (nth 2 uc-res) nil nil))
+         (data-bytes (car dres))
+         (tmap (xa-obj-map-num-trelocs (reverse (nth 1 uc-res)) text-lbls data-lbls (map) nil nil))
+         (dmap (xa-obj-map-num-drelocs (cdr dres) text-lbls data-lbls (nth 2 tmap) (nth 1 tmap) nil))
+         (d-defs (if (xa-be-a64-has-a32-p data-forms)
+                   (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil)
+                   (xa-be-a64-obj-data-defs data-forms data-lbls (map) nil nil)))
+         (b-defs (xa-be-a64-obj-collect-bss-defs bss-pairs (map) nil))
+         (local-defs (xa-append-fast rt-tdefs
+                       (xa-append-fast u-tdefs
+                         (xa-append-fast d-defs
+                           (xa-append-fast b-defs
+                             (xa-append-fast (reverse (nth 1 dmap)) (reverse (nth 4 uc-res))))))))
+         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (pad-ends (if apple-p (xa-be-a64-collect-pad-ends w-rt 0 nil) nil))
+         (bundle (xa-obj-mk-bundle "aarch64" (xa-tgt-os tgt-desc) (xa-tgt-obj-fmt tgt-desc)
+                   nil "" (xa-be-a64-obj-opt opts 'minos 0) (xa-be-a64-obj-opt opts 'sdk 0)
+                   text-bytes data-bytes bss-size (nth 0 tmap) (nth 0 dmap) local-defs resolved-globals all-exts)))
+    (xa-obj-set-pad-ends bundle pad-ends)))
+
+;; Finish a fused parallel large-program AArch64 object build (`n >= 2048` defs, non-lib, non-debug, non-FFI).
+(def- xa-be-a64-obj-fused-compile (cmod0 td minos sdk nursery-bytes) (!fs-ro !try)
+  (let* ((apple-p (xa-tgt-apple-p td))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (bclo-tbl (xa-air-rt-bclo-table))
+         (sr (xa-air-l-scan-cmod cmod0 top-fn nil))
+         (_srchk (if (xa-air-err-p sr) (error (cdr sr)) t))
+         (fn-lbl-mapp (xa-air-add-scan-def-lbls sr fn-lbl-map0))
+         (fn-sigs (nth 0 (cdr sr)))
+         (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+         (defs (car d-sp))
+         (top-defs (cdr d-sp))
+         (n-defs (xa-list-len defs))
+         (nworkers 8)
+         (qd (/ n-defs nworkers))
+         (rd (mod n-defs nworkers))
+         (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
+         (cmodw (xa-be-a64-cmod-chunk-init cmodp 0))
+         (id0 (xa-cmod-xcmid cmodp))
+         (sv-m (xa-be-a64-compute-ast-sv-lbls defs fn-sigs fn-lbl-mapp))
+         (tasks (xa-be-a64-split-fused-chunks-loop defs 0 nworkers qd rd id0 cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m nil))
+         (res-vec (pmap-vec xa-be-a64-par-fused-chunk tasks))
+         (top-res (if (null top-defs) nil
+                    (xa-be-a64-par-fused-chunk
+                      (list nworkers (+ id0 (* (+ nworkers 1) 10000000)) (* (+ nworkers 1) 1000000)
+                            top-defs cmodw fn-sigs fn-lbl-mapp top-fn nil sv-m))))
+         (new-id (+ id0 (* (+ nworkers 2) 10000000)))
+         (mres (xa-be-a64-par-merge-fused-res res-vec 0 nworkers cmodp new-id nil nil nil nil
+                 (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                 (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                 (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                 (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp)))
+         (mpl0 (if (xa-air-err-p mres) (error (cdr mres)) (cdr mres)))
+         (mpl (xa-be-a64-merge-top-fused top-res mpl0 new-id))
+         (u-chunks (nth 0 mpl0))
+         (top-chunks (nth 0 mpl))
+         (cmod2 (nth 1 mpl))
+         (u-refs0 (nth 2 mpl))
+         (bclo-refs0 (nth 3 mpl))
+         (uses-jit-p (nth 4 mpl))
+         (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
+         (main-ir0 (if apple-p
+                     (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-mapp) td nursery-bytes)
+                     (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-mapp) nursery-bytes)))
+         (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
+         (entry-ir (xa-obj-a64-use-err-h htake-p main-ir0))
+         (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (list entry-ir) (map) nil)))
+         (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil)
+                        (xa-obj-a64-jit-roots uses-jit-p
+                          (xa-obj-a64-darwin-main-roots apple-p nil
+                            (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
+         (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
+         (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))
+         (raw (xa-air-rt-shaken-raw-from-refs-opts td u-refs0 extra-roots link-mode nil))
+         (rt-mod-data (nth 0 raw))
+         (rt-rforms0 (nth 1 raw))
+         (rt-sigs (nth 2 raw))
+         (rt-lbl-map (nth 3 raw))
+         (rt-names-m (xa-air-rt-rform-names-map rt-rforms0 (map)))
+         (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
+         (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
+         (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p td)) rt-rforms0 rt-names-m))
+         (rr (xa-obj-a64-compile-rt-rforms (car pswap) td rt-sigs rt-lbl-map rt-dm cmod2p (xa-air-ra-target-a64) (not uses-jit-p)))
+         (cmod3 (car rr))
+         (rt-irs (cdr rr))
+         (t-refs (if uses-jit-p nil
+                   (->> (xa-obj-a64-irs-collect-ref-lbls rt-irs (map))
+                     (xa-be-a64-collect-chunks-rel-lbls u-chunks)
+                     (xa-be-a64-collect-chunks-rel-lbls top-chunks))))
+         (pre-init-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls entry-ir (xa-obj-x64-collect-ref-lbls (xa-cmod-xcmdata cmod3) t-refs))))
+         (ipr (xa-be-a64-init-program-ir (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-mapp))
+         (modf (car ipr))
+         (init-ir (cdr ipr))
+         (bclo-refs (if uses-jit-p (map-keys bclo-tbl)
+                      (xa-be-a64-merge-bclos bclo-refs0
+                        (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
+                          (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl)))))
+         (code-refs (if uses-jit-p nil (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl (xa-obj-a64-collect-ref-lbls init-ir pre-init-refs))))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-shaken-fns-opts modf code-refs nil nil nil) nil))
+         (pre-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls udata code-refs)))
+         (tramp-base (xa-append-fast
+                       (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p td)) nil uses-jit-p
+                         (xa-sb-has-p "rt_gc_run" rt-names-m) pre-refs
+                         (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs))
+                         (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs))
+                         (or uses-jit-p (and (not apple-p) (xa-sb-has-p "a64_detect_cpu_features" pre-refs))))
+                       (cdr pswap)))
+         (pthr-ir (if (or apple-p (and (not uses-jit-p) (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs)))) nil (xa-be-a64-emit-pthread-start-tramp)))
+         (stub-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs))))
+         (cstubs (if uses-jit-p nil (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)))
+         (tramp-ir (xa-append-fast tramp-base cstubs))
+         (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil) init-ir) nil))
+         (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
+         (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td minos) rt-data-pal)))
+         (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms td minos) rt-data-pal))
+         (rt-raw (if uses-jit-p rt-raw0 (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil)))
+         (rt-split (xa-rt-bss-split rt-raw 'lbl 'zeros))
+         (data-all (xa-append-fast (car rt-split) udata))
+         (opts (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'minos (xa-obj-parse-ver minos))
+                     (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
+         (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle-chunks rt-code (xa-append-fast u-chunks top-chunks)
+                                      data-all (cadr rt-split) '("main") td opts)))
+         (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td))))
+    (if apple-p (xa-obj-leaf-apple-emit (xa-obj-prune-bss-bundle bundle) td) (xa-obj-elf-emit bundle))))
+
+;; Fast-path large non-lib, non-debug, non-FFI AArch64 object builds (`>= 2048` defs) via 8-way fused parallel chunks
+;; so 33k-fn objects like `stage1_macos.o` avoid materializing whole-module AIR-H/AIR-L/MIR lists.
+;; Returns `(cons 'ok obj-bytes)`, `(cons 'cmod cmod0)` (reusing already-prepared `cmod0` on fallback), or `nil`.
+(def xa-be-a64-obj-try-fused (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs-ro !try !jit)
+  (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
+         (o2-real (if fs-p (cdr o2) o2))
+         (td8 (if (fx> (xa-list-len td) 8) (nth 8 td) nil)))
+    (if (not (and (xa-tgt-a64-p td) (not lib-p) (not has-hdr-p) (not check-p) (not fs-p)
+                  (not (eq o2-real 'o0)) (not (eq o2-real 'size))
+                  (not (xa-tgt-shared-rt-p td)) (null td8)
+                  (fx>= (xa-list-len forms) 2048)))
+      nil
+      (let* ((mt-opts (xa-mt-opts-mk-cli td t nil pfx minos sdk (xa-be-a64-cli-lse-p)))
+             (cmod0 (xa-xao-cmod-fp-contract-mode
+                      (xa-air-prep-cmod-mt-stash forms caps-str shk o2-real contracts tc-mode mt-opts allow-stash)
+                      fp-contract))
+             (ffi (xa-cmod-ffi cmod0))
+             (exts (if (pairp ffi) (car ffi) nil))
+             (exps (if (pairp ffi) (cdr ffi) nil))
+             (cbs (xa-ffi-collect-callbacks cmod0))
+             (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0)))))
+        (if (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmdbg cmod0))
+                 (null exps) (null exts) (null cbs)
+                 (null (xa-cmod-xcmprof cmod0)) (null (xa-cmod-trace-fn cmod0)) (fx>= n-f0 2048))
+          (cons 'ok (xa-be-a64-obj-fused-compile cmod0 td minos sdk nursery-bytes))
+          (cons 'cmod cmod0))))))
 
 ;;; src/xa_be_wasm.aln -- Verified Post-H2L AIR-L to WebAssembly (wasm32-unknown-unknown / wasm32-wasi) Backend
 ;;;
@@ -457140,7 +457492,7 @@ BJ U2 ^ !BJ0 xA8w
     (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
 
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
-(def- xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
+(def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
 
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
@@ -457648,7 +458000,7 @@ BJ U2 ^ !BJ0 xA8w
         (xa-obj-a64-ir-rt-refs (cdr forms) seen acc)))))
 
 ;; Collect distinct `rt_*` symbol references across a list of AArch64 IR lists.
-(def- xa-obj-a64-irs-rt-refs (irs seen acc)
+(def xa-obj-a64-irs-rt-refs (irs seen acc)
   (if (null irs)
     acc
     (let ((r (xa-obj-a64-ir-rt-refs (car irs) seen acc)))
@@ -458319,7 +458671,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
-(def- xa-obj-a64-jit-roots (uses-jit-p roots)
+(def xa-obj-a64-jit-roots (uses-jit-p roots)
   (if uses-jit-p
     (let ((bclo-tbl (xa-air-rt-bclo-table)))
       (cons "rt_sandbox_worker_main"
@@ -458334,7 +458686,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
 ;; code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
-(def- xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
+(def xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
   (if uses-jit-p
     (let ((def-lbls (->> (put (map) "xa_bss_base" t)
                       (xa-obj-a64-label-set tramp-ir)
@@ -458792,15 +459144,16 @@ BJ U2 ^ !BJ0 xA8w
                        (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
 
-;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
+;; `xa-obj-prep-lmod` with explicit `--fp-contract` override and optional pre-built `cmod0-pre` (avoids double prep on fallback).
+(def- xa-obj-prep-lmod-fpc-pre (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
          (o2-real (if fs-p (cdr o2) o2))
          (o0-p (eq o2-real 'o0))
-         (mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
-         (cmod0a (xa-xao-cmod-fp-contract-mode
-                   (xa-air-prep-cmod-mt-stash forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash)
-                   fp-contract))
+         (cmod0a (if (not (null cmod0-pre)) cmod0-pre
+                   (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
+                     (xa-xao-cmod-fp-contract-mode
+                       (xa-air-prep-cmod-mt-stash forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash)
+                       fp-contract))))
          (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
          (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
          (dctx (cond ((not (null wdbg)) (xa-dws-ctx (nth 1 wdbg)))
@@ -458848,6 +459201,10 @@ BJ U2 ^ !BJ0 xA8w
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+
+;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
+  (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract nil))
 
 ;; Build an O(1) lookup set of lowercase user function names in `fns`.
 (def- xa-obj-wc-fn-set (fns m)
@@ -459239,12 +459596,16 @@ BJ U2 ^ !BJ0 xA8w
                   (error "Target error: --emit-modulemap requires --emit-header <path>")
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
-         (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
-         (fs-p (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding"))
+         (fr (xa-be-a64-obj-try-fused forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract))
+         (fused-p (and (pairp fr) (eq (car fr) 'ok)))
+         (prep (if fused-p nil
+                 (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract
+                   (if (and (pairp fr) (eq (car fr) 'cmod)) (cdr fr) nil))))
+         (ffi (if (and has-hdr (not (null prep))) (cons (nth 5 prep) (nth 6 prep)) nil))
+         (fs-p (and (not (null prep)) (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding")))
          (has-eb (and (xa-ffi-tgt-has-eb-host-p td) (not fs-p)))
-         (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
-         (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk))
+         (_verify (if (and check-p (not (null prep))) (xa-air-m4b-verify-user (nth 1 prep)) t))
+         (obj-bytes (if fused-p (cdr fr) (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
          (hdr-text (if has-hdr (xa-ffi-emit-header-for-tgt-opts (car ffi) (cdr ffi) pfx td has-eb) nil))
          (mm-text (if has-mm
                     (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)

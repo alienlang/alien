@@ -563,7 +563,7 @@
       (xa-be-a64-collect-rels-lbls (cdr rels) (if (stringp lbl) (xa-sb-put lbl t m) m)))))
 
 ;; Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
-(def- xa-be-a64-collect-chunks-rel-lbls (chunks m)
+(def xa-be-a64-collect-chunks-rel-lbls (chunks m)
   (if (null chunks)
     m
     (xa-be-a64-collect-chunks-rel-lbls (cdr chunks)
@@ -787,7 +787,7 @@
     (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
 
 ;; Merge the top-init fused worker result into the main AArch64 fused payload while keeping its code chunks separate.
-(def- xa-be-a64-merge-top-fused (top-res mpl new-id)
+(def xa-be-a64-merge-top-fused (top-res mpl new-id)
   (cond
     ((null top-res)
      (list nil (nth 1 mpl) (nth 2 mpl) (nth 3 mpl) (nth 4 mpl)))
