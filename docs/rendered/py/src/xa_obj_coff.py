@@ -1397,10 +1397,7 @@ def xa_be_x64_leaf_emit_tramp_tags(c_sym, alien_fn, params, ret_ty, on_err, clon
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (lambda __th_7: cons([25, 11, 10], __th_7))(cons([31, 10, 255], __th_6))
-                                            )(cons([16, 10, "rt_lib_init_errbuf"], __th_5))
+                                            (lambda __th_6: cons([25, 11, 10], __th_6))(cons([16, 10, "rt_lib_init_errbuf"], __th_5))
                                     )(cons([25, 11, 10], __th_4))
                             )(cons([16, 10, "rt_lib_err_active"], __th_3))
                     )(cons([33, 11, 1], __th_2))

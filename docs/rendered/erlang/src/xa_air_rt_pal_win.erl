@@ -2065,7 +2065,7 @@ xa_air_rt_pal_win_init_and_attach() ->
             ],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 1],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0, 1],
-            [store, i8, ['i64->ptr', ['sym-addr', "rt_lib_init_errbuf"]], 0, [trunc, i8, 0]],
+            [store, i64, ['i64->ptr', ['sym-addr', "rt_lib_init_errbuf"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1],
             [ret, 0]
         ],

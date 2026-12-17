@@ -98,7 +98,12 @@ fn xa_air_rt_pal_lib_lifecycle_state() -> Val {
                                 ]
                             ]
                         ],
-                        vec![sym("$x4"), vec![sym("i64->ptr"), vec![sym("+"), sym("dst"), sym("i")]], 0, 0]
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("i"), 0],
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("dst")], 0, 0],
+                            vec![sym("$x4"), vec![sym("i64->ptr"), vec![sym("+"), sym("dst"), sym("i")]], 0, 0]
+                        ]
                     ]
                 ]
             ]
@@ -1170,10 +1175,10 @@ fn xa_air_rt_pal_lib_init_and_attach() -> Val {
                                                     vec![sym("$x48"), vec![sym("sym-addr"), "rt_multicore_active"], 0, 1],
                                                     vec![
                                                         sym("store"),
-                                                        sym("i8"),
+                                                        sym("i64"),
                                                         vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_errbuf"]],
                                                         0,
-                                                        vec![sym("trunc"), sym("i8"), 0]
+                                                        0
                                                     ],
                                                     vec![sym("$x48"), sym("ist"), 0, 1]
                                                 ],

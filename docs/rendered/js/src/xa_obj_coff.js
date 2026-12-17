@@ -1519,8 +1519,7 @@ function xaBeX64LeafEmitTrampTags(cSym, alienFn, params, retTy, onErr, clone, td
     const __th_4 = cons([16n, 10n, "rt_lib_err_active"], __th_3);
     const __th_5 = cons([25n, 11n, 10n], __th_4);
     const __th_6 = cons([16n, 10n, "rt_lib_init_errbuf"], __th_5);
-    const __th_7 = cons([31n, 10n, 255n], __th_6);
-    return cons([25n, 11n, 10n], __th_7);
+    return cons([25n, 11n, 10n], __th_6);
   })();
   const g1 = cons([5n, "ne", lSlow], xaBeX64LeafChkArgsTd(eps, win64P, g0));
   const g2 = xaBeX64LeafTagArgsTd(eps, 0n, 0n, 0n, win64P, g1);

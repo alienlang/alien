@@ -4074,9 +4074,8 @@ fun xaBeX64LeafEmitTramp3(cSym: Any?, alienFn: Any?, params: Any?, retTy: Any?, 
         val __th_3 = Pair(listOf(16L, 0L, "rt_lib_err_active"), __th_2)
         val __th_4 = Pair(listOf(25L, 11L, 0L), __th_3)
         val __th_5 = Pair(listOf(16L, 10L, "rt_lib_init_errbuf"), __th_4)
-        val __th_6 = Pair(listOf(31L, 10L, 255L), __th_5)
-        val __th_7 = Pair(listOf(25L, 11L, 10L), __th_6)
-        Pair(listOf(5L, "ne", lSlow), __th_7)
+        val __th_6 = Pair(listOf(25L, 11L, 10L), __th_5)
+        Pair(listOf(5L, "ne", lSlow), __th_6)
     }
     val g2 = run {
         when {
@@ -4092,10 +4091,7 @@ fun xaBeX64LeafEmitTramp3(cSym: Any?, alienFn: Any?, params: Any?, retTy: Any?, 
         }
     }
     if (slow0.first == listOf(0L, cSym)) {
-        return xaRevPrepend(
-            g2,
-            Pair(listOf(51L), xaAppendFast(cl[1], Pair(listOf(51L), Pair(listOf(0L, lSlow), slow0.second))))
-        )
+        return xaRevPrepend(g2, xaAppendFast(cl[1], Pair(listOf(51L), Pair(listOf(0L, lSlow), slow0.second))))
     } else {
         error("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " + cSym)
     }
@@ -4665,7 +4661,6 @@ fun xaBeX64LeafZcTrampTry(d: Any?, flbl: Any?, idx: Any?, td: Any?): Any? {
         val g1 = listOf(
             listOf(5L, "ne", lSlow),
             listOf(25L, 11L, 10L),
-            listOf(31L, 10L, 255L),
             listOf(16L, 10L, "rt_lib_init_errbuf"),
             listOf(25L, 11L, 0L),
             listOf(16L, 0L, "rt_lib_err_active"),
@@ -4676,10 +4671,7 @@ fun xaBeX64LeafZcTrampTry(d: Any?, flbl: Any?, idx: Any?, td: Any?): Any? {
         )
         val fast = xaBeX64LeafZcFastBody(cSym, m.first, m.second)
         if (slow0.first == listOf(0L, cSym)) {
-            return xaRevPrepend(
-                g1,
-                Pair(listOf(51L), xaAppendFast(fast, Pair(listOf(51L), Pair(listOf(0L, lSlow), slow0.second))))
-            )
+            return xaRevPrepend(g1, xaAppendFast(fast, Pair(listOf(51L), Pair(listOf(0L, lSlow), slow0.second))))
         } else {
             error("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " + cSym)
         }

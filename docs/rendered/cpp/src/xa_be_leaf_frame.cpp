@@ -5557,9 +5557,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{16}, int64_t{0}, "rt_lib_err_active"), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{0}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_lib_init_errbuf"), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{31}, int64_t{10}, int64_t{255}), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{10}), _x_th_6);
-    return al_cons(al_list(int64_t{5}, "ne", l_slow), _x_th_7);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{10}), _x_th_5);
+    return al_cons(al_list(int64_t{5}, "ne", l_slow), _x_th_6);
   }();
   const auto g2 = [&]() -> AlVal {
     if (al_truthy(raw_p)) {
@@ -5573,10 +5572,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_equal(al_head(slow0), al_list(int64_t{0}, c_sym))) {
     return xa_rev_prepend(
       g2,
-      al_cons(al_list(int64_t{51}), xa_append_fast(
+      xa_append_fast(
         al_at_c<1>(cl),
         al_cons(al_list(int64_t{51}), al_cons(al_list(int64_t{0}, l_slow), al_tail(slow0)))
-      ))
+      )
     );
   } else {
     throw std::runtime_error(al_str(al_cat("xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: ", c_sym)));
@@ -6219,7 +6218,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto g1 = al_list(
       al_list(int64_t{5}, "ne", l_slow),
       sexp(int64_t{25}, int64_t{11}, int64_t{10}),
-      sexp(int64_t{31}, int64_t{10}, int64_t{255}),
       sexp(int64_t{16}, int64_t{10}, "rt_lib_init_errbuf"),
       sexp(int64_t{25}, int64_t{11}, int64_t{0}),
       sexp(int64_t{16}, int64_t{0}, "rt_lib_err_active"),
@@ -6232,10 +6230,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_equal(al_head(slow0), al_list(int64_t{0}, c_sym))) {
       return xa_rev_prepend(
         g1,
-        al_cons(sexp(int64_t{51}), xa_append_fast(
+        xa_append_fast(
           fast,
           al_cons(sexp(int64_t{51}), al_cons(al_list(int64_t{0}, l_slow), al_tail(slow0)))
-        ))
+        )
       );
     } else {
       throw std::runtime_error(al_str(al_cat("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: ", c_sym)));
