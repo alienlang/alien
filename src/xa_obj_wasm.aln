@@ -759,8 +759,24 @@
                 nil))
             nil))))))
 
-;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`;
-;; `lc` is 0 (none), 1 (last op was an invertible comparison), or 2 (last op was i64.extend_i32_{s,u}).
+;; True when pending narrow sign-extend `lc` (3=i8, 4=i16, 5=i32) is dead before truncating store/wrap `op`.
+(def- xa-obj-wasm-pp-drop-ext-p (lc op)
+  (cond
+    ((fx= lc 3) (fx= op 60))
+    ((fx= lc 4) (or (fx= op 60) (fx= op 61)))
+    ((fx= lc 5) (or (fx= op 60) (fx= op 61) (fx= op 62) (fx= op 167)))
+    (t nil)))
+
+;; True when `op` (`194`=i8, `195`=i16, `196`=i32 sign-extend) is already implied by prior sign-extended op `lc`.
+(def- xa-obj-wasm-pp-skip-ext-p (lc op)
+  (cond
+    ((or (fx= lc 3) (fx= lc 6)) (or (fx= op 194) (fx= op 195) (fx= op 196)))
+    ((or (fx= lc 4) (fx= lc 7)) (or (fx= op 195) (fx= op 196)))
+    ((or (fx= lc 5) (fx= lc 8)) (fx= op 196))
+    (t nil)))
+
+;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs wrap-map)`;
+;; `lc` tracks the preceding op for inversion/cancellation/sign-extension peepholes (0..8).
 (def xa-obj-wasm-pp-rw (xs lp d w pend lc cs acc)
   (cond
     ((null xs) (cons (xa-obj-wasm-pp-flush pend acc) cs))
@@ -779,16 +795,29 @@
              ((fx= op 32)
               (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
                      (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
-                     (src (get (nth 1 lp) (car r))))
-                (if (and (not (null dst)) (eq (get (nth 1 lp) (car dst)) (car r)))
-                  (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs (cdr (xa-obj-wasm-pp-skip-dbg (cdr r) acc)))
-                  (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
+                     (src (get (nth 1 lp) (car r)))
+                     (u (if (null src) (car r) src))
+                     (wl (let ((wm (nth 3 lp))) (if (null wm) nil (get wm u)))))
+                (cond
+                  ((and (not (null dst)) (eq (get (nth 1 lp) (car dst)) (car r)))
+                   (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs (cdr (xa-obj-wasm-pp-skip-dbg (cdr r) acc))))
+                  ((and (not (null wl))
+                        (let ((sk (car (xa-obj-wasm-pp-skip-dbg (cdr r) nil))))
+                          (and (pairp sk) (not (pairp (car sk))) (fx= (car sk) 167))))
+                   (let ((sk (xa-obj-wasm-pp-skip-dbg (cdr r) nil)))
+                     (xa-obj-wasm-pp-rw (cdr (car sk)) lp d w -1 0 cs
+                       (xa-obj-wasm-bs (reverse (cdr sk)) (xa-obj-wasm-pp-lop 32 wl (xa-obj-wasm-pp-flush pend acc))))))
+                  (t (xa-obj-wasm-pp-rw-get (cdr r) u lp d w pend lc cs acc)))))
              ((or (fx= op 33) (fx= op 34))
               (xa-obj-wasm-pp-rw-set op (xa-obj-wasm-pp-uleb (cdr xs) 0 1) lp d w pend lc cs acc))
              ((and (fx= op 69) (fx= lc 1) (fx< pend 0))
               (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 0 cs (xa-obj-wasm-pp-inv-top acc)))
              ((and (fx= op 167) (fx= lc 2) (fx< pend 0))
               (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 0 cs (xa-obj-wasm-pp-drop-top acc)))
+             ((and (fx< pend 0) (xa-obj-wasm-pp-skip-ext-p lc op))
+              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 lc cs acc))
+             ((and (fx< pend 0) (xa-obj-wasm-pp-drop-ext-p lc op))
+              (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-drop-top acc)))
              (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))))
 
 ;; Elide write-only locals while preserving the producer and its stack effect.
@@ -833,8 +862,54 @@
     (t
      (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
            (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d)))
-           (lc2 (cond ((fx>= (xa-obj-wasm-pp-inv-cmp op) 0) 1) ((or (fx= op 172) (fx= op 173)) 2) (t 0))))
+           (lc2 (cond ((fx>= (xa-obj-wasm-pp-inv-cmp op) 0) 1)
+                      ((or (fx= op 172) (fx= op 173)) 2)
+                      ((fx= op 194) 3) ((fx= op 195) 4) ((fx= op 196) 5)
+                      ((fx= op 48) 6) ((fx= op 50) 7) ((fx= op 52) 8)
+                      (t 0))))
        (xa-obj-wasm-pp-rw (car r) lp d2 w -1 lc2 cs (cdr r))))))
+
+;; Count `local.get p; i32.wrap_i64` occurrences for immutable parameters `p < np` (`writes[p] == nil`) in O(N).
+(def- xa-obj-wasm-pp-wrap-counts (xs np writes m)
+  (cond
+    ((null xs) m)
+    ((pairp (car xs)) (xa-obj-wasm-pp-wrap-counts (cdr xs) np writes m))
+    ((fx= (car xs) 32)
+     (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+            (v (car r)))
+       (if (and (fx< v np) (null (get writes v)))
+         (let ((sk (car (xa-obj-wasm-pp-skip-dbg (cdr r) nil))))
+           (if (and (pairp sk) (not (pairp (car sk))) (fx= (car sk) 167))
+             (xa-obj-wasm-pp-wrap-counts (cdr sk) np writes (xa-obj-wasm-pp-inc m v))
+             (xa-obj-wasm-pp-wrap-counts (cdr r) np writes m)))
+         (xa-obj-wasm-pp-wrap-counts (cdr r) np writes m))))
+    (t (xa-obj-wasm-pp-wrap-counts (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) np writes m))))
+
+;; Collect unused scratch `i32` (`127`) local indices in the tail scratch region `idx >= start` of `locals`.
+(def- xa-obj-wasm-pp-free-i32 (locals i np start gets writes acc)
+  (if (null locals)
+    (reverse acc)
+    (let ((li (fx+ np i)))
+      (xa-obj-wasm-pp-free-i32 (cdr locals) (fx+ i 1) np start gets writes
+        (if (and (fx>= i start) (fx= (car locals) 127) (null (get gets li)) (null (get writes li)))
+          (cons li acc) acc)))))
+
+;; Bind immutable i64 parameters with `>= 7` `i32.wrap_i64` reads to free scratch i32 locals: `(wmap . winit)`.
+(def- xa-obj-wasm-pp-wrap-bind (p np wcnts free wmap winit)
+  (if (or (fx>= p np) (null free))
+    (cons wmap (reverse winit))
+    (let ((c (get wcnts p)))
+      (if (and (numberp c) (fx>= c 7))
+        (xa-obj-wasm-pp-wrap-bind (fx+ p 1) np wcnts (cdr free) (put wmap p (car free)) (cons (cons p (car free)) winit))
+        (xa-obj-wasm-pp-wrap-bind (fx+ p 1) np wcnts free wmap winit)))))
+
+;; Emit entry initializers `(loc 32 p); i32.wrap_i64; (loc 33 w)` for hoisted parameter wraps onto reversed `acc`.
+(def- xa-obj-wasm-pp-wrap-pre (winit acc)
+  (if (null winit)
+    acc
+    (let ((e (car winit)))
+      (xa-obj-wasm-pp-wrap-pre (cdr winit)
+        (cons (list 'loc 33 (cdr e)) (cons 167 (cons (list 'loc 32 (car e)) acc)))))))
 
 ;; Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 (def xa-obj-wasm-pp-noreturn-p (op)
@@ -844,15 +919,24 @@
 (def xa-obj-wasm-pp-body-rw (body np locals rv trap-fn)
   (let* ((sc (xa-obj-wasm-pp-scan body (map) (map) 0 -1))
          (copies (if (null locals) (map) (xa-obj-wasm-pp-copies body np (nth 0 sc) (nth 1 sc) (map) (map) (map))))
+         (nloc (xa-obj-wasm-len locals))
+         (wp (if (and (fx> np 0) (fx>= nloc 17))
+               (let* ((free (xa-obj-wasm-pp-free-i32 locals 0 np (if (fx> nloc 21) (fx- nloc 21) 0) (nth 0 sc) (nth 1 sc) nil)))
+                 (if (null free)
+                   (cons nil nil)
+                   (xa-obj-wasm-pp-wrap-bind 0 np (xa-obj-wasm-pp-wrap-counts body np (nth 1 sc) (map)) free (map) nil)))
+               (cons nil nil)))
          (ntbr (nth 2 sc))
          (w (cond ((fx= ntbr 0) 0) ((xa-obj-wasm-pp-noreturn-p (nth 3 sc)) 1) (t 2)))
          (mv-chk (if (and (fx= w 2) (not (null rv)) (not (null (cdr rv))))
                    (error "wasm-pp: multi-value return unsupported in trap wrapper") t))
-         (pre (cond ((fx= w 0) nil)
-                    ((fx= w 1) (xa-obj-wasm-block 64 nil))
-                    (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 nil)))))
+         (pre0 (xa-obj-wasm-pp-wrap-pre (cdr wp) nil))
+         (pre (cond ((fx= w 0) pre0)
+                    ((fx= w 1) (xa-obj-wasm-block 64 pre0))
+                    (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 pre0)))))
          (aliased (xa-obj-wasm-pp-aliased-srcs (map-keys copies) copies (map)))
-         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 0 nil pre)))
+         (wmap (if (and (not (null (car wp))) (fx> (map-len (car wp)) 0)) (car wp) nil))
+         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased wmap) 0 w -1 0 nil pre)))
     (cond
       ((fx= w 0) r)
       (t (let* ((noeh-try (fx< trap-fn 0))
