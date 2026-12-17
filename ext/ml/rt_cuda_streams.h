@@ -1258,9 +1258,15 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
     return true;
 }
 
-/* Forward declaration: full-duplex Host-SHM DMA capture/eager router (rt_dist_shm_dma.h). */
+/* Forward declarations: full-duplex Host-SHM DMA capture/eager routers (rt_dist_shm_dma.h). */
 static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot *in, RtSlot *out,
                            int op_code, CUstream stream, char *errcode, char *errbuf, size_t errsz);
+static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
+                                 const RtSlot *weight, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
+                                 CUstream stream, char *errcode, char *errbuf, size_t errsz);
+static bool rt_dma_cap_launch_rmsnorm_fb(RtState *st, int pg_id, CUdeviceptr in_ptr, CUdeviceptr res_ptr,
+                                         CUdeviceptr w_ptr, CUdeviceptr out_ptr, uint64_t rows, uint64_t cols,
+                                         float eps, CUstream stream);
 
 /* Capture-safe single-tensor collective on active stream st->cu.stream (eager or CUDA Graph capture).
  * kind: 1 = ALLREDUCE (auto P2P fast path + Host-SHM DMA + NCCL fallback), 2 = ALLGATHER, 3 = REDUCESCATTER. */
@@ -1357,6 +1363,86 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
         return false;
     }
     snprintf(payload, payload_sz, "nccl");
+    return true;
+}
+
+/* Capture-safe fused AllReduce_sum + optional Residual + RMSNorm (BF16) on active stream st->cu.stream.
+ * Uses single-launch Zero-Copy Direct-SHM kernel when eligible, with fail-closed AR + RMSNorm fallback. */
+static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
+                                               uint64_t in_h, uint64_t res_h, uint64_t w_h, uint64_t out_h,
+                                               uint64_t rows, uint64_t cols, float eps,
+                                               char *payload, size_t payload_sz,
+                                               char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_streams_ensure(st, errcode, errbuf, errsz)) return false;
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return false;
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires an active nccl process group");
+        return false;
+    }
+    if (rows == 0ull || cols < 8ull || (cols & 7ull) != 0ull || !isfinite(eps) || eps < 0.0f) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires rows>=1, cols>=8 (mult of 8), finite eps>=0");
+        return false;
+    }
+    uint64_t need_n = 0ull;
+    if (__builtin_mul_overflow(rows, cols, &need_n) || need_n > (uint64_t)INT64_MAX) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE shape overflow");
+        return false;
+    }
+    RtSlot *in = rt_lookup_handle(st, in_h);
+    RtSlot *res = (res_h != 0ull) ? rt_lookup_handle(st, res_h) : NULL;
+    RtSlot *w = rt_lookup_handle(st, w_h);
+    RtSlot *out = rt_lookup_handle(st, out_h);
+    if (!in || !w || !out || (res_h != 0ull && !res)) {
+        strcpy(errcode, "ERR_STALE_HANDLE");
+        snprintf(errbuf, errsz, "stale handle in NCCL_ALLREDUCE_RMSNORM_CAPTURE");
+        return false;
+    }
+    if (!in->is_cuda || !w->is_cuda || !out->is_cuda || (res && !res->is_cuda) ||
+        in->dtype != DT_BF16 || w->dtype != DT_BF16 || out->dtype != DT_BF16 || (res && res->dtype != DT_BF16)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires BF16 CUDA slots");
+        return false;
+    }
+    if ((uint64_t)in->numel != need_n || (uint64_t)out->numel != need_n || (uint64_t)w->numel != cols ||
+        (res && (uint64_t)res->numel != need_n)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE tensor numel mismatch");
+        return false;
+    }
+    CUdeviceptr align_m = in->dev_ptr | w->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u);
+    if ((align_m & 15u) != 0u) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires 16-byte aligned CUDA slots");
+        return false;
+    }
+    CUstream stream = st->cu.stream;
+    int rc = rt_dma_cap_ar_rmsnorm(st, pg, in, res, w, out, rows, cols, eps, stream, errcode, errbuf, errsz);
+    if (rc < 0) return false;
+    if (rc > 0) {
+        snprintf(payload, payload_sz, "shm_dma_fused");
+        return true;
+    }
+    /* Fail-closed fallback: separate AllReduce + BF16 RMSNorm (reject res==out aliasing which would clobber res). */
+    if (res && res->dev_ptr == out->dev_ptr) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual==out");
+        return false;
+    }
+    char ar_path[32];
+    if (!rt_streams_nccl_capture_op(st, 1, pg_id, in_h, out_h, "sum", ar_path, sizeof(ar_path), errcode, errbuf, errsz)) {
+        return false;
+    }
+    if (!rt_dma_cap_launch_rmsnorm_fb(st, pg_id, out->dev_ptr, res ? res->dev_ptr : 0u, w->dev_ptr, out->dev_ptr,
+                                      rows, cols, eps, stream)) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed");
+        return false;
+    }
+    snprintf(payload, payload_sz, "fallback_%s", ar_path);
     return true;
 }
 
@@ -1844,7 +1930,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
      * (S7 policy); only explicit NCCL_*_CAPTURE verbs run on the capturing stream. */
     bool is_nccl_capture = (strcmp(verb, "NCCL_ALLREDUCE_CAPTURE") == 0 ||
                             strcmp(verb, "NCCL_ALLGATHER_CAPTURE") == 0 ||
-                            strcmp(verb, "NCCL_REDUCESCATTER_CAPTURE") == 0);
+                            strcmp(verb, "NCCL_REDUCESCATTER_CAPTURE") == 0 ||
+                            strcmp(verb, "NCCL_ALLREDUCE_RMSNORM_CAPTURE") == 0);
     if (st->cu.is_capturing &&
         (strcmp(verb, "STREAM_SYNC") == 0 || strcmp(verb, "EVENT_SYNC") == 0 ||
          strcmp(verb, "EVENT_ELAPSED_MS") == 0 || (strncmp(verb, "NCCL_", 5) == 0 && !is_nccl_capture))) {
@@ -2473,6 +2560,25 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         }
         return rt_streams_nccl_capture_op(st, 3, pg_id, in_h, out_h, toks[6], payload, payload_sz,
                                           errcode, errbuf, errsz) ? 1 : -1;
+    }
+
+    if (strcmp(verb, "NCCL_ALLREDUCE_RMSNORM_CAPTURE") == 0) {
+        int pg_id = 0;
+        uint64_t in_h = 0, res_h = 0, w_h = 0, out_h = 0, rows = 0, cols = 0;
+        char *ep = NULL;
+        errno = 0;
+        double eps_d = (ntoks == 11) ? strtod(toks[10], &ep) : 0.0;
+        if (ntoks != 11 || !rt_parse_int(toks[3], &pg_id) ||
+            !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &res_h) ||
+            !rt_parse_u64(toks[6], &w_h) || !rt_parse_u64(toks[7], &out_h) ||
+            !rt_parse_u64(toks[8], &rows) || !rt_parse_u64(toks[9], &cols) ||
+            errno != 0 || ep == toks[10] || !ep || *ep != '\0') {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE expects pg_id in_h res_h weight_h out_h rows cols eps");
+            return -1;
+        }
+        return rt_streams_nccl_ar_rmsnorm_capture(st, pg_id, in_h, res_h, w_h, out_h, rows, cols, (float)eps_d,
+                                                  payload, payload_sz, errcode, errbuf, errsz) ? 1 : -1;
     }
 
     return 0;
