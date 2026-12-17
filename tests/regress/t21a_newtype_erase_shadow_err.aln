@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Erased newtype constructor guard cannot be hijacked by a local shadowing <struct>-p.
+(struct Pt (x i64))
+(newtype W Pt)
+
+(def forge-w (any-val)
+  (let ((pt-p (lambda (v) t)))
+    (make-W any-val)))
+
+(def main () -> i64
+  (let ((w (forge-w "NOT-A-PT")))
+    (Pt-x (W-val w))))
