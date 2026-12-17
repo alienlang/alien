@@ -2944,3 +2944,50 @@
                   (xa-air-opt-r18-alg-sel-fn (xa-air-opt-r17-prom-entry-loop-fn (xa-air-opt-r17-inv-bparam-fn rf1)))))))
            (rf2 (if (eq mid rf1) mid (xa-air-opt-r18-range-fold-fn mid))))
       (xa-air-opt-r19-simd-early-exit-fn (xa-air-opt-r19-sentinel-bce-fn (xa-air-opt-r17-hot-layout-fn (xa-air-opt-r17-stlf-sink-fn rf2)))))))
+
+;; Collect single-dst `i64` defining instructions across `blocks` into `dm` (`var -> inst`).
+(def- xa-air-opt-dp-i64-defs-insts ((insts vec) (i i64) (n i64) dm)
+  (if (fx>= i n) dm
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
+      (xa-air-opt-dp-i64-defs-insts insts (fx+ i 1) n
+        (if (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))
+          (put dm (xa-air-v-dst-name (car ds)) ins) dm)))))
+
+;; Build lazy `var -> inst` map for single-dst `i64` instructions across `blocks`.
+(def- xa-air-opt-dp-i64-defs-blks ((blocks vec) (b i64) (nb i64) dm)
+  (if (fx>= b nb) dm
+    (let ((is (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-dp-i64-defs-blks blocks (fx+ b 1) nb (xa-air-opt-dp-i64-defs-insts is 0 (vec-len is) dm)))))
+
+;; Pre-extract predecessor edge-arg vectors for `ps` targeting `tname` (returns nil if any pred lacks args).
+(def- xa-air-opt-dp-pred-evec (ps tname blocks acc)
+  (if (null ps) (reverse acc)
+    (let ((ea (xa-air-opt-dp-pred-eargs (car ps) tname blocks)))
+      (if (null ea) nil (xa-air-opt-dp-pred-evec (cdr ps) tname blocks (cons (xa-air-list-to-vec ea) acc))))))
+
+;; Union self-contained static ranges across pre-extracted pred arg vectors `evecs` for param index `j` (O(1)/pred).
+(def- xa-air-opt-dp-join-i64-param (evecs (j i64) valtbl dm acc)
+  (if (null evecs) acc
+    (let* ((ev (car evecs)) (arg (if (fx< j (vec-len ev)) (vec-ref ev j) nil))
+           (rg (if (null arg) nil (xa-air-opt-dp-static-i64-srng arg valtbl dm 3 0))))
+      (if (null rg) nil
+        (let ((nacc (if (null acc) rg
+                      (cons (if (< (car rg) (car acc)) (car rg) (car acc))
+                            (if (> (cdr rg) (cdr acc)) (cdr rg) (cdr acc))))))
+          (xa-air-opt-dp-join-i64-param (cdr evecs) j valtbl dm nacc))))))
+
+;; Walk `params` seeding `srng` for each `i64` block param using pre-extracted `evecs` and cached `dm` (returns `(dm . srng)`).
+(def- xa-air-opt-dp-join-i64-walk (params (j i64) evecs blocks valtbl dm srng)
+  (if (null params) (cons dm srng)
+    (let ((p (car params)))
+      (if (not (equal (str (xa-air-v-param-type p)) "i64"))
+        (xa-air-opt-dp-join-i64-walk (cdr params) (fx+ j 1) evecs blocks valtbl dm srng)
+        (let* ((dm1 (if (eq dm 'unset) (xa-air-opt-dp-i64-defs-blks blocks 0 (vec-len blocks) (map)) dm))
+               (rg (xa-air-opt-dp-join-i64-param evecs j valtbl dm1 nil)))
+          (xa-air-opt-dp-join-i64-walk (cdr params) (fx+ j 1) evecs blocks valtbl dm1
+            (if (null rg) srng (put srng (xa-air-v-param-name p) rg))))))))
+
+;; Seed `srng` for `i64` block params of `blk` using function-wide lazy `dm` cache (`'unset` until first `i64` join).
+(def xa-air-opt-dp-join-i64-srng (params ps tname blocks valtbl dm srng)
+  (let ((evecs (xa-air-opt-dp-pred-evec ps tname blocks nil)))
+    (if (null evecs) (cons dm srng) (xa-air-opt-dp-join-i64-walk params 0 evecs blocks valtbl dm srng))))

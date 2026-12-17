@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for dom-prop signed-64 interval overflow folding (`l.{add,sub,mul}.ovf`).
+;; Covers: (1) masked loop-phi `x` proving `(+ (* x 48271) 12345)` non-overflowing with exact checksum,
+;; (2) counted `i < n` proving `(+ i 1)` non-overflowing, (3) runtime-valued +/-2^60 boundary overflows
+;; (add, sub, mul, and join-block overflow) that must NOT fold and must promote cleanly to bignums.
+;; EXPECT: ovf-range-ok 546824893040
+
+(def- lcg-loop ((i i64) (n i64) (x i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let ((x1 (fxand (+ (* x 48271) 12345) 1073741823)))
+      (lcg-loop (+ i 1) n x1 (fx+ acc (fxxor x1 (fx* i 3)))))))
+
+(def- countdown ((i i64) (acc i64)) -> i64
+  (if (<= i 0)
+    acc
+    (countdown (- i 1) (fx+ acc i))))
+
+;; Dynamic boundary helper fed runtime `z = 0` so constant folding cannot bypass dom-prop.
+(def- dyn-boundaries ((z i64)) -> bool
+  (let* ((fmax (+ 1152921504606846975 z))
+         (fmin (+ -1152921504606846976 z))
+         (k30 (+ 1073741824 z))
+         (nk30 (- 0 k30))
+         (jval (if (fx= z 0) fmax 1))
+         (a (+ fmax 1))
+         (b (- fmin 1))
+         (c (* k30 k30))
+         (d (* nk30 k30))
+         (e (+ jval 1)))
+    (and (equal (str a) "1152921504606846976")
+         (equal (str b) "-1152921504606846977")
+         (equal (str c) "1152921504606846976")
+         (equal (str d) "-1152921504606846976")
+         (equal (str e) "1152921504606846976"))))
+
+(def xa-cli-main () -> i64 (!io)
+  (let* ((z (if (fx> (len (sys-argv)) 99) 1 0))
+         (r1 (lcg-loop z (fx+ 1000 z) 1234567 0))
+         (r2 (countdown (fx+ 1000 z) 0))
+         (ok (and (fx= r2 500500)
+                  (dyn-boundaries z))))
+    (if ok
+      (progn (print (cat "ovf-range-ok " (str r1))) 0)
+      (progn (print (cat "FAIL r1=" (str r1) " r2=" (str r2))) 1))))
