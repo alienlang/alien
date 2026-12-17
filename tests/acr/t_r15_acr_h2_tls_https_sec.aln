@@ -396,7 +396,7 @@
 ;; Push 16 KiB DATA frames round-robin across the streams the server has not finished, never past the
 ;; connection window it granted (sending past it would be our own flow-control violation), up to cap
 ;; bytes. A real client also stops writing to a stream it saw reset, so shed streams are dropped here.
-(def- push-rounds ((fd i64) (buf str) (win i64) (sent i64) (sid i64) (last-sid i64) (cap i64)
+(def- push-rounds ((fd i64) (buf str) (chunk str) (win i64) (sent i64) (sid i64) (last-sid i64) (cap i64)
                    (idle i64) (dead (map i64 bool)) (evs (list (pair i64 i64))))
                   -> (pair (list (pair i64 i64)) str) !io
   (let ((live (next-live-sid dead sid last-sid 32)))
@@ -406,28 +406,29 @@
          (cons (append evs (scanres-events sc)) (scanres-rest sc))))
       ((fx< win 16384)
        (let ((sc (poll-frames fd buf 200)))
-         (push-rounds fd (scanres-rest sc) (fx+ win (scanres-credit sc)) sent sid last-sid cap
+         (push-rounds fd (scanres-rest sc) chunk (fx+ win (scanres-credit sc)) sent sid last-sid cap
            (if (fx= (scanres-credit sc) 0) (fx+ idle 1) 0)
            (mark-dead dead (scanres-events sc)) (append evs (scanres-events sc)))))
       (t
        (let ((w (net/acr-tcp-write-opt fd
-                  (h2/acr-h2-encode-frame 0 0 live (rep-str "u" 16384 nil)) 5000)))
+                  (h2/acr-h2-encode-frame 0 0 live chunk) 5000)))
          (if (null w)
            (let ((sc (poll-frames fd buf 300)))
              (cons (append evs (scanres-events sc)) (scanres-rest sc)))
            (let ((sc (poll-frames fd buf 0)))
-             (push-rounds fd (scanres-rest sc) (fx+ (fx- win 16384) (scanres-credit sc))
+             (push-rounds fd (scanres-rest sc) chunk (fx+ (fx- win 16384) (scanres-credit sc))
                (fx+ sent 16384) (fx+ live 2) last-sid cap 0
                (mark-dead dead (scanres-events sc)) (append evs (scanres-events sc))))))))))
 
 ;; Unread request bodies are capped per connection: streams past the budget are shed with
 ;; ENHANCE_YOUR_CALM while the connection keeps serving, and process memory stays bounded.
 (def- test-m1-buffer-budget ((port i64)) -> bool (!io !fs-ro)
-  (let* ((rss0 (vm-hwm-kb))
+  (let* ((chunk (rep-str "u" 16384 nil))
+         (rss0 (vm-hwm-kb))
          (fd (raw-connect port ""))
          (_o (open-upload-streams fd 1 15))
          (t0 (now-ms))
-         (res (push-rounds fd "" 65535 0 1 15 67108864 0 (map) nil))
+         (res (push-rounds fd "" chunk 65535 0 1 15 67108864 0 (map) nil))
          (evs (car res))
          (ms (fx- (now-ms) t0))
          (rss1 (vm-hwm-kb))
@@ -508,8 +509,9 @@
   (let* ((fd (raw-connect port ""))
          (_h1 (net/acr-tcp-write-opt fd (hdr-frame 1 4 (enc-req "POST" "/upload")) 5000))
          (_h3 (net/acr-tcp-write-opt fd (hdr-frame 3 4 (enc-req "POST" "/upload")) 5000))
+         (chunk (rep-str "u" 16384 nil))
          (t0 (now-ms))
-         (res (push-rounds fd "" 65535 0 1 3 18874368 0 (map) nil))
+         (res (push-rounds fd "" chunk 65535 0 1 3 18874368 0 (map) nil))
          (evs0 (car res))
          (dead (mark-dead (map) evs0))
          ;; Whatever the budget left running is finished now; a stalled stream would never answer.
