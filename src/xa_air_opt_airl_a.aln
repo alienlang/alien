@@ -703,6 +703,10 @@
                     (rtg (cond ((equal cn "rt_b_cons") 1) ((equal cn "rt_b_vec2") 5) (t -1))))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
                  (if (fx>= rtg 0) (put def-m d0 (list 'tag nil rtg)) def-m) subst ext1 tmp-id acc-keep nchg-keep)))
+            ((and (fx= c0 99) (equal opstr "call"))
+             (let ((nfit (xa-air-opt-l-sr-call-fix61 dsts (xa-air-inst-attrs ins) fit61-m)))
+               (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
+                 (if (eq nfit fit61-m) ext1 (list nfit alloc-m fstore1)) tmp-id acc-keep nchg-keep)))
             ((not (fx= c0 108))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
             (t
