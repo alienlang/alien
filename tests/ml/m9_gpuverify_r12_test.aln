@@ -840,7 +840,127 @@
 ;; Section 6a (W4): Soundness & Codegen Optimization Regressions
 ;; ---------------------------------------------------------------------------
 
-;; Verify transitive :alias cp.async WAR rejection and ptx_parse empty/whitespace label rejection.
+;; Build minimal PTX program text containing one label line for ptx-parse validation tests.
+(def- ptx-with-label ((lbl-line str)) -> str
+  (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry e()\n.maxntid 32, 1, 1\n{\n"
+       lbl-line "\n    ret;\n}"))
+
+;; Verify strict PTX ISA label identifier validation (rejecting malformed labels and accepting valid ones).
+(def- test-w4-label-validation () -> bool
+  (assert-err-substr "empty PTX label rejected" (pp/ptx-parse (ptx-with-label ":")) "invalid PTX label")
+  (assert-err-substr "whitespace PTX label rejected" (pp/ptx-parse (ptx-with-label "bad lbl:")) "invalid PTX label")
+  (assert-err-substr "digit-leading PTX label rejected" (pp/ptx-parse (ptx-with-label "123:")) "invalid PTX label")
+  (assert-err-substr "hyphen PTX label rejected" (pp/ptx-parse (ptx-with-label "bad-label:")) "invalid PTX label")
+  (assert-err-substr "comma PTX label rejected" (pp/ptx-parse (ptx-with-label "foo,bar:")) "invalid PTX label")
+  (assert-err-substr "register-like PTX label rejected" (pp/ptx-parse (ptx-with-label "%r0:")) "invalid PTX label")
+  (assert-err-substr "bare underscore PTX label rejected" (pp/ptx-parse (ptx-with-label "_:")) "invalid PTX label")
+  (assert-err-substr "bare dollar PTX label rejected" (pp/ptx-parse (ptx-with-label "$:")) "invalid PTX label")
+  (assert-ok "valid L_0 PTX label accepted" (pp/ptx-parse (ptx-with-label "L_0:")))
+  (assert-ok "valid $L__BB0_1 PTX label accepted" (pp/ptx-parse (ptx-with-label "$L__BB0_1:")))
+  (assert-ok "valid _loop1 PTX label accepted" (pp/ptx-parse (ptx-with-label "_loop1:")))
+  t)
+
+;; Verify reversed multi-hop :alias cp.async WAR detection and non-interference on unaliased slices.
+(def- test-w4-alias-chain () -> any
+  (let* ((k-chain-bad (assert-ok "w4-chain-bad parse"
+                        (fe/parse-kernel
+                          '(def-kernel w4_alias_chain_war_bad
+                             ((ro1 (slice f32 global))
+                              (mut1 (slice f32 global mut))
+                              (ro2 (slice f32 global))
+                              (mut2 (slice f32 global mut))
+                              (ro3 (slice f32 global))
+                              (mut3 (slice f32 global mut)))
+                             (:block (32 1 1)
+                              :smem ((s f32 32))
+                              :alias ((ro3 mut3) (ro3 mut2) (ro2 mut2) (ro2 mut1) (ro1 mut1)))
+                             (let ((i i32 (tid-x)))
+                               (cp-async s i ro1 (cast i64 i))
+                               (put! mut3 (cast i64 i) 1.0)
+                               (cp-async-commit)
+                               (cp-async-wait 0))))))
+         (k-chain-ok (parse-and-verify "w4-chain-ok"
+                       '(def-kernel w4_alias_chain_war_ok
+                          ((ro1 (slice f32 global))
+                           (mut1 (slice f32 global mut))
+                           (ro2 (slice f32 global))
+                           (mut2 (slice f32 global mut))
+                           (ro3 (slice f32 global))
+                           (mut3 (slice f32 global mut))
+                           (other (slice f32 global mut)))
+                          (:block (32 1 1)
+                           :smem ((s f32 32))
+                           :alias ((ro3 mut3) (ro3 mut2) (ro2 mut2) (ro2 mut1) (ro1 mut1)))
+                          (let ((i i32 (tid-x)))
+                            (cp-async s i ro1 (cast i64 i))
+                            (put! other (cast i64 i) 2.0)
+                            (cp-async-commit)
+                            (cp-async-wait 0)
+                            (sync-threads)
+                            (put! mut3 (cast i64 i) (shared-at s i)))))))
+    (assert-err-substr "reversed 5-hop alias cp.async WAR rejected"
+                       (gv/verify-kernel k-chain-bad)
+                       "races with a pending cp-async")
+    (emit-both "w4_alias_chain_ok" k-chain-ok)))
+
+;; Verify (warp-id) on :block (64 1 1) uses exact dynamic 3D mad.lo.u32 (safe under (16,4,1) launch)
+;; and multi-operand and/or chains preserve exact parity.
+(def- test-w4-warp-id-1d-and-chains () -> (list any)
+  (let* ((k-wid1-pure (parse-and-verify "w4-wid-64x1x1-pure"
+                        '(def-kernel w4_warp_id_64x1x1_pure
+                           ((out (slice i32 global mut)))
+                           (:block (64 1 1))
+                           (put! out (cast i64 (tid-x)) (warp-id)))))
+         (sp-wid1-pure (emit-both "w4_wid_64x1x1_pure" k-wid1-pure))
+         (p80-pure (nth 1 sp-wid1-pure))
+         (k-wid1 (parse-and-verify "w4-wid-64x1x1"
+                   '(def-kernel w4_warp_id_64x1x1
+                      ((out (slice i32 global mut)))
+                      (:block (64 1 1))
+                      (let ((lin i32 (+ (* (+ (* (tid-z) (bdim-y)) (tid-y)) (bdim-x)) (tid-x))))
+                        (put! out (cast i64 lin) (warp-id))))))
+         (sp-wid1 (emit-both "w4_wid_64x1x1" k-wid1))
+         (p80 (nth 1 sp-wid1))
+         (mk-wid1 (lambda () (list (sim/sim-arg-slice 'i32 (buf-zeros 'i32 64 0)))))
+         (p80-16x4 (strx/replace-all p80 ".maxntid 64, 1, 1" ".maxntid 16, 4, 1"))
+         (r16x4 (assert-ok "w4-wid-64x1x1 launched as 16x4x1"
+                  (pi/ptx-launch p80-16x4 (list 1 1 1) (list 16 4 1) (funcall mk-wid1) 200000)))
+         (b16x4 (get (cadr r16x4) "out"))
+         (k-chain (parse-and-verify "w4-and-or-chain"
+                    '(def-kernel w4_and_or_chain
+                       ((x (slice i32 global)) (out (slice i32 global mut)))
+                       (:block (32 1 1))
+                       (let* ((tx i32 (tid-x))
+                              (gi i64 (cast i64 tx))
+                              (p-and bool (and (>= tx 0) (< tx 32) (!= tx 100) (!= tx 101)
+                                               (!= tx 102) (!= tx 103) (< tx 16) (>= tx 4)))
+                              (p-or bool (or (= tx 0) (= tx 1) (= tx 2) (= tx 3)
+                                             (= tx 28) (= tx 29) (= tx 30) (= tx 31)))
+                              (imp-and bool (and (>= tx 0) (< tx 8) (= (at x gi) tx) (< tx 32)))
+                              (imp-or bool (or (>= tx 0) (= (at x -1) 0) (= tx 99))))
+                         (put! out gi (+ (+ (if p-and 1 0) (if p-or 2 0))
+                                         (+ (if imp-and 4 0) (if imp-or 8 0))))))))
+         (sp-chain (emit-both "w4_and_or_chain" k-chain))
+         (mk-chain (lambda ()
+                     (list (sim/sim-arg-slice 'i32 (buf-i32-from-list
+                             (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                   16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))
+                           (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))))))
+    (assert-true "warp-id 64x1x1 reads %tid.z" (strx/contains p80-pure "%tid.z"))
+    (assert-true "warp-id 64x1x1 reads %ntid.y" (strx/contains p80-pure "%ntid.y"))
+    (assert-true "warp-id 64x1x1 reads %tid.y" (strx/contains p80-pure "%tid.y"))
+    (assert-true "warp-id 64x1x1 reads %ntid.x" (strx/contains p80-pure "%ntid.x"))
+    (assert-true "warp-id 64x1x1 uses mad.lo.u32" (strx/contains p80-pure "mad.lo.u32 "))
+    (check-sim-ptx-parity "w4-wid-64x1x1-pure" k-wid1-pure sp-wid1-pure (list 1 1 1) mk-wid1 0 (list "out"))
+    (check-sim-ptx-parity "w4-wid-64x1x1" k-wid1 sp-wid1 (list 1 1 1) mk-wid1 0 (list "out"))
+    (assert-eq "16x4x1 launch warp-id lane 0 == 0" 0 (pvec-ref (sim/simbuf-data b16x4) 0))
+    (assert-eq "16x4x1 launch warp-id lane 31 == 0" 0 (pvec-ref (sim/simbuf-data b16x4) 31))
+    (assert-eq "16x4x1 launch warp-id lane 32 == 1" 1 (pvec-ref (sim/simbuf-data b16x4) 32))
+    (assert-eq "16x4x1 launch warp-id lane 63 == 1" 1 (pvec-ref (sim/simbuf-data b16x4) 63))
+    (check-sim-ptx-parity "w4-and-or-chain" k-chain sp-chain (list 1 1 1) mk-chain 0 (list "out"))
+    (list sp-wid1-pure sp-wid1 sp-chain)))
+
+;; Verify transitive :alias cp.async WAR rejection, 3D warp-id, and strict PTX label validation.
 (def- test-w4-soundness-regressions () -> (list any) !io
   (let* ((k-war-bad (assert-ok "w4-war-bad parse"
                       (fe/parse-kernel
@@ -871,15 +991,14 @@
                           (sync-threads)
                           (put! mut2 (cast i64 i) (shared-at s i))))))
          (sp-war (emit-both "w4_war_ok" k-war-ok))
-         (bad-empty-lbl (pp/ptx-parse ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry e()\n.maxntid 32, 1, 1\n{\n:\n    ret;\n}"))
-         (bad-ws-lbl (pp/ptx-parse ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry e()\n.maxntid 32, 1, 1\n{\nbad lbl:\n    ret;\n}")))
+         (sp-chain (test-w4-alias-chain))
+         (sp-extra (test-w4-warp-id-1d-and-chains)))
     (assert-err-substr "transitive alias cp.async WAR rejected"
                        (gv/verify-kernel k-war-bad)
                        "races with a pending cp-async")
-    (assert-err-substr "empty PTX label rejected" bad-empty-lbl "invalid PTX label")
-    (assert-err-substr "whitespace PTX label rejected" bad-ws-lbl "invalid PTX label")
-    (print "  [PASS] Section 6a (W4-S1): transitive :alias cp.async WAR race and malformed PTX labels rejected")
-    (list sp-war)))
+    (test-w4-label-validation)
+    (print "  [PASS] Section 6a (W4-S1): transitive :alias chains, dynamic 3D warp-id, O(n) and/or, and strict PTX labels verified")
+    (cons sp-war (cons sp-chain sp-extra))))
 
 ;; Build a zero-initialized auto-id SimBuf of length n and element type ty.
 (def- buf-zeros-loop ((n i64) (z any) (pv any)) -> any

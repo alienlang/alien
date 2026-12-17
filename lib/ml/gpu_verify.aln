@@ -19,7 +19,7 @@
     (smap any)
     (aliased-ro any)
     (aliased-mut any)
-    (aliases (list (pair str str))))
+    (alias-comp any))
 
   (struct VerifyState
     (var-types any)
@@ -203,37 +203,74 @@
       ((not (ir/expr-pure-non-trapping-p (car es))) t)
       (t (any-expr-impure-p (cdr es)))))
 
-  ;; Performs one undirected closure step over :alias pairs, returning (cons next-gs changed-p).
-  (def- alias-closure-step ((gs any) (xs (list (pair str str))) (changed bool)) -> (pair any bool)
+  ;; Prepends directed edge a -> b into undirected adjacency map adj.
+  (def- alias-adj-add ((adj any) (a str) (b str)) -> any
+    (let ((xs (if (has adj a) (get adj a) nil)))
+      (put adj a (cons b xs))))
+
+  ;; Builds an undirected adjacency map from :alias (ro . mut) pairs in O(E).
+  (def- build-alias-adj ((xs (list (pair str str))) (adj any)) -> any
     (if (null xs)
-      (cons gs changed)
-      (let* ((a (car xs))
-             (ro (car a))
-             (mut (cdr a))
-             (has-ro (has gs ro))
-             (has-mut (has gs mut)))
-        (cond
-          ((and has-ro (not has-mut))
-           (alias-closure-step (put gs mut t) (cdr xs) t))
-          ((and has-mut (not has-ro))
-           (alias-closure-step (put gs ro t) (cdr xs) t))
-          (t (alias-closure-step gs (cdr xs) changed))))))
+      adj
+      (let* ((p (car xs))
+             (ro (car p))
+             (mut (cdr p)))
+        (build-alias-adj (cdr xs)
+                         (alias-adj-add (alias-adj-add adj ro mut) mut ro)))))
 
-  ;; Iterates alias-closure-step until the connected component of pending cp.async sources converges.
-  (def- alias-closure-fp ((gs any) (aliases (list (pair str str)))) -> any
-    (let ((r (alias-closure-step gs aliases nil)))
-      (if (cdr r)
-        (alias-closure-fp (car r) aliases)
-        (car r))))
+  ;; Marks unvisited neighbors with component representative rep and pushes them onto worklist stk.
+  (def- alias-dfs-push ((nbrs (list str)) (rep str) (comp any) (stk (list str))) -> (pair any (list str))
+    (if (null nbrs)
+      (cons comp stk)
+      (let ((v (car nbrs)))
+        (if (has comp v)
+          (alias-dfs-push (cdr nbrs) rep comp stk)
+          (alias-dfs-push (cdr nbrs) rep (put comp v rep) (cons v stk))))))
 
-  ;; Adds cp.async source slice sname and every slice in its transitive :alias component to set gs.
-  (def- add-cp-async-src ((gs any) (sname str) (aliases (list (pair str str)))) -> any
-    (alias-closure-fp (put gs sname t) aliases))
+  ;; Traverses one :alias connected component via explicit worklist stack, visiting each node and edge once.
+  (def- alias-dfs-loop ((adj any) (rep str) (comp any) (stk (list str))) -> any
+    (if (null stk)
+      comp
+      (let* ((u (car stk))
+             (nbrs (if (has adj u) (get adj u) nil))
+             (r (alias-dfs-push nbrs rep comp (cdr stk))))
+        (alias-dfs-loop adj rep (car r) (cdr r)))))
+
+  ;; Assigns each slice in ks its connected-component representative in comp.
+  (def- build-alias-comp-loop ((ks (list str)) (adj any) (comp any)) -> any
+    (if (null ks)
+      comp
+      (let ((u (car ks)))
+        (if (has comp u)
+          (build-alias-comp-loop (cdr ks) adj comp)
+          (build-alias-comp-loop (cdr ks)
+                                 adj
+                                 (alias-dfs-loop adj u (put comp u u) (list u)))))))
+
+  ;; Precomputes slice-name -> connected-component representative map over :alias pairs in O(V + E).
+  (def- build-alias-comp ((aliases (list (pair str str)))) -> any
+    (if (null aliases)
+      (map)
+      (let ((adj (build-alias-adj aliases (map))))
+        (build-alias-comp-loop (map-keys adj) adj (map)))))
+
+  ;; Returns the canonical :alias component key for slice sname (or sname itself if unaliased).
+  (def- alias-comp-id ((acomp any) (sname str)) -> str
+    (if (has acomp sname) (get acomp sname) sname))
+
+  ;; Adds cp.async source slice sname's :alias connected component to pending source set gs in O(1).
+  (def- add-cp-async-src ((gs any) (sname str) (acomp any)) -> any
+    (put gs (alias-comp-id acomp sname) t))
+
+  ;; Returns t iff writing to global slice sname races with a pending cp.async source in st.
+  (def- cp-async-src-races-p ((ctx VerifyCtx) (st VerifyState) (sname str)) -> bool
+    (has (verifystate-cp-async-gsrc st)
+         (alias-comp-id (verifyctx-alias-comp ctx) sname)))
 
   ;; Rejects a global write to sname while a pending cp.async may still read that memory: the async
   ;; copy is unordered with later same-thread stores until cp-async-wait completes, so it is a WAR race.
-  (def- check-cp-async-src-write ((st VerifyState) (sname str) (what str)) -> (pair sym any)
-    (if (has (verifystate-cp-async-gsrc st) sname)
+  (def- check-cp-async-src-write ((ctx VerifyCtx) (st VerifyState) (sname str) (what str)) -> (pair sym any)
+    (if (cp-async-src-races-p ctx st sname)
       (err (cat what " to " sname " races with a pending cp-async that reads it; issue cp-async-commit and cp-async-wait 0 first"))
       (ok t)))
 
@@ -817,7 +854,7 @@
                             rv
                             (let* ((tv (nth 0 (cdr rv)))
                                    (st2 (nth 2 (cdr rv)))
-                                   (rw (check-cp-async-src-write st2 sname "atomic-add")))
+                                   (rw (check-cp-async-src-write ctx st2 sname "atomic-add")))
                               (cond
                                 ((not (eq tv ty))
                                  (err (cat "atomic-add value type mismatch on " sname
@@ -1328,8 +1365,8 @@
                 (err (cat "cannot store to immutable/non-mut slice: " sname)))
                ((not (eq ty (if (eq (ir/girparam-elem-ty p) 'u16) 'u32 (ir/girparam-elem-ty p))))
                 (err (cat "s-store-global value type incompatible with " sname ": " (str ty))))
-               ((has (verifystate-cp-async-gsrc st) sname)
-                (check-cp-async-src-write st sname "put!"))
+               ((cp-async-src-races-p ctx st sname)
+                (check-cp-async-src-write ctx st sname "put!"))
                (t
                 (let ((ri (verify-expr ctx st idx-e)))
                   (if (not (ok-p ri))
@@ -1428,8 +1465,8 @@
                ((not (eq ty (ir/girparam-elem-ty p)))
                 (err (cat "atomic-add type mismatch on " sname ": expected "
                           (str (ir/girparam-elem-ty p)) ", got " (str ty))))
-               ((has (verifystate-cp-async-gsrc st) sname)
-                (check-cp-async-src-write st sname "atomic-add"))
+               ((cp-async-src-races-p ctx st sname)
+                (check-cp-async-src-write ctx st sname "atomic-add"))
                (t
                 (let ((ri (verify-expr ctx st idx-e)))
                   (if (not (ok-p ri))
@@ -1519,7 +1556,7 @@
                                                 (put (verifystate-cp-async-smem st2) aname t))
                                               (add-cp-async-src (verifystate-cp-async-gsrc st2)
                                                                 sname
-                                                                (verifyctx-aliases ctx))))
+                                                                (verifyctx-alias-comp ctx))))
                                        (is-aliased (or (has (verifyctx-aliased-ro ctx) sname)
                                                        (has (verifyctx-aliased-mut ctx) sname))))
                                   (if is-aliased
@@ -1726,7 +1763,8 @@
                       ra
                       (let* ((aro (car (cdr ra)))
                              (amut (cdr (cdr ra)))
-                             (ctx (make-verifyctx bsz pmap smap aro amut aliases))
+                             (acomp (build-alias-comp aliases))
+                             (ctx (make-verifyctx bsz pmap smap aro amut acomp))
                              (st0 (make-verifystate vtypes (map) (map) (map) nil nil vver (map) 0 (map) nil nil (map) nil nil (map)))
                              (body (ir/girkernel-body k)))
                         (if (not (proper-list-p body))
