@@ -1636,6 +1636,40 @@
                        (fx= (ej/ejepoch-last (ej/ejreplay-epoch (res/ok-val rp))) 3505))))
       0)))
 
+;; Build ascending (block . mask) reason list of length n for O(B) reason-bytes verification.
+(def- mk-reason-tuples ((i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) (reverse acc)
+    (let ((b (cond ((fx= i 0) 0) ((fx= i 1) 1) ((fx= i 2) 255) ((fx= i 3) 256)
+                   ((fx= i 4) 65535) ((fx= i 5) 16777215) ((fx= i (fx- n 1)) 4294967295)
+                   (t (fx+ 16777216 (fx* i 17))))))
+      (mk-reason-tuples (fx+ i 1) n (cons (cons b (fx+ 1 (fxmod i 7))) acc)))))
+
+;; Verify O(B) strbuf reason-bytes wire encoding in flash-ordinary-decision across empty, edge u32, and B=4096.
+(def- reason-bytes-tests () -> i64 !io
+  (let* ((v (raw/make-flashsbview 1 nil 16384 20480 24576 9 3 5 (s/repeat "T" 32) 4096 16 65536 2 (s/repeat "U" 16)))
+         (mp (raw/make-flashmetaplan 1 2 3 1))
+         (d0 (raw/flash-ordinary-decision 5 v nil mp))
+         (d1 (raw/flash-ordinary-decision 5 v (list (cons 4294967295 7)) mp))
+         (bs (mk-reason-tuples 0 4096 nil))
+         (d4k (raw/flash-ordinary-decision 5 v bs mp))
+         (b1 (if (res/ok-p d1) (raw/flashdecision-bytes (res/ok-val d1)) ""))
+         (b4k (if (res/ok-p d4k) (raw/flashdecision-bytes (res/ok-val d4k)) ""))
+         ;; Offset 76..77 = u16_le(len blocks), 78..78+5*B-1 = (u32_le(blk) || u8(reason))*B, followed by 40B tail.
+         (ok-b1 (and (res/ok-p d1) (fx= (len b1) 123)
+                     (fx= (bytes-u16-at b1 76) 1)
+                     (fx= (bytes-u32-at b1 78) 4294967295) (fx= (byte b1 82) 7)))
+         (ok-4k (and (res/ok-p d4k) (fx= (len b4k) (fx+ 118 (fx* 4096 5)))
+                     (fx= (bytes-u16-at b4k 76) 4096)
+                     (fx= (bytes-u32-at b4k 78) 0) (fx= (byte b4k 82) 1)
+                     (fx= (bytes-u32-at b4k (fx+ 78 (fx* 5 5))) 16777215) (fx= (byte b4k (fx+ 82 (fx* 5 5))) 6)
+                     (fx= (bytes-u32-at b4k (fx+ 78 (fx* 4095 5))) 4294967295) (fx= (byte b4k (fx+ 82 (fx* 4095 5))) 1)))
+         (ok-bad (and (res/err-p (raw/flash-ordinary-decision 5 v (list (cons 10 0)) mp))
+                      (res/err-p (raw/flash-ordinary-decision 5 v (list (cons 10 8)) mp))
+                      (res/err-p (raw/flash-ordinary-decision 5 v (list (cons 10 1) (cons 10 2)) mp)))))
+    (checks "reason-bytes" (list
+      (cons "empty, max-u32, B=4096 strbuf wire layout and invalid-reason rejections match AOSLD2 spec"
+        (and (res/ok-p d0) (fx= (len (raw/flashdecision-bytes (res/ok-val d0))) 118) ok-b1 ok-4k ok-bad))) 0)))
+
 ;; Execute local conformance, strict-type adapter check, v4.13 runtime guards, and strict two-layer gates.
 (def xa-cli-main () -> i64 (!fs-ro !fs-rw !exec !io !try)
   (let* ((args (cdr (sys-argv)))
@@ -1689,7 +1723,8 @@
                                                   (fx+ (reclaim-tests)
                                                     (fx+ (evidence-tests nil)
                                                       (fx+ (evidence-tests t)
-                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t)))))))))))))))))))))))))))
+                                                        (fx+ (reason-bytes-tests)
+                                                          (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))))))))
          (cond
            ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
            ((or req-fl req-kvm req-fp req-sil req-qemu)
