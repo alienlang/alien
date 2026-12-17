@@ -282547,7 +282547,7 @@ BJ U2 ^ !BJ0 xA8w
               (let ((bf-m (xa-be-a64-match-and-shr-ubfx ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null bf-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-bfx bf-m ctx st))
+                    (xa-be-a64-emit-fused-bfx bf-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -282555,7 +282555,7 @@ BJ U2 ^ !BJ0 xA8w
               (let ((bf-m (xa-be-a64-match-shl-rsh-bfx ins ins1 op1 use-cnt-m loc-map vmap fr)))
                 (if (not (null bf-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-bfx bf-m ctx st))
+                    (xa-be-a64-emit-fused-bfx bf-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -282563,11 +282563,11 @@ BJ U2 ^ !BJ0 xA8w
               (let ((ub-m (xa-be-a64-match-ubfx ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null ub-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-ubfx ub-m ctx st))
+                    (xa-be-a64-emit-fused-ubfx ub-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let ((sa-m (xa-be-a64-match-shift-alu ins ins1 use-cnt-m loc-map vmap fr)))
                     (if (not (null sa-m))
                       (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                        (xa-be-a64-emit-fused-shift-alu sa-m ctx st))
+                        (xa-be-a64-emit-fused-shift-alu sa-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                       (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                              (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                         (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))))
@@ -282577,7 +282577,7 @@ BJ U2 ^ !BJ0 xA8w
               (let ((sa-m (xa-be-a64-match-shift-alu ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null sa-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-shift-alu sa-m ctx st))
+                    (xa-be-a64-emit-fused-shift-alu sa-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -282585,7 +282585,7 @@ BJ U2 ^ !BJ0 xA8w
               (let ((ma-m (xa-be-a64-match-mul-addsub ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null ma-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx
-                    (xa-be-a64-emit-fused-mul-addsub ma-m ctx st))
+                    (xa-be-a64-emit-fused-mul-addsub ma-m ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -282730,6 +282730,30 @@ BJ U2 ^ !BJ0 xA8w
   (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
     (let ((m (list 'air-mark k))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
     st))
+
+;; `st` with the fused-2-op evidence marker `(air-mark k t)`: attributes the fused instruction to `ins1` (`k`) and
+;; records dead intermediate `ins0` (`k - 1`) so `xa-be-a64-ev-defs` never anchors it to an unrelated operand reload.
+(def xa-be-a64-ev-mark-fused (ctx k st)
+  (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
+    (let ((m (list 'air-mark k t))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
+    st))
+
+;; Map `(bid . idx) -> t` of every dead fused `ins0` explicitly recorded by `xa-be-a64-ev-mark-fused` in marked IR `ir`.
+(def xa-be-a64-ev-dead-fused (ir blk acc)
+  (if (null ir)
+    acc
+    (let ((ins (car ir)))
+      (cond
+        ((not (eq (car ins) 'air-mark)) (xa-be-a64-ev-dead-fused (cdr ir) blk acc))
+        ((eq (nth 1 ins) 'cold) (xa-be-a64-ev-dead-fused (cdr ir) -1 acc))
+        ((fx< (nth 1 ins) 0) (xa-be-a64-ev-dead-fused (cdr ir) (fx- -1 (nth 1 ins)) acc))
+        ((and (fx>= blk 0) (pairp (cdr (cdr ins))) (not (null (nth 2 ins))))
+         (xa-be-a64-ev-dead-fused (cdr ir) blk (put acc (cons blk (fx- (nth 1 ins) 1)) t)))
+        (t (xa-be-a64-ev-dead-fused (cdr ir) blk acc))))))
+
+;; True when AIR position `(bid, idx)` is an explicitly recorded dead fused `ins0` in `bind` slot 13.
+(def xa-be-a64-ev-dead-fused-p (bind bid idx)
+  (and (fx> (vec-len bind) 13) (not (null (at bind 13))) (has (at bind 13) (cons bid idx))))
 
 ;; Defer non-entry `cold` blocks after hot blocks to improve I-cache locality and keep branches short.
 (def xa-be-a64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
@@ -287051,18 +287075,23 @@ BJ U2 ^ !BJ0 xA8w
          (frame-sz (xa-be-a64-align-up (fx+ 8 (fx* 8 tot-slots)) 16))
          (a0 (cons (list 'sub-i 31 31 frame-sz)
                (cons '(mov-rr 29 31)
-                 (cons '(stp-pre 29 30 31 -2) (cons (list 'lbl lbl) acc))))))
-    (->>
-      (if (fx> n-tot 0)
-        (xa-be-a64-ccsw-emit-nils n-tot (fx* -8 (fx+ n-tot 1))
-          (cons '(movz 16 7 0) (cons '(stur-x 16 29 -8) (cons (list 'movz 16 n-tot 0) a0))))
-        (cons '(stur-x 31 29 -8) a0))
-      (xa-be-a64-ccsw-emit-saves gc-saves)
-      (xa-be-a64-ccsw-emit-saves raw-saves)
-      (xa-be-a64-ccsw-subst-list setup remap-m)
-      (cons (xa-be-a64-ccsw-bl cb 8))
-      (xa-be-a64-ccsw-emit-loads gc-saves)
-      (xa-be-a64-ccsw-emit-loads raw-saves)
+                 (cons '(stp-pre 29 30 31 -2) (cons (list 'lbl lbl) acc)))))
+         (a1 (->>
+               (if (fx> n-tot 0)
+                 (xa-be-a64-ccsw-emit-nils n-tot (fx* -8 (fx+ n-tot 1))
+                   (cons '(movz 16 7 0) (cons '(stur-x 16 29 -8) (cons (list 'movz 16 n-tot 0) a0))))
+                 (cons '(stur-x 31 29 -8) a0))
+               (xa-be-a64-ccsw-emit-saves gc-saves)
+               (xa-be-a64-ccsw-emit-saves raw-saves)
+               (xa-be-a64-ccsw-subst-list setup remap-m)
+               (cons (xa-be-a64-ccsw-bl cb 8))
+               (xa-be-a64-ccsw-emit-loads gc-saves)
+               (xa-be-a64-ccsw-emit-loads raw-saves)))
+         (n-gc (xa-list-len gc-saves))
+         (a2 (if (fx> n-gc 0)
+               (xa-be-a64-ccsw-emit-nils n-gc (fx* -8 (fx+ n-gc 1)) (cons '(movz 16 7 0) a1))
+               a1)))
+    (->> a2
       (xa-be-a64-ccsw-subst-list post remap-m)
       (cons '(mov-rr 31 29))
       (cons '(ldp-post 29 30 31 2))
@@ -288634,7 +288663,7 @@ BJ U2 ^ !BJ0 xA8w
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
                     ir-pair ir-relo ir-pp ir-list))
-                nil fr))))))))
+                nil fr nil))))))))
 
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and optional `sv-m`.
 (def xa-be-a64-compile-fn-with-tgt-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
@@ -290095,9 +290124,10 @@ BJ U2 ^ !BJ0 xA8w
       ((and (fx>= kw 0) (eq (car (at iv kw)) (car ins))) kw)
       ;; the same opcode with identical immediate tail (copy-propagated / dst-retargeted op)
       ((fx>= km 0) km)
-      ((fx>= k 0) k)
+      ((fx>= k0 0) k0)
       ((fx>= kwn 0) kwn)
       ((fx>= kw 0) kw)
+      ((fx>= k 0) k)
       (t (at dv 0)))))
 
 ;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
@@ -291234,7 +291264,12 @@ BJ U2 ^ !BJ0 xA8w
          (j0 (if (equal loc "") -1 (xa-be-a64-ev-last-def-bl v s e loc)))
          (j0a (if (and (fx>= j0 0) (fx< (fx+ j0 1) e))
                 (let ((jn2 (xa-be-a64-ev-last-nonaddr v (fx+ j0 1) e)))
-                  (if (and (fx>= jn2 0) (member (car (at v jn2)) '(add-r sub-r add-i sub-i mul madd msub and-r orr-r eor-r))) jn2 j0))
+                  (if (and (fx>= jn2 0)
+                           (xa-be-a64-ev-straight-p v (fx+ j0 1) jn2)
+                           (not (xa-be-a64-ev-has-call-p v (fx+ j0 1) jn2))
+                           (not (xa-be-a64-peep-not-reads-gpr-p (at v jn2) (xa-be-a64-gpr-id loc)))
+                           (member (car (at v jn2)) '(add-r sub-r add-i sub-i mul madd msub and-r orr-r eor-r ubfm)))
+                    jn2 j0))
                 j0))
          (nx (if code-p nil (xa-be-a64-ev-next-run hs hb e)))
          (nxs (if nx (nth 1 nx) 0)) (nxe (if nx (nth 2 nx) 0)) (nxo (if nx (nth 0 nx) nil))
@@ -291440,11 +291475,12 @@ BJ U2 ^ !BJ0 xA8w
             (d0 (if (pairp dsts) (car dsts) nil))
             (fp-p (and (not (null d0)) (member (str (xa-air-v-param-type d0)) '("f64" "f32"))))
             (rloc (if (null d0) "" (xa-be-a64-ev-ra-reg bind (xa-air-v-dst-name d0))))
-            (fpv (if (and (fx= pass 1) (not (null d0)) (not (xa-be-a64-ev-call-op-p op)) (null (xa-be-a64-ev-copy-src ins)))
+            (dead-p (xa-be-a64-ev-dead-fused-p bind (at o 0) (at o 1)))
+            (fpv (if (and (fx= pass 1) (not (null d0)) (not dead-p) (not (xa-be-a64-ev-call-op-p op)) (null (xa-be-a64-ev-copy-src ins)))
                    (xa-be-a64-ev-fused-prev afn hs bind o v)
                    -1))
             (j0 (cond
-                  ((or (null d0) (xa-be-a64-ev-call-op-p op)) -1)
+                  ((or (null d0) dead-p (xa-be-a64-ev-call-op-p op)) -1)
                   ;; a value with no location of its own: in pass 1 (empty range) only the fused write before it;
                   ;; in pass 0 (own non-empty range, e.g. coalesced loop-IV l.add) still anchor non-b1 writes in its range
                   ((and (not (xa-be-a64-ev-loc-p bind (xa-air-v-dst-name d0)))
@@ -291464,7 +291500,7 @@ BJ U2 ^ !BJ0 xA8w
             (j (cond (alias-p -1) ((not c0) j0) ((null jr) -1) (t (xa-be-a64-ev-last-free v (nth 1 jr) (nth 2 jr) claimed))))
             (src (if alias-p (xa-be-a64-ev-copy-src ins) nil))
             ;; the anchors of the value in the duplicates of its position (copy `K` code computing it again; never on identity copy ops)
-            (dsa (if (or (null d0) (xa-be-a64-ev-call-op-p op) (not (null (xa-be-a64-ev-copy-src ins)))
+            (dsa (if (or (null d0) dead-p (xa-be-a64-ev-call-op-p op) (not (null (xa-be-a64-ev-copy-src ins)))
                          (and (fx= pass 1) (not (xa-be-a64-ev-ovf-br-fused-p afn hs v (at o 0) (at o 1))))) nil
                    (let ((x (get (at bind 11) (cons (at o 0) (at o 1))))) (if (null x) nil x))))
             (anch0 (cond
@@ -291661,6 +291697,7 @@ BJ U2 ^ !BJ0 xA8w
          (rn (if (pairp ds) (xa-be-a64-ev-ra-reg bind dnm) ""))
          (soff (if (and (pairp ds) (equal rn "")) (xa-be-a64-ev-ra-slot-off bind dnm) 0)))
     (and (pairp r) (fx>= (nth 1 r) (nth 2 r)) (pairp ds) (null (xa-be-a64-ev-copy-src nx))
+         (not (xa-be-a64-ev-dead-fused-p bind ob ni))
          cur (null (xa-be-a64-ev-copy-src cur))
          (pairp cds) (xa-be-a64-ev-args-var-p (xa-air-inst-args nx) (xa-air-v-dst-name (car cds)))
          (not (xa-be-a64-ev-ovf-br-fused-p afn hs v ob ni))
@@ -291756,9 +291793,10 @@ BJ U2 ^ !BJ0 xA8w
          (sp (xa-be-a64-csp-ev-spans v 0 n nil nil nil))
          (sites (xa-be-a64-ev-sites v sp n (car fp) (cdr cr) (xa-be-a64-csp-ev-sites v sp 0 n (car fp) nil (xa-be-a64-ev-ordinary (cdr cr) (map)))))
          (hs (xa-be-a64-ev-sel-runs seq nil nil))
+         (bind1 (put bind 13 (xa-be-a64-ev-dead-fused (at bind 5) -1 (map))))
          (csp (xa-cat5 (xa-cat4 "(csp-v1 " (str (car fp)) " " (str (cdr fp)))
                 (xa-cat4 " (imap (fn " (xa-ir-sexp-esc (str (xa-air-fn-name afn))) ")" (xa-join-rev imap))
-                (xa-cat3 ") (def" (xa-join-rev (xa-be-a64-ev-param-defs afn 0 bind (xa-be-a64-ev-defs hs v afn (cdr cr) nil (put bind 11 (xa-be-a64-ev-dup-anchors v own afn hs bind 0 n (map))))))
+                (xa-cat3 ") (def" (xa-join-rev (xa-be-a64-ev-param-defs afn 0 bind1 (xa-be-a64-ev-defs hs v afn (cdr cr) nil (put bind1 11 (xa-be-a64-ev-dup-anchors v own afn hs bind1 0 n (map))))))
                   ") (use) (calls")
                 (xa-join-chunks (car cr))
                 (xa-cat3 ")" (xa-join-rev sites) ")")))

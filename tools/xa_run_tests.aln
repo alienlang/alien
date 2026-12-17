@@ -1931,6 +1931,8 @@
       (vec repo need-cd "avx2wide" (xrt-aln-script repo "tests/compiler/avx2_wide_map_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13a-a64-cold-call" ""
       (vec repo need-cd "w13acsp" (xrt-aln-script repo "tests/compiler/w13a_a64_cold_call_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "a64-ccsw-fused-anchor-irv" ""
+      (vec repo need-cd "a64ccswirv" (xrt-aln-script repo "tests/compiler/a64_ccsw_fused_anchor_irv_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13c-wproof-airl" ""
       (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/w13c_wproof_airl_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""
