@@ -214377,7 +214377,7 @@ BJ U2 ^ !BJ0 xA8w
                         (ir2 (car dem)) (kept (cdr dem)) (k (xa-list-len kept)) (even-k (fx= (fxand k 1) 0))
                         (tail-opt (and (fx= k 0) has-ret-call (xa-be-x64-crf-all-tail-p ir2 saves)))
                         (eff-ret-call (and has-ret-call (not tail-opt)))
-                        (pad8 (and eff-ret-call even-k)) (pad-traps (and (not eff-ret-call) has-trap-call even-k)))
+                        (pad8 (and eff-ret-call even-k)) (pad-traps has-trap-call))
                    (if (or (xa-be-x64-crf-has-heap-p kept) (and has-trap-jmp (or (not even-k) pad8)))
                      (if raw-ok (xa-be-x64-framed-raw-opt (xa-be-x64-trim-framed-cs ir1) (not is-rt-fn)) ir1)
                      (xa-be-x64-crf-rewrite ir2 saves (xa-be-x64-crf-push-rev kept pad8 nil)
@@ -221314,16 +221314,16 @@ BJ U2 ^ !BJ0 xA8w
        (xa-be-x64-crf-rewrite (cdr pm) saves pro-rev epi-rev pad-traps tail-opt t (append pro-rev acc))))
     ((and tail-opt (fx= (car (car xs)) 9) (not (xa-be-x64-noreturn-rt-p (nth 1 (car xs)))))
      (let ((em (xa-be-x64-crf-match-epi (cdr xs) saves)))
-       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro
-         (cons (list 7 (nth 1 (car xs))) acc))))
+       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (list 7 (nth 1 (car xs))) acc))))
     ((let ((em (xa-be-x64-crf-match-epi xs saves))) (not (null em)))
      (let ((em (xa-be-x64-crf-match-epi xs saves)))
-       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro
-         (cons '(21) (append epi-rev acc)))))
+       (xa-be-x64-crf-rewrite (cdr em) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons '(21) (append epi-rev acc)))))
     ((and pad-traps done-pro (fx= (car (car xs)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car xs)))
           (not (and (pairp acc) (fx= (car (car acc)) 9) (xa-be-x64-noreturn-rt-p (nth 1 (car acc))))))
-     (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro
-       (cons (car xs) (cons '(1 5 4) (cons '(18 5) (append epi-rev acc))))))
+     (let ((nx (if (and (pairp (cdr xs)) (equal (cadr xs) '(75))) (cddr xs) (cdr xs))))
+       (if (and (pairp nx) (fx= (car (car nx)) 0) (pairp (cdr nx)) (equal (cadr nx) (car xs)))
+         (xa-be-x64-crf-rewrite nx saves pro-rev epi-rev pad-traps tail-opt done-pro acc)
+         (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) (cons '(1 5 4) (cons '(18 5) (append epi-rev acc))))))))
     (t (xa-be-x64-crf-rewrite (cdr xs) saves pro-rev epi-rev pad-traps tail-opt done-pro (cons (car xs) acc)))))
 
 ;; Build a map from label -> remaining instruction tail for O(1) dead-register checks at branch targets.
@@ -386388,17 +386388,17 @@ BJ U2 ^ !BJ0 xA8w
       (cond ((xa-air-r1-dom-p tid p idom cap) (xa-air-r1-uniq-ext (cdr ps) tid idom nb ext))
             ((or (fx< ext 0) (fx= ext p)) (xa-air-r1-uniq-ext (cdr ps) tid idom nb p))
             (t -1)))))
-(def- xa-air-r1-sole-entries ((i i64) (nb i64) preds-m idom se-m)
+(def- xa-air-r1-sole-entries ((i i64) (nb i64) (blocks vec) preds-m idom se-m)
   (if (fx>= i nb) se-m
-    (let* ((ps (get preds-m i)) (ext (if (pairp ps) (xa-air-r1-uniq-ext ps i idom nb -1) -1)))
-      (xa-air-r1-sole-entries (fx+ i 1) nb preds-m idom (if (fx>= ext 0) (put se-m i ext) se-m)))))
+    (let* ((ps (if (xa-air-opt-tags-has-p (xa-air-blk-attrs (vec-ref blocks i)) "handler") nil (get preds-m i))) (ext (if (pairp ps) (xa-air-r1-uniq-ext ps i idom nb -1) -1)))
+      (xa-air-r1-sole-entries (fx+ i 1) nb blocks preds-m idom (if (fx>= ext 0) (put se-m i ext) se-m)))))
 (def- xa-air-r1-any-mpred-p ((i i64) (nb i64) pred-cnt) -> bool
   (cond ((fx>= i nb) nil) ((let ((c (get pred-cnt i))) (and (numberp c) (fx> c 1))) t)
         (t (xa-air-r1-any-mpred-p (fx+ i 1) nb pred-cnt))))
 ;; Precompute O(|V|+|E|) map `tid -> sole non-backedge predecessor` when any multi-pred block exists.
 (def xa-air-r1-sole-entries-auto ((blocks vec) (nb i64) blkidx pred-cnt)
   (if (or (fx<= nb 2) (not (xa-air-r1-any-mpred-p 1 nb pred-cnt))) (map)
-    (let ((pri (xa-air-opt-blks-pri blocks blkidx))) (xa-air-r1-sole-entries 1 nb (nth 0 pri) (nth 2 pri) (map)))))
+    (let ((pri (xa-air-opt-blks-pri blocks blkidx))) (xa-air-r1-sole-entries 1 nb blocks (nth 0 pri) (nth 2 pri) (map)))))
 (def xa-air-r1-sole-entry-p ((b i64) tid pred-cnt se-m) -> bool
   (and (not (null tid)) (fx> tid 0) (or (equal (get pred-cnt tid) 1) (equal (get se-m tid) b))))
 ;; Return countdown counter scale (`8` for tagged `(l.val.bits fix)`, `1` for `uiv2`-unboxed `(l.sar (l.val.bits fix) 3)`, else `0`).

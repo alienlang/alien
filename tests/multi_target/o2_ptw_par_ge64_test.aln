@@ -380,6 +380,210 @@
                (progn (print (cat "[SKIP] alien-eval: " ev " not found")) 0))))
     (fx+ (fx+ fa fw) (fx+ fsb fe))))
 
+;; Left-pads lowercase hex address `h` with leading zeros to 16 digits.
+(def- hex16-pad ((h str)) -> str
+  (if (fx>= (len h) 16) h (hex16-pad (cat "0" h))))
+
+;; Extracts the DWARF FDE block from `readelf --debug-dump=frames-interp` output `fr` for `sym-pat` in `objdump -d` `ds`.
+(def- extract-fde ((fr str) (ds str) (sym-pat str)) -> str
+  (let* ((kh (find-sym-hdr ds sym-pat 0))
+         (ka (if (fx>= kh 16) (sub ds (fx- kh 16) kh) ""))
+         (fp (if (fx> (len ka) 0) (string-find fr (cat "pc=" ka "..") 0) -1))
+         (fe (if (fx>= fp 0) (string-find fr "\n\n" fp) -1)))
+    (if (fx>= fp 0) (sub fr fp (if (fx>= fe 0) fe (len fr))) "")))
+
+;; Extracts the disassembly slice of `sym-pat` from `objdump -d` output `ds`.
+(def- extract-sym-disasm ((ds str) (sym-pat str)) -> str
+  (let ((kh (find-sym-hdr ds sym-pat 0)))
+    (if (fx< kh 0) ""
+      (let* ((st (if (fx>= kh 16) (fx- kh 16) kh))
+             (en (string-find ds "\n\n" kh)))
+        (sub ds st (if (fx>= en 0) en (len ds)))))))
+
+;; Finds the 16-hex PC of the first instruction calling `callee` inside disassembly slice `body`.
+(def- find-call-pc ((body str) (callee str)) -> str
+  (let ((p (string-find body callee 0)))
+    (if (fx< p 0) ""
+      (let* ((pre (sub body 0 p))
+             (nl (s/last-index-of pre "\n"))
+             (line (if (fx>= nl 0) (sub pre (fx+ nl 1) (len pre)) pre))
+             (col (string-find line ":" 0)))
+        (if (fx<= col 0) "" (hex16-pad (s/trim (sub line 0 col))))))))
+
+;; Returns the FDE line starting with 16-hex PC `pc`, or "".
+(def- fde-row-at ((fde str) (pc str)) -> str
+  (if (fx= (len pc) 0) ""
+    (let ((p (string-find fde (cat "\n" pc " ") 0)))
+      (if (fx< p 0) ""
+        (let ((nl (string-find fde "\n" (fx+ p 1))))
+          (sub fde (fx+ p 1) (if (fx>= nl 0) nl (len fde))))))))
+
+;; Splits `s` on `"\n"` into a list of lines (tail-recursive).
+(def- split-lines ((s str) (pos i64) (acc (list str))) -> (list str)
+  (let ((nl (string-find s "\n" pos)))
+    (if (fx< nl 0)
+      (reverse (cons (sub s pos (len s)) acc))
+      (split-lines s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+;; Checks for the mini-frame 3-row (`rsp+8` -> `rsp+16 c-16` -> `rbp+16 c-16`) or 4-row (+ next-stub `rsp+16` reset) CFI sequence.
+(def- fde-seq-ok ((ls (list str)) (need-reset bool) (reset-c16 bool)) -> bool
+  (if (or (null ls) (null (cdr ls)) (null (cdr (cdr ls)))) nil
+    (let* ((l0 (car ls)) (l1 (car (cdr ls))) (l2 (car (cdr (cdr ls))))
+           (r3 (cdr (cdr (cdr ls))))
+           (m0 (and (s/contains l0 "rsp+8") (s/contains l0 "c-8") (not (s/contains l0 "c-16"))))
+           (m1 (and (s/contains l1 "rsp+16") (s/contains l1 "c-16") (s/contains l1 "c-8")))
+           (m2 (and (s/contains l2 "rbp+16") (s/contains l2 "c-16") (s/contains l2 "c-8")))
+           (m3 (if (not need-reset) t
+                 (and (pairp r3) (s/contains (car r3) "rsp+16") (s/contains (car r3) "c-8")
+                      (if reset-c16 (s/contains (car r3) "c-16") (not (s/contains (car r3) "c-16")))))))
+      (if (and m0 m1 m2 m3) t (fde-seq-ok (cdr ls) need-reset reset-c16)))))
+
+;; Verifies an FDE's cold-trap call-site unwind row (`rbp+16`, `c-16`, `c-8`, no `rbp+8`, no unpopped `c-24`/`c-32`) and row sequence.
+(def- verify-trap-fde ((fr str) (ds str) (sym-pat str) (callee str) (need-reset bool) (reset-c16 bool)) -> (pair bool str)
+  (let* ((fde (extract-fde fr ds sym-pat))
+         (body (extract-sym-disasm ds sym-pat))
+         (pc (find-call-pc body callee))
+         (row (fde-row-at fde pc))
+         (row-ok (and (fx> (len row) 0) (s/contains row "rbp+16") (s/contains row "c-16") (s/contains row "c-8")
+                      (not (s/contains row "c-24")) (not (s/contains row "c-32"))))
+         (seq-ok (fde-seq-ok (split-lines fde 0 nil) need-reset reset-c16))
+         (ok (and (fx> (len fde) 0) (not (s/contains fde "rbp+8")) row-ok seq-ok)))
+    (cons ok (cat "pc=" pc " row=" row "\n" fde))))
+
+;; Checks CRF `pad8` (`eff-ret-call=t, even-k=t`) cold-trap backtrace preservation, exact DWARF CFI rows, and IR-verify.
+(def- check-crf-pad8-trap ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p (join-path dir "crf_pad8_bt.aln"))
+         (_w (write-file p
+               (cat "(def crf-k0 ((v i64-vec) (i i64)) -> i64 (fx+ 1 (i64-vec-ref v i)))\n"
+                    "(def call-k0 ((v i64-vec) (n i64)) -> i64\n"
+                    "  (if (fx<= n 0) (crf-k0 v 99) (fx+ 1 (call-k0 v (fx- n 1)))))\n"
+                    "(def xa-cli-main () -> i64 !io\n"
+                    "  (let ((v (i64-vec-make 4 7))) (print (str (call-k0 v 0))) 0))\n")))
+         (b0 (join-path dir "crf_pad8_o2")) (bg (join-path dir "crf_pad8_o2g"))
+         (c0 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" p "--bin" b0) ""))
+         (cg (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" p "--bin" bg) ""))
+         (r0 (if (fx= (at c0 0) 0) (sh/exec-cmd (list b0) "") (vec 0 "" "")))
+         (rg (if (fx= (at cg 0) 0) (sh/exec-cmd (list bg) "") (vec 0 "" "")))
+         (e0 (cat (at r0 1) (at r0 2))) (eg (cat (at rg 1) (at rg 2)))
+         (bt0-ok (and (not (fx= (at r0 0) 0)) (s/contains e0 "at call-k0") (s/contains e0 "at xa-cli-main")))
+         (btg-ok (and (not (fx= (at rg 0) 0)) (s/contains eg "at call-k0") (s/contains eg "at xa-cli-main")))
+         (re (sh/which "readelf")) (objd (sh/which "objdump"))
+         (has-cfi (and (stringp re) (fx> (len re) 0) (stringp objd) (fx> (len objd) 0)))
+         (fr (if (and has-cfi (fx= (at cg 0) 0)) (sh/exec-cmd (list re "--debug-dump=frames-interp" bg) "") (vec 1 "" "")))
+         (ds (if (and has-cfi (fx= (at cg 0) 0)) (sh/exec-cmd (list objd "-d" bg) "") (vec 1 "" "")))
+         (cfi (if (and has-cfi (fx= (at cg 0) 0) (fx= (at fr 0) 0) (fx= (at ds 0) 0))
+                (verify-trap-fde (at fr 1) (at ds 1) " <call-k0" "<rt_prim_oob>" t nil)
+                (cons nil "compile/readelf/objdump failed")))
+         (iv (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" p) "") (vec 0 "" ""))))
+    (fx+ (fx+ (ck bt0-ok "CRF pad8 cold-trap -O2 backtrace preserves call-k0 + xa-cli-main" e0)
+              (ck btg-ok "CRF pad8 cold-trap -O2 -g backtrace preserves call-k0 + xa-cli-main" eg))
+         (fx+ (if has-cfi
+                (ck (car cfi) "CRF pad8 cold-trap -O2 -g FDE exact call-site rbp+16/c-16/c-8 + 4-row reset" (cdr cfi))
+                (progn (print "[SKIP] CRF pad8 DWARF FDE check: readelf/objdump missing") 0))
+              (if (sh/exec-p irv)
+                (ck (fx= (at iv 0) 0) "CRF pad8 cold-trap alien-ir-verify" (cat (at iv 1) (at iv 2)))
+                (progn (print (cat "[SKIP] CRF pad8 alien-ir-verify: " irv " not found")) 0))))))
+
+;; Checks odd-k CRF cold-trap backtraces and exact DWARF CFI across k=1, k=3, and k=1 + returning recursive call at -O1/-O1 -g.
+(def- check-crf-oddk-trap ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p (join-path dir "crf_oddk_bt.aln"))
+         (_w (write-file p
+               (cat "(def- bsearch-slot ((ids i64-vec) (id i64) (lo i64) (hi i64)) -> i64\n"
+                    "  (if (fx> lo hi) -1\n"
+                    "    (let* ((mid (fxshr (fx+ lo hi) 1)) (v (i64-vec-ref ids mid)))\n"
+                    "      (cond ((fx= v id) mid)\n"
+                    "            ((fx< v id) (bsearch-slot ids id (fx+ mid 1) hi))\n"
+                    "            (t (bsearch-slot ids id lo (fx- mid 1)))))))\n"
+                    "(def- cmp1b-i32vec ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+                    "  (if (fx>= i n) acc\n"
+                    "    (let* ((x (i32-vec-ref v i))\n"
+                    "           (h1 (if (or (fx= x 65) (fx= x 97)) 1 0)) (h2 (if (fx< x 0) 2 0))\n"
+                    "           (h3 (if (fx= (fxand x 192) 128) 4 0)) (h4 (if (fx= x -1) 8 0))\n"
+                    "           (h5 (if (fx= x -2147483648) 16 0)))\n"
+                    "      (cmp1b-i32vec v (fx+ i 1) n (fx+ (fx* acc 31) (fx+ h1 (fx+ h2 (fx+ h3 (fx+ h4 h5)))))))))\n"
+                    "(def- rec-k1r (x k)\n"
+                    "  (let* ((v0 (fx+ x 1)) (v1 (fxand (fx* v0 3) 1048575)))\n"
+                    "    (if (fx<= k 0) v1 (fx+ v1 (rec-k1r v1 (fx- k 1))))))\n"
+                    "(def caller-k1 ((v i64-vec)) -> i64 (fx+ 1 (bsearch-slot v 99 0 99)))\n"
+                    "(def caller-k3 ((v i32-vec)) -> i64 (fx+ 1 (cmp1b-i32vec v 0 99 0)))\n"
+                    "(def caller-k1r (x) (fx+ 1 (rec-k1r x 1)))\n"
+                    "(def xa-cli-main () -> i64 !io\n"
+                    "  (let* ((argv (cdr (sys-argv))) (mode (if (pairp argv) (car argv) \"k1\")))\n"
+                    "    (cond ((equal mode \"k1\") (print (str (caller-k1 (i64-vec-make 4 7)))))\n"
+                    "          ((equal mode \"k3\") (print (str (caller-k3 (i32-vec-make 4 7)))))\n"
+                    "          (t (print (str (caller-k1r \"bad\"))))) 0))\n")))
+         (b1 (join-path dir "crf_oddk_o1")) (bg (join-path dir "crf_oddk_o1g"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" p "--bin" b1) ""))
+         (cg (sh/exec-cmd (list alien "--compiler" comp "-O1" "-g" "--file" p "--bin" bg) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "k1") "") (vec 0 "" "")))
+         (r3 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "k3") "") (vec 0 "" "")))
+         (rr (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "k1r") "") (vec 0 "" "")))
+         (rg (if (fx= (at cg 0) 0) (sh/exec-cmd (list bg "k1") "") (vec 0 "" "")))
+         (e1 (cat (at r1 1) (at r1 2))) (e3 (cat (at r3 1) (at r3 2)))
+         (er (cat (at rr 1) (at rr 2))) (eg (cat (at rg 1) (at rg 2)))
+         (ok1 (and (not (fx= (at r1 0) 0)) (s/contains e1 "Index out of bounds")
+                   (s/contains e1 "at bsearch-slot") (s/contains e1 "at caller-k1") (s/contains e1 "at xa-cli-main")))
+         (ok3 (and (not (fx= (at r3 0) 0)) (s/contains e3 "Index out of bounds")
+                   (s/contains e3 "at cmp1b-i32vec") (s/contains e3 "at caller-k3") (s/contains e3 "at xa-cli-main")))
+         (okr (and (not (fx= (at rr 0) 0)) (s/contains er "Expected integer")
+                   (s/contains er "at rec-k1r") (s/contains er "at caller-k1r") (s/contains er "at xa-cli-main")))
+         (okg (and (not (fx= (at rg 0) 0)) (s/contains eg "at bsearch-slot") (s/contains eg "at caller-k1") (s/contains eg "at xa-cli-main")))
+         (re (sh/which "readelf")) (objd (sh/which "objdump"))
+         (has-cfi (and (stringp re) (fx> (len re) 0) (stringp objd) (fx> (len objd) 0)))
+         (fr (if (and has-cfi (fx= (at cg 0) 0)) (sh/exec-cmd (list re "--debug-dump=frames-interp" bg) "") (vec 1 "" "")))
+         (ds (if (and has-cfi (fx= (at cg 0) 0)) (sh/exec-cmd (list objd "-d" bg) "") (vec 1 "" "")))
+         (cfi-ok (and has-cfi (fx= (at cg 0) 0) (fx= (at fr 0) 0) (fx= (at ds 0) 0)))
+         (f-k1 (if cfi-ok (verify-trap-fde (at fr 1) (at ds 1) " <bsearch-slot" "<rt_prim_oob>" t t) (cons nil "readelf/objdump failed")))
+         (f-k3 (if cfi-ok (verify-trap-fde (at fr 1) (at ds 1) " <cmp1b-i32vec" "<rt_prim_oob>" nil nil) (cons nil "readelf/objdump failed")))
+         (f-kr (if cfi-ok (verify-trap-fde (at fr 1) (at ds 1) " <rec-k1r" "<rt_err_not_num>" nil nil) (cons nil "readelf/objdump failed")))
+         (bs-d (if cfi-ok (extract-sym-disasm (at ds 1) " <bsearch-slot") ""))
+         (distinct-ok (and (s/contains bs-d "<rt_err_not_num>") (s/contains bs-d "<rt_prim_oob>")))
+         (iv (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" p) "") (vec 0 "" ""))))
+    (fx+ (fx+ (fx+ (ck ok1 "CRF odd-k (k=1) -O1 backtrace preserves bsearch-slot + caller-k1 + xa-cli-main" e1)
+                   (ck ok3 "CRF odd-k (k=3) -O1 backtrace preserves cmp1b-i32vec + caller-k3 + xa-cli-main" e3))
+              (fx+ (ck okr "CRF odd-k (k=1, ret-call) -O1 backtrace preserves rec-k1r + caller-k1r + xa-cli-main" er)
+                   (ck okg "CRF odd-k (k=1) -O1 -g backtrace preserves bsearch-slot + caller-k1 + xa-cli-main" eg)))
+         (fx+ (if has-cfi
+                (fx+ (fx+ (ck (car f-k1) "CRF odd-k (k=1) FDE exact call-site rbp+16/c-16/c-8 + 4-row rbx reset" (cdr f-k1))
+                          (ck (car f-k3) "CRF odd-k (k=3) FDE exact call-site rbp+16/c-16/c-8 + 3-row mini-frame" (cdr f-k3)))
+                     (fx+ (ck (car f-kr) "CRF odd-k (k=1, ret-call) FDE exact call-site rbp+16/c-16/c-8 + 3-row mini-frame" (cdr f-kr))
+                          (ck distinct-ok "CRF odd-k distinct adjacent traps (rt_err_not_num vs rt_prim_oob) stay unmerged" bs-d)))
+                (progn (print "[SKIP] CRF odd-k DWARF FDE check: readelf/objdump missing") 0))
+              (if (sh/exec-p irv)
+                (ck (fx= (at iv 0) 0) "CRF odd-k cold-trap alien-ir-verify" (cat (at iv 1) (at iv 2)))
+                (progn (print (cat "[SKIP] CRF odd-k alien-ir-verify: " irv " not found")) 0))))))
+
+;; Directly pins CRF cold-trap stub tail-merging and the previous-noreturn 2-call stub guard.
+(def- check-crf-stub-merge ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p (join-path dir "crf_stub_merge.aln"))
+         (_w (write-file p
+               (cat "(def- k-fmod-scale ((out !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+                    "  (if (fx>= i n) out\n"
+                    "    (let* ((x (i32-vec-ref src i)) (y (fx- x (fx* (fx/ x 24) 3))))\n"
+                    "      (k-fmod-scale (i32-vec-set out i y) src (fx+ i 1) n))))\n"
+                    "(def xa-cli-main () -> i64 !io\n"
+                    "  (let* ((s (i32-vec-make 64 1234)) (o (k-fmod-scale (i32-vec-make 64 0) s 0 64)))\n"
+                    "    (print (str (i32-vec-ref o 0))) 0))\n")))
+         (bg (join-path dir "crf_merge_o2g"))
+         (cg (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" p "--bin" bg) ""))
+         (rg (if (fx= (at cg 0) 0) (run-bin (list bg)) (cons nil (cat (at cg 1) (at cg 2)))))
+         (objd (sh/which "objdump"))
+         (has-objd (and (stringp objd) (fx> (len objd) 0)))
+         (ds (if (and has-objd (fx= (at cg 0) 0)) (sh/exec-cmd (list objd "-d" bg) "") (vec 1 "" "")))
+         (body (if (fx= (at ds 0) 0) (extract-sym-disasm (at ds 1) " <toplevel.lambda0") ""))
+         (n-oob (count-sub body "<rt_prim_oob>" 0 0))
+         (n-rbp (count-sub body "push   %rbp" 0 0))
+         (iv (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" p) "") (vec 0 "" ""))))
+    (fx+ (ck (and (car rg) (equal (cdr rg) "1081")) "CRF stub-merge k-fmod-scale -O2 -g runtime output" (cdr rg))
+         (fx+ (if has-objd
+                (ck (and (fx> (len body) 40) (fx= n-oob 2) (fx= n-rbp 4))
+                    "CRF stub-merge collapses adjacent rt_prim_oob stubs (2 oob, 4 push %rbp; 2-call stub guarded)"
+                    (cat "oob=" (str n-oob) " rbp=" (str n-rbp) "\n" body))
+                (progn (print "[SKIP] CRF stub-merge objdump check: objdump missing") 0))
+              (if (sh/exec-p irv)
+                (ck (fx= (at iv 0) 0) "CRF stub-merge alien-ir-verify" (cat (at iv 1) (at iv 2)))
+                (progn (print (cat "[SKIP] CRF stub-merge alien-ir-verify: " irv " not found")) 0))))))
+
 ;; CLI entry point: writes >= 64-fn inlined and empty-plan corpora, runs all parity/soundness/disasm checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((alien (env-or "ALIEN" "build/alien"))
@@ -396,7 +600,10 @@
              (fc (check-cross alien comp ev tmp (cdr v1)))
              (fb (check-bt-prof-stream alien comp tmp))
              (fa (check-abi-safe alien comp tmp))
-             (tot (fx+ (fx+ (car v1) (car v2)) (fx+ (fx+ fc fb) fa))))
+             (fp8 (check-crf-pad8-trap alien comp irv tmp))
+             (fok (check-crf-oddk-trap alien comp irv tmp))
+             (fsm (check-crf-stub-merge alien comp irv tmp))
+             (tot (fx+ (fx+ (fx+ (car v1) (car v2)) (fx+ fc fb)) (fx+ (fx+ fa fp8) (fx+ fok fsm)))))
         (if own (sh/exec-cmd (list "rm" "-rf" tmp) "") nil)
         (print (cat "=== o2_ptw_par_ge64_test: FAIL=" (str tot) " ==="))
         (if (fx= tot 0) 0 1)))))
