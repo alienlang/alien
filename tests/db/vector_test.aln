@@ -832,6 +832,96 @@
          (chk "flat-vec-insert chunked IP exact parity + persistence" (flat-chunked-metric-ok (vec/VecDistIP) vs ids qs dim))
          (chk "flat-vec-insert >64 MiB chunk merge (dim=524280, n=64)" (test-flat-insert-over-64mib)))))
 
+;; Add n high-dim vectors into IvfSq8Index with ids 100..100+n-1 (lane 0 = i*10.0 on row 5, else 0.0).
+(def- ivf-add-high ((ix vec/IvfSq8Index) (v0 f32-vec) (v1 f32-vec) (i i64) (n i64)) -> vec/IvfSq8Index
+  (if (fx>= i n) ix
+    (ivf-add-high (vec/ivfsq8-add ix (fx+ 100 i) (if (fx= i 5) v1 v0)) v0 v1 (fx+ i 1) n)))
+
+;; Regression: hnsw-insert high-dim capacity clamp + max-n stop, ivfsq8-add adaptive batch + chunk-lane cap past
+;; 134,217,724 total lanes, and vec-index-encode exact 64 MiB wire-size boundary (fit vs fail-closed "").
+(def- test-high-dim-caps () -> bool
+  (let* ((d16 16777208)
+         (va (f32-vec-set (f32-vec-make d16 0.0) 0 1.0))
+         (vb (f32-vec-set (f32-vec-make d16 0.0) 0 10.0))
+         (h0 (vec/hnsw-new (vec/VecDistL2) d16 4 8))
+         (h2 (vec/hnsw-insert (vec/hnsw-insert h0 va) vb))
+         (h3 (vec/hnsw-insert h2 va))
+         (hr (vec/hnsw-search h2 vb 1 8))
+         (h-ok (and (fx= (vec/hnsw-count h2) 2) (fx= (vec/hnsw-count h3) 2)
+                    (fx= (len hr) 1) (fx= (car (car hr)) 1)))
+         (i0 (vec/ivfsq8-train-vec (vec/VecDistL2) d16 1 (vec va) 1))
+         (i9 (ivf-add-high i0 va vb 0 9))
+         (ir (vec/ivfsq8-search i9 vb 1 1))
+         (i-ok (and (fx= (vec/ivfsq8-count i9) 9) (fx= (len ir) 1) (fx= (car (car ir)) 105)))
+         (d-ok 8388592) (d-ov 8388600)
+         (v-ok (f32-vec-set (f32-vec-make d-ok 0.0) 0 2.0))
+         (v-ov (f32-vec-set (f32-vec-make d-ov 0.0) 0 2.0))
+         (f-ok (vec/flat-vec-insert (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) d-ok) 11 v-ok) 22 v-ok))
+         (f-ov (vec/flat-vec-insert (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) d-ov) 11 v-ov) 22 v-ov))
+         (e-ok (vec/vec-index-encode f-ok))
+         (e-ov (vec/vec-index-encode f-ov))
+         (dec-ok (match (vec/vec-index-decode e-ok)
+                   ((res/Ok fx) (fx= (vec/flat-vec-count fx) 2))
+                   ((res/Err _) nil))))
+    (and (chk "hnsw-insert high-dim clamp & max-n stop" h-ok)
+         (chk "ivfsq8-add high-dim adaptive batch & chunk cap" i-ok)
+         (chk "vec-index-encode exact <=64 MiB boundary round-trip" (and (fx= (len e-ok) 67108856) dec-ok))
+         (chk "vec-index-encode >64 MiB returns empty string" (equal e-ov "")))))
+
+;; Build 16 distinct shared dim-1024 cluster vectors for multi-list IVF-SQ8 cap verification.
+(def- mk-ivf-protos ((i i64) (acc (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i 16) acc
+    (mk-ivf-protos (fx+ i 1) (vec-set acc i (f32-vec-set (f32-vec-make 1024 0.0) i 10.0)))))
+
+;; Fill n rows of a shared-prototype dim-1024 IVF dataset, placing target vt at slot 1996.
+(def- mk-ivf-big-data ((i i64) (n i64) (ps (vec f32-vec)) (vt f32-vec) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out
+    (mk-ivf-big-data (fx+ i 1) n ps vt (vec-set out i (if (fx= i 1996) vt (vec-ref ps (fxand i 15)))))))
+
+;; Fill sequential external ids 0..n-1.
+(def- mk-seq-ids ((i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (mk-seq-ids (fx+ i 1) n (i64-vec-set out i i))))
+
+;; Insert n distinct 4-d vectors into HnswIndex sequentially.
+(def- hnsw-seq-m2 ((ix vec/HnswIndex) (i i64) (n i64)) -> vec/HnswIndex
+  (if (fx>= i n) ix
+    (hnsw-seq-m2 (vec/hnsw-insert ix (f32-vec-set (f32-vec-make 4 0.0) (fxand i 3) (f64 (fx+ i 1)))) (fx+ i 1) n)))
+
+;; Exact cap pins: AVEC +8 B over 64 MiB, per-list IVF-SQ8 >2^25 total lanes & single over-cap list,
+;; hnsw-build-batch +18 lanes past i32 graph cap, 300 sequential m=2 inserts, and huge ef-con guard.
+(def- test-cap-pins () -> bool
+  (let* ((v-av (f32-vec-set (f32-vec-make 16777200 0.0) 0 3.0))
+         (f-av (vec/flat-vec-insert (vec/flat-vec-new (vec/VecDistL2) 16777200) 7 v-av))
+         (av-ok (equal (vec/vec-index-encode f-av) ""))
+         (ps (mk-ivf-protos 0 (vec-make 16 (f32-vec-make 0 0.0))))
+         (vt (f32-vec-set (f32-vec-set (f32-vec-make 1024 0.0) 0 10.0) 1 0.5))
+         (d32k (mk-ivf-big-data 0 32514 ps vt (vec-make 32514 (vec-ref ps 0))))
+         (id32k (mk-seq-ids 0 32514 (i64-vec-make 32514 0)))
+         (ivf-ok-ix (vec/ivfsq8-build (vec/VecDistL2) 1024 16 id32k d32k 1))
+         (ivf-r (vec/ivfsq8-search ivf-ok-ix vt 1 16))
+         (ivf-big-ok (and (fx= (vec/ivfsq8-count ivf-ok-ix) 32514) (fx= (len ivf-r) 1) (fx= (car (car ivf-r)) 1996)))
+         (v1k (f32-vec-set (f32-vec-make 1024 0.0) 0 1.0))
+         (ivf-ov (vec/ivfsq8-build (vec/VecDistL2) 1024 1 (i64-vec-make 130056 0) (vec-make 130056 v1k) 0))
+         (v1 (f32-vec-make 1 1.0))
+         (hb-ov (vec/hnsw-build-batch (vec/VecDistL2) 1 255 8 (vec-make 262138 v1)))
+         (hm2 (hnsw-seq-m2 (vec/hnsw-new (vec/VecDistL2) 4 2 16) 0 300))
+         (hm2-q (f32-vec-set (f32-vec-make 4 0.0) 3 300.0))
+         (hm2-r (vec/hnsw-search hm2 hm2-q 1 16))
+         (hm2-ok (and (fx= (vec/hnsw-count hm2) 300) (fx= (len hm2-r) 1) (fx= (car (car hm2-r)) 299)))
+         (v4a (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+         (v4b (f32-vec-set (f32-vec-make 4 0.0) 0 9.0))
+         (he (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-new (vec/VecDistL2) 4 4 20000000) v4a) v4b))
+         (her (vec/hnsw-search he v4b 1 8))
+         (heb (vec/hnsw-build-batch (vec/VecDistL2) 4 4 20000000 (vec v4a v4b)))
+         (ef-ok (and (fx= (vec/hnsw-count he) 2) (fx= (len her) 1) (fx= (car (car her)) 1)
+                     (fx= (vec/hnsw-count heb) 2))))
+    (and (chk "vec-index-encode 1-row +8 B over 64 MiB returns empty" av-ok)
+         (chk "ivfsq8-build dim=1024 n=32514 (>2^25 total lanes) builds & searches id 1996" ivf-big-ok)
+         (chk "ivfsq8-build single over-cap list (n=130056 dim=1024) fails closed" (fx= (vec/ivfsq8-count ivf-ov) 0))
+         (chk "hnsw-build-batch +18 lanes past i32 graph cap (m=255 n=262138) fails closed" (fx= (vec/hnsw-count hb-ov) 0))
+         (chk "hnsw-insert 300 sequential m=2 inserts" hm2-ok)
+         (chk "hnsw-insert/build-batch huge ef-con=20000000 clamped safely" ef-ok))))
+
 ;; Index (1-based) of the first failing group of oks, or 0 when all pass.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -843,7 +933,8 @@
           (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
           (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist)
           (test-flat-implicit-ids-insert) (test-l2-large-query-no-overflow) (test-l2-large-product-no-overflow)
-          (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale) (test-flat-insert-chunked-overlay))
+          (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale) (test-flat-insert-chunked-overlay)
+          (test-high-dim-caps) (test-cap-pins))
     1))
 
 ;; Runner entry: the VECTOR_SUITE_OK marker when every group passes, else the first failing group.
