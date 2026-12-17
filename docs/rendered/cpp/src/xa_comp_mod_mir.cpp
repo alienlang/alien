@@ -1454,12 +1454,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         if ((a | b) > int64_t{63}) {
           return al_sym("all");
         } else {
+          const auto k = (a | al_shl(b, int64_t{6}));
           return xa_comp_tmpl_scan_rec_pieces(
             lut,
             s,
             j,
             end,
-            al_put(need, (a | al_shl(b, int64_t{6})), true)
+            al_if(al_has(need, k), [&]() { return need; }, [&]() { return al_put(need, k, true); })
           );
         }
       } else {
@@ -1477,26 +1478,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto st = al_head(starts);
     const auto sh = (st & int64_t{15});
-    const auto sub = al_at(subs, sh);
-    const auto pcs = al_at_c<2>(sub);
+    const auto sb = al_at(subs, sh);
+    const auto pcs = al_at_c<2>(sb);
     if (al_is_vec(pcs)) {
       return xa_comp_tmpl_scan_starts_pieces(al_tail(starts), subs, lut, need_m);
     } else {
-      const auto s = al_at_c<0>(sub);
+      const auto s = al_at_c<0>(sb);
       const auto off = al_shr(st, int64_t{4});
       const auto end = al_string_find(s, "\n", off);
+      const auto rec = al_sub(s, off, end);
       const auto cur0 = al_get(need_m, sh);
       const auto cur = al_if(al_is_null(cur0), [&]() { return AlMap{}; }, [&]() { return cur0; });
-      const auto nxt = xa_comp_tmpl_scan_rec_pieces(lut, s, off, end, cur);
+      const auto nxt = xa_comp_tmpl_scan_rec_pieces(lut, rec, int64_t{0}, al_len(rec), cur);
       return xa_comp_tmpl_scan_starts_pieces(al_tail(starts), subs, lut, al_put(need_m, sh, nxt));
     }
   }
 }
 
-/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+/// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+/// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
 // local
-[[nodiscard]] AlVal xa_comp_tmpl_pieces_sel(auto lut, auto s, auto i, auto end, auto need, auto idx, auto acc) {
-  if (i >= end) {
+[[nodiscard]] AlVal xa_comp_tmpl_pieces_sel(auto lut, auto s, auto i, auto end, auto need, auto idx, auto rem, auto acc) {
+  if ((i >= end) || ((!(al_eq(need, al_sym("all")))) && (rem <= int64_t{0}))) {
     return xa_air_list_to_vec(al_reverse(acc));
   } else if (al_eq(need, al_sym("all")) || al_has(need, idx)) {
     const auto r = xa_comp_tmpl_run_direct(lut, s, i, end, int64_t{0}, nullptr);
@@ -1507,10 +1510,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       end,
       need,
       al_fx_add(idx, int64_t{1}),
+      al_fx_sub(rem, int64_t{1}),
       al_cons(al_cons(al_nth(int64_t{1}, r), al_reverse(al_nth(int64_t{2}, r))), acc)
     );
   } else {
-    const auto j = xa_comp_tmpl_skip_to_sp(s, i, end);
+    const auto sp = al_string_find(s, " ", i);
+    const auto j = al_if(((sp < int64_t{0}) || (sp > end)), [&]() { return end; }, [&]() { return sp; });
     return xa_comp_tmpl_pieces_sel(
       lut,
       s,
@@ -1518,6 +1523,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       end,
       need,
       al_fx_add(idx, int64_t{1}),
+      rem,
       al_cons(nullptr, acc)
     );
   }
@@ -1546,6 +1552,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_tail(pcs),
             need,
             int64_t{0},
+            al_if(al_eq(need, al_sym("all")), [&]() { return int64_t{1}; }, [&]() { return al_len(need); }),
             nullptr
           );
         }

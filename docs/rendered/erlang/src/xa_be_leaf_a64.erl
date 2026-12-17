@@ -3316,18 +3316,18 @@ xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->
         false -> nil
     end.
 
-%% Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+%% Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`.
 % local
 xa_be_a64_leaf_entry_guards(CSym, Slow) ->
     [
-        [cbnz, 9, Slow],
+        [cbnz, 10, Slow],
+        ['orr-r', 10, 10, 9],
         ['ldar-b', 9, 9],
         ['adr-lbl', 9, "rt_lib_init_errbuf"],
-        [cbnz, 9, Slow],
+        ['orr-r', 10, 10, 9],
         ['ldar-x', 9, 9],
         ['adr-lbl', 9, "rt_lib_err_active"],
-        [bcond, "ne", Slow],
-        ['cmp-i', 9, 1],
+        ['sub-i', 10, 9, 1],
         ['ldar-x', 9, 9],
         ['adr-lbl', 9, "rt_lib_init_state"],
         [lbl, CSym]

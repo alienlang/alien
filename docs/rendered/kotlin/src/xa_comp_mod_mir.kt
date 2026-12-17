@@ -753,7 +753,8 @@ private fun xaCompTmplScanRecPieces(lut: Any?, s: Any?, i: Any?, end: Any?, need
                 if ((a or b) > 63L) {
                     return "all"
                 } else {
-                    return xaCompTmplScanRecPieces(lut, s, j, end, (need + (a or (b shl 6L) to true)))
+                    val k = a or (b shl 6L)
+                    return xaCompTmplScanRecPieces(lut, s, j, end, if (need.containsKey(k)) need else (need + (k to true)))
                 }
             } else {
                 return "all"
@@ -769,26 +770,28 @@ private fun xaCompTmplScanStartsPieces(starts: Any?, subs: Any?, lut: Any?, need
     } else {
         val st = starts.first
         val sh = st and 15L
-        val sub = subs[sh.toInt()]
-        val pcs = sub[2]
+        val sb = subs[sh.toInt()]
+        val pcs = sb[2]
         if (vecp(pcs)) {
             return xaCompTmplScanStartsPieces(starts.second, subs, lut, needM)
         } else {
-            val s = sub[0]
+            val s = sb[0]
             val off = st shr 4L
             val end = stringFind(s, "\n", off)
+            val rec = sub(s, off, end)
             val cur0 = needM[sh]
             val cur = if (cur0 == null) emptyMap() else cur0
-            val nxt = xaCompTmplScanRecPieces(lut, s, off, end, cur)
+            val nxt = xaCompTmplScanRecPieces(lut, rec, 0L, rec.length, cur)
             return xaCompTmplScanStartsPieces(starts.second, subs, lut, (needM + (sh to nxt)))
         }
     }
 }
 
-// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
-private fun xaCompTmplPiecesSel(lut: Any?, s: Any?, i: Any?, end: Any?, need: Any?, idx: Any?, acc: Any?): Any? {
+// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), stopping as soon as all
+// `rem` needed pieces have been found and using SIMD `string-find` to skip unused pool entries.
+private fun xaCompTmplPiecesSel(lut: Any?, s: Any?, i: Any?, end: Any?, need: Any?, idx: Any?, rem: Any?, acc: Any?): Any? {
     when {
-        i >= end -> {
+        (i >= end || (!(need == "all") && rem <= 0L)) -> {
             return xaAirListToVec(reverse(acc))
         }
         (need == "all" || need.containsKey(idx)) -> {
@@ -800,12 +803,14 @@ private fun xaCompTmplPiecesSel(lut: Any?, s: Any?, i: Any?, end: Any?, need: An
                 end,
                 need,
                 idx + 1L,
+                rem - 1L,
                 Pair(Pair(nth(1L, r), reverse(nth(2L, r))), acc)
             )
         }
         else -> {
-            val j = xaCompTmplSkipToSp(s, i, end)
-            return xaCompTmplPiecesSel(lut, s, j + 1L, end, need, idx + 1L, Pair(null, acc))
+            val sp = stringFind(s, " ", i)
+            val j = if (sp < 0L || sp > end) end else sp
+            return xaCompTmplPiecesSel(lut, s, j + 1L, end, need, idx + 1L, rem, Pair(null, acc))
         }
     }
 }
@@ -821,7 +826,22 @@ private fun xaCompTmplMatSubs(subs: Any?, k: Any?, n: Any?, lut: Any?, needM: An
             return xaCompTmplMatSubs(subs, k + 1L, n, lut, needM, Pair(sub, acc))
         } else {
             val need = if (needM == "all") "all" else needM[k]
-            val pv = if (need == null || (!(need == "all") && need.size == 0L)) emptyList() else xaCompTmplPiecesSel(lut, sub[0], pcs.first, pcs.second, need, 0L, null)
+            val pv = run {
+                if (need == null || (!(need == "all") && need.size == 0L)) {
+                    emptyList()
+                } else {
+                    xaCompTmplPiecesSel(
+                        lut,
+                        sub[0],
+                        pcs.first,
+                        pcs.second,
+                        need,
+                        0L,
+                        if (need == "all") 1L else need.size,
+                        null
+                    )
+                }
+            }
             return xaCompTmplMatSubs(subs, k + 1L, n, lut, needM, Pair(listOf(sub[0], sub[1], pv, sub[3]), acc))
         }
     }

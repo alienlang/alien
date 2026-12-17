@@ -4884,18 +4884,18 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+/// Reversed AArch64 lifecycle entry guards for `c-sym`: 2 ldar + 1 ldarb OR-ed into x10 with one cbnz to `slow`.
 // local
 [[nodiscard]] AlVal xa_be_a64_leaf_entry_guards(auto c_sym, auto slow) {
   return al_list(
-    al_list(al_sym("cbnz"), int64_t{9}, slow),
+    al_list(al_sym("cbnz"), int64_t{10}, slow),
+    sexp(al_sym("orr-r"), int64_t{10}, int64_t{10}, int64_t{9}),
     sexp(al_sym("ldar-b"), int64_t{9}, int64_t{9}),
     sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_errbuf"),
-    al_list(al_sym("cbnz"), int64_t{9}, slow),
+    sexp(al_sym("orr-r"), int64_t{10}, int64_t{10}, int64_t{9}),
     sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}),
     sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_err_active"),
-    al_list(al_sym("bcond"), "ne", slow),
-    sexp(al_sym("cmp-i"), int64_t{9}, int64_t{1}),
+    sexp(al_sym("sub-i"), int64_t{10}, int64_t{9}, int64_t{1}),
     sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}),
     sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_state"),
     al_list(al_sym("lbl"), c_sym)
