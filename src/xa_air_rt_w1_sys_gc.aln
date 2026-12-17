@@ -2071,71 +2071,85 @@
     ;; Young-space end after a minor collection of [ns, ne) that promoted surv bytes. A soft main nursery (the base of
     ;; the with-arena reservation, outside a sandbox, below nursery-size) grows from what the collection cost: work =
     ;; surv + stack bytes / 8 (a deep stack is rescanned by every collection). work >= 1/6 of the young space jumps to
-    ;; nursery-size once this collection itself promoted half the soft base s0 (surv >= 512 KiB: sustained promotion
-    ;; gets there in 2-3 minor GCs; pretenured inputs, which no minor GC copies, never count), and otherwise doubles cur
-    ;; (so a short bursty job, such as one decode of a large input file, never faults a 32 MiB nursery on GC #1);
-    ;; work >= 1/16 doubles cur once gc-bytes-live >= cur, or once cumulative gc-bytes-alloc >= 8*cur (scaling with
-    ;; cur as a warm-up gate) and gc-bytes-live >= cur/2; less keeps it. A first segment that rt_w2s_nursery_soft_init
-    ;; cut short at the huge-page boundary grows (keeping or doubling) only to the soft size, with 4 KiB pages past that
-    ;; boundary, so a small program never faults a 2 MiB page there. It never shrinks. Other young spaces keep
-    ;; rt_w1s_nursery_soft_end.
+    ;; nursery-size once this collection itself promoted half the soft base s0 (surv >= 512 KiB, no temporary lift sne,
+    ;; and either old live bytes < 4 MiB or cur >= 4 MiB), and otherwise doubles cur; work >= 1/16 doubles cur once
+    ;; gc-bytes-live >= cur, or once cumulative gc-bytes-alloc >= 8*cur and gc-bytes-live >= cur/2. When a zero-survivor
+    ;; minor GC with shallow stack (work < 2048) runs with old live bytes >= 4 MiB and cur >= 4 MiB (below nsz), it
+    ;; halves cur so large transient buffers stay L3-resident. A first segment cut short at the huge-page boundary grows
+    ;; only to the soft size, with 4 KiB pages past that boundary. Other young spaces keep rt_w1s_nursery_soft_end.
     (routine "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
-             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
-             (nsz i64 (call "rt_w1s_clamp_cap" (tc-load nursery-size)))
-             (sne i64 (load i64 (i64->ptr (+ tc 73768)) 0))
-             (sb2 b1 (== (tc-load sandbox) 2))
-             (base_ne i64 (if (and (not sb2) (!= rb 0) (== ns rb) (!= sne 0) (u> sne ns) (u< sne ne)) sne ne))
-             (cur i64 (- base_ne ns)))
-        (if (and (not sb2) (!= sne 0))
-          (store i64 (i64->ptr (+ tc 73768)) 0 0))
-        (if (or (== rb 0) (!= ns rb) sb2 (u>= cur nsz))
-          (tailcall "rt_w1s_nursery_soft_end" ns base_ne))
-        (let* ((top i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
-               (fp i64 (fp-get))
-               (s0 i64 (if (u< nsz 1048576) nsz 1048576))
-               (work i64 (+ surv (if (u> top fp) (shr (- top fp) 3) 0)))
-               (nxt i64 (if (u>= (* work 6) cur)
-                          (if (u>= surv (shr s0 1)) nsz (shl cur 1))
-                          (if (and (u>= (shl work 4) cur)
-                                   (or (u>= (tc-load gc-bytes-live) cur)
-                                       (and (u>= (tc-load gc-bytes-live) (shr cur 1))
-                                            (u>= (tc-load gc-bytes-alloc) (shl cur 3)))))
-                            (shl cur 1) cur))))
-          (if (u> nxt nsz)
-            (set! nxt nsz))
-          (if (and (u< cur s0) (u< nxt nsz))
-            (progn
-              (call-void "rt_w2s_thp_advise" (+ ns cur) (and (+ (+ ns s0) 2097151) -2097152) 15)
-              (ret (+ ns s0))))
-          (if (u> nxt cur)
-            (call-void "rt_w1s_nursery_grow_pf" (+ ns cur) (+ ns nxt)))
-          (ret (+ ns nxt)))))
+             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
+        (if (or (!= ns rb) (== (tc-load sandbox) 2))
+          (progn
+            (if (!= (tc-load sandbox) 2) (store i64 (i64->ptr (+ tc 73768)) 0 0))
+            (tailcall "rt_w1s_nursery_soft_end" ns ne)))
+        (let* ((nsz i64 (call "rt_w1s_clamp_cap" (tc-load nursery-size)))
+               (t73 ptr (i64->ptr (+ tc 73768)))
+               (sne i64 (load i64 t73 0))
+               (base_ne i64 (if (and (u> sne ns) (u< sne ne)) sne ne))
+               (cur i64 (- base_ne ns)))
+          (if (!= sne 0) (store i64 t73 0 0))
+          (if (u>= cur nsz) (ret (+ ns nsz)))
+          (let* ((top i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
+                 (fp i64 (fp-get))
+                 (s0 i64 (if (u< nsz 1048576) nsz 1048576))
+                 (gl i64 (tc-load gc-bytes-live))
+                 (work i64 (+ surv (if (u> top fp) (shr (- top fp) 3) 0)))
+                 (nxt i64 (if (u>= (* work 6) cur)
+                            (if (and (== sne 0) (u>= surv (shr s0 1))
+                                     (or (u< gl 4194304) (u>= cur 4194304)))
+                              nsz (shl cur 1))
+                            (if (and (u>= (shl work 4) cur)
+                                     (or (u>= gl cur)
+                                         (and (u>= gl (shr cur 1))
+                                              (u>= (tc-load gc-bytes-alloc) (shl cur 3)))))
+                              (shl cur 1)
+                              (if (and (== surv 0) (u>= cur 4194304) (u>= gl 4194304) (u< work 2048))
+                                (shr cur 1) cur)))))
+            (if (u> nxt nsz) (set! nxt nsz))
+            (if (and (u< cur s0) (u< nxt nsz))
+              (progn
+                (call-void "rt_w2s_thp_advise" (+ ns cur) (and (+ (+ ns s0) 2097151) -2097152) 15)
+                (ret (+ ns s0))))
+            (if (u> nxt cur)
+              (call-void "rt_w1s_nursery_grow_pf" (+ ns cur) (+ ns nxt)))
+            (ret (+ ns nxt))))))
 
     ;; rt_alloc_slow hook after a collection: a request ending at `need` that fits the main nursery but not its soft
-    ;; prefix lifts the soft limit to the smallest doubling of the young space that holds it (a staged replacement
-    ;; nursery would drop the with-arena reservation). Nothing is prefaulted: the request touches its own pages.
-    ;; Returns 1 when `need` now fits, else 0.
+    ;; prefix temporarily lifts the soft limit to the 1 MiB ceiling covering `need` (recording the prior soft end in
+    ;; TC+73768 so a single oversized buffer never forces a permanent jump to 32 MiB or L3-thrashing page faults). Once
+    ;; sustained minor-GC lifts occur (`gc-minor-cnt >= 16`) for medium buffers (`span <= 4 MiB`), lifts permanently to
+    ;; `nsz` so repeated medium-buffer loops do not churn minor GCs. Returns 1 when `need` now fits, else 0.
     (routine "rt_w1s_nursery_lift" ((need i64)) -> (i64)
       (attrs noguard)
       (let* ((ns i64 (tc-load nursery-start))
              (ne i64 (tc-load nursery-end))
              (nsz i64 (call "rt_w1s_clamp_cap" (tc-load nursery-size)))
-             (full i64 (+ ns nsz))
              (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
-             (tgt i64 (- ne ns)))
+             (cur i64 (- ne ns))
+             (span i64 (- need ns)))
         (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2) (!= (hl-get) ne)
-                (u>= ne full) (u<= need ne) (u> need full) (== tgt 0))
+                (u<= need ne) (u> span nsz) (== cur 0))
           (ret 0))
-        (while (u< (+ ns tgt) need)
-          (set! tgt (shl tgt 1)))
-        (if (u> tgt nsz)
-          (set! tgt nsz))
-        (store i64 (i64->ptr (+ (tc-load base) 73768)) 0 0)
-        (tc-store nursery-end (+ ns tgt))
-        (hl-set (+ ns tgt))
-        (ret 1)))
+        (let* ((t73 ptr (i64->ptr (+ (tc-load base) 73768)))
+               (mc i64 (tc-load gc-minor-cnt))
+               (tgt i64 cur))
+          (if (and (u>= (or (tc-load gc-bytes-live) (+ span 1572864)) 4194304)
+                   (or (u< mc 16) (u> span 4194304)))
+            (progn
+              (set! tgt (and (+ span 1048575) -1048576))
+              (if (== (load i64 t73 0) 0) (store i64 t73 0 ne)))
+            (progn
+              (store i64 t73 0 0)
+              (if (u>= mc 16) (set! tgt nsz)
+                (while (u< tgt span) (set! tgt (shl tgt 1))))))
+          (if (u> tgt nsz) (set! tgt nsz))
+          (let ((nn i64 (+ ns tgt)))
+            (tc-store nursery-end nn)
+            (hl-set nn)
+            (ret 1)))))
 
     ;; Tier-1 sandbox entry (rt_b_xa_jit_sandbox, before it saves the heap limit at TC+368): a soft main nursery lifts
     ;; to the whole nursery, because inside the sandbox it could never grow and a request between the soft and the full

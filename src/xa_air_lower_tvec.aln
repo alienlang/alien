@@ -685,7 +685,7 @@
 ;; True for a packed or plain vector constructor routine whose result has exactly its first argument's length.
 (def xa-air-wproof-make-rt-p (cn)
   (or (equal cn "rt_b_f64_vec_make") (equal cn "rt_b_i64_vec_make") (equal cn "rt_b_f32_vec_make")
-      (equal cn "rt_b_i32_vec_make") (equal cn "rt_b_u8_vec_make")))
+      (equal cn "rt_b_i32_vec_make") (equal cn "rt_b_u8_vec_make") (equal cn "rt_w1d_u8_vec_make_uninit")))
 
 ;; True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
 ;; runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
