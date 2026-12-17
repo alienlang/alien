@@ -752,7 +752,7 @@
                    (xa-air-opt-kd-apply-one (cdr it) kd-ctx)
                    (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx)))
            (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
-           (afn3 (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx))
+           (afn3 (xa-air-rt-r5-split-fn (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx)))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -800,7 +800,7 @@
                  (if (null kd-ctx) (cdr it) (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
                  (let ((l0 (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds)))
                    (if (null kd-ctx) l0 (xa-air-opt-kd-apply-one l0 kd-ctx))))))
-    (xa-air-m4b-opt-l-fn-fused ptw-p afn2 kd-ctx)))
+    (xa-air-rt-r5-split-fn (xa-air-m4b-opt-l-fn-fused ptw-p afn2 kd-ctx))))
 
 ;; Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 ;; runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
@@ -840,7 +840,7 @@
                     (xa-air-opt-kd-apply-one (cdr it) kd-ctx)
                     (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx)))
             (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
-            (afn3 (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx))
+            (afn3 (xa-air-rt-r5-split-fn (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx)))
             (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
             (blks (xa-air-fn-blocks afn3))
             (nb (xa-air-v-nblks blks))
