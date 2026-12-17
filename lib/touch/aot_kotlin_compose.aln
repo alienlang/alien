@@ -4,8 +4,8 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_kotlin_compose
-  (import touch.aot_native_common :as nc)
-  (export emit-kotlin-compose-views emit-kotlin-compose-views-for)
+  (import touch.aot_native_features :as nf)
+  (export emit-kotlin-compose-views emit-kotlin-compose-views-for emit-kotlin-layout-boxes emit-kotlin-compose-container)
 
   ;; Format optional nativeSlot/imageLoader parameter declarations for Compose helpers.
   (def- kt-opt-params ((app-name str) (has-nat bool) (has-img bool)) -> str
@@ -148,11 +148,11 @@ private fun Modifier." app-name "FocusableActivate(
            "")))
 
   ;; Emit Compose BuildModifier helper tailored to reachable transforms, box styling, a11y, and gestures.
-  (def- kt-ui-compose-mod ((app-name str) (mf nc/MirFeatures)) -> str
-    (let ((has-gest (nc/mf-has-gestures? mf))
-          (has-tx (nc/mf-has-transform? mf))
-          (has-bg (nc/mf-has-bg-style? mf))
-          (has-a11y (nc/mf-has-a11y? mf)))
+  (def- kt-ui-compose-mod ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((has-gest (nf/mf-has-gestures? mf))
+          (has-tx (nf/mf-has-transform? mf))
+          (has-bg (nf/mf-has-bg-style? mf))
+          (has-a11y (nf/mf-has-a11y? mf)))
       (cat
         "
 @Composable
@@ -255,14 +255,18 @@ private fun "
           "")
         "  return mod\n}\n")))
 
-  ;; Emit Jetpack Compose unified native gesture detectors (double-tap, tap, pinch, pan, swipe).
-  (def- kt-ui-compose-gestures ((app-name str)) -> str
-    (cat "
+  ;; Emit gesture math helpers (ClampQ4 and QualifiesSwipe) when double-tap/long-press or multi-touch are reachable.
+  (def- kt-ui-compose-gestures-hdr ((app-name str) (has-dt-lp bool) (has-mt bool)) -> str
+    (cat (if (or has-dt-lp has-mt)
+           (cat "
 private fun " app-name "ClampQ4(v: Double): Long {
   if (!v.isFinite()) return 0L
   return kotlin.math.floor(v + 0.5).toLong().coerceIn(-536870912L, 536870911L)
 }
-
+")
+           "")
+         (if has-mt
+           (cat "
 private fun " app-name "QualifiesSwipe(rawElapsed: Long, cumPanX: Float, cumPanY: Float, density: Float): Boolean {
   if (rawElapsed !in 1L..500L) return false
   val dxQ4 = " app-name "ClampQ4((cumPanX / density) * 16.0)
@@ -271,7 +275,15 @@ private fun " app-name "QualifiesSwipe(rawElapsed: Long, cumPanX: Float, cumPanY
   val amax = kotlin.math.max(adx, ady); val amin = kotlin.math.min(adx, ady)
   return amax >= 768L && amax >= 2L * amin
 }
+")
+           "")))
 
+  ;; Emit Jetpack Compose unified native gesture detectors tailored to reachable gesture events in mf.
+  (def- kt-ui-compose-gestures ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((has-dt-lp (or (nf/mf-has-event? mf 3) (nf/mf-has-event? mf 17)))
+          (has-mt (or (nf/mf-has-event? mf 11) (nf/mf-has-event? mf 15) (nf/mf-has-event? mf 16))))
+      (cat (kt-ui-compose-gestures-hdr app-name has-dt-lp has-mt)
+           "
 @Composable
 private fun " app-name "AttachGestures(
   baseMod: Modifier,
@@ -284,28 +296,17 @@ private fun " app-name "AttachGestures(
   a11yHidden: Boolean = false
 ): Modifier {
   var mod = baseMod
-  val density = LocalDensity.current
   val enabled = " app-name "FindI32Prop(vn, 11, 1) != 0
-  val dtHid = " app-name "FindBind(vn, 17)
-  val lpHid = " app-name "FindBind(vn, 3)
-  val customBtn = (vn.kind == 5 && (dtHid != 0L || lpHid != 0L))
-  val tapHid = if (vn.kind != 5 || customBtn) " app-name "FindBind(vn, 2) else 0L
+"
+           (if (or has-dt-lp has-mt) "  val density = LocalDensity.current\n" "")
+           (if has-dt-lp
+             (cat "  val dtHid = " app-name "FindBind(vn, 17)\n  val lpHid = " app-name "FindBind(vn, 3)\n  val customBtn = (vn.kind == 5 && (dtHid != 0L || lpHid != 0L))\n")
+             "  val dtHid = 0L; val lpHid = 0L; val customBtn = false\n")
+           "  val tapHid = if (vn.kind != 5 || customBtn) " app-name "FindBind(vn, 2) else 0L
   val swTogHid = if (vn.kind == 10 && (tapHid != 0L || dtHid != 0L || lpHid != 0L)) " app-name "FindBind(vn, 5) else 0L
   val swTogInc = if (swTogHid != 0L) holder.lookupBindInc(mountId, 5, swTogHid, rowInstanceId) else null
   val swNextChk = if (" app-name "FindI32Prop(vn, 10, 0) != 0) 0L else 1L
-  val pinchHid = " app-name "FindBind(vn, 15)
-  val panHid = " app-name "FindBind(vn, 16)
-  val swipeHid = " app-name "FindBind(vn, 11)
-  val earlySwipeLeaf = (vn.kind == 5 && !customBtn) || (vn.kind == 10 && tapHid == 0L && dtHid == 0L && lpHid == 0L)
-  val activePress = remember(interactionSource) { arrayOfNulls<PressInteraction.Press>(1) }
-  if (interactionSource != null) {
-    DisposableEffect(interactionSource) {
-      onDispose { activePress[0]?.let { p -> activePress[0] = null; interactionSource.tryEmit(PressInteraction.Cancel(p)) } }
-    }
-  }
   val tapInc = if (tapHid != 0L) holder.lookupBindInc(mountId, 2, tapHid, rowInstanceId) else null
-  val dtInc = if (dtHid != 0L) holder.lookupBindInc(mountId, 17, dtHid, rowInstanceId) else null
-  val lpInc = if (lpHid != 0L) holder.lookupBindInc(mountId, 3, lpHid, rowInstanceId) else null
   val fireTap: () -> Unit = {
     if (enabled) {
       if (vn.kind == 10) {
@@ -319,6 +320,18 @@ private fun " app-name "AttachGestures(
       }
     }
   }
+  val curFireTap by rememberUpdatedState(fireTap)
+"
+           (if (or has-dt-lp has-mt) "  val curDensity by rememberUpdatedState(density.density)\n" "")
+           (if has-dt-lp
+             (cat "  val activePress = remember(interactionSource) { arrayOfNulls<PressInteraction.Press>(1) }
+  if (interactionSource != null) {
+    DisposableEffect(interactionSource) {
+      onDispose { activePress[0]?.let { p -> activePress[0] = null; interactionSource.tryEmit(PressInteraction.Cancel(p)) } }
+    }
+  }
+  val dtInc = if (dtHid != 0L) holder.lookupBindInc(mountId, 17, dtHid, rowInstanceId) else null
+  val lpInc = if (lpHid != 0L) holder.lookupBindInc(mountId, 3, lpHid, rowInstanceId) else null
   val fireDt: (Long, Int) -> Unit = { xQ4, yQ4 ->
     if (enabled && dtHid != 0L) {
       holder.dispatchUI(17, mountId, dtHid, arg0 = xQ4, arg2 = yQ4, expectedRevision = null,
@@ -333,10 +346,8 @@ private fun " app-name "AttachGestures(
         expectedBindingIncarnation = lpInc, expectedMountEpoch = snap.mountEpoch)
     }
   }
-  val curFireTap by rememberUpdatedState(fireTap)
   val curFireDt by rememberUpdatedState(fireDt)
   val curFireLp by rememberUpdatedState(fireLp)
-  val curDensity by rememberUpdatedState(density.density)
   if (dtHid != 0L || lpHid != 0L) {
     if (enabled) {
       mod = mod.pointerInput(mountId, snap.mountEpoch, rowInstanceId, dtHid, lpHid, tapHid, swTogHid, enabled, dtInc, lpInc, tapInc, swTogInc) {
@@ -392,13 +403,25 @@ private fun " app-name "AttachGestures(
     val routeActive = " app-name "RouteActiveLocal.current
     mod = mod.focusProperties { canFocus = routeActive }.clickable(enabled = enabled) { curFireTap() }
   }
+")
+             (cat "  if (tapHid != 0L) {
+    val routeActive = " app-name "RouteActiveLocal.current
+    mod = mod.focusProperties { canFocus = routeActive }.clickable(enabled = enabled) { curFireTap() }
+  }
+"))
+           (if has-mt
+             (cat "  val pinchHid = " app-name "FindBind(vn, 15)
+  val panHid = " app-name "FindBind(vn, 16)
+  val swipeHid = " app-name "FindBind(vn, 11)
+  val earlySwipeLeaf = (vn.kind == 5 && !customBtn) || (vn.kind == 10 && tapHid == 0L && dtHid == 0L && lpHid == 0L)
   val routeActive = " app-name "RouteActiveLocal.current
   if (enabled && routeActive && (pinchHid != 0L || panHid != 0L || swipeHid != 0L)) {
     val pInc = if (pinchHid != 0L) holder.lookupBindInc(mountId, 15, pinchHid, rowInstanceId) else null
     val panInc = if (panHid != 0L) holder.lookupBindInc(mountId, 16, panHid, rowInstanceId) else null
     val swInc = if (swipeHid != 0L) holder.lookupBindInc(mountId, 11, swipeHid, rowInstanceId) else null
     mod = mod.pointerInput(mountId, snap.mountEpoch, rowInstanceId, routeActive, pinchHid, panHid, swipeHid, pInc, panInc, swInc) {
-"))
+")
+             "  return mod\n}\n"))))
 
   ;; Emit touchSlop- and ownership-gated multi-touch gesture loop closing AttachGestures.
   (def- kt-ui-compose-gestures-b ((app-name str)) -> str
@@ -688,21 +711,10 @@ private fun " app-name "OverlayBox(
     (cat "
 @Composable
 private fun " app-name "FlowBox(
-  axisIsVertical: Boolean,
-  gapQ4: Int,
-  alignItems: Int,
-  justify: Int,
-  alignContent: Int,
-  parentOuterQ4: Int,
-  padStartQ4: Int,
-  padEndQ4: Int,
-  parentMainQ4: Int,
-  kids: List<" app-name "Runtime.AlienVNode>,
-  reverseLines: Boolean,
-  modifier: Modifier,
-  rtl: Boolean = false,
-  padRightQ4: Int = 0,
-  content: @Composable () -> Unit
+  axisIsVertical: Boolean, gapQ4: Int, alignItems: Int, justify: Int, alignContent: Int,
+  parentOuterQ4: Int, padStartQ4: Int, padEndQ4: Int, parentMainQ4: Int,
+  kids: List<" app-name "Runtime.AlienVNode>, reverseLines: Boolean, modifier: Modifier,
+  rtl: Boolean = false, padRightQ4: Int = 0, content: @Composable () -> Unit
 ) {
   val policy = remember(axisIsVertical, gapQ4, alignItems, justify, alignContent, parentOuterQ4, padStartQ4, padEndQ4, parentMainQ4, kids, reverseLines, rtl, padRightQ4) {
     object : MeasurePolicy {
@@ -1292,13 +1304,17 @@ private fun " app-name "FlexBox(
 }
 "))
 
-  ;; Emit Jetpack Compose M3 RootView shell tailored to reachable presentations and slots.
-  (def- kt-ui-compose-b ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-pres (nc/mirfeatures-has-present mf))
-           (has-nat (nc/mf-has-vnode? mf 12))
-           (has-img (nc/mf-has-vnode? mf 7))
+  ;; Emit Jetpack Compose M3 RootView shell tailored to reachable presentations, IME, and slots.
+  (def- kt-ui-compose-b ((app-name str) (mf nf/MirFeatures)) -> str
+    (let* ((has-pres (nf/mirfeatures-has-present mf))
+           (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-sheet (nf/mf-has-pres-kind? mf 2))
+           (has-alert (nf/mf-has-pres-kind? mf 3))
+           (has-ime (not (nf/mf-can-noop-fast? mf)))
+           (has-nat (nf/mf-has-vnode? mf 12))
+           (has-img (nf/mf-has-vnode? mf 7))
            (opt-args (kt-opt-args has-nat has-img)))
-      (cat (if has-pres "\n@OptIn(ExperimentalMaterial3Api::class)" "")
+      (cat (if has-sheet "\n@OptIn(ExperimentalMaterial3Api::class)" "")
            "
 @Composable
 public fun " app-name "RootView(
@@ -1316,7 +1332,7 @@ public fun " app-name "RootView(
     val safeBotDp = safeInsets.getBottom(density) / density.density
     val safeLeftDp = safeInsets.getLeft(density, layoutDir) / density.density
     val safeRightDp = safeInsets.getRight(density, layoutDir) / density.density
-    val kbBotDp = WindowInsets.ime.getBottom(density) / density.density
+    val kbBotDp = " (if has-ime "WindowInsets.ime.getBottom(density) / density.density" "0f") "
     var rootW by remember { mutableStateOf(0f) }
     var rootH by remember { mutableStateOf(0f) }
     LaunchedEffect(rootW, rootH, density.density, safeTopDp, safeBotDp, safeLeftDp, safeRightDp, kbBotDp) {
@@ -1335,20 +1351,23 @@ public fun " app-name "RootView(
     BackHandler(enabled = topSc != null) {
       if (topSc != null) holder.dismissCommittedScreen(topSc.screenId, topRootId, snap.uiRevision, snap.codeEpoch, topDismissKey)
     }
-    val topIsModal = topSc != null && (topSc.presKind == 2 || topSc.presKind == 3)
-    val bgScreens = if (topIsModal) snap.tree.screens.dropLast(1) else snap.tree.screens
-    val mainActive = (topSc == null)
+"
+                  (if has-nav "    val topIsModal = topSc != null && (topSc.presKind == 2 || topSc.presKind == 3)\n    val bgScreens = if (topIsModal) snap.tree.screens.dropLast(1) else snap.tree.screens\n" "")
+                  "    val mainActive = (topSc == null)
     val inactiveMod = Modifier.fillMaxSize().clearAndSetSemantics { invisibleToUser() }.focusProperties { canFocus = false }
-    val blockTouchMod = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).pointerInput(Unit) {
+"
+                  (if has-nav
+                    "    val blockTouchMod = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).pointerInput(Unit) {
       awaitPointerEventScope { while (true) { awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } } }
     }
-")
+"
+                    ""))
              "    val mainActive = true\n")
            "    Box(modifier = Modifier.fillMaxSize().onSizeChanged { sz ->
       rootW = sz.width / density.density
       rootH = sz.height / density.density
     }) {
-      Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(safeInsets.union(WindowInsets.ime))) {
+      Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(" (if has-ime "safeInsets.union(WindowInsets.ime)" "safeInsets") ")) {
         snap.tree.mainRoot?.let { mr ->
           val mainCache = remember(snap.mountEpoch) { HashMap<String, Long>() }
           val mMid = " app-name "ResolveMountId(holder, holder.nodeIdentKey(\"M\", mr), null, mainActive, mainCache, snap.revision != holder.currentRevision())
@@ -1361,10 +1380,10 @@ public fun " app-name "RootView(
           }
         }
 "
-           (if has-pres
-             (cat "        " app-name "NavStackHost(bgScreens, topIsModal, holder, snap" opt-args ", availHQ4, blockTouchMod, inactiveMod)
-      }
-      if (topSc != null && topSc.presKind == 2) {
+           (if has-nav (cat "        " app-name "NavStackHost(bgScreens, topIsModal, holder, snap" opt-args ", availHQ4, blockTouchMod, inactiveMod)\n") "")
+           "      }\n"
+           (if has-sheet
+             (cat "      if (topSc != null && topSc.presKind == 2) {
         val sheetHQ4 = holder.committedSheetHeightQ4()
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         key(topSc.screenId, topRootId, snap.modalReopenTick) {
@@ -1378,7 +1397,10 @@ public fun " app-name "RootView(
             }
           }
         }
-      } else if (topSc != null && topSc.presKind == 3) {
+      }\n")
+             "")
+           (if has-alert
+             (cat "      if (topSc != null && topSc.presKind == 3) {
         key(topSc.screenId, topRootId, snap.modalReopenTick) {
           AlertDialog(
             onDismissRequest = { holder.dismissCommittedScreen(topSc.screenId, topRootId, snap.uiRevision, snap.codeEpoch, topDismissKey) },
@@ -1395,20 +1417,19 @@ public fun " app-name "RootView(
             }
           )
         }
-      }
-")
-             "      }\n")
+      }\n")
+             "")
            "    }
   }
 }
 ")))
 
-  ;; Emit RenderContainer helper for reachable Compose container kinds 0..3.
-  (def- kt-ui-compose-container ((app-name str) (mf nc/MirFeatures)) -> str
-    (let ((has-ovr (nc/mf-has-overlay? mf))
-          (has-v (nc/mf-has-vnode? mf 1))
-          (has-h (nc/mf-has-vnode? mf 2))
-          (has-flow (nc/mf-has-flow? mf)))
+  ;; Emit RenderContainer helper for reachable Compose container kinds 0..3 (shared by full and noop renderers).
+  (def emit-kotlin-compose-container ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((has-ovr (nf/mf-has-overlay? mf))
+          (has-v (nf/mf-has-vnode? mf 1))
+          (has-h (nf/mf-has-vnode? mf 2))
+          (has-flow (nf/mf-has-flow? mf)))
       (cat "
 @Composable
 private fun " app-name "RenderContainer(
@@ -1458,24 +1479,9 @@ private fun " app-name "RenderContainer(
              "")
            "    else -> Box(modifier = mod) { content() }\n  }\n}\n")))
 
-  ;; Emit recursive mount-bound Compose M3 node renderer for reachable AmViewKinds 0..5.
-  (def- kt-ui-compose-c ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-nat (nc/mf-has-vnode? mf 12))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-ovr (nc/mf-has-overlay? mf))
-           (has-v (nc/mf-has-vnode? mf 1))
-           (has-h (nc/mf-has-vnode? mf 2))
-           (has-cont (or has-ovr has-v has-h))
-           (has-kids (or has-cont (nc/mf-has-vnode? mf 8)))
-           (has-txt (nc/mf-has-vnode? mf 4))
-           (has-btn (nc/mf-has-vnode? mf 5))
-           (has-dt-btn (and has-btn (or (nc/mf-has-event? mf 17) (nc/mf-has-event? mf 3))))
-           (has-gest (nc/mf-has-gestures? mf))
-           (has-slide (nc/mf-has-slide-pane? mf))
-           (opt-params (kt-opt-params app-name has-nat has-img))
-           (opt-args (kt-opt-args has-nat has-img)))
-      (cat (if has-kids
-             (cat "
+  ;; Emit Compose RenderChildren helper for container and ScrollView kinds.
+  (def- kt-ui-render-children ((app-name str) (opt-params str) (opt-args str)) -> str
+    (cat "
 @Composable
 private fun " app-name "RenderChildren(
   vn: " app-name "Runtime.AlienVNode,
@@ -1495,8 +1501,31 @@ private fun " app-name "RenderChildren(
     }
   }
 }
-")
-             "")
+"))
+
+  ;; Emit recursive mount-bound Compose M3 node renderer for reachable AmViewKinds 0..5.
+  (def- kt-ui-compose-c ((app-name str) (mf nf/MirFeatures)) -> str
+    (let* ((has-nat (nf/mf-has-vnode? mf 12))
+           (has-img (nf/mf-has-vnode? mf 7))
+           (has-ovr (nf/mf-has-overlay? mf))
+           (has-v (nf/mf-has-vnode? mf 1))
+           (has-h (nf/mf-has-vnode? mf 2))
+           (has-cont (or has-ovr has-v has-h))
+           (has-kids (or has-cont (nf/mf-has-vnode? mf 8)))
+           (has-txt (nf/mf-has-vnode? mf 4))
+           (has-btn (nf/mf-has-vnode? mf 5))
+           (has-tf (nf/mf-has-vnode? mf 6))
+           (has-tog (nf/mf-has-vnode? mf 10))
+           (has-dt-btn (nf/mf-has-dt-btn? mf))
+           (has-gest (nf/mf-has-gestures? mf))
+           (has-slide (nf/mf-has-slide-pane? mf))
+           (need-en (or has-btn has-tf has-tog))
+           (need-ah (or has-dt-btn has-img has-tog))
+           (need-ca has-kids)
+           (need-rtl (or has-cont has-btn))
+           (opt-params (kt-opt-params app-name has-nat has-img))
+           (opt-args (kt-opt-args has-nat has-img)))
+      (cat (if has-kids (kt-ui-render-children app-name opt-params opt-args) "")
            "
 @Composable
 private fun " app-name "RenderNode(
@@ -1525,12 +1554,11 @@ private fun " app-name "RenderNode(
              "")
            "  val mod = " app-name "BuildModifier(vn, mountId, rowInstanceId, holder, snap,"
            (if has-gest (if has-dt-btn " btnInt," " null,") "")
-           " applyPadding = (vn.kind != 5 && vn.kind != 6 && vn.kind != 8))
-  val enabled = " app-name "FindI32Prop(vn, 11, 1) != 0
-  val a11yHidden = (" app-name "FindI32Prop(vn, 22, 0) and 4) != 0
-  val childAvail = " app-name "ChildAvailHQ4(vn, availHQ4)
-  val rtl = ((vn.style.layoutFlags ushr 5) and 1) != 0
-"
+           " applyPadding = (vn.kind != 5 && vn.kind != 6 && vn.kind != 8))\n"
+           (if need-en (cat "  val enabled = " app-name "FindI32Prop(vn, 11, 1) != 0\n") "")
+           (if need-ah (cat "  val a11yHidden = (" app-name "FindI32Prop(vn, 22, 0) and 4) != 0\n") "")
+           (if need-ca (cat "  val childAvail = " app-name "ChildAvailHQ4(vn, availHQ4)\n") "")
+           (if need-rtl "  val rtl = ((vn.style.layoutFlags ushr 5) and 1) != 0\n" "")
            (if (and has-slide has-cont)
              (cat "  val navTrans = " app-name "FindI32Prop(vn, 21, 0)
   if (allowPaneSlide && (vn.kind == 0 || vn.kind == 1 || vn.kind == 2 || vn.kind == 3) && (navTrans == 1 || navTrans == 2) && vn.children.size == 1) {
@@ -1610,14 +1638,14 @@ private fun " app-name "RenderNode(
              ""))))
 
   ;; Emit Compose RenderNode branches for reachable kinds 6..12 (TextField, Image, ScrollView, LazyList, Switch, Spacer, Native).
-  (def- kt-ui-compose-d ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-tf (nc/mf-has-vnode? mf 6))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-sv (nc/mf-has-vnode? mf 8))
-           (has-ll (nc/mf-has-vnode? mf 9))
-           (has-tog (nc/mf-has-vnode? mf 10))
-           (has-sp (nc/mf-has-vnode? mf 11))
-           (has-nat (nc/mf-has-vnode? mf 12))
+  (def- kt-ui-compose-d ((app-name str) (mf nf/MirFeatures)) -> str
+    (let* ((has-tf (nf/mf-has-vnode? mf 6))
+           (has-img (nf/mf-has-vnode? mf 7))
+           (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10))
+           (has-sp (nf/mf-has-vnode? mf 11))
+           (has-nat (nf/mf-has-vnode? mf 12))
            (opt-args (kt-opt-args has-nat has-img)))
       (cat (if has-tf
              (cat "    6 -> {
@@ -1712,275 +1740,46 @@ private fun " app-name "RenderNode(
              "")
            "    else -> Box(modifier = mod)\n  }\n}\n")))
 
-  ;; Emit Compose ScrollView with live scroll reporting, committed jumps, remount restore, and optional pull-to-refresh.
-  (def- kt-ui-compose-scroll ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-nat (nc/mf-has-vnode? mf 12))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-ref (nc/mf-has-event? mf 12))
-           (opt-params (kt-opt-params app-name has-nat has-img))
-           (opt-args (kt-opt-args has-nat has-img)))
-      (cat (if has-ref "\n@OptIn(ExperimentalMaterial3Api::class)" "")
-           "
-@Composable
-private fun " app-name "RenderScrollView(
-  vn: " app-name "Runtime.AlienVNode, pathKey: String, mountId: Long, mod: Modifier,
-  rowInstanceId: Long?, holder: " app-name "StateHolder, snap: " app-name "RevisionSnapshot" opt-params ",
-  availHQ4: Int, childAvailHQ4: Int
-) {
-  val density = LocalDensity.current
-  val curDensity by rememberUpdatedState(density.density)
-  val routeActive = " app-name "RouteActiveLocal.current
-  val svAvail = availHQ4.coerceAtLeast(1)
-  val svBoundHQ4 = if (vn.style.maxHQ4 < 536870911) kotlin.math.min(svAvail, vn.style.maxHQ4.coerceAtLeast(1)) else svAvail
-  key(mountId, snap.mountEpoch) {
-    val mountGen = remember(mountId, snap.mountEpoch) { holder.nextScrollMountGen() }
-    val initPx = remember(mountId, snap.mountEpoch) {
-      val q4 = holder.committedScrollViewQ4(mountId)
-      val d = density.density.toDouble()
-      val px = kotlin.math.floor((q4.toDouble() / 16.0) * d + 0.5).toInt().coerceAtLeast(0)
-      val roundQ4 = kotlin.math.floor((px.toDouble() / d) * 16.0 + 0.5).toLong()
-      holder.seedScrollViewRestoreQ4(mountId, roundQ4, snap.mountEpoch, mountGen)
-      px
-    }
-    val scrollState = rememberScrollState(initial = initPx)
-    val scHid = " app-name "FindBind(vn, 6)
-    val scInc = holder.lookupBindInc(mountId, 6, scHid, rowInstanceId)
-"
-           (if has-ref
-             (cat "    val refHid = " app-name "FindBind(vn, 12)\n"
-                  "    val refInc = holder.lookupBindInc(mountId, 12, refHid, rowInstanceId)\n"
-                  "    val refreshing = " app-name "FindI32Prop(vn, 20, 0) != 0\n")
-             "")
-           "    val curJumpSeq by rememberUpdatedState(vn.jumpSeq)
-    DisposableEffect(mountGen, mountId, snap.mountEpoch) {
-      holder.markScrollViewMounted(mountId, snap.mountEpoch, mountGen)
-      onDispose { holder.retireScrollViewMount(mountId, mountGen) }
-    }
-    LaunchedEffect(mountGen, mountId, snap.mountEpoch, scHid, scInc, routeActive) {
-      if (routeActive && mountId != 0L && (scHid == 0L || scInc != null)) {
-        snapshotFlow { kotlin.math.floor((scrollState.value.toDouble() / curDensity.toDouble()) * 16.0 + 0.5).toLong() }
-          .distinctUntilChanged()
-          .collect { offQ4 ->
-            if (curJumpSeq > 0L && holder.shouldApplyScrollViewJump(mountId, curJumpSeq)) return@collect
-            holder.dispatchScrollViewScroll(mountId, scHid, offQ4, snap.codeEpoch, snap.mountEpoch, mountGen, rowInstanceId, scInc)
-          }
-      }
-    }
-    LaunchedEffect(mountGen, mountId, vn.jumpSeq) {
-      if (vn.jumpSeq > 0L && holder.shouldApplyScrollViewJump(mountId, vn.jumpSeq)) {
-        val d = curDensity.toDouble()
-        val targetQ4 = vn.jumpTargetQ4.coerceAtLeast(0L)
-        val targetPx = kotlin.math.floor((targetQ4.toDouble() / 16.0) * d + 0.5).toInt().coerceAtLeast(0)
-        holder.beginScrollViewJump(mountId, targetQ4, vn.jumpSeq, snap.mountEpoch, mountGen)
-        try {
-          scrollState.scrollTo(targetPx)
-          val settledQ4 = kotlin.math.floor((scrollState.value.toDouble() / curDensity.toDouble()) * 16.0 + 0.5).toLong()
-          holder.completeScrollViewJump(mountId, settledQ4, vn.jumpSeq, snap.mountEpoch, mountGen)
-        } catch (ce: CancellationException) {
-          holder.abortScrollViewJump(mountId, vn.jumpSeq, mountGen)
-          throw ce
-        }
-      }
-    }
-    val svKids = vn.children.mapNotNull { (it as? " app-name "Runtime.AlienVal.VNodeVal)?.n }
-    val svS = vn.style
-    val svRtl = ((svS.layoutFlags ushr 5) and 1) != 0
-    val svInnerPad = if (svS.padTopQ4 != 0 || svS.padBottomQ4 != 0 || svS.padLeftQ4 != 0 || svS.padRightQ4 != 0) {
-      val spL = if (svRtl) svS.padRightQ4 else svS.padLeftQ4
-      val spR = if (svRtl) svS.padLeftQ4 else svS.padRightQ4
-      Modifier.absolutePadding(left = (spL / 16f).dp, top = (svS.padTopQ4 / 16f).dp,
-        right = (spR / 16f).dp, bottom = (svS.padBottomQ4 / 16f).dp)
-    } else Modifier
-    val body: @Composable () -> Unit = {
-      " app-name "FlexBox(axisIsVertical = true, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems,
-        justify = 0, kids = svKids, hasExplicitMain = false, isScrollContent = true, rtl = svRtl, padRightQ4 = svS.padRightQ4,
-        modifier = mod." app-name "BoundScrollHeight(svBoundHQ4).verticalScroll(scrollState).then(svInnerPad)) {
-        " app-name "RenderChildren(vn, pathKey, rowInstanceId, holder, snap" opt-args ", childAvailHQ4)
-      }
-    }
-"
-           (if has-ref
-             "    if (refHid != 0L) {
-      PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
-        holder.dispatchUI(12, mountId, refHid, arg0 = 1024L, expectedRevision = null,
-          rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
-          expectedBindingIncarnation = refInc, expectedMountEpoch = snap.mountEpoch)
-      }) { body() }
-    } else body()\n"
-             "    body()\n")
-           "  }\n}\n")))
+  ;; Emit reachable Compose layout boxes (OverlayBox, FlowBox, FlexBox) for shared reuse by minimal UI.
+  (def emit-kotlin-layout-boxes ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((has-ovr (nf/mf-has-overlay? mf))
+          (has-flow (nf/mf-has-flow? mf))
+          (has-flex (nf/mf-has-flex? mf)))
+      (bytes-concat
+       (list (if has-ovr (kt-ui-overlay-box app-name) "")
+             (if has-flow (kt-ui-flow-box-a app-name) "")
+             (if has-flow (kt-ui-flow-box-b app-name) "")
+             (if has-flex (kt-ui-flex-box-a app-name) "")
+             (if has-flex (kt-ui-flex-box-b app-name) "")
+             (if has-flex (kt-ui-flex-box-c app-name) "")))))
 
-  ;; Emit Compose LazyColumn with live scroll reporting, committed jumps, remount restore, and optional pull-to-refresh.
-  (def- kt-ui-compose-lazy ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-nat (nc/mf-has-vnode? mf 12))
-           (has-img (nc/mf-has-vnode? mf 7))
-           (has-ref (nc/mf-has-event? mf 12))
-           (opt-params (kt-opt-params app-name has-nat has-img))
-           (opt-args (kt-opt-args has-nat has-img)))
-      (cat (if has-ref "\n@OptIn(ExperimentalMaterial3Api::class)" "")
-           "
-@Composable
-private fun " app-name "RenderLazyList(
-  vn: " app-name "Runtime.AlienVNode, mountId: Long, mod: Modifier,
-  holder: " app-name "StateHolder, snap: " app-name "RevisionSnapshot" opt-params ",
-  availHQ4: Int
-) {
-  val density = LocalDensity.current
-  val curDensity by rememberUpdatedState(density.density)
-  val curItemH by rememberUpdatedState(vn.lazyItemHQ4.toLong())
-  val routeActive = " app-name "RouteActiveLocal.current
-  val lazyPadV = vn.style.padTopQ4 + vn.style.padBottomQ4
-  val lazyAvail = (availHQ4 - lazyPadV).coerceAtLeast(1)
-  val lazyBoundHQ4 = if (vn.style.maxHQ4 < 536870911) kotlin.math.min(lazyAvail, (vn.style.maxHQ4 - lazyPadV).coerceAtLeast(1)) else lazyAvail
-  key(vn.listId, snap.mountEpoch) {
-    val mountGen = remember(vn.listId, snap.mountEpoch) { holder.nextScrollMountGen() }
-    val initScroll = remember(vn.listId, snap.mountEpoch) {
-      val q4 = holder.committedLazyScrollQ4(vn.listId)
-      val d = density.density.toDouble()
-      val ih = kotlin.math.max(1L, vn.lazyItemHQ4.toLong())
-      val maxIdx = kotlin.math.max(0L, vn.lazyTotal - 1L)
-      val idx = (q4 / ih).coerceIn(0L, maxIdx).toInt()
-      val remQ4 = (q4 - idx.toLong() * ih).coerceIn(0L, kotlin.math.max(0L, ih - 1L))
-      val remPx = kotlin.math.floor((remQ4.toDouble() / 16.0) * d + 0.5).toInt().coerceAtLeast(0)
-      val roundQ4 = idx.toLong() * ih + kotlin.math.floor((remPx.toDouble() / d) * 16.0 + 0.5).toLong()
-      holder.seedLazyRestoreQ4(vn.listId, roundQ4, snap.mountEpoch, mountGen)
-      Pair(idx, remPx)
-    }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initScroll.first, initialFirstVisibleItemScrollOffset = initScroll.second)
-    val scHid = " app-name "FindBind(vn, 6)
-    val scInc = holder.lookupBindInc(mountId, 6, scHid, null)
-"
-           (if has-ref
-             (cat "    val refHid = " app-name "FindBind(vn, 12)\n"
-                  "    val refInc = holder.lookupBindInc(mountId, 12, refHid, null)\n"
-                  "    val refreshing = " app-name "FindI32Prop(vn, 20, 0) != 0\n")
-             "")
-           "    val curJumpSeq by rememberUpdatedState(vn.jumpSeq)
-    DisposableEffect(mountGen, vn.listId, snap.mountEpoch) {
-      holder.markLazyMounted(vn.listId, snap.mountEpoch, mountGen)
-      onDispose { holder.retireLazyMount(vn.listId, mountGen) }
-    }
-    LaunchedEffect(mountGen, vn.listId, mountId, snap.mountEpoch, scHid, scInc, routeActive) {
-      if (routeActive && mountId != 0L && (scHid == 0L || scInc != null)) {
-        snapshotFlow {
-          listState.firstVisibleItemIndex.toLong() * curItemH +
-            kotlin.math.floor((listState.firstVisibleItemScrollOffset.toDouble() / curDensity.toDouble()) * 16.0 + 0.5).toLong()
-        }
-          .distinctUntilChanged()
-          .collect { offQ4 ->
-            if (curJumpSeq > 0L && holder.shouldApplyLazyJump(vn.listId, curJumpSeq)) return@collect
-            holder.dispatchLazyScroll(mountId, scHid, vn.listId, offQ4, snap.codeEpoch, snap.mountEpoch, mountGen, scInc)
-          }
-      }
-    }
-    LaunchedEffect(mountGen, vn.listId, vn.jumpSeq) {
-      val itemH = curItemH
-      if (vn.jumpSeq > 0L && holder.shouldApplyLazyJump(vn.listId, vn.jumpSeq)) {
-        if (itemH > 0L && vn.lazyTotal > 0L) {
-          val d = curDensity.toDouble()
-          val clamped = vn.jumpTargetQ4.coerceIn(0L, kotlin.math.max(0L, vn.lazyTotal * itemH))
-          val tIdx = (clamped / itemH).coerceIn(0L, vn.lazyTotal - 1L)
-          val remQ4 = (clamped - tIdx * itemH).coerceIn(0L, itemH)
-          val remPx = kotlin.math.floor((remQ4.toDouble() / 16.0) * d + 0.5).toInt().coerceAtLeast(0)
-          holder.beginLazyJump(vn.listId, clamped, vn.jumpSeq, snap.mountEpoch, mountGen)
-          try {
-            listState.scrollToItem(tIdx.toInt(), remPx)
-            val settledQ4 = listState.firstVisibleItemIndex.toLong() * curItemH +
-              kotlin.math.floor((listState.firstVisibleItemScrollOffset.toDouble() / curDensity.toDouble()) * 16.0 + 0.5).toLong()
-            holder.completeLazyJump(vn.listId, settledQ4, vn.jumpSeq, snap.mountEpoch, mountGen)
-          } catch (ce: CancellationException) {
-            holder.abortLazyJump(vn.listId, vn.jumpSeq, mountGen)
-            throw ce
-          }
-        } else {
-          holder.beginLazyJump(vn.listId, 0L, vn.jumpSeq, snap.mountEpoch, mountGen)
-          holder.completeLazyJump(vn.listId, 0L, vn.jumpSeq, snap.mountEpoch, mountGen)
-        }
-      }
-    }
-    val rowAvailHQ4 = vn.lazyItemHQ4.coerceAtLeast(1)
-    val exitingRoute = " app-name "ExitingRouteLocal.current
-    val body: @Composable () -> Unit = {
-      LazyColumn(state = listState, modifier = mod." app-name "BoundScrollHeight(lazyBoundHQ4)) {
-        items(count = vn.lazyTotal.toInt(), key = { idx -> \"${snap.mountEpoch}:${vn.listId}:$idx\" }) { rowIdx ->
-          key(snap.mountEpoch, vn.listId, rowIdx) {
-            val rowInst = remember(snap.mountEpoch, vn.listId, rowIdx) { holder.allocRowInstanceId() }
-            val lastRowBox = remember(rowInst) { arrayOfNulls<" app-name "Runtime.AlienVNode>(1) }
-            val rowMountCache = remember(rowInst) { HashMap<String, Long>() }
-            val isLiveSnap = (snap.revision == holder.currentRevision())
-            val renderLive = !exitingRoute && isLiveSnap
-            val rvn = if (renderLive) {
-              val rr = remember(snap.revision, vn.listId, rowIdx) { holder.renderRow(vn.listId, rowIdx.toLong(), snap.revision) }
-              if (rr.first == " app-name "Runtime.AmStatus.OK) { lastRowBox[0] = rr.second; rr.second }
-              else if (rr.first == " app-name "Runtime.AmStatus.ERR_INVALID && snap.revision != holder.currentRevision()) { lastRowBox[0] }
-              else { lastRowBox[0] = null; null }
-            } else { lastRowBox[0] }
-            if (renderLive && isLiveSnap && rvn != null) {
-              holder.stageRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
-            }
-            SideEffect {
-              if (renderLive && isLiveSnap && rvn != null) holder.commitRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
-            }
-            DisposableEffect(rowInst) { onDispose { holder.retireRowMount(rowInst) } }
-            val rowRootMid = if (rvn != null) " app-name "ResolveMountId(holder, holder.nodeIdentKey(\"R${vn.listId}:$rowIdx\", rvn), rowInst, routeActive, rowMountCache, !isLiveSnap) else 0L
-            Box(modifier = Modifier.fillMaxWidth().height((vn.lazyItemHQ4 / 16f).dp), propagateMinConstraints = true) {
-              if (rvn != null) {
-                CompositionLocalProvider(" app-name "MountCacheLocal provides rowMountCache) {
-                  key(rowInst, rowRootMid) {
-                    " app-name "RenderNode(rvn, \"R${vn.listId}:$rowIdx\", rowInst, holder, snap" opt-args ", rowAvailHQ4)
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-"
-           (if has-ref
-             "    if (refHid != 0L) {
-      PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
-        holder.dispatchUI(12, mountId, refHid, arg0 = 1024L, expectedRevision = null,
-          expectedCodeEpoch = snap.codeEpoch, expectedBindingIncarnation = refInc, expectedMountEpoch = snap.mountEpoch)
-      }) { body() }
-    } else body()\n"
-             "    body()\n")
-           "  }\n}\n")))
-
-  ;; Emit Jetpack Compose M3 view renderers and gesture helpers tailored to MirFeatures mf.
-  (def emit-kotlin-compose-views-for ((app-name str) (mf nc/MirFeatures)) -> str
-    (let* ((has-gest (nc/mf-has-gestures? mf))
-           (has-ovr (nc/mf-has-overlay? mf))
-           (has-flex (nc/mf-has-flex? mf))
-           (has-flow (nc/mf-has-flow? mf))
-           (has-cont (or has-ovr (nc/mf-has-vnode? mf 1) (nc/mf-has-vnode? mf 2)))
-           (has-btn (nc/mf-has-vnode? mf 5))
-           (has-dt-btn (and has-btn (or (nc/mf-has-event? mf 17) (nc/mf-has-event? mf 3))))
-           (has-sv (nc/mf-has-vnode? mf 8))
-           (has-ll (nc/mf-has-vnode? mf 9))
-           (has-tog (nc/mf-has-vnode? mf 10))
+  ;; Emit Jetpack Compose M3 view renderers and gesture helpers tailored to MirFeatures mf (scroll/lazy in aot_kotlin_ui_min).
+  (def emit-kotlin-compose-views-for ((app-name str) (mf nf/MirFeatures)) -> str
+    (let* ((has-gest (nf/mf-has-gestures? mf))
+           (has-mt (or (nf/mf-has-event? mf 11) (nf/mf-has-event? mf 15) (nf/mf-has-event? mf 16)))
+           (has-ovr (nf/mf-has-overlay? mf))
+           (has-flex (nf/mf-has-flex? mf))
+           (has-flow (nf/mf-has-flow? mf))
+           (has-cont (or has-ovr (nf/mf-has-vnode? mf 1) (nf/mf-has-vnode? mf 2)))
+           (has-dt-btn (nf/mf-has-dt-btn? mf))
+           (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10))
            (need-scroll-bound (or has-sv has-ll))
            (need-max-rep (or need-scroll-bound has-ovr has-flex has-flow))
            (need-focus-act (or has-gest has-dt-btn has-tog)))
       (bytes-concat
        (list (kt-ui-compose-a app-name need-max-rep need-scroll-bound need-focus-act)
              (kt-ui-compose-mod app-name mf)
-             (if has-gest (kt-ui-compose-gestures app-name) "")
-             (if has-gest (kt-ui-compose-gestures-b app-name) "")
-             (if has-gest (kt-ui-compose-gestures-c app-name) "")
-             (if has-ovr (kt-ui-overlay-box app-name) "")
-             (if has-flow (kt-ui-flow-box-a app-name) "")
-             (if has-flow (kt-ui-flow-box-b app-name) "")
-             (if has-flex (kt-ui-flex-box-a app-name) "")
-             (if has-flex (kt-ui-flex-box-b app-name) "")
-             (if has-flex (kt-ui-flex-box-c app-name) "")
+             (if has-gest (kt-ui-compose-gestures app-name mf) "")
+             (if (and has-gest has-mt) (kt-ui-compose-gestures-b app-name) "")
+             (if (and has-gest has-mt) (kt-ui-compose-gestures-c app-name) "")
+             (emit-kotlin-layout-boxes app-name mf)
              (kt-ui-compose-b app-name mf)
-             (if has-cont (kt-ui-compose-container app-name mf) "")
+             (if has-cont (emit-kotlin-compose-container app-name mf) "")
              (kt-ui-compose-c app-name mf)
-             (kt-ui-compose-d app-name mf)
-             (if has-sv (kt-ui-compose-scroll app-name mf) "")
-             (if has-ll (kt-ui-compose-lazy app-name mf) "")))))
+             (kt-ui-compose-d app-name mf)))))
 
   ;; Emit all Jetpack Compose Material 3 view renderers and gesture helpers for app-name.
   (def emit-kotlin-compose-views ((app-name str)) -> str
-    (emit-kotlin-compose-views-for app-name (nc/mf-all-features))))
+    (emit-kotlin-compose-views-for app-name (nf/mf-all-features))))
