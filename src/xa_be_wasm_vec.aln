@@ -2537,7 +2537,7 @@
       (else)
       (xa-be-wasm-poison-busy-handles mc)
       (end)
-      (i32 1) (gset (xa-be-wasm-g-act)))))
+      (gget (xa-be-wasm-g-imp-rec)) (op 167) (i32 1) (op 114) (gset (xa-be-wasm-g-act)))))
 
 ;; True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
 (def- xa-be-wasm-ctc-safe-callee-p (cn)
