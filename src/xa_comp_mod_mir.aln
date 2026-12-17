@@ -2582,9 +2582,9 @@
 
 ;; Same-block `i64` roundtrip cleanup: fold `(l.val.bits (l.fix.word sh)) -> sh` and `(l.sar (l.shl rf 3) 3) -> rf`.
 (def- xa-air-rmv-i64-clean-insts (iv i n fix61 shl3 fxw cdead sub chg acc)
-  (if (fx>= i n) (list (xa-air-list-to-vec (reverse acc)) cdead sub chg)
+  (if (fx>= i n) (list (if (or chg (fx> (map-len sub) 0)) (xa-air-list-to-vec (reverse acc)) iv) cdead sub chg)
     (let* ((orig (vec-ref iv i)) (ins (if (fx= (map-len sub) 0) orig (xa-air-opt-subst-inst orig sub)))
-           (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins))
+           (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (ds (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins))
            (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
            (a0v (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)) (xa-air-v-op-arg1 (car args)) nil))
            (c1 (if (and (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)) (xa-air-v-op-arg1 (nth 1 args)) -1)))
@@ -2608,15 +2608,17 @@
      (let* ((p (car ps))
             (ok (and (equal (str (xa-air-v-param-type p)) "i64") (xa-air-opt-l-facts-fit61-p (xa-air-v-param-facts p)))))
        (xa-air-rmv-i64-clean-blks (cdr ps) blocks b nb (if ok (put fix0 (xa-air-v-param-name p) t) fix0) cdead sub chg acc)))
-    ((fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) cdead sub chg))
+    ((fx>= b nb) (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) cdead sub chg))
     (t
      (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
-            (r (xa-air-rmv-i64-clean-insts iv 0 (vec-len iv) fix0 (map) (map) cdead sub chg nil))
-            (sub1 (nth 2 r)) (tm0 (xa-air-blk-term blk))
-            (tm1 (if (fx= (map-len sub1) 0) tm0 (xa-air-opt-subst-term tm0 sub1))))
-       (xa-air-rmv-i64-clean-blks nil blocks (fx+ b 1) nb fix0 (nth 1 r) sub1 (nth 3 r)
-         (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                 (nth 0 r) tm1 (xa-air-blk-attrs blk)) acc))))))
+            (r (xa-air-rmv-i64-clean-insts iv 0 (vec-len iv) fix0 (map) (map) cdead sub nil nil))
+            (sub1 (nth 2 r)) (bchg (nth 3 r)) (has-sub (fx> (map-len sub1) 0))
+            (nblk (if (or bchg has-sub)
+                    (let ((tm0 (xa-air-blk-term blk)))
+                      (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                        (nth 0 r) (if has-sub (xa-air-opt-subst-term tm0 sub1) tm0) (xa-air-blk-attrs blk)))
+                    blk)))
+       (xa-air-rmv-i64-clean-blks nil blocks (fx+ b 1) nb fix0 (nth 1 r) sub1 (or chg bchg) (cons nblk acc))))))
 
 ;; Eliminate redundant same-block `l.shl`/`l.fix.word`/`l.val.bits`/`l.sar` roundtrips left by mixed `_rmv` unboxing.
 (def xa-air-rmv-i64-clean (fn)
