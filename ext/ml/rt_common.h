@@ -1121,6 +1121,9 @@ typedef struct {
     /* Captured FP32 static-weight K-major dependency (revoked by XFORM_STATIC_WEIGHTS 0). */
     bool uses_static_kmajor;
     uint64_t static_kmajor_epoch;
+    /* Captured SHM DMA cap process-group generations (per-RtState; never collides across contexts). */
+    uint32_t dma_pg_mask;
+    uint64_t dma_gen[16];
 } RtCudaGraph;
 
 #define RT_MAX_EMB_HIST 16
