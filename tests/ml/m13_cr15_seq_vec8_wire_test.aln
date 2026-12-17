@@ -21,6 +21,7 @@
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.exec_rt :as xr)
+(import ml.exec_rt_lower :as erl)
 (import ml.cuda_fuse_lower :as fz)
 (import ml.plan_recsys_wire :as prw)
 (import ml.cuda_mem_plan :as cmp)
@@ -190,14 +191,23 @@
            (m-f16 (prw/colsum-match y-cs-f16 (fz/fz-use-counts (list y-cs-f16)) (map))))
       (if (or (null m-bf) (null m-f16))
         (error "colsum match returned nil")
-        (let ((ops-bf (xr/colsum-pk-alloc-ops m-bf))
-              (ops-f16 (xr/colsum-pk-alloc-ops m-f16)))
-          (check "CPU lower-colsum-pk! bf16 emits ALLOC ZERO_ONCE (no FILL f32)"
-                 (and (s/contains (car ops-bf) "ALLOC f32 ") (s/contains (car ops-bf) "ZERO_ONCE")
-                      (not (s/contains (car ops-bf) "FILL f32")) (s/contains (cdr ops-bf) "UNINIT")))
-          (check "CPU lower-colsum-pk! f16 emits ALLOC ZERO_ONCE (no FILL f32)"
-                 (and (s/contains (car ops-f16) "ALLOC f32 ") (s/contains (car ops-f16) "ZERO_ONCE")
-                      (not (s/contains (car ops-f16) "FILL f32")) (s/contains (cdr ops-f16) "UNINIT"))))))
+        (let* ((st0 (erl/make-lowerstate nil 0 (map) nil t t t 'sm80 (map) (map) t nil t))
+               (w-bf (reverse (erl/lowerstate-ops (cdr (ok "lower-colsum-pk-wire bf16"
+                                                           (xr/lower-colsum-pk-wire m-bf 7 "h:1" st0 (cons 1 1)))))))
+               (w-f16 (reverse (erl/lowerstate-ops (cdr (ok "lower-colsum-pk-wire f16"
+                                                            (xr/lower-colsum-pk-wire m-f16 7 "h:1" st0 (cons 1 2))))))))
+          (check "CPU lower-colsum-pk! bf16 wire emits ALLOC ZERO_ONCE + UNINIT + launch (no FILL f32)"
+                 (and (fx= (length w-bf) 3)
+                      (s/contains (nth 0 w-bf) "ALLOC f32 ") (s/contains (nth 0 w-bf) "ZERO_ONCE")
+                      (not (s/contains (nth 0 w-bf) "FILL f32"))
+                      (s/contains (nth 1 w-bf) "UNINIT")
+                      (s/contains (nth 2 w-bf) "KERNEL_LAUNCH 7 ")))
+          (check "CPU lower-colsum-pk! f16 wire emits ALLOC ZERO_ONCE + UNINIT + launch (no FILL f32)"
+                 (and (fx= (length w-f16) 3)
+                      (s/contains (nth 0 w-f16) "ALLOC f32 ") (s/contains (nth 0 w-f16) "ZERO_ONCE")
+                      (not (s/contains (nth 0 w-f16) "FILL f32"))
+                      (s/contains (nth 1 w-f16) "UNINIT")
+                      (s/contains (nth 2 w-f16) "KERNEL_LAUNCH 7 "))))))
     (check "dwdb paired match"
            (let ((gs (prw/dwdb-groups dwdb (fz/fz-use-counts dwdb) (map))))
              (and (fx= (length gs) 1) (not (null (prw/dwdbmatch-db (car gs)))))))

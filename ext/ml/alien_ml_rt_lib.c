@@ -2214,7 +2214,7 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)n_in);
     if (cg_alias) rt_plan_cg_destroy(st, pl);
     bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
-    if (cg_dirty_zo && !st->cu.is_capturing) rt_plan_cg_destroy(st, pl);
+    if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured) rt_plan_cg_destroy(st, pl);
     bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                    st->plan_cgraph_mode >= 0 && !cg_alias && !cg_dirty_zo;
     bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)n_in);
@@ -2904,6 +2904,26 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 static int g_st_fail = 0;
 /* Session id of the previous round, to check ids are never reused. */
 static uint64_t g_st_last_sid = 0;
+
+/* Tracks cuModuleUnload invocations during load-failure rollback assertions. */
+static CUresult (*g_st_orig_mod_unload)(CUmodule) = NULL;
+static int g_st_mod_unload_calls = 0;
+static CUresult st_track_cuModuleUnload(CUmodule m) {
+    g_st_mod_unload_calls++;
+    return g_st_orig_mod_unload ? g_st_orig_mod_unload(m) : CUDA_SUCCESS;
+}
+
+/* Writes 4 poison floats into device scratch under the session CUDA context and reads them back to verify. */
+static bool st_zo_poison_scratch(RtState *rt_st, CUdeviceptr zo_ptr, const float vals[4]) {
+    if (!rt_st || !zo_ptr || !rt_st->cu.cuMemcpyHtoD_v2 || !rt_st->cu.cuMemcpyDtoH_v2) return false;
+    if (ffi_bind_cuda(rt_st) != RT_FFI_OK) return false;
+    CUresult r1 = rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, vals, 4u * sizeof(float));
+    float rb[4] = {0};
+    CUresult r2 = (r1 == CUDA_SUCCESS) ? rt_st->cu.cuMemcpyDtoH_v2(rb, zo_ptr, 4u * sizeof(float)) : r1;
+    ffi_unbind_cuda(rt_st);
+    return r1 == CUDA_SUCCESS && r2 == CUDA_SUCCESS &&
+           rb[0] == vals[0] && rb[1] == vals[1] && rb[2] == vals[2] && rb[3] == vals[3];
+}
 
 /* Records one failed expectation without stopping, so a run reports every broken check. */
 static void st_check(bool ok, const char *what) {
@@ -6470,9 +6490,12 @@ static void st_cuda_mock(void) {
             CUresult (*saved_get_attr)(int *, int, CUfunction) = rt_st ? rt_st->cu.cuFuncGetAttribute : NULL;
             int live_before_unk = 0, live_after_unk = 0;
             ffi_lock();
+            g_st_mod_unload_calls = 0;
+            g_st_orig_mod_unload = rt_st ? rt_st->cu.cuModuleUnload : NULL;
             if (rt_st) {
                 for (int ki = 1; ki < RT_MAX_KERNELS; ++ki) live_before_unk += rt_st->kernels[ki].in_use ? 1 : 0;
                 rt_st->cu.cuFuncGetAttribute = NULL;
+                rt_st->cu.cuModuleUnload = st_track_cuModuleUnload;
             }
             ffi_unlock();
             int kid_unk_dyn = -1, kid_unk_zero = -1;
@@ -6480,11 +6503,14 @@ static void st_cuda_mock(void) {
                                               MOCK_UNK_DYN_PTX, sizeof(MOCK_UNK_DYN_PTX) - 1, &kid_unk_dyn) != RT_FFI_OK,
                      "Sol M2 dyn_smem > 0 fails closed when cuFuncGetAttribute unavailable");
             ffi_lock();
+            int unk_unload_calls = g_st_mod_unload_calls;
             if (rt_st) {
+                rt_st->cu.cuModuleUnload = g_st_orig_mod_unload;
                 for (int ki = 1; ki < RT_MAX_KERNELS; ++ki) live_after_unk += rt_st->kernels[ki].in_use ? 1 : 0;
             }
             ffi_unlock();
-            st_check(live_after_unk == live_before_unk, "Sol M2 failed unknown-static load leaks zero kernel slots");
+            st_check(live_after_unk == live_before_unk && unk_unload_calls == 1,
+                     "Sol M2 failed unknown-static load leaks zero kernel slots and unloads CUmodule once");
             st_check(alien_ml_dlpack_load_ptx(st, "r167_unk_zero_k", 32, 1, 1, 0,
                                               MOCK_UNK_ZERO_PTX, sizeof(MOCK_UNK_ZERO_PTX) - 1, &kid_unk_zero) == RT_FFI_OK &&
                          kid_unk_zero > 0,
@@ -6497,6 +6523,119 @@ static void st_cuda_mock(void) {
             ffi_lock();
             if (rt_st) rt_st->cu.cuFuncGetAttribute = saved_get_attr;
             ffi_unlock();
+            /* W31C: Header-level non-PTX DYN_SMEM=0/1 rejection (ERR_UNSUPPORTED, blob preserved!) +
+             * O(1) kernel dedup hash table: dedup hit, dyn_smem upgrade on same handle, free/tombstone re-insert,
+             * and full table stress up to RT_MAX_KERNELS - 1! */
+            {
+                uint64_t bid_c11 = 0;
+                char c11_path[256] = {0};
+                st_check(st_rpc(st, "V1 1 BLOB_ALLOC 128", kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             sscanf(kresp, "OK %*s %" PRIu64 " %255s", &bid_c11, c11_path) == 2,
+                         "W31C BLOB_ALLOC for non-PTX DYN_SMEM header rejection");
+                {
+                    FILE *bf = fopen(c11_path, "wb");
+                    if (bf) { fputs("void alien_kernel_block(void) {}\n", bf); fclose(bf); }
+                }
+                snprintf(kcmd, sizeof(kcmd),
+                         "V1 1 KERNEL_LOAD c11 w31c_c11_k 32 1 1 0 0 %" PRIu64 " DYN_SMEM=0", bid_c11);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_UNSUPPORTED") != NULL,
+                         "W31C c11 KERNEL_LOAD DYN_SMEM=0 rejected at header with ERR_UNSUPPORTED");
+                snprintf(kcmd, sizeof(kcmd),
+                         "V1 1 KERNEL_LOAD c11 w31c_c11_k 32 1 1 0 0 %" PRIu64 " DYN_SMEM=1", bid_c11);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_UNSUPPORTED") != NULL,
+                         "W31C c11 KERNEL_LOAD DYN_SMEM=1 rejected at header with ERR_UNSUPPORTED (blob preserved)");
+                ffi_lock();
+                RtBlob *b_kept = rt_st ? rt_blob_find(rt_st, bid_c11) : NULL;
+                bool blob_still_live = (b_kept != NULL);
+                if (b_kept) rt_blob_unlink(rt_st, b_kept);
+                ffi_unlock();
+                st_check(blob_still_live, "W31C rejected c11 DYN_SMEM=0/1 preserved code blob");
+
+                static const char W31C_DEDUP_PTX[] =
+                    ".version 8.0\n.target sm_80\n.address_size 64\n"
+                    ".visible .entry w31c_dedup_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+                int kd1 = -1, kd2 = -1, kd3 = -1;
+                st_check(alien_ml_dlpack_load_ptx(st, "w31c_dedup_k", 32, 1, 1, 16384,
+                                                  W31C_DEDUP_PTX, sizeof(W31C_DEDUP_PTX) - 1, &kd1) == RT_FFI_OK &&
+                             kd1 > 0,
+                         "W31C O(1) dedup initial PTX load (dyn_smem=16K)");
+                st_check(alien_ml_dlpack_load_ptx(st, "w31c_dedup_k", 32, 1, 1, 16384,
+                                                  W31C_DEDUP_PTX, sizeof(W31C_DEDUP_PTX) - 1, &kd2) == RT_FFI_OK &&
+                             kd2 == kd1,
+                         "W31C O(1) dedup identical reload returns same handle");
+                st_check(alien_ml_dlpack_load_ptx(st, "w31c_dedup_k", 32, 1, 1, 65536,
+                                                  W31C_DEDUP_PTX, sizeof(W31C_DEDUP_PTX) - 1, &kd3) == RT_FFI_OK &&
+                             kd3 == kd1,
+                         "W31C O(1) dedup reload with higher dyn_smem upgrades same handle in place");
+                ffi_lock();
+                uint32_t upg_smem = (rt_st && kd1 > 0) ? rt_st->kernels[kd1].configured_max_dyn_smem : 0u;
+                bool freed_kd1 = rt_st && rt_kernel_free_slot(rt_st, kd1);
+                ffi_unlock();
+                st_check(upg_smem == 65536u && freed_kd1,
+                         "W31C O(1) dedup upgraded configured_max_dyn_smem to 65536 and freed slot cleanly");
+                int kd4 = -1;
+                st_check(alien_ml_dlpack_load_ptx(st, "w31c_dedup_k", 32, 1, 1, 16384,
+                                                  W31C_DEDUP_PTX, sizeof(W31C_DEDUP_PTX) - 1, &kd4) == RT_FFI_OK &&
+                             kd4 == kd1,
+                         "W31C O(1) free+reinsert across tombstone reuses freed slot");
+                ffi_lock();
+                if (rt_st && kd4 > 0) (void)rt_kernel_free_slot(rt_st, kd4);
+                /* Full table stress + tombstone rehash verification up to RT_MAX_KERNELS - 1 */
+                int stress_slots[RT_MAX_KERNELS];
+                int n_stress = 0;
+                bool stress_ok = true;
+                if (rt_st) {
+                    char ec[64] = {0}, eb[128] = {0};
+                    for (int si = 0; si < RT_MAX_KERNELS; ++si) {
+                        char knm[64], kptx[256];
+                        snprintf(knm, sizeof(knm), "w31c_fill_%d", si);
+                        snprintf(kptx, sizeof(kptx),
+                                 ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                 ".visible .entry %s(.param .u64 p0) { ret; }\n",
+                                 knm);
+                        int sid = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
+                                                 (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                        if (sid > 0) {
+                            stress_slots[n_stress++] = sid;
+                            /* Dedup hit check on every 64th entry during fill */
+                            if ((si & 63) == 0) {
+                                int dup = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
+                                                         (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                                if (dup != sid) stress_ok = false;
+                            }
+                        } else {
+                            if (strcmp(ec, "ERR_LIMIT") != 0) stress_ok = false;
+                            break;
+                        }
+                    }
+                    /* Free half, re-insert half (forcing tombstone chain & rehash), then free all */
+                    int half = n_stress / 2;
+                    for (int i = 0; i < half; ++i) {
+                        if (!rt_kernel_free_slot(rt_st, stress_slots[i])) stress_ok = false;
+                        stress_slots[i] = 0;
+                    }
+                    for (int i = 0; i < half; ++i) {
+                        char knm[64], kptx[256];
+                        snprintf(knm, sizeof(knm), "w31c_refill_%d", i);
+                        snprintf(kptx, sizeof(kptx),
+                                 ".version 8.0\n.target sm_80\n.address_size 64\n"
+                                 ".visible .entry %s(.param .u64 p0) { ret; }\n",
+                                 knm);
+                        int sid = rt_kernel_load(rt_st, true, knm, 32, 1, 1, 0, 0, 0, NULL,
+                                                 (const uint8_t *)kptx, strlen(kptx), ec, eb, sizeof(eb));
+                        if (sid <= 0) { stress_ok = false; break; }
+                        stress_slots[i] = sid;
+                    }
+                    for (int i = 0; i < n_stress; ++i) {
+                        if (stress_slots[i] > 0 && !rt_kernel_free_slot(rt_st, stress_slots[i])) stress_ok = false;
+                    }
+                }
+                ffi_unlock();
+                st_check(stress_ok && n_stress > 4000,
+                         "W31C O(1) kernel dedup table full-fill, tombstone refill & cleanup passed");
+            }
         }
         /* Verify real PLAN_RUN + real DLPack plan_run_ptrs capture/free maintain live_plan_cgraph_count
          * without manually touching counters: pid already captured via PLAN_RUN (count==1), pid_dlp
@@ -6565,8 +6704,9 @@ static void st_cuda_mock(void) {
                              zo_nout == 1 && zo_outs[0] > 0,
                          "ZERO_ONCE e2e PLAN_RUN succeeds");
                 st_check(alien_ml_ffi_download(st, (uint64_t)zo_outs[0], zo_got, sizeof(zo_got), &zo_nb) == RT_FFI_OK &&
-                             zo_nb == sizeof(zo_got) && zo_got[0] == 1.5f && zo_got[3] == 4.5f,
-                         "ZERO_ONCE e2e PLAN_RUN returns exact input+0 output");
+                             zo_nb == sizeof(zo_got) && zo_got[0] == 1.5f && zo_got[1] == 2.5f &&
+                             zo_got[2] == 3.5f && zo_got[3] == 4.5f,
+                         "ZERO_ONCE e2e PLAN_RUN returns exact input+0 output (all 4 elems)");
                 st_check(alien_ml_ffi_free(st, (uint64_t)zo_outs[0]) == RT_FFI_OK, "ZERO_ONCE e2e free output");
             }
             const float zo_garbage[4] = {99.0f, 88.0f, 77.0f, 66.0f};
@@ -6579,14 +6719,12 @@ static void st_cuda_mock(void) {
             for (int si = 0; pl_zo && si < pl_zo->cg_n_scratch; ++si) {
                 if (pl_zo->cg_scratch_bufs[si].dev_ptr == zo_ptr) zo_in_cg_scratch = true;
             }
-            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
-                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
-                rt_plan_scratch_mark_dirty(pl_zo);
-            }
+            bool zo_poison1 = st_zo_poison_scratch(rt_st, zo_ptr, zo_garbage);
+            if (pl_zo && zo_poison1) rt_plan_scratch_mark_dirty(pl_zo);
             bool zo_o1_dirty = rt_plan_has_dirty_zero_once(pl_zo);
             ffi_unlock();
-            st_check(zo_caps == 1u && zo_reps == 5u && zo_ptr != 0 && !zo_in_cg_scratch && zo_o1_dirty,
-                     "ZERO_ONCE e2e captures=1 replays=5, borrowed dscratch excluded from cg_scratch_bufs, O(1) dirty=true");
+            st_check(zo_caps == 1u && zo_reps == 5u && zo_ptr != 0 && !zo_in_cg_scratch && zo_poison1 && zo_o1_dirty,
+                     "ZERO_ONCE e2e captures=1 replays=5, borrowed dscratch excluded from cg_scratch_bufs, verified poison & O(1) dirty=true");
             /* 1) FFI dirty-scratch PLAN_RUN must destroy stale graph, overwrite garbage with 0, recapture (1->2). */
             int64_t zo_outs2[1] = {0};
             int32_t zo_nout2 = 0;
@@ -6597,20 +6735,18 @@ static void st_cuda_mock(void) {
                          zo_nout2 == 1 && zo_outs2[0] > 0,
                      "ZERO_ONCE e2e FFI dirty-scratch PLAN_RUN forces clean recapture");
             st_check(alien_ml_ffi_download(st, (uint64_t)zo_outs2[0], zo_got2, sizeof(zo_got2), &zo_nb2) == RT_FFI_OK &&
-                         zo_got2[0] == 1.5f && zo_got2[3] == 4.5f,
-                     "ZERO_ONCE e2e FFI dirty-scratch recapture returns exact re-zeroed output");
+                         zo_got2[0] == 1.5f && zo_got2[1] == 2.5f && zo_got2[2] == 3.5f && zo_got2[3] == 4.5f,
+                     "ZERO_ONCE e2e FFI dirty-scratch recapture returns exact re-zeroed output (all 4 elems)");
             st_check(alien_ml_ffi_free(st, (uint64_t)zo_outs2[0]) == RT_FFI_OK, "ZERO_ONCE e2e free FFI recapture output");
             ffi_lock();
             uint64_t zo_caps2 = pl_zo ? pl_zo->cg_captures : 0u;
             bool zo_clean2 = pl_zo && !rt_plan_has_dirty_zero_once(pl_zo) &&
                              pl_zo->ops[0].dscratch && !pl_zo->ops[0].dscratch->dirty;
-            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
-                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
-                rt_plan_scratch_mark_dirty(pl_zo);
-            }
+            bool zo_poison2 = st_zo_poison_scratch(rt_st, zo_ptr, zo_garbage);
+            if (pl_zo && zo_poison2) rt_plan_scratch_mark_dirty(pl_zo);
             ffi_unlock();
-            st_check(zo_caps2 == 2u && zo_clean2,
-                     "ZERO_ONCE e2e FFI dirty replay guard incremented captures 1->2 and cleared O(1) dirty flag");
+            st_check(zo_caps2 == 2u && zo_clean2 && zo_poison2,
+                     "ZERO_ONCE e2e FFI dirty replay guard incremented captures 1->2, cleared O(1) dirty flag & verified poison #2");
             /* 2) Daemon RPC PLAN_RUN dirty-scratch replay guard must re-zero garbage and recapture (2->3). */
             char rcmd[128], rresp[256];
             size_t rlen = 0;
@@ -6623,8 +6759,8 @@ static void st_cuda_mock(void) {
             float zo_got3[4] = {0};
             uint64_t zo_nb3 = 0;
             st_check(alien_ml_ffi_download(st, rpc_hout, zo_got3, sizeof(zo_got3), &zo_nb3) == RT_FFI_OK &&
-                         zo_got3[0] == 1.5f && zo_got3[3] == 4.5f,
-                     "ZERO_ONCE e2e daemon RPC dirty-scratch recapture returns exact re-zeroed output");
+                         zo_got3[0] == 1.5f && zo_got3[1] == 2.5f && zo_got3[2] == 3.5f && zo_got3[3] == 4.5f,
+                     "ZERO_ONCE e2e daemon RPC dirty-scratch recapture returns exact re-zeroed output (all 4 elems)");
             st_check(alien_ml_ffi_free(st, rpc_hout) == RT_FFI_OK, "ZERO_ONCE e2e free daemon RPC output");
             ffi_lock();
             uint64_t zo_caps3 = pl_zo ? pl_zo->cg_captures : 0u;
@@ -6633,13 +6769,11 @@ static void st_cuda_mock(void) {
             uint64_t zo_stream = (uint64_t)(uintptr_t)rt_st->cu.stream;
             if (rt_lookup_handle(rt_st, hz)) p_hz = rt_lookup_handle(rt_st, hz)->dev_ptr;
             if (rt_lookup_handle(rt_st, ho)) p_ho = rt_lookup_handle(rt_st, ho)->dev_ptr;
-            if (pl_zo && zo_ptr && rt_st->cu.cuMemcpyHtoD_v2) {
-                (void)rt_st->cu.cuMemcpyHtoD_v2(zo_ptr, zo_garbage, sizeof(zo_garbage));
-                rt_plan_scratch_mark_dirty(pl_zo);
-            }
+            bool zo_poison3 = st_zo_poison_scratch(rt_st, zo_ptr, zo_garbage);
+            if (pl_zo && zo_poison3) rt_plan_scratch_mark_dirty(pl_zo);
             ffi_unlock();
-            st_check(zo_caps3 == 3u && zo_clean3 && p_hz && p_ho,
-                     "ZERO_ONCE e2e daemon RPC dirty guard incremented captures 2->3 and cleared O(1) dirty flag");
+            st_check(zo_caps3 == 3u && zo_clean3 && p_hz && p_ho && zo_poison3,
+                     "ZERO_ONCE e2e daemon RPC dirty guard incremented captures 2->3, cleared O(1) dirty flag & verified poison #3");
             /* 3) DLPack alien_ml_dlpack_plan_run_ptrs dirty-scratch replay guard must re-zero and recapture (3->4). */
             RtDlPtrArg zdlp_in[1] = {{(uint64_t)p_hz, 4, RT_FFI_F32, 0u}};
             RtDlPtrArg zdlp_out[1] = {{(uint64_t)p_ho, 4, RT_FFI_F32, 0u}};
@@ -6649,8 +6783,8 @@ static void st_cuda_mock(void) {
             float zo_got4[4] = {0};
             uint64_t zo_nb4 = 0;
             st_check(alien_ml_ffi_download(st, ho, zo_got4, sizeof(zo_got4), &zo_nb4) == RT_FFI_OK &&
-                         zo_got4[0] == 1.5f && zo_got4[3] == 4.5f,
-                     "ZERO_ONCE e2e DLPack dirty-scratch recapture returns exact re-zeroed output");
+                         zo_got4[0] == 1.5f && zo_got4[1] == 2.5f && zo_got4[2] == 3.5f && zo_got4[3] == 4.5f,
+                     "ZERO_ONCE e2e DLPack dirty-scratch recapture returns exact re-zeroed output (all 4 elems)");
             ffi_lock();
             uint64_t zo_caps4 = pl_zo ? pl_zo->cg_captures : 0u;
             bool zo_clean4 = pl_zo && !rt_plan_has_dirty_zero_once(pl_zo);
@@ -6697,18 +6831,18 @@ static void st_cuda_mock(void) {
             st_check(st_rpc(st, "V1 1 CGRAPH_END", rresp, sizeof(rresp), &rlen) == RT_FFI_OK &&
                          strncmp(rresp, "OK ", 3) == 0,
                      "ZERO_ONCE Sol M1 clean caller CGRAPH_END #2 succeeds");
-            uint64_t gid2 = 0;
-            st_check(sscanf(rresp, "OK %*s %" PRIu64, &gid2) == 1 && gid2 > 0,
+            uint64_t zo_gid2 = 0;
+            st_check(sscanf(rresp, "OK %*s %" PRIu64, &zo_gid2) == 1 && zo_gid2 > 0,
                      "ZERO_ONCE Sol M1 parsed caller graph id #2");
-            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_RUN %" PRIu64 " 1", gid2);
+            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_RUN %" PRIu64 " 1", zo_gid2);
             st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
                      "ZERO_ONCE Sol M1 caller CGRAPH_RUN #2 succeeds");
             float zo_got5[4] = {0};
             uint64_t zo_nb5 = 0;
             st_check(alien_ml_ffi_download(st, cg_hout1, zo_got5, sizeof(zo_got5), &zo_nb5) == RT_FFI_OK &&
-                         zo_got5[0] == 1.5f && zo_got5[3] == 4.5f,
-                     "ZERO_ONCE Sol M1 caller CGRAPH_RUN #2 produces exact output");
-            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_FREE %" PRIu64, gid2);
+                         zo_got5[0] == 1.5f && zo_got5[1] == 2.5f && zo_got5[2] == 3.5f && zo_got5[3] == 4.5f,
+                     "ZERO_ONCE Sol M1 caller CGRAPH_RUN #2 produces exact output (all 4 elems)");
+            snprintf(rcmd, sizeof(rcmd), "V1 1 CGRAPH_FREE %" PRIu64, zo_gid2);
             st_check(st_rpc(st, rcmd, rresp, sizeof(rresp), &rlen) == RT_FFI_OK && strncmp(rresp, "OK ", 3) == 0,
                      "ZERO_ONCE Sol M1 caller CGRAPH_FREE #2 succeeds");
             st_check(alien_ml_ffi_free(st, cg_hout1) == RT_FFI_OK &&
