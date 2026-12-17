@@ -2953,28 +2953,31 @@
       r)))
 
 ;; True when `iv[i..n)` contains no op capable of overwriting a fixed-length vector/string length header word.
-(def- xa-air-opt-l-lut-iv-safe-p ((iv vec) (i i64) (n i64) body fx av-m) -> bool
+(def- xa-air-opt-l-lut-iv-safe-p ((iv vec) (i i64) (n i64) body fx av-m ffi-p) -> bool
   (if (fx>= i n) t
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (rem (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (cdr as) as))
            (bad (cond
-                  ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "syscall") (equal op "l.isa")
+                  ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.isa")
                        (equal op "l.xchg") (equal op "l.cas") (equal op "l.xadd") (equal op "v.store")
                        (equal op "l.memcpy") (equal op "l.memset") (equal op "l.tc.store")
                        (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) t)
+                  ((or (equal op "call") (equal op "call.u") (equal op "call.clo")) ffi-p)
+                  ((equal op "call.rt")
+                   (or ffi-p (let ((cn (xa-air-v-callee-name as))) (or (not (stringp cn)) (xa-air-rt-jit-skip-key-p cn)))))
                   ((or (equal op "l.store") (equal op "l.store.wb"))
                    (not (xa-air-opt-l-lut-store-safe-p nil rem body fx av-m)))
                   ((equal op "l.storex")
                    (not (xa-air-opt-l-lut-store-safe-p t rem body fx av-m)))
                   (t nil))))
-      (if bad nil (xa-air-opt-l-lut-iv-safe-p iv (fx+ i 1) n body fx av-m)))))
+      (if bad nil (xa-air-opt-l-lut-iv-safe-p iv (fx+ i 1) n body fx av-m ffi-p)))))
 
 ;; True when every block in `bids` is free of vector/string header-clobbering writes or unsafe FFI/atomic ops.
-(def xa-air-opt-l-lut-body-safe-p (bids (blocks vec) body fx av-m) -> bool
+(def xa-air-opt-l-lut-body-safe-p (bids (blocks vec) body fx av-m ffi-p) -> bool
   (if (null bids) t
     (let ((iv (xa-air-blk-insts (vec-ref blocks (car bids)))))
-      (if (xa-air-opt-l-lut-iv-safe-p iv 0 (vec-len iv) body fx av-m)
-        (xa-air-opt-l-lut-body-safe-p (cdr bids) blocks body fx av-m) nil))))
+      (if (xa-air-opt-l-lut-iv-safe-p iv 0 (vec-len iv) body fx av-m ffi-p)
+        (xa-air-opt-l-lut-body-safe-p (cdr bids) blocks body fx av-m ffi-p) nil))))
 
 ;; True when total instructions across loop blocks `bids` do not exceed `lim`.
 (def xa-air-opt-l-lut-small-p (bids (blocks vec) (acc i64) (lim i64)) -> bool

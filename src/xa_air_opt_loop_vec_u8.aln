@@ -1201,9 +1201,9 @@
          (body (xa-air-opt-licm-body-wl latches (put (map) h t) preds-m (vec-ref fx 7)))
          (bids (xa-air-opt-licm-body-order (vec-ref fx 4) body nil))
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil)) (hname (xa-air-blk-name (vec-ref blocks h)))
-         (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)))
+         (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)) (caps (xa-air-fn-caps fn)))
     (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0)
-            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m))) nil
+            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m (and (numberp caps) (fx> (fxand caps 768) 0))))) nil
       (let* ((lp (vec h body bids (car latches) pre hname nil nil)) (rg (xa-air-opt-loop-region lp fx))
              (defs (xa-air-opt-loop-defs (cdr rg) blocks (map)))
              (out-us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map)))))
