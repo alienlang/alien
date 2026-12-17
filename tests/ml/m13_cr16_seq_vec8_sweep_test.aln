@@ -37,8 +37,14 @@
 ;; Absolute value.
 (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-;; Larger of two f64.
-(def- fmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+;; Larger of two f64, failing closed to 1.0e30 if either operand is NaN or +/-Inf.
+(def- fmax ((a f64) (b f64)) -> f64
+  (cond
+    ((or (not (f64= a a)) (not (f64= b b))
+         (not (f64< (fabs a) 1.0e300)) (not (f64< (fabs b) 1.0e300)))
+     1.0e30)
+    ((f64< a b) b)
+    (t a)))
 
 ;; Non-negative f64 formatted to 2 decimal places.
 (def- f2 ((x f64)) -> str
@@ -167,7 +173,13 @@
     (check "ams/bar 32-bit grid-stride wrap guard"
            (and (s/contains ams "setp.gt.u64 %p31, %rd67, 536870911;")
                 (s/contains bar "setp.gt.u64 %p31, %rd67, 536870911;")))
-    (print "[PASS] Gate 1b: routing, 64-bit mul.wide, and all fail-closed guards verified")
+    (let ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
+      (check "fmax NaN left fails closed" (f64> (fmax nan 0.0) 1.0e29))
+      (check "fmax NaN right fails closed" (f64> (fmax 0.0 nan) 1.0e29))
+      (check "fmax +Inf fails closed" (f64> (fmax pinf 0.0) 1.0e29))
+      (check "fmax -Inf fails closed" (f64> (fmax 0.0 ninf) 1.0e29))
+      (check "fmax finite ok" (f64= (fmax 1.5 2.5) 2.5)))
+    (print "[PASS] Gate 1b: routing, 64-bit mul.wide, fmax NaN/Inf, and all fail-closed guards verified")
     t))
 
 ;; Locates ptxas or returns nil.
