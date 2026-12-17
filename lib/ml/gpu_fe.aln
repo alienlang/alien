@@ -697,17 +697,19 @@
                   (err (cat "invalid cast from " (str src-ty) " to " (str dst-ty)))
                   (ok (list pre (ir/e-cast dst-ty src-ty se) nid1))))))))))
 
-  ;; Lowers (and a b ...), using branchless e-select when the tail is pure and non-trapping, else s-if.
-  (def- lower-and ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+  ;; Lowers (and a b ...) in O(n), tracking purity bottom-up as (list pre expr nid pure-p).
+  (def- lower-and-rec ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
     (cond
-      ((null args) (ok (list nil (ir/e-lit 'bool 1) nid)))
+      ((null args) (ok (list nil (ir/e-lit 'bool 1) nid t)))
       ((null (cdr args))
        (let ((r (lower-expr ctx env nid (car args) 'bool)))
          (cond
            ((not (ok-p r)) r)
            ((not (eq (ir/expr-ty (nth 1 (cdr r))) 'bool))
             (err "and operand must be bool"))
-           (t r))))
+           (t
+            (let ((e (nth 1 (cdr r))))
+              (ok (list (nth 0 (cdr r)) e (nth 2 (cdr r)) (ir/expr-pure-non-trapping-p e))))))))
       (t
         (let ((ra (lower-expr ctx env nid (car args) 'bool)))
           (if (not (ok-p ra))
@@ -717,33 +719,44 @@
                    (nid1 (nth 2 (cdr ra))))
               (if (not (eq (ir/expr-ty a-e) 'bool))
                 (err "and operand must be bool")
-                (let ((rb (lower-and ctx env nid1 (cdr args))))
+                (let ((rb (lower-and-rec ctx env nid1 (cdr args))))
                   (if (not (ok-p rb))
                     rb
                     (let* ((b-pre (nth 0 (cdr rb)))
                            (b-e (nth 1 (cdr rb)))
-                           (nid2 (nth 2 (cdr rb))))
-                      (if (and (null b-pre) (ir/expr-pure-non-trapping-p b-e))
-                        (ok (list a-pre (ir/e-select 'bool a-e b-e (ir/e-lit 'bool 0)) nid2))
+                           (nid2 (nth 2 (cdr rb)))
+                           (b-pure (nth 3 (cdr rb))))
+                      (if (and (null b-pre) b-pure)
+                        (let ((a-pure (ir/expr-pure-non-trapping-p a-e)))
+                          (ok (list a-pre (ir/e-select 'bool a-e b-e (ir/e-lit 'bool 0)) nid2 (and a-pure b-pure))))
                         (let* ((ft (fresh-temp-name ctx "and" nid2))
                                (tmp (car ft))
                                (then-s (append b-pre (list (ir/s-set tmp 'bool b-e))))
                                (pre (append a-pre
                                             (list (ir/s-let tmp 'bool (ir/e-lit 'bool 0))
                                                   (ir/s-if a-e then-s nil nil)))))
-                          (ok (list pre (ir/e-var 'bool tmp) (cdr ft)))))))))))))))
+                          (ok (list pre (ir/e-var 'bool tmp) (cdr ft) t))))))))))))))
 
-  ;; Lowers (or a b ...), using branchless e-select when the tail is pure and non-trapping, else s-if.
-  (def- lower-or ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+  ;; Lowers (and a b ...), using branchless e-select when the tail is pure and non-trapping, else s-if.
+  (def- lower-and ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+    (let ((r (lower-and-rec ctx env nid args)))
+      (if (not (ok-p r))
+        r
+        (ok (list (nth 0 (cdr r)) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
+
+  ;; Lowers (or a b ...) in O(n), tracking purity bottom-up as (list pre expr nid pure-p).
+  (def- lower-or-rec ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
     (cond
-      ((null args) (ok (list nil (ir/e-lit 'bool 0) nid)))
+      ((null args) (ok (list nil (ir/e-lit 'bool 0) nid t)))
       ((null (cdr args))
        (let ((r (lower-expr ctx env nid (car args) 'bool)))
          (cond
            ((not (ok-p r)) r)
            ((not (eq (ir/expr-ty (nth 1 (cdr r))) 'bool))
             (err "or operand must be bool"))
-           (t r))))
+           (t
+            (let ((e (nth 1 (cdr r))))
+              (ok (list (nth 0 (cdr r)) e (nth 2 (cdr r)) (ir/expr-pure-non-trapping-p e))))))))
       (t
         (let ((ra (lower-expr ctx env nid (car args) 'bool)))
           (if (not (ok-p ra))
@@ -753,21 +766,30 @@
                    (nid1 (nth 2 (cdr ra))))
               (if (not (eq (ir/expr-ty a-e) 'bool))
                 (err "or operand must be bool")
-                (let ((rb (lower-or ctx env nid1 (cdr args))))
+                (let ((rb (lower-or-rec ctx env nid1 (cdr args))))
                   (if (not (ok-p rb))
                     rb
                     (let* ((b-pre (nth 0 (cdr rb)))
                            (b-e (nth 1 (cdr rb)))
-                           (nid2 (nth 2 (cdr rb))))
-                      (if (and (null b-pre) (ir/expr-pure-non-trapping-p b-e))
-                        (ok (list a-pre (ir/e-select 'bool a-e (ir/e-lit 'bool 1) b-e) nid2))
+                           (nid2 (nth 2 (cdr rb)))
+                           (b-pure (nth 3 (cdr rb))))
+                      (if (and (null b-pre) b-pure)
+                        (let ((a-pure (ir/expr-pure-non-trapping-p a-e)))
+                          (ok (list a-pre (ir/e-select 'bool a-e (ir/e-lit 'bool 1) b-e) nid2 (and a-pure b-pure))))
                         (let* ((ft (fresh-temp-name ctx "or" nid2))
                                (tmp (car ft))
                                (else-s (append b-pre (list (ir/s-set tmp 'bool b-e))))
                                (pre (append a-pre
                                             (list (ir/s-let tmp 'bool (ir/e-lit 'bool 1))
                                                   (ir/s-if a-e nil else-s nil)))))
-                          (ok (list pre (ir/e-var 'bool tmp) (cdr ft)))))))))))))))
+                          (ok (list pre (ir/e-var 'bool tmp) (cdr ft) t))))))))))))))
+
+  ;; Lowers (or a b ...), using branchless e-select when the tail is pure and non-trapping, else s-if.
+  (def- lower-or ((ctx any) (env any) (nid i64) (args any)) -> (pair sym any)
+    (let ((r (lower-or-rec ctx env nid args)))
+      (if (not (ok-p r))
+        r
+        (ok (list (nth 0 (cdr r)) (nth 1 (cdr r)) (nth 2 (cdr r)))))))
 
   ;; Lowers value-position (if cond t-e f-e), using s-if whenever a branch is non-pure.
   (def- lower-value-if ((ctx any) (env any) (nid i64) (args any) (exp-ty any)) -> (pair sym any)
