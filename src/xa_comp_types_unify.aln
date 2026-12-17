@@ -15,7 +15,7 @@
 ;; True when an effect record pins a DEFINITE effect (a capability set, `!pure` or a rigid effect variable) rather
 ;; than `!dyn`, which already admits every effect, or an instantiated call-site placeholder still to be bound.
 (def xa-gtyp-eff-definite-p (ef)
-  (and (pairp ef) (equal (car ef) "eff") (equal (fxand (nth 1 ef) 256) 0) (null (xa-gtyp-evars-has-euv-p (nth 2 ef)))))
+  (and (xa-gtyp-tag-p ef "eff") (equal (fxand (nth 1 ef) 256) 0) (null (xa-gtyp-evars-has-euv-p (nth 2 ef)))))
 
 ;; True when type `t0` (bound unification variables followed through `subst`) makes a definite effect claim in a
 ;; POSITIVE position: a nominal effect argument (`(Router !pure)`) or a function type's effect (`(fn (i64) i64 !e)`)
@@ -45,34 +45,35 @@
                    (t (cons (cons a pos) rem)))))
       (xa-gtyp-claim-push-g name (cdr args) pos (+ idx 1) subst rem1))))
 
+;; Pushes polarized structural child items of compound node `t0` onto `rem` (shared by `eff-claim-pol-p` and `bot-pos-loop`).
+(def- xa-gtyp-push-pol-kids (t0 pos subst rem)
+  (let ((c (car t0)))
+    (cond
+      ((equal c "fn") (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem)))
+      ((or (equal c "g") (equal c "m"))
+       (let ((lits (xa-nth-safe 3 t0)))
+         (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))))
+      ((or (equal c "or") (equal c "values")) (xa-gtyp-claim-push-pol (nth 1 t0) pos rem))
+      ((equal c "?") (cons (cons (nth 1 t0) pos) rem))
+      ((equal c "u") (cons (cons (nth 1 t0) pos) (cons (cons (nth 2 t0) pos) rem)))
+      ((equal c "vn") (cons (cons (nth 2 t0) pos) rem))
+      (t rem))))
+
 ;; Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
 ;; parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
 ;; user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 (def xa-gtyp-eff-claim-pol-p (stk subst n)
   (if (null stk)
     nil
-    (let* ((it (car stk))
-           (t0 (xa-gtyp-deref (car it) subst))
-           (pos (cdr it))
-           (rem (cdr stk)))
+    (let* ((it (car stk)) (t0 (xa-gtyp-deref (car it) subst)) (pos (cdr it)) (rem (cdr stk)))
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         ((null (pairp t0))
          (if (and (stringp t0) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "eff")
          (if (and pos (xa-gtyp-eff-definite-p t0)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
-        ((equal (car t0) "fn")
-         (if (and pos (xa-gtyp-eff-definite-p (xa-gtyp-fn-eff t0)))
-           t
-           (xa-gtyp-eff-claim-pol-p (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem))
-             subst (+ n 1))))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (if (xa-gtyp-nom-pol-claim-p t0 pos subst)
-           t
-           (let ((lits (xa-nth-safe 3 t0)))
-             (xa-gtyp-eff-claim-pol-p
-               (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
-               subst (+ n 1)))))
+        ((and (equal (car t0) "fn") pos (xa-gtyp-eff-definite-p (xa-gtyp-fn-eff t0))) t)
+        ((and (or (equal (car t0) "g") (equal (car t0) "m")) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t)
         ((equal (car t0) "tp")
          (if (if pos (xa-gtyp-tp-marked-p (nth 1 t0) subst) (xa-gtyp-tp-nmarked-p (nth 1 t0) subst))
            t
@@ -82,13 +83,7 @@
            (xa-gtyp-eff-claim-pol-p
              (xa-gtyp-claim-push-pol (xa-gtyp-het-obl t0) pos (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
              subst (+ n 1))))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (nth 1 t0) pos rem) subst (+ n 1)))
-        ((equal (car t0) "?") (xa-gtyp-eff-claim-pol-p (cons (cons (nth 1 t0) pos) rem) subst (+ n 1)))
-        ((equal (car t0) "u")
-         (xa-gtyp-eff-claim-pol-p (cons (cons (nth 1 t0) pos) (cons (cons (nth 2 t0) pos) rem)) subst (+ n 1)))
-        ((equal (car t0) "vn") (xa-gtyp-eff-claim-pol-p (cons (cons (nth 2 t0) pos) rem) subst (+ n 1)))
-        (t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1)))))))
+        (t (xa-gtyp-eff-claim-pol-p (xa-gtyp-push-pol-kids t0 pos subst rem) subst (+ n 1)))))))
 
 ;; True when an unknown actual (`any`, or the bare `fn` / container name standing for every instance) may NOT be
 ;; cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
@@ -110,7 +105,7 @@
     (let* ((it (car stk))
            (raw (car it))
            (pos (cdr it))
-           (mk (if (and (pairp raw) (equal (car raw) "uv") (pairp (cdr raw)))
+           (mk (if (and (xa-gtyp-tag-p raw "uv") (pairp (cdr raw)))
                  (cat (str (xa-gtyp-uv-key (nth 1 raw))) (if pos "+" "-"))
                  nil))
            (t0 (if (and (not (null mk)) (not (null (xa-sb-has-p mk seen)))) nil (xa-gtyp-deref raw subst)))
@@ -119,23 +114,10 @@
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         ((null (pairp t0)) (if (and pos (equal t0 "__err__") (> n 0)) t (xa-gtyp-bot-pos-loop rem subst (+ n 1) seen)))
-        ((equal (car t0) "fn")
-         (xa-gtyp-bot-pos-loop (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem)) subst (+ n 1) seen))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let ((lits (xa-nth-safe 3 t0)))
-           (xa-gtyp-bot-pos-loop
-             (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
-             subst (+ n 1) seen)))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
            (xa-gtyp-bot-pos-loop (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1) seen)))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-bot-pos-loop (xa-gtyp-claim-push-pol (nth 1 t0) pos rem) subst (+ n 1) seen))
-        ((equal (car t0) "?") (xa-gtyp-bot-pos-loop (cons (cons (nth 1 t0) pos) rem) subst (+ n 1) seen))
-        ((equal (car t0) "u")
-         (xa-gtyp-bot-pos-loop (cons (cons (nth 1 t0) pos) (cons (cons (nth 2 t0) pos) rem)) subst (+ n 1) seen))
-        ((equal (car t0) "vn") (xa-gtyp-bot-pos-loop (cons (cons (nth 2 t0) pos) rem) subst (+ n 1) seen))
-        (t (xa-gtyp-bot-pos-loop rem subst (+ n 1) seen))))))
+        (t (xa-gtyp-bot-pos-loop (xa-gtyp-push-pol-kids t0 pos subst rem) subst (+ n 1) seen))))))
 
 ;; True when unification variable key `key` is RIGID in `subst`: its binding was fixed by a receiver (it flowed into a
 ;; type holding bottom), so its bottom slots must stay empty and are never refilled.
@@ -143,15 +125,19 @@
   (let ((rs (get subst " ?rigid")))
     (and (not (null rs)) (not (null (xa-sb-has-p key rs))))))
 
-;; `subst` with unification variable key `key` marked rigid (`xa-gtyp-rigid-key-p`).
+;; `subst` with unification variable key `key` marked rigid (`xa-gtyp-rigid-key-p`) and logged in `" ?rigid-log"`.
 (def xa-gtyp-rigid-mark (key subst)
-  (xa-avl-put " ?rigid" (xa-avl-put key t (get subst " ?rigid")) subst))
+  (let ((rs (get subst " ?rigid")))
+    (if (and (not (null rs)) (xa-sb-has-p key rs))
+      subst
+      (xa-avl-put " ?rigid-log" (cons key (get subst " ?rigid-log"))
+        (xa-avl-put " ?rigid" (xa-avl-put key t rs) subst)))))
 
 ;; The binding key of the chain end of the raw term `r` when `r` is a bound, non-rigid unification variable whose binding
 ;; holds bottom (`xa-gtyp-has-bot-p`), else nil: such a FLEXIBLE binding only ever took values in, so a further value
 ;; refills its bottom slots (`xa-gtyp-bot-fill`).
 (def xa-gtyp-flex-bot-key (r subst)
-  (if (and (pairp r) (equal (car r) "uv") (pairp (cdr r)) (not (null (get subst (xa-gtyp-uv-key (nth 1 r))))))
+  (if (and (xa-gtyp-tag-p r "uv") (pairp (cdr r)) (not (null (get subst (xa-gtyp-uv-key (nth 1 r))))))
     (let ((key (xa-gtyp-uv-key (nth 1 (xa-gtyp-uv-chain-end r subst)))))
       (if (and (null (xa-gtyp-rigid-key-p key subst)) (xa-gtyp-has-bot-p (get subst key) subst)) key nil))
     nil))
@@ -199,22 +185,9 @@
         ((null (pairp t0)) (xa-gtyp-absorb-deep-loop rem subst (+ n 1)))
         ((equal (car t0) "uv")
          (xa-gtyp-absorb-deep-loop rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t0)) nil subst) (+ n 1)))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let ((lits (xa-nth-safe 3 t0)))
-           (xa-gtyp-absorb-deep-loop (xa-rev-prepend (nth 2 t0) (if (pairp lits) (xa-rev-prepend lits rem) rem))
-             subst (+ n 1))))
-        ((equal (car t0) "fn")
-         (xa-gtyp-absorb-deep-loop (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst (+ n 1)))
-        ((equal (car t0) "h")
-         (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-absorb-deep-loop (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1))))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-absorb-deep-loop (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1)))
-        ((equal (car t0) "?") (xa-gtyp-absorb-deep-loop (cons (nth 1 t0) rem) subst (+ n 1)))
-        ((equal (car t0) "u") (xa-gtyp-absorb-deep-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst (+ n 1)))
         ((equal (car t0) "vn")
          (xa-gtyp-absorb-deep-loop (cons (nth 2 t0) rem) (xa-vlu-tx-absorb-slot (nth 3 t0) subst) (+ n 1)))
-        (t (xa-gtyp-absorb-deep-loop rem subst (+ n 1)))))))
+        (t (xa-gtyp-absorb-deep-loop (xa-gtyp-push-sub-kids t0 rem) subst (+ n 1)))))))
 
 ;; Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
 ;; (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
@@ -664,11 +637,7 @@
         ((and (null bound) (null nbound)) dyn)
         ((or (null frec) (null (nth 3 frec)))
          (error
-           (cat "Capability error in "
-             (cat (vec-ref state 0)
-               (cat ": generic " (cat hn
-                 (cat " is defined in a separately compiled unit, so its body cannot be re-checked for the "
-                   "effect-carrying instantiation of its type parameters; compile the units together")))))))
+           (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": generic " hn " is defined in a separately compiled unit, so its body cannot be re-checked for the ") "effect-carrying instantiation of its type parameters; compile the units together")))
         (t (xa-gtyp-eff-tp-recheck-if hn frec ghit nbound t state
              (xa-gtyp-eff-tp-recheck-if hn frec ghit bound nil state dyn)))))))
 
@@ -738,22 +707,7 @@
         ((null (pairp t0)) (xa-gtyp-has-uv-ge-deep-p rem min_gid subst (+ n 1)))
         ((equal (car t0) "uv")
          (if (>= (nth 1 t0) min_gid) t (xa-gtyp-has-uv-ge-deep-p rem min_gid subst (+ n 1))))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let ((lits (xa-nth-safe 3 t0)))
-           (xa-gtyp-has-uv-ge-deep-p (xa-rev-prepend (nth 2 t0) (if (pairp lits) (xa-rev-prepend lits rem) rem))
-             min_gid subst (+ n 1))))
-        ((equal (car t0) "fn")
-         (xa-gtyp-has-uv-ge-deep-p (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) min_gid subst (+ n 1)))
-        ((equal (car t0) "h")
-         (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-has-uv-ge-deep-p (if (pairp lits) (xa-rev-prepend lits rem) rem) min_gid subst (+ n 1))))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-has-uv-ge-deep-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst (+ n 1)))
-        ((equal (car t0) "?") (xa-gtyp-has-uv-ge-deep-p (cons (nth 1 t0) rem) min_gid subst (+ n 1)))
-        ((equal (car t0) "u")
-         (xa-gtyp-has-uv-ge-deep-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) min_gid subst (+ n 1)))
-        ((equal (car t0) "vn") (xa-gtyp-has-uv-ge-deep-p (cons (nth 2 t0) rem) min_gid subst (+ n 1)))
-        (t (xa-gtyp-has-uv-ge-deep-p rem min_gid subst (+ n 1)))))))
+        (t (xa-gtyp-has-uv-ge-deep-p (xa-gtyp-push-sub-kids t0 rem) min_gid subst (+ n 1)))))))
 
 ;; Values of `tmap` for the names `tps`.
 (def xa-gtyp-tmap-vals (tps tmap acc)
@@ -803,21 +757,7 @@
          (let ((uh (xa-avl-get (str (nth 1 t0)) uvmap)))
            (xa-gtyp-uv-ren-subst rem uvmap subst
              (if (null uh) ren (xa-avl-put (xa-gtyp-uv-key (nth 1 t0)) (cdr uh) ren)) (+ n 1))))
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let ((lits (xa-nth-safe 3 t0)))
-           (xa-gtyp-uv-ren-subst (xa-rev-prepend (nth 2 t0) (if (pairp lits) (xa-rev-prepend lits rem) rem))
-             uvmap subst ren (+ n 1))))
-        ((equal (car t0) "fn")
-         (xa-gtyp-uv-ren-subst (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) uvmap subst ren (+ n 1)))
-        ((equal (car t0) "h")
-         (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-uv-ren-subst (if (pairp lits) (xa-rev-prepend lits rem) rem) uvmap subst ren (+ n 1))))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-uv-ren-subst (xa-rev-prepend (nth 1 t0) rem) uvmap subst ren (+ n 1)))
-        ((equal (car t0) "?") (xa-gtyp-uv-ren-subst (cons (nth 1 t0) rem) uvmap subst ren (+ n 1)))
-        ((equal (car t0) "u") (xa-gtyp-uv-ren-subst (cons (nth 1 t0) (cons (nth 2 t0) rem)) uvmap subst ren (+ n 1)))
-        ((equal (car t0) "vn") (xa-gtyp-uv-ren-subst (cons (nth 2 t0) rem) uvmap subst ren (+ n 1)))
-        (t (xa-gtyp-uv-ren-subst rem uvmap subst ren (+ n 1)))))))
+        (t (xa-gtyp-uv-ren-subst (xa-gtyp-push-sub-kids t0 rem) uvmap subst ren (+ n 1)))))))
 
 ;; Tests whether a type term is a `vecp`-refined rigid type parameter `("tp" name "vec")`.
 (def xa-gtyp-vec-tp-p (tp)
@@ -826,7 +766,7 @@
 ;; Tests if a type requires only the outer vector kind and makes no claim about its elements.
 (def xa-gtyp-vec-any-p (tp subst)
   (or (equal tp "vec")
-    (and (pairp tp) (equal (car tp) "g") (equal (nth 1 tp) "vec")
+    (and (xa-gtyp-tag-p tp "g") (equal (nth 1 tp) "vec")
          (null (xa-gtyp-deref (car (nth 2 tp)) subst)))))
 
 ;; Reports whether a type term contains any flow-refined rigid parameter `("tp" name kind)` or a
@@ -839,30 +779,8 @@
       (cond
         ((not (pairp t0)) (xa-gtyp-has-vec-tp-p rem))
         ((not (null (xa-gtyp-tp-ref-kind t0))) t)
-        ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
-                (lits (xa-nth-safe 3 t0))
-                (s2 (if (pairp lits) (xa-rev-prepend lits s1) s1)))
-           (xa-gtyp-has-vec-tp-p s2)))
-        ((equal (car t0) "h")
-         (let ((lits (xa-nth-safe 2 t0)))
-           (cond
-             ((null (pairp lits)) (xa-gtyp-has-vec-tp-p rem))
-             ((equal (nth 1 t0) "list") t)
-             (t (xa-gtyp-has-vec-tp-p (xa-rev-prepend lits rem))))))
-        ((equal (car t0) "values")
-         (xa-gtyp-has-vec-tp-p (xa-rev-prepend (nth 1 t0) rem)))
-        ((equal (car t0) "or")
-         (xa-gtyp-has-vec-tp-p (xa-rev-prepend (nth 1 t0) rem)))
-        ((equal (car t0) "?")
-         (xa-gtyp-has-vec-tp-p (cons (nth 1 t0) rem)))
-        ((equal (car t0) "fn")
-         (xa-gtyp-has-vec-tp-p (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem))))
-        ((equal (car t0) "u")
-         (xa-gtyp-has-vec-tp-p (cons (nth 1 t0) (cons (nth 2 t0) rem))))
-        ((equal (car t0) "vn")
-         (xa-gtyp-has-vec-tp-p (cons (nth 2 t0) rem)))
-        (t (xa-gtyp-has-vec-tp-p rem))))))
+        ((and (equal (car t0) "h") (pairp (xa-nth-safe 2 t0)) (equal (nth 1 t0) "list")) t)
+        (t (xa-gtyp-has-vec-tp-p (xa-gtyp-push-sub-kids t0 rem)))))))
 
 ;; Explicit-stack worker replacing every flow-refined `("tp" name kind)` with `("tp" name)` inside a compound type
 ;; term and dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
@@ -1021,7 +939,7 @@
         ;; An expected-side FLEXIBLE binding holding bottom (`xa-gtyp-flex-bot-key`) takes the value in: it is
         ;; rebound to its bottom-filled form (`xa-gtyp-bot-fill`, `any` for an unknown value), and the value is then
         ;; checked against that form, so `(pick (None) (Some r))` types `(Opt R)` and never loses `r` into bottom.
-        ((and (not (equal t1 "__err__")) (not (and (pairp t1) (equal (car t1) "uv")))
+        ((and (not (equal t1 "__err__")) (not (xa-gtyp-tag-p t1 "uv"))
               (not (null (xa-gtyp-flex-bot-key (cdr pr) subst)))
               (null (xa-gtyp-occurs-p (nth 1 (xa-gtyp-uv-chain-end (cdr pr) subst)) (list t1) subst)))
          (let* ((key (xa-gtyp-flex-bot-key (cdr pr) subst))
@@ -1039,10 +957,10 @@
          (xa-gtyp-unify-eff-cov t2 rem subst n))
         ;; Effects are erased at runtime: an unknown value never satisfies a definite effect claim, and a definite
         ;; nominal effect argument never collapses into the unconstrained `nil` one (which any later claim accepts).
-        ((and (null t1) (not (null t2)) (not (and (pairp t2) (equal (car t2) "eff")))
+        ((and (null t1) (not (null t2)) (not (xa-gtyp-tag-p t2 "eff"))
               (xa-gtyp-eff-cast-bad-p t2 (xa-gtyp-absorb-unk-deep (cdr pr) subst)))
          (cons nil subst))
-        ((and (null t2) (pairp t1) (equal (car t1) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 t1))))
+        ((and (null t2) (xa-gtyp-tag-p t1 "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 t1))))
          (cons nil subst))
         ((and (null t2) (xa-gtyp-eff-claim-neg-p t1 subst)) (cons nil subst))
         ;; Wave-T15: below the top of a type an unknown value never reaches a record, whose only runtime check is the
@@ -1052,55 +970,55 @@
         ;; (`xa-gtyp-absorb-unk-deep`), so none can later be bound to a type making a definite effect claim;
         ;; when the actual is join-synthesized `("ja" ...)` meeting a single open variable, bind that variable to it
         ;; so provenance survives generic identity / container constructors.
-        ((and (null t1) (pairp t2) (equal (car t2) "uv")
+        ((and (null t1) (xa-gtyp-tag-p t2 "uv")
               (or (xa-gtyp-ja-p (xa-gtyp-deref-raw (car pr) subst))
                   (xa-gtyp-ea-p (xa-gtyp-deref-raw (car pr) subst))))
          (xa-gtyp-unify-loop-n rem (xa-gtyp-bind-ja-safe (nth 1 t2) (xa-gtyp-deref-raw (car pr) subst) subst) n))
         ((and (null t1) (pairp t2) (not (equal (car t2) "eff")))
          (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep (cdr pr) subst) n))
-        ((and (equal t2 "__err__") (pairp t1) (equal (car t1) "uv"))
+        ((and (equal t2 "__err__") (xa-gtyp-tag-p t1 "uv"))
          (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t1)) "__err__" subst) n))
         ((or (null t1) (null t2) (equal t1 "__err__") (equal t2 "__err__"))
          (xa-gtyp-unify-loop-n rem subst n))
-        ((and (pairp t1) (equal (car t1) "uv")) (xa-gtyp-unify-uv-t1 t1 t2 rem subst n))
-        ((and (pairp t2) (equal (car t2) "uv")) (xa-gtyp-unify-uv-t2 t1 t2 rem subst n))
+        ((xa-gtyp-tag-p t1 "uv") (xa-gtyp-unify-uv-t1 t1 t2 rem subst n))
+        ((xa-gtyp-tag-p t2 "uv") (xa-gtyp-unify-uv-t2 t1 t2 rem subst n))
         ((equal t1 "nil") (xa-gtyp-unify-nil-t1 t2 rem subst n))
         ((equal t2 "nil")
          (cons nil subst))
-        ((and (pairp t2) (equal (car t2) "?"))
-         (if (and (pairp t1) (equal (car t1) "?"))
+        ((xa-gtyp-tag-p t2 "?")
+         (if (xa-gtyp-tag-p t1 "?")
            (xa-gtyp-unify-loop-n (cons (cons (nth 1 t1) (nth 1 t2)) rem) subst n)
            (xa-gtyp-unify-loop-n (cons (cons t1 (nth 1 t2)) rem) subst n)))
-        ((and (pairp t1) (equal (car t1) "?"))
+        ((xa-gtyp-tag-p t1 "?")
          (cons nil subst))
         ((xa-gtyp-or-p t1) (xa-gtyp-unify-or-t1 t1 t2 rem subst n))
         ((xa-gtyp-or-p t2) (xa-gtyp-unify-or-t2 t1 t2 rem subst n))
-        ((and (pairp t1) (equal (car t1) "eff") (pairp t2) (equal (car t2) "eff"))
+        ((and (xa-gtyp-tag-p t1 "eff") (xa-gtyp-tag-p t2 "eff"))
          (if (and (xa-gtyp-eff-sub-p t1 t2) (xa-gtyp-eff-sub-p t2 t1))
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
-        ((or (and (pairp t1) (equal (car t1) "eff")) (and (pairp t2) (equal (car t2) "eff")))
+        ((or (xa-gtyp-tag-p t1 "eff") (xa-gtyp-tag-p t2 "eff"))
          (cons nil subst))
         ((or (xa-gtyp-vn-p t1) (xa-gtyp-vn-p t2))
          (let ((r (xa-gtyp-unify-vn t1 t2 rem subst n)))
            (if (car r) r (cons nil subst))))
-        ((and (pairp t1) (equal (car t1) "values") (pairp t2) (equal (car t2) "values"))
+        ((and (xa-gtyp-tag-p t1 "values") (xa-gtyp-tag-p t2 "values"))
          (if (equal (xa-list-len (nth 1 t1)) (xa-list-len (nth 1 t2)))
            (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs (nth 1 t1) (nth 1 t2) rem) subst n)
            (cons nil subst)))
-        ((or (and (pairp t1) (equal (car t1) "values"))
-             (and (pairp t2) (equal (car t2) "values")))
+        ((or (xa-gtyp-tag-p t1 "values")
+             (xa-gtyp-tag-p t2 "values"))
          (cons nil subst))
         ((or (xa-gtrec-term-p t1) (xa-gtrec-term-p t2)) (xa-gtrec-unify t1 t2 rem subst n))
         ((and (stringp t1) (stringp t2)) (xa-gtyp-unify-strs t1 t2 rem subst n))
-        ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-h-h t1 t2 rem subst n))
-        ((and (pairp t1) (equal (car t1) "h") (stringp t2))
+        ((and (xa-gtyp-tag-p t1 "h") (xa-gtyp-tag-p t2 "h")) (xa-gtyp-unify-h-h t1 t2 rem subst n))
+        ((and (xa-gtyp-tag-p t1 "h") (stringp t2))
          (if (and (xa-gtyp-het-compat-str-p t1 t2) (null (xa-gtyp-eff-claim-neg-p t1 subst)))
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
-        ((and (stringp t1) (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-str-h t1 t2 rem subst n))
-        ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "g")) (xa-gtyp-unify-h-g t1 t2 rem subst n))
-        ((and (pairp t1) (equal (car t1) "g") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-g-h t1 t2 rem subst n))
+        ((and (stringp t1) (xa-gtyp-tag-p t2 "h")) (xa-gtyp-unify-str-h t1 t2 rem subst n))
+        ((and (xa-gtyp-tag-p t1 "h") (xa-gtyp-tag-p t2 "g")) (xa-gtyp-unify-h-g t1 t2 rem subst n))
+        ((and (xa-gtyp-tag-p t1 "g") (xa-gtyp-tag-p t2 "h")) (xa-gtyp-unify-g-h t1 t2 rem subst n))
         ((and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m")) (stringp t2))
          (if (and (xa-gtyp-gradual-compat-p t1 t2) (null (xa-gtyp-erase-neg-p t1 subst)))
            (xa-gtyp-unify-loop-n rem subst n)
@@ -1109,11 +1027,14 @@
          (if (and (xa-gtyp-gradual-compat-p t2 t1) (null (xa-gtyp-eff-cast-bad-p t2 subst)))
            (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep t2 subst) n)
            (cons nil subst)))
-        ((and (pairp t1) (equal (car t1) "u"))
-         (xa-gtyp-unify-loop-n (cons (cons (nth 1 t1) t2) (cons (cons (nth 2 t1) t2) rem)) subst n))
-        ((and (pairp t2) (equal (car t2) "u"))
-         (xa-gtyp-unify-loop-n (cons (cons t1 (nth 1 t2)) (cons (cons t1 (nth 2 t2)) rem)) subst n))
-        ((or (and (pairp t1) (equal (car t1) "fn")) (and (pairp t2) (equal (car t2) "fn")))
+        ((xa-gtyp-tag-p t1 "u")
+         (if (xa-gtyp-tree-eq t1 t2)
+           (xa-gtyp-unify-loop-n rem subst n)
+           (xa-gtyp-unify-loop-n (cons (cons (nth 1 t1) t2) (cons (cons (nth 2 t1) t2) rem)) subst n)))
+        ((xa-gtyp-tag-p t2 "u")
+         (let ((r (xa-gtyp-unify-or-some t1 (xa-gtyp-u-members (list t2) nil) subst n)))
+           (if (car r) (xa-gtyp-unify-loop-n rem (cdr r) n) (cons nil subst))))
+        ((or (xa-gtyp-tag-p t1 "fn") (xa-gtyp-tag-p t2 "fn"))
          (xa-gtyp-unify-fn t1 t2 rem subst n))
         ((and (pairp t1) (pairp t2) (equal (car t1) "tp") (equal (car t2) "tp"))
          (if (equal (nth 1 t1) (nth 1 t2))
@@ -1127,7 +1048,7 @@
 ;; the occurs check that would create a cyclic substitution.
 (def- xa-gtyp-unify-uv-t1 (t1 t2 rem subst n)
   (cond
-    ((and (pairp t2) (equal (car t2) "uv") (equal (nth 1 t1) (nth 1 t2)))
+    ((and (xa-gtyp-tag-p t2 "uv") (equal (nth 1 t1) (nth 1 t2)))
      (xa-gtyp-unify-loop-n rem subst n))
     ((equal t2 "__het__") (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t1)) nil subst) n))
     ((xa-gtyp-occurs-p (nth 1 t1) (list t2) subst) (cons nil subst))
@@ -1146,10 +1067,13 @@
 (def- xa-gtyp-unify-nil-t1 (t2 rem subst n)
   (cond
     ((or (equal t2 "nil") (equal t2 "bool") (equal t2 "list")) (xa-gtyp-unify-loop-n rem subst n))
-    ((and (pairp t2) (equal (car t2) "?"))
+    ((xa-gtyp-tag-p t2 "?")
      (xa-gtyp-unify-loop-n rem (xa-vlu-tx-absorb-type (nth 1 t2) subst) n))
     ((and (pairp t2) (or (equal (car t2) "g") (equal (car t2) "h")) (equal (nth 1 t2) "list")) (xa-gtyp-unify-loop-n rem subst n))
-    ((and (pairp t2) (equal (car t2) "u")) (xa-gtyp-unify-loop-n (cons (cons "nil" (nth 1 t2)) (cons (cons "nil" (nth 2 t2)) rem)) subst n))
+    ((xa-gtyp-tag-p t2 "u")
+     (if (xa-gtyp-or-nil-ok-p (xa-gtyp-u-members (list t2) nil))
+       (xa-gtyp-unify-loop-n rem subst n)
+       (cons nil subst)))
     ((xa-gtyp-or-p t2) (if (xa-gtyp-or-nil-ok-p (nth 1 t2)) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst)))
     (t (cons nil subst))))
 
@@ -1235,11 +1159,11 @@
 ;; (claim-neg check / absorb) and full `(fn ...)`/`(fn ...)` with contravariant param, covariant return, and `!e <= !e'`.
 (def- xa-gtyp-unify-fn (t1 t2 rem subst n)
   (cond
-    ((and (pairp t1) (equal (car t1) "fn") (equal t2 "fn"))
+    ((and (xa-gtyp-tag-p t1 "fn") (equal t2 "fn"))
      (if (xa-gtyp-eff-claim-neg-p t1 subst) (cons nil subst) (xa-gtyp-unify-loop-n rem subst n)))
-    ((and (equal t1 "fn") (pairp t2) (equal (car t2) "fn"))
+    ((and (equal t1 "fn") (xa-gtyp-tag-p t2 "fn"))
      (if (xa-gtyp-eff-cast-bad-p t2 subst) (cons nil subst) (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep t2 subst) n)))
-    ((and (pairp t1) (equal (car t1) "fn") (pairp t2) (equal (car t2) "fn"))
+    ((and (xa-gtyp-tag-p t1 "fn") (xa-gtyp-tag-p t2 "fn"))
      (if (and (equal (xa-list-len (nth 1 t1)) (xa-list-len (nth 1 t2)))
            (xa-gtyp-eff-sub-p (xa-gtyp-fn-eff t1) (xa-gtyp-fn-eff t2))
            (null (xa-gtyp-bot-sinks-bad-p (nth 1 t2) (nth 1 t1) subst)))
@@ -1298,7 +1222,7 @@
 (def xa-gtyp-unify-eff-cov (t2 rem subst n)
   (let ((ea (xa-gtyp-deref (car t2) subst))
         (eb (xa-gtyp-deref (cdr t2) subst)))
-    (if (and (pairp ea) (equal (car ea) "eff") (pairp eb) (equal (car eb) "eff"))
+    (if (and (xa-gtyp-tag-p ea "eff") (xa-gtyp-tag-p eb "eff"))
       (if (xa-gtyp-eff-sub-p ea eb) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst))
       ;; Anything that is not a pair of definite effect sets (an unconstrained `nil`, an open
       ;; variable, a call-site placeholder) keeps the invariant, fail-closed path.
@@ -1354,8 +1278,8 @@
     nil
     (let* ((ra (car (car stk)))
            (re (cdr (car stk)))
-           (mk (if (or (and (pairp ra) (equal (car ra) "uv")) (and (pairp re) (equal (car re) "uv")))
-                 (cat (str (if (pairp ra) (nth 1 ra) ra)) (cat "|" (str (if (pairp re) (nth 1 re) re))))
+           (mk (if (or (xa-gtyp-tag-p ra "uv") (xa-gtyp-tag-p re "uv"))
+                 (xa-cat3 (str (if (pairp ra) (nth 1 ra) ra)) "|" (str (if (pairp re) (nth 1 re) re)))
                  nil))
            (dup (and (not (null mk)) (not (null (xa-sb-has-p mk seen)))))
            (seen (if (null mk) seen (xa-avl-put mk t seen)))
@@ -1366,7 +1290,7 @@
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         (dup (xa-gtyp-bot-sink-loop rem subst (+ n 1) seen))
         ((equal e "__err__")
-         (if (or (equal a "__err__") (and (pairp a) (equal (car a) "uv"))) (xa-gtyp-bot-sink-loop rem subst (+ n 1) seen) t))
+         (if (or (equal a "__err__") (xa-gtyp-tag-p a "uv")) (xa-gtyp-bot-sink-loop rem subst (+ n 1) seen) t))
         ((and (pairp e) (or (null a) (and (stringp a) (not (equal a "nil")) (not (equal a "__err__"))))
               (xa-gtyp-bot-pos-loop (list (cons e t)) subst 1 nil))
          t)
@@ -1432,7 +1356,7 @@
 ;; Tests for an unbound unification variable left by `xa-gtyp-deref`: inference may still bind it to any
 ;; type, a closed union included.
 (def xa-gtyp-open-uv-p (d)
-  (and (pairp d) (equal (car d) "uv")))
+  (xa-gtyp-tag-p d "uv"))
 
 ;; Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 ;; sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
@@ -1557,14 +1481,8 @@
            (if (pairp lits)
              (xa-gtyp-eff-opaque-p (xa-rev-prepend lits rem) subst st0 seen (+ n 1))
              t)))
-        ((or (equal (car t0) "or") (equal (car t0) "values"))
-         (xa-gtyp-eff-opaque-p (xa-rev-prepend (nth 1 t0) rem) subst st0 seen (+ n 1)))
-        ((equal (car t0) "?")
-         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) rem) subst st0 seen (+ n 1)))
-        ((equal (car t0) "u")
-         (xa-gtyp-eff-opaque-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst st0 seen (+ n 1)))
-        ((equal (car t0) "vn")
-         (xa-gtyp-eff-opaque-p (cons (nth 2 t0) rem) subst st0 seen (+ n 1)))
+        ((xa-str-in (car t0) "or" "values" "?" "u" "vn")
+         (xa-gtyp-eff-opaque-p (xa-gtyp-push-sub-kids t0 rem) subst st0 seen (+ n 1)))
         (t t)))))
 
 ;; Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
@@ -1605,7 +1523,7 @@
         (db (xa-gtyp-deref b subst)))
     (cond
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
-      ((and (pairp db) (equal (car db) "?")) (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
+      ((xa-gtyp-tag-p db "?") (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
       ((xa-sym-union-widen-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-air-wproof-facts-sub-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
@@ -1637,11 +1555,11 @@
           (cond
             ((or (null a) (null b)) (xa-gtyp-inv-eq-loop rem subst))
             ((or (equal a "__err__") (equal b "__err__")) (xa-gtyp-inv-eq-loop rem subst))
-            ((or (and (pairp a) (equal (car a) "uv")) (and (pairp b) (equal (car b) "uv")))
+            ((or (xa-gtyp-tag-p a "uv") (xa-gtyp-tag-p b "uv"))
              (xa-gtyp-inv-eq-loop rem subst))
             ((and (not (null (get subst " ?spid_rechk")))
                   (equal a "pid")
-                  (pairp b) (equal (car b) "g") (equal (nth 1 b) "pid"))
+                  (xa-gtyp-tag-p b "g") (equal (nth 1 b) "pid"))
              (xa-gtyp-inv-eq-loop rem subst))
             ((and (stringp a) (stringp b)) (if (equal a b) (xa-gtyp-inv-eq-loop rem subst) nil))
             ((or (null (pairp a)) (null (pairp b))) (if (equal a b) (xa-gtyp-inv-eq-loop rem subst) nil))
@@ -1852,7 +1770,7 @@
       (xa-gtyp-join-ev-args name (cdr xs) (cdr ys) (+ idx 1) subst
         (cons
           (if (and (xa-gtyp-eff-cov-at-p name idx subst)
-                (pairp da) (equal (car da) "eff") (pairp db) (equal (car db) "eff"))
+                (xa-gtyp-tag-p da "eff") (xa-gtyp-tag-p db "eff"))
             (xa-gtyp-join-eff da db)
             (car xs))
           acc)))))
@@ -1923,7 +1841,7 @@
            (b (car bs))
            (ad (xa-gtyp-deref a subst))
            (bd (xa-gtyp-deref b subst))
-           (effp (or (and (pairp ad) (equal (car ad) "eff")) (and (pairp bd) (equal (car bd) "eff"))))
+           (effp (or (xa-gtyp-tag-p ad "eff") (xa-gtyp-tag-p bd "eff")))
            (rem1 (cond
                    (effp (if (xa-gtyp-eff-cov-at-p name idx subst)
                            (cons (cons 'xa-gtyp-eff-cov (cons a b)) rem)
@@ -1963,7 +1881,7 @@
     (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
            (a (xa-gtyp-deref (car as) subst))
            (b (xa-gtyp-deref (car bs) subst))
-           (effp (and (pairp a) (equal (car a) "eff") (pairp b) (equal (car b) "eff"))))
+           (effp (and (xa-gtyp-tag-p a "eff") (xa-gtyp-tag-p b "eff"))))
       (if (and (or (eq m 'strict) (eq m 'contra))
                (null effp)
                (or (null (xa-gtyp-inv-eq-loop (list (cons a b)) subst))
@@ -2018,13 +1936,13 @@
   (let* ((subst (car dyn))
          (da (xa-gtyp-deref ta subst))
          (dk (xa-gtyp-deref tk subst))
-         (dk0 (if (and (pairp dk) (equal (car dk) "?")) (xa-gtyp-deref (nth 1 dk) subst) dk))
+         (dk0 (if (xa-gtyp-tag-p dk "?") (xa-gtyp-deref (nth 1 dk) subst) dk))
          (rk (xa-gtyp-tp-ref-kind da)))
     (cond
       ((and (not (null rk))
             (not (null dk0))
-            (not (and (pairp dk) (equal (car dk) "uv")))
-            (not (and (pairp dk0) (equal (car dk0) "tp")))
+            (not (xa-gtyp-tag-p dk "uv"))
+            (not (xa-gtyp-tag-p dk0 "tp"))
             (null (xa-gtyp-eff-cast-bad-p dk subst))
             (null (xa-gtyp-type-has-typed-pid-p dk subst)))
        (let ((ur (xa-gtyp-unify-one ta tk dyn)))
@@ -2075,7 +1993,7 @@
          ((and uvp (not (null (xa-sb-has-p key seen)))) (xa-gtyp-has-bot-loop (cdr stk) subst (+ n 1) seen))
          (uvp
           (let ((d (xa-gtyp-deref x subst)))
-            (xa-gtyp-has-bot-loop (if (and (pairp d) (equal (car d) "uv")) (cdr stk) (cons d (cdr stk))) subst (+ n 1)
+            (xa-gtyp-has-bot-loop (if (xa-gtyp-tag-p d "uv") (cdr stk) (cons d (cdr stk))) subst (+ n 1)
               (xa-avl-put key t seen))))
          (t (xa-gtyp-has-bot-loop s1 subst (+ n 1) seen)))))
     ((equal (car stk) "__err__") t)
@@ -2122,19 +2040,19 @@
       ((equal (car de) "?")
        (xa-gtyp-bot-fill-ev
          (cond
-           ((and (pairp da) (equal (car da) "?")) (nth 1 da))
+           ((xa-gtyp-tag-p da "?") (nth 1 da))
            ((equal da "nil") "__err__")
            (t da))
          (nth 1 de) subst (cons (list 1 (xa-nth-safe 2 de)) kstk) n1 cm))
       ((equal (car de) "fn")
        (xa-gtyp-bot-fill-ev
-         (if (and (pairp da) (equal (car da) "fn") (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 de))))
+         (if (and (xa-gtyp-tag-p da "fn") (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 de))))
            (nth 2 da)
            nil)
          (nth 2 de) subst (cons (list 2 (nth 1 de) (xa-gtyp-fn-eff de)) kstk) n1 cm))
       ((and (equal (car de) "values") (pairp (nth 1 de)))
        (let ((ts (nth 1 de))
-             (as (if (and (pairp da) (equal (car da) "values") (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 de))))
+             (as (if (and (xa-gtyp-tag-p da "values") (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 de))))
                    (nth 1 da)
                    nil)))
          (xa-gtyp-bot-fill-ev (car as) (car ts) subst (cons (list 3 nil (cdr as) (cdr ts) (xa-nth-safe 2 de)) kstk) n1 cm)))
@@ -2142,7 +2060,7 @@
        (xa-gtyp-bot-fill-ev
          (cond
            ((and (xa-gtyp-vn-p da) (equal (nth 1 da) (nth 1 de))) (nth 2 da))
-           ((and (pairp da) (equal (car da) "g") (equal (nth 1 da) "vec") (equal (xa-list-len (nth 2 da)) 1))
+           ((and (xa-gtyp-g-p da "vec") (equal (xa-list-len (nth 2 da)) 1))
             (car (nth 2 da)))
            (t nil))
          (nth 2 de) subst (cons (list 4 (nth 1 de) (nth 3 de) (xa-nth-safe 4 de)) kstk) n1 cm))
@@ -2243,7 +2161,7 @@
 ;; nullable `(? T)`, the only closed-union member with `de`'s constructor and name (nil when none or several), or `da`.
 (def xa-gtyp-bot-fill-same-head (de da subst)
   (cond
-    ((and (pairp da) (equal (car da) "?")) (xa-gtyp-bot-fill-same-head de (xa-gtyp-deref (nth 1 da) subst) subst))
+    ((xa-gtyp-tag-p da "?") (xa-gtyp-bot-fill-same-head de (xa-gtyp-deref (nth 1 da) subst) subst))
     ((xa-gtyp-or-p da) (xa-gtyp-bot-fill-or-member de (nth 1 da) subst nil))
     (t da)))
 
@@ -2312,7 +2230,7 @@
 ;; is not itself a bound variable, whose binding every alias on the chain shares.
 (def xa-gtyp-uv-chain-end (tp subst)
   (let ((v (get subst (xa-gtyp-uv-key (nth 1 tp)))))
-    (if (and (pairp v) (equal (car v) "uv") (pairp (cdr v)) (not (null (get subst (xa-gtyp-uv-key (nth 1 v))))))
+    (if (and (xa-gtyp-tag-p v "uv") (pairp (cdr v)) (not (null (get subst (xa-gtyp-uv-key (nth 1 v))))))
       (xa-gtyp-uv-chain-end v subst)
       tp)))
 
@@ -2321,12 +2239,12 @@
 ;; `"__het__"` nor an open variable): the variable is then narrowed to the receiver's slot types once the pair unifies
 ;; (`xa-gtyp-bot-rebind-push`), so a later value cannot refill a slot a receiver already constrained.
 (def xa-gtyp-bot-rebind-p (r to tb subst)
-  (and (pairp r) (equal (car r) "uv") (pairp (cdr r))
+  (and (xa-gtyp-tag-p r "uv") (pairp (cdr r))
     (not (null (get subst (xa-gtyp-uv-key (nth 1 r)))))
     (null (xa-gtyp-rigid-raw-p r subst))
     (not (null to)) (not (equal to "__err__")) (not (equal to "__het__"))
-    (not (and (pairp to) (equal (car to) "uv")))
-    (not (and (pairp tb) (equal (car tb) "uv")))
+    (not (xa-gtyp-tag-p to "uv"))
+    (not (xa-gtyp-tag-p tb "uv"))
     (xa-gtyp-has-bot-p tb subst)))
 
 ;; Queues the `'xa-gtyp-bot-rebind` marker below a pair (it runs once the pair unified) narrowing the actual-side
@@ -2338,7 +2256,7 @@
 ;; True when `h` is a heterogeneous vector literal type recording its per-slot types, which a tuple check reads as
 ;; exact slot claims (so an h-vec may only take in vectors whose slots satisfy them).
 (def xa-gtyp-het-vec-slots-p (h)
-  (and (pairp h) (equal (car h) "h") (equal (nth 1 h) "vec") (pairp (xa-nth-safe 2 h))))
+  (and (xa-gtyp-tag-p h "h") (equal (nth 1 h) "vec") (pairp (xa-nth-safe 2 h))))
 
 ;; Joins two optional function effect annotations (`nil` if either is unconstrained, else bitwise union of caps and union of evars).
 (def xa-gtyp-join-eff (e1 e2)
@@ -2351,10 +2269,10 @@
   (cond
     ((fx> n 64) nil)
     ((equal t0 "nil") el)
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "list")
+    ((and (xa-gtyp-tag-p t0 "g") (equal (nth 1 t0) "list")
           (fx= (xa-list-len (nth 2 t0)) 1) (equal (car (nth 2 t0)) el))
      el)
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pair")
+    ((and (xa-gtyp-tag-p t0 "g") (equal (nth 1 t0) "pair")
           (fx= (xa-list-len (nth 2 t0)) 2) (equal (nth 0 (nth 2 t0)) el))
      (xa-gtyp-proper-pair-elem-loop (nth 1 (nth 2 t0)) el (fx+ n 1)))
     (t nil)))
@@ -2364,12 +2282,12 @@
 (def xa-gtyp-join-nil-with (t0 strict-p)
   (cond
     ((or (equal t0 "nil") (equal t0 "bool") (equal t0 "list")) t0)
-    ((and (pairp t0) (equal (car t0) "?")) t0)
+    ((xa-gtyp-tag-p t0 "?") t0)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "h")) (equal (nth 1 t0) "list")) t0)
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pair") (equal (nth 1 (nth 2 t0)) "nil"))
+    ((and (xa-gtyp-g-p t0 "pair") (equal (nth 1 (nth 2 t0)) "nil"))
      (list "g" "list" (list (nth 0 (nth 2 t0)))))
     (strict-p (xa-gtyp-mk-opt t0))
-    ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pair")
+    ((and (xa-gtyp-tag-p t0 "g") (equal (nth 1 t0) "pair")
           (fx= (xa-list-len (nth 2 t0)) 2)
           (let ((el (nth 0 (nth 2 t0))))
             (and (not (null el)) (null (xa-gtyp-ja-p el)) (null (xa-gtyp-ea-p el))
@@ -2384,11 +2302,11 @@
         (db (xa-gtyp-deref tb subst)))
     (cond
       ((or (null da) (null db)) nil)
-      ((and (pairp db) (equal (car db) "?"))
+      ((xa-gtyp-tag-p db "?")
        (equal (xa-gtyp-resolve-eval da subst nil)
          (xa-gtyp-resolve-eval (nth 1 db) subst nil)))
-      ((and (pairp da) (equal (car da) "g") (equal (nth 1 da) "pair") (equal (xa-list-len (nth 2 da)) 2)
-            (pairp db) (equal (car db) "g") (equal (nth 1 db) "list") (equal (xa-list-len (nth 2 db)) 1))
+      ((and (xa-gtyp-g-p da "pair") (equal (xa-list-len (nth 2 da)) 2)
+            (xa-gtyp-tag-p db "g") (equal (nth 1 db) "list") (equal (xa-list-len (nth 2 db)) 1))
        (and (equal (xa-gtyp-resolve-eval (nth 0 (nth 2 da)) subst nil)
               (xa-gtyp-resolve-eval (car (nth 2 db)) subst nil))
          (equal (xa-gtyp-resolve-eval (nth 1 (nth 2 da)) subst nil)
@@ -2410,8 +2328,8 @@
 
 ;; True when `dl` is a `("g" "list" (E))` term and `dp` a `("g" "pair" (A B))` term.
 (def xa-gtyp-list-pair-shapes-p (dl dp)
-  (and (pairp dl) (equal (car dl) "g") (equal (nth 1 dl) "list") (equal (xa-list-len (nth 2 dl)) 1)
-    (pairp dp) (equal (car dp) "g") (equal (nth 1 dp) "pair") (equal (xa-list-len (nth 2 dp)) 2)))
+  (and (xa-gtyp-g-p dl "list") (equal (xa-list-len (nth 2 dl)) 1)
+    (xa-gtyp-tag-p dp "g") (equal (nth 1 dp) "pair") (equal (xa-list-len (nth 2 dp)) 2)))
 
 ;; `(dp . dyn)`, `dp` resolved, when the pair parameter type `dp` unifies into the list parameter type `dl`, else nil.
 (def xa-gtyp-meet-pair-fit (dp dl dyn)
@@ -2436,7 +2354,7 @@
          (xa-gtyp-meet-param-list (cdr p1) (cdr p2) dyn (cons db acc)))
         ((and (stringp db) (pairp da) (or (equal (car da) "g") (equal (car da) "m")) (xa-gtyp-gradual-compat-p da db))
          (xa-gtyp-meet-param-list (cdr p1) (cdr p2) dyn (cons da acc)))
-        ((not (null lp)) (xa-gtyp-meet-param-list (cdr p1) (cdr p2) (cdr lp) (cons (car lp) acc)))
+        (lp (xa-gtyp-meet-param-list (cdr p1) (cdr p2) (cdr lp) (cons (car lp) acc)))
         (t
          (let ((u1 (xa-gtyp-unify-one da db dyn)))
            (if (car u1)
@@ -2471,7 +2389,7 @@
 ;; Element term of a non-indexed vector partner (`(vec T)`), or the marker `'none` when the partner claims
 ;; nothing about its elements, so a join can tell "unknown element" from "different element".
 (def xa-gtyp-join-vn-other-elem (dother)
-  (if (and (pairp dother) (equal (car dother) "g") (equal (nth 1 dother) "vec")
+  (if (and (xa-gtyp-tag-p dother "g") (equal (nth 1 dother) "vec")
         (equal (xa-list-len (nth 2 dother)) 1))
     (car (nth 2 dother))
     'none))
@@ -2487,8 +2405,8 @@
       ((and (equal dother (nth 1 dv)) (equal dother "vec")) "vec")
       ((equal dother (nth 1 dv)) (xa-gtyp-mk-vn-k (nth 1 dv) (nth 2 dv) (nth 3 dv) 'inf))
       ((and (equal (nth 1 dv) "vec") (not (eq oe 'none)) (equal oe (nth 2 dv))) dother)
-      ((and (equal (nth 1 dv) "vec") (pairp dother) (equal (car dother) "g") (equal (nth 1 dother) "vec")) "vec")
-      ((and (equal (nth 1 dv) "vec") (pairp dother) (equal (car dother) "h") (equal (nth 1 dother) "vec")) "vec")
+      ((and (equal (nth 1 dv) "vec") (xa-gtyp-tag-p dother "g") (equal (nth 1 dother) "vec")) "vec")
+      ((and (equal (nth 1 dv) "vec") (xa-gtyp-tag-p dother "h") (equal (nth 1 dother) "vec")) "vec")
       (t nil))))
 
 ;; Drops the length index from a vector term, leaving the unindexed shape the sequence builtins match on,
