@@ -145,7 +145,14 @@
          ((and (eq (car ins) 'bl) (not (xav-a64-trap-lbl-p (xav-i1 ins)))) nil)
          (t (xav-a64-csp-pure-trap-p v (fx+ j 1) e)))))))
 
-(def- xav-a64-csp-cold-shape-err ((af vec) (v vec) (s i64) (e i64) (hs i64) (he i64) (lm map) (falls-p bool) (ok i64) (hm map)) -> (? str)
+;; True when instruction index `j` lies inside one of the `(s e)` ranges `rs`.
+(def- xav-a64-csp-in-ranges-p ((j i64) (rs list)) -> bool
+  (cond
+    ((null rs) nil)
+    ((and (fx>= j (nth 0 (car rs))) (fx< j (nth 1 (car rs)))) t)
+    (t (xav-a64-csp-in-ranges-p j (cdr rs)))))
+
+(def- xav-a64-csp-cold-shape-err ((af vec) (v vec) (s i64) (e i64) (hs i64) (he i64) (lm map) (falls-p bool) (ok i64) (hm map) (drs list)) -> (? str)
   (let* ((l0 (at v s))
          (lbl (if (eq (car l0) 'lbl) (xav-i1 l0) nil))
          (last (at v (fx- e 1)))
@@ -157,7 +164,8 @@
       ((not (xav-list-fold (lambda ((acc bool) j) -> bool (or acc (and (fx>= j hs) (fx< j he)))) nil refs))
        (cat "@" (str s) ": cold range is not entered from its owner's hot range"))
       ((and (not (and (eq (car last) 'brk) (fx<= (fx- e s) 7) (xav-a64-csp-pure-trap-p v (fx+ s 1) (fx- e 1))))
-            (not (xav-list-fold (lambda ((ok2 bool) j) -> bool (and ok2 (or (and (fx>= j hs) (fx< j he)) (and (fx>= j s) (fx< j e)))))
+            (not (xav-list-fold (lambda ((ok2 bool) j) -> bool
+                                  (and ok2 (or (and (fx>= j hs) (fx< j he)) (and (fx>= j s) (fx< j e)) (xav-a64-csp-in-ranges-p j drs))))
                    t refs)))
        (cat "@" (str s) ": cold range is entered from outside its owner"))
       ((eq (car last) 'brk) nil)
@@ -258,7 +266,7 @@
                        (t
                         (let ((hr (get-or hm k (list 0 s0 "main"))))
                           (xav-a64-csp-cold-shape-err af v (nth 0 r) (nth 1 r) (nth 0 hr) (nth 1 hr) lm
-                            (xav-a64-csp-dup-falls-p af ds (nth 1 r) k) k hm)))))
+                            (xav-a64-csp-dup-falls-p af ds (nth 1 r) k) k hm (get-or dm k nil))))))
                    nil
                    cm))
                (e4 (map-fold (lambda ((acc any) (k i64) rs) -> any
