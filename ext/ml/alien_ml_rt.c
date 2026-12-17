@@ -4662,6 +4662,40 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
             break;
         case 'S':
+            if (strcmp(verb, "SLOT_INFO") == 0) {
+                /* Host-side O(1) slot metadata query (zero GPU sync, safe during CUDA Graph capture).
+                 * Accepts 1..16 handles and returns space-separated "<dtype>:<numel>" pairs. */
+                char *stoks[17];
+                int n = split_ws(rest, stoks, 17);
+                if (n < 1 || n > 16) {
+                    send_err(fd, req_id, 0, "ERR_PARSE", "SLOT_INFO expects 1..16 handles");
+                    return true;
+                }
+                char out[512];
+                size_t pos = 0;
+                out[0] = '\0';
+                for (int i = 0; i < n; ++i) {
+                    uint64_t h = 0;
+                    if (!rt_parse_u64(stoks[i], &h)) {
+                        send_err(fd, req_id, 0, "ERR_PARSE", "SLOT_INFO: bad handle");
+                        return true;
+                    }
+                    RtSlot *sl = rt_lookup_handle(st, h);
+                    if (!sl) {
+                        send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "SLOT_INFO: stale handle");
+                        return true;
+                    }
+                    int w = snprintf(out + pos, sizeof(out) - pos, "%s%s:%" PRId64,
+                                     i ? " " : "", rt_dtype_name(sl->dtype), sl->numel);
+                    if (w < 0 || (size_t)w >= sizeof(out) - pos) {
+                        send_err(fd, req_id, 0, "ERR_INTERNAL", "SLOT_INFO: reply overflow");
+                        return true;
+                    }
+                    pos += (size_t)w;
+                }
+                send_ok(fd, req_id, out);
+                return true;
+            }
             if (strcmp(verb, "SYNC") == 0) {
                 if (st->is_cuda && !st->cu.is_capturing) {
                     char c_ec[64] = {0}, c_eb[256] = {0};

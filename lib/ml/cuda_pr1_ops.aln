@@ -1,0 +1,839 @@
+;;; lib/ml/cuda_pr1_ops.aln -- High-level CUDA GPU dispatch for PR #1 operations:
+;;;   * LT_GEMM_ACC (cuBLASLt beta=1.0 accumulating GEMM via ml.cuda_cublaslt)
+;;;   * Conv1D (SMEM-halo depthwise FP32 + im2col / cuBLASLt GEMM + 1D Winograd F(4,3) strict-IEEE FP32)
+;;;   * Conv2D (direct NCHW 1x1 strided-batched GEMM, direct NCHW 2x(8x8) Tensor Core 3x3 BF16,
+;;;             Winograd F(4x4,3x3) strict-IEEE FP32, and ViT patch-pack + cuBLASLt GEMM)
+;;;   * ConvTranspose2D (direct NCHW 3x3 BF16 with flipped weights + im2col/cuBLASLt FP32)
+;;;   * SDPA (zero-LSE causal BF16 D=64, zero-LSE full BF16 D=128, fused register-P additive-bias BF16 D=64,
+;;;           strict-IEEE FP32 zero-LSE causal D=64 with 0 .approx / 0 .ftz / 0 .tf32, and FlashAttention fwd)
+;;;   * Interleaved RoPE (BF16 & strict-IEEE FP32 128-bit vectorized, 64-bit byte addressing)
+;;;   * Pad-1D & Pad-2D (constant-0 BF16 & reflect FP32 128-bit FastDiv / SMEM-stitched)
+;;;
+;;; Every dispatcher validates shapes, dtypes, modes, alignments, CUDA gridDim bounds, AND live runtime
+;;; slot dtypes & element counts (via host-side SLOT_INFO, 0 GPU syncs, capture-safe) BEFORE enqueuing
+;;; any kernel, failing closed with (cons 'err msg) on every violation.
+
+(module ml.cuda_pr1_ops
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.cuda_cublaslt :as lt)
+  (import ml.cuda_flash_attn :as fa)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_pr1_ptx_elem :as pe)
+  (import ml.cuda_pr1_ptx_tc :as ptc)
+  (export Pr1Ctx make-pr1ctx pr1-ctx-init! pr1-ctx-free! pr1-check-no-alias
+          pr1-validate-rope pr1-validate-pad-1d pr1-validate-pad-2d
+          pr1-validate-conv1d-dw-f32 pr1-validate-conv1d-gemm pr1-validate-conv1d-k3-wino4-f32
+          pr1-validate-conv2d-1x1-bf16 pr1-validate-conv2d-3x3-bf16
+          pr1-validate-conv2d-patch-bf16 pr1-validate-conv2d-3x3-wino4-f32
+          pr1-validate-convt2d-gemm-f32 pr1-validate-sdpa-fwd
+          pr1-validate-sdpa-bias-bf16 pr1-validate-sdpa-full-bf16-d128
+          pr1-validate-sdpa-causal-f32-d64 pr1-validate-sdpa-causal-bf16-d64
+          pr1-rope-interleaved! pr1-pad-1d! pr1-pad-2d!
+          pr1-conv1d-dw-f32! pr1-conv1d-gemm-prepare! pr1-conv1d-gemm!
+          pr1-conv1d-k3-wino4-f32!
+          pr1-conv2d-1x1-bf16! pr1-conv2d-3x3-bf16!
+          pr1-conv2d-patch-bf16-prepare! pr1-conv2d-patch-bf16!
+          pr1-conv2d-3x3-wino4-f32!
+          pr1-convt2d-3x3-bf16! pr1-convt2d-gemm-f32-prepare! pr1-convt2d-gemm-f32!
+          pr1-sdpa-prepare! pr1-sdpa-fwd! pr1-sdpa-bias-bf16! pr1-sdpa-full-bf16-d128!
+          pr1-sdpa-causal-f32-d64! pr1-sdpa-causal-bf16-d64!)
+
+  ;; Loaded PTX kernel handles for all 31 PR #1 GPU operations (zero device slots owned by ctx).
+  (struct Pr1Ctx
+    (k-rope-bf16 i64) (k-rope-f32 i64)
+    (k-pad1d-bf16 i64) (k-pad1d-f32 i64)
+    (k-pad2d-bf16 i64) (k-pad2d-f32 i64)
+    (k-dw1d-f32 i64)
+    (k-im2c1d-bf16 i64) (k-im2c1d-f32 i64) (k-im2c2d-t-f32 i64) (k-patch-bf16 i64)
+    (k-tr-bf16 i64) (k-tr-f32 i64) (k-bias-bf16 i64) (k-bias-f32 i64)
+    (k-wpack-bf16 i64) (k-wflip-f32 i64) (k-wkci-bf16 i64) (k-wkci-f32 i64)
+    (k-conv3x3-bf16 i64)
+    (k-wino-filt i64) (k-wino-in i64) (k-wino-bgemm i64) (k-wino-out i64)
+    (k-wino1d-filt i64) (k-wino1d-in i64) (k-wino1d-out i64)
+    (k-sdpa-bias-bf16 i64) (k-sdpa-full-bf16-d128 i64)
+    (k-sdpa-causal-f32-d64 i64) (k-sdpa-causal-bf16-d64 i64))
+
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+  (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
+  (def- ok0 () -> (pair sym any) (cons 'ok 0))
+  (def- pow2? ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+  (def- i32-ok? ((n i64)) -> bool (and (fx>= n 1) (fx<= n 2147483647)))
+  (def- u32-ok? ((n i64)) -> bool (and (fx>= n 1) (fx<= n 4294967295)))
+  (def- gy-ok? ((n i64)) -> bool (and (fx>= n 1) (fx<= n 65535)))
+  ;; Checked positive fixnum products (returns -1 on non-positive input or 61-bit fixnum overflow).
+  (def- cmul ((a i64) (b i64)) -> i64
+    (if (or (fx<= a 0) (fx<= b 0) (fx> a (fx/ 1152921504606846975 b))) -1 (fx* a b)))
+  (def- cmul3 ((a i64) (b i64) (c i64)) -> i64 (cmul (cmul a b) c))
+  (def- cmul4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (cmul (cmul3 a b c) d))
+  (def- u32-mul? ((a i64) (b i64)) -> bool (let ((p (cmul a b))) (and (fx> p 0) (u32-ok? p))))
+  (def- i32-mul? ((a i64) (b i64)) -> bool (let ((p (cmul a b))) (and (fx> p 0) (i32-ok? p))))
+  (def- gy-mul? ((a i64) (b i64)) -> bool (let ((p (cmul a b))) (and (fx> p 0) (gy-ok? p))))
+  ;; Require FP32-representable positive finite scale so f32(scale) and f32(scale * log2(e)) never underflow to 0.
+  (def- scale-ok? ((sc f64)) -> bool
+    (and (or (f64> sc 1.0e-30) (f64= sc 1.0e-30))
+         (or (f64< sc 1.0e30) (f64= sc 1.0e30))))
+  (def- dt->str ((dt sym)) -> str
+    (cond
+      ((eq dt 'bf16) "bf16")
+      ((eq dt 'f32) "f32")
+      (t (symbol-to-string dt))))
+
+  ;; Membership check for tiny constant handle lists (<= 8 handles per op).
+  (def- mem-i64? ((h i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= h (car xs)) t)
+      (t (mem-i64? h (cdr xs)))))
+
+  ;; Rejects cross-stage or in-place buffer aliasing (written handle aliasing any read or other written handle).
+  (def pr1-check-no-alias ((op str) (reads (list i64)) (writes (list i64))) -> (pair sym any)
+    (cond
+      ((null writes) (ok0))
+      ((mem-i64? (car writes) reads)
+       (err (cat op ": written handle " (str (car writes)) " aliases an input handle")))
+      ((mem-i64? (car writes) (cdr writes))
+       (err (cat op ": duplicate written handle " (str (car writes)))))
+      (t (pr1-check-no-alias op reads (cdr writes)))))
+
+  ;; Returns #t if any (handle dt min-numel) spec carries a non-positive or overflowed minimum.
+  (def- bad-min-req? ((reqs (list any))) -> bool
+    (cond
+      ((null reqs) nil)
+      ((fx<= (nth 2 (car reqs)) 0) t)
+      (t (bad-min-req? (cdr reqs)))))
+
+  ;; Collects handle strings from (handle dt-str min-numel) triples.
+  (def- req-handles ((reqs (list any)) (acc (list str))) -> (list str)
+    (if (null reqs)
+      (reverse acc)
+      (req-handles (cdr reqs) (cons (str (nth 0 (car reqs))) acc))))
+
+  ;; Verifies parsed SLOT_INFO "<dtype>:<numel>" tokens against required (handle dt-str min-numel) specs.
+  (def- verify-slot-toks ((op str) (reqs (list any)) (toks (list str))) -> (pair sym any)
+    (cond
+      ((and (null reqs) (null toks)) (ok0))
+      ((or (null reqs) (null toks)) (err (cat op ": SLOT_INFO token count mismatch")))
+      (t
+       (let* ((rq (car reqs)) (h (nth 0 rq)) (exp-dt (nth 1 rq)) (min-n (nth 2 rq))
+              (parts (s/split-str (car toks) ":")))
+         (cond
+           ((fx<= min-n 0) (err (cat op ": slot " (str h) " required element count overflow")))
+           ((not (fx= (len parts) 2)) (err (cat op ": malformed SLOT_INFO token " (car toks))))
+           (t
+            (let ((act-dt (car parts)) (act-n (int (cadr parts))))
+              (cond
+                ((not (equal act-dt exp-dt))
+                 (err (cat op ": slot " (str h) " dtype mismatch (got " act-dt ", expected " exp-dt ")")))
+                ((fx< act-n min-n)
+                 (err (cat op ": slot " (str h) " undersized (got " (str act-n) ", need " (str min-n) ")")))
+                (t (verify-slot-toks op (cdr reqs) (cdr toks)))))))))))
+
+  ;; Queries runtime slot metadata via host-side SLOT_INFO (0 GPU syncs, capture-safe) before any kernel launch.
+  (def- check-slots! ((sess rt/RtSession) (op str) (reqs (list any))) -> (pair sym any) (!io !net !try)
+    (if (bad-min-req? reqs)
+      (err (cat op ": checked slot extent overflow or non-positive"))
+      (let* ((cmd (cat "V1 0 SLOT_INFO " (string-join (req-handles reqs nil) " ")))
+             (r (rt/rt-raw-rpc sess cmd)))
+        (if (eq (car r) 'err)
+          (err (cat op ": " (str (cdr r))))
+          (let* ((line (s/trim (str (cdr r))))
+                 (toks (s/split-ws line)))
+            (if (or (fx< (len toks) 3) (not (equal (car toks) "OK")))
+              (err (cat op ": SLOT_INFO failed: " line))
+              (verify-slot-toks op reqs (cdr (cdr toks)))))))))
+
+  ;; Validates pr1-rope-interleaved! arguments (strictly bf16 pow2 D in [8, 2048] or f32 pow2 D >= 4, gridDim safe).
+  (def pr1-validate-rope ((dt sym) (b i64) (s i64) (h i64) (d i64)) -> (pair sym any)
+    (cond
+      ((or (fx<= b 0) (fx<= s 0) (fx<= h 0) (fx<= d 0) (fx<= (cmul4 b s h d) 0))
+       (err "pr1-rope: dims must be positive without overflow"))
+      ((eq dt 'bf16)
+       (if (and (pow2? d) (fx>= d 8) (fx<= d 2048) (i32-ok? s) (gy-ok? b) (i32-mul? h (fx/ d 8)))
+         (ok0)
+         (err "pr1-rope bf16: requires pow2 D in [8,2048], B<=65535, S/H*(D/8) in i32")))
+      ((eq dt 'f32)
+       (if (and (pow2? d) (fx>= d 4) (u32-ok? d) (i32-mul? b s) (i32-mul? h (fx/ d 4)))
+         (ok0)
+         (err "pr1-rope f32: requires pow2 D >= 4 and B*S, H*(D/4) in i32")))
+      (t (err "pr1-rope: unsupported dtype (expected 'bf16 or 'f32)"))))
+
+  ;; Validates pr1-pad-1d! arguments (strict (dt, mode) pairs, alignment, u32/s32 length, FastDiv & gridDim bounds).
+  (def pr1-validate-pad-1d ((dt sym) (mode sym) (rows i64) (l i64) (pl i64) (pr i64)) -> (pair sym any)
+    (if (or (fx<= rows 0) (fx<= l 0) (fx< pl 0) (fx< pr 0)
+            (fx> l 4294967295) (fx> pl 4294967295) (fx> pr 4294967295))
+      (err "pr1-pad-1d: invalid dims or negative/overflowing pad")
+      (let ((lout (fx+ l (fx+ pl pr))))
+        (cond
+          ((or (not (u32-ok? lout)) (fx<= (cmul rows lout) 0))
+           (err "pr1-pad-1d: Lout or rows*Lout exceeds u32/fixnum bounds"))
+          ((and (eq dt 'bf16) (eq mode 'constant))
+           (let ((nw (fx/ lout 8)))
+             (if (and (fx= (fxand l 7) 0) (fx= (fxand pl 7) 0) (fx= (fxand lout 7) 0)
+                      (i32-ok? nw) (u32-mul? rows nw) (i32-ok? (cdiv (cmul rows nw) 256)))
+               (ok0)
+               (err "pr1-pad-1d bf16 constant: requires L/pl/Lout % 8 == 0 within u32/grid bounds"))))
+          ((and (eq dt 'f32) (eq mode 'reflect))
+           (let ((nw (fx/ lout 4)))
+             (if (and (fx> l 1) (fx< pl l) (fx< pr l)
+                      (i32-ok? lout) (i32-ok? (fx- (fx+ l pr) 1))
+                      (fx= (fxand l 3) 0) (fx= (fxand pl 3) 0) (fx= (fxand lout 3) 0)
+                      (i32-ok? nw) (u32-mul? rows nw) (i32-ok? (cdiv (cmul rows nw) 256)))
+               (ok0)
+               (err "pr1-pad-1d f32 reflect: requires L>1, pl<L, pr<L, L+pr-1<=i32_max, and L/pl/Lout % 4 == 0"))))
+          (t (err "pr1-pad-1d: unsupported (dt, mode) pair (expected bf16+constant or f32+reflect)"))))))
+
+  ;; Validates pr1-pad-2d! arguments (strict (dt, mode) pairs, SMEM, alignment, reflect s32, gridDim & u32 bounds).
+  (def pr1-validate-pad-2d ((dt sym) (mode sym) (bc i64) (h i64) (w i64) (ph i64) (pw i64)) -> (pair sym any)
+    (if (or (fx<= bc 0) (fx<= h 0) (fx<= w 0) (fx< ph 0) (fx< pw 0)
+            (fx> h 4294967295) (fx> w 4294967295) (fx> ph 2147483647) (fx> pw 2147483647))
+      (err "pr1-pad-2d: invalid dims or negative/overflowing pad")
+      (let ((ho (fx+ h (fx* 2 ph)))
+            (wo (fx+ w (fx* 2 pw))))
+        (cond
+          ((or (not (u32-ok? ho)) (not (u32-ok? wo)) (fx<= (cmul3 bc ho wo) 0))
+           (err "pr1-pad-2d: Ho/Wo or BC*Ho*Wo exceeds bounds"))
+          ((and (eq dt 'bf16) (eq mode 'constant))
+           (if (and (fx<= wo 128) (fx= (fxand w 7) 0) (fx= (fxand pw 3) 0) (fx= (fxand wo 7) 0)
+                    (gy-ok? bc) (i32-ok? (cdiv ho 16)) (i32-mul? bc ho))
+             (ok0)
+             (err "pr1-pad-2d bf16 constant: requires Wo<=128, W%8==0, pw%4==0, BC<=65535, BC*Ho in i32")))
+          ((and (eq dt 'f32) (eq mode 'reflect))
+           (let ((nw4 (fx/ wo 4)))
+             (if (and (fx> h 1) (fx> w 1) (fx< ph h) (fx< pw w)
+                      (i32-ok? (fx- (fx+ h ph) 1)) (i32-ok? (fx- (fx+ w pw) 1))
+                      (fx= (fxand w 3) 0) (fx= (fxand pw 3) 0) (fx= (fxand wo 3) 0)
+                      (i32-ok? nw4) (i32-ok? ho) (u32-mul? (cmul bc ho) nw4)
+                      (i32-ok? (cdiv (cmul (cmul bc ho) nw4) 256)))
+               (ok0)
+               (err "pr1-pad-2d f32 reflect: requires H/W>1, ph<H, pw<W, H+ph-1/W+pw-1<=i32_max, W/pw/Wo % 4 == 0"))))
+          (t (err "pr1-pad-2d: unsupported (dt, mode) pair (expected bf16+constant or f32+reflect)"))))))
+
+  ;; Validates pr1-conv1d-dw-f32! arguments (SMEM halo K <= 64, L + 2*pad <= u32_max, Lo > 0, gridDim.y = B*C <= 65535).
+  (def pr1-validate-conv1d-dw-f32 ((bs i64) (c i64) (l i64) (k i64) (pad i64)) -> (pair sym any)
+    (if (or (fx<= bs 0) (fx<= c 0) (fx<= l 0) (fx< k 1) (fx> k 64) (fx< pad 0)
+            (fx> pad 2147483647) (fx> l (fx- 4294967295 (fx* 2 pad))))
+      (err "pr1-conv1d-dw-f32: requires positive dims, 1<=K<=64, pad>=0, and L+2*pad<=u32_max")
+      (let ((lo (fx+ (fx- (fx+ l (fx* 2 pad)) k) 1)))
+        (if (and (u32-ok? lo) (gy-mul? bs c) (i32-ok? (cdiv lo 256))
+                 (fx> (cmul3 bs c l) 0) (fx> (cmul3 bs c lo) 0))
+          (ok0)
+          (err "pr1-conv1d-dw-f32: Lo/gridDim/extent out of bounds")))))
+
+  ;; Validates pr1-conv1d-gemm! arguments (SMEM <= 73, stride in {1,2}, bf16 Ci%2==0, u32 intermediate & gridDim bounds).
+  (def pr1-validate-conv1d-gemm ((dt sym) (bs i64) (ci i64) (co i64) (l i64) (k i64) (st i64) (pad i64))
+    -> (pair sym any)
+    (cond
+      ((not (or (eq dt 'bf16) (eq dt 'f32))) (err "pr1-conv1d-gemm: dtype must be 'bf16 or 'f32"))
+      ((or (fx<= bs 0) (fx<= ci 0) (fx<= co 0) (fx<= l 0) (fx< k 1) (fx< pad 0)
+           (fx< st 1) (fx> st 2) (fx> pad 2147483647) (fx> l (fx- 4294967295 (fx* 2 pad)))
+           (fx> (fx- (fx+ (fx* 32 st) k) 1) 73))
+       (err "pr1-conv1d-gemm: invalid dims/stride/pad or 32*stride+K-1 > 73"))
+      (t
+       (let ((lo (fx+ (fx/ (fx- (fx+ l (fx* 2 pad)) k) st) 1)))
+         (cond
+           ((not (u32-ok? lo)) (err "pr1-conv1d-gemm: Lo must be in u32"))
+           ((and (eq dt 'bf16) (not (fx= (fxand ci 1) 0)))
+            (err "pr1-conv1d-gemm bf16: requires Ci % 2 == 0"))
+           ((not (and (gy-ok? bs) (gy-ok? co) (gy-ok? (cdiv ci 32)) (gy-ok? (cdiv co 32))
+                      (i32-ok? (cdiv lo 32)) (i32-ok? co) (i32-mul? bs lo) (i32-mul? ci k)
+                      (u32-mul? co (cmul ci k)) (u32-mul? bs ci) (u32-mul? bs co)
+                      (fx> (cmul3 bs ci l) 0) (fx> (cmul (cmul bs lo) (cmul ci k)) 0)
+                      (fx> (cmul (cmul bs lo) co) 0)))
+            (err "pr1-conv1d-gemm: exceeds CUDA gridDim or u32/i32 kernel index bounds"))
+           (t (ok0)))))))
+
+  ;; Validates pr1-conv1d-k3-wino4-f32! arguments (K=3, stride=1, pad=1, L >= 4 and L % 4 == 0, u32/i32 & gridDim bounds).
+  (def pr1-validate-conv1d-k3-wino4-f32 ((bs i64) (ci i64) (co i64) (l i64)) -> (pair sym any)
+    (if (or (fx<= bs 0) (fx<= ci 0) (fx<= co 0) (fx< l 4) (not (u32-ok? l)) (not (fx= (fxand l 3) 0)))
+      (err "pr1-conv1d-k3-wino4-f32: requires positive B/Ci/Co and L>=4 with L%4==0 in u32")
+      (let ((p (cmul bs (cdiv l 4))))
+        (if (and (gy-ok? ci) (gy-ok? co) (i32-ok? p)
+                 (u32-mul? co ci) (u32-mul? bs ci) (u32-mul? bs co)
+                 (u32-mul? ci p) (u32-mul? co p)
+                 (fx> (cmul3 6 ci p) 0) (fx> (cmul3 6 co p) 0)
+                 (fx> (cmul3 bs ci l) 0) (fx> (cmul3 bs co l) 0))
+          (ok0)
+          (err "pr1-conv1d-k3-wino4-f32: exceeds u32/i32 intermediate or gridDim bounds")))))
+
+  ;; Validates pr1-conv2d-1x1-bf16! arguments ((H*W) % 8 == 0, gridDim.y = B*Co <= 65535, checked extents).
+  (def pr1-validate-conv2d-1x1-bf16 ((bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any)
+    (if (and (fx> bs 0) (fx> ci 0) (fx> co 0) (fx> h 0) (fx> wd 0)
+             (i32-ok? ci) (i32-ok? co) (i32-mul? h wd) (fx= (fxand (cmul h wd) 7) 0)
+             (gy-mul? bs co) (u32-mul? bs ci)
+             (fx> (cmul3 bs ci (cmul h wd)) 0) (fx> (cmul3 bs co (cmul h wd)) 0))
+      (ok0)
+      (err "pr1-conv2d-1x1-bf16: requires positive dims, (H*W)%8==0 in i32, B*Co<=65535, B*Ci in u32")))
+
+  ;; Validates pr1-conv2d-3x3-bf16! and pr1-convt2d-3x3-bf16! arguments (H<=u32_max-7, H*W/Co*Ci*9 in u32, grid bounds).
+  (def pr1-validate-conv2d-3x3-bf16 ((bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any)
+    (if (and (fx> bs 0) (fx>= ci 32) (fx= (fxand ci 31) 0)
+             (fx>= co 128) (fx= (fxand co 127) 0) (gy-ok? (fx/ co 128))
+             (u32-ok? h) (fx<= h 4294967288) (u32-ok? wd) (fx>= wd 8) (fx= (fxand wd 7) 0)
+             (u32-mul? h wd) (u32-mul? co (cmul ci 9)) (u32-mul? bs ci) (u32-mul? bs co)
+             (i32-mul? bs (cmul (cdiv h 8) (cdiv wd 8)))
+             (fx> (cmul4 bs ci h wd) 0) (fx> (cmul4 bs co h wd) 0))
+      (ok0)
+      (err "pr1-conv2d-3x3-bf16: requires Co%128==0, Ci%32==0, H<=u32_max-7, W%8==0, H*W & Co*Ci*9 in u32")))
+
+  ;; Validates pr1-conv2d-patch-bf16! arguments (exact patch divisibility, GEMM M/N/K in i32, u32 & gridDim bounds).
+  (def pr1-validate-conv2d-patch-bf16 ((bs i64) (ci i64) (co i64) (h i64) (wd i64) (p i64)) -> (pair sym any)
+    (if (or (fx<= bs 0) (fx<= ci 0) (fx<= co 0) (fx<= p 0) (not (u32-ok? h)) (not (u32-ok? wd))
+            (fx< h p) (fx< wd p) (not (fx= (fxmod h p) 0)) (not (fx= (fxmod wd p) 0)))
+      (err "pr1-conv2d-patch-bf16: requires positive dims, H%P==0, W%P==0 within u32")
+      (let* ((ho (fx/ h p)) (wo (fx/ wd p)) (m (cmul3 bs ho wo)) (kg (cmul3 ci p p)))
+        (if (and (gy-ok? bs) (gy-ok? (cdiv co 32)) (i32-ok? m) (i32-ok? co) (i32-ok? kg)
+                 (u32-mul? (cmul bs ci) h) (u32-mul? bs co) (u32-mul? co kg)
+                 (gy-mul? bs (cmul ho wo))
+                 (fx> (cmul4 bs ci h wd) 0) (fx> (cmul m kg) 0) (fx> (cmul m co) 0))
+          (ok0)
+          (err "pr1-conv2d-patch-bf16: exceeds GEMM i32, u32 intermediate, or gridDim bounds")))))
+
+  ;; Validates pr1-conv2d-3x3-wino4-f32! arguments (Ci=Co=64, H<=u32_max-3, W%4==0, B*Ci in u32, P%4==0 in i32).
+  (def pr1-validate-conv2d-3x3-wino4-f32 ((bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any)
+    (if (or (fx<= bs 0) (not (fx= ci 64)) (not (fx= co 64))
+            (not (u32-ok? h)) (fx> h 4294967292) (not (u32-ok? wd)) (not (fx= (fxand wd 3) 0)))
+      (err "pr1-conv2d-3x3-wino4-f32: requires B>0, Ci==64, Co==64, H<=u32_max-3, W%4==0")
+      (let* ((nh (cdiv h 4)) (nw (cdiv wd 4)) (p (cmul bs (cmul nh nw))))
+        (if (and (u32-mul? bs ci) (i32-ok? p) (fx= (fxand p 3) 0)
+                 (fx> (cmul4 bs ci h wd) 0) (fx> (cmul3 36 ci p) 0))
+          (ok0)
+          (err "pr1-conv2d-3x3-wino4-f32: B*Ci in u32, tile count P%4==0 in i32, and checked extents required")))))
+
+  ;; Validates pr1-convt2d-gemm-f32! arguments (stride=1, ph<kh, pw<kw, SMEM Wo+Kw-1<=73, GEMM M/N/K in i32, Co*Ci*Kh*Kw in u32).
+  (def pr1-validate-convt2d-gemm-f32 ((bs i64) (ci i64) (co i64) (h i64) (wd i64)
+                                      (kh i64) (kw i64) (ph i64) (pw i64)) -> (pair sym any)
+    (if (or (fx<= bs 0) (fx<= ci 0) (fx<= co 0) (not (u32-ok? h)) (not (u32-ok? wd))
+            (fx< kh 1) (fx< kw 1) (fx> kh 73) (fx> kw 73)
+            (fx< ph 0) (fx>= ph kh) (fx< pw 0) (fx>= pw kw))
+      (err "pr1-convt2d-gemm-f32: invalid dims/kernel or ph>=kh / pw>=kw")
+      (let* ((ho (fx+ (fx- (fx+ h kh) 1) (fx* -2 ph)))
+             (wo (fx+ (fx- (fx+ wd kw) 1) (fx* -2 pw)))
+             (m (cmul3 bs ho wo))
+             (kg (cmul3 ci kh kw)))
+        (if (and (u32-ok? ho) (u32-ok? wo) (fx<= (fx- (fx+ wo kw) 1) 73)
+                 (gy-ok? bs) (gy-ok? (cdiv ci 32)) (gy-ok? (cdiv co 32))
+                 (i32-ok? ho) (i32-ok? m) (i32-ok? co) (i32-ok? kg)
+                 (i32-mul? (cmul bs ci) h)
+                 (u32-mul? bs ci) (u32-mul? bs co) (u32-mul? co kg)
+                 (fx> (cmul4 bs ci h wd) 0) (fx> (cmul m kg) 0) (fx> (cmul m co) 0))
+          (ok0)
+          (err "pr1-convt2d-gemm-f32: exceeds SMEM (Wo+Kw-1<=73), GEMM i32, gridDim, or Co*Ci*Kh*Kw u32 bounds")))))
+
+  ;; Validates pr1-sdpa-fwd! arguments.
+  (def pr1-validate-sdpa-fwd ((b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (scale f64)) -> (pair sym any)
+    (if (and (fx> b 0) (fx> hq 0) (fx> hkv 0) (fx= (fxmod hq hkv) 0)
+             (fx> sq 0) (fx> sk 0) (fx> d 0) (scale-ok? scale)
+             (fx> (cmul4 b hq sq d) 0) (fx> (cmul4 b hkv sk d) 0))
+      (ok0)
+      (err "pr1-sdpa-fwd: requires positive dims with Hq%Hkv==0 and FP32-safe scale in [1e-30, 1e30]")))
+
+  ;; Validates pr1-sdpa-bias-bf16! arguments (D=64, Sq/Sk multiples of 64, H*Sq in u32, FP32-safe scale, gridDim bounds).
+  (def pr1-validate-sdpa-bias-bf16 ((b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any)
+    (if (and (fx> b 0) (fx> h 0) (fx>= sq 64) (u32-ok? sq) (fx= (fxand sq 63) 0)
+             (fx>= sk 64) (u32-ok? sk) (fx= (fxand sk 63) 0) (scale-ok? scale)
+             (i32-mul? b h) (u32-mul? h sq) (gy-ok? (fx/ sq 64))
+             (fx> (cmul4 b h sq 64) 0) (fx> (cmul4 b h sk 64) 0) (fx> (cmul3 h sq sk) 0))
+      (ok0)
+      (err "pr1-sdpa-bias-bf16: requires B>0, H>0, Sq/Sk>=64 (%64==0), H*Sq in u32, scale in [1e-30,1e30]")))
+
+  ;; Validates pr1-sdpa-full-bf16-d128! arguments (D=128, Sq/Sk multiples of 64, FP32-safe scale, gridDim bounds).
+  (def pr1-validate-sdpa-full-bf16-d128 ((b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any)
+    (if (and (fx> b 0) (fx> h 0) (fx>= sq 64) (u32-ok? sq) (fx= (fxand sq 63) 0)
+             (fx>= sk 64) (u32-ok? sk) (fx= (fxand sk 63) 0) (scale-ok? scale)
+             (i32-ok? (fx/ sq 64)) (gy-mul? b h)
+             (fx> (cmul4 b h sq 128) 0) (fx> (cmul4 b h sk 128) 0))
+      (ok0)
+      (err "pr1-sdpa-full-bf16-d128: requires B>0, H>0, Sq/Sk>=64 (%64==0), scale in [1e-30,1e30], B*H<=65535")))
+
+  ;; Validates pr1-sdpa-causal-f32-d64! arguments (D=64, S >= 64 and S % 64 == 0, FP32-safe scale, gridDim bounds).
+  (def pr1-validate-sdpa-causal-f32-d64 ((b i64) (h i64) (s i64) (scale f64)) -> (pair sym any)
+    (if (and (fx> b 0) (fx> h 0) (fx>= s 64) (u32-ok? s) (fx= (fxand s 63) 0) (scale-ok? scale)
+             (i32-mul? b h) (gy-ok? (fx/ s 64)) (fx> (cmul4 b h s 64) 0))
+      (ok0)
+      (err "pr1-sdpa-causal-f32-d64: requires B>0, H>0, S>=64 (%64==0), scale in [1e-30,1e30], grid bounds")))
+
+  ;; Validates pr1-sdpa-causal-bf16-d64! arguments (D=64, S >= 64 and S % 64 == 0, FP32-safe scale, gridDim bounds).
+  (def pr1-validate-sdpa-causal-bf16-d64 ((b i64) (h i64) (s i64) (scale f64)) -> (pair sym any)
+    (if (and (fx> b 0) (fx> h 0) (fx>= s 64) (u32-ok? s) (fx= (fxand s 63) 0) (scale-ok? scale)
+             (i32-mul? b h) (gy-ok? (fx/ s 64)) (fx> (cmul4 b h s 64) 0))
+      (ok0)
+      (err "pr1-sdpa-causal-bf16-d64: requires B>0, H>0, S>=64 (%64==0), scale in [1e-30,1e30], grid bounds")))
+
+  ;; Tail-recursively loads (name ptx bx) specs, stopping on first error.
+  (def- load-specs ((sess rt/RtSession) (specs (list any)) (acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null specs)
+      (cons 'ok (reverse acc))
+      (let* ((sp (car specs))
+             (rk (rt/rt-kernel-load-ptx sess (nth 0 sp) (nth 1 sp) (nth 2 sp))))
+        (if (eq (car rk) 'err) rk (load-specs sess (cdr specs) (cons (cdr rk) acc))))))
+
+  ;; Loads all 31 Pure-Alien PR #1 PTX kernels into sess (once per session, prior to CUDA Graph capture).
+  (def pr1-ctx-init! ((sess rt/RtSession)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((specs (list
+                    (list "pr1_rope_il_bf16" (pe/pr1-rope-il-bf16-ptx) 256)
+                    (list "pr1_rope_il_f32" (pe/pr1-rope-il-f32-ptx) 256)
+                    (list "pr1_pad1d_const_bf16" (pe/pr1-pad1d-const-bf16-ptx) 256)
+                    (list "pr1_pad1d_reflect_f32" (pe/pr1-pad1d-reflect-f32-ptx) 256)
+                    (list "pr1_pad2d_const_bf16" (pe/pr1-pad2d-const-bf16-ptx) 256)
+                    (list "pr1_pad2d_reflect_f32" (pe/pr1-pad2d-reflect-f32-ptx) 256)
+                    (list "pr1_conv1d_dw_f32" (pe/pr1-conv1d-dw-f32-ptx) 256)
+                    (list "pr1_im2col1d_bf16" (pe/pr1-im2col1d-bf16-ptx) 256)
+                    (list "pr1_im2col1d_f32" (pe/pr1-im2col1d-f32-ptx) 256)
+                    (list "pr1_im2col2d_t_f32" (pe/pr1-im2col2d-t-f32-ptx) 256)
+                    (list "pr1_patch_pack_bf16" (pe/pr1-patch-pack-bf16-ptx) 256)
+                    (list "pr1_nhwc_to_nchw_bias_bf16" (pe/pr1-nhwc-to-nchw-bias-bf16-ptx) 256)
+                    (list "pr1_nhwc_to_nchw_bias_f32" (pe/pr1-nhwc-to-nchw-bias-f32-ptx) 256)
+                    (list "pr1_bias_add_nchw_bf16" (pe/pr1-bias-add-nchw-bf16-ptx) 256)
+                    (list "pr1_bias_add_nchw_f32" (pe/pr1-bias-add-nchw-f32-ptx) 256)
+                    (list "pr1_wpack_3x3_bf16" (pe/pr1-wpack-3x3-bf16-ptx) 256)
+                    (list "pr1_wflip_2d_f32" (pe/pr1-wflip-2d-f32-ptx) 256)
+                    (list "pr1_w_to_kci_bf16" (pe/pr1-w-to-kci-bf16-ptx) 256)
+                    (list "pr1_w_to_kci_f32" (pe/pr1-w-to-kci-f32-ptx) 256)
+                    (list "pr1_conv2d_3x3_bf16" (ptc/pr1-conv2d-3x3-bf16-ptx) 256)
+                    (list "pr1_wino4_filter_f32" (ptc/pr1-wino4-filter-f32-ptx) 256)
+                    (list "pr1_wino4_input_f32" (ptc/pr1-wino4-input-f32-ptx) 256)
+                    (list "pr1_wino4_bgemm_f32_64" (ptc/pr1-wino4-bgemm-f32-64-ptx) 128)
+                    (list "pr1_wino4_output_f32" (ptc/pr1-wino4-output-f32-ptx) 256)
+                    (list "pr1_wino1d4_filt_f32" (ptc/pr1-wino1d4-filt-f32-ptx) 256)
+                    (list "pr1_wino1d4_in_f32" (ptc/pr1-wino1d4-in-f32-ptx) 256)
+                    (list "pr1_wino1d4_out_f32" (ptc/pr1-wino1d4-out-f32-ptx) 256)
+                    (list "pr1_sdpa_bias_bf16_d64" (ptc/pr1-sdpa-bias-bf16-d64-ptx) 128)
+                    (list "pr1_sdpa_full_bf16_d128" (ptc/pr1-sdpa-full-bf16-d128-ptx) 128)
+                    (list "pr1_sdpa_causal_f32_d64" (ptc/pr1-sdpa-causal-f32-d64-ptx) 128)
+                    (list "pr1_sdpa_causal_bf16_d64" (ptc/pr1-sdpa-causal-bf16-d64-ptx) 128)))
+           (r (load-specs sess specs nil)))
+      (if (eq (car r) 'err) r
+        ;; Linear O(n) sequential destructuring over the 31 loaded kernel IDs.
+        (let* ((s0 (cdr r)) (k0 (car s0)) (s1 (cdr s0)) (k1 (car s1)) (s2 (cdr s1)) (k2 (car s2))
+               (s3 (cdr s2)) (k3 (car s3)) (s4 (cdr s3)) (k4 (car s4)) (s5 (cdr s4)) (k5 (car s5))
+               (s6 (cdr s5)) (k6 (car s6)) (s7 (cdr s6)) (k7 (car s7)) (s8 (cdr s7)) (k8 (car s8))
+               (s9 (cdr s8)) (k9 (car s9)) (s10 (cdr s9)) (k10 (car s10)) (s11 (cdr s10)) (k11 (car s11))
+               (s12 (cdr s11)) (k12 (car s12)) (s13 (cdr s12)) (k13 (car s13)) (s14 (cdr s13)) (k14 (car s14))
+               (s15 (cdr s14)) (k15 (car s15)) (s16 (cdr s15)) (k16 (car s16)) (s17 (cdr s16)) (k17 (car s17))
+               (s18 (cdr s17)) (k18 (car s18)) (s19 (cdr s18)) (k19 (car s19)) (s20 (cdr s19)) (k20 (car s20))
+               (s21 (cdr s20)) (k21 (car s21)) (s22 (cdr s21)) (k22 (car s22)) (s23 (cdr s22)) (k23 (car s23))
+               (s24 (cdr s23)) (k24 (car s24)) (s25 (cdr s24)) (k25 (car s25)) (s26 (cdr s25)) (k26 (car s26))
+               (s27 (cdr s26)) (k27 (car s27)) (s28 (cdr s27)) (k28 (car s28)) (s29 (cdr s28)) (k29 (car s29))
+               (s30 (cdr s29)) (k30 (car s30)))
+          (cons 'ok (make-pr1ctx k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+                            k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30))))))
+
+  ;; No-op destructor (Pr1Ctx owns zero device slots; kernel modules live with sess).
+  (def pr1-ctx-free! ((ctx Pr1Ctx)) -> (pair sym any)
+    (let ((_ ctx)) (cons 'ok "")))
+
+  ;; Interleaved RoPE on GPU: x[B,S,H,D], cos[S,D/2], sin[S,D/2] -> y[B,S,H,D] (dt in {'bf16, 'f32}).
+  (def pr1-rope-interleaved! ((sess rt/RtSession) (ctx Pr1Ctx) (dt sym)
+                              (x i64) (cos i64) (sin i64) (y i64)
+                              (b i64) (s i64) (h i64) (d i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-rope dt b s h d)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-rope" (list x cos sin) (list y))))
+          (if (eq (car al) 'err) al
+            (let* ((dts (dt->str dt)) (nx (cmul4 b s h d)) (nc (cmul s (fx/ d 2)))
+                   (sc (check-slots! sess "pr1-rope" (list (list x dts nx) (list cos dts nc)
+                                                           (list sin dts nc) (list y dts nx)))))
+              (if (eq (car sc) 'err) sc
+                (let ((bf16-p (eq dt 'bf16)))
+                  (rt/rt-kernel-launch sess (if bf16-p (pr1ctx-k-rope-bf16 ctx) (pr1ctx-k-rope-f32 ctx))
+                    (if bf16-p (list s b 1) (list (fx* b s) 1 1)) '(256 1 1) nil
+                    (list (list 'r dt x) (list 'r dt cos) (list 'r dt sin) (list 'w dt y)
+                          (list 's 'u32 s) (list 's 'u32 h) (list 's 'u32 d)))))))))))
+
+  ;; 1D Pad on GPU: x[R, L] -> y[R, L + pl + pr] (mode 'constant with bf16, or 'reflect with f32).
+  (def pr1-pad-1d! ((sess rt/RtSession) (ctx Pr1Ctx) (dt sym) (mode sym)
+                    (x i64) (y i64) (rows i64) (l i64) (pl i64) (pr i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-pad-1d dt mode rows l pl pr)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-pad-1d" (list x) (list y))))
+          (if (eq (car al) 'err) al
+            (let* ((lout (fx+ l (fx+ pl pr))) (dts (dt->str dt))
+                   (sc (check-slots! sess "pr1-pad-1d" (list (list x dts (cmul rows l)) (list y dts (cmul rows lout))))))
+              (if (eq (car sc) 'err) sc
+                (let* ((bf16-p (eq dt 'bf16))
+                       (nw (if bf16-p (fx/ lout 8) (fx/ lout 4)))
+                       (tot (fx* rows nw))
+                       (fd (pe/pr1-fast-div-params nw))
+                       (kid (if bf16-p (pr1ctx-k-pad1d-bf16 ctx) (pr1ctx-k-pad1d-f32 ctx))))
+                  (rt/rt-kernel-launch sess kid (list (cdiv tot 256) 1 1) '(256 1 1) nil
+                    (list (list 'r dt x) (list 'w dt y)
+                          (list 's 'u32 tot) (list 's 'u32 l) (list 's 'u32 pl)
+                          (list 's 'u32 (nth 0 fd)) (list 's 'u32 (nth 1 fd)) (list 's 'u32 (nth 2 fd))))))))))))
+
+  ;; 2D Pad on GPU: x[BC, H, W] -> y[BC, H+2*ph, W+2*pw] (mode 'constant bf16 or 'reflect f32).
+  (def pr1-pad-2d! ((sess rt/RtSession) (ctx Pr1Ctx) (dt sym) (mode sym)
+                    (x i64) (y i64) (bc i64) (h i64) (w i64) (ph i64) (pw i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-pad-2d dt mode bc h w ph pw)))
+      (if (eq (car chk) 'err)
+        chk
+        (let ((al (pr1-check-no-alias "pr1-pad-2d" (list x) (list y))))
+          (if (eq (car al) 'err)
+            al
+            (let* ((ho (fx+ h (fx* 2 ph)))
+                   (wo (fx+ w (fx* 2 pw)))
+                   (dts (dt->str dt))
+                   (sc (check-slots! sess "pr1-pad-2d"
+                         (list (list x dts (cmul3 bc h w)) (list y dts (cmul3 bc ho wo))))))
+              (cond
+                ((eq (car sc) 'err) sc)
+                ((eq dt 'bf16)
+                 (rt/rt-kernel-launch sess (pr1ctx-k-pad2d-bf16 ctx) (list (cdiv ho 16) bc 1) '(256 1 1) nil
+                   (list (list 'r 'bf16 x) (list 'w 'bf16 y)
+                         (list 's 'u32 h) (list 's 'u32 w) (list 's 'u32 ph) (list 's 'u32 pw)
+                         (list 's 'u32 ho) (list 's 'u32 wo))))
+                (t
+                 (let* ((nw4 (fx/ wo 4)) (tot (fx* (fx* bc ho) nw4))
+                        (fw (pe/pr1-fast-div-params nw4)) (fh (pe/pr1-fast-div-params ho)))
+                   (rt/rt-kernel-launch sess (pr1ctx-k-pad2d-f32 ctx) (list (cdiv tot 256) 1 1) '(256 1 1) nil
+                     (list (list 'r 'f32 x) (list 'w 'f32 y)
+                           (list 's 'u32 tot) (list 's 'u32 h) (list 's 'u32 w) (list 's 'u32 ph) (list 's 'u32 pw)
+                           (list 's 'u32 (nth 0 fw)) (list 's 'u32 (nth 1 fw)) (list 's 'u32 (nth 2 fw))
+                           (list 's 'u32 (nth 0 fh)) (list 's 'u32 (nth 1 fh)) (list 's 'u32 (nth 2 fh)))))))))))))
+
+  ;; Depthwise Conv1D FP32 + bias on GPU: x[B,C,L], w[C,1,K], b[C] -> y[B,C,Lo] (stride=1).
+  (def pr1-conv1d-dw-f32! ((sess rt/RtSession) (ctx Pr1Ctx) (x i64) (w i64) (b i64) (y i64)
+                           (bs i64) (c i64) (l i64) (k i64) (pad i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv1d-dw-f32 bs c l k pad)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv1d-dw" (list x w b) (list y))))
+          (if (eq (car al) 'err) al
+            (let* ((lo (fx+ (fx- (fx+ l (fx* 2 pad)) k) 1))
+                   (sc (check-slots! sess "pr1-conv1d-dw"
+                         (list (list x "f32" (cmul3 bs c l)) (list w "f32" (cmul c k))
+                               (list b "f32" c) (list y "f32" (cmul3 bs c lo))))))
+              (if (eq (car sc) 'err) sc
+                (rt/rt-kernel-launch sess (pr1ctx-k-dw1d-f32 ctx) (list (cdiv lo 256) (fx* bs c) 1) '(256 1 1) nil
+                  (list (list 'r 'f32 x) (list 'r 'f32 w) (list 'r 'f32 b) (list 'w 'f32 y)
+                        (list 's 'u32 c) (list 's 'u32 l) (list 's 'u32 k) (list 's 'u32 pad) (list 's 'u32 lo))))))))))
+
+  ;; Prepares cuBLASLt plan for im2col Conv1D (run before CUDA Graph capture; validates GEMM M/N/K in i32).
+  (def pr1-conv1d-gemm-prepare! ((sess rt/RtSession) (col i64) (w i64) (ym i64)
+                                 (bs i64) (ci i64) (co i64) (lo i64) (k i64)) -> (pair sym any) (!io !net !try)
+    (let* ((m (cmul bs lo)) (kg (cmul ci k))
+           (al (pr1-check-no-alias "pr1-conv1d-gemm-prepare" (list col w) (list ym))))
+      (cond
+        ((not (and (i32-ok? m) (i32-ok? co) (i32-ok? kg)))
+         (err "pr1-conv1d-gemm-prepare: GEMM M/N/K must be positive within i32"))
+        ((eq (car al) 'err) al)
+        (t (lt/lt-gemm-prepare! sess "none" col w ym m co kg nil t 0 0)))))
+
+  ;; Dense Conv1D via 32x32 SMEM-tiled coalesced im2col + w_to_kci + cuBLASLt GEMM + fused transpose-bias.
+  (def pr1-conv1d-gemm! ((sess rt/RtSession) (ctx Pr1Ctx) (dt sym)
+                         (x i64) (w i64) (wp i64) (bias i64) (col i64) (ym i64) (y i64)
+                         (bs i64) (ci i64) (co i64) (l i64) (k i64) (st i64) (pad i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv1d-gemm dt bs ci co l k st pad)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv1d-gemm" (list x w bias) (list wp col ym y))))
+          (if (eq (car al) 'err) al
+            (let* ((lo (fx+ (fx/ (fx- (fx+ l (fx* 2 pad)) k) st) 1))
+                   (kg (cmul ci k)) (m (cmul bs lo)) (dts (dt->str dt))
+                   (sc (check-slots! sess "pr1-conv1d-gemm"
+                         (list (list x dts (cmul3 bs ci l)) (list w dts (cmul co kg))
+                               (list wp dts (cmul co kg)) (list bias dts co)
+                               (list col dts (cmul m kg)) (list ym dts (cmul m co)) (list y dts (cmul3 bs co lo))))))
+              (if (eq (car sc) 'err) sc
+                (let* ((bf16-p (eq dt 'bf16))
+                       (k-wp (if bf16-p (pr1ctx-k-wkci-bf16 ctx) (pr1ctx-k-wkci-f32 ctx)))
+                       (k-im (if bf16-p (pr1ctx-k-im2c1d-bf16 ctx) (pr1ctx-k-im2c1d-f32 ctx)))
+                       (k-tr (if bf16-p (pr1ctx-k-tr-bf16 ctx) (pr1ctx-k-tr-f32 ctx)))
+                       (r0 (rt/rt-kernel-launch sess k-wp
+                             (if bf16-p (list (cdiv ci 256) co 1) (list (cdiv (fx* co kg) 256) 1 1)) '(256 1 1) nil
+                             (list (list 'r dt w) (list 'w dt wp) (list 's 'u32 co) (list 's 'u32 ci) (list 's 'u32 k)))))
+                  (if (eq (car r0) 'err) r0
+                    (let ((r1 (rt/rt-kernel-launch sess k-im (list (cdiv lo 32) (cdiv ci 32) bs) '(256 1 1) nil
+                                (list (list 'r dt x) (list 'w dt col)
+                                      (list 's 'u32 ci) (list 's 'u32 l) (list 's 'u32 k)
+                                      (list 's 'u32 st) (list 's 'u32 pad) (list 's 'u32 lo)))))
+                      (if (eq (car r1) 'err) r1
+                        (let ((r2 (lt/lt-gemm! sess col wp ym m co kg nil t)))
+                          (if (eq (car r2) 'err) r2
+                            (rt/rt-kernel-launch sess k-tr (list (cdiv lo 32) (cdiv co 32) bs) '(256 1 1) nil
+                              (list (list 'r dt ym) (list 'r dt bias) (list 'w dt y)
+                                    (list 's 'u32 lo) (list 's 'u32 co))))))))))))))))
+
+  ;; Direct NCHW 1x1 BF16 Conv2D: strided-batched GEMM (B x [Co, H*W, Ci]) + vectorized NCHW bias add.
+  (def pr1-conv2d-1x1-bf16! ((sess rt/RtSession) (ctx Pr1Ctx) (x i64) (w i64) (bias i64) (y i64)
+                             (bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv2d-1x1-bf16 bs ci co h wd)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv2d-1x1" (list x w bias) (list y))))
+          (if (eq (car al) 'err) al
+            (let* ((hw (cmul h wd))
+                   (sc (check-slots! sess "pr1-conv2d-1x1"
+                         (list (list x "bf16" (cmul3 bs ci hw)) (list w "bf16" (cmul co ci))
+                               (list bias "bf16" co) (list y "bf16" (cmul3 bs co hw))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (xf/xf-gemm! sess w x y bs co hw ci nil nil -1 -1 -1 0 (fx* ci hw) (fx* co hw) 1.0 0.0)))
+                  (if (eq (car r1) 'err) r1
+                    (rt/rt-kernel-launch sess (pr1ctx-k-bias-bf16 ctx) (list (cdiv (fx/ hw 8) 256) (fx* bs co) 1) '(256 1 1) nil
+                      (list (list 'w 'bf16 y) (list 'r 'bf16 bias) (list 's 'u32 co) (list 's 'u32 hw))))))))))))
+
+  ;; Direct NCHW 2x(8x8) Tensor Core 3x3 BF16 Conv2D (pad=1, stride=1) with weight pack + fused bias.
+  (def pr1-conv2d-3x3-bf16! ((sess rt/RtSession) (ctx Pr1Ctx) (x i64) (w i64) (wp i64) (bias i64) (y i64)
+                             (bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv2d-3x3-bf16 bs ci co h wd)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv2d-3x3" (list x w bias) (list wp y))))
+          (if (eq (car al) 'err) al
+            (let* ((nwp (cmul co ci)) (hw (cmul h wd))
+                   (sc (check-slots! sess "pr1-conv2d-3x3"
+                         (list (list x "bf16" (cmul3 bs ci hw)) (list w "bf16" (cmul 9 nwp))
+                               (list wp "bf16" (cmul 9 nwp)) (list bias "bf16" co)
+                               (list y "bf16" (cmul3 bs co hw))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-wpack-bf16 ctx) (list (cdiv nwp 256) 1 1) '(256 1 1) nil
+                            (list (list 'r 'bf16 w) (list 'w 'bf16 wp)
+                                  (list 's 'u32 co) (list 's 'u32 ci) (list 's 'u32 0)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((ntiles (fx* bs (fx* (cdiv h 8) (cdiv wd 8)))))
+                      (rt/rt-kernel-launch sess (pr1ctx-k-conv3x3-bf16 ctx) (list (cdiv ntiles 2) (fx/ co 128) 1) '(256 1 1) nil
+                        (list (list 'r 'bf16 x) (list 'r 'bf16 wp) (list 'r 'bf16 bias) (list 'w 'bf16 y)
+                              (list 's 'u32 bs) (list 's 'u32 ci) (list 's 'u32 co) (list 's 'u32 h) (list 's 'u32 wd)))))))))))))
+
+  ;; Direct NCHW 3x3 BF16 ConvTranspose2D (pad=1, stride=1) via flipped weight pack + direct 3x3 TC kernel.
+  (def pr1-convt2d-3x3-bf16! ((sess rt/RtSession) (ctx Pr1Ctx) (x i64) (w i64) (wp i64) (bias i64) (y i64)
+                              (bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv2d-3x3-bf16 bs ci co h wd)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-convt2d-3x3" (list x w bias) (list wp y))))
+          (if (eq (car al) 'err) al
+            (let* ((nwp (cmul co ci)) (hw (cmul h wd))
+                   (sc (check-slots! sess "pr1-convt2d-3x3"
+                         (list (list x "bf16" (cmul3 bs ci hw)) (list w "bf16" (cmul 9 nwp))
+                               (list wp "bf16" (cmul 9 nwp)) (list bias "bf16" co)
+                               (list y "bf16" (cmul3 bs co hw))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-wpack-bf16 ctx) (list (cdiv nwp 256) 1 1) '(256 1 1) nil
+                            (list (list 'r 'bf16 w) (list 'w 'bf16 wp)
+                                  (list 's 'u32 co) (list 's 'u32 ci) (list 's 'u32 1)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((ntiles (fx* bs (fx* (cdiv h 8) (cdiv wd 8)))))
+                      (rt/rt-kernel-launch sess (pr1ctx-k-conv3x3-bf16 ctx) (list (cdiv ntiles 2) (fx/ co 128) 1) '(256 1 1) nil
+                        (list (list 'r 'bf16 x) (list 'r 'bf16 wp) (list 'r 'bf16 bias) (list 'w 'bf16 y)
+                              (list 's 'u32 bs) (list 's 'u32 ci) (list 's 'u32 co) (list 's 'u32 h) (list 's 'u32 wd)))))))))))))
+
+  ;; Prepares cuBLASLt plan for ViT patch Conv2D (stride=P, pad=0; validates GEMM M/N/K in i32).
+  (def pr1-conv2d-patch-bf16-prepare! ((sess rt/RtSession) (col i64) (w i64) (ym i64)
+                                       (bs i64) (ci i64) (co i64) (ho i64) (wo i64) (p i64)) -> (pair sym any) (!io !net !try)
+    (let* ((m (cmul3 bs ho wo)) (kg (cmul3 ci p p))
+           (al (pr1-check-no-alias "pr1-conv2d-patch-bf16-prepare" (list col w) (list ym))))
+      (cond
+        ((not (and (i32-ok? m) (i32-ok? co) (i32-ok? kg)))
+         (err "pr1-conv2d-patch-bf16-prepare: GEMM M/N/K must be positive within i32"))
+        ((eq (car al) 'err) al)
+        (t (lt/lt-gemm-prepare! sess "none" col w ym m co kg nil t 0 0)))))
+
+  ;; ViT patch Conv2D BF16: coalesced patch-pack + cuBLASLt GEMM + fused transpose-bias.
+  (def pr1-conv2d-patch-bf16! ((sess rt/RtSession) (ctx Pr1Ctx)
+                               (x i64) (w i64) (bias i64) (col i64) (ym i64) (y i64)
+                               (bs i64) (ci i64) (co i64) (h i64) (wd i64) (p i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv2d-patch-bf16 bs ci co h wd p)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv2d-patch" (list x w bias) (list col ym y))))
+          (if (eq (car al) 'err) al
+            (let* ((ho (fx/ h p)) (wo (fx/ wd p)) (s (cmul ho wo)) (m (cmul bs s)) (kg (cmul3 ci p p))
+                   (sc (check-slots! sess "pr1-conv2d-patch"
+                         (list (list x "bf16" (cmul4 bs ci h wd)) (list w "bf16" (cmul co kg))
+                               (list bias "bf16" co) (list col "bf16" (cmul m kg))
+                               (list ym "bf16" (cmul m co)) (list y "bf16" (cmul m co))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-patch-bf16 ctx) (list (cdiv kg 256) m 1) '(256 1 1) nil
+                            (list (list 'r 'bf16 x) (list 'w 'bf16 col)
+                                  (list 's 'u32 ci) (list 's 'u32 h) (list 's 'u32 wd) (list 's 'u32 p)
+                                  (list 's 'u32 ho) (list 's 'u32 wo)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((r2 (lt/lt-gemm! sess col w ym m co kg nil t)))
+                      (if (eq (car r2) 'err) r2
+                        (rt/rt-kernel-launch sess (pr1ctx-k-tr-bf16 ctx) (list (cdiv s 32) (cdiv co 32) bs) '(256 1 1) nil
+                          (list (list 'r 'bf16 ym) (list 'r 'bf16 bias) (list 'w 'bf16 y)
+                                (list 's 'u32 s) (list 's 'u32 co))))))))))))))
+
+  ;; Winograd F(4x4, 3x3) strict-IEEE FP32 Conv2D (Co=Ci=64, pad=1, stride=1): 4-stage pipeline.
+  (def pr1-conv2d-3x3-wino4-f32! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                  (x i64) (w i64) (bias i64) (u i64) (v i64) (m i64) (y i64)
+                                  (bs i64) (ci i64) (co i64) (h i64) (wd i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv2d-3x3-wino4-f32 bs ci co h wd)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv2d-wino4" (list x w bias) (list u v m y))))
+          (if (eq (car al) 'err) al
+            (let* ((nh (cdiv h 4)) (nw (cdiv wd 4)) (p (cmul3 bs nh nw)) (hw (cmul h wd))
+                   (sc (check-slots! sess "pr1-conv2d-wino4"
+                         (list (list x "f32" (cmul3 bs ci hw)) (list w "f32" (cmul3 9 co ci))
+                               (list bias "f32" co) (list u "f32" (cmul3 36 co ci))
+                               (list v "f32" (cmul3 36 ci p)) (list m "f32" (cmul3 36 co p))
+                               (list y "f32" (cmul3 bs co hw))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-wino-filt ctx) (list (cdiv (fx* co ci) 256) 1 1) '(256 1 1) nil
+                            (list (list 'r 'f32 w) (list 'w 'f32 u) (list 's 'u32 co) (list 's 'u32 ci)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((r2 (rt/rt-kernel-launch sess (pr1ctx-k-wino-in ctx) (list (cdiv p 256) ci 1) '(256 1 1) nil
+                                (list (list 'r 'f32 x) (list 'w 'f32 v)
+                                      (list 's 'u32 ci) (list 's 'u32 h) (list 's 'u32 wd)
+                                      (list 's 'u32 nh) (list 's 'u32 nw) (list 's 'u32 p)))))
+                      (if (eq (car r2) 'err) r2
+                        (let ((r3 (rt/rt-kernel-launch sess (pr1ctx-k-wino-bgemm ctx) (list (cdiv p 64) 36 1) '(128 1 1) nil
+                                    (list (list 'r 'f32 u) (list 'r 'f32 v) (list 'w 'f32 m) (list 's 'u32 p)))))
+                          (if (eq (car r3) 'err) r3
+                            (rt/rt-kernel-launch sess (pr1ctx-k-wino-out ctx) (list (cdiv p 256) co 1) '(256 1 1) nil
+                              (list (list 'r 'f32 m) (list 'r 'f32 bias) (list 'w 'f32 y)
+                                    (list 's 'u32 co) (list 's 'u32 h) (list 's 'u32 wd)
+                                    (list 's 'u32 nh) (list 's 'u32 nw) (list 's 'u32 p))))))))))))))))
+
+  ;; Prepares cuBLASLt plan for FP32 ConvTranspose2D (stride=1; validates GEMM M/N/K in i32).
+  (def pr1-convt2d-gemm-f32-prepare! ((sess rt/RtSession) (col i64) (wp i64) (ym i64)
+                                      (bs i64) (ci i64) (co i64) (ho i64) (wo i64) (kh i64) (kw i64))
+    -> (pair sym any) (!io !net !try)
+    (let* ((m (cmul3 bs ho wo)) (kg (cmul3 ci kh kw))
+           (al (pr1-check-no-alias "pr1-convt2d-gemm-f32-prepare" (list col wp) (list ym))))
+      (cond
+        ((not (and (i32-ok? m) (i32-ok? co) (i32-ok? kg)))
+         (err "pr1-convt2d-gemm-f32-prepare: GEMM M/N/K must be positive within i32"))
+        ((eq (car al) 'err) al)
+        (t (lt/lt-gemm-prepare! sess "none" col wp ym m co kg nil t 0 0)))))
+
+  ;; FP32 ConvTranspose2D (stride=1): flipped weight pack + 32x32 SMEM-tiled im2col + cuBLASLt GEMM + fused transpose-bias.
+  (def pr1-convt2d-gemm-f32! ((sess rt/RtSession) (ctx Pr1Ctx)
+                              (x i64) (w i64) (wp i64) (bias i64) (col i64) (ym i64) (y i64)
+                              (bs i64) (ci i64) (co i64) (h i64) (wd i64) (kh i64) (kw i64) (ph i64) (pw i64))
+    -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-convt2d-gemm-f32 bs ci co h wd kh kw ph pw)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-convt2d-gemm" (list x w bias) (list wp col ym y))))
+          (if (eq (car al) 'err) al
+            (let* ((ho (fx+ (fx- (fx+ h kh) 1) (fx* -2 ph)))
+                   (wo (fx+ (fx- (fx+ wd kw) 1) (fx* -2 pw)))
+                   (eph (fx- (fx- kh 1) ph)) (epw (fx- (fx- kw 1) pw))
+                   (kk (cmul kh kw)) (kg (cmul ci kk)) (s (cmul ho wo)) (m (cmul bs s))
+                   (sc (check-slots! sess "pr1-convt2d-gemm"
+                         (list (list x "f32" (cmul4 bs ci h wd)) (list w "f32" (cmul co kg))
+                               (list wp "f32" (cmul co kg)) (list bias "f32" co)
+                               (list col "f32" (cmul m kg)) (list ym "f32" (cmul m co)) (list y "f32" (cmul m co))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-wflip-f32 ctx) (list (cdiv (fx* co kg) 256) 1 1) '(256 1 1) nil
+                            (list (list 'r 'f32 w) (list 'w 'f32 wp) (list 's 'u32 ci) (list 's 'u32 co) (list 's 'u32 kk)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((r2 (rt/rt-kernel-launch sess (pr1ctx-k-im2c2d-t-f32 ctx) (list ho (cdiv ci 32) bs) '(256 1 1) nil
+                                (list (list 'r 'f32 x) (list 'w 'f32 col)
+                                      (list 's 'u32 ci) (list 's 'u32 h) (list 's 'u32 wd)
+                                      (list 's 'u32 kh) (list 's 'u32 kw) (list 's 'u32 eph) (list 's 'u32 epw)
+                                      (list 's 'u32 ho) (list 's 'u32 wo)))))
+                      (if (eq (car r2) 'err) r2
+                        (let ((r3 (lt/lt-gemm! sess col wp ym m co kg nil t)))
+                          (if (eq (car r3) 'err) r3
+                            (rt/rt-kernel-launch sess (pr1ctx-k-tr-f32 ctx) (list (cdiv s 32) (cdiv co 32) bs) '(256 1 1) nil
+                              (list (list 'r 'f32 ym) (list 'r 'f32 bias) (list 'w 'f32 y)
+                                    (list 's 'u32 s) (list 's 'u32 co))))))))))))))))
+
+  ;; Prepares built-in FlashAttention module prior to CUDA Graph capture.
+  (def pr1-sdpa-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (fa/flash-attn-prepare! sess))
+
+  ;; Unbiased SDPA on GPU (delegates to FlashAttention).
+  (def pr1-sdpa-fwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (lse i64) (norm i64)
+                      (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (scale f64) (causal bool))
+    -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-sdpa-fwd b hq hkv sq sk d scale)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-sdpa-fwd" (list q k v) (list o lse norm))))
+          (if (eq (car al) 'err) al
+            (fa/flash-attn-fwd! sess q k v o lse norm b hq hkv sq sk d scale causal))))))
+
+  ;; 1D Winograd F(4, 3) strict-IEEE FP32 Conv1D (K=3, stride=1, pad=1): forces 'ieee' GEMM regardless of session TF32.
+  (def pr1-conv1d-k3-wino4-f32! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                 (x i64) (w i64) (bias i64) (u i64) (v i64) (m i64) (y i64)
+                                 (bs i64) (ci i64) (co i64) (l i64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-conv1d-k3-wino4-f32 bs ci co l)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-conv1d-wino4" (list x w bias) (list u v m y))))
+          (if (eq (car al) 'err) al
+            (let* ((nt (cdiv l 4)) (p (cmul bs nt))
+                   (sc (check-slots! sess "pr1-conv1d-wino4"
+                         (list (list x "f32" (cmul3 bs ci l)) (list w "f32" (cmul3 3 co ci))
+                               (list bias "f32" co) (list u "f32" (cmul3 6 co ci))
+                               (list v "f32" (cmul3 6 ci p)) (list m "f32" (cmul3 6 co p))
+                               (list y "f32" (cmul3 bs co l))))))
+              (if (eq (car sc) 'err) sc
+                (let ((r1 (rt/rt-kernel-launch sess (pr1ctx-k-wino1d-filt ctx) (list (cdiv (fx* co ci) 256) 1 1) '(256 1 1) nil
+                            (list (list 'r 'f32 w) (list 'w 'f32 u) (list 's 'u32 co) (list 's 'u32 ci)))))
+                  (if (eq (car r1) 'err) r1
+                    (let ((r2 (rt/rt-kernel-launch sess (pr1ctx-k-wino1d-in ctx) (list (cdiv p 256) ci 1) '(256 1 1) nil
+                                (list (list 'r 'f32 x) (list 'w 'f32 v)
+                                      (list 's 'u32 ci) (list 's 'u32 l) (list 's 'u32 nt) (list 's 'u32 p)))))
+                      (if (eq (car r2) 'err) r2
+                        (let ((r3 (xf/xf-call! sess "XFORM_GEMM"
+                                    (list (str u) (str v) (str m) "6" (str co) (str p) (str ci) "0" "0"
+                                          "-1" "-1" "-1" (str (fx* co ci)) (str (fx* ci p)) (str (fx* co p))
+                                          "1.0" "0.0" "ieee"))))
+                          (if (eq (car r3) 'err) r3
+                            (rt/rt-kernel-launch sess (pr1ctx-k-wino1d-out ctx) (list (cdiv p 256) co 1) '(256 1 1) nil
+                              (list (list 'r 'f32 m) (list 'r 'f32 bias) (list 'w 'f32 y)
+                                    (list 's 'u32 co) (list 's 'u32 l) (list 's 'u32 nt) (list 's 'u32 p))))))))))))))))
+
+  ;; Fused additive-bias BF16 SDPA D=64 (bias[1, H, Sq, Sk], zero O(S^2) materialization).
+  (def pr1-sdpa-bias-bf16! ((sess rt/RtSession) (ctx Pr1Ctx)
+                            (q i64) (k i64) (v i64) (bias i64) (o i64)
+                            (b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-sdpa-bias-bf16 b h sq sk scale)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-sdpa-bias" (list q k v bias) (list o))))
+          (if (eq (car al) 'err) al
+            (let* ((nq (cmul4 b h sq 64)) (nk (cmul4 b h sk 64)) (nb (cmul3 h sq sk))
+                   (sc (check-slots! sess "pr1-sdpa-bias"
+                         (list (list q "bf16" nq) (list k "bf16" nk) (list v "bf16" nk)
+                               (list bias "bf16" nb) (list o "bf16" nq)))))
+              (if (eq (car sc) 'err) sc
+                (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-bias-bf16 ctx) (list (fx* b h) (fx/ sq 64) 1) '(128 1 1) nil
+                  (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'r 'bf16 bias) (list 'w 'bf16 o)
+                        (list 's 'u32 h) (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale))))))))))
+
+  ;; Non-causal BF16 FlashAttention-2 inference kernel D=128 (Br=64, Bc=64, 48 KB SMEM, zero LSE/norm writes).
+  (def pr1-sdpa-full-bf16-d128! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                 (q i64) (k i64) (v i64) (o i64)
+                                 (b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-sdpa-full-bf16-d128 b h sq sk scale)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-sdpa-full128" (list q k v) (list o))))
+          (if (eq (car al) 'err) al
+            (let* ((nq (cmul4 b h sq 128)) (nk (cmul4 b h sk 128))
+                   (sc (check-slots! sess "pr1-sdpa-full128"
+                         (list (list q "bf16" nq) (list k "bf16" nk) (list v "bf16" nk) (list o "bf16" nq)))))
+              (if (eq (car sc) 'err) sc
+                (let ((scale-log2 (f64* scale 1.4426950408889634)))
+                  (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-full-bf16-d128 ctx) (list (fx/ sq 64) (fx* b h) 1) '(128 1 1) nil
+                    (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
+                          (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2)))))))))))
+
+  ;; Strict-IEEE FP32 zero-LSE causal FlashAttention-2 D=64 (0 .approx, 0 .ftz, 0 .tf32, full subnormals & NaN).
+  (def pr1-sdpa-causal-f32-d64! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                 (q i64) (k i64) (v i64) (o i64)
+                                 (b i64) (h i64) (s i64) (scale f64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-sdpa-causal-f32-d64 b h s scale)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-sdpa-causal-f32" (list q k v) (list o))))
+          (if (eq (car al) 'err) al
+            (let* ((nq (cmul4 b h s 64))
+                   (sc (check-slots! sess "pr1-sdpa-causal-f32"
+                         (list (list q "f32" nq) (list k "f32" nq) (list v "f32" nq) (list o "f32" nq)))))
+              (if (eq (car sc) 'err) sc
+                (let ((scale-log2 (f64* scale 1.4426950408889634)))
+                  (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-causal-f32-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) nil
+                    (list (list 'r 'f32 q) (list 'r 'f32 k) (list 'r 'f32 v) (list 'w 'f32 o)
+                          (list 's 'u32 s) (list 's 'f32 scale-log2)))))))))))
+
+  ;; Zero-LSE causal BF16 FlashAttention-2 inference kernel D=64 (24 KB SMEM, 3 CTAs/SM, Q pinned in 16 regs).
+  (def pr1-sdpa-causal-bf16-d64! ((sess rt/RtSession) (ctx Pr1Ctx)
+                                  (q i64) (k i64) (v i64) (o i64)
+                                  (b i64) (h i64) (s i64) (scale f64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1-validate-sdpa-causal-bf16-d64 b h s scale)))
+      (if (eq (car chk) 'err) chk
+        (let ((al (pr1-check-no-alias "pr1-sdpa-causal-bf16" (list q k v) (list o))))
+          (if (eq (car al) 'err) al
+            (let* ((nq (cmul4 b h s 64))
+                   (sc (check-slots! sess "pr1-sdpa-causal-bf16"
+                         (list (list q "bf16" nq) (list k "bf16" nq) (list v "bf16" nq) (list o "bf16" nq)))))
+              (if (eq (car sc) 'err) sc
+                (let ((scale-log2 (f64* scale 1.4426950408889634)))
+                  (rt/rt-kernel-launch sess (pr1ctx-k-sdpa-causal-bf16-d64 ctx) (list (fx* b h) (fx/ s 64) 1) '(128 1 1) nil
+                    (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
+                          (list 's 'u32 s) (list 's 'f32 scale-log2))))))))))))
