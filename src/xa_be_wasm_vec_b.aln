@@ -2890,7 +2890,7 @@
                   ((or (xa-be-a64-ev-call-op-p op) (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "h.arena.enter")
                        (equal op "h.arena.exit") (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.fp.get")
                        (and (equal op "h.clo.new") (fx> (xa-list-len args) 1))) t) (t nil))))
-      (if (or cnd (not (null (get across (fx+ (fx* bi 4294967296) i))))
+      (if (or cnd (not (null (get across (fx+ (fx* bi 100000) i))))
               (and (fx> (map-len srm) 0)
                    (or (xa-be-wasm-swp-ovl-p (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) srm)
                        (xa-be-wasm-swp-ovl-p (xa-be-wasm-ops-vars args nil) srm))))

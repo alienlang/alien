@@ -1678,8 +1678,7 @@
 
 ;; True when scalar-only FFI type `ty` is an unboxed integer/bool (never calls `rt_ffi_box_f64` heap allocator).
 (def- xa-be-wasm-mcu-int-ty-p (ty)
-  (let ((s (str ty)))
-    (or (equal s "i64") (equal s "int") (equal s "u64") (equal s "i32") (equal s "u32") (equal s "bool"))))
+  (xa-set-has (str ty) " i64 int u64 i32 u32 bool "))
 
 ;; True when every runtime FFI marshaler possibly called by `xa-be-wasm-gen-export-mcu` is itself proven `nogc` (zero heap allocation).
 (def xa-be-wasm-mcu-marshals-nogc-p (nogc mc)
@@ -1691,78 +1690,55 @@
 ;; True when export `d` has only non-allocating integer/bool params and scalar/void return.
 (def xa-be-wasm-exp-nogc-int-p (d)
   (let ((rt (str (xa-ffi-exp-ret d))))
-    (and (xa-be-wasm-mcu-int-params-ok-p (xa-ffi-exp-params d))
-         (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))))
+    (and (xa-be-wasm-mcu-int-params-ok-p (xa-ffi-exp-params d)) (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))))
 
+;; True when all params in `ps` are unboxed integer/bool FFI types.
 (def- xa-be-wasm-mcu-int-params-ok-p (ps)
   (cond ((null ps) t) ((xa-be-wasm-mcu-int-ty-p (cdr (car ps))) (xa-be-wasm-mcu-int-params-ok-p (cdr ps))) (t nil)))
 
 ;; True when scalar-only FFI type `ty` needs no host-memory exchange pointer (`alien_wasm_alloc`).
 (def- xa-be-wasm-mcu-scalar-ty-p (ty)
-  (let ((s (str ty)))
-    (or (xa-be-wasm-mcu-int-ty-p s) (equal s "f64") (equal s "f32"))))
+  (let ((s (str ty))) (or (xa-be-wasm-mcu-int-ty-p s) (equal s "f64") (equal s "f32"))))
 
 ;; True when every export parameter in `ps` is pure scalar (no `c-ptr`, `c-str`, `c-bytes`).
 (def- xa-be-wasm-mcu-params-ok-p (ps)
-  (cond
-    ((null ps) t)
-    ((xa-be-wasm-mcu-scalar-ty-p (cdr (car ps))) (xa-be-wasm-mcu-params-ok-p (cdr ps)))
-    (t nil)))
+  (cond ((null ps) t) ((xa-be-wasm-mcu-scalar-ty-p (cdr (car ps))) (xa-be-wasm-mcu-params-ok-p (cdr ps))) (t nil)))
 
 ;; True when every export in `exps` uses only scalar params and scalar/void return.
 (def xa-be-wasm-exps-scalar-only-p (exps)
-  (cond
-    ((null exps) t)
-    (t (let* ((d (car exps))
-              (rt (str (xa-ffi-exp-ret d))))
-         (if (and (xa-be-wasm-mcu-params-ok-p (xa-ffi-exp-params d))
-                  (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))
-           (xa-be-wasm-exps-scalar-only-p (cdr exps))
-           nil)))))
+  (if (null exps) t
+    (let* ((d (car exps)) (rt (str (xa-ffi-exp-ret d))))
+      (if (and (xa-be-wasm-mcu-params-ok-p (xa-ffi-exp-params d)) (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))
+        (xa-be-wasm-exps-scalar-only-p (cdr exps)) nil))))
 
 ;; Verify all instructions `i..n-1` of a block never touch a TC slot >= 4096 nor `rt_wasm_ffi_*`.
 (def- xa-be-wasm-mcu-insts-ok-p (insts i n)
-  (if (fx>= i n)
-    t
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins)))
+  (if (fx>= i n) t
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
       (cond
         ((equal op "l.tc.addr") nil)
         ((or (equal op "l.tc.load") (equal op "l.tc.store"))
          (let* ((a0 (if (pairp args) (car args) nil))
-                (sinfo (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym))
-                         (xa-air-tc-slot-info (str (xa-air-v-op-arg1 a0)))
-                         nil)))
-           (if (and (pairp sinfo) (numberp (nth 0 sinfo)) (fx>= (nth 0 sinfo) 0)
-                    (fx<= (fx+ (nth 0 sinfo) 8) 4096))
-             (xa-be-wasm-mcu-insts-ok-p insts (fx+ i 1) n)
-             nil)))
+                (sinfo (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym)) (xa-air-tc-slot-info (str (xa-air-v-op-arg1 a0))) nil)))
+           (if (and (pairp sinfo) (numberp (nth 0 sinfo)) (fx>= (nth 0 sinfo) 0) (fx<= (fx+ (nth 0 sinfo) 8) 4096))
+             (xa-be-wasm-mcu-insts-ok-p insts (fx+ i 1) n) nil)))
         ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
               (let ((cn (xa-air-v-callee-name args)))
-                (and (stringp cn)
-                     (or (equal cn "rt_wasm_ffi_alloc") (equal cn "rt_wasm_ffi_free")
-                         (equal cn "rt_wasm_ffi_grow") (equal cn "rt_wasm_ffi_take")))))
+                (and (stringp cn) (xa-set-has cn " rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take "))))
          nil)
         (t (xa-be-wasm-mcu-insts-ok-p insts (fx+ i 1) n))))))
 
 ;; Verify all blocks `bi..nb-1` of a function obey the compact 4 KiB TC & zero-FFI-alloc invariant.
 (def- xa-be-wasm-mcu-blks-ok-p (blks bi nb)
-  (if (fx>= bi nb)
-    t
+  (if (fx>= bi nb) t
     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
-      (if (xa-be-wasm-mcu-insts-ok-p insts 0 (xa-air-v-ninsts insts))
-        (xa-be-wasm-mcu-blks-ok-p blks (fx+ bi 1) nb)
-        nil))))
+      (if (xa-be-wasm-mcu-insts-ok-p insts 0 (xa-air-v-ninsts insts)) (xa-be-wasm-mcu-blks-ok-p blks (fx+ bi 1) nb) nil))))
 
 ;; Verify every AIR-L function in `fns` never touches TC offset >= 4096 nor `rt_wasm_ffi_*`.
 (def xa-be-wasm-fns-no-high-tc-p (fns)
-  (if (null fns)
-    t
+  (if (null fns) t
     (let ((blks (xa-air-fn-blocks (car fns))))
-      (if (xa-be-wasm-mcu-blks-ok-p blks 0 (xa-air-v-nblks blks))
-        (xa-be-wasm-fns-no-high-tc-p (cdr fns))
-        nil))))
+      (if (xa-be-wasm-mcu-blks-ok-p blks 0 (xa-air-v-nblks blks)) (xa-be-wasm-fns-no-high-tc-p (cdr fns)) nil))))
 
 ;; Pre-RT MCU candidate gate: explicit `--wasm-embedded` `--lib` module (keeps ordinary `--wasm-compact` FFI arena intact)
 ;; with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
@@ -2630,32 +2606,22 @@
 
 ;; Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant.
 (def- xa-be-wasm-ctc-blks-ok (blks bi nb tcv)
-  (if (fx>= bi nb)
-    t
-    (let* ((b (xa-air-v-blk-at blks bi))
-           (insts (xa-air-blk-insts b))
+  (if (fx>= bi nb) t
+    (let* ((b (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts b))
            (tcv1 (xa-be-wasm-ctc-insts-ok insts 0 (xa-air-v-ninsts insts) tcv)))
-      (if (null tcv1)
-        nil
-        (let* ((tm (xa-air-blk-term b))
-               (top (if (null tm) "" (str (xa-air-term-op tm))))
-               (targs (if (null tm) nil (xa-air-term-args tm)))
+      (if (null tcv1) nil
+        (let* ((tm (xa-air-blk-term b)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (targs (if (null tm) nil (xa-air-term-args tm)))
                (tm-ok (or (not (xa-be-wasm-ctc-ops-use-tcv-p targs tcv1))
-                          (and (or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.rt"))
-                               (xa-be-wasm-ctc-safe-callee-p (xa-air-v-callee-name targs))))))
+                          (and (xa-set-has top " tailcall tailcall.u tailcall.rt ") (xa-be-wasm-ctc-safe-callee-p (xa-air-v-callee-name targs))))))
           (if tm-ok (xa-be-wasm-ctc-blks-ok blks (fx+ bi 1) nb tcv1) nil))))))
 
 ;; Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
 (def xa-be-wasm-fns-compact-tc-ok-p (fns)
-  (if (null fns)
-    t
-    (let* ((f (car fns))
-           (nm (str (xa-air-fn-name f)))
-           (blks (xa-air-fn-blocks f)))
-      (if (or (equal nm "rt_w1s_gc_scan_all_roots")
+  (if (null fns) t
+    (let* ((f (car fns)) (blks (xa-air-fn-blocks f)))
+      (if (or (equal (str (xa-air-fn-name f)) "rt_w1s_gc_scan_all_roots")
               (xa-be-wasm-ctc-blks-ok blks 0 (xa-air-v-nblks blks) (map)))
-        (xa-be-wasm-fns-compact-tc-ok-p (cdr fns))
-        nil))))
+        (xa-be-wasm-fns-compact-tc-ok-p (cdr fns)) nil))))
 
 ;; Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
 (def xa-be-wasm-compact-tc-cand-p (td caps ufns)
@@ -2675,9 +2641,7 @@
 (def- xa-be-wasm-ctc-ok-p (rt-built caps rfns own-fns ufns)
   (and (nth 8 rt-built) (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
        (null (get caps "has-ext-bytes")) (null (get caps "has-mut-bytes"))
-       (xa-be-wasm-fns-compact-tc-ok-p ufns)
-       (xa-be-wasm-fns-compact-tc-ok-p rfns)
-       (xa-be-wasm-fns-compact-tc-ok-p own-fns)))
+       (xa-be-wasm-fns-compact-tc-ok-p ufns) (xa-be-wasm-fns-compact-tc-ok-p rfns) (xa-be-wasm-fns-compact-tc-ok-p own-fns)))
 
 ;; Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
 ;; Returns `(list rt-built mcu-ok ctc-ok)`.
@@ -2710,31 +2674,21 @@
 
 ;; Classify one direct call/tailcall for `xa-be-wasm-nogrow-set`, scanning known runtime bodies instead of trusting `nogc`.
 (def- xa-be-wasm-grow-call (nm known gr cs)
-  (cond
-    ((not (stringp nm)) (cons t cs))
-    ((not (null (get known nm))) (cons gr (cons nm cs)))
-    ((xa-be-wasm-rt-nogrow-p nm) (cons gr cs))
-    (t (cons t cs))))
+  (cond ((not (stringp nm)) (cons t cs)) ((not (null (get known nm))) (cons gr (cons nm cs)))
+        ((xa-be-wasm-rt-nogrow-p nm) (cons gr cs)) (t (cons t cs))))
 
 ;; Scan instructions `i..n-1` of a block for `xa-be-wasm-nogrow-set` (flagging `l.sys`, `l.store.wb`, `call.ext.raw`, GC).
 (def- xa-be-wasm-grow-scan-insts (insts i n known gr cs)
-  (if (fx>= i n)
-    (cons gr cs)
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (op (str (xa-air-inst-op ins)))
+  (if (fx>= i n) (cons gr cs)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins)))
            (r (cond
                 ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                  (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-inst-args ins)) known gr cs))
                 ((equal op "l.sys")
-                 (let* ((sa (xa-air-inst-args ins))
-                        (sn (if (pairp sa) (string-downcase (str (xa-air-v-op-arg1 (car sa)))) ""))
+                 (let* ((sa (xa-air-inst-args ins)) (sn (if (pairp sa) (string-downcase (str (xa-air-v-op-arg1 (car sa)))) ""))
                         (rnm (cat "rt_wasm_sys_" sn)))
-                   (if (and (null (get known rnm)) (not (null (xa-be-wasm-sys-const sn))))
-                     (cons gr cs)
-                     (xa-be-wasm-grow-call rnm known gr cs))))
-                ((or (equal op "l.store.wb") (equal op "call.ext.raw")
-                     (xa-be-wasm-safepoint-p ins (map)))
-                 (cons t cs))
+                   (if (and (null (get known rnm)) (not (null (xa-be-wasm-sys-const sn)))) (cons gr cs) (xa-be-wasm-grow-call rnm known gr cs))))
+                ((or (equal op "l.store.wb") (equal op "call.ext.raw") (xa-be-wasm-safepoint-p ins (map))) (cons t cs))
                 (t (cons gr cs)))))
       (xa-be-wasm-grow-scan-insts insts (fx+ i 1) n known (car r) (cdr r)))))
 
@@ -2745,32 +2699,81 @@
       ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
        (let ((r (xa-be-wasm-grow-call (xa-air-v-callee-name (xa-air-term-args tm)) known gr cs)))
          (cons (or (car r) (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) (cdr r))))
-      ((or (equal op "jump") (equal op "br") (equal op "br.cond") (equal op "switch") (equal op "trap") (equal op "unreachable"))
-       (cons gr cs))
-      ((or (equal op "ret") (equal op "ret.u"))
-       (cons (or gr (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) cs))
+      ((xa-set-has op " jump br br.cond switch trap unreachable ") (cons gr cs))
+      ((or (equal op "ret") (equal op "ret.u")) (cons (or gr (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm))))) cs))
       (t (cons t cs)))))
 
 ;; Scan blocks `i..n-1` of one AIR function for `xa-be-wasm-nogrow-set`.
 (def- xa-be-wasm-grow-scan-blks (blks i n known gr cs)
-  (if (fx>= i n)
-    (cons gr cs)
-    (let* ((b (xa-air-v-blk-at blks i))
-           (insts (xa-air-blk-insts b))
+  (if (fx>= i n) (cons gr cs)
+    (let* ((b (xa-air-v-blk-at blks i)) (insts (xa-air-blk-insts b))
            (r (xa-be-wasm-grow-scan-insts insts 0 (xa-air-v-ninsts insts) known gr cs))
            (tr (xa-be-wasm-grow-scan-term (xa-air-blk-term b) known (car r) (cdr r))))
       (xa-be-wasm-grow-scan-blks blks (fx+ i 1) n known (car tr) (cdr tr)))))
 
 ;; Scan every function for `xa-be-wasm-nogrow-set`, returning `(seed-grow-names . callee->callers)`.
 (def- xa-be-wasm-grow-summaries (fns known seeds rev)
-  (if (null fns)
-    (cons seeds rev)
-    (let* ((f (car fns))
-           (nm (xa-air-fn-name f))
-           (blks (xa-air-fn-blocks f))
+  (if (null fns) (cons seeds rev)
+    (let* ((f (car fns)) (nm (xa-air-fn-name f)) (blks (xa-air-fn-blocks f))
            (r (xa-be-wasm-grow-scan-blks blks 0 (xa-air-v-nblks blks) known nil nil)))
-      (xa-be-wasm-grow-summaries (cdr fns) known (if (car r) (cons nm seeds) seeds)
-        (xa-be-wasm-gc-add-callers (cdr r) nm rev)))))
+      (xa-be-wasm-grow-summaries (cdr fns) known (if (car r) (cons nm seeds) seeds) (xa-be-wasm-gc-add-callers (cdr r) nm rev)))))
+
+;; O(B+I) helpers proving a `nogrow` function always returns its 0th 64-bit parameter (`retparam-0`, stored as `0` in `nogrow`).
+(def- xa-be-wasm-r0-e (u d g) (cons (put (car g) u (cons d (get (car g) u))) (cdr g)))
+;; Poison every destination/parameter name in `ps` inside `r0` graph `g`.
+(def- xa-be-wasm-r0-bad (ps g) (if (null ps) g (xa-be-wasm-r0-bad (cdr ps) (cons (car g) (cons (str (xa-air-v-dst-name (car ps))) (cdr g))))))
+;; Map each block name in `blks[i..n-1]` to its list of parameter names.
+(def- xa-be-wasm-r0-bpm (blks i n m)
+  (if (fx>= i n) m (let ((b (xa-air-v-blk-at blks i))) (xa-be-wasm-r0-bpm blks (fx+ i 1) n (put m (xa-air-blk-name b) (xa-be-x64-leaf-names (xa-air-blk-params b) nil))))))
+;; Record incoming block-arg edges `(bms, args)` into `r0` graph `g` (poisoning `"@RET"` on arity mismatch).
+(def- xa-be-wasm-r0-bargs (bms args g)
+  (cond ((and (null bms) (null args)) g) ((or (null bms) (null args)) (cons (car g) (cons "@RET" (cdr g))))
+        ((eq (xa-air-v-op-tag (car args)) 'var) (xa-be-wasm-r0-bargs (cdr bms) (cdr args) (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (car args))) (str (car bms)) g)))
+        (t (xa-be-wasm-r0-bargs (cdr bms) (cdr args) (cons (car g) (cons (str (car bms)) (cdr g)))))))
+;; Record terminator branch/switch edges `xs` into `r0` graph `g`.
+(def- xa-be-wasm-r0-tedges (xs bpm g)
+  (if (null xs) g
+    (let* ((x (car xs)) (br (if (and (pairp x) (eq (car x) 'sw-arm)) (nth 2 x) x)))
+      (xa-be-wasm-r0-tedges (cdr xs) bpm (if (xa-be-x64-leaf-bref-p br)
+        (if (has bpm (nth 1 br)) (xa-be-wasm-r0-bargs (get bpm (nth 1 br)) (nth 2 br) g) (cons (car g) (cons "@RET" (cdr g)))) g)))))
+;; Scan instructions `i..n-1` of block updating `r0` copy/select/self-call dependency graph `g`.
+(def- xa-be-wasm-r0-insts (insts i n nm g)
+  (if (fx>= i n) g
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (g1 (cond ((null ds) g) ((pairp (cdr ds)) (xa-be-wasm-r0-bad ds g))
+                     (t (let ((dn (str (xa-air-v-dst-name (car ds)))))
+                          (cond
+                            ((and (xa-set-has op " l.copy l.mov h.refine ") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                             (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (car as))) dn g))
+                            ((and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'var))
+                             (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (nth 2 as))) dn (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (nth 1 as))) dn g)))
+                            ((and (or (equal op "call") (equal op "call.u")) (equal (xa-air-v-callee-name as) nm) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+                             (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (nth 1 as))) dn g))
+                            (t (cons (car g) (cons dn (cdr g))))))))))
+      (xa-be-wasm-r0-insts insts (fx+ i 1) n nm g1))))
+;; Scan blocks `i..n-1` of `fn` building `r0` graph `g`.
+(def- xa-be-wasm-r0-blks (blks i n nm bpm g)
+  (if (fx>= i n) g
+    (let* ((b (xa-air-v-blk-at blks i)) (insts (xa-air-blk-insts b)) (g1 (xa-be-wasm-r0-insts insts 0 (xa-air-v-ninsts insts) nm g))
+           (tm (xa-air-blk-term b)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm)))
+           (g2 (cond ((and (equal top "ret") (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'var)) (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (car ta))) "@RET" g1))
+                     ((and (or (equal top "tailcall") (equal top "tailcall.u")) (equal (xa-air-v-callee-name ta) nm) (pairp (cdr ta)) (eq (xa-air-v-op-tag (nth 1 ta)) 'var))
+                      (xa-be-wasm-r0-e (str (xa-air-v-op-arg1 (nth 1 ta))) "@RET" g1))
+                     ((xa-set-has top " jump br switch ") (xa-be-wasm-r0-tedges ta bpm g1)) ((xa-set-has top " trap unreachable ") g1)
+                     (t (cons (car g1) (cons "@RET" (cdr g1)))))))
+      (xa-be-wasm-r0-blks blks (fx+ i 1) n nm bpm g2))))
+;; True when `nogrow` function `fn` provably always returns its 0th 64-bit parameter verbatim.
+(def- xa-be-wasm-ng-ret0-p (fn)
+  (let ((fps (xa-air-fn-params fn)) (rets (xa-air-fn-rets fn)))
+    (if (not (and (pairp fps) (pairp rets) (null (cdr rets)) (xa-be-wasm-vlh-i64-ty-p (xa-air-v-param-type (car fps))))) nil
+      (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
+             (eps (if (fx> nb 0) (xa-air-blk-params (xa-air-v-blk-at blks 0)) nil))
+             (g0 (xa-be-wasm-r0-bad (if (pairp eps) (cdr eps) nil) (xa-be-wasm-r0-bad (cdr fps) (cons (map) nil))))
+             (g1 (xa-be-wasm-r0-blks blks 0 nb (str (xa-air-fn-name fn)) (xa-be-wasm-r0-bpm blks 0 nb (map)) g0)))
+        (not (has (xa-be-wasm-fxr-prop (cdr g1) (car g1) (map)) "@RET"))))))
+;; Tag `nogrow` functions in `ng` that satisfy `xa-be-wasm-ng-ret0-p` with `0` (truthy) instead of `t`.
+(def xa-be-wasm-ng-tag-ret0 (fns ng)
+  (if (null fns) ng (let ((f (car fns))) (xa-be-wasm-ng-tag-ret0 (cdr fns) (if (and (not (null (get ng (xa-air-fn-name f)))) (xa-be-wasm-ng-ret0-p f)) (put ng (xa-air-fn-name f) 0) ng)))))
 
 ;; Inter-procedural no-memory-growth set (strict subset of `nogc`): excludes functions that can grow linear memory
 ;; (via GC, `l.sys`, `l.store.wb`/`rt_rem_slot`, `call.ext.raw`, or `rt_wasm_memory_grow`) so `$tlim8` and loop hoists stay sound.
