@@ -811,9 +811,9 @@ Dual-scope A100 RecSys benchmark (TF32 disabled for strict IEEE `FP32`, in-proce
 - **10 interleaved `PLAN_RUN` cells (`NVIDIA A100-PG509-200` `40 GiB` vs PyTorch `2.17.0a0`, retained verbatim):** `5` alternating passes of `50` exact per-call synchronized runs (DLRM sparse-Adagrad train is eager-only due to `nonzero()`).
   - Verified by max relative error `|a-b|/(1+|b|)` (`7.35e-8` to `6.83e-7`; `10/10` live parity re-verified on `A100-80GB`, `max_rel <= 7.91e-7`).
 
-Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**36 Alien wins, 7 timing ties, 0 PyTorch wins**; **23/23** fused model cells, **10/10** interleaved `PLAN_RUN`, **3/10** sequence ops; faster in raw latency on all `43/43` cells, **43/43 live GPU parity PASS**).
+Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**37 Alien wins, 6 timing ties, 0 PyTorch wins**; **23/23** fused model cells, **10/10** interleaved `PLAN_RUN`, **4/10** sequence ops; faster in raw latency on all `43/43` cells, **43/43 live GPU parity PASS**).
 - Raw JSON: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), merged via [`merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
-- Attribution: same-host 3-pass A/B gains are in `seq_bar_silu` (`+0.75%`/`+0.57%`, zero-`rem.u32` 2D grid), `seq_colsum` (`+0.30%`/`+0.49%`, 256t 128B `L_fast8`), and `seq_ln_fwd` (`+0.17%`/`+0.17%`, `L2::256B`).
+- Attribution: same-host 3-pass A/B gains are in `seq_ln_fwd` (`64.96`/`64.82 us`, 40-reg compile-time `1/cols` + `L2::256B`, flipping `seq_ln_fwd_f16` to a win), `seq_colsum` (`36.92`/`36.89 us`, 1024-thread 100%-occupancy `v2.u32`), and `seq_bar_silu` (`93.60`/`93.53 us`, zero-`rem.u32` 2D grid).
   - Untouched model ops (`dcnv2_infer_{bf16,f16}`, `mmoe_infer_f16`, `mmoe_train_f32`) plus `seq_colsum_f16` wins reflect `A100-80GB`/PyTorch `2.8.0+cu128`.
 
 <p align="center">
@@ -842,12 +842,12 @@ Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**36 Alien
     - `FP32`: **2,263.59 us** infer (**1.05x**) / **6,966.42 us** train (**1.04x**).
   - **Jagged HSTU Stack (`2/2` wins, `B=64`, `S=128`, `L=4`, `Dm=256`):** **310.90 us** `BF16` (**1.24x** vs `386.88 us`) and **1,772.44 us** strict-`FP32` (**1.09x** vs `1,933.89 us`).
   - **Sparse MoE v2 (`3/3` wins, `T=4096`, `E=8`, `K=2`, `SwiGLU` infer):** **1,551.87 us** strict-`FP32` (**1.23x** vs `1,914.38 us`), **198.54 us** `BF16` (**1.36x** vs `269.35 us`), and **203.36 us** `F16` (**1.35x** vs `274.58 us`).
-- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `3` Alien wins, `7` timing ties, `0` PyTorch wins):**
-  - Wins: `ln_dwdb` (**70.05 / 70.01 us**, **1.48x / 1.50x** vs `103.45 / 104.92 us`; live PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`) and `seq_colsum_f16` (**37.09 us**, **1.06x** vs `39.28 us`).
+- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `4` Alien wins, `6` timing ties, `0` PyTorch wins):**
+  - Wins: `ln_dwdb` (**70.47 / 70.36 us**, **1.47x / 1.49x** vs `103.45 / 104.92 us`; live PyTorch parity checks `dw`, full `dw`+`db` FP64 parity in `m13_cr13_seq_peak_test.aln`), `seq_colsum_f16` (**36.89 us**, **1.06x** vs `39.28 us`), and `seq_ln_fwd_f16` (**64.82 us**, **1.03x** vs `66.85 us`).
   - Per-row headroom vs logged bare zero-math PTX HBM2e floors on this GPU (`32.56 us` 1R, `64.68 us` 1R+1W, `92.58 us` 2R+1W, `121.45 us` 3R+1W):
-    - `bar_silu` (`93.68 / 93.59` vs `96.20 / 93.88 us`, `92.44 us` / `1,633.4 GB/s` device CG) and `ams_silu` (`121.87 / 121.76` vs `123.91 / 124.69 us`, `120.90 us` / `1,665.2 GB/s` device CG) sit at `~99%-100%` of the bare 2R+1W / 3R+1W floors.
-    - `ln_fwd` (`65.87 / 65.69` vs `66.74 / 66.85 us`) sits `~1.6%-1.8%` above the bare `64.68 us` 1R+1W floor (`PyTorch` is `~3.2%-3.4%` above).
-    - `seq_colsum_bf16` (**Active WIP**: `37.21` vs `37.72 us`, `37.22 us` / `1,352.3 GB/s` device CG) sits `~14.3%` above the bare `32.56 us` 1R floor due to cross-CTA partial writes + fence + atomic ticket + Stage-2 fold.
+    - `bar_silu` (`93.60 / 93.53` vs `96.20 / 93.88 us`) and `ams_silu` (`122.05 / 121.87` vs `123.91 / 124.69 us`) sit at `~99%-100%` of the bare 2R+1W / 3R+1W floors.
+    - `ln_fwd` (`64.96 / 64.82` vs `66.74 / 66.85 us`) sits within `~0.2%-0.4%` of the bare `64.68 us` 1R+1W floor (`PyTorch` is `~3.2%-3.4%` above).
+    - `seq_colsum_bf16` (**Active WIP**: `36.92` vs `37.72 us`) sits `~13.4%` above the bare `32.56 us` 1R floor due to cross-CTA partial writes + fence + atomic ticket + Stage-2 fold.
 - **Correctness:** All `43/43` cells pass live GPU parity vs PyTorch on identical seeded inputs (`7.35e-8`-`6.83e-7` interleaved max rel; `3.29e-8`-`6.27e-7` fused `FP32`, `1.30e-7`-`5.54e-3` `BF16`/`F16`, and `1.57e-3` `FP32` / `1.32e-2` `F16` / `3.69e-2` `BF16` across all 5 MMoE training grads).
 
 ### 5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
@@ -941,9 +941,9 @@ Overall across `43` cells (`3.0%` tie rule): up to **13.37x** faster (**36 Alien
     - `RecSys N=4096 D=1024 E=16 K=2`: **115.7 us** end-to-end (**47.3 us** GPU-only, **4.49x** vs `519.7 us`).
     - `Mixtral N=4096 D=4096 E=8 K=2`: **248.2 us** end-to-end (**101.2 us** GPU-only, **2.31x** vs `572.6 us`).
     - `QwenMoE N=4096 D=2048 E=64 K=4`: **237.0 us** end-to-end (**96.4 us** GPU-only, **2.49x** vs `590.9 us`).
-  - Single-GPU A100-80GB pure-Alien `--caps none` Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, `cgraph=1` vs same-session PyTorch `2.8.0` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results_a100_m41_flash_decode.json), `75/75` 5-arch `ptxas` 0-spill, `memcheck`/`synccheck`/`racecheck` `0/0/0`):
-    - **1.07x-1.94x** faster than PyTorch CUDA Graph (**1.10x-3.17x** vs Eager), up to **1,497.8 GB/s** HBM bandwidth across all **8/8** matched dense Llama-3 8B/70B shapes (`0` ties).
-    - **1.07x-1.79x** faster than dense PyTorch CUDA Graph (**1.14x-2.87x** vs Eager) across all **3/3** paged-KV (`page_size=16`) shapes.
+  - Single-GPU A100-80GB pure-Alien `--caps none` Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, full FP32 `part_o`, `cgraph=1` vs same-session PyTorch `2.8.0` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results_a100_m41_flash_decode.json), `100/100` 4-arch `ptxas` 0-spill, `memcheck`/`synccheck`/`racecheck` `0/0/0`):
+    - **1.01x-1.88x** faster than PyTorch CUDA Graph (**1.04x-3.70x** vs Eager), up to **1,515.8 GB/s** HBM bandwidth across all **8/8** matched dense Llama-3 8B/70B shapes (`0` PyTorch wins).
+    - **1.05x-1.44x** faster than dense PyTorch CUDA Graph (**1.08x-2.83x** vs Eager) across all **3/3** paged-KV (`page_size=16`) shapes.
   - Single-GPU A100-80GB ViT-B/16 inference & AdamW training (`BF16`/`FP32`, Alien-ML `cgraph=1`; PyTorch training uses `max-autotune-no-cudagraphs`, [`results_a100_vit.json`](../bench/ml/results_a100_vit.json), `12/12` FP64 parity):
     - **Overall speedup:** `1.04x-1.88x` faster across all 32 comparisons.
     - **Overall wins:** `32` of `32` comparisons (`>3%` win threshold).

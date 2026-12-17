@@ -15,8 +15,8 @@
       "parity_overlay": "Overlay /tmp/pt_parity.json onto /tmp/merged_recsys.json without modifying timing medians or raw timing JSONs: for each fused_recsys_results row set parity, parity_rel_l2, and parity_max_abs from the matching /tmp/pt_parity.json row, recompute summary.all_parity_pass and fused_summary.all_parity_pass as the logical AND of all per-cell parity == \"PASS\", and populate the top-level parity summary block."
     },
     "base_commit": "712a3525a0e09009a3fabd8dadc688c81d831e8d",
-    "capture_commit": "a0ad923696219589a120343993b26729e266ed78",
-    "validation_commit": "a0ad923696219589a120343993b26729e266ed78",
+    "capture_commit": "gpu/wave1-a100-sweep",
+    "validation_commit": "gpu/wave1-a100-sweep",
     "interleaved_source_commit": "a74d2f1d5120535fd7b48eaad9d098d12a8e24eb",
     "clean_archive_build": true,
     "ext_ml_manifest_sha256": "a66c2abc73c61a5de49ca22734e020851c364ccebbf0f67f3a47aa9e1ff3ff44",
@@ -25,7 +25,7 @@
     "libalien_ml_rt_so_sha256": "3d67bb795c6b12d7afe7d34681f97f73a42508fe3e93911f6901067a6938f960",
     "bench_a100_recsys_pt_py_sha256": "cab27e721081edc8dc403b35fb82b6201720f8290075fca4755d5e750545815d",
     "parity_capture_source": "Dedicated live parity pass (aln_parity.json + pt_parity.json, 33/33 PASS) overlaid onto 3-pass timing medians whose raw PyTorch trial JSONs retain unmodified parity_status=SKIP.",
-    "baseline_shift_disclosure": "The 36W/7T/0L scorecard combines 33 fused cells measured on A100-SXM4-80GB vs PyTorch 2.8.0+cu128 and 10 interleaved PLAN_RUN cells retained verbatim from A100-PG509-200 40 GiB vs PyTorch 2.17.0a0 (commit a74d2f1d5120535fd7b48eaad9d098d12a8e24eb, 10/10 live parity re-verified on A100-80GB with max_rel <= 7.91e-7 and active_handles=0). Five fused wins (dcnv2_b4096_d512_l4_infer_bf16, dcnv2_b4096_d512_l4_infer_f16, mmoe_b4096_e8_t4_infer_f16, mmoe_b4096_e8_t4_train_f32, and seq_colsum_f16) reflect the A100-80GB / PyTorch 2.8.0+cu128 capture setup rather than kernel speedups on those untouched model ops. Same-host 3-pass interleaved A/B code gains are in seq_bar_silu (+0.75%/+0.57%, zero-rem.u32 2D grid, 92.44 us / 1,633.4 GB/s device CG), seq_colsum (+0.30%/+0.49%, 256-thread vc=8 128B-coalesced L_fast8 + 4x-unrolled Stage-2), and seq_ln_fwd (+0.17%/+0.17%, ld.global.nc.L2::256B). Per-row headroom vs logged bare zero-math PTX HBM2e floors on this GPU (32.56 us 1R, 64.68 us 1R+1W, 92.58 us 2R+1W, 121.45 us 3R+1W): seq_bar_silu_{bf16,f16} (93.68/93.59 us host CG, 92.44 us device CG) and seq_ams_silu_{bf16,f16} (121.87/121.76 us host CG, 120.90 us device CG) sit at ~99%-100% of bare 2R+1W / 3R+1W floors; seq_ln_fwd_{bf16,f16} (65.87/65.69 us host CG) sit ~1.6%-1.8% above the bare 1R+1W floor (PyTorch is ~3.2%-3.4% above); seq_colsum_bf16 (37.21 us host CG, 37.22 us / 1,352.3 GB/s device CG) sits ~14.3% above the bare 32.56 us 1R floor due to cross-CTA partial writes + fence + atomic ticket + Stage-2 fold and remains Active WIP."
+    "baseline_shift_disclosure": "The 37W/6T/0L scorecard combines 33 fused cells measured on A100-SXM4-80GB vs PyTorch 2.8.0+cu128 and 10 interleaved PLAN_RUN cells retained verbatim from A100-PG509-200 40 GiB vs PyTorch 2.17.0a0 (10/10 live parity re-verified on A100-80GB). Same-host 3-pass in-process A/B seq_ops gains on A100-80GB: seq_ln_fwd dropped from 65.87/65.69 us to 64.96/64.82 us (40-reg compile-time 1/cols + L2::256B, flipping seq_ln_fwd_f16 from tie to alien win, within 0.2%-0.4% of the 64.68 us bare 1R+1W HBM2e floor), seq_colsum dropped from 37.21/37.09 us to 36.92/36.89 us (1024-thread 100%-occupancy v2.u32, seq_colsum_bf16 remains Active WIP at ~13.4% above bare 32.56 us 1R floor), and seq_bar_silu/seq_ams_silu sit at 99%-100% of bare 2R+1W / 3R+1W floors (93.60/93.53 us and 122.05/121.87 us)."
   },
   "hardware": {
     "fused_33_cells": {
