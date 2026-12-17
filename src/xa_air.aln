@@ -291,13 +291,29 @@
 (def xa-air-blk-params (b) (if (vecp b) (vec-ref b 3) (nth 3 b)))
 
 ;; Extracts the sequential air-inst instruction vector from an air-blk record.
-(def xa-air-blk-insts (b) (if (vecp b) (vec-ref b 4) (nth 4 b)))
+(def xa-air-blk-insts (b)
+  (cond
+    ((vecp b) (vec-ref b 4))
+    ((pairp b)
+     (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
+    (t nil)))
 
 ;; Extracts the terminating air-term record that ends a basic block.
-(def xa-air-blk-term (b) (if (vecp b) (vec-ref b 5) (nth 5 b)))
+(def xa-air-blk-term (b)
+  (cond
+    ((vecp b) (vec-ref b 5))
+    ((pairp b)
+     (let ((t1 (cdr b))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
+    (t nil)))
 
 ;; Extracts the block-level attribute list from an air-blk record.
-(def xa-air-blk-attrs (b) (if (vecp b) (vec-ref b 6) (nth 6 b)))
+(def xa-air-blk-attrs (b)
+  (cond
+    ((vecp b) (vec-ref b 6))
+    ((pairp b)
+     (let ((t1 (cdr b)))
+       (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (let ((t3 (cdr t2))) (if (pairp t3) (nth 3 t3) nil)) nil)) nil)))
+    (t nil)))
 
 ;; Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
 (def xa-air-mk-inst (dsts op args facts src attrs)
@@ -313,13 +329,29 @@
 (def xa-air-inst-args (ins) (if (vecp ins) (vec-ref ins 3) (nth 3 ins)))
 
 ;; Extracts the refinement facts attached to an instruction's result.
-(def xa-air-inst-facts (ins) (if (vecp ins) (vec-ref ins 4) (nth 4 ins)))
+(def xa-air-inst-facts (ins)
+  (cond
+    ((vecp ins) (vec-ref ins 4))
+    ((pairp ins)
+     (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 2 t2) nil)) nil)))
+    (t nil)))
 
 ;; Extracts the optional source-location span tag from an air-inst record.
-(def xa-air-inst-src (ins) (if (vecp ins) (vec-ref ins 5) (nth 5 ins)))
+(def xa-air-inst-src (ins)
+  (cond
+    ((vecp ins) (vec-ref ins 5))
+    ((pairp ins)
+     (let ((t1 (cdr ins))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (nth 3 t2) nil)) nil)))
+    (t nil)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
-(def xa-air-inst-attrs (ins) (if (vecp ins) (vec-ref ins 6) (nth 6 ins)))
+(def xa-air-inst-attrs (ins)
+  (cond
+    ((vecp ins) (vec-ref ins 6))
+    ((pairp ins)
+     (let ((t1 (cdr ins)))
+       (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (let ((t3 (cdr t2))) (if (pairp t3) (nth 3 t3) nil)) nil)) nil)))
+    (t nil)))
 
 ;; Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
 (def xa-air-mk-term (op args src attrs)
@@ -335,7 +367,11 @@
 (def xa-air-term-src (tm) (if (vecp tm) (vec-ref tm 3) (nth 3 tm)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-term record.
-(def xa-air-term-attrs (tm) (if (vecp tm) (vec-ref tm 4) (nth 3 (if (pairp tm) (cdr tm) nil))))
+(def xa-air-term-attrs (tm)
+  (cond
+    ((vecp tm) (vec-ref tm 4))
+    ((pairp tm) (let ((t1 (cdr tm))) (if (pairp t1) (nth 3 t1) nil)))
+    (t nil)))
 
 ;;; ============================================================================
 ;;; 2. Types, Constants, Effects, Capabilities, Traps, Orderings
