@@ -1433,6 +1433,29 @@
           ((fx< mvk 2) "")
           (t (xav-amir-check-mask-regs (xav-amir-mv-need-mask mvk) 0 fpm dm "<mv-return>" -1 -1 -1 fn-name idx)))))))
 
+;; Verify that every declared `val` GPR return lane (`rax`, `rdx`, `rcx`, `r8`) of a bound `raw-mv` function holds a
+;; tagged value (`vk != 0` and `vk != 2`) at `ret` (`op 21`), sealing raw/uninit return-lane smuggling to callers.
+(def xav-amir-ret-rmv-err ((vk i64) (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (if (not (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 20) (at rt-tbls 19)))
+    ""
+    (let* ((rvm (xav-rt-tbl rt-tbls 23 nil))
+           (vm (if (and (not (null rvm)) (has rvm fn-name))
+                 (get rvm fn-name)
+                 (let* ((mvmin (xav-rt-tbl rt-tbls 8 nil))
+                        (k (if (and (not (null mvmin)) (has mvmin fn-name)) (get mvmin fn-name) 0)))
+                   (if (fx>= k 2) (fxor 1 (xav-amir-mv-need-mask k)) 0)))))
+      (cond
+        ((fx= vm 0) "")
+        ((and (not (fx= (fxand vm 1) 0)) (let ((k (xav-vk-get vk 0))) (or (fx= k 0) (fx= k 2))))
+         (cat fn-name "@" (str idx) ": R1 violation: raw/uninit value in raw-mv val return reg rax at ret"))
+        ((and (not (fx= (fxand vm 4) 0)) (let ((k (xav-vk-get vk 2))) (or (fx= k 0) (fx= k 2))))
+         (cat fn-name "@" (str idx) ": R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
+        ((and (not (fx= (fxand vm 2) 0)) (let ((k (xav-vk-get vk 1))) (or (fx= k 0) (fx= k 2))))
+         (cat fn-name "@" (str idx) ": R1 violation: raw/uninit value in raw-mv val return reg rcx at ret"))
+        ((and (not (fx= (fxand vm 256) 0)) (let ((k (xav-vk-get vk 8))) (or (fx= k 0) (fx= k 2))))
+         (cat fn-name "@" (str idx) ": R1 violation: raw/uninit value in raw-mv val return reg r8 at ret"))
+        (t "")))))
+
 ;; GPR mask of the extra multi-value return registers a published count `k` makes the caller read: rdx for 2, rdx/rcx
 ;; for 3, rdx/rcx/r8 for 4 or more (the remaining values live in the GC-scanned mv-roots).
 (def xav-amir-mv-need-mask ((k i64)) -> i64

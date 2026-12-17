@@ -245,10 +245,9 @@
       (t ""))))
 
 (def- want-spec ((target str)) -> str
-  (let ((w64 (equal target "x86-64-pc-windows-msvc"))
-        (a64 (s/contains target "aarch64")))
+  (let ((w64 (equal target "x86-64-pc-windows-msvc")))
     (cat "par_f64_zero_t1=1,par_f64_zero_t2=2,"
-         "par_f64_c0_t1=" (if a64 "1" "0") ",par_f64_c0_t2=" (if a64 "2" "0") ","
+         "par_f64_c0_t1=1,par_f64_c0_t2=2,"
          "par_deep_t1=1,par_deep_t2_mid=2,par_deep_t2_1k=" (if w64 "0" "2") ","
          "par_deep_stk_t2=2,par_deep_t1_over=0,par_deep_spdiv_t1=1,"
          "par_fpr_spill_t1=1,par_fpr_spill_t2=2")))

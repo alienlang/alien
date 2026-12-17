@@ -1345,6 +1345,8 @@
           (values nil st (cat fn-name "@" (str idx) ": R3 violation: ret with a catch record still installed")))
          ((not (equal (xav-amir-ret-prov-err st fn-name idx) ""))
           (values nil st (xav-amir-ret-prov-err st fn-name idx)))
+         ((not (equal (xav-amir-ret-rmv-err vk rt-tbls fn-name idx) ""))
+          (values nil st (xav-amir-ret-rmv-err vk rt-tbls fn-name idx)))
          (t (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
                         rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um cd1) nil))))
       ((or (fx= op 7) (fx= op 8))

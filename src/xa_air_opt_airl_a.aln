@@ -846,10 +846,13 @@
               (ndef (put def-m d0 (list 'select-i64 c-op wa wb))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (put tag0-m d0 t) ci64-m cb1-m not-b1-m
            ndef subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
-      ;; Distribute l.val.bits across outer-block val l.select so downstream l.sar distribution & LICM can fire.
+      ;; Distribute l.val.bits across outer-block val l.select when both arms are statically fixnum so downstream l.sar
+      ;; distribution & LICM fire without breaking tag-check CSE or AArch64 pfix tracking across calls.
       ((and (not (null d)) (eq (car d) 'select-val) (null attrs)
             (xa-air-opt-l-diff-blk-p (nth 2 d) d0 valtbl)
-            (xa-air-opt-l-diff-blk-p (nth 3 d) d0 valtbl))
+            (xa-air-opt-l-diff-blk-p (nth 3 d) d0 valtbl)
+            (xa-air-opt-l-val-has-fix-p (nth 2 d) valtbl blocks)
+            (xa-air-opt-l-val-has-fix-p (nth 3 d) valtbl blocks))
        (let* ((c-op (nth 1 d)) (sa (nth 2 d)) (sb (nth 3 d))
               (tr1 (xa-air-opt-fresh-var "_sr_vb_" tmp-id valtbl)) (t1 (car tr1))
               (tr2 (xa-air-opt-fresh-var "_sr_vb_" (cdr tr1) valtbl)) (t2 (car tr2))
@@ -858,13 +861,9 @@
               (i3 (xa-air-mk-inst dsts "l.select" (list c-op (list 'var t1) (list 'var t2)) facts isrc nil))
               (acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
               (nacc (cons i3 (cons i2 (cons i1 acc0))))
-              (is-fix (or (xa-air-opt-l-val-has-fix-p a0 valtbl blocks)
-                          (and (xa-air-opt-l-val-has-fix-p sa valtbl blocks)
-                               (xa-air-opt-l-val-has-fix-p sb valtbl blocks))))
-              (ntag0 (if is-fix (put tag0-m d0 t) tag0-m))
               (ndef (put (put (put def-m t1 (list 'val-bits sa)) t2 (list 'val-bits sb))
                          d0 (list 'select-i64 c-op (list 'var t1) (list 'var t2)))))
-         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 ci64-m cb1-m not-b1-m
+         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (put tag0-m d0 t) ci64-m cb1-m not-b1-m
            ndef subst ext1 (cdr tr2) nacc t)))
       ((or (and (not (null d)) (eq (car d) 'const-fix))
            (not (null (xa-air-opt-l-hconst-fix a0 valtbl blocks))))
@@ -2620,20 +2619,20 @@
 ;; Swing 219: Strided Countdown Multi-Latch BCE (`xa-air-r8-cd-strided-bce-fn`)
 ;; ============================================================================
 
-;; Match `(l.sub (var mp) (imm-i dec))` returning positive `dec` (`8*k`, `8..256`), else 0.
-(def- xa-air-r8cd-dec-of (opnd mp def-m) -> i64
+;; Match `(l.sub (var mp) (imm-i dec))` returning positive `dec` (`sc*k`, `1 <= k <= 32`), else 0.
+(def- xa-air-r8cd-dec-of (opnd mp def-m (sc i64)) -> i64
   (if (not (eq (xa-air-v-op-tag opnd) 'var)) 0
     (let ((ins (get def-m (xa-air-v-op-arg1 opnd))))
       (if (null ins) 0
         (let ((as (xa-air-inst-args ins)))
           (if (and (equal (xa-air-r8-opstr ins) "l.sub") (fx= (xa-list-len as) 2) (equal (nth 0 as) (list 'var mp))
                    (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
-                   (fx>= (xa-air-v-op-arg1 (nth 1 as)) 8) (fx= (fxand (xa-air-v-op-arg1 (nth 1 as)) 7) 0)
-                   (fx<= (xa-air-v-op-arg1 (nth 1 as)) 256))
+                   (fx>= (xa-air-v-op-arg1 (nth 1 as)) sc) (fx= (fxand (xa-air-v-op-arg1 (nth 1 as)) (fx- sc 1)) 0)
+                   (fx<= (xa-air-v-op-arg1 (nth 1 as)) (fx* 32 sc)))
             (xa-air-v-op-arg1 (nth 1 as)) 0))))))
 
 ;; Walk dominator chain of `b` up to `h` checking whether `b` is dominated by a guard proving `mp >= need`.
-(def- xa-air-r8cd-guarded-p ((b i64) (h i64) (need i64) mp (cx vec) (fuel i64)) -> bool
+(def- xa-air-r8cd-guarded-p ((b i64) (h i64) (need i64) mp (sc i64) (cx vec) (fuel i64)) -> bool
   (if (or (fx= b h) (fx<= b 0) (fx<= fuel 0)) nil
     (let ((p (get (vec-ref cx 3) b)))
       (if (or (null p) (fx= p b)) nil
@@ -2650,29 +2649,25 @@
                (ok (and (fx= (xa-list-len cas) 2) (equal (nth 0 cas) (list 'var mp))
                         (eq (xa-air-v-op-tag (nth 1 cas)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 cas)))
                         (let ((k (xa-air-v-op-arg1 (nth 1 cas))))
-                          (or (and is-t (equal cop "l.ge") (fx>= k need)) (and is-t (equal cop "l.gt") (fx>= (fx+ k 8) need))
-                              (and is-f (equal cop "l.lt") (fx>= k need)) (and is-f (equal cop "l.le") (fx>= (fx+ k 8) need)))))))
-          (if ok t (xa-air-r8cd-guarded-p p h need mp cx (fx- fuel 1))))))))
+                          (or (and is-t (equal cop "l.ge") (fx>= k need)) (and is-t (equal cop "l.gt") (fx>= (fx+ k sc) need))
+                              (and is-f (equal cop "l.lt") (fx>= k need)) (and is-f (equal cop "l.le") (fx>= (fx+ k sc) need)))))))
+          (if ok t (xa-air-r8cd-guarded-p p h need mp sc cx (fx- fuel 1))))))))
 
-;; Verify all backedges decrement `mp` by `8*k_r` and are guarded by `mp >= 8*k_r`; returns `((pb . k_r) ...)` or nil.
-(def- xa-air-r8cd-check-backs (backs (midx i64) mp (h i64) (cx vec) acc)
+;; Verify all backedges decrement `mp` by `sc*k_r` and are guarded by `mp >= sc*k_r`; returns `((pb . k_r) ...)` or nil.
+(def- xa-air-r8cd-check-backs (backs (midx i64) mp (sc i64) (h i64) (cx vec) acc)
   (if (null backs) (reverse acc)
     (let* ((be (car backs)) (pb (car be)) (ea (cdr be))
-           (dec (if (fx< midx (xa-list-len ea)) (xa-air-r8cd-dec-of (nth midx ea) mp (vec-ref cx 8)) 0)))
-      (if (and (fx>= dec 8) (xa-air-r8cd-guarded-p pb h dec mp cx 32))
-        (xa-air-r8cd-check-backs (cdr backs) midx mp h cx (cons (cons pb (fxshr dec 3)) acc)) nil))))
+           (dec (if (fx< midx (xa-list-len ea)) (xa-air-r8cd-dec-of (nth midx ea) mp (vec-ref cx 8) sc) 0)))
+      (if (and (fx>= dec sc) (xa-air-r8cd-guarded-p pb h dec mp sc cx 32))
+        (xa-air-r8cd-check-backs (cdr backs) midx mp sc h cx (cons (cons pb (if (fx= sc 8) (fxshr dec 3) dec)) acc)) nil))))
 
-;; Find countdown counter `(list midx mp m0 pb-k-list)` among header params of `h`, or nil.
+;; Find countdown counter `(list midx mp m0 pb-k-list sc)` among header params of `h`, or nil.
 (def- xa-air-r8cd-find-cnt (ps (idx i64) pre-as backs (h i64) (cx vec))
   (if (or (null ps) (null pre-as)) nil
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (m0 (car pre-as))
-           (m0-ok (and (equal (str (xa-air-v-param-type p)) "i64") (eq (xa-air-v-op-tag m0) 'var)
-                       (let ((ins (get (vec-ref cx 8) (xa-air-v-op-arg1 m0))))
-                         (and (not (null ins)) (equal (xa-air-r8-opstr ins) "l.val.bits")
-                              (pairp (xa-air-inst-args ins)) (eq (xa-air-v-op-tag (car (xa-air-inst-args ins))) 'var)
-                              (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) (vec-ref cx 1)) "fix")))))
-           (pks (if m0-ok (xa-air-r8cd-check-backs backs idx pn h cx nil) nil)))
-      (if (not (null pks)) (list idx pn m0 pks)
+           (sc (if (equal (str (xa-air-v-param-type p)) "i64") (xa-air-r8cd-m0-scale m0 cx) 0))
+           (pks (if (fx> sc 0) (xa-air-r8cd-check-backs backs idx pn sc h cx nil) nil)))
+      (if (not (null pks)) (list idx pn m0 pks sc)
         (xa-air-r8cd-find-cnt (cdr ps) (fx+ idx 1) (cdr pre-as) backs h cx)))))
 
 ;; Unwrap strided chain `v = root + steps * stride` for `hd = (h . dset)`; returns `(list root stride steps)` or nil.
@@ -2727,7 +2722,7 @@
                (pn (if (null ch) nil (nth 0 ch))) (ae (if (null pn) nil (get (vec-ref lc 2) pn)))
                (st (if (null ch) nil (nth 1 ch))) (j (if (null ch) 0 (nth 2 ch)))
                (hit (and (not (null ae)) (or (null st) (equal st (nth 1 ae)))
-                         (xa-air-r8cd-guarded-p b h (fxshl (fx+ j 1) 3) (vec-ref lc 1) cx 32))))
+                         (xa-air-r8cd-guarded-p b h (fx* (fx+ j 1) (vec-ref lc 4)) (vec-ref lc 1) (vec-ref lc 4) cx 32))))
           (if (not hit)
             (xa-air-r8cd-scan-body bids (fx+ i 1) lc cx fm gm)
             (let ((lv (xa-air-v-op-arg1 (nth 1 as))))
@@ -2790,7 +2785,7 @@
            (backs (if (null dset) nil (xa-air-kd-sec-backs (map-keys body) blocks rn (xa-air-opt-rn-get rn h) hnm body nil)))
            (cnt (if (null backs) nil (xa-air-r8cd-find-cnt (xa-air-blk-params hb) 0 pre-as backs h cx)))
            (aux-m (if (null cnt) (map) (xa-air-r8cd-find-aux (xa-air-blk-params hb) 0 pre-as (vec backs (nth 3 cnt) (nth 0 cnt) h dset) cx (map))))
-           (sc (if (fx= (map-len aux-m) 0) nil (xa-air-r8cd-scan-body (map-keys body) 0 (vec h (nth 1 cnt) aux-m dset) cx (map) (map))))
+           (sc (if (fx= (map-len aux-m) 0) nil (xa-air-r8cd-scan-body (map-keys body) 0 (vec h (nth 1 cnt) aux-m dset (nth 4 cnt)) cx (map) (map))))
            (fm (if (null sc) (map) (car sc))) (gm (if (null sc) (map) (cdr sc)))
            (dks (if (fx< (map-len fm) 2) nil (map-keys dset)))
            (db (if (null dks) nil (xa-air-r3wg-dset dks -1 0 blocks (map) (map)))))
@@ -2805,10 +2800,14 @@
                (fn4 (xa-air-r8-fresh-n 4 "_cd_h" 0 vt nil)) (ns (car fn4))
                (posn (nth 0 ns)) (zposn (nth 1 ns)) (s3n (nth 2 ns)) (nm1n (nth 3 ns))
                (fg (xa-air-opt-fresh-var "_cd_go" (cdr fn4) vt)) (gon (car fg))
-               (is0 (list (xa-air-r8-mk nm1n "i64" "l.sub" (list (list 'var s3n) '(imm-i 1)))
-                          (xa-air-r8-mk s3n "i64" "l.sar" (list m0 '(imm-i 3)))
-                          (xa-air-r8-mk zposn "i64" "l.zext" (list '(imm-type "i64") (list 'var posn)))
-                          (xa-air-r8-mk posn "b1" "l.gt" (list m0 '(imm-i 0)))))
+               (is0 (if (fx= (nth 4 cnt) 8)
+                      (list (xa-air-r8-mk nm1n "i64" "l.sub" (list (list 'var s3n) '(imm-i 1)))
+                            (xa-air-r8-mk s3n "i64" "l.sar" (list m0 '(imm-i 3)))
+                            (xa-air-r8-mk zposn "i64" "l.zext" (list '(imm-type "i64") (list 'var posn)))
+                            (xa-air-r8-mk posn "b1" "l.gt" (list m0 '(imm-i 0))))
+                      (list (xa-air-r8-mk nm1n "i64" "l.sub" (list m0 '(imm-i 1)))
+                            (xa-air-r8-mk zposn "i64" "l.zext" (list '(imm-type "i64") (list 'var posn)))
+                            (xa-air-r8-mk posn "b1" "l.gt" (list m0 '(imm-i 0))))))
                (gr (xa-air-r8cd-emit-guards (map-keys gm) gm nm1n zposn (cdr fg) vt is0))
                (gis (xa-append-fast (cdr gr) (list (xa-air-r8-mk gon "b1" "l.ne" (list (list 'var (car gr)) '(imm-i 0))))))
                (dp-blk (xa-air-mk-blk -1 dp-nm dp-ps (xa-air-list-to-vec gis)

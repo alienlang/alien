@@ -1926,25 +1926,42 @@
              (if (eq wl1 'bad) nil
                (xa-be-x64-lc-reach-ok-p wl1 (put seen lbl t) a lim lt-m (fx- fuel 1)))))))))
 
+;; True when function prologue establishes an NHR frame (`(20 1515870806)`: zero GC roots, no live heap regs).
+(def- xa-be-x64-lc-nhr-p (xs (k i64)) -> bool
+  (if (or (null xs) (fx<= k 0)) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((equal ins '(20 1515870806)) t)
+        ((and (fx= op 5) (equal (nth 2 ins) "rt_sb_stack_err")) (xa-be-x64-lc-nhr-p (cdr xs) (fx- k 1)))
+        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21)) nil)
+        (t (xa-be-x64-lc-nhr-p (cdr xs) (fx- k 1)))))))
+
+;; Deadness check for loop-carried cache reg `r`: allows 0-arg noreturn traps as dead exits for volatiles and (under NHR)
+;; prologue-saved callee-saved registers, while keeping GC roots `{rbx, r14, r15}` and heap regs `{r12, r13}` fail-closed.
+(def- xa-be-x64-lc-dead-p ((r i64) xs lt-m no-mv-ret-p lv-ctx (nhr-p bool)) -> bool
+  (or (xa-be-x64-pp-sld-dead-p r xs lt-m no-mv-ret-p lv-ctx)
+      (and (or nhr-p (not (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))))
+           (xa-be-x64-pp-sld-dead-nonptr-p r xs lt-m no-mv-ret-p lv-ctx))))
+
 ;; True when register `r` is dead at every exit label in `exits`.
-(def- xa-be-x64-lc-dead-exits-p ((r i64) exits lt-m no-mv-ret-p lv-ctx) -> bool
+(def- xa-be-x64-lc-dead-exits-p ((r i64) exits lt-m no-mv-ret-p lv-ctx (nhr-p bool)) -> bool
   (if (null exits) t
     (let ((tl (get lt-m (car exits))))
       (and (not (null tl))
-           (xa-be-x64-pp-sld-dead-p r tl lt-m no-mv-ret-p lv-ctx)
-           (xa-be-x64-lc-dead-exits-p r (cdr exits) lt-m no-mv-ret-p lv-ctx)))))
+           (xa-be-x64-lc-dead-p r tl lt-m no-mv-ret-p lv-ctx nhr-p)
+           (xa-be-x64-lc-dead-exits-p r (cdr exits) lt-m no-mv-ret-p lv-ctx nhr-p)))))
 
 ;; Pick the first register in `cands` not in `forb`, dead at `hdr-tail`, `after-be`, and every exit in `exits`.
-(def- xa-be-x64-lc-pick-reg (cands (forb i64) hdr-tail after-be exits lt-m no-mv-ret-p lv-ctx) -> i64
+(def- xa-be-x64-lc-pick-reg (cands (forb i64) hdr-tail after-be exits lt-m no-mv-ret-p lv-ctx (nhr-p bool)) -> i64
   (if (null cands) -1
     (let ((r (car cands)))
       (if (and (fx= (fxand forb (fxshl 1 r)) 0)
                (not (fx= r (nth 3 lv-ctx)))
-               (xa-be-x64-pp-sld-dead-p r hdr-tail lt-m no-mv-ret-p lv-ctx)
-               (xa-be-x64-pp-sld-dead-p r after-be lt-m no-mv-ret-p lv-ctx)
-               (xa-be-x64-lc-dead-exits-p r exits lt-m no-mv-ret-p lv-ctx))
+               (xa-be-x64-lc-dead-p r hdr-tail lt-m no-mv-ret-p lv-ctx nhr-p)
+               (xa-be-x64-lc-dead-p r after-be lt-m no-mv-ret-p lv-ctx nhr-p)
+               (xa-be-x64-lc-dead-exits-p r exits lt-m no-mv-ret-p lv-ctx nhr-p))
         r
-        (xa-be-x64-lc-pick-reg (cdr cands) forb hdr-tail after-be exits lt-m no-mv-ret-p lv-ctx)))))
+        (xa-be-x64-lc-pick-reg (cdr cands) forb hdr-tail after-be exits lt-m no-mv-ret-p lv-ctx nhr-p)))))
 
 ;; Collect callee-saved GPRs (`rbx`, `r12..r15`) saved in the function prologue before the first branch/call.
 (def- xa-be-x64-lc-pro-saved (xs (k i64) acc)
@@ -1972,26 +1989,26 @@
 
 ;; Find the first back-edge loop header matching `lc-scan-path` with loop-invariant `a`/`lim`, proven 32-bit `ri`,
 ;; and two dead cache registers `(k1, k2)`.
-(def- xa-be-x64-lc-find (xs bm cands lt-m ref-m no-mv-ret-p lv-ctx)
+(def- xa-be-x64-lc-find (xs bm cands lt-m ref-m no-mv-ret-p lv-ctx (nhr-p bool))
   (if (null xs) nil
     (let ((ins (car xs)) (r1 (cdr xs)))
       (if (not (and (fx= (car ins) 0) (has bm (nth 1 ins))))
-        (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx)
+        (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx nhr-p)
         (let* ((hdr (nth 1 ins))
                (hit (xa-be-x64-lc-scan-path r1 hdr 24 ref-m nil 0 nil)))
           (if (null hit)
-            (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx)
+            (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx nhr-p)
             (let* ((rev-pfx (nth 0 hit)) (lm (nth 1 hit)) (sm (nth 2 hit))
                    (rwm (nth 3 hit)) (exits (nth 4 hit)) (pfx-exits (nth 5 hit))
                    (a (nth 2 lm)) (ri (nth 3 lm)) (lim (nth 4 lm)) (after-ld (nth 9 lm)) (after-be (nth 3 sm))
                    (ok-ri (and (xa-be-x64-lc-ri32-p ri rev-pfx)
-                               (xa-be-x64-pp-sld-dead-p ri after-ld lt-m no-mv-ret-p lv-ctx)))
+                               (xa-be-x64-lc-dead-p ri after-ld lt-m no-mv-ret-p lv-ctx nhr-p)))
                    (ok-inv (and ok-ri (xa-be-x64-lc-reach-ok-p (list hdr) (map) a lim lt-m 512)))
-                   (k1 (if ok-inv (xa-be-x64-lc-pick-reg cands rwm r1 after-be exits lt-m no-mv-ret-p lv-ctx) -1))
-                   (k2 (if (fx>= k1 0) (xa-be-x64-lc-pick-reg cands (fxor rwm (fxshl 1 k1)) r1 after-be exits lt-m no-mv-ret-p lv-ctx) -1)))
+                   (k1 (if ok-inv (xa-be-x64-lc-pick-reg cands rwm r1 after-be exits lt-m no-mv-ret-p lv-ctx nhr-p) -1))
+                   (k2 (if (fx>= k1 0) (xa-be-x64-lc-pick-reg cands (fxor rwm (fxshl 1 k1)) r1 after-be exits lt-m no-mv-ret-p lv-ctx nhr-p) -1)))
               (if (fx>= k2 0)
                 (list hdr k1 k2 lm sm (reverse rev-pfx) r1 pfx-exits)
-                (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx)))))))))
+                (xa-be-x64-lc-find r1 bm cands lt-m ref-m no-mv-ret-p lv-ctx nhr-p)))))))))
 
 ;; True when `pfx` tail neither reads nor writes any register in `mask` (`iv`/`lim2`), and every branch target has dead RFLAGS.
 (def- xa-be-x64-lc-u2-pfx-ok-p (xs (mask i64) lt-m) -> bool
@@ -2100,24 +2117,24 @@
 
 ;; True when zero-copy `k2` mode is sound: `rv` is dead at `hdr-tail`, `after-be`, `lt1`, and every `pfx` side-exit
 ;; reached before `pfx` overwrites `rv`, and `rv` is neither the loop counter `iv` nor the loop bound `lim2`.
-(def- xa-be-x64-lc-zc-ok-p ((rv i64) pfx hdr-tail after-be lt1 bt0 lt-m no-mv-ret-p lv-ctx) -> bool
+(def- xa-be-x64-lc-zc-ok-p ((rv i64) pfx hdr-tail after-be lt1 bt0 lt-m no-mv-ret-p lv-ctx (nhr-p bool)) -> bool
   (let ((b0 (nth 0 bt0)) (b1 (nth 1 bt0))
         (ex (cons lt1 (xa-be-x64-lc-zc-pfx-exits pfx rv nil))))
     (and (not (fx= rv (nth 1 b0))) (not (fx= rv (nth 1 b1))) (not (fx= rv (nth 2 b1)))
-         (xa-be-x64-pp-sld-dead-p rv hdr-tail lt-m no-mv-ret-p lv-ctx)
-         (xa-be-x64-pp-sld-dead-p rv after-be lt-m no-mv-ret-p lv-ctx)
-         (xa-be-x64-lc-dead-exits-p rv ex lt-m no-mv-ret-p lv-ctx))))
+         (xa-be-x64-lc-dead-p rv hdr-tail lt-m no-mv-ret-p lv-ctx nhr-p)
+         (xa-be-x64-lc-dead-p rv after-be lt-m no-mv-ret-p lv-ctx nhr-p)
+         (xa-be-x64-lc-dead-exits-p rv ex lt-m no-mv-ret-p lv-ctx nhr-p))))
 
 ;; Emit rewritten scalar forwarding body (and optional 4x unrolled fast loop) for `xa-be-x64-pp-lc-stlf`.
 ;; Any referenced `(0 L2)` is routed to a cold stub that resets `k1 = sentinel` and stores `rv` directly (never poisoning `k1`/`k2`).
-(def- xa-be-x64-lc-rw-body (xs hdr (k1 i64) (k2 i64) lm sm pfx hdr-tail pfx-exits (lp str) miss-l got-l st-l t2-l lt-m no-mv-ret-p lv-ctx acc stubs)
+(def- xa-be-x64-lc-rw-body (xs hdr (k1 i64) (k2 i64) lm sm pfx hdr-tail pfx-exits (lp str) miss-l got-l st-l t2-l lt-m no-mv-ret-p lv-ctx (nhr-p bool) acc stubs)
   (let* ((lop (nth 0 lm)) (rv (nth 1 lm)) (a (nth 2 lm)) (ri (nth 3 lm)) (lim (nth 4 lm))
          (shk (nth 5 lm)) (disp (nth 6 lm)) (lt1 (nth 7 lm)) (l1 (nth 8 lm))
          (rw (nth 0 sm)) (lt2 (nth 1 sm)) (bt0 (nth 2 sm)) (after-be (nth 3 sm)) (lgot0 (nth 4 sm)) (l2 (nth 5 sm))
          (gl (if (null lgot0) got-l lgot0))
          (b20 (nth 2 bt0))
          (zc-p (and (fx= lop 42) (null lgot0)
-                    (xa-be-x64-lc-zc-ok-p rv pfx hdr-tail after-be lt1 bt0 lt-m no-mv-ret-p lv-ctx)))
+                    (xa-be-x64-lc-zc-ok-p rv pfx hdr-tail after-be lt1 bt0 lt-m no-mv-ret-p lv-ctx nhr-p)))
          (u2-st (if zc-p (xa-be-x64-lc-u2-build pfx hdr k1 k2 lm sm lp lt-m no-mv-ret-p lv-ctx stubs) nil))
          (be-tgt (if (null u2-st) (nth 2 b20) (cat lp "u2_ent")))
          (bt (list (nth 0 bt0) (nth 1 bt0) (list 5 (nth 1 b20) be-tgt)))
@@ -2160,15 +2177,15 @@
     (cons (list 4 k1 sent) acc)))
 
 ;; Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
-(def- xa-be-x64-lc-rw-fn (xs hdr (k1 i64) (k2 i64) lm sm pfx hdr-tail pfx-exits (lp str) (in-hdr bool) (done bool) (prev-op i64) (sid i64) lt-m no-mv-ret-p lv-ctx acc stubs)
+(def- xa-be-x64-lc-rw-fn (xs hdr (k1 i64) (k2 i64) lm sm pfx hdr-tail pfx-exits (lp str) (in-hdr bool) (done bool) (prev-op i64) (sid i64) lt-m no-mv-ret-p lv-ctx (nhr-p bool) acc stubs)
   (if (null xs) (xa-rev-prepend acc (reverse stubs))
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)) (sent 4611686018427387904))
       (cond
         ((and in-hdr (not done) (equal (xa-be-x64-lc-match-ld xs) lm))
          (let* ((ml (cat lp "m_" (str sid))) (gl (cat lp "g_" (str sid)))
                 (sl (cat lp "s_" (str sid))) (tl (cat lp "t_" (str sid)))
-                (rb (xa-be-x64-lc-rw-body xs hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp ml gl sl tl lt-m no-mv-ret-p lv-ctx acc stubs)))
-           (xa-be-x64-lc-rw-fn (nth 0 rb) hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil t 5 (fx+ sid 1) lt-m no-mv-ret-p lv-ctx (nth 1 rb) (nth 2 rb))))
+                (rb (xa-be-x64-lc-rw-body xs hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp ml gl sl tl lt-m no-mv-ret-p lv-ctx nhr-p acc stubs)))
+           (xa-be-x64-lc-rw-fn (nth 0 rb) hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil t 5 (fx+ sid 1) lt-m no-mv-ret-p lv-ctx nhr-p (nth 1 rb) (nth 2 rb))))
         ((and (fx= op 0) (equal (nth 1 ins) hdr))
          (let* ((has-aln (and (or (fx= prev-op 51) (fx= prev-op 191) (fx= prev-op 267)) (pairp acc)))
                 (fall-p (not (or (fx= prev-op 7) (fx= prev-op 8) (fx= prev-op 21) (fx= prev-op 60)
@@ -2178,13 +2195,13 @@
                         ((not fall-p) (cons ins acc))
                         (has-aln (cons ins (cons (car acc) (xa-be-x64-lc-push-init k1 k2 sent (cdr acc)))))
                         (t (cons ins (xa-be-x64-lc-push-init k1 k2 sent acc))))))
-           (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp (not done) done 0 sid lt-m no-mv-ret-p lv-ctx acc1 stubs)))
+           (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp (not done) done 0 sid lt-m no-mv-ret-p lv-ctx nhr-p acc1 stubs)))
         ((and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) hdr))
-         (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx
+         (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx nhr-p
            (cons (list 7 hdr) (xa-be-x64-lc-push-init k1 k2 sent acc)) stubs))
         ((and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) hdr))
-         (if (and (xa-be-x64-pp-sld-dead-p k1 r1 lt-m no-mv-ret-p lv-ctx)
-                  (or (not (fx= k2 10)) (xa-be-x64-pp-sld-dead-p 10 r1 lt-m no-mv-ret-p lv-ctx)))
+         (if (and (xa-be-x64-lc-dead-p k1 r1 lt-m no-mv-ret-p lv-ctx nhr-p)
+                  (or (not (fx= k2 10)) (xa-be-x64-lc-dead-p 10 r1 lt-m no-mv-ret-p lv-ctx nhr-p)))
            (let* ((p0 (if (pairp acc) (car acc) nil)) (po (if (null p0) -1 (car p0)))
                   (fuse-p (or (and (or (fx= po 22) (fx= po 28))
                                    (not (fx= (nth 1 p0) k1)) (not (fx= (nth 2 p0) k1))
@@ -2194,14 +2211,14 @@
                   (acc1 (if fuse-p
                           (cons (list 5 (nth 1 ins) hdr) (cons p0 (xa-be-x64-lc-push-init k1 k2 sent (cdr acc))))
                           (cons (list 5 (nth 1 ins) hdr) (xa-be-x64-lc-push-init k1 k2 sent acc)))))
-             (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx acc1 stubs))
+             (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx nhr-p acc1 stubs))
            (let ((rl (cat lp "r_" (str sid))))
-             (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 (fx+ sid 1) lt-m no-mv-ret-p lv-ctx
+             (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 (fx+ sid 1) lt-m no-mv-ret-p lv-ctx nhr-p
                (cons (list 5 (nth 1 ins) rl) acc)
                (cons (list 7 hdr) (xa-be-x64-lc-push-init k1 k2 sent (cons (list 0 rl) stubs)))))))
-        ((fx= op 6) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
-        ((fx= op 8) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx (cons (list 7 (nth 1 ins)) acc) stubs))
-        (t (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done op sid lt-m no-mv-ret-p lv-ctx (cons ins acc) stubs))))))
+        ((fx= op 6) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx nhr-p (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
+        ((fx= op 8) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx nhr-p (cons (list 7 (nth 1 ins)) acc) stubs))
+        (t (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done op sid lt-m no-mv-ret-p lv-ctx nhr-p (cons ins acc) stubs))))))
 
 ;; True when any key in `ks` starts with prefix `pfx`.
 (def- xa-be-x64-lc-pfx-used-p (ks (pfx str)) -> bool
@@ -2529,8 +2546,9 @@
                    (ctx (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx)))
               (if (null ctx) ir
                 (let* ((cands (xa-append-fast '(11 9 8 6 2 1 0 10) (xa-be-x64-lc-pro-saved ir 20 nil)))
-                       (hit (xa-be-x64-lc-find ir bm cands lt-m ref-m no-mv-ret-p ctx)))
+                       (nhr-p (xa-be-x64-lc-nhr-p ir 16))
+                       (hit (xa-be-x64-lc-find ir bm cands lt-m ref-m no-mv-ret-p ctx nhr-p)))
                   (if (null hit) ir
                     (let ((lp (xa-be-x64-lc-fresh-pfx (xa-be-x64-pp-fn-tag ir) lt-m ref-m 0)))
                       (xa-be-x64-lc-rw-fn ir (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) (nth 4 hit)
-                        (nth 5 hit) (nth 6 hit) (nth 7 hit) lp nil nil -1 0 lt-m no-mv-ret-p ctx nil nil))))))))))))
+                        (nth 5 hit) (nth 6 hit) (nth 7 hit) lp nil nil -1 0 lt-m no-mv-ret-p ctx nhr-p nil nil))))))))))))

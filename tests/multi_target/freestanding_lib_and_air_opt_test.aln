@@ -328,7 +328,12 @@
                                 "        (fx+ (shared-sub-cmp a b)\n"
                                 "          (fx+ (duty-clamp b) (fx+ (admit-ok 10 20 30) (low3-br 1 0))))))))))\n")))
          (_ (write-file f-lib (cat aln-defs aln-exps)))
-         (_ (write-file f-waln (cat aln-defs "(def emit-err-ret ((x i64)) -> i64 !io (print-err \"boom\") x)\n" aln-exps "(export-c \"emit_err_ret\" emit-err-ret ((x i64)) -> i64)\n")))
+         (_ (write-file f-waln (cat aln-defs
+                                 "(def print-err-ret ((x i64)) -> i64 !io (print-err \"diag\") x)\n"
+                                 "(def emit-err-trap ((x i64)) -> i64 (if (fx= x 42) (error \"boom\") x))\n"
+                                 aln-exps
+                                 "(export-c \"print_err_ret\" print-err-ret ((x i64)) -> i64)\n"
+                                 "(export-c \"emit_err_trap\" emit-err-trap ((x i64)) -> i64)\n")))
          (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
          (r2 (sh/exec-cmd (list "build/alien" "-O2" "--file" f-aln "--out-elf" f-o2) ""))
          (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
@@ -371,8 +376,10 @@
                                "if (e.duty_clamp(lo) !== 1000n || e.duty_clamp(hi) !== 0n || e.duty_clamp(70n) !== 495n) process.exit(5);\n"
                                "if (e.admit_ok(hi, 0n, hi) !== 1n || e.admit_ok(hi, 1n, hi) !== 0n || e.admit_ok(lo, 0n, hi) !== 0n) process.exit(6);\n"
                                "if (e.low3_br(0n, 0n) !== 127n || e.low3_br(1n, 0n) !== 303n || e.low3_br(2n, 1n) !== 300n || e.low3_br(8n, 0n) !== 119n) process.exit(11);\n"
-                               "if (e.emit_err_ret(42n) !== 42n) process.exit(7);\n"
-                               "if (e.alien_last_error() === 0) process.exit(8);\n"
+                               "if (e.print_err_ret(7n) !== 7n || e.alien_last_error() !== 0) process.exit(7);\n"
+                               "if (e.emit_err_trap(7n) !== 7n || e.alien_last_error() !== 0) process.exit(12);\n"
+                               "let trapped = false; try { e.emit_err_trap(42n); } catch (_) { trapped = true; }\n"
+                               "if (!trapped || e.alien_last_error() === 0) process.exit(8);\n"
                                "if (e.admit_ok(10n, 20n, 30n) !== 1n) process.exit(9);\n"
                                "if (e.alien_last_error() !== 0) process.exit(10);\n")))
          (rn (if (fx= (at rw 0) 0) (sh/exec-cmd (list "node" f-js f-w) "") rw))
