@@ -1518,21 +1518,21 @@
               (_cu/ins (cat pred hint ".v2.u32 " (lr2 "w" (fx+ wb (fx* 4 nv4))) ", [%rd50]")))
         nil)))
 
-  ;; Emits coalesced predicated v4 + optional v2 stores from %w(wb ..) to %rd20 + off + %rd5.
+  ;; Emits coalesced v4 + optional v2 stores from %w(wb ..) to %rd21 (= %rd20 + %rd5) + off.
   (def- ln-pk-warp-vstore ((wb i64) (nv4 i64) (nv2 i64)) -> (list str)
     (append
+      (list (_cu/ins "add.u64 %rd21, %rd20, %rd5"))
       (lfor nv4 (lambda ((k i64)) -> (list str)
-                  (list (_cu/ins (cat "add.u64 %rd50, %rd20, " (_cu/rg "rd" (fx+ 10 k))))
-                        (_cu/ins "add.u64 %rd50, %rd50, %rd5")
-                        (_cu/ins (cat "@%p1 st.global.v4.b32 [%rd50], " (lr4 "w" (fx+ wb (fx* 4 k))))))))
+                  (list (_cu/ins (cat "add.u64 %rd50, %rd21, " (_cu/rg "rd" (fx+ 10 k))))
+                        (_cu/ins (cat "st.global.v4.b32 [%rd50], " (lr4 "w" (fx+ wb (fx* 4 k))))))))
       (if (fx= nv2 1)
-        (list (_cu/ins (cat "add.u64 %rd50, %rd20, " (_cu/rg "rd" (fx+ 10 nv4))))
-              (_cu/ins "add.u64 %rd50, %rd50, %rd5")
-              (_cu/ins (cat "@%p1 st.global.v2.b32 [%rd50], " (lr2 "w" (fx+ wb (fx* 4 nv4))))))
+        (list (_cu/ins (cat "add.u64 %rd50, %rd21, " (_cu/rg "rd" (fx+ 10 nv4))))
+              (_cu/ins (cat "st.global.v2.b32 [%rd50], " (lr2 "w" (fx+ wb (fx* 4 nv4))))))
         nil)))
 
   ;; Single-pass statistics + affine + pack over nw words (%w0..nw-1) with hoisted w (%w16..), b (%w32..) and
   ;; optional pre-SiLU (kept in FP32 without intermediate 16-bit rounding, yielding higher precision than unfused).
+  ;; Adjacent-pair mean sum (x_{2q} + x_{2q+1}) halves FADD chain depth while preserving [1, -1, 2^-24] cancellation.
   (def- ln-pk-warp-body ((dt sym) (nw i64) (pre-silu bool)) -> (list str)
     (append
       (lfor nw (lambda ((q i64)) -> (list str)
@@ -1542,9 +1542,11 @@
                              (v8/pk-silu x0 "%f26")
                              (v8/pk-silu x1 "%f27"))
                      (ln-pk-widen2 dt (_cu/rg "w" q) x0 x1)))))
-      (list (_cu/ins "mov.f32 %f30, 0f00000000"))
-      (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)
-                         (list (_cu/ins (cat "add.f32 %f30, %f30, " (_cu/rg "x" i))))))
+      (list (_cu/ins "add.f32 %f30, %x0, %x1"))
+      (lfor (fx- nw 1) (lambda ((k i64)) -> (list str)
+                         (let ((q (fx+ k 1)))
+                           (list (_cu/ins (cat "add.f32 %f31, " (_cu/rg "x" (fx* 2 q)) ", " (_cu/rg "x" (fx+ (fx* 2 q) 1))))
+                                 (_cu/ins "add.f32 %f30, %f30, %f31")))))
       (ln-pk-bfly-n 32 "%f30")
       (list (_cu/ins "mul.f32 %f32, %f30, %f102") (_cu/ins "mov.f32 %f34, 0f00000000") (_cu/ins "mov.f32 %f35, 0f00000000"))
       (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)
@@ -1591,14 +1593,13 @@
         (ln-pk-warp-offs nv4 nv2)
         (ln-pk-warp-vload "%rd2" 16 nv4 nv2 "ld.global.nc" "")
         (ln-pk-warp-vload "%rd3" 32 nv4 nv2 "ld.global.nc" "")
-        (list "L_top:" (_cu/ins "setp.ge.u32 %p0, %r8, %r100") (_cu/ins "@%p0 bra L_end")
-              (_cu/ins "add.u32 %r20, %r8, %r2") (_cu/ins "setp.lt.u32 %p1, %r20, %r100")
-              (_cu/ins "@!%p1 bra L_end")
+        (list (_cu/ins "add.u32 %r20, %r8, %r2")
+              "L_top:" (_cu/ins "setp.ge.u32 %p0, %r20, %r100") (_cu/ins "@%p0 bra L_end")
               (_cu/ins "mul.wide.u32 %rd20, %r20, %r10") (_cu/ins "add.u64 %rd20, %rd20, %rd1"))
         (ln-pk-warp-vload "%rd20" 0 nv4 nv2 "ld.global.nc.L2::256B" "")
         (ln-pk-warp-body dt nw pre-silu)
         (ln-pk-warp-vstore 64 nv4 nv2)
-        (list (_cu/ins "add.u32 %r8, %r8, %r9") (_cu/ins "bra L_top"))
+        (list (_cu/ins "add.u32 %r20, %r20, %r9") (_cu/ins "bra L_top"))
         (ln-pk-scalar-ex dt 32 pre-silu)
         (list "L_end:" (_cu/ins "ret") "}"))))
 
