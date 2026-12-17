@@ -302695,10 +302695,14 @@ BJ U2 ^ !BJ0 xA8w
   (cond ((or (equal ty "i8") (equal ty "b1")) 1) ((equal ty "i16") 2)
         ((or (equal ty "i32") (equal ty "f32")) 4) ((equal ty "vec") 16) (t 8)))
 
-;; True when a hot non-compact `-O2 --wasm-compact` user function should inline memory/arith ops instead of calling stubs.
+;; True when a hot non-compact `-O2` user function block should inline memory/arith ops instead of calling stubs.
 (def xa-be-wasm-hot-inline-mem-p (fx mc)
-  (and (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact")
-       (not (get fx "fn-compact")) (not (get fx "rt-p"))))
+  (and (xa-be-wasm-o mc "o2") (not (get fx "fn-compact")) (not (get fx "rt-p"))
+       (or (xa-be-wasm-o mc "compact")
+           (let ((bi (get fx "cur-bi")) (scfg (get fx "scfg")))
+             (if (and (not (null bi)) (not (null scfg)))
+               (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold"))
+               t)))))
 
 ;; Name of the outlined bounds-check helper for access width nb, or nil.
 (def xa-be-wasm-chk-stub (nb)
@@ -303565,7 +303569,10 @@ BJ U2 ^ !BJ0 xA8w
          (mty (if (null ty) (xa-be-wasm-tyname (xa-air-v-param-type d)) ty))
          (off (if (pairp (cdr rest)) (nth 1 rest) (list 'imm-i 0)))
          (hot-p (xa-be-wasm-hot-inline-mem-p fx mc))
-         (ld-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld64_o" mc)))
+         (hot64-p (and hot-p (or (xa-be-wasm-o mc "compact") (get fx "use-tlim8")
+                                 (let ((ilb (get fx "in-loop-blks")) (bi (get fx "cur-bi")))
+                                   (and (not (null ilb)) (not (null bi)) (not (null (get ilb bi))))))))
+         (ld-info (if hot64-p nil (xa-be-wasm-fn-info "__wasm_ld64_o" mc)))
          (ld8-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld8_o" mc)))
          (ld32-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld32_o" mc)))
          (chk-p (and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))))
@@ -303605,7 +303612,10 @@ BJ U2 ^ !BJ0 xA8w
          (vop (nth 2 rest))
          (mty (if (null ty) (xa-be-wasm-opty vop fx) ty))
          (hot-p (xa-be-wasm-hot-inline-mem-p fx mc))
-         (st-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st64_o" mc)))
+         (hot64-p (and hot-p (or (xa-be-wasm-o mc "compact") (get fx "use-tlim8")
+                                 (let ((ilb (get fx "in-loop-blks")) (bi (get fx "cur-bi")))
+                                   (and (not (null ilb)) (not (null bi)) (not (null (get ilb bi))))))))
+         (st-info (if hot64-p nil (xa-be-wasm-fn-info "__wasm_st64_o" mc)))
          (st8-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st8_o" mc)))
          (st32-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_st32_o" mc)))
          (chk-p (and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))))
@@ -304286,16 +304296,20 @@ BJ U2 ^ !BJ0 xA8w
       (lget (get fx "tc")) (gset (xa-be-wasm-g-tg-state)))
     acc))
 
-;; Lazy `$act == 2` host-import exit: 0 calls and 0 memory accesses on non-reentrant calls when memory.size is unchanged;
-;; resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)` if a re-entered export trapped
-;; (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
+;; Lazy `$act == 2` host-import exit: single fused cold branch with 0 calls and 0 memory accesses on non-reentrant
+;; calls when memory.size is unchanged; resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)`
+;; if a re-entered export trapped (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
 (def- xa-be-wasm-host-leave (fx mc acc)
   (let* ((ta (get fx "ta"))
          (a0 (xa-be-wasm-asm acc
-               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)
-               (gget (xa-be-wasm-g-act)) (i32 2) (op 71)
+               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71)
+               (gget (xa-be-wasm-g-act)) (i32 2) (op 71) (op 114)
                (gget (xa-be-wasm-g-imp-rec)) (lget ta) (op 82) (op 114)
+               (if 64)
+               (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)
+               (gget (xa-be-wasm-g-act)) (i32 2) (op 71) (gget (xa-be-wasm-g-imp-rec)) (lget ta) (op 82) (op 114)
                (if 64) (lget ta) (call-fn "rt_wasm_host_return" mc) (end)
+               (end)
                (i32 1) (gset (xa-be-wasm-g-act)))))
     (if (xa-be-wasm-uses-try-p mc)
       (let ((scr (xa-be-wasm-scratch mc)) (le (xa-be-wasm-lasterr mc)))
@@ -310089,17 +310103,15 @@ BJ U2 ^ !BJ0 xA8w
     (xa-be-wasm-mcu-exp-params (cdr ps) (fx+ i 1) mc
       (xa-be-wasm-mcu-ffi-in-fast i (cdr (car ps)) mc acc))))
 
-;; Inline fixnum return unboxing for `i64`/`int` MCU exports; skips runtime check when `fixret-p` proves a fixnum result.
-(def- xa-be-wasm-mcu-ffi-out-fast (ret rloc fixret-p mc acc)
+;; Inline fixnum return unboxing for MCU exports (`i64`/`int` via `fixret-p`, plus `-O2` inline `i32`/`u32`/`bool`/`void`).
+(def- xa-be-wasm-mcu-ffi-out-fast (ret rloc tb fixret-p o2-p mc acc)
   (let ((s (str ret)))
     (cond
-      ((and fixret-p (or (equal s "i64") (equal s "int")))
-       (xa-be-wasm-asm acc (i64 3) (op 135)))
+      ((and fixret-p (or (equal s "i64") (equal s "int"))) (xa-be-wasm-asm acc (i64 3) (op 135)))
       ((or (equal s "i64") (equal s "int"))
-       (xa-be-wasm-asm acc
-         (ltee rloc) (i64 7) (op 131) (op 80)
-         (if 126) (lget rloc) (i64 3) (op 135)
-         (else) (lget rloc) (call-fn "rt_ffi_val_to_i64" mc) (end)))
+       (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80)
+         (if 126) (lget rloc) (i64 3) (op 135) (else) (lget rloc) (call-fn "rt_ffi_val_to_i64" mc) (end)))
+      (o2-p (xa-be-wasm-exp-ffi-out-o2 ret rloc tb mc acc))
       (t (xa-be-wasm-ffi-out ret mc acc)))))
 
 ;; Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
@@ -310113,27 +310125,30 @@ BJ U2 ^ !BJ0 xA8w
          (wle (if (and (not (null wlm)) (null (get (get mc "caps") "has-big"))) (get wlm csym) nil)))
     (if (not (null wle))
       (xa-be-wasm-gen-export-leaf csym pvts rvt ps wle ret mc)
-      (let* ((rloc (xa-list-len pvts))
-             (fxm (get mc "fixret"))
-             (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
-             (need-rloc (and (not fixret-p) (let ((s (str ret))) (or (equal s "i64") (equal s "int")))))
+      (let* ((rloc (xa-list-len pvts)) (tb (fx+ rloc 1)) (o2-p (xa-be-wasm-o mc "o2"))
+             (fxm (get mc "fixret")) (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
+             (rs (str ret)) (need2 (and o2-p (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr"))))
+             (need1 (and (not fixret-p) (or (equal rs "i64") (equal rs "int"))))
+             (locs (cond (need2 (list 126 126)) (need1 (list 126)) (t nil)))
              (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps 0 mc nil)))
              (call (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 call0)
                      (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info call0))))
-             (wo (get mc "wo"))
-             (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
-             (a0 (xa-be-wasm-asm nil
-                   (gget (xa-be-wasm-g-inited)) (i32 2) (op 115)
-                   (gget (xa-be-wasm-g-act)) (op 114)
-                   (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114)
-                   (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end)
-                   (i32 1) (gset (xa-be-wasm-g-act))))
-             (a1 (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))
-             (a2 (xa-be-wasm-asm a1
-                   (xa-be-wasm-acc-append call)
-                   (xa-be-wasm-mcu-ffi-out-fast ret rloc fixret-p mc)
-                   (xa-be-wasm-leave))))
-        (list csym pvts (if (null rvt) nil (list rvt)) (if need-rloc (list 126) nil) a2)))))
+             (wo (get mc "wo")) (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
+             (a1 (if (and (not fixed1-p) (xa-be-wasm-has-pages-p mc))
+                   (xa-be-wasm-asm nil
+                     (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114)
+                     (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114) (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (op 114)
+                     (if 64)
+                     (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114) (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114) (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end)
+                     (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end) (end)
+                     (i32 1) (gset (xa-be-wasm-g-act)))
+                   (let ((a0 (xa-be-wasm-asm nil (gget (xa-be-wasm-g-inited)) (i32 2) (op 115) (gget (xa-be-wasm-g-act)) (op 114)
+                               (gget (xa-be-wasm-g-leaf-err)) (i64 0) (op 82) (op 114)
+                               (if 64) (i32 0) (call-fn "rt_wasm_leaf_cold" mc) (end) (i32 1) (gset (xa-be-wasm-g-act)))))
+                     (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))))
+             (a2 (xa-be-wasm-asm a1 (xa-be-wasm-acc-append call)
+                   (xa-be-wasm-mcu-ffi-out-fast ret rloc tb fixret-p o2-p mc) (xa-be-wasm-leave))))
+        (list csym pvts (if (null rvt) nil (list rvt)) locs a2)))))
 
 ;;; ============================================================================
 ;;; Wasm32 Decision-Tree -> `switch` (`br_table`) & Pure-Leaf Direct Exports
@@ -315174,6 +315189,56 @@ BJ U2 ^ !BJ0 xA8w
                (set! prev cur) (set! cur nxt)))
            (ret 0))))))
 
+;; Build `rt_w1s_gc_scan_major_loop`: compact `rt_w1s_gc_scan_obj_2gen` driver outside `--wasm-embedded`, or call-free
+;; inlined Cheney BFS scanner with cached `brk`, unrolled 24B/48B copy, and `memcpy` under `--wasm-embedded` (`emb-p`).
+(def- xa-be-wasm-diet-scan-major-rt (emb-p)
+  (if (not emb-p)
+    '(routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64) (attrs noguard wasm-unchecked)
+       (let ((scan i64 scan_s) (to_p i64 to_p_in) (tmp ptr (alloca 8)))
+         (while (u< scan to_p)
+           (store i64 tmp 0 to_p)
+           (set! scan (call "rt_w1s_gc_scan_obj_2gen" scan ns (+ ns nsz) os (+ os osz) (ptr->i64 tmp) 1))
+           (set! to_p (load i64 tmp 0)))
+         (ret to_p)))
+    '(routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64) (attrs noguard wasm-unchecked)
+       (let ((scan i64 scan_s) (to_p i64 to_p_in) (brk i64 (load i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0)))
+         (if (== (tc-load is-major) -2) (ret to_p))
+         (while (u< scan to_p)
+           (let* ((hdr i64 (load i64 (i64->ptr scan) 0)) (sub i64 (and hdr 248)) (totb i64 (shr hdr 8)) (sb i64 0) (se i64 0))
+             (if (== sub 8) (progn (set! sb (+ scan 8)) (set! se (+ scan 24)))
+               (if (== sub 104) (progn (set! sb (+ scan 16)) (set! se (+ (+ scan 16) (shl (load i64 (i64->ptr scan) 8) 3))))
+                 (if (or (== sub 232) (== sub 32)) (progn (set! sb (+ scan (if (== sub 32) 32 16))) (set! se (+ scan totb)))
+                   (if (== sub 168) (progn (set! sb (+ scan 16)) (set! se (+ scan 24)))
+                     (if (or (== sub 24) (== sub 40) (== sub 64) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
+                       (progn (set! sb (+ scan 8)) (set! se (+ scan 16))))))))
+             (set! scan (+ scan totb))
+             (while (u< sb se)
+               (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7)))
+                 (if (u< (- tg 1) 6)
+                   (let ((obj i64 (- ov tg)))
+                     (if (or (u< (- obj ns) nsz) (u< (- obj os) osz))
+                       (let ((oh i64 (load i64 (i64->ptr obj) 0)))
+                         (if (!= (and oh 1) 0) (store i64 (i64->ptr sb) 0 (or (- oh 1) tg))
+                           (let ((ob i64 (shr oh 8)) (dst i64 to_p))
+                             (if (u> (+ dst ob) brk)
+                               (progn
+                                 (if (== (call "rt_wasm_gc_brk_grow" (+ dst ob)) 0)
+                                   (progn (tc-store is-major -2) (ret to_p)))
+                                 (set! brk (load i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0))))
+                             (set! to_p (+ dst ob))
+                             (let ((dp ptr (i64->ptr dst)) (sp ptr (i64->ptr obj)))
+                               (store i64 dp 0 oh)
+                               (if (== ob 24)
+                                 (progn (store i64 dp 8 (load i64 sp 8)) (store i64 dp 16 (load i64 sp 16)))
+                                 (if (== ob 48)
+                                   (progn (store i64 dp 8 (load i64 sp 8)) (store i64 dp 16 (load i64 sp 16))
+                                          (store i64 dp 24 (load i64 sp 24)) (store i64 dp 32 (load i64 sp 32))
+                                          (store i64 dp 40 (load i64 sp 40)))
+                                   (memcpy (i64->ptr (+ dst 8)) (i64->ptr (+ obj 8)) (- ob 8)))))
+                             (store i64 (i64->ptr obj) 0 (or dst 1)) (store i64 (i64->ptr sb) 0 (or dst tg)))))))))
+               (set! sb (+ sb 8)))))
+         (ret to_p)))))
+
 ;; Compact deduplicated 2-gen Wasm32 GC scanners under `--wasm-compact`: inlines Cheney BFS object scan in
 ;; `rt_w1s_gc_scan_major_loop` while supporting grow-in-place major to-space (`emb-p`) and `xa-try` roots (`try-p`).
 (def- xa-be-wasm-diet-compact-gc-loops (ctc-p try-p emb-p)
@@ -315278,50 +315343,7 @@ BJ U2 ^ !BJ0 xA8w
            (tailcall "rt_w1s_gc_scan_all_roots" tc ns (+ ns nsz) 0 0 to_slot 0 1))
         '(routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64)) -> (i64) (attrs noguard)
            (tailcall "rt_w1s_gc_scan_major_loop" scan_s to_p_in ns nsz 0 0))
-        (if (not emb-p)
-          '(routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64) (attrs noguard wasm-unchecked)
-             (let ((scan i64 scan_s) (to_p i64 to_p_in) (tmp ptr (alloca 8)))
-               (while (u< scan to_p)
-                 (store i64 tmp 0 to_p)
-                 (set! scan (call "rt_w1s_gc_scan_obj_2gen" scan ns (+ ns nsz) os (+ os osz) (ptr->i64 tmp) 1))
-                 (set! to_p (load i64 tmp 0)))
-               (ret to_p)))
-          '(routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64) (attrs noguard wasm-unchecked)
-             (let ((scan i64 scan_s) (to_p i64 to_p_in))
-               (if (== (tc-load is-major) -2) (ret to_p))
-               (while (u< scan to_p)
-                 (let* ((hdr i64 (load i64 (i64->ptr scan) 0)) (sub i64 (and hdr 248)) (totb i64 (shr hdr 8)) (sb i64 0) (se i64 0))
-                   (if (== sub 8) (progn (set! sb (+ scan 8)) (set! se (+ scan 24)))
-                     (if (== sub 104) (progn (set! sb (+ scan 16)) (set! se (+ (+ scan 16) (shl (load i64 (i64->ptr scan) 8) 3))))
-                       (if (or (== sub 232) (== sub 32)) (progn (set! sb (+ scan (if (== sub 32) 32 16))) (set! se (+ scan totb)))
-                         (if (== sub 168) (progn (set! sb (+ scan 16)) (set! se (+ scan 24)))
-                           (if (or (== sub 24) (== sub 40) (== sub 64) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
-                             (progn (set! sb (+ scan 8)) (set! se (+ scan 16))))))))
-                   (set! scan (+ scan totb))
-                   (while (u< sb se)
-                     (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7)))
-                       (if (u< (- tg 1) 6)
-                         (let ((obj i64 (- ov tg)))
-                           (if (or (u< (- obj ns) nsz) (u< (- obj os) osz))
-                             (let ((oh i64 (load i64 (i64->ptr obj) 0)))
-                               (if (!= (and oh 1) 0) (store i64 (i64->ptr sb) 0 (or (- oh 1) tg))
-                                 (let ((ob i64 (shr oh 8)) (dst i64 to_p))
-                                   (if (and (u> (+ dst ob) (load i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0)) (== (call "rt_wasm_gc_brk_grow" (+ dst ob)) 0))
-                                     (progn (tc-store is-major -2) (ret to_p)))
-                                   (set! to_p (+ dst ob))
-                                   (let ((dp ptr (i64->ptr dst)) (sp ptr (i64->ptr obj)))
-                                     (store i64 dp 0 oh)
-                                     (if (== ob 24)
-                                       (progn (store i64 dp 8 (load i64 sp 8)) (store i64 dp 16 (load i64 sp 16)))
-                                       (if (u<= ob 96)
-                                         (let ((pd i64 (+ dst 8)) (ps i64 (+ obj 8)))
-                                           (while (u< pd to_p)
-                                             (store i64 (i64->ptr pd) 0 (load i64 (i64->ptr ps) 0))
-                                             (set! pd (+ pd 8)) (set! ps (+ ps 8))))
-                                         (memcpy (i64->ptr (+ dst 8)) (i64->ptr (+ obj 8)) (- ob 8)))))
-                                   (store i64 (i64->ptr obj) 0 (or dst 1)) (store i64 (i64->ptr sb) 0 (or dst tg)))))))))
-                     (set! sb (+ sb 8)))))
-               (ret to_p))))))))
+        (xa-be-wasm-diet-scan-major-rt emb-p)))))
 
 ;; Build self-equality action for `wa == wb` (`rt_w1d_eq_self_fast` only when `has-flt`, else instant 1).
 (def- xa-be-wasm-diet-eq-self (has-flt w t)
@@ -322717,10 +322739,12 @@ BJ U2 ^ !BJ0 xA8w
 ;;; 6. Fast export-c wrappers (zero-frame, inline scalar marshaling, leaf bypass)
 ;;; ============================================================================
 
-;; True when module needs the cached linear-memory page count global `$g_pages` (host imports, or non-MCU `-O2` lib/exports).
+;; True when module needs the cached linear-memory page count global `$g_pages` (host imports, or `-O2` lib/exports unless fixed 1-page MCU).
 (def xa-be-wasm-has-pages-p (mc)
   (or (xa-be-wasm-has-imp-p mc)
-      (and (xa-be-wasm-o mc "o2") (not (get mc "mcu-nogc")) (or (get mc "lib-p") (get mc "has-exps")))))
+      (and (xa-be-wasm-o mc "o2")
+           (not (and (get mc "mcu-nogc") (equal (xa-be-wasm-o mc "max-pages") 1)))
+           (or (get mc "lib-p") (get mc "has-exps")))))
 
 ;; True when instructions `i..n-1` of a block contain `l.alloca`, `l.fp.get`, or staging `S > 0` (forcing a shadow frame).
 (def- xa-be-wasm-ufnl-insts-bad-p (insts i n mc)
@@ -322799,7 +322823,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-be-wasm-exp-ffi-in-o2 (cdr (car ps)) ta mc (xa-obj-wasm-local-get li acc)))))
 
 ;; Inline `-O2` scalar FFI result unboxing for `void`/`bool`/`i64`/`int`/`i32`/`u32`/`c-ptr` (falls back on BigInt/err).
-(def- xa-be-wasm-exp-ffi-out-o2 (ret ta tb mc acc)
+(def xa-be-wasm-exp-ffi-out-o2 (ret ta tb mc acc)
   (let ((s (str ret)))
     (cond
       ((equal s "void") (xa-obj-wasm-drop acc))
