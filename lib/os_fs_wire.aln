@@ -1702,15 +1702,12 @@
   (def- push-zeros ((sb !strbuf) (rem i64)) -> !strbuf
     (cond ((fx>= rem 8) (push-zeros (strbuf-push-u64! sb 0) (fx- rem 8))) ((fx>= rem 4) (push-zeros (strbuf-push-u32! sb 0) (fx- rem 4))) ((fx> rem 0) (push-zeros (strbuf-push-byte! sb 0) (fx- rem 1))) (t sb)))
 
-  ;; Canonical Castagnoli CRC-32C for 0:PAD AOSLOG1 frames with 0..15 zero payload bytes (exact match to os-fs-encode-record).
-  (def- pad0-crc ((pl i64)) -> i64
-    (case pl (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313)))
-
   ;; Append one canonical 0:PAD frame (plen in 0..15) after `fr0` into a single pre-sized `!strbuf` (zero intermediate allocs).
   (def- append-pad0-fast ((fr0 str) (plen i64)) -> str
     (let* (((sb !strbuf) (strbuf-new (fx+ (len fr0) (fx+ 32 plen))))
-           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! sb fr0) "AOSL") 1) 0) 0) plen)))
-      (strbuf-to-str (strbuf-push-u32! (push-zeros sb plen) (pad0-crc plen)))))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! sb fr0) "AOSL") 1) 0) 0) plen))
+           (crc (case plen (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313))))
+      (strbuf-to-str (strbuf-push-u32! (push-zeros sb plen) crc))))
 
   ;; Slow multi-frame / wrap path for os-fs-plan-records-bytes.
   (def- plan-records-slow ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
