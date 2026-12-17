@@ -411,18 +411,6 @@ static bool amdp_u32_add_le(uint32_t a, uint32_t b, uint32_t limit) {
     return b <= limit && a <= limit - b;
 }
 
-static size_t amdp_find_patch(const uint8_t *amdp, size_t patches_off,
-                              uint16_t patched_fn_count, uint32_t fn_idx) {
-    size_t p = patches_off;
-    for (uint32_t j = 0; j < patched_fn_count; ++j) {
-        uint16_t idx = am_rd_u16(amdp + p);
-        uint32_t wc = am_rd_u32(amdp + p + 8U);
-        if ((uint32_t)idx == fn_idx) return p;
-        p += 12U + (size_t)wc * 4U;
-    }
-    return 0U;
-}
-
 int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
                       const uint8_t *amdp, size_t amdp_len,
                       uint8_t *out_ambc, size_t out_cap, size_t *out_len) {
@@ -473,9 +461,8 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
         return AM_ERR_INVALID;
     }
 
-    size_t patches_off = pos;
-    uint8_t patched_mask[AM_BC_MAX_FNS / 8U + 1U];
-    am_memset(patched_mask, 0, sizeof(patched_mask));
+    uint32_t patch_off[AM_BC_MAX_FNS];
+    am_memset(patch_off, 0, (size_t)base.fn_count * sizeof(uint32_t));
     uint32_t new_code_words_sum = 0;
     for (uint32_t i = 0; i < patched_fn_count; ++i) {
         if (amdp_len - pos < 12U) return AM_ERR_INVALID;
@@ -488,9 +475,8 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
         if (fn_idx >= base.fn_count) return AM_ERR_INVALID;
         if (arity > AM_BC_MAX_ARITY || locals > AM_BC_MAX_LOCALS || arity > locals) return AM_ERR_INVALID;
         if (wc < 1U || wc > AM_BC_MAX_CODE_WORDS) return AM_ERR_INVALID;
-        uint8_t bit = (uint8_t)(1U << (fn_idx & 7U));
-        if ((patched_mask[fn_idx >> 3] & bit) != 0U) return AM_ERR_INVALID;
-        patched_mask[fn_idx >> 3] = (uint8_t)(patched_mask[fn_idx >> 3] | bit);
+        if (patch_off[fn_idx] != 0U) return AM_ERR_INVALID;
+        patch_off[fn_idx] = (uint32_t)pos;
         if (amdp_len - pos - 12U < (uint64_t)wc * 4U) return AM_ERR_INVALID;
         if (!amdp_u32_add_le(new_code_words_sum, wc, AM_BC_MAX_CODE_WORDS)) return AM_ERR_INVALID;
         new_code_words_sum += wc;
@@ -500,11 +486,9 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 
     uint32_t out_code_words = 0;
     for (uint32_t i = 0; i < base.fn_count; ++i) {
-        uint8_t bit = (uint8_t)(1U << (i & 7U));
-        bool is_patched = (patched_mask[i >> 3] & bit) != 0U;
+        uint32_t pm = patch_off[i];
         uint32_t wc = 0;
-        if (is_patched) {
-            size_t pm = amdp_find_patch(amdp, patches_off, patched_fn_count, i);
+        if (pm != 0U) {
             wc = am_rd_u32(amdp + pm + 8U);
         } else {
             uint32_t pc_s = am_rd_u32(base_ambc + base.fn_table_off + 12U * i);
@@ -618,12 +602,10 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 
     uint32_t pc = 0;
     for (uint32_t i = 0; i < base.fn_count; ++i) {
-        uint8_t bit = (uint8_t)(1U << (i & 7U));
-        bool is_patched = (patched_mask[i >> 3] & bit) != 0U;
+        uint32_t pm = patch_off[i];
         uint16_t arity, locals;
         uint32_t wc;
-        if (is_patched) {
-            size_t pm = amdp_find_patch(amdp, patches_off, patched_fn_count, i);
+        if (pm != 0U) {
             arity = am_rd_u16(amdp + pm + 2U);
             locals = am_rd_u16(amdp + pm + 4U);
             wc = am_rd_u32(amdp + pm + 8U);
@@ -644,10 +626,8 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
     if (pc != out_code_words) return AM_ERR_INVALID;
 
     for (uint32_t i = 0; i < base.fn_count; ++i) {
-        uint8_t bit = (uint8_t)(1U << (i & 7U));
-        bool is_patched = (patched_mask[i >> 3] & bit) != 0U;
-        if (is_patched) {
-            size_t pm = amdp_find_patch(amdp, patches_off, patched_fn_count, i);
+        uint32_t pm = patch_off[i];
+        if (pm != 0U) {
             uint32_t wc = am_rd_u32(amdp + pm + 8U);
             if (wc != 0U) am_memcpy(out_ambc + op, amdp + pm + 12U, (size_t)wc * 4U);
             op += wc * 4U;

@@ -62,9 +62,12 @@ static int send_viewport_impl(AmIosHost *h, int32_t w, int32_t hh, int32_t st,
     return AM_ERR_INVALID;
   /* Refuse before touching display scale or the measurement environment:
    * the step below would be refused anyway inside a host callback. */
+  if (!h->app)
+    return AM_ERR_INVALID;
   if (h->apply_in_progress)
     return AM_ERR_BUSY;
   uint16_t flags = request_reset ? AM_EV_FLAG_REQUEST_RESET : 0U;
+  h->prev_scale_q4 = h->display_scale_q4;
   if (h->display_scale_q4 != scale) {
     if (h->committed_frame_seq != 0U) {
       int rc = am_ios_host_invalidate_measure_env(h);
@@ -88,8 +91,12 @@ static int send_viewport_impl(AmIosHost *h, int32_t w, int32_t hh, int32_t st,
   e.arg4 = sb;
   e.aux_seq = h->measure_env_gen;
   int m = am_amev_write_record(b + n, z - (size_t)n, &e);
-  return (n > 0 && m > 0) ? am_ios_host_step_raw(h, b, (size_t)n + (size_t)m)
-                          : AM_ERR_INVALID;
+  if (n <= 0 || m <= 0) {
+    h->display_scale_q4 = h->prev_scale_q4;
+    return AM_ERR_INVALID;
+  }
+  h->pending_scale_rollback = true;
+  return am_ios_host_step_raw(h, b, (size_t)n + (size_t)m);
 }
 
 int am_ios_host_send_viewport(AmIosHost *h, int32_t w, int32_t hh, int32_t st,
@@ -376,9 +383,15 @@ int am_ios_host_send_scroll_provenance(
       live_jump != jump_seq || seq <= n->last_scroll_sample_seq)
     return AM_IOS_ERR_STALE_EVENT;
   /* Inside a host callback the step is refused: do not stage a pending
-   * scroll sample that no event will ever carry. */
+   * scroll sample that no event will ever carry. Also reject malformed
+   * scroll geometry before mutating pending_scrolls or last_scroll_sample_seq. */
+  if (!h->app)
+    return AM_ERR_INVALID;
   if (h->apply_in_progress)
     return AM_ERR_BUSY;
+  if (y < 0 || y > (int64_t)AM_MAX_LAZY_TOTAL * (int64_t)AM_LAZY_ITEM_H_MAX ||
+      vh < 0 || vel < AM_Q4_COORD_MIN || vel > AM_Q4_COORD_MAX)
+    return AM_ERR_INVALID;
   PendingScroll *pending = NULL;
   if (n->kind == AM_VIEW_LAZY_LIST) {
     pending = pending_get(h, n->list.list_id);
