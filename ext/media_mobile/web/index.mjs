@@ -2,7 +2,7 @@
  * Alien Mobile Media Web / Wasm32 SDK (Wave 12).
  *
  * - Zero host imports verified on WebAssembly.Module.imports(mod).
- * - Exact 21-export (decode-only), legacy 26-export (W12 full), or 27-export (W13 full) allowlist verified.
+ * - Exact 22-export (decode-only), legacy 27-export (W12 full), or 28-export (W13 full) allowlist verified.
  * - Calls alien_lib_init() once at startup.
  * - Pre-allocates fixed 16 MiB input + 16 MiB output + metadata exchange buffers once via alien_wasm_alloc.
  * - Normalizes all i32 pointers with >>> 0 and reacquires views over exports.memory.buffer after every Wasm call.
@@ -88,6 +88,7 @@ export const RUNTIME_EXPORTS = Object.freeze([
   'alien_lib_thread_detach',
   'alien_lib_thread_trim',
   'alien_lib_shutdown',
+  'alien_gc_stats',
 ]);
 
 export const DECODE_EXPORTS = Object.freeze([

@@ -105,7 +105,7 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 - **Android 15 (`ext/media_mobile/android/`):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
 - **Zero-Import Web / Wasm32 (`ext/media_mobile/web/`):**
   - Built with `./ext/media_mobile/web/build_web.aln` using `--target wasm32-web --lib --strict-types --strict-c-abi --wasm-strip --wasm-compact`.
-  - Enforces **0** Wasm host imports and an exact **20-export** (decode-only), **25-export** (legacy full), or **26-export** (current full) allowlist in [`ext/media_mobile/web/index.mjs`](../ext/media_mobile/web/index.mjs).
+  - Enforces **0** Wasm host imports and an exact **22-export** (decode-only), **27-export** (legacy full), or **28-export** (current full) allowlist in [`ext/media_mobile/web/index.mjs`](../ext/media_mobile/web/index.mjs).
   - `sdk.extractMeta(data)` returns `{ icc, exif, xmp, hasIcc, hasExif, hasXmp, totalBytes, xmpText }` with full TypeScript definitions (`index.d.ts`, `index.d.mts`).
   - Pre-allocates fixed exchange buffers, normalizes all linear-memory pointers with `>>> 0`, reacquires typed-array views after every Wasm call, and poisons/discards the instance on any runtime trap or `0` trap sentinel.
   - Requires zero `SharedArrayBuffer` or COOP/COEP headers, running cleanly in Mobile Safari, Chrome, Firefox, Node, and Bun.

@@ -26,6 +26,7 @@ export declare const WASM_EXCHANGE_OUT_BYTES: number;
 export declare const WASM_EXCHANGE_MAX_BYTES: number;
 export declare const RUNTIME_EXPORTS: readonly string[];
 export declare const DECODE_EXPORTS: readonly string[];
+export declare const FULL_W12_EXPORTS: readonly string[];
 export declare const FULL_EXPORTS: readonly string[];
 
 export interface WasmLimits {
