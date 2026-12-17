@@ -53,6 +53,7 @@ const INDEPENDENT_DECODE_EXPORTS = [
   'alien_lib_thread_detach',
   'alien_lib_thread_trim',
   'alien_lib_shutdown',
+  'alien_gc_stats',
   'amm_profile_level',
   'amm_wasm_exif_orient',
   'amm_wasm_decode',
@@ -124,7 +125,7 @@ function testModuleSurface(bytes, expectedList, expectedProfile) {
 }
 
 // =========================================================================
-// 1. Verify 0 imports & exact 20 / 22 independent export allowlists
+// 1. Verify 0 imports & exact 22 / 28 independent export allowlists
 // =========================================================================
 testModuleSurface(decodeBytes, INDEPENDENT_DECODE_EXPORTS, 0);
 const rawFull = testModuleSurface(fullBytes, INDEPENDENT_FULL_EXPORTS, 1);
@@ -856,7 +857,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
 
 // =========================================================================
 // 4. Wave 12 raw Wasm + JS bridge tests: probe, decodeRegion, extractMeta
-//    (0 imports, 21/27 exports, overlap rejection, OOB trap, exact-fit, size-discovery!)
+//    (0 imports, 22/28 exports, overlap rejection, OOB trap, exact-fit, size-discovery!)
 // =========================================================================
 {
   const decW12 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
@@ -1239,7 +1240,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     mPar.dispose();
   }
 
-  // Legacy 26-export W12 manifest loader test (no amm_wasm_decode_thumbnail -> loads cleanly, decodeThumbnail throws PROFILE_DISABLED)
+  // Legacy 27-export W12 manifest loader test (no amm_wasm_decode_thumbnail -> loads cleanly, decodeThumbnail throws PROFILE_DISABLED)
   {
     const encUleb = (n) => {
       const out = [];
@@ -1257,7 +1258,11 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     // Types: 0: ()->i32, 1: ()->i64, 2: (i32)->i32
     const typeSec = sec(1, [3, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f]);
     const funcTypes = fnNames.map((nm) =>
-      nm === 'amm_profile_level' || nm === 'alien_lib_thread_trim' ? 1 : nm === 'alien_wasm_alloc' ? 2 : 0,
+      nm === 'amm_profile_level' || nm === 'alien_lib_thread_trim'
+        ? 1
+        : nm === 'alien_wasm_alloc' || nm === 'alien_gc_stats'
+          ? 2
+          : 0,
     );
     const funcSec = sec(3, [...encUleb(funcTypes.length), ...funcTypes]);
     const memSec = sec(5, [1, 0, 64]); // 4 MiB linear memory

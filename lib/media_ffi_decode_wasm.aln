@@ -1,5 +1,5 @@
 ;;; lib/media_ffi_decode_wasm.aln -- Zero-import Wasm32 decode-only FFI entrypoint for ext/media_mobile/ (Wave 11).
-;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 20 exact exports).
+;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 22 exact exports).
 ;;; Imports strictly decode-only modules (zero transitive edges to encoders or camera-pipeline modules).
 
 (import result :as res)
@@ -238,9 +238,9 @@
       n)))
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
-(export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64)
+(export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64 :on-error 0)
 (export-c "amm_wasm_decode" amm-wasm-decode
           ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
-           (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64)
+           (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64 :on-error 0)
 (export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
-(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64)
+(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64 :on-error 0)
