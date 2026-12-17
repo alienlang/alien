@@ -1589,7 +1589,10 @@
   (or (xa-be-wasm-try-noeh-p mc)
       (and (not (get fx "fn-compact")) (not (get fx "rt-p"))
            (or (let ((ilb (get fx "in-loop-blks"))) (and (not (null ilb)) (not (null (get ilb bi)))))
-               (and (or (get fx "use-tlim8") (and (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact")))
+               (and (or (get fx "use-tlim8")
+                        (and (xa-be-wasm-o mc "o2")
+                             (or (xa-be-wasm-o mc "compact")
+                                 (let ((ilb (get fx "in-loop-blks"))) (and (not (null ilb)) (fx> (map-len ilb) 0))))))
                     (let ((scfg (get fx "scfg")))
                       (and (not (null scfg))
                            (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold")))))))))
@@ -2147,7 +2150,8 @@
                       (cons (list 0 "xa_qs_roots"))
                       (xa-be-wasm-qs-root-items roots mod)
                       (cons (list 0 "xqp_all"))
-                      (cons (list 48 packed)))))
+                      (cons (list 48 packed))
+                      (cons (list 50)))))
         (list equos qbss qdata ncells nroots (put mc "cmod" mod))))))
 
 ;; Emit one field decode of `rt_wasm_qs_unpack`: load u24 `[xqp+src-off]` (masked from u32, with 2 pad bytes at tail),
