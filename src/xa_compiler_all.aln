@@ -262756,6 +262756,18 @@ BJ U2 ^ !BJ0 xA8w
         xs
         (xa-be-a64-peep-retblk-rw xs dup-m nil)))))
 
+;; Collect local labels targeted by an unconditional `b`/`b-far` immediately following a `bl`/`blr` (cold-path rejoins)
+;; onto `acc` so `xa-be-a64-peep-merge-epilogues-bp` does not alias them into `.Ltm_*` epilogue labels.
+(def- xa-be-a64-peep-cold-rejoin-lbls (xs prev-call acc)
+  (if (null xs)
+    acc
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (if (and prev-call (or (eq op 'b) (eq op 'b-far)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+        (xa-be-a64-peep-cold-rejoin-lbls r1 nil (put acc (nth 1 ins) t))
+        (xa-be-a64-peep-cold-rejoin-lbls r1 (or (eq op 'bl) (eq op 'blr)) acc)))))
+
 ;; Tail-merge identical framed/MV return & tail-call epilogues, `rt_val_t` return tails,
 ;; and identical unreachable-by-fallthrough `ret` blocks inside functions (preserving `bp-lbls`).
 (def- xa-be-a64-peep-merge-epilogues-bp (xs bp-lbls)
@@ -262775,7 +262787,8 @@ BJ U2 ^ !BJ0 xA8w
                       xs
                       (let ((rw (xa-be-a64-peep-epi-rw xs plan-m (map) nil nil has-mv)))
                         (if (car rw)
-                          (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) bp-lbls))
+                          (let ((keep-lbls (xa-be-a64-peep-cold-rejoin-lbls xs nil (if (null bp-lbls) (map) bp-lbls))))
+                            (xa-be-a64-peep-strip-dead-blks (xa-be-a64-peep-thread-jmps-bp (cdr rw) keep-lbls)))
                           xs)))))))
       (xa-be-a64-peep-dedup-ret-blks xs1 bp-lbls))))
 
@@ -288561,6 +288574,20 @@ BJ U2 ^ !BJ0 xA8w
        (cons (cat " (" (cat (nth 3 (car bound)) (cat " " (cat (str (nth 0 (car bound))) " 0)")))) acc)))
     (t (xa-be-a64-ev-call-anchors (cdr bound) bid idx acc))))
 
+;; Call def anchors for AIR call `ins` at `(bid, idx)` with hot run `hr`: for inline fast-path `call.rt rt_b_vec_make`
+;; (whose bound `bl` lives on `(rt-cold 0)` with no `main` call), also anchor the hot `(add-i 0 _ 5)` vec-tag write.
+(def- xa-be-a64-ev-vmk-anchors (ins hr v bound bid idx)
+  (let ((ca (xa-be-a64-ev-call-anchors bound bid idx nil)))
+    (if (and (pairp ca)
+             (equal (xa-be-a64-op-str (xa-air-inst-op ins)) "call.rt")
+             (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_b_vec_make")
+             (equal (cdr (xa-be-a64-ev-hot-call bound bid idx)) "(rt-cold 0)"))
+      (let ((jf (xa-be-a64-ev-last-def v (nth 1 hr) (nth 2 hr) "x0")))
+        (if (and (fx>= jf 0) (eq (car (at v jf)) 'add-i) (equal (nth 1 (at v jf)) 0) (equal (nth 3 (at v jf)) 5))
+          (cons (cat " (main " (cat (str jf) " 0)")) ca)
+          ca))
+      ca)))
+
 ;; `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 ;; for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 ;; write of its hot range.
@@ -288614,7 +288641,7 @@ BJ U2 ^ !BJ0 xA8w
                    (let ((x (get (at bind 11) (cons (at o 0) (at o 1))))) (if (null x) nil x))))
             (anch0 (cond
                      ((null d0) nil)
-                     ((xa-be-a64-ev-call-op-p op) (xa-be-a64-ev-call-anchors bound (at o 0) (at o 1) nil))
+                     ((xa-be-a64-ev-call-op-p op) (xa-be-a64-ev-vmk-anchors ins (car hr) v bound (at o 0) (at o 1)))
                      ((fx>= j 0) (list (cat " (main " (cat (str j) " 0)"))))
                      ((not (null src)) (list " (main -1 0)"))
                      (t nil)))
