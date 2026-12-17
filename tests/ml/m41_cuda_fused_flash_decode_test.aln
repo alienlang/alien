@@ -123,6 +123,13 @@
                        (fx= (count-sub p "setp.gt.f32 %p2, %f2, 0f00000000;") 0)))
      (assert-true (cat "tc-reduce zero-weight skip " nm)
                   (fx>= (string-find p "L_RT_SAFE:" 0) 0))
+     (assert-true (cat "tc-reduce FP32 part_o load " nm)
+                  (fx>= (string-find p "ld.global.nc.v4.f32" 0) 0))
+     (assert-true (cat "tc-reduce 64-bit wrap guards " nm)
+                  (and (fx>= (string-find p "shl.b64 %rd30, %rd10, 2; add.u64 %rd30, %rd0, %rd30; setp.lt.u64 %p1, %rd30, %rd0;" 0) 0)
+                       (fx>= (string-find p "shl.b64 %rd30, %rd9, 2; add.u64 %rd30, %rd2, %rd30; setp.lt.u64 %p1, %rd30, %rd2;" 0) 0)
+                       (fx>= (string-find p "shl.b64 %rd30, %rd11, 1; add.u64 %rd30, %rd4, %rd30; setp.lt.u64 %p1, %rd30, %rd4;" 0) 0)
+                       (fx>= (string-find p "shl.b64 %rd30, %rd8, 2; add.u64 %rd30, %rd6, %rd30; setp.lt.u64 %p1, %rd30, %rd6;" 0) 0)))
      (if (equal arch "sm_80")
        (assert-true (cat "tc-reduce sm_80 maxnreg 48 " nm) (fx>= (string-find p ") .maxnreg 48 {" 0) 0))
        t))
@@ -232,6 +239,10 @@
       (assert-true "sub-f32 cap D=128 full-tile <=648 uses 4w TCF kid=14 bx=128" (has-sub-line-p (ffd/ffdplan-lines tc-pl) "KERNEL_LAUNCH 14 8 2 2 128 1 1"))
       (assert-true "tail D=128 <=648 uses 4w TC general kid=1 bx=128" (has-sub-line-p (ffd/ffdplan-lines tc-tail-pl) "KERNEL_LAUNCH 1 8 2 2 128 1 1"))
       (assert-true "TC uses 8w TC reduce kid=12 bx=256" (has-sub-line-p (ffd/ffdplan-lines tc-pl) "KERNEL_LAUNCH 12 8 2 1 256 1 1"))
+      (assert-true "TC allocates part_o in FP32 (zero intermediate rounding)"
+                   (and (has-sub-line-p (ffd/ffdplan-lines tc-pl) "ALLOC f32 ")
+                        (has-sub-line-p (ffd/ffdplan-lines tc-pl) "w:f32:r:0")
+                        (has-sub-line-p (ffd/ffdplan-lines tc-pl) "r:f32:r:0")))
       (assert-true "1024 CTAs full-tile >648 uses 2w TCF kid=18 bx=64" (has-sub-line-p (ffd/ffdplan-lines tc2w-pl) "KERNEL_LAUNCH 18 32 8 4 64 1 1"))
       (assert-true "GQA8 paged16 full-tile <=648 uses 4w TCF paged kid=15 bx=128" (has-sub-line-p (ffd/ffdplan-lines pg-pl) "KERNEL_LAUNCH 15 8 2 2 128 1 1"))
       (assert-true "1024 CTAs paged16 full-tile >648 uses 2w TCF paged kid=19 bx=64" (has-sub-line-p (ffd/ffdplan-lines pg2w-pl) "KERNEL_LAUNCH 19 32 8 4 64 1 1"))
@@ -1072,13 +1083,19 @@
                               (put (init-mem) (gkey p-bt 0) 131072) 0 4000 nil t nil)))
       (assert-true "tc2wf_paged phys_blk=1 traps" (eq (at r-o1 0) 'trap))
       (assert-true "tc2wf_paged 64-bit exact offset 1 TiB" (and (pairp (at r-64 0)) (eq (car (at r-64 0)) 'kload) (num/u64-eq (cdr (at r-64 0)) (num/u64-make 0 256)))))
-    ;; 8w TC reduce: valid D=128 passes; ntid=128, D=64, S=0, S=65, B=0 all trap
+    ;; 8w TC reduce: valid D=128 passes; ntid=128, D=64, S=0, S=65, B=0, and 64-bit address wrap on p0/p1/p2/p3 all trap
     (chk-guard! "rtc_valid" rtc r128 1 1 1 256 1 1 'gload t)
     (chk-guard! "rtc_ntid128_trap" rtc r128 1 1 1 128 1 1 'trap t)
     (chk-guard! "rtc_d64_trap" rtc (put r128 "sD" 64) 1 1 1 256 1 1 'trap t)
     (chk-guard! "rtc_s0_trap" rtc (put r128 "sS" 0) 1 1 1 256 1 1 'trap t)
     (chk-guard! "rtc_s65_trap" rtc (put (put r128 "sS" 65) "n0" huge) 1 1 1 256 1 1 'trap t)
     (chk-guard! "rtc_b0_trap" rtc (put r128 "sB" 0) 1 0 1 256 1 1 'trap t)
+    (chk-guard! "rtc_p0_wrap_trap" rtc (put r128 "p0" (num/u64-make 4294967280 4294967295)) 1 1 1 256 1 1 'trap t)
+    (chk-guard! "rtc_p0_exact_wrap_trap" rtc (put r128 "p0" (num/u64-make 4294966784 4294967295)) 1 1 1 256 1 1 'trap t)
+    (chk-guard! "rtc_p0_nowrap_ok" rtc (put r128 "p0" (num/u64-make 4294966768 4294967295)) 1 1 1 256 1 1 'gload t)
+    (chk-guard! "rtc_p1_wrap_trap" rtc (put r128 "p1" (num/u64-make 4294967292 4294967295)) 1 1 1 256 1 1 'trap t)
+    (chk-guard! "rtc_p2_wrap_trap" rtc (put r128 "p2" (num/u64-make 4294967042 4294967295)) 1 1 1 256 1 1 'trap t)
+    (chk-guard! "rtc_p3_wrap_trap" rtc (put r128 "p3" (num/u64-make 4294967292 4294967295)) 1 1 1 256 1 1 'trap t)
     t))
 
 (def- run-gate-1d! () -> bool (!io)
@@ -1342,8 +1359,8 @@
     (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1, 0 leaks)\n")
     t))
 
-;; Fill slice [i, end) of an f32-vec with constant x for odd-tile K/V fixture construction.
-(def- set-range-val-lp ((v f32-vec) (i i64) (end i64) (x f64)) -> f32-vec
+;; Fill slice [i, end) of a unique !f32-vec in-place with constant x in O(end - i) time.
+(def- set-range-val-lp ((v !f32-vec) (i i64) (end i64) (x f64)) -> !f32-vec
   (if (fx>= i end) v (set-range-val-lp (f32-vec-set v i x) (fx+ i 1) end x)))
 
 ;; Verify odd 16-token splits (Tkv=16/48) with partial -Inf keys, distinct per-tile V, and exact LSE.
@@ -1351,11 +1368,12 @@
   (let* ((d 128) (ps 16) (mb (fx/ (fx+ tkv 15) 16)) (sc 0.0883883476)
          (c (ffd/make-flashdecodecfg dt 1 1 1 d tkv 1 sc 0.0 paged ps))
          (qv (f32-vec-make d 1.0))
-         (vv0 (f32-vec-make (fx* tkv d) 1.0))
-         (vv1 (if (fx>= tkv 32) (set-range-val-lp vv0 (fx* 16 d) (fx* 32 d) 2.0) vv0))
-         (vv  (if (fx>= tkv 48) (set-range-val-lp vv1 (fx* 32 d) (fx* 48 d) 3.0) vv1))
-         (kv0 (f32-vec-make (fx* tkv d) 1.0))
-         (kv  (if (fx>= tkv 32) (set-range-val-lp kv0 (fx* 16 d) (fx* 24 d) (f64/ -1.0 0.0)) kv0))
+         (vv (set-range-val-lp
+               (set-range-val-lp (f32-vec-make (fx* tkv d) 1.0)
+                 (fx* 16 d) (if (fx>= tkv 32) (fx* 32 d) (fx* 16 d)) 2.0)
+               (fx* 32 d) (if (fx>= tkv 48) (fx* 48 d) (fx* 32 d)) 3.0))
+         (kv (set-range-val-lp (f32-vec-make (fx* tkv d) 1.0)
+               (fx* 16 d) (if (fx>= tkv 32) (fx* 24 d) (fx* 16 d)) (f64/ -1.0 0.0)))
          (nfin (if (fx>= tkv 48) 40.0 16.0))
          (exp-o (if (fx>= tkv 48) 2.0 1.0))
          (exp-lse (f64+ (f64* (f64 d) sc) (mp/log nfin)))
@@ -1389,8 +1407,88 @@
                    (and (finite-p v) (not (f64> (f64-abs (f64- v want)) tol))))
       (chk-const-lp lbl go (fx+ i 1) d want tol))))
 
+;; Fill V[B, Hkv, Tkv, D] in-place with cancellation pattern: first Tkv/4 = vhi, next Tkv/4 = vmid, last Tkv/2 = vneg.
+(def- fill-cancel-v-lp ((v !f32-vec) (bh i64) (nbh i64) (tkv i64) (d i64) (vhi f64) (vmid f64) (vneg f64)) -> f32-vec
+  (if (fx>= bh nbh) v
+    (let* ((base (fx* (fx* bh tkv) d))
+           (q1 (fx* (fx/ tkv 4) d))
+           (q2 (fx* (fx/ tkv 2) d))
+           (end (fx* tkv d)))
+      (fill-cancel-v-lp
+        (set-range-val-lp
+          (set-range-val-lp
+            (set-range-val-lp v base (fx+ base q1) vhi)
+            (fx+ base q1) (fx+ base q2) vmid)
+          (fx+ base q2) (fx+ base end) vneg)
+        (fx+ bh 1) nbh tkv d vhi vmid vneg))))
+
+;; Verify exact split-K cancellation precision (Sol HIGH-6): full FP32 part_o avoids intermediate BF16/F16 rounding.
+(def- check-cancel-precision! ((sess rt/RtSession) (lbl str) (dt sym) (b i64) (hq i64) (hkv i64)
+                               (tkv i64) (s i64) (vhi f64) (vmid f64) (vneg f64) (want f64)) -> bool (!io !fs !net !try)
+  (let* ((d 128)
+         (c (ffd/make-flashdecodecfg dt b hq hkv d tkv s 1.0 0.0 nil 16))
+         (qv (f32-vec-make (fx* (fx* b hq) d) 0.0))
+         (kv (f32-vec-make (fx* (fx* b hkv) (fx* tkv d)) 0.0))
+         (vv (fill-cancel-v-lp (f32-vec-make (fx* (fx* b hkv) (fx* tkv d)) 0.0) 0 (fx* b hkv) tkv d vhi vmid vneg))
+         (hq-h (upload-dt! sess dt qv))
+         (hk-h (upload-dt! sess dt kv))
+         (hv-h (upload-dt! sess dt vv))
+         (hbt (unwrap "bt" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
+         (iks (ffd/ffd-input-keys))
+         (hd (unwrap (cat lbl "-c") (ffd/ffd-plan-compile!
+                                      (lambda ((nm str) (p str) (bx i64)) (rt/rt-kernel-load-ptx sess nm p bx))
+                                      (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                      c (param-refs iks 0 (map)) (len iks))))
+         (os (unwrap (cat lbl "-r") (ffd/ffd-plan-run!
+                                      (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
+                                      hd (list hq-h hk-h hv-h hbt) nil)))
+         (go (dl-dt! sess dt (at os 0)))
+         (gl (dl-dt! sess 'f32 (at os 1)))
+         (exp-lse (mp/log (f64 tkv)))
+         (got-lse (f32-vec-ref gl 0)))
+    (assert-true (cat lbl " lse " (str got-lse) " vs " (str exp-lse))
+                 (and (finite-p got-lse) (not (f64> (f64-abs (f64- got-lse exp-lse)) 1e-3))))
+    (chk-const-lp lbl go 0 (fx* (fx* b hq) d) want 1e-3)
+    (free-list! sess os) (free-list! sess (list hq-h hk-h hv-h hbt))
+    (unwrap "pf" (ffd/ffd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
+    (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
+
+;; Resolve --rt <path> CLI override, falling back to ALIEN_ML_RT env var and default build path.
+(def- find-rt-arg ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((and (equal (car args) "--rt") (not (null (cdr args)))) (car (cdr args)))
+    (t (find-rt-arg (cdr args)))))
+
+;; Run expanded live GPU parity cases: multi-tile Tkv=1153, non-pow2 Hkv/page_size=48, 4w/2w fast paged32, and cancellation.
+(def- run-live-gpu-expanded! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* (;; Exact Sol HIGH-6 cancellation precision tests (BF16 4w-gen, 4w-fast, 2w-fast + F16 4w-gen)
+         (_x0 (check-cancel-precision! sess "bf16_cancel_4w_gen_s2" 'bf16 1 1 1 32 2 258.0 256.0 -256.0 0.5))
+         (_x1 (check-cancel-precision! sess "bf16_cancel_4w_fast_s2" 'bf16 1 1 1 64 2 258.0 256.0 -256.0 0.5))
+         (_x2 (check-cancel-precision! sess "bf16_cancel_2w_fast_s2" 'bf16 33 10 10 32 2 258.0 256.0 -256.0 0.5))
+         (_x3 (check-cancel-precision! sess "f16_cancel_4w_gen_s2" 'f16 1 1 1 32 2 2050.0 2048.0 -2048.0 0.5))
+         ;; Restored multi-tile Tkv=1153 live cases (2w contig/paged16/paged32 + 4w paged16)
+         (_m0 (check-live-case! sess "bf16_2w_b4_gqa1_t1153_s24_contig_multitile" (ffd/make-flashdecodecfg 'bf16 4 8 8 128 1153 24 0.0883883476 0.0 nil 16)))
+         (_m1 (check-live-paged-case! sess "bf16_2w_b4_gqa4_t1153_s24_paged16_multitile" (ffd/make-flashdecodecfg 'bf16 4 32 8 128 1153 24 0.0883883476 0.0 t 16)))
+         (_m2 (check-live-paged-case! sess "f16_2w_b4_gqa1_t1153_s24_paged32_multitile" (ffd/make-flashdecodecfg 'f16 4 8 8 128 1153 24 0.0883883476 0.0 t 32)))
+         (_m3 (check-live-paged-case! sess "bf16_4w_b1_gqa4_t1153_s8_paged16_multitile" (ffd/make-flashdecodecfg 'bf16 1 8 2 128 1153 8 0.0883883476 0.0 t 16)))
+         ;; Non-power-of-2 Hkv (Hkv=3, Hq=6 and Hkv=5, Hq=10) exercising div/rem fallbacks
+         (_h0 (check-live-case! sess "bf16_4w_hkv3_hq6_s3_fast" (ffd/make-flashdecodecfg 'bf16 2 6 3 128 192 3 0.0883883476 0.0 nil 16)))
+         (_h1 (check-live-case! sess "bf16_4w_hkv5_hq10_s5_tail" (ffd/make-flashdecodecfg 'bf16 1 10 5 128 167 5 0.0883883476 0.0 nil 16)))
+         (_h2 (check-live-case! sess "bf16_2w_hkv3_hq6_s31_fast" (ffd/make-flashdecodecfg 'bf16 7 6 3 128 512 31 0.0883883476 0.0 nil 16)))
+         ;; Non-power-of-2 page_size=48 exercising paged div/rem fallbacks (4w fast/tail + 2w fast)
+         (_p0 (check-live-paged-case! sess "bf16_4w_hkv3_paged48_fast" (ffd/make-flashdecodecfg 'bf16 2 6 3 128 192 3 0.0883883476 0.0 t 48)))
+         (_p1 (check-live-paged-case! sess "bf16_4w_hkv5_paged48_tail" (ffd/make-flashdecodecfg 'bf16 1 10 5 128 157 3 0.0883883476 0.0 t 48)))
+         (_p2 (check-live-paged-case! sess "bf16_2w_hkv3_paged48_fast" (ffd/make-flashdecodecfg 'bf16 11 6 3 128 640 20 0.0883883476 0.0 t 48)))
+         ;; 4-warp fast paged32 (hitting @!%p4 add %r53, 32) AND 2-warp fast paged32
+         (_q0 (check-live-paged-case! sess "bf16_4w_gqa4_paged32_fast" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 512 4 0.0883883476 0.0 t 32)))
+         (_q1 (check-live-paged-case! sess "bf16_2w_gqa2_paged32_fast" (ffd/make-flashdecodecfg 'bf16 3 16 8 128 1536 32 0.0883883476 0.0 t 32))))
+    t))
+
 (def- run-live-gpu! () -> bool (!io !fs !exec !net !try)
-  (let* ((sess (unwrap "start" (rt/rt-start (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt") "cuda")))
+  (let* ((cli-rt (find-rt-arg (sys-argv)))
+         (rt-bin (if (fx> (len cli-rt) 0) cli-rt (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt")))
+         (sess (unwrap "start" (rt/rt-start rt-bin "cuda")))
          (_c0 (check-live-case! sess "f32_gqa_s1_cg0" (ffd/make-flashdecodecfg 'f32 2 8 2 64 128 1 0.125 0.0 nil 16)))
          (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
          (_c1 (check-live-case! sess "bf16_gqa_s16_cap" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 256 16 0.0883883476 30.0 nil 16)))
@@ -1411,14 +1509,15 @@
          (_c11 (check-odd-tile-ninf! sess "bf16_odd48_ninf_s1" 'bf16 48 nil))
          (_c12 (check-odd-tile-ninf! sess "f16_odd48_ninf_s1" 'f16 48 nil))
          (_c13 (check-odd-tile-ninf! sess "bf16_odd48_ninf_paged16_s1" 'bf16 48 t))
-         ;; High-CTA (>540 CTAs) 2-warp TC + 8-warp TC reduce coverage (contig, tail, paged16, paged32, f16, S=32 & S=64)
+         ;; High-CTA (>648 CTAs) 2-warp TC + 8-warp TC reduce coverage (contig, tail, paged16, paged32, f16, S=32 & S=64)
          (_c14 (check-live-case! sess "bf16_2w_gqa2_s32_fast" (ffd/make-flashdecodecfg 'bf16 3 16 8 128 512 32 0.0883883476 0.0 nil 16)))
          (_c15 (check-live-case! sess "bf16_2w_gqa8_s32_tail" (ffd/make-flashdecodecfg 'bf16 10 16 2 128 277 32 0.0883883476 0.0 nil 16)))
          (_c16 (check-live-case! sess "f16_2w_gqa2_s32_fast" (ffd/make-flashdecodecfg 'f16 3 16 8 128 512 32 0.0883883476 0.0 nil 16)))
          (_c17 (check-live-paged-case! sess "bf16_2w_gqa2_paged16_s32" (ffd/make-flashdecodecfg 'bf16 3 16 8 128 512 32 0.0883883476 0.0 t 16)))
          (_c18 (check-live-paged-case! sess "bf16_2w_gqa8_paged32_s32" (ffd/make-flashdecodecfg 'bf16 10 16 2 128 277 32 0.0883883476 0.0 t 32)))
          (_c19 (check-live-case! sess "bf16_4w_gqa4_s64_fast" (ffd/make-flashdecodecfg 'bf16 1 8 2 128 1024 64 0.0883883476 0.0 nil 16)))
-         (_p2a (print "[PASS] Gate 2a: live GPU FP64 CPU-ref parity (all batches & all query heads output+LSE, bf16/f16/f32, 4w & 2w TC + 8w reduce, GQA 1..8, D=64..128, S=1..64, odd-tile Tkv=16/48 -Inf, paged16/32, softcap, cgraph=0 & 1, 0 leaks)\n"))
+         (_exp (run-live-gpu-expanded! sess))
+         (_p2a (print "[PASS] Gate 2a: live GPU FP64 CPU-ref parity (41 cases: bf16/f16/f32, 4w & 2w TC + 8w FP32-partial reduce, exact Sol cancellation 0.5, Tkv=1153 multi-tile, non-pow2 Hkv=3/5 & page_size=48, 4w/2w fast paged32, odd-tile Tkv=16/48 -Inf, softcap, cgraph=0 & 1, 0 leaks)\n"))
          (_2b (run-gate-2b! sess)))
     (rt/rt-stop sess)
     t))
