@@ -1248,38 +1248,43 @@
          (s3 "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end rt_arena_epoch_gen "))
     (xa-air-m4b-rt-data-flat s3 0 (len s3) a2)))
 
+;; Emit packed C strings (`tstr-p` nil) or tagged diagnostic strings (`tstr-p` t) from a quoted `(lbl . str)` list.
+(def- xa-air-m4b-rt-data-str-loop (pairs tstr-p acc)
+  (if (null pairs) acc
+    (let ((p (car pairs)))
+      (xa-air-m4b-rt-data-str-loop (cdr pairs) tstr-p
+        (if tstr-p (xa-air-m4b-data-tstr (car p) (cdr p) acc) (xa-rt-data-packed-cstr (car p) (cdr p) acc))))))
+
 ;; Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 (def xa-air-m4b-rt-data-cstrs (acc)
-  (xa-asm (->> acc
-    (xa-rt-data-packed-cstr "m4b_str_t_raw" "t")
-    (xa-rt-data-packed-cstr "m4b_str_ok_raw" "ok")
-    (xa-rt-data-packed-cstr "m4b_str_err_raw" "err")
-    (xa-rt-data-packed-cstr "m4b_cstr_xa_cli_main" "xa-cli-main")
-    (xa-rt-data-packed-cstr "m4b_msg_init_oom" "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n")
-    (xa-rt-data-packed-cstr "m4b_fl_dashdash" "--") (xa-rt-data-packed-cstr "m4b_fl_gcsize" "--gc-size")
-    (xa-rt-data-packed-cstr "m4b_fl_gcthresh" "--gc-thresh") (xa-rt-data-packed-cstr "m4b_fl_gcs" "-s")
-    (xa-rt-data-packed-cstr "m4b_fl_sbworker" "--sandbox-worker") (xa-rt-data-packed-cstr "m4b_fl_call" "--call")
-    (xa-rt-data-packed-cstr "m4b_fl_arg" "--arg") (xa-rt-data-packed-cstr "m4b_fl_intarg" "--int-arg")
-    (xa-rt-data-packed-cstr "m4b_fl_args" "--args") (xa-rt-data-packed-cstr "m4b_fl_filearg" "--file-arg")
-    (xa-rt-data-packed-cstr "m4b_fl_filearg2" "--file-arg2") (xa-rt-data-packed-cstr "m4b_fl_alnfilearg" "--aln-file-arg")
-    (xa-rt-data-packed-cstr "m4b_fl_alnmanifest" "--aln-manifest") (xa-rt-data-packed-cstr "m4b_fl_out" "--out")
-    (xa-rt-data-packed-cstr "m4b_fl_outelf" "--out-elf") (xa-rt-data-packed-cstr "m4b_fl_outelfhex" "--out-elf-hex")
-    (xa-rt-data-packed-cstr "m4b_fl_jitaln" "--jit-aln") (xa-rt-data-packed-cstr "m4b_fl_bench" "--bench")
-    (xa-rt-data-packed-cstr "m4b_fl_gcstats" "--gc-stats") (xa-rt-data-packed-cstr "m4b_fl_raw" "--raw")
-    (xa-rt-data-packed-cstr "m4b_fl_fmtprog" "--format-program") (xa-rt-data-packed-cstr "m4b_fl_profile" "--profile")
-    (xa-rt-data-packed-cstr "m4b_fl_profjson" "--profile-json") (xa-rt-data-packed-cstr "m4b_fl_compd" "--compile-daemon")
-    (xa-rt-data-packed-cstr "m4b_fl_rinit" "--repl-init") (xa-rt-data-packed-cstr "m4b_fl_rstep" "--repl-step")
-    (xa-rt-data-packed-cstr "m4b_fl_rreply" "--repl-reply") (xa-rt-data-packed-cstr "m4b_fl_tsep" "--turn-sep")
-    (xa-rt-data-packed-cstr "m4b_fl_sfile" "--script-file") (xa-rt-data-packed-cstr "m4b_env_no_shani" "ALIEN_NO_SHA_NI=")
-    (xa-rt-data-packed-cstr "m4b_env_force_no_fma3" "ALIEN_FORCE_NO_FMA3=1") (xa-rt-data-packed-cstr "m4b_env_force_no_f16c" "ALIEN_FORCE_NO_F16C=1")
-    (xa-rt-data-packed-cstr "m4b_env_no_avx2" "ALIEN_NO_AVX2=1") (xa-rt-data-packed-cstr "m4b_env_no_sse41" "ALIEN_NO_SSE41=1")
-    (xa-rt-data-packed-cstr "m4b_env_no_avx512" "ALIEN_NO_AVX512=1")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a 0-arg function\n")
-    (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function\n")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_cli" "Invalid CLI option\n")
-    (xa-air-m4b-data-tstr "m4b_msg_nl" "\n") (xa-air-m4b-data-tstr "m4b_msg_dot" ".") (xa-air-m4b-data-tstr "m4b_msg_bench_pfx" "BENCH_MS="))
+  (xa-asm
+    (xa-air-m4b-rt-data-str-loop
+      '(("m4b_msg_bad_try" . "xa-try expects a 0-arg function\n")
+        ("m4b_msg_sb_try" . "xa-try is not available inside a sandbox")
+        ("m4b_msg_bad_ret" . "return-val outside catch-return\n")
+        ("m4b_msg_bad_call" . "Unknown exported function\n")
+        ("m4b_msg_bad_cli" . "Invalid CLI option\n")
+        ("m4b_msg_nl" . "\n") ("m4b_msg_dot" . ".") ("m4b_msg_bench_pfx" . "BENCH_MS="))
+      t
+      (xa-rt-data-packed-cstr "m4b_cstr_xa_cli_main" "xa-cli-main"
+        (xa-air-m4b-rt-data-str-loop
+          '(("m4b_str_t_raw" . "t") ("m4b_str_ok_raw" . "ok") ("m4b_str_err_raw" . "err")
+            ("m4b_msg_init_oom" . "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n")
+          ("m4b_fl_dashdash" . "--") ("m4b_fl_gcsize" . "--gc-size") ("m4b_fl_gcthresh" . "--gc-thresh")
+          ("m4b_fl_gcs" . "-s") ("m4b_fl_sbworker" . "--sandbox-worker") ("m4b_fl_call" . "--call")
+          ("m4b_fl_arg" . "--arg") ("m4b_fl_intarg" . "--int-arg") ("m4b_fl_args" . "--args")
+          ("m4b_fl_filearg" . "--file-arg") ("m4b_fl_filearg2" . "--file-arg2")
+          ("m4b_fl_alnfilearg" . "--aln-file-arg") ("m4b_fl_alnmanifest" . "--aln-manifest")
+          ("m4b_fl_out" . "--out") ("m4b_fl_outelf" . "--out-elf") ("m4b_fl_outelfhex" . "--out-elf-hex")
+          ("m4b_fl_jitaln" . "--jit-aln") ("m4b_fl_bench" . "--bench") ("m4b_fl_gcstats" . "--gc-stats")
+          ("m4b_fl_raw" . "--raw") ("m4b_fl_fmtprog" . "--format-program") ("m4b_fl_profile" . "--profile")
+          ("m4b_fl_profjson" . "--profile-json") ("m4b_fl_compd" . "--compile-daemon")
+          ("m4b_fl_rinit" . "--repl-init") ("m4b_fl_rstep" . "--repl-step") ("m4b_fl_rreply" . "--repl-reply")
+          ("m4b_fl_tsep" . "--turn-sep") ("m4b_fl_sfile" . "--script-file")
+          ("m4b_env_no_shani" . "ALIEN_NO_SHA_NI=") ("m4b_env_force_no_fma3" . "ALIEN_FORCE_NO_FMA3=1")
+          ("m4b_env_force_no_f16c" . "ALIEN_FORCE_NO_F16C=1") ("m4b_env_no_avx2" . "ALIEN_NO_AVX2=1")
+          ("m4b_env_no_sse41" . "ALIEN_NO_SSE41=1") ("m4b_env_no_avx512" . "ALIEN_NO_AVX512=1"))
+          nil acc)))
    (label "m4b_msg_gc_all")
    (ascii "GC_COLLECTIONS=") (zero-bytes 1) (ascii " PEAK_LIVE=") (zero-bytes 1) (ascii " ALLOC_BYTES=") (zero-bytes 1)
    (ascii " MINOR=") (zero-bytes 1) (ascii " MAJOR=") (zero-bytes 1) (ascii " WEAK_SWEPT=") (zero-bytes 1)
@@ -1294,16 +1299,9 @@
 ;; Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 ;; enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.
 (def xa-rt-detect-avx512-onto (acc)
-  (xa-asm acc
-    (label "m4b_detect_avx512vl_dq") (mov-rrip 0 "rt_has_avx2_fma") (cmp-ri 0 0) (jcc-s "e" ".Lm4b_a512_dn")
-    (push 3) (xor-rr 1 1) (xgetbv) (and-ri 0 230) (cmp-ri 0 230) (jcc-s "ne" ".Lm4b_a512_pop")
-    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (shr-ri 3 16) (and-ri 3 32771) (cmp-ri 3 32771) (jcc-s "ne" ".Lm4b_a512_pop") (pop 3)
-    (mov-rrip 8 "rt_cli_envp") (cmp-ri 8 0) (jcc-s "e" ".Lm4b_a512_ok")
-    (label ".Lm4b_a512_lp") (mov-rm 7 8 0) (cmp-ri 7 0) (jcc-s "e" ".Lm4b_a512_ok")
-    (add-ri 8 8) (lea-rip 6 "m4b_env_no_avx512") (call "m4b_cstr_eq") (cmp-ri 0 0) (jcc-s "e" ".Lm4b_a512_lp") (ret)
-    (label ".Lm4b_a512_pop") (pop 3) (ret)
-    (label ".Lm4b_a512_ok") (mov-ri 0 1) (mov-ripr "rt_has_avx512vl_dq" 0)
-    (label ".Lm4b_a512_dn") (ret)))
+  (xa-append-fast
+    '((21) (0 ".Lm4b_a512_dn") (17 "rt_has_avx512vl_dq" 0) (4 0 1) (0 ".Lm4b_a512_ok") (21) (19 3) (0 ".Lm4b_a512_pop") (21) (6 "e" ".Lm4b_a512_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_avx512") (11 8 8) (6 "e" ".Lm4b_a512_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_a512_lp") (6 "e" ".Lm4b_a512_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_a512_pop") (10 3 32771) (31 3 32771) (35 3 16) (103) (27 1 1) (4 0 7) (6 "ne" ".Lm4b_a512_pop") (10 0 230) (31 0 230) (104) (27 1 1) (18 3) (6 "e" ".Lm4b_a512_dn") (10 0 0) (16 0 "rt_has_avx2_fma") (0 "m4b_detect_avx512vl_dq"))
+    acc))
 
 ;; Emit optional startup feature-detector calls encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ; `t` -> 3).
 (def xa-rt-detect-calls-onto (det-m acc)
@@ -1320,27 +1318,17 @@
 ;; Emit `m4b_detect_sse41()`: sets `rt_has_sse41` to 1 when CPUID.1:ECX bit 19 (SSE4.1) is set and
 ;; `ALIEN_NO_SSE41=1` is absent from `rt_cli_envp`, else leaves 0 (SSE2 fallback). Preserves rbx.
 (def xa-rt-detect-sse41-onto (acc)
-  (xa-asm acc
-    (label "m4b_detect_sse41") (push 3) (mov-ri 0 1) (cpuid) (pop 3)
-    (test-ri 1 524288) (jcc-s "e" ".Lm4b_s41_dn")
-    (mov-rrip 8 "rt_cli_envp") (cmp-ri 8 0) (jcc-s "e" ".Lm4b_s41_ok")
-    (label ".Lm4b_s41_lp") (mov-rm 7 8 0) (cmp-ri 7 0) (jcc-s "e" ".Lm4b_s41_ok")
-    (add-ri 8 8) (lea-rip 6 "m4b_env_no_sse41") (call "m4b_cstr_eq") (cmp-ri 0 0) (jcc-s "e" ".Lm4b_s41_lp") (ret)
-    (label ".Lm4b_s41_ok") (mov-ri 0 1) (mov-ripr "rt_has_sse41" 0)
-    (label ".Lm4b_s41_dn") (ret)))
+  (xa-append-fast
+    '((21) (0 ".Lm4b_s41_dn") (17 "rt_has_sse41" 0) (4 0 1) (0 ".Lm4b_s41_ok") (21) (6 "e" ".Lm4b_s41_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_sse41") (11 8 8) (6 "e" ".Lm4b_s41_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_s41_lp") (6 "e" ".Lm4b_s41_ok") (10 8 0) (16 8 "rt_cli_envp") (6 "e" ".Lm4b_s41_dn") (13 1 524288) (19 3) (103) (4 0 1) (18 3) (0 "m4b_detect_sse41"))
+    acc))
 
 ;; Emit `rt_x64_detect_sse41()`: probe CPUID.1:ECX bit 19 (SSE4.1) for C-hosted `--out-obj`/`--lib` binaries, plus
 ;; `rt_x64_detect_sha_ni()`: store 1 into `rt_has_sha_ni` when SSSE3 + SSE4.1 (CPUID.1:ECX bits 9, 19) and SHA
 ;; (CPUID.7.0:EBX bit 29) are all set, the static-ELF `m4b_detect_cpu_features` test. Both preserve rbx.
 (def xa-rt-x64-detect-sse41-onto (acc)
-  (xa-asm acc
-    (label "rt_x64_detect_sse41") (push 3) (mov-ri 0 0) (cpuid) (cmp-ri 0 1) (jcc "b" ".Lrt_det_sse41_done")
-    (mov-ri 0 1) (cpuid) (test-ri 1 524288) (jcc "e" ".Lrt_det_sse41_done")
-    (mov-ri 0 1) (mov-ripr "rt_has_sse41" 0) (label ".Lrt_det_sse41_done") (pop 3) (ret)
-    (label "rt_x64_detect_sha_ni") (push 3) (mov-ri 0 0) (cpuid) (cmp-ri 0 7) (jcc "b" ".Lrt_det_shani_done")
-    (mov-ri 0 1) (cpuid) (and-ri 1 524800) (cmp-ri 1 524800) (jcc "ne" ".Lrt_det_shani_done")
-    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 536870912) (jcc "e" ".Lrt_det_shani_done")
-    (mov-ri 0 1) (mov-ripr "rt_has_sha_ni" 0) (label ".Lrt_det_shani_done") (pop 3) (ret)))
+  (xa-append-fast
+    '((21) (19 3) (0 ".Lrt_det_shani_done") (17 "rt_has_sha_ni" 0) (4 0 1) (5 "e" ".Lrt_det_shani_done") (13 3 536870912) (103) (27 1 1) (4 0 7) (5 "ne" ".Lrt_det_shani_done") (10 1 524800) (31 1 524800) (103) (4 0 1) (5 "b" ".Lrt_det_shani_done") (10 0 7) (103) (4 0 0) (18 3) (0 "rt_x64_detect_sha_ni") (21) (19 3) (0 ".Lrt_det_sse41_done") (17 "rt_has_sse41" 0) (4 0 1) (5 "e" ".Lrt_det_sse41_done") (13 1 524288) (103) (4 0 1) (5 "b" ".Lrt_det_sse41_done") (10 0 1) (103) (4 0 0) (18 3) (0 "rt_x64_detect_sse41"))
+    acc))
 
 ;; Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table.
 (def xa-air-m4b-rt-jsym-strs (syms idx acc)
@@ -1507,14 +1495,16 @@
 ;; handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
 ;; never reference them, and the 8 KiB Darwin futex table is never needed on Linux.
 (def xa-air-m4b-rt-data-pal ()
-  (reverse
-    (->> (xa-asm nil (align8))
-      (xa-rt-data-q "rt_perm_chunk_head" 0) (xa-rt-data-q "rt_lib_lifecycle_lock" 0) (xa-rt-data-q "rt_lib_init_state" 0)
-      (xa-rt-data-q "rt_lib_err_active" 0) (xa-rt-data-q "rt_lib_init_owner" 0) (xa-rt-data-q "rt_lib_tc_count" 0)
-      (xa-rt-data-q "rt_lib_tc_key" 0) (xa-rt-data-q "rt_lib_thr_live" 0) (xa-rt-data-q "rt_lib_stopping" 0)
-      (xa-rt-data-q "rt_pool_stop" 0) (xa-rt-data-q "rt_lib_orphan_msgs" 0) (xa-rt-data-q "rt_has_fsgsbase" 0)
-      (xa-air-m4b-data-z "rt_lib_pool_thr" 128) (xa-air-m4b-data-z "rt_lib_init_errbuf" 256)
-      (xa-air-m4b-data-z "rt_lib_leaf_gate" 16))))
+  '((50)
+    (0 "rt_perm_chunk_head") (46 0) (0 "rt_lib_lifecycle_lock") (46 0) (0 "rt_lib_init_state") (46 0)
+    (0 "rt_lib_err_active") (46 0) (0 "rt_lib_init_owner") (46 0) (0 "rt_lib_tc_count") (46 0)
+    (0 "rt_lib_tc_key") (46 0) (0 "rt_lib_thr_live") (46 0) (0 "rt_lib_stopping") (46 0)
+    (0 "rt_pool_stop") (46 0) (0 "rt_lib_orphan_msgs") (46 0)
+    (0 "rt_lib_mod_list") (46 0) (0 "rt_lib_root_mod_list") (46 0)
+    (0 "rt_lib_init_active_desc") (46 0) (0 "rt_lib_init_wait_key") (46 0)
+    (0 "rt_lib_mod_init_owner") (46 0) (0 "rt_lib_mod_init_depth") (46 0)
+    (0 "rt_lib_key_readers") (46 0) (0 "rt_has_fsgsbase") (46 0)
+    (0 "rt_lib_pool_thr") (49 128) (0 "rt_lib_init_errbuf") (49 256) (0 "rt_lib_leaf_gate") (49 16)))
 
 ;; PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
 ;; Windows, the 8 KiB rt_pal_futex_table that holds all Win32 PAL state (SRW locks, condition variables, fd table).

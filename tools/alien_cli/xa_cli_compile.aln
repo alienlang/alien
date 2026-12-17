@@ -1376,11 +1376,18 @@
     (xac-apple-acr-obj-argv opts compiler obj-path)
     (xac-stock-obj-compile-argv opts compiler obj-path)))
 
+;; Append repeatable `--rt-from <val>` flags from reversed list `xs` onto reversed argv `rev`.
+(def- xac-push-rt-from-loop ((xs any) (rev xac-StrList)) -> xac-StrList
+  (if (null xs) rev (xac-push-rt-from-loop (cdr xs) (cons (car xs) (cons "--rt-from" rev)))))
+
 ;; Build the stock-runtime compiler argv for --out-obj compilation.
 (def xac-stock-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
   (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
-         (r1f (xac-push-opt-flag r1 "--freestanding" (get opts "freestanding")))
+         (r1s (xac-push-opt-flag r1 "--lib-shared-rt" (get opts "lib-shared-rt")))
+         (r1e (xac-push-opt-flag r1s "--emit-lib-rt" (get opts "emit-lib-rt")))
+         (r1r (xac-push-rt-from-loop (reverse (get opts "rt-from-rev")) r1e))
+         (r1f (xac-push-opt-flag r1r "--freestanding" (get opts "freestanding")))
          (r1t (xac-push-opt-kv r1f "--lib-tc" (get opts "lib-tc")))
          (r2 (xac-push-opt-kv r1t "--lib-prefix" (get opts "lib-prefix")))
          (r3a (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))

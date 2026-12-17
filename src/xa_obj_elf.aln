@@ -1057,7 +1057,8 @@
                (yflush (fx>= yn 512))
                (ydone1 (if yflush (xa-obj-elf-close-blk yblk ydone) ydone))
                (yblk0 (if yflush nil yblk))
-               (w1 (fxor (fxor (fxshl bind 4) stt) (fxshl shndx 16)))
+               (vis (if (and (fx= bind 1) (pairp (cdr r4)) (eq (car (cdr r4)) 'hidden)) 512 0))
+               (w1 (fxor (fxor (fxor (fxshl bind 4) stt) vis) (fxshl shndx 16)))
                (yblk1 (cons (bytes-u64 sz)
                         (cons (bytes-u64 off)
                           (cons (bytes-u32 w1)
@@ -1143,12 +1144,12 @@
   (cond
     ((or (eq kind 'a64-call26) (equal kind "a64-call26")) (cons 283 t))
     ((or (eq kind 'a64-jump26) (equal kind "a64-jump26")) (cons 282 t))
-    ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")) (cons 275 nil))
-    ((or (eq kind 'a64-add-lo12) (equal kind "a64-add-lo12")) (cons 277 nil))
-    ((or (eq kind 'a64-ldst64-lo12) (equal kind "a64-ldst64-lo12")) (cons 286 nil))
-    ((or (eq kind 'a64-ldst32-lo12) (equal kind "a64-ldst32-lo12")) (cons 285 nil))
-    ((or (eq kind 'a64-ldst16-lo12) (equal kind "a64-ldst16-lo12")) (cons 284 nil))
-    ((or (eq kind 'a64-ldst8-lo12) (equal kind "a64-ldst8-lo12")) (cons 278 nil))
+    ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")) (cons 275 t))
+    ((or (eq kind 'a64-add-lo12) (equal kind "a64-add-lo12")) (cons 277 t))
+    ((or (eq kind 'a64-ldst64-lo12) (equal kind "a64-ldst64-lo12")) (cons 286 t))
+    ((or (eq kind 'a64-ldst32-lo12) (equal kind "a64-ldst32-lo12")) (cons 285 t))
+    ((or (eq kind 'a64-ldst16-lo12) (equal kind "a64-ldst16-lo12")) (cons 284 t))
+    ((or (eq kind 'a64-ldst8-lo12) (equal kind "a64-ldst8-lo12")) (cons 278 t))
     (t (error (cat "xa-obj-elf-emit: unsupported AArch64 text reloc kind: " (str kind))))))
 
 ;; Fused zero-tuple AArch64 `.rela.text` emitter writing directly to bounded 512-entry blocks.
