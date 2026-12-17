@@ -55,9 +55,11 @@
  * logit offset cannot cancel the loss; f64 row losses and their mean use long double.
  * SDPA normalizes probabilities before touching V; a finite-V output column that still
  * overflows (sum p_j = 1 + 1 ulp times values near the max) takes a rare f64 midpoint
- * recompute clamped into [vmin, vmax]. The f32 dK/dV recomputation uses the same
- * exponential (and flush of exp(d) for d < -87) as forward and dQ, so all four agree on
- * every P; ds is exactly 0 when P == 0 or a valid row sees one key (NaN rows still
+ * recompute clamped into [vmin, vmax]. The f32 dK/dV recomputation uses the same subnormal
+ * band threshold (flushing exp(d) for d < -104 and preserving exact expf in (-104, -87)) as
+ * forward and dQ, so all paths agree bit for bit in the subnormal band (while the runtime
+ * 6x64 forward polynomial and BWD_KV polynomial can differ by up to 1 ULP in [-87, 0]); ds is
+ * exactly 0 when P == 0 or a valid row sees one key (NaN rows still
  * propagate), and dp, D_i, ds and the dQ/dK accumulators are f64 for f32 inputs and
  * long double for f64 inputs (on AArch64, where long double is binary128 in software,
  * f64 SDPA backward is correspondingly slower).
@@ -208,32 +210,51 @@ static inline __mmask16 rt_cfo_nan_mask_ps(__m512 v, __m512i vabs, __m512i vinf)
 
 /* rt_cfo_exp_neg_ps for d without NaN lanes (callers that already returned NaN for a row with
  * a NaN or an infinite max): the plain clamp, since MAXPS raises only on NaN operands. Bit for
- * bit rt_cfo_exp_neg_ps on such d. */
+ * bit rt_cfo_exp_neg_ps on such d (preserving subnormal f32 exp(d) for -104 < d < -87). */
 static inline __m512 rt_cfo_exp_neg_ord_ps(__m512 d) {
     const __m512 lim = _mm512_set1_ps(-87.0f);
+    const __m512 lim_sub = _mm512_set1_ps(-104.0f);
     __mmask16 small = _mm512_cmp_ps_mask(d, lim, _CMP_LT_OQ);
-    __m512 e = rt_avx512_exp_ps(_mm512_max_ps(lim, d));
-    return _mm512_mask_mov_ps(e, small, _mm512_setzero_ps());
+    __m512 e = _mm512_mask_mov_ps(rt_avx512_exp_ps(_mm512_max_ps(lim, d)), small, _mm512_setzero_ps());
+    __mmask16 sub = (__mmask16)(small & _mm512_cmp_ps_mask(d, lim_sub, _CMP_GT_OQ));
+    if (__builtin_expect(sub != 0, 0)) {
+        float dt[16], et[16];
+        _mm512_storeu_ps(dt, d);
+        _mm512_storeu_ps(et, e);
+        for (int u = 0; u < 16; ++u) if (sub & (1u << u)) et[u] = expf(dt[u]);
+        e = _mm512_loadu_ps(et);
+    }
+    return e;
 }
 
-/* exp(d) for d <= 0 (NaN preserved, d < -87 flushed to 0) via rt_avx512_exp_ps, trap-free on qNaN/sNaN. */
+/* exp(d) for d <= 0 (NaN preserved, d < -104 flushed to 0, -104 < d < -87 exact expf) via rt_avx512_exp_ps, trap-free on qNaN/sNaN. */
 static inline __m512 rt_cfo_exp_neg_ps(__m512 d) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
     const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
     const __m512i v87_i = _mm512_set1_epi32(0x42ae0000);
     const __m512i vm87_i = _mm512_set1_epi32((int)0xc2ae0000u);
+    const __m512i vm104_i = _mm512_set1_epi32((int)0xc2d00000u);
     __m512i di = _mm512_castps_si512(d);
     __m512i abits = _mm512_and_si512(di, vabs_mask);
     __mmask16 over = _mm512_cmpgt_epi32_mask(abits, v87_i);
     __m512 e = rt_avx512_exp_ps(_mm512_mask_mov_ps(d, over, vzero));
     __mmask16 nan_m = _mm512_cmpgt_epi32_mask(abits, vinf_i);
     __mmask16 small = _mm512_cmpgt_epu32_mask(di, vm87_i);
+    __mmask16 sub = (__mmask16)(small & ~nan_m & _mm512_cmplt_epu32_mask(di, vm104_i));
     e = _mm512_maskz_mov_ps((__mmask16)~small, e);
+    if (__builtin_expect(sub != 0, 0)) {
+        float dt[16], et[16];
+        _mm512_storeu_ps(dt, d);
+        _mm512_storeu_ps(et, e);
+        for (int u = 0; u < 16; ++u) if (sub & (1u << u)) et[u] = expf(dt[u]);
+        e = _mm512_loadu_ps(et);
+    }
     return _mm512_mask_mov_ps(e, nan_m, d);
 }
 
-/* Stable logistic sigmoid; lanes with |g| > 87 saturate to exactly 0 or 1. */
+/* Stable logistic sigmoid; lanes with g > 87 saturate to 1, g <= -104 saturate to 0,
+ * and -104 < g < -87 preserve subnormal expf(g). */
 static inline __m512 rt_cfo_sigmoid_ps(__m512 g) {
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
@@ -975,7 +996,7 @@ static inline float rt_cfo_expn_f32(float d) {
     return _mm512_cvtss_f32(rt_cfo_exp_neg_ps(_mm512_set1_ps(d)));
 #else
     if (rt_f32_abs_bits(d) > 0x7f800000u) return d;
-    return d < -87.0f ? 0.0f : expf(d);
+    return d < -104.0f ? 0.0f : expf(d);
 #endif
 }
 

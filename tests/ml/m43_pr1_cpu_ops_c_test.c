@@ -11,7 +11,9 @@
  *   7. CPU_ISTFT_F64: 1e200 window, K-block [1e10,1,...,1e10] NOLA, cropped slice [1,0,1,1],
  *      2-pt DC=Nyq=DBL_MAX, [10,1e-8] NOLA reject, mixed-scale [3e-320,DBL_MAX], 4,500-frame NaN scratch trim, & 1T==8T on nf=40,72,100,126
  *   8. Validly-typed wire-dim negative & INT64_MAX overflow rejection across all PR #1 verbs
- *   9. Zero leaked handles (alien_ml_ffi_stats == 0) and Valgrind-clean teardown.
+ *   9. SDPA (-104, -87) subnormal exp parity, depthwise/sparse Conv1d & sparse Conv2d padded 0*Inf/NaN=NaN,
+ *      CPU_ISTFT_F64 fe=-598/-625 subnormal band peeling, and ERR_STALE_HANDLE/ERR_INVALID_ARG preservation
+ *  10. Zero leaked handles (alien_ml_ffi_stats == 0) and Valgrind-clean teardown.
  */
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -1621,6 +1623,400 @@ static void test_wire_dim_overflows(RtFfiState *st) {
     printf("  [PASS] Validly-typed wire-dim negative & INT64_MAX overflow rejection (all 8 PR #1 verbs)\n");
 }
 
+static void rpc_expect_err_code(RtFfiState *st, const char *body, const char *want_code) {
+    char wire[512], out[512] = {0};
+    uint64_t n = 0;
+    snprintf(wire, sizeof(wire), "V1 9 %s", body);
+    int32_t rc = alien_ml_ffi_rpc(st, wire, (uint64_t)strlen(wire), out, sizeof(out) - 1, &n);
+    out[n] = '\0';
+    if (rc == RT_FFI_OK && strncmp(out, "OK ", 3) == 0) {
+        fprintf(stderr, "EXPECTED ERR %s for [%s], got [%s]\n", want_code, body, out);
+        abort();
+    }
+    if (!strstr(out, want_code)) {
+        fprintf(stderr, "EXPECTED ERR CODE %s for [%s], got [%s]\n", want_code, body, out);
+        abort();
+    }
+}
+
+static void test_parity_and_errcode_regressions(RtFfiState *st) {
+    /* 1. SDPA subnormal exp(d) for -104 < d < -87: exact single-band-key fwd & bwd KV parity at d=-92 and d=-102. */
+    {
+        const float ds[2] = { -92.0f, -102.0f };
+        const int sks[2] = { 32, 2 };
+        for (int ti = 0; ti < 2; ++ti) {
+            float dval = ds[ti];
+            for (int si = 0; si < 2; ++si) {
+                int Sk = sks[si];
+                float q[1] = { 1.0f }, k[32], v[32], dout[1] = { 1.0f };
+                for (int j = 0; j < Sk; ++j) {
+                    k[j] = (j == 0) ? 0.0f : (j == 1 ? dval : -1000.0f);
+                    v[j] = (j == 1) ? 1.0e35f : 0.0f;
+                }
+                uint64_t hq = 0, hk = 0, hv = 0, hdo = 0;
+                CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, q, 1, &hq) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, k, (uint64_t)Sk, &hk) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, v, (uint64_t)Sk, &hv) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, dout, 1, &hdo) == RT_FFI_OK);
+                char cmd[256];
+                snprintf(cmd, sizeof(cmd), "CPU_SDPA_FWD %llu %llu %llu 1 1 %d 1 0 1.0",
+                         (unsigned long long)hq, (unsigned long long)hk, (unsigned long long)hv, Sk);
+                uint64_t ho = rpc_ok_u64(st, cmd);
+                float y = 0.0f;
+                download_f32(st, ho, &y, 1);
+                float exp_d = expf(dval);
+                float exp_y = exp_d * 1.0e35f;
+                CHECK(y == exp_y);
+                snprintf(cmd, sizeof(cmd), "CPU_SDPA_BWD_KV %llu %llu %llu %llu %llu 1 1 %d 1 0 1.0 1",
+                         (unsigned long long)hdo, (unsigned long long)hq, (unsigned long long)hk,
+                         (unsigned long long)hv, (unsigned long long)ho, Sk);
+                uint64_t hdv = rpc_ok_u64(st, cmd);
+                float dv[32] = {0};
+                download_f32(st, hdv, dv, (uint64_t)Sk);
+                CHECK(dv[1] == exp_d);
+                CHECK(alien_ml_ffi_free(st, hq) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_free(st, hk) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_free(st, hv) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_free(st, hdo) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
+                CHECK(alien_ml_ffi_free(st, hdv) == RT_FFI_OK);
+            }
+        }
+    }
+
+    /* 2. Conv1d (depthwise + sparse) and Conv2d (sparse) propagate 0 * Inf/NaN = NaN on padded taps. */
+    {
+        char cmd[256];
+        /* 2a. Depthwise left boundary (groups=Cin=Cout=2, pad=2, Inf at k=0). */
+        float x1[20], w1[10];
+        for (int i = 0; i < 20; ++i) x1[i] = (float)(i + 1);
+        for (int i = 0; i < 10; ++i) w1[i] = 1.0f;
+        w1[0] = INFINITY;
+        uint64_t hx1 = 0, hw1 = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, x1, 20, &hx1) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w1, 10, &hw1) == RT_FFI_OK);
+        snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 2 10 2 5 1 2 2",
+                 (unsigned long long)hx1, (unsigned long long)hw1);
+        uint64_t hy1 = rpc_ok_u64(st, cmd);
+        float y1[20] = {0};
+        download_f32(st, hy1, y1, 20);
+        CHECK(isnan(y1[0]) && isnan(y1[1]) && isinf(y1[2]) && isfinite(y1[10]));
+        CHECK(alien_ml_ffi_free(st, hx1) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hw1) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hy1) == RT_FFI_OK);
+
+        /* 2b. Depthwise right boundary (P2: Inf at k=4), exact-k0 (P3: Inf at k=1), and dual taps (P5: k=0 & k=4). */
+        float xd[10];
+        for (int i = 0; i < 10; ++i) xd[i] = (float)(i + 1);
+        uint64_t hxd = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, xd, 10, &hxd) == RT_FFI_OK);
+        {
+            float wd_r[5] = { 1.0f, 1.0f, 1.0f, 1.0f, INFINITY };
+            uint64_t hwd = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, wd_r, 5, &hwd) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 10 1 5 1 2 1",
+                     (unsigned long long)hxd, (unsigned long long)hwd);
+            uint64_t hyd = rpc_ok_u64(st, cmd);
+            float yd[10] = {0};
+            download_f32(st, hyd, yd, 10);
+            for (int o = 0; o < 8; ++o) CHECK(isinf(yd[o]) && yd[o] > 0.0f);
+            CHECK(isnan(yd[8]) && isnan(yd[9]));
+            CHECK(alien_ml_ffi_free(st, hwd) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hyd) == RT_FFI_OK);
+        }
+        {
+            float wd_k0[5] = { 1.0f, INFINITY, 1.0f, 1.0f, 1.0f };
+            uint64_t hwd = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, wd_k0, 5, &hwd) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 10 1 5 1 2 1",
+                     (unsigned long long)hxd, (unsigned long long)hwd);
+            uint64_t hyd = rpc_ok_u64(st, cmd);
+            float yd[10] = {0};
+            download_f32(st, hyd, yd, 10);
+            CHECK(isnan(yd[0]) && isinf(yd[1]) && yd[1] > 0.0f);
+            CHECK(alien_ml_ffi_free(st, hwd) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hyd) == RT_FFI_OK);
+        }
+        {
+            float wd_both[5] = { INFINITY, 1.0f, 1.0f, 1.0f, INFINITY };
+            uint64_t hwd = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, wd_both, 5, &hwd) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 10 1 5 1 2 1",
+                     (unsigned long long)hxd, (unsigned long long)hwd);
+            uint64_t hyd = rpc_ok_u64(st, cmd);
+            float yd[10] = {0};
+            download_f32(st, hyd, yd, 10);
+            CHECK(isnan(yd[0]) && isnan(yd[1]) && isnan(yd[8]) && isnan(yd[9]));
+            for (int o = 2; o <= 7; ++o) CHECK(isinf(yd[o]) && yd[o] > 0.0f);
+            CHECK(alien_ml_ffi_free(st, hwd) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hyd) == RT_FFI_OK);
+        }
+        CHECK(alien_ml_ffi_free(st, hxd) == RT_FFI_OK);
+
+        /* 2c. Depthwise pad=1 with NaN weight (P4: Lin=4, K=3, pad=1, w={NaN,0,0}). */
+        {
+            float x4[4] = { 1.0f, 2.0f, 3.0f, 4.0f }, w3[3] = { (float)NAN, 0.0f, 0.0f };
+            uint64_t hx4 = 0, hw3 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, x4, 4, &hx4) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w3, 3, &hw3) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 4 1 3 1 1 1",
+                     (unsigned long long)hx4, (unsigned long long)hw3);
+            uint64_t hy4 = rpc_ok_u64(st, cmd);
+            float y4[4] = {0};
+            download_f32(st, hy4, y4, 4);
+            for (int o = 0; o < 4; ++o) CHECK(isnan(y4[o]));
+            CHECK(alien_ml_ffi_free(st, hx4) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hw3) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy4) == RT_FFI_OK);
+        }
+
+        /* 2d. Sparse Conv1d (P1a & P1b: Cin=2, Cout=1, groups=1 -> genuinely enters rt_pr1_conv1d_sparse_worker!). */
+        {
+            float xs1[2] = { 1.0f, 1.0f }, ws1[62];
+            for (int i = 0; i < 62; ++i) ws1[i] = 1.0f;
+            ws1[31 + 5] = INFINITY; /* ci=1, k=5 -> active only at o=25 */
+            uint64_t hxs1 = 0, hws1 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, xs1, 2, &hxs1) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, ws1, 62, &hws1) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 2 1 1 31 1 30 1",
+                     (unsigned long long)hxs1, (unsigned long long)hws1);
+            uint64_t hys1 = rpc_ok_u64(st, cmd);
+            float ys1[31] = {0};
+            download_f32(st, hys1, ys1, 31);
+            for (int o = 0; o < 31; ++o) {
+                if (o == 25) CHECK(isinf(ys1[o]) && ys1[o] > 0.0f);
+                else CHECK(isnan(ys1[o]));
+            }
+            CHECK(alien_ml_ffi_free(st, hws1) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hys1) == RT_FFI_OK);
+
+            /* P1b: Inf at (ci=0, k=5) and (ci=1, k=20) -> every output has a padded Inf -> all NaN! */
+            for (int i = 0; i < 62; ++i) ws1[i] = 1.0f;
+            ws1[5] = INFINITY;
+            ws1[31 + 20] = INFINITY;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, ws1, 62, &hws1) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 2 1 1 31 1 30 1",
+                     (unsigned long long)hxs1, (unsigned long long)hws1);
+            hys1 = rpc_ok_u64(st, cmd);
+            download_f32(st, hys1, ys1, 31);
+            for (int o = 0; o < 31; ++o) CHECK(isnan(ys1[o]));
+            CHECK(alien_ml_ffi_free(st, hxs1) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hws1) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hys1) == RT_FFI_OK);
+        }
+
+        /* 2e. Sparse Conv2d: corner (0,0), center with all-padded rows & bias (P6), Cin=2 (P7),
+         *     one-axis pad (P8), and off-diagonal (0,6) (P9). */
+        {
+            float x2[1] = { 1.0f }, w2[49];
+            for (int i = 0; i < 49; ++i) w2[i] = 1.0f;
+            w2[0] = INFINITY;
+            uint64_t hx2 = 0, hw2 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, x2, 1, &hx2) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w2, 49, &hw2) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 1 1 1 1 7 7 1 1 6 6",
+                     (unsigned long long)hx2, (unsigned long long)hw2);
+            uint64_t hy2 = rpc_ok_u64(st, cmd);
+            float y2[49] = {0};
+            download_f32(st, hy2, y2, 49);
+            for (int i = 0; i < 48; ++i) CHECK(isnan(y2[i]));
+            CHECK(isinf(y2[48]) && y2[48] > 0.0f);
+            CHECK(alien_ml_ffi_free(st, hw2) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy2) == RT_FFI_OK);
+
+            /* P9: Inf at (kh=0, kw=6) -> only output 42 is +Inf, rest NaN. */
+            for (int i = 0; i < 49; ++i) w2[i] = 1.0f;
+            w2[6] = INFINITY;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w2, 49, &hw2) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 1 1 1 1 7 7 1 1 6 6",
+                     (unsigned long long)hx2, (unsigned long long)hw2);
+            hy2 = rpc_ok_u64(st, cmd);
+            download_f32(st, hy2, y2, 49);
+            for (int i = 0; i < 49; ++i) {
+                if (i == 42) CHECK(isinf(y2[i]) && y2[i] > 0.0f);
+                else CHECK(isnan(y2[i]));
+            }
+            CHECK(alien_ml_ffi_free(st, hw2) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy2) == RT_FFI_OK);
+
+            /* P6: 1x1 input, 3x3 kernel, pad 3, bias 7, Inf at center -> only output 12 is +Inf, all-padded rows NaN! */
+            float w6[9], b6[1] = { 7.0f };
+            for (int i = 0; i < 9; ++i) w6[i] = 1.0f;
+            w6[4] = INFINITY;
+            uint64_t hw6 = 0, hb6 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w6, 9, &hw6) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, b6, 1, &hb6) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu %llu 1 1 1 1 1 3 3 1 1 3 3",
+                     (unsigned long long)hx2, (unsigned long long)hw6, (unsigned long long)hb6);
+            uint64_t hy6 = rpc_ok_u64(st, cmd);
+            float y6[25] = {0};
+            download_f32(st, hy6, y6, 25);
+            for (int i = 0; i < 25; ++i) {
+                if (i == 12) CHECK(isinf(y6[i]) && y6[i] > 0.0f);
+                else CHECK(isnan(y6[i]));
+            }
+            CHECK(alien_ml_ffi_free(st, hw6) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hb6) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy6) == RT_FFI_OK);
+
+            /* P8: 1x1 input, 33x1 kernel, ph=32, pw=0, Inf at row 0 -> only output 32 is +Inf. */
+            float w8[33];
+            for (int i = 0; i < 33; ++i) w8[i] = 1.0f;
+            w8[0] = INFINITY;
+            uint64_t hw8 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w8, 33, &hw8) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 1 1 1 1 33 1 1 1 32 0",
+                     (unsigned long long)hx2, (unsigned long long)hw8);
+            uint64_t hy8 = rpc_ok_u64(st, cmd);
+            float y8[33] = {0};
+            download_f32(st, hy8, y8, 33);
+            for (int i = 0; i < 32; ++i) CHECK(isnan(y8[i]));
+            CHECK(isinf(y8[32]) && y8[32] > 0.0f);
+            CHECK(alien_ml_ffi_free(st, hw8) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy8) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hx2) == RT_FFI_OK);
+
+            /* P7: Cin=2, 1x1 input, 7x7 kernel, pad 6, Inf at (ci=1, 6, 6) -> only output 0 is +Inf. */
+            float x7[2] = { 1.0f, 1.0f }, w7[98];
+            for (int i = 0; i < 98; ++i) w7[i] = 1.0f;
+            w7[49 + 48] = INFINITY;
+            uint64_t hx7 = 0, hw7 = 0;
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, x7, 2, &hx7) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, w7, 98, &hw7) == RT_FFI_OK);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 2 1 1 1 7 7 1 1 6 6",
+                     (unsigned long long)hx7, (unsigned long long)hw7);
+            uint64_t hy7 = rpc_ok_u64(st, cmd);
+            float y7[49] = {0};
+            download_f32(st, hy7, y7, 49);
+            CHECK(isinf(y7[0]) && y7[0] > 0.0f);
+            for (int i = 1; i < 49; ++i) CHECK(isnan(y7[i]));
+            CHECK(alien_ml_ffi_free(st, hx7) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hw7) == RT_FFI_OK);
+            CHECK(alien_ml_ffi_free(st, hy7) == RT_FFI_OK);
+        }
+    }
+
+    /* 3. CPU_ISTFT_F64 multi-band peeling below fe=-574: fe=-598 and tight boundary fe=-625 (P11). */
+    {
+        double re[5] = { 1.0e-180, 0.0, -0.5e-180, 0.0, 1.0e-315 };
+        double im[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+        double win[8] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+        uint64_t hr = 0, hi = 0, hw = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, re, 5, &hr) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, im, 5, &hi) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, win, 8, &hw) == RT_FFI_OK);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 8 8 0 8",
+                 (unsigned long long)hr, (unsigned long long)hi, (unsigned long long)hw);
+        uint64_t ho = rpc_ok_u64(st, cmd);
+        double y[8] = {0};
+        download_f64(st, ho, y, 8);
+        CHECK(fabs(y[0] - 1.25e-316) <= 1.0e-321 && fabs(y[4] - 1.25e-316) <= 1.0e-321);
+        CHECK(alien_ml_ffi_free(st, hr) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hw) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
+
+        /* P11: fe=-625 with DBL_TRUE_MIN residual and win=2^-18 -> exact y[0] = y[4] = 2^-1059! */
+        double re625[5] = { ldexp(1.0, -625), 0.0, -ldexp(1.0, -626), 0.0, ldexp(1.0, -1074) };
+        double win625[8];
+        for (int i = 0; i < 8; ++i) win625[i] = ldexp(1.0, -18);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, re625, 5, &hr) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, win625, 8, &hw) == RT_FFI_OK);
+        snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 8 8 0 8",
+                 (unsigned long long)hr, (unsigned long long)hi, (unsigned long long)hw);
+        ho = rpc_ok_u64(st, cmd);
+        download_f64(st, ho, y, 8);
+        double want625 = ldexp(1.0, -1059);
+        CHECK(y[0] == want625 && y[4] == want625);
+        CHECK(alien_ml_ffi_free(st, hr) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hi) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hw) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
+    }
+
+    /* 4. P12: ERR_STALE_HANDLE at every handle position of all 8 PR #1 verbs + ERR_INVALID_ARG on TBE_MMAP_OPEN. */
+    {
+        float f4[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        double d4[4] = { 1.0, 2.0, 3.0, 4.0 };
+        uint64_t hf = 0, hd = 0, hstale = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, f4, 4, &hf) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F64, d4, 4, &hd) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, f4, 4, &hstale) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hstale) == RT_FFI_OK);
+        char p_mm[256];
+        float fmm[64];
+        for (int i = 0; i < 64; ++i) fmm[i] = 1.0f;
+        int fd_mm = make_tmp_st_path(p_mm, sizeof(p_mm));
+        CHECK(write(fd_mm, fmm, sizeof(fmm)) == (ssize_t)sizeof(fmm));
+        close(fd_mm);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "TBE_MMAP_OPEN %s f32 64 0", p_mm);
+        uint64_t hmm = rpc_ok_u64(st, cmd);
+
+        const uint64_t bads[2] = { hstale, hmm };
+        const char *codes[2] = { "ERR_STALE_HANDLE", "ERR_INVALID_ARG" };
+        for (int bi = 0; bi < 2; ++bi) {
+            unsigned long long hb = (unsigned long long)bads[bi];
+            unsigned long long uf = (unsigned long long)hf;
+            unsigned long long ud = (unsigned long long)hd;
+            const char *ec = codes[bi];
+            snprintf(cmd, sizeof(cmd), "CPU_PAD_1D %llu 1 4 1 1 0", hb);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_PAD_2D %llu 1 2 2 1 1 0", hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_ROPE_INTERLEAVED: all 3 handle positions (x, cos, sin). */
+            snprintf(cmd, sizeof(cmd), "CPU_ROPE_INTERLEAVED %llu %llu %llu 1 1 2 0", hb, uf, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_ROPE_INTERLEAVED %llu %llu %llu 1 1 2 0", uf, hb, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_ROPE_INTERLEAVED %llu %llu %llu 1 1 2 0", uf, uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_SDPA_BIAS_FWD: all 4 handle positions (q, k, v, bias). */
+            snprintf(cmd, sizeof(cmd), "CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 4 0 0.5 0 0 0", hb, uf, uf, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 4 0 0.5 0 0 0", uf, hb, uf, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 4 0 0.5 0 0 0", uf, uf, hb, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 4 0 0.5 0 0 0", uf, uf, uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_CONV1D_FWD: all 3 handle positions (x, w, bias_opt). */
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 4 1 1 1 0 1", hb, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu none 1 1 4 1 1 1 0 1", uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV1D_FWD %llu %llu %llu 1 1 4 1 1 1 0 1", uf, uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_CONV2D_FWD: all 3 handle positions (x, w, bias_opt). */
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 1 2 2 1 1 1 1 1 0 0", hb, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu none 1 1 2 2 1 1 1 1 1 0 0", uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV2D_FWD %llu %llu %llu 1 1 2 2 1 1 1 1 1 0 0", uf, uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_CONV_TRANSPOSE2D_FWD: all 3 handle positions (x, w, bias_opt). */
+            snprintf(cmd, sizeof(cmd), "CPU_CONV_TRANSPOSE2D_FWD %llu %llu none 1 1 2 2 1 1 1 0 0", hb, uf);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV_TRANSPOSE2D_FWD %llu %llu none 1 1 2 2 1 1 1 0 0", uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_CONV_TRANSPOSE2D_FWD %llu %llu %llu 1 1 2 2 1 1 1 0 0", uf, uf, hb);
+            rpc_expect_err_code(st, cmd, ec);
+            /* CPU_ISTFT_F64: all 3 handle positions (re, im, win). */
+            snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 4 2 0 4", hb, ud, ud);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 4 2 0 4", ud, hb, ud);
+            rpc_expect_err_code(st, cmd, ec);
+            snprintf(cmd, sizeof(cmd), "CPU_ISTFT_F64 %llu %llu %llu 4 2 0 4", ud, ud, hb);
+            rpc_expect_err_code(st, cmd, ec);
+        }
+        CHECK(alien_ml_ffi_free(st, hmm) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hf) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hd) == RT_FFI_OK);
+        unlink(p_mm);
+    }
+    printf("  [PASS] SDPA subnormal fwd/bwd (-92,-102) + Conv1d/2d padded 0*Inf/NaN=NaN + iSTFT fe=-598/-625 + all-pos ERR_STALE_HANDLE/ERR_INVALID_ARG\n");
+}
+
 int main(void) {
     test_fork_foreign_deleter_safety();
     test_istft_hardening_and_determinism();
@@ -1633,6 +2029,7 @@ int main(void) {
     test_safetensors_snapshot_and_truncations(st);
     test_readonly_and_load_into_atomic(st);
     test_wire_dim_overflows(st);
+    test_parity_and_errcode_regressions(st);
     int64_t ls = -1, lb = -1, bl = -1;
     CHECK(alien_ml_ffi_stats(st, &ls, &lb, &bl) == RT_FFI_OK);
     CHECK(ls == 0 && lb == 0);
