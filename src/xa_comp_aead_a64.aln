@@ -422,6 +422,80 @@
 (def- xa-a64ae-dec1 (acc b nr)
   (xa-a64ae-dec1-loop (->> acc (xa-a64-c3 'v-aesd b (+ 16 nr)) (xa-a64-c3 'v-aesimc b b)) b (- nr 1)))
 
+;; Apply `v-aesimc` in place to middle AES-256 round keys `v(16+r)..v29`.
+(def- xa-a64ae-imc-mid (acc r)
+  (if (> r 13) acc (xa-a64ae-imc-mid (xa-a64-c3 'v-aesimc (+ 16 r) (+ 16 r) acc) (+ r 1))))
+
+;; Decrypt 4 blocks `v0..v3` in place using pre-`aesimc`'d AES-256 round keys `v30..v16` (`r` down from 13 to 1).
+(def- xa-a64ae-dec4-pre (acc r)
+  (if (= r 1)
+    (->> acc
+      (xa-a64-c3 'v-aesd 0 17) (xa-a64-c3 'v-aesd 1 17) (xa-a64-c3 'v-aesd 2 17) (xa-a64-c3 'v-aesd 3 17)
+      (xa-a64-c4 'v-eor 0 0 16) (xa-a64-c4 'v-eor 1 1 16) (xa-a64-c4 'v-eor 2 2 16) (xa-a64-c4 'v-eor 3 3 16))
+    (xa-a64ae-dec4-pre
+      (->> acc
+        (xa-a64-c3 'v-aesd 0 (+ 16 r)) (xa-a64-c3 'v-aesimc 0 0)
+        (xa-a64-c3 'v-aesd 1 (+ 16 r)) (xa-a64-c3 'v-aesimc 1 1)
+        (xa-a64-c3 'v-aesd 2 (+ 16 r)) (xa-a64-c3 'v-aesimc 2 2)
+        (xa-a64-c3 'v-aesd 3 (+ 16 r)) (xa-a64-c3 'v-aesimc 3 3))
+      (- r 1))))
+
+;; Decrypt 1 block `v0` in place using pre-`aesimc`'d AES-256 round keys `v30..v16` (`r` down from 13 to 1).
+(def- xa-a64ae-dec1-pre (acc r)
+  (if (= r 1)
+    (->> acc (xa-a64-c3 'v-aesd 0 17) (xa-a64-c4 'v-eor 0 0 16))
+    (xa-a64ae-dec1-pre (->> acc (xa-a64-c3 'v-aesd 0 (+ 16 r)) (xa-a64-c3 'v-aesimc 0 0)) (- r 1))))
+
+;; Emit `rt_aead_aes256_cbc_hw(x0 = ctx {key, iv, in, out, nblocks, is_dec, flags}) -> 0` (4-block AESD, full wipe).
+(def- xa-a64ae-cbc256-ir (lbl)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (xa-a64-c4 'sub-i 31 31 240) (xa-a64-c3 'mov-rr 15 0)
+               (xa-a64-c4 'ldr-x 14 15 32) (xa-a64-c3 'cmp-i 14 0) (xa-a64-c3 'bcond "le" ".La_cbc_ex")
+               (xa-a64-c4 'ldr-x 11 15 0)))
+         (a1 (->> (xa-a64ae-expand a0 14)
+               (xa-a64-c4 'ldr-x 10 15 40) (xa-a64-c4 'ldr-x 11 15 8)
+               (xa-a64-c4 'ldr-x 12 15 16) (xa-a64-c4 'ldr-x 13 15 24)
+               (xa-a64-c3 'cbnz 10 ".La_cbc_dec")
+               ;; Encrypt: chaining block in v0, round keys in v16..v30.
+               (xa-a64-c4 'ldr-q 0 11 0) (xa-a64-c2 'lbl ".La_cbc_el")
+               (xa-a64-c4 'ldr-q 1 12 0) (xa-a64-c4 'v-eor 0 0 1)))
+         (a2 (->> (xa-a64ae-enc1 a1 0 14)
+               (xa-a64-c4 'str-q 0 13 0) (xa-a64-c4 'add-i 12 12 16) (xa-a64-c4 'add-i 13 13 16)
+               (xa-a64-c4 'sub-i 14 14 1) (xa-a64-c3 'cbnz 14 ".La_cbc_el")
+               (xa-a64-c2 'b ".La_cbc_ex") (xa-a64-c2 'lbl ".La_cbc_dec")))
+         ;; Decrypt: pre-aesimc v17..v29, prev block in v4, 4-block parallel loop + 1-block tail.
+         (a3 (->> (xa-a64ae-imc-mid a2 1)
+               (xa-a64-c4 'ldr-q 4 11 0)
+               (xa-a64-c2 'lbl ".La_cbc_d4") (xa-a64-c3 'cmp-i 14 4) (xa-a64-c3 'bcond "lt" ".La_cbc_d1")
+               (xa-a64-c4 'ldr-q 0 12 0) (xa-a64-c4 'ldr-q 1 12 16)
+               (xa-a64-c4 'ldr-q 2 12 32) (xa-a64-c4 'ldr-q 3 12 48)
+               (xa-a64-c3 'v-aesd 0 30) (xa-a64-c3 'v-aesimc 0 0)
+               (xa-a64-c3 'v-aesd 1 30) (xa-a64-c3 'v-aesimc 1 1)
+               (xa-a64-c3 'v-aesd 2 30) (xa-a64-c3 'v-aesimc 2 2)
+               (xa-a64-c3 'v-aesd 3 30) (xa-a64-c3 'v-aesimc 3 3)))
+         (a4 (->> (xa-a64ae-dec4-pre a3 13)
+               (xa-a64-c4 'v-eor 0 0 4)
+               (xa-a64-c4 'ldr-q 5 12 0) (xa-a64-c4 'v-eor 1 1 5)
+               (xa-a64-c4 'ldr-q 5 12 16) (xa-a64-c4 'v-eor 2 2 5)
+               (xa-a64-c4 'ldr-q 5 12 32) (xa-a64-c4 'v-eor 3 3 5)
+               (xa-a64-c4 'ldr-q 4 12 48)
+               (xa-a64-c4 'str-q 0 13 0) (xa-a64-c4 'str-q 1 13 16)
+               (xa-a64-c4 'str-q 2 13 32) (xa-a64-c4 'str-q 3 13 48)
+               (xa-a64-c4 'add-i 12 12 64) (xa-a64-c4 'add-i 13 13 64)
+               (xa-a64-c4 'sub-i 14 14 4) (xa-a64-c2 'b ".La_cbc_d4")
+               (xa-a64-c2 'lbl ".La_cbc_d1") (xa-a64-c3 'cmp-i 14 0) (xa-a64-c3 'bcond "le" ".La_cbc_ex")
+               (xa-a64-c4 'ldr-q 0 12 0) (xa-a64-c3 'v-aesd 0 30) (xa-a64-c3 'v-aesimc 0 0))))
+    (reverse
+      (->> (xa-a64ae-dec1-pre a4 13)
+        (xa-a64-c4 'v-eor 0 0 4) (xa-a64-c4 'ldr-q 4 12 0) (xa-a64-c4 'str-q 0 13 0)
+        (xa-a64-c4 'add-i 12 12 16) (xa-a64-c4 'add-i 13 13 16)
+        (xa-a64-c4 'sub-i 14 14 1) (xa-a64-c3 'cbnz 14 ".La_cbc_d1")
+        (xa-a64-c2 'lbl ".La_cbc_ex")
+        (xa-a64ae-wipe-tail 240)
+        (xa-a64ae-zero-gprs '(1 2 3 4 5 6 7 8 9))
+        (xa-a64-c4 'add-i 31 31 240)
+        (xa-a64-c4 'movz 0 0 0) (xa-a64-c1 'ret)))))
+
 ;; Emit `rt_aead_aes_ecb_hw(x0 = ctx {key, in, out, nr, is_dec}) -> 0` (AES-128/256 ECB enc/dec, full wipe).
 (def- xa-a64ae-ecb-gen-ir (lbl)
   (let* ((a0 (->> (list (list 'lbl lbl))
@@ -1381,6 +1455,7 @@
     ((equal fname "rt_aead_aes_ecb_hw") (xa-a64ae-ecb-gen-ir lbl))
     ((equal fname "rt_aead_aes128_cbcmac_hw") (xa-a64ae-cbcmac-ir lbl))
     ((equal fname "rt_aead_aes128_ctr_hw") (xa-a64ae-ctr-ir lbl))
+    ((equal fname "rt_aead_aes256_cbc_hw") (xa-a64ae-cbc256-ir lbl))
     ((equal fname "rt_aead_aes128_gcm_hw") (xa-a64ae-gcm-ir lbl 10 ".La_g128"))
     ((equal fname "rt_aead_aes256_gcm_hw") (xa-a64ae-gcm-ir lbl 14 ".La_g256"))
     ((equal fname "rt_aead_chacha20_avx2") (xa-a64cc-ir lbl))

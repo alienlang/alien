@@ -2788,3 +2788,119 @@
                   (cons disp)
                   xa-air-list-to-vec
                   (xa-air-opt-rebuild-fn fn))))))))))
+
+;; Load AES-256 round keys `r..14` from `[rsp + 16*r]` into `xmm(1+r)` (`xmm2..xmm15`) for register-resident CBC encrypt.
+(def- xa-cbc-ld-enc-rk (acc r)
+  (if (> r 14) acc (xa-cbc-ld-enc-rk (xa-asm acc (movdqu-xm (+ 1 r) 4 (* r 16))) (+ r 1))))
+
+;; Emit 13 register-to-register `aesenc xmm0, xmm(1+r)` rounds (`r = 1..13`, using `xmm2..xmm14`).
+(def- xa-cbc-enc1-reg (acc r)
+  (if (> r 13) acc (xa-cbc-enc1-reg (xa-aead-aesenc acc 0 (+ 1 r)) (+ r 1))))
+
+;; Convert AES-256 middle round keys `[rsp + 16..208]` in place with `aesimc` for Equivalent Inverse Cipher.
+(def- xa-cbc-imc-loop (acc off)
+  (if (> off 208) acc
+    (xa-cbc-imc-loop (xa-asm (xa-aead-sse38 (xa-asm acc (movdqu-xm 1 4 off)) 219 1 1) (movdqu-mx 4 off 1)) (+ off 16))))
+
+;; Broadcast 15 AES-256 decrypt round keys from `[rsp + (14-r)*16]` into `zmm(16+r)` (`r = 0..14`).
+(def- xa-cbc-zbcast-dec-rk (acc r)
+  (if (> r 14) acc (xa-cbc-zbcast-dec-rk (xa-aead-zbcast acc (+ 16 r) (* (- 14 r) 16)) (+ r 1))))
+
+;; Emit AES-256 decrypt round `r` (0 = whitening, 1..13 = vaesdec, 14 = vaesdeclast) on `zmm0..zmm3` using `zmm(16+r)`.
+(def- xa-cbc-zdec-rounds (acc r)
+  (if (> r 14) acc
+    (let* ((k (+ 16 r))
+           (o (cond ((= r 0) 239) ((= r 14) 223) (t 222)))
+           (m (if (= r 0) 1 2))
+           (a1 (xa-aead-z3 (xa-aead-z3 (xa-aead-z3 (xa-aead-z3 acc m 0 o 0 0 k -1) m 0 o 1 1 k -1) m 0 o 2 2 k -1) m 0 o 3 3 k -1)))
+      (xa-cbc-zdec-rounds a1 (+ r 1)))))
+
+;; Emit AES-256 decrypt rounds on 4 XMM blocks `xmm0..xmm3` from pre-`aesimc`'d round keys at `[rsp + 224..0]`.
+(def- xa-cbc-dec4-xmm (acc off)
+  (if (= off 0)
+    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 0)))
+           (a1 (xa-aead-sse38 (xa-aead-sse38 a0 223 0 15) 223 1 15)))
+      (xa-aead-sse38 (xa-aead-sse38 a1 223 2 15) 223 3 15))
+    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 off)))
+           (a1 (xa-aead-sse38 (xa-aead-sse38 a0 222 0 15) 222 1 15)))
+      (xa-cbc-dec4-xmm (xa-aead-sse38 (xa-aead-sse38 a1 222 2 15) 222 3 15) (- off 16)))))
+
+;; Emit AES-256 decrypt rounds on 1 XMM block `xmm0` from pre-`aesimc`'d round keys at `[rsp + 224..0]`.
+(def- xa-cbc-dec1-xmm (acc off)
+  (if (= off 0)
+    (xa-aead-sse38 (xa-asm acc (movdqu-xm 15 4 0)) 223 0 15)
+    (xa-cbc-dec1-xmm (xa-aead-sse38 (xa-asm acc (movdqu-xm 15 4 off)) 222 0 15) (- off 16))))
+
+;; Emit `rt_aead_aes256_cbc_hw(rdi = ctx {key, iv, in, out, nblocks, is_dec, flags}) -> 0`:
+;; register-resident AES-NI CBC encrypt + 16-block AVX-512 VAESDEC / 4-block AES-NI CBC decrypt, full wipe.
+;; Preconditions (guaranteed by `rt_w1d_aes256_cbc_op` and SysV ABI):
+;;   - `%rsp` is 16-byte aligned before `call` (`sub $312, %rsp` aligns `[rsp+0]` to 16 B for `pxor xmm1, [rsp+0]`).
+;;   - `in` and `out` do not alias (required by the 16-block ZMM decrypt path; `rt_w1d_aes256_cbc_op` allocates fresh `out`).
+(def xa-rt-aead-aes256-cbc-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_aead_aes256_cbc_hw") (sub-ri 4 312) (mov-rr 8 7)
+               (mov-rm 1 8 32) (cmp-ri 1 0) (jcc "le" ".Lcbc256_ex")
+               (mov-rm 6 8 0)))
+         (a1 (xa-asm (xa-simd-aes256-expand a0 6 0)
+               (mov-rm 0 8 40) (mov-rm 9 8 8) (mov-rm 6 8 16) (mov-rm 2 8 24)
+               (cmp-ri 0 0) (jcc "ne" ".Lcbc256_dec")))
+         ;; Encrypt: rk1..rk14 resident in xmm2..xmm15, rk0 at 16-byte-aligned [rsp+0], P_i ^ rk0 off xmm0 critical path.
+         (a2 (xa-asm (xa-aead-emit-bytes
+                       (xa-asm (xa-cbc-ld-enc-rk a1 1) (movdqu-xm 0 9 0)
+                         (label ".Lcbc256_el") (movdqu-xm 1 6 0))
+                       (cons 102 (cons 15 (cons 239 (xa-aead-memop 1 4 0)))))
+               (pxor-xx 0 1)))
+         (a3 (xa-asm (xa-aead-aesenclast (xa-cbc-enc1-reg a2 1) 0 15)
+               (movdqu-mx 2 0 0) (add-ri 6 16) (add-ri 2 16) (sub-ri 1 1) (jcc "ne" ".Lcbc256_el")
+               (jmp ".Lcbc256_ex")
+               (label ".Lcbc256_dec")))
+         ;; Decrypt: aesimc rk1..rk13 in place, iv in xmm4, seed [rsp+240..303] before vzeroupper/EVEX 16-block ZMM path.
+         (a4 (xa-asm (xa-cbc-imc-loop a3 16) (movdqu-xm 4 9 0)
+               (mov-rm 0 8 48) (test-ri 0 64) (jcc "e" ".Lcbc256_d4")
+               (cmp-ri 1 16) (jcc "b" ".Lcbc256_d4")
+               (movdqu-mx 4 240 4)
+               (movdqu-xm 5 6 0) (movdqu-mx 4 256 5)
+               (movdqu-xm 5 6 16) (movdqu-mx 4 272 5)
+               (movdqu-xm 5 6 32) (movdqu-mx 4 288 5)
+               (mov-rr 11 4) (add-ri 11 240)
+               (vzeroupper)))
+         (a5 (xa-asm (xa-cbc-zbcast-dec-rk a4 0) (label ".Lcbc256_zlp")))
+         (a6 (xa-cbc-zdec-rounds
+               (xa-aead-zld (xa-aead-zld (xa-aead-zld (xa-aead-zld
+                 (xa-aead-zld (xa-aead-zld (xa-aead-zld (xa-aead-zld a5 0 6 0) 1 6 64) 2 6 128) 3 6 192)
+                 5 11 0) 6 6 48) 7 6 112) 8 6 176)
+               0))
+         (a7 (xa-asm
+               (xa-aead-zst (xa-aead-zst (xa-aead-zst (xa-aead-zst
+                 (xa-aead-zxor (xa-aead-zxor (xa-aead-zxor (xa-aead-zxor a6 0 0 5) 1 1 6) 2 2 7) 3 3 8)
+                 2 0 0) 2 64 1) 2 128 2) 2 192 3)
+               (mov-rr 11 6) (add-ri 11 240) (add-ri 6 256) (add-ri 2 256)
+               (sub-ri 1 16) (cmp-ri 1 16) (jcc "ae" ".Lcbc256_zlp")))
+         (a8 (xa-asm (xa-aead-zwipe-regs a7 16) (vzeroupper) (movdqu-xm 4 11 0)
+               ;; 4-block AES-NI decrypt loop
+               (label ".Lcbc256_d4") (cmp-ri 1 4) (jcc "b" ".Lcbc256_d1")
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+               (movdqa-xx 5 0) (movdqa-xx 6 1) (movdqa-xx 7 2) (movdqa-xx 8 3)
+               (movdqu-xm 15 4 224) (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15)))
+         (a9 (xa-asm (xa-cbc-dec4-xmm a8 208)
+               (pxor-xx 0 4) (pxor-xx 1 5) (pxor-xx 2 6) (pxor-xx 3 7) (movdqa-xx 4 8)
+               (movdqu-mx 2 0 0) (movdqu-mx 2 16 1) (movdqu-mx 2 32 2) (movdqu-mx 2 48 3)
+               (add-ri 6 64) (add-ri 2 64) (sub-ri 1 4) (jmp ".Lcbc256_d4")
+               ;; 1-block AES-NI decrypt tail
+               (label ".Lcbc256_d1") (cmp-ri 1 0) (jcc "le" ".Lcbc256_ex")
+               (movdqu-xm 0 6 0) (movdqa-xx 5 0)
+               (movdqu-xm 15 4 224) (pxor-xx 0 15)))
+         (a10 (xa-asm (xa-cbc-dec1-xmm a9 208)
+                (pxor-xx 0 4) (movdqa-xx 4 5) (movdqu-mx 2 0 0)
+                (add-ri 6 16) (add-ri 2 16) (sub-ri 1 1) (jcc "ne" ".Lcbc256_d1")
+                (label ".Lcbc256_ex") (pxor-xx 1 1))))
+    (xa-asm (xa-aead-zero-xmms (xa-aead-wipe16 a10 0 19) 0) (add-ri 4 312) (xor-rr 0 0) (ret))))
+
+;; True when `bytes-aes256-cbc-{encrypt,decrypt}` is retained in `rt-names` (lazy tree-shaking for non-CBC binaries).
+(def xa-rt-aes256-cbc-needed-p (rt-names)
+  (or (not (null (xa-sb-has-p "rt_w1d_aes256_cbc_op" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_cbc_encrypt" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_cbc_decrypt" rt-names)))))
+
+;; Emit only `rt_aead_aes256_cbc_hw` so non-CBC AEAD binaries incur zero CBC leaf code bloat.
+(def xa-rt-aes256-cbc-x64-ir ()
+  (reverse (xa-rt-aead-aes256-cbc-onto nil)))
