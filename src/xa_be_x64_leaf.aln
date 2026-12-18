@@ -396,11 +396,11 @@
     (cond
       ((not (numberp op)) t)
       ((equal op 21) (xa-be-x64-leaf-in-p r '(0 1 2 8)))
-      ((xa-be-x64-leaf-in-p op '(0 4 5 6 7 8 15 16 51 80 83 86 87 88 89 90 91 93 94 116 117 152 168 184 185 191 267 195)) nil)
-      ((xa-be-x64-leaf-in-p op '(1 2 14 38 56 77 79 92 95 114 135 143 245 261 284 288)) (equal (nth 2 ins) r))
+      ((xa-be-x64-leaf-in-p op '(0 4 5 6 7 8 15 16 51 80 83 86 87 88 89 90 91 93 94 105 113 116 117 129 152 164 165 166 168 174 184 185 191 250 252 267 195 273 274 275 387)) nil)
+      ((xa-be-x64-leaf-in-p op '(1 2 14 38 56 77 79 92 95 114 127 135 143 245 259 261 284 288)) (equal (nth 2 ins) r))
       ((xa-be-x64-leaf-in-p op '(3 39 136 144)) (or (equal (nth 1 ins) r) (equal (nth 3 ins) r)))
-      ((xa-be-x64-leaf-in-p op '(96 115 142)) (equal (nth 1 ins) r))
-      ((xa-be-x64-leaf-in-p op '(40 42 44 120 148 187 196 197 246 247 287)) (or (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
+      ((xa-be-x64-leaf-in-p op '(96 115 128 142)) (equal (nth 1 ins) r))
+      ((xa-be-x64-leaf-in-p op '(40 42 44 120 148 187 196 197 210 246 247 287)) (or (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
       ((xa-be-x64-leaf-in-p op '(41 43 45 188 248)) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
       ((equal op 52) (equal r 0))
       ((xa-be-x64-leaf-in-p op '(63 64)) (or (equal (nth 1 ins) r) (equal r 0)))
@@ -409,7 +409,7 @@
       ((xa-be-x64-leaf-in-p op '(76 140)) (xa-be-x64-leaf-in-p r (cdr (cdr ins))))
       ((xa-be-x64-leaf-in-p op '(57 58 67)) (or (equal (nth 1 ins) r) (equal r 1)))
       ((xa-be-x64-leaf-in-p op '(10 11 12 13 31 32 33 34 35 36 61 62 137 183 138 207 141 266 285 286)) (equal (nth 1 ins) r))
-      ((xa-be-x64-leaf-in-p op '(22 23 24 25 26 27 28 29 30 37 69 78 139 163 189 263 279 280 281 282 283))
+      ((xa-be-x64-leaf-in-p op '(22 23 24 25 26 27 28 29 30 37 69 78 139 163 189 211 263 279 280 281 282 283))
        (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
       (t t))))
 
@@ -997,7 +997,7 @@
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
            (equal opstr "v.min") (equal opstr "v.max") (equal opstr "v.umin") (equal opstr "v.umax") (equal opstr "v.sad")
            (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.xor") (equal opstr "v.or")
-           (equal opstr "v.and"))
+           (equal opstr "v.and") (equal opstr "v.shufb") (equal opstr "v.unpcklq"))
        (or (not (pairp (cdr args))) (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
            (null (xa-be-x64-v-binop-opc opstr (nth 0 (xa-be-x64-vec-info d0-ty)) (xa-be-x64-v-bytes d0-ty)))))
@@ -1073,17 +1073,12 @@
 (def xa-be-x64-wide-unlowered-p (air-fn vmap loc-map)
   (let ((blocks (xa-air-fn-blocks air-fn))
         (valtbl (xa-air-fn-valtbl air-fn)))
-    (or (xa-be-x64-wide-spill-loop (if (null valtbl) nil (map-keys valtbl)) valtbl vmap loc-map)
+    (or (and (not (null valtbl))
+             (map-fold (lambda (acc nm v)
+                         (or acc (and (xa-be-x64-wide-ty-p (nth 1 v))
+                                      (fx= (xa-be-x64-ra-op-xmm (list 'var nm) vmap loc-map) -1))))
+               nil valtbl))
         (xa-be-x64-wide-unlowered-blks blocks 0 (vec-len blocks) valtbl vmap loc-map))))
-
-;; True when a wide (256/512-bit) value among the names `ns` has a location outside the vector registers.
-(def- xa-be-x64-wide-spill-loop (ns valtbl vmap loc-map)
-  (cond
-    ((null ns) nil)
-    ((and (xa-be-x64-wide-ty-p (xa-air-v-val-type (car ns) valtbl))
-          (fx= (xa-be-x64-ra-op-xmm (list 'var (car ns)) vmap loc-map) -1))
-     t)
-    (t (xa-be-x64-wide-spill-loop (cdr ns) valtbl vmap loc-map))))
 
 ;; Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
 (def- xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)

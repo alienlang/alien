@@ -2469,6 +2469,8 @@
     ((fmadd-d fmsub-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3 4) nil 'fpr nil 0))
     ((fmov-dx scvtf-dx) (xa-be-a64-leaf-ftransfer ins defs 3 '(2) nil t 'fpr nil 0))
     ((fmov-xd fcvtzs-xd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'gpr nil 0))
+    ((v-movi0) (xa-be-a64-leaf-ftransfer ins defs 2 nil nil nil 'fpr nil 0))
+    ((fmov-di) (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0))
     ((fcmp-d) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(1 2) nil nil nil 15728640))
     ((fcsel-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3) nil 'fpr 4 0))
     (else 'fail)))
@@ -2615,7 +2617,7 @@
     (let ((fty (xa-be-x64-param-fty (car ps))))
       (if (equal fty "f64")
         (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc)
-        (if (or (equal fty "i64") (equal fty "int"))
+        (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
           (let ((a1 (if seen
                       (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
                       (cons (list 'add-r 9 i 10) acc))))
@@ -2627,7 +2629,7 @@
     (let ((fty (xa-be-x64-param-fty (car ps))))
       (if (equal fty "f64")
         (xa-be-a64-leaf-check-i64 (cdr ps) i slow acc)
-        (let ((a (if (or (equal fty "i64") (equal fty "int"))
+        (let ((a (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
                    (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc)))
                    acc)))
           (xa-be-a64-leaf-check-i64 (cdr ps) (fx+ i 1) slow a))))))
@@ -2648,7 +2650,9 @@
                    ((equal fty "i32")
                     (cons (list 'ubfm i i 61 60) (cons (list 'sbfm i i 0 31) acc)))
                    ((equal fty "u32") (cons (list 'ubfm i i 61 31) acc))
-                   ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56")) acc)
+                   ((equal fty "leaf-rawi32") (cons (list 'sbfm i i 0 31) acc))
+                   ((equal fty "leaf-rawu32") (cons (list 'ubfm i i 0 31) acc))
+                   ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56") (equal fty "leaf-rawi64-61")) acc)
                    ((equal fty "leaf-rawbool") (cons (list 'cset i "ne") (cons (list 'tst-bm i 0 7) acc)))
                    (t (cons (list 'ubfm i i 61 60) acc)))))
           (xa-be-a64-leaf-tag-args (cdr ps) (fx+ i 1) a))))))
@@ -2676,7 +2680,7 @@
 ;; Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx as
 ;; `(clone . tags)` (tags nil for the int-only path), or nil. Unified clones holding a `(trap "leaf_bail")` decline:
 ;; lowering it needs the explicit internal clone context of the framed Tier-2 codegen (Section 3.5).
-(def- xa-be-a64-leaf-clone-try-tags (d flbl idx)
+(def xa-be-a64-leaf-clone-try-tags (d flbl idx)
   (let* ((hit (if (null idx) nil (get idx flbl)))
          (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (str (xa-ffi-exp-ret d)))
          (has-f64 (or (equal rt "f64") (xa-be-leaf-has-f64-p ps)))

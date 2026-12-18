@@ -403,9 +403,10 @@
     ;; SIB vector moves 210 / 211 of every kind (movupd, movdqu, vmovupd, vmovdqu) with r12 / r13 bases and indexes,
     ;; xmm8..15 and scales 1 / 8 pass every MIR pass on a raw buffer (negatives 1021..1026)
     (xav-amir-pos "air-mir-pos-sibvec" "xfn_sibvec_pos_1" 0 t
-      (list 0 "xfn_sibvec_pos_1") (list 210 0 7 6 0 0 0) (list 210 15 12 13 8 3 1) (list 210 8 13 12 -129 0 2)
-      (list 210 9 7 1 4096 3 3) (list 211 7 6 15 0 0 0) (list 211 7 6 8 127 3 1) (list 211 6 7 0 -128 0 2)
-      (list 211 6 7 9 128 3 3) (list 1 0 7) (list 21))
+      (list 0 "xfn_sibvec_pos_1") (list 210 0 7 6 0 0 0) (list 210 15 12 13 8 3 1) (list 211 7 6 15 0 0 0) (list 211 7 6 8 127 3 1)
+      (list 16 10 "rt_has_avx2_fma") (list 28 10 10) (list 5 "e" 9110)
+      (list 210 8 13 12 -129 0 2) (list 210 9 7 1 4096 3 3) (list 211 6 7 0 -128 0 2) (list 211 6 7 9 128 3 3) (list 105)
+      (list 0 9110) (list 1 0 7) (list 21))
     ;; S2 MMIO hardware I/O fences (op 186: 0=lfence, 1=sfence, 2=mfence) pass MIR shape/bounds/dataflow
     (xav-amir-pos "air-mir-pos-s2-io-fence-op186" "xfn_s2_pos_1" 0 t
       (list 0 "xfn_s2_pos_1") (list 1 0 7) (list 186 0) (list 186 1) (list 186 2) (list 21))
@@ -418,6 +419,9 @@
     ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes, fd, u8-vec R1).
     (xav-air-pos-builtin-clo-fixture)
     (xav-air-pos-vshl16-fixture)
+    (xav-air-pos-vshufb-fixture)
+    (xav-amir-pos-fpx-addsd-fixture)
+    (xav-amir-pos-fpx-many-slots-fixture)
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
     (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t
       (list 0 "xfn_n3r61_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -1613,7 +1617,7 @@
     (cons "air-mir-neg-u64-unbox-raw-root" "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-u64-raw-to-val-arg" "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
-    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..386: 182")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..387: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-wrong-slot" "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
     (cons "air-mir-neg-w10-nhr-dirty-r12-ret" "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg")
@@ -2108,7 +2112,7 @@
     (cons "air-mir-neg-avx2-vpsrlq-imm256" "xfn_avx2_3@1: invalid SSE/SSSE3 xxi imm8 operand in op 253")
     (cons "air-mir-neg-avx2-vmovq-frame-escape" "xfn_avx2_4@4: frame-derived address escapes into an XMM register")
     (cons "air-mir-neg-avx2-vmovq-raw-root" "xfn_avx2_5@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-avx2-op264-oob" "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..386): (387 0 1)") (cons "air-mir-neg-roundsd-imm256" "xfn_rnd_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 262") (cons "air-mir-neg-vprolq-imm256" "xfn_vprol_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 265") (cons "air-mir-neg-r16-op261-r12" "xfn_r16_op261@5: unauthorized write to nursery pointer r12")
+    (cons "air-mir-neg-avx2-op264-oob" "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..387): (388 0 1)") (cons "air-mir-neg-roundsd-imm256" "xfn_rnd_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 262") (cons "air-mir-neg-vprolq-imm256" "xfn_vprol_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 265") (cons "air-mir-neg-r16-op261-r12" "xfn_r16_op261@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-wr-slow-r10-fp" "xfn_wr_slow_fp@2: frame pointer passed in r10 to rt_x64_wr_slow") (cons "air-mir-neg-wr-slow-r10-raw-ret" "xfn_wr_slow_raw@9: R1 violation") (cons "air-mir-neg-wr-slow-r11-dead" "xfn_wr_slow_r11@10: R1 violation") (cons "air-mir-neg-wr-slow-r10-uninit" "xfn_wr_slow_u: root entrypoint reads r10 as its closure environment on entry") (cons "air-neg-vpack-bad-ty" "f/entry: v.pack needs a leading (type (vec f64 2|4))") (cons "air-neg-vpackh-scalar" "f/entry: v.packh requires two (vec f64 2) operands")
     (cons "air-mir-neg-r17-bt-je" "xfn_r17_bt1@2: condition code 'e' reads non-CF flag after bt-rr (op 263)") (cons "air-mir-neg-r17-bt-jne" "xfn_r17_bt2@2: condition code 'ne' reads non-CF flag after bt-rr (op 263)") (cons "air-mir-neg-r17-bt-jl" "xfn_r17_bt3@2: condition code 'l' reads non-CF flag after bt-rr (op 263)") (cons "air-mir-neg-r17-bt-cmove" "xfn_r17_bt4@2: condition code 'e' reads non-CF flag after bt-rr (op 263)") (cons "air-mir-neg-r17-bt-self-undef" "xfn_r17_bt5: root entrypoint reads r10 as its closure environment on entry") (cons "air-mir-neg-r17-bt-merge" "xfn_r17_bt6@4: condition code 'e' reads non-CF flag after bt-rr (op 263)")))
 
@@ -2299,7 +2303,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 142)
+(def- xav-air-mir-pos-count () -> i64 145)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

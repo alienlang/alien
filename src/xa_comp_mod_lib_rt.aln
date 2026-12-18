@@ -92,25 +92,54 @@
          (and (eq op 'ubfm) (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) 61) (equal (nth 4 ins) 60)))) t)
     (t (xa-lrt-tag-tail-shifts-reg-p (cdr xs) reg isa))))
 
-;; Walk `ps`: when `chk-p` is nil return t iff any 64-bit param is shifted in `tag-tail`; when `chk-p` is t verify every such param is Alien `i64`/`fixnum`.
-(def- xa-lrt-scan-64-params (ps norm-ps raw-ps gi tag-tail isa win64-p chk-p)
+;; True when `entry-body` (before the last branch to `slow-lbl`) emits a signed 61-bit range check on register `reg`
+;; (covers both `tagged-61-signed` and untagged `raw-i64-61` carriers, whose `tag-tail` omits the `<< 3` shift).
+(def- xa-lrt-entry-chk-i64-reg-p (xs slow-lbl reg isa rem-br)
+  (if (or (null xs) (fx<= rem-br 0))
+    nil
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((and (pairp ins) (xa-lrt-ops-eq-p (cdr ins) slow-lbl))
+         (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa (fx- rem-br 1)))
+        ((equal isa "x86-64")
+         (if (or (and (equal op 148) (equal (nth 2 ins) reg) (equal (nth 3 ins) 10))
+                 (and (equal op 27) (equal (nth 1 ins) 0) (equal (nth 2 ins) reg)))
+           t
+           (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa rem-br)))
+        ((or (and (eq op 'sbfm) (equal (nth 1 ins) 9) (equal (nth 2 ins) reg) (equal (nth 3 ins) 0) (equal (nth 4 ins) 60))
+             (and (eq op 'add-r) (equal (nth 2 ins) reg) (equal (nth 3 ins) 10)))
+         t)
+        (t (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa rem-br))))))
+
+;; Walk `ps`: when `chk-p` is nil return t iff any 64-bit param is range-checked (`tag-tail` shift or `raw-i64-61` entry check);
+;; when `chk-p` is t verify every such param is Alien `i64`/`fixnum`.
+(def- xa-lrt-scan-64-params (ps norm-ps raw-ps pos gi entry-body slow-lbl n-br tag-tail isa win64-p chk-p)
   (if (null ps)
     chk-p
     (let* ((fty (xa-be-x64-param-fty (car ps)))
            (ngi (if (or (equal fty "f64") (equal fty "f32")) gi (fx+ gi 1)))
-           (dst (if (equal isa "x86-64") (nth gi (if win64-p '(1 2 8 9) '(7 6 2 1 8 9))) gi))
-           (hit (and (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))
-                     (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa))))
+           (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
+           (src (if (equal isa "x86-64") (nth (if win64-p pos gi) regs) gi))
+           (dst (if (equal isa "x86-64") (nth gi regs) gi))
+           (hit (cond
+                  ((or (equal fty "i64") (equal fty "int"))
+                   (or (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa)
+                       (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl src isa n-br)))
+                  ((or (equal fty "u64") (equal fty "c-ptr"))
+                   (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa))
+                  (t nil))))
       (cond
         ((and hit (not chk-p)) t)
         ((and hit (not (xa-lrt-alien-fixnum-param-p (if (pairp norm-ps) (car norm-ps) 0) (if (pairp raw-ps) (car raw-ps) nil)))) nil)
         (t (xa-lrt-scan-64-params (cdr ps) (if (pairp norm-ps) (cdr norm-ps) nil)
-             (if (pairp raw-ps) (cdr raw-ps) nil) ngi tag-tail isa win64-p chk-p))))))
+             (if (pairp raw-ps) (cdr raw-ps) nil) (fx+ pos 1) ngi entry-body slow-lbl n-br tag-tail isa win64-p chk-p))))))
 
-;; True when `entry-body` of export `d` performs 61-bit fixnum range checking on at least one tagged 64-bit integer param.
+;; True when `entry-body` of export `d` performs 61-bit fixnum range checking on at least one 64-bit integer param.
 (def- xa-lrt-has-64-range-chk-p (d entry-body slow-lbl isa win64-p)
-  (and (fx> (xa-lrt-count-slow-branches entry-body slow-lbl 0) 0)
-       (xa-lrt-scan-64-params (xa-ffi-exp-params d) nil nil 0 (xa-lrt-entry-tag-tail entry-body slow-lbl) isa win64-p nil)))
+  (let ((n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0)))
+    (and (fx> n-br 0)
+         (xa-lrt-scan-64-params (xa-ffi-exp-params d) nil nil 0 0 entry-body slow-lbl n-br
+           (xa-lrt-entry-tag-tail entry-body slow-lbl) isa win64-p nil))))
 
 ;; True when `entry-body` of export `d` makes zero calls/indirect jumps, has no forbidden refs, and only branches to local defs / `slow-lbl` / `fast-lbl`.
 (def- xa-lrt-entry-clean-loop (xs allow-defs isa)
@@ -161,7 +190,7 @@
          (slow-lbl (xa-be-leaf-slow-lbl c-sym)) (bail-lbl (xa-be-leaf-bail-lbl c-sym)) (entry-body (get exp-map c-sym))
          (fast-body (get exp-map fast-lbl)) (tag-tail (if (null entry-body) nil (xa-lrt-entry-tag-tail entry-body slow-lbl)))
          (n-br (if (null entry-body) 0 (xa-lrt-count-slow-branches entry-body slow-lbl 0)))
-         (has-rng (and (fx> n-br 0) (xa-lrt-scan-64-params ps nil nil 0 tag-tail isa win64-p nil)))) (cond
+         (has-rng (and (fx> n-br 0) (xa-lrt-scan-64-params ps nil nil 0 0 entry-body slow-lbl n-br tag-tail isa win64-p nil)))) (cond
       ((or (equal ret-ty "c-str") (equal ret-ty "c-bytes") (equal ret-ty "val") (equal ret-ty "any")) nil)
       ((not (xa-lrt-reg-args-only-p ps isa win64-p 0 0)) nil) ((or (null entry-body) (null fast-body)) nil)
       ((fx<= n-br 0) nil) ((and (not has-rng) (fx> n-br 1)) nil)
@@ -171,7 +200,7 @@
        (let* ((afn (string-downcase (str (xa-ffi-exp-alien-fn d)))) (tt (xa-cmod-typtbl cmod)) (ftypes (if (pairp tt) (car tt) nil))
               (stypes (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) nil)) (ft (if (null ftypes) nil (xa-sb-get-val afn ftypes)))
               (norm-ps (if (pairp ft) (car ft) nil)) (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
-              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-scan-64-params ps norm-ps raw-ps 0 tag-tail isa win64-p t))))))
+              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-scan-64-params ps norm-ps raw-ps 0 0 entry-body slow-lbl n-br tag-tail isa win64-p t))))))
 
 ;; True when any export in `exps` performs a 61-bit range check requiring per-thread overflow error reporting.
 (def- xa-lrt-any-rng-p (exps exp-map isa win64-p)
@@ -221,8 +250,8 @@
       (cons (if win64-p '(11 4 40) '(19 5)))
       (cons '(21)))))
 
-;; Emit x86-64 61-bit range checks ONLY for 64-bit integer params whose tag-tail shifts their destination GPR by 3.
-(def- xa-lrt-x64-range-chks (ps pos gi win64-p tag-tail ovf-lbl acc)
+;; Emit x86-64 61-bit range checks ONLY for 64-bit integer params checked by the export entry (shifted `tag-tail` or `raw-i64-61`).
+(def- xa-lrt-x64-range-chks (ps pos gi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl acc)
   (if (null ps)
     acc
     (let* ((fty (xa-be-x64-param-fty (car ps)))
@@ -231,24 +260,26 @@
            (reg (nth (if win64-p pos gi) regs))
            (sh (xa-lrt-tag-tail-shifts-reg-p tag-tail (nth gi regs) "x86-64")))
       (cond
-        ((and sh (or (equal fty "i64") (equal fty "int")))
-         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl
+        ((and (or (equal fty "i64") (equal fty "int"))
+              (or sh (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl reg "x86-64" n-br)))
+         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl
            (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((34 11 3) (36 11 3)))
              (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl)))))
         ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
-         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl
+         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl
            (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
              (cons (list 5 "ne" ovf-lbl)))))
-        (t (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p tag-tail ovf-lbl acc))))))
+        (t (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl acc))))))
 
 ;; Emit tiny x86-64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
 (def- xa-lrt-x64-leaf-slow (d entry-body win64-p)
   (let* ((c-sym (xa-ffi-exp-c-sym d)) (fast-lbl (xa-be-leaf-fast-lbl c-sym))
          (slow-lbl (xa-be-leaf-slow-lbl c-sym)) (ovf-lbl (cat ".Lpl_ovf_" c-sym)) (err-lbl (cat ".Lpl_err_" c-sym))
+         (n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0))
          (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "x86-64" win64-p)) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (if win64-p (list '(12 4 40) (list 0 slow-lbl)) (list '(1 5 4) '(18 5) (list 0 slow-lbl))))
          (a1 (->> a0 (xa-rev-prepend '((9 "rt_leaf_slow_enter") (28 0 0))) (cons (list 5 "ne" err-lbl))))
-         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) 0 0 win64-p tag-tail ovf-lbl a1) a1))
+         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) 0 0 win64-p entry-body slow-lbl n-br tag-tail ovf-lbl a1) a1))
          (a4 (cons (list 9 fast-lbl) (xa-rev-prepend tag-tail a2))) (a5 (cons '(21) (cons (if win64-p '(11 4 40) '(19 5)) a4)))
          (a6 (if has-rng (->> a5 (cons (list 0 ovf-lbl)) (cons '(9 "rt_pl_set_ovf_err"))) a5)))
     (reverse (xa-lrt-x64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) win64-p (cons (list 0 err-lbl) a6)))))
@@ -425,21 +456,22 @@
                ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc)))
                (t (xa-be-a64-emit-imm64-onto 0 v acc))))) (cons '(ret) (cons '(ldp-post 29 30 31 2) a1))))
 
-;; Emit AArch64 61-bit range checks ONLY for 64-bit integer params whose tag-tail shifts `x<gi>` by 3.
-(def- xa-lrt-a64-range-chks (ps gi tag-tail ovf-lbl acc)
+;; Emit AArch64 61-bit range checks ONLY for 64-bit integer params checked by the export entry (shifted `tag-tail` or `raw-i64-61`).
+(def- xa-lrt-a64-range-chks (ps gi entry-body slow-lbl n-br tag-tail ovf-lbl acc)
   (if (null ps)
     acc
     (let* ((fty (xa-be-x64-param-fty (car ps)))
            (sh (and (not (or (equal fty "f64") (equal fty "f32"))) (xa-lrt-tag-tail-shifts-reg-p tag-tail gi "aarch64"))))
       (cond
-        ((or (equal fty "f64") (equal fty "f32")) (xa-lrt-a64-range-chks (cdr ps) gi tag-tail ovf-lbl acc))
-        ((and sh (or (equal fty "i64") (equal fty "int")))
-         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl
+        ((or (equal fty "f64") (equal fty "f32")) (xa-lrt-a64-range-chks (cdr ps) gi entry-body slow-lbl n-br tag-tail ovf-lbl acc))
+        ((and (or (equal fty "i64") (equal fty "int"))
+              (or sh (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl gi "aarch64" n-br)))
+         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl
            (->> acc (cons (list 'sbfm 9 gi 0 60)) (cons (list 'cmp-r 9 gi)) (cons (list 'bcond "ne" ovf-lbl)))))
         ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
-         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl
+         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl
            (->> acc (cons (list 'ubfm 9 gi 60 63)) (cons (list 'cbnz 9 ovf-lbl)))))
-        (t (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) tag-tail ovf-lbl acc))))))
+        (t (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl acc))))))
 
 ;; Emit tiny AArch64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
 (def- xa-lrt-a64-leaf-slow (d entry-body)
@@ -448,11 +480,12 @@
          (slow-lbl (xa-be-leaf-slow-lbl c-sym))
          (ovf-lbl (cat ".Lpl_a64_ovf_" c-sym))
          (err-lbl (cat ".Lpl_a64_err_" c-sym))
+         (n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0))
          (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "aarch64" nil))
          (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (list '(mov-rr 29 31) '(stp-pre 29 30 31 -2) (list 'lbl slow-lbl)))
          (a1 (->> a0 (cons '(bl "rt_leaf_slow_enter")) (cons (list 'cbnz 9 err-lbl))))
-         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) 0 tag-tail ovf-lbl a1) a1))
+         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) 0 entry-body slow-lbl n-br tag-tail ovf-lbl a1) a1))
          (a3 (xa-rev-prepend tag-tail a2))
          (a4 (->> a3 (cons (list 'bl fast-lbl)) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))))
     (->>

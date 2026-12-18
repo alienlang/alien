@@ -415,8 +415,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 386) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..386: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 387) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..387: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -439,7 +439,7 @@
                       (and (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))))
              nil (cat fn-name "@" (str idx) ": invalid SIMD mem operand in op " (str op))))
           ((215 216 217 218 219 220 221 222 223 224 225 226) (xav-check-fpx-inst ins fn-name idx op alen))
-          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386)
+          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386 387)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
           ((40 42 44 187 120 246 247)
@@ -673,19 +673,21 @@
         e
         (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p bopts)))))
 
-;; True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`,
-;; `289`, `290`, `321..325`), F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`, `291..318`, `210`/`211` `kind=4|5`)
-;; opcode requiring CPU feature guard proof.
+;; Required CPU feature-guard mask for x86-64 MIR instruction `ins`: `1` AVX2/FMA3, `2` F16C, `4` SSE4.1, `8` AVX-512VL+DQ+BW, `16` BMI2, `0` none.
+(def- xav-amir-fpx-need ((ins list)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((or (case op ((105 110 113 125 127 128 129 161 162 164 165 166 174 175 176 215 216 250 252 259 273 274 275 277 278 289 290 387) t) (else nil))
+           (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360)) (and (fx>= op 366) (fx<= op 370))
+           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3)))) 1)
+      ((or (fx= op 225) (fx= op 226)) 2) ((fx= op 262) 4)
+      ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383))
+           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4))) 8)
+      ((or (fx= op 384) (fx= op 385) (fx= op 386)) 16) (t 0))))
+
+;; True when `insts` contains any FMA3/AVX2, F16C, SSE4.1, AVX-512, or BMI2 opcode requiring CPU feature guard proof.
 (def- xav-amir-has-fpx-op-p ((insts list)) -> bool
-  (cond
-    ((null insts) nil)
-    ((let ((op (car (car insts))))
-       (or (fx= op 110) (fx= op 125) (fx= op 161) (fx= op 162) (fx= op 175) (fx= op 176)
-           (fx= op 215) (fx= op 216) (fx= op 225) (fx= op 226) (fx= op 262) (fx= op 264) (fx= op 265)
-           (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)
-           (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361)) (and (fx>= op 366) (fx<= op 386))
-           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 (car insts))) (fx>= (nth 6 (car insts)) 4)))) t)
-    (t (xav-amir-has-fpx-op-p (cdr insts)))))
+  (cond ((null insts) nil) ((not (fx= (xav-amir-fpx-need (car insts)) 0)) t) (t (xav-amir-has-fpx-op-p (cdr insts)))))
 
 ;; Read GPR `r`'s 3-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`, `3` `rt_has_sse41`, `4` `rt_has_avx512vl_dq`) from packed mask `rm`.
 (def- xav-fpx-rm-get ((rm i64) (r i64)) -> i64
@@ -719,23 +721,23 @@
                    (if (and (not (null va)) (has b k) (equal va (get b k))) (put acc k va) acc))
          (map) a))))
 
-;; Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+;; Delete every 8-byte `[rbp+d]` spill slot in `sm` for integer offsets `d` in `[lo, hi]`.
+(def- xav-fpx-sm-kill-go ((sm map) (d i64) (hi i64)) -> map
+  (if (or (fx> d hi) (fx= (map-len sm) 0)) sm
+    (xav-fpx-sm-kill-go (if (has sm d) (del sm d) sm) (fx+ d 1) hi)))
+;; Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)` in O(1) (at most 15 key lookups).
 (def- xav-fpx-sm-kill ((sm map) (wdisp i64)) -> map
-  (if (fx= (map-len sm) 0)
-    sm
-    (map-fold (lambda ((acc map) (d i64) _v) -> map
-                (if (and (fx< d (fx+ wdisp 8)) (fx> (fx+ d 8) wdisp)) (del acc d) acc))
-      sm sm)))
+  (if (fx= (map-len sm) 0) sm (xav-fpx-sm-kill-go sm (fx- wdisp 7) (fx+ wdisp 7))))
 
 ;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
 (def- xav-fpx-keep-flags-p ((op i64)) -> bool
-  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386) t) (else nil)))
+  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 86 87 88 89 90 92 93 94 95 96 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387) t) (else nil)))
 
 ;; True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
 (def- xav-fpx-keep-sm-p ((op i64)) -> bool
   (case op
     ((0 1 2 4 5 6 7 10 11 12 13 14 15 16 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 76 79 80
-      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386) t)
+      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387) t)
     (else nil)))
 
 ;; Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
@@ -863,19 +865,11 @@
          (let ((r (xav-amir-fpx-prop (fx+ i 1) st1 states rem)))
            (xav-amir-fpx-wl (cdr r) iv n l2i jt-idxs (car r))))))))
 
-;; Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278/289/290/321..325`), F16C (`225/226`),
-;; SSE4.1 (`262`), and AVX-512VL+DQ (`264/265/291..318`, `210/211 kind=4|5`) instruction is dominated by its flag guard.
+;; Scan `iv[i..n)` verifying that every AVX2/FMA3, F16C, SSE4.1, and AVX-512VL+DQ instruction (`xav-amir-fpx-need`) is dominated by its flag guard.
 (def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) (fn-name str)) -> (? str)
   (if (fx>= i n)
     nil
-    (let* ((ins (at iv i)) (op (car ins))
-           (need (cond ((or (fx= op 110) (fx= op 125) (fx= op 161) (fx= op 162) (fx= op 175) (fx= op 176)
-                            (fx= op 215) (fx= op 216) (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)
-                            (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360)) (and (fx>= op 366) (fx<= op 370))) 1)
-                       ((or (fx= op 225) (fx= op 226)) 2) ((fx= op 262) 4)
-                       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383))
-                            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4))) 8)
-                       ((or (fx= op 384) (fx= op 385) (fx= op 386)) 16) (t 0))))
+    (let* ((ins (at iv i)) (op (car ins)) (need (xav-amir-fpx-need ins)))
       (if (fx= need 0)
         (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
         (let* ((st (at states i)) (gm (if (null st) 0 (at st 0))))
@@ -890,7 +884,7 @@
 (def- xav-amir-fpx-l2v ((xs list) (v (!vec any)) (i i64)) -> vec
   (if (null xs) v (xav-amir-fpx-l2v (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
-;; Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+;; Verify MIR-level CPU feature guards for FMA3/AVX2/F16C/SSE4.1/AVX-512 ops when `--image` is not active.
 (def xav-amir-fpx-guard-err ((insts list) (fn-name str) jtbls) -> (? str)
   (if (not (xav-amir-has-fpx-op-p insts))
     nil
@@ -902,6 +896,11 @@
            (r0 (xav-amir-fpx-prop-list seeds (vec 0 0 (map) 0) (vec-make n nil) nil))
            (states (xav-amir-fpx-wl (cdr r0) iv n l2i jt-idxs (car r0))))
       (xav-amir-fpx-check-sites iv states 0 n fn-name))))
+;; Verify CPU feature guards on every lowered x86-64 MIR function in `fents` once dataflow checks succeed.
+(def xav-amir-fpx-guard-fns ((fents list)) -> (? str)
+  (if (null fents) nil
+    (let* ((fe (car fents)) (e (xav-amir-fpx-guard-err (nth 4 fe) (str (nth 0 fe)) (if (fx= (xav-list-len fe) 6) (nth 5 fe) nil))))
+      (if (not (null e)) e (xav-amir-fpx-guard-fns (cdr fents))))))
 
 ;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 ;; (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -1389,7 +1388,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 386) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 387) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

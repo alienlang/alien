@@ -794,7 +794,7 @@
          (ex1 (if (and (mapp ex) (get ex tgt)) (del (put ex pn t) tgt) ex))
          (r1 (xa-be-leaf-iv-puts ref
                (list "blk" (del (put (get ref "blk") pn mb) tgt)
-                     "dom-kids" nil "ro-err-blks" rb1 "r8ncro-excl" ex1))))
+                     "dom-kids" nil "r16-e" nil "ro-err-blks" rb1 "r8ncro-excl" ex1))))
     (list (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r1 (list 'R10m pn tgt))) tgt (put dead tgt t) ch1 or2 repl ext)))
 (def xa-be-leaf-rw-r10m-batch-flush (ref dead chunks orig repl ext)
   (let ((has-r (and (pairp repl) (pairp (nth 3 repl)))))
@@ -815,7 +815,7 @@
                                      (xa-air-mk-term (xa-air-term-op tm0) (nth 0 tr) (xa-air-term-src tm0) (xa-air-term-attrs tm0))
                                      tm0))
                               (mb (xa-be-leaf-rb-mk pn (xa-be-leaf-rb-params pb) is1 tm1 (xa-be-leaf-rb-attrs pb))))
-                         (xa-be-leaf-rw-idx-blk-delta (put r "blk" (put (get r "blk") pn mb)) mb 1)))))
+                         (xa-be-leaf-rw-idx-blk-delta (put (put r "blk" (put (get r "blk") pn mb)) "r16-e" nil) mb 1)))))
                  r1 chunks))
            (r3 (if (and has-f (fx> (map-len ext) 0))
                  (map-fold

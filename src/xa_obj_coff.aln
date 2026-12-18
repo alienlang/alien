@@ -923,12 +923,12 @@
          (xa-be-x64-leaf-fix-regs-td (cdr params) regs (fx+ gi 1) (cons (nth gi regs) acc)))
         (t (xa-be-x64-leaf-fix-regs-td (cdr params) regs (fx+ gi 1) acc))))))
 
-;; Count `i64`/`int` parameters in `params` for 61-bit range-check bias amortization.
+;; Count `i64`/`int`/`leaf-rawi64-61` parameters in `params` for 61-bit range-check bias amortization.
 (def xa-be-x64-leaf-cnt-i64 (params n)
   (if (null params)
     n
     (let ((fty (xa-be-x64-param-fty (car params))))
-      (xa-be-x64-leaf-cnt-i64 (cdr params) (if (or (equal fty "i64") (equal fty "int")) (fx+ n 1) n)))))
+      (xa-be-x64-leaf-cnt-i64 (cdr params) (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61")) (fx+ n 1) n)))))
 
 ;; Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
 ;; Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
@@ -957,13 +957,13 @@
         (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) gi win64-p use-bias acc)
         (let ((reg (if win64-p (nth pos '(1 2 8 9)) (nth gi '(7 6 2 1 8 9)))))
           (cond
-            ((and use-bias (or (equal fty "i64") (equal fty "int")))
+            ((and use-bias (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61")))
              (->> acc
                (cons (list 148 0 reg 10 0 0))
                (cons (list 35 0 61))
                (cons (list 25 11 0))
                (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
-            ((or (equal fty "i64") (equal fty "int"))
+            ((or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
              (->> acc
                (cons (list 1 0 reg))
                (cons (list 34 0 3))
@@ -989,7 +989,7 @@
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ pos 1) gi win64-p sreg seen-i64 acc)
         (let ((reg (if win64-p (nth pos '(1 2 8 9)) (nth gi '(7 6 2 1 8 9)))))
-          (if (or (equal fty "i64") (equal fty "int"))
+          (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
             (let ((a1 (if seen-i64
                         (cons (list 25 0 sreg) (cons (list 148 sreg reg 10 0 0) acc))
                         (cons (list 148 0 reg 10 0 0) acc))))
@@ -1053,7 +1053,9 @@
                (a1 (cond
                      ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-ptr56"))
                       (cons (list 34 reg 3) a0))
-                     ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56")) a0)
+                     ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56") (equal fty "leaf-rawi64-61")) a0)
+                     ((equal fty "leaf-rawi32") (cons (list 145 32 reg reg) a0))
+                     ((equal fty "leaf-rawu32") (cons (list 56 reg reg) a0))
                      ((equal fty "leaf-rawbool")
                       (->> a0 (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 140 "ne" reg)) (cons (list 141 reg))))
                      ((equal fty "i32")
@@ -1102,7 +1104,7 @@
 ;; `(clone . tags)` (tags nil for the int-only paths, the representation tags of a unified AIR-L clone otherwise), or
 ;; nil. Unified clones holding a `(trap "leaf_bail")` decline here: lowering it needs the explicit internal clone
 ;; context of the framed Tier-2 codegen (Section 3.5), never the `no-tc` attribute alone.
-(def- xa-be-x64-leaf-clone-try-tags (d flbl idx td)
+(def xa-be-x64-leaf-clone-try-tags (d flbl idx td)
   (let* ((params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (c-sym (xa-ffi-exp-c-sym d))
