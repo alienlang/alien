@@ -1055,10 +1055,13 @@
   (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0) (let ((nm (nth 1 f)))
          (or (not (fx= (char-code-at nm 0) 46)) (and (fx>= (len nm) 13) (equal (sub nm 0 13) ".Ltramp_slow_"))))))
 
-;; Return t when trampoline slice label `f` is a top-level non-dot export entry (including fast leaf exports).
+;; Return t when trampoline slice label `f` is a real C-export entry point (excluding dot labels and `xa_lf_fast_`/`xa_lf_slow_` leaf helpers).
 (def- xa-lrt-tramp-export-entry-p (f a64-p)
   (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
-       (not (fx= (char-code-at (nth 1 f) 0) 46))))
+       (let ((nm (nth 1 f)))
+         (and (not (fx= (char-code-at nm 0) 46))
+              (not (string-eq-at nm 0 "xa_lf_fast_"))
+              (not (string-eq-at nm 0 "xa_lf_slow_"))))))
 
 ;; Flush one structured trampoline slice `cur-rev` into `acc`, prepending a live OTel ABI relocation on every export entry
 ;; and a zero-byte local `__xa_exp_eh_<idx>` marker when it enters the shared runtime.

@@ -2051,9 +2051,9 @@
          (cname (xa-air-v-callee-name args))
          (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
     (cond
-      ((and (equal opstr "tailcall.rt") (xa-air-v-otel-scope-rt-p cname))
+      ((and (equal opstr "tailcall.rt") (xa-air-v-otel-cfg-rt-p cname))
        (xa-air-v-push-err ea fn-name blk-name src
-         (cat "tailcall.rt is forbidden for OTel scope-transition routine: " cname)))
+         (cat "tailcall.rt is forbidden for OTel scope/op routine: " cname)))
       ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
        (if (null callee)
          ea
@@ -2174,10 +2174,15 @@
            (fm1 (nth 2 pres))
            (ires (xa-air-v-check-insts-struct insts 0 (xa-air-v-ninsts insts) b nil blocks blkidx valtbl data-map fn-map ns1 fm1 fn-name bname priv-p e2))
            (ns2 (nth 0 ires))
-           (fm2 (nth 2 ires)))
+           (term (xa-air-blk-term blk))
+           (tb128 (if (and (not (null term))
+                           (equal (str (xa-air-term-op term)) "tailcall.rt")
+                           (xa-air-v-otel-cfg-rt-p (xa-air-v-callee-name (xa-air-term-args term))))
+                    128 0))
+           (fm2 (fxor (nth 2 ires) tb128)))
       (->> ires
         (nth 1)
-        (xa-air-v-check-term-struct (xa-air-blk-term blk)
+        (xa-air-v-check-term-struct term
           blocks
           blkidx
           valtbl
