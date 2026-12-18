@@ -1,0 +1,222 @@
+theorem aFxWrap_eq_self (x : Int) (hlo : -(2 ^ 60 : Int) ≤ x) (hhi : x < 2 ^ 60) :
+    aFxWrap x = x
+
+theorem aFxWrap_bounds (x : Int) : -(2 ^ 60 : Int) ≤ aFxWrap x ∧ aFxWrap x < 2 ^ 60
+
+theorem aIsFix_of_bounds (x : Int) (hlo : -(2 ^ 60 : Int) ≤ x) (hhi : x < 2 ^ 60) :
+    aIsFix x = true
+
+theorem aIsFix_aFxWrap (x : Int) : aIsFix (aFxWrap x) = true
+
+theorem aIn61_of_bounds (x : Int) (hlo : -(2 ^ 60 : Int) ≤ x) (hhi : x < 2 ^ 60) :
+    aIn61 (AVal.int x) = true
+
+theorem aRet61_of_bounds (x : Int) (hlo : -(2 ^ 60 : Int) ≤ x) (hhi : x < 2 ^ 60) :
+    aRet61 (AVal.int x) = AVal.int x
+
+theorem aFxAndInt_nat (a b : Nat) (ha : a < 2 ^ 60) (hb : b < 2 ^ 60) :
+    aFxAndInt (a : Int) (b : Int) = ((a &&& b : Nat) : Int)
+
+theorem aFxOrInt_nat (a b : Nat) (ha : a < 2 ^ 60) (hb : b < 2 ^ 60) :
+    aFxOrInt (a : Int) (b : Int) = ((a ||| b : Nat) : Int)
+
+theorem aFxShlInt_nat (a k : Nat) (ha : a < 2 ^ 60) (hk : k < 64) (hres : a * 2 ^ k < 2 ^ 60) :
+    aFxShlInt (a : Int) (k : Int) = ((a <<< k : Nat) : Int)
+
+theorem aFxShrInt_nat (a k : Nat) (ha : a < 2 ^ 60) (hk : k < 64) :
+    aFxShrInt (a : Int) (k : Int) = ((a >>> k : Nat) : Int)
+
+theorem aFxSubInt_nat (a b : Nat) (ha : a < 2 ^ 60) (hb : b ≤ a) :
+    aFxSubInt (a : Int) (b : Int) = ((a - b : Nat) : Int)
+
+theorem fse_entry_roundtrip (sym width base : Nat)
+    (hsym : sym < 256) (hwidth : width < 16) (hbase : base < 512) :
+    let entry : Int := ((sym ||| (width <<< 8) ||| (base <<< 12) : Nat) : Int)
+    zstd_fse_fse_symbol_typed entry = (sym : Int) ∧
+    zstd_fse_fse_width_typed entry = (width : Int) ∧
+    zstd_fse_fse_base_typed entry = (base : Int)
+
+theorem fse_unpack_aval_bridge (e : Int) (hlo : -(2 ^ 60 : Int) ≤ e) (hhi : e < 2 ^ 60) :
+    zstd_fse_fse_symbol (AVal.int e) = AVal.int (zstd_fse_fse_symbol_typed e) ∧
+    zstd_fse_fse_width (AVal.int e) = AVal.int (zstd_fse_fse_width_typed e) ∧
+    zstd_fse_fse_base (AVal.int e) = AVal.int (zstd_fse_fse_base_typed e)
+
+theorem valid_fse_kind_iff (kind symbols : Int)
+    (hk : -(2 ^ 60 : Int) ≤ kind ∧ kind < 2 ^ 60)
+    (hs : -(2 ^ 60 : Int) ≤ symbols ∧ symbols < 2 ^ 60) :
+    zstd_fse_valid_fse_kind_p_typed kind symbols = true ↔
+      (kind = -1 ∧ 1 ≤ symbols ∧ symbols ≤ 256) ∨
+      (kind = 0  ∧ 1 ≤ symbols ∧ symbols ≤ 36)  ∨
+      (kind = 1  ∧ 1 ≤ symbols ∧ symbols ≤ 32)  ∨
+      (kind = 2  ∧ 1 ≤ symbols ∧ symbols ≤ 53)
+
+theorem valid_fse_kind_rejects_oversized (kind symbols : Int)
+    (hk : -(2 ^ 60 : Int) ≤ kind ∧ kind < 2 ^ 60)
+    (hs : -(2 ^ 60 : Int) ≤ symbols ∧ symbols < 2 ^ 60)
+    (hbad : symbols ≤ 0 ∨ symbols > 256 ∨ (kind = 0 ∧ symbols > 36) ∨
+            (kind = 1 ∧ symbols > 32) ∨ (kind = 2 ∧ symbols > 53) ∨
+            (kind ≠ -1 ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ kind ≠ 2)) :
+    zstd_fse_valid_fse_kind_p_typed kind symbols = false
+
+theorem literal_code_matches_rfc8878 (c : Nat) (hc : c < 36) :
+    zstd_fse_literal_code (AVal.int (c : Int)) =
+      AVal.int ((rfcLitBase c * 32 + rfcLitExtra c : Nat) : Int)
+
+theorem literal_code_partitions_0_to_131071 :
+    rfcLitBase 0 = 0 ∧
+    (∀ c : Nat, rfcLitBase (c + 1) = rfcLitBase c + 2 ^ rfcLitExtra c) ∧
+    rfcLitBase 35 + 2 ^ rfcLitExtra 35 - 1 = 131071
+
+theorem literal_code_field_bounds :
+    ∀ c : Fin 36, rfcLitExtra c.val ≤ 16 ∧ rfcLitBase c.val ≤ 65536
+
+theorem match_code_matches_rfc8878 (c : Nat) (hc : c < 53) :
+    zstd_fse_match_code (AVal.int (c : Int)) =
+      AVal.int ((rfcMatchBase c * 32 + rfcMatchExtra c : Nat) : Int)
+
+theorem match_code_partitions_3_to_131074 :
+    rfcMatchBase 0 = 3 ∧
+    (∀ c : Nat, rfcMatchBase (c + 1) = rfcMatchBase c + 2 ^ rfcMatchExtra c) ∧
+    rfcMatchBase 52 + 2 ^ rfcMatchExtra 52 - 1 = 131074
+
+theorem match_code_field_bounds :
+    ∀ c : Fin 53, rfcMatchExtra c.val ≤ 16 ∧ 3 ≤ rfcMatchBase c.val ∧ rfcMatchBase c.val ≤ 65539
+
+theorem pack_len_entry_exact (width base bl ew : Nat)
+    (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    let code : Int := ((bl * 32 + ew : Nat) : Int)
+    let packed := zstd_fse_pack_len_entry_typed (width : Int) (base : Int) code
+    0 ≤ packed ∧ packed < 2 ^ 60 ∧
+    packed.toNat % 16 = width ∧
+    (packed.toNat / 2 ^ 4) % 512 = base ∧
+    (packed.toNat / 2 ^ 13) % 32 = ew ∧
+    (packed.toNat / 2 ^ 18) % 131072 = bl ∧
+    (packed.toNat / 2 ^ 35) % 65536 = 2 ^ ew - 1 ∧
+    (packed.toNat / 2 ^ 51) = 2 ^ width - 1
+
+theorem pack_off_entry_exact (ow width base ew : Nat)
+    (how : ow ≤ 31) (hw : width ≤ 8) (hb : base < 256) :
+    let packed := zstd_fse_pack_off_entry_typed (ow : Int) (width : Int) (base : Int)
+    0 ≤ packed ∧ packed < 2 ^ 60 ∧
+    packed.toNat % 32 = ow ∧
+    (packed.toNat / 2 ^ 5) % 16 = width ∧
+    (packed.toNat / 2 ^ 9) % 512 = base ∧
+    (packed.toNat / 2 ^ 18) % 2 ^ 32 = 2 ^ ow ∧
+    (packed.toNat / 2 ^ 50) = 2 ^ width - 1 ∧
+    (2 ^ ow + (ew &&& (2 ^ ow - 1))) = 2 ^ ow + ew % 2 ^ ow ∧
+    1 ≤ 2 ^ ow + (ew &&& (2 ^ ow - 1))
+
+theorem decorate_entry_rejects_oob_symbol (entry sym kind : Int)
+    (he : -(2 ^ 60 : Int) ≤ entry ∧ entry < 2 ^ 60)
+    (hs : -(2 ^ 60 : Int) ≤ sym ∧ sym < 2 ^ 60)
+    (hbad : (kind = 0 ∧ (sym < 0 ∨ sym ≥ 36)) ∨
+            (kind = 1 ∧ (sym < 0 ∨ sym ≥ 32)) ∨
+            (kind = 2 ∧ (sym < 0 ∨ sym ≥ 53))) :
+    zstd_fse_decorate_entry (AVal.int entry) (AVal.int sym) (AVal.int kind) = AVal.int 0
+
+theorem extracted_max_log_for_kind_sound (kind : Int)
+    (hk : -(2 ^ 60 : Int) ≤ kind ∧ kind < 2 ^ 60) :
+    (kind = -1 → zstd_fse_max_log_for_kind_typed kind = 15) ∧
+    (kind = 0  → zstd_fse_max_log_for_kind_typed kind = 9) ∧
+    (kind = 1  → zstd_fse_max_log_for_kind_typed kind = 8) ∧
+    (kind = 2  → zstd_fse_max_log_for_kind_typed kind = 9) ∧
+    (kind ≠ -1 ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ kind ≠ 2 →
+      zstd_fse_max_log_for_kind_typed kind = -1)
+
+theorem fse_spread_step_odd (lg : Nat) (h4 : 4 ≤ lg) : fseSpreadStep lg % 2 = 1
+
+theorem fse_spread_step_coprime (lg : Nat) (h4 : 4 ≤ lg) :
+    Nat.gcd (fseSpreadStep lg) (2 ^ lg) = 1
+
+theorem extracted_fse_spread_step_coprime (lg : Nat) (h4 : 4 ≤ lg) (h15 : lg ≤ 15) :
+    zstd_fse_fse_spread_step_typed ((2 ^ lg : Nat) : Int) = ((fseSpreadStep lg : Nat) : Int) ∧
+    Nat.gcd (zstd_fse_fse_spread_step_typed ((2 ^ lg : Nat) : Int)).toNat (2 ^ lg) = 1
+
+theorem step_to_returns_in_bounds (fuel : Nat) (pos step mask top res : Nat)
+    (hpos : pos < 2 ^ 10) (hstep : step < 2 ^ 10) (hmask : mask < 2 ^ 10) (htop : top ≤ mask)
+    (hres : zstd_fse_step_to fuel (AVal.int pos) (AVal.int step) (AVal.int mask) (AVal.int top) =
+            AVal.int res) :
+    res ≤ top
+
+theorem fse_transition_state_in_bounds (lg cur bits : Nat)
+    (hcur1 : 1 ≤ cur) (hcur_lt : cur < 2 ^ lg)
+    (hbits : bits < 2 ^ fseNbBits lg cur) :
+    fseNbBits lg cur ≤ lg ∧
+    2 ^ lg ≤ cur * 2 ^ fseNbBits lg cur ∧
+    fseBaseline lg cur + bits < 2 ^ lg
+
+theorem extracted_huff_gap_valid_kraft_complete (ws : List Nat) (depth rank1 : Nat)
+    (_hd1 : 1 ≤ depth) (hd11 : depth ≤ 11)
+    (hrank : rank1 < 2 ^ 30)
+    (hsum_pos : 0 < huffWeightSum ws) (hsum_lt : huffWeightSum ws < 2 ^ depth)
+    (hvalid : zstd_huff_huff_gap_valid_p_typed (rank1 : Int) ((2 ^ depth - huffWeightSum ws : Nat) : Int) = true) :
+    2 ≤ rank1 ∧ rank1 % 2 = 0 ∧
+    ∃ lastW : Nat, 1 ≤ lastW ∧ lastW ≤ depth ∧
+      2 ^ (lastW - 1) = 2 ^ depth - huffWeightSum ws ∧
+      huffWeightSum (ws ++ [lastW]) = 2 ^ depth
+
+theorem canonical_ranks_disjoint (ws : List Nat) (w1 w2 idx : Nat) (hlt : w1 < w2)
+    (h1 : rankStart ws w1 ≤ idx ∧ idx < rankStart ws (w1 + 1))
+    (h2 : rankStart ws w2 ≤ idx ∧ idx < rankStart ws (w2 + 1)) :
+    False
+
+theorem disjoint_slots_implies_prefix_free (depth p1 len1 p2 len2 : Nat)
+    (hl1 : len1 ≤ depth) (hl2 : len2 ≤ depth) (hle : len1 ≤ len2)
+    (hdisj : (p1 + 1) * 2 ^ (depth - len1) ≤ p2 * 2 ^ (depth - len2) ∨
+             (p2 + 1) * 2 ^ (depth - len2) ≤ p1 * 2 ^ (depth - len1)) :
+    p2 / 2 ^ (len2 - len1) ≠ p1
+
+theorem extracted_pack_tab2_entry_sound (s1 w1 s2 w2 : Nat)
+    (hs1 : s1 < 256) (hw1_lo : 1 ≤ w1) (hw1_hi : w1 ≤ 11)
+    (hs2 : s2 < 256) (hw2_lo : 1 ≤ w2) (hw2_hi : w2 ≤ 11) :
+    let raw := zstd_huff_pack_tab2_entry_typed (s1 : Int) (w1 : Int) (s2 : Int) (w2 : Int)
+    let v := raw.toNat
+    0 ≤ raw ∧ v < 2 ^ 31 ∧
+    (w1 + w2 ≤ 11 →
+      (v &&& 255) = s1 ∧ ((v >>> 8) &&& 255) = s2 ∧
+      (v &&& 65535) = s1 + 256 * s2 ∧
+      ((v >>> 16) &&& 15) = w1 + w2 ∧
+      (v >>> 24) = 16) ∧
+    (w1 + w2 > 11 →
+      (v &&& 255) = s1 ∧ (v &&& 65535) = s1 ∧
+      ((v >>> 16) &&& 15) = w1 ∧
+      (v >>> 24) = 8)
+
+theorem pack_tab2_slot_exact (tab : Nat → Nat) (depth k : Nat)
+    (hd1 : 1 ≤ depth) (hd11 : depth ≤ 11) (hk : k < 2048)
+    (hvalid : ∀ idx < 2 ^ depth,
+      let e := tab idx
+      (e >>> 4) < 256 ∧ 1 ≤ (e &&& 15) ∧ (e &&& 15) ≤ depth) :
+    let sh := 11 - depth
+    let e1 := tab (k >>> sh)
+    let w1 := e1 &&& 15
+    let s1 := e1 >>> 4
+    let e2 := tab (((k <<< w1) &&& 2047) >>> sh)
+    let w2 := e2 &&& 15
+    let s2 := e2 >>> 4
+    let v := packTab2Slot tab sh k
+    v < 2 ^ 31 ∧
+    (w1 + w2 ≤ 11 →
+      (v &&& 65535) = s1 + 256 * s2 ∧
+      ((v >>> 16) &&& 15) = w1 + w2 ∧
+      (v >>> 24) = 16) ∧
+    (w1 + w2 > 11 →
+      (v &&& 65535) = s1 ∧
+      ((v >>> 16) &&& 15) = w1 ∧
+      (v >>> 24) = 8)
+
+theorem quad4_u32_pair_exact (b0 b1 b2 b3 : Nat) (n1 n2 : Bool)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
+    let lo1 := if n1 then b0 + 256 * b1 else b0
+    let sh1 := if n1 then 16 else 8
+    let lo2 := if n2 then b2 + 256 * b3 else b2
+    let word := lo1 ||| (lo2 <<< sh1)
+    word % 256 = b0 ∧
+    (n1 = true → (word / 256) % 256 = b1 ∧ (word / 65536) % 256 = b2 ∧
+                 (n2 = true → (word / 16777216) % 256 = b3)) ∧
+    (n1 = false → (word / 256) % 256 = b2 ∧
+                  (n2 = true → (word / 65536) % 256 = b3))
+
+theorem extracted_bits_at_zero_returns_zero (fuel : Nat) (bs : List UInt8) (endv bit : Int)
+    (he : -aFxHalf ≤ endv ∧ endv < aFxHalf) (hb : -aFxHalf ≤ bit ∧ bit < aFxHalf) :
+    zstd_fse_bits_at fuel (AVal.str bs) (AVal.int endv) (AVal.int bit) (AVal.int 0) = AVal.int 0

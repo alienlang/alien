@@ -1,0 +1,360 @@
+#!/usr/bin/env alien-run
+;;; Pinned, interleaved, byte-exact Zstandard benchmark: pure Alien (-O2) vs real C libzstd (-O3).
+(import bench :as bench)
+(import crypto :as crypto)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+;; Describes one generated benchmark workload and its expected SHA-256 golden digest.
+(struct Workload (name str) (mode str) (zst-path str) (dict-path str) (raw-bytes i64) (comp-bytes i64) (sha256 str))
+
+;; Runs an external command and fails closed on non-zero exit.
+(def- checked ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat (car argv) " failed: " (at r 1) " " (at r 2))))))
+
+;; Extracts key=value from a RESULT line, returning "" when absent.
+(def- field-of ((line str) (key str)) -> str
+  (let ((p (string-find line (cat " " key "=") 0)))
+    (if (fx< p 0) ""
+      (let* ((q (fx+ p (fx+ 2 (len key)))) (e (string-find line " " q)))
+        (sub line q (if (fx< e 0) (len line) e))))))
+
+;; Finds the first RESULT line in stdout+stderr.
+(def- result-line ((out str)) -> str
+  (let ((p (string-find out "RESULT " 0)))
+    (if (fx< p 0) ""
+      (let ((e (string-find out "\n" p)))
+        (sub out p (if (fx< e 0) (len out) e))))))
+
+;; Generates a deterministic, revision-independent 4 MiB Alien-style source corpus (pinned SHA-256 across waves).
+(def- build-source-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (let ((raw (strbuf-to-str acc))) (sub raw 0 target))
+    (let* ((h (fxand (fx+ (fx* i 2654435761) 97) 65535))
+           (mod (at #("air_opt" "be_x64" "zstd_seq" "parquet" "http_h2" "tls_hs" "db_wal" "ml_plan") (fxand h 7)))
+           (op (at #("fx+" "fx-" "fxand" "fxor" "fxshl" "fxshr" "u64-and" "u64-shr") (fxand (fxshr h 3) 7)))
+           (ty (at #("i64" "u64" "str" "u8-vec" "i64-vec" "bool" "f64" "list") (fxand (fxshr h 6) 7)))
+           (fn-body (cat ";; " mod " step " (str i) ": branchless fold and bounds check\n"
+                         "(def- " mod "-step-" (str (fxand i 255)) " ((x " ty ") (n i64) (acc i64)) -> i64\n"
+                         "  (let* ((k (" op " n " (str (fxand (fxshr h 9) 63)) "))\n"
+                         "         (m (if (fx< k " (str (fx+ 16 (fxand i 127))) ") (fx+ acc k) (fx- acc 1))))\n"
+                         "    (if (fx<= n 0) m (" mod "-step-" (str (fxand (fx+ i 1) 255)) " x (fx- n 1) m))))\n\n")))
+      (build-source-loop (fx+ i 1) target (strbuf-push-str! acc fn-body)))))
+
+;; Generates deterministic structured JSON telemetry logs of approximately target bytes.
+(def- build-json-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (let ((raw (strbuf-to-str acc))) (sub raw 0 target))
+    (let* ((h (fxand (fx+ (fx* i 2654435761) 17) 65535))
+           (svc (at #("edge-gw" "auth-api" "billing" "search-idx" "media-cdn" "metrics" "ingest" "router") (fxand h 7)))
+           (reg (at #("us-east-1" "us-west-2" "eu-west-1" "ap-south-1") (fxand (fxshr h 3) 3)))
+           (st (at #("200" "200" "200" "201" "204" "304" "404" "503") (fxand (fxshr h 5) 7)))
+           (line (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\"" svc "\",\"region\":\"" reg
+                      "\",\"status\":" st ",\"lat_us\":" (str (fx+ 120 (fxand (fxshr h 8) 255)))
+                      ",\"bytes\":" (str (fx* (fx+ 1 (fxand i 63)) 64))
+                      ",\"req\":\"req-" (str (fxand (fx* i 131) 99999)) "\"}\n")))
+      (build-json-loop (fx+ i 1) target (strbuf-push-str! acc line)))))
+
+;; Generates deterministic columnar little-endian int64 records (delta-friendly + jitter like Parquet pages).
+(def- build-int64-loop ((i i64) (n i64) (prev i64) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (let* ((step (fx- (fxand (fx* (fx+ i 7) 1103515245) 511) 200))
+           (val (if (fx= (fxand i 63) 0) (fx* i 1000) (fx+ prev step))))
+      (build-int64-loop (fx+ i 1) n val (strbuf-push-u64! acc val)))))
+
+;; Generates high-entropy biased ASCII (24-symbol skewed alphabet a..x, low LZ77 match ratio) to stress 4-stream Huffman.
+(def- build-huff-loop ((i i64) (n i64) (state i64) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (let* ((s1 (fxand (fx+ (fx* state 1103515245) 12345) 2147483647))
+           (r (fxand (fxshr s1 16) 255))
+           (ch (cond ((fx< r 70) 101) ((fx< r 120) 116) ((fx< r 155) 97) ((fx< r 182) 111)
+                     ((fx< r 204) 105) ((fx< r 222) 110) ((fx< r 236) 115)
+                     (t (fx+ 97 (fxmod (fxshr s1 8) 24))))))
+      (build-huff-loop (fx+ i 1) n s1 (strbuf-push-byte! acc ch)))))
+
+;; Generates match-heavy repetitive telemetry records with varying IDs to stress LZ77 sequence and backref copy.
+(def- build-match-loop ((i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (let ((raw (strbuf-to-str acc))) (sub raw 0 target))
+    (let ((rec (cat "RECORD_HDR|cluster=prod-east-04|service=storage-shard-019|schema=v12|flags=0x0000001f|seq="
+                    (str i) "|payload=0000000000000000aaaaaaaaaaaaaaaa1111111111111111bbbbbbbbbbbbbbbb|\n")))
+      (build-match-loop (fx+ i 1) target (strbuf-push-str! acc rec)))))
+
+;; Compresses one file using system zstd CLI and returns a Workload descriptor.
+(def- make-single-workload ((zstd str) (dir str) (name str) (raw str) (level str) (check bool)) -> Workload (!fs !fs-ro !exec !try)
+  (let* ((raw-path (cat dir "/" name ".raw"))
+         (zst-path (cat dir "/" name ".zst"))
+         (chk-flag (if check "--check" "--no-check")))
+    (sh/write-atomic raw-path raw 420)
+    (checked (list zstd "-q" "-f" level chk-flag raw-path "-o" zst-path))
+    (let ((comp (sh/read-file-or zst-path "")))
+      (make-workload name "single" zst-path "-" (len raw) (len comp) (crypto/sha256-hex raw)))))
+
+;; Packs n chunks of chunk-size bytes from raw into a length-prefixed multi-frame corpus (optionally using a dictionary).
+(def- pack-chunks-loop ((zstd str) (dir str) (raw str) (chunk-size i64) (dict-path str) (i i64) (n i64)
+                        (out !strbuf)) -> str (!fs !fs-ro !exec !try)
+  (if (fx>= i n) (strbuf-to-str out)
+    (let* ((off (fx* i chunk-size))
+           (part (sub raw off (fx+ off chunk-size)))
+           (rp (cat dir "/_chunk.raw"))
+           (zp (cat dir "/_chunk.zst"))
+           (argv (if (equal dict-path "-")
+                   (list zstd "-q" "-f" "-3" "--no-check" rp "-o" zp)
+                   (list zstd "-q" "-f" "-3" "--no-check" "-D" dict-path rp "-o" zp))))
+      (sh/write-atomic rp part 420)
+      (checked argv)
+      (let ((comp (sh/read-file-or zp "")))
+        (pack-chunks-loop zstd dir raw chunk-size dict-path (fx+ i 1) n
+                          (strbuf-push-str! (strbuf-push-u32! out (len comp)) comp))))))
+
+;; Generates the 64 x 64 KiB independent-frame corpus matching Parquet/Arrow page granularity.
+(def- make-pages-workload ((zstd str) (dir str) (raw str)) -> Workload (!fs !fs-ro !exec !try)
+  (let* ((chunk-size 65536) (n 64) (total (fx* chunk-size n))
+         (slice (sub raw 0 total))
+         (packed (pack-chunks-loop zstd dir slice chunk-size "-" 0 n (strbuf-push-u32! (strbuf-new 262144) n)))
+         (out-path (cat dir "/pages_64k_l3.chunks")))
+    (sh/write-atomic out-path packed 420)
+    (make-workload "pages_64k_l3_nocheck" "chunked" out-path "-" total (len packed) (crypto/sha256-hex slice))))
+
+;; Writes sample files for dictionary training, trains a 32 KiB Zstd dictionary, and packs 256 x 4 KiB frames.
+(def- write-train-samples ((dir str) (raw str) (i i64) (n i64)) -> (list str) (!fs !try)
+  (if (fx>= i n) nil
+    (let ((p (cat dir "/train_" (str i) ".json")))
+      (sh/write-atomic p (sub raw (fx* i 4096) (fx* (fx+ i 1) 4096)) 420)
+      (cons p (write-train-samples dir raw (fx+ i 1) n)))))
+
+;; Generates the 256 x 4 KiB trained-dictionary workload (1 MiB total uncompressed).
+(def- make-dict-workload ((zstd str) (dir str) (json-raw str)) -> Workload (!fs !fs-ro !exec !try)
+  (let* ((tdir (cat dir "/train"))
+         (dict-path (cat dir "/json.dict"))
+         (_ (checked (list "mkdir" "-p" tdir)))
+         (samples (write-train-samples tdir json-raw 0 64))
+         (_ (checked (append (list zstd "-q" "-f" "--train" "--maxdict=32768" "-o" dict-path) samples)))
+         (chunk-size 4096) (n 256) (total (fx* chunk-size n))
+         (slice (sub json-raw (fx* 64 4096) (fx+ (fx* 64 4096) total)))
+         (packed (pack-chunks-loop zstd dir slice chunk-size dict-path 0 n (strbuf-push-u32! (strbuf-new 262144) n)))
+         (out-path (cat dir "/dict_4k_l3.chunks")))
+    (sh/write-atomic out-path packed 420)
+    (make-workload "dict_4k_l3_nocheck" "dict" out-path dict-path total (len packed) (crypto/sha256-hex slice))))
+
+;; Discovers the system libzstd shared library path or returns "-lzstd" if standard linker lookup works.
+(def- find-libzstd () -> str !fs-ro
+  (cond
+    ((sh/file-p "/usr/lib64/libzstd.so.1") "/usr/lib64/libzstd.so.1")
+    ((sh/file-p "/usr/lib/x86_64-linux-gnu/libzstd.so.1") "/usr/lib/x86_64-linux-gnu/libzstd.so.1")
+    ((sh/file-p "/usr/lib/aarch64-linux-gnu/libzstd.so.1") "/usr/lib/aarch64-linux-gnu/libzstd.so.1")
+    ((sh/file-p "/usr/local/lib/libzstd.so.1") "/usr/local/lib/libzstd.so.1")
+    (t "-lzstd")))
+
+;; Runs one pinned worker process and parses median_ns from stdout only while asserting byte-exact SHA-256 parity.
+(def- run-arm ((pin str) (cpu str) (argv (list str)) (gold-sha str) (label str)) -> i64 !exec
+  (let* ((res (sh/exec-cmd (append (list pin "-c" cpu) argv) ""))
+         (line (result-line (at res 1)))
+         (sha (field-of line "sha256"))
+         (med-s (field-of line "median_ns"))
+         (med (s/parse-uint med-s)))
+    (if (and (fx= (at res 0) 0) (equal sha gold-sha) (numberp med) (fx> med 0))
+      med
+      (error (cat label " failed or SHA-256 mismatch: exit=" (str (at res 0))
+                  " got_sha=" sha " want_sha=" gold-sha " out=" (at res 1) " err=" (at res 2))))))
+
+;; Runs rotated interleaved rounds across Alien, libzstd-dctx, and libzstd-alloc for one workload.
+(def- run-rounds ((pin str) (cpu str) (w Workload) (alien-bin str) (c-bin str) (iters i64) (warmup i64)
+                  (round i64) (total-rounds i64) (sa (list i64)) (sd (list i64)) (sl (list i64)))
+  -> (values (list i64) (list i64) (list i64)) !exec
+  (if (fx>= round total-rounds) (values (reverse sa) (reverse sd) (reverse sl))
+    (let* ((a-cmd (list alien-bin "--call" "main" "--args"
+                        (format-sexp (list (workload-mode w) (workload-zst-path w) iters warmup (workload-dict-path w)))))
+           (d-cmd (list c-bin "dctx" (workload-mode w) (workload-zst-path w) (str iters) (str warmup) (workload-dict-path w)))
+           (l-cmd (list c-bin "alloc" (workload-mode w) (workload-zst-path w) (str iters) (str warmup) (workload-dict-path w)))
+           (rot (fxmod round 3))
+           (sha (workload-sha256 w)))
+      (cond
+        ((fx= rot 0)
+         (let ((na (run-arm pin cpu a-cmd sha "alien"))
+               (nd (run-arm pin cpu d-cmd sha "libzstd-dctx"))
+               (nl (run-arm pin cpu l-cmd sha "libzstd-alloc")))
+           (run-rounds pin cpu w alien-bin c-bin iters warmup (fx+ round 1) total-rounds (cons na sa) (cons nd sd) (cons nl sl))))
+        ((fx= rot 1)
+         (let ((nd (run-arm pin cpu d-cmd sha "libzstd-dctx"))
+               (nl (run-arm pin cpu l-cmd sha "libzstd-alloc"))
+               (na (run-arm pin cpu a-cmd sha "alien")))
+           (run-rounds pin cpu w alien-bin c-bin iters warmup (fx+ round 1) total-rounds (cons na sa) (cons nd sd) (cons nl sl))))
+        (t
+         (let ((nl (run-arm pin cpu l-cmd sha "libzstd-alloc"))
+               (na (run-arm pin cpu a-cmd sha "alien"))
+               (nd (run-arm pin cpu d-cmd sha "libzstd-dctx")))
+           (run-rounds pin cpu w alien-bin c-bin iters warmup (fx+ round 1) total-rounds (cons na sa) (cons nd sd) (cons nl sl))))))))
+
+;; Converts raw byte count and median nanoseconds into SI MB/s (10^6 B/s).
+(def- to-mbs ((raw-bytes i64) (ns i64)) -> f64 (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 ns)))
+
+;; Runs all workloads, prints clean bullet results (no Markdown tables), and returns JSON maps.
+(def- run-suite ((pin str) (cpu str) (ws (list Workload)) (alien-bin str) (c-bin str)
+                 (iters i64) (warmup i64) (rounds i64) (acc (list any))) -> (list any) (!io !exec)
+  (if (null ws) (reverse acc)
+    (let ((w (car ws)))
+      (bind ((sa (list i64)) (sd (list i64)) (sl (list i64)))
+            (run-rounds pin cpu w alien-bin c-bin iters warmup 0 rounds nil nil nil)
+        (let* ((ma (bench/median-i64 sa)) (md (bench/median-i64 sd)) (ml (bench/median-i64 sl))
+               (raw (workload-raw-bytes w)) (comp (workload-comp-bytes w))
+               (mbs-a (to-mbs raw ma)) (mbs-d (to-mbs raw md)) (mbs-l (to-mbs raw ml))
+               (rat-d (f64/ mbs-a mbs-d)) (rat-l (f64/ mbs-a mbs-l)))
+          (print (cat "- " (workload-name w) " (raw=" (str raw) " B, comp=" (str comp) " B, ratio="
+                      (s/fmt-f64-2 (f64/ (f64 raw) (f64 comp))) "x):"))
+          (print (cat "  - alien (-O2): " (s/fmt-f64-2 mbs-a) " MB/s (median " (s/fmt-ms-from-ns ma) " ms)"))
+          (print (cat "  - libzstd-dctx (shared libzstd, reuse buf): " (s/fmt-f64-2 mbs-d) " MB/s (median " (s/fmt-ms-from-ns md)
+                      " ms, alien/libzstd=" (s/fmt-f64-2 rat-d) "x)"))
+          (print (cat "  - libzstd-alloc (shared libzstd, malloc/free): " (s/fmt-f64-2 mbs-l) " MB/s (median " (s/fmt-ms-from-ns ml)
+                      " ms, alien/libzstd=" (s/fmt-f64-2 rat-l) "x)"))
+          (let ((row (map "workload" (workload-name w) "mode" (workload-mode w)
+                          "raw_bytes" raw "comp_bytes" comp "sha256" (workload-sha256 w)
+                          "alien_median_ns" ma "alien_mb_s" mbs-a "alien_samples_ns" (apply vec sa)
+                          "libzstd_dctx_median_ns" md "libzstd_dctx_mb_s" mbs-d "libzstd_dctx_samples_ns" (apply vec sd)
+                          "libzstd_alloc_median_ns" ml "libzstd_alloc_mb_s" mbs-l "libzstd_alloc_samples_ns" (apply vec sl)
+                          "alien_vs_dctx_ratio" rat-d "alien_vs_alloc_ratio" rat-l)))
+            (run-suite pin cpu (cdr ws) alien-bin c-bin iters warmup rounds (cons row acc))))))))
+
+;; Finds the first /proc/cpuinfo field line matching key.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
+
+;; Parses the last CPU ID from a Linux cpulist string (e.g. "0", "0-191", "2,4,8-11").
+(def- last-allowed-cpu ((cpulist str)) -> str
+  (let* ((parts (s/split-char (s/trim cpulist) 44))
+         (tail (if (null parts) "" (car (reverse parts))))
+         (rng (s/split-char (s/trim tail) 45))
+         (pick (if (null rng) "" (s/trim (car (reverse rng)))))
+         (v (s/parse-uint pick)))
+    (if (and (numberp v) (fx>= v 0)) (str v) "0")))
+
+;; Selects an actual allowed CPU ID from /proc/self/status Cpus_allowed_list (portable across affinity masks & sparse IDs).
+(def- default-cpu () -> str (!fs-ro !try)
+  (let ((mask (proc-field (s/split-lines (sh/read-file-or "/proc/self/status" "")) "Cpus_allowed_list")))
+    (if (equal mask "unknown") "0" (last-allowed-cpu mask))))
+
+;; Resolves the actual linked libzstd shared object path from ldd output for honest provenance reporting.
+;; Returns (cons resolved-p path): requires an existing absolute path (rejecting "not found") to mark resolved.
+(def- resolve-libzstd-path ((c-bin str) (fallback str)) -> (pair bool str) (!fs-ro !exec)
+  (let ((ldd (sh/which "ldd")))
+    (if (not (stringp ldd))
+      (cons nil fallback)
+      (let* ((r (sh/exec-cmd (list ldd c-bin) ""))
+             (lines (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil))
+             (hit (find-ldd-zstd lines)))
+        (if (and (fx> (len hit) 0) (s/starts-with hit "/") (sh/file-p hit))
+          (cons t hit)
+          (cons nil fallback))))))
+
+(def- find-ldd-zstd ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) "libzstd")
+     (let* ((ln (car lines))
+            (arrow (string-find ln "=> " 0)))
+       (if (fx< arrow 0) (s/trim ln)
+         (let* ((rest (s/trim (sub ln (fx+ arrow 3) (len ln))))
+                (sp (string-find rest " " 0)))
+           (if (fx< sp 0) rest (sub rest 0 sp))))))
+    (t (find-ldd-zstd (cdr lines)))))
+
+;; Builds all 9 deterministic, revision-independent Zstandard benchmark workloads in workdir.
+(def- prepare-workloads ((zstd str) (dir str)) -> (list Workload) (!fs-ro !fs !exec !try)
+  (let* ((src-raw (build-source-loop 0 4194304 (strbuf-new 4194304)))
+         (json-raw (build-json-loop 0 4194304 (strbuf-new 4194304)))
+         (i64-raw (build-int64-loop 0 524288 1000000 (strbuf-new 4194304)))
+         (huff-raw (build-huff-loop 0 4194304 123456789 (strbuf-new 4194304)))
+         (match-raw (build-match-loop 0 4194304 (strbuf-new 4194304))))
+    (list (make-single-workload zstd dir "source_l3_nocheck" src-raw "-3" nil)
+          (make-single-workload zstd dir "source_l3_check" src-raw "-3" t)
+          (make-single-workload zstd dir "source_l9_nocheck" src-raw "-9" nil)
+          (make-single-workload zstd dir "json_l3_nocheck" json-raw "-3" nil)
+          (make-single-workload zstd dir "int64_col_l3_nocheck" i64-raw "-3" nil)
+          (make-single-workload zstd dir "huff_heavy_l1_nocheck" huff-raw "-1" nil)
+          (make-single-workload zstd dir "match_heavy_l3_nocheck" match-raw "-3" nil)
+          (make-pages-workload zstd dir src-raw)
+          (make-dict-workload zstd dir json-raw))))
+
+;; Compiles workers, runs interleaved pinned rounds, and optionally writes JSON results.
+(def- run-bench ((repo str) (cpu str) (rounds i64) (iters i64) (warmup i64) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((alien (cat repo "/build/alien"))
+        (cc (sh/which "cc"))
+        (zstd (sh/which "zstd"))
+        (pin (sh/which "taskset")))
+    (cond
+      ((not (sh/exec-p alien)) (print "[SKIP] bench/zstd: build/alien not found") 77)
+      ((not (stringp cc)) (print "[SKIP] bench/zstd: cc not found") 77)
+      ((not (stringp zstd)) (print "[SKIP] bench/zstd: zstd CLI not found") 77)
+      ((not (stringp pin)) (print "[SKIP] bench/zstd: taskset not found") 77)
+      (t
+       (sh/with-temp-dir "alien-zstd-bench"
+         (lambda ((dir str))
+           (let* ((alien-bin (cat dir "/bench_zstd_alien"))
+                  (c-bin (cat dir "/bench_zstd_c"))
+                  (libzstd (find-libzstd))
+                  (_ (checked (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" (cat repo "/lib")
+                                    "--file" (cat repo "/bench/zstd/bench_zstd.aln") "--bin" alien-bin)))
+                  (_ (checked (list cc "-O3" "-march=native" (cat repo "/bench/zstd/bench_libzstd.c") libzstd "-o" c-bin)))
+                  (zver (checked (list c-bin "--version")))
+                  (lib-info (resolve-libzstd-path c-bin libzstd))
+                  (lib-resolved-p (car lib-info))
+                  (resolved-lib (cdr lib-info))
+                  (lib-prov (if lib-resolved-p
+                              (cat "linked shared libzstd (" resolved-lib "); C driver wrapper compiled with -O3 -march=native")
+                              (cat "libzstd dynamic path unresolved via ldd (linker input: " resolved-lib "); C driver wrapper compiled with -O3 -march=native")))
+                  (ws (prepare-workloads zstd dir))
+                  (lb (s/trim (sh/read-file-or "/proc/loadavg" "unknown"))))
+             (print (cat "# bench/zstd: cpu=" cpu " rounds=" (str rounds) " iters=" (str iters)
+                         " warmup=" (str warmup) " libzstd=" zver " ("
+                         (if lib-resolved-p resolved-lib (cat "unresolved; link=" resolved-lib))
+                         ") load_before=" lb))
+             (let* ((rows (run-suite pin cpu ws alien-bin c-bin iters warmup rounds nil))
+                    (la (s/trim (sh/read-file-or "/proc/loadavg" "unknown"))))
+               (print (cat "# load_after=" la))
+               (if (fx> (len out-json) 0)
+                 (let ((doc (map "schema" 1 "suite" "zstd" "status" "wave1-wip"
+                                 "timing_method" "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)"
+                                 "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
+                                 "cpu_pin" cpu "rounds" rounds "iters" iters "warmup" warmup
+                                 "libzstd_version" zver "libzstd_library" (if lib-resolved-p resolved-lib (cat "unresolved:" resolved-lib))
+                                 "libzstd_provenance" lib-prov
+                                 "alien_flags" "-O2 --strict-types" "wrapper_c_flags" "-O3 -march=native"
+                                 "load_before" lb "load_after" la
+                                 "workloads" (apply vec rows))))
+                   (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") 420))
+                     (error (cat "failed to write " out-json))
+                     (print (cat "[OK] wrote " out-json))))
+                 nil)
+               0))))))))
+
+;; Parses CLI flags: [--cpu N] [--rounds R] [--iters I] [--warmup W] [--out-json PATH].
+(def- parse-args ((args (list str)) (cpu str) (rounds i64) (iters i64) (warmup i64) (out str))
+  -> (values str i64 i64 i64 str)
+  (cond
+    ((null args) (values cpu rounds iters warmup out))
+    ((and (equal (car args) "--cpu") (pairp (cdr args)))
+     (parse-args (cddr args) (cadr args) rounds iters warmup out))
+    ((and (equal (car args) "--rounds") (pairp (cdr args)))
+     (parse-args (cddr args) cpu (int (cadr args)) iters warmup out))
+    ((and (equal (car args) "--iters") (pairp (cdr args)))
+     (parse-args (cddr args) cpu rounds (int (cadr args)) warmup out))
+    ((and (equal (car args) "--warmup") (pairp (cdr args)))
+     (parse-args (cddr args) cpu rounds iters (int (cadr args)) out))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (parse-args (cddr args) cpu rounds iters warmup (cadr args)))
+    (t (error (cat "unknown argument: " (car args))))))
+
+;; Entrypoint: runs the Zstd benchmark suite from the repository root.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (null repo) (progn (print-err "cannot determine cwd") 1)
+      (bind ((cpu str) (rounds i64) (iters i64) (warmup i64) (out str))
+            (parse-args (cdr (sys-argv)) (default-cpu) 6 11 3 "")
+        (if (or (fx<= rounds 0) (fx<= iters 0) (fx< warmup 0))
+          (progn (print-err "ERROR: require --rounds >= 1, --iters >= 1, --warmup >= 0") 2)
+          (run-bench repo cpu rounds iters warmup out))))))
