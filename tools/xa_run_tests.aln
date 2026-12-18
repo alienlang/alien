@@ -2060,7 +2060,9 @@
     (xrt-mk-job 'temp-cmd "ra-coalesce-loop-spills" ""
       (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "wasm32-f64x2-untagged-iv" ""
-      (vec repo need-cd "wuiv" (xrt-aln-script repo "tests/compiler/wasm32_f64x2_untagged_iv_test.aln" nil) env-s))))
+      (vec repo need-cd "wuiv" (xrt-aln-script repo "tests/compiler/wasm32_f64x2_untagged_iv_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "stage2-compile-speed-parity" ""
+      (vec repo need-cd "s2csp" (xrt-aln-script repo "tests/compiler/stage2_compile_speed_parity_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

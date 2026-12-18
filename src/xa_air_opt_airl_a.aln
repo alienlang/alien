@@ -595,7 +595,7 @@
                (args0 iargs)
                (count0 (if (and (fx= c0 108) (fx= c2 115)
                                 (or (equal opstr "l.shl") (equal opstr "l.shr") (equal opstr "l.sar")))
-                         (nth 1 args0) nil))
+                         (cadr args0) nil))
                (count1 (if (null count0) nil (xa-air-opt-l-unmask-shift-count count0 valtbl blocks)))
                (args (if (eq count0 count1) args0 (list (car args0) (xa-air-opt-subst-op count1 subst))))
                (sub-chg (or sub-chg (not (eq args args0))))

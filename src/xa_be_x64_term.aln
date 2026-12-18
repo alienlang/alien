@@ -1386,7 +1386,7 @@
             (xa-be-x64-emit (list 7 "rt_tail_guard"))))))))
 
 ;; Emit a list of x86-64 IR instructions sequentially into codegen state `st`.
-(def- xa-be-x64-emit-seq (xs st) (if (null xs) st (xa-be-x64-emit-seq (cdr xs) (xa-be-x64-emit (car xs) st))))
+(def xa-be-x64-emit-seq (xs st) (if (null xs) st (xa-be-x64-emit-seq (cdr xs) (xa-be-x64-emit (car xs) st))))
 
 ;; Lower an `h.catch-ret` terminator unwinding active arenas and returning 0/1/N values to the handler.
 (def- xa-be-x64-lower-term-catch-ret (args loc-map vmap fr data-map st)

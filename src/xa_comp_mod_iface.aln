@@ -290,7 +290,7 @@
          (mod1o (xa-otel-frontend-stage mod1s t nil))
          (mod1f (xa-infer-fixparams mod1o))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
-         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod mod1f)))
+         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod-opts-try mod1f t t)))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
          (local-set (xa-air-l-rcc-name-set (xa-cmod-xcmfunord mod1ty) nil))
          (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
@@ -580,8 +580,6 @@
     hdr))
 ;; Test whether a top-level form head names a function definition that can appear as an impl method.
 (def xa-trm-def-head-p (hn) (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
-;; Test whether a top-level form is a `(trait ...)` declaration.
-(def- xa-trm-trait-form-p (f) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")))
 ;; Test whether a top-level form is an `(impl ...)` block.
 (def xa-trm-impl-form-p (f) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "impl")))
 ;; Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
@@ -711,7 +709,7 @@
     acc
     (let ((f (car forms)))
       (cond
-        ((xa-trm-trait-form-p f)
+        ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait"))
          (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
                 (tn (cond
                       ((and (symbolp hdr) (not (null hdr))) hdr)
@@ -823,14 +821,10 @@
                                (equal (string-downcase (str t0)) "future") (equal (string-downcase (str t0)) "record")
                                (equal (string-downcase (str t0)) "!record")))
          rawret)
-        ((xa-xif-union-type-arg-p p0 ment-res) rawret)
+        ((and (null ment-res) (pairp p0) (symbolp (car p0)) (equal (string-downcase (str (car p0))) "or")) rawret)
         ((or ment-res (xa-ret-pred-head-p p0)) t0)
         (t rawret)))
     rawret))
-;; True when the second item of a 2-element return spec is a closed union type argument rather than a
-;; refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
-(def- xa-xif-union-type-arg-p (p0 ment-res)
-  (and (null ment-res) (pairp p0) (symbolp (car p0)) (equal (string-downcase (str (car p0))) "or")))
 ;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 ;; vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 (def- xa-xif-hdr-tpset (ps acc)
@@ -1403,14 +1397,11 @@
       (let* ((st2 (xa-sb-put (cat " ?gfn:" fname) (cons rawptypes (if hasret rawret nil)) st1))
              (st3 (if (null fntps) st2 (xa-sb-put (cat " ?gfntp:" fname) fntps st2))))
         (xa-cmod-set-typtbl mod (list ft st3))))))
-;; Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
-;; (strictly: an unknown bare name is not assumed to be a struct).
-(def- xa-xif-type-known-p (rawt stypes fntpset) (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t))
 ;; Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 ;; struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 ;; an alias name as a struct.
 (def- xa-xif-chk-known-type (rawt stypes fntpset name)
-  (if (xa-xif-type-known-p rawt stypes fntpset)
+  (if (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t)
     t
     (error (cat "Link error: interface of " (cat name (cat " references unknown type " (xa-std-format-sexp rawt)))))))
 ;; Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
@@ -1878,8 +1869,6 @@
 (def- xa-lean-push-shiftimm (op dst imm acc)
   (let ((p1 (xa-cat5 ".shiftImm " (xa-lean-nat op) " " (xa-lean-nat dst) " ")))
     (cons (cat p1 (xa-lean-int imm)) acc)))
-;; Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
-(def- xa-lean-push-movimm (dst imm acc) (cons (xa-cat4 ".movImm64 " (xa-lean-nat dst) " " (xa-lean-int imm)) acc))
 ;; Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
 ;; (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
 ;; `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
@@ -1899,7 +1888,7 @@
         (xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((3 39 72 73 74 96 98 107 115 122 128 136 144 151 292 307 327 340)
         (xa-lean-push-regmem op (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
-      (4 (xa-lean-push-movimm (nth 1 ins) (nth 2 ins) acc))
+      (4 (cons (xa-cat4 ".movImm64 " (xa-lean-nat (nth 1 ins)) " " (xa-lean-int (nth 2 ins))) acc))
       (142 (xa-lean-push-memimm 142 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (5 (xa-lean-push-br 5 (nth 2 ins) (+ va 6) tbl acc))
       (6 (xa-lean-push-br8 6 (nth 2 ins) (+ va 2) tbl acc))
@@ -1965,12 +1954,10 @@
     (xa-join-rev (cons "  ]\n" acc))
     (let ((pfx (if first "  [ " "  , ")))
       (xa-lean-fmt-items-loop (cdr items) nil (cons (xa-cat3 pfx (car items) "\n") acc)))))
-;; Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
-(def- xa-lean-fmt-checks (items) (if (null items) "  []\n" (xa-lean-fmt-items-loop items t nil)))
 ;; Wrap collected `RawEncCheck` items into a complete Lean 4 file proving `verifyRawIRStream` and `allRawEncBoundsOK`.
 (def xa-lean-format-live-ir (items)
   (let* ((hdr "import alien_compiler_proofs\nopen AlienCompilerProofs\n\nnamespace AlienLiveIR\n\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\n\ndef liveIRChecks : List RawEncCheck :=\n")
-         (body (xa-lean-fmt-checks items))
+         (body (if (null items) "  []\n" (xa-lean-fmt-items-loop items t nil)))
          (ftr "\ntheorem live_ir_encoding_valid :\n    verifyRawIRStream liveIRChecks = true /\\\n    allRawEncBoundsOK liveIRChecks := by\n  have h : verifyRawIRStream liveIRChecks = true := by decide\n  exact And.intro h (verifyRawIRStream_sound liveIRChecks h)\n\n#print axioms live_ir_encoding_valid\n\nend AlienLiveIR\n"))
     (xa-cat3 hdr body ftr)))
 
@@ -2263,8 +2250,6 @@
     acc
     (let ((c (char-code-at s i)))
       (if (and (fx>= c 48) (fx<= c 57)) (xa-xao-parse-uid-loop s (fx+ i 1) n (+ (* acc 10) (- c 48))) 0))))
-;; Convert a unit-index string argument into its non-negative integer unit id.
-(def- xa-xao-parse-uid (s) (if (and (stringp s) (fx> (len s) 0)) (xa-xao-parse-uid-loop s 0 (len s) 0) 0))
 ;; Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
 (def- xa-xao-unit-has-import-stk (stk)
   (cond
@@ -2278,8 +2263,6 @@
          ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))
           (xa-xao-unit-has-import-stk (cons (cdr (cdr f)) (cons rest (cdr stk)))))
          (t (xa-xao-unit-has-import-stk (cons rest (cdr stk)))))))))
-;; Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
-(def- xa-xao-unit-has-import-p (forms) (xa-xao-unit-has-import-stk (list forms)))
 ;; Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
 (def- xa-xao-mod-export-set (body acc)
   (if (null (pairp body))
@@ -2409,9 +2392,9 @@
       ((null (xa-xao-unit-has-exp-mac-p u0))
        (let ((pr (xa-xao-priv-mac-ext-refs u0 types-avl)))
          (list (list 'xao-unit-pre types mods nil nil (cdr pr) pub-defs (car pr)))))
-      ((xa-xao-unit-has-import-p u0) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
+      ((xa-xao-unit-has-import-stk (list u0)) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
       (t
-       (let* ((uid (xa-xao-parse-uid uid-str))
+       (let* ((uid (if (and (stringp uid-str) (fx> (len uid-str) 0)) (xa-xao-parse-uid-loop uid-str 0 (len uid-str) 0) 0))
               (p1 (xa-xao-pass1-units (list u0) uid nil nil types-avl nil))
               (p2 (xa-xao-pass2-units (cdr p1) (car p1) nil nil nil nil (cons nil nil) nil))
               (tmacs0 (nth 0 p2))
