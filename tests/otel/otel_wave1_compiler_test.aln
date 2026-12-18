@@ -873,6 +873,294 @@
         (fx= (nth 0 r-vf) 0)
         (nth 3 r-vf)))))
 
+;; ---------------------------------------------------------------------------
+;; 13a. Red-Team Regressions: Frontend (otel-kv-i64-hl, HOF funcall, shadowing, uniqueness, otel-enabled-p)
+;; ---------------------------------------------------------------------------
+
+;; Verify standalone otel-kv-i64-hl, HOF funcall/apply metadata purity rejections, top-level/module/lexical
+;; shadowing of OTel forms, shadowed otel-with-sync-op uniqueness enforcement, and pure otel-enabled-p metadata.
+(def- test-redteam-frontend-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((hl-ok "(def main () (otel-kv-i64-hl \"k\" 1 2))\n")
+         (hl-bad "(def main () (otel-kv-i64-hl \"k\"))\n")
+         (hof-fc
+           (cat "(def main () -> i64 (!trace !io !dyn)\n"
+                "  (let ((bad (lambda (x y) (print \"BOOM\") \"bad\")))\n"
+                "    (with-span (str (map-fold funcall bad (map \"a\" 1))) nil 42)))\n"))
+         (hof-pm "(def main () -> i64 !trace (with-span (str (at (pmap-vec funcall (vec (lambda () 1))) 0)) nil 42))\n")
+         (hof-bnd
+           (cat "(def run-cb ((cb (fn (str str i64) str !io))) -> i64 (!trace !io)\n"
+                "  (with-span (map-fold cb \"s\" (map \"a\" 1)) nil 42))\n"
+                "(def main () -> i64 (!trace !io) (run-cb (lambda ((a str) (k str) (v i64)) -> str (print k) a)))\n"))
+         (hof-nested "(def main () -> i64 !trace (with-span (str (at (pmap-vec map-fold (vec 1)) 0)) nil 42))\n")
+         (sym-fc "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-array \"a\" (list funcall))) 42))\n")
+         (hof-ok
+           (cat "(def step-ok ((acc str) (k str) (v i64)) -> str (cat acc k))\n"
+                "(def main () -> i64 !trace\n"
+                "  (with-span (map-fold step-ok \"s\" (map \"a\" 1))\n"
+                "    (list (otel-kv-str \"v\" (at (pmap-vec str (vec 1)) 0))) 42))\n"))
+         (top-let "(def main () -> i64 42)\n(let ((with-span (lambda (a b c) c))) (with-span \"s\" nil 42))\n")
+         (top-ls "(def main () -> i64 42)\n(let* ((with-span (lambda (a b c) c))) (with-span \"s\" nil 42))\n")
+         (top-case
+           (cat "(def- dead-tr () -> i64 !trace (with-span \"d\" nil 1))\n"
+                "(def main () -> i64 42)\n"
+                "(case 1 ((otel-after-fork) 1) (else 42))\n"))
+         (top-unsh "(def main () -> i64 42)\n(with-span \"s\" nil 42)\n")
+         (top-sync "(def main () -> i64 42)\n(otel-with-sync-op (tok nil) 42)\n")
+         (def-sync
+           (cat "(def id1 ((x i64)) -> i64 x)\n"
+                "(def otel-with-sync-op ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                "(def main () -> i64 (otel-with-sync-op (id1 10) 32))\n"))
+         (uq-let
+           (cat "(def main () -> i64 (!dyn)\n"
+                "  (let ((otel-with-sync-op (lambda ((a i64) (b i64)) -> i64 (fx+ a b)))\n"
+                "        ((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (vec-len v) (fx+ (vec-len v) (vec-len v)))))\n"))
+         (uq-def
+           (cat "(def otel-with-sync-op ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                "(def main () -> i64\n"
+                "  (let (((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (vec-len v) (fx+ (vec-len v) (vec-len v)))))\n"))
+         (uq-let-bad
+           (cat "(def consume2 ((x (!vec i64)) (y (!vec i64))) -> i64 (fx+ (vec-len x) (vec-len y)))\n"
+                "(def main () -> i64 (!dyn)\n"
+                "  (let ((otel-with-sync-op (lambda ((a i64) (b i64)) -> i64 (fx+ a b)))\n"
+                "        ((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (consume2 v v) 0)))\n"))
+         (en-meta "(def main () -> i64 !trace (with-span (if (otel-enabled-p) \"on\" \"off\") nil 42))\n")
+         (r-hl-ok (compile-and-run dir "rt_hl_ok" hl-ok '("--caps" "none")))
+         (r-hl-bad (compile-src dir "rt_hl_bad" hl-bad '("--no-typecheck")))
+         (r-hof-fc (compile-src dir "rt_hof_fc" hof-fc '("--no-typecheck")))
+         (r-hof-pm (compile-src dir "rt_hof_pm" hof-pm '("--no-typecheck")))
+         (r-hof-bd (compile-src dir "rt_hof_bd" hof-bnd '("--no-typecheck")))
+         (r-hof-ns (compile-src dir "rt_hof_ns" hof-nested '("--no-typecheck")))
+         (r-sym-fc (compile-src dir "rt_sym_fc" sym-fc '("--no-typecheck")))
+         (r-hof-ok (compile-and-run dir "rt_hof_ok" hof-ok '()))
+         (r-tlet (compile-and-run dir "rt_tlet" top-let '("--caps" "none")))
+         (r-tls (compile-and-run dir "rt_tls" top-ls '("--caps" "none")))
+         (r-tcase (compile-and-run dir "rt_tcase" top-case '("--shake" "--caps" "none")))
+         (r-tunsh (compile-src dir "rt_tunsh" top-unsh '("--caps" "none")))
+         (r-tsync (compile-src dir "rt_tsync" top-sync '("--caps" "trace")))
+         (r-dsync (compile-and-run dir "rt_dsync" def-sync '("--caps" "none")))
+         (r-uqlet (compile-and-run dir "rt_uqlet" uq-let '()))
+         (r-uqdef (compile-and-run dir "rt_uqdef" uq-def '()))
+         (r-uqbad (compile-src dir "rt_uqbad" uq-let-bad '()))
+         (r-enm (compile-and-run dir "rt_enm" en-meta '())))
+    (->> fails
+      (check "rt-standalone-otel-kv-i64-hl-ok"
+        (and (fx= (nth 0 r-hl-ok) 0) (has-sub-p (nth 1 r-hl-ok) "(otel-kv-i64-hl \"k\" 1 2)")) (nth 3 r-hl-ok))
+      (check "rt-standalone-otel-kv-i64-hl-arity-rejected"
+        (and (not (fx= (nth 0 r-hl-bad) 0)) (has-sub-p (nth 3 r-hl-bad) "wrong arity")) (nth 3 r-hl-bad))
+      (check "rt-hof-map-fold-funcall-rejected"
+        (and (not (fx= (nth 0 r-hof-fc) 0)) (has-sub-p (nth 3 r-hof-fc) "metadata purity")) (nth 3 r-hof-fc))
+      (check "rt-hof-pmap-vec-funcall-rejected"
+        (and (not (fx= (nth 0 r-hof-pm) 0)) (has-sub-p (nth 3 r-hof-pm) "metadata purity")) (nth 3 r-hof-pm))
+      (check "rt-hof-lexical-cb-var-rejected"
+        (and (not (fx= (nth 0 r-hof-bd) 0)) (has-sub-p (nth 3 r-hof-bd) "metadata purity")) (nth 3 r-hof-bd))
+      (check "rt-hof-nested-hof-symbol-rejected"
+        (and (not (fx= (nth 0 r-hof-ns) 0)) (has-sub-p (nth 3 r-hof-ns) "metadata purity")) (nth 3 r-hof-ns))
+      (check "rt-non-call-funcall-symbol-in-meta-rejected"
+        (and (not (fx= (nth 0 r-sym-fc) 0)) (has-sub-p (nth 3 r-sym-fc) "metadata purity")) (nth 3 r-sym-fc))
+      (check "rt-hof-pure-fn-and-pure-builtin-ok"
+        (and (fx= (nth 0 r-hof-ok) 0) (has-sub-p (nth 1 r-hof-ok) "42")) (nth 3 r-hof-ok))
+      (check "rt-top-level-let-shadowed-with-span-caps-none"
+        (and (fx= (nth 0 r-tlet) 0) (has-sub-p (nth 1 r-tlet) "42")) (nth 3 r-tlet))
+      (check "rt-top-level-letstar-shadowed-with-span-caps-none"
+        (and (fx= (nth 0 r-tls) 0) (has-sub-p (nth 1 r-tls) "42")) (nth 3 r-tls))
+      (check "rt-top-level-case-datum-otel-name-caps-none"
+        (and (fx= (nth 0 r-tcase) 0) (has-sub-p (nth 1 r-tcase) "42")) (nth 3 r-tcase))
+      (check "rt-top-level-unshadowed-with-span-rejected-caps-none"
+        (and (not (fx= (nth 0 r-tunsh) 0)) (has-sub-p (nth 3 r-tunsh) "Capability error")) (nth 3 r-tunsh))
+      (check "rt-top-level-unshadowed-sync-op-rejected-caps-trace"
+        (and (not (fx= (nth 0 r-tsync) 0)) (has-sub-p (nth 3 r-tsync) "Capability error")) (nth 3 r-tsync))
+      (check "rt-def-shadowed-otel-with-sync-op-caps-none"
+        (and (fx= (nth 0 r-dsync) 0) (has-sub-p (nth 1 r-dsync) "42")) (nth 3 r-dsync))
+      (check "rt-let-shadowed-sync-op-borrow-preserved"
+        (and (fx= (nth 0 r-uqlet) 0) (has-sub-p (nth 1 r-uqlet) "9")) (nth 3 r-uqlet))
+      (check "rt-def-shadowed-sync-op-borrow-preserved"
+        (and (fx= (nth 0 r-uqdef) 0) (has-sub-p (nth 1 r-uqdef) "9")) (nth 3 r-uqdef))
+      (check "rt-let-shadowed-sync-op-uniqueness-enforced"
+        (and (not (fx= (nth 0 r-uqbad) 0)) (has-sub-p (nth 3 r-uqbad) "Uniqueness error")) (nth 3 r-uqbad))
+      (check "rt-pure-otel-enabled-p-in-metadata-ok"
+        (and (fx= (nth 0 r-enm) 0) (has-sub-p (nth 1 r-enm) "42")) (nth 3 r-enm)))))
+
+;; ---------------------------------------------------------------------------
+;; 13b. Red-Team Regressions: AIR Verifier (h.catch.exit LIFO, Visit-Order-Independent Alias Intersection)
+;; ---------------------------------------------------------------------------
+
+;; Verify AIR verifier rejects non-LIFO h.catch.exit with unclosed OTel scope, accepts dominating tokens passed
+;; alongside block params in either CFG branch order, and rejects forged/rebound block-param aliases.
+(def- test-redteam-air-regressions ((fails i64)) -> i64 (!io !exec)
+  (let* ((neg-cexit
+           "(air-module m (func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps trace try))
+             (block b0 ((x val))
+               (h.catch.enter (blk h))
+               (= (tok val) (call.rt (sym rt_otel_span_enter)))
+               (h.catch.exit)
+               (call.rt (sym rt_otel_span_end) tok)
+               (ret x))
+             (block h ((e val)) (attrs handler) (ret e))))")
+         (pos-dom-ab
+           "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1) (x i64))
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (br c (b1) (b2)))
+             (block b1 () (jump (merge t0)))
+             (block b2 () (jump (merge x)))
+             (block merge ((p i64))
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret p))))")
+         (pos-dom-ba
+           "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1) (x i64))
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (br c (b2) (b1)))
+             (block b1 () (jump (merge t0)))
+             (block b2 () (jump (merge x)))
+             (block merge ((p i64))
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret p))))")
+         (neg-dom-p
+           "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1) (x i64))
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (br c (b2) (b1)))
+             (block b1 () (jump (merge t0)))
+             (block b2 () (jump (merge x)))
+             (block merge ((p i64))
+               (call.rt (sym rt_otel_span_end) p)
+               (ret p))))")
+         (pos-single-t0
+           "(air-module m (func f () -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (b1 t0)))
+             (block b1 ((p i64))
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret p))))")
+         (pos-single-p
+           "(air-module m (func f () -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (b1 t0)))
+             (block b1 ((p i64))
+               (call.rt (sym rt_otel_span_end) p)
+               (ret p))))")
+         (neg-loop-redef
+           "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1) (x i64))
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (lp t0)))
+             (block lp ((p i64))
+               (br c (lp x) (done)))
+             (block done ()
+               (call.rt (sym rt_otel_span_end) p)
+               (ret x))))")
+         (neg-merge-non-dom
+           "(air-module m (func f ((c b1)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1)) (br c (b1) (b2)))
+             (block b1 ()
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (merge t1)))
+             (block b2 ()
+               (= (t2 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (merge t2)))
+             (block merge ((p i64))
+               (call.rt (sym rt_otel_span_end) t1)
+               (ret p))))")
+         (neg-merge-empty-inter
+           "(air-module m (func f ((c b1)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1)) (br c (b1) (b2)))
+             (block b1 ()
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (merge)))
+             (block b2 ()
+               (= (t2 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (merge)))
+             (block merge ()
+               (unreachable))))")
+         (neg-merge-backedge-drop
+           "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1) (x i64))
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (br c (lp t1) (b2)))
+             (block b2 ()
+               (call.rt (sym rt_otel_span_end) t1)
+               (= (t2 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (lp t2)))
+             (block lp ((p i64))
+               (br c (lp x) (done)))
+             (block done ()
+               (unreachable))))"))
+    (->> fails
+      (check-air-case "rt-air-non-lifo-h-catch-exit-rejected" neg-cexit nil "h.catch.exit with unclosed")
+      (check-air-case "rt-air-dom-token-bparam-order-ab-ok" pos-dom-ab t "")
+      (check-air-case "rt-air-dom-token-bparam-order-ba-ok" pos-dom-ba t "")
+      (check-air-case "rt-air-dom-token-wrong-bparam-rejected" neg-dom-p nil "does not match")
+      (check-air-case "rt-air-single-pred-dom-t0-ok" pos-single-t0 t "")
+      (check-air-case "rt-air-single-pred-bparam-p-ok" pos-single-p t "")
+      (check-air-case "rt-air-loop-rebound-bparam-rejected" neg-loop-redef nil "does not match")
+      (check-air-case "rt-air-merge-non-dom-t1-rejected" neg-merge-non-dom nil "does not match")
+      (check-air-case "rt-air-merge-empty-inter-rejected" neg-merge-empty-inter nil "identity mismatch")
+      (check-air-case "rt-air-merge-backedge-drop-rejected" neg-merge-backedge-drop nil "identity mismatch"))))
+
+;; ---------------------------------------------------------------------------
+;; 13c. Red-Team Regressions: alien-link --otel XIF, CAP_SOURCE_DEP High-Bit & alien-run --caps trace
+;; ---------------------------------------------------------------------------
+
+;; Verify alien-link --otel propagates `-- --otel` to both phase-1 and phase-2 XIF jobs, CAP_SOURCE_DEP rejects
+;; high-bit exported cap masks, and alien-run accepts --caps trace and --caps ffi.
+(def- test-redteam-linker-run-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((xdir (cat dir "/rt_otel_xao"))
+         (xcache (cat dir "/rt_otel_xao_cache"))
+         (_mk1 (sys-mkdir xdir))
+         (_mk2 (sys-mkdir xcache))
+         (_chm (run-cmd (list "/bin/chmod" "700" xcache)))
+         (u1 (cat xdir "/u1.aln"))
+         (u2 (cat xdir "/u2.aln"))
+         (man (cat xdir "/m.manifest"))
+         (elf (cat xdir "/out.elf"))
+         (_w1 (write-file u1 "(struct BoxA (v i64))\n(def mk-a ((n i64)) -> BoxA (make-BoxA n))\n"))
+         (_w2 (write-file u2 "(struct BoxB (a BoxA))\n(def main () -> i64 (BoxA-v (BoxB-a (make-BoxB (mk-a 42)))))\n"))
+         (_wm (write-file man (cat u1 "\n" u2 "\n")))
+         (r-lnk (run-cmd (list "build/alien-link" "--otel" "--manifest" man "--out-elf" elf
+                               "--compiler" "build/alien-compiler" "--cache-dir" xcache)))
+         (r-run (if (fx= (nth 0 r-lnk) 0) (run-cmd (list elf "--call" "main")) '(-1 "" "" "")))
+         (r-grp (run-cmd (list "/bin/sh" "-c"
+                               (cat "tot=$(ls " xcache "/*.xif | wc -l); hit=$(grep -l '(__xa_xif_feat \"otel\")' " xcache "/*.xif | wc -l); echo \"$hit/$tot\""))))
+         (ar-p (cat dir "/rt_ar_trace.aln"))
+         (_war (write-file ar-p "(def xa-cli-main () -> i64 !trace (with-span \"op\" nil 0))\n"))
+         (r-ar (run-cmd (list "build/alien-run" "--caps" "trace" ar-p)))
+         (r-ar2 (run-cmd (list "build/alien-run" "--caps" "trace,ffi" ar-p)))
+         (lsrc0 (read-file "build/xa_xao_linker_all.aln"))
+         (cut-pos (string-find lsrc0 "\n(def xa-cli-main ()" 0))
+         (lsrc (if (fx> cut-pos 0) (sub lsrc0 0 cut-pos) lsrc0))
+         (hb-src
+           (cat
+             "(def main () -> i64 !io\n"
+             "  (let* ((sd-m0 (bytes-concat (list (bytes-u32 1) \"f\" (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (ce-hi (put (map) \"f\" (cons 0 4096)))\n"
+             "         (o-c (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-m0 \"\"))\n"
+             "         (e-hi (xal-verify-cap-source-deps (list (cons 0 o-c)) ce-hi)))\n"
+             "    (print (not (null e-hi))) 0))\n"))
+         (hb-p (cat dir "/rt_hb.aln"))
+         (hb-b (cat dir "/rt_hb.bin"))
+         (_whb (write-file hb-p (cat lsrc "\n" hb-src)))
+         (r-hbc (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" hb-p "--bin" hb-b)))
+         (r-hbr (if (fx= (nth 0 r-hbc) 0) (run-cmd (list hb-b "--call" "main")) '(-1 "" "" ""))))
+    (->> fails
+      (check "rt-alien-link-otel-iface-and-refine-ok"
+        (and (fx= (nth 0 r-lnk) 0) (fx= (nth 0 r-run) 0) (has-sub-p (nth 1 r-run) "42"))
+        (cat "lnk=" (nth 3 r-lnk) " run=" (nth 3 r-run)))
+      (check "rt-alien-link-otel-emits-xif-otel-feat-marker"
+        (and (fx= (nth 0 r-grp) 0) (has-sub-p (nth 1 r-grp) "3/3"))
+        (nth 3 r-grp))
+      (check "rt-alien-run-accepts-caps-trace-and-ffi"
+        (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-ar2) 0))
+        (cat "ar=" (nth 3 r-ar) " ar2=" (nth 3 r-ar2)))
+      (check "rt-csrcdep-rejects-high-bit-exported-mask"
+        (and (fx= (nth 0 r-hbc) 0) (fx= (nth 0 r-hbr) 0) (has-sub-p (nth 1 r-hbr) "t"))
+        (cat "c=" (nth 3 r-hbc) " r=" (nth 3 r-hbr))))))
+
 ;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
@@ -890,7 +1178,10 @@
          (f10 (test-audit-air-regressions f9))
          (f11 (test-audit-frontend-regressions dir f10))
          (f12 (test-audit-xao-and-tools-regressions dir f11))
+         (f13 (test-redteam-frontend-regressions dir f12))
+         (f14 (test-redteam-air-regressions f13))
+         (f15 (test-redteam-linker-run-regressions dir f14))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f12 0)
+    (if (fx= f15 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f12) " failure(s) ===")) 1))))
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f15) " failure(s) ===")) 1))))
