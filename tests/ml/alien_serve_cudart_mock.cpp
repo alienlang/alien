@@ -16,6 +16,9 @@ struct MockCudaState {
     size_t used_bytes = 0;
     size_t total_bytes = 0;
     uint64_t malloc_calls = 0;
+    uint64_t default_stream_syncs = 0;
+    int fail_memcpy_async_countdown = 0;
+    int fail_default_sync_countdown = 0;
     cudaError_t last_err = cudaSuccess;
     dim3 pending_grid{1, 1, 1};
     dim3 pending_block{1, 1, 1};
@@ -123,6 +126,16 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, enum cudaMemcpy
 
 cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, enum cudaMemcpyKind kind, cudaStream_t stream) {
     (void)stream;
+    {
+        auto& st = g_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.fail_memcpy_async_countdown > 0) {
+            if (--st.fail_memcpy_async_countdown == 0) {
+                st.last_err = cudaErrorInvalidValue;
+                return cudaErrorInvalidValue;
+            }
+        }
+    }
     return cudaMemcpy(dst, src, count, kind);
 }
 
@@ -178,7 +191,17 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
 }
 
 cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
-    (void)stream;
+    if (stream == nullptr) {
+        auto& st = g_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.default_stream_syncs++;
+        if (st.fail_default_sync_countdown > 0) {
+            if (--st.fail_default_sync_countdown == 0) {
+                st.last_err = cudaErrorInvalidValue;
+                return cudaErrorInvalidValue;
+            }
+        }
+    }
     return cudaSuccess;
 }
 
@@ -318,6 +341,24 @@ uint64_t mock_cuda_malloc_count(void) {
     auto& st = g_state();
     std::lock_guard<std::mutex> lk(st.mu);
     return st.malloc_calls;
+}
+
+uint64_t mock_cuda_default_stream_sync_count(void) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.default_stream_syncs;
+}
+
+void mock_cuda_fail_next_memcpy_async(int countdown) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.fail_memcpy_async_countdown = countdown;
+}
+
+void mock_cuda_fail_next_default_sync(int countdown) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.fail_default_sync_countdown = countdown;
 }
 
 void mock_cuda_set_total_bytes(size_t bytes) {

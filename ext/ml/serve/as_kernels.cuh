@@ -2698,6 +2698,7 @@ __global__ void k_fsm_advance_state(
         d_fsm_state[ss] = (int32_t)tbl.next_state[(size_t)st * V + tok];
     }
 }
+#endif /* !AS_HOST_SAMPLE_EMUL_ONLY */
 
 /* ============================================================================
  * 11. In-Graph Lossless Speculative Decoding Verification Kernel (0 spills!)
@@ -2733,7 +2734,7 @@ __global__ void k_spec_verify_accept(
         if (done_reg) break;
         float temp = desc->sample_temp[j];
         int32_t d_tok = desc->spec_draft_tokens[j];
-        if (temp <= 1e-6f) {
+        if (temp <= 1e-5f) {
             if (threadIdx.x == 0) {
                 int32_t t_tok = sampled_rows[j];
                 if (t_tok == d_tok) {
@@ -2770,6 +2771,23 @@ __global__ void k_spec_verify_accept(
         }
         __syncthreads();
         float max_l = sm_scalar;
+        /* Match k_sample_rows: non-finite max (+Inf or all -Inf/NaN) collapses to deterministic argmax sampled_rows[j]. */
+        if (!isfinite(max_l)) {
+            if (threadIdx.x == 0) {
+                int32_t t_tok = sampled_rows[j];
+                if (t_tok == d_tok) {
+                    d_spec_out[1 + j] = d_tok;
+                } else {
+                    d_spec_out[1 + j] = t_tok;
+                    d_spec_out[0] = j + 1;
+                    sm_done = 1;
+                }
+            }
+            __syncthreads();
+            done_reg = sm_done;
+            __syncthreads();
+            continue;
+        }
 
         int chunk = (V + blockDim.x - 1) / blockDim.x;
         int c0 = threadIdx.x * chunk;
@@ -2778,7 +2796,8 @@ __global__ void k_spec_verify_accept(
         float csum = 0.0f;
         float csum_no_d = 0.0f;
         for (int i = c0; i < c1; ++i) {
-            float e = expf((__bfloat162float(row[i]) - max_l) * inv_t);
+            float v = __bfloat162float(row[i]);
+            float e = isfinite(v) ? expf((v - max_l) * inv_t) : 0.0f;
             csum += e;
             if (i != d_tok) csum_no_d += e;
         }
@@ -2853,6 +2872,5 @@ __global__ void k_spec_verify_accept(
         d_spec_out[0] = K + 1;
     }
 }
-#endif /* !AS_HOST_SAMPLE_EMUL_ONLY */
 
 #endif /* AS_KERNELS_CUH */

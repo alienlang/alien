@@ -617,8 +617,7 @@
                       (cons 'err "invalid parameter: failed to locate raw response_format.json_schema.schema object"))))))))
          (t (cons 'err "unsupported parameter: response_format.type must be text, json_object, or json_schema")))))))
 
-(def- validate-and-tokenize-req ((body str) (is-chat bool) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str))
-  -> (pair sym any) (!io !ffi)
+(def- validate-and-tokenize-req ((body str) (is-chat bool) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> (pair sym any) (!io !ffi)
   (let ((pr (j/decode body)))
     (if (eq (car pr) 'err)
       (cons 'err (cat "invalid JSON body: " (str (cdr pr))))
@@ -730,33 +729,33 @@
                           (if (eq (car ids-r) 'err)
                             ids-r
                             (let* ((ids (cdr ids-r))
-                                   (plen (pvec-len ids)))
-                              (let* ((fschema (str (cdr rf-r)))
-                                     (has-fsm (fx> (len fschema) 0))
-                                     (stops-list (cdr stops-r)))
-                                (cond
-                                  ((or (fx<= plen 0) (fx>= (fx+ plen mt-raw) max-ctx))
-                                   (cons 'err (cat "prompt_tokens (" (str plen) ") + max_tokens (" (str mt-raw) ") exceeds max_model_len (" (str max-ctx) ")")))
-                                  ((and has-fsm ignore-eos)
-                                   (cons 'err "unsupported parameter: ignore_eos cannot be true with response_format"))
-                                  ((and has-fsm (not (null stops-list)))
-                                   (cons 'err "unsupported parameter: stop sequences cannot be combined with response_format"))
-                                  (t
-                                   ;; Offload FSM compilation to tokenizer worker thread (zero engine-actor stalls!)
-                                   (let ((fsid (if (and has-fsm (fx!= eng-h 0))
-                                                 (c-as-compile-fsm eng-h fschema)
-                                                 -1)))
-                                     (if (and has-fsm (fx< fsid 0))
-                                       (cons 'err "invalid, unsupported, or oversized response_format schema")
-                                       (let ((fst0 (if (fx>= fsid 0) (c-as-fsm-start eng-h fsid) -1)))
-                                         (cons 'ok (map 'is-chat is-chat 'ids ids 'plen plen 'model mname
-                                                        'max-tokens mt-raw
-                                                        'temp-milli (f64->int (f64+ (f64* temp 1000.0) 0.5))
-                                                        'top-p-milli (f64->int (f64+ (f64* top-p 1000.0) 0.5))
-                                                        'top-k tk-raw 'seed sd-raw 'stream stream
-                                                        'ignore-eos ignore-eos 'stops stops-list
-                                                        'ret-tok-ids ret-tids
-                                                        'fsm-sid fsid 'fsm-start fst0))))))))))))))))))))))))
+                                   (plen (pvec-len ids))
+                                   (fschema (str (cdr rf-r)))
+                                   (has-fsm (fx> (len fschema) 0))
+                                   (stops-list (cdr stops-r)))
+                              (cond
+                                ((or (fx<= plen 0) (fx>= (fx+ plen mt-raw) max-ctx))
+                                 (cons 'err (cat "prompt_tokens (" (str plen) ") + max_tokens (" (str mt-raw) ") exceeds max_model_len (" (str max-ctx) ")")))
+                                ((and has-fsm ignore-eos)
+                                 (cons 'err "unsupported parameter: ignore_eos cannot be true with response_format"))
+                                ((and has-fsm (not (null stops-list)))
+                                 (cons 'err "unsupported parameter: stop sequences cannot be combined with response_format"))
+                                (t
+                                 ;; Offload FSM compilation to tokenizer worker thread (zero engine-actor stalls!)
+                                 (let ((fsid (if (and has-fsm (fx!= eng-h 0))
+                                               (c-as-compile-fsm eng-h fschema)
+                                               -1)))
+                                   (if (and has-fsm (fx< fsid 0))
+                                     (cons 'err "invalid, unsupported, or oversized response_format schema")
+                                     (let ((fst0 (if (fx>= fsid 0) (c-as-fsm-start eng-h fsid) -1)))
+                                       (cons 'ok (map 'is-chat is-chat 'ids ids 'plen plen 'model mname
+                                                      'max-tokens mt-raw
+                                                      'temp-milli (f64->int (f64+ (f64* temp 1000.0) 0.5))
+                                                      'top-p-milli (f64->int (f64+ (f64* top-p 1000.0) 0.5))
+                                                      'top-k tk-raw 'seed sd-raw 'stream stream
+                                                      'ignore-eos ignore-eos 'stops stops-list
+                                                      'ret-tok-ids ret-tids
+                                                      'fsm-sid fsid 'fsm-start fst0)))))))))))))))))))))))
 
 ;; ============================================================================
 ;; O(1) Trailing-Window Stop-String Detection & Exact OpenAI Truncation
@@ -766,11 +765,10 @@
 
 ;; Step cut index backwards off any UTF-8 continuation byte (0b10xxxxxx) so SSE frames never split codepoints!
 (def- utf8-safe-cut ((s str) (idx i64)) -> i64
-  (if (or (fx<= idx 0) (fx>= idx (len s)))
-    idx
-    (if (fx= (fxand (byte s idx) 192) 128)
-      (utf8-safe-cut s (fx- idx 1))
-      idx)))
+  (cond
+    ((or (fx<= idx 0) (fx>= idx (len s))) idx)
+    ((fx= (fxand (byte s idx) 192) 128) (utf8-safe-cut s (fx- idx 1)))
+    (t idx)))
 
 ;; Returns earliest match offset in `hay` across all stop strings, or -1 if none
 (def- find-earliest-stop ((hay str) (stops (list str)) (best i64)) -> i64
@@ -816,14 +814,38 @@
                      'parked-cnt ncnt))))
           st)))))
 
-(def- del-req-rtag ((st any) (req any)) -> any
-  (let ((rt (get req 'rtag))
-        (rm (get st 'rtag-map)))
-    (if (and (fx> rt 0) (has rm rt)) (put st 'rtag-map (del rm rt)) st)))
+(def- del-rid-rtag ((st any) (rid i64)) -> any
+  (let ((rr (get st 'rid-rtag)))
+    (if (not (has rr rid))
+      st
+      (let* ((rt (get rr rid))
+             (rm (get st 'rtag-map)))
+        (put (put st 'rid-rtag (del rr rid))
+             'rtag-map (if (has rm rt) (del rm rt) rm))))))
 
-(def- release-req-fsm! ((eng i64) (req any)) -> i64 !ffi
+(def- del-req-rtag ((st any) (req any)) -> any
+  (del-rid-rtag st (get req 'id)))
+
+(def- retire-req-fsm ((st any) (req any) (fence-step i64)) -> any
   (let ((fsid (get req 'fsm-sid)))
-    (if (fx>= fsid 0) (progn (c-as-fsm-release eng fsid) 0) 0)))
+    (if (fx>= fsid 0)
+      (put st 'retired-fsms (cons (cons fsid fence-step) (get st 'retired-fsms)))
+      st)))
+
+(def- sweep-retired-fsms! ((st any) (cstep i64)) -> any !ffi
+  (if (null (get st 'retired-fsms))
+    st
+    (sweep-fsms-go! st (get st 'eng) (get st 'retired-fsms) cstep nil)))
+
+(def- sweep-fsms-go! ((st any) (eng i64) (ret (list any)) (cstep i64) (keep (list any))) -> any !ffi
+  (if (null ret)
+    (put st 'retired-fsms keep)
+    (let ((it (car ret)))
+      (if (fx<= (cdr it) cstep)
+        (progn
+          (c-as-fsm-release eng (car it))
+          (sweep-fsms-go! st eng (cdr ret) cstep keep))
+        (sweep-fsms-go! st eng (cdr ret) cstep (cons it keep))))))
 
 (def- release-req-resources ((st any) (req any) (fence-step i64)) -> any
   (let* ((st0 (release-cold-leader st req))
@@ -901,8 +923,11 @@
   (let* ((run (get st 'running))
          (rids (reverse (get st 'run-order)))
          (vid0 (find-preempt-victim-priv run rids))
-         (vid (if (fx>= vid0 0) vid0
-                (if (fx> (len rids) 1) (find-preempt-victim-any run rids) -1))))
+         (vid
+           (cond
+             ((fx>= vid0 0) vid0)
+             ((fx> (len rids) 1) (find-preempt-victim-any run rids))
+             (t -1))))
     (if (fx< vid 0)
       (cons nil st)
       (let* ((req (get run vid))
@@ -988,12 +1013,12 @@
              (rcnt (len ro))
              (pref-toks (count-inflight-prefill-toks (get st 'running) ro 0))
              (budget (get st 'budget))
-             (res (admit-waiting-go st max-seqs budget rcnt pref-toks nil nil)))
-        (let ((st1 (car res))
-              (added-rev (cdr res)))
-          (if (null added-rev)
-            st1
-            (put st1 'run-order (append (get st1 'run-order) (reverse added-rev)))))))))
+             (res (admit-waiting-go st max-seqs budget rcnt pref-toks nil nil))
+             (st1 (car res))
+             (added-rev (cdr res)))
+        (if (null added-rev)
+          st1
+          (put st1 'run-order (append (get st1 'run-order) (reverse added-rev))))))))
 
 (def- cold-leader-active-p ((st any) (b0h i64)) -> bool
   (let ((cl (get st 'cold-leaders)))
@@ -1166,8 +1191,7 @@
                            budget)))
         (c-as-reset eng slot (if any-prefill 0 1))
         (flush-fsm-unbinds! eng slot (get st 'pending-fsm-unbinds))
-        (let* ((st-u (put st 'pending-fsm-unbinds nil))
-               (dres (schedule-decodes! st-u eng slot rids decode-cap max-deltas prev-snap 0 nil))
+        (let* ((dres (schedule-decodes! st eng slot rids decode-cap max-deltas prev-snap 0 nil))
                (st1 (car dres))
                (n-dec (car (cdr dres)))
                (drem1 (car (cdr (cdr dres))))
@@ -1193,15 +1217,20 @@
               (cons nil st2))
             (let ((rc (c-as-launch eng slot)))
               ;; Transactional error handling: on validation error (-1..-11), previous slot may still
-              ;; be executing on GPU, so sweep strictly up to completed-step (never last-launched-step!).
+              ;; be executing on GPU, so sweep strictly up to completed-step (never last-launched-step!)
+              ;; and keep pending-fsm-unbinds intact until a launch actually executes k_apply_fsm_binds!
               (if (fx!= rc 0)
                 (let* ((st-f (fail-step-rows! st2 full-snap (get st2 'last-launched-step)))
                        (cs (get st-f 'completed-step))
-                       (st-s (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)))
+                       (st-s (sweep-retired-fsms!
+                               (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)
+                               cs)))
                   (cons nil (put st-s 'preempt-cooldown nil)))
                 (let* ((omap (build-prev-out-map full-snap (map)))
                        (snaps (put (get st2 'snaps) slot (map 'step step-id 'rows full-snap 'out-map omap)))
-                       (st3 (put (put (put st2 'snaps snaps) 'last-launched-step step-id) 'preempt-cooldown nil)))
+                       (st3 (put (put (put (put st2 'pending-fsm-unbinds nil) 'snaps snaps)
+                                      'last-launched-step step-id)
+                                 'preempt-cooldown nil)))
                   (cons t st3))))))))))
 
 (def- schedule-decodes! ((st any) (eng i64) (slot i64) (rids (list i64)) (cap i64) (drem i64)
@@ -1352,8 +1381,8 @@
       (if (has run rid)
         (let* ((req (get run rid))
                (_ (send (get req 'client) (list 'err rid "CUDA step execution failed")))
-               (_rf (release-req-fsm! (get st 'eng) req))
-               (st0b (del-req-rtag st req))
+               (st0a (retire-req-fsm st req fence))
+               (st0b (del-req-rtag st0a req))
                (st1 (release-req-resources st0b req fence))
                (st2 (put st1 'running (del (get st1 'running) rid))))
           (fail-step-rows-go! st2 (cdr rows) fence))
@@ -1375,7 +1404,7 @@
           (let* ((st1a (harvest-rows! st eng slot cstep rows))
                  (st1 (put st1a 'run-order (compact-run-order (get st1a 'run-order) (get st1a 'running) nil)))
                  (rx2 (radix-sweep-retired (get st1 'radix) cstep))
-                 (st2 (sweep-retired-slots (put st1 'radix rx2) cstep)))
+                 (st2 (sweep-retired-fsms! (sweep-retired-slots (put st1 'radix rx2) cstep) cstep)))
             (put (put st2 'snaps (del (get st2 'snaps) slot))
                  'completed-step cstep)))))))
 
@@ -1458,8 +1487,8 @@
                    (_d (send client (list 'done rid reason (get req1 'prompt-tokens)
                                           (get req1 'cached-tokens) em1 gen-ids)))
                    (fence (get st2 'last-launched-step))
-                   (_rf (release-req-fsm! eng req1))
-                   (st2b (del-req-rtag st2 req1))
+                   (st2a (retire-req-fsm st2 req1 fence))
+                   (st2b (del-req-rtag st2a req1))
                    (st3 (release-req-resources st2b req1 fence))
                    (run1 (del (get st3 'running) rid)))
               (put st3 'running run1))
@@ -1573,11 +1602,13 @@
                             'cached-tokens 0 'last-tok 0 'spec-in-flight nil
                             'arrived-ms (now-ms)))
                   (wfsm1 (if (fx>= fsid 0) (put (get st 'waiting-fsm) rid fsid) (get st 'waiting-fsm)))
-                  (rmap1 (put (get st 'rtag-map) rtag rid)))
+                  (rmap1 (put (get st 'rtag-map) rtag rid))
+                  (rr1 (put (get st 'rid-rtag) rid rtag)))
              (send client (list 'submit-ok rtag rid))
-             (put (put (put (put (put (put st 'waiting (q-push (get st 'waiting) req))
-                                      'waiting-fsm wfsm1)
-                                 'rtag-map rmap1)
+             (put (put (put (put (put (put (put st 'waiting (q-push (get st 'waiting) req))
+                                           'waiting-fsm wfsm1)
+                                      'rtag-map rmap1)
+                                 'rid-rtag rr1)
                             'next-rid (fx+ rid 1))
                        'next-gen gen)
                   'total-reqs (fx+ (get st 'total-reqs) 1))))))
@@ -1595,19 +1626,23 @@
               (run (get st 'running)))
          (if (has run rid)
            (let* ((req (get run rid))
-                  (_rf (release-req-fsm! (get st 'eng) req))
-                  (st0b (del-req-rtag st req))
-                  (st1 (release-req-resources st0b req (get st0b 'last-launched-step)))
+                  (fence (get st 'last-launched-step))
+                  (st0a (retire-req-fsm st req fence))
+                  (st0b (del-req-rtag st0a req))
+                  (st1 (release-req-resources st0b req fence))
                   (st2 (put (put st1 'running (del (get st1 'running) rid))
                             'run-order (remove-id (get st1 'run-order) rid))))
-             ;; If no GPU steps are in flight, sweep retired pages/slots immediately!
+             ;; If no GPU steps are in flight, sweep retired pages/slots/FSMs immediately!
              (if (fx= (len (get st2 'snaps)) 0)
                (let ((cs (get st2 'completed-step)))
-                 (sweep-retired-slots (put st2 'radix (radix-sweep-retired (get st2 'radix) cs)) cs))
+                 (sweep-retired-fsms!
+                   (sweep-retired-slots (put st2 'radix (radix-sweep-retired (get st2 'radix) cs)) cs)
+                   cs))
                st2))
-           (let* ((wfsm0 (get st 'waiting-fsm))
-                  (_rf (if (has wfsm0 rid) (c-as-fsm-release (get st 'eng) (get wfsm0 rid)) nil))
-                  (st0 (if (has wfsm0 rid) (put st 'waiting-fsm (del wfsm0 rid)) st)))
+           (let* ((st-r (del-rid-rtag st rid))
+                  (wfsm0 (get st-r 'waiting-fsm))
+                  (_rf (if (has wfsm0 rid) (c-as-fsm-release (get st-r 'eng) (get wfsm0 rid)) nil))
+                  (st0 (if (has wfsm0 rid) (put st-r 'waiting-fsm (del wfsm0 rid)) st-r)))
              (if (has (get st0 'parked-ids) rid)
                (put st0 'parked-cancelled (put (get st0 'parked-cancelled) rid t))
                (put st0 'waiting (q-cancel-id (get st0 'waiting) rid)))))))
@@ -1778,8 +1813,8 @@
                      (_d (send client (list 'done rid reason (get req 'prompt-tokens)
                                             (get req 'cached-tokens) em1 gen-ids)))
                      (fence (get st2 'last-launched-step))
-                     (_rf (release-req-fsm! eng req))
-                     (st2b (del-req-rtag st2 req))
+                     (st2a (retire-req-fsm st2 req fence))
+                     (st2b (del-req-rtag st2a req))
                      (st3 (release-req-resources st2b req fence))
                      (run1 (del (get st3 'running) rid)))
                 (put st3 'running run1))
@@ -1839,7 +1874,9 @@
                         ;; Fail cleanly & release all allocated priv-pbs (NEVER fall through with lost deltas!)
                         (let* ((st-f (fail-step-rows! st1-alloc (list (map 'rid rid)) (get st1-alloc 'last-launched-step)))
                                (cs (get st-f 'completed-step))
-                               (st-s (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)))
+                               (st-s (sweep-retired-fsms!
+                                       (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)
+                                       cs)))
                           (cons t st-s))
                         (let* ((req1 (cdr fr))
                                (tm (get req1 'temp-milli))
@@ -1855,7 +1892,9 @@
                               ;; Launch failed (GPU stream drained): fail request cleanly with intact st1-alloc!
                               (let* ((st-f (fail-step-rows! st1-alloc (list (map 'rid rid)) (get st1-alloc 'last-launched-step)))
                                      (cs (get st-f 'completed-step))
-                                     (st-s (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)))
+                                     (st-s (sweep-retired-fsms!
+                                             (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)
+                                             cs)))
                                 (cons t st-s))
                               ;; Launch succeeded: commit cleared pending-fsm-unbinds & pending-deltas
                               (let* ((st1r (put (put st1-alloc 'pending-fsm-unbinds nil)
@@ -1875,7 +1914,7 @@
                                          (st2 (harvest-spec-tokens! st-step eng slot rid 0 acc-cnt pos0))
                                          (st3 (put st2 'run-order (compact-run-order (get st2 'run-order) (get st2 'running) nil)))
                                          (rx2 (radix-sweep-retired (get st3 'radix) step-id))
-                                         (st4 (sweep-retired-slots (put st3 'radix rx2) step-id)))
+                                         (st4 (sweep-retired-fsms! (sweep-retired-slots (put st3 'radix rx2) step-id) step-id)))
                                     (cons t st4)))))))))))))))))))
 
 (def- engine-loop ((st any)) -> i64 (!io !ffi !actors)
@@ -1892,9 +1931,9 @@
            (n-flight (len snaps1)))
       (cond
         ((fx>= n-flight 2)
-         (let* ((oldest-slot (fxand (fx- (get st1 'last-launched-step) 1) 1))
-                (st2 (harvest-step! st1 oldest-slot)))
-           (engine-loop st2)))
+         (->> (fxand (fx- (get st1 'last-launched-step) 1) 1)
+           (harvest-step! st1)
+           engine-loop))
         ((fx= n-flight 1)
          (let* ((cur-slot (fxand (get st1 'last-launched-step) 1))
                 (spec-single (and (fx> (get st1 'spec-k) 0)
@@ -2058,18 +2097,31 @@
     ((equal (pvec-ref workers i) target) i)
     (t (find-worker-idx workers target (fx+ i 1) n))))
 
-;; Sweep ONLY un-dispatched ('pending) grants older than pending-ttl-ms.
-(def- broker-sweep-pending-go ((keys (list i64)) (now i64) (grants any) (loads any) (in-f i64) (in-b i64) (in-rf i64)) -> any
-  (if (null keys)
-    (list grants loads in-f in-b in-rf)
-    (let* ((k (car keys))
-           (g (get grants k))
-           (st (car (cdr (cdr (cdr g)))))
-           (exp (car (cdr (cdr (cdr (cdr g)))))))
-      (if (and (eq st 'pending) (fx> now exp))
-        (let ((r (broker-release-tag grants loads in-f in-b in-rf k)))
-          (broker-sweep-pending-go (cdr keys) now (car r) (car (cdr r)) (car (cdr (cdr r))) (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))))
-        (broker-sweep-pending-go (cdr keys) now grants loads in-f in-b in-rf)))))
+;; O(1) amortized FIFO queue for pending-grant expirations (replaces O(N^2) per-message map-keys scan!).
+(def- pq-push ((pq any) (rtag i64) (exp i64)) -> any
+  (cons (car pq) (cons (cons rtag exp) (cdr pq))))
+
+;; Sweep ONLY expired un-dispatched ('pending) grants from FIFO head in O(1) amortized per message.
+(def- broker-sweep-pending-q ((pq any) (now i64) (grants any) (loads any) (in-f i64) (in-b i64) (in-rf i64)) -> any
+  (let ((fr (car pq)))
+    (if (not (null fr))
+      (let* ((it (car fr))
+             (rtag (car it))
+             (exp (cdr it)))
+        (cond
+          ((or (not (has grants rtag))
+               (not (eq (car (cdr (cdr (cdr (get grants rtag))))) 'pending)))
+           (broker-sweep-pending-q (cons (cdr fr) (cdr pq)) now grants loads in-f in-b in-rf))
+          ((fx> now exp)
+           (let ((r (broker-release-tag grants loads in-f in-b in-rf rtag)))
+             (broker-sweep-pending-q (cons (cdr fr) (cdr pq)) now (car r) (car (cdr r))
+                                     (car (cdr (cdr r))) (car (cdr (cdr (cdr r))))
+                                     (car (cdr (cdr (cdr (cdr r))))))))
+          (t (list pq grants loads in-f in-b in-rf))))
+      (let ((bk (cdr pq)))
+        (if (null bk)
+          (list pq grants loads in-f in-b in-rf)
+          (broker-sweep-pending-q (cons (reverse bk) nil) now grants loads in-f in-b in-rf))))))
 
 (def- release-vr-fsm! ((eng-h i64) (vr any)) -> i64 !ffi
   (if (and (pairp vr) (eq (car vr) 'ok) (mapp (cdr vr)))
@@ -2084,15 +2136,19 @@
 ;;   compile jobs to workers 0..1 so workers 2..7 stay 100% free for plain traffic.
 ;; - Mediates `'tok-result` and `'tok-abort-res` so a timed-out HTTP request NEVER leaks or double-frees
 ;;   an acquired FSM cache reference (`broker-owns` vs `client-owns` exact single-owner handoff).
-(def- tok-broker-loop ((workers any) (loads any) (grants any) (next-tag i64) (in-flight i64) (in-bytes i64) (in-rf i64)
+(def- tok-broker-loop ((workers any) (loads any) (grants any) (pend-q any) (next-tag i64) (in-flight i64) (in-bytes i64) (in-rf i64)
                        (rel-cnt i64) (pending-ttl-ms i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> i64 (!io !ffi !actors)
   (let* ((msg (recv))
          (now (now-ms))
-         (sw (if (fx> in-flight 0)
-               (broker-sweep-pending-go (map-keys grants) now grants loads in-flight in-bytes in-rf)
-               (list grants loads in-flight in-bytes in-rf)))
-         (gr0 (car sw)) (ld0 (car (cdr sw))) (nf0 (car (cdr (cdr sw))))
-         (nb0 (car (cdr (cdr (cdr sw))))) (nrf0 (car (cdr (cdr (cdr (cdr sw)))))))
+         (sw (if (and (fx> in-flight 0) (or (not (null (car pend-q))) (not (null (cdr pend-q)))))
+               (broker-sweep-pending-q pend-q now grants loads in-flight in-bytes in-rf)
+               (list pend-q grants loads in-flight in-bytes in-rf)))
+         (pq0 (car sw))
+         (gr0 (car (cdr sw)))
+         (ld0 (car (cdr (cdr sw))))
+         (nf0 (car (cdr (cdr (cdr sw)))))
+         (nb0 (car (cdr (cdr (cdr (cdr sw))))))
+         (nrf0 (car (cdr (cdr (cdr (cdr (cdr sw))))))))
     (cond
       ((and (pairp msg) (eq (car msg) 'tok-acquire))
        (let* ((reply (car (cdr msg)))
@@ -2103,21 +2159,25 @@
          (cond
            ((or (fx>= nf0 256) (fx> (fx+ nb0 blen) 67108864))
             (send reply (list 'tok-busy nonce "tokenizer overloaded (limit 256 jobs / 64 MiB)"))
-            (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))
+            (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))
            (t
             (let* ((rtag (fx+ next-tag 1))
                    (nw (pvec-len workers))
                    ;; Isolate response_format jobs to workers 0..1 so workers 2..7 stay 100% free
                    ;; for plain requests even under an uncached schema flood!
-                   (wi (if (and is-rf (fx> nw 2))
-                         (find-min-load-worker ld0 1 2 0 (pvec-ref ld0 0))
-                         (if (and (not is-rf) (fx> nw 2))
-                           (find-min-load-worker ld0 3 nw 2 (pvec-ref ld0 2))
-                           (find-min-load-worker ld0 1 nw 0 (pvec-ref ld0 0)))))
+                   (wi
+                     (cond
+                       ((and is-rf (fx> nw 2))
+                        (find-min-load-worker ld0 1 2 0 (pvec-ref ld0 0)))
+                       ((and (not is-rf) (fx> nw 2))
+                        (find-min-load-worker ld0 3 nw 2 (pvec-ref ld0 2)))
+                       (t (find-min-load-worker ld0 1 nw 0 (pvec-ref ld0 0)))))
+                   (exp (fx+ now pending-ttl-ms))
                    (ld1 (pvec-set ld0 wi (fx+ (pvec-ref ld0 wi) 1)))
-                   (gr1 (put gr0 rtag (list wi blen reply 'pending (fx+ now pending-ttl-ms) is-rf))))
+                   (gr1 (put gr0 rtag (list wi blen reply 'pending exp is-rf)))
+                   (pq1 (pq-push pq0 rtag exp)))
               (send reply (list 'tok-grant nonce rtag (pvec-ref workers wi)))
-              (tok-broker-loop workers ld1 gr1 rtag (fx+ nf0 1) (fx+ nb0 blen) (if is-rf (fx+ nrf0 1) nrf0)
+              (tok-broker-loop workers ld1 gr1 pq1 rtag (fx+ nf0 1) (fx+ nb0 blen) (if is-rf (fx+ nrf0 1) nrf0)
                                rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id))))))
       ((and (pairp msg) (eq (car msg) 'tok-dispatched))
        (let* ((reply (car (cdr msg)))
@@ -2127,19 +2187,19 @@
            (let* ((g (get gr0 rtag))
                   (g1 (list (car g) (car (cdr g)) (car (cdr (cdr g))) 'dispatched 0 (car (cdr (cdr (cdr (cdr (cdr g)))))))))
              (send reply (list 'tok-disp-ok nonce rtag))
-             (tok-broker-loop workers ld0 (put gr0 rtag g1) next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
+             (tok-broker-loop workers ld0 (put gr0 rtag g1) pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
                               eng-h tok arch max-ctx model-id))
            (progn
              (send reply (list 'tok-disp-expired nonce rtag))
-             (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
+             (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
       ((and (pairp msg) (eq (car msg) 'tok-stats))
        (let ((reply (car (cdr msg))))
          (send reply (list 'tok-stats-ok nf0 nb0 nrf0 rel-cnt))
-         (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
+         (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
       ((and (pairp msg) (eq (car msg) 'tok-cancel-wait))
        (let* ((cpid (car (cdr msg)))
               (r (broker-cancel-pending-go (map-keys gr0) cpid gr0 ld0 nf0 nb0 nrf0)))
-         (tok-broker-loop workers (car (cdr r)) (car r) next-tag (car (cdr (cdr r)))
+         (tok-broker-loop workers (car (cdr r)) (car r) pq0 next-tag (car (cdr (cdr r)))
                           (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
                           rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
       ((and (pairp msg) (eq (car msg) 'tok-abort-res))
@@ -2149,11 +2209,11 @@
            (let* ((g (get gr0 rtag))
                   (g1 (list (car g) (car (cdr g)) (car (cdr (cdr g))) 'aborted 0 (car (cdr (cdr (cdr (cdr (cdr g)))))))))
              (send reply (list 'tok-abort-ack rtag 'broker-owns))
-             (tok-broker-loop workers ld0 (put gr0 rtag g1) next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
+             (tok-broker-loop workers ld0 (put gr0 rtag g1) pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
                               eng-h tok arch max-ctx model-id))
            (progn
              (send reply (list 'tok-abort-ack rtag 'client-owns))
-             (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
+             (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms
                               eng-h tok arch max-ctx model-id)))))
       ((and (pairp msg) (eq (car msg) 'tok-result))
        (let* ((rtag (car (cdr msg)))
@@ -2163,32 +2223,32 @@
               (r (broker-release-tag gr0 ld0 nf0 nb0 nrf0 rtag))
               (drel (if aborted-p (release-vr-fsm! eng-h vr) 0)))
          (if aborted-p nil (send reply (list 'tok-res rtag vr)))
-         (tok-broker-loop workers (car (cdr r)) (car r) next-tag (car (cdr (cdr r)))
+         (tok-broker-loop workers (car (cdr r)) (car r) pq0 next-tag (car (cdr (cdr r)))
                           (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
                           (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
       ((and (pairp msg) (eq (car msg) 'tok-release-fsm))
        (let* ((fsid (car (cdr msg)))
               (drel (if (fx>= fsid 0) (progn (if (fx!= eng-h 0) (c-as-fsm-release eng-h fsid) nil) 1) 0)))
-         (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
+         (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 (fx+ rel-cnt drel) pending-ttl-ms eng-h tok arch max-ctx model-id)))
       ((and (pairp msg) (eq (car msg) 'tok-done))
        (let* ((rtag (car (cdr msg)))
               (r (broker-release-tag gr0 ld0 nf0 nb0 nrf0 rtag)))
-         (tok-broker-loop workers (car (cdr r)) (car r) next-tag (car (cdr (cdr r)))
+         (tok-broker-loop workers (car (cdr r)) (car r) pq0 next-tag (car (cdr (cdr r)))
                           (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
                           rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))
       ((and (pairp msg) (eq (car msg) 'down))
        (let* ((dpid (car (cdr msg)))
               (wi (find-worker-idx workers dpid 0 (pvec-len workers))))
          (if (fx< wi 0)
-           (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)
+           (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)
            (let* ((r (broker-reclaim-worker-go (map-keys gr0) wi gr0 ld0 nf0 nb0 nrf0))
                   (bself (self))
                   (np (spawn (lambda () (tok-worker-loop bself wi eng-h tok arch max-ctx model-id)) nil)))
              (monitor np)
-             (tok-broker-loop (pvec-set workers wi np) (car (cdr r)) (car r) next-tag
+             (tok-broker-loop (pvec-set workers wi np) (car (cdr r)) (car r) pq0 next-tag
                               (car (cdr (cdr r))) (car (cdr (cdr (cdr r)))) (car (cdr (cdr (cdr (cdr r)))))
                               rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
-      (t (tok-broker-loop workers ld0 gr0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
+      (t (tok-broker-loop workers ld0 gr0 pq0 next-tag nf0 nb0 nrf0 rel-cnt pending-ttl-ms eng-h tok arch max-ctx model-id)))))
 
 (def- tok-worker-loop ((broker pid) (wi i64) (eng-h i64) (tok any) (arch i64) (max-ctx i64) (model-id str)) -> i64 (!io !ffi !actors)
   (let ((msg (recv)))
@@ -2221,7 +2281,7 @@
   (spawn (lambda ()
            (let* ((bself (self))
                   (workers (spawn-tok-pool-mon-go bself 0 n eng-h tok arch max-ctx model-id (pvec-empty))))
-             (tok-broker-loop workers (make-zero-pvec n (pvec-empty)) (map) 0 0 0 0 0 pending-ttl-ms
+             (tok-broker-loop workers (make-zero-pvec n (pvec-empty)) (map) (cons nil nil) 0 0 0 0 0 pending-ttl-ms
                               eng-h tok arch max-ctx model-id)))
          nil))
 
@@ -2293,63 +2353,65 @@
                                                         (progn
                                                           ;; Test 4: RF lane isolation (workers 0..1 != plain workers 2..3) + timeout ownership (`broker-owns` & `client-owns`)
                                                           (send b (list 'tok-acquire me 401 100 t))
-                                                          (let ((g41 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 401) (cons t0 wp)) ((:after 1000) (cons -1 me)))))
-                                                            (let ((r1 (car g41)) (w1 (cdr g41)))
-                                                              (send b (list 'tok-dispatched me 401 r1))
-                                                              (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 401) (fx= t0 r1)) 'ok) ((:after 1000) 'tmo))
-                                                              (send b (list 'tok-acquire me 402 100 t))
-                                                              (let ((g42 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 402) (cons t0 wp)) ((:after 1000) (cons -1 me)))))
-                                                                (let ((r2 (car g42)) (w2 (cdr g42)))
-                                                                  (send b (list 'tok-dispatched me 402 r2))
-                                                                  (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 402) (fx= t0 r2)) 'ok) ((:after 1000) 'tmo))
-                                                                  ;; Plain request MUST route to isolated non-RF worker (distinct from w1 and w2!)
-                                                                  (send b (list 'tok-acquire me 403 100 nil))
-                                                                  (let ((g43 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 403) (cons t0 wp)) ((:after 1000) (cons -1 me)))))
-                                                                    (let ((r3 (car g43)) (w3 (cdr g43)))
-                                                                      (send b (list 'tok-done r3))
-                                                                      (if (or (equal w3 w1) (equal w3 w2))
-                                                                        (progn (print "[selftest-broker FAIL] plain request collided with RF lane") 1)
-                                                                        (progn
-                                                                          ;; Case 4a: client aborts BEFORE worker delivers -> broker-owns (releases FSM directly)
-                                                                          (send b (list 'tok-abort-res r1 me))
-                                                                          (let ((c4a (await-tok-abort-cleanup b r1)))
-                                                                            (send b (list 'tok-result r1 me (cons 'ok (map 'fsm-sid 0))))
-                                                                            ;; Case 4b: worker delivers BEFORE client aborts -> client-owns (drains & releases FSM!)
-                                                                            (send b (list 'tok-result r2 me (cons 'ok (map 'fsm-sid 1))))
-                                                                            (send b (list 'tok-abort-res r2 me))
-                                                                            (let ((c4b (await-tok-abort-cleanup b r2)))
-                                                                              ;; Drain any trailing tok-abort-ack if tok-res matched first
-                                                                              (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 r2) 0) ((:after 50) 0))
-                                                                              (send b (list 'tok-stats me))
-                                                                              (let ((s4 (recv-match ((list 'tok-stats-ok f0 b0 rf0 rc0) (list f0 b0 rf0 rc0)) ((:after 1000) (list -1 -1 -1 -1)))))
-                                                                                ;; Case 4c: worker deadline-expired (`tok-result 'tmo`) before client abort -> immediate return, 0 hang, 0 extra release
-                                                                                (send b (list 'tok-acquire me 404 100 nil))
-                                                                                (let* ((g44 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 404) t0) ((:after 1000) -1)))
-                                                                                       (_d44 (send b (list 'tok-dispatched me 404 g44)))
-                                                                                       (_a44 (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 404) (fx= t0 g44)) 'ok) ((:after 1000) 'tmo)))
-                                                                                       (_t44 (send b (list 'tok-result g44 me (cons 'tmo "expired"))))
-                                                                                       (_ab44 (send b (list 'tok-abort-res g44 me)))
-                                                                                       (c4c (await-tok-abort-cleanup b g44))
-                                                                                       (_dr44 (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 g44) 0) ((:after 50) 0)))
-                                                                                       ;; Case 4d: grant removed without result (`tok-done`) before client abort -> non-blocking (:after 0) returns 0 with 0 hang!
-                                                                                       (_q45 (send b (list 'tok-acquire me 405 100 nil)))
-                                                                                       (g45 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 405) t0) ((:after 1000) -1)))
-                                                                                       (_d45 (send b (list 'tok-dispatched me 405 g45)))
-                                                                                       (_a45 (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 405) (fx= t0 g45)) 'ok) ((:after 1000) 'tmo)))
-                                                                                       (_dn45 (send b (list 'tok-done g45)))
-                                                                                       (_ab45 (send b (list 'tok-abort-res g45 me)))
-                                                                                       (c4d (await-tok-abort-cleanup b g45))
-                                                                                       ;; Case 4e: exact top-level `req-has-response-format?` classifier (4 cases)
-                                                                                       (rf-ok (and (not (req-has-response-format? "{\"prompt\":\"hello\"}"))
-                                                                                                   (not (req-has-response-format? "{\"messages\":[{\"role\":\"user\",\"content\":\"explain response_format and caf\\u00e9\"}]}"))
-                                                                                                   (req-has-response-format? "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"json_schema\"}}")
-                                                                                                   (req-has-response-format? "{\"prompt\":\"hi\",\"response\\u005fformat\":{\"type\":\"json_schema\"}}"))))
-                                                                                  (if (or (fx!= c4a 0) (fx!= c4b 1) (fx!= c4c 0) (fx!= c4d 0) (not rf-ok)
-                                                                                          (fx!= (car s4) 0) (fx!= (car (cdr s4)) 0)
-                                                                                          (fx!= (car (cdr (cdr s4))) 0)
-                                                                                          (fx!= (car (cdr (cdr (cdr s4)))) 2))
-                                                                                    (progn (print (cat "[selftest-broker FAIL] ownership/rf mismatch s4=" (str s4) " rf=" (str rf-ok))) 1)
-                                                                                    (progn (print "[selftest-broker PASS] pending-expiry=rejected dispatched-persist=1/2000B done-release=0/0B late-ack-cleanup=0/0B rf-lane-isolated=2 rf-classifier=4/4 ownership=broker+client+tmo+nores(rel=2/2)") 0)))))))))))))))))))))))))))))))))))))))))))
+                                                          (let* ((g41 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 401) (cons t0 wp)) ((:after 1000) (cons -1 me))))
+                                                                 (r1 (car g41))
+                                                                 (w1 (cdr g41)))
+                                                            (send b (list 'tok-dispatched me 401 r1))
+                                                            (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 401) (fx= t0 r1)) 'ok) ((:after 1000) 'tmo))
+                                                            (send b (list 'tok-acquire me 402 100 t))
+                                                            (let* ((g42 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 402) (cons t0 wp)) ((:after 1000) (cons -1 me))))
+                                                                   (r2 (car g42))
+                                                                   (w2 (cdr g42)))
+                                                              (send b (list 'tok-dispatched me 402 r2))
+                                                              (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 402) (fx= t0 r2)) 'ok) ((:after 1000) 'tmo))
+                                                              ;; Plain request MUST route to isolated non-RF worker (distinct from w1 and w2!)
+                                                              (send b (list 'tok-acquire me 403 100 nil))
+                                                              (let* ((g43 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 403) (cons t0 wp)) ((:after 1000) (cons -1 me))))
+                                                                     (r3 (car g43))
+                                                                     (w3 (cdr g43)))
+                                                                (send b (list 'tok-done r3))
+                                                                (if (or (equal w3 w1) (equal w3 w2))
+                                                                  (progn (print "[selftest-broker FAIL] plain request collided with RF lane") 1)
+                                                                  (progn
+                                                                    ;; Case 4a: client aborts BEFORE worker delivers -> broker-owns (releases FSM directly)
+                                                                    (send b (list 'tok-abort-res r1 me))
+                                                                    (let ((c4a (await-tok-abort-cleanup b r1)))
+                                                                      (send b (list 'tok-result r1 me (cons 'ok (map 'fsm-sid 0))))
+                                                                      ;; Case 4b: worker delivers BEFORE client aborts -> client-owns (drains & releases FSM + consumes trailing ack!)
+                                                                      (send b (list 'tok-result r2 me (cons 'ok (map 'fsm-sid 1))))
+                                                                      (send b (list 'tok-abort-res r2 me))
+                                                                      (let ((c4b (await-tok-abort-cleanup b r2))
+                                                                            (leak4b (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 r2) 1) ((:after 20) 0))))
+                                                                        (send b (list 'tok-stats me))
+                                                                        (let ((s4 (recv-match ((list 'tok-stats-ok f0 b0 rf0 rc0) (list f0 b0 rf0 rc0)) ((:after 1000) (list -1 -1 -1 -1)))))
+                                                                          ;; Case 4c: worker deadline-expired (`tok-result 'tmo`) before client abort -> immediate return, 0 hang, 0 extra release, 0 orphan ack
+                                                                          (send b (list 'tok-acquire me 404 100 nil))
+                                                                          (let* ((g44 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 404) t0) ((:after 1000) -1)))
+                                                                                 (_d44 (send b (list 'tok-dispatched me 404 g44)))
+                                                                                 (_a44 (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 404) (fx= t0 g44)) 'ok) ((:after 1000) 'tmo)))
+                                                                                 (_t44 (send b (list 'tok-result g44 me (cons 'tmo "expired"))))
+                                                                                 (_ab44 (send b (list 'tok-abort-res g44 me)))
+                                                                                 (c4c (await-tok-abort-cleanup b g44))
+                                                                                 (leak4c (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 g44) 1) ((:after 20) 0)))
+                                                                                 ;; Case 4d: grant removed without result (`tok-done`) before client abort -> non-blocking (:after 0) returns 0 with 0 hang!
+                                                                                 (_q45 (send b (list 'tok-acquire me 405 100 nil)))
+                                                                                 (g45 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 405) t0) ((:after 1000) -1)))
+                                                                                 (_d45 (send b (list 'tok-dispatched me 405 g45)))
+                                                                                 (_a45 (recv-match ((list 'tok-disp-ok n0 t0) :when (and (fx= n0 405) (fx= t0 g45)) 'ok) ((:after 1000) 'tmo)))
+                                                                                 (_dn45 (send b (list 'tok-done g45)))
+                                                                                 (_ab45 (send b (list 'tok-abort-res g45 me)))
+                                                                                 (c4d (await-tok-abort-cleanup b g45))
+                                                                                 ;; Case 4e: exact top-level `req-has-response-format?` classifier (4 cases)
+                                                                                 (rf-ok (and (not (req-has-response-format? "{\"prompt\":\"hello\"}"))
+                                                                                             (not (req-has-response-format? "{\"messages\":[{\"role\":\"user\",\"content\":\"explain response_format and caf\\u00e9\"}]}"))
+                                                                                             (req-has-response-format? "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"json_schema\"}}")
+                                                                                             (req-has-response-format? "{\"prompt\":\"hi\",\"response\\u005fformat\":{\"type\":\"json_schema\"}}"))))
+                                                                            (if (or (fx!= c4a 0) (fx!= c4b 1) (fx!= leak4b 0) (fx!= c4c 0) (fx!= leak4c 0) (fx!= c4d 0) (not rf-ok)
+                                                                                    (fx!= (car s4) 0) (fx!= (car (cdr s4)) 0)
+                                                                                    (fx!= (car (cdr (cdr s4))) 0)
+                                                                                    (fx!= (car (cdr (cdr (cdr s4)))) 2))
+                                                                              (progn (print (cat "[selftest-broker FAIL] ownership/rf mismatch s4=" (str s4) " rf=" (str rf-ok) " leak=" (str (fx+ leak4b leak4c)))) 1)
+                                                                              (progn (print "[selftest-broker PASS] pending-expiry=rejected dispatched-persist=1/2000B done-release=0/0B late-ack-cleanup=0/0B rf-lane-isolated=2 rf-classifier=4/4 ownership=broker+client+tmo+nores(rel=2/2,orphan=0)") 0))))))))))))))))))))))))))))))))))))))))
 
 (def- release-tok-vr! ((tok-broker pid) (vr any)) -> i64 !actors
   (if (and (pairp vr) (eq (car vr) 'ok) (mapp (cdr vr)))
@@ -2374,7 +2436,11 @@
 (def- await-tok-abort-cleanup ((tok-broker pid) (rtag i64)) -> i64 !actors
   (recv-match
     ((list 'tok-res t0 res) :when (fx= t0 rtag)
-     (release-tok-vr! tok-broker res))
+     (let ((rel (release-tok-vr! tok-broker res)))
+       ;; Always consume the matching tok-abort-ack so keep-alive HTTP actors never leak mailbox frames.
+       (recv-match
+         ((list 'tok-abort-ack t1 _ow) :when (fx= t1 rtag) rel)
+         ((:after 5000) rel))))
     ((list 'tok-abort-ack t0 ow) :when (fx= t0 rtag)
      (if (eq ow 'client-owns)
        (recv-match
@@ -2660,9 +2726,11 @@
                                         'cold-leaders (map)
                                         'cold-parked (map) 'parked-ids (map) 'parked-cancelled (map) 'parked-cnt 0
                                         'cold-overflow-defers 0 'cold-bypass-admits 0
-                                        'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map) 'running (map) 'run-order nil
+                                        'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map) 'rid-rtag (map)
+                                        'running (map) 'run-order nil
                                         'free-slots (build-slot-list (fx- max-seqs 1) nil)
                                         'retired-slots nil
+                                        'retired-fsms nil
                                         'pending-fsm-unbinds nil
                                         'snaps (map) 'last-launched-step 0 'completed-step 0
                                         'preempt-cooldown nil

@@ -313,7 +313,7 @@ struct JParser {
                         v.i = (int64_t)iv;
                         v.is_int_lit = (errno == 0 && iep == ns.c_str() + ns.size());
                     } else {
-                        v.i = (int64_t)dv;
+                        v.i = (dv >= -9223372036854775808.0 && dv < 9223372036854775808.0) ? (int64_t)dv : 0;
                         v.is_int_lit = false;
                     }
                     ok = true;
@@ -413,13 +413,32 @@ struct VocabTrie {
         int16_t u2b[512];
         build_unicode_to_byte(u2b);
 
-        /* Fast targeted scan of `"vocab":{...}` inside tokenizer.json to avoid full AST overhead! */
-        size_t mpos = raw.find("\"model\"");
-        if (mpos == std::string::npos) mpos = 0;
-        size_t vpos = raw.find("\"vocab\"", mpos);
-        if (vpos == std::string::npos) return false;
-        size_t brace = raw.find('{', vpos);
+        /* Fast targeted scan of `"vocab":{...}` as a JSON key inside `"model"` (avoids matching string values!). */
+        auto find_obj_key_brace = [&](size_t start, const char* key) -> size_t {
+            size_t klen = strlen(key);
+            size_t pos = start;
+            while ((pos = raw.find(key, pos)) != std::string::npos) {
+                size_t p = pos + klen;
+                while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r')) ++p;
+                if (p < raw.size() && raw[p] == ':') {
+                    ++p;
+                    while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\n' || raw[p] == '\r')) ++p;
+                    if (p < raw.size() && raw[p] == '{') return p;
+                }
+                pos += klen;
+            }
+            return std::string::npos;
+        };
+        size_t mbrace = find_obj_key_brace(0, "\"model\"");
+        size_t brace = find_obj_key_brace(mbrace == std::string::npos ? 0 : mbrace, "\"vocab\"");
         if (brace == std::string::npos) return false;
+
+        auto is_eos_tid = [&](int32_t t) -> bool {
+            for (int ei = 0; ei < num_eos; ++ei) {
+                if (eos_ids[ei] == t) return true;
+            }
+            return false;
+        };
 
         JParser jp{raw.data() + brace + 1, raw.data() + raw.size(), 0};
         std::string key, decoded;
@@ -435,7 +454,8 @@ struct VocabTrie {
             long tid = strtol(jp.p, &next_p, 10);
             if (next_p == jp.p) return false;
             jp.p = next_p;
-            if (tid >= 0 && tid < V) {
+            /* Never insert EOS tokens into the text byte-trie: EOS is allowed ONLY at accepting states -> DONE! */
+            if (tid >= 0 && tid < V && !is_eos_tid((int32_t)tid)) {
                 if (decode_byte_level_token(key, u2b, decoded)) {
                     tok_bytes[tid] = decoded;
                     int32_t cur = 0;
@@ -1229,7 +1249,12 @@ struct FsmManager {
 
     bool init(const std::string& model_dir, int32_t vocab_size, const int32_t* eos_ids, int32_t num_eos) {
         if (cudaMalloc(&d_tables, AS_FSM_MAX_SCHEMAS * sizeof(AsFsmGpuTable)) != cudaSuccess) return false;
-        cudaMemset(d_tables, 0, AS_FSM_MAX_SCHEMAS * sizeof(AsFsmGpuTable));
+        if (cudaMemset(d_tables, 0, AS_FSM_MAX_SCHEMAS * sizeof(AsFsmGpuTable)) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            cudaFree(d_tables);
+            d_tables = nullptr;
+            return false;
+        }
         trie_ready = trie.load_from_tokenizer_json(model_dir, vocab_size, eos_ids, num_eos);
         return trie_ready;
     }
@@ -1282,6 +1307,7 @@ struct FsmManager {
         slots[victim].valid = false;
         AsFsmGpuTable zero_gt{nullptr, nullptr, 0, 0, 0, 0};
         cudaMemcpy(d_tables + victim, &zero_gt, sizeof(AsFsmGpuTable), cudaMemcpyHostToDevice);
+        cudaStreamSynchronize(nullptr);
         return victim;
     }
 
@@ -1516,17 +1542,33 @@ struct FsmManager {
                 record_neg_locked(cache_key);
                 return -5;
             }
+            /* Compact table to ONLY token-live states so zero all-dead bitmask rows ever exist on GPU! */
+            std::vector<int16_t> tok_remap(S, AS_FSM_STATE_DEAD);
+            int32_t live_S = 0;
             for (int32_t s = 0; s < S; ++s) {
-                uint32_t* mrow = h_mask.data() + (size_t)s * mw;
-                int16_t*  nrow = h_next.data() + (size_t)s * V;
+                if (tok_live[s]) tok_remap[s] = (int16_t)(live_S++);
+            }
+            int32_t live_start = tok_remap[dfa.start_state];
+            std::vector<uint32_t> c_mask((size_t)live_S * mw, 0u);
+            std::vector<int16_t>  c_next((size_t)live_S * V, AS_FSM_STATE_DEAD);
+            for (int32_t s = 0; s < S; ++s) {
+                int16_t ns_id = tok_remap[s];
+                if (ns_id < 0) continue;
+                uint32_t* dst_m = c_mask.data() + (size_t)ns_id * mw;
+                int16_t*  dst_n = c_next.data() + (size_t)ns_id * V;
+                const int16_t* src_n = h_next.data() + (size_t)s * V;
                 for (int32_t t = 0; t < V; ++t) {
-                    int16_t ns = nrow[t];
-                    if (ns >= 0 && (ns >= S || !tok_live[ns])) {
-                        nrow[t] = AS_FSM_STATE_DEAD;
-                        mrow[t >> 5] &= ~(1u << (t & 31));
+                    int16_t dst_st = src_n[t];
+                    if (dst_st == AS_FSM_STATE_DONE) {
+                        dst_n[t] = AS_FSM_STATE_DONE;
+                        dst_m[t >> 5] |= (1u << (t & 31));
+                    } else if (dst_st >= 0 && dst_st < S && tok_remap[dst_st] >= 0) {
+                        dst_n[t] = tok_remap[dst_st];
+                        dst_m[t >> 5] |= (1u << (t & 31));
                     }
                 }
             }
+            size_t live_bytes = (size_t)live_S * mw * sizeof(uint32_t) + (size_t)live_S * V * sizeof(int16_t);
 
             /* Lock to install into cache with LRU slot & GPU byte budget enforcement */
             std::lock_guard<std::mutex> lk(mu);
@@ -1538,7 +1580,7 @@ struct FsmManager {
                 return sid;
             }
 
-            while (total_gpu_bytes + need_bytes > AS_FSM_MAX_CACHE_BYTES) {
+            while (total_gpu_bytes + live_bytes > AS_FSM_MAX_CACHE_BYTES) {
                 if (evict_one_lru_locked() < 0) return -2;
             }
             int32_t sid = -1;
@@ -1550,16 +1592,17 @@ struct FsmManager {
 
             uint32_t* d_bm = nullptr;
             int16_t*  d_nx = nullptr;
-            if (cudaMalloc(&d_bm, (size_t)S * mw * sizeof(uint32_t)) != cudaSuccess) return -6;
-            if (cudaMalloc(&d_nx, (size_t)S * V * sizeof(int16_t)) != cudaSuccess) {
+            if (cudaMalloc(&d_bm, (size_t)live_S * mw * sizeof(uint32_t)) != cudaSuccess) return -6;
+            if (cudaMalloc(&d_nx, (size_t)live_S * V * sizeof(int16_t)) != cudaSuccess) {
                 cudaFree(d_bm); return -6;
             }
-            if (cudaMemcpy(d_bm, h_mask.data(), (size_t)S * mw * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaMemcpy(d_nx, h_next.data(), (size_t)S * V * sizeof(int16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (cudaMemcpy(d_bm, c_mask.data(), (size_t)live_S * mw * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_nx, c_next.data(), (size_t)live_S * V * sizeof(int16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
                 cudaFree(d_bm); cudaFree(d_nx); return -7;
             }
-            AsFsmGpuTable gt{d_bm, d_nx, S, mw, dfa.start_state, 0};
-            if (cudaMemcpy(d_tables + sid, &gt, sizeof(AsFsmGpuTable), cudaMemcpyHostToDevice) != cudaSuccess) {
+            AsFsmGpuTable gt{d_bm, d_nx, live_S, mw, live_start, 0};
+            if (cudaMemcpy(d_tables + sid, &gt, sizeof(AsFsmGpuTable), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaStreamSynchronize(nullptr) != cudaSuccess) {
                 cudaFree(d_bm); cudaFree(d_nx); return -7;
             }
 
@@ -1568,14 +1611,14 @@ struct FsmManager {
             cs.key = cache_key;
             cs.d_bitmask = d_bm;
             cs.d_next_state = d_nx;
-            cs.num_states = S;
+            cs.num_states = live_S;
             cs.mask_words = mw;
-            cs.start_state = dfa.start_state;
+            cs.start_state = live_start;
             cs.refcount = add_ref ? 1 : 0;
             cs.last_used = ++clock_tick;
-            cs.gpu_bytes = need_bytes;
-            cs.h_next_state = std::move(h_next);
-            total_gpu_bytes += need_bytes;
+            cs.gpu_bytes = live_bytes;
+            cs.h_next_state = std::move(c_next);
+            total_gpu_bytes += live_bytes;
             cache[cache_key] = sid;
             return sid;
         } catch (...) {
