@@ -1370,7 +1370,8 @@
 (def- xa-acr-x64-append-hw-leaves (base rt-mod)
   (let* ((rt-names (xa-air-rt-fn-names-map (xa-air-mod-funcs rt-mod) (map)))
          (b1 (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
-         (b2 (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast b1 (xa-rt-ecc-x64-ir)) b1))
+         (b1b (if (xa-rt-aes256-cbc-needed-p rt-names) (xa-append-fast b1 (xa-rt-aes256-cbc-x64-ir)) b1))
+         (b2 (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast b1b (xa-rt-ecc-x64-ir)) b1b))
          (b3 (if (xa-rt-modexp-needed-p rt-names) (xa-append-fast b2 (xa-rt-modexp-x64-ir)) b2)))
     (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast b3 (xa-rt-ffi-bmi2-x64-ir)) b3)))
 
