@@ -2204,7 +2204,7 @@
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (hit (and (pairp as) (pairp (cdr as))
                      (or (and (equal op "l.sar") (equal (nth 0 as) (xa-air-vop vbits)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
-                              (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (numberp k) (not (f64p k)) (fx>= k 3) (fx<= k 63))))
+                              (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))
                          (and (equal op "l.and") (equal (nth 0 as) (xa-air-vop vbits)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                               (let ((m (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-opt-kb-word-p m) (= (mod m 8) 0))))
                          (and (or (equal op "l.add") (equal op "l.sub"))
