@@ -874,7 +874,9 @@
          (dl (if direct-p (get (get fx "loc") dn) tb))
          (imm-p (xa-be-wasm-alloc-imm-p op-n))
          (in-lp (let ((ilb (get fx "in-loop-blks"))) (and (not (null ilb)) (not (null (get ilb bi))))))
-         (out-alloc-p (or (get fx "fn-compact") (get fx "rt-p") (and (not (xa-be-wasm-o mc "compact")) (not (and (xa-be-wasm-o mc "o2") in-lp)))))
+         (cold-b (let ((scfg (get fx "scfg")))
+                   (and (not (null scfg)) (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold"))))
+         (out-alloc-p (or cold-b (get fx "fn-compact") (get fx "rt-p") (and (not (xa-be-wasm-o mc "compact")) (not (and (xa-be-wasm-o mc "o2") in-lp)))))
          (try-info (if out-alloc-p (xa-be-wasm-fn-info "__wasm_try_alloc" mc) nil))
          (hdr-info (if out-alloc-p (xa-be-wasm-fn-info "__wasm_alloc_hdr" mc) nil))
          (slow-idx (nth 0 (xa-be-wasm-fn-info "rt_alloc_slow" mc))))
@@ -2724,13 +2726,15 @@
 
 ;; Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`.
 (def- xa-be-wasm-icf-fn-key (f self-idx icf-m)
-  (let* ((tidx (nth 0 f)) (locs (nth 1 f))
+  (let* ((tidx (nth 0 f))
+         (locs (nth 1 f))
          (a0 (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb tidx nil)) nil))
          (a1 (cons (bytes-byte 254) a0))
-         (a2 (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb (xa-obj-wasm-len locs) nil)) a1))
-         (a3 (cons (bytes-byte 254) (xa-be-wasm-icf-push-uleb locs a2)))
-         (a4 (xa-be-wasm-icf-body-chunks (nth 2 f) self-idx (nth 4 f) icf-m a3)))
-    (bytes-concat (reverse a4))))
+         (a2 (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb (xa-obj-wasm-len locs) nil)) a1)))
+    (->> (cons (bytes-byte 254) (xa-be-wasm-icf-push-uleb locs a2))
+      (xa-be-wasm-icf-body-chunks (nth 2 f) self-idx (nth 4 f) icf-m)
+      reverse
+      bytes-concat)))
 
 ;; Seed `seen-k` with exported functions so non-exported functions can fold into exports while exports stay distinct.
 (def- xa-be-wasm-icf-seed-exps (fs i seen exp-m icf-prev seen-k)
@@ -2918,5 +2922,4 @@
                    (let ((rv (xa-be-wasm-op (nth (fx- (xa-list-len rest) 1) rest) (xa-be-wasm-mem-vt mty) nil fx (cadr ar) (car ar))))
                      (cons (xa-be-wasm-store-ty-o mty (nth 3 ar) (car rv)) (cdr rv))))))
         (list (car rf) (cdr rf) (nth 2 ar))))))
-
 
