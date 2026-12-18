@@ -13,9 +13,9 @@
     otel-sync-provider-start otel-sync-provider-start-with-cap
     otel-set-sampler otel-stats otel-force-flush otel-force-flush-raw
     otel-wasm-staging-new otel-wasm-take-batch otel-wasm-flush-to-staging
-    otel-shutdown otel-sync-release
+    otel-shutdown otel-shutdown-raw otel-sync-release
     otel-start-batch-processor otel-actor-force-flush otel-actor-set-sampler otel-actor-shutdown
-    otel-http-opts-from-config otel-http-export
+    otel-http-opts-from-config otel-http-opts-from-config-pinned otel-http-export
     otel-http-sync-provider-start otel-http-batch-processor-start
     otel-unix-frame-encode otel-unix-frame-decode otel-unix-export-raw otel-unix-export-line
     otel-unix-raw-sync-provider-start otel-unix-sync-provider-start otel-unix-batch-processor-start)
@@ -76,10 +76,13 @@
   (def otel-wasm-staging-new () -> OtelWasmStaging (osdk/otel-wasm-staging-new))
   (def otel-wasm-take-batch ((stg OtelWasmStaging)) -> (pair (? str) OtelWasmStaging) (osdk/otel-wasm-take-batch stg))
   (def (otel-wasm-flush-to-staging !s) ((p (SyncTracerProvider !s)) (stg OtelWasmStaging) (tmo i64))
-                                       -> (res/Result (pair FlushStats OtelWasmStaging) str) (!trace !io)
+                                       -> (pair OtelWasmStaging (res/Result FlushStats str)) (!trace !io)
     (osdk/otel-wasm-flush-to-staging p stg tmo))
   (def (otel-shutdown !e) ((p (SyncTracerProvider !e)) (tmo i64)) -> (res/Result ShutdownStats str) (!trace !io !e)
     (osdk/otel-shutdown p tmo))
+  (def (otel-shutdown-raw !e !s) ((p (SyncTracerProvider !s)) (rs (OtelRawSink !e)) (tmo i64))
+                                 -> (res/Result ShutdownStats str) (!trace !io !e)
+    (osdk/otel-shutdown-raw p rs tmo))
   (def (otel-sync-release !e) ((p (SyncTracerProvider !e))) -> (res/Result bool str) (!trace !io)
     (osdk/otel-sync-release p))
   (def (otel-start-batch-processor !e)
@@ -97,6 +100,8 @@
   ;; Re-exported OTLP/HTTP and AF_UNIX exporters.
   (def otel-http-opts-from-config ((cfg OtelConfig) (sig str)) -> (res/Result OtelHttpOpts str)
     (ohttp/otel-http-opts-from-config cfg sig))
+  (def otel-http-opts-from-config-pinned ((cfg OtelConfig) (sig str) (pin str)) -> (res/Result OtelHttpOpts str)
+    (ohttp/otel-http-opts-from-config-pinned cfg sig pin))
   (def otel-http-export ((opts OtelHttpOpts) (payload str)) -> (res/Result bool str) (!io !fs-ro !actors !try)
     (ohttp/otel-http-export opts payload))
   (def otel-http-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
@@ -111,18 +116,18 @@
     (ohttp/otel-http-batch-processor-start r sc u fmt ms mb d opts))
   (def otel-unix-frame-encode ((p str) (mb i64)) -> (res/Result str str) (oux/otel-unix-frame-encode p mb))
   (def otel-unix-frame-decode ((b str) (mb i64)) -> (res/Result (pair str str) str) (oux/otel-unix-frame-decode b mb))
-  (def otel-unix-export-raw ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!net !try)
+  (def otel-unix-export-raw ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!io !net !try)
     (oux/otel-unix-export-raw sp p tmo))
-  (def otel-unix-export-line ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!net !try)
+  (def otel-unix-export-line ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!io !net !try)
     (oux/otel-unix-export-line sp p tmo))
   (def otel-unix-raw-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
                                           (ms i64) (mb i64) (sp str) (tmo i64))
-                                         -> (res/Result (SyncTracerProvider (!net !try)) str)
+                                         -> (res/Result (SyncTracerProvider (!io !net !try)) str)
                                          (!trace !io !net !try)
     (oux/otel-unix-raw-sync-provider-start r sc u fmt ms mb sp tmo))
   (def otel-unix-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
                                       (ms i64) (mb i64) (sp str) (tmo i64))
-                                     -> (res/Result (SyncTracerProvider (!net !try)) str)
+                                     -> (res/Result (SyncTracerProvider (!io !net !try)) str)
                                      (!trace !io !net !try)
     (oux/otel-unix-sync-provider-start r sc u fmt ms mb sp tmo))
   (def otel-unix-batch-processor-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
