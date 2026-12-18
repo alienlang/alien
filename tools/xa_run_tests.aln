@@ -2058,7 +2058,9 @@
     (xrt-mk-job 'temp-cmd "o1-mv-leaf-abi-r4" ""
       (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "ra-coalesce-loop-spills" ""
-      (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))))
+      (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "wasm32-f64x2-untagged-iv" ""
+      (vec repo need-cd "wuiv" (xrt-aln-script repo "tests/compiler/wasm32_f64x2_untagged_iv_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
