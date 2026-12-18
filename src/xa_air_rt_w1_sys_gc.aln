@@ -277,7 +277,11 @@
                 (progn
                   (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1)) (set! new_abase ($x6 ent 0))
                   (break))))))
-        (if (< depth orig_depth) (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0))
+        (if (< depth orig_depth)
+          (progn
+            (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0)
+            (impl (wasm32 (progn))
+              (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))))
         (tc-store arena-depth depth) (tc-store arena-base new_abase)
         (if (and (< depth orig_depth) (> depth 0))
           (tc-store arena-epoch (loadx i64 (i64->ptr (+ arr 8768)) depth 8 0)))))))
@@ -333,7 +337,8 @@
       "(routine \"rt_arena_unwind_to_depth\" ((td i64) (md i64)) -> () (attrs noguard) (let
       ((d i64 (tc-load arena-depth))) (if (u<= d td) (ret)) (let*
       ((tc i64 (tc-load base)) (a i64 (+ tc 63424)) (dr i64 md) (k i64 td))
-      (call-void \"rt_w1s_sync_arenas\" (+ a (shl td 5)) 0) (while (< k d)
+      (call-void \"rt_w1s_sync_arenas\" (+ a (shl td 5)) 0)
+      (impl (wasm32 (progn)) (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1))))) (while (< k d)
       (let ((f i64 (load i64 (i64->ptr (+ a (shl k 5))) 16))) (if (!= (and f 3) 0) (set! dr 1))) (set! k (+ k 1)))
       (tc-store arena-depth td) (if (== td 0) (progn (tc-store arena-base 0) (ret))) (let
       ((e i64 (+ a (shl (- td 1) 5)))) (tc-store arena-base (load i64 (i64->ptr e) 0))
@@ -499,6 +504,10 @@
       ()
       (attrs noguard)
       (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (call-void "rt_w1s_fut_weak_sweep" tc saved_hp (hp-get) 0 0 0))
+      (impl (wasm32 (progn))
+        (portable
+          (let ((mcp ptr (i64->ptr (+ tc 77384))))
+            (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
       ($x9
         (mode (load i64 (i64->ptr (+ tc 320)) 0))
         ($x11 (!= mode 2) (hp-set saved_hp) (call-void "rt_w1s_nursery_shrink") (ret))
@@ -1022,6 +1031,10 @@
                 (tailcall "rt_w1s_arena_exit_evac" v saved_hp cur_hp 0)))
             (if (or (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (== (tc-load sandbox) 2))
               (tailcall "rt_w1s_arena_reset_ret" v tc saved_hp))
+            (impl (wasm32 (progn))
+              (portable
+                (let ((mcp ptr (i64->ptr (+ tc 77384))))
+                  (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
             (hp-set saved_hp)
             (if (or (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0)
                     (and (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
@@ -1060,6 +1073,10 @@
                 (tailcall "rt_w1s_arena_exit_evac" v saved_hp cur_hp new_depth)))
             (if (or (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (== (tc-load sandbox) 2))
               (tailcall "rt_w1s_arena_reset_ret" v tc saved_hp))
+            (impl (wasm32 (progn))
+              (portable
+                (let ((mcp ptr (i64->ptr (+ tc 77384))))
+                  (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
             (hp-set saved_hp)
             (ret v)))))
     ;; Keep future finalization separate from the shared slab table.
