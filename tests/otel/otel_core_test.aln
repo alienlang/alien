@@ -677,7 +677,48 @@
       (chk "reg-hist-neg-omits-sum"
         (match (pw/otelwiremetric-data (at mh-wire 0))
           ((pw/OMHistogram pts _t) (not (pw/otelhistpoint-has-sum (at pts 0))))
-          (_ nil))))))
+          (_ nil)))
+      ;; Baggage formatter fail-closed validation on shadowed duplicates and exact bounds (64 members / 8192 B).
+      (chk "reg-bag-fmt-shadowed-bad-val-crlf"
+        (is-err-msg (ctx/otel-format-baggage (list (cons "a" "bad\r\nX: 1") (cons "a" "ok")))
+          "otel: invalid baggage value"))
+      (chk "reg-bag-fmt-shadowed-bad-prop"
+        (is-err-msg (ctx/otel-format-baggage (list (cons "a" "v;p=") (cons "a" "ok")))
+          "otel: invalid baggage value"))
+      (chk "reg-bag-fmt-bad-key"
+        (is-err-msg (ctx/otel-format-baggage (list (cons "bad key" "1") (cons "a" "2")))
+          "otel: invalid baggage key"))
+      (chk "reg-bag-fmt-64-ok-65-err"
+        (let* ((e64 (make-bag-entries 0 64 nil))
+               (e65 (cons (cons "k0" "dup") e64)))
+          (and (is-ok (ctx/otel-format-baggage e64))
+               (is-err-msg (ctx/otel-format-baggage e65) "otel: baggage exceeds 64 members"))))
+      (chk "reg-bag-fmt-8192-ok-8193-err"
+        (let* ((v4093 (rep-str "v" 4093 (strbuf-new 4096)))
+               (v4094 (cat v4093 "x"))
+               (exact (list (cons "a" v4093) (cons "b" v4094)))
+               (over (list (cons "a" v4094) (cons "b" v4094))))
+          (and (match (ctx/otel-format-baggage exact)
+                 ((res/Ok s) (fx= (len s) 8192))
+                 (_ nil))
+               (is-err-msg (ctx/otel-format-baggage over) "otel: baggage exceeds 8192 bytes"))))
+      (chk "reg-bag-fmt-single-8192-ok-8193-err"
+        (let* ((v8190 (rep-str "v" 8190 (strbuf-new 8192)))
+               (exact1 (list (cons "a" v8190)))
+               (over1 (list (cons "ab" v8190))))
+          (and (match (ctx/otel-format-baggage exact1)
+                 ((res/Ok s) (fx= (len s) 8192))
+                 (_ nil))
+               (is-err-msg (ctx/otel-format-baggage over1) "otel: baggage exceeds 8192 bytes"))))
+      (chk "reg-bag-fmt-empty-and-dup-order"
+        (and (match (ctx/otel-format-baggage nil) ((res/Ok s) (equal s "")) (_ nil))
+             (match (ctx/otel-format-baggage (list (cons "a" "1") (cons "b" "2") (cons "a" "3")))
+               ((res/Ok s) (equal s "b=2,a=3"))
+               (_ nil)))))))
+
+;; Build n distinct (k<i> . v) baggage entry pairs for formatter cap regression checks.
+(def- make-bag-entries ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) (reverse acc) (make-bag-entries (fx+ i 1) n (cons (cons (cat "k" (str i)) "v") acc))))
 
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64

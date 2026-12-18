@@ -1243,6 +1243,56 @@
     (and (chk "openapi-ident-128k-cap-64" (fx= (len id) 64))
          (chk "openapi-ident-128k-prefix" (equal (sub id 0 4) "aaaa")))))
 
+;; Verify O(R) path grouping preserves first-seen path order and per-path method order, and O(1) op-meta index works.
+(def- test-openapi-linear-paths-and-meta () -> bool
+  (let* ((rs (list (oa/make-openapiroute "GET" "/alpha" "getAlpha" "get a" "" nil nil nil nil nil)
+                   (oa/make-openapiroute "GET" "/beta" "getBeta" "get b" "" nil nil nil nil nil)
+                   (oa/make-openapiroute "POST" "/alpha" "postAlpha" "post a" "" nil nil nil nil nil)
+                   (oa/make-openapiroute "DELETE" "/beta" "delBeta" "del b" "" nil nil nil nil nil)
+                   (oa/make-openapiroute "PUT" "/alpha" "putAlpha" "put a" "" nil nil nil nil nil)))
+         (sp (oa/make-openapispec "OrderApi" "1.0.0" "" nil nil nil rs))
+         (ms (list (oa/make-oaopmeta "getAlpha" 200 "text/plain" (oa/ShapeText))
+                   (oa/make-oaopmeta "delBeta" 204 "" (oa/ShapeNone))))
+         (opts (oa/make-oaemitopts nil nil nil nil nil ms))
+         (js (oa/openapi-spec-json-opts sp opts))
+         (ts (oa/openapi-ts-client-opts sp opts))
+         (p-alpha (string-find js "\"/alpha\":{" 0))
+         (p-beta (string-find js "\"/beta\":{" 0))
+         (p-get-a (string-find js "\"operationId\":\"getAlpha\"" 0))
+         (p-post-a (string-find js "\"operationId\":\"postAlpha\"" 0))
+         (p-put-a (string-find js "\"operationId\":\"putAlpha\"" 0))
+         (p-get-b (string-find js "\"operationId\":\"getBeta\"" 0))
+         (p-del-b (string-find js "\"operationId\":\"delBeta\"" 0))
+         ;; Duplicate op-meta entry must fail validation via opts-error
+         (dup-opts (oa/make-oaemitopts nil nil nil nil nil
+                     (list (oa/make-oaopmeta "getAlpha" 200 "text/plain" (oa/ShapeText))
+                           (oa/make-oaopmeta "getAlpha" 201 "text/html" (oa/ShapeHtml)))))
+         ;; 4 distinct paths must preserve exact first-seen path order across grouping.
+         (rs4 (list (oa/make-openapiroute "GET" "/gamma" "getGamma" "g" "" nil nil nil nil nil)
+                    (oa/make-openapiroute "GET" "/alpha" "getAlpha4" "a" "" nil nil nil nil nil)
+                    (oa/make-openapiroute "POST" "/gamma" "postGamma" "pg" "" nil nil nil nil nil)
+                    (oa/make-openapiroute "GET" "/beta" "getBeta4" "b" "" nil nil nil nil nil)
+                    (oa/make-openapiroute "GET" "/delta" "getDelta" "d" "" nil nil nil nil nil)))
+         (js4 (oa/openapi-spec-json (oa/make-openapispec "FourPaths" "1.0.0" "" nil nil nil rs4)))
+         (q-gamma (string-find js4 "\"/gamma\":{" 0))
+         (q-alpha (string-find js4 "\"/alpha\":{" 0))
+         (q-beta (string-find js4 "\"/beta\":{" 0))
+         (q-delta (string-find js4 "\"/delta\":{" 0)))
+    (and
+      (chk "openapi-group-valid-json" (car (json/parse-unique js)))
+      (chk "openapi-group-path-order" (and (fx>= p-alpha 0) (fx> p-beta p-alpha)))
+      (chk "openapi-group-three-path-order"
+        (and (fx>= q-gamma 0) (fx> q-alpha q-gamma) (fx> q-beta q-alpha) (fx> q-delta q-beta)))
+      (chk "openapi-group-alpha-ops-order"
+        (and (fx> p-get-a p-alpha) (fx> p-post-a p-get-a) (fx> p-put-a p-post-a) (fx< p-put-a p-beta)))
+      (chk "openapi-group-beta-ops-order" (and (fx> p-get-b p-beta) (fx> p-del-b p-get-b)))
+      (chk "openapi-meta-map-applied-json"
+        (and (fx>= (string-find js "\"text/plain\"" 0) 0) (fx>= (string-find js "\"204\":" 0) 0)))
+      (chk "openapi-meta-map-applied-ts"
+        (and (fx>= (string-find ts "async getAlpha(): Promise<string>" 0) 0)
+             (fx>= (string-find ts "async delBeta(): Promise<void>" 0) 0)))
+      (chk "openapi-meta-dup-rejected" (err-p (oa/openapi-validate-opts sp dup-opts))))))
+
 ;; Run every group; any failure raises with its label.
 (def main () -> i64
   (if (and (test-discovery) (test-discovery-loopback) (test-client-cfg) (test-auth-url) (test-auth-url-query)
@@ -1251,6 +1301,6 @@
            (test-openapi-json) (test-openapi-escape) (test-openapi-ts) (test-openapi-aln)
            (test-openapi-html) (test-openapi-validate) (test-review-oidc) (test-review-openapi-paths)
            (test-review-openapi-utf8) (test-review-openapi-names) (test-openapi-error-sort-stack)
-           (test-openapi-ident-bounded))
+           (test-openapi-ident-bounded) (test-openapi-linear-paths-and-meta))
     0
     1))
