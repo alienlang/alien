@@ -1,0 +1,877 @@
+#!/usr/bin/env alien-run
+;;; tests/otel/otlp_grpc_test.aln -- Wave 4 OTLP/gRPC v1.3.2 exporter & deterministic golden-wire test suite
+;;; Verifies:
+;;;   1. Official OTLP/gRPC v1.3.2 paths, URL/env/TLS-pin/retry/RetryInfo/PartialSuccess-UTF8 validation,
+;;;      Section 5.2 anti-smuggling header checks, "-bin" binary metadata exception, fail-fast >16 MiB,
+;;;      and checked-in independent byte-exact golden OTLP v1.3.2 Protobuf vector + 5-byte gRPC frame header.
+;;;   2. Live loopback pure-Alien acr_grpc h2c, raw h2c wire, and pinned TLS 1.3 ALPN h2 servers:
+;;;      SyncTracerProvider, ActorTracerProvider, hygienic otel-grpc-sink (with caller var `payload`),
+;;;      literal "token%41" & "-bin" metadata round-trip, raw wire golden vector + 5-byte frame header,
+;;;      RESOURCE_EXHAUSTED(8) fail-closed without RetryInfo vs retry-and-succeed with RetryInfo,
+;;;      UNAVAILABLE(14) retry, INVALID_ARGUMENT(3)/UNAUTHENTICATED(16) immediate fail, PartialSuccess
+;;;      rejected/wire-type/bad-UTF8 fail-closed, max-retries=0 & 3 timeout (<1000 ms for 80 ms timeout),
+;;;      HTTP://LOCALHOST, and pinned TLS 1.3 ALPN h2 + no-retry wrong-pin fail-closed (0 server calls).
+;;;   3. Optional live otelcol smoke test (spawns real otelcol + exports batch when installed; [SKIP] when absent).
+
+;; Execute command argv and return (list rc stdout stderr combined).
+(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
+  (let* ((r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (list rc out err (cat out err))))
+
+;; Scan backwards over trailing CR/LF/SP bytes in O(n).
+(def- trim-nl-idx ((s str) (i i64)) -> i64
+  (if (fx<= i 0)
+    0
+    (let ((b (byte s (fx- i 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32))
+        (trim-nl-idx s (fx- i 1))
+        i))))
+
+;; Trim trailing CR/LF/SP in O(n) with at most one slice.
+(def- trim-nl ((s str)) -> str
+  (let ((n (len s))
+        (e (trim-nl-idx s (len s))))
+    (if (fx= e n) s (sub s 0 e))))
+
+;; Resolve prog on PATH or return "" if absent.
+(def- which-path ((prog str)) -> str (!io !exec)
+  (let ((r (run-cmd (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")))))
+    (trim-nl (nth 1 r))))
+
+;; Record pass/fail check, incrementing failure count in (car st).
+(def- check ((name str) (ok bool) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) st)
+    (progn (print (cat "[FAIL] " name ": " detail)) (cons (fx+ (car st) 1) (cdr st)))))
+
+;; Record an honest [SKIP] for an absent optional host tool, incrementing skip count in (cdr st).
+(def- record-skip ((name str) (why str) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (print (cat "[SKIP] " name ": " why))
+  (cons (car st) (fx+ (cdr st) 1)))
+
+;; Compile source src into dir/name.bin with extra compiler flags.
+(def- compile-bin ((dir str) (name str) (src str) (extra (list str))) -> (pair str (list any)) (!io !fs !exec)
+  (let* ((sp (cat dir "/" name ".aln"))
+         (bp (cat dir "/" name ".bin"))
+         (_w (write-file sp src))
+         (argv (append (list "build/alien" "--lib-dir" "lib") (append extra (list "--file" sp "--bin" bp)))))
+    (cons bp (run-cmd argv))))
+
+;; Run compiled binary bp invoking main() and return (list rc stdout stderr combined).
+(def- run-main-bin ((bp str)) -> (list any) (!io !exec)
+  (run-cmd (list bp "--call" "main" "--args" "()")))
+
+;; Independent golden OTLP v1.3.2 ExportTraceServiceRequest (131 B) verified against opentelemetry-proto v1.3.2.
+(def- GOLDEN-REQ-HEX () -> str
+  (cat "0a80010a1c0a1a0a0c736572766963652e6e616d65120a0a08676f6c642d737663"
+       "12600a130a0a676f6c642d73636f70651205312e332e3212490a10010203040506"
+       "0708090a0b0c0d0e0f10120811121314151617182a07676f6c642e6f7030023900"
+       "002a36fe9c971741404b7636fe9c97174a080a016b12030a0176850101000000"))
+
+;; Independent google.rpc.Status{code=8, details=[RetryInfo{retry_delay=30ms}]} Protobuf hex vector.
+(def- STATUS-RI-30MS-HEX () -> str
+  (cat "080812097468726f74746c65641a330a28747970652e676f6f676c65617069732e"
+       "636f6d2f676f6f676c652e7270632e5265747279496e666f12070a05108087a70e"))
+
+;; Independent google.rpc.Status{code=3, details=[RetryInfo{retry_delay=30ms}]} (code mismatch negative vector).
+(def- STATUS-RI-CODE3-HEX () -> str
+  (cat "080312066261646172671a330a28747970652e676f6f676c65617069732e636f"
+       "6d2f676f6f676c652e7270632e5265747279496e666f12070a05108087a70e"))
+
+;; Independent google.rpc.Status{code=14, details=[RetryInfo{retry_delay=120ms}]} (UNAVAILABLE RetryInfo vector).
+(def- STATUS-RI-120MS-14-HEX () -> str
+  (cat "080e1207756e617661696c1a330a28747970652e676f6f676c65617069732e63"
+       "6f6d2f676f6f676c652e7270632e5265747279496e666f12070a0510809c9c39"))
+
+;; Status-8 RetryInfo vector with trailing illegal wire-type-3 group tag (must fail EOF validation).
+(def- STATUS-RI-TRAILING-BAD-HEX () -> str
+  (cat (STATUS-RI-30MS-HEX) "0b"))
+
+;; Status-8 vectors: invalid UTF-8 Status.message, invalid UTF-8 Any.type_url, and merged Duration (1030 ms).
+(def- STATUS-RI-BAD-MSG-HEX () -> str
+  (cat "08081202fffe1a330a28747970652e676f6f676c65617069732e636f6d2f676f6f"
+       "676c652e7270632e5265747279496e666f12070a05108087a70e"))
+
+(def- STATUS-RI-BAD-TURL-HEX () -> str
+  (cat "08081a060a02fffe12001a330a28747970652e676f6f676c65617069732e636f6d"
+       "2f676f6f676c652e7270632e5265747279496e666f12070a05108087a70e"))
+
+(def- STATUS-RI-MERGED-1030-HEX () -> str
+  (cat "080812066d65726765641a370a28747970652e676f6f676c65617069732e636f6d"
+       "2f676f6f676c652e7270632e5265747279496e666f120b0a0208010a05108087a70e"))
+
+;; Shared Alien snippet constructing the exact golden OTLP v1.3.2 ExportTraceServiceRequest via otel.proto_wire.
+(def- build-golden-req-src () -> str
+  (cat
+    "(def build-golden-req () -> str\n"
+    "  (let* ((tid (match (oct/otel-hex-to-bytes \"0102030405060708090a0b0c0d0e0f10\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (sid (match (oct/otel-hex-to-bytes \"1112131415161718\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (res0 (pw/make-otelresource (vec (pw/make-otelattr \"service.name\" (pw/OVStr \"gold-svc\"))) 0))\n"
+    "         (sc0 (pw/make-otelscope \"gold-scope\" \"1.3.2\" (vec) 0))\n"
+    "         (st (pw/make-otelu64 395812094 908722176))\n"
+    "         (en (pw/make-otelu64 395812094 913722176))\n"
+    "         (sp (pw/make-otelrawspan tid sid \"\" 1 nil nil 2 0 \"\" \"\" \"gold.op\" st en 0 0 0\n"
+    "               (vec (pw/make-otelattr \"k\" (pw/OVStr \"v\"))) (vec) (vec))))\n"
+    "    (pw/otel-pb-encode-trace-request res0 sc0 (vec sp) \"\")))\n"))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Pure URL, Config, Env, -bin Metadata, RetryInfo, PartialSuccess UTF-8 & Golden Vector
+;; ---------------------------------------------------------------------------
+
+;; Helper definitions for Test 1 (URL, env, retry, RetryInfo, PartialSuccess UTF-8, golden vector).
+(def- grpc-unit-part1-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import acr_proto :as apb)\n"
+    "(import otel.context :as oct)\n"
+    "(import otel.env :as oenv)\n"
+    "(import otel.proto_wire :as pw)\n"
+    "(import otel.otel :as otel)\n"
+    "(import otel.export_grpc :as g)\n"
+    "(def (err-is a) ((r (res/Result a str)) (msg str)) -> bool\n"
+    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e msg))))\n"
+    "(def mk-33-hdrs ((i i64) (acc (list (pair str str)))) -> (list (pair str str))\n"
+    "  (if (fx>= i 33) acc (mk-33-hdrs (fx+ i 1) (cons (cons (cat \"x-h-\" (str i)) \"v\") acc))))\n"
+    "(def mk-pad ((n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-pad (fx- n 1) (strbuf-push-byte! sb 97))))\n"
+    "(def mk-bytes ((xs (list i64)) (sb !strbuf)) -> str\n"
+    "  (if (null xs) (strbuf-to-str sb) (mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))\n"
+    (build-golden-req-src)
+    "(def test-paths-urls-env () -> bool\n"
+    "  (let* ((pin64 \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")\n"
+    "         (bin3 (mk-bytes (list 0 255 254) (strbuf-new 3)))\n"
+    "         (e1 (put (put (put (put (map) \"OTEL_EXPORTER_OTLP_ENDPOINT\" \"http://127.0.0.1:5000\")\n"
+    "                   \"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT\" \"http://127.0.0.1:6000\")\n"
+    "                 \"OTEL_EXPORTER_OTLP_HEADERS\" \"X-Auth=Bearer%20tok%2B1,X-Meta-Bin=%00%FF%FE\")\n"
+    "               \"OTEL_EXPORTER_OTLP_TIMEOUT\" \"2500\"))\n"
+    "         (ok-p (and (equal (g/OTLP-GRPC-TRACE-PATH) \"/opentelemetry.proto.collector.trace.v1.TraceService/Export\")\n"
+    "                    (equal (g/OTLP-GRPC-METRICS-PATH) \"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export\")\n"
+    "                    (equal (g/OTLP-GRPC-LOGS-PATH) \"/opentelemetry.proto.collector.logs.v1.LogsService/Export\")\n"
+    "                    (equal (otel/OTLP-GRPC-TRACE-PATH) (g/OTLP-GRPC-TRACE-PATH))\n"
+    "                    (equal (g/otel-grpc-signal-path \"traces\") (res/Ok (g/OTLP-GRPC-TRACE-PATH)))\n"
+    "                    (err-is (g/otel-grpc-signal-path \"bad\") \"invalid-otlp-signal\")))\n"
+    "         (ok-u (and (match (g/otel-grpc-parse-url \"HTTP://LOCALHOST:4317\") ((res/Err _) nil)\n"
+    "                      ((res/Ok u) (and (not (g/otelgrpctarget-tls-p u)) (equal (g/otelgrpctarget-host u) \"localhost\") (fx= (g/otelgrpctarget-port u) 4317))))\n"
+    "                    (match (g/otel-grpc-parse-url \"HTTPS://127.0.0.1\") ((res/Err _) nil)\n"
+    "                      ((res/Ok u) (and (g/otelgrpctarget-tls-p u) (fx= (g/otelgrpctarget-port u) 4317))))\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://u:p@127.0.0.1:4317\") \"otlp-url-userinfo-forbidden\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:4317#f\") \"invalid-otlp-url\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:4317?k=v\") \"invalid-otlp-url\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:4317/sub\") \"invalid-otlp-url\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"grpc://127.0.0.1:4317\") \"unsupported-otlp-url-scheme\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://collector.example.com:4317\") \"unsupported-otlp-grpc-host\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://[::1]:4317\") \"unsupported-otlp-grpc-host\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:0\") \"invalid-otlp-port\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:65536\") \"invalid-otlp-port\")\n"
+    "                    (err-is (g/otel-grpc-parse-url \"http://127.0.0.1:70000\") \"invalid-otlp-port\")))\n"
+    "         (ok-e (and (match (g/otel-grpc-config-from-env e1) ((res/Err _) nil)\n"
+    "                      ((res/Ok c) (and (equal (g/otelgrpcconfig-endpoint c) \"http://127.0.0.1:6000\")\n"
+    "                                       (fx= (g/otelgrpcconfig-timeout-ms c) 2500)\n"
+    "                                       (equal (g/otelgrpcconfig-headers c) (list (cons \"x-auth\" \"Bearer tok+1\") (cons \"x-meta-bin\" bin3))))))\n"
+    "                    (err-is (g/otel-grpc-config-from-env (put (map) \"OTEL_EXPORTER_OTLP_ENDPOINT\" \"https://127.0.0.1:4317\")) \"https-requires-pinned-key\")\n"
+    "                    (err-is (g/otel-grpc-config-from-env-pinned (put (map) \"OTEL_EXPORTER_OTLP_ENDPOINT\" \"https://127.0.0.1:4317\") \"deadbeef\") \"https-requires-pinned-key\")\n"
+    "                    (err-is (g/otel-grpc-config-from-env-pinned (put (map) \"OTEL_EXPORTER_OTLP_ENDPOINT\" \"https://127.0.0.1:4317\") \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\") \"https-requires-pinned-key\")\n"
+    "                    (res/ok-p (g/otel-grpc-config-from-env-pinned (put (map) \"OTEL_EXPORTER_OTLP_ENDPOINT\" \"https://127.0.0.1:4317\") pin64))\n"
+    "                    (res/ok-p (oenv/otel-validate-grpc-headers (list (cons \"x-meta-bin\" bin3))))\n"
+    "                    (err-is (oenv/otel-validate-grpc-headers (list (cons \"grpc-x-bin\" bin3))) \"forbidden-otlp-grpc-header\")\n"
+    "                    (err-is (oenv/otel-validate-http-headers (list (cons \"x-meta-bin\" bin3))) \"invalid-otlp-header-value\")\n"
+    "                    (err-is (oenv/otel-validate-grpc-headers (list (cons \"-bin\" bin3))) \"invalid-otlp-header-value\")))\n"
+    "         (ok-r (and (g/otel-grpc-retryable-status-p 1) (g/otel-grpc-retryable-status-p 4)\n"
+    "                    (g/otel-grpc-retryable-status-p 10) (g/otel-grpc-retryable-status-p 13)\n"
+    "                    (g/otel-grpc-retryable-status-p 14)\n"
+    "                    (not (g/otel-grpc-retryable-status-p 0)) (not (g/otel-grpc-retryable-status-p 2))\n"
+    "                    (not (g/otel-grpc-retryable-status-p 3)) (not (g/otel-grpc-retryable-status-p 5))\n"
+    "                    (not (g/otel-grpc-retryable-status-p 6)) (not (g/otel-grpc-retryable-status-p 7))\n"
+    "                    (not (g/otel-grpc-retryable-status-p 8)) (not (g/otel-grpc-retryable-status-p 9))\n"
+    "                    (not (g/otel-grpc-retryable-status-p 11)) (not (g/otel-grpc-retryable-status-p 12))\n"
+    "                    (not (g/otel-grpc-retryable-status-p 15)) (not (g/otel-grpc-retryable-status-p 16)))))\n"
+    "    (and ok-p ok-u ok-e ok-r)))\n"))
+
+;; Second half of Test 1: golden vector, RetryInfo, PartialSuccess UTF-8, fail-fast >16MiB, anti-smuggling negatives.
+(def- grpc-unit-part2-src () -> str
+  (cat
+    "(def mk-bad-cfg ((hs (list (pair str str)))) -> g/OtelGrpcConfig\n"
+    "  (g/make-otelgrpcconfig \"http://127.0.0.1:4317\" (g/OTLP-GRPC-TRACE-PATH) hs 1000 0 10 \"\"))\n"
+    "(def test-golden-ri-partial-and-smuggling () -> bool (!io !fs-ro !actors !try)\n"
+    "  (let* ((gold-req (build-golden-req))\n"
+    "         (gold-hex (oct/otel-bytes-to-hex gold-req))\n"
+    "         (fr-ok (match (apb/grpc-encode-frame nil gold-req)\n"
+    "                  ((res/Ok f) (and (fx= (len f) 136) (equal (oct/otel-bytes-to-hex (sub f 0 5)) \"0000000083\")\n"
+    "                                   (equal (sub f 5 136) gold-req)))\n"
+    "                  ((res/Err _) nil)))\n"
+    "         (ri-pb (match (oct/otel-hex-to-bytes \"" (STATUS-RI-30MS-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-c3 (match (oct/otel-hex-to-bytes \"" (STATUS-RI-CODE3-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-14 (match (oct/otel-hex-to-bytes \"" (STATUS-RI-120MS-14-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-bd (match (oct/otel-hex-to-bytes \"" (STATUS-RI-TRAILING-BAD-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-bm (match (oct/otel-hex-to-bytes \"" (STATUS-RI-BAD-MSG-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-bt (match (oct/otel-hex-to-bytes \"" (STATUS-RI-BAD-TURL-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ri-mg (match (oct/otel-hex-to-bytes \"" (STATUS-RI-MERGED-1030-HEX) "\") ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (ok-ri (and (equal (g/otel-grpc-parse-retry-info ri-pb 8) 30)\n"
+    "                     (equal (g/otel-grpc-parse-retry-info ri-14 14) 120)\n"
+    "                     (equal (g/otel-grpc-parse-retry-info ri-mg 8) 1030)\n"
+    "                     (null (g/otel-grpc-parse-retry-info ri-pb 14))\n"
+    "                     (null (g/otel-grpc-parse-retry-info ri-c3 8))\n"
+    "                     (null (g/otel-grpc-parse-retry-info ri-bd 8))\n"
+    "                     (null (g/otel-grpc-parse-retry-info ri-bm 8))\n"
+    "                     (null (g/otel-grpc-parse-retry-info ri-bt 8))\n"
+    "                     (null (g/otel-grpc-parse-retry-info \"\" 8))\n"
+    "                     (null (g/otel-grpc-parse-retry-info \"bad\" 8))))\n"
+    "         (ps-wt (mk-bytes (list 10 2 16 1) (strbuf-new 4)))\n"
+    "         (ps-u8 (mk-bytes (list 10 4 18 2 255 254) (strbuf-new 6)))\n"
+    "         (ok-ps (and (err-is (pw/otel-pb-decode-partial-success ps-wt) \"pb-partial-wire-type\")\n"
+    "                     (err-is (pw/otel-pb-decode-partial-success ps-u8) \"pb-partial-bad-utf8\")))\n"
+    "         (big-pay (mk-pad 16777217 (strbuf-new 16777217)))\n"
+    "         (nul-val (mk-bytes (list 97 0 98) (strbuf-new 3)))\n"
+    "         (ok-sm (and (err-is (g/otel-grpc-export (mk-bad-cfg nil) big-pay) \"otlp-grpc-payload-too-large\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \":path\" \"/\"))) \"x\") \"invalid-otlp-header-name\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \":authority\" \"e\"))) \"x\") \"invalid-otlp-header-name\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \":method\" \"POST\"))) \"x\") \"invalid-otlp-header-name\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \":scheme\" \"http\"))) \"x\") \"invalid-otlp-header-name\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"grpc-timeout\" \"1S\"))) \"x\") \"forbidden-otlp-grpc-header\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"te\" \"trailers\"))) \"x\") \"forbidden-otlp-grpc-header\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"content-type\" \"application/grpc\"))) \"x\") \"forbidden-otlp-grpc-header\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"user-agent\" \"bad\"))) \"x\") \"forbidden-otlp-grpc-header\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-bad!\" \"1\"))) \"x\") \"invalid-otlp-grpc-header-name\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-a\" \"bad\\r\\nx-b:1\"))) \"x\") \"invalid-otlp-header-value\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-a\" \"a\\tb\"))) \"x\") \"invalid-otlp-header-value\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-a\" nul-val))) \"x\") \"invalid-otlp-header-value\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-a\" \"1\") (cons \"X-A\" \"2\"))) \"x\") \"duplicate-otlp-header\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (mk-33-hdrs 0 nil)) \"x\") \"too-many-otlp-headers\")\n"
+    "                     (err-is (g/otel-grpc-export (mk-bad-cfg (list (cons \"x-big\" (mk-pad 4100 (strbuf-new 4100))))) \"x\") \"otlp-headers-too-large\")\n"
+    "                     (err-is (g/otel-grpc-export (g/make-otelgrpcconfig \"http://127.0.0.1:4317\" \"bad\" nil 1000 0 10 \"\") \"x\") \"invalid-otlp-grpc-path\")\n"
+    "                     (err-is (g/otel-grpc-export (g/make-otelgrpcconfig \"http://127.0.0.1:4317\" \"/a/b/c\" nil 1000 0 10 \"\") \"x\") \"invalid-otlp-grpc-path\")\n"
+    "                     (err-is (g/otel-grpc-export (g/make-otelgrpcconfig \"https://127.0.0.1:4317\" (g/OTLP-GRPC-TRACE-PATH) nil 1000 0 10 \"\") \"x\") \"https-requires-pinned-key\"))))\n"
+    "    (and (equal gold-hex \"" (GOLDEN-REQ-HEX) "\") fr-ok ok-ri ok-ps ok-sm)))\n"
+    "(def main () -> i64 (!io !fs-ro !actors !try)\n"
+    "  (if (and (test-paths-urls-env) (test-golden-ri-partial-and-smuggling)) 0 1))\n"))
+
+;; Run Test 1 under --acr --strict-types.
+(def- test-unit-validation ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (cat (grpc-unit-part1-src) (grpc-unit-part2-src)))
+         (cc (compile-bin dir "grpc_unit" src (list "--acr" "--strict-types")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w4-grpc-url-env-retry-and-anti-smuggling" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w4-grpc-url-env-retry-and-anti-smuggling"
+          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Live Loopback acr_grpc h2c, Raw h2c Wire & Pinned TLS 1.3 ALPN h2 E2E Suite
+;; ---------------------------------------------------------------------------
+
+;; Independent golden OTLP v1.3.2 Protobuf wire-field decoder verifying ExportTraceServiceRequest bytes.
+(def- golden-pb-decoder-src () -> str
+  (cat
+    "(def rd-varint ((s str) (pos i64) (end i64) (sh i64) (acc i64)) -> (pair i64 i64)\n"
+    "  (if (or (fx>= pos end) (fx>= sh 56)) (cons -1 pos)\n"
+    "    (let ((b (byte s pos)))\n"
+    "      (if (fx< b 128) (cons (fxor acc (fxshl b sh)) (fx+ pos 1))\n"
+    "        (rd-varint s (fx+ pos 1) end (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh)))))))\n"
+    "(def find-ld-field ((s str) (pos i64) (end i64) (want-fn i64)) -> (? str)\n"
+    "  (if (fx>= pos end) nil\n"
+    "    (let* ((tp (rd-varint s pos end 0 0)) (tag (car tp)) (p1 (cdr tp)) (fn (fxshr tag 3)) (wt (fxand tag 7)))\n"
+    "      (cond ((fx< tag 0) nil) ((fx= wt 0) (find-ld-field s (cdr (rd-varint s p1 end 0 0)) end want-fn))\n"
+    "            ((fx= wt 1) (find-ld-field s (fx+ p1 8) end want-fn)) ((fx= wt 5) (find-ld-field s (fx+ p1 4) end want-fn))\n"
+    "            ((fx= wt 2) (let* ((lp (rd-varint s p1 end 0 0)) (ln (car lp)) (p2 (cdr lp)) (p3 (fx+ p2 ln)))\n"
+    "                          (if (or (fx< ln 0) (fx> p3 end)) nil (if (fx= fn want-fn) (sub s p2 p3) (find-ld-field s p3 end want-fn)))))\n"
+    "            (t nil)))))\n"
+    "(def verify-golden-trace-pb ((pb str) (exp-name str) (exp-k str) (exp-v str)) -> bool\n"
+    "  (let ((rs (find-ld-field pb 0 (len pb) 1)))\n"
+    "    (if (null rs) nil\n"
+    "      (let ((ss (find-ld-field rs 0 (len rs) 2)))\n"
+    "        (if (null ss) nil\n"
+    "          (let ((sp (find-ld-field ss 0 (len ss) 2)))\n"
+    "            (if (null sp) nil\n"
+    "              (let* ((tid (find-ld-field sp 0 (len sp) 1)) (sid (find-ld-field sp 0 (len sp) 2))\n"
+    "                     (nm (find-ld-field sp 0 (len sp) 5)) (kv (find-ld-field sp 0 (len sp) 9))\n"
+    "                     (av (if (null kv) nil (find-ld-field kv 0 (len kv) 2)))\n"
+    "                     (sv (if (null av) nil (find-ld-field av 0 (len av) 1))))\n"
+    "                (and (not (null tid)) (fx= (len tid) 16) (not (null sid)) (fx= (len sid) 8)\n"
+    "                     (equal nm exp-name) (not (null kv)) (equal (find-ld-field kv 0 (len kv) 1) exp-k)\n"
+    "                     (equal sv exp-v))))))))))\n"))
+
+;; Loopback collector actor protocol and scripted acr_grpc route builder for Test 2.
+(def- collector-actor-src () -> str
+  (cat
+    "(struct MockStep (status i64) (payload str) (delay-ms i64))\n"
+    "(data MockReply (MockPlan (status i64) (payload str) (delay-ms i64)))\n"
+    "(data MockStats (MockStatsVal (attempts i64) (last-body str) (last-md (map str str))))\n"
+    "(data MockMsg\n"
+    "  (MockSetScript (steps (list MockStep)) (ack (pid bool)))\n"
+    "  (MockRecord (body str) (md (map str str)) (reply (pid MockReply)))\n"
+    "  (MockGetStats (reply (pid MockStats))) (MockStop))\n"
+    "(def mock-loop ((steps (list MockStep)) (cnt i64) (body str) (md (map str str))) -> i64 !actors\n"
+    "  (recv-match\n"
+    "    ((MockSetScript ns ack) (send ack t) (mock-loop ns 0 \"\" (map)))\n"
+    "    ((MockRecord b m rep)\n"
+    "     (let* ((cur (if (null steps) (make-mockstep 0 \"\" 0) (car steps))) (rest (if (null steps) nil (cdr steps))))\n"
+    "       (send rep (MockPlan (mockstep-status cur) (mockstep-payload cur) (mockstep-delay-ms cur)))\n"
+    "       (mock-loop rest (fx+ cnt 1) b m)))\n"
+    "    ((MockGetStats rep) (send rep (MockStatsVal cnt body md)) (mock-loop steps cnt body md))\n"
+    "    ((MockStop) 0)))\n"
+    "(def mock-set ((mp (pid MockMsg)) (steps (list MockStep))) -> bool !actors\n"
+    "  (let (((me (pid bool)) (self))) (send mp (MockSetScript steps me)) (recv-match (b b) ((:after 2000) nil))))\n"
+    "(def mock-stats ((mp (pid MockMsg))) -> MockStats !actors\n"
+    "  (let (((me (pid MockStats)) (self))) (send mp (MockGetStats me)) (recv-match (s s) ((:after 2000) (MockStatsVal -1 \"\" (map))))))\n"
+    "(def make-otlp-routes ((mp (pid MockMsg))) -> grpc/GrpcRoutes (!io !actors)\n"
+    "  (grpc/grpc-route-unary (grpc/grpc-new-routes)\n"
+    "    \"opentelemetry.proto.collector.trace.v1.TraceService\" \"Export\"\n"
+    "    (lambda ((req str) (md (map str str))) -> grpc/GrpcReply\n"
+    "      (let (((me (pid MockReply)) (self)))\n"
+    "        (send mp (MockRecord req md me))\n"
+    "        (recv-match\n"
+    "          ((MockPlan st pay dly)\n"
+    "           (if (fx> dly 0) (recv-match ((:after dly) t)) t)\n"
+    "           (if (fx= st 0) (grpc/grpc-ok pay) (grpc/grpc-error st \"scripted-err\")))\n"
+    "          ((:after 2000) (grpc/grpc-error 13 \"mock-timeout\")))))))\n"))
+
+;; Raw h2c wire responder with O(n) !strbuf accumulation & online byte cap verifying golden wire + RetryInfo cases.
+(def- raw-h2-wire-src () -> str
+  (cat
+    "(def h2-read-exact-sb ((fd i64) (need i64) (got i64) (sb !strbuf)) -> (? str) !io\n"
+    "  (if (fx>= got need) (strbuf-to-str sb)\n"
+    "    (let ((ch (net/acr-tcp-read-opt fd (fx- need got) 3000)))\n"
+    "      (if (or (null ch) (fx= (len ch) 0)) nil\n"
+    "        (h2-read-exact-sb fd need (fx+ got (len ch)) (strbuf-push-str! sb ch))))))\n"
+    "(def h2-read-exact ((fd i64) (need i64)) -> (? str) !io\n"
+    "  (if (or (fx< need 0) (fx> need 65536)) nil (h2-read-exact-sb fd need 0 (strbuf-new need))))\n"
+    "(def h2-write-all ((fd i64) (s str) (off i64)) -> bool !io\n"
+    "  (if (fx>= off (len s)) t\n"
+    "    (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) s (sub s off (len s))) 3000)))\n"
+    "      (if (or (null w) (fx<= w 0)) nil (h2-write-all fd s (fx+ off w))))))\n"
+    "(def h2-read-req-data ((fd i64) (tot i64) (sb !strbuf)) -> (? str) !io\n"
+    "  (let ((hdr (h2-read-exact fd 9)))\n"
+    "    (if (null hdr) nil\n"
+    "      (let* ((flen (fxor (fxshl (byte hdr 0) 16) (fxor (fxshl (byte hdr 1) 8) (byte hdr 2))))\n"
+    "             (fty (byte hdr 3)) (ffl (byte hdr 4)))\n"
+    "        (if (or (fx> flen 65536) (and (fx= fty 0) (fx> (fx+ tot flen) 65536))) nil\n"
+    "          (let ((pay (if (fx= flen 0) \"\" (h2-read-exact fd flen))))\n"
+    "            (if (null pay) nil\n"
+    "              (cond\n"
+    "                ((and (fx= fty 4) (fx= (fxand ffl 1) 0))\n"
+    "                 (h2-write-all fd (h2/acr-h2-frame-settings-ack) 0) (h2-read-req-data fd tot sb))\n"
+    "                ((fx= fty 0)\n"
+    "                 (let (((sb2 !strbuf) (strbuf-push-str! sb pay)))\n"
+    "                   (if (not (fx= (fxand ffl 1) 0)) (strbuf-to-str sb2) (h2-read-req-data fd (fx+ tot flen) sb2))))\n"
+    "                (t (h2-read-req-data fd tot sb))))))))))\n"
+    "(def h2-mk-frame ((fty i64) (ffl i64) (sid i64) (pay str)) -> str\n"
+    "  (let ((n (len pay)))\n"
+    "    (cat (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))\n"
+    "         (bytes-byte fty) (bytes-byte ffl)\n"
+    "         (bytes-byte (fxand (fxshr sid 24) 127)) (bytes-byte (fxand (fxshr sid 16) 255))\n"
+    "         (bytes-byte (fxand (fxshr sid 8) 255)) (bytes-byte (fxand sid 255)) pay)))\n"
+    "(def h2-serve-one ((fd i64) (st-code i64) (det-b64 str) (split-hdr bool)) -> (? str) !io\n"
+    "  (let ((pre (h2-read-exact fd 24)))\n"
+    "    (if (null pre) (progn (net/acr-tcp-close fd) nil)\n"
+    "      (let* ((_s (h2-write-all fd (h2/acr-h2-frame-settings nil) 0))\n"
+    "             (data (h2-read-req-data fd 0 (strbuf-new 256))))\n"
+    "        (if (null data) (progn (net/acr-tcp-close fd) nil)\n"
+    "          (let ((enc (h2/acr-h2-hpack-new 4096)))\n"
+    "            (cond\n"
+    "              (split-hdr\n"
+    "               (let* ((r1 (h2/acr-h2-hpack-encode enc (list (cons \":status\" \"200\") (cons \"content-type\" \"application/grpc\")\n"
+    "                                                            (cons \"grpc-status-details-bin\" det-b64)) nil))\n"
+    "                      (r2 (h2/acr-h2-hpack-encode (cdr r1) (list (cons \"grpc-status\" (str st-code))) nil)))\n"
+    "                 (h2-write-all fd (cat (h2-mk-frame 1 4 1 (car r1)) (h2-mk-frame 1 5 1 (car r2))) 0)))\n"
+    "              ((not (fx= st-code 0))\n"
+    "               (let* ((hs (list (cons \":status\" \"200\") (cons \"content-type\" \"application/grpc\")\n"
+    "                                (cons \"grpc-status\" (str st-code)) (cons \"grpc-status-details-bin\" det-b64)))\n"
+    "                      (r (h2/acr-h2-hpack-encode enc hs nil)))\n"
+    "                 (h2-write-all fd (h2-mk-frame 1 5 1 (car r)) 0)))\n"
+    "              (t\n"
+    "               (let* ((r1 (h2/acr-h2-hpack-encode enc (list (cons \":status\" \"200\") (cons \"content-type\" \"application/grpc\")) nil))\n"
+    "                      (r2 (h2/acr-h2-hpack-encode (cdr r1) (list (cons \"grpc-status\" \"0\")) nil))\n"
+    "                      (f0 (match (apb/grpc-encode-frame nil \"\") ((res/Ok x) x) ((res/Err _) \"\"))))\n"
+    "                 (h2-write-all fd (cat (h2-mk-frame 1 4 1 (car r1)) (h2-mk-frame 0 0 1 f0) (h2-mk-frame 1 5 1 (car r2))) 0))))\n"
+    "            (net/acr-tcp-close fd) data))))))\n"
+    "(struct RawSrvGot (cnt i64) (d1 str) (d2 str))\n"
+    "(struct RawPairRes (res (res/Result bool str)) (cnt i64) (d1 str) (d2 str) (el-ns i64))\n"
+    "(def run-raw-pair ((st1 i64) (det-hex str) (split-hdr bool) (pay str)) -> RawPairRes (!io !fs-ro !actors !try)\n"
+    "  (let ((lp (net/acr-tcp-listen-opt 0)))\n"
+    "    (if (null lp) (make-rawpairres (res/Err \"listen\") 0 \"\" \"\" 0)\n"
+    "      (let* ((lfd (car lp)) (port (cdr lp))\n"
+    "             (pb (match (oct/otel-hex-to-bytes det-hex) ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "             (b64 (grpc/grpc-base64-encode pb))\n"
+    "             ((me (pid RawSrvGot)) (self))\n"
+    "             (_srv (spawn (lambda ()\n"
+    "                            (let* ((c1 (net/acr-tcp-accept-opt lfd 3000))\n"
+    "                                   (d1 (if (null c1) \"\" (let ((x (h2-serve-one c1 st1 b64 split-hdr))) (if (null x) \"\" x))))\n"
+    "                                   (c2 (net/acr-tcp-accept-opt lfd 400))\n"
+    "                                   (d2 (if (null c2) \"\" (let ((x (h2-serve-one c2 0 \"\" nil))) (if (null x) \"\" x))))\n"
+    "                                   (cnt (fx+ (if (null c1) 0 1) (if (null c2) 0 1))))\n"
+    "                              (net/acr-tcp-close lfd) (send me (make-rawsrvgot cnt d1 d2)) 0)) nil))\n"
+    "             (cfg (g/make-otelgrpcconfig (cat \"http://127.0.0.1:\" (str port)) (g/OTLP-GRPC-TRACE-PATH) nil 5000 3 10 \"\"))\n"
+    "             (t0 (sys-time-ns)) (res (g/otel-grpc-export cfg pay)) (el (fx- (sys-time-ns) t0))\n"
+    "             (got (recv-match (p p) ((:after 3000) (make-rawsrvgot 0 \"\" \"\")))))\n"
+    "        (make-rawpairres res (rawsrvgot-cnt got) (rawsrvgot-d1 got) (rawsrvgot-d2 got) el)))))\n"
+    "(def run-raw-wire-and-retryinfo () -> bool (!io !fs-ro !actors !try)\n"
+    "  (let* ((gold (build-golden-req))\n"
+    "         (r1 (run-raw-pair 8 \"" (STATUS-RI-30MS-HEX) "\" nil gold))\n"
+    "         (ok1 (and (equal (rawpairres-res r1) (res/Ok t)) (fx= (rawpairres-cnt r1) 2) (fx= (len (rawpairres-d1 r1)) 136)\n"
+    "                   (equal (oct/otel-bytes-to-hex (sub (rawpairres-d1 r1) 0 5)) \"0000000083\")\n"
+    "                   (equal (sub (rawpairres-d1 r1) 5 136) gold) (equal (rawpairres-d2 r1) (rawpairres-d1 r1))))\n"
+    "         (r2 (run-raw-pair 8 \"" (STATUS-RI-CODE3-HEX) "\" nil gold))\n"
+    "         (ok2 (and (equal (rawpairres-res r2) (res/Err \"otlp-grpc-status-8\")) (fx= (rawpairres-cnt r2) 1)))\n"
+    "         (r3 (run-raw-pair 14 \"" (STATUS-RI-120MS-14-HEX) "\" nil gold))\n"
+    "         (ok3 (and (equal (rawpairres-res r3) (res/Ok t)) (fx= (rawpairres-cnt r3) 2) (fx>= (rawpairres-el-ns r3) 100000000)))\n"
+    "         ;; Details in initial headers + grpc-status: 8 in trailers (no details) -> must NOT retry!\n"
+    "         (r4 (run-raw-pair 8 \"" (STATUS-RI-30MS-HEX) "\" t gold))\n"
+    "         (ok4 (and (equal (rawpairres-res r4) (res/Err \"otlp-grpc-status-8\")) (fx= (rawpairres-cnt r4) 1))))\n"
+    "    (and ok1 ok2 ok3 ok4)))\n"))
+
+;; Sync/Actor providers, hygienic otel-grpc-sink (var named `payload`), -bin metadata, retries, PartialSuccess, timeout, TLS.
+(def- grpc-loopback-cases-src () -> str
+  (cat
+    "(def mk-bytes ((xs (list i64)) (sb !strbuf)) -> str\n"
+    "  (if (null xs) (strbuf-to-str sb) (mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))\n"
+    "(def mk-retry-cfg ((u str) (tmo i64) (ret i64)) -> g/OtelGrpcConfig\n"
+    "  (g/make-otelgrpcconfig u (g/OTLP-GRPC-TRACE-PATH) nil tmo ret 15 \"\"))\n"
+    "(def run-sync-actor-sink-and-bin ((ep str) (mp (pid MockMsg))) -> bool (!trace !io !fs-ro !actors !try)\n"
+    "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
+    "         (sc (pw/make-otelscope \"grpc-test\" \"1.0\" (vec) 0))\n"
+    "         (bin3 (mk-bytes (list 0 255 254) (strbuf-new 3)))\n"
+    "         (cfg (g/make-otelgrpcconfig ep (g/OTLP-GRPC-TRACE-PATH)\n"
+    "                (list (cons \"X-Auth\" \"token%41\") (cons \"X-Meta-Bin\" bin3)) 5000 0 10 \"\"))\n"
+    "         (_s0 (mock-set mp (list (make-mockstep 0 \"\" 0))))\n"
+    "         (p0 (match (g/otel-grpc-provider-start r sc \"\" 512 2097152 cfg) ((res/Ok x) x) ((res/Err _) (error \"p0\"))))\n"
+    "         (_sm0 (osdk/otel-set-sampler p0 1 0))\n"
+    "         (_sp0 (with-span \"grpc.sync.span\" (list (otel-kv-str \"k\" \"v\")) 1))\n"
+    "         (fl0 (osdk/otel-force-flush p0 5000))\n"
+    "         (_sh0 (osdk/otel-shutdown p0 5000)) (_rl0 (osdk/otel-sync-release p0))\n"
+    "         (ok0 (match (mock-stats mp) ((MockStatsVal n bd md)\n"
+    "                (and (res/ok-p fl0) (fx= n 1) (verify-golden-trace-pb bd \"grpc.sync.span\" \"k\" \"v\")\n"
+    "                     (equal (get-or md \"x-auth\" \"\") \"token%41\") (equal (get-or md \"x-meta-bin\" \"\") bin3)))))\n"
+    "         (_s1 (mock-set mp (list (make-mockstep 0 \"\" 0))))\n"
+    "         (p1 (match (g/otel-grpc-actor-provider-start r sc \"\" 512 2097152 60000 cfg) ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
+    "         (_sm1 (osdk/otel-actor-set-sampler p1 0 1 0 5000))\n"
+    "         (_sp1 (with-span \"grpc.actor.span\" (list (otel-kv-str \"k\" \"actor\")) 2))\n"
+    "         (fl1 (osdk/otel-actor-force-flush p1 5000)) (sh1 (osdk/otel-actor-shutdown p1 5000))\n"
+    "         (ok1 (match (mock-stats mp) ((MockStatsVal n bd md)\n"
+    "                (and (res/ok-p fl1) (res/ok-p sh1) (fx= n 1) (verify-golden-trace-pb bd \"grpc.actor.span\" \"k\" \"actor\")\n"
+    "                     (equal (get-or md \"x-auth\" \"\") \"token%41\")))))\n"
+    "         ;; Hygienic otel-grpc-sink test with caller variable literally named `payload`.\n"
+    "         (_s2 (mock-set mp (list (make-mockstep 0 \"\" 0))))\n"
+    "         (payload ep)\n"
+    "         (p2 (match (osdk/otel-sync-provider-start r sc \"\" (osdk/OTEL-FMT-PROTOBUF) 512 2097152 0\n"
+    "                      (g/otel-grpc-sink (mk-retry-cfg payload 5000 0)))\n"
+    "               ((res/Ok x) x) ((res/Err _) (error \"p2\"))))\n"
+    "         (_sm2 (osdk/otel-set-sampler p2 1 0))\n"
+    "         (_sp2 (with-span \"grpc.sink.span\" (list (otel-kv-str \"k\" \"hyg\")) 3))\n"
+    "         (fl2 (osdk/otel-force-flush p2 5000))\n"
+    "         (_sh2 (osdk/otel-shutdown p2 5000)) (_rl2 (osdk/otel-sync-release p2))\n"
+    "         (ok2 (match (mock-stats mp) ((MockStatsVal n bd _)\n"
+    "                (and (res/ok-p fl2) (fx= n 1) (verify-golden-trace-pb bd \"grpc.sink.span\" \"k\" \"hyg\"))))))\n"
+    "    (and ok0 ok1 ok2)))\n"
+    "(def run-status-retry-partial-timeout ((ep str) (port i64) (mp (pid MockMsg))) -> bool (!io !fs-ro !actors !try)\n"
+    "  (let* ((_a1 (mock-set mp (list (make-mockstep 14 \"\" 0) (make-mockstep 14 \"\" 0) (make-mockstep 0 \"\" 0))))\n"
+    "         (r1 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok1 (match (mock-stats mp) ((MockStatsVal n _ _) (and (equal r1 (res/Ok t)) (fx= n 3)))))\n"
+    "         ;; Bare RESOURCE_EXHAUSTED(8) without RetryInfo -> immediate fail-closed, attempts == 1!\n"
+    "         (_a1b (mock-set mp (list (make-mockstep 8 \"\" 0) (make-mockstep 0 \"\" 0))))\n"
+    "         (r1b (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok1b (match (mock-stats mp) ((MockStatsVal n _ _) (and (equal r1b (res/Err \"otlp-grpc-status-8\")) (fx= n 1)))))\n"
+    "         (_a2 (mock-set mp (list (make-mockstep 3 \"\" 0) (make-mockstep 0 \"\" 0))))\n"
+    "         (r2 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok2 (match (mock-stats mp) ((MockStatsVal n _ _) (and (equal r2 (res/Err \"otlp-grpc-status-3\")) (fx= n 1)))))\n"
+    "         (_a3 (mock-set mp (list (make-mockstep 16 \"\" 0) (make-mockstep 0 \"\" 0))))\n"
+    "         (r3 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok3 (match (mock-stats mp) ((MockStatsVal n _ _) (and (equal r3 (res/Err \"otlp-grpc-status-16\")) (fx= n 1)))))\n"
+    "         (ps-rej (mk-bytes (list 10 2 8 3) (strbuf-new 4)))\n"
+    "         (_a4 (mock-set mp (list (make-mockstep 0 ps-rej 0))))\n"
+    "         (r4 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok4 (match (mock-stats mp) ((MockStatsVal n _ _) (and (equal r4 (res/Err \"otlp-grpc-partial-rejected\")) (fx= n 1)))))\n"
+    "         (ps-bad1 (mk-bytes (list 8 5) (strbuf-new 2)))\n"
+    "         (_a5 (mock-set mp (list (make-mockstep 0 ps-bad1 0))))\n"
+    "         (r5 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ps-bad2 (mk-bytes (list 10 4 18 2 255 254) (strbuf-new 6)))\n"
+    "         (_a6 (mock-set mp (list (make-mockstep 0 ps-bad2 0))))\n"
+    "         (r6 (g/otel-grpc-export (mk-retry-cfg ep 5000 3) \"x\"))\n"
+    "         (ok56 (and (equal r5 (res/Err \"otlp-grpc-malformed-response\")) (equal r6 (res/Err \"otlp-grpc-malformed-response\"))))\n"
+    "         ;; Slow server (350 ms) with 80 ms deadline (max-retries=3 & 0): both return timeout in <250 ms + airtight empty mailbox!\n"
+    "         ((me (pid sym)) (self))\n"
+    "         (_a7 (mock-set mp (list (make-mockstep 0 \"\" 350))))\n"
+    "         (_snt (send me 'mbox-clean))\n"
+    "         (t0 (sys-time-ns)) (r7 (g/otel-grpc-export (mk-retry-cfg ep 80 3) \"x\")) (e7 (fx- (sys-time-ns) t0))\n"
+    "         (_w100 (recv-match ((:after 100) t)))\n"
+    "         (mb1 (eq (recv-match (x x) ((:after 20) 'empty)) 'mbox-clean))\n"
+    "         (mb2 (eq (recv-match (_ 'stray) ((:after 20) 'empty)) 'empty))\n"
+    "         (_a7b (mock-set mp (list (make-mockstep 0 \"\" 350))))\n"
+    "         (t1 (sys-time-ns)) (r7b (g/otel-grpc-export (mk-retry-cfg ep 80 0) \"x\")) (e7b (fx- (sys-time-ns) t1))\n"
+    "         (_w100b (recv-match ((:after 100) t)))\n"
+    "         (mb3 (eq (recv-match (_ 'stray) ((:after 20) 'empty)) 'empty))\n"
+    "         (ok7 (and mb1 mb2 mb3 (equal r7 (res/Err \"otlp-grpc-timeout\")) (fx< e7 250000000)\n"
+    "                   (equal r7b (res/Err \"otlp-grpc-timeout\")) (fx< e7b 250000000)))\n"
+    "         (_a8 (mock-set mp (list (make-mockstep 0 \"\" 0))))\n"
+    "         (r8 (g/otel-grpc-export (mk-retry-cfg (cat \"HTTP://LOCALHOST:\" (str port)) 5000 0) \"x\")))\n"
+    "    (and ok1 ok1b ok2 ok3 ok4 ok56 ok7 (equal r8 (res/Ok t)))))\n"))
+
+;; Unified ALPN h2 TLS 1.3 fixture: valid pin succeeds (Ok t), wrong pin records 3 raw accepts + 0 RPCs, plus delayed-start retry.
+(def- grpc-tls-cases-src () -> str
+  (cat
+    "(struct TlsH2St (pre i64) (skip i64) (hdr str) (saw-req bool) (saw-es bool))\n"
+    "(def tls-scan-h2 ((s str) (pos i64) (n i64) (st TlsH2St)) -> TlsH2St\n"
+    "  (let ((pre (tlsh2st-pre st)) (sk (tlsh2st-skip st)) (hd (tlsh2st-hdr st))\n"
+    "        (sr (tlsh2st-saw-req st)) (es (tlsh2st-saw-es st)))\n"
+    "    (cond\n"
+    "      ((fx>= pos n) st)\n"
+    "      ((fx> pre 0)\n"
+    "       (let ((d (let ((r (fx- n pos))) (if (fx< pre r) pre r))))\n"
+    "         (tls-scan-h2 s (fx+ pos d) n (make-tlsh2st (fx- pre d) sk hd sr es))))\n"
+    "      ((fx> sk 0)\n"
+    "       (let ((d (let ((r (fx- n pos))) (if (fx< sk r) sk r))))\n"
+    "         (tls-scan-h2 s (fx+ pos d) n (make-tlsh2st 0 (fx- sk d) hd sr es))))\n"
+    "      (es st)\n"
+    "      (t\n"
+    "       (let* ((need (fx- 9 (len hd))) (rem (fx- n pos)) (tk (if (fx< need rem) need rem))\n"
+    "              (h2 (cat hd (sub s pos (fx+ pos tk)))) (np (fx+ pos tk)))\n"
+    "         (if (fx< (len h2) 9)\n"
+    "           (make-tlsh2st 0 0 h2 sr es)\n"
+    "           (let* ((flen (fxor (fxshl (byte h2 0) 16) (fxor (fxshl (byte h2 1) 8) (byte h2 2))))\n"
+    "                  (fty (byte h2 3)) (ffl (byte h2 4))\n"
+    "                  (is-rpc (or (fx= fty 1) (fx= fty 0)))\n"
+    "                  (sr2 (or sr is-rpc))\n"
+    "                  (es2 (and is-rpc (not (fx= (fxand ffl 1) 0)))))\n"
+    "             (tls-scan-h2 s np n (make-tlsh2st 0 flen \"\" sr2 es2)))))))))\n"
+    "(def tls-read-h2-end ((conn tls/TLSConnection) (st TlsH2St) (tot i64)) -> (pair (? tls/TLSConnection) bool) !io\n"
+    "  (if (and (tlsh2st-saw-es st) (fx= (tlsh2st-skip st) 0))\n"
+    "    (cons conn (tlsh2st-saw-req st))\n"
+    "    (let ((rd (tls/acr-tls-read conn 1500)))\n"
+    "      (if (or (null rd) (fx> (fx+ tot (len (cdr rd))) 65536))\n"
+    "        (cons nil (tlsh2st-saw-req st))\n"
+    "        (let* ((ch (cdr rd)) (st2 (tls-scan-h2 ch 0 (len ch) st)))\n"
+    "          (tls-read-h2-end (car rd) st2 (fx+ tot (len ch))))))))\n"
+    "(def tls-h2-serve-one ((conn tls/TLSConnection)) -> bool !io\n"
+    "  (let ((c1 (tls/acr-tls-write conn (h2/acr-h2-frame-settings nil))))\n"
+    "    (if (null c1) (progn (tls/acr-tls-close conn) nil)\n"
+    "      (let* ((rr (tls-read-h2-end c1 (make-tlsh2st 24 0 \"\" nil nil) 0))\n"
+    "             (c2 (car rr)) (got-rpc (cdr rr)))\n"
+    "        ;; Count RPC immediately upon receipt of request frames, independent of response write outcome.\n"
+    "        (if (null c2)\n"
+    "          (progn (tls/acr-tls-close c1) got-rpc)\n"
+    "          (let* ((enc (h2/acr-h2-hpack-new 4096))\n"
+    "                 (r1 (h2/acr-h2-hpack-encode enc (list (cons \":status\" \"200\") (cons \"content-type\" \"application/grpc\")) nil))\n"
+    "                 (r2 (h2/acr-h2-hpack-encode (cdr r1) (list (cons \"grpc-status\" \"0\")) nil))\n"
+    "                 (f0 (match (apb/grpc-encode-frame nil \"\") ((res/Ok x) x) ((res/Err _) \"\")))\n"
+    "                 (wire (cat (h2/acr-h2-frame-settings-ack) (h2-mk-frame 1 4 1 (car r1)) (h2-mk-frame 0 0 1 f0) (h2-mk-frame 1 5 1 (car r2))))\n"
+    "                 (c3 (tls/acr-tls-write c2 wire)))\n"
+    "            (if (null c3) (tls/acr-tls-close c2) (tls/acr-tls-close c3))\n"
+    "            got-rpc))))))\n"
+    "(def serve-tls-h2-counted ((lfd i64) (scfg tls/TLSServerCfg) (n i64) (acc i64) (rpcs i64)) -> (pair i64 i64) (!io !fs-ro)\n"
+    "  (if (fx<= n 0) (cons acc rpcs)\n"
+    "    (let ((fd (net/acr-tcp-accept-opt lfd 900)))\n"
+    "      (if (null fd) (cons acc rpcs)\n"
+    "        (let ((c (tls/acr-tls-accept-fd-opts fd scfg 900)))\n"
+    "          (if (null c)\n"
+    "            (progn (net/acr-tcp-close fd) (serve-tls-h2-counted lfd scfg (fx- n 1) (fx+ acc 1) rpcs))\n"
+    "            (let ((ok (tls-h2-serve-one c)))\n"
+    "              (serve-tls-h2-counted lfd scfg (fx- n 1) (fx+ acc 1) (if ok (fx+ rpcs 1) rpcs)))))))))\n"
+    "(def run-pinned-tls-h2 () -> bool (!io !fs-ro !actors !try)\n"
+    "  (let* ((ck (tls/acr-tls-self-signed-cert)) (cert (car ck)) (seed (cdr ck)) (pub (tls/acr-tls-cert-pubkey cert))\n"
+    "         (scfg (tls/acr-tls-server-cfg-opts cert seed (map 'alpn \"h2\"))))\n"
+    "    (if (or (null pub) (null scfg)) nil\n"
+    "      (let* ((pin-hex (oct/otel-bytes-to-hex pub))\n"
+    "             (bad-pin \"0000000000000000000000000000000000000000000000000000000000000000\")\n"
+    "             ;; 1 & 2. Single ALPN h2 TLS 1.3 fixture: valid pin succeeds (1 accept, 1 RPC); wrong pin = 3 accepts, 0 RPCs.\n"
+    "             (lp1 (net/acr-tcp-listen-opt 0))\n"
+    "             (ok12 (if (null lp1) nil\n"
+    "                     (let* ((lfd1 (car lp1)) (p1 (cdr lp1)) (ep1 (cat \"HTTPS://127.0.0.1:\" (str p1)))\n"
+    "                            ((me1 (pid (pair i64 i64))) (self))\n"
+    "                            (_s1 (spawn (lambda () (let ((ar (serve-tls-h2-counted lfd1 scfg 4 0 0))) (net/acr-tcp-close lfd1) (send me1 ar) 0)) nil))\n"
+    "                            (r-ok (g/otel-grpc-export (g/make-otelgrpcconfig ep1 (g/OTLP-GRPC-TRACE-PATH) nil 5000 0 10 pin-hex) \"tls-ok\"))\n"
+    "                            (r-bad (g/otel-grpc-export (g/make-otelgrpcconfig ep1 (g/OTLP-GRPC-TRACE-PATH) nil 3000 2 10 bad-pin) \"tls-bad\"))\n"
+    "                            (ar (recv-match (x x) ((:after 2500) (cons -1 -1)))))\n"
+    "                       (and (equal r-ok (res/Ok t)) (equal r-bad (res/Err \"otlp-grpc-tls-connect-failed\"))\n"
+    "                            (fx= (car ar) 4) (fx= (cdr ar) 1)))))\n"
+    "             ;; 3. Transient https:// connection-refused retries and succeeds once delayed TLS server binds.\n"
+    "             (lp3 (net/acr-tcp-listen-opt 0))\n"
+    "             (ok3 (if (null lp3) nil\n"
+    "                    (let* ((p3 (cdr lp3)) (_c3 (net/acr-tcp-close (car lp3)))\n"
+    "                           ((mp3 (pid MockMsg)) (spawn (lambda () (mock-loop (list (make-mockstep 0 \"\" 0)) 0 \"\" (map))) nil))\n"
+    "                           ((me3 (pid (? grpc/GrpcServer))) (self))\n"
+    "                           (_dl (spawn (lambda () (recv-match ((:after 45) t)) (send me3 (grpc/grpc-server-start-tls p3 (make-otlp-routes mp3) cert seed (map))) 0) nil))\n"
+    "                           (r3 (g/otel-grpc-export (g/make-otelgrpcconfig (cat \"https://127.0.0.1:\" (str p3)) (g/OTLP-GRPC-TRACE-PATH) nil 4000 5 25 pin-hex) \"tls-retry\"))\n"
+    "                           (s3 (recv-match (s s) ((:after 2000) nil)))\n"
+    "                           (_st3 (if (null s3) nil (grpc/grpc-server-stop s3))) (_ms3 (send mp3 (MockStop))))\n"
+    "                      (equal r3 (res/Ok t))))))\n"
+    "        (and ok12 ok3)))))\n"))
+
+;; Assemble full live loopback test program (h2c + raw h2c wire + pinned TLS 1.3 ALPN h2).
+(def- grpc-loopback-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import acr_net :as net)\n"
+    "(import acr_h2 :as h2)\n"
+    "(import acr_proto :as apb)\n"
+    "(import acr_grpc :as grpc)\n"
+    "(import acr_tls :as tls)\n"
+    "(import otel.context :as oct)\n"
+    "(import otel.env :as oenv)\n"
+    "(import otel.sdk :as osdk)\n"
+    "(import otel.proto_wire :as pw)\n"
+    "(import otel.export_grpc :as g)\n"
+    (build-golden-req-src)
+    (golden-pb-decoder-src)
+    (collector-actor-src)
+    (raw-h2-wire-src)
+    (grpc-loopback-cases-src)
+    (grpc-tls-cases-src)
+    "(def main () -> i64 (!trace !io !fs-ro !actors !try)\n"
+    "  (let* (((mp (pid MockMsg)) (spawn (lambda () (mock-loop nil 0 \"\" (map))) nil))\n"
+    "         (srv (grpc/grpc-server-start 0 (make-otlp-routes mp))))\n"
+    "    (if (null srv) (progn (send mp (MockStop)) 1)\n"
+    "      (let* ((port (grpc/grpc-server-port srv)) (ep (cat \"http://127.0.0.1:\" (str port)))\n"
+    "             (ok-sa (run-sync-actor-sink-and-bin ep mp))\n"
+    "             (ok-st (run-status-retry-partial-timeout ep port mp))\n"
+    "             (_stop (grpc/grpc-server-stop srv)) (_ms (send mp (MockStop)))\n"
+    "             (ok-rw (run-raw-wire-and-retryinfo))\n"
+    "             (ok-tls (run-pinned-tls-h2)))\n"
+    "        (cond ((not ok-sa) 2) ((not ok-st) 3) ((not ok-rw) 4) ((not ok-tls) 5) (t 0))))))\n"))
+
+;; Run Test 2 against live pure-Alien acr_grpc h2c, raw h2c wire, and pinned TLS 1.3 ALPN h2 servers.
+(def- test-grpc-loopback ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "grpc_loopback" (grpc-loopback-src)
+               (list "--acr" "--otel" "--caps" "trace,io,fs-ro,net,actors,try")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w4-otlp-grpc-loopback-h2c-tls-and-golden-wire" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w4-otlp-grpc-loopback-h2c-tls-and-golden-wire"
+          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Optional Live Upstream otelcol Smoke Check
+;; ---------------------------------------------------------------------------
+
+;; Build a tiny OTLP/gRPC client binary exporting one golden trace batch to http://127.0.0.1:<port>.
+(def- otelcol-client-src ((port i64)) -> str
+  (cat
+    "(import result :as res)\n"
+    "(import otel.context :as oct)\n"
+    "(import otel.proto_wire :as pw)\n"
+    "(import otel.export_grpc :as g)\n"
+    (build-golden-req-src)
+    "(def main () -> i64 (!io !fs-ro !actors !try)\n"
+    "  (let ((cfg (g/make-otelgrpcconfig \"http://127.0.0.1:" (str port) "\" (g/OTLP-GRPC-TRACE-PATH) nil 5000 3 100 \"\")))\n"
+    "    (if (res/ok-p (g/otel-grpc-export cfg (build-golden-req))) 0 1)))\n"))
+
+;; Spawn live upstream otelcol on a verified-free loopback port, verify PID alive + listening, export, and clean up.
+(def- test-live-otelcol ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((ocol (which-path "otelcol")))
+    (if (fx= (len ocol) 0)
+      (record-skip "w4-live-otelcol-smoke" "otelcol not found" st)
+      (let* ((pr (run-cmd (list "bash" "-c"
+                            "p=43210; while [ $p -lt 44000 ]; do if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then echo $p; exit 0; fi; p=$((p+1)); done; exit 1")))
+             (port-s (trim-nl (nth 1 pr)))
+             (port (if (and (fx= (nth 0 pr) 0) (fx> (len port-s) 0)) (int port-s) 0)))
+        (if (fx<= port 0)
+          (check "w4-live-otelcol-smoke" nil "no free loopback port for otelcol" st)
+          (let* ((cfg-p (cat dir "/otelcol.yaml"))
+                 (yaml (cat "receivers:\n  otlp:\n    protocols:\n      grpc:\n        endpoint: 127.0.0.1:"
+                            (str port) "\nexporters:\n  debug: {}\nservice:\n  pipelines:\n    traces:\n"
+                            "      receivers: [otlp]\n      exporters: [debug]\n"))
+                 (_w (write-file cfg-p yaml))
+                 (cc (compile-bin dir "otelcol_cli" (otelcol-client-src port) (list "--acr")))
+                 (cr (cdr cc)))
+            (if (not (fx= (nth 0 cr) 0))
+              (check "w4-live-otelcol-smoke" nil (nth 3 cr) st)
+              (let* ((sh-cmd (cat "\"" ocol "\" --config \"" cfg-p "\" >/dev/null 2>&1 & P=$!; "
+                                  "trap 'kill $P 2>/dev/null || true; wait $P 2>/dev/null || true' EXIT; "
+                                  "ok=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
+                                  "kill -0 $P 2>/dev/null || { echo otelcol-died; exit 1; }; "
+                                  "if (exec 3<>/dev/tcp/127.0.0.1/" (str port) ") 2>/dev/null; then exec 3>&-; ok=1; break; fi; "
+                                  "sleep 0.1; done; [ $ok -eq 1 ] || { echo otelcol-not-ready; exit 1; }; "
+                                  "kill -0 $P 2>/dev/null || { echo otelcol-died; exit 1; }; "
+                                  "\"" (car cc) "\" --call main --args '()'"))
+                     (rr (run-cmd (list "bash" "-c" sh-cmd))))
+                (check "w4-live-otelcol-smoke"
+                  (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))))))
+
+;; Build a tiny OTLP/gRPC binary verifying instant fail-closed (<500 ms on 5000 ms timeout) when ALIEN_ACR_MAX_LIVE=1:
+;; holding slot 1 with a live actor triggers worker-spawn exhaustion immediately with zero FD or mailbox leak.
+(def- spawn-limit-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import otel.export_grpc :as g)\n"
+    "(def main () -> i64 (!io !fs-ro !actors !try)\n"
+    "  (let* ((cfg (g/make-otelgrpcconfig \"http://127.0.0.1:4317\" (g/OTLP-GRPC-TRACE-PATH) nil 5000 0 10 \"\"))\n"
+    "         (_h (spawn (lambda () (recv-match ((:after 120) 0))) nil))\n"
+    "         (t0 (sys-time-ns)) (r (g/otel-grpc-export cfg \"x\")) (e (fx- (sys-time-ns) t0)))\n"
+    "    (if (and (equal r (res/Err \"otlp-grpc-spawn-failed\")) (fx< e 500000000)) 0 1)))\n"))
+
+;; Verify both worker-spawn and gate-spawn exhaustion under ALIEN_ACR_MAX_LIVE=1 fail closed instantly (<500 ms).
+(def- test-spawn-exhaustion ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "grpc_spawn_lim" (spawn-limit-src) (list "--acr")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w4-otlp-grpc-spawn-exhaustion-instant-fail" nil (nth 3 cr) st)
+      (let ((rr (run-cmd (list "sh" "-c" (cat "ALIEN_ACR_MAX_LIVE=1 \"" (car cc) "\" --call main --args '()'")))))
+        (check "w4-otlp-grpc-spawn-exhaustion-instant-fail"
+          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+
+;; Build a self-contained binary run under external `timeout 5s env ALIEN_ACR_MAX_MBOX=1` (10x fast
+;; worker-reply ECONNREFUSED + 10x 80 ms stalled-server timeouts) AND `ALIEN_ACR_MAX_MBOX=8` (10x
+;; live 4-frame h2c Ok + 10x 80 ms stalled-server timeouts, covering acr_h2's internal stream frames).
+(def- mbox1-watchdog-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import acr_net :as net)\n"
+    "(import acr_h2 :as h2)\n"
+    "(import acr_proto :as apb)\n"
+    "(import otel.export_grpc :as g)\n"
+    "(def h2-mk-frame ((fty i64) (ffl i64) (sid i64) (pay str)) -> str\n"
+    "  (let ((n (len pay)))\n"
+    "    (cat (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))\n"
+    "         (bytes-byte fty) (bytes-byte ffl)\n"
+    "         (bytes-byte (fxand (fxshr sid 24) 127)) (bytes-byte (fxand (fxshr sid 16) 255))\n"
+    "         (bytes-byte (fxand (fxshr sid 8) 255)) (bytes-byte (fxand sid 255)) pay)))\n"
+    "(def h2-write-all ((fd i64) (s str) (off i64)) -> bool !io\n"
+    "  (if (fx>= off (len s)) t\n"
+    "    (let ((w (net/acr-tcp-write-opt fd (sub s off (len s)) 2000)))\n"
+    "      (if (or (null w) (fx<= w 0)) nil (h2-write-all fd s (fx+ off w))))))\n"
+    "(def h2-read-exact-go ((fd i64) (rem i64) (sb !strbuf)) -> (? str) !io\n"
+    "  (if (fx<= rem 0) (strbuf-to-str sb)\n"
+    "    (let ((ch (net/acr-tcp-read-opt fd rem 2000)))\n"
+    "      (if (or (null ch) (fx= (len ch) 0)) nil\n"
+    "        (let (((sb2 !strbuf) (strbuf-push-str! sb ch)))\n"
+    "          (h2-read-exact-go fd (fx- rem (len ch)) sb2))))))\n"
+    "(def h2-read-exact ((fd i64) (need i64)) -> (? str) !io\n"
+    "  (h2-read-exact-go fd need (strbuf-new need)))\n"
+    "(def h2-read-to-es ((fd i64)) -> bool !io\n"
+    "  (let ((hd (h2-read-exact fd 9)))\n"
+    "    (if (null hd) nil\n"
+    "      (let* ((flen (fxor (fxshl (byte hd 0) 16) (fxor (fxshl (byte hd 1) 8) (byte hd 2))))\n"
+    "             (fty (byte hd 3)) (ffl (byte hd 4))\n"
+    "             (pl (if (fx= flen 0) \"\" (let ((x (h2-read-exact fd flen))) (if (null x) nil x)))))\n"
+    "        (cond ((null pl) nil) ((and (fx= fty 0) (not (fx= (fxand ffl 1) 0))) t) (t (h2-read-to-es fd)))))))\n"
+    "(def serve-ok-loop ((lfd i64) (n i64)) -> i64 !io\n"
+    "  (if (fx<= n 0) (progn (net/acr-tcp-close lfd) 0)\n"
+    "    (let ((fd (net/acr-tcp-accept-opt lfd 3000)))\n"
+    "      (if (null fd) (progn (net/acr-tcp-close lfd) 0)\n"
+    "        (let ((pre (h2-read-exact fd 24)))\n"
+    "          (if (not (null pre))\n"
+    "            (let* ((_s (h2-write-all fd (h2/acr-h2-frame-settings nil) 0))\n"
+    "                   (_r (h2-read-to-es fd))\n"
+    "                   (enc (h2/acr-h2-hpack-new 4096))\n"
+    "                   (r1 (h2/acr-h2-hpack-encode enc (list (cons \":status\" \"200\") (cons \"content-type\" \"application/grpc\")) nil))\n"
+    "                   (r2 (h2/acr-h2-hpack-encode (cdr r1) (list (cons \"grpc-status\" \"0\")) nil))\n"
+    "                   (f0 (match (apb/grpc-encode-frame nil \"\") ((res/Ok x) x) ((res/Err _) \"\"))))\n"
+    "              (h2-write-all fd (cat (h2-mk-frame 1 4 1 (car r1)) (h2-mk-frame 0 0 1 f0) (h2-mk-frame 1 5 1 (car r2))) 0)))\n"
+    "          (net/acr-tcp-close fd)\n"
+    "          (serve-ok-loop lfd (fx- n 1)))))))\n"
+    "(def serve-slow-loop ((lfd i64) (n i64)) -> i64 (!io !actors)\n"
+    "  (if (fx<= n 0) (progn (net/acr-tcp-close lfd) 0)\n"
+    "    (let ((fd (net/acr-tcp-accept-opt lfd 3000)))\n"
+    "      (if (null fd) (progn (net/acr-tcp-close lfd) 0)\n"
+    "        (progn (spawn (lambda () (recv-match ((:after 350) 0)) (net/acr-tcp-close fd) 0) nil)\n"
+    "               (serve-slow-loop lfd (fx- n 1)))))))\n"
+    "(def run-10 ((c-fast g/OtelGrpcConfig) (want-ok bool) (c-slow g/OtelGrpcConfig) (i i64)) -> bool (!io !fs-ro !actors !try)\n"
+    "  (if (fx>= i 10) t\n"
+    "    (let* ((r1 (g/otel-grpc-export c-fast \"ok\"))\n"
+    "           (ok1 (if want-ok (equal r1 (res/Ok t)) (equal r1 (res/Err \"otlp-grpc-connect-failed\"))))\n"
+    "           (t0 (sys-time-ns)) (r2 (g/otel-grpc-export c-slow \"slow\")) (e2 (fx- (sys-time-ns) t0)))\n"
+    "      (if (and ok1 (equal r2 (res/Err \"otlp-grpc-timeout\")) (fx< e2 250000000))\n"
+    "        (run-10 c-fast want-ok c-slow (fx+ i 1))\n"
+    "        nil))))\n"
+    "(def noise-loop ((dst (pid sym)) (n i64)) -> i64 (!actors !try)\n"
+    "  (if (fx<= n 0) 0\n"
+    "    (progn (xa-try (lambda () (send dst 'noise)))\n"
+    "           (recv-match ((:after 5) 0))\n"
+    "           (noise-loop dst (fx- n 1)))))\n"
+    "(def drain-only-noise ((cnt i64)) -> i64 !actors\n"
+    "  (recv-match\n"
+    "    (m (if (eq m 'noise) (drain-only-noise (fx+ cnt 1)) -1))\n"
+    "    ((:after 20) cnt)))\n"
+    "(def serve-close-count ((lfd i64) (rem i64) (acc i64) (rport i64)) -> i64 !io\n"
+    "  (if (fx<= rem 0)\n"
+    "    (progn (net/acr-tcp-close lfd)\n"
+    "           (let ((cf (net/acr-tcp-connect-opt \"127.0.0.1\" rport 1000)))\n"
+    "             (if (not (null cf)) (progn (net/acr-tcp-write-opt cf (str acc) 1000) (net/acr-tcp-close cf) 0) 0)))\n"
+    "    (let ((fd (net/acr-tcp-accept-opt lfd 600)))\n"
+    "      (if (null fd)\n"
+    "        (serve-close-count lfd 0 acc rport)\n"
+    "        (progn (net/acr-tcp-close fd) (serve-close-count lfd (fx- rem 1) (fx+ acc 1) rport))))))\n"
+    "(def main-mbox1 () -> i64 (!io !fs-ro !actors !try)\n"
+    "  (let ((lc (net/acr-tcp-listen-opt 0)) (ls (net/acr-tcp-listen-opt 0))\n"
+    "        (lr (net/acr-tcp-listen-opt 0)) (lrep (net/acr-tcp-listen-opt 0)))\n"
+    "    (if (or (null lc) (null ls) (null lr) (null lrep)) 1\n"
+    "      (let* (((me (pid sym)) (self))\n"
+    "             (cp (cdr lc)) (_cc (net/acr-tcp-close (car lc)))\n"
+    "             (_ss (spawn (lambda () (serve-slow-loop (car ls) 10)) nil))\n"
+    "             (_sr (spawn (lambda () (serve-close-count (car lr) 4 0 (cdr lrep))) nil))\n"
+    "             ;; Pre-fill the caller's ONLY mailbox slot (100% FULL, 0 free slots!) AND hammer it with concurrent noise.\n"
+    "             (_pf (send me 'pre-filled-msg))\n"
+    "             (_ns (spawn (lambda () (noise-loop me 120)) nil))\n"
+    "             (pin0 \"0000000000000000000000000000000000000000000000000000000000000000\")\n"
+    "             (c-ret (g/make-otelgrpcconfig (cat \"https://127.0.0.1:\" (str (cdr lr))) (g/OTLP-GRPC-TRACE-PATH) nil 2000 2 15 pin0))\n"
+    "             (c-ref (g/make-otelgrpcconfig (cat \"http://127.0.0.1:\" (str cp)) (g/OTLP-GRPC-TRACE-PATH) nil 2000 0 10 \"\"))\n"
+    "             (c-sl (g/make-otelgrpcconfig (cat \"http://127.0.0.1:\" (str (cdr ls))) (g/OTLP-GRPC-TRACE-PATH) nil 80 0 10 \"\"))\n"
+    "             ;; Run 3-attempt controlled-endpoint retry FIRST right inside the active noise window.\n"
+    "             (tr0 (sys-time-ns)) (r-ret (g/otel-grpc-export c-ret \"retry-full\")) (er0 (fx- (sys-time-ns) tr0))\n"
+    "             (ok (run-10 c-ref nil c-sl 0))\n"
+    "             (afd (net/acr-tcp-accept-opt (car lrep) 2000))\n"
+    "             (acc-s (if (null afd) \"\" (let ((s (net/acr-tcp-read-opt afd 16 1000))) (net/acr-tcp-close afd) (if (null s) \"\" s))))\n"
+    "             (_clrep (net/acr-tcp-close (car lrep)))\n"
+    "             (ok-ret (and (equal r-ret (res/Err \"otlp-grpc-tls-connect-failed\")) (equal acc-s \"3\") (fx>= er0 35000000)))\n"
+    "             (_w (recv-match ((:after 100) t)))\n"
+    "             (first-ok (eq (recv-match (m m) ((:after 20) 'empty)) 'pre-filled-msg))\n"
+    "             (nc (drain-only-noise 0))\n"
+    "             (empty (eq (recv-match (_ 'stray) ((:after 20) 'empty)) 'empty)))\n"
+    "        (if (and ok ok-ret first-ok (fx>= nc 0) empty) 0 1)))))\n"
+    "(def main-mbox3 () -> i64 (!io !fs-ro !actors !try)\n"
+    "  (let ((lo (net/acr-tcp-listen-opt 0)) (ls (net/acr-tcp-listen-opt 0)))\n"
+    "    (if (or (null lo) (null ls)) 1\n"
+    "      (let* (((me (pid sym)) (self))\n"
+    "             (_so (spawn (lambda () (serve-ok-loop (car lo) 10)) nil))\n"
+    "             (_ss (spawn (lambda () (serve-slow-loop (car ls) 10)) nil))\n"
+    "             (_pf (send me 'pre-filled-msg))\n"
+    "             (_ns (spawn (lambda () (noise-loop me 60)) nil))\n"
+    "             (c-ok (g/make-otelgrpcconfig (cat \"http://127.0.0.1:\" (str (cdr lo))) (g/OTLP-GRPC-TRACE-PATH) nil 2000 0 10 \"\"))\n"
+    "             (c-sl (g/make-otelgrpcconfig (cat \"http://127.0.0.1:\" (str (cdr ls))) (g/OTLP-GRPC-TRACE-PATH) nil 80 0 10 \"\"))\n"
+    "             (ok (run-10 c-ok t c-sl 0))\n"
+    "             (_w (recv-match ((:after 100) t)))\n"
+    "             (first-ok (eq (recv-match (m m) ((:after 20) 'empty)) 'pre-filled-msg))\n"
+    "             (nc (drain-only-noise 0))\n"
+    "             (empty (eq (recv-match (_ 'stray) ((:after 20) 'empty)) 'empty)))\n"
+    "        (if (and ok first-ok (fx>= nc 1) empty) 0 1)))))\n"))
+
+;; Verify ALIEN_ACR_MAX_MBOX=1 (10x fast worker reply + 10x 80 ms timeout) and ALIEN_ACR_MAX_MBOX=8
+;; (10x live h2c Ok + 10x 80 ms timeout) under external 5s watchdogs with empty mailbox afterward.
+(def- test-mbox1-watchdog ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "grpc_mbox1" (mbox1-watchdog-src) (list "--acr")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w4-otlp-grpc-max-mbox-1-watchdog" nil (nth 3 cr) st)
+      (let ((r1 (run-cmd (list "sh" "-c" (cat "timeout 5s env ALIEN_ACR_MAX_MBOX=1 \"" (car cc) "\" --call main-mbox1 --args '()'"))))
+            (r8 (run-cmd (list "sh" "-c" (cat "timeout 5s env ALIEN_ACR_MAX_MBOX=8 \"" (car cc) "\" --call main-mbox3 --args '()'")))))
+        (check "w4-otlp-grpc-max-mbox-1-watchdog"
+          (and (fx= (nth 0 r1) 0) (equal (trim-nl (nth 1 r1)) "0")
+               (fx= (nth 0 r8) 0) (equal (trim-nl (nth 1 r8)) "0"))
+          (cat (nth 3 r1) " / " (nth 3 r8)) st)))))
+
+;; Main entrypoint executing all Wave 4 OTLP/gRPC tests in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien-otel-w4-grpc-" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (s0 (cons 0 0))
+         (s1 (test-unit-validation dir s0))
+         (s2 (test-grpc-loopback dir s1))
+         (s3 (test-spawn-exhaustion dir s2))
+         (s4 (test-mbox1-watchdog dir s3))
+         (s5 (test-live-otelcol dir s4))
+         (_rm (run-cmd (list "rm" "-rf" dir)))
+         (fails (car s5))
+         (skips (cdr s5)))
+    (cond
+      ((fx> fails 0)
+       (print (cat "=== WAVE 4 OTLP/gRPC TESTS FAILED: " (str fails) " ==="))
+       (error "otlp_grpc_test failed"))
+      ((fx> skips 0)
+       (print (cat "=== WAVE 4 OTLP/gRPC TESTS PASSED-WITH-SKIPS (" (str skips) ") ==="))
+       0)
+      (t
+       (print "=== ALL WAVE 4 OTLP/gRPC TESTS PASSED ===")
+       0))))
