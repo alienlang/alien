@@ -17,15 +17,24 @@
     (let ((v (wt/req-header-get req name)))
       (if (null v) "" v)))
 
-  ;; Extract and normalize W3C (traceparent, tracestate, baggage) from an incoming AlienWeb WebReq.
-  ;; Malformed headers never abort request handling; invalid fields degrade cleanly to empty strings.
+  ;; Extract and normalize W3C (traceparent, tracestate) and baggage INDEPENDENTLY from an AlienWeb WebReq.
+  ;; Malformed baggage degrades only baggage to "" while preserving valid traceparent/tracestate, and vice versa.
   (def otel-web-extract-bundle ((req wt/WebReq)) -> oct/OtelPropBundle
-    (let ((tp (req-hdr-or req "traceparent"))
-          (ts (req-hdr-or req "tracestate"))
-          (bag (req-hdr-or req "baggage")))
-      (match (oct/otel-bundle-parse tp ts bag t)
-        ((res/Ok b) b)
-        ((res/Err _) (oct/make-otelpropbundle "" "" "")))))
+    (let* ((tp (req-hdr-or req "traceparent"))
+           (ts (req-hdr-or req "tracestate"))
+           (bag (req-hdr-or req "baggage"))
+           (trace-b
+             (match (oct/otel-bundle-parse tp ts "" t)
+               ((res/Ok b) b)
+               ((res/Err _) (oct/make-otelpropbundle "" "" ""))))
+           (bag-s
+             (match (oct/otel-bundle-parse "" "" bag t)
+               ((res/Ok b) (oct/otelpropbundle-baggage b))
+               ((res/Err _) ""))))
+      (oct/make-otelpropbundle
+        (oct/otelpropbundle-ctx trace-b)
+        (oct/otelpropbundle-tracestate trace-b)
+        bag-s)))
 
   ;; Enforce Section 6.1 S5: strip W3C Baggage when forwarding across origins (same-origin == nil).
   (def otel-web-strip-cross-origin-baggage ((same-origin bool) (bag str)) -> str
@@ -43,18 +52,30 @@
       ((prop-hdr-p (car (car hs))) (strip-prop-hdrs (cdr hs) acc))
       (t (strip-prop-hdrs (cdr hs) (cons (car hs) acc)))))
 
+  ;; Drop only W3C baggage headers from hs in one O(n) pass (preserving explicit traceparent/tracestate).
+  (def- strip-baggage-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null hs) (reverse acc))
+      ((equal (wt/ascii-lower (car (car hs))) "baggage") (strip-baggage-hdrs (cdr hs) acc))
+      (t (strip-baggage-hdrs (cdr hs) (cons (car hs) acc)))))
+
   ;; Inject the active Layer A trace context into outbound HTTP headers, stripping baggage cross-origin.
+  ;; When no active context exists (including under --no-otel), preserves explicit traceparent/tracestate headers
+  ;; untouched while still stripping cross-origin baggage when same-origin is nil.
   (def otel-web-inject-headers ((headers (list (pair str str))) (same-origin bool))
                                -> (list (pair str str)) !trace
-    (let* ((base (strip-prop-hdrs headers nil))
-           (ctx (otel-ctx-get))
+    (let* ((ctx (otel-ctx-get))
            (ts (otel-ctx-tracestate))
            (bag (otel-web-strip-cross-origin-baggage same-origin (otel-ctx-baggage))))
       (match (oct/otel-ctx-to-traceparent ctx)
         ((res/Err _)
-         (if (fx> (len bag) 0) (cons (cons "baggage" bag) base) base))
+         (cond
+           ((not same-origin) (strip-baggage-hdrs headers nil))
+           ((fx> (len bag) 0) (cons (cons "baggage" bag) (strip-baggage-hdrs headers nil)))
+           (t headers)))
         ((res/Ok tp)
-         (let* ((h1 (cons (cons "traceparent" tp) base))
+         (let* ((base (strip-prop-hdrs headers nil))
+                (h1 (cons (cons "traceparent" tp) base))
                 (h2 (if (fx> (len ts) 0) (cons (cons "tracestate" ts) h1) h1)))
            (if (fx> (len bag) 0) (cons (cons "baggage" bag) h2) h2))))))
 
@@ -82,9 +103,9 @@
           (list (otel-kv-str "http.request.method" method)
                 (otel-kv-str "url.path" path))
           (let* ((resp (funcall handler req env))
-                 (st (wt/webresp-status resp))
-                 (_a (trace-attr (otel-kv-i64 "http.response.status_code" st)))
-                 (_e (if (fx>= st 500) (otel-span-set-status 2 "http-server-error") nil)))
+                 (st (wt/webresp-status resp)))
+            (trace-attr (otel-kv-i64 "http.response.status_code" st))
+            (if (fx>= st 500) (otel-span-set-status 2 "http-server-error") nil)
             (attach-resp-trace resp (otel-ctx-get) (otel-ctx-tracestate)))))))
 
   ;; Execute an outbound HTTP client call inside a CLIENT span (SpanKind = 3) with HTTP semantic attributes.
