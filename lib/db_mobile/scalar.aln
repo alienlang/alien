@@ -38,18 +38,31 @@
   (def dbm-f64-finite-p ((r f64)) -> bool
     (and (f64= r r) (f64= (f64- r r) 0.0)))
 
-  ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end) using SIMD ASCII skip.
-  (def- utf8-range-loop ((raw str) (i i64) (end i64)) -> bool
+  ;; Advance i across leading ASCII bytes in raw[i..end) one byte at a time (tail of 4-byte SWAR scan).
+  (def- skip-ascii-tail ((raw str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx< (at raw i) 128))
+      (skip-ascii-tail raw (fx+ i 1) end)
+      i))
+
+  ;; Skip ASCII bytes in raw[i..end) in strict O(end - i) via zero-alloc 4-byte SWAR (never reads past end).
+  (def- skip-ascii-bounded ((raw str) (i i64) (end i64)) -> i64
+    (if (and (fx<= (fx+ i 4) end) (fx= (fxand (bytes-u32-at raw i) 2155905152) 0))
+      (skip-ascii-bounded raw (fx+ i 4) end)
+      (skip-ascii-tail raw i end)))
+
+  ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end).
+  ;; Uses SIMD bytes-find-non-ascii when end == len(raw) and bounded 4-byte SWAR on interior slices (strict O(end - i)).
+  (def- utf8-range-loop ((raw str) (i i64) (end i64) (full? bool)) -> bool
     (if (fx>= i end)
       t
-      (let ((j (bytes-find-non-ascii raw i)))
+      (let ((j (if full? (bytes-find-non-ascii raw i) (skip-ascii-bounded raw i end))))
         (if (fx>= j end)
           t
           (let ((b0 (at raw j)))
             (cond
               ((and (fx>= b0 194) (fx<= b0 223))
                (if (and (fx< (fx+ j 1) end) (fx= (fxand (at raw (fx+ j 1)) 192) 128))
-                 (utf8-range-loop raw (fx+ j 2) end)
+                 (utf8-range-loop raw (fx+ j 2) end full?)
                  nil))
               ((and (fx>= b0 224) (fx<= b0 239))
                (if (fx< (fx+ j 2) end)
@@ -58,7 +71,7 @@
                    (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
                             (not (and (fx= b0 224) (fx< b1 160)))
                             (not (and (fx= b0 237) (fx>= b1 160))))
-                     (utf8-range-loop raw (fx+ j 3) end)
+                     (utf8-range-loop raw (fx+ j 3) end full?)
                      nil))
                  nil))
               ((and (fx>= b0 240) (fx<= b0 244))
@@ -69,7 +82,7 @@
                    (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
                             (not (and (fx= b0 240) (fx< b1 144)))
                             (not (and (fx= b0 244) (fx>= b1 144))))
-                     (utf8-range-loop raw (fx+ j 4) end)
+                     (utf8-range-loop raw (fx+ j 4) end full?)
                      nil))
                  nil))
               (t nil)))))))
@@ -78,7 +91,7 @@
   (def dbm-utf8-range-p ((raw str) (i i64) (end i64)) -> bool
     (cond
       ((or (fx< i 0) (fx< end i) (fx> end (len raw))) nil)
-      (t (utf8-range-loop raw i end))))
+      (t (utf8-range-loop raw i end (fx= end (len raw))))))
 
   ;; True when byte string s is strictly valid RFC 3629 UTF-8.
   (def dbm-utf8-valid-p ((s str)) -> bool

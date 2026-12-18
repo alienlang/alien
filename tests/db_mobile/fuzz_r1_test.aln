@@ -4,6 +4,7 @@
 ;;; isolation + GC stress + arena-dirty tests, and full -> search -> core -> local profile-downgrade tests.
 ;;; Runs natively (default GC and --gc-size 64K), under wasm32-wasi (node), and on aarch64-linux (qemu-aarch64).
 (import result :as res)
+(import db_mobile.scalar :as dsc)
 (import db_mobile.proto :as pr)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
@@ -415,12 +416,67 @@
          (chk "dg-man3-c-ok" (fx= (pr/msg-code (cdr c-ok3)) (sc/STATUS-OK)))
          (chk "dg-man3-l-ok" (fx= (pr/msg-code (cdr l-ok3)) (sc/STATUS-OK))))))
 
-;; Entrypoint executing all section 13.1 fuzz, R1 handle isolation, and profile-downgrade suites.
-(def main () -> i64 !ffi
+;; Build a buffer of k repetitions of chunk (exact single-buffer fill, tail-recursive).
+(def- repeat-chunk-loop ((chunk str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (repeat-chunk-loop chunk (fx- k 1) (strbuf-push-str! sb chunk))))
+
+;; Validate interior slice raw[0..slen) k times via dsc/dbm-utf8-range-p (tail-recursive).
+(def- scan-utf8-prefix-slice ((raw str) (slen i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((dsc/dbm-utf8-range-p raw 0 slen)
+     (scan-utf8-prefix-slice raw slen (fx- k 1)))
+    (t nil)))
+
+;; Time k interior-slice validations of raw[0..len(chunk)) followed by k*8 pure-ASCII tail bytes (O(k) vs O(k^2)).
+(def- time-utf8-slices-ns ((chunk str) (k i64)) -> i64 !io
+  (let* ((st (len chunk))
+         (tail (repeat-chunk-loop "aaaaaaaa" k (strbuf-new (fx* k 8))))
+         (raw (cat chunk tail))
+         (t0 (sys-time-ns))
+         (ok (scan-utf8-prefix-slice raw st k))
+         (t1 (sys-time-ns)))
+    (if ok (fx- t1 t0) -1)))
+
+;; Build an MvList of n 4-byte ASCII strings for ADMQ decode linearity verification.
+(def- make-ascii-mv-list ((n i64) (i i64) (v (!vec pr/Mv))) -> pr/Mv
+  (if (fx>= i n) (pr/MvList v) (make-ascii-mv-list n (fx+ i 1) (vec-set v i (pr/MvStr "abcd")))))
+
+;; Guard strict O(N) linearity of dbm-utf8-range-p (ASCII, 2B, 3B, and 4B prefixes) and admq-decode.
+(def- test-utf8-range-linearity () -> bool !io
+  (let* ((c-asc "abcdefgh")
+         (c-2b (cat (bytes-byte 195) (bytes-byte 169) "abcdef"))
+         (c-3b (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "abcde"))
+         (c-4b (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "abcd"))
+         ;; 4x input size (4k -> 16k slices, 32 KiB -> 128 KiB): O(N) is ~4x (< 10x), O(N^2) is ~15-16x (> 10 ms)!
+         (a1 (time-utf8-slices-ns c-asc 4000)) (a2 (time-utf8-slices-ns c-asc 16000))
+         (b1 (time-utf8-slices-ns c-2b 4000)) (b2 (time-utf8-slices-ns c-2b 16000))
+         (c1 (time-utf8-slices-ns c-3b 4000)) (c2 (time-utf8-slices-ns c-3b 16000))
+         (d1 (time-utf8-slices-ns c-4b 4000)) (d2 (time-utf8-slices-ns c-4b 16000))
+         ;; ADMQ wire pre-scan linearity on 2k vs 8k short ASCII strings (O(N) ~4x, O(N^2) ~11-15x):
+         (e1 (match (pr/admq-encode (pr/OP-WRITE) (make-ascii-mv-list 2000 0 (vec-make 2000 (pr/MvNull))))
+               ((res/Ok s) s) ((res/Err _) "")))
+         (e2 (match (pr/admq-encode (pr/OP-WRITE) (make-ascii-mv-list 8000 0 (vec-make 8000 (pr/MvNull))))
+               ((res/Ok s) s) ((res/Err _) "")))
+         (p0 (sys-time-ns))
+         (ok1 (match (pr/admq-decode e1 (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok _) t) ((res/Err _) nil)))
+         (p1 (sys-time-ns))
+         (ok2 (match (pr/admq-decode e2 (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok _) t) ((res/Err _) nil)))
+         (p2 (sys-time-ns))
+         (dt1 (fx- p1 p0)) (dt2 (fx- p2 p1)))
+    (and (chk "utf8-lin-asc-ok" (and (fx>= a1 0) (fx>= a2 0) (or (fx< a2 1500000) (fx< a2 (fx* a1 9)))))
+         (chk "utf8-lin-2b-ok" (and (fx>= b1 0) (fx>= b2 0) (or (fx< b2 1500000) (fx< b2 (fx* b1 9)))))
+         (chk "utf8-lin-3b-ok" (and (fx>= c1 0) (fx>= c2 0) (or (fx< c2 1500000) (fx< c2 (fx* c1 9)))))
+         (chk "utf8-lin-4b-ok" (and (fx>= d1 0) (fx>= d2 0) (or (fx< d2 1500000) (fx< d2 (fx* d1 9)))))
+         (chk "admq-lin-ok" (and ok1 ok2 (or (fx< dt2 1500000) (fx< dt2 (fx* dt1 8))))))))
+
+;; Entrypoint executing all section 13.1 fuzz, R1 handle isolation, profile-downgrade, and UTF-8 linearity suites.
+(def main () -> i64 (!io !ffi)
   (if (and (test-wire-fuzz-suite)
            (test-r1-handle-primitives)
            (test-r1-db-shell-isolation)
-           (test-profile-downgrade))
+           (test-profile-downgrade)
+           (test-utf8-range-linearity))
     0
     1))
 
