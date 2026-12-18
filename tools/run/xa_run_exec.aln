@@ -730,11 +730,11 @@
 ;; CLI Option Parsing, Capability Validation & Help Text
 ;; ---------------------------------------------------------------------------
 
-;; Check whether a single capability token is one of the 9 supported static capability names.
+;; Check whether a single capability token is one of the 11 supported static capability names.
 (def xar-caps-name-ok-p (s)
   (or (equal s "io") (equal s "fs-ro") (equal s "fs-rw") (equal s "fs")
       (equal s "net") (equal s "exec") (equal s "actors") (equal s "jit")
-      (equal s "try")))
+      (equal s "try") (equal s "ffi") (equal s "trace")))
 
 ;; Validate each comma-separated capability token inside a --caps specification.
 (def xar-caps-parts-valid-loop (s n start i)
@@ -792,7 +792,7 @@
       (if (xar-caps-valid-p v)
         (xar-parse-args-loop (cdr rest) (put opts "caps" v))
         (cons nil (cat "invalid --caps value: " (car rest)
-                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))))))
+                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi, trace)"))))))
 
 ;; Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
 (def- xar-gc-size-loop ((s str) (i i64) (n i64) (acc i64)) -> bool
