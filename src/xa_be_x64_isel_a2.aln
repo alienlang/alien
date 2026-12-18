@@ -1417,11 +1417,11 @@
                   (xa-be-x64-facts-imm-p (nth 2 ve) nil)))))
       (t nil))))
 
-;; True when `op` is statically proven to be a non-pointer immediate (`tag == 0` or `tag == 7`: fixnum, nil, bool).
-(def xa-be-x64-vec-make-imm-p (op valtbl)
+;; True when `op` is statically proven to be a non-pointer immediate (`tag == 0` or `tag == 7`: fixnum or nil).
+(def- xa-be-x64-vec-make-imm-p (op valtbl)
   (let ((tg (xa-air-v-op-tag op)))
     (cond
-      ((or (eq tg 'imm-nil) (eq tg 'imm-t)) t)
+      ((eq tg 'imm-nil) t)
       ((eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op)))
       ((eq tg 'var)
        (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
@@ -1430,67 +1430,187 @@
                   (xa-be-x64-facts-imm-p (nth 2 ve) t)))))
       (t nil))))
 
-;; Inline small-n (0..24) immediate-init bump-alloc fast path for `call.rt rt_b_vec_make(n_v, init)` on x86-64.
-;; Any bad tag, n < 0 or n > 24, heap-pointer init, wrap, or hp+totb > hl falls back to cold `call rt_b_vec_make`.
-;; Preserves rdi (n_v) and rsi (init) across all checks so the cold slow path needs zero argument reloading.
+;; Emit 2x-unrolled pure-GPR fill for non-proven-immediate `init` (avoids `movq xmm, ptr` R2-03 k57 pointer taint).
+(def- xa-be-x64-emit-vmk-fill-gpr (ng lloop ldone st)
+  (->> st
+    (xa-be-x64-emit (list 3 10 16 6))
+    (xa-be-x64-emit (list 3 11 -8 6))
+    (xa-be-x64-emit (list 10 ng 16))
+    (xa-be-x64-emit (list 5 "be" ldone))
+    (xa-be-x64-emit (list 14 8 10 24))
+    (xa-be-x64-emit (list 14 1 11 -8))
+    (xa-be-x64-emit (list 0 lloop))
+    (xa-be-x64-emit (list 3 8 0 6))
+    (xa-be-x64-emit (list 11 8 8))
+    (xa-be-x64-emit (list 22 8 1))
+    (xa-be-x64-emit (list 5 "b" lloop))))
+
+;; Return the 64-bit tagged immediate word when `op` is a compile-time constant `nil` (7) or fixnum `k*8`, else nil.
+(def- xa-be-x64-vec-make-const-init (op valtbl)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((eq tg 'imm-nil) 7)
+      ((and (eq tg 'imm-i) (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 op))) (* (xa-air-v-op-arg1 op) 8))
+      ((eq tg 'var)
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+         (if (and (not (null ve)) (xa-be-x64-facts-tag7-p (nth 2 ve))) 7 nil)))
+      (t nil))))
+
+;; True when fact list `fs` proves `(tag 7)` (uniquely `nil = 7`).
+(def- xa-be-x64-facts-tag7-p (fs)
+  (cond
+    ((null fs) nil)
+    ((and (pairp (car fs)) (or (equal (car (car fs)) "tag") (eq (car (car fs)) 'tag))
+          (pairp (cdr (car fs))) (equal (nth 1 (car fs)) 7)) t)
+    (t (xa-be-x64-facts-tag7-p (cdr fs)))))
+
+;; Extract proven small fixnum range `(lo . hi)` with `0 <= lo <= hi <= 24` from `op` (`imm-i` or `valtbl` `(range lo hi)`), else nil.
+(def xa-be-x64-vec-make-range (op valtbl)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((and (eq tg 'imm-i) (numberp (xa-air-v-op-arg1 op)) (>= (xa-air-v-op-arg1 op) 0) (<= (xa-air-v-op-arg1 op) 24))
+       (cons (xa-air-v-op-arg1 op) (xa-air-v-op-arg1 op)))
+      ((eq tg 'var)
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+         (if (null ve) nil (xa-be-x64-facts-small-range (nth 2 ve)))))
+      (t nil))))
+
+;; Scan AIR fact list `fs` for `(range lo hi)` with `0 <= lo <= hi <= 24`, returning `(lo . hi)` or nil.
+(def- xa-be-x64-facts-small-range (fs)
+  (cond
+    ((null fs) nil)
+    ((and (pairp (car fs)) (or (equal (car (car fs)) "range") (eq (car (car fs)) 'range))
+          (pairp (cdr (car fs))) (pairp (cdr (cdr (car fs))))
+          (numberp (nth 1 (car fs))) (numberp (nth 2 (car fs)))
+          (>= (nth 1 (car fs)) 0) (<= (nth 2 (car fs)) 24) (<= (nth 1 (car fs)) (nth 2 (car fs))))
+     (cons (nth 1 (car fs)) (nth 2 (car fs))))
+    (t (xa-be-x64-facts-small-range (cdr fs)))))
+
+;; Emit the overlapping 16B SSE2 fill tail for `xa-be-x64-emit-vec-make-fast`, pruning dead size tiers using `hi-n`.
+(def- xa-be-x64-emit-vmk-fill-sse (ng hi-n lloop ldone st)
+  (let* ((s0 (->> st
+               (xa-be-x64-emit (list 151 10 16 0))
+               (xa-be-x64-emit (list 151 11 -16 0))))
+         (s1 (if (fx<= hi-n 4) s0
+               (->> s0
+                 (xa-be-x64-emit (list 10 ng 32))
+                 (xa-be-x64-emit (list 5 "be" ldone))
+                 (xa-be-x64-emit (list 151 10 32 0))
+                 (xa-be-x64-emit (list 151 11 -32 0)))))
+         (s2 (if (fx<= hi-n 8) s1
+               (->> s1
+                 (xa-be-x64-emit (list 10 ng 64))
+                 (xa-be-x64-emit (list 5 "be" ldone))
+                 (xa-be-x64-emit (list 151 10 48 0))
+                 (xa-be-x64-emit (list 151 11 -48 0))))))
+    (if (fx<= hi-n 12) s2
+      (->> s2
+        (xa-be-x64-emit (list 10 ng 96))
+        (xa-be-x64-emit (list 5 "be" ldone))
+        (xa-be-x64-emit (list 14 8 10 64))
+        (xa-be-x64-emit (list 14 1 11 -48))
+        (xa-be-x64-emit (list 0 lloop))
+        (xa-be-x64-emit (list 151 8 0 0))
+        (xa-be-x64-emit (list 11 8 16))
+        (xa-be-x64-emit (list 22 8 1))
+        (xa-be-x64-emit (list 5 "b" lloop))))))
+
+;; True when GPR `g` is safe to keep `n_v` in across the inline `vec-make` fast path (unclobbered by rcx/rdx/r8/r10/r11/r12/r13).
+(def- xa-be-x64-vmk-nreg-ok-p ((g i64))
+  (or (fx= g 0) (fx= g 7) (fx= g 9) (fx= g 3) (fx= g 14) (fx= g 15)))
+
+;; Inline small-n (0..24) bump-alloc fast path for `call.rt rt_b_vec_make(n_v, init)` on x86-64.
+;; Any bad tag, n < 0 or n > 24, wrap, or hp+totb > hl falls back to cold `call rt_b_vec_make`.
+;; Uses range-pruned overlapping 16B SSE2 stores, direct `n_v`/`dst` GPRs (zero hot copies), and 1-insn const `xmm0`.
 (def- xa-be-x64-emit-vec-make-fast (dsts cargs loc-map vmap fr valtbl data-map st)
-  (let* ((n-fix-p (xa-be-x64-vec-make-fix-p (nth 0 cargs) valtbl))
-         (init-imm-p (xa-be-x64-vec-make-imm-p (nth 1 cargs) valtbl))
-         (st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
+  (let* ((n-op (nth 0 cargs))
+         (n-fix-p (xa-be-x64-vec-make-fix-p n-op valtbl))
+         (n-rg (if n-fix-p (xa-be-x64-vec-make-range n-op valtbl) nil))
+         (lo-n (if (null n-rg) 0 (car n-rg)))
+         (hi-n (if (null n-rg) 24 (cdr n-rg)))
+         (init-c (xa-be-x64-vec-make-const-init (nth 1 cargs) valtbl))
+         (init-sse-p (or (not (null init-c)) (xa-be-x64-vec-make-imm-p (nth 1 cargs) valtbl)))
+         (n-g0 (if (eq (xa-air-v-op-tag n-op) 'var)
+                 (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 n-op) loc-map vmap fr)) -1))
+         (dir-n (and (not (null init-c)) (xa-be-x64-vmk-nreg-ok-p n-g0)))
+         (ng (if dir-n n-g0 7))
+         (dloc (xa-be-x64-vreg-loc (xa-air-v-dst-name (car dsts)) loc-map vmap fr))
+         (dg0 (xa-be-x64-op-gpr-id dloc))
+         (dir-d (and (fx>= dg0 0) (not (fx= dg0 10))))
+         (dg (if dir-d dg0 0))
+         (st1 (if dir-n st
+                (xa-be-x64-emit-fixed-args-setup (if (null init-c) cargs (list n-op)) nil valtbl loc-map vmap fr data-map st)))
          (lslow-r (xa-be-x64-new-lbl ".Lvmkslow_" st1)) (lslow (car lslow-r))
-         (lloop-r (xa-be-x64-new-lbl ".Lvmklp_" (cdr lslow-r))) (lloop (car lloop-r))
+         (l1-r (xa-be-x64-new-lbl ".Lvmk1_" (cdr lslow-r))) (l1 (car l1-r))
+         (lloop-r (xa-be-x64-new-lbl ".Lvmklp_" (cdr l1-r))) (lloop (car lloop-r))
          (ldone-r (xa-be-x64-new-lbl ".Lvmkdn_" (cdr lloop-r))) (ldone (car ldone-r))
          (lret-r (xa-be-x64-new-lbl ".Lvmkret_" (cdr ldone-r))) (lret (car lret-r))
          (st1b (if n-fix-p
                  (cdr lret-r)
                  (->> (cdr lret-r)
-                   (xa-be-x64-emit (list 13 7 7))
+                   (xa-be-x64-emit (list 13 ng 7))
                    (xa-be-x64-emit (list 5 "ne" lslow)))))
-         (st1c (->> st1b
-                 (xa-be-x64-emit (list 10 7 192))
-                 (xa-be-x64-emit (list 5 "a" lslow))))
-         (st1d (if init-imm-p
-                 st1c
-                 (->> st1c
-                   (xa-be-x64-emit (list 1 1 6))
-                   (xa-be-x64-emit (list 31 1 7))
-                   (xa-be-x64-emit (list 12 1 1))
-                   (xa-be-x64-emit (list 10 1 6))
-                   (xa-be-x64-emit (list 5 "b" lslow)))))
-         (st2 (->> st1d
-                ;; n = n_v>>3; nxt = r12 + n*8 + 16 (op 148, MIR-provably 8B-aligned); check nxt >_u r12 and nxt <=_u r13.
-                (xa-be-x64-emit (list 1 2 7))
-                (xa-be-x64-emit (list 35 2 3))
-                (xa-be-x64-emit (list 148 11 12 2 3 16))
-                (xa-be-x64-emit (list 22 11 12))
-                (xa-be-x64-emit (list 5 "be" lslow))
-                (xa-be-x64-emit (list 22 11 13))
-                (xa-be-x64-emit (list 5 "a" lslow))
-                ;; Commit bump: r10 = old hp (canonical r10-alloc), r12 = nxt; write header (totb<<8)|104 and length n.
-                (xa-be-x64-emit (list 1 10 12))
-                (xa-be-x64-emit (list 1 12 11))
-                (xa-be-x64-emit (list 14 1 7 16))
-                (xa-be-x64-emit (list 34 1 8))
-                (xa-be-x64-emit (list 32 1 104))
-                (xa-be-x64-emit (list 3 10 0 1))
-                (xa-be-x64-emit (list 3 10 8 2))
-                ;; Fill [r10+16 .. r11) with init (rsi) when n > 0.
-                (xa-be-x64-emit (list 28 7 7))
-                (xa-be-x64-emit (list 5 "e" ldone))
-                (xa-be-x64-emit (list 14 8 10 16))
-                (xa-be-x64-emit (list 0 lloop))
-                (xa-be-x64-emit (list 3 8 0 6))
-                (xa-be-x64-emit (list 11 8 8))
-                (xa-be-x64-emit (list 22 8 11))
-                (xa-be-x64-emit (list 5 "b" lloop))
-                (xa-be-x64-emit (list 0 ldone))
-                (xa-be-x64-emit (list 14 0 10 5))
-                ;; Cold slow path: rdi/rsi untouched, call rt_b_vec_make and rejoin.
-                (xa-be-x64-emit-cold (list 0 lslow))
-                (xa-be-x64-emit-cold (list 9 "rt_b_vec_make"))
+         (st1b2 (if (not (null n-rg))
+                  st1b
+                  (->> st1b
+                    (xa-be-x64-emit (list 10 ng 192))
+                    (xa-be-x64-emit (list 5 "a" lslow)))))
+         (st1c (->> st1b2
+                 ;; n = n_v>>3; nxt = r12 + n*8 + 16 (op 148, MIR-provably 8B-aligned); check non-wrap & <= r13.
+                 (xa-be-x64-emit (list 1 2 ng))
+                 (xa-be-x64-emit (list 35 2 3))
+                 (xa-be-x64-emit (list 148 11 12 2 3 16))
+                 (xa-be-x64-emit (list 22 11 12))
+                 (xa-be-x64-emit (list 5 "be" lslow))
+                 (xa-be-x64-emit (list 22 11 13))
+                 (xa-be-x64-emit (list 5 "a" lslow))
+                 ;; Commit bump: r10 = old hp (canonical r10-alloc), r12 = nxt; write header (totb<<8)|104 and length n.
+                 (xa-be-x64-emit (list 1 10 12))
+                 (xa-be-x64-emit (list 1 12 11))
+                 (xa-be-x64-emit (list 14 1 ng 16))
+                 (xa-be-x64-emit (list 34 1 8))
+                 (xa-be-x64-emit (list 32 1 104))
+                 (xa-be-x64-emit (list 3 10 0 1))
+                 (xa-be-x64-emit (list 3 10 8 2))))
+         (st1c2 (cond
+                  ((fx= hi-n 0) st1c)
+                  ((fx< hi-n 2)
+                   (let ((s (if (fx>= lo-n 1) st1c (->> st1c (xa-be-x64-emit (list 28 ng ng)) (xa-be-x64-emit (list 5 "e" ldone))))))
+                     (if (and (not (null init-c)) (xa-be-x64-i32-fits init-c))
+                       (xa-be-x64-emit (list 142 10 16 init-c) s)
+                       (let ((s2 (if (null init-c) s (xa-be-x64-emit (list 4 6 init-c) s))))
+                         (xa-be-x64-emit (list 3 10 16 6) s2)))))
+                  (t
+                   (let ((s0 (if (fx>= lo-n 2) st1c (->> st1c (xa-be-x64-emit (list 10 ng 16)) (xa-be-x64-emit (list 5 "b" l1))))))
+                     (if (not init-sse-p)
+                       (xa-be-x64-emit-vmk-fill-gpr ng lloop ldone s0)
+                       (let ((s1 (cond
+                                   ((null init-c) (->> s0 (xa-be-x64-emit (list 79 0 6)) (xa-be-x64-emit (list 85 0 0))))
+                                   ((equal init-c 0) (xa-be-x64-emit (list 168 0 0) s0))
+                                   (t (xa-be-x64-emit-pool-v16-load init-c init-c "xbx_vb16_" 0 s0)))))
+                         (xa-be-x64-emit-vmk-fill-sse ng hi-n lloop ldone s1)))))))
+         (st1e (->> st1c2
+                 (xa-be-x64-emit (list 0 ldone))
+                 (xa-be-x64-emit (list 14 dg 10 5))))
+         (st1f (if (or (fx>= lo-n 2) (fx< hi-n 2))
+                 st1e
+                 (let* ((s0 (xa-be-x64-emit-cold (list 0 l1) st1e))
+                        (s1 (if (fx>= lo-n 1) s0
+                              (->> s0 (xa-be-x64-emit-cold (list 28 ng ng)) (xa-be-x64-emit-cold (list 5 "e" ldone)))))
+                        (s2 (if (and (not (null init-c)) (xa-be-x64-i32-fits init-c))
+                              (xa-be-x64-emit-cold (list 142 10 16 init-c) s1)
+                              (let ((s1b (if (null init-c) s1 (xa-be-x64-emit-cold (list 4 6 init-c) s1))))
+                                (xa-be-x64-emit-cold (list 3 10 16 6) s1b)))))
+                   (xa-be-x64-emit-cold (list 7 ldone) s2))))
+         (st1g (xa-be-x64-emit-cold (list 0 lslow) st1f))
+         (st1h (if (fx= ng 7) st1g (xa-be-x64-emit-cold (list 1 7 ng) st1g)))
+         (st1i (->> (if (null init-c) st1h (xa-be-x64-emit-cold (list 4 6 init-c) st1h))
+                 (xa-be-x64-emit-cold (list 9 "rt_b_vec_make"))))
+         (st1j (if (and dir-d (not (fx= dg 0))) (xa-be-x64-emit-cold (list 1 dg 0) st1i) st1i))
+         (st2 (->> st1j
                 (xa-be-x64-emit-cold (list 7 lret))
                 (xa-be-x64-emit (list 0 lret)))))
-    (xa-be-x64-emit-recv-results dsts loc-map vmap fr st2)))
+    (if dir-d st2 (xa-be-x64-emit-recv-results dsts loc-map vmap fr st2))))
 
 ;; Lower call.rt with inline fast paths for hot runtime queries/vec-make (when `fast-p` is true), variadic staging, or fixed-arity call.
 (def xa-be-x64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map fast-p st)
