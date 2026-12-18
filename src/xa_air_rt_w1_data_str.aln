@@ -1089,8 +1089,8 @@
           (ret res))))
 
     ;; vec of n slots (a fixnum 0..33554432, else "Expected integer" or the vector size error) all holding init.
-    ;; Outside the sandbox a bump fits inline for any immediate init (including inside with-arena); heap-pointer init
-    ;; only takes the slow path when outside the nursery or inside an arena (for rt_rem_slot). Fills < 24 slots inline.
+    ;; Outside the sandbox a bump fits inline for any init (including heap pointers inside with-arena, since hp
+    ;; always bumps inside [max(nursery-start, arena-base), hl)); only takes slow path when hp is outside nursery.
     (routine "rt_b_vec_make" ((n_v val) (init val)) -> (val)
       (attrs noguard)
       (let ((wn i64 (val->i64 n_v)))
@@ -1100,7 +1100,7 @@
           (if (== (tc-load sandbox) 2) (tailcall "rt_w1d_vec_make_slow" n init))
           (if (and (> n 0) (u< (- (and (val->i64 init) 7) 1) 6))
             (let ((ns i64 (tc-load nursery-start)))
-              (if (or (!= (tc-load arena-depth) 0) (u>= (- (hp-get) ns) (- (tc-load nursery-end) ns)))
+              (if (u>= (- (hp-get) ns) (- (tc-load nursery-end) ns))
                 (tailcall "rt_w1d_vec_make_slow" n init))))
           (let* ((totb i64 (+ 16 (shl n 3)))
                  (cur i64 (hp-get))
