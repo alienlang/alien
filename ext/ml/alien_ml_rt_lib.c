@@ -718,6 +718,7 @@ static void ffi_fork_drop_abandoned_ctxs(void) {
             rt_qgemm_scratch_free(st);
             rt_qd_scratch_free(st);
             rt_hstu_scratch_free(st);
+            rt_bf16_ws_free(st);
             rt_host_pool_drain(st);
             free(st->ext_defers);
             free(st->pool.core);
@@ -14426,6 +14427,159 @@ static void st_alloc_zero_once(void) {
     free(mst);
 }
 
+/* BF16 prepacked GEMM (rt_cpu_bf16_gemm_prepacked) must be bit-identical to the per-worker tile path for
+ * odd shapes, every transpose combo, row and column shards, single- and multi-K blocks and any worker count,
+ * and the session workspace must survive growth, reuse and a busy (nested) caller. */
+static void st_bf16_prepack_parity(void) {
+#if RT_CPU_HAS_AVX512_BF16
+    RtFfiState *h = alien_ml_ffi_create("cpu", 8);
+    st_check(h != NULL, "bf16 prepack: create cpu session");
+    if (!h) return;
+    RtState *rst = ffi_find_slot(h) ? ffi_find_slot(h)->st : NULL;
+    st_check(rst != NULL, "bf16 prepack: session state");
+    if (!rst) { (void)alien_ml_ffi_destroy(h); return; }
+    static const int64_t shapes[][3] = {
+        {2, 1, 1}, {3, 33, 7}, {13, 31, 513}, {29, 67, 1025}, {37, 100, 512}, {100, 257, 511},
+        {263, 65, 1100}, {265, 300, 64}, {529, 40, 600}, {200, 513, 1537}, {12, 1024, 520}, {97, 96, 2}};
+    static const int max_ts[] = {1, 3, 8, 16};
+    const size_t ns = sizeof(shapes) / sizeof(shapes[0]);
+    uint32_t seed = 0x9e3779b9u;
+    for (size_t si = 0; si < ns; ++si) {
+        const int64_t M = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+        uint16_t *A = (uint16_t *)malloc((size_t)(M * K) * 2u), *B = (uint16_t *)malloc((size_t)(K * N) * 2u);
+        uint16_t *ref = (uint16_t *)malloc((size_t)(M * N) * 2u), *out = (uint16_t *)malloc((size_t)(M * N) * 2u);
+        RtBf16GemmScratch *scr = (RtBf16GemmScratch *)aligned_alloc(64, sizeof(RtBf16GemmScratch));
+        st_check(A && B && ref && out && scr, "bf16 prepack: alloc");
+        if (!(A && B && ref && out && scr)) { free(A); free(B); free(ref); free(out); free(scr); break; }
+        for (int64_t i = 0; i < M * K; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            A[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 512.0f);
+        }
+        for (int64_t i = 0; i < K * N; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            B[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 1024.0f);
+        }
+        for (int combo = 0; combo < 4; ++combo) {
+            const bool ta = (combo & 1) != 0, tb = (combo & 2) != 0;
+            rt_cpu_bf16_gemm_tile(A, B, ref, M, N, K, ta, tb, 0, M, 0, N, scr);
+            for (int col = 0; col < 2; ++col) {
+                for (size_t ti = 0; ti < sizeof(max_ts) / sizeof(max_ts[0]); ++ti) {
+                    memset(out, 0xA5, (size_t)(M * N) * 2u);
+                    int rc = rt_cpu_bf16_gemm_prepacked(rst, A, B, out, M, N, K, ta, tb, col != 0, max_ts[ti]);
+                    char what[160];
+                    snprintf(what, sizeof(what), "bf16 prepack %lldx%lldx%lld ta=%d tb=%d col=%d max_t=%d",
+                             (long long)M, (long long)N, (long long)K, (int)ta, (int)tb, col, max_ts[ti]);
+                    st_check(rc == 1, what);
+                    st_check(rc != 1 || memcmp(out, ref, (size_t)(M * N) * 2u) == 0, what);
+                }
+            }
+        }
+        /* A busy workspace (nested caller) must fall back to a private allocation with the same bits. */
+        atomic_store(&rst->bf16_ws_busy, 1);
+        void *held = rst->bf16_ws;
+        memset(out, 0, (size_t)(M * N) * 2u);
+        st_check(rt_cpu_bf16_gemm_prepacked(rst, A, B, out, M, N, K, true, true, false, 8) == 1 &&
+                     memcmp(out, ref, (size_t)(M * N) * 2u) == 0 && rst->bf16_ws == held,
+                 "bf16 prepack: busy workspace falls back without touching the session buffer");
+        atomic_store(&rst->bf16_ws_busy, 0);
+        free(A); free(B); free(ref); free(out); free(scr);
+    }
+    st_check(atomic_load(&rst->bf16_ws_busy) == 0 && rst->bf16_ws != NULL && rst->bf16_ws_cap > 0,
+             "bf16 prepack: workspace released and retained for reuse");
+    /* rt_gemm_run (shared by GEMM and BMM) reuses the same workspace for the tile path's scratch. */
+    size_t cap0 = rst->bf16_ws_cap;
+    uint16_t a2[4 * 8], b2[8 * 4], c2[4 * 4], r2[4 * 4];
+    for (int i = 0; i < 32; ++i) { a2[i] = rt_f32_to_bf16((float)(i % 5) - 2.0f); b2[i] = rt_f32_to_bf16((float)(i % 3)); }
+    RtBf16GemmScratch *scr2 = (RtBf16GemmScratch *)aligned_alloc(64, sizeof(RtBf16GemmScratch));
+    if (scr2) {
+        rt_cpu_bf16_gemm_tile(a2, b2, r2, 4, 4, 8, false, false, 0, 4, 0, 4, scr2);
+        st_check(rt_gemm_run(rst, DT_BF16, a2, b2, c2, 4, 4, 8, false, false) && memcmp(c2, r2, sizeof(c2)) == 0 &&
+                     rst->bf16_ws_cap == cap0 && atomic_load(&rst->bf16_ws_busy) == 0,
+                 "bf16 prepack: small GEMM reuses the session workspace");
+        free(scr2);
+    }
+    /* A prepack panel allocation failure (OOM) must fall back to the per-worker tile path with the same
+     * bits, not fail the GEMM: cap the workspace above the tile scratch but below the prepack panels. */
+    {
+        const int64_t M = 2048, N = 1024, K = 2048; /* multi-K, prepack-eligible, panels > tile scratch */
+        const size_t tile_bytes = (size_t)rt_bf16_pool_workers(&rst->pool, RT_POOL_MAX_THREADS) *
+                                  sizeof(RtBf16GemmScratch);
+        const size_t pack_bytes = (size_t)(M + N) * (size_t)K * 2u;
+        uint16_t *A = (uint16_t *)malloc((size_t)(M * K) * 2u), *B = (uint16_t *)malloc((size_t)(K * N) * 2u);
+        uint16_t *ref = (uint16_t *)malloc((size_t)(M * N) * 2u), *out = (uint16_t *)malloc((size_t)(M * N) * 2u);
+        RtBf16GemmScratch *scr = (RtBf16GemmScratch *)aligned_alloc(64, sizeof(RtBf16GemmScratch));
+        st_check(A && B && ref && out && scr && pack_bytes > tile_bytes, "bf16 prepack OOM: alloc and sizes");
+        if (A && B && ref && out && scr && pack_bytes > tile_bytes) {
+            for (int64_t i = 0; i < M * K; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                A[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 512.0f);
+            }
+            for (int64_t i = 0; i < K * N; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                B[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 1024.0f);
+            }
+            rt_cpu_bf16_gemm_tile(A, B, ref, M, N, K, false, false, 0, M, 0, N, scr);
+            atomic_store(&g_rt_bf16_ws_fail_above, tile_bytes);
+            memset(out, 0xA5, (size_t)(M * N) * 2u);
+            st_check(rt_cpu_bf16_gemm_prepacked(rst, A, B, out, M, N, K, false, false, false, 8) == 0 &&
+                         atomic_load(&rst->bf16_ws_busy) == 0,
+                     "bf16 prepack OOM: prepack reports not-taken (0) and leaves the workspace free");
+            st_check(rt_gemm_run(rst, DT_BF16, A, B, out, M, N, K, false, false) &&
+                         memcmp(out, ref, (size_t)(M * N) * 2u) == 0 && atomic_load(&rst->bf16_ws_busy) == 0,
+                     "bf16 prepack OOM: rt_gemm_run falls back to the tile path bit-exactly");
+            atomic_store(&g_rt_bf16_ws_fail_above, (size_t)1);
+            st_check(!rt_gemm_run(rst, DT_BF16, A, B, out, M, N, K, false, false) &&
+                         atomic_load(&rst->bf16_ws_busy) == 0,
+                     "bf16 prepack OOM: no tile scratch either reports failure without leaking the busy flag");
+            atomic_store(&g_rt_bf16_ws_fail_above, (size_t)0);
+            memset(out, 0xA5, (size_t)(M * N) * 2u);
+            st_check(rt_gemm_run(rst, DT_BF16, A, B, out, M, N, K, false, false) &&
+                         memcmp(out, ref, (size_t)(M * N) * 2u) == 0,
+                     "bf16 prepack OOM: prepacked path recovers once memory is available");
+        }
+        free(A); free(B); free(ref); free(out); free(scr);
+    }
+    st_check(alien_ml_ffi_destroy(h) == RT_FFI_OK, "bf16 prepack: destroy session");
+#else
+    printf("[SKIP] bf16 prepack parity: built without AVX-512_BF16\n");
+#endif
+}
+
+/* The BF16 session workspace contract holds on every build (including portable ones without AVX-512_BF16):
+ * an empty or failed request returns NULL without taking the busy flag, and a held workspace forces a
+ * private allocation that release frees. */
+static void st_bf16_ws_lifecycle(void) {
+    RtState *wst = (RtState *)calloc(1, sizeof(RtState));
+    st_check(wst != NULL, "bf16 ws: alloc state");
+    if (!wst) return;
+    bool owned = true;
+    st_check(rt_bf16_ws_acquire(wst, 0, &owned) == NULL && !owned && atomic_load(&wst->bf16_ws_busy) == 0,
+             "bf16 ws: bytes == 0 returns NULL and leaves the busy flag clear");
+    st_check(rt_bf16_ws_acquire(wst, SIZE_MAX - 100u, &owned) == NULL && atomic_load(&wst->bf16_ws_busy) == 0,
+             "bf16 ws: page-rounding overflow returns NULL and leaves the busy flag clear");
+    atomic_store(&g_rt_bf16_ws_fail_above, (size_t)4096);
+    st_check(rt_bf16_ws_acquire(wst, 8192, &owned) == NULL && atomic_load(&wst->bf16_ws_busy) == 0 &&
+                 wst->bf16_ws == NULL,
+             "bf16 ws: injected OOM returns NULL and leaves the busy flag clear");
+    atomic_store(&g_rt_bf16_ws_fail_above, (size_t)0);
+    void *p = rt_bf16_ws_acquire(wst, 5000, &owned);
+    st_check(p != NULL && !owned && p == wst->bf16_ws && wst->bf16_ws_cap == 8192 &&
+                 atomic_load(&wst->bf16_ws_busy) == 1,
+             "bf16 ws: first acquire grows the session buffer to whole pages and takes the busy flag");
+    bool owned2 = false;
+    void *q = rt_bf16_ws_acquire(wst, 100, &owned2);
+    st_check(q != NULL && owned2 && q != p, "bf16 ws: a busy workspace hands a nested caller a private buffer");
+    rt_bf16_ws_release(wst, q, owned2);
+    rt_bf16_ws_release(wst, p, owned);
+    st_check(atomic_load(&wst->bf16_ws_busy) == 0, "bf16 ws: release clears the busy flag");
+    void *r = rt_bf16_ws_acquire(wst, 4000, &owned);
+    st_check(r == p && !owned, "bf16 ws: a smaller request reuses the retained session buffer");
+    rt_bf16_ws_release(wst, r, owned);
+    rt_bf16_ws_free(wst);
+    st_check(wst->bf16_ws == NULL && wst->bf16_ws_cap == 0, "bf16 ws: free drops the session buffer");
+    free(wst);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -14435,6 +14589,8 @@ int main(int argc, char **argv) {
     st_large_plan();
     st_large_batch();
     st_bmm_ex();
+    st_bf16_prepack_parity();
+    st_bf16_ws_lifecycle();
     st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {

@@ -6,6 +6,13 @@
 ;;; Compile and run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --bin /tmp/bench_recsys_cpu_suite && \
 ;;;   /tmp/bench_recsys_cpu_suite -- --threads 8 --python /path/to/python3 --json /tmp/recsys_suite.json [--quick]
+;;; bf16_gemm links libalien_ml_rt.so in-process so both sides time in-process calls: --rt-lib FILE|DIR
+;;; when given (a FILE of any name is staged into the temp dir, so exactly that library loads; a missing
+;;; path is an error), else a native -O3 -march=native library built into the temp dir (the same flags
+;;; rt-build-daemon uses), else the library next to --rt-bin; without one it falls back to one daemon RPC
+;;; per Alien sample. An explicit --rt-lib, or a pool that does not run exactly --threads workers, never
+;;; falls back: the suite fails. --bf16-reps R (positive integer, default 15) sets the samples per shape.
+;;; Rows are labeled AVX-512 BF16 only when the session INFO reports cpu_avx512_bf16=1.
 
 (import str :as strx)
 (import sjson :as sjson)
@@ -84,11 +91,21 @@
     ((equal (car argv) flag) t)
     (t (cli-flag (cdr argv) flag))))
 
-;; Parses integer CLI option or returns dflt.
-(def- cli-int ((argv (list str)) (key str) (dflt i64)) -> i64
-  (let* ((raw (cli-opt argv key ""))
-         (v (if (fx> (len raw) 0) (strx/parse-int-strict raw) nil)))
-    (if (null v) dflt v)))
+;; Returns the value after key, nil when key is absent, and raises when key is the last argument.
+(def- cli-opt-strict ((argv (list str)) (key str)) -> (? str)
+  (cond
+    ((null argv) nil)
+    ((not (equal (car argv) key)) (cli-opt-strict (cdr argv) key))
+    ((null (cdr argv)) (error (cat "bench_recsys_cpu_suite: " key " needs a value")))
+    (t (car (cdr argv)))))
+
+;; Parses a positive integer CLI option, dflt when absent; raises on a non-integer or a value <= 0.
+(def- cli-pos-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let ((raw (cli-opt-strict argv key)))
+    (if (null raw) dflt
+      (let ((v (strx/parse-int-strict (str raw))))
+        (if (and (fixnump v) (fx> v 0)) v
+          (error (cat "bench_recsys_cpu_suite: " key " must be a positive integer, got '" (str raw) "'")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Python + package discovery (zero hardcoded paths, avoids /usr/local/bin/python3)
@@ -613,8 +630,165 @@
            (pms (py-bf16-cmd! py-ph (cat "RUN " (str m) " " (str n) " " (str k)))))
       (bf16-shape-loop! sess py-ph op m n k reps (fx+ i 1) (cons ams a-acc) (cons pms p-acc)))))
 
-;; Runs native AVX-512_BF16 GEMM benchmark interleaved against PyTorch BF16 on RecSys MLP shapes.
-(def- run-suite-bf16! ((alien str) (tmp str) (rt-bin str) (py-torch (? str)) (threads i64))
+;; Returns dir when it holds libalien_ml_rt.so, else nil.
+(def- lib-dir-if ((dir str)) -> (? str) !fs-ro
+  (if (sh/file-p (sh/path-join dir "libalien_ml_rt.so")) dir nil))
+
+;; Builds a native libalien_ml_rt.so into dir with the first C compiler that accepts -O3 -march=native
+;; (the rt-build-daemon flags), so the in-process arm matches the native daemon; nil when none does.
+(def- build-native-rt-lib! ((dir str) (ccs (list (? str)))) -> (? str) (!io !fs-ro !exec)
+  (cond
+    ((null ccs) nil)
+    ((not (stringp (car ccs))) (build-native-rt-lib! dir (cdr ccs)))
+    (t
+     (let* ((cc (str (car ccs)))
+            (r (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                 "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
+                                 "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_vulkan_dispatch.c"
+                                 "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "libalien_ml_rt.so")
+                                 "-pthread" "-ldl" "-lm") "")))
+       (if (fx= (at r 0) 0)
+         (progn (print (cat "  bf16 lib: native -O3 -march=native libalien_ml_rt.so built with " cc)) dir)
+         (progn (print (cat "[WARN] native libalien_ml_rt.so build failed with " cc ": " (at r 2)))
+                (build-native-rt-lib! dir (cdr ccs))))))))
+
+;; Raises unless an explicit --rt-lib names an existing regular file or a directory holding
+;; libalien_ml_rt.so, so a typo never silently benchmarks another library or the daemon path.
+(def- check-rt-lib-arg! ((rt-lib (? str))) -> bool !fs-ro
+  (if (null rt-lib) t
+    (let ((p (str rt-lib)))
+      (cond
+        ((sh/file-p p) t)
+        ((and (sh/dir-p p) (not (null (lib-dir-if p)))) t)
+        (t (error (cat "bench_recsys_cpu_suite: --rt-lib '" p
+                       "' is neither a file nor a directory holding libalien_ml_rt.so")))))))
+
+;; Copies the exact --rt-lib FILE into a fresh tmp subdirectory as libalien_ml_rt.so, so -lalien_ml_rt
+;; and LD_LIBRARY_PATH load that file and never a sibling libalien_ml_rt.so of another build.
+(def- stage-rt-lib-file! ((rt-lib str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((dir (sh/path-join tmp "rt_lib_exact"))
+         (_mk (sh/mkdir-p dir))
+         (dst (sh/path-join dir "libalien_ml_rt.so")))
+    (if (sh/cp-file rt-lib dst)
+      (progn (print (cat "  bf16 lib: --rt-lib " rt-lib " (staged as " dst ")")) dir)
+      (error (cat "bench_recsys_cpu_suite: cannot stage --rt-lib " rt-lib " into " dir)))))
+
+;; Returns the directory holding libalien_ml_rt.so: the staged --rt-lib FILE or the --rt-lib directory
+;; when given, else a native library built into tmp, else the daemon's own directory; nil when none is.
+(def- resolve-rt-lib-dir! ((rt-lib (? str)) (rt-bin str) (tmp str)) -> (? str) (!io !fs !fs-ro !exec)
+  (if (not (null rt-lib))
+    (let ((p (str rt-lib)))
+      (if (sh/file-p p)
+        (stage-rt-lib-file! p tmp)
+        (let ((d (lib-dir-if p)))
+          (if (null d) (error (cat "bench_recsys_cpu_suite: --rt-lib " p " holds no libalien_ml_rt.so")) d))))
+    (let* ((dir (sh/path-join tmp "bf16_native_lib"))
+           (_mk (sh/mkdir-p dir))
+           (built (build-native-rt-lib! dir (list (sh/which "gcc") (sh/which "clang") (sh/which "cc")))))
+      (if (null built) (lib-dir-if (sh/dirname rt-bin)) built))))
+
+;; Parses the "ISA bf16_avx512=<0|1> pool_threads=<P> requested=<N>" header into (bf16 . pool) strings,
+;; or nil when absent.
+(def- parse-bf16-isa ((lines (list str))) -> (? (pair str str))
+  (if (null lines) nil
+    (let ((cs (strx/split-str (strx/trim (car lines)) " ")))
+      (if (and (fx= (length cs) 4) (equal (car cs) "ISA")
+               (strx/starts-with (nth 1 cs) "bf16_avx512=") (strx/starts-with (nth 2 cs) "pool_threads="))
+        (cons (sub (nth 1 cs) 12 (len (nth 1 cs))) (sub (nth 2 cs) 13 (len (nth 2 cs))))
+        (parse-bf16-isa (cdr lines))))))
+
+;; Parses "ROW <label> <alien_ms> <pytorch_ms>" lines from bench_bf16_gemm_inproc into suite rows.
+(def- parse-bf16-rows ((lines (list str)) (acc (list any))) -> (list any)
+  (if (null lines) (reverse acc)
+    (let ((cs (strx/split-str (strx/trim (car lines)) " ")))
+      (if (and (fx= (length cs) 4) (equal (car cs) "ROW"))
+        (let* ((label (nth 1 cs))
+               (dims (strx/split-str label "x"))
+               (av (parse-leading-f64 (nth 2 cs)))
+               (pv (parse-leading-f64 (nth 3 cs))))
+          (if (or (null av) (null pv) (not (fx= (length dims) 3)) (not (f64> av 0.0)) (not (f64> pv 0.0)))
+            (parse-bf16-rows (cdr lines) acc)
+            (let* ((flops (f64* 2.0 (f64* (f64 (strx/parse-int-strict (nth 0 dims)))
+                                          (f64* (f64 (strx/parse-int-strict (nth 1 dims)))
+                                                (f64 (strx/parse-int-strict (nth 2 dims)))))))
+                   (row (make-row-map (cat "BF16 GEMM " label) "ms" av pv "PyTorch" (f64/ pv av))))
+              (parse-bf16-rows (cdr lines)
+                               (cons (put (put row "alien_gflops" (f64/ flops (f64* av 1.0e6)))
+                                          "pytorch_gflops" (f64/ flops (f64* pv 1.0e6)))
+                                     acc)))))
+        (parse-bf16-rows (cdr lines) acc)))))
+
+;; Builds the PASS suite map of the in-process arm, labeling the ISA from the session INFO header.
+(def- bf16-inproc-suite ((rows (list any)) (native bool) (threads i64) (reps i64)) -> (map str any) !io
+  (let ((isa (if native "avx512_bf16" "portable")))
+    (print (cat "[PASS] bf16_gemm (4 " (if native "AVX-512 BF16" "PORTABLE (no AVX-512 BF16) widened BF16")
+                " RecSys MLP GEMM shapes vs PyTorch; both sides in-process, " (str threads) " threads)"))
+    (put (put (put (put (put (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS") "alien_path" "inproc_ffi")
+                             "isa" isa)
+                        "pool_threads" threads)
+                   "reps" reps)
+              "timing_note" (cat "Alien samples time one in-process libalien_ml_rt.so GEMM call (zero IPC); PyTorch samples time one in-process torch.matmul; both outputs are freed outside the timed window; interleaved, median of " (str reps) "."))
+         "rows" (list-to-jvec rows))))
+
+;; Classifies a finished in-process run: (ok . suite) on 4 rows from a pool of exactly threads workers,
+;; (fatal . why) when the ISA header reports another pool size, (fallback . why) otherwise.
+(def- classify-bf16-inproc ((r (vec any)) (threads i64) (reps i64)) -> (pair sym any) !io
+  (let* ((lines (strx/split-str (at r 1) "\n"))
+         (isa (parse-bf16-isa lines))
+         (rows (parse-bf16-rows lines nil)))
+    (cond
+      ((and (not (null isa)) (not (equal (cdr isa) (str threads))))
+       (cons 'fatal (cat "bf16_gemm in-process pool runs " (cdr isa) " threads, requested " (str threads))))
+      ((not (fx= (at r 0) 0))
+       (cons 'fallback (cat "bf16_gemm in-process run failed (rc=" (str (at r 0)) "): " (at r 2))))
+      ((null isa) (cons 'fallback "bf16_gemm in-process run printed no ISA header"))
+      ((not (fx= (length rows) 4)) (cons 'fallback "bf16_gemm in-process run printed no rows"))
+      (t (cons 'ok (bf16-inproc-suite rows (equal (car isa) "1") threads reps))))))
+
+;; In-process BF16 suite: links bench_bf16_gemm_inproc against libalien_ml_rt.so so Alien, like
+;; PyTorch, times one in-process call per sample (no daemon IPC), with the pool pinned to exactly
+;; threads workers. Returns a tagged result from classify-bf16-inproc ((fallback . why) on a build failure).
+(def- run-suite-bf16-inproc! ((alien str) (tmp str) (lib-dir str) (py-torch str) (threads i64) (reps i64))
+  -> (pair sym any) (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "bench_bf16_inproc"))
+         (cr (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" "bench/ml/cpu_recsys/bench_bf16_gemm_inproc.aln"
+                                "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir) "")))
+    (if (not (fx= (at cr 0) 0))
+      (cons 'fallback (cat "bf16_gemm in-process build failed: " (at cr 2)))
+      (classify-bf16-inproc
+        (sh/exec-env (list (cons "LD_LIBRARY_PATH" lib-dir) (cons "ALIEN_ML_THREADS" (str threads)))
+                     (list bin "--threads" (str threads) "--python" py-torch "--reps" (str reps)) "")
+        threads reps))))
+
+;; Runs the BF16 GEMM suite interleaved against PyTorch BF16 on RecSys MLP shapes: in-process when a
+;; library resolves, else the daemon loop. An explicit --rt-lib or a pool-size mismatch never falls back.
+(def- run-suite-bf16! ((alien str) (tmp str) (rt-bin str) (rt-lib (? str)) (py-torch (? str)) (threads i64) (reps i64))
+  -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (let ((lib-dir (if (null py-torch) nil (resolve-rt-lib-dir! rt-lib rt-bin tmp))))
+    (if (or (null py-torch) (null lib-dir))
+      (run-suite-bf16-daemon! tmp rt-bin py-torch threads reps)
+      (let ((r (run-suite-bf16-inproc! alien tmp lib-dir (str py-torch) threads reps)))
+        (cond
+          ((eq (car r) 'ok) (cdr r))
+          ((or (eq (car r) 'fatal) (not (null rt-lib)))
+           (error (cat "bench_recsys_cpu_suite: " (cdr r))))
+          (t (progn (print (cat "[WARN] " (cdr r) "; using daemon RPC"))
+                    (run-suite-bf16-daemon! tmp rt-bin py-torch threads reps))))))))
+
+;; Runs one warm-up GEMM so the daemon's lazily created pool exists, then returns the session INFO map.
+(def- daemon-pool-info! ((sess rt/RtSession)) -> (map str str) (!io !fs !net !exec !try)
+  (let* ((ah (assert-ok "bf16 warm fill a" (rt/rt-fill sess 'bf16 (fx* 256 512) 0.1)))
+         (bh (assert-ok "bf16 warm fill b" (rt/rt-fill sess 'bf16 (fx* 512 1024) 0.1)))
+         (_g (assert-ok "bf16 warm gemm"
+                        (rt/rt-batch-run sess nil nil (list (cat "GEMM h:" (str ah) " h:" (str bh) " 256 1024 512 0 0")))))
+         (_fa (assert-ok "bf16 warm free a" (rt/rt-free sess ah)))
+         (_fb (assert-ok "bf16 warm free b" (rt/rt-free sess bh))))
+    (assert-ok "bf16 info" (rt/rt-info sess))))
+
+;; Daemon fallback: one rt-batch-run RPC per Alien sample (used when libalien_ml_rt.so is unavailable).
+;; Raises (after stopping the daemon) unless the warmed pool runs exactly threads workers; labels the
+;; rows AVX-512 BF16 only when INFO reports cpu_avx512_bf16=1.
+(def- run-suite-bf16-daemon! ((tmp str) (rt-bin str) (py-torch (? str)) (threads i64) (reps i64))
   -> (map str any) (!io !fs !fs-ro !net !exec !try)
   (if (null py-torch)
     (progn
@@ -622,47 +796,83 @@
       (make-skip-suite "bf16_gemm" "torch not found"))
     (let* ((wrap (make-rt-wrap! tmp rt-bin threads))
            (sess (assert-ok "bf16 rt-start" (rt/rt-start wrap "cpu")))
-           (py-code (cat "import os, sys, time\n"
-                         "for k in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'): os.environ[k]='" (str threads) "'\n"
-                         "import torch\n"
-                         "torch.set_num_threads(" (str threads) ")\n"
-                         "cache = {}\n"
-                         "print('READY', flush=True)\n"
-                         "for ln in sys.stdin:\n"
-                         "  p = ln.strip().split()\n"
-                         "  if not p or p[0] == 'QUIT': break\n"
-                         "  m, n, k = int(p[1]), int(p[2]), int(p[3])\n"
-                         "  key = (m, n, k)\n"
-                         "  if key not in cache:\n"
-                         "    cache[key] = (torch.full((m, k), 0.1, dtype=torch.bfloat16), torch.full((k, n), 0.1, dtype=torch.bfloat16))\n"
-                         "  a, b = cache[key]\n"
-                         "  with torch.inference_mode():\n"
-                         "    t0 = time.perf_counter()\n"
-                         "    _ = torch.matmul(a, b)\n"
-                         "    t1 = time.perf_counter()\n"
-                         "  print(f'{(t1 - t0) * 1000.0:.6f}', flush=True)\n"))
-           (py-ph (proc-spawn (list py-torch "-c" py-code)))
-           (rdy (proc-read-line py-ph))
-           (_chk (if (and (stringp rdy) (equal (strx/trim rdy) "READY")) t
-                   (error "bf16 py worker failed to start")))
-           (r1 (bench-bf16-shape! sess py-ph "256x1024x512" 256 1024 512 7))
-           (r2 (bench-bf16-shape! sess py-ph "256x2048x1024" 256 2048 1024 7))
-           (r3 (bench-bf16-shape! sess py-ph "1024x1024x1024" 1024 1024 1024 7))
-           (r4 (bench-bf16-shape! sess py-ph "2048x2048x2048" 2048 2048 2048 7))
-           (_q (xa-try (lambda () (proc-write py-ph "QUIT\n"))))
-           (_c (xa-try (lambda () (proc-write py-ph nil))))
-           (_w (xa-try (lambda () (proc-wait py-ph))))
-           (_st (assert-ok "bf16 rt-stop" (rt/rt-stop sess)))
-           (rows (list r1 r2 r3 r4)))
-      (print (cat "[PASS] bf16_gemm (" (str (length rows))
-                  " AVX-512 BF16 RecSys MLP GEMM shapes vs PyTorch; note: Alien includes 1 daemon RPC, PyTorch is in-process)"))
-      (put (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS")
-                "timing_note" "Alien samples include one rt-batch-run daemon IPC round trip; PyTorch samples time in-process torch.matmul.")
-           "rows" (list-to-jvec rows)))))
+           (res
+             (xa-try
+               (lambda ()
+                 (let* ((info (daemon-pool-info! sess))
+                        (pool (map-get-or info "pool_threads" "0"))
+                        (native (equal (map-get-or info "cpu_avx512_bf16" "0") "1"))
+                        (_chk (if (equal pool (str threads)) t
+                                (error (cat "bench_recsys_cpu_suite: bf16_gemm daemon pool runs " pool
+                                            " threads, requested " (str threads)))))
+                        (_isa (print (cat "  bf16 daemon ISA: bf16_avx512=" (if native "1" "0") " pool_threads=" pool)))
+                        (py-code (cat "import os, sys, time\n"
+                                      "for k in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'): os.environ[k]='" (str threads) "'\n"
+                                      "import torch\n"
+                                      "torch.set_num_threads(" (str threads) ")\n"
+                                      "cache = {}\n"
+                                      "print('READY', flush=True)\n"
+                                      "for ln in sys.stdin:\n"
+                                      "  p = ln.strip().split()\n"
+                                      "  if not p or p[0] == 'QUIT': break\n"
+                                      "  m, n, k = int(p[1]), int(p[2]), int(p[3])\n"
+                                      "  key = (m, n, k)\n"
+                                      "  if key not in cache:\n"
+                                      "    cache[key] = (torch.full((m, k), 0.1, dtype=torch.bfloat16), torch.full((k, n), 0.1, dtype=torch.bfloat16))\n"
+                                      "  a, b = cache[key]\n"
+                                      "  with torch.inference_mode():\n"
+                                      "    t0 = time.perf_counter()\n"
+                                      "    out = torch.matmul(a, b)\n"
+                                      "    t1 = time.perf_counter()\n"
+                                      "    del out\n"
+                                      "  print(f'{(t1 - t0) * 1000.0:.6f}', flush=True)\n"))
+                        (py-ph (proc-spawn (list py-torch "-c" py-code)))
+                        (py-res
+                          (xa-try
+                            (lambda ()
+                              (let* ((rdy (proc-read-line py-ph))
+                                     (_rchk (if (and (stringp rdy) (equal (strx/trim rdy) "READY")) t
+                                              (error "bf16 py worker failed to start")))
+                                     (r1 (bench-bf16-shape! sess py-ph "256x1024x512" 256 1024 512 reps))
+                                     (r2 (bench-bf16-shape! sess py-ph "256x2048x1024" 256 2048 1024 reps))
+                                     (r3 (bench-bf16-shape! sess py-ph "1024x1024x1024" 1024 1024 1024 reps))
+                                     (r4 (bench-bf16-shape! sess py-ph "2048x2048x2048" 2048 2048 2048 reps)))
+                                (list r1 r2 r3 r4)))))
+                        (_q (xa-try (lambda () (proc-write py-ph "QUIT\n"))))
+                        (_c (xa-try (lambda () (proc-write py-ph nil))))
+                        (_w (xa-try (lambda () (proc-wait py-ph))))
+                        (rows (if (and (vecp py-res) (eq (at py-res 0) 'ok))
+                                (at py-res 1)
+                                (error (cat "bf16 daemon py failed: " (format-sexp py-res))))))
+                   (print (cat "[PASS] bf16_gemm (" (str (length rows)) " "
+                               (if native "AVX-512 BF16" "portable FP32-widened BF16")
+                               " RecSys MLP GEMM shapes vs PyTorch; note: Alien includes 1 daemon RPC, PyTorch is in-process, "
+                               pool " threads)"))
+                   (put (put (put (put (put (put (put (put (make-map) "suite" "bf16_gemm") "status" "PASS") "alien_path" "daemon_rpc")
+                                            "isa" (if native "avx512_bf16" "portable"))
+                                       "pool_threads" threads)
+                                  "reps" reps)
+                             "timing_note" (cat "Alien samples include one rt-batch-run daemon IPC round trip; PyTorch samples time in-process torch.matmul; interleaved, median of " (str reps) "."))
+                        "rows" (list-to-jvec rows))))))
+           (_st (xa-try (lambda () (rt/rt-stop sess)))))
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (at res 1)
+        (error (cat "bench_recsys_cpu_suite: " (format-sexp res)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Unified Markdown summary printer & CLI entrypoint
 ;; ---------------------------------------------------------------------------
+
+;; Records run provenance: HEAD commit, whether tracked files differ from it, and the 1/5/15-minute host load.
+(def- run-provenance! () -> (map str any) (!fs-ro !exec)
+  (let* ((head (sh/exec-cmd (list "git" "rev-parse" "HEAD") ""))
+         (st (sh/exec-cmd (list "git" "status" "--porcelain" "--untracked-files=no") ""))
+         (la (if (sh/file-p "/proc/loadavg") (strx/split-str (strx/trim (read-file "/proc/loadavg")) " ") nil))
+         (load3 (if (fx>= (length la) 3) (string-join (list (nth 0 la) (nth 1 la) (nth 2 la)) " ") "unknown")))
+    (put (put (put (make-map)
+                   "git_commit" (if (fx= (at head 0) 0) (strx/trim (at head 1)) "unknown"))
+              "git_dirty" (if (and (fx= (at st 0) 0) (fx= (len (strx/trim (at st 1))) 0)) '__sjson_false '__sjson_true))
+         "host_loadavg" load3)))
 
 ;; Prints all rows inside one suite map.
 (def- print-suite-rows! ((suite-name str) (rows (vec any)) (i i64) (n i64)) -> bool !io
@@ -697,7 +907,7 @@
 ;; CLI entrypoint for bench/ml/bench_recsys_cpu_suite.aln with guaranteed temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (cli-args))
-         (threads (cli-int argv "--threads" 8))
+         (threads (cli-pos-int argv "--threads" 8))
          (suites-req (parse-str-csv (cli-opt argv "--suites" "ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm")))
          (quick (cli-flag argv "--quick"))
          (cli-py (cli-opt argv "--python" ""))
@@ -706,8 +916,11 @@
          (py-torch (resolve-python-with cli-py "torch"))
          (py-faiss (resolve-python-with cli-py "faiss"))
          (py-np (resolve-python-with cli-py "numpy"))
-         (tmp (sh/mktemp-dir "recsys_cpu_suite_"))
          (rt-cli (cli-opt argv "--rt-bin" ""))
+         (rt-lib (cli-opt-strict argv "--rt-lib"))
+         (_rl (check-rt-lib-arg! rt-lib))
+         (bf16-reps (cli-pos-int argv "--bf16-reps" 15))
+         (tmp (sh/mktemp-dir "recsys_cpu_suite_"))
          (run-res
            (xa-try
              (lambda ()
@@ -732,15 +945,16 @@
                       (acc (if (str-member-p "featprep" suites-req)
                              (cons (run-suite-featprep! alien tmp rt-bin py-np threads quick) acc) acc))
                       (acc (if (str-member-p "bf16_gemm" suites-req)
-                             (cons (run-suite-bf16! alien tmp rt-bin py-torch threads) acc) acc))
+                             (cons (run-suite-bf16! alien tmp rt-bin rt-lib py-torch threads bf16-reps) acc) acc))
                       (suites-list (reverse acc))
                       (_h1 (print "\n| Suite              | Workload                     | Alien           | Reference       | Baseline     | Speedup  |"))
                       (_h2 (print "|--------------------|------------------------------|-----------------|-----------------|--------------|----------|"))
                       (_pr (print-unified-summary! suites-list))
-                      (doc (put (put (put (put (make-map)
-                                               "benchmark" "recsys_cpu_suite")
-                                          "threads" threads)
-                                     "mode" (if quick "quick" "full"))
+                      (doc (put (put (put (put (put (make-map)
+                                                    "benchmark" "recsys_cpu_suite")
+                                               "threads" threads)
+                                          "mode" (if quick "quick" "full"))
+                                     "provenance" (run-provenance!))
                                 "suites" (list-to-jvec suites-list))))
                  (if (fx> (len json-out) 0)
                    (let ((_mk (sh/mkdir-p (sh/dirname json-out))))
