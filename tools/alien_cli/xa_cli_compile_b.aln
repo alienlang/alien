@@ -628,7 +628,7 @@
        (xac-err-opts opts "cli" "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)" 1 t0))
       ((and (get opts "lib-shared-rt") (get opts "emit-lib-rt"))
        (xac-err-opts opts "cli" "--lib-shared-rt and --emit-lib-rt are mutually exclusive" 1 t0))
-      ((and (or (get opts "lib-shared-rt") (get opts "emit-lib-rt")) (or (not (get opts "lib")) (null (get opts "out-obj"))))
+      ((and (or (get opts "lib-shared-rt") (get opts "emit-lib-rt")) (or (not (xac-effective-lib-p opts)) (null (get opts "out-obj"))))
        (xac-err-opts opts "cli" "--lib-shared-rt/--emit-lib-rt requires --lib and --out-obj <path.o>" 1 t0))
       ((and (not (null (get opts "rt-from-rev"))) (not (get opts "emit-lib-rt")))
        (xac-err-opts opts "cli" "--rt-from requires --emit-lib-rt" 1 t0))
