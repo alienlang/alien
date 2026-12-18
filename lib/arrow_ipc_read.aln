@@ -9,7 +9,7 @@
   (import arrow_ipc_lz4 :as z4)
   (import lz4 :as lz4)
   (import zstd :as zstd)
-  (export Frame EndOfStream Framed read-frame block-frame Dicts dict-fields value-field load-batch load-dictionary
+  (export Frame EndOfStream Framed read-frame block-frame Dicts empty-dicts dict-fields value-field load-batch load-dictionary
           Job job-cost run-job run-jobs plan-batch plan-dictionary
           validate-array validate-tree bit-set? index-at offset-at buf-ok?)
 
@@ -542,8 +542,22 @@
            (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))
           (t (r/Ok t))))
 
-  ;; Number of entries in a dictionary's chunks.
-  (def- dict-total ((d m/Dict)) -> i64 (m/dict-count d))
+  ;; Sums dictionary chunk lengths safely, returning -1 if any chunk length is negative or the sum exceeds 2^31 - 1.
+  (def- dict-chunks-total ((cs (vec m/Array)) (j i64) (acc i64)) -> i64
+    (if (fx>= j (len cs))
+      acc
+      (let ((k (m/array-length (at cs j))))
+        (if (or (fx< k 0) (fx> k (fx- 2147483647 acc)))
+          -1
+          (dict-chunks-total cs (fx+ j 1) (fx+ acc k))))))
+
+  ;; Exact entry count of a dictionary after verifying non-empty chunks match its recorded dict-count (-1 if forged).
+  (def- dict-total ((d m/Dict)) -> i64
+    (let ((cs (m/dict-chunks d)))
+      (if (fx= (len cs) 0)
+        -1
+        (let ((actual (dict-chunks-total cs 0 0)))
+          (if (fx= actual (m/dict-count d)) actual -1)))))
 
   ;; Fast 4x-unrolled validator for dense 32-bit dictionary indices in [0, count) (count <= 2^31 - 1).
   (def- indices32-dense ((s str) (q i64) (qstop i64) (qend i64) (count i64)) -> bool
@@ -571,14 +585,17 @@
              (indices-loop s base w signed count v nn (fx+ i 1) n))))
 
   ;; Validates the indices buffer of a dictionary-encoded array against its dictionary.
-  (def- check-indices ((a m/Array) (d m/Dict)) -> (r/Result bool str)
+  ;; Untrusted callers set check-dict? true to verify chunk sums; reader-loaded opaque Dicts skip the O(C) recount.
+  (def- check-indices ((a m/Array) (d m/Dict) (check-dict? bool)) -> (r/Result bool str)
     (match (m/dict-index d)
       ((m/TInt bits signed)
        (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
          (r/Err "arrow: invalid dictionary index type")
-         (let ((w (fxshr bits 3)) (n (m/array-length a)))
-           (cond ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
-                 ((not (indices-ok? a w signed (dict-total d) 0 n)) (r/Err "arrow: dictionary index out of range"))
+         (let ((w (fxshr bits 3)) (n (m/array-length a))
+               (cnt (if check-dict? (dict-total d) (m/dict-count d))))
+           (cond ((fx< cnt 0) (r/Err "arrow: invalid dictionary chunk count"))
+                 ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
+                 ((not (indices-ok? a w signed cnt 0 n)) (r/Err "arrow: dictionary index out of range"))
                  (t (r/Ok t))))))
       (_ (r/Err "arrow: invalid dictionary index type"))))
 
@@ -610,17 +627,21 @@
         ((m/TStruct) (if (children-cover? cs 0 n) (r/Ok t) (r/Err "arrow: struct child too short")))
         (_ (if (and (fx> w 0) (fx> n (fx/ (m/buf-len b1) w))) (r/Err "arrow: data buffer too short") (r/Ok t))))))
 
-  ;; Validates one array without descending into children: views inside their strings, lengths, the validity
-  ;; bitmap (required to cover every entry when there are nulls), then the layout or the dictionary indices.
-  (def validate-array ((a m/Array)) -> (r/Result bool str)
+  ;; Shallow array validation; check-dict? controls whether dictionary chunk sums are recomputed.
+  (def- validate-array-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
     (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (d (m/array-dict a)))
       (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
             ((not (and (buf-ok? (m/array-validity a)) (buf-ok? (m/array-b1 a)) (buf-ok? (m/array-b2 a)))) (r/Err "arrow: buffer view out of range"))
             ((and (fx> nulls 0) (not (and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))))
                   (fx< (m/buf-len (m/array-validity a)) (bitmap-bytes n)))
              (r/Err "arrow: validity bitmap too short"))
-            ((not (null d)) (check-indices a d))
+            ((not (null d)) (check-indices a d check-dict?))
             (t (check-layout a)))))
+
+  ;; Validates one array without descending into children: views inside their strings, lengths, the validity
+  ;; bitmap (required to cover every entry when there are nulls), then the layout or the dictionary indices.
+  (def validate-array ((a m/Array)) -> (r/Result bool str)
+    (validate-array-core a t))
 
   ;; Validates an array vector and all descendants iteratively in O(1) Wasm32 stack.
   (def- validate-work ((xs (vec m/Array)) (i i64) (depth i64)
@@ -649,16 +670,20 @@
   ;; Loading
   ;; ---------------------------------------------------------------------------
 
-  ;; Dictionaries read so far, by id.
-  (type Dicts (map int m/Dict))
+  ;; Opaque dictionary table built solely by empty-dicts and load-dictionary, guaranteeing exact dict-count.
+  (struct Dicts (table (map int m/Dict)))
+
+  ;; Empty dictionary table for starting a stream or file reader.
+  (def empty-dicts () -> Dicts (make-dicts (map)))
 
   ;; Explicit parent frame for O(1)-stack Wasm32 recursive field/array loading.
   (struct LoadFrm (ty m/DType) (n i64) (nulls i64) (v m/Buf) (o m/Buf)
                   (pfs (vec m/Field)) (pi i64) (pacc (list m/Array)))
 
   ;; Validates a freshly built array and pairs it with the cursor (planning skips validation: no data is read).
+  ;; Dictionaries come only from opaque Dicts built by load-dictionary, so the O(C) chunk recount is skipped here.
   (def- finish-array ((a m/Array) (c Cur)) -> (r/Result (pair m/Array Cur) str)
-    (if (cur-planning c) (r/Ok (cons a c)) (ok-let ((_v (validate-array a))) (r/Ok (cons a c)))))
+    (if (cur-planning c) (r/Ok (cons a c)) (ok-let ((_v (validate-array-core a nil))) (r/Ok (cons a c)))))
 
   ;; Buffer layout class of a type: 0 one data buffer, 1 offsets and data, 2 offsets and a child, 3 children only.
   (def- layout-kind ((ty m/DType)) -> i64
@@ -668,7 +693,7 @@
 
   ;; Loads the validity and indices of a dictionary-encoded field; its dictionary must already be known.
   (def- load-indices ((b Body) (f m/Field) (de m/DictEnc) (ds Dicts) (c Cur) (n i64) (nulls i64)) -> (r/Result (pair m/Array Cur) str)
-    (let ((d (get-or ds (m/dictenc-id de) nil)))
+    (let ((d (get-or (dicts-table ds) (m/dictenc-id de) nil)))
       (if (and (null d) (not (cur-planning c))) (r/Err "arrow: record batch refers to a dictionary not yet read")
         (ok-let ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v))))
           (finish-array (m/make-array (m/field-type f) n nulls (car v) (car ix) (m/empty-buf) (vec) d) (cdr ix))))))
@@ -783,7 +808,7 @@
   (def plan-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (lim m/Limits))
     -> (r/Result (list (pair i64 Job)) str)
     (if (fx< (m/rbheader-codec h) 0) (r/Ok nil)
-      (ok-let ((got (walk-batch s start size h sc sel (map) lim (start-cur 0 (map) t)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
+      (ok-let ((got (walk-batch s start size h sc sel (empty-dicts) lim (start-cur 0 (map) t)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
 
   ;; Collects dictionary-encoded fields iteratively in O(1) Wasm32 stack.
   (def- dict-fields-loop ((fs (vec m/Field)) (i i64) (stk (list (pair (vec m/Field) i64)))
@@ -816,7 +841,7 @@
             ((null f) (r/Err "arrow: dictionary id not in the schema"))
             ((not (and (fx= (m/count-nodes (value-field f)) (m/rbheader-node-count h)) (fx= (m/count-buffers (value-field f)) (m/rbheader-buffer-count h))))
              (r/Err "arrow: dictionary batch node or buffer count does not match its field"))
-            (t (ok-let ((x (load-field (make-body s start size h lim) (value-field f) (map) (start-cur 0 (map) t))))
+            (t (ok-let ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) t))))
                  (r/Ok (reverse (cur-jobs (cdr x)))))))))
 
   ;; Applies one DictionaryBatch: decodes its single column with the value field (compressed buffers from pre or
@@ -824,7 +849,7 @@
   ;; set, as IPC files cannot replace dictionaries).
   (def load-dictionary ((s str) (start i64) (size i64) (d m/DbHeader) (fields (map int m/Field)) (ds Dicts) (file? bool)
                         (lim m/Limits) (used i64) (pre (map i64 m/Buf))) -> (r/Result (pair Dicts i64) str)
-    (let* ((id (m/dbheader-id d)) (f (get-or fields id nil)) (h (m/dbheader-data d)) (old (get-or ds id nil)))
+    (let* ((id (m/dbheader-id d)) (f (get-or fields id nil)) (h (m/dbheader-data d)) (tbl (dicts-table ds)) (old (get-or tbl id nil)))
       (if (null f) (r/Err "arrow: dictionary id not in the schema")
         (let* ((vf (value-field f)) (de (m/field-dict f)))
           (cond ((not (and (fx= (m/count-nodes vf) (m/rbheader-node-count h)) (fx= (m/count-buffers vf) (m/rbheader-buffer-count h))))
@@ -835,12 +860,12 @@
                 (t (ok-let ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre nil))))
                      (let ((a (car x)))
                        (cond ((not (fx= (m/array-length a) (m/rbheader-length h))) (r/Err "arrow: dictionary length differs from its batch length"))
-                             ((null old) (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a))) (cur-used (cdr x)))))
-                             ((not (m/dbheader-delta d)) (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a))) (cur-used (cdr x)))))
+                             ((null old) (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a)))) (cur-used (cdr x)))))
+                             ((not (m/dbheader-delta d)) (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a)))) (cur-used (cdr x)))))
                              ((fx> (m/array-length a) (fx- 2147483647 (m/dict-count old))) (r/Err "arrow: dictionary exceeds 2^31 - 1 entries"))
                              ((fx>= (len (m/dict-chunks old)) (max-deltas lim)) (r/Err "arrow: too many dictionary deltas"))
-                             (t (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (vec-push (m/dict-chunks old) a)
-                                                                    (fx+ (m/dict-count old) (m/array-length a))))
+                             (t (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec-push (m/dict-chunks old) a)
+                                                                                (fx+ (m/dict-count old) (m/array-length a)))))
                                             (cur-used (cdr x))))))))))))))
 
   ;; Chunks a dictionary may accumulate: each delta copies the chunk vector, so the count is capped at 4096 (and
