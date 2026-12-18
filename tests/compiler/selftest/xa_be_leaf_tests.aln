@@ -460,7 +460,7 @@
                      "(= (v8 val) (h.const (i 8)) (facts fix)) (= (ffc28 val) (call.rt (sym rt_ffi_read_i64) p v8) (cap ffi))")))
           (xa-be-leaf-st-unify bad p1 "int"))
         nil)
-      (list "r4-shr-fast-arm-no-raw" (car (car (xa-be-leaf-st-sum (xa-be-leaf-st-unify (xa-be-leaf-st-mut mx "(l.sar l_0 (i 3))" "(l.shr l_0 (i 3))") uu "u64")))) "tagged-60-unsigned")
+      (list "r4-shr-fast-arm-no-raw" (car (car (xa-be-leaf-st-sum (xa-be-leaf-st-unify (xa-be-leaf-st-mut mx "(l.sar l_0 (i 3))" "(l.shr l_0 (i 3))") uu "u64")))) "raw-60u")
       (list "r4-swapped-polarity-no-raw" (xa-be-leaf-st-raw-a-p (xa-be-leaf-st-unify (xa-be-leaf-st-mut mx "(br l_11 lb_0 lb_1)" "(br l_11 lb_1 lb_0)") uu "u64")) nil)
       (list "r11-leftover-use-no-raw" (xa-be-leaf-st-raw-a-p (xa-be-leaf-st-unify (xa-be-leaf-st-mut mx "(l.add l_8 l_14)" "(l.add l_0 l_14)") uu "u64")) nil)
       (list "r5f-box-escapes-declines" (xa-be-leaf-st-unify (xa-be-leaf-st-mut fa "(ret r4)" "(= (esc val) (call.rt (sym rt_b_cons) r4 r4)) (ret r4)") (xa-be-leaf-st-ff) "f64") nil)

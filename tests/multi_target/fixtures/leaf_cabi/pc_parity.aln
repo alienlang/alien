@@ -1,0 +1,116 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_parity.aln -- Leaf C-ABI parity & vectorization kernels
+;;; Exercises:
+;;;   - General 4-wide/8-wide 32-bit elementwise loop vectorization (BE masked diff, LE add, LE xor+mask)
+;;;   - Live correctness canary `p_vec_ret_last` (synthetic selftests pin the `rax`/`x0`-at-`ret` guard)
+;;;   - MIR identical-tail-loop deduplication & 2-address shift+ALU swap (`p_hash_bytes`)
+;;;   - Narrow-width untagged sum/diff (`p_narrow_pkt`) & FP-only dead nil-tag removal (`p_fp_only`)
+;;;   - Frameless register-save Tier-2 leaves with GPR and mixed GPR+FPR bailout restoration
+;;;     (`p_fl_t2_add`, `p_fl_t2_write`, `p_fl_t2_fp_bail`)
+
+(module pc-parity
+
+  (def- vec-diff-loop ((a int) (b int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      n
+      (let* ((off (fx* i 4))
+             (va (fxand (ffi-read-u32-be a off) 1073741823))
+             (vb (fxand (ffi-read-u32-be b off) 1073741823)))
+        (ffi-write-i32 dst off (fx- va vb))
+        (vec-diff-loop a b dst (fx+ i 1) n))))
+
+  (def p-vec-diff-be32 ((a int) (b int) (dst int) (n i64)) -> i64 !ffi
+    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536))
+      (vec-diff-loop a b dst 0 n)
+      -1))
+
+  (def- vec-add-loop ((a int) (b int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      n
+      (let* ((off (fx* i 4))
+             (va (fxand (ffi-read-u32 a off) 536870911))
+             (vb (fxand (ffi-read-u32 b off) 536870911)))
+        (ffi-write-i32 dst off (fx+ va vb))
+        (vec-add-loop a b dst (fx+ i 1) n))))
+
+  (def p-vec-add-i32 ((a int) (b int) (dst int) (n i64)) -> i64 !ffi
+    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536))
+      (vec-add-loop a b dst 0 n)
+      -1))
+
+  (def- vec-xor-loop ((a int) (b int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      n
+      (let* ((off (fx* i 4))
+             (va (fxand (ffi-read-u32 a off) 1073741823))
+             (vb (fxand (ffi-read-u32 b off) 1073741823)))
+        (ffi-write-i32 dst off (fxand (fxxor va vb) 1073741823))
+        (vec-xor-loop a b dst (fx+ i 1) n))))
+
+  (def p-vec-xor-mask ((a int) (b int) (dst int) (n i64)) -> i64 !ffi
+    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536))
+      (vec-xor-loop a b dst 0 n)
+      -1))
+
+  (def p-vec-fp-pass ((a int) (b int) (dst int) (n i64) (x f64)) -> f64 !ffi
+    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536))
+      (progn (vec-add-loop a b dst 0 n) x)
+      -1.0))
+
+  (def- vec-ret-last-loop ((a int) (b int) (dst int) (i i64) (n i64) (last i64)) -> i64 !ffi
+    (if (fx>= i n)
+      last
+      (let* ((off (fx* i 4))
+             (va (fxand (ffi-read-u32 a off) 536870911))
+             (vb (fxand (ffi-read-u32 b off) 536870911))
+             (s (fx+ va vb)))
+        (ffi-write-i32 dst off s)
+        (vec-ret-last-loop a b dst (fx+ i 1) n s))))
+
+  (def p-vec-ret-last ((a int) (b int) (dst int) (n i64)) -> i64 !ffi
+    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536))
+      (vec-ret-last-loop a b dst 0 n 0)
+      -1))
+
+  (def- hash-loop ((p int) (i i64) (n i64) (h int)) -> int !ffi
+    (if (fx>= i n)
+      h
+      (let* ((b (ffi-read-u8 p i))
+             (h1 (u64+ h b))
+             (h2 (u64-rotl h1 5))
+             (h3 (u64- (u64-shl h2 5) h2)))
+        (hash-loop p (fx+ i 1) n h3))))
+
+  (def p-hash-bytes ((p int) (n i64)) -> int !ffi
+    (if (and (> p 0) (fx>= n 0) (fx<= n 65536))
+      (hash-loop p 0 n 7)
+      0))
+
+  (def p-narrow-pkt ((p int)) -> i64 !ffi
+    (if (> p 0)
+      (fx+ (ffi-read-u32-be p 0) (ffi-read-u8 p 4))
+      -1))
+
+  (def p-fp-only ((a f64) (b f64) (c f64) (d f64)) -> f64
+    (f64+ (f64* a b) (f64- (f64* c d) (f64* a d))))
+
+  (def p-fl-t2-add ((x int) (y int)) -> int
+    (+ x y))
+
+  (def p-fl-t2-write ((p int) (v int)) -> i64 !ffi
+    (progn (ffi-write-i32 p 0 v) 1))
+
+  (def p-fl-t2-fp-bail ((x int) (a f64) (b f64)) -> f64
+    (let ((s (+ x 1)))
+      (f64+ (f64+ (f64+ a a) (f64- a b)) (f64 s))))
+
+  (export-c "p_vec_diff_be32" p-vec-diff-be32 ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32)) -> i64)
+  (export-c "p_vec_add_i32" p-vec-add-i32 ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32)) -> i64)
+  (export-c "p_vec_xor_mask" p-vec-xor-mask ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32)) -> i64)
+  (export-c "p_vec_fp_pass" p-vec-fp-pass ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32) (x f64)) -> f64)
+  (export-c "p_vec_ret_last" p-vec-ret-last ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32)) -> i64)
+  (export-c "p_hash_bytes" p-hash-bytes ((p c-ptr) (n i32)) -> u64)
+  (export-c "p_narrow_pkt" p-narrow-pkt ((p c-ptr)) -> i64)
+  (export-c "p_fp_only" p-fp-only ((a f64) (b f64) (c f64) (d f64)) -> f64)
+  (export-c "p_fl_t2_add" p-fl-t2-add ((x i64) (y i64)) -> i64)
+  (export-c "p_fl_t2_write" p-fl-t2-write ((p c-ptr) (v i64)) -> i64)
+  (export-c "p_fl_t2_fp_bail" p-fl-t2-fp-bail ((x i64) (a f64) (b f64)) -> f64))

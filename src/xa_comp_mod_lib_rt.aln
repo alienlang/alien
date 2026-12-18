@@ -82,64 +82,50 @@
 (def- xa-lrt-alien-fixnum-param-p (nty raw-ty)
   (or (equal nty 1) (let ((ratom (xa-ffi-raw-type-atom raw-ty))) (or (equal ratom "i64") (equal ratom "fixnum")))))
 
-;; True when `tag-tail` shifts register `reg` by 3 (`shl-ri reg 3` on x64, `ubfm reg reg 61 60` on a64).
-(def- xa-lrt-tag-tail-shifts-reg-p (xs reg isa)
+;; Return range-check kind ('s61 or 'u60) for `(fty, tg)`, 'bad on mismatch/unsupported, or nil when unchecked.
+(def- xa-lrt-param-rng-kind (fty tg)
   (cond
-    ((null xs) nil)
-    ((let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
-       (if (equal isa "x86-64")
-         (and (equal op 34) (equal (nth 1 ins) reg) (equal (nth 2 ins) 3))
-         (and (eq op 'ubfm) (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) 61) (equal (nth 4 ins) 60)))) t)
-    (t (xa-lrt-tag-tail-shifts-reg-p (cdr xs) reg isa))))
+    ((or (equal fty "i64") (equal fty "int"))
+     (cond ((or (equal tg "tagged-61-signed") (equal tg "raw-i64-61")) 's61)
+           ((equal tg "raw-u64-mod") nil)
+           (t 'bad)))
+    ((equal fty "u64")
+     (cond ((or (equal tg "tagged-60-unsigned") (equal tg "raw-60u")) 'u60)
+           ((equal tg "raw-u64-mod") nil)
+           (t 'bad)))
+    ((equal fty "i32") (if (or (equal tg "raw-i32") (equal tg "raw-i32-u")) nil 'bad))
+    ((equal fty "u32") (if (or (equal tg "raw-u32") (equal tg "raw-u32-u")) nil 'bad))
+    ((equal fty "bool") (if (or (equal tg "val-bool-pending") (equal tg "raw-bool")) nil 'bad))
+    ((equal fty "f64") (if (equal tg "raw-f64") nil 'bad))
+    (t 'bad)))
 
-;; True when `entry-body` (before the last branch to `slow-lbl`) emits a signed 61-bit range check on register `reg`
-;; (covers both `tagged-61-signed` and untagged `raw-i64-61` carriers, whose `tag-tail` omits the `<< 3` shift).
-(def- xa-lrt-entry-chk-i64-reg-p (xs slow-lbl reg isa rem-br)
-  (if (or (null xs) (fx<= rem-br 0))
-    nil
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
-      (cond
-        ((and (pairp ins) (xa-lrt-ops-eq-p (cdr ins) slow-lbl))
-         (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa (fx- rem-br 1)))
-        ((equal isa "x86-64")
-         (if (or (and (equal op 148) (equal (nth 2 ins) reg) (equal (nth 3 ins) 10))
-                 (and (equal op 27) (equal (nth 1 ins) 0) (equal (nth 2 ins) reg)))
-           t
-           (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa rem-br)))
-        ((or (and (eq op 'sbfm) (equal (nth 1 ins) 9) (equal (nth 2 ins) reg) (equal (nth 3 ins) 0) (equal (nth 4 ins) 60))
-             (and (eq op 'add-r) (equal (nth 2 ins) reg) (equal (nth 3 ins) 10)))
-         t)
-        (t (xa-lrt-entry-chk-i64-reg-p (cdr xs) slow-lbl reg isa rem-br))))))
+;; Walk `ps` and clone `tags`:
+;; - When `chk-p` is nil: return 'bad on length/tag mismatch, t if any param needs a 61-bit/60-bit check, else nil.
+;; - When `chk-p` is t: return t iff every param is valid and every range-checked param is Alien `i64`/`fixnum`.
+(def- xa-lrt-scan-64-params (ps tags norm-ps raw-ps seen-rng chk-p)
+  (cond
+    ((and (null ps) (null tags)) (if chk-p t seen-rng))
+    ((or (null ps) (null tags)) (if chk-p nil 'bad))
+    (t (let* ((fty (xa-be-x64-param-fty (car ps)))
+              (rk (xa-lrt-param-rng-kind fty (car tags)))
+              (hit (or (eq rk 's61) (eq rk 'u60))))
+         (cond
+           ((eq rk 'bad) (if chk-p nil 'bad))
+           ((and chk-p hit
+                 (not (xa-lrt-alien-fixnum-param-p
+                        (if (pairp norm-ps) (car norm-ps) 0)
+                        (if (pairp raw-ps) (car raw-ps) nil))))
+            nil)
+           (t (xa-lrt-scan-64-params (cdr ps) (cdr tags)
+                (if (pairp norm-ps) (cdr norm-ps) nil)
+                (if (pairp raw-ps) (cdr raw-ps) nil)
+                (or seen-rng hit) chk-p)))))))
 
-;; Walk `ps`: when `chk-p` is nil return t iff any 64-bit param is range-checked (`tag-tail` shift or `raw-i64-61` entry check);
-;; when `chk-p` is t verify every such param is Alien `i64`/`fixnum`.
-(def- xa-lrt-scan-64-params (ps norm-ps raw-ps pos gi entry-body slow-lbl n-br tag-tail isa win64-p chk-p)
-  (if (null ps)
-    chk-p
-    (let* ((fty (xa-be-x64-param-fty (car ps)))
-           (ngi (if (or (equal fty "f64") (equal fty "f32")) gi (fx+ gi 1)))
-           (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
-           (src (if (equal isa "x86-64") (nth (if win64-p pos gi) regs) gi))
-           (dst (if (equal isa "x86-64") (nth gi regs) gi))
-           (hit (cond
-                  ((or (equal fty "i64") (equal fty "int"))
-                   (or (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa)
-                       (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl src isa n-br)))
-                  ((or (equal fty "u64") (equal fty "c-ptr"))
-                   (xa-lrt-tag-tail-shifts-reg-p tag-tail dst isa))
-                  (t nil))))
-      (cond
-        ((and hit (not chk-p)) t)
-        ((and hit (not (xa-lrt-alien-fixnum-param-p (if (pairp norm-ps) (car norm-ps) 0) (if (pairp raw-ps) (car raw-ps) nil)))) nil)
-        (t (xa-lrt-scan-64-params (cdr ps) (if (pairp norm-ps) (cdr norm-ps) nil)
-             (if (pairp raw-ps) (cdr raw-ps) nil) (fx+ pos 1) ngi entry-body slow-lbl n-br tag-tail isa win64-p chk-p))))))
-
-;; True when `entry-body` of export `d` performs 61-bit fixnum range checking on at least one 64-bit integer param.
-(def- xa-lrt-has-64-range-chk-p (d entry-body slow-lbl isa win64-p)
-  (let ((n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0)))
-    (and (fx> n-br 0)
-         (xa-lrt-scan-64-params (xa-ffi-exp-params d) nil nil 0 0 entry-body slow-lbl n-br
-           (xa-lrt-entry-tag-tail entry-body slow-lbl) isa win64-p nil))))
+;; True when export `d` has at least one range-checked 64-bit integer param according to its clone `tags-m`.
+(def- xa-lrt-has-64-range-chk-p (d tags-m)
+  (let ((cs (xa-ffi-exp-c-sym d)))
+    (and (mapp tags-m) (has tags-m cs)
+         (eq (xa-lrt-scan-64-params (xa-ffi-exp-params d) (get tags-m cs) nil nil nil nil) t))))
 
 ;; True when `entry-body` of export `d` makes zero calls/indirect jumps, has no forbidden refs, and only branches to local defs / `slow-lbl` / `fast-lbl`.
 (def- xa-lrt-entry-clean-loop (xs allow-defs isa)
@@ -160,7 +146,7 @@
             (or (equal op 1) (equal op 4) (equal op 28) (equal op 34) (equal op 35) (equal op 36)
                 (equal op 56) (equal op 76) (equal op 94) (equal op 137) (equal op 138) (equal op 140) (equal op 141) (equal op 145)
                 (and (equal op 16) (equal (nth 2 ins) "rt_val_t")))
-            (case op ((mov-rr ubfm sbfm sxtw uxtw add-i fmov-dd and-bm cmp-i cset csel movz) t)
+            (case op ((mov-rr ubfm sbfm sxtw uxtw add-i fmov-dd and-bm tst-bm cmp-i cset csel movz) t)
               (adr-ldr-x (equal (nth 2 ins) "rt_val_t")) (else nil))) (xa-lrt-tag-tail-pure-p (cdr xs) isa) nil))))
 
 ;; Fail-closed check on `entry-body` up to the last branch to `slow-lbl` (`rem-br` remaining slow branches):
@@ -184,41 +170,47 @@
          nil)
         (t (xa-lrt-entry-chk-ok-loop (cdr xs) slow-lbl isa has-rng rem-br))))))
 
-;; Check that export `d` is a pure Tier-1 register-only leaf with sound range-check semantics using pre-indexed `exp-map`.
-(def- xa-lrt-exp-pure-leaf-p (d cmod exp-map isa win64-p)
+;; Check that export `d` is a pure Tier-1 register-only leaf with sound range-check semantics using pre-indexed `exp-map` and `tags-m`.
+(def- xa-lrt-exp-pure-leaf-p (d cmod exp-map tags-m isa win64-p)
   (let* ((c-sym (xa-ffi-exp-c-sym d)) (ret-ty (xa-ffi-exp-ret d)) (ps (xa-ffi-exp-params d)) (fast-lbl (xa-be-leaf-fast-lbl c-sym))
          (slow-lbl (xa-be-leaf-slow-lbl c-sym)) (bail-lbl (xa-be-leaf-bail-lbl c-sym)) (entry-body (get exp-map c-sym))
          (fast-body (get exp-map fast-lbl)) (tag-tail (if (null entry-body) nil (xa-lrt-entry-tag-tail entry-body slow-lbl)))
          (n-br (if (null entry-body) 0 (xa-lrt-count-slow-branches entry-body slow-lbl 0)))
-         (has-rng (and (fx> n-br 0) (xa-lrt-scan-64-params ps nil nil 0 0 entry-body slow-lbl n-br tag-tail isa win64-p nil)))) (cond
+         (has-tags (and (mapp tags-m) (has tags-m c-sym)))
+         (tags (if has-tags (get tags-m c-sym) nil))
+         (rng-st (if has-tags (xa-lrt-scan-64-params ps tags nil nil nil nil) 'bad))
+         (has-rng (eq rng-st t)))
+    (cond
+      ((or (not has-tags) (eq rng-st 'bad)) nil)
       ((or (equal ret-ty "c-str") (equal ret-ty "c-bytes") (equal ret-ty "val") (equal ret-ty "any")) nil)
       ((not (xa-lrt-reg-args-only-p ps isa win64-p 0 0)) nil) ((or (null entry-body) (null fast-body)) nil)
-      ((fx<= n-br 0) nil) ((and (not has-rng) (fx> n-br 1)) nil)
+      ((fx<= n-br 0) nil)
+      ((and (not has-rng) (fx> n-br 1)) nil)
+      ((and has-rng (fx< n-br 2)) nil)
       ((not (xa-lrt-entry-chk-ok-loop entry-body slow-lbl isa has-rng n-br)) nil)
       ((not (xa-lrt-entry-clean-p entry-body fast-lbl slow-lbl isa)) nil) ((not (xa-lrt-tag-tail-pure-p tag-tail isa)) nil)
       ((not (xa-lrt-fast-clean-p fast-body bail-lbl isa)) nil) ((not has-rng) t) (t
        (let* ((afn (string-downcase (str (xa-ffi-exp-alien-fn d)))) (tt (xa-cmod-typtbl cmod)) (ftypes (if (pairp tt) (car tt) nil))
               (stypes (if (and (pairp tt) (pairp (cdr tt))) (car (cdr tt)) nil)) (ft (if (null ftypes) nil (xa-sb-get-val afn ftypes)))
               (norm-ps (if (pairp ft) (car ft) nil)) (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
-              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-scan-64-params ps norm-ps raw-ps 0 0 entry-body slow-lbl n-br tag-tail isa win64-p t))))))
+              (raw-ps (if (pairp raw-rec) (car raw-rec) nil))) (xa-lrt-scan-64-params ps tags norm-ps raw-ps nil t))))))
 
-;; True when any export in `exps` performs a 61-bit range check requiring per-thread overflow error reporting.
-(def- xa-lrt-any-rng-p (exps exp-map isa win64-p)
-  (cond ((null exps) nil) ((let* ((d (car exps)) (cs (xa-ffi-exp-c-sym d)))
-       (xa-lrt-has-64-range-chk-p d (get exp-map cs) (xa-be-leaf-slow-lbl cs) isa win64-p)) t) (t (xa-lrt-any-rng-p (cdr exps) exp-map isa win64-p))))
+;; True when any export in `exps` performs a 61-bit/60-bit range check requiring per-thread overflow error reporting.
+(def- xa-lrt-any-rng-p (exps tags-m)
+  (cond ((null exps) nil) ((xa-lrt-has-64-range-chk-p (car exps) tags-m) t) (t (xa-lrt-any-rng-p (cdr exps) tags-m))))
 
-;; Verify every export in `exps` satisfies `xa-lrt-exp-pure-leaf-p` in O(E) using `exp-map`.
-(def- xa-lrt-all-exps-pure-leaf-p (exps cmod exp-map isa win64-p)
-  (cond ((null exps) t) ((xa-lrt-exp-pure-leaf-p (car exps) cmod exp-map isa win64-p)
-     (xa-lrt-all-exps-pure-leaf-p (cdr exps) cmod exp-map isa win64-p)) (t nil)))
+;; Verify every export in `exps` satisfies `xa-lrt-exp-pure-leaf-p` in O(E) using `exp-map` and `tags-m`.
+(def- xa-lrt-all-exps-pure-leaf-p (exps cmod exp-map tags-m isa win64-p)
+  (cond ((null exps) t) ((xa-lrt-exp-pure-leaf-p (car exps) cmod exp-map tags-m isa win64-p)
+     (xa-lrt-all-exps-pure-leaf-p (cdr exps) cmod exp-map tags-m isa win64-p)) (t nil)))
 
 ;; Fail-closed O(|exp-ir| + E) predicate: returns `exp-map` when pure-leaf GC-free `--lib` holds, else `nil`.
-(def- xa-lrt-pure-leaf-lib-map (lib-p cmod lmod exps exts cbs exp-ir u-refs0 td isa)
+(def- xa-lrt-pure-leaf-lib-map (lib-p cmod lmod exps exts cbs exp-ir tags-m u-refs0 td isa)
   (let ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))) (if (and lib-p (null exts) (null cbs)
              (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
              (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")) (not (xa-cmod-sandbox-p cmod)) (null (xa-cmod-xcmprof cmod))
              (not (xa-obj-refs-use-eb-p u-refs0)) (xa-lrt-cmod-no-init-p cmod)) (let ((exp-map (xa-lrt-index-exp-ir exps exp-ir isa)))
-        (if (xa-lrt-all-exps-pure-leaf-p exps cmod exp-map isa win64-p) exp-map nil)) nil)))
+        (if (xa-lrt-all-exps-pure-leaf-p exps cmod exp-map tags-m isa win64-p) exp-map nil)) nil)))
 
 ;;; ============================================================================
 ;;; 2. Pillar A: Tiny Zero-GC Pure-Leaf Lifecycle & Slow-Handler Emitters
@@ -250,48 +242,48 @@
       (cons (if win64-p '(11 4 40) '(19 5)))
       (cons '(21)))))
 
-;; Emit x86-64 61-bit range checks ONLY for 64-bit integer params checked by the export entry (shifted `tag-tail` or `raw-i64-61`).
-(def- xa-lrt-x64-range-chks (ps pos gi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl acc)
-  (if (null ps)
+;; Emit x86-64 61-bit/60-bit range checks driven by the clone's per-param tags (`raw-i64-61`/`tagged-61-signed`, `raw-60u`/`tagged-60-unsigned`).
+(def- xa-lrt-x64-range-chks (ps tags pos gi win64-p ovf-lbl acc)
+  (if (or (null ps) (null tags))
     acc
-    (let* ((fty (xa-be-x64-param-fty (car ps)))
-           (ngi (if (or (equal fty "f64") (equal fty "f32")) gi (fx+ gi 1)))
-           (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
-           (reg (nth (if win64-p pos gi) regs))
-           (sh (xa-lrt-tag-tail-shifts-reg-p tag-tail (nth gi regs) "x86-64")))
-      (cond
-        ((and (or (equal fty "i64") (equal fty "int"))
-              (or sh (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl reg "x86-64" n-br)))
-         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl
-           (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((34 11 3) (36 11 3)))
-             (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl)))))
-        ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
-         (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl
-           (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
-             (cons (list 5 "ne" ovf-lbl)))))
-        (t (xa-lrt-x64-range-chks (cdr ps) (fx+ pos 1) ngi win64-p entry-body slow-lbl n-br tag-tail ovf-lbl acc))))))
+    (let ((fty (xa-be-x64-param-fty (car ps))))
+      (if (or (equal fty "f64") (equal fty "f32"))
+        (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) gi win64-p ovf-lbl acc)
+        (let* ((rk (xa-lrt-param-rng-kind fty (car tags)))
+               (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
+               (reg (nth (if win64-p pos gi) regs)))
+          (cond
+            ((eq rk 's61)
+             (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl
+               (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((34 11 3) (36 11 3)))
+                 (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl)))))
+            ((eq rk 'u60)
+             (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl
+               (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
+                 (cons (list 5 "ne" ovf-lbl)))))
+            (t (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl acc))))))))
 
 ;; Emit tiny x86-64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
-(def- xa-lrt-x64-leaf-slow (d entry-body win64-p)
+(def- xa-lrt-x64-leaf-slow (d entry-body tags-m win64-p)
   (let* ((c-sym (xa-ffi-exp-c-sym d)) (fast-lbl (xa-be-leaf-fast-lbl c-sym))
          (slow-lbl (xa-be-leaf-slow-lbl c-sym)) (ovf-lbl (cat ".Lpl_ovf_" c-sym)) (err-lbl (cat ".Lpl_err_" c-sym))
-         (n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0))
-         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "x86-64" win64-p)) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
+         (tags (get tags-m c-sym))
+         (has-rng (xa-lrt-has-64-range-chk-p d tags-m)) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (if win64-p (list '(12 4 40) (list 0 slow-lbl)) (list '(1 5 4) '(18 5) (list 0 slow-lbl))))
          (a1 (->> a0 (xa-rev-prepend '((9 "rt_leaf_slow_enter") (28 0 0))) (cons (list 5 "ne" err-lbl))))
-         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) 0 0 win64-p entry-body slow-lbl n-br tag-tail ovf-lbl a1) a1))
+         (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) tags 0 0 win64-p ovf-lbl a1) a1))
          (a4 (cons (list 9 fast-lbl) (xa-rev-prepend tag-tail a2))) (a5 (cons '(21) (cons (if win64-p '(11 4 40) '(19 5)) a4)))
          (a6 (if has-rng (->> a5 (cons (list 0 ovf-lbl)) (cons '(9 "rt_pl_set_ovf_err"))) a5)))
     (reverse (xa-lrt-x64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) win64-p (cons (list 0 err-lbl) a6)))))
 
-;; Rewrite x86-64 exports in O(E) using pre-indexed `exp-map`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
-(def- xa-lrt-x64-rewrite-exps (exps exp-map win64-p acc)
+;; Rewrite x86-64 exports in O(E) using pre-indexed `exp-map` and `tags-m`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
+(def- xa-lrt-x64-rewrite-exps (exps exp-map tags-m win64-p acc)
   (if (null exps) (xa-obj-flatten-irs-rev (reverse acc) nil) (let* ((d (car exps)) (c-sym (xa-ffi-exp-c-sym d))
            (fast-lbl (xa-be-leaf-fast-lbl c-sym)) (entry-body (get exp-map c-sym)) (fast-body (get exp-map fast-lbl))
-           (slow-body (xa-lrt-x64-leaf-slow d entry-body win64-p))
+           (slow-body (xa-lrt-x64-leaf-slow d entry-body tags-m win64-p))
            (one (xa-append-fast (cons (list 51) (cons (list 0 c-sym) entry-body))
                   (xa-append-fast (cons (list 0 fast-lbl) fast-body) slow-body))))
-      (xa-lrt-x64-rewrite-exps (cdr exps) exp-map win64-p (cons one acc)))))
+      (xa-lrt-x64-rewrite-exps (cdr exps) exp-map tags-m win64-p (cons one acc)))))
 
 ;; Canonical R2 ext-bytes lifecycle export suffixes that succeed as no-ops (return 0) on a zero-ext-bytes pure-leaf unit.
 (def- xa-lrt-eb-ok-names ()
@@ -430,11 +422,11 @@
          (ro (reverse (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod) (map))))) (if (null ro) base (xa-append-fast base ro))))
 
 ;; Emit a complete zero-GC x86-64 ELF64 or Win64 COFF `.o` for a pure-leaf `--lib` module.
-(def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map eb-p) (!fs-ro !try)
+(def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map tags-m eb-p) (!fs-ro !try)
   (let* ((win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
-         (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps exp-map "x86-64" win64-p))
+         (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps tags-m))
          (life-ir (xa-lrt-x64-leaf-lifecycle lib-pfx has-rng win64-p eb-p))
-         (exps-ir (xa-lrt-x64-rewrite-exps exps exp-map win64-p nil)) (ncode (xa-norm-insts (xa-append-fast life-ir exps-ir)))
+         (exps-ir (xa-lrt-x64-rewrite-exps exps exp-map tags-m win64-p nil)) (ncode (xa-norm-insts (xa-append-fast life-ir exps-ir)))
          (ndata (xa-norm-insts (xa-lrt-x64-leaf-data cmod has-rng eb-p))) (ext-syms (cond ((not has-rng) nil)
                      (win64-p '("FlsAlloc" "FlsGetValue" "FlsSetValue" "FlsFree"))
                      (t '("pthread_key_create" "pthread_getspecific" "pthread_setspecific" "pthread_key_delete"))))
@@ -456,36 +448,36 @@
                ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc)))
                (t (xa-be-a64-emit-imm64-onto 0 v acc))))) (cons '(ret) (cons '(ldp-post 29 30 31 2) a1))))
 
-;; Emit AArch64 61-bit range checks ONLY for 64-bit integer params checked by the export entry (shifted `tag-tail` or `raw-i64-61`).
-(def- xa-lrt-a64-range-chks (ps gi entry-body slow-lbl n-br tag-tail ovf-lbl acc)
-  (if (null ps)
+;; Emit AArch64 61-bit/60-bit range checks driven by the clone's per-param tags (`raw-i64-61`/`tagged-61-signed`, `raw-60u`/`tagged-60-unsigned`).
+(def- xa-lrt-a64-range-chks (ps tags gi ovf-lbl acc)
+  (if (or (null ps) (null tags))
     acc
-    (let* ((fty (xa-be-x64-param-fty (car ps)))
-           (sh (and (not (or (equal fty "f64") (equal fty "f32"))) (xa-lrt-tag-tail-shifts-reg-p tag-tail gi "aarch64"))))
-      (cond
-        ((or (equal fty "f64") (equal fty "f32")) (xa-lrt-a64-range-chks (cdr ps) gi entry-body slow-lbl n-br tag-tail ovf-lbl acc))
-        ((and (or (equal fty "i64") (equal fty "int"))
-              (or sh (xa-lrt-entry-chk-i64-reg-p entry-body slow-lbl gi "aarch64" n-br)))
-         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl
-           (->> acc (cons (list 'sbfm 9 gi 0 60)) (cons (list 'cmp-r 9 gi)) (cons (list 'bcond "ne" ovf-lbl)))))
-        ((and sh (or (equal fty "u64") (equal fty "c-ptr")))
-         (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl
-           (->> acc (cons (list 'ubfm 9 gi 60 63)) (cons (list 'cbnz 9 ovf-lbl)))))
-        (t (xa-lrt-a64-range-chks (cdr ps) (fx+ gi 1) entry-body slow-lbl n-br tag-tail ovf-lbl acc))))))
+    (let ((fty (xa-be-x64-param-fty (car ps))))
+      (if (or (equal fty "f64") (equal fty "f32"))
+        (xa-lrt-a64-range-chks (cdr ps) (cdr tags) gi ovf-lbl acc)
+        (let ((rk (xa-lrt-param-rng-kind fty (car tags))))
+          (cond
+            ((eq rk 's61)
+             (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl
+               (->> acc (cons (list 'sbfm 9 gi 0 60)) (cons (list 'cmp-r 9 gi)) (cons (list 'bcond "ne" ovf-lbl)))))
+            ((eq rk 'u60)
+             (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl
+               (->> acc (cons (list 'ubfm 9 gi 60 63)) (cons (list 'cbnz 9 ovf-lbl)))))
+            (t (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl acc))))))))
 
 ;; Emit tiny AArch64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
-(def- xa-lrt-a64-leaf-slow (d entry-body)
+(def- xa-lrt-a64-leaf-slow (d entry-body tags-m)
   (let* ((c-sym (xa-ffi-exp-c-sym d))
          (fast-lbl (xa-be-leaf-fast-lbl c-sym))
          (slow-lbl (xa-be-leaf-slow-lbl c-sym))
          (ovf-lbl (cat ".Lpl_a64_ovf_" c-sym))
          (err-lbl (cat ".Lpl_a64_err_" c-sym))
-         (n-br (xa-lrt-count-slow-branches entry-body slow-lbl 0))
-         (has-rng (xa-lrt-has-64-range-chk-p d entry-body slow-lbl "aarch64" nil))
+         (tags (get tags-m c-sym))
+         (has-rng (xa-lrt-has-64-range-chk-p d tags-m))
          (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (list '(mov-rr 29 31) '(stp-pre 29 30 31 -2) (list 'lbl slow-lbl)))
          (a1 (->> a0 (cons '(bl "rt_leaf_slow_enter")) (cons (list 'cbnz 9 err-lbl))))
-         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) 0 entry-body slow-lbl n-br tag-tail ovf-lbl a1) a1))
+         (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) tags 0 ovf-lbl a1) a1))
          (a3 (xa-rev-prepend tag-tail a2))
          (a4 (->> a3 (cons (list 'bl fast-lbl)) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))))
     (->>
@@ -496,13 +488,13 @@
       (xa-lrt-a64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d))
       reverse)))
 
-;; Rewrite AArch64 exports in O(E) using pre-indexed `exp-map`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
-(def- xa-lrt-a64-rewrite-exps (exps exp-map acc)
+;; Rewrite AArch64 exports in O(E) using pre-indexed `exp-map` and `tags-m`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
+(def- xa-lrt-a64-rewrite-exps (exps exp-map tags-m acc)
   (if (null exps) (xa-obj-flatten-irs-rev (reverse acc) nil) (let* ((d (car exps)) (c-sym (xa-ffi-exp-c-sym d))
            (fast-lbl (xa-be-leaf-fast-lbl c-sym)) (entry-body (get exp-map c-sym)) (fast-body (get exp-map fast-lbl))
-           (slow-body (xa-lrt-a64-leaf-slow d entry-body)) (one (xa-append-fast (cons (list 'lbl c-sym) entry-body)
+           (slow-body (xa-lrt-a64-leaf-slow d entry-body tags-m)) (one (xa-append-fast (cons (list 'lbl c-sym) entry-body)
                   (xa-append-fast (cons (list 'lbl fast-lbl) fast-body) slow-body))))
-      (xa-lrt-a64-rewrite-exps (cdr exps) exp-map (cons one acc)))))
+      (xa-lrt-a64-rewrite-exps (cdr exps) exp-map tags-m (cons one acc)))))
 
 ;; Emit a shared-body AArch64 stub for every label in `names` followed by `body`.
 (def- xa-lrt-a64-eb-stubs-loop (names pfx body acc)
@@ -637,9 +629,9 @@
                         (xa-append-fast (xa-lrt-a64-leaf-slow-enter has-rng) (if has-rng (xa-lrt-a64-leaf-tls-err) nil))))))))))))))
 
 ;; Build AArch64 zero-GC pure-leaf IR tuple `(code data bss-sz gdefs bss-lbls dbg ext-syms)` for `xa-obj-a64-build-bundle`.
-(def- xa-lrt-build-a64-pure-leaf-ir (cmod exps lib-pfx exp-map eb-p)
-  (let* ((has-rng (xa-lrt-any-rng-p exps exp-map "aarch64" nil)) (life-ir (xa-lrt-a64-leaf-lifecycle lib-pfx has-rng eb-p))
-         (exps-ir (xa-lrt-a64-rewrite-exps exps exp-map nil)) (code-all (xa-append-fast life-ir exps-ir))
+(def- xa-lrt-build-a64-pure-leaf-ir (cmod exps lib-pfx exp-map tags-m eb-p)
+  (let* ((has-rng (xa-lrt-any-rng-p exps tags-m)) (life-ir (xa-lrt-a64-leaf-lifecycle lib-pfx has-rng eb-p))
+         (exps-ir (xa-lrt-a64-rewrite-exps exps exp-map tags-m nil)) (code-all (xa-append-fast life-ir exps-ir))
          (data-all (xa-be-a64-x86data-to-a64-loop (xa-lrt-x64-leaf-data cmod has-rng eb-p) nil))
          (ext-syms (if has-rng '("pthread_key_create" "pthread_getspecific" "pthread_setspecific" "pthread_key_delete") nil))
          (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) (xa-obj-export-c-syms exps nil)))
@@ -1544,20 +1536,20 @@
          (_safe2 (xa-obj-check-out-path-safe out-obj-path "--out-obj"))) (xa-obj-write-file out-obj-path bytes) 0))
 
 ;; Dispatch x86-64 `--lib-shared-rt` or zero-GC pure-leaf emission when eligible, else return nil.
-(def xa-lrt-maybe-x64-out (lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir u-refs0 kept-fns kept-flbls eb-p) (!fs-ro !try)
+(def xa-lrt-maybe-x64-out (lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p) (!fs-ro !try)
   (let ((leaf-map (if (or uses-jit-p (xa-tgt-shared-rt-p tgt-desc)) nil
-                    (xa-lrt-pure-leaf-lib-map lib-p cmod2 lmod1 exps exts cbs exp-ir u-refs0 tgt-desc "x86-64")))) (cond
+                    (xa-lrt-pure-leaf-lib-map lib-p cmod2 lmod1 exps exts cbs exp-ir exp-tags u-refs0 tgt-desc "x86-64")))) (cond
       ((xa-tgt-shared-rt-p tgt-desc) (if uses-jit-p (error "Target error: --lib-shared-rt does not support !jit")
          (xa-lrt-emit-x64-shared-mod cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)))
-      ((not (null leaf-map)) (xa-lrt-emit-x64-pure-leaf cmod2 exps lib-pfx tgt-desc leaf-map eb-p)) (t nil))))
+      ((not (null leaf-map)) (xa-lrt-emit-x64-pure-leaf cmod2 exps lib-pfx tgt-desc leaf-map exp-tags eb-p)) (t nil))))
 
 ;; Dispatch AArch64 `--lib-shared-rt` or zero-GC pure-leaf IR building when eligible, else return nil.
-(def xa-lrt-maybe-a64-ir (lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir u-refs0 kept-fns kept-flbls eb-p)
+(def xa-lrt-maybe-a64-ir (lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)
   (let ((leaf-map (if (or uses-jit-p (xa-tgt-shared-rt-p tgt-desc)) nil
-                    (xa-lrt-pure-leaf-lib-map lib-p cmod2 lmod1 exps exts cbs exp-ir u-refs0 tgt-desc "aarch64")))) (cond
+                    (xa-lrt-pure-leaf-lib-map lib-p cmod2 lmod1 exps exts cbs exp-ir exp-tags u-refs0 tgt-desc "aarch64")))) (cond
       ((xa-tgt-shared-rt-p tgt-desc) (if uses-jit-p (error "Target error: --lib-shared-rt does not support !jit")
          (xa-lrt-build-a64-shared-mod-ir cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)))
-      ((not (null leaf-map)) (xa-lrt-build-a64-pure-leaf-ir cmod2 exps lib-pfx leaf-map eb-p)) (t nil))))
+      ((not (null leaf-map)) (xa-lrt-build-a64-pure-leaf-ir cmod2 exps lib-pfx leaf-map exp-tags eb-p)) (t nil))))
 
 ;; Emit x86-64 ELF64 or PE/COFF `.obj` via live runtime compilation (non-template path: tc-r15, Win64, JIT, or fallback).
 (def xa-obj-finish-x64-live (cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0

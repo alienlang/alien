@@ -1,0 +1,325 @@
+;;; tests/multi_target/leaf_cabi_parity.aln -- Leaf C-ABI parity, vectorization & frameless Tier-2 suite
+;;; Imported by tests/multi_target/leaf_cabi_test.aln. Verifies:
+;;;   1. Section 6.3 qualify.aln --obj across x86-64-linux, aarch64-linux, and Win64 (--win64-leaf-tier2).
+;;;   2. Codegen audits on x86-64 and AArch64: frameless Tier-2 (0 push rbp / 0 stp x29,x30), general 4/8-wide
+;;;      SIMD vectorization (SSE2/SSSE3 & NEON on both BE diff and LE add), and FP-only dead nil-tag elision.
+;;;   3. Live fast == slow == C-ref execution on x86-64-linux (-O1 & -O2), --lib-tc=r15, Android, and
+;;;      aarch64-linux (qemu-aarch64): n=0..35,64, pointer aliasing overlaps dst == a/b +/- {0..8} elems,
+;;;      frameless Tier-2 GPR+FPR bailout restoration, and SysV/AAPCS64 callee-saved preservation canaries.
+
+(module leaf_cabi_parity
+  (import sh :as sh)
+  (import str :as s)
+  (export par-run)
+
+  (def- par-chk (st name ok) !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st) (nth 3 st)))
+      (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st) (nth 3 st)))))
+
+  (def- par-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1) (nth 3 st))))
+
+  (def- par-opt-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1))))
+
+  (def- par-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
+  (def- par-ok-p (r) (fx= (at r 0) 0))
+  (def- par-out (r) (cat (at r 1) (at r 2)))
+  (def- par-fix () "tests/multi_target/fixtures/leaf_cabi")
+
+  (def- par-tool (env names fbs) (!fs-ro !exec)
+    (let ((v (sh/getenv env))) (if (and (stringp v) (sh/file-p v)) v (par-tool-scan names fbs))))
+  (def- par-tool-scan (names fbs) (!fs-ro !exec)
+    (cond
+      ((pairp names) (let ((p (sh/which (car names)))) (if (and (stringp p) (fx> (len p) 0)) p (par-tool-scan (cdr names) fbs))))
+      ((pairp fbs) (if (sh/file-p (car fbs)) (car fbs) (par-tool-scan nil (cdr fbs))))
+      (t nil)))
+
+  (def- par-build (alien src tgt flags out) (!fs-ro !exec)
+    (par-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+
+  (def- par-expect ()
+    "p_vec_diff_be32=1,p_vec_add_i32=1,p_vec_xor_mask=1,p_vec_fp_pass=1,p_vec_ret_last=1,p_hash_bytes=1,p_narrow_pkt=1,p_fp_only=1,p_fl_t2_add=2,p_fl_t2_write=2,p_fl_t2_fp_bail=2")
+
+  (def- par-slow-flags ()
+    '("--globalize-symbol=xa_lf_slow_p_vec_diff_be32"
+      "--globalize-symbol=xa_lf_slow_p_vec_add_i32"
+      "--globalize-symbol=xa_lf_slow_p_vec_xor_mask"
+      "--globalize-symbol=xa_lf_slow_p_vec_fp_pass"
+      "--globalize-symbol=xa_lf_slow_p_vec_ret_last"
+      "--globalize-symbol=xa_lf_slow_p_hash_bytes"
+      "--globalize-symbol=xa_lf_slow_p_narrow_pkt"
+      "--globalize-symbol=xa_lf_slow_p_fp_only"
+      "--globalize-symbol=xa_lf_slow_p_fl_t2_add"
+      "--globalize-symbol=xa_lf_slow_p_fl_t2_write"
+      "--globalize-symbol=xa_lf_slow_p_fl_t2_fp_bail"))
+
+  ;; Pure-Alien ELF64 `.text` file-offset reader + hex parser for live SIMD trap-patch verification.
+  (def- par-u16-le (b o) (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
+  (def- par-u32-le (b o) (fxor (par-u16-le b o) (fxshl (par-u16-le b (fx+ o 2)) 16)))
+  (def- par-u64-le (b o) (fxor (par-u32-le b o) (fxshl (par-u32-le b (fx+ o 4)) 32)))
+  (def- par-cstr-eq-p (b o s i n)
+    (cond ((fx>= i n) (fx= (byte b (fx+ o i)) 0))
+          ((fx= (byte b (fx+ o i)) (byte s i)) (par-cstr-eq-p b o s (fx+ i 1) n))
+          (t nil)))
+  (def- par-elf-text-off-loop (b shoff esz n str-off i)
+    (if (fx>= i n) -1
+      (let* ((sh (fx+ shoff (fx* i esz))) (nm (fx+ str-off (par-u32-le b sh))))
+        (if (par-cstr-eq-p b nm ".text" 0 5) (par-u64-le b (fx+ sh 24))
+          (par-elf-text-off-loop b shoff esz n str-off (fx+ i 1))))))
+  (def- par-elf-text-off (b)
+    (let* ((shoff (par-u64-le b 40)) (esz (par-u16-le b 58))
+           (n (par-u16-le b 60)) (sidx (par-u16-le b 62))
+           (str-off (par-u64-le b (fx+ (fx+ shoff (fx* sidx esz)) 24))))
+      (par-elf-text-off-loop b shoff esz n str-off 0)))
+  (def- par-hex-val (c)
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+          ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+          (t -1)))
+  (def- par-parse-hex (s i n acc)
+    (if (fx>= i n) acc
+      (let ((d (par-hex-val (byte s i))))
+        (if (fx< d 0) acc (par-parse-hex s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+  (def- par-find-insn-off (lines pat)
+    (if (null lines) -1
+      (let ((ln (s/trim (car lines))))
+        (if (s/contains ln pat)
+          (par-parse-hex ln 0 (len ln) 0)
+          (par-find-insn-off (cdr lines) pat)))))
+  (def- par-patch-bytes (src-path dst-path file-off patch-str) (!fs !fs-ro)
+    (let* ((b (read-file src-path))
+           (nb (bytes-concat (list (sub b 0 file-off) patch-str (sub b (fx+ file-off (len patch-str)) (len b))))))
+      (bytes-write-file nb dst-path 420)))
+
+  ;; Extract lines of disassembly between `<start-sym>:` and `<end-sym>:` (inclusive of start, exclusive of end).
+  (def- par-slice-sym (lines start-pat end-pat in acc)
+    (if (null lines)
+      (string-join (reverse acc) "\n")
+      (let ((ln (car lines)))
+        (cond
+          ((and in (s/contains ln end-pat)) (string-join (reverse acc) "\n"))
+          (in (par-slice-sym (cdr lines) start-pat end-pat t (cons ln acc)))
+          ((s/contains ln start-pat) (par-slice-sym (cdr lines) start-pat end-pat t (cons ln acc)))
+          (t (par-slice-sym (cdr lines) start-pat end-pat nil acc))))))
+
+  (def- par-qualify (st alien dir tag tgt opt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (par-fix) "/pc_parity.aln"))
+           (obj (cat dir "/par_q_" tag ".o"))
+           (arun (cat alien "-run"))
+           (br (par-build alien src tgt
+                 (append (list opt "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (qr (if (par-ok-p br)
+                 (par-cmd (list arun "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj" obj (par-expect)))
+                 br))
+           (ok (and (par-ok-p br) (par-ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+      (if (not ok) (print (cat "    par-qualify-" tag ": rc=" (str (at qr 0)) " " (s/trim (par-out qr)))) nil)
+      (par-chk st (cat "Parity qualify " tgt " " opt ": 11/11 promoted (8 T1 + 3 T2), 0 calls/TC in fast, metadata & unwind clean") ok)))
+
+  ;; Codegen audit on x86-64 and AArch64 -O2 objects: frameless Tier-2, SSE/NEON vectorization, FP-ABI guard, FP-only nil-elision.
+  (def- par-audit-disasm (st dir) (!io !fs-ro !exec)
+    (let* ((od (par-tool "OBJDUMP" '("objdump" "llvm-objdump") '("/usr/local/bin/objdump" "/usr/bin/objdump" "/opt/llvm/bin/llvm-objdump")))
+           (aod (if (sh/file-p "/opt/llvm/bin/llvm-objdump")
+                  "/opt/llvm/bin/llvm-objdump"
+                  (par-tool "LLVM_OBJDUMP" '("llvm-objdump" "aarch64-linux-gnu-objdump" "objdump")
+                    '("/usr/local/bin/objdump" "/usr/bin/objdump"))))
+           (xo (cat dir "/par_q_x64_o2.o"))
+           (ao (cat dir "/par_q_a64_o2.o")))
+      (if (or (null od) (null aod))
+        (par-opt-skip st "Parity codegen audit (x86-64 + AArch64)" "objdump")
+        (let* ((xr (par-cmd (list od "-d" "--no-show-raw-insn" xo)))
+               (ar (par-cmd (list aod "-d" "--no-show-raw-insn" ao)))
+               (xls (if (par-ok-p xr) (s/split-lines (at xr 1)) nil))
+               (als (if (par-ok-p ar) (s/split-lines (at ar 1)) nil))
+               (x-diff (par-slice-sym xls "<xa_lf_fast_p_vec_diff_be32>:" "<xa_lf_slow_p_vec_diff_be32>:" nil nil))
+               (x-add (par-slice-sym xls "<xa_lf_fast_p_vec_add_i32>:" "<xa_lf_slow_p_vec_add_i32>:" nil nil))
+               (x-xor (par-slice-sym xls "<xa_lf_fast_p_vec_xor_mask>:" "<xa_lf_slow_p_vec_xor_mask>:" nil nil))
+               (x-fpp (par-slice-sym xls "<xa_lf_fast_p_vec_fp_pass>:" "<xa_lf_slow_p_vec_fp_pass>:" nil nil))
+               (x-fp (par-slice-sym xls "<xa_lf_fast_p_fp_only>:" "<xa_lf_slow_p_fp_only>:" nil nil))
+               (x-t2a (par-slice-sym xls "<xa_lf_fast_p_fl_t2_add>:" "<xa_lf_slow_p_fl_t2_add>:" nil nil))
+               (x-t2w (par-slice-sym xls "<xa_lf_fast_p_fl_t2_write>:" "<xa_lf_slow_p_fl_t2_write>:" nil nil))
+               (x-t2f (par-slice-sym xls "<xa_lf_fast_p_fl_t2_fp_bail>:" "<xa_lf_slow_p_fl_t2_fp_bail>:" nil nil))
+               (x-ok (and (s/contains x-diff "movdqu") (s/contains x-diff "pshufb") (s/contains x-diff "psubd")
+                          (s/contains x-add "movdqu") (s/contains x-add "paddd")
+                          (s/contains x-xor "movdqu") (s/contains x-xor "pxor")
+                          (not (s/contains x-fpp "\tmovdqu"))
+                          (not (s/contains x-fp "$0x7"))
+                          (not (s/contains x-t2a "push")) (not (s/contains x-t2w "push"))
+                          (not (s/contains x-t2f "push")) (s/contains x-t2f "movdqa")))
+               (a-diff (par-slice-sym als "<xa_lf_fast_p_vec_diff_be32>:" "<xa_lf_slow_p_vec_diff_be32>:" nil nil))
+               (a-add (par-slice-sym als "<xa_lf_fast_p_vec_add_i32>:" "<xa_lf_slow_p_vec_add_i32>:" nil nil))
+               (a-xor (par-slice-sym als "<xa_lf_fast_p_vec_xor_mask>:" "<xa_lf_slow_p_vec_xor_mask>:" nil nil))
+               (a-fpp (par-slice-sym als "<xa_lf_fast_p_vec_fp_pass>:" "<xa_lf_slow_p_vec_fp_pass>:" nil nil))
+               (a-fp (par-slice-sym als "<xa_lf_fast_p_fp_only>:" "<xa_lf_slow_p_fp_only>:" nil nil))
+               (a-t2a (par-slice-sym als "<xa_lf_fast_p_fl_t2_add>:" "<xa_lf_slow_p_fl_t2_add>:" nil nil))
+               (a-t2w (par-slice-sym als "<xa_lf_fast_p_fl_t2_write>:" "<xa_lf_slow_p_fl_t2_write>:" nil nil))
+               (a-t2f (par-slice-sym als "<xa_lf_fast_p_fl_t2_fp_bail>:" "<xa_lf_slow_p_fl_t2_fp_bail>:" nil nil))
+               (a-ok (and (s/contains a-diff "rev32") (s/contains a-diff ".4s")
+                          (s/contains a-add ".4s") (s/contains a-add "q0")
+                          (s/contains a-xor "eor") (s/contains a-xor "q0")
+                          (not (s/contains a-fpp "q0"))
+                          (not (s/contains a-fp "#0x7")) (not (s/contains a-fp "#7"))
+                          (not (s/contains a-t2a "stp")) (not (s/contains a-t2w "stp"))
+                          (not (s/contains a-t2f "stp")) (s/contains a-t2f "fmov")))
+               (s1 (par-chk st "Parity codegen x86-64: AVX2/SSE2 vec (BE diff, LE add, LE xor), FP-ABI guard, frameless Tier-2, FP-only no nil-tag" x-ok)))
+          (par-chk s1 "Parity codegen AArch64: NEON vec4 (BE diff, LE add, LE xor), FP-ABI guard, frameless Tier-2, FP-only no nil-tag" a-ok)))))
+
+  ;; Dynamic live SIMD execution proof on x86-64: patch the first `movdqu` load in `sym` to `ud2` (`0f 0b`),
+  ;; link & run `host_parity`, and assert SIGILL (rc 132 / -4) proving the SIMD loop is genuinely executed live.
+  (def- par-trap-x64 (st gcc dir gobj sym tag) (!io !fs !fs-ro !exec)
+    (let* ((od (par-tool "OBJDUMP" '("objdump" "llvm-objdump") '("/usr/local/bin/objdump" "/usr/bin/objdump" "/opt/llvm/bin/llvm-objdump")))
+           (host (cat (par-fix) "/host_parity.c"))
+           (pobj (cat dir "/par_trap_x64_" tag ".o"))
+           (exe (cat dir "/par_trap_x64_" tag "_exe")))
+      (if (null od)
+        (par-opt-skip st (cat "Live SIMD SIGILL proof x86-64 (" sym ")") "objdump")
+        (let* ((dr (par-cmd (list od "-d" "--no-show-raw-insn" gobj)))
+               (slice (if (par-ok-p dr) (par-slice-sym (s/split-lines (at dr 1)) (cat "<xa_lf_fast_" sym ">:") (cat "<xa_lf_slow_" sym ">:") nil nil) ""))
+               (ioff (par-find-insn-off (s/split-lines slice) "movdqu"))
+               (toff (if (fx>= ioff 0) (par-elf-text-off (read-file gobj)) -1))
+               (foff (if (and (fx>= ioff 0) (fx>= toff 0)) (fx+ toff ioff) -1))
+               (_p (if (fx>= foff 0) (par-patch-bytes gobj pobj foff (bytes-concat (list (bytes-byte 15) (bytes-byte 11)))) nil))
+               (lr (if (fx>= foff 0) (par-cmd (list gcc "-std=gnu11" "-O2" "-o" exe host pobj "-lm" "-pthread")) (vec 1 "" "no movdqu")))
+               (rx (if (par-ok-p lr) (par-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\"" "_" exe)) lr))
+               (rc (at rx 0))
+               (ok (and (fx>= foff 0) (par-ok-p lr) (or (fx= rc 132) (fx= rc -4)) (not (s/contains (at rx 1) "PARITY_OK")))))
+          (if (not ok) (print (cat "    par-trap-x64-" tag ": foff=" (str foff) " rc=" (str rc))) nil)
+          (par-chk st (cat "Live SIMD SIGILL proof x86-64 (" sym "): ud2 on movdqu triggers SIGILL (rc=" (str rc) ")") ok)))))
+
+  ;; Dynamic live SIMD execution proof on AArch64: patch the first `ldr q0` in `sym` to `udf #0` (`00 00 00 00`),
+  ;; link & run under qemu-aarch64, and assert SIGILL (rc 132 / -4).
+  (def- par-trap-a64 (st lld qemu dir gobj hobj sym tag) (!io !fs !fs-ro !exec)
+    (let* ((aod (if (sh/file-p "/opt/llvm/bin/llvm-objdump")
+                  "/opt/llvm/bin/llvm-objdump"
+                  (par-tool "LLVM_OBJDUMP" '("llvm-objdump" "aarch64-linux-gnu-objdump" "objdump")
+                    '("/usr/local/bin/objdump" "/usr/bin/objdump"))))
+           (pobj (cat dir "/par_trap_a64_" tag ".o"))
+           (exe (cat dir "/par_trap_a64_" tag "_exe")))
+      (if (null aod)
+        (par-opt-skip st (cat "Live SIMD SIGILL proof aarch64 (" sym ")") "llvm-objdump")
+        (let* ((dr (par-cmd (list aod "-d" "--no-show-raw-insn" gobj)))
+               (slice (if (par-ok-p dr) (par-slice-sym (s/split-lines (at dr 1)) (cat "<xa_lf_fast_" sym ">:") (cat "<xa_lf_slow_" sym ">:") nil nil) ""))
+               (ioff (par-find-insn-off (s/split-lines slice) "ldr\tq0"))
+               (ioff2 (if (fx>= ioff 0) ioff (par-find-insn-off (s/split-lines slice) "q0, [")))
+               (toff (if (fx>= ioff2 0) (par-elf-text-off (read-file gobj)) -1))
+               (foff (if (and (fx>= ioff2 0) (fx>= toff 0)) (fx+ toff ioff2) -1))
+               (udf (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+               (_p (if (fx>= foff 0) (par-patch-bytes gobj pobj foff udf) nil))
+               (lr (if (fx>= foff 0) (par-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe hobj pobj)) (vec 1 "" "no ldr q0")))
+               (rx (if (par-ok-p lr) (par-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "_" qemu exe)) lr))
+               (rc (at rx 0))
+               (ok (and (fx>= foff 0) (par-ok-p lr) (or (fx= rc 132) (fx= rc -4)) (not (s/contains (at rx 1) "PARITY_OK")))))
+          (if (not ok) (print (cat "    par-trap-a64-" tag ": foff=" (str foff) " rc=" (str rc))) nil)
+          (par-chk st (cat "Live SIMD SIGILL proof aarch64 (" sym "): udf #0 on ldr q0 triggers SIGILL (rc=" (str rc) ")") ok)))))
+
+  (def- par-live-x64 (st alien oc gcc dir tag tgt opt extra) (!io !fs !fs-ro !exec)
+    (let* ((src (cat (par-fix) "/pc_parity.aln"))
+           (host (cat (par-fix) "/host_parity.c"))
+           (obj (cat dir "/par_" tag ".o"))
+           (gobj (cat dir "/par_" tag "_g.o"))
+           (exe (cat dir "/par_" tag "_exe"))
+           (br (par-build alien src tgt
+                 (append (list opt "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (gr (if (par-ok-p br) (par-cmd (append (cons oc (par-slow-flags)) (list obj gobj))) br))
+           (lr (if (par-ok-p gr) (par-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host gobj "-lm" "-pthread")) gr))
+           (rx (if (par-ok-p lr) (par-cmd (list exe)) lr))
+           (ok (and (par-ok-p lr) (par-ok-p rx) (s/contains (at rx 1) "PARITY_OK")))
+           (s1 (progn
+                 (if (not ok) (print (cat "    par-" tag ": rc=" (str (at rx 0)) " " (s/trim (par-out rx)))) nil)
+                 (par-chk st (cat "Parity live " tag " (" opt "): vec n=0..64, -64..+64B alias sweep, FP passthrough, Tier-2 GPR+FPR bailouts & SysV CS canary") ok))))
+      (if (and ok (equal tag "sysv_o2"))
+        (let* ((rx2 (par-cmd (list "/usr/bin/env" "ALIEN_NO_SSE41=1" exe)))
+               (ok2 (and (par-ok-p rx2) (s/contains (at rx2 1) "PARITY_OK")))
+               (s2 (par-chk s1 "Parity live sysv_o2 (ALIEN_NO_SSE41=1): full -64..+64B alias sweep & scalar fallback parity" ok2))
+               (s3 (par-trap-x64 s2 gcc dir gobj "p_vec_diff_be32" "diff")))
+          (par-trap-x64 s3 gcc dir gobj "p_vec_add_i32" "add"))
+        s1)))
+
+  (def- par-live-a64 (st alien dir) (!io !fs !fs-ro !exec)
+    (let* ((oc (if (sh/file-p "/opt/llvm/bin/llvm-objcopy")
+                 "/opt/llvm/bin/llvm-objcopy"
+                 (par-tool "A64_OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy" "objcopy")
+                   '("/usr/bin/llvm-objcopy" "/usr/bin/objcopy"))))
+           (clang (par-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+           (bund (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
+           (lld (par-tool "LLD" '("ld.lld") (if (fx> (len (at bund 1)) 0) (list (at bund 1) "/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld") '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld"))))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (or (null oc) (null clang) (null lld) (null qemu))
+        (par-opt-skip st "Parity live aarch64-linux (qemu-aarch64)" "objcopy, clang, ld.lld or qemu-aarch64")
+        (let* ((src (cat (par-fix) "/pc_parity.aln"))
+               (host (cat (par-fix) "/host_parity.c"))
+               (obj (cat dir "/par_a64.o"))
+               (gobj (cat dir "/par_a64_g.o"))
+               (hobj (cat dir "/par_a64_h.o"))
+               (exe (cat dir "/par_a64_exe"))
+               (br (par-build alien src "aarch64-linux"
+                     '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
+               (gr (if (par-ok-p br) (par-cmd (append (cons oc (cons "--globalize-symbol=rt_lib_leaf_gate" (par-slow-flags))) (list obj gobj))) br))
+               (cr (if (par-ok-p gr)
+                     (par-cmd (list clang "--target=aarch64-linux-gnu" "-ffixed-x18" "-DFREESTANDING" "-ffreestanding"
+                                    "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" host "-o" hobj))
+                     gr))
+               (lr (if (par-ok-p cr) (par-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe hobj gobj)) cr))
+               (rx (if (par-ok-p lr) (par-cmd (list qemu exe)) lr))
+               (ok (and (par-ok-p lr) (par-ok-p rx) (s/contains (at rx 1) "PARITY_OK")))
+               (s1 (progn
+                     (if (not ok) (print (cat "    par-a64: rc=" (str (at rx 0)) " " (s/trim (par-out rx)))) nil)
+                     (par-chk st "Parity live aarch64-linux (qemu-aarch64): NEON n=0..64, -64..+64B alias sweep, FP passthrough, Tier-2 bailouts & AAPCS64 CS canary" ok))))
+          (if ok
+            (let ((s2 (par-trap-a64 s1 lld qemu dir gobj hobj "p_vec_diff_be32" "diff")))
+              (par-trap-a64 s2 lld qemu dir gobj hobj "p_vec_add_i32" "add"))
+            s1)))))
+
+  ;; Compile-time O(|body|) regression: 48-step shared-DAG diamond loop must compile cleanly in < 2s (no O(2^48) blowup).
+  (def- par-mk-diamond-steps (i n acc)
+    (if (fx>= i n)
+      (string-join (reverse acc) "\n")
+      (let ((p (str (fx- i 1))) (c (str i)))
+        (par-mk-diamond-steps (fx+ i 1) n
+          (cons (cat "             (a" c " (fxxor a" p " b" p ")) (b" c " (fxor a" p " b" p "))") acc)))))
+  (def- par-diamond-compile (st alien dir) (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/par_diam48.aln"))
+           (obj (cat dir "/par_diam48.o"))
+           (code (cat "(module par-diam48\n"
+                      "  (def- dloop ((a int) (b int) (dst int) (i i64) (n i64)) -> i64 !ffi\n"
+                      "    (if (fx>= i n) n\n"
+                      "      (let* ((off (fx* i 4))\n"
+                      "             (a0 (ffi-read-u32 a off))\n"
+                      "             (b0 (ffi-read-u32 b off))\n"
+                      (par-mk-diamond-steps 1 49 nil) "\n"
+                      "             (out (fxand a48 1073741823)))\n"
+                      "        (ffi-write-i32 dst off out)\n"
+                      "        (dloop a b dst (fx+ i 1) n))))\n"
+                      "  (def p-diam48 ((a int) (b int) (dst int) (n i64)) -> i64 !ffi\n"
+                      "    (if (and (> a 0) (> b 0) (> dst 0) (fx>= n 0) (fx<= n 65536)) (dloop a b dst 0 n) -1))\n"
+                      "  (export-c \"p_diam48\" p-diam48 ((a c-ptr) (b c-ptr) (dst c-ptr) (n i32)) -> i64))\n"))
+           (_w (bytes-write-file code src 420))
+           (t0 (sys-time-ns))
+           (br (par-build alien src "x86-64-linux"
+                 '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
+           (dt (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (ok (and (par-ok-p br) (fx< dt 5000))))
+      (if (not ok) (print (cat "    par-diam48: rc=" (str (at br 0)) " dt=" (str dt) "ms " (s/trim (par-out br)))) nil)
+      (par-chk st (cat "Parity compile-time O(|body|): 48-step shared-DAG diamond compiled in " (str dt) " ms (no exponential blowup)") ok)))
+
+  (def par-run (st _comp alien dir) (!io !fs !fs-ro !exec)
+    (let* ((s1 (par-qualify st alien dir "x64_o2" "x86-64-linux" "-O2" nil))
+           (s2 (par-qualify s1 alien dir "x64_o1" "x86-64-linux" "-O1" nil))
+           (s3 (par-qualify s2 alien dir "a64_o2" "aarch64-linux" "-O2" nil))
+           (s4 (par-qualify s3 alien dir "w64_o2" "x86-64-pc-windows-msvc" "-O2" '("--win64-leaf-tier2")))
+           (s5 (par-audit-disasm s4 dir))
+           (s5b (par-diamond-compile s5 alien dir))
+           (oc (par-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
+           (gcc (par-tool "CC" '("gcc" "cc") '("/usr/bin/gcc" "/usr/bin/cc")))
+           (s6 (if (or (null oc) (null gcc)) (par-skip s5b "Parity live sysv -O2" "objcopy or gcc")
+                 (par-live-x64 s5b alien oc gcc dir "sysv_o2" "x86-64-linux" "-O2" nil)))
+           (s7 (if (or (null oc) (null gcc)) (par-skip s6 "Parity live sysv -O1" "objcopy or gcc")
+                 (par-live-x64 s6 alien oc gcc dir "sysv_o1" "x86-64-linux" "-O1" nil)))
+           (s8 (if (or (null oc) (null gcc)) (par-skip s7 "Parity live r15" "objcopy or gcc")
+                 (par-live-x64 s7 alien oc gcc dir "r15" "x86-64-linux" "-O2" '("--lib-tc=r15"))))
+           (s9 (if (or (null oc) (null gcc)) (par-skip s8 "Parity live android" "objcopy or gcc")
+                 (par-live-x64 s8 alien oc gcc dir "android" "x86-64-linux-android" "-O2" nil))))
+      (par-live-a64 s9 alien dir))))

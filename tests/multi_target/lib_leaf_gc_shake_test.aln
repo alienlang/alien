@@ -190,7 +190,11 @@
     "  CHK(leaf_add(-4, 7) == -5 && pl_alien_last_error() == NULL, \"fast leaf_add\");\n"
     "  CHK(leaf_i32(8, 3) == 37 && pl_alien_last_error() == NULL, \"fast leaf_i32\");\n"
     "  CHK(leaf_f64(4.0, 1.5) == 7.5 && pl_alien_last_error() == NULL, \"fast leaf_f64\");\n"
-    "  CHK(leaf_add(1LL << 60, 1) == -7 && pl_alien_last_error() != NULL, \"ovf error\");\n"
+    "  CHK(leaf_add(1LL << 60, 1) == -7 && pl_alien_last_error() != NULL && strstr(pl_alien_last_error(), \"out of range\") != NULL, \"ovf error a=1<<60\");\n"
+    "  CHK(leaf_add(1LL << 62, 1) == -7 && pl_alien_last_error() != NULL && strstr(pl_alien_last_error(), \"out of range\") != NULL, \"ovf error a=1<<62\");\n"
+    "  CHK(leaf_add(-(1LL << 60) - 1, 0) == -7 && pl_alien_last_error() != NULL && strstr(pl_alien_last_error(), \"out of range\") != NULL, \"ovf error a=-(1<<60)-1\");\n"
+    "  CHK(leaf_add(1, 1LL << 60) == -7 && pl_alien_last_error() != NULL && strstr(pl_alien_last_error(), \"out of range\") != NULL, \"ovf error b=1<<60\");\n"
+    "  CHK(leaf_add(1, 1LL << 62) == -7 && pl_alien_last_error() != NULL && strstr(pl_alien_last_error(), \"out of range\") != NULL, \"ovf error b=1<<62\");\n"
     "  CHK(leaf_add(6, 2) == 20 && pl_alien_last_error() == NULL, \"recover after ovf\");\n"
     "  CHK(pl_alien_lib_thread_detach() == 0, \"detach\");\n"
     "  CHK(pl_alien_lib_shutdown() == 0, \"shutdown\");\n"
@@ -1216,6 +1220,179 @@
           (cat (at cm 2) (at rm 1) (at rm 2)) f3b))
       f3)))
 
+;; Host C source verifying all-R11p pure-leaf i64 (`mul3`), standalone non-shaken `raw-60u` (`raw60u_only`),
+;; mixed `i64`+`u64` range/BigInt semantics, and pure-leaf `raw-u32-u` + `bool` exports.
+(def- host-r11i-pure-leaf-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int32_t m3_alien_lib_shutdown(void); extern const char *m3_alien_last_error(void);\n"
+    "extern int64_t mul3(int64_t a);\n"
+    "extern int32_t u3_alien_lib_thread_detach(void); extern int32_t u3_alien_lib_shutdown(void);\n"
+    "extern const char *u3_alien_last_error(void);\n"
+    "extern int64_t mix_raw60u(int64_t a, uint64_t p);\n"
+    "extern int64_t mix_raw60u_cmp(int64_t a, uint64_t p);\n"
+    "extern int32_t r60_alien_lib_thread_detach(void); extern int32_t r60_alien_lib_shutdown(void);\n"
+    "extern const char *r60_alien_last_error(void);\n"
+    "extern int64_t raw60u_only(int64_t a, uint64_t p);\n"
+    "extern int32_t u32_alien_lib_shutdown(void); extern const char *u32_alien_last_error(void);\n"
+    "extern int64_t leaf_u32_raw(uint32_t a);\n"
+    "extern int32_t bl_alien_lib_shutdown(void); extern const char *bl_alien_last_error(void);\n"
+    "extern int64_t leaf_bool_raw(uint8_t b);\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"R11I_PL_FAIL %d\\n\", k); return k; } } while (0)\n"
+    "int main(void) {\n"
+    "  CHK(mul3(10) == 30 && m3_alien_last_error() == NULL, 1);\n"
+    "  CHK(mul3(1LL << 60) == -7 && m3_alien_last_error() != NULL && strstr(m3_alien_last_error(), \"out of range\") != NULL, 2);\n"
+    "  CHK(mul3(1LL << 62) == -7 && m3_alien_last_error() != NULL && strstr(m3_alien_last_error(), \"out of range\") != NULL, 3);\n"
+    "  CHK(mul3(-(1LL << 60) - 1) == -7 && m3_alien_last_error() != NULL && strstr(m3_alien_last_error(), \"out of range\") != NULL, 4);\n"
+    "  CHK(mul3(INT64_MAX) == -7 && m3_alien_last_error() != NULL, 5);\n"
+    "  CHK(mul3(INT64_MIN) == -7 && m3_alien_last_error() != NULL, 6);\n"
+    "  CHK(mul3(7) == 21 && m3_alien_last_error() == NULL, 7);\n"
+    "  CHK(mix_raw60u(2, 3) == 21 && u3_alien_last_error() == NULL, 8);\n"
+    "  CHK(mix_raw60u(2, 1ULL << 60) == -11 && u3_alien_last_error() != NULL, 9);\n"
+    "  CHK(mix_raw60u(2, 1ULL << 63) == -11 && u3_alien_last_error() != NULL, 10);\n"
+    "  CHK(mix_raw60u(2, UINT64_MAX) == -11 && u3_alien_last_error() != NULL, 11);\n"
+    "  CHK(mix_raw60u(1LL << 60, 3) == -11 && u3_alien_last_error() != NULL, 12);\n"
+    "  CHK(mix_raw60u_cmp(2, 500) == 6 && u3_alien_last_error() == NULL, 13);\n"
+    "  CHK(mix_raw60u_cmp(2, 1ULL << 60) == 7 && u3_alien_last_error() == NULL, 14);\n"
+    "  CHK(mix_raw60u_cmp(2, 1ULL << 63) == 7 && u3_alien_last_error() == NULL, 15);\n"
+    "  CHK(mix_raw60u_cmp(2, UINT64_MAX) == 7 && u3_alien_last_error() == NULL, 16);\n"
+    "  CHK(raw60u_only(2, 24) == 9 && r60_alien_last_error() == NULL, 17);\n"
+    "  CHK(raw60u_only(2, 1ULL << 60) == -11 && r60_alien_last_error() != NULL, 18);\n"
+    "  CHK(raw60u_only(2, UINT64_MAX) == -11 && r60_alien_last_error() != NULL, 19);\n"
+    "  CHK(raw60u_only(1LL << 60, 24) == -11 && r60_alien_last_error() != NULL, 20);\n"
+    "  CHK(raw60u_only(2, 24) == 9 && r60_alien_last_error() == NULL, 21);\n"
+    "  CHK(leaf_u32_raw(10u) == 31 && u32_alien_last_error() == NULL, 22);\n"
+    "  CHK(leaf_u32_raw(0xffffffffu) == ((int64_t)0xffffffffu * 3 + 1) && u32_alien_last_error() == NULL, 23);\n"
+    "  CHK(leaf_bool_raw(1) == 11 && leaf_bool_raw(0) == 22 && leaf_bool_raw(2) == 11 && bl_alien_last_error() == NULL, 24);\n"
+    "  CHK(m3_alien_lib_shutdown() == 0 && u3_alien_lib_thread_detach() == 0 && u3_alien_lib_shutdown() == 0, 25);\n"
+    "  CHK(r60_alien_lib_thread_detach() == 0 && r60_alien_lib_shutdown() == 0, 26);\n"
+    "  CHK(u32_alien_lib_shutdown() == 0 && bl_alien_lib_shutdown() == 0, 27);\n"
+    "  printf(\"R11I_PURE_LEAF_OK\\n\"); return 0;\n}\n"))
+
+;; Freestanding AArch64 C host (linked with clang + ld.lld, run under qemu-aarch64) probing pure-leaf raw-carrier range checks.
+(def- host-r11i-a64-fs-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n"
+    "extern int32_t pl_alien_lib_init(void); extern int32_t pl_alien_lib_shutdown(void); extern const char *pl_alien_last_error(void);\n"
+    "extern int64_t leaf_add(int64_t a, int64_t b);\n"
+    "extern int32_t m3_alien_lib_init(void); extern int32_t m3_alien_lib_shutdown(void); extern const char *m3_alien_last_error(void);\n"
+    "extern int64_t mul3(int64_t a);\n"
+    "extern int32_t u32_alien_lib_init(void); extern int32_t u32_alien_lib_shutdown(void); extern const char *u32_alien_last_error(void);\n"
+    "extern int64_t leaf_u32_raw(uint32_t a);\n"
+    "extern int32_t bl_alien_lib_init(void); extern int32_t bl_alien_lib_shutdown(void); extern const char *bl_alien_last_error(void);\n"
+    "extern int64_t leaf_bool_raw(uint8_t b);\n"
+    "static void *tls_v[16]; static uint32_t tls_n = 1;\n"
+    "int pthread_key_create(unsigned int *k, void (*d)(void *)) { (void)d; *k = tls_n++; return 0; }\n"
+    "int pthread_key_delete(unsigned int k) { if (k < 16) tls_v[k] = 0; return 0; }\n"
+    "void *pthread_getspecific(unsigned int k) { return k < 16 ? tls_v[k] : 0; }\n"
+    "int pthread_setspecific(unsigned int k, const void *v) { if (k < 16) tls_v[k] = (void *)v; return 0; }\n"
+    "static int has_sub(const char *s, const char *n) {\n"
+    "  if (!s) return 0;\n"
+    "  for (; *s; s++) { const char *a = s, *b = n; while (*b && *a == *b) { a++; b++; } if (!*b) return 1; }\n"
+    "  return 0;\n}\n"
+    "static void a64_exit(int c) { register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 93; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"
+    "void _start(void) {\n"
+    "  if (pl_alien_lib_init() != 0 || m3_alien_lib_init() != 0 || u32_alien_lib_init() != 0 || bl_alien_lib_init() != 0) a64_exit(1);\n"
+    "  if (leaf_add(10, 5) != 35 || pl_alien_last_error() != 0) a64_exit(2);\n"
+    "  if (leaf_add(1LL << 60, 1) != -7 || !has_sub(pl_alien_last_error(), \"out of range\")) a64_exit(3);\n"
+    "  if (leaf_add(1LL << 62, 1) != -7 || !has_sub(pl_alien_last_error(), \"out of range\")) a64_exit(4);\n"
+    "  if (leaf_add(-(1LL << 60) - 1, 0) != -7 || !has_sub(pl_alien_last_error(), \"out of range\")) a64_exit(5);\n"
+    "  if (leaf_add(1, 1LL << 60) != -7 || !has_sub(pl_alien_last_error(), \"out of range\")) a64_exit(6);\n"
+    "  if (leaf_add(6, 2) != 20 || pl_alien_last_error() != 0) a64_exit(7);\n"
+    "  if (mul3(10) != 30 || m3_alien_last_error() != 0) a64_exit(8);\n"
+    "  if (mul3(1LL << 60) != -7 || !has_sub(m3_alien_last_error(), \"out of range\")) a64_exit(9);\n"
+    "  if (mul3(1LL << 62) != -7 || !has_sub(m3_alien_last_error(), \"out of range\")) a64_exit(10);\n"
+    "  if (mul3(-(1LL << 60) - 1) != -7 || !has_sub(m3_alien_last_error(), \"out of range\")) a64_exit(11);\n"
+    "  if (mul3(7) != 21 || m3_alien_last_error() != 0) a64_exit(12);\n"
+    "  if (leaf_u32_raw(10u) != 31 || leaf_u32_raw(0xffffffffu) != ((int64_t)0xffffffffu * 3 + 1) || u32_alien_last_error() != 0) a64_exit(13);\n"
+    "  if (leaf_bool_raw(1) != 11 || leaf_bool_raw(0) != 22 || leaf_bool_raw(2) != 11 || bl_alien_last_error() != 0) a64_exit(14);\n"
+    "  if (pl_alien_lib_shutdown() != 0 || m3_alien_lib_shutdown() != 0 || u32_alien_lib_shutdown() != 0 || bl_alien_lib_shutdown() != 0) a64_exit(15);\n"
+    "  a64_exit(0);\n}\n"))
+
+;; Verify pure-leaf size and zero-GC shaking for standalone `raw-u32-u` and `bool` exports across all 4 targets.
+(def- test-r11i-u32-bool-targets ((alien str) (wd str) (s-u32 str) (s-bool str) (f0 i64)) -> i64 (!io !fs-ro !exec)
+  (->> f0
+    (check-target alien s-u32 wd "x86-64-linux" "-O2" 6144 0 "r11i-u32")
+    (check-target alien s-u32 wd "aarch64-linux-android" "-O2" 6144 0 "r11i-u32")
+    (check-target alien s-u32 wd "aarch64-apple-ios" "-O2" 6144 0 "r11i-u32")
+    (check-target alien s-u32 wd "x86-64-pc-windows-msvc" "-O2" 6144 0 "r11i-u32")
+    (check-target alien s-bool wd "x86-64-linux" "-O2" 6144 0 "r11i-bool")
+    (check-target alien s-bool wd "aarch64-linux-android" "-O2" 6144 0 "r11i-bool")
+    (check-target alien s-bool wd "aarch64-apple-ios" "-O2" 6144 0 "r11i-bool")
+    (check-target alien s-bool wd "x86-64-pc-windows-msvc" "-O2" 6144 0 "r11i-bool")))
+
+;; Verify all-raw-carrier single-export i64 (`mul3`), `raw-u32-u`, and `bool` stay pure-leaf across all 4 targets,
+;; standalone `raw-60u` (`raw60u_only`) and mixed `i64`+`u64` decline pure-leaf to preserve BigInt/trap semantics,
+;; and live x86-64 + AArch64 qemu hosts enforce exact range checks and value parity.
+(def- test-r11i-pure-leaf ((alien str) (cc (? str)) (wd str) (leaf-src-f str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((s-i64 (cat wd "/r11i_mul3.aln")) (s-u64 (cat wd "/r11i_mix_u64.aln"))
+         (s-r60 (cat wd "/r11i_raw60u_only.aln")) (s-u32 (cat wd "/r11i_u32_raw.aln")) (s-bool (cat wd "/r11i_bool_raw.aln"))
+         (r60-src (cat "(def raw60u-only ((a i64) p) -> i64 (fx+ (fx* a 3) (fxshr p 3)))\n"
+                       "(export-c \"raw60u_only\" raw60u-only ((a i64) (p u64)) -> i64 :on-error -11)\n"))
+         (_w1 (write-file s-i64 "(def mul3 ((a i64)) -> i64 (fx* a 3))\n(export-c \"mul3\" mul3 ((a i64)) -> i64 :on-error -7)\n"))
+         (_w2 (write-file s-u64
+                (cat "(def mix-raw60u ((a i64) p) -> i64 (fx+ (fx* a 3) (fx* p 5)))\n"
+                     "(def mix-raw60u-cmp ((a i64) (p int)) -> i64 (if (< p 1000) (fx* a 3) (fx+ (fx* a 3) 1)))\n"
+                     "(export-c \"mix_raw60u\" mix-raw60u ((a i64) (p u64)) -> i64 :on-error -11)\n"
+                     "(export-c \"mix_raw60u_cmp\" mix-raw60u-cmp ((a i64) (p u64)) -> i64 :on-error -11)\n")))
+         (_w3 (write-file s-r60 r60-src))
+         (_w4 (write-file s-u32 "(def leaf-u32-raw ((a i64)) -> i64 (fx+ (fx* a 3) 1))\n(export-c \"leaf_u32_raw\" leaf-u32-raw ((a u32)) -> i64 :on-error -13)\n"))
+         (_w5 (write-file s-bool "(def leaf-bool-raw ((b bool)) -> i64 (if b 11 22))\n(export-c \"leaf_bool_raw\" leaf-bool-raw ((b bool)) -> i64 :on-error -14)\n"))
+         (f1 (->> f0
+               (check-target alien s-i64 wd "x86-64-linux" "-O2" 7500 4 "r11i-i64")
+               (check-target alien s-i64 wd "aarch64-linux-android" "-O2" 8800 4 "r11i-i64")
+               (check-target alien s-i64 wd "aarch64-apple-ios" "-O2" 7500 4 "r11i-i64")
+               (check-target alien s-i64 wd "x86-64-pc-windows-msvc" "-O2" 6144 4 "r11i-i64")
+               (test-r11i-u32-bool-targets alien wd s-u32 s-bool)
+               (check-noshake-obj alien wd "r11i_mix_u64" "x86-64-linux" "u3_" (read-file s-u64)
+                 "mixed raw-carrier i64 + C u64/Alien int (raw-60u) export does NOT pure-leaf shake")
+               (check-noshake-obj alien wd "r11i_raw60u_only" "x86-64-linux" "r60_" r60-src
+                 "standalone single-export raw-60u (`raw60u_only`) does NOT pure-leaf shake")))
+         (hc (cat wd "/host_r11i_pl.c")) (_wh (write-file hc (host-r11i-pure-leaf-c)))
+         (ox1 (cat wd "/r11i_m3_x64.o")) (ox2 (cat wd "/r11i_u3_x64.o")) (ox3 (cat wd "/ns_r11i_raw60u_only.o"))
+         (ox4 (cat wd "/r11i_u32_x64.o")) (ox5 (cat wd "/r11i_bl_x64.o"))
+         (cx1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "m3_" "--file" s-i64 "--out-obj" ox1) ""))
+         (cx2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "u3_" "--file" s-u64 "--out-obj" ox2) ""))
+         (cx4 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "u32_" "--file" s-u32 "--out-obj" ox4) ""))
+         (cx5 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "bl_" "--file" s-bool "--out-obj" ox5) ""))
+         (f2 (if (stringp cc)
+               (let* ((ok-o (and (fx= (at cx1 0) 0) (fx= (at cx2 0) 0) (fx= (at cx4 0) 0) (fx= (at cx5 0) 0) (sh/file-p ox3)))
+                      (exe (cat wd "/host_r11i_x64"))
+                      (cm (if ok-o
+                            (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" hc ox1 ox2 ox3 ox4 ox5 "-o" exe) "")
+                            (vec 1 "" (cat "x64 obj compile failed:"
+                                        " m3=" (str (at cx1 0)) " " (at cx1 2)
+                                        " u3=" (str (at cx2 0)) " " (at cx2 2)
+                                        " u32=" (str (at cx4 0)) " " (at cx4 2)
+                                        " bl=" (str (at cx5 0)) " " (at cx5 2)
+                                        (if (sh/file-p ox3) "" " missing ns_r11i_raw60u_only.o")))))
+                      (rm (if (fx= (at cm 0) 0) (sh/exec-cmd (list exe) "") (vec 1 "" (at cm 2)))))
+                 (chk (and ok-o (fx= (at cm 0) 0) (fx= (at rm 0) 0) (s/contains (at rm 1) "R11I_PURE_LEAF_OK"))
+                   "x86-64 live C host verifies pure-leaf i64/u32/bool and non-shaken standalone `raw60u_only` + mixed `raw-60u` semantics"
+                   (cat (at cm 2) (at rm 1) (at rm 2)) f1))
+               (progn (print "  [SKIP] x86-64 live C host pure-leaf raw-carrier check: cc not found") f1)))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (a64-q (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp a64-q))
+      (let* ((oa0 (cat wd "/r11i_leaf_a64.o")) (oa1 (cat wd "/r11i_m3_a64.o"))
+             (oa2 (cat wd "/r11i_u32_a64.o")) (oa3 (cat wd "/r11i_bl_a64.o"))
+             (ca0 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "pl_" "--file" leaf-src-f "--out-obj" oa0) ""))
+             (ca1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "m3_" "--file" s-i64 "--out-obj" oa1) ""))
+             (ca2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "u32_" "--file" s-u32 "--out-obj" oa2) ""))
+             (ca3 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "bl_" "--file" s-bool "--out-obj" oa3) ""))
+             (ahc (cat wd "/host_r11i_a64.c")) (aho (cat wd "/host_r11i_a64.o")) (aexe (cat wd "/host_r11i_a64"))
+             (_wa (write-file ahc (host-r11i-a64-fs-c)))
+             (ac (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" ahc "-o" aho) ""))
+             (al (if (and (fx= (at ca0 0) 0) (fx= (at ca1 0) 0) (fx= (at ca2 0) 0) (fx= (at ca3 0) 0) (fx= (at ac 0) 0))
+                   (sh/exec-cmd (list lld "-static" "-o" aexe aho oa0 oa1 oa2 oa3) "")
+                   (vec 1 "" (cat (at ca0 2) (at ca1 2) (at ca2 2) (at ca3 2) (at ac 2)))))
+             (ar (if (fx= (at al 0) 0) (sh/exec-cmd (list "timeout" "60" a64-q aexe) "") (vec 1 "" (at al 2)))))
+        (chk (and (fx= (at al 0) 0) (fx= (at ar 0) 0))
+          "aarch64-linux live qemu-aarch64 verifies pure-leaf raw-carrier `leaf_add`, `mul3`, `leaf_u32_raw`, and `leaf_bool_raw`"
+          (cat "rc=" (str (at ar 0)) " " (at al 2) (at ar 2)) f2))
+      (progn
+        (print "  [SKIP] aarch64-linux live qemu-aarch64 pure-leaf raw-carrier check: clang, ld.lld, or qemu-aarch64 not found")
+        f2))))
+
 ;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1338,6 +1515,7 @@
                (chk (and (not (fx= (at da 0) 0)) (s/contains (cat (at da 1) (at da 2)) "collides with"))
                  "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))
                (test-mixed-raw-u64-leaf alien cc wd)
+               (test-r11i-pure-leaf alien cc wd src)
                (test-leaf-range-soundness alien cc wd)
                (test-fused-nonint-traps alien cc wd)))
          (_rm (sh/rm-rf wd)))
