@@ -443,7 +443,7 @@
        (patch-item-full irv wd elf d-dupdet longjmp-it 0 c-dupdet 204 ""
          "exploit dupdet: duplicate m4b_detect_cpu_features rejected" "duplicate rt-air-v1 item name")
        (patch-item-full irv wd elf dump prev-dot 0 "" 144 "(edges)"
-         "exploit fall: NOP fallthrough into P' rejected" "rt template")
+         "exploit fall: NOP fallthrough into P' rejected" "ELF bytes differ from trusted x86-64 template shard")
        (patch-item-full irv wd elf dump sse-it 0 c-sse42ret -1 ""
          "exploit sse42ret: tampered m4b_detect_sse42 return address rejected" "m4b_detect_sse42 bytes or internal CFG")
        (patch-item-full irv wd elf dump badret-it 0 c-stubint -1 ""
@@ -1256,7 +1256,8 @@
          (d-eunal (replace-drefs
                     (replace-first (cdr sh-exp)
                       (cat "(\"xa_exports_table\" " (str eva) " " (str esz) ") (\"xa_prof_table\" " (str pva) " " (str psz) ")")
-                      (cat "(\"xa_exports_table\" " (str (fx+ eva 1)) " " (str esz) ")"))
+                      (cat "(\"xa_exports_table\" " (str (fx+ eva 1)) " " (str esz) ") (\"xa_prof_table\" "
+                           (str (fx+ pva 1)) " " (str (fx- psz 1)) ")"))
                     (fmt-drefs (drefs-drop-range drefs eva (fx+ eva (fx+ esz psz)) nil) nil)))
          (ep-eunal (cat wd "/forg_eunal.elf")) (dp-eunal (cat wd "/forg_eunal.dump"))
          (p-pat (cat "(\"xa_prof_table\" " (str pva) " " (str psz) ")")))
