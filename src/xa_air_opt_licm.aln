@@ -231,7 +231,7 @@
 ;; A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
 (def- xa-air-opt-licm-sum-op (op sum)
   (let ((info (xa-air-op-info op))
-        (call (or (nth 3 sum)
+        (call (or (nth 3 sum) (equal op "h.mv.call")
                   (and (fx>= (len op) 4) (fx= (char-code-at op 0) 99) (fx= (char-code-at op 1) 97)
                        (fx= (char-code-at op 2) 108) (fx= (char-code-at op 3) 108)))))
     (if (null info)
@@ -335,9 +335,9 @@
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with optional immutable-string in-bounds context `cstr-cx` (`(cons ib-m slen-m)`).
-(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx))
+;; Loop context with optional immutable-string in-bounds context `cstr-cx` and raw-header-safe flag `vl-ok`.
+(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok)
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok))
 
 ;; Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
 (def xa-air-opt-licm-resolve (vn merged (k i64))
@@ -471,7 +471,7 @@
          (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
-         (vl-p (and (equal op "l.load") (equal dty "i64")
+         (vl-p (and (vec-ref cx 13) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
                     (or (not (vec-ref cx 11))
                         (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
@@ -667,7 +667,7 @@
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast kept (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 
-;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
+;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged sv-nomv raw-call-p); returns updated state.
 (def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
@@ -676,8 +676,9 @@
     (if (null pre)
       gs
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
+             (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
              (cx (xa-air-opt-licm-mk-cx-ex (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
-                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx))
+                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok))
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
@@ -808,7 +809,7 @@
       (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
              (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl
                    (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map)
-                     (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv")))))
+                     (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv") (xa-air-opt-fn-raw-call-p fn)))))
         (if (fx= (vec-ref gs 3) 0)
           fn
           (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))

@@ -1464,9 +1464,10 @@
 ;; Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
 ;; unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
 (def xa-air-l-std-getor-apply (sd cmod)
-  (if (or (not (null (xa-cmod-trace-fn cmod))) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
-    sd
-    (list (xa-air-l-std-getor-mark (nth 1 sd) (nth 0 sd) (nth 0 sd)) (nth 1 sd))))
+  (let ((sd0 (xa-air-l-pe-attach sd cmod)))
+    (if (or (not (null (xa-cmod-trace-fn cmod))) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
+      sd0
+      (list (xa-air-l-std-getor-mark (nth 1 sd0) (nth 0 sd0) (nth 0 sd0)) (nth 1 sd0)))))
 
 ;; True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
 ;; the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
@@ -2924,3 +2925,40 @@
                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car br))))) nil nil)
                     (cdr br))))))
     (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
+
+;; Collects function names carrying declared effect variables (` ?fneffdecl:<name>`) from `stypes` into map `acc`.
+(def- xa-air-l-pe-keys (ks stypes acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-air-l-pe-keys (cdr ks) stypes
+        (if (and (stringp k) (fx>= (len k) 12) (string-eq-at k 0 " ?fneffdecl:") (not (null (get stypes k))))
+          (put acc (sub k 12 (len k)) t) acc)))))
+
+;; Attaches the effect-polymorphic function set at key `1` of `fn-sigs` when `cmod` declares any `!e` capability.
+(def xa-air-l-pe-attach (sd cmod)
+  (let* ((tt (xa-cmod-typtbl cmod)) (stypes (if (null tt) nil (car (cdr tt)))))
+    (if (or (null stypes) (null (xa-sb-has-p " ?has_fneffdecl" stypes))) sd
+      (let ((pe (xa-air-l-pe-keys (map-keys stypes) stypes (map))))
+        (if (fx= (map-len pe) 0) sd (cons (put (nth 0 sd) 1 pe) (cdr sd)))))))
+
+;; True when callee name `cn` (or its dual/closed-world root in `fn-sigs`) belongs to effect-polymorphic set `pe-m`.
+(def- xa-air-l-pe-hit-p (cn pe-m fn-sigs) -> bool
+  (and (stringp cn) (or (has pe-m cn) (has pe-m (xa-air-l-dual-root cn fn-sigs)))))
+
+;; True when any instruction in `iv[i..n)` directly calls a function in effect-polymorphic set `pe-m`.
+(def- xa-air-l-pe-insts-p ((iv vec) (i i64) (n i64) pe-m fn-sigs) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+      (if (and (or (equal op "call") (equal op "call.u"))
+               (xa-air-l-pe-hit-p (xa-air-v-callee-name (xa-air-inst-args ins)) pe-m fn-sigs))
+        t (xa-air-l-pe-insts-p iv (fx+ i 1) n pe-m fn-sigs)))))
+
+;; True when any block in `blks` directly calls or tail-calls a function in effect-polymorphic set `pe-m`.
+(def xa-air-l-pe-blks-p (blks pe-m fn-sigs) -> bool
+  (if (null blks) nil
+    (let* ((b (car blks)) (iv (xa-air-blk-insts b)) (tm (xa-air-blk-term b))
+           (top (if (null tm) nil (str (xa-air-term-op tm)))))
+      (if (or (xa-air-l-pe-insts-p iv 0 (vec-len iv) pe-m fn-sigs)
+              (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                   (xa-air-l-pe-hit-p (xa-air-v-callee-name (xa-air-term-args tm)) pe-m fn-sigs)))
+        t (xa-air-l-pe-blks-p (cdr blks) pe-m fn-sigs)))))
