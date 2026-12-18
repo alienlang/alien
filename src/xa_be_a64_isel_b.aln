@@ -286,7 +286,14 @@
       (xa-be-a64-emit (list 'mov-rr 0 31))
       (xa-be-a64-emit (list 'adr-lbl 16 hlbl))
       (xa-be-a64-emit (list 'stp-off 0 16 2 2))
-      (xa-be-a64-emit (list 'str-x 2 28 208)))))
+      (xa-be-a64-emit (list 'str-x 2 28 208))
+      (xa-be-a64-emit-if-otel-catch-enter))))
+
+;; Emit post-AIR-verify `rt_otel_catch_enter(x2)` when `--otel` is enabled (`0 B` in `--no-otel`).
+(def- xa-be-a64-emit-if-otel-catch-enter (st)
+  (if (xa-cmod-otel-p (nth 2 st))
+    (->> st (xa-be-a64-emit (list 'mov-rr 0 2)) (xa-be-a64-emit (list 'bl "rt_otel_catch_enter")))
+    st))
 
 ;; Scalar FP & Conversions
 ;; Lower 3-address scalar FP binary ops (`l.fadd/fsub/fmul/fdiv`), promoting f32 through f64 to match x64 semantics.
@@ -1739,10 +1746,13 @@
          ((equal opstr "h.arena.exit") (xa-be-a64-emit-arena-exit dsts args ipos ra-res loc-map vmap fr data-map st))
          ((equal opstr "h.catch.enter") (xa-be-a64-emit-catch-enter args blk-lbl-map bmap st))
          ((equal opstr "h.catch.exit")
-          (->> st
-            (xa-be-a64-emit (list 'ldr-x 16 28 208))
-            (xa-be-a64-emit (list 'ldr-x 16 16 0))
-            (xa-be-a64-emit (list 'str-x 16 28 208))))
+          (let ((st1 (->> st
+                       (xa-be-a64-emit (list 'ldr-x 16 28 208))
+                       (xa-be-a64-emit (list 'ldr-x 17 16 0))
+                       (xa-be-a64-emit (list 'str-x 17 28 208)))))
+            (if (xa-cmod-otel-p (nth 2 st1))
+              (->> st1 (xa-be-a64-emit (list 'mov-rr 0 16)) (xa-be-a64-emit (list 'bl "rt_otel_catch_exit")))
+              st1)))
          (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
       ((fx= c0 118) ;; 'v': SIMD ops
        (cond

@@ -1453,7 +1453,10 @@
          (params (xa-air-blk-params blk))
          (np (xa-list-len params))
          (st0 (xa-be-x64-restore-roots-counted (xa-be-x64-fr-saved-roots fr) 0 st))
-         (st1 (xa-be-x64-emit-seq '((163 6 6) (163 7 7) (163 9 9) (163 10 10)) st0)))
+         (st0o (if (xa-cmod-otel-p (nth 2 st0))
+                 (xa-be-x64-emit-seq '((18 0) (18 1) (18 2) (18 8) (9 "rt_otel_catch_unwind") (19 8) (19 2) (19 1) (19 0)) st0)
+                 st0))
+         (st1 (xa-be-x64-emit-seq '((163 6 6) (163 7 7) (163 9 9) (163 10 10)) st0o)))
     (cond
       ((fx= np 0) (xa-be-x64-emit-seq '((163 1 1) (163 2 2) (163 8 8) (150 224 0)) st1))
       ((fx= np 1)

@@ -1389,7 +1389,7 @@
          (ipr (xa-be-a64-init-program-ir (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-mapp))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (bclo-refs (if uses-jit-p (map-keys bclo-tbl)
+         (bclo-refs (if uses-jit-p (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p modf))
                       (xa-be-a64-merge-bclos bclo-refs0
                         (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
                           (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl)))))

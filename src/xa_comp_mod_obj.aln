@@ -142,8 +142,14 @@
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
 ;; and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
 (def- xa-obj-rt-roots-for-opts-qs (cmod lib-p has-ffi-p exact-ffi-p f64-p qs-p ir-refs bclo-flbls)
-  (xa-append-fast (xa-obj-init-rt-roots-qs cmod f64-p qs-p)
-    (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
+  (let ((otel-r (if (xa-cmod-otel-p cmod)
+                  (if lib-p
+                    '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind")
+                    '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind"))
+                  nil)))
+    (xa-append-fast otel-r
+      (xa-append-fast (xa-obj-init-rt-roots-qs cmod f64-p qs-p)
+        (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))))
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 (def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
@@ -1126,7 +1132,8 @@
                                                (xa-obj-x64-str-set ext-syms0 (map)) nil)))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs0 (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs (if (and lib-p (xa-cmod-otel-p cmod2)) (cons "alien_otel_after_fork" gdefs0) gdefs0))
          (bopts (list (cons 'lib-p lib-p)
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
@@ -1144,7 +1151,7 @@
 (def- xa-obj-x64-exp-tramps-ro (exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod)
   (let* ((exp-md (if (and lib-p (not skip-leaf) (pairp exps)) (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
          (align-p (and lib-p (xa-cmod-o2-strict-p cmod)))
-         (exp-ir (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx tgt-desc fn-lbl-map lib-p
+         (exp-ir (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod)) fn-lbl-map lib-p
                    (if skip-leaf nil (xa-air-mod-funcs lmod1)) (if skip-leaf nil u-irs) exp-md align-p)))
     (cons exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod "x86-64") cmod))))
 ;; Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
@@ -1228,7 +1235,7 @@
       (cons "rt_sandbox_worker_main"
         (cons "rt_w2s_jit_cli_exec"
           (cons "rt_w2s_jit_cli_cleanup"
-            (xa-be-a64-collect-bclo-flbls (map-keys bclo-tbl) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
+            (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl nil) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
@@ -1356,7 +1363,7 @@
              (exp-idx0 (if (and lib-p (pairp exps) (not skip-leaf)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod1) u-irs (map)) nil))
          (exp-md (if exp-idx0 (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
          (exp-idx (if (and exp-idx0 exp-md) (put exp-idx0 'xa-leaf-mod-data exp-md) exp-idx0))
-         (exp-ir (xa-obj-a64-emit-tramps-indexed-size exps lib-pfx tgt-desc fn-lbl-map lib-p exp-idx
+         (exp-ir (xa-obj-a64-emit-tramps-indexed-size exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map lib-p exp-idx
                    (xa-be-a64-use-lse-p cmod0) (xa-obj-lmod-opt-size-p lmod1)
                    (and lib-p (xa-cmod-o2-strict-p cmod0)) nil))
          (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
@@ -1423,7 +1430,7 @@
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (if uses-jit-p
-                      (map-keys bclo-tbl)
+                      (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p cmod0))
                       (xa-be-a64-merge-bclos bclo-refs0
                         (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
                           (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl)))))
@@ -1472,7 +1479,7 @@
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
-                  (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms)
+                  (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons "alien_otel_after_fork" (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
                   (cons "main" exp-csyms)))
          (watch (xa-obj-x64-str-set gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))

@@ -1475,6 +1475,10 @@
         (t
          (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls pin nil pend-align acc))))))
 
+;; Emit `(label "rt_otel_bss") (zero-bytes 45056)` onto reversed `.data` accumulator `acc` only when `emit-p` is true.
+(def- xa-air-m4b-rt-otel-bss-onto (emit-p acc)
+  (if emit-p (xa-asm acc (label "rt_otel_bss") (zero-bytes 45056)) acc))
+
 ;; Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
 (def xa-air-m4b-rt-data-opts-tbl (bclo-refs jit-syms bclo-tbl)
   (->>
@@ -1488,7 +1492,8 @@
       (label "rt_peer_buckets") (zero-bytes 2048) (label "rt_conn_pend") (zero-bytes 2048) (label "rt_hs_slots") (zero-bytes 256)
       (label "rt_unix_fd_tab") (zero-bytes 32768) (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
-      (label "rt_slab_pool") (zero-bytes 544) (label "rt_otel_bss") (zero-bytes 45056)
+      (label "rt_slab_pool") (zero-bytes 544)
+      (xa-air-m4b-rt-otel-bss-onto (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs)))
       (align16) (label "m4b_shani_shuf") (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
       (align16) (label "m4b_shani_k32") (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list)) (align8))
     xa-air-m4b-rt-data-scalars

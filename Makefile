@@ -1198,10 +1198,17 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # Every public theorem across all 18 files is axiom-audited with `#print axioms` (inline or appended by the gate),
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 VERIFY_JOBS ?= 16
-# Run Layer A OpenTelemetry compiler, verifier, and XAO linker Wave 1 regression suite.
+# Run Layer A OpenTelemetry compiler, verifier, and XAO linker regression suite.
 test-otel-compiler: build/alien-compiler build/alien build/alien-link build/alien-eval build/alien-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave1_compiler_test.aln
+
+# Run Layer A OpenTelemetry runtime, clock PAL, and --lib C-host lifecycle suites.
+test-otel-runtime: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave2_runtime_test.aln; \
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/clock_pal_test.aln; \
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/lib_lifecycle_test.aln
 
 # Run pure OpenTelemetry core unit tests across -O1 and -O2 under --caps none --strict-types.
 test-otel: build/alien-compiler build/alien build/alien-run
