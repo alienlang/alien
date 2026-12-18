@@ -20,6 +20,11 @@
   (import dw.schema :as s)
   (import dw.column :as c)
   (import dw.exec_agg :as ea)
+  (import dw.exec_join :as ej)
+
+  ;; Non-acyclic, ret-sroa-opaque pair builder guarded by (fx< (len s) 0).
+  (def- (ep-pair a b) ((x a) (y b) (s str)) -> (pair a b)
+    (cond ((fx< (len s) 0) (at (vec (cons x y)) 0)) ((fx< (len s) -1) (ep-pair x y s)) (t (cons x y))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Canonical Chunk Slicing & Balanced Worker Ranges (W <= 64)
@@ -90,71 +95,13 @@
     (cond ((fx< w 1) 1) ((fx> w 64) 64) (t w)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Parallel Q1 (Interior-Stripe Specialized + Branch-Free TwoSum + Exact NULL/NaN Fallback!)
+  ;; 2. Parallel Q1 (Shares exec_agg Interior/Boundary TwoSum & SafeNeumaier Loops!)
   ;; ---------------------------------------------------------------------------
-
-  ;; Interior non-null non-NaN Q1 chunk loop (zone map proved t0 <= ts <= t1; zero f64 alloc!).
-  (def- par-q1-chunk-in ((regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
-                         (i i64) (n i64) (reg-v i64) (min-amt f64)
-                         (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
-    (cond
-      ((fx>= i n) (vec cnt sum-a comp-a sum-q))
-      ((fx= (i32-vec-ref regv i) reg-v)
-       (let ((av (f64-vec-ref amtv i)))
-         (if (f64> av min-amt)
-           (let* ((nt (f64+ sum-a av))
-                  (bb (f64- nt sum-a))
-                  (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-             (par-q1-chunk-in regv amtv qtyv (fx+ i 1) n reg-v min-amt
-                              (fx+ cnt 1) nt nc (fx+ sum-q (i32-vec-ref qtyv i))))
-           (par-q1-chunk-in regv amtv qtyv (fx+ i 1) n reg-v min-amt cnt sum-a comp-a sum-q))))
-      (t
-       (par-q1-chunk-in regv amtv qtyv (fx+ i 1) n reg-v min-amt cnt sum-a comp-a sum-q))))
-
-  ;; Boundary non-null non-NaN Q1 chunk loop (checks reg FIRST before ts; branch-free TwoSum!).
-  (def- par-q1-chunk-bnd ((tsv i64-vec) (regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
-                          (i i64) (n i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                          (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
-    (cond
-      ((fx>= i n) (vec cnt sum-a comp-a sum-q))
-      ((fx= (i32-vec-ref regv i) reg-v)
-       (let ((tv (i64-vec-ref tsv i)))
-         (if (and (fx>= tv t0) (fx<= tv t1))
-           (let ((av (f64-vec-ref amtv i)))
-             (if (f64> av min-amt)
-               (let* ((nt (f64+ sum-a av))
-                      (bb (f64- nt sum-a))
-                      (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-                 (par-q1-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-v min-amt
-                                   (fx+ cnt 1) nt nc (fx+ sum-q (i32-vec-ref qtyv i))))
-               (par-q1-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-v min-amt cnt sum-a comp-a sum-q)))
-           (par-q1-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-v min-amt cnt sum-a comp-a sum-q))))
-      (t
-       (par-q1-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-v min-amt cnt sum-a comp-a sum-q))))
-
-  ;; Exact SafeNeumaier fallback chunk loop honoring ALL 4 validity bitmaps & dw-f64-cmp-total!
-  (def- par-q1-chunk-safe ((tsv i64-vec) (ts-bm (? i64-vec)) (regv i32-vec) (reg-bm (? i64-vec))
-                           (amtv f64-vec) (amt-bm (? i64-vec)) (qtyv i32-vec) (qty-bm (? i64-vec))
-                           (i i64) (n i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                           (cnt i64) (sn s/SafeNeumaier) (sum-q i64)) -> (tuple i64 s/SafeNeumaier i64)
-    (cond
-      ((fx>= i n) (vec cnt sn sum-q))
-      ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get reg-bm i) (c/dw-valid-get amt-bm i)
-            (fx= (i32-vec-ref regv i) reg-v)
-            (let ((tv (i64-vec-ref tsv i))) (and (fx>= tv t0) (fx<= tv t1))))
-       (let ((av (f64-vec-ref amtv i)))
-         (if (fx> (s/dw-f64-cmp-total av min-amt) 0)
-           (let ((qa (if (c/dw-valid-get qty-bm i) (i32-vec-ref qtyv i) 0)))
-             (par-q1-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt
-                                (fx+ cnt 1) (s/dw-sn-add sn av) (fx+ sum-q qa)))
-           (par-q1-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q))))
-      (t
-       (par-q1-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q))))
 
   ;; Compute per-chunk SafeNeumaier partials for chunks [lo..hi) so coordinator folds 0..M-1 bit-identically!
   (def- par-q1-worker-range ((chs (pvec (pair c/DwChunk i64))) (ci i64) (hi i64)
                              (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
-                             (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (fast-min bool)
+                             (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (fast-min bool) (tnm str)
                              (acc (list (tuple i64 s/SafeNeumaier i64))))
                              -> (list (tuple i64 s/SafeNeumaier i64))
     (if (fx>= ci hi)
@@ -170,50 +117,50 @@
              (ac (pvec-ref cols amt-c)) (qc (pvec-ref cols qty-c))
              (tbm (c/dw-col-valid tc)) (rbm (c/dw-col-valid rc))
              (abm (c/dw-col-valid ac)) (qbm (c/dw-col-valid qc))
-             (regv (match rc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+             (regv (match rc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
              (amtv (match ac ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (qtyv (match qc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-             (r (if (and fast-min no-nan (null tbm) (null rbm) (null abm) (null qbm))
-                  (let* ((fast (if in-p
-                                 (par-q1-chunk-in regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
-                                 (let ((tsv (match tc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-                                   (par-q1-chunk-bnd tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
-                         (fc (vec-ref fast 0))
-                         (fs (vec-ref fast 1))
-                         (fk (vec-ref fast 2)))
-                    (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0))
-                      (vec fc (s/make-safeneumaier fs fk 0 0 nil fc) (vec-ref fast 3))
-                      (let ((tsv (match tc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-                        (par-q1-chunk-safe tsv tbm regv rbm amtv abm qtyv qbm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0))))
+             (qtyv (match qc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
+             (fast (if (and fast-min no-nan (null tbm) (null rbm) (null abm) (null qbm))
+                     (let* ((f0 (if in-p
+                                  (ea/dw-q1-chunk-in-nn regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
+                                  (let ((tsv (match tc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+                                    (ea/dw-q1-chunk-bnd-nn tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
+                            (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
+                       (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
+                     nil))
+             (r (if (not (null fast))
+                  (let ((fc (vec-ref fast 0)))
+                    (vec fc (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil fc) (vec-ref fast 3)))
                   (let ((tsv (match tc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-                    (par-q1-chunk-safe tsv tbm regv rbm amtv abm qtyv qbm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0)))))
-        (par-q1-worker-range chs (fx+ ci 1) hi ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min (cons r acc)))))
+                    (ea/dw-q1-chunk-safe tsv tbm regv rbm amtv abm qtyv qbm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0 tnm)))))
+        (par-q1-worker-range chs (fx+ ci 1) hi ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm (cons r acc)))))
 
   ;; Fold per-chunk partials in exact ascending order 0..M-1 (guarantees T=1 == T=W bit-identical!).
   (def- fold-q1-partials ((ps (list (tuple i64 s/SafeNeumaier i64)))
-                          (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 s/SafeNeumaier i64)
+                          (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
     (if (null ps)
       (vec cnt sn sq)
       (let* ((p0 (car ps))
              (cc (vec-ref p0 0)))
         (fold-q1-partials (cdr ps) (fx+ cnt cc)
-                          (if (fx> cc 0) (s/dw-sn-merge sn (vec-ref p0 1)) sn)
-                          (fx+ sq (vec-ref p0 2))))))
+                          (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref p0 1) tnm) sn)
+                          (fx+ sq (vec-ref p0 2)) tnm))))
 
   ;; Fold all worker partial lists in ascending worker order 0..W-1.
   (def- fold-q1-workers ((ws (list (list (tuple i64 s/SafeNeumaier i64))))
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 f64 i64)
+                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 f64 i64)
     (if (null ws)
       (let ((fv (s/dw-sn-finalize sn)))
         (vec cnt (if (null fv) 0.0 fv) sq))
-      (let ((r (fold-q1-partials (car ws) cnt sn sq)))
-        (fold-q1-workers (cdr ws) (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))))
+      (let ((r (fold-q1-partials (car ws) cnt sn sq tnm)))
+        (fold-q1-workers (cdr ws) (fx+ (vec-ref r 0) 0) (vec-ref r 1) (fx+ (vec-ref r 2) 0) tnm))))
 
   ;; Execute Q1 across W worker threads via pmap with exact T=1 == T=W ascending fold.
   (def dw-par-q1 ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                   (t0 i64) (t1 i64) (reg-v i64) (min-amt f64) (threads i64))
                   -> (tuple i64 f64 i64) (!actors)
     (let* ((w (clamp-workers threads))
+           (tnm (s/dwschema-name (c/dwtable-schema tbl)))
            (chs (q1-surviving-chunks (c/dwtable-stripes tbl) 0 (pvec-len (c/dwtable-stripes tbl))
                                      ts-c reg-c amt-c t0 t1 reg-v min-amt (pvec-empty)))
            (nc (pvec-len chs))
@@ -221,15 +168,15 @@
       (cond
         ((fx= nc 0) (vec 0 0.0 0))
         ((fx= w 1)
-         (fold-q1-workers (list (par-q1-worker-range chs 0 nc ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min nil))
-                          0 (s/dw-sn-zero) 0))
+         (fold-q1-workers (list (par-q1-worker-range chs 0 nc ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm nil))
+                          0 (s/dw-sn-zero) 0 tnm))
         (t
          (let* ((ranges (make-worker-ranges nc w 0 nil))
                 (res-lists (pmap (lambda ((rg (pair i64 i64))) -> (list (tuple i64 s/SafeNeumaier i64))
-                                   (par-q1-worker-range chs (car rg) (cdr rg)
-                                                        ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min nil))
+                                   (par-q1-worker-range chs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
+                                                        ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt fast-min tnm nil))
                                  ranges)))
-           (fold-q1-workers res-lists 0 (s/dw-sn-zero) 0))))))
+           (fold-q1-workers res-lists 0 (s/dw-sn-zero) 0 tnm))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Parallel Q2 Low-Card DirectArray Group-By (Bounds & NULL-Bitmap Safe!)
@@ -320,9 +267,9 @@
              ((ts1 !f64-vec) (par-merge-f64 ts (cdr p0) 0 cap)))
         (fold-q2-workers (cdr ps) cap tc1 ts1))))
 
-  ;; Execute Q2 low-card DirectArray group-by across W threads via pmap.
-  (def dw-par-q2 ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64))
-                 -> (pair i64-vec f64-vec) (!actors)
+  ;; Private worker for parallel Q2 DirectArray group-by (avoids __fx cloning of public multi-i64 API).
+  (def- par-q2-impl ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64))
+                   -> (pair i64-vec f64-vec) (!actors)
     (let* ((w (clamp-workers threads))
            (stripes (c/dwtable-stripes tbl))
            (chs (q2-tagged-chunks stripes 0 (pvec-len stripes) key-c cap (pvec-empty)))
@@ -334,10 +281,15 @@
         (t
          (let* ((ranges (make-worker-ranges nc w 0 nil))
                 (res-ps (pmap (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
-                                (par-q2-worker chs (car rg) (cdr rg) key-c amt-c cap
+                                (par-q2-worker chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c cap
                                                (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))
                               ranges)))
            (fold-q2-workers res-ps cap (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))))
+
+  ;; Execute Q2 low-card DirectArray group-by across W threads via pmap.
+  (def dw-par-q2 ((tbl c/DwTable) (key-c i64) (amt-c i64) (cap i64) (threads i64))
+                 -> (pair i64-vec f64-vec) (!actors)
+    (par-q2-impl tbl key-c amt-c cap threads))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Exact 2-Phase Parallel High-Card Group-By + Top-K (Bounded Load & Probes!)
@@ -351,17 +303,18 @@
     (hi i64)
     (key-c i64)
     (amt-c i64)
-    (max-load i64))
+    (max-load i64)
+    (tnm str))
 
   ;; Compact non-NULL key rows (0.0 for NULL amt) for nullable Q3 Phase-1 chunks.
   (def- p3-compact-valid ((ks i64-vec) (kbm (? i64-vec)) (vs f64-vec) (vbm (? i64-vec))
-                          (i i64) (n i64) (ka (list i64)) (va (list f64))) -> (pair i64-vec f64-vec)
+                          (i i64) (n i64) (ka (list i64)) (va (list f64)) (tnm str)) -> (pair i64-vec f64-vec)
     (cond
-      ((fx>= i n) (cons (i64-vec-from-list (reverse ka)) (f64-vec-from-list (reverse va))))
+      ((fx>= i n) (ep-pair (i64-vec-from-list (reverse ka)) (f64-vec-from-list (reverse va)) tnm))
       ((c/dw-valid-get kbm i)
        (p3-compact-valid ks kbm vs vbm (fx+ i 1) n (cons (i64-vec-ref ks i) ka)
-                         (cons (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0) va)))
-      (t (p3-compact-valid ks kbm vs vbm (fx+ i 1) n ka va))))
+                         (cons (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0) va) tnm))
+      (t (p3-compact-valid ks kbm vs vbm (fx+ i 1) n ka va tnm))))
 
   ;; Bounded borrowed self-tail linear probe returning empty/matching slot or -1 when probes > mask.
   (def- p3-probe-slot ((ks &i64-vec) (us &u8-vec) (k i64) (sl i64) (mask i64) (probes i64)) -> i64
@@ -377,7 +330,8 @@
                         -> (tuple i64-vec f64-vec u8-vec bool)
     (if (fx>= i n)
       (p3-phase1-chunks (parq3p1ctx-seed ctx) (parq3p1ctx-chs ctx) (fx+ (parq3p1ctx-ci ctx) 1) (parq3p1ctx-hi ctx)
-                        (parq3p1ctx-key-c ctx) (parq3p1ctx-amt-c ctx) mask (parq3p1ctx-max-load ctx) hkeys hsums hused n-used)
+                        (parq3p1ctx-key-c ctx) (parq3p1ctx-amt-c ctx) mask (parq3p1ctx-max-load ctx)
+                        hkeys hsums hused n-used (parq3p1ctx-tnm ctx))
       (let* ((k (i64-vec-ref ks i))
              (s0 (fxand (s/dw-fast-hash-i64 (parq3p1ctx-seed ctx) k) mask))
              (u0 (u8-vec-ref hused s0))
@@ -399,7 +353,7 @@
   ;; Chunk step inside Phase 1 worker (honors validity bitmaps when present!).
   (def- p3-phase1-chunks ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (hi i64)
                            (key-c i64) (amt-c i64) (mask i64) (max-load i64)
-                           (hkeys !i64-vec) (hsums !f64-vec) (hused !u8-vec) (n-used i64))
+                           (hkeys !i64-vec) (hsums !f64-vec) (hused !u8-vec) (n-used i64) (tnm str))
                            -> (tuple i64-vec f64-vec u8-vec bool)
     (if (fx>= ci hi)
       (vec hkeys hsums hused t)
@@ -413,10 +367,10 @@
              (ks0 (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (vs0 (match vc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
              (nr (if ok-ty (c/dwchunk-rows ch) 0))
-             (ctx (make-parq3p1ctx seed chs ci hi key-c amt-c max-load)))
+             (ctx (make-parq3p1ctx seed chs ci hi key-c amt-c max-load tnm)))
         (if (and (null kbm) (null vbm))
           (p3-phase1-row ctx ks0 vs0 0 nr mask hkeys hsums hused n-used)
-          (let ((pr (p3-compact-valid ks0 kbm vs0 vbm 0 nr nil nil)))
+          (let ((pr (p3-compact-valid ks0 kbm vs0 vbm 0 nr nil nil tnm)))
             (p3-phase1-row ctx (car pr) (cdr pr) 0 (i64-vec-len (car pr)) mask hkeys hsums hused n-used))))))
 
   ;; Compact context for Q3 Phase-2 parallel merge worker.
@@ -487,31 +441,6 @@
   ;; Flatten list of Phase-2 (ok . topk-list) pairs.
   (def- flatten-p2-res ((xs (list (pair bool (list (pair i64 f64))))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (null xs) acc (flatten-p2-res (cdr xs) (append (cdr (car xs)) acc))))
-
-  ;; Compute global integer zone-map bounds [mn, mx] for parallel Q3 PerfectHashAggregate (span <= 131072, 0 NULLs!).
-  ;; Returns (tuple mn mx ok pos-only): pos-only = t iff all stripes have FltZone min > 0.0 & 0 NaNs (skips seen u8-vec!).
-  (def- p3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)
-                         (has bool) (mn i64) (mx i64) (pos bool)) -> (tuple i64 i64 bool bool)
-    (if (fx>= si ns)
-      (vec mn mx (and has (<= (- mx mn) 131071)) pos)
-      (let* ((st (pvec-ref stripes si))
-             (zms (c/dwstripe-zones st)))
-        (match (pvec-ref zms key-c)
-          ((c/IntZone zmn zmx znn znl _)
-           (if (or (fx> znl 0) (fx<= znn 0))
-             (vec 0 0 nil nil)
-             (match (pvec-ref zms amt-c)
-               ((c/FltZone amn _ _ anl anan flags)
-                (if (fx> anl 0)
-                  (vec 0 0 nil nil)
-                  (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn))
-                        (mx2 (if (or (not has) (> zmx mx)) zmx mx))
-                        (pos2 (and pos (fx= anan 0) (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0) (f64> amn 0.0))))
-                    (if (> (- mx2 mn2) 131071)
-                      (vec 0 0 nil nil)
-                      (p3-dense-bounds stripes (fx+ si 1) ns key-c amt-c t mn2 mx2 pos2)))))
-               (_ (vec 0 0 nil nil)))))
-          (_ (vec 0 0 nil nil))))))
 
   ;; Phase-1 dense worker context (8 params in GPRs, zero hashing, L2-resident 400 KiB array!).
   (struct ParQ3DenseCtx
@@ -751,41 +680,42 @@
         (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
         (let* ((stripes (c/dwtable-stripes tbl))
                (ns (pvec-len stripes))
+               (tnm (s/dwschema-name (c/dwtable-schema tbl)))
                (chs (all-table-chunks stripes 0 ns (pvec-empty)))
                (nc (pvec-len chs))
-               (bnds (if (fx> ns 0) (p3-dense-bounds stripes 0 ns key-c amt-c nil 0 0 t) (vec 0 0 nil nil))))
+               (bnds (if (fx> ns 0) (ea/dw-q3-dense-bounds stripes 0 ns key-c amt-c nil 0 0 t tnm) (vec 0 0 nil nil))))
           (cond
             ((and (fx> nc 0) (vec-ref bnds 2) (vec-ref bnds 3))
              (let* ((mn (vec-ref bnds 0))
-                    (span (+ (- (vec-ref bnds 1) mn) 1))
+                    (span (fx+ (- (vec-ref bnds 1) mn) 1))
                     (ranges (make-worker-ranges nc w 0 nil))
                     (p1-list (pmap (lambda ((rg (pair i64 i64))) -> f64-vec
-                                     (p3-dense-chunks-pos chs (car rg) (cdr rg) key-c amt-c mn
+                                     (p3-dense-chunks-pos chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mn
                                                           (s/dw-make-f64-vec-mut span 0.0)))
                                    ranges))
                     (p1s (s/dw-pvec-from-list p1-list))
                     (nw (pvec-len p1s))
                     (sranges (make-worker-ranges span w 0 nil))
                     (p2-topks (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
-                                      (p3-dense-pos-slice-topn p1s nw mn (car srg) (cdr srg) k))
+                                      (p3-dense-pos-slice-topn p1s (fx+ nw 0) mn (fx+ (car srg) 0) (fx+ (cdr srg) 0) k))
                                     sranges)))
                (ea/dw-topn-i64-f64 (flatten-kv-lists p2-topks nil) k)))
             ((and (fx> nc 0) (vec-ref bnds 2))
              (let* ((mn (vec-ref bnds 0))
-                    (span (+ (- (vec-ref bnds 1) mn) 1))
+                    (span (fx+ (- (vec-ref bnds 1) mn) 1))
                     (ranges (make-worker-ranges nc w 0 nil))
                     (p1-list (pmap (lambda ((rg (pair i64 i64))) -> (pair f64-vec u8-vec)
-                                     (p3-dense-chunks chs (car rg) (cdr rg) key-c amt-c mn
+                                     (p3-dense-chunks chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mn
                                                       (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))
                                    ranges))
                     (p1s (s/dw-pvec-from-list p1-list))
                     (nw (pvec-len p1s))
                     (sranges (make-worker-ranges span w 0 nil))
                     (p2-topks (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
-                                      (let* ((lo (car srg))
-                                             (hi (cdr srg))
+                                      (let* ((lo (fx+ (car srg) 0))
+                                             (hi (fx+ (cdr srg) 0))
                                              (slen (fx- hi lo))
-                                             (mpr (p3-dense-merge-workers p1s 0 nw lo slen
+                                             (mpr (p3-dense-merge-workers p1s 0 (fx+ nw 0) lo slen
                                                                           (s/dw-make-f64-vec-mut slen 0.0)
                                                                           (u8-vec-make slen 0))))
                                         (ea/dw-dense-topn-i64-f64 (car mpr) (cdr mpr) (+ mn lo) 0 slen k)))
@@ -797,9 +727,9 @@
                     (slots2 32768) (mask2 (fx- slots2 1)) (ml2 (fx/ (fx* slots2 7) 10))
                     (ranges (make-worker-ranges nc w 0 nil))
                     (p1-list (pmap (lambda ((rg (pair i64 i64))) -> (tuple i64-vec f64-vec u8-vec bool)
-                                     (p3-phase1-chunks seed chs (car rg) (cdr rg) key-c amt-c mask1 ml1
+                                     (p3-phase1-chunks seed chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mask1 ml1
                                                        (i64-vec-make slots1 0) (s/dw-make-f64-vec-mut slots1 0.0)
-                                                       (u8-vec-make slots1 0) 0))
+                                                       (u8-vec-make slots1 0) 0 tnm))
                                    ranges)))
                (if (not (p3-all-p1-ok p1-list))
                  (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k)
@@ -807,7 +737,7 @@
                         (nw (pvec-len p1-hts))
                         (pids (_cu/iota 0 w nil))
                         (p2-res (pmap (lambda ((pid i64)) -> (pair bool (list (pair i64 f64)))
-                                        (let ((mht (p3-p2-workers seed p1-hts 0 nw slots1 pid w mask2 ml2
+                                        (let ((mht (p3-p2-workers seed p1-hts 0 (fx+ nw 0) slots1 (fx+ pid 0) w mask2 ml2
                                                                   (i64-vec-make slots2 0)
                                                                   (s/dw-make-f64-vec-mut slots2 0.0)
                                                                   (u8-vec-make slots2 0) 0)))
@@ -820,76 +750,8 @@
                      (ea/dw-topn-i64-f64 (flatten-p2-res p2-res nil) k)))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 5. Parallel Q4 Star-Schema Hash Join (NULL-Safe, seg-cap Checked, Wide-i64 Safe!)
+  ;; 5. Parallel Q4 Star-Schema Hash Join (Shares Build Loops With exec_join!)
   ;; ---------------------------------------------------------------------------
-
-  ;; Count qualifying build rows (non-NULL uid/seg/tier && tier >= min_tier).
-  (def- pq4-count-qual-row ((uk-bm (? i64-vec)) (us-bm (? i64-vec)) (ut i32-vec) (ut-bm (? i64-vec))
-                            (min-tier i64) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx>= i n) acc)
-      ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i) (fx>= (i32-vec-ref ut i) min-tier))
-       (pq4-count-qual-row uk-bm us-bm ut ut-bm min-tier (fx+ i 1) n (fx+ acc 1)))
-      (t (pq4-count-qual-row uk-bm us-bm ut ut-bm min-tier (fx+ i 1) n acc))))
-
-  ;; Count qualifying build rows across users chunks.
-  (def- pq4-count-qual-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (acc i64)) -> i64
-    (if (fx>= ci nc)
-      acc
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (tc (pvec-ref cols u-t))
-             (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
-        (pq4-count-qual-all chs (fx+ ci 1) nc u-k u-s u-t min-tier
-                            (pq4-count-qual-row (c/dw-col-valid (pvec-ref cols u-k))
-                                                (c/dw-col-valid (pvec-ref cols u-s))
-                                                ut (c/dw-col-valid tc) min-tier 0 (c/dwchunk-rows ch) acc)))))
-
-  ;; Self-tail-recursive users build row step honoring ALL 3 validity bitmaps (uses bounded p3-probe-slot)!
-  (def- pq4-build-row ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                       (u-k i64) (u-s i64) (u-t i64) (min-tier i64)
-                       (uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
-                       (ut i32-vec) (ut-bm (? i64-vec)) (i i64) (n i64) (mask i64)
-                       (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec) (mn i64) (mx i64) (bcnt i64))
-                       -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
-    (cond
-      ((fx>= i n)
-       (pq4-build-all seed chs (fx+ ci 1) nc u-k u-s u-t min-tier mask bkeys bsegs bused mn mx bcnt))
-      ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i)
-            (fx>= (i32-vec-ref ut i) min-tier))
-       (let* ((uid (i64-vec-ref uk i))
-              (seg (i32-vec-ref us i))
-              (s0 (fxand (s/dw-fast-hash-i64 seed uid) mask))
-              (sl (if (or (fx= (u8-vec-ref bused s0) 0) (fx= (i64-vec-ref bkeys s0) uid))
-                    s0
-                    (p3-probe-slot bkeys bused uid (fxand (fx+ s0 1) mask) mask 1))))
-         (if (fx< sl 0)
-           (vec bkeys bsegs bused mn mx bcnt)
-           (let* (((bk1 !i64-vec) (i64-vec-set bkeys sl uid))
-                  ((bs1 !i32-vec) (i32-vec-set bsegs sl seg))
-                  ((bu1 !u8-vec) (u8-vec-set bused sl 1))
-                  (mn2 (cond ((fx= bcnt 0) uid) ((< uid mn) uid) (t mn)))
-                  (mx2 (cond ((fx= bcnt 0) uid) ((> uid mx) uid) (t mx))))
-             (pq4-build-row seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask bk1 bs1 bu1 mn2 mx2 (fx+ bcnt 1))))))
-      (t
-       (pq4-build-row seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask bkeys bsegs bused mn mx bcnt))))
-
-  ;; Chunk step for users build.
-  (def- pq4-build-all ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                       (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (mask i64)
-                       (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec) (mn i64) (mx i64) (bcnt i64))
-                       -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
-    (if (fx>= ci nc)
-      (vec bkeys bsegs bused mn mx bcnt)
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (kc (pvec-ref cols u-k)) (sc (pvec-ref cols u-s)) (tc (pvec-ref cols u-t))
-             (uk (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (us (match sc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-             (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
-        (pq4-build-row seed chs ci nc u-k u-s u-t min-tier
-                       uk (c/dw-col-valid kc) us (c/dw-col-valid sc) ut (c/dw-col-valid tc)
-                       0 (c/dwchunk-rows ch) mask bkeys bsegs bused mn mx bcnt))))
 
   ;; Collect Q4 surviving (chunk . all-ts-ge-flag) pairs across stripes.
   (def- pq4-surviving-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
@@ -1001,68 +863,6 @@
           (pq4-probe-in ctx bkeys bused mask uidv 0 (c/dwchunk-rows ch) tc ts)
           (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
             (pq4-probe-bnd ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts))))))
-
-  ;; Check build-side [mn, mx] span across users stripes for parallel PerfectHashJoin (span <= 262144, 0 NULLs!).
-  (def- pq4-users-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (u-uid i64) (has bool) (mn i64) (mx i64))
-                         -> (tuple i64 i64 bool)
-    (if (fx>= si ns)
-      (vec mn mx (and has (<= (- mx mn) 262143)))
-      (match (pvec-ref (c/dwstripe-zones (pvec-ref stripes si)) u-uid)
-        ((c/IntZone zmn zmx znn znl _)
-         (cond
-           ((fx> znl 0) (vec 0 0 nil))
-           ((fx<= znn 0) (pq4-users-bounds stripes (fx+ si 1) ns u-uid has mn mx))
-           (t
-            (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn))
-                  (mx2 (if (or (not has) (> zmx mx)) zmx mx)))
-              (if (> (- mx2 mn2) 262143)
-                (vec 0 0 nil)
-                (pq4-users-bounds stripes (fx+ si 1) ns u-uid t mn2 mx2))))))
-        (_ (vec 0 0 nil)))))
-
-  ;; Build L2-resident PerfectHashJoin segment LUT honoring ALL 3 build validity bitmaps!
-  (def- pq4-dense-build-row ((uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
-                             (ut i32-vec) (ut-bm (? i64-vec)) (min-tier i64) (base i64) (seg-cap i64)
-                             (i i64) (n i64) (lut !i32-vec)) -> !i32-vec
-    (cond
-      ((fx>= i n) lut)
-      ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i)
-            (fx>= (i32-vec-ref ut i) min-tier))
-       (let* ((seg (i32-vec-ref us i))
-              (sv (if (and (fx>= seg 0) (fx< seg seg-cap)) seg -1)))
-         (pq4-dense-build-row uk uk-bm us us-bm ut ut-bm min-tier base seg-cap (fx+ i 1) n
-                              (i32-vec-set lut (- (i64-vec-ref uk i) base) sv))))
-      (t (pq4-dense-build-row uk uk-bm us us-bm ut ut-bm min-tier base seg-cap (fx+ i 1) n lut))))
-
-  ;; Null-free PerfectHashJoin LUT build row loop (all 3 build bitmaps absent: zero per-row validity calls).
-  (def- pq4-dense-build-nn ((uk i64-vec) (us i32-vec) (ut i32-vec) (min-tier i64) (base i64) (seg-cap i64)
-                            (i i64) (n i64) (lut !i32-vec)) -> !i32-vec
-    (cond
-      ((fx>= i n) lut)
-      ((fx>= (i32-vec-ref ut i) min-tier)
-       (let* ((seg (i32-vec-ref us i))
-              (sv (if (and (fx>= seg 0) (fx< seg seg-cap)) seg -1)))
-         (pq4-dense-build-nn uk us ut min-tier base seg-cap (fx+ i 1) n
-                             (i32-vec-set lut (- (i64-vec-ref uk i) base) sv))))
-      (t (pq4-dense-build-nn uk us ut min-tier base seg-cap (fx+ i 1) n lut))))
-
-  ;; Build PerfectHashJoin LUT across all users chunks.
-  (def- pq4-dense-build-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                             (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
-                             (lut !i32-vec)) -> i32-vec
-    (if (fx>= ci nc)
-      lut
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (kc (pvec-ref cols u-k)) (sc (pvec-ref cols u-s)) (tc (pvec-ref cols u-t))
-             (uk (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (us (match sc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-             (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-             (kbm (c/dw-col-valid kc)) (sbm (c/dw-col-valid sc)) (tbm (c/dw-col-valid tc))
-             ((lut1 !i32-vec) (if (and (null kbm) (null sbm) (null tbm))
-                                (pq4-dense-build-nn uk us ut min-tier base seg-cap 0 (c/dwchunk-rows ch) lut)
-                                (pq4-dense-build-row uk kbm us sbm ut tbm min-tier base seg-cap 0 (c/dwchunk-rows ch) lut))))
-        (pq4-dense-build-all chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap lut1))))
 
   ;; Compact context for parallel Q4 PerfectHashJoin worker (8 params in GPRs!).
   (struct ParQ4DenseCtx
@@ -1188,40 +988,41 @@
                             (min-tier i64) (t0 i64) (seg-cap i64) (threads i64))
                             -> (pair i64-vec f64-vec) (!actors)
     (let* ((w (clamp-workers threads))
+           (tnm (s/dwschema-name (c/dwtable-schema events)))
            (ust (c/dwtable-stripes users))
            (u-chs (all-table-chunks ust 0 (pvec-len ust) (pvec-empty)))
-           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (pq4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0)))
+           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (ej/dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm)))
            ;; The dense LUT path needs no qualifying-row pre-count: an all -1 LUT already yields zero groups.
-           (n-qual (if (vec-ref bnds 2) 1 (pq4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
+           (n-qual (if (vec-ref bnds 2) 1 (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
       (if (or (fx= n-qual 0) (fx<= seg-cap 0))
         (cons (i64-vec-make (if (fx> seg-cap 0) seg-cap 0) 0) (s/dw-make-f64-vec (if (fx> seg-cap 0) seg-cap 0) 0.0))
         (progn
           (if (vec-ref bnds 2)
             (let* ((base (vec-ref bnds 0))
                    (hi (vec-ref bnds 1))
-                   (span (+ (- hi base) 1))
-                   (lut (pq4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap
-                                             (i32-vec-make span -1)))
+                   (span (fx+ (- hi base) 1))
+                   (lut (ej/dw-q4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap
+                                                  (i32-vec-make span -1)))
                    (echs (pq4-dense-surviving (c/dwtable-stripes events) 0 (pvec-len (c/dwtable-stripes events))
                                               e-ts e-uid t0 base hi (pvec-empty)))
                    (nc (pvec-len echs)))
               (cond
                 ((fx= nc 0) (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0)))
                 ((fx= w 1)
-                 (pq4-dense-worker lut base span echs 0 nc e-ts e-uid e-amt t0
+                 (pq4-dense-worker lut base span echs 0 (fx+ nc 0) e-ts e-uid e-amt t0
                                    (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
                 (t
                  (let* ((ranges (make-worker-ranges nc w 0 nil))
                         (res-ps (pmap (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
-                                        (pq4-dense-worker lut base span echs (car rg) (cdr rg) e-ts e-uid e-amt t0
+                                        (pq4-dense-worker lut base span echs (fx+ (car rg) 0) (fx+ (cdr rg) 0) e-ts e-uid e-amt t0
                                                           (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
                                       ranges)))
                    (fold-q2-workers res-ps seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))))
             (let* ((ht-sz (_cu/next-pow2-2 (fx* (if (fx< n-qual 32) 32 n-qual) 2) 64))
                    (mask (fx- ht-sz 1))
                    (seed (s/dwexecconfig-hash-seed cfg))
-                   (built (pq4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
-                                         (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
+                   (built (ej/dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
+                                              (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
                    (bkeys (vec-ref built 0))
                    (bsegs (vec-ref built 1))
                    (bused (vec-ref built 2))
@@ -1233,12 +1034,12 @@
               (cond
                 ((fx= nc 0) (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0)))
                 ((fx= w 1)
-                 (pq4-worker seed bkeys bsegs bused mask mn mx echs 0 nc e-ts e-uid e-amt t0 seg-cap
+                 (pq4-worker seed bkeys bsegs bused mask mn mx echs 0 (fx+ nc 0) e-ts e-uid e-amt t0 seg-cap
                              (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
                 (t
                  (let* ((ranges (make-worker-ranges nc w 0 nil))
                         (res-ps (pmap (lambda ((rg (pair i64 i64))) -> (pair i64-vec f64-vec)
-                                        (pq4-worker seed bkeys bsegs bused mask mn mx echs (car rg) (cdr rg)
+                                        (pq4-worker seed bkeys bsegs bused mask mn mx echs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
                                                     e-ts e-uid e-amt t0 seg-cap
                                                     (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
                                       ranges)))
