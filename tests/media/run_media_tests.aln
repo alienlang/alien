@@ -718,7 +718,8 @@
                   (append (dir-files "bench/media/c" ".c")
                     (append (dir-files "bench/media/c" ".h")
                       (append (dir-files "bench/verify/media" ".aln") (dir-files "tests/media" ".aln"))))))
-         (bad (cap-loop files "")))
+         (st-err (size-caps-scanner-selftest))
+         (bad (if (fx> (len st-err) 0) st-err (cap-loop files ""))))
     (if (fx= (len bad) 0)
       (progn (print (cat "[PASS] media size caps: " (str (length files)) " files within 2,000 lines, every definition within 150")) 0)
       (progn (print (cat "[FAIL] media size caps: " bad)) 1))))
@@ -744,18 +745,47 @@
 
 ;; True iff byte b is Alien whitespace or form delimiter following a keyword token.
 (def- tok-delim? ((b i64)) -> bool
-  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59)))
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44)))
 
-;; True iff src at index p (right after '(') starts with exact keyword kw followed by a delimiter.
+;; Advances past whitespace and ';...\n' line comments starting at index p.
+(def- skip-ws-cmt ((src str) (p i64) (n i64) (in-c bool)) -> i64
+  (if (fx>= p n)
+    p
+    (let ((b (byte src p)))
+      (cond
+        (in-c (skip-ws-cmt src (fx+ p 1) n (not (fx= b 10))))
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-cmt src (fx+ p 1) n nil))
+        ((fx= b 59) (skip-ws-cmt src (fx+ p 1) n t))
+        (t p)))))
+
+;; Lowercases an ASCII byte (A-Z -> a-z).
+(def- ascii-lower-byte ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; True iff src at index p matches lowercase keyword kw (of length k) under ASCII case folding.
+(def- kw-ci-match? ((src str) (p i64) (kw str) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((fx= (ascii-lower-byte (byte src (fx+ p i))) (byte kw i))
+     (kw-ci-match? src p kw (fx+ i 1) k))
+    (t nil)))
+
+;; True iff src at index p (after '(' + ws/comments) starts with ASCII case-folded keyword kw followed by a delimiter.
 (def- kw-at? ((src str) (p i64) (n i64) (kw str)) -> bool
   (let ((k (len kw)))
-    (and (fx<= (fx+ p k) n) (string-eq-at src p kw)
+    (and (fx<= (fx+ p k) n) (kw-ci-match? src p kw 0 k)
          (or (fx= (fx+ p k) n) (tok-delim? (byte src (fx+ p k)))))))
 
 ;; True iff src at index p (right after '(') begins a definition keyword (def, def-, defun, defun-local, defmacro).
 (def- def-kw-at? ((src str) (p i64) (n i64)) -> bool
-  (or (kw-at? src p n "def") (kw-at? src p n "def-") (kw-at? src p n "defun")
-      (kw-at? src p n "defun-local") (kw-at? src p n "defmacro")))
+  (let ((q (skip-ws-cmt src p n nil)))
+    (or (kw-at? src q n "def") (kw-at? src q n "def-") (kw-at? src q n "defun")
+        (kw-at? src q n "defun-local") (kw-at? src q n "defmacro"))))
+
+;; True iff '|' at index i starts a quoted symbol token (after BOF, delimiter, ',@', or end of a quoted token).
+(def- bar-open? ((src str) (i i64) (le i64)) -> bool
+  (or (fx= i 0) (fx= i le) (tok-delim? (byte src (fx- i 1)))
+      (and (fx>= i 2) (fx= (byte src (fx- i 1)) 64) (fx= (byte src (fx- i 2)) 44))))
 
 ;; Extracts up to 40 chars of a definition header starting at pos (stopping at newline) for error reporting.
 (def- def-snippet ((src str) (pos i64) (n i64) (i i64)) -> str
@@ -764,36 +794,95 @@
     (def-snippet src pos n (fx+ i 1))))
 
 ;; Single-pass paren-depth scanner returning "" when every top-level/module/impl definition in src is <= 150 lines.
-(def- longest-def-scan ((src str) (i i64) (n i64) (line i64) (depth i64) (in-str bool) (esc bool)
-                         (in-cmt bool) (d-start i64) (d-depth i64) (d-name str)) -> str
+;; delim is 0 outside quoted tokens, 34 inside "..." strings, and 124 inside |...| quoted symbols.
+(def- longest-def-scan ((src str) (i i64) (n i64) (line i64) (depth i64) (delim i64) (esc bool)
+                         (in-cmt bool) (le i64) (d-start i64) (d-depth i64) (d-name str)) -> str
   (if (fx>= i n)
     (if (and (fx>= d-start 0) (fx> (fx- line d-start) 149))
       (cat d-name " spans " (str (fx+ 1 (fx- line d-start))) " lines")
       "")
     (let ((b (byte src i)))
       (cond
-        (in-cmt (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth nil nil (not (fx= b 10)) d-start d-depth d-name))
-        (in-str (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth (if esc t (not (fx= b 34))) (and (not esc) (fx= b 92)) nil d-start d-depth d-name))
-        ((fx= b 59) (longest-def-scan src (fx+ i 1) n line depth nil nil t d-start d-depth d-name))
-        ((fx= b 34) (longest-def-scan src (fx+ i 1) n line depth t nil nil d-start d-depth d-name))
-        ((fx= b 10) (longest-def-scan src (fx+ i 1) n (fx+ line 1) depth nil nil nil d-start d-depth d-name))
+        (in-cmt (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth 0 nil (not (fx= b 10)) le d-start d-depth d-name))
+        ((not (fx= delim 0))
+         (let ((closed (and (not esc) (fx= b delim))))
+           (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth
+                             (if closed 0 delim) (and (not esc) (fx= b 92)) nil (if closed (fx+ i 1) le) d-start d-depth d-name)))
+        ((fx= b 59) (longest-def-scan src (fx+ i 1) n line depth 0 nil t le d-start d-depth d-name))
+        ((fx= b 34) (longest-def-scan src (fx+ i 1) n line depth 34 nil nil le d-start d-depth d-name))
+        ((and (fx= b 124) (bar-open? src i le)) (longest-def-scan src (fx+ i 1) n line depth 124 nil nil le d-start d-depth d-name))
+        ((fx= b 10) (longest-def-scan src (fx+ i 1) n (fx+ line 1) depth 0 nil nil le d-start d-depth d-name))
         ((fx= b 40)
          (if (and (fx< d-start 0) (fx<= depth 2) (def-kw-at? src (fx+ i 1) n))
-           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) nil nil nil line depth (def-snippet src i n i))
-           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) nil nil nil d-start d-depth d-name)))
+           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le line depth (def-snippet src i n i))
+           (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le d-start d-depth d-name)))
         ((fx= b 41)
-         (let ((nd (fx- depth 1)))
+         (let ((nd (if (fx> depth 0) (fx- depth 1) 0)))
            (if (and (fx>= d-start 0) (fx= nd d-depth))
              (let ((span (fx+ 1 (fx- line d-start))))
                (if (fx> span 150)
                  (cat d-name " spans " (str span) " lines")
-                 (longest-def-scan src (fx+ i 1) n line nd nil nil nil -1 -1 "")))
-             (longest-def-scan src (fx+ i 1) n line nd nil nil nil d-start d-depth d-name))))
-        (t (longest-def-scan src (fx+ i 1) n line depth nil nil nil d-start d-depth d-name))))))
+                 (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le -1 -1 "")))
+             (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le d-start d-depth d-name))))
+        (t (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le d-start d-depth d-name))))))
 
 ;; "" when every top-level, module-level, or impl-level definition in src is at most 150 lines long, else which one exceeds it.
 (def- longest-def-src ((src str)) -> str
-  (longest-def-scan src 0 (len src) 1 0 nil nil nil -1 -1 ""))
+  (longest-def-scan src 0 (len src) 1 0 0 nil nil -1 -1 -1 ""))
+
+;; Builds n lines of dummy body text for size-caps scanner self-testing.
+(def- rep-body-lines ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-body-lines (fx- n 1) (cat acc "\n  1"))))
+
+;; Verifies longest-def-src handles |...| symbols, reader macros, escapes, multiline strings/bars, mid-token bars,
+;; whitespace/comments after '(', unmatched ')', and ASCII case-folded definition keywords.
+(def- size-caps-scanner-selftest () -> str
+  (let* ((pad (rep-body-lines 155 ""))
+         (s-bar (cat "(def big ()\n  '|)|\n" pad "\n)"))
+         (s-qbar (cat "(def big ()\n  '|\"|\n" pad "\n)"))
+         (s-esc (cat "(def big ()\n  \"\\\")\"\n" pad "\n)"))
+         (s-bt (cat "(def big ()\n  `|)|\n" pad "\n)"))
+         (s-cm (cat "(def big ()\n  `,|)|\n" pad "\n)"))
+         (s-ca (cat "(def big ()\n  `,@|)|\n" pad "\n)"))
+         (s-adj (cat "(def big ()\n  '|a||)|\n" pad "\n)"))
+         (s-ws (cat "(  def big ()\n" pad "\n)"))
+         (s-nl (cat "(\ndef big ()\n" pad "\n)"))
+         (s-tab (cat "(\tdef big ()\n" pad "\n)"))
+         (s-cmt (cat "(; cmt\n  def big ()\n" pad "\n)"))
+         (s-mstr (cat "(def big ()\n  \"" pad "\"\n)"))
+         (s-mbar (cat "(def big ()\n  '|" pad "|\n)"))
+         (s-ci1 (cat "(Def big ()\n" pad "\n)"))
+         (s-ci2 (cat "(DEFUN big ()\n" pad "\n)"))
+         (s-ci3 (cat "(DEFMACRO big ()\n" pad "\n)"))
+         (s-ci4 (cat "(DEF- big ()\n" pad "\n)"))
+         (s-ci5 (cat "(module m\n  (Def big ()\n" pad "\n))"))
+         (s-unm (cat ")\n(a (b (c (def inner ()\n" pad "\n))))"))
+         (s-mid-ok (cat "(def ok () \"x\" a|b)\n" pad "\n"))
+         (s-mid-big (cat "\"x\" a|b\n(def big ()\n" pad "\n)"))
+         (s-ok (cat "(def ok1 () '|(|)\n(def ok2 () \"\\\"\")\n")))
+    (cond
+      ((fx= (len (longest-def-src s-bar)) 0) "scanner self-test failed: |)| closed >150-line def")
+      ((fx= (len (longest-def-src s-qbar)) 0) "scanner self-test failed: |\"| corrupted >150-line def")
+      ((fx= (len (longest-def-src s-esc)) 0) "scanner self-test failed: escaped quote closed >150-line def")
+      ((fx= (len (longest-def-src s-bt)) 0) "scanner self-test failed: backquote |)| closed >150-line def")
+      ((fx= (len (longest-def-src s-cm)) 0) "scanner self-test failed: comma |)| closed >150-line def")
+      ((fx= (len (longest-def-src s-ca)) 0) "scanner self-test failed: unquote-splicing ,@|)| closed >150-line def")
+      ((fx= (len (longest-def-src s-adj)) 0) "scanner self-test failed: adjacent |a||)| closed >150-line def")
+      ((fx= (len (longest-def-src s-ws)) 0) "scanner self-test failed: missed '(  def' >150-line def")
+      ((fx= (len (longest-def-src s-nl)) 0) "scanner self-test failed: missed '(\\ndef' >150-line def")
+      ((fx= (len (longest-def-src s-tab)) 0) "scanner self-test failed: missed '(\\tdef' >150-line def")
+      ((fx= (len (longest-def-src s-cmt)) 0) "scanner self-test failed: missed '(; cmt\\n def' >150-line def")
+      ((fx= (len (longest-def-src s-mstr)) 0) "scanner self-test failed: missed >150-line multiline string def")
+      ((fx= (len (longest-def-src s-mbar)) 0) "scanner self-test failed: missed >150-line multiline bar def")
+      ((or (fx= (len (longest-def-src s-ci1)) 0) (fx= (len (longest-def-src s-ci2)) 0)
+           (fx= (len (longest-def-src s-ci3)) 0) (fx= (len (longest-def-src s-ci4)) 0)
+           (fx= (len (longest-def-src s-ci5)) 0))
+       "scanner self-test failed: missed case-folded >150-line def keyword")
+      ((fx> (len (longest-def-src s-unm)) 0) "scanner self-test failed: unmatched ')' drove depth negative")
+      ((fx> (len (longest-def-src s-mid-ok)) 0) "scanner self-test failed: mid-token a|b opened a bar")
+      ((fx= (len (longest-def-src s-mid-big)) 0) "scanner self-test failed: mid-token a|b hid >150-line def")
+      ((fx> (len (longest-def-src s-ok)) 0) "scanner self-test failed: false positive on |(| / escaped quote")
+      (t ""))))
 
 ;; The golden set's own files besides its manifest rows.
 (def- golden-own () -> (list str) (list "README.md" "golden.manifest" "yuv_golden.manifest" "nv21_64x48.yuv"))
@@ -868,7 +957,7 @@
       (cond
         ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=104")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=97")))
+        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=108")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
         (t (let ((k (+ (child-skips r) (child-skips st))))
              (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))
