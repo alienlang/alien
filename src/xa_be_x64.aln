@@ -302,6 +302,32 @@
       (cat "ymm" (str xid))
       (error (cat "x64 SIMD: 256-bit vector not register-resident at a block edge: " (format-sexp loc))))))
 
+;; Parse a 512-bit "zmmN" edge-copy location name (tagged by `xa-be-x64-zmm-loc` for 64-byte vector vregs) to its id, or -1.
+(def xa-be-x64-zmm-id (rname)
+  (if (not (stringp rname))
+    -1
+    (let ((n (len rname)))
+      (cond
+        ((and (fx= n 4) (fx= (at rname 0) 122) (fx= (at rname 1) 109) (fx= (at rname 2) 109))
+         (let ((c3 (at rname 3))) (if (and (fx>= c3 48) (fx<= c3 57)) (fx- c3 48) -1)))
+        ((and (fx= n 5) (fx= (at rname 0) 122) (fx= (at rname 1) 109) (fx= (at rname 2) 109) (fx= (at rname 3) 49))
+         (let ((c4 (at rname 4))) (if (and (fx>= c4 48) (fx<= c4 53)) (fx+ 10 (fx- c4 48)) -1)))
+        (t -1)))))
+
+;; Retag an XMM register location of a 64-byte vector vreg as "zmmN" so parallel copies move all 512 bits; fails closed if spilled.
+(def xa-be-x64-zmm-loc (loc)
+  (let ((xid (xa-be-x64-xmm-id loc)))
+    (if (fx>= xid 0)
+      (cat "zmm" (str xid))
+      (error (cat "x64 SIMD: 512-bit vector not register-resident at a block edge: " (format-sexp loc))))))
+
+;; True when any value name in `ns` has a 64-byte (512-bit ZMM) vector type in `valtbl`.
+(def- xa-be-x64-has-zmm-loop (ns valtbl)
+  (cond
+    ((null ns) nil)
+    ((fx>= (xa-be-x64-v-bytes (xa-air-v-val-type (car ns) valtbl)) 64) t)
+    (t (xa-be-x64-has-zmm-loop (cdr ns) valtbl))))
+
 ;; Frame descriptor:
 ;; (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ;;      stage-start saved-roots-regs saved-raw-offs raw-off-map
@@ -429,7 +455,7 @@
     (let* ((vr (vec-ref vregs i))
            (simd-p (equal (xa-air-ra-vreg-rep vr) "simd"))
            (loc (if loc-vec (vec-ref loc-vec i) (get loc-map (xa-air-ra-vreg-id vr))))
-           (xid (if (stringp loc) (let ((x (xa-be-x64-xmm-id loc))) (if (fx>= x 0) x (xa-be-x64-ymm-id loc))) -1))
+           (xid (if (stringp loc) (let ((x (xa-be-x64-xmm-id loc))) (if (fx>= x 0) x (let ((y (xa-be-x64-ymm-id loc))) (if (fx>= y 0) y (xa-be-x64-zmm-id loc))))) -1))
            (xm1 (if (fx>= xid 8) (fxor xmask (fxshl 1 (fx+ xid 8))) xmask)))
       (if (xa-air-ra-raw-slot-p loc)
         (let* ((sidx (nth 1 loc))
@@ -530,9 +556,9 @@
     ((let ((d (nth 1 (car movs)))
            (s (nth 2 (car movs))))
        (or (and (pairp d) (or (eq (car d) 'scratch-slot) (eq (car d) 'fp-tmp) (eq (car d) 'fp-tmp2)
-                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2) (eq (car d) 'ymm-tmp)))
+                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2) (eq (car d) 'ymm-tmp) (eq (car d) 'zmm-tmp)))
            (and (pairp s) (or (eq (car s) 'scratch-slot) (eq (car s) 'fp-tmp) (eq (car s) 'fp-tmp2)
-                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2) (eq (car s) 'ymm-tmp)))))
+                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2) (eq (car s) 'ymm-tmp) (eq (car s) 'zmm-tmp)))))
      t)
     (t (xa-be-x64-movs-need-tmp-p (cdr movs)))))
 
@@ -831,21 +857,23 @@
          ;; Optional 8B profile entry timestamp slot
          (prof-off (if (null prof-fid) 0 (fx- 0 (fx+ pos-after-8 8))))
          (pos-after-prof (if (null prof-fid) pos-after-8 (fx+ pos-after-8 8)))
-         ;; 4 disjoint 16B-aligned scratch regions (64B total): tmp0, tmp1, tmp2, tmp3
+         ;; 4 disjoint 16B-aligned scratch regions (64B normally; 112B when ZMM is present so tmp3 holds a disjoint 64B zmm-tmp).
+         (has-zmm (and has-simd (mapp valtbl) (xa-be-x64-has-zmm-loop (map-keys valtbl) valtbl)))
+         (tmp-sz (if has-zmm 112 64))
          (tmp-base (xa-be-x64-align-up pos-after-prof 16))
          (tmp0-off (fx- 0 (fx+ tmp-base 16)))
          (tmp1-off (fx- 0 (fx+ tmp-base 32)))
          (tmp2-off (fx- 0 (fx+ tmp-base 48)))
-         (tmp3-off (fx- 0 (fx+ tmp-base 64)))
+         (tmp3-off (fx- 0 (fx+ tmp-base tmp-sz)))
          ;; Stack-allocated raw scratch buffers (l.alloca) below tmp0..tmp3, 16B aligned
-         (alloca-start-pos (xa-be-x64-align-up (fx+ tmp-base 64) 16))
+         (alloca-start-pos (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16))
          (alloca-end-pos (xa-be-x64-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
          (alloca-base-rbp-off (if has-alloca (fx- 0 alloca-end-pos) 0))
          (total-below
            (cond
              (frameless-p 0)
              (has-alloca (fx+ alloca-end-pos t2-out))
-             (t (fx+ (xa-be-x64-align-up (fx+ tmp-base 64) 16) t2-out))))
+             (t (fx+ (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16) t2-out))))
          (raw-sub (if frameless-p 0 (fx- total-below top-used)))
          (xloc-v (xa-be-x64-build-xloc-vec vregs (fx- nv 1) (vec-ref rscan 2) rmap1 tmp0-off tmp1-off nil))
          (xloc-map (if (null xloc-v) (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map)) xloc-v))
@@ -866,7 +894,9 @@
            (if (fx>= xid 0)
              (cons 'xmm xid)
              (let ((yid (xa-be-x64-ymm-id loc)))
-               (if (fx>= yid 0) (cons 'ymm yid) (error (cat "Unknown x64 register: " loc)))))))))
+               (if (fx>= yid 0) (cons 'ymm yid)
+                 (let ((zid (xa-be-x64-zmm-id loc)))
+                   (if (fx>= zid 0) (cons 'zmm zid) (error (cat "Unknown x64 register: " loc)))))))))))
     ((pairp loc)
      (let ((tag (car loc)))
        (cond
@@ -884,8 +914,12 @@
          ((eq tag 'fp-tmp2) (cons 'mem-16tmp (xa-be-x64-fr-tmp1 fr)))
          ((eq tag 'simd-tmp) (cons 'mem-simd (xa-be-x64-fr-tmp0 fr)))
          ((eq tag 'simd-tmp2) (cons 'mem-simd (xa-be-x64-fr-tmp1 fr)))
-         ;; 32-byte parallel-copy cycle temp spanning the contiguous tmp3..tmp2 scratch (disjoint from tmp0/tmp1).
+         ;; 32/64-byte parallel-copy cycle temps anchored at tmp3 (disjoint from tmp0/tmp1/tmp2; fail closed if <64B reserved).
          ((eq tag 'ymm-tmp) (cons 'mem-ymm (xa-be-x64-fr-tmp3 fr)))
+         ((eq tag 'zmm-tmp)
+          (if (fx< (fx- (xa-be-x64-fr-tmp2 fr) (xa-be-x64-fr-tmp3 fr)) 64)
+            (error "x64 frame: zmm-tmp requires 64B tmp3 slot (missing valtbl ZMM reservation)")
+            (cons 'mem-zmm (xa-be-x64-fr-tmp3 fr))))
          (t (error (cat "Unsupported loc: " (format-sexp loc)))))))
     (t (error (cat "Invalid loc: " (format-sexp loc))))))
 
@@ -1272,7 +1306,7 @@
         (val (if (pairp xloc) (cdr xloc) nil)))
     (cond
       ((eq tag 'gpr) (if (fx= val reg) st (xa-be-x64-emit (list 1 reg val) st)))
-      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp) (eq tag 'mem-ymm))
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp) (eq tag 'mem-ymm) (eq tag 'mem-zmm))
        (xa-be-x64-emit (list 2 reg 5 val) st))
       ((eq tag 'xmm) (xa-be-x64-emit (list 80 reg val) st))
       ((null tag) st)
@@ -1285,7 +1319,7 @@
         (val (if (pairp xloc) (cdr xloc) nil)))
     (cond
       ((eq tag 'gpr) (if (fx= val reg) st (xa-be-x64-emit (list 1 val reg) st)))
-      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp) (eq tag 'mem-ymm))
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp) (eq tag 'mem-ymm) (eq tag 'mem-zmm))
        (xa-be-x64-emit (list 3 5 val reg) st))
       ((eq tag 'xmm) (xa-be-x64-emit (list 79 val reg) st))
       ((null tag) st)
@@ -1305,8 +1339,8 @@
       ((eq tag 'mem) (xa-be-x64-emit (list 95 xreg 5 val) st))
       ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp)) (xa-be-x64-emit (list 97 xreg 5 val) st))
       ((eq tag 'gpr) (xa-be-x64-emit (list 79 xreg val) st))
-      ((or (eq tag 'ymm) (eq tag 'mem-ymm))
-       (error (cat "x64 SIMD: 128-bit load from a 256-bit location " (format-sexp xloc))))
+      ((or (eq tag 'ymm) (eq tag 'mem-ymm) (eq tag 'zmm) (eq tag 'mem-zmm))
+       (error (cat "x64 SIMD: 128-bit load from a wide location " (format-sexp xloc))))
       (t st))))
 
 ;; Construct a width-appropriate XMM save instruction (movups if SIMD is active, else movsd).
@@ -1359,20 +1393,20 @@
       ((eq tag 'mem) (xa-be-x64-emit (list 96 5 val xreg) st))
       ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp)) (xa-be-x64-emit (list 98 5 val xreg) st))
       ((eq tag 'gpr) (xa-be-x64-emit (list 80 val xreg) st))
-      ((or (eq tag 'ymm) (eq tag 'mem-ymm))
-       (error (cat "x64 SIMD: 128-bit store to a 256-bit location " (format-sexp xloc))))
+      ((or (eq tag 'ymm) (eq tag 'mem-ymm) (eq tag 'zmm) (eq tag 'mem-zmm))
+       (error (cat "x64 SIMD: 128-bit store to a wide location " (format-sexp xloc))))
       (t st))))
 
-;; Narrow a widened 256-bit location to its 128-bit view: `ymm` -> `xmm` register, `mem-ymm` temp -> `mem-simd`.
+;; Narrow a widened 256/512-bit location to its 128-bit view: `ymm`/`zmm` -> `xmm`, `mem-ymm`/`mem-zmm` -> `mem-simd`.
 (def- xa-be-x64-narrow-xloc (xloc)
   (cond
-    ((eq (car xloc) 'ymm) (cons 'xmm (cdr xloc)))
-    ((eq (car xloc) 'mem-ymm) (cons 'mem-simd (cdr xloc)))
+    ((or (eq (car xloc) 'ymm) (eq (car xloc) 'zmm)) (cons 'xmm (cdr xloc)))
+    ((or (eq (car xloc) 'mem-ymm) (eq (car xloc) 'mem-zmm)) (cons 'mem-simd (cdr xloc)))
     (t xloc)))
 
 ;; Emit a move between any two resolved x86-64 locations, routing mem-to-mem copies through
-;; unallocated scratch r11 (two 8-byte moves for 16-byte SIMD slots). 256-bit `ymm` registers move to each other
-;; (`vmovapd`) and to the 32-byte `mem-ymm` cycle temp (`vmovupd`); any other `ymm`/`mem-ymm` move is narrowed.
+;; unallocated scratch r11 (two 8-byte moves for 16-byte SIMD slots). 256-bit `ymm` and 512-bit `zmm` registers move to
+;; each other (`vmovapd`) and to their 32/64-byte cycle temps (`vmovupd`); any other wide move is narrowed to XMM width.
 (def xa-be-x64-mov-xloc (dst-xloc src-xloc fr st)
   (if (equal dst-xloc src-xloc)
     st
@@ -1381,6 +1415,13 @@
           (s-t (car src-xloc))
           (sv (cdr src-xloc)))
       (cond
+        ((or (eq dt 'zmm) (eq s-t 'zmm) (eq dt 'mem-zmm) (eq s-t 'mem-zmm))
+         (cond
+           ((and (eq dt 'zmm) (eq s-t 'zmm)) (xa-be-x64-emit (list 295 dv sv) st))
+           ((and (eq dt 'zmm) (eq s-t 'mem-zmm)) (xa-be-x64-emit (list 291 dv 5 sv) st))
+           ((and (eq dt 'mem-zmm) (eq s-t 'zmm)) (xa-be-x64-emit (list 292 5 dv sv) st))
+           ((and (eq dt 'mem-zmm) (eq s-t 'mem-zmm)) (error "x64 SIMD: 512-bit cycle temp copied onto itself"))
+           (t (xa-be-x64-mov-xloc (xa-be-x64-narrow-xloc dst-xloc) (xa-be-x64-narrow-xloc src-xloc) fr st))))
         ((or (eq dt 'ymm) (eq s-t 'ymm) (eq dt 'mem-ymm) (eq s-t 'mem-ymm))
          (cond
            ((and (eq dt 'ymm) (eq s-t 'ymm)) (xa-be-x64-emit (list 164 dv sv) st))

@@ -2898,24 +2898,26 @@
         ((xa-air-dual-str-mem-p (car ps) qs) (xa-air-opt-lv-non-noov-sub-p (cdr ps) qs))
         (t nil)))
 
-;; Build 512-bit AVX-512 8-wide `f64` tier `(list sel512-nm blks vh8-nm taken)` for elementwise/clamp maps (`emit-map-dual`).
+;; Build 512-bit AVX-512 8-wide `f64` or 16-wide `f32` tier `(list sel512-nm blks vh8-nm taken)` for elementwise/clamp maps (`emit-map-dual`).
 (def xa-air-opt-lv-map-avx512 (fx lp iv spec dk l4 scv mdst msrcs vh-args sel256-nm taken)
-  (let* ((nm (xa-air-opt-lv-avx512-names lp fx taken))
+  (let* ((w512 (if (equal (vec-ref spec 0) "f32") 16 8)) (half (fxshr w512 1))
+         (nm (xa-air-opt-lv-avx512-names lp fx taken))
          (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref nm 5)) fx))
-         (l8 (xa-air-opt-loop-emit2 (cdr b0) "lv_v8" "i64" "lv_o8" "b1" "l.sub.ovf" (list l4 (list 'imm-i (fx* 4 (vec-ref iv 5)))) fx))
+         (l8 (xa-air-opt-loop-emit2 (cdr b0) "lv_v8" "i64" "lv_o8" "b1" "l.sub.ovf" (list l4 (list 'imm-i (fx* half (vec-ref iv 5)))) fx))
          (nf (xa-air-opt-lv-u-noflags (list (nth 1 l8)) (nth 2 l8) fx nil))
          (c8 (xa-air-opt-loop-emit (cdr nf) "lv_c8" "b1" "l.le" (list (car b0) (nth 0 l8)) fx))
          (ok (xa-air-opt-loop-all (cons (car c8) (car nf)) (cdr c8) fx))
          (chk (xa-air-mk-blk -1 (vec-ref nm 1) nil (xa-air-list-to-vec (reverse (vec-ref (cdr ok) 0)))
                 (xa-air-mk-term "br" (list (car ok) (list 'blk-ref (vec-ref nm 2) nil) (list 'blk-ref sel256-nm nil)) nil nil) nil))
-         (arm8 (xa-air-opt-lv-map-arm fx lp iv spec 8 (nth 0 l8) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 3) (vec-ref nm 4) vh-args (vec-ref (cdr ok) 1)))
+         (arm8 (xa-air-opt-lv-map-arm fx lp iv spec w512 (nth 0 l8) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 3) (vec-ref nm 4) vh-args (vec-ref (cdr ok) 1)))
          (sel5 (xa-air-opt-lv-avx512-sel (vec-ref nm 0) (vec-ref nm 1) sel256-nm (nth 4 arm8) fx))
          (vz8 (xa-air-opt-lv-avx2-vz (vec-ref nm 4) (vec-ref lp 5) (nth 5 arm8))))
     (list (vec-ref nm 0) (list (car sel5) chk (nth 1 arm8) (nth 0 arm8) (nth 2 arm8) vz8) (nth 3 arm8) (cdr sel5))))
 
-;; Build 512-bit AVX-512 8-wide `f64` tier `(list sel512-nm blks vh8-nm taken)` for SLP (`xa-air-opt-lv-u-dual`), or nil.
+;; Build 512-bit AVX-512 8-wide `f64` or 16-wide `f32` tier `(list sel512-nm blks vh8-nm taken)` for SLP (`xa-air-opt-lv-u-dual`), or nil.
 (def xa-air-opt-lv-u-avx512 (fx lp iv cx plan8 d1 rsel sp ms2 wf sel256-nm taken)
-  (let* ((nm (xa-air-opt-lv-avx512-names lp fx taken))
+  (let* ((w512 (if (equal (vec-ref plan8 0) "f32") 16 8))
+         (nm (xa-air-opt-lv-avx512-names lp fx taken))
          (need-chk (or (eq (vec-ref plan8 5) 's) (eq (vec-ref plan8 5) 's2)))
          (chkr (if (not need-chk) (list (nth 1 d1) nil (vec-ref nm 5))
                  (let* ((x8 (xa-air-opt-loop-emit2 (xa-air-opt-loop-ms (vec-ref nm 5)) "lv_x8" "i64" "lv_o8" "b1" "l.sub.ovf"
@@ -2930,7 +2932,7 @@
                                (xa-air-mk-term "br" (list (car ok) (xa-air-bref0 (vec-ref nm 2)) (xa-air-bref0 sel256-nm)) nil nil) nil)
                              (vec-ref (cdr ok) 1)))))))
          (arm8 (if (null chkr) nil
-                 (xa-air-opt-lv-u-arm fx lp iv cx plan8 8 (nth 0 chkr) (vec-ref nm 2) (vec-ref nm 3) (vec-ref nm 4)
+                 (xa-air-opt-lv-u-arm fx lp iv cx plan8 w512 (nth 0 chkr) (vec-ref nm 2) (vec-ref nm 3) (vec-ref nm 4)
                    (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 2 chkr)))))
     (if (null arm8) nil
       (let* ((sel5 (xa-air-opt-lv-avx512-sel (vec-ref nm 0) (if need-chk (vec-ref nm 1) (vec-ref nm 2)) sel256-nm (nth 4 arm8) fx))
