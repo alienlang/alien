@@ -101,23 +101,23 @@
 ;; In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 (def- xa-air-opt-dce-live-sweep ((blocks vec) todo (live !map) edits (b i64) insts (i i64) acc changed dst-tail)
   (if (fx>= i 0) (let* ((ins (vec-ref insts i)) (first (eq dst-tail 'start))
-           (dsts (if first (xa-air-inst-dsts ins) dst-tail))
+           (dsts (if first (vec-ref ins 1) dst-tail))
            (unused (and (pairp dsts) (not (has live (car (car dsts))))))) (cond
         ((and unused (pairp (cdr dsts)))
          (xa-air-opt-dce-live-sweep blocks todo live edits b insts i acc changed (cdr dsts)))
         ((and unused (xa-air-opt-dce-dead-effects-p ins first))
          (xa-air-opt-dce-live-sweep blocks todo live edits b insts (fx- i 1)
            (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t 'start))
-        (t (xa-air-opt-dce-live-sweep blocks todo (xa-air-opt-dce-live-ops (xa-air-inst-args ins) live)
+        (t (xa-air-opt-dce-live-sweep blocks todo (xa-air-opt-dce-live-ops (vec-ref ins 3) live)
            edits b insts (fx- i 1) (if changed (cons ins acc) nil) changed 'start))))
     (let ((next-edits (if changed (let ((blk (vec-ref blocks b)))
-                          (put edits b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                            (xa-air-list-to-vec acc) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))) edits)))
+                          (put edits b (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3)
+                            (xa-air-list-to-vec acc) (vec-ref blk 5) (vec-ref blk 6)))) edits)))
       (if (null todo) (if (fx= (map-len next-edits) 0) (cons blocks nil)
           (cons (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) next-edits nil) t))
-        (let* ((next-b (car todo)) (blk (vec-ref blocks next-b)) (next-insts (xa-air-blk-insts blk))
-               (term (xa-air-blk-term blk))) (xa-air-opt-dce-live-sweep blocks (cdr todo)
-            (if (null term) live (xa-air-opt-dce-live-ops (xa-air-term-args term) live)) next-edits
+        (let* ((next-b (car todo)) (blk (vec-ref blocks next-b)) (next-insts (vec-ref blk 4))
+               (term (vec-ref blk 5))) (xa-air-opt-dce-live-sweep blocks (cdr todo)
+            (if (null term) live (xa-air-opt-dce-live-ops (vec-ref term 2) live)) next-edits
             next-b next-insts (fx- (vec-len next-insts) 1) nil nil 'start))))))
 ;; Start the reverse SSA sweep with no open block and a private mark set.
 (def- xa-air-opt-dce-live-blks (rev-rpo blocks)
@@ -527,24 +527,27 @@
         (if (null tid) pm (let ((c (get pm tid))) (put pm tid (fx+ (if (null c) 0 c) 1))))))))
 ;; Scans instructions i..n-1 of a block to count abnormal edges (`h.case`/`h.catch.enter`) into `!map` `pm`.
 (def- xa-air-opt-l-dp-count-insts ((insts vec) (i i64) (n i64) blkidx (pm !map)) -> !map
-  (if (fx>= i n) pm (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins))
-           (op (if (stringp op0) op0 (str op0)))) (xa-air-opt-l-dp-count-insts insts (fx+ i 1) n blkidx
+  (if (fx>= i n) pm (let* ((ins (vec-ref insts i)) (ivp (vecp ins))
+                           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+                           (op (if (stringp op0) op0 (str op0)))) (xa-air-opt-l-dp-count-insts insts (fx+ i 1) n blkidx
         (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
-          (xa-air-opt-l-dp-count-ops (xa-air-inst-args ins) blkidx pm) pm)))))
+          (xa-air-opt-l-dp-count-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) blkidx pm) pm)))))
 ;; Terminator-only incoming edge counter when caller already knows no handler/`h.case` inst targets exist.
 (def xa-air-opt-l-dp-pred-counts-noh ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
   (if (fx>= b nb) pm
-    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
+    (let* ((blk (vec-ref blocks b)) (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk)))
            ((pm1 !map) (if (fx= b 0) (put pm 0 2) pm)))
       (xa-air-opt-l-dp-pred-counts-noh blocks (fx+ b 1) nb blkidx
-        (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (xa-air-term-args tm) blkidx pm1))))))
+        (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) blkidx pm1))))))
 ;; Counts all incoming CFG edges for blocks b..nb-1 into `!map` `pm`; entry (0) and handler blocks are pinned to >= 2.
 (def xa-air-opt-l-dp-pred-counts ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
-  (if (fx>= b nb) pm (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+  (if (fx>= b nb) pm (let* ((blk (vec-ref blocks b)) (vp (vecp blk))
+                            (insts (if vp (vec-ref blk 4) (xa-air-blk-insts blk)))
+                            (tm (if vp (vec-ref blk 5) (xa-air-blk-term blk)))
            ((pm1 !map) (xa-air-opt-l-dp-count-insts insts 0 (vec-len insts) blkidx
-                         (if (or (fx= b 0) (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler")) (put pm b 2) pm))))
+                         (if (or (fx= b 0) (xa-air-opt-tags-has-p (if vp (vec-ref blk 6) (xa-air-blk-attrs blk)) "handler")) (put pm b 2) pm))))
       (xa-air-opt-l-dp-pred-counts blocks (fx+ b 1) nb blkidx
-        (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (xa-air-term-args tm) blkidx pm1))))))
+        (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) blkidx pm1))))))
 ;; True when SSA var `vx` is defined strictly after `vy` in RPO/instruction order (so `vy` dominates `vx`).
 (def- xa-air-opt-l-dp-after-p (vx vy valtbl rpo-pos)
   (let ((ex (xa-air-v-val-entry vx valtbl)) (ey (xa-air-v-val-entry vy valtbl))) (if (or (null ex) (null ey))
