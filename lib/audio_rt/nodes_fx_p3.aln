@@ -20,6 +20,7 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
@@ -318,17 +319,12 @@
                  (sc/make-paramspec 1 "bias" "g_params" 1 -0.5 0.5 0.15 t 0.0)
                  (sc/make-paramspec 2 "mix" "g_params" 2 0.0 1.0 1.0 t 0.0)
                  (sc/make-paramspec 3 "out_gain" "g_params" 3 0.1 2.0 1.0 t 0.0)))
-           (regs (list
-                   (ir/make-region "hb_c" (ir/EF32) 8 16 (ir/KConst) "")
-                   (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
-                   (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape")
-                   (ir/make-region "tp_up_l" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_up_r" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_se_l" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_se_r" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_so_l" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_so_r" (ir/EF32) 16 16 (ir/KState) "tape")
-                   (ir/make-region "tp_dc" (ir/EF32) 4 16 (ir/KState) "tape")))
+           (regs (append (list (ir/make-region "hb_c" (ir/EF32) 8 16 (ir/KConst) ""))
+             (append (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) ""))
+             (append (list (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape"))
+             (fc/make-regions (ir/EF32) 16 (ir/KState) "tape" (list
+                 (cons "tp_up_l" 16) (cons "tp_up_r" 16) (cons "tp_se_l" 16) (cons "tp_se_r" 16)
+                 (cons "tp_so_l" 16) (cons "tp_so_r" 16) (cons "tp_dc" 4)))))))
            (head
              (append
                (list
@@ -428,23 +424,14 @@
                  (sc/make-paramspec 3 "shimmer" "g_params" 3 0.0 1.0 0.45 t 0.0)
                  (sc/make-paramspec 4 "mix" "g_params" 4 0.0 1.0 0.5 t 0.0)
                  (sc/make-paramspec 5 "r_ratio" "g_params" 5 0.25 1.0 0.75 t 0.0)))
-           (regs (list
-                   (ir/make-region "sh_hann" (ir/EF32) 256 16 (ir/KConst) "")
-                   (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
-                   (ir/make-region "sh_wp" (ir/EI32) 4 16 (ir/KState) "shim")
-                   (ir/make-region "sh_dl_l" (ir/EF32) 65536 16 (ir/KState) "shim")
-                   (ir/make-region "sh_dl_r" (ir/EF32) 65536 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ps_l" (ir/EF32) 2048 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ps_r" (ir/EF32) 2048 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap0_l" (ir/EF32) 512 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap1_l" (ir/EF32) 512 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap2_l" (ir/EF32) 1024 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap3_l" (ir/EF32) 1024 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap0_r" (ir/EF32) 512 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap1_r" (ir/EF32) 512 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap2_r" (ir/EF32) 1024 16 (ir/KState) "shim")
-                   (ir/make-region "sh_ap3_r" (ir/EF32) 1024 16 (ir/KState) "shim")
-                   (ir/make-region "sh_fb_last" (ir/EF32) 4 16 (ir/KState) "shim")))
+           (regs (append (list (ir/make-region "sh_hann" (ir/EF32) 256 16 (ir/KConst) ""))
+             (append (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) ""))
+             (append (list (ir/make-region "sh_wp" (ir/EI32) 4 16 (ir/KState) "shim"))
+             (fc/make-regions (ir/EF32) 16 (ir/KState) "shim" (list
+                 (cons "sh_dl_l" 65536) (cons "sh_dl_r" 65536) (cons "sh_ps_l" 2048) (cons "sh_ps_r" 2048)
+                 (cons "sh_ap0_l" 512) (cons "sh_ap1_l" 512) (cons "sh_ap2_l" 1024) (cons "sh_ap3_l" 1024)
+                 (cons "sh_ap0_r" 512) (cons "sh_ap1_r" 512) (cons "sh_ap2_r" 1024) (cons "sh_ap3_r" 1024)
+                 (cons "sh_fb_last" 4)))))))
            (head
              (list
                (ir/SLet "bpm" f32 (clamp-f (ld-param 0) 40.0 240.0 120.0))

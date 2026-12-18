@@ -94,17 +94,6 @@
   (def- str-join-nonempty ((xs (list str)) (sep str)) -> str
     (if (null xs) "" (join-nonempty-loop xs sep t (strbuf-new 256))))
 
-  ;; Replace every non-overlapping occurrence of non-empty old with new into a linear !strbuf.
-  (def- replace-all-loop ((s str) (pos i64) (hit i64) (n i64) (old str) (nold i64) (new str) (sb !strbuf)) -> str
-    (let* (((s1 !strbuf) (if (fx> hit pos) (strbuf-push-slice! sb s pos hit) sb))
-           ((s2 !strbuf) (strbuf-push-str! s1 new))
-           (next (fx+ hit nold))
-           (h2 (string-find s old next)))
-      (if (fx< h2 0)
-        (let (((s3 !strbuf) (if (fx< next n) (strbuf-push-slice! s2 s next n) s2)))
-          (strbuf-to-str s3))
-        (replace-all-loop s next h2 n old nold new s2))))
-
   ;; Toggle template-literal parity across unescaped backtick characters on one line,
   ;; stopping at // comments when outside a template literal or quoted string.
   (def- scan-backticks ((ln str) (i i64) (in-tmpl bool) (q i64)) -> bool

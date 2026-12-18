@@ -14,17 +14,12 @@
     emit-drain-inline)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_buf :as buf)
-
-  ;; Resolve slab offset of region `rn`.
-  (def- slab-off ((p sc/Program) (rn str)) -> i64
-    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
-      (lay/placed-offset pl)
-      (error (cat "emit_a64_rt: missing slab region " rn))))
 
   ;; Split `p`'s 60-bit `layout-hash` into `(lo32 . hi32)`.
   (def- layout-hash-halves ((p sc/Program)) -> (pair i64 i64)
@@ -119,7 +114,7 @@
   (def emit-bump-stat ((b buf/A64Buf) (p sc/Program) (r-slab i64) (idx i64) (r-delta i64)) -> buf/A64Buf
     (if (or (fx= r-delta 10) (fx= r-delta 16))
       (error (cat "emit_a64_rt: emit-bump-stat r-delta aliases scratch x10/x16: " (str r-delta)))
-      (let* ((off (fx+ (slab-off p (sc/program-stats p)) (fx* idx 8)))
+      (let* ((off (fx+ (es/slab-off "emit_a64_rt" p (sc/program-stats p)) (fx* idx 8)))
              (b1 (buf/b-ldr-mem b 1 10 r-slab off 16))
              (b2 (buf/buf-emit b1 (enc/enc-add-reg 1 10 10 r-delta))))
         (buf/b-str-mem b2 1 10 r-slab off 16))))
@@ -189,7 +184,7 @@
       (let* ((rn (car rns))
              (r (ir/kernel-find-region (sc/program-kernel p) rn)))
         (if (null r) (emit-bank-state-resets b p r-slab (cdr rns))
-          (let* ((off (slab-off p rn))
+          (let* ((off (es/slab-off "emit_a64_rt" p rn))
                  (nb (ir/region-bytes r))
                  (b1 (emit-zero-span b r-slab off nb))
                  (ri (find-reset (sc/program-resets p) rn))
@@ -204,7 +199,7 @@
       -> buf/A64Buf
     (let* ((id (str (sc/bankspec-id bk)))
            (sz (sc/bankspec-size bk))
-           (soff (slab-off p (sc/bankspec-stage bk)))
+           (soff (es/slab-off "emit_a64_rt" p (sc/bankspec-stage bk)))
            (mb-bits (fe/f32-bits (sc/bankspec-mag-bound bk)))
            (mg-bits (fe/f32-bits (sc/bankspec-margin bk)))
            ;; Loop 1: check `fabsf(stage[i]) <= mag_bound` (ordered: `!(|c| <= mb)` fails on NaN too -> `b.hi` fails!)
@@ -365,7 +360,7 @@
         (if (or (null r) (null (sc/resetinit-values ri)))
           (emit-init-resets b p (cdr rs))
           (emit-init-resets
-            (emit-copy-rodata b 0 (slab-off p rn) (cat "Lreset_" rn)
+            (emit-copy-rodata b 0 (es/slab-off "emit_a64_rt" p rn) (cat "Lreset_" rn)
                               (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r))))
             p (cdr rs))))))
 
@@ -398,7 +393,7 @@
              (ds (sc/tablespec-defaults tb)))
         (if (null ds)
           (emit-init-tables b p (cdr ts))
-          (let* ((toff (slab-off p (sc/tablespec-region tb)))
+          (let* ((toff (es/slab-off "emit_a64_rt" p (sc/tablespec-region tb)))
                  (tlen (sc/tablespec-length tb))
                  (mir (sc/tablespec-mirror tb))
                  (b1 (emit-copy-rodata b 0 toff (cat "Ltbl_def_" (str (sc/tablespec-id tb))) (fx* (len ds) 4)))
@@ -420,7 +415,7 @@
              (ds (sc/bankspec-defaults bk)))
         (if (null ds) (emit-init-banks b p (cdr bs))
           (let* ((id (str (sc/bankspec-id bk)))
-                 (aoff (slab-off p (sc/bankspec-active bk)))
+                 (aoff (es/slab-off "emit_a64_rt" p (sc/bankspec-active bk)))
                  (b1 (buf/b-load-sym b 10 (cat "Lbk_def_" id)))
                  (b2 (buf/b-load-sym b1 11 (cat "Lbank_l2p_" id)))
                  (b3 (buf/b-add-off b2 12 0 aoff 16))
@@ -443,7 +438,7 @@
            (al (lay/layout-slab-align lay))
            (sb (lay/layout-slab-bytes lay))
            (lh (layout-hash-halves p))
-           (sched-off (slab-off p (sc/program-sched p)))
+           (sched-off (es/slab-off "emit_a64_rt" p (sc/program-sched p)))
            (b0 (buf/buf-new))
            (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
            (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
@@ -519,7 +514,7 @@
              (tid (sc/tablespec-id tb))
              (tlen (sc/tablespec-length tb))
              (mir (sc/tablespec-mirror tb))
-             (toff (slab-off p (sc/tablespec-region tb)))
+             (toff (es/slab-off "emit_a64_rt" p (sc/tablespec-region tb)))
              (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
              (b2 (buf/b-mov-u32 b1 0 10 tid))
              (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 1 10)) (enc/CC-NE) l-next))
@@ -605,8 +600,8 @@
       (let* ((bk (car bs))
              (id (sc/bankspec-id bk))
              (sz (sc/bankspec-size bk))
-             (aoff (slab-off p (sc/bankspec-active bk)))
-             (boff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 id)) 4)))
+             (aoff (es/slab-off "emit_a64_rt" p (sc/bankspec-active bk)))
+             (boff (fx+ (es/slab-off "emit_a64_rt" p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 id)) 4)))
              (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
              (b2 (buf/b-mov-u32 b1 0 10 id))
              (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 1 10)) (enc/CC-NE) l-next))
@@ -853,7 +848,7 @@
            (gg (ir/kernel-group-g k))
            (rcap (fxshl 1 (ir/kernel-ring-log2 k)))
            (rmask (fx- rcap 1))
-           (roff (slab-off p (sc/program-ring p)))
+           (roff (es/slab-off "emit_a64_rt" p (sc/program-ring p)))
            (b0 (buf/buf-new))
            (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
            (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
@@ -925,8 +920,8 @@
            (gg (ir/kernel-group-g k))
            (be (ir/kernel-budget-e k))
            (rmask (fx- (fxshl 1 (ir/kernel-ring-log2 k)) 1))
-           (roff (slab-off p (sc/program-ring p)))
-           (esoff (slab-off p (sc/program-event-stage p)))
+           (roff (es/slab-off "emit_a64_rt" p (sc/program-ring p)))
+           (esoff (es/slab-off "emit_a64_rt" p (sc/program-event-stage p)))
            ;; Temp slots: +0=cur(u32), +4=rem(u32), +8=budget(u32), +12=last_fr(u32), +16=malf(i64), +24=late(i64)
            (b1 (buf/buf-emit (buf/buf-emit b (enc/enc-add-imm 1 10 19 128 0)) (enc/enc-ldar-w 0 10))) ;; w0 = prod
            (b2 (buf/buf-emit b1 (enc/enc-ldr-imm 0 1 19 256))) ;; w1 = cur

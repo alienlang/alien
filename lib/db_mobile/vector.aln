@@ -1323,28 +1323,6 @@
   ;; Canonical 4-Byte f32 Logical Vector Segment Codec (`ADMV` v1, section 8.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Merge two ascending i64 runs (100% tail-recursive).
-  (def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (_cu/rev-onto acc b))
-      ((null b) (_cu/rev-onto acc a))
-      ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
-
-  ;; Merge adjacent pairs of ascending i64 runs (100% tail-recursive).
-  (def- i64-merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (i64-merge-pairs (cdr (cdr runs)) (cons (merge-i64-asc (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Repeatedly merge i64 runs until one sorted list remains (O(n log n), 100% tail-recursive).
-  (def- sort-i64-runs ((runs (list (list i64)))) -> (list i64)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-i64-runs (i64-merge-pairs runs nil)))))
-
-  ;; Bottom-up O(n log n) ascending sort for i64 primary keys.
-  (def- sort-i64-asc ((xs (list i64))) -> (list i64) (sort-i64-runs (_cu/i64-to-runs xs nil)))
-
   ;; Encode metric tag (1=L2, 2=IP, 3=Cosine).
   (def- metric-to-tag ((m VecMetric)) -> i64
     (match m ((MetricL2) 1) ((MetricIP) 2) ((MetricCosine) 3)))

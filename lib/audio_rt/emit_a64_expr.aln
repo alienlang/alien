@@ -19,6 +19,7 @@
     stmts-eval-depth emit-hoist-stmts emit-hoist-stmts-for emit-hoist-stmts-cap emit-stmts emit-step-body emit-wire-to-s0)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
@@ -84,6 +85,10 @@
     (cse vec/CseState))
 
   (type StepCtx StepCtxRec)
+
+  ;; Resolve byte offset of slab region `rn` in `ctx` (applying `reg-remap` for crossfade instance B).
+  (def- slab-off ((ctx StepCtx) (rn str)) -> i64
+    (es/slab-off-msg "emit_a64_expr: unknown slab region " (StepCtxRec-prog ctx) (or (map-get (StepCtxRec-reg-remap ctx) rn) rn)))
 
   ;; Construct a `StepCtx` with empty loop-pinning maps (preserves 13-arg constructor contract).
   (def make-stepctx ((prog sc/Program) (eval-base i64) (loc-base i64) (out-base i64)
@@ -289,13 +294,6 @@
       (cons b (cons lp (map)))
       (pin-aptrs-list b ctx lp ks vr bases (map))))
 
-  ;; Resolve slab offset of region `rn` (after `reg-remap`).
-  (def- slab-off ((ctx StepCtx) (rn str)) -> i64
-    (let ((r2 (or (map-get (StepCtxRec-reg-remap ctx) rn) rn)))
-      (if-some (pl (lay/layout-find (sc/program-layout (StepCtxRec-prog ctx)) r2))
-        (lay/placed-offset pl)
-        (error (cat "emit_a64_expr: unknown slab region " r2)))))
-
   ;; Lookup `ir/Region` for `rn` (after `reg-remap`).
   (def- find-region ((ctx StepCtx) (rn str)) -> ir/Region
     (let* ((r2 (or (map-get (StepCtxRec-reg-remap ctx) rn) rn))
@@ -423,39 +421,32 @@
 
   ;; ---- Value movement helpers (locals & deep-spill eval stack) ----
 
+  ;; Transfer between `LocSlot` `sl` and register `reg` (`is-store = t` stores `reg -> sl`; `nil` loads `sl -> reg`).
+  (def- emit-slot-xfer ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (reg i64) (is-store bool)) -> buf/A64Buf
+    (let ((ty (ra/LocSlot-ty sl)) (idx (ra/LocSlot-idx sl)))
+      (if (ra/LocSlot-is-reg sl)
+        (let ((d (if is-store idx reg)) (s (if is-store reg idx)))
+          (cond
+            ((fx= d s) b)
+            ((ir/ty-vector-p ty) (buf/buf-emit b (enc/enc-vorr-16b d s s)))
+            ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmov-s d s)))
+            ((equal ty (ir/TF64)) (buf/buf-emit b (enc/enc-fmov-d d s)))
+            ((equal ty (ir/TI64)) (buf/buf-emit b (enc/enc-orr-reg 1 d (enc/REG-ZR) s)))
+            (t (buf/buf-emit b (enc/enc-orr-reg 0 d (enc/REG-ZR) s)))))
+        (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* idx 16))))
+          (cond
+            ((and is-store (ty-in-vreg-p ty)) (buf/b-str-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
+            (is-store (buf/b-str-sp b (if (equal ty (ir/TI64)) 1 0) reg off (R-TMP1)))
+            ((ty-in-vreg-p ty) (buf/b-ldr-fp-sp b (ty-slot-bytes ty) reg off (R-TMP1)))
+            (t (buf/b-ldr-sp b (if (equal ty (ir/TI64)) 1 0) reg off (R-TMP1))))))))
+
   ;; Load `LocSlot` into target register `dst` (GPR or NEON matching `slot.ty`).
   (def emit-load-slot ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (dst i64)) -> buf/A64Buf
-    (let ((ty (ra/LocSlot-ty sl))
-          (idx (ra/LocSlot-idx sl)))
-      (if (ra/LocSlot-is-reg sl)
-        (cond
-          ((fx= idx dst) b)
-          ((ir/ty-vector-p ty) (buf/buf-emit b (enc/enc-vorr-16b dst idx idx)))
-          ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmov-s dst idx)))
-          ((equal ty (ir/TF64)) (buf/buf-emit b (enc/enc-fmov-d dst idx)))
-          ((equal ty (ir/TI64)) (buf/buf-emit b (enc/enc-orr-reg 1 dst (enc/REG-ZR) idx)))
-          (t (buf/buf-emit b (enc/enc-orr-reg 0 dst (enc/REG-ZR) idx))))
-        (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* idx 16))))
-          (if (ty-in-vreg-p ty)
-            (buf/b-ldr-fp-sp b (ty-slot-bytes ty) dst off (R-TMP1))
-            (buf/b-ldr-sp b (if (equal ty (ir/TI64)) 1 0) dst off (R-TMP1)))))))
+    (emit-slot-xfer b ctx sl dst nil))
 
   ;; Store source register `src` into `LocSlot`.
   (def emit-store-slot ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (src i64)) -> buf/A64Buf
-    (let ((ty (ra/LocSlot-ty sl))
-          (idx (ra/LocSlot-idx sl)))
-      (if (ra/LocSlot-is-reg sl)
-        (cond
-          ((fx= idx src) b)
-          ((ir/ty-vector-p ty) (buf/buf-emit b (enc/enc-vorr-16b idx src src)))
-          ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmov-s idx src)))
-          ((equal ty (ir/TF64)) (buf/buf-emit b (enc/enc-fmov-d idx src)))
-          ((equal ty (ir/TI64)) (buf/buf-emit b (enc/enc-orr-reg 1 idx (enc/REG-ZR) src)))
-          (t (buf/buf-emit b (enc/enc-orr-reg 0 idx (enc/REG-ZR) src))))
-        (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* idx 16))))
-          (if (ty-in-vreg-p ty)
-            (buf/b-str-fp-sp b (ty-slot-bytes ty) src off (R-TMP1))
-            (buf/b-str-sp b (if (equal ty (ir/TI64)) 1 0) src off (R-TMP1)))))))
+    (emit-slot-xfer b ctx sl src t))
 
   ;; Push register `src` of type `ty` to deep-spill slot `slot-idx` (`>= 0`).
   (def- spill-push ((b buf/A64Buf) (ctx StepCtx) (ty ir/Ty) (src i64) (slot-idx i64)) -> buf/A64Buf
@@ -757,21 +748,6 @@
 
   ;; ---- Main Register-Targeted Expression Compiler (`Expr` -> `dst`) ----
 
-  ;; Infer result type of `e` for deep-spill sizing.
-  (def- expr-ty ((env (map str ra/LocSlot)) (e ir/Expr)) -> ir/Ty
-    (match e
-      ((ir/XF32 _) (ir/TF32)) ((ir/XF64 _) (ir/TF64)) ((ir/XInt ty _) ty)
-      ((ir/XVar nm) (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32)))
-      ((ir/XLoad ty _ _) ty) ((ir/XIdx _) (ir/TI32))
-      ((ir/XFBin _ ty _ _) ty) ((ir/XFUn _ ty _) ty) ((ir/XFma ty _ _ _) ty)
-      ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
-      ((ir/XIBin op ty _ _) (match op ((ir/IMul64S) (ir/TI64)) ((ir/IMul64U) (ir/TI64)) (_ ty)))
-      ((ir/XIUn _ ty _) ty) ((ir/XICmp _ _ _ _) (ir/TMask))
-      ((ir/XSelect ty _ _ _) ty) ((ir/XGuard ty _ _) ty) ((ir/XCvt _ _ to _) to)
-      ((ir/XSplat ty _) ty) ((ir/XExtract ty _ _) (ir/ty-scalar ty)) ((ir/XInsert ty _ _ _) ty)
-      ((ir/XHadd ty _) (ir/ty-scalar ty))
-      ((ir/XIn _) (ir/TF32)) ((ir/XBlockIn _ _) (ir/TF32)) ((ir/XDelayRead _ _) (ir/TF32))))
-
   ;; Return pinned NEON register if `e` is a pinned `TF32x4` splat or pinned scalar `TF32` constant, else `-1`.
   (def- pinned-vconst-reg ((ctx StepCtx) (e ir/Expr)) -> i64
     (match e
@@ -851,7 +827,7 @@
       (cond
         ((fx>= pr 0) (cons b (cons pr depth)))
         (t
-         (let* ((ty (expr-ty env e))
+         (let* ((ty (es/expr-ty (lambda ((nm str)) -> ir/Ty (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32))) e))
                 (is-v (ty-in-vreg-p ty))
                 (cap (if is-v (REG-DEPTH-CAP) 2)))
            (if (fx< depth cap)
@@ -947,7 +923,7 @@
   ;; Unfused `XSelect ty m a rhs` with Sethi-Ullman ordering and zero-copy direct-`dst` mask evaluation for vectors.
   (def- eval-select-plain ((b buf/A64Buf) (ctx StepCtx) (env (map str ra/LocSlot)) (wrote (list str))
                            (ty ir/Ty) (m ir/Expr) (a ir/Expr) (rhs ir/Expr) (dst i64) (depth i64)) -> buf/A64Buf
-    (let ((mty (expr-ty env m))
+    (let ((mty (es/expr-ty (lambda ((nm str)) -> ir/Ty (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32))) m))
           (dm (expr-depth m)) (da (expr-depth a)) (db (expr-depth rhs)))
       (cond
         ((and (fx> db da) (fx>= db dm))

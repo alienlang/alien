@@ -149,13 +149,6 @@
   (def- zeros ((n i64)) -> str
     (if (<= n 0) "" (zeros-sb n (strbuf-new n))))
 
-  ;; Pad raw bytes bs with trailing zeros so the result length is a multiple of align.
-  (def- pad-to ((bs str) (align i64)) -> str
-    (let* ((n (len bs))
-           (rem (if (<= align 1) 0 (fxmod n align)))
-           (need (if (= rem 0) 0 (- align rem))))
-      (cat bs (zeros need))))
-
   ;; True iff s is a valid C identifier (letters, digits, underscore; no leading digit).
   (def- c-ident-ok? ((s str)) -> bool
     (let ((n (len s)))
@@ -192,13 +185,6 @@
   ;; Base 0xD2800000 = 3531603968.
   (def- a64-movz ((rd i64) (imm16 i64) (shift i64)) -> str
     (enc32 (fxor 3531603968
-                 (fxor (fxshl (fxand shift 3) 21)
-                       (fxor (fxshl (fxand imm16 65535) 5)
-                             (fxand rd 31))))))
-
-  ;; MOVK Xd, #imm16, LSL #(shift*16) (keep-other-halves). Base 0xF2800000.
-  (def- a64-movk ((rd i64) (imm16 i64) (shift i64)) -> str
-    (enc32 (fxor 4068474880
                  (fxor (fxshl (fxand shift 3) 21)
                        (fxor (fxshl (fxand imm16 65535) 5)
                              (fxand rd 31))))))

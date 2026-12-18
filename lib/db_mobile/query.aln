@@ -465,43 +465,6 @@
         ((QPredNot a) (not3 (eval-pred3 a row))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; O(n log n) Tail-Recursive Bottom-Up Merge Sort for i64 PKs
-  ;; ---------------------------------------------------------------------------
-
-  ;; True iff i64 list xs is already ascending (O(n), zero allocations, 100% tail-recursive).
-  (def- i64-sorted-p ((xs (list i64))) -> bool
-    (cond
-      ((or (null xs) (null (cdr xs))) t)
-      ((fx> (car xs) (car (cdr xs))) nil)
-      (t (i64-sorted-p (cdr xs)))))
-
-  ;; Merge two ascending i64 lists (100% tail-recursive).
-  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (_cu/rev-onto acc b))
-      ((null b) (_cu/rev-onto acc a))
-      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
-      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
-
-  ;; Merge adjacent i64 runs pairwise (100% tail-recursive).
-  (def- i64-merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (i64-merge-pairs (cdr (cdr runs)) (cons (merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Repeatedly merge i64 runs until <= 1 run remains (O(n log n), 100% tail-recursive).
-  (def- i64-sort-runs ((runs (list (list i64)))) -> (list i64)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (i64-sort-runs (i64-merge-pairs runs nil)))))
-
-  ;; Canonical ascending sort of i64 keys: O(n) zero-alloc fast path if already sorted, else O(n log n) merge sort.
-  (def- sort-i64-fast ((xs (list i64))) -> (list i64)
-    (if (i64-sorted-p xs) xs (i64-sort-runs (_cu/i64-to-runs xs nil))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Precharged Access Path & Filter Execution (100% Tail-Recursive)
   ;; ---------------------------------------------------------------------------
 

@@ -1,0 +1,215 @@
+;;; audio_rt.obj_common -- Shared internal little-endian writers, alignment helpers, and O(n log n)
+;;; symbol/relocation validators for ELF64, Mach-O, and COFF object emitters. Pure (`--caps none --strict-types`).
+(module audio_rt.obj_common
+  (export
+    push-u16! push-u32! push-u64! push-s64! push-zeros! pad-to! align-up pow2-p read-u32-le
+    ascii-ident-loop valid-sym-name-p spans-overlap-p
+    SymSpan make-symspan first-overlap-names
+    check-a64-sym-one check-a64-reloc-one)
+
+  ;; Lightweight indexed section/offset/size interval for strictly O(n log n) first-overlap detection.
+  (struct SymSpan
+    (idx i64)
+    (nm str)
+    (sec i64)
+    (off i64)
+    (sz i64))
+
+  ;; ---- Little-endian & alignment helpers ----
+
+  ;; Push unsigned 16-bit LE integer.
+  (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+  ;; Push unsigned 32-bit LE integer.
+  (def push-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+
+  ;; Push unsigned 64-bit LE integer.
+  (def push-u64! ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32! (push-u32! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Push signed/unsigned 64-bit LE integer (exact two's-complement for negative addends).
+  (def push-s64! ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u64! sb v))
+
+  ;; Push `n` zero bytes.
+  (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Pad `sb` with zero bytes until its length reaches `target`.
+  (def pad-to! ((sb !strbuf) (target i64)) -> !strbuf
+    (let ((n (fx- target (strbuf-len sb)))) (push-zeros! sb n)))
+
+  ;; Round `v` up to a multiple of power-of-two `al`.
+  (def align-up ((v i64) (al i64)) -> i64
+    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
+
+  ;; True when `n` is a power of two >= 1.
+  (def pow2-p ((n i64)) -> bool (and (fx>= n 1) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Read 32-bit LE word at offset `off` in `bs`.
+  (def read-u32-le ((bs str) (off i64)) -> i64
+    (let ((b0 (byte bs off))
+          (b1 (byte bs (fx+ off 1)))
+          (b2 (byte bs (fx+ off 2)))
+          (b3 (byte bs (fx+ off 3))))
+      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+  ;; ---- Symbol name & interval overlap helpers ----
+
+  ;; True when byte string `s` contains only printable ASCII non-whitespace characters (`0x21..0x7E`).
+  (def ascii-ident-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (and (fx>= c 33) (fx<= c 126) (ascii-ident-loop s (fx+ i 1) n)))))
+
+  ;; True when `nm` is a valid non-empty printable ASCII symbol name (`1..256` bytes).
+  (def valid-sym-name-p ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx>= n 1) (fx<= n 256) (ascii-ident-loop nm 0 n))))
+
+  ;; True when `[o1, o1+s1)` and `[o2, o2+s2)` overlap.
+  (def spans-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
+    (and (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
+
+  ;; Comparator ordering `SymSpan` ascending by `(sec, off, idx)`.
+  (def- span-le-p ((a SymSpan) (b SymSpan)) -> bool
+    (let ((sa (symspan-sec a)) (sb (symspan-sec b))
+          (oa (symspan-off a)) (ob (symspan-off b)))
+      (or (fx< sa sb)
+          (and (fx= sa sb)
+               (or (fx< oa ob)
+                   (and (fx= oa ob) (fx<= (symspan-idx a) (symspan-idx b))))))))
+
+  ;; Tail-recursive reverse-append of `rev` onto `tail`.
+  (def- rev-app-spans ((rev (list SymSpan)) (tail (list SymSpan))) -> (list SymSpan)
+    (if (null rev) tail (rev-app-spans (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive merge of two sorted `SymSpan` runs.
+  (def- merge-spans ((a (list SymSpan)) (b (list SymSpan)) (acc (list SymSpan))) -> (list SymSpan)
+    (cond
+      ((null a) (rev-app-spans acc b))
+      ((null b) (rev-app-spans acc a))
+      ((span-le-p (car a) (car b)) (merge-spans (cdr a) b (cons (car a) acc)))
+      (t (merge-spans a (cdr b) (cons (car b) acc)))))
+
+  ;; Wrap each `SymSpan` into a singleton run for bottom-up merge sort.
+  (def- wrap-span-runs ((xs (list SymSpan)) (acc (list (list SymSpan)))) -> (list (list SymSpan))
+    (if (null xs) acc (wrap-span-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge adjacent pairs of sorted runs in one pass.
+  (def- merge-pass-spans ((runs (list (list SymSpan))) (acc (list (list SymSpan)))) -> (list (list SymSpan))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass-spans (cdr (cdr runs))
+                           (cons (merge-spans (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Iterative O(n log n) bottom-up merge sort on `SymSpan` runs.
+  (def- sort-span-runs ((runs (list (list SymSpan)))) -> (list SymSpan)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-span-runs (merge-pass-spans runs nil)))))
+
+  ;; Linear sweep over `(sec, off, idx)`-sorted positive-size spans returning the minimum declaration
+  ;; index participating in any same-section overlap, or `-1` when all spans are disjoint.
+  (def- min-overlap-idx ((xs (list SymSpan)) (prev-sec i64) (max-end i64) (best i64)) -> i64
+    (if (null xs) best
+      (let* ((cur (car xs))
+             (rest (cdr xs))
+             (csec (symspan-sec cur))
+             (coff (symspan-off cur))
+             (cend (fx+ coff (symspan-sz cur)))
+             (cidx (symspan-idx cur))
+             (same-prev (fx= csec prev-sec))
+             (ov-prev (and same-prev (fx< coff max-end)))
+             (ov-next (and (not (null rest))
+                           (let ((nx (car rest)))
+                             (and (fx= csec (symspan-sec nx)) (fx< (symspan-off nx) cend)))))
+             (best1 (if (and (or ov-prev ov-next) (or (fx< best 0) (fx< cidx best))) cidx best))
+             (max1 (if same-prev (if (fx> cend max-end) cend max-end) cend)))
+        (min-overlap-idx rest csec max1 best1))))
+
+  ;; Linear scan finding the first span in `rest` sharing `s`'s section and overlapping `s`.
+  (def- first-overlap-with ((s SymSpan) (rest (list SymSpan))) -> (? (pair str str))
+    (if (null rest) nil
+      (let ((o (car rest)))
+        (if (and (fx= (symspan-sec s) (symspan-sec o))
+                 (spans-overlap-p (symspan-off s) (symspan-sz s) (symspan-off o) (symspan-sz o)))
+          (cons (symspan-nm s) (symspan-nm o))
+          (first-overlap-with s (cdr rest))))))
+
+  ;; Locate declaration-order span with index `target` and return `(cons nm_i nm_j)` for its first overlapping successor.
+  (def- find-overlap-pair-at ((xs (list SymSpan)) (target i64)) -> (? (pair str str))
+    (if (null xs) nil
+      (let ((s (car xs)))
+        (if (fx= (symspan-idx s) target)
+          (first-overlap-with s (cdr xs))
+          (find-overlap-pair-at (cdr xs) target)))))
+
+  ;; Return `(cons nm_i nm_j)` for the earliest overlapping pair in declaration order (`spans` indexed `0..n-1`),
+  ;; or `nil` if disjoint. Strictly O(n log n) worst-case (including late-only overlaps).
+  (def first-overlap-names ((spans (list SymSpan))) -> (? (pair str str))
+    (if (or (null spans) (null (cdr spans)))
+      nil
+      (let* ((sorted (sort-span-runs (wrap-span-runs spans nil)))
+             (best-i (min-overlap-idx sorted -1 0 -1)))
+        (if (fx< best-i 0) nil (find-overlap-pair-at spans best-i)))))
+
+  ;; ---- Shared AArch64 ELF64 / Mach-O single-item validation helpers ----
+
+  ;; Validate one AArch64 symbol's section, bounds, alignment, and visibility (`macho = t` forbids local `__text`).
+  (def check-a64-sym-one ((macho bool) (nm str) (sec i64) (off i64) (sz i64) (exported bool)
+                          (tlen i64) (rlen i64)) -> (? str)
+    (let ((lim (cond ((fx= sec 1) tlen) ((fx= sec 2) rlen) (t -1))))
+      (cond
+        ((fx< lim 0) (cat "invalid symbol section for " nm))
+        ((or (fx< off 0) (fx<= sz 0) (fx> off lim) (fx> sz (fx- lim off)))
+         (cat "symbol out of section bounds or zero-sized: " nm))
+        ((and (fx= sec 1) (not (fx= (fxand off 3) 0)))
+         (cat (if macho "unaligned __text symbol offset: " "unaligned .text symbol offset: ") nm))
+        ((and macho (fx= sec 1) (not exported))
+         (cat "local __text symbol forbidden under MH_SUBSECTIONS_VIA_SYMBOLS (atom split risk): " nm))
+        ((and (fx= sec 2) exported)
+         (cat "constant-table symbol must be local: " nm))
+        (t nil))))
+
+  ;; Validate one AArch64 relocation's bounds, uniqueness (`seen-p`), addend, target section (`sym-sec`, `-1` if undef),
+  ;; zero-immediate opcode encoding, and non-`x18`/`x31` register discipline.
+  (def check-a64-reloc-one ((macho bool) (off i64) (rt i64) (ad i64) (sym-nm str) (sym-sec i64)
+                            (seen-p bool) (text str)) -> (? str)
+    (let ((tlen (len text)))
+      (cond
+        ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)) (and macho (fx> off 2147483644)) (not (fx= (fxand off 3) 0)))
+         (cat (if macho "relocation offset invalid/unaligned: " "relocation site out of bounds or unaligned at ") (str off)))
+        (seen-p
+         (cat (if macho "duplicate relocation at offset: " "duplicate relocation at offset ") (str off)))
+        ((not (fx= ad 0)) (cat "non-zero relocation addend forbidden at " (str off)))
+        ((fx< sym-sec 0) (cat "relocation targets undefined symbol: " sym-nm))
+        ((not (fx= sym-sec 2))
+         (cat (if macho "relocation must target local __const table: " "relocation must target local .rodata constant table: ") sym-nm))
+        ((fx= rt 275)
+         (let* ((w (read-u32-le text off)) (rd (fxand w 31)))
+           (cond
+             ((not (fx= (fxand w 4294967264) 2415919104))
+              (cat (if macho "PAGE21 site is not zero-imm adrp at " "ADR_PREL_PG_HI21 site is not a zero-imm adrp at ") (str off)))
+             ((or (fx= rd 18) (fx= rd 31))
+              (cat (if macho "PAGE21 forbids x18/x31 destination at " "ADR_PREL_PG_HI21 forbids x18/x31 destination at ") (str off)))
+             (t nil))))
+        ((fx= rt 277)
+         (let* ((w (read-u32-le text off)) (rd (fxand w 31)) (rn (fxand (fxshr w 5) 31)))
+           (cond
+             ((not (fx= (fxand w 4294966272) 2432696320))
+              (cat (if macho "PAGEOFF12 site is not zero-imm 64-bit add at " "ADD_ABS_LO12_NC site is not a zero-imm 64-bit add at ") (str off)))
+             ((or (fx= rd 18) (fx= rd 31) (fx= rn 18) (fx= rn 31))
+              (cat (if macho "PAGEOFF12 forbids x18/x31 register at " "ADD_ABS_LO12_NC forbids x18/x31 register at ") (str off)))
+             (t nil))))
+        (t (cat (if macho "unsupported relocation type: " "unsupported ELF relocation type: ") (str rt)))))))

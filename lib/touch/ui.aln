@@ -303,126 +303,72 @@
                 0 1 -1 0 0 0 0 0
                 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START) 255))
 
+  ;; Single-allocation Style updater macro validating keys at macro-expansion time and evaluating s once.
+  (defmacro upd-style (s &rest kvs)
+    (let* ((fields '(w-q4 h-q4 min-w-q4 min-h-q4 max-w-q4 max-h-q4 flex-grow flex-shrink flex-basis-q4
+                     gap-q4 pad-top-q4 pad-right-q4 pad-bot-q4 pad-left-q4 align-items justify-content align-self))
+           (parse (lambda (self xs acc)
+                    (cond
+                      ((null xs) acc)
+                      ((not (pairp (cdr xs))) (error "upd-style: odd key-value arguments"))
+                      (t
+                       (let ((k (car xs)))
+                         (cond
+                           ((not (symbolp k)) (error (cat "upd-style: non-symbol field key " (format-sexp k))))
+                           ((null (member k fields)) (error (cat "upd-style: unknown field " (str k))))
+                           ((has acc k) (error (cat "upd-style: duplicate field " (str k))))
+                           (t (funcall self self (cddr xs) (put acc k (cadr xs))))))))))
+           (m (funcall parse parse kvs (map)))
+           (direct (and (symbolp s) (not (eq s t))))
+           (sv (if direct s `st#))
+           (mk (lambda (self fs)
+                 (if (null fs) nil
+                   (let ((f (car fs)))
+                     (cons (if (has m f) (get m f) (list (sym (cat "style-" (str f))) sv))
+                           (funcall self self (cdr fs)))))))
+           (body (cons 'make-Style (funcall mk mk fields))))
+      (if direct body `(let ((,sv ,s)) ,body))))
+
   ;; Return a copy of Style s with explicit width and height in q4 (-1 for auto).
   (def style-with-size ((s Style) (w-q4 i64) (h-q4 i64)) -> Style
-    (if (and (= (Style-w-q4 s) w-q4) (= (Style-h-q4 s) h-q4))
-      s
-      (make-Style w-q4 h-q4
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+    (if (and (= (Style-w-q4 s) w-q4) (= (Style-h-q4 s) h-q4)) s (upd-style s w-q4 w-q4 h-q4 h-q4)))
 
   ;; Return a copy of Style s with updated minimum width and height in q4.
   (def style-with-min ((s Style) (min-w-q4 i64) (min-h-q4 i64)) -> Style
     (if (and (= (Style-min-w-q4 s) min-w-q4) (= (Style-min-h-q4 s) min-h-q4))
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  min-w-q4 min-h-q4
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+      s (upd-style s min-w-q4 min-w-q4 min-h-q4 min-h-q4)))
 
   ;; Return a copy of Style s with updated maximum width and height in q4.
   (def style-with-max ((s Style) (max-w-q4 i64) (max-h-q4 i64)) -> Style
     (if (and (= (Style-max-w-q4 s) max-w-q4) (= (Style-max-h-q4 s) max-h-q4))
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  max-w-q4 max-h-q4
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+      s (upd-style s max-w-q4 max-w-q4 max-h-q4 max-h-q4)))
 
   ;; Return a copy of Style s with updated flex grow, shrink, and basis (-1 for auto).
   (def style-with-flex ((s Style) (grow i64) (shrink i64) (basis-q4 i64)) -> Style
-    (if (and (= (Style-flex-grow s) grow)
-             (= (Style-flex-shrink s) shrink)
-             (= (Style-flex-basis-q4 s) basis-q4))
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  grow shrink basis-q4
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+    (if (and (= (Style-flex-grow s) grow) (= (Style-flex-shrink s) shrink) (= (Style-flex-basis-q4 s) basis-q4))
+      s (upd-style s flex-grow grow flex-shrink shrink flex-basis-q4 basis-q4)))
 
   ;; Return a copy of Style s with updated top, right, bottom, and left padding in q4.
   (def style-with-pad ((s Style) (top i64) (right i64) (bot i64) (left i64)) -> Style
-    (if (and (= (Style-pad-top-q4 s) top)
-             (= (Style-pad-right-q4 s) right)
-             (= (Style-pad-bot-q4 s) bot)
-             (= (Style-pad-left-q4 s) left))
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  top right bot left
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+    (if (and (= (Style-pad-top-q4 s) top) (= (Style-pad-right-q4 s) right)
+             (= (Style-pad-bot-q4 s) bot) (= (Style-pad-left-q4 s) left))
+      s (upd-style s pad-top-q4 top pad-right-q4 right pad-bot-q4 bot pad-left-q4 left)))
 
   ;; Return a copy of Style s with updated inter-child gap in q4.
   (def style-with-gap ((s Style) (gap-q4 i64)) -> Style
-    (if (= (Style-gap-q4 s) gap-q4)
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  gap-q4
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
+    (if (= (Style-gap-q4 s) gap-q4) s (upd-style s gap-q4 gap-q4)))
 
   ;; Return a copy of Style s with updated cross-axis align-items mode.
   (def style-with-align ((s Style) (align-items i64)) -> Style
-    (if (= (Style-align-items s) align-items)
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  align-items (Style-justify-content s) (Style-align-self s))))
+    (if (= (Style-align-items s) align-items) s (upd-style s align-items align-items)))
 
   ;; Return a copy of Style s with updated main-axis justify-content mode.
   (def style-with-justify ((s Style) (justify i64)) -> Style
-    (if (= (Style-justify-content s) justify)
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) justify (Style-align-self s))))
+    (if (= (Style-justify-content s) justify) s (upd-style s justify-content justify)))
 
   ;; Return a copy of Style s with updated align-self override (-1 inherits parent).
   (def style-with-align-self ((s Style) (align-self i64)) -> Style
-    (if (= (Style-align-self s) align-self)
-      s
-      (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                  (Style-min-w-q4 s) (Style-min-h-q4 s)
-                  (Style-max-w-q4 s) (Style-max-h-q4 s)
-                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                  (Style-gap-q4 s)
-                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                  (Style-align-items s) (Style-justify-content s) align-self)))
+    (if (= (Style-align-self s) align-self) s (upd-style s align-self align-self)))
 
   ;; Construct a BOX container VNode.
   (def v-box ((key i64) (style Style) (children (list VNode))) -> VNode
@@ -520,104 +466,92 @@
   (def- (rev-append a) ((pref (list a)) (tail (list a))) -> (list a)
     (if (null pref) tail (rev-append (cdr pref) (cons (car pref) tail))))
 
-  ;; Insert or replace a scalar i32 property in sorted ascending prop-id order (tail-recursive, O(1) stack).
-  (def- upsert-prop-i32-go ((ps (list PropI32)) (pid i64) (val i64) (acc (list PropI32))) -> (list PropI32)
-    (if (null ps)
-      (rev-append acc (list (make-PropI32 pid val)))
-      (let* ((hd (car ps))
-             (hpid (PropI32-prop-id hd)))
-        (cond
-          ((= hpid pid) (rev-append acc (cons (make-PropI32 pid val) (cdr ps))))
-          ((< pid hpid) (rev-append acc (cons (make-PropI32 pid val) ps)))
-          (t (upsert-prop-i32-go (cdr ps) pid val (cons hd acc)))))))
+  ;; Expand tail-recursive sorted ascending upsert loop body for key-value record lists.
+  (defmacro sorted-upsert-body (self key-fn ctor)
+    `(if (null xs)
+       (rev-append acc (list (,ctor k v)))
+       (let* ((hd (car xs)) (hk (,key-fn hd)))
+         (cond
+           ((= hk k) (rev-append acc (cons (,ctor k v) (cdr xs))))
+           ((< k hk) (rev-append acc (cons (,ctor k v) xs)))
+           (t (,self (cdr xs) k v (cons hd acc)))))))
 
-  ;; Insert or replace a scalar i32 property in sorted ascending prop-id order.
-  (def- upsert-prop-i32 ((ps (list PropI32)) (pid i64) (val i64)) -> (list PropI32)
-    (upsert-prop-i32-go ps pid val nil))
+  ;; Tail-recursive sorted upsert accumulator for PropI32 lists.
+  (def- upsert-prop-i32-go ((xs (list PropI32)) (k i64) (v i64) (acc (list PropI32))) -> (list PropI32)
+    (sorted-upsert-body upsert-prop-i32-go PropI32-prop-id make-PropI32))
 
-  ;; Insert or replace a string property in sorted ascending prop-id order (tail-recursive, O(1) stack).
-  (def- upsert-prop-str-go ((ps (list PropStr)) (pid i64) (val str) (acc (list PropStr))) -> (list PropStr)
-    (if (null ps)
-      (rev-append acc (list (make-PropStr pid val)))
-      (let* ((hd (car ps))
-             (hpid (PropStr-prop-id hd)))
-        (cond
-          ((= hpid pid) (rev-append acc (cons (make-PropStr pid val) (cdr ps))))
-          ((< pid hpid) (rev-append acc (cons (make-PropStr pid val) ps)))
-          (t (upsert-prop-str-go (cdr ps) pid val (cons hd acc)))))))
+  ;; Insert or replace a PropI32 entry keeping ascending prop-id order.
+  (def- upsert-prop-i32 ((xs (list PropI32)) (k i64) (v i64)) -> (list PropI32)
+    (upsert-prop-i32-go xs k v nil))
 
-  ;; Insert or replace a string property in sorted ascending prop-id order.
-  (def- upsert-prop-str ((ps (list PropStr)) (pid i64) (val str)) -> (list PropStr)
-    (upsert-prop-str-go ps pid val nil))
+  ;; Tail-recursive sorted upsert accumulator for PropStr lists.
+  (def- upsert-prop-str-go ((xs (list PropStr)) (k i64) (v str) (acc (list PropStr))) -> (list PropStr)
+    (sorted-upsert-body upsert-prop-str-go PropStr-prop-id make-PropStr))
 
-  ;; Insert or replace an event binding in sorted ascending ev-kind order (tail-recursive, O(1) stack).
-  (def- upsert-bind-go ((bs (list EventBind)) (ev-kind i64) (hid i64) (acc (list EventBind))) -> (list EventBind)
-    (if (null bs)
-      (rev-append acc (list (make-EventBind ev-kind hid)))
-      (let* ((hd (car bs))
-             (hk (EventBind-ev-kind hd)))
-        (cond
-          ((= hk ev-kind) (rev-append acc (cons (make-EventBind ev-kind hid) (cdr bs))))
-          ((< ev-kind hk) (rev-append acc (cons (make-EventBind ev-kind hid) bs)))
-          (t (upsert-bind-go (cdr bs) ev-kind hid (cons hd acc)))))))
+  ;; Insert or replace a PropStr entry keeping ascending prop-id order.
+  (def- upsert-prop-str ((xs (list PropStr)) (k i64) (v str)) -> (list PropStr)
+    (upsert-prop-str-go xs k v nil))
 
-  ;; Insert or replace an event binding in sorted ascending ev-kind order.
-  (def- upsert-bind ((bs (list EventBind)) (ev-kind i64) (hid i64)) -> (list EventBind)
-    (upsert-bind-go bs ev-kind hid nil))
+  ;; Tail-recursive sorted upsert accumulator for EventBind lists.
+  (def- upsert-bind-go ((xs (list EventBind)) (k i64) (v i64) (acc (list EventBind))) -> (list EventBind)
+    (sorted-upsert-body upsert-bind-go EventBind-ev-kind make-EventBind))
+
+  ;; Insert or replace an EventBind entry keeping ascending ev-kind order.
+  (def- upsert-bind ((xs (list EventBind)) (k i64) (v i64)) -> (list EventBind)
+    (upsert-bind-go xs k v nil))
+
+  ;; Single-allocation VNode updater macro validating keys at macro-expansion time and evaluating n once.
+  (defmacro upd-vnode (n &rest kvs)
+    (let* ((fields '(kind key style props-i32 props-str binds children lazy-spec scroll-spec))
+           (parse (lambda (self xs acc)
+                    (cond
+                      ((null xs) acc)
+                      ((not (pairp (cdr xs))) (error "upd-vnode: odd key-value arguments"))
+                      (t
+                       (let ((k (car xs)))
+                         (cond
+                           ((not (symbolp k)) (error (cat "upd-vnode: non-symbol field key " (format-sexp k))))
+                           ((null (member k fields)) (error (cat "upd-vnode: unknown field " (str k))))
+                           ((has acc k) (error (cat "upd-vnode: duplicate field " (str k))))
+                           (t (funcall self self (cddr xs) (put acc k (cadr xs))))))))))
+           (m (funcall parse parse kvs (map)))
+           (direct (and (symbolp n) (not (eq n t))))
+           (sv (if direct n `st#))
+           (mk (lambda (self fs)
+                 (if (null fs) nil
+                   (let ((f (car fs)))
+                     (cons (if (has m f) (get m f) (list (sym (cat "vnode-" (str f))) sv))
+                           (funcall self self (cdr fs)))))))
+           (body (cons 'make-VNode (funcall mk mk fields))))
+      (if direct body `(let ((,sv ,n)) ,body))))
 
   ;; Return a copy of VNode n with scalar prop pid set to val.
   (def vnode-set-i32 ((n VNode) (pid i64) (val i64)) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (upsert-prop-i32 (VNode-props-i32 n) pid val)
-                (VNode-props-str n) (VNode-binds n) (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+    (upd-vnode n props-i32 (upsert-prop-i32 (VNode-props-i32 n) pid val)))
 
   ;; Return a copy of VNode n with string prop pid set to val.
   (def vnode-set-str ((n VNode) (pid i64) (val str)) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n)
-                (upsert-prop-str (VNode-props-str n) pid val)
-                (VNode-binds n) (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+    (upd-vnode n props-str (upsert-prop-str (VNode-props-str n) pid val)))
 
   ;; Return a copy of VNode n with event binding (ev-kind -> handler-id) upserted.
   (def vnode-bind ((n VNode) (ev-kind i64) (handler-id i64)) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n) (VNode-props-str n)
-                (upsert-bind (VNode-binds n) ev-kind handler-id)
-                (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+    (upd-vnode n binds (upsert-bind (VNode-binds n) ev-kind handler-id)))
 
   ;; Return a copy of VNode n with replaced scalar property list.
-  (def vnode-with-props-i32 ((n VNode) (ps (list PropI32))) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                ps (VNode-props-str n) (VNode-binds n) (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+  (def vnode-with-props-i32 ((n VNode) (ps (list PropI32))) -> VNode (upd-vnode n props-i32 ps))
 
   ;; Return a copy of VNode n with replaced string property list.
-  (def vnode-with-props-str ((n VNode) (ps (list PropStr))) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n) ps (VNode-binds n) (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+  (def vnode-with-props-str ((n VNode) (ps (list PropStr))) -> VNode (upd-vnode n props-str ps))
 
   ;; Return a copy of VNode n with replaced event binding list.
-  (def vnode-with-binds ((n VNode) (bs (list EventBind))) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n) (VNode-props-str n) bs (VNode-children n)
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+  (def vnode-with-binds ((n VNode) (bs (list EventBind))) -> VNode (upd-vnode n binds bs))
 
   ;; Return a copy of VNode n with replaced children list.
-  (def vnode-with-children ((n VNode) (cs (list VNode))) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n) (VNode-props-str n) (VNode-binds n) cs
-                (VNode-lazy-spec n) (VNode-scroll-spec n)))
+  (def vnode-with-children ((n VNode) (cs (list VNode))) -> VNode (upd-vnode n children cs))
 
   ;; Return a copy of VNode n with updated ScrollSpec for programmatic ScrollView jumps.
   (def vnode-with-scroll-spec ((n VNode) (target-y-q4 i64) (jump-seq i64)) -> VNode
-    (make-VNode (VNode-kind n) (VNode-key n) (VNode-style n)
-                (VNode-props-i32 n) (VNode-props-str n) (VNode-binds n)
-                (VNode-children n) (VNode-lazy-spec n)
-                (res/Some (make-ScrollSpec target-y-q4 jump-seq))))
+    (upd-vnode n scroll-spec (res/Some (make-ScrollSpec target-y-q4 jump-seq))))
 
   ;; Look up scalar i32 property pid on VNode n, falling back to normative default.
   (def- find-prop-i32 ((ps (list PropI32)) (pid i64)) -> i64
