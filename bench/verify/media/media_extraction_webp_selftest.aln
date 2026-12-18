@@ -1,0 +1,1286 @@
+;;; bench/verify/media/media_extraction_webp_selftest.aln -- Negative mutation self-tests (cases 98..198)
+;;; for P24 (webp_riff_geom) and P25 (webp_lossless_geom) structural caller-drift checks.
+
+(module media_extraction_webp_selftest
+  (export run-self-test-webp-p24-p25)
+  (import media_extraction_ast :as ast)
+  (import media_extraction_webp :as webp_ext)
+
+  ;; Replaces the first occurrence of old with new in src (returns src unchanged if not found).
+  (def- replace-once ((src str) (old str) (new str)) -> str
+    (let ((p (string-find src old 0)))
+      (if (fx< p 0) src (cat (sub src 0 p) (cat new (sub src (fx+ p (len old)) (len src)))))))
+
+  ;; Replaces the nth (0-based) occurrence of old with new in src.
+  (def- replace-nth ((src str) (old str) (new str) (start i64) (idx i64)) -> str
+    (let ((p (string-find src old start)))
+      (cond
+        ((fx< p 0) src)
+        ((fx= idx 0) (cat (sub src 0 p) (cat new (sub src (fx+ p (len old)) (len src)))))
+        (t (replace-nth src old new (fx+ p (len old)) (fx- idx 1))))))
+
+  ;; Prints first failing self-test check and returns 1, or 0 if all pass.
+  (def- first-fail ((checks (list (pair bool str)))) -> i64 !io
+    (cond
+      ((null checks) 0)
+      ((not (car (car checks))) (progn (print-err (cat "[FAIL] media proof self-test" (cdr (car checks)))) 1))
+      (t (first-fail (cdr checks)))))
+
+  ;; Runs P24 (RIFF/VP8X/ANMF) negative mutation self-tests (cases 98..105).
+  (def- run-self-test-p24 ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((wb98 (replace-once wb "(if (not (wrg/riff-chunk-step-ok? 12 sz n))" "(if nil"))
+           (m98 (webp_ext/check-webp-p24-p25-caller-links wb98 wp wt wh))
+           (wb99 (replace-once wb "((not (wrg/riff-chunk-step-ok? i sz n))" "((wrg/riff-chunk-step-ok? i sz n)"))
+           (m99 (webp_ext/check-webp-p24-p25-caller-links wb99 wp wt wh))
+           (wb100 (replace-once wb "((not (wrg/anmf-chunk-ok? sz anmf-cnt max-frames))" "(nil"))
+           (m100 (webp_ext/check-webp-p24-p25-caller-links wb100 wp wt wh))
+           (wb101 (replace-once wb "((not (wrg/vp8x-canvas-ok? rw rh" "((wrg/vp8x-canvas-ok? rw rh"))
+           (m101 (webp_ext/check-webp-p24-p25-caller-links wb101 wp wt wh))
+           (wb102 (replace-once wb "(nxt (wrg/riff-chunk-next pos sz))" "(nxt (fx+ stop (fxand sz 1)))"))
+           (m102 (webp_ext/check-webp-p24-p25-caller-links wb102 wp wt wh))
+           (wb103 (replace-once wb "(not (wlg/vp8l-dims-ok? rw rh" "(not (wlg/vp8l-dims-ok? 0 rh"))
+           (m103 (webp_ext/check-webp-p24-p25-caller-links wb103 wp wt wh))
+           (wb104 (replace-once wb "(or (not (fx= (fxshr hd 29) 0))\n               (not (wlg/vp8l-dims-ok? rw rh"
+                                   "(or (not (fx= (fxshr hd 29) 0))\n               (and nil (not (wlg/vp8l-dims-ok? rw rh"))
+           (wb104b (replace-once wb104 "(c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))))\n           (res/Err \"webp: invalid VP8L header or dimensions exceed limits\"))"
+                                       "(c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))))\n           (res/Err \"webp: invalid VP8L header or dimensions exceed limits\"))"))
+           (m104 (webp_ext/check-webp-p24-p25-caller-links wb104b wp wt wh))
+           (wb105 (replace-once wb "(if (not (wrg/riff-chunk-step-ok? pos csz n))" "(if nil"))
+           (m105 (webp_ext/check-webp-p24-p25-caller-links wb105 wp wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:chunk-step-ok" m98) " 98: bypassed parse-riff riff-chunk-step-ok? was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m99) " 99: inverted walk-vp8x riff-chunk-step-ok? was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m100) " 100: bypassed walk-vp8x anmf-chunk-ok? was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m101) " 101: inverted parse-riff vp8x-canvas-ok? was accepted")
+          (cons (ast/str-in-list? "webp:walk-anmf-inner:chunk-next" m102) " 102: bypassed walk-anmf-inner riff-chunk-next was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m103) " 103: mutated rw->0 in parse-riff vp8l-dims-ok? was accepted")
+          (cons (ast/str-in-list? "webp:decode-vp8l-rgba:vp8l-dims-ok" m104) " 104: bypassed decode-vp8l-rgba vp8l-dims-ok? was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m105) " 105: bypassed trailing-riff-ok? riff-chunk-step-ok? was accepted")))))
+
+  ;; Runs P25 (VP8L lossless) negative mutation self-tests (cases 106..116).
+  (def- run-self-test-p25 ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((wp106 (replace-once wp "(wlg/vp8l-subsample-size n shift)" "n"))
+           (m106 (webp_ext/check-webp-p24-p25-caller-links wb wp106 wt wh))
+           (wp107 (replace-once wp "(o (wlg/vp8l-tile-index x y shift (model-stride m)))" "(o 0)"))
+           (m107 (webp_ext/check-webp-p24-p25-caller-links wb wp107 wt wh))
+           ;; 108) Single-site deletion of 1st tail-loop color-cache-hash call (Neon M8 / Sol #2)
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (wp108 (replace-nth wp "(wlg/vp8l-color-cache-hash v cb)" "0" tl-pos 0))
+           (m108 (webp_ext/check-webp-p24-p25-caller-links wb wp108 wt wh))
+           (wp109 (replace-once wp "(if (and (not (fx= flag 0)) (not (wlg/vp8l-color-cache-bits-ok? cache)))" "(if nil"))
+           (m109 (webp_ext/check-webp-p24-p25-caller-links wb wp109 wt wh))
+           (wp110 (replace-once wp "(cache-size (wlg/vp8l-color-cache-size cache))"
+                                   "(cache-size (fx* 0 (wlg/vp8l-color-cache-size cache)))"))
+           (m110 (webp_ext/check-webp-p24-p25-caller-links wb wp110 wt wh))
+           (wt111 (replace-once wt "(if (not (wlg/vp8l-palette-size-ok? v))\n                  (res/Err \"webp: truncated color index table\")"
+                                   "(if nil\n                  (res/Err \"webp: truncated color index table\")"))
+           (m111 (webp_ext/check-webp-p24-p25-caller-links wb wp wt111 wh))
+           (wt112 (replace-once wt "(if (not (wlg/vp8l-palette-size-ok? v))"
+                                   "(if (wlg/vp8l-palette-size-ok? v)"))
+           (m112 (webp_ext/check-webp-p24-p25-caller-links wb wp wt112 wh))
+           (wh113 (replace-once wh "((wlg/vp8l-huff-len-ok? k)" "((fx< k 16)"))
+           (m113 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh113))
+           (wb114 (replace-once wb "(rw (u24le s 24))" "(rw 0)"))
+           (m114 (webp_ext/check-webp-p24-p25-caller-links wb114 wp wt wh))
+           (wb115 (replace-once wb "((not (fx= rsv 0)) (res/Err \"webp: non-zero VP8X reserved bits\"))"
+                                   "((not (fx= rsv 0)) (res/Ok (make-rifflayout 'vp8x 1 1 nil nil 'none 0 0 0 0 0 0 0 0 nil 0 0)))"))
+           (m115 (webp_ext/check-webp-p24-p25-caller-links wb115 wp wt wh))
+           (wt116 (replace-once wt "(wlg/vp8l-palette-xbits n)" "0"))
+           (m116 (webp_ext/check-webp-p24-p25-caller-links wb wp wt116 wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:ceil-shift:subsample-size" m106) " 106: bypassed ceil-shift vp8l-subsample-size was accepted")
+          (cons (ast/str-in-list? "webp_pixels:group-at-xy:tile-index" m107) " 107: bypassed group-at-xy vp8l-tile-index was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m108) " 108: single-site deletion of 1st tail-loop hash was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m109) " 109: bypassed decode-pixels-core vp8l-color-cache-bits-ok? was accepted")
+          (cons (ast/str-in-list? "webp_pixels:with-meta-core:color-cache-size" m110) " 110: zero-absorbed with-meta-core vp8l-color-cache-size was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m111) " 111: bypassed read-palette-budget vp8l-palette-size-ok? was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m112) " 112: inverted transforms-u8 vp8l-palette-size-ok? was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m113) " 113: bypassed webp_huffman vp8l-huff-len-ok? was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m114) " 114: VP8X rw=0 provenance bypass was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m115) " 115: VP8X early Ok before canvas guard was accepted")
+          (cons (ast/str-in-list? "webp_transform:bundle-bits:palette-xbits" m116) " 116: bypassed bundle-bits vp8l-palette-xbits was accepted")))))
+
+  ;; Runs adversarial Round-2 semantic mutant self-tests M1..M5 + Opus C..E (cases 117..124).
+  (def- run-self-test-mutants-a ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* (;; 117) Neon M1a: unconditional (t (decode-model-core ...)) inserted before vp8l-dims-ok?
+           (wp117 (replace-once wp "((fx< rem-lut 0) (err-pix-meta -6 0 rem-work))"
+                                   "((fx< rem-lut 0) (err-pix-meta -6 0 rem-work))\n        (t (make-pixmeta 0 p 0 (i32-vec-make 0 0) 1 0 0 rem-lut rem-work))"))
+           (m117 (webp_ext/check-webp-p24-p25-caller-links wb wp117 wt wh))
+           ;; 118) Neon M1b / Opus C: dims-ok moved into unreachable ((fx< 1 0) ...) clause with unguarded fallthrough
+           (wp118 (replace-once wp "((or (fx<= max-pixels 0) (fx> max-pixels 33554432)\n             (not (wlg/vp8l-dims-ok? (fx- w 1) (fx- height 1) 16384 16384 max-pixels (fxshl max-pixels 2)))\n             (fx> end 2147483647) (fx< p 0) (fx> p end)\n             (fx> rem-lut 8388608))\n         (err-pix-meta -1 rem-lut rem-work))"
+                                   "((fx< 1 0) (if (not (wlg/vp8l-dims-ok? (fx- w 1) (fx- height 1) 16384 16384 max-pixels (fxshl max-pixels 2))) (err-pix-meta -1 rem-lut rem-work) (decode-model-core in p w height main 0 limit max-groups max-pixels rem-lut rem-work budgeted)))"))
+           (m118 (webp_ext/check-webp-p24-p25-caller-links wb wp118 wt wh))
+           ;; 119) Neon M2: discarded progn wrapping cache-bits-ok guard in decode-pixels-core
+           (wp119 (replace-once wp "(if (and (not (fx= flag 0)) (not (wlg/vp8l-color-cache-bits-ok? cache)))\n                 (err-pix-meta -2 rem-lut rem-work)"
+                                   "(progn (if (and (not (fx= flag 0)) (not (wlg/vp8l-color-cache-bits-ok? cache))) (err-pix-meta -2 rem-lut rem-work) (err-pix-meta -2 rem-lut rem-work))"))
+           (m119 (webp_ext/check-webp-p24-p25-caller-links wb wp119 wt wh))
+           ;; 120) Neon M3 / Sol #2: mutating (not (fx= flag 0)) -> (fx= 1 2) in read-pixel-meta
+           (wp120 (replace-once wp "(if (and (not (fx= flag 0)) (not (wlg/vp8l-color-cache-bits-ok? cache)))"
+                                   "(if (and (fx= 1 2) (not (wlg/vp8l-color-cache-bits-ok? cache)))"))
+           (m120 (webp_ext/check-webp-p24-p25-caller-links wb wp120 wt wh))
+           ;; 121) Opus D: nesting palette guard inside dead (if (fx< v -5) ...) in transforms-u8
+           (wt121 (replace-once wt "(if (not (wlg/vp8l-palette-size-ok? v))"
+                                   "(if (fx< v -5) (if (not (wlg/vp8l-palette-size-ok? v)) (res/Err \"dead\"))"))
+           (m121 (webp_ext/check-webp-p24-p25-caller-links wb wp wt121 wh))
+           ;; 122) Neon M4 / Opus E1: inverted polarity of riff-chunk-step-ok? in trailing-riff-ok?
+           (wb122 (replace-once wb "(if (not (wrg/riff-chunk-step-ok? pos csz n))"
+                                   "(if (wrg/riff-chunk-step-ok? pos csz n)"))
+           (m122 (webp_ext/check-webp-p24-p25-caller-links wb122 wp wt wh))
+           ;; 123) Neon M5 / Opus E2: inverted polarity of vp8l-huff-len-ok? in webp_huffman:read-lengths
+           (wh123 (replace-once wh "((wlg/vp8l-huff-len-ok? k)" "((not (wlg/vp8l-huff-len-ok? k))"))
+           (m123 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh123))
+           ;; 124) Opus A1: fake rw=0, rh=0 while computing w/height from hd in decode-vp8l-rgba
+           (dl-pos (string-find wb "(def- decode-vp8l-rgba " 0))
+           (wb124 (replace-nth wb "(rw (fxand hd 16383))" "(rw 0)" dl-pos 0))
+           (m124 (webp_ext/check-webp-p24-p25-caller-links wb124 wp wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-core:dims-ok" m117) " 117: M1a early unconditional clause before dims-ok was accepted")
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-core:dims-ok" m118) " 118: M1b/Opus-C dead-clause dims-ok was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m119) " 119: M2 discarded progn cache-bits-ok was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m120) " 120: M3 mutated (fx= 1 2) conjunct in read-pixel-meta was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m121) " 121: Opus-D dead-if nested palette guard was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m122) " 122: M4/Opus-E1 inverted trailing-riff-ok? polarity was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m123) " 123: M5/Opus-E2 inverted read-lengths polarity was accepted")
+          (cons (ast/str-in-list? "webp:decode-vp8l-rgba:vp8l-dims-ok" m124) " 124: Opus-A1 fake rw=0 provenance in decode-vp8l-rgba was accepted")))))
+
+  ;; Runs adversarial Round-2 semantic mutant self-tests M6..M8 + Opus A2/B + hot-loop hash (cases 125..132).
+  (def- run-self-test-mutants-b ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* (;; 125) Opus A2 / Neon M7a: early ((fx>= rw 0) (res/Ok ...)) before vp8l-dims-ok? in decode-vp8l-rgba
+           (dl-pos (string-find wb "(def- decode-vp8l-rgba " 0))
+           (wb125 (replace-nth wb "(cond\n          ((or (not (fx= (fxshr hd 29) 0))"
+                                  "(cond\n          ((fx>= rw 0) (res/Ok (cons (cons (u8-vec-make 0 0) nil) (cons rem-lut rem-work))))\n          ((or (not (fx= (fxshr hd 29) 0))"
+                                  dl-pos 0))
+           (m125 (webp_ext/check-webp-p24-p25-caller-links wb125 wp wt wh))
+           ;; 126) Neon M7b: early ((fx> sz 0) (res/Ok ...)) before vp8l-dims-ok? in parse-riff VP8L arm
+           (pr-pos (string-find wb "(def- parse-riff " 0))
+           (wb126 (replace-nth wb "((not (trailing-riff-ok? s nxt n rem0)) (res/Err \"webp: truncated trailing RIFF chunk after VP8L\"))"
+                                  "((fx> sz 0) (res/Ok (make-rifflayout 'vp8l 1 1 nil nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0)))\n                 ((not (trailing-riff-ok? s nxt n rem0)) (res/Err \"webp: truncated trailing RIFF chunk after VP8L\"))"
+                                  pr-pos 0))
+           (m126 (webp_ext/check-webp-p24-p25-caller-links wb126 wp wt wh))
+           ;; 127) Opus B1: early recursive clause skipping riff-chunk-step-ok? in walk-vp8x
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (wb127 (replace-nth wb "((or (fx<= left 0) (fx> (fx+ i 8) n)) (res/Err \"webp: truncated or oversized RIFF chunk list\"))"
+                                  "((fx< i n) (walk-vp8x s n (fx+ i 8) (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 es0 ee0 pending-alph anmfs work))\n      ((or (fx<= left 0) (fx> (fx+ i 8) n)) (res/Err \"webp: truncated or oversized RIFF chunk list\"))"
+                                  wv-pos 0))
+           (m127 (webp_ext/check-webp-p24-p25-caller-links wb127 wp wt wh))
+           ;; 128) Opus B2: early recursive clause skipping riff-chunk-step-ok? in walk-anmf-inner
+           (wa-pos (string-find wb "(def- walk-anmf-inner " 0))
+           (wb128 (replace-nth wb "((fx<= left 0) (res/Err \"webp: ANMF sub-chunk limit exceeded\"))"
+                                  "((fx< pos end) (walk-anmf-inner s (fx+ pos 8) end (fx- left 1) ikind is0 ie0 as0 ae0 pending-alph work))\n      ((fx<= left 0) (res/Err \"webp: ANMF sub-chunk limit exceeded\"))"
+                                  wa-pos 0))
+           (m128 (webp_ext/check-webp-p24-p25-caller-links wb128 wp wt wh))
+           ;; 129) Neon M6a: fake sz=0 instead of (c/u32le s (fx+ i 4)) in walk-vp8x
+           (wb129 (replace-nth wb "(sz (c/u32le s (fx+ i 4)))" "(sz 0)" wv-pos 0))
+           (m129 (webp_ext/check-webp-p24-p25-caller-links wb129 wp wt wh))
+           ;; 130) Neon M6b: fake csz=0 instead of (c/u32le s (fx+ pos 4)) in trailing-riff-ok?
+           (tr-pos (string-find wb "(def- trailing-riff-ok? " 0))
+           (wb130 (replace-nth wb "(csz (c/u32le s (fx+ pos 4)))" "(csz 0)" tr-pos 0))
+           (m130 (webp_ext/check-webp-p24-p25-caller-links wb130 wp wt wh))
+           ;; 131) Neon M8b: single-site deletion of 2nd tail-loop color-cache-hash call
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (wp131 (replace-nth wp "(wlg/vp8l-color-cache-hash v cb)" "0" tl-pos 1))
+           (m131 (webp_ext/check-webp-p24-p25-caller-links wb wp131 wt wh))
+           ;; 132) Hot-loop color-cache-hash deletion in fast-lit-cc-ca
+           (ca-pos (string-find wp "(def- fast-lit-cc-ca " 0))
+           (wp132 (replace-nth wp "(wlg/vp8l-color-cache-hash v1 cb)" "0" ca-pos 0))
+           (m132 (webp_ext/check-webp-p24-p25-caller-links wb wp132 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:decode-vp8l-rgba:vp8l-dims-ok" m125) " 125: Opus-A2/M7a early Ok before decode-vp8l-rgba dims-ok was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m126) " 126: M7b early Ok before parse-riff vp8l-dims-ok was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m127) " 127: Opus-B1 early recursive bypass in walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:walk-anmf-inner:chunk-step-ok" m128) " 128: Opus-B2 early recursive bypass in walk-anmf-inner was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m129) " 129: M6a fake sz=0 provenance in walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m130) " 130: M6b fake csz=0 provenance in trailing-riff-ok? was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m131) " 131: M8b single-site deletion of 2nd tail-loop hash was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca:color-cache-hash" m132) " 132: hot-loop color-cache-hash deletion in fast-lit-cc-ca was accepted")))))
+
+  ;; Runs Pass-2 adversarial mutant self-tests for color-cache write sites and count-live-exact (cases 133..141).
+  (def- run-self-test-mutants-c ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((tl-pos (string-find wp "(def- tail-loop " 0))
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (tg-pos (string-find wp "(def- fast-tile-gen " 0))
+           (am-pos (string-find wp "(def- apply-match-copy! " 0))
+           (cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (go-pos (string-find wp "(def- fast-lit-gonly " 0))
+           (ul-pos (string-find wp "(def- copy-match-u8-loop! " 0))
+           ;; 133) Zero-absorbing (fx* 0 HASH) in tail-loop
+           (wp133 (replace-nth wp "(wlg/vp8l-color-cache-hash v cb)" "(fx* 0 (wlg/vp8l-color-cache-hash v cb))" tl-pos 0))
+           (m133 (webp_ext/check-webp-p24-p25-caller-links wb wp133 wt wh))
+           ;; 134) Zero-absorbing (fxand 0 HASH) in copy-match-cc
+           (wp134 (replace-nth wp "(wlg/vp8l-color-cache-hash v cb)" "(fxand 0 (wlg/vp8l-color-cache-hash v cb))" cc-pos 0))
+           (m134 (webp_ext/check-webp-p24-p25-caller-links wb wp134 wt wh))
+           ;; 135) Zero-absorbing (fxshr HASH 40) in fast-tile-gen
+           (wp135 (replace-nth wp "(wlg/vp8l-color-cache-hash v cb)" "(fxshr (wlg/vp8l-color-cache-hash v cb) 40)" tg-pos 0))
+           (m135 (webp_ext/check-webp-p24-p25-caller-links wb wp135 wt wh))
+           ;; 136) Identical if-branch (if (fx= HASH -7) n n) in apply-match-copy!
+           (wp136 (replace-nth wp "(fx+ n (wlg/vp8l-color-cache-hash v cb))" "(if (fx= (wlg/vp8l-color-cache-hash v cb) -7) n n)" am-pos 0))
+           (m136 (webp_ext/check-webp-p24-p25-caller-links wb wp136 wt wh))
+           ;; 137) Constant shadowing (let ((v 0)) ...) around color-cache write in fast-lit-cc-ca-sec
+           (wp137 (replace-nth wp "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)"
+                                  "(let ((v 0)) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v))" cs-pos 0))
+           (m137 (webp_ext/check-webp-p24-p25-caller-links wb wp137 wt wh))
+           ;; 138) Discarded progn wrapping color-cache write in copy-match-cc
+           (wp138 (replace-nth wp "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)"
+                                  "(progn (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) o1)" cc-pos 0))
+           (m138 (webp_ext/check-webp-p24-p25-caller-links wb wp138 wt wh))
+           ;; 139) Constant-index write with decoupled dummy hash in fast-lit-gonly
+           (wp139 (replace-nth wp "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)"
+                                  "(if (fx= (wlg/vp8l-color-cache-hash v cb) -1) (i32-vec-set o1 cbase v) (i32-vec-set o1 cbase v))" go-pos 0))
+           (m139 (webp_ext/check-webp-p24-p25-caller-links wb wp139 wt wh))
+           ;; 140) u8 color-cache write constant-index replacement in copy-match-u8-loop!
+           (wp140 (replace-nth wp "(u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v)"
+                                  "(if (fx>= (wlg/vp8l-color-cache-hash v cb) 0) (u8-vec-set-u32 b1 (fxshl n 2) v) b1)" ul-pos 0))
+           (m140 (webp_ext/check-webp-p24-p25-caller-links wb wp140 wt wh))
+           ;; 141) Constant short-circuit (or t ...) dummy hash in apply-match-copy!
+           (wp141 (replace-nth wp "(if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)"
+                                  "(if (or t (fx= (wlg/vp8l-color-cache-hash v cb) 0)) (i32-vec-set o1 n v) o1)" am-pos 0))
+           (m141 (webp_ext/check-webp-p24-p25-caller-links wb wp141 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m133) " 133: zero-absorbing (fx* 0 HASH) in tail-loop was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m134) " 134: zero-absorbing (fxand 0 HASH) in copy-match-cc was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-tile-gen:color-cache-hash" m135) " 135: zero-absorbing (fxshr HASH 40) in fast-tile-gen was accepted")
+          (cons (ast/str-in-list? "webp_pixels:apply-match-copy!:color-cache-hash" m136) " 136: identical if-branch HASH bypass in apply-match-copy! was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m137) " 137: constant-shadow (let ((v 0)) ...) in fast-lit-cc-ca-sec was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m138) " 138: discarded progn color-cache write in copy-match-cc was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-gonly:color-cache-hash" m139) " 139: decoupled constant-index write in fast-lit-gonly was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-u8-loop!:color-cache-hash" m140) " 140: u8 constant-index write in copy-match-u8-loop! was accepted")
+          (cons (ast/str-in-list? "webp_pixels:apply-match-copy!:color-cache-hash" m141) " 141: short-circuit (or t ...) dummy hash in apply-match-copy! was accepted")))))
+
+  ;; Runs Pass-2 adversarial mutant self-tests for subtree carving and guarded value flow (cases 142..151).
+  (def- run-self-test-mutants-d ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (dl-pos (string-find wb "(def- decode-vp8l-rgba " 0))
+           (tu8-pos (string-find wt "(def- read-transforms-list " 0))
+           (rl-pos (string-find wh "(def- read-lengths " 0))
+           (dpc-pos (string-find wp "(def- read-pixel-meta-ex " 0))
+           ;; 142) Subtree carving: unguarded (if (fx= tag 1480085590) (res/Ok ...) (case tag ...)) in parse-riff
+           (wb142 (replace-nth wb "(case tag"
+                                  "(if (fx= tag 1480085590) (res/Ok (make-rifflayout 'vp8x 1 1 nil nil 'none 0 0 0 0 0 0 0 0 nil 0 0)) (case tag" pr-pos 0))
+           (wb142b (replace-nth wb142 "(else (res/Err \"webp: unrecognized first WebP chunk\"))))))))"
+                                      "(else (res/Err \"webp: unrecognized first WebP chunk\")))))))))" pr-pos 0))
+           (m142 (webp_ext/check-webp-p24-p25-caller-links wb142b wp wt wh))
+           ;; 143) Early non-disjoint ((fx> kind 2) (res/Ok ...)) before ((fx= kind 3) ...) in transforms-u8
+           (wt143 (replace-nth wt "((fx= kind 3)"
+                                  "((fx> kind 2) (res/Ok (cons (RgbaI32 (make-rgbaready (i32-vec-make 0 0) nil (i32-vec-make 0 0))) (cons rem-huff rem-work))))\n               ((fx= kind 3)" tu8-pos 0))
+           (m143 (webp_ext/check-webp-p24-p25-caller-links wb wp wt143 wh))
+           ;; 144) Guarded cw mutated to (fx+ cw 70000) in parse-riff -> walk-vp8x
+           (wb144 (replace-nth wb "(fxor (fxshl cw 25) ch)"
+                                  "(fxor (fxshl (fx+ cw 70000) 25) ch)" pr-pos 0))
+           (m144 (webp_ext/check-webp-p24-p25-caller-links wb144 wp wt wh))
+           ;; 145) Guarded w mutated to (fx+ w 70000) in parse-riff VP8L make-rifflayout
+           (wb145 (replace-nth wb "(make-rifflayout 'vp8l w h ha nil 'vp8l data stop"
+                                  "(make-rifflayout 'vp8l (fx+ w 70000) h ha nil 'vp8l data stop" pr-pos 0))
+           (m145 (webp_ext/check-webp-p24-p25-caller-links wb145 wp wt wh))
+           ;; 146) Mutated nxt -> (fx+ i 8) in recursive walk-vp8x call
+           (wb146 (replace-nth wb "(walk-vp8x s n nxt nl" "(walk-vp8x s n (fx+ i 8) nl" wv-pos 0))
+           (m146 (webp_ext/check-webp-p24-p25-caller-links wb146 wp wt wh))
+           ;; 147) Out-of-span payload end (fx+ stop 999) in walk-vp8x ANMF span
+           (wb147 (replace-nth wb "(cons (cons data stop) anmfs)" "(cons (cons data (fx+ stop 999)) anmfs)" wv-pos 0))
+           (m147 (webp_ext/check-webp-p24-p25-caller-links wb147 wp wt wh))
+           ;; 148) Guarded w mutated to (fx+ w 70000) in decode-vp8l-rgba -> decode-transforms-u8-hw
+           (wb148 (replace-nth wb "(tr/decode-transforms-u8-hw bi b0 w height"
+                                  "(tr/decode-transforms-u8-hw bi b0 (fx+ w 70000) height" dl-pos 0))
+           (m148 (webp_ext/check-webp-p24-p25-caller-links wb148 wp wt wh))
+           ;; 149) Discarded (u8-vec-set out i k) in webp_huffman:read-lengths
+           (wh149 (replace-nth wh "(u8-vec-set out i k)" "(progn (u8-vec-set out i k) out)" rl-pos 0))
+           (m149 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh149))
+           ;; 150) Unpacked w passed instead of (wlg/vp8l-subsample-size w shift) to recursive transforms-u8
+           (wt150 (replace-nth wt "(wlg/vp8l-subsample-size w shift)" "w" tu8-pos 0))
+           (m150 (webp_ext/check-webp-p24-p25-caller-links wb wp wt150 wh))
+           ;; 151) Mutated (fx+ cache 1) passed to decode-model-core in decode-pixels-core
+           (wp151 (replace-nth wp "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)"
+                                  "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 (fx+ cache 1) rem-lut rem-work)" dpc-pos 0))
+           (m151 (webp_ext/check-webp-p24-p25-caller-links wb wp151 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m142) " 142: parse-riff unguarded if-carve before case tag was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m143) " 143: transforms-u8 early (fx> kind 2) Ok clause was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m144) " 144: parse-riff mutated (fx+ cw 70000) in walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m145) " 145: parse-riff mutated (fx+ w 70000) in make-rifflayout was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m146) " 146: walk-vp8x mutated (fx+ i 8) recursive nxt was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m147) " 147: walk-vp8x mutated (fx+ stop 999) ANMF span was accepted")
+          (cons (ast/str-in-list? "webp:decode-vp8l-rgba:vp8l-dims-ok" m148) " 148: decode-vp8l-rgba mutated (fx+ w 70000) was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m149) " 149: read-lengths discarded u8-vec-set write was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m150) " 150: transforms-u8 unpacked w instead of subsample-size was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m151) " 151: decode-pixels-core mutated (fx+ cache 1) was accepted")))))
+
+  ;; Runs Pass-3 adversarial mutant self-tests for RIFF endpoints and lexical let/let* shadowing (cases 152..163).
+  (def- run-self-test-mutants-e ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (wa-pos (string-find wb "(def- walk-anmf-inner " 0))
+           (dl-pos (string-find wb "(def- decode-vp8l-rgba " 0))
+           (rpb-pos (string-find wt "(def- read-transforms-list " 0))
+           (tu8-pos (string-find wt "(def- read-transforms-list " 0))
+           (rl-pos (string-find wh "(def- read-lengths " 0))
+           (dpc-pos (string-find wp "(def- read-pixel-meta-ex " 0))
+           ;; 152) Sol H1: extended VP8L payload end (fx+ stop 999) in outer walk-vp8x
+           (wb152 (replace-nth wb "(set-pair! st 2 data stop)" "(set-pair! st 2 data (fx+ stop 999))" wv-pos 0))
+           (m152 (webp_ext/check-webp-p24-p25-caller-links wb152 wp wt wh))
+           ;; 153) Sol H1: extended VP8L payload end (fx+ stop 999) in nested walk-anmf-inner
+           (wb153 (replace-nth wb "(set-pair! st 0 data stop)" "(set-pair! st 0 data (fx+ stop 999))" wa-pos 0))
+           (m153 (webp_ext/check-webp-p24-p25-caller-links wb153 wp wt wh))
+           ;; 154) Sol H1: shadowing simple VP8L payload end stop before make-rifflayout in parse-riff
+           (wb154 (replace-nth wb "(res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0))"
+                                  "(let ((stop (fx+ stop 999))) (res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0)))" pr-pos 0))
+           (m154 (webp_ext/check-webp-p24-p25-caller-links wb154 wp wt wh))
+           ;; 155) Neon M1 / Opus N8: shadowing w before make-rifflayout in parse-riff VP8L arm
+           (wb155 (replace-nth wb "(res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0))"
+                                  "(let ((w (fx+ w 70000))) (res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0)))" pr-pos 0))
+           (m155 (webp_ext/check-webp-p24-p25-caller-links wb155 wp wt wh))
+           ;; 156) Neon M1 / Opus N9: shadowing cw before walk-vp8x in parse-riff VP8X arm
+           (wb156 (replace-nth wb "(walk-vp8x s n nxt rem0 max-frames 0 (fxor (fxshl cw 25) ch)"
+                                  "(let ((cw (fx+ cw 70000))) (walk-vp8x s n nxt rem0 max-frames 0 (fxor (fxshl cw 25) ch)" pr-pos 0))
+           (wb156b (replace-nth wb156 "(i64-vec-make 8 0) nil 16)"
+                                      "(i64-vec-make 8 0) nil 16))" pr-pos 0))
+           (m156 (webp_ext/check-webp-p24-p25-caller-links wb156b wp wt wh))
+           ;; 157) Neon M1 / Opus N11: shadowing stop in walk-vp8x ANMF arm
+           (wb157 (replace-nth wb "(t (walk-vp8x s n nxt nl max-frames (fx+ anmf-cnt 1)"
+                                  "(t (let ((stop (fx+ stop 999))) (walk-vp8x s n nxt nl max-frames (fx+ anmf-cnt 1)" wv-pos 0))
+           (wb157b (replace-nth wb157 "(cons (cons data stop) anmfs) w1))" "(cons (cons data stop) anmfs) w1)))" wv-pos 0))
+           (m157 (webp_ext/check-webp-p24-p25-caller-links wb157b wp wt wh))
+           ;; 158) Opus N12b: re-binding w in let* after npx in decode-vp8l-rgba
+           (wb158 (replace-nth wb "(npx (fx* w height)))" "(npx (fx* w height)) (w (fx+ w 70000)))" dl-pos 0))
+           (m158 (webp_ext/check-webp-p24-p25-caller-links wb158 wp wt wh))
+           ;; 159) Sol H1 / Neon M1 / Opus N10: re-binding checked Huffman length k to 16 in read-lengths
+           (wh159 (replace-nth wh "(let ((i1 (fx+ i 1)))" "(let ((i1 (fx+ i 1)) (k 16))" rl-pos 0))
+           (m159 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh159))
+           ;; 160) Sol H1: shadowing palette shift with 0 in read-palette-budget
+           (wt160 (replace-nth wt "(read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)"
+                                  "(let ((shift 0)) (read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)" rpb-pos 0))
+           (wt160b (replace-nth wt160 "(sub-rw ppix plen rem-work bud))" "(sub-rw ppix plen rem-work bud)))" rpb-pos 0))
+           (m160 (webp_ext/check-webp-p24-p25-caller-links wb wp wt160b wh))
+           ;; 161) Sol H1: shadowing palette shift with 0 in transforms-u8
+           (wt161 (replace-nth wt "(read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)"
+                                  "(let ((shift 0)) (read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)" tu8-pos 0))
+           (wt161b (replace-nth wt161 "(sub-rw ppix plen rem-work bud))"
+                                      "(sub-rw ppix plen rem-work bud)))" tu8-pos 0))
+           (m161 (webp_ext/check-webp-p24-p25-caller-links wb wp wt161b wh))
+           ;; 162) Neon M1: shadowing w in transforms-u8 palette arm
+           (wt162 (replace-nth wt "(read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)"
+                                  "(let ((w (fx+ w 999))) (read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift)" tu8-pos 0))
+           (wt162b (replace-nth wt162 "(sub-rw ppix plen rem-work bud))"
+                                      "(sub-rw ppix plen rem-work bud)))" tu8-pos 0))
+           (m162 (webp_ext/check-webp-p24-p25-caller-links wb wp wt162b wh))
+           ;; 163) Neon M1 / Opus N7: shadowing cache with 15 in decode-pixels-core
+           (wp163 (replace-nth wp "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)"
+                                  "(let ((cache 15)) (make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work))" dpc-pos 0))
+           (m163 (webp_ext/check-webp-p24-p25-caller-links wb wp163 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m152) " 152: walk-vp8x VP8L extended stop+999 was accepted")
+          (cons (ast/str-in-list? "webp:walk-anmf-inner:chunk-step-ok" m153) " 153: walk-anmf-inner VP8L extended stop+999 was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m154) " 154: parse-riff VP8L let-shadowed stop was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m155) " 155: parse-riff VP8L let-shadowed w was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m156) " 156: parse-riff VP8X let-shadowed cw was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m157) " 157: walk-vp8x ANMF let-shadowed stop was accepted")
+          (cons (ast/str-in-list? "webp:decode-vp8l-rgba:vp8l-dims-ok" m158) " 158: decode-vp8l-rgba let* re-bound w was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m159) " 159: read-lengths let-shadowed k=16 was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m160) " 160: read-palette-budget let-shadowed shift=0 was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m161) " 161: transforms-u8 let-shadowed shift=0 was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m162) " 162: transforms-u8 let-shadowed w+999 was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m163) " 163: decode-pixels-core let-shadowed cache=15 was accepted")))))
+
+  ;; Runs Pass-3 adversarial mutant self-tests for color-cache shadowing, test-only writes, and constant branches (cases 164..174).
+  (def- run-self-test-mutants-f ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (ca-pos (string-find wp "(def- fast-lit-cc-ca " 0))
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (r5-pos (string-find wp "(def- r5-sec-one-u8! " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (tl-pat "(i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v)")
+           ;; 164) Sol H1 / Opus N4: computed-zero (let ((v (fx* v 0))) WRITE) in fast-lit-cc-ca-sec
+           (wp164 (replace-nth wp cc-pat (cat "(let ((v (fx* v 0))) " (cat cc-pat ")")) cs-pos 0))
+           (m164 (webp_ext/check-webp-p24-p25-caller-links wb wp164 wt wh))
+           ;; 165) Sol H1: computed-zero (let ((v (fx- v v))) WRITE) in fast-lit-cc-ca-sec
+           (wp165 (replace-nth wp cc-pat (cat "(let ((v (fx- v v))) " (cat cc-pat ")")) cs-pos 0))
+           (m165 (webp_ext/check-webp-p24-p25-caller-links wb wp165 wt wh))
+           ;; 166) Sol H1: color-cache write moved into if-test with constant-index write as result
+           (wp166 (replace-nth wp cc-pat (cat "(if (eq " (cat cc-pat " nil) (i32-vec-set o1 cbase v) (i32-vec-set o1 cbase v))")) cs-pos 0))
+           (m166 (webp_ext/check-webp-p24-p25-caller-links wb wp166 wt wh))
+           ;; 167) Neon M2: mutating (cb (fxshr masks-cb 33)) -> (cb 0) in fast-lit-cc-ca
+           (wp167 (replace-nth wp "(cb (fxshr masks-cb 33))" "(cb 0)" ca-pos 0))
+           (m167 (webp_ext/check-webp-p24-p25-caller-links wb wp167 wt wh))
+           ;; 168) Neon M2 / Opus N6: wrapping color-cache write in (let ((cb 0)) WRITE) in tail-loop
+           (wp168 (replace-nth wp tl-pat (cat "(let ((cb 0)) " (cat tl-pat ")")) tl-pos 0))
+           (m168 (webp_ext/check-webp-p24-p25-caller-links wb wp168 wt wh))
+           ;; 169) Opus N1: re-binding (n 0) in inner let* of r5-sec-one-u8!
+           (wp169 (replace-nth wp "(v (u8-vec-u32-at buf (fxshl (fx+ n (fx- sym0 280)) 2)))"
+                                  "(n 0) (v (u8-vec-u32-at buf (fxshl (fx+ n (fx- sym0 280)) 2)))" r5-pos 0))
+           (m169 (webp_ext/check-webp-p24-p25-caller-links wb wp169 wt wh))
+           ;; 170) Opus N2: re-binding (cb 1) in inner let* of r5-sec-one-u8!
+           (wp170 (replace-nth wp "(v (u8-vec-u32-at buf (fxshl (fx+ n (fx- sym0 280)) 2)))"
+                                  "(cb 1) (v (u8-vec-u32-at buf (fxshl (fx+ n (fx- sym0 280)) 2)))" r5-pos 0))
+           (m170 (webp_ext/check-webp-p24-p25-caller-links wb wp170 wt wh))
+           ;; 171) Opus N6b: shadowing buffer o1 with fresh vector around write in fast-lit-cc-ca-sec
+           (wp171 (replace-nth wp cc-pat (cat "(let ((o1 (i32-vec-make 1 0))) " (cat cc-pat ")")) cs-pos 0))
+           (m171 (webp_ext/check-webp-p24-p25-caller-links wb wp171 wt wh))
+           ;; 172) Neon M2 / Opus L1: constant-false comparison (if (fx= 1 2) WRITE o1) in tail-loop
+           (wp172 (replace-nth wp tl-pat (cat "(if (fx= 1 2) " (cat tl-pat " o1)")) tl-pos 0))
+           (m172 (webp_ext/check-webp-p24-p25-caller-links wb wp172 wt wh))
+           ;; 173) Opus L1: constant-false (case 0 ((1) WRITE) (else o1)) in fast-lit-cc-ca-sec
+           (wp173 (replace-nth wp cc-pat (cat "(case 0 ((1) " (cat cc-pat ") (else o1))")) cs-pos 0))
+           (m173 (webp_ext/check-webp-p24-p25-caller-links wb wp173 wt wh))
+           ;; 174) Discarded value-flow (let ((tmp WRITE)) (if (fx= (i32-vec-len tmp) 0) o1 o1))
+           (wp174 (replace-nth wp cc-pat (cat "(let ((tmp " (cat cc-pat ")) (if (fx= (i32-vec-len tmp) 0) o1 o1))")) cs-pos 0))
+           (m174 (webp_ext/check-webp-p24-p25-caller-links wb wp174 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m164) " 164: computed-zero (let ((v (fx* v 0))) WRITE) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m165) " 165: computed-zero (let ((v (fx- v v))) WRITE) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m166) " 166: write moved into if-test was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca:color-cache-hash" m167) " 167: mutated (cb 0) in fast-lit-cc-ca was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m168) " 168: let-shadowed (cb 0) in tail-loop was accepted")
+          (cons (ast/str-in-list? "webp_pixels:r5-sec-one-u8!:color-cache-hash" m169) " 169: re-bound (n 0) in r5-sec-one-u8! was accepted")
+          (cons (ast/str-in-list? "webp_pixels:r5-sec-one-u8!:color-cache-hash" m170) " 170: re-bound (cb 1) in r5-sec-one-u8! was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m171) " 171: shadowed buffer o1 in fast-lit-cc-ca-sec was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m172) " 172: constant-false (if (fx= 1 2) WRITE o1) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m173) " 173: constant-false (case 0 ((1) WRITE) (else o1)) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m174) " 174: test-only value-flow tmp write was accepted")))))
+
+  ;; Builds a B-binding Fibonacci let* DAG string for O(V+E) value-position liveness complexity regression testing.
+  (def- build-fib-dag ((k i64) (b i64) (sb !strbuf)) -> str
+    (if (fx> k b)
+      (strbuf-to-str sb)
+      (let* ((p1 (cat "x" (str (fx- k 1))))
+             (p2 (cat "x" (str (if (fx>= k 2) (fx- k 2) 0))))
+             (line (cat " (x" (str k) " (fx+ " (cat p1 (cat " " (cat p2 "))"))))))
+        (build-fib-dag (fx+ k 1) b (strbuf-push-str! sb line)))))
+
+  ;; Runs Pass-4 adversarial mutant self-tests for spine shadowing, RIFF endpoints, ANMF counter,
+  ;; read-lengths re-binding, and decode-pixels-from-meta-u8 / read-spatial-budget provenance (cases 175..186).
+  (def- run-self-test-mutants-g ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (tu8-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rl-pos (string-find wh "(def- read-lengths " 0))
+           (dpmu-pos (string-find wp "(def decode-pixels-from-meta-u8 " 0))
+           ;; 175) Spine shadowing of data/stop before (case tag ...) in parse-riff
+           (wb175a (replace-nth wb "(case tag" "(let ((data 0) (stop n)) (case tag" pr-pos 0))
+           (wb175 (replace-nth wb175a "(else (res/Err \"webp: unrecognized first WebP chunk\"))))))))"
+                                      "(else (res/Err \"webp: unrecognized first WebP chunk\")))))))))" pr-pos 0))
+           (m175 (webp_ext/check-webp-p24-p25-caller-links wb175 wp wt wh))
+           ;; 176) Spine shadowing of max-frames before (case tag ...) in walk-vp8x
+           (wb176a (replace-nth wb "(case tag" "(let ((max-frames -1)) (case tag" wv-pos 0))
+           (wb176 (replace-nth wb176a "(else (walk-vp8x s n nxt nl max-frames anmf-cnt cwh fl st anmfs w1))))))))))"
+                                      "(else (walk-vp8x s n nxt nl max-frames anmf-cnt cwh fl st anmfs w1)))))))))))" wv-pos 0))
+           (m176 (webp_ext/check-webp-p24-p25-caller-links wb176 wp wt wh))
+           ;; 177) Spine shadowing of advance before inner (cond ...) in transforms-u8
+           (wt177a (replace-nth wt "(cond\n             ((or (fx= bit 0)" "(let ((adv 0)) (cond\n             ((or (fx= bit 0)" tu8-pos 0))
+           (wt177 (replace-nth wt177a "(sub-rw spix slen rem-work bud))))))))))))))"
+                                      "(sub-rw spix slen rem-work bud)))))))))))))))" tu8-pos 0))
+           (m177 (webp_ext/check-webp-p24-p25-caller-links wb wp wt177 wh))
+           ;; 178) Mutated final make-rifflayout ie0 -> (fx+ ie0 999) in walk-vp8x still branch
+           (wb178 (replace-nth wb "(i64-vec-ref st 3)" "(fx+ (i64-vec-ref st 3) 999)" wv-pos 0))
+           (m178 (webp_ext/check-webp-p24-p25-caller-links wb178 wp wt wh))
+           ;; 179) Unincremented anmf-cnt in walk-vp8x ANMF recursive call
+           (wb179 (replace-nth wb "(fx+ anmf-cnt 1)" "anmf-cnt" wv-pos 0))
+           (m179 (webp_ext/check-webp-p24-p25-caller-links wb179 wp wt wh))
+           ;; 180) Discarded walk-vp8x call in if-test of parse-riff VP8X arm
+           (wb180a (replace-nth wb "(walk-vp8x s n nxt rem0 max-frames 0 (fxor (fxshl cw 25) ch)"
+                                   "(if (res/err-p (walk-vp8x s n nxt rem0 max-frames 0 (fxor (fxshl cw 25) ch)" pr-pos 0))
+           (wb180 (replace-nth wb180a "(i64-vec-make 8 0) nil 16)"
+                                      "(i64-vec-make 8 0) nil 16)) (res/Err \"x\") (res/Ok (make-rifflayout 'vp8x 70000 70000 nil nil 'none 0 0 0 0 0 0 0 0 nil 0 0)))" pr-pos 0))
+           (m180 (webp_ext/check-webp-p24-p25-caller-links wb180 wp wt wh))
+           ;; 181) Re-binding (k 16) in same let* of read-lengths
+           (wh181 (replace-nth wh "(k (fxand x 4095))" "(k (fxand x 4095)) (k 16)" rl-pos 0))
+           (m181 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh181))
+           ;; 182) Re-binding (x 16) in same let* of read-lengths
+           (wh182 (replace-nth wh "(x (read-symbol in p cl))" "(x (read-symbol in p cl)) (x 16)" rl-pos 0))
+           (m182 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh182))
+           ;; 183) Constant-true base-case if test in read-lengths
+           (wh183 (replace-nth wh "(if (or (fx= i n) (fx= count 0))" "(if t" rl-pos 0))
+           (m183 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh183))
+           ;; 184) Unchecked (cache 0) provenance in decode-pixels-from-meta-u8
+           (wp184 (replace-nth wp "(cache (pixmeta-cache pm))" "(cache 0)" dpmu-pos 0))
+           (m184 (webp_ext/check-webp-p24-p25-caller-links wb wp184 wt wh))
+           ;; 185) Mutated sw -> (fx+ sw 9999) in read-spatial-budget -> decode-pixels-owned-budget
+           (wt185 (replace-nth wt "(sub-pix in (fx+ adv 3) sw sh" "(sub-pix in (fx+ adv 3) (fx+ sw 9999) sh" rsb-pos 0))
+           (m185 (webp_ext/check-webp-p24-p25-caller-links wb wp wt185 wh))
+           ;; 186) Mutated sw -> (fx+ sw 9999) in transforms-u8 spatial arm -> u8-sub-pix
+           (wt186 (replace-nth wt "(sub-pix in (fx+ adv 3) sw sh" "(sub-pix in (fx+ adv 3) sw (fx+ sh 9999)" tu8-pos 0))
+           (m186 (webp_ext/check-webp-p24-p25-caller-links wb wp wt186 wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:chunk-step-ok" m175) " 175: parse-riff spine shadow before case tag was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m176) " 176: walk-vp8x spine shadow max-frames=-1 was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:palette-size-ok" m177) " 177: transforms-u8 spine shadow advance=0 was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m178) " 178: walk-vp8x final make-rifflayout ie0+999 was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m179) " 179: walk-vp8x unincremented anmf-cnt was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m180) " 180: parse-riff discarded walk-vp8x in if-test was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m181) " 181: read-lengths same-let* re-bound (k 16) was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m182) " 182: read-lengths same-let* re-bound (x 16) was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m183) " 183: read-lengths constant-true (if t ...) base test was accepted")
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-from-meta-u8:color-cache-size" m184) " 184: decode-pixels-from-meta-u8 mutated (cache 0) was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m185) " 185: read-spatial-budget mutated sw+9999 was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m186) " 186: transforms-u8 spatial mutated sw+9999 was accepted")))))
+
+  ;; Runs Pass-4 adversarial mutant self-tests for |sym| escapes, disallowed Alien binders, dead cc-write branches,
+  ;; and O(V+E) Fibonacci let* DAG liveness (cases 187..198).
+  (def- run-self-test-mutants-h ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (dpc-pos (string-find wp "(def- read-pixel-meta-ex " 0))
+           (cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (ca-pos (string-find wp "(def- fast-lit-cc-ca " 0))
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (gxy-pos (string-find wp "(def- group-at-xy " 0))
+           (rl-pos (string-find wh "(def- read-lengths " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (cc-ca "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v1 cb)) v1)")
+           (tl-wrap "(if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)")
+           (vp8l-ok "(res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0))")
+           (dmc-call "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)")
+           ;; 187) Bar-escaped |stop| shadow in parse-riff VP8L arm
+           (wb187 (replace-nth wb vp8l-ok (cat "(let ((|stop| (fx+ stop 999))) " (cat vp8l-ok ")")) pr-pos 0))
+           (m187 (webp_ext/check-webp-p24-p25-caller-links wb187 wp wt wh))
+           ;; 188) Bar-escaped |k| shadow in read-lengths
+           (wh188 (replace-nth wh "(k (fxand x 4095))" "(k (fxand x 4095)) (|k| 16)" rl-pos 0))
+           (m188 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh188))
+           ;; 189) Bar-escaped |v| shadow in fast-lit-cc-ca-sec
+           (wp189 (replace-nth wp cc-pat (cat "(let ((|v| 0)) " (cat cc-pat ")")) cs-pos 0))
+           (m189 (webp_ext/check-webp-p24-p25-caller-links wb wp189 wt wh))
+           ;; 190) par-let shadowing cache=15 in decode-pixels-core
+           (wp190 (replace-nth wp dmc-call (cat "(par-let ((cache 15)) " (cat dmc-call ")")) dpc-pos 0))
+           (m190 (webp_ext/check-webp-p24-p25-caller-links wb wp190 wt wh))
+           ;; 191) mv-let shadowing v1 in fast-lit-cc-ca
+           (wp191 (replace-nth wp cc-ca (cat "(mv-let (v1) (values 0) " (cat cc-ca ")")) ca-pos 0))
+           (m191 (webp_ext/check-webp-p24-p25-caller-links wb wp191 wt wh))
+           ;; 192) if-some shadowing w in parse-riff VP8L arm
+           (wb192 (replace-nth wb vp8l-ok (cat "(if-some (w (Some 70000)) " (cat vp8l-ok " (res/Err \"x\"))")) pr-pos 0))
+           (m192 (webp_ext/check-webp-p24-p25-caller-links wb192 wp wt wh))
+           ;; 193) par-let shadowing o=0 in group-at-xy
+           (wp193 (replace-nth wp "(at (model-groups m) id)" "(par-let ((o 0)) (at (model-groups m) id))" gxy-pos 0))
+           (m193 (webp_ext/check-webp-p24-p25-caller-links wb wp193 wt wh))
+           ;; 194) Nested unreachable (if (fx> cb 0) o1 (if (fx> cb 0) WRITE o1)) in fast-lit-cc-ca-sec
+           (wp194 (replace-nth wp cc-pat (cat "(if (fx> cb 0) o1 (if (fx> cb 0) " (cat cc-pat " o1))")) cs-pos 0))
+           (m194 (webp_ext/check-webp-p24-p25-caller-links wb wp194 wt wh))
+           ;; 195) Dead (if (fx< cb 0) (progn WRITE) o1) in fast-lit-cc-ca-sec
+           (wp195 (replace-nth wp cc-pat (cat "(if (fx< cb 0) (progn " (cat cc-pat ") o1)")) cs-pos 0))
+           (m195 (webp_ext/check-webp-p24-p25-caller-links wb wp195 wt wh))
+           ;; 196) Dead (cond ((fx< cb 0) WRITE) (t o1)) and non-literal (if (fx= (fx+ 1 0) 2) (progn WRITE) o1)
+           (wp196 (replace-nth wp tl-wrap "(if (fx= (fx+ 1 0) 2) (progn (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v)) o1)" tl-pos 0))
+           (m196 (webp_ext/check-webp-p24-p25-caller-links wb wp196 wt wh))
+           ;; 197) Constant-case discarded tmp write (case 0 (0 (i32-vec-make 1 0)) (else tmp))
+           (wp197 (replace-nth wp cc-pat (cat "(let (((tmp !i32-vec) " (cat cc-pat ")) (case 0 (0 (i32-vec-make 1 0)) (else tmp)))")) cs-pos 0))
+           (m197 (webp_ext/check-webp-p24-p25-caller-links wb wp197 wt wh))
+           ;; 198) 36-binding Fibonacci let* DAG must complete in O(V+E) (< 500 ms) AND reject dead write
+           (dag36 (cat "(let* ((x0 " (cat cc-pat (cat ")" (cat (build-fib-dag 1 36 (strbuf-new 512)) ") (if (fx= (i32-vec-len x36) 0) o1 o1))")))))
+           (wp198 (replace-nth wp cc-pat dag36 cs-pos 0))
+           (m198 (webp_ext/check-webp-p24-p25-caller-links wb wp198 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m187) " 187: bar-escaped |stop| shadow in parse-riff was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m188) " 188: bar-escaped |k| shadow in read-lengths was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m189) " 189: bar-escaped |v| shadow in fast-lit-cc-ca-sec was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m190) " 190: par-let cache=15 shadow in decode-pixels-core was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca:color-cache-hash" m191) " 191: mv-let v1 shadow in fast-lit-cc-ca was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m192) " 192: if-some w shadow in parse-riff was accepted")
+          (cons (ast/str-in-list? "webp_pixels:group-at-xy:tile-index" m193) " 193: par-let o=0 shadow in group-at-xy was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m194) " 194: nested unreachable (if (fx> cb 0) o1 (if (fx> cb 0) WRITE o1)) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m195) " 195: dead (if (fx< cb 0) (progn WRITE) o1) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m196) " 196: dead non-literal (if (fx= (fx+ 1 0) 2) (progn WRITE) o1) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m197) " 197: constant-case discarded tmp write was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m198) " 198: 36-binding Fibonacci let* DAG dead write was accepted")))))
+
+  ;; Runs Pass-5 adversarial mutant self-tests for uppercase symbols/forms, bind unused producer,
+  ;; pre-o1 dead if, match/let Ok-fabrication, and module macro/nonlocal hygiene (cases 199..208).
+  (def- run-self-test-mutants-i ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (rl-pos (string-find wh "(def- read-lengths " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (vp8l-ok "(res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0))")
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x 70000 70000 nil nil 'none 0 0 0 0 0 0 0 0 nil 0 0))")
+           ;; 199) Uppercase Stop shadow in parse-riff VP8L arm
+           (wb199 (replace-nth wb vp8l-ok (cat "(let ((Stop (fx+ stop 999))) " (cat vp8l-ok ")")) pr-pos 0))
+           (m199 (webp_ext/check-webp-p24-p25-caller-links wb199 wp wt wh))
+           ;; 200) Uppercase K shadow in read-lengths
+           (wh200 (replace-nth wh "(let ((i1 (fx+ i 1)))" "(let ((i1 (fx+ i 1)) (K 16))" rl-pos 0))
+           (m200 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh200))
+           ;; 201) Uppercase (IF NIL ...) dead cc write in fast-lit-cc-ca-sec
+           (wp201 (replace-nth wp cc-pat (cat "(IF NIL " (cat cc-pat " o1)")) cs-pos 0))
+           (m201 (webp_ext/check-webp-p24-p25-caller-links wb wp201 wt wh))
+           ;; 202) Uppercase (if NIL ...) bypassing walk-vp8x in parse-riff
+           (wb202 (replace-nth wb wv-call (cat "(if NIL " (cat wv-call (cat " " (cat fake-ok ")")))) pr-pos 0))
+           (m202 (webp_ext/check-webp-p24-p25-caller-links wb202 wp wt wh))
+           ;; 203) Unused bind discarding walk-vp8x in parse-riff
+           (wb203 (replace-nth wb wv-call (cat "(bind ((_u (res/Result RiffLayout str))) " (cat wv-call (cat " " (cat fake-ok ")")))) pr-pos 0))
+           (m203 (webp_ext/check-webp-p24-p25-caller-links wb203 wp wt wh))
+           ;; 204) Pre-o1 dead (if (fx< cb 0) <cc-write> <uncached-write>) in fast-lit-cc-ca-sec
+           (m1-p0 (string-find wp "(let* (((o1 !i32-vec)" cs-pos))
+           (m1-p1 (fx+ (string-find wp "(leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1)))" m1-p0) 45))
+           (m1-old (sub wp m1-p0 m1-p1))
+           (wp204 (replace-nth wp m1-old (cat "(if (fx< cb 0) " (cat m1-old " (leaf-exit-plain (i32-vec-set out i v) tb (fx+ p nb) (fx+ i 1)))")) cs-pos 0))
+           (m204 (webp_ext/check-webp-p24-p25-caller-links wb wp204 wt wh))
+           ;; 205) match Ok-fabrication discarding walk-vp8x result in parse-riff
+           (wb205 (replace-nth wb wv-call (cat "(match " (cat wv-call (cat " ((res/Err e) (res/Err e)) ((res/Ok ly) " (cat fake-ok "))")))) pr-pos 0))
+           (m205 (webp_ext/check-webp-p24-p25-caller-links wb205 wp wt wh))
+           ;; 206) let + (if (res/err-p r) r FAKE) discarding walk-vp8x result in parse-riff
+           (wb206 (replace-nth wb wv-call (cat "(let ((r " (cat wv-call (cat ")) (if (res/err-p r) r " (cat fake-ok "))")))) pr-pos 0))
+           (m206 (webp_ext/check-webp-p24-p25-caller-links wb206 wp wt wh))
+           ;; 207) Unapproved local defmacro in webp_pixels
+           (wp207 (replace-once wp "(module webp_pixels" "(module webp_pixels\n  (defmacro my-let (b body) (list 'let (list b) body))"))
+           (m207 (webp_ext/check-webp-p24-p25-caller-links wb wp207 wt wh))
+           ;; 208) Aliased (import macros :as m) + (m/let-result ...) / (return-val ...) in webp
+           (wb208 (replace-nth wb "(res/Err \"webp: duplicate VP8X chunk\")" "(return-val (res/Ok nil))" wv-pos 0))
+           (m208 (webp_ext/check-webp-p24-p25-caller-links wb208 wp wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m199) " 199: uppercase Stop shadow in parse-riff was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m200) " 200: uppercase K shadow in read-lengths was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m201) " 201: uppercase (IF NIL ...) dead cc write was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m202) " 202: uppercase (if NIL ...) bypassing walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m203) " 203: unused bind discarding walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m204) " 204: pre-o1 dead (if (fx< cb 0) ...) wrapper was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m205) " 205: match Ok-fabrication wrapping walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m206) " 206: let + (if (res/err-p r) r FAKE) wrapping walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp_pixels:module-hygiene" m207) " 207: unapproved local defmacro in webp_pixels was accepted")
+          (cons (ast/str-in-list? "webp:module-hygiene" m208) " 208: nonlocal return-val in webp was accepted")))))
+
+  ;; Runs Pass-5 adversarial mutant self-tests for |1| numeric bar-escape, closed case arms (dupVP8X/caseExtra),
+  ;; initN, unguarded tail-loop cc write, discardCond/discardCase, aliased m/let-result, and progn bad-arg (cases 209..216).
+  (def- run-self-test-mutants-j ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv-pos (string-find wb "(def- walk-vp8x " 0))
+           (cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (tl-pat "(if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)")
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x 70000 70000 nil nil 'none 0 0 0 0 0 0 0 0 nil 0 0))")
+           ;; 209) Bar-escaped numeric symbol |1| in walk-vp8x ANMF counter
+           (wb209 (replace-nth wb "(fx+ anmf-cnt 1)" "(fx+ anmf-cnt |1|)" wv-pos 0))
+           (m209 (webp_ext/check-webp-p24-p25-caller-links wb209 wp wt wh))
+           ;; 210) Mutated duplicate VP8X arm returning Ok in walk-vp8x
+           (wb210 (replace-nth wb "(res/Err \"webp: duplicate VP8X chunk\")" fake-ok wv-pos 0))
+           (m210 (webp_ext/check-webp-p24-p25-caller-links wb210 wp wt wh))
+           ;; 211) Extra unknown case tag arm in walk-vp8x
+           (wb211 (replace-nth wb "(case tag" (cat "(case tag (1684300900 " (cat fake-ok ")")) wv-pos 0))
+           (m211 (webp_ext/check-webp-p24-p25-caller-links wb211 wp wt wh))
+           ;; 212) Mutated n -> (fx+ n 10) in parse-riff -> walk-vp8x
+           (wb212 (replace-nth wb "(walk-vp8x s n nxt rem0" "(walk-vp8x s (fx+ n 10) nxt rem0" pr-pos 0))
+           (m212 (webp_ext/check-webp-p24-p25-caller-links wb212 wp wt wh))
+           ;; 213) Unguarded color-cache write in tail-loop literal arm
+           (wp213 (replace-nth wp tl-pat "(i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v)" tl-pos 0))
+           (m213 (webp_ext/check-webp-p24-p25-caller-links wb wp213 wt wh))
+           ;; 214) discardCond (if (fx> cb 0) (i32-vec-make 6 0) tmp) in fast-lit-cc-ca-sec
+           (wp214 (replace-nth wp cc-pat (cat "(let (((tmp !i32-vec) " (cat cc-pat ")) (if (fx> cb 0) (i32-vec-make 6 0) tmp))")) cs-pos 0))
+           (m214 (webp_ext/check-webp-p24-p25-caller-links wb wp214 wt wh))
+           ;; 215) discardCase (case (fx+ 0 0) (0 (i32-vec-make 6 0)) (else tmp)) in fast-lit-cc-ca-sec
+           (wp215 (replace-nth wp cc-pat (cat "(let (((tmp !i32-vec) " (cat cc-pat ")) (case (fx+ 0 0) (0 (i32-vec-make 6 0)) (else tmp)))")) cs-pos 0))
+           (m215 (webp_ext/check-webp-p24-p25-caller-links wb wp215 wt wh))
+           ;; 216) Aliased m/let-result shadowing cw in parse-riff VP8X arm
+           (wb216 (replace-nth wb wv-call (cat "(m/let-result ((cw (res/Ok 70000))) " (cat wv-call ")")) pr-pos 0))
+           (m216 (webp_ext/check-webp-p24-p25-caller-links wb216 wp wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:walk-vp8x:anmf-chunk-ok" m209) " 209: bar-escaped |1| in walk-vp8x anmf-cnt was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m210) " 210: mutated duplicate VP8X arm returning Ok was accepted")
+          (cons (ast/str-in-list? "webp:walk-vp8x:chunk-step-ok" m211) " 211: extra unknown case tag arm in walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m212) " 212: mutated n+10 in parse-riff -> walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp_pixels:tail-loop:color-cache-hash" m213) " 213: unguarded cc write in tail-loop literal arm was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m214) " 214: discardCond (if (fx> cb 0) ... tmp) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m215) " 215: discardCase (case (fx+ 0 0) ... tmp) was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m216) " 216: aliased m/let-result shadow in parse-riff was accepted")))))
+
+  ;; Runs Pass-6 adversarial mutant self-tests for universal tail dominance (m1l/m1m/m1n/m1d/m1o/H3),
+  ;; quoted decoy + uppercase DEF- (H1), and macro (quote let)/(sym "let") hygiene (M2) (cases 217..225).
+  (def- run-self-test-mutants-k ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x cw ch nil nil 'vp8 0 999999 0 0 0 0 0 0 nil 16 rem0))")
+           (tr-old "(trailing-riff-ok? s (wrg/riff-chunk-next pos csz) n (fx- rem 1))")
+           (dpc-old "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)")
+           (tr-p0 (string-find wb "(def- trailing-riff-ok? " 0))
+           (tr-p1 (fx+ (string-find wb "(fx- rem 1)))))))" tr-p0) 17))
+           (tr-def (sub wb tr-p0 tr-p1))
+           ;; 217) match Err->Ok fabrication with re-call in Ok arm (Opus m1l)
+           (wb217 (replace-nth wb wv-call (cat "(match " (cat wv-call (cat " ((res/Err e) " (cat fake-ok (cat ") ((res/Ok ly) " (cat wv-call "))")))))) pr-pos 0))
+           (m217 (webp_ext/check-webp-p24-p25-caller-links wb217 wp wt wh))
+           ;; 218) if (res/err-p CALL) FAKE CALL (Opus m1m)
+           (wb218 (replace-nth wb wv-call (cat "(if (res/err-p " (cat wv-call (cat ") " (cat fake-ok (cat " " (cat wv-call ")")))))) pr-pos 0))
+           (m218 (webp_ext/check-webp-p24-p25-caller-links wb218 wp wt wh))
+           ;; 219) trailing-riff-ok? inverted via (if CALL CALL t) (Opus m1n)
+           (wb219 (replace-once wb tr-old (cat "(if " (cat tr-old (cat " " (cat tr-old " t)"))))))
+           (m219 (webp_ext/check-webp-p24-p25-caller-links wb219 wp wt wh))
+           ;; 220) parse-riff VP8X non-error sibling returning fabricated Ok (Opus m1d)
+           (wb220 (replace-nth wb wv-call (cat "(if (fx= cw 1) " (cat fake-ok (cat " " (cat wv-call ")")))) pr-pos 0))
+           (m220 (webp_ext/check-webp-p24-p25-caller-links wb220 wp wt wh))
+           ;; 221) decode-pixels-core non-error sibling returning fabricated i32-vec (Opus m1o)
+           (wp221 (replace-once wp dpc-old (cat "(if (fx= cache 11) (make-pixmeta 0 0 0 (i32-vec-make 0 0) 1 0 15 rem-lut rem-work) " (cat dpc-old ")"))))
+           (m221 (webp_ext/check-webp-p24-p25-caller-links wb wp221 wt wh))
+           ;; 222) trailing-riff-ok? existential tail bypass (if (fx< pos 0) CALL t) (Neon H3)
+           (wb222 (replace-once wb tr-old (cat "(if (fx< pos 0) " (cat tr-old " t)"))))
+           (m222 (webp_ext/check-webp-p24-p25-caller-links wb222 wp wt wh))
+           ;; 223) Quoted decoy + uppercase (DEF- TRAILING-RIFF-OK? ... t) (Neon H1)
+           (wb223 (replace-once wb tr-def (cat "(def- _decoy () -> any '" (cat tr-def ")\n  (DEF- TRAILING-RIFF-OK? ((s str) (pos i64) (n i64) (rem i64)) -> bool t)"))))
+           (m223 (webp_ext/check-webp-p24-p25-caller-links wb223 wp wt wh))
+           ;; 224) Allowlisted defmacro constructing (quote let) (Neon M2a)
+           (ok224 (not (ast/module-hygiene-ok? "(module m (defmacro fast-sym-inl (a) (list (quote let) (list (list (quote cb) 0)) 0)))" (list "fast-sym-inl"))))
+           ;; 225) Allowlisted defmacro constructing dynamic (sym "let") (Neon M2b)
+           (ok225 (not (ast/module-hygiene-ok? "(module m (defmacro fast-sym-inl (a) (list (sym \"let\") nil 0)))" (list "fast-sym-inl")))))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m217) " 217: match Err->Ok fabrication with re-call was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m218) " 218: if (res/err-p CALL) FAKE CALL was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m219) " 219: trailing-riff-ok? (if CALL CALL t) was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m220) " 220: parse-riff VP8X non-error sibling Ok was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m221) " 221: decode-pixels-core non-error sibling vec was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m222) " 222: trailing-riff-ok? existential (if (fx< pos 0) CALL t) was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m223) " 223: quoted decoy + uppercase DEF- trailing-riff-ok? was accepted")
+          (cons ok224 " 224: allowlisted defmacro (quote let) was accepted")
+          (cons ok225 " 225: allowlisted defmacro (sym \"let\") was accepted")))))
+
+  ;; Runs Pass-6 adversarial mutant self-tests for cc-walk cond/match/fill-match/const-v asymmetry (Neon H2),
+  ;; val-scan case const-int folding (Neon M1), and Sol's let-bad, |\n|, |T|, discardViaValues, discardViaCall (cases 226..234).
+  (def- run-self-test-mutants-l ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (wv-bad (replace-once wv-call " s n nxt" " s (fx- n 1) nxt"))
+           (cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (am-pos (string-find wp "(def- apply-match-copy! " 0))
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (am-p0 (string-find wp "(let* ((v (i32-vec-ref out (fx- i 1)))" am-pos))
+           (am-p1 (fx+ (string-find wp "o1)))" am-p0) 4))
+           (am-real (sub wp am-p0 am-p1))
+           (rsb-p0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb-p1 (fx+ (string-find wt "bud)" rsb-p0) 4))
+           (rsb-call (sub wt rsb-p0 rsb-p1))
+           ;; 226) cc-walk-cond dead (cond ((fx< cb 0) <cc>) (t <uncached>))
+           (wp226 (replace-nth wp cc-pat (cat "(cond ((fx< cb 0) " (cat cc-pat ") (t (i32-vec-set o1 i v)))")) cc-pos 0))
+           (m226 (webp_ext/check-webp-p24-p25-caller-links wb wp226 wt wh))
+           ;; 227) cc-walk-match asymmetric (match (res/Ok 0) ((res/Err _) <cc>) ((res/Ok _) <uncached>))
+           (wp227 (replace-nth wp cc-pat (cat "(match (res/Ok 0) ((res/Err _) " (cat cc-pat ") ((res/Ok _) (i32-vec-set o1 i v)))")) cc-pos 0))
+           (m227 (webp_ext/check-webp-p24-p25-caller-links wb wp227 wt wh))
+           ;; 228) cc-walk-if (if (fx= (fx+ 0 0) 1) <cc> (fill-match-i32 ...))
+           (wp228 (replace-nth wp am-real (cat "(if (fx= (fx+ 0 0) 1) " (cat am-real " (let ((v (i32-vec-ref out (fx- i 1)))) (fill-match-i32 out i i1 v)))")) am-pos 0))
+           (m228 (webp_ext/check-webp-p24-p25-caller-links wb wp228 wt wh))
+           ;; 229) cc-apply-bind constant (v (fx+ 0 0)) in copy-match-cc
+           (wp229 (replace-nth wp "(v (i32-vec-ref out (fx- i dist)))" "(v (fx+ 0 0))" cc-pos 0))
+           (m229 (webp_ext/check-webp-p24-p25-caller-links wb wp229 wt wh))
+           ;; 230) val-scan case const-int folding (case (fx+ 0 0) (0 FAKE) (1 r))
+           (wt230 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (case (fx+ 0 0) (0 (i32-vec-make 5 -1)) (1 r)))")) rsb-pos 0))
+           (m230 (webp_ext/check-webp-p24-p25-caller-links wb wp wt230 wh))
+           ;; 231) non-tail body call in (let () bad-call good-call)
+           (wb231 (replace-nth wb wv-call (cat "(let () " (cat wv-bad (cat " " (cat wv-call ")")))) pr-pos 0))
+           (m231 (webp_ext/check-webp-p24-p25-caller-links wb231 wp wt wh))
+           ;; 232) |\n| bar-escape symbol shadowing n in parse-riff -> walk-vp8x
+           (wb232 (replace-nth wb wv-call (cat "(let ((|\\n| (fx- n 1))) " (cat (replace-once wv-call " s n nxt" " s |\\n| nxt") ")")) pr-pos 0))
+           (m232 (webp_ext/check-webp-p24-p25-caller-links wb232 wp wt wh))
+           ;; 233) bind positional (values FAKE <cc>) dropping <cc> slot
+           (wp233 (replace-nth wp cc-pat (cat "(bind ((kept !i32-vec) (dropped !i32-vec)) (values (i32-vec-make 6 0) " (cat cc-pat ") kept)")) cs-pos 0))
+           (m233 (webp_ext/check-webp-p24-p25-caller-links wb wp233 wt wh))
+           ;; 234) unknown non-allowlisted wrapper (audit-discard-write <cc>)
+           (wp234 (replace-nth wp cc-pat (cat "(audit-discard-write " (cat cc-pat ")")) cs-pos 0))
+           (m234 (webp_ext/check-webp-p24-p25-caller-links wb wp234 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m226) " 226: cc-walk-cond dead (fx< cb 0) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m227) " 227: cc-walk-match asymmetric Ok arm was accepted")
+          (cons (ast/str-in-list? "webp_pixels:apply-match-copy!:color-cache-hash" m228) " 228: cc-walk-if (fx= (fx+ 0 0) 1) fill-match was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m229) " 229: cc-apply-bind constant (v (fx+ 0 0)) was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m230) " 230: val-scan (case (fx+ 0 0) ...) discard was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m231) " 231: (let () bad-call good-call) was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m232) " 232: |\\n| bar-escape symbol in walk-vp8x was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m233) " 233: bind positional (values FAKE <cc>) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m234) " 234: unknown wrapper (audit-discard-write <cc>) was accepted")))))
+
+  ;; Runs Pass-7 adversarial mutant self-tests for reserved-name rebinding (t, fx<), steperr def/let,
+  ;; positive err-trailer-core code, BigInt * folding, and macro reader quotes/quasiquotes/parse-lisp (cases 235..243).
+  (def- run-self-test-mutants-m ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x cw ch nil nil 'vp8 0 999999 0 0 0 0 0 0 nil 16 rem0))")
+           (dpc-old "(make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)")
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb-p0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb-p1 (fx+ (string-find wt "bud)" rsb-p0) 4))
+           (rsb-call (sub wt rsb-p0 rsb-p1))
+           ;; 235) Local rebinding of reserved `t` in parse-riff VP8X (Opus P1)
+           (wb235 (replace-nth wb wv-call (cat "(let ((t nil)) (if t " (cat wv-call (cat " " (cat fake-ok "))")))) pr-pos 0))
+           (m235 (webp_ext/check-webp-p24-p25-caller-links wb235 wp wt wh))
+           ;; 236) Local rebinding of reserved `fx<` in parse-riff VP8X (Opus P3)
+           (wb236 (replace-nth wb wv-call (cat "(let ((fx< (lambda ((a i64) (b i64)) nil))) (if (fx< 0 1) " (cat wv-call (cat " " (cat fake-ok "))")))) pr-pos 0))
+           (m236 (webp_ext/check-webp-p24-p25-caller-links wb236 wp wt wh))
+           ;; 237) Local rebinding of `t` in read-spatial-budget (Opus P9)
+           (wt237 (replace-nth wt rsb-call (cat "(let ((t nil)) (if t " (cat rsb-call " (i32-vec-make 5 -1)))")) rsb-pos 0))
+           (m237 (webp_ext/check-webp-p24-p25-caller-links wb wp wt237 wh))
+           ;; 238) Module-level steperr returning fake Ok in webp.aln (Opus P10)
+           (wb238a (replace-once wb "(def- parse-riff " (cat "(def- steperr ((x i64)) -> (res/Result RiffLayout str) " (cat fake-ok ")\n  (def- parse-riff "))))
+           (wb238 (replace-nth wb238a wv-call (cat "(if (fx= cw 1) (steperr cw) " (cat wv-call ")")) pr-pos 0))
+           (m238 (webp_ext/check-webp-p24-p25-caller-links wb238 wp wt wh))
+           ;; 239) Local steperr lambda returning fake Ok in parse-riff (Opus P11)
+           (wb239 (replace-nth wb wv-call (cat "(let ((steperr (lambda ((x i64)) " (cat fake-ok (cat "))) (if (fx= cw 1) (steperr 0) " (cat wv-call "))")))) pr-pos 0))
+           (m239 (webp_ext/check-webp-p24-p25-caller-links wb239 wp wt wh))
+           ;; 240) err-trailer-core with non-negative code 0 in decode-pixels-core
+           (wp240 (replace-once wp dpc-old (cat "(if (fx= cache 11) (err-pix-meta 0 rem-lut rem-work) " (cat dpc-old ")"))))
+           (m240 (webp_ext/check-webp-p24-p25-caller-links wb wp240 wt wh))
+           ;; 241) BigInt-promoting (* 1073741824 1073741824) must not wrap-fold to negative (Sol H1)
+           (wb241 (replace-nth wb wv-call (cat "(if (< (* 1073741824 1073741824) 0) " (cat wv-call (cat " " (cat fake-ok ")")))) pr-pos 0))
+           (m241 (webp_ext/check-webp-p24-p25-caller-links wb241 wp wt wh))
+           ;; 242) Macro hygiene: ' |let|, '|let|, `let, '(x let), parse-lisp, apply sym (Sol M2 + Neon H3)
+           (ok242 (and (not (ast/module-hygiene-ok? "(module m (defmacro wrap () (list ' |let| (list) 7)))" (list "wrap")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro wrap (a) (list '|let| (list (list 'cb 0)) a)))" (list "wrap")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro wrap (a) (list `let (list (list `cb 0)) a)))" (list "wrap")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro wrap (a) (list (car (cdr '(x let))) (list (list 'cb 0)) a)))" (list "wrap")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro wrap (a) (list (car (parse-lisp \"let\")) (list (list 'cb 0)) a)))" (list "wrap")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro wrap (a) (list (apply sym (list \"let\")) nil a)))" (list "wrap")))))
+           ;; 243) Unclosed module paren fails parse-mod-defs (Sol L1)
+           (ok243 (not (ast/module-hygiene-ok? "(module m (def probe () 1)" nil))))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m235) " 235: local rebinding of t was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m236) " 236: local rebinding of fx< was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m237) " 237: local rebinding of t in val-scan was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m238) " 238: module steperr def was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m239) " 239: local steperr lambda was accepted")
+          (cons (ast/str-in-list? "webp_pixels:read-pixel-meta:cache-bits-ok" m240) " 240: err-trailer-core code 0 was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m241) " 241: BigInt * overflow wrap-folding was accepted")
+          (cons ok242 " 242: macro reader quote/quasiquote/parse-lisp/apply was accepted")
+          (cons ok243 " 243: unclosed module form was accepted")))))
+
+  ;; Runs Pass-7 adversarial mutant self-tests for tail-scan err-payload/non-exhaustive cond/nested trail-eof,
+  ;; |nil|/|NIL| reader parity, quoted live var, zero-absorbing, variadic +, and if-branch drop (cases 244..252).
+  (def- run-self-test-mutants-n ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (tr-old "(trailing-riff-ok? s (wrg/riff-chunk-next pos csz) n (fx- rem 1))")
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb-p0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb-p1 (fx+ (string-find wt "bud)" rsb-p0) 4))
+           (rsb-call (sub wt rsb-p0 rsb-p1))
+           ;; 244) Non-tail call inside (res/Err ...) payload (Sol M3a)
+           (wb244 (replace-nth wb wv-call (cat "(if (fx= cw 1) " (cat wv-call (cat " (res/Err (str " (cat wv-call ")))")))) pr-pos 0))
+           (m244 (webp_ext/check-webp-p24-p25-caller-links wb244 wp wt wh))
+           ;; 245) Non-exhaustive cond without (t ...) in tail-scan (Sol M3b)
+           (wb245 (replace-nth wb wv-call (cat "(cond ((fx= cw 1) " (cat wv-call "))")) pr-pos 0))
+           (m245 (webp_ext/check-webp-p24-p25-caller-links wb245 wp wt wh))
+           ;; 246) Nested (let ((n pos)) (cond ((fx= pos n) t))) in trailing-riff-ok? (Neon H2)
+           (wb246 (replace-once wb tr-old (cat "(if (fx< pos 0) " (cat tr-old " (let ((n pos)) (cond ((fx= pos n) t))))"))))
+           (m246 (webp_ext/check-webp-p24-p25-caller-links wb246 wp wt wh))
+           ;; 247) Quoted symbol (quote x) as live var use (Sol M4)
+           (wt247 (replace-nth wt rsb-call (cat "(let ((x " (cat rsb-call ")) (quote x))")) rsb-pos 0))
+           (m247 (webp_ext/check-webp-p24-p25-caller-links wb wp wt247 wh))
+           ;; 248) |nil| dead branch in read-spatial-budget (Neon H1a)
+           (wt248 (replace-nth wt rsb-call (cat "(if |nil| " (cat rsb-call " (i32-vec-make 5 -1))")) rsb-pos 0))
+           (m248 (webp_ext/check-webp-p24-p25-caller-links wb wp wt248 wh))
+           ;; 249) |NIL| dead branch in copy-match-cc (Neon H1b)
+           (wp249 (replace-nth wp cc-pat (cat "(if |NIL| " (cat cc-pat " out)")) cc-pos 0))
+           (m249 (webp_ext/check-webp-p24-p25-caller-links wb wp249 wt wh))
+           ;; 250) Zero-absorbing (fx* 0 (i32-vec-ref r 0)) in val-scan (Neon M1a)
+           (wt250 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (i32-vec-make 5 (fx* 0 (i32-vec-ref r 0))))")) rsb-pos 0))
+           (m250 (webp_ext/check-webp-p24-p25-caller-links wb wp wt250 wh))
+           ;; 251) Variadic (+ 0 0 0) case scrutinee in val-scan (Neon M1b)
+           (wt251 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (case (+ 0 0 0) (0 (i32-vec-make 5 -1)) (1 r)))")) rsb-pos 0))
+           (m251 (webp_ext/check-webp-p24-p25-caller-links wb wp wt251 wh))
+           ;; 252) Asymmetric if branch drop (if (fx< sw 0) r FAKE) in val-scan (Neon M1c)
+           (wt252 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (if (fx< sw 0) r (i32-vec-make 5 -1)))")) rsb-pos 0))
+           (m252 (webp_ext/check-webp-p24-p25-caller-links wb wp wt252 wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m244) " 244: non-tail call inside res/Err was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m245) " 245: non-exhaustive cond without t was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m246) " 246: nested trail-eof exemption was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m247) " 247: (quote x) counted as live use")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m248) " 248: (if |nil| ...) dead branch was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m249) " 249: (if |NIL| ...) dead cc branch was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m250) " 250: zero-absorbing fx* 0 in val-scan was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m251) " 251: (case (+ 0 0 0) ...) was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m252) " 252: asymmetric if branch drop in val-scan was accepted")))))
+
+  ;; Runs Pass-7 adversarial mutant self-tests for cc-walk bottom-up uncached flags (hash-as-val, dead hash, u8-vec-set,
+  ;; overwrite-with-0, (v (progn 0)), (progn (values ...)), and failed-prov uncached sibling) (cases 253..259).
+  (def- run-self-test-mutants-o ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (ul-pos (string-find wp "(def- copy-match-u8-loop! " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (ul-pat "(if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) b1)")
+           ;; 253) Hash used as pixel value on ordinary index (Sol M5)
+           (wp253 (replace-nth wp cc-pat (cat "(if (fx< i -999) " (cat cc-pat " (i32-vec-set o1 i (wlg/vp8l-color-cache-hash v cb)))")) cc-pos 0))
+           (m253 (webp_ext/check-webp-p24-p25-caller-links wb wp253 wt wh))
+           ;; 254) Dead hash mention before uncached i32-vec-set (Neon H4a)
+           (wp254 (replace-nth wp cc-pat (cat "(if (fx< i -999) " (cat cc-pat " (progn (wlg/vp8l-color-cache-hash 0 1) (i32-vec-set o1 i v)))")) cc-pos 0))
+           (m254 (webp_ext/check-webp-p24-p25-caller-links wb wp254 wt wh))
+           ;; 255) Uncached u8-vec-set sibling in copy-match-u8-loop! (Neon H4b)
+           (wp255 (replace-nth wp ul-pat (cat "(if (fx< i -999) " (cat ul-pat " (u8-vec-set b1 0 0))")) ul-pos 0))
+           (m255 (webp_ext/check-webp-p24-p25-caller-links wb wp255 wt wh))
+           ;; 256) Outer i32-vec-set overwriting verified cache slot with 0 (Neon H4c)
+           (wp256 (replace-nth wp cc-pat (cat "(i32-vec-set " (cat cc-pat " (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) 0)")) cs-pos 0))
+           (m256 (webp_ext/check-webp-p24-p25-caller-links wb wp256 wt wh))
+           ;; 257) Constant (v (progn 0)) in copy-match-cc (Neon H4d)
+           (wp257 (replace-nth wp "(v (i32-vec-ref out (fx- i dist)))" "(v (progn 0))" cc-pos 0))
+           (m257 (webp_ext/check-webp-p24-p25-caller-links wb wp257 wt wh))
+           ;; 258) bind (progn (values FAKE <cc>)) dropping <cc> slot (Neon H4e)
+           (wp258 (replace-nth wp cc-pat (cat "(bind ((kept !i32-vec) (dropped !i32-vec)) (progn (values (i32-vec-make 6 0) " (cat cc-pat ")) kept)")) cs-pos 0))
+           (m258 (webp_ext/check-webp-p24-p25-caller-links wb wp258 wt wh))
+           ;; 259) Uncached sibling with mismatched prov binding o1 in copy-match-cc
+           (wp259 (replace-nth wp cc-pat (cat "(if (fx< i -999) " (cat cc-pat " (let* (((o1 !i32-vec) (i32-vec-set out i 0))) o1))")) cc-pos 0))
+           (m259 (webp_ext/check-webp-p24-p25-caller-links wb wp259 wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m253) " 253: hash-as-pixel-value bypassed asymmetry")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m254) " 254: dead hash mention bypassed asymmetry")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-u8-loop!:color-cache-hash" m255) " 255: uncached u8-vec-set sibling was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m256) " 256: outer i32-vec-set cache overwrite-0 was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m257) " 257: (v (progn 0)) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m258) " 258: bind (progn (values ...)) drop was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m259) " 259: mismatched-prov uncached sibling was accepted")))))
+
+  ;; Runs Pass-8 adversarial mutant self-tests for grouped/t case keys, qualified & module-local shadowing,
+  ;; import-alias pinning, and evaluation-preserving boolean/if constant folding (cases 260..269).
+  (def- run-self-test-mutants-p ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x cw ch nil nil 'vp8 0 999999 0 0 0 0 0 0 nil 16 rem0))")
+           (vg0 (string-find wb "(not (wlg/vp8l-dims-ok? rw rh" pr-pos))
+           (vg1 (fx+ (string-find wb "(c/codeclimits-max-bytes lim))))" vg0) 31))
+           (vp8l-g (sub wb vg0 vg1))
+           (tr-old "(trailing-riff-ok? s (wrg/riff-chunk-next pos csz) n (fx- rem 1))")
+           ;; 260) Grouped list key ((1) ...) in case (Opus/Neon/Astra H1)
+           (wb260 (replace-nth wb wv-call (cat "(case 1 ((1) " (cat fake-ok (cat ") (else " (cat wv-call "))")))) pr-pos 0))
+           (m260 (webp_ext/check-webp-p24-p25-caller-links wb260 wp wt wh))
+           ;; 261) Default t arm before scalar key in case (Opus H1b)
+           (wb261 (replace-nth wb wv-call (cat "(case 1 (t " (cat fake-ok (cat ") (1 " (cat wv-call "))")))) pr-pos 0))
+           (m261 (webp_ext/check-webp-p24-p25-caller-links wb261 wp wt wh))
+           ;; 262) Grouped list key ((0 1) nil) on VP8L guard (Astra H2)
+           (wb262 (replace-nth wb vp8l-g (cat "(case 0 ((0 1) nil) (else " (cat vp8l-g "))")) pr-pos 0))
+           (m262 (webp_ext/check-webp-p24-p25-caller-links wb262 wp wt wh))
+           ;; 263) Local shadowing of module-qualified wrg/vp8x-canvas-ok? (Opus/Neon/Astra H2/H1)
+           (wb263 (replace-nth wb "(rw (u24le s 24))" "(wrg/vp8x-canvas-ok? (lambda ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) t)) (rw (u24le s 24))" pr-pos 0))
+           (m263 (webp_ext/check-webp-p24-p25-caller-links wb263 wp wt wh))
+           ;; 264) Local shadowing of module-local trailing-riff-ok? (Opus H2 Q11)
+           (wb264 (replace-nth wb "(rw (u24le s 24))" "(trailing-riff-ok? (lambda ((a str) (b i64) (c i64) (d i64)) t)) (rw (u24le s 24))" pr-pos 0))
+           (m264 (webp_ext/check-webp-p24-p25-caller-links wb264 wp wt wh))
+           ;; 265) Swapped import alias (import webp_riff_geom_lax :as wrg) (Opus M1)
+           (wb265 (replace-once wb "(import webp_riff_geom :as wrg)" "(import webp_riff_geom_lax :as wrg)"))
+           (m265 (webp_ext/check-webp-p24-p25-caller-links wb265 wp wt wh))
+           ;; 266) Swapped import alias (import result_evil :as res) in webp_pixels (Opus M1)
+           (wp266 (replace-once wp "(import result :as res)" "(import result_evil :as res)"))
+           (m266 (webp_ext/check-webp-p24-p25-caller-links wb wp266 wt wh))
+           ;; 267) (or (trailing-riff-ok? ...) t) erasing evaluated non-tail call (Astra H3)
+           (wb267 (replace-once wb tr-old (cat "(if (or (trailing-riff-ok? s -10 n rem) t) " (cat tr-old " nil)"))))
+           (m267 (webp_ext/check-webp-p24-p25-caller-links wb267 wp wt wh))
+           ;; 268) (and (trailing-riff-ok? ...) nil) erasing evaluated non-tail call (Astra H3)
+           (wb268 (replace-once wb tr-old (cat "(if (and (trailing-riff-ok? s -10 n rem) nil) nil " (cat tr-old ")"))))
+           (m268 (webp_ext/check-webp-p24-p25-caller-links wb268 wp wt wh))
+           ;; 269) (if (trailing-riff-ok? ...) t t) erasing evaluated test (Astra H3) + (and x t) preserved (Opus L2)
+           (wb269 (replace-once wb tr-old (cat "(if (if (trailing-riff-ok? s -10 n rem) t t) " (cat tr-old " nil)"))))
+           (m269 (webp_ext/check-webp-p24-p25-caller-links wb269 wp wt wh))
+           (ok269 (and (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m269)
+                       (equal (ast/fold-const-ast (list "and" "x" "t")) (list "and" "x" "t")))))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m260) " 260: grouped case key ((1) ...) was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m261) " 261: case default t arm was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m262) " 262: grouped case key on vp8l guard was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8x-canvas-ok" m263) " 263: local shadow of wrg/vp8x-canvas-ok? was accepted")
+          (cons (ast/str-in-list? "webp:module-hygiene" m264) " 264: local shadow of trailing-riff-ok? was accepted")
+          (cons (ast/str-in-list? "webp:module-hygiene" m265) " 265: swapped import alias wrg was accepted")
+          (cons (ast/str-in-list? "webp_pixels:module-hygiene" m266) " 266: swapped import alias res was accepted")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m267) " 267: (or <call> t) erased evaluated call")
+          (cons (ast/str-in-list? "webp:trailing-riff-ok?:chunk-step-ok" m268) " 268: (and <call> nil) erased evaluated call")
+          (cons ok269 " 269: (if <call> t t) erased test or (and x t) collapsed")))))
+
+  ;; Runs Pass-8 adversarial mutant self-tests for macro reader delimiters/quasiquote templates, truthy literals (0),
+  ;; bodyless (cond (t)), and full error-helper pinning (cases 270..278).
+  (def- run-self-test-mutants-q ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb1 (fx+ (string-find wt "bud)" rsb0) 4))
+           (rsb-call (sub wt rsb0 rsb1))
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           ;; 270) Macro hygiene: (list 1'let), (car `(let ((a# 1)) a#)), dotted-pair fail-closed, '() valid
+           (ok270 (and (not (ast/module-hygiene-ok? "(module m (defmacro fast-sym-inl (a) (list (car (cdr (list 1'let))) (list (list (car (cdr (list 1'cb))) 0)) a)))" (list "fast-sym-inl")))
+                       (not (ast/module-hygiene-ok? "(module m (defmacro fast-sym-inl (a) (list (car `(let ((a# 1)) a#)) (list (list 'cb 0)) a)))" (list "fast-sym-inl")))
+                       (not (ast/module-hygiene-ok? "(module m (def f () (bind . (((x i64)) (values 1) x))))" nil))
+                       (ast/module-hygiene-ok? "(module m (def f () '()))" nil)))
+           ;; 271) Truthy literal 0 in (if 0 FAKE <call>) (Neon H4a)
+           (wt271 (replace-nth wt rsb-call (cat "(if 0 (i32-vec-make 5 -1) " (cat rsb-call ")")) rsb-pos 0))
+           (m271 (webp_ext/check-webp-p24-p25-caller-links wb wp wt271 wh))
+           ;; 272) Bodyless (cond (t)) in (if (not (cond (t))) <call> FAKE) (Neon H4b)
+           (wt272 (replace-nth wt rsb-call (cat "(if (not (cond (t))) " (cat rsb-call " (i32-vec-make 5 -1))")) rsb-pos 0))
+           (m272 (webp_ext/check-webp-p24-p25-caller-links wb wp wt272 wh))
+           ;; 273) Truthy literal 0 in (cond (0 o1) (t <cc-write>)) (Neon H4c)
+           (wp273 (replace-nth wp cc-pat (cat "(cond (0 o1) (t " (cat cc-pat "))")) cc-pos 0))
+           (m273 (webp_ext/check-webp-p24-p25-caller-links wb wp273 wt wh))
+           ;; 274) err-trailer-core budgeted changed to t at dims-ok (Astra H4a)
+           (wp274 (replace-once wp "(err-trailer-core budgeted -5 rl rw0)" "(err-trailer-core t -5 rl rw0)"))
+           (m274 (webp_ext/check-webp-p24-p25-caller-links wb wp274 wt wh))
+           ;; 275) err-trailer-core overwrites status slot 0 with 0 (Astra H4b / Opus M2)
+           (wp275 (replace-once wp "        v1)))" "        (i32-vec-set v1 0 0))))"))
+           (m275 (webp_ext/check-webp-p24-p25-caller-links wb wp275 wt wh))
+           ;; 276) err-pix-meta swaps code and rl parameters (Astra H4c)
+           (wp276 (replace-once wp "(def- err-pix-meta ((code i64) (rl i64) (rw i64))" "(def- err-pix-meta ((rl i64) (code i64) (rw i64))"))
+           (m276 (webp_ext/check-webp-p24-p25-caller-links wb wp276 wt wh))
+           ;; 277) err-u8-sentinel body returns 32-byte zero vector (Astra H4d / Opus M2)
+           (wp277 (replace-once wp "(u8-vec-make 1 (if (fx< code 0) (fx- 0 code) 0))" "(u8-vec-make 32 0)"))
+           (m277 (webp_ext/check-webp-p24-p25-caller-links wb wp277 wt wh))
+           ;; 278) err-u8-sentinel defined in non-webp_pixels module (Neon H5)
+           (wt278 (replace-once wt "(def- read-transforms-list " "(def- err-u8-sentinel ((x i64)) -> !i32-vec (i32-vec-make 5 -1))\n  (def- read-transforms-list "))
+           (m278 (webp_ext/check-webp-p24-p25-caller-links wb wp wt278 wh)))
+      (first-fail
+        (list
+          (cons ok270 " 270: macro delimiter/quasiquote/dotted-pair/'() check failed")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m271) " 271: (if 0 ...) truthy literal was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m272) " 272: bodyless (cond (t)) was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m273) " 273: (cond (0 o1) ...) truthy clause was accepted")
+          (cons (ast/str-in-list? "webp_pixels:with-meta-core:color-cache-size" m274) " 274: err-trailer-core budgeted=t was accepted")
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-core:dims-ok" m275) " 275: err-trailer-core slot-0 overwrite was accepted")
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-core:dims-ok" m276) " 276: err-pix-meta param swap was accepted")
+          (cons (ast/str-in-list? "webp_pixels:decode-pixels-core:dims-ok" m277) " 277: err-u8-sentinel body mutation was accepted")
+          (cons (ast/str-in-list? "webp_transform:module-hygiene" m278) " 278: err-u8-sentinel in webp_transform was accepted")))))
+
+  ;; Runs Pass-8 adversarial mutant self-tests for cc aliased-k overwrite, raw-px! helper wrapper,
+  ;; val-scan (cdr (cons r FAKE)) / (let ((p (cons r FAKE))) (cdr p)) / asymmetric direct call, and unreachable Huffman guard (cases 279..286).
+  (def- run-self-test-mutants-r ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (cc-pos (string-find wp "(def- copy-match-cc " 0))
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb1 (fx+ (string-find wt "bud)" rsb0) 4))
+           (rsb-call (sub wt rsb0 rsb1))
+           ;; 279) Aliased index k cache overwrite-with-0 (Astra M1 / Neon M2a)
+           (wp279 (replace-nth wp "((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v))"
+                               "((o2a !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)) (k (fx+ cbase (wlg/vp8l-color-cache-hash v cb))) ((o2 !i32-vec) (i32-vec-set o2a k 0))" cs-pos 0))
+           (m279 (webp_ext/check-webp-p24-p25-caller-links wb wp279 wt wh))
+           ;; 280) Local helper raw-px! wrapping uncached sibling branch (Neon M2b)
+           (wp280 (replace-nth wp "(copy-match-cc (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) (fx+ i 1) end dist cbase cb)"
+                               "(if (fx< i -999) (copy-match-cc (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) (fx+ i 1) end dist cbase cb) (copy-match-cc (raw-px! out i v) (fx+ i 1) end dist cbase cb))" cc-pos 0))
+           (m280 (webp_ext/check-webp-p24-p25-caller-links wb wp280 wt wh))
+           ;; 281) (cdr (cons r FAKE)) discarding decode result (Astra M2a)
+           (wt281 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (cdr (cons r (i32-vec-make 5 -1))))")) rsb-pos 0))
+           (m281 (webp_ext/check-webp-p24-p25-caller-links wb wp wt281 wh))
+           ;; 282) (let* ((r <call>) (p (cons r FAKE))) (cdr p)) discarding decode result (Astra M2a)
+           (wt282 (replace-nth wt rsb-call (cat "(let* ((r " (cat rsb-call ") (p (cons r (i32-vec-make 5 -1)))) (cdr p))")) rsb-pos 0))
+           (m282 (webp_ext/check-webp-p24-p25-caller-links wb wp wt282 wh))
+           ;; 283) Asymmetric direct-call branch (if (fx< sw 0) <call> FAKE) (Astra M2b)
+           (wt283 (replace-nth wt rsb-call (cat "(if (fx< sw 0) " (cat rsb-call " (i32-vec-make 5 -1))")) rsb-pos 0))
+           (m283 (webp_ext/check-webp-p24-p25-caller-links wb wp wt283 wh))
+           ;; 284) Asymmetric cond direct-call branch (cond ((fx< sw 0) <call>) (t FAKE))
+           (wt284 (replace-nth wt rsb-call (cat "(cond ((fx< sw 0) " (cat rsb-call ") (t (i32-vec-make 5 -1)))")) rsb-pos 0))
+           (m284 (webp_ext/check-webp-p24-p25-caller-links wb wp wt284 wh))
+           ;; 285) Unreachable Huffman guard after unconditional (t (res/Err ...)) (Astra M3)
+           (wh285 (replace-once wh "((fx< x 0) (huff-err \"webp: truncated Huffman lengths\"))" "(t (res/Err \"webp: truncated Huffman lengths\"))"))
+           (m285 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh285))
+           ;; 286) Local shadow of wlg/vp8l-dims-ok? in parse-riff VP8L (Astra H1)
+           (wb286 (replace-once wb "(hd (c/u32le s 21))" "(wlg/vp8l-dims-ok? (lambda ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) t)) (hd (c/u32le s 21))"))
+           (m286 (webp_ext/check-webp-p24-p25-caller-links wb286 wp wt wh)))
+      (first-fail
+        (list
+          (cons (ast/str-in-list? "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash" m279) " 279: aliased index k cache overwrite-0 was accepted")
+          (cons (ast/str-in-list? "webp_pixels:copy-match-cc:color-cache-hash" m280) " 280: raw-px! helper uncached branch was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m281) " 281: (cdr (cons r FAKE)) discard was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m282) " 282: (let ((p (cons r FAKE))) (cdr p)) discard was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m283) " 283: asymmetric if direct-call was accepted")
+          (cons (ast/str-in-list? "webp_transform:read-transforms-list:subsample-wh" m284) " 284: asymmetric cond direct-call was accepted")
+          (cons (ast/str-in-list? "webp_huffman:read-lengths:huff-len-ok" m285) " 285: unreachable Huffman guard after (t ...) was accepted")
+          (cons (ast/str-in-list? "webp:parse-riff:vp8l-dims-ok" m286) " 286: local shadow of wlg/vp8l-dims-ok? was accepted")))))
+
+  ;; Runs Pass-9 adversarial mutant self-tests for quoted |nil|, bar-delimited string symbols, struct accessor/builtin/open-import
+  ;; overrides, qualified wrapper shadowing, 19-digit/multi-expr case arms, and budgeted/i32 trailer range (cases 287..297).
+  (def- run-self-test-mutants-s ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (tl-pos (string-find wp "(def- tail-loop " 0))
+           (dpc-pos (string-find wp "(def- read-pixel-meta-ex " 0))
+           (pr-pos (string-find wb "(def- parse-riff " 0))
+           (wv0 (string-find wb "(walk-vp8x s n nxt rem0" pr-pos))
+           (wv1 (fx+ (string-find wb "nil 16)" wv0) 7))
+           (wv-call (sub wb wv0 wv1))
+           (fake-ok "(res/Ok (make-rifflayout 'vp8x 70000 70000 nil nil 'vp8 0 999999 0 0 0 0 0 0 nil 16 rem0))")
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (tr-old "(trailing-riff-ok? s (wrg/riff-chunk-next pos csz) n (fx- rem 1))")
+           ;; 287) Quoted |nil| is truthy in Alien (Opus H1)
+           (wp287 (replace-nth wp cc-pat (cat "(if (quote |nil|) o1 " (cat cc-pat ")")) cs-pos 0))
+           (m287 (webp_ext/check-webp-p24-p25-caller-links wb wp287 wt wh))
+           ;; 288) Bar-delimited |"a"| bound to nil mistaken for string literal (Neon H1 / Astra H3)
+           (wb288 (replace-nth wb wv-call (cat "(let ((|\"a\"| nil)) (if |\"a\"| " (cat wv-call (cat " " (cat fake-ok "))")))) pr-pos 0))
+           (m288 (webp_ext/check-webp-p24-p25-caller-links wb288 wp wt wh))
+           ;; 289) Local shadow of struct accessor model-cache-bits (Opus H2a)
+           (wp289 (replace-nth wp "(let ((n (model-count m))" "(let ((model-cache-bits (lambda ((mm Model)) 0)) (n (model-count m))" tl-pos 0))
+           (m289 (webp_ext/check-webp-p24-p25-caller-links wb wp289 wt wh))
+           ;; 290) Top-level override of builtin reverse (Opus H2b)
+           (wb290 (replace-once wb "(def- trailing-riff-ok?" "(def- reverse ((xs (list any))) -> (list any) xs)\n  (def- trailing-riff-ok?"))
+           (m290 (webp_ext/check-webp-p24-p25-caller-links wb290 wp wt wh))
+           ;; 291) Top-level override of builtin i32-vec-set (Neon H4a)
+           (wp291 (replace-once wp "(def ceil-shift" "(def- i32-vec-set ((v !i32-vec) (i i64) (x i64)) -> !i32-vec v)\n  (def ceil-shift"))
+           (m291 (webp_ext/check-webp-p24-p25-caller-links wb wp291 wt wh))
+           ;; 292) Unqualified open (import evil_m) (Neon H4b)
+           (wp292 (replace-once wp "(import result :as res)" "(import result :as res)\n  (import evil_m)"))
+           (m292 (webp_ext/check-webp-p24-p25-caller-links wb wp292 wt wh))
+           ;; 293) Qualified shadow inside ceil-shift wrapper (Astra H1)
+           (wp293 (replace-once wp "(wlg/vp8l-subsample-size n shift)" "(let ((wlg/vp8l-subsample-size (lambda ((x i64) (y i64)) 99))) (wlg/vp8l-subsample-size n shift))"))
+           (m293 (webp_ext/check-webp-p24-p25-caller-links wb wp293 wt wh))
+           ;; 294) 19-digit leading-zero case key 0000000000000000001 (Opus M1 / Astra H2)
+           (wb294 (replace-once wb tr-old (cat "(case 1 (0000000000000000001 t) (t " (cat tr-old "))"))))
+           (m294 (webp_ext/check-webp-p24-p25-caller-links wb294 wp wt wh))
+           ;; 295) Unrecognized case key + non-tail bad call in multi-expr arm (Neon H2 / Opus L1)
+           (wb295 (replace-nth wb wv-call (cat "(case 0 (foo " (cat fake-ok (cat ") (0 (walk-vp8x s (fx- n 1) nxt rem0 1 0 0 0 nil nil nil nil nil nil nil nil nil 0 0 'none 0 0 0 0 0 0 nil nil 16) " (cat wv-call (cat ") (else " (cat fake-ok "))")))))) pr-pos 0))
+           (m295 (webp_ext/check-webp-p24-p25-caller-links wb295 wp wt wh))
+           ;; 296) Local shadow of budgeted in decode-pixels-core (Astra H4a / Neon L1)
+           (wp296 (replace-nth wp "(let ((end (h/bitinput-end in)))" "(let ((budgeted t) (end (h/bitinput-end in)))" dpc-pos 0))
+           (m296 (webp_ext/check-webp-p24-p25-caller-links wb wp296 wt wh))
+           ;; 297) Unrepresentable i32 status code -4294967296 in err-trailer-core (Astra H4b)
+           (wp297 (replace-once wp "(err-pix-meta -1 rem-lut rem-work)" "(err-pix-meta -4294967296 rem-lut rem-work)"))
+           (m297 (webp_ext/check-webp-p24-p25-caller-links wb wp297 wt wh)))
+      (first-fail
+        (list
+          (cons (not (null m287)) " 287: (if (quote |nil|) ...) was treated as falsy")
+          (cons (not (null m288)) " 288: bar-delimited |\"a\"| was treated as string literal")
+          (cons (not (null m289)) " 289: local shadow of model-cache-bits was accepted")
+          (cons (not (null m290)) " 290: top-level override of reverse was accepted")
+          (cons (not (null m291)) " 291: top-level override of i32-vec-set was accepted")
+          (cons (not (null m292)) " 292: open (import evil_m) was accepted")
+          (cons (not (null m293)) " 293: qualified shadow in ceil-shift was accepted")
+          (cons (not (null m294)) " 294: 19-digit leading-zero case key was skipped")
+          (cons (not (null m295)) " 295: unrecognized case key / multi-expr non-tail call was accepted")
+          (cons (not (null m296)) " 296: local budgeted shadow in decode-pixels-core was accepted")
+          (cons (not (null m297)) " 297: out-of-i32-range error code -4294967296 was accepted")))))
+
+  ;; Runs Pass-9 adversarial mutant self-tests for leaf-exit uncached write, i1 cache-slot alias overwrite,
+  ;; (car/nth (list ...)), asymmetric match arms, unreachable Huffman (or/float), and computed macro unquote (cases 298..306).
+  (def- run-self-test-mutants-t ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let* ((cs-pos (string-find wp "(def- fast-lit-cc-ca-sec " 0))
+           (cc-pat "(i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)")
+           (rsb-pos (string-find wt "(def- read-transforms-list " 0))
+           (rsb0 (string-find wt "(sub-pix in (fx+ adv 3) sw sh " rsb-pos))
+           (rsb1 (fx+ (string-find wt "bud)" rsb0) 4))
+           (rsb-call (sub wt rsb0 rsb1))
+           ;; 298) Uncached pixel write inside leaf-exit-plain arg (Neon H5)
+           (wp298 (replace-nth wp cc-pat (cat "(if (fx< i -999) " (cat cc-pat " (leaf-exit-plain (i32-vec-set out i v) tb (fx+ p 1) (fx+ i 1)))")) cs-pos 0))
+           (m298 (webp_ext/check-webp-p24-p25-caller-links wb wp298 wt wh))
+           ;; 299) Aliasing i1 to cache slot and overwriting with 0 (Astra M1)
+           (wp299 (replace-nth wp "((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v))"
+                               "((o2a !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)) (i1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb))) ((o2 !i32-vec) (i32-vec-set o2a i1 0))" cs-pos 0))
+           (m299 (webp_ext/check-webp-p24-p25-caller-links wb wp299 wt wh))
+           ;; 300) (car (list FAKE r)) discarding decode result (Astra M2a)
+           (wt300 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (car (list (i32-vec-make 5 -1) r)))")) rsb-pos 0))
+           (m300 (webp_ext/check-webp-p24-p25-caller-links wb wp wt300 wh))
+           ;; 301) (nth 1 (list r FAKE)) discarding decode result (Neon M1)
+           (wt301 (replace-nth wt rsb-call (cat "(let ((r " (cat rsb-call ")) (nth 1 (list r (i32-vec-make 5 -1))))")) rsb-pos 0))
+           (m301 (webp_ext/check-webp-p24-p25-caller-links wb wp wt301 wh))
+           ;; 302) Asymmetric match with non-error res/Ok arm (Astra M2b)
+           (wt302 (replace-nth wt rsb-call (cat "(match (res/Ok 0) ((res/Err _) " (cat rsb-call ") ((res/Ok _) (i32-vec-make 5 -1)))")) rsb-pos 0))
+           (m302 (webp_ext/check-webp-p24-p25-caller-links wb wp wt302 wh))
+           ;; 303) Asymmetric match with res/Err returning fabricated non-error value (Neon H3)
+           (wt303 (replace-nth wt rsb-call (cat "(match (res/Err \"x\") ((res/Ok _) " (cat rsb-call ") ((res/Err _) (i32-vec-make 5 -1)))")) rsb-pos 0))
+           (m303 (webp_ext/check-webp-p24-p25-caller-links wb wp wt303 wh))
+           ;; 304) Unreachable Huffman guard via (or (fx< x 0) t) (Astra M3a)
+           (wh304 (replace-once wh "((fx< x 0) (huff-err \"webp: truncated Huffman lengths\"))" "((or (fx< x 0) t) (res/Err \"webp: truncated Huffman lengths\"))"))
+           (m304 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh304))
+           ;; 305) Unreachable Huffman guard via float literal 1.0 (Astra M3b)
+           (wh305 (replace-once wh "((fx< x 0) (huff-err \"webp: truncated Huffman lengths\"))" "(1.0 (res/Err \"webp: truncated Huffman lengths\"))"))
+           (m305 (webp_ext/check-webp-p24-p25-caller-links wb wp wt wh305))
+           ;; 306) Computed unquote inside allowlisted defmacro adiff (Astra M4) + 2-arg (if nil r) & empty (cond (nil 1))
+           (wt306 (replace-once wt "`(let ((x# ,x) (y# ,y))" "`(,(list 'let '((n 3))) ,x ,y"))
+           (m306 (webp_ext/check-webp-p24-p25-caller-links wb wp wt306 wh))
+           (ok306 (and (not (null m306))
+                       (equal (ast/fold-const-ast (list "if" "nil" "r")) "nil")
+                       (equal (ast/fold-const-ast (list "cond" (list "nil" "1"))) "nil"))))
+      (first-fail
+        (list
+          (cons (not (null m298)) " 298: uncached write inside leaf-exit-plain was accepted")
+          (cons (not (null m299)) " 299: aliased i1 cache overwrite-0 was accepted")
+          (cons (not (null m300)) " 300: (car (list FAKE r)) discard was accepted")
+          (cons (not (null m301)) " 301: (nth 1 (list r FAKE)) discard was accepted")
+          (cons (not (null m302)) " 302: asymmetric match res/Ok FAKE was accepted")
+          (cons (not (null m303)) " 303: asymmetric match res/Err FAKE was accepted")
+          (cons (not (null m304)) " 304: unreachable Huffman guard (or (fx< x 0) t) was accepted")
+          (cons (not (null m305)) " 305: unreachable Huffman guard 1.0 was accepted")
+          (cons ok306 " 306: computed macro unquote / 2-arg if / empty cond failed")))))
+
+  ;; Runs all P24/P25 negative mutation self-tests (cases 98..306).
+  (def run-self-test-webp-p24-p25 ((wb str) (wp str) (wt str) (wh str)) -> i64 !io
+    (let ((rc0 (run-self-test-p24 wb wp wt wh)))
+      (if (not (fx= rc0 0))
+        rc0
+        (let ((rc1 (run-self-test-p25 wb wp wt wh)))
+          (if (not (fx= rc1 0))
+            rc1
+            (let ((rc2 (run-self-test-mutants-a wb wp wt wh)))
+              (if (not (fx= rc2 0))
+                rc2
+                (let ((rc3 (run-self-test-mutants-b wb wp wt wh)))
+                  (if (not (fx= rc3 0))
+                    rc3
+                    (let ((rc4 (run-self-test-mutants-c wb wp wt wh)))
+                      (if (not (fx= rc4 0))
+                        rc4
+                        (let ((rc5 (run-self-test-mutants-d wb wp wt wh)))
+                          (if (not (fx= rc5 0))
+                            rc5
+                            (let ((rc6 (run-self-test-mutants-e wb wp wt wh)))
+                              (if (not (fx= rc6 0))
+                                rc6
+                                (let ((rc7 (run-self-test-mutants-f wb wp wt wh)))
+                                  (if (not (fx= rc7 0))
+                                    rc7
+                                    (let ((rc8 (run-self-test-mutants-g wb wp wt wh)))
+                                      (if (not (fx= rc8 0))
+                                        rc8
+                                        (let ((rc9 (run-self-test-mutants-h wb wp wt wh)))
+                                          (if (not (fx= rc9 0))
+                                            rc9
+                                            (let ((rc10 (run-self-test-mutants-i wb wp wt wh)))
+                                              (if (not (fx= rc10 0))
+                                                rc10
+                                                (let ((rc11 (run-self-test-mutants-j wb wp wt wh)))
+                                                  (if (not (fx= rc11 0))
+                                                    rc11
+                                                    (let ((rc12 (run-self-test-mutants-k wb wp wt wh)))
+                                                      (if (not (fx= rc12 0))
+                                                        rc12
+                                                        (let ((rc13 (run-self-test-mutants-l wb wp wt wh)))
+                                                          (if (not (fx= rc13 0))
+                                                            rc13
+                                                            (let ((rc14 (run-self-test-mutants-m wb wp wt wh)))
+                                                              (if (not (fx= rc14 0))
+                                                                rc14
+                                                                (let ((rc15 (run-self-test-mutants-n wb wp wt wh)))
+                                                                  (if (not (fx= rc15 0))
+                                                                    rc15
+                                                                    (let ((rc16 (run-self-test-mutants-o wb wp wt wh)))
+                                                                      (if (not (fx= rc16 0))
+                                                                        rc16
+                                                                        (let ((rc17 (run-self-test-mutants-p wb wp wt wh)))
+                                                                          (if (not (fx= rc17 0))
+                                                                            rc17
+                                                                            (let ((rc18 (run-self-test-mutants-q wb wp wt wh)))
+                                                                              (if (not (fx= rc18 0))
+                                                                                rc18
+                                                                                (let ((rc19 (run-self-test-mutants-r wb wp wt wh)))
+                                                                                  (if (not (fx= rc19 0))
+                                                                                    rc19
+                                                                                    (let ((rc20 (run-self-test-mutants-s wb wp wt wh)))
+                                                                                      (if (not (fx= rc20 0))
+                                                                                        rc20
+                                                                                        (let ((rc21 (run-self-test-mutants-t wb wp wt wh)))
+                                                                                          (if (fx= rc21 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=306") 0) rc21))))))))))))))))))))))))))))))))))))))))))))))

@@ -7197,6 +7197,696 @@ theorem p23_bmp_rle_delta_in_bounds (x y dx dy w h : Int)
   omega
 
 -- ===========================================================================
+-- P24: WebP RIFF container, VP8X canvas, and ANMF chunk geometry
+-- ===========================================================================
+
+theorem p24_riff_chunk_next_exact (pos payload : Int)
+    (hp0 : 0 ≤ pos) (hp1 : pos ≤ 4294967295)
+    (hl0 : 0 ≤ payload) (hl1 : payload ≤ 2147483647) :
+    let nxt := webp_riff_geom_riff_chunk_next_typed pos payload
+    nxt = pos + 8 + payload + payload % 2 ∧
+    pos < nxt ∧ pos + 8 ≤ nxt ∧
+    pos + 8 + payload ≤ nxt ∧ nxt ≤ pos + 9 + payload ∧
+    (pos % 2 = 0 → nxt % 2 = 0) := by
+  dsimp only []
+  unfold webp_riff_geom_riff_chunk_next_typed
+  rw [and_one_nonneg payload hl0 (by omega),
+      add_id pos 8 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id payload (payload % 2) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (pos + 8) (payload + payload % 2) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem p24_riff_chunk_step_ok_iff (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976) :
+    webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = true ↔
+      (0 ≤ pos ∧ 0 ≤ payload ∧ payload ≤ 2147483647 ∧
+       0 ≤ riff_end ∧ riff_end ≤ 4294967295 ∧
+       pos + 8 + payload + payload % 2 ≤ riff_end) := by
+  unfold webp_riff_geom_riff_chunk_step_ok_p_typed
+  rw [wrap_id pos hp0 hp1, wrap_id payload hl0 hl1, wrap_id riff_end he0 he1,
+      wrap_c 0, wrap_c 2147483647, wrap_c 4294967295]
+  constructor
+  · intro h
+    by_cases h1 : pos ≥ 0 <;> simp only [h1, dite_true, dite_false] at h
+    · by_cases h2 : payload ≥ 0 <;> simp only [h2, dite_true, dite_false] at h
+      · by_cases h3 : payload ≤ 2147483647 <;> simp only [h3, dite_true, dite_false] at h
+        · by_cases h4 : riff_end ≥ 0 <;> simp only [h4, dite_true, dite_false] at h
+          · by_cases h5 : riff_end ≤ 4294967295 <;> simp only [h5, dite_true, dite_false] at h
+            · by_cases h6 : pos ≤ riff_end <;> simp only [h6, dite_true, dite_false] at h
+              · have hnxt := (p24_riff_chunk_next_exact pos payload (by omega) (by omega) (by omega) (by omega)).1
+                rw [hnxt, wrap_id (pos + 8 + payload + payload % 2) (by omega) (by omega), decide_eq_true_eq] at h
+                omega
+              · exact False.elim (Bool.false_ne_true h)
+            · exact False.elim (Bool.false_ne_true h)
+          · exact False.elim (Bool.false_ne_true h)
+        · exact False.elim (Bool.false_ne_true h)
+      · exact False.elim (Bool.false_ne_true h)
+    · exact False.elim (Bool.false_ne_true h)
+  · rintro ⟨h1, h2, h3, h4, h5, h6⟩
+    have hpos_le : pos ≤ riff_end := by omega
+    have hnxt := (p24_riff_chunk_next_exact pos payload h1 (by omega) h2 h3).1
+    have h1' : pos ≥ 0 := h1
+    have h2' : payload ≥ 0 := h2
+    have h4' : riff_end ≥ 0 := h4
+    simp only [h1', h2', h3, h4', h5, hpos_le, dite_true]
+    rw [hnxt, wrap_id (pos + 8 + payload + payload % 2) (by omega) (by omega), decide_eq_true_eq]
+    exact h6
+
+theorem p24_riff_chunk_step_monotone_and_span (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976)
+    (hok : webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = true) :
+    let nxt := webp_riff_geom_riff_chunk_next_typed pos payload
+    pos < nxt ∧ pos + 8 ≤ nxt ∧ pos + 8 + payload ≤ nxt ∧ nxt ≤ riff_end := by
+  have h := (p24_riff_chunk_step_ok_iff pos payload riff_end hp0 hp1 hl0 hl1 he0 he1).mp hok
+  have hnxt := p24_riff_chunk_next_exact pos payload h.1 (by omega) h.2.1 h.2.2.1
+  dsimp only [] at hnxt ⊢
+  omega
+
+theorem p24_riff_chunk_step_rejects_overflow_payload (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976)
+    (hbad : payload < 0 ∨ payload ≥ 2147483648) :
+    webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = false := by
+  cases h : webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end
+  · rfl
+  · have hok := (p24_riff_chunk_step_ok_iff pos payload riff_end hp0 hp1 hl0 hl1 he0 he1).mp h
+    omega
+
+theorem p24_vp8x_canvas_ok_iff (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    webp_riff_geom_vp8x_canvas_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true ↔
+      (0 ≤ raw_w ∧ raw_w ≤ 16777215 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16777215 ∧
+       raw_w + 1 ≤ max_w ∧ raw_h + 1 ≤ max_h ∧
+       (raw_w + 1) * (raw_h + 1) ≤ 4294967295 ∧
+       (raw_w + 1) * (raw_h + 1) ≤ max_px ∧
+       (raw_w + 1) * (raw_h + 1) * 4 ≤ max_bytes) := by
+  unfold webp_riff_geom_vp8x_canvas_ok_p_typed
+  rw [wrap_id raw_w hrw0 hrw1, wrap_id raw_h hrh0 hrh1,
+      wrap_id max_w hmw0 hmw1, wrap_id max_h hmh0 hmh1,
+      wrap_id max_px hmp0 hmp1, wrap_id max_bytes hmb0 hmb1,
+      wrap_c 0, wrap_c 16777215, wrap_c 4294967295]
+  by_cases hrange : 0 ≤ raw_w ∧ raw_w ≤ 16777215 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16777215
+  · rcases hrange with ⟨hw0, hw1, hh0, hh1⟩
+    have hcond_f : ((((decide (raw_w < 0) || decide (raw_w > 16777215)) || decide (raw_h < 0)) || decide (raw_h > 16777215)) = false) := by
+      have h1 : decide (raw_w < 0) = false := decide_eq_false (by omega)
+      have h2 : decide (raw_w > 16777215) = false := decide_eq_false (by omega)
+      have h3 : decide (raw_h < 0) = false := decide_eq_false (by omega)
+      have h4 : decide (raw_h > 16777215) = false := decide_eq_false (by omega)
+      rw [h1, h2, h3, h4]; rfl
+    rw [hcond_f]
+    simp only [Bool.false_eq_true, dite_false]
+    have hprod_le : (raw_w + 1) * (raw_h + 1) ≤ 16777216 * 16777216 :=
+      mul_le_prod (by omega) (by omega) (by omega) (by omega)
+    have hprod_pos : 1 ≤ (raw_w + 1) * (raw_h + 1) := by
+      have h1 : (1 : Int) * 1 ≤ (raw_w + 1) * (raw_h + 1) :=
+        mul_le_prod (a := 1) (b := 1) (A := raw_w + 1) (B := raw_h + 1) (by omega) (by omega) (by omega) (by omega)
+      omega
+    rw [add_id raw_w 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        add_id raw_h 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id (raw_w + 1) (raw_h + 1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        mul_id ((raw_w + 1) * (raw_h + 1)) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        wrap_id (raw_w + 1) (by omega) (by omega),
+        wrap_id (raw_h + 1) (by omega) (by omega),
+        wrap_id ((raw_w + 1) * (raw_h + 1)) (by omega) (by omega),
+        wrap_id ((raw_w + 1) * (raw_h + 1) * 4) (by omega) (by omega)]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩; exact ⟨hw0, hw1, hh0, hh1, h1, h2, h3, h4, h5⟩
+    · rintro ⟨_, _, _, _, h1, h2, h3, h4, h5⟩; exact ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+  · have hcond_t : (((decide (raw_w < 0) || decide (raw_w > 16777215)) || decide (raw_h < 0)) || decide (raw_h > 16777215)) = true := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+    simp only [hcond_t, dite_true, Bool.false_eq_true, false_iff]
+    intro h; exact hrange ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩
+
+theorem p24_vp8x_canvas_ok_sound_bounds (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976)
+    (hok : webp_riff_geom_vp8x_canvas_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true) :
+    let cw := raw_w + 1
+    let ch := raw_h + 1
+    1 ≤ cw ∧ cw ≤ 16777216 ∧ 1 ≤ ch ∧ ch ≤ 16777216 ∧
+    1 ≤ cw * ch ∧ cw * ch ≤ 4294967295 ∧
+    4 ≤ cw * ch * 4 ∧ cw * ch * 4 ≤ max_bytes := by
+  have h := (p24_vp8x_canvas_ok_iff raw_w raw_h max_w max_h max_px max_bytes
+    hrw0 hrw1 hrh0 hrh1 hmw0 hmw1 hmh0 hmh1 hmp0 hmp1 hmb0 hmb1).mp hok
+  have hpos : 1 ≤ (raw_w + 1) * (raw_h + 1) := by
+    have h1 : (1 : Int) * 1 ≤ (raw_w + 1) * (raw_h + 1) :=
+      mul_le_prod (a := 1) (b := 1) (A := raw_w + 1) (B := raw_h + 1) (by omega) (by omega) (by omega) (by omega)
+    omega
+  dsimp only []
+  omega
+
+theorem p24_vp8x_canvas_rejects_rfc_product_overflow :
+    webp_riff_geom_vp8x_canvas_ok_p_typed 65535 65535 16777216 16777216 1000000000000 4000000000000 = false := by
+  decide
+
+theorem p24_anmf_chunk_ok_iff (payload anmf_cnt max_frames : Int)
+    (hp0 : -1152921504606846976 ≤ payload) (hp1 : payload < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ anmf_cnt) (hc1 : anmf_cnt < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_frames) (hm1 : max_frames < 1152921504606846976) :
+    webp_riff_geom_anmf_chunk_ok_p_typed payload anmf_cnt max_frames = true ↔
+      (16 ≤ payload ∧ payload ≤ 2147483647 ∧ 0 ≤ anmf_cnt ∧
+       (max_frames < 0 ∨ anmf_cnt < max_frames)) := by
+  unfold webp_riff_geom_anmf_chunk_ok_p_typed
+  rw [wrap_id payload hp0 hp1, wrap_id anmf_cnt hc0 hc1, wrap_id max_frames hm0 hm1,
+      wrap_c 16, wrap_c 2147483647, wrap_c 0]
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+  omega
+
+theorem p24_anmf_chunk_budget_bounded (payload anmf_cnt max_frames : Int)
+    (hp0 : -1152921504606846976 ≤ payload) (hp1 : payload < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ anmf_cnt) (hc1 : anmf_cnt < 1152921504606846976)
+    (hm0 : 0 ≤ max_frames) (hm1 : max_frames < 1152921504606846976)
+    (hok : webp_riff_geom_anmf_chunk_ok_p_typed payload anmf_cnt max_frames = true) :
+    anmf_cnt + 1 ≤ max_frames ∧ 16 ≤ payload := by
+  have h := (p24_anmf_chunk_ok_iff payload anmf_cnt max_frames hp0 hp1 hc0 hc1 (by omega) hm1).mp hok
+  omega
+
+theorem p24_regression_edges :
+    webp_riff_geom_riff_chunk_next_typed 12 9 = 30 ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 4294967295 100 = false ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 10 29 = false ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 10 30 = true ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 0 0 16384 16384 8388608 33554432 = true ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 16777216 0 16777216 16777216 33554432 134217728 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 15 0 10 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 10 10 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 9 10 = true ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 999 (-1) = true := by
+  decide
+
+-- ===========================================================================
+-- P25: VP8L header, tile geometry, color-cache, palette packing, and Huffman length bounds
+-- ===========================================================================
+
+theorem p25_vp8l_dims_ok_iff (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    webp_lossless_geom_vp8l_dims_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true ↔
+      (0 ≤ raw_w ∧ raw_w ≤ 16383 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16383 ∧
+       raw_w + 1 ≤ max_w ∧ raw_h + 1 ≤ max_h ∧
+       (raw_w + 1) * (raw_h + 1) ≤ max_px ∧
+       (raw_w + 1) * (raw_h + 1) * 4 ≤ max_bytes) := by
+  unfold webp_lossless_geom_vp8l_dims_ok_p_typed
+  rw [wrap_id raw_w hrw0 hrw1, wrap_id raw_h hrh0 hrh1,
+      wrap_id max_w hmw0 hmw1, wrap_id max_h hmh0 hmh1,
+      wrap_id max_px hmp0 hmp1, wrap_id max_bytes hmb0 hmb1,
+      wrap_c 0, wrap_c 16383]
+  by_cases hrange : 0 ≤ raw_w ∧ raw_w ≤ 16383 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16383
+  · rcases hrange with ⟨hw0, hw1, hh0, hh1⟩
+    have hcond_f : ((((decide (raw_w < 0) || decide (raw_w > 16383)) || decide (raw_h < 0)) || decide (raw_h > 16383)) = false) := by
+      have h1 : decide (raw_w < 0) = false := decide_eq_false (by omega)
+      have h2 : decide (raw_w > 16383) = false := decide_eq_false (by omega)
+      have h3 : decide (raw_h < 0) = false := decide_eq_false (by omega)
+      have h4 : decide (raw_h > 16383) = false := decide_eq_false (by omega)
+      rw [h1, h2, h3, h4]; rfl
+    rw [hcond_f]
+    simp only [Bool.false_eq_true, dite_false]
+    have hprod_le : (raw_w + 1) * (raw_h + 1) ≤ 16384 * 16384 :=
+      mul_le_prod (by omega) (by omega) (by omega) (by omega)
+    have hprod_pos : 1 ≤ (raw_w + 1) * (raw_h + 1) := by
+      have h1 : (1 : Int) * 1 ≤ (raw_w + 1) * (raw_h + 1) :=
+        mul_le_prod (a := 1) (b := 1) (A := raw_w + 1) (B := raw_h + 1) (by omega) (by omega) (by omega) (by omega)
+      omega
+    rw [add_id raw_w 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        add_id raw_h 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id (raw_w + 1) (raw_h + 1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        mul_id ((raw_w + 1) * (raw_h + 1)) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        wrap_id (raw_w + 1) (by omega) (by omega),
+        wrap_id (raw_h + 1) (by omega) (by omega),
+        wrap_id ((raw_w + 1) * (raw_h + 1)) (by omega) (by omega),
+        wrap_id ((raw_w + 1) * (raw_h + 1) * 4) (by omega) (by omega)]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩; exact ⟨hw0, hw1, hh0, hh1, h1, h2, h3, h4⟩
+    · rintro ⟨_, _, _, _, h1, h2, h3, h4⟩; exact ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
+  · have hcond_t : (((decide (raw_w < 0) || decide (raw_w > 16383)) || decide (raw_h < 0)) || decide (raw_h > 16383)) = true := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+    simp only [hcond_t, dite_true, Bool.false_eq_true, false_iff]
+    intro h; exact hrange ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩
+
+theorem p25_vp8l_dims_ok_sound_bounds (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976)
+    (hok : webp_lossless_geom_vp8l_dims_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true) :
+    let w := raw_w + 1
+    let h := raw_h + 1
+    1 ≤ w ∧ w ≤ 16384 ∧ 1 ≤ h ∧ h ≤ 16384 ∧
+    1 ≤ w * h ∧ w * h ≤ 268435456 ∧
+    4 ≤ w * h * 4 ∧ w * h * 4 ≤ 1073741824 := by
+  have h := (p25_vp8l_dims_ok_iff raw_w raw_h max_w max_h max_px max_bytes
+    hrw0 hrw1 hrh0 hrh1 hmw0 hmw1 hmh0 hmh1 hmp0 hmp1 hmb0 hmb1).mp hok
+  have hpos : 1 ≤ (raw_w + 1) * (raw_h + 1) := by
+    have h1 : (1 : Int) * 1 ≤ (raw_w + 1) * (raw_h + 1) :=
+      mul_le_prod (a := 1) (b := 1) (A := raw_w + 1) (B := raw_h + 1) (by omega) (by omega) (by omega) (by omega)
+    omega
+  have hmax : (raw_w + 1) * (raw_h + 1) ≤ 16384 * 16384 :=
+    mul_le_prod (by omega) (by omega) (by omega) (by omega)
+  dsimp only []
+  omega
+
+theorem p25_vp8l_subsample_size_bounds (dim bits : Int)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 15) :
+    let d : Int := (2 : Int) ^ bits.toNat
+    let s := webp_lossless_geom_vp8l_subsample_size_typed dim bits
+    s = (dim - 1) / d + 1 ∧ 1 ≤ s ∧ s ≤ dim ∧
+    (s - 1) * d < dim ∧ dim ≤ s * d := by
+  dsimp only []
+  unfold webp_lossless_geom_vp8l_subsample_size_typed
+  rw [wrap_id dim (by omega) (by omega), wrap_id bits (by omega) (by omega),
+      wrap_c 0, wrap_c 15]
+  have hcond_f : ((decide (dim ≤ 0) || decide (bits < 0)) || decide (bits > 15)) = false := by
+    have h1 : decide (dim ≤ 0) = false := decide_eq_false (by omega)
+    have h2 : decide (bits < 0) = false := decide_eq_false (by omega)
+    have h3 : decide (bits > 15) = false := decide_eq_false (by omega)
+    rw [h1, h2, h3]; rfl
+  rw [hcond_f]
+  simp only [Bool.false_eq_true, dite_false]
+  have hd_pos : 1 ≤ (2 : Int) ^ bits.toNat := by
+    have h1 : (1 : Nat) ≤ 2 ^ bits.toNat := Nat.one_le_two_pow
+    have h2 := two_pow_coe bits.toNat
+    omega
+  rw [sub_id dim 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id (dim - 1) bits ((2 : Int) ^ bits.toNat) (by omega) (by omega) hb0 (by omega) rfl hd_pos]
+  have hq0 : 0 ≤ (dim - 1) / ((2 : Int) ^ bits.toNat) := Int.ediv_nonneg (by omega) (by omega)
+  have hq1 : (dim - 1) / ((2 : Int) ^ bits.toNat) ≤ dim - 1 := Int.ediv_le_self _ (by omega)
+  rw [add_id ((dim - 1) / ((2 : Int) ^ bits.toNat)) 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  have hdm := Int.mul_ediv_add_emod (dim - 1) ((2 : Int) ^ bits.toNat)
+  have hmod0 : 0 ≤ (dim - 1) % ((2 : Int) ^ bits.toNat) := Int.emod_nonneg _ (by omega)
+  have hmod1 : (dim - 1) % ((2 : Int) ^ bits.toNat) < (2 : Int) ^ bits.toNat := Int.emod_lt_of_pos _ (by omega)
+  have hmul_comm : ((dim - 1) / ((2 : Int) ^ bits.toNat)) * ((2 : Int) ^ bits.toNat) =
+      ((2 : Int) ^ bits.toNat) * ((dim - 1) / ((2 : Int) ^ bits.toNat)) := Int.mul_comm _ _
+  have hmul_s : ((dim - 1) / ((2 : Int) ^ bits.toNat) + 1) * ((2 : Int) ^ bits.toNat) =
+      ((dim - 1) / ((2 : Int) ^ bits.toNat)) * ((2 : Int) ^ bits.toNat) + ((2 : Int) ^ bits.toNat) := by
+    rw [Int.add_mul, Int.one_mul]
+  refine ⟨rfl, by omega, by omega, ?_, ?_⟩
+  · have hsub1 : ((dim - 1) / ((2 : Int) ^ bits.toNat) + 1 - 1) = (dim - 1) / ((2 : Int) ^ bits.toNat) := by omega
+    rw [hsub1]; omega
+  · omega
+
+theorem p25_vp8l_subsample_size_monotone (d1 d2 bits : Int)
+    (h1 : 1 ≤ d1) (h12 : d1 ≤ d2) (h2 : d2 ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 15) :
+    webp_lossless_geom_vp8l_subsample_size_typed d1 bits ≤
+      webp_lossless_geom_vp8l_subsample_size_typed d2 bits := by
+  have hs1 := (p25_vp8l_subsample_size_bounds d1 bits h1 (by omega) hb0 hb1).1
+  have hs2 := (p25_vp8l_subsample_size_bounds d2 bits (by omega) h2 hb0 hb1).1
+  rw [hs1, hs2]
+  have hd_pos : (0 : Int) < (2 : Int) ^ bits.toNat := by
+    have h1n : (1 : Nat) ≤ 2 ^ bits.toNat := Nat.one_le_two_pow
+    have h2c := two_pow_coe bits.toNat
+    omega
+  have hdiv : (d1 - 1) / ((2 : Int) ^ bits.toNat) ≤ (d2 - 1) / ((2 : Int) ^ bits.toNat) :=
+    Int.ediv_le_ediv hd_pos (by omega)
+  omega
+
+theorem p25_vp8l_subsample_size_invalid_zero (dim bits : Int)
+    (hd0 : -1152921504606846976 ≤ dim) (hd1 : dim < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976)
+    (hbad : dim ≤ 0 ∨ bits < 0 ∨ bits > 15) :
+    webp_lossless_geom_vp8l_subsample_size_typed dim bits = 0 := by
+  unfold webp_lossless_geom_vp8l_subsample_size_typed
+  rw [wrap_id dim hd0 hd1, wrap_id bits hb0 hb1, wrap_c 0, wrap_c 15]
+  have hcond_t : ((decide (dim ≤ 0) || decide (bits < 0)) || decide (bits > 15)) = true := by
+    simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+  simp only [hcond_t, dite_true]
+
+theorem p25_vp8l_tile_index_in_bounds (w h bits x y : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16384)
+    (hh0 : 1 ≤ h) (hh1 : h ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 9)
+    (hx0 : 0 ≤ x) (hx1 : x < w)
+    (hy0 : 0 ≤ y) (hy1 : y < h) :
+    let tw := webp_lossless_geom_vp8l_subsample_size_typed w bits
+    let th := webp_lossless_geom_vp8l_subsample_size_typed h bits
+    let idx := webp_lossless_geom_vp8l_tile_index_typed x y bits tw
+    0 ≤ idx ∧ idx < tw * th ∧ tw * th ≤ 268435456 := by
+  have htw := p25_vp8l_subsample_size_bounds w bits hw0 hw1 hb0 (by omega)
+  have hth := p25_vp8l_subsample_size_bounds h bits hh0 hh1 hb0 (by omega)
+  dsimp only [] at htw hth ⊢
+  unfold webp_lossless_geom_vp8l_tile_index_typed
+  have hd_pos : 1 ≤ (2 : Int) ^ bits.toNat := by
+    have h1n : (1 : Nat) ≤ 2 ^ bits.toNat := Nat.one_le_two_pow
+    have h2c := two_pow_coe bits.toNat
+    omega
+  rw [shr_id y bits ((2 : Int) ^ bits.toNat) hy0 (by omega) hb0 (by omega) rfl hd_pos,
+      shr_id x bits ((2 : Int) ^ bits.toNat) hx0 (by omega) hb0 (by omega) rfl hd_pos]
+  have htx0 : 0 ≤ x / ((2 : Int) ^ bits.toNat) := Int.ediv_nonneg hx0 (by omega)
+  have hty0 : 0 ≤ y / ((2 : Int) ^ bits.toNat) := Int.ediv_nonneg hy0 (by omega)
+  have htx_lt : x / ((2 : Int) ^ bits.toNat) < webp_lossless_geom_vp8l_subsample_size_typed w bits := by
+    rw [htw.1]
+    have hle : x / ((2 : Int) ^ bits.toNat) ≤ (w - 1) / ((2 : Int) ^ bits.toNat) :=
+      Int.ediv_le_ediv (by omega) (by omega)
+    omega
+  have hty_lt : y / ((2 : Int) ^ bits.toNat) < webp_lossless_geom_vp8l_subsample_size_typed h bits := by
+    rw [hth.1]
+    have hle : y / ((2 : Int) ^ bits.toNat) ≤ (h - 1) / ((2 : Int) ^ bits.toNat) :=
+      Int.ediv_le_ediv (by omega) (by omega)
+    omega
+  have htw_th_le : webp_lossless_geom_vp8l_subsample_size_typed w bits *
+      webp_lossless_geom_vp8l_subsample_size_typed h bits ≤ 16384 * 16384 :=
+    mul_le_prod (by omega) (by omega) (by omega) (by omega)
+  have hmul_le : (y / ((2 : Int) ^ bits.toNat)) * webp_lossless_geom_vp8l_subsample_size_typed w bits ≤
+      (webp_lossless_geom_vp8l_subsample_size_typed h bits - 1) *
+        webp_lossless_geom_vp8l_subsample_size_typed w bits :=
+    mul_le_prod hty0 (by omega) (by omega) (by omega)
+  have hmul_nonneg : 0 ≤ (y / ((2 : Int) ^ bits.toNat)) * webp_lossless_geom_vp8l_subsample_size_typed w bits :=
+    Int.mul_nonneg hty0 (by omega)
+  have hcomm_area : (webp_lossless_geom_vp8l_subsample_size_typed h bits - 1) *
+      webp_lossless_geom_vp8l_subsample_size_typed w bits +
+      webp_lossless_geom_vp8l_subsample_size_typed w bits =
+      webp_lossless_geom_vp8l_subsample_size_typed w bits *
+      webp_lossless_geom_vp8l_subsample_size_typed h bits := by
+    rw [Int.sub_mul, Int.one_mul, Int.mul_comm]
+    omega
+  rw [mul_id (y / ((2 : Int) ^ bits.toNat)) (webp_lossless_geom_vp8l_subsample_size_typed w bits)
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id ((y / ((2 : Int) ^ bits.toNat)) * webp_lossless_geom_vp8l_subsample_size_typed w bits)
+        (x / ((2 : Int) ^ bits.toNat))
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem p25_vp8l_color_cache_bits_ok_iff (bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = true ↔ (1 ≤ bits ∧ bits ≤ 11) := by
+  unfold webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed
+  rw [wrap_id bits hb0 hb1, wrap_c 1, wrap_c 11]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+theorem p25_vp8l_color_cache_size_bounds (bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    (1 ≤ bits ∧ bits ≤ 11 →
+      webp_lossless_geom_vp8l_color_cache_size_typed bits = (2 : Int) ^ bits.toNat ∧
+      2 ≤ webp_lossless_geom_vp8l_color_cache_size_typed bits ∧
+      webp_lossless_geom_vp8l_color_cache_size_typed bits ≤ 2048) ∧
+    ((bits < 1 ∨ bits > 11) → webp_lossless_geom_vp8l_color_cache_size_typed bits = 0) := by
+  unfold webp_lossless_geom_vp8l_color_cache_size_typed
+  constructor
+  · rintro ⟨h1, h2⟩
+    have hok : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = true :=
+      (p25_vp8l_color_cache_bits_ok_iff bits hb0 hb1).mpr ⟨h1, h2⟩
+    rw [hok]
+    simp only [dite_true]
+    have hpow_le : (2 : Nat) ^ bits.toNat ≤ 2 ^ 11 := Nat.pow_le_pow_right (by decide) (by omega)
+    have hpow_ge : (2 : Nat) ^ 1 ≤ 2 ^ bits.toNat := Nat.pow_le_pow_right (by decide) (by omega)
+    have h2c := two_pow_coe bits.toNat
+    have hshl := shl_small_id 1 bits ((2 : Int) ^ bits.toNat) (by omega) (by omega) (by omega) (by omega) rfl (by omega)
+    rw [hshl, Int.one_mul]
+    exact ⟨rfl, by omega, by omega⟩
+  · intro hbad
+    have hfalse : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = false := by
+      cases hc : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits
+      · rfl
+      · have := (p25_vp8l_color_cache_bits_ok_iff bits hb0 hb1).mp hc; omega
+    rw [hfalse]
+    simp only [Bool.false_eq_true, dite_false]
+
+theorem p25_vp8l_color_cache_hash_in_bounds (argb bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    (1 ≤ bits ∧ bits ≤ 11 →
+      0 ≤ webp_lossless_geom_vp8l_color_cache_hash_typed argb bits ∧
+      webp_lossless_geom_vp8l_color_cache_hash_typed argb bits <
+        webp_lossless_geom_vp8l_color_cache_size_typed bits) ∧
+    ((bits < 1 ∨ bits > 11) → webp_lossless_geom_vp8l_color_cache_hash_typed argb bits = 0) := by
+  constructor
+  · rintro ⟨h1, h2⟩
+    unfold webp_lossless_geom_vp8l_color_cache_hash_typed
+    have hok : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = true :=
+      (p25_vp8l_color_cache_bits_ok_iff bits hb0 hb1).mpr ⟨h1, h2⟩
+    rw [hok]
+    simp only [Bool.not_true, Bool.false_eq_true, dite_false]
+    have hsz := (p25_vp8l_color_cache_size_bounds bits hb0 hb1).1 ⟨h1, h2⟩
+    rw [hsz.1]
+    have hmask := and_pow2_sub1_bounds
+      (aFxAddInt (aFxMulInt (aFxAndInt argb 65535) 506832829)
+        (aFxShlInt (aFxAndInt (aFxMulInt (aFxAndInt (aFxShrInt argb 16) 65535) 506832829) 65535) 16))
+      32 4294967295 (by decide) (by decide)
+    generalize hm_eq : aFxAndInt
+      (aFxAddInt (aFxMulInt (aFxAndInt argb 65535) 506832829)
+        (aFxShlInt (aFxAndInt (aFxMulInt (aFxAndInt (aFxShrInt argb 16) 65535) 506832829) 65535) 16))
+      4294967295 = m at hmask ⊢
+    rw [sub_id 32 bits (by decide) (by decide) hb0 hb1 (by omega) (by omega)]
+    have hd_pos : 1 ≤ (2 : Int) ^ (32 - bits).toNat := by
+      have h1n : (1 : Nat) ≤ 2 ^ (32 - bits).toNat := Nat.one_le_two_pow
+      have h2c := two_pow_coe (32 - bits).toNat
+      omega
+    rw [shr_id m (32 - bits) ((2 : Int) ^ (32 - bits).toNat)
+          hmask.1 (by omega) (by omega) (by omega) rfl hd_pos]
+    have hq0 : 0 ≤ m / ((2 : Int) ^ (32 - bits).toNat) := Int.ediv_nonneg hmask.1 (by omega)
+    have hprod_pow : ((2 : Int) ^ bits.toNat) * ((2 : Int) ^ (32 - bits).toNat) = 4294967296 := by
+      have h1c := two_pow_coe bits.toNat
+      have h2c := two_pow_coe (32 - bits).toNat
+      have hsum : bits.toNat + (32 - bits).toNat = 32 := by omega
+      have hnat : (2 : Nat) ^ bits.toNat * 2 ^ (32 - bits).toNat = 2 ^ 32 := by
+        rw [← Nat.pow_add, hsum]
+      have hcast : ((2 ^ bits.toNat * 2 ^ (32 - bits).toNat : Nat) : Int) = ((2 ^ 32 : Nat) : Int) :=
+        congrArg Int.ofNat hnat
+      rw [Int.natCast_mul, ← h1c, ← h2c] at hcast
+      exact hcast
+    have hq_lt : m / ((2 : Int) ^ (32 - bits).toNat) < (2 : Int) ^ bits.toNat := by
+      have hdm := Int.mul_ediv_add_emod m ((2 : Int) ^ (32 - bits).toNat)
+      have hmod0 : 0 ≤ m % ((2 : Int) ^ (32 - bits).toNat) := Int.emod_nonneg _ (by omega)
+      by_cases hlt : m / ((2 : Int) ^ (32 - bits).toNat) < (2 : Int) ^ bits.toNat
+      · exact hlt
+      · have hge : (2 : Int) ^ bits.toNat ≤ m / ((2 : Int) ^ (32 - bits).toNat) := by omega
+        have hmul_ge : ((2 : Int) ^ (32 - bits).toNat) * ((2 : Int) ^ bits.toNat) ≤
+            ((2 : Int) ^ (32 - bits).toNat) * (m / ((2 : Int) ^ (32 - bits).toNat)) :=
+          Int.mul_le_mul_of_nonneg_left hge (by omega)
+        rw [Int.mul_comm, hprod_pow] at hmul_ge
+        omega
+    exact ⟨hq0, hq_lt⟩
+  · intro hbad
+    unfold webp_lossless_geom_vp8l_color_cache_hash_typed
+    have hfalse : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = false := by
+      cases hc : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits
+      · rfl
+      · have := (p25_vp8l_color_cache_bits_ok_iff bits hb0 hb1).mp hc; omega
+    rw [hfalse]
+    simp only [Bool.not_false, dite_true]
+
+theorem p25_vp8l_color_cache_hash_exact_mod32 (argb bits : Int)
+    (ha0 : -2147483648 ≤ argb) (ha1 : argb < 4294967296)
+    (hb0 : 1 ≤ bits) (hb1 : bits ≤ 11) :
+    webp_lossless_geom_vp8l_color_cache_hash_typed argb bits =
+      ((506832829 * (argb % 4294967296)) % 4294967296) / ((2 : Int) ^ (32 - bits).toNat) := by
+  have and_65535_eq : ∀ x : Int, aFxAndInt x 65535 = x % 65536 := by
+    intro x
+    unfold aFxAndInt
+    have hmod : aFxModVal = 2305843009213693952 := by decide
+    have hm_em : Int.emod 65535 aFxModVal = 65535 := by decide
+    rw [hm_em]
+    have hm_nat : (65535 : Int).toNat = 2 ^ 16 - 1 := by decide
+    rw [hm_nat, Nat.and_two_pow_sub_one_eq_mod]
+    have hxm0 : 0 ≤ Int.emod x aFxModVal := Int.emod_nonneg x (by omega)
+    have hof : Int.ofNat ((Int.emod x aFxModVal).toNat % 2 ^ 16) = (Int.emod x aFxModVal) % 65536 := by
+      have h1 : Int.ofNat ((Int.emod x aFxModVal).toNat % 2 ^ 16) =
+          Int.ofNat (Int.emod x aFxModVal).toNat % Int.ofNat (2 ^ 16) := rfl
+      have h2 : Int.ofNat (Int.emod x aFxModVal).toNat = Int.emod x aFxModVal := Int.toNat_of_nonneg hxm0
+      have h3 : Int.ofNat (2 ^ 16) = (65536 : Int) := by decide
+      rw [h1, h2, h3]
+    rw [hof]
+    have hred : (Int.emod x aFxModVal) % 65536 = x % 65536 := by
+      have hdiv : Int.emod x aFxModVal = x % 2305843009213693952 := by rw [hmod]; rfl
+      rw [hdiv]
+      omega
+    rw [hred]
+    have hr0 : 0 ≤ x % 65536 := Int.emod_nonneg x (by decide)
+    have hr1 : x % 65536 < 65536 := Int.emod_lt_of_pos x (by decide)
+    exact wrap_id (x % 65536) (by omega) (by omega)
+  unfold webp_lossless_geom_vp8l_color_cache_hash_typed
+  have hok : webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = true :=
+    (p25_vp8l_color_cache_bits_ok_iff bits (by omega) (by omega)).mpr ⟨hb0, hb1⟩
+  rw [hok]
+  simp only [Bool.not_true, Bool.false_eq_true, dite_false]
+  let u : Int := argb % 4294967296
+  have hu0 : 0 ≤ u := Int.emod_nonneg argb (by decide)
+  have hu1 : u < 4294967296 := Int.emod_lt_of_pos argb (by decide)
+  have hlo_and : aFxAndInt argb 65535 = u % 65536 := by
+    rw [and_65535_eq argb]
+    change argb % 65536 = (argb % 4294967296) % 65536
+    omega
+  have hhi_shr : aFxShrInt argb 16 = argb / 65536 :=
+    shr_signed_id argb 16 65536 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hhi_and : aFxAndInt (argb / 65536) 65535 = u / 65536 := by
+    rw [and_65535_eq (argb / 65536)]
+    change (argb / 65536) % 65536 = (argb % 4294967296) / 65536
+    omega
+  rw [hlo_and, hhi_shr, hhi_and]
+  have hlo_b0 : 0 ≤ u % 65536 := Int.emod_nonneg u (by decide)
+  have hlo_b1 : u % 65536 < 65536 := Int.emod_lt_of_pos u (by decide)
+  have hhi0 : 0 ≤ u / 65536 := Int.ediv_nonneg hu0 (by decide)
+  have hhi1 : u / 65536 < 65536 := by omega
+  have hlo_mul : aFxMulInt (u % 65536) 506832829 = (u % 65536) * 506832829 :=
+    mul_id (u % 65536) 506832829 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hhi_mul : aFxMulInt (u / 65536) 506832829 = (u / 65536) * 506832829 :=
+    mul_id (u / 65536) 506832829 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  rw [hlo_mul, hhi_mul]
+  have hhi_m_and : aFxAndInt ((u / 65536) * 506832829) 65535 = ((u / 65536) * 506832829) % 65536 :=
+    and_pow2_sub1_nonneg ((u / 65536) * 506832829) 16 65535 65536 (by omega) (by omega)
+      (by decide) (by decide) (by decide)
+  rw [hhi_m_and]
+  have hhm0 : 0 ≤ ((u / 65536) * 506832829) % 65536 := Int.emod_nonneg _ (by decide)
+  have hhm1 : ((u / 65536) * 506832829) % 65536 < 65536 := Int.emod_lt_of_pos _ (by decide)
+  have hhi_shl : aFxShlInt (((u / 65536) * 506832829) % 65536) 16 =
+      (((u / 65536) * 506832829) % 65536) * 65536 :=
+    shl_small_id (((u / 65536) * 506832829) % 65536) 16 65536 hhm0 (by omega) (by decide) (by decide) (by decide) (by decide)
+  rw [hhi_shl]
+  have hsum : aFxAddInt ((u % 65536) * 506832829) ((((u / 65536) * 506832829) % 65536) * 65536) =
+      (u % 65536) * 506832829 + ((((u / 65536) * 506832829) % 65536) * 65536) :=
+    add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  rw [hsum]
+  have hmask32 : aFxAndInt ((u % 65536) * 506832829 + ((((u / 65536) * 506832829) % 65536) * 65536)) 4294967295 =
+      ((u % 65536) * 506832829 + ((((u / 65536) * 506832829) % 65536) * 65536)) % 4294967296 :=
+    and_pow2_sub1_nonneg _ 32 4294967295 4294967296 (by omega) (by omega) (by decide) (by decide) (by decide)
+  rw [hmask32]
+  have hmod_eq : ((u % 65536) * 506832829 + ((((u / 65536) * 506832829) % 65536) * 65536)) % 4294967296 =
+      (506832829 * u) % 4294967296 := by
+    have hsplit : u = 65536 * (u / 65536) + u % 65536 := (Int.mul_ediv_add_emod u 65536).symm
+    have hq_hi : (u / 65536) * 506832829 =
+        65536 * (((u / 65536) * 506832829) / 65536) + ((u / 65536) * 506832829) % 65536 :=
+      (Int.mul_ediv_add_emod ((u / 65536) * 506832829) 65536).symm
+    have hdiff : 506832829 * u =
+        ((u % 65536) * 506832829 + ((((u / 65536) * 506832829) % 65536) * 65536)) +
+          4294967296 * (((u / 65536) * 506832829) / 65536) := by
+      have h1 : 506832829 * u = 506832829 * (65536 * (u / 65536) + u % 65536) := by
+        conv => lhs; rw [hsplit]
+      have h2 : 506832829 * (65536 * (u / 65536) + u % 65536) =
+          (u % 65536) * 506832829 + ((u / 65536) * 506832829) * 65536 := by omega
+      have h3 : ((u / 65536) * 506832829) * 65536 =
+          (65536 * (((u / 65536) * 506832829) / 65536) + ((u / 65536) * 506832829) % 65536) * 65536 := by
+        conv => lhs; rw [hq_hi]
+      omega
+    rw [hdiff, Int.add_mul_emod_self_left]
+  rw [hmod_eq, sub_id 32 bits (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  have hd_pos : 1 ≤ (2 : Int) ^ (32 - bits).toNat := by
+    have h1n : (1 : Nat) ≤ 2 ^ (32 - bits).toNat := Nat.one_le_two_pow
+    have h2c := two_pow_coe (32 - bits).toNat
+    omega
+  have hm0 : 0 ≤ (506832829 * u) % 4294967296 := Int.emod_nonneg _ (by decide)
+  have hm1 : (506832829 * u) % 4294967296 < 4294967296 := Int.emod_lt_of_pos _ (by decide)
+  exact shr_id ((506832829 * u) % 4294967296) (32 - bits) ((2 : Int) ^ (32 - bits).toNat)
+    hm0 (by omega) (by omega) (by omega) rfl hd_pos
+
+theorem p25_vp8l_palette_size_ok_iff (raw_n : Int)
+    (h0 : -1152921504606846976 ≤ raw_n) (h1 : raw_n < 1152921504606846976) :
+    (webp_lossless_geom_vp8l_palette_size_ok_p_typed raw_n = true ↔ (0 ≤ raw_n ∧ raw_n ≤ 255)) ∧
+    (webp_lossless_geom_vp8l_palette_size_ok_p_typed raw_n = true → (1 ≤ raw_n + 1 ∧ raw_n + 1 ≤ 256)) := by
+  unfold webp_lossless_geom_vp8l_palette_size_ok_p_typed
+  rw [wrap_id raw_n h0 h1, wrap_c 0, wrap_c 255]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨trivial, fun h => by omega⟩
+
+theorem p25_vp8l_palette_xbits_spec (n : Int)
+    (hn0 : 1 ≤ n) (hn1 : n ≤ 256) :
+    let xb := webp_lossless_geom_vp8l_palette_xbits_typed n
+    0 ≤ xb ∧ xb ≤ 3 ∧
+    (n ≤ 2 → xb = 3) ∧
+    (3 ≤ n ∧ n ≤ 4 → xb = 2) ∧
+    (5 ≤ n ∧ n ≤ 16 → xb = 1) ∧
+    (17 ≤ n → xb = 0) ∧
+    n ≤ (2 : Int) ^ (8 / (2 ^ xb.toNat)) := by
+  dsimp only []
+  unfold webp_lossless_geom_vp8l_palette_xbits_typed
+  rw [wrap_id n (by omega) (by omega), wrap_c 2, wrap_c 4, wrap_c 16]
+  have hxb_eq : ∀ (k : Int),
+      (n ≤ 2 ∧ k = 3) ∨ (¬n ≤ 2 ∧ n ≤ 4 ∧ k = 2) ∨ (¬n ≤ 2 ∧ ¬n ≤ 4 ∧ n ≤ 16 ∧ k = 1) ∨ (¬n ≤ 2 ∧ ¬n ≤ 4 ∧ ¬n ≤ 16 ∧ k = 0) →
+      0 ≤ k ∧ k ≤ 3 ∧
+      (n ≤ 2 → k = 3) ∧
+      (3 ≤ n ∧ n ≤ 4 → k = 2) ∧
+      (5 ≤ n ∧ n ≤ 16 → k = 1) ∧
+      (17 ≤ n → k = 0) ∧
+      n ≤ (2 : Int) ^ (8 / (2 ^ k.toNat)) := by
+    intro k hk
+    rcases hk with ⟨h2, rfl⟩ | ⟨h2, h4, rfl⟩ | ⟨h2, h4, h16, rfl⟩ | ⟨h2, h4, h16, rfl⟩
+    · have hp : (2 : Int) ^ (8 / (2 ^ (3 : Int).toNat)) = 2 := by decide
+      rw [hp]; refine ⟨by omega, by omega, fun _ => rfl, ?_, ?_, ?_, by omega⟩ <;> intro h <;> omega
+    · have hp : (2 : Int) ^ (8 / (2 ^ (2 : Int).toNat)) = 4 := by decide
+      rw [hp]; refine ⟨by omega, by omega, ?_, fun _ => rfl, ?_, ?_, by omega⟩ <;> intro h <;> omega
+    · have hp : (2 : Int) ^ (8 / (2 ^ (1 : Int).toNat)) = 16 := by decide
+      rw [hp]; refine ⟨by omega, by omega, ?_, ?_, fun _ => rfl, ?_, by omega⟩ <;> intro h <;> omega
+    · have hp : (2 : Int) ^ (8 / (2 ^ (0 : Int).toNat)) = 256 := by decide
+      rw [hp]; refine ⟨by omega, by omega, ?_, ?_, ?_, fun _ => rfl, by omega⟩ <;> intro h <;> omega
+  by_cases h2 : n ≤ 2
+  · have heq : (if _h : n ≤ 2 then (3 : Int) else if _h : n ≤ 4 then 2 else if _h : n ≤ 16 then 1 else 0) = 3 := by
+      simp [h2]
+    rw [heq]; exact hxb_eq 3 (Or.inl ⟨h2, rfl⟩)
+  · by_cases h4 : n ≤ 4
+    · have heq : (if _h : n ≤ 2 then (3 : Int) else if _h : n ≤ 4 then 2 else if _h : n ≤ 16 then 1 else 0) = 2 := by
+        simp [h2, h4]
+      rw [heq]; exact hxb_eq 2 (Or.inr (Or.inl ⟨h2, h4, rfl⟩))
+    · by_cases h16 : n ≤ 16
+      · have heq : (if _h : n ≤ 2 then (3 : Int) else if _h : n ≤ 4 then 2 else if _h : n ≤ 16 then 1 else 0) = 1 := by
+          simp [h2, h4, h16]
+        rw [heq]; exact hxb_eq 1 (Or.inr (Or.inr (Or.inl ⟨h2, h4, h16, rfl⟩)))
+      · have heq : (if _h : n ≤ 2 then (3 : Int) else if _h : n ≤ 4 then 2 else if _h : n ≤ 16 then 1 else 0) = 0 := by
+          simp [h2, h4, h16]
+        rw [heq]; exact hxb_eq 0 (Or.inr (Or.inr (Or.inr ⟨h2, h4, h16, rfl⟩)))
+
+theorem p25_vp8l_palette_packed_width_bounds (w n : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16384)
+    (hn0 : 1 ≤ n) (hn1 : n ≤ 256) :
+    let xb := webp_lossless_geom_vp8l_palette_xbits_typed n
+    let pw := webp_lossless_geom_vp8l_subsample_size_typed w xb
+    1 ≤ pw ∧ pw ≤ w ∧ (n > 16 → pw = w) := by
+  have hxb := p25_vp8l_palette_xbits_spec n hn0 hn1
+  dsimp only [] at hxb ⊢
+  have hsub := p25_vp8l_subsample_size_bounds w (webp_lossless_geom_vp8l_palette_xbits_typed n)
+    hw0 hw1 hxb.1 (by omega)
+  dsimp only [] at hsub
+  refine ⟨hsub.2.1, hsub.2.2.1, ?_⟩
+  intro hgt
+  have hxb0 : webp_lossless_geom_vp8l_palette_xbits_typed n = 0 := hxb.2.2.2.2.2.1 (by omega)
+  rw [hxb0] at hsub ⊢
+  have heq := hsub.1
+  have hp0 : (2 : Int) ^ (0 : Int).toNat = 1 := by decide
+  rw [hp0, Int.ediv_one] at heq
+  omega
+
+theorem p25_vp8l_huff_len_ok_iff_and_edges (code_len : Int)
+    (hc0 : -1152921504606846976 ≤ code_len) (hc1 : code_len < 1152921504606846976) :
+    (webp_lossless_geom_vp8l_huff_len_ok_p_typed code_len = true ↔ (0 ≤ code_len ∧ code_len ≤ 15)) ∧
+    webp_lossless_geom_vp8l_dims_ok_p_typed 16383 16383 16384 16384 268435456 1073741824 = true ∧
+    webp_lossless_geom_vp8l_dims_ok_p_typed 16384 0 16384 16384 268435456 1073741824 = false ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 1 9 = 1 ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 16384 2 = 4096 ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 0 = false ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 12 = false ∧
+    webp_lossless_geom_vp8l_color_cache_size_typed 11 = 2048 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 2 = 3 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 16 = 1 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 17 = 0 ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed (-1) = false ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed 16 = false := by
+  refine ⟨?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide, by decide, by decide, by decide⟩
+  unfold webp_lossless_geom_vp8l_huff_len_ok_p_typed
+  rw [wrap_id code_len hc0 hc1, wrap_c 0, wrap_c 15]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -7358,6 +8048,30 @@ private theorem p21_witness_rej :
 #print axioms p23_bmp_scale_channel_in_u8
 #print axioms p23_bmp_rle_run_in_bounds
 #print axioms p23_bmp_rle_delta_in_bounds
+#print axioms p24_riff_chunk_next_exact
+#print axioms p24_riff_chunk_step_ok_iff
+#print axioms p24_riff_chunk_step_monotone_and_span
+#print axioms p24_riff_chunk_step_rejects_overflow_payload
+#print axioms p24_vp8x_canvas_ok_iff
+#print axioms p24_vp8x_canvas_ok_sound_bounds
+#print axioms p24_vp8x_canvas_rejects_rfc_product_overflow
+#print axioms p24_anmf_chunk_ok_iff
+#print axioms p24_anmf_chunk_budget_bounded
+#print axioms p24_regression_edges
+#print axioms p25_vp8l_dims_ok_iff
+#print axioms p25_vp8l_dims_ok_sound_bounds
+#print axioms p25_vp8l_subsample_size_bounds
+#print axioms p25_vp8l_subsample_size_monotone
+#print axioms p25_vp8l_subsample_size_invalid_zero
+#print axioms p25_vp8l_tile_index_in_bounds
+#print axioms p25_vp8l_color_cache_bits_ok_iff
+#print axioms p25_vp8l_color_cache_size_bounds
+#print axioms p25_vp8l_color_cache_hash_in_bounds
+#print axioms p25_vp8l_color_cache_hash_exact_mod32
+#print axioms p25_vp8l_palette_size_ok_iff
+#print axioms p25_vp8l_palette_xbits_spec
+#print axioms p25_vp8l_palette_packed_width_bounds
+#print axioms p25_vp8l_huff_len_ok_iff_and_edges
 
 private theorem p22_witness_ok :
     gif_geom_gif_palette_size_typed 247 = 256 ∧
@@ -7411,6 +8125,49 @@ private theorem p23_witness_rej :
     bmp_geom_bmp_masks_ok_p_typed 16711680 65280 255 255 32 = false ∧
     bmp_geom_bmp_rle_run_ok_p_typed 8 1 4 10 10 = false ∧
     bmp_geom_bmp_rle_delta_ok_p_typed 8 9 0 1 10 10 = false := by
+  decide
+
+private theorem p24_witness_ok :
+    webp_riff_geom_riff_chunk_next_typed 12 10 = 30 ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 10 30 = true ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 639 479 16384 16384 8388608 33554432 = true ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 0 2048 = true ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 24 5000 (-1) = true := by
+  decide
+
+private theorem p24_witness_rej :
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 4294967295 4096 = false ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 9 29 = false ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 65535 65535 16777216 16777216 1000000000000 4000000000000 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 15 0 2048 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 2048 2048 = false := by
+  decide
+
+private theorem p25_witness_ok :
+    webp_lossless_geom_vp8l_dims_ok_p_typed 63 63 16384 16384 8388608 33554432 = true ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 13 2 = 4 ∧
+    webp_lossless_geom_vp8l_tile_index_typed 5 9 2 4 = 9 ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 6 = true ∧
+    webp_lossless_geom_vp8l_color_cache_size_typed 6 = 64 ∧
+    webp_lossless_geom_vp8l_color_cache_hash_typed 4278190335 6 < 64 ∧
+    webp_lossless_geom_vp8l_color_cache_hash_typed (-16777216) 6 =
+      ((506832829 * ((-16777216) % 4294967296)) % 4294967296) / 67108864 ∧
+    webp_lossless_geom_vp8l_color_cache_hash_typed (-16777216) 6 =
+      webp_lossless_geom_vp8l_color_cache_hash_typed 4278190080 6 ∧
+    webp_lossless_geom_vp8l_palette_size_ok_p_typed 255 = true ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 4 = 2 ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed 15 = true := by
+  decide
+
+private theorem p25_witness_rej :
+    webp_lossless_geom_vp8l_dims_ok_p_typed (-1) 0 16384 16384 8388608 33554432 = false ∧
+    webp_lossless_geom_vp8l_dims_ok_p_typed 16384 0 32768 32768 8388608 33554432 = false ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 0 2 = 0 ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 0 = false ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 12 = false ∧
+    webp_lossless_geom_vp8l_color_cache_size_typed 12 = 0 ∧
+    webp_lossless_geom_vp8l_palette_size_ok_p_typed 256 = false ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed 16 = false := by
   decide
 
 end MediaProofs

@@ -22,6 +22,8 @@
   (import image :as img)
   (import image_codec :as c)
   (import media_geom :as mg)
+  (import webp_riff_geom :as wrg)
+  (import webp_lossless_geom :as wlg)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
   (import webp_transform :as tr)
@@ -171,9 +173,9 @@
         (t
          (let* ((tag (c/u32le s i)) (sz (c/u32le s (fx+ i 4)))
                 (data (fx+ i 8)) (stop (fx+ data sz))
-                (nxt (fx+ stop (fxand sz 1))) (w1 (fx+ work 16)) (nl (fx- left 1)))
+                (nxt (wrg/riff-chunk-next i sz)) (w1 (fx+ work 16)) (nl (fx- left 1)))
            (cond
-             ((fx> nxt n) (res/Err "webp: RIFF chunk exceeds container"))
+             ((not (wrg/riff-chunk-step-ok? i sz n)) (res/Err "webp: RIFF chunk exceeds container"))
              ((and (not (fx= (fxand fl 512) 0)) (not (fx= tag 540561494)))
               (res/Err "webp: ALPH must immediately precede VP8"))
              (t
@@ -203,7 +205,7 @@
                  (cond
                    ((or (fx= (fxand fl 16) 0) (fx= (fxand fl 256) 0) (fx< sz 16))
                     (res/Err "webp: invalid ANMF chunk"))
-                   ((and (fx>= max-frames 0) (fx>= anmf-cnt max-frames))
+                   ((not (wrg/anmf-chunk-ok? sz anmf-cnt max-frames))
                     (res/Err "webp: animation frame limit exceeded"))
                    (t (walk-vp8x s n nxt nl max-frames (fx+ anmf-cnt 1) cwh fl st (cons (cons data stop) anmfs) w1))))
                 (1213221953
@@ -228,9 +230,10 @@
     (cond
       ((fx= pos n) t)
       ((or (fx<= rem 0) (fx> (fx+ pos 8) n)) nil)
-      (t (let* ((csz (c/u32le s (fx+ pos 4)))
-                (nxt (fx+ (fx+ pos 8) (fx+ csz (fxand csz 1)))))
-           (if (fx> nxt n) nil (trailing-riff-ok? s nxt n (fx- rem 1)))))))
+      (t (let ((csz (c/u32le s (fx+ pos 4))))
+           (if (not (wrg/riff-chunk-step-ok? pos csz n))
+             nil
+             (trailing-riff-ok? s (wrg/riff-chunk-next pos csz) n (fx- rem 1)))))))
 
   ;; Parses the outer RIFF header and validates simple (VP8 / VP8L) or extended (VP8X) layout.
   (def- parse-riff ((s str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)
@@ -243,9 +246,9 @@
                (sz (c/u32le s 16))
                (data 20)
                (stop (fx+ data sz))
-               (nxt (fx+ stop (fxand sz 1)))
+               (nxt (wrg/riff-chunk-next 12 sz))
                (rem0 (fx- (c/codeclimits-max-blocks lim) 1)))
-          (if (fx> nxt n)
+          (if (not (wrg/riff-chunk-step-ok? 12 sz n))
             (res/Err "webp: RIFF chunk exceeds container")
             (case tag
               (540561494
@@ -260,10 +263,15 @@
                  ((not (trailing-riff-ok? s nxt n rem0)) (res/Err "webp: truncated trailing RIFF chunk after VP8L"))
                  ((or (fx< sz 5) (not (fx= (byte s 20) 47))) (res/Err "webp: invalid VP8L header"))
                  (t (let* ((hd (c/u32le s 21))
-                           (w (fx+ 1 (fxand hd 16383)))
-                           (h (fx+ 1 (fxand (fxshr hd 14) 16383)))
+                           (rw (fxand hd 16383))
+                           (rh (fxand (fxshr hd 14) 16383))
+                           (w (fx+ 1 rw))
+                           (h (fx+ 1 rh))
                            (ha (not (fx= (fxand (fxshr hd 28) 1) 0))))
-                      (if (or (not (fx= (fxshr hd 29) 0)) (fx< (c/raster-bytes w h lim) 0))
+                      (if (or (not (fx= (fxshr hd 29) 0))
+                              (not (wlg/vp8l-dims-ok? rw rh
+                                                      (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)
+                                                      (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))))
                         (res/Err "webp: invalid VP8L header or dimensions exceed limits")
                         (res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0)))))))
               (1480085590
@@ -271,11 +279,16 @@
                  (res/Err "webp: invalid VP8X chunk size")
                  (let* ((fl (byte s 20))
                         (rsv (fxor (fxand fl 193) (fxor (byte s 21) (fxor (byte s 22) (byte s 23)))))
-                        (cw (fx+ 1 (u24le s 24)))
-                        (ch (fx+ 1 (u24le s 27))))
+                        (rw (u24le s 24))
+                        (rh (u24le s 27))
+                        (cw (fx+ 1 rw))
+                        (ch (fx+ 1 rh)))
                    (cond
                      ((not (fx= rsv 0)) (res/Err "webp: non-zero VP8X reserved bits"))
-                     ((fx< (c/raster-bytes cw ch lim) 0) (res/Err "webp: VP8X canvas exceeds limits"))
+                     ((not (wrg/vp8x-canvas-ok? rw rh
+                                                (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)
+                                                (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))
+                      (res/Err "webp: VP8X canvas exceeds limits"))
                      (t (let ((wfl (fxor (if (not (fx= (fxand fl 32) 0)) 1 0)
                                          (fxor (if (not (fx= (fxand fl 16) 0)) 2 0)
                                                (fxor (if (not (fx= (fxand fl 8) 0)) 4 0)
@@ -350,12 +363,16 @@
     (if (or (fx< (fx- e0 s0) 5) (not (fx= (byte s s0) 47)))
       (res/Err "webp: invalid VP8L header")
       (let* ((hd (c/u32le s (fx+ s0 1)))
-             (w (fx+ 1 (fxand hd 16383)))
-             (height (fx+ 1 (fxand (fxshr hd 14) 16383)))
-             (ha (not (fx= (fxand (fxshr hd 28) 1) 0)))
-             (nbytes (c/raster-bytes w height lim)))
+             (rw (fxand hd 16383))
+             (rh (fxand (fxshr hd 14) 16383))
+             (w (fx+ 1 rw))
+             (height (fx+ 1 rh))
+             (ha (not (fx= (fxand (fxshr hd 28) 1) 0))))
         (cond
-          ((or (not (fx= (fxshr hd 29) 0)) (fx< nbytes 0))
+          ((or (not (fx= (fxshr hd 29) 0))
+               (not (wlg/vp8l-dims-ok? rw rh
+                                       (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)
+                                       (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))))
            (res/Err "webp: invalid VP8L header or dimensions exceed limits"))
           ((and (fx> ew 0) (or (not (fx= w ew)) (not (fx= height eh))))
            (res/Err "webp: VP8X canvas dimension mismatch"))
@@ -366,7 +383,7 @@
                  (b0 (fxshl (fx+ s0 5) 3))
                  (mb (c/codeclimits-max-blocks lim))
                  (mp (c/codeclimits-max-pixels lim))
-                 (npx (fxshr nbytes 2)))
+                 (npx (fx* w height)))
              (match (tr/decode-transforms-u8-hw bi b0 w height mb mp rem-lut rem-work r5-ok (fx- 1 exact-len))
                ((res/Err e0) (res/Err e0))
                ((res/Ok rdub)
@@ -591,9 +608,9 @@
         (t
          (let* ((tag (c/u32le s pos)) (sz (c/u32le s (fx+ pos 4)))
                 (data (fx+ pos 8)) (stop (fx+ data sz))
-                (nxt (fx+ stop (fxand sz 1))) (w1 (fx+ work 16)) (nl (fx- left 1)))
+                (nxt (wrg/riff-chunk-next pos sz)) (w1 (fx+ work 16)) (nl (fx- left 1)))
            (cond
-             ((fx> nxt end) (res/Err "webp: ANMF sub-chunk exceeds frame"))
+             ((not (wrg/riff-chunk-step-ok? pos sz end)) (res/Err "webp: ANMF sub-chunk exceeds frame"))
              ((and (not (fx= (fxand fl 4) 0)) (not (fx= tag 540561494)))
               (res/Err "webp: ALPH must immediately precede VP8"))
              (t
