@@ -2098,3 +2098,531 @@
       (if (and (fx>= hb 0) (not (has in-m hb)))
         (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b (put in-m hb (vec 0 (map) 1)) (cons hb wl))
         (xav-t2-seed-x64-addr-blks imap (fx+ i 1) n l2b in-m wl)))))
+
+;;; ---- Incoming MIR-verified fixnum TC extra-arg tracking (fpm key 43), gc-lo, and x86-64 fxpar analysis ----
+
+;; Incoming proven-fixnum TC extra-arg bitmask `fpm[43]` (bits `0..31` = `gs:[512+8*k]`).
+(def xav-fpm-efx ((fpm xai-fp-map)) -> i64
+  (if (fx= (map-len fpm) 0) 0 (get-or fpm 43 0)))
+
+;; Replace `fpm[43]` with `efx`, deleting key 43 when zero.
+(def xav-fpm-efx-put ((fpm xai-fp-map) (efx i64)) -> xai-fp-map
+  (cond
+    ((not (fx= efx 0)) (put fpm 43 efx))
+    ((has fpm 43) (del fpm 43))
+    (t fpm)))
+
+;; Negative rbp floor below both `meta-ngc` and the running-count HI GC window (`-8 * (max(meta-ngc, nhi) + 1)`).
+(def xav-amir-gc-lo (meta-ngc (nslots i64) (f4 i64)) -> i64
+  (let ((nhi (if (fx> (xav-hi f4) nslots) (xav-hi f4) nslots))
+        (mngc (if (fixnump meta-ngc) meta-ngc 0)))
+    (fx* -8 (fx+ (if (fx> mngc nhi) mngc nhi) 1))))
+
+;; Build function entry MIR state `in0` seeded with MIR-verified fixnum GPR (`aux.fx`) and TC extra-arg (`fpm[43]`) bits.
+(def xav-amir-fxpar-in0 ((ftbls vec) (fn-name str) (am0 i64) (cd0 i64) (cfi-p bool) (reader-p bool)) -> xai-amir-st
+  (let* ((fxp (xav-rt-tbl ftbls 26 nil))
+         (fp0 (if (and (not (null fxp)) (has fxp fn-name)) (get fxp fn-name) 0))
+         (gp0 (fxand fp0 966))
+         (ep0 (fxand (fxshr fp0 16) 4294967295))
+         (vk0 (if (fx= gp0 0) 1515543125 (xav-vk-fx-mask-loop 1515543125 gp0 0)))
+         (ax0 (if (fx= gp0 0) 0 (xav-amir-pack-aux 0 gp0 0)))
+         (fm0 (if (fx= ep0 0) (map) (put (map) 43 ep0)))
+         (st0 (xav-amir-mk-st 0 0 0 am0 0 vk0 0 nil ax0 0 fm0 (map) 0 cd0)))
+    (if cfi-p
+      (xav-amir-st-cfie st0 2049 1024 nil (if reader-p 4294967296 0))
+      st0)))
+
+;; True when `(70 dst off)` reads an unmodified MIR-verified fixnum incoming TC extra-arg (`gs:[512+8*k]`, `k < 32`).
+(def xav-amir-efx-hit-p ((fpm xai-fp-map) (cd i64) off) -> bool
+  (let ((efx (xav-fpm-efx fpm)))
+    (and (not (fx= efx 0)) (not (xav-cd-k59-p cd))
+         (fixnump off) (fx>= off 512) (fx< off 768) (fx= (fxand off 7) 0)
+         (not (fx= (fxand efx (xav-bit (fxshr (fx- off 512) 3))) 0)))))
+
+;; Advance `fpm[43]` (`efx`) across one non-call instruction: clear modified `gs:[512+8*k]` slots and fail closed to 0
+;; on any call, syscall, string/GS/MSR op, RIP-relative store, SIB store, unframed `rbp` store, or non-stack store.
+(def xav-amir-efx-step ((ins list) (op i64) (mkind i64) (base i64) (framed bool) (fpm xai-fp-map) (fpm-out xai-fp-map))
+  -> xai-fp-map
+  (let ((efx0 (xav-fpm-efx fpm)))
+    (if (fx= efx0 0)
+      (if (eq fpm-out fpm) fpm-out (xav-fpm-efx-put fpm-out 0))
+      (let ((efx1
+              (cond
+                ((or (fx= op 9) (fx= op 59) (fx= op 53) (fx= op 17) (fx= op 54) (fx= op 55)
+                     (fx= op 177) (fx= op 178) (fx= op 234) (fx= op 243) (fx= op 244))
+                 0)
+                ((or (fx= op 71) (fx= op 150))
+                 (let ((off (xav-i1 ins)))
+                   (cond
+                     ((and (fixnump off) (fx>= off 512) (fx< off 768) (fx= (fxand off 7) 0))
+                      (fxand efx0 (fxxor (xav-bit (fxshr (fx- off 512) 3)) -1)))
+                     ((or (not (fixnump off)) (and (fx>= off 505) (fx< off 768))) 0)
+                     (t efx0))))
+                ((fx= mkind 7) 0)
+                ((and (not (or (fx= mkind 0) (fx= mkind 1) (fx= mkind 2) (fx= mkind 6)))
+                      (not (fx= base 4)) (not (and framed (fx= base 5))))
+                 0)
+                (t efx0))))
+        (if (and (eq fpm-out fpm) (fx= efx1 efx0)) fpm-out (xav-fpm-efx-put fpm-out efx1))))))
+
+;; True when `v` is an exact non-f64 integer whose low 3 bits are zero.
+(def- xav-fxpar-imm8-p (v) -> bool
+  (and (numberp v) (not (f64p v)) (equal (mod v 8) 0)))
+
+;; True when GPR `r` (0..15) is marked proven clean fixnum in 16-bit mask `gm`.
+(def- xav-fxpar-has-p ((gm i64) r) -> bool
+  (and (fixnump r) (fx>= r 0) (fx< r 16) (not (fx= (fxand gm (xav-bitm r)) 0))))
+
+;; Set GPR `r`'s bit in `gm`, never marking rsp (4), rbp (5), r12 (12), or r13 (13) as fixnums.
+(def- xav-fxpar-set ((gm i64) r) -> i64
+  (if (and (fixnump r) (fx>= r 0) (fx< r 16)
+           (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 12)) (not (fx= r 13)))
+    (fxor gm (xav-bitm r))
+    gm))
+
+;; Mark every string label in `ls` into string set `s`.
+(def- xav-fxpar-put-strs ((ls list) (s xai-str-set)) -> xai-str-set
+  (if (null ls) s (xav-fxpar-put-strs (cdr ls) (if (stringp (car ls)) (put s (car ls) t) s))))
+
+;; Mark any jump-table target label belonging to `known` into `ataken`.
+(def- xav-fxpar-scan-jtbls (jtbls (known xai-str-set) (ataken xai-str-set)) -> xai-str-set
+  (cond
+    ((not (pairp jtbls)) ataken)
+    ((pairp (car jtbls))
+     (let ((a1 (xav-list-fold (lambda ((m xai-str-set) l) -> xai-str-set
+                                (if (and (stringp l) (has known l)) (put m l t) m))
+                 ataken (cdr (car jtbls)))))
+       (xav-fxpar-scan-jtbls (cdr jtbls) known a1)))
+    (t (xav-fxpar-scan-jtbls (cdr jtbls) known ataken))))
+
+;; Mark label `lbl`, its `$u`-stripped base, and any static-closure code targets into `ataken`.
+(def- xav-fxpar-mark-addr (lbl (known xai-str-set) (ataken xai-str-set)) -> xai-str-set
+  (let* ((nlbl (xav-norm-callee-fn lbl))
+         (at1 (if (and (stringp lbl) (has known lbl)) (put ataken lbl t) ataken))
+         (at2 (if (and (stringp nlbl) (not (equal nlbl lbl)) (has known nlbl)) (put at1 nlbl t) at1)))
+    (if (xav-sclo-lbl-p lbl) (xav-fxpar-put-strs (xav-sclo-code-lbls lbl) at2) at2)))
+
+;; Record a direct call/tail-transfer target `tgt` from `fnm`: `$u` secondary entries mark `ataken`, else add edge/caller.
+(def- xav-fxpar-scan-edge (tgt (fnm str) (known xai-str-set) (ataken xai-str-set) (cs list) (nsc xai-str-set))
+  -> (values xai-str-set list xai-str-set)
+  (if (not (stringp tgt))
+    (values ataken cs nsc)
+    (let ((ntgt (xav-norm-callee-fn tgt)))
+      (cond
+        ((and (not (equal ntgt tgt)) (has known ntgt))
+         (values (put ataken ntgt t) cs nsc))
+        ((has known tgt)
+         (values ataken (cons tgt cs) (if (equal tgt fnm) nsc (put nsc tgt t))))
+        (t (values ataken cs nsc))))))
+
+;; Scan `imap[i..n)` of function `fnm` for address-taken/`$u` targets (`ataken`), direct edges (`cs`), and non-self callers (`nsc`).
+(def- xav-fxpar-scan-insts ((imap xai-inst-vec) (i i64) (n i64) (fnm str) (l2b xai-str-int-map) (known xai-str-set)
+                            (ataken xai-str-set) (cs list) (nsc xai-str-set)) -> (values xai-str-set list xai-str-set)
+  (if (fx>= i n)
+    (values ataken cs nsc)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 0) (fx> i 0) (stringp (xav-i1 ins)) (xav-str-ends-with-p (xav-i1 ins) "$u"))
+         (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known (put ataken fnm t) cs nsc))
+        ((or (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47) (fx= op 180))
+         (let ((lbl (if (or (fx= op 17) (fx= op 47)) (xav-i1 ins) (xav-i2 ins))))
+           (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known (xav-fxpar-mark-addr lbl known ataken) cs nsc)))
+        ((fx= op 9)
+         (bind (at1 cs1 nsc1) (xav-fxpar-scan-edge (xav-i1 ins) fnm known ataken cs nsc)
+           (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known at1 cs1 nsc1)))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((tgt (xav-i1 ins)))
+           (if (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))))
+             (bind (at1 cs1 nsc1) (xav-fxpar-scan-edge tgt fnm known ataken cs nsc)
+               (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known at1 cs1 nsc1))
+             (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known ataken cs nsc))))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((tgt (xav-i2 ins)))
+           (if (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not (xav-trap-label-p tgt)))
+             (bind (at1 cs1 nsc1) (xav-fxpar-scan-edge tgt fnm known ataken cs nsc)
+               (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known at1 cs1 nsc1))
+             (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known ataken cs nsc))))
+        (t (xav-fxpar-scan-insts imap (fx+ i 1) n fnm l2b known ataken cs nsc))))))
+
+;; Collect `(values ataken edges nsc)` across all functions in `fents` using cached `icache` indices.
+(def- xav-fxpar-scan-all ((fents list) (icache map) (known xai-str-set)
+                          (ataken xai-str-set) (edges map) (nsc xai-str-set)) -> (values xai-str-set map xai-str-set)
+  (if (null fents)
+    (values ataken edges nsc)
+    (let* ((fe (car fents))
+           (fnm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "")))
+      (if (equal fnm "")
+        (xav-fxpar-scan-all (cdr fents) icache known ataken edges nsc)
+        (let* ((idx-res (if (has icache fnm) (get icache fnm) (xav-index-fn (nth 4 fe))))
+               (imap (nth 1 idx-res))
+               (l2b (nth 4 idx-res))
+               (at0 (if (fx= (xav-list-len fe) 6) (xav-fxpar-scan-jtbls (nth 5 fe) known ataken) ataken)))
+          (bind (at1 cs1 nsc1) (xav-fxpar-scan-insts imap 0 (nth 0 idx-res) fnm l2b known at0 nil nsc)
+            (xav-fxpar-scan-all (cdr fents) icache known at1 (if (pairp cs1) (put edges fnm cs1) edges) nsc1)))))))
+
+;; Index AIR-L `(func NAME ...)` forms by name in O(F) for O(1) entry lookup.
+(def- xav-fxpar-air-fn-map ((afns list) (acc map)) -> map
+  (if (not (pairp afns))
+    acc
+    (let* ((afn (car afns))
+           (nm (if (and (pairp afn) (fx>= (xav-list-len afn) 2)) (xav-air-id (nth 1 afn)) nil)))
+      (xav-fxpar-air-fn-map (cdr afns) (if (stringp nm) (put acc nm afn) acc)))))
+
+;; Walk `raw-fns` in O(F) collecting AIR-L escape-attributed (`export`/`export-c`/`isr`/`acr-preempt`/`entry`/
+;; `ffi-export`/`abi-entry`/`no-tc`) and `main`/`xa-cli-main` MIR entrypoints.
+(def- xav-fxpar-air-entries-loop ((raw-fns list) (pos-afns list) (afn-map map) (acc xai-str-set)) -> xai-str-set
+  (if (null raw-fns)
+    acc
+    (let* ((fe (car raw-fns))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (mnm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
+           (flen (if (pairp fe) (xav-list-len fe) 0))
+           (ev (cond ((fx>= flen 7) (nth 6 fe))
+                     ((and (fx= flen 6) (pairp (nth 5 fe)) (eq (car (nth 5 fe)) 'ev)) (nth 5 fe))
+                     (t nil)))
+           (anm (if (and (pairp ev) (eq (car ev) 'ev)) (xav-t2-find-air-fn-tag ev) nil))
+           (afn (cond ((and (stringp anm) (has afn-map anm)) (get afn-map anm))
+                      ((and (stringp mnm) (has afn-map mnm)) (get afn-map mnm))
+                      ((and (stringp mnm) (fx> (len mnm) 3) (string-eq-at mnm 0 "fn_")
+                            (has afn-map (sub mnm 3 (len mnm))))
+                       (get afn-map (sub mnm 3 (len mnm))))
+                      (t pafn)))
+           (b0 (if (and (pairp afn) (fx>= (xav-list-len afn) 6)) (cdr (cdr (cdr (cdr (cdr afn))))) nil))
+           (fa (if (and (pairp b0) (pairp (car b0)) (equal (xav-air-id (car (car b0))) "attrs")) (cdr (car b0)) nil))
+           (exp (and (pairp fa)
+                     (or (xav-air-list-has-id-p fa "export") (xav-air-list-has-id-p fa "export-c")
+                         (xav-air-list-has-id-p fa "isr") (xav-air-list-has-id-p fa "acr-preempt")
+                         (xav-air-list-has-id-p fa "entry") (xav-air-list-has-id-p fa "ffi-export")
+                         (xav-air-list-has-id-p fa "abi-entry") (xav-air-list-has-id-p fa "no-tc"))))
+           (wp (and (pairp afn)
+                    (let ((fn1 (xav-air-id (nth 1 afn))))
+                      (or (equal fn1 "xa-cli-main") (equal fn1 "main"))))))
+      (xav-fxpar-air-entries-loop (cdr raw-fns) next-p afn-map
+        (if (and (stringp mnm) (or exp wp)) (put acc mnm t) acc)))))
+
+;; Collect AIR-L escape-attributed and `main`/`xa-cli-main` MIR entrypoints in O(F).
+(def- xav-fxpar-air-entries ((raw-fns list) lmod) -> xai-str-set
+  (let ((afns (if (pairp lmod) (xav-t2-lmod-funcs lmod) nil)))
+    (if (or (null raw-fns) (null afns))
+      (map)
+      (xav-fxpar-air-entries-loop raw-fns
+        (if (fx= (xav-list-len raw-fns) (xav-list-len afns)) afns nil)
+        (xav-fxpar-air-fn-map afns (map)) (map)))))
+
+;; Enqueue unseen targets `ts` onto two-list FIFO back queue `qb` and visited set `vis`.
+(def- xav-fxpar-bfs-enq ((ts list) (qb list) (vis xai-str-set)) -> (values list xai-str-set)
+  (cond
+    ((null ts) (values qb vis))
+    ((has vis (car ts)) (xav-fxpar-bfs-enq (cdr ts) qb vis))
+    (t (xav-fxpar-bfs-enq (cdr ts) (cons (car ts) qb) (put vis (car ts) t)))))
+
+;; O(V+E) two-list FIFO BFS over call graph `edges` starting from `qf` / `vis`.
+(def- xav-fxpar-bfs ((qf list) (qb list) (edges map) (vis xai-str-set)) -> xai-str-set
+  (cond
+    ((and (null qf) (null qb)) vis)
+    ((null qf) (xav-fxpar-bfs (reverse qb) nil edges vis))
+    (t (bind (qb1 vis1) (xav-fxpar-bfs-enq (get-or edges (car qf) nil) qb vis)
+         (xav-fxpar-bfs (cdr qf) qb1 edges vis1)))))
+
+;; Step packed 49-bit clean-fixnum state `(gm | (em << 16) | (fp_ok << 48))` across one non-call instruction: NEVER
+;; introduces a fixnum bit from arbitrary unverified inputs (immune to R2-03 address laundering) and fails closed on
+;; `em` for every SIB store, unframed `rbp` store, non-stack store, or overlapping `gs:` write.
+(def- xav-fxpar-step-noncall ((ins list) (st i64)) -> i64
+  (let* ((op (car ins))
+         (gm (fxand st 65535))
+         (em (fxand (fxshr st 16) 4294967295))
+         (fp0 (not (fx= (fxand st 281474976710656) 0)))
+         (wm (xav-gpr-write-superset ins))
+         (fp1 (cond
+                ((and (fx= op 1) (equal (xav-i1 ins) 5) (equal (xav-i2 ins) 4)) t)
+                ((not (fx= (fxand wm 32) 0)) nil)
+                (t fp0)))
+         (base (fxand gm (fxand (fxxor wm 65535) 65535)))
+         (gm1
+           (case op
+             (1 (if (xav-fxpar-has-p gm (xav-i2 ins)) (xav-fxpar-set base (xav-i1 ins)) base))
+             (4 (if (xav-fxpar-imm8-p (xav-i2 ins)) (xav-fxpar-set base (xav-i1 ins)) base))
+             (163 (if (equal (xav-i1 ins) (xav-i2 ins)) (xav-fxpar-set base (xav-i1 ins)) base))
+             ((24 27)
+              (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+                (if (or (equal d s) (and (xav-fxpar-has-p gm d) (xav-fxpar-has-p gm s))) (xav-fxpar-set base d) base)))
+             ((23 25 26 37)
+              (if (and (xav-fxpar-has-p gm (xav-i1 ins)) (xav-fxpar-has-p gm (xav-i2 ins)))
+                (xav-fxpar-set base (xav-i1 ins)) base))
+             ((11 12 32 33)
+              (if (and (xav-fxpar-has-p gm (xav-i1 ins)) (xav-fxpar-imm8-p (xav-i2 ins)))
+                (xav-fxpar-set base (xav-i1 ins)) base))
+             (31 (if (or (xav-fxpar-has-p gm (xav-i1 ins)) (equal (xav-i2 ins) 0)) (xav-fxpar-set base (xav-i1 ins)) base))
+             ((34 57 61) (if (xav-fxpar-has-p gm (xav-i1 ins)) (xav-fxpar-set base (xav-i1 ins)) base))
+             (56 (if (xav-fxpar-has-p gm (xav-i2 ins)) (xav-fxpar-set base (xav-i1 ins)) base))
+             (76 (if (and (xav-fxpar-has-p gm (xav-i2 ins)) (xav-fxpar-has-p gm (xav-i3 ins)))
+                   (xav-fxpar-set base (xav-i2 ins)) base))
+             (77 (if (or (xav-fxpar-has-p gm (xav-i2 ins)) (equal (xav-i3 ins) 0)) (xav-fxpar-set base (xav-i1 ins)) base))
+             (14 (if (and (xav-fxpar-has-p gm (xav-i2 ins)) (xav-fxpar-imm8-p (xav-i3 ins)))
+                   (xav-fxpar-set base (xav-i1 ins)) base))
+             (148 (if (and (xav-fxpar-has-p gm (xav-i2 ins)) (xav-fxpar-has-p gm (xav-i3 ins)) (xav-fxpar-imm8-p (xav-i5 ins)))
+                    (xav-fxpar-set base (xav-i1 ins)) base))
+             (70
+              (let ((off (xav-i2 ins)))
+                (if (and (fixnump off) (fx>= off 512) (fx< off 768) (fx= (fxand off 7) 0)
+                         (not (fx= (fxand em (xav-bit (fxshr (fx- off 512) 3))) 0)))
+                  (xav-fxpar-set base (xav-i1 ins))
+                  base)))
+             (else base)))
+         (em1
+           (cond
+             ((fx= op 71)
+              (let ((off (xav-i1 ins)))
+                (cond
+                  ((and (fixnump off) (fx>= off 512) (fx< off 768) (fx= (fxand off 7) 0))
+                   (let ((b (xav-bit (fxshr (fx- off 512) 3))))
+                     (if (xav-fxpar-has-p gm (xav-i2 ins)) (fxor em b) (fxand em (fxxor b -1)))))
+                  ((or (not (fixnump off)) (and (fx>= off 505) (fx< off 768))) 0)
+                  (t em))))
+             ((fx= op 150)
+              (let ((off (xav-i1 ins)))
+                (cond
+                  ((and (fixnump off) (fx>= off 512) (fx< off 768) (fx= (fxand off 7) 0))
+                   (let ((b (xav-bit (fxshr (fx- off 512) 3))))
+                     (if (xav-fxpar-imm8-p (xav-i2 ins)) (fxor em b) (fxand em (fxxor b -1)))))
+                  ((or (not (fixnump off)) (and (fx>= off 505) (fx< off 768))) 0)
+                  (t em))))
+             ((fx= em 0) 0)
+             ((or (fx= op 17) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 177) (fx= op 178)
+                  (fx= op 234) (fx= op 243) (fx= op 244))
+              0)
+             (t
+              (bind (mkind mb _md _mw) (xav-amir-mem-info ins)
+                (cond
+                  ((or (fx= mkind 0) (fx= mkind 1) (fx= mkind 2) (fx= mkind 6)) em)
+                  ((fx= mkind 7) 0)
+                  ((or (fx= mb 4) (and fp0 (fx= mb 5))) em)
+                  (t 0)))))))
+    (fxor gm1 (fxor (fxshl em1 16) (if fp1 281474976710656 0)))))
+
+;; Intersect observed argument mask `obs` into `cand[tgt]` and enqueue `tgt` when it strictly shrinks.
+(def- xav-fxpar-shrink ((tgt str) (obs i64) (cand xai-str-int-map) (has-ec xai-str-set) (qb list) (inq xai-str-set))
+  -> (values xai-str-int-map list xai-str-set)
+  (let* ((old (get-or cand tgt 0))
+         (nw (fxand old obs)))
+    (if (fx= nw old)
+      (values cand qb inq)
+      (let ((c1 (put cand tgt nw)))
+        (if (and (has has-ec tgt) (not (has inq tgt)))
+          (values c1 (cons tgt qb) (put inq tgt t))
+          (values c1 qb inq))))))
+
+;; Execute basic block `[i, e)` updating `cand` and live-edge set `live` at every direct call to an eligible callee.
+(def- xav-fxpar-exec-blk ((i i64) (e i64) (imap xai-inst-vec) (st i64) (elig xai-str-set)
+                          (cand xai-str-int-map) (has-ec xai-str-set) (qb list) (inq xai-str-set) (live xai-str-set))
+  -> (values bool i64 xai-str-int-map list xai-str-set xai-str-set)
+  (if (fx>= i e)
+    (values nil st cand qb inq live)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 9)
+         (let ((tgt (xav-i1 ins)))
+           (if (xav-trap-label-p tgt)
+             (values t 0 cand qb inq live)
+             (let* ((gm (fxand st 65535))
+                    (fpb (fxand st 281474976710656))
+                    (obs (fxor (fxand gm 966) (fxand st 281474976645120)))
+                    (ngm (fxor fpb
+                           (cond
+                             ((equal tgt "rt_x64_wr_slow") (fxand gm 62463))
+                             ((xav-rt-fx-ret-p tgt) (fxor (fxand gm 49160) 1))
+                             (t (fxand gm 49160))))))
+               (if (and (stringp tgt) (has elig tgt))
+                 (bind (c1 qb1 inq1) (xav-fxpar-shrink tgt obs cand has-ec qb inq)
+                   (xav-fxpar-exec-blk (fx+ i 1) e imap ngm elig c1 has-ec qb1 inq1 (put live tgt t)))
+                 (xav-fxpar-exec-blk (fx+ i 1) e imap ngm elig cand has-ec qb inq live))))))
+        ((fx= op 59)
+         (xav-fxpar-exec-blk (fx+ i 1) e imap (fxor (fxand st 49160) (fxand st 281474976710656))
+           elig cand has-ec qb inq live))
+        (t (xav-fxpar-exec-blk (fx+ i 1) e imap (xav-fxpar-step-noncall ins st) elig cand has-ec qb inq live))))))
+
+;; Push packed block state `st` into block `sb` of `inm`, enqueueing `sb` when its MUST-state shrinks.
+(def- xav-fxpar-push ((sb i64) (st i64) (inm vec) (wl xai-int-list)) -> (values vec xai-int-list)
+  (let ((old (at inm sb)))
+    (cond
+      ((null old) (values (put inm sb st) (cons sb wl)))
+      (t (let ((j (fxand old st)))
+           (if (fx= j old) (values inm wl) (values (put inm sb j) (cons sb wl))))))))
+
+;; Enqueue all local jump-table targets `succs` with state `st`.
+(def- xav-fxpar-push-all ((succs xai-int-list) (st i64) (inm vec) (wl xai-int-list)) -> (values vec xai-int-list)
+  (if (null succs)
+    (values inm wl)
+    (bind (inm1 wl1) (xav-fxpar-push (car succs) st inm wl)
+      (xav-fxpar-push-all (cdr succs) st inm1 wl1))))
+
+;; Fail closed for caller `fnm` by zeroing every eligible callee in `ts`.
+(def- xav-fxpar-zero-callees ((ts list) (elig xai-str-set) (cand xai-str-int-map) (has-ec xai-str-set) (qb list) (inq xai-str-set))
+  -> (values xai-str-int-map list xai-str-set)
+  (cond
+    ((null ts) (values cand qb inq))
+    ((has elig (car ts))
+     (bind (c1 qb1 inq1) (xav-fxpar-shrink (car ts) 0 cand has-ec qb inq)
+       (xav-fxpar-zero-callees (cdr ts) elig c1 has-ec qb1 inq1)))
+    (t (xav-fxpar-zero-callees (cdr ts) elig cand has-ec qb inq))))
+
+;; Bounded intra-function MUST-dataflow worklist updating `cand` and `live` at all reachable direct call/tail-transfer sites.
+(def- xav-fxpar-fn-wl ((wl xai-int-list) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list)
+                       (l2b xai-str-int-map) (fnm str) (has-jt bool) (jmap xai-jtbl-map) (elig xai-str-set) (inm vec)
+                       (cand xai-str-int-map) (has-ec xai-str-set) (qb list) (inq xai-str-set) (live xai-str-set) (steps i64))
+  -> (values bool xai-str-int-map list xai-str-set xai-str-set)
+  (cond
+    ((null wl) (values t cand qb inq live))
+    ((fx<= steps 0) (values nil cand qb inq live))
+    (t
+     (let* ((b (car wl)) (rem (cdr wl)) (rng (at bmap b)) (s (car rng)) (e (cdr rng)) (st0 (at inm b)))
+       (if (fx>= s e)
+         (if (fx>= (fx+ b 1) nb)
+           (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm cand has-ec qb inq live (fx- steps 1))
+           (bind (inm1 wl1) (xav-fxpar-push (fx+ b 1) st0 inm rem)
+             (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 cand has-ec qb inq live (fx- steps 1))))
+         (bind (trap-p st1 c1 qb1 inq1 live1) (xav-fxpar-exec-blk s e imap st0 elig cand has-ec qb inq live)
+           (if trap-p
+             (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c1 has-ec qb1 inq1 live1 (fx- steps 1))
+             (let* ((last (at imap (fx- e 1)))
+                    (lop (car last))
+                    (obs (fxor (fxand st1 966) (fxand st1 281474976645120))))
+               (cond
+                 ((fx= lop 21)
+                  (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c1 has-ec qb1 inq1 live1 (fx- steps 1)))
+                 ((or (fx= lop 7) (fx= lop 8))
+                  (let* ((tgt (xav-i1 last)) (tk (xav-lbl-key tgt)))
+                    (cond
+                      ((has l2b tk)
+                       (bind (inm1 wl1) (xav-fxpar-push (get l2b tk) st1 inm rem)
+                         (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
+                      ((and (stringp tgt) (has elig tgt))
+                       (bind (c2 qb2 inq2) (xav-fxpar-shrink tgt obs c1 has-ec qb1 inq1)
+                         (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c2 has-ec qb2 inq2 (put live1 tgt t) (fx- steps 1))))
+                      (t (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c1 has-ec qb1 inq1 live1 (fx- steps 1))))))
+                 ((or (fx= lop 5) (fx= lop 6))
+                  (let* ((tgt (xav-i2 last)) (tk (xav-lbl-key tgt)) (fall (fx+ b 1)))
+                    (bind (inm1 wl1)
+                      (if (fx< fall nb) (xav-fxpar-push fall st1 inm rem) (values inm rem))
+                      (cond
+                        ((has l2b tk)
+                         (bind (inm2 wl2) (xav-fxpar-push (get l2b tk) st1 inm1 wl1)
+                           (xav-fxpar-fn-wl wl2 nb bmap imap llist l2b fnm has-jt jmap elig inm2 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
+                        ((and (stringp tgt) (has elig tgt))
+                         (bind (c2 qb2 inq2) (xav-fxpar-shrink tgt obs c1 has-ec qb1 inq1)
+                           (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 c2 has-ec qb2 inq2 (put live1 tgt t) (fx- steps 1))))
+                        (t (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 c1 has-ec qb1 inq1 live1 (fx- steps 1)))))))
+                 ((fx= lop 60)
+                  (bind (succs is-jt jerr _d) (xav-amir-block-succs b nb bmap imap llist l2b fnm has-jt jmap)
+                    (cond
+                      ((and is-jt (null jerr))
+                       (bind (inm1 wl1) (xav-fxpar-push-all succs st1 inm rem)
+                         (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
+                      ((not (null jerr)) (values nil c1 qb1 inq1 live1))
+                      (t (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c1 has-ec qb1 inq1 live1 (fx- steps 1))))))
+                 ((fx< (fx+ b 1) nb)
+                  (bind (inm1 wl1) (xav-fxpar-push (fx+ b 1) st1 inm rem)
+                    (xav-fxpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap elig inm1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
+                 (t (xav-fxpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap elig inm c1 has-ec qb1 inq1 live1 (fx- steps 1))))))))))))
+
+;; Seed catch-handler/address-taken root blocks `ks` to `0` and block 0 to `entry-st` (or `0` when address-taken).
+(def- xav-fxpar-seed-roots ((ks xai-int-list) (addr-m xai-int-set) (entry-st i64) (inm vec)) -> vec
+  (if (null ks)
+    inm
+    (let ((b (car ks)))
+      (xav-fxpar-seed-roots (cdr ks) addr-m entry-st
+        (put inm b (if (and (fx= b 0) (not (has addr-m 0))) entry-st 0))))))
+
+;; Run one caller function `fe` under current `cand`, shrinking any eligible callees whose arguments are not clean fixnums.
+(def- xav-fxpar-run-caller (fe (icache map) (edges map) (elig xai-str-set)
+                            (cand xai-str-int-map) (has-ec xai-str-set) (qb list) (inq xai-str-set))
+  -> (values xai-str-int-map list xai-str-set list)
+  (let* ((fnm (str (nth 0 fe)))
+         (idx-res (if (has icache fnm) (get icache fnm) (xav-index-fn (nth 4 fe))))
+         (n (nth 0 idx-res)) (imap (nth 1 idx-res)) (bmap (nth 2 idx-res)) (nb (nth 3 idx-res))
+         (l2b (nth 4 idx-res)) (llist (nth 5 idx-res)))
+    (if (fx<= nb 0)
+      (values cand qb inq nil)
+      (let* ((has-jt (fx= (xav-list-len fe) 6))
+             (jmap (if has-jt
+                     (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fe) l2b fnm (map) (map)) (if jok jm (map)))
+                     (map)))
+             (addr-m (xav-eq-addr-blks imap 0 n l2b (map)))
+             (roots (if (has addr-m 0) (map-keys addr-m) (cons 0 (map-keys addr-m))))
+             (inm (xav-fxpar-seed-roots roots addr-m (get-or cand fnm 0) (vec-make nb nil))))
+        (bind (ok c1 qb1 inq1 live1)
+          (xav-fxpar-fn-wl roots nb bmap imap llist l2b fnm has-jt jmap elig inm cand has-ec qb inq (map) (fx+ 1000 (fx* 64 nb)))
+          (if ok
+            (values c1 qb1 inq1 (map-keys live1))
+            (bind (c2 qb2 inq2) (xav-fxpar-zero-callees (get-or edges fnm nil) elig c1 has-ec qb1 inq1)
+              (values c2 qb2 inq2 nil))))))))
+
+;; Module-wide GFP worklist for x86-64 MIR-verified fixnum parameters (`fn-fxpar`); fails closed to `(map)` on fuel exhaustion.
+(def- xav-fxpar-mod-wl ((qf list) (qb list) (inq xai-str-set) (fmap map) (icache map) (edges map)
+                        (elig xai-str-set) (has-ec xai-str-set) (cand xai-str-int-map) (live-e map) (steps i64))
+  -> (values xai-str-int-map map)
+  (cond
+    ((and (null qf) (null qb)) (values cand live-e))
+    ((fx<= steps 0) (values (map) (map)))
+    ((null qf) (xav-fxpar-mod-wl (reverse qb) nil inq fmap icache edges elig has-ec cand live-e steps))
+    (t
+     (let* ((u (car qf))
+            (qf1 (cdr qf))
+            (inq1 (del inq u))
+            (fe (get-or fmap u nil)))
+       (if (null fe)
+         (xav-fxpar-mod-wl qf1 qb inq1 fmap icache edges elig has-ec cand live-e (fx- steps 1))
+         (bind (c1 qb1 inq2 lts) (xav-fxpar-run-caller fe icache edges elig cand has-ec qb inq1)
+           (xav-fxpar-mod-wl qf1 qb1 inq2 fmap icache edges elig has-ec c1
+             (if (pairp lts) (put live-e u lts) (del live-e u)) (fx- steps 1))))))))
+
+;; Compute MIR-verified interprocedural fixnum parameter masks `(fn-name -> gpr_mask | (extra_mask << 16))` for closed
+;; internal x86-64 functions in `fents`: every reachable caller must pass clean non-address fixnums in the proven slots.
+(def xav-amir-compute-fxpar ((fents list) (raw-fns list) (icache map) lmod) -> xai-str-int-map
+  (if (null fents)
+    (map)
+    (let* ((known (xav-list-fold (lambda ((m xai-str-set) fe) -> xai-str-set
+                                   (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) t) m))
+                    (map) fents))
+           (fmap (xav-list-fold (lambda ((m map) fe) -> map
+                                  (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) fe) m))
+                   (map) fents)))
+      (bind (ataken edges nsc) (xav-fxpar-scan-all fents icache known (map) (map) (map))
+        (let* ((aexp (xav-fxpar-air-entries raw-fns lmod))
+               (hard-r (xav-list-fold
+                         (lambda ((m xai-str-set) (k str)) -> xai-str-set
+                           (if (or (xav-env-ext-entry-p k) (xav-amir-top-entry-lbl-p k)
+                                   (equal k "main") (equal k "xfn_main") (equal k "_start")
+                                   (not (xav-str-starts-with-p k "xfn_"))
+                                   (has ataken k) (has aexp k) (not (has nsc k)))
+                             (put m k t)
+                             m))
+                         (map) (map-keys known)))
+               (rks (map-keys hard-r))
+               (reach (xav-fxpar-bfs rks nil edges hard-r))
+               (elig (xav-list-fold
+                       (lambda ((m xai-str-set) (k str)) -> xai-str-set
+                         (if (and (not (has hard-r k)) (has reach k)) (put m k t) m))
+                       (map) (map-keys known))))
+          (if (fx= (map-len elig) 0)
+            (map)
+            (let* ((full (fxor 966 (fxshl 4294967295 16)))
+                   (cand0 (xav-list-fold (lambda ((m xai-str-int-map) (k str)) -> xai-str-int-map (put m k full))
+                            (map) (map-keys elig)))
+                   (has-ec (xav-list-fold
+                             (lambda ((m xai-str-set) (u str)) -> xai-str-set
+                               (let ((hit (xav-list-fold (lambda ((b bool) (v str)) -> bool (or b (has elig v)))
+                                            nil (get-or edges u nil))))
+                                 (if hit (put m u t) m)))
+                             (map) (map-keys edges)))
+                   (q0 (map-keys has-ec)))
+              (bind (res live-e)
+                (xav-fxpar-mod-wl q0 nil has-ec fmap icache edges elig has-ec cand0 (map)
+                  (fx+ 256 (fx* 64 (fx+ 1 (xav-list-len q0)))))
+                (let ((live-reach (xav-fxpar-bfs rks nil live-e hard-r)))
+                  (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
+                              (if (or (fx= v 0) (not (has live-reach k))) m (put m k v)))
+                    (map) res))))))))))
