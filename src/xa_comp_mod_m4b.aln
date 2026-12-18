@@ -7,7 +7,7 @@
 ;;; ============================================================================
 ;;; Every quoted datum of at least `xa-qs-min-cells` cons cells whose atoms are nil, fixnums, bignums, f64s, strings
 ;;; or symbols is excluded from `xa_init_program` and structurally hash-consed into one global immutable DAG. Each
-;;; unique cell is stored compactly as 6 bytes (two 24-bit encoded fields) in `.data` (`xqp_all`), while the 24-byte
+;;; unique cell is stored compactly as a variable-length 1..7-byte record in `.data` (`xqp_all`), while the 24-byte
 ;;; heap-format cells (`xa_qs_cells`) live in `.bss` (zero file bytes). Each compiled instruction touching a static
 ;;; `xq_*` slot calls `xa_qs_chk`, which on first use unpacks `xqp_all` into `xa_qs_cells`, populates every `xq_*`
 ;;; root slot under a global spin lock, and sets the done flag while preserving all registers and flags.
@@ -120,6 +120,62 @@
            (hi (mod (/ (- w lo) 4294967296) 4294967296)))
       (bytes-concat (list (bytes-u32 lo) (bytes-u32 hi))))))
 
+;; Append 0..3 little-endian bytes of `v` onto reversed byte-chunk list `acc`.
+(def- xa-qs-push-le (v n acc)
+  (cond
+    ((fx= n 0) acc)
+    ((fx= n 1) (cons (bytes-byte (fxand v 255)) acc))
+    ((fx= n 2) (cons (bytes-byte (fxand (fxshr v 8) 255)) (cons (bytes-byte (fxand v 255)) acc)))
+    (t (cons (bytes-byte (fxand (fxshr v 16) 255))
+         (cons (bytes-byte (fxand (fxshr v 8) 255)) (cons (bytes-byte (fxand v 255)) acc))))))
+
+;; Append `hdr` + `cval` (`clen` B) + `dval` (`dlen` B) onto reversed chunk list `acc`, using `bytes-u32` on 4B records.
+(def- xa-qs-push-rec (hdr cval clen dval dlen acc)
+  (cond
+    ((fx= (fx+ clen dlen) 0) (cons (bytes-byte hdr) acc))
+    ((and (fx= clen 3) (fx= dlen 0)) (cons (bytes-u32 (fxor hdr (fxshl cval 8))) acc))
+    ((and (fx= clen 0) (fx= dlen 3)) (cons (bytes-u32 (fxor hdr (fxshl dval 8))) acc))
+    ((and (fx= clen 1) (fx= dlen 2)) (cons (bytes-u32 (fxor hdr (fxor (fxshl cval 8) (fxshl dval 16)))) acc))
+    (t (xa-qs-push-le dval dlen (xa-qs-push-le cval clen (cons (bytes-byte hdr) acc))))))
+
+;; Encode `(car-w, cdr-w)` at cell index `ncells` into a variable-length 1..7B record onto reversed chunk list `acc`.
+;; Header byte `(cdr_mode << 6) | car_code`: cdr_mode 0=cell(idx-1), 1=nil, 2=delta(1+u16), 3=u24; car_code 0..31=src,
+;; 32..47=delta(1..16), 48..55=fx(0..7), 56=nil, 57=src(32+u8), 58=src(u16), 59=delta(17+u8), 60=delta(1+u16),
+;; 61=fx(i8), 62=str(u16), 63=u24.
+(def- xa-qs-push-cell-v2 (car-w cdr-w ncells acc)
+  (let* ((ct (fxand car-w 7))
+         (dt (fxand cdr-w 7))
+         (dd (if (fx= dt 1) (fx- ncells (fxshr cdr-w 3)) 0))
+         (dh (cond ((fx= cdr-w 7) 64) ((and (fx= dt 1) (fx= dd 1)) 0)
+                   ((and (fx= dt 1) (fx>= dd 1) (fx<= dd 65536)) 128) (t 192)))
+         (dval (cond ((fx= dh 128) (fx- dd 1)) ((fx= dh 192) cdr-w) (t 0)))
+         (dlen (cond ((fx= dh 128) 2) ((fx= dh 192) 3) (t 0))))
+    (cond
+      ((fx= car-w 7) (xa-qs-push-rec (fxor dh 56) 0 0 dval dlen acc))
+      ((fx= ct 2)
+       (let ((si (fxshr car-w 3)))
+         (cond
+           ((fx< si 32) (xa-qs-push-rec (fxor dh si) 0 0 dval dlen acc))
+           ((fx< si 288) (xa-qs-push-rec (fxor dh 57) (fx- si 32) 1 dval dlen acc))
+           ((fx< si 65536) (xa-qs-push-rec (fxor dh 58) si 2 dval dlen acc))
+           (t (xa-qs-push-rec (fxor dh 63) car-w 3 dval dlen acc)))))
+      ((fx= ct 1)
+       (let ((cd (fx- ncells (fxshr car-w 3))))
+         (cond
+           ((and (fx>= cd 1) (fx<= cd 16)) (xa-qs-push-rec (fxor dh (fx+ 31 cd)) 0 0 dval dlen acc))
+           ((and (fx>= cd 17) (fx<= cd 272)) (xa-qs-push-rec (fxor dh 59) (fx- cd 17) 1 dval dlen acc))
+           ((and (fx>= cd 1) (fx<= cd 65536)) (xa-qs-push-rec (fxor dh 60) (fx- cd 1) 2 dval dlen acc))
+           (t (xa-qs-push-rec (fxor dh 63) car-w 3 dval dlen acc)))))
+      ((fx= ct 0)
+       (let ((v (if (fx>= car-w 8388608) (fx- (fxshr car-w 3) 2097152) (fxshr car-w 3))))
+         (cond
+           ((and (fx>= v 0) (fx<= v 7)) (xa-qs-push-rec (fxor dh (fx+ 48 v)) 0 0 dval dlen acc))
+           ((and (fx>= v -128) (fx<= v 127)) (xa-qs-push-rec (fxor dh 61) (fxand v 255) 1 dval dlen acc))
+           (t (xa-qs-push-rec (fxor dh 63) car-w 3 dval dlen acc)))))
+      ((and (fx= ct 4) (fx< (fxshr car-w 3) 65536))
+       (xa-qs-push-rec (fxor dh 62) (fxshr car-w 3) 2 dval dlen acc))
+      (t (xa-qs-push-rec (fxor dh 63) car-w 3 dval dlen acc)))))
+
 ;; Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
 ;; (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 (def- xa-qs-hc-u (sq roots-rev qid stk w-stk mark (src-m !map) (hc-f !map) (hc-s !map) (misc !vec) bytes-rev (ncells i64))
@@ -146,7 +202,7 @@
              (let ((_chk (if (fx>= ncells 2097152) (error "xa-qs-intern-pair: DAG cell index overflow") nil)))
                (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl ncells 3) 1) w2) mark src-m
                  (if fast-p (put hc-f k ncells) hc-f) (if fast-p hc-s (put hc-s k ncells)) misc
-                 (xa-be-wasm-qs-push-cell car-w cdr-w bytes-rev) (fx+ ncells 1))))))
+                 (xa-qs-push-cell-v2 car-w cdr-w ncells bytes-rev) (fx+ ncells 1))))))
         ((pairp top)
          (xa-qs-hc-u sq roots-rev qid (cons (car top) (cons (cdr top) (cons mark rem))) w-stk mark src-m hc-f hc-s misc bytes-rev ncells))
         ((null top)
@@ -219,51 +275,23 @@
         (cons (list 0 "xa_qs_roots"))
         (xa-be-wasm-qs-root-items roots mod)
         (cons (list 0 "xqp_all"))
-        (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0)))))
+        (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
         (cons (list 50))
         (cons (list 51))
         (cons (list 0 "xa_qs_cells"))
         (cons (list 49 bss-bytes))))))
 
-;; Append one field unpack of `xa_qs_fix`: load u24 `[rdi+src-off]` (masked from u32, with 2 pad bytes at tail),
-;; decode tag 1 (DAG cell), 2 (source slot), 4 (static string), or sign-extended 24-bit small fixnum / nil (7),
-;; and store the 64-bit value at `[rdx+dst-off]`.
-(def- xa-qs-fix-field-ir (src-off dst-off sfx acc)
-  (let ((la (cat ".Lxa_qs_fa" sfx))
-        (lb (cat ".Lxa_qs_fb" sfx))
-        (lc (cat ".Lxa_qs_fc" sfx))
-        (le (cat ".Lxa_qs_fe" sfx)))
+;; Append full u24 fallback field unpack of `xa_qs_fix`: load u24 `[rdi]`, advance `rdi += 3`, decode tag 1 (DAG cell),
+;; 2 (source slot), 4 (static string), or sign-extended 24-bit fixnum/nil into `rax`, and jump to `done-lbl`.
+(def- xa-qs-fix-u24-ir (done-lbl sfx acc)
+  (let ((la (cat ".Lxa_qs_fa" sfx)) (lb (cat ".Lxa_qs_fb" sfx)) (lc (cat ".Lxa_qs_fc" sfx)))
     (xa-asm acc
-      (mov-rm32 0 7 src-off)
-      (and-ri 0 16777215)
-      (mov-rr 9 0)
-      (and-ri 9 7)
-      (cmp-ri 9 1)
-      (jcc "ne" la)
-      (shr-ri 0 3)
-      (imul-rri 0 0 24)
-      (add-rr 0 6)
-      (add-ri 0 1)
-      (jmp le)
-      (label la)
-      (cmp-ri 9 2)
-      (jcc "ne" lb)
-      (shr-ri 0 3)
-      (mov-rx64 0 8 0)
-      (mov-rm 0 0 0)
-      (jmp le)
-      (label lb)
-      (cmp-ri 9 4)
-      (jcc "ne" lc)
-      (shr-ri 0 3)
-      (mov-rx64 0 8 0)
-      (add-ri 0 2)
-      (jmp le)
-      (label lc)
-      (shl-ri 0 40)
-      (sar-ri 0 40)
-      (label le)
-      (mov-mr 2 dst-off 0))))
+      (mov-rm32 0 7 0) (add-ri 7 3) (and-ri 0 16777215)
+      (mov-rr 9 0) (and-ri 9 7) (cmp-ri 9 1) (jcc "ne" la)
+      (shr-ri 0 3) (imul-rri 0 0 24) (add-rr 0 6) (add-ri 0 1) (jmp done-lbl)
+      (label la) (cmp-ri 9 2) (jcc "ne" lb) (shr-ri 0 3) (mov-rx64 0 8 0) (mov-rm 0 0 0) (jmp done-lbl)
+      (label lb) (cmp-ri 9 4) (jcc "ne" lc) (shr-ri 0 3) (mov-rx64 0 8 0) (add-ri 0 2) (jmp done-lbl)
+      (label lc) (shl-ri 0 40) (sar-ri 0 40))))
 
 ;; Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` returns immediately when `[xa_qs_state]` is set;
 ;; otherwise it takes the spin lock at `[xa_qs_state+8]`, optionally kicks `rt_w2s_qs_pf_kick` on `xa_qs_cells`,
@@ -290,20 +318,49 @@
     (xa-qs-fix-ir a0)))
 
 ;; Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
-;; Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+;; Unpacks variable-length `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
 (def xa-qs-fix-ir (a0)
   (let* ((a1 (xa-asm a0
                (label "xa_qs_fix") (lea-rip 6 "xa_qs_cells") (mov-rr 2 6) (lea-rip 7 "xqp_all")
-               (mov-rm 1 3 24) (lea-rip 8 "xa_qs_src") (mov-ri 11 6152)
-               (label ".Lxa_qs_cell") (test-rr 1 1) (jcc "e" ".Lxa_qs_roots") (mov-mr 2 0 11)))
-         (a2 (xa-qs-fix-field-ir 3 16 "d" (xa-qs-fix-field-ir 0 8 "a" a1))))
-    (reverse
-      (xa-asm a2
-        (add-ri 7 6) (add-ri 2 24) (sub-ri 1 1) (jmp ".Lxa_qs_cell")
-        (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rm 1 3 32)
-        (label ".Lxa_qs_rloop") (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
-        (mov-rm 0 7 0) (add-rr 0 6) (mov-rm 9 7 8) (mov-mr 9 0 0) (add-ri 7 16) (sub-ri 1 1) (jmp ".Lxa_qs_rloop")
-        (label ".Lxa_qs_done") (ret)))))
+               (mov-rm 1 3 24) (lea-rip 8 "xa_qs_src") (mov-ri 11 6152) (test-rr 1 1) (jcc "e" ".Lxa_qs_roots")
+               (label ".Lxa_qs_cell") (mov-mr 2 0 11)
+               (mov-rm32 10 7 0) (and-ri 10 255) (add-ri 7 1) (mov-rr 0 10) (and-ri 0 63)
+               (cmp-ri 0 32) (jcc "ae" ".Lxa_qs_c1")
+               (mov-rx64 0 8 0) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c1") (cmp-ri 0 48) (jcc "ae" ".Lxa_qs_c2") (sub-ri 0 31)
+               (label ".Lxa_qs_cdel") (imul-rri 0 0 24) (mov-rr 9 2) (sub-rr 9 0) (mov-rr 0 9) (add-ri 0 1) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c2") (cmp-ri 0 58) (jcc "ae" ".Lxa_qs_c58p")
+               (cmp-ri 0 56) (jcc "ae" ".Lxa_qs_c56p") (sub-ri 0 48) (shl-ri 0 3) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c56p") (cmp-ri 0 56) (jcc "ne" ".Lxa_qs_c57") (mov-ri 0 7) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c57") (mov-rm32 0 7 0) (and-ri 0 255) (add-ri 7 1) (add-ri 0 32)
+               (mov-rx64 0 8 0) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c58p") (cmp-ri 0 60) (jcc "ae" ".Lxa_qs_c60p")
+               (cmp-ri 0 58) (jcc "ne" ".Lxa_qs_c59")
+               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (mov-rx64 0 8 0) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c59") (mov-rm32 0 7 0) (and-ri 0 255) (add-ri 7 1) (add-ri 0 17) (jmp ".Lxa_qs_cdel")
+               (label ".Lxa_qs_c60p") (cmp-ri 0 62) (jcc "ae" ".Lxa_qs_c62p")
+               (cmp-ri 0 60) (jcc "ne" ".Lxa_qs_c61")
+               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (add-ri 0 1) (jmp ".Lxa_qs_cdel")
+               (label ".Lxa_qs_c61") (mov-rm32 0 7 0) (add-ri 7 1) (shl-ri 0 56) (sar-ri 0 53) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c62p") (cmp-ri 0 62) (jcc "ne" ".Lxa_qs_c63")
+               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (mov-rx64 0 8 0) (add-ri 0 2) (jmp ".Lxa_qs_cdone")
+               (label ".Lxa_qs_c63")))
+         (a2 (xa-qs-fix-u24-ir ".Lxa_qs_cdone" "a" a1))
+         (a3 (xa-asm a2
+               (label ".Lxa_qs_cdone") (mov-mr 2 8 0)
+               (shr-ri 10 6) (mov-rr 0 2) (sub-ri 0 23) (mov-ri 9 7)
+               (cmp-ri 10 1) (jcc "a" ".Lxa_qs_d2") (cmovcc "e" 0 9)
+               (label ".Lxa_qs_ddone") (mov-mr 2 16 0) (add-ri 2 24) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_cell")
+               (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rm 1 3 32) (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
+               (label ".Lxa_qs_rloop") (mov-rm 0 7 0) (add-rr 0 6) (mov-rm 9 7 8) (mov-mr 9 0 0)
+               (add-ri 7 16) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_rloop")
+               (label ".Lxa_qs_done") (ret)
+               (label ".Lxa_qs_d2") (cmp-ri 10 2) (jcc "ne" ".Lxa_qs_d3")
+               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (add-ri 0 1)
+               (imul-rri 0 0 24) (mov-rr 9 2) (sub-rr 9 0) (mov-rr 0 9) (add-ri 0 1) (jmp ".Lxa_qs_ddone")
+               (label ".Lxa_qs_d3")))
+         (a4 (xa-qs-fix-u24-ir ".Lxa_qs_ddone" "d" a3)))
+    (reverse (xa-asm a4 (jmp ".Lxa_qs_ddone")))))
 
 ;; Startup IR run first in `xa_init_program` when the global DAG has 64Ki+ cells: it calls `rt_w2s_qs_prefault`
 ;; over the `.bss` cell buffer `[xa_qs_cells, xa_qs_cells + bss_bytes)`.

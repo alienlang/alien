@@ -522,9 +522,7 @@
            (slbl (if (fx= (len objpfx) 0) (cat "xsym_" idstr) (xa-cat3 objpfx "xsym_" idstr)))
            (nlbl (if (fx= (len objpfx) 0) (cat "xsymn_" idstr) (xa-cat3 objpfx "xsymn_" idstr)))
            (b1 (xa-asm buf
-                 (lea-rip 7 nlbl)
-                 (mov-ri 6 (len nm))
-                 (call "rt_intern_buf")
+                 (lea-rip 7 nlbl) (mov-ri 6 (len nm)) (call "rt_intern_buf")
                  (mov-ripr slbl 0))))
       (xa-init-syms-unrolled (cdr symord) objpfx b1))))
 
@@ -540,27 +538,9 @@
            (l-lp (cat ".Lsi_lp_" objpfx))
            (l-dn (cat ".Lsi_dn_" objpfx)))
       (xa-asm buf
-        (mov-ri 3 0)
-        (mov-ri 14 0)
-        (label l-lp)
-        (cmp-ri 3 (fx* n 8))
-        (jcc "ae" l-dn)
-        (lea-rip 7 plbl0)
-        (mov-rr 10 14)
-        (shr-ri 10 3)
-        (add-rr 7 10)
-        (movzx-rm8 6 7 0)
-        (add-ri 7 1)
-        (lea-rm 11 6 2)
-        (shl-ri 11 3)
-        (add-rr 14 11)
-        (call "rt_intern_buf")
-        (lea-rip 11 slbl0)
-        (add-rr 11 3)
-        (mov-mr 11 0 0)
-        (add-ri 3 8)
-        (jmp l-lp)
-        (label l-dn)
+        (mov-ri 3 0) (mov-ri 14 0) (label l-lp) (cmp-ri 3 (fx* n 8)) (jcc "ae" l-dn) (lea-rip 7 plbl0) (mov-rr 10 14)
+        (shr-ri 10 3) (add-rr 7 10) (movzx-rm8 6 7 0) (add-ri 7 1) (lea-rm 11 6 2) (shl-ri 11 3) (add-rr 14 11)
+        (call "rt_intern_buf") (lea-rip 11 slbl0) (add-rr 11 3) (mov-mr 11 0 0) (add-ri 3 8) (jmp l-lp) (label l-dn)
         (mov-ri 3 7)
         (mov-ri 14 7)))
     (xa-init-syms-unrolled symord objpfx buf)))
@@ -576,9 +556,7 @@
            (blbl (if (fx= (len objpfx) 0) (cat "xbig_" idstr) (xa-cat3 objpfx "xbig_" idstr)))
            (nlbl (if (fx= (len objpfx) 0) (cat "xbign_" idstr) (xa-cat3 objpfx "xbign_" idstr)))
            (b1 (xa-asm buf
-                 (lea-rip 7 nlbl)
-                 (mov-ri 6 (len dec))
-                 (call "rt_cstr_to_num")
+                 (lea-rip 7 nlbl) (mov-ri 6 (len dec)) (call "rt_cstr_to_num")
                  (mov-ripr blbl 0))))
       (xa-init-bigs-buf (cdr bigord) objpfx b1))))
 
@@ -662,8 +640,7 @@
 ;; Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
 (def- xa-init-qval-atom-p (qv)
   (or (null qv)
-      (and (numberp qv) (not (f64p qv)))
-      (stringp qv)
+      (and (numberp qv) (not (f64p qv))) (stringp qv)
       (symbolp qv)))
 
 ;; Emit a pre-interned atom (nil, int, str, sym) directly into GPR `dst` onto a reverse IR accumulator.
@@ -1033,8 +1010,7 @@
     (let* ((bid (car (car bigord)))
            (lbl (xa-obj-sym "xbig_" bid mod)))
       (xa-asm acc
-        (label lbl)
-        (quad-data 0)
+        (label lbl) (quad-data 0)
         (xa-emit-data-bigslots (cdr bigord) mod)))))
 
 ;; Emit nil-initialized (7) 8-byte data slots (`xq_*`) for startup-built quoted aggregates.
@@ -1044,8 +1020,7 @@
     (let* ((qid (car (car quos)))
            (lbl (xa-obj-sym "xq_" qid mod)))
       (xa-asm acc
-        (label lbl)
-        (quad-data 7)
+        (label lbl) (quad-data 7)
         (xa-emit-data-quoslots (cdr quos) mod)))))
 
 ;; Emit nil-initialized (7) 8-byte data slots (`xsym_*`) for interned module symbols.
@@ -1056,8 +1031,7 @@
            (sid (car ent))
            (slbl (xa-obj-sym "xsym_" sid mod)))
       (xa-asm acc
-        (label slbl)
-        (quad-data 7)
+        (label slbl) (quad-data 7)
         (xa-emit-data-symslots (cdr symord) mod)))))
 
 ;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) with optional 1-byte length prefix before each label.
@@ -1107,11 +1081,7 @@
            (zpad (+ 1 pad8))
            (lbl (xa-obj-sym "xstr_" sid mod)))
       (xa-asm acc
-        (label lbl)
-        (quad-data hdr)
-        (quad-data slen)
-        (ascii sval)
-        (zero-bytes zpad)
+        (label lbl) (quad-data hdr) (quad-data slen) (ascii sval) (zero-bytes zpad)
         (xa-emit-data-strs (cdr strord) mod)))))
 
 ;; Emit packed NUL-terminated function name C-strings (`xen_*`) for `names` without per-string 8B padding.
@@ -1213,23 +1183,19 @@
            (clbl (xa-clo-lbl-of fid fname mod))
            (elbl (xa-obj-sym "xen_" fid mod)))
       (xa-asm acc
-        (quad-label elbl)
-        (quad-label clbl)
-        (quad-data arity)
+        (quad-label elbl) (quad-label clbl) (quad-data arity)
         (xa-emit-data-exports-body (cdr names) mod)))))
 
 ;; Emit the three-qword zero terminator closing an exports or profiling table.
 (def xa-emit-exports-term-onto (acc)
   (xa-asm acc
-    (quad-data 0)
-    (quad-data 0)
+    (quad-data 0) (quad-data 0)
     (quad-data 0)))
 
 ;; Emit the 24-byte exports terminator carrying the compact 16B `BTBL2` sentinel (`1112817987`) in its second qword.
 (def- xa-emit-exports-btbl2-term-onto (acc)
   (xa-asm acc
-    (quad-data 0)
-    (quad-data 1112817987)
+    (quad-data 0) (quad-data 1112817987)
     (quad-data 0)))
 
 ;; Emit compact 16-byte `(name-ptr, fn-start)` `BTBL2` entries for every function in `names` (no `xclo_*` needed).
@@ -1242,8 +1208,7 @@
            (flbl (xa-fn-lbl-of fid fname mod))
            (elbl (xa-obj-sym "xen_" fid mod)))
       (xa-asm acc
-        (quad-label elbl)
-        (quad-label flbl)
+        (quad-label elbl) (quad-label flbl)
         (xa-emit-data-btbl2-body (cdr names) mod)))))
 
 ;; Emit compact 16-byte `BTBL2` entries for lifted lambdas in forward `xcmdata` (reading `flbl` directly from each
@@ -1256,8 +1221,7 @@
         (let ((clbl (nth 1 it)))
           (if (equal clbl "xa_bt_top_bar_mark")
             (xa-asm acc
-              (quad-data 1)
-              (quad-label "xa_bt_top_bar")
+              (quad-data 1) (quad-label "xa_bt_top_bar")
               (xa-emit-data-lam-btbl2-fwd r1 mod xen-set))
             (let ((fid (xa-parse-lam-btbl-fid clbl (xa-cmod-xcmobjpfx mod))))
               (if (and (not (null fid))
@@ -1269,8 +1233,7 @@
                   (if (and (not (null xen-set)) (not (xa-sb-has-p elbl xen-set)))
                     (xa-emit-data-lam-btbl2-fwd r1 mod xen-set acc)
                     (xa-asm acc
-                      (quad-label elbl)
-                      (quad-label flbl)
+                      (quad-label elbl) (quad-label flbl)
                       (xa-emit-data-lam-btbl2-fwd r1 mod xen-set))))
                 (xa-emit-data-lam-btbl2-fwd r1 mod xen-set acc)))))
         (xa-emit-data-lam-btbl2-fwd r1 mod xen-set acc)))))
@@ -1332,11 +1295,7 @@
            (clbl (xa-cat3 "xpc_" (str fid) "_c"))
            (tlbl (xa-cat3 "xpc_" (str fid) "_t")))
       (xa-asm acc
-        (quad-label elbl)
-        (label clbl)
-        (quad-data 0)
-        (label tlbl)
-        (quad-data 0)
+        (quad-label elbl) (label clbl) (quad-data 0) (label tlbl) (quad-data 0)
         (xa-emit-data-prof-loop (cdr names) mod)))))
 
 ;; Emit the aligned `xa_prof_table` symbol (empty single-zero word when `--profile` is disabled).

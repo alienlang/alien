@@ -38,63 +38,26 @@
       (label "rt_acr_ctx_switch")
       ;; Reject null pointers before publishing the outgoing frame. Match the
       ;; AArch64 contract: the output slot and TC are both qword aligned.
-      (test-rr 7 7)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (test-rr 2 2)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (mov-rr 0 7)
-      (or-rr 0 2)
-      (test-ri 0 7)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (test-rr 7 7) (jcc "e" "rt_acr_ctx_switch.fail") (test-rr 2 2) (jcc "e" "rt_acr_ctx_switch.fail") (mov-rr 0 7)
+      (or-rr 0 2) (test-ri 0 7) (jcc "ne" "rt_acr_ctx_switch.fail")
       ;; Subtract 8 before ORing so either wrong stack alignment sets a low
       ;; bit. This also rejects a null incoming stack (0 is not 8 mod 16).
-      (lea-rm 0 6 -8)
-      (lea-rm 8 4 -8)
-      (or-rr 0 8)
-      (test-ri 0 15)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (lea-rm 0 6 -8) (lea-rm 8 4 -8) (or-rr 0 8) (test-ri 0 15) (jcc "ne" "rt_acr_ctx_switch.fail")
 
       ;; Six pushes preserve SysV entry alignment and save Alien heap/root state.
-      (push 5)
-      (push 3)
-      (push 12)
-      (push 13)
-      (push 14)
-      (push 15)
-      (mov-mr 7 0 4)
+      (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (mov-mr 7 0 4)
 
       ;; GS and rsp must belong to the same incoming context before executing any runtime code.
-      (mov-rrip 11 "acr_use_fsgsbase")
-      (test-rr 11 11)
-      (jcc "e" "rt_acr_ctx_switch.prctl")
+      (mov-rrip 11 "acr_use_fsgsbase") (test-rr 11 11) (jcc "e" "rt_acr_ctx_switch.prctl")
       ;; wrgsbase rdx (F3 48 0F AE DA).
-      (ascii (xa-acr-x64-wrgsbase-rdx-bytes))
-      (label "rt_acr_ctx_switch.gs_done")
-      (mov-rr 4 6)
-      (pop 15)
-      (pop 14)
-      (pop 13)
-      (pop 12)
-      (pop 3)
-      (pop 5)
-      (ret)
+      (ascii (xa-acr-x64-wrgsbase-rdx-bytes)) (label "rt_acr_ctx_switch.gs_done") (mov-rr 4 6) (pop 15) (pop 14)
+      (pop 13) (pop 12) (pop 3) (pop 5) (ret)
 
-      (label "rt_acr_ctx_switch.prctl")
-      (mov-rr 9 6)
-      (mov-ri 0 158)
-      (mov-ri 7 4097)
-      (mov-rr 6 2)
-      (syscall)
-      (test-rr 0 0)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (mov-rr 6 9)
-      (jmp "rt_acr_ctx_switch.gs_done")
+      (label "rt_acr_ctx_switch.prctl") (mov-rr 9 6) (mov-ri 0 158) (mov-ri 7 4097) (mov-rr 6 2) (syscall)
+      (test-rr 0 0) (jcc "ne" "rt_acr_ctx_switch.fail") (mov-rr 6 9) (jmp "rt_acr_ctx_switch.gs_done")
 
       ;; Deterministic fail-stop: terminate immediately without touching GS or returning.
-      (label "rt_acr_ctx_switch.fail")
-      (mov-ri 0 231)
-      (mov-ri 7 125)
-      (syscall)
+      (label "rt_acr_ctx_switch.fail") (mov-ri 0 231) (mov-ri 7 125) (syscall)
       (jmp "rt_acr_ctx_switch.fail"))))
 
 ;; Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
@@ -103,41 +66,13 @@
 (def xa-acr-x64-switch-ir-r15 ()
   (reverse
     (xa-asm nil
-      (label "rt_acr_ctx_switch")
-      (test-rr 7 7)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (test-rr 2 2)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (mov-rr 0 7)
-      (or-rr 0 2)
-      (test-ri 0 7)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (lea-rm 0 6 -8)
-      (lea-rm 8 4 -8)
-      (or-rr 0 8)
-      (test-ri 0 15)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (push 5)
-      (push 3)
-      (push 12)
-      (push 13)
-      (push 14)
-      (push 15)
-      (mov-mr 7 0 4)
-      (mov-rr 4 6)
-      (pop 15)
-      (pop 14)
-      (pop 13)
-      (pop 12)
-      (pop 3)
+      (label "rt_acr_ctx_switch") (test-rr 7 7) (jcc "e" "rt_acr_ctx_switch.fail") (test-rr 2 2)
+      (jcc "e" "rt_acr_ctx_switch.fail") (mov-rr 0 7) (or-rr 0 2) (test-ri 0 7) (jcc "ne" "rt_acr_ctx_switch.fail")
+      (lea-rm 0 6 -8) (lea-rm 8 4 -8) (or-rr 0 8) (test-ri 0 15) (jcc "ne" "rt_acr_ctx_switch.fail") (push 5) (push 3)
+      (push 12) (push 13) (push 14) (push 15) (mov-mr 7 0 4) (mov-rr 4 6) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3)
       (pop 5)
       ;; r15 is the pinned TC register: the incoming context's TC replaces whatever its frame saved.
-      (mov-rr 15 2)
-      (ret)
-      (label "rt_acr_ctx_switch.fail")
-      (mov-ri 0 231)
-      (mov-ri 7 125)
-      (syscall)
+      (mov-rr 15 2) (ret) (label "rt_acr_ctx_switch.fail") (mov-ri 0 231) (mov-ri 7 125) (syscall)
       (jmp "rt_acr_ctx_switch.fail"))))
 
 ;; Emit forward normalized x86-64 IR for rt_acr_ctx_trampoline, which invokes a fresh context entry_fn
@@ -148,15 +83,9 @@
       (label "rt_acr_ctx_trampoline")
       ;; Entered via `ret` from rt_acr_ctx_switch with rsp % 16 == 0, rbp == 0,
       ;; rbx/r14/r15 == 7 (nil), r12 == hp, r13 == hl, and [rsp + 8] == entry_fn.
-      (mov-rm 0 4 8)
-      (test-rr 0 0)
-      (jcc "e" "rt_acr_ctx_trampoline.trap")
-      (call-r 0)
+      (mov-rm 0 4 8) (test-rr 0 0) (jcc "e" "rt_acr_ctx_trampoline.trap") (call-r 0)
       ;; Fresh context entry functions must never return; fail-stop if one does.
-      (label "rt_acr_ctx_trampoline.trap")
-      (mov-ri 0 231)
-      (mov-ri 7 124)
-      (syscall)
+      (label "rt_acr_ctx_trampoline.trap") (mov-ri 0 231) (mov-ri 7 124) (syscall)
       (jmp "rt_acr_ctx_trampoline.trap"))))
 
 ;; Emit forward normalized x86-64 IR for rt_acr_ctx_init_frame(rdi=stack_top, rsi=entry_fn, rdx=hp, rcx=hl)
@@ -166,35 +95,18 @@
     (xa-asm nil
       (label "rt_acr_ctx_init_frame")
       ;; Validate stack_top (non-null, 16-byte aligned) and entry_fn (non-null).
-      (test-rr 7 7)
-      (jcc "e" "rt_acr_ctx_init_frame.fail")
-      (test-ri 7 15)
-      (jcc "ne" "rt_acr_ctx_init_frame.fail")
-      (test-rr 6 6)
-      (jcc "e" "rt_acr_ctx_init_frame.fail")
+      (test-rr 7 7) (jcc "e" "rt_acr_ctx_init_frame.fail") (test-ri 7 15) (jcc "ne" "rt_acr_ctx_init_frame.fail")
+      (test-rr 6 6) (jcc "e" "rt_acr_ctx_init_frame.fail")
 
       ;; Synthesize 72-byte fresh context frame below stack_top.
-      (mov-mr 7 -8 6)
-      (mov-ri 8 0)
-      (mov-mr 7 -16 8)
-      (lea-rip 9 "rt_acr_ctx_trampoline")
-      (mov-mr 7 -24 9)
+      (mov-mr 7 -8 6) (mov-ri 8 0) (mov-mr 7 -16 8) (lea-rip 9 "rt_acr_ctx_trampoline") (mov-mr 7 -24 9)
       ;; Terminal root chain fp = 0
       (mov-mr 7 -32 8)
       ;; Canonical nil (7) in rbx, r14, r15; hp in r12; hl in r13
-      (mov-ri 10 7)
-      (mov-mr 7 -40 10)
-      (mov-mr 7 -48 2)
-      (mov-mr 7 -56 1)
-      (mov-mr 7 -64 10)
-      (mov-mr 7 -72 10)
+      (mov-ri 10 7) (mov-mr 7 -40 10) (mov-mr 7 -48 2) (mov-mr 7 -56 1) (mov-mr 7 -64 10) (mov-mr 7 -72 10)
 
       ;; Return saved_rsp = stack_top - 72 (8 mod 16).
-      (lea-rm 0 7 -72)
-      (ret)
+      (lea-rm 0 7 -72) (ret)
 
-      (label "rt_acr_ctx_init_frame.fail")
-      (mov-ri 0 231)
-      (mov-ri 7 125)
-      (syscall)
+      (label "rt_acr_ctx_init_frame.fail") (mov-ri 0 231) (mov-ri 7 125) (syscall)
       (jmp "rt_acr_ctx_init_frame.fail"))))
