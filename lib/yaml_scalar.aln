@@ -12,7 +12,9 @@
           fast-skip-lines fast-skip-doc-start fast-doc-end-ok? normalize-cr-to-lf
           fast-line-at-indent fast-seq-at-indent fast-tail-ok? fast-next-cont?
           fast-scan-kv-line tab-coll-at? rest-of-line-empty? skip-doc-ends-loop
-          peek-key-kind-raw parse-block-props-ml-raw extract-json-keys)
+          peek-key-kind-raw parse-block-props-ml-raw extract-json-keys
+          clamp-limit clamp-range fill-rev-vec rev-prepend
+          kvs-find kvs-replace kvs->map materialize-from-map fold-all-merges)
   (import result :as res)
   (import json_scan :as jscan)
   (import yaml_lex :as lex)
@@ -1315,6 +1317,58 @@
   ;; Type-erasing identity helper for JSON map key validation.
   (def- (ys-erase a b) ((v a)) -> b
     (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+  ;; Clamps any integer (including arbitrary BigInts) into [0, ceiling]; non-integers clamp to 0 without raising.
+  (def (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (ys-erase n)))
+        (cond ((> v ceiling) ceiling) ((< v 0) 0) (t v)))
+      0))
+
+  ;; Clamps any integer into [lo, hi], returning fallback when the argument is not an exact integer.
+  (def (clamp-range a) ((n a) (lo i64) (hi i64) (fallback i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (ys-erase n)))
+        (cond ((> v hi) hi) ((< v lo) lo) (t v)))
+      fallback))
+
+  ;; Looks up key k in small pair list kvs (len <= 16), returning its value or nil.
+  (def (kvs-find v) ((kvs (list (pair str v))) (k str)) -> (? v)
+    (cond ((null kvs) nil) ((equal (car (car kvs)) k) (cdr (car kvs))) (t (kvs-find (cdr kvs) k))))
+
+  ;; Fills fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
+  (def (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Prepends elements of xs in reverse order onto acc in O(|xs|).
+  (def (rev-prepend a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Updates existing key k's value in small pair list kvs preserving first-seen key order.
+  (def (kvs-replace v) ((kvs (list (pair str v))) (k str) (val v)) -> (list (pair str v))
+    (if (null kvs) nil (let ((kv (car kvs))) (if (equal (car kv) k) (cons (cons k val) (cdr kvs)) (cons kv (kvs-replace (cdr kvs) k val))))))
+
+  ;; Populates a HAMT map from small pair list kvs.
+  (def (kvs->map v) ((kvs (list (pair str v))) (acc (map str v))) -> (map str v)
+    (if (null kvs) acc (let ((kv (car kvs))) (kvs->map (cdr kvs) (put acc (car kv) (cdr kv))))))
+
+  ;; Materializes mapping entries in first-seen key order from kvs-rev and HAMT vals when duplicates occurred.
+  (def (materialize-from-map v) ((kvs-rev (list (pair str v))) (vals (map str v)) (acc (list (pair str v)))) -> (list (pair str v))
+    (if (null kvs-rev) acc (let ((k (car (car kvs-rev)))) (materialize-from-map (cdr kvs-rev) vals (cons (cons k (get vals k)) acc)))))
+
+  ;; Appends non-overridden entries from one merged map onto acc, updating seen in O(1) per entry.
+  (def- (fold-merge-entries v s) ((kvs (list (pair str v))) (seen (map str s)) (mark s) (acc (list (pair str v))))
+    -> (values (map str s) (list (pair str v)))
+    (if (null kvs) (values seen acc)
+      (let* ((kv (car kvs)) (k (car kv)))
+        (if (has seen k) (fold-merge-entries (cdr kvs) seen mark acc)
+          (fold-merge-entries (cdr kvs) (put seen k mark) mark (cons kv acc))))))
+
+  ;; Collects all non-overridden merged entries in precedence order as a forward list.
+  (def (fold-all-merges v s) ((maps (list (list (pair str v)))) (seen (map str s)) (mark s) (acc (list (pair str v)))) -> (list (pair str v))
+    (if (null maps) (reverse acc) (bind (seen1 acc1) (fold-merge-entries (car maps) seen mark acc) (fold-all-merges (cdr maps) seen1 mark acc1))))
 
   ;; Extracts and validates string keys from a raw JSON map for deterministic YMap construction.
   (def (extract-json-keys k) ((ks (list k)) (acc (list str))) -> (res/Result (list str) str)
