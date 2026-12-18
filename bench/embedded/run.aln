@@ -5,7 +5,7 @@
 ;;;   2. aarch64-linux --lib --freestanding -O2 (0 undefined libc/GC/pthread symbols)
 ;;;   3. wasm32-unknown-unknown --lib --wasm-embedded --wasm-max-pages 1 -O2 (1 page / 64 KiB RAM)
 ;;;   4. wasm32-unknown-unknown --lib --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-strip -O2
-;;; Runs live ABBA parity-checked shootouts vs Clang -O3/-Oz and Rust no_std -O3,
+;;; Runs live 7-round rotated parity-checked shootouts vs Clang -O3/-Oz and Rust no_std -O3,
 ;;; writes bench/embedded/results.json, and refreshes docs/assets/bench/embedded-*.svg.
 ;;; Usage: ./build/alien-run bench/embedded/run.aln
 
@@ -81,6 +81,13 @@
 (def- json-escape ((x str)) -> str
   (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
 
+;; Compile one matched per-kernel Clang Wasm32 module exporting only the specified C benchmark functions.
+(def- compile-clang-wasm-mod ((work str) (name str) (opt str) (exports (list str))) -> str (!io !exec)
+  (let* ((out (cat work "/c_" name "_" opt ".wasm"))
+         (base (list "clang" "--target=wasm32-unknown-unknown" (cat "-" opt) "-nostdlib" "-Wl,--no-entry" "-Wl,--strip-all"))
+         (cmd (append (append base exports) (list "bench/embedded/c_kernels.c" "-o" out))))
+    (run-ok cmd)))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "./build/alien") "./build/alien" (error "missing ./build/alien")))
          (work (s/trim (run-ok '("mktemp" "-d" "/tmp/alien-bench-emb.XXXXXX"))))
@@ -109,6 +116,14 @@
                       "bench/embedded/c_kernels.c" "-o" (cat work "/c_kernels_O3.wasm"))))
          (_ (run-ok (list "clang" "--target=wasm32-unknown-unknown" "-Oz" "-nostdlib" "-Wl,--no-entry" "-Wl,--export-all" "-Wl,--strip-all"
                       "bench/embedded/c_kernels.c" "-o" (cat work "/c_kernels_Oz.wasm"))))
+         (_ (compile-clang-wasm-mod work "dsp_signal" "O3" '("-Wl,--export=c_dsp_ring_fold")))
+         (_ (compile-clang-wasm-mod work "dsp_signal" "Oz" '("-Wl,--export=c_dsp_ring_fold")))
+         (_ (compile-clang-wasm-mod work "interlock_fsm" "O3" '("-Wl,--export=c_interlock_step")))
+         (_ (compile-clang-wasm-mod work "interlock_fsm" "Oz" '("-Wl,--export=c_interlock_step")))
+         (_ (compile-clang-wasm-mod work "crc8_frame" "O3" '("-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr")))
+         (_ (compile-clang-wasm-mod work "crc8_frame" "Oz" '("-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr")))
+         (_ (compile-clang-wasm-mod work "power_budget" "O3" '("-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
+         (_ (compile-clang-wasm-mod work "power_budget" "Oz" '("-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
          (wasm-json (s/trim (run-ok (list "node" "bench/embedded/bench_wasm.mjs" work))))
          (full-json (cat "{\n"
                          "  \"schema\": \"alien-embedded-bench/1\",\n"

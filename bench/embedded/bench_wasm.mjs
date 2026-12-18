@@ -131,10 +131,27 @@ const benchmarks = [
   ),
 ];
 
+const cPerModO3 = {
+  dsp_signal: inspectWasm(`${W}/c_dsp_signal_O3.wasm`),
+  interlock_fsm: inspectWasm(`${W}/c_interlock_fsm_O3.wasm`),
+  crc8_frame: inspectWasm(`${W}/c_crc8_frame_O3.wasm`),
+  power_budget: inspectWasm(`${W}/c_power_budget_O3.wasm`),
+};
+const cPerModOz = {
+  dsp_signal: inspectWasm(`${W}/c_dsp_signal_Oz.wasm`),
+  interlock_fsm: inspectWasm(`${W}/c_interlock_fsm_Oz.wasm`),
+  crc8_frame: inspectWasm(`${W}/c_crc8_frame_Oz.wasm`),
+  power_budget: inspectWasm(`${W}/c_power_budget_Oz.wasm`),
+};
+
 const modules = Object.entries(emb).map(([name, m]) => ({
   name,
   raw_bytes: m.raw_bytes,
   gz9_bytes: m.gz9_bytes,
+  clang_o3_raw_bytes: cPerModO3[name].raw_bytes,
+  clang_o3_gz9_bytes: cPerModO3[name].gz9_bytes,
+  clang_oz_raw_bytes: cPerModOz[name].raw_bytes,
+  clang_oz_gz9_bytes: cPerModOz[name].gz9_bytes,
   pages: m.pages,
   ram_kib: m.pages * 64,
   imports: m.imports,
