@@ -710,7 +710,7 @@
 (def- xav-fp-vex-wr-op-p ((map-sel i64) (op i64)) -> bool
   (or (and (fx= map-sel 1)
            (or (fx= op 17) (fx= op 19) (fx= op 23) (fx= op 41) (fx= op 43)
-               (fx= op 126) (fx= op 127) (fx= op 174) (fx= op 214) (fx= op 231)))
+               (fx= op 126) (fx= op 127) (fx= op 145) (fx= op 174) (fx= op 214) (fx= op 231)))
       (and (fx= map-sel 2)
            (or (fx= op 46) (fx= op 47) (fx= op 138) (fx= op 139) (fx= op 142)
                (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 37))
@@ -751,6 +751,10 @@
                   (has-imm (or (fx= map-sel 3) (and (fx= map-sel 1) (xav-fp-vex-m1-imm8-p op))))
                   (p-end (if (and (fx>= p-imm 0) has-imm) (fx+ p-imm 1) p-imm))
                   (fpx (cond
+                         ((and (fx= map-sel 1)
+                               (or (and (fx>= op 144) (fx<= op 147)) (fx= op 152) (fx= op 153)
+                                   (fx= op 65) (fx= op 66) (and (fx>= op 68) (fx<= op 71)) (fx= op 74) (fx= op 75)))
+                          'avx512)
                          ((and (fx= map-sel 2) (xav-fp-fma3-op-p op)) 'fma)
                          ((or (and (fx= map-sel 2) (fx= op 19)) (and (fx= map-sel 3) (fx= op 29))) 'f16c)
                          ((or vex-l (not (xav-fp-vex-bmi-op-p map-sel op))) 'avx2)

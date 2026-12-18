@@ -274,10 +274,40 @@
 (def- xa-r4x-vptest-yy (acc a b) (xa-r4x-vex acc 2 0 1 0 23 a b -1))
 
 ;; Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
-;; Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
-;; aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
+;; Dispatches to a 64B-aligned 256B/iter 4x-ZMM AVX-512BW path when `rt_has_avx512vl_dq != 0`; otherwise falls through
+;; to the 256B/iter 8x-YMM AVX2 path (zero-peel aligned entry, head 32B, aligned 256B loop, straight-line tail).
+(def- xa-r4x-eq-bytes-avx512-ir ()
+  (xa-asm nil (align16) (label "rt_w1x_eq_bytes_avx_val")
+    (mov-rrip 10 "rt_has_avx512vl_dq") (test-rr 10 10) (jcc "e" 10)
+    (vmovdqu64-zm 0 7 0) (vmovdqu64-zm 1 6 0) (vpcmpeqb-kzz 0 1) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5)
+    (cmp-ri 2 64) (jcc "e" 6) (cmp-ri 2 128) (jcc "a" 11)
+    (mov-rr 8 7) (add-rr 8 2) (sub-ri 8 64) (mov-rr 9 6) (add-rr 9 2) (sub-ri 9 64)
+    (vmovdqu64-zm 0 8 0) (vmovdqu64-zm 1 9 0) (vpcmpeqb-kzz 0 1) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5) (jmp 6)
+    (label 11) (mov-rr 1 7) (and-ri 1 63) (mov-ri 10 64) (sub-rr 10 1) (add-rr 7 10) (add-rr 6 10) (sub-rr 2 10)
+    (vpxorq-zzz 5 5 5) (cmp-ri 2 256) (jcc "b" 13)
+    (label 12) (vmovdqu64-zm 0 7 0) (vmovdqu64-zm 1 6 0) (vpxorq-zzz 0 0 1)
+    (vmovdqu64-zm 2 7 64) (vmovdqu64-zm 3 6 64) (vpxorq-zzz 2 2 3) (vporq-zzz 0 0 2)
+    (vmovdqu64-zm 2 7 128) (vmovdqu64-zm 3 6 128) (vpxorq-zzz 2 2 3) (vporq-zzz 0 0 2)
+    (vmovdqu64-zm 2 7 192) (vmovdqu64-zm 3 6 192) (vpxorq-zzz 2 2 3) (vporq-zzz 0 0 2)
+    (vpcmpeqb-kzz 0 5) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5)
+    (add-ri 7 256) (add-ri 6 256) (sub-ri 2 256) (cmp-ri 2 256) (jcc "ae" 12)
+    (label 13) (test-rr 2 2) (jcc "e" 6)
+    (mov-rr 8 7) (add-rr 8 2) (sub-ri 8 64) (mov-rr 9 6) (add-rr 9 2) (sub-ri 9 64)
+    (cmp-ri 2 128) (jcc "b" 14)
+    (vmovdqu64-zm 0 7 0) (vmovdqu64-zm 1 6 0) (vpxorq-zzz 0 0 1)
+    (vmovdqu64-zm 2 7 64) (vmovdqu64-zm 3 6 64) (vpxorq-zzz 2 2 3) (vporq-zzz 0 0 2)
+    (vpcmpeqb-kzz 0 5) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5)
+    (add-ri 7 128) (add-ri 6 128) (sub-ri 2 128)
+    (label 14) (cmp-ri 2 64) (jcc "b" 15)
+    (vmovdqu64-zm 0 7 0) (vmovdqu64-zm 1 6 0) (vpcmpeqb-kzz 0 1) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5)
+    (sub-ri 2 64)
+    (label 15) (test-rr 2 2) (jcc "e" 6)
+    (vmovdqu64-zm 0 8 0) (vmovdqu64-zm 1 9 0) (vpcmpeqb-kzz 0 1) (kmovq-rk 0) (cmp-ri 0 -1) (jcc "ne" 5) (jmp 6)
+    (label 10)))
+
+;; Emit `rt_w1x_eq_bytes_avx_val` combining the AVX-512BW 64B fast path with the 256B/iter AVX2 fallback.
 (def- xa-r4x-eq-bytes-avx-val-ir ()
-  (let* ((a0 (xa-asm nil (align16) (label "rt_w1x_eq_bytes_avx_val") (test-ri 7 31) (jcc "ne" 9)
+  (let* ((a0 (xa-asm (xa-r4x-eq-bytes-avx512-ir) (test-ri 7 31) (jcc "ne" 9)
                (cmp-ri 2 256) (jcc "b" 9) (add-ri 7 128) (add-ri 6 128)))
          (a1 (xa-asm (cons '(191) a0) (label 1) (vmovdqu-ym 1 7 -128)))
          (a2 (xa-asm (xa-crcx-vpxor-ym a1 1 1 6 -128) (vmovdqu-ym 2 7 -96)))

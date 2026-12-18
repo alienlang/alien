@@ -907,6 +907,9 @@
     ((equal op "v.sqrt")      '("l" "op" 1 1 0 0))
     ((equal op "v.min")       '("l" "op" 2 2 0 0))
     ((equal op "v.max")       '("l" "op" 2 2 0 0))
+    ((equal op "v.umin")      '("l" "op" 2 2 0 0))
+    ((equal op "v.umax")      '("l" "op" 2 2 0 0))
+    ((equal op "v.sad")       '("l" "op" 2 2 0 0))
     ((equal op "v.or")        '("l" "op" 2 2 0 0))
     ((equal op "v.and")       '("l" "op" 2 2 0 0))
     ((equal op "v.xor")       '("l" "op" 2 2 0 0))
@@ -1224,7 +1227,7 @@
 (def xa-air-v-vec-type-p (ty) (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
 ;; Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
 (def xa-air-v-typing-w13-op-p (opstr) -> bool
-  (or (equal opstr "v.sdot") (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow")
+  (or (equal opstr "v.sdot") (equal opstr "v.sad") (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow")
       (equal opstr "l.f16.widen") (equal opstr "l.f16.narrow")))
 ;; True when `ty` is exactly the vector type `(vec EL N)`.
 (def- xa-air-v-vec-shape-p (ty (el str) (n i64)) -> bool
@@ -1246,6 +1249,11 @@
                 (and (fx= nargs 3) (xa-air-v-vec-shape-p d0ty "i32" 4) (xa-air-v-vec-shape-p t0 "i32" 4)
                      (or (and (xa-air-v-vec-shape-p t1 "i16" 8) (xa-air-v-vec-shape-p t2 "i16" 8))
                          (and (xa-air-v-vec-shape-p t1 "i8" 16) (xa-air-v-vec-shape-p t2 "i8" 16)))))
+               ((equal opstr "v.sad")
+                (and (fx= nargs 2)
+                     (or (and (xa-air-v-vec-shape-p d0ty "i64" 2) (xa-air-v-vec-shape-p t0 "i8" 16) (xa-air-v-vec-shape-p t1 "i8" 16))
+                         (and (xa-air-v-vec-shape-p d0ty "i64" 4) (xa-air-v-vec-shape-p t0 "i8" 32) (xa-air-v-vec-shape-p t1 "i8" 32))
+                         (and (xa-air-v-vec-shape-p d0ty "i64" 8) (xa-air-v-vec-shape-p t0 "i8" 64) (xa-air-v-vec-shape-p t1 "i8" 64)))))
                ((equal opstr "v.f16.widen")
                 (let ((h (nth 1 args)))
                   (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "f32" 4) (xa-air-v-vec-shape-p t0 "i16" 8)

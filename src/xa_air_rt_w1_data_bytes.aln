@@ -897,6 +897,9 @@
             (let* ((vt (vec i8 16) (vbcast (vec i8 16) target)) (m0 i64 (vmask (veq (vload (vec i8 16) sp p1) vt))))
               ($x14 (!= m0 0) (fix-word (shl (+ p1 (ctz m0)) 3)))
               ($x9 (pos (+ p1 16) cap (+ p1 144))
+                ($x16 (and (>= (- slen pos) 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
+                        (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
+                  "rt_w1x_find_byte_avx" sp pos slen target)
                 ($x15 (> cap slen) cap slen)
                 (while (<= (+ pos 32) cap)
                   (let
@@ -1008,7 +1011,12 @@
                     (while (== 1 1)
                       ($x9 (m (xor (vmask (veq (vload (vec i8 16) sp pos) vsp)) 65535))
                         ($x13 m
-                          (set! pos (+ pos 16))
+                          (progn
+                            (set! pos (+ pos 16))
+                            ($x16
+                              (and (>= (- slen pos) 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
+                                (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
+                              "rt_w1x_skip_ws_avx" sp pos slen))
                           (progn ($x23 pos (ctz m))
                             (let ((b i64 (zext i64 (load i8 sp pos))))
                               (-69 b pos)
@@ -1182,6 +1190,66 @@
     (routine "rt_w1x_json_special_avx" ((sp ptr) ($x7 lo hi)) val
       (impl
         (x86-64
+          (if (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0)
+            (let*
+              ((v32 (vec i8 64) (vbcast (vec i8 64) 32))
+               (v80 (vec i8 64) (vbcast (vec i8 64) 128))
+               (qv (vec i8 64) (vbcast (vec i8 64) 34))
+               (sv (vec i8 64) (vbcast (vec i8 64) 92))
+               (vz (vec i8 64) (vzero (vec i8 64))))
+              (while (<= (+ lo 256) hi)
+                (let*
+                  ((w0 (vec i8 64) (vload (vec i8 64) sp lo))
+                   (w1 (vec i8 64) (vload (vec i8 64) sp (+ lo 64)))
+                   (w2 (vec i8 64) (vload (vec i8 64) sp (+ lo 128)))
+                   (w3 (vec i8 64) (vload (vec i8 64) sp (+ lo 192)))
+                   (c03 (vec i8 64) (vumin (vumin (vxor w0 v80) (vxor w1 v80)) (vumin (vxor w2 v80) (vxor w3 v80))))
+                   (q01 (vec i8 64) (vumin (vumin (vxor w0 qv) (vxor w0 sv)) (vumin (vxor w1 qv) (vxor w1 sv))))
+                   (q23 (vec i8 64) (vumin (vumin (vxor w2 qv) (vxor w2 sv)) (vumin (vxor w3 qv) (vxor w3 sv))))
+                   (mc i64 (vmask (vgt v32 (vxor c03 v80))))
+                   (mq i64 (vmask (veq (vumin q01 q23) vz))))
+                  ($x12 (or mc mq) (break)))
+                ($x23 lo 256))
+              (while (<= (+ lo 64) hi)
+                (let*
+                  ((w (vec i8 64) (vload (vec i8 64) sp lo))
+                   (m i64 (or (vmask (vgt v32 w)) (vmask (veq (vumin (vxor w qv) (vxor w sv)) vz)))))
+                  ($x11 (!= m 0) (vzeroupper) (ret (fix-word (shl (+ lo (ctz m)) 3))))
+                  ($x23 lo 64)))
+              (if (< lo hi)
+                (let*
+                  ((last i64 (- hi 64))
+                   (w (vec i8 64) (vload (vec i8 64) sp last))
+                   (m i64 (shr (or (vmask (vgt v32 w)) (vmask (veq (vumin (vxor w qv) (vxor w sv)) vz))) (- lo last))))
+                  ($x11 (!= m 0) (vzeroupper) (ret (fix-word (shl (+ lo (ctz m)) 3))))))
+              (vzeroupper)
+              (ret (fix-word (shl hi 3)))))
+          (let*
+            (($x2 z (and lo 0) c32 (or 32 z) c34 (or 34 z) c92 (or 92 z))
+             (v32 (vec i8 32) (vbcast (vec i8 32) c32))
+             (qv (vec i8 32) (vbcast (vec i8 32) c34))
+             (sv (vec i8 32) (vbcast (vec i8 32) c92)))
+            (while (<= (+ lo 64) hi)
+              (let*
+                ((w0 (vec i8 32) (vload (vec i8 32) sp lo))
+                 (m0 i64 (vmask (31 w0)))
+                 (w1 (vec i8 32) (vload (vec i8 32) sp (+ lo 32)))
+                 ($x2 m1 (vmask (31 w1)) m ($x20 m0 m1 32)))
+                ($x11 (!= m 0) (vzeroupper) (ret (fix-word (shl (+ lo (ctz m)) 3)))))
+              ($x23 lo 64))
+            (if (<= (+ lo 32) hi)
+              (let* ((w (vec i8 32) (vload (vec i8 32) sp lo)) (m i64 (vmask (31 w))))
+                ($x11 (!= m 0) (vzeroupper) (ret (fix-word (shl (+ lo (ctz m)) 3))))
+                ($x23 lo 32)))
+            (if (< lo hi)
+              (let*
+                ((last i64 (- hi 32))
+                 (w (vec i8 32) (vload (vec i8 32) sp last))
+                 (m i64 (shr (vmask (31 w)) (- lo last))))
+                ($x11 (!= m 0) (vzeroupper) (ret (fix-word (shl (+ lo (ctz m)) 3))))))
+            (vzeroupper)
+            (ret (fix-word (shl hi 3)))))
+        (windows
           (let*
             (($x2 z (and lo 0) c32 (or 32 z) c34 (or 34 z) c92 (or 92 z))
              (v32 (vec i8 32) (vbcast (vec i8 32) c32))
