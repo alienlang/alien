@@ -1,0 +1,297 @@
+#!/usr/bin/env alien-run
+;;; Regression tests for Wave-1 compiler/runtime u8-vec optimizations:
+;;;   1. rt_fbip_bytes_from_tvec in-place freeze (young, old-gen, cnt%8 == 0..7, tail == 0/8/>4096, with-arena, sandbox-2).
+;;;   2. xa-air-sbf-fn AIR-L liveness/alias tracking (dead !u8-vec keeps rt_fbip_bytes_from_tvec, u8-vec-byte-op tracks
+;;;      arg-1 destination without false demotion on live arg-0 op, escaped/shared u8-vec demotes to rt_b_bytes_from_tvec).
+;;;   3. Inline constant-count u8-vec-copy (4/8/16/32) memmove overlap semantics + OOB/negative/short-vec trap checks.
+;;;   4. Sign-bit bounds mask on u8-vec-u{16,32,56}-at and u8-vec-set-u{16,32,56} (valid + OOB trap checks).
+(import sh :as sh)
+(import str :as s)
+
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] u8_vec_fbip_freeze_copy_test: " msg)) 1))
+
+;; Runtime correctness guest compiled at -O1 and -O2 (run normally and under --gc-size 65536).
+(def- guest-src () -> str
+  (cat
+    "(def- fill-seq ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (fill-seq (u8-vec-set v i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))\n"
+    "(def- chk-str ((s str) (n i64) (i i64)) -> bool\n"
+    "  (if (fx>= i n) (fx= (len s) n)\n"
+    "    (if (fx= (byte s i) (fxand (fx+ (fx* i 37) 13) 255)) (chk-str s n (fx+ i 1)) nil)))\n"
+    "(def- freeze-once ((cap i64) (cnt i64)) -> str\n"
+    "  (let (((v !u8-vec) (fill-seq (u8-vec-make cap 0) 0 cnt)))\n"
+    "    (bytes-from-tvec v 0 cnt)))\n"
+    "(def- churn ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (len (str (fx* k 17)))))))\n"
+    "(def- freeze-old ((cap i64) (cnt i64)) -> str\n"
+    "  (let* (((v !u8-vec) (fill-seq (u8-vec-make cap 0) 0 cnt))\n"
+    "         (_c (churn 3000 0)))\n"
+    "    (bytes-from-tvec v 0 cnt)))\n"
+    "(def- test-freeze-sizes ((sizes (list (pair i64 i64)))) -> bool\n"
+    "  (if (null sizes) t\n"
+    "    (let* ((p (car sizes)) (cap (car p)) (cnt (cdr p))\n"
+    "           (s1 (freeze-once cap cnt)) (s2 (freeze-old cap cnt)) (_c (churn 400 0)))\n"
+    "      (and (chk-str s1 cnt 0) (chk-str s2 cnt 0) (equal s1 s2) (test-freeze-sizes (cdr sizes))))))\n"
+    "(def- test-arena () -> bool\n"
+    "  (let ((s (with-arena (let (((v !u8-vec) (fill-seq (u8-vec-make 512 0) 0 137))) (bytes-from-tvec v 0 137)))))\n"
+    "    (chk-str s 137 0)))\n"
+    "(def- test-shared-demote () -> bool\n"
+    "  (let* ((v (fill-seq (u8-vec-make 128 0) 0 96))\n"
+    "         (s (bytes-from-tvec v 0 64))\n"
+    "         (_c (churn 400 0)))\n"
+    "    (and (chk-str s 64 0) (fx= (u8-vec-len v) 128) (fx= (u8-vec-ref v 95) (fxand (fx+ (fx* 95 37) 13) 255)))))\n"
+    "(def- make-iota ((n i64) (i i64) (v !u8-vec)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (make-iota n (fx+ i 1) (u8-vec-set v i (fxand i 255)))))\n"
+    "(def- chk-range ((v u8-vec) (off i64) (src-base i64) (k i64) (i i64)) -> bool\n"
+    "  (if (fx>= i k) t\n"
+    "    (if (fx= (u8-vec-ref v (fx+ off i)) (fxand (fx+ src-base i) 255))\n"
+    "      (chk-range v off src-base k (fx+ i 1)) nil)))\n"
+    "(def- test-copy-overlap () -> bool\n"
+    "  (let* ((f4 (u8-vec-copy (make-iota 64 0 (u8-vec-make 64 0)) 12 (make-iota 64 0 (u8-vec-make 64 0)) 10 4))\n"
+    "         ((s4 !u8-vec) (make-iota 64 0 (u8-vec-make 64 0)))\n"
+    "         ((s4f !u8-vec) (u8-vec-copy s4 12 s4 10 4))\n"
+    "         ((s4b !u8-vec) (u8-vec-copy (make-iota 64 0 (u8-vec-make 64 0)) 8 (make-iota 64 0 (u8-vec-make 64 0)) 10 4))\n"
+    "         ((s8 !u8-vec) (make-iota 64 0 (u8-vec-make 64 0)))\n"
+    "         ((s8f !u8-vec) (u8-vec-copy s8 13 s8 10 8))\n"
+    "         ((s8b0 !u8-vec) (make-iota 64 0 (u8-vec-make 64 0)))\n"
+    "         ((s8b !u8-vec) (u8-vec-copy s8b0 7 s8b0 10 8))\n"
+    "         ((s16 !u8-vec) (make-iota 96 0 (u8-vec-make 96 0)))\n"
+    "         ((s16f !u8-vec) (u8-vec-copy s16 15 s16 10 16))\n"
+    "         ((s16b0 !u8-vec) (make-iota 96 0 (u8-vec-make 96 0)))\n"
+    "         ((s16b !u8-vec) (u8-vec-copy s16b0 5 s16b0 10 16))\n"
+    "         ((s32 !u8-vec) (make-iota 128 0 (u8-vec-make 128 0)))\n"
+    "         ((s32f !u8-vec) (u8-vec-copy s32 23 s32 10 32))\n"
+    "         ((s32b0 !u8-vec) (make-iota 128 0 (u8-vec-make 128 0)))\n"
+    "         ((s32b !u8-vec) (u8-vec-copy s32b0 3 s32b0 10 32)))\n"
+    "    (and (chk-range f4 12 10 4 0) (chk-range s4f 12 10 4 0) (chk-range s4b 8 10 4 0)\n"
+    "         (chk-range s8f 13 10 8 0) (chk-range s8b 7 10 8 0)\n"
+    "         (chk-range s16f 15 10 16 0) (chk-range s16b 5 10 16 0)\n"
+    "         (chk-range s32f 23 10 32 0) (chk-range s32b 3 10 32 0))))\n"
+    "(def- traps? ((th (fn () i64))) -> bool !try\n"
+    "  (let ((r (xa-try th))) (eq (at r 0) 'err)))\n"
+    "(def- test-bounds-traps () -> bool !try\n"
+    "  (let ((v10 (u8-vec-make 10 1)) (v3 (u8-vec-make 3 1)) (big (fxshl 1 58)))\n"
+    "    (and (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v10 -1 v10 0 4))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v10 0 v10 -1 8))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v10 7 v10 0 4))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v3 0 v3 0 4))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v10 big v10 0 16))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-copy v10 0 v10 0 32))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-u16-at v10 -1)))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-u16-at v10 9)))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-u32-at v3 0)))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-u56-at v10 4)))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-set-u32 v10 7 42))))\n"
+    "         (traps? (lambda () -> i64 (u8-vec-len (u8-vec-set-u56 v10 -1 42))))\n"
+    "         (let* (((w !u8-vec) (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 (u8-vec-make 16 0) 0 4660) 2 305419896) 6 12345678901234)))\n"
+    "           (and (fx= (u8-vec-u16-at w 0) 4660) (fx= (u8-vec-u32-at w 2) 305419896) (fx= (u8-vec-u56-at w 6) 12345678901234))))))\n"
+    "(def main () -> str !try\n"
+    "  (let ((sizes (list (cons 16 8) (cons 24 16) (cons 24 17) (cons 24 18) (cons 24 19) (cons 24 20) (cons 24 21) (cons 24 22) (cons 24 23)\n"
+    "                     (cons 64 56) (cons 4200 64) (cons 65536 32768) (cons 131072 131072))))\n"
+    "    (if (and (test-freeze-sizes sizes) (test-arena) (test-shared-demote) (test-copy-overlap) (test-bounds-traps))\n"
+    "      \"U8_FBIP_FREEZE_COPY_OK\" \"U8_FBIP_FREEZE_COPY_FAIL\")))\n"))
+
+;; AIR-L liveness probe verifying xa-air-sbf-alias-ops operand indices, inline affine u8-vec-copy, and affine demotion.
+(def- airl-src () -> str
+  (cat
+    "(def test-dead-freeze () -> str\n"
+    "  (let* (((v !u8-vec) (u8-vec-make 64 65)) ((w !u8-vec) (u8-vec-set v 0 66))) (bytes-from-tvec w 0 32)))\n"
+    "(def test-copy-freeze ((src u8-vec)) -> str\n"
+    "  (let* (((v !u8-vec) (u8-vec-make 64 65)) ((w !u8-vec) (u8-vec-copy v 0 src 0 16))) (bytes-from-tvec w 0 32)))\n"
+    "(def test-byteop-freeze ((op i64) (a u8-vec) (b u8-vec)) -> (values str i64)\n"
+    "  (let* (((v !u8-vec) (u8-vec-make 64 65)) ((w !u8-vec) (u8-vec-byte-op op v 0 a 0 b 0 64)) (s (bytes-from-tvec w 0 32)))\n"
+    "    (values s (fx+ op 1))))\n"
+    "(def test-affine-demote ((src u8-vec)) -> (values str i64)\n"
+    "  (let* (((v !u8-vec) (u8-vec-make 64 65))\n"
+    "         ((w !u8-vec) (u8-vec-copy v 0 src 0 16))\n"
+    "         (k w)\n"
+    "         (s (bytes-from-tvec k 0 32)))\n"
+    "    (values s (u8-vec-ref k 0))))\n"
+    "(def test-shared-demote ((v u8-vec)) -> (values str i64)\n"
+    "  (let ((s (bytes-from-tvec v 0 32))) (values s (u8-vec-len v))))\n"))
+
+;; Sandbox mode 2 guest verifying O(N) linear fuel/memory across 1500 mutations of a 32 KiB !u8-vec + safe freeze.
+(def- sb2-src () -> str
+  (cat
+    "(def- sb2-loop ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((o (fxand (fx* i 16) 16383))\n"
+    "           ((v1 !u8-vec) (u8-vec-set-u32 v o 1094861636))\n"
+    "           ((v2 !u8-vec) (u8-vec-copy v1 (fx+ o 16384) v1 o 16)))\n"
+    "      (sb2-loop (u8-vec-set v2 (fx+ o 16384) 90) (fx+ i 1) n))))\n"
+    "(def main () -> str\n"
+    "  (let* ((src (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 8192) 65) 1 8191)))\n"
+    "         ((v0 !u8-vec) (u8-vec-make 32896 0))\n"
+    "         ((v1 !u8-vec) (u8-vec-copy-str v0 0 src))\n"
+    "         ((v2 !u8-vec) (u8-vec-fill v1 8192 256 66))\n"
+    "         ((v3 !u8-vec) (sb2-loop v2 0 1500))\n"
+    "         (b16384 (u8-vec-ref v3 16384))\n"
+    "         (out (bytes-from-tvec v3 0 8192)))\n"
+    "    (if (and (fx= (len out) 8192) (fx= (byte out 0) 68) (fx= b16384 90)) \"SB2_OK\" \"SB2_FAIL\")))\n"))
+
+;; Host-side >256 MiB sparse mmap Zstd probe verifying 64-bit lims, 40B u56 trailer, >128 MiB Huffman wide fallback,
+;; and >= 2^28 formatted-dictionary repeat offsets (can-enter-leaf? false -> seq-u8-exit-full scalar fallback).
+(def- wide-zstd-src () -> str
+  (cat
+    "(import zstd :as z)\n"
+    "(import result :as res)\n"
+    "(def main ((path str) (dpath str)) -> str (!fs-ro)\n"
+    "  (let* ((buf (mmap-file path))\n"
+    "         (ok1 (match (z/decompress-stream-budget buf 131072 8388608 100000 16 8)\n"
+    "                ((res/Ok out)\n"
+    "                 (and (fx= (len out) 32768) (fx= (byte out 0) 97) (fx= (byte out 32767) 97)))\n"
+    "                (_ nil)))\n"
+    "         (dbuf (mmap-file dpath))\n"
+    "         ;; 1-block frame using formatted dictionary repeat offsets r1=2^28, r2=2^28+1, r3=2^28+2 -> \"aCDEbFGH\".\n"
+    "         (dframe (cat (bytes-u32 4247762216) (bytes-byte 35) (bytes-u32 1) (bytes-byte 8)\n"
+    "                      (bytes-byte 77) (bytes-byte 0) (bytes-byte 0)\n"
+    "                      (bytes-byte 16) \"ab\" (bytes-byte 2) (bytes-byte 84)\n"
+    "                      (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))\n"
+    "         (ok2 (match (z/prepare-dict dbuf)\n"
+    "                ((res/Ok pd)\n"
+    "                 (match (z/decompress-prepared-dict dframe pd 1024 536870912)\n"
+    "                   ((res/Ok s) (equal s \"aCDEbFGH\"))\n"
+    "                   (_ nil)))\n"
+    "                (_ nil))))\n"
+    "    (if (and ok1 ok2) \"WIDE_256M_OK\" \"WIDE_256M_BAD\")))\n"))
+
+;; Builds a sparse 256 MiB + compressed Zstd frame (4-stream Huffman + sequences) and a 256 MiB+16B formatted dict.
+(def- build-sparse-256m ((py-bin str) (zstd-bin str) (path str) (dpath str)) -> bool (!fs !exec !try)
+  (let* ((py (cat "import subprocess, sys\n"
+                  "zbin, p, dp = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                  "raw = bytes(97 + ((i * 7 + (i >> 3)) & 7) for i in range(32768))\n"
+                  "z = subprocess.check_output([zbin, '-1', '-c', '--no-check'], input=raw)\n"
+                  "with open(p, 'wb') as f:\n"
+                  "    f.write((0x184D2A50).to_bytes(4, 'little'))\n"
+                  "    f.write((268435456).to_bytes(4, 'little'))\n"
+                  "    f.seek(8 + 268435456)\n"
+                  "    f.write(z)\n"
+                  "r1, r2, r3 = 1 << 28, (1 << 28) + 1, (1 << 28) + 2\n"
+                  "clen = (1 << 28) + 16\n"
+                  "hdr = ((0xEC30A437).to_bytes(4, 'little') + (1).to_bytes(4, 'little')\n"
+                  "       + bytes([129, 0x11, 0xf0, 0x03, 0xf0, 0x03, 0xf0, 0x03])\n"
+                  "       + r1.to_bytes(4, 'little') + r2.to_bytes(4, 'little') + r3.to_bytes(4, 'little'))\n"
+                  "with open(dp, 'wb') as f:\n"
+                  "    f.write(hdr)\n"
+                  "    f.seek(len(hdr) + 17); f.write(b'CDE')\n"
+                  "    f.seek(len(hdr) + 21); f.write(b'FGH')\n"
+                  "    f.seek(len(hdr) + clen - 1); f.write(b'Z')\n"))
+         (r (sh/exec-cmd (list py-bin "-c" py zstd-bin path dpath) "")))
+    (fx= (at r 0) 0)))
+
+;; Extract body of `(func <name> ...)` up to next `(func ` in AIR-L text.
+(def- fn-body ((airl str) (name str)) -> str
+  (let ((p (string-find airl (cat "(func " name " ") 0)))
+    (if (fx< p 0) ""
+      (let ((q (string-find airl "\n  (func " (fx+ p 6))))
+        (sub airl p (if (fx< q 0) (len airl) q))))))
+
+;; Optional AArch64 runtime verification under qemu-aarch64: returns 1 if run & passed, 0 if skipped, -1 on fail.
+(def- run-a64-check ((alien str) (gsrc str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let ((q (sh/which "qemu-aarch64")))
+    (if (or (null q) (fx= (len q) 0))
+      (progn (print "[SKIP] u8_vec_fbip_freeze_copy_test: qemu-aarch64 not found (AArch64 guest check skipped)") 0)
+      (let* ((ba (sh/path-join dir "guest_a64"))
+             (ca (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" gsrc "--bin" ba) ""))
+             (ra (if (fx= (at ca 0) 0) (sh/exec-cmd (list q ba "--call" "main") "") ca)))
+        (if (and (fx= (at ra 0) 0) (fx>= (string-find (at ra 1) "U8_FBIP_FREEZE_COPY_OK" 0) 0))
+          1
+          (progn (print-err (cat "[FAIL] AArch64 guest failed: " (at ra 1) (at ra 2))) -1))))))
+
+;; Runs the >256 MiB sparse-mmap Zstd wide-fallback check when system `zstd` and `python3` are installed.
+;; Returns 1 if run & passed, 0 if skipped, -1 on failure.
+(def- run-wide-zstd-check ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let ((zc (sh/which "zstd"))
+        (py (sh/which "python3")))
+    (cond
+      ((and (or (null zc) (fx= (len zc) 0)) (or (null py) (fx= (len py) 0)))
+       (progn (print "[SKIP] u8_vec_fbip_freeze_copy_test: zstd and python3 not found (>256M Zstd wide check skipped)") 0))
+      ((or (null zc) (fx= (len zc) 0))
+       (progn (print "[SKIP] u8_vec_fbip_freeze_copy_test: zstd CLI not found (>256M Zstd wide check skipped)") 0))
+      ((or (null py) (fx= (len py) 0))
+       (progn (print "[SKIP] u8_vec_fbip_freeze_copy_test: python3 not found (>256M Zstd wide check skipped)") 0))
+      (else
+       (let* ((wsrc (sh/path-join dir "wide_zstd.aln"))
+              (wbin (sh/path-join dir "wide_zstd"))
+              (wdat (sh/path-join dir "wide_256m.zst"))
+              (wdict (sh/path-join dir "wide_256m.dict"))
+              (_w (sh/write-atomic wsrc (wide-zstd-src) 420))
+              (ok-dat (build-sparse-256m py zc wdat wdict))
+              (cw (if ok-dat (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" wsrc "--bin" wbin) "") (vec 1 "" "sparse failed")))
+              (rw (if (fx= (at cw 0) 0) (sh/exec-cmd (list wbin "--call" "main" "--args" (cat "(\"" wdat "\" \"" wdict "\")")) "") cw)))
+         (if (and (fx= (at rw 0) 0) (fx>= (string-find (at rw 1) "WIDE_256M_OK" 0) 0))
+           1
+           (progn (print-err (cat "[FAIL] >256 MiB sparse mmap Zstd check failed: " (at rw 1) (at rw 2))) -1)))))))
+
+;; Verify all AIR-L selection and demotion invariants (dead freeze, inline copy, byte-op alias, affine & shared demote).
+(def- check-airl ((airl str)) -> i64 (!io)
+  (let ((b-dead (fn-body airl "test-dead-freeze"))
+        (b-copy (fn-body airl "test-copy-freeze"))
+        (b-bop (fn-body airl "test-byteop-freeze"))
+        (b-aff (fn-body airl "test-affine-demote"))
+        (b-shr (fn-body airl "test-shared-demote")))
+    (cond
+      ((fx< (string-find b-dead "rt_fbip_bytes_from_tvec" 0) 0)
+       (fail "dead !u8-vec freeze did not keep rt_fbip_bytes_from_tvec"))
+      ((or (fx< (string-find b-copy "rt_fbip_bytes_from_tvec" 0) 0)
+           (fx>= (string-find b-copy "rt_b_u8_vec_copy" 0) 0))
+       (fail "affine u8-vec-copy freeze failed to inline copy or keep rt_fbip_bytes_from_tvec"))
+      ((fx< (string-find b-bop "rt_fbip_bytes_from_tvec" 0) 0)
+       (fail "u8-vec-byte-op arg-1 destination freeze falsely demoted"))
+      ((or (fx>= (string-find b-aff "rt_fbip_bytes_from_tvec" 0) 0)
+           (fx< (string-find b-aff "rt_b_bytes_from_tvec" 0) 0))
+       (fail "live-aliased affine !u8-vec freeze did not demote to rt_b_bytes_from_tvec"))
+      ((or (fx>= (string-find b-shr "rt_fbip_bytes_from_tvec" 0) 0)
+           (fx< (string-find b-shr "rt_b_bytes_from_tvec" 0) 0))
+       (fail "shared u8-vec freeze did not demote to rt_b_bytes_from_tvec"))
+      (else 0))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien (sh/abs-path "build/alien")))
+    (if (not (sh/exec-p alien))
+      (fail "build/alien not found")
+      (sh/with-temp-dir "u8-fbip-copy"
+        (lambda ((dir str))
+          (let* ((gsrc (sh/path-join dir "guest.aln"))
+                 (asrc (sh/path-join dir "airl.aln"))
+                 (ssrc (sh/path-join dir "sb2.aln"))
+                 (b1 (sh/path-join dir "guest_o1"))
+                 (b2 (sh/path-join dir "guest_o2"))
+                 (aout (sh/path-join dir "airl.txt"))
+                 (_w1 (sh/write-atomic gsrc (guest-src) 420))
+                 (_w2 (sh/write-atomic asrc (airl-src) 420))
+                 (_w3 (sh/write-atomic ssrc (sb2-src) 420))
+                 (c1 (sh/exec-cmd (list alien "-O1" "--file" gsrc "--bin" b1) ""))
+                 (c2 (sh/exec-cmd (list alien "-O2" "--file" gsrc "--bin" b2) ""))
+                 (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") c1))
+                 (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") c2))
+                 (r2g (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "main") "") c2))
+                 (ca (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" asrc "--out" aout) ""))
+                 (airl (sh/read-file-or aout ""))
+                 (rsb (sh/exec-cmd (list alien "--sandbox" "--max-bytes" "1048576" "--max-steps" "50000"
+                                         "--jit-aln" ssrc "--run" "main") "")))
+            (cond
+              ((not (and (fx= (at r1 0) 0) (fx>= (string-find (at r1 1) "U8_FBIP_FREEZE_COPY_OK" 0) 0)))
+               (fail (cat "-O1 guest failed: " (at r1 1) (at r1 2))))
+              ((not (and (fx= (at r2 0) 0) (fx>= (string-find (at r2 1) "U8_FBIP_FREEZE_COPY_OK" 0) 0)))
+               (fail (cat "-O2 guest failed: " (at r2 1) (at r2 2))))
+              ((not (and (fx= (at r2g 0) 0) (fx>= (string-find (at r2g 1) "U8_FBIP_FREEZE_COPY_OK" 0) 0)))
+               (fail (cat "-O2 GC64K guest failed: " (at r2g 1) (at r2g 2))))
+              ((not (fx= (at ca 0) 0))
+               (fail (cat "--emit-air-l failed: " (at ca 1) (at ca 2))))
+              ((not (fx= (check-airl airl) 0)) 1)
+              ((not (and (fx= (at rsb 0) 0) (fx>= (string-find (at rsb 1) "SB2_OK" 0) 0)))
+               (fail (cat "sandbox mode 2 failed: " (at rsb 1) (at rsb 2))))
+              (else
+               (let ((a64-st (run-a64-check alien gsrc dir))
+                     (wide-st (run-wide-zstd-check alien dir)))
+                 (if (or (fx< a64-st 0) (fx< wide-st 0))
+                   1
+                   (progn
+                     (print (cat "[PASS] u8_vec_fbip_freeze_copy_test (-O1/-O2/GC64K"
+                                 (if (fx= a64-st 1) "/AArch64" "")
+                                 ", AIR-L affine/alias/demote, overlap/OOB, sandbox-2 O(N)"
+                                 (if (fx= wide-st 1) ", >256M Zstd" "")
+                                 ")"))
+                     0)))))))))))

@@ -1,0 +1,159 @@
+;;; Pure-Alien Zstandard decompression worker for head-to-head benchmarking against C libzstd.
+(import zstd :as z)
+(import crypto :as crypto)
+(import result :as r)
+
+;; Inserts x into an ascending small list (<= 5 elements, O(1)).
+(def- ins-small ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins-small x (cdr xs)))))
+
+;; Sorts a small list of <= 5 i64 values (O(1)).
+(def- sort-small ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-small (cdr xs) (ins-small (car xs) acc))))
+
+;; Collects medians of 5-element chunks of xs (O(n), tail-recursive).
+(def- chunk-medians ((xs (list i64)) (grp (list i64)) (gn i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs)
+     (if (fx= gn 0) acc (cons (nth (fxshr gn 1) (sort-small grp nil)) acc)))
+    ((fx= gn 5)
+     (chunk-medians xs nil 0 (cons (nth 2 (sort-small grp nil)) acc)))
+    (t (chunk-medians (cdr xs) (cons (car xs) grp) (fx+ gn 1) acc))))
+
+;; 3-way partition of xs around pivot piv (O(n), tail-recursive).
+(def- part3 ((xs (list i64)) (piv i64) (lt (list i64)) (ln i64) (en i64) (gt (list i64)))
+  -> (values (list i64) i64 i64 (list i64))
+  (if (null xs)
+    (values lt ln en gt)
+    (let ((x (car xs)))
+      (cond
+        ((fx< x piv) (part3 (cdr xs) piv (cons x lt) (fx+ ln 1) en gt))
+        ((fx> x piv) (part3 (cdr xs) piv lt ln en (cons x gt)))
+        (t (part3 (cdr xs) piv lt ln (fx+ en 1) gt))))))
+
+;; Deterministic worst-case O(n) BFPRT median-of-medians k-th order statistic (0-indexed).
+(def- select-kth ((xs (list i64)) (n i64) (k i64)) -> i64
+  (if (fx<= n 5)
+    (nth k (sort-small xs nil))
+    (let* ((meds (chunk-medians xs nil 0 nil))
+           (mn (len meds))
+           (piv (select-kth meds mn (fxshr mn 1))))
+      (bind ((lt (list i64)) (ln i64) (en i64) (gt (list i64))) (part3 xs piv nil 0 0 nil)
+        (cond
+          ((fx< k ln) (select-kth lt ln k))
+          ((fx< k (fx+ ln en)) piv)
+          (t (select-kth gt (fx- n (fx+ ln en)) (fx- k (fx+ ln en)))))))))
+
+;; Single-pass O(n) minimum and maximum of a non-empty i64 list.
+(def- minmax-i64 ((xs (list i64)) (mn i64) (mx i64)) -> (pair i64 i64)
+  (if (null xs)
+    (cons mn mx)
+    (let ((x (car xs)))
+      (minmax-i64 (cdr xs) (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
+
+;; Formats a non-negative f64 with two decimal places.
+(def- fmt-f64-2 ((x f64)) -> str
+  (let* ((cents (int (f64+ (f64* x 100.0) 0.5)))
+         (whole (fx/ cents 100))
+         (frac (fxmod cents 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Unpacks a length-prefixed multi-frame corpus (u32le count > 0, followed by count * (u32le len, bytes)) requiring exact EOF.
+(def- parse-chunks ((buf str) (p i64) (left i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((fx<= left 0)
+     (if (fx= p (len buf)) (reverse acc) (error "trailing bytes after declared chunks")))
+    ((fx> (fx+ p 4) (len buf)) (error "truncated chunk header"))
+    (t
+     (let* ((n (bytes-u32-at buf p)) (q (fx+ p 4)) (e (fx+ q n)))
+       (if (or (fx< n 0) (fx> e (len buf))) (error "truncated chunk payload")
+         (parse-chunks buf e (fx- left 1) (cons (cons q e) acc)))))))
+
+;; Decompresses all length-prefixed frames via zero-sub decompress-range and sums decoded lengths.
+(def- run-chunks-range ((buf str) (cs (list (pair i64 i64))) (total i64)) -> i64
+  (if (null cs) total
+    (let ((span (car cs)))
+      (match (z/decompress-range buf (car span) (cdr span) 67108864 8388608)
+        ((r/Ok out) (run-chunks-range buf (cdr cs) (fx+ total (len out))))
+        ((r/Err e) (error (cat "zstd chunk range failed: " e)))))))
+
+;; Decompresses all length-prefixed dictionary frames via zero-sub prepared-dict range decode and sums decoded lengths.
+(def- run-chunks-dict ((buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (total i64)) -> i64
+  (if (null cs) total
+    (let ((span (car cs)))
+      (match (z/decompress-prepared-range buf (car span) (cdr span) dict 67108864 8388608)
+        ((r/Ok out) (run-chunks-dict buf dict (cdr cs) (fx+ total (len out))))
+        ((r/Err e) (error (cat "zstd dict chunk failed: " e)))))))
+
+;; Decompresses all length-prefixed frames once and accumulates decoded bytes into a single strbuf for SHA-256 verification.
+(def- collect-chunks ((buf str) (dict z/Dictionary) (use-dict bool) (cs (list (pair i64 i64))) (acc !strbuf)) -> str
+  (if (null cs) (strbuf-to-str acc)
+    (let* ((span (car cs))
+           (res (if use-dict
+                  (z/decompress-prepared-range buf (car span) (cdr span) dict 67108864 8388608)
+                  (z/decompress-range buf (car span) (cdr span) 67108864 8388608))))
+      (match res
+        ((r/Ok out) (collect-chunks buf dict use-dict (cdr cs) (strbuf-push-str! acc out)))
+        ((r/Err e) (error (cat "zstd collect failed: " e)))))))
+
+;; Executes one timed decompression pass according to mode and returns total decoded bytes.
+(def- run-once ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> i64
+  (cond
+    ((equal mode "single")
+     (match (z/decompress buf)
+       ((r/Ok out) (len out))
+       ((r/Err e) (error (cat "zstd single failed: " e)))))
+    ((equal mode "chunked") (run-chunks-range buf cs 0))
+    ((equal mode "dict") (run-chunks-dict buf dict cs 0))
+    (t (error (cat "unknown mode: " mode)))))
+
+;; Runs n unmeasured warmup iterations so caches and pages are resident.
+(def- warmup-loop ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (left i64) (want i64)) -> i64
+  (if (fx<= left 0) want
+    (let ((got (run-once mode buf dict cs)))
+      (if (not (fx= got want)) (error "warmup decoded length mismatch")
+        (warmup-loop mode buf dict cs (fx- left 1) want)))))
+
+;; Measures n independent iterations and returns the list of monotonic nanosecond durations.
+(def- bench-loop ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (left i64) (want i64)
+                  (acc (list i64))) -> (list i64) (!io)
+  (if (fx<= left 0) acc
+    (let* ((t0 (sys-time-ns))
+           (got (run-once mode buf dict cs))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (not (fx= got want)) (error "timed decoded length mismatch")
+        (bench-loop mode buf dict cs (fx- left 1) want (cons dt acc))))))
+
+;; Computes the canonical decoded output and its SHA-256 digest outside the timed loop.
+(def- verify-output ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> (pair i64 str)
+  (let ((raw (if (equal mode "single")
+               (match (z/decompress buf) ((r/Ok out) out) ((r/Err e) (error e)))
+               (collect-chunks buf dict (equal mode "dict") cs (strbuf-new 65536)))))
+    (cons (len raw) (crypto/sha256-hex raw))))
+
+;; CLI entrypoint: --call main --args '(mode input-path iters warmup dict-path)'
+(def main ((mode str) (input-path str) (iters i64) (warmup i64) (dict-path str)) -> i64 (!io !fs-ro)
+  (if (or (fx<= iters 0) (fx< warmup 0))
+    (error "invalid iters or warmup: require iters >= 1 and warmup >= 0")
+    (let* ((buf (mmap-file input-path))
+           (dict-bytes (if (equal dict-path "-") "" (mmap-file dict-path)))
+           (dict (match (z/prepare-dict dict-bytes) ((r/Ok d) d) ((r/Err e) (error (cat "prepare-dict failed: " e)))))
+           (cs (cond ((equal mode "single") nil)
+                     ((fx< (len buf) 4) (error "truncated chunked input"))
+                     (t (let ((n (bytes-u32-at buf 0)))
+                          (if (fx<= n 0) (error "invalid chunk count: require >= 1")
+                            (parse-chunks buf 4 n nil))))))
+           (v (verify-output mode buf dict cs))
+           (raw-bytes (car v))
+           (digest (cdr v)))
+      (warmup-loop mode buf dict cs warmup raw-bytes)
+      (let* ((ts (bench-loop mode buf dict cs iters raw-bytes nil))
+             (mm (minmax-i64 (cdr ts) (car ts) (car ts)))
+             (mn (car mm))
+             (mx (cdr mm))
+             (med (select-kth ts iters (fxshr iters 1)))
+             (mb-s (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 med))))
+        (print (cat "RESULT impl=alien mode=" mode " raw_bytes=" (str raw-bytes) " comp_bytes=" (str (len buf))
+                    " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
+                    " mb_s=" (fmt-f64-2 mb-s) " sha256=" digest))
+        0))))

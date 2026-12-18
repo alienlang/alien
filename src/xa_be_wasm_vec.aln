@@ -789,7 +789,7 @@
                    ("has-f64v" ("f64_vec" "ext_bytes_f32_dot_batch" "ext_bytes_f32_beam_search") " rt_b_f32_vec_dot_batch rt_b_f32_vec_dot_rows ")
                    ("has-i32v" ("i32_vec" "ext_bytes_f32_dot_batch") nil)
                    ("has-i64v" ("i64_vec" "ext_bytes_f32_beam_search") nil)
-                   ("has-u8v" ("u8_vec") " rt_b_bytes_from_tvec rt_b_fd_pread_u8 ")
+                   ("has-u8v" ("u8_vec") " rt_b_bytes_from_tvec rt_fbip_bytes_from_tvec rt_b_fd_pread_u8 ")
                    ("has-slice" ("slice") nil) ("has-ext-bytes" ("ext_bytes") nil) ("has-mut-bytes" ("mut_bytes") nil)
                    ("has-map" ("_map" "parse_lisp" "wire_dec") " rt_b_make_map ")
                    ("has-vec" ("_vec" "vecx" "parse_lisp" "wire_dec") " rt_b_xa_try rt_wasm_vref1 ")

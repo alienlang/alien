@@ -495,10 +495,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,328 public / 13,206 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **220** Lean 4 proof files prove **10,386 public / 13,306 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
-- **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
+- **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games & mobile ML:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
@@ -715,11 +715,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 156
   - **Total Theorems:** 303
   - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; byte-exact `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value, AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot pin, and full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), with 156/156 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md))
+- **Zstandard RFC 8878 (Extracted + Operational Models):**
+  - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
+  - **Files:** 4
+  - **Public Theorems:** 58
+  - **Total Theorems:** 100
+  - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean 4.36.0 and runs Init-only proofs over all 31 live byte-identical `alien-lean`-extracted production functions from `lib/zstd_fse.aln`, `lib/zstd_huff.aln`, `lib/zstd.aln`, and `lib/zstd_seq.aln` -- `fse-symbol/width/base`, `valid-fse-kind?`, `max-log-for-kind`, `fse-spread-step`, `literal-code`, `match-code`, `pack-len-entry`, `pack-off-entry`, `decorate-entry`, `step-to`, `bits-at`, `pack-tab2-entry`, `huff-gap-valid?`, `window-size`, `skip-frame-in`, `after-block`, `block-max-for-frame`, `validate-block-header`, `validate-frame-params`, `clamp-hint`, `seq-err`, `block-limit`, `resolve-offset-rep/dist`, `next-repeat-c/d`, `charge-work-ok?`, `next-u8-cap`, `can-enter-leaf?`, every one directly proved and backed by single-source production calls across RLE/predefined/compressed FSE and streaming/budgeted APIs -- plus explicitly scoped operational Lean models for FSE state-transition bounds, canonical Huffman rank disjointness & `quad4` u32 pairing, bytewise/chunk-doubling/RLE-broadcast match-copy equivalence, and `seq-u8-leaf` 40-byte trailer disjointness; frozen statement contracts in `ZstdFseHuffContract.txt` & `ZstdSeqFrameContract.txt`, 100% `#print axioms`-audited, and 10/10 target-pinned real-production `.aln` mutant rejections via `test-zstd-mutants.aln`)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **216**
-  - **Public Theorems:** **10,328**
-  - **Total Theorems:** **13,206**
+  - **Files:** **220**
+  - **Public Theorems:** **10,386**
+  - **Total Theorems:** **13,306**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

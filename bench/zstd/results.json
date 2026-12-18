@@ -1,0 +1,371 @@
+{
+  "alien_flags": "-O2 --strict-types",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "191",
+  "iters": 15,
+  "libzstd_library": "/lib64/libzstd.so.1",
+  "libzstd_provenance": "linked shared libzstd (/lib64/libzstd.so.1); C driver wrapper compiled with -O3 -march=native",
+  "libzstd_version": "1.5.5",
+  "load_after": "53.80 74.46 97.56 38/35712 4065083",
+  "load_before": "56.78 75.72 98.21 34/35561 4059719",
+  "rounds": 6,
+  "schema": 1,
+  "status": "wave1-wip",
+  "suite": "zstd",
+  "timing_method": "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)",
+  "warmup": 3,
+  "workloads": [
+    {
+      "alien_mb_s": 1806.3138020967915,
+      "alien_median_ns": 2322024,
+      "alien_samples_ns": [
+        2299251,
+        2332109,
+        2311940,
+        2310217,
+        2390979,
+        2377898
+      ],
+      "alien_vs_alloc_ratio": 0.4319636661808836,
+      "alien_vs_dctx_ratio": 0.4256062814165573,
+      "comp_bytes": 216587,
+      "libzstd_alloc_mb_s": 4181.633650040378,
+      "libzstd_alloc_median_ns": 1003030,
+      "libzstd_alloc_samples_ns": [
+        996676,
+        990797,
+        1010276,
+        1018029,
+        991788,
+        1009385
+      ],
+      "libzstd_dctx_mb_s": 4244.09573111747,
+      "libzstd_dctx_median_ns": 988268,
+      "libzstd_dctx_samples_ns": [
+        984677,
+        990787,
+        977668,
+        989204,
+        988273,
+        988263
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "2038923303bf2bc5ccfef5e9619015968b02b75c4a24b3842a14357f81ef441e",
+      "workload": "source_l3_nocheck"
+    },
+    {
+      "alien_mb_s": 1608.1590712155023,
+      "alien_median_ns": 2608140,
+      "alien_samples_ns": [
+        2605930,
+        2606663,
+        2610177,
+        3691079,
+        2602907,
+        2609617
+      ],
+      "alien_vs_alloc_ratio": 0.4946091850897575,
+      "alien_vs_dctx_ratio": 0.49460190020474365,
+      "comp_bytes": 216591,
+      "libzstd_alloc_mb_s": 3251.373245168642,
+      "libzstd_alloc_median_ns": 1290010,
+      "libzstd_alloc_samples_ns": [
+        1278549,
+        1297668,
+        1325820,
+        1310416,
+        1282353,
+        1264828
+      ],
+      "libzstd_dctx_mb_s": 3251.4211339458957,
+      "libzstd_dctx_median_ns": 1289991,
+      "libzstd_dctx_samples_ns": [
+        1273192,
+        1276196,
+        1485510,
+        1312049,
+        1287773,
+        1292210
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "2038923303bf2bc5ccfef5e9619015968b02b75c4a24b3842a14357f81ef441e",
+      "workload": "source_l3_check"
+    },
+    {
+      "alien_mb_s": 1899.7981214469125,
+      "alien_median_ns": 2207763,
+      "alien_samples_ns": [
+        2177619,
+        2516387,
+        2276616,
+        2231469,
+        2184058,
+        2155145
+      ],
+      "alien_vs_alloc_ratio": 0.37400889497649886,
+      "alien_vs_dctx_ratio": 0.37035542311380343,
+      "comp_bytes": 177693,
+      "libzstd_alloc_mb_s": 5079.553312672651,
+      "libzstd_alloc_median_ns": 825723,
+      "libzstd_alloc_samples_ns": [
+        793882,
+        813331,
+        860342,
+        832970,
+        833331,
+        818477
+      ],
+      "libzstd_dctx_mb_s": 5129.661948714436,
+      "libzstd_dctx_median_ns": 817657,
+      "libzstd_dctx_samples_ns": [
+        813712,
+        803676,
+        1091238,
+        832289,
+        821603,
+        806560
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "2038923303bf2bc5ccfef5e9619015968b02b75c4a24b3842a14357f81ef441e",
+      "workload": "source_l9_nocheck"
+    },
+    {
+      "alien_mb_s": 1243.4261645454753,
+      "alien_median_ns": 3373183,
+      "alien_samples_ns": [
+        3382807,
+        3358882,
+        3357368,
+        3377620,
+        3368747,
+        3436869
+      ],
+      "alien_vs_alloc_ratio": 0.43749479349326736,
+      "alien_vs_dctx_ratio": 0.4340372283389309,
+      "comp_bytes": 333599,
+      "libzstd_alloc_mb_s": 2842.150770794511,
+      "libzstd_alloc_median_ns": 1475750,
+      "libzstd_alloc_samples_ns": [
+        1476306,
+        1475766,
+        1451619,
+        1489245,
+        1456506,
+        1475734
+      ],
+      "libzstd_dctx_mb_s": 2864.791504876418,
+      "libzstd_dctx_median_ns": 1464087,
+      "libzstd_dctx_samples_ns": [
+        1465029,
+        1471809,
+        1452930,
+        1463146,
+        2340443,
+        1447062
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "bfa52b7750b23b87136766e9a958ca06c9bbbfc05e469344f63b2c0edeed500c",
+      "workload": "json_l3_nocheck"
+    },
+    {
+      "alien_mb_s": 442.4816590192726,
+      "alien_median_ns": 9479046,
+      "alien_samples_ns": [
+        9541039,
+        9506417,
+        9439937,
+        9594430,
+        9451675,
+        9367720
+      ],
+      "alien_vs_alloc_ratio": 0.5787025403189309,
+      "alien_vs_dctx_ratio": 0.5737615367622438,
+      "comp_bytes": 907947,
+      "libzstd_alloc_mb_s": 764.60984390256,
+      "libzstd_alloc_median_ns": 5485548,
+      "libzstd_alloc_samples_ns": [
+        5471812,
+        5513214,
+        5499284,
+        5425963,
+        5452643,
+        5516889
+      ],
+      "libzstd_dctx_mb_s": 771.1943563108324,
+      "libzstd_dctx_median_ns": 5438712,
+      "libzstd_dctx_samples_ns": [
+        5444251,
+        5464561,
+        5439113,
+        5420997,
+        5413855,
+        5438311
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "22d72267a14990b509f51cd6ceeb1f52298a68a4b2aa7410e9ccf7522a4e71b8",
+      "workload": "int64_col_l3_nocheck"
+    },
+    {
+      "alien_mb_s": 525.9435387741764,
+      "alien_median_ns": 7974818,
+      "alien_samples_ns": [
+        7965815,
+        7983822,
+        7952565,
+        8058514,
+        7930211,
+        8819996
+      ],
+      "alien_vs_alloc_ratio": 0.39658472456675503,
+      "alien_vs_dctx_ratio": 0.39588213799988914,
+      "comp_bytes": 1662495,
+      "libzstd_alloc_mb_s": 1326.1820392823706,
+      "libzstd_alloc_median_ns": 3162691,
+      "libzstd_alloc_samples_ns": [
+        3238271,
+        3160252,
+        3165131,
+        3174994,
+        3154195,
+        3158651
+      ],
+      "libzstd_dctx_mb_s": 1328.5356632441035,
+      "libzstd_dctx_median_ns": 3157088,
+      "libzstd_dctx_samples_ns": [
+        3159462,
+        3152341,
+        3194625,
+        3154714,
+        3153873,
+        3183538
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "b0ae1f05e1bcf8b419e64deeda5aeb9afcb6d9306d874b0b51da4aae40eb191f",
+      "workload": "huff_heavy_l1_nocheck"
+    },
+    {
+      "alien_mb_s": 4398.453836360853,
+      "alien_median_ns": 953586,
+      "alien_samples_ns": [
+        951347,
+        952530,
+        958478,
+        962034,
+        950586,
+        954643
+      ],
+      "alien_vs_alloc_ratio": 0.3371463087755064,
+      "alien_vs_dctx_ratio": 0.3388367698351276,
+      "comp_bytes": 34740,
+      "libzstd_alloc_mb_s": 13046.127814169917,
+      "libzstd_alloc_median_ns": 321498,
+      "libzstd_alloc_samples_ns": [
+        315953,
+        314633,
+        321123,
+        342625,
+        333521,
+        321873
+      ],
+      "libzstd_dctx_mb_s": 12981.040512518957,
+      "libzstd_dctx_median_ns": 323110,
+      "libzstd_dctx_samples_ns": [
+        312810,
+        314823,
+        328453,
+        324417,
+        333571,
+        321803
+      ],
+      "mode": "single",
+      "raw_bytes": 4194304,
+      "sha256": "d274af4156849bdd9310f09f9f4cf64f9c52eb7c70ec5efe8fb99611f5557d56",
+      "workload": "match_heavy_l3_nocheck"
+    },
+    {
+      "alien_mb_s": 998.6193195738294,
+      "alien_median_ns": 4200103,
+      "alien_samples_ns": [
+        4196449,
+        4209557,
+        4175207,
+        4248917,
+        4203429,
+        4196778
+      ],
+      "alien_vs_alloc_ratio": 0.399039023566803,
+      "alien_vs_dctx_ratio": 0.39673574671859235,
+      "comp_bytes": 364600,
+      "libzstd_alloc_mb_s": 2502.5605532203067,
+      "libzstd_alloc_median_ns": 1676005,
+      "libzstd_alloc_samples_ns": [
+        1660993,
+        1679690,
+        1686021,
+        1667752,
+        1694344,
+        1672320
+      ],
+      "libzstd_dctx_mb_s": 2517.089341793437,
+      "libzstd_dctx_median_ns": 1666331,
+      "libzstd_dctx_samples_ns": [
+        1642465,
+        1665329,
+        1677077,
+        1667333,
+        1660682,
+        1668153
+      ],
+      "mode": "chunked",
+      "raw_bytes": 4194304,
+      "sha256": "2038923303bf2bc5ccfef5e9619015968b02b75c4a24b3842a14357f81ef441e",
+      "workload": "pages_64k_l3_nocheck"
+    },
+    {
+      "alien_mb_s": 683.1251966652095,
+      "alien_median_ns": 1534969,
+      "alien_samples_ns": [
+        1516106,
+        1517217,
+        1602946,
+        1545030,
+        1524909,
+        1545760
+      ],
+      "alien_vs_alloc_ratio": 0.4675377808932949,
+      "alien_vs_dctx_ratio": 0.4690068659367062,
+      "comp_bytes": 149384,
+      "libzstd_alloc_mb_s": 1461.1122877813325,
+      "libzstd_alloc_median_ns": 717656,
+      "libzstd_alloc_samples_ns": [
+        718317,
+        716996,
+        712750,
+        713091,
+        721372,
+        718558
+      ],
+      "libzstd_dctx_mb_s": 1456.5355995393875,
+      "libzstd_dctx_median_ns": 719911,
+      "libzstd_dctx_samples_ns": [
+        724127,
+        715854,
+        713481,
+        717157,
+        723296,
+        722665
+      ],
+      "mode": "dict",
+      "raw_bytes": 1048576,
+      "sha256": "7d24de733fb42ce38f35832c74f817adecd86ac8f63b26d62b64b3852c19ac99",
+      "workload": "dict_4k_l3_nocheck"
+    }
+  ],
+  "wrapper_c_flags": "-O3 -march=native"
+}
