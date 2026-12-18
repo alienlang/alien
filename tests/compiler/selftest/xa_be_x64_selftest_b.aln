@@ -602,22 +602,24 @@
   (let ((pr (xa-air-parse-str (cat "(air-module lv_st (attrs privileged)\n" (cat (xa-air-opt-lv-st-ms-src) ")\n")))))
     (if (car pr) (xa-air-opt-loop-mod (cdr pr)) nil)))
 
-;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
-;; spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
-;; outside the signed 32-bit range.
+;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0 sc)` cases and their expected forms: every form,
+;; scaled SIB (scale 2 rejecting imm-i and rsp-index swap), a spilled base and offset (the dual-width compile crash),
+;; an rsp pair, a non-variable spilled base, and displacements outside the signed 32-bit range.
 (def- xa-be-x64-st-avx2-forms ()
-  (list (cons '(0 -1 t imm-i 8 0) 'imm) (cons '(-1 -1 t imm-i 8 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0) nil)
-        (cons '(0 1 t var nil 0) 'sib) (cons '(0 4 t var nil 0) 'sib-swap) (cons '(4 4 t var nil 0) nil)
-        (cons '(-1 1 t var nil 0) 'b11) (cons '(-1 4 t var nil 0) 'b11-swap) (cons '(-1 1 nil var nil 0) nil)
-        (cons '(0 -1 t var nil 0) 'o11) (cons '(-1 -1 t var nil 0) nil) (cons '(0 1 t var nil 2147483648) nil)
-        (cons '(0 -1 t imm-i 2147483648 0) nil) (cons '(0 1 t imm-f nil 0) nil)))
+  (list (cons '(0 -1 t imm-i 8 0 0) 'imm) (cons '(-1 -1 t imm-i 8 0 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0 0) nil)
+        (cons '(0 -1 t imm-i 8 0 2) nil) (cons '(0 1 t var nil 0 0) 'sib) (cons '(0 1 t var nil 0 2) 'sib)
+        (cons '(0 4 t var nil 0 0) 'sib-swap) (cons '(0 4 t var nil 0 2) nil) (cons '(4 4 t var nil 0 0) nil)
+        (cons '(-1 1 t var nil 0 0) 'b11) (cons '(-1 1 t var nil 0 2) 'b11) (cons '(-1 4 t var nil 0 0) 'b11-swap)
+        (cons '(-1 4 t var nil 0 2) nil) (cons '(-1 1 nil var nil 0 0) nil) (cons '(0 -1 t var nil 0 0) 'o11)
+        (cons '(0 -1 t var nil 0 2) 'o11) (cons '(-1 -1 t var nil 0 0) nil) (cons '(0 1 t var nil 2147483648 0) nil)
+        (cons '(0 -1 t imm-i 2147483648 0 0) nil) (cons '(0 1 t imm-f nil 0 0) nil)))
 
 ;; True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
 (def- xa-be-x64-st-avx2-forms-ok (cs)
   (cond
     ((null cs) t)
     ((let ((a (car (car cs))))
-       (eq (xa-be-x64-v-mem-form (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) 0) (cdr (car cs))))
+       (eq (xa-be-x64-v-mem-form (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)) (cdr (car cs))))
      (xa-be-x64-st-avx2-forms-ok (cdr cs)))
     (t nil)))
 

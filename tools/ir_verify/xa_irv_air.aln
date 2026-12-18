@@ -1738,8 +1738,8 @@
        (let* ((k (xav-air-nth-opnd args 1))
               (t0 (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty)))
          (cond
-           ((not (and (pairp dsts) (null (cdr dsts)) (or (equal d0 "vec:i32:4") (equal d0 "vec:i32:8"))))
-            (cat op " requires one (vec i32 4|8) destination"))
+           ((not (and (pairp dsts) (null (cdr dsts)) (or (equal d0 "vec:i32:4") (equal d0 "vec:i32:8") (equal d0 "vec:i32:16"))))
+            (cat op " requires one (vec i32 4|8|16) destination"))
            ((not (equal t0 d0))
             (cat op " requires an operand matching its destination type"))
            ((not (and (xav-air-int-imm-p k) (>= (nth 1 k) 0) (<= (nth 1 k) 31)))
