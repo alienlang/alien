@@ -212,6 +212,81 @@
 (def- first-missing ((xs (list str)) (def-m (map str bool))) -> str
   (cond ((null xs) "") ((has def-m (car xs)) (first-missing (cdr xs) def-m)) (t (car xs))))
 
+;; True when string list `xs` contains `want`.
+(def- str-list-has-p ((xs (list str)) (want str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) want) t) (t (str-list-has-p (cdr xs) want))))
+
+;; Strip leading Mach-O `_` or `l_` prefix from symbol name `raw`.
+(def- strip-macho-pfx ((raw str)) -> str
+  (cond ((s/starts-with raw "l_") (sub raw 2 (len raw)))
+        ((s/starts-with raw "_") (sub raw 1 (len raw)))
+        (t raw)))
+
+;; Scan all ELF64 symtab entries (local + global) for any symbol starting with `pfx`.
+(def- elf-has-sym-pfx-loop ((b str) (soff i64) (esz i64) (stroff i64) (strend i64) (i i64) (n i64) (pfx str)) -> bool
+  (if (fx>= i n) nil
+    (let* ((e (fx+ soff (fx* i esz))) (sn (u32 b e))
+           (nm (if (fx> sn 0) (cstr b (fx+ stroff sn) strend) "")))
+      (if (and (fx> sn 0) (s/starts-with nm pfx)) t
+        (elf-has-sym-pfx-loop b soff esz stroff strend (fx+ i 1) n pfx)))))
+
+;; Scan all Mach-O64 nlist_64 entries (local + global) for any symbol starting with `pfx`.
+(def- macho-has-sym-pfx-loop ((b str) (soff i64) (stroff i64) (strend i64) (i i64) (n i64) (pfx str)) -> bool
+  (if (fx>= i n) nil
+    (let* ((e (fx+ soff (fx* i 16))) (sx (u32 b e))
+           (nm (if (fx> sx 0) (strip-macho-pfx (cstr b (fx+ stroff sx) strend)) "")))
+      (if (and (fx> sx 0) (s/starts-with nm pfx)) t
+        (macho-has-sym-pfx-loop b soff stroff strend (fx+ i 1) n pfx)))))
+
+;; True when ELF64 or Mach-O64 object at `path` contains any local or global symbol starting with `pfx`.
+(def- obj-has-sym-prefix-p ((path str) (macho-p bool) (pfx str)) -> bool !fs-ro
+  (let ((b (read-file path)))
+    (if macho-p
+      (let* ((lc (macho-find-symtab b 32 (u32 b 16) (len b)))
+             (soff (u32 b (fx+ lc 8))) (nsyms (u32 b (fx+ lc 12)))
+             (stroff (u32 b (fx+ lc 16))) (strsz (u32 b (fx+ lc 20))))
+        (macho-has-sym-pfx-loop b soff stroff (fx+ stroff strsz) 0 nsyms pfx))
+      (let* ((shoff (u64 b 40)) (shnum (u16 b 60))
+             (si (elf-find-symtab b shoff shnum 0))
+             (sh (fx+ shoff (fx* si 64)))
+             (soff (u64 b (fx+ sh 24))) (ssz (u64 b (fx+ sh 32)))
+             (sidx (u32 b (fx+ sh 40))) (esz (u64 b (fx+ sh 56)))
+             (strh (fx+ shoff (fx* sidx 64)))
+             (stroff (u64 b (fx+ strh 24))) (strsz (u64 b (fx+ strh 32))))
+        (elf-has-sym-pfx-loop b soff esz stroff (fx+ stroff strsz) 0 (/ ssz esz) pfx)))))
+
+;; Scan ELF64 symtab for an undefined external symbol named `want`.
+(def- elf-has-undef-loop ((b str) (soff i64) (esz i64) (stroff i64) (strend i64) (i i64) (n i64) (want str)) -> bool
+  (if (fx>= i n) nil
+    (let* ((e (fx+ soff (fx* i esz))) (sn (u32 b e)) (sh (u16 b (fx+ e 6)))
+           (nm (if (and (fx= sh 0) (fx> sn 0)) (cstr b (fx+ stroff sn) strend) "")))
+      (if (equal nm want) t (elf-has-undef-loop b soff esz stroff strend (fx+ i 1) n want)))))
+
+;; Scan Mach-O64 nlist_64 table for an undefined external symbol named `want` (after stripping leading `_`).
+(def- macho-has-undef-loop ((b str) (soff i64) (stroff i64) (strend i64) (i i64) (n i64) (want str)) -> bool
+  (if (fx>= i n) nil
+    (let* ((e (fx+ soff (fx* i 16))) (sx (u32 b e)) (nty (byte b (fx+ e 4))) (nsect (byte b (fx+ e 5)))
+           (nm (if (and (fx= (fxand nty 14) 0) (fx= (fxand nty 1) 1) (fx= nsect 0) (fx> sx 0))
+                 (strip-macho-pfx (cstr b (fx+ stroff sx) strend)) "")))
+      (if (equal nm want) t (macho-has-undef-loop b soff stroff strend (fx+ i 1) n want)))))
+
+;; True when ELF64 or Mach-O64 object at `path` has an undefined external symbol named `want`.
+(def- obj-has-undef-sym-p ((path str) (macho-p bool) (want str)) -> bool !fs-ro
+  (let ((b (read-file path)))
+    (if macho-p
+      (let* ((lc (macho-find-symtab b 32 (u32 b 16) (len b)))
+             (soff (u32 b (fx+ lc 8))) (nsyms (u32 b (fx+ lc 12)))
+             (stroff (u32 b (fx+ lc 16))) (strsz (u32 b (fx+ lc 20))))
+        (macho-has-undef-loop b soff stroff (fx+ stroff strsz) 0 nsyms want))
+      (let* ((shoff (u64 b 40)) (shnum (u16 b 60))
+             (si (elf-find-symtab b shoff shnum 0))
+             (sh (fx+ shoff (fx* si 64)))
+             (soff (u64 b (fx+ sh 24))) (ssz (u64 b (fx+ sh 32)))
+             (sidx (u32 b (fx+ sh 40))) (esz (u64 b (fx+ sh 56)))
+             (strh (fx+ shoff (fx* sidx 64)))
+             (stroff (u64 b (fx+ strh 24))) (strsz (u64 b (fx+ strh 32))))
+        (elf-has-undef-loop b soff esz stroff (fx+ stroff strsz) 0 (/ ssz esz) want)))))
+
 ;; Check that `--lib-shared-rt` + `--emit-lib-rt --rt-from` builds, resolves 100% of `rt_*` undefs, and beats standalone size.
 (def- check-target ((alien str) (wd str) (s1 str) (s2 str) (s3 str) (tgt str) (macho-p bool) (fail i64)) -> i64 (!io !fs-ro !exec)
   (let* ((o1 (cat wd "/m1_" tgt ".o")) (o2 (cat wd "/m2_" tgt ".o")) (o3 (cat wd "/m3_" tgt ".o"))
@@ -235,6 +310,10 @@
          (miss1 (first-missing u1 defs))
          (miss2 (first-missing u2 defs))
          (miss3 (first-missing u3 defs))
+         (m1-qs (if ok (obj-has-sym-prefix-p o1 macho-p "xa_qs_") t))
+         (m1-cons (str-list-has-p u1 "rt_b_cons"))
+         (m1-jitf (str-list-has-p u1 "rt_w2s_jit_init_freeze"))
+         (m1-uinit (if ok (obj-has-undef-sym-p o1 macho-p "xa_init_program") t))
          (sh-tot (if ok (fx+ (fx+ (len (read-file o1)) (len (read-file o2))) (fx+ (len (read-file o3)) (len (read-file rt)))) 0))
          (sa-tot (if ok (fx+ (fx+ (len (read-file sa1)) (len (read-file sa2))) (len (read-file sa3))) 0)))
     (->> fail
@@ -244,6 +323,9 @@
                 (null (get defs "rt_lib_shutdown")) (null (get defs "rt_lib_abi_version")) (null (get defs "rt_lib_init")))
         (cat tgt ": 100% of undefined rt_* symbols in m1/m2/m3 resolve in alien_rt.o with hidden/N_PEXT visibility and 0 standalone lifecycle bloat")
         (cat "u1=" (str (len u1)) " miss=" miss1 "," miss2 "," miss3 " hid=" (str rt-hid)))
+      (chk (and ok (not m1-qs) m1-cons (not m1-jitf) (not m1-uinit))
+        (cat tgt ": --lib-shared-rt m1 eagerly builds >=4-cell static quotes in local xa_init_program (0 xa_qs_*, rt_b_cons resolved, 0 JIT freeze)")
+        (cat "has_xa_qs=" (str m1-qs) " has_rt_b_cons=" (str m1-cons) " jitf=" (str m1-jitf) " uinit=" (str m1-uinit)))
       (chk (and ok (fx< sh-tot sa-tot))
         (cat tgt ": shared-rt total " (str sh-tot) " B < standalone total " (str sa-tot) " B")
         (cat "sh=" (str sh-tot) " sa=" (str sa-tot))))))
@@ -1231,9 +1313,64 @@
           (cat (at cl 2) (at rl 1) (at rl 2)) f1))
       f1)))
 
+;; Regression: top-level init touching a >=4-cell quoted list with symbol + BigInt + f64 + string must freeze cleanly
+;; before init-TC unmap and survive 3 consecutive shutdown -> re-init cycles on both x86-64 and AArch64.
+(def- test-shared-top-quote-reinit ((alien str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src-p (cat wd "/m_topq.aln")) (hc-p (cat wd "/host_topq.c"))
+         (_ws (write-file src-p
+                (cat "(def- top-q () '(init-sym 1000000000000000000000000 3.5 \"hello\" 10 20))\n"
+                     "(def- touch-q () -> i64 (if (and (eq (car (top-q)) 'init-sym) (= (- (car (cdr (top-q))) 999999999999999999999958) 42)) 1 0))\n"
+                     "(touch-q)\n"
+                     "(def tq-check ((k i64)) -> i64\n"
+                     "  (let* ((q (top-q)) (b (car (cdr q))) (f (car (cdr (cdr q)))) (s (car (cdr (cdr (cdr q))))))\n"
+                     "    (if (and (eq (car q) 'init-sym) (= (- b 999999999999999999999958) 42) (f64= f 3.5) (equal s \"hello\"))\n"
+                     "      (fx+ k 42) -999)))\n"
+                     "(export-c \"tq_check\" tq-check ((k i64)) -> i64)\n")))
+         (_wh (write-file hc-p
+                (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                     "extern int32_t tq_alien_lib_init(void);\nextern int32_t tq_alien_lib_thread_detach(void);\n"
+                     "extern int32_t tq_alien_lib_shutdown(void);\nextern int64_t tq_check(int64_t k);\n"
+                     "int main(void) {\n"
+                     "  for (int i = 0; i < 3; i++) {\n"
+                     "    if (i > 0 && tq_alien_lib_init() != 0) return 10 + i;\n"
+                     "    if (tq_check(i * 10) != i * 10 + 42) return 20 + i;\n"
+                     "    if (tq_alien_lib_thread_detach() != 0) return 30 + i;\n"
+                     "    if (tq_alien_lib_shutdown() != 0) return 40 + i;\n"
+                     "  }\n  printf(\"TOP_QUOTE_REINIT_OK\\n\"); return 0;\n}\n")))
+         (xo (cat wd "/tq_x64.o")) (xrt (cat wd "/tq_x64_rt.o")) (xexe (cat wd "/tq_x64_exe"))
+         (ao (cat wd "/tq_a64.o")) (art (cat wd "/tq_a64_rt.o")) (aexe (cat wd "/tq_a64_exe"))
+         (cx1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "tq_" "--lib-shared-rt" "--file" src-p "--out-obj" xo) ""))
+         (cxr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" xo "--out-obj" xrt) ""))
+         (ca1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "tq_" "--lib-shared-rt" "--file" src-p "--out-obj" ao) ""))
+         (car1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--emit-lib-rt" "--rt-from" ao "--out-obj" art) ""))
+         (a-ok (and (fx= (at ca1 0) 0) (fx= (at car1 0) 0)))
+         (a-qs (if a-ok (obj-has-sym-prefix-p ao nil "xa_qs_") t))
+         (a-u (if a-ok (at (parse-obj-syms ao nil) 1) nil))
+         (f1 (chk (and a-ok (not a-qs) (str-list-has-p a-u "rt_b_cons"))
+               "aarch64-linux top-level BigInt+symbol static-quote shared-rt module compiles eagerly (0 xa_qs_*, rt_b_cons resolved)"
+               (cat "has_xa_qs=" (str a-qs) " " (at ca1 2) (at car1 2)) f0))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (and (stringp cc) (fx= (at cx1 0) 0) (fx= (at cxr 0) 0))
+               (let* ((lx (sh/exec-cmd (list cc "-O2" hc-p xo xrt "-lpthread" "-o" xexe) ""))
+                      (ex (if (fx= (at lx 0) 0) (sh/exec-cmd (list xexe) "") (vec 1 "" (at lx 2)))))
+                 (chk (and (fx= (at lx 0) 0) (fx= (at ex 0) 0) (s/contains (at ex 1) "TOP_QUOTE_REINIT_OK"))
+                   "x86-64 top-level BigInt+symbol static-quote shared-rt module survives init-TC freeze + 3 shutdown/re-init cycles"
+                   (cat (at lx 2) (at ex 1) (at ex 2)) f1))
+               f1))
+         (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (a64-q (sh/which "qemu-aarch64")))
+    (if (and a-ok (stringp a64-cc) (stringp a64-q))
+      (let* ((la (sh/exec-cmd (list a64-cc "-O2" "-static" hc-p ao art "-lpthread" "-o" aexe) ""))
+             (ea (if (fx= (at la 0) 0) (sh/exec-cmd (list a64-q aexe) "") (vec 1 "" (at la 2)))))
+        (chk (and (fx= (at la 0) 0) (fx= (at ea 0) 0) (s/contains (at ea 1) "TOP_QUOTE_REINIT_OK"))
+          "aarch64-linux live qemu-aarch64 top-level BigInt+symbol static-quote shared-rt module survives init-TC freeze + 3 shutdown/re-init cycles"
+          (cat (at la 2) (at ea 1) (at ea 2)) f2))
+      f2)))
+
 ;; Verify a 256-function `--lib-shared-rt` module emits full `.eh_frame` FDE coverage (`>= 256` FDEs).
 (def- test-large-shared-eh ((alien str) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
-  (let* ((sp (cat wd "/many256.aln")) (op (cat wd "/many256.o"))
+  (let* ((sp (cat wd "/many256.aln"))
+         (op (cat wd "/many256.o"))
          (_w (write-file sp (gen-many-fns 0 256 nil)))
          (c1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O1" "--lib-prefix" "mb_" "--lib-shared-rt" "--file" sp "--out-obj" op) ""))
          (fdes (if (and (fx= (at c1 0) 0) (sh/file-p op))
@@ -1241,10 +1378,12 @@
                         (str-off (u64 b (fx+ sho (fx+ (fx* strx 64) 24)))))
                    (elf-eh-fde-loop b sho shn str-off 0))
                  0)))
-    (test-shared-rt-bclo-map-ios alien wd
+    (->> f0
       (chk (and (fx= (at c1 0) 0) (fx>= fdes 256))
         (cat "x86-64 256-export --lib-shared-rt module emits O(F log F) .eh_frame with " (str fdes) " FDEs (>= 256)")
-        (cat "fdes=" (str fdes) " " (at c1 2)) f0))))
+        (cat "fdes=" (str fdes) " " (at c1 2)))
+      (test-shared-rt-bclo-map-ios alien wd)
+      (test-shared-top-quote-reinit alien wd))))
 
 ;; Encode an unsigned little-endian `n`-byte integer as a byte string.
 (def- wr-le ((v i64) (n i64) (acc str)) -> str
