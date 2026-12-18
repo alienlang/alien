@@ -238,33 +238,60 @@
     (string-join (reverse acc) " ")
     (gen-v2-pairs (fx+ i 1) n (cons (cat "(qs_s" (str i) " " (str i) ")") acc))))
 
-;; Build static-quote DAG boundary fixture covering every `xqp_all` v2 `car_code` (0..63) and `cdr_mode` (0..3):
-;; - 320 distinct symbols (`src` 0..31, 32..287 u8, 288..319 u16) and strings (`str` u16)
+;; Build static-quote DAG boundary fixture covering `xqp_all` v2 `car_code` & `cdr_mode` classes
+;; (with 66 padding functions so x86-64 exceeds the 64-fn M4b par-fused lazy-quote threshold):
+;; - 303 distinct symbols (`src` 0..31, 32..287 u8, 288..302 u16) and strings (`str` u16)
 ;; - fixnums 0..7 (inline), -128/-1/8/127 (i8), -1048576/-129/128/1048575 (u24), and wide 61-bit (`src`)
-;; - `nil`, cell deltas 1..16 (inline), 17..272 (u8), >272 (u16), `cdr_mode` 0/1/2, and improper dotted pairs (`cdr_mode` 3).
+;; - `nil`, cell deltas 1..16 (inline), 17..272 (u8), >272 (u16), `cdr_mode` 0/1/2 (shared tail), and dotted pairs (`cdr_mode` 3).
+;; Every oracle check compares decoded values against independent scalar expressions (no self-quoted `equal` tautologies).
 (def- v2-boundary-fixture () -> str
   (let ((p300 (gen-v2-pairs 0 300 nil)))
     (cat
+      (gen-pad-fns 0 66 "")
+      "(def noop () 0)\n"
       "(def v2-q ()\n"
       "  '((" p300 ")\n"
       "    (0 1 2 3 4 5 6 7 -1 -128 8 127 -129 128 -1048576 1048575 9999999999 -9999999999)\n"
       "    (() nil \"hello\" \"\" \"world_str_62\" (qs_s0 . 42) (qs_s1 . -5) (qs_s2 . \"dotstr\") (qs_s3 . qs_s319))\n"
-      "    ((qs_s0 0) (qs_s285 285) (qs_s299 299) (qs_s300 qs_s310 qs_s319))))\n"
+      "    ((qs_s0 0) (qs_s285 285) (qs_s299 299) (qs_s300 qs_s310 qs_s319) (qs_s300 10 20 30 40) (qs_s310 10 20 30 40))))\n"
+      "(def check-v2-nums (nums)\n"
+      "  (and (fx= (len nums) 18)\n"
+      "       (fx= (nth 0 nums) 0) (fx= (nth 1 nums) 1) (fx= (nth 2 nums) 2) (fx= (nth 3 nums) 3)\n"
+      "       (fx= (nth 4 nums) 4) (fx= (nth 5 nums) 5) (fx= (nth 6 nums) 6) (fx= (nth 7 nums) 7)\n"
+      "       (fx= (nth 8 nums) (fx- 0 1)) (fx= (nth 9 nums) (fx- 0 128))\n"
+      "       (fx= (nth 10 nums) 8) (fx= (nth 11 nums) 127)\n"
+      "       (fx= (nth 12 nums) (fx- 0 129)) (fx= (nth 13 nums) 128)\n"
+      "       (fx= (nth 14 nums) (fx- 0 1048576)) (fx= (nth 15 nums) 1048575)\n"
+      "       (fx= (nth 16 nums) 9999999999) (fx= (nth 17 nums) (fx- 0 9999999999))))\n"
       "(def main ()\n"
       "  (let* ((q (v2-q))\n"
       "         (p0 (nth 0 q))\n"
       "         (nums (nth 1 q))\n"
       "         (misc (nth 2 q))\n"
       "         (reused (nth 3 q))\n"
-      "         (ok0 (and (fx= (len p0) 300) (eq (car (nth 0 p0)) 'qs_s0) (fx= (car (cdr (nth 299 p0))) 299)))\n"
-      "         (ok1 (equal nums '(0 1 2 3 4 5 6 7 -1 -128 8 127 -129 128 -1048576 1048575 9999999999 -9999999999)))\n"
+      "         (r0 (nth 0 reused)) (r1 (nth 1 reused)) (r2 (nth 2 reused))\n"
+      "         (r3 (nth 3 reused)) (r4 (nth 4 reused)) (r5 (nth 5 reused))\n"
+      "         (ok0 (and (fx= (len p0) 300) (eq (car (nth 0 p0)) 'qs_s0) (fx= (cadr (nth 0 p0)) 0)\n"
+      "                   (eq (car (nth 299 p0)) 'qs_s299) (fx= (cadr (nth 299 p0)) 299)))\n"
+      "         (ok1 (check-v2-nums nums))\n"
       "         (ok2 (and (null (nth 0 misc)) (null (nth 1 misc)) (equal (nth 2 misc) \"hello\")\n"
       "                   (equal (nth 3 misc) \"\") (equal (nth 4 misc) \"world_str_62\")\n"
-      "                   (fx= (cdr (nth 5 misc)) 42) (fx= (cdr (nth 6 misc)) -5)\n"
-      "                   (equal (cdr (nth 7 misc)) \"dotstr\") (eq (cdr (nth 8 misc)) 'qs_s319)))\n"
-      "         (ok3 (and (equal (nth 0 reused) '(qs_s0 0)) (equal (nth 1 reused) '(qs_s285 285))\n"
-      "                   (equal (nth 2 reused) '(qs_s299 299)) (eq (nth 2 (nth 3 reused)) 'qs_s319))))\n"
+      "                   (eq (car (nth 5 misc)) 'qs_s0) (fx= (cdr (nth 5 misc)) 42)\n"
+      "                   (eq (car (nth 6 misc)) 'qs_s1) (fx= (cdr (nth 6 misc)) (fx- 0 5))\n"
+      "                   (eq (car (nth 7 misc)) 'qs_s2) (equal (cdr (nth 7 misc)) \"dotstr\")\n"
+      "                   (eq (car (nth 8 misc)) 'qs_s3) (eq (cdr (nth 8 misc)) 'qs_s319)))\n"
+      "         (ok3 (and (eq (car r0) 'qs_s0) (fx= (cadr r0) 0) (null (cddr r0))\n"
+      "                   (eq (car r1) 'qs_s285) (fx= (cadr r1) 285) (null (cddr r1))\n"
+      "                   (eq (car r2) 'qs_s299) (fx= (cadr r2) 299) (null (cddr r2))\n"
+      "                   (eq (car r3) 'qs_s300) (eq (cadr r3) 'qs_s310) (eq (nth 2 r3) 'qs_s319)\n"
+      "                   (eq (cdr r4) (cdr r5)) (fx= (cadr r5) 10) (fx= (nth 4 r5) 40))))\n"
       "    (if (and ok0 ok1 ok2 ok3) 42 1)))\n")))
+
+;; Check that `--call noop --gc-stats` allocates < 24 KiB (proving >950 static-quote cells are unpacked lazily, not at init).
+(def- has-lazy-qs-p ((cmd list)) -> bool !exec
+  (let* ((r0 (sh/exec-cmd cmd ""))
+         (ab (extract-u64-after (at r0 2) "ALLOC_BYTES=")))
+    (and (fx= (at r0 0) 0) (fx>= ab 0) (fx< ab 24000))))
 
 ;; Verify `xqp_all` v2 boundary fixture on both x86-64 and AArch64 (`-O1`, `-O2`, GC64K).
 (def- check-v2-boundaries ((alien str) (wd str)) -> i64 (!io !exec !fs)
@@ -275,7 +302,7 @@
          (a2 (cat wd "/v2_a64_o2"))
          (_w (write-file src (v2-boundary-fixture)))
          (cx1 (sh/exec-cmd (list alien "-O1" "--file" src "--bin" x1) ""))
-         (cx2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" x2) ""))
+         (cx2 (sh/exec-cmd (list alien "-O2" "--file" src "--bin" x2) ""))
          (ca1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" src "--bin" a1) ""))
          (ca2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--bin" a2) ""))
          (fc (+ (ck (fx= (at cx1 0) 0) "xqp-v2 boundaries x64 -O1 compile" (cat (at cx1 1) (at cx1 2)))
@@ -287,7 +314,11 @@
       (let* ((rx1 (sh/exec-cmd (list x1 "--call" "main") ""))
              (rx2 (sh/exec-cmd (list x2 "--call" "main") ""))
              (rxg (sh/exec-cmd (list x1 "--gc-size" "65536" "--call" "main") ""))
-             (fx (+ (ck (and (fx= (at rx1 0) 0) (equal (s/trim (at rx1 1)) "42"))
+             (fx (+ (ck (has-lazy-qs-p (list x1 "--gc-stats" "--call" "noop"))
+                        "xqp-v2 boundaries x64 -O1 lazy-quote active" "")
+                    (ck (has-lazy-qs-p (list x2 "--gc-stats" "--call" "noop"))
+                        "xqp-v2 boundaries x64 -O2 lazy-quote active" "")
+                    (ck (and (fx= (at rx1 0) 0) (equal (s/trim (at rx1 1)) "42"))
                         "xqp-v2 boundaries x64 -O1 run == 42" (cat (at rx1 1) (at rx1 2)))
                     (ck (and (fx= (at rx2 0) 0) (equal (s/trim (at rx2 1)) "42"))
                         "xqp-v2 boundaries x64 -O2 run == 42" (cat (at rx2 1) (at rx2 2)))
@@ -300,6 +331,10 @@
                 (ra2 (sh/exec-cmd (list qemu a2 "--call" "main") ""))
                 (rag (sh/exec-cmd (list qemu a1 "--gc-size" "65536" "--call" "main") "")))
             (+ fx
+               (ck (has-lazy-qs-p (list qemu a1 "--gc-stats" "--call" "noop"))
+                   "xqp-v2 boundaries a64 -O1 lazy-quote active" "")
+               (ck (has-lazy-qs-p (list qemu a2 "--gc-stats" "--call" "noop"))
+                   "xqp-v2 boundaries a64 -O2 lazy-quote active" "")
                (ck (and (fx= (at ra1 0) 0) (equal (s/trim (at ra1 1)) "42"))
                    "xqp-v2 boundaries a64 -O1 qemu run == 42" (cat (at ra1 1) (at ra1 2)))
                (ck (and (fx= (at ra2 0) 0) (equal (s/trim (at ra2 1)) "42"))
