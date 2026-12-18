@@ -3119,6 +3119,9 @@
     (run-modes repo-dir alien "arrow_ipc_regress review regressions (H1-H7, M1-M4, FlatBuffers notes)"
       "tests/arrow_ipc_regress_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "arrow_ipc_regress" "tests/arrow_ipc_regress_test.aln" "io,try")
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "arrow_ipc_regress"
+      "tests/arrow_ipc_regress_test.aln" (list "--strict-types" "--caps" "io,try" "--wasm-max-pages" "8192")
+      "ALL_TESTS_PASSED")
     (run-modes repo-dir alien "arrow_ipc_scale 1M rows, 20k batches, 4,096 deltas, 64 MiB bomb"
       "tests/arrow_ipc_scale_test.aln" (list "--strict-types" "--caps" "io") "ARROW_SCALE_OK" (list 'o2))
     (run-arrow-oracle repo-dir alien tmp-dir)))
