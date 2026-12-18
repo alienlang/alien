@@ -2623,5 +2623,39 @@
 ;; True when entry-packed parameter type fty holds a tagged fixnum after packing.
 (def xa-be-leaf-tagged-fty-p (fty) (or (xa-be-x64-leaf-int-fty-p fty) (equal fty "leaf-ptr56")))
 
+;; True when every destination in `ds` has all uses strictly inside `{b1, b2}` (O(D) via `useb`, zero allocation).
+(def- xa-be-leaf-rw-uses-in2-p (ub b1 b2 ds)
+  (cond
+    ((null ds) t)
+    (t (let* ((nm (xa-air-v-dst-name (car ds))) (bm (if (has ub nm) (get ub nm) nil))
+              (ok (or (null bm)
+                      (let ((n (map-len bm)))
+                        (or (and (fx= n 1) (or (has bm b1) (has bm b2)))
+                            (and (fx= n 2) (not (equal b1 b2)) (has bm b1) (has bm b2)))))))
+         (if ok (xa-be-leaf-rw-uses-in2-p ub b1 b2 (cdr ds)) nil)))))
+
+;; Split intermediate `ffv` block instructions into `(gei . pre)` where `gei` is the unique `(l.ge _ 0)` whose
+;; destination matches `cvar` with sole use in `ffv` and whose operand 0 is defined outside `ffv` (so no moved
+;; instruction in `pre` can feed `gei`), and every other instruction in `pre` is `xa-be-leaf-rw-pure-p`
+;; (never altering effect-trace accounting or `r8ncro-excl` membership) with all destination uses inside `{ffv, sbn}`.
+;; Caller (`xa-be-leaf-rw-r3w-head` + `xa-be-leaf-rw-r3w-u64be`) proves `pc[sbn] == 1`, `pc[ffv] == 1`, empty `br`
+;; edge argument lists, and that operand 0 of `gei` is `word-of val-v`.
+(def xa-be-leaf-rw-r3w-split-ffv (ref ub ffv sbn cvar is gei pre)
+  (cond
+    ((null is) (if gei (cons gei (reverse pre)) nil))
+    (t (let ((i (car is)))
+         (cond
+           ((and (null gei) (equal (xa-be-leaf-rw-op i) "l.ge") (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg i 1) 0)
+                 (xa-be-leaf-rw-var-p cvar (xa-be-leaf-rw-d0 i))
+                 (xa-be-leaf-rw-local-name-p ub ffv (xa-be-leaf-rw-d0 i))
+                 (fx= (xa-be-leaf-rw-nuses ref (xa-be-leaf-rw-d0 i)) 1)
+                 (let* ((g0 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)))
+                        (gd (if g0 (xa-be-leaf-rw-def ref g0) nil)))
+                   (and g0 (or (null gd) (not (equal (car gd) ffv))))))
+            (xa-be-leaf-rw-r3w-split-ffv ref ub ffv sbn cvar (cdr is) i pre))
+           ((and (xa-be-leaf-rw-pure-p i) (xa-be-leaf-rw-uses-in2-p ub ffv sbn (xa-air-inst-dsts i)))
+            (xa-be-leaf-rw-r3w-split-ffv ref ub ffv sbn cvar (cdr is) gei (cons i pre)))
+           (t nil))))))
+
 ;; MIR return-conversion selector of a unified clone: none (`"raw"`) for the uniform `i64`, `"f64"` for `f64`.
 (def xa-be-leaf-clone-ret-ty (lfn) (if (equal (xa-air-fn-rets lfn) (list "f64")) "f64" "raw"))
