@@ -278,6 +278,17 @@
         (let ((v (car xs)))
           (and (fixnump v) (valid-node? v n) (nodes-in-range? (cdr xs) n)))))
 
+  ;; Zero-alloc bitmask parent validation and CPT size calculation for DAGs with n <= 58.
+  (def- scope-size-mask ((ns (vec BnNode)) (ps (list i64)) (seen i64) (i i64) (n i64) (acc i64) (cap i64)) -> i64
+    (if (null ps) acc
+      (let ((j (car ps)))
+        (if (or (not (valid-node? j n)) (fx= j i)) -1
+          (let ((bit (fxshl 1 j)))
+            (if (not (fx= (fxand seen bit) 0)) -1
+              (let ((c (bnnode-cardinality (at ns j))))
+                (if (not (and (fixnump c) (fx> c 0) (p/fits? acc c cap))) -1
+                  (scope-size-mask ns (cdr ps) (fxor seen bit) i n (fx* acc c) cap)))))))))
+
   ;; Verifies cached cardinalities, parent/child IDs, and log/linear CPT buffer lengths for every node.
   (def- graph-nodes-ok? ((ns (vec BnNode)) (cards i32-vec) (cs (vec (list i64))) (ts (vec f64-vec))
                          (i i64) (n i64) (cap i64)) -> bool
@@ -285,7 +296,9 @@
         (let* ((nd (at ns i)) (c (i32-vec-ref cards i)) (nc (bnnode-cardinality nd)))
           (and (fixnump nc) (fx> c 0) (fx<= c cap) (fx= c nc)
                (nodes-in-range? (at cs i) n)
-               (let ((sz (scope-size ns (bnnode-parents nd) nil i n c cap)))
+               (let ((sz (if (fx<= n 58)
+                           (scope-size-mask ns (bnnode-parents nd) 0 i n c cap)
+                           (scope-size ns (bnnode-parents nd) nil i n c cap))))
                  (and (fx> sz 0) (fx= (f64-vec-len (at ts i)) sz) (fx= (f64-vec-len (bnnode-cpt nd)) sz)
                       (graph-nodes-ok? ns cards cs ts (fx+ i 1) n cap)))))))
 
