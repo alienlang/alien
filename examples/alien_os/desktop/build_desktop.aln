@@ -259,7 +259,7 @@
   (if (null req) t
     (and (vec-has-str-p (car req) exps 0 (vec-len exps)) (has-all-exports-p (cdr req) exps))))
 
-;; Compile the opt-in lazy-loaded AlienFS 2-Node AOSYNC1 Merkle Sync sandbox (0 imports, 1 memory, 20 exports, <= 250 KiB gz9).
+;; Compile the opt-in lazy-loaded AlienFS 2-Node AOSYNC1 Merkle Sync sandbox (0 imports, 1 memory, 22 exports, <= 250 KiB gz9).
 (def- build-fs-sync ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "alien_fs_sync.wasm"))
          (gz-out (cat out ".gz"))
@@ -273,7 +273,7 @@
          (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
                     "alien_fs_sync.wasm must have 0 imports and 1 defined memory"))
          (exps (wasm-exports wb))
-         (_ex (need (fx= (vec-len exps) 20) (cat "alien_fs_sync.wasm must export exactly 20 symbols, got " (str (vec-len exps)))))
+         (_ex (need (fx= (vec-len exps) 22) (cat "alien_fs_sync.wasm must export exactly 22 symbols, got " (str (vec-len exps)))))
          (_en (need (has-all-exports-p (list "memory:memory" "fs_sync_req_ptr:function" "fs_sync_cmd:function"
                                              "fs_sync_resp_ptr:function" "fs_sync_resp_len:function" "fs_sync_reset:function") exps)
                     "alien_fs_sync.wasm missing required ABI export name"))
@@ -394,7 +394,7 @@
          ;; Cold kernel gzip-9 ratchet (tightened from 521,420 B -> 385,000 B after --wasm-compact wins; measured ~362.2 KiB gz9).
          (_k3 (need (fx<= kgz 385000) (cat "kernel gzip-9 bytes exceed 385000 cap: " (str kgz))))
          (k-exports (wasm-exports kb))
-         (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
+         (_k4 (need (fx= (vec-len k-exports) 20) (cat "kernel must export exactly 20 symbols, got " (str (vec-len k-exports)))))
          (k-peak (measure-peak k-out))
          (_k5 (need (fx<= k-peak 67108864) (cat "kernel peak linear memory exceeds 64 MiB: " (str k-peak))))
          (w-map

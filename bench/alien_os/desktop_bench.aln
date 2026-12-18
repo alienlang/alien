@@ -92,52 +92,60 @@
            (dt (fx/ (fx- (sys-time-ns) t0) 1000)))
       (bench-native-route sc (fx- k 1) (cons dt acc)))))
 
-;; Warm up and sample 1280x800 10% clustered damage composite (400x256 opaque 2D blit) in nanoseconds.
-(def- bench-native-comp10 ((dst !u8-vec) (src u8-vec) (warm i64) (k i64) (acc (list i64))) -> (list i64) !io
+;; Convert an i64-vec sample buffer to a sorted list of i64 ascending.
+(def- i64-vec-to-sorted ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) (sort-i64 acc)
+    (i64-vec-to-sorted v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+;; Warm up and sample 1280x800 10% clustered damage composite (400x256 opaque 2D blit) into a preallocated !i64-vec.
+(def- bench-native-comp10 ((dst !u8-vec) (src u8-vec) (warm i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec !io
   (cond
     ((fx> warm 0)
      (let (((d1 !u8-vec) (u8-vec-blit-2d dst (fx* (fx+ (fx* 120 1280) 80) 4) (fx* 1280 4) src 0 (fx* 400 4) (fx* 400 4) 256)))
-       (bench-native-comp10 d1 src (fx- warm 1) k acc)))
-    ((fx<= k 0)
+       (bench-native-comp10 d1 src (fx- warm 1) i n out)))
+    ((fx>= i n)
      (if (not (fx= (u8-vec-ref dst (fx* (fx+ (fx* 120 1280) 80) 4)) 85))
        (error "bench-native-comp10: written pixel mismatch")
-       (sort-i64 acc)))
+       out))
     (t
      (let* ((t0 (sys-time-ns))
             ((d1 !u8-vec) (u8-vec-blit-2d dst (fx* (fx+ (fx* 120 1280) 80) 4) (fx* 1280 4) src 0 (fx* 400 4) (fx* 400 4) 256))
-            (dt (fx- (sys-time-ns) t0)))
-       (bench-native-comp10 d1 src 0 (fx- k 1) (cons dt acc))))))
+            (dt (fx- (sys-time-ns) t0))
+            ((o1 !i64-vec) (i64-vec-set out i dt)))
+       (bench-native-comp10 d1 src 0 (fx+ i 1) n o1)))))
 
 ;; Warm up and sample 1280x800 100% full damage composite (bg fill + 1280x756 blit + 1280x40 strip, 4 bg rows) in ns.
-(def- bench-native-comp100 ((dst !u8-vec) (src u8-vec) (strip u8-vec) (warm i64) (k i64) (acc (list i64))) -> (list i64) !io
+(def- bench-native-comp100 ((dst !u8-vec) (src u8-vec) (strip u8-vec) (warm i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec !io
   (cond
     ((fx> warm 0)
      (let* (((d1 !u8-vec) (u8-vec-fill dst 0 (fx* (fx* 1280 800) 4) 17))
             ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 756) 4)))
             ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 40) 4))))
-       (bench-native-comp100 d3 src strip (fx- warm 1) k acc)))
-    ((fx<= k 0)
+       (bench-native-comp100 d3 src strip (fx- warm 1) i n out)))
+    ((fx>= i n)
      (if (or (not (fx= (u8-vec-ref dst 0) 34))
              (not (fx= (u8-vec-ref dst (fx* (fx* 40 1280) 4)) 102))
              (not (fx= (u8-vec-ref dst (fx- (fx* (fx* 1280 800) 4) 1)) 17)))
        (error "bench-native-comp100: written pixel mismatch")
-       (sort-i64 acc)))
+       out))
     (t
      (let* ((t0 (sys-time-ns))
             ((d1 !u8-vec) (u8-vec-fill dst 0 (fx* (fx* 1280 800) 4) 17))
             ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 756) 4)))
             ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 40) 4)))
-            (dt (fx- (sys-time-ns) t0)))
-       (bench-native-comp100 d3 src strip 0 (fx- k 1) (cons dt acc))))))
+            (dt (fx- (sys-time-ns) t0))
+            ((o1 !i64-vec) (i64-vec-set out i dt)))
+       (bench-native-comp100 d3 src strip 0 (fx+ i 1) n o1)))))
 
-;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds.
-(def- bench-native-strip ((fb paint/UiFramebuffer) (st disp/UiStrip) (k i64) (acc (list i64))) -> (list i64) !io
-  (if (fx<= k 0) (sort-i64 acc)
+;; Sample strip render + full bytewise self-check at 1280x40 into a preallocated !i64-vec.
+(def- bench-native-strip ((fb paint/UiFramebuffer) (st disp/UiStrip) (i i64) (n i64) (out !i64-vec)) -> i64-vec !io
+  (if (fx>= i n) out
     (let* ((t0 (sys-time-ns))
            (ok (paint/os-paint-strip-verify fb 40 st "12:00"))
            (dt (fx- (sys-time-ns) t0)))
       (if (not ok) (error "bench-native-strip: strip verification returned false")
-        (bench-native-strip fb st (fx- k 1) (cons dt acc))))))
+        (let (((o1 !i64-vec) (i64-vec-set out i dt)))
+          (bench-native-strip fb st (fx+ i 1) n o1))))))
 
 ;; Sample shutter-to-still 1280x720 RGB PNG encode via png_enc in nanoseconds.
 (def- bench-native-still ((px u8-vec) (k i64) (acc (list i64))) -> (list i64) !io
@@ -197,6 +205,35 @@
         (if (fx> (len tok) 0) (f64 tok) -1.0))
       -1.0)))
 
+;; Compile and run the C11 -O3, Wasm32 + V8 JS, T2 zero-desktop-symbol delta, and desktop manifest arms in a temp dir.
+(def- run-external-arms () -> (map str any) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "osh5_bench_"
+    (lambda ((tdir str)) -> (map str any)
+      (let* ((has-gcc (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v gcc >/dev/null 2>&1") "") 0) 0))
+             (has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0))
+             (cbin (sh/path-join tdir "desktop_c_ref"))
+             (wb (sh/path-join tdir "desktop_bench.wasm"))
+             (t2-obj (sh/path-join tdir "t2_os_ref.o"))
+             (cc (if has-gcc (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "bench/alien_os/desktop_c_ref.c" "-o" cbin) "") (vec 1 "" "no gcc")))
+             (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin) "") (vec 1 "" "c_ref skipped")))
+             (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                                                 "--wasm-strip" "--wasm-no-eh" "--gc-size" "134217728" "--wasm-max-pages" "8192" "--lib-dir" "lib"
+                                                 "--file" "bench/alien_os/desktop_bench_wasm.aln" "--out-obj" wb) "")
+                   (vec 1 "" "no node")))
+             (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
+             ;; Empirically compile T2 os_ref_life and verify 0 desktop symbols in its linked ELF object!
+             (t2c (sh/exec-cmd (list "./build/alien" "--lib" "-O2" "--lib-dir" "lib" "--file" "lib/os_ref_life.aln" "--out-obj" t2-obj) ""))
+             (t2sym (if (fx= (at t2c 0) 0)
+                      (sh/exec-cmd (list "sh" "-c" (cat "nm '" t2-obj "' 2>/dev/null | grep -c 'os_ui_' || true")) "")
+                      (vec 1 "1" "")))
+             (t2-delta (if (and (fx= (at t2c 0) 0) (fx= (int (s/trim (at t2sym 1))) 0)) 0 -1))
+             (dist-tmp (sh/path-join tdir "dist"))
+             (bd (sh/exec-cmd (list "env" (cat "ALIEN_DESKTOP_DIST=" dist-tmp) "./build/alien-run" "--lib-dir" "lib" "examples/alien_os/desktop/build_desktop.aln") ""))
+             (man-raw (if (fx= (at bd 0) 0) (read-file (sh/path-join dist-tmp "manifest.json")) "{}")))
+        (map "c_ok" (fx= (at cr 0) 0) "c_json" (s/trim (at cr 1))
+             "jw_ok" (fx= (at jr 0) 0) "js_wasm_json" (s/trim (at jr 1))
+             "t2_desktop_syms" t2-delta "man_json" man-raw)))))
+
 ;; Main benchmark driver: native Alien -O2, C11 -O3, Wasm32 Alien -O2, V8 JS, adverse & SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((host-load (read-host-load-1m))
@@ -224,10 +261,19 @@
          (s-r6 (bench-native-root6 40 nil))
          (s-c48 (bench-native-compact48 d2 sid raw48 40 nil))
          (s-rt (bench-native-route sc4 40 nil))
-         (s-c10 (bench-native-comp10 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 400 256) 4) 85) 5 60 nil))
-         (s-c100 (bench-native-comp100 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 1280 756) 4) 102) (u8-vec-make (fx* (fx* 1280 40) 4) 34) 5 60 nil))
-         (_ws (bench-native-strip fb-strip st-strip 10 nil))
-         (s-st (bench-native-strip fb-strip st-strip 60 nil))
+         (s-c10 (i64-vec-to-sorted
+                  (with-arena
+                    (bench-native-comp10 (u8-vec-make (fx* (fx* 1280 800) 4) 17)
+                                         (u8-vec-make (fx* (fx* 400 256) 4) 85) 5 0 60 (i64-vec-make 60 0)))
+                  59 nil))
+         (s-c100 (i64-vec-to-sorted
+                   (with-arena
+                     (bench-native-comp100 (u8-vec-make (fx* (fx* 1280 800) 4) 17)
+                                           (u8-vec-make (fx* (fx* 1280 756) 4) 102)
+                                           (u8-vec-make (fx* (fx* 1280 40) 4) 34) 5 0 60 (i64-vec-make 60 0)))
+                   59 nil))
+         (_ws (bench-native-strip fb-strip st-strip 0 10 (i64-vec-make 10 0)))
+         (s-st (i64-vec-to-sorted (bench-native-strip fb-strip st-strip 0 60 (i64-vec-make 60 0)) 59 nil))
          (s-png (bench-native-still (u8-vec-make (fx* (fx* 1280 720) 3) 96) 15 nil))
          ;; Adverse workload: 56 surfaces + full scene graph + all tiles dirty
          (ta0 (sys-time-ns))
@@ -235,33 +281,7 @@
          (sc56 (disp/os-display-scene d56))
          (dt-adv (fx/ (fx- (sys-time-ns) ta0) 1000))
          ;; Compile & run C11 -O3 twin, Wasm32 Alien -O2 + V8 JS twin, and live T2 zero-desktop-symbol delta check!
-         (ext
-           (sh/with-temp-dir "osh5_bench_"
-             (lambda ((tdir str)) -> (map str any)
-               (let* ((has-gcc (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v gcc >/dev/null 2>&1") "") 0) 0))
-                      (has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0))
-                      (cbin (sh/path-join tdir "desktop_c_ref"))
-                      (wb (sh/path-join tdir "desktop_bench.wasm"))
-                      (t2-obj (sh/path-join tdir "t2_os_ref.o"))
-                      (cc (if has-gcc (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "bench/alien_os/desktop_c_ref.c" "-o" cbin) "") (vec 1 "" "no gcc")))
-                      (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin) "") (vec 1 "" "c_ref skipped")))
-                      (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
-                                                          "--wasm-strip" "--wasm-no-eh" "--gc-size" "134217728" "--wasm-max-pages" "8192" "--lib-dir" "lib"
-                                                          "--file" "bench/alien_os/desktop_bench_wasm.aln" "--out-obj" wb) "")
-                            (vec 1 "" "no node")))
-                      (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
-                      ;; Empirically compile T2 os_ref_life and verify 0 desktop symbols in its linked ELF object!
-                      (t2c (sh/exec-cmd (list "./build/alien" "--lib" "-O2" "--lib-dir" "lib" "--file" "lib/os_ref_life.aln" "--out-obj" t2-obj) ""))
-                      (t2sym (if (fx= (at t2c 0) 0)
-                               (sh/exec-cmd (list "sh" "-c" (cat "nm '" t2-obj "' 2>/dev/null | grep -c 'os_ui_' || true")) "")
-                               (vec 1 "1" "")))
-                      (t2-delta (if (and (fx= (at t2c 0) 0) (fx= (int (s/trim (at t2sym 1))) 0)) 0 -1))
-                      (dist-tmp (sh/path-join tdir "dist"))
-                      (bd (sh/exec-cmd (list "env" (cat "ALIEN_DESKTOP_DIST=" dist-tmp) "./build/alien-run" "--lib-dir" "lib" "examples/alien_os/desktop/build_desktop.aln") ""))
-                      (man-raw (if (fx= (at bd 0) 0) (read-file (sh/path-join dist-tmp "manifest.json")) "{}")))
-                 (map "c_ok" (fx= (at cr 0) 0) "c_json" (s/trim (at cr 1))
-                      "jw_ok" (fx= (at jr 0) 0) "js_wasm_json" (s/trim (at jr 1))
-                      "t2_desktop_syms" t2-delta "man_json" man-raw)))))
+         (ext (run-external-arms))
          (_ck (if (and (get ext "c_ok") (get ext "jw_ok")) t (error "desktop_bench: gcc or node arm failed")))
          (c-m (cdr (json/parse (get ext "c_json"))))
          (jw-m (cdr (json/parse (get ext "js_wasm_json"))))
