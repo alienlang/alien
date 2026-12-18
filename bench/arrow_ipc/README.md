@@ -14,15 +14,16 @@ ALIEN_PYTHON_BIN=/path/to/venv/bin/python3 \
 
 Optional overrides: `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/arrow_ipc/results.json`, 8-core pin `120-127`, 5 rounds x 5 iters, Python 3.12.15 / PyArrow 26.0.1, all Alien arms `med/min <= 1.063`; exact row/schema parity verified in runner output, not serialized as a JSON field)
+## Latest Verified Results (`bench/arrow_ipc/results.json`, 8-core pin `128-135`, 5 rounds x 5 iters, Python 3.12.15 / PyArrow 26.0.1, all arms `med/min <= 1.135`; exact row/schema parity verified in runner output, not serialized as a JSON field)
 
-- **Write in-memory (plain):** Alien **11.70 ms** vs PyArrow 20.38 ms (**1.74x faster**, 199.7 vs 371.5 MiB RSS).
-- **Write in-memory (LZ4_FRAME):** Alien **59.10 ms** vs PyArrow 100.23 ms (**1.70x faster**, 455.6 vs 493.5 MiB RSS).
-- **Read in-memory bytes + full validation (plain):** Alien **2.10 ms** vs PyArrow 28.68 ms (**13.66x faster**, 101.1 vs 155.0 MiB RSS).
-- **Read file via OSFile (plain):** Alien **21.10 ms** (100.3 MiB RSS) vs PyArrow 18.10 ms (254.9 MiB RSS, 2.54x lower RSS).
-- **Read compressed (`LZ4_FRAME` / `ZSTD`):** Alien in-memory bytes dropped to **18.00 ms** (`LZ4_FRAME`, `-61.2%` vs prior `46.40 ms`, approaching PyArrow `17.26 ms`) and **55.30 ms** (`ZSTD`, `-17.8%` vs prior `67.30 ms`, vs PyArrow `38.54 ms`); file reads dropped to **36.60 ms** (`LZ4_FRAME`, `-64.7%`, vs `24.23 ms`) and **106.30 ms** (`ZSTD`, vs `42.16 ms`).
+- **Write in-memory (plain) (`#1`):** Alien **11.00 ms** vs PyArrow 19.93 ms (**1.81x faster**, 199.7 vs 370.4 MiB RSS).
+- **Write in-memory (LZ4_FRAME) (`#1`):** Alien **57.90 ms** vs PyArrow 101.24 ms (**1.75x faster**, 453.7 vs 475.4 MiB RSS).
+- **Read in-memory bytes + full validation (plain) (`#1`):** Alien **1.70 ms** vs PyArrow 28.81 ms (**16.95x faster**, 101.1 vs 155.0 MiB RSS).
+- **Read in-memory bytes (`LZ4_FRAME`) (near-tie):** Alien **17.70 ms** vs PyArrow 18.09 ms (`1.02x`, within arm variance `med/min ~1.04`; `144` vs `164 ms` CPU, higher RSS `438.9` vs `258.8 MiB`).
+- **Read file via OSFile (plain):** Alien **21.70 ms** (100.3 MiB RSS) vs PyArrow 18.61 ms (253.6 MiB RSS, 2.53x lower RSS).
+- **Read compressed (`LZ4_FRAME` file / `ZSTD`):** `read file (ZSTD)` dropped `-33.3%` (from `106.30 ms`) to **70.90 ms** (`261.3 MiB` RSS vs PyArrow `43.90 ms`), `read in-memory bytes (ZSTD)` **54.10 ms** (vs `38.76 ms`), and `read file (LZ4_FRAME)` **37.40 ms** (`247.3 MiB` RSS vs `28.26 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Zero-copy `mmap-file` and lazy buffer views (`read file (plain)` 21.50 ms vs PyArrow `pa.memory_map` 0.37 ms; `read in-memory bytes (plain)` 2.20 ms vs PyArrow unvalidated 0.05 ms):** Alien's `mmap-file` copies the file into a GC-managed string and eagerly validates FlatBuffers/UTF-8 offsets. True zero-copy foreign-memory views are Active WIP.
-- **Compressed IPC decode (`LZ4_FRAME`, `ZSTD`):** Pure-Alien LZ4/Zstd frame decompression (`lib/lz4.aln`, `lib/zstd.aln`) and multi-batch decompression scheduling remain Active WIP.
+- **Zero-copy `mmap-file` and lazy buffer views (`read file (plain)` 22.70 ms vs PyArrow `pa.memory_map` 0.38 ms; `read in-memory bytes (plain)` 1.70 ms vs PyArrow unvalidated 0.05 ms):** Alien's `mmap-file` copies the file into a GC-managed string and eagerly validates FlatBuffers/UTF-8 offsets. True zero-copy foreign-memory views are Active WIP.
+- **Compressed IPC decode (`LZ4_FRAME` file read, `ZSTD` reads):** Pure-Alien LZ4/Zstd frame decompression (`lib/lz4.aln`, `lib/zstd.aln`) and multi-batch decompression scheduling remain Active WIP.
