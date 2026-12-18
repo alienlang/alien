@@ -105,42 +105,17 @@
           (strbuf-to-str s3))
         (replace-all-loop s next h2 n old nold new s2))))
 
-  ;; Toggle template-literal parity across unescaped backtick characters on one line,
-  ;; stopping at // comments when outside a template literal or quoted string.
-  (def- scan-backticks ((ln str) (i i64) (in-tmpl bool) (q i64)) -> bool
-    (if (>= i (len ln))
-      in-tmpl
-      (let ((c (byte ln i)))
-        (cond
-          (in-tmpl
-           (cond
-             ((= c 92) (scan-backticks ln (fx+ i 2) t 0))
-             ((= c 96) (scan-backticks ln (fx+ i 1) nil 0))
-             (t (scan-backticks ln (fx+ i 1) t 0))))
-          ((> q 0)
-           (cond
-             ((= c 92) (scan-backticks ln (fx+ i 2) nil q))
-             ((= c q) (scan-backticks ln (fx+ i 1) nil 0))
-             (t (scan-backticks ln (fx+ i 1) nil q))))
-          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47))
-           nil)
-          ((or (= c 34) (= c 39))
-           (scan-backticks ln (fx+ i 1) nil c))
-          ((= c 96)
-           (scan-backticks ln (fx+ i 1) t 0))
-          (t (scan-backticks ln (fx+ i 1) nil 0))))))
-
   ;; Strip line-level // comments and blank lines outside multi-line template literals.
   (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
     (if (null lines)
       (reverse acc)
       (let ((raw (car lines)))
         (if in-tmpl
-          (strip-lines-loop (cdr lines) (scan-backticks raw 0 t 0) (cons raw acc))
+          (strip-lines-loop (cdr lines) (wlex/scan-backticks raw 0 t 0) (cons raw acc))
           (let ((tln (str-trim raw)))
             (if (or (equal tln "") (str-starts-with tln "//"))
               (strip-lines-loop (cdr lines) nil acc)
-              (strip-lines-loop (cdr lines) (scan-backticks raw 0 nil 0) (cons tln acc))))))))
+              (strip-lines-loop (cdr lines) (wlex/scan-backticks raw 0 nil 0) (cons tln acc))))))))
 
   ;; Join a list of lines with "\n" while preserving empty lines verbatim (linear !strbuf).
   (def- join-lines-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -154,39 +129,6 @@
   (def strip-js-comments ((src str)) -> str
     (cat (join-lines-loop (strip-lines-loop (str-split-lines src) nil nil) t (strbuf-new 256)) "\n"))
 
-  ;; Split comma-separated declarators at bracket/quote depth 0 for "export const a=..., b=...;".
-  (def- collect-decl-idents ((s0 str) (i i64) (depth i64) (q i64) (expect-id bool)
-                             (acc (list str))) -> (list str)
-    (if (>= i (len s0))
-      (reverse acc)
-      (let ((c (byte s0 i)))
-        (cond
-          ((> q 0)
-           (cond
-             ((= c 92) (collect-decl-idents s0 (fx+ i 2) depth q nil acc))
-             ((= c q) (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))
-             (t (collect-decl-idents s0 (fx+ i 1) depth q nil acc))))
-          (expect-id
-           (if (or (= c 32) (= c 9))
-             (collect-decl-idents s0 (fx+ i 1) depth 0 t acc)
-             (let ((j (wlex/scan-ident-end s0 i (len s0))))
-               (if (> j i)
-                 (collect-decl-idents s0 j depth 0 nil (cons (sub s0 i j) acc))
-                 (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc)))))
-          ((and (= c 47) (< (fx+ i 1) (len s0)) (= (byte s0 (fx+ i 1)) 47))
-           (reverse acc))
-          ((or (= c 34) (= c 39) (= c 96))
-           (collect-decl-idents s0 (fx+ i 1) depth c nil acc))
-          ((or (= c 40) (= c 91) (= c 123))
-           (collect-decl-idents s0 (fx+ i 1) (fx+ depth 1) 0 nil acc))
-          ((or (= c 41) (= c 93) (= c 125))
-           (collect-decl-idents s0 (fx+ i 1) (if (> depth 0) (fx- depth 1) 0) 0 nil acc))
-          ((and (= depth 0) (= c 44))
-           (collect-decl-idents s0 (fx+ i 1) 0 0 t acc))
-          ((and (= depth 0) (= c 59))
-           (reverse acc))
-          (t (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))))))
-
   ;; True when trimmed line is the canonical AM namespace re-export (`export { AM };` or compact `export {AM};`).
   (def- export-am-line? ((ln str)) -> bool
     (or (equal ln "export { AM };") (equal ln "export {AM};")))
@@ -197,21 +139,21 @@
       (res/Ok (reverse acc))
       (let ((raw (car lines)))
         (if in-tmpl
-          (collect-exports (cdr lines) (scan-backticks raw 0 t 0) acc)
+          (collect-exports (cdr lines) (wlex/scan-backticks raw 0 t 0) acc)
           (let ((ln (str-trim raw)))
             (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-exports (cdr lines) nil acc)
-              (let ((nxt (scan-backticks raw 0 nil 0)))
+              (let ((nxt (wlex/scan-backticks raw 0 nil 0)))
                 (cond
                   ((export-am-line? ln)
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
                   ((str-starts-with ln "export const ")
-                   (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
+                   (let ((ids (wlex/collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
                      (if (null ids)
                        (res/Err (cat "web_bundle: empty export const declaration: " ln))
                        (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
                   ((str-starts-with ln "export let ")
-                   (let ((ids (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)))
+                   (let ((ids (wlex/collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)))
                      (if (null ids)
                        (res/Err (cat "web_bundle: empty export let declaration: " ln))
                        (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
@@ -313,11 +255,11 @@
       (res/Ok (reverse acc))
       (let ((raw (car lines)))
         (if in-tmpl
-          (rewrite-lines (cdr lines) (scan-backticks raw 0 t 0) exports-by-mod keep-am (cons raw acc))
+          (rewrite-lines (cdr lines) (wlex/scan-backticks raw 0 t 0) exports-by-mod keep-am (cons raw acc))
           (let ((tln (str-trim raw)))
             (if (or (equal tln "") (str-starts-with tln "//"))
               (rewrite-lines (cdr lines) nil exports-by-mod keep-am acc)
-              (let ((nxt (scan-backticks raw 0 nil 0)))
+              (let ((nxt (wlex/scan-backticks raw 0 nil 0)))
                 (match (rewrite-import-line tln exports-by-mod keep-am)
                   ((res/Err e) (res/Err e))
                   ((res/Ok rw)
@@ -347,12 +289,12 @@
     (or (equal nm "AlienWebHost") (equal nm "boot") (equal nm "AlienWebNativeRegistry")
         (equal nm "installStandardServices") (equal nm "scanFlatJson") (equal nm "TextMeasurer")))
 
-  ;; Add a list of >= 4-char non-public candidate decl identifiers into (seen . acc).
+  ;; Add a list of >= 3-char non-public candidate decl identifiers into (seen . acc).
   (def- add-top-cands ((names (list str)) (seen (map str bool)) (acc (list str)))
       -> (pair (map str bool) (list str))
     (if (null names) (cons seen acc)
       (let ((nm (car names)))
-        (if (or (< (len nm) 4) (equal nm "AM") (public-slim-export? nm) (has seen nm))
+        (if (or (< (len nm) 3) (equal nm "AM") (public-slim-export? nm) (has seen nm))
           (add-top-cands (cdr names) seen acc)
           (add-top-cands (cdr names) (put seen nm t) (cons nm acc))))))
 
@@ -364,8 +306,8 @@
     (if (null lines) (cons seen acc)
       (let* ((raw (car lines))
              (tln (str-trim raw))
-             (nxt-t (scan-backticks raw 0 in-tmpl 0))
-             (nd (fx+ depth (if in-tmpl 0 (line-brace-delta raw 0 0 0))))
+             (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0))
+             (nd (fx+ depth (if in-tmpl 0 (wlex/line-brace-delta raw 0 0 0))))
              (cands
                (if (and (not in-tmpl) (= depth 0))
                  (cond
@@ -374,7 +316,7 @@
                    ((str-starts-with tln "class ") (list (wlex/first-ident (sub tln 6 (len tln)) 0)))
                    ((and (str-starts-with tln "const ") (not (str-starts-with tln "const {"))
                          (not (str-starts-with tln "const [")) (not (str-starts-with tln "const AM=")))
-                    (collect-decl-idents (sub tln 6 (len tln)) 0 0 0 t nil))
+                    (wlex/collect-decl-idents (sub tln 6 (len tln)) 0 0 0 t nil))
                    (t nil))
                  nil))
              (next-p (add-top-cands cands seen acc)))
@@ -543,7 +485,7 @@
   (def- strip-es-import-lines ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
       (let* ((raw (car lines))
-             (nxt-t (scan-backticks raw 0 in-tmpl 0)))
+             (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0)))
         (if (and (not in-tmpl) (str-starts-with (str-trim raw) "import "))
           (strip-es-import-lines (cdr lines) nxt-t acc)
           (strip-es-import-lines (cdr lines) nxt-t (cons raw acc))))))
@@ -557,11 +499,53 @@
              (rmap (build-mangle-map (reverse cands) bad js 0 (map))))
         (if (= (len rmap) 0) js (rename-idents-lex js 0 rmap 0 "" 0 nil (strbuf-new (len js)))))))
 
+  ;; Strip ES imports/export keywords from pre-validated module lines for flat scope hoisting.
+  (def- hoist-strip-lines ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let* ((raw (car lines)) (tln (str-trim raw)) (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0)))
+        (cond
+          (in-tmpl (hoist-strip-lines (cdr lines) nxt-t (cons raw acc)))
+          ((or (equal tln "") (str-starts-with tln "//") (str-starts-with tln "import ") (export-am-line? tln))
+           (hoist-strip-lines (cdr lines) nxt-t acc))
+          ((or (str-starts-with tln "export const ") (str-starts-with tln "export let ")
+               (str-starts-with tln "export function ") (str-starts-with tln "export async function ")
+               (str-starts-with tln "export class "))
+           (hoist-strip-lines (cdr lines) nxt-t (cons (sub tln 7 (len tln)) acc)))
+          (t (hoist-strip-lines (cdr lines) nxt-t (cons tln acc)))))))
+
+  ;; Collect all depth-0 declarations for one hoisted module; fails closed on var/destructuring/multi-stmt/collisions.
+  (def- hoist-check-decls ((lines (list str)) (in-tmpl bool) (depth i64) (seen (map str bool)))
+      -> (pair bool (map str bool))
+    (if (null lines) (cons (= depth 0) seen)
+      (let* ((raw (car lines)) (tln (str-trim raw)) (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0))
+             (nd (fx+ depth (if in-tmpl 0 (wlex/line-brace-delta raw 0 0 0)))))
+        (if (or in-tmpl (> depth 0)) (hoist-check-decls (cdr lines) nxt-t nd seen)
+          (let ((blk-off (cond ((str-starts-with tln "function ") 9)
+                               ((str-starts-with tln "async function ") 15)
+                               ((str-starts-with tln "class ") 6) (t 0))))
+            (cond
+              ((or (str-starts-with tln "var ") (str-starts-with tln "const {") (str-starts-with tln "const [")
+                   (str-starts-with tln "let {") (str-starts-with tln "let [")) (cons nil seen))
+              ((> blk-off 0)
+               (if (not (wlex/single-top-item? tln 0 (len tln) 0 t nil 0)) (cons nil seen)
+                 (let ((r (wlex/hoist-add-names (list (wlex/first-ident (sub tln blk-off (len tln)) 0)) seen)))
+                   (if (car r) (hoist-check-decls (cdr lines) nxt-t nd (cdr r)) r))))
+              ((or (str-starts-with tln "const ") (str-starts-with tln "let "))
+               (let ((off (if (str-starts-with tln "const ") 6 4)))
+                 (if (not (and (= nd 0) (str-ends-with tln ";") (wlex/single-top-item? tln off (len tln) 0 nil nil 0)))
+                   (cons nil seen)
+                   (let ((r (wlex/hoist-add-names (wlex/collect-decl-idents (sub tln off (len tln)) 0 0 0 t nil) seen)))
+                     (if (car r) (hoist-check-decls (cdr lines) nxt-t nd (cdr r)) r)))))
+              (t (hoist-check-decls (cdr lines) nxt-t nd seen))))))))
+
   ;; Wrap one module in an isolated IIFE and register its derived exports for downstream modules.
+  ;; In slim+folded mode with pairwise-disjoint top-level decls, hoists into one shared IIFE for smaller gzip.
   (def- bundle-mods-loop ((mods (list (pair str str))) (exports-by-mod (map str (map str bool)))
                           (used-by-mod (map str (map str bool))) (folded-am bool) (slim bool)
                           (mangle-seen (map str bool)) (mangle-cands (list str))
-                          (user-bodies (list str)) (acc (list str))) -> (res/Result str str)
+                          (user-bodies (list str)) (acc (list str))
+                          (hoist-ok bool) (hoist-seen (map str bool)) (proto-ids (map str str))
+                          (hoist-acc (list str))) -> (res/Result str str)
     (if (null mods)
       (let ((re-specs (if slim
                         (list (cons "host" (list "AlienWebHost"))
@@ -580,7 +564,14 @@
         (match (check-top-reexports re-specs exports-by-mod)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let ((mini (minify-glue-js (cat (str-join-nonempty (reverse acc) "") re-tail))))
+           (let* ((raw-js (if (and slim folded-am hoist-ok)
+                            (cat "const _h=(()=>{\n"
+                                 (str-join-nonempty (reverse hoist-acc) "\n")
+                                 "\nreturn{AlienWebHost,AlienWebNativeRegistry,installStandardServices,scanFlatJson,TextMeasurer};\n})();\n"
+                                 "const _n=_h,_m=_h;\n"
+                                 re-tail)
+                            (cat (str-join-nonempty (reverse acc) "") re-tail)))
+                  (mini (minify-glue-js raw-js)))
              (res/Ok (if slim
                        (mangle-slim-internal mini (str-join-nonempty (reverse user-bodies) "\n") mangle-cands)
                        mini))))))
@@ -604,12 +595,27 @@
                      (body-s (join-lines-loop rw-lines t (strbuf-new 1024)))
                      (chunk (cat "const " (mod-var mname) "=(()=>{\n"
                                  body-s
-                                 "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n")))
+                                 "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n"))
+                     (pids2 (if (equal mname "protocol") (wlex/list-to-id-map ex-list proto-ids) proto-ids))
+                     (hl (if (and slim folded-am hoist-ok) (hoist-strip-lines lines nil nil) nil))
+                     (h-raw (if (and slim folded-am hoist-ok) (join-lines-loop hl t (strbuf-new 1024)) ""))
+                     (h-body (if (and slim folded-am hoist-ok (equal mname "codec") (> (len pids2) 0))
+                               (fold-consts-loop h-raw 0 pids2 t 0 "" nil nil nil 0 0 nil (strbuf-new 1024))
+                               h-raw))
+                     (h-chk (if (and slim folded-am hoist-ok
+                                     (not (str-contains h-body "/*"))
+                                     (not (contains-word? h-body "AM" 0))
+                                     (not (contains-word? h-body "eval" 0))
+                                     (not (contains-word? h-body "with" 0)))
+                              (hoist-check-decls hl nil 0 hoist-seen)
+                              (cons nil hoist-seen))))
                 (bundle-mods-loop (cdr mods)
                                   (put exports-by-mod mname (list-to-set ex-list (map)))
                                   used-by-mod folded-am slim (car mc) (cdr mc)
                                   (if slim (cons ub-s user-bodies) user-bodies)
-                                  (cons chunk acc))))))))))
+                                  (cons chunk acc)
+                                  (and hoist-ok (car h-chk)) (cdr h-chk) pids2
+                                  (if (and slim folded-am hoist-ok (car h-chk)) (cons h-body hoist-acc) hoist-acc))))))))))
 
   ;; True if string s0 is an integer literal ("-?[0-9]+").
   (def- int-lit-loop ((s0 str) (i i64)) -> bool
@@ -662,11 +668,11 @@
     (if (null lines) acc
       (let ((raw (car lines)))
         (if in-tmpl
-          (collect-proto-consts (cdr lines) (scan-backticks raw 0 t 0) acc)
+          (collect-proto-consts (cdr lines) (wlex/scan-backticks raw 0 t 0) acc)
           (let ((ln (str-trim raw)))
             (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-proto-consts (cdr lines) nil acc)
-              (let* ((nxt (scan-backticks raw 0 nil 0))
+              (let* ((nxt (wlex/scan-backticks raw 0 nil 0))
                      (kvs (parse-int-consts-line ln)))
                 (collect-proto-consts (cdr lines) nxt (put-consts-loop kvs acc)))))))))
 
@@ -1215,28 +1221,12 @@
           ((contains-word? ln "AM" 0) t)
           (t (body-uses-am? (cdr lines)))))))
 
-  ;; Count net brace delta ("{" - "}") on one line outside strings/templates/comments.
-  (def- line-brace-delta ((ln str) (i i64) (q i64) (d i64)) -> i64
-    (if (>= i (len ln)) d
-      (let ((c (byte ln i)))
-        (cond
-          ((> q 0)
-           (cond
-             ((= c 92) (line-brace-delta ln (fx+ i 2) q d))
-             ((= c q) (line-brace-delta ln (fx+ i 1) 0 d))
-             (t (line-brace-delta ln (fx+ i 1) q d))))
-          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47)) d)
-          ((or (= c 34) (= c 39) (= c 96)) (line-brace-delta ln (fx+ i 1) c d))
-          ((= c 123) (line-brace-delta ln (fx+ i 1) 0 (fx+ d 1)))
-          ((= c 125) (line-brace-delta ln (fx+ i 1) 0 (fx- d 1)))
-          (t (line-brace-delta ln (fx+ i 1) 0 d))))))
-
   ;; Extract top-level "export function <NAME>(...) { ... }" blocks from proto lines.
   (def- read-fn-block ((lines (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
     (if (or (<= depth 0) (null lines))
       (cons (reverse acc) lines)
       (let* ((ln (car lines))
-             (nd (fx+ depth (line-brace-delta ln 0 0 0)))
+             (nd (fx+ depth (wlex/line-brace-delta ln 0 0 0)))
              (acc1 (cons ln acc)))
         (if (<= nd 0)
           (cons (reverse acc1) (cdr lines))
@@ -1255,7 +1245,7 @@
            (split-proto-items (cdr lines) fns names other))
           ((str-starts-with ln "export function ")
            (let* ((fn-nm (wlex/first-ident (sub ln 16 (len ln)) 0))
-                  (rb (read-fn-block (cdr lines) (line-brace-delta ln 0 0 0) (list raw))))
+                  (rb (read-fn-block (cdr lines) (wlex/line-brace-delta ln 0 0 0) (list raw))))
              (split-proto-items (cdr rb) (put fns fn-nm (car rb)) (cons fn-nm names) other)))
           (t (split-proto-items (cdr lines) fns names (cons raw other)))))))
 
@@ -1473,19 +1463,28 @@
     (and (>= (len s0) 2) (let ((c0 (byte s0 0))) (and (>= c0 65) (<= c0 90)))
          (all-caps-ident-loop? s0 1)))
 
-  ;; Parse one binding item "<id> = AM.<fn>" -> id (or "").
+  ;; Parse one binding item "<id> = AM.<fn>" or pure arrow "<id> = (<params>) => AM.<fn>(...)" -> id (or "").
   (def- parse-am-alias-item ((item str)) -> str
     (let* ((body (str-trim item))
            (eq (str-index-of body "=")))
       (if (< eq 0) ""
         (let* ((lhs (str-trim (sub body 0 eq)))
                (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
-          (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs)
-                   (str-starts-with rhs "AM.")
-                   (let ((fn (sub rhs 3 (len rhs))))
-                     (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
-            lhs
-            "")))))
+          (cond
+            ((not (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs))) "")
+            ((and (str-starts-with rhs "AM.")
+                  (let ((fn (sub rhs 3 (len rhs))))
+                    (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
+             lhs)
+            ((and (str-starts-with rhs "(") (str-ends-with rhs ")"))
+             (let ((ar (str-index-of rhs ")=>AM.")))
+               (if (and (> ar 0) (plain-named-imports? (sub rhs 1 ar) 0 (fx- ar 1)))
+                 (let* ((after (sub rhs (fx+ ar 6) (len rhs)))
+                        (fn (wlex/first-ident after 0))
+                        (fnl (len fn)))
+                   (if (and (> fnl 0) (< fnl (len after)) (= (byte after fnl) 40)) lhs ""))
+                 "")))
+            (t ""))))))
 
   ;; Parse comma-separated pure "<id> = AM.<fn>" items; returns list of (id . raw-item) iff EVERY item matches.
   (def- parse-export-am-alias-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
@@ -1499,7 +1498,7 @@
   (def- parse-export-am-aliases ((ln str)) -> (list (pair str str))
     (if (and (str-starts-with ln "export const ") (str-ends-with ln ";"))
       (let ((body (str-trim (sub ln 13 (fx- (len ln) 1)))))
-        (parse-export-am-alias-items (str-split-comma body) nil))
+        (parse-export-am-alias-items (split-top-comma body 0 0 0 nil) nil))
       nil))
 
   ;; Count whole-word occurrences of nm in lines.
@@ -1930,7 +1929,7 @@
                       (cat (join-lines-loop surviving t (strbuf-new 128)) "\n" proto-folded)))
                   proto-src))
               (all-mods (cons (cons "protocol" proto-eff) consumers-eff)))
-         (bundle-mods-loop all-mods (map) used-by-mod can-fold slim (map) nil nil nil)))))
+         (bundle-mods-loop all-mods (map) used-by-mod can-fold slim (map) nil nil nil (and slim can-fold) (map) (map) nil)))))
 
   ;; Checked bundler returning Result(bundle, err) for pure unit testing and fail-closed builds.
   (def bundle-core-js-checked ((proto-src str) (codec-src str) (meas-src str) (nat-src str)

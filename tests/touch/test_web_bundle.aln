@@ -498,6 +498,59 @@
 
 ;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
 ;; multi-line template literal preservation, and fail-closed validation.
+;; Verify fail-closed slim scope hoisting, collision/multi-stmt fallbacks, dead arrow AM alias pruning, and ASI-safe block newline elision.
+(def- test-slim-scope-hoist-and-asi () -> i64
+  (let* ((proto (cat "export const A = 1;\nexport function usedFn(x) { return x + A; }\nexport function deadFn(x) { return x + 2; }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                     "export const deadArrow=(a,b)=>AM.deadFn(a,b);\n"
+                     "export function useCodec(v) { return AM.usedFn(v); }\n"))
+         (codec-trap (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                          "export const keepTrap=(sideEff(\")=>AM.deadFn(1)\"),1);\n"
+                          "export function useCodec(v) { return AM.usedFn(v); }\n"))
+         (meas "export class TextMeasurer {}\n")
+         (nat "export class AlienWebNativeRegistry {}\nexport function installStandardServices(r,{a=1}={}) { return r; }\nexport function scanFlatJson() {}\n")
+         (gest "export function gestOk(x) { return x + 1; }\n")
+         (rec "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+         (host (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+                    "export class AlienWebHost { run(v) { return recOk(v); } }\n"
+                    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot(){ return new AlienWebHost(); }\n"
+                    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+         (hoisted (wb/bundle-core-js-slim proto codec meas nat gest rec host))
+         (trapped (wb/bundle-core-js-slim proto codec-trap meas nat gest rec host))
+         (coll-rec (cat "const shared = 2;\n" rec))
+         (coll-gest (cat "const shared = 1;\n" gest))
+         (collided (wb/bundle-core-js-slim proto codec meas nat coll-gest coll-rec host))
+         (multi-gest (cat "const a = 1; const shared = 1;\n" gest))
+         (multi-coll (wb/bundle-core-js-slim proto codec meas nat multi-gest coll-rec host))
+         (glob-gest (cat "const Object = 1;\n" gest))
+         (glob-fb (wb/bundle-core-js-slim proto codec meas nat glob-gest rec host))
+         (asi-fn (wb/minify-glue-js "function f() {}\nfoo();\nclass C { a() {}\n b() {} }\nbar();\n"))
+         (asi-arr (wb/minify-glue-js "const f = () => {}\nfoo();\nconst g = () => {}\n/re/.test(s);\nconst o = {}\nbar();\n")))
+    (need (and (not (s/contains hoisted "const _p="))
+               (not (s/contains hoisted "const _c="))
+               (not (s/contains hoisted "deadArrow"))
+               (not (s/contains hoisted "deadFn"))
+               (s/contains hoisted "const _n=_h,_m=_h;")
+               (s/contains hoisted "export const{AlienWebHost}=_h;")
+               (s/contains hoisted "export const{TextMeasurer}=_m;"))
+          (cat "disjoint slim modules must scope-hoist into single _h IIFE and prune pure dead arrow alias: got " hoisted))
+    (need (s/contains trapped "sideEff(\")=>AM.deadFn(1)\")")
+          (cat "side-effecting initializer containing )=>AM.fn( string must never be pruned: got " trapped))
+    (need (and (s/contains collided "const _g=(()=>{") (s/contains collided "const _r=(()=>{"))
+          (cat "colliding top-level decls must fall back fail-closed to 7-IIFE: got " collided))
+    (need (and (s/contains multi-coll "const _g=(()=>{") (s/contains multi-coll "const _r=(()=>{"))
+          (cat "multi-statement top-level decl line must fall back fail-closed to 7-IIFE: got " multi-coll))
+    (need (and (s/contains glob-fb "const _g=(()=>{") (s/contains glob-fb "const _r=(()=>{"))
+          (cat "global-shadowing top-level decl must fall back fail-closed to 7-IIFE: got " glob-fb))
+    (need (equal asi-fn "function f(){}foo();class C{a(){}b(){}}bar();\n")
+          (cat "statement/method block closings must elide non-ASI newlines: got " asi-fn))
+    (need (and (s/contains asi-arr "const f=()=>{}\nfoo();")
+               (s/contains asi-arr "const g=()=>{}\n/re/.test(s);")
+               (s/contains asi-arr "const o={}\nbar();"))
+          (cat "arrow and object literal closings must preserve ASI newlines: got " asi-arr))
+    0))
+
 (def xa-cli-main () -> i64 (!io)
   (let* ((proto "// protocol constants\nexport const MAGIC = 42;\nexport const NEG = -7;\nexport const UNUSED_CONST = 999;\nexport const X = 1, Y = (a, b) => a + b;\nexport function initHelper() { return MAGIC; }\nexport const INIT_VAL = initHelper();\nexport function usedFn(v) { return v === MAGIC; }\nexport function deadFn() { return UNUSED_CONST; }\n")
          (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\nexport const check = (v) => AM.usedFn(v) ? (AM.MAGIC - AM.NEG) : 0;\n")
@@ -842,6 +895,7 @@
     (test-local-const-shadow-c)
     (test-pure-str-helpers)
     (test-w24b-bundler)
+    (test-slim-scope-hoist-and-asi)
     (test-r536-template-stack)
     (test-template-and-hazard-regressions)
     ;; Regression: prefix-colliding identifiers must prune unused constants cleanly in linear time.

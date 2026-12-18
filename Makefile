@@ -1076,7 +1076,7 @@ test-dw: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
 
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite.
-test-touch: build/alien-compiler build/alien build/alien-run
+test-touch: build/alien-compiler build/alien build/alien-run build/alien-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/touch/run_touch_tests.aln "$$TD"
 
 # Run AlienTouch native Swift 6 + Kotlin/Compose codegen 4-engine parity and eject gate.

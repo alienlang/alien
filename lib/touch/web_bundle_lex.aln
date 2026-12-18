@@ -10,6 +10,8 @@
           skip-ws-nl-cmt safe-scan-regex-end asi-prev-continues? asi-prev-kw-continues? asi-next-continues-at?
           scan-regex-end scan-quoted-end scan-template-end
           skip-line-cmt skip-blk-cmt skip-blk-cmt-info skip-hws
+          scan-backticks line-brace-delta collect-decl-idents
+          js-global-name? single-top-item? hoist-add-names list-to-id-map
           minify-glue-js minify-css rewrite-core-imports)
 
   ;; True if byte c is valid inside a JS identifier.
@@ -419,7 +421,7 @@
   (def nl-next-prev ((prev-c i64) (prev-kw str)) -> i64
     (cond
       ((not (asi-stmt-end-ok? prev-c)) prev-c)
-      ((or (= prev-c 0) (= prev-c 10) (= prev-c 59) (= prev-c 125) (regex-after-kw? prev-kw)
+      ((or (= prev-c 0) (= prev-c 10) (= prev-c 59) (= prev-c 125) (= prev-c 5) (regex-after-kw? prev-kw)
            (equal prev-kw "break") (equal prev-kw "continue") (equal prev-kw "debugger")) 10)
       (t 2)))
 
@@ -582,7 +584,7 @@
                  (had-nl
                   (let ((nefn (efn-drop-async expr-fn))
                         (nkw (nl-keep-kw prev-kw)))
-                    (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (= prev-c 59) (= prev-c 123))
+                    (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (= prev-c 59) (= prev-c 123) (and (= prev-c 125) (not (= nxt 47))))
                       (minify-js-loop src j prev-c prev-kw cstack after-ctrl bstack tern pdepth nefn sb)
                       (minify-js-loop src j (nl-next-prev prev-c prev-kw) nkw cstack after-ctrl bstack tern pdepth nefn (strbuf-push-byte! sb 10)))))
                  ((js-token-hazard? prev-c nxt)
@@ -604,9 +606,9 @@
                     (j (skip-hws src i1))
                     (nxt (if (< j n) (byte src j) 0))
                     (nefn (efn-drop-async expr-fn)))
-               ;; Never drop newline after '}' unless closing an outer block (ASI on `const f = () => {}\nf();`).
+               ;; Drop newline after non-expression statement/declaration/method '}' (prev-c=125) unless next is '/', keeping expr (1) & arrow (5).
                (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (>= j n) (= nxt 125)
-                       (= prev-c 59) (= prev-c 123) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
+                       (= prev-c 59) (= prev-c 123) (and (= prev-c 125) (not (= nxt 47))) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
                  (minify-js-loop src j prev-c prev-kw cstack after-ctrl bstack tern pdepth nefn sb)
                  (minify-js-loop src j (nl-next-prev prev-c prev-kw) (nl-keep-kw prev-kw) cstack after-ctrl bstack tern pdepth nefn (strbuf-push-byte! sb 10)))))
             ((or (= c 32) (= c 9))
@@ -659,20 +661,22 @@
             ((= c 123)
              (let* ((use-efn (and (not (null expr-fn)) (= (car expr-fn) pdepth)))
                     (bkind (cond (use-efn 1)
+                                 ((= prev-c 3) 3)
                                  ((or (equal prev-kw "default") (expr-brace-open? prev-c prev-kw after-ctrl (equal prev-kw ":") nil)) 2)
                                  (t 0)))
                     (sefn (if use-efn (cdr expr-fn) (clear-efn expr-fn pdepth))))
                (minify-js-loop src (fx+ i 1) c "" (cons 0 cstack) nil (cons (cons bkind (cons tern (cons pdepth sefn))) bstack) 0 0 nil (strbuf-push-byte! sb c))))
             ((= c 125)
-             (let* ((was-expr (and (not (null bstack)) (> (car (car bstack)) 0)))
+             (let* ((bk (if (null bstack) 0 (car (car bstack))))
+                    (was-expr (or (= bk 1) (= bk 2)))
                     (saved-t (if (null bstack) 0 (car (cdr (car bstack)))))
                     (saved-p (if (null bstack) 0 (car (cdr (cdr (car bstack))))))
                     (saved-e (if (null bstack) nil (cdr (cdr (cdr (car bstack))))))
                     (rest-bs (if (null bstack) nil (cdr bstack)))
                     (ncs (if (null cstack) nil (cdr cstack)))
                     (in-for-lhs (and (not (null ncs)) (= (car ncs) 2))))
-               ;; Value-producing '}' (or for-of destructuring '}') emits value-end sentinel 1; block '}' emits 125 (regex ok).
-               (minify-js-loop src (fx+ i 1) (if (or was-expr in-for-lhs) 1 125) "" ncs nil rest-bs saved-t saved-p saved-e (strbuf-push-byte! sb c))))
+               ;; Value-producing '}' emits 1, arrow body '}' emits 5 (keeps ASI newline), statement block '}' emits 125.
+               (minify-js-loop src (fx+ i 1) (cond ((or was-expr in-for-lhs) 1) ((= bk 3) 5) (t 125)) "" ncs nil rest-bs saved-t saved-p saved-e (strbuf-push-byte! sb c))))
             ((= c 59)
              (minify-js-loop src (fx+ i 1) c "" (cstack-degrade-for cstack) nil bstack tern pdepth (clear-efn expr-fn pdepth) (strbuf-push-byte! sb c)))
             ((or (= c 11) (= c 12))
@@ -683,7 +687,7 @@
                     (nxt (if (< j n) (byte src j) 0))
                     (nefn (efn-drop-async expr-fn)))
                (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (>= j n) (= nxt 125)
-                       (= prev-c 59) (= prev-c 123) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
+                       (= prev-c 59) (= prev-c 123) (and (= prev-c 125) (not (= nxt 47))) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
                  (minify-js-loop src j prev-c prev-kw cstack after-ctrl bstack tern pdepth nefn sb)
                  (minify-js-loop src j (nl-next-prev prev-c prev-kw) (nl-keep-kw prev-kw) cstack after-ctrl bstack tern pdepth nefn (strbuf-push-byte! sb 10)))))
             ((= c 92)
@@ -966,6 +970,97 @@
                            ((and (= imp-st 3) (= c 42)) 3)
                            (t 0))))
                (rewrite-imports-lex src (fx+ i 1) nimp bstack tern pdepth (efn-drop-async expr-fn) c "" ncs nil (strbuf-push-byte! sb c)))))))))
+
+  ;; Toggle template-literal parity across unescaped backticks on one line, stopping at // comments.
+  (def scan-backticks ((ln str) (i i64) (in-tmpl bool) (q i64)) -> bool
+    (if (>= i (len ln)) in-tmpl
+      (let ((c (byte ln i)))
+        (cond
+          (in-tmpl
+           (cond ((= c 92) (scan-backticks ln (fx+ i 2) t 0))
+                 ((= c 96) (scan-backticks ln (fx+ i 1) nil 0))
+                 (t (scan-backticks ln (fx+ i 1) t 0))))
+          ((> q 0)
+           (cond ((= c 92) (scan-backticks ln (fx+ i 2) nil q))
+                 ((= c q) (scan-backticks ln (fx+ i 1) nil 0))
+                 (t (scan-backticks ln (fx+ i 1) nil q))))
+          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47)) nil)
+          ((or (= c 34) (= c 39)) (scan-backticks ln (fx+ i 1) nil c))
+          ((= c 96) (scan-backticks ln (fx+ i 1) t 0))
+          (t (scan-backticks ln (fx+ i 1) nil 0))))))
+
+  ;; Count net brace delta ("{" - "}") on one line outside strings/templates/comments.
+  (def line-brace-delta ((ln str) (i i64) (q i64) (d i64)) -> i64
+    (if (>= i (len ln)) d
+      (let ((c (byte ln i)))
+        (cond
+          ((> q 0)
+           (cond ((= c 92) (line-brace-delta ln (fx+ i 2) q d))
+                 ((= c q) (line-brace-delta ln (fx+ i 1) 0 d))
+                 (t (line-brace-delta ln (fx+ i 1) q d))))
+          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47)) d)
+          ((or (= c 34) (= c 39) (= c 96)) (line-brace-delta ln (fx+ i 1) c d))
+          ((= c 123) (line-brace-delta ln (fx+ i 1) 0 (fx+ d 1)))
+          ((= c 125) (line-brace-delta ln (fx+ i 1) 0 (fx- d 1)))
+          (t (line-brace-delta ln (fx+ i 1) 0 d))))))
+
+  ;; Split comma-separated declarators at bracket/quote depth 0 for "export const a=..., b=...;".
+  (def collect-decl-idents ((s0 str) (i i64) (depth i64) (q i64) (expect-id bool) (acc (list str))) -> (list str)
+    (if (>= i (len s0)) (reverse acc)
+      (let ((c (byte s0 i)))
+        (cond
+          ((> q 0)
+           (cond ((= c 92) (collect-decl-idents s0 (fx+ i 2) depth q nil acc))
+                 ((= c q) (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))
+                 (t (collect-decl-idents s0 (fx+ i 1) depth q nil acc))))
+          (expect-id
+           (if (or (= c 32) (= c 9))
+             (collect-decl-idents s0 (fx+ i 1) depth 0 t acc)
+             (let ((j (scan-ident-end s0 i (len s0))))
+               (if (> j i)
+                 (collect-decl-idents s0 j depth 0 nil (cons (sub s0 i j) acc))
+                 (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc)))))
+          ((and (= c 47) (< (fx+ i 1) (len s0)) (= (byte s0 (fx+ i 1)) 47)) (reverse acc))
+          ((or (= c 34) (= c 39) (= c 96)) (collect-decl-idents s0 (fx+ i 1) depth c nil acc))
+          ((or (= c 40) (= c 91) (= c 123)) (collect-decl-idents s0 (fx+ i 1) (fx+ depth 1) 0 nil acc))
+          ((or (= c 41) (= c 93) (= c 125)) (collect-decl-idents s0 (fx+ i 1) (if (> depth 0) (fx- depth 1) 0) 0 nil acc))
+          ((and (= depth 0) (= c 44)) (collect-decl-idents s0 (fx+ i 1) 0 0 t acc))
+          ((and (= depth 0) (= c 59)) (reverse acc))
+          (t (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))))))
+
+  ;; True when id matches a JS/Web global or builtin name that must not be shadowed across scope-hoisted modules.
+  (def js-global-name? ((nm str)) -> bool
+    (fx>= (string-find
+            " AM Object Array Map Set WeakMap WeakSet Math Number String Boolean Error TypeError RangeError RegExp Promise Symbol BigInt Uint8Array Uint16Array Uint32Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array DataView ArrayBuffer TextEncoder TextDecoder AbortController Intl JSON Reflect Proxy URL Headers Request Response Blob File Event CustomEvent HTMLElement Element Node Document Window Worker MessageChannel BroadcastChannel globalThis window document navigator location history localStorage sessionStorage performance console setTimeout clearTimeout queueMicrotask requestAnimationFrame WebAssembly Infinity NaN undefined fetch crypto caches self parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent atob btoa structuredClone eval arguments "
+            (cat " " nm " ") 0)
+          0))
+
+  ;; True when top-level line s[i..n) has at most one statement (blk?=nil: no early depth-0 ';'; blk?=t: outer '{...}' does not close before end).
+  (def single-top-item? ((s str) (i i64) (n i64) (d i64) (blk? bool) (op? bool) (q i64)) -> bool
+    (if (>= i n) t
+      (let ((c (byte s i)))
+        (cond
+          ((> q 0) (single-top-item? s (fx+ i (if (= c 92) 2 1)) n d blk? op? (if (= c q) 0 q)))
+          ((or (= c 34) (= c 39) (= c 96)) (single-top-item? s (fx+ i 1) n d blk? op? c))
+          ((or (= c 40) (= c 91)) (single-top-item? s (fx+ i 1) n (fx+ d 1) blk? op? 0))
+          ((or (= c 41) (= c 93)) (single-top-item? s (fx+ i 1) n (if (> d 0) (fx- d 1) 0) blk? op? 0))
+          ((= c 123) (single-top-item? s (fx+ i 1) n (fx+ d 1) blk? (or op? (= d 0)) 0))
+          ((= c 125)
+           (let ((nd (if (> d 0) (fx- d 1) 0)))
+             (if (and blk? op? (= nd 0) (< (fx+ i 1) n)) nil (single-top-item? s (fx+ i 1) n nd blk? op? 0))))
+          ((and (not blk?) (= d 0) (= c 59) (< (fx+ i 1) n)) nil)
+          (t (single-top-item? s (fx+ i 1) n d blk? op? 0))))))
+
+  ;; Register top-level declaration names into seen; returns (ok . seen) fail-closed on collisions or globals.
+  (def hoist-add-names ((names (list str)) (seen (map str bool))) -> (pair bool (map str bool))
+    (if (null names) (cons t seen)
+      (let ((nm (car names)))
+        (if (or (= (len nm) 0) (js-global-name? nm) (has seen nm)) (cons nil seen)
+          (hoist-add-names (cdr names) (put seen nm t))))))
+
+  ;; Build identity map {nm -> nm} from exported protocol symbols for AM.<fn> -> <fn> rewriting.
+  (def list-to-id-map ((xs (list str)) (m (map str str))) -> (map str str)
+    (if (null xs) m (list-to-id-map (cdr xs) (put m (car xs) (car xs)))))
 
   ;; Rewrite app/playground imports & re-exports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
   (def rewrite-core-imports ((src str)) -> str
