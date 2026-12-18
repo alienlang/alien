@@ -1,0 +1,776 @@
+;;; lib/otel/sdk.aln -- Effect-polymorphic OpenTelemetry TracerProvider SDK (SyncTracerProvider & ActorTracerProvider)
+;;; ZERO !exec, ZERO !ffi, ZERO !net, ZERO !fs: compiles cleanly on x86-64, AArch64, and strict Wasm32 (--caps trace,io).
+;;; Implements Section 5.1 (S6-3, S7-4, S8-1, S8-2, S11-1, S12-2, S14-1, S14-2, S15-1):
+;;;   * SyncTracerProvider(!e) over canonical sink: (fn (str) (Result bool str) !e)
+;;;   * Fixed 64 KiB (65,536 B) sub-batching + scalar-ack raw flush for Wasm32 zero-GC-gap FFI export
+;;;   * Pure (!trace !io) O(1)-amortized Wasm32 host-pull staging queue (OtelWasmStaging)
+;;;   * ACR ActorTracerProvider(!e) with correlated monitored per-call proxy, incarnation-scoped cfg_version,
+;;;     re-entrancy guard (self == proc_pid), and dense runtime BSS outcome decoding (rt_otel_proc_outcomes[64]).
+
+(module otel.sdk
+  (export
+    OTEL-FMT-PROTOBUF OTEL-FMT-JSON OTEL-WASM-STAGING-CAP
+    OTEL-INC-RUNNING OTEL-INC-SHUTDOWN-COMPLETE OTEL-INC-SHUTDOWN-INCOMPLETE OTEL-INC-EXPIRED-UNKNOWN
+    OtelDrainCap OtelSink OtelRawSink
+    FlushStats make-flushstats flushstats-p
+    flushstats-exported-spans flushstats-exported-batches
+    flushstats-decode-errors flushstats-sink-errors flushstats-fence-ok
+    ShutdownStats make-shutdownstats shutdownstats-p
+    shutdownstats-complete shutdownstats-already-stopped shutdownstats-flush
+    OtelStats make-otelstats otelstats-p
+    otelstats-drained otelstats-ring-dropped otelstats-scope-oom-drops
+    otelstats-overflow-spans otelstats-shutdown-discarded
+    otelstats-materialization-lost otelstats-sink-export-lost
+    OtelWasmStaging make-otelwasmstaging otelwasmstaging-p
+    otelwasmstaging-count otelwasmstaging-total-bytes
+    SyncTracerProvider make-synctracerprovider synctracerprovider-p
+    synctracerprovider-cap synctracerprovider-inc-id synctracerprovider-resource
+    synctracerprovider-scope synctracerprovider-schema-url synctracerprovider-fmt
+    synctracerprovider-max-batch-bytes synctracerprovider-sink
+    ActorTracerProvider make-actortracerprovider actortracerprovider-p
+    actortracerprovider-inc-id actortracerprovider-proc-pid
+    otel-decode-raw-batch otel-subbatch-encode
+    otel-wasm-staging-new otel-wasm-staging-push otel-wasm-take-batch
+    otel-sync-provider-start-with-cap otel-sync-provider-start
+    otel-set-sampler otel-stats
+    otel-force-flush otel-force-flush-raw otel-wasm-flush-to-staging
+    otel-shutdown otel-sync-release
+    otel-start-batch-processor
+    otel-actor-force-flush otel-actor-set-sampler otel-actor-shutdown)
+
+  (import result :as res)
+  (import otel.proto_wire :as pw)
+  (import otel.proto_json :as pj)
+
+  ;; Canonical OTLP wire format constants.
+  (def OTEL-FMT-PROTOBUF () -> i64 0)
+  (def OTEL-FMT-JSON () -> i64 1)
+
+  ;; Fixed 64 KiB Wasm32 linear-memory static staging cap (Section 5.1, S14-2).
+  (def OTEL-WASM-STAGING-CAP () -> i64 65536)
+
+  ;; Runtime BSS incarnation terminal outcome codes (rt_otel_proc_outcomes[64]).
+  (def OTEL-INC-RUNNING () -> i64 0)
+  (def OTEL-INC-SHUTDOWN-COMPLETE () -> i64 1)
+  (def OTEL-INC-SHUTDOWN-INCOMPLETE () -> i64 2)
+  (def OTEL-INC-EXPIRED-UNKNOWN () -> i64 3)
+
+  ;; Opaque runtime-minted drain capability handle (nullable to match Layer A validation stub & --no-otel erasure).
+  (type OtelDrainCap (? (vec i64)))
+
+  ;; Canonical live-compiling OTLP export callback signature (Section 5.1, S8-1).
+  (type (OtelSink !e) (fn (str) (res/Result bool str) !e))
+
+  ;; Scalar-returning OTLP export callback (0 = accepted, non-zero = error) enabling zero-GC-gap ack (S14-2).
+  (type (OtelRawSink !e) (fn (str) i64 !e))
+
+  ;; Summary counters returned by a completed flush operation.
+  (struct FlushStats
+    (exported-spans i64)
+    (exported-batches i64)
+    (decode-errors i64)
+    (sink-errors i64)
+    (fence-ok bool))
+
+  ;; Summary status returned by a completed provider shutdown.
+  (struct ShutdownStats
+    (complete bool)
+    (already-stopped bool)
+    (flush FlushStats))
+
+  ;; Point-in-time snapshot of all 7 ordered runtime accounting counters.
+  (struct OtelStats
+    (drained i64)
+    (ring-dropped i64)
+    (scope-oom-drops i64)
+    (overflow-spans i64)
+    (shutdown-discarded i64)
+    (materialization-lost i64)
+    (sink-export-lost i64))
+
+  ;; Pure two-list amortized O(1) FIFO staging queue for Wasm32 host-pull export (zero !ffi).
+  (struct OtelWasmStaging
+    (front (list str))
+    (back (list str))
+    (count i64)
+    (total-bytes i64))
+
+  ;; Synchronous effect-polymorphic TracerProvider owning an OtelDrainCap and exporter sink.
+  (struct (SyncTracerProvider !e)
+    (cap OtelDrainCap)
+    (inc-id i64)
+    (resource pw/OtelResource)
+    (scope pw/OtelScope)
+    (schema-url str)
+    (fmt i64)
+    (max-batch-bytes i64)
+    (sink (OtelSink !e)))
+
+  ;; Plain-data reply ADT delivered from the background processor to a per-call proxy actor.
+  (data BspReply
+    (BspFlushRep (r (res/Result FlushStats str)))
+    (BspSamplerRep (r (res/Result bool str)))
+    (BspShutdownRep (r (res/Result ShutdownStats str))))
+
+  ;; Plain-data command ADT delivered to the background BatchSpanProcessor actor (zero closures).
+  (data BspMsg
+    (BspCmdFlush (tmo i64) (reply (pid BspReply)))
+    (BspCmdSampler (ver i64) (mb i64) (ppm i64) (reply (pid BspReply)))
+    (BspCmdShutdown (tmo i64) (reply (pid BspReply))))
+
+  ;; Correlated reply ADT delivered from a per-call proxy actor back to its caller.
+  (data BspProxyDone
+    (BspDoneFlush (who (pid BspReply)) (r (res/Result FlushStats str)))
+    (BspDoneSampler (who (pid BspReply)) (r (res/Result bool str)))
+    (BspDoneShutdown (who (pid BspReply)) (r (res/Result ShutdownStats str)))
+    (BspDoneInit (who (pid BspInitMsg)) (r (res/Result ActorTracerProvider str))))
+
+  ;; Internal startup handshake ADT between init proxy and background processor.
+  (data BspInitMsg
+    (BspInitOk (inc-id i64))
+    (BspInitErr (msg str)))
+
+  ;; Handle to a running ACR background BatchSpanProcessor actor and its dense incarnation id.
+  (struct ActorTracerProvider
+    (inc-id i64)
+    (proc-pid (pid BspMsg)))
+
+  ;; Internal step outcome returned from one bounded sync-op drain chunk.
+  (data FlushStep
+    (StepDone (spans i64) (batches i64))
+    (StepMore (fid i64) (spans i64) (batches i64))
+    (StepErr (msg str)))
+
+  ;; Internal pure helper returning an empty FlushStats record.
+  (def- empty-flush-stats ((fok bool)) -> FlushStats
+    (make-flushstats 0 0 0 0 fok))
+
+  ;; Extract a string error message from a raw Layer A runtime (nil . err) pair.
+  (def- (pair-err-str a) ((v a)) -> str
+    (if (stringp v) (str v) "otel-runtime-error"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure OTEL_RAW_V1 Batch Decode & O(N log N) Bounded Sub-Batching (<= 64 KiB)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode all OTEL_RAW_V1 strings in raws[i..n), accumulating decoded spans and malformed record count.
+  (def- decode-raw-loop ((raws (vec str)) (i i64) (n i64) (acc (list pw/OtelRawSpan)) (errs i64))
+                        -> (pair (vec pw/OtelRawSpan) i64)
+    (if (fx>= i n)
+      (cons (apply vec (reverse acc)) errs)
+      (match (pw/otel-raw-v1-decode (at raws i))
+        ((res/Err _) (decode-raw-loop raws (fx+ i 1) n acc (fx+ errs 1)))
+        ((res/Ok sp) (decode-raw-loop raws (fx+ i 1) n (cons sp acc) errs)))))
+
+  ;; Decode a drained vector of OTEL_RAW_V1 span records into (spans . decode-error-count).
+  (def otel-decode-raw-batch ((raws (vec str))) -> (pair (vec pw/OtelRawSpan) i64)
+    (decode-raw-loop raws 0 (len raws) nil 0))
+
+  ;; Copy spans[lo..hi) into a compact sub-vector for OTLP batch framing.
+  (def- slice-spans-loop ((spans (vec pw/OtelRawSpan)) (i i64) (hi i64) (acc (list pw/OtelRawSpan)))
+                         -> (vec pw/OtelRawSpan)
+    (if (fx>= i hi)
+      (apply vec (reverse acc))
+      (slice-spans-loop spans (fx+ i 1) hi (cons (at spans i) acc))))
+
+  ;; Encode one span vector into an OTLP v1.3.2 ExportTraceServiceRequest (Protobuf or JSON).
+  (def- encode-trace-batch ((r pw/OtelResource) (sc pw/OtelScope) (spans (vec pw/OtelRawSpan))
+                            (schema-url str) (fmt i64)) -> str
+    (if (fx= fmt 1)
+      (pj/otel-json-encode-trace-request r sc spans schema-url)
+      (pw/otel-pb-encode-trace-request r sc spans schema-url)))
+
+  ;; Divide-and-conquer O(N log N) splitter ensuring every emitted ExportTraceServiceRequest is <= max-bytes.
+  (def- subbatch-split ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+                        (spans (vec pw/OtelRawSpan)) (lo i64) (hi i64) (max-bytes i64)
+                        (acc (list (pair str i64)))) -> (res/Result (list (pair str i64)) str)
+    (let* ((cnt (fx- hi lo))
+           (sub-v (if (and (fx= lo 0) (fx= hi (len spans))) spans (slice-spans-loop spans lo hi nil)))
+           (enc (encode-trace-batch r sc sub-v schema-url fmt)))
+      (cond
+        ((or (fx<= max-bytes 0) (fx<= (len enc) max-bytes))
+         (res/Ok (cons (cons enc cnt) acc)))
+        ((fx<= cnt 1)
+         (res/Err "span-exceeds-wasm-staging-cap"))
+        (t
+         (let ((mid (fx+ lo (fx/ cnt 2))))
+           (match (subbatch-split r sc schema-url fmt spans lo mid max-bytes acc)
+             ((res/Err e) (res/Err e))
+             ((res/Ok acc1) (subbatch-split r sc schema-url fmt spans mid hi max-bytes acc1))))))))
+
+  ;; Encode spans into 1 or more independently framed OTLP trace sub-batches each <= max-bytes (0 = unbounded).
+  (def otel-subbatch-encode ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+                             (spans (vec pw/OtelRawSpan)) (max-bytes i64))
+                            -> (res/Result (list (pair str i64)) str)
+    (if (fx= (len spans) 0)
+      (res/Ok nil)
+      (match (subbatch-split r sc schema-url fmt spans 0 (len spans) max-bytes nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rev-sbs) (res/Ok (reverse rev-sbs))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure O(1)-Amortized Wasm32 Host-Pull Staging Queue (Zero !ffi)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty Wasm32 host-pull staging queue.
+  (def otel-wasm-staging-new () -> OtelWasmStaging
+    (make-otelwasmstaging nil nil 0 0))
+
+  ;; Push one encoded OTLP batch onto the tail of stg in O(1) time.
+  (def otel-wasm-staging-push ((stg OtelWasmStaging) (batch str)) -> OtelWasmStaging
+    (make-otelwasmstaging
+      (otelwasmstaging-front stg)
+      (cons batch (otelwasmstaging-back stg))
+      (fx+ (otelwasmstaging-count stg) 1)
+      (fx+ (otelwasmstaging-total-bytes stg) (len batch))))
+
+  ;; Push a list of (payload . span-count) sub-batches onto stg in FIFO order.
+  (def- staging-push-all ((stg OtelWasmStaging) (sbs (list (pair str i64)))) -> OtelWasmStaging
+    (if (null sbs) stg (staging-push-all (otel-wasm-staging-push stg (car (car sbs))) (cdr sbs))))
+
+  ;; Pop the oldest encoded OTLP batch from stg in amortized O(1) time, returning (batch-or-nil . next-stg).
+  (def otel-wasm-take-batch ((stg OtelWasmStaging)) -> (pair (? str) OtelWasmStaging)
+    (let ((fr (otelwasmstaging-front stg))
+          (bk (otelwasmstaging-back stg)))
+      (cond
+        ((not (null fr))
+         (let ((b (car fr)))
+           (cons b (make-otelwasmstaging (cdr fr) bk
+                     (fx- (otelwasmstaging-count stg) 1)
+                     (fx- (otelwasmstaging-total-bytes stg) (len b))))))
+        ((not (null bk))
+         (let* ((rev (reverse bk))
+                (b (car rev)))
+           (cons b (make-otelwasmstaging (cdr rev) nil
+                     (fx- (otelwasmstaging-count stg) 1)
+                     (fx- (otelwasmstaging-total-bytes stg) (len b))))))
+        (t (cons nil stg)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Inline Per-Sub-Batch Ack Macros (Preserves Non-Escaping OtelSyncOpTok)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tail fallback for >16 sub-batches under tiny synthetic max-batch-bytes caps.
+  (def- (send-sbs-tail !e) ((sink (OtelSink !e)) (sbs (list (pair str i64))) (sp i64) (bt i64))
+                           -> (pair bool (pair i64 i64)) !e
+    (if (null sbs)
+      (cons t (cons sp bt))
+      (let ((h (car sbs)))
+        (match (funcall sink (car h))
+          ((res/Err _) (cons nil (cons sp bt)))
+          ((res/Ok _) (send-sbs-tail sink (cdr sbs) (fx+ sp (cdr h)) (fx+ bt 1)))))))
+
+  ;; Tail fallback for >16 sub-batches on the scalar raw-sink path.
+  (def- (send-sbs-raw-tail !e) ((sink (OtelRawSink !e)) (sbs (list (pair str i64))) (sp i64) (bt i64))
+                               -> (pair bool (pair i64 i64)) !e
+    (if (null sbs)
+      (cons t (cons sp bt))
+      (let ((h (car sbs)))
+        (if (fx= (funcall sink (car h)) 0)
+          (send-sbs-raw-tail sink (cdr sbs) (fx+ sp (cdr h)) (fx+ bt 1))
+          (cons nil (cons sp bt))))))
+
+  ;; Expand K inline per-sub-batch export + immediate otel-ack-export-op steps without escaping op-tok.
+  (defmacro otel-ack-sbs-inline (k tok sink sbs sp bt)
+    (let* ((ack-op (sym "otel-ack-export-op"))
+           (go (lambda (self rem s-var sp-var bt-var)
+                (if (<= rem 0)
+                  `(let ((tr# (send-sbs-tail ,sink ,s-var ,sp-var ,bt-var)))
+                     (let ((t-sp# (car (cdr tr#)))
+                           (t-bt# (cdr (cdr tr#))))
+                       (if (fx> t-sp# ,sp-var)
+                         (let ((_ak# (,ack-op ,tok (fx- t-sp# ,sp-var))))
+                           (if (car tr#) (res/Ok (cons t-sp# t-bt#)) (res/Err "flush-sink-error")))
+                         (if (car tr#) (res/Ok (cons t-sp# t-bt#)) (res/Err "flush-sink-error")))))
+                  (let ((tl-s (sym (cat "ot_tl_" (str rem))))
+                        (sp-s (sym (cat "ot_sp_" (str rem))))
+                        (bt-s (sym (cat "ot_bt_" (str rem)))))
+                    `(if (null ,s-var)
+                       (res/Ok (cons ,sp-var ,bt-var))
+                       (let ((h# (car ,s-var)) (,tl-s (cdr ,s-var)))
+                         (match (funcall ,sink (car h#))
+                           ((res/Err _) (res/Err "flush-sink-error"))
+                           ((res/Ok _)
+                            (let* ((sn# (cdr h#))
+                                   (_ak# (,ack-op ,tok sn#))
+                                   (,sp-s (fx+ ,sp-var sn#))
+                                   (,bt-s (fx+ ,bt-var 1)))
+                              ,(self self (- rem 1) tl-s sp-s bt-s)))))))))))
+      (go go k sbs sp bt)))
+
+  ;; Expand K inline scalar-ack steps calling otel-ack-export-op directly on status == 0 BEFORE boxing Ok (S14-2).
+  (defmacro otel-ack-sbs-raw-inline (k tok sink sbs sp bt)
+    (let* ((ack-op (sym "otel-ack-export-op"))
+           (go (lambda (self rem s-var sp-var bt-var)
+                (if (<= rem 0)
+                  `(let ((tr# (send-sbs-raw-tail ,sink ,s-var ,sp-var ,bt-var)))
+                     (let ((t-sp# (car (cdr tr#)))
+                           (t-bt# (cdr (cdr tr#))))
+                       (if (fx> t-sp# ,sp-var)
+                         (let ((_ak# (,ack-op ,tok (fx- t-sp# ,sp-var))))
+                           (if (car tr#) (res/Ok (cons t-sp# t-bt#)) (res/Err "flush-sink-error")))
+                         (if (car tr#) (res/Ok (cons t-sp# t-bt#)) (res/Err "flush-sink-error")))))
+                  (let ((tl-s (sym (cat "or_tl_" (str rem))))
+                        (sp-s (sym (cat "or_sp_" (str rem))))
+                        (bt-s (sym (cat "or_bt_" (str rem)))))
+                    `(if (null ,s-var)
+                       (res/Ok (cons ,sp-var ,bt-var))
+                       (let ((h# (car ,s-var)) (,tl-s (cdr ,s-var)))
+                         (if (fx= (funcall ,sink (car h#)) 0)
+                           (let* ((sn# (cdr h#))
+                                  (_ak# (,ack-op ,tok sn#))
+                                  (,sp-s (fx+ ,sp-var sn#))
+                                  (,bt-s (fx+ ,bt-var 1)))
+                             ,(self self (- rem 1) tl-s sp-s bt-s))
+                           (res/Err "flush-sink-error")))))))))
+      (go go k sbs sp bt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. SyncTracerProvider(!e) Lifecycle, Flush & Shutdown
+  ;; ---------------------------------------------------------------------------
+
+  ;; Activate a SyncTracerProvider using an already-claimed OtelDrainCap (e.g., after otel-seed-prng on Wasm32).
+  (def (otel-sync-provider-start-with-cap !e)
+       ((cap OtelDrainCap) (r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+        (max-slots i64) (max-ring-bytes i64) (max-batch-bytes i64) (sink (OtelSink !e)))
+       -> (res/Result (SyncTracerProvider !e) str) (!trace !io !e)
+    (let ((act (otel-provider-activate cap max-slots max-ring-bytes)))
+      (if (car act)
+        (let* ((v (cdr act))
+               (inc (if (fixnump v) v 0)))
+          (res/Ok (make-synctracerprovider cap inc r sc schema-url fmt max-batch-bytes sink)))
+        (res/Err (pair-err-str (cdr act))))))
+
+  ;; Claim OtelDrainCap, activate the provider with bounded slot/byte quotas, and return SyncTracerProvider(!e).
+  (def (otel-sync-provider-start !e)
+       ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+        (max-slots i64) (max-ring-bytes i64) (max-batch-bytes i64) (sink (OtelSink !e)))
+       -> (res/Result (SyncTracerProvider !e) str) (!trace !io !e)
+    (let ((cl (otel-claim-drain-cap)))
+      (if (not (car cl))
+        (res/Err (pair-err-str (cdr cl)))
+        (let* ((cv (cdr cl))
+               (cap (if (vecp cv) cv nil)))
+          (match (otel-sync-provider-start-with-cap cap r sc schema-url fmt max-slots max-ring-bytes max-batch-bytes sink)
+            ((res/Ok p) (res/Ok p))
+            ((res/Err e) (let ((_rel (otel-release-drain-cap cap))) (res/Err e))))))))
+
+  ;; Atomically update the runtime sampler directly OUTSIDE otel-with-sync-op (S14-1).
+  ;; Normal calls succeed while sink-reentrant calls hit rt_otel_sync_op_active == 1 and fail closed.
+  (def (otel-set-sampler !e) ((p (SyncTracerProvider !e)) (mode-bits i64) (ratio-ppm i64))
+                             -> (res/Result bool str) (!trace !io)
+    (let ((r (otel-set-sampler-cfg (synctracerprovider-cap p) mode-bits ratio-ppm)))
+      (if (car r) (res/Ok t) (res/Err (pair-err-str (cdr r))))))
+
+  ;; Read an ordered 7-counter runtime accounting snapshot for provider p.
+  (def (otel-stats !e) ((p (SyncTracerProvider !e))) -> (res/Result OtelStats str) (!trace !io)
+    (let ((r (otel-stats-snapshot (synctracerprovider-cap p))))
+      (if (not (car r))
+        (res/Err (pair-err-str (cdr r)))
+        (let ((v (cdr r)))
+          (res/Ok (make-otelstats (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))))))
+
+  ;; Release the OtelDrainCap held by provider p after shutdown.
+  (def (otel-sync-release !e) ((p (SyncTracerProvider !e))) -> (res/Result bool str) (!trace !io)
+    (let ((r (otel-release-drain-cap (synctracerprovider-cap p))))
+      (if (car r) (res/Ok t) (res/Err (pair-err-str (cdr r))))))
+
+  ;; Decode drained OTEL_RAW_V1 bytes and split into OTLP sub-batches each <= max-bytes.
+  (def- (decode-and-subbatch !s) ((p (SyncTracerProvider !s)) (raws (vec str)) (cap-bytes i64))
+                                 -> (res/Result (list (pair str i64)) str)
+    (let* ((dec (otel-decode-raw-batch raws))
+           (spans (car dec))
+           (derrs (cdr dec)))
+      (if (fx> derrs 0)
+        (res/Err "malformed-otel-raw-v1")
+        (otel-subbatch-encode (synctracerprovider-resource p) (synctracerprovider-scope p)
+          (synctracerprovider-schema-url p) (synctracerprovider-fmt p) spans cap-bytes))))
+
+  ;; Check flush fence fid and convert runtime result pair into FlushStep.
+  (def- check-fence-step ((cap OtelDrainCap) (fid i64) (sp i64) (bt i64)) -> FlushStep (!trace !io)
+    (let ((fc (otel-flush-fence-check cap fid)))
+      (cond
+        ((not (car fc)) (StepErr (pair-err-str (cdr fc))))
+        ((cdr fc) (StepDone sp bt))
+        (t (StepMore fid sp bt)))))
+
+  ;; Execute one sync-op guarded drain-encode-export-ack-fence step for otel-force-flush.
+  (def- (flush-one-chunk !e) ((p (SyncTracerProvider !e)) (fid0 i64)) -> FlushStep (!trace !io !e)
+    (let* ((cap (synctracerprovider-cap p))
+           (sink (synctracerprovider-sink p))
+           (raw-r
+             (otel-with-sync-op (tok cap)
+               (let ((f-pair (if (fx> fid0 0) (cons t fid0) (otel-flush-fence-begin cap))))
+                 (if (not (car f-pair))
+                   (cons t (StepErr (pair-err-str (cdr f-pair))))
+                   (let* ((fid (cdr f-pair))
+                          (dr (otel-ring-drain-op tok 128)))
+                     (if (not (car dr))
+                       (cons t (StepErr (pair-err-str (cdr dr))))
+                       (let ((raws (cdr dr)))
+                         (if (fx= (len raws) 0)
+                           (cons t (check-fence-step cap fid 0 0))
+                           (match (decode-and-subbatch p raws (synctracerprovider-max-batch-bytes p))
+                             ((res/Err e) (cons t (StepErr e)))
+                             ((res/Ok sbs)
+                              (match (otel-ack-sbs-inline 16 tok sink sbs 0 0)
+                                ((res/Err e) (cons t (StepErr e)))
+                                ((res/Ok cnts)
+                                 (cons t (check-fence-step cap fid (car cnts) (cdr cnts))))))))))))))))
+      (if (car raw-r) (cdr raw-r) (StepErr (pair-err-str (cdr raw-r))))))
+
+  ;; Tail-recursive fenced flush loop bounded by deadline-ns (0 = no deadline) and empty-spin cap.
+  (def- (flush-loop !e) ((p (SyncTracerProvider !e)) (fid i64) (sp i64) (bt i64)
+                         (deadline-ns i64) (empty-spins i64)) -> (res/Result FlushStats str) (!trace !io !e)
+    (match (flush-one-chunk p fid)
+      ((StepErr e) (res/Err e))
+      ((StepDone ds db) (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) 0 0 t)))
+      ((StepMore nfid ds db)
+       (let ((es (if (fx= ds 0) (fx+ empty-spins 1) 0)))
+         (if (or (and (fx> deadline-ns 0) (fx>= (sys-time-ns) deadline-ns)) (fx>= es 2048))
+           (res/Err "flush-timeout")
+           (flush-loop p nfid (fx+ sp ds) (fx+ bt db) deadline-ns es))))))
+
+  ;; Fence, drain, encode, export, ack per sub-batch, and verify flush fence completion (S7-4, S11-1, S14-2).
+  (def (otel-force-flush !e) ((p (SyncTracerProvider !e)) (timeout-ms i64))
+                             -> (res/Result FlushStats str) (!trace !io !e)
+    (let ((dl (if (fx> timeout-ms 0) (fx+ (sys-time-ns) (fx* timeout-ms 1000000)) 0)))
+      (flush-loop p 0 0 0 dl 0)))
+
+  ;; Execute one sync-op chunk against a scalar raw-sink calling otel-ack-export-op on status == 0 before boxing Ok.
+  (def- (flush-one-chunk-raw !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e)) (fid0 i64))
+                                    -> FlushStep (!trace !io !e)
+    (let* ((cap (synctracerprovider-cap p))
+           (raw-r
+             (otel-with-sync-op (tok cap)
+               (let ((f-pair (if (fx> fid0 0) (cons t fid0) (otel-flush-fence-begin cap))))
+                 (if (not (car f-pair))
+                   (cons t (StepErr (pair-err-str (cdr f-pair))))
+                   (let* ((fid (cdr f-pair))
+                          (dr (otel-ring-drain-op tok 128)))
+                     (if (not (car dr))
+                       (cons t (StepErr (pair-err-str (cdr dr))))
+                       (let ((raws (cdr dr)))
+                         (if (fx= (len raws) 0)
+                           (cons t (check-fence-step cap fid 0 0))
+                           (match (decode-and-subbatch p raws (synctracerprovider-max-batch-bytes p))
+                             ((res/Err e) (cons t (StepErr e)))
+                             ((res/Ok sbs)
+                              (match (otel-ack-sbs-raw-inline 16 tok raw-sink sbs 0 0)
+                                ((res/Err e) (cons t (StepErr e)))
+                                ((res/Ok cnts)
+                                 (cons t (check-fence-step cap fid (car cnts) (cdr cnts))))))))))))))))
+      (if (car raw-r) (cdr raw-r) (StepErr (pair-err-str (cdr raw-r))))))
+
+  ;; Tail-recursive raw-sink fenced flush loop.
+  (def- (flush-raw-loop !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e)) (fid i64)
+                                (sp i64) (bt i64) (dl i64) (es i64)) -> (res/Result FlushStats str) (!trace !io !e)
+    (match (flush-one-chunk-raw p raw-sink fid)
+      ((StepErr e) (res/Err e))
+      ((StepDone ds db) (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) 0 0 t)))
+      ((StepMore nfid ds db)
+       (let ((nes (if (fx= ds 0) (fx+ es 1) 0)))
+         (if (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (fx>= nes 2048))
+           (res/Err "flush-timeout")
+           (flush-raw-loop p raw-sink nfid (fx+ sp ds) (fx+ bt db) dl nes))))))
+
+  ;; Fenced flush using scalar-returning raw-sink (0 = accepted) with zero GC gap before otel-ack-export-op (S14-2).
+  (def (otel-force-flush-raw !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e)) (timeout-ms i64))
+                                    -> (res/Result FlushStats str) (!trace !io !e)
+    (let ((dl (if (fx> timeout-ms 0) (fx+ (sys-time-ns) (fx* timeout-ms 1000000)) 0)))
+      (flush-raw-loop p raw-sink 0 0 0 dl 0)))
+
+  ;; Pure (!trace !io) Wasm32 host-pull staging flush step (zero !ffi): drains, splits <= 64 KiB, stages, and acks.
+  (def- (wasm-stage-loop !s) ((p (SyncTracerProvider !s)) (stg OtelWasmStaging) (fid0 i64)
+                              (sp i64) (bt i64) (dl i64) (es i64))
+                             -> (res/Result (pair FlushStats OtelWasmStaging) str) (!trace !io)
+    (let* ((cap (synctracerprovider-cap p))
+           (cap-b (let ((mb (synctracerprovider-max-batch-bytes p)))
+                    (if (and (fx> mb 0) (fx<= mb (OTEL-WASM-STAGING-CAP))) mb (OTEL-WASM-STAGING-CAP))))
+           (raw-r
+             (otel-with-sync-op (tok cap)
+               (let ((f-pair (if (fx> fid0 0) (cons t fid0) (otel-flush-fence-begin cap))))
+                 (if (not (car f-pair))
+                   (cons t (res/Err (pair-err-str (cdr f-pair))))
+                   (let* ((fid (cdr f-pair))
+                          (dr (otel-ring-drain-op tok 128)))
+                     (if (not (car dr))
+                       (cons t (res/Err (pair-err-str (cdr dr))))
+                       (let* ((raws (cdr dr))
+                              (n (len raws)))
+                         (if (fx= n 0)
+                           (let ((fc (otel-flush-fence-check cap fid)))
+                             (cond
+                               ((not (car fc)) (cons t (res/Err (pair-err-str (cdr fc)))))
+                               ((cdr fc) (cons t (res/Ok (vec t fid 0 0 stg))))
+                               (t (cons t (res/Ok (vec nil fid 0 0 stg))))))
+                           (match (decode-and-subbatch p raws cap-b)
+                             ((res/Err e) (cons t (res/Err e)))
+                             ((res/Ok sbs)
+                              (let* ((nstg (staging-push-all stg sbs))
+                                     (_ak (otel-ack-export-op tok n))
+                                     (fc (otel-flush-fence-check cap fid)))
+                                (cond
+                                  ((not (car fc)) (cons t (res/Err (pair-err-str (cdr fc)))))
+                                  ((cdr fc) (cons t (res/Ok (vec t fid n (len sbs) nstg))))
+                                  (t (cons t (res/Ok (vec nil fid n (len sbs) nstg)))))))))))))))))
+      (if (not (car raw-r))
+        (res/Err (pair-err-str (cdr raw-r)))
+        (match (cdr raw-r)
+          ((res/Err e) (res/Err e))
+          ((res/Ok v)
+           (let ((done-p (at v 0)) (nfid (at v 1)) (ds (at v 2)) (db (at v 3)) (nstg (at v 4)))
+             (if done-p
+               (res/Ok (cons (make-flushstats (fx+ sp ds) (fx+ bt db) 0 0 t) nstg))
+               (let ((nes (if (fx= ds 0) (fx+ es 1) 0)))
+                 (if (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (fx>= nes 2048))
+                   (res/Err "flush-timeout")
+                   (wasm-stage-loop p nstg nfid (fx+ sp ds) (fx+ bt db) dl nes))))))))))
+
+  ;; Pure (!trace !io) Wasm32 host-pull staging flush: drains ring into OtelWasmStaging with <= 64 KiB sub-batches.
+  (def (otel-wasm-flush-to-staging !s) ((p (SyncTracerProvider !s)) (stg OtelWasmStaging) (timeout-ms i64))
+                                       -> (res/Result (pair FlushStats OtelWasmStaging) str) (!trace !io)
+    (let ((dl (if (fx> timeout-ms 0) (fx+ (sys-time-ns) (fx* timeout-ms 1000000)) 0)))
+      (wasm-stage-loop p stg 0 0 0 dl 0)))
+
+  ;; Execute one shutdown drain chunk inside otel-with-sync-op, committing finish-shutdown-op on completion or error.
+  (def- (shutdown-one-chunk !e) ((p (SyncTracerProvider !e)) (force-incomplete bool) (base-disc i64) (base-mat i64))
+                                -> (res/Result (pair bool (pair i64 i64)) str) (!trace !io !e)
+    (let* ((cap (synctracerprovider-cap p))
+           (inc (synctracerprovider-inc-id p))
+           (sink (synctracerprovider-sink p))
+           (raw-r
+             (otel-with-sync-op (tok cap)
+               (if force-incomplete
+                 (let ((_fi (otel-finish-shutdown-op tok nil inc)))
+                   (cons t (res/Err "shutdown-timeout")))
+                 (let ((dr (otel-ring-drain-op tok 128)))
+                   (if (not (car dr))
+                     (let ((_fi (otel-finish-shutdown-op tok nil inc)))
+                       (cons t (res/Err (pair-err-str (cdr dr)))))
+                     (let ((raws (cdr dr)))
+                       (if (fx= (len raws) 0)
+                         (let* ((sn (otel-stats-snapshot cap))
+                                (clean-p (and (car sn)
+                                              (fx= (at (cdr sn) 4) base-disc)
+                                              (fx= (at (cdr sn) 5) base-mat)))
+                                (fs (otel-finish-shutdown-op tok clean-p inc)))
+                           (if (and clean-p (car fs))
+                             (cons t (res/Ok (cons t (cons 0 0))))
+                             (let ((_fi (if clean-p (otel-finish-shutdown-op tok nil inc) fs)))
+                               (cons t (res/Err (if clean-p (pair-err-str (cdr fs)) "shutdown-incomplete"))))))
+                         (match (decode-and-subbatch p raws (synctracerprovider-max-batch-bytes p))
+                           ((res/Err e)
+                            (let ((_fi (otel-finish-shutdown-op tok nil inc)))
+                              (cons t (res/Err e))))
+                           ((res/Ok sbs)
+                            (match (otel-ack-sbs-inline 16 tok sink sbs 0 0)
+                              ((res/Err e)
+                               (let ((_fi (otel-finish-shutdown-op tok nil inc)))
+                                 (cons t (res/Err e))))
+                              ((res/Ok cnts)
+                               (cons t (res/Ok (cons nil cnts)))))))))))))))
+      (if (car raw-r) (cdr raw-r) (res/Err (pair-err-str (cdr raw-r))))))
+
+  ;; Tail-recursive shutdown drain loop after otel-provider-begin-shutdown.
+  (def- (shutdown-loop !e) ((p (SyncTracerProvider !e)) (sp i64) (bt i64) (dl i64) (b-disc i64) (b-mat i64))
+                           -> (res/Result ShutdownStats str) (!trace !io !e)
+    (let ((timed-out (and (fx> dl 0) (fx>= (sys-time-ns) dl))))
+      (match (shutdown-one-chunk p timed-out b-disc b-mat)
+        ((res/Err e) (res/Err e))
+        ((res/Ok st)
+         (let ((done-p (car st))
+               (ds (car (cdr st)))
+               (db (cdr (cdr st))))
+           (if done-p
+             (res/Ok (make-shutdownstats t nil (make-flushstats (fx+ sp ds) (fx+ bt db) 0 0 t)))
+             (shutdown-loop p (fx+ sp ds) (fx+ bt db) dl b-disc b-mat)))))))
+
+  ;; Shut down provider p: calls otel-provider-begin-shutdown BEFORE entering otel-with-sync-op (S14-1, S15-1),
+  ;; supporting idempotent resume from SHUTTING_DOWN and committing SHUTDOWN_INCOMPLETE on sink error or timeout.
+  (def (otel-shutdown !e) ((p (SyncTracerProvider !e)) (timeout-ms i64))
+                          -> (res/Result ShutdownStats str) (!trace !io !e)
+    (let* ((cap (synctracerprovider-cap p))
+           (bs (otel-provider-begin-shutdown cap)))
+      (if (not (car bs))
+        (res/Err (pair-err-str (cdr bs)))
+        (let* ((sn0 (otel-stats-snapshot cap))
+               (b-disc (if (car sn0) (at (cdr sn0) 4) 0))
+               (b-mat (if (car sn0) (at (cdr sn0) 5) 0))
+               (dl (if (fx> timeout-ms 0) (fx+ (sys-time-ns) (fx* timeout-ms 1000000)) 0)))
+          (shutdown-loop p 0 0 dl b-disc b-mat)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. ACR Background BatchSpanProcessor (ActorTracerProvider(!e), S6-3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor incarnation.
+  (def- dead-incarnation-flush-err ((inc-id i64)) -> (res/Result FlushStats str) (!trace !io)
+    (let* ((st-p (otel-incarnation-status inc-id))
+           (st (if (car st-p) (cdr st-p) 3)))
+      (cond
+        ((fx= st 1) (res/Err "provider-shutdown"))
+        ((fx= st 2) (res/Err "shutdown-incomplete"))
+        ((fx= st 0) (res/Err "processor-crashed"))
+        (t (res/Err "incarnation-outcome-expired")))))
+
+  ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor on set-sampler.
+  (def- dead-incarnation-sampler-err ((inc-id i64)) -> (res/Result bool str) (!trace !io)
+    (let* ((st-p (otel-incarnation-status inc-id))
+           (st (if (car st-p) (cdr st-p) 3)))
+      (cond
+        ((fx= st 1) (res/Err "provider-shutdown"))
+        ((fx= st 2) (res/Err "shutdown-incomplete"))
+        ((fx= st 0) (res/Err "processor-crashed"))
+        (t (res/Err "incarnation-outcome-expired")))))
+
+  ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor on shutdown retry (S6-3).
+  (def- dead-incarnation-shutdown-res ((inc-id i64)) -> (res/Result ShutdownStats str) (!trace !io)
+    (let* ((st-p (otel-incarnation-status inc-id))
+           (st (if (car st-p) (cdr st-p) 3)))
+      (cond
+        ((fx= st 1) (res/Ok (make-shutdownstats t t (empty-flush-stats t))))
+        ((fx= st 2) (res/Err "shutdown-incomplete"))
+        ((fx= st 0) (res/Err "processor-crashed"))
+        (t (res/Err "incarnation-outcome-expired")))))
+
+  ;; Background actor loop serving flush, incarnation-scoped set-sampler, shutdown, and periodic export ticks.
+  (def- (bsp-actor-loop !e) ((p (SyncTracerProvider !e)) (delay-ms i64) (last-ver i64)) -> i64 (!trace !io !actors !e)
+    (let ((d (if (fx> delay-ms 0) delay-ms 5000)))
+      (recv-match
+        ((BspCmdFlush tmo reply)
+         (let ((r (otel-force-flush p tmo)))
+           (send reply (BspFlushRep r))
+           (bsp-actor-loop p d last-ver)))
+        ((BspCmdSampler ver mb ppm reply)
+         (if (fx<= ver last-ver)
+           (progn
+             (send reply (BspSamplerRep (res/Err "stale-sampler-version")))
+             (bsp-actor-loop p d last-ver))
+           (let ((r (otel-set-sampler p mb ppm)))
+             (send reply (BspSamplerRep r))
+             (bsp-actor-loop p d (if (res/ok-p r) ver last-ver)))))
+        ((BspCmdShutdown tmo reply)
+         (let* ((r (otel-shutdown p tmo))
+                (_rel (otel-sync-release p)))
+           (send reply (BspShutdownRep r))
+           0))
+        ((:after d)
+         (let ((_tick (otel-force-flush p d)))
+           (bsp-actor-loop p d last-ver))))))
+
+  ;; Per-call monitored flush proxy isolating caller mailbox from late replies and DOWN notifications.
+  (def- bsp-flush-proxy ((caller (pid BspProxyDone)) (proc-pid (pid BspMsg)) (inc-id i64) (tmo-ms i64))
+                        -> i64 (!trace !io !actors)
+    (let ((_m (monitor proc-pid))
+          (wt (if (fx> tmo-ms 0) tmo-ms 10000)))
+      (send proc-pid (BspCmdFlush wt (self)))
+      (let ((out
+              (recv-match
+                ((BspFlushRep r) r)
+                ((list 'down _dead _reason) (dead-incarnation-flush-err inc-id))
+                ((:after wt) (res/Err "processor-timeout")))))
+        (send caller (BspDoneFlush (self) out))
+        0)))
+
+  ;; Per-call monitored set-sampler proxy isolating caller mailbox from late replies and DOWN notifications.
+  (def- bsp-sampler-proxy ((caller (pid BspProxyDone)) (proc-pid (pid BspMsg)) (inc-id i64)
+                           (ver i64) (mb i64) (ppm i64) (tmo-ms i64)) -> i64 (!trace !io !actors)
+    (let ((_m (monitor proc-pid))
+          (wt (if (fx> tmo-ms 0) tmo-ms 10000)))
+      (send proc-pid (BspCmdSampler ver mb ppm (self)))
+      (let ((out
+              (recv-match
+                ((BspSamplerRep r) r)
+                ((list 'down _dead _reason) (dead-incarnation-sampler-err inc-id))
+                ((:after wt) (res/Err "processor-timeout")))))
+        (send caller (BspDoneSampler (self) out))
+        0)))
+
+  ;; Per-call monitored shutdown proxy isolating caller mailbox from late replies and DOWN notifications.
+  (def- bsp-shutdown-proxy ((caller (pid BspProxyDone)) (proc-pid (pid BspMsg)) (inc-id i64) (tmo-ms i64))
+                           -> i64 (!trace !io !actors)
+    (let ((_m (monitor proc-pid))
+          (wt (if (fx> tmo-ms 0) tmo-ms 10000)))
+      (send proc-pid (BspCmdShutdown wt (self)))
+      (let ((out
+              (recv-match
+                ((BspShutdownRep r) r)
+                ((list 'down _dead _reason) (dead-incarnation-shutdown-res inc-id))
+                ((:after wt) (res/Err "processor-timeout")))))
+        (send caller (BspDoneShutdown (self) out))
+        0)))
+
+  ;; Await strictly the flush reply tagged with proxy pid px.
+  (def- await-flush-reply ((px (pid BspReply))) -> (res/Result FlushStats str) !actors
+    (recv-match ((BspDoneFlush who r) (if (equal who px) r (await-flush-reply px)))))
+
+  ;; Await strictly the set-sampler reply tagged with proxy pid px.
+  (def- await-sampler-reply ((px (pid BspReply))) -> (res/Result bool str) !actors
+    (recv-match ((BspDoneSampler who r) (if (equal who px) r (await-sampler-reply px)))))
+
+  ;; Await strictly the shutdown reply tagged with proxy pid px.
+  (def- await-shutdown-reply ((px (pid BspReply))) -> (res/Result ShutdownStats str) !actors
+    (recv-match ((BspDoneShutdown who r) (if (equal who px) r (await-shutdown-reply px)))))
+
+  ;; Await strictly the startup reply tagged with init-proxy pid px.
+  (def- await-init-reply ((px (pid BspInitMsg))) -> (res/Result ActorTracerProvider str) !actors
+    (recv-match ((BspDoneInit who r) (if (equal who px) r (await-init-reply px)))))
+
+  ;; Spawn an ACR background BatchSpanProcessor owning OtelDrainCap and running sink inside proc_pid (S6-3).
+  (def (otel-start-batch-processor !e)
+       ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+        (max-slots i64) (max-ring-bytes i64) (max-batch-bytes i64) (delay-ms i64) (sink (OtelSink !e)))
+       -> (res/Result ActorTracerProvider str) (!trace !io !actors !e)
+    (let* ((starter (self))
+           (init-px
+             (spawn
+               (lambda ()
+                 (let* ((me (self))
+                        (proc-pid
+                          (spawn
+                            (lambda ()
+                              (match (otel-sync-provider-start r sc schema-url fmt max-slots max-ring-bytes max-batch-bytes sink)
+                                ((res/Err e) (send me (BspInitErr e)) 1)
+                                ((res/Ok sp)
+                                 (send me (BspInitOk (synctracerprovider-inc-id sp)))
+                                 (bsp-actor-loop sp delay-ms 0))))
+                            nil))
+                        (_m (monitor proc-pid))
+                        (res-v
+                          (recv-match
+                            ((BspInitOk inc-id) (res/Ok (make-actortracerprovider inc-id proc-pid)))
+                            ((BspInitErr e) (res/Err e))
+                            ((list 'down _p _rsn) (res/Err "processor-start-crashed"))
+                            ((:after 10000) (res/Err "processor-start-timeout")))))
+                   (send starter (BspDoneInit me res-v))
+                   0))
+               nil)))
+      (await-init-reply init-px)))
+
+  ;; Request a fenced flush from the background BatchSpanProcessor (guards self == proc_pid).
+  (def otel-actor-force-flush ((p ActorTracerProvider) (timeout-ms i64))
+                              -> (res/Result FlushStats str) (!trace !io !actors)
+    (if (equal (self) (actortracerprovider-proc-pid p))
+      (res/Err "reentrant-processor-call")
+      (let ((px (spawn bsp-flush-proxy (list (self) (actortracerprovider-proc-pid p)
+                                             (actortracerprovider-inc-id p) timeout-ms))))
+        (await-flush-reply px))))
+
+  ;; Update the sampler with an incarnation-scoped monotonic cfg-version (guards self == proc_pid).
+  (def otel-actor-set-sampler ((p ActorTracerProvider) (cfg-version i64) (mode-bits i64) (ratio-ppm i64)
+                               (timeout-ms i64)) -> (res/Result bool str) (!trace !io !actors)
+    (if (equal (self) (actortracerprovider-proc-pid p))
+      (res/Err "reentrant-processor-call")
+      (let ((px (spawn bsp-sampler-proxy (list (self) (actortracerprovider-proc-pid p)
+                                               (actortracerprovider-inc-id p) cfg-version mode-bits ratio-ppm timeout-ms))))
+        (await-sampler-reply px))))
+
+  ;; Gracefully shut down the background BatchSpanProcessor and decode BSS outcome on dead pid (S6-3).
+  (def otel-actor-shutdown ((p ActorTracerProvider) (timeout-ms i64))
+                           -> (res/Result ShutdownStats str) (!trace !io !actors)
+    (if (equal (self) (actortracerprovider-proc-pid p))
+      (res/Err "reentrant-processor-call")
+      (let ((px (spawn bsp-shutdown-proxy (list (self) (actortracerprovider-proc-pid p)
+                                                (actortracerprovider-inc-id p) timeout-ms))))
+        (await-shutdown-reply px)))))
