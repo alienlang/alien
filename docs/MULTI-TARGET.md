@@ -84,6 +84,19 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
 - Static `--out-elf` rejects `(extern-c ...)`, `!ffi`, and `--lib` fail-closed, directing you to `--out-obj <path.o>`.
 - Emitted Linux `.o` files use pure PIC codegen (zero `TEXTREL`) and include a non-executable `.note.GNU-stack` section.
 
+---
+
+## Headline Embedded & Multi-Target Benchmarks
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-native-light.svg"><img src="assets/bench/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput vs Clang and Rust" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-wasm-light.svg"><img src="assets/bench/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
+</p>
+
+- **Zero-libc native & 1-page MCU Wasm32:** Emits freestanding `ELF64`, Apple `Mach-O 64`, Windows `COFF64`, and zero-import `.wasm` binaries directly with no external assembler, matching or beating Clang `-O3` and Rust `#![no_std]` across native and embedded Wasm32 benchmarks (full methodology in [§6 below](#6-exact-markdown-and-multi-target-checks)).
+
+---
+
 ## 2. Object Emission, Library Mode & Host Link Flags
 
 ### Relocatable Objects & Library Flags

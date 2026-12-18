@@ -20,6 +20,46 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 
 ---
 
+---
+
+## Performance & Formal Verification
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-wireless-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-wireless-light.svg">
+    <img src="assets/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390">
+  </picture>
+</p>
+
+- **Measured Native `-O2` x86-64 Latency ([`aliennet_wireless_results.json`](../bench/alien_os/aliennet_wireless_results.json) & [`aliennet_wireless_v4_results.json`](../bench/alien_os/aliennet_wireless_v4_results.json), 100% `#1` vs matched `gcc -O3 -march=native` & `rustc -O3` on every v3+v4 root and codec):**
+  - **Proven access roots (100k ops, p50):** `os-wl-wifi-auth-ok` **1.38 / 1.38 ns**, `os-wl-eapol-rx-ok` **1.04 / 1.04 ns**, `os-wl-ble-att-ok` **1.04 / 1.38 ns**, `os-wl-wpan-rx-ok` **1.04 / 1.04 ns**, `os-wl-wwan-pdn-ok` **1.38 / 1.65 ns**, `os-wl-tx-emit-ok` **1.52 / 1.38 ns** (vs C11 `1.77-2.15 ns` and Rust `1.73-2.09 ns`), and v4 `os-wl-v4-failover-route-ok` **1.02 ns** accept / **1.02 ns** reject (**4.15x / 3.82x faster than GCC `-O3` `noipa` `4.23 / 3.90 ns` and 1.70x / 1.70x faster than Rust `1.73 / 1.73 ns`**).
+  - **Zero-alloc affine `!u8-vec` sans-I/O v3 codecs (10k ops, p50):** WPA3 EAPOL-M3 parse+classify (123 B) **11.22 ns** (C11 `17.02 ns`, Rust `12.92 ns`), BLE GATT 256 B 10-frag+reasm **33.45 ns** (C11 `61.09 ns`, Rust `88.63 ns`), WWAN NTB16 4x1500 B deframe **85.13 ns** (C11 `107.26 ns`, Rust `99.85 ns`), WWAN NTB32 4x1500 B deframe **86.53 ns** (C11 `103.76 ns`, Rust `101.76 ns`), and 6LoWPAN IPHC 1280 B 12-frag reassembly **133.20 ns** (1 slot; C11 `186.58 ns`, Rust `162.06 ns`) / **135.90 ns** (4 slots; C11 `185.98 ns`, Rust `200.80 ns`).
+  - **Zero-alloc affine `!u8-vec` v4 codecs (`GC_COLLECTIONS=0`):** Canonical `AOSWL1` v2 encode+structural-validate (243 B, full WV1..WV16 check) **38.73 ns** (C11 `38.97 ns`, Rust `54.67 ns`) and 4-slot 40-fragment interleaved BLE reassembly **221.74 ns** (C11 `299.84 ns`, Rust `241.74 ns`).
+  - **Live pure CT `C-WL1..C-WL6` crypto (`bench/alien_os/aliennet_wl_crypto_results.json`, reproduced via `bench/alien_os/run_wl_crypto_bench.aln`, 8/8 single-call SHA-256 byte-exact output digest parity across all 5 interleaved ABBA rounds + per-batch timed weighted-accumulator verification vs maximally pre-bound/hoisted OpenSSL 3.5.9):** **8/8 (100%) #1** vs OpenSSL 3.5.9 (`gcc -O3 -march=native -lcrypto`):
+    - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**)
+    - `AES-128-CCM*` (128 B seal+open, single-expand interleaved AES-NI CBC-MAC+CTR32BE + branchless CT output mask): **0.58 us** vs OpenSSL `0.69 us` (**1.19x faster**)
+    - `AES-256-KW` (32 B wrap+unwrap): **2.93 us** vs OpenSSL `9.08 us` (**3.10x faster**)
+    - `HMAC-SHA-384` (64 B, pre-bound 128-byte midstate + fused inner/outer AVX-512VL leaf): **0.43 us** vs OpenSSL `0.51 us` (**1.19x faster**)
+    - `P-256 ECDH` (5-bit odd-signed affine window + `T_lo` BMI2/ADX leaves + native x86-64 half-delta `safegcd` inversion): **56.26 us** vs OpenSSL `57.21 us` (**1.02x faster**)
+    - `P-384 ECDH`: **262.32 us** vs OpenSSL `418.93 us` (**1.60x faster**)
+    - `SAE-H2E G19 PT`: **42.32 us** vs OpenSSL `81.31 us` (**1.92x faster**)
+    - `SAE-H2E G20 PT`: **148.89 us** vs OpenSSL `203.84 us` (**1.37x faster**)
+  - **Reference baselines:** Wire-compatible C11 `-O3` ([`aliennet_wireless_c_ref.c`](../bench/alien_os/aliennet_wireless_c_ref.c), [`aliennet_wireless_v4_c_ref.c`](../bench/alien_os/aliennet_wireless_v4_c_ref.c)) and Rust `-C opt-level=3` ([`aliennet_wireless_rs_ref.rs`](../bench/alien_os/aliennet_wireless_rs_ref.rs), [`aliennet_wireless_v4_rs_ref.rs`](../bench/alien_os/aliennet_wireless_v4_rs_ref.rs)) recorded in both JSONs match all v3 (18/18) and v4 (4/4) checksums with identical workspace reuse on the same host.
+  - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`CRYPTO_HITS = 0`).
+  - **Constant-time & multi-target parity:** **64/64** dual-ISA (`32/32` x86-64 + `32/32` AArch64, `-O1` and `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on `lib/crypto_wl.aln` (both ISAs wired into `make verify-aliennet`), plus **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing on `lib/crypto_wl_ecc.aln` (and covered in `tests/crypto/ct_taint_test.aln`), plus **15/15** multi-target parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256 scalar/scratch/SSWU/rejection wipe & forged-key probe in `tests/run_os_net_wl_parity_test.aln`.
+- **Lean 4.36.0 Formal Proofs (`203` public / `294` total, `0 sorry`, `0 axiom`):**
+  - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of `lib/os_net_wl_access.aln`.
+  - [`OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
+  - [`OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): 20 v3 broker state-machine safety theorems (`WSM1..WSM20`).
+  - [`AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` v1 demo policies and OWE/WWAN isolation certificates.
+  - [`OsNetWlV4Extracted.lean`](../bench/verify/os/OsNetWlV4Extracted.lean), [`OsNetWlV4Safety.lean`](../bench/verify/os/OsNetWlV4Safety.lean) & [`OsNetWlV4SmSafety.lean`](../bench/verify/os/OsNetWlV4SmSafety.lean): mechanical extraction of all 13 additive v4 roots of `lib/os_net_wl_v4_access.aln`, `WL4_S1..WL4_S13b` + 4 v3 refinement theorems (`WL4_REF_R11/R12/R13/R15`) + 26 witnesses + 10 v4 stateful proofs (`WSM4_1..WSM4_10`) + 13 killed real source-code mutants.
+  - [`OsNetWlV4CompExtracted.lean`](../bench/verify/os/OsNetWlV4CompExtracted.lean) & [`OsNetWlV4CompSafety.lean`](../bench/verify/os/OsNetWlV4CompSafety.lean): **47 public (78 total)** whole-OS v4 composition proofs over all 6 `AOSW3` roots (tightened 28-bit broker forbid mask & BLE-capable tiers `{5, 8, 9}`), `os_vault_ble_bridge` monotonic `WlVaultGateLock` & `VLT-KIND-OS-BLE-BOND=12`, and `os_boot_wl_v4_policy` joint `AOSWL1` v2 + `AOSN1POL` v7 validation.
+
+---
+
+---
+
 ## Core Security Architecture
 
 - **Zero SoftMAC, Zero Baseband RF in Kernel Space:**
@@ -74,40 +114,6 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 - **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os_net_wl_access.aln` compose directly into Whole-OS Proven Access V2 (`lib/os_whole_access.aln`, `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`).
 
 ---
-
-## Performance & Formal Verification
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-wireless-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-wireless-light.svg">
-    <img src="assets/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390">
-  </picture>
-</p>
-
-- **Measured Native `-O2` x86-64 Latency ([`aliennet_wireless_results.json`](../bench/alien_os/aliennet_wireless_results.json) & [`aliennet_wireless_v4_results.json`](../bench/alien_os/aliennet_wireless_v4_results.json), 100% `#1` vs matched `gcc -O3 -march=native` & `rustc -O3` on every v3+v4 root and codec):**
-  - **Proven access roots (100k ops, p50):** `os-wl-wifi-auth-ok` **1.38 / 1.38 ns**, `os-wl-eapol-rx-ok` **1.04 / 1.04 ns**, `os-wl-ble-att-ok` **1.04 / 1.38 ns**, `os-wl-wpan-rx-ok` **1.04 / 1.04 ns**, `os-wl-wwan-pdn-ok` **1.38 / 1.65 ns**, `os-wl-tx-emit-ok` **1.52 / 1.38 ns** (vs C11 `1.77-2.15 ns` and Rust `1.73-2.09 ns`), and v4 `os-wl-v4-failover-route-ok` **1.02 ns** accept / **1.02 ns** reject (**4.15x / 3.82x faster than GCC `-O3` `noipa` `4.23 / 3.90 ns` and 1.70x / 1.70x faster than Rust `1.73 / 1.73 ns`**).
-  - **Zero-alloc affine `!u8-vec` sans-I/O v3 codecs (10k ops, p50):** WPA3 EAPOL-M3 parse+classify (123 B) **11.22 ns** (C11 `17.02 ns`, Rust `12.92 ns`), BLE GATT 256 B 10-frag+reasm **33.45 ns** (C11 `61.09 ns`, Rust `88.63 ns`), WWAN NTB16 4x1500 B deframe **85.13 ns** (C11 `107.26 ns`, Rust `99.85 ns`), WWAN NTB32 4x1500 B deframe **86.53 ns** (C11 `103.76 ns`, Rust `101.76 ns`), and 6LoWPAN IPHC 1280 B 12-frag reassembly **133.20 ns** (1 slot; C11 `186.58 ns`, Rust `162.06 ns`) / **135.90 ns** (4 slots; C11 `185.98 ns`, Rust `200.80 ns`).
-  - **Zero-alloc affine `!u8-vec` v4 codecs (`GC_COLLECTIONS=0`):** Canonical `AOSWL1` v2 encode+structural-validate (243 B, full WV1..WV16 check) **38.73 ns** (C11 `38.97 ns`, Rust `54.67 ns`) and 4-slot 40-fragment interleaved BLE reassembly **221.74 ns** (C11 `299.84 ns`, Rust `241.74 ns`).
-  - **Live pure CT `C-WL1..C-WL6` crypto (`bench/alien_os/aliennet_wl_crypto_results.json`, reproduced via `bench/alien_os/run_wl_crypto_bench.aln`, 8/8 single-call SHA-256 byte-exact output digest parity across all 5 interleaved ABBA rounds + per-batch timed weighted-accumulator verification vs maximally pre-bound/hoisted OpenSSL 3.5.9):** **8/8 (100%) #1** vs OpenSSL 3.5.9 (`gcc -O3 -march=native -lcrypto`):
-    - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**)
-    - `AES-128-CCM*` (128 B seal+open, single-expand interleaved AES-NI CBC-MAC+CTR32BE + branchless CT output mask): **0.58 us** vs OpenSSL `0.69 us` (**1.19x faster**)
-    - `AES-256-KW` (32 B wrap+unwrap): **2.93 us** vs OpenSSL `9.08 us` (**3.10x faster**)
-    - `HMAC-SHA-384` (64 B, pre-bound 128-byte midstate + fused inner/outer AVX-512VL leaf): **0.43 us** vs OpenSSL `0.51 us` (**1.19x faster**)
-    - `P-256 ECDH` (5-bit odd-signed affine window + `T_lo` BMI2/ADX leaves + native x86-64 half-delta `safegcd` inversion): **56.26 us** vs OpenSSL `57.21 us` (**1.02x faster**)
-    - `P-384 ECDH`: **262.32 us** vs OpenSSL `418.93 us` (**1.60x faster**)
-    - `SAE-H2E G19 PT`: **42.32 us** vs OpenSSL `81.31 us` (**1.92x faster**)
-    - `SAE-H2E G20 PT`: **148.89 us** vs OpenSSL `203.84 us` (**1.37x faster**)
-  - **Reference baselines:** Wire-compatible C11 `-O3` ([`aliennet_wireless_c_ref.c`](../bench/alien_os/aliennet_wireless_c_ref.c), [`aliennet_wireless_v4_c_ref.c`](../bench/alien_os/aliennet_wireless_v4_c_ref.c)) and Rust `-C opt-level=3` ([`aliennet_wireless_rs_ref.rs`](../bench/alien_os/aliennet_wireless_rs_ref.rs), [`aliennet_wireless_v4_rs_ref.rs`](../bench/alien_os/aliennet_wireless_v4_rs_ref.rs)) recorded in both JSONs match all v3 (18/18) and v4 (4/4) checksums with identical workspace reuse on the same host.
-  - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`CRYPTO_HITS = 0`).
-  - **Constant-time & multi-target parity:** **64/64** dual-ISA (`32/32` x86-64 + `32/32` AArch64, `-O1` and `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on `lib/crypto_wl.aln` (both ISAs wired into `make verify-aliennet`), plus **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing on `lib/crypto_wl_ecc.aln` (and covered in `tests/crypto/ct_taint_test.aln`), plus **15/15** multi-target parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256 scalar/scratch/SSWU/rejection wipe & forged-key probe in `tests/run_os_net_wl_parity_test.aln`.
-- **Lean 4.36.0 Formal Proofs (`203` public / `294` total, `0 sorry`, `0 axiom`):**
-  - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of `lib/os_net_wl_access.aln`.
-  - [`OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
-  - [`OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): 20 v3 broker state-machine safety theorems (`WSM1..WSM20`).
-  - [`AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` v1 demo policies and OWE/WWAN isolation certificates.
-  - [`OsNetWlV4Extracted.lean`](../bench/verify/os/OsNetWlV4Extracted.lean), [`OsNetWlV4Safety.lean`](../bench/verify/os/OsNetWlV4Safety.lean) & [`OsNetWlV4SmSafety.lean`](../bench/verify/os/OsNetWlV4SmSafety.lean): mechanical extraction of all 13 additive v4 roots of `lib/os_net_wl_v4_access.aln`, `WL4_S1..WL4_S13b` + 4 v3 refinement theorems (`WL4_REF_R11/R12/R13/R15`) + 26 witnesses + 10 v4 stateful proofs (`WSM4_1..WSM4_10`) + 13 killed real source-code mutants.
-  - [`OsNetWlV4CompExtracted.lean`](../bench/verify/os/OsNetWlV4CompExtracted.lean) & [`OsNetWlV4CompSafety.lean`](../bench/verify/os/OsNetWlV4CompSafety.lean): **47 public (78 total)** whole-OS v4 composition proofs over all 6 `AOSW3` roots (tightened 28-bit broker forbid mask & BLE-capable tiers `{5, 8, 9}`), `os_vault_ble_bridge` monotonic `WlVaultGateLock` & `VLT-KIND-OS-BLE-BOND=12`, and `os_boot_wl_v4_policy` joint `AOSWL1` v2 + `AOSN1POL` v7 validation.
 
 ---
 
