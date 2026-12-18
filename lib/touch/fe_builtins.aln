@@ -52,12 +52,28 @@
   ;; Descriptor table lookup helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Look up a constructor descriptor by name (case-insensitive for unescaped symbols).
+  ;; Zero-allocation ASCII case-insensitive byte-loop equality matching `(equal (ascii-lower a) (ascii-lower b))`.
+  (def- ascii-eq-ci-loop? ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((ba (byte a i))
+             (bb (byte b i))
+             (la (if (and (fx>= ba 65) (fx<= ba 90)) (fx+ ba 32) ba))
+             (lb (if (and (fx>= bb 65) (fx<= bb 90)) (fx+ bb 32) bb)))
+        (if (fx= la lb)
+          (ascii-eq-ci-loop? a b (fx+ i 1) n)
+          nil))))
+
+  ;; Zero-allocation ASCII case-insensitive string equality with O(1) length reject.
+  (def- ascii-eq-ci? ((a str) (b str)) -> bool
+    (let ((n (len a)))
+      (and (fx= n (len b)) (ascii-eq-ci-loop? a b 0 n))))
+
+  ;; Look up a constructor descriptor by name (case-insensitive for unescaped symbols, zero allocation).
   (def find-ctor ((cs (list CtorInfo)) (name str)) -> (res/Option CtorInfo)
     (cond
       ((null cs) (res/None))
-      ((equal (sx/ascii-lower (ctorinfo-name (car cs))) (sx/ascii-lower name))
-       (res/Some (car cs)))
+      ((ascii-eq-ci? (ctorinfo-name (car cs)) name) (res/Some (car cs)))
       (t (find-ctor (cdr cs) name))))
 
   ;; Look up a struct field accessor descriptor by name.
@@ -139,99 +155,149 @@
   ;; Touch Pure Profile forbidden operator sets and UI constructor set
   ;; ---------------------------------------------------------------------------
 
-  ;; Return true iff symbol name is a forbidden float operator.
+  ;; Return true iff symbol name is a forbidden float operator (zero-allocation first-byte dispatch).
   (def forbidden-float-op? ((nm str)) -> bool
-    (sx/str-in-list? nm (list "f64+" "f64-" "f64*" "f64/" "f64=" "f64<" "f64<=" "f64>" "f64>="
-                              "float" "to-f64" "f64-abs" "f64-sqrt" "f64-floor" "f64-ceil")))
+    (if (fx= (len nm) 0)
+      nil
+      (case (byte nm 0)
+        (102 (or (equal nm "f64+") (equal nm "f64-") (equal nm "f64*") (equal nm "f64/")
+                 (equal nm "f64=") (equal nm "f64<") (equal nm "f64<=") (equal nm "f64>")
+                 (equal nm "f64>=") (equal nm "float") (equal nm "f64-abs") (equal nm "f64-sqrt")
+                 (equal nm "f64-floor") (equal nm "f64-ceil")))
+        (116 (equal nm "to-f64"))
+        (else nil))))
 
-  ;; Return true iff symbol name is a forbidden unordered map operator.
+  ;; Return true iff symbol name is a forbidden unordered map operator (zero-allocation first-byte dispatch).
   (def forbidden-map-op? ((nm str)) -> bool
-    (sx/str-in-list? nm (list "make-map" "map" "map-get" "map-put" "map-set" "map-has"
-                              "map-del" "map-keys" "map-vals" "map-len" "put" "get" "has" "del")))
+    (if (fx= (len nm) 0)
+      nil
+      (case (byte nm 0)
+        (109 (or (equal nm "make-map") (equal nm "map") (equal nm "map-get") (equal nm "map-put")
+                 (equal nm "map-set") (equal nm "map-has") (equal nm "map-del") (equal nm "map-keys")
+                 (equal nm "map-vals") (equal nm "map-len")))
+        (112 (equal nm "put"))
+        (103 (equal nm "get"))
+        (104 (equal nm "has"))
+        (100 (equal nm "del"))
+        (else nil))))
 
-  ;; Return true iff symbol name is a forbidden effectful builtin.
+  ;; Return true iff symbol name is a forbidden effectful builtin (zero-allocation first-byte dispatch).
   (def forbidden-effect-op? ((nm str)) -> bool
-    (sx/str-in-list? nm (list "print" "println" "say" "write-file" "read-file" "sys-exec"
-                              "spawn" "send" "recv" "xa-try" "error" "exit" "sleep-ms"
-                              "tcp-connect" "tcp-listen" "eval" "jit-eval")))
+    (if (fx= (len nm) 0)
+      nil
+      (case (byte nm 0)
+        (112 (or (equal nm "print") (equal nm "println")))
+        (115 (or (equal nm "say") (equal nm "sys-exec") (equal nm "spawn") (equal nm "send") (equal nm "sleep-ms")))
+        (119 (equal nm "write-file"))
+        (114 (or (equal nm "read-file") (equal nm "recv")))
+        (120 (equal nm "xa-try"))
+        (101 (or (equal nm "error") (equal nm "exit") (equal nm "eval")))
+        (116 (or (equal nm "tcp-connect") (equal nm "tcp-listen")))
+        (106 (equal nm "jit-eval"))
+        (else nil))))
 
   ;; Pack constant Layout v2 flags (wrap 0..2, align-content 0..5, rtl 0..1) or -1 on range error.
   (def pack-layout-flags-const ((w i64) (ac i64) (r i64)) -> i64
-    (if (and (>= w 0) (<= w 2) (>= ac 0) (<= ac 5) (>= r 0) (<= r 1))
+    (if (and (fx>= w 0) (fx<= w 2) (fx>= ac 0) (fx<= ac 5) (fx>= r 0) (fx<= r 1))
       (fx+ w (fx+ (fx* ac 4) (fx* r 32)))
       -1))
 
-  ;; Return true iff symbol name is a supported ui.aln constructor.
+  ;; Return true iff symbol name is a supported ui.aln constructor (zero-allocation first-byte dispatch).
   (def ui-ctor? ((nm str)) -> bool
-    (sx/str-in-list? nm (list "default-style" "make-style" "pack-layout-flags" "make-bind" "make-prop"
-                              "make-effect" "make-present" "view-tree" "v-node"
-                              "v-box" "v-vstack" "v-hstack" "v-zstack"
-                              "v-text" "v-button" "v-text-field" "v-image"
-                              "v-scroll-view" "v-lazy-list" "v-toggle" "v-spacer" "v-native")))
+    (let ((n (len nm)))
+      (if (fx< n 5)
+        nil
+        (case (byte nm 0)
+          (118
+           (if (fx= (byte nm 1) 45)
+             (or (equal nm "v-node") (equal nm "v-box") (equal nm "v-vstack") (equal nm "v-hstack")
+                 (equal nm "v-zstack") (equal nm "v-text") (equal nm "v-button") (equal nm "v-text-field")
+                 (equal nm "v-image") (equal nm "v-scroll-view") (equal nm "v-lazy-list")
+                 (equal nm "v-toggle") (equal nm "v-spacer") (equal nm "v-native"))
+             (equal nm "view-tree")))
+          (109 (or (equal nm "make-style") (equal nm "make-bind") (equal nm "make-prop")
+                   (equal nm "make-effect") (equal nm "make-present")))
+          (100 (equal nm "default-style"))
+          (112 (equal nm "pack-layout-flags"))
+          (else nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Operator lowering and normalized-source emission tables
   ;; ---------------------------------------------------------------------------
 
-  ;; Map fixed-2 binary operator spelling to its MIR op and arity diagnostic.
+  ;; Map fixed-2 binary operator spelling to its MIR op and arity diagnostic (first-byte dispatch).
   (def binop-fixed2-spec ((hd str)) -> (res/Option OpSpec)
-    (cond
-      ((or (equal hd "/") (equal hd "mob-div-trunc"))
-       (res/Some (make-opspec "/" 2 "/ expects 2 args")))
-      ((or (equal hd "%") (equal hd "mod") (equal hd "mob-mod-trunc"))
-       (res/Some (make-opspec "%" 2 "% expects 2 args")))
-      ((equal hd "mob-shl") (res/Some (make-opspec "shl" 2 "mob-shl expects 2 args")))
-      ((equal hd "mob-shr-arith") (res/Some (make-opspec "shr-a" 2 "mob-shr-arith expects 2 args")))
-      ((equal hd "mob-shr-log") (res/Some (make-opspec "shr-l" 2 "mob-shr-log expects 2 args")))
-      ((or (equal hd "bit-and") (equal hd "fxand"))
-       (res/Some (make-opspec "bit-and" 2 "bit-and expects 2 args")))
-      ((or (equal hd "bit-or") (equal hd "fxior") (equal hd "fxor"))
-       (res/Some (make-opspec "bit-or" 2 "bit-or expects 2 args")))
-      ((or (equal hd "bit-xor") (equal hd "fxxor"))
-       (res/Some (make-opspec "bit-xor" 2 "bit-xor expects 2 args")))
-      ((or (equal hd "=") (equal hd "equal") (equal hd "eq"))
-       (res/Some (make-opspec "=" 2 "= expects 2 args")))
-      ((equal hd "<") (res/Some (make-opspec "<" 2 "< expects 2 args")))
-      ((equal hd "<=") (res/Some (make-opspec "<=" 2 "<= expects 2 args")))
-      ((equal hd ">") (res/Some (make-opspec ">" 2 "> expects 2 args")))
-      ((equal hd ">=") (res/Some (make-opspec ">=" 2 ">= expects 2 args")))
-      (t (res/None))))
+    (if (fx= (len hd) 0)
+      (res/None)
+      (case (byte hd 0)
+        (47 (if (equal hd "/") (res/Some (make-opspec "/" 2 "/ expects 2 args")) (res/None)))
+        (37 (if (equal hd "%") (res/Some (make-opspec "%" 2 "% expects 2 args")) (res/None)))
+        (61 (if (equal hd "=") (res/Some (make-opspec "=" 2 "= expects 2 args")) (res/None)))
+        (60 (cond ((equal hd "<") (res/Some (make-opspec "<" 2 "< expects 2 args")))
+                  ((equal hd "<=") (res/Some (make-opspec "<=" 2 "<= expects 2 args")))
+                  (t (res/None))))
+        (62 (cond ((equal hd ">") (res/Some (make-opspec ">" 2 "> expects 2 args")))
+                  ((equal hd ">=") (res/Some (make-opspec ">=" 2 ">= expects 2 args")))
+                  (t (res/None))))
+        (101 (if (or (equal hd "equal") (equal hd "eq")) (res/Some (make-opspec "=" 2 "= expects 2 args")) (res/None)))
+        (109 (cond ((equal hd "mob-div-trunc") (res/Some (make-opspec "/" 2 "/ expects 2 args")))
+                   ((or (equal hd "mod") (equal hd "mob-mod-trunc")) (res/Some (make-opspec "%" 2 "% expects 2 args")))
+                   ((equal hd "mob-shl") (res/Some (make-opspec "shl" 2 "mob-shl expects 2 args")))
+                   ((equal hd "mob-shr-arith") (res/Some (make-opspec "shr-a" 2 "mob-shr-arith expects 2 args")))
+                   ((equal hd "mob-shr-log") (res/Some (make-opspec "shr-l" 2 "mob-shr-log expects 2 args")))
+                   (t (res/None))))
+        (98 (cond ((equal hd "bit-and") (res/Some (make-opspec "bit-and" 2 "bit-and expects 2 args")))
+                  ((equal hd "bit-or") (res/Some (make-opspec "bit-or" 2 "bit-or expects 2 args")))
+                  ((equal hd "bit-xor") (res/Some (make-opspec "bit-xor" 2 "bit-xor expects 2 args")))
+                  (t (res/None))))
+        (102 (cond ((equal hd "fxand") (res/Some (make-opspec "bit-and" 2 "bit-and expects 2 args")))
+                   ((or (equal hd "fxior") (equal hd "fxor")) (res/Some (make-opspec "bit-or" 2 "bit-or expects 2 args")))
+                   ((equal hd "fxxor") (res/Some (make-opspec "bit-xor" 2 "bit-xor expects 2 args")))
+                   (t (res/None))))
+        (else (res/None)))))
 
-  ;; Map fixed-arity string operator spelling to its MIR op, arity, and diagnostic.
+  ;; Map fixed-arity string operator spelling to its MIR op, arity, and diagnostic (first-byte dispatch).
   (def strop-fixed-spec ((hd str)) -> (res/Option OpSpec)
-    (cond
-      ((equal hd "str-byte-len") (res/Some (make-opspec "byte-len" 1 "str-byte-len expects 1 arg")))
-      ((equal hd "str-codepoints") (res/Some (make-opspec "codepoints" 1 "str-codepoints expects 1 arg")))
-      ((equal hd "str-eq") (res/Some (make-opspec "eq" 2 "str-eq expects 2 args")))
-      ((equal hd "str-slice-bytes") (res/Some (make-opspec "slice" 3 "str-slice-bytes expects 3 args")))
-      ((equal hd "int->str") (res/Some (make-opspec "from-int" 1 "int->str expects 1 arg")))
-      (t (res/None))))
+    (if (fx= (len hd) 0)
+      (res/None)
+      (case (byte hd 0)
+        (115 (cond ((equal hd "str-byte-len") (res/Some (make-opspec "byte-len" 1 "str-byte-len expects 1 arg")))
+                   ((equal hd "str-codepoints") (res/Some (make-opspec "codepoints" 1 "str-codepoints expects 1 arg")))
+                   ((equal hd "str-eq") (res/Some (make-opspec "eq" 2 "str-eq expects 2 args")))
+                   ((equal hd "str-slice-bytes") (res/Some (make-opspec "slice" 3 "str-slice-bytes expects 3 args")))
+                   (t (res/None))))
+        (105 (if (equal hd "int->str") (res/Some (make-opspec "from-int" 1 "int->str expects 1 arg")) (res/None)))
+        (else (res/None)))))
 
-  ;; Map fixed-arity primitive spelling to its MIR op, arity, and diagnostic.
+  ;; Map fixed-arity primitive spelling to its MIR op, arity, and diagnostic (first-byte dispatch).
   (def prim-fixed-spec ((hd str)) -> (res/Option OpSpec)
-    (cond
-      ((equal hd "vec-len") (res/Some (make-opspec "vec-len" 1 "vec-len expects 1 arg")))
-      ((or (equal hd "vec-get") (equal hd "vec-ref"))
-       (res/Some (make-opspec "vec-get" 2 "vec-get expects 2 args")))
-      ((equal hd "vec-set") (res/Some (make-opspec "vec-set" 3 "vec-set expects 3 args")))
-      ((equal hd "vec-push") (res/Some (make-opspec "vec-push" 2 "vec-push expects 2 args")))
-      ((equal hd "vec-slice") (res/Some (make-opspec "vec-slice" 3 "vec-slice expects 3 args")))
-      ((equal hd "cons") (res/Some (make-opspec "cons" 2 "cons expects 2 args")))
-      ((equal hd "car") (res/Some (make-opspec "car" 1 "car expects 1 arg")))
-      ((equal hd "cdr") (res/Some (make-opspec "cdr" 1 "cdr expects 1 arg")))
-      ((or (equal hd "nilp") (equal hd "null"))
-       (res/Some (make-opspec "nilp" 1 "nilp expects 1 arg")))
-      ((equal hd "pairp") (res/Some (make-opspec "pairp" 1 "pairp expects 1 arg")))
-      ((equal hd "vecp") (res/Some (make-opspec "vecp" 1 "vecp expects 1 arg")))
-      ((equal hd "strp") (res/Some (make-opspec "strp" 1 "strp expects 1 arg")))
-      ((equal hd "intp") (res/Some (make-opspec "intp" 1 "intp expects 1 arg")))
-      ((equal hd "structp") (res/Some (make-opspec "structp" 1 "structp expects 1 arg")))
-      ((equal hd "mob-clamp") (res/Some (make-opspec "mob-clamp" 3 "mob-clamp expects 3 args")))
-      ((equal hd "mob-min") (res/Some (make-opspec "mob-min" 2 "mob-min expects 2 args")))
-      ((equal hd "mob-max") (res/Some (make-opspec "mob-max" 2 "mob-max expects 2 args")))
-      ((equal hd "mob-abs") (res/Some (make-opspec "mob-abs" 1 "mob-abs expects 1 arg")))
-      ((equal hd "freeze") (res/Some (make-opspec "freeze" 1 "freeze expects 1 arg")))
-      (t (res/None))))
+    (if (fx= (len hd) 0)
+      (res/None)
+      (case (byte hd 0)
+        (118 (cond ((equal hd "vec-len") (res/Some (make-opspec "vec-len" 1 "vec-len expects 1 arg")))
+                   ((or (equal hd "vec-get") (equal hd "vec-ref")) (res/Some (make-opspec "vec-get" 2 "vec-get expects 2 args")))
+                   ((equal hd "vec-set") (res/Some (make-opspec "vec-set" 3 "vec-set expects 3 args")))
+                   ((equal hd "vec-push") (res/Some (make-opspec "vec-push" 2 "vec-push expects 2 args")))
+                   ((equal hd "vec-slice") (res/Some (make-opspec "vec-slice" 3 "vec-slice expects 3 args")))
+                   ((equal hd "vecp") (res/Some (make-opspec "vecp" 1 "vecp expects 1 arg")))
+                   (t (res/None))))
+        (99 (cond ((equal hd "cons") (res/Some (make-opspec "cons" 2 "cons expects 2 args")))
+                  ((equal hd "car") (res/Some (make-opspec "car" 1 "car expects 1 arg")))
+                  ((equal hd "cdr") (res/Some (make-opspec "cdr" 1 "cdr expects 1 arg")))
+                  (t (res/None))))
+        (110 (if (or (equal hd "nilp") (equal hd "null")) (res/Some (make-opspec "nilp" 1 "nilp expects 1 arg")) (res/None)))
+        (112 (if (equal hd "pairp") (res/Some (make-opspec "pairp" 1 "pairp expects 1 arg")) (res/None)))
+        (115 (cond ((equal hd "strp") (res/Some (make-opspec "strp" 1 "strp expects 1 arg")))
+                   ((equal hd "structp") (res/Some (make-opspec "structp" 1 "structp expects 1 arg")))
+                   (t (res/None))))
+        (105 (if (equal hd "intp") (res/Some (make-opspec "intp" 1 "intp expects 1 arg")) (res/None)))
+        (109 (cond ((equal hd "mob-clamp") (res/Some (make-opspec "mob-clamp" 3 "mob-clamp expects 3 args")))
+                   ((equal hd "mob-min") (res/Some (make-opspec "mob-min" 2 "mob-min expects 2 args")))
+                   ((equal hd "mob-max") (res/Some (make-opspec "mob-max" 2 "mob-max expects 2 args")))
+                   ((equal hd "mob-abs") (res/Some (make-opspec "mob-abs" 1 "mob-abs expects 1 arg")))
+                   (t (res/None))))
+        (102 (if (equal hd "freeze") (res/Some (make-opspec "freeze" 1 "freeze expects 1 arg")) (res/None)))
+        (else (res/None)))))
 
   ;; Source operator for a MIR binary op (checked mob* forms for arithmetic).
   (def emit-binop-name ((op str)) -> str
