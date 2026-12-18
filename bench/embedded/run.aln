@@ -81,13 +81,14 @@
 (def- json-escape ((x str)) -> str
   (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
 
-;; Compile one matched per-kernel Clang Wasm32 module exporting only the specified C benchmark functions.
+;; Compile one benchmark-only per-kernel Clang Wasm32 module exporting only the specified C benchmark functions.
 (def- compile-clang-wasm-mod ((work str) (name str) (opt str) (exports (list str))) -> str (!io !exec)
   (let* ((out (cat work "/c_" name "_" opt ".wasm"))
          (base (list "clang" "--target=wasm32-unknown-unknown" (cat "-" opt) "-nostdlib" "-Wl,--no-entry" "-Wl,--strip-all"))
          (cmd (append (append base exports) (list "bench/embedded/c_kernels.c" "-o" out))))
     (run-ok cmd)))
 
+;; Run native freestanding and Wasm32 embedded benchmarks, write `bench/embedded/results.json`, and regenerate SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "./build/alien") "./build/alien" (error "missing ./build/alien")))
          (work (s/trim (run-ok '("mktemp" "-d" "/tmp/alien-bench-emb.XXXXXX"))))

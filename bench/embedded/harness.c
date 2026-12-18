@@ -1,4 +1,4 @@
-/* Native x86-64 ABBA shootout harness: Alien (--lib --freestanding -O2) vs Clang -O3 vs Rust no_std -O3.
+/* Native x86-64 7-round rotated shootout harness: Alien (--lib --freestanding -O2) vs Clang -O3 vs Rust no_std -O3.
  * Links precompiled object files with -fno-lto so all three languages cross identical extern "C" boundaries.
  * Emits a JSON object of exact medians and CVs to stdout; exits non-zero on any parity mismatch.
  */
