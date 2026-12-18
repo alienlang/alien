@@ -14,7 +14,7 @@
           spec-verify-init! spec-verify-free! spec-verify-run!
           spec-propose-batch! spec-propose-feed! spec-blocks-safe-p spec-pre-reserve-eligible-p
           spec-bounds-ok-p spec-fast-eligible-p spec-run-in-daemon! spec-run-in-daemon-checked!
-          spec-target-only-run!
+          spec-target-only-run! fused-decode-step! decode-step!
           drop-i64 take-i64 last-i64 i64-list-to-set iota-list add-owned-handles any-handle-in-set-p)
 
   ;; Daemon-resident handles for fused CPU_LLAMA_VERIFY_F32 over one FP32 target snapshot.
@@ -191,6 +191,12 @@
   (def spec-verify-run! ((sess rt/RtSession) (svh SpecVerifyHandle)
                          (toks (list i64)) (start-pos i64)
                          (slots (list i64)) (bt (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (verify-run-core! sess svh toks start-pos slots bt ""))
+
+  ;; Shared CPU_LLAMA_VERIFY_F32 run: uploads the metadata, runs the verb with the extra argument
+  ;; suffix (" 1" selects strict), downloads and parses the [2*M] probe.
+  (def- verify-run-core! ((sess rt/RtSession) (svh SpecVerifyHandle) (toks (list i64)) (start-pos i64)
+                          (slots (list i64)) (bt (list i64)) (suffix str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let* ((m (length toks))
            (w (specverifyhandle-width svh))
            (bs (specverifyhandle-bs svh))
@@ -204,7 +210,7 @@
             rm
             (let* ((mh (cdr rm))
                    (op (cat "CPU_LLAMA_VERIFY_F32 h:" (str (specverifyhandle-desc-h svh))
-                            " h:" (str mh) " h:" (str (specverifyhandle-kv-h svh)) " " (str m)))
+                            " h:" (str mh) " h:" (str (specverifyhandle-kv-h svh)) " " (str m) suffix))
                    (rr (rt/rt-batch-run sess (list mh) '(0) (list op))))
               (if (not (and (pairp rr) (eq (car rr) 'ok)))
                 (progn (rt/rt-free sess mh) rr)
@@ -215,6 +221,32 @@
                     rdl
                     (let ((ids (parse-verify-probes (cdr rdl) 0 m nil)))
                       (if (null ids) (cons 'fallback nil) (cons 'ok ids))))))))))))
+
+  ;; Runs one greedy single-token FP32 Llama decode step as strict fused CPU_LLAMA_VERIFY_F32 (M = 1),
+  ;; which matches the compiled decode plan bit for bit but runs as one persistent pool pass instead
+  ;; of one pool dispatch per plan op. Returns (ok . (list token-id)), or (fallback . nil) when the
+  ;; snapshot is ineligible (quantized, biased, non-Llama, non-f32 weight packs), the probe is
+  ;; non-finite, or the daemon rejects the step, so the caller reruns the step on the plan path
+  ;; (rewriting this position's K/V with the same bits) and that path reports any real error.
+  (def fused-decode-step! ((sess rt/RtSession) (mw mdl/ModelWeights) (plan mdl/FwdPlan)
+                           (k-pools (list i64)) (v-pools (list i64)) (max-blocks i64) (bs i64)
+                           (tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((svh (spec-verify-init! sess mw plan k-pools v-pools max-blocks bs)))
+      (if (null svh) (cons 'fallback nil)
+        (let* ((r (verify-run-core! sess svh (list tok) pos (list phys off) bt " 1"))
+               (_f (spec-verify-free! sess svh)))
+          (if (eq (car r) 'ok) r (cons 'fallback nil))))))
+
+  ;; Runs one eligible single-token decode step: greedy steps try fused-decode-step! first and every
+  ;; other or fallen-back step runs the compiled DecodePlan (sp/exec-decode-step!), same contract.
+  (def decode-step! ((sess rt/RtSession) (mw mdl/ModelWeights) (plan mdl/FwdPlan)
+                     (k-pools (list i64)) (v-pools (list i64)) (max-blocks i64) (bs i64)
+                     (tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)) (greedy bool))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rf (if greedy (fused-decode-step! sess mw plan k-pools v-pools max-blocks bs tok pos phys off bt)
+                (cons 'fallback nil))))
+      (if (eq (car rf) 'ok) rf (sp/exec-decode-step! sess plan k-pools v-pools tok pos phys off bt greedy))))
 
   ;; Returns xs without its first n elements.
   (def drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
