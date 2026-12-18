@@ -2937,7 +2937,7 @@
           (put acc (sub k 12 (len k)) t) acc)))))
 
 ;; Attaches the effect-polymorphic function set at key `1` of `fn-sigs` when `cmod` declares any `!e` capability.
-(def xa-air-l-pe-attach (sd cmod)
+(def- xa-air-l-pe-attach (sd cmod)
   (let* ((tt (xa-cmod-typtbl cmod)) (stypes (if (null tt) nil (car (cdr tt)))))
     (if (or (null stypes) (null (xa-sb-has-p " ?has_fneffdecl" stypes))) sd
       (let ((pe (xa-air-l-pe-keys (map-keys stypes) stypes (map))))

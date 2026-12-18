@@ -2491,7 +2491,7 @@
            (i1 (at imap (fx- e 2)))
            (i2 (at imap (fx- e 3)))
            (i3 (if (fx>= (fx- e 4) s) (at imap (fx- e 4)) (list -1)))
-           (lea-p (and (fx= (car i2) 14) (equal (xav-i3 i2) -4) (fx= (car i1) 13) (equal (xav-i2 i1) 7)
+           (lea-p (and (or (fx= (car i2) 14) (fx= (car i2) 288)) (equal (xav-i3 i2) -4) (fx= (car i1) 13) (equal (xav-i2 i1) 7)
                        (equal (xav-i1 i1) (xav-i1 i2)) (fixnump (xav-i2 i2)) (not (equal (xav-i1 i2) (xav-i2 i2)))))
            (and-p (and (not lea-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31) (equal (xav-i2 i2) 7)
                        (equal (xav-i1 i1) (xav-i1 i2)) (or (fx= (car i3) 1) (fx= (car i3) 2))

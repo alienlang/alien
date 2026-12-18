@@ -1110,11 +1110,13 @@
                         (xg (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-x) loc-map vmap fr)))
                         (sg (if (and (fx>= sg0 0) (not (fx= sg0 4)) (not (fx= sg0 5)) (not (fx= sg0 xg))) sg0 11)))
                    (if (and (fx>= xg 0) (not (fx= xg 4)))
-                     (->> st (xa-be-x64-emit (list 14 sg xg (fx- 0 k))) (xa-be-x64-emit (list 13 sg mask)))
-                     (->> st
-                       (xa-be-x64-load-op-gpr op-x sg loc-map vmap fr nil data-map)
-                       (xa-be-x64-emit (list 14 sg sg (fx- 0 k)))
-                       (xa-be-x64-emit (list 13 sg mask))))))
+                     (let ((lop (if (and (fx< sg 8) (fx< xg 8) (not (fx= xg 5)) (fx<= mask 255) (not (fx= k 0))) 288 14)))
+                       (->> st (xa-be-x64-emit (list lop sg xg (fx- 0 k))) (xa-be-x64-emit (list 13 sg mask))))
+                     (let ((lop (if (and (fx< sg 8) (fx<= mask 255) (not (fx= k 0))) 288 14)))
+                       (->> st
+                         (xa-be-x64-load-op-gpr op-x sg loc-map vmap fr nil data-map)
+                         (xa-be-x64-emit (list lop sg sg (fx- 0 k)))
+                         (xa-be-x64-emit (list 13 sg mask)))))))
                 ((eq kind 'imm)
                  (let* ((op-x (nth 2 tinfo))
                         (mask (nth 3 tinfo))
