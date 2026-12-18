@@ -1,0 +1,40 @@
+;;; lib/otel/adapt_dw.aln -- Thin AlienDW OpenTelemetry query and pipeline-stage span adapter
+;;; Zero heavy DW engine coupling: emits CLIENT / INTERNAL spans with OpenTelemetry DB semantic attributes
+;;; (db.system = "aliendw", db.operation.name, db.namespace, stage row/byte counters) under --otel and --no-otel.
+
+(module otel.adapt_dw
+  (export
+    OTEL-DW-SYSTEM
+    otel-dw-with-query otel-dw-with-stage otel-dw-record-metrics otel-dw-record-error)
+
+  ;; Canonical OpenTelemetry db.system semantic attribute value for AlienDW.
+  (def OTEL-DW-SYSTEM () -> str "aliendw")
+
+  ;; Execute an AlienDW analytical query thunk inside a CLIENT span (SpanKind = 3).
+  (def (otel-dw-with-query !e r) ((db-ns str) (op str) (f (fn () r !e))) -> r (!trace !e)
+    (let ((sname (cat "aliendw." op)))
+      (with-span-kind 3 sname
+        (list (otel-kv-str "db.system" "aliendw")
+              (otel-kv-str "db.operation.name" op)
+              (otel-kv-str "db.namespace" db-ns))
+        (funcall f))))
+
+  ;; Execute one AlienDW execution pipeline stage (scan, filter, hash_join, hash_agg, sort) inside an INTERNAL span.
+  (def (otel-dw-with-stage !e r) ((stage-name str) (op str) (f (fn () r !e))) -> r (!trace !e)
+    (let ((sname (cat "aliendw.stage." stage-name)))
+      (with-span sname
+        (list (otel-kv-str "db.system" "aliendw")
+              (otel-kv-str "db.operation.name" op)
+              (otel-kv-str "aliendw.stage.name" stage-name))
+        (funcall f))))
+
+  ;; Record processed row and byte counts on the active AlienDW query or stage span.
+  (def otel-dw-record-metrics ((rows i64) (bytes i64)) -> bool !trace
+    (trace-attr (otel-kv-i64 "aliendw.stage.rows" rows))
+    (trace-attr (otel-kv-i64 "aliendw.stage.bytes" bytes))
+    t)
+
+  ;; Mark the active AlienDW span with ERROR status and message msg.
+  (def otel-dw-record-error ((msg str)) -> bool !trace
+    (otel-span-set-status 2 msg)
+    t))
