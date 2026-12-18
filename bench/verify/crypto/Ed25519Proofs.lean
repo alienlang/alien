@@ -42,7 +42,8 @@ theorem powMod_spec (x fuel n : Nat) (h : n < 2^fuel) :
     have hn : n / 2 * 2 + n % 2 = n := by omega
     have hs : x^(n / 2) * x^(n / 2) = x^(n / 2 * 2) := by
       rw [Nat.pow_mul, Nat.pow_succ, Nat.pow_one]
-    rw [powMod, ih _ hhalf, Nat.mod_mul_mod, Nat.mul_mod_mod, hs]
+    simp only [powMod, ih _ hhalf]
+    rw [Nat.mod_mul_mod, Nat.mul_mod_mod, hs]
     split
     · congr 2 <;> omega
     · rw [Nat.mod_mul_mod, ← Nat.pow_succ]
@@ -228,7 +229,7 @@ theorem ed_add_closed_affine (invLaw : InverseLaw) (δ i x y u v : F) (hi : i^2 
     rcases residue_zero_factor invLaw _ _ hz with hz | hz <;> grind
   · unfold edAdd lift finish affineCurve at *
     dsimp
-    grind -hom (splits := 0) only
+    grind -hom only
 
 theorem ed_normalize (invLaw : InverseLaw) (δ : F) (q : Extended F) (h : onCurve δ q) :
     let x := q.x * inverse q.z
@@ -454,7 +455,7 @@ theorem xdiffadd_diag (u : F) (q r : XZ F) (hu : u^2 = 1)
     (h : (axis q ∧ diagonal r) ∨ (diagonal q ∧ axis r)) : diagonal (xDiffAdd u q r) := by
   unfold axis diagonal xDiffAdd at *
   dsimp
-  rcases h with ⟨h | h, hr⟩ | ⟨hq, h | h⟩ <;> grind (splits := 0)
+  rcases h with ⟨h | h, hr⟩ | ⟨hq, h | h⟩ <;> grind
 
 theorem list_snoc_induction {α : Type} {P : List α → Prop} (xs : List α)
     (base : P []) (step : ∀ ys y, P ys → P (ys ++ [y])) : P xs := by
