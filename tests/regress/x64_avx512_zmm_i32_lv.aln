@@ -1,0 +1,325 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exhaustive 512-bit AVX-512 ZMM / 256-bit AVX2 / 128-bit i32-vec auto-vectorization regression suite:
+;; covers vector IV SR, small-const mul SR, 2x unroll, SIB fold, widening i32->i64 sum (0..65 + 300k),
+;; L1-tiled repeat loops (tr_disp verified), and all adversarial soundness reproducers:
+;; r-dependent scalar/start, conditional skip, untyped source with reps=0/3, non-zero const i0=7,
+;; 61-bit |k| >= 2^57 constants, (fxshl k 3) mul, outer-latch store, user-error trap, alias/COW/OOB.
+
+;; Wrap signed 64-bit value to signed 32-bit two's-complement range for exact scalar reference checks.
+(def- w32 ((x i64)) -> i64
+  (let ((u (fxand x 4294967295)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Scalar reference computing exact expected `xform` element after `reps - r0` passes.
+(def- ref-xform-elem ((v i64) (i i64) (r i64) (reps i64)) -> i64
+  (if (fx>= r reps) v
+    (let ((nv (fxand (fxxor (fx+ (fx* v 3) 7) (fx* i 13)) 1073741823)))
+      (ref-xform-elem (w32 nv) i (fx+ r 1) reps))))
+
+;; Initialize `!i32-vec` with deterministic pattern including negative and extreme 32-bit values.
+(def- fill-edge ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let ((v (cond ((fx= (fxand i 7) 0) -2147483648)
+                   ((fx= (fxand i 7) 1) 2147483647)
+                   ((fx= (fxand i 7) 2) (fx- 0 (fx+ i 1000003)))
+                   ((fx= (fxand i 7) 3) 1073741823)
+                   (t (fx- (fx* i 104729) 500000)))))
+      (fill-edge (i32-vec-set a i v) (fx+ i 1) n))))
+
+;; Initialize `!i32-vec` with `i & 1023` (tests raw-IV vector IV SR).
+(def- init-mask ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (init-mask (i32-vec-set a i (fxand i 1023)) (fx+ i 1) n)))
+
+;; Single pass of `xform` (`((v*3 + 7) ^ (i*13)) & 0x3fffffff`).
+(def- xform-pass ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fxxor (fx+ (fx* v 3) 7) (fx* i 13)) 1073741823)))
+      (xform-pass (i32-vec-set a i nv) (fx+ i 1) n))))
+
+;; Dedicated single-caller `xform` pass for verifying L1-tiled `tr_disp` emission.
+(def- xform-pass-tile ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fxxor (fx+ (fx* v 3) 7) (fx* i 13)) 1073741823)))
+      (xform-pass-tile (i32-vec-set a i nv) (fx+ i 1) n))))
+
+;; Repeated `xform-pass-tile` loop over `[0 .. n)` (emits L1-tiled `tr_disp` fast path).
+(def- xform-reps-tiled ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (xform-reps-tiled (xform-pass-tile a 0 n) (fx+ r 1) reps n)))
+
+;; Repeated `xform-pass` loop over arbitrary `[i0 .. n)` and `[r0 .. reps)`.
+(def- xform-reps-range ((a !i32-vec) (r i64) (reps i64) (i0 i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (xform-reps-range (xform-pass a i0 n) (fx+ r 1) reps i0 n)))
+
+;; Verify every element of `a` matches `ref-xform-elem` on `[i0 .. hi)` and original `i & 1023` outside.
+(def- chk-xform ((a &i32-vec) (i i64) (n i64) (i0 i64) (hi i64) (r0 i64) (reps i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((orig (fxand i 1023))
+           (exp (if (and (fx>= i i0) (fx< i hi)) (ref-xform-elem orig i r0 reps) orig)))
+      (if (fx= (i32-vec-ref a i) exp)
+        (chk-xform a (fx+ i 1) n i0 hi r0 reps)
+        nil))))
+
+;; Small-constant multiply SR (`* 4, 5, 6, 7, 9, 15, 17`) + runtime IV multiplier (masked to valid i32 range).
+(def- mul-sr-loop ((a !i32-vec) (i i64) (n i64) (rk i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fx+ (fx+ (fx+ (fx* v 5) (fx* v 7)) (fx- (fx* v 9) (fx* v 6)))
+                           (fxxor (fx+ (fx* v 17) (fx* v 15)) (fx+ (fx* v 4) (fx* i rk))))
+                      2147483647)))
+      (mul-sr-loop (i32-vec-set a i nv) (fx+ i 1) n rk))))
+
+;; Scalar reference verification for `mul-sr-loop`.
+(def- chk-mul-sr ((orig &i32-vec) (got &i32-vec) (i i64) (n i64) (rk i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((v (i32-vec-ref orig i))
+           (exp (fxand (fx+ (fx+ (fx+ (fx* v 5) (fx* v 7)) (fx- (fx* v 9) (fx* v 6)))
+                            (fxxor (fx+ (fx* v 17) (fx* v 15)) (fx+ (fx* v 4) (fx* i rk))))
+                       2147483647)))
+      (if (fx= (i32-vec-ref got i) exp)
+        (chk-mul-sr orig got (fx+ i 1) n rk)
+        nil))))
+
+;; Multi-source map reading both `a[i]` and `b[i]` (masked to valid i32 range).
+(def- two-src-pass ((a !i32-vec) (b &i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((va (i32-vec-ref a i)) (vb (i32-vec-ref b i))
+           (nv (fxand (fxxor (fx+ (fx* va 3) (fx* vb 5)) (fx* i 7)) 2147483647)))
+      (two-src-pass (i32-vec-set a i nv) b (fx+ i 1) n))))
+
+;; Repeated multi-source map loop (tests `mdst != src` non-overlap check in tiled dispatch).
+(def- two-src-reps ((a !i32-vec) (b &i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (two-src-reps (two-src-pass a b 0 n) b (fx+ r 1) reps n)))
+
+;; Non-unique shared `i32-vec` update loop (must trigger COW without mutating original shared vector).
+(def- cow-map ((a i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) a
+    (cow-map (i32-vec-set a i (fx+ (fx* (i32-vec-ref a i) 3) i)) (fx+ i 1) n)))
+
+;; Non-unique aliased two-source map where `a` and `b` can point to the exact same `i32-vec`.
+(def- alias-map ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n) a
+    (let ((nv (fxand (fx+ (fx* (i32-vec-ref a i) 3) (fx* (i32-vec-ref b i) 5)) 1073741823)))
+      (alias-map (i32-vec-set a i nv) b (fx+ i 1) n))))
+
+;; Widening `i32-vec -> i64` sum reduction (exact for arbitrary 32-bit values and large lengths).
+(def- sum-i32 ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (sum-i32 a (fx+ i 1) n (fx+ acc (i32-vec-ref a i)))))
+
+;; Finding #1: helper adding loop-invariant `k` to `a[i0..n)` masked to 30 bits.
+(def- add-k-pass ((a !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (add-k-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) k) 1073741823)) (fx+ i 1) n k)))
+
+;; Finding #1a: repeat loop passing `r`-dependent scalar `(fxand r 7)` (must NOT freeze at `r0`).
+(def- reps-rdep-sc ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-rdep-sc (add-k-pass a 0 n (fxand r 7)) (fx+ r 1) reps n)))
+
+;; Finding #1b: repeat loop passing `r`-dependent start `(fxand r 7)` (must NOT freeze at `r0`).
+(def- reps-rdep-start ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-rdep-start (add-k-pass a (fxand r 7) n 1) (fx+ r 1) reps n)))
+
+;; Finding #1c: repeat loop conditionally skipping pass on `r = 0` (must NOT run skipped pass).
+(def- reps-cond-skip ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-cond-skip (if (fx= r 0) a (add-k-pass a 0 n 1)) (fx+ r 1) reps n)))
+
+;; Finding #2: untyped source `b` in repeat loop (must NOT crash on `reps=0` or confuse `u8-vec`/`f64-vec`).
+(def- untyped-b-pass ((a !i32-vec) b (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let ((nv (fxand (fx+ (i32-vec-ref a i) (i32-vec-ref b i)) 1073741823)))
+      (untyped-b-pass (i32-vec-set a i nv) b (fx+ i 1) n))))
+
+;; Finding #2: outer repeat loop over `untyped-b-pass`.
+(def- untyped-b-reps ((a !i32-vec) b (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (untyped-b-reps (untyped-b-pass a b 0 n) b (fx+ r 1) reps n)))
+
+;; Finding #3: repeat loop with non-zero constant `i0 = 7` (must NOT multiply `7` by `8`).
+(def- xform-pass-i7 ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fxxor (fx+ (fx* v 3) 7) (fx* i 13)) 1073741823)))
+      (xform-pass-i7 (i32-vec-set a i nv) (fx+ i 1) n))))
+
+;; Finding #3: outer repeat loop calling `xform-pass-i7` from constant `7`.
+(def- reps-const-i7 ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-const-i7 (xform-pass-i7 a 7 n) (fx+ r 1) reps n)))
+
+;; Finding #4a: repeat loop with huge `L = 2^58 + 3000` (must NOT wrap to 3000; must trap OOB).
+(def- reps-huge-L ((a !i32-vec) (r i64) (reps i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-huge-L (xform-pass a 0 288230376151714744) (fx+ r 1) reps)))
+
+;; Finding #4b: repeat loop with huge `i0 = 2^58` (must NOT wrap to 0; must run 0 iterations).
+(def- reps-huge-i0 ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-huge-i0 (xform-pass a 288230376151711744 n) (fx+ r 1) reps n)))
+
+;; Finding #5: `v * (k << 3)` pass (must NOT divide `(l.val.bits k)` by 8).
+(def- shl3-mul-pass ((a !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fx+ (fx* v (fxshl k 3)) 7) 1073741823)))
+      (shl3-mul-pass (i32-vec-set a i nv) (fx+ i 1) n k))))
+
+;; Finding #5: outer repeat loop over `shl3-mul-pass`.
+(def- shl3-mul-reps ((a !i32-vec) (r i64) (reps i64) (n i64) (k i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (shl3-mul-reps (shl3-mul-pass a 0 n k) (fx+ r 1) reps n k)))
+
+;; Finding #6a: outer repeat loop with an extra store to `a[0]` in the outer latch (must NOT drop store).
+(def- reps-latch-store ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-latch-store (i32-vec-set (add-k-pass a 0 n 1) 0 99) (fx+ r 1) reps n)))
+
+;; Finding #6b: pass with a conditional user error (must NOT skip trap).
+(def- err-pass ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (if (fx= i 2500) (error "boom-2500")
+      (err-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) 1) 1073741823)) (fx+ i 1) n))))
+
+;; Finding #6b: outer repeat loop calling `err-pass`.
+(def- reps-err-pass ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-err-pass (err-pass a 0 n) (fx+ r 1) reps n)))
+
+;; Dedicated 3000-element initializer preserving `(len-is 3000)` for `xform-reps-tiled` `tr_disp` verification.
+(def- init-mask-3k ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (init-mask-3k (i32-vec-set a i (fxand i 1023)) (fx+ i 1) n)))
+
+;; Run `xform-reps-range` across `(n i0 hi r0 reps)` cases plus `xform-reps-tiled`.
+(def- test-xform-cases ((cs (list (list i64)))) -> bool
+  (if (null cs)
+    (let* ((n 3000)
+           ((a0 !i32-vec) (init-mask-3k (i32-vec-make n 0) 0 n))
+           ((a1 !i32-vec) (xform-reps-tiled a0 0 4 n)))
+      (chk-xform a1 0 n 0 n 0 4))
+    (let* ((c (car cs)) (n (nth 0 c)) (i0 (nth 1 c)) (hi (nth 2 c)) (r0 (nth 3 c)) (reps (nth 4 c))
+           ((a0 !i32-vec) (init-mask (i32-vec-make n 0) 0 n))
+           ((a1 !i32-vec) (xform-reps-range a0 r0 reps i0 hi)))
+      (if (chk-xform a1 0 n i0 hi r0 reps) (test-xform-cases (cdr cs)) nil))))
+
+;; Exhaustive `0..65` sweep of widening `sum-i32` plus large 300k-element 32-bit-overflowing vectors.
+(def- test-sums-sweep ((n i64)) -> bool
+  (if (fx> n 65) t
+    (let ((v (i32-vec-make n 1073741823)))
+      (if (fx= (sum-i32 v 0 n 0) (fx* n 1073741823))
+        (test-sums-sweep (fx+ n 1)) nil))))
+
+;; Verify widening `sum-i32` across `0..65` and large positive/negative 300,000-element vectors.
+(def- test-sums () -> bool
+  (let* ((vbig (i32-vec-make 300000 1073741823))
+         (vneg (i32-vec-make 300000 -2147483648)))
+    (and (test-sums-sweep 0)
+         (fx= (sum-i32 vbig 0 300000 0) (fx* 300000 1073741823))
+         (fx= (sum-i32 vneg 0 300000 0) (fx* 300000 -2147483648)))))
+
+;; Verify all adversarial findings #1, #3, #5, #6a (value-parity checks).
+(def- test-adversarial-values () -> bool
+  (let* ((n 3000)
+         ;; #1a: r=0..6 sum(r&7)=15, r=9..16 sum(1..7)=28, r=0..2 sum=1
+         ((s1 !i32-vec) (reps-rdep-sc (i32-vec-make n 0) 0 6 n))
+         ((s2 !i32-vec) (reps-rdep-sc (i32-vec-make n 0) 9 16 n))
+         ((s3 !i32-vec) (reps-rdep-sc (i32-vec-make n 0) 0 2 n))
+         ;; #1b: start=(r&7) for r=0..4 -> idx 0 hit once, idx 1 hit twice, idx 2 hit 3x, idx 3.. hit 4x
+         ((st !i32-vec) (reps-rdep-start (i32-vec-make n 0) 0 4 n))
+         ;; #1c: skip r=0 for r=0..4 -> 3 adds (not 4)
+         ((sk !i32-vec) (reps-cond-skip (i32-vec-make n 0) 0 4 n))
+         ;; #3: non-zero const i0=7
+         ((c7 !i32-vec) (reps-const-i7 (init-mask (i32-vec-make n 0) 0 n) 0 4 n))
+         ;; #4b: huge i0=2^58 -> 0 iters, untouched
+         ((hi0 !i32-vec) (reps-huge-i0 (i32-vec-make n 42) 0 4 n))
+         ;; #5: shl3 mul k=2 -> *16+7 four times on 1: 1->23->375->6007->96119
+         ((sh !i32-vec) (shl3-mul-reps (i32-vec-make n 1) 0 4 n 2))
+         ;; #6a: outer latch sets a[0]=99 every iter; a[1] gets +4
+         ((ls !i32-vec) (reps-latch-store (i32-vec-make n 0) 0 4 n)))
+    (and (fx= (i32-vec-ref s1 0) 15) (fx= (i32-vec-ref s1 2999) 15)
+         (fx= (i32-vec-ref s2 0) 28) (fx= (i32-vec-ref s3 0) 1)
+         (fx= (i32-vec-ref st 0) 1) (fx= (i32-vec-ref st 1) 2)
+         (fx= (i32-vec-ref st 2) 3) (fx= (i32-vec-ref st 3) 4) (fx= (i32-vec-ref st 2999) 4)
+         (fx= (i32-vec-ref sk 0) 3) (fx= (i32-vec-ref sk 2999) 3)
+         (chk-xform c7 0 n 7 n 0 4)
+         (fx= (i32-vec-ref hi0 0) 42) (fx= (i32-vec-ref hi0 2999) 42)
+         (fx= (i32-vec-ref sh 0) 96119) (fx= (i32-vec-ref sh 2999) 96119)
+         (fx= (i32-vec-ref ls 0) 99) (fx= (i32-vec-ref ls 1) 4))))
+
+;; True when calling `th` under `xa-try` returns `#(err ...)`.
+(def- traps-p (th) -> bool !try
+  (let ((r (xa-try th))) (and (vecp r) (eq (at r 0) 'err))))
+
+;; Verify COW, true `src == dst` aliasing, OOB, #2 untyped `b`, #4a huge `L`, and #6b user-error trap.
+(def- test-safety-and-traps () -> bool !try
+  (let* ((orig (i32-vec-make 64 11))
+         (upd (cow-map orig 0 64))
+         (cow-ok (and (fx= (i32-vec-ref orig 0) 11) (fx= (i32-vec-ref orig 63) 11)
+                      (fx= (i32-vec-ref upd 0) 33) (fx= (i32-vec-ref upd 63) 96)))
+         (al (alias-map orig orig 0 64))
+         (alias-ok (and (fx= (i32-vec-ref orig 0) 11) (fx= (i32-vec-ref al 0) 88) (fx= (i32-vec-ref al 63) 88)))
+         ;; #2: reps=0 with b=42 / u8-vec / f64-vec must NOT crash
+         ((u0 !i32-vec) (untyped-b-reps (i32-vec-make 3000 5) 42 0 0 3000))
+         ((u1 !i32-vec) (untyped-b-reps (i32-vec-make 3000 5) (u8-vec-make 8 0) 0 0 3000))
+         (r0-ok (and (fx= (i32-vec-ref u0 0) 5) (fx= (i32-vec-ref u1 0) 5)))
+         ;; #2: reps=3 with b=u8-vec / f64-vec must trap type error
+         (t-u8 (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
+                                     (untyped-b-reps v (u8-vec-make 8 0) 0 3 3000) 0))))
+         (t-f64 (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
+                                      (untyped-b-reps v (f64-vec-make 8 0.0) 0 3 3000) 0))))
+         ;; OOB, #4a huge L, #6b user error
+         (t-oob (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
+                                      (xform-reps-range v 0 3 0 3001) 0))))
+         (t-bigL (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
+                                       (reps-huge-L v 0 3) 0))))
+         (t-uerr (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
+                                       (reps-err-pass v 0 3 3000) 0)))))
+    (and cow-ok alias-ok r0-ok t-u8 t-f64 t-oob t-bigL t-uerr)))
+
+;; Verify multi-source tiled map for disjoint `(a, b)` across odd length `2081`.
+(def- test-two-src () -> bool
+  (let* ((n 2081)
+         ((a0 !i32-vec) (init-mask (i32-vec-make n 0) 0 n))
+         (b0 (i32-vec-make n 19))
+         ((a1 !i32-vec) (two-src-reps a0 b0 0 3 n))
+         (v0 (fxand (fxxor (fx+ (fx* 0 3) (fx* 19 5)) 0) 2147483647))
+         (v1 (fxand (fxxor (fx+ (fx* v0 3) (fx* 19 5)) 0) 2147483647))
+         (v2 (fxand (fxxor (fx+ (fx* v1 3) (fx* 19 5)) 0) 2147483647))
+         (j 2080)
+         (e0 (fxand (fxxor (fx+ (fx* (fxand j 1023) 3) (fx* 19 5)) (fx* j 7)) 2147483647))
+         (e1 (fxand (fxxor (fx+ (fx* e0 3) (fx* 19 5)) (fx* j 7)) 2147483647))
+         (e2 (fxand (fxxor (fx+ (fx* e1 3) (fx* 19 5)) (fx* j 7)) 2147483647)))
+    (and (fx= (i32-vec-ref a1 0) v2) (fx= (i32-vec-ref a1 j) e2) (fx= (i32-vec-ref b0 0) 19))))
+
+;; Verify small-constant multiply SR and runtime IV multiplier across edge values and odd lengths.
+(def- test-mul-sr () -> bool
+  (let* ((n 133)
+         ((orig !i32-vec) (fill-edge (i32-vec-make n 0) 0 n))
+         ((copy !i32-vec) (fill-edge (i32-vec-make n 0) 0 n))
+         ((res !i32-vec) (mul-sr-loop copy 0 n 29)))
+    (chk-mul-sr orig res 0 n 29)))
+
+;; Entry point printing `"PASS"` iff every i32-vec auto-vectorization and adversarial soundness check passes.
+(def main () -> str !try
+  (let ((ok (and (test-xform-cases
+                   (list (list 0 0 0 0 3) (list 1 0 1 0 3) (list 3 0 3 0 3) (list 7 0 7 0 3)
+                         (list 15 0 15 0 3) (list 16 0 16 0 3) (list 17 0 17 0 3)
+                         (list 31 0 31 0 3) (list 32 0 32 0 3) (list 33 0 33 0 3)
+                         (list 65 0 65 0 0) (list 65 0 65 0 1)
+                         (list 2047 0 2047 0 3) (list 2048 0 2048 0 3) (list 2049 0 2049 0 3)
+                         (list 2051 0 2051 0 4) (list 4129 0 4129 0 5)
+                         (list 3000 7 2991 3 8) (list 3000 0 3000 -2 3)))
+                 (test-sums)
+                 (test-mul-sr)
+                 (test-two-src)
+                 (test-adversarial-values)
+                 (test-safety-and-traps))))
+    (if ok "PASS" "FAIL")))

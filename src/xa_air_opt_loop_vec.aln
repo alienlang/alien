@@ -1343,22 +1343,22 @@
 ;; xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
 ;; hvars).
 (def xa-air-opt-lv-map-arm (fx lp iv spec (w i64) lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken)
-  (let* ((vty (list 'vec (vec-ref spec 0) w)) (vh (xa-air-opt-lv-mk-vhdr lp iv fx lim nil vb-nm nil taken))
-         (bc (cond
-               ((or (eq (car (vec-ref spec 7)) 'fused) (eq (car (vec-ref spec 7)) 'mmt))
-                (xa-air-opt-lv-fused-bcast msc vty (xa-air-opt-loop-ms (nth 5 vh)) fx nil))
-               ((eq (car (vec-ref spec 7)) 'i32t)
-                (xa-air-opt-lv-i32t-prep msc (nth 4 (vec-ref spec 7)) mdst w vty (xa-air-opt-loop-ms (nth 5 vh)) fx))
-               ((null msc) (cons nil (xa-air-opt-loop-ms (nth 5 vh))))
-               (t (xa-air-opt-loop-emit (xa-air-opt-loop-ms (nth 5 vh)) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) msc) fx))))
-         (spw (vec (vec-ref spec 0) (vec-ref spec 1) (vec-ref spec 2) w (vec-ref spec 4) (vec-ref spec 5) (vec-ref spec 6)
-                   (vec-ref spec 7)))
-         (body (xa-air-opt-lv-map-body vb-nm (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) mdst msrcs (car bc) nil nil iv spw vty fx
-                 (vec-ref (cdr bc) 1))))
-    (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
-          (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
-            (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
-          (car body) (nth 1 vh) (cdr body) (nth 2 vh))))
+  (if (eq (car (vec-ref spec 7)) 'i32t)
+    (xa-air-opt-lv-i32t-arm fx lp iv spec w lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken)
+    (let* ((vty (list 'vec (vec-ref spec 0) w)) (vh (xa-air-opt-lv-mk-vhdr lp iv fx lim nil vb-nm nil taken))
+           (bc (cond
+                 ((or (eq (car (vec-ref spec 7)) 'fused) (eq (car (vec-ref spec 7)) 'mmt))
+                  (xa-air-opt-lv-fused-bcast msc vty (xa-air-opt-loop-ms (nth 5 vh)) fx nil))
+                 ((null msc) (cons nil (xa-air-opt-loop-ms (nth 5 vh))))
+                 (t (xa-air-opt-loop-emit (xa-air-opt-loop-ms (nth 5 vh)) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) msc) fx))))
+           (spw (vec (vec-ref spec 0) (vec-ref spec 1) (vec-ref spec 2) w (vec-ref spec 4) (vec-ref spec 5) (vec-ref spec 6)
+                     (vec-ref spec 7)))
+           (body (xa-air-opt-lv-map-body vb-nm (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) mdst msrcs (car bc) nil nil iv spw vty fx
+                   (vec-ref (cdr bc) 1))))
+      (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
+            (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
+              (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
+            (car body) (nth 1 vh) (cdr body) (nth 2 vh)))))
 
 ;; Dual-width elementwise/clamp map: prepares scalar operands once in the dispatch block, checks `L - W * step`, and
 ;; uses an `lv-avx2` select to run the W-lane 256-bit arm (with `v.zeroupper` exit) or the 128-bit arm before the
@@ -1393,13 +1393,11 @@
                        (vec-ref nm 5) nil vh-args (vec-ref nm 7))))
              (arm4 (xa-air-opt-lv-map-arm fx lp iv spec wide (car l4) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 4)
                      (vec-ref nm 6) vh-args (if no-w2 (vec-ref nm 7) (nth 4 arm2))))
-             (r512 (if (or (and (equal (vec-ref spec 0) "f64") (fx= wide 4))
-                           (and (equal (vec-ref spec 0) "f32") (fx= wide 8)))
-                     (xa-air-opt-lv-map-avx512 fx lp iv spec dk (car l4) scv mdst msrcs vh-args (vec-ref nm 1) (nth 4 arm4)) nil))
+             (r512 (if (or (and (equal (vec-ref spec 0) "f64") (fx= wide 4)) (and (or (equal (vec-ref spec 0) "f32") (equal (vec-ref spec 0) "i32")) (fx= wide 8)))
+                     (xa-air-opt-lv-map-avx512 fx lp iv spec dk wide (car l4) scv mdst msrcs vh-args (vec-ref nm 1) (nth 4 arm4)) nil))
              (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (if (null r512) (nth 4 arm4) (nth 3 r512)) fx))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all)
-                     (xa-air-mk-term "br" (list (car all) (list 'blk-ref (if (null r512) (vec-ref nm 1) (nth 0 r512)) nil)
-                                                (list 'blk-ref (vec-ref lp 5) dps)) nil nil)))
+                     (xa-air-mk-term "br" (list (car all) (list 'blk-ref (if (null r512) (vec-ref nm 1) (nth 0 r512)) nil) (list 'blk-ref (vec-ref lp 5) dps)) nil nil)))
              (vz (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4)))
              (tail-blks (if no-w2
                           (list (xa-air-mk-blk -1 (vec-ref nm 3) nil (vec)
@@ -1613,9 +1611,11 @@
                          (t (xa-air-opt-lv-match-u8-mul ma k aval lp iv fx)))))
                 (t nil)))))))))
 
-;; Emits the 4-wide `v4i32` sum or dot-product loop with exact signed-32 overflow fallback to scalar `H(dps)`.
+;; Emits the 4-wide `v4i32` dot-product loop (or delegates `'sum` to widening `i32 -> i64` dual-width sum reduction).
 (def xa-air-opt-lv-emit-i32-sumdot (fn fx lp iv spec)
-  (let* ((dk (xa-air-opt-loop-disp lp fx (map))) (am (vec-ref dk 2))
+  (if (eq (vec-ref spec 0) 'sum)
+    (xa-air-opt-lv-emit-i32-sum-wide fn fx lp iv spec)
+    (let* ((dk (xa-air-opt-loop-disp lp fx (map))) (am (vec-ref dk 2))
          (dot-p (eq (vec-ref spec 0) 'dot)) (pr (xa-air-opt-lv-pre-range lp iv fx dk 4))
          (msa (if (null pr) nil (xa-air-opt-loop-mat (vec-ref spec 1) lp fx am (vec-ref pr 4) 0)))
          (msb
@@ -1653,7 +1653,7 @@
                       (list (car all) (list 'blk-ref (nth 1 vh) (append dps init-e)) (list 'blk-ref (vec-ref lp 5) dps)) nil nil))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all) dterm)))
         (cons (xa-air-opt-loop-assemble fn fx lp (map) (list dblk (nth 0 vh) (car vbody) vexit) (vec-ref dk 0))
-              (nth 1 vh))))))
+              (nth 1 vh)))))))
 
 ;; Builds the 4-wide `v4i32` sum/dot body block with overflow and range tracking.
 (def xa-air-opt-lv-i32-sd-body (vb-nm vh-nm hvars evars xv msa msb vk iv dot-p fx taken)

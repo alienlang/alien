@@ -2534,7 +2534,7 @@
          (fns1 (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod fns0 mod-data)))
          (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
          (p1 (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 (xa-air-pwf-ro-fns fns2 (map)) nil))))
-    (xa-air-wproof-l-check-pre-ipa (if lo-p (xa-air-opt-r2-post-mod-data p1 mod-data) p1) nil)))
+    (xa-air-wproof-l-check-pre-ipa (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-air-opt-r2-post-mod-data p1 mod-data)) p1) nil)))
 (def- xa-air-ptw-post-par-task (t0) (xa-air-opt-l-fn-post-ro (car t0) (cdr t0)))
 (def xa-air-ptw-post-fns-ro (fns ro-fns acc)
   (cond
