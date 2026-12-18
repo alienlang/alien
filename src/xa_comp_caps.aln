@@ -6,7 +6,7 @@
 ;;; ============================================================================
 
 ;; Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-;; `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
+;; `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512, `trace`=1024; composites OR their parts).
 (def xa-cap-one-mask (c)
   (xa-str-case c
     ("io" 1)
@@ -20,9 +20,12 @@
     ("try" 128)
     ("dyn" 256)
     ("ffi" 512)
+    ("trace" 1024)
     ("io+ffi" 513)
     ("io+fs-ro" 3)
     ("io+fs-rw" 5)
+    ("trace+io" 1025)
+    ("trace+io+exec" 1041)
     (t 0)))
 
 ;; Folds a list of capability names into a combined capability bitmask.
@@ -34,7 +37,8 @@
 
 ;; Decodes a capability bitmask back into its ordered list of capability name strings.
 (def xa-mask-to-caps (mask)
-  (let* ((c9 (if (not (equal (fxand mask 512) 0)) (list "ffi") nil))
+  (let* ((c10 (if (not (equal (fxand mask 1024) 0)) (list "trace") nil))
+         (c9 (if (not (equal (fxand mask 512) 0)) (cons "ffi" c10) c10))
          (c8 (if (not (equal (fxand mask 256) 0)) (cons "dyn" c9) c9))
          (c7 (if (not (equal (fxand mask 128) 0)) (cons "try" c8) c8))
          (c6 (if (not (equal (fxand mask 64) 0)) (cons "jit" c7) c7))
@@ -1423,6 +1427,15 @@
                     (xa-fncap-scan-loop (xa-fncap-push-case-ret (cdr args) bnd s1 effctx) funs st effctx))))
                (if (xa-fncap-scan-loop (xa-fncap-push-if-ret args bnd rem effctx) funs st effctx))
                ((and progn catch-return) (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs st effctx))
+               (otel-with-sync-op
+                (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd)) (pairp args) (pairp (car args)))
+                  (let* ((bs (car args))
+                         (tnm (if (symbolp (car bs)) (str (car bs)) ""))
+                         (nbnd (if (fx> (len tnm) 0) (xa-avl-put tnm t bnd) bnd))
+                         (s1 (cons (cons (nth 1 bs) (xa-fncap-noret bnd effctx))
+                                   (xa-fncap-push-seq nbnd rem (cdr args) effctx))))
+                    (xa-fncap-scan-loop s1 funs (xa-fncap-st-cap st "trace+io") effctx))
+                  (xa-fncap-scan-call "otel-with-sync-op" args bnd rem funs st effctx)))
                (or (xa-fncap-scan-loop (xa-fncap-push-exprs bnd rem args) funs st effctx))
                (return-val
                 (xa-fncap-scan-loop (xa-fncap-push-exprs (xa-fncap-noret bnd effctx) rem args) funs st effctx))

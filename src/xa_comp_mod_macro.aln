@@ -1736,10 +1736,14 @@
       (if (not (null fn))
         (let ((hn (string-downcase (str (car f))))
               (nm (string-downcase (str fn))))
-          (if (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
-                   (not (null (xa-avl-get nm mset))))
-            (error (cat "Name defined as both a function and a macro: " nm))
-            (xa-umac-chk-fn-macro-clash (cdr forms) mset)))
+          (cond
+            ((and (equal hn "defmacro") (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
+             (let ((_om (xa-otel-chk-no-enabled-in-macro (cdr (cdr (cdr f))))))
+               (xa-umac-chk-fn-macro-clash (cdr forms) mset)))
+            ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                  (not (null (xa-avl-get nm mset))))
+             (error (cat "Name defined as both a function and a macro: " nm)))
+            (t (xa-umac-chk-fn-macro-clash (cdr forms) mset))))
         (xa-umac-chk-fn-macro-clash (cdr forms) mset)))))
 
 ;; Prune compile-time-only private macro helpers (`def-` / `defun-local`) that were

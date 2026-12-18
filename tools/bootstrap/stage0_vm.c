@@ -3970,7 +3970,7 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
 
 static bool s0_is_cap_name(const char *s, size_t n) {
     static const char *const caps[] = {
-        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi"
+        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi", "trace"
     };
     for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
         if (n == strlen(caps[i]) && memcmp(s, caps[i], n) == 0) return true;

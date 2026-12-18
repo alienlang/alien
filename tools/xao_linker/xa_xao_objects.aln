@@ -1358,18 +1358,23 @@
                       (fxor (if init-sym 2 0)
                             (fxor (if (at obj 20) 4 0)
                                   (fxor (if (at obj 21) 8 0)
-                                        (if is-a64 16 0))))))
+                                        (fxor (if is-a64 16 0) (if (vec-get-or obj 27 nil) 32 0)))))))
          ;; Sections in xal-xao7-sec-names order: obj_id, init_sym, slots 3..19, then btbl (slot 23).
          (secs (cons (at obj 0) (cons (or init-sym "") (xal-vec-slots obj 3 20 (list (xal-obj-btbl obj))))))
          (ute (if (fx> (len obj) 24) (at obj 24) nil))
          (ute-u32 (if (null ute) 4294967295 ute))
          (be (xal-t18c-obj-bexp obj))
          (bc (xal-t18c-obj-bchk obj))
-         ;; Wave-T18: `XAO8` only when a borrow-mask section is non-empty, so borrow-free units stay byte-identical XAO7.
+         (sd (xal-obj-csrcdep obj))
+         (pg (xal-obj-pgraph obj))
+         (is9 (or (fx> (len sd) 0) (fx> (len pg) 0)))
+         ;; Wave-T18/OTel: `XAO9` when OTel `csrcdep`/`pgraph` present, `XAO8` when borrows present, else byte-identical `XAO7`.
          (is8 (or (fx> (len be) 0) (fx> (len bc) 0)))
-         (secs8 (if is8 (xal-rev-append (reverse secs) (list be bc)) secs)))
+         (secs8 (cond (is9 (xal-rev-append (reverse secs) (list be bc sd pg)))
+                      (is8 (xal-rev-append (reverse secs) (list be bc)))
+                      (t secs))))
     (bytes-concat
-      (cons (if is8 "XAO8" "XAO7")
+      (cons (cond (is9 "XAO9") (is8 "XAO8") (t "XAO7"))
         (cons (bytes-u32 flags)
           (xal-rev-append (xal-u32-lens-rev secs8 nil) (cons (bytes-u32 ute-u32) secs8)))))))
 
@@ -1409,14 +1414,14 @@
              (let ((p2 (xal-btbl-field-end bin p1 n clen 1)))
                (and (fx>= p2 0) (xal-validate-btbl-bin bin p2 n clen))))))))))
 
-;; Accept only CAP_CHECKED masks built from defined capability bits (0..9 = 1023) plus optional verified
+;; Accept only CAP_CHECKED masks built from defined capability bits (0..10 = 2047) plus optional verified
 ;; effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
 ;; guards run first so a forged 64-bit word can never reach `fxand`.
 (def xal-cchk-mask-valid-p (v) -> bool
   (and (>= v 0)
        (<= v 131071)
-       (fx= (fxand v 66559) v)
-       (or (fx= (fxand v 65536) 0) (fx> (fxand v 1023) 0))))
+       (fx= (fxand v 67583) v)
+       (or (fx= (fxand v 65536) 0) (fx> (fxand v 2047) 0))))
 
 ;; Walk a packed CAP_CHECKED section ([u32 slen, name, u64 cmask]*) rejecting bad framing, a non-zero mask
 ;; high word, and any mask bit the linker never validated, so a stale or forged .xao2 cannot smuggle one in.
@@ -1535,15 +1540,17 @@
 ;; 26); an `XAO7` object decodes with both empty.
 (def xal-decode-xao2 ((raw str))
   (let* ((n (len raw))
+         (is9 (xal-xao9-p raw))
          (is8 (xal-t18c-xao8-p raw))
-         (hdr (if is8 100 92))
-         (last (if is8 22 20)))
-    (if (or (fx< n hdr) (not (or is8 (string-eq-at raw 0 "XAO7"))))
+         (hdr (cond (is9 108) (is8 100) (t 92)))
+         (last (cond (is9 24) (is8 22) (t 20))))
+    (if (or (fx< n hdr) (not (or is9 is8 (string-eq-at raw 0 "XAO7"))))
       (error "Invalid XAO7 magic or truncated header")
-      ;; All fixed-offset reads below fit in the checked 92-byte (XAO8: 100-byte) header.
+      ;; All fixed-offset reads below fit in the checked header (92/100/108 bytes).
       (let* ((flags (bytes-u32-at raw 4))
              (is-a64 (not (fx= (fxand flags 16) 0)))
-             (pv (xal-xao7-bounds raw (if is8 (xal-t18c-xao8-sec-names) (xal-xao7-sec-names)) 8 hdr nil))
+             (is-otel (not (fx= (fxand flags 32) 0)))
+             (pv (xal-xao7-bounds raw (cond (is9 (xal-xao9-sec-names)) (is8 (xal-t18c-xao8-sec-names)) (t (xal-xao7-sec-names))) 8 hdr nil))
              (l-id (fx- (at pv 1) (at pv 0)))
              (l-tb (fx- (at pv 3) (at pv 2)))
              (l-gb (fx- (at pv 4) (at pv 3)))
@@ -1556,7 +1563,7 @@
              (nsyms (if (fx= (at pv last) n) (xal-count-syms-bin raw (at pv 12) (at pv 13) 0) -1))
              (sec-lens (vec l-tb l-gb l-mb l-cb)))
         (cond
-          ((not (fx= (fxand flags -32) 0))
+          ((not (fx= (fxand flags -64) 0))
            (error "Malformed XAO7 flags"))
           ((fx= l-id 0)
            (error "Malformed XAO7 empty obj_id"))
@@ -1590,9 +1597,10 @@
            (error "Malformed XAO7 btbl section"))
           ((and is8 (not (xal-t18c-bor-secs-ok raw pv)))
            (error "Malformed XAO8 borrow-mask section"))
+          ((and is9 (not (xal-xao9-secs-ok raw pv)))
+           (error "Malformed XAO9 metadata section"))
           (t
-           ;; Slots: 0 obj_id, 1 init_sym, 2 is-rt, 3..19 sections text..cchk, 20 eff-escape, 21 pure-ind-call,
-           ;; 22 is-a64, 23 btbl, 24 user_text_end.
+           ;; Slots: 0..24 XAO7, 25..26 bexp/bchk, 27 otel-p, 28 csrcdep, 29 pgraph.
            (values
              (apply vec
                (cons (xal-slice-opt raw (at pv 0) (at pv 1))
@@ -1604,8 +1612,11 @@
                              is-a64
                              (xal-slice-opt raw (at pv 19) (at pv 20))
                              ute
-                             (if is8 (xal-slice-opt raw (at pv 20) (at pv 21)) "")
-                             (if is8 (xal-slice-opt raw (at pv 21) (at pv 22)) "")))))))
+                             (if (or is8 is9) (xal-slice-opt raw (at pv 20) (at pv 21)) "")
+                             (if (or is8 is9) (xal-slice-opt raw (at pv 21) (at pv 22)) "")
+                             is-otel
+                             (if is9 (xal-slice-opt raw (at pv 22) (at pv 23)) "")
+                             (if is9 (xal-slice-opt raw (at pv 23) (at pv 24)) "")))))))
              nil)))))))
 
 ;; Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
@@ -2560,9 +2571,10 @@
                (t b1)))
          (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
          (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
+         (b4o (if (fx>= (string-find tc-mode "+otel" 0) 0) (append b4 (list "--otel")) b4))
          (lse (xal-a64-lse-dd-flag tc-mode))
          (dp (xal-a64-dp-dd-flag tc-mode))
-         (b5 (if lse (append b4 (list lse)) b4))
+         (b5 (if lse (append b4o (list lse)) b4o))
          (b6 (if dp (append b5 (list dp)) b5))
          (dflags (xal-dbg-obj-cli-flags tc-mode cwd dbg-srcs))
          (b7 (if dflags (append b6 dflags) b6)))
