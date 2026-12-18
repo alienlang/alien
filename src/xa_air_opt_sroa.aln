@@ -24,54 +24,42 @@
 ;; Integer key of instruction `i` of block `b` in the per-function action maps.
 (def xa-air-sroa-key (b i)
   (fx+ (fx* b 1048576) i))
-
 ;; Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
 ;; folding never feeds a BigInt to the `fx*` ops).
 (def xa-air-sroa-imm-int (op)
   (if (and (pairp op) (eq (car op) 'imm-i) (numberp (nth 1 op)) (not (f64p (nth 1 op))) (xa-air-l-fixnum-fits (nth 1 op)))
     (nth 1 op) nil))
-
 ;; Type string of an `(imm-type T)` operand, or nil.
 (def xa-air-sroa-imm-type (op)
   (if (and (pairp op) (eq (car op) 'imm-type)) (str (nth 1 op)) nil))
-
 ;; Single destination name of an instruction, or nil when it has none or several.
 (def xa-air-sroa-dst1 (ins)
   (let ((dsts (xa-air-inst-dsts ins)))
     (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil)))
-
 ;; True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 ;; rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
 (def- xa-air-sroa-op-ok-p (op ty)
   (let ((tag (if (pairp op) (car op) nil))) (cond ((eq tag 'var) t) ((equal ty "i64") (eq tag 'imm-i))
       ((equal ty "val") (or (eq tag 'imm-i) (eq tag 'imm-nil) (eq tag 'imm-t) (eq tag 'imm-sym))) (t nil))))
-
 ;; Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 ;; `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 ;; keys the defining instruction and `del-keys` the allocation and its initializing stores.
 (def- xa-air-sroa-mk-root (kind tag hdr slots elems ptr def-key del-keys)
   (list kind tag hdr slots elems ptr def-key del-keys))
-
 ;; Kind name of a root record.
 (def- xa-air-sroa-r-kind (r) (nth 0 r))
-
 ;; Pointer tag of a root record.
 (def- xa-air-sroa-r-tag (r) (nth 1 r))
-
 ;; Header word of a root record (nil for a pair).
 (def- xa-air-sroa-r-hdr (r) (nth 2 r))
-
 ;; Tagged-offset slot map of a root record.
 (def- xa-air-sroa-r-slots (r) (nth 3 r))
-
 ;; Pair fields `(car cdr)` of a root record.
 (def- xa-air-sroa-r-elems (r) (nth 4 r))
-
 ;; Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
 (def- xa-air-sroa-hdr-kind (hdr)
   (let ((k (fxand hdr 255))) (cond ((fx= k 152) "raw-i64-struct") ((fx= k 120) "raw-f64-struct")
       ((fx= k 104) "vec") (t nil))))
-
 ;; Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 ;; H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 ;; header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
@@ -81,7 +69,6 @@
       ((eq (car spec) 'tag) (if (equal (cdr spec) tag) 'yes 'no)) ((eq (car spec) 'subtags)
        (if (and (equal tag 5) (not (null sub)) (xa-air-l-dual-has-ix-p sub (cdr spec))) 'yes 'no))
       ((eq (car spec) 'number) 'no) ((eq (car spec) 'list) (if (equal tag 1) 'yes 'no)) (t nil))))
-
 ;; Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
 (def- xa-air-sroa-fact-test (r f)
   (cond ((and (pairp f) (equal (car f) "kind")) (xa-air-sroa-kind-test r (nth 1 f)))
@@ -99,7 +86,6 @@
         ((eq tag 'blk-ref) (xa-air-sroa-count-refs (xa-append-fast (nth 2 op) (cdr ops)) keys cnt))
         ((eq tag 'sw-arm) (xa-air-sroa-count-refs (cons (nth 2 op) (cdr ops)) keys cnt))
         (t (xa-air-sroa-count-refs (cdr ops) keys cnt))))))
-
 ;; Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
 (def- xa-air-sroa-scan-allocs (insts i n b allocs)
   (if (fx>= i n) allocs (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins))
@@ -108,7 +94,6 @@
                     (not (null (xa-air-sroa-imm-int (nth 0 args)))) (not (null (xa-air-sroa-imm-int (nth 1 args)))))))
       (xa-air-sroa-scan-allocs insts (fx+ i 1) n b
         (if ok (put allocs d0 (list b i (xa-air-sroa-imm-int (nth 0 args)) (xa-air-sroa-imm-int (nth 1 args)))) allocs)))))
-
 ;; Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 ;; `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
 (def- xa-air-sroa-scan-ptr-uses (insts i n b allocs st)
@@ -126,7 +111,6 @@
                    (put (nth 1 st) p (cons (list b i (xa-air-sroa-dst1 ins) (xa-air-sroa-imm-int (nth 1 args)))
                                            (get (nth 1 st) p))) (nth 1 st))))
       (xa-air-sroa-scan-ptr-uses insts (fx+ i 1) n b allocs (list stores tags refs)))))
-
 ;; Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 ;; 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 ;; slot twice, or stores a value no read can rematerialize.
@@ -138,7 +122,6 @@
                (not (has slots key)) (xa-air-sroa-op-ok-p (nth 4 s) ty))
         (xa-air-sroa-store-slots (cdr sts) ab ai ti size tag (put slots key (cons ty (nth 4 s)))
           (cons (xa-air-sroa-key (nth 0 s) (nth 1 s)) dels)) nil))))
-
 ;; Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 ;; (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
 (def- xa-air-sroa-alloc-root (p ainfo stores tags refs)
@@ -150,12 +133,10 @@
           (cons (nth 2 (car tg))
                 (xa-air-sroa-mk-root kind 5 hdr (car sr) nil p (xa-air-sroa-key ab (nth 1 (car tg)))
                   (cons (xa-air-sroa-key ab ai) (cdr sr)))))) nil)))
-
 ;; Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
 (def- xa-air-sroa-vec-slots (args k slots)
   (cond ((null args) slots) ((not (xa-air-sroa-op-ok-p (car args) "val")) nil)
     (t (xa-air-sroa-vec-slots (cdr args) (fx+ k 1) (put slots (fx+ 11 (fx* k 8)) (cons "val" (car args)))))))
-
 ;; Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
 (def- xa-air-sroa-value-root (op args key)
   (cond ((and (equal op "h.cons") (fx= (xa-list-len args) 2)
@@ -166,7 +147,6 @@
        (if (null slots) nil
          (xa-air-sroa-mk-root "vec" 5 (fx+ (fx* (fx+ 16 (fx* n 8)) 256) 104) slots nil nil key nil))))
     (t nil)))
-
 ;; Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 ;; `h.const` integer and symbol constants. Returns `(roots names fwds)`.
 (def- xa-air-sroa-scan-values (insts i n b acc)
@@ -178,31 +158,26 @@
       (xa-air-sroa-scan-values insts (fx+ i 1) n b (list (if (null r) (nth 0 acc) (put (nth 0 acc) d0 r))
               (if (null r) (nth 1 acc) (cons d0 (nth 1 acc)))
               (if (null src) (nth 2 acc) (cons (cons d0 src) (nth 2 acc))))))))
-
 ;; Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
 (def- xa-air-sroa-add-alloc-roots (ps allocs st acc)
   (if (null ps) acc
     (let ((pr (xa-air-sroa-alloc-root (car ps) (get allocs (car ps)) (nth 0 st) (nth 1 st) (nth 2 st))))
       (xa-air-sroa-add-alloc-roots (cdr ps) allocs st
         (if (null pr) acc (list (put (nth 0 acc) (car pr) (cdr pr)) (cons (car pr) (nth 1 acc)) (nth 2 acc)))))))
-
 ;; Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
 (def- xa-air-sroa-values-loop (blocks b nb acc)
   (if (fx>= b nb) acc (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-values-loop blocks (fx+ b 1) nb (xa-air-sroa-scan-values insts 0 (vec-len insts) b acc)))))
-
 ;; Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
 (def- xa-air-sroa-ptr-loop (blocks b nb allocs st)
   (if (fx>= b nb) st (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (st1 (xa-air-sroa-scan-ptr-uses insts 0 (vec-len insts) b allocs st))
            (refs (xa-air-sroa-count-refs (xa-air-term-args (xa-air-blk-term blk)) allocs (nth 2 st1))))
       (xa-air-sroa-ptr-loop blocks (fx+ b 1) nb allocs (list (nth 0 st1) (nth 1 st1) refs)))))
-
 ;; Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
 (def- xa-air-sroa-allocs-loop (blocks b nb allocs)
   (if (fx>= b nb) allocs (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-allocs-loop blocks (fx+ b 1) nb (xa-air-sroa-scan-allocs insts 0 (vec-len insts) b allocs)))))
-
 ;; Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
 (def- xa-air-sroa-discover (blocks nb)
   (let* ((acc (xa-air-sroa-values-loop blocks 0 nb (list (map) nil nil)))
@@ -220,19 +195,16 @@
         ((eq tag 'blk-ref) (xa-air-sroa-edges (cdr ops) (put inc (nth 1 op) (cons (nth 2 op) (get inc (nth 1 op))))))
         ((eq tag 'sw-arm) (xa-air-sroa-edges (cons (nth 2 op) (cdr ops)) inc))
         (t (xa-air-sroa-edges (cdr ops) inc))))))
-
 ;; Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
 (def- xa-air-sroa-inst-targets (insts i n badt)
   (if (fx>= i n) badt
     (xa-air-sroa-inst-targets insts (fx+ i 1) n (xa-air-sroa-mark-edge-targets (xa-air-inst-args (vec-ref insts i)) badt))))
-
 ;; Adds every block-reference target name of `ops` to the set `badt`.
 (def- xa-air-sroa-mark-edge-targets (ops badt)
   (if (null ops) badt (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (xa-air-sroa-mark-edge-targets (cdr ops) (put badt (nth 1 op) t)))
         ((eq tag 'sw-arm) (xa-air-sroa-mark-edge-targets (cons (nth 2 op) (cdr ops)) badt))
         (t (xa-air-sroa-mark-edge-targets (cdr ops) badt))))))
-
 ;; Builds `(inc . badt)`: the terminator edges into each block and the blocks whose parameters may not alias (entry,
 ;; handler blocks and instruction-level targets).
 (def xa-air-sroa-cfg-loop (blocks b nb inc badt)
@@ -241,20 +213,17 @@
                     (put badt (xa-air-blk-name blk) t) badt)))
       (xa-air-sroa-cfg-loop blocks (fx+ b 1) nb (xa-air-sroa-edges (xa-air-term-args (xa-air-blk-term blk)) inc)
         (xa-air-sroa-inst-targets insts 0 (vec-len insts) badt1)))))
-
 ;; Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
 (def- xa-air-sroa-alias-fwds (fwds alias chg)
   (if (null fwds) (cons alias chg) (let* ((f (car fwds)) (r (get alias (cdr f))))
       (if (or (null r) (has alias (car f))) (xa-air-sroa-alias-fwds (cdr fwds) alias chg)
         (xa-air-sroa-alias-fwds (cdr fwds) (put alias (car f) r) t)))))
-
 ;; Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
 (def- xa-air-sroa-common-root (arglists j alias root)
   (if (null arglists) root (let* ((nm (xa-ffi-cstr-op-var (nth j (car arglists))))
            (r (if (null nm) nil (get alias nm))))
       (if (or (null r) (and (not (null root)) (not (equal r root)))) nil
         (xa-air-sroa-common-root (cdr arglists) j alias r)))))
-
 ;; Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 ;; (name -> (block . index)). Returns `(alias pmap changed)`.
 (def- xa-air-sroa-alias-bparams (ps j bname arglists nps alias pmap chg)
@@ -263,12 +232,10 @@
            (lens-ok (xa-air-sroa-arg-lens-p arglists nps))) (if (and (not (null r)) lens-ok)
         (xa-air-sroa-alias-bparams (cdr ps) (fx+ j 1) bname arglists nps (put alias nm r) (put pmap nm (cons bname j)) t)
         (xa-air-sroa-alias-bparams (cdr ps) (fx+ j 1) bname arglists nps alias pmap chg)))))
-
 ;; True when every incoming argument list has exactly `n` entries.
 (def- xa-air-sroa-arg-lens-p (arglists n)
   (cond ((null arglists) t) ((not (fx= (xa-list-len (car arglists)) n)) nil)
     (t (xa-air-sroa-arg-lens-p (cdr arglists) n))))
-
 ;; One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
 (def- xa-air-sroa-alias-blocks (blocks b nb inc badt alias pmap chg)
   (if (fx>= b nb) (list alias pmap chg) (let* ((blk (vec-ref blocks b)) (bname (xa-air-blk-name blk))
@@ -276,7 +243,6 @@
         (xa-air-sroa-alias-blocks blocks (fx+ b 1) nb inc badt alias pmap chg)
         (let ((r (xa-air-sroa-alias-bparams ps 0 bname (get inc bname) (xa-list-len ps) alias pmap chg)))
           (xa-air-sroa-alias-blocks blocks (fx+ b 1) nb inc badt (nth 0 r) (nth 1 r) (nth 2 r)))))))
-
 ;; Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 ;; Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
 (def- xa-air-sroa-alias-fix (blocks inc badt fwds alias pmap (fuel i64))
@@ -285,7 +251,6 @@
     (if (and (fx> fuel 0) (or (cdr fr) (nth 2 br)))
       (xa-air-sroa-alias-fix blocks inc badt fwds (nth 0 br) (nth 1 br) (fx- fuel 1))
       (cons (nth 0 br) (nth 1 br)))))
-
 ;; Seeds the alias map with each root naming itself.
 (def xa-air-sroa-seed-alias (names alias)
   (if (null names) alias (xa-air-sroa-seed-alias (cdr names) (put alias (car names) (car names)))))
@@ -298,25 +263,21 @@
 (def- xa-air-sroa-op-root (op ctx good)
   (let* ((nm (xa-ffi-cstr-op-var op)) (rn (if (null nm) nil (get (nth 1 ctx) nm))))
     (if (and (not (null rn)) (has good rn)) (get (nth 0 ctx) rn) nil)))
-
 ;; Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
 (def- xa-air-sroa-ci-of (op ci)
   (let ((k (xa-air-sroa-imm-int op)))
     (if (not (null k)) k (let ((nm (xa-ffi-cstr-op-var op))) (if (null nm) nil (get ci nm))))))
-
 ;; Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
 (def- xa-air-sroa-cv-of (op cv)
   (let ((tag (if (pairp op) (car op) nil))) (cond ((eq tag 'imm-i)
        (if (null (xa-air-sroa-imm-int op)) nil (cons 'i (nth 1 op))))
       ((eq tag 'imm-sym) (cons 's (str (nth 1 op)))) ((eq tag 'var) (get cv (nth 1 op))) (t nil))))
-
 ;; Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 (def xa-air-sroa-fold-i64 (op args ci)
   (let ((a (xa-air-sroa-ci-of (nth 0 args) ci)) (k (xa-air-sroa-imm-int (nth 1 args)))) (cond
       ((or (null a) (null k) (fx< a 0) (fx< k 0)) nil)
       ((and (equal op "l.shr") (fx< k 64)) (if (fx>= k 60) 0 (fxshr a k))) ((equal op "l.and") (fxand a k))
       (t nil))))
-
 ;; Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
 (def- xa-air-sroa-fold-cmp (op args ci)
   (let ((a (xa-air-sroa-ci-of (nth 0 args) ci)) (b (xa-air-sroa-ci-of (nth 1 args) ci)))
@@ -326,7 +287,6 @@
                  ((or (equal op "l.ule") (equal op "l.le")) (fx<= a b))
                  ((or (equal op "l.ult") (equal op "l.lt")) (fx< a b)) (t 'none))))
         (cond ((eq r 'none) nil) (r 'true) (t 'false))))))
-
 ;; Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
 (def- xa-air-sroa-fold-vcmp (op args cv)
   (let ((a (xa-air-sroa-cv-of (nth 0 args) cv)) (b (xa-air-sroa-cv-of (nth 1 args) cv))) (cond
@@ -338,7 +298,6 @@
       ((equal op "h.fx.le") (if (fx<= (cdr a) (cdr b)) 'true 'false))
       ((equal op "h.fx.gt") (if (fx> (cdr a) (cdr b)) 'true 'false))
       ((equal op "h.fx.ge") (if (fx>= (cdr a) (cdr b)) 'true 'false)) (t nil))))
-
 ;; Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 ;; `h.vec.ref` with a known non-negative index. A header read is resolved separately.
 (def- xa-air-sroa-field-op (r op args ci cv)
@@ -352,18 +311,15 @@
      (let* ((kc (xa-air-sroa-cv-of (nth 1 args) cv)) (k (if (and (pairp kc) (eq (car kc) 'i)) (cdr kc) nil))
             (s (if (or (null k) (fx< k 0) (fx>= k 1073741824)) nil (get (xa-air-sroa-r-slots r) (fx+ 11 (fx* k 8))))))
        (if (and (pairp s) (equal (car s) "val")) (cdr s) nil))) (t nil)))
-
 ;; True when an `l.load` of root `r` reads its header word.
 (def- xa-air-sroa-hdr-load-p (r args)
   (and (not (null (xa-air-sroa-r-hdr r))) (fx= (xa-list-len args) 3)
        (equal (xa-air-sroa-imm-type (nth 0 args)) "i64")
        (equal (xa-air-sroa-imm-int (nth 2 args)) (fx- 0 (xa-air-sroa-r-tag r)))))
-
 ;; Vector length of an active vector root, from its length slot, or nil.
 (def- xa-air-sroa-vec-len (r)
   (let ((s (get (xa-air-sroa-r-slots r) 3)))
     (if (and (equal (xa-air-sroa-r-kind r) "vec") (pairp s) (equal (car s) "i64")) (xa-air-sroa-imm-int (cdr s)) nil)))
-
 ;; Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 ;; vector lengths and the comparisons over them. Returns `(ci cv cb)`.
 (def- xa-air-sroa-const-inst (ins ctx good cs)
@@ -393,36 +349,30 @@
       ((and (fx> (len op) 2) (equal (sub op 0 2) "h.") (fx= (xa-list-len args) 2))
        (let ((t1 (xa-air-sroa-fold-vcmp op args cv))) (if (null t1) cs (list ci cv (put cb d0 t1)))))
       (t cs))))
-
 ;; Constant sweep over one block's instructions.
 (def- xa-air-sroa-const-insts (insts i n ctx good cs)
   (if (fx>= i n) cs
     (xa-air-sroa-const-insts insts (fx+ i 1) n ctx good (xa-air-sroa-const-inst (vec-ref insts i) ctx good cs))))
-
 ;; Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
 (def- xa-air-sroa-consts (blocks b nb ctx good cs (fuel i64) (n0 i64))
   (if (fx>= b nb) (let ((n1 (fx+ (map-len (nth 0 cs)) (fx+ (map-len (nth 1 cs)) (map-len (nth 2 cs))))))
       (if (and (fx> fuel 0) (not (fx= n1 n0))) (xa-air-sroa-consts blocks 0 nb ctx good cs (fx- fuel 1) n1)
         cs)) (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-consts blocks (fx+ b 1) nb ctx good (xa-air-sroa-const-insts insts 0 (vec-len insts) ctx good cs) fuel n0))))
-
 ;; Successor block names of one block under the decided branches of `cb` (instruction-level targets included).
 (def xa-air-sroa-succ-names (blk cb)
   (let* ((term (xa-air-opt-cfold-term (xa-air-blk-term blk) cb)) (insts (xa-air-blk-insts blk)))
     (xa-air-sroa-inst-succs insts 0 (vec-len insts) (xa-air-sroa-edge-names (xa-air-term-args term) nil))))
-
 ;; Appends the instruction-level block-reference targets of `insts` to `acc`.
 (def- xa-air-sroa-inst-succs (insts i n acc)
   (if (fx>= i n) acc
     (xa-air-sroa-inst-succs insts (fx+ i 1) n (xa-air-sroa-edge-names (xa-air-inst-args (vec-ref insts i)) acc))))
-
 ;; Prepends the block-reference target names of `ops` to `acc`.
 (def- xa-air-sroa-edge-names (ops acc)
   (if (null ops) acc (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (xa-air-sroa-edge-names (cdr ops) (cons (nth 1 op) acc)))
         ((eq tag 'sw-arm) (xa-air-sroa-edge-names (cons (nth 2 op) (cdr ops)) acc))
         (t (xa-air-sroa-edge-names (cdr ops) acc))))))
-
 ;; Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
 (def- xa-air-sroa-reach (work blocks blkidx cb seen)
   (if (null work) seen (let ((nm (car work))) (if (has seen nm)
@@ -442,7 +392,6 @@
            (rn (if (null nm) nil (get (nth 1 ctx) nm)))) (xa-air-sroa-alias-args (cdr args) (fx+ j 1) ctx good
         (cond ((or (eq tag 'blk-ref) (eq tag 'sw-arm)) (xa-air-sroa-alias-nested (list op) ctx good acc))
           ((and (not (null rn)) (has good rn)) (cons (cons j rn) acc)) (t acc))))))
-
 ;; Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
 (def- xa-air-sroa-alias-nested (ops ctx good acc)
   (if (null ops) acc (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)) (nm (xa-ffi-cstr-op-var op))
@@ -451,11 +400,9 @@
         ((eq tag 'sw-arm) (xa-air-sroa-alias-nested (cons (nth 2 op) (cdr ops)) ctx good acc))
         ((and (not (null rn)) (has good rn)) (xa-air-sroa-alias-nested (cdr ops) ctx good (cons (cons -1 rn) acc)))
         (t (xa-air-sroa-alias-nested (cdr ops) ctx good acc))))))
-
 ;; Marks every root of a `(pos . root)` list bad.
 (def xa-air-sroa-mark-bad (hits bad)
   (if (null hits) bad (xa-air-sroa-mark-bad (cdr hits) (put bad (cdr (car hits)) t))))
-
 ;; Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 ;; 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 ;; `(val dst type operand)` for a field read.
@@ -481,7 +428,6 @@
        (let ((f (xa-air-sroa-field-op r op args ci cv))
              (ty (if (equal op "l.load") (xa-air-sroa-imm-type (nth 0 args)) "val")))
          (if (null f) nil (list 'val (xa-air-v-dst-name (car dsts)) ty f)))) (t nil))))
-
 ;; Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 ;; `(key . action)`.
 (def- xa-air-sroa-classify-insts (insts i n b ctx good cs bad acts)
@@ -494,7 +440,6 @@
            (if (null a) (xa-air-sroa-classify-insts insts (fx+ i 1) n b ctx good cs (put bad rn t) acts)
              (xa-air-sroa-classify-insts insts (fx+ i 1) n b ctx good cs bad
                (put acts rn (cons (cons (xa-air-sroa-key b i) a) (get acts rn)))))))))))
-
 ;; Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 ;; aliases the same root. Returns the updated bad set.
 (def- xa-air-sroa-classify-edge (bname args j ctx good bad)
@@ -503,18 +448,15 @@
            (ok (or (null rn) (not (has good rn)) (and (not (null pn)) (has (nth 4 ctx) pn) (equal (get (nth 1 ctx) pn) rn))
                    (xa-air-sroa-grp-edge-p ctx good pn rn))))
       (xa-air-sroa-classify-edge bname (cdr args) (fx+ j 1) ctx good (if ok bad (put bad rn t))))))
-
 ;; True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
 (def- xa-air-sroa-grp-edge-p (ctx good pn rn)
   (let ((gid (if (null pn) nil (get (nth 6 ctx) pn)))) (and (not (null gid)) (has good pn)
          (or (equal (get (nth 6 ctx) rn) gid) (xa-air-l-dual-has-ix-p gid (get (nth 7 ctx) rn))))))
-
 ;; Name of parameter `j` of block `bname`, or nil.
 (def- xa-air-sroa-param-name-at (ctx bname j)
   (let ((bi (get (nth 3 ctx) bname))) (if (null bi) nil
       (let ((p (nth j (xa-air-blk-params (vec-ref (nth 2 ctx) bi)))))
         (if (null p) nil (xa-air-v-param-name p))))))
-
 ;; Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
 (def- xa-air-sroa-classify-term (ops ctx good bad)
   (if (null ops) bad (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond ((eq tag 'blk-ref)
@@ -522,7 +464,6 @@
         ((eq tag 'sw-arm) (xa-air-sroa-classify-term (cons (nth 2 op) (cdr ops)) ctx good bad))
         (t (xa-air-sroa-classify-term (cdr ops) ctx good
              (xa-air-sroa-mark-bad (xa-air-sroa-alias-args (list op) 0 ctx good nil) bad)))))))
-
 ;; Classifies every reachable block. Returns `(bad acts)`.
 (def- xa-air-sroa-classify (blocks b nb ctx good cs reach bad acts)
   (if (fx>= b nb) (list bad acts) (let ((blk (vec-ref blocks b))) (if (not (has reach (xa-air-blk-name blk)))
@@ -532,13 +473,11 @@
                (term (xa-air-opt-cfold-term (xa-air-blk-term blk) (nth 2 cs)))
                (bad2 (xa-air-sroa-classify-term (xa-air-term-args term) ctx good (nth 0 r))))
           (xa-air-sroa-classify blocks (fx+ b 1) nb ctx good cs reach bad2 (nth 1 r)))))))
-
 ;; Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
 (def- xa-air-sroa-drop-bad (names bad good chg)
   (cond ((null names) (cons good chg)) ((and (has bad (car names)) (has good (car names)))
      (xa-air-sroa-drop-bad (cdr names) bad (del good (car names)) t))
     (t (xa-air-sroa-drop-bad (cdr names) bad good chg))))
-
 ;; Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 ;; root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
 (def- xa-air-sroa-solve (ctx good (fuel i64))
@@ -550,7 +489,6 @@
          (gp (xa-air-sroa-grp-prop (map-keys (nth 8 ctx)) (nth 8 ctx) (car dr) nil))
          (chg (or (cdr dr) (cdr gp)))) (if (and chg (fx> fuel 0) (fx> (map-len (car gp)) 0))
       (xa-air-sroa-solve ctx (car gp) (fx- fuel 1)) (list (if chg (map) good) cs reach (nth 1 cr)))))
-
 ;; Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 ;; `(good . removed-any)`.
 (def- xa-air-sroa-grp-prop (gids gmem good chg)
@@ -559,11 +497,9 @@
            (live (xa-air-sroa-any-in-p (car m) good))) (if (and dead live)
         (xa-air-sroa-grp-prop (cdr gids) gmem (xa-air-sroa-del-all (car m) good) t)
         (xa-air-sroa-grp-prop (cdr gids) gmem good chg)))))
-
 ;; True when the set `s` holds some name of `xs`.
 (def xa-air-sroa-any-in-p (xs s)
   (cond ((null xs) nil) ((has s (car xs)) t) (t (xa-air-sroa-any-in-p (cdr xs) s))))
-
 ;; Removes every name of `xs` from the set `s`.
 (def- xa-air-sroa-del-all (xs s)
   (if (null xs) s (xa-air-sroa-del-all (cdr xs) (if (has s (car xs)) (del s (car xs)) s))))
@@ -580,19 +516,16 @@
                (act0 (xa-air-sroa-plan-dels (cons (nth 6 r) (nth 7 r)) (nth 0 tbl)))
                (st (xa-air-sroa-plan-acts (get acts rn) act0 (nth 1 tbl))))
           (xa-air-sroa-plan (cdr names) ctx good acts (list (car st) (cdr st) (nth 2 tbl) (nth 3 tbl))))))))
-
 ;; Marks the defining, allocation and store instruction keys of a surviving root for deletion.
 (def- xa-air-sroa-plan-dels (keys act)
   (cond ((null keys) act) ((null (car keys)) (xa-air-sroa-plan-dels (cdr keys) act))
     (t (xa-air-sroa-plan-dels (cdr keys) (put act (car keys) 'del)))))
-
 ;; Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
 (def- xa-air-sroa-plan-acts (as act subst)
   (if (null as) (cons act subst) (let* ((k (car (car as))) (a (cdr (car as))))
       (if (and (pairp a) (eq (car a) 'val) (eq (xa-air-v-op-tag (nth 3 a)) 'var))
         (xa-air-sroa-plan-acts (cdr as) (put act k 'del) (put subst (nth 1 a) (nth 3 a)))
         (xa-air-sroa-plan-acts (cdr as) (put act k a) subst)))))
-
 ;; Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
 (def- xa-air-sroa-plan-aliases (anames ctx good dead drop)
   (if (null anames) (cons dead drop) (let* ((nm (car anames)) (rn (get (nth 1 ctx) nm))
@@ -600,12 +533,10 @@
         (xa-air-sroa-plan-aliases (cdr anames) ctx good dead drop)
         (xa-air-sroa-plan-aliases (cdr anames) ctx good (put dead nm t)
           (if (null pp) drop (put drop (car pp) (cons (cdr pp) (get drop (car pp))))))))))
-
 ;; Resolves an operand through the substitution map (bounded chain walk).
 (def xa-air-sroa-resolve (op subst (fuel i64))
   (let* ((nm (xa-ffi-cstr-op-var op)) (rep (if (null nm) nil (get subst nm))))
     (if (or (null rep) (fx<= fuel 0)) op (xa-air-sroa-resolve rep subst (fx- fuel 1)))))
-
 ;; Substitutes operands under the plan `tbl`, dropping or expanding the arguments of removed or split parameters.
 (def xa-air-sroa-subst-ops (ops tbl acc)
   (if (null ops) (reverse acc) (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
@@ -613,29 +544,24 @@
                 ((eq tag 'blk-ref) (xa-air-sroa-subst-blk-ref op tbl))
                 ((and (eq tag 'sw-arm) (eq (xa-air-v-op-tag (nth 2 op)) 'blk-ref))
                  (list 'sw-arm (nth 1 op) (xa-air-sroa-subst-blk-ref (nth 2 op) tbl))) (t op)) acc)))))
-
 ;; Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
 (def- xa-air-sroa-subst-blk-ref (op tbl)
   (xa-air-bref (nth 1 op) (xa-air-sroa-drop-args (nth 2 op) 0 (get (nth 3 tbl) (nth 1 op)) (get (nth 4 tbl) (nth 1 op)) tbl nil)))
-
 ;; Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
 (def- xa-air-sroa-drop-args (args j dj sp tbl acc)
   (let ((se (if (null args) nil (xa-air-sroa-assq j sp)))) (cond ((null args) (reverse acc))
       ((xa-air-l-dual-has-ix-p j dj) (xa-air-sroa-drop-args (cdr args) (fx+ j 1) dj sp tbl acc))
       ((not (null se)) (xa-air-sroa-drop-args (cdr args) (fx+ j 1) dj sp tbl (xa-air-sroa-expand (car args) (cdr se) tbl acc)))
       (t (xa-air-sroa-drop-args (cdr args) (fx+ j 1) dj sp tbl (cons (xa-air-sroa-resolve (car args) (nth 1 tbl) 64) acc))))))
-
 ;; Entry `(j . specs)` of a split list, or nil.
 (def- xa-air-sroa-assq (j sp)
   (cond ((null sp) nil) ((fx= (car (car sp)) j) (car sp)) (t (xa-air-sroa-assq j (cdr sp)))))
-
 ;; Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
 (def- xa-air-sroa-expand (op specs tbl acc)
   (if (null specs) acc (let* ((ctx (nth 5 tbl)) (r (get (nth 0 ctx) (get (nth 1 ctx) (xa-ffi-cstr-op-var op))))
            (k (nth 0 (car specs))) (f (cond ((fx= k -1) (nth 0 (xa-air-sroa-r-elems r)))
                 ((fx= k -2) (nth 1 (xa-air-sroa-r-elems r))) (t (cdr (get (xa-air-sroa-r-slots r) k))))))
       (xa-air-sroa-expand op (cdr specs) tbl (cons (xa-air-sroa-resolve f (nth 1 tbl) 64) acc)))))
-
 ;; Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
 (def- xa-air-sroa-facts (facts subst dead acc)
   (if (null facts) (reverse acc) (let ((f (car facts)))
@@ -644,12 +570,10 @@
           (xa-air-sroa-facts (cdr facts) subst dead
             (if (or (not (eq (car rep) 'var)) (has dead (nth 1 rep))) acc (cons (list "len-of" (nth 1 rep)) acc))))
         (xa-air-sroa-facts (cdr facts) subst dead (cons f acc))))))
-
 ;; Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
 (def- xa-air-sroa-remat (dst ty op src)
   (if (equal ty "i64") (xa-air-mk-inst (list (list dst "i64")) "l.add" (list op (xa-air-iop 0)) nil src nil)
     (xa-air-mk-inst (list (list dst "val")) "h.const" (list op) nil src nil)))
-
 ;; Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
 (def- xa-air-sroa-rw-insts (insts i n b tbl acc)
   (if (fx>= i n) (reverse acc) (let* ((ins (vec-ref insts i)) (a (get (nth 0 tbl) (xa-air-sroa-key b i)))
@@ -662,7 +586,6 @@
                    (xa-air-sroa-subst-ops (xa-air-inst-args ins) tbl nil)
                    (xa-air-sroa-facts (xa-air-inst-facts ins) subst (nth 2 tbl) nil)
                    (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))))
-
 ;; Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 ;; the rest renamed like instruction facts.
 (def- xa-air-sroa-rw-params (ps j dj sp tbl acc)
@@ -674,7 +597,6 @@
          (cons (if (and (pairp (cdr p)) (pairp (cdr (cdr p))))
                  (list (nth 0 p) (nth 1 p) (xa-air-sroa-facts (nth 2 p) (nth 1 tbl) (nth 2 tbl) nil)) p)
                acc))))))
-
 ;; Rewrites every reachable block (decided branches become jumps) and drops the unreachable ones.
 (def xa-air-sroa-rw-blocks (blocks b nb reach cb tbl acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc)) (let* ((blk (vec-ref blocks b))
@@ -688,16 +610,13 @@
                        (xa-air-list-to-vec (xa-air-sroa-rw-insts insts 0 (vec-len insts) b tbl nil))
                        nterm (xa-air-blk-attrs blk))))
           (xa-air-sroa-rw-blocks blocks (fx+ b 1) nb reach cb tbl (cons nblk acc)))))))
-
 ;; Block-name index of a block vector, rebuilt here because an inliner may leave the function's own index stale.
 (def xa-air-sroa-blkidx (blocks b nb idx)
   (if (fx>= b nb) idx (xa-air-sroa-blkidx blocks (fx+ b 1) nb (put idx (xa-air-blk-name (vec-ref blocks b)) b))))
-
 ;; One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 ;; this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
 (def- xa-air-sroa-round (fn tails-ok)
   (let ((r (xa-air-sroa-round-core fn))) (if (eq r fn) (xa-air-sroa-version-try fn tails-ok) r)))
-
 ;; One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 ;; the rewrite. Returns `fn` itself when no root survives.
 (def- xa-air-sroa-round-core (fn)
@@ -712,7 +631,6 @@
              (ctx (list (nth 0 gx) (car af) blocks blkidx (cdr af) (nth 1 gx) (nth 2 gx) (nth 3 gx) (nth 4 gx)))
              (sv (xa-air-sroa-solve ctx (xa-obj-x64-str-set (nth 1 gx) (map)) (fx* 2 (fx+ (xa-list-len (nth 1 gx)) 1)))))
         (if (fx= (map-len (nth 0 sv)) 0) fn (xa-air-sroa-apply fn blocks nb ctx af gx sv))))))
-
 ;; Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
 (def- xa-air-sroa-apply (fn blocks nb ctx af gx sv)
   (let* ((good (nth 0 sv))
@@ -720,12 +638,10 @@
          (dd (xa-air-sroa-plan-aliases (map-keys (car af)) ctx good (map) (map)))
          (tbl (list (nth 0 t0) (nth 1 t0) (car dd) (cdr dd) (xa-air-sroa-plan-split (nth 5 gx) good (map)) ctx)))
     (xa-air-opt-rebuild-fn fn (xa-air-sroa-rw-blocks blocks 0 nb (nth 2 sv) (nth 2 (nth 1 sv)) tbl nil))))
-
 ;; Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
 (def- xa-air-sroa-plan-split (ps good spl)
   (if (null ps) spl (let ((e (car ps))) (xa-air-sroa-plan-split (cdr ps) good
         (if (has good (nth 0 e)) (put spl (nth 1 e) (cons (cons (nth 2 e) (nth 3 e)) (get spl (nth 1 e)))) spl)))))
-
 ;; Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
 (def- xa-air-sroa-spec-params (specs acc)
   (if (null specs) acc
@@ -742,54 +658,44 @@
            (ok (and (not (null d0)) (equal (str (xa-air-inst-op ins)) "h.const") (pairp a0)
                     (or (eq (car a0) 'imm-sym) (not (null (xa-air-sroa-imm-int a0)))))))
       (xa-air-sroa-cv-insts insts (fx+ i 1) n (if ok (put cvm d0 a0) cvm)))))
-
 ;; Symbol and fixnum constants of every `h.const` destination of a function.
 (def xa-air-sroa-cv-scan (blocks b nb cvm)
   (if (fx>= b nb) cvm (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-cv-scan blocks (fx+ b 1) nb (xa-air-sroa-cv-insts insts 0 (vec-len insts) cvm)))))
-
 ;; Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
 (def- xa-air-sroa-op-const (op cvm)
   (let ((tag (if (pairp op) (car op) nil))) (cond ((eq tag 'var) (get cvm (nth 1 op))) ((eq tag 'imm-sym) op)
       ((not (null (xa-air-sroa-imm-int op))) op) (t nil))))
-
 ;; Adds the names one block defines (parameters and destinations) to the set `s`.
 (def xa-air-sroa-defs-insts (insts i n s)
   (if (fx>= i n) s
     (xa-air-sroa-defs-insts insts (fx+ i 1) n (xa-air-sroa-defs-dsts (xa-air-inst-dsts (vec-ref insts i)) s))))
-
 ;; Adds the destination names of `ds` (or block parameters) to the set `s`.
 (def xa-air-sroa-defs-dsts (ds s)
   (if (null ds) s (xa-air-sroa-defs-dsts (cdr ds) (put s (nth 0 (car ds)) t))))
-
 ;; Every SSA name the blocks define (rebuilt here because an inliner may leave the value table stale).
 (def xa-air-sroa-defnames (blocks b nb s)
   (if (fx>= b nb) s (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)))
       (xa-air-sroa-defnames blocks (fx+ b 1) nb
         (xa-air-sroa-defs-insts insts 0 (vec-len insts) (xa-air-sroa-defs-dsts (xa-air-blk-params blk) s))))))
-
 ;; Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
 (def- xa-air-sroa-inc-edges (ops b inc)
   (if (null ops) inc (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (let ((tnm (str (nth 1 op)))) (xa-air-sroa-inc-edges (cdr ops) b (put inc tnm (cons (cons b (nth 2 op)) (get inc tnm))))))
         ((eq tag 'sw-arm) (xa-air-sroa-inc-edges (cons (nth 2 op) (cdr ops)) b inc))
         (t (xa-air-sroa-inc-edges (cdr ops) b inc))))))
-
 ;; Terminator edges into every block with their source block index.
 (def xa-air-sroa-inc-src (blocks b nb inc)
   (if (fx>= b nb) inc
     (xa-air-sroa-inc-src blocks (fx+ b 1) nb (xa-air-sroa-inc-edges (xa-air-term-args (xa-air-blk-term (vec-ref blocks b))) b inc))))
-
 ;; True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
 (def- xa-air-sroa-src-lens-p (es n)
   (cond ((null es) t) ((not (fx= (xa-list-len (cdr (car es))) n)) nil) (t (xa-air-sroa-src-lens-p (cdr es) n))))
-
 ;; Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
 (def- xa-air-sroa-gc-params (ps j bname alias cand)
   (if (null ps) cand (let ((nm (xa-air-v-param-name (car ps))))
       (xa-air-sroa-gc-params (cdr ps) (fx+ j 1) bname alias
         (if (and (equal (str (xa-air-v-param-type (car ps))) "val") (not (has alias nm))) (put cand nm (cons bname j)) cand)))))
-
 ;; Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
 (def- xa-air-sroa-gc-blocks (blocks b nb inc badt alias cand)
   (if (fx>= b nb) cand (let* ((blk (vec-ref blocks b)) (bname (xa-air-blk-name blk))
@@ -797,82 +703,68 @@
       (xa-air-sroa-gc-blocks blocks (fx+ b 1) nb inc badt alias
         (if (or (null ps) (null es) (has badt bname) (not (xa-air-sroa-src-lens-p es (xa-list-len ps)))) cand
           (xa-air-sroa-gc-params ps 0 bname alias cand))))))
-
 ;; Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 ;; variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
 (def- xa-air-sroa-arg-class (op src alias roots cand ext-ok)
   (let ((nm (xa-ffi-cstr-op-var op))) (cond ((null nm) nil) ((has cand nm) 'param)
       ((and (has alias nm) (has roots (get alias nm))) 'root)
       ((and (not (null ext-ok)) (or (eq ext-ok t) (has ext-ok src))) 'ext) (t nil))))
-
 ;; True when argument `j` of every incoming edge of `es` classifies.
 (def- xa-air-sroa-gc-args-ok (es j alias roots cand ext-ok)
   (cond ((null es) t)
     ((null (xa-air-sroa-arg-class (nth j (cdr (car es))) (car (car es)) alias roots cand ext-ok)) nil)
     (t (xa-air-sroa-gc-args-ok (cdr es) j alias roots cand ext-ok))))
-
 ;; One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
 (def- xa-air-sroa-gc-sweep (names inc alias roots cand ext-ok chg)
   (if (null names) (cons cand chg) (let ((pj (get cand (car names))))
       (if (or (null pj) (xa-air-sroa-gc-args-ok (get inc (car pj)) (cdr pj) alias roots cand ext-ok))
         (xa-air-sroa-gc-sweep (cdr names) inc alias roots cand ext-ok chg)
         (xa-air-sroa-gc-sweep (cdr names) inc alias roots (del cand (car names)) ext-ok t)))))
-
 ;; Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
 (def- xa-air-sroa-gc-fix (names inc alias roots cand ext-ok (fuel i64))
   (let ((r (xa-air-sroa-gc-sweep names inc alias roots cand ext-ok nil))) (cond ((not (cdr r)) (car r))
       ((fx> fuel 0) (xa-air-sroa-gc-fix names inc alias roots (car r) ext-ok (fx- fuel 1))) (t (map)))))
-
 ;; Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
 (def- xa-air-sroa-gc-pairs-es (es j p cand acc)
   (if (null es) acc (let ((q (xa-ffi-cstr-op-var (nth j (cdr (car es))))))
       (xa-air-sroa-gc-pairs-es (cdr es) j p cand (if (and (not (null q)) (has cand q)) (cons (cons p q) acc) acc)))))
-
 ;; Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
 (def- xa-air-sroa-gc-pairs (names inc cand acc)
   (if (null names) acc (let ((pj (get cand (car names)))) (xa-air-sroa-gc-pairs (cdr names) inc cand
         (if (null pj) acc (xa-air-sroa-gc-pairs-es (get inc (car pj)) (cdr pj) (car names) cand acc))))))
-
 ;; Initial component labels: the k-th name gets label k.
 (def xa-air-sroa-lab-init (names (k i64) lab)
   (if (null names) lab (xa-air-sroa-lab-init (cdr names) (fx+ k 1) (put lab (car names) k))))
-
 ;; One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
 (def- xa-air-sroa-lab-sweep (pairs lab chg)
   (if (null pairs) (cons lab chg) (let* ((p (car (car pairs))) (q (cdr (car pairs))) (a (get lab p))
            (b (get lab q))) (cond ((fx= a b) (xa-air-sroa-lab-sweep (cdr pairs) lab chg))
         ((fx< a b) (xa-air-sroa-lab-sweep (cdr pairs) (put lab q a) t))
         (t (xa-air-sroa-lab-sweep (cdr pairs) (put lab p b) t))))))
-
 ;; Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
 (def- xa-air-sroa-lab-fix (pairs lab (fuel i64))
   (let ((r (xa-air-sroa-lab-sweep pairs lab nil)))
     (if (and (cdr r) (fx> fuel 0)) (xa-air-sroa-lab-fix pairs (car r) (fx- fuel 1)) (car r))))
-
 ;; Surviving candidates grouped by label: label -> list of names.
 (def- xa-air-sroa-lab-groups (names lab cand acc)
   (cond ((null names) acc) ((not (has cand (car names))) (xa-air-sroa-lab-groups (cdr names) lab cand acc))
     (t (let ((l (get lab (car names))))
          (xa-air-sroa-lab-groups (cdr names) lab cand (put acc l (cons (car names) (get acc l))))))))
-
 ;; Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
 (def- xa-air-sroa-gf-es (es j alias roots cand fs ext)
   (if (null es) (cons fs ext) (let* ((op (nth j (cdr (car es))))
            (cl (xa-air-sroa-arg-class op (car (car es)) alias roots cand t)))
       (xa-air-sroa-gf-es (cdr es) j alias roots cand
         (if (eq cl 'root) (put fs (get alias (xa-ffi-cstr-op-var op)) t) fs) (or ext (eq cl 'ext))))))
-
 ;; Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
 (def- xa-air-sroa-gf (ps inc alias roots cand acc)
   (if (null ps) acc (let ((pj (get cand (car ps)))) (xa-air-sroa-gf (cdr ps) inc alias roots cand
         (xa-air-sroa-gf-es (get inc (car pj)) (cdr pj) alias roots cand (car acc) (cdr acc))))))
-
 ;; True when every slot of `keys` has the same type in slot maps `a` and `b`.
 (def- xa-air-sroa-slots-match (keys a b)
   (cond ((null keys) t)
     ((not (and (has b (car keys)) (equal (car (get a (car keys))) (car (get b (car keys)))))) nil)
     (t (xa-air-sroa-slots-match (cdr keys) a b))))
-
 ;; True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
 (def- xa-air-sroa-shapes-ok (fs roots r0)
   (if (null fs) t (let ((r (get roots (car fs))))
@@ -881,14 +773,12 @@
            (fx= (map-len (xa-air-sroa-r-slots r)) (map-len (xa-air-sroa-r-slots r0)))
            (xa-air-sroa-slots-match (map-keys (xa-air-sroa-r-slots r0)) (xa-air-sroa-r-slots r0) (xa-air-sroa-r-slots r))
            (xa-air-sroa-shapes-ok (cdr fs) roots r0)))))
-
 ;; Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
 (def- xa-air-sroa-slot-const (fs roots k cvm c)
   (if (null fs) c
     (let ((x (xa-air-sroa-op-const (cdr (get (xa-air-sroa-r-slots (get roots (car fs))) k)) cvm)))
       (if (or (null x) (and (not (null c)) (not (equal x c)))) nil
         (xa-air-sroa-slot-const (cdr fs) roots k cvm x)))))
-
 ;; Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 ;; the varying `(slot . type)` in slot order.
 (def- xa-air-sroa-slot-split (keys r0 fs roots cvm consts fields)
@@ -896,17 +786,14 @@
            (ty (car (get (xa-air-sroa-r-slots r0) k))) (c (xa-air-sroa-slot-const fs roots k cvm nil)))
       (if (null c) (xa-air-sroa-slot-split (cdr keys) r0 fs roots cvm consts (cons (cons k ty) fields))
         (xa-air-sroa-slot-split (cdr keys) r0 fs roots cvm (put consts k (cons ty c)) fields)))))
-
 ;; True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
 (def- xa-air-sroa-on-cycle-p (bname blocks blkidx)
   (let ((bi (get blkidx bname))) (and (not (null bi))
          (has (xa-air-sroa-reach (xa-air-sroa-succ-names (vec-ref blocks bi) (map)) blocks blkidx (map) (map)) bname))))
-
 ;; True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
 (def- xa-air-sroa-loop-grp-p (ps cand blocks blkidx)
   (cond ((null ps) nil) ((xa-air-sroa-on-cycle-p (car (get cand (car ps))) blocks blkidx) t)
     (t (xa-air-sroa-loop-grp-p (cdr ps) cand blocks blkidx))))
-
 ;; One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 ;; or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 ;; shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
@@ -918,12 +805,10 @@
       (let ((sp (if (equal (xa-air-sroa-r-kind r0) "pair") (cons (map) (list (cons -1 "val") (cons -2 "val")))
                   (xa-air-sroa-slot-split (map-keys (xa-air-sroa-r-slots r0)) r0 fs roots cvm (map) nil))))
         (if (fx> (xa-list-len (cdr sp)) 16) nil (list ps fs (cdr sp) (car sp) r0 (cdr fe)))))))
-
 ;; Builds the groups of every component label of `labs`.
 (def- xa-air-sroa-mk-groups (labs gm bx inc alias roots cand cvm ext-ok acc)
   (if (null labs) acc (let ((g (xa-air-sroa-mk-group (get gm (car labs)) bx inc alias roots cand cvm ext-ok)))
       (xa-air-sroa-mk-groups (cdr labs) gm bx inc alias roots cand cvm ext-ok (if (null g) acc (cons g acc))))))
-
 ;; Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 ;; (greatest fixed point), split into connected components. Returns `(cand . groups)`.
 (def- xa-air-sroa-groups (blocks nb inc badt alias roots cvm ext-ok)
@@ -935,43 +820,36 @@
              (gm (xa-air-sroa-lab-groups names lab cand (map))))
         (cons cand (xa-air-sroa-mk-groups (map-keys gm) gm (cons blocks (xa-air-sroa-blkidx blocks 0 nb (map))) inc alias roots cand
                      cvm ext-ok nil))))))
-
 ;; Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
 (def- xa-air-sroa-fnames (fields p vt taken (k i64) acc)
   (if (null fields) (cons (reverse acc) taken) (let ((nm (xa-air-opt-licm-fresh p "_sr" k vt taken)))
       (xa-air-sroa-fnames (cdr fields) p vt (put taken nm t) (fx+ k 1)
         (cons (list (car (car fields)) (cdr (car fields)) nm) acc)))))
-
 ;; Slot map of a group parameter's root record: the constants plus one field variable per spec.
 (def- xa-air-sroa-spec-slots (specs slots)
   (if (null specs) slots
     (xa-air-sroa-spec-slots (cdr specs) (put slots (nth 0 (car specs)) (cons (nth 1 (car specs)) (xa-air-vop (nth 2 (car specs))))))))
-
 ;; Root record of a group parameter: the group shape read through its field variables (no defining instruction).
 (def- xa-air-sroa-pseudo-root (r0 consts specs)
   (if (equal (xa-air-sroa-r-kind r0) "pair")
     (xa-air-sroa-mk-root "pair" 1 nil (map) (list (xa-air-vop (nth 2 (nth 0 specs))) (xa-air-vop (nth 2 (nth 1 specs)))) nil nil nil)
     (xa-air-sroa-mk-root (xa-air-sroa-r-kind r0) (xa-air-sroa-r-tag r0) (xa-air-sroa-r-hdr r0)
       (xa-air-sroa-spec-slots specs consts) nil nil nil nil)))
-
 ;; Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
 (def- xa-air-sroa-gx-params (ps g gid cand vt gx)
   (if (null ps) gx (let* ((p (car ps)) (fr (xa-air-sroa-fnames (nth 2 g) p vt (nth 6 gx) 0 nil))
            (pj (get cand p))) (xa-air-sroa-gx-params (cdr ps) g gid cand vt
         (list (put (nth 0 gx) p (xa-air-sroa-pseudo-root (nth 4 g) (nth 3 g) (car fr))) (cons p (nth 1 gx))
               (put (nth 2 gx) p gid) (nth 3 gx) (nth 4 gx) (cons (list p (car pj) (cdr pj) (car fr)) (nth 5 gx)) (cdr fr))))))
-
 ;; Records group `gid` as a group of each feeding root of `fs`.
 (def xa-air-sroa-gx-feed (fs gid gfeed)
   (if (null fs) gfeed (xa-air-sroa-gx-feed (cdr fs) gid (put gfeed (car fs) (cons gid (get gfeed (car fs)))))))
-
 ;; Adds every group of `gs` to the extension.
 (def- xa-air-sroa-gx-loop (gs (gid i64) cand vt gx)
   (if (null gs) gx (let* ((g (car gs)) (gx1 (xa-air-sroa-gx-params (nth 0 g) g gid cand vt gx)))
       (xa-air-sroa-gx-loop (cdr gs) (fx+ gid 1) cand vt
         (list (nth 0 gx1) (nth 1 gx1) (nth 2 gx1) (xa-air-sroa-gx-feed (nth 1 g) gid (nth 3 gx1))
               (put (nth 4 gx1) gid (cons (nth 0 g) (nth 1 g))) (nth 5 gx1) (nth 6 gx1))))))
-
 ;; Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 ;; become roots of their own read through fresh field variables.
 (def- xa-air-sroa-gx (blocks nb cfg alias disc)
@@ -991,17 +869,14 @@
     (if (not (has inc (xa-air-blk-name (vec-ref blocks 0)))) fn (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec
           (xa-air-opt-licm-entry-pre (xa-air-opt-licm-vec-to-list blocks (fx- nb 1) nil) nil
             (xa-air-sroa-blkidx blocks 0 nb (map)) (xa-air-sroa-defnames blocks 0 nb (map))))))))
-
 ;; Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
 (def- xa-air-sroa-vp-map (gs cand vp)
   (if (null gs) vp
     (xa-air-sroa-vp-map (cdr gs) cand (if (nth 5 (car gs)) (xa-air-sroa-vp-params (nth 0 (car gs)) (car gs) cand vp) vp))))
-
 ;; Adds each parameter of group `g` to the versioning map.
 (def- xa-air-sroa-vp-params (ps g cand vp)
   (if (null ps) vp (let* ((pj (get cand (car ps))) (m (get vp (car pj))))
       (xa-air-sroa-vp-params (cdr ps) g cand (put vp (car pj) (put (if (null m) (map) m) (cdr pj) g))))))
-
 ;; Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 ;; handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 ;; tail of an earlier version guard (`tails`: block index -> failure edge).
@@ -1016,7 +891,6 @@
                    (xa-air-sroa-cv-scan blocks 0 nb (map)) (put tails 0 t)))
              (vp (xa-air-sroa-vp-map (cdr gr) (car gr) (map))))
         (if (fx= (map-len vp) 0) nil (list vp (car af) (nth 0 disc) tails))))))
-
 ;; True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
 (def- xa-air-sroa-vg-pure-p (insts (i i64) (n i64))
   (if (fx>= i n) t (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
@@ -1024,7 +898,6 @@
                (equal op "h.cdr") (equal op "l.eq") (equal op "h.eq") (equal op "l.alloc") (equal op "l.store")
                (equal op "l.tag") (equal op "h.cons") (equal op "h.vec.new") (equal op "l.add"))
            (xa-air-sroa-vg-pure-p insts (fx+ i 1) n)))))
-
 ;; Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 ;; guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
 (def- xa-air-sroa-vg-tail (blocks b inc)
@@ -1037,12 +910,10 @@
              (xa-air-sroa-vg-pure-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)))
              (xa-air-sroa-vg-pure-p (xa-air-blk-insts pb) 0 (vec-len (xa-air-blk-insts pb)))) (nth 2 pa)
       nil)))
-
 ;; Version guard tails of blocks `b`..: block index -> failure edge.
 (def- xa-air-sroa-vg-tails (blocks b nb inc acc)
   (if (fx>= b nb) acc (let ((f (xa-air-sroa-vg-tail blocks b inc)))
       (xa-air-sroa-vg-tails blocks (fx+ b 1) nb inc (if (null f) acc (put acc b f))))))
-
 ;; Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 ;; value also feeds, kept only when SROA then replaces every guard-built copy.
 (def- xa-air-sroa-version-try (fn tails-ok)
@@ -1056,17 +927,14 @@
                  (bs (xa-air-fn-blocks r)))
             (if (and (not (null vr)) (not (eq r (car vr))) (not (xa-air-sroa-any-in-p (cdr vr) (xa-air-sroa-defnames bs 0 (vec-len bs) (map)))))
               r fn)))))))
-
 ;; Names an instruction list defines, pushed onto `acc`.
 (def- xa-air-sroa-insts-defs (insts i n acc)
   (if (fx>= i n) acc
     (xa-air-sroa-insts-defs insts (fx+ i 1) n (xa-ffi-cstr-uc-lbls (xa-air-inst-dsts (vec-ref insts i)) acc))))
-
 ;; Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
 (def- xa-air-sroa-cl-names (ns vt vm taken)
   (if (null ns) (cons vm taken) (let ((nn (xa-air-opt-licm-fresh (car ns) "_ov" 0 vt taken)))
       (xa-air-sroa-cl-names (cdr ns) vt (put vm (car ns) (xa-air-vop nn)) (put taken nn t)))))
-
 ;; Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
 (def- xa-air-sroa-cl-maps (blocks b nb vt bi vm bm taken)
   (if (fx>= b nb) (list vm bm bi taken) (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
@@ -1074,18 +942,15 @@
            (r (xa-air-sroa-cl-names (xa-air-sroa-insts-defs insts 0 (vec-len insts) (xa-ffi-cstr-uc-lbls (xa-air-blk-params blk) nil))
                 vt vm taken)))
       (xa-air-sroa-cl-maps blocks (fx+ b 1) nb vt (put bi bn t) (car r) (put bm (xa-air-blk-name blk) bn) (cdr r)))))
-
 ;; Variable operands renamed through `vm`.
 (def- xa-air-sroa-cl-vars (ops vm acc)
   (if (null ops) (reverse acc)
     (let ((r (if (eq (xa-air-v-op-tag (car ops)) 'var) (get vm (nth 1 (car ops))) nil)))
       (xa-air-sroa-cl-vars (cdr ops) vm (cons (if (null r) (car ops) r) acc)))))
-
 ;; Block reference retargeted through `bm` with renamed arguments.
 (def- xa-air-sroa-cl-ref (op vm bm)
   (let ((n (get bm (nth 1 op))))
     (xa-air-bref (if (null n) (nth 1 op) n) (xa-air-sroa-cl-vars (nth 2 op) vm nil))))
-
 ;; Operands renamed through the clone maps (block references and switch arms included).
 (def- xa-air-sroa-cl-ops (ops vm bm acc)
   (if (null ops) (reverse acc) (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
@@ -1094,14 +959,12 @@
                 ((eq tag 'blk-ref) (xa-air-sroa-cl-ref op vm bm))
                 ((and (eq tag 'sw-arm) (eq (xa-air-v-op-tag (nth 2 op)) 'blk-ref)) (list 'sw-arm (nth 1 op) (xa-air-sroa-cl-ref (nth 2 op) vm bm)))
                 (t op)) acc)))))
-
 ;; Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
 (def- xa-air-sroa-cl-dsts (ds vm acc)
   (if (null ds) (reverse acc) (let* ((d (car ds)) (nn (nth 1 (get vm (nth 0 d))))
            (rest (if (and (pairp (cdr d)) (pairp (cdr (cdr d))))
                    (list (nth 1 d) (xa-air-sroa-facts (nth 2 d) vm (map) nil)) (cdr d))))
       (xa-air-sroa-cl-dsts (cdr ds) vm (cons (cons nn rest) acc)))))
-
 ;; Renamed copy of an instruction vector.
 (def- xa-air-sroa-cl-insts (insts i n vm bm acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc)) (let ((ins (vec-ref insts i)))
@@ -1109,7 +972,6 @@
         (cons (xa-air-mk-inst (xa-air-sroa-cl-dsts (xa-air-inst-dsts ins) vm nil) (xa-air-inst-op ins)
                 (xa-air-sroa-cl-ops (xa-air-inst-args ins) vm bm nil) (xa-air-sroa-facts (xa-air-inst-facts ins) vm (map) nil)
                 (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
-
 ;; Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
 (def- xa-air-sroa-cl-blocks (blocks b nb vm bm acc)
   (if (fx>= b nb) (reverse acc) (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk))
@@ -1118,36 +980,29 @@
                 (xa-air-sroa-cl-insts insts 0 (vec-len insts) vm bm nil)
                 (xa-air-mk-term (xa-air-term-op term) (xa-air-sroa-cl-ops (xa-air-term-args term) vm bm nil)
                   (xa-air-term-src term) (xa-air-term-attrs term)) (xa-air-blk-attrs blk)) acc)))))
-
 ;; Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
 (def- xa-air-sroa-vg-fresh (base st)
   (let ((nm (xa-air-opt-licm-fresh base "" (nth 3 st) (nth 0 st) (nth 1 st))))
     (cons nm (list (nth 0 st) (put (nth 1 st) nm t) (nth 2 st) (fx+ (nth 3 st) 1) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st)))))
-
 ;; Fresh guard block name; returns (name . st).
 (def- xa-air-sroa-vg-fresh-blk (st)
   (let ((nm (xa-air-opt-licm-fresh-blk "sroa_vg" (nth 3 st) (nth 2 st))))
     (cons nm (list (nth 0 st) (nth 1 st) (put (nth 2 st) nm t) (fx+ (nth 3 st) 1) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st)))))
-
 ;; Appends an instruction to the current guard block.
 (def- xa-air-sroa-vg-emit (ins st)
   (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (cons ins (nth 7 st))))
-
 ;; Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
 (def- xa-air-sroa-vg-def (base ty op args st)
   (let ((nr (xa-air-sroa-vg-fresh base st)))
     (cons (xa-air-vop (car nr)) (xa-air-sroa-vg-emit (xa-air-mk-i1 (car nr) ty op args) (cdr nr)))))
-
 ;; Ends the current guard block with `term` and opens block `next` (nil for none).
 (def- xa-air-sroa-vg-close (term next st)
   (let ((blk (xa-air-mk-blk -1 (nth 6 st) nil (xa-air-list-to-vec (reverse (nth 7 st))) term nil)))
     (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (cons blk (nth 4 st)) (nth 5 st) next nil)))
-
 ;; Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
 (def- xa-air-sroa-vg-br (cnd fail st)
   (let ((nr (xa-air-sroa-vg-fresh-blk st)))
     (xa-air-sroa-vg-close (xa-air-mk-term "br" (list cnd (xa-air-bref0 (car nr)) fail) nil nil) (car nr) (cdr nr))))
-
 ;; Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
 (def- xa-air-sroa-vg-consts (keys consts ur fail st)
   (if (null keys) st (let* ((c (get consts (car keys))) (ty (car c))
@@ -1157,31 +1012,26 @@
                   (xa-air-sroa-vg-def "sroa_vk" "b1" "h.eq" (list (car x) (car y)) (cdr y)))
                 (xa-air-sroa-vg-def "sroa_vk" "b1" "l.eq" (list (car x) (cdr c)) (cdr x)))))
       (xa-air-sroa-vg-consts (cdr keys) consts ur fail (xa-air-sroa-vg-br (car e) fail (cdr e))))))
-
 ;; Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
 (def- xa-air-sroa-vg-loads (fields ur st vals)
   (if (null fields) (cons vals st) (let* ((k (car (car fields))) (ty (cdr (car fields)))
            (x (xa-air-sroa-vg-def "sroa_vf" ty "l.load" (list (xa-air-top ty) ur (xa-air-iop k)) st)))
       (xa-air-sroa-vg-loads (cdr fields) ur (cdr x) (put vals k (cons ty (car x)))))))
-
 ;; Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
 (def- xa-air-sroa-vg-slot-op (k vals consts st)
   (let ((v (get vals k)) (c (get consts k))) (cond ((not (null v)) (cons v st)) ((equal (car c) "val")
        (let ((r (xa-air-sroa-vg-def "sroa_vc" "val" "h.const" (list (cdr c)) st))) (cons (cons "val" (car r)) (cdr r))))
       (t (cons c st)))))
-
 ;; Emits the initializing stores of a raw copy `p` for the slots `keys`.
 (def- xa-air-sroa-vg-stores (keys p vals consts st)
   (if (null keys) st (let ((o (xa-air-sroa-vg-slot-op (car keys) vals consts st)))
       (xa-air-sroa-vg-stores (cdr keys) p vals consts
         (xa-air-sroa-vg-emit (xa-air-mk-i0 "l.store" (list (xa-air-top (car (car o))) p (xa-air-iop (fx+ (car keys) 5)) (cdr (car o)))) (cdr o))))))
-
 ;; Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
 (def- xa-air-sroa-vg-vec (n k vals consts st acc)
   (if (fx>= k n) (xa-air-sroa-vg-def "sroa_vr" "val" "h.vec.new" (reverse acc) st)
     (let ((o (xa-air-sroa-vg-slot-op (fx+ 11 (fx* k 8)) vals consts st)))
       (xa-air-sroa-vg-vec n (fx+ k 1) vals consts (cdr o) (cons (cdr (car o)) acc)))))
-
 ;; Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
 (def- xa-air-sroa-vg-build (ur g st)
   (let* ((r0 (nth 4 g)) (ld (xa-air-sroa-vg-loads (nth 2 g) ur st (map)))) (if (null (nth 5 r0))
@@ -1191,7 +1041,6 @@
                   (cdr ld)))
              (s1 (xa-air-sroa-vg-stores (map-keys (xa-air-sroa-r-slots r0)) (car p) (car ld) (nth 3 g) (cdr p))))
         (xa-air-sroa-vg-def "sroa_vr" "val" "l.tag" (list (car p) (xa-air-iop 5)) s1)))))
-
 ;; Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 ;; loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
 (def- xa-air-sroa-vg-ext (u g fail st)
@@ -1207,14 +1056,12 @@
              (c2 (xa-air-sroa-vg-def "sroa_vk" "b1" "l.eq" (list (car h) (xa-air-iop (xa-air-sroa-r-hdr r0))) (cdr h)))
              (s3 (xa-air-sroa-vg-consts (map-keys (nth 3 g)) (nth 3 g) (car ur) fail (xa-air-sroa-vg-br (car c2) fail (cdr c2)))))
         (xa-air-sroa-vg-build (car ur) g s3)))))
-
 ;; Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
 (def- xa-air-sroa-ve-exts (args (j i64) gm vx acc)
   (if (null args) (reverse acc) (let* ((g (if (null gm) nil (get gm j))) (nm (xa-ffi-cstr-op-var (car args)))
            (ext (and (not (null g)) (not (null nm))
                      (not (and (has (nth 1 vx) nm) (has (nth 2 vx) (get (nth 1 vx) nm)))))))
       (xa-air-sroa-ve-exts (cdr args) (fx+ j 1) gm vx (if ext (cons (cons j g) acc) acc)))))
-
 ;; Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
 (def- xa-air-sroa-vg-exts (ex args fail st subs)
   (if (null ex) (cons subs st) (let* ((j (car (car ex)))
@@ -1222,14 +1069,12 @@
       (xa-air-sroa-vg-exts (cdr ex) args fail
         (list (nth 0 s1) (nth 1 s1) (nth 2 s1) (nth 3 s1) (nth 4 s1) (cons (nth 1 (car r)) (nth 5 s1)) (nth 6 s1) (nth 7 s1))
         (put subs j (car r))))))
-
 ;; Edge arguments with the guarded positions replaced by their copies.
 (def xa-air-sroa-ve-subargs (args (j i64) subs acc)
   (if (null args)
     (reverse acc)
     (let ((r (get subs j)))
       (xa-air-sroa-ve-subargs (cdr args) (fx+ j 1) subs (cons (if (null r) (car args) r) acc)))))
-
 ;; Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 ;; value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 ;; Returns (edge . st).
@@ -1243,7 +1088,6 @@
              (gr (xa-air-sroa-vg-exts ex (nth 2 ref) (if (mapp bm) (xa-air-bref (get bm (nth 1 ref)) (nth 2 ref)) bm) s1 (map)))
              (jt (xa-air-mk-jmp (xa-air-bref (nth 1 ref) (xa-air-sroa-ve-subargs (nth 2 ref) 0 (car gr) nil)))))
         (cons (xa-air-bref0 (car nr)) (xa-air-sroa-vg-close jt nil (cdr gr)))))))
-
 ;; Rewrites the entry terminator operands edge by edge. Returns (ops . st).
 (def- xa-air-sroa-ve-ops (ops vx bm st acc)
   (if (null ops)
@@ -1257,7 +1101,6 @@
          (let ((r (xa-air-sroa-ve-edge (nth 2 op) vx bm st)))
            (xa-air-sroa-ve-ops (cdr ops) vx bm (cdr r) (cons (list 'sw-arm (nth 1 op) (car r)) acc))))
         (t (xa-air-sroa-ve-ops (cdr ops) vx bm st (cons op acc)))))))
-
 ;; True when some edge of `ops` feeds an unknown value to a versioned parameter.
 (def- xa-air-sroa-ve-any-p (ops vx)
   (cond
@@ -1267,7 +1110,6 @@
      t)
     ((eq (xa-air-v-op-tag (car ops)) 'sw-arm) (xa-air-sroa-ve-any-p (cons (nth 2 (car ops)) (cdr ops)) vx))
     (t (xa-air-sroa-ve-any-p (cdr ops) vx))))
-
 ;; Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 ;; copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 ;; (fn . copy-names).
@@ -1278,7 +1120,6 @@
          (r (xa-air-sroa-ce-blocks blocks 0 nb vx st0 nil)))
     (cons (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-append-fast (car r) (reverse (nth 4 (cdr r))))))
           (nth 5 (cdr r)))))
-
 ;; Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
 (def- xa-air-sroa-ce-blocks (blocks b nb vx st acc)
   (if (fx>= b nb)
@@ -1292,7 +1133,6 @@
                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
                   (xa-air-mk-term (xa-air-term-op term) (car er) (xa-air-term-src term) (xa-air-term-attrs term)) (xa-air-blk-attrs blk)))
               acc)))))
-
 ;; Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 ;; original copy behind every failed guard. Returns (fn . copy-names).
 (def- xa-air-sroa-version (fn vx)
@@ -1317,7 +1157,6 @@
 ;; Name -> function index of a module's functions.
 (def xa-air-sroa-fn-map (fns m)
   (if (null fns) m (xa-air-sroa-fn-map (cdr fns) (put m (xa-air-fn-name (car fns)) (car fns)))))
-
 ;; True when every attribute of a closure call site is semantic-free for a direct call: `pure`, `cap` (the inliner checks
 ;; the callee's capabilities) or a `ret-guard` of `any`.
 (def xa-air-sroa-clo-attrs-ok (attrs)
@@ -1327,18 +1166,15 @@
     ((or (equal (car (car attrs)) "pure") (equal (car (car attrs)) "cap")) (xa-air-sroa-clo-attrs-ok (cdr attrs)))
     ((and (equal (car (car attrs)) "ret-guard") (equal (nth 1 (car attrs)) "any")) (xa-air-sroa-clo-attrs-ok (cdr attrs)))
     (t nil)))
-
 ;; True when every parameter spec of `ps` has type `val`.
 (def- xa-air-sroa-all-val-p (ps)
   (cond ((null ps) t) ((not (equal (str (xa-air-v-param-type (car ps))) "val")) nil) (t (xa-air-sroa-all-val-p (cdr ps)))))
-
 ;; True when `fn` can stand behind a devirtualized closure: one `val` result, `val` parameters, no instrumentation or
 ;; special entry attribute and no variadic result.
 (def xa-air-sroa-lam-ok-p (fn)
   (and (not (null fn)) (equal (xa-air-fn-rets fn) (list "val")) (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
        (xa-air-sroa-all-val-p (xa-air-fn-params fn))
        (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) 0))) (xa-list-len (xa-air-fn-params fn)))))
-
 ;; Collects `l.clo.self` results of one block's instructions into the set `s`.
 (def- xa-air-sroa-self-insts (insts i n s)
   (if (fx>= i n)
@@ -1346,7 +1182,6 @@
     (let ((ins (vec-ref insts i)))
       (xa-air-sroa-self-insts insts (fx+ i 1) n
         (if (and (equal (str (xa-air-inst-op ins)) "l.clo.self") (not (null (xa-air-sroa-dst1 ins)))) (put s (xa-air-sroa-dst1 ins) t) s)))))
-
 ;; Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 ;; loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
 (def- xa-air-sroa-env-insts (insts i n b selfs ncaps cps st)
@@ -1367,7 +1202,6 @@
         (cap-p (xa-air-sroa-env-insts insts (fx+ i 1) n b selfs ncaps cps
                  (list (put (nth 0 st) (xa-air-sroa-dst1 ins) (xa-air-vop (nth k cps))) (put (nth 1 st) (xa-air-sroa-key b i) t))))
         (t nil)))))
-
 ;; Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
 (def- xa-air-sroa-env-blocks (blocks b nb selfs ncaps cps st)
   (cond
@@ -1375,13 +1209,11 @@
     ((fx> (map-len (xa-air-sroa-count-refs (xa-air-term-args (xa-air-blk-term (vec-ref blocks b))) selfs (map))) 0) nil)
     (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
          (xa-air-sroa-env-blocks blocks (fx+ b 1) nb selfs ncaps cps (xa-air-sroa-env-insts insts 0 (vec-len insts) b selfs ncaps cps st))))))
-
 ;; Instructions of one block without the keys of `dels`.
 (def- xa-air-sroa-keep-insts (insts i n b dels acc)
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-sroa-keep-insts insts (fx+ i 1) n b dels (if (has dels (xa-air-sroa-key b i)) acc (cons (vec-ref insts i) acc)))))
-
 ;; Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
 (def- xa-air-sroa-env-rebuild (blocks b nb dels pre acc)
   (if (fx>= b nb)
@@ -1393,21 +1225,18 @@
                 (if (fx= b 0) (xa-append-fast pre (xa-air-blk-params blk)) (xa-air-blk-params blk))
                 (xa-air-sroa-keep-insts insts 0 (vec-len insts) b dels nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
               acc)))))
-
 ;; Fresh parameter specs `(name val nil)` for `n` captured values.
 (def xa-air-sroa-cap-params (n (k i64) vt taken acc)
   (if (fx>= k n)
     (reverse acc)
     (let ((nm (xa-air-opt-licm-fresh "sroa_cap" "" k vt taken)))
       (xa-air-sroa-cap-params n (fx+ k 1) vt (put taken nm t) (cons (list nm "val" nil) acc)))))
-
 ;; Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
 (def- xa-air-sroa-mk-like (fn name pre blocks)
   (xa-air-opt-rebuild-fn
     (xa-air-mk-fn name (xa-append-fast pre (xa-air-fn-params fn)) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
       blocks (map) nil (map) (xa-air-fn-attrs fn))
     blocks))
-
 ;; Environment-unpacked copy `name` of lambda `fn` for `ncaps` captures: the captures become leading parameters and every
 ;; capture load reads them, or nil when the lambda uses its closure any other way.
 (def xa-air-sroa-env-fn (fn ncaps name)
@@ -1422,23 +1251,19 @@
       nil
       (let ((bs (xa-air-sroa-env-rebuild blocks 0 nb (nth 1 st) pre nil)))
         (xa-air-sroa-mk-like fn name pre (xa-air-opt-apply-subst-blks bs 0 nb (nth 0 st) nil))))))
-
 ;; `l.clo.self` results of every block.
 (def xa-air-sroa-self-scan (blocks b nb s)
   (if (fx>= b nb)
     s
     (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-self-scan blocks (fx+ b 1) nb (xa-air-sroa-self-insts insts 0 (vec-len insts) s)))))
-
 ;; Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
 (def- xa-air-sroa-clo-kinds (dk)
   (put (put dk 'rt-ok t) 'trap-ok t))
-
 ;; Fresh module-unique name `<base>__sroa_env<k>`.
 (def- xa-air-sroa-clo-name (base fm pend (k i64))
   (let ((nm (cat base (cat "__sroa_env" (number-to-string k)))))
     (if (or (has fm nm) (has pend nm)) (xa-air-sroa-clo-name base fm pend (fx+ k 1)) nm)))
-
 ;; Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
 (def- xa-air-sroa-clo-insts (insts i n fm roots)
   (if (fx>= i n)
@@ -1452,14 +1277,12 @@
                     (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique")))))
       (xa-air-sroa-clo-insts insts (fx+ i 1) n fm
         (if ok (put roots d0 (list (xa-air-fn-name tgt) (xa-list-len (xa-air-fn-params tgt)) (cdr args))) roots)))))
-
 ;; Local closure roots of a function.
 (def- xa-air-sroa-clo-roots (blocks b nb fm roots)
   (if (fx>= b nb)
     roots
     (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-clo-roots blocks (fx+ b 1) nb fm (xa-air-sroa-clo-insts insts 0 (vec-len insts) fm roots)))))
-
 ;; Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
 (def- xa-air-sroa-clo-alias-grps (labs gm inc alias roots cand pmap)
   (if (null labs)
@@ -1470,11 +1293,9 @@
       (if (and (pairp fs) (null (cdr fs)) (not (cdr fe)))
         (xa-air-sroa-clo-alias-grps (cdr labs) gm inc (xa-air-sroa-clo-alias-ps ps (car fs) alias) roots cand (xa-air-r2m-merge-map ps cand pmap))
         (xa-air-sroa-clo-alias-grps (cdr labs) gm inc alias roots cand pmap)))))
-
 ;; Maps every name of `ps` to root `rn`.
 (def xa-air-sroa-clo-alias-ps (ps rn alias)
   (if (null ps) alias (xa-air-sroa-clo-alias-ps (cdr ps) rn (put alias (car ps) rn))))
-
 ;; Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 ;; closure carried unchanged around a loop stays known). Returns (alias . pmap).
 (def- xa-air-sroa-clo-alias (blocks nb badt roots)
@@ -1489,7 +1310,6 @@
              (pairs (xa-air-sroa-gc-pairs names inc cand nil))
              (gm (xa-air-sroa-lab-groups names (xa-air-sroa-lab-fix pairs (xa-air-sroa-lab-init names 0 (map)) n) cand (map))))
         (xa-air-sroa-clo-alias-grps (map-keys gm) gm inc alias roots cand (map))))))
-
 ;; Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 ;; (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
 (def- xa-air-sroa-clo-site (ins pos info fm fname)
@@ -1507,7 +1327,6 @@
             (has fm (xa-air-v-callee-name args)) (not (equal (xa-air-v-callee-name args) fname)))
        (list 'hof (xa-air-v-callee-name args) pos))
       (t nil))))
-
 ;; Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
 (def- xa-air-sroa-clo-cls-insts (insts i n b cctx st)
   (if (fx>= i n)
@@ -1522,7 +1341,6 @@
           ((null hits) st)
           ((null s) (list (xa-air-sroa-mark-bad hits (nth 0 st)) (nth 1 st)))
           (t (list (nth 0 st) (put (nth 1 st) rn (cons (cons (xa-air-sroa-key b i) s) (get (nth 1 st) rn))))))))))
-
 ;; Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 ;; operands escape unless they are edges into a parameter aliasing the same closure.
 (def- xa-air-sroa-clo-cls-term (term b cctx st)
@@ -1534,7 +1352,6 @@
              (xa-air-sroa-clo-attrs-ok (xa-air-term-attrs term)) (fx= (fx- (xa-list-len args) 1) (nth 1 (get good rn))))
       (list (nth 0 st) (put (nth 1 st) rn (cons (cons (fx- -1 b) 'tail) (get (nth 1 st) rn))))
       (list (xa-air-sroa-classify-term args (nth 4 cctx) good (nth 0 st)) (nth 1 st)))))
-
 ;; Classifies the closure uses of every block. Returns `(bad sites)`.
 (def- xa-air-sroa-clo-cls (blocks b nb cctx st)
   (if (fx>= b nb)
@@ -1543,7 +1360,6 @@
            (insts (xa-air-blk-insts blk))
            (s1 (xa-air-sroa-clo-cls-insts insts 0 (vec-len insts) b cctx st)))
       (xa-air-sroa-clo-cls blocks (fx+ b 1) nb cctx (xa-air-sroa-clo-cls-term (xa-air-blk-term blk) b cctx s1)))))
-
 ;; Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
 (def- xa-air-sroa-clo-analyze (fn roots fm)
   (let* ((blocks (xa-air-fn-blocks fn))
@@ -1553,41 +1369,34 @@
          (ectx (list nil (car ap) blocks (xa-air-sroa-blkidx blocks 0 nb (map)) (cdr ap) nil (map) (map) (map)))
          (cl (xa-air-sroa-clo-cls blocks 0 nb (list roots (car ap) fm (xa-air-fn-name fn) ectx) (list (map) (map)))))
     (list roots (car ap) (cdr ap) (nth 0 cl) (nth 1 cl))))
-
 ;; First closure root of `rns` free of escapes with at least one site, or nil.
 (def- xa-air-sroa-clo-pick (rns an)
   (cond
     ((null rns) nil)
     ((and (not (has (nth 3 an) (car rns))) (pairp (get (nth 4 an) (car rns)))) (car rns))
     (t (xa-air-sroa-clo-pick (cdr rns) an))))
-
 ;; First higher-order site `(key . (hof . name))` among `sites`, or nil.
 (def- xa-air-sroa-clo-hof-site (sites)
   (cond
     ((null sites) nil)
     ((pairp (cdr (car sites))) (car sites))
     (t (xa-air-sroa-clo-hof-site (cdr sites)))))
-
 ;; Instruction at key `key` of a block vector.
 (def- xa-air-sroa-inst-at (blocks key)
   (vec-ref (xa-air-blk-insts (vec-ref blocks (fx/ key 1048576))) (fxmod key 1048576)))
-
 ;; List `xs` without its element at index `k`.
 (def xa-air-sroa-drop-nth (xs (k i64) acc)
   (cond
     ((null xs) (reverse acc))
     ((fx= k 0) (xa-append-fast (reverse acc) (cdr xs)))
     (t (xa-air-sroa-drop-nth (cdr xs) (fx- k 1) (cons (car xs) acc)))))
-
 ;; Variable operands of parameter specs.
 (def xa-air-sroa-param-vars (ps acc)
   (if (null ps) (reverse acc) (xa-air-sroa-param-vars (cdr ps) (cons (xa-air-vop (nth 0 (car ps))) acc))))
-
 ;; Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
 (def- xa-air-sroa-clo-call (ins tgt caps rest)
   (xa-air-mk-inst (xa-air-inst-dsts ins) "call" (cons (list 'imm-sym tgt) (xa-append-fast caps rest)) (xa-air-inst-facts ins)
     (xa-air-inst-src ins) nil))
-
 ;; Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
 (def- xa-air-sroa-clo-reps (sites blocks tgt caps reps)
   (if (null sites)
@@ -1601,7 +1410,6 @@
           ((eq s 'fc) (put reps k (xa-air-sroa-clo-call ins tgt caps (cdr (cdr args)))))
           ((eq s 'clo) (put reps k (xa-air-sroa-clo-call ins tgt caps (cdr args))))
           (t reps))))))
-
 ;; Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 ;; direct call returning its result. Returns (treps . taken).
 (def- xa-air-sroa-clo-treps (sites blocks tgt caps spec vt taken treps)
@@ -1619,7 +1427,6 @@
           (spec (put treps b (cons nil (xa-air-mk-term "tailcall" cargs (xa-air-term-src term) nil))))
           (t (put treps b (cons (xa-air-mk-inst (list (list nm "val")) "call" cargs nil (xa-air-term-src term) nil)
                                 (xa-air-mk-term "ret" (list (xa-air-vop nm)) (xa-air-term-src term) nil)))))))))
-
 ;; Dropped alias parameters of closure root `rn`: block name -> indices.
 (def- xa-air-sroa-clo-drop (ps alias pmap rn drop)
   (if (null ps)
@@ -1627,14 +1434,12 @@
     (let ((pj (get pmap (car ps))))
       (xa-air-sroa-clo-drop (cdr ps) alias pmap rn
         (if (equal (get alias (car ps)) rn) (put drop (car pj) (cons (cdr pj) (get drop (car pj)))) drop)))))
-
 ;; Instructions of one block under the replacements `reps`, reversed onto `acc`.
 (def- xa-air-sroa-clo-rw-insts (insts i n b reps acc)
   (if (fx>= i n)
     acc
     (let ((r (get reps (xa-air-sroa-key b i))))
       (xa-air-sroa-clo-rw-insts insts (fx+ i 1) n b reps (cons (if (null r) (vec-ref insts i) r) acc)))))
-
 ;; Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 ;; their edge arguments dropped.
 (def- xa-air-sroa-clo-rw (blocks b nb reps treps drop acc)
@@ -1655,7 +1460,6 @@
         (cons (xa-air-mk-blk (xa-air-blk-id blk) bname (xa-air-sroa-rw-params (xa-air-blk-params blk) 0 (get drop bname) nil tbl nil)
                 (xa-air-list-to-vec (reverse (if (and (not (null tr)) (not (null (car tr)))) (cons (car tr) ri) ri))) term (xa-air-blk-attrs blk))
               acc)))))
-
 ;; Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 ;; as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
 (def- xa-air-sroa-clo-apply (blocks an rn tgt caps spec drop0)
@@ -1664,7 +1468,6 @@
          (tr (xa-air-sroa-clo-treps sites blocks tgt caps spec (xa-air-sroa-defnames blocks 0 nb (map)) (map) (map))))
     (xa-air-sroa-clo-rw blocks 0 nb (xa-air-sroa-clo-reps sites blocks tgt caps (map)) (car tr)
       (xa-air-sroa-clo-drop (map-keys (nth 2 an)) (nth 1 an) (nth 2 an) rn drop0) nil)))
-
 ;; True when no block of `blocks` ends in a direct or unknown tail call.
 (def- xa-air-sroa-no-tail-p (blocks (b i64) (nb i64))
   (cond
@@ -1673,11 +1476,9 @@
        (or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.clo")))
      nil)
     (t (xa-air-sroa-no-tail-p blocks (fx+ b 1) nb))))
-
 ;; True when a site list holds a tail site.
 (def- xa-air-sroa-has-tail-p (sites)
   (cond ((null sites) nil) ((eq (cdr (car sites)) 'tail) t) (t (xa-air-sroa-has-tail-p (cdr sites)))))
-
 ;; Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 ;; leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
 (def- xa-air-sroa-hof-spec (h idx tgt nparams ncaps name fm)
@@ -1698,21 +1499,18 @@
           (xa-air-mk-fn name (xa-append-fast pre (xa-air-sroa-drop-nth (xa-air-fn-params h) idx nil)) (xa-air-fn-rets h)
             (xa-air-fn-effects h) (xa-air-fn-caps h) bs2 (map) nil (map) (xa-air-fn-attrs h))
           bs2)))))
-
 ;; True when an operand list names one of the functions of `pend` by symbol.
 (def- xa-air-sroa-names-pend-p (ops pend)
   (cond
     ((null ops) nil)
     ((and (eq (xa-air-v-op-tag (car ops)) 'imm-sym) (has pend (str (nth 1 (car ops))))) t)
     (t (xa-air-sroa-names-pend-p (cdr ops) pend))))
-
 ;; True when some instruction of `insts` names a function of `pend`.
 (def- xa-air-sroa-insts-pend-p (insts (i i64) (n i64) pend)
   (cond
     ((fx>= i n) nil)
     ((xa-air-sroa-names-pend-p (xa-air-inst-args (vec-ref insts i)) pend) t)
     (t (xa-air-sroa-insts-pend-p insts (fx+ i 1) n pend))))
-
 ;; True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
 (def- xa-air-sroa-refs-pend-p (blocks (b i64) (nb i64) pend)
   (if (fx>= b nb)
@@ -1721,7 +1519,6 @@
       (or (xa-air-sroa-insts-pend-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) pend)
           (xa-air-sroa-names-pend-p (xa-air-term-args (xa-air-blk-term blk)) pend)
           (xa-air-sroa-refs-pend-p blocks (fx+ b 1) nb pend)))))
-
 ;; Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
 (def- xa-air-sroa-dead-clo-insts (insts (i i64) (n i64) names uses acc)
   (if (fx>= i n)
@@ -1730,7 +1527,6 @@
            (d0 (xa-air-sroa-dst1 ins))
            (dead (and (not (null d0)) (has names d0) (equal (str (xa-air-inst-op ins)) "h.clo.new") (not (has uses d0)))))
       (xa-air-sroa-dead-clo-insts insts (fx+ i 1) n names uses (if dead acc (cons ins acc))))))
-
 ;; Blocks without the unused allocations of the devirtualized closures.
 (def- xa-air-sroa-dead-clo-blks (blocks (b i64) (nb i64) names uses acc)
   (if (fx>= b nb)
@@ -1741,7 +1537,6 @@
                 (xa-air-sroa-dead-clo-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) names uses nil)
                 (xa-air-blk-term blk) (xa-air-blk-attrs blk))
               acc)))))
-
 ;; Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 ;; the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
 (def- xa-air-sroa-clo-hof (fn an rn site ename fm dk pend)
@@ -1759,7 +1554,6 @@
              (fn2 (xa-air-opt-h-inline-fn (xa-air-opt-rebuild-fn fn bs) (put (map) sname hc) (map)))
              (b2 (xa-air-fn-blocks fn2)))
         (if (xa-air-sroa-refs-pend-p b2 0 (vec-len b2) (put (map) sname t)) nil fn2)))))
-
 ;; One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 ;; (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
 (def- xa-air-sroa-clo-step (fn an rn ef fm dk pend)
@@ -1772,7 +1566,6 @@
       ((and (xa-air-sroa-has-tail-p sites) (not (xa-air-sroa-no-tail-p eb 0 (vec-len eb)))) nil)
       ((not (null hs)) (xa-air-sroa-clo-hof fn an rn hs ename fm dk pend))
       (t (xa-air-opt-rebuild-fn fn (xa-air-sroa-clo-apply (xa-air-fn-blocks fn) an rn ename (nth 2 (get (nth 0 an) rn)) nil (map)))))))
-
 ;; Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 ;; `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
 (def- xa-air-sroa-clo-iter (fn fm dk pend names skip (fuel i64))
@@ -1789,7 +1582,6 @@
         (if (null fn2)
           (xa-air-sroa-clo-iter fn fm dk pend names (put skip rn t) (fx- fuel 1))
           (xa-air-sroa-clo-iter fn2 fm dk (put pend ename ef) (put names rn t) skip (fx- fuel 1)))))))
-
 ;; Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 ;; the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
 (def- xa-air-sroa-clo-fn (fn fm dk)
@@ -1808,19 +1600,16 @@
               (if (xa-air-sroa-refs-pend-p b2 0 nb (nth 1 r))
                 fn
                 (xa-air-opt-rebuild-fn fn2 (xa-air-sroa-dead-clo-blks b2 0 nb (nth 2 r) (xa-air-opt-count-uses-blks b2 0 nb (map)) nil))))))))))
-
 ;; Applies `xa-air-sroa-clo-fn` across `fs`, preserving the list identity `orig` when nothing changes.
 (def xa-air-sroa-clo-fns-loop (fs orig fm dk acc chg)
   (if (null fs)
     (if chg (reverse acc) orig)
     (let ((nf (xa-air-sroa-clo-fn (car fs) fm dk)))
       (xa-air-sroa-clo-fns-loop (cdr fs) orig fm dk (cons nf acc) (or chg (not (eq nf (car fs))))))))
-
 ;; Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 ;; become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 (def xa-air-sroa-clo-fns (fns dk)
   (xa-air-opt-par-sroa-clo-fns fns dk))
-
 ;; Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 ;; `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 ;; function that had none, so no other pass can have retargeted their failure edges.
@@ -1831,28 +1620,23 @@
       (if (eq r fn)
         fn
         (xa-air-sroa-fn-loop r (fx- fuel 1) (or tails-ok (and (not (xa-air-sroa-has-vg-p fn)) (xa-air-sroa-has-vg-p r))))))))
-
 ;; True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
 (def- xa-air-sroa-has-vg-p (fn)
   (let ((bi (xa-air-sroa-blkidx (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) (map))))
     (xa-air-sroa-vg-name-in-p (map-keys bi))))
-
 ;; True when some name of `ns` starts with `sroa_vg`.
 (def- xa-air-sroa-vg-name-in-p (ns)
   (cond
     ((null ns) nil)
     ((and (fx> (len (car ns)) 7) (equal (sub (car ns) 0 7) "sroa_vg")) t)
     (t (xa-air-sroa-vg-name-in-p (cdr ns)))))
-
 ;; Public per-function entry without module data kinds: scalar-replaces non-escaping fresh records of `-O2`
 ;; (`loop-opt`) functions and forwards their `f64` boxes (`xa-air-opt-sroa-fn-dk`), returning other functions unchanged.
 (def xa-air-opt-sroa-fn (fn)
   (xa-air-opt-sroa-fn-dk fn nil))
-
 ;; True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
 (def- xa-air-sroa-bytes-rt-name-p (rn)
   (or (xa-word-rt-f64-p rn) (equal rn "rt_b_bytes_u64_at") (equal rn "rt_b_bytes_i64_at")))
-
 ;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
 (def- xa-air-sroa-insts-bytes-rt-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n) nil
@@ -1861,14 +1645,12 @@
       (if (and (equal op "call.rt") (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins))))
         t
         (xa-air-sroa-insts-bytes-rt-p insts (fx+ i 1) n)))))
-
 ;; True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
 (def- xa-air-sroa-has-bytes-rt-p ((blocks vec) (b i64) (nb i64))
   (if (fx>= b nb) nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
       (if (xa-air-sroa-insts-bytes-rt-p iv 0 (vec-len iv)) t
         (xa-air-sroa-has-bytes-rt-p blocks (fx+ b 1) nb)))))
-
 ;; Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
 (def xa-air-opt-sroa-inl-kinds-pack (data-kinds)
   (let* ((d1 (put data-kinds 'rt-ok t))
@@ -1877,7 +1659,6 @@
          (d4 (put d1 'mv-rt t))
          (d5 (put d2 'mv-rt t)))
     (vec data-kinds d1 d2 d3 d4 d5)))
-
 ;; Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
 ;; O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
 (def xa-air-opt-sroa-inl-kinds-fast (fn dk-pack mv-p)
@@ -1898,7 +1679,6 @@
                          (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
              (base (vec-ref dk-pack (fx+ off (if trap-p 2 1)))))
         (if has-b (put base 'bytes-rt-ok t) base)))))
-
 ;; Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 (def xa-air-opt-sroa-inl-kinds (fn data-kinds)
   (let* ((p0 (car (xa-air-fn-params fn)))
@@ -1918,7 +1698,6 @@
              (d1 (put data-kinds 'rt-ok t))
              (d2 (if trap-p (put d1 'trap-ok t) d1)))
         (if has-b (put d2 'bytes-rt-ok t) d2)))))
-
 ;; True when every block ending in `trap` is marked `cold`.
 (def- xa-air-sroa-traps-cold-p (blocks b nb)
   (if (fx>= b nb)
@@ -1929,7 +1708,6 @@
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")))
         nil
         (xa-air-sroa-traps-cold-p blocks (fx+ b 1) nb)))))
-
 ;; True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
 (def- xa-air-sroa-returns-fresh-p (blocks b nb)
   (if (fx>= b nb)
@@ -1942,7 +1720,6 @@
       (if (and (not (null v)) (xa-air-sroa-defined-fresh-p insts 0 (vec-len insts) v))
         t
         (xa-air-sroa-returns-fresh-p blocks (fx+ b 1) nb)))))
-
 ;; True when `insts` define `v` by a fresh-record instruction.
 (def- xa-air-sroa-defined-fresh-p (insts i n v)
   (cond
@@ -1951,7 +1728,6 @@
      (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
        (or (equal op "l.tag") (equal op "h.vec.new") (equal op "h.cons"))))
     (t (xa-air-sroa-defined-fresh-p insts (fx+ i 1) n v))))
-
 ;; Runtime routines an AIR-H inline candidate may call: the leaf FFI whitelist, plus, for an `-O2` callee (`rt-ok`),
 ;; the scalar boxing/unboxing and checked-read slow paths of typed struct constructors and accessors.
 (def xa-air-opt-sroa-inl-rt-p (rt-name data-kinds)
@@ -1960,7 +1736,6 @@
            (xa-air-sroa-bytes-rt-name-p rt-name))
       (and (not (null (get data-kinds 'rt-ok)))
            (or (xa-word-rt-bitop-p rt-name) (xa-word-rt-fix-p rt-name) (xa-word-u64-rt-p rt-name) (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_i64") (equal rt-name "rt_f64_from_i64_u") (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_floor") (equal rt-name "rt_b_f64_ceil") (equal rt-name "rt_b_f64_trunc") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_bits") (equal rt-name "rt_b_bits_to_f64") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_i32_vec_ref") (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_fbip_i64_vec_set") (equal rt-name "rt_fbip_f64_vec_set") (equal rt-name "rt_fbip_i32_vec_set") (equal rt-name "rt_fbip_f32_vec_set") (equal rt-name "rt_fbip_u8_vec_set")))))
-
 ;; Per-function `-O2` entry with the module data kinds `dk` (or nil): SROA rounds, then f64 box forwarding, on
 ;; `loop-opt` functions; other functions (the runtime, `-O1` code) are returned unchanged.
 (def- xa-air-opt-sroa-fn-dk (fn dk)
@@ -1972,7 +1747,6 @@
 ;; tag dispatch (`xa-air-sroa-tt-clean`) runs SROA, box forwarding and the AIR-H pipeline once more on the result.
 (def xa-air-opt-h-fn-dk (fn dk)
   (xa-air-opt-h-fn-dk-lit fn dk nil))
-
 ;; `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
 ;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
 ;; already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
@@ -1996,14 +1770,12 @@
 ;; Opcode string of an AIR-L instruction.
 (def xa-air-bsw-op (ins)
   (let ((o (xa-air-inst-op ins))) (if (stringp o) o (str o))))
-
 ;; Single destination SSA name of an instruction when its type is `want` (or any when `want` is nil), else nil.
 (def- xa-air-bsw-dst (ins want)
   (let ((ds (xa-air-inst-dsts ins)))
     (if (and (pairp ds) (null (cdr ds)) (or (null want) (equal (str (xa-air-v-param-type (car ds))) want)))
       (xa-air-v-dst-name (car ds))
       nil)))
-
 ;; Map `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
 (def- xa-air-bsw-and-vk (ins)
   (if (not (equal (xa-air-bsw-op ins) "l.and"))
@@ -2016,7 +1788,6 @@
       (cond ((and (not (null v0)) (not (null k1))) (cons v0 k1))
             ((and (not (null v1)) (not (null k0))) (cons v1 k0))
             (t nil)))))
-
 ;; `(var . k)` for `(l.shl|l.shr|l.sar v k)` matching predicate `sh-ok` (0=shl, 1=shr/sar), else nil.
 (def- xa-air-bsw-sh-vk (ins dir)
   (let ((op (xa-air-bsw-op ins)))
@@ -2026,7 +1797,6 @@
              (v (if (fx= (xa-list-len as) 2) (xa-air-vsum-var (nth 0 as)) nil))
              (k (if (fx= (xa-list-len as) 2) (xa-air-vsum-imm (nth 1 as)) nil)))
         (if (and (not (null v)) (not (null k))) (cons v k) nil)))))
-
 ;; Type string of SSA operand `o`, checking newly emitted `defs` before `valtbl`.
 (def- xa-air-bsw-op-ty (o defs valtbl)
   (let* ((vn (xa-air-vsum-var o))
@@ -2034,7 +1804,6 @@
     (if (not (null di))
       (str (xa-air-v-param-type (car (xa-air-inst-dsts di))))
       (str (xa-air-v-op-type o valtbl)))))
-
 ;; True when SSA name `vn` is provably bounded unsigned in `[0, lim]` (bits above `lim` are zero).
 (def- xa-air-bsw-ubound-p (vn lim defs valtbl)
   (let ((ins (get defs vn)))
@@ -2054,7 +1823,6 @@
                 (not (null (xa-air-vsum-var (nth 0 as)))))
            (xa-air-bsw-ubound-p (xa-air-vsum-var (nth 0 as)) (fxshr lim 3) defs valtbl))
           (t nil))))))
-
 ;; Unwrap `(l.val.bits (l.fix.word (attr tag0 t) w))` to SSA name `w`, else return `vn`.
 (def- xa-air-bsw-peel-bits (vn defs)
   (let ((di (get defs vn)))
@@ -2067,7 +1835,6 @@
           (xa-air-vsum-var (car (xa-air-inst-args fi)))
           vn))
       vn)))
-
 ;; Classify a shifted+masked byte-extraction leaf `vn` into `(x-var . (kind . lane-bit))` for bswap32/bswap16
 ;; (kind 32=raw32, 35=tagged32, 16=raw16, 19=tagged16), or nil.
 (def- xa-air-bsw-leaf (vn defs valtbl)
@@ -2132,7 +1899,6 @@
                 (cons (car s1) (cons 19 2)))
                (t nil))))
           (t nil))))))
-
 ;; Flatten an `l.or`/`l.xor` tree (worklist `wl`) into up to 4 leaf variable names, or nil if deeper/non-var.
 (def- xa-air-bsw-flat (wl defs acc (n i64))
   (cond
@@ -2148,7 +1914,6 @@
          ((and (or (equal op "l.or") (equal op "l.xor")) (fx= (xa-list-len as) 2))
           (xa-air-bsw-flat (cons (nth 0 as) (cons (nth 1 as) (cdr wl))) defs acc n))
          (t (xa-air-bsw-flat (cdr wl) defs (cons vn acc) (fx+ n 1))))))))
-
 ;; Match flattened leaves `ls` as one complete bswap32 (4 lanes) or bswap16 (2 lanes) over one `x`: `(x . kind)` or nil.
 (def- xa-air-bsw-check-leaves (ls defs valtbl x (kd i64) (mask i64))
   (if (null ls)
@@ -2165,12 +1930,10 @@
                   (not (fx= (fxand mask lb) 0)))
             nil
             (xa-air-bsw-check-leaves (cdr ls) defs valtbl lx lk (fxor mask lb))))))))
-
 ;; Fresh SSA name `bsw_<n>` absent from `valtbl`, returning `(name . next-id)`.
 (def- xa-air-bsw-fresh ((nid i64) valtbl)
   (let ((nm (cat "bsw_" (str nid))))
     (if (has valtbl nm) (xa-air-bsw-fresh (fx+ nid 1) valtbl) (cons nm (fx+ nid 1)))))
-
 ;; Emit the `l.bswap` instruction sequence replacing SWAR root `dst` (`(x . kd)`): `(rev-insts . next-id)`.
 (def- xa-air-bsw-emit (dst x (kd i64) src (nid i64) valtbl)
   (let* ((tag-p (or (fx= kd 35) (fx= kd 19)))
@@ -2193,7 +1956,6 @@
                          (list (xa-air-vop (car r3)) (xa-air-iop 3)) nil src nil))
                  nil)))
     (cons (append (reverse i-sh) (cons i-zx (cons i-bs (cons i-tr i-sar)))) (cdr r3))))
-
 ;; Collect single-dst `i64`/`i32`/`i16` instruction definitions across all blocks and detect any `l.or`/`l.xor` candidate.
 (def- xa-air-bsw-scan-blks ((blocks vec) (b i64) (nb i64) defs has-cand)
   (if (fx>= b nb)
@@ -2201,7 +1963,6 @@
     (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
            (r (xa-air-bsw-scan-insts insts 0 (vec-len insts) defs has-cand)))
       (xa-air-bsw-scan-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
-
 ;; Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
 ;; `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
 (def- xa-air-bsw-cand-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
@@ -2220,7 +1981,6 @@
                   ((and (fx= c2 98) (equal op "l.bswap")) 16)
                   (t 0))))
       (xa-air-bsw-cand-insts insts (fx+ i 1) n (fxor m bit)))))
-
 ;; Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
 (def- xa-air-bsw-cand-blks ((blocks vec) (b i64) (nb i64) (m i64)) -> bool
   (cond
@@ -2228,7 +1988,6 @@
     ((fx>= b nb) nil)
     (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
          (xa-air-bsw-cand-blks blocks (fx+ b 1) nb (xa-air-bsw-cand-insts insts 0 (vec-len insts) m))))))
-
 ;; Scan one block's instructions for `xa-air-bsw-scan-blks`.
 (def- xa-air-bsw-scan-insts ((insts vec) (i i64) (n i64) defs has-cand)
   (if (fx>= i n)
@@ -2240,7 +1999,6 @@
         (if (null d) defs (put defs d ins))
         (or has-cand (and (not (null d))
                           (or (equal op "l.or") (equal op "l.xor") (equal op "l.trunc") (equal op "l.sar") (equal op "l.bswap"))))))))
-
 ;; Rewrite SWAR bswap32/bswap16 trees and narrow `(sar (shl (zext x) 3) 3)` / `(trunc (zext x))` round-trips in one block.
 (def- xa-air-bsw-rw-insts ((insts vec) (i i64) (n i64) defs valtbl (nid i64) sub acc chg)
   (if (fx>= i n)
@@ -2304,14 +2062,12 @@
         (t
          (xa-air-bsw-rw-insts insts (fx+ i 1) n (if (null d) defs (put defs d ins)) valtbl nid sub
            (cons ins acc) (or chg (not (eq ins ins0)))))))))
-
 ;; Add instructions in list `xs` into `defs` by their single destination name.
 (def- xa-air-bsw-put-list (xs defs)
   (if (null xs)
     defs
     (let ((d (xa-air-bsw-dst (car xs) nil)))
       (xa-air-bsw-put-list (cdr xs) (if (null d) defs (put defs d (car xs)))))))
-
 ;; Rewrite all blocks of `blocks` in order for `xa-air-opt-l-bswap-fn`.
 (def- xa-air-bsw-rw-blks ((blocks vec) (b i64) (nb i64) defs valtbl (nid i64) sub acc chg)
   (if (fx>= b nb)
@@ -2323,7 +2079,6 @@
            (bchg (or (nth 4 r) (not (eq tm tm0))))
            (nbk (if bchg (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni tm (xa-air-blk-attrs blk)) blk)))
       (xa-air-bsw-rw-blks blocks (fx+ b 1) nb (nth 1 r) valtbl (nth 2 r) (nth 3 r) (cons nbk acc) (or chg bchg)))))
-
 ;; Recognize tagged/untagged SWAR bswap32 and bswap16 byte-reversal trees into `l.bswap` and fold narrow round-trips.
 (def xa-air-opt-l-bswap-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
@@ -2340,37 +2095,29 @@
               (let* ((bv0 (xa-air-list-to-vec (nth 0 r)))
                      (bv (if (fx= (map-len (nth 1 r)) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb (nth 1 r) nil))))
                 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn bv))))))))))
-
 ;; Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
 (def xa-air-opt-dp-vol-put (vm k v)
   (put (if (null vm) (map) vm) k v))
-
 ;; Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
 (def xa-air-opt-dp-ov-get (inv vol k)
   (if (and (not (null vol)) (has vol k)) (get vol k) (get inv k)))
-
 ;; Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
 (def xa-air-opt-dp-ov-put-inv (inv vol k v)
   (cons (put inv k v) (if (and (not (null vol)) (has vol k)) (del vol k) vol)))
-
 ;; Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
 (def xa-air-opt-dp-ov-put-vol (inv vol k v)
   (cons inv (xa-air-opt-dp-vol-put vol k v)))
-
 ;; Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
 (def xa-air-opt-dp-ov-clear (ov)
   (if (null (cdr ov)) ov (cons (car ov) nil)))
-
 ;; True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
 (def- xa-air-opt-dp-add-inv-p (k)
   (and (stringp k) (fx>= (len k) 3) (or (string-eq-at k 0 "vl:") (string-eq-at k 0 "vb:"))))
-
 ;; Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
 (def xa-air-opt-dp-put-add-ov (inv vol k v)
   (if (xa-air-opt-dp-add-inv-p k)
     (xa-air-opt-dp-ov-put-inv inv vol k v)
     (xa-air-opt-dp-ov-put-vol inv vol k v)))
-
 ;; Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 (def xa-air-opt-dp-track-rel (d0 dty op args valtbl ptr-m)
   (let ((has-pm (fx> (map-len ptr-m) 0)))
@@ -2413,7 +2160,6 @@
                  (if (and (not (null ub8)) (< (/ d 8) (cdr ub8)))
                    (put p4 (cat "ub8v:" d0) (cons (car ub8) (- (cdr ub8) (/ d 8)))) p4)))))))
       (t ptr-m))))
-
 ;; True when `(l.ult a0 a1)` is mathematically guaranteed by dominating `ul:`/`um:` or derived-bound `ubv:`/`ub8v:` in `ptr-m`.
 (def xa-air-opt-dp-eval-rel-ult (a0 a1 ptr-m)
   (and (fx> (map-len ptr-m) 0) (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
@@ -2431,7 +2177,6 @@
                (and (not (null ak))
                     (let ((mk (get ptr-m (cat "um:" (cat (car ak) (cat ":" lb))))))
                       (and (numberp mk) (fx<= (cdr ak) mk)))))))))
-
 ;; ---- Generalized `val (fix)` Loop-Header Parameter Unboxing (`xa-air-opt-uiv2-fn`) ----
 
 ;; Collect all incoming `(pred-bid . arg-op)` edges targeting `(hname, pos)` across `blocks`.
@@ -2439,7 +2184,6 @@
   (if (fx>= b nb) acc
     (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (tas (if (null tm) nil (xa-air-term-args tm))))
       (xa-air-uiv2-edges blocks (fx+ b 1) nb hname pos (xa-air-uiv2-edges-ops tas b hname pos acc)))))
-
 ;; Appends `(b . arg)` entries from terminator operands `ops` targeting `(hname, pos)`.
 (def- xa-air-uiv2-edges-ops (ops (b i64) hname (pos i64) acc)
   (if (null ops) acc
@@ -2449,13 +2193,11 @@
                (xa-air-uiv2-edges-ops (cdr ops) b hname pos (if (fx< pos (xa-list-len ea)) (cons (cons b (nth pos ea)) acc) acc))))
             ((eq tg 'sw-arm) (xa-air-uiv2-edges-ops (cons (nth 2 op) (cdr ops)) b hname pos acc))
             (t (xa-air-uiv2-edges-ops (cdr ops) b hname pos acc))))))
-
 ;; True when `vbits` (result of `l.val.bits p`) feeds `l.sar 3`, `l.add`/`l.sub`, or signed/eq comparison in `bks`.
 (def- xa-air-uiv2-vbits-pays-p (vbits bks (blocks vec))
   (if (null bks) nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks (car bks)))))
       (if (xa-air-uiv2-vbits-pays-is iv 0 (vec-len iv) vbits) t (xa-air-uiv2-vbits-pays-p vbits (cdr bks) blocks)))))
-
 ;; Checks whether `vbits` feeds an untaggable shift, add/sub, or comparison inside instruction vector `iv`.
 (def- xa-air-uiv2-vbits-pays-is ((iv vec) (i i64) (n i64) vbits)
   (if (fx>= i n) nil
@@ -2467,7 +2209,6 @@
                          (and (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
                               (or (equal (nth 0 as) (xa-air-vop vbits)) (equal (nth 1 as) (xa-air-vop vbits))))))))
       (if hit t (xa-air-uiv2-vbits-pays-is iv (fx+ i 1) n vbits)))))
-
 ;; Check `p`'s uses across `blocks`: rejects hot-loop non-`l.val.bits` uses (except edges to `cand-pos-m` of `hname`).
 ;; Returns `(has-any-vbits . has-val-use-anywhere)` or nil.
 (def- xa-air-uiv2-chk-uses (p (hbid i64) hname (pos i64) body-set (blocks vec) (b i64) (nb i64) cand-pos-m has-vb any-val)
@@ -2480,7 +2221,6 @@
                (tr (xa-air-uiv2-chk-tm tas p hname pos in-lp cold-p cand-pos-m (cdr ir))))
           (if (null tr) nil
             (xa-air-uiv2-chk-uses p hbid hname pos body-set blocks (fx+ b 1) nb cand-pos-m (car ir) (cdr tr))))))))
-
 ;; Validates uses of `p` inside one block's instructions, rejecting hot-loop non-`l.val.bits` and pinned uses.
 (def- xa-air-uiv2-chk-is ((iv vec) (i i64) (n i64) p in-lp cold-p has-vb any-val)
   (if (fx>= i n) (cons has-vb any-val)
@@ -2491,7 +2231,6 @@
              (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p t any-val))
             ((and in-lp (not cold-p)) nil)
             (t (xa-air-uiv2-chk-is iv (fx+ i 1) n p in-lp cold-p has-vb t))))))
-
 ;; Validates uses of `p` inside one block's terminator, allowing self/partner header edges and exit uses.
 (def- xa-air-uiv2-chk-tm (ops p hname (pos i64) in-lp cold-p cand-pos-m any-val)
   (if (null ops) (cons t any-val)
@@ -2507,7 +2246,6 @@
             ((and (eq tg 'var) (equal (xa-air-v-op-arg1 op) p))
              (if (and in-lp (not cold-p)) nil (xa-air-uiv2-chk-tm (cdr ops) p hname pos in-lp cold-p cand-pos-m t)))
             (t (xa-air-uiv2-chk-tm (cdr ops) p hname pos in-lp cold-p cand-pos-m any-val))))))
-
 ;; Checks header-edge argument list `ea` for direct uses of `p` targeting non-candidate slots.
 (def- xa-air-uiv2-chk-bref (ea (j i64) p (pos i64) in-lp cold-p cand-pos-m any-val)
   (if (null ea)
@@ -2519,7 +2257,6 @@
         ((or (fx= j pos) (has cand-pos-m j)) (xa-air-uiv2-chk-bref (cdr ea) (fx+ j 1) p pos in-lp cold-p cand-pos-m any-val))
         ((and in-lp (not cold-p)) nil)
         (t (xa-air-uiv2-chk-bref (cdr ea) (fx+ j 1) p pos in-lp cold-p cand-pos-m t))))))
-
 ;; Tail-recursively returns true when operand list `ops` references SSA variable `v`.
 (def xa-air-uiv2-ops-has-p (ops v)
   (cond ((null ops) nil)
@@ -2527,13 +2264,11 @@
         ((eq (xa-air-v-op-tag (car ops)) 'blk-ref) (xa-air-uiv2-ops-has-p (xa-append-fast (xa-air-v-op-arg2 (car ops)) (cdr ops)) v))
         ((eq (xa-air-v-op-tag (car ops)) 'sw-arm) (xa-air-uiv2-ops-has-p (cons (nth 2 (car ops)) (cdr ops)) v))
         (t (xa-air-uiv2-ops-has-p (cdr ops) v))))
-
 ;; Extracts `(src-bid . arg[pos])` pairs from precomputed `xa-air-sroa-inc-src` edge list in O(deg_in).
 (def xa-air-sroa-inc-pos (es (pos i64) acc)
   (if (null es) acc
     (let ((e (car es)))
       (xa-air-sroa-inc-pos (cdr es) pos (if (fx< pos (xa-list-len (cdr e))) (cons (cons (car e) (nth pos (cdr e))) acc) acc)))))
-
 ;; Select all profitable `val (fix)` params of header `hbid` (recording proven `fit60` range flag in element 3).
 (def- xa-air-uiv2-pick-params (ps (j i64) (hbid i64) hname body-set all-ks blocks nb valtbl frefs cand-m inc-m acc)
   (if (null ps) (reverse acc)
@@ -2549,17 +2284,14 @@
            (f60 (and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743))))
       (xa-air-uiv2-pick-params (cdr ps) (fx+ j 1) hbid hname body-set all-ks blocks nb valtbl frefs cand-m inc-m
         (if pays (cons (list j pn (cdr ur) f60) acc) acc)))))
-
 ;; Returns true when every incoming edge argument in `eds` is a `'var` operand.
 (def- xa-air-uiv2-eds-vars-p (eds)
   (cond ((null eds) t) ((not (eq (xa-air-v-op-tag (cdr (car eds))) 'var)) nil) (t (xa-air-uiv2-eds-vars-p (cdr eds)))))
-
 ;; Finds the first `(l.val.bits p)` destination name across blocks `bks`.
 (def- xa-air-uiv2-find-vbits-body (bks (blocks vec) p)
   (if (null bks) nil
     (let* ((iv (xa-air-blk-insts (vec-ref blocks (car bks)))) (r (xa-air-uiv-find-vbits iv 0 (vec-len iv) p)))
       (if (not (null r)) r (xa-air-uiv2-find-vbits-body (cdr bks) blocks p)))))
-
 ;; Collects parameter slot indices of eligible `val (fix)` header params not referenced in facts.
 (def- xa-air-uiv2-cand-pos (ps (j i64) frefs valtbl m)
   (if (null ps) m
@@ -2567,7 +2299,6 @@
            (ok (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
                     (not (has frefs pn)) (not (has valtbl (cat "uiv2_" pn))) (not (has valtbl (cat "uiv2s_" pn))))))
       (xa-air-uiv2-cand-pos (cdr ps) (fx+ j 1) frefs valtbl (if ok (put m j t) m)))))
-
 ;; Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 (def- xa-air-uiv2-rw-edges ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom (tid i64) add-m tm-m)
   (if (fx>= b nb) (list add-m tm-m tid)
@@ -2577,14 +2308,12 @@
           (xa-air-uiv2-rw-edges blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom (nth 2 r)
             (if (null (nth 1 r)) add-m (put add-m b (reverse (nth 1 r))))
             (if (nth 3 r) (put tm-m b (xa-air-mk-term (xa-air-term-op tm) (nth 0 r) (xa-air-term-src tm) (xa-air-term-attrs tm))) tm-m)))))))
-
 ;; Rewrites one `blk-ref` targeting `hname`, emitting edge untag instructions into `adds`.
 (def- xa-air-uiv2-rw-bref (op (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) adds)
   (if (and (eq (xa-air-v-op-tag op) 'blk-ref) (equal (str (xa-air-v-op-arg1 op)) hname))
     (let ((r (xa-air-uiv2-rw-ea (xa-air-v-op-arg2 op) 0 b sel-pos sel-nm valtbl blocks idom tid nil adds)))
       (list (xa-air-bref (xa-air-v-op-arg1 op) (nth 0 r)) (nth 1 r) (nth 2 r) t))
     (list op adds tid nil)))
-
 ;; Rewrites all `blk-ref` and `sw-arm` terminator operands targeting `hname` for block `b`.
 (def- xa-air-uiv2-rw-tops (ops (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) acc adds chg)
   (if (null ops) (list (reverse acc) adds tid chg)
@@ -2598,7 +2327,6 @@
                (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r)
                  (cons (list 'sw-arm (nth 1 op) (nth 0 r)) acc) (nth 1 r) (or chg (nth 3 r)))))
             (t (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid (cons op acc) adds chg))))))
-
 ;; Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 (def- xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) acc adds)
   (if (null ea) (list (reverse acc) adds tid)
@@ -2625,7 +2353,6 @@
                         (i2 (xa-air-mk-i2 un "i64" "l.sar" (xa-air-vop bn) '(imm-i 3))))
                    (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2)
                      (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds)))))))))))))
-
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
 ;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), and hoist invariant `l.val.bits(fix)` in `H`.
 (def- xa-air-uiv2-apply-hdr (fn (blocks vec) (hbid i64) hname body-ks sel valtbl idom f60-m)
@@ -2652,7 +2379,6 @@
          (bv0 (car br)) (sub (cdr br))
          (bv (if (fx= (map-len sub) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb sub nil))))
     (cons (xa-air-opt-rebuild-fn-bi fn bv (xa-air-fn-blkidx fn)) f60-1)))
-
 ;; Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 (def- xa-air-uiv2-hoist-inv-fix ((iv vec) (i i64) (n i64) (pre-b i64) (hbid i64) valtbl idom shl-by-p fix-ops (tid i64) adds sub qseen)
   (if (fx>= i n) (list adds sub qseen tid)
@@ -2677,7 +2403,6 @@
                        (i3 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3))))
                   (xa-air-uiv2-hoist-inv-fix iv (fx+ i 1) n pre-b hbid valtbl idom shl-by-p fix-ops (cdr f3)
                     (cons i3 (cons i2 (cons i1 adds))) (put sub dn (xa-air-vop sn)) (put qseen qn sn)))))))))))
-
 ;; Builds parameter-rewrite tables, header `l.shl` pre-instructions, and proven `fit60` seeds for `sel`.
 (def- xa-air-uiv2-build-sel (sel pos-m nm-m shl-m prep f60-m)
   (if (null sel) (list pos-m nm-m shl-m (reverse prep) f60-m)
@@ -2686,13 +2411,11 @@
            (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3))))
       (xa-air-uiv2-build-sel (cdr sel) (put pos-m pos (cons pn un)) (put nm-m pn un) (put shl-m pn sn) (cons i1 prep)
         (if is60 (put f60-m un t) f60-m)))))
-
 ;; Replaces selected `val (fix)` parameters in header parameter list `ps` with unboxed `i64` params.
 (def- xa-air-uiv2-rw-ps (ps (j i64) sel-pos acc)
   (if (null ps) (reverse acc)
     (let ((sp (get sel-pos j)))
       (xa-air-uiv2-rw-ps (cdr ps) (fx+ j 1) sel-pos (cons (if (null sp) (car ps) (list (cdr sp) "i64" nil)) acc)))))
-
 ;; Insert `adds` at end of `insts`, keeping any trailing `b1` compare at the very end for x86-64 `cmp; jcc` fusion.
 (def- xa-air-uiv2-append-adds (insts adds)
   (if (or (null adds) (null insts)) (xa-append-fast insts adds)
@@ -2700,7 +2423,6 @@
       (if (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "b1"))
         (xa-append-fast (reverse (cdr rev)) (xa-append-fast adds (list last)))
         (xa-append-fast insts adds)))))
-
 ;; Materialize `(l.fix.word (l.shl uiv2_p 3))` locally at the top of an exit/cold block `b` for each unboxed `p` used there.
 (def- xa-air-uiv2-blk-mat (pks sel-nm insts tm valtbl (tid i64) prep lsub)
   (if (null pks) (list (reverse prep) lsub tid)
@@ -2713,17 +2435,14 @@
                (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3)))
                (i2 (xa-air-mk-inst (list (list vn "val")) "l.fix.word" (list (xa-air-vop sn)) nil nil (list (list "tag0" t)))))
           (xa-air-uiv2-blk-mat (cdr pks) sel-nm insts tm valtbl (cdr f2) (cons i2 (cons i1 prep)) (put lsub pn (xa-air-vop vn))))))))
-
 ;; Returns true when any instruction in list `insts` references SSA variable `v`.
 (def- xa-air-uiv2-ilist-has-p (insts v)
   (cond ((null insts) nil)
         ((xa-air-uiv2-ops-has-p (xa-air-inst-args (car insts)) v) t)
         (t (xa-air-uiv2-ilist-has-p (cdr insts) v))))
-
 ;; Applies local substitution map `lsub` to every instruction in list `insts`.
 (def- xa-air-uiv2-subst-ilist (insts lsub acc)
   (if (null insts) (reverse acc) (xa-air-uiv2-subst-ilist (cdr insts) lsub (cons (xa-air-opt-subst-inst (car insts) lsub) acc))))
-
 ;; Rewrites all blocks with unboxed header params, stripped `l.val.bits`, edge adds, and exit re-tags.
 (def- xa-air-uiv2-rw-blks ((blocks vec) (b i64) (nb i64) (hbid i64) sel-pos sel-nm shl-by-p prep add-m tm-m valtbl (tid i64) sub acc)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) sub)
@@ -2741,7 +2460,6 @@
            (nbp (if (fx= b hbid) (xa-air-uiv2-rw-ps (xa-air-blk-params blk) 0 sel-pos nil) (xa-air-blk-params blk))))
       (xa-air-uiv2-rw-blks blocks (fx+ b 1) nb hbid sel-pos sel-nm shl-by-p prep add-m tm-m valtbl tid1 sub1
         (cons (xa-air-mk-blk b (xa-air-blk-name blk) nbp (xa-air-list-to-vec insts2) ntm (xa-air-blk-attrs blk)) acc)))))
-
 ;; Drops `(l.val.bits p)` instructions for unboxed params and records their replacements in `sub`.
 (def- xa-air-uiv2-strip-vbits ((iv vec) (i i64) (n i64) shl-by-p sub acc)
   (if (fx>= i n) (cons (reverse acc) sub)
@@ -2753,7 +2471,6 @@
       (cond ((not (null hit)) (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p (put sub dn (xa-air-vop hit)) acc))
             ((and (not (null dn)) (has sub dn)) (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p sub acc))
             (t (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p sub (cons ins acc)))))))
-
 ;; Check whether a non-loop join block param `p` (`val`) has ALL incoming edges from `(l.fix.word w)` dominating each pred
 ;; and ALL uses across `fn` strictly `(l.val.bits p)` (proving `p` is `fix` even when `bw` omitted `(facts fix)`).
 (def- xa-air-uiv2-join-eds-fw-p (eds blocks valtbl idom)
@@ -2761,7 +2478,6 @@
         ((not (eq (xa-air-v-op-tag (cdr (car eds))) 'var)) nil)
         ((null (xa-air-uiv2-fixword-src (xa-air-v-op-arg1 (cdr (car eds))) (car (car eds)) valtbl blocks idom)) nil)
         (t (xa-air-uiv2-join-eds-fw-p (cdr eds) blocks valtbl idom))))
-
 ;; Picks non-loop `val` join parameters fed strictly by `l.fix.word` and consumed strictly by `l.val.bits`.
 (def- xa-air-uiv2-pick-join (ps (j i64) (jbid i64) jname all-ks blocks nb valtbl idom frefs inc-m acc)
   (if (null ps) (reverse acc)
@@ -2775,7 +2491,6 @@
            (ok2 (and (pairp ur) (car ur) (not (cdr ur)))))
       (xa-air-uiv2-pick-join (cdr ps) (fx+ j 1) jbid jname all-ks blocks nb valtbl idom frefs inc-m
         (if ok2 (cons (list j pn nil nil) acc) acc)))))
-
 ;; True when any non-cold block in `bks` contains a GC-capable call (skip `uiv2` when a hot call forces raw-`i64` spills).
 (def- xa-air-uiv2-body-hot-gc-p (bks (blocks vec))
   (if (null bks) nil
@@ -2783,7 +2498,6 @@
            (cold (or (xa-air-v-has-attr-p ba "cold") (xa-air-v-has-attr-p ba "pwf-cold")))
            (iv (xa-air-blk-insts blk)))
       (if (and (not cold) (xa-air-uiv2-iv-gc-p iv 0 (vec-len iv))) t (xa-air-uiv2-body-hot-gc-p (cdr bks) blocks)))))
-
 ;; Scans one block's instructions for any GC-capable call (`call`, `call.u`, `call.clo`, or GC `call.rt`; excludes `nogc` and `rt_w1d_vec_writable`).
 (def- xa-air-uiv2-iv-gc-p ((iv vec) (i i64) (n i64))
   (if (fx>= i n) nil
@@ -2795,7 +2509,6 @@
                              (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                                   (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable"))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
-
 ;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
 (def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) valtbl frefs cm (only-pos i64) inc-m)
   (if (fx= (map-len cm) 0) nil
@@ -2803,7 +2516,6 @@
            (cm1 (xa-air-uiv2-sel-pos-set sel (map))))
       (if (or (null sel) (fx= (map-len cm1) (map-len cm))) sel
         (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb valtbl frefs cm1 only-pos inc-m)))))
-
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
 (def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom be-m valtbl frefs inst-tgts (only-pos i64) f60-m inc-m)
   (if (null rpo)
@@ -2831,16 +2543,13 @@
            (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom be-m valtbl frefs inst-tgts only-pos f60-m inc-m)
              (xa-air-uiv2-apply-hdr fn blocks h bn nil sel valtbl idom f60-m))))
         (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom be-m valtbl frefs inst-tgts only-pos f60-m inc-m))))))
-
 ;; Filters selected parameter list `sel` to a single slot `only-pos` when non-negative.
 (def- xa-air-uiv2-filter-pos (sel (only-pos i64))
   (cond ((fx< only-pos 0) sel) ((null sel) nil)
         ((fx= (nth 0 (car sel)) only-pos) (list (car sel)))
         (t (xa-air-uiv2-filter-pos (cdr sel) only-pos))))
-
 ;; Builds a slot-index set from selected parameter tuples `sel`.
 (def- xa-air-uiv2-sel-pos-set (sel m) (if (null sel) m (xa-air-uiv2-sel-pos-set (cdr sel) (put m (nth 0 (car sel)) t))))
-
 ;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, accumulating `f60-m`.
 (def- xa-air-uiv2-rounds (fn (rem i64) (only-pos i64) f60-m)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
@@ -2857,15 +2566,12 @@
                  (inc-m (xa-air-sroa-inc-src blocks 0 nb (map)))
                  (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom be-m (xa-air-fn-valtbl fn) frefs it only-pos f60-m inc-m)))
             (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds (car hit) (fx- rem 1) only-pos (cdr hit)))))))))
-
 ;; Generalized `-O2` `val (fix)` loop-header + fixnum-join unboxing returning `(new-fn . f60-seed)`.
 (def xa-air-opt-uiv2-fn-ex (fn) (xa-air-uiv2-rounds fn 10 -1 (map)))
 ;; Unboxes a single `val (fix)` loop-header parameter slot `pos`, returning `(new-fn . f60-seed)`.
 (def xa-air-opt-uiv2-one-fn-ex (fn (pos i64) f60-m) (xa-air-uiv2-rounds fn 1 pos f60-m))
-
 ;; Record `vn -> root` for every `vn` in `ks` into `rm`.
 (def- xa-air-r8-fill-rm (ks root rm) (if (null ks) rm (xa-air-r8-fill-rm (cdr ks) root (put rm (car ks) root))))
-
 ;; Build `var -> entry-root` across fixed-length packed-vector entry params of `blks[0]` using shared `prep`.
 (def- xa-air-r8-build-rm (ps (idx i64) (blks vec) (nb i64) self lpres in-m prep rm)
   (if (null ps) rm
@@ -2875,7 +2581,6 @@
         (let* ((cm (if ok (xa-air-r8-gfp-loop (nth 0 pr) (nth 1 pr) (nth 3 pr) (put (nth 2 pr) pn t) idx 32) nil))
                (rm1 (if (and (not (null cm)) (fx> (map-len cm) 1)) (xa-air-r8-fill-rm (map-keys cm) pn rm) rm)))
           (xa-air-r8-build-rm (cdr ps) (fx+ idx 1) blks nb self lpres in-m pr rm1))))))
-
 ;; Count `(l.load i64 v 3)` occurrences per root `R` (`rm[v] == R`) and track derived (`v != R`) roots.
 (def- xa-air-r8-lrcse-cnt-blks ((blks vec) (b i64) (nb i64) (i i64) rm cnt-m drv-m)
   (if (fx>= b nb) (cons cnt-m drv-m)
@@ -2885,7 +2590,6 @@
           (xa-air-r8-lrcse-cnt-blks blks b nb (fx+ i 1) rm
             (if (null r) cnt-m (put cnt-m r (fx+ (if (has cnt-m r) (get cnt-m r) 0) 1)))
             (if (and (not (null r)) (not (equal v r))) (put drv-m r t) drv-m)))))))
-
 ;; Build hoisted entry-block `(l.load i64 R 3)` insts for roots `R` with >= 2 loads or >= 1 derived-var load.
 (def- xa-air-r8-lrcse-mk-hoist (ks cnt-m drv-m vt (id i64) lvar-m ins-acc)
   (if (null ks) (cons lvar-m (reverse ins-acc))
@@ -2895,7 +2599,6 @@
         (let* ((fr (xa-air-opt-fresh-var "_r8len_" id vt)) (vn (car fr))
                (li (xa-air-r8-mk vn "i64" "l.load" (list '(imm-type "i64") (xa-air-vop r) '(imm-i 3)))))
           (xa-air-r8-lrcse-mk-hoist (cdr ks) cnt-m drv-m vt (cdr fr) (put lvar-m r vn) (cons li ins-acc)))))))
-
 ;; Drop replaced `(l.load i64 v 3)` insts in `iv` and collect `dst -> (var hoisted-len)` into `sub-m`.
 (def- xa-air-r8-lrcse-drop-iv ((iv vec) (i i64) (n i64) rm lvar-m sub-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) sub-m chg)
@@ -2904,7 +2607,6 @@
       (if (null lv)
         (xa-air-r8-lrcse-drop-iv iv (fx+ i 1) n rm lvar-m sub-m (cons ins acc) chg)
         (xa-air-r8-lrcse-drop-iv iv (fx+ i 1) n rm lvar-m (put sub-m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (xa-air-vop lv)) acc t)))))
-
 ;; Apply `xa-air-r8-lrcse-drop-iv` across all blocks and prepend hoisted `h-ins` into block 0.
 (def- xa-air-r8-lrcse-drop-blks ((blks vec) (b i64) (nb i64) rm lvar-m h-ins sub-m acc chg)
   (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) sub-m chg)
@@ -2914,27 +2616,23 @@
            (nbk (if (or (fx= b 0) (nth 2 r))
                   (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-air-r8-lrcse-drop-blks blks (fx+ b 1) nb rm lvar-m h-ins (nth 1 r) (cons nbk acc) (or chg (nth 2 r))))))
-
 ;; Count `(l.load i64 _ 3)` instructions in `iv[i..n)`, stopping at 2.
 (def- xa-air-r8-cnt-load3-iv ((iv vec) (i i64) (n i64) (c i64)) -> i64
   (if (or (fx>= i n) (fx>= c 2)) c
     (let* ((ins (vec-ref iv i)) (op (xa-air-r8-opstr ins)))
       (xa-air-r8-cnt-load3-iv iv (fx+ i 1) n
         (if (and (equal op "l.load") (let ((as (xa-air-inst-args ins))) (and (fx= (xa-list-len as) 3) (equal (nth 2 as) '(imm-i 3))))) (fx+ c 1) c)))))
-
 ;; Count `(l.load i64 _ 3)` instructions across `blks[b..nb)`, stopping at 2.
 (def xa-air-r8-cnt-load3 ((blks vec) (b i64) (nb i64) (c i64)) -> i64
   (if (or (fx>= b nb) (fx>= c 2)) c
     (let ((iv (xa-air-blk-insts (vec-ref blks b))))
       (xa-air-r8-cnt-load3 blks (fx+ b 1) nb (xa-air-r8-cnt-load3-iv iv 0 (vec-len iv) c)))))
-
 ;; Zero-alloc entry-param check: true when any param in `ps` carries a fixed-length packed-vector kind fact.
 (def- xa-air-r8-any-fixed-pvec-p (ps) -> bool
   (cond
     ((null ps) nil)
     ((xa-air-r8-fixed-pvec-p (xa-air-v-param-facts (car ps))) t)
     (t (xa-air-r8-any-fixed-pvec-p (cdr ps)))))
-
 ;; Hoist repeated fixed-length packed-vector length loads (`>= 2` sharing entry root `R`) into block 0 and CSE derived loads.
 (def xa-air-r8-len-root-cse-fn (fn lpres)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
@@ -2955,7 +2653,6 @@
                 (if (or (not (nth 2 dr)) (not (xa-air-r2u-facts-clean-p fn blks sm))) fn
                   (xa-air-opt-l-cfg-dce (xa-air-opt-l-dom-prop-fn
                     (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (nth 0 dr) 0 nb sm nil)))))))))))))
-
 ;; Find the unique non-cold `l.storex` in `bids` when `xa-air-opt-lv-find-storex` saw a cold recheck store.
 (def xa-air-opt-lv-find-hot-storex (bids blocks found)
   (if (null bids) found
@@ -2964,7 +2661,6 @@
         (xa-air-opt-lv-find-hot-storex (cdr bids) blocks found)
         (let ((r (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) (car bids) found)))
           (if (eq r 'many) nil (xa-air-opt-lv-find-hot-storex (cdr bids) blocks r)))))))
-
 ;; True when every non-header exit of `bids` leaves only from `dead` to a cold `trap`/`unreachable` block, and `st`
 ;; is the unique `l.storex` outside `dead`.
 (def xa-air-opt-lv-cold-map-ok-p (bids h body sbid dead blocks blkidx)
@@ -2974,7 +2670,6 @@
                       (null (xa-air-opt-lv-find-storex-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) b nil))))
            (ex-ok (or (fx= b h) (xa-air-opt-lv-cold-refs-ok-p (xa-air-opt-loop-blk-refs blk) in-d body blocks blkidx))))
       (if (and st-ok ex-ok) (xa-air-opt-lv-cold-map-ok-p (cdr bids) h body sbid dead blocks blkidx) nil))))
-
 ;; Helper: verify targets of block refs (`in-d = nil` requires in-body; `in-d = t` allows cold `trap`/`unreachable`).
 (def- xa-air-opt-lv-cold-refs-ok-p (refs in-d body blocks blkidx)
   (if (null refs) t
