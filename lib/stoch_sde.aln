@@ -914,7 +914,7 @@
                 (if (u64< (u64-shl (u64 nu53) 11) (bytes-u64-at tab no))
                   (zig-split-hi16 xn0 xn1 xn2 xn3 (zig-bounce! (f64-vec-set zb p (f64* (f64 nu53) (bytes-f64-at tab (fx+ no 8)))) poff np zlo0 zlo1 zlo2 zlo3 zhi16))
                   (zig-split-hi16 xn0 xn1 xn2 xn3 (zig-wedge-cold! zb poff p np ni (fxand (fxshr xlo9 8) 1) nu53 nil zlo0 zlo1 zlo2 zlo3 zhi16))))))))))
-  ;; 100%-tail-call direct-register Ziggurat wedge with cancelled-y0 squeeze and deterministic <=4-wedge Wasm32 stack cap.
+  ;; 100%-tail-call direct-register Ziggurat wedge with cancelled-y0 squeeze and deterministic <=32-wedge Wasm32 stack cap.
   (defmacro zig-wedge-body (leaf st poff)
     `(let* ((pk (u64->fx oh)) (of (fxand pk 8191)) (h (fxshr pk 13)) (zi (fxand (fxshr of 4) 255)) (tab (zig-tab))
             (cnt (f64+ (f64-vec-ref zb ,(fx+ poff 6)) 1.0)))
@@ -931,18 +931,18 @@
                    ((f64< uy (f64- (f64* y0 d) 1.0e-9))
                     (let (((z2 !f64-vec) (f64-vec-set zb p x)))
                       (zig-split-hi16 d0 d1 d2 d3
-                        (if (f64> cnt 3.5) (zig-bounce! z2 ,poff (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16) (,leaf (f64-vec-set z2 ,(fx+ poff 6) cnt) (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16)))))
+                        (if (f64> cnt 31.5) (zig-bounce! z2 ,poff (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16) (,leaf (f64-vec-set z2 ,(fx+ poff 6) cnt) (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16)))))
                    ((and (f64< d 0.78) (f64> uy (f64+ (f64* y0 (f64+ d (f64* 0.66 (f64* d d)))) 1.0e-9)))
                     (let* ((wd (u64* (u64-rotl (u64* d1 5) 7) 9)) (no (u64-and (u64-shl wd 4) 8176)))
                       (xoshiro-step4 d0 d1 d2 d3
                         (if (and (fixnump no) (u64< wd (bytes-u64-at tab no)))
                           (let (((z2 !f64-vec) (f64-vec-set zb p (f64* (f64 (u64->fx (u64-shr wd 11))) (bytes-f64-at tab (fx+ no 8))))))
                             (zig-split-hi16 xn0 xn1 xn2 xn3
-                              (if (f64> cnt 3.5) (zig-bounce! z2 ,poff (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16) (,leaf (f64-vec-set z2 ,(fx+ poff 6) cnt) (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16))))
+                              (if (f64> cnt 31.5) (zig-bounce! z2 ,poff (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16) (,leaf (f64-vec-set z2 ,(fx+ poff 6) cnt) (fx+ p ,st) zlo0 zlo1 zlo2 zlo3 zhi16))))
                           (let ((n9 (u64->fx (u64-and wd 511))))
                             (zig-split-hi16 xn0 xn1 xn2 xn3 (zig-wedge-cold! zb ,poff p (fx+ p ,st) (fxand n9 255) (fxand (fxshr n9 8) 1) (u64->fx (u64-shr wd 11)) nil zlo0 zlo1 zlo2 zlo3 zhi16)))))))
                    (t (zig-split-hi16 d0 d1 d2 d3 (zig-wedge-exp! zb ,poff p (fx+ p ,st) x (f64+ y0 uy) zlo0 zlo1 zlo2 zlo3 zhi16)))))))))))
-  ;; Single-latch 2x-unrolled Loop-BCE Ziggurat fill: single shl $4/draw, ki<<11 cmp, direct register tail-call to wedge.
+  ;; Single-latch 2x-unrolled Loop-BCE Ziggurat fill: u64-typed hi16=(u64 0) folds zig-join-hi16 out of the peeled hot loop.
   (defmacro zig-hi16-body (self wedge st end-c poff)
     `(zig-join-hi16 s0 s1 s2 s3 hi16 zr0 zr1 zr2 zr3
        (if (fx>= i ,(fx- end-c st)) (zig-call-bounce zb ,poff i zr0 zr1 zr2 zr3)
@@ -954,10 +954,10 @@
                    (if (and (fixnump o1) (u64< w1 (bytes-u64-at tab o1)))
                      (xoshiro-step4 a0 a1 a2 a3
                        (let (((zb1 !f64-vec) (f64-vec-set zb0 (fx+ i ,st) (f64* (f64 (u64-shr w1 11)) (bytes-f64-at tab (fx+ o1 8))))))
-                         (,self zb1 (fx+ i ,(fx* 2 st)) xn0 xn1 xn2 xn3 0)))
+                         (,self zb1 (fx+ i ,(fx* 2 st)) xn0 xn1 xn2 xn3 (u64 0))))
                      (zig-call-wedge ,wedge zb0 (fx+ i ,st) o1 w1 a0 a1 a2 a3)))))
              (zig-call-wedge ,wedge zb i o0 w0 zr0 zr1 zr2 zr3))))))
-  ;; O(1)-stack trampoline resuming leaf after cold wedges or <=4-wedge Wasm32 depth bounces.
+  ;; O(1)-stack trampoline resuming leaf after cold wedges or <=32-wedge Wasm32 depth bounces.
   (defmacro zig-lane-body (self leaf st end-c poff)
     `(let* (((z1 !f64-vec) (,leaf zb i s0 s1 s2 s3 hi16)) (p (u64->fx (u64-and (f64->bits (f64-vec-ref z1 ,(fx+ poff 5))) 1073741823))))
        (cond ((fx>= p ,end-c) z1) ((fx>= p ,(fx- end-c st)) (zig-zb-any! z1 p ,poff))
@@ -965,19 +965,19 @@
   ;; Stride-132 (sde4d) 100%-tail-call direct-register Ziggurat wedge handler.
   (def- zig-wedge-s132 ((zb !f64-vec) (p i64) (oh int) (u0 int) (s0 int) (s1 int) (s2 int) (s3 int)) -> !f64-vec (zig-wedge-body zig-hi16-s132 132 106240))
   ;; Stride-132 (sde4d) 2x-unrolled single-latch Loop-BCE Ziggurat fill.
-  (def- zig-hi16-s132 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 i64)) -> !f64-vec (zig-hi16-body zig-hi16-s132 zig-wedge-s132 132 105600 106240))
+  (def- zig-hi16-s132 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 int)) -> !f64-vec (zig-hi16-body zig-hi16-s132 zig-wedge-s132 132 105600 106240))
   ;; Stride-132 (sde4d) O(1)-stack Ziggurat lane trampoline.
   (def- zig-lane-s132 ((zb !f64-vec) (i i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (hi16 i64)) -> !f64-vec (zig-lane-body zig-lane-s132 zig-hi16-s132 132 105600 106240))
   ;; Stride-68 (oufpt) 100%-tail-call direct-register Ziggurat wedge handler.
   (def- zig-wedge-s68 ((zb !f64-vec) (p i64) (oh int) (u0 int) (s0 int) (s1 int) (s2 int) (s3 int)) -> !f64-vec (zig-wedge-body zig-hi16-s68 68 13920))
   ;; Stride-68 (oufpt) 2x-unrolled single-latch Loop-BCE Ziggurat fill.
-  (def- zig-hi16-s68 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 i64)) -> !f64-vec (zig-hi16-body zig-hi16-s68 zig-wedge-s68 68 13600 13920))
+  (def- zig-hi16-s68 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 int)) -> !f64-vec (zig-hi16-body zig-hi16-s68 zig-wedge-s68 68 13600 13920))
   ;; Stride-68 (oufpt) O(1)-stack Ziggurat lane trampoline.
   (def- zig-lane-s68 ((zb !f64-vec) (i i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (hi16 i64)) -> !f64-vec (zig-lane-body zig-lane-s68 zig-hi16-s68 68 13600 13920))
   ;; Stride-1 (general 1024-draw) 100%-tail-call direct-register Ziggurat wedge handler.
   (def- zig-wedge-1024 ((zb !f64-vec) (p i64) (oh int) (u0 int) (s0 int) (s1 int) (s2 int) (s3 int)) -> !f64-vec (zig-wedge-body zig-hi16-1024 1 1024))
   ;; Stride-1 (general 1024-draw) 2x-unrolled single-latch Loop-BCE Ziggurat fill.
-  (def- zig-hi16-1024 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 i64)) -> !f64-vec (zig-hi16-body zig-hi16-1024 zig-wedge-1024 1 1024 1024))
+  (def- zig-hi16-1024 ((zb !f64-vec) (i i64) (s0 int) (s1 int) (s2 int) (s3 int) (hi16 int)) -> !f64-vec (zig-hi16-body zig-hi16-1024 zig-wedge-1024 1 1024 1024))
   ;; Complete stride-1 lane fill driver resuming zig-hi16-1024 across cold wedges and depth bounces (O(1) Wasm32 stack).
   (def- zig-lane-1024 ((zb !f64-vec) (i i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (hi16 i64)) -> !f64-vec (zig-lane-body zig-lane-1024 zig-hi16-1024 1 1024 1024))
   ;; Zero-alloc parity-safe entry for stride-1 zig-lane-1024 (reads parked state at zb[1024..1028]).
