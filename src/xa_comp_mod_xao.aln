@@ -1576,7 +1576,8 @@
                          (and (equal mh "__xa_xif_feat")
                               (or (equal (cdr m) (list "t15"))
                                   (equal (cdr m) (list "t18"))
-                                  (equal (cdr m) (list "t21")))))))))))
+                                  (equal (cdr m) (list "t21"))
+                                  (equal (cdr m) (list "otel")))))))))))
 
 ;; Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
 (def- xa-xao-chk-ifitems-grp (xs in-grp grp-id grp-t21 seen-pre)

@@ -842,8 +842,9 @@
               (list (vec 'base compiler-bin std-entry "_stdlib" cache-dir std-x2 500000 secret tc-mode))
               nil))
        (base-jobs (if rt-seq-job (cons rt-seq-job bj0) bj0))
+       (otel-if-p (fx>= (string-find tc-mode "+otel" 0) 0))
        (bind (xif-jobs xif-xps)
-         (xal-xif-collect-loop-with user-paths eff-paths hashes sizes 0 comp-key cache-dir compiler-bin secret eff-src-map nil nil))
+         (xal-xif-collect-loop-with user-paths eff-paths hashes sizes 0 comp-key cache-dir compiler-bin secret eff-src-map nil nil otel-if-p))
        (fail-if (xal-run-compile-jobs (append base-jobs xif-jobs) nw))
        ;; Load stdlib (reusing already-authenticated bytes on hit) and XIF1 interfaces
        (std-raw (if (and include-stdlib (null std-raw0)) (xal-read-authentic secret std-x2) std-raw0))
@@ -874,9 +875,9 @@
                      (xal-xif-trait-collide-check-with imap0 sums n-u user-paths mowners iowners sowners))
                    nil)))
        (bind-ok (imap rerr)
-         (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
+         (xal-xif-refine-otel imap0 (xal-xif-context imap0 n-user (map))
            sums user-paths eff-paths hashes sizes comp-key cache-dir
-           compiler-bin secret eff-src-map nw))
+           compiler-bin secret eff-src-map nw otel-if-p))
        (sovr (xal-stdlib-overrides sums gmap0 (map)))
        (ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-sig-stdlib-overrides 0 n-user imap gmap0 sovr))
                (xal-dbase-pins imap0 n-user)))

@@ -394,11 +394,15 @@
       (progn
         (bytes-write-file source src-tmp 420)
         (if items (bytes-write-file items itm-tmp 420) nil)
-        (let* ((argv (if items
-                       (list comp "--call" (xal-xme-call-fn "xa-xao-iface-with" src-path)
-                             "--aln-file-arg" src-tmp "--aln-file-arg" itm-tmp "--raw" "--out" out-tmp)
-                       (list comp "--call" (xal-xme-call-fn "xa-xao-iface" src-path)
-                             "--aln-file-arg" src-tmp "--raw" "--out" out-tmp)))
+        (let* ((otel-p (not (null (vec-get-or meta 4 nil))))
+               (otel-args (if otel-p (list "--otel") nil))
+               (argv (if items
+                       (append (list comp) otel-args
+                         (list "--call" (xal-xme-call-fn "xa-xao-iface-with" src-path)
+                               "--aln-file-arg" src-tmp "--aln-file-arg" itm-tmp "--raw" "--out" out-tmp))
+                       (append (list comp) otel-args
+                         (list "--call" (xal-xme-call-fn "xa-xao-iface" src-path)
+                               "--aln-file-arg" src-tmp "--raw" "--out" out-tmp))))
                (res (sys-exec argv ""))
                (rc (car res)))
           (sys-unlink src-tmp)
