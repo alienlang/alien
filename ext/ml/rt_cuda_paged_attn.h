@@ -174,9 +174,9 @@ static const char RT_CUDA_PAGED_ATTN_PTX[] =
     ")\n.maxntid 256, 1, 1\n{\n"                                                                   \
     "  .shared .align 16 .b8 sm_w[4096]; .shared .align 16 .b8 sm_red[64]; .shared .align 16 .b8 sm_part[4096];\n" \
     "  .reg .pred %p<4>; .reg .b16 %hs0, %hs1, %hs2, %hs3;\n"                                      \
-    "  .reg .u32 %hqi, %bi, %t, %lane, %wid, %D, %Dq, %np, %pb, %mbps, %hqn, %ctx, %vp, %row, %base;\n" \
+    "  .reg .u32 %hqi, %bi, %t, %lane, %wid, %D, %Dq, %np, %pb, %mbps, %hqn, %ctx, %vp, %row;\n"     \
     "  .reg .u32 %p, %s, %S, %dq, %d, %sa, %t0, %t1, %ws;\n"                                       \
-    "  .reg .u64 %rdo, %rdt, %rdm, %rdl, %rdc, %ra, %rb, %rstep;\n"                                \
+    "  .reg .u64 %rdo, %rdt, %rdm, %rdl, %rdc, %ra, %rb, %rstep, %rdbase;\n"                       \
     "  .reg .f32 %M, %x, %y, %xm, %xl, %w, %Ls, %L, %invL;\n"                                     \
     "  .reg .f32 %a0, %a1, %a2, %a3, %v0, %v1, %v2, %v3, %u0, %u1, %u2, %u3, %w0, %w1;\n"          \
     "  ld.param.u64 %rdo, [p_out]; ld.param.u64 %rdt, [p_tmp]; ld.param.u64 %rdm, [p_mp];\n"       \
@@ -190,8 +190,8 @@ static const char RT_CUDA_PAGED_ATTN_PTX[] =
     "  add.s32 %ctx, %ctx, 15; shr.s32 %ctx, %ctx, 4;\n"                                           \
     "  add.u32 %vp, %ctx, %pb; sub.u32 %vp, %vp, 1; div.u32 %vp, %vp, %pb;\n"                      \
     "  setp.le.u32 %p0, %vp, 1; @%p0 bra L_END;\n"                                                 \
-    "  mad.lo.u32 %row, %bi, %hqn, %hqi; mul.lo.u32 %base, %row, %np;\n"                           \
-    "  mul.wide.u32 %ra, %base, 4; add.u64 %rdm, %rdm, %ra; add.u64 %rdl, %rdl, %ra;\n"            \
+    "  mad.lo.u32 %row, %bi, %hqn, %hqi; mul.wide.u32 %rdbase, %row, %np;\n"                       \
+    "  shl.b64 %ra, %rdbase, 2; add.u64 %rdm, %rdm, %ra; add.u64 %rdl, %rdl, %ra;\n"               \
     "  setp.le.u32 %p3, %vp, 256; @!%p3 bra L_SLOW_M;\n"                                           \
     "  mov.f32 %xm, 0fFF800000; mov.f32 %xl, 0f00000000; setp.lt.u32 %p2, %t, %vp;\n"              \
     "  mul.wide.u32 %ra, %t, 4; add.u64 %rb, %rdm, %ra; @%p2 ld.global.nc.f32 %xm, [%rb];\n"       \
@@ -245,7 +245,8 @@ static const char RT_CUDA_PAGED_ATTN_PTX[] =
     "  add.f32 %L, %L, %v2; add.f32 %L, %L, %v3;\n"                                                \
     "  shr.u32 %Dq, %D, 2; mov.u32 %t0, 256; div.u32 %S, %t0, %Dq;\n"                              \
     "  div.u32 %s, %t, %Dq; mul.lo.u32 %t0, %s, %Dq; sub.u32 %dq, %t, %t0; shl.b32 %d, %dq, 2;\n"  \
-    "  add.u32 %t0, %base, %s; mad.lo.u32 %t0, %t0, %D, %d; mul.wide.u32 %ra, %t0, 4; add.u64 %rb, %rdt, %ra;\n" \
+    "  cvt.u64.u32 %ra, %s; add.u64 %ra, %rdbase, %ra; cvt.u64.u32 %rb, %D; mul.lo.u64 %ra, %ra, %rb;\n" \
+    "  cvt.u64.u32 %rb, %d; add.u64 %ra, %ra, %rb; shl.b64 %ra, %ra, 2; add.u64 %rb, %rdt, %ra;\n" \
     "  mul.lo.u32 %t0, %S, %D; mul.wide.u32 %rstep, %t0, 4;\n"                                     \
     "  mov.u32 %sa, sm_w; shl.b32 %t0, %s, 2; add.u32 %t1, %sa, %t0; shl.b32 %ws, %S, 2;\n"        \
     "  mov.f32 %a0, 0f00000000; mov.f32 %a1, 0f00000000; mov.f32 %a2, 0f00000000; mov.f32 %a3, 0f00000000;\n" \
@@ -394,11 +395,12 @@ static void rt_pa_emit_merge(RtPaBuf *b, int bf16, int D, int GC) {
         else rt_pa_emit(b, "  @%%p4 st.global.f32 [%%rdt], %%tf;\n");
         rt_pa_emit(b,
             "  not.pred %%p5, %%p3; and.pred %%p4, %%pg, %%p5;\n"
-            "  mad.lo.u32 %%t0, %%t0, %%np, %%pidx; mul.wide.u32 %%rdt, %%t0, 4;\n"
+            "  mul.wide.u32 %%rdt, %%t0, %%np; cvt.u64.u32 %%rdt2, %%pidx; add.u64 %%rdt, %%rdt, %%rdt2;\n"
             "  setp.eq.u32 %%p5, %%d, 0; and.pred %%p5, %%p5, %%p4;\n"
-            "  add.u64 %%rdt2, %%rdmp, %%rdt; @%%p5 st.global.f32 [%%rdt2], %%M;\n"
-            "  add.u64 %%rdt2, %%rdlp, %%rdt; @%%p5 st.global.f32 [%%rdt2], %%L;\n"
-            "  mad.lo.u32 %%t0, %%t0, %d, %%d; mul.wide.u32 %%rdt, %%t0, 4; add.u64 %%rdt, %%rdtmp, %%rdt;\n"
+            "  shl.b64 %%rdt2, %%rdt, 2; add.u64 %%rdt2, %%rdmp, %%rdt2; @%%p5 st.global.f32 [%%rdt2], %%M;\n"
+            "  shl.b64 %%rdt2, %%rdt, 2; add.u64 %%rdt2, %%rdlp, %%rdt2; @%%p5 st.global.f32 [%%rdt2], %%L;\n"
+            "  mul.lo.u64 %%rdt, %%rdt, %d; cvt.u64.u32 %%rdt2, %%d; add.u64 %%rdt, %%rdt, %%rdt2;\n"
+            "  shl.b64 %%rdt, %%rdt, 2; add.u64 %%rdt, %%rdtmp, %%rdt;\n"
             "  @%%p4 st.global.f32 [%%rdt], %%A;\n", D);
     }
 }
