@@ -375,10 +375,19 @@
          ;; Aligned Q8_VNNI draft (high acceptance) exercises rapid kcur ramp (1 -> 2 -> 4).
          (d-ok (assert-ok "dok" (eng/infer-engine-init-live! sess cfg p-tgt 'q8_vnni 64 4 t)))
          (t-ok (assert-ok "tok" (eng/infer-engine-init-live! sess cfg p-tgt 'none 64 4 t)))
-         (s-ok (assert-ok "spec ok" (eng/infer-spec-generate! d-ok t-ok prompt scfg 4 20))))
+         (s-ok (assert-ok "spec ok" (eng/infer-spec-generate! d-ok t-ok prompt scfg 4 20)))
+         ;; Misaligned Q8_VNNI draft runs the Alien-side round loop (no fused CPU_LLAMA_SPEC_RUN mode).
+         (d-badv (assert-ok "dbadv" (eng/infer-engine-init-live! sess cfg p-bad 'q8_vnni 64 4 t)))
+         (t-badv (assert-ok "tbadv" (eng/infer-engine-init-live! sess cfg p-tgt 'none 64 4 t)))
+         (s-badv (assert-ok "spec badv" (eng/infer-spec-generate! d-badv t-badv prompt scfg 4 20))))
     (assert-eq "misaligned draft exact token parity" want (nth 0 s-bad))
-    ;; Backoff must keep drafted proposals well below max_new - 1 (19) on a 0%-accept draft.
-    (assert-true (cat "backoff reduced wasted drafts (" (str (nth 2 s-bad)) " <= 10)") (fx<= (nth 2 s-bad) 10))
+    (assert-eq "misaligned Q8_VNNI (Alien loop) draft exact token parity" want (nth 0 s-badv))
+    ;; Rate-gated backoff on a 0%-accept draft: the K=4 and K=1 misses (5 drafts) put the cumulative
+    ;; accept rate below 1/4, so the second miss skips 16 steps and the run drafts nothing more.
+    (assert-eq "q4_g32 0%-accept draft accepted" 0 (nth 1 s-bad))
+    (assert-eq "q4_g32 draft (fused loop on AVX-512) rate-gated backoff stops at 5 drafts" 5 (nth 2 s-bad))
+    (assert-eq "Q8_VNNI (Alien loop) 0%-accept draft accepted" 0 (nth 1 s-badv))
+    (assert-eq "Q8_VNNI (Alien loop) rate-gated backoff stops at 5 drafts" 5 (nth 2 s-badv))
     (assert-eq "aligned Q8_VNNI draft exact token parity" want (nth 0 s-ok))
     (assert-true "aligned Q8_VNNI accepted >= 12" (fx>= (nth 1 s-ok) 12))
     ;; Targeted M=K+1 edge cases: K=1, ggml_q8_0 all-accept, and q4_g32 mid-reject exact parity.
@@ -598,6 +607,8 @@
     (assert-ok "tdr" (eng/infer-engine-teardown! (car rref)))
     (assert-ok "td1" (eng/infer-engine-teardown! (nth 5 s-bad)))
     (assert-ok "td2" (eng/infer-engine-teardown! (nth 6 s-bad)))
+    (assert-ok "td1v" (eng/infer-engine-teardown! (nth 5 s-badv)))
+    (assert-ok "td2v" (eng/infer-engine-teardown! (nth 6 s-badv)))
     (assert-ok "td3" (eng/infer-engine-teardown! (nth 5 s-ok)))
     (assert-ok "td4" (eng/infer-engine-teardown! (nth 6 s-ok)))
     ;; (viii) Heterogeneous draft/target and DONATE error-path regressions: heterogeneous same-layer
