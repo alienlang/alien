@@ -1589,7 +1589,71 @@
          (func f ((a f64) (b f64)) -> ((vec f64 2))
            (block entry ((a f64) (b f64))
              (= (r (vec f64 2)) (v.pack a b a))
-             (ret r)))))))
+             (ret r)))))
+    (cons "air-neg-vshl-bad-lanes"
+      '(air-module m
+         (func f ((a (vec i32 32))) -> ((vec i32 32))
+           (block entry ((a (vec i32 32)))
+             (= (r (vec i32 32)) (v.shl a (i 1)))
+             (ret r)))))
+    (cons "air-neg-vshl-arity"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= (r (vec i32 16)) (v.shl a (i 1) (i 2)))
+             (ret r)))))
+    (cons "air-neg-vshr-ty-mismatch"
+      '(air-module m
+         (func f ((a (vec i32 8))) -> ((vec i32 16))
+           (block entry ((a (vec i32 8)))
+             (= (r (vec i32 16)) (v.shr a (i 1)))
+             (ret r)))))
+    (cons "air-neg-vshl-shift-32"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= (r (vec i32 16)) (v.shl a (i 32)))
+             (ret r)))))
+    (cons "air-neg-vshr-shift-neg"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= (r (vec i32 16)) (v.shr a (i -1)))
+             (ret r)))))
+    (cons "air-neg-vshl-var-count"
+      '(air-module m
+         (func f ((a (vec i32 16)) (x i64)) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)) (x i64))
+             (= (r (vec i32 16)) (v.shl a x))
+             (ret r)))))
+    (cons "air-neg-vshr-arity"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= (r (vec i32 16)) (v.shr a (i 1) (i 2)))
+             (ret r)))))
+    (cons "air-neg-vsar-arity"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= (r (vec i32 16)) (v.sar a (i 1) (i 2)))
+             (ret r)))))
+    (cons "air-neg-vshl-two-dsts"
+      '(air-module m
+         (func f ((a (vec i32 16))) -> ((vec i32 16))
+           (block entry ((a (vec i32 16)))
+             (= ((r1 (vec i32 16)) (r2 (vec i32 16))) (v.shl a (i 1)))
+             (ret r1)))))))
+
+;; Positive AIR-L fixture pinning 512-bit `(vec i32 16)` `v.shl` and `v.shr` verification parity.
+(def xav-air-pos-vshl16-fixture () -> pair
+  (cons "air-pos-vshl16-i32"
+    '(air-module m
+       (func f ((a (vec i32 16))) -> ((vec i32 16))
+         (block entry ((a (vec i32 16)))
+           (= (b (vec i32 16)) (v.shl a (i 3)))
+           (= (c (vec i32 16)) (v.shr b (i 1)))
+           (ret c))))))
 
 ;; Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
 (def- xav-air-neg-clo-fpx-cases () -> list
@@ -1901,6 +1965,15 @@
     (cons "air-neg-vpack-mixed-lanes" "f/entry: v.pack (vec f64 2) requires two f64 or two (vec f64 2) operands")
     (cons "air-neg-vpack-dst-mty-mismatch" "f/entry: v.pack needs one destination matching its (type T)")
     (cons "air-neg-vpack-missing-lead-type" "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+    (cons "air-neg-vshl-bad-lanes" "f/entry: v.shl requires one (vec i32 4|8|16) or (vec i64 2|4|8) destination")
+    (cons "air-neg-vshl-arity" "f/entry: AIR op 'v.shl' arity mismatch (got 3 operands)")
+    (cons "air-neg-vshr-ty-mismatch" "f/entry: v.shr requires an operand matching its destination type")
+    (cons "air-neg-vshl-shift-32" "f/entry: v.shl expects immediate shift 0..31 (i32) or 0..63 (i64)")
+    (cons "air-neg-vshr-shift-neg" "f/entry: v.shr expects immediate shift 0..31 (i32) or 0..63 (i64)")
+    (cons "air-neg-vshl-var-count" "f/entry: v.shl expects immediate shift 0..31 (i32) or 0..63 (i64)")
+    (cons "air-neg-vshr-arity" "f/entry: AIR op 'v.shr' arity mismatch (got 3 operands)")
+    (cons "air-neg-vsar-arity" "f/entry: AIR op 'v.sar' arity mismatch (got 3 operands)")
+    (cons "air-neg-vshl-two-dsts" "f/entry: v.shl requires one (vec i32 4|8|16) or (vec i64 2|4|8) destination")
     (cons "air-mir-neg-alloc-clo-arity-neg1" "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers")
     (cons "air-mir-neg-alloc-clo-arity-neg1-zero" "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers")
     (cons "air-mir-neg-fpx-vfmadd231pd-110" "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard")

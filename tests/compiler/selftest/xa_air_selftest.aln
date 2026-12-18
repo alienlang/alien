@@ -1049,8 +1049,10 @@
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
          (e9 (xa-air-m4a-list-p1-stage (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
-               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))))))
-    (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))
+               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8)))))))
+         (lv-tr-bad (xa-air-lv-tr-selftest))
+         (e10 (if (null lv-tr-bad) e9 (cons (list "lv-tr-guards" lv-tr-bad) e9))))
+    (if (null e10) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e10)))))
 
 ;; Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
 ;; and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.

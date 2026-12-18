@@ -603,22 +603,24 @@
   (let ((pr (xa-air-parse-str (cat "(air-module lv_st (attrs privileged)\n" (cat (xa-air-opt-lv-st-ms-src) ")\n")))))
     (if (car pr) (xa-air-opt-loop-mod (cdr pr)) nil)))
 
-;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
-;; spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
-;; outside the signed 32-bit range.
+;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0 sc)` cases and their expected forms: every form,
+;; scaled SIB (scale 2 rejecting imm-i and rsp-index swap), a spilled base and offset (the dual-width compile crash),
+;; an rsp pair, a non-variable spilled base, and displacements outside the signed 32-bit range.
 (def- xa-be-x64-st-avx2-forms ()
-  (list (cons '(0 -1 t imm-i 8 0) 'imm) (cons '(-1 -1 t imm-i 8 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0) nil)
-        (cons '(0 1 t var nil 0) 'sib) (cons '(0 4 t var nil 0) 'sib-swap) (cons '(4 4 t var nil 0) nil)
-        (cons '(-1 1 t var nil 0) 'b11) (cons '(-1 4 t var nil 0) 'b11-swap) (cons '(-1 1 nil var nil 0) nil)
-        (cons '(0 -1 t var nil 0) 'o11) (cons '(-1 -1 t var nil 0) nil) (cons '(0 1 t var nil 2147483648) nil)
-        (cons '(0 -1 t imm-i 2147483648 0) nil) (cons '(0 1 t imm-f nil 0) nil)))
+  (list (cons '(0 -1 t imm-i 8 0 0) 'imm) (cons '(-1 -1 t imm-i 8 0 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0 0) nil)
+        (cons '(0 -1 t imm-i 8 0 2) nil) (cons '(0 1 t var nil 0 0) 'sib) (cons '(0 1 t var nil 0 2) 'sib)
+        (cons '(0 4 t var nil 0 0) 'sib-swap) (cons '(0 4 t var nil 0 2) nil) (cons '(4 4 t var nil 0 0) nil)
+        (cons '(-1 1 t var nil 0 0) 'b11) (cons '(-1 1 t var nil 0 2) 'b11) (cons '(-1 4 t var nil 0 0) 'b11-swap)
+        (cons '(-1 4 t var nil 0 2) nil) (cons '(-1 1 nil var nil 0 0) nil) (cons '(0 -1 t var nil 0 0) 'o11)
+        (cons '(0 -1 t var nil 0 2) 'o11) (cons '(-1 -1 t var nil 0 0) nil) (cons '(0 1 t var nil 2147483648 0) nil)
+        (cons '(0 -1 t imm-i 2147483648 0 0) nil) (cons '(0 1 t imm-f nil 0 0) nil)))
 
 ;; True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
 (def- xa-be-x64-st-avx2-forms-ok (cs)
   (cond
     ((null cs) t)
     ((let ((a (car (car cs))))
-       (eq (xa-be-x64-v-mem-form (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) 0) (cdr (car cs))))
+       (eq (xa-be-x64-v-mem-form (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)) (cdr (car cs))))
      (xa-be-x64-st-avx2-forms-ok (cdr cs)))
     (t nil)))
 
@@ -847,7 +849,142 @@
       (cons (if (or (null sirs) (xa-be-x64-st-irs-op-p sirs 105) (xa-be-x64-st-irs-op-p sirs 108)
                     (xa-be-x64-st-irs-op-p sirs 109) (xa-be-x64-st-irs-op-p sirs 212))
               (list 'avx2-loop-fast-strip)
-              nil)))))
+              nil))
+      (cons (let ((tr-bad (xa-air-lv-tr-selftest))) (if (null tr-bad) nil (list 'lv-tr-guards tr-bad)))))))
+
+;; Minimal `ptw_sb` wrapper function for AIR-L L1-tiling selftest twin `<base>__pwf`.
+(def- xa-be-x64-st-lv-tr-wrap ((base str) (params str) (args str)) -> str
+  (cat "(func " base " " params " -> (val) (attrs (effects read write alloc move hp trap div sync) ptw-wrap loop-opt) "
+       "(block ptw_sb " params " (tailcall (sym " base "__pwf) " args ")))\n"))
+
+;; Shared pure pointwise `i32t` callee (`shared_inc__pwf`) and trapping helper (`b0_trap`) for `xa-air-lv-tr-selftest`.
+(def- xa-be-x64-st-lv-tr-callee () -> str
+  (cat
+    "(func b0_trap ((d val ((range 0 5) fix))) -> (val) (attrs (effects read write trap div sync) loop-opt) (block entry ((d val ((range 0 5) fix))) (ret d)))\n"
+    (xa-be-x64-st-lv-tr-wrap "shared_inc" "((a val ((len-is 3000) (kind i32-vec))) (n val ((range 3000 3000) fix)))" "a n")
+    "(func shared_inc__pwf ((a val ((len-is 3000) (kind i32-vec))) (n val ((range 3000 3000) fix))) -> (val)\n"
+    "  (attrs (effects read write div sync) sv-nomv loop-opt)\n"
+    "  (block licm_pre0 ((a val ((len-is 3000) (kind i32-vec))) (n val ((range 3000 3000) fix))) (jump entry_lf0_vp1))\n"
+    "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+    "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+    "    (= (s0 i64) (l.add l10 (i 1))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+    "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) (jump entry_lf0 ni))\n"
+    "  (block thn_0_lf0 () (ret a))\n"
+    "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1)))\n"
+    "    (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+    "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+    "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11)))\n"
+    "    (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0))\n"
+    "    (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+    "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)))\n"))
+
+;; Build one 2-fn outer repeat-loop fixture (`<base>` wrapper + `<base>__pwf` twin) for `xa-air-lv-tr-selftest`.
+(def- xa-be-x64-st-lv-tr-outer ((base str) (b0-extra str) (b0-late str) (ex-attrs str) (body-extra str) (body-term str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (r val ((range 0 4) fix)) (reps val ((range 4 4) fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a r reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+         "  (block entry " ps " (attrs loop-header) " b0-extra "\n"
+         "    (= (l_16 i64) (l.val.bits r)) (= (c3 b1) (l.ge l_16 (i 32))) " b0-late " (br c3 thn_0 els_1))\n"
+         "  (block thn_0 () " ex-attrs " (ret a))\n"
+         "  (block els_1 () (= (r5 val) (call (sym shared_inc__pwf) a n) (facts (len-is 3000) (kind i32-vec)))\n"
+         "    (= (l_19 i64) (l.add l_16 (i 8))) (= (v7 val) (l.fix.word l_19) (attr tag0 t)) " body-extra " " body-term "))\n")))
+
+;; Build one 2-fn outer repeat-loop fixture with configurable handler attributes on header or body block.
+(def- xa-be-x64-st-lv-tr-outer-h ((base str) (en-attrs str) (bd-attrs str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (r val ((range 0 4) fix)) (reps val ((range 4 4) fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a r reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+         "  (block entry " ps " " en-attrs " (= (l_16 i64) (l.val.bits r)) (= (c3 b1) (l.ge l_16 (i 32))) (br c3 thn_0 els_1))\n"
+         "  (block thn_0 () (ret a))\n"
+         "  (block els_1 () " bd-attrs " (= (r5 val) (call (sym shared_inc__pwf) a n) (facts (len-is 3000) (kind i32-vec)))\n"
+         "    (= (l_19 i64) (l.add l_16 (i 8))) (= (v7 val) (l.fix.word l_19) (attr tag0 t)) (jump entry a v7 reps n)))\n")))
+
+;; Build one single-fn nested repeat-loop fixture (`<base>` wrapper + `<base>__pwf` twin) for `xa-air-lv-tr-selftest`.
+(def- xa-be-x64-st-lv-tr-nested ((base str) (latch-extra str) (latch-term str) (extra-blks str) (ilatch-term str)) -> str
+  (let ((ps "((a val ((len-is 3000) (kind i32-vec))) (r val ((range 0 4) fix)) (reps val ((range 4 4) fix)) (n val ((range 3000 3000) fix)))"))
+    (cat (xa-be-x64-st-lv-tr-wrap base ps "a r reps n")
+         "(func " base "__pwf " ps " -> (val) (attrs (effects read write trap div sync) sv-nomv loop-opt)\n"
+         "  (block entry " ps " (attrs loop-header) (= (l_16 i64) (l.val.bits r)) (= (c3 b1) (l.ge l_16 (i 32))) (br c3 thn_0 entry_lf0_vp1))\n"
+         "  (block thn_0 () (ret a))\n"
+         "  (block entry_lf0 ((i_lh0 i64)) (attrs lv-bce-fh loop-header) (= (c0 b1) (l.ge i_lh0 (i 3000))) (br c0 thn_0_lf0 els_1_lf0))\n"
+         "  (block els_1_lf0 () (= (l9 i32) (l.loadx (type i32) a i_lh0 (i 4) (i 11))) (= (l10 i64) (l.sext (type i64) l9))\n"
+         "    (= (s0 i64) (l.add l10 (i 1))) (= (s1 i64) (l.and s0 (i 1073741823))) (= (l30 i32) (l.trunc (type i32) s1))\n"
+         "    (l.storex (type i32) a i_lh0 (i 4) (i 11) l30) (= (ni i64) (l.add i_lh0 (i 1))) " ilatch-term ")\n"
+         "  (block thn_0_lf0 () (= (l_19 i64) (l.add l_16 (i 8))) (= (v7 val) (l.fix.word l_19) (attr tag0 t)) " latch-extra " " latch-term ")\n"
+         "  (block entry_lf0_vp1 () (= (vs0 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1)))\n"
+         "    (= (vs1 (v i32 4)) (v.broadcast (type (v i32 4)) (i 1073741823))) (jump entry_lf0_vec0 (i 0)))\n"
+         "  (block entry_lf0_vec0 ((vx i64)) (attrs loop-header) (= (vc b1) (l.le vx (i 23968))) (br vc entry_lf0_vb1 entry_lf0_e2))\n"
+         "  (block entry_lf0_vb1 () (= (s4 i64) (l.sar vx (i 1))) (= (of0 i64) (l.add s4 (i 11)))\n"
+         "    (= (la0 (v i32 4)) (v.load (type (v i32 4)) a of0)) (= (vr0 (v i32 4)) (v.add la0 vs0))\n"
+         "    (= (vr1 (v i32 4)) (v.and vr0 vs1)) (v.store (type (v i32 4)) a of0 vr1) (= (vn i64) (l.add vx (i 32))) (jump entry_lf0_vec0 vn))\n"
+         "  (block entry_lf0_e2 () (= (si i64) (l.sar vx (i 3))) (jump entry_lf0 si)) " extra-blks ")\n")))
+
+;; Stamp `"mod-local"` onto every `*__pwf` twin in `fns` (AIR-L text parser reserves `mod-local` as an internal attr).
+(def- xa-be-x64-st-lv-tr-stamp-ml (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (n (len nm))
+           (nf (if (and (fx> n 5) (string-eq-at nm (fx- n 5) "__pwf"))
+                 (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                   (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                   (xa-air-fn-blkidx fn) (cons "mod-local" (xa-air-fn-attrs fn)))
+                 fn)))
+      (xa-be-x64-st-lv-tr-stamp-ml (cdr fns) (cons nf acc)))))
+
+;; Build an O(1) lookup map from function name to function struct over `fns`.
+(def- xa-be-x64-st-lv-tr-fmap (fns m)
+  (if (null fns) m (xa-be-x64-st-lv-tr-fmap (cdr fns) (put m (xa-air-fn-name (car fns)) (car fns)))))
+
+;; Check each `(name . want-tr-disp)` expectation against `fm`, returning failing `(name . got)` pairs.
+(def- xa-be-x64-st-lv-tr-check (fm want acc)
+  (if (null want)
+    (reverse acc)
+    (let* ((w (car want)) (nm (car w)) (exp (cdr w))
+           (fn (if (has fm nm) (get fm nm) nil))
+           (blks (if (null fn) nil (xa-air-fn-blocks fn)))
+           (got (if (and (not (null blks)) (fx>= (vec-len blks) 1))
+                  (equal (str (xa-air-blk-name (vec-ref blks 0))) "tr_disp")
+                  'missing)))
+      (xa-be-x64-st-lv-tr-check fm (cdr want) (if (eq got exp) acc (cons (cons nm got) acc))))))
+
+;; AIR-level L1-tiling guard selftest: directly runs `xa-air-opt-lv-tile-rep-fns` on 13 hand-built AIR-L fixtures
+;; pinning positive 2-fn (`v0`) and nested (`n0`) `tr_disp` emission plus all outer/nested rejection guards:
+;; early-exit body latch (`v1`), `b0` store before/after compare (`v2`, `v2l`), `b0` trapping call before/after compare
+;; (`v2c`, `v2cl`), outer handler on exit/header/body (`v3`, `v3e`, `v3b`), nested outer-latch early exit (`n1`),
+;; nested outer-latch cold trap (`n2`), and nested inner-latch outer exit (`n3`).
+;; Returns nil on pass or a list of failures.
+(def xa-air-lv-tr-selftest ()
+  (let* ((src
+           (cat "(air-module lv_tr_st (attrs privileged)\n"
+                (xa-be-x64-st-lv-tr-callee)
+                (xa-be-x64-st-lv-tr-outer "v0" "" "" "" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer "v1" "" "" "" "(= (ce b1) (l.eq l_16 (i 8)))" "(br ce thn_0 (entry a v7 reps n))")
+                (xa-be-x64-st-lv-tr-outer "v2" "(= (l_14 i32) (l.trunc (type i32) (i 555))) (l.store (type i32) a (i 11) l_14)" "" "" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer "v2l" "" "(= (l_14 i32) (l.trunc (type i32) (i 555))) (l.store (type i32) a (i 11) l_14)" "" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer "v2c" "(= (rt0 val) (call (sym b0_trap) reps))" "" "" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer "v2cl" "" "(= (rt0 val) (call (sym b0_trap) reps))" "" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer "v3" "" "" "(attrs handler)" "" "(jump entry a v7 reps n)")
+                (xa-be-x64-st-lv-tr-outer-h "v3e" "(attrs loop-header handler)" "")
+                (xa-be-x64-st-lv-tr-outer-h "v3b" "(attrs loop-header)" "(attrs handler)")
+                (xa-be-x64-st-lv-tr-nested "n0" "" "(jump entry a v7 reps n)" "" "(jump entry_lf0 ni)")
+                (xa-be-x64-st-lv-tr-nested "n1" "(= (ce b1) (l.eq l_16 (i 8)))" "(br ce thn_0 (entry a v7 reps n))" "" "(jump entry_lf0 ni)")
+                (xa-be-x64-st-lv-tr-nested "n2" "(= (ce b1) (l.eq l_16 (i 8)))" "(br ce cold_oob (entry a v7 reps n))"
+                  "(block cold_oob () (attrs cold) (trap (sym bounds)))" "(jump entry_lf0 ni)")
+                (xa-be-x64-st-lv-tr-nested "n3" "" "(jump entry a v7 reps n)" ""
+                  "(= (ci b1) (l.eq i_lh0 (i 8))) (br ci thn_0 (entry_lf0 ni))")
+                ")\n"))
+         (pr (xa-air-parse-str src)))
+    (if (not (car pr))
+      (list (cons 'parse (cdr pr)))
+      (let* ((fns0 (xa-be-x64-st-lv-tr-stamp-ml (xa-air-mod-funcs (cdr pr)) nil))
+             (fns1 (xa-air-opt-lv-tile-rep-fns fns0))
+             (fm (xa-be-x64-st-lv-tr-fmap fns1 (map))))
+        (xa-be-x64-st-lv-tr-check fm
+          (list (cons "v0__pwf" t) (cons "v1__pwf" nil) (cons "v2__pwf" nil) (cons "v2l__pwf" nil)
+                (cons "v2c__pwf" nil) (cons "v2cl__pwf" nil) (cons "v3__pwf" nil) (cons "v3e__pwf" nil)
+                (cons "v3b__pwf" nil) (cons "n0__pwf" t) (cons "n1__pwf" nil)
+                (cons "n2__pwf" nil) (cons "n3__pwf" nil))
+          nil)))))
 
 ;; Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
 ;; TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
