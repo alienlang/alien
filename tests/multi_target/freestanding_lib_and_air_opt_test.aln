@@ -3034,7 +3034,7 @@
                                  "(((1 8 6) (43 7 15 6 51) (10 8 -1) (140 \"ne\" 6) (141 6) (4 8 0) (21)) t)") ""))
          (ubv1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 16 0) 0 nil)") ""))
          (ubv2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 0 16) 0 nil)") ""))
-         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((387 0 1) 0 nil)") ""))
+         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((388 0 1) 0 nil)") ""))
          ;; Direct `bt-rr` (op 263) encoder REX/ModRM packed 4B words (`48 0F A3 C1` & `4D 0F A3 D1`), leaf flags-def, Rule 26, and `'leaf-cfg` Win64/forbid tests!
          (uenc1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 1 0) 0 nil nil)") ""))
          (uenc2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 9 10) 0 nil nil)") ""))
@@ -3086,7 +3086,7 @@
                   (fx= (at ub5 0) 0) (not (s/contains (at ub5 1) "(1 8 6)")) (s/contains (at ub5 1) "(10 6 -1)")
                   (fx= (at ubv1 0) 0) (s/contains (at ubv1 1) "invalid reg")
                   (fx= (at ubv2 0) 0) (s/contains (at ubv2 1) "invalid reg")
-                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..386") (run-awfy-r17-op277-278-tests)
+                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..387") (run-awfy-r17-op277-278-tests)
                   (fx= (at uenc1 0) 0) (equal (s/trim (at uenc1 1)) "(288230379400400712)")
                   (fx= (at uenc2 0) 0) (equal (s/trim (at uenc2 1)) "(288230379668836173)")
                   (fx= (at ufdef 0) 0) (equal (s/trim (at ufdef 1)) "(\"cf\" \"of\" \"sf\" \"af\" \"pf\")")
@@ -6834,6 +6834,59 @@
       (progn (print "[PASS] r2s [rsp+disp8] freestanding large-frame helper + audit negs + -g DWARF deep locals (l21..l23) & .text identity") 0)
       (progn (print-err (cat "[FAIL] r2s fs/dwarf: fs=" (str (at rf 0)) " u=" (str u) " neg=" (str ok-neg) " dw0=" (str (at rd0 0)) " dw=" (str (at rd 0)) " " (at rd 2))) 1))))
 
+;; Regression test for Wave G2-6: `--freestanding --lib -O2` mixed `f64` + `i64`/`i32` exports promoted to
+;; `raw-i64-61`/`raw-i32-u`/`raw-u32-u` must compile with 0 undefs on x86-64 and AArch64 and preserve 61-bit range checks.
+(def- run-g2w6-fs-raw-carrier-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src-f (cat work "/g2w6_fs_mix.aln"))
+         (o-x64 (cat work "/g2w6_fs_mix_x64.o"))
+         (o-a64 (cat work "/g2w6_fs_mix_a64.o"))
+         (c-f (cat work "/g2w6_fs_mix.c"))
+         (b-x64 (cat work "/g2w6_fs_mix_bin"))
+         (src (cat "(def r64 ((a f64) (x i64)) -> i64 (if (fx> x 3) 1 (if (f64> a 0.0) 2 3)))\n"
+                   "(export-c \"g2w6_r64\" r64 ((a f64) (x i64)) -> i64 :on-error -7)\n"
+                   "(def r32 ((a f64) (x i64)) -> i64 (if (fx> x 3) 10 (if (f64> a 0.0) 20 30)))\n"
+                   "(export-c \"g2w6_r32\" r32 ((a f64) (x i32)) -> i64 :on-error -9)\n"))
+         (_ (write-file src-f src))
+         (rx (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-O2"
+                                "--lib-prefix" "g2w6_" "--file" src-f "--out-obj" o-x64) ""))
+         (ra (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--lib" "--freestanding" "-O2"
+                                "--lib-prefix" "g2w6_" "--file" src-f "--out-obj" o-a64) ""))
+         (ux (if (fx= (at rx 0) 0) (count-undef-syms o-x64) -1))
+         (ua (if (fx= (at ra 0) 0) (count-undef-syms o-a64) -1))
+         (cc (sh/which "cc"))
+         (obj-ok (and (fx= (at rx 0) 0) (fx= ux 0) (fx= (at ra 0) 0) (fx= ua 0)))
+         (live-res
+           (cond
+             ((not obj-ok) 'fail)
+             ((null cc) 'skip)
+             (t
+              (let* ((_ (write-file c-f
+                          (cat "#include <stdint.h>\n"
+                               "extern int g2w6_alien_lib_init(void);\n"
+                               "extern int64_t g2w6_r64(double a, int64_t x);\n"
+                               "extern int64_t g2w6_r32(double a, int32_t x);\n"
+                               "int main(void){\n"
+                               "  if(g2w6_alien_lib_init()!=0) return 1;\n"
+                               "  if(g2w6_r64(1.0, 4)!=1 || g2w6_r64(1.0, 2)!=2 || g2w6_r64(-1.0, 2)!=3) return 2;\n"
+                               "  if(g2w6_r64(1.0, (1LL<<60))!=-7 || g2w6_r64(1.0, -(1LL<<60)-1)!=-7) return 3;\n"
+                               "  if(g2w6_r64(1.0, (1LL<<60)-1)!=1 || g2w6_r64(1.0, -(1LL<<60))!=2) return 4;\n"
+                               "  if(g2w6_r32(1.0, 4)!=10 || g2w6_r32(1.0, -5)!=20 || g2w6_r32(-1.0, 0)!=30) return 5;\n"
+                               "  return 0;\n"
+                               "}\n")))
+                     (lr (sh/exec-cmd (list cc "-O2" c-f o-x64 "-o" b-x64) ""))
+                     (er (if (fx= (at lr 0) 0) (sh/exec-cmd (list b-x64) "") (vec 1 "" ""))))
+                (if (fx= (at er 0) 0) 'pass 'fail)))))
+         (ok (and obj-ok (not (eq live-res 'fail)))))
+    (if (eq live-res 'skip)
+      (print "[SKIP] Wave G2-6 freestanding x86-64 live C host leg (cc unavailable)")
+      nil)
+    (if ok
+      (progn (print (if (eq live-res 'pass)
+                      "[PASS] Wave G2-6 freestanding mixed f64 + raw-i64-61/raw-i32-u (x86-64 live + AArch64 0 undefs)"
+                      "[PASS] Wave G2-6 freestanding mixed f64 + raw-i64-61/raw-i32-u (x86-64 + AArch64 0 undefs; live leg skipped)")) 0)
+      (progn (print (cat "[FAIL] Wave G2-6 freestanding raw carriers: x64=" (str (at rx 0)) "/" (str ux)
+                         " a64=" (str (at ra 0)) "/" (str ua) " live=" (str live-res) " " (at rx 2) " " (at ra 2))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -6900,7 +6953,8 @@
          (r219 (run-swing219-opt-regress-tests work))
          (reb (run-r5ai-eb-sar-hoist-tests))
          (rr2s (run-r2s-fs-and-dwarf-tests work))
+         (rg2w6 (run-g2w6-fs-raw-carrier-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb rr2s))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s rg2w6)))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))

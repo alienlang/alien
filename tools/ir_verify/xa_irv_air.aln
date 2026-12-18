@@ -962,7 +962,7 @@
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.sub" 2 2 nil) ("v.mul" 2 2 nil) ("v.min" 2 2 nil) ("v.max" 2 2 nil) ("v.umin" 2 2 nil) ("v.umax" 2 2 nil) ("v.sad" 2 2 nil)
     ("v.div" 2 2 nil) ("v.sqrt" 1 1 nil) ("v.sdot" 3 3 nil)
     ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
-    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
+    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
@@ -1699,6 +1699,10 @@
                     (equal ty (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty)))
              nil "v.sdot requires matching i8x16 or i16x8 operands"))))))
 
+;; True when canonical AIR type string `ty` is a 32-byte integer vector (`i8x32`, `i16x16`, `i32x8`, `i64x4`).
+(def- xav-air-ivec32-p (ty) -> bool
+  (and (stringp ty) (or (equal ty "vec:i8:32") (equal ty "vec:i16:16") (equal ty "vec:i32:8") (equal ty "vec:i64:4"))))
+
 ;; Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 (def xav-air-v-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((mty (xav-air-lead-ty args))
@@ -1712,6 +1716,16 @@
                   (equal t0 d0) (equal t1 d0) (fx= (len args) 2))
            nil
            (cat op " requires two (vec i8 N) operands and matching dst"))))
+      ((equal op "v.shufb")
+       (let ((t0 (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
+             (t1 (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty)))
+         (if (and (pairp dsts) (null (cdr dsts)) (xav-air-ivec32-p d0) (equal t0 d0) (xav-air-ivec32-p t1))
+           nil "v.shufb expects two 32-byte integer vectors")))
+      ((equal op "v.unpcklq")
+       (let ((t0 (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
+             (t1 (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty)))
+         (if (and (pairp dsts) (null (cdr dsts)) (xav-air-ivec32-p d0) (equal t0 d0) (equal t1 d0))
+           nil "v.unpcklq expects 32-byte integer vectors")))
       ((or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
            (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.or") (equal op "v.and")
            (equal op "v.xor") (equal op "v.div") (equal op "v.sqrt"))
