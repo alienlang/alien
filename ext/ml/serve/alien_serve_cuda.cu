@@ -279,12 +279,12 @@ struct SafetensorsRepo {
  * Linear Weight Representation (Unified BF16 or Exact-FP16-Scale AWQ INT4)
  * ============================================================================ */
 struct AwqMatrix {
-    uint32_t* qw = nullptr;            /* [N, K/8] row-major (for M=1 GEMV) */
-    uint32_t* qw_col = nullptr;        /* [K/8, N] col-major coalesced (for M>=2 Marlin MMA) */
+    uint32_t* qw = nullptr;            /* [N, K/8] row-major (for M=1 GEMV & Gate A dequant) */
+    uint4*    qw_marlin = nullptr;     /* [K/32, N] 128-bit coalesced pre-interleaved for lop3 FP16x2 MMA */
     float*    scales = nullptr;        /* [N, K/128] exact lossless FP32 scales (from F16 or BF16) */
     uint8_t*  zeros = nullptr;         /* [N, K/128] exact 4-bit zero-points */
-    float*    scales_col = nullptr;    /* [K/128, N] exact lossless FP32 scales */
-    uint8_t*  zeros_col = nullptr;     /* [K/128, N] exact 4-bit zero-points */
+    uint32_t* sz_col = nullptr;        /* [K/128, N] packed __half2(-(1024+z), scale) */
+    uint32_t* sz_row = nullptr;        /* [N, K/128] packed __half2(-(1024+z), scale) */
     int32_t N = 0, K = 0;
 };
 
@@ -354,12 +354,14 @@ struct AsEngine {
     __nv_bfloat16* d_logits_hidden = nullptr;/* [AS_MAX_BATCH, H] */
     __nv_bfloat16* d_logits = nullptr;       /* [AS_MAX_BATCH, V] */
     __nv_bfloat16* d_awq_dequant = nullptr;  /* [max(2*FFN, Q+2KV), max(H, FFN)] BF16 scratch */
+    __half*        d_x_f16 = nullptr;        /* [AS_MAX_BATCH, max(H, FFN)] FP16 activation scratch for Marlin V4 */
 
     /* Split-K workspaces (deterministic, 0 atomics) */
     float* d_gemv_partial = nullptr; /* [AS_GEMV_MAX_SPLITK, 16, max(2*FFN, V)] */
     float* d_dec_o = nullptr;        /* [AS_MAX_BATCH, Q, AS_DECODE_SPLITS, 128] */
     float* d_dec_m = nullptr;        /* [AS_MAX_BATCH, Q, AS_DECODE_SPLITS] */
     float* d_dec_l = nullptr;        /* [AS_MAX_BATCH, Q, AS_DECODE_SPLITS] */
+    int32_t* d_shared_blks = nullptr;/* [1] shared leading prefix blocks across decode rows */
 
     /* Double-buffered pipeline slots (0 and 1) */
     AsStepDesc*   h_desc[AS_PIPELINE_SLOTS]{};
@@ -368,10 +370,12 @@ struct AsEngine {
     int32_t*      d_sampled[AS_PIPELINE_SLOTS]{};
     cudaEvent_t   ev_done[AS_PIPELINE_SLOTS]{};
 
-    /* Captured decode CUDA Graphs [bucket][slot] */
+    /* Captured decode CUDA Graphs [bucket][slot] (standard + shared-prefix cascade) */
     bool graphs_enabled = false;
+    bool startup_tuning = false;
     int32_t last_err = 0;
     cudaGraphExec_t decode_graphs[16][AS_PIPELINE_SLOTS]{};
+    cudaGraphExec_t decode_graphs_cascade[16][AS_PIPELINE_SLOTS]{};
 };
 
 /* ============================================================================
@@ -407,23 +411,6 @@ static bool upload_as_bf16(const TensorView* tv, __nv_bfloat16* d_dst, size_t ex
     return false;
 }
 
-/* Transpose row-major -> col-major (called once on fused AWQ matrix at load time!) */
-__global__ void k_transpose_u32(uint32_t* dst, const uint32_t* src, int32_t N, int32_t K8) {
-    int n = blockIdx.y;
-    int kw = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n < N && kw < K8) dst[(size_t)kw * N + n] = src[(size_t)n * K8 + kw];
-}
-__global__ void k_transpose_f32(float* dst, const float* src, int32_t N, int32_t G) {
-    int n = blockIdx.y;
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n < N && g < G) dst[(size_t)g * N + n] = src[(size_t)n * G + g];
-}
-__global__ void k_transpose_u8(uint8_t* dst, const uint8_t* src, int32_t N, int32_t G) {
-    int n = blockIdx.y;
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n < N && g < G) dst[(size_t)g * N + n] = src[(size_t)n * G + g];
-}
-
 static bool load_and_repack_awq_part(
     const SafetensorsRepo& repo,
     const std::string& prefix,
@@ -453,7 +440,7 @@ static bool load_and_repack_awq_part(
         return false;
     }
 
-    /* Losslessly widen F16/BF16 scales to exact FP32 on host (only ~128 KiB per matrix!) */
+    /* Losslessly widen F16/BF16 scales to FP32 and verify finite FP16 representability for production Marlin/lop3 path */
     std::vector<float> h_sc(sc_elems);
     if (t_sc->dtype == "F16") {
         const __half* p16 = reinterpret_cast<const __half*>(t_sc->ptr);
@@ -466,6 +453,13 @@ static bool load_and_repack_awq_part(
         }
     } else {
         memcpy(h_sc.data(), t_sc->ptr, sc_elems * 4);
+    }
+    for (size_t i = 0; i < sc_elems; ++i) {
+        /* 4096.0 * 15 = 61,440 < 65,504 guarantees every dequantized (q-z)*scale stays finite in FP16! */
+        if (!std::isfinite(h_sc[i]) || fabsf(h_sc[i]) > 4096.0f) {
+            fprintf(stderr, "[AlienServe] AWQ scale out of finite FP16 dequant range (|s|<=4096) for %s (val=%g)\n", prefix.c_str(), h_sc[i]);
+            return false;
+        }
     }
 
     int32_t* d_qw_raw = nullptr;
@@ -493,11 +487,8 @@ static bool load_and_repack_awq_part(
 }
 
 static void build_awq_col_view(AwqMatrix& m, cudaStream_t stream) {
-    dim3 g1(((m.K / 8) + 255) / 256, m.N);
-    k_transpose_u32<<<g1, 256, 0, stream>>>(m.qw_col, m.qw, m.N, m.K / 8);
-    dim3 g2(((m.K / 128) + 255) / 256, m.N);
-    k_transpose_f32<<<g2, 256, 0, stream>>>(m.scales_col, m.scales, m.N, m.K / 128);
-    k_transpose_u8<<<g2, 256, 0, stream>>>(m.zeros_col, m.zeros, m.N, m.K / 128);
+    dim3 g(((m.K / 32) + 255) / 256, m.N);
+    k_awq_build_marlin<<<g, 256, 0, stream>>>(m.qw_marlin, m.sz_col, m.sz_row, m.qw, m.scales, m.zeros, m.N, m.K);
 }
 
 static bool alloc_awq_matrix(AwqMatrix& m, int32_t N, int32_t K, int64_t& byte_acc) {
@@ -505,15 +496,16 @@ static bool alloc_awq_matrix(AwqMatrix& m, int32_t N, int32_t K, int64_t& byte_a
     size_t b_qw = (size_t)N * (K / 8) * sizeof(uint32_t);
     size_t b_sc = (size_t)N * (K / 128) * sizeof(float);
     size_t b_zp = (size_t)N * (K / 128) * sizeof(uint8_t);
+    size_t b_sz = (size_t)(K / 128) * N * sizeof(uint32_t);
     if (cudaMalloc(&m.qw, b_qw) != cudaSuccess ||
-        cudaMalloc(&m.qw_col, b_qw) != cudaSuccess ||
+        cudaMalloc(&m.qw_marlin, b_qw) != cudaSuccess ||
         cudaMalloc(&m.scales, b_sc) != cudaSuccess ||
         cudaMalloc(&m.zeros, b_zp) != cudaSuccess ||
-        cudaMalloc(&m.scales_col, b_sc) != cudaSuccess ||
-        cudaMalloc(&m.zeros_col, b_zp) != cudaSuccess) {
+        cudaMalloc(&m.sz_col, b_sz) != cudaSuccess ||
+        cudaMalloc(&m.sz_row, b_sz) != cudaSuccess) {
         return false;
     }
-    byte_acc += (int64_t)(2 * b_qw + 2 * b_sc + 2 * b_zp);
+    byte_acc += (int64_t)(2 * b_qw + b_sc + b_zp + 2 * b_sz);
     return true;
 }
 
@@ -533,7 +525,7 @@ static void run_cublaslt_bf16(
     int32_t M_eff = M;
     if (M > 32 && M <= AS_MAX_TOKENS) {
         static const int32_t kBuckets[] = {
-            64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
+            48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
             1024, 1088, 1152, 1280, 1536, 1792, 2048, 2112, 2304, 2560, 3072, 3584, 4096
         };
         for (int b : kBuckets) { if (M <= b) { M_eff = b; break; } }
@@ -558,41 +550,82 @@ static void run_cublaslt_bf16(
                                              &eng->lt_workspace_bytes, sizeof(eng->lt_workspace_bytes));
         cublasLtMatmulHeuristicResult_t heur[12]{};
         int returned = 0;
-        cublasLtMatmulAlgoGetHeuristic(eng->lt_handle, p.op_desc, p.a_desc, p.b_desc, p.c_desc, p.c_desc,
-                                       pref, 12, heur, &returned);
+        cublasStatus_t heur_rc = cublasLtMatmulAlgoGetHeuristic(
+            eng->lt_handle, p.op_desc, p.a_desc, p.b_desc, p.c_desc, p.c_desc,
+            pref, 12, heur, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
-        if (returned > 0) {
-            int best_idx = 0;
-            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            cudaStreamIsCapturing(eng->stream, &cap_st);
-            if (returned > 1 && cap_st == cudaStreamCaptureStatusNone && M_eff >= 32) {
-                /* Empirically autotune top-12 cuBLASLt algos ONCE per shape (gives +29%..+49% on gate_up!) */
-                float alpha_t = 1.0f, beta_t = 0.0f;
-                float best_ms = 1e9f;
-                cudaEvent_t e0, e1;
-                cudaEventCreate(&e0); cudaEventCreate(&e1);
+        if (heur_rc != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+            cublasLtMatmulDescDestroy(p.op_desc);
+            cublasLtMatrixLayoutDestroy(p.a_desc);
+            cublasLtMatrixLayoutDestroy(p.b_desc);
+            cublasLtMatrixLayoutDestroy(p.c_desc);
+            eng->last_err = -201;
+            return;
+        }
+        int best_idx = -1;
+        int32_t min_sk = 1000000;
+        int32_t cand_sk[12];
+        bool    cand_ok[12];
+        for (int i = 0; i < returned; ++i) {
+            int32_t sk_val = 0; size_t sz_out = 0;
+            cand_ok[i] = (heur[i].state == CUBLAS_STATUS_SUCCESS &&
+                          cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                               &sk_val, sizeof(sk_val), &sz_out) == CUBLAS_STATUS_SUCCESS &&
+                          sz_out == sizeof(sk_val));
+            cand_sk[i] = sk_val;
+            if (cand_ok[i] && sk_val < min_sk) min_sk = sk_val;
+        }
+        /* Enforce sk <= 2 whenever any candidate supports it; for skinny shapes where cuBLASLt
+         * only offers sk > 2, restrict to the minimum valid split-K instead of arbitrary high-SK. */
+        int32_t sk_cap = (min_sk <= 2) ? 2 : min_sk;
+        for (int i = 0; i < returned; ++i) {
+            if (cand_ok[i] && cand_sk[i] <= sk_cap) { best_idx = i; break; }
+        }
+        if (best_idx < 0) {
+            cublasLtMatmulDescDestroy(p.op_desc);
+            cublasLtMatrixLayoutDestroy(p.a_desc);
+            cublasLtMatrixLayoutDestroy(p.b_desc);
+            cublasLtMatrixLayoutDestroy(p.c_desc);
+            eng->last_err = -200;
+            return;
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(eng->stream, &cap_st);
+        if (returned > 1 && cap_st == cudaStreamCaptureStatusNone && M_eff >= 32 && eng->startup_tuning) {
+            /* Strictly startup-only empirical autotuning over verified sk <= sk_cap candidates */
+            float alpha_t = 1.0f, beta_t = 0.0f;
+            float best_ms = 1e9f;
+            bool have_best = false;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
                 for (int i = 0; i < returned; ++i) {
+                    if (!cand_ok[i] || cand_sk[i] > sk_cap) continue;
                     if (cublasLtMatmul(eng->lt_handle, p.op_desc, &alpha_t, W, p.a_desc, A, p.b_desc,
                                        &beta_t, C, p.c_desc, C, p.c_desc, &heur[i].algo,
                                        eng->lt_workspace, eng->lt_workspace_bytes, eng->stream) != CUBLAS_STATUS_SUCCESS)
                         continue;
-                    cudaEventRecord(e0, eng->stream);
+                    if (cudaEventRecord(e0, eng->stream) != cudaSuccess) continue;
+                    bool ok = true;
                     for (int it = 0; it < 3; ++it) {
-                        cublasLtMatmul(eng->lt_handle, p.op_desc, &alpha_t, W, p.a_desc, A, p.b_desc,
-                                       &beta_t, C, p.c_desc, C, p.c_desc, &heur[i].algo,
-                                       eng->lt_workspace, eng->lt_workspace_bytes, eng->stream);
+                        if (cublasLtMatmul(eng->lt_handle, p.op_desc, &alpha_t, W, p.a_desc, A, p.b_desc,
+                                           &beta_t, C, p.c_desc, C, p.c_desc, &heur[i].algo,
+                                           eng->lt_workspace, eng->lt_workspace_bytes, eng->stream) != CUBLAS_STATUS_SUCCESS) {
+                            ok = false; break;
+                        }
                     }
-                    cudaEventRecord(e1, eng->stream);
-                    cudaEventSynchronize(e1);
+                    if (!ok || cudaEventRecord(e1, eng->stream) != cudaSuccess ||
+                        cudaEventSynchronize(e1) != cudaSuccess)
+                        continue;
                     float ms = 1e9f;
-                    cudaEventElapsedTime(&ms, e0, e1);
-                    if (ms < best_ms) { best_ms = ms; best_idx = i; }
+                    if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) continue;
+                    if (!have_best || ms < best_ms * 0.95f) { best_ms = ms; best_idx = i; have_best = true; }
                 }
-                cudaEventDestroy(e0); cudaEventDestroy(e1);
             }
-            p.algo = heur[best_idx].algo;
-            p.has_algo = true;
+            if (e0) cudaEventDestroy(e0);
+            if (e1) cudaEventDestroy(e1);
         }
+        p.algo = heur[best_idx].algo;
+        p.has_algo = true;
         auto res = eng->lt_cache.emplace(key, p);
         plan = &res.first->second;
     } else {
@@ -621,26 +654,46 @@ static void run_linear(
 ) {
     if (W_awq != nullptr && W_awq->qw != nullptr) {
         if (M_bucket == 1) {
-            dim3 grd((N + 3) / 4);
-            k_awq_w4a16_gemv_direct<1><<<grd, 128, 0, eng->stream>>>(Y, X, W_awq->qw, W_awq->scales, W_awq->zeros, d_desc, N, K);
-        } else if (M_bucket <= 32) {
-            /* Marlin-style 100%-coalesced W4A16 Tensor-Core GEMM for M=2..32 (ZERO HBM dequant!) */
-            int32_t sk = (N <= 6144) ? 8 : 2;
+            k_bf16_to_f16_vec<<<((K / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, K);
+            dim3 grd((N + 7) / 8);
+            k_awq_gemv_m1_lop3<2><<<grd, 128, 0, eng->stream>>>(Y, eng->d_x_f16, W_awq->qw, W_awq->sz_row, N, K);
+        } else if (M_bucket <= 384) {
+            /* Marlin-Class V4: 4-Stage cp.async + ldmatrix.x4 + lop3 FP16x2 MMA for ALL M=2..384 (ZERO HBM dequant!) */
+            k_bf16_to_f16_vec<<<(((M_bucket * K) / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, M_bucket * K);
+            int32_t max_g = K >> 7;
+            int32_t sk = 1;
             if (M_bucket <= 16) {
+                sk = (K >= 8192 && N <= 6144) ? 16 : ((N <= 6144) ? 8 : 3);
+                if (sk > max_g) sk = max_g;
                 dim3 g((N + 127) / 128, 1, sk);
-                k_awq_marlin_mma<1><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, X, W_awq->qw_col, W_awq->scales_col, W_awq->zeros_col, d_desc, M_bucket, N, K, sk);
+                k_awq_marlin_v4<1><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+            } else if (M_bucket <= 32) {
+                sk = (K >= 8192 && N <= 6144) ? 16 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 2));
+                if (sk > max_g) sk = max_g;
+                dim3 g((N + 127) / 128, 1, sk);
+                k_awq_marlin_v4<2><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+            } else if (M_bucket <= 48) {
+                sk = (K >= 8192 && N <= 6144) ? 8 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 3));
+                if (sk > max_g) sk = max_g;
+                dim3 g((N + 127) / 128, 1, sk);
+                k_awq_marlin_v4<3><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
             } else {
-                dim3 g((N + 127) / 128, 1, sk);
-                k_awq_marlin_mma<2><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, X, W_awq->qw_col, W_awq->scales_col, W_awq->zeros_col, d_desc, M_bucket, N, K, sk);
+                int32_t gy = (M_bucket + 63) / 64;
+                if (M_bucket <= 64)       sk = (K >= 8192 && N <= 6144) ? 8 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 1));
+                else if (M_bucket <= 128) sk = (K >= 8192 && N <= 6144) ? 4 : ((N <= 6144) ? 3 : 1);
+                else                      sk = (K >= 8192 && N <= 6144 && M_bucket <= 256) ? 2 : 1;
+                if (sk > max_g) sk = max_g;
+                dim3 g((N + 127) / 128, gy, sk);
+                k_awq_marlin_v4<4><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
             }
             if (sk > 1) {
-                dim3 rg((N + 255) / 256, M_bucket);
+                dim3 rg(((N / 4) + 255) / 256, M_bucket);
                 k_marlin_splitk_reduce<<<rg, 256, 0, eng->stream>>>(Y, eng->d_gemv_partial, d_desc, M_bucket, N, sk);
             }
         } else {
-            /* High-M (M > 32): Tensor Core cuBLASLt at 280 TFLOPS */
+            /* Large Prefill (M > 384): 100%-coalesced vectorized lop3 dequant + startup-autotuned cuBLASLt 280 TFLOPS */
             dim3 dgrd(((K / 8) + 255) / 256, N);
-            k_awq_dequant_to_bf16<<<dgrd, 256, 0, eng->stream>>>(eng->d_awq_dequant, W_awq->qw, W_awq->scales, W_awq->zeros, N, K);
+            k_awq_dequant_to_bf16<<<dgrd, 256, 0, eng->stream>>>(eng->d_awq_dequant, W_awq->qw, W_awq->sz_row, N, K);
             run_cublaslt_bf16(eng, Y, X, eng->d_awq_dequant, M_bucket, N, K);
         }
     } else {
@@ -674,7 +727,8 @@ static void execute_forward_pass(
     int32_t B_decode_bucket,
     int32_t num_prefill_seqs,
     int32_t max_prefill_len,
-    int32_t B_logits_bucket
+    int32_t B_logits_bucket,
+    bool    use_cascade = false
 ) {
     const AsModelInfo& inf = eng->info;
     const AsStepDesc* d_desc = eng->d_desc[slot];
@@ -689,6 +743,9 @@ static void execute_forward_pass(
 
     /* 1. Apply incremental block-table deltas (compact 4-block grid-stride loop!) */
     k_apply_block_deltas<<<4, 256, 0, eng->stream>>>(eng->d_block_table, d_desc);
+    if (use_cascade && B_decode_bucket >= 16) {
+        k_detect_shared_prefix<<<1, 128, 0, eng->stream>>>(eng->d_shared_blks, eng->d_block_table, d_desc);
+    }
 
     /* 2. Embedding lookup (with GPU-to-GPU prev_out forwarding) */
     k_embed_tokens<<<T_bucket, 256, 0, eng->stream>>>(eng->d_hidden, eng->d_embed, d_desc, d_prev_sampled, H, inf.vocab_size);
@@ -714,27 +771,45 @@ static void execute_forward_pass(
             lw.q_norm, lw.k_norm, eng->d_inv_freq, eng->d_block_table,
             d_desc, Q, KV, inf.rms_norm_eps);
 
-        /* 4c. Attention: Decode rows (1-Warp Ampere MMA + cp.async GQA-4 FlashDecoding -- 2,320 GB/s!) */
+        /* 4c. Attention: Decode rows (zero-overhead standard path OR 8-Way Shared-Prefix Cascade for B >= 16!) */
         if (B_decode_bucket > 0) {
-            int32_t dec_splits = (B_decode_bucket <= 8) ? 16 :
-                                 (B_decode_bucket <= 64) ? 8 : 4;
+            bool do_cascade = (use_cascade && B_decode_bucket >= 16);
+            int32_t dec_splits = do_cascade
+                ? ((B_decode_bucket <= 64) ? 8 : 4)
+                : ((B_decode_bucket <= 8) ? 16 : ((B_decode_bucket <= 32) ? 8 : 4));
+            const int32_t* sb_ptr = do_cascade ? eng->d_shared_blks : nullptr;
+            if (sb_ptr != nullptr) {
+                dim3 c_grd(KV, (B_decode_bucket + 7) / 8, dec_splits);
+                k_gqa_flash_decode_cascade<<<c_grd, 256, 0, eng->stream>>>(
+                    eng->d_dec_o, eng->d_dec_m, eng->d_dec_l,
+                    eng->d_q, kv_layer, eng->d_block_table, eng->d_shared_blks,
+                    d_desc, Q, KV, dec_splits, sm_scale);
+            }
             dim3 d_grd(KV, B_decode_bucket, dec_splits);
             k_gqa_flash_decode_splitk<<<d_grd, 32, 0, eng->stream>>>(
                 eng->d_dec_o, eng->d_dec_m, eng->d_dec_l,
-                eng->d_q, kv_layer, eng->d_block_table,
+                eng->d_q, kv_layer, eng->d_block_table, sb_ptr,
                 d_desc, Q, KV, dec_splits, sm_scale);
             dim3 r_grd(Q, B_decode_bucket);
             k_gqa_flash_decode_reduce<<<r_grd, AS_HEAD_DIM, 0, eng->stream>>>(
-                eng->d_attn_out, eng->d_dec_o, eng->d_dec_m, eng->d_dec_l, d_desc, Q, dec_splits);
+                eng->d_attn_out, eng->d_dec_o, eng->d_dec_m, eng->d_dec_l, sb_ptr, d_desc, Q, dec_splits);
         }
 
-        /* 4d. Attention: Prefill sequences (Pure-Register mma.sync.m16n8k16 FlashAttention-2!) */
+        /* 4d. Attention: Prefill sequences (GQA-4 2-Stage cp.async + __expf FlashAttention-2!) */
         if (num_prefill_seqs > 0 && max_prefill_len > 0) {
-            int32_t max_q_blks = (max_prefill_len + 63) / 64;
-            dim3 p_grd(Q, max_q_blks, num_prefill_seqs);
-            k_paged_flash_prefill_mma<<<p_grd, 128, 0, eng->stream>>>(
-                eng->d_attn_out, eng->d_q, kv_layer, eng->d_block_table,
-                d_desc, Q, KV, sm_scale);
+            if (Q == KV * 4) {
+                int32_t max_q_blks = (max_prefill_len + 15) / 16;
+                dim3 p_grd(num_prefill_seqs, max_q_blks, KV);
+                k_paged_flash_prefill_gqa4<<<p_grd, 128, 0, eng->stream>>>(
+                    eng->d_attn_out, eng->d_q, kv_layer, eng->d_block_table,
+                    d_desc, Q, KV, sm_scale);
+            } else {
+                int32_t max_q_blks = (max_prefill_len + 63) / 64;
+                dim3 p_grd(Q, max_q_blks, num_prefill_seqs);
+                k_paged_flash_prefill_mma<<<p_grd, 128, 0, eng->stream>>>(
+                    eng->d_attn_out, eng->d_q, kv_layer, eng->d_block_table,
+                    d_desc, Q, KV, sm_scale);
+            }
         }
 
         /* 4e. O Projection */
@@ -911,7 +986,14 @@ AsEngine* as_engine_create(
         inf.quant_mode = AS_QUANT_AWQ_INT4;
     }
 
-    /* 2. Init CUDA stream & cuBLASLt */
+    /* 2. Init CUDA stream, max SMEM carveout (3x occupancy on Ampere/Hopper), & cuBLASLt */
+    cudaFuncSetAttribute(k_gqa_flash_decode_cascade, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_gqa_flash_decode_splitk, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_paged_flash_prefill_gqa4, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v4<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v4<2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v4<3>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v4<4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     CREATE_CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
     if (cublasLtCreate(&eng->lt_handle) != CUBLAS_STATUS_SUCCESS) return fail_create("cublasLtCreate failed");
     CREATE_CUDA_CHECK(cudaMalloc(&eng->lt_workspace, eng->lt_workspace_bytes));
@@ -1047,6 +1129,10 @@ AsEngine* as_engine_create(
         sbytes += (int64_t)n;
         return true;
     };
+    size_t max_lin_k = std::max(std::max((size_t)H, (size_t)FFN), (size_t)Q_dim);
+    size_t max_lin_n = std::max(std::max((size_t)H, (size_t)V), std::max((size_t)QKV_N, (size_t)2 * FFN));
+    size_t max_partial_elems = std::max((size_t)AS_GEMV_MAX_SPLITK * 32 * max_lin_n,
+                                        (size_t)8 * AS_MAX_BATCH * max_lin_n);
     if (!alloc_s((void**)&eng->d_block_table, (size_t)AS_MAX_BATCH * AS_MAX_BLOCKS_PER_SEQ * sizeof(int32_t)) ||
         !alloc_s((void**)&eng->d_hidden, (size_t)AS_MAX_TOKENS * H * 2) ||
         !alloc_s((void**)&eng->d_norm_buf, (size_t)AS_MAX_TOKENS * H * 2) ||
@@ -1056,12 +1142,14 @@ AsEngine* as_engine_create(
         !alloc_s((void**)&eng->d_proj_out, (size_t)AS_MAX_TOKENS * H * 2) ||
         !alloc_s((void**)&eng->d_gate_up, (size_t)AS_MAX_TOKENS * 2 * FFN * 2) ||
         !alloc_s((void**)&eng->d_mlp_act, (size_t)AS_MAX_TOKENS * FFN * 2) ||
+        !alloc_s((void**)&eng->d_x_f16, (size_t)512 * max_lin_k * sizeof(__half)) ||
         !alloc_s((void**)&eng->d_logits_hidden, (size_t)AS_MAX_BATCH * H * 2) ||
         !alloc_s((void**)&eng->d_logits, (size_t)AS_MAX_BATCH * V * 2) ||
-        !alloc_s((void**)&eng->d_gemv_partial, (size_t)AS_GEMV_MAX_SPLITK * 32 * std::max(2 * FFN, V) * sizeof(float)) ||
+        !alloc_s((void**)&eng->d_gemv_partial, max_partial_elems * sizeof(float)) ||
         !alloc_s((void**)&eng->d_dec_o, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * AS_HEAD_DIM * sizeof(float)) ||
         !alloc_s((void**)&eng->d_dec_m, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * sizeof(float)) ||
-        !alloc_s((void**)&eng->d_dec_l, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * sizeof(float))) {
+        !alloc_s((void**)&eng->d_dec_l, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * sizeof(float)) ||
+        !alloc_s((void**)&eng->d_shared_blks, sizeof(int32_t))) {
         return fail_create("OOM allocating scratch buffers");
     }
     if (inf.quant_mode == AS_QUANT_AWQ_INT4) {
@@ -1105,13 +1193,17 @@ AsEngine* as_engine_create(
 
     /* 7. Pre-tune cuBLASLt GEMM shapes ONCE at startup for BOTH BF16 and AWQ (ZERO runtime stalls!) */
     double tg0 = now_ms();
+    eng->startup_tuning = true;
     {
         const __nv_bfloat16* wqkv = (inf.quant_mode == AS_QUANT_BF16) ? eng->layers[0].w_qkv : eng->d_awq_dequant;
         const __nv_bfloat16* wo   = (inf.quant_mode == AS_QUANT_BF16) ? eng->layers[0].w_o : eng->d_awq_dequant;
         const __nv_bfloat16* wgu  = (inf.quant_mode == AS_QUANT_BF16) ? eng->layers[0].w_gate_up : eng->d_awq_dequant;
         const __nv_bfloat16* wdn  = (inf.quant_mode == AS_QUANT_BF16) ? eng->layers[0].w_down : eng->d_awq_dequant;
+        /* Pre-populate EVERY reachable M_eff (all 1..32 + every kBuckets entry up to 4096) at startup! */
         static const int32_t kTuneM[] = {
-            16, 32, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+            48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
             1024, 1088, 1152, 1280, 1536, 1792, 2048, 2112, 2304, 2560, 3072, 3584, 4096
         };
         for (int32_t tm : kTuneM) {
@@ -1122,9 +1214,11 @@ AsEngine* as_engine_create(
             if (tm <= AS_MAX_BATCH) {
                 run_cublaslt_bf16(eng, eng->d_logits, eng->d_logits_hidden, eng->d_lm_head, tm, V, H);
             }
+            if (eng->last_err != 0) return fail_create("cuBLASLt startup plan validation failed");
         }
         CREATE_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     }
+    eng->startup_tuning = false;
     /* Capture Decode CUDA Graphs for all buckets & both pipeline slots (race-free distinct KV slots!) */
     eng->graphs_enabled = (enable_graphs != 0);
     if (eng->graphs_enabled) {
@@ -1162,11 +1256,20 @@ AsEngine* as_engine_create(
                 }
                 cudaGraph_t graph = nullptr;
                 CREATE_CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeThreadLocal));
-                execute_forward_pass(eng, s, B, B, 0, 0, B);
+                execute_forward_pass(eng, s, B, B, 0, 0, B, false);
                 CREATE_CUDA_CHECK(cudaStreamEndCapture(eng->stream, &graph));
                 cudaError_t inst_e = cudaGraphInstantiate(&eng->decode_graphs[bi][s], graph, nullptr, nullptr, 0);
                 cudaGraphDestroy(graph);
                 CREATE_CUDA_CHECK(inst_e);
+                if (B >= 16) {
+                    cudaGraph_t cgraph = nullptr;
+                    CREATE_CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeThreadLocal));
+                    execute_forward_pass(eng, s, B, B, 0, 0, B, true);
+                    CREATE_CUDA_CHECK(cudaStreamEndCapture(eng->stream, &cgraph));
+                    cudaError_t cinst_e = cudaGraphInstantiate(&eng->decode_graphs_cascade[bi][s], cgraph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(cgraph);
+                    CREATE_CUDA_CHECK(cinst_e);
+                }
             }
         }
         /* Re-zero block table & full KV cache across ALL layers on compute stream after capture */
@@ -1186,6 +1289,7 @@ void as_engine_destroy(AsEngine* eng) {
     for (int bi = 0; bi < kNumGraphBuckets; ++bi) {
         for (int s = 0; s < AS_PIPELINE_SLOTS; ++s) {
             if (eng->decode_graphs[bi][s]) cudaGraphExecDestroy(eng->decode_graphs[bi][s]);
+            if (eng->decode_graphs_cascade[bi][s]) cudaGraphExecDestroy(eng->decode_graphs_cascade[bi][s]);
         }
     }
     for (int s = 0; s < AS_PIPELINE_SLOTS; ++s) {
@@ -1208,10 +1312,12 @@ void as_engine_destroy(AsEngine* eng) {
     cudaFree(eng->d_logits_hidden);
     cudaFree(eng->d_logits);
     cudaFree(eng->d_awq_dequant);
+    cudaFree(eng->d_x_f16);
     cudaFree(eng->d_gemv_partial);
     cudaFree(eng->d_dec_o);
     cudaFree(eng->d_dec_m);
     cudaFree(eng->d_dec_l);
+    cudaFree(eng->d_shared_blks);
     cudaFree(eng->d_embed);
     cudaFree(eng->d_norm);
     cudaFree(eng->d_lm_head);
@@ -1225,10 +1331,10 @@ void as_engine_destroy(AsEngine* eng) {
         cudaFree(lw.w_o);
         cudaFree(lw.w_gate_up);
         cudaFree(lw.w_down);
-        cudaFree(lw.awq_qkv.qw); cudaFree(lw.awq_qkv.qw_col); cudaFree(lw.awq_qkv.scales); cudaFree(lw.awq_qkv.zeros); cudaFree(lw.awq_qkv.scales_col); cudaFree(lw.awq_qkv.zeros_col);
-        cudaFree(lw.awq_o.qw);   cudaFree(lw.awq_o.qw_col);   cudaFree(lw.awq_o.scales);   cudaFree(lw.awq_o.zeros);   cudaFree(lw.awq_o.scales_col);   cudaFree(lw.awq_o.zeros_col);
-        cudaFree(lw.awq_gate_up.qw); cudaFree(lw.awq_gate_up.qw_col); cudaFree(lw.awq_gate_up.scales); cudaFree(lw.awq_gate_up.zeros); cudaFree(lw.awq_gate_up.scales_col); cudaFree(lw.awq_gate_up.zeros_col);
-        cudaFree(lw.awq_down.qw);    cudaFree(lw.awq_down.qw_col);    cudaFree(lw.awq_down.scales);    cudaFree(lw.awq_down.zeros);    cudaFree(lw.awq_down.scales_col);    cudaFree(lw.awq_down.zeros_col);
+        cudaFree(lw.awq_qkv.qw); cudaFree(lw.awq_qkv.qw_marlin); cudaFree(lw.awq_qkv.scales); cudaFree(lw.awq_qkv.zeros); cudaFree(lw.awq_qkv.sz_col); cudaFree(lw.awq_qkv.sz_row);
+        cudaFree(lw.awq_o.qw);   cudaFree(lw.awq_o.qw_marlin);   cudaFree(lw.awq_o.scales);   cudaFree(lw.awq_o.zeros);   cudaFree(lw.awq_o.sz_col);   cudaFree(lw.awq_o.sz_row);
+        cudaFree(lw.awq_gate_up.qw); cudaFree(lw.awq_gate_up.qw_marlin); cudaFree(lw.awq_gate_up.scales); cudaFree(lw.awq_gate_up.zeros); cudaFree(lw.awq_gate_up.sz_col); cudaFree(lw.awq_gate_up.sz_row);
+        cudaFree(lw.awq_down.qw);    cudaFree(lw.awq_down.qw_marlin);    cudaFree(lw.awq_down.scales);    cudaFree(lw.awq_down.zeros);    cudaFree(lw.awq_down.sz_col);    cudaFree(lw.awq_down.sz_row);
     }
     for (auto& kv : eng->lt_cache) {
         if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
@@ -1292,11 +1398,15 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
         return drain_fail(-12);
 
     bool used_graph = false;
-    if (eng->graphs_enabled && h->is_pure_decode && h->num_prefill_seqs == 0 &&
+    bool want_cascade = (h->is_pure_decode == 2 && h->num_decode_rows >= 16);
+    if (eng->graphs_enabled && h->is_pure_decode > 0 && h->num_prefill_seqs == 0 &&
         h->num_tokens == h->num_decode_rows && h->num_logits_rows == h->num_decode_rows) {
         for (int bi = 0; bi < kNumGraphBuckets; ++bi) {
             if (h->num_decode_rows <= kGraphBuckets[bi]) {
-                if (cudaGraphLaunch(eng->decode_graphs[bi][slot], eng->stream) != cudaSuccess)
+                cudaGraphExec_t gx = (want_cascade && eng->decode_graphs_cascade[bi][slot])
+                                     ? eng->decode_graphs_cascade[bi][slot]
+                                     : eng->decode_graphs[bi][slot];
+                if (cudaGraphLaunch(gx, eng->stream) != cudaSuccess)
                     return drain_fail(-13);
                 used_graph = true;
                 break;
@@ -1309,7 +1419,7 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
             if (h->prefill_tok_len[i] > max_plen) max_plen = h->prefill_tok_len[i];
         }
         execute_forward_pass(eng, slot, h->num_tokens, h->num_decode_rows,
-                             h->num_prefill_seqs, max_plen, h->num_logits_rows);
+                             h->num_prefill_seqs, max_plen, h->num_logits_rows, want_cascade);
     }
     if (eng->last_err != 0) return drain_fail(eng->last_err);
     if (cudaGetLastError() != cudaSuccess) return drain_fail(-20);
@@ -1358,20 +1468,46 @@ float as_engine_verify_awq_dequant(AsEngine* eng, int32_t layer_idx, const float
         return -1.0f;
     const AwqMatrix& m = eng->layers[layer_idx].awq_qkv;
     if (rows > m.N || cols != m.K) return -2.0f;
+    /* 1. Verify exact FP32 AWQ dequant matches reference oracle */
     float* d_fp32 = nullptr;
     if (cudaMalloc(&d_fp32, (size_t)m.N * m.K * sizeof(float)) != cudaSuccess) return -3.0f;
     dim3 dgrd(((m.K / 8) + 255) / 256, m.N);
     k_awq_dequant_to_fp32<<<dgrd, 256, 0, eng->stream>>>(d_fp32, m.qw, m.scales, m.zeros, m.N, m.K);
-    cudaStreamSynchronize(eng->stream);
-    std::vector<float> h_buf((size_t)rows * cols);
-    cudaMemcpy(h_buf.data(), d_fp32, (size_t)rows * cols * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaFree(d_fp32);
-    float max_err = 0.0f;
-    for (size_t i = 0; i < (size_t)rows * cols; ++i) {
-        float err = fabsf(h_buf[i] - ref_fp32_q_weight[i]);
-        if (err > max_err) max_err = err;
+    /* 2. Verify ACTUAL production serving path (packed FP16 sz_row + lop3 k_awq_dequant_to_bf16) matches BF16 oracle! */
+    __nv_bfloat16* d_bf16 = nullptr;
+    if (cudaMalloc(&d_bf16, (size_t)m.N * m.K * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        cudaFree(d_fp32); return -3.0f;
     }
-    return max_err;
+    k_awq_dequant_to_bf16<<<dgrd, 256, 0, eng->stream>>>(d_bf16, m.qw, m.sz_row, m.N, m.K);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+        cudaFree(d_fp32); cudaFree(d_bf16); return -6.0f;
+    }
+    std::vector<float> h_buf((size_t)rows * cols);
+    std::vector<__nv_bfloat16> h_bf16((size_t)rows * cols);
+    if (cudaMemcpy(h_buf.data(), d_fp32, (size_t)rows * cols * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_bf16.data(), d_bf16, (size_t)rows * cols * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_fp32); cudaFree(d_bf16); return -7.0f;
+    }
+    cudaFree(d_fp32);
+    cudaFree(d_bf16);
+    float max_fp32_err = 0.0f;
+    float max_prod_err = 0.0f;
+    for (size_t i = 0; i < (size_t)rows * cols; ++i) {
+        float r = ref_fp32_q_weight[i];
+        float v32 = h_buf[i];
+        float vbf = __bfloat162float(h_bf16[i]);
+        /* Fail closed on any NaN or Inf so nonfinite values can never produce a false pass! */
+        if (!std::isfinite(r) || !std::isfinite(v32) || !std::isfinite(vbf)) return -5.0f;
+        float err = fabsf(v32 - r);
+        if (err > max_fp32_err) max_fp32_err = err;
+        /* Exact AutoAWQ FP16->BF16 contract: (q - z) * scale_fp16 rounded to FP16, then to BF16 */
+        float ref_f16_bf = __bfloat162float(__float2bfloat16(__half2float(__float2half(r))));
+        if (!std::isfinite(ref_f16_bf)) return -5.0f;
+        float perr = fabsf(vbf - ref_f16_bf);
+        if (perr > max_prod_err) max_prod_err = perr;
+    }
+    if (max_fp32_err > 1e-6f) return -4.0f - max_fp32_err;
+    return max_prod_err;
 }
 
 int64_t as_engine_gpu_mem_used(AsEngine* eng) {
@@ -1425,6 +1561,14 @@ void as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     h->num_logits_rows = 0;
     h->num_block_deltas = 0;
     h->max_kv_len = 0;
+}
+void as_ffi_set_pure_decode(int64_t handle, int64_t slot, int64_t is_pure_decode) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return;
+    eng->h_desc[slot]->is_pure_decode = (int32_t)is_pure_decode;
+}
+int64_t as_ffi_unix_time_sec(void) {
+    return (int64_t)time(nullptr);
 }
 int64_t as_ffi_add_block_delta(int64_t handle, int64_t slot, int64_t seq_slot, int64_t logical_blk, int64_t phys_blk) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
