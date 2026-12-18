@@ -5,10 +5,8 @@
 ;;; strict RFC 3629 UTF-8, iterative valEq, mkEffect/mkVNode/vnParseStyle,
 ;;; collectEffects, and iterative C-matched layFill + recCheckDups.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_swift_rt
   (export emit-swift-rt-core emit-swift-rt-core-for)
-
   ;; Emit Swift 6 header imports and namespaced AmStatus/AlienTrap types.
   (def- swift-rt-constants ((app-name str)) -> str
     (cat "
@@ -64,7 +62,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit canonical UTF-8 string wrapper and thread-local detach-before-drain ARC drainer.
   (def- swift-rt-drainer ((app-name str)) -> str
     (cat "
@@ -151,7 +148,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit canonical heap box classes, AmLayoutStyle, and AlienVal enum.
   (def- swift-rt-boxes ((app-name str)) -> str
     (cat "
@@ -300,7 +296,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit AlienExecCtx, UTF-8 validator, hex decoder, and checked 59-bit I_MOB ops.
   (def- swift-rt-ctx-arith ((app-name str)) -> str
     (cat "
@@ -379,7 +374,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit checked 59-bit I_MOB arithmetic, shifts, bitwise, and comparisons.
   (def- swift-rt-arith ((app-name str)) -> str
     (cat "
@@ -476,7 +470,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit strings, pairs, vecs, structs, freeze, and iterative valEq.
   (def- swift-rt-ops-eq ((app-name str)) -> str
     (cat "
@@ -598,7 +591,6 @@ extension " app-name "Runtime {
   @inline(__always) public static func freeze(_ v: AlienVal) -> AlienVal { v }
 }
 "))
-
   ;; Emit iterative reference-short-circuiting structural valEq.
   (def- swift-rt-val-eq ((app-name str)) -> str
     (cat "
@@ -656,7 +648,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit protocol admission tables, validators, mkEffect, and mkVNode.
   (def- swift-rt-vnode ((app-name str)) -> str
     (cat "
@@ -766,7 +757,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit vnParseStyle and mkVNode matching ext/touch/core/am_vm.c:441-518,630-960.
   (def- swift-rt-mkvnode ((app-name str)) -> str
     (cat "
@@ -911,7 +901,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit collectEffects, iterative layFill + recCheckDups, and ViewTree struct.
   (def- swift-rt-turn-validators ((app-name str)) -> str
     (cat "
@@ -1034,7 +1023,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative C-matched layFill and recCheckDups ViewTree validator.
   (def- swift-rt-validate-view ((app-name str)) -> str
     (cat "
@@ -1175,7 +1163,6 @@ extension " app-name "Runtime {
     return ValidatedViewTree(mainRoot: mainNode, screens: screens, expandedNodes: expanded)
   }
 "))
-
   ;; Emit exact C-matched am_flex_resolve solver (128-bit mulDivFloorU64, zero base clamping).
   (def- swift-rt-flex ((app-name str)) -> str
     (cat "
@@ -1312,23 +1299,13 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit the Swift 6 core runtime section with optional flexResolve inclusion.
   (def emit-swift-rt-core-for ((app-name str) (include-flex bool)) -> str
     (bytes-concat
-     (list (swift-rt-constants app-name)
-           (swift-rt-drainer app-name)
-           (swift-rt-boxes app-name)
-           (swift-rt-ctx-arith app-name)
-           (swift-rt-arith app-name)
-           (swift-rt-ops-eq app-name)
-           (swift-rt-val-eq app-name)
-           (swift-rt-vnode app-name)
-           (swift-rt-mkvnode app-name)
-           (swift-rt-turn-validators app-name)
-           (swift-rt-validate-view app-name)
-           (if include-flex (swift-rt-flex app-name) "}\n"))))
-
+     (list (swift-rt-constants app-name) (swift-rt-drainer app-name)
+           (swift-rt-boxes app-name) (swift-rt-ctx-arith app-name) (swift-rt-arith app-name) (swift-rt-ops-eq app-name)
+           (swift-rt-val-eq app-name) (swift-rt-vnode app-name)
+           (swift-rt-mkvnode app-name) (swift-rt-turn-validators app-name)
+           (swift-rt-validate-view app-name) (if include-flex (swift-rt-flex app-name) "}\n"))))
   ;; Emit the complete Swift 6 core runtime section for app-name.
-  (def emit-swift-rt-core ((app-name str)) -> str
-    (emit-swift-rt-core-for app-name t)))
+  (def emit-swift-rt-core ((app-name str)) -> str (emit-swift-rt-core-for app-name t)))

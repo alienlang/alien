@@ -28,7 +28,7 @@ AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic 
   - **AlienPic iOS:** **6.26 ms** ARM64 object emit, **109.8 ms** linked build against prebuilt UIKit engine, **409.6 KiB** stripped executable (excluding demo assets), **119.5 ms** cold-start TTFF (**1.49x** faster than SwiftUI `178.1 ms`), and **19.38 MiB** peak RAM (**-60.6%** vs SwiftUI `49.23 MiB`).
   - **Android 15 Release:** **87.6 KiB** native runtime `.so` (**167.3 KiB** with all 42 `AlienPic` AOT functions) and **203 ms** cold-start TTFF (**3.64x** faster than native SDK `738 ms`).
   - **Web/PWA (`wasm32`):** **64.80 KiB** gzipped cold UI shell (**11.41 KiB** gz9 `alienpic.aot.wasm`).
-  - **Standalone SwiftUI / Compose codegen (`Active WIP` size tightening):** Android `PulseFeed` R8 APK ships at **818.2 KiB** (**1.08x** handwritten `754.2 KiB`); iOS linked `PulseFeed` builds in **108.7 ms** vs **747.7 ms** SwiftUI `-Osize` (stripped executable currently **3.19x** raw, `Active WIP (optimization in progress)`).
+  - **Standalone SwiftUI / Compose codegen (`Active WIP` size tightening):** Android `PulseFeed` R8 APK ships at **786.2 KiB** (**1.04x** handwritten `754.2 KiB`); iOS linked `PulseFeed` builds in **108.7 ms** vs **747.7 ms** SwiftUI `-Osize` (stripped executable currently **3.19x** raw, `Active WIP (optimization in progress)`).
 - **Formal verification:** **510** public machine-checked Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models; `make verify-touch`).
 
 <p align="center">
