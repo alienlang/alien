@@ -342,6 +342,13 @@
                          (let ((v1 (get m1 k)))
                            (if (equal v1 (get m2 k)) (xa-air-opt-pmap-add base k v1) base))
                          base)))
+                    ((null (cdr k2s))
+                     (let ((k (car k2s))
+                           (base (if (null blog) (xa-air-opt-pmap-empty) (vec (vec-ref blog 1) blog bd))))
+                       (if (xa-air-opt-lca-mem-p k k1s)
+                         (let ((v1 (get m1 k)))
+                           (if (equal v1 (get m2 k)) (xa-air-opt-pmap-add base k v1) base))
+                         base)))
                     (t
                      (xa-air-opt-pmap-inter-delta k1s (xa-air-opt-lca-k2 k2s) (map) m1 m2
                        (if (null blog) (xa-air-opt-pmap-empty) (vec (vec-ref blog 1) blog bd))))))
@@ -446,22 +453,23 @@
 (def xa-air-opt-subst-inst (ins subst)
   (if (fx= (map-len subst) 0)
     ins
-    (let* ((args (xa-air-inst-args ins))
-           (facts (xa-air-inst-facts ins))
+    (let* ((vp (vecp ins))
+           (args (if vp (vec-ref ins 3) (xa-air-inst-args ins)))
+           (facts (if vp (vec-ref ins 4) (xa-air-inst-facts ins)))
            (nargs (xa-air-opt-subst-ops-if-changed args args subst))
            (nfacts (if (and (pairp facts) (xa-air-opt-subst-facts-need-p facts subst))
                      (xa-air-opt-subst-facts facts subst nil)
                      facts)))
       (if (and (eq nargs args) (eq nfacts facts))
         ins
-        (let* ((op (xa-air-inst-op ins))
+        (let* ((op (if vp (vec-ref ins 2) (xa-air-inst-op ins)))
                (kept-args (if (and (not (eq args nargs)) (pairp nargs)
                                    (or (equal op "h.refine") (eq op 'h.refine))
-                                   (not (eq (xa-air-v-op-tag (car nargs)) 'var)))
+                                   (not (and (pairp (car nargs)) (eq (car (car nargs)) 'var))))
                             (cons (car args) (cdr nargs))
                             nargs)))
-          (xa-air-mk-inst (xa-air-inst-dsts ins) op kept-args
-            nfacts (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))))
+          (xa-air-mk-inst (if vp (vec-ref ins 1) (xa-air-inst-dsts ins)) op kept-args
+            nfacts (if vp (vec-ref ins 5) (xa-air-inst-src ins)) (if vp (vec-ref ins 6) (xa-air-inst-attrs ins))))))))
 
 ;; Applies operand substitution to every instruction in a block's instruction vector.
 (def xa-air-opt-subst-insts-loop (insts i n subst acc)
@@ -474,11 +482,13 @@
 (def xa-air-opt-subst-term (term subst)
   (if (or (null term) (fx= (map-len subst) 0))
     term
-    (let* ((args (xa-air-term-args term))
+    (let* ((vp (vecp term))
+           (args (if vp (vec-ref term 2) (xa-air-term-args term)))
            (nargs (xa-air-opt-subst-ops-if-changed args args subst)))
       (if (eq nargs args)
         term
-        (xa-air-mk-term (xa-air-term-op term) nargs (xa-air-term-src term) (xa-air-term-attrs term))))))
+        (xa-air-mk-term (if vp (vec-ref term 1) (xa-air-term-op term)) nargs
+          (if vp (vec-ref term 3) (xa-air-term-src term)) (if vp (vec-ref term 4) (xa-air-term-attrs term)))))))
 
 ;; Reuses unchanged instruction vectors without re-analyzing the unchanged prefix when an edit is found.
 (def xa-air-opt-subst-insts-if-changed ((insts vec) (i i64) (n i64) subst)
@@ -779,7 +789,8 @@
 (def xa-air-opt-has-handler-p (blocks b nb)
   (cond
     ((fx>= b nb) nil)
-    ((xa-air-opt-tags-has-p (xa-air-blk-attrs (vec-ref blocks b)) "handler")
+    ((let ((blk (vec-ref blocks b)))
+       (xa-air-opt-tags-has-p (if (vecp blk) (vec-ref blk 6) (xa-air-blk-attrs blk)) "handler"))
      t)
     (t (xa-air-opt-has-handler-p blocks (fx+ b 1) nb))))
 
@@ -809,10 +820,10 @@
 
 ;; Collects a block's deduplicated successor IDs from its terminator and (only when scan-insts-p) h.catch.enter ops.
 (def xa-air-opt-blk-succs-opt (blk blkidx scan-insts-p)
-  (let* ((term (if scan-insts-p nil (xa-air-blk-term blk)))
+  (let* ((term (if scan-insts-p nil (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk))))
          (fast (if (or scan-insts-p (null blkidx) (null term))
                  'slow
-                 (xa-air-opt-blk-succs-2 (xa-air-term-args term) blkidx nil nil))))
+                 (xa-air-opt-blk-succs-2 (if (vecp term) (vec-ref term 2) (xa-air-term-args term)) blkidx nil nil))))
     (if (not (eq fast 'slow))
       fast
       (xa-air-opt-blk-succs-gen blk blkidx scan-insts-p))))
@@ -821,15 +832,16 @@
 (def- xa-air-opt-blk-succs-gen (blk blkidx scan-insts-p)
   (if (null blkidx)
     nil
-    (let* ((term (xa-air-blk-term blk))
+    (let* ((vp (vecp blk))
+           (term (if vp (vec-ref blk 5) (xa-air-blk-term blk)))
            (tres (if (null term)
                    nil
-                   (xa-air-opt-blk-succs-args (xa-air-term-args term) blkidx nil nil 0)))
+                   (xa-air-opt-blk-succs-args (if (vecp term) (vec-ref term 2) (xa-air-term-args term)) blkidx nil nil 0)))
            (acc0 (if (null tres) nil (nth 0 tres)))
            (seen0 (if (null tres) nil (nth 1 tres)))
            (cnt0 (if (null tres) 0 (nth 2 tres)))
            (acc (if scan-insts-p
-                  (let ((insts (xa-air-blk-insts blk)))
+                  (let ((insts (if vp (vec-ref blk 4) (xa-air-blk-insts blk))))
                     (xa-air-opt-blk-succs-insts insts 0 (vec-len insts) blkidx acc0 seen0 cnt0))
                   acc0)))
       (if (or (null acc) (null (cdr acc)))
