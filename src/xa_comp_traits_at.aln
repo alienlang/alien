@@ -481,7 +481,7 @@
 
 ;; Name of the synthetic rigid parameter of a projection: `__xat_at_<name>_<arg>...` (z-encoded components), so
 ;; equal projections share one name and no user name can take it (`__xat_` is reserved).
-(def xa-trat-skolem-name (p)
+(def- xa-trat-skolem-name (p)
   (cat (xa-trat-skolem-pfx) (cat (xa-tr-zenc (str (car p))) (xa-trat-skolem-args (cdr p) ""))))
 
 ;; Appends `_<component>` per projection argument.
@@ -854,7 +854,7 @@
     (t (xa-trmp-self-super-p (cdr sm) tlow))))
 
 ;; Tests whether every declared impl variable occurs in the published patterns.
-(def xa-trmp-ivars-used-p (ivs pats)
+(def- xa-trmp-ivars-used-p (ivs pats)
   (cond
     ((null ivs) t)
     ((xa-trmp-ty-mentions-p (list pats) (car ivs)) (xa-trmp-ivars-used-p (cdr ivs) pats))

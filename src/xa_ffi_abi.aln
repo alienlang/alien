@@ -84,7 +84,7 @@
 (def xa-ffi-list-len (xs) (xa-ffi-list-len-loop xs 0))
 
 ;; Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`.
-(def xa-ffi-type-tok (x)
+(def- xa-ffi-type-tok (x)
   (let ((ty (cond ((symbolp x) (string-downcase (str x))) ((stringp x) (string-downcase x)) (t nil))))
     (if (equal ty "int") "i64" ty)))
 
@@ -134,7 +134,7 @@
 ;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
 ;; unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
 ;; outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
-(def xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
+(def- xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
   (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
     (cond
       ((and is-ret-p (equal ffi-ty "void")) t)
@@ -435,7 +435,7 @@
 
 ;; Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
 ;; the compiled object defines its runtime routines, trampolines and globals under these prefixes.
-(def xa-ffi-internal-prefix (s)
+(def- xa-ffi-internal-prefix (s)
   (cond
     ((and (fx>= (len s) 3) (equal (sub s 0 3) "rt_")) "rt_")
     ((and (fx>= (len s) 3) (equal (sub s 0 3) "xa_")) "xa_")
@@ -443,7 +443,7 @@
     (t nil)))
 
 ;; Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
-(def xa-ffi-libc-reserved-p (s)
+(def- xa-ffi-libc-reserved-p (s)
   (xa-set-has s " malloc free calloc realloc reallocarray posix_memalign aligned_alloc memalign valloc pvalloc malloc_usable_size memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strcat strdup strndup strchr strrchr strstr abort exit _exit _Exit atexit at_quick_exit quick_exit errno environ getauxval dlopen dlsym dlclose dlerror dladdr signal sigaction sigprocmask raise fork vfork execve execvp system getpid gettid syscall setjmp longjmp sigsetjmp siglongjmp printf fprintf sprintf snprintf puts fputs fwrite fread fflush fopen fclose stdin stdout stderr _init _fini "))
 
 ;; Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
@@ -544,7 +544,7 @@
 (def xa-ffi-cli-strict-c-abi-p () (!io !try) (xa-ffi-cli-strict-c-abi-after-dd-p (xa-cli-argv-after-dd)))
 
 ;; Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
-(def xa-ffi-strict-i64-narrow-p (fty nty raw-ty)
+(def- xa-ffi-strict-i64-narrow-p (fty nty raw-ty)
   (and (equal fty "i64")
        (or (equal nty 1)
            (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
@@ -1546,10 +1546,10 @@
           (xa-ffi-classify-win64-at (cdr ps) (fx+ idx 1) (fx+ pos 1) (cons (list idx cls slot sz) acc)))))))
 
 ;; Wrapper for Win64 argument classification starting at positional slot `idx`.
-(def xa-ffi-classify-win64-loop (ps idx acc) (xa-ffi-classify-win64-at ps idx idx acc))
+(def- xa-ffi-classify-win64-loop (ps idx acc) (xa-ffi-classify-win64-at ps idx idx acc))
 
 ;; Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
-(def xa-ffi-classify-indep8-loop (ps idx gpr fpr stk-off max-gpr acc)
+(def- xa-ffi-classify-indep8-loop (ps idx gpr fpr stk-off max-gpr acc)
   (if (null ps)
     (reverse acc)
     (let* ((ty (xa-ffi-param-ty-of (car ps)))
@@ -1578,7 +1578,7 @@
            (cons (list idx "stack" stk-off sz) acc)))))))
 
 ;; Classify Apple arm64 (AAPCS64-Darwin) arguments: packed naturally-aligned fixed stack args, 8-byte variadic stack slots.
-(def xa-ffi-classify-apple-a64-loop (ps idx gpr fpr stk-off nfixed acc)
+(def- xa-ffi-classify-apple-a64-loop (ps idx gpr fpr stk-off nfixed acc)
   (if (null ps)
     (reverse acc)
     (let* ((ty (xa-ffi-param-ty-of (car ps)))

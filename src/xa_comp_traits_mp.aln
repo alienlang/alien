@@ -170,7 +170,7 @@
 ;; Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
 ;; supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
 ;; arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
-(def xa-trmp-super-entry (e disp low tps ctx)
+(def- xa-trmp-super-entry (e disp low tps ctx)
   (let* ((_sh (if (and (pairp e) (xa-asm-proper-list-p e) (symbolp (car e)) (not (null (car e))) (pairp (cdr e)))
                 t
                 (error (cat "Trait error: trait " (cat disp " has a malformed :super clause")))))
@@ -196,7 +196,7 @@
       (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))))
 
 ;; Indices into the declaring trait's parameters of every argument of a supertrait entry.
-(def xa-trmp-super-idxs (xs tps sdisp disp acc)
+(def- xa-trmp-super-idxs (xs tps sdisp disp acc)
   (if (null (pairp xs))
     (reverse acc)
     (let* ((a (car xs))
@@ -289,7 +289,7 @@
 ;; Determinacy and mention check of each method of a Wave-T15 trait: every trait parameter must occur in a
 ;; parameter type or the return type outside projection arguments. Slot 5 becomes the first-parameter dispatch
 ;; index of the first trait parameter (-1 when none) and slot 8 the record `((tp . arg-index-or-nil) ...)`.
-(def xa-trmp-method-dets (recs tps disp ctx acc)
+(def- xa-trmp-method-dets (recs tps disp ctx acc)
   (if (null recs)
     (reverse acc)
     (let* ((r (car recs))
@@ -368,7 +368,7 @@
     (t nil)))
 
 ;; Target types of an impl form, `(T1 ... Tn)`.
-(def xa-trmp-impl-targets (f)
+(def- xa-trmp-impl-targets (f)
   (let ((h (xa-trmp-impl-hdr f))) (if (pairp h) (cdr h) nil)))
 
 ;; Wave-T15 A+B: rejects an impl any of whose target positions is a structural record type, written directly or
@@ -414,7 +414,7 @@
 ;;; distinct impl variables, or `(v var)` for a bare impl variable.
 
 ;; Parses one target position of an impl into its pattern; `ivs` names the impl's own variables.
-(def xa-trmp-parse-pattern (ty ivs tdisp tydisp ctx)
+(def- xa-trmp-parse-pattern (ty ivs tdisp tydisp ctx)
   (let ((nm (xa-tr-tyname ty)))
     (cond
       ((and nm (xa-str-in-list-p nm ivs)) (list 'v nm))
@@ -454,7 +454,7 @@
     (t (xa-trmp-pattern-vars (cdr pats) acc))))
 
 ;; Linearity: no impl variable occurs twice across the target positions.
-(def xa-trmp-chk-linear (vs seen tdisp)
+(def- xa-trmp-chk-linear (vs seen tdisp)
   (cond
     ((null vs) t)
     ((xa-sb-has-p (car vs) seen)
@@ -469,7 +469,7 @@
     (t (error (cat "Impl error: impl variable " (cat (car ivs) (cat " does not occur in the target of trait " tdisp)))))))
 
 ;; Anchoring: a parameterized impl needs at least one concrete or constructor position.
-(def xa-trmp-chk-anchor (pats tdisp)
+(def- xa-trmp-chk-anchor (pats tdisp)
   (cond
     ((null pats) (error (cat "Impl error: impl of " (cat tdisp " must anchor at least one position"))))
     ((eq (car (car pats)) 'v) (xa-trmp-chk-anchor (cdr pats) tdisp))
@@ -500,7 +500,7 @@
     (t nil)))
 
 ;; Tests whether two pattern tuples overlap position-wise (O(N)).
-(def xa-trmp-overlap-p (ps qs)
+(def- xa-trmp-overlap-p (ps qs)
   (cond
     ((or (null ps) (null qs)) t)
     ((xa-trmp-pat-overlap-p (car ps) (car qs)) (xa-trmp-overlap-p (cdr ps) (cdr qs)))
@@ -841,7 +841,7 @@
 
 ;; Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 ;; table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-(def xa-trmp-want-ctor (hn0 n w0 ctx)
+(def- xa-trmp-want-ctor (hn0 n w0 ctx)
   (let* ((hn (xa-bi-name hn0))
          (w (xa-trmp-unopt w0))
          (wh (if (and (pairp w) (symbolp (car w))) (string-downcase (str (car w))) nil))
@@ -983,7 +983,7 @@
 ;; (returning `'fail`) on a constructor mismatch, an arity mismatch or a second binding of one parameter to a
 ;; different type key; imprecise inferred types are wildcards, and projections are skipped (matched last by the
 ;; caller once their arguments are bound). Returns the extended AVL environment.
-(def xa-trmp-match (pat ty tpset env ctx)
+(def- xa-trmp-match (pat ty tpset env ctx)
   (xa-trmp-match-loop (list (cons pat ty)) tpset env ctx))
 
 ;; Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
@@ -1080,7 +1080,7 @@
 
 ;; Step 3: the unique in-scope constraint (`" ?cons"`) of trait `tlow` whose already-known positions match the
 ;; call binds the remaining parameters; zero or several matches leave them unbound.
-(def xa-trmp-scope-resolve (tlow ttps env tps)
+(def- xa-trmp-scope-resolve (tlow ttps env tps)
   (let ((h (xa-avl-get " ?cons" tps)))
     (if (or (null h) (null (xa-trmp-unbound ttps env nil)))
       env
@@ -1436,7 +1436,7 @@
 
 ;; Header ambiguity check (Decision A10): every header type variable of a constrained generic must occur in a
 ;; parameter type or the return type outside projection arguments.
-(def xa-trmp-chk-hdr-determined (alltp ptys ret fname ctx)
+(def- xa-trmp-chk-hdr-determined (alltp ptys ret fname ctx)
   (cond
     ((null alltp) t)
     ((or (xa-trmp-mentions-p ptys (car alltp) ctx) (xa-trmp-mentions-p ret (car alltp) ctx))
@@ -1786,7 +1786,7 @@
 ;;; traits and their impls publish these shapes; every other trait and impl keeps the Wave-T11 records byte for byte.
 
 ;; Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record.
-(def xa-trmp-meta2-trait (tlow trec)
+(def- xa-trmp-meta2-trait (tlow trec)
   (xa-append-fast
     (list '__xa_trait_meta2 tlow (nth 0 trec) (xa-trmp-trec-tps trec) (xa-trmp-meta2-methods (nth 2 trec) nil)
       (xa-trmp-trec-smaps trec) (xa-trmp-meta2-assocs (xa-trmp-trec-assocs trec) nil) (xa-trmp-defaulted (nth 2 trec) nil))
@@ -1815,7 +1815,7 @@
 ;; bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
 ;; impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
 ;; instead of the effect-free Wave-T11 record, which importers would read as pure.
-(def xa-trmp-meta2-impl-p (f ctx)
+(def- xa-trmp-meta2-impl-p (f ctx)
   (let* ((h (xa-trmp-impl-hdr f))
          (trec (if (and (pairp h) (symbolp (car h)) (not (null (car h)))) (xa-trmp-trec (string-downcase (str (car h))) ctx) nil)))
     (and (pairp h) (pairp (cdr h))
@@ -1827,7 +1827,7 @@
 ;; Declaration-only discovery of one impl's record (`xa-xif-discover-traits-impls`): patterns, published method
 ;; names, variable constraints and associated type bindings, read from the impl form alone (no trait or type
 ;; reference is resolved, so a sibling's trait or type stays a plain name).
-(def xa-trmp-meta2-impl (f ctx)
+(def- xa-trmp-meta2-impl (f ctx)
   (let* ((pimpl (xa-trmp-pimpl-form-p f))
          (h (xa-trmp-impl-hdr f))
          (tlow (string-downcase (str (car h))))
@@ -1939,7 +1939,7 @@
             acc))))))
 
 ;; `("<var>" "<trait>" ...)` entries of an impl's variable declarations, lowercased.
-(def xa-trmp-iface-ivars (ps acc)
+(def- xa-trmp-iface-ivars (ps acc)
   (cond
     ((null (pairp ps)) (reverse acc))
     ((and (symbolp (car ps)) (not (null (car ps)))) (xa-trmp-iface-ivars (cdr ps) (cons (list (string-downcase (str (car ps)))) acc)))
@@ -1948,7 +1948,7 @@
     (t (xa-trmp-iface-ivars (cdr ps) acc))))
 
 ;; Published patterns of an impl's targets: a variable symbol, a `(ctor var ...)` list, or a concrete key string.
-(def xa-trmp-iface-pats (tys ivs acc)
+(def- xa-trmp-iface-pats (tys ivs acc)
   (if (null (pairp tys))
     (reverse acc)
     (let* ((ty (car tys))

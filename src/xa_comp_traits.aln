@@ -430,7 +430,7 @@
         (t (xa-tr-has-bang-loop rem))))))
 
 ;; Entry point of the `!unique` / `!effect` ban inside trait method parameter and return types.
-(def xa-tr-has-bang-p (x)
+(def- xa-tr-has-bang-p (x)
   (xa-tr-has-bang-loop (list x)))
 
 ;; Substitutes one type-parameter name with a concrete type inside a declared type expression.
@@ -470,7 +470,7 @@
     (t (reverse acc))))
 
 ;; Normalizes the optional effect clause of a trait or impl method into a comparable name list.
-(def xa-tr-norm-effs (has raw)
+(def- xa-tr-norm-effs (has raw)
   (cond
     ((null has) nil)
     ((symbolp raw) (list (string-downcase (str raw))))
@@ -732,7 +732,7 @@
 ;; Validates one `(Super a)` entry of a `:super` clause into the supertrait's lowercase name: the name must be
 ;; a trait already declared (a module-qualified `m/Eq` included) and must be applied to the declaring trait's
 ;; own type parameter, so a supertrait can never constrain an unrelated type.
-(def xa-tr-super-name (e disp tp low ctx)
+(def- xa-tr-super-name (e disp tp low ctx)
   (let* ((_sh (if (and (pairp e) (xa-asm-proper-list-p e) (symbolp (car e)) (not (null (car e)))
                     (pairp (cdr e)) (null (cdr (cdr e))) (symbolp (nth 1 e)) (not (null (nth 1 e))))
                 t
@@ -787,11 +787,11 @@
     (if (null h) tlow (nth 0 (cdr h)))))
 
 ;; Validates one `(trait (Name a) [:super ...] (method ...) ...)` declaration into the shared trait table.
-(def xa-tr-add-trait (f ctx)
+(def- xa-tr-add-trait (f ctx)
   (if (xa-trmp-trait-form-p f) (xa-trmp-add-trait f ctx) (xa-tr-add-trait-1 f ctx)))
 
 ;; The Wave-T11 single-parameter path of `xa-tr-add-trait`.
-(def xa-tr-add-trait-1 (f ctx)
+(def- xa-tr-add-trait-1 (f ctx)
   (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
          (_sh (if (and (xa-asm-proper-list-p f) (pairp hdr) (xa-asm-proper-list-p hdr) (symbolp (car hdr)))
                 t
@@ -833,7 +833,7 @@
 
 ;; Records a struct or variant field accessor so monomorphization can infer the type it reads back (after alias
 ;; expansion, the owner's type parameters `tvs` shadowing aliases of the same name).
-(def xa-tr-add-fields (owner fields tvs ctx)
+(def- xa-tr-add-fields (owner fields tvs ctx)
   (if (null (pairp fields))
     ctx
     (let* ((fl (car fields))
@@ -867,7 +867,7 @@
     (t nil)))
 
 ;; Collects every user type name, constructor and accessor a trait impl or type inference may name.
-(def xa-tr-collect-types (forms ctx)
+(def- xa-tr-collect-types (forms ctx)
   (if (null forms)
     ctx
     (let ((f (car forms)))
@@ -964,7 +964,7 @@
   (if (null hps) nm (cons nm hps)))
 
 ;; Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
-(def xa-tr-lower-method (d trec tlow tdisp tycomp tydisp tysym hps seen ctx)
+(def- xa-tr-lower-method (d trec tlow tdisp tycomp tydisp tysym hps seen ctx)
   (let* ((_sh (if (and (pairp d) (symbolp (car d)) (xa-asm-proper-list-p d)
                     (xa-str-in (string-downcase (str (car d))) "def" "defun" "def-" "defun-local")
                     (pairp (cdr d)) (symbolp (nth 1 d)) (pairp (cdr (cdr d))))
@@ -1241,7 +1241,7 @@
 ;; generate one `__xat_impl_` name. The z-encoding of `xa-tr-zenc` is injective, so `(impl (Ord A-B) ...)` and
 ;; `(impl (Ord A_B) ...)` lower to `__xat_impl_ord_az2db_cmp` and `__xat_impl_ord_az5fb_cmp` and this never fires;
 ;; it keeps a later generated `def` from silently answering both dispatch sites should the encoding ever regress.
-(def xa-tr-chk-impl-name-uniq (mangled owner ctx)
+(def- xa-tr-chk-impl-name-uniq (mangled owner ctx)
   (let ((prev (xa-avl-get (cat "mn:" mangled) ctx)))
     (if (or (null prev) (equal (cdr prev) owner))
       (xa-avl-put (cat "mn:" mangled) owner ctx)
@@ -1273,7 +1273,7 @@
 ;; named type: a structured one such as `(list i64)` is implemented through a parameterized impl of its
 ;; constructor (`xa-tr-lower-pimpl`), which keeps one impl per trait and constructor and so keeps coherence
 ;; decidable without an overlap search.
-(def xa-tr-lower-impl (f ctx)
+(def- xa-tr-lower-impl (f ctx)
   (let* ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
          (_sh (if (and (xa-asm-proper-list-p f) (pairp hdr) (xa-asm-proper-list-p hdr)
                     (symbolp (car hdr)) (pairp (cdr hdr)) (null (cdr (cdr hdr))))
@@ -1436,7 +1436,7 @@
     (t (xa-tr-cparam-list-p (cdr ps)))))
 
 ;; Tests whether a `def` header declares at least one trait-constrained type parameter.
-(def xa-tr-cparam-hdr-p (hdr)
+(def- xa-tr-cparam-hdr-p (hdr)
   (if (and (pairp hdr) (xa-asm-proper-list-p hdr)) (xa-tr-cparam-list-p (cdr hdr)) nil))
 
 ;; Lowercase name a `def`/`def-`/`defun`/`defun-local` header declares, or nil for a malformed header; both the
@@ -1771,7 +1771,7 @@
 ;; Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
 ;; or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
 ;; is what lets the linker reject a duplicate across units.
-(def xa-tr-metas-loop (forms ctx acc)
+(def- xa-tr-metas-loop (forms ctx acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -1942,7 +1942,7 @@
 
 ;; Seeds the trait table with every trait and impl the sibling interface exports, and with the struct and ADT types
 ;; its `__xa_struct_meta` / `__xa_data_meta` records declare, so this unit may implement a trait for a sibling's type.
-(def xa-tr-seed-loop (forms ctx)
+(def- xa-tr-seed-loop (forms ctx)
   (if (null forms)
     ctx
     (let ((f (car forms)))

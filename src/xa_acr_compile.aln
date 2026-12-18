@@ -328,7 +328,7 @@
 ;; CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
 ;; idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
 ;; keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
-(def xa-acr-cl-push-ex-form (w-sym act-sym held-lock-p pub-all-p)
+(def- xa-acr-cl-push-ex-form (w-sym act-sym held-lock-p pub-all-p)
   (let ((pub (car (xa-std-parse-lisp
                     (if pub-all-p
                       "(store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb)"
@@ -1382,11 +1382,11 @@
 ;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
 ;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
 ;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
-(def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+(def- xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
   (xa-acr-compile-x64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
 
 ;; `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
-(def xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
+(def- xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (if (stringp td) (xa-tgt-lookup td) td))
          (_tchk (if (null td0) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
          (td1 (xa-acr-x64-obj-td td0 lib-p))

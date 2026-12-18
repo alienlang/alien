@@ -39,7 +39,7 @@
         (xa-xao-unit-mod-exports (cdr forms) acc)))))
 
 ;; Build the per-unit mangling map (`name -> __xam_p<uid>_<name>`) for pure private helpers (`def-`/`defun-local`).
-(def xa-xao-collect-priv-rmap (forms uid rmap)
+(def- xa-xao-collect-priv-rmap (forms uid rmap)
   (if (null (pairp forms))
     rmap
     (let* ((f (car forms))
@@ -303,7 +303,7 @@
       (cons 'defmacro (cons (nth 1 mf) (cons ps nbody))))))
 
 ;; Check whether a `defmacro` is globally visible (top-level or explicitly exported from its `module`).
-(def xa-xao-mac-exported-p (mf mod-exps)
+(def- xa-xao-mac-exported-p (mf mod-exps)
   (let* ((mnm (string-downcase (str (nth 1 mf))))
          (sl (string-find mnm "/" 0)))
     (if (< sl 0)
@@ -311,7 +311,7 @@
       (not (null (xa-avl-get mnm mod-exps))))))
 
 ;; Build the mangling map (`name -> __xam_p<uid>_<name>`) for pure public functions across XAO units.
-(def xa-xao-collect-pub-rmap (forms uid rmap)
+(def- xa-xao-collect-pub-rmap (forms uid rmap)
   (if (null (pairp forms))
     rmap
     (let* ((f (car forms))
@@ -345,7 +345,7 @@
     (xa-xao-merge-avl-keys (xa-avl-keys-stk (list over) nil) over base)))
 
 ;; Partition a unit's forms into module-private macros, exported macros, and non-macro forms.
-(def xa-xao-split-unit-macs (forms mod-exps priv-macs exp-macs other-forms)
+(def- xa-xao-split-unit-macs (forms mod-exps priv-macs exp-macs other-forms)
   (if (null forms)
     (list (reverse priv-macs) (reverse exp-macs) (reverse other-forms))
     (let ((f (car forms)))
@@ -356,7 +356,7 @@
         (xa-xao-split-unit-macs (cdr forms) mod-exps priv-macs exp-macs (cons f other-forms))))))
 
 ;; Filter a form list down to `defmacro` forms whose names appear in `mset`.
-(def xa-xao-pick-mset-macs (forms mset acc)
+(def- xa-xao-pick-mset-macs (forms mset acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -366,7 +366,7 @@
         (xa-xao-pick-mset-macs (cdr forms) mset acc)))))
 
 ;; Iteratively expand a fixed subset (`base-mset`) of macros in sandbox waves until none of them remain active.
-(def xa-xao-run-base-waves (forms base-mset start-id pass-num allow-pre left) !jit
+(def- xa-xao-run-base-waves (forms base-mset start-id pass-num allow-pre left) !jit
   (let ((act-macs (xa-xao-pick-mset-macs forms base-mset nil)))
     (cond
       ((null act-macs) (cons t forms))
@@ -427,11 +427,11 @@
                 (xa-append-fast pmacs new-after)))))))))
 
 ;; Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
-(def xa-xao-expand-priv-mod-macs (um mod-exps) !jit
+(def- xa-xao-expand-priv-mod-macs (um mod-exps) !jit
   (xa-xao-expand-priv-mod-macs-with um mod-exps nil))
 
 ;; Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
-(def xa-xao-index-unit-helpers (forms uid rmap hmap tmap priv-raw pub-raw)
+(def- xa-xao-index-unit-helpers (forms uid rmap hmap tmap priv-raw pub-raw)
   (if (null forms)
     (list hmap tmap (cons priv-raw pub-raw))
     (let ((f (car forms)))
@@ -491,7 +491,7 @@
         (xa-xao-index-unit-helpers (cdr forms) uid rmap hmap tmap priv-raw pub-raw)))))
 
 ;; Validate and collect exported `defmacro` definitions from one XAO unit with their bodies alpha-renamed.
-(def xa-xao-collect-unit-macs (forms uid mod-exps rmap mset macs-acc)
+(def- xa-xao-collect-unit-macs (forms uid mod-exps rmap mset macs-acc)
   (if (null forms)
     (cons mset macs-acc)
     (let ((f (car forms)))
@@ -1015,7 +1015,7 @@
                           (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen mseen facc1 ext rmap))))))))))))))
 
 ;; Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-(def xa-xao-reach-all (todo hmap tmap mmap vseen tseen mseen facc)
+(def- xa-xao-reach-all (todo hmap tmap mmap vseen tseen mseen facc)
   (car (xa-xao-reach-all-ext todo hmap tmap mmap vseen tseen mseen facc nil nil)))
 
 ;; Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
@@ -1040,7 +1040,7 @@
         (xa-xao-pick-top-calls (cdr forms) mgset acc)))))
 
 ;; Validate and collect exported `defmacro` forms produced by expanding macro-generating calls in a unit.
-(def xa-xao-pick-gen-macs (forms uid mod-exps rmap mset acc)
+(def- xa-xao-pick-gen-macs (forms uid mod-exps rmap mset acc)
   (if (null forms)
     (cons mset acc)
     (let ((f (car forms)))
@@ -1066,7 +1066,7 @@
         (xa-xao-pick-gen-macs (cdr forms) uid mod-exps rmap mset acc)))))
 
 ;; Expand top-level macro-generating calls across all XAO units to harvest dynamically generated cross-unit `defmacro`s.
-(def xa-xao-harvest-macgen-units (uinfos mgset base-forms base-mset rmaps mset acc) !jit
+(def- xa-xao-harvest-macgen-units (uinfos mgset base-forms base-mset rmaps mset acc) !jit
   (if (null uinfos)
     acc
     (let* ((ui (car uinfos))
@@ -1137,7 +1137,7 @@
                 (cons aitem aliases)))))))))
 
 ;; Collect public helper forwarding aliases across all macro-generating macros.
-(def xa-xao-collect-mg-pub (tmacs mgset pub-raw seen extra-todo aliases)
+(def- xa-xao-collect-mg-pub (tmacs mgset pub-raw seen extra-todo aliases)
   (if (null tmacs)
     (list seen extra-todo aliases)
     (let* ((tm (car tmacs))
@@ -1179,7 +1179,7 @@
                  (cons aitem aliases))))))))))
 
 ;; Collect private helper forwarding aliases across all macro-generating macros.
-(def xa-xao-collect-mg-priv (tmacs mgset priv-raw pub-raw seen priv-owners extra-todo aliases)
+(def- xa-xao-collect-mg-priv (tmacs mgset priv-raw pub-raw seen priv-owners extra-todo aliases)
   (if (null tmacs)
     (cons extra-todo (reverse aliases))
     (let* ((tm (car tmacs))
@@ -1194,7 +1194,7 @@
             (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))))
 
 ;; Collect both public and private forwarding aliases needed by macro-generating macros.
-(def xa-xao-collect-mg-aliases (tmacs mgset priv-raw pub-raw)
+(def- xa-xao-collect-mg-aliases (tmacs mgset priv-raw pub-raw)
   (let ((pr (xa-xao-collect-mg-pub tmacs mgset pub-raw nil nil nil)))
     (xa-xao-collect-mg-priv tmacs mgset priv-raw pub-raw (nth 0 pr) nil (nth 1 pr) (nth 2 pr))))
 
@@ -1213,7 +1213,7 @@
       (xa-xao-mac-names-set (cdr tmacs) (xa-avl-put mnm t acc)))))
 
 ;; Recover the original unmangled function name from a `__xam_p<uid>_<name>` prelude helper symbol.
-(def xa-xao-mangled-orig-name (s)
+(def- xa-xao-mangled-orig-name (s)
   (let* ((low (string-downcase s))
          (n (len low)))
     (if (xa-umac-xam-pre-p low)
@@ -1254,7 +1254,7 @@
       (xa-xao-pre-type-entries (cdr keys) types (cons (list key (cdr (xa-avl-get key types))) acc)))))
 
 ;; Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction.
-(def xa-xao-macro-prelude (units) !jit
+(def- xa-xao-macro-prelude (units) !jit
   (let* ((outer-types (xa-xao-prescan-types units nil))
          (outer-mods (xa-xao-prescan-mods units nil nil))
          (items0 (xa-xao-macro-prelude-with-types units outer-types outer-mods))
@@ -1335,7 +1335,7 @@
       (xa-xao-vec-to-list-rev v srcv (fx- i 1) (cons val acc)))))
 
 ;; Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
-(def xa-xao-parse-unit-srcs (srcs acc)
+(def- xa-xao-parse-unit-srcs (srcs acc)
   (if (and (null acc) (pairp srcs))
     (let ((n (xa-xao-check-unit-srcs srcs 0)))
       (if (fx>= n 4)
@@ -1377,7 +1377,7 @@
         (xa-xao-after-sep (cdr forms))))))
 
 ;; Collect all function, struct-op, and data-op names locally defined in a unit to avoid colliding with prelude aliases.
-(def xa-xao-unit-fn-names (forms acc)
+(def- xa-xao-unit-fn-names (forms acc)
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -1417,7 +1417,7 @@
     (and (not (null fn)) (xa-umac-xam-pre-p (str fn)))))
 
 ;; Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
-(def xa-xao-extract-other-prelude (pitems uid-str ufn-names acc)
+(def- xa-xao-extract-other-prelude (pitems uid-str ufn-names acc)
   (if (null pitems)
     (reverse acc)
     (let ((it (car pitems)))
@@ -1958,7 +1958,7 @@
           (t (xa-air-shake-finish-u mod1 exps all-std)))))))
 
 ;; Backwards-compatible wrapper for `xa-air-shake-mod-u` when no pre-expansion module provenance is supplied.
-(def xa-air-shake-mod (mod force std-roots keep-all-std-p)
+(def- xa-air-shake-mod (mod force std-roots keep-all-std-p)
   (xa-air-shake-mod-u mod force std-roots keep-all-std-p nil))
 
 ;; Collect, in source order, user functions missing from the retained subsequence. A user override of a
@@ -2470,13 +2470,13 @@
          (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail nil (map) acc))))))
 
 ;; Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
-(def xa-dump-air-mir-jtbl-strs (xs acc)
+(def- xa-dump-air-mir-jtbl-strs (xs acc)
   (if (null xs)
     (xa-join-rev (cons ")" acc))
     (xa-dump-air-mir-jtbl-strs (cdr xs) (cons (xa-ir-sexp-esc (car xs)) (cons " " acc)))))
 
 ;; Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
-(def xa-dump-air-mir-jtbls-sexp-loop (jtbls acc)
+(def- xa-dump-air-mir-jtbls-sexp-loop (jtbls acc)
   (if (null jtbls)
     (xa-join-rev (cons ")" acc))
     (let* ((jt (car jtbls))
@@ -2580,7 +2580,7 @@
   (xa-dump-air-a64-write out-path (xa-dump-air-mir-sexp-chunks forms t t)))
 
 ;; Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
-(def xa-dump-air-a64-inst (ins)
+(def- xa-dump-air-a64-inst (ins)
   (let ((op (car ins))
         (args (cdr ins)))
     (if (null args)
@@ -2588,7 +2588,7 @@
       (xa-ir-sexp-args-loop args (cons (str op) (cons "(" nil))))))
 
 ;; Serialize a list of symbolic AArch64 MIR instructions into an S-expression list body.
-(def xa-dump-air-a64-insts-loop (insts acc)
+(def- xa-dump-air-a64-insts-loop (insts acc)
   (if (null insts)
     (xa-join-rev (cons ")" acc))
     (xa-dump-air-a64-insts-loop (cdr insts) (cons (xa-dump-air-a64-inst (car insts)) acc))))
@@ -2628,7 +2628,7 @@
 ;; Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
 ;; xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
 ;; `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
-(def xa-dump-air-a64-fns-ev-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc fns)
+(def- xa-dump-air-a64-fns-ev-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc fns)
   (if (null funcs)
     (cons acc (reverse fns))
     (let* ((afn (car funcs))
@@ -2653,7 +2653,7 @@
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
 ;; `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
 ;; chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
-(def xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
+(def- xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" 'keep-mod nil t o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -2680,7 +2680,7 @@
     (xa-dump-air-a64-append out-path chunks)))
 
 ;; Append each chunk of `chunks` to `out-path`, returning "OK".
-(def xa-dump-air-a64-append (out-path chunks) (!fs-rw !io !try)
+(def- xa-dump-air-a64-append (out-path chunks) (!fs-rw !io !try)
   (if (null chunks)
     "OK"
     (let ((_a (append-file out-path (car chunks))))

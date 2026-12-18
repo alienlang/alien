@@ -440,7 +440,7 @@
 ;; True when every component of the raw types in worklist `stk` that can hold a callable is a function type with an
 ;; explicit effect annotation. Scalars qualify; `any`, a bare `fn`, an effect-less `(fn (A) R)`, a bare container
 ;; name, a type parameter and a nominal type do not, since a call through such a slot charges no known effect.
-(def xa-fncap-rawt-calls-eff-p (stk)
+(def- xa-fncap-rawt-calls-eff-p (stk)
   (if (null stk)
     t
     (let ((x (car stk))
@@ -1327,7 +1327,7 @@
 
 ;; Explicit-stack per-function capability/effect scanner tracking caps, callees, escapes (escaping `!e` callbacks need
 ;; `!e` declared), parallel workers, typed-effect args, and `!T`/typed binders (alias-expanded `!` binders rejected).
-(def xa-fncap-scan-loop (stk funs st effctx)
+(def- xa-fncap-scan-loop (stk funs st effctx)
   (if (null stk)
     st
     (let* ((it (car stk))

@@ -6,7 +6,7 @@
 
 ;; Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
 ;; the reversed list of per-function instruction chunks.
-(def xa-air-lean-code-loop (funcs fn-lbl-map data-map cmod acc)
+(def- xa-air-lean-code-loop (funcs fn-lbl-map data-map cmod acc)
   (if (null funcs)
     acc
     (let* ((afn (car funcs))
@@ -20,7 +20,7 @@
 
 ;; Record every string operand of insts as a referenced name and every `(0 lbl)` as a defined label, returning
 ;; `(refs . defs)` sets (non-label strings such as condition codes are harmless extra references).
-(def xa-air-lean-label-sets (insts refs defs)
+(def- xa-air-lean-label-sets (insts refs defs)
   (if (null insts)
     (cons refs defs)
     (let ((ins (car insts)))
@@ -37,7 +37,7 @@
 
 ;; Seed the label table with a distinct 16-byte-spaced address past the code region for every referenced name the
 ;; stream does not define (runtime routines, data and runtime-template labels), so external branches stay rel32.
-(def xa-air-lean-seed-ext (names defs va tbl)
+(def- xa-air-lean-seed-ext (names defs va tbl)
   (cond
     ((null names) tbl)
     ((xa-sb-has-p (car names) defs) (xa-air-lean-seed-ext (cdr names) defs va tbl))
@@ -46,7 +46,7 @@
 ;; Lower forms through the shaken `air-m4b` x86-64 pipeline (`-O1` or `-O2`), relax the user code exactly like the
 ;; ELF writer, and render every MIR instruction as a Lean 4 `RawEncCheck` obligation (`.invalidOp` fails closed for
 ;; any opcode the model does not cover).
-(def xa-dump-air-lean-core (forms o2) (!jit !io !try)
+(def- xa-dump-air-lean-core (forms o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -98,7 +98,7 @@
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-(def xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
+(def- xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
   (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst target
     (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target)))
 
@@ -107,7 +107,7 @@
   (xa-air-compile-fns-tgt-loop funcs fn-lbl-map data-map cmod fast-ra-p sst (xa-air-ra-target-x64)))
 
 ;; Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-(def xa-air-par-compile-chunk-loop (funcs fn-lbl-map data-map mod fast-ra-p sst sdefs target nogc-fns nhr-ctx)
+(def- xa-air-par-compile-chunk-loop (funcs fn-lbl-map data-map mod fast-ra-p sst sdefs target nogc-fns nhr-ctx)
   (if (null funcs)
     (list mod sst sdefs)
     (let* ((afn (car funcs))
@@ -262,7 +262,7 @@
 
 ;; Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
 ;; record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
-(def xa-air-par-rt-lower-compile-chunk (task)
+(def- xa-air-par-rt-lower-compile-chunk (task)
   (let* ((base-id (nth 0 task))
          (chunk-rforms (nth 1 task))
          (mod1b (nth 2 task))
@@ -296,33 +296,33 @@
           (nth 3 res))))
 
 ;; Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order.
-(def xa-air-rr-unchunk-loop (cvecs j n nworkers acc)
+(def- xa-air-rr-unchunk-loop (cvecs j n nworkers acc)
   (if (fx>= j n)
     (reverse acc)
     (xa-air-rr-unchunk-loop cvecs (fx+ j 1) n nworkers
       (cons (at (at cvecs (mod j nworkers)) (/ j nworkers)) acc))))
 
 ;; Collects element 11 of every worker result as a vector per chunk (index = round-robin position).
-(def xa-air-rr-chunk-vecs-loop (res-vec idx acc)
+(def- xa-air-rr-chunk-vecs-loop (res-vec idx acc)
   (if (fx>= idx (vec-len res-vec))
     (xa-air-list-to-vec (reverse acc))
     (xa-air-rr-chunk-vecs-loop res-vec (fx+ idx 1) (cons (xa-air-list-to-vec (nth 11 (at res-vec idx))) acc))))
 
 ;; Scan forward to the next space delimiter (byte 32) or `end` without calling `string-find`.
-(def xa-comp-tmpl-skip-to-sp (s i end)
+(def- xa-comp-tmpl-skip-to-sp (s i end)
   (if (or (fx>= i end) (fx= (char-code-at s i) 32))
     i
     (xa-comp-tmpl-skip-to-sp s (fx+ i 1) end)))
 
 ;; Split line 0 of the template table into a label dictionary vector using inline byte scanning.
-(def xa-comp-tmpl-words (s i end acc)
+(def- xa-comp-tmpl-words (s i end acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
     (let ((j (xa-comp-tmpl-skip-to-sp s i end)))
       (xa-comp-tmpl-words s (fx+ j 1) end (cons (sub s i j) acc)))))
 
 ;; Decode the final 0..7 bytes `[i, j)` of a template base64 code run, enforcing identical corruption checks.
-(def xa-comp-tmpl-run-tail (lut s i j acc)
+(def- xa-comp-tmpl-run-tail (lut s i j acc)
   (let ((nc (fx- j i)))
     (if (fx= nc 0)
       (cons 0 acc)
@@ -333,7 +333,7 @@
           (cons nb (cons (fxor (fxshl nb 56) w) acc)))))))
 
 ;; Single-pass base64 code-run decoder consuming 8 chars per step directly from `s` without pre-scanning for space.
-(def xa-comp-tmpl-run-direct (lut s i end pos acc)
+(def- xa-comp-tmpl-run-direct (lut s i end pos acc)
   (if (fx<= (fx+ i 8) end)
     (let ((v0 (char-code-at lut (char-code-at s i)))
           (v1 (char-code-at lut (char-code-at s (fx+ i 1))))
@@ -361,7 +361,7 @@
       (list (fx+ j 1) (fx+ pos (car rt)) (cdr rt)))))
 
 ;; Decode line 1 reusable pool pieces in a single pass per piece into `(byte-len . fwd-words-list)` entries.
-(def xa-comp-tmpl-pieces (lut s i end acc)
+(def- xa-comp-tmpl-pieces (lut s i end acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
@@ -504,7 +504,7 @@
            (at index 1) (at index 2) (at index 3) lut (at index 5) (at index 6)))))
 
 ;; Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager.
-(def xa-comp-tmpl-materialize-pieces (index starts)
+(def- xa-comp-tmpl-materialize-pieces (index starts)
   (let* ((subs (at index 0)) (n (vec-len subs)) (lut (at index 4)))
     (if (and (fx> n 0) (vecp (at (at subs 0) 2)))
       index
@@ -613,7 +613,7 @@
         collect-bc-p (if collect-bc-p (cons (nth 4 r) bvecs) bvecs)))))
 
 ;; Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
-(def xa-comp-tmpl-defs (lut s i end dict labels pos sdefs)
+(def- xa-comp-tmpl-defs (lut s i end dict labels pos sdefs)
   (cond
     ((or (fx>= i end) (not (fx= (char-code-at s i) 33))) (cons i sdefs))
     ((fx> (fx+ i 3) end) (xa-air-m4b-tmpl-corrupt))
@@ -625,7 +625,7 @@
        (xa-comp-tmpl-defs lut s (fx+ j 1) end dict labels pos (cons (cons label addr) sdefs))))))
 
 ;; Fast template code decoder handling fixed-width `@XX`/`#XX` tokens and single-pass base64 runs with zero `string-find` calls.
-(def xa-comp-tmpl-code (lut s i end sdict pieces pos labels acc)
+(def- xa-comp-tmpl-code (lut s i end sdict pieces pos labels acc)
   (if (fx>= i end)
     (cons pos acc)
     (let ((c (char-code-at s i)))
@@ -650,7 +650,7 @@
            (xa-comp-tmpl-code lut s (nth 0 r) end sdict pieces (nth 1 r) labels (nth 2 r))))))))
 
 ;; Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates.
-(def xa-comp-tmpl-link-fast (index start cur-id mod pos acc sdefs)
+(def- xa-comp-tmpl-link-fast (index start cur-id mod pos acc sdefs)
   (let* ((sub (at (at index 0) (fxand start 15)))
          (s (at sub 0))
          (dict (at sub 1))
@@ -692,13 +692,13 @@
       (list (fx+ id1 gap) m1 (car code) (cdr code) (cdr df) bclos))))
 
 ;; Insert every alternate entry-point symbol from an `(entry name ...)` attribute into `acc`.
-(def xa-comp-rt-reg-entry-key-names (names acc)
+(def- xa-comp-rt-reg-entry-key-names (names acc)
   (if (null names)
     acc
     (xa-comp-rt-reg-entry-key-names (cdr names) (xa-sb-put (str (car names)) t acc))))
 
 ;; Record alternate `(entry name ...)` labels from routine attributes as `name -> t` keys without allocating descriptor tuples.
-(def xa-comp-rt-reg-alias-keys (attrs acc)
+(def- xa-comp-rt-reg-alias-keys (attrs acc)
   (if (null attrs)
     acc
     (let ((it (car attrs)))
@@ -707,7 +707,7 @@
         (xa-comp-rt-reg-alias-keys (cdr attrs) acc)))))
 
 ;; Single-pass walk over `xa-air-rt-full-merged-forms` extracting `(data rforms key-map)` without scanning `sigs` or arities.
-(def xa-comp-rt-full-fast-loop (forms data-rev rforms-rev key-m)
+(def- xa-comp-rt-full-fast-loop (forms data-rev rforms-rev key-m)
   (if (null forms)
     (list (reverse data-rev) (reverse rforms-rev) (xa-air-rt-add-tramp-lbls key-m))
     (let ((f (car forms)))
@@ -938,7 +938,8 @@
 (def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0 tmpl)
   (let ((n (xa-list-len rforms)))
     (if (and (>= n 1) (null (xa-cmod-sandbox-p cmod)))
-      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+      (let* ((cmodp (let ((cm0 (xa-air-preintern-data-loop mod-data cmod)))
+                      (if (equal target-s "x86-64") (xa-be-x64-emit-rt-ro-raw-data mod-data cm0) cm0)))
              (nworkers (if (>= n 48) 8 1))
              (id0 (xa-cmod-xcmid cmodp))
              ;; The stage's template index is shared with the dependency walk.
@@ -966,7 +967,11 @@
                  (full-forms (xa-air-rt-full-merged-forms-lazy))
                  (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
                  (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
-                 (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
+                 (dm1 (if (null data-map)
+                        (if (equal target-s "x86-64")
+                          (xa-be-x64-build-rt-data-map mod-data (map))
+                          (xa-be-x64-build-data-map-loop mod-data (map)))
+                        data-map))
                  (tasks (xa-air-split-chunks-rr (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) nworkers id0 10000000 cmodw
                           flm1 dm1 sigs1 (list target-s bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
                  (res-vec (if (fx= nworkers 1)
@@ -988,9 +993,15 @@
       (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms-lazy) nil))
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
-             (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
+             (x64-ro-p (and (equal target-s "x86-64") (null data-map) (not (null rforms))))
+             (cmod1 (if x64-ro-p (xa-be-x64-emit-rt-ro-raw-data mod-data cmod) cmod))
+             (dm1 (if (null data-map)
+                    (if x64-ro-p
+                      (xa-be-x64-build-rt-data-map mod-data (map))
+                      (xa-be-x64-build-data-map-loop mod-data (map)))
+                    data-map))
              (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) target-s sigs1 bclo-tbl
-                    flm1 dm1 cmod sst0 nil (xa-air-ra-target-x64) nil nil)))
+                    flm1 dm1 cmod1 sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
 
 ;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
@@ -1048,7 +1059,7 @@
             (xa-rev-prepend (cdr payload) dacc-rev)))))))
 
 ;; Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
-(def xa-air-top-fn-p (fname top-fn funs)
+(def- xa-air-top-fn-p (fname top-fn funs)
   (or (equal fname top-fn)
       (and (null (xa-sb-get fname funs))
            (let* ((pfx (cat "__air_lam_" (cat top-fn "_")))
@@ -1158,7 +1169,7 @@
     (xa-chunks-to-hex-safe (cdr packed))))
 
 ;; Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.
-(def xa-air-m4b-data-tstr (lbl sval acc)
+(def- xa-air-m4b-data-tstr (lbl sval acc)
   (let* ((slen (len sval))
          (rawlen (+ 17 slen))
          (pad8 (xa-align8-pad rawlen))
@@ -1174,7 +1185,7 @@
       (zero-bytes zpad))))
 
 ;; Emit static builtin closure objects (`rt_clo_*`) referenced by the program or runtime in M4b `.data`.
-(def xa-air-m4b-data-bclos (refs tbl acc)
+(def- xa-air-m4b-data-bclos (refs tbl acc)
   (if (null refs)
     acc
     (let* ((clbl (car refs))
@@ -1204,7 +1215,7 @@
     (zero-bytes 40)))
 
 ;; Emit a labeled zero-initialized byte block of size `n` in M4b `.data`.
-(def xa-air-m4b-data-z (lbl n acc)
+(def- xa-air-m4b-data-z (lbl n acc)
   (xa-asm acc (label lbl) (zero-bytes n)))
 
 ;; True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
@@ -1240,7 +1251,7 @@
             ((fx= tag 109) (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-rt-data-q nm (fx- 0 val) acc)))
             (t (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-air-m4b-data-z nm val acc)))))))))
 
-(def xa-air-m4b-rt-data-scalars (acc)
+(def- xa-air-m4b-rt-data-scalars (acc)
   (let* ((s1 "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 ")
          (a1 (xa-air-m4b-data-eb-reg (xa-air-m4b-rt-data-flat s1 0 (len s1) acc)))
          (s2 "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile ")
@@ -1256,7 +1267,7 @@
         (if tstr-p (xa-air-m4b-data-tstr (car p) (cdr p) acc) (xa-rt-data-packed-cstr (car p) (cdr p) acc))))))
 
 ;; Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
-(def xa-air-m4b-rt-data-cstrs (acc)
+(def- xa-air-m4b-rt-data-cstrs (acc)
   (xa-asm
     (xa-air-m4b-rt-data-str-loop
       '(("m4b_msg_bad_try" . "xa-try expects a 0-arg function\n")
@@ -1298,7 +1309,7 @@
 
 ;; Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 ;; enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.
-(def xa-rt-detect-avx512-onto (acc)
+(def- xa-rt-detect-avx512-onto (acc)
   (xa-append-fast
     '((21) (0 ".Lm4b_a512_dn") (17 "rt_has_avx512vl_dq" 0) (4 0 1) (0 ".Lm4b_a512_ok") (21) (19 3) (0 ".Lm4b_a512_pop") (21) (6 "e" ".Lm4b_a512_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_avx512") (11 8 8) (6 "e" ".Lm4b_a512_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_a512_lp") (6 "e" ".Lm4b_a512_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_a512_pop") (10 3 32771) (31 3 32771) (35 3 16) (103) (27 1 1) (4 0 7) (6 "ne" ".Lm4b_a512_pop") (10 0 230) (31 0 230) (104) (27 1 1) (18 3) (6 "e" ".Lm4b_a512_dn") (10 0 0) (16 0 "rt_has_avx2_fma") (0 "m4b_detect_avx512vl_dq"))
     acc))
@@ -1317,7 +1328,7 @@
 
 ;; Emit `m4b_detect_sse41()`: sets `rt_has_sse41` to 1 when CPUID.1:ECX bit 19 (SSE4.1) is set and
 ;; `ALIEN_NO_SSE41=1` is absent from `rt_cli_envp`, else leaves 0 (SSE2 fallback). Preserves rbx.
-(def xa-rt-detect-sse41-onto (acc)
+(def- xa-rt-detect-sse41-onto (acc)
   (xa-append-fast
     '((21) (0 ".Lm4b_s41_dn") (17 "rt_has_sse41" 0) (4 0 1) (0 ".Lm4b_s41_ok") (21) (6 "e" ".Lm4b_s41_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_sse41") (11 8 8) (6 "e" ".Lm4b_s41_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_s41_lp") (6 "e" ".Lm4b_s41_ok") (10 8 0) (16 8 "rt_cli_envp") (6 "e" ".Lm4b_s41_dn") (13 1 524288) (19 3) (103) (4 0 1) (18 3) (0 "m4b_detect_sse41"))
     acc))
@@ -1331,14 +1342,14 @@
     acc))
 
 ;; Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table.
-(def xa-air-m4b-rt-jsym-strs (syms idx acc)
+(def- xa-air-m4b-rt-jsym-strs (syms idx acc)
   (if (null syms)
     acc
     (xa-air-m4b-rt-jsym-strs (cdr syms) (+ idx 1)
       (xa-rt-data-cstr (cat "rt_js_" (str idx)) (car syms) acc))))
 
 ;; Emit `(name-ptr, symbol-addr)` entries terminated by `(0, 0)` for `rt_jit_symtab`.
-(def xa-air-m4b-rt-jsym-ents (syms idx acc)
+(def- xa-air-m4b-rt-jsym-ents (syms idx acc)
   (if (null syms)
     (xa-asm acc
       (quad-data 0)
@@ -1351,7 +1362,7 @@
 
 ;; Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
 ;; AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
-(def xa-air-m4b-rt-symtab-onto (jit-syms acc)
+(def- xa-air-m4b-rt-symtab-onto (jit-syms acc)
   (if (null jit-syms)
     (xa-asm acc
       (align8)
@@ -1550,7 +1561,7 @@
 
 ;; Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
 ;; (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
-(def xa-m4b-data-objs-from-parts (rtdata udata bsssize datavaddr)
+(def- xa-m4b-data-objs-from-parts (rtdata udata bsssize datavaddr)
   (let* ((rt-split (xa-rt-bss-split rtdata 0 49))
          (u-split (xa-rt-bss-split udata 0 49))
          (prd (xa-pass1-data (car rt-split) 0 datavaddr (map)))
@@ -2625,7 +2636,7 @@
         (xa-air-opt-rebuild-fn fn bs3)))))
 
 ;; Picks "fix" or a concrete container `(kind K)` from a verified AIR fact list, else nil.
-(def xa-air-opt-h-mv-pick-fact-pub (fl)
+(def- xa-air-opt-h-mv-pick-fact-pub (fl)
   (cond
     ((null fl) nil) ((equal (car fl) "fix") "fix")
     ((and (pairp (car fl)) (equal (car (car fl)) "kind") (pairp (cdr (car fl)))

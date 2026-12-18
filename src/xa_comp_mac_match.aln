@@ -153,7 +153,7 @@
              (t (xa-mac-pt-compound hn args vexpr allow-adt kstk stbl gid)))))))))
 
 ;; Hoists a non-symbol scrutinee into a fresh gensym before compiling compound pattern tests so it evaluates once.
-(def xa-mac-pt-compound (hn args vexpr allow-adt kstk stbl gid)
+(def- xa-mac-pt-compound (hn args vexpr allow-adt kstk stbl gid)
   (if (symbolp vexpr)
     (xa-mac-pt-compound-sym hn args vexpr allow-adt kstk stbl gid)
     (let* ((gp (xa-mac-gensym gid))
@@ -162,7 +162,7 @@
       (xa-mac-pt-compound-sym hn args vs allow-adt (cons (list 2 vs vexpr) kstk) stbl gid1))))
 
 ;; Compiles structural predicates for `cons`, `vec`, `or`, struct, and ADT variant patterns with arity checking.
-(def xa-mac-pt-compound-sym (hn args vs allow-adt kstk stbl gid)
+(def- xa-mac-pt-compound-sym (hn args vs allow-adt kstk stbl gid)
   (cond
     ((equal hn "cons")
      (if (not (equal (xa-list-len args) 2))
@@ -252,7 +252,7 @@
 
 ;; Pushes variable-bearing vector/struct/variant subpatterns onto the binding worklist with `__xa_b_vec-ref`
 ;; projections.
-(def xa-mac-pb-push-vec (pats vs idx stk)
+(def- xa-mac-pb-push-vec (pats vs idx stk)
   (if (null pats)
     stk
     (let* ((p (car pats))
@@ -339,7 +339,7 @@
       (xa-mac-pb-push-adt (cdr pats) vs (- idx 1) vname stbl nstk))))
 
 ;; Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
-(def xa-mac-pb-loop (stk allow-adt bnds stbl gid)
+(def- xa-mac-pb-loop (stk allow-adt bnds stbl gid)
   (if (null stk)
     (cons (reverse bnds) gid)
     (let* ((top (car stk))
@@ -378,7 +378,7 @@
       (xa-mac-pb-compound-sym hn args vs rem allow-adt (cons (list vs ve) bnds) (xa-mac-mvty-note vs ve stbl) gid1))))
 
 ;; Dispatches subpattern binding extraction for `cons`, `vec`, struct, and ADT variant patterns.
-(def xa-mac-pb-compound-sym (hn args vs rem allow-adt bnds stbl gid)
+(def- xa-mac-pb-compound-sym (hn args vs rem allow-adt bnds stbl gid)
   (cond
     ((equal hn "cons")
      (let* ((p1 (car args))
@@ -418,7 +418,7 @@
   (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) '_ pat))
 
 ;; Splits a `match` clause `(pat [:when guard] body...)` into `(pat has-guard guard body)` and validates its shape.
-(def xa-mac-split-match-clause (cl)
+(def- xa-mac-split-match-clause (cl)
   (if (or (null (pairp cl)) (null (xa-asm-proper-list-p cl)))
     (error "Match error: invalid match clause")
     (let* ((pat (xa-mac-norm-top-else (car cl)))
@@ -1458,7 +1458,7 @@
       (xa-mac-adt-subchain-loop (cdr rsubs) vsym stbl (cdr sr) (car sr)))))
 
 ;; Emits `case` jump-table arms per ADT variant with runtime arity-corruption guards and fast direct `let` bindings.
-(def xa-mac-adt-build-arms (vmeta vcls vsym stbl elsebody gid arms)
+(def- xa-mac-adt-build-arms (vmeta vcls vsym stbl elsebody gid arms)
   (if (null vmeta)
     (cons (reverse arms) gid)
     (let* ((vent (car vmeta))

@@ -35,7 +35,7 @@
     (t c)))
 
 ;; Erases one code: nominal strings, their nullable strings and every member of compound descriptors.
-(def xa-nte-code (c st)
+(def- xa-nte-code (c st)
   (cond
     ((xa-nt-code-p c) (xa-nte-name-code (xa-nt-code-name c) st))
     ((and (stringp c) (> (len c) 7) (string-eq-at c 0 "opt:nt:")) (xa-nte-opt (car (xa-nte-codes (list (sub c 4 (len c))) st nil))))
@@ -68,7 +68,7 @@
     (t (xa-nte-dedupe (cdr ms) (cons (car ms) acc)))))
 
 ;; Erases the codes of every function-type entry `(params . ret)` of a table.
-(def xa-nte-ftab (ft st)
+(def- xa-nte-ftab (ft st)
   (if (null ft)
     ft
     (xa-nte-ftab-loop (map-keys ft) ft st)))
@@ -81,7 +81,7 @@
       (xa-nte-ftab-loop (cdr ks) (if (pairp e) (put ft (car ks) (xa-nte-code e st)) ft) st))))
 
 ;; Erases the struct and ADT field codes of stypes (`struct:<n>`, `data:<n>`) and marks the module erased.
-(def xa-nte-st0 (st)
+(def- xa-nte-st0 (st)
   (xa-sb-put " ?nt_erased" t (xa-nte-st0-loop (map-keys st) st st)))
 
 ;; Loop of `xa-nte-st0`; codes are read through the unerased table `st0`.
@@ -169,7 +169,7 @@
 
 ;; Guard identity for an erased helper operand: the operand itself when its kind is known, else a let-bound
 ;; representation test raising the AIR entry-guard error.
-(def xa-nte-guard-expr (e code raw cx)
+(def- xa-nte-guard-expr (e code raw cx)
   (if (xa-nte-known-p e code cx)
     e
     (let ((g (sym "__xa_ntg")))
@@ -178,7 +178,7 @@
           (list 'if (xa-nt-rep-test g raw (nth 2 cx)) g '(__xa_b_error "Runtime type error\n")))))))
 
 ;; Rewrites one helper call (exact arity) into its guard identity, or nil to keep the call.
-(def xa-nte-call (h args cx)
+(def- xa-nte-call (h args cx)
   (let ((kind (nth 0 h))
         (code (nth 2 h))
         (raw (nth 3 h))
@@ -199,7 +199,7 @@
 
 ;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
 ;; and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
-(def xa-nte-expr (e cx)
+(def- xa-nte-expr (e cx)
   (cond
     ((null (pairp e)) e)
     ((null (symbolp (car e))) (xa-nte-list e cx nil))
@@ -421,7 +421,7 @@
       (xa-nte-drop-refined-loop (cdr ks) (if (and (pairp m) (not (null (nth 5 m))) (not (eq (nth 0 h) 'pred))) (del hm (car ks)) hm) st))))
 
 ;; Erases `mod` once (idempotent through ` ?nt_erased`); a module without newtypes is returned unchanged.
-(def xa-nte-cmod (mod)
+(def- xa-nte-cmod (mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (st (if (null tt) nil (car (cdr tt)))))
     (if (or (null (xa-nte-needed-p st)) (xa-sb-has-p " ?nt_erased" st))

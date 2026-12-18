@@ -98,7 +98,7 @@
     (xa-umac-push-vec v (+ i 1) n (cons (at v i) stk))))
 
 ;; Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
-(def xa-umac-xam-pfx-p (s)
+(def- xa-umac-xam-pfx-p (s)
   (and (fx>= (len s) 6) (fx= (at s 0) 95) (fx= (at s 1) 95)
        (equal (sub (string-downcase s) 0 6) "__xam_")))
 
@@ -121,7 +121,7 @@
          (xa-umac-xam-pre-digits-p low 7 n))))
 
 ;; Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders).
-(def xa-umac-xam-bad-p (s allow-pre)
+(def- xa-umac-xam-bad-p (s allow-pre)
   (and (xa-umac-xam-pfx-p s) (or (null allow-pre) (null (xa-umac-xam-pre-p s)))))
 
 ;; Walk user code (lists and vectors) rejecting any forbidden `__xam_*` symbol.
@@ -210,7 +210,7 @@
     (t (error (cat "Malformed parameter list in defmacro " mname)))))
 
 ;; Detect an auto-gensym symbol ending with `#` (e.g., `tmp#`) inside a macro quasiquote and return its stem.
-(def xa-umac-gs-prefix (s)
+(def- xa-umac-gs-prefix (s)
   (if (null (symbolp s))
     nil
     (let* ((st (str s))
@@ -267,7 +267,7 @@
          (t (xa-umac-rw-gs-eval hd nil 0 (cons (list 0 tl nil 0) kstk))))))))
 
 ;; Continuation dispatcher for the CPS auto-gensym/unquote-splicing macro body rewriter.
-(def xa-umac-rw-gs-cont (val kstk)
+(def- xa-umac-rw-gs-cont (val kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
@@ -526,7 +526,7 @@
 
 ;; Extract pattern-bound variable names (excluding `_`/`nil`/`t`, handling `record` puns/defaults and `(: p T)`)
 ;; from `match`/`recv-match`/`if-match`/`when-match` patterns into a shadowing AVL set.
-(def xa-umac-pat-lex-avl (stk lex)
+(def- xa-umac-pat-lex-avl (stk lex)
   (xa-mod-pat-bind-loop stk lex))
 
 ;; Shadowing set of one clause pattern: a bare top-level `else` catch-all binds nothing (matching
@@ -607,7 +607,7 @@
                  (xa-umac-push-pat-ctors (xa-ffi-push-any (cdr p) rem) lex (cons (cons hd lex) stk)))))))))))
 
 ;; Queue `match`/`recv-match` clause patterns, `:after` timeouts, and bodies with pattern-bound variables shadowed.
-(def xa-umac-scan-match-cls (cls isrecv lex stk)
+(def- xa-umac-scan-match-cls (cls isrecv lex stk)
   (if (null (pairp cls))
     stk
     (let ((cl (car cls)))
@@ -795,7 +795,7 @@
       (t nil))))
 
 ;; Transitive reachability closure finding all pure `def`/`struct`/`data` helpers needed by a macro (failing if it depends on an unexpanded macro).
-(def xa-umac-reach-loop (todo vmap tmap all-mset vseen tseen forms-acc)
+(def- xa-umac-reach-loop (todo vmap tmap all-mset vseen tseen forms-acc)
   (if (null todo)
     (cons t forms-acc)
     (let* ((it (car todo))
@@ -1551,12 +1551,12 @@
 
 ;; Cold-bootstrap host probe: the Stage-0 VM's `xa-jit-sandbox-stats` is plain `xa-jit-sandbox` (2-slot `#(tag val)`),
 ;; while every native result carries stats, even the `#(err msg 0 0 ns)` a NUL in the name returns before any compile.
-(def xa-umac-stage0-host-p () !jit
+(def- xa-umac-stage0-host-p () !jit
   (fx= (len (xa-jit-sandbox-stats nil (cat "__xam_probe" (bytes-byte 0)) nil "none" 1 1)) 2))
 
 ;; Caps of the expander's scratch sandbox: the non-forgeable `xa-macro-scratch-caps` marker on native hosts, else "none"
 ;; on the Stage-0 VM, whose interpreted sandbox takes only caps strings and never type-checks (the marker is moot).
-(def xa-umac-scratch-caps () !jit
+(def- xa-umac-scratch-caps () !jit
   (if (xa-umac-stage0-host-p) "none" (xa-macro-scratch-caps)))
 
 ;; One expansion attempt of walker entry `fn` within `min(avail, blim)` steps (a step-budget error when none are left).
@@ -1713,7 +1713,7 @@
   (xa-umac-prep-opts-pf forms0 allow-stash ifm -1))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
-(def xa-umac-prep (forms0)
+(def- xa-umac-prep (forms0)
   (xa-umac-prep-opts forms0 nil nil))
 
 ;; Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
@@ -2351,7 +2351,7 @@
         (cons t (list bundle (nth 2 pi) (nth 3 pi) (nth 4 pi) (nth 1 pi)))))))
 
 ;; Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
-(def xa-umac-plan-pass (forms)
+(def- xa-umac-plan-pass (forms)
   (xa-umac-plan-pass-if forms nil nil))
 
 ;; Internal wave loop threading optional cached gensym-owner map `prev-gm` across consecutive fast-path waves.
@@ -2406,7 +2406,7 @@
       (cons t (cons (nth 0 (cdr res)) (nth 1 (cdr res)))))))
 
 ;; Execute iterative macro-expansion waves with no sibling interface metadata.
-(def xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
+(def- xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
   (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
 ;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
@@ -2536,7 +2536,7 @@
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 ;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 ;; `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
-(def xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
+(def- xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
   (if (null (xa-umac-scan-mf-top forms0 nil nil))
     (cons t (cons forms0 nil))
     (xa-expand-user-macros-safe-body forms0 allow-stash ifm)))
@@ -2556,7 +2556,7 @@
               (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1)))))))))))
 
 ;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
-(def xa-expand-user-macros-try-core (forms0) (!try !jit)
+(def- xa-expand-user-macros-try-core (forms0) (!try !jit)
   (let ((htry (xa-try (lambda () (xa-umac-has-defmacro-p forms0)))))
     (cond
       ((not (equal (at htry 0) 'ok))
@@ -2591,7 +2591,7 @@
                    (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1))))))))))))))
 
 ;; Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
-(def xa-expand-user-macros-opts (forms0 allow-stash) !jit
+(def- xa-expand-user-macros-opts (forms0 allow-stash) !jit
   (xa-expand-user-macros-if forms0 allow-stash nil))
 
 ;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;

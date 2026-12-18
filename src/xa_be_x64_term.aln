@@ -199,7 +199,7 @@
 
 ;; Emit a function `ret` terminator, placing scalar/FP return values in ABI registers and spilling multi-value
 ;; returns >4 into thread-context `mv-roots` (gs:[232..256]).
-(def xa-be-x64-emit-ret (args air-fn ctx st)
+(def- xa-be-x64-emit-ret (args air-fn ctx st)
   (let* ((fr (at ctx 4))
          (loc-map (at ctx 2))
          (vmap (at ctx 3))
@@ -1165,7 +1165,7 @@
 ;; Lower a fused TC-window probe + `l.eq`/`l.ne 0` + `br` (fusible kind 3) as direct jumps: the probe's miss edge
 ;; (an out-of-line copy stub when the edge carries block arguments) and its writable edge (copies inline after the hot
 ;; nursery window), so neither the probe's 0/1 result nor the b1 compare is materialized.
-(def xa-be-x64-lower-fused-wr-br (bid prev-ins last-ins term next-bid air-fn ctx st)
+(def- xa-be-x64-lower-fused-wr-br (bid prev-ins last-ins term next-bid air-fn ctx st)
   (let* ((targs (xa-air-term-args term))
          (cname (xa-air-v-op-arg1 (car targs)))
          (tbref0 (xa-be-x64-bref-subst cname 1 (nth 1 targs)))
@@ -1199,7 +1199,7 @@
       st2)))
 
 ;; Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean.
-(def xa-be-x64-lower-fused-br (bid last-ins term next-bid air-fn ctx st)
+(def- xa-be-x64-lower-fused-br (bid last-ins term next-bid air-fn ctx st)
   (let* ((lop0 (xa-air-inst-op last-ins))
          (lop (if (stringp lop0) lop0 (str lop0)))
          (largs (xa-air-inst-args last-ins))
@@ -1272,7 +1272,7 @@
     (xa-be-x64-emit-cold '(75) (xa-be-x64-emit-cold (list 9 lbl) st1))))
 
 ;; Map an AIR trap kind (type, bounds, div0, arity, overflow, cap, stack, fuel, oom, etc.) to its runtime trap symbol.
-(def xa-be-x64-trap-label (kind)
+(def- xa-be-x64-trap-label (kind)
   (case kind
     ("type" "rt_err_type") ("pair" "rt_err_pair") ("int" "rt_err_not_num") ("i64" "rt_err_i64_val")
     ("bounds" "rt_prim_oob") ("div0" "rt_div_zero") ("arity" "rt_err_arity") ("overflow" "rt_err_i64raw_ovf")
@@ -1281,7 +1281,7 @@
     (else "rt_err_type")))
 
 ;; Lower all AIR block terminators (jump, br, switch, ret, tailcall/*, h.catch-ret with arena unwind, trap, unreachable).
-(def xa-be-x64-lower-term (bid term next-bid air-fn ctx st)
+(def- xa-be-x64-lower-term (bid term next-bid air-fn ctx st)
   (if (null term)
     st
     (let* ((op0 (xa-air-term-op term))
@@ -1350,7 +1350,7 @@
         (t (error (cat "Unknown AIR terminator: " opstr)))))))
 
 ;; Lower a `tailcall.rt` terminator (variadic RT ABI via (argc, argv_ptr) or SysV fixed-arg ABI).
-(def xa-be-x64-lower-term-tailcall-rt (args term valtbl loc-map vmap fr data-map st)
+(def- xa-be-x64-lower-term-tailcall-rt (args term valtbl loc-map vmap fr data-map st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
          (var-p (xa-be-x64-rt-variadic-p rt-name))
@@ -1387,7 +1387,7 @@
 (def- xa-be-x64-emit-seq (xs st) (if (null xs) st (xa-be-x64-emit-seq (cdr xs) (xa-be-x64-emit (car xs) st))))
 
 ;; Lower an `h.catch-ret` terminator unwinding active arenas and returning 0/1/N values to the handler.
-(def xa-be-x64-lower-term-catch-ret (args loc-map vmap fr data-map st)
+(def- xa-be-x64-lower-term-catch-ret (args loc-map vmap fr data-map st)
   (let ((m (xa-list-len args)))
     (cond
       ((fx= m 0) (xa-be-x64-emit-seq '((150 224 0) (4 7 7) (7 "rt_unwind_return")) st))
@@ -1416,7 +1416,7 @@
                    '(2 5 9 8) '(2 4 9 16) '(2 11 9 24) '(1 0 7) '(60 11)))))))))
 
 ;; Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-(def xa-be-x64-lower-term-trap (bid args air-fn loc-map vmap fr data-map st)
+(def- xa-be-x64-lower-term-trap (bid args air-fn loc-map vmap fr data-map st)
   (let ((kind (str (xa-air-v-op-arg1 (car args)))))
     (cond
       ((equal kind "leaf_bail")
@@ -1905,7 +1905,7 @@
 ;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
 ;; one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
 ;; rotate writes d two instructions early, which is safe: only x and the dead halves end their lives in the window.
-(def xa-be-x64-try-rotate (insts i n air-fn ctx st)
+(def- xa-be-x64-try-rotate (insts i n air-fn ctx st)
   (let ((m (xa-air-rotl-match insts i n (xa-air-fn-valtbl air-fn))))
     (if (or (null m) (not (equal (xa-be-x64-use-cnt (at ctx 8) (nth 3 m)) 1))
             (not (equal (xa-be-x64-use-cnt (at ctx 8) (nth 4 m)) 1)))

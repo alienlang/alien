@@ -978,7 +978,8 @@
          (kept-m (nth 0 sp))
          (tmpl-starts (nth 1 sp))
          (live-rforms (nth 2 sp))
-         (tres (xa-comp-rt-tmpl-chunk-loop tmpl-starts (xa-cmod-xcmid cmod2) cmod2 0 nil nil t nil tmpl))
+         (cmod2a (xa-be-x64-emit-rt-ro-raw-data rt-mod-data cmod2))
+         (tres (xa-comp-rt-tmpl-chunk-loop tmpl-starts (xa-cmod-xcmid cmod2a) cmod2a 0 nil nil t nil tmpl))
          (cmod2b (nth 0 tres))
          (tsst (nth 1 tres))
          (rt-pos (nth 0 tsst))
@@ -986,7 +987,7 @@
          (rt-sdefs (nth 2 tres))
          (rt-bclo-lists (nth 3 tres))
          (live-fns (if (null live-rforms) nil (xa-air-rt-lower-routines live-rforms tgt-desc sigs)))
-         (rt-dm (if (null live-fns) (map) (xa-air-build-data-map-loop rt-mod-data (map))))
+         (rt-dm (if (null live-fns) (map) (xa-be-x64-build-rt-data-map rt-mod-data (map))))
          (rr (if (null live-fns) (cons cmod2b nil) (xa-obj-x64-compile-rt-td live-fns rt-lbl-map rt-dm cmod2b ra-tgt tgt-desc)))
          (live-bclos (if (null live-fns) nil (xa-air-rt-collect-bclo-refs (xa-air-mk-mod "xa_rt_live" nil live-fns nil) nil)))
          (tmpl-bclos (xa-air-rt-bclo-refs-from-fn-lists rt-bclo-lists rt-mod-data cmod0 bclo-tbl))
@@ -2208,7 +2209,7 @@
               acc)))))
 
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !exec !try)
+(def- xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !exec !try)
   (let ((isa (xa-tgt-isa td)))
     (cond
       ((equal isa "x86-64")
