@@ -1449,9 +1449,13 @@
                (with-arena
                 (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (otel-with-sync-op
-                (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd)) (pairp args) (pairp (car args)))
+                (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd))
+                         (null (xa-sb-has-p "otel-with-sync-op" funs))
+                         (not (xa-extern-c-p "otel-with-sync-op" (nth 0 effctx)))
+                         (pairp args) (pairp (car args)) (pairp (cdr (car args)))
+                         (null (cdr (cdr (car args)))) (symbolp (car (car args))))
                   (let* ((bs (car args))
-                         (tnm (if (symbolp (car bs)) (str (car bs)) ""))
+                         (tnm (str (car bs)))
                          (nbnd (if (fx> (len tnm) 0) (xa-avl-put tnm t bnd) bnd))
                          (s1 (cons (cons (nth 1 bs) (xa-fncap-noret bnd effctx))
                                    (xa-fncap-push-seq nbnd rem (cdr args) effctx))))
