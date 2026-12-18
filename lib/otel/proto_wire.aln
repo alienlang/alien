@@ -43,6 +43,8 @@
     OtelPartialSuccess make-otelpartialsuccess otelpartialsuccess-rejected otelpartialsuccess-error-message
     otel-sanitize-utf8 otel-dedup-attrs otel-raw-v1-decode otel-raw-v1-encode
     otel-pb-encode-trace-request otel-pb-encode-trace-request-ex
+    OtelPbTraceEnv otel-pb-encode-span-field otel-pb-trace-env-new
+    otel-pb-trace-env-size otel-pb-trace-env-wrap
     otel-pb-encode-metrics-request otel-pb-encode-metrics-request-ex
     otel-pb-encode-logs-request otel-pb-encode-logs-request-ex
     otel-pb-decode-partial-success)
@@ -1148,6 +1150,47 @@
   (def otel-pb-encode-trace-request ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
                                      (schema-url str)) -> str
     (otel-pb-encode-trace-request-ex res sc spans schema-url schema-url))
+
+  ;; Pre-encoded static ExportTraceServiceRequest envelope pieces for O(N) greedy sub-batch packing.
+  (struct OtelPbTraceEnv
+    (res-field str)
+    (sc-field str)
+    (sc-schema str)
+    (rs-schema str))
+
+  ;; Encode one OtelRawSpan as a field-2 length-delimited ScopeSpans.spans entry.
+  (def otel-pb-encode-span-field ((sp OtelRawSpan)) -> str
+    (strbuf-to-str (pb-submsg (strbuf-new 128) 2 (pb-enc-span sp))))
+
+  ;; Pre-encode Resource, Scope, and schema URL fields once per drained batch.
+  (def otel-pb-trace-env-new ((res OtelResource) (sc OtelScope) (schema-url str)) -> OtelPbTraceEnv
+    (make-otelpbtraceenv
+      (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-resource res)))
+      (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-scope sc)))
+      (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))
+      (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))))
+
+  ;; Compute exact encoded ExportTraceServiceRequest byte size for spans-bytes-len pre-encoded span bytes in O(1).
+  (def otel-pb-trace-env-size ((env OtelPbTraceEnv) (spans-bytes-len i64)) -> i64
+    (let* ((ss-len (fx+ (len (otelpbtraceenv-sc-field env)) (fx+ spans-bytes-len (len (otelpbtraceenv-sc-schema env)))))
+           (rs-len (fx+ (len (otelpbtraceenv-res-field env)) (fx+ (pb-ld-size ss-len) (len (otelpbtraceenv-rs-schema env))))))
+      (pb-ld-size rs-len)))
+
+  ;; Wrap concatenated field-2 span bytes into a valid ExportTraceServiceRequest byte-identical to otel-pb-encode-trace-request.
+  (def otel-pb-trace-env-wrap ((env OtelPbTraceEnv) (spans-bytes str)) -> str
+    (let* ((scf (otelpbtraceenv-sc-field env))
+           (scs (otelpbtraceenv-sc-schema env))
+           (rsf (otelpbtraceenv-res-field env))
+           (rss (otelpbtraceenv-rs-schema env))
+           (ss-len (fx+ (len scf) (fx+ (len spans-bytes) (len scs))))
+           (rs-len (fx+ (len rsf) (fx+ (pb-ld-size ss-len) (len rss))))
+           ((sb0 !strbuf) (strbuf-new (pb-ld-size rs-len)))
+           ((sb1 !strbuf) (pw/put-v32 (pw/put-tag-fast sb0 1 2) rs-len))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 rsf))
+           ((sb3 !strbuf) (pw/put-v32 (pw/put-tag-fast sb2 2 2) ss-len))
+           ((sb4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb3 scf) spans-bytes) scs))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 rss)))
+      (strbuf-to-str sb5)))
 
   ;; Pack a vector of OtelU64 values as packed little-endian fixed64 bytes.
   (def- pb-pack-fixed64 ((xs (vec OtelU64)) (i i64) (n i64) (sb !strbuf)) -> str
