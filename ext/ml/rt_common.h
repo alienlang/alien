@@ -1505,6 +1505,11 @@ typedef struct {
     double *istft_tw_buf;
     void *hstu_scratch;
     int hstu_scratch_cap;
+    /* rt_cpu_bf16.h session BF16 GEMM workspace (prepacked panels, accumulators), reused across
+     * calls and freed in rt_cleanup_all; bf16_ws_busy hands it to one caller at a time. */
+    void *bf16_ws;
+    size_t bf16_ws_cap;
+    _Atomic int bf16_ws_busy;
     /* CR1-W3 begin */
     void *arena_bind_ptr;
     size_t arena_bind_nbytes;

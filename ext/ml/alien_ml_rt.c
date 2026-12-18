@@ -1075,6 +1075,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_qgemm_scratch_free(st);
     rt_qd_scratch_free(st);
     rt_hstu_scratch_free(st);
+    rt_bf16_ws_free(st);
     /* CR1-W4 begin */
     if (release_globals) rt_ann_release_all();
     else rt_ann_release_owner(st);
@@ -5042,7 +5043,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 begin */
                  "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
                  /* CR1-W3 end */
-                 "host_pool_bytes=%zu cpu_fused=%d cpu_avx512=%d qd_fast_hits=%" PRIu64 " "
+                 "host_pool_bytes=%zu cpu_fused=%d cpu_avx512=%d cpu_avx512_bf16=%d qd_fast_hits=%" PRIu64 " "
                  /* CR1-W2 begin */
                  "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu%s session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
@@ -5097,6 +5098,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
 #else
                  0,
 #endif
+                 RT_CPU_HAS_AVX512_BF16, /* cpu_avx512_bf16: native vdpbf16ps BF16 GEMM compiled in */
                  st->qd_fast_hits,
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
