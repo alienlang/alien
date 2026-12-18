@@ -1,0 +1,235 @@
+;;; examples/touch/widget_gallery.aln -- Single-Source AlienTouch Core Widget Gallery
+;;; Demonstrates core AM_PROFILE_UI_V1 widgets (NavBar, Filter Chips, Cards, Buttons,
+;;; Native Toggles, TextField, Typography, Progress Bar, Metric Badges, Bottom Tab Bar)
+;;; with Light & Dark themes running identically on iOS (UIKit), Android (Material 3), and Web.
+
+(caps haptic)
+
+;; State: m = #(dark chip count sw_spring sw_sync sw_reduced tab), note = TextField text
+(struct State (m (vec i64)) (note str))
+
+;; Start in Light mode (m[0]=0) with realistic initial widget values for instant inspection.
+(def init () -> State
+  (make-State (vec 0 0 7 1 1 0 0) "AlienTouch UIKit + Material 3"))
+
+;; Verified signed 32-bit packed RGBA palette:
+;; #(bg nav card fg sub surface accent accent_soft border track)
+(def pal ((dark i64)) -> (vec i64)
+  (if (= dark 1)
+    (vec 185340159   ;; #0B0C10FF bg
+         336927999   ;; #14151CFF nav
+         471738623   ;; #1C1E28FF card
+         -117834497  ;; #F8F9FCFF fg
+         -1734430465 ;; #989EB0FF sub
+         657078527   ;; #272A38FF cool slate surface
+         176488447   ;; #0A84FFFF vibrant iOS/M3 dark blue accent
+         406084863   ;; #18345CFF accent_soft
+         876104447   ;; #34384AFF border
+         741359871)  ;; #2C3040FF track
+    (vec -218892033  ;; #F2F3F8FF clean grouped light canvas
+         -1          ;; #FFFFFFFF nav
+         -1          ;; #FFFFFFFF card
+         303308031   ;; #12141CFF ink fg
+         1617327871  ;; #606676FF secondary sub
+         -336726785  ;; #EBEDF4FF cool light surface
+         8060927     ;; #007AFFFF vibrant blue accent
+         -554827777  ;; #DEEDFFFF accent_soft
+         -521933569  ;; #E0E3ECFF border
+         -488181505))) ;; #E2E6F0FF track
+
+;; Pure event reducer handling theme switches, filter chips, counter, toggles, input, and tabs.
+(def update ((s State) (ev Event))
+  (let* ((m (State-m s)) (hid (ev-handler-id ev)) (note (State-note s))
+         (hap (vec (make-effect 4 "light"))))
+    (case hid
+      (1 (cons (make-State (vec-set m 0 (if (= (vec-get m 0) 1) 0 1)) note) hap))
+      (2 (cons (make-State (vec-set m 1 0) note) hap))
+      (3 (cons (make-State (vec-set m 1 1) note) hap))
+      (4 (cons (make-State (vec-set m 1 2) note) hap))
+      (5 (cons (make-State (vec-set m 1 3) note) hap))
+      (6 (cons (make-State (vec-set m 2 (+ (vec-get m 2) 1)) note) hap))
+      (7 (cons (make-State (vec-set m 2 0) note) hap))
+      (8 (cons (make-State (vec-set m 3 (if (= (vec-get m 3) 1) 0 1)) note) hap))
+      (9 (cons (make-State (vec-set m 4 (if (= (vec-get m 4) 1) 0 1)) note) hap))
+      (10 (cons (make-State (vec-set m 5 (if (= (vec-get m 5) 1) 0 1)) note) hap))
+      (11 (cons (make-State m (ev-text ev)) nil))
+      (12 (cons (make-State (vec-set m 6 0) note) hap))
+      (13 (cons (make-State (vec-set m 6 1) note) hap))
+      (14 (cons (make-State (vec-set m 6 2) note) hap))
+      (t (cons s nil)))))
+
+;; Style helpers (lengths in Q4 px: 16 = 1 pt)
+;; Build a vertical flexbox Style using Q4 fixed-point lengths (16 Q4 = 1 pt).
+(def st-col ((h i64) (p i64) (gap i64) (grow i64))
+  (make-style -1 h 0 536870911 0 536870911 p p p p gap grow 1 (if (> grow 0) 0 -1) 3 0 255))
+
+;; Build a horizontal flexbox Style with explicit padding, gap, alignment, and justification.
+(def st-row ((h i64) (px i64) (py i64) (gap i64) (align i64) (just i64))
+  (make-style -1 h 0 536870911 0 536870911 py px py px gap 0 1 -1 align just 255))
+
+;; Create a styled AM_VIEW_TEXT label with RGBA foreground, Q4 font size, and weight.
+(def lbl ((k i64) (fg i64) (sz i64) (wt i64) (txt str))
+  (v-node 4 k (vec (make-prop 2 fg) (make-prop 3 sz) (make-prop 4 wt)
+                   (make-prop 14 2) (make-prop 100 txt))
+          nil nil (default-style) nil))
+
+;; Primary button omits chrome:action_btn so vibrant accent fill + crisp white label stay high-contrast on both iOS & Android
+(def cta-btn ((k i64) (bg i64) (fg i64) (txt str) (hid i64))
+  (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 224) (make-prop 4 700)
+                   (make-prop 5 176) (make-prop 11 1) (make-prop 27 180) (make-prop 28 3)
+                   (make-prop 100 txt))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 608 0 536870911 0 536870911 64 192 64 192 0 0 1 -1 1 1 255) nil))
+
+;; Create a secondary native button delegating chrome:action_btn styling to the host.
+(def sec-btn ((k i64) (bg i64) (fg i64) (txt str) (hid i64))
+  (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 224) (make-prop 4 600)
+                   (make-prop 5 176) (make-prop 11 1) (make-prop 27 180) (make-prop 28 3)
+                   (make-prop 100 txt) (make-prop 104 "chrome:action_btn"))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 608 0 536870911 0 536870911 64 176 64 176 0 0 1 -1 1 1 255) nil))
+
+;; Create an interactive filter chip using chrome:chip_active / chrome:chip host styles.
+(def chip-btn ((k i64) (active bool) (pl (vec i64)) (txt str) (hid i64))
+  (v-node 5 k (vec (make-prop 1 (if active (vec-get pl 6) (vec-get pl 5)))
+                   (make-prop 2 (if active -1 (vec-get pl 3)))
+                   (make-prop 3 208) (make-prop 4 600) (make-prop 5 240) (make-prop 11 1)
+                   (make-prop 22 (if active 2 0)) (make-prop 27 160) (make-prop 28 3)
+                   (make-prop 100 txt)
+                   (make-prop 104 (if active "chrome:chip_active" "chrome:chip")))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 512 0 536870911 0 536870911 48 160 48 160 0 0 1 -1 1 1 255) nil))
+
+;; Render a titled setting row paired with a native UISwitch (iOS) or Material Switch (Android).
+(def toggle-row ((k i64) (title str) (sub-txt str) (on bool) (hid i64) (pl (vec i64)))
+  (v-node 2 k nil nil
+    (vec
+      (v-node 1 1 nil nil
+        (vec (lbl 1 (vec-get pl 3) 224 600 title)
+             (lbl 2 (vec-get pl 4) 176 400 sub-txt))
+        (st-col -1 0 24 1) nil)
+      (v-node 10 2 (vec (make-prop 10 (if on 1 0)) (make-prop 11 1)
+                        (make-prop 103 title))
+              (vec (make-bind 5 hid)) nil
+              (make-style 832 496 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 1 1 255) nil))
+    (st-row 592 0 16 112 1 0) nil))
+
+;; Render a compact metric tile displaying a bold accent value above a muted caption.
+(def metric-badge ((k i64) (val str) (cap str) (pl (vec i64)))
+  (v-node 1 k (vec (make-prop 1 (vec-get pl 5)) (make-prop 5 160)) nil
+    (vec (lbl 1 (vec-get pl 6) 224 700 val)
+         (lbl 2 (vec-get pl 4) 176 500 cap))
+    (make-style -1 720 0 536870911 0 536870911 96 112 96 112 24 1 1 0 1 1 255) nil))
+
+;; Create a bottom navigation tab button using chrome:tab_active on the active tab.
+(def tab-btn ((k i64) (active bool) (txt str) (hid i64) (pl (vec i64)))
+  (v-node 5 k (vec (make-prop 1 (if active (vec-get pl 7) 0))
+                   (make-prop 2 (if active (vec-get pl 6) (vec-get pl 4)))
+                   (make-prop 3 208) (make-prop 4 (if active 700 500))
+                   (make-prop 5 176) (make-prop 11 1) (make-prop 22 (if active 2 0))
+                   (make-prop 100 txt)
+                   (make-prop 104 (if active "chrome:tab_active" "")))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 544 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 1 255) nil))
+
+;; Render the top native navigation header with app title and Light/Dark theme switcher.
+(def nav-bar ((dark i64) (pl (vec i64)))
+  (v-node 2 10 (vec (make-prop 1 (vec-get pl 1)) (make-prop 6 16) (make-prop 7 (vec-get pl 8))
+                    (make-prop 104 "chrome:nav")) nil
+    (vec
+      (v-node 1 1 nil nil
+        (vec (lbl 1 (vec-get pl 3) 304 700 "AlienTouch")
+             (lbl 2 (vec-get pl 4) 176 400 "Single-source .aln UI Widgets"))
+        (st-col -1 0 16 1) nil)
+      (sec-btn 2 (vec-get pl 5) (vec-get pl 3) (if (= dark 1) "Light" "Dark") 1))
+    (make-style -1 960 0 536870911 0 536870911 112 208 112 208 128 0 1 -1 1 0 255) nil))
+
+;; Render the horizontal row of interactive category filter chips.
+(def chips-row ((chip i64) (pl (vec i64)))
+  (v-node 2 21 nil nil
+    (vec (chip-btn 1 (= chip 0) pl "All" 2)
+         (chip-btn 2 (= chip 1) pl "Controls" 3)
+         (chip-btn 3 (= chip 2) pl "Inputs" 4)
+         (chip-btn 4 (= chip 3) pl "Metrics" 5))
+    (st-row 544 0 16 96 1 0) nil))
+
+;; Render the Buttons & Native Switches card demonstrating CTA buttons and 3 native toggles.
+(def card-controls ((m (vec i64)) (pl (vec i64)))
+  (v-node 1 22 (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 208) (make-prop 6 16)
+                    (make-prop 7 (vec-get pl 8)) (make-prop 104 "chrome:card")) nil
+    (vec
+      (lbl 1 (vec-get pl 3) 240 700 "Buttons & Native Switches")
+      (v-node 2 2 nil nil
+        (vec (cta-btn 1 (vec-get pl 6) -1
+                      (str-cat "Count +1 (" (str-cat (int->str (vec-get m 2)) ")")) 6)
+             (sec-btn 2 (vec-get pl 5) (vec-get pl 3) "Reset" 7))
+        (st-row 624 0 8 128 1 0) nil)
+      (toggle-row 3 "120 Hz Spring Motion" "Critically damped UIKit / M3 physics" (= (vec-get m 3) 1) 8 pl)
+      (toggle-row 4 "Offline Sync" "AlienDB Mobile outbox & HLC cursor" (= (vec-get m 4) 1) 9 pl)
+      (toggle-row 5 "Reduced Motion" "Snap transitions immediately" (= (vec-get m 5) 1) 10 pl))
+    (st-col -1 176 112 0) nil))
+
+;; Render the Text Field & Typography card with live IME-synced input and type hierarchy.
+(def card-input ((note str) (pl (vec i64)))
+  (v-node 1 23 (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 208) (make-prop 6 16)
+                    (make-prop 7 (vec-get pl 8)) (make-prop 104 "chrome:card")) nil
+    (vec
+      (lbl 1 (vec-get pl 3) 240 700 "Text Field & Typography")
+      (v-node 6 2 (vec (make-prop 1 (vec-get pl 5)) (make-prop 2 (vec-get pl 3))
+                       (make-prop 3 224) (make-prop 5 144) (make-prop 6 16)
+                       (make-prop 7 (vec-get pl 8)) (make-prop 11 1) (make-prop 16 1)
+                       (make-prop 100 note)
+                       (make-prop 101 "Search widgets or enter a note...")
+                       (make-prop 103 "Widget note input"))
+              (vec (make-bind 4 11)) nil
+              (make-style -1 624 0 536870911 0 536870911 80 160 80 160 0 0 1 -1 1 0 255) nil)
+      (lbl 3 (vec-get pl 3) 208 600 "Native Host Projection")
+      (lbl 4 (vec-get pl 4) 176 400 "One pure .aln view tree renders via UIKit on iOS and Material 3 on Android with zero custom canvas text."))
+    (st-col -1 176 104 0) nil))
+
+;; Render the Sync Progress & Metrics card with a proportional progress bar and metric tiles.
+(def card-metrics ((cnt i64) (pl (vec i64)))
+  (let* ((pct (mob-clamp (+ 50 (* cnt 4)) 10 100))
+         (bar-w (* pct 50)))
+    (v-node 1 24 (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 208) (make-prop 6 16)
+                      (make-prop 7 (vec-get pl 8)) (make-prop 104 "chrome:card")) nil
+      (vec
+        (v-node 2 1 nil nil
+          (vec (lbl 1 (vec-get pl 3) 240 700 "Sync Progress & Metrics")
+               (v-spacer 2 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 0 0 255))
+               (lbl 3 (vec-get pl 6) 224 700 (str-cat (int->str pct) "%")))
+          (st-row 384 0 0 0 1 0) nil)
+        (v-node 0 2 (vec (make-prop 1 (vec-get pl 9)) (make-prop 5 80) (make-prop 12 1)) nil
+          (vec (v-node 0 1 (vec (make-prop 1 (vec-get pl 6)) (make-prop 5 80)) nil nil
+                       (make-style bar-w 144 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255) nil))
+          (make-style -1 144 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil)
+        (v-node 2 3 nil nil
+          (vec (metric-badge 1 "0.024 ms" "Reconcile" pl)
+               (metric-badge 2 "120 Hz" "Springs" pl)
+               (metric-badge 3 "< 2 ms" "Hot Reload" pl))
+          (st-row 736 0 8 96 1 0) nil))
+      (st-col -1 176 112 0) nil)))
+
+;; Render the bottom native platform tab bar (floating glass on iOS, tonal pill on Android).
+(def tab-bar ((tab i64) (pl (vec i64)))
+  (v-node 2 30 (vec (make-prop 1 (vec-get pl 1)) (make-prop 6 16) (make-prop 7 (vec-get pl 8))
+                    (make-prop 104 "chrome:tabbar")) nil
+    (vec (tab-btn 1 (= tab 0) "Widgets" 12 pl)
+         (tab-btn 2 (= tab 1) "Feed" 13 pl)
+         (tab-btn 3 (= tab 2) "API Specs" 14 pl))
+    (make-style -1 880 0 536870911 0 536870911 96 192 128 192 112 0 1 -1 1 0 255) nil))
+
+;; Build the complete declarative root ViewTree from State.
+(def view ((s State))
+  (let* ((m (State-m s)) (dark (vec-get m 0)) (pl (pal dark)))
+    (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 104 "chrome:root")) nil
+      (vec
+        (nav-bar dark pl)
+        (v-node 8 20 (vec (make-prop 1 (vec-get pl 0))) nil
+          (vec (chips-row (vec-get m 1) pl)
+               (card-controls m pl)
+               (card-input (State-note s) pl)
+               (card-metrics (vec-get m 2) pl))
+          (st-col -1 160 136 1) nil)
+        (tab-bar (vec-get m 6) pl))
+      (st-col -1 0 0 1) nil)))
