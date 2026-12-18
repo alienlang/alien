@@ -175,7 +175,7 @@
   ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)` so the JS VM charges fuel
   ;; proportional to total bytes serialized and parsed (prevents large-attribute querySelector CPU DoS).
   (def dom-query-css-metered ((entries (map str DomEntry)) (sel str) (all? bool)) -> (pair (list str) i64)
-    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (not (w16/v16-selector-valid? sel)))
+    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (null (w16/v16-compile-selector sel)))
       (cons nil 0)
       (let* ((html (serialize-dom-html entries))
              (hlen (len html)))

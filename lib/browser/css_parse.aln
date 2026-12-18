@@ -11,7 +11,7 @@
           css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
           css-compile-sheet-selectors css-wrap-sheet-rules
           css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node
-          css-match-html-node css-apply-rules-decls
+          css-match-html-node css-match-html-node-ctx css-apply-rules-decls
           css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8
           css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
 
@@ -247,27 +247,43 @@
                   (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
              (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil))))))))
 
-  ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4, sorted by
-  ;; `rule-before?` (acc holds the matches reversed; 0-1 matches skip reverse and merge sort).
-  (def- collect-matched-h5 ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
-                             (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
+  ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4 using a shared
+  ;; styling context (tix, step budget rem, sibling cache sc), sorted by `rule-before?`.
+  (def- collect-matched-h5-ctx ((crs (list CompiledRule)) (doc h5/HtmlDoc) (tix i64-vec) (node-id i64)
+                                (work i64) (max-work i64) (rem i64) (sc (map i64 (map str i64)))
+                                (acc (list CssRule))) -> (res/Result (pair (list CssRule) w16/MRes) str)
     (cond
       ((null crs)
-       (res/Ok (if (or (null acc) (null (cdr acc))) acc (css-sort-rules (reverse acc) (len acc)))))
-      ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+       (res/Ok (cons (if (or (null acc) (null (cdr acc))) acc (css-sort-rules (reverse acc) (len acc)))
+                     (w16/make-mres nil rem sc))))
+      ((or (fx>= work max-work) (fx<= rem 0)) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let* ((cr (car crs))
               (r (compiledrule-rule cr))
-              (csel (compiledrule-sel cr))
-              (hit (if (null csel) nil (w16/h5-matches-compiled? doc node-id csel))))
-         (collect-matched-h5 (cdr crs) doc node-id (fx+ work 1) max-work (if hit (cons r acc) acc))))))
+              (csel (compiledrule-sel cr)))
+         (if (null csel)
+           (collect-matched-h5-ctx (cdr crs) doc tix node-id (fx+ work 1) max-work rem sc acc)
+           (let ((mr (w16/h5-matches-compiled-ctx? doc tix node-id csel rem sc)))
+             (if (fx<= (w16/mres-rem mr) 0)
+               (res/Err "ERR_LIMIT: CSS selector work budget exceeded")
+               (collect-matched-h5-ctx (cdr crs) doc tix node-id (fx+ work 1) max-work
+                                       (w16/mres-rem mr) (w16/mres-sc mr)
+                                       (if (w16/mres-ok mr) (cons r acc) acc)))))))))
+
+  ;; Match candidate compiled rules against a WHATWG HtmlDoc element with a shared per-pass styling context.
+  (def css-match-html-node-ctx ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (tix i64-vec) (node-id i64)
+                                (max-work i64) (rem i64) (sc (map i64 (map str i64))))
+      -> (res/Result (pair (list CssRule) w16/MRes) str)
+    (if (null compiled-rules)
+      (res/Ok (cons nil (w16/make-mres nil rem sc)))
+      (collect-matched-h5-ctx compiled-rules doc tix node-id 0 max-work rem sc nil)))
 
   ;; Match candidate compiled rules against a WHATWG HtmlDoc element, returning matched rules sorted by cascade order.
   (def css-match-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                             (max-work i64)) -> (res/Result (list CssRule) str)
-    (if (null compiled-rules)
-      (res/Ok nil)
-      (collect-matched-h5 compiled-rules doc node-id 0 max-work nil)))
+    (match (css-match-html-node-ctx compiled-rules doc (i64-vec-make 0 0) node-id max-work 200000 (map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Apply already-sorted matched rules and inline declarations into a final `(ComputedStyle . display-none?)` pair.
   (def css-apply-rules-decls ((sorted-rules (list CssRule)) (inline-decls (list CssDecl)))
@@ -291,7 +307,7 @@
     (if (and (null compiled-rules) (null inline-decls))
       (res/Ok (cons (ast/default-computed-style) nil))
       (let ((l (lim/browser-clamp-limits limits)))
-        (match (collect-matched-h5 compiled-rules doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
+        (match (css-match-html-node compiled-rules doc node-id (lim/browserlimits-max-selector-work l))
           ((res/Err e) (res/Err e))
           ((res/Ok sorted-rules) (res/Ok (css-apply-rules-decls sorted-rules inline-decls)))))))
   ;; --- Forgiving real-world CSS value helpers (colors, lengths, box shorthands, grid templates, cascade) ---
@@ -304,7 +320,7 @@
         nil
         (let ((isp (css-split-imp inline-decls))) (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
       (let* ((l (lim/browser-clamp-limits limits))
-             (sorted (match (collect-matched-h5 crs doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
+             (sorted (match (css-match-html-node crs doc node-id (lim/browserlimits-max-selector-work l))
                        ((res/Ok xs) xs)
                        ((res/Err _) nil)))
              (pr (css-flatten-rule-decls sorted nil nil))
