@@ -247,7 +247,11 @@
         (xa-append-fast
           (xa-be-a64-rt-data-globals-base-tgt tgt-desc minos)
           (xa-append-fast
-            (if (or (null tgt-desc) (xa-air-rt-target-otel-p tgt-desc)) '((align8) (lbl "rt_otel_bss") (zeros 45056)) nil)
+            (if (if (null tgt-desc)
+                  (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs))
+                  (xa-air-rt-target-otel-p tgt-desc))
+              '((align8) (lbl "rt_otel_bss") (zeros 45056))
+              nil)
             (xa-append-fast bclo-data symtab-data)))))))
 
 ;; Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
