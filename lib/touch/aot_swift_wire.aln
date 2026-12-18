@@ -2,10 +2,8 @@
 ;;; AMSD/AMST v1, AMEV v1 decoder, image-URI validator, 8 MiB pthread
 ;;; AlienTurnRunner, Layer A HeadlessSession, ATSC v1 runner, and ATOB v2 writer.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_swift_wire
   (export emit-swift-wire emit-swift-wire-for emit-swift-wire-min)
-
   ;; Emit pure Swift SHA-256, LE binary helpers, and ByteBuf writer.
   (def- swift-wire-sha-buf ((app-name str)) -> str
     (cat "
@@ -131,7 +129,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMSD v1 parser/checker and AMST v1 encode/header/conforms/decode.
   (def- swift-wire-amst ((app-name str)) -> str
     (cat "
@@ -225,7 +222,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMST v1 schema conformance check (Schedule 1: w.nodes).
   (def- swift-wire-conforms ((app-name str)) -> str
     (cat "
@@ -302,7 +298,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMST v1 encode, header, decodeDirect, and decodeAmstVal.
   (def- swift-wire-amst-codec ((app-name str)) -> str
     (cat "
@@ -428,7 +423,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMST v1 decodeDirect (schedule 2) and decodeAmstVal (schedule 3).
   (def- swift-wire-amst-dec ((app-name str)) -> str
     (cat "
@@ -450,7 +444,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMST v1 direct typed decoder (Schedule 2: value allocations).
   (def- swift-wire-amst-dec-direct ((app-name str)) -> str
     (cat "
@@ -592,7 +585,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit iterative AMST v1 generic AmstVal decoder (Schedule 3: wrapper allocations).
   (def- swift-wire-amst-dec-generic ((app-name str)) -> str
     (cat "
@@ -725,7 +717,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit AMEV v1 decoder, deep-link/image-URI validators, and 8 MiB pthread TurnRunner.
   (def- swift-wire-amev-runner ((app-name str)) -> str
     (cat "
@@ -821,7 +812,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit AMEV v1 binary profile-gated event batch decoder.
   (def- swift-wire-amev-dec ((app-name str)) -> str
     (cat "
@@ -900,7 +890,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit persistent 8 MiB POSIX pthread AlienTurnRunner.
   (def- swift-wire-turn-runner ((app-name str)) -> str
     (cat "
@@ -1002,7 +991,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit KernelHooks (unforgeable noop witness) plus WireTree/WireScreen snapshot types.
   (def- swift-wire-hooks ((app-name str)) -> str
     (let ((sig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasMigrate: Swift.Bool, hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnUpdate: @escaping @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?")
@@ -1015,21 +1003,17 @@ extension " app-name "Runtime {
            "    public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal; public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?\n"
            "    public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?\n"
            "    public init(" sig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = hasMigrate; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = false; self.fnInit = fnInit; self.fnUpdate = fnUpdate; self.fnView = fnView; self.fnMigrate = fnMigrate; self.fnRenderRow = fnRenderRow }\n"
-           "    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }\n"
-           "  }\n"
-           "  public final class WireTree: @unchecked Sendable {\n"
+           "    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try ctx.enterFn(); defer { ctx.leaveFn() }; return try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }\n"
+           "  }\n" "  public final class WireTree: @unchecked Sendable {\n"
            "    public let wireId: Swift.UInt32; public let vnode: AlienVNode; public let effKey: Swift.Int64\n"
            "    public let lastHostRev: Swift.UInt32; public let scrollGen: Swift.UInt32; public let lastSampleSeq: Swift.UInt32\n"
            "    public let scrollY: Swift.Int64; public let maxScroll: Swift.Int64; public let jumpSeq: Swift.UInt32\n"
            "    public let children: [WireTree]; public let rowChildren: [WireTree]\n"
            "    public init(wireId: Swift.UInt32, vnode: AlienVNode, effKey: Swift.Int64, lastHostRev: Swift.UInt32 = 0, scrollGen: Swift.UInt32 = 0, lastSampleSeq: Swift.UInt32 = 0, scrollY: Swift.Int64 = 0, maxScroll: Swift.Int64 = 0, jumpSeq: Swift.UInt32 = 0, children: [WireTree], rowChildren: [WireTree] = []) {\n"
            "      self.wireId = wireId; self.vnode = vnode; self.effKey = effKey; self.lastHostRev = lastHostRev; self.scrollGen = scrollGen; self.lastSampleSeq = lastSampleSeq; self.scrollY = scrollY; self.maxScroll = maxScroll; self.jumpSeq = jumpSeq; self.children = children; self.rowChildren = rowChildren\n"
-           "    }\n"
-           "  }\n"
-           "  public struct WireScreen: @unchecked Sendable {\n"
+           "    }\n" "  }\n" "  public struct WireScreen: @unchecked Sendable {\n"
            "    public let screenId: Swift.UInt32; public let presKind: Swift.UInt8; public let title: [Swift.UInt8]; public let root: WireTree\n"
            "  }\n}\n")))
-
   ;; Emit Layer A persistent wire-ID engine, HeadlessSession, and ATOB v2 serializer.
   (def- swift-wire-headless-atob ((app-name str)) -> str
     (cat "
@@ -1091,7 +1075,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit exact C11 1D flex solver and cross-axis line helpers (am_layout.c parity).
   (def- swift-wire-flex ((app-name str)) -> str
     (cat "
@@ -1146,7 +1129,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit exact C11 flex justify position and wrapped line placement helpers.
   (def- swift-wire-pos ((app-name str)) -> str
     (cat "
@@ -1242,7 +1224,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit exact C11 Pass 1 width layout helpers (buildLayTree, layRound1Iw, layAssignW).
   (def- swift-wire-layout ((app-name str)) -> str
     (cat "
@@ -1304,7 +1285,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit exact C11 Pass 2 height layout helpers (layRound2Ih, layAssignH, layoutRoot, renumberWireTree).
   (def- swift-wire-layout-b ((app-name str)) -> str
     (cat "
@@ -1407,7 +1387,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit layoutRoot, collectOldLists, and renumberWireTree helpers.
   (def- swift-wire-renumber ((app-name str)) -> str
     (cat "
@@ -1426,7 +1405,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit Layer A persistent wire-ID subtree reconciler and wire index builder.
   (def- swift-wire-reconcile ((app-name str)) -> str
     (cat "
@@ -1518,7 +1496,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit Layer A HeadlessSession state, separate boot_init, viewport/insets admission, and runUpdate.
   (def- swift-wire-session-step ((app-name str)) -> str
     (let ((r (cat app-name "Runtime")))
@@ -1633,7 +1610,6 @@ extension " r " {
   }
 }
 ")))
-
   ;; Emit HeadlessSession processEvent and stepAmev event batch processor.
   (def- swift-wire-session-step-b ((app-name str)) -> str
     (let ((r (cat app-name "Runtime")))
@@ -1760,7 +1736,6 @@ extension " r ".HeadlessSession {
     }
 }
 ")))
-
   ;; Emit HeadlessSession migration, recovery reset, tree commit, AMST export, and row rendering.
   (def- swift-wire-session-commit ((app-name str)) -> str
     (let ((r (cat app-name "Runtime")))
@@ -1881,7 +1856,6 @@ extension " r ".HeadlessSession {
     }
 }
 ")))
-
   ;; Emit ATOB v2 recursive VNode serializer and ATSC v1 script runner.
   (def- swift-wire-atob ((app-name str)) -> str
     (cat "
@@ -1956,7 +1930,6 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit ViewportState struct for minimal noop-update Swift 6 wire slice without altering emit-swift-wire-for.
   (def- swift-wire-vp-min ((app-name str)) -> str
     (cat "
@@ -1973,11 +1946,9 @@ extension " app-name "Runtime {
   }
 }
 "))
-
   ;; Emit minimal Swift 6 wire slice (AMST v1 codec, SdParsed, amStateConforms, KernelHooks, exact layoutRoot) for noop-update apps.
   (def emit-swift-wire-min ((app-name str)) -> str
     (bytes-concat (list (swift-wire-sha-buf app-name) (swift-wire-amst app-name) (swift-wire-conforms app-name) (swift-wire-amst-codec app-name) (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name) (swift-wire-hooks app-name) (swift-wire-vp-min app-name) (swift-wire-flex app-name) (swift-wire-pos app-name) (swift-wire-layout app-name) (swift-wire-layout-b app-name) (swift-wire-renumber app-name))))
-
   ;; Emit Swift 6 wire, codec, turn runner, and optional ATOB/ATSC serializer.
   (def emit-swift-wire-for ((app-name str) (include-atob bool)) -> str
     (bytes-concat
@@ -1992,6 +1963,5 @@ extension " app-name "Runtime {
            (swift-wire-reconcile app-name) (swift-wire-session-step app-name)
            (swift-wire-session-step-b app-name) (swift-wire-session-commit app-name)
            (if include-atob (swift-wire-atob app-name) ""))))
-
   ;; Emit the complete Swift 6 wire, codec, turn runner, and ATOB engine.
   (def emit-swift-wire ((app-name str)) -> str (emit-swift-wire-for app-name t)))

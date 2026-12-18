@@ -3,11 +3,57 @@
 ;;; FlowLayout, ScrollView, LazyList, and host-scoped LazyRowCell emitter for Backend #5
 ;;; (split from lib/touch/aot_swift_ui.aln for size hygiene).
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_swift_views
   (import touch.aot_native_features :as nf)
-  (export emit-swift-views emit-swift-views-for emit-swift-layout-structs)
-
+  (export emit-swift-views emit-swift-views-for emit-swift-layout-structs
+          emit-swift-text-helpers emit-swift-a11y-helper)
+  ;; Emit shared SwiftUI Font.Weight and TextAlignment helpers.
+  (def emit-swift-text-helpers ((vis str) (sep str)) -> str
+    (cat "  " vis " static func fontWeight(_ w: Swift.Int32) -> Font.Weight {
+    if w <= 150 { return .ultraLight }
+    if w <= 250 { return .thin }
+    if w <= 350 { return .light }
+    if w <= 450 { return .regular }
+    if w <= 550 { return .medium }
+    if w <= 650 { return .semibold }
+    if w <= 750 { return .bold }
+    if w <= 850 { return .heavy }
+    return .black
+  }\n" sep "  " vis " static func textAlign(_ a: Swift.Int32) -> TextAlignment {
+    a == 1 ? .center : (a == 2 ? .trailing : .leading)
+  }\n"))
+  ;; Emit shared SwiftUI applyAccessibility helper.
+  (def emit-swift-a11y-helper ((app-name str) (traits-expr str)) -> str
+    (cat "  @ViewBuilder
+  fileprivate func applyAccessibility<V: View>(_ view: V, vn: " app-name "Runtime.AlienVNode) -> some View {
+    let tid = Self.strProp(vn, 105)
+    let a11yTraits = " traits-expr "
+    let hidden = (a11yTraits & 4) != 0
+    if hidden {
+      view.accessibilityHidden(true)
+    } else {
+      let a11y = Self.strProp(vn, 103)
+      let arole = Self.strProp(vn, 104)
+      let traits: AccessibilityTraits = {
+        var tr: AccessibilityTraits = []
+        if (a11yTraits & 1) != 0 || arole == \"header\" { tr.formUnion(.isHeader) }
+        if (a11yTraits & 2) != 0 { tr.formUnion(.isSelected) }
+        if arole == \"button\" { tr.formUnion(.isButton) }
+        else if arole == \"image\" { tr.formUnion(.isImage) }
+        else if arole == \"link\" { tr.formUnion(.isLink) }
+        else if arole == \"text\" { tr.formUnion(.isStaticText) }
+        else if arole == \"progress\" || arole == \"progressbar\" { tr.formUnion(.updatesFrequently) }
+        return tr
+      }()
+      let vLbl = Group {
+        if !a11y.isEmpty { view.accessibilityLabel(Text(a11y)) } else { view }
+      }
+      let vTr = Group {
+        if !traits.isEmpty { vLbl.accessibilityAddTraits(traits) } else { vLbl }
+      }
+      if !tid.isEmpty { vTr.accessibilityIdentifier(tid) } else { vTr }
+    }
+  }\n"))
   ;; Emit ScrollOffsetKey and per-window UIKit HostWindowAnchor (keyboardLayoutGuide).
   (def- swift-ui-views-anchor ((app-name str)) -> str
     (cat "
@@ -97,7 +143,6 @@ fileprivate struct " app-name "HostWindowAnchor: UIViewRepresentable {
 }
 #endif
 "))
-
   ;; Emit SwiftUI route-active environment key.
   (def- swift-ui-route-key ((app-name str)) -> str
     (cat "
@@ -112,7 +157,6 @@ fileprivate extension EnvironmentValues {
   }
 }
 "))
-
   ;; Emit SwiftUI StyledImage and RemoteImageView helpers when IMAGE VNodes are reachable.
   (def- swift-ui-remote-image ((app-name str)) -> str
     (cat "
@@ -151,7 +195,6 @@ fileprivate struct " app-name "RemoteImageView: View {
   }
 }
 "))
-
   ;; Emit SwiftUI focus-aware TextFieldView when TEXT_FIELD VNodes are reachable.
   (def- swift-ui-form-views ((app-name str)) -> str
     (cat "
@@ -204,7 +247,6 @@ fileprivate struct " app-name "TextFieldView: View {
   }
 }
 "))
-
   ;; Emit SwiftUI RootView navigation transition metadata tracker for push/pop timing fidelity.
   (def- swift-ui-nav-tracker ((app-name str)) -> str
     (cat "
@@ -226,7 +268,6 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {
   }
 }
 "))
-
   ;; Emit SwiftUI RootView modal/navStack helper methods when presentations are reachable.
   (def- swift-ui-views-pres-helpers ((app-name str)) -> str
     (cat "
@@ -281,21 +322,15 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {
     .animation(navAnim, value: bgScreens.map(\\.screenId))
   }
 "))
-
   ;; Emit SwiftUI RootView modal/sheet/alert body tailored to reachable presentation kinds in mf.
   (def- swift-ui-views-pres-body ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-sheet (nf/mf-has-pres-kind? mf 2))
-          (has-alert (nf/mf-has-pres-kind? mf 3)))
+    (let ((has-sheet (nf/mf-has-pres-kind? mf 2)) (has-alert (nf/mf-has-pres-kind? mf 3)))
       (cat "    let topSc = snap.screens.last
 "
            (if has-alert "    let topAlert = (topSc?.presKind == 3) ? topSc : nil\n" "")
-           (if has-sheet "    let topSheet = (topSc?.presKind == 2) ? topSc : nil\n" "")
-           "    let topModal = "
-           (cond
-             ((and has-alert has-sheet) "(topAlert != nil || topSheet != nil)")
-             (has-alert "(topAlert != nil)")
-             (has-sheet "(topSheet != nil)")
-             (t "false"))
+           (if has-sheet "    let topSheet = (topSc?.presKind == 2) ? topSc : nil\n" "") "    let topModal = "
+           (cond ((and has-alert has-sheet) "(topAlert != nil || topSheet != nil)")
+             (has-alert "(topAlert != nil)") (has-sheet "(topSheet != nil)") (t "false"))
            "
     let bgScreens = topModal ? Swift.Array(snap.screens.dropLast()) : snap.screens
     let rev = snap.revision; let ce = snap.codeEpoch; let tick = snap.modalReopenTick
@@ -310,8 +345,7 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {
 "
              "")
            (if has-alert
-             "    let alertTitle = topAlert.map { Swift.String(decoding: $0.title, as: Swift.UTF8.self) } ?? \"\"\n"
-             "")
+             "    let alertTitle = topAlert.map { Swift.String(decoding: $0.title, as: Swift.UTF8.self) } ?? \"\"\n" "")
            "    GeometryReader { geo in
       ZStack {
         mainStack(bgScreens, rev, ce, tick, topModal)
@@ -371,11 +405,9 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {
         .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
         .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
     }\n")))
-
   ;; Emit declarative SwiftUI RootView shell tailored to reachable presentations and slots.
   (def- swift-ui-views ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-pres (nf/mirfeatures-has-present mf))
-          (has-img (nf/mf-has-vnode? mf 7)))
+    (let ((has-pres (nf/mirfeatures-has-present mf)) (has-img (nf/mf-has-vnode? mf 7)))
       (cat "
 public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
   @Environment(\\.displayScale) private var displayScale
@@ -413,8 +445,7 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
   public var body: some View {
     let snap = store.snapshot
 "
-           (if has-pres
-             (swift-ui-views-pres-body app-name mf)
+           (if has-pres (swift-ui-views-pres-body app-name mf)
              (cat "    GeometryReader { geo in
       Group {
         if let root = snap.mainRoot {
@@ -433,7 +464,6 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
         .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
     }\n"))
            "  }\n")))
-
   ;; Emit SwiftUI RootView static color, property, and handler lookup helpers.
   (def- swift-ui-views-helpers ((app-name str)) -> str
     (cat "
@@ -468,22 +498,7 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
     return nil
   }
 
-  fileprivate static func fontWeight(_ w: Swift.Int32) -> Font.Weight {
-    if w <= 150 { return .ultraLight }
-    if w <= 250 { return .thin }
-    if w <= 350 { return .light }
-    if w <= 450 { return .regular }
-    if w <= 550 { return .medium }
-    if w <= 650 { return .semibold }
-    if w <= 750 { return .bold }
-    if w <= 850 { return .heavy }
-    return .black
-  }
-
-  fileprivate static func textAlign(_ a: Swift.Int32) -> TextAlignment {
-    a == 1 ? .center : (a == 2 ? .trailing : .leading)
-  }
-
+" (emit-swift-text-helpers "fileprivate" "\n") "
   fileprivate static func paneAnimation(durMs: Swift.Int32, curve: Swift.Int32) -> Animation {
     let d = Swift.Double(durMs > 0 ? Swift.min(10000, Swift.max(50, durMs)) : 260) / 1000.0
     switch curve {
@@ -495,7 +510,6 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
   }
 }
 "))
-
   ;; Emit RootView bounded ImageIO decoder (overflow-safe, format-aware, actual bytesPerRow check).
   (def- swift-ui-views-render ((app-name str)) -> str
     (cat "
@@ -581,7 +595,6 @@ extension " app-name "RootView {
   }
 }
 "))
-
   ;; Emit stateful SwiftUI GestureModifier tracking tap, double-tap, long-press, pinch, pan, and swipe.
   (def- swift-ui-gesture-mod ((app-name str)) -> str
     (cat "
@@ -676,7 +689,6 @@ fileprivate struct " app-name "GestureModifier: ViewModifier {
     let gs = _box.wrappedValue
     let v2 = attachTapAndLp(content)
 "))
-
   ;; Emit pinch, pan, and swipe multi-touch handlers closing GestureModifier.
   (def- swift-ui-gesture-mod-b ((app-name str)) -> str
     (cat "    let v3 = Group {
@@ -756,45 +768,12 @@ fileprivate struct " app-name "GestureModifier: ViewModifier {
   }
 }
 "))
-
   ;; Emit RootView optional accessibility and gesture application helpers.
   (def- swift-ui-views-gestures ((app-name str) (has-a11y bool) (has-gest bool)) -> str
     (cat "
 extension " app-name "RootView {
 "
-         (if has-a11y
-           (cat "  @ViewBuilder
-  fileprivate func applyAccessibility<V: View>(_ view: V, vn: " app-name "Runtime.AlienVNode) -> some View {
-    let tid = Self.strProp(vn, 105)
-    let a11yTraits = Self.i32Prop(vn, 22)
-    let hidden = (a11yTraits & 4) != 0
-    if hidden {
-      view.accessibilityHidden(true)
-    } else {
-      let a11y = Self.strProp(vn, 103)
-      let arole = Self.strProp(vn, 104)
-      let traits: AccessibilityTraits = {
-        var tr: AccessibilityTraits = []
-        if (a11yTraits & 1) != 0 || arole == \"header\" { tr.formUnion(.isHeader) }
-        if (a11yTraits & 2) != 0 { tr.formUnion(.isSelected) }
-        if arole == \"button\" { tr.formUnion(.isButton) }
-        else if arole == \"image\" { tr.formUnion(.isImage) }
-        else if arole == \"link\" { tr.formUnion(.isLink) }
-        else if arole == \"text\" { tr.formUnion(.isStaticText) }
-        else if arole == \"progress\" || arole == \"progressbar\" { tr.formUnion(.updatesFrequently) }
-        return tr
-      }()
-      let vLbl = Group {
-        if !a11y.isEmpty { view.accessibilityLabel(Text(a11y)) } else { view }
-      }
-      let vTr = Group {
-        if !traits.isEmpty { vLbl.accessibilityAddTraits(traits) } else { vLbl }
-      }
-      if !tid.isEmpty { vTr.accessibilityIdentifier(tid) } else { vTr }
-    }
-  }
-")
-           "")
+         (if has-a11y (emit-swift-a11y-helper app-name "Self.i32Prop(vn, 22)") "")
          (if has-gest
            (cat "
   @ViewBuilder
@@ -817,13 +796,10 @@ extension " app-name "RootView {
   }
 ")
            "")))
-
   ;; Emit SwiftUI recursive node, style-frame, and optional children renderers.
   (def- swift-ui-views-vnode ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-gest (nf/mf-has-gestures? mf))
-          (has-bg (nf/mf-has-bg-style? mf))
-          (has-tx (nf/mf-has-transform? mf))
-          (has-a11y (nf/mf-has-a11y? mf))
+    (let ((has-gest (nf/mf-has-gestures? mf)) (has-bg (nf/mf-has-bg-style? mf))
+          (has-tx (nf/mf-has-transform? mf)) (has-a11y (nf/mf-has-a11y? mf))
           (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf)))
           (has-kids (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf))))
       (cat "
@@ -941,25 +917,16 @@ extension " app-name "RootView {
 ")
              "")
            "}\n")))
-
   ;; Emit declarative SwiftUI View switch part 1 (kinds 0..5) tailored to MirFeatures mf.
   (def- swift-ui-views-b ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-ovr (nf/mf-has-overlay? mf))
-           (has-v (nf/mf-has-vnode? mf 1))
-           (has-h (nf/mf-has-vnode? mf 2))
-           (has-cont (or has-ovr has-v has-h))
-           (has-flow (nf/mf-has-flow? mf))
-           (has-txt (nf/mf-has-vnode? mf 4))
-           (has-btn (nf/mf-has-vnode? mf 5))
-           (has-tf (nf/mf-has-vnode? mf 6))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-nat (nf/mf-has-vnode? mf 12))
-           (has-dt-btn (nf/mf-has-dt-btn? mf))
-           (need-disp (or has-btn has-tf has-sv has-ll has-tog has-nat))
-           (need-me (or need-disp has-img))
+    (let* ((has-ovr (nf/mf-has-overlay? mf)) (has-v (nf/mf-has-vnode? mf 1))
+           (has-h (nf/mf-has-vnode? mf 2)) (has-cont (or has-ovr has-v has-h))
+           (has-flow (nf/mf-has-flow? mf)) (has-txt (nf/mf-has-vnode? mf 4))
+           (has-btn (nf/mf-has-vnode? mf 5)) (has-tf (nf/mf-has-vnode? mf 6))
+           (has-img (nf/mf-has-vnode? mf 7)) (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9)) (has-tog (nf/mf-has-vnode? mf 10))
+           (has-nat (nf/mf-has-vnode? mf 12)) (has-dt-btn (nf/mf-has-dt-btn? mf))
+           (need-disp (or has-btn has-tf has-sv has-ll has-tog has-nat)) (need-me (or need-disp has-img))
            (has-slide (nf/mf-has-slide-pane? mf)))
       (cat "\nextension " app-name "RootView {\n"
            (if has-cont
@@ -1086,16 +1053,11 @@ extension " app-name "RootView {
         .disabled(!btnEnabled)
       }\n")
              ""))))
-
   ;; Emit declarative SwiftUI View switch part 2 (reachable kinds 6..12) tailored to MirFeatures mf.
   (def- swift-ui-views-b2 ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-tf (nf/mf-has-vnode? mf 6))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-sp (nf/mf-has-vnode? mf 11))
-           (has-nat (nf/mf-has-vnode? mf 12))
+    (let* ((has-tf (nf/mf-has-vnode? mf 6)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-sv (nf/mf-has-vnode? mf 8)) (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10)) (has-sp (nf/mf-has-vnode? mf 11)) (has-nat (nf/mf-has-vnode? mf 12))
            (has-cont (or (nf/mf-has-overlay? mf) (nf/mf-has-vnode? mf 1) (nf/mf-has-vnode? mf 2)))
            (has-slide (and (nf/mf-has-slide-pane? mf) has-cont)))
       (cat (if has-tf
@@ -1171,10 +1133,7 @@ extension " app-name "RootView {
         }
       }\n"
              "")
-           "    default: EmptyView()\n    }\n"
-           (if has-slide "    }\n" "")
-           "  }\n}\n")))
-
+           "    default: EmptyView()\n    }\n" (if has-slide "    }\n" "") "  }\n}\n")))
   ;; Emit SwiftUI FlexItemKey layout value metadata shared by Overlay/Flex/Flow layouts.
   (def- swift-ui-flex-item-key ((app-name str)) -> str
     (cat "
@@ -1187,7 +1146,6 @@ fileprivate struct " app-name "FlexItemKey: SwiftUI.LayoutValueKey {
   static let defaultValue: " app-name "FlexItemMeta? = nil
 }
 "))
-
   ;; Emit SwiftUI OverlayLayout (AM_VIEW_BOX / ZSTACK).
   (def- swift-ui-overlay-layout ((app-name str)) -> str
     (cat "
@@ -1270,7 +1228,6 @@ fileprivate struct " app-name "OverlayLayout: SwiftUI.Layout {
   }
 }
 "))
-
   ;; Emit SwiftUI C-matched FlexLayout part 1 (honoring kind==9, flexBasis, flexGrow, flexShrink, min/max, justify, align).
   (def- swift-ui-flex-layout-a ((app-name str)) -> str
     (cat "
@@ -1376,7 +1333,6 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {
       natSum += Swift.min(maxL[i], Swift.max(minL[i], nat[i]))
     }
 "))
-
   ;; Emit SwiftUI FlexLayout size resolution and subview placement.
   (def- swift-ui-flex-layout-b ((app-name str)) -> str
     (cat "    let mainSizes: [Swift.Int64]
@@ -1466,7 +1422,6 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {
   }
 }
 "))
-
   ;; Emit SwiftUI FlowLayout part 1 (Q4 greedy wrap + per-line flexResolve).
   (def- swift-ui-flow-layout-a ((app-name str)) -> str
     (cat "
@@ -1567,7 +1522,6 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {
     return (lines, resM, natC, lineC, effLimQ4)
   }
 "))
-
   ;; Emit SwiftUI FlowLayout part 2 (sizeThatFits, align-content, justify, and WRAP_REVERSE placement).
   (def- swift-ui-flow-layout-b ((app-name str)) -> str
     (cat "
@@ -1656,7 +1610,6 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {
   }
 }
 "))
-
   ;; Emit SwiftUI ScrollMountModifier shared by ScrollView and LazyList.
   (def- swift-ui-scroll-mount-mod ((app-name str)) -> str
     (cat "
@@ -1720,7 +1673,6 @@ fileprivate struct " app-name "ScrollMountModifier: ViewModifier {
   }
 }
 "))
-
   ;; Emit SwiftUI ScrollView renderer (with optional .refreshable when AM_EV_REFRESH is reachable).
   (def- swift-ui-views-lazy ((app-name str) (has-ref bool)) -> str
     (cat "
@@ -1791,7 +1743,6 @@ extension " app-name "RootView {
            "    .refreshable { if let hid = Self.handlerOf(vn, 12) { store.dispatchRefresh(wireId: wireId, handlerId: hid, viewEpoch: ve, expectedRev: nil, expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me) } }\n"
            "")
          "  }\n}\n"))
-
   ;; Emit SwiftUI LazyList renderer and host-scoped LazyRowCell.
   (def- swift-ui-views-lazy-b ((app-name str) (has-ref bool)) -> str
     (cat "
@@ -1902,7 +1853,6 @@ fileprivate struct " app-name "LazyRowCell: View {
   }
 }
 "))
-
   ;; Emit default-slot RootView convenience initializer and close #if canImport(SwiftUI).
   (def- swift-ui-views-default-init ((app-name str) (has-img bool)) -> str
     (cat "
@@ -1917,51 +1867,30 @@ extension " app-name "RootView where Slot == " app-name "DefaultNativeSlot {
 }
 #endif
 "))
-
   ;; Emit reachable SwiftUI Layout structs (OverlayLayout, FlexLayout, FlowLayout) for shared reuse.
   (def emit-swift-layout-structs ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-ovr (nf/mf-has-overlay? mf))
-          (has-flex (nf/mf-has-flex? mf))
-          (has-flow (nf/mf-has-flow? mf)))
+    (let ((has-ovr (nf/mf-has-overlay? mf)) (has-flex (nf/mf-has-flex? mf)) (has-flow (nf/mf-has-flow? mf)))
       (bytes-concat
        (list (if (or has-ovr has-flex) (swift-ui-flex-item-key app-name) "")
-             (if has-ovr (swift-ui-overlay-layout app-name) "")
-             (if has-flex (swift-ui-flex-layout-a app-name) "")
-             (if has-flex (swift-ui-flex-layout-b app-name) "")
-             (if has-flow (swift-ui-flow-layout-a app-name) "")
+             (if has-ovr (swift-ui-overlay-layout app-name) "") (if has-flex (swift-ui-flex-layout-a app-name) "")
+             (if has-flex (swift-ui-flex-layout-b app-name) "") (if has-flow (swift-ui-flow-layout-a app-name) "")
              (if has-flow (swift-ui-flow-layout-b app-name) "")))))
-
   ;; Emit SwiftUI declarative view renderers, gestures, and layout helpers tailored to MirFeatures mf.
   (def emit-swift-views-for ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-tf (nf/mf-has-vnode? mf 6))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-pres (nf/mirfeatures-has-present mf))
-           (has-gest (nf/mf-has-gestures? mf))
-           (has-ref (nf/mf-has-event? mf 12))
-           (need-scroll-mod (or has-sv has-ll)))
+    (let* ((has-tf (nf/mf-has-vnode? mf 6)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-sv (nf/mf-has-vnode? mf 8)) (has-ll (nf/mf-has-vnode? mf 9))
+           (has-pres (nf/mirfeatures-has-present mf)) (has-gest (nf/mf-has-gestures? mf))
+           (has-ref (nf/mf-has-event? mf 12)) (need-scroll-mod (or has-sv has-ll)))
       (bytes-concat
-       (list (swift-ui-views-anchor app-name)
-             (swift-ui-route-key app-name)
-             (if has-img (swift-ui-remote-image app-name) "")
-             (if has-tf (swift-ui-form-views app-name) "")
-             (if has-pres (swift-ui-nav-tracker app-name) "")
-             (swift-ui-views app-name mf)
-             (swift-ui-views-helpers app-name)
-             (if has-img (swift-ui-views-render app-name) "")
-             (if has-gest (swift-ui-gesture-mod app-name) "")
-             (if has-gest (swift-ui-gesture-mod-b app-name) "")
-             (swift-ui-views-gestures app-name (nf/mf-has-a11y? mf) has-gest)
-             (swift-ui-views-vnode app-name mf)
-             (swift-ui-views-b app-name mf)
-             (swift-ui-views-b2 app-name mf)
-             (emit-swift-layout-structs app-name mf)
-             (if need-scroll-mod (swift-ui-scroll-mount-mod app-name) "")
+       (list (swift-ui-views-anchor app-name) (swift-ui-route-key app-name)
+             (if has-img (swift-ui-remote-image app-name) "") (if has-tf (swift-ui-form-views app-name) "")
+             (if has-pres (swift-ui-nav-tracker app-name) "") (swift-ui-views app-name mf)
+             (swift-ui-views-helpers app-name) (if has-img (swift-ui-views-render app-name) "")
+             (if has-gest (swift-ui-gesture-mod app-name) "") (if has-gest (swift-ui-gesture-mod-b app-name) "")
+             (swift-ui-views-gestures app-name (nf/mf-has-a11y? mf) has-gest) (swift-ui-views-vnode app-name mf)
+             (swift-ui-views-b app-name mf) (swift-ui-views-b2 app-name mf)
+             (emit-swift-layout-structs app-name mf) (if need-scroll-mod (swift-ui-scroll-mount-mod app-name) "")
              (if has-sv (swift-ui-views-lazy app-name has-ref) "")
-             (if has-ll (swift-ui-views-lazy-b app-name has-ref) "")
-             (swift-ui-views-default-init app-name has-img)))))
-
+             (if has-ll (swift-ui-views-lazy-b app-name has-ref) "") (swift-ui-views-default-init app-name has-img)))))
   ;; Emit all SwiftUI declarative view renderers, gestures, and layout helpers for app-name.
-  (def emit-swift-views ((app-name str)) -> str
-    (emit-swift-views-for app-name (nf/mf-all-features))))
+  (def emit-swift-views ((app-name str)) -> str (emit-swift-views-for app-name (nf/mf-all-features))))
