@@ -49,28 +49,31 @@
   ;; Explicit worklist frame for O(1)-stack depth-first schema traversal under Wasm32 --wasm-no-tail-call.
   (struct FieldFrame (fs (vec m/Field)) (idx i64) (depth i64))
 
-  ;; Collects dictionary ids in reverse depth-first schema order in O(n) time and O(1) call stack.
-  (def- dict-order-work ((stk (list FieldFrame)) (acc (list int))) -> (list int)
-    (if (null stk) acc
-      (let* ((fr (car stk)) (fs (fieldframe-fs fr)) (i (fieldframe-idx fr)) (rest (cdr stk)))
+  ;; Maps dictionary ids to their depth-first schema ordinals in O(F) time and O(1) call stack.
+  (def- dict-order-work ((stk (list FieldFrame)) (next-id i64) (acc (map int i64))) -> (map int i64)
+    (if (null stk)
+      acc
+      (let* ((fr (car stk))
+             (fs (fieldframe-fs fr))
+             (i (fieldframe-idx fr))
+             (rest (cdr stk)))
         (if (fx>= i (len fs))
-          (dict-order-work rest acc)
-          (let* ((f (at fs i)) (d (m/field-dict f))
-                 (a1 (if (null d) acc (cons (m/dictenc-id d) acc)))
+          (dict-order-work rest next-id acc)
+          (let* ((f (at fs i))
+                 (d (m/field-dict f))
                  (stk1 (cons (make-fieldframe fs (fx+ i 1) 0) rest))
-                 (ch (m/field-children f)))
-            (dict-order-work (if (fx> (len ch) 0) (cons (make-fieldframe ch 0 0) stk1) stk1) a1))))))
+                 (ch (m/field-children f))
+                 (stk2 (if (fx> (len ch) 0) (cons (make-fieldframe ch 0 0) stk1) stk1)))
+            (if (or (null d) (has acc (m/dictenc-id d)))
+              (dict-order-work stk2 next-id acc)
+              (dict-order-work stk2 (fx+ next-id 1) (put acc (m/dictenc-id d) next-id))))))))
 
-  ;; Dictionary ids in depth-first schema order (dumps print a dictionary's position here, not its raw id).
-  (def- dict-order ((fs (vec m/Field))) -> (list int)
-    (reverse (dict-order-work (list (make-fieldframe fs 0 0)) nil)))
-
-  ;; Position of x in xs (-1 when absent).
-  (def- position ((xs (list int)) (x int) (k i64)) -> i64
-    (cond ((null xs) -1) ((= (car xs) x) k) (t (position (cdr xs) x (fx+ k 1)))))
+  ;; Dictionary id -> depth-first schema ordinal map (O(1) lookup per field instead of O(D) list scan).
+  (def- dict-order ((fs (vec m/Field))) -> (map int i64)
+    (dict-order-work (list (make-fieldframe fs 0 0)) 0 (map)))
 
   ;; Appends one field line per field in depth-first order using an explicit FieldFrame stack (O(1) Wasm32 stack).
-  (def- fields-work! ((stk (list FieldFrame)) (ids (list int)) (b !strbuf)) -> !strbuf
+  (def- fields-work! ((stk (list FieldFrame)) (ids (map int i64)) (b !strbuf)) -> !strbuf
     (if (null stk) b
       (let* ((fr (car stk)) (fs (fieldframe-fs fr)) (i (fieldframe-idx fr))
              (depth (fieldframe-depth fr)) (rest (cdr stk)))
@@ -80,7 +83,7 @@
                  ((b1 !strbuf) (strbuf-push-str! b (cat "F " (str depth) " ")))
                  ((b2 !strbuf) (hex-range! (m/field-name f) 0 (len (m/field-name f)) (strbuf-push-str! b1 "n")))
                  ((b3 !strbuf) (strbuf-push-str! b2 (cat " " (m/type-name (m/field-type f)) " " (if (m/field-nullable f) "1" "0") " "
-                                                         (if (null d) "-" (cat "d" (str (position ids (m/dictenc-id d) 0)) "/" (m/type-name (m/dictenc-index d))
+                                                         (if (null d) "-" (cat "d" (str (get-or ids (m/dictenc-id d) -1)) "/" (m/type-name (m/dictenc-index d))
                                                                                "/" (if (m/dictenc-ordered d) "1" "0"))) " ")))
                  ((b4 !strbuf) (strbuf-push-str! (meta! (m/field-meta f) t b3) "\n"))
                  (stk1 (cons (make-fieldframe fs (fx+ i 1) depth) rest))
@@ -89,7 +92,7 @@
 
   ;; Appends one field line per field in depth-first order: depth, hex name, type, nullable, dictionary position
   ;; with index type and ordered flag, metadata.
-  (def- fields! ((fs (vec m/Field)) (i i64) (depth i64) (ids (list int)) (b !strbuf)) -> !strbuf
+  (def- fields! ((fs (vec m/Field)) (i i64) (depth i64) (ids (map int i64)) (b !strbuf)) -> !strbuf
     (fields-work! (list (make-fieldframe fs i depth)) ids b))
 
   ;; The canonical text of a schema: its metadata line, then its fields.
@@ -181,9 +184,10 @@
   ;; Appends one line per column: "C <field index>:" then every entry.
   (def- columns! ((bt m/Batch) (k i64) (b !strbuf)) -> !strbuf
     (if (fx= k (len (m/batch-columns bt))) b
-      (let ((arr (at (m/batch-columns bt) k)))
+      (let* ((arr (at (m/batch-columns bt) k))
+             (fidx (if (fx< k (len (m/batch-fields bt))) (at (m/batch-fields bt) k) k)))
         (columns! bt (fx+ k 1)
-                  (strbuf-push-str! (column! arr 0 (m/array-length arr) (strbuf-push-str! b (cat "C " (str (at (m/batch-fields bt) k)) ":"))) "\n")))))
+                  (strbuf-push-str! (column! arr 0 (m/array-length arr) (strbuf-push-str! b (cat "C " (str fidx) ":"))) "\n")))))
 
   ;; The canonical text of a record batch: "B <rows>" then its columns.
   (def dump-batch ((bt m/Batch)) -> str

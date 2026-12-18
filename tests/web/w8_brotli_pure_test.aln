@@ -549,8 +549,30 @@
               (match (bh/br-read-cmodes st 257) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))
          (chk "br-read-prefix-trees-flat rejects huge count without OOM"
               (match (bh/br-read-prefix-trees-flat st 200000000 256) ((res/Err (bh/HuffAux)) t) (_ nil)))
-         (chk "br-read-prefix-trees-flat rejects negative count"
-              (match (bh/br-read-prefix-trees-flat st -5 256) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))
+         (chk "br-read-prefix-trees-flat rejects zero and negative count and accepts count=1"
+              (let ((st-s1 (bh/br-bits-new (cat (bytes-byte 17) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0)) 100 1000)))
+                (and (match (bh/br-read-prefix-trees-flat st-s1 0 256) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                     (match (bh/br-read-prefix-trees-flat st -5 256) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                     (match (bh/br-read-prefix-trees-flat st-s1 1 256) ((res/Ok _) t) (_ nil)))))
+         (chk "aux-fits? exact Stage (a) boundary, negative aux/cap, and 61-bit wraparound"
+              (let* ((bs-c (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                     (bs-s (cat (bytes-byte 17) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0)))
+                     (st-cw (bh/make-brbits bs-c 5 0 0 0 1000 1152921504606846970 1152921504606846975))
+                     (st-sw (bh/make-brbits bs-s 4 0 0 0 1000 1152921504606846973 1152921504606846975))
+                     (st-s-fit (bh/make-brbits bs-s 4 0 0 0 1000 0 9))
+                     (st-s-short (bh/make-brbits bs-s 4 0 0 0 1000 0 8))
+                     (st-c-fit (bh/make-brbits bs-c 5 0 0 0 1000 0 576))
+                     (st-c-short (bh/make-brbits bs-c 5 0 0 0 1000 0 575))
+                     (st-c-neg-cur (bh/make-brbits bs-c 5 0 0 0 1000 -10 1000))
+                     (st-c-wrap-cap (bh/make-brbits bs-c 5 0 0 0 1000 1000 -1152921504606846976)))
+                (and (equal (bh/br-read-prefix-code st-cw 256) (res/Err (bh/HuffAux)))
+                     (equal (bh/br-read-prefix-code st-sw 256) (res/Err (bh/HuffAux)))
+                     (match (bh/br-read-prefix-code st-s-fit 256) ((res/Ok _) t) (_ nil))
+                     (equal (bh/br-read-prefix-code st-s-short 256) (res/Err (bh/HuffAux)))
+                     (equal (bh/br-read-prefix-code st-c-fit 256) (res/Err (bh/HuffCorrupt "cl-empty")))
+                     (equal (bh/br-read-prefix-code st-c-short 256) (res/Err (bh/HuffAux)))
+                     (equal (bh/br-read-prefix-code st-c-neg-cur 256) (res/Err (bh/HuffAux)))
+                     (equal (bh/br-read-prefix-code st-c-wrap-cap 256) (res/Err (bh/HuffAux))))))
          (chk "br-read-context-map rejects > 16M map-size even with huge max-aux"
               (match (bh/br-read-context-map st-huge 200000000 2) ((res/Err (bh/HuffAux)) t) (_ nil)))
          (chk "br-read-context-map rejects num-trees > 256 (prevents MTF OOB)"
