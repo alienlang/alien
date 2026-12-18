@@ -58,7 +58,7 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
   - Mount `AMUIKitViewController` on `AM_PROFILE_UI_V1` and register optional native SwiftUI escape-hatch views via `AMSwiftUIBridge.register(on:kind:content:)` (Swift 6 strict-concurrency verified).
 - **Android (Views & Jetpack Compose via Gradle/AAR `android/`):**
   - Include the generated `android/` module in `settings.gradle`; `build.gradle` enables `com.android.library`, `org.jetbrains.kotlin.android`, Jetpack Compose, `minSdk 29`, `compileSdk 35`, and `arm64-v8a` with 16 KB ELF page-size alignment (`-Wl,-z,max-page-size=16384`).
-  - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and `am_jni_bridge.c` against `Artifacts/<slug>_android_arm64.o`.
+  - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) against `Artifacts/<slug>_android_arm64.o`.
   - Mount `AlienTouchHost` and register optional native Composable views via `AlienComposeBridge.register(...)`.
 - **Web / PWA (`web/`):**
   - Deploy `web/` directly to any static HTTPS host (`index.html`, `boot.mjs`, `alien_touch_web.mjs`, `alien_touch_core.wasm`, `app.aot.wasm`, `manifest.webmanifest`, `sw.js`, `sri-manifest.json`).
@@ -93,7 +93,7 @@ Before shipping to the App Store, Google Play, or production Web:
 - **Zero-VM release audit:** Built via `touch_cli.aln pack` or `build --release --aot-only` with `0` VM, hot-reload, or dev-tape symbols (`am_reload_*`, `am_dev_tape*`, `am_vm_invoke` absent).
 - **Android 16 KB page alignment:** Verify `CMakeLists.txt` links with `-Wl,-z,max-page-size=16384` (required by Google Play on Android 15+).
 - **Web security & Mobile Safari verification:** Confirm `sri-manifest.json` digests match deployed files, strict CSP (`script-src 'self' 'wasm-unsafe-eval'`, zero inline script) is active, and the live bundle boots cleanly with zero horizontal overflow in iOS Mobile Safari.
-- **Keep optional pillars opt-in:** Use `lib/touch/bridges.aln` (`touch.bridge.{db,ml,audio,media}.v1`) only when needed so core UI bundles stay minimal (`0 B` core bloat).
+- **Keep optional pillars opt-in:** Use [`lib/touch/bridges.aln`](../lib/touch/bridges.aln) (`touch.bridge.{db,ml,audio,media}.v1`) only when needed so core UI bundles stay minimal (`0 B` core bloat).
 
 ## Related Documentation
 

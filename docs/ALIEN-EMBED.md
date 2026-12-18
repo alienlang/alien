@@ -1,6 +1,6 @@
 # AlienEmbed: Zero-KV Embedding and Multimodal Serving Engine
 
-`AlienEmbed` (`ext/ml/embed/`, `bench/ml/embed/`) is a dedicated, zero-Python, zero-KV-cache embedding and multimodal serving engine written in compiled Pure Alien (`.aln`) and fused CUDA (`libalien_embed_cuda.so`). It serves prefill-only text, vision, and vision-language embedding workloads without paying the persistent KV-cache memory reservations, Python GIL/dispatcher stalls, or batch padding waste of general-purpose autoregressive LLM servers.
+`AlienEmbed` ([`ext/ml/embed/`](../ext/ml/embed/), [`bench/ml/embed/`](../bench/ml/embed/)) is a dedicated, zero-Python, zero-KV-cache embedding and multimodal serving engine written in compiled Pure Alien (`.aln`) and fused CUDA (`libalien_embed_cuda.so`). It serves prefill-only text, vision, and vision-language embedding workloads without paying the persistent KV-cache memory reservations, Python GIL/dispatcher stalls, or batch padding waste of general-purpose autoregressive LLM servers.
 
 ## 1. Architecture Overview
 
@@ -18,17 +18,17 @@
   - Complete Vision Patch Encoder (`ae_vit_kernels.cuh`) supporting both `SigLIP2` (27-layer ViT + exact `SiglipMultiheadAttentionPoolingHead` MAP head with zero probe residual) and `Qwen3-VL-8B` (batched ragged 27-layer ViT with 2D Vision RoPE, bilinear 48x48 positional interpolation, Main 2x2 spatial merger, 3 DeepStack mergers at layers `[8, 16, 24]`, and two-step BF16 DeepStack residual injection into LM layers `[0, 1, 2]`).
   - Strict pre-enqueue M3 validation rejects out-of-bounds token IDs, invalid coordinates, empty sequences, orphan visual tokens/markers, and geometry mismatches before touching the GPU.
 - **Compiled Pure-Alien (`.aln`) Front-End (`ext/ml/embed/`):**
-  - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server (`embed_serve.aln`) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
+  - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server ([`embed_serve.aln`](../ext/ml/embed/embed_serve.aln)) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
   - Decoupled Submitter and Completer actors with non-blocking `ae-query-slot` polling, unique request-ID correlation (`rid`), adaptive coalescing (`0 ms` when GPU is idle for low interactive latency, `2 ms` under load for high throughput), and ordered actor quiescence on shutdown.
-  - Pure-`.aln` parallel Qwen3 ByteLevel BPE tokenizer (`embed_tok.aln`) achieving `45M+ tok/s` with zero Python GIL and zero `i32-vec` repack overhead.
-  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline (`embed_img.aln` built on `lib/jpeg.aln`, `lib/jpeg_thumb.aln`, `lib/webp.aln`, `lib/image_ops.aln`) and `O(B)` 64-bin length-sorted ragged batch packer (`embed_packer.aln`).
+  - Pure-`.aln` parallel Qwen3 ByteLevel BPE tokenizer ([`embed_tok.aln`](../ext/ml/embed/embed_tok.aln)) achieving `45M+ tok/s` with zero Python GIL and zero `i32-vec` repack overhead.
+  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline ([`embed_img.aln`](../ext/ml/embed/embed_img.aln) built on [`lib/jpeg.aln`](../lib/jpeg.aln), [`lib/jpeg_thumb.aln`](../lib/jpeg_thumb.aln), [`lib/webp.aln`](../lib/webp.aln), [`lib/image_ops.aln`](../lib/image_ops.aln)) and `O(B)` 64-bin length-sorted ragged batch packer ([`embed_packer.aln`](../ext/ml/embed/embed_packer.aln)).
 
 ## 2. Repository Layout
 
-- `ext/ml/embed/alien_embed_cuda.h`: Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
-- `ext/ml/embed/ae_kernels.cuh`, `ae_flash_varlen.cuh`, `ae_vit_kernels.cuh`: Fused CUDA kernels (`32/32` kernels verified at 0 stack and 0 spills on `sm_80` and `sm_90a`).
-- `ext/ml/embed/ae_safetensors.cuh`, `ae_engine_gemm.cuh`, `ae_engine_state.cuh`, `ae_engine_loader.cuh`, `ae_engine.cu`: Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI entry points.
-- `ext/ml/embed/embed_ffi.aln`, `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, `embed_vision.aln`, `bench_text_stock.aln`: Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
+- [`ext/ml/embed/alien_embed_cuda.h`](../ext/ml/embed/alien_embed_cuda.h): Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
+- [`ext/ml/embed/ae_kernels.cuh`](../ext/ml/embed/ae_kernels.cuh), `ae_flash_varlen.cuh`, `ae_vit_kernels.cuh`: Fused CUDA kernels (`32/32` kernels verified at 0 stack and 0 spills on `sm_80` and `sm_90a`).
+- [`ext/ml/embed/ae_safetensors.cuh`](../ext/ml/embed/ae_safetensors.cuh), `ae_engine_gemm.cuh`, `ae_engine_state.cuh`, `ae_engine_loader.cuh`, `ae_engine.cu`: Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI entry points.
+- [`ext/ml/embed/embed_ffi.aln`](../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
 - `bench/ml/embed/`: Deterministic corpus generator (`gen_corpora.py`), Gate A numerical parity tests (`gate_a_parity.py`, `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver (`bench_online_http.py`), and verified scorecard (`results.json`).
 
 ## 3. Building and Running
