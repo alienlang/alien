@@ -822,7 +822,7 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
 
 ## 10. Post-M5 Status & Remaining Deferred Work
 
-Landed since the M5 design baseline: certifying block-tile GPU DSL (`lib/ml/triton.aln` `deftile` + `mma.sync`), native `bf16`/`f16` Tensor Core compute (`cublasGemmEx`/`cuBLASLt` + W8A16/W4A16 MMA), CUDA Graph capture/replay, activation checkpointing (`lib/ml/cuda_checkpoint.aln`), physical `sm_80` NVIDIA A100 single-GPU and 4-GPU inference/collective certification (Milestone M14 above), and the dedicated zero-KV embedding and multimodal serving engine [`AlienEmbed`](ALIEN-EMBED.md) (`ext/ml/embed/`, `bench/ml/embed/`).
+Landed since the M5 design baseline: certifying block-tile GPU DSL (`lib/ml/triton.aln` `deftile` + `mma.sync`), native `bf16`/`f16` Tensor Core compute (`cublasGemmEx`/`cuBLASLt` + W8A16/W4A16 MMA), CUDA Graph capture/replay, activation checkpointing (`lib/ml/cuda_checkpoint.aln`), physical `sm_80` NVIDIA A100 single-GPU and 4-GPU inference/collective certification (Milestone M14 above), the dedicated zero-KV embedding and multimodal serving engine [`AlienEmbed`](ALIEN-EMBED.md) (`ext/ml/embed/`, `bench/ml/embed/`), and the single-binary continuous-batching LLM serving engine [`AlienServe`](ALIEN-SERVE.md) (`ext/ml/serve/`, `bench/ml/serve/`).
 
 Still deferred / in progress:
 - Multi-node InfiniBand RDMA and opt-in `:unsafe-ptx` (single-GPU A100-80GB training is landed at 8/8 parity-verified wins in `bench/ml/results_a100_train.json`, and Hopper `sm_90a` WGMMA+TMA, Blackwell `sm_100`/`sm_103` `tcgen05` FA4 + FP4 + `multimem`, and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln`, `ext/ml/rt_cuda_flash_fa4_sm100.h`, and `lib/ml/cuda_fp8_lt.aln`).
