@@ -11,7 +11,6 @@
   (import ml.num :as num)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
-  (import ml.autograd :as ag)
   (import ml.pytree_keys :as keys)
   (export SgdState make-sgdstate sgdstate-p sgdstate-step sgdstate-bufs
           AdamState make-adamstate adamstate-p adamstate-step adamstate-m adamstate-v
@@ -61,11 +60,47 @@
       ((pairp xs) (proper-list-p (cdr xs)))
       (t nil)))
 
+  ;; Pushes ('v . val) frames for reversed map keys rks onto stk.
+  (def- push-map-v-rev ((m any) (rks (list any)) (stk (list any))) -> (list any)
+    (if (null rks) stk (push-map-v-rev m (cdr rks) (cons (cons 'v (get m (car rks))) stk))))
+
+  ;; Pushes ('v . val) frames for vector elements v[0..i] onto stk.
+  (def- push-vec-v-rev ((v any) (i i64) (stk (list any))) -> (list any)
+    (if (fx< i 0) stk (push-vec-v-rev v (fx- i 1) (cons (cons 'v (at v i)) stk))))
+
+  ;; Pushes ('v . elem) frames for reversed proper list rxs onto stk.
+  (def- push-list-v-rev ((rxs (list any)) (stk (list any))) -> (list any)
+    (if (null rxs) stk (push-list-v-rev (cdr rxs) (cons (cons 'v (car rxs)) stk))))
+
+  ;; Explicit-worklist PyTree zero-tensor mapper (O(1) stack on Wasm32); uses adam-accum-dtype when accum-p is true.
+  (def- opt-zeros-work ((stk (list any)) (vals (list any)) (accum-p bool)) -> any
+    (if (null stk)
+      (car vals)
+      (let* ((fr (car stk)) (rest (cdr stk)) (tag (car fr)))
+        (if (not (eq tag 'v))
+          (opt-zeros-work rest (opt-finish-stack tag (cdr fr) vals) accum-p)
+          (let* ((x (cdr fr))
+                 (k (tree-kind x "")))
+            (cond
+              ((fx= k 2)
+               (let ((dt (if accum-p (adam-accum-dtype x) (ten/tensor-dtype x))))
+                 (opt-zeros-work rest (cons (ten/tensor-zeros (ten/tensor-shape x) dt) vals) accum-p)))
+              ((fx= k 3)
+               (let ((rks (reverse (map-keys x))))
+                 (opt-zeros-work (push-map-v-rev x rks (cons (cons 'fm rks) rest)) vals accum-p)))
+              ((fx= k 4)
+               (let ((n (len x)))
+                 (opt-zeros-work (push-vec-v-rev x (fx- n 1) (cons (cons 'fv n) rest)) vals accum-p)))
+              ((fx= k 5)
+               (if (proper-list-p x)
+                 (let ((n (length x)))
+                   (opt-zeros-work (push-list-v-rev (reverse x) (cons (cons 'fl n) rest)) vals accum-p))
+                 (opt-zeros-work (cons (cons 'v (car x)) (cons (cons 'v (cdr x)) (cons (cons 'fp nil) rest))) vals accum-p)))
+              (t (opt-zeros-work rest (cons x vals) accum-p))))))))
+
   ;; Returns a PyTree of zero tensors matching the shape and dtype of each leaf in params.
   (def- zeros-like-tree ((params any)) -> any
-    (ag/tree-map (lambda ((p ten/Tensor)) -> ten/Tensor
-                   (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p)))
-                 params))
+    (opt-zeros-work (list (cons 'v params)) nil nil))
 
   ;; Returns t iff dt is a floating-point tensor dtype.
   (def- float-dtype-p ((dt sym)) -> bool
@@ -82,19 +117,41 @@
         ((and (float-dtype-p pdt) (float-dtype-p gdt)) (ops/t-cast g pdt))
         (t (error "optim: parameter and gradient dtypes do not match")))))
 
+  ;; Non-acyclic cast helper so leaf updaters never inline repeated dtype checks and t-cast calls.
+  (def- cast-if-needed-impl ((x ten/Tensor) (dt sym) (tag str)) -> ten/Tensor
+    (cond
+      ((fx< (len tag) 0) (cast-if-needed-impl x dt tag))
+      ((eq (ten/tensor-dtype x) dt) x)
+      (t (ops/t-cast x dt))))
+
   ;; Casts tensor x to target dtype dt if it differs.
   (def- cast-if-needed ((x ten/Tensor) (dt sym)) -> ten/Tensor
-    (if (eq (ten/tensor-dtype x) dt)
-      x
-      (ops/t-cast x dt)))
+    (cast-if-needed-impl x dt ""))
 
-  ;; Builds a validated same-shape unary op Tensor directly without redundant shape checks.
+  ;; Classifies a PyTree value: 0 nil, 1 scalar leaf, 2 Tensor, 3 map, 4 vec, 5 pair.
+  (def- tree-kind ((x any) (tag str)) -> i64
+    (cond
+      ((fx< (len tag) 0) (tree-kind x tag))
+      ((null x) 0)
+      ((ten/tensor-p x) 2)
+      ((mapp x) 3)
+      ((vecp x) 4)
+      ((pairp x) 5)
+      (t 1)))
+
+  ;; Builds a validated same-shape unary op Tensor directly without redundant shape or matmul checks.
   (def- un-op ((op sym) (dt sym) (sh (list i64)) (x ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor op dt sh (list x) '()))
+    (ten/make-op-tensor-raw op dt sh (list x) '()))
+
+  ;; Non-acyclic same-shape binary op builder so adamw-leaf never inlines 13 repeated list+call sites.
+  (def- bin-op-impl ((op sym) (dt sym) (sh (list i64)) (a ten/Tensor) (b ten/Tensor) (tag str)) -> ten/Tensor
+    (if (fx< (len tag) 0)
+      (bin-op-impl op dt sh a b tag)
+      (ten/make-op-tensor-raw op dt sh (list a b) '())))
 
   ;; Builds a validated same-shape binary op Tensor directly without redundant broadcast checks.
   (def- bin-op ((op sym) (dt sym) (sh (list i64)) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor op dt sh (list a b) '()))
+    (bin-op-impl op dt sh a b ""))
 
   ;; Widens a gradient to f64 so half- and single-precision squaring/scaling do not overflow or underflow.
   (def- wide-grad ((g ten/Tensor)) -> ten/Tensor
@@ -263,10 +320,16 @@
     (b any)
     (cache any))
 
+  ;; Non-acyclic scalar-view builder so get-adam-shape-scalars never inlines 8 copies of full+expand.
+  (def- scalar-view-impl ((dt sym) (sh (list i64)) (v f64) (tag str)) -> ten/Tensor
+    (if (fx< (len tag) 0)
+      (scalar-view-impl dt sh v tag)
+      (let ((scalar (ten/tensor-full nil dt v)))
+        (if (null sh) scalar (ten/t-expand scalar sh)))))
+
   ;; Constructs the same scalar view that binary broadcasting would use.
   (def- scalar-view ((dt sym) (sh (list i64)) (v f64)) -> ten/Tensor
-    (let ((scalar (ten/tensor-full nil dt v)))
-      (if (null sh) scalar (ten/t-expand scalar sh))))
+    (scalar-view-impl dt sh v ""))
 
   ;; Looks up or constructs SGD constant tensors matching (dt . sh).
   (def- get-sgd-shape-scalars ((dt sym) (sh (list i64)) (cfg SgdConfig) (cache any)) -> (pair SgdShapeScalars any)
@@ -305,26 +368,33 @@
                  (ops/t-sub p (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-lr cfg)) u1)))))
       (make-sgdwalkres np nb cache1)))
 
-  ;; Pops n values from vals into forward order, returning (elems . rest-vals).
-  (def- opt-pop-n ((vals (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
-    (if (fx<= n 0) (cons acc vals) (opt-pop-n (cdr vals) (fx- n 1) (cons (car vals) acc))))
+  ;; Pops n values from vals into forward order, returning (values elems rest-vals).
+  (def- opt-pop-n ((vals (list any)) (n i64) (acc (list any))) -> (values (list any) (list any))
+    (if (fx<= n 0) (values acc vals) (opt-pop-n (cdr vals) (fx- n 1) (cons (car vals) acc))))
 
-  ;; Pops map values for reversed keys rks into affine !map acc, returning (map . rest-vals).
-  (def- opt-pop-map ((rks (list any)) (vals (list any)) (acc (!map any any))) -> (pair any (list any))
-    (if (null rks) (cons acc vals) (opt-pop-map (cdr rks) (cdr vals) (put acc (car rks) (car vals)))))
+  ;; Pops map values for reversed keys rks into affine !map acc, returning (values map rest-vals).
+  (def- opt-pop-map ((rks (list any)) (vals (list any)) (acc (!map any any))) -> (values any (list any))
+    (if (null rks) (values acc vals) (opt-pop-map (cdr rks) (cdr vals) (put acc (car rks) (car vals)))))
+
+  ;; Non-acyclic container frame finisher so callers never inline or ret-sroa clone it.
+  (def- opt-finish-stack-impl ((tag sym) (arg any) (vals (list any)) (k str)) -> (list any)
+    (cond
+      ((fx< (len k) 0) (opt-finish-stack-impl tag arg vals k))
+      ((eq tag 'fm)
+       (let (((acc (!map any any)) (make-map)))
+         (bind (m rest) (opt-pop-map arg vals acc)
+           (cons m rest))))
+      ((eq tag 'fv)
+       (bind (xs rest) (opt-pop-n vals arg nil)
+         (cons (apply vec xs) rest)))
+      ((eq tag 'fl)
+       (bind (xs rest) (opt-pop-n vals arg nil)
+         (cons xs rest)))
+      (t (cons (cons (cadr vals) (car vals)) (cddr vals)))))
 
   ;; Finishes one container frame ('fm/'fv/'fl/'fp) onto a value stack.
   (def- opt-finish-stack ((tag sym) (arg any) (vals (list any))) -> (list any)
-    (cond
-      ((eq tag 'fm)
-       (let* (((acc (!map any any)) (make-map))
-              (res (opt-pop-map arg vals acc)))
-         (cons (car res) (cdr res))))
-      ((eq tag 'fv)
-       (let ((res (opt-pop-n vals arg nil))) (cons (apply vec (car res)) (cdr res))))
-      ((eq tag 'fl)
-       (let ((res (opt-pop-n vals arg nil))) (cons (car res) (cdr res))))
-      (t (cons (cons (cadr vals) (car vals)) (cddr vals)))))
+    (opt-finish-stack-impl tag arg vals ""))
 
   ;; Validates and pushes reversed map entries onto the SGD worklist.
   (def- sgd-push-map ((rks (list any)) (pm any) (gm any) (bm any) (read-mom bool) (stk (list any))) -> (list any)
@@ -458,35 +528,16 @@
 
   ;; Initializes zero first and second moments using the accumulation dtype of each parameter.
   (def adamw-init ((params any)) -> AdamState
-    (let ((moments (ag/tree-map
-                     (lambda ((p ten/Tensor)) -> ten/Tensor
-                       (ten/tensor-zeros (ten/tensor-shape p) (adam-accum-dtype p)))
-                     params)))
+    (let ((moments (opt-zeros-work (list (cons 'v params)) nil t)))
       (make-adamstate 0 moments moments)))
 
-  ;; Holds host f64 hyperparameters before each moment dtype's portable rounding.
-  (struct AdamScalars
-    (beta1 f64)
-    (one-m-b1 f64)
-    (beta2 f64)
-    (one-m-b2 f64)
-    (bc1 f64)
-    (bc2 f64)
-    (eps f64)
-    (lr f64)
-    (decay f64))
+  ;; Private packed f64-vec layout for AdamW host hyperparameters:
+  ;; [0:beta1, 1:one-m-b1, 2:beta2, 3:one-m-b2, 4:bc1, 5:bc2, 6:eps, 7:lr, 8:decay].
+  (type AdamScalars f64-vec)
 
-  ;; Caches the portable hyperparameter tensors per moment dtype and leaf shape.
-  (struct AdamShapeScalars
-    (t-b1 ten/Tensor)
-    (t-1mb1 ten/Tensor)
-    (t-b2 ten/Tensor)
-    (t-1mb2 ten/Tensor)
-    (t-eps ten/Tensor)
-    (t-step ten/Tensor)
-    (t-bc1 ten/Tensor)
-    (t-sqrt-bc2 ten/Tensor)
-    (t-decay ten/Tensor))
+  ;; Private 9-slot vector of cached scalar views per (dtype . shape):
+  ;; [0:t-b1, 1:t-1mb1, 2:t-b2, 3:t-1mb2, 4:t-eps, 5:t-step, 6:t-bc1, 7:t-sqrt-bc2, 8:t-decay].
+  (type AdamShapeScalars (vec ten/Tensor))
 
   ;; Return bundle for single-pass AdamW PyTree walk threading the shape-scalar cache.
   (struct AdamWalkRes
@@ -495,32 +546,72 @@
     (v any)
     (cache any))
 
+  ;; Non-acyclic identity barrier on AdamWalkRes so ret-sroa never clones adamw-leaf or adamw-work.
+  (def- adam-walk-id ((r AdamWalkRes) (tag str)) -> AdamWalkRes
+    (if (fx< (len tag) 0)
+      (adam-walk-id r tag)
+      r))
+
+  ;; Builds an AdamWalkRes behind a ret-sroa-opaque barrier.
+  (def- adam-walk-box ((p any) (m any) (v any) (cache any) (tag str)) -> AdamWalkRes
+    (adam-walk-id (make-adamwalkres p m v cache) tag))
+
+  ;; Non-acyclic identity barrier on shape-scalar cache pairs so ret-sroa never clones get-adam-shape-scalars.
+  (def- adam-sc-id ((r (pair AdamShapeScalars any)) (tag str)) -> (pair AdamShapeScalars any)
+    (if (fx< (len tag) 0)
+      (adam-sc-id r tag)
+      r))
+
+  ;; Builds a shape-scalar cache pair behind a ret-sroa-opaque barrier.
+  (def- adam-sc-box ((ss AdamShapeScalars) (cache any) (tag str)) -> (pair AdamShapeScalars any)
+    (adam-sc-id (cons ss cache) tag))
+
   ;; Shares scalar views among compatible leaves rather than constructing them per op.
   (def- get-adam-shape-scalars ((dt sym) (sh (list i64)) (sc AdamScalars) (cache any)) -> (pair AdamShapeScalars any)
     (let ((key (cons dt sh)))
       (if (has cache key)
-        (cons (get cache key) cache)
-        (let* ((t-b1 (scalar-view dt sh (adamscalars-beta1 sc)))
-               (t-1mb1 (scalar-view dt sh (adamscalars-one-m-b1 sc)))
-               (t-b2 (scalar-view dt sh (adamscalars-beta2 sc)))
-               (t-1mb2 (scalar-view dt sh (adamscalars-one-m-b2 sc)))
-               (t-eps (scalar-view dt sh (adamscalars-eps sc)))
-               (t-step (scalar-view dt sh (adamscalars-lr sc)))
-               (t-bc1 (scalar-view dt sh (adamscalars-bc1 sc)))
-               (sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (adamscalars-bc2 sc))))
+        (adam-sc-box (get cache key) cache "")
+        (let* ((sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (f64-vec-ref sc 5))))
                (t-sqrt-bc2 (if (null sh) sqrt-bc2 (ten/t-expand sqrt-bc2 sh)))
-               (t-decay (scalar-view dt sh (adamscalars-decay sc)))
-               (ss (make-adamshapescalars t-b1 t-1mb1 t-b2 t-1mb2 t-eps t-step t-bc1 t-sqrt-bc2 t-decay)))
-          (cons ss (put cache key ss))))))
+               (ss (vec (scalar-view dt sh (f64-vec-ref sc 0))
+                        (scalar-view dt sh (f64-vec-ref sc 1))
+                        (scalar-view dt sh (f64-vec-ref sc 2))
+                        (scalar-view dt sh (f64-vec-ref sc 3))
+                        (scalar-view dt sh (f64-vec-ref sc 6))
+                        (scalar-view dt sh (f64-vec-ref sc 7))
+                        (scalar-view dt sh (f64-vec-ref sc 4))
+                        t-sqrt-bc2
+                        (scalar-view dt sh (f64-vec-ref sc 8)))))
+          (adam-sc-box ss (put cache key ss) "")))))
 
   ;; Keeps extreme hyperparameters on the portable path to retain its error and nonfinite behavior.
   (def- f32-adam-param-scalars-p ((sc AdamScalars)) -> bool
-    (and (f64> (num/f32-round (adamscalars-bc1 sc)) 0.0)
-         (f64> (num/f32-round (adamscalars-bc2 sc)) 0.0)
-         (f64> (num/f32-round (adamscalars-eps sc)) 0.0)
-         (num/f64-finite-p (num/f32-round (adamscalars-eps sc)))
-         (num/f64-finite-p (num/f32-round (adamscalars-lr sc)))
-         (num/f64-finite-p (num/f32-round (adamscalars-decay sc)))))
+    (and (f64> (num/f32-round (f64-vec-ref sc 4)) 0.0)
+         (f64> (num/f32-round (f64-vec-ref sc 5)) 0.0)
+         (f64> (num/f32-round (f64-vec-ref sc 6)) 0.0)
+         (num/f64-finite-p (num/f32-round (f64-vec-ref sc 6)))
+         (num/f64-finite-p (num/f32-round (f64-vec-ref sc 7)))
+         (num/f64-finite-p (num/f32-round (f64-vec-ref sc 8)))))
+
+  ;; Cold non-acyclic AdamW fallback for mismatched/broadcastable moment shapes or non-float dtypes.
+  (def- adamw-leaf-fallback ((p ten/Tensor) (ag ten/Tensor) (m0 ten/Tensor) (v0 ten/Tensor) (dt sym)
+                             (sc AdamScalars) (cache any) (tag str)) -> AdamWalkRes
+    (if (fx< (len tag) 0)
+      (adamw-leaf-fallback p ag m0 v0 dt sc cache tag)
+      (let* ((m1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (f64-vec-ref sc 0)) m0)
+                            (ops/t-mul (ten/tensor-full '() dt (f64-vec-ref sc 1)) ag)))
+             (scaled-g (ops/t-mul (ten/tensor-full '() dt (f64-vec-ref sc 3)) ag))
+             (v1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (f64-vec-ref sc 2)) v0)
+                            (ops/t-mul scaled-g ag)))
+             (m-hat (ops/t-div m1 (ten/tensor-full '() dt (f64-vec-ref sc 4))))
+             (sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (f64-vec-ref sc 5))))
+             (sqrt-v-hat (ops/t-div (ops/t-sqrt v1) sqrt-bc2))
+             (denom (ops/t-add sqrt-v-hat (ten/tensor-full '() dt (f64-vec-ref sc 6))))
+             (delta (ops/t-mul (ten/tensor-full '() dt (f64-vec-ref sc 7)) (ops/t-div m-hat denom)))
+             (p1 (cast-if-needed p dt))
+             (p-dec (ops/t-mul p1 (ten/tensor-full '() dt (f64-vec-ref sc 8))))
+             (np (cast-if-needed (ops/t-sub p-dec delta) (ten/tensor-dtype p))))
+        (adam-walk-box np m1 v1 cache ""))))
 
   ;; Updates a leaf with cached hyperparameters, retaining per-op rounding and bias-correction order.
   (def- adamw-leaf ((p ten/Tensor) (g ten/Tensor) (m ten/Tensor) (v ten/Tensor) (sc AdamScalars) (cache any)) -> AdamWalkRes
@@ -536,47 +627,33 @@
                (ss (car sr))
                (cache1 (cdr sr))
                (m1-portable (bin-op 'add dt sh
-                              (bin-op 'mul dt sh (adamshapescalars-t-b1 ss) m0)
-                              (bin-op 'mul dt sh (adamshapescalars-t-1mb1 ss) ag)))
+                              (bin-op 'mul dt sh (at ss 0) m0)
+                              (bin-op 'mul dt sh (at ss 1) ag)))
                ;; Scale before squaring to prevent overflow for large gradients.
-               (scaled-g (bin-op 'mul dt sh (adamshapescalars-t-1mb2 ss) ag))
+               (scaled-g (bin-op 'mul dt sh (at ss 3) ag))
                (v1-portable (bin-op 'add dt sh
-                              (bin-op 'mul dt sh (adamshapescalars-t-b2 ss) v0)
+                              (bin-op 'mul dt sh (at ss 2) v0)
                               (bin-op 'mul dt sh scaled-g ag)))
                (fuse (and (eq dt 'f32) (fx> (ten/tensor-numel p) 0)))
                (m1 (if fuse (ops/with-cpu-fusion m1-portable 'adamw-m (list m0 ag nil)
-                              (list 0.0 (adamscalars-beta1 sc))) m1-portable))
+                              (list 0.0 (f64-vec-ref sc 0))) m1-portable))
                (v1 (if fuse (ops/with-cpu-fusion v1-portable 'adamw-v (list v0 ag nil)
-                              (list 0.0 (adamscalars-beta2 sc))) v1-portable))
-               (m-hat (bin-op 'div dt sh m1 (adamshapescalars-t-bc1 ss)))
-               (sv-hat (bin-op 'div dt sh (un-op 'sqrt dt sh v1) (adamshapescalars-t-sqrt-bc2 ss)))
-               (denom (bin-op 'add dt sh sv-hat (adamshapescalars-t-eps ss)))
+                              (list 0.0 (f64-vec-ref sc 2))) v1-portable))
+               (m-hat (bin-op 'div dt sh m1 (at ss 6)))
+               (sv-hat (bin-op 'div dt sh (un-op 'sqrt dt sh v1) (at ss 7)))
+               (denom (bin-op 'add dt sh sv-hat (at ss 4)))
                (ratio (bin-op 'div dt sh m-hat denom))
-               (delta (bin-op 'mul dt sh (adamshapescalars-t-step ss) ratio))
+               (delta (bin-op 'mul dt sh (at ss 5) ratio))
                (p1 (cast-if-needed p dt))
-               (p-dec (bin-op 'mul dt sh p1 (adamshapescalars-t-decay ss)))
+               (p-dec (bin-op 'mul dt sh p1 (at ss 8)))
                (updated (bin-op 'sub dt sh p-dec delta))
                (new-p (if (and fuse (f32-adam-param-scalars-p sc))
                         (ops/with-cpu-fusion updated 'adamw-param (list p1 m1 v1)
-                          (list (adamscalars-lr sc) (adamscalars-bc1 sc) (adamscalars-bc2 sc)
-                                (adamscalars-eps sc) (adamscalars-decay sc)))
+                          (list (f64-vec-ref sc 7) (f64-vec-ref sc 4) (f64-vec-ref sc 5)
+                                (f64-vec-ref sc 6) (f64-vec-ref sc 8)))
                         updated)))
-          (make-adamwalkres (cast-if-needed new-p (ten/tensor-dtype p)) m1 v1 cache1))
-        ;; Fallback for mismatched/broadcastable moment shapes or non-float dtypes (preserves ops/t-* semantics).
-        (let* ((m1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (adamscalars-beta1 sc)) m0)
-                              (ops/t-mul (ten/tensor-full '() dt (adamscalars-one-m-b1 sc)) ag)))
-               (scaled-g (ops/t-mul (ten/tensor-full '() dt (adamscalars-one-m-b2 sc)) ag))
-               (v1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (adamscalars-beta2 sc)) v0)
-                              (ops/t-mul scaled-g ag)))
-               (m-hat (ops/t-div m1 (ten/tensor-full '() dt (adamscalars-bc1 sc))))
-               (sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (adamscalars-bc2 sc))))
-               (sqrt-v-hat (ops/t-div (ops/t-sqrt v1) sqrt-bc2))
-               (denom (ops/t-add sqrt-v-hat (ten/tensor-full '() dt (adamscalars-eps sc))))
-               (delta (ops/t-mul (ten/tensor-full '() dt (adamscalars-lr sc)) (ops/t-div m-hat denom)))
-               (p1 (cast-if-needed p dt))
-               (p-dec (ops/t-mul p1 (ten/tensor-full '() dt (adamscalars-decay sc))))
-               (np (cast-if-needed (ops/t-sub p-dec delta) (ten/tensor-dtype p))))
-          (make-adamwalkres np m1 v1 cache)))))
+          (adam-walk-box (cast-if-needed new-p (ten/tensor-dtype p)) m1 v1 cache1 ""))
+        (adamw-leaf-fallback p ag m0 v0 dt sc cache ""))))
 
   ;; Validates and pushes reversed map entries onto the AdamW worklist.
   (def- adamw-push-map ((rks (list any)) (pm any) (gm any) (mm any) (vm any) (stk (list any))) -> (list any)
@@ -602,58 +679,59 @@
       (adamw-push-list (cdr rpl) (cdr rgl) (cdr rml) (cdr rvl)
                        (cons (list 'v (car rpl) (car rgl) (car rml) (car rvl)) stk))))
 
+  ;; Non-acyclic container expander for AdamW 4-way PyTree walks, keeping adamw-work compact.
+  (def- adamw-expand-container ((kp i64) (p any) (g any) (m any) (v any) (rest (list any)) (tag str)) -> (list any)
+    (cond
+      ((fx< (len tag) 0) (adamw-expand-container kp p g m v rest tag))
+      ((fx= kp 3)
+       (let ((n (map-len p)))
+         (if (or (not (fx= n (map-len g))) (not (fx= n (map-len m))) (not (fx= n (map-len v))))
+           (error "tree-map2: map size mismatch")
+           (let ((rks (reverse (map-keys p))))
+             (adamw-push-map rks p g m v (cons (cons 'fm rks) rest))))))
+      ((fx= kp 4)
+       (let ((n (len p)))
+         (if (or (not (fx= n (len g))) (not (fx= n (len m))) (not (fx= n (len v))))
+           (error "tree-map2: vector length mismatch")
+           (adamw-push-vec p g m v (fx- n 1) (cons (cons 'fv n) rest)))))
+      (t
+       (let ((pp (proper-list-p p)) (gp (proper-list-p g)) (mp (proper-list-p m)) (vp (proper-list-p v)))
+         (cond
+           ((and pp gp mp vp)
+            (let ((n (length p)))
+              (if (or (not (fx= n (length g))) (not (fx= n (length m))) (not (fx= n (length v))))
+                (error "tree-map2: list length mismatch")
+                (adamw-push-list (reverse p) (reverse g) (reverse m) (reverse v) (cons (cons 'fl n) rest)))))
+           ((and (not pp) (not gp) (not mp) (not vp))
+            (cons (list 'v (car p) (car g) (car m) (car v))
+                  (cons (list 'v (cdr p) (cdr g) (cdr m) (cdr v)) (cons (cons 'fp nil) rest))))
+           (t (error "tree-map2: list vs pair mismatch")))))))
+
   ;; Explicit-worklist 4-way PyTree walker for AdamW (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- adamw-work ((stk (list any)) (pvals (list any)) (mvals (list any)) (vvals (list any))
                     (sc AdamScalars) (cache any)) -> AdamWalkRes
     (if (null stk)
-      (make-adamwalkres (car pvals) (car mvals) (car vvals) cache)
+      (adam-walk-box (car pvals) (car mvals) (car vvals) cache "")
       (let* ((fr (car stk)) (rest (cdr stk)) (tag (car fr)))
         (if (not (eq tag 'v))
           (let ((arg (cdr fr)))
             (adamw-work rest (opt-finish-stack tag arg pvals) (opt-finish-stack tag arg mvals)
                         (opt-finish-stack tag arg vvals) sc cache))
-          (let ((p (nth 1 fr)) (g (nth 2 fr)) (m (nth 3 fr)) (v (nth 4 fr)))
+          (let* ((r1 (cdr fr)) (p (car r1)) (r2 (cdr r1)) (g (car r2)) (r3 (cdr r2)) (m (car r3)) (v (cadr r3))
+                 (kp (tree-kind p "")) (kg (tree-kind g "")) (km (tree-kind m "")) (kv (tree-kind v "")))
             (cond
-              ((and (ten/tensor-p p) (ten/tensor-p g) (ten/tensor-p m) (ten/tensor-p v))
+              ((not (and (fx= kp kg) (fx= kp km) (fx= kp kv)))
+               (if (or (fx>= kp 2) (fx>= kg 2) (fx>= km 2) (fx>= kv 2))
+                 (error "tree-map2: structural mismatch")
+                 (error "tree-map2: non-tensor leaf mismatch")))
+              ((fx= kp 2)
                (let ((res (adamw-leaf p g m v sc cache)))
                  (adamw-work rest (cons (adamwalkres-p res) pvals) (cons (adamwalkres-m res) mvals)
                              (cons (adamwalkres-v res) vvals) sc (adamwalkres-cache res))))
-              ((and (null p) (null g) (null m) (null v))
+              ((fx= kp 0)
                (adamw-work rest (cons nil pvals) (cons nil mvals) (cons nil vvals) sc cache))
-              ((and (mapp p) (mapp g) (mapp m) (mapp v))
-               (let ((n (map-len p)))
-                 (if (or (not (fx= n (map-len g))) (not (fx= n (map-len m))) (not (fx= n (map-len v))))
-                   (error "tree-map2: map size mismatch")
-                   (let ((rks (reverse (map-keys p))))
-                     (adamw-work (adamw-push-map rks p g m v (cons (cons 'fm rks) rest))
-                                 pvals mvals vvals sc cache)))))
-              ((and (vecp p) (vecp g) (vecp m) (vecp v))
-               (let ((n (len p)))
-                 (if (or (not (fx= n (len g))) (not (fx= n (len m))) (not (fx= n (len v))))
-                   (error "tree-map2: vector length mismatch")
-                   (adamw-work (adamw-push-vec p g m v (fx- n 1) (cons (cons 'fv n) rest))
-                               pvals mvals vvals sc cache))))
-              ((and (pairp p) (pairp g) (pairp m) (pairp v))
-               (let ((pp (proper-list-p p)) (gp (proper-list-p g)) (mp (proper-list-p m)) (vp (proper-list-p v)))
-                 (cond
-                   ((and pp gp mp vp)
-                    (let ((n (length p)))
-                      (if (or (not (fx= n (length g))) (not (fx= n (length m))) (not (fx= n (length v))))
-                        (error "tree-map2: list length mismatch")
-                        (adamw-work (adamw-push-list (reverse p) (reverse g) (reverse m) (reverse v)
-                                                     (cons (cons 'fl n) rest))
-                                    pvals mvals vvals sc cache))))
-                   ((and (not pp) (not gp) (not mp) (not vp))
-                    (adamw-work (cons (list 'v (car p) (car g) (car m) (car v))
-                                      (cons (list 'v (cdr p) (cdr g) (cdr m) (cdr v))
-                                            (cons (cons 'fp nil) rest)))
-                                pvals mvals vvals sc cache))
-                   (t (error "tree-map2: list vs pair mismatch")))))
-              ((or (ten/tensor-p p) (ten/tensor-p g) (ten/tensor-p m) (ten/tensor-p v)
-                   (mapp p) (mapp g) (mapp m) (mapp v)
-                   (vecp p) (vecp g) (vecp m) (vecp v)
-                   (pairp p) (pairp g) (pairp m) (pairp v))
-               (error "tree-map2: structural mismatch"))
+              ((fx>= kp 3)
+               (adamw-work (adamw-expand-container kp p g m v rest "") pvals mvals vvals sc cache))
               ((or (not (equal p g)) (not (equal p m)) (not (equal p v)))
                (error "tree-map2: non-tensor leaf mismatch"))
               (t (adamw-work rest (cons p pvals) (cons m mvals) (cons v vvals) sc cache))))))))
@@ -675,22 +753,36 @@
       ((not (num/f64-finite-p (f64* lr weight-decay))) "lr times weight-decay must be finite")
       (t nil)))
 
+  ;; Non-acyclic identity barrier on AdamW step result pairs so ret-sroa never clones adamw-step-impl.
+  (def- adam-step-id ((r (pair any AdamState)) (tag str)) -> (pair any AdamState)
+    (if (fx< (len tag) 0)
+      (adam-step-id r tag)
+      r))
+
+  ;; Non-acyclic implementation of adamw-step so boxed/unboxed specializations and ret-sroa never duplicate it.
+  (def- adamw-step-impl ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64)
+                         (eps f64) (weight-decay f64) (tag str)) -> (pair any AdamState)
+    (if (fx< (len tag) 0)
+      (adamw-step-impl params grads state lr beta1 beta2 eps weight-decay tag)
+      (let* ((step (adamstate-step state))
+             (why (adamw-step-error step lr beta1 beta2 eps weight-decay)))
+        (if (not (null why))
+          (error (cat "adamw-step: " why))
+          (let* ((step1 (fx+ step 1))
+                 (bc1 (f64- 1.0 (mp/pow beta1 (f64 step1))))
+                 (bc2 (f64- 1.0 (mp/pow beta2 (f64 step1))))
+                 (one-m-b1 (f64- 1.0 beta1))
+                 (one-m-b2 (f64- 1.0 beta2))
+                 (decay (f64- 1.0 (f64* lr weight-decay)))
+                 (sc (f64-vec-from-list (list beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay)))
+                 (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
+            (adam-step-id (cons (adamwalkres-p res)
+                                (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res)))
+                          ""))))))
+
   ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
   (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
-    (let* ((step (adamstate-step state))
-           (why (adamw-step-error step lr beta1 beta2 eps weight-decay)))
-      (if (not (null why))
-        (error (cat "adamw-step: " why))
-        (let* ((step1 (fx+ step 1))
-               (bc1 (f64- 1.0 (mp/pow beta1 (f64 step1))))
-               (bc2 (f64- 1.0 (mp/pow beta2 (f64 step1))))
-               (one-m-b1 (f64- 1.0 beta1))
-               (one-m-b2 (f64- 1.0 beta2))
-               (decay (f64- 1.0 (f64* lr weight-decay)))
-               (sc (make-adamscalars beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay))
-               (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
-          (cons (adamwalkres-p res)
-                (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res)))))))
+    (adamw-step-impl params grads state lr beta1 beta2 eps weight-decay ""))
 
   ;; PyTorch AdamW defaults (betas 0.9/0.999, eps 1e-8, weight decay 0.01) at learning rate lr.
   (def adamw-default-cfg ((lr NonNegF64)) -> AdamWCfg
