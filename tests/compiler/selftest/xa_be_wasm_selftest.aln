@@ -81,6 +81,20 @@
             (list "shake-dead" (get (cdr sh) 2) nil)
             (list "compact-types-keeps-implicit-indices" ts
               (list (list 'closure 'tag 'live) (list (list "env" "f" 2)) (list (list 2 nil nil))))
+            (list "compact-types-drops-unused-implicit"
+              (xa-obj-wasm-pp-types-opts (list 'closure 'tag 'dead 'live) (list (list "env" "f" 3)) (list (list 3 nil nil)) nil nil)
+              (list (list 'live) (list (list "env" "f" 0)) (list (list 0 nil nil))))
+            (list "compact-types-keeps-clo-only"
+              (xa-obj-wasm-pp-types-opts (list 'closure 'tag 'dead 'live) nil (list (list 3 nil nil)) t nil)
+              (list (list 'closure 'live) nil (list (list 1 nil nil))))
+            (list "funcs-use-table-none"
+              (xa-obj-wasm-funcs-use-table-p (list (list 0 nil (list 65 17 26 66 19 26 16 0)))) nil)
+            (list "funcs-use-table-call-indirect"
+              (xa-obj-wasm-funcs-use-table-p (list (list 0 nil (list 65 0 17 0 0)))) t)
+            (list "funcs-use-table-return-call-indirect"
+              (xa-obj-wasm-funcs-use-table-p (list (list 0 nil (list 65 0 19 0 0)))) t)
+            (list "funcs-use-table-prefixed"
+              (xa-obj-wasm-funcs-use-table-p (list (list 0 nil (list 252 15 0)))) t)
             (list "relocal-decls" (nth 2 rl) (list 126 127))
             (list "relocal-body" (xa-obj-wasm-pp-fix (nth 0 rl) (map) (nth 3 rl) nil) (list 32 1 32 1 124 32 2 26 26))
             ;; set v; const/get; get v; comm/flip-cmp -> const/get; swapped-op (and chains with eqz inversion)
