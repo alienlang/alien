@@ -1884,11 +1884,15 @@
 ;; Uniform AIR return type of C return type cret: `"f64"` for `f64`, `"i64"` for every other admitted type.
 (def xa-be-leaf-rw-uniform-ret (cret) (if (equal cret "f64") "f64" "i64"))
 
-;; AIR type of SSA name n in ref ("" when unknown).
+;; AIR type of SSA name n in ref ("" when unknown), in O(1) via incremental `pty` and `defm` indexes.
 (def xa-be-leaf-rw-ty (ref n)
   (let ((d (xa-be-leaf-rw-def ref n)))
     (cond ((null d) "")
-          ((eq (cdr d) 'param) (str (xa-air-v-param-type (xa-be-leaf-rw-find-param (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (car d))) n))))
+          ((eq (cdr d) 'param)
+           (let ((ptm (get ref "pty")))
+             (if (and (mapp ptm) (has ptm n))
+               (get ptm n)
+               (str (xa-air-v-param-type (xa-be-leaf-rw-find-param (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (car d))) n))))))
           (t (xa-be-leaf-rw-dty (cdr d))))))
 
 ;; Sort class of the `ret` operand name v at block bn: `('fx n-or-nil av)` (`val-fx`, with the constant n of an
@@ -2579,37 +2583,12 @@
 ;; the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
 ;; the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
 (def xa-be-leaf-rw-r16 (ref w)
-  (let ((x (xa-be-leaf-rw-r16-x ref w)))
+  (let* ((xr (xa-be-leaf-rw-r16-x-ext-c ref w)) (x (car xr)) (r1 (cdr xr)))
     (if x
-      (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst ref w (xa-air-vop x)) w 'R16) (list 'R16 w)))
+      (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst r1 w (xa-air-vop x)) w 'R16) (list 'R16 w)))
       'fail)))
-;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
-(def xa-be-leaf-rw-r16-x (ref w)
-  (if (not (fx= (xa-be-leaf-rw-nuses ref w) 1)) nil
-    (let* ((i (xa-be-leaf-rw-dop ref w "l.val.bits")) (wd (xa-be-leaf-rw-def ref w)) (wbn (if (pairp wd) (car wd) nil))
-           (x (if (and i wbn (fx= (xa-list-len (xa-air-inst-args i)) 1) (equal (xa-be-leaf-rw-dty i) "i64"))
-                (xa-be-leaf-rw-r16-src ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)) wbn) nil)))
-      (if (and x (xa-be-leaf-rw-r14-zs-p ref x) (xa-be-leaf-rw-r16-ret-p ref w wbn (xa-be-leaf-rw-sites-u ref w))) x nil))))
-;; True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn (e.g. an R6 return conversion or an
-;; intra-block untag read, so R16 lets R12 cancel `shl 3; sar 3` without stretching x's live range across blocks).
-(def- xa-be-leaf-rw-r16-ret-p (ref w wbn ss)
-  (let* ((s (if (and (pairp ss) (null (cdr ss)) (eq (nth 1 (car ss)) 'inst) (equal (nth 0 (car ss)) wbn)) (car ss) nil))
-         (t1 (if s (xa-be-leaf-rw-d0 (nth 2 s)) nil)))
-    (and t1 (xa-be-leaf-rw-sar-a-uses-p ss w 3 nil))))
-;; The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
-;; in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
-;; edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
-;; wbn and its predecessor.
-(def- xa-be-leaf-rw-r16-src (ref y wbn)
-  (let* ((d (if y (xa-be-leaf-rw-def ref y) nil))
-         (rs (if (equal wbn (car (get ref "order"))) nil (xa-be-leaf-rw-refs-to ref wbn)))
-         (pb (if (and (pairp rs) (null (cdr rs)) (not (equal (nth 0 (car rs)) wbn))) (nth 0 (car rs)) nil))
-         (j (if (and pb (pairp d) (eq (cdr d) 'param) (equal (car d) wbn)) (xa-be-leaf-rw-pidx (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref wbn)) y 0) nil))
-         (z (cond (j (xa-be-leaf-rw-vname (nth j (nth 2 (car rs))))) ((and (pairp d) (not (eq (cdr d) 'param))) y) (t nil)))
-         (zd (if z (xa-be-leaf-rw-def ref z) nil)))
-    (if (and (pairp zd) (fx= (xa-be-leaf-rw-nuses ref y) 1) (fx= (xa-be-leaf-rw-nuses ref z) 1)
-             (if j (equal (car zd) pb) (or (equal (car zd) wbn) (and pb (equal (car zd) pb)))))
-      (xa-be-leaf-rw-r14-fixw ref z) nil)))
+;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (delegated to `xa-be-leaf-rw-r16-x-ext`).
+(def xa-be-leaf-rw-r16-x (ref w) (xa-be-leaf-rw-r16-x-ext ref w))
 
 ;;; ============================================================================
 ;;; 6. R5a Fixed-Size Non-Escaping Stack-Scratch Promotion (<= 2048 B, compact loop init > 256 B)
@@ -2741,7 +2720,8 @@
                   ((and (or (and (equal op "l.loadx") (fx= na 5)) (and (equal op "l.storex") (fx= na 6) (not (xa-be-leaf-rw-var-p (nth 5 as) v))))
                         (fx> mw 0) (xa-be-leaf-rw-var-p (nth 1 as) v)
                         (pairp (nth 3 as)) (eq (car (nth 3 as)) 'imm-i) (numberp (nth 1 (nth 3 as))) (not (f64p (nth 1 (nth 3 as))))
-                        (or (= (nth 1 (nth 3 as)) eb) (and (fx= eb 8) (= (nth 1 (nth 3 as)) 1)))
+                        (let ((sc (nth 1 (nth 3 as))))
+                          (or (= sc eb) (and (fx= eb 8) (= sc 1)) (and (fx= eb 1) (or (= sc 2) (= sc 4) (= sc 8)))))
                         (pairp (nth 4 as)) (eq (car (nth 4 as)) 'imm-i) (numberp (nth 1 (nth 4 as))) (not (f64p (nth 1 (nth 4 as))))
                         (>= (nth 1 (nth 4 as)) 11) (<= (- (nth 1 (nth 4 as)) 11) 2147483647))
                    (put acc 2 (cons (cons bn i) (get acc 2))))

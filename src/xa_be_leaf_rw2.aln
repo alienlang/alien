@@ -69,35 +69,111 @@
       (xa-air-mk-inst (list (list nm ty)) (xa-air-inst-op ins) (if (null args) (xa-air-inst-args ins) args)
         nil (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))
 
-;; Pass-through closure: P grows by every non-entry block parameter receiving `(var q)` with q in P on EVERY incoming
-;; reference (R10's enumeration). Returns the list.
-(def xa-be-leaf-rw-pass-closure (ref pset)
-  (let ((n (xa-be-leaf-rw-pass-step ref (cdr (get ref "order")) pset)))
-    (if (fx= (xa-list-len n) (xa-list-len pset)) pset (xa-be-leaf-rw-pass-closure ref n))))
-(def- xa-be-leaf-rw-pass-step (ref ns pset)
-  (if (null ns) pset (let* ((b (xa-be-leaf-rw-blk ref (car ns))) (rs (xa-be-leaf-rw-refs-to ref (car ns))))
-      (xa-be-leaf-rw-pass-step ref (cdr ns) (xa-be-leaf-rw-pass-ps (xa-be-leaf-rb-params b) 0 rs pset)))))
-(def- xa-be-leaf-rw-pass-ps (ps j rs pset)
-  (cond ((null ps) pset) ((and (pairp rs) (not (member (car (car ps)) pset)) (xa-be-leaf-rw-all-args-in-p rs j pset))
-     (xa-be-leaf-rw-pass-ps (cdr ps) (fx+ j 1) rs (cons (car (car ps)) pset)))
-    (t (xa-be-leaf-rw-pass-ps (cdr ps) (fx+ j 1) rs pset))))
+;; Convert name list `xs` into a membership map `nm -> t` for O(1) lookup.
+(def- xa-be-leaf-rw-pset-map (xs m)
+  (if (null xs) m (xa-be-leaf-rw-pset-map (cdr xs) (put m (car xs) t))))
+;; Index one incoming edge `(as -> ps)` into `(seen bad pend deps)` for Kahn pass-through closure in O(|ps|).
+(def- xa-be-leaf-rw-pass-idx-edge (as ps pm seen bad pend deps)
+  (if (null ps)
+    (list seen bad pend deps)
+    (let ((nm (car (car ps))))
+      (cond
+        ((or (has pm nm) (has bad nm))
+         (xa-be-leaf-rw-pass-idx-edge (if (pairp as) (cdr as) nil) (cdr ps) pm seen bad pend deps))
+        ((null as)
+         (xa-be-leaf-rw-pass-idx-edge nil (cdr ps) pm seen (put bad nm t) pend deps))
+        (t
+         (let ((vn (xa-be-leaf-rw-vname (car as))))
+           (cond
+             ((null vn)
+              (xa-be-leaf-rw-pass-idx-edge (cdr as) (cdr ps) pm seen (put bad nm t) pend deps))
+             ((has pm vn)
+              (xa-be-leaf-rw-pass-idx-edge (cdr as) (cdr ps) pm (put seen nm t) bad pend deps))
+             (t
+              (let ((c (fx+ (if (has pend nm) (get pend nm) 0) 1))
+                    (ds (cons nm (if (has deps vn) (get deps vn) nil))))
+                (xa-be-leaf-rw-pass-idx-edge (cdr as) (cdr ps) pm (put seen nm t) bad (put pend nm c) (put deps vn ds)))))))))))
+;; Index all outgoing block references `rs` of one block into `(seen bad pend deps)`, skipping edges into `entry`.
+(def- xa-be-leaf-rw-pass-idx-refs (ref rs entry pm seen bad pend deps)
+  (if (null rs)
+    (list seen bad pend deps)
+    (let* ((r (car rs)) (tgt (nth 1 r)))
+      (if (equal tgt entry)
+        (xa-be-leaf-rw-pass-idx-refs ref (cdr rs) entry pm seen bad pend deps)
+        (let* ((b (xa-be-leaf-rw-blk ref tgt))
+               (ps (if b (xa-be-leaf-rb-params b) nil))
+               (st (xa-be-leaf-rw-pass-idx-edge (nth 2 r) ps pm seen bad pend deps)))
+          (xa-be-leaf-rw-pass-idx-refs ref (cdr rs) entry pm (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)))))))
+;; Index every block's outgoing edge arguments once in O(B + E + A) for Kahn pass-through closure.
+(def- xa-be-leaf-rw-pass-idx-blks (ref ns entry pm seen bad pend deps)
+  (if (null ns)
+    (list seen bad pend deps)
+    (let* ((rs (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref (car ns)))))
+           (st (xa-be-leaf-rw-pass-idx-refs ref rs entry pm seen bad pend deps)))
+      (xa-be-leaf-rw-pass-idx-blks ref (cdr ns) entry pm (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)))))
+;; Decrement pending-input counts along dependency list `ds`, enqueuing every target parameter whose count reaches 0.
+(def- xa-be-leaf-rw-pass-wl-ds (ds bad pend pm pset wl)
+  (if (null ds)
+    (list pend pm pset wl)
+    (let ((nm (car ds)))
+      (if (or (has pm nm) (has bad nm))
+        (xa-be-leaf-rw-pass-wl-ds (cdr ds) bad pend pm pset wl)
+        (let ((c (fx- (get pend nm) 1)))
+          (if (fx= c 0)
+            (xa-be-leaf-rw-pass-wl-ds (cdr ds) bad (put pend nm 0) (put pm nm t) (cons nm pset) (cons nm wl))
+            (xa-be-leaf-rw-pass-wl-ds (cdr ds) bad (put pend nm c) pm pset wl)))))))
+;; Drain the Kahn worklist `wl`, counting popped carriers in `visits` (`O(E + A + P)` regardless of CFG block layout).
+(def- xa-be-leaf-rw-pass-wl (wl deps bad pend pm pset visits)
+  (if (null wl)
+    (cons pset visits)
+    (let* ((v (car wl))
+           (ds (if (has deps v) (get deps v) nil))
+           (st (xa-be-leaf-rw-pass-wl-ds ds bad pend pm pset (cdr wl))))
+      (xa-be-leaf-rw-pass-wl (nth 3 st) deps bad (nth 0 st) (nth 1 st) (nth 2 st) (fx+ visits 1)))))
+;; Pass-through closure returning `(pset . visits)`: P grows by every non-entry block parameter receiving `(var q)` with
+;; q in P on EVERY incoming reference, computed via a Kahn pending-input worklist in strict `O(B + E + A + P)` time on
+;; well-formed AIR (where each edge supplies `|params(tgt)|` arguments).
+(def xa-be-leaf-rw-pass-closure-n (ref pset)
+  (let ((ord (get ref "order")))
+    (if (null (cdr ord))
+      (cons pset 0)
+      (let* ((pm0 (xa-be-leaf-rw-pset-map pset (map)))
+             (g (xa-be-leaf-rw-pass-idx-blks ref ord (car ord) pm0 (map) (map) (map) (map)))
+             (seen (nth 0 g)) (bad (nth 1 g)) (pend (nth 2 g)) (deps (nth 3 g))
+             (seed
+               (map-fold
+                 (lambda (st nm _v)
+                   (if (and (not (has bad nm)) (not (has (nth 0 st) nm)) (not (has pend nm)))
+                     (list (put (nth 0 st) nm t) (cons nm (nth 1 st)) (cons nm (nth 2 st)))
+                     st))
+                 (list pm0 pset nil) seen)))
+        (xa-be-leaf-rw-pass-wl (nth 2 seed) deps bad pend (nth 0 seed) (nth 1 seed) 0)))))
+;; Pass-through closure: returns the list of carriers P reachable from `pset` in strict `O(B + E + A + P)` time.
+(def xa-be-leaf-rw-pass-closure (ref pset) (car (xa-be-leaf-rw-pass-closure-n ref pset)))
+;; True when slot `j` of every incoming block reference in `rs` is `(var v)` with `v` in list `pset` (used by f64 promotion).
 (def- xa-be-leaf-rw-all-args-in-p (rs j pset)
   (cond ((null rs) t)
         ((let ((a (nth j (nth 2 (car rs))))) (and (xa-be-leaf-rw-vname a) (member (xa-be-leaf-rw-vname a) pset)))
-         (xa-be-leaf-rw-all-args-in-p (cdr rs) j pset)) (t nil)))
+         (xa-be-leaf-rw-all-args-in-p (cdr rs) j pset))
+        (t nil)))
 
-;; True when site s is a terminator that passes nm only as block-reference arguments into parameters in P.
+;; True when site s is a terminator that passes nm only as block-reference arguments into parameters in P (map or list).
 (def xa-be-leaf-rw-edge-site-p (ref s nm pset)
   (and (eq (nth 1 s) 'term) (xa-be-leaf-rw-edge-args-ok-p ref (xa-be-leaf-iv-term-refs (nth 2 s)) nm pset)
        (fx= (xa-be-leaf-rw-count-ops (xa-air-term-args (nth 2 s)) nm 0)
             (xa-be-leaf-rw-count-ref-args (xa-be-leaf-iv-term-refs (nth 2 s)) nm 0))))
+;; Count occurrences of `(var nm)` across all block-reference argument lists in `rs`.
 (def- xa-be-leaf-rw-count-ref-args (rs nm n) (if (null rs) n (xa-be-leaf-rw-count-ref-args (cdr rs) nm (xa-be-leaf-rw-count-ops (nth 2 (car rs)) nm n))))
+;; True when every block reference in `rs` passes `(var nm)` only into target parameters belonging to `pset`.
 (def- xa-be-leaf-rw-edge-args-ok-p (ref rs nm pset)
   (cond ((null rs) t)
     ((xa-be-leaf-rw-edge-args-in-p (nth 2 (car rs)) (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (nth 1 (car rs)))) nm pset)
      (xa-be-leaf-rw-edge-args-ok-p ref (cdr rs) nm pset)) (t nil)))
+;; True when every argument in `as` equal to `(var nm)` aligns with a target parameter in `ps` whose name lies in `pset`.
 (def- xa-be-leaf-rw-edge-args-in-p (as ps nm pset)
-  (cond ((or (null as) (null ps)) t) ((and (xa-be-leaf-rw-var-p (car as) nm) (not (member (car (car ps)) pset))) nil)
+  (cond ((or (null as) (null ps)) t)
+        ((and (xa-be-leaf-rw-var-p (car as) nm)
+              (not (if (mapp pset) (has pset (car (car ps))) (member (car (car ps)) pset)))) nil)
         (t (xa-be-leaf-rw-edge-args-in-p (cdr as) (cdr ps) nm pset))))
 
 ;;; ============================================================================
@@ -552,9 +628,36 @@
             (xa-set-has o " l.val.bits h.refine call.rt l.store l.storex l.load l.loadx "))) nil)
     (t (xa-be-leaf-rw-no-val-reads-p (cdr ss)))))
 
-;; Retype every name of qs (block or function parameters) to ty.
+;; Group parameter names `qs` by their defining block (`bn -> (map pn -> t)`) for single-pass block retyping.
+(def- xa-be-leaf-rw-retype-grp (ref qs bm)
+  (if (null qs)
+    bm
+    (let* ((pn (car qs)) (d (xa-be-leaf-rw-def ref pn)) (bn (if d (car d) nil)))
+      (if (null bn)
+        (xa-be-leaf-rw-retype-grp ref (cdr qs) bm)
+        (let ((pm (if (has bm bn) (get bm bn) (map))))
+          (xa-be-leaf-rw-retype-grp ref (cdr qs) (put bm bn (put pm pn t))))))))
+;; Rebuild one parameter list `ps` retyping every parameter in map `pm` to `ty` in a single O(|ps|) pass.
+(def- xa-be-leaf-rw-retype-ps-map (ps pm ty acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xa-be-leaf-rw-retype-ps-map (cdr ps) pm ty (cons (if (has pm (car p)) (list (car p) ty nil) p) acc)))))
+;; Retype every name of qs (block or function parameters) to ty in O(B + P) time (one rebuild per touched block).
 (def xa-be-leaf-rw-retype-all (ref qs ty)
-  (if (null qs) ref (xa-be-leaf-rw-retype-all (xa-be-leaf-rw-retype-param ref (car qs) ty) (cdr qs) ty)))
+  (if (null qs)
+    ref
+    (let ((entry (car (get ref "order"))))
+      (map-fold
+        (lambda (r bn pm)
+          (let* ((b (xa-be-leaf-rw-blk r bn))
+                 (r1 (if (and b (equal bn entry)) (put r "params" (xa-be-leaf-rw-retype-ps-map (get r "params") pm ty nil)) r)))
+            (if (null b)
+              r1
+              (xa-be-leaf-rw-put-blk r1
+                (xa-be-leaf-rb-mk bn (xa-be-leaf-rw-retype-ps-map (xa-be-leaf-rb-params b) pm ty nil)
+                  (xa-be-leaf-rb-insts b) (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b))))))
+        ref (xa-be-leaf-rw-retype-grp ref qs (map))))))
 
 ;; (R11) `raw-u64-mod` carrier transaction for C `u64` / `i64` / `int` parameter pn: retype the parameter and every
 ;; pass-through parameter carrying it to `i64`, fold its exempt `int` entry guard to `jump ok`, collapse every R4
@@ -1992,35 +2095,118 @@
 ;;; 6. R11p Raw `c-ptr` Carrier and R12 Exact Shift Cancellation (untagged Tier-1 pointers)
 ;;; ============================================================================
 
-;; Use closure of a `raw-ptr56` carrier set P: each q in P is read only by single-operand `(l.val.bits q)` words and by
-;; edge arguments into P. Returns the word sites `(bn . ins)` or 'fail.
-(def- xa-be-leaf-rw-ptr-closure (ref pset qs acc)
-  (if (null qs) acc (let ((r (xa-be-leaf-rw-ptr-q ref pset (car qs) (xa-be-leaf-rw-sites ref (car qs)) acc)))
-      (if (eq r 'fail) 'fail (xa-be-leaf-rw-ptr-closure ref pset (cdr qs) r)))))
-(def- xa-be-leaf-rw-ptr-q (ref pset q ss acc)
-  (if (null ss) acc (let* ((s (car ss)) (ins (nth 2 s))) (cond
-        ((xa-be-leaf-rw-edge-site-p ref s q pset) (xa-be-leaf-rw-ptr-q ref pset q (cdr ss) acc))
-        ((and (eq (nth 1 s) 'inst) (equal (xa-be-leaf-rw-op ins) "l.val.bits") (fx= (xa-list-len (xa-air-inst-args ins)) 1)
+;; Tail-recursively count operands in `os` (expanding `blk-ref` and `sw-arm` nodes) that are `(var v)` with `v` in `pm`.
+(def- xa-be-leaf-rw-count-ops-pm (os pm n)
+  (cond ((null os) n)
+        ((not (pairp (car os))) (xa-be-leaf-rw-count-ops-pm (cdr os) pm n))
+        ((and (eq (car (car os)) 'var) (has pm (nth 1 (car os))))
+         (xa-be-leaf-rw-count-ops-pm (cdr os) pm (fx+ n 1)))
+        ((eq (car (car os)) 'blk-ref)
+         (xa-be-leaf-rw-count-ops-pm (xa-append-fast (nth 2 (car os)) (cdr os)) pm n))
+        ((eq (car (car os)) 'sw-arm)
+         (xa-be-leaf-rw-count-ops-pm (xa-append-fast (cdr (cdr (car os))) (cdr os)) pm n))
+        (t (xa-be-leaf-rw-count-ops-pm (cdr os) pm n))))
+;; Check edge arguments `as` against target parameters `ps`, counting `(var v)` arguments with `v` in `pm` (`-1` if any escapes `pm`).
+(def- xa-be-leaf-rw-edge-args-pm-cnt (as ps pm n)
+  (cond ((or (null as) (null ps)) n)
+        (t
+         (let ((vn (xa-be-leaf-rw-vname (car as))))
+           (if (and vn (has pm vn))
+             (if (has pm (car (car ps)))
+               (xa-be-leaf-rw-edge-args-pm-cnt (cdr as) (cdr ps) pm (fx+ n 1))
+               -1)
+             (xa-be-leaf-rw-edge-args-pm-cnt (cdr as) (cdr ps) pm n))))))
+;; Validate all block references `rs` of a terminator against carrier set `pm`, returning total `pm` edge-arg count or `-1`.
+(def- xa-be-leaf-rw-term-refs-pm-cnt (ref rs pm n)
+  (if (null rs)
+    n
+    (let* ((r (car rs))
+           (c (xa-be-leaf-rw-edge-args-pm-cnt (nth 2 r) (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (nth 1 r))) pm n)))
+      (if (fx< c 0) -1 (xa-be-leaf-rw-term-refs-pm-cnt ref (cdr rs) pm c)))))
+;; True when terminator `term` passes every variable in `pm` solely as block-reference arguments into parameters in `pm`.
+(def- xa-be-leaf-rw-term-pm-ok-p (ref term pm)
+  (let ((rc (xa-be-leaf-rw-term-refs-pm-cnt ref (xa-be-leaf-iv-term-refs term) pm 0)))
+    (and (fx>= rc 0) (fx= (xa-be-leaf-rw-count-ops-pm (xa-air-term-args term) pm 0) rc))))
+
+;; Use closure of a `raw-ptr56` carrier set P (passed as membership map `pm`): each q in P is read only by single-operand
+;; `(l.val.bits q)` words and by edge arguments into P. Caches verified terminator blocks in `tm` so each terminator is
+;; classified at most once across all carriers (`O(E + A + I)`). Returns the word sites `(bn . ins)` or `'fail`.
+(def- xa-be-leaf-rw-ptr-closure (ref pm qs tm acc)
+  (if (null qs)
+    acc
+    (let ((r (xa-be-leaf-rw-ptr-q ref pm (car qs) (xa-be-leaf-rw-sites-u ref (car qs)) tm acc)))
+      (if (eq r 'fail) 'fail (xa-be-leaf-rw-ptr-closure ref pm (cdr qs) (car r) (cdr r))))))
+;; Scan use sites `ss` of carrier `q` in `pm`, caching validated terminator blocks in `tm` and collecting `(bn . ins)` words.
+(def- xa-be-leaf-rw-ptr-q (ref pm q ss tm acc)
+  (if (null ss)
+    (cons tm acc)
+    (let* ((s (car ss)) (bn (nth 0 s)) (kind (nth 1 s)) (ins (nth 2 s)))
+      (cond
+        ((eq kind 'term)
+         (cond
+           ((has tm bn) (xa-be-leaf-rw-ptr-q ref pm q (cdr ss) tm acc))
+           ((xa-be-leaf-rw-term-pm-ok-p ref ins pm) (xa-be-leaf-rw-ptr-q ref pm q (cdr ss) (put tm bn t) acc))
+           (t 'fail)))
+        ((and (eq kind 'inst) (equal (xa-be-leaf-rw-op ins) "l.val.bits") (fx= (xa-list-len (xa-air-inst-args ins)) 1)
               (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg ins 0) q) (equal (xa-be-leaf-rw-dty ins) "i64"))
-         (xa-be-leaf-rw-ptr-q ref pset q (cdr ss) (cons (cons (nth 0 s) ins) acc))) (t 'fail)))))
+         (xa-be-leaf-rw-ptr-q ref pm q (cdr ss) tm (cons (cons bn ins) acc)))
+        (t 'fail)))))
 
-;; Rewrite every word `(= (w i64) (l.val.bits q))` of ws to the bit-identical `(= (w i64) (l.shl q (i 3)))`.
+;; Group `ws` (`(bn . ins)`) by block into `bn -> (d0 -> (old . (l.shl q (i 3))))` for linear single-pass rewriting.
+(def- xa-be-leaf-rw-ptr-words-grp (ws bm)
+  (if (null ws)
+    bm
+    (let* ((bn (car (car ws)))
+           (ins (cdr (car ws)))
+           (d0 (xa-be-leaf-rw-d0 ins))
+           (ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.shl" (list (xa-be-leaf-rw-arg ins 0) (xa-air-iop 3)) nil (xa-air-inst-src ins) nil))
+           (rm (if (has bm bn) (get bm bn) (map))))
+      (xa-be-leaf-rw-ptr-words-grp (cdr ws) (put bm bn (put rm d0 (cons ins ni)))))))
+;; Rewrite every word `(= (w i64) (l.val.bits q))` of ws to the bit-identical `(= (w i64) (l.shl q (i 3)))` in O(B + I).
 (def- xa-be-leaf-rw-ptr-words (ref ws)
-  (if (null ws) ref (let* ((bn (car (car ws))) (ins (cdr (car ws)))
-           (ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.shl" (list (xa-be-leaf-rw-arg ins 0) (xa-air-iop 3)) nil (xa-air-inst-src ins) nil)))
-      (xa-be-leaf-rw-ptr-words (xa-be-leaf-rw-repl-inst ref bn ins ni) (cdr ws)))))
+  (if (null ws)
+    ref
+    (map-fold (lambda (r bn rm) (xa-be-leaf-rw-repl-map-blk r bn rm)) ref (xa-be-leaf-rw-ptr-words-grp ws (map)))))
 
-;; True when every name of qs is a block or function parameter of type `val`.
+;; Group parameter names `qs` by defining block (`bn -> (map pn -> t)`) when every entry is a `'param` def, else `'fail`.
+(def- xa-be-leaf-rw-val-params-grp (ref qs bm)
+  (if (null qs)
+    bm
+    (let* ((pn (car qs)) (d (xa-be-leaf-rw-def ref pn)))
+      (if (not (and (pairp d) (eq (cdr d) 'param)))
+        'fail
+        (let* ((bn (car d)) (pm (if (has bm bn) (get bm bn) (map))))
+          (xa-be-leaf-rw-val-params-grp ref (cdr qs) (put bm bn (put pm pn t))))))))
+;; Count parameters in `ps` whose names lie in `pm` and carry type `"val"` (returns `-1` on any non-`"val"` match).
+(def- xa-be-leaf-rw-val-ps-chk (ps pm n)
+  (if (null ps)
+    n
+    (let* ((p (car ps))
+           (nm (car p)))
+      (cond
+        ((not (has pm nm)) (xa-be-leaf-rw-val-ps-chk (cdr ps) pm n))
+        ((equal (str (xa-air-v-param-type p)) "val")
+         (xa-be-leaf-rw-val-ps-chk (cdr ps) pm (fx+ n 1)))
+        (t -1)))))
+;; True when every name of qs is a block or function parameter of type `val` (O(B + P), scanning each touched block once).
 (def- xa-be-leaf-rw-val-params-p (ref qs)
-  (cond ((null qs) t)
-    ((let* ((d (xa-be-leaf-rw-def ref (car qs))) (b (if (and (pairp d) (eq (cdr d) 'param)) (xa-be-leaf-rw-blk ref (car d)) nil))
-            (p (if b (xa-be-leaf-rw-find-param (xa-be-leaf-rb-params b) (car qs)) nil)))
-       (and p (equal (str (xa-air-v-param-type p)) "val"))) (xa-be-leaf-rw-val-params-p ref (cdr qs))) (t nil)))
+  (if (null qs)
+    t
+    (let ((bm (xa-be-leaf-rw-val-params-grp ref qs (map))))
+      (if (eq bm 'fail)
+        nil
+        (map-fold
+          (lambda (ok bn pm)
+            (if (not ok)
+              nil
+              (let ((b (xa-be-leaf-rw-blk ref bn)))
+                (and b (fx= (xa-be-leaf-rw-val-ps-chk (xa-be-leaf-rb-params b) pm 0) (map-len pm))))))
+          t bm)))))
 
 ;; Profitability filter of R11p, part 1: some word of ws is untagged for an address, i.e. read by `(l.shr w (i 3))`
 ;; or `(l.sar w (i 3))`.
 (def- xa-be-leaf-rw-ptr-deref-p (ref ws)
-  (cond ((null ws) nil) ((xa-be-leaf-rw-untag3-p (xa-be-leaf-rw-sites ref (xa-be-leaf-rw-d0 (cdr (car ws))))) t)
+  (cond ((null ws) nil) ((xa-be-leaf-rw-untag3-p (xa-be-leaf-rw-sites-u ref (xa-be-leaf-rw-d0 (cdr (car ws))))) t)
         (t (xa-be-leaf-rw-ptr-deref-p ref (cdr ws)))))
 (def- xa-be-leaf-rw-untag3-p (ss)
   (cond ((null ss) nil) ((let ((i (nth 2 (car ss))))
@@ -2032,7 +2218,7 @@
 ;; tagged arithmetic fails both parts and keeps its tagged carrier and its exact code.
 (def- xa-be-leaf-rw-ptr-free-p (ref ws)
   (cond ((null ws) t)
-        ((xa-be-leaf-rw-ptr-free-ss (xa-be-leaf-rw-sites ref (xa-be-leaf-rw-d0 (cdr (car ws))))) (xa-be-leaf-rw-ptr-free-p ref (cdr ws)))
+        ((xa-be-leaf-rw-ptr-free-ss (xa-be-leaf-rw-sites-u ref (xa-be-leaf-rw-d0 (cdr (car ws))))) (xa-be-leaf-rw-ptr-free-p ref (cdr ws)))
         (t nil)))
 (def- xa-be-leaf-rw-ptr-free-ss (ss)
   (cond ((null ss) t) ((let ((i (nth 2 (car ss)))) (and (eq (nth 1 (car ss)) 'inst)
@@ -2041,19 +2227,36 @@
                          (or (xa-be-leaf-rw-imm-s (xa-be-leaf-rw-arg i 0)) (xa-be-leaf-rw-imm-s (xa-be-leaf-rw-arg i 1)))))))
          (xa-be-leaf-rw-ptr-free-ss (cdr ss))) (t nil)))
 
-;; (R11p) `raw-ptr56` carrier transaction for a C `c-ptr` parameter pn (tag `tagged-56-ptr`): the `c-sym` entry keeps
-;; its `x >> 56 == 0` check but passes x raw instead of `x << 3`. Every read of the tagged word `(l.val.bits q)` (q the
-;; parameter or a pass-through parameter carrying it) becomes `(l.shl q (i 3))`, the same 64-bit value, and the
-;; carriers are retyped to `i64`. Any other read of the old `val` (call, store, `ret`, refinement), or failing both
-;; profitability filters, fails the transaction.
+;; Target raw-untagged representation tag promoted by `R11p` from a tagged entry parameter tag, or nil.
+(def xa-be-leaf-rw-r11-raw-tag (tg)
+  (cond ((equal tg "tagged-56-ptr") "raw-ptr56")
+        ((equal tg "raw-i32") "raw-i32-u")
+        ((equal tg "raw-u32") "raw-u32-u")
+        ((equal tg "tagged-61-signed") "raw-i64-61")
+        (t nil)))
+;; (R11p) Raw carrier transaction for a `c-ptr`/`i32`/`u32`/`i64` parameter pn: keeps the entry domain check but
+;; passes x raw instead of `x << 3`. Non-`c-ptr` promotions apply to 1..6-param register signatures (preserving
+;; Wave 4A-3 7+ arg caller-stack ABI contracts). Every `(l.val.bits q)` in the pass-through closure becomes
+;; `(l.shl q (i 3))` (bit-identical), and the carriers are retyped to `i64`. Fails unless profitable (`deref-p` or `free-p`).
 (def xa-be-leaf-rw-r11-ptr (ref pn)
-  (let* ((tg (get (get ref "tags") pn))
-         (pset (if (and (equal tg "tagged-56-ptr") (xa-be-leaf-rw-entry-pass-p ref pn)) (xa-be-leaf-rw-pass-closure ref (list pn)) nil))
-         (ws (if (and pset (xa-be-leaf-rw-val-params-p ref pset)) (xa-be-leaf-rw-ptr-closure ref pset pset nil) 'fail)))
-    (if (or (eq ws 'fail) (not (or (xa-be-leaf-rw-ptr-deref-p ref ws) (xa-be-leaf-rw-ptr-free-p ref ws)))) 'fail
-      (let ((r1 (xa-be-leaf-rw-retype-all (xa-be-leaf-rw-ptr-words ref ws) pset "i64")))
-        (if (not (xa-be-leaf-rw-closure-empty-p r1 pset)) 'fail (xa-be-leaf-rw-dirty
-            (xa-be-leaf-rw-log (put r1 "tags" (put (get r1 "tags") pn "raw-ptr56")) (list 'R11 pn "raw-ptr56"))))))))
+  (let* ((tg0 (get (get ref "tags") pn))
+         (ntg0 (xa-be-leaf-rw-r11-raw-tag tg0))
+         (ntg (if (and ntg0 (or (equal tg0 "tagged-56-ptr") (fx<= (xa-list-len (get ref "params")) 6))) ntg0 nil))
+         (pset (if (and ntg (xa-be-leaf-rw-entry-pass-p ref pn)) (xa-be-leaf-rw-pass-closure ref (list pn)) nil))
+         (vp (and pset (xa-be-leaf-rw-val-params-p ref pset)))
+         (had-u (mapp (get ref "usm")))
+         (r0 (if (and vp (not had-u)) (xa-be-leaf-rw-ensure-sites ref) ref))
+         (pm (if vp (xa-be-leaf-rw-pset-map pset (map)) nil))
+         (ws (if pm (xa-be-leaf-rw-ptr-closure r0 pm pset (map) nil) 'fail)))
+    (if (or (eq ws 'fail)
+            (not (or (xa-be-leaf-rw-ptr-free-p r0 ws)
+                     (and (not (equal tg0 "tagged-61-signed")) (xa-be-leaf-rw-ptr-deref-p r0 ws)))))
+      'fail
+      (let ((r1 (xa-be-leaf-rw-retype-all (xa-be-leaf-rw-ptr-words r0 ws) pset "i64")))
+        (if (not (xa-be-leaf-rw-closure-empty-p r1 pset))
+          'fail
+          (let ((r2 (if had-u r1 (put (put (put r1 "usm" nil) "zseq" nil) "shl-bad" nil))))
+            (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (put r2 "tags" (put (get r2 "tags") pn ntg)) (list 'R11 pn ntg)))))))))
 
 ;; `(x . a)` when w is defined by `(op x (i a))` with exactly two operands, an `i64` destination, an `i64` variable x,
 ;; and `1 <= a <= amax`, else nil (a narrow shift wraps at its own width, so it never matches).
@@ -2077,14 +2280,13 @@
     (and (not (eq v 'bot)) (>= (xa-be-leaf-iv-lo v) lo) (<= (xa-be-leaf-iv-hi v) hi))))
 
 ;; Descaled compare operand of o for R12 at shift a: `(src . (var x))` for a word `(l.shl x (i a))` with x in
-;; `[lo, 2^(63-a) - 1]` at bn; for an immediate, its signed 64-bit word s (and `s >= 0` for an unsigned compare, lo = 0,
-;; where the unsigned word then equals s) divided by 2^a under rounding rd: 'exact (s must be a multiple), 'floor or
-;; 'ceil, giving `(imm . (imm-i k'))`; else nil.
-(def- xa-be-leaf-rw-r12-opnd (ref an bn o a lo rd)
+;; `[lo, 2^(63-a) - 1]` at bn; for an immediate, its signed 64-bit word s (and `s >= 0` for an unsigned compare `ucmp`,
+;; where the unsigned word then equals s < 2^63) divided by 2^a under rounding rd: 'exact, 'floor or 'ceil.
+(def- xa-be-leaf-rw-r12-opnd (ref an bn o a lo ucmp rd)
   (let ((xs (xa-be-leaf-rw-shl-src ref (xa-be-leaf-rw-vname o))) (m (xa-be-leaf-iv-pow2 a)) (sw (xa-be-leaf-rw-imm-s o)))
     (cond
       ((and xs (fx= (cdr xs) a) (xa-be-leaf-rw-src-in-p an bn (car xs) lo (- (xa-be-leaf-iv-pow2 (fx- 63 a)) 1))) (cons 'src (xa-air-vop (car xs))))
-      ((or (null sw) (and (>= lo 0) (< sw 0))) nil) ((eq rd 'floor) (cons 'imm (xa-air-iop (xa-be-leaf-iv-fdiv sw m))))
+      ((or (null sw) (and ucmp (< sw 0))) nil) ((eq rd 'floor) (cons 'imm (xa-air-iop (xa-be-leaf-iv-fdiv sw m))))
       ((eq rd 'ceil) (cons 'imm (xa-air-iop (- 0 (xa-be-leaf-iv-fdiv (- 0 sw) m)))))
       ((= (mod sw m) 0) (cons 'imm (xa-air-iop (/ sw m)))) (t nil))))
 ;; Rounding of an immediate compared against a shift word x * 2^a under compare op, with the immediate on the right
@@ -2233,9 +2435,13 @@
       ((and two (xa-be-leaf-iv-cmp-op-p op) (xa-be-leaf-rw-r12-cmp-a ref1 (xa-air-inst-args ins))
             (xa-be-leaf-rw-i64-opnds-p ref1 (xa-air-inst-args ins)))
        (let* ((a (xa-be-leaf-rw-r12-cmp-a ref1 (xa-air-inst-args ins)))
-              (lo (if (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")) 0 (- 0 (xa-be-leaf-iv-pow2 (fx- 63 a)))))
-              (p (xa-be-leaf-rw-r12-opnd ref1 an bn (xa-be-leaf-rw-arg ins 0) a lo (xa-be-leaf-rw-r12-round op nil)))
-              (q (xa-be-leaf-rw-r12-opnd ref1 an bn (xa-be-leaf-rw-arg ins 1) a lo (xa-be-leaf-rw-r12-round op t))))
+              (ucmp (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
+              (a0 (xa-be-leaf-rw-arg ins 0)) (a1 (xa-be-leaf-rw-arg ins 1))
+              (imm-pos (and ucmp (or (let ((s0 (xa-be-leaf-rw-imm-s a0))) (and s0 (>= s0 0)))
+                                     (let ((s1 (xa-be-leaf-rw-imm-s a1))) (and s1 (>= s1 0))))))
+              (lo (if (and ucmp (not imm-pos)) 0 (- 0 (xa-be-leaf-iv-pow2 (fx- 63 a)))))
+              (p (xa-be-leaf-rw-r12-opnd ref1 an bn a0 a lo ucmp (xa-be-leaf-rw-r12-round op nil)))
+              (q (xa-be-leaf-rw-r12-opnd ref1 an bn a1 a lo ucmp (xa-be-leaf-rw-r12-round op t))))
          (if (and p q (or (eq (car p) 'src) (eq (car q) 'src))) (xa-be-leaf-rw-keep-an (xa-be-leaf-rw-log
                (xa-be-leaf-rw-repl-inst ref1 bn ins
                  (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (list (cdr p) (cdr q)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
@@ -2542,14 +2748,140 @@
   (let ((d (xa-be-leaf-rw-def ref y))) (or (xa-be-leaf-rw-r14-zs-p ref w)
         (and an (not (eq an 'fail)) (pairp d) (not (eq (xa-be-leaf-rw-av an (car d) (xa-air-vop w)) 'bot))
              (xa-be-leaf-iv-z (xa-be-leaf-rw-av an (car d) (xa-air-vop w)))))))
-;; Structural `Z(w)`: w is an `i64` `(l.and x (i m))` (either operand order) with m's word a multiple of 8, or
-;; `(l.shl x (i k))` with `3 <= k <= 63`.
-(def xa-be-leaf-rw-r14-zs-p (ref w)
-  (let ((ai (xa-be-leaf-rw-dop ref w "l.and")) (si (xa-be-leaf-rw-shift-src ref w "l.shl" 63)))
-    (or (and si (fx>= (cdr si) 3))
-        (and ai (fx= (xa-list-len (xa-air-inst-args ai)) 2) (equal (xa-be-leaf-rw-dty ai) "i64")
-             (or (xa-be-leaf-rw-r14-m8-p (xa-be-leaf-rw-arg ai 0)) (xa-be-leaf-rw-r14-m8-p (xa-be-leaf-rw-arg ai 1)))))))
+;; Structural `Z(w)` (low 3 bits guaranteed zero): `i64` `(l.shl x (i k))` (`3 <= k <= 63`), `(l.and x (i m8))`, or
+;; 1-hop `i64` `l.add`/`l.sub`/`l.add.ovf`/`l.sub.ovf` dst 0 whose both operands are structural `Z` words or `m8` imms.
+;; Optional pending `R16` substitution map `subs` (`w -> x`) resolves operand vars in O(1) without flushing blocks.
+(def- xa-be-leaf-rw-r14-zatom-p (ref o subs)
+  (let* ((vn0 (xa-be-leaf-rw-vname o))
+         (vn (if (and vn0 (mapp subs) (has subs vn0)) (get subs vn0) vn0)))
+    (if (null vn) (xa-be-leaf-rw-r14-m8-p o)
+      (let ((ai (xa-be-leaf-rw-dop ref vn "l.and")) (si (xa-be-leaf-rw-shift-src ref vn "l.shl" 63)))
+        (or (and si (fx>= (cdr si) 3))
+            (and ai (fx= (xa-list-len (xa-air-inst-args ai)) 2) (equal (xa-be-leaf-rw-dty ai) "i64")
+                 (or (xa-be-leaf-rw-r14-m8-p (xa-be-leaf-rw-arg ai 0)) (xa-be-leaf-rw-r14-m8-p (xa-be-leaf-rw-arg ai 1)))))))))
+;; Structural `Z(w)` under optional pending `R16` substitutions `subs` (`w -> x`, O(1) operand resolution).
+(def xa-be-leaf-rw-r14-zs-ps (ref w subs)
+  (or (xa-be-leaf-rw-r14-zatom-p ref (xa-air-vop w) subs)
+      (let* ((ins (xa-be-leaf-rw-dinst ref w)) (op (if ins (xa-be-leaf-rw-op ins) "")))
+        (and ins (equal (xa-be-leaf-rw-d0 ins) w) (fx= (xa-list-len (xa-air-inst-args ins)) 2) (equal (xa-be-leaf-rw-dty ins) "i64")
+             (xa-set-has op " l.add l.sub l.add.ovf l.sub.ovf ")
+             (xa-be-leaf-rw-r14-zatom-p ref (xa-be-leaf-rw-arg ins 0) subs)
+             (xa-be-leaf-rw-r14-zatom-p ref (xa-be-leaf-rw-arg ins 1) subs)))))
+;; Structural `Z(w)` on `ref` with no pending substitutions.
+(def xa-be-leaf-rw-r14-zs-p (ref w) (xa-be-leaf-rw-r14-zs-ps ref w nil))
 (def- xa-be-leaf-rw-r14-m8-p (o) (let ((v (xa-be-leaf-rw-imm-s o))) (and v (= (mod v 8) 0))))
+;; True when `w`'s sole use site `ss` is an R12-cancelable `(l.sar|l.shr w (i 3))` or `i64` `l.add`/`l.sub` / dead-ovf `l.add.ovf`/`l.sub.ovf`.
+(def- xa-be-leaf-rw-r16-use-p (ref w ss)
+  (let* ((s (if (and (pairp ss) (null (cdr ss)) (eq (nth 1 (car ss)) 'inst)) (car ss) nil))
+         (ins (if s (nth 2 s) nil)) (op (if ins (xa-be-leaf-rw-op ins) "")))
+    (cond ((null ins) nil)
+          ((xa-be-leaf-rw-sar-a-uses-p ss w 3 nil) t)
+          ((and (equal (xa-be-leaf-rw-dty ins) "i64") (or (equal op "l.add") (equal op "l.sub"))) t)
+          ((and (equal (xa-be-leaf-rw-dty ins) "i64") (or (equal op "l.add.ovf") (equal op "l.sub.ovf")))
+           (let ((ds (xa-air-inst-dsts ins))) (and (pairp (cdr ds)) (fx= (xa-be-leaf-rw-nuses ref (xa-air-v-dst-name (nth 1 ds))) 0))))
+          (t nil))))
+;; Build `param-name -> arg-var-name` map for single-edge block parameters `ps` and edge arguments `as` in O(|ps|).
+(def- xa-be-leaf-rw-r16-zip-pm (ps as m)
+  (if (or (null ps) (null as)) m
+    (let ((vn (xa-be-leaf-rw-vname (car as))))
+      (xa-be-leaf-rw-r16-zip-pm (cdr ps) (cdr as) (if vn (put m (xa-air-v-param-name (car ps)) vn) m)))))
+;; Structurally `Z` fix.word operand `x` that `R16` substitutes for `w = (l.val.bits y)`, returning `(x . ref1)`.
+;; Optional `subs` resolves pending batched `R16` substitutions in O(1) inside `xa-be-leaf-rw-r14-zs-ps`.
+;; Caches `(trefs pseen pmaps)` on `ref["r16-e"]` (invalidated whenever block params/terminators change), so multi-pred
+;; diamonds reject in O(1), each switch predecessor is indexed at most once, and each single-pred block's param->arg
+;; bindings are mapped once in O(|params|) across candidate discovery, apply, and consecutive replay steps.
+(def xa-be-leaf-rw-r16-x-ext-cs (ref w subs)
+  (if (not (fx= (xa-be-leaf-rw-nuses ref w) 1))
+    (cons nil ref)
+    (let* ((i (xa-be-leaf-rw-dop ref w "l.val.bits"))
+           (wd (xa-be-leaf-rw-def ref w))
+           (wbn (if (pairp wd) (car wd) nil))
+           (y (if (and i wbn (fx= (xa-list-len (xa-air-inst-args i)) 1) (equal (xa-be-leaf-rw-dty i) "i64"))
+                (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)) nil))
+           (d (if y (xa-be-leaf-rw-def ref y) nil))
+           (pm-ok (and y (pairp d) (eq (cdr d) 'param) (equal (car d) wbn) (not (equal wbn (car (get ref "order"))))))
+           (pr (if pm-ok (get ref "preds") nil))
+           (pm (if (and pr (has pr wbn)) (get pr wbn) nil))
+           (pbn (if (and pm (fx= (map-len pm) 1)) (car (map-keys pm)) nil))
+           (pbn-ok (and pbn (not (equal pbn wbn))))
+           (ce (if pbn-ok (or (get ref "r16-e") (list (map) (map) (map))) nil))
+           (trefs0 (if ce (nth 0 ce) nil))
+           (pseen0 (if ce (nth 1 ce) nil))
+           (pmaps0 (if ce (nth 2 ce) nil))
+           (hit-pm (and pbn-ok (has pmaps0 wbn)))
+           (tp
+             (cond
+               ((or (not pbn-ok) hit-pm) (cons trefs0 pseen0))
+               ((has pseen0 pbn) (cons trefs0 pseen0))
+               (t
+                (let ((tm (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref pbn))))
+                  (cons (xa-be-leaf-rw-idx-targs pbn (xa-air-term-args tm) trefs0) (put pseen0 pbn t))))))
+           (trefs1 (car tp))
+           (pseen1 (cdr tp))
+           (pm-w (cond ((not pbn-ok) nil)
+                       (hit-pm (get pmaps0 wbn))
+                       (t (let ((es (if (has trefs1 wbn) (get trefs1 wbn) nil)))
+                            (if (and (pairp es) (null (cdr es)))
+                              (xa-be-leaf-rw-r16-zip-pm (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref wbn)) (cdr (car es)) (map))
+                              'multi)))))
+           (ref1 (if (and pbn-ok (not hit-pm)) (put ref "r16-e" (list trefs1 pseen1 (put pmaps0 wbn pm-w))) ref))
+           (z (cond ((mapp pm-w) (if (has pm-w y) (get pm-w y) nil))
+                    ((and (pairp d) (not (eq (cdr d) 'param))) y)
+                    (t nil)))
+           (zd (if z (xa-be-leaf-rw-def ref1 z) nil))
+           (x (if (and z (pairp zd) (or (not (mapp pm-w)) (not (equal (car zd) wbn)))
+                       (fx= (xa-be-leaf-rw-nuses ref1 y) 1) (fx= (xa-be-leaf-rw-nuses ref1 z) 1))
+                (xa-be-leaf-rw-r14-fixw ref1 z) nil)))
+      (cons (if (and x (xa-be-leaf-rw-r14-zs-ps ref1 x subs) (xa-be-leaf-rw-r16-use-p ref1 w (xa-be-leaf-rw-sites-u ref1 w))) x nil)
+            ref1))))
+;; Cached `R16` query with no pending substitutions, returning `(x . ref1)`.
+(def xa-be-leaf-rw-r16-x-ext-c (ref w) (xa-be-leaf-rw-r16-x-ext-cs ref w nil))
+;; Single-query wrapper around `xa-be-leaf-rw-r16-x-ext-c` used by `xa-be-leaf-rw-r16-x`.
+(def xa-be-leaf-rw-r16-x-ext (ref w) (car (xa-be-leaf-rw-r16-x-ext-c ref w)))
+;; Replace `(var v)` operands via `subs` (`w -> x`) in one pass over an instruction's argument list.
+(def- xa-be-leaf-rw-r16-sub-ops (ops subs acc chg)
+  (if (null ops) (cons (reverse acc) chg)
+    (let* ((o (car ops)) (vn (xa-be-leaf-rw-vname o)))
+      (if (and vn (has subs vn))
+        (xa-be-leaf-rw-r16-sub-ops (cdr ops) subs (cons (xa-air-vop (get subs vn)) acc) t)
+        (xa-be-leaf-rw-r16-sub-ops (cdr ops) subs (cons o acc) chg)))))
+;; Filter deleted `l.val.bits` instructions (`dset`) and apply `subs` (`w -> x`) in ONE O(|insts|) pass over a block.
+(def- xa-be-leaf-rw-r16-blk-is (is dset subs mod-p acc)
+  (if (null is) (reverse acc)
+    (let* ((i (car is)) (d0 (xa-be-leaf-rw-d0 i)))
+      (cond
+        ((and dset (stringp d0) (has dset d0)) (xa-be-leaf-rw-r16-blk-is (cdr is) dset subs mod-p acc))
+        (mod-p (let ((sr (xa-be-leaf-rw-r16-sub-ops (xa-air-inst-args i) subs nil nil)))
+                 (xa-be-leaf-rw-r16-blk-is (cdr is) dset subs mod-p
+                   (cons (if (cdr sr) (xa-air-mk-inst (xa-air-inst-dsts i) (xa-air-inst-op i) (car sr) (xa-air-inst-facts i) (xa-air-inst-src i) (xa-air-inst-attrs i)) i) acc))))
+        (t (xa-be-leaf-rw-r16-blk-is (cdr is) dset subs mod-p (cons i acc)))))))
+;; Validate one batched `R16` step `w` against pre-batch `ref` + pending `subs` (with warmed `"usm"` and `"r16-e"`),
+;; returning `(list ref1 subs1 delm1 modb1 log1)` (matching sequential `(R16 wbn w "l.val.bits")` + `(R16 w)` log order)
+;; or `(cons 'fail ref1)` when duplicate or not provable even after resolving pending `subs`.
+(def xa-be-leaf-rw-r16-batch-step (ref w subs delm modb log)
+  (if (has subs w) (cons 'fail ref)
+    (let* ((xr (xa-be-leaf-rw-r16-x-ext-cs ref w subs)) (x (car xr)) (r1 (cdr xr)))
+      (if (null x) (cons 'fail r1)
+        (let* ((wbn (car (xa-be-leaf-rw-def r1 w)))
+               (ubn (car (map-keys (get (get r1 "useb") w))))
+               (ds0 (if (has delm wbn) (get delm wbn) (map))))
+          (list r1 (put subs w x) (put delm wbn (put ds0 w t)) (put modb ubn t)
+                (cons (list 'R16 w) (cons (list 'R16 wbn w "l.val.bits") log))))))))
+;; Flush a batch of `R16` substitutions `(subs, delm, modb, log)` into `ref`, rebuilding each touched block ONCE via
+;; `xa-be-leaf-rw-put-blk` in strict O(sum |insts(bn)|) while keeping `"r16-e"` warm; clears `"usm"` when `keep-usm` is nil.
+(def xa-be-leaf-rw-r16-batch-flush (ref keep-usm subs delm modb log)
+  (let* ((rf0 (if keep-usm ref (xa-be-leaf-iv-puts ref (list "usm" nil "zseq" nil "shl-bad" nil))))
+         (tb (map-fold (lambda (m bn _v) (put m bn t)) delm modb))
+         (rf1 (map-fold
+                (lambda (r bn _v)
+                  (let* ((b (xa-be-leaf-rw-blk r bn))
+                         (dset (if (has delm bn) (get delm bn) nil))
+                         (mod-p (has modb bn))
+                         (nis (xa-be-leaf-rw-r16-blk-is (xa-be-leaf-rb-insts b) dset subs mod-p nil))
+                         (nb (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) nis (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b))))
+                    (xa-be-leaf-rw-put-blk r nb)))
+                rf0 tb)))
+    (xa-be-leaf-rw-dirty (put rf1 "log" log))))
 ;; True when some non-member argument entering a member is a `tag0` fix.word whose `Z` is not structural (the
 ;; analysis is then needed by `xa-be-leaf-rw-r14-raw`).
 (def- xa-be-leaf-rw-r14-need-an-p (ref mem ms)
