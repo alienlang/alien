@@ -898,40 +898,38 @@
 ;; index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
 ;; r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
 ;; (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
-(def xa-be-x64-v-mem-form ((bg i64) (og i64) b-var otag oimm d0)
+(def xa-be-x64-v-mem-form ((bg i64) (og i64) b-var otag oimm d0 (sc i64))
   (cond
     ((not (null oimm))
      (cond
-       ((not (xa-be-x64-i32-fits oimm)) nil)
+       ((or (not (fx= sc 0)) (not (xa-be-x64-i32-fits oimm))) nil)
        ((fx>= bg 0) 'imm)
        (b-var 'imm-r11)
        (t nil)))
     ((not (and (eq otag 'var) (xa-be-x64-i32-fits d0))) nil)
-    ((and (fx>= bg 0) (fx>= og 0)) (cond ((not (fx= og 4)) 'sib) ((not (fx= bg 4)) 'sib-swap) (t nil)))
-    ((and (fx>= og 0) b-var) (if (fx= og 4) 'b11-swap 'b11))
+    ((and (fx>= bg 0) (fx>= og 0)) (cond ((not (fx= og 4)) 'sib) ((and (fx= sc 0) (not (fx= bg 4))) 'sib-swap) (t nil)))
+    ((and (fx>= og 0) b-var) (cond ((not (fx= og 4)) 'b11) ((fx= sc 0) 'b11-swap) (t nil)))
     ((fx>= bg 0) 'o11)
     (t nil)))
 
-;; Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
-;; xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)` in the form xa-be-x64-v-mem-form picks: an immediate
-;; offset folds into disp (idx -1, a base+disp access), a GPR offset is the SIB index (an rsp index trades places with
-;; the base), and one spilled base or offset loads into scratch r11 first. nil when neither form applies (the
-;; memory-staged lowering takes over).
+;; Address `base + off*(1<<sc) + disp` of a register-resident v.load / v.store (`ext`: nil, `((imm-i disp))`, or
+;; `((imm-i disp) (imm-i sc))`) as `(list base idx disp sc st)`.
 (def xa-be-x64-v-mem-addr (op-base op-off ext loc-map vmap fr st)
   (let* ((d0 (xa-be-x64-v-ext-disp ext))
+         (sc (xa-be-x64-v-ext-sc ext))
          (bg (xa-be-x64-sel-op-gpr op-base loc-map vmap fr))
          (og (xa-be-x64-sel-op-gpr op-off loc-map vmap fr))
          (oimm (if (eq (xa-air-v-op-tag op-off) 'imm-i) (+ d0 (xa-air-v-op-arg1 op-off)) nil))
-         (form (xa-be-x64-v-mem-form bg og (eq (xa-air-v-op-tag op-base) 'var) (xa-air-v-op-tag op-off) oimm d0)))
+         (form (xa-be-x64-v-mem-form bg og (eq (xa-air-v-op-tag op-base) 'var) (xa-air-v-op-tag op-off) oimm d0 sc)))
     (cond
       ((null form) nil)
       ((eq form 'imm) (list bg -1 oimm 0 st))
       ((eq form 'imm-r11) (list 11 -1 oimm 0 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
-      ((eq form 'sib) (list bg og d0 0 st))
+      ((eq form 'sib) (list bg og d0 sc st))
       ((eq form 'sib-swap) (list og bg d0 0 st))
-      ((eq form 'b11) (list 11 og d0 0 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
+      ((eq form 'b11) (list 11 og d0 sc (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
       ((eq form 'b11-swap) (list og 11 d0 0 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
-      (t (list bg 11 d0 0 (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil nil st))))))
+      (t (list bg 11 d0 sc (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil nil st))))))
 
 ;; GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
 ;; constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
@@ -984,13 +982,13 @@
       ((and (pairp ds) (fx= (xa-be-x64-ra-op-xmm (list 'var (xa-air-v-dst-name (car ds))) vmap loc-map) -1)) t)
       ((equal opstr "v.load")
        (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
-         (or (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32")))))
+         (or (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32")))))
              (xa-be-x64-wide-mem-bad-p rem (cdr (cdr rem)) vmap loc-map))))
       ((equal opstr "v.store")
        (let* ((vty (cond (has-ty (xa-air-v-op-arg1 (car args))) ((pairp (cdr (cdr rem))) (xa-air-v-op-type (nth 2 rem) valtbl)) (t nil)))
-              (tb (xa-be-x64-v-bytes vty)) (ety (nth 0 (xa-be-x64-vec-info vty))))
+              (tb (xa-be-x64-v-bytes vty)) (ety (if (null vty) "" (nth 0 (xa-be-x64-vec-info vty)))))
          (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
-             (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32")))))
+             (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32")))))
              (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map))))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
            (equal opstr "v.min") (equal opstr "v.max")
@@ -1005,9 +1003,10 @@
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
            (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32"))))
       ((or (equal opstr "v.shr") (equal opstr "v.shl"))
-       (or (not (fx= (xa-list-len args) 2)) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
-           (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
-           (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32"))))
+       (let ((tb (xa-be-x64-v-bytes d0-ty)))
+         (or (not (fx= (xa-list-len args) 2)) (not (or (fx= tb 32) (fx= tb 64)))
+             (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
+             (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32")))))
       ((equal opstr "v.fma")
        (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
          (or (not (pairp (cdr (cdr args))))
@@ -1027,6 +1026,9 @@
        (let ((sb (if (pairp rem) (xa-be-x64-v-bytes (xa-air-v-op-type (car rem) valtbl)) 0)))
          (or (not (pairp rem)) (not (or (fx= sb 32) (fx= sb 64)))
              (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0))))
+      ((equal opstr "v.widen")
+       (or (not (pairp rem)) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
+           (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
       ((equal opstr "v.broadcast") (xa-be-x64-wide-bcast-bad-p rem d0-ty vmap loc-map))
       (t t))))
 
@@ -1039,7 +1041,7 @@
            (tb (xa-be-x64-v-bytes d0-ty))
            (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
       (cond
-        ((and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32"))))) t)
+        ((and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32"))))) t)
         ((or (and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 src) 0)) (and (eq tag 'imm-f) (equal (xa-air-v-op-arg1 src) "0.0")))
          nil)
         ((or (equal ety "f64") (equal ety "f32")) (not (or (eq tag 'var) (eq tag 'imm-f))))
@@ -1055,9 +1057,10 @@
     (let* ((ob (nth 0 rem))
            (oo (nth 1 rem))
            (d0 (xa-be-x64-v-ext-disp ext))
+           (sc (xa-be-x64-v-ext-sc ext))
            (oimm (if (eq (xa-air-v-op-tag oo) 'imm-i) (+ d0 (xa-air-v-op-arg1 oo)) nil)))
       (null (xa-be-x64-v-mem-form (xa-be-x64-ra-op-gpr ob vmap loc-map) (xa-be-x64-ra-op-gpr oo vmap loc-map)
-              (eq (xa-air-v-op-tag ob) 'var) (xa-air-v-op-tag oo) oimm d0)))))
+              (eq (xa-air-v-op-tag ob) 'var) (xa-air-v-op-tag oo) oimm d0 sc)))))
 
 ;; True when some wide (256/512-bit) value of AIR-L function `air-fn` (a block parameter included, which moves on edges
 ;; as a "ymmN" register for 256-bit and a "zmmN" register for 512-bit) is placed outside the vector registers, or some wide
@@ -1093,16 +1096,17 @@
     (t (xa-be-x64-wide-unlowered-insts insts (fx+ i 1) valtbl vmap loc-map))))
 
 ;; SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with element type `ety`: 0 movupd, 1 movdqu, 2 vmovupd,
-;; 3 vmovdqu, 4 EVEX 512-bit vmovupd (`f64`), 5 EVEX 512-bit vmovups (`f32`).
+;; 3 vmovdqu, 4 EVEX 512-bit vmovupd (`f64`), 5 EVEX 512-bit vmovups (`f32`), 6 EVEX 512-bit vmovdqu32 (`i32`).
 (def xa-be-x64-v-kind (tb ety)
   (cond
     ((fx= tb 64)
-     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) (t (error "x64 SIMD: 512-bit SIB move requires float lanes"))))
+     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) ((equal ety "i32") 6) (t (error "x64 SIMD: unsupported 512-bit SIB element type"))))
     (t (fx+ (if (fx= tb 32) 2 0) (if (or (equal ety "f64") (equal ety "f32")) 0 1)))))
 
-;; Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0.
-(def xa-be-x64-v-ext-disp (ext)
-  (if (pairp ext) (xa-air-v-op-arg1 (car ext)) 0))
+;; Displacement of a folded vector address tail (`((imm-i disp) ...)`), else 0.
+(def xa-be-x64-v-ext-disp (ext) (if (pairp ext) (xa-air-v-op-arg1 (car ext)) 0))
+;; SIB shift scale `0..3` of a folded vector address tail (`((imm-i disp) (imm-i sc))`), else 0.
+(def xa-be-x64-v-ext-sc (ext) (if (and (pairp ext) (pairp (cdr ext))) (xa-air-v-op-arg1 (cadr ext)) 0))
 
 ;; Emit a vector move of XMM/YMM register `x` for address `ad` (xa-be-x64-v-mem-addr): the base+disp opcode `opc`, or
 ;; the SIB form of kind `k` (210 load, or 211 store when `st-p`; xa-enc-vsib-raw). nil when there is no address.
@@ -1287,8 +1291,10 @@
     (let* ((blk (xa-air-v-blk-at blocks b))
            (insts (xa-air-blk-insts blk))
            (n (xa-air-v-ninsts insts))
-           (fm (xa-be-x64-vsf-pick insts 0 n valtbl ucm (map) (map)))
-           (ni (if (fx= (map-len fm) 0) nil (xa-air-list-to-vec (xa-be-x64-vsf-insts insts 0 n fm nil)))))
+           (fr (xa-be-x64-vsf-pick insts 0 n valtbl ucm (map) (map) (map)))
+           (fm (car fr)) (dm (cdr fr))
+           (ni (if (and (fx= (map-len fm) 0) (fx= (map-len dm) 0)) nil
+                 (xa-air-list-to-vec (xa-be-x64-vsf-insts insts 0 n fm dm nil)))))
       (xa-be-x64-vsf-blks blocks (fx+ b 1) nb valtbl ucm
         (cons (if (null ni)
                 blk
@@ -1313,7 +1319,7 @@
              (d (cond ((not (numberp c)) nil) ((equal op "l.sub") (- 0 c)) (t c))))
         (if (and (not (null d)) (eq (xa-air-v-op-tag xo) 'var) (xa-be-x64-i32-fits d)
                  (equal (str (xa-air-v-val-type (xa-air-v-op-arg1 xo) valtbl)) "i64"))
-          (cons (xa-air-v-dst-name (car dsts)) (cons (xa-air-v-op-arg1 xo) d))
+          (cons (xa-air-v-dst-name (car dsts)) (cons (xa-air-v-op-arg1 xo) (cons d 0)))
           nil)))))
 
 ;; The offset variable of a v.load `((type T)) base off` or v.store `((type T)) base off val` with no folded
@@ -1327,48 +1333,40 @@
       (xa-air-v-op-arg1 (nth 1 rem))
       nil)))
 
-;; Scan insts[i..n) collecting fold candidates `cm` (o -> (x . c)) and their vector-offset use counts `km`, then keep
-;; the candidates (map o -> (x . c)) whose every use (function-wide count `ucm`) is such an offset in this block.
-(def- xa-be-x64-vsf-pick (insts i n valtbl ucm cm km)
-  (if (fx>= i n)
-    (xa-be-x64-vsf-keep (map-keys cm) cm km ucm (map))
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (cd (xa-be-x64-vsf-cand ins valtbl))
-           (ov (xa-be-x64-vsf-off-var ins)))
+;; Scan insts[i..n) collecting `l.add`/`l.sub` candidates `cm`, `l.shl` candidates `sm`, and vector-offset use counts
+;; `km`, returning `(fm . dropm)` where `fm` maps offset var -> `(idx . (disp . sc))`.
+(def- xa-be-x64-vsf-pick (insts i n valtbl ucm cm sm km)
+  (if (fx>= i n) (xa-be-x64-vsf-chain (xa-be-x64-vsf-keep (map-keys cm) cm km ucm (map)) sm km ucm)
+    (let* ((ins (xa-air-v-inst-at insts i)) (cd (xa-be-x64-vsf-cand ins valtbl))
+           (sd (if (null cd) (xa-be-x64-vsf-shl-cand ins valtbl) nil)) (ov (xa-be-x64-vsf-off-var ins)))
       (xa-be-x64-vsf-pick insts (fx+ i 1) n valtbl ucm
-        (if (null cd) cm (put cm (car cd) (cdr cd)))
-        (if (and (not (null ov)) (has cm ov)) (put km ov (fx+ 1 (if (has km ov) (get km ov) 0))) km)))))
+        (if (null cd) cm (put cm (car cd) (cdr cd))) (if (null sd) sm (put sm (car sd) (cdr sd)))
+        (if (and (not (null ov)) (or (has cm ov) (has sm ov))) (put km ov (fx+ 1 (if (has km ov) (get km ov) 0))) km)))))
 
 ;; The candidates of `ks` whose vector-offset use count in `km` equals their whole use count in `ucm`.
 (def- xa-be-x64-vsf-keep (ks cm km ucm acc)
-  (cond
-    ((null ks) acc)
-    ((and (has km (car ks)) (equal (get km (car ks)) (xa-be-x64-use-cnt ucm (car ks))))
-     (xa-be-x64-vsf-keep (cdr ks) cm km ucm (put acc (car ks) (get cm (car ks)))))
-    (t (xa-be-x64-vsf-keep (cdr ks) cm km ucm acc))))
+  (cond ((null ks) acc)
+        ((and (has km (car ks)) (equal (get km (car ks)) (xa-be-x64-use-cnt ucm (car ks))))
+         (xa-be-x64-vsf-keep (cdr ks) cm km ucm (put acc (car ks) (get cm (car ks)))))
+        (t (xa-be-x64-vsf-keep (cdr ks) cm km ucm acc))))
 
-;; insts[i..n) as a list with the folded offsets `fm` applied: their defs dropped, each vector use rewritten to
-;; `base x ... (i c)`.
-(def- xa-be-x64-vsf-insts (insts i n fm acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (ds (xa-air-inst-dsts ins))
-           (ov (xa-be-x64-vsf-off-var ins)))
+;; insts[i..n) as a list with the folded offsets `fm` and chained shifts `dm` applied: their defs dropped, each vector
+;; use rewritten to `base idx ... (i c)` or `base idx ... (i c) (i sc)`.
+(def- xa-be-x64-vsf-insts (insts i n fm dm acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins)) (ov (xa-be-x64-vsf-off-var ins)))
       (cond
-        ((and (pairp ds) (null (cdr ds)) (has fm (xa-air-v-dst-name (car ds))))
-         (xa-be-x64-vsf-insts insts (fx+ i 1) n fm acc))
+        ((and (pairp ds) (null (cdr ds)) (or (has fm (xa-air-v-dst-name (car ds))) (has dm (xa-air-v-dst-name (car ds)))))
+         (xa-be-x64-vsf-insts insts (fx+ i 1) n fm dm acc))
         ((and (not (null ov)) (has fm ov))
-         (let* ((xc (get fm ov))
-                (a (xa-air-inst-args ins))
-                (ty-p (eq (xa-air-v-op-tag (car a)) 'imm-type))
-                (rem (if ty-p (cdr a) a))
-                (nrem (cons (car rem) (cons (list 'var (car xc)) (append (cdr (cdr rem)) (list (list 'imm-i (cdr xc))))))))
-           (xa-be-x64-vsf-insts insts (fx+ i 1) n fm
-             (cons (xa-air-mk-inst ds (xa-air-inst-op ins) (if ty-p (cons (car a) nrem) nrem) (xa-air-inst-facts ins)
-                     (xa-air-inst-src ins) (xa-air-inst-attrs ins))
-                   acc))))
-        (t (xa-be-x64-vsf-insts insts (fx+ i 1) n fm (cons ins acc)))))))
+         (let* ((xc (get fm ov)) (dc (car (cdr xc))) (sc (cdr (cdr xc))) (a (xa-air-inst-args ins))
+                (ty-p (eq (xa-air-v-op-tag (car a)) 'imm-type)) (rem (if ty-p (cdr a) a))
+                (tail (if (fx> sc 0) (list (list 'imm-i dc) (list 'imm-i sc)) (list (list 'imm-i dc))))
+                (nrem (cons (car rem) (cons (list 'var (car xc)) (append (cdr (cdr rem)) tail)))))
+           (xa-be-x64-vsf-insts insts (fx+ i 1) n fm dm
+             (cons (xa-air-mk-inst ds (xa-air-inst-op ins) (if ty-p (cons (car a) nrem) nrem)
+                     (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc))))
+        (t (xa-be-x64-vsf-insts insts (fx+ i 1) n fm dm (cons ins acc)))))))
 
 ;;; ============================================================================
 ;;; Wave 13 track B: Tier-2 raw f64 frame area, ABI lowering & `-v2` dump evidence
