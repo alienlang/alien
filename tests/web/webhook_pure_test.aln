@@ -574,6 +574,63 @@
          (chk "dedup-cap2-prunes-one-expired" (dedup-new-p t4))
          (chk "dedup-cap2-live-kept" (dedup-dup-p t5)))))
 
+;; Fill n distinct IDs into dedup cache starting at timestamp now, verifying each is admitted as WebhookNew.
+(def- dedup-fill-new ((c wh/WebhookDedupCache) (pfx str) (i i64) (n i64) (now i64) (step i64)) -> wh/WebhookDedupCache
+  (if (fx>= i n) c
+    (let ((r (wh/webhook-dedup-check c "sc" (cat pfx (str i)) (fx+ now (fx* i step)))))
+      (if (dedup-new-p r) (dedup-fill-new (cdr r) pfx (fx+ i 1) n now step) (error "FAIL: dedup-fill-new")))))
+
+;; Issue n checks against a full dedup cache at timestamp now, verifying every check is WebhookDedupRejected.
+(def- dedup-check-all-rej ((c wh/WebhookDedupCache) (pfx str) (i i64) (n i64) (now i64)) -> wh/WebhookDedupCache
+  (if (fx>= i n) c
+    (let ((r (wh/webhook-dedup-check c "sc" (cat pfx (str i)) now)))
+      (if (dedup-rej-p r) (dedup-check-all-rej (cdr r) pfx (fx+ i 1) n now) (error "FAIL: dedup-check-all-rej")))))
+
+;; Verify O(1)-amortized FIFO expiry across exact boundary, re-insertion below/at cap, multi-wave turnover, and full-cap load.
+(def- test-dedup-fifo-amortized () -> bool
+  (let* ((c0 (or (wh/webhook-dedup-new 3 10) (error "FAIL: dedup-new 3")))
+         ;; Insert a@100 (exp 110), b@102 (exp 112) -- below capacity
+         (r1 (wh/webhook-dedup-check c0 "sc" "a" 100))
+         (r2 (wh/webhook-dedup-check (cdr r1) "sc" "b" 102))
+         ;; At t=110: a is STILL duplicate (exp=110 >= 110), c is admitted (exp=120) -> cache now full (3/3)
+         (r-dup-edge (wh/webhook-dedup-check (cdr r2) "sc" "a" 110))
+         (r3 (wh/webhook-dedup-check (cdr r-dup-edge) "sc" "c" 110))
+         ;; At t=110: full, d rejected; second rejected call hits non-empty q-front directly
+         (r-rej1 (wh/webhook-dedup-check (cdr r3) "sc" "d" 110))
+         (r-rej2 (wh/webhook-dedup-check (cdr r-rej1) "sc" "e" 110))
+         ;; At t=111: a expired (110 < 111) -> re-inserting a must prune old a and succeed, leaving b (112) & c (120) live!
+         (r-reins-a (wh/webhook-dedup-check (cdr r-rej2) "sc" "a" 111))
+         (r-b-live (wh/webhook-dedup-check (cdr r-reins-a) "sc" "b" 112))
+         ;; At t=113: b expired (112 < 113) -> d admitted (exp 123); c (120) & a (121) stay live
+         (r-d-in (wh/webhook-dedup-check (cdr r-b-live) "sc" "d" 113))
+         (r-full-again (wh/webhook-dedup-check (cdr r-d-in) "sc" "f" 113))
+         (r-a-still-live (wh/webhook-dedup-check (cdr r-full-again) "sc" "a" 113))
+         ;; At t=200: all 3 expired -> full wave replacement
+         (r-wave (dedup-fill-new (cdr r-a-still-live) "w-" 0 3 200 0))
+         ;; Scale/Big-O check: cap=512 filled, 512 rejected while full, then 512 trickle-expired replacements!
+         (big0 (or (wh/webhook-dedup-new 512 512) (error "FAIL: dedup-new 512")))
+         (big1 (dedup-fill-new big0 "b-" 0 512 1000 1))
+         (big2 (dedup-check-all-rej big1 "x-" 0 512 1511))
+         (big3 (dedup-fill-new big2 "n-" 0 512 1513 1))
+         ;; Duplicate check must advance last-now so subsequent backwards timestamp is rejected.
+         (ck0 (or (wh/webhook-dedup-new 4 100) (error "FAIL: dedup-new 4")))
+         (ck1 (wh/webhook-dedup-check ck0 "sc" "a" 10))
+         (ck2 (wh/webhook-dedup-check (cdr ck1) "sc" "a" 15))
+         (ck3 (wh/webhook-dedup-check (cdr ck2) "sc" "b" 12)))
+    (and (chk "fifo-dup-exact-exp" (dedup-dup-p r-dup-edge))
+         (chk "fifo-c-admitted" (dedup-new-p r3))
+         (chk "fifo-rej1" (dedup-rej-p r-rej1))
+         (chk "fifo-rej2-qf-peek" (dedup-rej-p r-rej2))
+         (chk "fifo-reinsert-expired-a" (dedup-new-p r-reins-a))
+         (chk "fifo-b-still-live-at-112" (dedup-dup-p r-b-live))
+         (chk "fifo-d-admitted-at-113" (dedup-new-p r-d-in))
+         (chk "fifo-full-again-at-113" (dedup-rej-p r-full-again))
+         (chk "fifo-reins-a-kept-live" (dedup-dup-p r-a-still-live))
+         (chk "fifo-wave-full-reject" (dedup-rej-p (wh/webhook-dedup-check r-wave "sc" "z" 200)))
+         (chk "fifo-big-last-live" (dedup-dup-p (wh/webhook-dedup-check big3 "sc" "n-511" 2024)))
+         (chk "fifo-big-old-gone" (dedup-rej-p (wh/webhook-dedup-check big3 "sc" "b-0" 2024)))
+         (chk "fifo-dup-advances-clock" (and (dedup-new-p ck1) (dedup-dup-p ck2) (dedup-rej-p ck3))))))
+
 ;; Run every pure webhook suite and return zero on success.
 (def main () -> i64
   (if (and (test-id-validity)
@@ -594,6 +651,7 @@
            (test-dedup-new)
            (test-dedup-basic)
            (test-dedup-rejects)
-           (test-dedup-capacity))
+           (test-dedup-capacity)
+           (test-dedup-fifo-amortized))
     0
     1))

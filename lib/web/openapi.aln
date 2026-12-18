@@ -155,9 +155,9 @@
   ;; Route after canonicalization: lowercase method, unique operationId, canonical path key and full param list.
   (struct NRoute (route OpenApiRoute) (method str) (op str) (key str) (parts (list PathPart)) (params (list OaParam)))
 
-  ;; Spec after canonicalization: deduplicated schemas and schemes plus normalized routes.
+  ;; Spec after canonicalization: deduplicated schemas and schemes, normalized routes, and O(1) op-meta index.
   (struct NSpec (spec OpenApiSpec) (schemas (list OaSchema)) (known (map str bool)) (secs (list OaSecScheme))
-    (sec-map (map str OaSecKind)) (routes (list NRoute)) (opts OaEmitOpts))
+    (sec-map (map str OaSecKind)) (routes (list NRoute)) (opts OaEmitOpts) (meta-map (map str OaOpMeta)))
 
   ;; == 2. Builders & (defservice ...) Projection ==
 
@@ -441,17 +441,25 @@
             (norm-routes (cdr rs) (put seen sk t) (put ops op t)
               (cons (make-nroute r m op key parts params) acc)))))))
 
+  ;; Build O(1) operation-id -> OaOpMeta lookup map in one O(M) pass (opts-error guarantees unique ids).
+  (def- index-op-meta ((ms (list OaOpMeta)) (acc (map str OaOpMeta))) -> (map str OaOpMeta)
+    (if (null ms) acc
+      (let ((m (car ms)))
+        (index-op-meta (cdr ms) (put acc (oaopmeta-op-id m) m)))))
+
   ;; Canonicalize a whole spec once for every emitter.
   (def- normalize ((s OpenApiSpec) (opts OaEmitOpts)) -> NSpec
     (let* (((s0 (map str bool)) (map))
            ((k0 (map str OaSecKind)) (map))
+           ((m0 (map str OaOpMeta)) (map))
            (sch (norm-schemas (openapispec-schemas s) s0 nil))
            (secs (norm-secs (openapispec-security s) k0 nil)))
-      (make-nspec s (car sch) (cdr sch) (car secs) (cdr secs) (norm-routes (openapispec-routes s) s0 s0 nil) opts)))
+      (make-nspec s (car sch) (cdr sch) (car secs) (cdr secs) (norm-routes (openapispec-routes s) s0 s0 nil)
+        opts (index-op-meta (oaemitopts-op-meta opts) m0))))
 
-  ;; Find the wire contract for a normalized route, if explicitly supplied.
+  ;; Find the wire contract for a normalized route in O(1), if explicitly supplied.
   (def- route-meta ((ns NSpec) (nr NRoute)) -> (? OaOpMeta)
-    (oa-op-meta (oaemitopts-op-meta (nspec-opts ns)) (nroute-op nr)))
+    (get (nspec-meta-map ns) (nroute-op nr)))
 
   ;; Index the canonical operation IDs assigned by normalization, not caller-provided raw IDs.
   (def- op-methods ((rs (list NRoute)) (acc (map str str))) -> (map str str)
@@ -727,24 +735,34 @@
               (if (null rpc) "" (rpc-ext-json rpc))
               "}"))))
 
-  ;; Emit every operation sharing path key, in route order.
-  (def- path-ops-json! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (key str) (first bool)) -> !strbuf
-    (cond
-      ((null rs) sb)
-      ((equal (nroute-key (car rs)) key)
-       (path-ops-json! (op-json! (if first sb (strbuf-push-byte! sb 44)) ns (car rs)) ns (cdr rs) key nil))
-      (t (path-ops-json! sb ns (cdr rs) key first))))
+  ;; Group normalized routes by canonical path key in O(R), preserving first-seen key order and route order.
+  (def- group-path-routes ((rs (list NRoute)) (order (list str)) (groups (map str (list NRoute))))
+    -> (pair (list str) (map str (list NRoute)))
+    (if (null rs) (cons (reverse order) groups)
+      (let* ((nr (car rs))
+             (key (nroute-key nr))
+             (seen (has groups key))
+             (prev (if seen (get groups key) nil)))
+        (group-path-routes (cdr rs) (if seen order (cons key order)) (put groups key (cons nr prev))))))
 
-  ;; Emit the paths object grouping operations by path key (first appearance order, no duplicate keys).
-  (def- paths-json! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (seen (map str bool)) (first bool)) -> !strbuf
-    (cond
-      ((null rs) sb)
-      ((has seen (nroute-key (car rs))) (paths-json! sb ns (cdr rs) seen first))
-      (t
-       (let* ((key (nroute-key (car rs)))
-              ((sb1 !strbuf) (push-all! sb (list (if first "" ",") (json/quote-str key) ":{")))
-              ((sb2 !strbuf) (strbuf-push-byte! (path-ops-json! sb1 ns rs key t) 125)))
-         (paths-json! sb2 ns (cdr rs) (put seen key t) nil)))))
+  ;; Emit every operation in one path's grouped route list in route order.
+  (def- emit-group-ops! ((sb !strbuf) (ns NSpec) (ops (list NRoute)) (first bool)) -> !strbuf
+    (if (null ops) sb
+      (emit-group-ops! (op-json! (if first sb (strbuf-push-byte! sb 44)) ns (car ops)) ns (cdr ops) nil)))
+
+  ;; Emit pre-grouped paths in first-appearance order without rescanning routes.
+  (def- paths-json-loop! ((sb !strbuf) (ns NSpec) (keys (list str)) (groups (map str (list NRoute))) (first bool)) -> !strbuf
+    (if (null keys) sb
+      (let* ((key (car keys))
+             ((sb1 !strbuf) (push-all! sb (list (if first "" ",") (json/quote-str key) ":{")))
+             ((sb2 !strbuf) (strbuf-push-byte! (emit-group-ops! sb1 ns (reverse (get groups key)) t) 125)))
+        (paths-json-loop! sb2 ns (cdr keys) groups nil))))
+
+  ;; Emit the paths object grouping operations by path key (first appearance order, no duplicate keys) in O(R).
+  (def- paths-json! ((sb !strbuf) (ns NSpec) (rs (list NRoute))) -> !strbuf
+    (let* (((g0 (map str (list NRoute))) (map))
+           (g (group-path-routes rs nil g0)))
+      (paths-json-loop! sb ns (car g) (cdr g) t)))
 
   ;; Emit the servers array.
   (def- servers-json ((xs (list str)) (acc (list str))) -> str
@@ -754,13 +772,12 @@
   ;; RFC 8259 OpenAPI 3.1.0 document for spec (paths, components.schemas, components.securitySchemes).
   (def openapi-spec-json-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> str
     (let* ((ns (checked-normalize spec opts))
-           ((e (map str bool)) (map))
            ((sb1 !strbuf) (push-all! (strbuf-new 4096)
                             (list "{\"openapi\":\"3.1.0\",\"info\":{\"title\":" (json/quote-str (openapispec-title spec))
                                   ",\"version\":" (json/quote-str (openapispec-version spec))
                                   ",\"description\":" (json/quote-str (openapispec-desc spec))
                                   "},\"servers\":[" (servers-json (openapispec-servers spec) nil) "],\"paths\":{")))
-           ((sb2 !strbuf) (strbuf-push-str! (paths-json! sb1 ns (nspec-routes ns) e t) "},\"components\":{\"schemas\":{"))
+           ((sb2 !strbuf) (strbuf-push-str! (paths-json! sb1 ns (nspec-routes ns)) "},\"components\":{\"schemas\":{"))
            ((sb3 !strbuf) (schemas-json! sb2 (nspec-schemas ns) ns t))
            ((sb4 !strbuf) (strbuf-push-str! sb3 "},\"securitySchemes\":{"))
            ((sb5 !strbuf) (secs-json! sb4 (nspec-secs ns) t)))

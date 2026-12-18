@@ -69,6 +69,29 @@
   (def- valid-tracestate-p ((s str)) -> bool
     (and (wt/valid-header-val-p s) (oct/otel-tracestate-valid-strict-p s)))
 
+  ;; Join multiple tracestate header field lines with "," per W3C Trace Context 3.3.1.1, returning "" past 512 B.
+  (def- join-tracestate-hdrs ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((h (car xs))
+             (add (fx+ (if first 0 1) (len h))))
+        (if (fx> (fx+ (strbuf-len sb) add) 512)
+          ""
+          (let (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+            (join-tracestate-hdrs (cdr xs) nil (strbuf-push-str! sb1 h)))))))
+
+  ;; Combine and validate all tracestate headers on req (invoked only after a single valid traceparent is parsed).
+  (def- combined-tracestate ((req wt/WebReq)) -> str
+    (let ((ts-all (wt/req-headers-all req "tracestate")))
+      (cond
+        ((null ts-all) "")
+        ((null (cdr ts-all))
+         (let ((s (car ts-all)))
+           (if (valid-tracestate-p s) s "")))
+        (t
+         (let ((joined (join-tracestate-hdrs ts-all t (strbuf-new 64))))
+           (if (valid-tracestate-p joined) joined ""))))))
+
   ;; Build a deterministic per-request seed suffix from request metadata and ReqEnv clock/nonce.
   (def- req-trace-material ((seed str) (req wt/WebReq) (env wt/ReqEnv)) -> str
     (cat seed "|" (wt/webreq-req-id req) "|" (wt/webreq-method req) "|"
@@ -80,16 +103,15 @@
       (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
         (let* ((mat (req-trace-material seed req env))
                (seq (wt/reqenv-now-ms env))
-               (in-tp (wt/req-header-get req "traceparent"))
-               (in-ts (wt/req-header-get req "tracestate"))
-               (ts-val (if (and (not (null in-ts)) (valid-tracestate-p in-ts)) in-ts ""))
+               (in-tps (wt/req-headers-all req "traceparent"))
+               (single-tp (and (not (null in-tps)) (null (cdr in-tps))))
                (child-span (otel-new-span-id mat seq))
-               (tc (if (null in-tp)
+               (tc (if (not single-tp)
                      (make-tracecontext "00" (otel-new-trace-id mat seq) child-span 1 "")
-                     (match (otel-parse-traceparent in-tp)
+                     (match (otel-parse-traceparent (car in-tps))
                        ((res/Ok parent-tc)
                         (make-tracecontext "00" (tracecontext-trace-id parent-tc)
-                          child-span (tracecontext-trace-flags parent-tc) ts-val))
+                          child-span (tracecontext-trace-flags parent-tc) (combined-tracestate req)))
                        ((res/Err _)
                         (make-tracecontext "00" (otel-new-trace-id mat seq) child-span 1 "")))))
                (r0 (funcall next req env))
