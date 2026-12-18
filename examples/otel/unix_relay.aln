@@ -1,0 +1,99 @@
+#!/usr/bin/env alien-run
+;;; examples/otel/unix_relay.aln -- Standalone pure-Alien AF_UNIX OTLP relay daemon example
+;;; Listens on a local Unix domain socket, decodes bounded u32-le OTLP1 frames from lib/otel/export_unix.aln,
+;;; optionally records raw u32-le OTLP frames to an output file (--out), and replies "OK\n" / "ERR <msg>\n".
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib examples/otel/unix_relay.aln --socket /tmp/otel.sock --max-frames 10 [--out /tmp/frames.bin]
+
+(import result :as res)
+(import otel.export_unix :as oux)
+(import web.types :as wt)
+
+;; Parsed CLI options for the Unix OTLP relay daemon.
+(struct RelayOpts
+  (sock-path str)
+  (out-path str)
+  (max-frames i64)
+  (timeout-ms i64))
+
+;; Parse CLI arguments (--socket, --out, --max-frames, --timeout-ms) into RelayOpts.
+(def- parse-args ((args (list str)) (sock str) (out str) (mf i64) (tmo i64)) -> RelayOpts
+  (if (or (null args) (null (cdr args)))
+    (make-relayopts sock out mf tmo)
+    (let ((k (car args)) (v (car (cdr args))) (rest (cdr (cdr args))))
+      (cond
+        ((equal k "--socket") (parse-args rest v out mf tmo))
+        ((equal k "--out") (parse-args rest sock v mf tmo))
+        ((equal k "--max-frames")
+         (let ((n (wt/parse-nonneg-i64-strict v)))
+           (parse-args rest sock out (if (null n) mf n) tmo)))
+        ((equal k "--timeout-ms")
+         (let ((n (wt/parse-nonneg-i64-strict v)))
+           (parse-args rest sock out mf (if (and (not (null n)) (fx> n 0)) n tmo))))
+        (t (parse-args (cdr args) sock out mf tmo))))))
+
+;; Handle one accepted AF_UNIX client connection: read bounded OTLP1 line, validate u32-le frame, and ack.
+(def- handle-client ((ch i64) (opts RelayOpts)) -> (res/Result str str) (!net !fs !try)
+  (let* ((tmo (relayopts-timeout-ms opts))
+         (line-try (res/from-try (xa-try (lambda () (unix-read-line-bounded ch 8388608 tmo))))))
+    (match line-try
+      ((res/Err _) (res/Err "read-error"))
+      ((res/Ok line)
+       (if (null line)
+         (res/Err "eof")
+         (match (oux/otel-unix-line-decode line (oux/OTEL-UNIX-MAX-FRAME-BYTES))
+           ((res/Err e)
+            (let ((_w (xa-try (lambda () (unix-write-bounded ch (cat "ERR " e "\n") tmo)))))
+              (res/Err e)))
+           ((res/Ok payload)
+            (let* ((op (relayopts-out-path opts))
+                   (saved
+                     (if (fx= (len op) 0)
+                       (res/Ok t)
+                       (match (oux/otel-unix-frame-encode payload (oux/OTEL-UNIX-MAX-FRAME-BYTES))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok raw-frame)
+                          (res/from-try (xa-try (lambda () (append-file op raw-frame) t))))))))
+              (match saved
+                ((res/Err e)
+                 (let ((_w (xa-try (lambda () (unix-write-bounded ch (cat "ERR " e "\n") tmo)))))
+                   (res/Err e)))
+                ((res/Ok _)
+                 (let ((_w (xa-try (lambda () (unix-write-bounded ch "OK\n" tmo)))))
+                   (res/Ok payload))))))))))))
+
+;; Accept loop serving up to max-frames (0 = unlimited) valid OTLP frames on listener handle lh.
+(def- serve-loop ((lh i64) (opts RelayOpts) (ok-cnt i64) (tot-bytes i64)) -> (pair i64 i64) (!io !net !fs !try)
+  (let ((mf (relayopts-max-frames opts)))
+    (if (and (fx> mf 0) (fx>= ok-cnt mf))
+      (cons ok-cnt tot-bytes)
+      (let ((ac (res/from-try (xa-try (lambda () (unix-accept lh))))))
+        (match ac
+          ((res/Err _) (cons ok-cnt tot-bytes))
+          ((res/Ok ch)
+           (if (null ch)
+             (cons ok-cnt tot-bytes)
+             (let* ((hr (handle-client ch opts))
+                    (_cl (xa-try (lambda () (unix-close ch)))))
+               (match hr
+                 ((res/Ok payload)
+                  (serve-loop lh opts (fx+ ok-cnt 1) (fx+ tot-bytes (len payload))))
+                 ((res/Err _)
+                  (serve-loop lh opts ok-cnt tot-bytes)))))))))))
+
+;; CLI entrypoint launching the standalone AF_UNIX OTLP relay daemon.
+(def xa-cli-main () -> i64 (!io !net !fs !try)
+  (let* ((raw-args (let ((ca (cli-args))) (if (null ca) (cdr (sys-argv)) ca)))
+         (opts (parse-args raw-args "/tmp/alien-otel-relay.sock" "" 0 5000))
+         (sp (relayopts-sock-path opts))
+         (_un (xa-try (lambda () (sys-unlink sp))))
+         (lh (unix-listen sp)))
+    (if (null lh)
+      (progn (print-err (cat "unix_relay: failed to listen on " sp)) 1)
+      (progn
+        (print (cat "OTEL_UNIX_RELAY_READY " sp))
+        (let* ((st (serve-loop lh opts 0 0))
+               (_cl (xa-try (lambda () (unix-close lh))))
+               (_rm (xa-try (lambda () (sys-unlink sp)))))
+          (print (cat "OTEL_UNIX_RELAY_DONE frames=" (str (car st)) " bytes=" (str (cdr st))))
+          0)))))

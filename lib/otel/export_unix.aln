@@ -1,0 +1,156 @@
+;;; lib/otel/export_unix.aln -- Local AF_UNIX SOCK_STREAM OTLP exporter with u32-le length-prefixed framing
+;;; Pure u32-le frame codec + (!net !try) live Unix domain socket exporter with bounded read/write & EOF handling.
+;;; Supports both raw binary u32-le frames (for external binary collectors) and hex-wrapped OTLP1 line frames
+;;; carrying the exact u32-le framed packet (for pure-Alien relays using unix-read-line-bounded).
+
+(module otel.export_unix
+  (export
+    OTEL-UNIX-MAX-FRAME-BYTES
+    otel-unix-frame-encode otel-unix-frame-decode
+    otel-unix-line-encode otel-unix-line-decode
+    otel-unix-export-raw otel-unix-export-line
+    otel-unix-raw-sync-provider-start otel-unix-sync-provider-start
+    otel-unix-batch-processor-start)
+
+  (import result :as res)
+  (import otel.context :as oct)
+  (import otel.proto_wire :as pw)
+  (import otel.sdk :as osdk)
+
+  ;; Default maximum single OTLP Unix frame size (4 MiB).
+  (def OTEL-UNIX-MAX-FRAME-BYTES () -> i64 4194304)
+
+  ;; Clamp max-bytes into [1, OTEL-UNIX-MAX-FRAME-BYTES].
+  (def- eff-max-bytes ((max-bytes i64)) -> i64
+    (if (or (fx<= max-bytes 0) (fx> max-bytes (OTEL-UNIX-MAX-FRAME-BYTES)))
+      (OTEL-UNIX-MAX-FRAME-BYTES)
+      max-bytes))
+
+  ;; Clamp timeout-ms into [1, 60000] matching unix-write-bounded / unix-read-line-bounded runtime limits.
+  (def- eff-timeout-ms ((tmo i64)) -> i64
+    (cond
+      ((fx<= tmo 0) 5000)
+      ((fx> tmo 60000) 60000)
+      (t tmo)))
+
+  ;; Encode payload with a 4-byte little-endian u32 length prefix (rejecting empty or oversized payloads).
+  (def otel-unix-frame-encode ((payload str) (max-bytes i64)) -> (res/Result str str)
+    (let ((n (len payload))
+          (cap (eff-max-bytes max-bytes)))
+      (cond
+        ((fx= n 0) (res/Err "unix-frame-empty"))
+        ((fx> n cap) (res/Err "unix-frame-too-large"))
+        (t
+         (let* ((sb0 (strbuf-new (fx+ 4 n)))
+                (sb1 (strbuf-push-byte! sb0 (fxand n 255)))
+                (sb2 (strbuf-push-byte! sb1 (fxand (fxshr n 8) 255)))
+                (sb3 (strbuf-push-byte! sb2 (fxand (fxshr n 16) 255)))
+                (sb4 (strbuf-push-byte! sb3 (fxand (fxshr n 24) 255)))
+                (sb5 (strbuf-push-str! sb4 payload)))
+           (res/Ok (strbuf-to-str sb5)))))))
+
+  ;; Decode one u32-le length-prefixed frame from buf, returning (payload . remaining-bytes) fail-closed.
+  (def otel-unix-frame-decode ((buf str) (max-bytes i64)) -> (res/Result (pair str str) str)
+    (let ((blen (len buf))
+          (cap (eff-max-bytes max-bytes)))
+      (if (fx< blen 4)
+        (res/Err "unix-frame-truncated")
+        (let ((n (fxor (byte buf 0)
+                       (fxor (fxshl (byte buf 1) 8)
+                             (fxor (fxshl (byte buf 2) 16)
+                                   (fxshl (byte buf 3) 24))))))
+          (cond
+            ((fx= n 0) (res/Err "unix-frame-empty"))
+            ((fx> n cap) (res/Err "unix-frame-too-large"))
+            ((fx< (fx- blen 4) n) (res/Err "unix-frame-truncated"))
+            (t (res/Ok (cons (sub buf 4 (fx+ 4 n)) (sub buf (fx+ 4 n) blen)))))))))
+
+  ;; Encode a u32-le length-prefixed OTLP frame into a line-safe "OTLP1 <hex>\n" envelope.
+  (def otel-unix-line-encode ((payload str) (max-bytes i64)) -> (res/Result str str)
+    (match (otel-unix-frame-encode payload max-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok frame) (res/Ok (cat "OTLP1 " (oct/otel-bytes-to-hex frame) "\n")))))
+
+  ;; Decode one "OTLP1 <hex>" line back into the verified OTLP payload via otel-unix-frame-decode.
+  (def otel-unix-line-decode ((line str) (max-bytes i64)) -> (res/Result str str)
+    (let ((n (len line)))
+      (if (or (fx< n 14) (not (string-eq-at line 0 "OTLP1 ")))
+        (res/Err "unix-line-bad-prefix")
+        (match (oct/otel-hex-to-bytes (sub line 6 n))
+          ((res/Err _) (res/Err "unix-line-bad-hex"))
+          ((res/Ok raw)
+           (match (otel-unix-frame-decode raw max-bytes)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (if (fx= (len (cdr pr)) 0)
+                (res/Ok (car pr))
+                (res/Err "unix-frame-trailing-bytes")))))))))
+
+  ;; Send one already-framed wire string over AF_UNIX SOCK_STREAM, read bounded ack line, and always close handle.
+  (def- send-unix-wire ((sock-path str) (wire str) (timeout-ms i64)) -> (res/Result bool str) (!net !try)
+    (if (or (fx= (len sock-path) 0) (fx> (len sock-path) 107))
+      (res/Err "unix-invalid-socket-path")
+      (let ((tmo (eff-timeout-ms timeout-ms))
+            (c-try (res/from-try (xa-try (lambda () (unix-connect sock-path))))))
+        (match c-try
+          ((res/Err _) (res/Err "unix-connect-error"))
+          ((res/Ok h)
+           (if (null h)
+             (res/Err "unix-connect-failed")
+             (let* ((io-res
+                      (res/from-try
+                        (xa-try
+                          (lambda ()
+                            (if (not (unix-write-bounded h wire tmo))
+                              (res/Err "unix-write-failed")
+                              (let ((ack (unix-read-line-bounded h 1024 tmo)))
+                                (cond
+                                  ((null ack) (res/Err "unix-eof"))
+                                  ((equal ack "OK") (res/Ok t))
+                                  ((and (fx>= (len ack) 4) (string-eq-at ack 0 "ERR "))
+                                   (res/Err (sub ack 4 (len ack))))
+                                  (t (res/Err "unix-bad-ack")))))))))
+                    (_cl (xa-try (lambda () (unix-close h)))))
+               (match io-res
+                 ((res/Err _) (res/Err "unix-io-error"))
+                 ((res/Ok inner) inner)))))))))
+
+  ;; Export one OTLP payload as a raw binary u32-le length-prefixed frame over AF_UNIX SOCK_STREAM.
+  (def otel-unix-export-raw ((sock-path str) (payload str) (timeout-ms i64)) -> (res/Result bool str) (!net !try)
+    (match (otel-unix-frame-encode payload (OTEL-UNIX-MAX-FRAME-BYTES))
+      ((res/Err e) (res/Err e))
+      ((res/Ok frame) (send-unix-wire sock-path frame timeout-ms))))
+
+  ;; Export one OTLP payload as an "OTLP1 <hex(u32-le || payload)>\n" frame over AF_UNIX SOCK_STREAM.
+  (def otel-unix-export-line ((sock-path str) (payload str) (timeout-ms i64)) -> (res/Result bool str) (!net !try)
+    (match (otel-unix-line-encode payload (OTEL-UNIX-MAX-FRAME-BYTES))
+      ((res/Err e) (res/Err e))
+      ((res/Ok wire) (send-unix-wire sock-path wire timeout-ms))))
+
+  ;; Start a SyncTracerProvider sending raw u32-le OTLP frames over AF_UNIX with zero !dyn capability.
+  (def otel-unix-raw-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+                                          (max-slots i64) (max-ring-bytes i64) (sock-path str) (timeout-ms i64))
+                                         -> (res/Result (osdk/SyncTracerProvider (!net !try)) str)
+                                         (!trace !io !net !try)
+    (osdk/otel-sync-provider-start r sc schema-url fmt max-slots max-ring-bytes 0
+      (lambda ((payload str)) -> (res/Result bool str)
+        (otel-unix-export-raw sock-path payload timeout-ms))))
+
+  ;; Start a SyncTracerProvider sending line-safe u32-le OTLP1 frames to unix_relay.aln with zero !dyn capability.
+  (def otel-unix-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+                                      (max-slots i64) (max-ring-bytes i64) (sock-path str) (timeout-ms i64))
+                                     -> (res/Result (osdk/SyncTracerProvider (!net !try)) str)
+                                     (!trace !io !net !try)
+    (osdk/otel-sync-provider-start r sc schema-url fmt max-slots max-ring-bytes 0
+      (lambda ((payload str)) -> (res/Result bool str)
+        (otel-unix-export-line sock-path payload timeout-ms))))
+
+  ;; Start an ACR ActorTracerProvider sending line-safe u32-le OTLP1 frames over AF_UNIX with zero !dyn.
+  (def otel-unix-batch-processor-start ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
+                                        (max-slots i64) (max-ring-bytes i64) (delay-ms i64)
+                                        (sock-path str) (timeout-ms i64))
+                                       -> (res/Result osdk/ActorTracerProvider str)
+                                       (!trace !io !net !actors !try)
+    (osdk/otel-start-batch-processor r sc schema-url fmt max-slots max-ring-bytes 0 delay-ms
+      (lambda ((payload str)) -> (res/Result bool str)
+        (otel-unix-export-line sock-path payload timeout-ms)))))
