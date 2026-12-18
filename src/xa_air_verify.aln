@@ -1815,23 +1815,24 @@
 
 ;; True when runtime callee `cname` is one of the 10 OTel LIFO scope-transition routines (forbidden in `tailcall.rt`).
 (def xa-air-v-otel-scope-rt-p (cname)
-  (and (stringp cname)
+  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
        (xa-air-v-tok-in-p cname
          "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|")))
 
 ;; True when runtime callee `cname` is one of the 3 OTel op-token-bound provider routines requiring a live top `SYNC_OP` slot.
 (def xa-air-v-otel-op-rt-p (cname)
-  (and (stringp cname)
+  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
        (xa-air-v-tok-in-p cname "|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
 
 ;; True when runtime callee `cname` participates in the CFG OTel LIFO scope-token verifier (`feat-otel-scope` bit 7 = 128).
 (def xa-air-v-otel-cfg-rt-p (cname)
-  (or (xa-air-v-otel-scope-rt-p cname) (xa-air-v-otel-op-rt-p cname)))
+  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
+       (or (xa-air-v-otel-scope-rt-p cname) (xa-air-v-otel-op-rt-p cname))))
 
 ;; Trusted compiler-owned capability requirement for `call.rt`/`tailcall.rt` targets (`0` for non-OTel, bitmask for
 ;; user-callable OTel leaves, or `'priv-only` for internal/unknown `rt_otel_*` leaves forbidden in unprivileged user AIR).
 (def xa-air-rt-required-cap (cname)
-  (if (or (not (stringp cname)) (fx< (len cname) 8) (not (equal (sub cname 0 8) "rt_otel_")))
+  (if (or (not (stringp cname)) (fx< (len cname) 8) (not (string-eq-at cname 0 "rt_otel_")))
     0
     (cond
       ((xa-air-v-tok-in-p cname
