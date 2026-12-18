@@ -1360,13 +1360,16 @@
   (def- save-bits-rw ((st !i64-vec) (pos i64) (bb i64) (bc i64) (mk i64) (err i64) (rw i64)) -> !i64-vec
     (i64-vec-set (save-bits-err st pos bb bc mk err) 4 rw))
 
-  ;; Debits consumed bytes (pos1 - pos0) from rw0 and promotes budget-clamped EOF (mk == -1 at end-lim < real-end) to err=5.
+  ;; Debits consumed bytes (pos1 - pos0) from rw0 and promotes budget-clamped truncation/missing-RST (err 1 or 3 with
+  ;; mk == -1 at end-lim < real-end) to err=5 while preserving completed blocks (err=0) and invalid Huffman errors (err=2).
   (def- finish-budget-step ((s1 !i64-vec) (pos0 i64) (rw0 i64) (end-lim i64) (real-end i64)) -> !i64-vec
     (let* ((pos1 (i64-vec-ref s1 0))
            (mk1 (i64-vec-ref s1 3))
+           (err1 (i64-vec-ref s1 5))
            (rw1 (fx- rw0 (fx- pos1 pos0))))
       (if (and (fx< end-lim real-end) (fx= mk1 -1))
-        (i64-vec-set (i64-vec-set (i64-vec-set s1 3 0) 4 0) 5 5)
+        (let (((s2 !i64-vec) (i64-vec-set (i64-vec-set s1 3 0) 4 0)))
+          (if (or (fx= err1 1) (fx= err1 3)) (i64-vec-set s2 5 5) s2))
         (i64-vec-set s1 4 (if (fx< rw1 0) 0 rw1)))))
 
   ;; Consumes boundary restart marker under st[4] work budget by clamping scan end via prog-budget-end.
