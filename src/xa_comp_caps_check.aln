@@ -218,7 +218,7 @@
 ;; call when `has-ee` is set. A call whose target the effect checker already charges (`'tracked`, a callback
 ;; read out of an effect-parameterized container or struct field) is exempt, and never counts as the
 ;; `PURE_IND_CALL` an escaping effectful closure may not be linked against.
-(def xa-fncap-pass2-loop (names fncaps info stypes has-ee has-pi safe-info)
+(def- xa-fncap-pass2-loop (names fncaps info stypes has-ee has-pi safe-info)
   (if (null names)
     has-pi
     (let* ((fn (car names))
@@ -505,7 +505,7 @@
 
 ;; Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
 ;; `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
-(def xa-uq-fresh-prod-type (hn argc)
+(def- xa-uq-fresh-prod-type (hn argc)
   (cond
     ((and (equal argc 1) (equal hn "strbuf-new")) "strbuf")
     ((xa-str-in hn "vec" "__xa_par_vec") "vec")
@@ -696,7 +696,7 @@
       t)))
 
 ;; Rejects `(function 'fn)` references to functions with `!unique` parameters.
-(def xa-uq-chk-quote-fn (arg env state)
+(def- xa-uq-chk-quote-fn (arg env state)
   (if (and (pairp arg)
         (symbolp (car arg))
         (equal (str (car arg)) "quote")
@@ -2351,7 +2351,7 @@
 
 ;; Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
 ;; parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
-(def xa-gtyp-num-fold (args subst acc)
+(def- xa-gtyp-num-fold (args subst acc)
   (if (null args) acc
     (let ((t0 (xa-gtyp-deref (car args) subst)))
       (xa-gtyp-num-fold (cdr args) subst (xa-num-exact-join acc (or (xa-gtyp-tp-ref-kind t0) t0))))))

@@ -485,7 +485,7 @@
 ;; Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
 ;; and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 ;; Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
-(def- xa-be-a64-peep-cfg-upgrade (xs cfg)
+(def- xa-be-a64-peep-cfg-upgrade (xs (cfg vec))
   (let ((user-fn-p (and (pairp xs) (eq (car (car xs)) 'lbl) (stringp (cadr (car xs)))
                         (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_")))
         (stk16-allow (if (fx> (vec-len cfg) 6) (vec-ref cfg 6) 0)))
@@ -531,7 +531,7 @@
 
 ;; Update `ref-m` (saturated at 2) in 8-element `cfg` when `(b old-tgt)` threads to `(b new-tgt)`.
 ;; Only an exact single-ref count (`1`) drops to 0; saturated counts (`>= 2`) stay saturated so live refs are never orphaned.
-(def- xa-be-a64-peep-cfg-retarget (cfg old-tgt new-tgt)
+(def- xa-be-a64-peep-cfg-retarget ((cfg vec) old-tgt new-tgt)
   (let ((rm0 (vec-ref cfg 0)))
     (if (null rm0)
       cfg

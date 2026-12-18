@@ -136,7 +136,7 @@
 
 ;; `eval-bi-poly` bucket for `list`/`cons`: builds a closed union for a `list`, specializes `cons` into `(list E)`
 ;; when the tail is a known list (filling bottom slots), otherwise forms `(pair A B)`.
-(def- xa-gtyp-eval-bi-poly-cons (hn argc args_orig arg_vals state dyn)
+(def- xa-gtyp-eval-bi-poly-cons (hn argc args_orig arg_vals (state vec) dyn)
   (cond
     ((equal hn "list")
      (if (null arg_vals)
@@ -870,7 +870,7 @@
 
 ;; Tests whether the current function being checked has no declared parameter or return type annotations
 ;; and `--strict-types` is not active (gradual untyped legacy mode).
-(def- xa-gtyp-curfn-untyped-p (state)
+(def- xa-gtyp-curfn-untyped-p ((state vec))
   (let ((fn (vec-ref state 0)))
     (and (null (vec-ref state 10)) (not (equal fn "<top>"))
       (xa-gtyp-rawsig-untyped-p (xa-gtyp-raw-signature fn state)))))
@@ -925,7 +925,7 @@
     (cons tp dyn)))
 
 ;; Reports whether any type in `xs` derefs to a concrete/rigid type (neither `nil` nor an unbound `"uv"`).
-(def xa-gtyp-any-concrete-p (xs subst)
+(def- xa-gtyp-any-concrete-p (xs subst)
   (if (null xs)
     nil
     (let ((d (xa-gtyp-deref (car xs) subst)))
@@ -1718,7 +1718,7 @@
 
 ;; Explicit-stack worker matching call arguments against effect-polymorphic raw parameter types (including nested
 ;; `(? (fn ... !e))`, `(list (fn ... !e))`, `(vec ...)`, `(pair ...)`, `(tuple ...)`, and typed local vars).
-(def xa-gtyp-lam-eff-poly-work (stk efdecl shad env state subst rem mask evs)
+(def- xa-gtyp-lam-eff-poly-work (stk efdecl shad env state subst rem mask evs)
   (if (null stk)
     (list rem mask evs)
     (let* ((pr (car stk))
@@ -1836,7 +1836,7 @@
 
 ;; Analyzes positional call arguments to an effect-polymorphic callee inside `xa-gtyp-lam-eff-loop`, folding top-level
 ;; and nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-variable args into `(mask, evs)` or returning `nil`.
-(def xa-gtyp-lam-eff-poly-args (args rawps efdecl shad env state subst rem mask evs)
+(def- xa-gtyp-lam-eff-poly-args (args rawps efdecl shad env state subst rem mask evs)
   (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs rawps args nil) efdecl shad env state subst rem mask evs))
 
 ;; Scans every thunk inside `(__xa_par_vec ...)` for `xa-gtyp-lam-eff-loop`, returning `nil` if any thunk is dynamic.
@@ -1847,7 +1847,7 @@
       (if (null r) nil (xa-gtyp-lam-eff-par-vec (cdr elems) shad env state subst (nth 0 r) (nth 1 r) (nth 2 r))))))
 
 ;; Explicit-stack fast scanner computing `("eff" mask evars)` of a lambda body under `env` and `state` (`nil` if dynamic/unknown).
-(def xa-gtyp-lam-eff-loop (stk env state subst mask evs)
+(def- xa-gtyp-lam-eff-loop (stk env state subst mask evs)
   (if (null stk)
     (list "eff" mask evs)
     (let* ((it (car stk))
@@ -2264,7 +2264,7 @@
 ;; Effect parameters of the function being checked. They are rigid inside its body, so a call through a callback
 ;; typed with one is charged that very variable instead of instantiating it from the call's own arguments (which
 ;; would let `(funcall (R2-h x) pure-router)` read `x`'s `!e` as `!pure`).
-(def- xa-gtyp-scope-evars (state)
+(def- xa-gtyp-scope-evars ((state vec))
   (let ((st0 (vec-ref state 3)))
     (if (null st0) nil (xa-sb-get-val (cat " ?gfneff:" (vec-ref state 0)) st0))))
 
@@ -2675,7 +2675,7 @@
 ;; (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
 ;; so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
 ;; `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
-(def- xa-gtyp-chk-apply-each-claim (hn ets tk state dyn)
+(def- xa-gtyp-chk-apply-each-claim (hn ets tk (state vec) dyn)
   (let ((_bs (xa-gtyp-chk-apply-sinks hn ets tk state dyn))
         (sp (vec-ref state 10)))
     (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0) (xa-gtyp-type-has-nt-p tk (vec-ref state 3) (car dyn))
@@ -2702,7 +2702,7 @@
       (xa-gtyp-chk-apply-sinks hn (cdr ets) tk state dyn))))
 
 ;; Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
-(def- xa-gtyp-chk-apply-hard-loop (hn ets tk state dyn)
+(def- xa-gtyp-chk-apply-hard-loop (hn ets tk (state vec) dyn)
   (if (null ets)
     dyn
     (let ((ta (car ets)))

@@ -1698,11 +1698,12 @@
                    '(("0" . 1) ("abc" . 1) ("-1" . 1) ("1" . 1) ("2" . 2) ("4" . 4) ("5" . 0)
                      ("000000000000000000002" . 2) ("1152921504606846975" . 0) ("1152921504606846976" . 0)
                      ("11529215046068469750" . 1) ("999999999999999999" . 0) ("9999999999999999999" . 1)
-                     ("9223372036854775807" . 0) ("9223372036854775808" . 1)))))
-    (if (and sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok)
+                     ("9223372036854775807" . 0) ("9223372036854775808" . 1))))
+         (r2-ok (xa-be-x64-vpack-r24-r18rf-selftest)))
+    (if (and sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok r2-ok)
       t
       (error (cat "x64 selftest: sw-live-map: "
-               (str (list sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok m-e8 m-e9 m-dir m-sp g-e2e p0-e2e p1-e2e)))))))
+               (str (list sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok r2-ok m-e8 m-e9 m-dir m-sp g-e2e p0-e2e p1-e2e)))))))
 
 ;; Extract the MIR instructions of the stub jumping to `tgt` from `xs`, or nil.
 (def- xa-be-x64-lsr-sw2-find-stub (xs tgt cur)
@@ -1795,3 +1796,171 @@
     (if (and lsr-ok sw-ok)
       t
       (error (cat "x64 selftest: lsr-sw2: " (str (list lsr-ok sw-ok st1 st2)))))))
+
+;; True when x86-64 MIR list `ir` contains at least one instruction with opcode `want`.
+(def- xa-be-x64-st-has-op (ir (want i64)) -> bool
+  (and (pairp ir) (or (and (pairp (car ir)) (equal (car (car ir)) want)) (xa-be-x64-st-has-op (cdr ir) want))))
+
+;; Build `depth`-hop exit chain `ex -> r1 -> ... -> r<depth>` returning `v_spine` for R24 switch-exit tests.
+(def- xa-be-x64-st-r24-chain ((i i64) (depth i64) (acc str)) -> str
+  (cond
+    ((fx= depth 0) "    (block ex () (ret v_spine))\n")
+    ((fx= i 0) (xa-be-x64-st-r24-chain 1 depth (cat acc "    (block ex () (jump r1))\n")))
+    ((fx< i depth) (xa-be-x64-st-r24-chain (fx+ i 1) depth (cat acc "    (block r" (str i) " () (jump r" (str (fx+ i 1)) "))\n")))
+    (t (cat acc "    (block r" (str depth) " () (ret v_spine))\n"))))
+
+;; Build 16 live vector broadcasts from `a` to force spill of `v.pack` dst in `vp_spill`.
+(def- xa-be-x64-st-vp-bcasts ((i i64) (acc str)) -> str
+  (if (fx>= i 16) acc
+    (xa-be-x64-st-vp-bcasts (fx+ i 1)
+      (cat acc "      (= (m" (str i) " i64) (l.add a (i " (str (fx+ i 1)) ")))\n"
+               "      (= (k" (str i) " (vec i32 4)) (v.broadcast (type (vec i32 4)) m" (str i) "))\n"))))
+
+;; Build 16 chained `v.add` instructions consuming `vp` and `k0..k15`.
+(def- xa-be-x64-st-vp-adds ((i i64) (prev str) (acc str)) -> str
+  (if (fx>= i 16) acc
+    (let ((nxt (cat "s" (str i))))
+      (xa-be-x64-st-vp-adds (fx+ i 1) nxt (cat acc "      (= (" nxt " (vec i32 4)) (v.add " prev " k" (str i) "))\n")))))
+
+;; Verify x86-64 128-bit `v.pack (type (vec i32 4)) i64 i64` across equal, distinct, Win64 occupied-scratch,
+;; and spilled-destination forms, plus zero cross-class `'tied` hints and exact `xa-check-enc-sizes`.
+(def- xa-be-x64-st-vpack-i64-ok () -> bool
+  (let* ((vp-txt
+           (cat "(air-module m\n"
+                "  (func vp_eq ((a i64)) -> (i64) (block b0 ((a i64)) (= (vp (vec i32 4)) (v.pack (type (vec i32 4)) a a)) (= (e0 i32) (v.extract (type i32) vp (i 0))) (= (x0 i64) (l.sext (type i64) e0)) (ret x0)))\n"
+                "  (func vp_ne ((a i64) (b i64)) -> (i64) (block b0 ((a i64) (b i64)) (= (vp (vec i32 4)) (v.pack (type (vec i32 4)) a b)) (= (e2 i32) (v.extract (type i32) vp (i 2))) (= (x2 i64) (l.sext (type i64) e2)) (ret x2)))\n"
+                "  (func vp_spill ((a i64) (b i64)) -> (i64) (block b0 ((a i64) (b i64))\n"
+                (xa-be-x64-st-vp-bcasts 0 "")
+                "      (= (vp (vec i32 4)) (v.pack (type (vec i32 4)) a b))\n"
+                (xa-be-x64-st-vp-adds 0 "vp" "")
+                "      (= (e0 i32) (v.extract (type i32) s15 (i 0))) (= (x0 i64) (l.sext (type i64) e0)) (ret x0))))\n"))
+         (vp-mod (cdr (xa-air-parse-str vp-txt)))
+         (vp-fns (xa-air-mod-funcs vp-mod))
+         (vp-ne (nth 1 vp-fns))
+         (mir-s (format-sexp (xa-be-x64-build-mir vp-ne (xa-air-ra-target-win64))))
+         (p0 (string-find mir-s "\"v.pack\"" 0))
+         (p1 (if (fx>= p0 0) (string-find mir-s "\"v.extract\"" p0) -1))
+         (no-tie (and (fx>= p0 0) (fx< (string-find (sub mir-s p0 (if (fx> p1 p0) p1 (len mir-s))) "(tied " 0) 0)))
+         (r0 (xa-be-x64-compile-fn-ra-sv-td-nhr (nth 0 vp-fns) (map) (map) (xa-cmod-new) nil t (xa-air-ra-target-x64-r15) nil nil nil nil))
+         (r1 (xa-be-x64-compile-fn-ra-sv-td-nhr vp-ne (map) (map) (nth 1 (cdr r0)) nil t (xa-air-ra-target-x64-r15) nil nil nil nil))
+         (r2 (xa-be-x64-compile-fn-ra-sv-td-nhr (nth 2 vp-fns) (map) (map) (nth 1 (cdr r1)) nil t (xa-air-ra-target-x64-r15) nil nil nil nil))
+         (cs (append (nth 0 (cdr r0)) (append (nth 0 (cdr r1)) (nth 0 (cdr r2)))))
+         (rw (xa-be-x64-compile-fn-ra-sv-td-nhr vp-ne (map) (map) (xa-cmod-new) nil t (xa-air-ra-target-win64) nil nil nil nil))
+         (cw (nth 0 (cdr rw)))
+         (rsp (xa-be-x64-compile-fn-ra-sv-td-nhr (nth 2 vp-fns) (map) (map) (xa-cmod-new) nil t (xa-air-ra-target-win64) nil nil nil nil))
+         (csp (nth 0 (cdr rsp)))
+         (stub (list '(0 "rt_sb_stack_err") '(75))))
+    (and (car (xa-air-verify-mod-opts vp-mod nil)) no-tie
+         (not (xa-air-err-p r0)) (not (xa-air-err-p r1)) (not (xa-air-err-p r2))
+         (not (xa-be-x64-st-has-op cs 87)) (not (xa-be-x64-st-has-op cs 82))
+         (xa-be-x64-st-has-op cs 79) (xa-be-x64-st-has-op cs 101)
+         (fx= (string-find (xa-check-enc-sizes (append cs stub)) "OK:" 0) 0)
+         (not (xa-air-err-p rw)) (not (xa-be-x64-st-has-op cw 87)) (not (xa-be-x64-st-has-op cw 82))
+         (xa-be-x64-st-has-op cw 79) (xa-be-x64-st-has-op cw 151) (xa-be-x64-st-has-op cw 81)
+         (fx= (string-find (xa-check-enc-sizes (append cw stub)) "OK:" 0) 0)
+         (not (xa-air-err-p rsp)) (not (xa-be-x64-st-has-op csp 87)) (not (xa-be-x64-st-has-op csp 82))
+         (fx= (string-find (xa-check-enc-sizes (append csp stub)) "OK:" 0) 0))))
+
+;; Verify R24 switch-exit cloning at given exit chain `depth`, confirming `_r24_` split and clean AIR verification.
+(def- xa-be-x64-st-r24-sw-ok ((depth i64)) -> bool
+  (let* ((air
+           (cat "(air-module m (func r24_sw ((st0 val (fix)) (x0 val (fix)) (acc0 val (fix))) -> (val) (attrs (effects div) loop-opt)\n"
+                "  (block b0 ((st0 val (fix)) (x0 val (fix)) (acc0 val (fix))) (= (k0 val) (h.const (i 0)) (facts fix)) (jump (h k0 x0 acc0)))\n"
+                "  (block h ((st val (fix)) (x val (fix)) (acc val (fix))) (attrs loop-header) (= (xb i64) (l.val.bits x)) (= (v_spine val) (l.fix.word xb) (facts fix)) (= (c0 b1) (l.eq xb (i 0))) (br c0 sw_b d))\n"
+                "  (block sw_b () (switch xb (0 ex) (default d)))\n"
+                "  (block d () (= (stb i64) (l.val.bits st)) (= (eq0 b1) (l.eq stb (i 0))) (br eq0 arm0 arm1))\n"
+                "  (block arm0 () (= (k1 val) (h.const (i 1)) (facts fix)) (= (xb1 i64) (l.sub xb (i 8))) (= (x1 val) (l.fix.word xb1) (facts fix)) (jump (h k1 x1 acc)))\n"
+                "  (block arm1 () (= (k0b val) (h.const (i 0)) (facts fix)) (= (xb2 i64) (l.sub xb (i 8))) (= (x2 val) (l.fix.word xb2) (facts fix)) (jump (h k0b x2 acc)))\n"
+                (xa-be-x64-st-r24-chain 0 depth "") "))\n"))
+         (fn0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str air)))))
+         (fn1 (xa-air-opt-r24-fsm-split-fn fn0))
+         (mod1 (list 'air-mod "m" nil (list fn1) nil)))
+    (and (car (xa-air-verify-mod-opts mod1 nil))
+         (fx>= (string-find (xa-air-print-mod mod1) "_r24_" 0) 0))))
+
+;; Verify R24 rejects direct and switch-arm spine-to-header backedges cleanly (preserving AIR verification and codegen).
+(def- xa-be-x64-st-r24-backedge-ok () -> bool
+  (let* ((pfx
+           (cat "(air-module m (func r24_be ((st0 val (fix)) (x0 val (fix)) (acc0 val (fix))) -> (val) (attrs (effects div) loop-opt)\n"
+                "  (block b0 ((st0 val (fix)) (x0 val (fix)) (acc0 val (fix))) (= (k0 val) (h.const (i 0)) (facts fix)) (jump (h k0 x0 acc0)))\n"
+                "  (block h ((st val (fix)) (x val (fix)) (acc val (fix))) (attrs loop-header) (= (xb i64) (l.val.bits x)) (= (v_spine val) (l.fix.word xb) (facts fix)) (= (c0 b1) (l.eq xb (i 0))) (br c0 sw_b d))\n"))
+         (sfx
+           (cat "  (block d () (= (stb i64) (l.val.bits st)) (= (eq0 b1) (l.eq stb (i 0))) (br eq0 arm0 arm1))\n"
+                "  (block arm0 () (= (k1 val) (h.const (i 1)) (facts fix)) (= (xb1 i64) (l.sub xb (i 8))) (= (x1 val) (l.fix.word xb1) (facts fix)) (jump (h k1 x1 acc)))\n"
+                "  (block arm1 () (= (k0b val) (h.const (i 0)) (facts fix)) (= (xb2 i64) (l.sub xb (i 8))) (= (x2 val) (l.fix.word xb2) (facts fix)) (jump (h k0b x2 acc)))\n"
+                (xa-be-x64-st-r24-chain 0 0 "") "))\n"))
+         (dir-air
+           (cat pfx
+                "  (block sw_b () (= (c1 b1) (l.eq xb (i 16))) (br c1 ex sp2))\n"
+                "  (block sp2 () (= (kz val) (h.const (i 0)) (facts fix)) (= (c2 b1) (l.eq xb (i 8))) (br c2 (h kz x acc) d))\n"
+                sfx))
+         (sw-air
+           (cat pfx "  (block sw_b () (= (kz val) (h.const (i 0)) (facts fix)) (switch xb (0 ex) (8 (h kz x acc)) (default d)))\n" sfx))
+         (f0a (car (xa-air-mod-funcs (cdr (xa-air-parse-str dir-air)))))
+         (f1a (xa-air-opt-r24-fsm-split-fn f0a))
+         (m1a (list 'air-mod "m" nil (list f1a) nil))
+         (f0b (car (xa-air-mod-funcs (cdr (xa-air-parse-str sw-air)))))
+         (f1b (xa-air-opt-r24-fsm-split-fn f0b))
+         (m1b (list 'air-mod "m" nil (list f1b) nil)))
+    (and (car (xa-air-verify-mod-opts m1a nil))
+         (fx< (string-find (xa-air-print-mod m1a) "_r24_" 0) 0)
+         (car (xa-air-verify-mod-opts m1b nil))
+         (fx< (string-find (xa-air-print-mod m1b) "_r24_" 0) 0))))
+
+;; Build `n` repeated `(21)` MIR suffix instructions for bounded-prefix matcher regression tests.
+(def- xa-be-x64-st-mk-rets ((n i64) acc)
+  (if (fx<= n 0) acc (xa-be-x64-st-mk-rets (fx- n 1) (cons '(21) acc))))
+
+;; Verify bounded O(K) prefix checks in `xa-list-has-n-p`, `xa-be-x64-lcf-match-cld`, and `xa-be-x64-pp-lc-fma`.
+(def- xa-be-x64-st-lcf-bounded-ok () -> bool
+  (let* ((rets (xa-be-x64-st-mk-rets 512 nil))
+         (ir (cons '(0 "f") (cons '(0 ".Lh") (cons '(37 0 1) (cons '(43 6 0 1 0) (cons '(5 "e" ".Lh") rets)))))))
+    (and (xa-list-has-n-p nil 0)
+         (not (xa-list-has-n-p nil 1))
+         (xa-list-has-n-p '(1 2 3) 3)
+         (not (xa-list-has-n-p '(1 2 3) 4))
+         (null (xa-be-x64-lcf-match-cld rets))
+         (equal (xa-be-x64-pp-lc-fma ir t nil) ir))))
+
+;; Verify `xa-be-x64-crf-nogc-fn-p` preserves non-leaf frames on `-O1` (no `loop-opt` attr) and enables on `-O2`.
+(def- xa-be-x64-st-crf-o1-ok () -> bool
+  (let* ((o1-air
+           (cat "(air-module m\n"
+                "  (func f_o1 ((x i64)) -> (i64) (attrs (effects read) (caps))\n"
+                "    (block b0 ((x i64)) (ret x)))\n"
+                "  (func f_o2 ((x i64)) -> (i64) (attrs (effects read) (caps) loop-opt)\n"
+                "    (block b0 ((x i64)) (ret x))))\n"))
+         (fns (xa-air-mod-funcs (cdr (xa-air-parse-str o1-air))))
+         (f-o1 (nth 0 fns))
+         (f-o2 (nth 1 fns))
+         (ir-call '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3) (1 3 7) (9 "xfn_cal")
+                    (23 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
+         (saves (list (cons -16 3))))
+    (and (not (xa-be-x64-crf-nogc-fn-p f-o1))
+         (xa-be-x64-crf-nogc-fn-p f-o2)
+         (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-call f-o1 saves 8 nil))
+         (xa-be-x64-crf-self-nogc-ok-ex-p ir-call f-o2 saves 8 nil))))
+
+;; Verify x86-64 v.pack, R24 switch exits (short and deep) & backedges, R18RF joins, LCF bounds, CRF -O1 gate, and tail sharing.
+(def xa-be-x64-vpack-r24-r18rf-selftest () -> bool
+  (let* ((sw-txt "(air-module m (func sw_eidx ((x i64)) -> (i64) (attrs loop-opt) (block b0 ((x i64)) (switch x (0 a1) (default (m (i 30))))) (block a1 () (jump (m (i 10)))) (block m ((v i64)) (= (c b1) (l.ge v (i 0))) (= (r i64) (l.select c v (i 99))) (ret r))))")
+         (sw-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sw-txt)))))
+         (sw-blks (xa-air-fn-blocks sw-fn))
+         (sw-eidx (xa-air-r18rf-build-eidx sw-blks 0 (vec-len sw-blks) (map) (map)))
+         (sw-opt (xa-air-print-mod (list 'air-mod "m" nil (list (xa-air-opt-r18-range-fold-fn sw-fn)) nil)))
+         (dag-txt "(air-module m (func dag_bp ((c b1)) -> (i64) (attrs loop-opt) (block b0 ((c b1)) (br c a1 a2)) (block a1 () (jump (m (i 10)))) (block a2 () (jump (m (i 20)))) (block m ((v i64)) (= (g b1) (l.ge v (i 0))) (= (r i64) (l.select g (i 7) (i 9))) (ret r))))")
+         (dag-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str dag-txt)))))
+         (dag-opt (xa-air-print-mod (list 'air-mod "m" nil (list (xa-air-opt-r18-range-fold-fn dag-fn)) nil)))
+         (ir-t '((0 "f") (10 0 1) (5 "e" ".La:.Lb") (7 ".Lc") (10 0 1) (5 "e" ".La") (7 ".Lb:.Lc")
+                 (0 ".La:.Lb") (4 0 1) (21) (0 ".La") (4 0 2) (21) (0 ".Lc") (4 0 3) (21) (0 ".Lb:.Lc") (4 0 4) (21)))
+         (ir-t2 (car (xa-be-x64-share-epilogues ir-t (xa-cmod-new) t))))
+    (and (xa-be-x64-st-vpack-i64-ok)
+         (xa-be-x64-st-r24-sw-ok 0)
+         (xa-be-x64-st-r24-sw-ok 66)
+         (xa-be-x64-st-r24-backedge-ok)
+         (xa-be-x64-st-lcf-bounded-ok)
+         (xa-be-x64-st-crf-o1-ok)
+         (not (has (cdr sw-eidx) 0))
+         (fx< (string-find sw-opt "l.ge" 0) 0)
+         (fx< (string-find dag-opt "l.ge" 0) 0)
+         (equal ir-t2 ir-t))))

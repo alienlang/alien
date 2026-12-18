@@ -1734,12 +1734,19 @@
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "scalar" val-ty "v.broadcast lane")))
       ((or (equal op "v.pack") (equal op "v.packh"))
        (let* ((t0 (xav-air-opnd-ty (xav-air-nth-opnd rem 0) val-ty))
-              (t1 (xav-air-opnd-ty (xav-air-nth-opnd rem 1) val-ty)))
+              (t1 (xav-air-opnd-ty (xav-air-nth-opnd rem 1) val-ty))
+              (i32v (and (stringp mty) (or (equal mty "vec:i32:4") (equal mty "vec:i32:8")))))
          (cond
-           ((not (and (stringp mty) (or (equal mty "vec:f64:2") (and (equal op "v.pack") (equal mty "vec:f64:4")))))
-            (cat op " needs a leading (type (vec f64 2|4))"))
+           ((not (and (stringp mty)
+                      (or (equal mty "vec:f64:2") i32v
+                          (and (equal op "v.pack") (equal mty "vec:f64:4")))))
+            (cat op " needs a leading (type (vec f64 2|4) or (vec i32 4|8))"))
            ((not (and (pairp dsts) (null (cdr dsts)) (equal d0 mty)))
             (cat op " needs one destination matching its (type T)"))
+           (i32v
+            (if (or (and (equal t0 mty) (equal t1 mty))
+                    (and (equal op "v.pack") (equal t0 "i64") (equal t1 "i64"))) nil
+              (cat op " requires two operands matching its (vec i32 4|8) type")))
            ((or (equal op "v.packh") (equal mty "vec:f64:4"))
             (if (and (equal t0 "vec:f64:2") (equal t1 "vec:f64:2")) nil
               (cat op " requires two (vec f64 2) operands")))

@@ -185,7 +185,7 @@
     (t (xa-obj-elf-blist-str-loop (cdr bs) (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
 
 ;; Stream a byte-integer vector directly into a flat string in bounded 4 KiB blocks without building a byte list.
-(def- xa-obj-elf-vec-str-loop (v i n blk nblk done)
+(def- xa-obj-elf-vec-str-loop ((v vec) i n blk nblk done)
   (cond
     ((fx>= i n) (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done)))
     ((fx>= nblk 1024) (xa-obj-elf-vec-str-loop v i n nil 0 (xa-obj-elf-close-blk blk done)))

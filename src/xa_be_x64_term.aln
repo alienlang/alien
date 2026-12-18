@@ -535,7 +535,7 @@
 
 ;; Lower a dense integer `switch` into an O(1) bounds-checked jump table (handling fixnum tag check/untag
 ;; for val scrutinees, indirect `jmp r11`, direct copy-free targets, and safe temp restoration).
-(def xa-be-x64-emit-switch-jtbl (src-bid info next-bid air-fn ctx st)
+(def- xa-be-x64-emit-switch-jtbl (src-bid info next-bid air-fn ctx st)
   (let* ((op-scrut (nth 0 info))
          (scrut-val-p (nth 1 info))
          (mn (nth 2 info))
@@ -1776,7 +1776,7 @@
 
 ;; Fuse adjacent `(l.mul a b)` and `(l.umulh|l.mulh a b)` (in either instruction or operand order) into one widening
 ;; `mul`/`imul` instruction producing both low (rax) and high (rdx) 64-bit products; returns updated state or nil.
-(def xa-be-x64-try-mul-mulh (ins0 ins1 ctx st)
+(def- xa-be-x64-try-mul-mulh (ins0 ins1 ctx st)
   (let* ((op0-raw (xa-air-inst-op ins0))
          (op0 (if (stringp op0-raw) op0-raw (str op0-raw)))
          (op1-raw (xa-air-inst-op ins1))
@@ -1813,25 +1813,30 @@
                   (let ((mul-op (if (equal (if fwd-p op1 op0) "l.umulh") 63 64)))
                     (xa-be-x64-emit-mul-wide mul-op x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st)))))))))))
 
-;; Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
-;; 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
-(def- xa-be-x64-try-trunc-store (ins ins1 ctx st)
+;; Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store|l.storex (type T) ... (var t))` (non-volatile only) when `t` has
+;; 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by store address materialization).
+(def- xa-be-x64-try-trunc-store (ins ins1 air-fn ctx st)
   (let* ((op0 (str (xa-air-inst-op ins)))
-         (op1 (str (xa-air-inst-op ins1))))
-    (if (not (and (equal op0 "l.trunc") (equal op1 "l.store")))
+         (op1 (str (xa-air-inst-op ins1)))
+         (is-st (equal op1 "l.store"))
+         (is-sx (and (not is-st) (equal op1 "l.storex") (xa-air-opt-loop-enabled-p air-fn))))
+    (if (not (and (equal op0 "l.trunc") (or is-st is-sx)))
       nil
       (let* ((d0s (xa-air-inst-dsts ins))
              (a0 (xa-air-inst-args ins))
-             (a1 (xa-air-inst-args ins1)))
-        (if (not (and (pairp d0s) (null (cdr d0s)) (pairp a0) (pairp (cdr a0))
-                      (eq (xa-air-v-op-tag (car a0)) 'imm-type) (pairp a1) (pairp (cdr a1)) (pairp (cddr a1))
-                      (pairp (cdr (cddr a1))) (eq (xa-air-v-op-tag (car a1)) 'imm-type)))
+             (a1 (xa-air-inst-args ins1))
+             (na1 (xa-list-len a1)))
+        (if (not (and (pairp d0s) (null (cdr d0s)) (fx= (xa-list-len a0) 2)
+                      (eq (xa-air-v-op-tag (car a0)) 'imm-type)
+                      (if is-st (fx= na1 4) (or (fx= na1 5) (fx= na1 6)))
+                      (eq (xa-air-v-op-tag (car a1)) 'imm-type)))
           nil
           (let* ((tn (xa-air-v-dst-name (car d0s)))
                  (tty (str (xa-air-v-op-arg1 (car a0))))
                  (src (nth 1 a0))
                  (sty (str (xa-air-v-op-arg1 (car a1))))
-                 (base (nth 1 a1)) (off (nth 2 a1)) (val (nth 3 a1))
+                 (base (nth 1 a1)) (idx (nth 2 a1))
+                 (val (if is-st (nth 3 a1) (nth (fx- na1 1) a1)))
                  (uc (xa-be-x64-use-cnt (at ctx 8) tn))
                  (sg (if (eq (xa-air-v-op-tag src) 'var)
                        (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 src) (at ctx 2) (at ctx 3) (at ctx 4)))
@@ -1839,9 +1844,33 @@
             (if (and (equal tty sty) (or (equal tty "i8") (equal tty "i16") (equal tty "i32")) (fx>= sg 0)
                      (not (fx= sg 11)) (fx= uc 1) (eq (xa-air-v-op-tag val) 'var) (equal (xa-air-v-op-arg1 val) tn)
                      (not (and (eq (xa-air-v-op-tag base) 'var) (equal (xa-air-v-op-arg1 base) tn)))
-                     (not (and (eq (xa-air-v-op-tag off) 'var) (equal (xa-air-v-op-arg1 off) tn))))
-              (xa-be-x64-emit-store (list (car a1) base off src) nil (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
+                     (not (and (eq (xa-air-v-op-tag idx) 'var) (equal (xa-air-v-op-arg1 idx) tn))))
+              (if is-st
+                (xa-be-x64-emit-store (list (car a1) base idx src) nil (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
+                (let ((na (if (fx= na1 5) (list (car a1) base idx (nth 3 a1) src)
+                            (list (car a1) base idx (nth 3 a1) (nth 4 a1) src))))
+                  (xa-be-x64-emit-storex na (at ctx 0) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)))
               nil)))))))
+
+;; Fuse `g = l.uge x K; d = l.sub x K; r = l.select g d 0` into `sub K` + `cmovb 0` (even when `d` has multiple uses).
+(def- xa-be-x64-try-sat-sub (insts (i i64) (n i64) ctx st)
+  (if (fx>= (fx+ i 2) n) nil
+    (let* ((i0 (xa-air-v-inst-at insts i)) (i1 (xa-air-v-inst-at insts (fx+ i 1))) (i2 (xa-air-v-inst-at insts (fx+ i 2))))
+      (if (not (and (equal (xa-r23-op i0) "l.uge") (equal (xa-r23-op i1) "l.sub") (equal (xa-r23-op i2) "l.select"))) nil
+        (let* ((a0 (xa-air-inst-args i0)) (a2 (xa-air-inst-args i2))
+               (d0 (xa-air-inst-dsts i0)) (d1 (xa-air-inst-dsts i1)) (d2 (xa-air-inst-dsts i2))
+               (k (if (xa-r23-2p a0) (xa-r23-i (cadr a0)) nil)))
+          (if (not (and (numberp k) (fx> k 0) (fx<= k 2147483647) (equal (xa-air-inst-args i1) a0)
+                        (pairp d0) (null (cdr d0)) (pairp d1) (null (cdr d1)) (pairp d2) (null (cdr d2))
+                        (equal (str (nth 1 (car d1))) "i64") (equal (str (nth 1 (car d2))) "i64")
+                        (fx= (xa-list-len a2) 3) (equal (car a2) (list 'var (car (car d0)))) (equal (cadr a2) (list 'var (car (car d1))))
+                        (equal (nth 2 a2) '(imm-i 0)) (fx= (xa-be-x64-use-cnt (at ctx 8) (car (car d0))) 1))) nil
+            (let* ((c2 (at ctx 2)) (c3 (at ctx 3)) (c4 (at ctx 4)) (dg (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (car (car d2)) c2 c3 c4)))
+                   (d1-xl (if (fx= (xa-be-x64-use-cnt (at ctx 8) (car (car d1))) 1) nil (xa-be-x64-vreg-loc (car (car d1)) c2 c3 c4))))
+              (if (or (fx< dg 0) (fx= dg 11)) nil
+                (let* ((st1 (->> st (xa-be-x64-load-op-gpr (car a0) dg c2 c3 c4 nil (at ctx 1)) (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 12 dg k))))
+                       (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl dg st1))))
+                  (xa-be-x64-emit (list 76 "b" dg 11) st2))))))))))
 
 ;; Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 ;; Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
@@ -1864,7 +1893,7 @@
            (rot (if (and has-next (fx= c0 108) (fx= c2 115)) (xa-be-x64-try-rotate insts i n air-fn ctx st) nil))
            (adc (if (and has-next (fx= c0 108) (fx= c2 97) (equal opstr "l.add.c")) (xa-be-x64-try-addc-adc insts i n ctx st) nil))
            (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil))
-           (ts-st (if (and has-next (fx= c0 108) (fx= c2 116)) (xa-be-x64-try-trunc-store ins ins1 ctx st) nil)))
+           (ts-st (if (and has-next (fx= c0 108) (fx= c2 116)) (xa-be-x64-try-trunc-store ins ins1 air-fn ctx st) nil)))
       (cond
         ((eq rmw 'skip) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st))
         ((not (null rmw)) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx (xa-be-x64-emit-rmw rmw ctx st)))
@@ -1890,25 +1919,34 @@
                         nil)))
            (if (not (null mm-st))
              (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx mm-st)
-             (let ((cs-st (if (and has-next (fx= c0 108)
-                                   (or (fx= c2 101) (fx= c2 110) (fx= c2 108) (fx= c2 103) (fx= c2 117)))
-                            (xa-be-x64-try-cmp-select ins ins1 ctx st)
-                            nil)))
-               (if (not (null cs-st))
-                 (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx cs-st)
-                 (let* ((shl-p (and (fx= c2 115) (equal opstr "l.shl")))
-                        (sam (cond
-                               ((and has-next (fx= c0 108) (or shl-p (and (fx= c2 97) (equal opstr "l.add")) (and (fx= c2 112) (equal opstr "l.ptr.add")))) (xa-be-x64-try-shl-add-mem insts i n air-fn ctx st ins shl-p))
-                               ((and has-next (fx= c0 108) (fx= c2 97) (equal opstr "l.alloca")) (xa-be-x64-try-fpx-alloca-call insts i n bstart air-fn ctx st))
-                               ((and has-next (fx= c0 99) (equal opstr "call.rt")) (xa-be-x64-try-fpx-scratch-call insts i n bstart air-fn ctx st))
-                               (t nil))))
-                   (if (not (null sam))
-                     (xa-be-x64-lower-blk-insts insts (fx+ i (car sam)) n bstart air-fn ctx (cdr sam))
-                     (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
-                            (st1 (if (and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
-                                   (xa-be-x64-lower-fma-op ins opstr ctx st)
-                                   (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
-                       (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))
+             (let ((ss-st (if (and has-next (fx= c0 108) (fx= c2 117))
+                            (xa-be-x64-try-sat-sub insts i n ctx st) nil)))
+               (if (not (null ss-st))
+                 (xa-be-x64-lower-blk-insts insts (fx+ i 3) n bstart air-fn ctx ss-st)
+                 (let ((cs-st (if (and has-next (fx= c0 108)
+                                       (or (fx= c2 101) (fx= c2 110) (fx= c2 108) (fx= c2 103) (fx= c2 117)))
+                                (xa-be-x64-try-cmp-select ins ins1 ctx st)
+                                nil)))
+                   (if (not (null cs-st))
+                     (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx cs-st)
+                     (let* ((shl-p (and (fx= c2 115) (equal opstr "l.shl")))
+                            (sam (cond
+                                   ((and has-next (fx= c0 108)
+                                         (or shl-p (and (fx= c2 97) (equal opstr "l.add"))
+                                             (and (fx= c2 112) (equal opstr "l.ptr.add"))))
+                                    (xa-be-x64-try-shl-add-mem insts i n air-fn ctx st ins shl-p))
+                                   ((and has-next (fx= c0 108) (fx= c2 97) (equal opstr "l.alloca"))
+                                    (xa-be-x64-try-fpx-alloca-call insts i n bstart air-fn ctx st))
+                                   ((and has-next (fx= c0 99) (equal opstr "call.rt"))
+                                    (xa-be-x64-try-fpx-scratch-call insts i n bstart air-fn ctx st))
+                                   (t nil))))
+                       (if (not (null sam))
+                         (xa-be-x64-lower-blk-insts insts (fx+ i (car sam)) n bstart air-fn ctx (cdr sam))
+                         (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
+                                (st1 (if (and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
+                                       (xa-be-x64-lower-fma-op ins opstr ctx st)
+                                       (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
+                           (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))))
 
 ;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
 ;; one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
@@ -2269,8 +2307,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 389) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..389 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 391) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..391 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2368,9 +2406,12 @@
     (388 (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 4) (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins))
                   (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (xa-be-x64-i32-fits (nth 3 ins)))
            errs (cons (cat "invalid cmp-rm operand at #" (str idx)) errs)))
-    ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 171 288 291 294 306 309 326 339 342 344 373)
+    ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 171 288 291 294 306 309 326 339 342 344 373 391)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))) errs
        (cons (cat "invalid mem load operand at #" (str idx)) errs)))
+    (390 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins))
+                  (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins))) errs
+       (cons (cat "invalid cmp-mi32 operand at #" (str idx)) errs)))
     ((3 39 72 73 74 96 98 115 136 144 107 122 128 151 292 307 327 340)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins))) errs
        (cons (cat "invalid mem store operand at #" (str idx)) errs)))
@@ -2448,9 +2489,9 @@
   (if (not (pairp ins))
     nil
     (case (car ins)
-      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171 291 294 306 309 326 339 342 344 373 388)
+      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171 291 294 306 309 326 339 342 344 373 388 391)
        (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
-      ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151 292 307 327 340)
+      ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151 292 307 327 340 390)
        (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)))
       (148 (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (fx< (nth 5 ins) 0)))
       ((40 42 44 187 196 197 210 120 246 247)
@@ -2917,5 +2958,5 @@
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78) t)
       (else nil))
     (case op
-      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386) t)
+      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391) t)
       (else nil))))

@@ -406,7 +406,7 @@
                (xa-be-x64-lv-prep-blks (cdr blks-list) lbl-to-bid call-arity-m ret-mask
                  (cons (vec (vec-ref b 0) (vec-ref b 1) rev-insts ft-p (fxand uk 131071) (fxshr uk 17) 0 0) acc))))))))))
 ;; Apply the precomputed straight-line transfer after the terminator or the last internal edge.
-(def- xa-be-x64-lv-block-in (blk tail-in) (fxor (vec-ref blk 4) (fxand tail-in (fxxor 131071 (vec-ref blk 5)))))
+(def- xa-be-x64-lv-block-in ((blk vec) tail-in) (fxor (vec-ref blk 4) (fxand tail-in (fxxor 131071 (vec-ref blk 5)))))
 ;; Apply each cached conditional edge, threading ownership back to the descending block sweep.
 (def- xa-be-x64-lv-sweep-jcc (blks i nb (live-in !i64-vec) iter chg segs live)
   (if (null segs)
@@ -1180,7 +1180,7 @@
 ;; Setcc-after-movzx-rb peephole: when the current `setcc r` is followed by a `movzx r, r` and a test/jcc on r,
 ;; collapse into a direct `jcc` (materializing fallthrough constant 0/1 after `jcc` when `r` is dead at target for
 ;; macro-fusion, or propagating through a subsequent `cmov`).
-(def xa-be-x64-lv-rw-setcc (ins rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-rw-setcc (ins rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (if (and (fx= (car o0) 141) (fx= (nth 1 o0) (nth 2 ins)))
     (let ((r (nth 2 ins)))
       (cond
@@ -1337,7 +1337,7 @@
 
 ;; Rewrite from the last block to the first, prepending each rewritten body once.
 ;; Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
-(def- xa-be-x64-lv-emit-blks (blks i nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m local-slot-m acc)
+(def- xa-be-x64-lv-emit-blks ((blks vec) i nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m local-slot-m acc)
   (if (fx< i 0)
     acc
     (let* ((blk (vec-ref blks i))
@@ -1505,7 +1505,7 @@
              ir1
              (let ((sc (xa-be-x64-crf-scan ir1 (xa-be-x64-crf-lbls ir1 (map)) nil nil nil nil 0)))
                (if (or (null sc) (and (not raw-ok) (or (nth 1 sc) (nth 2 sc) (nth 3 sc))
-                                      (not (and sysv-self-ok-p (not is-rt-fn) (xa-be-x64-crf-self-nogc-ok-p ir1 (nth 0 sc) (nth 4 sc) (nth 3 sc))))))
+                                      (not (and sysv-self-ok-p (not is-rt-fn) (xa-be-x64-crf-self-nogc-ok-ex-p ir1 air-fn (nth 0 sc) (nth 4 sc) (nth 3 sc))))))
                  (if raw-ok (xa-be-x64-framed-raw-opt (xa-be-x64-trim-framed-cs ir1) (not is-rt-fn)) ir1)
                  (let* ((saves (nth 0 sc)) (has-ret-call (nth 1 sc)) (has-trap-call (nth 2 sc))
                         (has-trap-jmp (nth 3 sc)) (used-cs (nth 4 sc))

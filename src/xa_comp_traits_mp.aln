@@ -100,7 +100,7 @@
 ;;; ---- trait declarations ------------------------------------------------------
 
 ;; Validates the type parameter list of a multi-parameter trait header into lowercase names.
-(def xa-trmp-chk-tparams (xs disp seen acc)
+(def- xa-trmp-chk-tparams (xs disp seen acc)
   (cond
     ((null xs) (reverse acc))
     ((null (pairp xs)) (error (cat "Trait error: malformed header of trait " disp)))
@@ -1034,7 +1034,7 @@
     (error (cat "Type error: constraint " (cat (xa-trmp-con-show tdisp tys) (cat " is not entailed in " (xa-trmp-cur-fn tps)))))))
 ;; Tests whether a constraint `(tlow tys ...)` holds inside a template: in scope, closed and implemented, or
 ;; matched by a parameterized impl of a Wave-T15 trait whose element constraints hold in turn (bounded depth).
-(def xa-trmp-entailed-p (tlow tys tps ctx d)
+(def- xa-trmp-entailed-p (tlow tys tps ctx d)
   (let ((h (xa-avl-get " ?cons" tps))
         (trec (xa-trmp-trec tlow ctx)))
     (cond
@@ -1700,7 +1700,7 @@
       (xa-trmp-inh-defs-rev (cdr fs) forms
         (if (null tf) add-rev (xa-rev-prepend (xa-trmp-inh-stubs f h tf) add-rev))))))
 ;; Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
-(def xa-trmp-inh-defs (fs forms acc)
+(def- xa-trmp-inh-defs (fs forms acc)
   (let ((add-rev (xa-trmp-inh-defs-rev fs forms nil)))
     (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 ;; The `(trait ...)` form of a unit declaring a trait, or nil.

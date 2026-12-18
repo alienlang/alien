@@ -118,7 +118,7 @@
 ;; trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
 ;; prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
 ;; dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
-(def xa-trdyn-nom-name (tlow binds)
+(def- xa-trdyn-nom-name (tlow binds)
   (if (xa-trdyn-plain-trait-p tlow)
     (cat " dyn:" (cat tlow (xa-trdyn-binds-key binds)))
     (cat " dyn:|" (cat (xa-tr-klen tlow) (xa-trdyn-binds-key binds)))))
@@ -190,7 +190,7 @@
     (xa-trdyn-chk-supers (cdr (xa-trmp-super-names-close (list tlow) ctx)) tdisp binds ctx d)))
 
 ;; O4: every supertrait, transitively, is object safe (and takes no effect parameters of its own this wave).
-(def xa-trdyn-chk-supers (ss tdisp binds ctx d)
+(def- xa-trdyn-chk-supers (ss tdisp binds ctx d)
   (cond
     ((null ss) t)
     ((or (> d (xa-tr-super-cap)) (pairp (xa-tref-trec-eps (xa-trmp-trec (car ss) ctx))))
@@ -543,7 +543,7 @@
 
 ;; Fails on a quoted dyn struct tag written in source (`'|__struct_ dyn:t|`): dyn values are built only by
 ;; pack-dyn, whose lowering Pass B emits after this check; source naming a generated thunk or stub fails too.
-(def xa-trdyn-chk-forge (stk)
+(def- xa-trdyn-chk-forge (stk)
   (cond
     ((null stk) t)
     ((pairp (car stk)) (xa-trdyn-chk-forge (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
@@ -1064,7 +1064,7 @@
   (if (null sets) acc (xa-trdyn-show-sets (cdr sets) (cat acc (cat " " (xa-tref-show (car sets)))))))
 
 ;; Tests whether an inferred receiver type is unusable for packing: unknown, `any`, open or itself dyn.
-(def xa-trdyn-bad-recv-p (c tps)
+(def- xa-trdyn-bad-recv-p (c tps)
   (or (null c) (equal (xa-tr-ty-key c) "any") (not (null (xa-trdyn-ty-name c))) (xa-tr-ty-open-p c tps)))
 
 ;; Variance check of a pack's effect arguments against the receiver's instance effects (Section 4.4).
@@ -1125,7 +1125,7 @@
 ;; join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
 ;; receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
 ;; `(name . state)`.
-(def xa-trdyn-thunk (ent c dt nm binds ctx st)
+(def- xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
          (_c (if (null comp)
                (error (cat "Type error: type " (cat (xa-tr-ty-show (xa-trdyn-unmark c))
@@ -1194,7 +1194,7 @@
 ;; trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
 ;; impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
 ;; mentions them).
-(def xa-trdyn-erasable-p (c binds tlow tps ctx)
+(def- xa-trdyn-erasable-p (c binds tlow tps ctx)
   (and c (null binds) (null (xa-tr-abs-p tps)) (pairp c) (xa-asm-proper-list-p c) (xa-tr-ty-open-p c tps)
     (not (null (xa-tr-ty-head c)))
     (xa-trdyn-free-impls-p (cons tlow (xa-tr-all-supers tlow ctx)) (xa-tr-ty-head c) ctx)))
@@ -1374,7 +1374,7 @@
       st)))
 
 ;; Checker raw-type evaluation of a quoted type.
-(def- xa-trdyn-raw (rawt state)
+(def- xa-trdyn-raw (rawt (state vec))
   (xa-gtyp-raw-eval rawt (vec-ref state 7) (vec-ref state 3) nil))
 
 ;; Types a dyn marker in the generic checker (Section 4.5): the receiver of a pack is checked against `C` like
@@ -1426,7 +1426,7 @@
 ;; definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
 ;; of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
 ;; (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
-(def xa-trdyn-null-ok-p (rhs ct dt env state)
+(def- xa-trdyn-null-ok-p (rhs ct dt env state)
   (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
     (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
       (null (xa-avl-get (str (car rhs)) (car env)))

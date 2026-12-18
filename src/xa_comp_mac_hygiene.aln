@@ -279,7 +279,7 @@
         (xa-mod-prescan-mod-exptyps (cdr forms) acc)))))
 
 ;; Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
-(def- xa-mod-scan-imp-opts (opts hasas hasonly onlyset)
+(def xa-mod-scan-imp-opts (opts hasas hasonly onlyset)
   (if (null (pairp opts))
     (list hasas hasonly onlyset)
     (let ((kw (car opts)))
@@ -326,7 +326,7 @@
 
 ;; Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
 ;; nested modules and a `/` in a definition, type, trait, variant or field name.
-(def xa-mod-scan-body (body mname exps defmap typmap adtset field-decls mod-exptyps)
+(def- xa-mod-scan-body (body mname exps defmap typmap adtset field-decls mod-exptyps)
   (if (null body)
     (list (reverse exps) defmap typmap adtset)
     (let ((f (car body)))
@@ -544,7 +544,7 @@
             (xa-mod-bind-unqual-keys (cdr keys) tname curmod localdefs (xa-avl-put k (cons tname nq) unqual) macset partial)))))))
 
 ;; Parses `:as <alias>` and `:only (...)` options on a deferred Phase-1 sibling `(import ...)` without validating export membership yet.
-(def xa-mod-parse-deferred-imp-opts (opts tname alias hasonly)
+(def- xa-mod-parse-deferred-imp-opts (opts tname alias hasonly)
   (if (null opts)
     alias
     (let ((kw (car opts)))
@@ -797,7 +797,7 @@
 
 ;; True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
 ;; `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
-(def xa-mod-ctr-type-p (texpr env)
+(def- xa-mod-ctr-type-p (texpr env)
   (and (or (not (null (xa-ref-ctr-parts texpr nil))) (not (null (xa-ref-comp-kind texpr nil))))
        (null (xa-mod-type-arity (car texpr) env))))
 
@@ -848,7 +848,7 @@
 ;; function's qualified symbol while a parameter or local of the same name stays the local (an empty scope rewrote
 ;; `(def f ((lim i64) (y (i64 p (< p lim))))) ...)` to read the helper `m/lim`). A spec-shaped annotation that is not
 ;; a refinement (a type application) is qualified as a plain type, exactly as before.
-(def xa-mod-rw-rtype (texpr tpset env lex)
+(def- xa-mod-rw-rtype (texpr tpset env lex)
   (if (equal (xa-mod-rspec-kind texpr tpset env) 2)
     (cons (xa-mod-rw-type-eval (car texpr) tpset env nil)
       (cons (nth 1 texpr) (xa-mod-rw-exprs (cdr (cdr texpr)) (xa-avl-put (xa-ref-low (nth 1 texpr)) t lex) env)))
@@ -860,7 +860,7 @@
 ;; A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
 ;; read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
 ;; into a type application that qualified the binder or left the module helper unbound.
-(def xa-mod-rspec-kind (texpr tpset env)
+(def- xa-mod-rspec-kind (texpr tpset env)
   (let ((ar (xa-mod-type-arity (car texpr) env))
         (top (xa-nth-safe 12 env)))
     (if (and (numberp ar) (> ar 0))
@@ -896,7 +896,7 @@
 ;; item after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xa-mtp-hole-items`): read as
 ;; plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`, a parameter, typed `let` or record field
 ;; `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
-(def xa-mtp-rtype (texpr tpset mlex env sc)
+(def- xa-mtp-rtype (texpr tpset mlex env sc)
   (cond
     ((and (pairp texpr) (xa-asm-proper-list-p texpr) (xa-mtp-hole-p (car texpr)) (xa-mtp-no-hole-tail-p (cdr texpr)))
      (cons (xa-mtp-hole (car texpr) mlex env) (xa-mtp-hole-items (cdr texpr) tpset mlex env sc nil)))
@@ -914,7 +914,7 @@
 ;; Rewrites the items after a hole head `(,ty X ...)`: a keyword-headed `(:k T)` / `(:k :opt T)` record field item as
 ;; `xa-mtp-rec-items` rewrites one (`,ty` may be `record`), any other item through `xa-mtp-rtype` under template scope
 ;; `sc`.
-(def xa-mtp-hole-items (items tpset mlex env sc acc)
+(def- xa-mtp-hole-items (items tpset mlex env sc acc)
   (if (null (pairp items))
     (reverse acc)
     (let ((a (car items)))
@@ -927,7 +927,7 @@
 ;; Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
 ;; template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain
 ;; template type, as before.
-(def xa-mtp-rec-items (items tpset mlex env sc acc)
+(def- xa-mtp-rec-items (items tpset mlex env sc acc)
   (if (null (pairp items))
     (reverse acc)
     (let* ((a (car items))
@@ -1102,7 +1102,7 @@
 ;; malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
 ;; The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
 ;; left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
-(def xa-mod-rw-bnd-pair (b lex tpset env)
+(def- xa-mod-rw-bnd-pair (b lex tpset env)
   (if (pairp b)
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
@@ -1321,7 +1321,7 @@
           (t (xa-mfl-list (cdr cl) fl rvfl (xa-mtp-pat-syms (list (car cl)) lex) fv acc)))))))
 
 ;; Adds one bare or typed binder `(x T)` into `lex`, skipping `_` and `&rest`.
-(def- xa-mfl-bind-sym (p lex)
+(def xa-mfl-bind-sym (p lex)
   (let ((s (if (pairp p) (car p) p)))
     (if (and (symbolp s) (not (null s)))
       (let ((sn (string-downcase (str s))))
@@ -1329,7 +1329,7 @@
       lex)))
 
 ;; Adds parameter names (bare symbols, typed `(name T)` pairs, or dotted rest tails) into `lex`.
-(def- xa-mfl-add-params (ps lex)
+(def xa-mfl-add-params (ps lex)
   (cond
     ((null ps) lex)
     ((symbolp ps) (xa-mfl-bind-sym ps lex))
@@ -1337,7 +1337,7 @@
     (t (xa-mfl-add-params (cdr ps) (xa-mfl-bind-sym (car ps) lex)))))
 
 ;; Adds `let`/`let*`/`par-let` binding variable names into `lex`.
-(def- xa-mfl-add-bnds (bnds lex)
+(def xa-mfl-add-bnds (bnds lex)
   (if (null (pairp bnds))
     lex
     (let ((b (car bnds)))
@@ -1393,7 +1393,7 @@
            (xa-mfl-sub (car args) (and fl (xa-mfl-name-in-p s fv)) rvfl lex fv acc)))))))
 
 ;; Pushes every element of a sub-pattern list (including an improper dotted tail, stopping at an unquote hole) onto `stk`.
-(def- xa-mfl-push-pat-list (xs stk)
+(def xa-mfl-push-pat-list (xs stk)
   (cond
     ((null xs) stk)
     ((xa-mtp-hole-p xs) stk)
@@ -1940,7 +1940,7 @@
     (xa-mtp-params-scope (cdr ps) (xa-mtp-bind (car ps) sc))))
 
 ;; Rewrites parameter type annotations and refinements using the full parameter scope for predicates.
-(def xa-mtp-params-loop (ps sc mlex env tpset acc)
+(def- xa-mtp-params-loop (ps sc mlex env tpset acc)
   (cond
     ((null ps) (reverse acc))
     ((null (pairp ps)) (xa-obj-wasm-bs acc ps))
@@ -2028,7 +2028,7 @@
 ;; `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
 ;; (`xa-mod-ret-result-p`). Nor is a container whose element types reach a spec (`xa-mod-ctr-spec-p`), even when the spec
 ;; reads `result`: as a predicate, `-> (vec (i64 p (> p (len result))))` had its binder `p` qualified like a helper.
-(def xa-mtp-ret-refined-p (rawret env tpset)
+(def- xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
          (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
@@ -2057,7 +2057,7 @@
 ;; type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
 ;; union of types), a builtin or `!` unique type name, `record`, a keyword (a `(:k T)` field item of `,ty` = `record`),
 ;; a quoted singleton, a type parameter, or a type the module sees.
-(def xa-mtp-type-call-p (p0 env tpset)
+(def- xa-mtp-type-call-p (p0 env tpset)
   (let ((h (car p0)))
     (or (null (symbolp h)) (null h)
       (xa-ret-pred-head-sym-p h)
@@ -2074,7 +2074,7 @@
 ;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
 ;; does every type after a hole head, `(,ty T ...)` (`xa-mtp-rtype`), which `,ty` may make the `(? T)`, `(values T ...)`
 ;; or `(record ...)` wrapper a spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
-(def xa-mtp-ret (rawret sc mlex env tpset)
+(def- xa-mtp-ret (rawret sc mlex env tpset)
   (let ((two (and (pairp rawret) (xa-asm-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))))
         (rsc (xa-avl-put "result" t sc)))
     (cond
@@ -2238,7 +2238,7 @@
 
 ;; Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)`,
 ;; `(: pat T)`, and `(:k :opt pat [dflt])`) except constructor heads, quoted data, `_`, `t`, and `nil`.
-(def- xa-mtp-pat-syms (stk sc)
+(def xa-mtp-pat-syms (stk sc)
   (cond
     ((null stk) sc)
     ((symbolp (car stk))
@@ -2796,7 +2796,7 @@
 
 ;; Qualifies one `(x T [pred])` parameter's type and refinement predicate, keeping any other shape verbatim (`(x)`,
 ;; `(x . T)`, extra elements, a dotted tail) so the post-expansion checks reject it exactly as in a module-free program.
-(def xa-mod-rw-param-spec (p lex env)
+(def- xa-mod-rw-param-spec (p lex env)
   (if (and (pairp p) (pairp (cdr p)))
     (let ((nt (xa-mod-rw-type-lex (nth 1 p) (xa-nth-safe 11 env) env lex))
           (tl (cdr (cdr p))))

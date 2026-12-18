@@ -1484,7 +1484,7 @@
         (if (null hit) acc (cons hit acc))))))
 
 ;; Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
-(def xa-dwl-clip-outer (done nm inner-s inner-e acc)
+(def- xa-dwl-clip-outer (done nm inner-s inner-e acc)
   (if (null done)
     (reverse acc)
     (let ((it (car done)))

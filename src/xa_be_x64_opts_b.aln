@@ -560,7 +560,7 @@
           (put remap-m cs t-reg) (put drop-off-m off cs))))))
 
 ;; Substitute all GPR operands of `ins` according to `remap-m` (returns `'drop` on self-move `(1 r r)`).
-(def- xa-be-x64-rcs-subst-ins (ins remap-m)
+(def xa-be-x64-rcs-subst-ins (ins remap-m)
   (let ((op (car ins)))
     (case op
       (1
@@ -1011,7 +1011,7 @@
              (if (and (fx>= gm 0) (fx= (fxand gm 2048) 0)) (xa-be-x64-sw-trap-body-p (cdr xs) (fx- k 1) nil) nil)))))))
 
 ;; Collect clean direct, 1-hop split, or cold noreturn trap targets for prefix shrink-wrapping (SysV-only caller).
-(def xa-be-x64-sw-collect-exits (xs full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p tails m)
+(def- xa-be-x64-sw-collect-exits (xs full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p tails m)
   (if (null xs)
     m
     (let ((ins (car xs)))
@@ -1450,7 +1450,7 @@
       (xa-be-x64-sw-rl-ren (cdr xs) lmap ret-lbl rlbl slow-lbl slbl (cons ni acc)))))
 
 ;; True when `xs` (a cold trap block tail) consists solely of 1..2 0-arg `rt_err_*`/`rt_prim_*` calls ending in `pause` (75).
-(def- xa-be-x64-sw-cold-err-trap-p (xs calls)
+(def xa-be-x64-sw-cold-err-trap-p (xs calls)
   (if (null xs)
     nil
     (let* ((ins (car xs)) (op (car ins)))
@@ -1508,7 +1508,7 @@
         (if (and (fx= op 5) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (put m (nth 2 ins) t) m)))))
 
 ;; Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro [+ sunk] + (7 L_trap)`.
-(def- xa-be-x64-sw-sr-rw-traps (xs pro cmod pfx-acc st-acc)
+(def xa-be-x64-sw-sr-rw-traps (xs pro cmod pfx-acc st-acc)
   (if (null xs)
     (list (reverse pfx-acc) st-acc cmod)
     (let ((ins (car xs)))
@@ -1550,14 +1550,14 @@
                   (cons (xa-append-fast pre-pro (xa-append-fast pfx tail)) (if (not (null r2)) (nth 1 r2) cmod2)))))))))))
 
 ;; Fallback shrink-wrap: try fallthrough early-return, then store-prefix early-return, then pure-read entry loop shrink-wrapping.
-(def- xa-be-x64-sw-fallback (ir pre-pro pro rest fr spill-m cmod)
+(def- xa-be-x64-sw-fallback (ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
   (let ((r1 (xa-be-x64-sw-fallthrough-ret ir pre-pro pro rest fr spill-m cmod)))
     (if (not (eq (car r1) ir))
       r1
       (let ((r2 (xa-be-x64-sw-store-ret ir pre-pro pro rest fr spill-m cmod)))
-        (if (not (eq (car r2) ir))
-          r2
-          (xa-be-x64-sw-readloop-ret ir pre-pro pro rest fr spill-m cmod))))))
+        (if (not (eq (car r2) ir)) r2
+          (let ((r3 (xa-be-x64-sw-readloop-ret ir pre-pro pro rest fr spill-m cmod)))
+            (if (or (not swhr-ok-p) (not (eq (car r3) ir))) r3 (xa-be-x64-sw-hot-region ir pre-pro pro rest fr spill-m cmod))))))))
 
 ;; Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 ;; straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
@@ -1573,14 +1573,12 @@
       (let ((sp (xa-be-x64-sw-split-pro ir 0 nil nil 0 0)))
         (if (null sp)
           (cons ir cmod)
-          (let* ((pre-pro (nth 0 sp))
-                 (pro (nth 1 sp))
-                 (rest (nth 2 sp))
-                 (spill-m (nth 3 sp))
-                 (forbid-wm (fxor 61496 spill-m))
+          (let* ((pre-pro (nth 0 sp)) (pro (nth 1 sp)) (rest (nth 2 sp)) (spill-m (nth 3 sp)) (forbid-wm (fxor 61496 spill-m))
+                 (swhr-ok-p (and (not noguard-p) (not (null air-l-fn)) (xa-air-opt-loop-enabled-p air-l-fn)
+                                 (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size"))))
                  (cand-m (xa-be-x64-sw-prefix-cands rest (map) forbid-wm 0 nil)))
             (if (or (null cand-m) (and (not (null cmod)) (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod))))
-              (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
+              (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
               (let* ((allow-et (and noguard-p (stringp fn-lbl) (fx>= (len fn-lbl) 3)
                                     (fx= (char-code-at fn-lbl 0) 114)
                                     (fx= (char-code-at fn-lbl 1) 116)
@@ -1588,10 +1586,10 @@
                      (allow-split (fx<= (xa-list-len pro) 16))
                      (clean-exits (xa-be-x64-sw-collect-exits rest rest cand-m allow-et allow-split forbid-wm nil nil (map))))
                 (if (fx= (map-len clean-exits) 0)
-                  (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
+                  (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
                   (let ((cut (xa-be-x64-sw-scan-prefix rest clean-exits (map) nil forbid-wm 0 allow-et nil nil)))
                     (if (null cut)
-                      (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod)
+                      (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
                       (let* ((rem (nth 1 cut))
                              (sunk-movs (nth 2 cut))
                              (rw (xa-be-x64-sw-rewrite-pfx (reverse (nth 0 cut)) pro rem air-l-fn fr spill-m sv-m use-cnt-m (map) (map) cmod nil nil))
@@ -2532,7 +2530,7 @@
     (t (xa-be-x64-pp-lbl-tails (cdr xs) m))))
 
 ;; Post-liveness `tzcnt` coalescing: `(189 d s) (1 r d) ...` -> `(189 r s) ...` once `p2` drops dead shift copies.
-(def- xa-be-x64-pp-tzcnt-coal (d s r rest (fuel i64) single-ret-p acc)
+(def xa-be-x64-pp-tzcnt-coal (d s r rest (fuel i64) single-ret-p acc)
   (if (or (null rest) (fx<= fuel 0))
     nil
     (let* ((ins (car rest)) (op (car ins)))

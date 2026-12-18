@@ -1033,7 +1033,7 @@
 ;; Removes duplicate integer IDs from a list while preserving order.
 (def- xa-air-v-dedup-ints ((xs xa-air-int-list)) -> xa-air-int-list (xa-air-v-dedup-ints-loop xs nil nil))
 ;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
-(def xa-air-v-has-tag-p ((items list) (key str)) -> bool
+(def- xa-air-v-has-tag-p ((items list) (key str)) -> bool
   (if (null items)
     nil
     (let* ((it (car items))
@@ -1752,14 +1752,14 @@
        (if (fx= first second) (list first) (list first second))))
     (t (xa-air-v-edges-to-succs (cdr edges) (cons (car (car edges)) acc)))))
 ;; Records a source block as a predecessor of each target block in the CFG predecessor map.
-(def xa-air-v-add-preds (from-b tos preds-map)
+(def- xa-air-v-add-preds (from-b tos preds-map)
   (if (null tos)
     preds-map
     (let* ((to-b (car tos))
            (cur (xa-sb-get-val to-b preds-map)))
       (xa-air-v-add-preds from-b (cdr tos) (xa-sb-put to-b (cons from-b cur) preds-map)))))
 ;; Records outgoing edges (from-b arg-ops handler-p) into each target block's incoming-edge list.
-(def xa-air-v-add-in-edges (from-b edges in-edges-map)
+(def- xa-air-v-add-in-edges (from-b edges in-edges-map)
   (if (null edges)
     in-edges-map
     (let* ((ed (car edges))

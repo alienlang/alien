@@ -66,14 +66,14 @@
          (f64s1 (if (and (mapp f64s) (fx> (map-len f64s) 0)) f64s nil))
          (ob (xa-be-leaf-rw-blks-of blks 0 (xa-air-v-nblks blks) nil (map)))
          (r0 (xa-be-leaf-iv-puts (map)
-(list "name" (xa-air-fn-name fn) "params" (xa-air-fn-params fn) "rets" (xa-air-fn-rets fn)
-"eff" (xa-air-fn-effects fn) "caps" (xa-air-fn-caps fn) "attrs" (xa-air-fn-attrs fn)
-"order" (car ob) "blk" (cdr ob) "tags" (xa-be-leaf-rw-init-tags (xa-air-fn-params fn) cps (map))
-"rp" (map) "nz" (map) "bigs" bigs1 "has-u64-big" has-u64-big "ro" ro1 "f64s" f64s1 "crc-ok" crc-ok
-"has-alloca" nil "ro-err-blks" (map) "defm" (map) "pty" (map) "uc" (map) "useb" (map) "pc" (map) "preds" (map)
-"cycm" nil "usm" nil "zseq" nil "znxt" 1 "shl-bad" nil
-"tch" nil "wr-tch" nil "tch-stale" nil "r8e-ret-cnt" nil "r8e-sole" nil "dom-cache" nil "excl-cache" nil "forb-cache" nil
-"log" nil "an" nil "w2m" nil "r9g-pre" nil "dom-kids" nil "r16-e" nil "r6-an" nil "r6-tch" nil "r6-w2m" nil "dirty" t "cps" cps "cret" cret "round" 0 "fresh" 0))))
+               (list "name" (xa-air-fn-name fn) "params" (xa-air-fn-params fn) "rets" (xa-air-fn-rets fn)
+                 "eff" (xa-air-fn-effects fn) "caps" (xa-air-fn-caps fn) "attrs" (xa-air-fn-attrs fn)
+                 "order" (car ob) "blk" (cdr ob) "tags" (xa-be-leaf-rw-init-tags (xa-air-fn-params fn) cps (map))
+                 "rp" (map) "nz" (map) "bigs" bigs1 "has-u64-big" has-u64-big "ro" ro1 "f64s" f64s1 "crc-ok" crc-ok
+                 "has-alloca" nil "ro-err-blks" (map) "defm" (map) "pty" (map) "uc" (map) "useb" (map) "pc" (map) "preds" (map)
+                 "cycm" nil "usm" nil "zseq" nil "znxt" 1 "shl-bad" nil
+                 "tch" nil "wr-tch" nil "tch-stale" nil "r8e-ret-cnt" nil "r8e-sole" nil "dom-cache" nil "excl-cache" nil "forb-cache" nil
+                 "log" nil "an" nil "w2m" nil "r9g-pre" nil "dom-kids" nil "r16-e" nil "r6-an" nil "r6-tch" nil "r6-w2m" nil "dirty" t "cps" cps "cret" cret "round" 0 "fresh" 0))))
     (xa-be-leaf-rw-idx-init r0 (car ob))))
 
 ;; Populate incremental def/use/pred indexes across initial block list ns in O(N).
@@ -164,7 +164,7 @@
         ((eq (car (car os)) 'sw-arm) (xa-be-leaf-rw-us-ops st dm bn ins zid sk sv (xa-append-fast (cdr (cdr (car os))) (cdr os)) d))
         (t (xa-be-leaf-rw-us-ops st dm bn ins zid sk sv (cdr os) d))))
 ;; Update `(usm . sb)` for `d0`-having instruction list `is` in block `bn` (`d = +1` add, `d = -1` remove; never 0-dst).
-(def- xa-be-leaf-rw-us-insts (st dm bn is d)
+(def xa-be-leaf-rw-us-insts (st dm bn is d)
   (if (null is) st (let* ((ins (car is)) (d0 (xa-be-leaf-rw-d0 ins)))
       (xa-be-leaf-rw-us-insts (xa-be-leaf-rw-us-ops st dm bn ins 0 (cat "D:" d0) (list bn 'inst ins) (xa-air-inst-args ins) d)
         dm bn (cdr is) d))))
@@ -722,7 +722,7 @@
 (def xa-be-leaf-rw-prune (ref)
   (let* ((seen (xa-be-leaf-rw-reach ref (list (car (get ref "order"))) (map)))
          (dead (xa-be-leaf-rw-unseen (get ref "order") seen nil))) (xa-be-leaf-rw-rm-blks ref dead)))
-(def- xa-be-leaf-rw-reach (ref wl seen)
+(def xa-be-leaf-rw-reach (ref wl seen)
   (cond ((null wl) seen) ((has seen (car wl)) (xa-be-leaf-rw-reach ref (cdr wl) seen)) (t (xa-be-leaf-rw-reach ref
          (xa-be-leaf-rw-ref-names (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref (car wl)))) (cdr wl))
          (put seen (car wl) t)))))
@@ -917,7 +917,7 @@
 
 ;; True when SSA name nm is never read outside block bn (O(1) via incremental `useb` index: dead when absent from
 ;; `useb`, or strictly local when `useb[nm]` has exactly one entry, `bn`).
-(def- xa-be-leaf-rw-local-name-p (ub bn nm)
+(def xa-be-leaf-rw-local-name-p (ub bn nm)
   (let ((bm (if (has ub nm) (get ub nm) nil))) (or (null bm) (and (fx= (map-len bm) 1) (has bm bn)))))
 (def- xa-be-leaf-rw-local-names-p (ref bn names) (xa-be-leaf-rw-local-names-ub (get ref "useb") bn names))
 (def- xa-be-leaf-rw-local-names-ub (ub bn names)

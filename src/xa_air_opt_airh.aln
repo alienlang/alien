@@ -1453,7 +1453,7 @@
 ;; `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
 ;; `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
 ;; rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
-(def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p callee-name)
+(def- xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p callee-name)
   (if (null term)
     nil
     (let ((opstr (str (xa-air-term-op term)))
@@ -1862,7 +1862,7 @@
 ;; `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 ;; pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 ;; extra-insts is nil for non-tailcall terminators.
-(def xa-air-opt-h-inline-clone-term-tc (term post-bname call-src inl-subst bname-map
+(def- xa-air-opt-h-inline-clone-term-tc (term post-bname call-src inl-subst bname-map
                                         frets mv-exact-p used-names cur-vt cnt)
   (let* ((opstr (str (xa-air-term-op term)))
          (targs (xa-air-term-args term))
@@ -2081,7 +2081,7 @@
 
 ;; Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
 ;; multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
-(def xa-air-opt-h-inline-post-slot-facts (dsts callee-name fn-fix-m scalar-facts)
+(def- xa-air-opt-h-inline-post-slot-facts (dsts callee-name fn-fix-m scalar-facts)
   (cond
     ((null dsts) nil)
     ((null (cdr dsts)) (list scalar-facts))
@@ -2100,7 +2100,7 @@
 
 ;; Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 ;; types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-(def xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m
+(def- xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m
                                 cur-bid cur-bname cur-bparams cur-battrs orig-nb
                                 used-names cur-vt cnt used-bnames b-cnt next-bid
                                 ret-subst added blks-m extra-blks-m acc chg)

@@ -268,7 +268,7 @@
           acc)))))
 
 ;; the macro-time copy of a flowing helper definition: same source, qualified templates, copy-calling, fresh name
-(def xa-mod-rw-def-copy (f env)
+(def- xa-mod-rw-def-copy (f env)
   (let* ((curmod (nth 0 env))
          (hdr (nth 1 f))
          (fn0 (xa-def-hdr-name hdr))
@@ -351,7 +351,7 @@
 ;; module and every type and contract expression is resolved in the module's scope. A Wave-T11 default method
 ;; `(def le ((x a) (y a)) -> bool ...)` is qualified like an impl method, so the module prefix lands on the
 ;; method name (`m/le`, a real exported member) and never on the `def` keyword that heads the entry.
-(def xa-mod-rw-trait-method (m curmod tpset env tdisp)
+(def- xa-mod-rw-trait-method (m curmod tpset env tdisp)
   (cond
     ((null (xa-tr-chk-trait-entry m tdisp)) m)
     ((xa-mod-trait-def-entry-p m) (xa-mod-rw-impl-method m curmod (xa-mod-env-with-tpset env tpset) tdisp))
@@ -463,7 +463,7 @@
 ;; Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
 ;; one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
 ;; disagree about which shape a form has.
-(def xa-mod-rw-impl-form (f env)
+(def- xa-mod-rw-impl-form (f env)
   (if (xa-tr-pimpl-form-p f) (xa-mod-rw-pimpl-form f env) (xa-mod-rw-cimpl-form f env)))
 
 ;; Qualifies a concrete `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
@@ -1321,7 +1321,7 @@
 
 ;; Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
 ;; and specializations included, through `xa-mod-priv-hit`).
-(def xa-mod-chk-export-priv (syms privmap)
+(def- xa-mod-chk-export-priv (syms privmap)
   (if (null syms)
     t
     (let* ((s (car syms))
@@ -1393,7 +1393,7 @@
 
 ;; The lowercase names declaration `f` (head `hn`) binds globally, in order: a trait's name (`""` when its header is
 ;; malformed) and then its members (`xa-mod-trait-members`), an impl's methods, or an `extern-c` binding.
-(def xa-mod-decl-names (hn f)
+(def- xa-mod-decl-names (hn f)
   (let ((a1 (if (pairp (cdr f)) (nth 1 f) nil)))
     (cond
       ((equal hn "trait")
@@ -1405,7 +1405,7 @@
 
 ;; The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
 ;; method `(def m ...)` and associated type `(:type Name ...)`; the `:super` clause names other traits and is skipped.
-(def xa-mod-trait-members (ms acc)
+(def- xa-mod-trait-members (ms acc)
   (cond
     ((not (pairp ms)) acc)
     ((and (xa-tr-super-kw-p (car ms)) (pairp (cdr ms))) (xa-mod-trait-members (cdr (cdr ms)) acc))
@@ -1419,7 +1419,7 @@
 
 ;; The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed), each read as
 ;; `xa-tr-impl-owner-loop` reads the first (whose module owns the impl).
-(def xa-mod-impl-members (xs acc)
+(def- xa-mod-impl-members (xs acc)
   (if (not (pairp xs))
     acc
     (let ((x (car xs)))
@@ -1432,7 +1432,7 @@
 
 ;; Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
 ;; `own/<member>`, so a top-level declaration (nil `own`) or one that macro output wraps binds `/`-free names only.
-(def xa-mod-chk-names-own (names own)
+(def- xa-mod-chk-names-own (names own)
   (cond
     ((null names) t)
     ((and (>= (string-find (car names) "/" 0) 0) (or (null own) (not (equal (xa-tr-name-mod (car names)) own))))
@@ -1441,7 +1441,7 @@
 
 ;; The `xa-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
 ;; member names that are names under every struct reading (`xa-mod-gen-sure-fields`); the guard checks the rest.
-(def xa-mod-chk-mtop-members (hn f)
+(def- xa-mod-chk-mtop-members (hn f)
   (cond
     ((equal hn "data") (xa-mod-chk-variant-members (cdr (cdr f)) ""))
     ((equal hn "type") t)
@@ -1466,7 +1466,7 @@
 
 ;; Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 ;; authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
-(def xa-mod-enforce-loop (forms privmap hasauth authcounts chk-types-p acc)
+(def- xa-mod-enforce-loop (forms privmap hasauth authcounts chk-types-p acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -1583,7 +1583,7 @@
 ;; and every helper a `/`-free `struct`/`defstruct`/`data` declaration generates. One scope may repeat a name (last
 ;; wins) until a second scope binds it; from then on every definition of it, from any scope, must be equivalent. Every
 ;; declaration's member names are checked for a forged `/` too (`xa-mod-chk-decl-members`).
-(def xa-mod-chk-gen-collisions (forms seen)
+(def- xa-mod-chk-gen-collisions (forms seen)
   (let ((units (xa-mod-gen-units (xa-mod-gen-own-all nil forms nil) nil)))
     (xa-mod-gen-scan units units seen nil (xa-mod-gen-decls forms nil))))
 
@@ -1653,7 +1653,7 @@
 ;; redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
 ;; definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
 ;; until a comparison first needs `(list (xa-mod-gen-pins units nil decls))`.
-(def xa-mod-gen-note (nm own form units seen pins decls)
+(def- xa-mod-gen-note (nm own form units seen pins decls)
   (let ((hit (xa-avl-get nm seen)))
     (cond
       ((null hit) (cons (xa-avl-put nm (list own nil nil form) seen) pins))
@@ -1674,7 +1674,7 @@
 
 ;; The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
 ;; qualified or unnamed one. `decls` as in `xa-mod-gen-sfields`.
-(def xa-mod-gen-decl-names (hn f decls)
+(def- xa-mod-gen-decl-names (hn f decls)
   (let ((nm (xa-mod-gen-hdr-str f)))
     (cond
       ((or (equal nm "") (>= (string-find nm "/" 0) 0)) nil)
@@ -1686,7 +1686,7 @@
 ;; `(a X)`, or `(a X (pred ...))` with an inline refinement, is the typed field `a` when X is surely a type
 ;; (`xa-mod-gen-sure-type-p`, with the declared types `decls`); otherwise it may be the old-syntax field list `a X ...`,
 ;; decided later against the type table, whose names include the typed reading's, so its elements are returned.
-(def xa-mod-gen-sfields (hdr r2 decls)
+(def- xa-mod-gen-sfields (hdr r2 decls)
   (let ((f0 (if (and (pairp r2) (null (cdr r2))) (car r2) nil)))
     (cond
       ((not (pairp f0)) r2)
@@ -1698,7 +1698,7 @@
 ;; Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
 ;; `(C ...)`, a `/`-qualified name, a `!` name (a unique container or an effect), a builtin type the reader takes bare
 ;; (`xa-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters.
-(def xa-mod-gen-sure-type-p (x hdr decls)
+(def- xa-mod-gen-sure-type-p (x hdr decls)
   (cond
     ((pairp x) (and (symbolp (car x)) (not (null (car x))) (xa-asm-proper-list-p x)))
     ((and (symbolp x) (not (null x)))
@@ -1709,14 +1709,14 @@
 
 ;; Builtin type names the struct reader takes as a bare field type: every primitive name (`xa-prim-type-name-p`, with
 ;; `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
-(def xa-mod-gen-builtin-type-p (s)
+(def- xa-mod-gen-builtin-type-p (s)
   (and (xa-prim-type-name-p s)
        (not (xa-str-in s "values" "struct" "data" "type" "module" "import" "t" "nil" "_" "?" "or" "tuple"))))
 
 ;; The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
 ;; types: each written directly at top level or as the form of a `(__xa_mod_top mod form)` wrapper, whose headers
 ;; `xa-mac-collect-hdrs` registers (a `progn` body is not registered, so its types stay unknown to the reader).
-(def xa-mod-gen-decls (forms acc)
+(def- xa-mod-gen-decls (forms acc)
   (if (not (pairp forms))
     acc
     (let* ((f0 (car forms))
@@ -1730,7 +1730,7 @@
 ;; constructor, predicate or accessor would define another module's qualified function: every struct field (read with
 ;; `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
 ;; unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
-(def xa-mod-chk-decl-members (hn f decls)
+(def- xa-mod-chk-decl-members (hn f decls)
   (let* ((nm (xa-mod-gen-hdr-str f))
          (sl (xa-mod-last-slash nm 0 -1)))
     (if (equal hn "data")
@@ -1765,7 +1765,7 @@
 ;; The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)` or
 ;; `(a X (pred ...))` gives only `a` (X is a field only when it is no type, so then it carries no `/`, and only the
 ;; declared-type-aware guard can tell a refinement from a field); every other spec list is all fields.
-(def xa-mod-gen-sure-fields (r2)
+(def- xa-mod-gen-sure-fields (r2)
   (let ((f0 (if (and (pairp r2) (null (cdr r2))) (car r2) nil)))
     (cond
       ((not (pairp f0)) r2)
@@ -1796,7 +1796,7 @@
 ;; their local names, so two expansions of one hygienic macro match. A gensym in `pins` (it names a global or is used as
 ;; data somewhere) must match exactly: copies that call their own expansion's hidden helper, or compare against their
 ;; own expansion's quoted tag, never compare equal.
-(def xa-mod-gen-same-p (a b pins)
+(def- xa-mod-gen-same-p (a b pins)
   (or (equal a b)
       (xa-mpm-tokens-eq (xa-mod-gen-canon (list a) nil nil 0 pins) (xa-mod-gen-canon (list b) nil nil 0 pins))))
 
@@ -1827,7 +1827,7 @@
 ;; `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
 ;; and every gensym used as data (`xa-mod-gen-pin-walk`); in any other top-level form, every gensym. What is left is a
 ;; gensym used only as a local name inside one definition, whose consistent renaming keeps the definition's meaning.
-(def xa-mod-gen-pins (units acc decls)
+(def- xa-mod-gen-pins (units acc decls)
   (if (null units)
     acc
     (let* ((f (cdr (car units)))
@@ -1853,7 +1853,7 @@
 ;; that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
 ;; form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a
 ;; `quasiquote` template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code.
-(def xa-mod-gen-pin-walk (stk acc)
+(def- xa-mod-gen-pin-walk (stk acc)
   (if (null stk)
     acc
     (let* ((x (car (car stk)))
@@ -1877,7 +1877,7 @@
 
 ;; Pushes the items `its` of a record type onto `rem` for `xa-mod-gen-pin-walk`: each field's key as data, the rest of
 ;; the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d`.
-(def xa-mod-gen-pin-rec (its d rem)
+(def- xa-mod-gen-pin-rec (its d rem)
   (cond
     ((not (pairp its)) (cons (cons its d) rem))
     ((pairp (car its))
@@ -2036,7 +2036,7 @@
 ;; Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
 ;; struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 ;; minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
-(def xa-ta-exp-eval (texpr submap vis sdmap tamap kstk steps0)
+(def- xa-ta-exp-eval (texpr submap vis sdmap tamap kstk steps0)
   (let ((steps (+ steps0 1)))
     (xa-ta-exp-eval-at texpr submap vis sdmap tamap kstk steps)))
 
@@ -2158,7 +2158,7 @@
 ;; Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
 ;; `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
 ;; an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
-(def xa-ta-unwrap-nt (ty submap nts)
+(def- xa-ta-unwrap-nt (ty submap nts)
   (cond
     ((null (pairp ty)) ty)
     ((and (symbolp (car ty)) (equal (str (car ty)) "quote")) ty)
@@ -2337,7 +2337,7 @@
     t))
 
 ;; Explicit-stack expression walker expanding type aliases in typed `let`/`let*`/`par-let` bindings across function bodies.
-(def xa-ta-rw-expr-eval (expr submap sdmap tamap tlim kstk)
+(def- xa-ta-rw-expr-eval (expr submap sdmap tamap tlim kstk)
   (if (null (pairp expr))
     (xa-ta-rw-expr-cont expr submap sdmap tamap tlim kstk)
     (let* ((hd (car expr))
@@ -2519,7 +2519,7 @@
        (xa-ta-put-decls (cdr ks) src ista (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl))))))
 
 ;; Top-level type-alias expansion driver: strips `(type ...)` forms and expands aliases in all type positions.
-(def xa-ta-rw-top-loop (forms sdmap declstbl tamap tlim acc)
+(def- xa-ta-rw-top-loop (forms sdmap declstbl tamap tlim acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))

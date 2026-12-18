@@ -2110,7 +2110,7 @@
 ;; Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
 (def xa-air-rt-s-align-up (off align) (let ((rem (mod off align))) (if (= rem 0) off (+ off (- align rem)))))
 ;; Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
-(def xa-air-rt-s-parse-fields (fs packed-p off maxa fmap)
+(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap)
   (if (null fs)
     (let ((tot (if packed-p off (xa-air-rt-s-align-up off maxa))))
       (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap)))

@@ -1,0 +1,127 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression suite for RGP (recursive guard-split & base-case peeling), UEE (tiny early-exit loop 2x unroll),
+;; MSLF (modular non-aliasing store-to-load forwarding with exact O(N+E) GFP m8), CSF-v2 lv-ctx forwarding,
+;; r17sp imm-i stride proof, and DTS 2-call cold trap stub deduplication.
+
+;; Build a singly linked list of integers `1..n` for RGP/UEE Takeuchi tests.
+(def- mk-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))
+
+;; Pure early-exit list length comparison (exercises UEE 2x unroll and RGP guard loop).
+(def- shorter-p ((x (list i64)) (y (list i64))) -> bool
+  (cond
+    ((null y) nil)
+    ((null x) t)
+    (t (shorter-p (cdr x) (cdr y)))))
+
+;; Tail-recursive list length helper.
+(def- lst-len ((x (list i64)) (acc i64)) -> i64
+  (if (null x) acc (lst-len (cdr x) (fx+ acc 1))))
+
+;; Tail-recursive Takeuchi over linked lists (cyclic parameter permutation `{x->v, y->z, z->x}` under RGP).
+(def- tak-list ((x (list i64)) (y (list i64)) (z (list i64))) -> (list i64)
+  (if (shorter-p y x)
+    (tak-list (tak-list (cdr x) y z)
+              (tak-list (cdr y) z x)
+              (tak-list (cdr z) x y))
+    z))
+
+;; Non-tail-recursive tree recursion with `h.const` base return.
+(def- tree-const ((x (list i64)) (y (list i64))) -> i64
+  (if (shorter-p y x)
+    (fx+ (tree-const (cdr x) y) (tree-const (cdr y) (cdr x)))
+    1))
+
+;; Stride-8 `!i32-vec` scheduler step exercising MSLF, CSF-v2 (`cmov` + store + shl + load), and `r17sp` `imm-i`.
+(def- stride-step ((st !i32-vec) (cur i64) (steps i64)) -> !i32-vec
+  (if (fx<= steps 0)
+    st
+    (let* ((cb (fx+ 8 (fxshl cur 3)))
+           (bits (i32-vec-ref st (fx+ cb 3)))
+           (pb (fx+ 56 (fxshl (fxand bits 3) 3)))
+           ((s1 !i32-vec) (i32-vec-set st (fx+ pb 1) (if (fx= (fxand steps 1) 0) 2 3)))
+           ((s2 !i32-vec) (i32-vec-set s1 (fx+ cb 6) (fx+ (i32-vec-ref s1 (fx+ cb 6)) 1)))
+           (tid (i32-vec-ref s2 (fx+ pb 1)))
+           (tb (fx+ 8 (fxshl tid 3)))
+           (nb (fxor (i32-vec-ref s2 (fx+ tb 3)) 1))
+           ((s3 !i32-vec) (i32-vec-set s2 (fx+ tb 3) nb))
+           (tprio (i32-vec-ref s3 (fx+ tb 1)))
+           (cprio (i32-vec-ref s3 (fx+ cb 1)))
+           (nxt (if (fx> tprio cprio) tid cur))
+           ((s4 !i32-vec) (i32-vec-set s3 2 nxt))
+           (ncur (i32-vec-ref s4 2)))
+      (stride-step s4 ncur (fx- steps 1)))))
+
+;; Adversarial same-residue mod-32 alias check: `56 + 0*8 + 3 == 8 + 6*8 + 3 == 59` MUST clobber cached store!
+(def- same-res-alias ((st !i32-vec) (p i64) (c i64)) -> i64
+  (let* ((pb (fx+ 56 (fxshl p 3)))
+         (cb (fx+ 8 (fxshl c 3)))
+         ((s1 !i32-vec) (i32-vec-set st (fx+ pb 3) 111))
+         ((s2 !i32-vec) (i32-vec-set s1 (fx+ cb 3) 222)))
+    (i32-vec-ref s2 (fx+ pb 3))))
+
+;; Adversarial non-multiple-of-8 index store check: dynamic index `k` MUST clobber cached strided slot!
+(def- dyn-idx-alias ((st !i32-vec) (p i64) (k i64)) -> i64
+  (let* ((pb (fx+ 56 (fxshl p 3)))
+         ((s1 !i32-vec) (i32-vec-set st (fx+ pb 1) 333))
+         ((s2 !i32-vec) (i32-vec-set s1 k 444)))
+    (i32-vec-ref s2 (fx+ pb 1))))
+
+;; Adversarial 10-param rotation reproducer for exact GFP `m8` convergence (> 8 hops!):
+;; `p9` starts non-multiple-of-8 (`2`) and rotates through 10 loop params (`p0..p9`) into `p0` on step 9;
+;; exact GFP MUST drop `p0` from `m8` so storing at `p0` (`idx=2`) clobbers `st[2]` instead of mis-forwarding!
+(def- rot10-m8-alias ((st !i32-vec) (n i64)
+                      (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64)
+                      (p5 i64) (p6 i64) (p7 i64) (p8 i64) (p9 i64)) -> i64
+  (let* (((s1 !i32-vec) (i32-vec-set st 2 777))
+         ((s2 !i32-vec) (i32-vec-set s1 p0 888))
+         (v (i32-vec-ref s2 2)))
+    (if (fx<= n 0)
+      v
+      (rot10-m8-alias s2 (fx- n 1) p1 p2 p3 p4 p5 p6 p7 p8 p9 p0))))
+
+;; Adversarial 12-level nested-`if` merge chain propagating a non-multiple-of-8 value `2` past 8 merge hops!
+(def- nest12-m8-alias ((st !i32-vec) (f i64)) -> i64
+  (let* ((x0 (if (fx= (fxand f 1) 0) 8 2))
+         (x1 (if (fx= (fxand f 2) 0) x0 16))
+         (x2 (if (fx= (fxand f 4) 0) x1 24))
+         (x3 (if (fx= (fxand f 8) 0) x2 32))
+         (x4 (if (fx= (fxand f 16) 0) x3 40))
+         (x5 (if (fx= (fxand f 32) 0) x4 48))
+         (x6 (if (fx= (fxand f 64) 0) x5 56))
+         (x7 (if (fx= (fxand f 128) 0) x6 64))
+         (x8 (if (fx= (fxand f 256) 0) x7 72))
+         (x9 (if (fx= (fxand f 512) 0) x8 80))
+         (x10 (if (fx= (fxand f 1024) 0) x9 88))
+         (x11 (if (fx= (fxand f 2048) 0) x10 96))
+         ((s1 !i32-vec) (i32-vec-set st 2 555))
+         ((s2 !i32-vec) (i32-vec-set s1 x11 999)))
+    (i32-vec-ref s2 2)))
+
+;; Trigger cold i32 range trap and OOB trap to verify DTS 2-call trap deduplication preserves exact error strings.
+(def- trigger-traps ((mode i64)) -> i64
+  (let (((v !i32-vec) (i32-vec-make 16 0)))
+    (if (fx= mode 0)
+      (i32-vec-ref (i32-vec-set v 0 3000000000) 0)
+      (i32-vec-ref v 20))))
+
+;; Run all positive and adversarial regression cases and verify exact error messages.
+(def main () -> (list any) !try
+  (let* ((t1 (lst-len (tak-list (mk-list 10 (list)) (mk-list 6 (list)) (mk-list 3 (list))) 0))
+         (t2 (lst-len (tak-list (list) (list) (list)) 0))
+         (t3 (lst-len (tak-list (mk-list 1 (list)) (list) (mk-list 2 (list))) 0))
+         (t4 (lst-len (tak-list (mk-list 3 (list)) (mk-list 3 (list)) (mk-list 5 (list))) 0))
+         (tc (tree-const (mk-list 5 (list)) (mk-list 2 (list))))
+         ((s0 !i32-vec) (i32-vec-make 128 0))
+         ((s1 !i32-vec) (i32-vec-set s0 (fx+ 8 (fx+ (fxshl 2 3) 1)) 200))
+         ((s2 !i32-vec) (i32-vec-set s1 (fx+ 8 (fx+ (fxshl 3 3) 1)) 100))
+         ((s3 !i32-vec) (stride-step s2 2 10))
+         (c6 (fx+ (i32-vec-ref s3 (fx+ 8 (fx+ (fxshl 2 3) 6)))
+                  (i32-vec-ref s3 (fx+ 8 (fx+ (fxshl 3 3) 6)))))
+         (e1 (xa-try (lambda () (trigger-traps 0))))
+         (e2 (xa-try (lambda () (trigger-traps 1))))
+         (a1 (same-res-alias (i32-vec-make 128 0) 0 6))
+         (a2 (dyn-idx-alias (i32-vec-make 128 0) 1 (fx+ 56 (fx+ (fxshl 1 3) 1))))
+         (a3 (rot10-m8-alias (i32-vec-make 128 0) 9 8 16 24 32 40 48 56 64 72 2))
+         (a4 (nest12-m8-alias (i32-vec-make 128 0) 1)))
+    (list t1 t2 t3 t4 tc c6 a1 a2 a3 a4 (at e1 0) (at e1 1) (at e2 0) (at e2 1) (i32-vec-ref s3 2))))

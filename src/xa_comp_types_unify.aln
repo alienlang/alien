@@ -143,7 +143,7 @@
     nil))
 
 ;; True when an invariant or contravariant argument of `("g"/"m" name args)` claims in either polarity, so a branch join or bare `let` annotation must keep that contract.
-(def xa-gtyp-eff-erase-args-bad-p (name mode args idx subst)
+(def- xa-gtyp-eff-erase-args-bad-p (name mode args idx subst)
   (if (null (pairp args))
     nil
     (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
@@ -311,7 +311,7 @@
 ;; Explicit-stack walk over `(raw-type . polarity)` items updating `vmap` for one generic struct or ADT under
 ;; the current module variance table `tbl`. Builtin `pid` and mutable `!vec`/`!map` force `'inv`, `fn` params
 ;; flip polarity, immutable containers preserve polarity, and unknown nominals or budget overflow fail closed.
-(def xa-gtyp-tvar-walk (stk tps tbl vmap n)
+(def- xa-gtyp-tvar-walk (stk tps tbl vmap n)
   (cond
     ((null stk) vmap)
     ((> n (* 4 (xa-gtyp-size-lim))) (xa-gtyp-tvar-all-inv tps nil))
@@ -412,7 +412,7 @@
 ;; to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
 ;; (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
 ;; every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
-(def xa-gtyp-claim-noms (keys st0)
+(def- xa-gtyp-claim-noms (keys st0)
   (let ((decls (xa-gtyp-claim-decls keys st0 nil))
         (tvtbl (xa-sb-get-val " ?tvar" st0))
         (rtbl (if (xa-sb-has-p " ?nt" st0) (xa-nt-refined-claims keys st0 nil) nil)))
@@ -645,7 +645,7 @@
 ;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
 ;; or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 ;; `dyn`, its work clock advanced in a sandbox.
-(def- xa-gtyp-eff-tp-recheck-if (hn frec ghit bound0 neg state dyn)
+(def- xa-gtyp-eff-tp-recheck-if (hn frec ghit bound0 neg (state vec) dyn)
   (if (null bound0)
     dyn
     (let ((bound (xa-gtyp-lr-plain-list bound0 nil))
@@ -1320,7 +1320,7 @@
 ;; Tries to unify actual type `t1` against each member of a closed union until one succeeds, returning
 ;; `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 ;; step count `n` bounds the search.
-(def xa-gtyp-unify-or-some (t1 ms subst n)
+(def- xa-gtyp-unify-or-some (t1 ms subst n)
   (if (and subst (not (null (get subst " ?vltx"))) (xa-vlu-or-has-vn-p ms subst))
     (xa-vlu-or-some t1 ms subst n)
     (xa-gtyp-unify-or-some-plain t1 ms subst n)))
@@ -1451,7 +1451,7 @@
 ;; transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
 ;; (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
 ;; member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
-(def xa-gtyp-eff-opaque-p (stk subst st0 seen n)
+(def- xa-gtyp-eff-opaque-p (stk subst st0 seen n)
   (if (null stk)
     nil
     (let ((t0 (xa-gtyp-deref (car stk) subst))
@@ -1728,7 +1728,7 @@
 
 ;; Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
 ;; (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
-(def xa-gtyp-ev-fix (decls tbl rounds)
+(def- xa-gtyp-ev-fix (decls tbl rounds)
   (if (fx<= rounds 0)
     nil
     (let ((r (xa-gtyp-ev-pass decls tbl nil)))
@@ -2400,7 +2400,7 @@
 ;; A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
 ;; length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
 ;; same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
-(def xa-gtyp-join-vn-one (dv dother subst)
+(def- xa-gtyp-join-vn-one (dv dother subst)
   (let ((oe (xa-gtyp-join-vn-other-elem dother)))
     (cond
       ((and (equal dother (nth 1 dv)) (equal dother "vec")) "vec")

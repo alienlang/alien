@@ -57,7 +57,7 @@
   (error (cat "Trait error: associated type " (cat adisp (cat " of trait " (cat disp (cat " collides with " what)))))))
 
 ;; Validates the name of one associated type against the Section 3.2 namespace rule.
-(def xa-trat-chk-name (nm adisp disp tps ctx seen)
+(def- xa-trat-chk-name (nm adisp disp tps ctx seen)
   (let ((base (xa-tr-base-name nm))
         (mh (xa-avl-get (cat "m:" nm) ctx))
         (ah (xa-avl-get (cat "at:" nm) ctx)))
@@ -216,7 +216,7 @@
   (error (cat "Type error: associated type binding " (cat (format-sexp whole) (cat " names undeclared variable " (str x))))))
 
 ;; Explicit-stack walk of `xa-trat-chk-binding` over the type positions of a binding.
-(def xa-trat-chk-bind-loop (stk whole adisp ivs ctx)
+(def- xa-trat-chk-bind-loop (stk whole adisp ivs ctx)
   (if (null stk)
     t
     (let ((x (car stk))
@@ -449,7 +449,7 @@
       (if (xa-tr-abs-p tps) (xa-trat-skolemize n tps ctx) n))))
 
 ;; Replaces every open projection of a normalized type by its equality-constrained type or synthetic parameter.
-(def xa-trat-skolemize (ty tps ctx)
+(def- xa-trat-skolemize (ty tps ctx)
   (cond
     ((null (pairp ty)) ty)
     ((and (xa-trat-proj-p ty ctx) (xa-tr-ty-open-p ty tps))
@@ -805,7 +805,7 @@
     (t nil)))
 
 ;; Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
-(def xa-trmp-valid-trait2-p (m)
+(def- xa-trmp-valid-trait2-p (m)
   (and (xa-asm-proper-list-p m) (xa-str-in (str (xa-list-len m)) "8" "9") (xa-tref-valid-trait-slot-p m)
     (xa-trmp-meta-name-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
     (pairp (nth 3 m)) (xa-tr-valid-effs-p (nth 3 m)) (xa-trmp-fresh-p (xa-trmp-lows-of (nth 3 m) nil) nil)
@@ -884,7 +884,7 @@
 
 ;; Validates a `__xa_impl_meta2` record: arity-free patterns that are linear and anchored, method pairs,
 ;; variable constraint lists and binding pairs.
-(def xa-trmp-valid-impl2-p (m)
+(def- xa-trmp-valid-impl2-p (m)
   (and (xa-asm-proper-list-p m) (xa-str-in (str (xa-list-len m)) "6" "7") (xa-trmp-meta-name-p (nth 1 m)) (pairp (nth 2 m))
     (xa-asm-proper-list-p (nth 2 m)) (xa-asm-proper-list-p (nth 4 m)) (xa-trmp-valid-ivars-p (nth 4 m)) (xa-tref-ivars-clean-p (nth 4 m))
     (xa-tref-valid-impl-slot-p m (xa-trmp-ivar-names (nth 4 m) nil))
@@ -998,7 +998,7 @@
 ;; the generated-body identity the linker requires to agree before it folds two units' definitions of one
 ;; generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
 ;; context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
-(def xa-trmp-fmt-gen-idents (names funs gctx objid acc)
+(def- xa-trmp-fmt-gen-idents (names funs gctx objid acc)
   (if (null names)
     acc
     (let* ((nm (car names))
