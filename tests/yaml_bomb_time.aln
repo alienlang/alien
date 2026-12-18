@@ -84,6 +84,20 @@
     ((res/Ok _) nil)
     ((res/Err msg) (and (string-eq-at msg 0 "yaml: ") (fx>= (string-find msg needle 0) 0)))))
 
+;; Builds d levels of nested anchored block mappings around leaf alias ref.
+(def- build-nested-anc ((d i64) (i i64) (pfx str) (ref str) (sb !strbuf)) -> str
+  (if (fx>= i d)
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (repeat-str "  " i)) "k: ") (cat ref "\n")))
+    (build-nested-anc d (fx+ i 1) pfx ref
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (repeat-str "  " i)) "k: &") (cat pfx (str i))) "\n"))))
+
+;; Builds m sibling wrappers of d nested anchored block mappings around leaf alias ref.
+(def- build-nested-wraps ((i i64) (m i64) (d i64) (ref str) (sb !strbuf)) -> str
+  (if (fx>= i m) (strbuf-to-str sb)
+    (build-nested-wraps (fx+ i 1) m d ref
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "r") (str i)) ": &t") (str i))
+        (cat "\n" (build-nested-anc d 1 (cat "p" (str i) "_") ref (strbuf-new 512)))))))
+
 ;; Measures best wall-clock rejection time in microseconds across k runs, or -1 if not rejected.
 (def- best-us ((payload str) (opts y/YamlOpts) (needle str) (k i64) (best i64)) -> i64 !io
   (if (fx= k 0)
@@ -125,18 +139,40 @@
          (o-max (y/yamlopts-with-max-depth (y/yamlopts-with-max-expanded-nodes o-def 200000) 128))
          (tmm0 (sys-time-ns))
          (mm-ok (res/ok-p (y/yaml-parse-opts dag13 o-max)))
-         (tmm-ms (fx/ (fx- (sys-time-ns) tmm0) 1000000)))
+         (tmm-ms (fx/ (fx- (sys-time-ns) tmm0) 1000000))
+         ;; Anchored nested duplicate-key maps wrapping a 65k-node DAG must stay O(N) (< 15 ms, not O(D*N)).
+         (dup-dag14 (cat "a0: &a0 [1,1]\na1: &a1 [*a0,*a0]\na2: &a2 [*a1,*a1]\na3: &a3 [*a2,*a2]\n"
+                         "a4: &a4 [*a3,*a3]\na5: &a5 [*a4,*a4]\na6: &a6 [*a5,*a5]\na7: &a7 [*a6,*a6]\n"
+                         "a8: &a8 [*a7,*a7]\na9: &a9 [*a8,*a8]\na10: &a10 [*a9,*a9]\na11: &a11 [*a10,*a10]\n"
+                         "a12: &a12 [*a11,*a11]\na13: &a13 [*a12,*a12]\na14: &a14 [*a13,*a13]\n"
+                         "root: &root " (repeat-str "{a: 1, a: " 105) "*a14" (repeat-str "}" 105) "\n"))
+         (o-max-dup (y/yamlopts-with-reject-duplicate-keys o-max nil))
+         (tdd0 (sys-time-ns))
+         (dd-ok (res/ok-p (y/yaml-parse-opts dup-dag14 o-max-dup)))
+         (tdd-ms (fx/ (fx- (sys-time-ns) tdd0) 1000000))
+         ;; Fast-path nested block anchors wrapping an 8k-node DAG across 22 wrappers must stay O(N) (< 15 ms, not O(D*N)).
+         (fast-anc-dag (cat "a0: &a0\n  x: 1\n  y: 2\na1: &a1\n  x: *a0\n  y: *a0\n"
+                            "a2: &a2\n  x: *a1\n  y: *a1\na3: &a3\n  x: *a2\n  y: *a2\n"
+                            "a4: &a4\n  x: *a3\n  y: *a3\na5: &a5\n  x: *a4\n  y: *a4\n"
+                            "a6: &a6\n  x: *a5\n  y: *a5\na7: &a7\n  x: *a6\n  y: *a6\n"
+                            "a8: &a8\n  x: *a7\n  y: *a7\na9: &a9\n  x: *a8\n  y: *a8\n"
+                            "a10: &a10\n  x: *a9\n  y: *a9\na11: &a11\n  x: *a10\n  y: *a10\n"
+                            (build-nested-wraps 0 22 18 "*a11" (strbuf-new 8192))))
+         (tfa0 (sys-time-ns))
+         (fa-ok (res/ok-p (y/yaml-parse-opts fast-anc-dag o-max)))
+         (tfa-ms (fx/ (fx- (sys-time-ns) tfa0) 1000000)))
     (cond
       ((or (fx< t1 0) (fx< t2 0) (fx< t3 0) (fx< t4 0) (fx< t5 0))
        "FAIL: bomb was not rejected")
       ((or (fx>= t1 2000) (fx>= t2 2000) (fx>= t3 1000) (fx>= t4 2000) (fx>= t5 2000))
        (cat "FAIL: rejection took bin26=" (str t1) " dec10=" (str t2)
             " str_amp=" (str t3) " depth_alias=" (str t4) " nest200=" (str t5) " us"))
-      ((or (not em-ok) (not dup-ok) (not mrg-ok) (not mm-ok))
+      ((or (not em-ok) (not dup-ok) (not mrg-ok) (not mm-ok) (not dd-ok) (not fa-ok))
        "FAIL: linear workload failed")
-      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500) (fx>= tmm-ms 50))
+      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500) (fx>= tmm-ms 50) (fx>= tdd-ms 15) (fx>= tfa-ms 15))
        (cat "FAIL: linear workload too slow emit50k=" (str te-ms) "ms dup20k=" (str td-ms)
-            "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms"))
+            "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms) "ms"))
       (t (cat "YAML_BOMB_OK bin26=" (str t1) "us dec10=" (str t2) "us str_amp=" (str t3)
               "us depth_alias=" (str t4) "us nest200=" (str t5) "us emit50k=" (str te-ms)
-              "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms")))))
+              "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms)
+              "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms) "ms")))))

@@ -798,6 +798,213 @@
               (y/YMap (list (cons "k" (y/YNull)) (cons "v}: w" (y/YNull)))))
     (ok-yval? (y/yaml-parse "[!!str,'x]: y']\n") (y/YSeq (list (y/YStr "") (y/YStr "x]: y"))))))
 
+;; Builds a deeply nested YMap of depth d around leaf v.
+(def- nest-ymap ((d i64) (v y/YVal)) -> y/YVal
+  (if (fx<= d 0) v (nest-ymap (fx- d 1) (y/YMap (list (cons "k" v))))))
+
+;; Verifies O(1) anchored duplicate-key metrics (size, byte, and height shrinkage) and depth-128 emit symmetry.
+(def- anchored-dup-and-depth-tests () -> bool
+  (let* ((o-dup (y/yamlopts-with-reject-duplicate-keys (y/yaml-default-opts) nil))
+         (o128 (y/yamlopts-with-max-depth (y/yaml-default-opts) 128))
+         ;; Overwriting a 6-node list with a 1-node int shrinks &a size from 7 to 2 (doc total: 22 expanded nodes).
+         (sz-doc "a: &a {k: [1, 2, 3, 4, 5], k: 1}\nb: [*a, *a, *a, *a, *a]\n")
+         ;; Overwriting a 40-byte string with a 10-byte string shrinks &a bytes to 11 (doc total: 219 bytes vs stale 669).
+         (nb-doc (cat "a: &a {k: \"" (repeat-str "A" 40) "\", k: \"0123456789\"}\nb: [" (repeat-str "*a, " 14) "*a]\n"))
+         ;; Overwriting height-4 k with scalar while sibling m has height 1 shrinks &a height to 2 (root+5 seq+2 = depth 8).
+         (h-sib-doc "a: &a {k: [[[[1]]]], m: [2], k: 1}\nb: [[[[[*a]]]]]\n")
+         ;; Overwriting height-4 k with scalar while sibling m has height 3 shrinks &a height to 4 (depth 10).
+         (h-sib3-doc "a: &a {k: [[[[1]]]], m: [[[1]]], k: 1}\nb: [[[[[*a]]]]]\n")
+         ;; Overwriting height-4 k with lower non-scalar height-2 shrinks &a height to 3 (depth 9).
+         (h-sub-doc "a: &a {k: [[[[1]]]], k: [[1]]}\nb: [[[[[*a]]]]]\n")
+         ;; Explicit key before merge key must remain tracked after later overwrites (depth 11).
+         (h-pre-mrg-doc "a: &a {k: [[[[1]]]], <<: {z: 1}, j: [[[[1]]]], j: 1}\nb: [[[[[*a]]]]]\n")
+         ;; Key written 3+ times must update tracked size each time (total 22 expanded nodes, not negative).
+         (sz-3x-doc "a: &a {k: [1, 2, 3, 4, 5], k: [1, 2], k: 1}\nb: [*a, *a, *a]\n")
+         ;; Overwriting the sole height-4 key with scalar shrinks &a height to 1 (root+5 seq+1 = depth 7).
+         (h-zero-doc "a: &a {k: [[[[1]]]], k: 1}\nb: [[[[[*a]]]]]\n")
+         ;; Dirty height flag must persist across subsequent lower new keys and non-max overwrites.
+         (h-dirty-new "a: &a {k: [[[[1]]]], k: 1, m: [1]}\nb: [[[[[*a]]]]]\n")
+         (h-dirty-ov "a: &a {k: [[[[1]]]], m: [1], k: 1, m: 2}\nb: [[[[[*a]]]]]\n")
+         (h-dirty-hi "a: &a {k: [[[[1]]]], k: 1, m: [[[[[1]]]]]}\nb: [[[[[*a]]]]]\n")
+         ;; Combined merge key + duplicate key overwrite inside an anchor: &a has {x: 9, y: 2} => size 3 (doc total: 25).
+         (mg-doc "m: &m {x: 1, y: 2}\na: &a {<<: *m, x: [1, 2, 3], x: 9}\nb: [*a, *a]\n")
+         (d128-int (nest-yseq 128 (y/YInt 1)))
+         (d128-m-int (nest-ymap 128 (y/YInt 1)))
+         (d128-s-seq (nest-yseq 128 (y/YSeq nil)))
+         (d128-s-map (nest-yseq 128 (y/YMap nil)))
+         (d128-m-seq (nest-ymap 128 (y/YSeq nil)))
+         (d128-m-map (nest-ymap 128 (y/YMap nil))))
+    (and
+      ;; Exact size, byte, and height boundaries on anchored duplicate-key maps.
+      (res/ok-p (y/yaml-parse-opts sz-doc (y/yamlopts-with-max-expanded-nodes o-dup 22)))
+      (err-has? (y/yaml-parse-opts sz-doc (y/yamlopts-with-max-expanded-nodes o-dup 21)) "max-expanded-nodes")
+      (res/ok-p (y/yaml-parse-opts nb-doc (y/yamlopts-with-max-bytes o-dup 219)))
+      (err-has? (y/yaml-parse-opts nb-doc (y/yamlopts-with-max-bytes o-dup 218)) "max-bytes")
+      (res/ok-p (y/yaml-parse-opts h-sib-doc (y/yamlopts-with-max-depth o-dup 8)))
+      (err-has? (y/yaml-parse-opts h-sib-doc (y/yamlopts-with-max-depth o-dup 7)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-sib3-doc (y/yamlopts-with-max-depth o-dup 10)))
+      (err-has? (y/yaml-parse-opts h-sib3-doc (y/yamlopts-with-max-depth o-dup 9)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-sub-doc (y/yamlopts-with-max-depth o-dup 9)))
+      (err-has? (y/yaml-parse-opts h-sub-doc (y/yamlopts-with-max-depth o-dup 8)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-pre-mrg-doc (y/yamlopts-with-max-depth o-dup 11)))
+      (err-has? (y/yaml-parse-opts h-pre-mrg-doc (y/yamlopts-with-max-depth o-dup 10)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts sz-3x-doc (y/yamlopts-with-max-expanded-nodes o-dup 22)))
+      (err-has? (y/yaml-parse-opts sz-3x-doc (y/yamlopts-with-max-expanded-nodes o-dup 21)) "max-expanded-nodes")
+      (res/ok-p (y/yaml-parse-opts h-zero-doc (y/yamlopts-with-max-depth o-dup 7)))
+      (err-has? (y/yaml-parse-opts h-zero-doc (y/yamlopts-with-max-depth o-dup 6)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-dirty-new (y/yamlopts-with-max-depth o-dup 8)))
+      (err-has? (y/yaml-parse-opts h-dirty-new (y/yamlopts-with-max-depth o-dup 7)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-dirty-ov (y/yamlopts-with-max-depth o-dup 7)))
+      (err-has? (y/yaml-parse-opts h-dirty-ov (y/yamlopts-with-max-depth o-dup 6)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-dirty-hi (y/yamlopts-with-max-depth o-dup 12)))
+      (err-has? (y/yaml-parse-opts h-dirty-hi (y/yamlopts-with-max-depth o-dup 11)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts mg-doc (y/yamlopts-with-max-expanded-nodes o-dup 25)))
+      (err-has? (y/yaml-parse-opts mg-doc (y/yamlopts-with-max-expanded-nodes o-dup 24)) "max-expanded-nodes")
+      ;; Depth-128 scalar round-trips through yaml-emit + yaml-parse; depth-129 empty []/{} are rejected on emit.
+      (match (y/yaml-emit d128-int) ((res/Ok s) (ok-yval? (y/yaml-parse-opts s o128) d128-int)) ((res/Err _) nil))
+      (match (y/yaml-emit d128-m-int) ((res/Ok s) (ok-yval? (y/yaml-parse-opts s o128) d128-m-int)) ((res/Err _) nil))
+      (err-has? (y/yaml-emit d128-s-seq) "maximum nesting depth exceeded on emit")
+      (err-has? (y/yaml-emit d128-s-map) "maximum nesting depth exceeded on emit")
+      (err-has? (y/yaml-emit d128-m-seq) "maximum nesting depth exceeded on emit")
+      (err-has? (y/yaml-emit d128-m-map) "maximum nesting depth exceeded on emit"))))
+
+;; Verifies >16-key HAMT promotion, duplicate overwrites, merges, and clamp-limit negative clamping.
+(def- hamt-dup-and-clamp-tests () -> bool
+  (let* ((o-def (y/yaml-default-opts))
+         (o-dup (y/yamlopts-with-reject-duplicate-keys o-def nil))
+         (k16 "k0: 1, k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1, k10: 1, k11: 1, k12: 1, k13: 1, k14: 1, k15: 1, k16: 1")
+         ;; Non-anchored >16-key duplicate map must materialize updated value for k0 in first-seen key order.
+         (non-anc-17 (cat "{" k16 ", k0: 2}\n"))
+         ;; Anchored >16-key duplicate map: k0 overwritten 3x (height 4 -> 1 -> 0), k1 has height 2.
+         (anc-17-dup (cat "a: &a {k0: [[[[1]]]], k1: [[1]], k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, "
+                          "k9: 1, k10: 1, k11: 1, k12: 1, k13: 1, k14: 1, k15: 1, k16: 1, "
+                          "k0: [1, 2], k0: 9, k17: 3}\nb: [[[[[*a]]]]]\nc: [*a, *a]\n"))
+         ;; Anchored >16-key byte-shrinkage map: k0 overwritten from 40-byte string to 2-byte string after promotion.
+         (anc-17-nb (cat "a: &a {k0: \"" (repeat-str "B" 40) "\", k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, "
+                         "k9: 1, k10: 1, k11: 1, k12: 1, k13: 1, k14: 1, k15: 1, k16: 1, k0: \"ok\"}\n"
+                         "b: [" (repeat-str "*a, " 9) "*a]\n"))
+         ;; Anchored >16-key map with no duplicates preserves first-seen key order.
+         (anc-17-nodup (cat "a: &a {" k16 "}\nb: *a\n"))
+         ;; Non-anchored >16-key map with merge key keeps explicit k0 and imports z from *m.
+         (non-anc-17-mrg (cat "m: &m {k0: 99, z: 7}\na: {" k16 ", <<: *m}\n"))
+         ;; Anchored >16-key map with merge key keeps explicit k0 and imports z from *m.
+         (anc-17-mrg (cat "m: &m {k0: 99, z: 7}\na: &a {" k16 ", <<: *m, k0: 5}\nb: *a\n")))
+    (and
+      ;; clamp-limit and clamp-range exact boundaries (-1 -> 0, ceiling+1 -> ceiling, lo-1 -> lo, hi+1 -> hi).
+      (fx= (y/yamlopts-max-depth (y/yamlopts-with-max-depth o-def -1)) 0)
+      (fx= (y/yamlopts-max-depth (y/yamlopts-with-max-depth o-def 129)) 128)
+      (fx= (y/yamlopts-max-nodes (y/yamlopts-with-max-nodes o-def -1)) 0)
+      (fx= (y/yamlemitopts-indent (y/yamlemitopts-with-indent (y/yaml-default-emit-opts) 0)) 1)
+      (fx= (y/yamlemitopts-indent (y/yamlemitopts-with-indent (y/yaml-default-emit-opts) 9)) 8)
+      ;; Anchored duplicate key must still be rejected under default reject-duplicate-keys t.
+      (err-has? (y/yaml-parse-opts "a: &a {k: 1, k: 2}\n" o-def) "duplicate mapping key")
+      ;; Non-anchored >16-key merge map preserves explicit k0 = 1 and merges z = 7.
+      (match (y/yaml-parse-opts non-anc-17-mrg o-def)
+        ((res/Ok (y/YMap r))
+         (match (cdr (car (cdr r)))
+           ((y/YMap akvs) (and (fx= (len akvs) 18) (equal (car (car akvs)) "k0") (equal (cdr (car akvs)) (y/YInt 1))
+                               (equal (car (car (reverse akvs))) "z") (equal (cdr (car (reverse akvs))) (y/YInt 7))))
+           (_ nil)))
+        (_ nil))
+      ;; Non-anchored >16-key duplicate map gives k0 = 2 at head of mapping.
+      (match (y/yaml-parse-opts non-anc-17 o-dup)
+        ((res/Ok (y/YMap kvs)) (and (fx= (len kvs) 17) (equal (car (car kvs)) "k0") (equal (cdr (car kvs)) (y/YInt 2))))
+        (_ nil))
+      ;; Anchored >16-key duplicate map: k0 = 9 at head, exact depth 9, exact expanded nodes 119.
+      (match (y/yaml-parse-opts anc-17-dup o-dup)
+        ((res/Ok (y/YMap r))
+         (match (cdr (car r))
+           ((y/YMap akvs) (and (fx= (len akvs) 18) (equal (car (car akvs)) "k0") (equal (cdr (car akvs)) (y/YInt 9))
+                               (equal (car (car (cdr akvs))) "k1")))
+           (_ nil)))
+        (_ nil))
+      (res/ok-p (y/yaml-parse-opts anc-17-dup (y/yamlopts-with-max-depth o-dup 9)))
+      (err-has? (y/yaml-parse-opts anc-17-dup (y/yamlopts-with-max-depth o-dup 8)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts anc-17-dup (y/yamlopts-with-max-expanded-nodes o-dup 119)))
+      (err-has? (y/yaml-parse-opts anc-17-dup (y/yamlopts-with-max-expanded-nodes o-dup 118)) "max-expanded-nodes")
+      ;; Anchored >16-key byte-shrinkage map: doc total = 517 vs stale 897.
+      (res/ok-p (y/yaml-parse-opts anc-17-nb (y/yamlopts-with-max-bytes o-dup 517)))
+      (err-has? (y/yaml-parse-opts anc-17-nb (y/yamlopts-with-max-bytes o-dup 516)) "max-bytes")
+      ;; Anchored >16-key map with no duplicates keeps k0 first and k16 last.
+      (match (y/yaml-parse-opts anc-17-nodup o-dup)
+        ((res/Ok (y/YMap r))
+         (match (cdr (car r))
+           ((y/YMap akvs) (and (fx= (len akvs) 17) (equal (car (car akvs)) "k0") (equal (car (car (reverse akvs))) "k16")))
+           (_ nil)))
+        (_ nil))
+      ;; Anchored >16-key map with merge key keeps k0 = 5 and appends z = 7; total expanded nodes = 66.
+      (match (y/yaml-parse-opts anc-17-mrg o-dup)
+        ((res/Ok (y/YMap r))
+         (match (cdr (car (cdr r)))
+           ((y/YMap akvs) (and (fx= (len akvs) 18) (equal (car (car akvs)) "k0") (equal (cdr (car akvs)) (y/YInt 5))
+                               (equal (car (car (reverse akvs))) "z") (equal (cdr (car (reverse akvs))) (y/YInt 7))))
+           (_ nil)))
+        (_ nil))
+      (res/ok-p (y/yaml-parse-opts anc-17-mrg (y/yamlopts-with-max-expanded-nodes o-dup 66)))
+      (err-has? (y/yaml-parse-opts anc-17-mrg (y/yamlopts-with-max-expanded-nodes o-dup 65)) "max-expanded-nodes"))))
+
+;; Builds n indented "k<i>: 1\n" lines into sb for nested block-anchor fixtures.
+(def- mk-kv-block ((i i64) (n i64) (ind str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (mk-kv-block (fx+ i 1) n ind
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb ind) "k") (str i)) ": 1\n"))))
+
+;; Verifies exact height/byte thresholds across >16-key recomputes, default-mode anchors, merges, and nested fast anchors.
+(def- metric-boundary-pins () -> bool
+  (let* ((o-def (y/yaml-default-opts))
+         (o-dup (y/yamlopts-with-reject-duplicate-keys o-def nil))
+         (k1-15 "k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1, k10: 1, k11: 1, k12: 1, k13: 1, k14: 1, k15: 1")
+         (k2-16 "k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1, k10: 1, k11: 1, k12: 1, k13: 1, k14: 1, k15: 1, k16: 1")
+         ;; Surviving max height at newest key (k16) after >16-key HAMT promotion and dirty recompute (depth 8).
+         (h-newest-doc (cat "a: &a {k0: [[1]], " k1-15 ", k16: [[1]], k0: 1}\nb: [[[[*a]]]]\n"))
+         ;; Surviving max height at oldest key (k0) after >16-key HAMT promotion and dirty recompute (depth 8).
+         (h-oldest-doc (cat "a: &a {k0: [[1]], k1: [[1]], " k2-16 ", k1: 1}\nb: [[[[*a]]]]\n"))
+         ;; Untracked default-options anchored mapping reports exact height 4 (root+5 seq+4 = depth 10).
+         (h-default-anc "a: &a\n  k: [[[1]]]\nb: [[[[[*a]]]]]\n")
+         ;; Merged-value height under default options raises anchored map height to 4 (depth 10).
+         (h-merge-doc "a: &a {k: 1, <<: {z: [[[1]]]}}\nb: [[[[[*a]]]]]\n")
+         ;; Merged-value string bytes under default options count toward alias max-bytes (382 exact, 381 rejected).
+         (nb-merge-doc (cat "a: &a {k: 1, <<: {z: " (repeat-str "Q" 40) "}}\nb: [*a, *a, *a, *a, *a, *a, *a, *a]\n"))
+         ;; Dirty recompute when all surviving >16 keys have height 0 reports exact height 1 (depth 6, no false reject).
+         (h-all-zero-17 (cat "a: &a {k0: [1], " k1-15 ", k16: 1, k0: 1}\nb: [[[[*a]]]]\n"))
+         ;; Dirty height flag set before a merge key must survive the merge so exact height 1 is recomputed (depth 7).
+         (h-dirty-merge "a: &a {k: [[[[1]]]], k: 1, <<: {z: 1}}\nb: [[[[[*a]]]]]\n")
+         ;; 2-level nested 300-key anchored block config (fast path) and 4-level nested config (bailout to general parser).
+         (nested2-cfg (cat "base: &base\n  defaults: &defaults\n" (mk-kv-block 0 300 "    " (strbuf-new 4096))
+                           "use: *defaults\nuse2: *base\n"))
+         (nested4-cfg (cat "l0: &l0\n  l1: &l1\n    l2: &l2\n      l3: &l3\n"
+                           (mk-kv-block 0 300 "        " (strbuf-new 4096))
+                           "u3: *l3\nu0: *l0\n")))
+    (and
+      (res/ok-p (y/yaml-parse-opts h-newest-doc (y/yamlopts-with-max-depth o-dup 8)))
+      (err-has? (y/yaml-parse-opts h-newest-doc (y/yamlopts-with-max-depth o-dup 7)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-oldest-doc (y/yamlopts-with-max-depth o-dup 8)))
+      (err-has? (y/yaml-parse-opts h-oldest-doc (y/yamlopts-with-max-depth o-dup 7)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-default-anc (y/yamlopts-with-max-depth o-def 10)))
+      (err-has? (y/yaml-parse-opts h-default-anc (y/yamlopts-with-max-depth o-def 9)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-merge-doc (y/yamlopts-with-max-depth o-def 10)))
+      (err-has? (y/yaml-parse-opts h-merge-doc (y/yamlopts-with-max-depth o-def 9)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts nb-merge-doc (y/yamlopts-with-max-bytes o-def 382)))
+      (err-has? (y/yaml-parse-opts nb-merge-doc (y/yamlopts-with-max-bytes o-def 381)) "max-bytes")
+      (res/ok-p (y/yaml-parse-opts h-all-zero-17 (y/yamlopts-with-max-depth o-dup 6)))
+      (err-has? (y/yaml-parse-opts h-all-zero-17 (y/yamlopts-with-max-depth o-dup 5)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts h-dirty-merge (y/yamlopts-with-max-depth o-dup 7)))
+      (err-has? (y/yaml-parse-opts h-dirty-merge (y/yamlopts-with-max-depth o-dup 6)) "nesting depth")
+      ;; 2-level nested large anchored config: exact depth 3, exact expanded nodes 906, parity with general parser.
+      (res/ok-p (y/yaml-parse-opts nested2-cfg (y/yamlopts-with-max-depth o-def 3)))
+      (err-has? (y/yaml-parse-opts nested2-cfg (y/yamlopts-with-max-depth o-def 2)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts nested2-cfg (y/yamlopts-with-max-expanded-nodes o-def 906)))
+      (err-has? (y/yaml-parse-opts nested2-cfg (y/yamlopts-with-max-expanded-nodes o-def 905)) "max-expanded-nodes")
+      (match (y/yaml-parse-opts nested2-cfg o-def)
+        ((res/Ok v1) (match (y/yaml-parse-opts nested2-cfg o-dup) ((res/Ok v2) (y/yaml-equal? v1 v2)) (_ nil)))
+        (_ nil))
+      ;; 4-level nested large anchored config crosses >2 fast-path cap: exact depth 5, exact expanded nodes 910.
+      (res/ok-p (y/yaml-parse-opts nested4-cfg (y/yamlopts-with-max-depth o-def 5)))
+      (err-has? (y/yaml-parse-opts nested4-cfg (y/yamlopts-with-max-depth o-def 4)) "nesting depth")
+      (res/ok-p (y/yaml-parse-opts nested4-cfg (y/yamlopts-with-max-expanded-nodes o-def 910)))
+      (err-has? (y/yaml-parse-opts nested4-cfg (y/yamlopts-with-max-expanded-nodes o-def 909)) "max-expanded-nodes"))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -816,5 +1023,8 @@
       ((not (fast-path-regression-tests)) "FAIL: fast-path-regressions")
       ((not (fast-path-review-tests)) "FAIL: fast-path-review")
       ((not (flow-lookahead-tests)) "FAIL: flow-lookahead")
+      ((not (anchored-dup-and-depth-tests)) "FAIL: anchored-dup-and-depth")
+      ((not (hamt-dup-and-clamp-tests)) "FAIL: hamt-dup-and-clamp")
+      ((not (metric-boundary-pins)) "FAIL: metric-boundary-pins")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))
