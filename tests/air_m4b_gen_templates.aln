@@ -972,7 +972,7 @@
 (def xa-air-m4b-gen-regions ()
   (let* ((_fixture (xa-air-m4b-gen-check-fpx))
          (raw (xa-air-rt-full-raw-and-lbl-map))
-         (ctx (vec (nth 2 raw) (nth 3 raw) (xa-be-x64-build-data-map-loop (car raw) (map)) (xa-air-ra-target-x64)
+         (ctx (vec (nth 2 raw) (nth 3 raw) (xa-be-x64-build-rt-data-map (car raw) (map)) (xa-air-ra-target-x64)
                 (xa-air-rt-bclo-table) (xa-air-rt-fpre-table)))
          (rl (xa-air-m4b-gen-rows (nth 1 raw) ctx (map) nil nil))
          (rows (car rl))

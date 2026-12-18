@@ -64,7 +64,7 @@
         (error "xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification")))))
 
 ;; Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments.
-(def xa-be-a64-stack-arg-bytes-loop (cls-list apple-p mx)
+(def- xa-be-a64-stack-arg-bytes-loop (cls-list apple-p mx)
   (if (null cls-list)
     mx
     (let ((e (car cls-list)))

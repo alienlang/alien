@@ -638,7 +638,7 @@
 
 ;; Boxed wrapper of dual-entry definition `d`: its parameters and scalar guards, its struct guards (field 12) around one
 ;; call of the worker, and no return guard (the worker's result is checked or proven; a raw one is boxed here).
-(def xa-air-l-dual-wrapper (d cmod)
+(def- xa-air-l-dual-wrapper (d cmod)
   (let* ((call (list (cons (string-to-symbol (xa-air-l-dual-wname (nth 0 d))) (xa-air-l-dual-syms (nth 9 d) nil))))
          (sgi (if (fx> (xa-list-len d) 12) (nth 12 d) nil))
          (body (if (null sgi) call (xa-air-l-cw-rewrap-body (list call (nth 1 sgi) (nth 2 sgi) (nth 3 sgi) (nth 4 sgi)) nil cmod))))
@@ -1119,7 +1119,7 @@
 ;;; `raw-mv` returns up to 8 typed lanes directly in registers without TC `mv-roots` / `mv-count` / `mv-marker`.
 
 ;; Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
-(def xa-air-l-dual-fp-cap (cmod)
+(def- xa-air-l-dual-fp-cap (cmod)
   (cond
     ((xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)) 6)
     ((xa-air-w13b-mode-on-p cmod) 32)

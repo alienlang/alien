@@ -614,7 +614,7 @@
 
 ;; Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
 ;; same shape whether or not the source constrained the parameters.
-(def xa-trm-hdr-bare (hdr)
+(def- xa-trm-hdr-bare (hdr)
   (if (and (pairp hdr) (symbolp (car hdr)) (xa-asm-proper-list-p hdr))
     (cons (car hdr) (xa-trm-hdr-bare-tail (cdr hdr) nil))
     hdr))
@@ -631,11 +631,11 @@
 ;; Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
 ;; whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 ;; itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
-(def xa-trm-impl-constrained-p (f) (and (pairp f) (xa-trmp-pimpl-form-p f)))
+(def- xa-trm-impl-constrained-p (f) (and (pairp f) (xa-trmp-pimpl-form-p f)))
 
 ;; The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
 ;; when the block carries none.
-(def xa-trm-impl-hdr-form (f)
+(def- xa-trm-impl-hdr-form (f)
   (cond
     ((xa-trm-impl-constrained-p f) (if (pairp (cdr (cdr f))) (nth 2 f) nil))
     ((pairp (cdr f)) (nth 1 f))
@@ -643,7 +643,7 @@
 
 ;; The method forms of an `(impl ...)` block, skipping its header and any Wave-T11 leading constraint list, so a
 ;; parameterized impl lowers exactly the same methods an unparameterized one does.
-(def xa-trm-impl-method-forms (f)
+(def- xa-trm-impl-method-forms (f)
   (cond
     ((xa-trm-impl-constrained-p f) (if (pairp (cdr (cdr f))) (cdr (cdr (cdr f))) nil))
     ((pairp (cdr f)) (cdr (cdr f)))
@@ -651,7 +651,7 @@
 
 ;; Trait body entries with every `:super <spec>` pair removed, so method collection never reads a supertrait
 ;; specification as a method signature.
-(def xa-trm-trait-members (ms acc)
+(def- xa-trm-trait-members (ms acc)
   (cond
     ((null (pairp ms)) (reverse acc))
     ((xa-tr-super-kw-p (car ms)) (xa-trm-trait-members (if (pairp (cdr ms)) (cdr (cdr ms)) nil) acc))
@@ -659,7 +659,7 @@
 
 ;; Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
 ;; sibling unit using the trait needs the interface of just as much as the trait's own name.
-(def xa-trm-trait-super-names (ms acc)
+(def- xa-trm-trait-super-names (ms acc)
   (cond
     ((null (pairp ms)) acc)
     ((xa-tr-super-kw-p (car ms))
@@ -690,7 +690,7 @@
 ;; Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
 ;; gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
 ;; is the very symbol the unit defines and the `__xa_impl_meta` record names.
-(def xa-trm-impl-fn-name (trait type method) (xa-tr-impl-name trait type method))
+(def- xa-trm-impl-fn-name (trait type method) (xa-tr-impl-name trait type method))
 
 ;; Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
 ;; generics and trait calls even when only a dispatch site names it.
@@ -699,7 +699,7 @@
 ;; Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
 ;; a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
 ;; and a Wave-T11 leading constraint list `((a Ord))` is skipped before the header is read.
-(def xa-trm-impl-head (f)
+(def- xa-trm-impl-head (f)
   (let ((h (xa-trm-impl-hdr-form f)))
     (if (and (pairp h) (pairp (cdr h)))
       (let* ((tr (car h))
@@ -764,7 +764,7 @@
 ;; Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
 ;; and type name, so a sibling unit that mentions any of them pulls this module's interface and its lowered
 ;; impl signatures.
-(def xa-trm-form-triggers (forms acc)
+(def- xa-trm-form-triggers (forms acc)
   (if (null (pairp forms))
     acc
     (let ((f (car forms)))
@@ -820,7 +820,7 @@
     nil))
 
 ;; Filter a list of top-level forms down to those whose head symbol appears in `names`.
-(def xa-xif-pick (forms names acc)
+(def- xa-xif-pick (forms names acc)
   (if (null forms)
     (reverse acc)
     (xa-xif-pick (cdr forms) names (if (xa-xif-head-in-p (car forms) names) (cons (car forms) acc) acc))))
@@ -853,12 +853,12 @@
 
 ;; True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 ;; its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
-(def xa-xif-lenvec-head-p (hs)
+(def- xa-xif-lenvec-head-p (hs)
   (xa-set-has hs " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "))
 
 ;; True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
 ;; so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
-(def xa-xif-len-index-p (x)
+(def- xa-xif-len-index-p (x)
   (or (and (numberp x) (null (f64p x)) (>= x 0))
       (and (pairp x) (xa-asm-proper-list-p x) (symbolp (car x)) (not (null (car x)))
            (let ((op (str (car x))))
@@ -878,7 +878,7 @@
 ;; predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
 ;; type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
 ;; such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
-(def xa-xif-strip-ret-ref (rawret fntpset)
+(def- xa-xif-strip-ret-ref (rawret fntpset)
   (if (and (pairp rawret) (xa-asm-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
            (pairp (nth 1 rawret)) (null (xa-xif-lenvec-ret-p rawret)))
     (let* ((t0 (car rawret))
@@ -904,7 +904,7 @@
 
 ;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 ;; vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
-(def xa-xif-hdr-tpset (ps acc)
+(def- xa-xif-hdr-tpset (ps acc)
   (if (or (null (pairp ps)) (xa-trmp-kw-p (car ps)))
     acc
     (let ((p (xa-trm-hdr-tp (car ps))))
@@ -1169,7 +1169,7 @@
        (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
 ;; Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
-(def xa-xif-sig-line (f stypes isgen) (let ((pr (xa-xif-sig-line-pair f stypes isgen))) (if (null pr) nil (car pr))))
+(def- xa-xif-sig-line (f stypes isgen) (let ((pr (xa-xif-sig-line-pair f stypes isgen))) (if (null pr) nil (car pr))))
 
 ;; Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
 (def- xa-xif-sig-lines-t21 (defs stypes isgen seen acc t21p)
@@ -1215,7 +1215,7 @@
     (xa-xif-def-triggers (cdr defs) (cons (string-downcase (str (xa-def-hdr-name (nth 1 (car defs))))) acc))))
 
 ;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
-(def xa-xif-mod-triggers (forms seen acc)
+(def- xa-xif-mod-triggers (forms seen acc)
   (if (null forms)
     (cons seen acc)
     (let ((f (car forms)))
@@ -1485,7 +1485,7 @@
 ;; its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
 ;; `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
 ;; too, so an importer learns the borrow slot from the raw signature.
-(def xa-xif-raw-has-param-p (stk stypes)
+(def- xa-xif-raw-has-param-p (stk stypes)
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -1670,7 +1670,7 @@
 
 ;; Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
 ;; BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
-(def xa-xif-pre-mark-gen (items ifm mod)
+(def- xa-xif-pre-mark-gen (items ifm mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (st (if (null tt) nil (car (cdr tt)))))
     (cond

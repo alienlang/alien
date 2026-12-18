@@ -1996,7 +1996,7 @@
   (if (null ms) ml (xa-air-h2l-bce-put-class (cdr ms) cls (xa-sb-put (cat "Q|" (car ms)) cls ml))))
 
 ;; Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped).
-(def xa-air-h2l-bce-eqlen (ra rb ml)
+(def- xa-air-h2l-bce-eqlen (ra rb ml)
   (if (or (null ra) (null rb) (equal ra rb))
     ml
     (let ((cls (xa-air-h2l-bce-union (xa-air-h2l-bce-class ra ml) (xa-air-h2l-bce-class rb ml))))
@@ -2079,7 +2079,7 @@
 
 ;; Relational facts of branch condition `c-op` taking value `truth`: compound exact linear relations, equality of
 ;; two length reads, length read against index, and constant against index. `lenof` maps length reads to `(root . kind)`.
-(def xa-air-h2l-bce-cond-fact (c-op truth subst valtbl blocks lenof ml)
+(def- xa-air-h2l-bce-cond-fact (c-op truth subst valtbl blocks lenof ml)
   (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
       ml
@@ -2091,7 +2091,7 @@
           (xa-air-h2l-bce-cmp-fact op rel truth (nth 0 args) (nth 1 args) subst valtbl blocks lenof ml))))))
 
 ;; Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
-(def xa-air-h2l-bce-cmp-fact (op rel truth a b subst valtbl blocks lenof ml)
+(def- xa-air-h2l-bce-cmp-fact (op rel truth a b subst valtbl blocks lenof ml)
   (let* ((la (if (eq (xa-air-v-op-tag a) 'var) (xa-sb-get-val (xa-air-v-op-arg1 a) lenof) nil))
          (lb (if (eq (xa-air-v-op-tag b) 'var) (xa-sb-get-val (xa-air-v-op-arg1 b) lenof) nil))
          (ka (if (null la) (xa-air-h2l-bce-const a valtbl blocks) nil))
@@ -2174,7 +2174,7 @@
       (xa-air-h2l-bce-induct-params ps 0 (xa-air-blk-name blk) preds blocks subst valtbl ends deny ml obl))))
 
 ;; Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
-(def xa-air-h2l-bce-induct-params (ps j bname preds blocks subst valtbl ends deny ml obl)
+(def- xa-air-h2l-bce-induct-params (ps j bname preds blocks subst valtbl ends deny ml obl)
   (if (null ps)
     (cons ml obl)
     (let* ((p (car ps))
@@ -2224,7 +2224,7 @@
 
 ;; Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
 ;; value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
-(def xa-air-h2l-bce-back-arg-p (a pn subst valtbl blocks)
+(def- xa-air-h2l-bce-back-arg-p (a pn subst valtbl blocks)
   (let ((k (xa-air-h2l-bce-const a valtbl blocks))
         (r (xa-air-h2l-vs-root a subst)))
     (cond
@@ -2238,7 +2238,7 @@
 
 ;; Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge:
 ;; `ge0` obligations require non-negativity, `'lin` obligations require the exact unchanged dominating SSA value.
-(def xa-air-h2l-bce-obl-fail (obl subst valtbl blocks ends acc)
+(def- xa-air-h2l-bce-obl-fail (obl subst valtbl blocks ends acc)
   (if (null obl)
     acc
     (let* ((o (car obl))
@@ -2328,7 +2328,7 @@
                           nil))))))))))))))
 
 ;; Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
-(def xa-air-lin-sub-ts (bts ts)
+(def- xa-air-lin-sub-ts (bts ts)
   (if (or (null bts) (eq ts 'bad))
     ts
     (let ((nc (- 0 (cdr (car bts)))))
@@ -2480,7 +2480,7 @@
       (xa-air-h2l-bce-param-facts (cdr ps) (car r) (cdr r)))))
 
 ;; Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`.
-(def xa-air-h2l-bce-param-fact-list (fs pn cls ml)
+(def- xa-air-h2l-bce-param-fact-list (fs pn cls ml)
   (if (null fs)
     (cons cls ml)
     (let* ((f (car fs))
@@ -2854,7 +2854,7 @@
          (fn-peeled (xa-word-u64-peel-entry fn-base data-map)))
     (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
 
-(def xa-air-h2l-fn-core (fn fn-base data-map)
+(def- xa-air-h2l-fn-core (fn fn-base data-map)
   (let* ((fparams (xa-air-fn-params fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))

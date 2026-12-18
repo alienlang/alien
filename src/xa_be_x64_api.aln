@@ -562,7 +562,7 @@
 
 ;; Return the epilogue instructions starting `xs` (callee-saved restores from rbp slots, `mov rsp, rbp; pop rbp`)
 ;; when they end in `ret`, as `(cons epi-list rest-after-ret)`, else nil.
-(def xa-be-x64-rtc-epi (xs k acc)
+(def- xa-be-x64-rtc-epi (xs k acc)
   (cond
     ((null xs) nil)
     ((and (fx< k 5) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5) (fx< (nth 3 (car xs)) 0)
@@ -816,7 +816,7 @@
                (if (and r1 f1) 'dead (xa-be-x64-gs-local-clobber iv (fx+ i 1) n r1 f1 (fx- k 1)))))))))))
 
 ;; Rebuild `iv` from index `i` (dropping the entry guard at `g0 .. g0 + 2`) with the fast guard before each frame push.
-(def xa-be-x64-gs-rebuild (iv i n g0 acc)
+(def- xa-be-x64-gs-rebuild (iv i n g0 acc)
   (cond
     ((fx>= i n) (reverse acc))
     ((and (fx>= i g0) (fx< i (fx+ g0 3))) (xa-be-x64-gs-rebuild iv (fx+ i 1) n g0 acc))
@@ -1071,7 +1071,7 @@
 ;; Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
 ;; reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
 ;; Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
-(def xa-be-x64-nz-ctz-map (air-fn)
+(def- xa-be-x64-nz-ctz-map (air-fn)
   (let* ((blks (xa-air-fn-blocks air-fn))
          (n (xa-air-v-nblks blks)))
     (if (or (fx= n 0) (not (xa-be-x64-nzc-has-ctz-p blks 0 n)))
@@ -1186,7 +1186,7 @@
 
 ;; Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
 ;; "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
-(def xa-be-x64-rmw-map (air-fn ctx)
+(def- xa-be-x64-rmw-map (air-fn ctx)
   (let* ((blks (xa-air-fn-blocks air-fn))
          (m (xa-be-x64-rmw-blks blks 0 (xa-air-v-nblks blks) ctx (map))))
     (if (fx= (map-len m) 0) nil m)))
@@ -1340,11 +1340,17 @@
                  ir-pp))))
          (ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res)))
          (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs ir-fin)))
-         (dws (xa-dws-x64-finish-fn ir-pk dbg-m fn-lbl air-l-fn loc-map vmap fr
+         (has-eh (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks)))
+         (rt-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+         (se (if (or isr-p leaf-cabi-p has-eh mv-ret-p (fx>= (xa-list-len (xa-air-fn-rets air-l-fn)) 2)
+                     (xa-be-x64-fr-frameless-p fr))
+               (cons ir-pk (cdr fx-res))
+               (xa-be-x64-share-epilogues ir-pk (cdr fx-res) (and (not rt-p) (or (not (xa-cmod-o2-p cmod1)) sz-p)))))
+         (dws (xa-dws-x64-finish-fn (car se) dbg-m fn-lbl air-l-fn loc-map vmap fr
                 (not (eq ir-rcs ir-peep))
                 (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
-                (cdr fx-res))))
-    (if (or isr-p leaf-cabi-p (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks)))
+                (cdr se))))
+    (if (or isr-p leaf-cabi-p has-eh)
       dws
       (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
 

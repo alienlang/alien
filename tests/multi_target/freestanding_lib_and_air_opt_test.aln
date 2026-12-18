@@ -3034,7 +3034,7 @@
                                  "(((1 8 6) (43 7 15 6 51) (10 8 -1) (140 \"ne\" 6) (141 6) (4 8 0) (21)) t)") ""))
          (ubv1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 16 0) 0 nil)") ""))
          (ubv2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 0 16) 0 nil)") ""))
-         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((326 0 1) 0 nil)") ""))
+         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((339 0 1) 0 nil)") ""))
          ;; Direct `bt-rr` (op 263) encoder REX/ModRM packed 4B words (`48 0F A3 C1` & `4D 0F A3 D1`), leaf flags-def, Rule 26, and `'leaf-cfg` Win64/forbid tests!
          (uenc1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 1 0) 0 nil nil)") ""))
          (uenc2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 9 10) 0 nil nil)") ""))
@@ -3086,7 +3086,7 @@
                   (fx= (at ub5 0) 0) (not (s/contains (at ub5 1) "(1 8 6)")) (s/contains (at ub5 1) "(10 6 -1)")
                   (fx= (at ubv1 0) 0) (s/contains (at ubv1 1) "invalid reg")
                   (fx= (at ubv2 0) 0) (s/contains (at ubv2 1) "invalid reg")
-                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..325") (run-awfy-r17-op277-278-tests)
+                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..338") (run-awfy-r17-op277-278-tests)
                   (fx= (at uenc1 0) 0) (equal (s/trim (at uenc1 1)) "(288230379400400712)")
                   (fx= (at uenc2 0) 0) (equal (s/trim (at uenc2 1)) "(288230379668836173)")
                   (fx= (at ufdef 0) 0) (equal (s/trim (at ufdef 1)) "(\"cf\" \"of\" \"sf\" \"af\" \"pf\")")

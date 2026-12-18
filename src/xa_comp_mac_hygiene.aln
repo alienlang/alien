@@ -399,7 +399,7 @@
         (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps)))))
 
 ;; Verifies every symbol listed in `(export ...)` is actually defined in the module and builds its export AVL set.
-(def xa-mod-verify-exports (exps defmap mname acc)
+(def- xa-mod-verify-exports (exps defmap mname acc)
   (if (null exps)
     acc
     (let ((e (car exps)))

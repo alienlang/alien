@@ -176,7 +176,7 @@
 
 ;; Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
 ;; name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
-(def xa-air-rt-emit1-attrs (pfx ty op args attrs st)
+(def- xa-air-rt-emit1-attrs (pfx ty op args attrs st)
   (let* ((r (xa-air-rt-fresh-name-loop pfx (vec-ref st 0) (vec-ref st 5)))
          (vn (car r))
          (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil attrs))
@@ -370,7 +370,7 @@
 ;;; ============================================================================
 
 ;; Maps an Alien-S v2 integer/bitwise binary operator keyword to its AIR-L opcode.
-(def xa-air-rt-bin-alu-op (hd)
+(def- xa-air-rt-bin-alu-op (hd)
   (cond
     ((equal hd "+") "l.add")
     ((equal hd "-") "l.sub")
@@ -843,7 +843,7 @@
 ;; Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k and
 ;; `("addk" x k)` sets tmp = x + k.
 ;; Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
-(def xa-air-rt-s-guards-loop (specs tmp err-ref nxt st)
+(def- xa-air-rt-s-guards-loop (specs tmp err-ref nxt st)
   (if (null specs)
     (cons nxt st)
     (let* ((st1 (if (null nxt) st (xa-air-rt-open-blk nxt nil nil st)))
@@ -874,7 +874,7 @@
 ;; Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
 ;; len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 ;; "bounded" (index proven in a small nonnegative range) needs only `len < idx + span`, which cannot wrap.
-(def xa-air-rt-s-idx-specs (mode len idx span)
+(def- xa-air-rt-s-idx-specs (mode len idx span)
   (let ((neg (list "l.lt" idx (list 'imm-i 0)))
         (has-end (or (equal mode "both") (equal mode "end"))))
     (cond

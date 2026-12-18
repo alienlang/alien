@@ -230,7 +230,7 @@
 
 ;; Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
 ;; (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
-(def xa-dwa-cs-store (w p fp-d sp-d dirty st)
+(def- xa-dwa-cs-store (w p fp-d sp-d dirty st)
   (let ((rt (fxand w 31))
         (rt2 (fxand (fxshr w 10) 31)))
     (cond

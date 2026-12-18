@@ -2037,7 +2037,7 @@
     (and (equal hn "__xa_map_get_str_range") (equal argc 4)) (and (equal hn "__xa_str_range_eq") (equal argc 4))))
 
 ;; Validates call arity (<=1030 args), capability permission, and binding existence for `-O2` == `-O1` error parity.
-(def xa-o2-pre-check-call (hn args argc lex rem funs globs cspec intop)
+(def- xa-o2-pre-check-call (hn args argc lex rem funs globs cspec intop)
   (cond
     ((or (equal hn "__xa_par_vec") (equal hn "__xa_par_ref") (equal hn "__xa_par_run") (equal hn "__xa_future")
        (equal hn "__xa_ffi_cb"))
@@ -2074,7 +2074,7 @@
 
 ;; Single-pass explicit-stack validator matching every `-O1` compile-time rejection before `-O2` DCE/folding
 ;; can erase dead errors.
-(def xa-o2-pre-loop (stk funs globs cspec intop)
+(def- xa-o2-pre-loop (stk funs globs cspec intop)
   (if (null stk)
     t
     (let* ((top (car stk))

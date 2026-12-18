@@ -1080,7 +1080,7 @@
     (t nil)))
 
 ;; Replace hot `jmp L` to a small return block by a copy of that block (saving the jump on every such exit).
-(def xa-be-x64-dup-ret-jumps (xs rets cold-first in-cold acc)
+(def- xa-be-x64-dup-ret-jumps (xs rets cold-first in-cold acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))

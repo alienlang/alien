@@ -46,7 +46,7 @@
   (if (null hs) (reverse acc) (xa-dwo-sec-names b (cdr hs) stroff (cons (xa-dwo-cstr-at b (fx+ stroff (at (car hs) 0))) acc))))
 
 ;; True when `names` matches the Alien ELF64 object layout with or without `.rodata` (index 4) and `.note.alien.leaf`.
-(def xa-dwo-layout-ok-p (b names)
+(def- xa-dwo-layout-ok-p (b names)
   (and (fx>= (string-length b) 64)
        (string-eq-at b 0 (cat (bytes-byte 127) "ELF"))
        (fx= (xa-dwo-rd b 16 2) 1)
@@ -471,7 +471,7 @@
   (xa-dw-sec nm (at h 1) (at h 2) (at h 3) 0 (at h 5) (at h 6) (at h 7) (at h 8) (at h 9) d))
 
 ;; Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-(def xa-dwo-sections (b hs ro-d dw frames frel eh ehrel symtab a64)
+(def- xa-dwo-sections (b hs ro-d dw frames frel eh ehrel symtab a64)
   (let ((h (lambda (i) (nth i hs)))
         (d (lambda (i) (xa-dwo-sec-data b (nth i hs))))
         (sh-sym (fx+ 6 ro-d))
@@ -842,7 +842,7 @@
 
 ;; Map local symbol index -> `"_<source-name>"` for local `xfn_*` user functions, skipping any candidate name that
 ;; collides with an existing symbol (such as `_main`, `export-c` globals, libc undefs, or an earlier rename).
-(def xa-dwo-m-rename-map (locals syms n-anc i recs used m)
+(def- xa-dwo-m-rename-map (locals syms n-anc i recs used m)
   (if (or (null locals) (null syms))
     m
     (let* ((d (car locals))
@@ -935,7 +935,7 @@
 ;; Assemble the rewritten Mach-O 64 object with untouched `__text`/[`__const`]/`__data` bytes, 8 `__DWARF` sections,
 ;; relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr
 ;; bss-sz text-pad data-addr trel-n trel-bytes drel-n drel-bytes leaf ro)` where `ro` is nil or `#(ro-addr ro-bytes ro-pad)`.
-(def xa-dwo-m-assemble ((orig vec) (dw vec) sym-list)
+(def- xa-dwo-m-assemble ((orig vec) (dw vec) sym-list)
   (let* ((leaf (at orig 13))
          (ro (at orig 14))
          (eh (if (fx> (len dw) 14) (at dw 14) ""))

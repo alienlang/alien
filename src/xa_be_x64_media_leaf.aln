@@ -2127,3 +2127,53 @@
     (label "Lr5vlp_xnx") (add-rr 12 15) (add-ri 14 4) (add-ri 5 1) (jmp "Lr5vlp_xlp")
     (label "Lr5vlp_ynx") (mov-rr 0 15) (sub-ri 0 1) (imul-rr 0 13) (add-rr 12 0) (add-ri 3 1) (jmp "Lr5vlp_ylp")
     (label "Lr5vlp_done") (add-ri 4 40) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5) (mov-ri 0 1) (ret)))
+
+;; Scan media-leaf IR for max numeric label ID and collect all non-entry defined string labels (fail-closed on duplicates).
+(def- xa-md-intern-scan (ir fname max-n seen rev)
+  (if (null ir)
+    (cons max-n rev)
+    (let* ((ins (car ir)) (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((numberp lbl)
+             (xa-md-intern-scan (cdr ir) fname (if (fx> lbl max-n) lbl max-n) seen rev))
+            ((and (stringp lbl) (not (equal lbl fname)))
+             (if (has seen lbl)
+               (error (cat "xa-md-intern-local-lbls: duplicate label " (cat lbl (cat " in " fname))))
+               (xa-md-intern-scan (cdr ir) fname max-n (put seen lbl t) (cons lbl rev))))
+            (t (xa-md-intern-scan (cdr ir) fname max-n seen rev))))
+        (xa-md-intern-scan (cdr ir) fname max-n seen rev)))))
+
+;; Assign consecutive integer IDs starting at `next-n` to each local string label in `lbls`.
+(def- xa-md-intern-assign (lbls next-n lmap)
+  (if (null lbls)
+    lmap
+    (xa-md-intern-assign (cdr lbls) (fx+ next-n 1) (put lmap (car lbls) next-n))))
+
+;; Rewrite local string labels in `ir` (ops 0/5/6/7/8/9) to integer local IDs in `lmap`, failing closed on RIP-rel/quad refs.
+(def- xa-md-intern-rw (ir lmap fname acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (op (car ins))
+           (ni (cond
+                 ((and (or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9)) (stringp (nth 1 ins)) (has lmap (nth 1 ins)))
+                  (list op (get lmap (nth 1 ins))))
+                 ((and (or (fx= op 5) (fx= op 6)) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
+                  (list op (nth 1 ins) (get lmap (nth 2 ins))))
+                 ((and (or (fx= op 15) (fx= op 16) (fx= op 180)) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
+                  (error (cat "xa-md-intern-local-lbls: RIP-relative ref to internal label " (cat (nth 2 ins) (cat " in " fname)))))
+                 ((and (or (fx= op 17) (fx= op 47)) (stringp (nth 1 ins)) (has lmap (nth 1 ins)))
+                  (error (cat "xa-md-intern-local-lbls: RIP-relative/quad ref to internal label " (cat (nth 1 ins) (cat " in " fname)))))
+                 (t ins))))
+      (xa-md-intern-rw (cdr ir) lmap fname (cons ni acc)))))
+
+;; Internalize non-entry defined string labels in a hand-assembled media leaf to numeric local IDs before rebasing,
+;; keeping internal branch labels out of template dictionaries, `!LBLOFF` metadata, and the global linker label map.
+(def xa-md-intern-local-lbls (ir fname)
+  (let* ((sc (xa-md-intern-scan ir fname 0 (map) nil))
+         (rev (cdr sc)))
+    (if (null rev)
+      ir
+      (xa-md-intern-rw ir (xa-md-intern-assign (reverse rev) (fx+ (car sc) 1) (map)) fname nil))))

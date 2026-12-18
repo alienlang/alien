@@ -711,17 +711,28 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Builds the 512-bit EVEX AVX-512 fast-path branch for float `xa-air-rt-w1d-x64-ew-routine` kernels (`f64`/`f32`, `w=32`).
-;; Runs a compact 1x 64B/iter ZMM loop over precomputed `k = n >> (sh-vec + 1)`.
-(def- xa-air-rt-w1d-x64-ew-zmm-arm (vop zvt bcast adv1)
+;; Runs a 4x 64B/iter (256B/iter) ZMM main loop, a 1x 64B ZMM tail (0..3), and leaves the 0..1 YMM tail count in `k`.
+(def- xa-air-rt-w1d-x64-ew-zmm-arm (vop zvt bcast adv4 adv1 sh-grp sh-vec)
   (let* ((zstep (if bcast
                   (xa-air-rt-tmpl-s2 '(vstore $x0 d OFF ($x1 (vload $x0 x OFF) zs)) '($x0 $x1) zvt vop)
                   (xa-air-rt-tmpl-s2 '(vstore $x0 d OFF ($x1 (vload $x0 x OFF) (vload $x0 y OFF))) '($x0 $x1) zvt vop)))
          (zs0 (xa-air-rt-w1d-x64-subst-off zstep 0))
+         (zs1 (xa-air-rt-w1d-x64-subst-off zstep 64))
+         (zs2 (xa-air-rt-w1d-x64-subst-off zstep 128))
+         (zs3 (xa-air-rt-w1d-x64-subst-off zstep 192))
+         (zgrp (xa-air-rt-tmpl-subst
+                 '(while (> k 0) $x0 $x1 $x2 $x3 ($@ $x4) (set! k (- k 1)))
+                 '($x0 $x1 $x2 $x3 $x4)
+                 (list zs0 zs1 zs2 zs3 (xa-air-rt-w1d-x64-subst-sym-list adv4 'GRP 256))))
          (zvec (xa-air-rt-tmpl-s2 '(while (> k 0) $x0 ($@ $x1) (set! k (- k 1))) '($x0 $x1)
-                 zs0 (xa-air-rt-w1d-x64-subst-sym-list adv1 'VW 64))))
+                 zs0 (xa-air-rt-w1d-x64-subst-sym-list adv1 'VW 64)))
+         (zbody (xa-air-rt-tmpl-subst
+                  '((set! k (shr n $x0)) $x1 (set! k (and (shr n $x2) 3)) $x3 (set! k (and (shr n $x4) 1)))
+                  '($x0 $x1 $x2 $x3 $x4)
+                  (list (fx+ sh-grp 1) zgrp (fx+ sh-vec 1) zvec sh-vec))))
     (if bcast
-      (xa-air-rt-tmpl-s3 '(let ((zs $x0 (vbcast $x0 $x1))) $x2) '($x0 $x1 $x2) zvt bcast zvec)
-      zvec)))
+      (xa-air-rt-tmpl-s3 '(let ((zs $x0 (vbcast $x0 $x1))) ($@ $x2)) '($x0 $x1 $x2) zvt bcast zbody)
+      (cons 'progn zbody))))
 
 ;; Builds an x86-64 elementwise kernel d[i] = x[i] OP y[i] (or x[i] OP s, s broadcast from the expression `bcast` over
 ;; the f64 param sc) over n lanes: four W-byte vector steps per iteration, single vector steps, then scalar lanes via
@@ -763,18 +774,15 @@
          (ret-form (if ret-res '(ret res) '(ret)))
          (rets (if ret-res '(val) '()))
          (z512-p (and (= w 32) (or (eq (nth 1 vt) 'f64) (eq (nth 1 vt) 'f32))))
-         (grp2-loop (xa-air-rt-tmpl-s3 '(while (> k 0) $x0 $x1 ($@ $x2) (set! k (- k 1)))
-                      '($x0 $x1 $x2) s0 s1 (xa-air-rt-w1d-x64-subst-sym-list adv4 'GRP (* 2 w))))
          (avx-work (xa-air-rt-tmpl-s3 '(progn (set! k (shr n $x0)) $x1 (set! k (and (shr n $x2) 3)))
                      '($x0 $x1 $x2) sh-grp grp-loop sh-vec))
          (vec-part (if z512-p
-                     (list (xa-air-rt-tmpl-s1 '(set! k (shr n $x0)) '$x0 (fx+ sh-vec 1))
-                           (xa-air-rt-tmpl-s2
-                             '(if (and (> k 0) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0)) $x0 $x1)
-                             '($x0 $x1)
-                             (xa-air-rt-w1d-x64-ew-zmm-arm vop (list 'vec (nth 1 vt) (fx* 2 (nth 2 vt))) bcast adv1)
-                             grp2-loop)
-                           (xa-air-rt-tmpl-s1 '(set! k (and (shr n $x0) 1)) '$x0 sh-vec)
+                     (list (xa-air-rt-tmpl-s3
+                             '(if (and (> (shr n $x0) 0) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0)) $x1 $x2)
+                             '($x0 $x1 $x2)
+                             (fx+ sh-vec 1)
+                             (xa-air-rt-w1d-x64-ew-zmm-arm vop (list 'vec (nth 1 vt) (fx* 2 (nth 2 vt))) bcast adv4 adv1 sh-grp sh-vec)
+                             avx-work)
                            vec-loop)
                      (append (cdr avx-work) (list vec-loop))))
          (body (xa-air-rt-tmpl-subst
@@ -1011,28 +1019,34 @@
                       '($x0 $x1 $x2)
                       (xa-air-rt-w1d-simd-vzero-binds '(y0 y1 y2 y3) 4 nil) p-binds r-bind))
          (x86-avx2
-           (xa-air-rt-tmpl-s2
+           (xa-air-rt-tmpl-s4
              '(progn
-                (while (< k lim16) ($@ $x0) ($@ $x1) (set! k (+ k 16)))
+                (while (< k lim32) ($@ $x0) ($@ $x1) (set! k (+ k 32)))
+                (if (< k lim16) (progn ($@ $x2) ($@ $x3) (set! k (+ k 16))))
                 (set! y0 (vadd y0 y1)) (set! y2 (vadd y2 y3)) (set! y0 (vadd y0 y2)))
-             '($x0 $x1)
+             '($x0 $x1 $x2 $x3)
+             (xa-air-rt-w1d-simd-red-steps '(y0 y1 y2 y3 y0 y1 y2 y3) 0 st86 dot-p f32-p 4 nil)
+             (xa-air-rt-w1d-simd-red-adv dot-p (fx* 8 st86))
              (xa-air-rt-w1d-simd-red-steps '(y0 y1 y2 y3) 0 st86 dot-p f32-p 4 nil)
              (xa-air-rt-w1d-simd-red-adv dot-p (fx* 4 st86))))
          (x86-main
            (if (or f32-p dot-p)
              (cdr x86-avx2)
-             (list (xa-air-rt-tmpl-s3
+             (list (xa-air-rt-tmpl-subst
                      '(if (and (>= m 16) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
                         (let ((z0 (vec f64 8) (vzero (vec f64 8))) (z1 (vec f64 8) (vzero (vec f64 8))))
-                          (while (< k lim16) ($@ $x0) ($@ $x1) (set! k (+ k 16)))
+                          (while (< k lim32) ($@ $x0) ($@ $x1) (set! k (+ k 32)))
+                          (if (< k lim16) (progn ($@ $x2) ($@ $x3) (set! k (+ k 16))))
                           (set! y0 (vadd (vget (vec f64 4) z0 0) (vget (vec f64 4) z0 1)))
                           (set! y2 (vadd (vget (vec f64 4) z1 0) (vget (vec f64 4) z1 1)))
                           (set! y0 (vadd y0 y2)))
-                        $x2)
-                     '($x0 $x1 $x2)
-                     (xa-air-rt-w1d-simd-red-steps '(z0 z1) 0 64 nil nil 8 nil)
-                     (xa-air-rt-w1d-simd-red-adv nil 128)
-                     x86-avx2))))
+                        $x4)
+                     '($x0 $x1 $x2 $x3 $x4)
+                     (list (xa-air-rt-w1d-simd-red-steps '(z0 z1 z0 z1) 0 64 nil nil 8 nil)
+                           (xa-air-rt-w1d-simd-red-adv nil 256)
+                           (xa-air-rt-w1d-simd-red-steps '(z0 z1) 0 64 nil nil 8 nil)
+                           (xa-air-rt-w1d-simd-red-adv nil 128)
+                           x86-avx2)))))
          (x86-body
            (xa-air-rt-tmpl-s4
              '(($@ $x0) (while (<= (+ k 4) m) ($@ $x1) ($@ $x2) (set! k (+ k 4))) ($@ $x3))
@@ -1110,17 +1124,29 @@
          (x86-64
            (let ((d ptr (i64->ptr dp)) (x ptr (i64->ptr px)) (y ptr (i64->ptr py))
                  (vs (vec f64 4) (vbcast (vec f64 4) sc)) (k i64 0))
-             (set! k (shr nf 1))
-             (if (and (> k 0) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
+             (if (and (>= nf 2) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx512vl_dq")) 0) 0))
                (let ((zs (vec f64 8) (vbcast (vec f64 8) sc)))
+                 (set! k (shr nf 3))
                  (while (> k 0)
                    (vstore (vec f64 8) d 0 (vfma zs (vload (vec f64 8) x 0) (vload (vec f64 8) y 0)))
-                   (set! d (ptr+ d 64)) (set! x (ptr+ x 64)) (set! y (ptr+ y 64)) (set! k (- k 1))))
-               (while (> k 0)
-                 (vstore (vec f64 4) d 0 (vfma vs (vload (vec f64 4) x 0) (vload (vec f64 4) y 0)))
-                 (vstore (vec f64 4) d 32 (vfma vs (vload (vec f64 4) x 32) (vload (vec f64 4) y 32)))
-                 (set! d (ptr+ d 64)) (set! x (ptr+ x 64)) (set! y (ptr+ y 64)) (set! k (- k 1))))
-             (set! k (and nf 1))
+                   (vstore (vec f64 8) d 64 (vfma zs (vload (vec f64 8) x 64) (vload (vec f64 8) y 64)))
+                   (vstore (vec f64 8) d 128 (vfma zs (vload (vec f64 8) x 128) (vload (vec f64 8) y 128)))
+                   (vstore (vec f64 8) d 192 (vfma zs (vload (vec f64 8) x 192) (vload (vec f64 8) y 192)))
+                   (set! d (ptr+ d 256)) (set! x (ptr+ x 256)) (set! y (ptr+ y 256)) (set! k (- k 1)))
+                 (set! k (and (shr nf 1) 3))
+                 (while (> k 0)
+                   (vstore (vec f64 8) d 0 (vfma zs (vload (vec f64 8) x 0) (vload (vec f64 8) y 0)))
+                   (set! d (ptr+ d 64)) (set! x (ptr+ x 64)) (set! y (ptr+ y 64)) (set! k (- k 1)))
+                 (set! k (and nf 1)))
+               (progn
+                 (set! k (shr nf 2))
+                 (while (> k 0)
+                   (vstore (vec f64 4) d 0 (vfma vs (vload (vec f64 4) x 0) (vload (vec f64 4) y 0)))
+                   (vstore (vec f64 4) d 32 (vfma vs (vload (vec f64 4) x 32) (vload (vec f64 4) y 32)))
+                   (vstore (vec f64 4) d 64 (vfma vs (vload (vec f64 4) x 64) (vload (vec f64 4) y 64)))
+                   (vstore (vec f64 4) d 96 (vfma vs (vload (vec f64 4) x 96) (vload (vec f64 4) y 96)))
+                   (set! d (ptr+ d 128)) (set! x (ptr+ x 128)) (set! y (ptr+ y 128)) (set! k (- k 1)))
+                 (set! k (and nf 3))))
              (while (> k 0)
                (vstore (vec f64 4) d 0 (vfma vs (vload (vec f64 4) x 0) (vload (vec f64 4) y 0)))
                (set! d (ptr+ d 32)) (set! x (ptr+ x 32)) (set! y (ptr+ y 32)) (set! k (- k 1)))

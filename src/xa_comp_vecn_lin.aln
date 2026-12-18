@@ -237,7 +237,7 @@
   (xa-std-format-sexp (xa-vlin-user-tree x)))
 
 ;; Encodes a canonical slot using the uppercase prefix unreachable by lowercase names.
-(def xa-vlin-desc-suffix (x)
+(def- xa-vlin-desc-suffix (x)
   (let* ((c (nth 1 x)) (ts (nth 2 x))
          (xs (xa-vlin-print-terms ts 0 (if (equal c 0) nil (list c)))))
     (cat "#L:" (xa-std-format-sexp (xa-vlin-sum-tree xs)))))
@@ -367,7 +367,7 @@
     (xa-vlin-union-occs (cdr slots) p (cons (list p (car slots) t 'union) acc))))
 
 ;; Validates all variables before dead function elimination, with the declared type in diagnostics.
-(def xa-vlin-chk-anchored (slots tbl raw)
+(def- xa-vlin-chk-anchored (slots tbl raw)
   (if (null slots) t
     (let ((_ (xa-vlin-chk-anchor-names (nth 2 (car slots)) tbl raw)))
       (xa-vlin-chk-anchored (cdr slots) tbl raw))))
@@ -422,7 +422,7 @@
       (or (equal v x) (and (xa-vlin-p x) (assoc v (nth 2 x))) (xa-vlin-mentioned-p v (cdr occs))))))
 
 ;; Installs a self-anchor only for a sole positive multiple of a single name.
-(def xa-vlin-self-anchor (o os tbl)
+(def- xa-vlin-self-anchor (o os tbl)
   (let* ((x (nth 1 o)) (ts (if (xa-vlin-p x) (nth 2 x) nil)))
     (if (and (pairp ts) (null (cdr ts)) (null (nth 2 o)) (> (cdr (car ts)) 0)
              (null (xa-avl-get (car (car ts)) tbl)) (null (xa-vlin-mentioned-p (car (car ts)) os)))
@@ -450,7 +450,7 @@
       (xa-vlin-anchor-selves (cdr os) (cons o before) tbl1))))
 
 ;; Maps each established length name to (value, self-anchor parameter, prerequisite guard).
-(def xa-vlin-anchor-map (params pts os)
+(def- xa-vlin-anchor-map (params pts os)
   (xa-vlin-anchor-selves os nil (xa-vlin-anchor-atoms params pts nil)))
 
 ;; Reports C3 rather than letting any nullable or missing parameter fabricate a length.
@@ -475,7 +475,7 @@
     (xa-vlin-guard-sum (cdr xs) (if (equal acc 0) (car xs) (list '__xa_b_+ acc (car xs))))))
 
 ;; Substitutes the established anchors into a canonical runtime length relation.
-(def xa-vlin-guard-expr (x tbl)
+(def- xa-vlin-guard-expr (x tbl)
   (let ((w (xa-vlin-parts x)))
     (xa-vlin-guard-sum (xa-vlin-guard-terms (nth 1 w) tbl x nil) (car w))))
 
@@ -499,7 +499,7 @@
       (if (xa-vlin-nonneg-syn-p x) nil (list '__xa_b_>= e 0)))))
 
 ;; Accumulates the two phases separately so source parameter order cannot affect anchors.
-(def xa-vlin-param-guards (os tbl as rs)
+(def- xa-vlin-param-guards (os tbl as rs)
   (if (null os)
     (cons (reverse as) (reverse rs))
     (let* ((o (car os)) (x (nth 1 o)) (s (xa-vlin-self-guard o tbl)))
@@ -666,7 +666,7 @@
     (t nil)))
 
 ;; Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
-(def xa-vlin-sv-set-subtag (rtn)
+(def- xa-vlin-sv-set-subtag (rtn)
   (case (xa-kv-code rtn " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_i32_vec_simd_batch:d rt_fbip_i32_vec_simd_batch:d rt_b_i32_vec_cms3_add:d rt_fbip_i32_vec_cms3_add:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_aes128_ecb_into:e rt_fbip_secret_slot_aes128_ecb_into:e rt_b_secret_slot_aes256_ecb_into:e rt_fbip_secret_slot_aes256_ecb_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f ")
     (97 56)
     (98 136)

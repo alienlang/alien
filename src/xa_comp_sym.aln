@@ -561,7 +561,7 @@
 ;; and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
 ;; `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
 ;; get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
-(def xa-sym-case-verify (ms cls strictdef)
+(def- xa-sym-case-verify (ms cls strictdef)
   (let* ((isopen (and (null strictdef) (xa-sym-case-any-def-p cls)))
          (sc (xa-sym-case-scan cls ms nil nil (if isopen 2 0)))
          (miss (if isopen nil (xa-sym-case-missing ms (car sc)))))
