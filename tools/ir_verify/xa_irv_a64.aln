@@ -2354,15 +2354,19 @@
       ((xav-a64-catch-enter-5-at-p imap s lim (fx- i 4)) (fx- i 4))
       (t -1))))
 
-;; True when store `i` is the compiler's catch-record pop `(ldr-x R 28 208) (ldr-x R R 0) (str-x R 28 208)`: it
-;; reinstalls the link word of the current catch top.
+;; True when store `i` is the compiler's catch-record pop `(ldr-x R0 28 208) (ldr-x R1 R0 0) (str-x R1 28 208)`
+;; (for any GPRs `0 <= R0, R1 < 28`, including `R0 == R1`): it reinstalls the link word of the current catch top.
 (def- xav-a64-catch-pop-at-p ((imap vec) (s i64) (i i64)) -> bool
   (let ((ins (at imap i)))
     (and (fx>= i (fx+ s 2)) (eq (car ins) 'str-x) (fx= (xav-i2 ins) 28) (fx= (xav-i3 ins) 208)
-         (let ((r (xav-i1 ins)))
-           (and (fx< r 28)
-                (equal (at imap (fx- i 1)) (list 'ldr-x r r 0))
-                (equal (at imap (fx- i 2)) (list 'ldr-x r 28 208)))))))
+         (let ((r1 (xav-i1 ins))
+               (p1 (at imap (fx- i 1)))
+               (p2 (at imap (fx- i 2))))
+           (and (fx>= r1 0) (fx< r1 28) (eq (car p1) 'ldr-x)
+                (let ((r0 (xav-i2 p1)))
+                  (and (fx>= r0 0) (fx< r0 28)
+                       (equal p1 (list 'ldr-x r1 r0 0))
+                       (equal p2 (list 'ldr-x r0 28 208)))))))))
 
 ;; Build the CFG edge from a potential throw point in state `st` (a call, or with `trap-p` a trap branch) to the
 ;; innermost own catch handler of stack `h`: the unwinder pops the record and lands with the record's sp and x29, every
