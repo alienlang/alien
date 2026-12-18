@@ -110717,6 +110717,10 @@
 (spin-hint))))
 (routine \"rt_otel_spin_unlock\" ((lp i64)) -> () (attrs noguard no-tc)
 (store-rel i64 (i64->ptr lp) 0 0))
+(routine \"rt_otel_ts_to_ns\" ((ts ptr)) -> (i64) (attrs noguard no-tc)
+(let ((sec i64 (load i64 ts 0)) (ns i64 (load i64 ts 8)))
+(if (or (u> sec 9223372036) (u>= ns 1000000000) (and (== sec 9223372036) (> ns 854775807))) (ret -1))
+(ret (+ (* sec 1000000000) ns))))
 (routine \"rt_otel_linux_clk_raw\" ((clk i64)) -> (i64) (attrs noguard no-tc)
 (impl
 (linux-glibc
@@ -110724,20 +110728,27 @@
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 clk (ptr->i64 ts))))))
 (if (!= rc 0) (set! rc (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (static
-(let* ((ts ptr (alloca 16)) (clo i64 (val->i64 (data \"rt_vdso_clock_clo\")))
-(fn i64 (load-acq i64 (i64->ptr (+ clo 8)) 0))
-(rc i64 (if (> fn 0)
-(sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val (ptr->i64 ts))))))
-(sys clock_gettime clk (ptr->i64 ts)))))
+(let ((ts ptr (alloca 16)) (rc i64 -1))
+(impl
+(x86-64
+(let ((fn i64 (load-acq i64 (i64->ptr (sym-addr \"rt_vdso_clock_fn\")) 0)))
+(if (> fn 0)
+(let ((clo ptr (alloca 16)))
+(store i64 clo 8 fn)
+(set! rc (sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or (ptr->i64 clo) 4)) (i64->val clk) (i64->val (ptr->i64 ts)))))))))))
+(portable
+(let* ((clo i64 (val->i64 (data \"rt_vdso_clock_clo\"))) (fn i64 (load-acq i64 (i64->ptr (+ clo 8)) 0)))
+(if (> fn 0)
+(set! rc (sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val (ptr->i64 ts)))))))))))
 (if (!= rc 0) (set! rc (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (portable
 (let* ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))))
 (routine \"rt_otel_mono_raw\" () -> (i64) (attrs noguard no-tc)
 (impl
 (wasm32 (tailcall \"rt_wasm_clock_ns\" 1))
@@ -110745,7 +110756,7 @@
 (let* ((ts ptr (alloca 16))
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 6 (ptr->i64 ts))))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (windows
 (let* ((cnt ptr (alloca 8)) (frq ptr (alloca 8))
 (ok1 i64 (sext i64 (trunc i32 (call-ext-raw \"QueryPerformanceCounter\" 0 (ptr->i64 cnt)))))
@@ -110762,7 +110773,7 @@
 (let* ((ts ptr (alloca 16))
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 0 (ptr->i64 ts))))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (windows
 (let ((ft ptr (alloca 8)))
 (call-ext-raw-void \"GetSystemTimePreciseAsFileTime\" 0 (ptr->i64 ft))
@@ -111132,7 +111143,7 @@
   (xa-std-parse-lisp
     "(routine \"rt_otel_enc_any\" ((el val) (dst i64) (pos i64) (lim i64) (dep i64) (nc ptr)) -> (i64) (attrs noguard)
 (let* ((w i64 (val->i64 el)) (tg i64 (and w 7)))
-(if (== tg 0) (tailcall \"rt_otel_enc_val\" el 1 (nil) dst pos lim dep nc))
+(if (or (== tg 0) (== tg 6)) (tailcall \"rt_otel_enc_val\" el 1 (nil) dst pos lim dep nc))
 (if (== tg 2) (tailcall \"rt_otel_enc_val\" el 6 (nil) dst pos lim dep nc))
 (if (== w 7) (tailcall \"rt_otel_enc_val\" el 4 (nil) dst pos lim dep nc))
 (if (== w (val->i64 (load val (i64->ptr (sym-addr \"rt_val_t\")) 0)))
@@ -112286,7 +112297,14 @@
 (let ((warr i64 (load-acq i64 gp 488)))
 (if (!= warr 0) (progn (call \"rt_pal_munmap_raw\" warr 4096) (store-rel i64 gp 488 0))))
 (call \"rt_otel_clear_sidecars\")
-(call \"rt_otel_unmap_all_extents\") (ret)))
+(let* ((_uok i64 (call \"rt_otel_unmap_all_extents\"))
+(keep_dp i64 (load i64 gp 288)) (keep_dc i64 (load i64 gp 296))
+(keep_eu i64 (load i64 gp 344)) (keep_su i64 (load i64 gp 112)) (keep_bu i64 (load i64 gp 120)))
+(memset gp (trunc i8 0) 512)
+(store i64 gp 112 keep_su) (store i64 gp 120 keep_bu)
+(store i64 gp 288 keep_dp) (store i64 gp 296 keep_dc) (store i64 gp 344 keep_eu)
+(store i64 gp 480 -1)
+(memset (i64->ptr (+ g 16896)) (trunc i8 0) 26112) (ret))))
 (routine \"rt_otel_after_fork_core\" ((tc i64) (max_ed i64)) -> (i64) (attrs noguard no-tc)
 (impl
 (windows (ret 3))
@@ -112336,7 +112354,7 @@
 (if (== rc 1) (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_fq\")))
 (if (== rc 2) (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_fmm\")))
 (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_unsup\")))))
-(routine \"alien_otel_after_fork\" () -> (i64) (attrs noguard no-tc)
+(routine \"rt_otel_lib_after_fork\" () -> (i64) (attrs noguard no-tc)
 (impl
 (static (ret -1))
 (portable
@@ -112528,13 +112546,13 @@
 
 ;; Emit one OTel scope-exit `call.rt` (`span_end`, `ctx_exit`, or `sync_op_exit`, single or `_mv`) and record its cap.
 (def xa-air-l-emit-otel-exit (kind tokv mv-p st)
-  (let* ((rt (cond
-               ((fx= kind 0) (if mv-p "rt_otel_span_end_mv" "rt_otel_span_end"))
-               ((fx= kind 1) (if mv-p "rt_otel_ctx_exit_mv" "rt_otel_ctx_exit"))
-               (t (if mv-p "rt_otel_sync_op_exit_mv" "rt_otel_sync_op_exit"))))
-         (cap (if (fx= kind 2) 1025 1024))
-         (st1 (xa-air-l-st-add-cap st cap)))
-    (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym rt) (list 'var tokv)) st1)))
+  (let ((rt (cond
+              ((fx= kind 0) (if mv-p "rt_otel_span_end_mv" "rt_otel_span_end"))
+              ((fx= kind 1) (if mv-p "rt_otel_ctx_exit_mv" "rt_otel_ctx_exit"))
+              (t (if mv-p "rt_otel_sync_op_exit_mv" "rt_otel_sync_op_exit")))))
+    (->> (if (fx= kind 2) 1025 1024)
+      (xa-air-l-st-add-cap st)
+      (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym rt) (list 'var tokv))))))
 
 ;; Unwind `otel-stack` LIFO down to target suffix `stop` before lexical `return-val` or dynamic `h.catch-ret`.
 (def xa-air-l-unwind-otel-loop (cur stop mv-p st)
@@ -112552,32 +112570,34 @@
          (tokv (if (symbolp toks) (xa-sb-get-val (str toks) env) nil))
          (old-os (xa-air-l-st-ostack st))
          (bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st)) want-mv)))
-    (if (not (stringp tokv))
-      (xa-air-l-cont (list 'err "air-lower: __xa_otel_end requires SSA token binding") kstk st)
-      (if (fx= kind 2)
-        (let* ((mkeys (xa-air-l-st-mutkeys st))
-               (pre-mv (xa-air-l-st-mutvals st))
-               (be (xa-air-l-fresh-blk "ose_" st))
-               (bo (xa-air-l-fresh-blk "oso_" (cdr be)))
-               (bj (xa-air-l-fresh-blk "osj_" (cdr bo)))
-               (ip (xa-air-l-emit1 "osp" "b1" "h.is" (list (list 'imm-kind "pair") (list 'var tokv)) (cdr bj)))
-               (st1 (xa-air-l-close-blk
-                      (xa-air-mk-term "br"
-                        (list (list 'var (car ip)) (list 'blk-ref (car be) nil) (list 'blk-ref (car bo) nil)) nil nil)
-                      (cdr ip)))
-               (st2 (xa-air-l-open-blk (car be) nil nil st1))
-               (st3 (xa-air-l-emit-otel-exit 2 tokv nil st2))
-               (pr (xa-air-l-res-to-vars (list 'ok tokv) bmv st3))
-               (evargs (xa-air-l-map-vars (car pr) nil))
-               (emargs (if (null mkeys) nil (xa-air-l-mut-blk-args-keys mkeys pre-mv nil)))
-               (ejargs (if (null emargs) evargs (xa-append-fast evargs emargs)))
-               (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) ejargs)) nil nil) (cdr pr)))
-               (st5 (xa-air-l-st-set-ostack (xa-air-l-open-blk (car bo) nil nil st4) (cons (cons 2 tokv) old-os))))
-          (xa-air-l-eval-seq body env nil bmv
-            (cons (list 'otel-end 2 tokv old-os in-tail want-mv (car bj) bmv mkeys) kstk) st5))
-        (let ((st1 (xa-air-l-st-set-ostack st (cons (cons kind tokv) old-os))))
-          (xa-air-l-eval-seq body env nil bmv
-            (cons (list 'otel-end kind tokv old-os in-tail want-mv nil bmv nil) kstk) st1))))))
+    (cond
+      ((not (stringp tokv))
+       (xa-air-l-cont (list 'err "air-lower: __xa_otel_end requires SSA token binding") kstk st))
+      ((fx= kind 2)
+       (let* ((mkeys (xa-air-l-st-mutkeys st))
+              (pre-mv (xa-air-l-st-mutvals st))
+              (be (xa-air-l-fresh-blk "ose_" st))
+              (bo (xa-air-l-fresh-blk "oso_" (cdr be)))
+              (bj (xa-air-l-fresh-blk "osj_" (cdr bo)))
+              (ip (xa-air-l-emit1 "osp" "b1" "h.is" (list (list 'imm-kind "pair") (list 'var tokv)) (cdr bj)))
+              (st1 (xa-air-l-close-blk
+                     (xa-air-mk-term "br"
+                       (list (list 'var (car ip)) (list 'blk-ref (car be) nil) (list 'blk-ref (car bo) nil)) nil nil)
+                     (cdr ip)))
+              (st2 (xa-air-l-open-blk (car be) nil nil st1))
+              (st3 (xa-air-l-emit-otel-exit 2 tokv nil st2))
+              (pr (xa-air-l-res-to-vars (list 'ok tokv) bmv st3))
+              (evargs (xa-air-l-map-vars (car pr) nil))
+              (emargs (if (null mkeys) nil (xa-air-l-mut-blk-args-keys mkeys pre-mv nil)))
+              (ejargs (if (null emargs) evargs (xa-append-fast evargs emargs)))
+              (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) ejargs)) nil nil) (cdr pr)))
+              (st5 (xa-air-l-st-set-ostack (xa-air-l-open-blk (car bo) nil nil st4) (cons (cons 2 tokv) old-os))))
+         (xa-air-l-eval-seq body env nil bmv
+           (cons (list 'otel-end 2 tokv old-os in-tail want-mv (car bj) bmv mkeys) kstk) st5)))
+      (t
+       (let ((st1 (xa-air-l-st-set-ostack st (cons (cons kind tokv) old-os))))
+         (xa-air-l-eval-seq body env nil bmv
+           (cons (list 'otel-end kind tokv old-os in-tail want-mv nil bmv nil) kstk) st1))))))
 
 ;; Close an `--otel` scope frame (`with-span`, `otel-with-ctx`, or `otel-with-sync-op`) preserving single/MV results.
 (def xa-air-l-cont-otel-end (vres fr rem st)
@@ -459953,7 +459973,7 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-obj-otel-roots (cmod lib-p)
   (if (xa-cmod-otel-p cmod)
     (if lib-p
-      '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind")
+      '("rt_otel_lib_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind")
       '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind"))
     nil))
 
@@ -460847,6 +460867,24 @@ BJ U2 ^ !BJ0 xA8w
 ;; Return `--lib` lifecycle export names: all 19 (core + ext-bytes) when `eb-p`, else the 6 core lifecycle names.
 (def xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
+;; Return the prefixed C symbol name for `alien_otel_after_fork` under `--lib-prefix`.
+(def xa-obj-otel-fork-sym (lib-pfx)
+  (cat (if (stringp lib-pfx) lib-pfx "") "alien_otel_after_fork"))
+;; Prepend an x86-64 `<pfx>alien_otel_after_fork` wrapper thunk when `otel-p` (Win64 saves nonvol regs + GetLastError).
+(def xa-obj-x64-otel-fork-wrap (lib-pfx otel-p win64-p ir)
+  (if otel-p
+    (let ((sym (xa-obj-otel-fork-sym lib-pfx)))
+      (xa-append-fast
+        (if win64-p
+          (xa-be-x64-win64-life-wrap0 sym "rt_otel_lib_after_fork")
+          (list (list 0 sym) '(7 "rt_otel_lib_after_fork")))
+        ir))
+    ir))
+;; Prepend an AArch64 `<pfx>alien_otel_after_fork` wrapper thunk when `otel-p`.
+(def xa-obj-a64-otel-fork-wrap (lib-pfx otel-p ir)
+  (if otel-p
+    (xa-append-fast (list (list 'lbl (xa-obj-otel-fork-sym lib-pfx)) '(b "rt_otel_lib_after_fork")) ir)
+    ir))
 ;; Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
 (def xa-obj-x64-prewarm-init-ir (entry-ir aead-p sha-p r15-p in-init acc)
   (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
@@ -460957,7 +460995,7 @@ BJ U2 ^ !BJ0 xA8w
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs0 (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
-         (gdefs (if (and lib-p (xa-cmod-otel-p cmod2)) (cons "alien_otel_after_fork" gdefs0) gdefs0))
+         (gdefs (if (and lib-p (xa-cmod-otel-p cmod2)) (cons (xa-obj-otel-fork-sym lib-pfx) gdefs0) gdefs0))
          (bopts (list (cons 'lib-p lib-p)
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
@@ -461030,7 +461068,8 @@ BJ U2 ^ !BJ0 xA8w
       lrt-out
       (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
                          (cond
-                           (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p))
+                           (lib-p (xa-obj-x64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod2) win64-p
+                                    (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p)))
                            (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
                            (t main-ir0))))
          (exact-p (not uses-jit-p))
@@ -461213,7 +461252,7 @@ BJ U2 ^ !BJ0 xA8w
       lrt-ir
       (let* ((entry-ir (xa-obj-a64-use-err-h htake-p
                          (cond
-                           (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))
+                           (lib-p (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))
                            (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                            (t main-ir0))))
          (exact-p (not uses-jit-p))
@@ -461306,7 +461345,7 @@ BJ U2 ^ !BJ0 xA8w
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
-                  (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons "alien_otel_after_fork" (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
+                  (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons (xa-obj-otel-fork-sym lib-pfx) (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
                   (cons "main" exp-csyms)))
          (watch (xa-obj-x64-str-set gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
@@ -463920,7 +463959,7 @@ BJ U2 ^ !BJ0 xA8w
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (xa-air-rt-bclo-keys-for bclo-tbl otel-p)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (core-roots0 (cons otel-sym (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots))))
-         (core-roots (if otel-p (xa-append-fast '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") core-roots0) core-roots0)) (extra-roots (xa-append-fast req-syms core-roots))
+         (core-roots (if otel-p (xa-append-fast '("rt_otel_lib_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") core-roots0) core-roots0)) (extra-roots (xa-append-fast req-syms core-roots))
          (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil)) (link-mode (cons 'compact-lib obj-alts))
          (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t)) (rt-pr (xa-air-rt-shaken-mod-from-refs-mode td1 u-refs0 extra-roots nil link-mode))
          (rt-mod (car rt-pr)) (rt-lbl-map (cdr rt-pr)) (rt-fns (xa-air-mod-funcs rt-mod))
@@ -463931,7 +463970,7 @@ BJ U2 ^ !BJ0 xA8w
          (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod1 ra-tgt td1))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
-         (entry-ir (xa-lrt-x64-rt-shared-tramps td tc-r15-p))
+         (entry-ir (xa-obj-x64-otel-fork-wrap "" otel-p nil (xa-lrt-x64-rt-shared-tramps td tc-r15-p)))
          (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
          (pre-refs (->> req-m (xa-obj-x64-collect-ref-lbls entry-ir) (xa-obj-x64-irs-collect-ref-lbls rt-irs)
                      (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl)))
@@ -463956,7 +463995,8 @@ BJ U2 ^ !BJ0 xA8w
          (ext-syms (xa-lrt-x64-collect-all-exts ncode ndata def-m))
          (_rchk (if has-from (xa-lrt-check-req-defined req-syms def-m) t))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td nil td)))
-         (gdefs (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil)))
+         (gdefs0 (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil))
+         (gdefs (if otel-p (cons "alien_otel_after_fork" gdefs0) gdefs0)))
     (->>
       (list (cons 'lib-p t) (cons 'lib-pfx "") (cons 'rt-bss-labels rt-bss-labels)
             (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target td))
@@ -463976,7 +464016,7 @@ BJ U2 ^ !BJ0 xA8w
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (xa-air-rt-bclo-keys-for bclo-tbl otel-p)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (core-roots0 (cons otel-sym (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots))))
-         (core-roots (if otel-p (xa-append-fast '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") core-roots0) core-roots0)) (extra-roots (xa-append-fast req-syms core-roots))
+         (core-roots (if otel-p (xa-append-fast '("rt_otel_lib_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") core-roots0) core-roots0)) (extra-roots (xa-append-fast req-syms core-roots))
          (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil)) (link-mode (cons 'compact-lib obj-alts))
          (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t)) (raw (xa-air-rt-shaken-raw-from-refs-opts td1 u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw)) (rt-rforms0 (nth 1 raw)) (rt-sigs (nth 2 raw)) (rt-lbl-map (nth 3 raw))
@@ -463984,7 +464024,7 @@ BJ U2 ^ !BJ0 xA8w
          (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod0))
          (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p td1)) rt-rforms0 rt-names-m))
          (rr (xa-obj-a64-compile-rt-rforms (car pswap) td1 rt-sigs rt-lbl-map rt-dm cmod1 ra-tgt t)) (cmod3 (car rr)) (rt-irs (cdr rr))
-         (entry-ir (xa-lrt-a64-rt-shared-tramps td)) (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
+         (entry-ir (xa-obj-a64-otel-fork-wrap "" otel-p (xa-lrt-a64-rt-shared-tramps td))) (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
          (t-refs (xa-obj-a64-irs-collect-ref-lbls rt-irs req-m)) (bclo-refs (if has-from (xa-be-a64-merge-bclos bclo-refs0
                         (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
                           (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data cmod3 bclo-tbl))) (xa-air-rt-bclo-keys-for bclo-tbl otel-p)))
@@ -464005,7 +464045,8 @@ BJ U2 ^ !BJ0 xA8w
          (data-all (xa-append-fast (car rt-split) udata))
          (def-m (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-air-opt-sb-add-ps (cddr rt-split) (map)))))
          (_rchk (if has-from (xa-lrt-check-req-defined req-syms def-m) t))
-         (gdefs (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil))
+         (gdefs0 (xa-lrt-hidden-rt-globals (map-keys def-m) req-m t nil))
+         (gdefs (if otel-p (cons "alien_otel_after_fork" gdefs0) gdefs0))
          (opts (list (cons 'lib-p t) (cons 'lib-pfx "") (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
          (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td opts)))
@@ -464140,7 +464181,7 @@ BJ U2 ^ !BJ0 xA8w
                            (xa-obj-flatten-irs-rev (nth 0 mv-res) nil) (xa-obj-flatten-irs-rev (nth 1 mv-res) nil)
                            (nth 2 mv-res) init-ir) nil)) (ncode (xa-norm-insts code-all))
          (live-lbls (if uses-jit-p nil (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-collect-ref-lbls udata (map)))))
-         (rt-base (if uses-jit-p (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-shaken bclo-refs nil live-lbls)))
+         (rt-base (if uses-jit-p (xa-air-m4b-rt-data-opts-otel bclo-refs nil (xa-cmod-otel-p cmod0)) (xa-air-m4b-rt-data-shaken bclo-refs nil live-lbls)))
          (rt-pal0 (xa-air-m4b-rt-data-pal-for tgt-desc))
          (rt-pal (if uses-jit-p rt-pal0 (xa-obj-x64-shake-pal-data rt-pal0 live-lbls nil nil nil)))
          (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49)) (rt-bss-labels (cddr rt-split))
@@ -464152,7 +464193,8 @@ BJ U2 ^ !BJ0 xA8w
                   (xa-rt-bss-bind-labels rt-bss-labels 0) (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata)))
          (_xcol (xa-obj-check-extern-collisions exts def-m)) (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc))) (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs0 (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs (if (and lib-p (xa-cmod-otel-p cmod0)) (cons (xa-obj-otel-fork-sym lib-pfx) gdefs0) gdefs0))
          (bopts (list (cons 'lib-p lib-p) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels) (cons 'tc-r15 tc-r15-p) (cons 'win64 win64-p) (cons 'target tgt-desc)))
          (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts) ncode "x86-64" (if lib-p exp-csyms nil)))))
@@ -514036,7 +514078,7 @@ BJ U2 ^ !BJ0 xA8w
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
                   (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
                   (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
-                  (entry-ir (xa-obj-x64-use-err-h htake-p (cond (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
+                  (entry-ir (xa-obj-x64-use-err-h htake-p (cond (lib-p (xa-obj-x64-otel-fork-wrap pfx otel-p nil (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil)))
                               (sa-p (xa-obj-x64-sa-anchor-main main-ir0 t)) (t main-ir0))))
                   (code-all (xa-obj-flatten-irs-rev
                               (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
@@ -514073,7 +514115,7 @@ BJ U2 ^ !BJ0 xA8w
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p
                            (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
-                             (if otel-p (cons "alien_otel_after_fork" g0) g0))
+                             (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
                            (cons "main" exp-csyms))))
              (cons (xa-obj-elf-emit
                      (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
@@ -515239,7 +515281,7 @@ BJ U2 ^ !BJ0 xA8w
                               (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) td1
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
-                  (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil))
+                  (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-obj-a64-otel-fork-wrap pfx otel-p (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil)))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
                   (code-all (xa-obj-flatten-irs-rev
                               (list entry-ir exp-ir cb-ir tramp-ir
@@ -515265,7 +515307,7 @@ BJ U2 ^ !BJ0 xA8w
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p1
                            (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
-                             (if otel-p (cons "alien_otel_after_fork" g0) g0))
+                             (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
