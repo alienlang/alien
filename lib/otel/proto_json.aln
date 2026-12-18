@@ -6,9 +6,9 @@
 (module otel.proto_json
   (export
     otel-u64-to-udec otel-u64-to-sdec
-    otel-json-encode-trace-request
-    otel-json-encode-metrics-request
-    otel-json-encode-logs-request)
+    otel-json-encode-trace-request otel-json-encode-trace-request-ex
+    otel-json-encode-metrics-request otel-json-encode-metrics-request-ex
+    otel-json-encode-logs-request otel-json-encode-logs-request-ex)
 
   (import sjson :as j)
   (import base64 :as b64)
@@ -87,9 +87,10 @@
              ((s2 !strbuf) (push-anyval s1 (at xs i))))
         (push-val-arr s2 xs (fx+ i 1) n))))
 
-  ;; Push a JSON array of OTLP KeyValue objects into sb.
+  ;; Push a deduplicated (last-wins after UTF-8 normalization) JSON array of OTLP KeyValue objects into sb.
   (def- push-attrs ((sb !strbuf) (xs (vec pw/OtelAttr))) -> !strbuf
-    (strbuf-push-byte! (push-attrs-loop (strbuf-push-byte! sb 91) xs 0 (len xs)) 93))
+    (let ((ded (pw/otel-dedup-attrs xs)))
+      (strbuf-push-byte! (push-attrs-loop (strbuf-push-byte! sb 91) ded 0 (len ded)) 93)))
 
   ;; Tail-recursive worker for push-attrs.
   (def- push-attrs-loop ((sb !strbuf) (xs (vec pw/OtelAttr)) (i i64) (n i64)) -> !strbuf
@@ -199,18 +200,23 @@
       (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
         (push-spans-loop (push-span s1 (at xs i)) xs (fx+ i 1) n))))
 
-  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest as strict RFC 8259 JSON.
-  (def otel-json-encode-trace-request ((res pw/OtelResource) (sc pw/OtelScope)
-                                       (spans (vec pw/OtelRawSpan)) (schema-url str)) -> str
+  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest as strict RFC 8259 JSON with independent schema URLs.
+  (def otel-json-encode-trace-request-ex ((res pw/OtelResource) (sc pw/OtelScope) (spans (vec pw/OtelRawSpan))
+                                          (res-schema-url str) (scope-schema-url str)) -> str
     (let* (((s0 !strbuf) (strbuf-new 256))
            ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceSpans\":[{\"resource\":") res))
            ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeSpans\":[{\"scope\":") sc))
            ((s3 !strbuf) (push-spans-loop (strbuf-push-str! s2 ",\"spans\":[") spans 0 (len spans)))
            ((s4 !strbuf) (strbuf-push-byte! s3 93))
-           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s5 !strbuf) (if (fx> (len scope-schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") scope-schema-url) s4))
            ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
-           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
+           ((s7 !strbuf) (if (fx> (len res-schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") res-schema-url) s6)))
       (strbuf-to-str (strbuf-push-str! s7 "}]}"))))
+
+  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest as strict RFC 8259 JSON using a shared schema URL.
+  (def otel-json-encode-trace-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                       (spans (vec pw/OtelRawSpan)) (schema-url str)) -> str
+    (otel-json-encode-trace-request-ex res sc spans schema-url schema-url))
 
   ;; Push a JSON array of unsigned 64-bit decimal strings into sb.
   (def- push-u64-str-arr ((sb !strbuf) (xs (vec pw/OtelU64)) (i i64) (n i64)) -> !strbuf
@@ -332,18 +338,24 @@
       (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
         (push-metrics-loop (push-metric s1 (at ms i)) ms (fx+ i 1) n))))
 
-  ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest as strict RFC 8259 JSON.
-  (def otel-json-encode-metrics-request ((res pw/OtelResource) (sc pw/OtelScope)
-                                         (metrics (vec pw/OtelWireMetric)) (schema-url str)) -> str
+  ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest as strict RFC 8259 JSON with independent schema URLs.
+  (def otel-json-encode-metrics-request-ex ((res pw/OtelResource) (sc pw/OtelScope)
+                                            (metrics (vec pw/OtelWireMetric))
+                                            (res-schema-url str) (scope-schema-url str)) -> str
     (let* (((s0 !strbuf) (strbuf-new 256))
            ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceMetrics\":[{\"resource\":") res))
            ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeMetrics\":[{\"scope\":") sc))
            ((s3 !strbuf) (push-metrics-loop (strbuf-push-str! s2 ",\"metrics\":[") metrics 0 (len metrics)))
            ((s4 !strbuf) (strbuf-push-byte! s3 93))
-           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s5 !strbuf) (if (fx> (len scope-schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") scope-schema-url) s4))
            ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
-           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
+           ((s7 !strbuf) (if (fx> (len res-schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") res-schema-url) s6)))
       (strbuf-to-str (strbuf-push-str! s7 "}]}"))))
+
+  ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest as strict RFC 8259 JSON using a shared schema URL.
+  (def otel-json-encode-metrics-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                         (metrics (vec pw/OtelWireMetric)) (schema-url str)) -> str
+    (otel-json-encode-metrics-request-ex res sc metrics schema-url schema-url))
 
   ;; Push one OtelWireLog JSON object into sb.
   (def- push-log ((sb !strbuf) (lg pw/OtelWireLog)) -> !strbuf
@@ -372,15 +384,21 @@
       (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
         (push-logs-loop (push-log s1 (at xs i)) xs (fx+ i 1) n))))
 
-  ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest as strict RFC 8259 JSON.
-  (def otel-json-encode-logs-request ((res pw/OtelResource) (sc pw/OtelScope)
-                                      (logs (vec pw/OtelWireLog)) (schema-url str)) -> str
+  ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest as strict RFC 8259 JSON with independent schema URLs.
+  (def otel-json-encode-logs-request-ex ((res pw/OtelResource) (sc pw/OtelScope)
+                                         (logs (vec pw/OtelWireLog))
+                                         (res-schema-url str) (scope-schema-url str)) -> str
     (let* (((s0 !strbuf) (strbuf-new 256))
            ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceLogs\":[{\"resource\":") res))
            ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeLogs\":[{\"scope\":") sc))
            ((s3 !strbuf) (push-logs-loop (strbuf-push-str! s2 ",\"logRecords\":[") logs 0 (len logs)))
            ((s4 !strbuf) (strbuf-push-byte! s3 93))
-           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s5 !strbuf) (if (fx> (len scope-schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") scope-schema-url) s4))
            ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
-           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
-      (strbuf-to-str (strbuf-push-str! s7 "}]}")))))
+           ((s7 !strbuf) (if (fx> (len res-schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") res-schema-url) s6)))
+      (strbuf-to-str (strbuf-push-str! s7 "}]}"))))
+
+  ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest as strict RFC 8259 JSON using a shared schema URL.
+  (def otel-json-encode-logs-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                      (logs (vec pw/OtelWireLog)) (schema-url str)) -> str
+    (otel-json-encode-logs-request-ex res sc logs schema-url schema-url)))
