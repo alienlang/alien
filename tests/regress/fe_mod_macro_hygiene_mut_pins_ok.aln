@@ -1,0 +1,764 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Mutation-pin regression suite for module macro hygiene scanners, walkers, and precision gates:
+;; if-some/if-match scanner pushers, unquote-splicing walker, qualified/unqualified catch-return macros,
+;; value-only imported functions, imported ->> steps, dual-reach macro ordering, per-form binder scoping,
+;; and nested-quasiquote/vec-lit/lambda-catch/caught-head/import-only/rvfl1/local-R-key/IIFE/lookup/pack-dyn precision.
+
+;; Shared external modules.
+(module mp_ext_q
+  (export qbail qmac qid wc)
+  (def qbail (v) (if (pairp v) (return-val v) 0))
+  (defmacro qmac (x) `(return-val ,x))
+  (def id-inner (x) x)
+  (def qid (x) (id-inner x))
+  (defmacro wc (body) `(catch-return ,body)))
+
+(module mp_ext_shad_mac
+  (export first car wc)
+  (defmacro first (x) `(return-val ,x))
+  (defmacro car (x) `(return-val ,x))
+  (defmacro wc (body) `(catch-return ,body)))
+
+(module mp_ext_shad_fn
+  (export first equal not)
+  (def first (v) (if (pairp v) (return-val v) 0))
+  (def equal (a b) (if (pairp b) (return-val b) a))
+  (def not (v) (if (pairp v) (return-val v) 0)))
+
+;; ---- A. Scanner & walker capture pins ----
+
+;; A1. if-some binding initialiser opaque call in helper (scan-step mode 0).
+(module mp_ifsome_init_rv
+  (import mp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if-some (x (q/qbail v)) x 0))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A2. if-some binding initialiser indirect call in helper (scan-step mode 1).
+(module mp_ifsome_init_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (if-some (x (f v)) x 0))
+  (defmacro m () (catch-return (let ((chk (run bail (list 'helper)))) (+ chk 1)))))
+
+;; A3. if-some binding initialiser rv fnval in macro (scan-step mode 2).
+(module mp_ifsome_init_fnval
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m ()
+    (if-some (fs (list bail))
+      (catch-return (let ((r (run (car fs) (list 'helper)))) (+ r 1)))
+      0)))
+
+;; A4. if-match scrutinee opaque call in helper (scan-step mode 0).
+(module mp_ifmatch_scrut_rv
+  (import mp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if-match x (q/qbail v) x 0))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A5. if-match scrutinee indirect call in helper (scan-step mode 1).
+(module mp_ifmatch_scrut_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (if-match x (f v) x 0))
+  (defmacro m () (catch-return (let ((chk (run bail (list 'helper)))) (+ chk 1)))))
+
+;; A6. if-match scrutinee rv fnval in macro (scan-step mode 2).
+(module mp_ifmatch_scrut_fnval
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m ()
+    (if-match (cons g _) (list bail)
+      (catch-return (let ((r (run g (list 'helper)))) (+ r 1)))
+      0)))
+
+;; A7. Walker qq-loop unquote-splicing.
+(module mp_qq_splice_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () `(progn ,@(list (list 'helper)))))
+
+;; A8. Nested quasiquote double unquote return-val in helper (push-qq depth decrement).
+(module mp_qq_double_unquote_rv
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (let ((_ ``(a ,,(if (pairp v) (return-val v) 0)))) 0))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A9. Qualified imported macro wrapping catch-return (rvfl1 in general call arm).
+(module mp_qual_imp_catch_mac
+  (import mp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m () (q/wc (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A10. Unqualified imported macro wrapping catch-return (rvfl1 in ismac call arm).
+(module mp_unqual_imp_catch_mac
+  (import mp_ext_shad_mac :only (wc))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m () (wc (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A11. Helper-built payload called through value-ref outside rvfl (R key for inrv symbol).
+(module mp_rv_val_outside_rvfl
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap () (let ((chk (bail (list 'helper)))) (+ chk 1)))
+  (defmacro m ()
+    (let ((f wrap))
+      (catch-return (let ((r (funcall f))) (+ r 1))))))
+
+;; A12. Imported function shadowing safe builtin used only as a value (:only).
+(module mp_imp_fn_val_only
+  (import mp_ext_shad_fn :only (first))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (run first (list 'helper)))) (+ r 1)))))
+
+;; A13. Bare-imported function shadowing safe builtin used only as a value.
+(module mp_imp_fn_val_bare
+  (import mp_ext_shad_fn)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (run first (list 'helper)))) (+ r 1)))))
+
+;; A14. Helper with unqualified imported ->> symbol step shadowing safe builtin.
+(module mp_imp_thr_helper
+  (import mp_ext_shad_fn :only (first))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def wrap (v) (->> v first))
+  (defmacro m () (catch-return (let ((r (wrap (list 'helper)))) (+ r 1)))))
+
+;; A15. Lambda with unqualified imported ->> symbol step shadowing safe builtin.
+(module mp_imp_thr_lambda
+  (import mp_ext_shad_fn :only (first))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m ()
+    (catch-return (let ((r (run (lambda (x) (->> x first)) (list 'helper)))) (+ r 1)))))
+
+;; A16. Lambda with rset0 helper ->> symbol step.
+(module mp_rset0_thr_lambda
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (let ((chk (funcall f v))) (+ chk 1)))
+  (defmacro m ()
+    (catch-return (let ((r (run (lambda (x) (->> x bail)) (list 'helper)))) (+ r 1)))))
+
+;; A17. Dual-reach helper ordering A: plain macro defined before catch-return macro.
+(module mp_dual_order_a
+  (export helper m-plain m-rv)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap (c) (let ((chk (if (eq c 1) (bail (list 'helper)) 0))) (+ chk 1)))
+  (defmacro m-plain () (wrap 0))
+  (defmacro m-rv () (catch-return (let ((r (wrap 1))) (+ r 1)))))
+
+;; A18. Dual-reach helper ordering B: catch-return macro defined before plain macro.
+(module mp_dual_order_b
+  (export helper m-rv m-plain)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap (c) (let ((chk (if (eq c 1) (bail (list 'helper)) 0))) (+ chk 1)))
+  (defmacro m-rv () (catch-return (let ((r (wrap 1))) (+ r 1))))
+  (defmacro m-plain () (wrap 0)))
+
+;; ---- B. Per-form binder-scope capture pins ----
+
+;; B1. Plain let binder named like consume/safe builtin in helper (scan-step mode 1).
+(module mp_scope_let_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v)
+    (let* ((not f)
+           (chk (not v)))
+      (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B2. Plain let binder named like consume builtin in macro walker.
+(module mp_scope_let_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (let ((not (lambda (x) x))) (not (list 'helper)))))
+
+;; B3. let* first binder named like builtin called in second binding RHS in helper (scan-step isstar).
+(module mp_scope_letstar_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (let* ((not f) (chk (not v))) (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B4. let* first binder named like consume builtin called in second binding RHS in macro walker.
+(module mp_scope_letstar_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (let* ((not (lambda (x) x)) (r (not (list 'helper)))) r)))
+
+;; B5. match clause pattern binder named like builtin in helper (push-mcls-ind).
+(module mp_scope_match_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v)
+    (match (cons f 0)
+      ((cons not _) (let ((chk (not v))) (+ chk 1)))
+      (_ 0)))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B6. match clause pattern binder named like consume builtin in macro walker.
+(module mp_scope_match_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (match (cons (lambda (x) x) 0)
+      ((cons not _) (not (list 'helper)))
+      (_ nil))))
+
+;; B7. bind binder named like builtin in helper (scan-step bind).
+(module mp_scope_bind_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (bind (not _) (values f 0) (let ((chk (not v))) (+ chk 1))))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B8. bind binder named like consume builtin in macro walker.
+(module mp_scope_bind_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (bind (not _) (values (lambda (x) x) 0) (not (list 'helper)))))
+
+;; B9. if-match pattern binder named like builtin in helper (scan-step if-match).
+(module mp_scope_ifm_then_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v)
+    (if-match (cons not _) (cons f 0) (let ((chk (not v))) (+ chk 1)) 0))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B10. if-match pattern binder named like consume builtin in macro then-branch.
+(module mp_scope_ifm_then_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (if-match (cons not _) (cons (lambda (x) x) 0) (not (list 'helper)) nil)))
+
+;; B11. if-match pattern binder named like module helper does not shadow else-branch.
+(module mp_scope_ifm_else_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (def mk () (list 'helper))
+  (defmacro m () (if-match (cons mk _) 0 nil (mk))))
+
+;; B12. if-some binder named like consume builtin in macro then-branch.
+(module mp_scope_ifsome_then_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (if-some (not (lambda (x) x)) (not (list 'helper)) nil)))
+
+;; B13. if-some binder named like module helper does not shadow else-branch.
+(module mp_scope_ifsome_else_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (def mk () (list 'helper))
+  (defmacro m () (if-some (mk nil) nil (mk))))
+
+;; B14. if-some binder named like builtin in helper (scan-step if-some).
+(module mp_scope_ifsome_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) (if-some (not f) (let ((chk (not v))) (+ chk 1)) 0))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B15. Helper parameter named like builtin in indirect scan (seed-rv add-params).
+(module mp_scope_hlp_param_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (not v) (let ((chk (not v))) (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B16. Helper parameter named like consume builtin in walker (spec-fix add-params).
+(module mp_scope_hlp_param_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (not) (not (list 'helper)))
+  (defmacro m () (run (lambda (x) x))))
+
+;; B17. Lambda parameter named like builtin in helper (scan-step lambda add-params).
+(module mp_scope_lam_param_scan
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f v) ((lambda (not) (let ((chk (not v))) (+ chk 1))) f))
+  (defmacro m () (catch-return (let ((r (run bail (list 'helper)))) (+ r 1)))))
+
+;; B18. Lambda parameter named like consume builtin in macro walker.
+(module mp_scope_lam_param_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (let ((g (lambda (not) (not (list 'helper)))))
+      (funcall g (lambda (x) x)))))
+
+;; B19. IIFE lambda parameter named like consume builtin in macro walker.
+(module mp_scope_iife_param_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () ((lambda (not) (not (list 'helper))) (lambda (x) x))))
+
+;; B20. ->> lambda step parameter named like consume builtin in macro walker.
+(module mp_scope_thr_lam_walk
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (->> (lambda (x) x) ((lambda (not) (not (list 'helper)))))))
+
+;; B21. ->> symbol step named like consume builtin shadowed by local variable (thread-step isloc bypass).
+(module mp_scope_thr_sym_loc
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (let ((not (lambda (x) x))) (->> (list 'helper) not))))
+
+;; B22. Nested quasiquote double unquote in walker qq-loop (depth decrement).
+(module mp_qq_walk_double_unquote
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (nth 1 (nth 1 (nth 1 ``(a ,,(list 'helper)))))))
+
+;; ---- C. Data-precision pins ----
+
+;; C1. Nested quasiquote depth hides inner depth-1 unquote from return-val scanner.
+(module mp_prec_qq_depth
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def d (x) (if (null ``(a ,(return-val 1))) x x))
+  (defmacro m () (catch-return (if (equal (d 'helper) 'helper) 1 0))))
+
+;; C2. collect-refs preserves caught flag inside quasiquote unquote under catch-return.
+(module mp_prec_cref_qq_caught
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def d (x) (let ((_ (catch-return `(a ,(bail 0))))) x))
+  (defmacro m () (catch-return (if (equal (d 'helper) 'helper) 1 0))))
+
+;; C3. Literal vector #(...) is skipped by scan-step and collect-refs.
+(module mp_prec_vec_lit
+  (export helper m1 m2 m3)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def d1 (x) (if (null #((return-val 1))) x x))
+  (def d2 (x) (if (null #(bail)) x x))
+  (def d3 (f x) (if (null #((f 1))) x x))
+  (defmacro m1 () (catch-return (if (equal (d1 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (d2 'helper) 'helper) 1 0)))
+  (defmacro m3 () (catch-return (if (equal (d3 1 'helper) 'helper) 1 0))))
+
+;; C4. catch-return inside a lambda prevents mode-2 fnval over-approximation.
+(module mp_prec_lam_catch_rv
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def run (f x) (funcall f x))
+  (defmacro m1 ()
+    (let ((f (lambda (x) (catch-return (return-val x)))))
+      (catch-return (if (equal (run f 'helper) 'helper) 1 0))))
+  (defmacro m2 ()
+    (let ((f (lambda (x) (catch-return (progn (return-val x) x)))))
+      (catch-return (if (equal (run f 'helper) 'helper) 1 0)))))
+
+;; C5. catch-return inside a lambda calling an rset0 helper prevents mode-2 fnval over-approximation.
+(module mp_prec_lam_catch_rset0
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run (f x) (funcall f x))
+  (defmacro m ()
+    (let ((f (lambda (x) (progn (catch-return (bail 0)) x))))
+      (catch-return (if (equal (run f 'helper) 'helper) 1 0)))))
+
+;; C6. collect-refs ignores caught helper calls in head position.
+(module mp_prec_cref_caught_head
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def d (x) (progn (catch-return (bail 0)) x))
+  (defmacro m () (catch-return (if (equal (d 'helper) 'helper) 1 0))))
+
+;; C7. :only import adds only listed names to macs (unlisted exports stay builtin).
+(module mp_prec_imp_only
+  (import mp_ext_shad_mac :only (first))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m () (catch-return (if (equal (car (list 'helper)) 'helper) 1 0))))
+
+;; C8. rvfl1 does not turn on for non-flowing opaque calls outside catch-return.
+(module mp_prec_rvfl1_nonflow
+  (import mp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (if (equal (q/qid (let ((v 'helper)) (progn (bail v) v))) 'helper) 1 0)))
+
+;; C9. rvfl1 does not turn on for flowing non-opaque helper calls outside catch-return.
+(module mp_prec_rvfl1_nonopq
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def id-int (x) x)
+  (defmacro m ()
+    (id-int (if (equal (let ((v 'helper)) (progn (bail v) v)) 'helper) 1 0))))
+
+;; C10. Local call inside catch-return does not emit R-key for a same-named module helper.
+(module mp_prec_loc_no_rkey
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def f () (let ((v 'helper)) (if (and (equal (bail v) 0) (equal v 'helper)) 1 0)))
+  (defmacro m1 () (f))
+  (defmacro m2 ()
+    (catch-return
+      (let ((f (lambda (x) x)))
+        (f 1)))))
+
+;; C11. Local ->> step inside catch-return does not emit R-key for a same-named module helper.
+(module mp_prec_loc_thr_no_rkey
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def f () (let ((v 'helper)) (if (and (equal (bail v) 0) (equal v 'helper)) 1 0)))
+  (defmacro m1 () (f))
+  (defmacro m2 ()
+    (catch-return
+      (let ((f (lambda (x) x)))
+        (->> 1 f)))))
+
+;; C12. Pure IIFE in helper is not classified as an indirect call when has-fv holds.
+(module mp_prec_iife_not_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def d (x) ((lambda (y) y) x))
+  (defmacro m () (catch-return (if (equal (d 'helper) 'helper) 1 0))))
+
+;; C13. Lookup rule excludes quoted probe for get, map-get, assoc, and member in flowing position.
+(module mp_prec_lookup_get
+  (export helper m1 m2 m3 m4)
+  (def helper () -> i64 99)
+  (defmacro m1 ()
+    (let ((mp (put (map) (sym "helper") 1)))
+      (or (get mp 'helper) 0)))
+  (defmacro m2 ()
+    (let ((mp (put (map) (sym "helper") 1)))
+      (or (map-get mp 'helper) 0)))
+  (defmacro m3 ()
+    (let ((al (list (cons (sym "helper") 1))))
+      (let ((hit (assoc 'helper al)))
+        (if (pairp hit) (cdr hit) 0))))
+  (defmacro m4 ()
+    (let ((xs (list (sym "helper"))))
+      (or (and (member 'helper xs) 1) 0))))
+
+;; C14. pack-dyn in runtime helper does not trigger false opaque call or trait-name fnval seed.
+(module mp_prec_pack_dyn
+  (export helper Disp show h-dyn m)
+  (trait (Disp a) (show ((x a)) -> i64))
+  (impl (Disp i64)
+    ;; Returns the integer value.
+    (def show ((x i64)) -> i64 x))
+  (def helper () -> i64 99)
+  (def h-dyn ((x i64)) -> (dyn Disp) (pack-dyn Disp x))
+  (def run (f x) (funcall f x))
+  (defmacro m ()
+    (let ((id (lambda (y) y)))
+      (catch-return (if (equal (run id 'helper) 'helper) 1 0)))))
+
+;; C15. Macro parameters stay in lexical scope in specs-rv-fnval-p and do not trigger opaque fnval seed.
+(module mp_prec_mac_param
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f x) (funcall f x))
+  (defmacro m (unknown_param)
+    (let ((id (lambda (y) y)))
+      (if (null unknown_param)
+        0
+        (catch-return (if (equal (run id 'helper) 'helper) 1 0))))))
+
+;; C16. Helper parameter called directly or via ->> stays in lex in direct-rv / push-thread kind 0.
+(module mp_prec_hlp_param_direct
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def d1 (fnparam x) (fnparam x))
+  (def d2 (fnparam x) (->> x fnparam))
+  (defmacro m1 ()
+    (let ((id (lambda (y) y)))
+      (catch-return (if (equal (d1 id 'helper) 'helper) 1 0))))
+  (defmacro m2 ()
+    (let ((id (lambda (y) y)))
+      (catch-return (if (equal (d2 id 'helper) 'helper) 1 0)))))
+
+;; C17. Safe builtins get-or and map-get-or stay non-opaque inside catch-return.
+(module mp_prec_safe_bi
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m1 () (catch-return (if (equal (get-or (map) 'k 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (map-get-or (map) 'k 'helper) 'helper) 1 0))))
+
+;; C19. Nullary ADT variant predicate stays in ctors (non-opaque inside catch-return).
+(module mp_prec_nullary_pred
+  (export helper NTag NEmpty NVal m)
+  (data NTag NEmpty (NVal (v i64)))
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (if (equal (let ((v 'helper)) (progn (NEmpty-p NEmpty) v)) 'helper)
+        (if (equal (let ((v 'helper)) (progn (NEmpty-p v) v)) 'helper) 1 0)
+        0))))
+
+;; C21. Local call outside catch-return does not set isopq/rvfl1 (head-fl isloc guard).
+(module mp_prec_loc_no_rvfl1
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (let ((myfn (lambda (x) x)))
+      (myfn (if (equal (let ((v 'helper)) (progn (bail v) v)) 'helper) 1 0)))))
+
+;; C22. Consume builtin (equal) in flowing tail position keeps arguments non-flowing.
+(module mp_prec_consume_tail
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (equal (sym "helper") 'helper)))
+
+;; C23. Caught return-val and caught indirect call in helpers stay out of rvh.
+(module mp_prec_caught_rv_ind
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def d-rv (x) (progn (catch-return (return-val 0)) x))
+  (defmacro m1 () (catch-return (if (equal (d-rv 'helper) 'helper) 1 0)))
+  (defmacro m2 () 1))
+
+(module mp_prec_caught_ind_only
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def d-ind (f x) (progn (catch-return (f 0)) x))
+  (defmacro m ()
+    (let ((id (lambda (y) y)))
+      (catch-return (if (equal (d-ind id 'helper) 'helper) 1 0)))))
+
+;; C24. Walker qq-loop nested quasiquote depth and quoted hole ',x preserve data quotes.
+(module mp_prec_qq_walk_depth
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (defmacro m1 ()
+    (let ((v 'helper))
+      (or (and ``(a ,v) (if (equal v 'helper) 1 0)) 0)))
+  (defmacro m2 () `',(let ((v 'helper)) v)))
+
+;; C25. Local symbol reference inside catch-return does not emit R-key for same-named helper.
+(module mp_prec_loc_sym_no_rkey
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def f () (let ((v 'helper)) (if (and (equal (bail v) 0) (equal v 'helper)) 1 0)))
+  (defmacro m1 () (f))
+  (defmacro m2 () (catch-return (let ((f 1)) f))))
+
+;; C26. Dotted rest parameter stays in lex in add-params (does not trigger opaque fnval seed).
+(module mp_prec_dotted_rest
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f x) (funcall f x))
+  (defmacro m (a . restarg)
+    (let ((id (lambda (y) y)))
+      (if (or (null a) (null restarg))
+        0
+        (catch-return (if (equal (run id 'helper) 'helper) 1 0))))))
+
+;; C27. Definer quote rule keeps defined name unqualified in flowing (list 'def 'helper ...).
+(module mp_prec_definer_def
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (list 'quote (nth 1 (list 'def 'helper '() 1)))))
+
+(import mp_ifsome_init_rv :as mp_ifsome_init_rv)
+(import mp_ifsome_init_ind :as mp_ifsome_init_ind)
+(import mp_ifsome_init_fnval :as mp_ifsome_init_fnval)
+(import mp_ifmatch_scrut_rv :as mp_ifmatch_scrut_rv)
+(import mp_ifmatch_scrut_ind :as mp_ifmatch_scrut_ind)
+(import mp_ifmatch_scrut_fnval :as mp_ifmatch_scrut_fnval)
+(import mp_qq_splice_walk :as mp_qq_splice_walk)
+(import mp_qq_double_unquote_rv :as mp_qq_double_unquote_rv)
+(import mp_qual_imp_catch_mac :as mp_qual_imp_catch_mac)
+(import mp_unqual_imp_catch_mac :as mp_unqual_imp_catch_mac)
+(import mp_rv_val_outside_rvfl :as mp_rv_val_outside_rvfl)
+(import mp_imp_fn_val_only :as mp_imp_fn_val_only)
+(import mp_imp_fn_val_bare :as mp_imp_fn_val_bare)
+(import mp_imp_thr_helper :as mp_imp_thr_helper)
+(import mp_imp_thr_lambda :as mp_imp_thr_lambda)
+(import mp_rset0_thr_lambda :as mp_rset0_thr_lambda)
+(import mp_dual_order_a :as mp_dual_order_a)
+(import mp_dual_order_b :as mp_dual_order_b)
+(import mp_scope_let_scan :as mp_scope_let_scan)
+(import mp_scope_let_walk :as mp_scope_let_walk)
+(import mp_scope_letstar_scan :as mp_scope_letstar_scan)
+(import mp_scope_letstar_walk :as mp_scope_letstar_walk)
+(import mp_scope_match_scan :as mp_scope_match_scan)
+(import mp_scope_match_walk :as mp_scope_match_walk)
+(import mp_scope_bind_scan :as mp_scope_bind_scan)
+(import mp_scope_bind_walk :as mp_scope_bind_walk)
+(import mp_scope_ifm_then_scan :as mp_scope_ifm_then_scan)
+(import mp_scope_ifm_then_walk :as mp_scope_ifm_then_walk)
+(import mp_scope_ifm_else_walk :as mp_scope_ifm_else_walk)
+(import mp_scope_ifsome_then_walk :as mp_scope_ifsome_then_walk)
+(import mp_scope_ifsome_else_walk :as mp_scope_ifsome_else_walk)
+(import mp_scope_ifsome_scan :as mp_scope_ifsome_scan)
+(import mp_scope_hlp_param_scan :as mp_scope_hlp_param_scan)
+(import mp_scope_hlp_param_walk :as mp_scope_hlp_param_walk)
+(import mp_scope_lam_param_scan :as mp_scope_lam_param_scan)
+(import mp_scope_lam_param_walk :as mp_scope_lam_param_walk)
+(import mp_scope_iife_param_walk :as mp_scope_iife_param_walk)
+(import mp_scope_thr_lam_walk :as mp_scope_thr_lam_walk)
+(import mp_scope_thr_sym_loc :as mp_scope_thr_sym_loc)
+(import mp_qq_walk_double_unquote :as mp_qq_walk_double_unquote)
+(import mp_prec_qq_depth :as mp_prec_qq_depth)
+(import mp_prec_cref_qq_caught :as mp_prec_cref_qq_caught)
+(import mp_prec_vec_lit :as mp_prec_vec_lit)
+(import mp_prec_lam_catch_rv :as mp_prec_lam_catch_rv)
+(import mp_prec_lam_catch_rset0 :as mp_prec_lam_catch_rset0)
+(import mp_prec_cref_caught_head :as mp_prec_cref_caught_head)
+(import mp_prec_imp_only :as mp_prec_imp_only)
+(import mp_prec_rvfl1_nonflow :as mp_prec_rvfl1_nonflow)
+(import mp_prec_rvfl1_nonopq :as mp_prec_rvfl1_nonopq)
+(import mp_prec_loc_no_rkey :as mp_prec_loc_no_rkey)
+(import mp_prec_loc_thr_no_rkey :as mp_prec_loc_thr_no_rkey)
+(import mp_prec_iife_not_ind :as mp_prec_iife_not_ind)
+(import mp_prec_lookup_get :as mp_prec_lookup_get)
+(import mp_prec_pack_dyn :as mp_prec_pack_dyn)
+(import mp_prec_mac_param :as mp_prec_mac_param)
+(import mp_prec_hlp_param_direct :as mp_prec_hlp_param_direct)
+(import mp_prec_safe_bi :as mp_prec_safe_bi)
+(import mp_prec_nullary_pred :as mp_prec_nullary_pred)
+(import mp_prec_loc_no_rvfl1 :as mp_prec_loc_no_rvfl1)
+(import mp_prec_consume_tail :as mp_prec_consume_tail)
+(import mp_prec_caught_rv_ind :as mp_prec_caught_rv_ind)
+(import mp_prec_caught_ind_only :as mp_prec_caught_ind_only)
+(import mp_prec_qq_walk_depth :as mp_prec_qq_walk_depth)
+(import mp_prec_loc_sym_no_rkey :as mp_prec_loc_sym_no_rkey)
+(import mp_prec_dotted_rest :as mp_prec_dotted_rest)
+(import mp_prec_definer_def :as mp_prec_definer_def)
+
+;; Use-site shadow returning 7; every hygienic macro expansion must return 99 instead.
+(def helper () -> i64 7)
+
+;; Evaluates all mutation-pin capture and precision checks.
+(def main ()
+  (list
+    (mp_ifsome_init_rv/m)
+    (mp_ifsome_init_ind/m)
+    (mp_ifsome_init_fnval/m)
+    (mp_ifmatch_scrut_rv/m)
+    (mp_ifmatch_scrut_ind/m)
+    (mp_ifmatch_scrut_fnval/m)
+    (mp_qq_splice_walk/m)
+    (mp_qq_double_unquote_rv/m)
+    (mp_qual_imp_catch_mac/m)
+    (mp_unqual_imp_catch_mac/m)
+    (mp_rv_val_outside_rvfl/m)
+    (mp_imp_fn_val_only/m)
+    (mp_imp_fn_val_bare/m)
+    (mp_imp_thr_helper/m)
+    (mp_imp_thr_lambda/m)
+    (mp_rset0_thr_lambda/m)
+    (mp_dual_order_a/m-plain)
+    (mp_dual_order_a/m-rv)
+    (mp_dual_order_b/m-rv)
+    (mp_dual_order_b/m-plain)
+    (mp_scope_let_scan/m)
+    (mp_scope_let_walk/m)
+    (mp_scope_letstar_scan/m)
+    (mp_scope_letstar_walk/m)
+    (mp_scope_match_scan/m)
+    (mp_scope_match_walk/m)
+    (mp_scope_bind_scan/m)
+    (mp_scope_bind_walk/m)
+    (mp_scope_ifm_then_scan/m)
+    (mp_scope_ifm_then_walk/m)
+    (mp_scope_ifm_else_walk/m)
+    (mp_scope_ifsome_then_walk/m)
+    (mp_scope_ifsome_else_walk/m)
+    (mp_scope_ifsome_scan/m)
+    (mp_scope_hlp_param_scan/m)
+    (mp_scope_hlp_param_walk/m)
+    (mp_scope_lam_param_scan/m)
+    (mp_scope_lam_param_walk/m)
+    (mp_scope_iife_param_walk/m)
+    (mp_scope_thr_lam_walk/m)
+    (mp_scope_thr_sym_loc/m)
+    (mp_qq_walk_double_unquote/m)
+    (mp_prec_qq_depth/m)
+    (mp_prec_cref_qq_caught/m)
+    (mp_prec_vec_lit/m1)
+    (mp_prec_vec_lit/m2)
+    (mp_prec_vec_lit/m3)
+    (mp_prec_lam_catch_rv/m1)
+    (mp_prec_lam_catch_rv/m2)
+    (mp_prec_lam_catch_rset0/m)
+    (mp_prec_cref_caught_head/m)
+    (mp_prec_imp_only/m)
+    (mp_prec_rvfl1_nonflow/m)
+    (mp_prec_rvfl1_nonopq/m)
+    (mp_prec_loc_no_rkey/m1)
+    (mp_prec_loc_no_rkey/m2)
+    (mp_prec_loc_thr_no_rkey/m1)
+    (mp_prec_loc_thr_no_rkey/m2)
+    (mp_prec_iife_not_ind/m)
+    (mp_prec_lookup_get/m1)
+    (mp_prec_lookup_get/m2)
+    (mp_prec_lookup_get/m3)
+    (mp_prec_lookup_get/m4)
+    (mp_prec_pack_dyn/m)
+    (mp_prec_mac_param/m 1)
+    (mp_prec_hlp_param_direct/m1)
+    (mp_prec_hlp_param_direct/m2)
+    (mp_prec_safe_bi/m1)
+    (mp_prec_safe_bi/m2)
+    (mp_prec_nullary_pred/m)
+    (mp_prec_loc_no_rvfl1/m)
+    (if (mp_prec_consume_tail/m) 1 0)
+    (mp_prec_caught_rv_ind/m1)
+    (mp_prec_caught_ind_only/m)
+    (mp_prec_qq_walk_depth/m1)
+    (if (equal (mp_prec_qq_walk_depth/m2) (sym "helper")) 1 0)
+    (mp_prec_loc_sym_no_rkey/m1)
+    (mp_prec_loc_sym_no_rkey/m2)
+    (mp_prec_dotted_rest/m 1 2)
+    (if (equal (mp_prec_definer_def/m) (sym "helper")) 1 0)))
