@@ -4357,15 +4357,19 @@ static bool rt_cfo_qd_pack_file(RtCfoCtx *c) {
                               c->out_h, c->errcode, c->errbuf, c->errsz);
 }
 
-/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: fused persistent-pool M-token FP32 verification. */
+/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M [strict]: fused persistent-pool M-token FP32
+ * verification. strict = 1 fails with WPACK_ACTIVE when a projection or lm_head weight has a non-f32
+ * CPU_WPACK, so a caller standing in for the plan decode never reads raw rows the plan would not. */
 static bool rt_cfo_llama_verify_f32(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 5)) return false;
+    if (c->ntoks != 6 && !rt_cfo_argc(c, 5)) return false;
     RtSlot *desc = NULL, *meta = NULL, *kv = NULL;
-    int64_t m = 0;
+    int64_t m = 0, strict = 0;
     if (!rt_cfo_ref(c, 1, &desc) || !rt_cfo_ref(c, 2, &meta) || !rt_cfo_ref(c, 3, &kv) ||
         !rt_cfo_i64(c, 4, 1, &m))
         return false;
-    return rt_op_llama_verify_f32(c->st, desc, meta, kv, m, c->out_h, c->errcode, c->errbuf, c->errsz);
+    if (c->ntoks == 6 && !rt_cfo_i64(c, 5, 0, &strict)) return false;
+    if (strict > 1) return rt_op_err(c->errcode, c->errbuf, c->errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 strict must be 0 or 1");
+    return rt_op_llama_verify_f32(c->st, desc, meta, kv, m, strict == 1, c->out_h, c->errcode, c->errbuf, c->errsz);
 }
 
 /* CPU_LLAMA_SPEC_RUN packed_desc meta k_draft max_new: single-RPC speculative decode loop. */

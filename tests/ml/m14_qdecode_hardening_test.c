@@ -526,13 +526,13 @@ static void spec_qdecode_hardening_cases(RtState *st) {
     memcpy(VD, vd_good, sizeof(vd_good));
     /* Overflowing n_pos * hd rejected. */
     VD[7] = INT64_MAX / 4;
-    CHECK(!rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, &out, code, msg, sizeof(msg)));
+    CHECK(!rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, false, &out, code, msg, sizeof(msg)));
     memcpy(VD, vd_good, sizeof(vd_good));
     /* Writable page 1 aliasing prefix page 0 (pos0 = 3 -> writes pos 3 on bt[0]=0 and pos 4 on bt[1]=0). */
     VM[0] = 0; VM[1] = 1; VM[2] = 3; VM[3] = 4;
     VM[4] = 0; VM[5] = 3; VM[6] = 0; VM[7] = 0;
     VM[8] = 0; VM[9] = 0;
-    CHECK(!rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, &out, code, msg, sizeof(msg)));
+    CHECK(!rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, false, &out, code, msg, sizeof(msg)));
 
     /* 2. CPU_LLAMA_SPEC_RUN: portable ggml_q8_0 draft (runs on BOTH portable & AVX-512 builds!):
      * V-pool geometry mismatch, negative/NaN eps & zero/neg scale, overflow, aliased bt, and matched-EOS KV commit! */
@@ -624,7 +624,7 @@ static void spec_qdecode_hardening_cases(RtState *st) {
         VM[4] = 0; VM[5] = 0; VM[6] = 0; VM[7] = 1;
         VM[8] = 0; VM[9] = 1;
         out = 0;
-        CHECK(rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, &out, code, msg, sizeof(msg)));
+        CHECK(rt_op_llama_verify_f32(st, &st->slots[s_vd], &st->slots[s_vm], &st->slots[s_vk], 2, false, &out, code, msg, sizeof(msg)));
         if (out) {
             const RtSlot *ps = rt_lookup_handle(st, out);
             CHECK(ps && ps->numel == 4 && isnan(((const float *)ps->host_ptr)[0]) && isnan(((const float *)ps->host_ptr)[1]));
@@ -739,7 +739,7 @@ static void spec_qdecode_hardening_cases(RtState *st) {
         VM[4] = 0; VM[5] = 0; VM[6] = 0; VM[7] = 1;
         VM[8] = 0; VM[9] = 1;
         out = 0;
-        CHECK(rt_op_llama_verify_f32(st, &st->slots[s_vd18], &st->slots[s_vm], &st->slots[s_vk], 2, &out, code, msg, sizeof(msg)));
+        CHECK(rt_op_llama_verify_f32(st, &st->slots[s_vd18], &st->slots[s_vm], &st->slots[s_vk], 2, false, &out, code, msg, sizeof(msg)));
         if (out) {
             const RtSlot *ps = rt_lookup_handle(st, out);
             CHECK(ps && ps->numel == 4 && isnan(((const float *)ps->host_ptr)[0]) && isnan(((const float *)ps->host_ptr)[1]));
