@@ -688,7 +688,7 @@
     (char-code-at t) (byte t)
     (symbol-to-string t) (string-to-symbol t) (sym t)
     (number-to-string t) (str t) (string-to-number t) (int t) (f64 t)
-    (len t) (at t)
+    (len t) (at t) (otel-enabled-p t)
     (else nil)))
 
 ;; Reserve the native byte and word primitives without treating them as proved or exempting their range checks.

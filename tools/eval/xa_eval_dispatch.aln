@@ -60,6 +60,9 @@
     (ffi-null-ptr
      (xae-arity0 arg-vals "ffi-null-ptr")
      0)
+    (otel-enabled-p
+     (xae-arity0 arg-vals "otel-enabled-p")
+     nil)
     (ffi-ptr-null?
      (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
        (= p 0)))
@@ -574,7 +577,7 @@
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try xa-std-sort-keys
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
-                 ffi-null-ptr ffi-ptr-null?
+                 ffi-null-ptr ffi-ptr-null? otel-enabled-p
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (vec (xae-t21-reg-builtins (xae-word-reg-builtins m2)) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil

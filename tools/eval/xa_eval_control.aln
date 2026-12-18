@@ -464,7 +464,7 @@
   (let ((dc (if (fx> (len desc) 13) (at desc 13) -1)))
     (if (and (fixnump dc) (fx< dc 0))
       (xae-apply-clo-d desc arg-vals genv d)
-      (let* ((ctx (if (fx> (len genv) 18) (at genv 18) 767))
+      (let* ((ctx (if (fx> (len genv) 18) (at genv 18) (xae-caps-all)))
              (nctx (xae-caps-narrow ctx (if (fixnump dc) dc (xae-caps-resolve dc arg-vals genv)))))
         (if (fx= nctx ctx)
           (xae-apply-clo-d desc arg-vals genv d)
@@ -772,7 +772,7 @@
                (eq (at (at desc 4) 7) (at genv 7))
                (let ((dc (if (fx> (len desc) 13) (at desc 13) -1)))
                  (or (and (fixnump dc) (fx< dc 0))
-                     (xae-caps-keeps-p (if (fx> (len genv) 18) (at genv 18) 767) dc))))
+                     (xae-caps-keeps-p (if (fx> (len genv) 18) (at genv 18) (xae-caps-all)) dc))))
         (let ((fl (at desc 11)))
           (cond
             ((fx= fl 0) (xae-call-plain-d desc args lenv genv d))
