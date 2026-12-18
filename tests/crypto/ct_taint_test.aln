@@ -2112,11 +2112,12 @@
        "    (if (fx> (at (signstate-a st) 0) 0) (at (signstate-s2 st) 1) (at (signstate-s2 st) 2)))\n"))
 
 ;; Struct parameter specs of the fixture: a Field is a raw i64 struct of five secret limbs, an EdPoint a boxed struct
-;; of four Fields, a DecapsKey (ekey (k = 3, public ek, t-hat, A-hat, H(ek)), secret s-hat, secret z) and an ML-DSA-65
-;; SignState (Params constants, public A, secret s1 / s2 / t0, mu and rho).
+;; of four Fields, DecapsKey for k = 2 (ML-KEM-512) and k = 3 (ML-KEM-768), and an ML-DSA-65 SignState.
 (def- st-fe () -> str "r[xxxxx]")
 (def- st-pt () -> str (cat "[" (st-fe) (st-fe) (st-fe) (st-fe) "]"))
 (def- st-dk () -> str "0[[3SVVS]ns]")
+;; ML-KEM-512 (k = 2) DecapsKey struct parameter spec (public rank 2 + ek/t-hat/A-hat/H(ek), secret s-hat and z).
+(def- st-dk512 () -> str "0[[2SVVS]ns]")
 (def- st-ss () -> str "0[[6.5.4.49.196.524288.261888.55.48.4.20.4]Vnnnss]")
 
 ;; Struct-field code that must PASS both levels on both targets.
@@ -2127,6 +2128,8 @@
           (cat "crypto_field25519/fp-select:0" fe ",1" fe ",2x") (cat "crypto_field25519/fp-inv:0" fe)
           (cat "crypto_field25519/fp-to-bytes:0" fe) (cat "ed-add-probe:0" pt ",1" pt)
           (cat "ed-double-probe:0" pt) "ed-pub-probe:0[r[xxxxx]r[xxxxx]r[pxxxx]r[xxxxx]]"
+          "crypto_mlkem/pke-decrypt-s:0n,2r[2.3.10.4]" (cat "dk-core-probe:" (st-dk512) ",2s")
+          (cat "dk-pub-probe:" (st-dk512))
           "crypto_mlkem/pke-decrypt-s:0n,2r[3.2.10.4]" (cat "dk-core-probe:" (st-dk) ",2s") (cat "dk-pub-probe:" (st-dk))
           (cat "dsa-state-probe:" (st-ss)) (cat "dsa-pub-probe:" (st-ss)))))
 
@@ -2134,6 +2137,7 @@
 ;; spec that declares its Params as a raw struct: every shape check then traps, which fails closed.
 (def- st-findings () -> (list (list str))
   (list (list (cat "ed-branch-probe:0" (st-pt)) "secret branch") (list (cat "ed-index-probe:0" (st-pt)) "secret index")
+        (list (cat "dk-branch-probe:" (st-dk512)) "secret branch") (list (cat "dk-index-probe:" (st-dk512)) "secret index")
         (list (cat "dk-branch-probe:" (st-dk)) "secret branch") (list (cat "dk-index-probe:" (st-dk)) "secret index")
         (list (cat "dsa-branch-probe:" (st-ss)) "secret branch") (list (cat "dsa-index-probe:" (st-ss)) "secret index")
         (list "dsa-state-probe:0[r[6.5.4.49.196.524288.261888.55.48.4.20.4]Vnnnss]" "never returns under the struct parameter spec")))

@@ -1,4 +1,4 @@
-;;; lib/crypto_mlkem.aln -- Pure zero-dependency NIST FIPS 203 ML-KEM-768 / ML-KEM-1024 and hybrid combiners
+;;; lib/crypto_mlkem.aln -- Pure zero-dependency NIST FIPS 203 ML-KEM-512 / ML-KEM-768 / ML-KEM-1024 and hybrids
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Implements K-PKE and ML-KEM (FIPS 203 Algorithms 13-18) over the
 ;;; polynomial kit in crypto_mlkem_ntt and SHA-3 / SHAKE from crypto_sha3, with the Section 7.2 / 7.3
@@ -15,12 +15,14 @@
   (import crypto_sha3 :as sha3)
   (import crypto_mlkem_ntt :as ntt)
   (export KemKeys kemkeys-ek kemkeys-dk KemEnc kemenc-ct kemenc-ss
+          mlkem512-keygen-internal mlkem512-keygen-seed mlkem512-expand-seed mlkem512-check-ek
+          mlkem512-encaps-internal mlkem512-decaps mlkem512-decaps-seed
           mlkem768-keygen-internal mlkem768-keygen-seed mlkem768-expand-seed mlkem768-check-ek
           mlkem768-encaps-internal mlkem768-decaps mlkem768-decaps-seed
           mlkem1024-keygen-internal mlkem1024-keygen-seed mlkem1024-expand-seed mlkem1024-check-ek
           mlkem1024-encaps-internal mlkem1024-decaps mlkem1024-decaps-seed
-          EncapsKey encapskey-ek DecapsKey decapskey-ekey mlkem768-expand-ek mlkem1024-expand-ek
-          mlkem768-expand-dk mlkem1024-expand-dk mlkem-encaps-expanded mlkem-decaps-expanded
+          EncapsKey encapskey-ek DecapsKey decapskey-ekey mlkem512-expand-ek mlkem768-expand-ek mlkem1024-expand-ek
+          mlkem512-expand-dk mlkem768-expand-dk mlkem1024-expand-dk mlkem-encaps-expanded mlkem-decaps-expanded
           ct-diff-mask ct-select-bytes
           x25519-mlkem768-client-share x25519-mlkem768-server-encaps x25519-mlkem768-client-decaps
           ssh-mlkem768x25519-combine ssh-mlkem768x25519-server-encaps ssh-mlkem768x25519-client-decaps)
@@ -31,8 +33,12 @@
   ;; An encapsulation result: ciphertext (or hybrid server share) ct and shared secret ss.
   (struct KemEnc (ct str) (ss str))
 
-  ;; FIPS 203 parameter set: module rank k, noise eta1 (eta2 is 2 for both sets), compression du and dv.
+  ;; FIPS 203 parameter set: module rank k, noise eta1 (eta2 is 2 for all three sets), compression du and dv.
   (struct Params (k i64) (eta1 i64) (du i64) (dv i64))
+
+  ;; ML-KEM-512 parameters (k = 2, eta1 = 3, du = 10, dv = 4).
+  (def- p512 () -> Params
+    (make-params 2 3 10 4))
 
   ;; ML-KEM-768 parameters (k = 3, eta1 = 2, du = 10, dv = 4).
   (def- p768 () -> Params
@@ -101,16 +107,17 @@
       (cbd-x4 (ntt/sample-cbd-at dst (fx+ o (fxshl t 8)) (sha3/x4-out r t n) eta) o r n eta (fx+ t 1) cnt)))
 
   ;; Sample count CBD_eta polynomials into dst[o..) from PRF_eta(seed, b) = SHAKE256(seed || b, 64 eta) for b = nonce,
-  ;; nonce + 1, ..., four PRF
-  ;; streams per 4-way SHAKE256 pass (padding nonces of a short last batch are computed and discarded).
+  ;; nonce + 1, ...; single-stream tails use 1-way SHAKE256, larger batches use 4-way `bytes-keccak-xof4x`.
   (def- cbd-vec ((dst !i64-vec) (o i64) (seed str) (nonce i64) (count i64) (eta i64)) -> !i64-vec
-    (if (fx<= count 0)
-      dst
-      (let* ((n (fx* 64 eta))
-             (cnt (if (fx< count 4) count 4))
-             (r (sha3/shake-x4 (cat seed (bytes-byte nonce)) (cat seed (bytes-byte (fx+ nonce 1)))
-                               (cat seed (bytes-byte (fx+ nonce 2))) (cat seed (bytes-byte (fx+ nonce 3))) 136 n)))
-        (cbd-vec (cbd-x4 dst o r n eta 0 cnt) (fx+ o (fxshl cnt 8)) seed (fx+ nonce cnt) (fx- count cnt) eta))))
+    (cond
+      ((fx<= count 0) dst)
+      ((fx= count 1) (ntt/sample-cbd-at dst o (sha3/shake256 (cat seed (bytes-byte nonce)) (fx* 64 eta)) eta))
+      (t
+       (let* ((n (fx* 64 eta))
+              (cnt (if (fx< count 4) count 4))
+              (r (sha3/shake-x4 (cat seed (bytes-byte nonce)) (cat seed (bytes-byte (fx+ nonce 1)))
+                                (cat seed (bytes-byte (fx+ nonce 2))) (cat seed (bytes-byte (fx+ nonce 3))) 136 n)))
+         (cbd-vec (cbd-x4 dst o r n eta 0 cnt) (fx+ o (fxshl cnt 8)) seed (fx+ nonce cnt) (fx- count cnt) eta)))))
 
   ;; Forward NTT of the count polynomials at v[o..) in one runtime call (crypto_mlkem_ntt/ntt-at each).
   (def- ntt-vec ((v !i64-vec) (o i64) (count i64)) -> !i64-vec
@@ -149,6 +156,7 @@
         (matvec (ntt/basemul-acc-at dst (fx* i 256) a ao as b 0 k) a b k (fx+ i 1) transposed))))
 
   ;; K-PKE.KeyGen(d): ek = ByteEncode_12(t-hat) || rho and dk_pke = ByteEncode_12(s-hat).
+  ;; Batches all 2k CBD_eta1 streams into 4-way SHAKE256 (1 call for k=2, 2 for k=3,4) and one NTT call.
   (def- pke-keygen ((d str) (p Params)) -> KemKeys
     (let* ((k (params-k p))
            (n (fx* k 256))
@@ -157,27 +165,37 @@
            (rho (sub g 0 32))
            (sigma (sub g 32 64))
            (a (gen-matrix rho k))
-           ((s i64-vec) (ntt-vec (cbd-vec (i64-vec-make n 0) 0 sigma 0 k eta) 0 k))
-           ((e i64-vec) (ntt-vec (cbd-vec (i64-vec-make n 0) 0 sigma k k eta) 0 k))
-           ((tv !i64-vec) (matvec (i64-vec-make n 0) a s k 0 nil))
-           ((tv !i64-vec) (ntt/tomont-add-freeze-at tv 0 e 0 n))
+           ((se i64-vec) (ntt-vec (cbd-vec (i64-vec-make (fx* 2 n) 0) 0 sigma 0 (fx* 2 k) eta) 0 (fx* 2 k)))
+           ((tv !i64-vec) (matvec (i64-vec-make n 0) a se k 0 nil))
+           ((tv !i64-vec) (ntt/tomont-add-freeze-at tv 0 se n n))
            (ek (cat (ntt/byte-encode tv 0 n 12) rho)))
-      (make-kemkeys ek (ntt/byte-encode s 0 n 12))))
+      (make-kemkeys ek (ntt/byte-encode se 0 n 12))))
 
   ;; Finish one encrypted polynomial vector: inverse NTT, then fused add + freeze + Compress_d with the noise
   ;; polynomials at noise[no..).
   (def- finish-vec ((v !i64-vec) (count i64) (noise i64-vec) (no i64) (d i64)) -> !i64-vec
     (ntt/add-freeze-compress-at (invntt-vec v 0 count) 0 noise no (fx* count 256) d))
 
-  ;; The 2k + 1 encryption noise polynomials r (NTT form), e1 and e2 + Decompress_1(m) at offsets 0, 256 k and 512 k
-  ;; of one vector: one CBD pass over nonces 0..2k when eta1 = eta2 = 2 (both supported sets), else two.
+  ;; ML-KEM-512 encryption noise: batch nonces 0..3 into one 4-way 192-byte SHAKE256 pass (lanes 0..1 CBD_3,
+  ;; lanes 2..3 CBD_2 over the first 128 bytes of each XOF lane) plus 1-way SHAKE256 for e2 (nonce 4).
+  (def- enc-noise-512 ((dst !i64-vec) (r str)) -> !i64-vec
+    (let* ((b4 (sha3/shake-x4 (cat r (bytes-byte 0)) (cat r (bytes-byte 1))
+                              (cat r (bytes-byte 2)) (cat r (bytes-byte 3)) 136 192))
+           ((dst !i64-vec) (ntt/sample-cbd-at dst 0 (sha3/x4-out b4 0 192) 3))
+           ((dst !i64-vec) (ntt/sample-cbd-at dst 256 (sha3/x4-out b4 1 192) 3))
+           ((dst !i64-vec) (ntt/sample-cbd-at dst 512 (sha3/x4-out b4 2 192) 2))
+           ((dst !i64-vec) (ntt/sample-cbd-at dst 768 (sha3/x4-out b4 3 192) 2)))
+      (ntt/sample-cbd-at dst 1024 (sha3/shake256 (cat r (bytes-byte 4)) 128) 2)))
+
+  ;; Build the 2k + 1 encryption noise polynomials (NTT r, e1, e2 + Decompress_1(m)) in one vector:
+  ;; batched 4+1 SHAKE256 for ML-KEM-512 (k=2, eta1=3), or 4-way cbd-vec passes for ML-KEM-768/1024 (eta1=2).
   (def- enc-noise ((m str) (r str) (p Params)) -> i64-vec
     (let* ((k (params-k p))
            (n (fx* k 256))
            (eta1 (params-eta1 p))
-           ((nz !i64-vec) (if (fx= eta1 2)
-                            (cbd-vec (i64-vec-make (fx+ (fx* 2 n) 256) 0) 0 r 0 (fx+ (fx* 2 k) 1) 2)
-                            (cbd-vec (cbd-vec (i64-vec-make (fx+ (fx* 2 n) 256) 0) 0 r 0 k eta1) n r k (fx+ k 1) 2)))
+           ((nz !i64-vec) (if (and (fx= k 2) (fx= eta1 3))
+                            (enc-noise-512 (i64-vec-make (fx+ (fx* 2 n) 256) 0) r)
+                            (cbd-vec (i64-vec-make (fx+ (fx* 2 n) 256) 0) 0 r 0 (fx+ (fx* 2 k) 1) 2)))
            ((nz !i64-vec) (ntt-vec nz 0 k))
            ((mu !i64-vec) (ntt/byte-decode m 0 256 1 (i64-vec-make 256 0) 0))
            ((mu i64-vec) (ntt/decompress-at mu 0 256 1)))
@@ -218,17 +236,17 @@
            (ek (kemkeys-ek kp)))
       (make-kemkeys ek (cat (kemkeys-dk kp) ek (sha3/sha3-256 ek) z))))
 
-  ;; A decoded, pre-expanded encapsulation key (mlkem768-expand-ek, mlkem1024-expand-ek): module rank k, ek, t-hat,
+  ;; A decoded, pre-expanded encapsulation key (mlkem512/768/1024-expand-ek): module rank k, ek, t-hat,
   ;; the NTT-domain matrix A-hat and H(ek), so encapsulation skips the decode, SampleNTT and hash of every call.
   (struct EncapsKey (k i64) (ek str) (tt i64-vec) (a i64-vec) (h str))
 
-  ;; A pre-expanded decapsulation key (mlkem768-expand-dk, mlkem1024-expand-dk): its encapsulation key, the decoded
+  ;; A pre-expanded decapsulation key (mlkem512/768/1024-expand-dk): its encapsulation key, the decoded
   ;; s-hat and the implicit-rejection secret z.
   (struct DecapsKey (ekey EncapsKey) (s i64-vec) (z str))
 
-  ;; FIPS 203 parameters of module rank k (3 = ML-KEM-768, else ML-KEM-1024).
+  ;; FIPS 203 parameters of module rank k (2 = ML-KEM-512, 3 = ML-KEM-768, else ML-KEM-1024).
   (def- params-of ((k i64)) -> Params
-    (if (fx= k 3) (p768) (p1024)))
+    (cond ((fx= k 2) (p512)) ((fx= k 3) (p768)) (t (p1024))))
 
   ;; Expand a length-checked ek with its decoded t-hat into an EncapsKey (H(ek) computed once).
   (def- encaps-key ((ek str) (tt i64-vec) (p Params)) -> EncapsKey
@@ -331,8 +349,36 @@
       ((res/Err e) (res/Err e))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Public ML-KEM-768 and ML-KEM-1024 entry points
+  ;; 4. Public ML-KEM-512, ML-KEM-768 and ML-KEM-1024 entry points
   ;; ---------------------------------------------------------------------------
+
+  ;; ML-KEM-512 KeyGen_internal(d, z): ek 800 B, dk 1632 B.
+  (def mlkem512-keygen-internal ((d str) (z str)) -> (res/Result KemKeys str)
+    (keygen-checked d z (p512)))
+
+  ;; ML-KEM-512 key pair from a 64-byte seed-only private key d || z.
+  (def mlkem512-keygen-seed ((seed str)) -> (res/Result KemKeys str)
+    (keygen-seed seed (p512)))
+
+  ;; ML-KEM-512 expanded 1632-byte decapsulation key from a 64-byte seed.
+  (def mlkem512-expand-seed ((seed str)) -> (res/Result str str)
+    (expand-seed seed (p512)))
+
+  ;; ML-KEM-512 encapsulation key check (length 800 and modulus check).
+  (def mlkem512-check-ek ((ek str)) -> bool
+    (ek-valid ek (p512)))
+
+  ;; ML-KEM-512 Encaps_internal(ek, m): ciphertext 768 B and 32-byte shared secret.
+  (def mlkem512-encaps-internal ((ek str) (m str)) -> (res/Result KemEnc str)
+    (encaps-checked ek m (p512)))
+
+  ;; ML-KEM-512 Decaps(dk, c) with implicit rejection: 32-byte shared secret.
+  (def mlkem512-decaps ((dk str) (ct str)) -> (res/Result str str)
+    (decaps-checked dk ct (p512)))
+
+  ;; ML-KEM-512 Decaps from a 64-byte seed-only private key.
+  (def mlkem512-decaps-seed ((seed str) (ct str)) -> (res/Result str str)
+    (decaps-seed seed ct (p512)))
 
   ;; ML-KEM-768 KeyGen_internal(d, z): ek 1184 B, dk 2400 B.
   (def mlkem768-keygen-internal ((d str) (z str)) -> (res/Result KemKeys str)
@@ -394,6 +440,10 @@
   ;; 4b. Pre-expanded keys (decode, SampleNTT and H(ek) once per key, as OpenSSL and Go key objects do)
   ;; ---------------------------------------------------------------------------
 
+  ;; Validate and expand an ML-KEM-512 encapsulation key (length 800, modulus check) for repeated encapsulation.
+  (def mlkem512-expand-ek ((ek str)) -> (res/Result EncapsKey str)
+    (expand-ek-checked ek (p512)))
+
   ;; Validate and expand an ML-KEM-768 encapsulation key (length 1184, modulus check) for repeated encapsulation.
   (def mlkem768-expand-ek ((ek str)) -> (res/Result EncapsKey str)
     (expand-ek-checked ek (p768)))
@@ -401,6 +451,10 @@
   ;; Validate and expand an ML-KEM-1024 encapsulation key (length 1568, modulus check).
   (def mlkem1024-expand-ek ((ek str)) -> (res/Result EncapsKey str)
     (expand-ek-checked ek (p1024)))
+
+  ;; Validate (length 1632, H(ek) check) and expand an ML-KEM-512 decapsulation key for repeated decapsulation.
+  (def mlkem512-expand-dk ((dk str)) -> (res/Result DecapsKey str)
+    (expand-dk-checked dk (p512)))
 
   ;; Validate (length 2400, H(ek) check) and expand an ML-KEM-768 decapsulation key for repeated decapsulation.
   (def mlkem768-expand-dk ((dk str)) -> (res/Result DecapsKey str)
@@ -411,14 +465,14 @@
     (expand-dk-checked dk (p1024)))
 
   ;; Encaps_internal(ek, m) with an expanded key and a 32-byte m: the same ciphertext and shared secret as the
-  ;; matching mlkem768/1024-encaps-internal.
+  ;; matching mlkem512/768/1024-encaps-internal.
   (def mlkem-encaps-expanded ((ekey EncapsKey) (m str)) -> (res/Result KemEnc str)
     (if (fx= (len m) 32)
       (res/Ok (encaps-with ekey m))
       (res/Err "mlkem: message m must be 32 bytes")))
 
   ;; Decaps(dk, c) with an expanded key and implicit rejection (ciphertext length checked): the same shared secret as
-  ;; the matching mlkem768/1024-decaps.
+  ;; the matching mlkem512/768/1024-decaps.
   (def mlkem-decaps-expanded ((dkey DecapsKey) (ct str)) -> (res/Result str str)
     (if (fx= (len ct) (ct-len (params-of (encapskey-k (decapskey-ekey dkey)))))
       (res/Ok (decaps-with dkey ct))

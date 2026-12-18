@@ -1,4 +1,4 @@
-;;; NIST ACVP-style known-answer and edge-case suite for the post-quantum primitives: FIPS 203 ML-KEM-768/1024,
+;;; NIST ACVP-style known-answer and edge-case suite for the post-quantum primitives: FIPS 203 ML-KEM-512/768/1024,
 ;;; FIPS 204 ML-DSA-44/65/87. Every digest was
 ;;; pinned during authoring against OpenSSL 3.5.9 (genpkey hexseed, pkeyutl hexikme / deterministic /
 ;;; hextest-entropy / hexcontext-string), and every rejection class was confirmed to be rejected there too. The
@@ -65,7 +65,7 @@
   (match v ((r/Ok b) b) ((r/Err e) (error e))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. FIPS 203 ML-KEM-768 / ML-KEM-1024
+;; 1. FIPS 203 ML-KEM-512 / ML-KEM-768 / ML-KEM-1024
 ;; ---------------------------------------------------------------------------
 
 ;; One keyGen + encapDecap known answer: d || z seed and m share a label; digests are SHA3-256 of ek, dk and ct.
@@ -74,6 +74,10 @@
 ;; OpenSSL 3.5.9-pinned answers for the all-zero, all-ones, alternating 0x55/0xaa and pseudorandom seeds.
 (def- kem-kats () -> (list KKat)
   (list
+        (make-kkat "all-zero" 512 "e5bd1b37a75e0f092974e846e8c37c45487d60739f99351719a5394723262b3b" "c4d6b5ebc673f958555366a0e7f6f4849fac965157fd4e334d107460b3f3ef5d" "d1bfd1b75d50a1f77351142f19cfce270d0a5fca1a131e00a9299a3abafbdd54" "4ad53a06b29f12568421a552c08195b58673c82f870cc1ccd65a08e4325feb27")
+        (make-kkat "all-ones" 512 "724f96152c301f9c2167327e0baccb68363fd8ed452557f1edd8c166a5058792" "e6a44d4022f7751217d2b8aa907265bb51f4ac8e16fb6b1ea215a72c00767cf9" "7befd7e29a06a57c23cbc1b7f5eb22d39902d099e71805135403b38e2c952b14" "5aaae51ca0eabcbaefe8d6b59e0e2190c1a91d290c694bf7afa475445ef99e8d")
+        (make-kkat "alternating" 512 "203d7eab172868329c813a5641a1419493d654908795d44638cee4f79bc5ffa8" "ad04a6f99e2cb99aa98be53e3a6a5bd9bbfeb3c77c5e07f3c65d5d1cd99065a1" "d6c38946cd5758ac2a2859b668f4b2dfc2f7f9f4ca21c432a6310f803eb72587" "37d06c72ec44df525226e9556694642db457cd42781508046d0739bc4dd24842")
+        (make-kkat "pseudorandom" 512 "f3dcc2b706c254107d8879ea4e76dd4d1f485a924d06c01ee5f8337d6baa9e6e" "27cb73923065b3b68c6b03a546088d3ee1b0154a341b45c7dea25366d0340d71" "fffefc004577f419436a77f74aa9f12595d551fc8e0a0296abf218cade873a4b" "9ca88bb781f7331918876fbfdedcd2078fe890b42de34e7e39a0a8c0030a6cd5")
         (make-kkat "all-zero" 768 "07f81a8b0e266a3ee92d3a63cdae5cff921905544c9dd797a849e1d054180eca" "b476cca5af51be72dd16e096491931b4c7c2236772d3a091d6cff0287e83c70b" "458a9896b26a4cba613b45288e09d89f688d69f181d4f11e3c486057fb3066ac" "b4d29cd55bab43e16554b74b9098cdfce583996c968bcd2cfd1ad9455e351fbf")
         (make-kkat "all-ones" 768 "60e00b9acb3bfb391eb3493e6547715bfee49debcb272ec3629254d1f574fb8d" "f9dec5faab2bf62212e6f3b4431576e562a8478f17717f735e3843a482b6b67a" "98b93f375ed28821f0a510571f4b54365b0e00e7ebba58f574f2132599e78a8a" "e8ee7d2cca02b283880f34d21c11224fc0460a04bfef571fa99df87ff4b104c8")
         (make-kkat "alternating" 768 "4fdcbd1bd8f2cfd7204acf445ba22df1480779db91448896c467ccbb5c3fb3a2" "f7ae2c539f41f673e76649d1b5d329cf467df7ec93d37818091a622fd4e35b51" "a6c8d9059d0abb57f2f5054ce30f05ab8e5d5a56e3cf5929f0d36d8aac6d12e3" "ae3e11fabce232f87fa03badefe39488f050c29e4eebb7dfee3e4d9bdc84a61a")
@@ -93,19 +97,31 @@
 
 ;; Parameter-set dispatch for the public ML-KEM entry points.
 (def- kem-keygen ((level i64) (d str) (zz str)) -> (r/Result k/KemKeys str)
-  (if (fx= level 768) (k/mlkem768-keygen-internal d zz) (k/mlkem1024-keygen-internal d zz)))
+  (cond ((fx= level 512) (k/mlkem512-keygen-internal d zz))
+        ((fx= level 768) (k/mlkem768-keygen-internal d zz))
+        (t (k/mlkem1024-keygen-internal d zz))))
 
 ;; Encaps_internal(ek, m) at the given parameter set.
 (def- kem-encap ((level i64) (ek str) (msg str)) -> (r/Result k/KemEnc str)
-  (if (fx= level 768) (k/mlkem768-encaps-internal ek msg) (k/mlkem1024-encaps-internal ek msg)))
+  (cond ((fx= level 512) (k/mlkem512-encaps-internal ek msg))
+        ((fx= level 768) (k/mlkem768-encaps-internal ek msg))
+        (t (k/mlkem1024-encaps-internal ek msg))))
 
 ;; Decaps(dk, ct) at the given parameter set.
 (def- kem-decap ((level i64) (dk str) (ct str)) -> (r/Result str str)
-  (if (fx= level 768) (k/mlkem768-decaps dk ct) (k/mlkem1024-decaps dk ct)))
+  (cond ((fx= level 512) (k/mlkem512-decaps dk ct))
+        ((fx= level 768) (k/mlkem768-decaps dk ct))
+        (t (k/mlkem1024-decaps dk ct))))
 
 ;; FIPS 203 Section 7.2 encapsulation-key check at the given parameter set.
 (def- kem-check-ek ((level i64) (ek str)) -> bool
-  (if (fx= level 768) (k/mlkem768-check-ek ek) (k/mlkem1024-check-ek ek)))
+  (cond ((fx= level 512) (k/mlkem512-check-ek ek))
+        ((fx= level 768) (k/mlkem768-check-ek ek))
+        (t (k/mlkem1024-check-ek ek))))
+
+;; Module rank k for ML-KEM level (512 -> 2, 768 -> 3, 1024 -> 4).
+(def- kem-rank ((lv i64)) -> i64
+  (cond ((fx= lv 512) 2) ((fx= lv 768) 3) (t 4)))
 
 ;; Unwrap a key pair, aborting on a failed positive control.
 (def- kp-of ((v (r/Result k/KemKeys str))) -> k/KemKeys
@@ -176,7 +192,7 @@
 
 ;; Decapsulation-key and ciphertext input checks: H(ek) and embedded-ek corruption, wrong lengths.
 (def- kem-input-checks ((lv i64) (dk str) (ct str) (tl Tally)) -> Tally
-  (let* ((kk (if (fx= lv 768) 3 4)) (lab (cat "ML-KEM-" (str lv))))
+  (let* ((kk (kem-rank lv)) (lab (cat "ML-KEM-" (str lv))))
     (->> tl
       (ck (cat lab " Decaps rejects corrupted H(ek)") (rejected (kem-decap lv (flip dk (fx- (len dk) 64) 1) ct)))
       (ck (cat lab " Decaps rejects corrupted embedded ek") (rejected (kem-decap lv (flip dk (fx+ (fx* 384 kk) 5) 1) ct)))
@@ -191,7 +207,7 @@
 
 ;; All ML-KEM classes at one parameter set, using the pseudorandom key.
 (def- kem-edges ((lv i64) (wants (list str)) (tl Tally)) -> Tally
-  (let* ((kk (if (fx= lv 768) 3 4))
+  (let* ((kk (kem-rank lv))
          (kp (kp-of (kem-keygen lv (sub (pat 64 200) 0 32) (sub (pat 64 200) 32 64))))
          (ek (k/kemkeys-ek kp)) (dk (k/kemkeys-dk kp)) (msg (pat 32 201))
          (enc (enc-of (kem-encap lv ek msg))) (ct (k/kemenc-ct enc)))
@@ -200,10 +216,13 @@
       (implicit lv dk ct (k/kemenc-ss enc) (list 0 (fxshr (len ct) 1) (fx- (len ct) 1)) wants)
       (kem-input-checks lv dk ct))))
 
-;; All ML-KEM classes at both parameter sets.
+;; All ML-KEM classes across all three FIPS 203 parameter sets.
 (def- mlkem-tests ((tl Tally)) -> Tally
   (->> tl
     (run-kem-kats (kem-kats))
+    (kem-edges 512 (list "4f1a78fe2b1c6d139e7e9e9a89f49c1556636a77b30a700ad3ee0d3334ba34de"
+                         "24f47b904aff6102ee8f07d2e35d6115dac929b517b468cd5ddea60e7d530a17"
+                         "cc0d89ef1000ff0c93dbd71423eb27e30ab96df6e853c5cf057e85ed69a259ae"))
     (kem-edges 768 (list "6cf441fb8db752639bcbe778a0e2957e9e4a9fa70b3637fc7d01ca5db1e78ac6"
                          "5d6522e90166f95c715b35f9fea3101ea69b095b7c5f375f798414b545992298"
                          "593b8f50362d47dd9f455396acb1d6f43c848d6246a9235a1f60431b2a31728a"))
