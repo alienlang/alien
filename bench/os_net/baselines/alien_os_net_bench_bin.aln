@@ -831,71 +831,59 @@
          (_sc2 ((tls/tlssansioportv2-scrub-keys port) (at rw-m 1))))
     (cons pair-hs-st rw-st)))
 
-;; Encode 32-bit big-endian integer into 4 little-endian bytes for bytes-patch-u32.
+;; Encode 32-bit big-endian integer into 4 little-endian bytes for u8-vec-set-u32.
 (def- quic-bswap32 ((x i64)) -> i64
   (fxor (fxor (fxshl (fxand x 255) 24) (fxshl (fxand (fxshr x 8) 255) 16))
         (fxor (fxshl (fxand (fxshr x 16) 255) 8) (fxand (fxshr x 24) 255))))
 
-;; Timed loop for live QUIC v1 1-RTT 1,200 B payload client-seal + AES-128-ECB HP apply/remove + server-open.
-;; Encodes advancing 4-byte PN into short header, applies TX HP mask onto 13 B wire-hdr !u8-vec,
-;; removes RX HP mask into unmasked-hdr AAD, recovers rx-pn, and verifies exact unmask + plaintext.
-(def- bench-quic-1rtt-loop ((ck qso/Qso1RttKeys) (sk qso/Qso1RttKeys) (hdr-base str) (b0-base i64)
-                            (w0-base i64) (sb !strbuf) (wv !u8-vec) (pt &u8-vec) (ct !u8-vec)
-                            (out !u8-vec) (pn i64) (rem i64) (record bool) (acc (list i64)))
-  -> (list i64) !io
-  (if (fx<= rem 0)
-    acc
-    (let* ((t0 (sys-time-ns))
-           (pn-be (quic-bswap32 pn))
-           (hdr (bytes-patch-u32 hdr-base 9 pn-be))
-           ((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into ct ck pn hdr pt 1200))
-           ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
-                            (strbuf-clear! sb) (u8-vec-u32-at ct1 0)) (u8-vec-u32-at ct1 4))
-                            (u8-vec-u32-at ct1 8)) (u8-vec-u32-at ct1 12)))
-           (sample (strbuf-to-str sb1))
-           (hp-tx (qso/qso-epoch-hp-mask! ck t sample))
-           ((wv1 !u8-vec) (u8-vec-set-u32 (u8-vec-set wv 0 (fxxor b0-base (fxand (byte hp-tx 0) 31)))
-                                          9 (fxxor pn-be (bytes-u32-at hp-tx 1))))
-           (hp-rx (qso/qso-epoch-hp-mask! sk nil sample))
-           (b0-rx (fxxor (u8-vec-ref wv1 0) (fxand (byte hp-rx 0) 31)))
-           (pn-rx-be (fxxor (u8-vec-u32-at wv1 9) (bytes-u32-at hp-rx 1)))
-           (rx-pn (quic-bswap32 pn-rx-be))
-           (uh0 (if (fx= b0-rx b0-base)
-                  hdr-base
-                  (bytes-patch-u32 hdr-base 0 (fxor (fxand w0-base 4294967040) b0-rx))))
-           (unmasked-hdr (bytes-patch-u32 uh0 9 pn-rx-be))
-           ((out1 !u8-vec) (qso/qso-epoch-open-1rtt-into! out sk rx-pn unmasked-hdr ct1 1216))
-           (dt (fx- (sys-time-ns) t0))
-           (pt-ok (u8-vec-eq-range out1 0 pt 0 1200)))
-      (if (or (not (fx= rx-pn pn)) (not (equal unmasked-hdr hdr)) (not pt-ok))
-        (error "quic 1-rtt HP unmask, PN recovery, or plaintext mismatch")
-        (bench-quic-1rtt-loop ck sk hdr-base b0-base w0-base sb1 wv1 pt ct1 out1 (fx+ pn 1)
-                              (fx- rem 1) record (if record (cons dt acc) acc))))))
+;; Convert u8-vec[i..n) into a byte string via !strbuf.
+(def- u8-vec-to-str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (u8-vec-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
 
-;; Lowercase hex encoding helper for deterministic RFC 9001 QUIC 1-RTT parity cross-check vs OpenSSL.
+;; Verify recovered 64-bit PN (lo and hi u32 footer words), lengths, unmasked header, and plaintext.
+(def- quic-1rtt-out-ok-p ((out &u8-vec) (exp-hdr &u8-vec) (pt &u8-vec) (pn i64)) -> bool
+  (and (fx= (u8-vec-u32-at out 1213) (fxand pn 4294967295))
+       (fx= (u8-vec-u32-at out 1217) (fxshr pn 32))
+       (fx= (u8-vec-u32-at out 1221) 13)
+       (fx= (u8-vec-u32-at out 1225) 1200)
+       (u8-vec-eq-range out 0 exp-hdr 0 13)
+       (u8-vec-eq-range out 13 pt 0 1200)))
+
+;; Timed fused QUIC v1 1-RTT 1,200 B protect + unprotect loop; optionally snapshots final protected packet.
+(def- bench-quic-1rtt-loop ((ck qso/Qso1RttKeys) (sk qso/Qso1RttKeys) (b0-base i64)
+                            (exp-hdr !u8-vec) (pt &u8-vec) (pkt !u8-vec) (out !u8-vec)
+                            (pn i64) (rem i64) (record bool) (snap-last bool) (acc (list i64)))
+  -> (pair (list i64) str) !io
+  (if (fx<= rem 0)
+    (cons acc (if snap-last (u8-vec-to-str-loop pkt 0 1229 (strbuf-new 1229)) ""))
+    (let* ((t0 (sys-time-ns))
+           ((pkt1 !u8-vec) (qso/qso-epoch-protect-1rtt-into (u8-vec-set pkt 0 b0-base) ck pn 9 4 pt 1200))
+           ((out1 !u8-vec) (qso/qso-epoch-unprotect-1rtt-into! out sk (fx- pn 1) 9 pkt1 1229))
+           (dt (fx- (sys-time-ns) t0))
+           ((exp1 !u8-vec) (u8-vec-set-u32 exp-hdr 9 (quic-bswap32 pn))))
+      (if (not (quic-1rtt-out-ok-p out1 exp1 pt pn))
+        (error "quic 1-rtt HP unmask, PN recovery, or plaintext mismatch")
+        (bench-quic-1rtt-loop ck sk b0-base exp1 pt pkt1 out1 (fx+ pn 1)
+                              (fx- rem 1) record snap-last (if record (cons dt acc) acc))))))
+
+;; Lowercase ASCII hex nibble encoder for RFC 9001 parity digests.
 (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Encode s[i..n) as lowercase hexadecimal into !strbuf.
 (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (let ((b (byte s i)))
       (bytes-to-hex-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
-(def- bytes-from-list ((xs (list i64)) (sb !strbuf)) -> str
-  (if (null xs) (strbuf-to-str sb) (bytes-from-list (cdr xs) (strbuf-push-byte! sb (car xs)))))
 
-;; Helper filling n 'A' bytes into !strbuf.
-(def- mk-a-loop ((rem i64) (sb !strbuf)) -> !strbuf
-  (if (fx<= rem 0) sb (mk-a-loop (fx- rem 1) (strbuf-push-byte! sb 65))))
-
-;; Compute deterministic RFC 9001 1-RTT full-packet SHA-256 + wire_hdr + tag verification vector
-;; directly through the EXACT SAME timed qso-epoch-keys-open / qso-epoch-seal-1rtt-into /
-;; qso-epoch-hp-mask! / qso-epoch-open-1rtt-into! code path (1-to-1 parity with c_openssl_quic_1rtt.c).
+;; Build RFC 8446/9001 HKDF-Expand-Label info payload with empty context.
 (def- quic-1rtt-hkdf-label ((len-out i64) (lbl str)) -> str
   (let ((fl (cat "tls13 " lbl)))
     (cat (bytes-byte (fxshr len-out 8)) (bytes-byte (fxand len-out 255))
          (bytes-byte (len fl)) fl (bytes-byte 0))))
-(def- u8-vec-to-str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (u8-vec-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
-(def- quic-1rtt-verify-triple () -> (vec str)
+
+;; Compute deterministic RFC 9001 1-RTT SHA-256 + wire_hdr + tag through the warmed bench-quic-1rtt-loop path.
+(def- quic-1rtt-verify-triple () -> (vec str) !io
   (let* ((app-sec (c/sha256 "alien-quic-1rtt-verify-v1"))
          (sec-sl (secret-slot-from-bytes app-sec))
          (hp-sl (secret-slot-hkdf-expand 1 sec-sl (quic-1rtt-hkdf-label 16 "quic hp") 16))
@@ -907,42 +895,20 @@
          (vctx (qso/make-qsoctx 99 1 (qso/QSO-SUITE-GCM128) (qso/QSO-AEAD-LIMIT-GCM) 0 0 0 0 nil nil p96 ""))
          (vk (res/ok-val (qso/qso-epoch-keys-open vctx)))
          (hdr-base "CSRV3SCID0001")
-         (pn-be (quic-bswap32 220))
-         (hdr (bytes-patch-u32 hdr-base 9 pn-be))
+         (b0-b (byte hdr-base 0))
          (pt (u8-vec-make 1200 65))
-         ((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into (u8-vec-make 1216 0) vk 220 hdr pt 1200))
-         ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
-                          (strbuf-new 32) (u8-vec-u32-at ct1 0)) (u8-vec-u32-at ct1 4))
-                          (u8-vec-u32-at ct1 8)) (u8-vec-u32-at ct1 12)))
-         (sample (strbuf-to-str sb1))
-         (hp-tx (qso/qso-epoch-hp-mask! vk t sample))
-         (b0-base (byte hdr-base 0))
-         (w0-base (bytes-u32-at hdr-base 0))
-         (b0-m (fxxor b0-base (fxand (byte hp-tx 0) 31)))
-         (pn-m (fxxor pn-be (bytes-u32-at hp-tx 1)))
-         ((wv1 !u8-vec) (u8-vec-set-u32 (u8-vec-set (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr-base) 0 b0-m) 9 pn-m))
-         ;; Full RX header-protection removal + rx-pn recovery + unmasked AAD open (exact timed-loop path!)
-         (hp-rx (qso/qso-epoch-hp-mask! vk nil sample))
-         (b0-rx (fxxor (u8-vec-ref wv1 0) (fxand (byte hp-rx 0) 31)))
-         (pn-rx-be (fxxor (u8-vec-u32-at wv1 9) (bytes-u32-at hp-rx 1)))
-         (rx-pn (quic-bswap32 pn-rx-be))
-         (uh0 (if (fx= b0-rx b0-base) hdr-base
-                (bytes-patch-u32 hdr-base 0 (fxor (fxand w0-base 4294967040) b0-rx))))
-         (unmasked-hdr (bytes-patch-u32 uh0 9 pn-rx-be))
-         ((out1 !u8-vec) (qso/qso-epoch-open-1rtt-into! (u8-vec-make 1200 0) vk rx-pn unmasked-hdr ct1 1216))
-         (ok (and (fx= rx-pn 220) (equal unmasked-hdr hdr) (u8-vec-eq-range out1 0 pt 0 1200)))
-         (wh-str (u8-vec-to-str-loop wv1 0 13 (strbuf-new 13)))
-         (ct-str (u8-vec-to-str-loop ct1 0 1216 (strbuf-new 1216)))
-         (pkt-sha (c/sha256 (cat wh-str ct-str)))
+         ;; Run PN 219 (warms HW cache & masks pkt[0]) then PN 220 (reuses pkt/out with b0 reset, exact timed path).
+         (pkt-str (cdr (bench-quic-1rtt-loop vk vk b0-b (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr-base)
+                                             pt (u8-vec-copy-str (u8-vec-make 1229 0) 0 hdr-base)
+                                             (u8-vec-make 1229 0) 219 2 nil t nil)))
+         (pkt-sha (c/sha256 pkt-str))
          (_wk (qso/qso-epoch-keys-wipe! vk))
          (_wp (secret-slot-wipe! p96)))
-    (if (not ok)
-      (error "quic-1rtt-verify-triple: timed epoch HP unmask or open mismatch")
-      (vec (bytes-to-hex-loop pkt-sha 0 32 (strbuf-new 64))
-           (bytes-to-hex-loop wh-str 0 13 (strbuf-new 26))
-           (bytes-to-hex-loop (sub ct-str 1200 1216) 0 16 (strbuf-new 32))))))
+    (vec (bytes-to-hex-loop pkt-sha 0 32 (strbuf-new 64))
+         (bytes-to-hex-loop (sub pkt-str 0 13) 0 13 (strbuf-new 26))
+         (bytes-to-hex-loop (sub pkt-str 1213 1229) 0 16 (strbuf-new 32)))))
 
-;; Benchmark live pure sans-I/O acr_quic_sansio 1-RTT 1,200 B payload client-seal + AES-128-ECB HP + server-open.
+;; Benchmark live pure sans-I/O acr_quic_sansio 1-RTT 1,200 B payload client-protect + server-unprotect.
 (def- bench-suite-3-quic-1rtt () -> (map str any) !io
   (let* ((odcid "ALN3DCID")
          (cscid "ALN3SCID")
@@ -969,14 +935,13 @@
          (sk (res/ok-val (aquic/acr-quic-sansio-epoch-keys-open srv-ctx)))
          (hdr1 (cat "C" sscid "0001"))
          (b0-b (byte hdr1 0))
-         (w0-b (bytes-u32-at hdr1 0))
          (pt-v (u8-vec-make 1200 65))
-         (_w (bench-quic-1rtt-loop ck sk hdr1 b0-b w0-b (strbuf-new 32)
-                                   (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr1)
-                                   pt-v (u8-vec-make 1216 0) (u8-vec-make 1200 0) 10 200 nil nil))
-         (samples (bench-quic-1rtt-loop ck sk hdr1 b0-b w0-b (strbuf-new 32)
-                                        (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr1)
-                                        pt-v (u8-vec-make 1216 0) (u8-vec-make 1200 0) 220 2000 t nil))
+         (_w (bench-quic-1rtt-loop ck sk b0-b (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr1)
+                                   pt-v (u8-vec-copy-str (u8-vec-make 1229 0) 0 hdr1)
+                                   (u8-vec-make 1229 0) 10 200 nil nil nil))
+         (samples (car (bench-quic-1rtt-loop ck sk b0-b (u8-vec-copy-str (u8-vec-make 13 0) 0 hdr1)
+                                             pt-v (u8-vec-copy-str (u8-vec-make 1229 0) 0 hdr1)
+                                             (u8-vec-make 1229 0) 220 2000 t nil nil)))
          (tot (sum-ns-list samples 0))
          (vt (quic-1rtt-verify-triple))
          (st (put (put (put (stats-map samples tot 2000 1200) "verify_pkt_sha256" (at vt 0))
