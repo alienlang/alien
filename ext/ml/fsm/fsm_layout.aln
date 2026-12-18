@@ -1,0 +1,406 @@
+;;; src/fsm_layout.aln -- Binary arena layouts, action/frame packing, alignment, disjointness, and hashing.
+;;; 100% Pure Alien (.aln), --strict-types --caps ffi.
+
+(module fsm_layout
+  (export
+    VOCAB_MAGIC GRAM_MAGIC MATCHER_MAGIC ABI_VERSION
+    MAX_VOCAB MAX_EOS MAX_RULES MAX_STATES MAX_CLASSES MAX_STACK_DEPTH BASE_PUSH_CAP
+    MAX_PMAX MAX_UNDO MAX_SAVED_FRAMES MAX_TREE_NODES CACHE_SLOTS CACHE_POOL_CAP
+    MAX_SPARSE_BASE MAX_DELTA_CACHE_LEN MAX_TOTAL_UNCERTAIN MAX_DFA_STATES
+    STAGING_MASK_WORDS_U64
+    ACT_DEAD ACT_SHIFT ACT_PUSH ACT_SHIFT_PUSH ACT_POP
+    ERR_INVALID ERR_ILLEGAL ERR_TERMINATED ERR_SYNTAX ERR_BUFFER ERR_LIMIT ERR_TOPOLOGY
+    FLAG_ASSERT_FORMAT FLAG_UNORDERED_SMALL_OBJ
+    CLS_JSON_WS CLS_JSON_STR_SAFE CLS_ASCII_DIGIT CLS_ASCII_ALNUM_US
+    SD_FLAG_DENSE SD_FLAG_ACCEPT
+    ;; VocabTrie header offsets
+    VH_MAGIC VH_VERSION VH_TOTAL_BYTES VH_VOCAB_SIZE VH_TOTAL_TOK_BYTES
+    VH_NUM_EOS VH_NUM_TRIE_NODES VH_NUM_TRIE_EDGES VH_NUM_NORMAL_TOKS VH_FINGERPRINT
+    VH_OFF_TOK_OFF VH_OFF_TOK_BYTES VH_OFF_EOS_IDS VH_OFF_IS_EOS VH_OFF_SPECIAL
+    VH_OFF_NODE_EOFF VH_OFF_NODE_ECNT VH_OFF_EDGE_BYTE VH_OFF_EDGE_CHILD
+    VH_OFF_SUB_BEGIN VH_OFF_SUB_END VH_OFF_NODE_CMASK VH_OFF_TRIE_TOKS
+    VH_HDR_SIZE
+    ;; CompiledGrammar header offsets
+    GH_MAGIC GH_VERSION GH_TOTAL_BYTES GH_VOCAB_SIZE GH_VOCAB_TOT_BYTES
+    GH_VOCAB_FP GH_NUM_RULES GH_NUM_STATES GH_NUM_CLASSES GH_PMAX
+    GH_MASK_WORDS_U64 GH_MASK_WORDS_U32
+    GH_OFF_B2C GH_OFF_RULE_START GH_OFF_RULE_BASE GH_OFF_RULE_COUNT
+    GH_OFF_STATE_RULE GH_OFF_IS_ACCEPT GH_OFF_TRANS GH_OFF_FOLLOW
+    GH_OFF_STATE_DESC GH_OFF_SPARSE_POOL GH_OFF_DENSE_POOL GH_OFF_UNC_POOL
+    GH_LEN_SPARSE_POOL GH_LEN_DENSE_POOL GH_LEN_UNC_POOL
+    GH_HDR_SIZE STATE_DESC_SIZE
+    ;; Matcher header offsets
+    MH_MAGIC MH_VERSION MH_TOTAL_BYTES MH_VOCAB_PTR MH_GRAM_PTR MH_GRAM_CAP
+    MH_MAX_DEPTH MH_CUR_RULE MH_CUR_STATE MH_SP MH_TERMINATED
+    MH_UNDO_HEAD MH_UNDO_TAIL MH_UNDO_COUNT MH_FRAME_HEAD MH_FRAME_TAIL MH_FRAME_USED
+    MH_POOL_TOP MH_POOL_EPOCH MH_VOCAB_SIZE MH_MASK_WORDS_U64 MH_MASK_WORDS_U32
+    MH_CACHE_HITS MH_CACHE_MISSES
+    MH_OFF_STACK MH_OFF_EOF_OK MH_OFF_STAGE MH_OFF_UNDO_LOG MH_OFF_SAVED_FRAMES
+    MH_OFF_TREE_UNDO MH_OFF_TREE_FRAMES MH_OFF_TREE_SCRATCH
+    MH_OFF_CACHE_SLOTS MH_OFF_CACHE_POOL MH_OFF_STAGING_ROW MH_OFF_ZERO_ROW
+    MH_P_B2C MH_P_CTRANS MH_P_RBASE MH_P_RSTART MH_P_ISACC MH_P_SDESC
+    MH_P_SPPOOL MH_P_DNPOOL MH_P_UNPOOL MH_P_TOFF MH_P_TBYTES MH_P_ISEOS
+    MH_P_SPEC MH_P_EOSIDS MH_NUM_EOS MH_NUM_CLASSES MH_FUEL_LIM
+    MH_HDR_SIZE UNDO_ENTRY_SIZE CACHE_SLOT_SIZE
+    ;; Helpers
+    align8 align64 mask-words-u64 mask-words-u32
+    pack-act-shift pack-act-push pack-act-shift-push pack-act-pop
+    act-op act-state act-rule pack-frame frame-rule frame-state
+    ptr-aligned? ranges-overlap? mix56
+    byte-class-bits vocab-size-bytes-calc matcher-size-bytes-calc
+    set-bit-u32! test-bit-u32 clear-tail-bits-u64! clear-tail-bits-u32!)
+
+  ;; Magic numbers (56-bit positive fixnums so they never box in i64!)
+  ;; "AFSMVOC1", "AFSMGRM1", "AFSMMTC1" encoded into 56-bit constants
+  (def VOCAB_MAGIC () -> i64 18362819472619057)
+  (def GRAM_MAGIC () -> i64 18362819472619058)
+  (def MATCHER_MAGIC () -> i64 18362819472619059)
+  (def ABI_VERSION () -> i64 1)
+
+  ;; Hard architectural limits (Section 2.1, 3.2, 5.1, 6.2)
+  (def MAX_VOCAB () -> i64 262144)
+  (def MAX_EOS () -> i64 16)
+  (def MAX_RULES () -> i64 8191)
+  (def MAX_STATES () -> i64 65535)
+  (def MAX_CLASSES () -> i64 256)
+  (def MAX_STACK_DEPTH () -> i64 512)
+  (def BASE_PUSH_CAP () -> i64 8)
+  (def MAX_PMAX () -> i64 32)
+  (def MAX_UNDO () -> i64 4096)
+  (def MAX_SAVED_FRAMES () -> i64 32768)
+  (def MAX_TREE_NODES () -> i64 256)
+  (def CACHE_SLOTS () -> i64 256)
+  (def CACHE_POOL_CAP () -> i64 16384)
+  (def MAX_SPARSE_BASE () -> i64 256)
+  (def MAX_DELTA_CACHE_LEN () -> i64 512)
+  (def MAX_TOTAL_UNCERTAIN () -> i64 4194304)
+  (def MAX_DFA_STATES () -> i64 4096)
+  (def STAGING_MASK_WORDS_U64 () -> i64 4096)
+
+  ;; Action opcodes (bits [31:29])
+  (def ACT_DEAD () -> i64 0)
+  (def ACT_SHIFT () -> i64 1)
+  (def ACT_PUSH () -> i64 2)
+  (def ACT_SHIFT_PUSH () -> i64 3)
+  (def ACT_POP () -> i64 4)
+
+  ;; Error codes
+  (def ERR_INVALID () -> i64 -1)
+  (def ERR_ILLEGAL () -> i64 -2)
+  (def ERR_TERMINATED () -> i64 -3)
+  (def ERR_SYNTAX () -> i64 -4)
+  (def ERR_BUFFER () -> i64 -5)
+  (def ERR_LIMIT () -> i64 -6)
+  (def ERR_TOPOLOGY () -> i64 -7)
+
+  ;; Compiler flags
+  (def FLAG_ASSERT_FORMAT () -> i64 1)
+  (def FLAG_UNORDERED_SMALL_OBJ () -> i64 2)
+
+  ;; Universal 4-bit subtree certificate class bits (Section 3.1)
+  (def CLS_JSON_WS () -> i64 1)
+  (def CLS_JSON_STR_SAFE () -> i64 2)
+  (def CLS_ASCII_DIGIT () -> i64 4)
+  (def CLS_ASCII_ALNUM_US () -> i64 8)
+
+  ;; State descriptor flags
+  (def SD_FLAG_DENSE () -> i64 1)
+  (def SD_FLAG_ACCEPT () -> i64 2)
+
+  ;; VocabTrie header (24 x 8 = 192 bytes, aligned to 64 bytes)
+  (def VH_MAGIC () -> i64 0)
+  (def VH_VERSION () -> i64 8)
+  (def VH_TOTAL_BYTES () -> i64 16)
+  (def VH_VOCAB_SIZE () -> i64 24)
+  (def VH_TOTAL_TOK_BYTES () -> i64 32)
+  (def VH_NUM_EOS () -> i64 40)
+  (def VH_NUM_TRIE_NODES () -> i64 48)
+  (def VH_NUM_TRIE_EDGES () -> i64 56)
+  (def VH_NUM_NORMAL_TOKS () -> i64 64)
+  (def VH_FINGERPRINT () -> i64 72)
+  (def VH_OFF_TOK_OFF () -> i64 80)
+  (def VH_OFF_TOK_BYTES () -> i64 88)
+  (def VH_OFF_EOS_IDS () -> i64 96)
+  (def VH_OFF_IS_EOS () -> i64 104)
+  (def VH_OFF_SPECIAL () -> i64 112)
+  (def VH_OFF_NODE_EOFF () -> i64 120)
+  (def VH_OFF_NODE_ECNT () -> i64 128)
+  (def VH_OFF_EDGE_BYTE () -> i64 136)
+  (def VH_OFF_EDGE_CHILD () -> i64 144)
+  (def VH_OFF_SUB_BEGIN () -> i64 152)
+  (def VH_OFF_SUB_END () -> i64 160)
+  (def VH_OFF_NODE_CMASK () -> i64 168)
+  (def VH_OFF_TRIE_TOKS () -> i64 176)
+  (def VH_HDR_SIZE () -> i64 192)
+
+  ;; CompiledGrammar header (32 x 8 = 256 bytes, aligned to 64 bytes)
+  (def GH_MAGIC () -> i64 0)
+  (def GH_VERSION () -> i64 8)
+  (def GH_TOTAL_BYTES () -> i64 16)
+  (def GH_VOCAB_SIZE () -> i64 24)
+  (def GH_VOCAB_TOT_BYTES () -> i64 32)
+  (def GH_VOCAB_FP () -> i64 40)
+  (def GH_NUM_RULES () -> i64 48)
+  (def GH_NUM_STATES () -> i64 56)
+  (def GH_NUM_CLASSES () -> i64 64)
+  (def GH_PMAX () -> i64 72)
+  (def GH_MASK_WORDS_U64 () -> i64 80)
+  (def GH_MASK_WORDS_U32 () -> i64 88)
+  (def GH_OFF_B2C () -> i64 96)
+  (def GH_OFF_RULE_START () -> i64 104)
+  (def GH_OFF_RULE_BASE () -> i64 112)
+  (def GH_OFF_RULE_COUNT () -> i64 120)
+  (def GH_OFF_STATE_RULE () -> i64 128)
+  (def GH_OFF_IS_ACCEPT () -> i64 136)
+  (def GH_OFF_TRANS () -> i64 144)
+  (def GH_OFF_FOLLOW () -> i64 152)
+  (def GH_OFF_STATE_DESC () -> i64 160)
+  (def GH_OFF_SPARSE_POOL () -> i64 168)
+  (def GH_OFF_DENSE_POOL () -> i64 176)
+  (def GH_OFF_UNC_POOL () -> i64 184)
+  (def GH_LEN_SPARSE_POOL () -> i64 192)
+  (def GH_LEN_DENSE_POOL () -> i64 200)
+  (def GH_LEN_UNC_POOL () -> i64 208)
+  (def GH_HDR_SIZE () -> i64 256)
+
+  ;; State descriptor: 32 bytes per global state g (8 x i32):
+  ;; +0: flags (bit 0 = DENSE, bit 1 = ACCEPT)
+  ;; +4: base_off (byte offset inside dense_pool if DENSE, else i32 index inside sparse_pool)
+  ;; +8: base_len (num tokens in base_mask[g])
+  ;; +12: unc_off (i32 index inside unc_pool)
+  ;; +16: unc_len (num tokens in uncertain_tokens[g])
+  ;; +20: max_base_peak_push (0..8)
+  ;; +24: reserved0
+  ;; +28: reserved1
+  (def STATE_DESC_SIZE () -> i64 32)
+
+  ;; Matcher header (40 x 8 = 320 bytes, aligned to 64 bytes)
+  (def MH_MAGIC () -> i64 0)
+  (def MH_VERSION () -> i64 8)
+  (def MH_TOTAL_BYTES () -> i64 16)
+  (def MH_VOCAB_PTR () -> i64 24)
+  (def MH_GRAM_PTR () -> i64 32)
+  (def MH_GRAM_CAP () -> i64 40)
+  (def MH_MAX_DEPTH () -> i64 48)
+  (def MH_CUR_RULE () -> i64 56)
+  (def MH_CUR_STATE () -> i64 64)
+  (def MH_SP () -> i64 72)
+  (def MH_TERMINATED () -> i64 80)
+  (def MH_UNDO_HEAD () -> i64 88)
+  (def MH_UNDO_TAIL () -> i64 96)
+  (def MH_UNDO_COUNT () -> i64 104)
+  (def MH_FRAME_HEAD () -> i64 112)
+  (def MH_FRAME_TAIL () -> i64 120)
+  (def MH_FRAME_USED () -> i64 128)
+  (def MH_POOL_TOP () -> i64 136)
+  (def MH_POOL_EPOCH () -> i64 144)
+  (def MH_VOCAB_SIZE () -> i64 152)
+  (def MH_MASK_WORDS_U64 () -> i64 160)
+  (def MH_MASK_WORDS_U32 () -> i64 168)
+  (def MH_CACHE_HITS () -> i64 176)
+  (def MH_CACHE_MISSES () -> i64 184)
+  (def MH_OFF_STACK () -> i64 192)
+  (def MH_OFF_EOF_OK () -> i64 200)
+  (def MH_OFF_STAGE () -> i64 208)
+  (def MH_OFF_UNDO_LOG () -> i64 216)
+  (def MH_OFF_SAVED_FRAMES () -> i64 224)
+  (def MH_OFF_TREE_UNDO () -> i64 232)
+  (def MH_OFF_TREE_FRAMES () -> i64 240)
+  (def MH_OFF_TREE_SCRATCH () -> i64 248)
+  (def MH_OFF_CACHE_SLOTS () -> i64 256)
+  (def MH_OFF_CACHE_POOL () -> i64 264)
+  (def MH_OFF_STAGING_ROW () -> i64 272)
+  (def MH_OFF_ZERO_ROW () -> i64 280)
+  ;; Cached resolved pointers (eliminates 15+ header loads/adds per hot call!)
+  (def MH_P_B2C () -> i64 288)
+  (def MH_P_CTRANS () -> i64 296)
+  (def MH_P_RBASE () -> i64 304)
+  (def MH_P_RSTART () -> i64 312)
+  (def MH_P_ISACC () -> i64 320)
+  (def MH_P_SDESC () -> i64 328)
+  (def MH_P_SPPOOL () -> i64 336)
+  (def MH_P_DNPOOL () -> i64 344)
+  (def MH_P_UNPOOL () -> i64 352)
+  (def MH_P_TOFF () -> i64 360)
+  (def MH_P_TBYTES () -> i64 368)
+  (def MH_P_ISEOS () -> i64 376)
+  (def MH_P_SPEC () -> i64 384)
+  (def MH_P_EOSIDS () -> i64 392)
+  (def MH_NUM_EOS () -> i64 400)
+  (def MH_NUM_CLASSES () -> i64 408)
+  (def MH_FUEL_LIM () -> i64 416)
+  (def MH_HDR_SIZE () -> i64 448)
+
+  ;; UndoEntry: 16 bytes:
+  ;; +0: i32 prev_rule_state ((prev_rule << 16) | prev_state)
+  ;; +4: i32 prev_sp_term ((prev_sp << 1) | prev_term)
+  ;; +8: i32 frame_off (index in saved_frames ring)
+  ;; +12: i32 saved_cnt
+  (def UNDO_ENTRY_SIZE () -> i64 16)
+
+  ;; CacheSlot: 64 bytes (exact 1 cache line!):
+  ;; +0:  i64 epoch (0 = invalid, >= 1 valid)
+  ;; +8:  i32 state_g
+  ;; +12: i32 mdata ((k_inspected & 15) | ((empty_obs & 1) << 4) | ((max_peak_above & 1023) << 8))
+  ;; +16: i32 pool_off
+  ;; +20: i32 delta_cnt
+  ;; +24..+55: 8 x u32 key_frames[0..7]
+  ;; +56..+63: padding
+  (def CACHE_SLOT_SIZE () -> i64 64)
+
+  ;; Alignment & size helpers
+  (def align8 ((n i64)) -> i64
+    (fxand (fx+ n 7) -8))
+
+  (def align64 ((n i64)) -> i64
+    (fxand (fx+ n 63) -64))
+
+  (def mask-words-u64 ((v i64)) -> i64
+    (fxshr (fx+ v 63) 6))
+
+  (def mask-words-u32 ((v i64)) -> i64
+    (fxshr (fx+ v 31) 5))
+
+  ;; Action packing into u32 (stored as 32-bit unsigned in fixnum i64)
+  (def pack-act-shift ((ns i64)) -> i64
+    (fxor (fxshl 1 29) (fxand ns 65535)))
+
+  (def pack-act-push ((target i64) (ret i64)) -> i64
+    (fxor (fxshl 2 29) (fxor (fxshl (fxand target 8191) 16) (fxand ret 65535))))
+
+  (def pack-act-shift-push ((target i64) (ret i64)) -> i64
+    (fxor (fxshl 3 29) (fxor (fxshl (fxand target 8191) 16) (fxand ret 65535))))
+
+  (def pack-act-pop () -> i64
+    (fxshl 4 29))
+
+  (def act-op ((a i64)) -> i64
+    (fxand (fxshr a 29) 7))
+
+  (def act-state ((a i64)) -> i64
+    (fxand a 65535))
+
+  (def act-rule ((a i64)) -> i64
+    (fxand (fxshr a 16) 8191))
+
+  (def pack-frame ((r i64) (ret i64)) -> i64
+    (fxor (fxshl (fxand r 8191) 16) (fxand ret 65535)))
+
+  (def frame-rule ((fr i64)) -> i64
+    (fxand (fxshr fr 16) 8191))
+
+  (def frame-state ((fr i64)) -> i64
+    (fxand fr 65535))
+
+  ;; Pointer alignment & overlap checks (fast fixnum path on x86-64 user-space, sound BigInt fallback)
+  (def ptr-aligned? ((p int) (mask i64)) -> bool
+    (if (fixnump p)
+      (fx= (fxand p mask) 0)
+      (= (mod p (fx+ mask 1)) 0)))
+
+  (def ranges-overlap? ((a int) (alen i64) (b int) (blen i64)) -> bool
+    (cond
+      ((or (fx<= alen 0) (fx<= blen 0)) nil)
+      ((and (fixnump a) (fixnump b))
+       (and (fx< a (fx+ b blen)) (fx< b (fx+ a alen))))
+      (t (and (< a (+ b blen)) (< b (+ a alen))))))
+
+  ;; Fast 56-bit avalanche mixer staying strictly inside fixnum i64 (zero BigInt boxing!)
+  (def mix56 ((a i64) (b i64)) -> i64
+    (let* ((h0 (fxxor (fxand a 72057594037927935) (fxand b 72057594037927935)))
+           (h1 (fxand (fx* (fxxor h0 (fxshr h0 27)) 2654435761) 72057594037927935))
+           (h2 (fxand (fx* (fxxor h1 (fxshr h1 23)) 2246822519) 72057594037927935)))
+      (fxxor h2 (fxshr h2 25))))
+
+  ;; 4-bit universal byte class membership (Section 3.1)
+  (def byte-class-bits ((b i64)) -> i64
+    (let* ((c0 (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) 1 0))
+           (c1 (if (and (fx>= b 32) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92))) 2 0))
+           (c2 (if (and (fx>= b 48) (fx<= b 57)) 4 0))
+           (c3 (if (or (and (fx>= b 48) (fx<= b 57))
+                       (and (fx>= b 65) (fx<= b 90))
+                       (and (fx>= b 97) (fx<= b 122))
+                       (fx= b 95)) 8 0)))
+      (fxor (fxor c0 c1) (fxor c2 c3))))
+
+  ;; Exact conservative upper-bound arena size for VocabTrie (64-byte aligned)
+  (def vocab-size-bytes-calc ((v i64) (tot-bytes i64)) -> i64
+    (if (or (fx< v 1) (fx> v (MAX_VOCAB)) (fx< tot-bytes 0))
+      (ERR_INVALID)
+      (let* ((max-nodes (fx+ tot-bytes 2))
+             (max-edges (fx+ tot-bytes 1))
+             (o1 (align8 (fx+ (VH_HDR_SIZE) (fxshl (fx+ v 1) 2))))             ;; tok_off: (V+1)*4
+             (o2 (align8 (fx+ o1 tot-bytes)))                                  ;; tok_bytes: tot_bytes
+             (o3 (align8 (fx+ o2 (fxshl (MAX_EOS) 2))))                        ;; eos_ids: 16*4
+             (o4 (align8 (fx+ o3 v)))                                          ;; is_eos: V
+             (o5 (align8 (fx+ o4 v)))                                          ;; special: V
+             (o6 (align8 (fx+ o5 (fxshl max-nodes 2))))                        ;; node_eoff: max_nodes*4
+             (o7 (align8 (fx+ o6 (fxshl max-nodes 2))))                        ;; node_ecnt: max_nodes*4
+             (o8 (align8 (fx+ o7 max-edges)))                                  ;; edge_byte: max_edges
+             (o9 (align8 (fx+ o8 (fxshl max-edges 2))))                        ;; edge_child: max_edges*4
+             (o10 (align8 (fx+ o9 (fxshl max-nodes 2))))                       ;; sub_begin: max_nodes*4
+             (o11 (align8 (fx+ o10 (fxshl max-nodes 2))))                      ;; sub_end: max_nodes*4
+             (o12 (align8 (fx+ o11 max-nodes)))                                ;; node_cmask: max_nodes
+             (o13 (align64 (fx+ o12 (fxshl v 2)))))                            ;; trie_toks: V*4
+        o13)))
+
+  ;; Exact Matcher arena size for max_stack_depth D in [1..512] (includes 256*D tree scratch + 32KiB u32 staging row)
+  (def matcher-size-bytes-calc ((d i64)) -> i64
+    (if (or (fx< d 1) (fx> d (MAX_STACK_DEPTH)))
+      (ERR_INVALID)
+      (let* ((o1 (align64 (fx+ (MH_HDR_SIZE) (fxshl d 2))))                    ;; stack[D] * 4
+             (o2 (align64 (fx+ o1 (fx+ d 1))))                                 ;; eof_ok[D+1]
+             (o3 (align64 (fx+ o2 (fxshl d 2))))                               ;; stage_frames[D] * 4
+             (o4 (align64 (fx+ o3 (fx* (MAX_UNDO) (UNDO_ENTRY_SIZE)))))        ;; main undo_log
+             (o5 (align64 (fx+ o4 (fxshl (MAX_SAVED_FRAMES) 2))))              ;; main saved_frames
+             (o6 (align64 (fx+ o5 (fx* (MAX_TREE_NODES) (UNDO_ENTRY_SIZE)))))  ;; tree_undo_log[256]
+             (o7 (align64 (fx+ o6 (fxshl (fx* (MAX_TREE_NODES) d) 2))))        ;; tree_saved_frames[256*D]
+             (o8 (align64 (fx+ o7 8192)))                                      ;; tree DFS/CSR scratch
+             (o9 (align64 (fx+ o8 (fx* (CACHE_SLOTS) (CACHE_SLOT_SIZE)))))     ;; 256 * 64B cache slots
+             (o10 (align64 (fx+ o9 (fxshl (CACHE_POOL_CAP) 2))))               ;; 16384 * 4B cache pool
+             (o11 (align64 (fx+ o10 (fxshl (STAGING_MASK_WORDS_U64) 3))))      ;; 4096 * 8B staging row
+             (o12 (align64 (fx+ o11 (fxshl (STAGING_MASK_WORDS_U64) 3)))))     ;; 4096 * 8B pre-zeroed row!
+        o12)))
+
+  ;; Fast unboxed u32-word bitmask helpers (bit-identical to little-endian u64 words!)
+  (def set-bit-u32! ((dst int) (tok i64)) -> i64 !ffi
+    (let* ((woff (fxshl (fxshr tok 5) 2))
+           (bit (fxand tok 31))
+           (old (ffi-read-u32 dst woff)))
+      (ffi-write-i32 dst woff (fxor old (fxshl 1 bit)))
+      0))
+
+  (def test-bit-u32 ((src int) (tok i64)) -> i64 !ffi
+    (let* ((woff (fxshl (fxshr tok 5) 2))
+           (bit (fxand tok 31))
+           (w (ffi-read-u32 src woff)))
+      (fxand (fxshr w bit) 1)))
+
+  ;; Zero trailing bits [V .. W_u64*64 - 1]
+  (def clear-tail-bits-u64! ((dst int) (v i64) (w64 i64)) -> i64 !ffi
+    (let* ((rem (fxand v 63)))
+      (if (fx= rem 0)
+        0
+        (let* ((last-u64-off (fxshl (fx- w64 1) 3)))
+          (if (fx< rem 32)
+            (let* ((lo (ffi-read-u32 dst last-u64-off))
+                   (m (fx- (fxshl 1 rem) 1)))
+              (ffi-write-i32 dst last-u64-off (fxand lo m))
+              (ffi-write-i32 dst (fx+ last-u64-off 4) 0)
+              0)
+            (let* ((hi-rem (fx- rem 32))
+                   (hi (ffi-read-u32 dst (fx+ last-u64-off 4)))
+                   (m (fx- (fxshl 1 hi-rem) 1)))
+              (ffi-write-i32 dst (fx+ last-u64-off 4) (fxand hi m))
+              0))))))
+
+  ;; Zero trailing bits [V .. W_u32*32 - 1]
+  (def clear-tail-bits-u32! ((dst int) (v i64) (w32 i64)) -> i64 !ffi
+    (let* ((rem (fxand v 31)))
+      (if (fx= rem 0)
+        0
+        (let* ((last-off (fxshl (fx- w32 1) 2))
+               (old (ffi-read-u32 dst last-off))
+               (m (fx- (fxshl 1 rem) 1)))
+          (ffi-write-i32 dst last-off (fxand old m))
+          0)))))
