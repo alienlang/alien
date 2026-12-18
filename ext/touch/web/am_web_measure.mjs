@@ -1,5 +1,4 @@
-import {AM,decodeAmmq,encodeAmmr} from "./am_web_codec.mjs";
-const G=globalThis,M=Math;
+import {AM,G,M,OA,decodeAmmq,encodeAmmr} from "./am_web_codec.mjs";
 export const AM_WEB_FONT_STACK='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 export const fontCss=(q,w)=>`${w} ${q/16}px ${AM_WEB_FONT_STACK}`;
 export const lineHQ4=(q)=>M.ceil(q*1.25);
@@ -52,12 +51,12 @@ clear(){this.recent.clear();this.pinned.clear();}
 }
 export function renderPlan(el,plan){
 el.textContent=plan.lines.map((l)=>l||"\u200B").join("\n");
-Object.assign(el.style,{whiteSpace:"pre",overflow:"hidden",lineHeight:plan.lineH/16+"px"});
+OA(el.style,{whiteSpace:"pre",overflow:"hidden",lineHeight:plan.lineH/16+"px"});
 }
 export function watchMeasureEnv(onChange,{win=G,doc=G.document}={}){
 let mq,on=1;
 const f=(why)=>on&&onChange(why),fn=()=>f("fonts");
-const arm=()=>{mq=win.matchMedia?.(`(resolution: ${win.devicePixelRatio||1}dppx)`);mq?.addEventListener("change",()=>{arm();f("dpr");},{once:true});};
+const arm=()=>{mq=win.matchMedia?.(`(resolution: ${win.devicePixelRatio||1}dppx)`);mq?.addEventListener("change",()=>{arm();f("dpr");},{once:!0});};
 arm();doc?.fonts?.ready?.then(fn);doc?.fonts?.addEventListener?.("loadingdone",fn);
 return()=>{on=0;doc?.fonts?.removeEventListener?.("loadingdone",fn);};
 }
