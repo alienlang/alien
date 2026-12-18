@@ -92,10 +92,75 @@
   (let ((b (fmt-fn-body dis fname)))
     (fx+ (fmt-count b "minsd" 0 0) (fmt-count b "maxsd" 0 0))))
 
+;; Count lines in `ls` containing both `a` and `b`.
+(def- fmt-lines-both ((ls (list str)) (a str) (b str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let ((l (car ls)))
+      (fmt-lines-both (cdr ls) a b
+        (if (and (fx>= (string-find l a 0) 0) (fx>= (string-find l b 0) 0)) (fx+ acc 1) acc)))))
+
+;; Parse lowercase/uppercase hex starting at index `i` of `s`, stopping at the first non-hex character.
+(def- fmt-hex ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code (string-ref s i))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx+ 10 (fx- c 97)))))
+        ((and (fx>= c 65) (fx<= c 70)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx+ 10 (fx- c 65)))))
+        (t acc)))))
+
+;; Address of an objdump instruction line (`  41616c:\t...`), or -1 for header/blank lines.
+(def- fmt-line-pc ((l str)) -> i64
+  (let ((c (string-find l ":" 0)))
+    (if (fx<= c 0) -1
+      (let ((s (s/trim (sub l 0 c))))
+        (if (or (fx= (len s) 0) (fx>= (string-find s " " 0) 0)) -1 (fmt-hex s 0 0))))))
+
+;; Collect all backward-jump loop intervals `(target . pc)` (`target <= pc`) from objdump lines `ls`.
+(def- fmt-back-loops ((ls (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null ls)
+    acc
+    (let* ((l (car ls))
+           (pc (fmt-line-pc l))
+           (t1 (if (fx>= pc 0) (string-find l "\tj" 0) -1))
+           (ang (if (fx>= t1 0) (string-find l " <" t1) -1)))
+      (if (fx< ang 0)
+        (fmt-back-loops (cdr ls) acc)
+        (let* ((sp (string-find l " " (fx+ t1 2)))
+               (tgt-s (if (and (fx>= sp 0) (fx< sp ang)) (s/trim (sub l sp ang)) ""))
+               (tgt (if (fx> (len tgt-s) 0) (fmt-hex tgt-s 0 0) -1)))
+          (fmt-back-loops (cdr ls)
+            (if (and (fx> tgt 0) (fx<= tgt pc)) (cons (cons tgt pc) acc) acc)))))))
+
+;; True when `pc` falls inside any loop interval `[target, latch]` in `loops`.
+(def- fmt-in-loops-p ((pc i64) (loops (list (pair i64 i64)))) -> bool
+  (cond
+    ((null loops) nil)
+    ((and (fx>= pc (car (car loops))) (fx<= pc (cdr (car loops)))) t)
+    (t (fmt-in-loops-p pc (cdr loops)))))
+
+;; Count `minsd`/`maxsd` lines immediately adjacent to `unpckhpd` AND strictly outside every backward-branch loop.
+(def- fmt-epilogue-mm ((ls (list str)) (loops (list (pair i64 i64))) (prev-unpck bool) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let* ((l (car ls))
+           (next (cdr ls))
+           (pc (fmt-line-pc l))
+           (is-unpck (fx>= (string-find l "unpckhpd" 0) 0))
+           (next-unpck (and (pairp next) (fx>= (string-find (car next) "unpckhpd" 0) 0)))
+           (is-mm (or (fx>= (string-find l "minsd" 0) 0) (fx>= (string-find l "maxsd" 0) 0))))
+      (fmt-epilogue-mm next loops is-unpck
+        (if (and is-mm (or prev-unpck next-unpck) (fx>= pc 0) (not (fmt-in-loops-p pc loops)))
+          (fx+ acc 1)
+          acc)))))
+
 ;; Lane 1b: in a -g -O2 build of bench/f64_branchy_bench.aln, clamp-loop and pip-edges select with minsd / maxsd,
-;; minmax-loop auto-vectorizes its running min/max reduction with minpd / maxpd (using 4 scalar minsd/maxsd only in its
-;; post-loop horizontal lane reduction while its scalar tail loops keep predicted branches), and the max that psor-sweep
-;; stores and reads back on the next row (a recurrence through memory) keeps its predictable branch.
+;; minmax-loop auto-vectorizes its running min/max reduction across 3 SIMD tiers (512-bit AVX-512 zmm, 256-bit AVX2 ymm,
+;; and 128-bit SSE2 xmm: 1/1 zmm + 2/2 ymm + 3/3 xmm minpd/maxpd = 6/6 total, with all 12 scalar minsd/maxsd paired
+;; around horizontal-reduction unpckhpd strictly outside every backward-branch loop while the scalar tail keeps predicted
+;; branches), and psor-sweep keeps its predictable branch.
 (def- fmt-lane-shapes ((tmp str) (od (? str))) -> bool (!io !exec)
   (if (null od)
     (fmt-skip "f64 min/max: branchy-bench select shapes" "objdump")
@@ -104,21 +169,36 @@
                                  "--bin" bin) ""))
            (dis (if (= (at c 0) 0) (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bin) "") 1) ""))
            (mm-b (fmt-fn-body dis "minmax-loop"))
+           (mm-ls (s/split-lines mm-b))
+           (mm-loops (fmt-back-loops mm-ls nil))
            (k-mm (fmt-fn-mm dis "minmax-loop"))
-           (k-mpd (fmt-count mm-b "minpd" 0 0))
-           (k-xpd (fmt-count mm-b "maxpd" 0 0))
+           (k-ep (fmt-epilogue-mm mm-ls mm-loops nil 0))
+           (k-zmin (fmt-lines-both mm-ls "vminpd" "%zmm" 0))
+           (k-zmax (fmt-lines-both mm-ls "vmaxpd" "%zmm" 0))
+           (k-ymin (fmt-lines-both mm-ls "vminpd" "%ymm" 0))
+           (k-ymax (fmt-lines-both mm-ls "vmaxpd" "%ymm" 0))
+           (k-xmin (fmt-lines-both mm-ls "minpd" "%xmm" 0))
+           (k-xmax (fmt-lines-both mm-ls "maxpd" "%xmm" 0))
            (k-ps (fmt-fn-mm dis "psor-sweep"))
            (k-cl (fmt-fn-mm dis "clamp-loop"))
            (k-pip (fmt-fn-mm dis "pip-edges")))
       (fmt-check
         (cat "f64 min/max: clamp-loop " (str k-cl) " and pip-edges " (str k-pip)
-             " minsd/maxsd, minmax-loop SIMD minpd/maxpd (" (str k-mpd) "/" (str k-xpd)
-             ", epilogue minsd/maxsd=" (str k-mm) ") and psor-sweep keeps its branch (" (str k-ps) ")")
+             " minsd/maxsd, minmax-loop 3-tier SIMD zmm/ymm/xmm minpd/maxpd (" (str k-zmin) "/" (str k-zmax) ","
+             (str k-ymin) "/" (str k-ymax) "," (str k-xmin) "/" (str k-xmax)
+             ", epilogue minsd/maxsd=" (str k-ep) "/" (str k-mm) ", loops=" (str (len mm-loops))
+             ") and psor-sweep keeps its branch (" (str k-ps) ")")
         (and (fx> (len mm-b) 0)
           (fx> (len (fmt-fn-body dis "psor-sweep")) 0)
-          (fx>= k-mpd 1)
-          (fx>= k-xpd 1)
-          (fx= k-mm 4)
+          (fx>= (len mm-loops) 4)
+          (fx= k-zmin 1)
+          (fx= k-zmax 1)
+          (fx= k-ymin 2)
+          (fx= k-ymax 2)
+          (fx= k-xmin 3)
+          (fx= k-xmax 3)
+          (fx= k-mm 12)
+          (fx= k-ep 12)
           (fx= k-ps 0)
           (fx>= k-cl 1)
           (fx>= k-pip 2))))))
