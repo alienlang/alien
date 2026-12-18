@@ -1472,6 +1472,7 @@
         (list "crypto_wycheproof_corpus" "tests/crypto/wycheproof_corpus_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_acvp_pqc_kat" "tests/crypto/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
         (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")

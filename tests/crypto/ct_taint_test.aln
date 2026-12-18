@@ -2189,6 +2189,13 @@
       "  (bytes-aes256-gcm-seal k (make-aesgcm-nonce hi lo) ad pt))\n"
       "(def ct-noise-aesgcm-open ((k str) (hi i64) (lo i64) (ad str) (ct str)) -> i64\n"
       "  (let ((pt (bytes-aes256-gcm-open k (make-aesgcm-nonce hi lo) ad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-noise-pq-mix-seal ((ck str) (dh str) (pq-ss str) (ad str) (pt str)) -> str\n"
+      "  (let* ((p1 (noise-hkdf2-sha256 ck dh)) (p2 (noise-hkdf2-sha256 (car p1) pq-ss)))\n"
+      "    (bytes-aes256-gcm-seal (cdr p2) (make-aesgcm-nonce 0 0) ad pt)))\n"
+      "(def neg-noise-pq-mix-br ((ck str) (dh str) (pq-ss str) (ad str) (pt str)) -> i64\n"
+      "  (let* ((p1 (noise-hkdf2-sha256 ck dh)) (p2 (noise-hkdf2-sha256 (car p1) pq-ss))\n"
+      "         (x (byte (bytes-aes256-gcm-seal (cdr p2) (make-aesgcm-nonce 0 0) ad pt) 0)))\n"
+      "    (if (fx= x 0) 1 (branch-spin 64 x))))\n"
       "(def neg-noise-aesgcm-br ((k str) (hi i64) (lo i64) (ad str) (pt str)) -> i64\n"
       "  (let ((x (byte (bytes-aes256-gcm-seal k (make-aesgcm-nonce hi lo) ad pt) 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
       "(def ct-aes128-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes128-gcm-seal-iv k iv aad pt))\n"
@@ -2244,6 +2251,8 @@
       "           (print (car (ct-tls13-unpad k16))) (print (len (ct-quic-nonce iv 7)))\n"
       "           (print (len (ct-hpke-xor iv iv))) (print (len (car (ct-noise-hkdf2 k32 k32))))\n"
       "           (print (len (ct-noise-aesgcm-seal k32 0 1 \"\" k16))) (print (ct-noise-aesgcm-open k32 0 1 \"\" k32))\n"
+      "           (print (len (ct-noise-pq-mix-seal k32 k32 k32 \"\" k16)))\n"
+      "           (print (neg-noise-pq-mix-br k32 k32 k32 \"\" k16))\n"
       "           (print (neg-noise-aesgcm-br k32 0 1 \"\" k16))\n"
       "           (print (neg-tls13-unpad-br k16)) (print (neg-quic-nonce-br iv 7))\n"
       "           (print (neg-hpke-xor-br iv iv)) (print (neg-noise-hkdf2-br k32 k32)) 0)))\n")))
@@ -2257,7 +2266,8 @@
         "ct-sha1:0s" "ct-hmac-sha1:0s,1s"
         "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"
         "ct-tls13-unpad:0s" "ct-quic-nonce:0s" "ct-hpke-xor:0s,1s" "ct-noise-hkdf2:0s,1s"
-        "ct-noise-aesgcm-seal:0s,4s" "ct-noise-aesgcm-open:0s,4s"))
+        "ct-noise-aesgcm-seal:0s,4s" "ct-noise-aesgcm-open:0s,4s"
+        "ct-noise-pq-mix-seal:0s,1s,2s,4s"))
 
 ;; Negative controls for the newly landed builtins and pure-Alien helpers (MUST FAIL on both targets).
 (def- newb-findings () -> (list (list str))
@@ -2274,7 +2284,8 @@
         (list "neg-quic-nonce-br:0s" "secret branch")
         (list "neg-hpke-xor-br:0s,1s" "secret branch")
         (list "neg-noise-hkdf2-br:0s,1s" "secret branch")
-        (list "neg-noise-aesgcm-br:0s,4s" "secret branch")))
+        (list "neg-noise-aesgcm-br:0s,4s" "secret branch")
+        (list "neg-noise-pq-mix-br:0s,1s,2s,4s" "secret branch")))
 
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
