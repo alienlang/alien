@@ -11,9 +11,9 @@
     LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-caps lp-alloc-spill lp-alloc-tmp-vreg lp-free-vreg
     lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs lp-used-v-mask
     lp-free-vregs lp-free-vregs-cap lp-free-gregs lp-free-gregs-cap
-    compute-last-use compute-last-use-ext stmts-free-vars find-evictable-gregs
+    compute-last-use compute-last-use-ext stmts-free-vars gowners-bind gowners-from-env find-evictable-gregs
     stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
-    find-xmm-mask-vars stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p
+    find-xmm-mask-vars precompute-xmm-masks stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p
     same-slot-p slot-freed-before-p first-dying-vreg remove-slot any-alias-mutated-p find-coalesce-dst)
 
   (import audio_rt.ir :as ir)
@@ -183,35 +183,38 @@
   (def stmts-free-vars ((ss (list ir/Stmt)) (shadow (list str))) -> (map str i64)
     (rc/nested-uses ss 0 shadow (map)))
 
-  ;; Collect bitmask of GPRs (`bit k -> gbit-to-reg k`) held by any variable in `env` that appears in `used`.
-  (def- used-greg-mask ((ks (list str)) (env (map str LocSlot)) (used (map str i64)) (mask i64)) -> i64
-    (if (null ks) mask
-      (let* ((k (car ks)) (sl (map-get env k)))
-        (if (and (not (null sl)) (not (null (map-get used k))) (LocSlot-is-reg sl)
-                 (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
-          (used-greg-mask (cdr ks) env used (fxor mask (fxshl 1 (greg-to-bit (LocSlot-idx sl)))))
-          (used-greg-mask (cdr ks) env used mask)))))
+  ;; Record `(nm . sl)` as live owner of its physical GPR bit (`0..4`) in `go` when `sl` is a GPR register slot (`O(1)`).
+  (def gowners-bind ((go (map i64 (pair str LocSlot))) (nm str) (sl LocSlot)) -> (map i64 (pair str LocSlot))
+    (if (and (LocSlot-is-reg sl)
+             (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
+      (map-put go (greg-to-bit (LocSlot-idx sl)) (cons nm sl))
+      go))
 
-  ;; Scan `ks` for up to `limit` live GPR locals in `env` whose physical register is live in `used-g` and disjoint from `busy-mask`.
-  (def- find-evict-loop ((ks (list str)) (env (map str LocSlot)) (used-g i64) (busy-mask i64)
+  ;; Seed initial `gowners` map (`bit 0..4 -> (nm . sl)`) from entry `env` via unordered `map-fold` (no key sort).
+  (def gowners-from-env ((env (map str LocSlot))) -> (map i64 (pair str LocSlot))
+    (map-fold (lambda ((acc (map i64 (pair str LocSlot))) (nm str) (sl LocSlot)) -> (map i64 (pair str LocSlot))
+                (gowners-bind acc nm sl))
+              (map) env))
+
+  ;; Scan physical GPR bits `bit..4` (`<= 5` iterations, strict O(1)) for up to `limit` live evictable outer GPR locals.
+  (def- find-evict-bits ((bit i64) (go (map i64 (pair str LocSlot))) (used-g i64) (used (map str bool))
                          (skip str) (limit i64) (acc (list (pair str LocSlot)))) -> (list (pair str LocSlot))
-    (if (or (null ks) (fx<= limit 0)) (reverse acc)
-      (let* ((k (car ks))
-             (sl (map-get env k)))
-        (if (and (not (null sl)) (not (equal k skip)) (LocSlot-is-reg sl)
-                 (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
-          (let ((bit (fxshl 1 (greg-to-bit (LocSlot-idx sl)))))
-            (if (and (not (fx= (fxand used-g bit) 0)) (fx= (fxand busy-mask bit) 0))
-              (find-evict-loop (cdr ks) env used-g (fxor busy-mask bit) skip (fx- limit 1) (cons (cons k sl) acc))
-              (find-evict-loop (cdr ks) env used-g busy-mask skip limit acc)))
-          (find-evict-loop (cdr ks) env used-g busy-mask skip limit acc)))))
+    (if (or (fx>= bit 5) (fx<= limit 0)) (reverse acc)
+      (let ((next-acc
+              (if (fx= (fxand used-g (fxshl 1 bit)) 0) acc
+                (if-some (p (map-get go bit))
+                  (let ((k (car p)) (sl (cdr p)))
+                    (if (and (not (equal k skip)) (not (map-has used k)))
+                      (cons (cons k sl) acc)
+                      acc))
+                  acc))))
+        (find-evict-bits (fx+ bit 1) go used-g used skip
+                         (if (eq next-acc acc) limit (fx- limit 1)) next-acc))))
 
-  ;; Return up to `limit` `(name . LocSlot)` live outer GPR locals whose physical GPRs are untouched by a loop body.
-  (def find-evictable-gregs ((lp LocPool) (env (map str LocSlot)) (used (map str i64)) (skip str) (limit i64))
-      -> (list (pair str LocSlot))
-    (let* ((ks (map-keys env))
-           (busy (used-greg-mask ks env used 0)))
-      (find-evict-loop ks env (LocPool-used-g lp) busy skip limit nil)))
+  ;; Return up to `limit` `(name . LocSlot)` live outer GPR locals whose physical GPRs are untouched by a loop body (`O(1)`).
+  (def find-evictable-gregs ((lp LocPool) (go (map i64 (pair str LocSlot))) (used (map str bool))
+                             (skip str) (limit i64)) -> (list (pair str LocSlot))
+    (find-evict-bits 0 go (LocPool-used-g lp) used skip limit nil))
 
   ;; ---- Peak Register Usage & Hot `TF32x4` Splat Constant Scanner ----
 
@@ -407,6 +410,97 @@
   (def find-xmm-mask-vars ((ss (list ir/Stmt))) -> (map str i64)
     (let ((c0 (collect-xmm-mask-cands ss (map) (map))))
       (if (fx= (len c0) 0) c0 (disqualify-stmts ss nil c0))))
+
+  ;; Bitwise-OR 3-bit XMM-mask use flag `bits` (`1=sel32, 2=sel64, 4=bad/shadow`) for `nm` into `um`.
+  (def- um-or ((um (map str i64)) (nm str) (bits i64)) -> (map str i64)
+    (let ((old (or (map-get um nm) 0)))
+      (if (fx= (fxand old bits) bits) um (map-put um nm (fxor old bits)))))
+
+  ;; Small-to-large bitwise-OR merge of two XMM-mask use-summary maps (`O(min(|a|, |b|) log max)`).
+  (def- um-merge-s2l ((a (map str i64)) (b (map str i64))) -> (map str i64)
+    (if (fx< (len a) (len b))
+      (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64) (um-or acc k v)) b a)
+      (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64) (um-or acc k v)) a b)))
+
+  ;; Record XMM-mask use flags (`1=sel32, 2=sel64, 4=other`) for every `XVar` referenced in `e`.
+  (def- xm-expr-uses ((e ir/Expr) (um (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (um-or um nm 4))
+      ((ir/XFBin _ _ a b) (xm-expr-uses b (xm-expr-uses a um)))
+      ((ir/XFUn _ _ a) (xm-expr-uses a um))
+      ((ir/XFma _ a b c) (xm-expr-uses c (xm-expr-uses b (xm-expr-uses a um))))
+      ((ir/XFCmp _ _ a b) (xm-expr-uses b (xm-expr-uses a um)))
+      ((ir/XIBin _ _ a b) (xm-expr-uses b (xm-expr-uses a um)))
+      ((ir/XIUn _ _ a) (xm-expr-uses a um))
+      ((ir/XICmp _ _ a b) (xm-expr-uses b (xm-expr-uses a um)))
+      ((ir/XSelect ty m a b)
+       (let* ((want (cond ((equal ty (ir/TF32)) 1) ((equal ty (ir/TF64)) 2) (t 0)))
+              (um1 (if (fx> want 0)
+                     (match m ((ir/XVar nm) (um-or um nm want)) (_ (xm-expr-uses m um)))
+                     (xm-expr-uses m um))))
+         (xm-expr-uses b (xm-expr-uses a um1))))
+      ((ir/XGuard _ a r) (xm-expr-uses r (xm-expr-uses a um)))
+      ((ir/XCvt _ _ _ a) (xm-expr-uses a um))
+      ((ir/XSplat _ a) (xm-expr-uses a um))
+      ((ir/XExtract _ _ a) (xm-expr-uses a um))
+      ((ir/XInsert _ _ a v) (xm-expr-uses v (xm-expr-uses a um)))
+      ((ir/XHadd _ a) (xm-expr-uses a um))
+      ((ir/XDelayRead _ d) (xm-expr-uses d um))
+      (_ um)))
+
+  ;; Single-pass bottom-up scanner over `ss` producing `(um . (next-bid . xm-map))` in exact pre-order `bid` lockstep.
+  (def- precompute-xm-stmts ((ss (list ir/Stmt)) (seen (map str bool)) (cands (map str i64))
+                             (um (map str i64)) (nbid i64) (xm-acc (map i64 (map str i64))))
+      -> (pair (map str bool) (pair (map str i64) (pair (map str i64) (pair i64 (map i64 (map str i64))))))
+    (if (null ss)
+      (cons seen (cons cands (cons um (cons nbid xm-acc))))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (let* ((dup (map-has seen nm))
+                (w (if (equal ty (ir/TMask))
+                     (match e ((ir/XFCmp _ mty _ _) (cond ((equal mty (ir/TF32)) 32) ((equal mty (ir/TF64)) 64) (t 0))) (_ 0))
+                     0))
+                (c1 (cond (dup (map-del cands nm)) ((fx> w 0) (map-put cands nm w)) (t cands))))
+           (precompute-xm-stmts (cdr ss) (map-put seen nm t) c1 (xm-expr-uses e um) nbid xm-acc)))
+        ((ir/SSet nm e)
+         (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses e (um-or um nm 4)) nbid xm-acc))
+        ((ir/SStore _ _ _ v) (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses v um) nbid xm-acc))
+        ((ir/SIf c th el)
+         (let* ((um0 (xm-expr-uses c um))
+                (rt (precompute-xm-block th nbid xm-acc))
+                (re (precompute-xm-block el (car (cdr rt)) (cdr (cdr rt))))
+                (um1 (um-merge-s2l (um-merge-s2l um0 (car rt)) (car re))))
+           (precompute-xm-stmts (cdr ss) seen cands um1 (car (cdr re)) (cdr (cdr re)))))
+        ((ir/SFor vn _ body)
+         (let* ((rb (precompute-xm-block body nbid xm-acc))
+                (um1 (um-or (um-merge-s2l um (car rb)) vn 4)))
+           (precompute-xm-stmts (cdr ss) seen cands um1 (car (cdr rb)) (cdr (cdr rb)))))
+        ((ir/SLoopExit vn _ test body)
+         (let* ((rb (precompute-xm-block body nbid xm-acc))
+                (um1 (um-or (xm-expr-uses test (um-merge-s2l um (car rb))) vn 4)))
+           (precompute-xm-stmts (cdr ss) seen cands um1 (car (cdr rb)) (cdr (cdr rb)))))
+        ((ir/SOut _ e) (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses e um) nbid xm-acc))
+        ((ir/SDelayWrite _ v) (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses v um) nbid xm-acc)))))
+
+  ;; Precompute surviving XMM-mask map for block `bid` and return `(um-with-defs-shadowed . (next-bid . xm-map))`.
+  (def- precompute-xm-block ((ss (list ir/Stmt)) (bid i64) (xm-acc (map i64 (map str i64))))
+      -> (pair (map str i64) (pair i64 (map i64 (map str i64))))
+    (let* ((r (precompute-xm-stmts ss (map) (map) (map) (fx+ bid 1) xm-acc))
+           (seen (car r)) (c0 (car (cdr r))) (um (car (cdr (cdr r))))
+           (nb1 (car (cdr (cdr (cdr r))))) (xm1 (cdr (cdr (cdr (cdr r)))))
+           (surv (if (fx= (len c0) 0) c0
+                   (map-fold (lambda ((acc (map str i64)) (nm str) (w i64)) -> (map str i64)
+                               (let ((m (or (map-get um nm) 0)))
+                                 (if (fx= (fxand m (if (fx= w 32) 6 5)) 0) (map-put acc nm w) acc)))
+                             (map) c0)))
+           (xm2 (if (fx= (len surv) 0) xm1 (map-put xm1 bid surv)))
+           (um-out (map-fold (lambda ((acc (map str i64)) (nm str) (_ bool)) -> (map str i64) (um-or acc nm 4))
+                             um seen)))
+      (cons um-out (cons nb1 xm2))))
+
+  ;; Single-pass O(N log^2 N) precomputation of `bid -> (nm -> 32|64)` XMM-mask maps across all blocks in `ss`.
+  (def precompute-xmm-masks ((ss (list ir/Stmt))) -> (map i64 (map str i64))
+    (cdr (cdr (precompute-xm-block ss 0 (map)))))
 
   ;; ---- Slot Aliasing, Dying-Register Reuse & Dest-Coalescing Helpers ----
 
