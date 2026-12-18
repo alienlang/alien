@@ -4,12 +4,16 @@
 (module audio_rt.emit_common
   (export
     F32-QNAN-BITS F64-QNAN-BITS F32-FLUSH-BITS F64-FLUSH-BITS F32-MAX-BITS F64-MAX-BITS
-    cnt-step-kind find-reset-init reset-val-bits count-reset-run)
+    cnt-step-kind find-reset-init reset-val-bits count-reset-run
+    bit-eq-flit-p expr-bit-eq-p denan-match-bound zero-guard-f32-p
+    precompute-step-safe-outs safe-in-ports-for-wires collect-xf-steps
+    reserved-ib-name-p promo-delays-ok-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
 
   ;; Exact canonical binary32 quiet NaN bit pattern (`0x7FC00000`).
   (def F32-QNAN-BITS () -> i64 (fe/f32-bits (fe/nan-c)))
@@ -53,4 +57,173 @@
   (def count-reset-run ((el ir/Elem) (bits int) (vs (list ev/Val)) (n i64)) -> (pair i64 (list ev/Val))
     (if (and (not (null vs)) (= (reset-val-bits el (car vs)) bits))
       (count-reset-run el bits (cdr vs) (fx+ n 1))
-      (cons n vs))))
+      (cons n vs)))
+
+  ;; Bit-exact equality for float/vector literal expressions (delegates to `opt_licm/bit-eq-flit-p`).
+  (def bit-eq-flit-p ((a ir/Expr) (b ir/Expr)) -> bool (opt/bit-eq-flit-p a b))
+
+  ;; Bit-exact structural equality for `ir/Expr` trees (delegates to `opt_licm/expr-bit-eq-p`, never conflating `-0.0`/`+0.0`).
+  (def expr-bit-eq-p ((a ir/Expr) (b ir/Expr)) -> bool (opt/expr-bit-eq-p a b))
+
+  ;; Match `denan(x, fb)` = `XSelect ty (XFCmp FEq ty x x) x fb` with `fb` bit-identical to `bound`; returns `x` or `nil`.
+  (def denan-match-bound ((ty ir/Ty) (e ir/Expr) (bound ir/Expr)) -> (? ir/Expr)
+    (match e
+      ((ir/XSelect sty (ir/XFCmp (ir/FEq) cty ca cb) sa fb)
+       (if (and (equal sty ty) (equal cty ty) (expr-bit-eq-p ca cb) (expr-bit-eq-p ca sa) (expr-bit-eq-p fb bound))
+         ca nil))
+      (_ nil)))
+
+  ;; True when `e` is `XGuard TF32/TF32x4 inner 0.0` (eligible for fused `safe-f32` under `FFlush`).
+  (def zero-guard-f32-p ((e ir/Expr)) -> (? ir/Expr)
+    (match e
+      ((ir/XGuard (ir/TF32) x (ir/XF32 bits)) (if (fx= (fxand bits 4294967295) 0) x nil))
+      ((ir/XGuard (ir/TF32x4) x (ir/XSplat (ir/TF32x4) (ir/XF32 bits)))
+       (if (fx= (fxand bits 4294967295) 0) x nil))
+      (_ nil)))
+
+  ;; Collect active bank region names of fading banks (`fade-len > 0`) into a `(map str bool)` lookup table.
+  (def- collect-fading-banks ((bs (list sc/BankSpec)) (acc (map str bool))) -> (map str bool)
+    (if (null bs) acc
+      (collect-fading-banks (cdr bs)
+        (if (fx> (sc/bankspec-fade-len (car bs)) 0) (map-put acc (sc/bankspec-active (car bs)) t) acc))))
+
+  ;; Record fading bank region `rn` hit at step `si` (`-2` marks multi-step shared banks, matching `sc/bank-xf-step-idx`).
+  (def- mark-bank-hit ((acts (map str bool)) (rn str) (si i64) (hits (map str i64))) -> (map str i64)
+    (if (not (or (map-get acts rn) nil)) hits
+      (if-some (prev (map-get hits rn))
+        (if (fx= prev si) hits (map-put hits rn -2))
+        (map-put hits rn si))))
+
+  ;; Scan expression `e` recording fading bank `XLoad` hits at step `si`.
+  (def- scan-xf-expr ((e ir/Expr) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XLoad _ rn _) (mark-bank-hit acts rn si hits))
+      ((ir/XFBin _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
+      ((ir/XFUn _ _ a) (scan-xf-expr a si acts hits))
+      ((ir/XFma _ a b c) (scan-xf-expr c si acts (scan-xf-expr b si acts (scan-xf-expr a si acts hits))))
+      ((ir/XFCmp _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
+      ((ir/XIBin _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
+      ((ir/XIUn _ _ a) (scan-xf-expr a si acts hits))
+      ((ir/XICmp _ _ a b) (scan-xf-expr b si acts (scan-xf-expr a si acts hits)))
+      ((ir/XSelect _ m a b) (scan-xf-expr b si acts (scan-xf-expr a si acts (scan-xf-expr m si acts hits))))
+      ((ir/XGuard _ a r) (scan-xf-expr r si acts (scan-xf-expr a si acts hits)))
+      ((ir/XCvt _ _ _ a) (scan-xf-expr a si acts hits))
+      ((ir/XSplat _ a) (scan-xf-expr a si acts hits))
+      ((ir/XExtract _ _ a) (scan-xf-expr a si acts hits))
+      ((ir/XInsert _ _ a v) (scan-xf-expr v si acts (scan-xf-expr a si acts hits)))
+      ((ir/XHadd _ a) (scan-xf-expr a si acts hits))
+      ((ir/XDelayRead _ d) (scan-xf-expr d si acts hits))
+      (_ hits)))
+
+  ;; Scan statements `ss` recording fading bank `XLoad` hits at step `si`.
+  (def- scan-xf-stmts ((ss (list ir/Stmt)) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
+    (if (null ss) hits
+      (scan-xf-stmts (cdr ss) si acts
+        (match (car ss)
+          ((ir/SLet _ _ e) (scan-xf-expr e si acts hits))
+          ((ir/SSet _ e) (scan-xf-expr e si acts hits))
+          ((ir/SStore _ _ _ v) (scan-xf-expr v si acts hits))
+          ((ir/SIf c th el) (scan-xf-stmts el si acts (scan-xf-stmts th si acts (scan-xf-expr c si acts hits))))
+          ((ir/SFor _ _ body) (scan-xf-stmts body si acts hits))
+          ((ir/SLoopExit _ _ test body) (scan-xf-stmts body si acts (scan-xf-expr test si acts hits)))
+          ((ir/SOut _ e) (scan-xf-expr e si acts hits))
+          ((ir/SDelayWrite _ v) (scan-xf-expr v si acts hits))))))
+
+  ;; Walk all steps `sts` once in O(|IR|) recording fading bank references.
+  (def- scan-xf-steps ((sts (list ir/Step)) (si i64) (acts (map str bool)) (hits (map str i64))) -> (map str i64)
+    (if (null sts) hits
+      (scan-xf-steps (cdr sts) (fx+ si 1) acts (scan-xf-stmts (ir/step-body (car sts)) si acts hits))))
+
+  ;; Collect step indices bound to crossfading banks in one O(|banks| + |IR|) pass (unordered `map-fold`, zero sort).
+  (def collect-xf-steps ((k ir/Kernel) (bs (list sc/BankSpec))) -> (map i64 bool)
+    (let ((acts (collect-fading-banks bs (map))))
+      (if (fx= (len acts) 0) (map)
+        (let ((hits (scan-xf-steps (ir/kernel-steps k) 0 acts (map))))
+          (map-fold (lambda ((acc (map i64 bool)) (_k str) (si i64)) -> (map i64 bool)
+                      (if (fx>= si 0) (map-put acc si t) acc))
+                    (map) hits)))))
+
+  ;; Build `step-index -> safe-output-port-map` for all steps (omitting crossfading steps in `xfm`).
+  (def- precompute-safe-loop ((xfm (map i64 bool)) (sts (list ir/Step)) (si i64) (acc (map i64 (map i64 bool))))
+      -> (map i64 (map i64 bool))
+    (if (null sts) acc
+      (let ((acc1 (if (or (map-get xfm si) nil) acc
+                    (let ((ps (opt/step-safe-out-ports (car sts)))) (if (fx= (len ps) 0) acc (map-put acc si ps))))))
+        (precompute-safe-loop xfm (cdr sts) (fx+ si 1) acc1))))
+
+  ;; Precompute statically `safe32` output port sets for all steps of `p` in one O(|banks| + |IR|) pass.
+  (def precompute-step-safe-outs ((p sc/Program)) -> (map i64 (map i64 bool))
+    (let* ((k (sc/program-kernel p))
+           (xfm (collect-xf-steps k (sc/program-banks p))))
+      (precompute-safe-loop xfm (ir/kernel-steps k) 0 (map))))
+
+  ;; Collect input port indices wired from an upstream step's statically `safe32` output into an O(1) map.
+  (def- safe-in-ports-loop ((safe-outs (map i64 (map i64 bool))) (ws (list sc/Wire)) (pt i64) (acc (map i64 bool)))
+      -> (map i64 bool)
+    (if (null ws) acc
+      (let ((acc1 (match (car ws)
+                    ((sc/WireOut psi ppt)
+                     (if-some (ps (map-get safe-outs psi))
+                       (if (or (map-get ps ppt) nil) (map-put acc pt t) acc)
+                       acc))
+                    (_ acc))))
+        (safe-in-ports-loop safe-outs (cdr ws) (fx+ pt 1) acc1))))
+
+  ;; Map of step input port indices statically guaranteed `safe32` by their upstream `WireOut` step.
+  (def safe-in-ports-for-wires ((safe-outs (map i64 (map i64 bool))) (ws (list sc/Wire))) -> (map i64 bool)
+    (safe-in-ports-loop safe-outs ws 0 (map)))
+
+  ;; True when `nm` begins with `"__"` (reserved for synthetic compiler keys like `"__sum_..."`/`"__bfin_..."`).
+  (def reserved-ib-name-p ((nm str)) -> bool (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")))
+
+  ;; True when any bank in `bs` has `fade-len > 0`.
+  (def- any-xf-bank-p ((bs (list sc/BankSpec))) -> bool
+    (cond ((null bs) nil) ((fx> (sc/bankspec-fade-len (car bs)) 0) t) (t (any-xf-bank-p (cdr bs)))))
+
+  ;; True when delay cursors can be safely promoted (non-empty delays and zero crossfading banks, O(|banks|)).
+  (def promo-delays-ok-p ((p sc/Program) (_sts (list ir/Step)) (_si i64)) -> bool
+    (and (not (null (sc/program-delays p))) (not (any-xf-bank-p (sc/program-banks p)))))
+
+  ;; Parse unsigned decimal integer in `s[i..en)`.
+  (def- parse-uint-slice ((s str) (i i64) (en i64) (acc i64)) -> i64
+    (if (fx>= i en) acc
+      (parse-uint-slice s (fx+ i 1) en (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; True when canonical `iexpr-key` string `k` mentions any `$(<len>:<nm>)` variable in `wm` (O(|k|), independent of |wm|).
+  (def- ixkey-mentions-map-p ((k str) (wm (map str bool)) (pos i64)) -> bool
+    (let ((p (string-find k "$(" pos)))
+      (if (fx< p 0) nil
+        (let ((col (string-find k ":" (fx+ p 2))))
+          (if (fx< col 0) nil
+            (let* ((n (parse-uint-slice k (fx+ p 2) col 0))
+                   (st (fx+ col 1))
+                   (en (fx+ st n)))
+              (if (and (fx>= n 0) (fx<= en (len k)))
+                (if (or (map-get wm (sub k st en)) nil) t (ixkey-mentions-map-p k wm (fx+ en 1)))
+                nil)))))))
+
+  ;; Remove any `ixc` entry whose canonical key mentions any variable in `wm` via unordered `map-fold` (O(sum |k|), zero sort).
+  (def prune-ixc-map ((ixc (map str i64)) (wm (map str bool))) -> (map str i64)
+    (if (or (fx= (len ixc) 0) (fx= (len wm) 0)) ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
+                  (if (ixkey-mentions-map-p k wm 0) acc (map-put acc k v)))
+                (map) ixc)))
+
+  ;; Index kernel region capacities into an O(1) `region-name -> count` map once per segment.
+  (def build-reg-cap-map ((rs (list ir/Region)) (acc (map str i64))) -> (map str i64)
+    (if (null rs) acc
+      (build-reg-cap-map (cdr rs) (map-put acc (ir/region-name (car rs)) (ir/region-count (car rs))))))
+
+  ;; True when `e` is exact IEEE `+2.0` for float/vector type `ty` (`2.0 * x === x + x` bit-exact).
+  (def const-two-p ((ty ir/Ty) (e ir/Expr)) -> bool
+    (match ty
+      ((ir/TF32) (match e ((ir/XF32 b) (fx= (fxand b 4294967295) 1073741824)) (_ nil)))
+      ((ir/TF32x4) (match e ((ir/XSplat _ (ir/XF32 b)) (fx= (fxand b 4294967295) 1073741824)) (_ nil)))
+      ((ir/TF64) (match e ((ir/XF64 v) (f64= v 2.0)) (_ nil)))
+      ((ir/TF64x2) (match e ((ir/XSplat _ (ir/XF64 v)) (f64= v 2.0)) (_ nil)))
+      (_ nil)))
+
+  ;; Remove all occurrences of `nm` from string list `xs`.
+  (def remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc))))))
