@@ -434,396 +434,323 @@
     (packed-p bool)
     (real-p bool))
 
-  ;; 256-bit AVX2 complex multiply real lane into packed scratch b[boff+j] = sre[soff+j]*wr + sim[soff+j]*nwi.
-  (def- flat-cmul-re ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64)
-                      (wr f64) (nwi f64) (j i64) (w i64)) -> !f64-vec
+  ;; Fused 2-store AVX-512/AVX2 complex multiply into packed scratch b[boff-re+j], b[boff-im+j] (dst FIRST -> __pwf!).
+  (def- flat-cmul2 ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (soff i64)
+                    (boff-re i64) (boff-im i64) (wr f64) (wi f64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
-      (let ((p (fx+ soff j)))
-        (flat-cmul-re sre sim soff
-          (f64-vec-set dst (fx+ boff j) (f64+ (f64* (f64-vec-ref sre p) wr) (f64* (f64-vec-ref sim p) nwi)))
-          boff wr nwi (fx+ j 1) w))))
+      (let* ((p (fx+ soff j))
+             (sr (f64-vec-ref sre p))
+             (si (f64-vec-ref sim p))
+             (re (f64- (f64* sr wr) (f64* si wi)))
+             (im (f64+ (f64* sr wi) (f64* si wr))))
+        (flat-cmul2 (f64-vec-set (f64-vec-set dst (fx+ boff-re j) re) (fx+ boff-im j) im)
+          sre sim soff boff-re boff-im wr wi (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 complex multiply imag lane into packed scratch b[boff+j] = sre[soff+j]*wi + sim[soff+j]*wr.
-  (def- flat-cmul-im ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64)
-                      (wr f64) (wi f64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((p (fx+ soff j)))
-        (flat-cmul-im sre sim soff
-          (f64-vec-set dst (fx+ boff j) (f64+ (f64* (f64-vec-ref sre p) wi) (f64* (f64-vec-ref sim p) wr)))
-          boff wr wi (fx+ j 1) w))))
-
-  ;; Fills all 6 lanes (b1r=0, b2r=264, b3r=528, b1i=792, b2i=1056, b3i=1320) of L1D-resident packed scratch b.
+  ;; Fills all 6 lanes (b1r=0, b2r=264, b3r=528, b1i=792, b2i=1056, b3i=1320) of L1D-resident packed scratch b in 3 fused passes.
   (def- flat-r4-cmuls ((sre &f64-vec) (sim &f64-vec) (b !f64-vec)
                        (s1 i64) (s2 i64) (s3 i64)
                        (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (len i64)) -> !f64-vec
-    (let* (((b1 !f64-vec) (flat-cmul-re sre sim s1 b 0 w1r (f64- 0.0 w1i) 0 len))
-           ((b2 !f64-vec) (flat-cmul-im sre sim s1 b1 792 w1r w1i 0 len))
-           ((b3 !f64-vec) (flat-cmul-re sre sim s2 b2 264 w2r (f64- 0.0 w2i) 0 len))
-           ((b4 !f64-vec) (flat-cmul-im sre sim s2 b3 1056 w2r w2i 0 len))
-           ((b5 !f64-vec) (flat-cmul-re sre sim s3 b4 528 w3r (f64- 0.0 w3i) 0 len)))
-      (flat-cmul-im sre sim s3 b5 1320 w3r w3i 0 len)))
+    (let* (((b1 !f64-vec) (flat-cmul2 b sre sim s1 0 792 w1r w1i 0 len))
+           ((b2 !f64-vec) (flat-cmul2 b1 sre sim s2 264 1056 w2r w2i 0 len)))
+      (flat-cmul2 b2 sre sim s3 528 1320 w3r w3i 0 len)))
 
-  ;; Zero-spill constant-64 256-bit AVX2 complex multiply real/imag lanes into b[boff+j] (keeps fft_1m & fft2_512 spill-free).
-  (def- bt-cmul64-re ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64) (wr f64) (nwi f64) (j i64)) -> !f64-vec
-    (if (fx>= j 64) dst (let ((p (fx+ soff j))) (bt-cmul64-re sre sim soff (f64-vec-set dst (fx+ boff j)
-      (f64+ (f64* (f64-vec-ref sre p) wr) (f64* (f64-vec-ref sim p) nwi))) boff wr nwi (fx+ j 1)))))
-  ;; Zero-spill constant-64 complex multiply imag lane into b[boff+j].
-  (def- bt-cmul64-im ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64) (wr f64) (wi f64) (j i64)) -> !f64-vec
-    (if (fx>= j 64) dst (let ((p (fx+ soff j))) (bt-cmul64-im sre sim soff (f64-vec-set dst (fx+ boff j)
-      (f64+ (f64* (f64-vec-ref sre p) wi) (f64* (f64-vec-ref sim p) wr))) boff wr wi (fx+ j 1)))))
-  ;; Fills all 6 lanes of packed scratch b for constant-64 last-stage Radix-4 butterflies.
+  ;; Fused 2-store constant-64 AVX-512/AVX2 complex multiply into b[boff-re+j], b[boff-im+j] (dst FIRST -> __pwf!).
+  (def- bt-cmul64-2 ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (soff i64)
+                     (boff-re i64) (boff-im i64) (wr f64) (wi f64) (j i64)) -> !f64-vec
+    (if (fx>= j 64) dst
+      (let* ((p (fx+ soff j)) (sr (f64-vec-ref sre p)) (si (f64-vec-ref sim p))
+             (re (f64- (f64* sr wr) (f64* si wi))) (im (f64+ (f64* sr wi) (f64* si wr))))
+        (bt-cmul64-2 (f64-vec-set (f64-vec-set dst (fx+ boff-re j) re) (fx+ boff-im j) im)
+          sre sim soff boff-re boff-im wr wi (fx+ j 1)))))
+
+  ;; Fills all 6 lanes of packed scratch b for constant-64 last-stage Radix-4 butterflies in 3 fused passes.
   (def- bt-r4-cmuls64 ((sre &f64-vec) (sim &f64-vec) (b !f64-vec) (s1 i64) (s2 i64) (s3 i64)
                        (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64)) -> !f64-vec
-    (let* (((b1 !f64-vec) (bt-cmul64-re sre sim s1 b 0 w1r (f64- 0.0 w1i) 0))
-           ((b2 !f64-vec) (bt-cmul64-im sre sim s1 b1 792 w1r w1i 0))
-           ((b3 !f64-vec) (bt-cmul64-re sre sim s2 b2 264 w2r (f64- 0.0 w2i) 0))
-           ((b4 !f64-vec) (bt-cmul64-im sre sim s2 b3 1056 w2r w2i 0))
-           ((b5 !f64-vec) (bt-cmul64-re sre sim s3 b4 528 w3r (f64- 0.0 w3i) 0)))
-      (bt-cmul64-im sre sim s3 b5 1320 w3r w3i 0)))
-  ;; Zero-spill constant-256 256-bit AVX2 complex multiply real lane into b[boff+j] (keeps fft_1m/fft2_512 spill-free).
-  (def- bt-cmul256-re ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64) (wr f64) (nwi f64) (j i64)) -> !f64-vec
-    (if (fx>= j 256) dst (let ((p (fx+ soff j))) (bt-cmul256-re sre sim soff (f64-vec-set dst (fx+ boff j)
-      (f64+ (f64* (f64-vec-ref sre p) wr) (f64* (f64-vec-ref sim p) nwi))) boff wr nwi (fx+ j 1)))))
-  ;; Zero-spill constant-256 256-bit AVX2 complex multiply imag lane into b[boff+j].
-  (def- bt-cmul256-im ((sre &f64-vec) (sim &f64-vec) (soff i64) (dst !f64-vec) (boff i64) (wr f64) (wi f64) (j i64)) -> !f64-vec
-    (if (fx>= j 256) dst (let ((p (fx+ soff j))) (bt-cmul256-im sre sim soff (f64-vec-set dst (fx+ boff j)
-      (f64+ (f64* (f64-vec-ref sre p) wi) (f64* (f64-vec-ref sim p) wr))) boff wr wi (fx+ j 1)))))
-  ;; Fills all 6 lanes of packed scratch b for constant-256 middle-stage Radix-4 butterflies (fft_1m & fft2_512).
+    (let* (((b1 !f64-vec) (bt-cmul64-2 b sre sim s1 0 792 w1r w1i 0))
+           ((b2 !f64-vec) (bt-cmul64-2 b1 sre sim s2 264 1056 w2r w2i 0)))
+      (bt-cmul64-2 b2 sre sim s3 528 1320 w3r w3i 0)))
+
+  ;; Fused 2-store constant-256 AVX-512/AVX2 complex multiply into b[boff-re+j], b[boff-im+j] (dst FIRST -> __pwf!).
+  (def- bt-cmul256-2 ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (soff i64)
+                      (boff-re i64) (boff-im i64) (wr f64) (wi f64) (j i64)) -> !f64-vec
+    (if (fx>= j 256) dst
+      (let* ((p (fx+ soff j)) (sr (f64-vec-ref sre p)) (si (f64-vec-ref sim p))
+             (re (f64- (f64* sr wr) (f64* si wi))) (im (f64+ (f64* sr wi) (f64* si wr))))
+        (bt-cmul256-2 (f64-vec-set (f64-vec-set dst (fx+ boff-re j) re) (fx+ boff-im j) im)
+          sre sim soff boff-re boff-im wr wi (fx+ j 1)))))
+
+  ;; Fills all 6 lanes of packed scratch b for constant-256 middle-stage Radix-4 butterflies in 3 fused passes.
   (def- bt-r4-cmuls256 ((sre &f64-vec) (sim &f64-vec) (b !f64-vec) (s1 i64) (s2 i64) (s3 i64)
                         (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64)) -> !f64-vec
-    (let* (((b1 !f64-vec) (bt-cmul256-re sre sim s1 b 0 w1r (f64- 0.0 w1i) 0))
-           ((b2 !f64-vec) (bt-cmul256-im sre sim s1 b1 792 w1r w1i 0))
-           ((b3 !f64-vec) (bt-cmul256-re sre sim s2 b2 264 w2r (f64- 0.0 w2i) 0))
-           ((b4 !f64-vec) (bt-cmul256-im sre sim s2 b3 1056 w2r w2i 0))
-           ((b5 !f64-vec) (bt-cmul256-re sre sim s3 b4 528 w3r (f64- 0.0 w3i) 0)))
-      (bt-cmul256-im sre sim s3 b5 1320 w3r w3i 0)))
+    (let* (((b1 !f64-vec) (bt-cmul256-2 b sre sim s1 0 792 w1r w1i 0))
+           ((b2 !f64-vec) (bt-cmul256-2 b1 sre sim s2 264 1056 w2r w2i 0)))
+      (bt-cmul256-2 b2 sre sim s3 528 1320 w3r w3i 0)))
 
-  ;; 256-bit AVX2 Radix-2 sum directly into flat dst[doff + j] = src[s0 + j] + src[s1 + j].
-  (def- flat-r2-add ((src &f64-vec) (s0 i64) (s1 i64) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; AVX-512/AVX2 Radix-2 sum directly into flat dst[doff + j] = src[s0 + j] + src[s1 + j] (dst FIRST -> __pwf!).
+  (def- flat-r2-add ((dst !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
-      (flat-r2-add src s0 s1
-        (f64-vec-set dst (fx+ doff j) (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s1 j))))
-        doff (fx+ j 1) w)))
+      (flat-r2-add (f64-vec-set dst (fx+ doff j) (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s1 j))))
+        src s0 s1 doff (fx+ j 1) w)))
 
-  ;; 256-bit AVX2 Radix-2 difference directly into flat dst[doff + j] = src[s0 + j] - src[s1 + j].
-  (def- flat-r2-sub ((src &f64-vec) (s0 i64) (s1 i64) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; AVX-512/AVX2 Radix-2 difference directly into flat dst[doff + j] = src[s0 + j] - src[s1 + j] (dst FIRST -> __pwf!).
+  (def- flat-r2-sub ((dst !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
-      (flat-r2-sub src s0 s1
-        (f64-vec-set dst (fx+ doff j) (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s1 j))))
-        doff (fx+ j 1) w)))
+      (flat-r2-sub (f64-vec-set dst (fx+ doff j) (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s1 j))))
+        src s0 s1 doff (fx+ j 1) w)))
 
-  ;; Zero-spill 256-bit AVX2 Radix-4 real y0 = (a0 + b2r) + (b1r + b3r) from packed b (stride 264).
-  (def- flat-r4-y0r ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64+ (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264)))
-                     (f64+ (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528))))))
-        (flat-r4-y0r src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+  ;; Fused 2-store AVX-512/AVX2 Radix-4 real (y0, y2) = (a0+b2r) +/- (b1r+b3r) from packed b (dst FIRST -> __pwf!).
+  (def- flat-r4-y02r ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (o0 i64) (o2 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let* ((t0 (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264))))
+             (t2 (f64+ (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528)))))
+        (flat-r4-y02r (f64-vec-set (f64-vec-set dst (fx+ o0 j) (f64+ t0 t2)) (fx+ o2 j) (f64- t0 t2))
+          src b s0 o0 o2 (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 Radix-4 real y2 = (a0 + b2r) - (b1r + b3r) from packed b (stride 264).
-  (def- flat-r4-y2r ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64- (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264)))
-                     (f64+ (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528))))))
-        (flat-r4-y2r src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+  ;; Fused 2-store AVX-512/AVX2 Radix-4 real (y1, y3) = (a0-b2r) +/- (b1i-b3i) from packed b (dst FIRST -> __pwf!).
+  (def- flat-r4-y13r ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (o1 i64) (o3 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let* ((t1 (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264))))
+             (t3 (f64- (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320)))))
+        (flat-r4-y13r (f64-vec-set (f64-vec-set dst (fx+ o1 j) (f64+ t1 t3)) (fx+ o3 j) (f64- t1 t3))
+          src b s0 o1 o3 (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 Radix-4 real y1 = (a0 - b2r) + (b1i - b3i) from packed b (stride 264).
-  (def- flat-r4-y1r ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64+ (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264)))
-                     (f64- (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320))))))
-        (flat-r4-y1r src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+  ;; Fused 2-store AVX-512/AVX2 Radix-4 imag (y0, y2) = (a0+b2i) +/- (b1i+b3i) from packed b (dst FIRST -> __pwf!).
+  (def- flat-r4-y02i ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (o0 i64) (o2 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let* ((t0 (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056))))
+             (t2 (f64+ (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320)))))
+        (flat-r4-y02i (f64-vec-set (f64-vec-set dst (fx+ o0 j) (f64+ t0 t2)) (fx+ o2 j) (f64- t0 t2))
+          src b s0 o0 o2 (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 Radix-4 real y3 = (a0 - b2r) - (b1i - b3i) from packed b (stride 264).
-  (def- flat-r4-y3r ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64- (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 264)))
-                     (f64- (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320))))))
-        (flat-r4-y3r src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+  ;; Fused 2-store AVX-512/AVX2 Radix-4 imag (y1, y3) = (a0-b2i) -/+ (b1r-b3r) from packed b (dst FIRST -> __pwf!).
+  (def- flat-r4-y13i ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (o1 i64) (o3 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let* ((t1 (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056))))
+             (t3 (f64- (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528)))))
+        (flat-r4-y13i (f64-vec-set (f64-vec-set dst (fx+ o1 j) (f64- t1 t3)) (fx+ o3 j) (f64+ t1 t3))
+          src b s0 o1 o3 (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 Radix-4 imag y0 = (a0 + b2i) + (b1i + b3i) from packed b (stride 264).
-  (def- flat-r4-y0i ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64+ (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056)))
-                     (f64+ (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320))))))
-        (flat-r4-y0i src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
-
-  ;; Zero-spill 256-bit AVX2 Radix-4 imag y2 = (a0 + b2i) - (b1i + b3i) from packed b (stride 264).
-  (def- flat-r4-y2i ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64- (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056)))
-                     (f64+ (f64-vec-ref b (fx+ j 792)) (f64-vec-ref b (fx+ j 1320))))))
-        (flat-r4-y2i src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
-
-  ;; Zero-spill 256-bit AVX2 Radix-4 imag y1 = (a0 - b2i) - (b1r - b3r) from packed b (stride 264).
-  (def- flat-r4-y1i ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64- (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056)))
-                     (f64- (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528))))))
-        (flat-r4-y1i src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
-
-  ;; Zero-spill 256-bit AVX2 Radix-4 imag y3 = (a0 - b2i) + (b1r - b3r) from packed b (stride 264).
-  (def- flat-r4-y3i ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64+ (f64- (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j 1056)))
-                     (f64- (f64-vec-ref b j) (f64-vec-ref b (fx+ j 528))))))
-        (flat-r4-y3i src s0 b (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
-
-  ;; Zero-spill constant-length Radix-4 butterfly body macro for 64- and 256-lane four-step/2D stages (keeps fft_1m & fft2_512 fast).
-  (defmacro bt-y-body (self n op0 op1 o2 o1 o3)
+  ;; Fused 2-store constant-length Radix-4 butterfly body macro for 64- and 256-lane stages (dst FIRST -> __pwf!).
+  (defmacro bt-y2-body (self n opa opb op1 o2 o1 o3)
     `(if (fx>= j ,n) dst
-       (,self src s0 b (f64-vec-set dst (fx+ doff j)
-         (,op0 (,op1 (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j ,o2)))
-               (,op1 (f64-vec-ref b (fx+ j ,o1)) (f64-vec-ref b (fx+ j ,o3))))) doff (fx+ j 1))))
-  ;; Zero-spill constant-64 Radix-4 real y0 from packed b.
-  (def- bt-y0r64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y0r64 64 f64+ f64+ 264 0 528))
-  ;; Zero-spill constant-64 Radix-4 real y2 from packed b.
-  (def- bt-y2r64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y2r64 64 f64- f64+ 264 0 528))
-  ;; Zero-spill constant-64 Radix-4 real y1 from packed b.
-  (def- bt-y1r64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y1r64 64 f64+ f64- 264 792 1320))
-  ;; Zero-spill constant-64 Radix-4 real y3 from packed b.
-  (def- bt-y3r64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y3r64 64 f64- f64- 264 792 1320))
-  ;; Zero-spill constant-64 Radix-4 imag y0 from packed b.
-  (def- bt-y0i64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y0i64 64 f64+ f64+ 1056 792 1320))
-  ;; Zero-spill constant-64 Radix-4 imag y2 from packed b.
-  (def- bt-y2i64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y2i64 64 f64- f64+ 1056 792 1320))
-  ;; Zero-spill constant-64 Radix-4 imag y1 from packed b.
-  (def- bt-y1i64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y1i64 64 f64- f64- 1056 0 528))
-  ;; Zero-spill constant-64 Radix-4 imag y3 from packed b.
-  (def- bt-y3i64 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y3i64 64 f64+ f64- 1056 0 528))
-  ;; Zero-spill constant-256 Radix-4 real y0 from packed b.
-  (def- bt-y0r256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y0r256 256 f64+ f64+ 264 0 528))
-  ;; Zero-spill constant-256 Radix-4 real y2 from packed b.
-  (def- bt-y2r256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y2r256 256 f64- f64+ 264 0 528))
-  ;; Zero-spill constant-256 Radix-4 real y1 from packed b.
-  (def- bt-y1r256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y1r256 256 f64+ f64- 264 792 1320))
-  ;; Zero-spill constant-256 Radix-4 real y3 from packed b.
-  (def- bt-y3r256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y3r256 256 f64- f64- 264 792 1320))
-  ;; Zero-spill constant-256 Radix-4 imag y0 from packed b.
-  (def- bt-y0i256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y0i256 256 f64+ f64+ 1056 792 1320))
-  ;; Zero-spill constant-256 Radix-4 imag y2 from packed b.
-  (def- bt-y2i256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y2i256 256 f64- f64+ 1056 792 1320))
-  ;; Zero-spill constant-256 Radix-4 imag y1 from packed b.
-  (def- bt-y1i256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y1i256 256 f64- f64- 1056 0 528))
-  ;; Zero-spill constant-256 Radix-4 imag y3 from packed b.
-  (def- bt-y3i256 ((src &f64-vec) (s0 i64) (b &f64-vec) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec (bt-y-body bt-y3i256 256 f64+ f64- 1056 0 528))
+       (let* ((t0 (,op1 (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref b (fx+ j ,o2))))
+              (t1 (,op1 (f64-vec-ref b (fx+ j ,o1)) (f64-vec-ref b (fx+ j ,o3)))))
+         (,self (f64-vec-set (f64-vec-set dst (fx+ da j) (,opa t0 t1)) (fx+ db j) (,opb t0 t1))
+           src b s0 da db (fx+ j 1)))))
+  ;; Fused 2-store constant-64 Radix-4 real (y0, y2) from packed b.
+  (def- bt-y02r64 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y02r64 64 f64+ f64- f64+ 264 0 528))
+  ;; Fused 2-store constant-64 Radix-4 real (y1, y3) from packed b.
+  (def- bt-y13r64 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y13r64 64 f64+ f64- f64- 264 792 1320))
+  ;; Fused 2-store constant-64 Radix-4 imag (y0, y2) from packed b.
+  (def- bt-y02i64 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y02i64 64 f64+ f64- f64+ 1056 792 1320))
+  ;; Fused 2-store constant-64 Radix-4 imag (y1, y3) from packed b.
+  (def- bt-y13i64 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y13i64 64 f64- f64+ f64- 1056 0 528))
+  ;; Fused 2-store constant-256 Radix-4 real (y0, y2) from packed b.
+  (def- bt-y02r256 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y02r256 256 f64+ f64- f64+ 264 0 528))
+  ;; Fused 2-store constant-256 Radix-4 real (y1, y3) from packed b.
+  (def- bt-y13r256 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y13r256 256 f64+ f64- f64- 264 792 1320))
+  ;; Fused 2-store constant-256 Radix-4 imag (y0, y2) from packed b.
+  (def- bt-y02i256 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y02i256 256 f64+ f64- f64+ 1056 792 1320))
+  ;; Fused 2-store constant-256 Radix-4 imag (y1, y3) from packed b.
+  (def- bt-y13i256 ((dst !f64-vec) (src &f64-vec) (b &f64-vec) (s0 i64) (da i64) (db i64) (j i64)) -> !f64-vec (bt-y2-body bt-y13i256 256 f64- f64+ f64- 1056 0 528))
 
-  ;; Zero-spill constant-stride-4096 Radix-4 y0 over 256 lanes (Stage 2 for nr=512 / nr=1024).
-  (def- bt-s4k-y0 ((src &f64-vec) (s0 i64) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec
+  ;; Fused 2-store constant-stride-4096 Radix-4 (y0, y2) over 256 lanes (dst FIRST -> __pwf!).
+  (def- bt-s4k-y02 ((dst !f64-vec) (src &f64-vec) (s0 i64) (o0 i64) (o2 i64) (j i64)) -> !f64-vec
+    (if (fx>= j 256) dst
+      (let* ((p (fx+ s0 j))
+             (t0 (f64+ (f64-vec-ref src p) (f64-vec-ref src (fx+ p 8192))))
+             (t1 (f64+ (f64-vec-ref src (fx+ p 4096)) (f64-vec-ref src (fx+ p 12288)))))
+        (bt-s4k-y02 (f64-vec-set (f64-vec-set dst (fx+ o0 j) (f64+ t0 t1)) (fx+ o2 j) (f64- t0 t1))
+          src s0 o0 o2 (fx+ j 1)))))
+
+  ;; Zero-spill constant-stride-4096 Radix-4 (a0 - a2) + (c1 - c3) over 256 lanes (dst FIRST -> __pwf!).
+  (def- bt-s4k-y1r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (s0 i64) (doff i64) (j i64)) -> !f64-vec
     (if (fx>= j 256) dst
       (let ((p (fx+ s0 j)))
-        (bt-s4k-y0 src s0 (f64-vec-set dst (fx+ doff j)
-          (f64+ (f64+ (f64-vec-ref src p) (f64-vec-ref src (fx+ p 8192)))
-                (f64+ (f64-vec-ref src (fx+ p 4096)) (f64-vec-ref src (fx+ p 12288))))) doff (fx+ j 1)))))
-
-  ;; Zero-spill constant-stride-4096 Radix-4 y2 over 256 lanes.
-  (def- bt-s4k-y2 ((src &f64-vec) (s0 i64) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec
-    (if (fx>= j 256) dst
-      (let ((p (fx+ s0 j)))
-        (bt-s4k-y2 src s0 (f64-vec-set dst (fx+ doff j)
-          (f64- (f64+ (f64-vec-ref src p) (f64-vec-ref src (fx+ p 8192)))
-                (f64+ (f64-vec-ref src (fx+ p 4096)) (f64-vec-ref src (fx+ p 12288))))) doff (fx+ j 1)))))
-
-  ;; Zero-spill constant-stride-4096 Radix-4 (a0 - a2) + (c1 - c3) over 256 lanes.
-  (def- bt-s4k-y1r ((sre &f64-vec) (sim &f64-vec) (s0 i64) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec
-    (if (fx>= j 256) dst
-      (let ((p (fx+ s0 j)))
-        (bt-s4k-y1r sre sim s0 (f64-vec-set dst (fx+ doff j)
+        (bt-s4k-y1r (f64-vec-set dst (fx+ doff j)
           (f64+ (f64- (f64-vec-ref sre p) (f64-vec-ref sre (fx+ p 8192)))
-                (f64- (f64-vec-ref sim (fx+ p 4096)) (f64-vec-ref sim (fx+ p 12288))))) doff (fx+ j 1)))))
+                (f64- (f64-vec-ref sim (fx+ p 4096)) (f64-vec-ref sim (fx+ p 12288))))) sre sim s0 doff (fx+ j 1)))))
 
-  ;; Zero-spill constant-stride-4096 Radix-4 (a0 - a2) - (c1 - c3) over 256 lanes.
-  (def- bt-s4k-y3r ((sre &f64-vec) (sim &f64-vec) (s0 i64) (dst !f64-vec) (doff i64) (j i64)) -> !f64-vec
+  ;; Zero-spill constant-stride-4096 Radix-4 (a0 - a2) - (c1 - c3) over 256 lanes (dst FIRST -> __pwf!).
+  (def- bt-s4k-y3r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (s0 i64) (doff i64) (j i64)) -> !f64-vec
     (if (fx>= j 256) dst
       (let ((p (fx+ s0 j)))
-        (bt-s4k-y3r sre sim s0 (f64-vec-set dst (fx+ doff j)
+        (bt-s4k-y3r (f64-vec-set dst (fx+ doff j)
           (f64- (f64- (f64-vec-ref sre p) (f64-vec-ref sre (fx+ p 8192)))
-                (f64- (f64-vec-ref sim (fx+ p 4096)) (f64-vec-ref sim (fx+ p 12288))))) doff (fx+ j 1)))))
+                (f64- (f64-vec-ref sim (fx+ p 4096)) (f64-vec-ref sim (fx+ p 12288))))) sre sim s0 doff (fx+ j 1)))))
 
-  ;; Zero-spill 256-bit AVX2 coalesced Stage-1 Radix-4 y0 = (a0 + a2) + (a1 + a3) at s0=0, doff=0.
-  (def- flat-s1-0-y0 ((src &f64-vec) (q1 i64) (q2 i64) (q3 i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64+ (f64+ (f64-vec-ref src j) (f64-vec-ref src (fx+ q2 j)))
-                     (f64+ (f64-vec-ref src (fx+ q1 j)) (f64-vec-ref src (fx+ q3 j))))))
-        (flat-s1-0-y0 src q1 q2 q3 (f64-vec-set dst j v) (fx+ j 1) w))))
+  ;; Fused 2-store coalesced Stage-1 Radix-4 (y0, y2) at s0=0 into dst[j], dst[q2+j] (dst FIRST -> __pwf!).
+  (def- flat-s1-0-y02 ((dst !f64-vec) (src &f64-vec) (q1 i64) (q2 i64) (q3 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let ((t0 (f64+ (f64-vec-ref src j) (f64-vec-ref src (fx+ q2 j))))
+            (t1 (f64+ (f64-vec-ref src (fx+ q1 j)) (f64-vec-ref src (fx+ q3 j)))))
+        (flat-s1-0-y02 (f64-vec-set (f64-vec-set dst j (f64+ t0 t1)) (fx+ q2 j) (f64- t0 t1))
+          src q1 q2 q3 (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 coalesced Stage-1 Radix-4 y2 = (a0 + a2) - (a1 + a3) at s0=0, doff=q2.
-  (def- flat-s1-0-y2 ((src &f64-vec) (q1 i64) (q2 i64) (q3 i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let ((v (f64- (f64+ (f64-vec-ref src j) (f64-vec-ref src (fx+ q2 j)))
-                     (f64+ (f64-vec-ref src (fx+ q1 j)) (f64-vec-ref src (fx+ q3 j))))))
-        (flat-s1-0-y2 src q1 q2 q3 (f64-vec-set dst (fx+ q2 j) v) (fx+ j 1) w))))
-
-  ;; Zero-spill 256-bit AVX2 coalesced Stage-1 Radix-4 (a0 - a2) + (c1 - c3) at s0=0, doff=doff.
-  (def- flat-s1-0-y1r ((sre &f64-vec) (sim &f64-vec) (q1 i64) (q2 i64) (q3 i64)
-                       (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Zero-spill coalesced Stage-1 Radix-4 (a0 - a2) + (c1 - c3) at s0=0 (dst FIRST -> __pwf!).
+  (def- flat-s1-0-y1r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (q1 i64) (q2 i64) (q3 i64)
+                       (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64+ (f64- (f64-vec-ref sre j) (f64-vec-ref sre (fx+ q2 j)))
                      (f64- (f64-vec-ref sim (fx+ q1 j)) (f64-vec-ref sim (fx+ q3 j))))))
-        (flat-s1-0-y1r sre sim q1 q2 q3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-0-y1r (f64-vec-set dst (fx+ doff j) v) sre sim q1 q2 q3 doff (fx+ j 1) w))))
 
-  ;; Zero-spill 256-bit AVX2 coalesced Stage-1 Radix-4 (a0 - a2) - (c1 - c3) at s0=0, doff=doff.
-  (def- flat-s1-0-y3r ((sre &f64-vec) (sim &f64-vec) (q1 i64) (q2 i64) (q3 i64)
-                       (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Zero-spill coalesced Stage-1 Radix-4 (a0 - a2) - (c1 - c3) at s0=0 (dst FIRST -> __pwf!).
+  (def- flat-s1-0-y3r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (q1 i64) (q2 i64) (q3 i64)
+                       (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64- (f64- (f64-vec-ref sre j) (f64-vec-ref sre (fx+ q2 j)))
                      (f64- (f64-vec-ref sim (fx+ q1 j)) (f64-vec-ref sim (fx+ q3 j))))))
-        (flat-s1-0-y3r sre sim q1 q2 q3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-0-y3r (f64-vec-set dst (fx+ doff j) v) sre sim q1 q2 q3 doff (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 twiddle-free Radix-4 y0 = (a0 + a2) + (a1 + a3) directly from flat src.
-  (def- flat-s1-y0 ((src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                    (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Twiddle-free Radix-4 y0 = (a0 + a2) + (a1 + a3) directly from flat src (dst FIRST -> __pwf!).
+  (def- flat-s1-y0 ((dst !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64+ (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s2 j)))
                      (f64+ (f64-vec-ref src (fx+ s1 j)) (f64-vec-ref src (fx+ s3 j))))))
-        (flat-s1-y0 src s0 s1 s2 s3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-y0 (f64-vec-set dst (fx+ doff j) v) src s0 s1 s2 s3 doff (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 twiddle-free Radix-4 y2 = (a0 + a2) - (a1 + a3) directly from flat src.
-  (def- flat-s1-y2 ((src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                    (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Twiddle-free Radix-4 y2 = (a0 + a2) - (a1 + a3) directly from flat src (dst FIRST -> __pwf!).
+  (def- flat-s1-y2 ((dst !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64- (f64+ (f64-vec-ref src (fx+ s0 j)) (f64-vec-ref src (fx+ s2 j)))
                      (f64+ (f64-vec-ref src (fx+ s1 j)) (f64-vec-ref src (fx+ s3 j))))))
-        (flat-s1-y2 src s0 s1 s2 s3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-y2 (f64-vec-set dst (fx+ doff j) v) src s0 s1 s2 s3 doff (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 twiddle-free Radix-4 (a0 - a2) + (c1 - c3) directly from flat sre, sim.
-  (def- flat-s1-y1r ((sre &f64-vec) (sim &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                     (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Twiddle-free Radix-4 (a0 - a2) + (c1 - c3) directly from flat sre, sim (dst FIRST -> __pwf!).
+  (def- flat-s1-y1r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                     (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64+ (f64- (f64-vec-ref sre (fx+ s0 j)) (f64-vec-ref sre (fx+ s2 j)))
                      (f64- (f64-vec-ref sim (fx+ s1 j)) (f64-vec-ref sim (fx+ s3 j))))))
-        (flat-s1-y1r sre sim s0 s1 s2 s3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-y1r (f64-vec-set dst (fx+ doff j) v) sre sim s0 s1 s2 s3 doff (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 twiddle-free Radix-4 (a0 - a2) - (c1 - c3) directly from flat sre, sim.
-  (def- flat-s1-y3r ((sre &f64-vec) (sim &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                     (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Twiddle-free Radix-4 (a0 - a2) - (c1 - c3) directly from flat sre, sim (dst FIRST -> __pwf!).
+  (def- flat-s1-y3r ((dst !f64-vec) (sre &f64-vec) (sim &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                     (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (let ((v (f64- (f64- (f64-vec-ref sre (fx+ s0 j)) (f64-vec-ref sre (fx+ s2 j)))
                      (f64- (f64-vec-ref sim (fx+ s1 j)) (f64-vec-ref sim (fx+ s3 j))))))
-        (flat-s1-y3r sre sim s0 s1 s2 s3 (f64-vec-set dst (fx+ doff j) v) doff (fx+ j 1) w))))
+        (flat-s1-y3r (f64-vec-set dst (fx+ doff j) v) sre sim s0 s1 s2 s3 doff (fx+ j 1) w))))
 
   ;; Runs direct-read Radix-2 stage 1 on one lane from borrowed src (stride ss, col c0) into dst (stride w).
   (def- flat-r2-s1-lane ((src &f64-vec) (dst !f64-vec) (k i64) (q2 i64) (w i64) (ss i64) (c0 i64)) -> !f64-vec
     (cond
       ((and (fx= k 0) (fx= ss w) (fx= c0 0))
        (let* ((q2w (fx* q2 w))
-              ((d1 !f64-vec) (flat-r2-add src 0 q2w dst 0 0 q2w)))
-         (flat-r2-sub src 0 q2w d1 q2w 0 q2w)))
+              ((d1 !f64-vec) (flat-r2-add dst src 0 q2w 0 0 q2w)))
+         (flat-r2-sub d1 src 0 q2w q2w 0 q2w)))
       ((fx>= k q2) dst)
       (t
        (let* ((s0 (fx+ (fx* k ss) c0)) (s1 (fx+ (fx* (fx+ k q2) ss) c0))
               (d0 (fx* k w)) (d1o (fx* (fx+ k q2) w))
-              ((d1 !f64-vec) (flat-r2-add src s0 s1 dst d0 0 w))
-              ((d2 !f64-vec) (flat-r2-sub src s0 s1 d1 d1o 0 w)))
+              ((d1 !f64-vec) (flat-r2-add dst src s0 s1 d0 0 w))
+              ((d2 !f64-vec) (flat-r2-sub d1 src s0 s1 d1o 0 w)))
          (flat-r2-s1-lane src d2 (fx+ k 1) q2 w ss c0)))))
+
+  ;; Fused 2-store constant-stride-262144 Stage-1 Radix-4 (y0, y2) for 1024x1024 fft_1m (dst FIRST -> __pwf!).
+  (def- flat-s1-262k-y02 ((dst !f64-vec) (src &f64-vec) (s0 i64) (o0 i64) (o2 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) dst
+      (let* ((p (fx+ s0 j))
+             (t0 (f64+ (f64-vec-ref src p) (f64-vec-ref src (fx+ p 524288))))
+             (t1 (f64+ (f64-vec-ref src (fx+ p 262144)) (f64-vec-ref src (fx+ p 786432)))))
+        (flat-s1-262k-y02 (f64-vec-set (f64-vec-set dst (fx+ o0 j) (f64+ t0 t1)) (fx+ o2 j) (f64- t0 t1))
+          src s0 o0 o2 (fx+ j 1) w))))
 
   ;; Runs direct-read Radix-4 stage 1 real lane from borrowed (sre, sim) (stride ss, col c0) into dre (stride w).
   (def- flat-r4-s1-re ((sre &f64-vec) (sim &f64-vec) (dre !f64-vec) (k i64) (q4 i64) (w i64) (ss i64) (c0 i64)) -> !f64-vec
     (cond
       ((and (fx= k 0) (fx= ss w) (fx= c0 0))
        (let* ((q4w (fx* q4 w)) (s2 (fxshl q4w 1)) (s3 (fx+ s2 q4w))
-              ((dr1 !f64-vec) (flat-s1-0-y0 sre q4w s2 s3 dre 0 q4w))
-              ((dr2 !f64-vec) (flat-s1-0-y1r sre sim q4w s2 s3 dr1 q4w 0 q4w))
-              ((dr3 !f64-vec) (flat-s1-0-y2 sre q4w s2 s3 dr2 0 q4w)))
-         (flat-s1-0-y3r sre sim q4w s2 s3 dr3 s3 0 q4w)))
+              ((dr1 !f64-vec) (flat-s1-0-y02 dre sre q4w s2 s3 0 q4w))
+              ((dr2 !f64-vec) (flat-s1-0-y1r dr1 sre sim q4w s2 s3 q4w 0 q4w)))
+         (flat-s1-0-y3r dr2 sre sim q4w s2 s3 s3 0 q4w)))
       ((fx>= k q4) dre)
       (t
        (let* ((s0 (fx+ (fx* k ss) c0)) (q4s (fx* q4 ss))
               (s1 (fx+ s0 q4s)) (s2 (fx+ s1 q4s)) (s3 (fx+ s2 q4s))
               (d0 (fx* k w)) (q4w (fx* q4 w))
               (d1 (fx+ d0 q4w)) (d2 (fx+ d1 q4w)) (d3 (fx+ d2 q4w))
-              ((dr1 !f64-vec) (flat-s1-y0 sre s0 s1 s2 s3 dre d0 0 w))
-              ((dr2 !f64-vec) (flat-s1-y1r sre sim s0 s1 s2 s3 dr1 d1 0 w))
-              ((dr3 !f64-vec) (flat-s1-y2 sre s0 s1 s2 s3 dr2 d2 0 w))
-              ((dr4 !f64-vec) (flat-s1-y3r sre sim s0 s1 s2 s3 dr3 d3 0 w)))
-         (flat-r4-s1-re sre sim dr4 (fx+ k 1) q4 w ss c0)))))
+              ((dr1 !f64-vec) (if (fx= q4s 262144)
+                                (flat-s1-262k-y02 dre sre s0 d0 d2 0 w)
+                                (flat-s1-y2 (flat-s1-y0 dre sre s0 s1 s2 s3 d0 0 w) sre s0 s1 s2 s3 d2 0 w)))
+              ((dr2 !f64-vec) (flat-s1-y1r dr1 sre sim s0 s1 s2 s3 d1 0 w))
+              ((dr3 !f64-vec) (flat-s1-y3r dr2 sre sim s0 s1 s2 s3 d3 0 w)))
+         (flat-r4-s1-re sre sim dr3 (fx+ k 1) q4 w ss c0)))))
 
   ;; Runs direct-read Radix-4 stage 1 imag lane from borrowed (sre, sim) (stride ss, col c0) into dim (stride w).
   (def- flat-r4-s1-im ((sre &f64-vec) (sim &f64-vec) (dim !f64-vec) (k i64) (q4 i64) (w i64) (ss i64) (c0 i64)) -> !f64-vec
     (cond
       ((and (fx= k 0) (fx= ss w) (fx= c0 0))
        (let* ((q4w (fx* q4 w)) (s2 (fxshl q4w 1)) (s3 (fx+ s2 q4w))
-              ((di1 !f64-vec) (flat-s1-0-y0 sim q4w s2 s3 dim 0 q4w))
-              ((di2 !f64-vec) (flat-s1-0-y3r sim sre q4w s2 s3 di1 q4w 0 q4w))
-              ((di3 !f64-vec) (flat-s1-0-y2 sim q4w s2 s3 di2 0 q4w)))
-         (flat-s1-0-y1r sim sre q4w s2 s3 di3 s3 0 q4w)))
+              ((di1 !f64-vec) (flat-s1-0-y02 dim sim q4w s2 s3 0 q4w))
+              ((di2 !f64-vec) (flat-s1-0-y3r di1 sim sre q4w s2 s3 q4w 0 q4w)))
+         (flat-s1-0-y1r di2 sim sre q4w s2 s3 s3 0 q4w)))
       ((fx>= k q4) dim)
       (t
        (let* ((s0 (fx+ (fx* k ss) c0)) (q4s (fx* q4 ss))
               (s1 (fx+ s0 q4s)) (s2 (fx+ s1 q4s)) (s3 (fx+ s2 q4s))
               (d0 (fx* k w)) (q4w (fx* q4 w))
               (d1 (fx+ d0 q4w)) (d2 (fx+ d1 q4w)) (d3 (fx+ d2 q4w))
-              ((di1 !f64-vec) (flat-s1-y0 sim s0 s1 s2 s3 dim d0 0 w))
-              ((di2 !f64-vec) (flat-s1-y3r sim sre s0 s1 s2 s3 di1 d1 0 w))
-              ((di3 !f64-vec) (flat-s1-y2 sim s0 s1 s2 s3 di2 d2 0 w))
-              ((di4 !f64-vec) (flat-s1-y1r sim sre s0 s1 s2 s3 di3 d3 0 w)))
-         (flat-r4-s1-im sre sim di4 (fx+ k 1) q4 w ss c0)))))
+              ((di1 !f64-vec) (if (fx= q4s 262144)
+                                (flat-s1-262k-y02 dim sim s0 d0 d2 0 w)
+                                (flat-s1-y2 (flat-s1-y0 dim sim s0 s1 s2 s3 d0 0 w) sim s0 s1 s2 s3 d2 0 w)))
+              ((di2 !f64-vec) (flat-s1-y3r di1 sim sre s0 s1 s2 s3 d1 0 w))
+              ((di3 !f64-vec) (flat-s1-y1r di2 sim sre s0 s1 s2 s3 d3 0 w)))
+         (flat-r4-s1-im sre sim di3 (fx+ k 1) q4 w ss c0)))))
 
   ;; Applies twiddle-free (mode 0) or W1=-i (mode 1) Radix-4 real butterfly into dre at o0..o3.
   (def- flat-r4-spec-re ((mode i64) (sre &f64-vec) (sim &f64-vec) (dre !f64-vec)
                          (s0 i64) (s1 i64) (s2 i64) (s3 i64)
                          (o0 i64) (o1 i64) (o2 i64) (o3 i64) (w i64)) -> !f64-vec
     (if (fx= mode 0)
-      (let* (((d1 !f64-vec) (flat-s1-y0 sre s0 s1 s2 s3 dre o0 0 w))
-             ((d2 !f64-vec) (flat-s1-y1r sre sim s0 s1 s2 s3 d1 o1 0 w))
-             ((d3 !f64-vec) (flat-s1-y2 sre s0 s1 s2 s3 d2 o2 0 w)))
-        (flat-s1-y3r sre sim s0 s1 s2 s3 d3 o3 0 w))
-      (let* (((d1 !f64-vec) (flat-s1-y1r sre sim s0 s1 s2 s3 dre o0 0 w))
-             ((d2 !f64-vec) (flat-s1-y2 sre s0 s1 s2 s3 d1 o1 0 w))
-             ((d3 !f64-vec) (flat-s1-y3r sre sim s0 s1 s2 s3 d2 o2 0 w)))
-        (flat-s1-y0 sre s0 s1 s2 s3 d3 o3 0 w))))
+      (let* (((d1 !f64-vec) (flat-s1-y0 dre sre s0 s1 s2 s3 o0 0 w))
+             ((d2 !f64-vec) (flat-s1-y1r d1 sre sim s0 s1 s2 s3 o1 0 w))
+             ((d3 !f64-vec) (flat-s1-y2 d2 sre s0 s1 s2 s3 o2 0 w)))
+        (flat-s1-y3r d3 sre sim s0 s1 s2 s3 o3 0 w))
+      (let* (((d1 !f64-vec) (flat-s1-y1r dre sre sim s0 s1 s2 s3 o0 0 w))
+             ((d2 !f64-vec) (flat-s1-y2 d1 sre s0 s1 s2 s3 o1 0 w))
+             ((d3 !f64-vec) (flat-s1-y3r d2 sre sim s0 s1 s2 s3 o2 0 w)))
+        (flat-s1-y0 d3 sre s0 s1 s2 s3 o3 0 w))))
 
   ;; Applies twiddle-free (mode 0) or W1=-i (mode 1) Radix-4 imag butterfly into dim at o0..o3.
   (def- flat-r4-spec-im ((mode i64) (sre &f64-vec) (sim &f64-vec) (dim !f64-vec)
                          (s0 i64) (s1 i64) (s2 i64) (s3 i64)
                          (o0 i64) (o1 i64) (o2 i64) (o3 i64) (w i64)) -> !f64-vec
     (if (fx= mode 0)
-      (let* (((d1 !f64-vec) (flat-s1-y0 sim s0 s1 s2 s3 dim o0 0 w))
-             ((d2 !f64-vec) (flat-s1-y3r sim sre s0 s1 s2 s3 d1 o1 0 w))
-             ((d3 !f64-vec) (flat-s1-y2 sim s0 s1 s2 s3 d2 o2 0 w)))
-        (flat-s1-y1r sim sre s0 s1 s2 s3 d3 o3 0 w))
-      (let* (((d1 !f64-vec) (flat-s1-y3r sim sre s0 s1 s2 s3 dim o0 0 w))
-             ((d2 !f64-vec) (flat-s1-y2 sim s0 s1 s2 s3 d1 o1 0 w))
-             ((d3 !f64-vec) (flat-s1-y1r sim sre s0 s1 s2 s3 d2 o2 0 w)))
-        (flat-s1-y0 sim s0 s1 s2 s3 d3 o3 0 w))))
+      (let* (((d1 !f64-vec) (flat-s1-y0 dim sim s0 s1 s2 s3 o0 0 w))
+             ((d2 !f64-vec) (flat-s1-y3r d1 sim sre s0 s1 s2 s3 o1 0 w))
+             ((d3 !f64-vec) (flat-s1-y2 d2 sim s0 s1 s2 s3 o2 0 w)))
+        (flat-s1-y1r d3 sim sre s0 s1 s2 s3 o3 0 w))
+      (let* (((d1 !f64-vec) (flat-s1-y3r dim sim sre s0 s1 s2 s3 o0 0 w))
+             ((d2 !f64-vec) (flat-s1-y2 d1 sim s0 s1 s2 s3 o1 0 w))
+             ((d3 !f64-vec) (flat-s1-y1r d2 sim sre s0 s1 s2 s3 o2 0 w)))
+        (flat-s1-y0 d3 sim s0 s1 s2 s3 o3 0 w))))
 
-  ;; Applies zero-spill general twiddled Radix-4 real butterfly from packed b into dre at o0..o3.
+  ;; Applies fused 2-store general twiddled Radix-4 real butterfly from packed b into dre at o0..o3 (2 passes vs 4).
   (def- flat-r4-gen-re ((sre &f64-vec) (b &f64-vec) (dre !f64-vec)
                         (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (w i64)) -> !f64-vec
-    (let* (((d1 !f64-vec) (flat-r4-y0r sre s0 b dre o0 0 w))
-           ((d2 !f64-vec) (flat-r4-y1r sre s0 b d1 o1 0 w))
-           ((d3 !f64-vec) (flat-r4-y2r sre s0 b d2 o2 0 w)))
-      (flat-r4-y3r sre s0 b d3 o3 0 w)))
+    (flat-r4-y13r (flat-r4-y02r dre sre b s0 o0 o2 0 w) sre b s0 o1 o3 0 w))
 
-  ;; Applies zero-spill general twiddled Radix-4 imag butterfly from packed b into dim at o0..o3.
+  ;; Applies fused 2-store general twiddled Radix-4 imag butterfly from packed b into dim at o0..o3 (2 passes vs 4).
   (def- flat-r4-gen-im ((sim &f64-vec) (b &f64-vec) (dim !f64-vec)
                         (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (w i64)) -> !f64-vec
-    (let* (((d1 !f64-vec) (flat-r4-y0i sim s0 b dim o0 0 w))
-           ((d2 !f64-vec) (flat-r4-y1i sim s0 b d1 o1 0 w))
-           ((d3 !f64-vec) (flat-r4-y2i sim s0 b d2 o2 0 w)))
-      (flat-r4-y3i sim s0 b d3 o3 0 w)))
+    (flat-r4-y13i (flat-r4-y02i dim sim b s0 o0 o2 0 w) sim b s0 o1 o3 0 w))
 
   ;; Self-tail-recursive flat ping-pong Stockham tile/stage driver (phase: 0=tile-next, 1=r4-jk, 2=tile-finish; O(1) stack).
-  ;; Optional next-ctx chains Pass 1 directly into Pass 2 reusing (sre, sim, dre, dim, b) with zero extra zero-fill.
+  ;; Optional next-ctx chains Pass 1 directly into Pass 2 reusing (sre, sim, dre, dim, b) and reusing (ore, oim) in place
+  ;; when cm2 == 2 (mode 5 = in-place tile scatter: reads borrowed ore/oim cols [c0..c0+w), writes back to same cols!).
   (def- flat-fft-driver ((phase i64) (ctx FlatFftCtx) (next-ctx (? FlatFftCtx))
                          (sre !f64-vec) (sim !f64-vec) (dre !f64-vec) (dim !f64-vec) (b !f64-vec)
                          (tre !f64-vec) (tim !f64-vec) (ore !f64-vec) (oim !f64-vec)
@@ -835,21 +762,28 @@
          (if (fx>= j nc)
            (if (null next-ctx)
              (cons ore oim)
-             (let* ((mre ore) (mim oim)
-                    (nr2 (flatfftctx-nr next-ctx)) (nc2 (flatfftctx-nc next-ctx))
-                    (cm2 (flatfftctx-mode next-ctx))
-                    (o2sz (if (fx= cm2 0) 0 (fx* nr2 nc2)))
-                    (c2 (make-flatfftctx (flatfftctx-wre next-ctx) (flatfftctx-wim next-ctx) nr2 (flatfftctx-w next-ctx)
-                          (flatfftctx-tw-stride next-ctx) cm2 mre mim (flatfftctx-pre next-ctx) (flatfftctx-pim next-ctx)
-                          nc2 0 (flatfftctx-tile next-ctx) nil nil)))
-               (flat-fft-driver 0 c2 nil sre sim dre dim b tre tim
-                 (f64-vec-make o2sz 0.0) (f64-vec-make o2sz 0.0) 0 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))
+             (let* ((nr2 (flatfftctx-nr next-ctx)) (nc2 (flatfftctx-nc next-ctx))
+                    (cm2 (flatfftctx-mode next-ctx)))
+               (if (fx= cm2 2)
+                 (let ((c2 (make-flatfftctx (flatfftctx-wre next-ctx) (flatfftctx-wim next-ctx) nr2 (flatfftctx-w next-ctx)
+                             (flatfftctx-tw-stride next-ctx) 5 (flatfftctx-in-re next-ctx) (flatfftctx-in-im next-ctx)
+                             (flatfftctx-pre next-ctx) (flatfftctx-pim next-ctx) nc2 0 (flatfftctx-tile next-ctx) nil nil)))
+                   (flat-fft-driver 0 c2 nil sre sim dre dim b tre tim ore oim 0 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0))
+                 (let* ((mre ore) (mim oim)
+                        (o2sz (if (fx= cm2 0) 0 (fx* nr2 nc2)))
+                        (c2 (make-flatfftctx (flatfftctx-wre next-ctx) (flatfftctx-wim next-ctx) nr2 (flatfftctx-w next-ctx)
+                              (flatfftctx-tw-stride next-ctx) cm2 mre mim (flatfftctx-pre next-ctx) (flatfftctx-pim next-ctx)
+                              nc2 0 (flatfftctx-tile next-ctx) nil nil)))
+                   (flat-fft-driver 0 c2 nil sre sim dre dim b tre tim
+                     (f64-vec-make o2sz 0.0) (f64-vec-make o2sz 0.0) 0 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
            (let* ((nr (flatfftctx-nr ctx)) (tile (flatfftctx-tile ctx))
                   (w (if (fx< (fx- nc j) tile) (fx- nc j) tile))
+                  (cm (flatfftctx-mode ctx))
                   (in-re (flatfftctx-in-re ctx)) (in-im (flatfftctx-in-im ctx))
                   (real-p (flatfftctx-real-p ctx))
+                  (inpl-p (fx= cm 5))
                   (nctx (make-flatfftctx (flatfftctx-wre ctx) (flatfftctx-wim ctx) nr w (flatfftctx-tw-stride ctx)
-                          (flatfftctx-mode ctx) in-re in-im (flatfftctx-pre ctx) (flatfftctx-pim ctx)
+                          cm in-re in-im (flatfftctx-pre ctx) (flatfftctx-pim ctx)
                           nc j tile (flatfftctx-packed-p ctx) real-p))
                   (odd-p (fx= (fxand (fp/log2-exact nr) 1) 1))
                   ((tr1 !f64-vec) (if real-p (extract-real-re in-re tre 0 nr nc j w) tre))
@@ -857,13 +791,17 @@
                   (ss (if real-p w nc)) (sc0 (if real-p 0 j))
                   (q1 (if odd-p (fxshr nr 1) (fxshr nr 2)))
                   (s1 (if odd-p 2 4))
-                  ((ar1 !f64-vec) (cond (odd-p (if real-p (flat-r2-s1-lane tr1 sre 0 q1 w ss sc0)
-                                                          (flat-r2-s1-lane in-re sre 0 q1 w ss sc0)))
+                  ((ar1 !f64-vec) (cond (odd-p (cond (real-p (flat-r2-s1-lane tr1 sre 0 q1 w ss sc0))
+                                                     (inpl-p (flat-r2-s1-lane ore sre 0 q1 w ss sc0))
+                                                     (t (flat-r2-s1-lane in-re sre 0 q1 w ss sc0))))
                                         (real-p (flat-r4-s1-re tr1 ti1 sre 0 q1 w ss sc0))
+                                        (inpl-p (flat-r4-s1-re ore oim sre 0 q1 w ss sc0))
                                         (t (flat-r4-s1-re in-re in-im sre 0 q1 w ss sc0))))
-                  ((ai1 !f64-vec) (cond (odd-p (if real-p (flat-r2-s1-lane ti1 sim 0 q1 w ss sc0)
-                                                          (flat-r2-s1-lane in-im sim 0 q1 w ss sc0)))
+                  ((ai1 !f64-vec) (cond (odd-p (cond (real-p (flat-r2-s1-lane ti1 sim 0 q1 w ss sc0))
+                                                     (inpl-p (flat-r2-s1-lane oim sim 0 q1 w ss sc0))
+                                                     (t (flat-r2-s1-lane in-im sim 0 q1 w ss sc0))))
                                         (real-p (flat-r4-s1-im tr1 ti1 sim 0 q1 w ss sc0))
+                                        (inpl-p (flat-r4-s1-im ore oim sim 0 q1 w ss sc0))
                                         (t (flat-r4-s1-im in-re in-im sim 0 q1 w ss sc0))))
                   (nq4 (fxshr q1 2)))
              (flat-fft-driver (if (fx>= s1 nr) 2 1) nctx next-ctx ar1 ai1 dre dim b tr1 ti1 ore oim
@@ -876,15 +814,15 @@
            ((fx= cmode 1)
             (let* ((j0 (if (fx= c0 0) 1 0))
                    ((dr1 !f64-vec) (if (flatfftctx-packed-p ctx)
-                                     (apply-tw-packed-re sre sim dre (flatfftctx-pre ctx) (flatfftctx-pim ctx) 0 nr nc c0 w j0)
+                                     (apply-tw-packed-re dre sre sim (flatfftctx-pre ctx) (flatfftctx-pim ctx) 0 nr nc c0 w j0)
                                      (apply-tw-strided-re-all sre sim dre (flatfftctx-wre ctx) (flatfftctx-wim ctx) 0 nr c0 w j0)))
                    ((di1 !f64-vec) (if (flatfftctx-packed-p ctx)
-                                     (apply-tw-packed-im sre sim dim (flatfftctx-pre ctx) (flatfftctx-pim ctx) 0 nr nc c0 w j0)
+                                     (apply-tw-packed-im dim sre sim (flatfftctx-pre ctx) (flatfftctx-pim ctx) 0 nr nc c0 w j0)
                                      (apply-tw-strided-im-all sre sim dim (flatfftctx-wre ctx) (flatfftctx-wim ctx) 0 nr c0 w j0)))
                    ((or1 !f64-vec) (transpose-tile-into-b dr1 ore 0 0 nr w c0))
                    ((oi1 !f64-vec) (transpose-tile-into-b di1 oim 0 0 nr w c0)))
               (flat-fft-driver 0 ctx next-ctx sre sim dr1 di1 b tre tim or1 oi1 (fx+ c0 w) 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))
-           ((fx= cmode 2)
+           ((or (fx= cmode 2) (fx= cmode 5))
             (let* (((or1 !f64-vec) (scatter-flat-tile-b sre ore 0 nr nc c0 w))
                    ((oi1 !f64-vec) (scatter-flat-tile-b sim oim 0 nr nc c0 w)))
               (flat-fft-driver 0 ctx next-ctx sre sim dre dim b tre tim or1 oi1 (fx+ c0 w) 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))
@@ -916,16 +854,35 @@
               (q4sw (fx* q4w s)) (o0 (fx+ (fx* j q4w) koff))
               (o1 (fx+ o0 q4sw)) (o2 (fx+ o1 q4sw)) (o3 (fx+ o2 q4sw))
               (rem (fx- q4w koff)) (len (if (fx< rem 256) rem 256)))
-         (if (fx< mode 2)
-           (let* (((dr4 !f64-vec) (flat-r4-spec-re mode sre sim dre s0 s1 s2 s3 o0 o1 o2 o3 len))
-                  ((di4 !f64-vec) (flat-r4-spec-im mode sre sim dim s0 s1 s2 s3 o0 o1 o2 o3 len)))
-             (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 b tre tim ore oim j (fx+ koff len) s q q4 tw-step
-               mode w1r w1i w2r w2i w3r w3i))
-           (let* (((nb !f64-vec) (flat-r4-cmuls sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i len))
-                  ((dr4 !f64-vec) (flat-r4-gen-re sre nb dre s0 o0 o1 o2 o3 len))
-                  ((di4 !f64-vec) (flat-r4-gen-im sim nb dim s0 o0 o1 o2 o3 len)))
-             (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 nb tre tim ore oim j (fx+ koff len) s q q4 tw-step
-               mode w1r w1i w2r w2i w3r w3i)))))))
+         (cond
+           ((and (fx< mode 2) (fx= q4w 4096) (fx= len 256))
+            (let* (((dr4 !f64-vec) (bt-s4k-spec-re mode sre sim dre s0 o0 o1 o2 o3))
+                   ((di4 !f64-vec) (bt-s4k-spec-im mode sre sim dim s0 o0 o1 o2 o3)))
+              (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 b tre tim ore oim j (fx+ koff 256) s q q4 tw-step
+                mode w1r w1i w2r w2i w3r w3i)))
+           ((fx< mode 2)
+            (let* (((dr4 !f64-vec) (flat-r4-spec-re mode sre sim dre s0 s1 s2 s3 o0 o1 o2 o3 len))
+                   ((di4 !f64-vec) (flat-r4-spec-im mode sre sim dim s0 s1 s2 s3 o0 o1 o2 o3 len)))
+              (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 b tre tim ore oim j (fx+ koff len) s q q4 tw-step
+                mode w1r w1i w2r w2i w3r w3i)))
+           ((fx= len 256)
+            (let* (((nb !f64-vec) (bt-r4-cmuls256 sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i))
+                   ((dr4 !f64-vec) (bt-gen256-re sre nb dre s0 o0 o1 o2 o3))
+                   ((di4 !f64-vec) (bt-gen256-im sim nb dim s0 o0 o1 o2 o3)))
+              (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 nb tre tim ore oim j (fx+ koff 256) s q q4 tw-step
+                mode w1r w1i w2r w2i w3r w3i)))
+           ((fx= len 64)
+            (let* (((nb !f64-vec) (bt-r4-cmuls64 sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i))
+                   ((dr4 !f64-vec) (bt-gen64-re sre nb dre s0 o0 o1 o2 o3))
+                   ((di4 !f64-vec) (bt-gen64-im sim nb dim s0 o0 o1 o2 o3)))
+              (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 nb tre tim ore oim j (fx+ koff 64) s q q4 tw-step
+                mode w1r w1i w2r w2i w3r w3i)))
+           (t
+            (let* (((nb !f64-vec) (flat-r4-cmuls sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i len))
+                   ((dr4 !f64-vec) (flat-r4-gen-re sre nb dre s0 o0 o1 o2 o3 len))
+                   ((di4 !f64-vec) (flat-r4-gen-im sim nb dim s0 o0 o1 o2 o3 len)))
+              (flat-fft-driver 1 ctx next-ctx sre sim dr4 di4 nb tre tim ore oim j (fx+ koff len) s q q4 tw-step
+                mode w1r w1i w2r w2i w3r w3i))))))))
 
   ;; Launches the O(1)-stack flat ping-pong Stockham driver starting at tile nc0.
   (def- flat-tile-next ((ctx FlatFftCtx) (next-ctx (? FlatFftCtx))
@@ -1058,32 +1015,32 @@
     (in-im f64-vec)
     (bands (vec (pair f64-vec f64-vec))))
 
-  ;; Applies constant-64 zero-spill Radix-4 real/imag butterfly from packed b into dre/dim at o0..o3.
+  ;; Applies fused 2-store constant-64 Radix-4 real butterfly from packed b into dre at o0..o3.
   (def- bt-gen64-re ((sre &f64-vec) (b &f64-vec) (dre !f64-vec) (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
-    (bt-y3r64 sre s0 b (bt-y2r64 sre s0 b (bt-y1r64 sre s0 b (bt-y0r64 sre s0 b dre o0 0) o1 0) o2 0) o3 0))
-  ;; Applies constant-64 zero-spill Radix-4 imag butterfly from packed b into dim at o0..o3.
+    (bt-y13r64 (bt-y02r64 dre sre b s0 o0 o2 0) sre b s0 o1 o3 0))
+  ;; Applies fused 2-store constant-64 Radix-4 imag butterfly from packed b into dim at o0..o3.
   (def- bt-gen64-im ((sim &f64-vec) (b &f64-vec) (dim !f64-vec) (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
-    (bt-y3i64 sim s0 b (bt-y2i64 sim s0 b (bt-y1i64 sim s0 b (bt-y0i64 sim s0 b dim o0 0) o1 0) o2 0) o3 0))
-  ;; Applies constant-256 zero-spill Radix-4 real butterfly from packed b into dre at o0..o3.
+    (bt-y13i64 (bt-y02i64 dim sim b s0 o0 o2 0) sim b s0 o1 o3 0))
+  ;; Applies fused 2-store constant-256 Radix-4 real butterfly from packed b into dre at o0..o3.
   (def- bt-gen256-re ((sre &f64-vec) (b &f64-vec) (dre !f64-vec) (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
-    (bt-y3r256 sre s0 b (bt-y2r256 sre s0 b (bt-y1r256 sre s0 b (bt-y0r256 sre s0 b dre o0 0) o1 0) o2 0) o3 0))
-  ;; Applies constant-256 zero-spill Radix-4 imag butterfly from packed b into dim at o0..o3.
+    (bt-y13r256 (bt-y02r256 dre sre b s0 o0 o2 0) sre b s0 o1 o3 0))
+  ;; Applies fused 2-store constant-256 Radix-4 imag butterfly from packed b into dim at o0..o3.
   (def- bt-gen256-im ((sim &f64-vec) (b &f64-vec) (dim !f64-vec) (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
-    (bt-y3i256 sim s0 b (bt-y2i256 sim s0 b (bt-y1i256 sim s0 b (bt-y0i256 sim s0 b dim o0 0) o1 0) o2 0) o3 0))
+    (bt-y13i256 (bt-y02i256 dim sim b s0 o0 o2 0) sim b s0 o1 o3 0))
 
-  ;; Applies zero-spill constant-stride-4096 mode 0/1 Radix-4 real butterfly over 256 lanes.
+  ;; Applies fused constant-stride-4096 mode 0/1 Radix-4 real butterfly over 256 lanes.
   (def- bt-s4k-spec-re ((mode i64) (sre &f64-vec) (sim &f64-vec) (dre !f64-vec)
                         (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
     (if (fx= mode 0)
-      (bt-s4k-y3r sre sim s0 (bt-s4k-y2 sre s0 (bt-s4k-y1r sre sim s0 (bt-s4k-y0 sre s0 dre o0 0) o1 0) o2 0) o3 0)
-      (bt-s4k-y0 sre s0 (bt-s4k-y3r sre sim s0 (bt-s4k-y2 sre s0 (bt-s4k-y1r sre sim s0 dre o0 0) o1 0) o2 0) o3 0)))
+      (bt-s4k-y3r (bt-s4k-y1r (bt-s4k-y02 dre sre s0 o0 o2 0) sre sim s0 o1 0) sre sim s0 o3 0)
+      (bt-s4k-y3r (bt-s4k-y1r (bt-s4k-y02 dre sre s0 o3 o1 0) sre sim s0 o0 0) sre sim s0 o2 0)))
 
-  ;; Applies zero-spill constant-stride-4096 mode 0/1 Radix-4 imag butterfly over 256 lanes.
+  ;; Applies fused constant-stride-4096 mode 0/1 Radix-4 imag butterfly over 256 lanes.
   (def- bt-s4k-spec-im ((mode i64) (sre &f64-vec) (sim &f64-vec) (dim !f64-vec)
                         (s0 i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !f64-vec
     (if (fx= mode 0)
-      (bt-s4k-y1r sim sre s0 (bt-s4k-y2 sim s0 (bt-s4k-y3r sim sre s0 (bt-s4k-y0 sim s0 dim o0 0) o1 0) o2 0) o3 0)
-      (bt-s4k-y0 sim s0 (bt-s4k-y1r sim sre s0 (bt-s4k-y2 sim s0 (bt-s4k-y3r sim sre s0 dim o0 0) o1 0) o2 0) o3 0)))
+      (bt-s4k-y1r (bt-s4k-y3r (bt-s4k-y02 dim sim s0 o0 o2 0) sim sre s0 o1 0) sim sre s0 o3 0)
+      (bt-s4k-y1r (bt-s4k-y3r (bt-s4k-y02 dim sim s0 o3 o1 0) sim sre s0 o0 0) sim sre s0 o2 0)))
 
   ;; Chunked L1D-hot coalesced Radix-4 Stage 1 real lane for even-log2 block-tiled passes.
   (def- bt-r4-s1-re ((sre &f64-vec) (sim &f64-vec) (dst !f64-vec) (off i64) (q4w i64)) -> !f64-vec
@@ -1097,8 +1054,21 @@
       (let ((s1 (fx+ off q4w)) (s2 (fx+ off (fxshl q4w 1))) (s3 (fx+ off (fx* 3 q4w))))
         (bt-r4-s1-im sre sim (flat-r4-spec-im 0 sre sim dst off s1 s2 s3 off s1 s2 s3 256) (fx+ off 256) q4w))))
 
-  ;; BCE 4x4 fused pre-transpose + Radix-2 Stage 1 strip over columns [0..half) of a 64 x cols Pass-1 band.
-  (def- bt-tr4-r2-p1-strip ((src &f64-vec) (dst !f64-vec) (c i64) (half i64) (cols i64)
+  ;; Fused 2-store AVX-512/AVX2 Radix-2 column butterfly for 512x512 Pass 0 (zero transpose, dst FIRST -> __pwf!).
+  (def- bt-r2-col64-512 ((dst !f64-vec) (src &f64-vec) (s0 i64) (d0 i64) (j i64)) -> !f64-vec
+    (if (fx>= j 64) dst
+      (let* ((p (fx+ s0 j)) (q (fx+ d0 j))
+             (a (f64-vec-ref src p)) (b (f64-vec-ref src (fx+ p 131072))))
+        (bt-r2-col64-512 (f64-vec-set (f64-vec-set dst q (f64+ a b)) (fx+ q 16384) (f64- a b))
+          src s0 d0 (fx+ j 1)))))
+
+  ;; Loops fused 2-store Radix-2 across rows 0..255 of a 64-column 512x512 Pass-0 tile (zero transpose!).
+  (def- bt-r2-col64-512-all ((dst !f64-vec) (src &f64-vec) (r i64) (c0 i64)) -> !f64-vec
+    (if (fx>= r 256) dst
+      (bt-r2-col64-512-all (bt-r2-col64-512 dst src (fx+ (fxshl r 9) c0) (fxshl r 6) 0) src (fx+ r 1) c0)))
+
+  ;; BCE 4x4 fused pre-transpose + Radix-2 Stage 1 strip over columns [0..half) of a 64 x cols band (dst FIRST -> __pwf!).
+  (def- bt-tr4-r2-p1-strip ((dst !f64-vec) (src &f64-vec) (c i64) (half i64) (cols i64)
                             (sbase i64) (dr i64) (halfw i64)) -> !f64-vec
     (if (fx>= c half) dst
       (let* ((s0 (fx+ sbase c)) (s1 (fx+ s0 cols)) (s2 (fx+ s1 cols)) (s3 (fx+ s2 cols))
@@ -1121,10 +1091,10 @@
              (a2 (f64-vec-ref src (fx+ s2 3))) (b2 (f64-vec-ref src (fx+ t2 3))) (a3 (f64-vec-ref src (fx+ s3 3))) (b3 (f64-vec-ref src (fx+ t3 3)))
              ((m7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m6 d3 (f64+ a0 b0)) (fx+ d3 1) (f64+ a1 b1)) (fx+ d3 2) (f64+ a2 b2)) (fx+ d3 3) (f64+ a3 b3)))
              ((m8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m7 e3 (f64- a0 b0)) (fx+ e3 1) (f64- a1 b1)) (fx+ e3 2) (f64- a2 b2)) (fx+ e3 3) (f64- a3 b3))))
-        (bt-tr4-r2-p1-strip src m8 (fx+ c 4) half cols sbase dr halfw))))
+        (bt-tr4-r2-p1-strip m8 src (fx+ c 4) half cols sbase dr halfw))))
 
-  ;; Zero-spill BCE 4x4 fused pre-transpose + Radix-2 Stage 1 strip for cols=512 (5 params, zero spills).
-  (def- bt-tr4-r2-p1-512 ((src &f64-vec) (dst !f64-vec) (c i64) (sbase i64) (dr i64)) -> !f64-vec
+  ;; Zero-spill BCE 4x4 fused pre-transpose + Radix-2 strip for cols=512 (dst FIRST -> __pwf!, 5 params).
+  (def- bt-tr4-r2-p1-512 ((dst !f64-vec) (src &f64-vec) (c i64) (sbase i64) (dr i64)) -> !f64-vec
     (if (fx>= c 256) dst
       (let* ((s0 (fx+ sbase c)) (s1 (fx+ s0 512)) (s2 (fx+ s1 512)) (s3 (fx+ s2 512))
              (t0 (fx+ s0 256)) (t1 (fx+ s1 256)) (t2 (fx+ s2 256)) (t3 (fx+ s3 256))
@@ -1146,20 +1116,20 @@
              (a2 (f64-vec-ref src (fx+ s2 3))) (b2 (f64-vec-ref src (fx+ t2 3))) (a3 (f64-vec-ref src (fx+ s3 3))) (b3 (f64-vec-ref src (fx+ t3 3)))
              ((m7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m6 d3 (f64+ a0 b0)) (fx+ d3 1) (f64+ a1 b1)) (fx+ d3 2) (f64+ a2 b2)) (fx+ d3 3) (f64+ a3 b3)))
              ((m8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m7 e3 (f64- a0 b0)) (fx+ e3 1) (f64- a1 b1)) (fx+ e3 2) (f64- a2 b2)) (fx+ e3 3) (f64- a3 b3))))
-        (bt-tr4-r2-p1-512 src m8 (fx+ c 4) sbase dr))))
+        (bt-tr4-r2-p1-512 m8 src (fx+ c 4) sbase dr))))
 
-  ;; Runs fused pre-transpose + Radix-2 Stage 1 across all 64 rows of Pass-1 band r0 into cols x 64 dst.
-  (def- bt-pre-r2-p1 ((src &f64-vec) (dst !f64-vec) (dr i64) (r0 i64) (cols i64)) -> !f64-vec
+  ;; Runs fused pre-transpose + Radix-2 Stage 1 across all 64 rows of row-major band r0 into cols x 64 dst.
+  (def- bt-pre-r2-p1 ((dst !f64-vec) (src &f64-vec) (dr i64) (r0 i64) (cols i64)) -> !f64-vec
     (cond
       ((fx>= dr 64) dst)
       ((fx= cols 512)
-       (bt-pre-r2-p1 src (bt-tr4-r2-p1-512 src dst 0 (fxshl (fx+ r0 dr) 9) dr) (fx+ dr 4) r0 cols))
+       (bt-pre-r2-p1 (bt-tr4-r2-p1-512 dst src 0 (fxshl (fx+ r0 dr) 9) dr) src (fx+ dr 4) r0 cols))
       (t
        (let ((half (fxshr cols 1)))
-         (bt-pre-r2-p1 src (bt-tr4-r2-p1-strip src dst 0 half cols (fx* (fx+ r0 dr) cols) dr (fx* half 64)) (fx+ dr 4) r0 cols)))))
+         (bt-pre-r2-p1 (bt-tr4-r2-p1-strip dst src 0 half cols (fx* (fx+ r0 dr) cols) dr (fx* half 64)) src (fx+ dr 4) r0 cols)))))
 
-  ;; BCE 4x4 pre-transpose strip over columns [0..cols) of a 64 x cols Pass-1 band (for even-log2 cols).
-  (def- bt-tr4-p1-strip ((src &f64-vec) (dst !f64-vec) (c i64) (cols i64) (sbase i64) (dr i64)) -> !f64-vec
+  ;; BCE 4x4 pre-transpose strip over columns [0..cols) of a 64 x cols band (for even-log2 cols, dst FIRST -> __pwf!).
+  (def- bt-tr4-p1-strip ((dst !f64-vec) (src &f64-vec) (c i64) (cols i64) (sbase i64) (dr i64)) -> !f64-vec
     (if (fx>= c cols) dst
       (let* ((s0 (fx+ sbase c)) (s1 (fx+ s0 cols)) (s2 (fx+ s1 cols)) (s3 (fx+ s2 cols))
              (d0 (fx+ (fx* c 64) dr)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
@@ -1171,44 +1141,18 @@
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a02) (fx+ d2 1) a12) (fx+ d2 2) a22) (fx+ d2 3) a32))
              (a03 (f64-vec-ref src (fx+ s0 3))) (a13 (f64-vec-ref src (fx+ s1 3))) (a23 (f64-vec-ref src (fx+ s2 3))) (a33 (f64-vec-ref src (fx+ s3 3)))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a03) (fx+ d3 1) a13) (fx+ d3 2) a23) (fx+ d3 3) a33)))
-        (bt-tr4-p1-strip src m4 (fx+ c 4) cols sbase dr))))
+        (bt-tr4-p1-strip m4 src (fx+ c 4) cols sbase dr))))
 
-  ;; Runs pre-transpose across all 64 rows of Pass-1 band r0 into cols x 64 dst (for even-log2 cols).
-  (def- bt-pre-p1 ((src &f64-vec) (dst !f64-vec) (dr i64) (r0 i64) (cols i64)) -> !f64-vec
+  ;; Runs pre-transpose across all 64 rows of row-major band r0 into cols x 64 dst (for even-log2 cols).
+  (def- bt-pre-p1 ((dst !f64-vec) (src &f64-vec) (dr i64) (r0 i64) (cols i64)) -> !f64-vec
     (if (fx>= dr 64) dst
-      (bt-pre-p1 src (bt-tr4-p1-strip src dst 0 cols (fx* (fx+ r0 dr) cols) dr) (fx+ dr 4) r0 cols)))
+      (bt-pre-p1 (bt-tr4-p1-strip dst src 0 cols (fx* (fx+ r0 dr) cols) dr) src (fx+ dr 4) r0 cols)))
 
-  ;; BCE 4x4 fused pre-transpose + Radix-2 Stage 1 strip over one 64x64 block pair (sa[s0..], sb[t0..]) into rows x 64 dst.
-  (def- bt-tr4-r2-blk64 ((sa &f64-vec) (sb &f64-vec) (dst !f64-vec) (dr i64)
-                         (sbase i64) (tbase i64) (dbase i64) (dk i64) (halfw i64)) -> !f64-vec
-    (if (fx>= dr 64) dst
-      (let* ((s0 (fx+ sbase dr)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
-             (t0 (fx+ tbase dr)) (t1 (fx+ t0 64)) (t2 (fx+ t1 64)) (t3 (fx+ t2 64))
-             (d0 (fx+ (fx+ dbase (fx* dr 64)) dk)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
-             (e0 (fx+ d0 halfw)) (e1 (fx+ d1 halfw)) (e2 (fx+ d2 halfw)) (e3 (fx+ d3 halfw))
-             (a0 (f64-vec-ref sa s0)) (b0 (f64-vec-ref sb t0)) (a1 (f64-vec-ref sa s1)) (b1 (f64-vec-ref sb t1))
-             (a2 (f64-vec-ref sa s2)) (b2 (f64-vec-ref sb t2)) (a3 (f64-vec-ref sa s3)) (b3 (f64-vec-ref sb t3))
-             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 (f64+ a0 b0)) (fx+ d0 1) (f64+ a1 b1)) (fx+ d0 2) (f64+ a2 b2)) (fx+ d0 3) (f64+ a3 b3)))
-             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 e0 (f64- a0 b0)) (fx+ e0 1) (f64- a1 b1)) (fx+ e0 2) (f64- a2 b2)) (fx+ e0 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref sa (fx+ s0 1))) (b0 (f64-vec-ref sb (fx+ t0 1))) (a1 (f64-vec-ref sa (fx+ s1 1))) (b1 (f64-vec-ref sb (fx+ t1 1)))
-             (a2 (f64-vec-ref sa (fx+ s2 1))) (b2 (f64-vec-ref sb (fx+ t2 1))) (a3 (f64-vec-ref sa (fx+ s3 1))) (b3 (f64-vec-ref sb (fx+ t3 1)))
-             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d1 (f64+ a0 b0)) (fx+ d1 1) (f64+ a1 b1)) (fx+ d1 2) (f64+ a2 b2)) (fx+ d1 3) (f64+ a3 b3)))
-             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 e1 (f64- a0 b0)) (fx+ e1 1) (f64- a1 b1)) (fx+ e1 2) (f64- a2 b2)) (fx+ e1 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref sa (fx+ s0 2))) (b0 (f64-vec-ref sb (fx+ t0 2))) (a1 (f64-vec-ref sa (fx+ s1 2))) (b1 (f64-vec-ref sb (fx+ t1 2)))
-             (a2 (f64-vec-ref sa (fx+ s2 2))) (b2 (f64-vec-ref sb (fx+ t2 2))) (a3 (f64-vec-ref sa (fx+ s3 2))) (b3 (f64-vec-ref sb (fx+ t3 2)))
-             ((m5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m4 d2 (f64+ a0 b0)) (fx+ d2 1) (f64+ a1 b1)) (fx+ d2 2) (f64+ a2 b2)) (fx+ d2 3) (f64+ a3 b3)))
-             ((m6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m5 e2 (f64- a0 b0)) (fx+ e2 1) (f64- a1 b1)) (fx+ e2 2) (f64- a2 b2)) (fx+ e2 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref sa (fx+ s0 3))) (b0 (f64-vec-ref sb (fx+ t0 3))) (a1 (f64-vec-ref sa (fx+ s1 3))) (b1 (f64-vec-ref sb (fx+ t1 3)))
-             (a2 (f64-vec-ref sa (fx+ s2 3))) (b2 (f64-vec-ref sb (fx+ t2 3))) (a3 (f64-vec-ref sa (fx+ s3 3))) (b3 (f64-vec-ref sb (fx+ t3 3)))
-             ((m7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m6 d3 (f64+ a0 b0)) (fx+ d3 1) (f64+ a1 b1)) (fx+ d3 2) (f64+ a2 b2)) (fx+ d3 3) (f64+ a3 b3)))
-             ((m8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m7 e3 (f64- a0 b0)) (fx+ e3 1) (f64- a1 b1)) (fx+ e3 2) (f64- a2 b2)) (fx+ e3 3) (f64- a3 b3))))
-        (bt-tr4-r2-blk64 sa sb m8 (fx+ dr 4) sbase tbase dbase dk halfw))))
-
-  ;; BCE 4x4 pre-transpose strip over one 64x64 block (for even-log2 rows in Pass 2).
-  (def- bt-tr4-blk64 ((src &f64-vec) (dst !f64-vec) (dr i64) (sbase i64) (dbase i64) (dk i64)) -> !f64-vec
-    (if (fx>= dr 64) dst
-      (let* ((s0 (fx+ sbase dr)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
-             (d0 (fx+ (fx+ dbase (fx* dr 64)) dk)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
+  ;; Zero-spill BCE 4x4 post-transpose strip (cols x 64 -> 64 x cols) for cols=512 (dst FIRST -> __pwf!, 5 params).
+  (def- bt-post-tr4-512 ((dst !f64-vec) (src &f64-vec) (c i64) (dbase i64) (dr i64)) -> !f64-vec
+    (if (fx>= c 512) dst
+      (let* ((s0 (fx+ (fx* c 64) dr)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
+             (d0 (fx+ dbase c)) (d1 (fx+ d0 512)) (d2 (fx+ d1 512)) (d3 (fx+ d2 512))
              (a00 (f64-vec-ref src s0)) (a01 (f64-vec-ref src s1)) (a02 (f64-vec-ref src s2)) (a03 (f64-vec-ref src s3))
              ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 a00) (fx+ d0 1) a01) (fx+ d0 2) a02) (fx+ d0 3) a03))
              (a10 (f64-vec-ref src (fx+ s0 1))) (a11 (f64-vec-ref src (fx+ s1 1))) (a12 (f64-vec-ref src (fx+ s2 1))) (a13 (f64-vec-ref src (fx+ s3 1)))
@@ -1217,145 +1161,182 @@
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a20) (fx+ d2 1) a21) (fx+ d2 2) a22) (fx+ d2 3) a23))
              (a30 (f64-vec-ref src (fx+ s0 3))) (a31 (f64-vec-ref src (fx+ s1 3))) (a32 (f64-vec-ref src (fx+ s2 3))) (a33 (f64-vec-ref src (fx+ s3 3)))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a30) (fx+ d3 1) a31) (fx+ d3 2) a32) (fx+ d3 3) a33)))
-        (bt-tr4-blk64 src m4 (fx+ dr 4) sbase dbase dk))))
+        (bt-post-tr4-512 m4 src (fx+ c 4) dbase dr))))
 
-  ;; Sweeps dk=0..63 across one 64x64 block pair for fused Pass-2 pre-transpose + Radix-2 Stage 1.
-  (def- bt-pre-r2-p2-blk ((sa &f64-vec) (sb &f64-vec) (dst !f64-vec) (dk i64)
-                          (sbase i64) (tbase i64) (dbase i64) (halfw i64)) -> !f64-vec
-    (if (fx>= dk 64) dst
-      (let ((koff (fx* dk 64)))
-        (bt-pre-r2-p2-blk sa sb (bt-tr4-r2-blk64 sa sb dst 0 (fx+ sbase koff) (fx+ tbase koff) dbase dk halfw)
-          (fx+ dk 4) sbase tbase dbase halfw))))
+  ;; BCE 4x4 post-transpose strip (cols x 64 -> 64 x cols) for arbitrary power-of-two cols >= 128 (dst FIRST -> __pwf!).
+  (def- bt-post-tr4-strip ((dst !f64-vec) (src &f64-vec) (c i64) (cols i64) (dbase i64) (dr i64)) -> !f64-vec
+    (if (fx>= c cols) dst
+      (let* ((s0 (fx+ (fx* c 64) dr)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
+             (d0 (fx+ dbase c)) (d1 (fx+ d0 cols)) (d2 (fx+ d1 cols)) (d3 (fx+ d2 cols))
+             (a00 (f64-vec-ref src s0)) (a01 (f64-vec-ref src s1)) (a02 (f64-vec-ref src s2)) (a03 (f64-vec-ref src s3))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 a00) (fx+ d0 1) a01) (fx+ d0 2) a02) (fx+ d0 3) a03))
+             (a10 (f64-vec-ref src (fx+ s0 1))) (a11 (f64-vec-ref src (fx+ s1 1))) (a12 (f64-vec-ref src (fx+ s2 1))) (a13 (f64-vec-ref src (fx+ s3 1)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 d1 a10) (fx+ d1 1) a11) (fx+ d1 2) a12) (fx+ d1 3) a13))
+             (a20 (f64-vec-ref src (fx+ s0 2))) (a21 (f64-vec-ref src (fx+ s1 2))) (a22 (f64-vec-ref src (fx+ s2 2))) (a23 (f64-vec-ref src (fx+ s3 2)))
+             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a20) (fx+ d2 1) a21) (fx+ d2 2) a22) (fx+ d2 3) a23))
+             (a30 (f64-vec-ref src (fx+ s0 3))) (a31 (f64-vec-ref src (fx+ s1 3))) (a32 (f64-vec-ref src (fx+ s2 3))) (a33 (f64-vec-ref src (fx+ s3 3)))
+             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a30) (fx+ d3 1) a31) (fx+ d3 2) a32) (fx+ d3 3) a33)))
+        (bt-post-tr4-strip m4 src (fx+ c 4) cols dbase dr))))
 
-  ;; Sweeps dk=0..63 across one 64x64 block for even-log2 Pass-2 pre-transpose.
-  (def- bt-pre-p2-blk ((src &f64-vec) (dst !f64-vec) (dk i64) (sbase i64) (dbase i64)) -> !f64-vec
-    (if (fx>= dk 64) dst
-      (bt-pre-p2-blk src (bt-tr4-blk64 src dst 0 (fx+ sbase (fx* dk 64)) dbase dk) (fx+ dk 4) sbase dbase)))
+  ;; Post-transposes L2-hot cols x 64 src into 64 x cols dst starting at dst-off (in place for Pass 1 serial!).
+  (def- bt-post-tr4 ((dst !f64-vec) (src &f64-vec) (dr i64) (dst-off i64) (cols i64)) -> !f64-vec
+    (cond
+      ((fx>= dr 64) dst)
+      ((fx= cols 512)
+       (bt-post-tr4 (bt-post-tr4-512 dst src 0 (fx+ dst-off (fxshl dr 9)) dr) src (fx+ dr 4) dst-off cols))
+      (t
+       (bt-post-tr4 (bt-post-tr4-strip dst src 0 cols (fx+ dst-off (fx* dr cols)) dr) src (fx+ dr 4) dst-off cols))))
 
-  ;; Zero-spill BCE 4x4 fused Pass-2 pre-transpose + Radix-2 strip for 512x512 serial tiled mre (6 params).
-  (def- bt-tr4-r2-blk64-512 ((src &f64-vec) (dst !f64-vec) (dr i64) (sbase i64) (dbase i64) (dk i64)) -> !f64-vec
-    (if (fx>= dr 64) dst
-      (let* ((s0 (fx+ sbase dr)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
-             (t0 (fx+ s0 131072)) (t1 (fx+ s1 131072)) (t2 (fx+ s2 131072)) (t3 (fx+ s3 131072))
-             (d0 (fx+ (fx+ dbase (fx* dr 64)) dk)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
-             (e0 (fx+ d0 16384)) (e1 (fx+ d1 16384)) (e2 (fx+ d2 16384)) (e3 (fx+ d3 16384))
-             (a0 (f64-vec-ref src s0)) (b0 (f64-vec-ref src t0)) (a1 (f64-vec-ref src s1)) (b1 (f64-vec-ref src t1))
-             (a2 (f64-vec-ref src s2)) (b2 (f64-vec-ref src t2)) (a3 (f64-vec-ref src s3)) (b3 (f64-vec-ref src t3))
+  ;; BCE 4x4 fused pre-transpose + Radix-2 over one 64x64 block pair from parallel column tiles (sa, sb are rows x 64).
+  (def- bt-tr4-r2-par-blk ((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (dc i64) (sbase i64) (dbase i64) (dr i64) (halfw i64)) -> !f64-vec
+    (if (fx>= dc 64) dst
+      (let* ((s0 (fx+ sbase dc)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
+             (d0 (fx+ (fx+ dbase (fx* dc 64)) dr)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
+             (e0 (fx+ d0 halfw)) (e1 (fx+ d1 halfw)) (e2 (fx+ d2 halfw)) (e3 (fx+ d3 halfw))
+             (a0 (f64-vec-ref sa s0)) (b0 (f64-vec-ref sb s0)) (a1 (f64-vec-ref sa s1)) (b1 (f64-vec-ref sb s1))
+             (a2 (f64-vec-ref sa s2)) (b2 (f64-vec-ref sb s2)) (a3 (f64-vec-ref sa s3)) (b3 (f64-vec-ref sb s3))
              ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 (f64+ a0 b0)) (fx+ d0 1) (f64+ a1 b1)) (fx+ d0 2) (f64+ a2 b2)) (fx+ d0 3) (f64+ a3 b3)))
              ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 e0 (f64- a0 b0)) (fx+ e0 1) (f64- a1 b1)) (fx+ e0 2) (f64- a2 b2)) (fx+ e0 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref src (fx+ s0 1))) (b0 (f64-vec-ref src (fx+ t0 1))) (a1 (f64-vec-ref src (fx+ s1 1))) (b1 (f64-vec-ref src (fx+ t1 1)))
-             (a2 (f64-vec-ref src (fx+ s2 1))) (b2 (f64-vec-ref src (fx+ t2 1))) (a3 (f64-vec-ref src (fx+ s3 1))) (b3 (f64-vec-ref src (fx+ t3 1)))
+             (a0 (f64-vec-ref sa (fx+ s0 1))) (b0 (f64-vec-ref sb (fx+ s0 1))) (a1 (f64-vec-ref sa (fx+ s1 1))) (b1 (f64-vec-ref sb (fx+ s1 1)))
+             (a2 (f64-vec-ref sa (fx+ s2 1))) (b2 (f64-vec-ref sb (fx+ s2 1))) (a3 (f64-vec-ref sa (fx+ s3 1))) (b3 (f64-vec-ref sb (fx+ s3 1)))
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d1 (f64+ a0 b0)) (fx+ d1 1) (f64+ a1 b1)) (fx+ d1 2) (f64+ a2 b2)) (fx+ d1 3) (f64+ a3 b3)))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 e1 (f64- a0 b0)) (fx+ e1 1) (f64- a1 b1)) (fx+ e1 2) (f64- a2 b2)) (fx+ e1 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref src (fx+ s0 2))) (b0 (f64-vec-ref src (fx+ t0 2))) (a1 (f64-vec-ref src (fx+ s1 2))) (b1 (f64-vec-ref src (fx+ t1 2)))
-             (a2 (f64-vec-ref src (fx+ s2 2))) (b2 (f64-vec-ref src (fx+ t2 2))) (a3 (f64-vec-ref src (fx+ s3 2))) (b3 (f64-vec-ref src (fx+ t3 2)))
+             (a0 (f64-vec-ref sa (fx+ s0 2))) (b0 (f64-vec-ref sb (fx+ s0 2))) (a1 (f64-vec-ref sa (fx+ s1 2))) (b1 (f64-vec-ref sb (fx+ s1 2)))
+             (a2 (f64-vec-ref sa (fx+ s2 2))) (b2 (f64-vec-ref sb (fx+ s2 2))) (a3 (f64-vec-ref sa (fx+ s3 2))) (b3 (f64-vec-ref sb (fx+ s3 2)))
              ((m5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m4 d2 (f64+ a0 b0)) (fx+ d2 1) (f64+ a1 b1)) (fx+ d2 2) (f64+ a2 b2)) (fx+ d2 3) (f64+ a3 b3)))
              ((m6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m5 e2 (f64- a0 b0)) (fx+ e2 1) (f64- a1 b1)) (fx+ e2 2) (f64- a2 b2)) (fx+ e2 3) (f64- a3 b3)))
-             (a0 (f64-vec-ref src (fx+ s0 3))) (b0 (f64-vec-ref src (fx+ t0 3))) (a1 (f64-vec-ref src (fx+ s1 3))) (b1 (f64-vec-ref src (fx+ t1 3)))
-             (a2 (f64-vec-ref src (fx+ s2 3))) (b2 (f64-vec-ref src (fx+ t2 3))) (a3 (f64-vec-ref src (fx+ s3 3))) (b3 (f64-vec-ref src (fx+ t3 3)))
+             (a0 (f64-vec-ref sa (fx+ s0 3))) (b0 (f64-vec-ref sb (fx+ s0 3))) (a1 (f64-vec-ref sa (fx+ s1 3))) (b1 (f64-vec-ref sb (fx+ s1 3)))
+             (a2 (f64-vec-ref sa (fx+ s2 3))) (b2 (f64-vec-ref sb (fx+ s2 3))) (a3 (f64-vec-ref sa (fx+ s3 3))) (b3 (f64-vec-ref sb (fx+ s3 3)))
              ((m7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m6 d3 (f64+ a0 b0)) (fx+ d3 1) (f64+ a1 b1)) (fx+ d3 2) (f64+ a2 b2)) (fx+ d3 3) (f64+ a3 b3)))
              ((m8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m7 e3 (f64- a0 b0)) (fx+ e3 1) (f64- a1 b1)) (fx+ e3 2) (f64- a2 b2)) (fx+ e3 3) (f64- a3 b3))))
-        (bt-tr4-r2-blk64-512 src m8 (fx+ dr 4) sbase dbase dk))))
+        (bt-tr4-r2-par-blk m8 sa sb (fx+ dc 4) sbase dbase dr halfw))))
 
-  ;; Sweeps dk=0..63 across one 64x64 block pair for 512x512 serial Pass-2 fused pre-transpose + R2.
-  (def- bt-pre-r2-p2-blk512 ((src &f64-vec) (dst !f64-vec) (dk i64) (sbase i64) (dbase i64)) -> !f64-vec
-    (if (fx>= dk 64) dst
-      (bt-pre-r2-p2-blk512 src (bt-tr4-r2-blk64-512 src dst 0 (fx+ sbase (fx* dk 64)) dbase dk) (fx+ dk 4) sbase dbase)))
+  ;; Sweeps dr=0..63 across one 64x64 parallel column-tile pair for Pass-1 fused pre-transpose + Radix-2.
+  (def- bt-pre-r2-par-tile ((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (dr i64) (boff i64) (dbase i64) (halfw i64)) -> !f64-vec
+    (if (fx>= dr 64) dst
+      (bt-pre-r2-par-tile (bt-tr4-r2-par-blk dst sa sb 0 (fx+ boff (fx* dr 64)) dbase dr halfw) sa sb (fx+ dr 4) boff dbase halfw)))
 
-  ;; Runs fused Pass-2 pre-transpose + Radix-2 Stage 1 over serial tiled mre (b = 0..nb1/2-1).
-  (def- bt-pre-r2-p2-ser ((src &f64-vec) (dst !f64-vec) (b i64) (hnb i64) (tidx i64) (cols i64) (htot i64) (halfw i64)) -> !f64-vec
-    (if (fx>= b hnb) dst
-      (let ((sb (fx+ (fx* b (fx* cols 64)) (fx* tidx 4096))))
-        (if (and (fx= htot 131072) (fx= halfw 16384))
-          (bt-pre-r2-p2-ser src (bt-pre-r2-p2-blk512 src dst 0 sb (fx* b 4096)) (fx+ b 1) hnb tidx cols htot halfw)
-          (bt-pre-r2-p2-ser src (bt-pre-r2-p2-blk src src dst 0 sb (fx+ sb htot) (fx* b 4096) halfw)
-            (fx+ b 1) hnb tidx cols htot halfw)))))
-
-  ;; Runs even-log2 Pass-2 pre-transpose over serial tiled mre (b = 0..nb1-1).
-  (def- bt-pre-p2-ser ((src &f64-vec) (dst !f64-vec) (b i64) (nb i64) (tidx i64) (cols i64)) -> !f64-vec
-    (if (fx>= b nb) dst
-      (let ((sb (fx+ (fx* b (fx* cols 64)) (fx* tidx 4096))))
-        (bt-pre-p2-ser src (bt-pre-p2-blk src dst 0 sb (fx* b 4096)) (fx+ b 1) nb tidx cols))))
-
-  ;; Runs fused Pass-2 pre-transpose + Radix-2 Stage 1 over parallel band vector (im-p selects car/cdr).
+  ;; Runs fused Pass-1 pre-transpose + Radix-2 over parallel column tiles (bit-identical to serial bt-pre-r2-p1).
   (def- bt-pre-r2-p2-par ((bands (vec (pair f64-vec f64-vec))) (im-p bool) (dst !f64-vec)
-                          (b i64) (hnb i64) (tidx i64) (halfw i64)) -> !f64-vec
-    (if (fx>= b hnb) dst
-      (let* ((pa (vec-ref bands b)) (pb (vec-ref bands (fx+ b hnb)))
-             (sa (if im-p (cdr pa) (car pa))) (sb (if im-p (cdr pb) (car pb)))
-             (toff (fx* tidx 4096)))
-        (bt-pre-r2-p2-par bands im-p (bt-pre-r2-p2-blk sa sb dst 0 toff toff (fx* b 4096) halfw)
-          (fx+ b 1) hnb tidx halfw))))
+                          (c i64) (hnb i64) (bidx i64) (halfw i64)) -> !f64-vec
+    (if (fx>= c hnb) dst
+      (let* ((pa (vec-ref bands c)) (pb (vec-ref bands (fx+ c hnb)))
+             (sa (if im-p (cdr pa) (car pa))) (sb (if im-p (cdr pb) (car pb))))
+        (bt-pre-r2-p2-par bands im-p (bt-pre-r2-par-tile dst sa sb 0 (fx* bidx 4096) (fx* c 4096) halfw)
+          (fx+ c 1) hnb bidx halfw))))
 
-  ;; Runs even-log2 Pass-2 pre-transpose over parallel band vector (im-p selects car/cdr).
+  ;; BCE 4x4 pre-transpose over one 64x64 block from parallel column tile (for even-log2 cols).
+  (def- bt-tr4-par-blk ((dst !f64-vec) (src &f64-vec) (dc i64) (sbase i64) (dbase i64) (dr i64)) -> !f64-vec
+    (if (fx>= dc 64) dst
+      (let* ((s0 (fx+ sbase dc)) (s1 (fx+ s0 64)) (s2 (fx+ s1 64)) (s3 (fx+ s2 64))
+             (d0 (fx+ (fx+ dbase (fx* dc 64)) dr)) (d1 (fx+ d0 64)) (d2 (fx+ d1 64)) (d3 (fx+ d2 64))
+             (a00 (f64-vec-ref src s0)) (a10 (f64-vec-ref src s1)) (a20 (f64-vec-ref src s2)) (a30 (f64-vec-ref src s3))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 a00) (fx+ d0 1) a10) (fx+ d0 2) a20) (fx+ d0 3) a30))
+             (a01 (f64-vec-ref src (fx+ s0 1))) (a11 (f64-vec-ref src (fx+ s1 1))) (a21 (f64-vec-ref src (fx+ s2 1))) (a31 (f64-vec-ref src (fx+ s3 1)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 d1 a01) (fx+ d1 1) a11) (fx+ d1 2) a21) (fx+ d1 3) a31))
+             (a02 (f64-vec-ref src (fx+ s0 2))) (a12 (f64-vec-ref src (fx+ s1 2))) (a22 (f64-vec-ref src (fx+ s2 2))) (a32 (f64-vec-ref src (fx+ s3 2)))
+             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a02) (fx+ d2 1) a12) (fx+ d2 2) a22) (fx+ d2 3) a32))
+             (a03 (f64-vec-ref src (fx+ s0 3))) (a13 (f64-vec-ref src (fx+ s1 3))) (a23 (f64-vec-ref src (fx+ s2 3))) (a33 (f64-vec-ref src (fx+ s3 3)))
+             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a03) (fx+ d3 1) a13) (fx+ d3 2) a23) (fx+ d3 3) a33)))
+        (bt-tr4-par-blk m4 src (fx+ dc 4) sbase dbase dr))))
+
+  ;; Sweeps dr=0..63 across one 64x64 parallel column tile for even-log2 Pass-1 pre-transpose.
+  (def- bt-pre-par-tile ((dst !f64-vec) (src &f64-vec) (dr i64) (boff i64) (dbase i64)) -> !f64-vec
+    (if (fx>= dr 64) dst
+      (bt-pre-par-tile (bt-tr4-par-blk dst src 0 (fx+ boff (fx* dr 64)) dbase dr) src (fx+ dr 4) boff dbase)))
+
+  ;; Runs even-log2 Pass-1 pre-transpose over parallel column tiles (bit-identical to serial bt-pre-p1).
   (def- bt-pre-p2-par ((bands (vec (pair f64-vec f64-vec))) (im-p bool) (dst !f64-vec)
-                       (b i64) (nb i64) (tidx i64)) -> !f64-vec
-    (if (fx>= b nb) dst
-      (let* ((pa (vec-ref bands b)) (sa (if im-p (cdr pa) (car pa))))
-        (bt-pre-p2-par bands im-p (bt-pre-p2-blk sa dst 0 (fx* tidx 4096) (fx* b 4096)) (fx+ b 1) nb tidx))))
+                       (c i64) (nb i64) (bidx i64)) -> !f64-vec
+    (if (fx>= c nb) dst
+      (let* ((pa (vec-ref bands c)) (sa (if im-p (cdr pa) (car pa))))
+        (bt-pre-p2-par bands im-p (bt-pre-par-tile dst sa 0 (fx* bidx 4096) (fx* c 4096)) (fx+ c 1) nb bidx))))
 
-  ;; Runs one Stage-1 pre-transpose + R2 (odd-log2) or pre-transpose (even-log2) lane into dst.
-  (def- bt-stage1-prep ((pass i64) (ctx BtFftCtx) (im-p bool) (odd-p bool) (tidx i64) (dst !f64-vec)) -> !f64-vec
-    (let ((rows (btfftctx-rows ctx)) (cols (btfftctx-cols ctx)))
-      (cond
-        ((or (fx= pass 0) (fx= pass 2))
-         (let ((src (if im-p (btfftctx-in-im ctx) (btfftctx-in-re ctx))))
-           (if odd-p (bt-pre-r2-p1 src dst 0 (fx* tidx 64) cols) (bt-pre-p1 src dst 0 (fx* tidx 64) cols))))
-        ((fx= pass 1)
-         (let ((src (if im-p (btfftctx-in-im ctx) (btfftctx-in-re ctx))) (nb (fxshr rows 6)))
-           (if odd-p
-             (bt-pre-r2-p2-ser src dst 0 (fxshr nb 1) tidx cols (fx* (fxshr rows 1) cols) (fx* (fxshr rows 1) 64))
-             (bt-pre-p2-ser src dst 0 nb tidx cols))))
-        (t
-         (let ((nb (fxshr rows 6)))
-           (if odd-p
-             (bt-pre-r2-p2-par (btfftctx-bands ctx) im-p dst 0 (fxshr nb 1) tidx (fx* (fxshr rows 1) 64))
-             (bt-pre-p2-par (btfftctx-bands ctx) im-p dst 0 nb tidx)))))))
-
-  ;; Self-tail-recursive T=64 block-tiled 2D FFT driver (O(1) stack, bit-exact across serial pass 0/1 and parallel pass 2/3).
+  ;; Self-tail-recursive Columns-First In-Place T=64 block-tiled 2D FFT driver (O(1) stack, bit-exact across serial
+  ;; pass 0/1 and parallel pass 2/3): Pass 0 transforms columns with ZERO pre-transpose and writes row-major (only ONE
+  ;; rows*cols output allocation!), and Pass 1 transforms 64-row L2 bands strictly IN PLACE in ore/oim!
   (def- bt-driver ((pass i64) (phase i64) (tidx i64) (tend i64) (ctx BtFftCtx)
                    (sre !f64-vec) (sim !f64-vec) (dre !f64-vec) (dim !f64-vec) (b !f64-vec)
                    (ore !f64-vec) (oim !f64-vec)
                    (j i64) (koff i64) (s i64) (q i64) (q4 i64)
                    (mode i64) (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64)) -> (pair f64-vec f64-vec)
-    (let* ((p1-p (or (fx= pass 0) (fx= pass 2)))
-           (nr (if p1-p (btfftctx-cols ctx) (btfftctx-rows ctx))))
+    (let* ((col-p (or (fx= pass 0) (fx= pass 2)))
+           (rows (btfftctx-rows ctx)) (cols (btfftctx-cols ctx))
+           (nr (if col-p rows cols)))
       (cond
         ((fx= phase 0)
          (if (fx>= tidx tend)
            (if (fx= pass 0)
-             (let* ((rows (btfftctx-rows ctx)) (cols (btfftctx-cols ctx)) (tot (fx* rows cols))
-                    (c2 (make-btfftctx rows cols (btfftctx-twr-re ctx) (btfftctx-twr-im ctx)
-                          (btfftctx-twc-re ctx) (btfftctx-twc-im ctx) ore oim (btfftctx-bands ctx))))
-               (bt-driver 1 0 0 (fxshr cols 6) c2 sre sim dre dim b
-                 (f64-vec-make tot 0.0) (f64-vec-make tot 0.0) 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0))
+             (bt-driver 1 0 0 (fxshr rows 6) ctx sre sim dre dim b ore oim 0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)
              (cons ore oim))
-           (let* ((odd-p (fx= (fxand (fp/log2-exact nr) 1) 1)))
-             (if odd-p
-               (let* (((s1 !f64-vec) (bt-stage1-prep pass ctx nil t tidx sre))
-                      ((s2 !f64-vec) (bt-stage1-prep pass ctx t t tidx sim))
-                      (q1 (fxshr nr 1)))
-                 (bt-driver pass 1 tidx tend ctx s1 s2 dre dim b ore oim
-                   0 0 2 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0))
-               (let* (((d1 !f64-vec) (bt-stage1-prep pass ctx nil nil tidx dre))
-                      ((d2 !f64-vec) (bt-stage1-prep pass ctx t nil tidx dim))
-                      (q1 (fxshr nr 2)) (q4w (fx* q1 64))
-                      ((s1 !f64-vec) (bt-r4-s1-re d1 d2 sre 0 q4w))
-                      ((s2 !f64-vec) (bt-r4-s1-im d1 d2 sim 0 q4w)))
-                 (bt-driver pass 1 tidx tend ctx s1 s2 d1 d2 b ore oim
-                   0 0 4 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0))))))
+           (let ((odd-p (fx= (fxand (fp/log2-exact nr) 1) 1)))
+             (cond
+               (col-p
+                (let ((ire (btfftctx-in-re ctx)) (iim (btfftctx-in-im ctx)) (c0 (fx* tidx 64)))
+                  (if odd-p
+                    (let* ((q1 (fxshr rows 1))
+                           ((s1 !f64-vec) (if (and (fx= rows 512) (fx= cols 512))
+                                            (bt-r2-col64-512-all sre ire 0 c0)
+                                            (flat-r2-s1-lane ire sre 0 q1 64 cols c0)))
+                           ((s2 !f64-vec) (if (and (fx= rows 512) (fx= cols 512))
+                                            (bt-r2-col64-512-all sim iim 0 c0)
+                                            (flat-r2-s1-lane iim sim 0 q1 64 cols c0))))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 dre dim b ore oim
+                        0 0 2 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0))
+                    (let* ((q1 (fxshr rows 2))
+                           ((s1 !f64-vec) (flat-r4-s1-re ire iim sre 0 q1 64 cols c0))
+                           ((s2 !f64-vec) (flat-r4-s1-im ire iim sim 0 q1 64 cols c0)))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 dre dim b ore oim
+                        0 0 4 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
+               ((fx= pass 1)
+                (let ((r0 (fx* tidx 64)))
+                  (if odd-p
+                    (let* (((s1 !f64-vec) (bt-pre-r2-p1 sre ore 0 r0 cols))
+                           ((s2 !f64-vec) (bt-pre-r2-p1 sim oim 0 r0 cols))
+                           (q1 (fxshr cols 1)))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 dre dim b ore oim
+                        0 0 2 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0))
+                    (let* (((d1 !f64-vec) (bt-pre-p1 dre ore 0 r0 cols))
+                           ((d2 !f64-vec) (bt-pre-p1 dim oim 0 r0 cols))
+                           (q1 (fxshr cols 2)) (q4w (fx* q1 64))
+                           ((s1 !f64-vec) (bt-r4-s1-re d1 d2 sre 0 q4w))
+                           ((s2 !f64-vec) (bt-r4-s1-im d1 d2 sim 0 q4w)))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 d1 d2 b ore oim
+                        0 0 4 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
+               (t
+                (let ((bands (btfftctx-bands ctx)) (nb (fxshr cols 6)))
+                  (if odd-p
+                    (let* ((hw (fx* (fxshr cols 1) 64)) (hnb (fxshr nb 1))
+                           ((s1 !f64-vec) (bt-pre-r2-p2-par bands nil sre 0 hnb tidx hw))
+                           ((s2 !f64-vec) (bt-pre-r2-p2-par bands t sim 0 hnb tidx hw))
+                           (q1 (fxshr cols 1)))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 dre dim b ore oim
+                        0 0 2 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0))
+                    (let* (((d1 !f64-vec) (bt-pre-p2-par bands nil dre 0 nb tidx))
+                           ((d2 !f64-vec) (bt-pre-p2-par bands t dim 0 nb tidx))
+                           (q1 (fxshr cols 2)) (q4w (fx* q1 64))
+                           ((s1 !f64-vec) (bt-r4-s1-re d1 d2 sre 0 q4w))
+                           ((s2 !f64-vec) (bt-r4-s1-im d1 d2 sim 0 q4w)))
+                      (bt-driver pass 1 tidx tend ctx s1 s2 d1 d2 b ore oim
+                        0 0 4 q1 (fxshr q1 2) 0 1.0 0.0 1.0 0.0 1.0 0.0)))))))))
         ((fx>= koff (fx* q4 64))
          (let ((nj (fx+ j 1)))
            (if (fx>= nj s)
              (let* ((ns (fxshl s 2)) (nq4 (fxshr q4 2)))
                (if (fx>= ns nr)
-                 (bt-driver pass 0 (fx+ tidx 1) tend ctx sre sim dre dim b ore oim
-                   0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)
+                 (if col-p
+                   (bt-driver pass 0 (fx+ tidx 1) tend ctx sre sim dre dim b ore oim
+                     0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)
+                   (let* ((doff (if (fx= pass 1) (fx* tidx (fx* 64 cols)) 0))
+                          ((or1 !f64-vec) (bt-post-tr4 ore dre 0 doff cols))
+                          ((oi1 !f64-vec) (bt-post-tr4 oim dim 0 doff cols)))
+                     (bt-driver pass 0 (fx+ tidx 1) tend ctx sre sim dre dim b or1 oi1
+                       0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))
                  (bt-driver pass 1 tidx tend ctx dre dim sre sim b ore oim
                    0 0 ns q4 nq4 0 1.0 0.0 1.0 0.0 1.0 0.0)))
              (let* ((k1 (fx* nj q4)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
-                    (wre (if p1-p (btfftctx-twc-re ctx) (btfftctx-twr-re ctx)))
-                    (wim (if p1-p (btfftctx-twc-im ctx) (btfftctx-twr-im ctx)))
+                    (wre (if col-p (btfftctx-twr-re ctx) (btfftctx-twc-re ctx)))
+                    (wim (if col-p (btfftctx-twr-im ctx) (btfftctx-twc-im ctx)))
                     (nw1r (f64-vec-ref wre k1)) (nw1i (f64-vec-ref wim k1))
                     (nw2r (f64-vec-ref wre k2)) (nw2i (f64-vec-ref wim k2))
                     (nw3r (f64-vec-ref wre k3)) (nw3i (f64-vec-ref wim k3))
@@ -1368,20 +1349,28 @@
                 (s0 (fx+ (fx* (fx* j q) 64) koff)) (s1 (fx+ s0 q4w)) (s2 (fx+ s1 q4w)) (s3 (fx+ s2 q4w)))
            (cond
              ((fx= q4 1)
-              (let* ((cols (btfftctx-cols ctx))
-                     (o0 (cond ((fx= pass 0) (fx+ (fx* tidx (fx* nr 64)) (fx* j 64)))
-                               ((fx= pass 1) (fx+ (fx* j cols) (fx* tidx 64)))
-                               (t (fx* j 64))))
-                     (ostep (if (fx= pass 1) (fx* s cols) (fx* s 64)))
-                     (o1 (fx+ o0 ostep)) (o2 (fx+ o1 ostep)) (o3 (fx+ o2 ostep)))
-                (if (fx< mode 2)
-                  (let* (((or1 !f64-vec) (flat-r4-spec-re mode sre sim ore s0 s1 s2 s3 o0 o1 o2 o3 64))
-                         ((oi1 !f64-vec) (flat-r4-spec-im mode sre sim oim s0 s1 s2 s3 o0 o1 o2 o3 64)))
-                    (bt-driver pass 1 tidx tend ctx sre sim dre dim b or1 oi1 j 64 s q q4 mode w1r w1i w2r w2i w3r w3i))
-                  (let* (((nb !f64-vec) (bt-r4-cmuls64 sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i))
-                         ((or1 !f64-vec) (bt-gen64-re sre nb ore s0 o0 o1 o2 o3))
-                         ((oi1 !f64-vec) (bt-gen64-im sim nb oim s0 o0 o1 o2 o3)))
-                    (bt-driver pass 1 tidx tend ctx sre sim dre dim nb or1 oi1 j 64 s q q4 mode w1r w1i w2r w2i w3r w3i)))))
+              (if col-p
+                (let* ((o0 (if (fx= pass 0) (fx+ (fx* j cols) (fx* tidx 64)) (fx* j 64)))
+                       (ostep (if (fx= pass 0) (fx* s cols) (fx* s 64)))
+                       (o1 (fx+ o0 ostep)) (o2 (fx+ o1 ostep)) (o3 (fx+ o2 ostep)))
+                  (if (fx< mode 2)
+                    (let* (((or1 !f64-vec) (flat-r4-spec-re mode sre sim ore s0 s1 s2 s3 o0 o1 o2 o3 64))
+                           ((oi1 !f64-vec) (flat-r4-spec-im mode sre sim oim s0 s1 s2 s3 o0 o1 o2 o3 64)))
+                      (bt-driver pass 1 tidx tend ctx sre sim dre dim b or1 oi1 j 64 s q q4 mode w1r w1i w2r w2i w3r w3i))
+                    (let* (((nb !f64-vec) (bt-r4-cmuls64 sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i))
+                           ((or1 !f64-vec) (bt-gen64-re sre nb ore s0 o0 o1 o2 o3))
+                           ((oi1 !f64-vec) (bt-gen64-im sim nb oim s0 o0 o1 o2 o3)))
+                      (bt-driver pass 1 tidx tend ctx sre sim dre dim nb or1 oi1 j 64 s q q4 mode w1r w1i w2r w2i w3r w3i))))
+                (let* ((o0 (fx* j 64)) (ostep (fx* s 64))
+                       (o1 (fx+ o0 ostep)) (o2 (fx+ o1 ostep)) (o3 (fx+ o2 ostep)))
+                  (if (fx< mode 2)
+                    (let* (((dr1 !f64-vec) (flat-r4-spec-re mode sre sim dre s0 s1 s2 s3 o0 o1 o2 o3 64))
+                           ((di1 !f64-vec) (flat-r4-spec-im mode sre sim dim s0 s1 s2 s3 o0 o1 o2 o3 64)))
+                      (bt-driver pass 1 tidx tend ctx sre sim dr1 di1 b ore oim j 64 s q q4 mode w1r w1i w2r w2i w3r w3i))
+                    (let* (((nb !f64-vec) (bt-r4-cmuls64 sre sim b s1 s2 s3 w1r w1i w2r w2i w3r w3i))
+                           ((dr1 !f64-vec) (bt-gen64-re sre nb dre s0 o0 o1 o2 o3))
+                           ((di1 !f64-vec) (bt-gen64-im sim nb dim s0 o0 o1 o2 o3)))
+                      (bt-driver pass 1 tidx tend ctx sre sim dr1 di1 nb ore oim j 64 s q q4 mode w1r w1i w2r w2i w3r w3i))))))
              ((and (fx< mode 2) (fx= q4 64))
               (let* ((q4sw (fx* q4w s)) (o0 (fx+ (fx* j q4w) koff))
                      (o1 (fx+ o0 q4sw)) (o2 (fx+ o1 q4sw)) (o3 (fx+ o2 q4sw))
@@ -1400,7 +1389,7 @@
                          ((di1 !f64-vec) (bt-gen256-im sim nb dim s0 o0 o1 o2 o3)))
                     (bt-driver pass 1 tidx tend ctx sre sim dr1 di1 nb ore oim j (fx+ koff 256) s q q4 mode w1r w1i w2r w2i w3r w3i)))))))))))
 
-  ;; Runs serial T=64 block-tiled fused-R2 2D FFT for power-of-two rows, cols >= 128 (zero end-transpose, O(1) stack).
+  ;; Runs serial Columns-First In-Place T=64 block-tiled 2D FFT for power-of-two rows, cols >= 128 (only ONE rows*cols alloc!).
   (def fft2-bt-two-pass ((in-re f64-vec) (in-im f64-vec) (twr-re f64-vec) (twr-im f64-vec)
                          (twc-re f64-vec) (twc-im f64-vec) (rows i64) (cols i64)) -> (pair f64-vec f64-vec)
     (let* ((ml (let ((a (f64-vec-len in-re)) (b (f64-vec-len in-im)) (c (fp/fft-max-len)))
@@ -1411,29 +1400,29 @@
         (empty-pair)
         (let* ((ttot (fx* (if (fx> rows cols) rows cols) 64))
                (ctx (make-btfftctx rows cols twr-re twr-im twc-re twc-im in-re in-im (vec))))
-          (bt-driver 0 0 0 (fxshr rows 6) ctx
+          (bt-driver 0 0 0 (fxshr cols 6) ctx
             (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
             (f64-vec-make 1584 0.0) (f64-vec-make tot 0.0) (f64-vec-make tot 0.0)
             0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
 
-  ;; Runs parallel Pass-1 horizontal band b (64 x cols -> cols x 64) bit-identical to fft2-bt-two-pass.
-  (def fft2-bt-p1-band ((in-re f64-vec) (in-im f64-vec) (twc-re f64-vec) (twc-im f64-vec)
-                        (rows i64) (cols i64) (bidx i64)) -> (pair f64-vec f64-vec)
+  ;; Runs parallel Pass-0 column tile tidx (rows x 64) with zero pre-transpose, bit-identical to fft2-bt-two-pass.
+  (def fft2-bt-p1-band ((in-re f64-vec) (in-im f64-vec) (twr-re f64-vec) (twr-im f64-vec)
+                        (rows i64) (cols i64) (tidx i64)) -> (pair f64-vec f64-vec)
     (let* ((ml (let ((a (f64-vec-len in-re)) (b (f64-vec-len in-im)) (c (fp/fft-max-len)))
                  (let ((ab (if (fx< a b) a b))) (if (fx< ab c) ab c))))
            (tot (fp/checked-mul-max rows cols ml))
-           (nb (fxshr rows 6)))
-      (if (or (fx< rows 128) (fx< cols 128) (not (fp/is-pow2-p rows)) (fx< bidx 0) (fx>= bidx nb) (fx< tot 0)
-              (not (tw-ok? twc-re twc-im cols 1)))
+           (nb (fxshr cols 6)))
+      (if (or (fx< rows 128) (fx< cols 128) (not (fp/is-pow2-p rows)) (not (fp/is-pow2-p cols))
+              (fx< tidx 0) (fx>= tidx nb) (fx< tot 0) (not (tw-ok? twr-re twr-im rows 1)))
         (empty-pair)
-        (let* ((ttot (fx* cols 64)) (emp (f64-vec-make 0 0.0))
-               (ctx (make-btfftctx rows cols emp emp twc-re twc-im in-re in-im (vec))))
-          (bt-driver 2 0 bidx (fx+ bidx 1) ctx
+        (let* ((ttot (fx* rows 64)) (emp (f64-vec-make 0 0.0))
+               (ctx (make-btfftctx rows cols twr-re twr-im emp emp in-re in-im (vec))))
+          (bt-driver 2 0 tidx (fx+ tidx 1) ctx
             (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
             (f64-vec-make 1584 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
             0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
 
-  ;; Validates that every Pass-1 band pair in bands has both real and imag length >= need.
+  ;; Validates that every Pass-0 column tile pair in bands has both real and imag length >= need.
   (def- bt-bands-ok? ((bands (vec (pair f64-vec f64-vec))) (i i64) (n i64) (need i64)) -> bool
     (if (fx>= i n)
       t
@@ -1442,19 +1431,19 @@
           (bt-bands-ok? bands (fx+ i 1) n need)
           nil))))
 
-  ;; Runs parallel Pass-2 column tile tidx (rows x 64) from Pass-1 bands bit-identical to fft2-bt-two-pass.
-  (def fft2-bt-p2-tile ((bands (vec (pair f64-vec f64-vec))) (twr-re f64-vec) (twr-im f64-vec)
-                        (rows i64) (cols i64) (tidx i64)) -> (pair f64-vec f64-vec)
-    (let* ((nb1 (fxshr rows 6)) (nb2 (fxshr cols 6))
+  ;; Runs parallel Pass-1 row band bidx (64 x cols) from Pass-0 column tiles, bit-identical to fft2-bt-two-pass.
+  (def fft2-bt-p2-tile ((bands (vec (pair f64-vec f64-vec))) (twc-re f64-vec) (twc-im f64-vec)
+                        (rows i64) (cols i64) (bidx i64)) -> (pair f64-vec f64-vec)
+    (let* ((nb1 (fxshr cols 6)) (nb2 (fxshr rows 6))
            (tot (fp/checked-mul-max rows cols (fp/fft-max-len)))
-           (bneed (if (fx< tot 0) -1 (fx* cols 64))))
-      (if (or (fx< rows 128) (fx< cols 128) (fx< tidx 0) (fx>= tidx nb2) (fx< tot 0)
-              (not (fx= (len bands) nb1)) (not (fp/is-pow2-p cols))
-              (not (tw-ok? twr-re twr-im rows 1)) (not (bt-bands-ok? bands 0 nb1 bneed)))
+           (bneed (if (fx< tot 0) -1 (fx* rows 64))))
+      (if (or (fx< rows 128) (fx< cols 128) (fx< bidx 0) (fx>= bidx nb2) (fx< tot 0)
+              (not (fx= (len bands) nb1)) (not (fp/is-pow2-p rows)) (not (fp/is-pow2-p cols))
+              (not (tw-ok? twc-re twc-im cols 1)) (not (bt-bands-ok? bands 0 nb1 bneed)))
         (empty-pair)
-        (let* ((ttot (fx* rows 64)) (emp (f64-vec-make 0 0.0))
-               (ctx (make-btfftctx rows cols twr-re twr-im emp emp emp emp bands)))
-          (bt-driver 3 0 tidx (fx+ tidx 1) ctx
+        (let* ((ttot (fx* cols 64)) (emp (f64-vec-make 0 0.0))
+               (ctx (make-btfftctx rows cols emp emp twc-re twc-im emp emp bands)))
+          (bt-driver 3 0 bidx (fx+ bidx 1) ctx
             (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
             (f64-vec-make 1584 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
             0 0 0 0 0 0 1.0 0.0 1.0 0.0 1.0 0.0)))))
@@ -1513,24 +1502,24 @@
         ((and (fx= c0 0) (fx= w nc)) src)
         (t (extract-flat-into src (f64-vec-make (fx* nr w) 0.0) 0 nr nc c0 w)))))
 
-  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via 256-bit AVX2.
-  (def- copy-f64-borrow-off ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
+  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via AVX-512/AVX2 (dst FIRST -> __pwf!).
+  (def- copy-f64-borrow-off ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
-      (copy-f64-borrow-off src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) w)))
+      (copy-f64-borrow-off (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff src soff (fx+ j 1) w)))
 
   ;; Scatters borrowed flat nr x w tile into flat nr x nc dst at columns [c0..c0+w).
   (def- scatter-flat-tile-b ((src &f64-vec) (dst !f64-vec) (r i64) (nr i64) (nc i64) (c0 i64) (w i64)) -> !f64-vec
     (if (fx>= r nr)
       dst
-      (scatter-flat-tile-b src (copy-f64-borrow-off src (fx* r w) dst (fx+ (fx* r nc) c0) 0 w) (fx+ r 1) nr nc c0 w)))
+      (scatter-flat-tile-b src (copy-f64-borrow-off dst (fx+ (fx* r nc) c0) src (fx* r w) 0 w) (fx+ r 1) nr nc c0 w)))
 
-  ;; Inner row loop scattering flat nr x w tile into validated flat nr x nc dst via local AVX2 copy.
+  ;; Inner row loop scattering flat nr x w tile into validated flat nr x nc dst via local AVX-512/AVX2 copy.
   (def- scatter-flat-tile-loop ((src f64-vec) (dst !f64-vec) (r i64) (nr i64) (nc i64) (c0 i64) (w i64)) -> !f64-vec
     (if (fx>= r nr)
       dst
       (scatter-flat-tile-loop src
-        (copy-f64-borrow-off src (fx* r w) dst (fx+ (fx* r nc) c0) 0 w)
+        (copy-f64-borrow-off dst (fx+ (fx* r nc) c0) src (fx* r w) 0 w)
         (fx+ r 1) nr nc c0 w)))
 
   ;; Scatters flat nr x w tile into flat nr x nc dst at columns [c0..c0+w) via 256-bit AVX2 copies (guards 61-bit wrap).
@@ -1550,8 +1539,8 @@
       (transpose-sub-col-b src (f64-vec-set dst (fx+ dst-off r) (f64-vec-ref src (fx+ (fx* r w) j)))
         dst-off j w (fx+ r 1) r1)))
 
-  ;; Zero-spill 4x4 register-blocked transpose strip over rows [r..r4-end) (4 XMMs/col, single-IV BCE removes all checks).
-  (def- transpose-strip4-fast ((src &f64-vec) (dst !f64-vec) (r i64) (r4-end i64) (j0 i64)
+  ;; Zero-spill 4x4 register-blocked transpose strip over rows [r..r4-end) (dst FIRST -> __pwf!, single-IV BCE).
+  (def- transpose-strip4-fast ((dst !f64-vec) (src &f64-vec) (r i64) (r4-end i64) (j0 i64)
                                (nr i64) (w i64) (d0-base i64)) -> !f64-vec
     (if (fx>= r r4-end)
       dst
@@ -1565,13 +1554,13 @@
              ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a02) (fx+ d2 1) a12) (fx+ d2 2) a22) (fx+ d2 3) a32))
              (a03 (f64-vec-ref src (fx+ s0 3))) (a13 (f64-vec-ref src (fx+ s1 3))) (a23 (f64-vec-ref src (fx+ s2 3))) (a33 (f64-vec-ref src (fx+ s3 3)))
              ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a03) (fx+ d3 1) a13) (fx+ d3 2) a23) (fx+ d3 3) a33)))
-        (transpose-strip4-fast src m4 (fx+ r 4) r4-end j0 nr w d0-base))))
+        (transpose-strip4-fast m4 src (fx+ r 4) r4-end j0 nr w d0-base))))
 
   ;; Sweeps 4-column strips across rows [r0..r1) using BCE-versioned 4x4 register kernel + scalar tail.
   (def- transpose-strip4-b ((src &f64-vec) (dst !f64-vec) (r0 i64) (r1 i64) (j0 i64)
                             (nr i64) (w i64) (dst-j0-off i64)) -> !f64-vec
     (let* ((r4-end (fx+ r0 (fxand (fx- r1 r0) -4)))
-           ((d0 !f64-vec) (if (fx> r4-end r0) (transpose-strip4-fast src dst r0 r4-end j0 nr w dst-j0-off) dst)))
+           ((d0 !f64-vec) (if (fx> r4-end r0) (transpose-strip4-fast dst src r0 r4-end j0 nr w dst-j0-off) dst)))
       (if (fx>= r4-end r1)
         d0
         (let* (((d1 !f64-vec) (transpose-sub-col-b src d0 dst-j0-off j0 w r4-end r1))
@@ -1614,49 +1603,49 @@
         dst
         (transpose-tile-into-b src dst r0 j0 nr w dst-r0))))
 
-  ;; 256-bit AVX2+FMA3 packed twiddle multiply real lane: dre[doff+j] = sre[doff+j]*pre[poff+j] - sim[doff+j]*pim[poff+j].
-  (def- tw-row-packed-re ((sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
-                          (dre !f64-vec) (doff i64) (poff i64) (j i64) (w i64)) -> !f64-vec
+  ;; AVX-512/AVX2 packed twiddle multiply real lane: dre[doff+j] = sre[doff+j]*pre[poff+j] - sim[doff+j]*pim[poff+j] (dre FIRST -> __pwf!).
+  (def- tw-row-packed-re ((dre !f64-vec) (sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
+                          (doff i64) (poff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dre
       (let* ((d (fx+ doff j)) (p (fx+ poff j))
              (v (f64- (f64* (f64-vec-ref sre d) (f64-vec-ref pre p))
                       (f64* (f64-vec-ref sim d) (f64-vec-ref pim p)))))
-        (tw-row-packed-re sre sim pre pim (f64-vec-set dre d v) doff poff (fx+ j 1) w))))
+        (tw-row-packed-re (f64-vec-set dre d v) sre sim pre pim doff poff (fx+ j 1) w))))
 
-  ;; 256-bit AVX2 packed twiddle multiply imag lane: dim[doff+j] = sre[doff+j]*pim[poff+j] + sim[doff+j]*pre[poff+j].
-  (def- tw-row-packed-im ((sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
-                          (dim !f64-vec) (doff i64) (poff i64) (j i64) (w i64)) -> !f64-vec
+  ;; AVX-512/AVX2 packed twiddle multiply imag lane: dim[doff+j] = sre[doff+j]*pim[poff+j] + sim[doff+j]*pre[poff+j] (dim FIRST -> __pwf!).
+  (def- tw-row-packed-im ((dim !f64-vec) (sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
+                          (doff i64) (poff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dim
       (let* ((d (fx+ doff j)) (p (fx+ poff j))
              (v (f64+ (f64* (f64-vec-ref sre d) (f64-vec-ref pim p))
                       (f64* (f64-vec-ref sim d) (f64-vec-ref pre p)))))
-        (tw-row-packed-im sre sim pre pim (f64-vec-set dim d v) doff poff (fx+ j 1) w))))
+        (tw-row-packed-im (f64-vec-set dim d v) sre sim pre pim doff poff (fx+ j 1) w))))
 
-  ;; Applies 256-bit packed twiddles real lane across rows k = 0..nr-1 into reused dre (borrowing sre, sim).
-  (def- apply-tw-packed-re ((sre &f64-vec) (sim &f64-vec) (dre !f64-vec) (pre f64-vec) (pim f64-vec)
+  ;; Applies packed twiddles real lane across rows k = 0..nr-1 into reused dre (dre FIRST -> __pwf!).
+  (def- apply-tw-packed-re ((dre !f64-vec) (sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
                             (k i64) (nr i64) (nc i64) (c0 i64) (w i64) (j0 i64)) -> !f64-vec
     (cond
       ((fx>= k nr) dre)
-      ((fx= k 0) (apply-tw-packed-re sre sim (copy-f64-borrow-off sre 0 dre 0 0 w) pre pim 1 nr nc c0 w j0))
+      ((fx= k 0) (apply-tw-packed-re (copy-f64-borrow-off dre 0 sre 0 0 w) sre sim pre pim 1 nr nc c0 w j0))
       (t
        (let* ((doff (fx* k w)) (poff (fx+ (fx* k nc) c0))
               ((dr0 !f64-vec) (if (fx= j0 1) (f64-vec-set dre doff (f64-vec-ref sre doff)) dre)))
-         (apply-tw-packed-re sre sim (tw-row-packed-re sre sim pre pim dr0 doff poff j0 w)
-           pre pim (fx+ k 1) nr nc c0 w j0)))))
+         (apply-tw-packed-re (tw-row-packed-re dr0 sre sim pre pim doff poff j0 w)
+           sre sim pre pim (fx+ k 1) nr nc c0 w j0)))))
 
-  ;; Applies 256-bit packed twiddles imag lane across rows k = 0..nr-1 into reused dim (borrowing sre, sim).
-  (def- apply-tw-packed-im ((sre &f64-vec) (sim &f64-vec) (dim !f64-vec) (pre f64-vec) (pim f64-vec)
+  ;; Applies packed twiddles imag lane across rows k = 0..nr-1 into reused dim (dim FIRST -> __pwf!).
+  (def- apply-tw-packed-im ((dim !f64-vec) (sre &f64-vec) (sim &f64-vec) (pre f64-vec) (pim f64-vec)
                             (k i64) (nr i64) (nc i64) (c0 i64) (w i64) (j0 i64)) -> !f64-vec
     (cond
       ((fx>= k nr) dim)
-      ((fx= k 0) (apply-tw-packed-im sre sim (copy-f64-borrow-off sim 0 dim 0 0 w) pre pim 1 nr nc c0 w j0))
+      ((fx= k 0) (apply-tw-packed-im (copy-f64-borrow-off dim 0 sim 0 0 w) sre sim pre pim 1 nr nc c0 w j0))
       (t
        (let* ((doff (fx* k w)) (poff (fx+ (fx* k nc) c0))
               ((di0 !f64-vec) (if (fx= j0 1) (f64-vec-set dim doff (f64-vec-ref sim doff)) dim)))
-         (apply-tw-packed-im sre sim (tw-row-packed-im sre sim pre pim di0 doff poff j0 w)
-           pre pim (fx+ k 1) nr nc c0 w j0)))))
+         (apply-tw-packed-im (tw-row-packed-im di0 sre sim pre pim doff poff j0 w)
+           sre sim pre pim (fx+ k 1) nr nc c0 w j0)))))
 
   ;; Applies strided twiddles real lane across row k for N > 1048576 (unpacked plan fallback).
   (def- apply-tw-strided-re ((sre &f64-vec) (sim &f64-vec) (dre !f64-vec) (wre f64-vec) (wim f64-vec)
@@ -1685,7 +1674,7 @@
                                  (k i64) (nr i64) (c0 i64) (w i64) (j0 i64)) -> !f64-vec
     (cond
       ((fx>= k nr) dre)
-      ((fx= k 0) (apply-tw-strided-re-all sre sim (copy-f64-borrow-off sre 0 dre 0 0 w) wre wim 1 nr c0 w j0))
+      ((fx= k 0) (apply-tw-strided-re-all sre sim (copy-f64-borrow-off dre 0 sre 0 0 w) wre wim 1 nr c0 w j0))
       (t
        (let* ((doff (fx* k w)) (ti0 (fx* k (fx+ c0 j0)))
               ((dr0 !f64-vec) (if (fx= j0 1) (f64-vec-set dre doff (f64-vec-ref sre doff)) dre)))
@@ -1697,16 +1686,16 @@
                                  (k i64) (nr i64) (c0 i64) (w i64) (j0 i64)) -> !f64-vec
     (cond
       ((fx>= k nr) dim)
-      ((fx= k 0) (apply-tw-strided-im-all sre sim (copy-f64-borrow-off sim 0 dim 0 0 w) wre wim 1 nr c0 w j0))
+      ((fx= k 0) (apply-tw-strided-im-all sre sim (copy-f64-borrow-off dim 0 sim 0 0 w) wre wim 1 nr c0 w j0))
       (t
        (let* ((doff (fx* k w)) (ti0 (fx* k (fx+ c0 j0)))
               ((di0 !f64-vec) (if (fx= j0 1) (f64-vec-set dim doff (f64-vec-ref sim doff)) dim)))
          (apply-tw-strided-im-all sre sim (apply-tw-strided-im sre sim di0 wre wim doff k j0 w ti0)
            wre wim (fx+ k 1) nr c0 w j0)))))
 
-  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (uses full width up to 256x256 for zero-copy direct-p).
+  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (64 for nr=512 rfft_1m, 128 for nr=1024 fft_1m).
   (def- flat-tile-width ((nr i64) (other i64)) -> i64
-    (let ((lim (cond ((fx<= nr 256) 256) ((fx<= nr 1024) 128) (t 64))))
+    (let ((lim (cond ((fx<= nr 256) 256) ((fx<= nr 512) 64) ((fx<= nr 1024) 128) (t 64))))
       (if (fx< other lim) other lim)))
 
   ;; Splits N into balanced nr x nc = 2^floor(log2(N)/2) x 2^ceil(log2(N)/2) so both passes fit in L2.
