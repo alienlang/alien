@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 10 targets.<br>
-      • <strong>57.9 ms</strong> compiles (<strong>1.61x</strong> Go, <strong>19.1x</strong> C, <strong>44.0x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.42x-2.49x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • <strong>61.7 ms</strong> compiles (<strong>1.08x</strong> Go, <strong>13.5x</strong> C, <strong>41.9x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.42x-2.49x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -134,8 +134,8 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 - **Fast Compilation & Native Speed:**
-  - **57.9 ms** cold `-O1` compile (**#1**: **1.61x** faster than Go `93.4 ms`, **3.35x** C `-O0`, **19.1x** C `-O2`, **44.0x** Rust `-O`); **189.3 ms** `-O2` (faster than C `-O0` `194.2 ms`, **5.84x** C `-O2`, **13.5x** Rust `-O`)
-  - Leads all 7 languages across every [Mini-Alien](docs/benchmarks.md#3-runtime-comparison) steady-state workload (**1.44x-2.37x** C `-O2`, **2.11x-5.11x** Rust `-O`, **1.30x-2.86x** Go, **2.23x-8.78x** Node.js, **8.55x-16.6x** Erlang, **16.9x-37.5x** Python) and `live-codegen` JIT (**45.3 ms**, **1.10x** Node V8)
+  - **61.7 ms** cold `-O1` compile (**#1**: **1.08x** faster than Go `66.5 ms`, **2.88x** C `-O0`, **13.5x** C `-O2`, **41.9x** Rust `-O`); **194.2 ms** `-O2` (**4.28x** C `-O2`, **13.3x** Rust `-O`)
+  - Leads all 7 languages across every [Mini-Alien](docs/benchmarks.md#3-runtime-comparison) steady-state workload (**1.16x-1.67x** C `-O2`, **2.17x-3.52x** Rust `-O`, **1.06x-2.50x** Go, **1.80x-9.37x** Node.js, **6.88x-16.4x** Erlang, **14.0x-35.7x** Python) and `live-codegen` JIT (**45.1 ms**, **1.12x** Node V8)
   - **11 of 14 [Are We Fast Yet](bench/awfy/README.md) kernels (plus reproducible [14/14 fairness harness](bench/awfy/run_fairness.aln) & [`fairness_results.json`](bench/awfy/fairness_results.json)):** On the checked-in 8-runtime Clang matrix, Alien `-O2` leads all 8 runtimes at **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5 Flambda, **3.11x** V8, and **3.39x** Bun. On fresh Genoa comparison across C compilers (`70fb1325` / `9a218085`), Alien `-O2` is **1.39x-1.41x** `clang 23 -O3` (9/11), **1.21x** `gcc 11 -O3` (7/11), and **1.29x-1.32x** `gcc 15 -O3` across 10 kernels excluding standalone GCC 15 IPA-CP compile-time folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`). The remaining 3 kernels (`CD`, `Havlak`, `Json`) are checked into both `bench/awfy/aln/` and `bench/awfy/c/awfy.c` and currently trail matched flat-arena C by **1.6x-1.8x**, **3.3x-3.7x**, and **2.0x-2.2x** (`Active WIP` before promoting to 14/14).
   - **Allocator transparency & where hand-tuned C still wins:**
     - **AWFY `Storage`:** Alien's **2.90x-3.00x** speedup is against upstream `smarr/are-we-fast-yet` C using `malloc`/`calloc`/`free` (`83.25` vs `27.75 ms` fresh Genoa); against a custom C bump-arena allocator (`14.90-18.46 ms`), arena C is currently **1.50x-1.86x** faster than Alien (`Active WIP`).
@@ -148,14 +148,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **0.69 KiB/actor** at 50k concurrent actors (**4.08x** less peak RAM than Go)
   - **40.70 ms** 50k-actor fan-out (**2.65x** faster than Go)
 - **Compact Standalone Native Binaries:**
-  - Emits **306.6-315.4 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
-  - **18.4x** smaller than Go (`5.65 MB`)
-  - **35.2x** smaller than Rust (`10.78 MB`), second only to dynamic C (`68.9 KB`)
+  - Emits **302.4-315.3 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
+  - **18.7x** smaller than Go (`5.65 MB`)
+  - **35.7x** smaller than Rust (`10.78 MB`), second only to dynamic C (`65.7 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **240-module** compiler (**220** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,172 modules across 147+ benchmark suites):**
-  - **Aggregated vs. competition ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **1.42x** faster equal-suite geomean than the fastest native rival per workload (`min(C, Rust, Go)`), **1.50x** C `-O3`, **1.58x** Rust `-O`, **2.49x** Go, **5.09x** Node V8, and **24.3x** Python / NumPy / SciPy
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,197 modules across 147+ benchmark suites):**
+  - **Aggregated vs. competition ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **1.42x** faster equal-suite geomean than the fastest native rival per workload (`min(C, Rust, Go)`), **1.51x** C `-O3`, **1.58x** Rust `-O`, **2.49x** Go, **5.09x** Node V8, and **24.3x** Python / NumPy / SciPy
   - **Cryptography ([Guide](docs/CRYPTOGRAPHY.md) · [Benchmarks](bench/crypto/README.md)):**
     - **1.54x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **1.82x** faster than Go `1.27`
     - **1,339** public (**1,667** total) Lean 4 proofs (`make verify-crypto`), non-moving `SecretSlot` slabs, and constant-time machine-code checks (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*)
@@ -185,10 +185,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 - **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **147** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean · median · workload IQR · faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.33x` med, IQR `1.06x-1.65x`, faster on `427` of `498` workloads across `143` suites)
-  - **C (`-O3`):** **1.50x** (`1.42x` med, IQR `1.09x-1.79x`, `143` suites / `485` workloads)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.33x` med, IQR `1.07x-1.66x`, faster on `426` of `498` workloads across `143` suites; `128` of `143` suite geomeans)
+  - **C (`-O3`):** **1.51x** (`1.42x` med, IQR `1.09x-1.80x`, `143` suites / `485` workloads)
   - **Rust (`-O`):** **1.58x** (`1.50x` med, IQR `1.15x-1.92x`, `125` suites / `411` workloads)
-  - **Go (`1.27`):** **2.49x** (`2.36x` med, IQR `1.64x-3.33x`, `141` suites / `477` workloads)
+  - **Go (`1.27`):** **2.49x** (`2.38x` med, IQR `1.64x-3.34x`, `141` suites / `477` workloads)
   - **Node.js (`V8`):** **5.09x** (`4.86x` med, IQR `2.71x-9.58x`, `139` suites / `460` workloads)
   - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **24.3x** (`26.5x` med, `144` suites / `493` workloads)
 - **Named production library baselines:**
@@ -206,20 +206,20 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-- **Cold Compile:** **Alien -O1 / -O2 57.9 / 189.3 ms**
-  - C -O0 / -O2: 194.2 / 1,105.3 ms · Rust -O0 / -O: 639.7 / 2,546.3 ms · Go (go1.27.3): 93.4 ms · Erlang (BEAM OTP 26): 967.8 ms
-- **Runtime: parse-audit (4.55M nodes):** **Alien -O1 / -O2 491.7 / 246.7 ms**
-  - C: 788.4 / 355.7 ms · Rust: 3,024.1 / 743.6 ms · Go: 321.8 ms · Node.js (v24): 551.4 ms · Erlang: 2,110.2 ms · Python (CPython 3.14): 4,161.7 ms
-- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 12.2 / 11.0 ms**
-  - C: 38.3 / 16.7 ms · Rust: 84.5 / 23.2 ms · Go: 27.9 ms · Node.js: 96.9 ms · Erlang: 183.1 ms · Python: 377.5 ms
-- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 40.4 / 32.1 ms**
-  - C: 225.3 / 76.1 ms · Rust: 591.3 / 163.9 ms · Go: 91.7 ms · Node.js: 260.8 ms · Erlang: 489.8 ms · Python: 1,200.7 ms
-- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 45.3 ms** *(1-shot 63.5 ms)*
-  - C: 834.1 / 837.5 ms · Rust: 2,928.5 / 2,906.8 ms · Go: 7,324.2 ms · Node.js: 50.0 ms · Erlang: 314.1 ms · Python: 158.6 ms
+- **Cold Compile:** **Alien -O1 / -O2 61.6 / 194.2 ms**
+  - C -O0 / -O2: 177.7 / 831.0 ms · Rust -O0 / -O: 578.3 / 2,584.3 ms · Go (go1.27.3): 66.5 ms · Erlang (BEAM OTP 26): 963.7 ms
+- **Runtime: parse-audit (4.57M nodes):** **Alien -O1 / -O2 559.9 / 311.6 ms**
+  - C: 820.1 / 361.4 ms · Rust: 3,088.1 / 760.8 ms · Go: 331.8 ms · Node.js (v24): 561.0 ms · Erlang: 2,142.7 ms · Python (CPython 3.14): 4,347.6 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 11.0 / 10.6 ms**
+  - C: 28.3 / 16.4 ms · Rust: 84.7 / 23.1 ms · Go: 26.5 ms · Node.js: 99.4 ms · Erlang: 174.4 ms · Python: 379.1 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 56.4 / 46.6 ms**
+  - C: 227.1 / 77.9 ms · Rust: 599.4 / 164.0 ms · Go: 90.0 ms · Node.js: 264.6 ms · Erlang: 482.0 ms · Python: 1,198.4 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 45.1 ms** *(1-shot 64.6 ms)*
+  - C: 727.4 / 725.3 ms · Rust: 3,407.0 / 3,407.3 ms · Go: 7,118.6 ms · Node.js: 50.6 ms · Erlang: 309.6 ms · Python: 155.5 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 524 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
-- **Code Tokens / LOC / Binary:** **Alien 13.0k tok / 1,254 LOC / 307–315 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
-  - C: 22.5k tok / 2,558 LOC / 69 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
+- **Code Tokens / LOC / Binary:** **Alien 13.0k tok / 1,254 LOC / 302–315 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
+  - C: 22.5k tok / 2,558 LOC / 66 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <sup>1</sup> *`live-codegen` measures dynamic-codegen latency rather than AOT compiler throughput: Alien uses its W^X JIT, Erlang `compile:forms`, Node `new Function`, Python `exec`, and C/Rust/Go fork external compilers.*
