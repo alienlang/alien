@@ -293,8 +293,8 @@
   '(
     (parse-s "rt_fbip_reverse" ((lst val)) (val) (attrs noguard)
       "(routine \"rt_fbip_reverse\" ((lst val)) -> (val) (attrs noguard) ($x9 (c0 (val->i64 lst))
-      ($x12 (and (- c0 1) 7) (ret (nil))) ($x16 (== (tc-load sandbox) 2) \"rt_b_reverse\" lst) ($x9
-      (c1 (val->i64 (load val (i64->ptr c0) 15))) ($x14 (== c1 7) lst) ($x8
+      ($x12 (and (- c0 1) 7) (ret (nil))) ($x9
+      (c1 (val->i64 (load val (i64->ptr c0) 15))) ($x14 (== c1 7) lst) ($x16 (== (tc-load sandbox) 2) \"rt_b_reverse\" lst) ($x8
       (ns (tc-load nursery-start) ne (tc-load nursery-end) ab (tc-load arena-base) lo (select (u<= ab ns) ns ab))
       ($x16 (u>= lo ne) \"rt_w1s_rev_copy\" lst (nil)) ($x9 (lo1 (+ lo 1) span (- ne lo))
       ($x16 (u>= (- c0 lo1) span) \"rt_w1s_rev_copy\" lst (nil)) (store ptr (i64->ptr c0) 15 (i64->ptr 7))

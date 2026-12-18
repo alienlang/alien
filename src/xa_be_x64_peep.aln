@@ -669,7 +669,7 @@
 (def xa-be-x64-peep-rt-sv-p (lbl)
   (and (stringp lbl) (fx>= (len lbl) 6)
        (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
-       (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str ")))
+       (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_sym_raw rt_str_range_to_str ")))
 
 ;; Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
 (def- xa-be-x64-peep-fold-leasib-load (ins ins1)
@@ -1833,17 +1833,112 @@
            (cons (list fwd ins) (cdr r1))))
         (t nil)))))
 
-;; Rules (25), (26), (27), (28), (29), & (30) helper:
+;; Find the first caller-saved scratch GPR in `cands` (excluding `r`) that is dead along both `rest` and `tl`.
+(def- xa-be-x64-pp-find-dead-reg (cands (r i64) rest tl lt-m no-mv-ret-p)
+  (cond
+    ((null cands) -1)
+    ((and (not (fx= (car cands) r))
+          (xa-be-x64-pp-r2-dead-sr-p (car cands) rest lt-m no-mv-ret-p 16)
+          (xa-be-x64-pp-r2-dead-sr-p (car cands) tl lt-m no-mv-ret-p 16))
+     (car cands))
+    (t (xa-be-x64-pp-find-dead-reg (cdr cands) r rest tl lt-m no-mv-ret-p))))
+
+;; Rule (31) helper: signed range-check fusion `(10 r lo); (5|6 "l" L_out); (10 r hi); (5|6 "g" L_out)` ->
+;; `(14 t r -lo); (10 t hi-lo); (5 "a" L_out)` (and `(5|6 "l" L_out); (10 r hi); (5|6 "le" L_in); (0 L_out)` ->
+;; `(14 t r -lo); (10 t hi-lo); (5 "be" L_in)`) using any dead caller-saved scratch reg `t` when RFLAGS are dead.
+(def- xa-be-x64-pp-try-range-fold (ins r1 lt-m ref-m no-mv-ret-p)
+  (let ((r (nth 1 ins)) (lo (nth 2 ins)))
+    (if (or (fx= r 4) (fx= r 5) (fx= r 12) (fx= r 13)
+            (not (numberp lo)) (f64p lo) (< lo -2147483647) (> lo 2147483647)
+            (not (pairp r1)) (not (pairp (cdr r1)))) nil
+      (let* ((j1 (nth 0 r1)) (o1 (car j1))
+             (r2a (cdr r1))
+             (r2 (if (and (pairp r2a) (fx= (car (car r2a)) 0) (xa-be-x64-peep-local-lbl-p (nth 1 (car r2a)))
+                          (not (null ref-m)) (not (has ref-m (nth 1 (car r2a)))))
+                   (cdr r2a) r2a)))
+        (if (or (not (pairp r2)) (not (pairp (cdr r2)))) nil
+          (let* ((c2 (nth 0 r2)) (j2 (nth 1 r2)) (rest (cddr r2)) (o2 (car c2)) (o3 (car j2)))
+            (if (not (and (or (fx= o1 5) (fx= o1 6)) (equal (nth 1 j1) "l") (xa-be-x64-peep-local-lbl-p (nth 2 j1))
+                          (fx= o2 10) (fx= (nth 1 c2) r) (numberp (nth 2 c2)) (not (f64p (nth 2 c2)))
+                          (or (fx= o3 5) (fx= o3 6)) (xa-be-x64-peep-local-lbl-p (nth 2 j2)))) nil
+              (let* ((hi (nth 2 c2)) (span (- hi lo)) (lout (nth 2 j1)) (l2 (nth 2 j2)) (cc2 (nth 1 j2))
+                     (pat-a (and (equal cc2 "g") (equal l2 lout)))
+                     (pat-b (and (equal cc2 "le") (pairp rest) (fx= (car (car rest)) 0) (equal (nth 1 (car rest)) lout)))
+                     (tl (if (or pat-a pat-b) (get lt-m l2) nil)))
+                (if (not (and (or pat-a pat-b) (>= span 0) (<= span 2147483647) (not (null tl))
+                              (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))) nil
+                  (let ((ncc (if pat-a "a" "be"))
+                        (tmp (if (fx= lo 0) r (xa-be-x64-pp-find-dead-reg '(11 9 10) r rest tl lt-m no-mv-ret-p))))
+                    (cond
+                      ((fx< tmp 0) nil)
+                      ((fx= lo 0) (cons (list (list 5 ncc l2) (list 10 r hi)) rest))
+                      (t (cons (list (list 5 ncc l2) (list 10 tmp span) (list 14 tmp r (- 0 lo))) rest)))))))))))))
+
+;; Rule (32) helper: scan up to `left` pure non-branching insns after `(1 rc r); (31 rc m); (10 rc k); (5|6 "ne" _)`
+;; (tracking a copy `r2` of `r`) for a redundant `(1 rc2 r|r2); (31 rc2 m); (10 rc2 k); (5|6 "e" L_yes)` -> `(7 L_yes)`.
+(def- xa-be-x64-pp-dup-tag-scan (xs (r i64) (r2 i64) mask k (left i64) lt-m no-mv-ret-p acc)
+  (if (or (null xs) (fx<= left 0))
+    nil
+    (let* ((i0 (car xs))
+           (o0 (car i0)))
+      (cond
+        ((and (fx= o0 1) (or (fx= (nth 2 i0) r) (and (fx>= r2 0) (fx= (nth 2 i0) r2)))
+              (pairp (cdr xs)) (pairp (cddr xs)) (pairp (cdr (cddr xs)))
+              (let* ((i1 (nth 1 xs)) (i2 (nth 2 xs)) (i3 (nth 3 xs)) (rc2 (nth 1 i0)))
+                (and (fx= (car i1) 31) (fx= (nth 1 i1) rc2) (equal (nth 2 i1) mask)
+                     (fx= (car i2) 10) (fx= (nth 1 i2) rc2) (equal (nth 2 i2) k)
+                     (or (fx= (car i3) 5) (fx= (car i3) 6)) (equal (nth 1 i3) "e")
+                     (xa-be-x64-peep-local-lbl-p (nth 2 i3))
+                     (let ((tl (get lt-m (nth 2 i3))))
+                       (and (not (null tl))
+                            (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16)
+                            (xa-be-x64-pp-r2-dead-sr-p rc2 tl lt-m no-mv-ret-p 32))))))
+         (cons (cons (list 7 (nth 2 (nth 3 xs))) acc) (cdr (cdr (cddr xs)))))
+        ((and (fx= o0 1) (not (fx= (nth 1 i0) r)) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5)))
+         (xa-be-x64-pp-dup-tag-scan (cdr xs)
+           r
+           (cond
+             ((fx= (nth 2 i0) r) (nth 1 i0))
+             ((fx= (nth 1 i0) r2) -1)
+             (t r2))
+           mask
+           k
+           (fx- left 1)
+           lt-m
+           no-mv-ret-p
+           (cons i0 acc)))
+        ((and (or (fx= o0 11) (fx= o0 12) (fx= o0 14) (fx= o0 4) (fx= o0 56))
+              (not (fx= (nth 1 i0) r)) (not (fx= (nth 1 i0) r2)) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5)))
+         (xa-be-x64-pp-dup-tag-scan (cdr xs) r r2 mask k (fx- left 1) lt-m no-mv-ret-p (cons i0 acc)))
+        (t nil)))))
+
+;; Rule (32): eliminate redundant tag re-check `(1 rc2 r|r2); (31 rc2 m); (10 rc2 k); (5|6 "e" L)` on fallthrough.
+(def- xa-be-x64-pp-try-dup-tag (ins r1 lt-m no-mv-ret-p)
+  (let ((rc (nth 1 ins)) (r (nth 2 ins)))
+    (if (or (fx= rc r) (fx= r 4) (fx= r 5) (not (pairp r1)) (not (pairp (cdr r1))) (not (pairp (cddr r1)))) nil
+      (let* ((i1 (nth 0 r1)) (i2 (nth 1 r1)) (i3 (nth 2 r1)))
+        (if (not (and (fx= (car i1) 31) (fx= (nth 1 i1) rc) (equal (nth 2 i1) 7)
+                      (fx= (car i2) 10) (fx= (nth 1 i2) rc) (numberp (nth 2 i2))
+                      (or (fx= (car i3) 5) (fx= (car i3) 6)) (equal (nth 1 i3) "ne"))) nil
+          (xa-be-x64-pp-dup-tag-scan (cdr (cddr r1)) r -1 (nth 2 i1) (nth 2 i2) 4 lt-m no-mv-ret-p
+            (list i3 i2 i1 ins)))))))
+
+;; Rules (25), (26), (27), (28), (29), (30), (31), & (32) helper:
 ;;   (25) Fold self-compare dead branch `(22 r r) (5|6 cc L)`.
 ;;   (26) Invert loop-backedge branch `(5|6 cc L_out) (7|8 L_back)` to favor inner backward loop edge.
 ;;   (27) Fold `(4 d k1); cmp(10|22|28 a b); (4 t k2); (76 cc d t)` where `{k1,k2}=={0,1}`, `cmp` does not touch `d`,
 ;;        and `t` & flags are dead after `cmovcc` -> `cmp; (140 cc' d); (141 d)` (`setcc` + `movzx`, freeing `t`!).
 ;;   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
-(def- xa-be-x64-pp-try-r25-26 (ins (op i64) r1 lt-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
+;;   (31) Signed range-check fusion `(10 r lo); (5 "l" L); (10 r hi); (5 "g"|"le" ...)` -> `lea/cmp/ja|jbe`.
+;;   (32) Redundant tag re-check elimination on fallthrough `(1 rc r) (31 rc m) (10 rc k) (5 "ne" _) ...`.
+(def- xa-be-x64-pp-try-r25-26 (ins (op i64) r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (cond
+    ((fx= op 10) (xa-be-x64-pp-try-range-fold ins r1 lt-m ref-m no-mv-ret-p))
     ((and (or (fx= op 43) (fx= op 136)) (not (null st32-m)) (not (eq st32-m 'has-vol)))
      (xa-be-x64-pp-try-st32-fwd ins op r1 lt-m no-mv-ret-p))
-    ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 31)) (xa-be-x64-pp-try-bt-mask ins r1 lt-m no-mv-ret-p))
+    ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 31))
+     (let ((dt (xa-be-x64-pp-try-dup-tag ins r1 lt-m no-mv-ret-p)))
+       (if (not (null dt)) dt (xa-be-x64-pp-try-bt-mask ins r1 lt-m no-mv-ret-p))))
     ((and (fx= op 1) (pairp r1)
           (let ((o1 (car (car r1)))) (or (fx= o1 10) (fx= o1 22) (fx= o1 28) (fx= o1 43) (fx= o1 136))))
      (xa-be-x64-pp-try-mov-st-cmp ins r1 lt-m no-mv-ret-p))
@@ -1994,9 +2089,9 @@
 (def- xa-be-x64-pp-try-r2-ex3 (ins r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (let ((op (car ins)))
     (case op
-      ((4 22 43 136) (xa-be-x64-pp-try-r25-26 ins op r1 lt-m st32-m lpos-m cur-i no-mv-ret-p))
+      ((4 10 22 43 136) (xa-be-x64-pp-try-r25-26 ins op r1 lt-m ref-m st32-m lpos-m cur-i no-mv-ret-p))
       ((5 6)
-        (let ((m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m st32-m lpos-m cur-i no-mv-ret-p)))
+        (let ((m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m ref-m st32-m lpos-m cur-i no-mv-ret-p)))
           (cond
             ((not (null m25)) m25)
             ((and (xa-be-x64-invertible-cc-p (nth 1 ins))
@@ -2008,7 +2103,7 @@
                (cons (list (list 5 (xa-be-x64-invert-cc (nth 1 ins)) (nth 1 (car r1s)))) (cdr r1s))))
             (t nil))))
       (1
-       (let ((m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m st32-m lpos-m cur-i no-mv-ret-p)))
+       (let ((m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m ref-m st32-m lpos-m cur-i no-mv-ret-p)))
          (cond
            ((not (null m25)) m25)
            ((and (not (fx= (nth 1 ins) (nth 2 ins)))
@@ -2125,8 +2220,11 @@
                   (and (numberp k) (fx>= k 1) (fx<= k (if (or (fx= op 285) (fx= op 286)) 31 63)))))))
      t)
     ((let ((op (car (car xs)))) (or (fx= op 7) (fx= op 8)))
-     (let ((tl (if (null lt-m) nil (get lt-m (nth 1 (car xs))))))
-       (if (null tl) nil (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m (fx- fuel 1)))))
+     (let* ((lbl (nth 1 (car xs))) (tl (if (null lt-m) nil (get lt-m lbl))))
+       (cond
+         ((not (null tl)) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m (fx- fuel 1)))
+         ((and (stringp lbl) (not (xa-be-x64-peep-local-lbl-p lbl))) t)
+         (t nil))))
     ((let ((op (car (car xs))))
        ;; Pure non-flag-reading ops (including shifts 34/35/36/285/286 and imul 37/77/283/284 which write but never read RFLAGS).
        (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 14) (fx= op 19) (fx= op 34) (fx= op 35)
@@ -2147,6 +2245,15 @@
   (and (stringp nm) (fx>= (len nm) 9) (string-eq-at nm 0 "rt_")
        (xa-set-has nm
          " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err ")))
+
+;; True when external target `tgt` does not read `%r11` on entry (matches `xa-be-x64-ext-kills-r11-p` + `rt_sb_longjmp`).
+(def- xa-be-x64-pp-ext-kills-r11-p (tgt)
+  (and (stringp tgt) (not (xa-be-x64-peep-local-lbl-p tgt))
+       (not (equal tgt "rt_sb_longjmp")) (not (equal tgt "rt_tail_guard"))
+       (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11"))
+       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+           (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
+           (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
 
 ;; Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).
 (def- xa-be-x64-pp-r2-dead-wl ((r i64) xs wl seen lt-m single-ret-p (fuel i64))
@@ -2185,7 +2292,14 @@
             (if (has seen lbl)
               (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1)))
               (let ((t1 (get lt-m lbl)))
-                (if (null t1) nil (xa-be-x64-pp-r2-dead-wl r t1 wl (put seen lbl t) lt-m single-ret-p (fx- fuel 1)))))))
+                (cond
+                  ((not (null t1)) (xa-be-x64-pp-r2-dead-wl r t1 wl (put seen lbl t) lt-m single-ret-p (fx- fuel 1)))
+                  ((and (xa-be-x64-pp-ext-kills-r11-p lbl)
+                        (or (fx= r 11)
+                            (and (or (fx= r 1) (fx= r 8) (fx= r 9) (fx= r 10))
+                                 (let ((ar (xa-be-x64-rt-fixed-arity-1 lbl))) (and (fx>= ar 0) (fx<= ar 3))))))
+                   (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
+                  (t nil))))))
          ((fx= op 0)
           (let ((lbl (nth 1 ins)))
             (if (has seen lbl)
@@ -2204,7 +2318,10 @@
               (xa-be-x64-pp-r2-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1))
               (let ((t1 (get lt-m lbl)))
                 (if (null t1) nil (xa-be-x64-pp-r2-dead-wl r (cdr xs) (cons t1 wl) (put seen lbl t) lt-m single-ret-p (fx- fuel 1)))))))
-         ((and (fx= op 9) (fx= r 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 4) (string-eq-at (nth 1 ins) 0 "xfn_"))
+         ((and (fx= op 9) (stringp (nth 1 ins))
+               (or (and (fx= r 11) (xa-be-x64-pp-ext-kills-r11-p (nth 1 ins)))
+                   (and (or (fx= r 9) (fx= r 10)) (equal (nth 1 ins) "rt_prim_oob"))
+                   (and (fx= r 0) (fx>= (len (nth 1 ins)) 4) (string-eq-at (nth 1 ins) 0 "xfn_"))))
           (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
          ((or (fx= op 5) (fx= op 6) (fx= op 9)) nil)
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))

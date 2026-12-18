@@ -468,8 +468,8 @@
            (if (and (fx= (car p) 3) (fx= (nth 1 p) 5) (fx= (nth 2 p) off)) (nth 3 p) nil)))
         (t nil)))))
 
-;; Collect, per local label, the list of predecessor facts for jumps (`r`, or 'bad), and mark labels whose address
-;; escapes (RIP-relative use or data reference) as 'bad.
+;; Collect, per local label, the list of predecessor facts for jumps (`(cons op r)` or 'bad), and mark labels whose
+;; address escapes (RIP-relative use or data reference) as 'bad.
 (def- xa-be-x64-jrf-preds (iv i n lbl-pos (m !map)) -> map
   (if (fx>= i n)
     m
@@ -487,33 +487,88 @@
                (off (if (and (pairp ld) (fx= (car ld) 2) (fx= (nth 2 ld) 5)) (nth 3 ld) nil))
                (f (cond
                     ((null off) 'bad)
-                    ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)) (xa-be-x64-jrf-fact iv (fx- i 1) off))
+                    ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
+                     (let ((r (xa-be-x64-jrf-fact iv (fx- i 1) off)))
+                       (if (null r) 'bad
+                         (let* ((p (vec-ref iv (fx- i 1)))
+                                (adj (and (fx= op 7) (fx= (car p) 3) (fx= (nth 1 p) 5) (fx= (nth 2 p) off))))
+                           (list r adj i)))))
                     (t 'bad)))
                (old (get m l)))
-          (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-pos (put m l (cons (if (null f) 'bad f) (if (null old) nil old)))))))))
+          (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-pos (put m l (cons f (if (null old) nil old)))))))))
 
-;; True when every element of `fs` is the register `r`.
+;; True when every element of `fs` equals `r`.
 (def xa-be-x64-jrf-all-p (fs r) (cond ((null fs) t) ((equal (car fs) r) (xa-be-x64-jrf-all-p (cdr fs) r)) (t nil)))
 
-;; Rewrite pass: for each label run starting a reload `(2 d 5 off)`, forward the agreed register when the fall-through
-;; predecessor (if any) and every jump predecessor store the same register to the slot.
-(def- xa-be-x64-jrf-rw (iv i n pm acc)
+;; True when every jump-fact entry `(r adj idx)` in `fs` agrees on register `r`.
+(def- xa-be-x64-jrf-all-reg-p (fs r) (cond ((null fs) t) ((equal (car (car fs)) r) (xa-be-x64-jrf-all-reg-p (cdr fs) r)) (t nil)))
+
+;; True when every jump predecessor in `fs` is an adjacent unconditional `mov [rbp+off], r; jmp L` with safe GPR `r`.
+(def- xa-be-x64-jrf-r11-ok-p (fs)
+  (cond
+    ((null fs) t)
+    ((let ((e (car fs)))
+       (and (nth 1 e) (let ((r (car e))) (and (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 11))))))
+     (xa-be-x64-jrf-r11-ok-p (cdr fs)))
+    (t nil)))
+
+;; Record `(jmp-idx -> (1 11 r))` insertions for multi-reg `%r11` join-reload forwarding.
+(def- xa-be-x64-jrf-add-ins (fs ins-m)
+  (if (null fs) ins-m
+    (let ((e (car fs)))
+      (xa-be-x64-jrf-add-ins (cdr fs) (put ins-m (nth 2 e) (list 1 11 (car e)))))))
+
+;; Plan multi-reg `%r11` join-reload forwarding: collect `(cons drop-reload-set ins-before-map)` for joins whose
+;; first instruction is `(2 11 5 off)` and every predecessor directly stores a safe GPR to `[rbp+off]`.
+(def- xa-be-x64-jrf-plan-r11 (iv i n pm drop-m ins-m)
   (if (fx>= i n)
-    (reverse acc)
+    (cons drop-m ins-m)
     (let ((ins (vec-ref iv i)))
-      (if (and (fx= (car ins) 2) (fx= (nth 2 ins) 5) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 0))
+      (if (and (fx= (car ins) 2) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 5) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 0))
         (let* ((ls (xa-be-x64-jrf-run-lbls iv (fx- i 1) nil))
                (lstart (fx- i (xa-list-len ls)))
                (prev (if (fx> lstart 0) (vec-ref iv (fx- lstart 1)) nil))
                (falls (and (pairp prev) (not (xa-be-x64-jrf-term-p prev))))
-               (ff (if falls (xa-be-x64-jrf-fact iv (fx- lstart 1) (nth 3 ins)) nil))
-               (jf (xa-be-x64-jrf-label-facts ls pm nil))
-               (r (cond ((eq jf 'bad) nil) (falls ff) ((pairp jf) (car jf)) (t nil))))
-          (if (and (not (null r)) (not (eq jf 'bad)) (xa-be-x64-jrf-all-p jf r)
-                   (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 11)))
-            (xa-be-x64-jrf-rw iv (fx+ i 1) n pm (if (fx= r (nth 1 ins)) acc (cons (list 1 (nth 1 ins) r) acc)))
-            (xa-be-x64-jrf-rw iv (fx+ i 1) n pm (cons ins acc))))
-        (xa-be-x64-jrf-rw iv (fx+ i 1) n pm (cons ins acc))))))
+               (off (nth 3 ins))
+               (f-ok (or (not falls)
+                         (and (fx= (car prev) 3) (fx= (nth 1 prev) 5) (fx= (nth 2 prev) off)
+                              (let ((rf (nth 3 prev))) (and (not (fx= rf 4)) (not (fx= rf 5)) (not (fx= rf 11)))))))
+               (jf (xa-be-x64-jrf-label-facts ls pm nil)))
+          (if (and f-ok (not (eq jf 'bad)) (or falls (pairp jf)) (xa-be-x64-jrf-r11-ok-p jf)
+                   (not (and falls (has ins-m lstart)))
+                   (xa-be-x64-jrf-none-in-p jf ins-m))
+            (let* ((m1 (xa-be-x64-jrf-add-ins jf ins-m))
+                   (m2 (if falls (put m1 lstart (list 1 11 (nth 3 prev))) m1)))
+              (xa-be-x64-jrf-plan-r11 iv (fx+ i 1) n pm (put drop-m i t) m2))
+            (xa-be-x64-jrf-plan-r11 iv (fx+ i 1) n pm drop-m ins-m)))
+        (xa-be-x64-jrf-plan-r11 iv (fx+ i 1) n pm drop-m ins-m)))))
+
+;; True when no jump index in `fs` already has a pending insertion in `ins-m`.
+(def- xa-be-x64-jrf-none-in-p (fs ins-m)
+  (cond ((null fs) t) ((has ins-m (nth 2 (car fs))) nil) (t (xa-be-x64-jrf-none-in-p (cdr fs) ins-m))))
+
+;; Rewrite pass: apply uniform-reg forwarding and planned multi-reg `%r11` join-reload forwarding.
+(def- xa-be-x64-jrf-rw (iv i n pm drop-m ins-m acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((ins (vec-ref iv i))
+           (acc0 (if (has ins-m i) (cons (get ins-m i) acc) acc)))
+      (cond
+        ((has drop-m i)
+         (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m acc0))
+        ((and (fx= (car ins) 2) (fx= (nth 2 ins) 5) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 0))
+         (let* ((ls (xa-be-x64-jrf-run-lbls iv (fx- i 1) nil))
+                (lstart (fx- i (xa-list-len ls)))
+                (prev (if (fx> lstart 0) (vec-ref iv (fx- lstart 1)) nil))
+                (falls (and (pairp prev) (not (xa-be-x64-jrf-term-p prev))))
+                (ff (if falls (xa-be-x64-jrf-fact iv (fx- lstart 1) (nth 3 ins)) nil))
+                (jf (xa-be-x64-jrf-label-facts ls pm nil))
+                (r (cond ((eq jf 'bad) nil) (falls ff) ((pairp jf) (car (car jf))) (t nil))))
+           (if (and (not (null r)) (not (eq jf 'bad)) (xa-be-x64-jrf-all-reg-p jf r)
+                    (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 11)))
+             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (if (fx= r (nth 1 ins)) acc0 (cons (list 1 (nth 1 ins) r) acc0)))
+             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (cons ins acc0)))))
+        (t (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (cons ins acc0)))))))
 
 ;; Labels of the run of consecutive label instructions ending at index `j` (scanning backwards).
 (def- xa-be-x64-jrf-run-lbls (iv j acc)
@@ -546,8 +601,89 @@
   (let* ((iv (xa-air-list-to-vec ir))
          (n (vec-len iv))
          (lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map)))
-         (pm (xa-be-x64-jrf-preds iv 0 n lbl-pos (map))))
-    (xa-be-x64-jrf-rw iv 0 n pm nil)))
+         (pm (xa-be-x64-jrf-preds iv 0 n lbl-pos (map)))
+         (plan (xa-be-x64-jrf-plan-r11 iv 0 n pm (map) (map))))
+    (xa-be-x64-jrf-rw iv 0 n pm (car plan) (cdr plan) nil)))
+
+;; Entry-invariant spill-alias forwarding: when a raw non-GC frame slot `dst` (`< gc-floor`) is only ever written
+;; by `(2 r 5 src); (3 5 dst r)` from a slot `src` written once in the entry block and never overwritten, rewrite all
+;; `(2 d 5 dst)` loads to `src` and drop the redundant `(3 5 dst r)` copies.
+(def- xa-be-x64-isa-scan (xs prev in-ent seen-lbl gc-floor ew tw am bad-r)
+  (if (null xs)
+    (list ew tw am bad-r)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (seen1 (or seen-lbl (fx= op 0)))
+           (in1 (and in-ent
+                     (not (and seen-lbl (fx= op 0)))
+                     (not (or (and (fx= op 5) (not (equal (nth 2 ins) "rt_sb_stack_err")))
+                              (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 59) (fx= op 60))))))
+      (case op
+        (3
+         (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8))
+           (let* ((off (nth 2 ins))
+                  (r (nth 3 ins))
+                  (ew1 (if in1 (put ew off (fx+ (if (has ew off) (get ew off) 0) 1)) ew))
+                  (tw1 (put tw off (if (and (has tw off) (eq (get tw off) 'bad)) 'bad
+                                     (fx+ (if (has tw off) (get tw off) 0) 1))))
+                  (src (if (and (fx< off gc-floor) (pairp prev) (fx= (car prev) 2) (fx= (nth 1 prev) r)
+                                (fx= (nth 2 prev) 5) (fx< (nth 3 prev) -8) (not (fx= (nth 3 prev) off)))
+                         (nth 3 prev) 'bad))
+                  (am1 (if (not (fx< off gc-floor)) am
+                         (let ((old (if (has am off) (get am off) nil)))
+                           (put am off (cond ((eq src 'bad) 'bad) ((null old) src) ((equal old src) src) (t 'bad)))))))
+             (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew1 tw1 am1 bad-r))
+           (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        (2 (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r))
+        ((142 39 136 144 96 115)
+         (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+           (let ((boff (fxand (nth 2 ins) -8)))
+             (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew (put tw boff 'bad) (put am boff 'bad) (put bad-r boff t)))
+           (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        ((38 135 143 245 261 95 114)
+         (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
+           (let ((boff (fxand (nth 3 ins) -8)))
+             (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew (put tw boff 'bad) (put am boff 'bad) (put bad-r boff t)))
+           (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        ((81 97 111 126 134 171 294 309 342 344 373 106 121 127 291 306 326 339 14 288 40 42 44 187 196 197 120 246 247)
+         (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        ((98 151 107 122 128 292 307 327 340 41 43 45 188 190 248 72 73 74)
+         (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        ((148 210 287)
+         (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        (211
+         (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
+        (else (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r))))))
+
+;; Filter `am` down to raw slots whose unaliased `src` is written once in entry and never overwritten or non-qword accessed.
+(def- xa-be-x64-isa-valid (ks am ew tw bad-r vm)
+  (if (null ks) vm
+    (let* ((dst (car ks)) (src (get am dst)))
+      (xa-be-x64-isa-valid (cdr ks) am ew tw bad-r
+        (if (and (numberp src) (not (numberp (get am src))) (not (has bad-r dst)) (not (has bad-r src))
+                 (equal (get ew src) 1) (equal (get tw src) 1))
+          (put vm dst src) vm)))))
+
+;; Rewrite loads of aliased raw slots to their invariant source slot and drop redundant slot-to-slot stores.
+(def- xa-be-x64-isa-rw (xs vm acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (has vm (nth 2 ins))) (xa-be-x64-isa-rw (cdr xs) vm acc))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has vm (nth 3 ins)))
+         (xa-be-x64-isa-rw (cdr xs) vm (cons (list 2 (nth 1 ins) 5 (get vm (nth 3 ins))) acc)))
+        (t (xa-be-x64-isa-rw (cdr xs) vm (cons ins acc)))))))
+
+;; Run entry-invariant spill-alias forwarding over a counted non-escaping function's IR.
+(def xa-be-x64-inv-slot-alias (ir fr)
+  (if (or (null ir) (xa-be-x64-fr-frameless-p fr) (not (xa-be-x64-fr-counted-p fr))
+          (fx<= (xa-be-x64-fr-raw-sub fr) 0) (fx< (xa-be-x64-fr-alloca-base fr) 0)) ir
+    (let ((sc (xa-be-x64-isa-scan ir nil t nil (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr))) (map) (map) (map) (map))))
+      (if (eq sc 'bail) ir
+        (let* ((am (nth 2 sc))
+               (vm (if (fx= (map-len am) 0) (map)
+                     (xa-be-x64-isa-valid (map-keys am) am (nth 0 sc) (nth 1 sc) (nth 3 sc) (map)))))
+          (if (fx= (map-len vm) 0) ir (xa-be-x64-isa-rw ir vm nil)))))))
 
 ;; Runtime tail-call conversion: `call rt_X; [mov gs:[224], 0]; <restore rbx/r14/r15>; mov rsp, rbp; pop rbp; ret`
 ;; becomes `<restores>; mov rsp, rbp; pop rbp; jmp rt_X` for single-value runtime helpers that return with the MV
@@ -618,8 +754,8 @@
 ;; than the teardown `mov rsp, rbp`, or rbp stored to memory or thread context.
 (def xa-be-x64-sh-rbp-escape-p (ins)
   (case (car ins)
-    (14 (fx= (nth 2 ins) 5))
-    (148 (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
+    ((14 288) (fx= (nth 2 ins) 5))
+    ((148 287) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
     ((3 39 41 43 45 188 190 248 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
     ((17 56 71 79 259 343 372) (fx= (nth 2 ins) 5))
@@ -632,7 +768,13 @@
   (if (or (null ir) has-fp-get-p (null cmod-out) (xa-cmod-sandbox-p cmod-out))
     ir
     (let* ((pf (xa-be-x64-steady-prescan ir nil nil nil 0))
-           (ir1 (if (and (fx= (fxand pf 1) 1) (fx= (fxand pf 4) 0)) (xa-be-x64-stub-hoist-run ir call-arity-m safe-min) ir)))
+           (ir0 (if (and (fx= (fxand pf 1) 1) (fx= (fxand pf 4) 0))
+                  (xa-be-x64-stub-hoist-run ir call-arity-m safe-min)
+                  (xa-be-x64-join-reload-fwd ir)))
+           (ir1 (if (and (xa-cmod-o2-p cmod-out) (fx= (fxand pf 8) 0)
+                         (not (and (pairp (car ir0)) (fx= (car (car ir0)) 0) (stringp (nth 1 (car ir0)))
+                                   (fx>= (len (nth 1 (car ir0))) 3) (string-eq-at (nth 1 (car ir0)) 0 "rt_"))))
+                  (xa-be-x64-inv-slot-alias ir0 fr) ir0)))
       (if (and (fx= (fxand pf 2) 2) (fx= (fxand pf 8) 0) (not (fx< (xa-be-x64-fr-alloca-base fr) 0))
                (xa-be-x64-rt-tailcall-any-p ir1))
         (xa-be-x64-rt-tailcall ir1 nil)
@@ -1322,7 +1464,9 @@
          (sw-res (if (or isr-p leaf-cabi-p) ccw-res
                    (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res))))
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep))))
-         (ir-dead0 (xa-be-x64-drop-dead-blks (car fx-res) nil))
+         (ir-zcw (if (or isr-p leaf-cabi-p rt-p (not (xa-cmod-o2-p cmod1))) (car fx-res)
+                   (xa-be-x64-zero-cs-call-wrap (car fx-res) air-l-fn fr clo-self-vids has-sw has-fp-get has-eh mv-ret-p (cdr fx-res))))
+         (ir-dead0 (xa-be-x64-drop-dead-blks ir-zcw nil))
          (ir-dead (if (or isr-p leaf-cabi-p) ir-dead0 (xa-be-x64-guard-sink ir-dead0 (cdr fx-res))))
          (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
