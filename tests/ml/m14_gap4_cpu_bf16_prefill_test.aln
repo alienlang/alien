@@ -204,6 +204,40 @@
                      (if (fx< m 2) (f64= (car d) 0.0) (f64< (cdr d) 1.0e-3)))
         (free-all! sess (cdr pk))))))
 
+;; True when every element of b equals the same-index element of a (a may be longer).
+(def- prefix-equal-p ((a f32-vec) (b f32-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i (f32-vec-len b)) t)
+    ((fx>= i (f32-vec-len a)) nil)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (prefix-equal-p a b (fx+ i 1)))
+    (t nil)))
+
+;; Packed q8_0 rows are one FMA chain per output, so a row's bits cannot depend on how many rows share the
+;; product: rows 0..1 of an m-row product must equal the 2-row product exactly, across a K block edge and a ragged N tail.
+(def- check-q80-rows! ((sess rt/RtSession) (m i64) (n i64) (k i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (assert-ok "up a" (rt/rt-upload-f32 sess (det-vec (fx* m k) seed 1.0))))
+         (h2 (assert-ok "up a2" (rt/rt-upload-f32 sess (det-vec (fx* 2 k) seed 1.0))))
+         (hw (assert-ok "up w" (rt/rt-upload-f32 sess (det-vec (fx* n k) (fx+ seed 3) 0.05))))
+         (q8 (assert-ok "q8 pack" (rt/rt-batch-run sess nil (list 0 1)
+                                    (list (cat "QUANT_PACK_W q8_0 " (href hw) " " (str n) " " (str k) " 0")
+                                          (cat "QUANT_PACK_S q8_0 " (href hw) " " (str n) " " (str k) " 0")))))
+         (tail (cat " " (href (car q8)) " " (href (cadr q8)) " "))
+         (opm (cat "QGEMM q8_0 " (href ha) tail (str m) " " (str n) " " (str k)))
+         (op2 (cat "QGEMM q8_0 " (href h2) tail "2 " (str n) " " (str k)))
+         (ref (run-dl! sess opm))
+         (pk (rt/rt-batch-run sess nil (list 0) (list (wpack-op "q8_0" (car q8) (cadr q8) n k))))
+         (ok (and (pairp pk) (eq (car pk) 'ok))))
+    (if (not ok) (assert-err "q8_0 pack unsupported" pk "ERR_UNSUPPORTED")
+      (let* ((pm (run-dl! sess opm))
+             (p2 (run-dl! sess op2))
+             (d (vec-diff pm ref 1.0e-2 0 0.0 0.0)))
+        (assert-true (cat "q8_0 pack M=" (str m) " N=" (str n) " K=" (str k) " rel=" (str (cdr d)))
+                     (f64< (cdr d) 1.0e-3))
+        (assert-true (cat "q8_0 pack rows independent of M (M=" (str m) " vs 2, N=" (str n) " K=" (str k) ")")
+                     (prefix-equal-p pm p2 0))
+        (free-all! sess (cdr pk))))
+    (free-all! sess (list ha h2 hw (car q8) (cadr q8)))))
+
 ;; q4_g32: canonical bits below 4 rows, int8-activation VNNI within its rounding bound from 4 rows up.
 (def- check-q4! ((sess rt/RtSession) (ha i64) (hw i64) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((q4 (assert-ok "q4 pack" (rt/rt-batch-run sess nil (list 0 1)
@@ -243,6 +277,8 @@
          (_c (check-q-shape! sess 9 48 130 14))
          (_d (check-q-shape! sess 33 200 256 15))
          (_e (check-q-shape! sess 130 64 64 16))
+         (_r1 (check-q80-rows! sess 13 45 2100 17))
+         (_r2 (check-q80-rows! sess 32 70 4160 18))
          (_x (check-q-errors! sess))
          (_h (assert-handles! "after gate 2" sess 0)))
     (print (if v "  [PASS] Gate 2: q8_vnni packs bit-identical (M = 1..130), q4_g32 / q8_0 packs canonical below 4 / 2 rows and within bound above, errors fail closed"
