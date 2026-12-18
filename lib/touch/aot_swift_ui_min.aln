@@ -4,14 +4,12 @@
 ;;; public Store contract (lazy stateAmst, migrateFromSnapshot, resetStore),
 ;;; and exact SwiftUI layout/RTL/clipping/accessibility parity.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_swift_ui_min
   (import touch.aot_native_features :as nf)
   (import touch.aot_swift_views :as swv)
-  (export emit-swift-noop-ui)
-
-  ;; Emit SwiftUI imports, EffectReceipt, RowViewId, and NativeViewSlot protocol/default matching aot_swift_ui.aln verbatim.
-  (def- swift-noop-types ((app-name str)) -> str
+  (export emit-swift-noop-ui emit-swift-shared-types emit-swift-store-snap emit-swift-validate-vnode)
+  ;; Emit shared SwiftUI imports, native slot protocol/default, EffectReceipt, and RowViewId.
+  (def emit-swift-shared-types ((app-name str) (with-imageio bool)) -> str
     (cat "
 #if canImport(SwiftUI)
 import SwiftUI
@@ -22,7 +20,7 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
-
+" (if with-imageio "#if canImport(ImageIO) && canImport(CoreGraphics)\nimport ImageIO\nimport CoreGraphics\n#endif\n" "") "
 @MainActor
 public protocol " app-name "NativeViewSlot {
   associatedtype Body: View
@@ -57,28 +55,75 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
   }
 }
 "))
-
-  ;; Emit bounded visible+overscan lazy row validator matching prepareListsInArenaOrder + lazyComputeWindow.
-  (def- swift-noop-row-check ((app-name str)) -> str
+  ;; Emit O(N) canonical-parity lazy-list arena preparation types and loop for noop SwiftUI Store.
+  (def- swift-noop-wire-prep ((app-name str)) -> str
     (cat "
-  private func validateBoundedRows(_ ctx: " app-name "Runtime.ExecCtx, _ st: " app-name "Runtime.AlienVal,
-                                   _ lay: " app-name "Runtime.LayNode, _ curVp: " app-name "Runtime.ViewportState,
-                                   _ out: inout [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)]) throws {
-    let vn = lay.vn
-    if vn.kind == 9 {
-      if vn.lazyTotal > 0 && hooks.fnRenderRow == nil {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errNoRowRenderer)
-      }
-      out[vn.listId] = (vn.lazyTotal, vn.lazyItemHQ4, lay.w)
+  private struct _IdentKey: Swift.Hashable {
+    let kind: Swift.UInt8
+    let effKey: Swift.Int64
+    let listId: Swift.UInt32
+  }
+
+  private static func identKey(_ vn: " app-name "Runtime.AlienVNode, _ effKey: Swift.Int64) -> _IdentKey {
+    _IdentKey(kind: vn.kind, effKey: effKey, listId: vn.kind == 9 ? vn.listId : 0)
+  }
+
+  private struct _PreparedList {
+    let w: Swift.Int32
+    let itemH: Swift.Int32
+    let firstIdx: Swift.Int64
+    let clamped: Swift.Int64
+    let maxSc: Swift.Int64
+    let jseq: Swift.UInt32
+    let genBump: Swift.Bool
+    let rows: [" app-name "Runtime.AlienVNode]
+  }
+
+  private static func collectArenaOrder(_ root: " app-name "Runtime.LayNode, _ out: inout [" app-name "Runtime.LayNode]) {
+    var slots: [" app-name "Runtime.LayNode] = [root]
+    func fill(_ node: " app-name "Runtime.LayNode) {
+      let base = slots.count
+      for k in node.kids { slots.append(k) }
+      for i in 0..<node.kids.count { fill(slots[base + i]) }
+    }
+    fill(root); out.append(contentsOf: slots)
+  }
+
+  private func buildWire(_ ctx: " app-name "Runtime.ExecCtx, _ st: " app-name "Runtime.AlienVal,
+                         _ mr: " app-name "Runtime.AlienVNode?, _ curVp: " app-name "Runtime.ViewportState,
+                         _ fullReset: Swift.Bool,
+                         _ out: inout [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)],
+                         _ nextId: inout Swift.UInt32) throws -> " app-name "Runtime.WireTree? {
+    guard let mr = mr else { return nil }
+    let avail = " app-name "Runtime.rootAvailRect(curVp, hooks.profile, 0)
+    let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, curVp.scale)
+    var oldLists: [Swift.UInt32: " app-name "Runtime.WireTree] = [:]
+    if let mw = _snapshot.mainRoot { " app-name "Runtime.collectOldLists(mw, &oldLists) }
+    var arena: [" app-name "Runtime.LayNode] = []
+    Self.collectArenaOrder(lay, &arena)
+    var prepared: [Swift.UInt32: _PreparedList] = [:]
+    for ln in arena where ln.vn.kind == 9 {
+      let vn = ln.vn
       let total = Swift.Int64(vn.lazyTotal)
       let itemH = vn.lazyItemHQ4
-      let vh: Swift.Int64 = lay.h < 0 ? 0 : Swift.Int64(lay.h)
+      let vh: Swift.Int64 = ln.h < 0 ? 0 : Swift.Int64(ln.h)
       let maxSc = Swift.max(0, total * Swift.Int64(itemH) - vh)
-      let eff: Swift.Int64 = vn.jumpSeq > 0 ? Swift.min(Swift.max(vn.jumpTargetQ4, 0), maxSc) : 0
+      let ol = oldLists[vn.listId]
+      let commEff: Swift.Int64 = ol?.scrollY ?? 0
+      let commMaxSc: Swift.Int64 = ol?.maxScroll ?? 0
+      let commJump: Swift.UInt32 = ol?.jumpSeq ?? 0
+      var genBump = false; let eff: Swift.Int64; let jseq: Swift.UInt32
+      if vn.jumpSeq > commJump {
+        eff = Swift.min(Swift.max(vn.jumpTargetQ4, 0), maxSc); jseq = vn.jumpSeq; genBump = true
+      } else { eff = commEff; jseq = commJump }
+      let clamped = Swift.min(Swift.max(eff, 0), maxSc)
+      if !genBump && (clamped < eff || maxSc < commMaxSc) { genBump = true }
+      var firstIdx: Swift.Int64 = 0
+      var endIdx: Swift.Int64 = 0
       if total > 0 && vh > 0 && itemH > 0 {
         let ih = Swift.Int64(itemH)
-        let visFirst = eff / ih
-        let visEnd = Swift.min(total, (eff + vh + ih - 1) / ih)
+        let visFirst = clamped / ih
+        let visEnd = Swift.min(total, (clamped + vh + ih - 1) / ih)
         let span: Swift.Int64 = curVp.scale <= 0 ? 0 : (Swift.Int64(2097152) * 256) / Swift.Int64(curVp.scale)
         let maxRows = Swift.min(Swift.max(span / ih, 0), 256)
         let worst = Swift.min(total, ((vh - 1) / ih) + 2)
@@ -88,27 +133,100 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
         let ov = Swift.Int64(vn.lazyBaseOv)
         let ovTop = Swift.min(ov, Swift.min(visFirst, rem / 2))
         let ovBot = Swift.min(ov, Swift.min(total - visEnd, rem - ovTop))
-        let firstIdx = visFirst - ovTop
-        let endIdx = visEnd + ovBot
-        if let rfn = hooks.fnRenderRow, endIdx > firstIdx {
-          var r = firstIdx
-          while r < endIdx {
-            let off = r - firstIdx
-            if off * ih < 0 || off * ih > 536870911 { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errOverflow) }
-            let rv = try rfn(ctx, st, Swift.Int64(vn.listId), r)
-            guard case .vnodeVal(_) = rv else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
-            let rvt = try " app-name "Runtime.validateViewTree(ctx, rv, true, false)
-            try Self.validateSupportedTree(rvt)
-            if let rmr = rvt.mainRoot { _ = try " app-name "Runtime.layoutRoot(rmr, lay.w, itemH, curVp.scale) }
-            r += 1
+        firstIdx = visFirst - ovTop
+        endIdx = visEnd + ovBot
+      }
+      if vn.lazyTotal > 0 && (!hooks.hasRenderRow || hooks.fnRenderRow == nil) {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errNoRowRenderer)
+      }
+      out[vn.listId] = (vn.lazyTotal, itemH, ln.w)
+      var rows: [" app-name "Runtime.AlienVNode] = []
+      if let rfn = hooks.fnRenderRow, endIdx > firstIdx {
+        rows.reserveCapacity(Swift.Int(endIdx - firstIdx))
+        var r = firstIdx
+        while r < endIdx {
+          let rv = try rfn(ctx, st, Swift.Int64(vn.listId), r)
+          guard case .vnodeVal(let rvn) = rv else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
+          let rvt = try " app-name "Runtime.validateViewTree(ctx, rv, true, false)
+          try Self.validateSupportedTree(rvt)
+          rows.append(rvn)
+          r += 1
+        }
+      }
+      prepared[vn.listId] = _PreparedList(w: ln.w, itemH: itemH, firstIdx: firstIdx, clamped: clamped,
+                                          maxSc: maxSc, jseq: jseq, genBump: genBump, rows: rows)
+    }
+"))
+  ;; Emit O(N) canonical-parity wire tree builder (visible+overscan rows, scroll metadata, persistent wireIds).
+  (def- swift-noop-row-check ((app-name str)) -> str
+    (cat (swift-noop-wire-prep app-name) "    func buildSub(_ node: " app-name "Runtime.LayNode, _ old: " app-name "Runtime.WireTree?,
+                  _ effKey: Swift.Int64, _ allowPrep: Swift.Bool) throws -> " app-name "Runtime.WireTree {
+      let vn = node.vn
+      let matchedOld: " app-name "Runtime.WireTree? = (old != nil && Self.identKey(old!.vnode, old!.effKey) == Self.identKey(vn, effKey)) ? old : nil
+      let wid: Swift.UInt32
+      if !fullReset, let mo = matchedOld { wid = mo.wireId }
+      else {
+        if nextId >= " app-name "Runtime.rolloverLimit { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errEpochExhausted) }
+        wid = nextId; nextId += 1
+      }
+      let oldList = (vn.kind == 9) ? oldLists[vn.listId] : nil
+      var sgen: Swift.UInt32 = fullReset ? 0 : (oldList?.scrollGen ?? 0)
+      var sy: Swift.Int64 = (vn.kind == 9) ? (oldList?.scrollY ?? 0) : (matchedOld?.scrollY ?? 0)
+      var smax: Swift.Int64 = (vn.kind == 9) ? (oldList?.maxScroll ?? 0) : (matchedOld?.maxScroll ?? 0)
+      var sjump: Swift.UInt32 = (vn.kind == 9) ? (oldList?.jumpSeq ?? 0) : (matchedOld?.jumpSeq ?? 0)
+      var kids: [" app-name "Runtime.WireTree] = []; kids.reserveCapacity(node.kids.count)
+      if !fullReset, let mo = matchedOld, !mo.children.isEmpty {
+        var buckets: [_IdentKey: [" app-name "Runtime.WireTree]] = [:]
+        var heads: [_IdentKey: Swift.Int] = [:]
+        buckets.reserveCapacity(mo.children.count)
+        for oc in mo.children { buckets[Self.identKey(oc.vnode, oc.effKey), default: []].append(oc) }
+        for cl in node.kids {
+          let cv = cl.vn; let k = Self.identKey(cv, cv.key); var mk: " app-name "Runtime.WireTree? = nil
+          if let arr = buckets[k] {
+            let h = heads[k] ?? 0
+            if h < arr.count { mk = arr[h]; heads[k] = h + 1 }
+          }
+          kids.append(try buildSub(cl, mk, cv.key, allowPrep))
+        }
+      } else {
+        for cl in node.kids { kids.append(try buildSub(cl, nil, cl.vn.key, allowPrep)) }
+      }
+      var rowKids: [" app-name "Runtime.WireTree] = []
+      if allowPrep && vn.kind == 9, let pl = prepared[vn.listId] {
+        sy = pl.clamped; smax = pl.maxSc; sjump = pl.jseq
+        let bumped = pl.genBump || ((oldList != nil) && (matchedOld == nil))
+        if fullReset { sgen = 0 } else if bumped { sgen += 1 }
+        if !pl.rows.isEmpty {
+          rowKids.reserveCapacity(pl.rows.count)
+          var rBuckets: [_IdentKey: [" app-name "Runtime.WireTree]] = [:]
+          var rHeads: [_IdentKey: Swift.Int] = [:]
+          if !fullReset, let mo = matchedOld, !mo.rowChildren.isEmpty {
+            rBuckets.reserveCapacity(mo.rowChildren.count)
+            for orc in mo.rowChildren { rBuckets[Self.identKey(orc.vnode, orc.effKey), default: []].append(orc) }
+          }
+          let ih = Swift.Int64(pl.itemH)
+          for (off, rvn) in pl.rows.enumerated() {
+            let q = Swift.Int64(off) * ih
+            if q < 0 || q > 536870911 { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errOverflow) }
+            let r = pl.firstIdx + Swift.Int64(off); var mrw: " app-name "Runtime.WireTree? = nil
+            if !rBuckets.isEmpty {
+              let k = Self.identKey(rvn, r)
+              if let arr = rBuckets[k] {
+                let h = rHeads[k] ?? 0
+                if h < arr.count { mrw = arr[h]; rHeads[k] = h + 1 }
+              }
+            }
+            rowKids.append(try buildSub(try " app-name "Runtime.layoutRoot(rvn, pl.w, pl.itemH, curVp.scale), mrw, r, false))
           }
         }
       }
+      return " app-name "Runtime.WireTree(wireId: wid, vnode: vn, effKey: effKey, lastHostRev: 0, scrollGen: sgen,
+                                         lastSampleSeq: 0, scrollY: sy, maxScroll: smax, jumpSeq: sjump,
+                                         children: kids, rowChildren: rowKids)
     }
-    for ch in lay.kids { try validateBoundedRows(ctx, st, ch, curVp, &out) }
+    return try buildSub(lay, fullReset ? nil : _snapshot.mainRoot, mr.key, true)
   }
 "))
-
   ;; Emit public host compatibility APIs (viewport, keyboard, sheet height, effect receipts) for noop Store.
   (def- swift-noop-host-apis ((app-name str)) -> str
     (cat "
@@ -124,9 +242,8 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
 
   public func updateKeyboardBottom(_ kbPt: Swift.Double) {
     guard kbPt.isFinite && kbPt >= 0 else { return }
-    currentKeyboardBotPt = kbPt
-    let g = lastGeoPt
-    updateViewport(widthPt: g.0, heightPt: g.1, scale: g.2, safeTop: g.3, safeBot: g.4, safeLeft: g.5, safeRight: g.6, kbBot: kbPt)
+    queuedVps.append(.kb(kbPt))
+    if !inTurn { drainQueuedWork() }
   }
 
   private static func roundQ4(_ pt: Swift.Double, _ lo: Swift.Int64, _ hi: Swift.Int64) -> Swift.Int32 {
@@ -138,105 +255,139 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     return Swift.Int32(scaled)
   }
 
+  private func applyViewportNow(_ widthPt: Swift.Double, _ heightPt: Swift.Double, _ scale: Swift.Double,
+                                _ safeTop: Swift.Double, _ safeBot: Swift.Double,
+                                _ safeLeft: Swift.Double, _ safeRight: Swift.Double, _ kbBot: Swift.Double) {
+    guard fatalInitError == 0 else { return }
+    let wQ4 = Self.roundQ4(widthPt, 0, 536870911); let hQ4 = Self.roundQ4(heightPt, 0, 536870911)
+    let scQ4 = Self.roundQ4(scale, 16, 128)
+    let stQ4 = Self.roundQ4(safeTop, 0, 536870911); let sbQ4 = Self.roundQ4(safeBot, 0, 536870911)
+    let slQ4 = Self.roundQ4(safeLeft, 0, 536870911); let srQ4 = Self.roundQ4(safeRight, 0, 536870911)
+    let kbQ4 = Self.roundQ4(kbBot, 0, 536870911)
+    if mounted && wQ4 == vp.w && hQ4 == vp.h && scQ4 == vp.scale
+        && stQ4 == vp.safeTop && sbQ4 == vp.safeBot
+        && slQ4 == vp.safeLeft && srQ4 == vp.safeRight && kbQ4 == vp.keyboardBot {
+      lastGeoPt = (widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight)
+      currentKeyboardBotPt = kbBot
+      return
+    }
+    var nextVp = vp
+    nextVp.w = wQ4; nextVp.h = hQ4; nextVp.scale = scQ4; nextVp.safeTop = stQ4; nextVp.safeBot = sbQ4
+    if hooks.profile != 0 { nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4 }
+    if !mounted && nextViewEpoch >= " app-name "Runtime.rolloverLimit { return }
+    do {
+      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
+      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + committedStateWork) }
+      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, committedState), false, nextVp.hasNonzeroInsets)
+      try Self.validateSupportedTree(vt)
+      let fullReset = !mounted
+      var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
+      var nextId: Swift.UInt32 = fullReset ? 1 : nextWireId
+      let mainWire = try buildWire(ctx, committedState, vt.mainRoot, nextVp, fullReset, &lists, &nextId)
+      let ve: Swift.UInt32
+      if !mounted { ve = nextViewEpoch; nextViewEpoch += 1 } else { ve = _snapshot.viewEpoch }
+      let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: _snapshot.mountEpoch,
+                                  viewEpoch: ve, codeEpoch: _snapshot.codeEpoch, modalReopenTick: 0,
+                                  mainRoot: mainWire, screens: [],
+                                  amstMemo: Self.makeAmstMemo(hooks: hooks, st: committedState), pendingEffects: [])
+      _$observationRegistrar.withMutation(of: self, keyPath: \\.snapshot) {
+        self.vp = nextVp; self.liveListTotals = lists; self.nextWireId = nextId
+        self.lastGeoPt = (widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight)
+        self.currentKeyboardBotPt = kbBot; self.mounted = true; self.initError = 0; self._snapshot = snap
+      }
+    } catch { return }
+  }
+
   public func updateViewport(widthPt: Swift.Double, heightPt: Swift.Double, scale: Swift.Double = 2.0,
                              safeTop: Swift.Double = 0, safeBot: Swift.Double = 0,
                              safeLeft: Swift.Double = 0, safeRight: Swift.Double = 0, kbBot: Swift.Double = 0) {
     guard widthPt.isFinite && heightPt.isFinite && scale.isFinite && safeTop.isFinite
           && safeBot.isFinite && safeLeft.isFinite && safeRight.isFinite && kbBot.isFinite else { return }
-    var nextVp = vp
-    nextVp.w = Self.roundQ4(widthPt, 0, 536870911); nextVp.h = Self.roundQ4(heightPt, 0, 536870911)
-    nextVp.scale = Self.roundQ4(scale, 16, 128)
-    nextVp.safeTop = Self.roundQ4(safeTop, 0, 536870911); nextVp.safeBot = Self.roundQ4(safeBot, 0, 536870911)
-    nextVp.safeLeft = Self.roundQ4(safeLeft, 0, 536870911); nextVp.safeRight = Self.roundQ4(safeRight, 0, 536870911)
-    nextVp.keyboardBot = Self.roundQ4(kbBot, 0, 536870911)
-    if initError == 0 && !inTurn {
-      do {
-        let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-        let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, committedState), false, nextVp.hasNonzeroInsets)
-        try Self.validateSupportedTree(vt)
-        var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-        if let mr = vt.mainRoot {
-          let avail = " app-name "Runtime.rootAvailRect(nextVp, hooks.profile, 0)
-          let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, nextVp.scale)
-          try validateBoundedRows(ctx, committedState, lay, nextVp, &lists)
-        }
-        vp = nextVp
-        liveListTotals = lists
-        lastGeoPt = (widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight)
-        currentKeyboardBotPt = kbBot
-      } catch { return }
-      return
-    }
-    vp = nextVp
-    lastGeoPt = (widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight)
-    currentKeyboardBotPt = kbBot
+    queuedVps.append(.full(widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight, kbBot))
+    if !inTurn { drainQueuedWork() }
   }
 
   public func fireTimer(receipt: " app-name "EffectReceipt) -> Swift.Bool { return false }
   public func completeEffect(receipt: " app-name "EffectReceipt, status: Swift.Int32, payload: Swift.String) -> Swift.Bool { return false }
 "))
-
   ;; Emit noop-update SwiftUI Store iterative FIFO migration drain, migrateFromSnapshot, resetStore, and renderRow.
   (def- swift-noop-store-mig ((app-name str)) -> str
     (cat "
   private func applyMigrationNow(_ amst: [Swift.UInt8]) -> Swift.Int32 {
-    if initError != 0 { return initError }
-    if nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " app-name "Runtime.AmStatus.errEpochExhausted }
+    if fatalInitError != 0 { return fatalInitError }
+    if _snapshot.codeEpoch >= " app-name "Runtime.rolloverLimit || nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " app-name "Runtime.AmStatus.errEpochExhausted }
+    if !mounted { return " app-name "Runtime.AmStatus.errInvalid }
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
       let st = try " app-name "Runtime.amstDecodeDirect(ctx, amst, hooks.schemaDesc)
+      let w0 = ctx.work
       try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, false)
+      let stWork = w0 - ctx.work
+      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-      if let mr = vt.mainRoot {
-        let avail = " app-name "Runtime.rootAvailRect(vp, hooks.profile, 0)
-        let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, vp.scale)
-        try validateBoundedRows(ctx, st, lay, vp, &lists)
-      }
+      var nextId: Swift.UInt32 = 1
+      let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
       let ve = nextViewEpoch; nextViewEpoch += 1
       let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: _snapshot.mountEpoch + 1,
                                   viewEpoch: ve, codeEpoch: _snapshot.codeEpoch + 1, modalReopenTick: 0,
-                                  mainRoot: Self.wrapMain(vt.mainRoot), screens: [],
+                                  mainRoot: mainWire, screens: [],
                                   amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, lists, snap)
+      self.commitTurn(st, stWork, lists, nextId, snap)
       return " app-name "Runtime.AmStatus.ok
     } catch let tr as " app-name "Runtime.AlienTrap { return tr.code }
     catch { return " app-name "Runtime.AmStatus.errInvalid }
   }
 
   private func applyResetNow() -> Swift.Int32 {
-    if initError != 0 { return initError }
+    if fatalInitError != 0 { return fatalInitError }
     if nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " app-name "Runtime.AmStatus.errEpochExhausted }
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
       let st = try hooks.fnInit(ctx)
+      let w0 = ctx.work
       try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, false)
+      let stWork = w0 - ctx.work
+      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-      if let mr = vt.mainRoot {
-        let avail = " app-name "Runtime.rootAvailRect(vp, hooks.profile, 0)
-        let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, vp.scale)
-        try validateBoundedRows(ctx, st, lay, vp, &lists)
-      }
+      var nextId: Swift.UInt32 = 1
+      let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
       let ve = nextViewEpoch; nextViewEpoch += 1
-      let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: _snapshot.mountEpoch + 1,
+      let nextMount = mounted ? (_snapshot.mountEpoch + 1) : _snapshot.mountEpoch
+      let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: nextMount,
                                   viewEpoch: ve, codeEpoch: _snapshot.codeEpoch, modalReopenTick: 0,
-                                  mainRoot: Self.wrapMain(vt.mainRoot), screens: [],
+                                  mainRoot: mainWire, screens: [],
                                   amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, lists, snap)
+      self.commitTurn(st, stWork, lists, nextId, snap)
       return " app-name "Runtime.AmStatus.ok
     } catch let tr as " app-name "Runtime.AlienTrap { return tr.code }
     catch { return " app-name "Runtime.AmStatus.errInvalid }
   }
 
-  private func drainQueuedMigrations() {
+  private func drainQueuedWork() {
     if inTurn { return }
     inTurn = true
     defer { inTurn = false }
     var idx = 0
-    while idx < queuedMigs.count {
+    var vpIdx = 0
+    while idx < queuedMigs.count || vpIdx < queuedVps.count {
+      if idx >= queuedMigs.count {
+        let op = queuedVps[vpIdx]
+        vpIdx += 1
+        switch op {
+        case .full(let w, let h, let sc, let st, let sb, let sl, let sr, let kb):
+          applyViewportNow(w, h, sc, st, sb, sl, sr, kb)
+        case .kb(let kb):
+          let g = lastGeoPt
+          applyViewportNow(g.0, g.1, g.2, g.3, g.4, g.5, g.6, kb)
+        }
+        if vpIdx >= 64 && vpIdx * 2 >= queuedVps.count {
+          queuedVps.removeFirst(vpIdx)
+          vpIdx = 0
+        }
+        continue
+      }
       let item = queuedMigs[idx]
       idx += 1
       let rc = applyMigrationNow(item.0)
@@ -247,6 +398,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
       }
     }
     queuedMigs.removeAll(keepingCapacity: false)
+    queuedVps.removeAll(keepingCapacity: false)
   }
 
   public func migrateFromSnapshot(_ amst: [Swift.UInt8]) -> Swift.Int32 {
@@ -254,13 +406,13 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     inTurn = true
     let rc = applyMigrationNow(amst)
     inTurn = false
-    if !queuedMigs.isEmpty { drainQueuedMigrations() }
+    if !queuedMigs.isEmpty || !queuedVps.isEmpty { drainQueuedWork() }
     return rc
   }
 
   public func enqueueMigration(_ amst: [Swift.UInt8], completion: (@MainActor (Swift.Int32) -> Swift.Void)? = nil) {
     queuedMigs.append((amst, completion))
-    if !inTurn { drainQueuedMigrations() }
+    if !inTurn { drainQueuedWork() }
   }
 
   public func resetStore() -> Swift.Int32 {
@@ -268,76 +420,88 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     inTurn = true
     let rc = applyResetNow()
     inTurn = false
-    if !queuedMigs.isEmpty { drainQueuedMigrations() }
+    if !queuedMigs.isEmpty || !queuedVps.isEmpty { drainQueuedWork() }
     return rc
   }
 
   public func renderRow(listId: Swift.UInt32, rowIndex: Swift.UInt32) -> " app-name "Runtime.AlienVNode? {
-    guard initError == 0, let rfn = hooks.fnRenderRow,
+    guard mounted, fatalInitError == 0, let rfn = hooks.fnRenderRow,
           let meta = liveListTotals[listId], rowIndex < meta.0 else { return nil }
+    let startMount = _snapshot.mountEpoch
+    let wasInTurn = inTurn
+    inTurn = true
+    let out: " app-name "Runtime.AlienVNode?
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
       let rv = try rfn(ctx, committedState, Swift.Int64(listId), Swift.Int64(rowIndex))
-      guard case .vnodeVal(_) = rv else { return nil }
-      let vt = try " app-name "Runtime.validateViewTree(ctx, rv, true, false)
-      try Self.validateSupportedTree(vt)
-      if let rmr = vt.mainRoot { _ = try " app-name "Runtime.layoutRoot(rmr, meta.2, meta.1, vp.scale) }
-      return vt.mainRoot
-    } catch { return nil }
+      if case .vnodeVal(_) = rv {
+        let vt = try " app-name "Runtime.validateViewTree(ctx, rv, true, vp.hasNonzeroInsets)
+        try Self.validateSupportedTree(vt)
+        if let rmr = vt.mainRoot { _ = try " app-name "Runtime.layoutRoot(rmr, meta.2, meta.1, vp.scale) }
+        out = vt.mainRoot
+      } else { out = nil }
+    } catch { out = nil }
+    inTurn = wasInTurn
+    if !wasInTurn && (!queuedMigs.isEmpty || !queuedVps.isEmpty) { drainQueuedWork() }
+    guard mounted, _snapshot.mountEpoch == startMount, let cur = liveListTotals[listId], rowIndex < cur.0 else { return nil }
+    return out
   }
 "))
-
-  ;; Emit noop-update SwiftUI Store wire wrapping, list metadata collection, and boot.
+  ;; Emit noop-update SwiftUI Store boot, wire builder, migration, and host APIs.
   (def- swift-noop-store-methods ((app-name str)) -> str
     (cat "
-  private static func wrapWire(_ vn: " app-name "Runtime.AlienVNode, _ nextId: inout Swift.UInt32) -> " app-name "Runtime.WireTree {
-    let wid = nextId; nextId &+= 1
-    var kids: [" app-name "Runtime.WireTree] = []
-    kids.reserveCapacity(vn.children.count)
-    for ch in vn.children { if case .vnodeVal(let cv) = ch { kids.append(wrapWire(cv, &nextId)) } }
-    return " app-name "Runtime.WireTree(wireId: wid, vnode: vn, effKey: vn.key, children: kids)
-  }
-
-  private static func wrapMain(_ mr: " app-name "Runtime.AlienVNode?) -> " app-name "Runtime.WireTree? {
-    guard let mr = mr else { return nil }
-    var nextId: Swift.UInt32 = 1
-    return wrapWire(mr, &nextId)
-  }
-
   private func boot() {
     if (hooks.moduleCapMask & ~hooks.policyMask) != 0 {
-      self.initError = " app-name "Runtime.AmStatus.errCapDenied; return
+      self.fatalInitError = " app-name "Runtime.AmStatus.errCapDenied
+      self.initError = self.fatalInitError; return
     }
     if !hooks.isDefaultUpdate || hooks.hasMigrate || hooks.fnMigrate != nil {
-      self.initError = " app-name "Runtime.AmStatus.errInvalid; return
+      self.fatalInitError = " app-name "Runtime.AmStatus.errInvalid
+      self.initError = self.fatalInitError; return
     }
-    inTurn = true; defer { inTurn = false }
+    inTurn = true
+    let st: " app-name "Runtime.AlienVal
+    let stWork: Swift.Int64
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      let st = try hooks.fnInit(ctx)
-      try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, false)
+      let s0 = try hooks.fnInit(ctx)
+      let w0 = ctx.work
+      try " app-name "Runtime.amStateConforms(ctx, s0, hooks.schemaDesc)
+      st = s0; stWork = w0 - ctx.work
+    } catch let tr as " app-name "Runtime.AlienTrap {
+      self.fatalInitError = tr.code; self.initError = tr.code; inTurn = false
+      if !queuedMigs.isEmpty || !queuedVps.isEmpty { drainQueuedWork() }
+      return
+    } catch {
+      self.fatalInitError = " app-name "Runtime.AmStatus.errInvalid; self.initError = self.fatalInitError; inTurn = false
+      if !queuedMigs.isEmpty || !queuedVps.isEmpty { drainQueuedWork() }
+      return
+    }
+    self.committedState = st; self.committedStateWork = stWork
+    do {
+      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
+      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + stWork) }
+      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-      if let mr = vt.mainRoot {
-        let avail = " app-name "Runtime.rootAvailRect(vp, hooks.profile, 0)
-        let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, vp.scale)
-        try validateBoundedRows(ctx, st, lay, vp, &lists)
-      }
-      let snap = RevisionSnapshot(revision: 1, mountEpoch: 1, viewEpoch: 1, codeEpoch: 1,
-                                  modalReopenTick: 0, mainRoot: Self.wrapMain(vt.mainRoot), screens: [],
+      var nextId: Swift.UInt32 = 1
+      let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
+      let ve = nextViewEpoch; nextViewEpoch += 1
+      let snap = RevisionSnapshot(revision: 1, mountEpoch: 1, viewEpoch: ve, codeEpoch: 1,
+                                  modalReopenTick: 0, mainRoot: mainWire, screens: [],
                                   amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, lists, snap)
+      self.commitTurn(st, stWork, lists, nextId, snap)
     } catch let tr as " app-name "Runtime.AlienTrap {
       self.initError = tr.code
     } catch {
       self.initError = " app-name "Runtime.AmStatus.errInvalid
     }
+    inTurn = false
+    if !queuedMigs.isEmpty || !queuedVps.isEmpty { drainQueuedWork() }
   }
 " (swift-noop-row-check app-name) (swift-noop-store-mig app-name) (swift-noop-host-apis app-name) "}\n"))
-
-  ;; Emit RevisionSnapshot and snapshot-owned thread-safe lazy AMST memo for noop-update SwiftUI Store.
-  (def- swift-noop-store-snap ((app-name str)) -> str
+  ;; Emit shared RevisionSnapshot and snapshot-owned thread-safe lazy AMST memo for SwiftUI Store.
+  (def emit-swift-store-snap ((app-name str)) -> str
     (cat "
 @MainActor
 public final class " app-name "Store: Observation.Observable {
@@ -394,14 +558,10 @@ public final class " app-name "Store: Observation.Observable {
     }
   }
 "))
-
-  ;; Emit fail-closed pure-display noop-update SwiftUI Store with ObservationRegistrar and full Store contract.
-  (def- swift-noop-store ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((vm (nf/mirfeatures-vnode-mask mf))
-          (ff (nf/mf-feature-flags mf))
-          (gm (nf/mf-gesture-mask mf)))
-      (cat (swift-noop-store-snap app-name) "
-  nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
+  ;; Emit shared fail-closed Store capability masks and validateSupportedVNode for SwiftUI Store.
+  (def emit-swift-validate-vnode ((app-name str) (mf nf/MirFeatures)) -> str
+    (let ((vm (nf/mirfeatures-vnode-mask mf)) (ff (nf/mf-feature-flags mf)) (gm (nf/mf-gesture-mask mf)))
+      (cat "  nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
   nonisolated public static let supportedFeatureFlags: Swift.UInt32 = " (str ff) "
   nonisolated public static let supportedGestureMask: Swift.UInt32 = " (str gm) "
 
@@ -442,8 +602,10 @@ public final class " app-name "Store: Observation.Observable {
       }
     }
     for ch in vn.children { if case .vnodeVal(let cv) = ch { try validateSupportedVNode(cv) } }
-  }
-
+  }\n")))
+  ;; Emit fail-closed pure-display noop-update SwiftUI Store with ObservationRegistrar and full Store contract.
+  (def- swift-noop-store ((app-name str) (mf nf/MirFeatures)) -> str
+    (cat (emit-swift-store-snap app-name) "\n" (emit-swift-validate-vnode app-name mf) "
   nonisolated fileprivate static func validateSupportedTree(_ vt: " app-name "Runtime.ValidatedViewTree) throws {
     if !vt.screens.isEmpty { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
     if let mr = vt.mainRoot { try validateSupportedVNode(mr) }
@@ -464,17 +626,26 @@ public final class " app-name "Store: Observation.Observable {
   public var onEffects: (([(" app-name "Runtime.IssuedEffect, " app-name "EffectReceipt?)]) -> Swift.Void)? = nil
   private let hooks: " app-name "Runtime.KernelHooks
   private var committedState: " app-name "Runtime.AlienVal = .nilVal
+  private var committedStateWork: Swift.Int64 = 0
   private var liveListTotals: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-  private var nextViewEpoch: Swift.UInt32 = 2
+  private enum PendingVpOp {
+    case full(Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double)
+    case kb(Swift.Double)
+  }
+  private var nextViewEpoch: Swift.UInt32 = 1
+  private var nextWireId: Swift.UInt32 = 1
   private var inTurn: Swift.Bool = false
+  private var mounted: Swift.Bool = false
+  private var fatalInitError: Swift.Int32 = 0
   private var queuedMigs: [([Swift.UInt8], (@MainActor (Swift.Int32) -> Swift.Void)?)] = []
+  private var queuedVps: [PendingVpOp] = []
   private var vp: " app-name "Runtime.ViewportState = {
     var v = " app-name "Runtime.ViewportState()
     v.scale = 32; v.w = 6240; v.h = 13504; v.safeTop = 944; v.safeBot = 544
     return v
   }()
-  private var lastGeoPt: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double) = (390, 844, 2, 0, 0, 0, 0)
-  private var currentKeyboardBotPt: Swift.Double = 0
+  private var lastGeoPt: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double) = (390, 844, 2, 59, 34, 0, 0)
+  public private(set) var currentKeyboardBotPt: Swift.Double = 0
   #if canImport(UIKit)
   private weak var hostWindow: UIWindow? = nil
   #endif
@@ -484,11 +655,17 @@ public final class " app-name "Store: Observation.Observable {
     get { _$observationRegistrar.access(self, keyPath: \\.snapshot); return _snapshot }
   }
   private func commitTurn(_ st: " app-name "Runtime.AlienVal,
+                          _ stWork: Swift.Int64,
                           _ lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)],
+                          _ nextWId: Swift.UInt32,
                           _ next: RevisionSnapshot) {
     _$observationRegistrar.withMutation(of: self, keyPath: \\.snapshot) {
       self.committedState = st
+      self.committedStateWork = stWork
       self.liveListTotals = lists
+      self.nextWireId = nextWId
+      self.mounted = true
+      self.initError = 0
       self._snapshot = next
     }
   }
@@ -511,31 +688,48 @@ public final class " app-name "Store: Observation.Observable {
     self.boot()
   }
   #endif
-" (swift-noop-store-methods app-name))))
-
+" (swift-noop-store-methods app-name)))
   ;; Emit pure-display noop-update SwiftUI RootView shell with full flex/overlay/RTL/a11y parity.
   (def- swift-noop-views ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-txt (nf/mf-has-vnode? mf 4))
-           (has-bg (nf/mf-has-bg-style? mf))
-           (has-tx (nf/mf-has-transform? mf))
-           (has-a11y (nf/mf-has-a11y? mf))
+    (let* ((has-txt (nf/mf-has-vnode? mf 4)) (has-bg (nf/mf-has-bg-style? mf))
+           (has-tx (nf/mf-has-transform? mf)) (has-a11y (nf/mf-has-a11y? mf))
            (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf))))
       (cat "
 public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
+  @Environment(\\.displayScale) private var displayScale
   @Environment(\\.layoutDirection) private var sysLayoutDir
-  private let store: " app-name "Store
-  private let nativeSlot: Slot
+  public let store: " app-name "Store
+  public let nativeSlot: Slot
 
   public init(store: " app-name "Store, nativeSlot: Slot) {
     self.store = store; self.nativeSlot = nativeSlot
   }
 
+  private func reportGeo(_ sz: CGSize, _ ins: EdgeInsets) {
+    let sysRtl = (sysLayoutDir == .rightToLeft)
+    store.updateViewport(widthPt: Swift.Double(sz.width + ins.leading + ins.trailing),
+                         heightPt: Swift.Double(sz.height + ins.top + ins.bottom), scale: Swift.Double(displayScale),
+                         safeTop: Swift.Double(ins.top), safeBot: Swift.Double(ins.bottom),
+                         safeLeft: Swift.Double(sysRtl ? ins.trailing : ins.leading), safeRight: Swift.Double(sysRtl ? ins.leading : ins.trailing),
+                         kbBot: store.currentKeyboardBotPt)
+  }
+
   public var body: some View {
-    if let mr = store.snapshot.mainRoot {
-      renderNode(mr.vnode, tightW: true, tightH: true)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    } else {
-      Color.clear
+    let snap = store.snapshot
+    GeometryReader { geo in
+      Group {
+        if let mr = snap.mainRoot {
+          renderNode(mr.vnode, tightW: true, tightH: true)
+        } else {
+          Color.clear
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .onAppear { reportGeo(geo.size, geo.safeAreaInsets) }
+      .onChange(of: geo.size) { _, ns in reportGeo(ns, geo.safeAreaInsets) }
+      .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
+      .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
+      .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
     }
   }
 
@@ -557,54 +751,8 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
                  opacity: Swift.Double(u & 0xFF) / 255.0)
   }
 "
-           (if has-txt
-             "  private static func fontWeight(_ w: Swift.Int32) -> Font.Weight {
-    if w <= 150 { return .ultraLight }
-    if w <= 250 { return .thin }
-    if w <= 350 { return .light }
-    if w <= 450 { return .regular }
-    if w <= 550 { return .medium }
-    if w <= 650 { return .semibold }
-    if w <= 750 { return .bold }
-    if w <= 850 { return .heavy }
-    return .black
-  }
-  private static func textAlign(_ a: Swift.Int32) -> TextAlignment {
-    a == 1 ? .center : (a == 2 ? .trailing : .leading)
-  }\n"
-             "")
-           (if has-a11y
-             (cat "  @ViewBuilder
-  fileprivate func applyAccessibility<V: View>(_ view: V, vn: " app-name "Runtime.AlienVNode) -> some View {
-    let tid = Self.strProp(vn, 105)
-    let a11yTraits = Self.i32Prop(vn, 22, 0)
-    let hidden = (a11yTraits & 4) != 0
-    if hidden {
-      view.accessibilityHidden(true)
-    } else {
-      let a11y = Self.strProp(vn, 103)
-      let arole = Self.strProp(vn, 104)
-      let traits: AccessibilityTraits = {
-        var tr: AccessibilityTraits = []
-        if (a11yTraits & 1) != 0 || arole == \"header\" { tr.formUnion(.isHeader) }
-        if (a11yTraits & 2) != 0 { tr.formUnion(.isSelected) }
-        if arole == \"button\" { tr.formUnion(.isButton) }
-        else if arole == \"image\" { tr.formUnion(.isImage) }
-        else if arole == \"link\" { tr.formUnion(.isLink) }
-        else if arole == \"text\" { tr.formUnion(.isStaticText) }
-        else if arole == \"progress\" || arole == \"progressbar\" { tr.formUnion(.updatesFrequently) }
-        return tr
-      }()
-      let vLbl = Group {
-        if !a11y.isEmpty { view.accessibilityLabel(Text(a11y)) } else { view }
-      }
-      let vTr = Group {
-        if !traits.isEmpty { vLbl.accessibilityAddTraits(traits) } else { vLbl }
-      }
-      if !tid.isEmpty { vTr.accessibilityIdentifier(tid) } else { vTr }
-    }
-  }\n")
-             "")
+           (if has-txt (swv/emit-swift-text-helpers "private" "") "")
+           (if has-a11y (swv/emit-swift-a11y-helper app-name "Self.i32Prop(vn, 22, 0)") "")
            "  @MainActor private func renderNode(_ vn: " app-name "Runtime.AlienVNode,
                                        inFlexParent: Swift.Bool = false, inOverlayParent: Swift.Bool = false,
                                        parentVert: Swift.Bool = true, parentAlign: Swift.UInt8 = 3,
@@ -662,17 +810,12 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
            (if has-lay
              (cat "    return AnyView(out.layoutValue(key: " app-name "FlexItemKey.self, value: " app-name "FlexItemMeta(kind: vn.kind, style: vn.style)))\n  }\n")
              "    return out\n  }\n"))))
-
   ;; Emit pure-display noop-update SwiftUI renderKind switch and RootView default-slot initializer.
   (def- swift-noop-views-b ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-ovr (nf/mf-has-overlay? mf))
-           (has-v (nf/mf-has-vnode? mf 1))
-           (has-h (nf/mf-has-vnode? mf 2))
-           (has-cont (or has-ovr has-v has-h))
-           (has-flow (nf/mf-has-flow? mf))
-           (has-txt (nf/mf-has-vnode? mf 4))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-sp (nf/mf-has-vnode? mf 11)))
+    (let* ((has-ovr (nf/mf-has-overlay? mf)) (has-v (nf/mf-has-vnode? mf 1))
+           (has-h (nf/mf-has-vnode? mf 2)) (has-cont (or has-ovr has-v has-h))
+           (has-flow (nf/mf-has-flow? mf)) (has-txt (nf/mf-has-vnode? mf 4))
+           (has-ll (nf/mf-has-vnode? mf 9)) (has-sp (nf/mf-has-vnode? mf 11)))
       (cat "  @MainActor private func renderKind(_ vn: " app-name "Runtime.AlienVNode, rtl: Swift.Bool,
                                        tightW: Swift.Bool, tightH: Swift.Bool) -> AnyView {
     switch vn.kind {
@@ -738,8 +881,7 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
       }.id(Swift.String(me) + \":\" + Swift.String(lid)))\n")
              "")
            (if has-sp "    case 11: return AnyView(Spacer())\n" "")
-           "    default: return AnyView(Color.clear)\n    }\n  }\n}\n\n"
-           (swv/emit-swift-layout-structs app-name mf)
+           "    default: return AnyView(Color.clear)\n    }\n  }\n}\n\n" (swv/emit-swift-layout-structs app-name mf)
            "extension " app-name "RootView where Slot == " app-name "DefaultNativeSlot {
   public init(store: " app-name "Store) {
     self.store = store; self.nativeSlot = " app-name "DefaultNativeSlot()
@@ -747,8 +889,7 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
 }
 #endif
 ")))
-
   ;; Emit the complete ultra-lean pure-display noop-update SwiftUI Store + RootView section.
   (def emit-swift-noop-ui ((app-name str) (mf nf/MirFeatures)) -> str
-    (bytes-concat (list (swift-noop-types app-name) (swift-noop-store app-name mf)
+    (bytes-concat (list (emit-swift-shared-types app-name nil) (swift-noop-store app-name mf)
                         (swift-noop-views app-name mf) (swift-noop-views-b app-name mf)))))

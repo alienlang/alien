@@ -324,6 +324,35 @@
           "encode-amsd-desc 63 nested lists (depth 64) must emit amsd-valid? bytes")
     (need (match r64 ((res/Err _) t) ((res/Ok _) nil))
           "encode-amsd-desc 64 nested lists (depth 65) must reject"))
+  ;; R12 Neon L1: direct-MIR duplicate/empty parameter names must be rejected and never trigger noop fast path.
+  (let* ((desc (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 2)))
+         (h8 (sub (sha256 desc) 0 8))
+         (f-init (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 1)))
+         (f-dup (fe/make-mirfn "update" 1 nil
+                  (list (fe/make-mirparam "x" (fe/MTI59)) (fe/make-mirparam "x" (fe/MTEvent)))
+                  (fe/MTPair (fe/MTI59) (fe/MTList (fe/MTEffect)))
+                  (fe/MEPrim "cons" (list (fe/MEVar "x") (fe/MENil)))))
+         (f-emp (fe/make-mirfn "update" 1 nil
+                  (list (fe/make-mirparam "" (fe/MTI59)) (fe/make-mirparam "ev" (fe/MTEvent)))
+                  (fe/MTPair (fe/MTI59) (fe/MTList (fe/MTEffect)))
+                  (fe/MEPrim "cons" (list (fe/MEVar "") (fe/MENil)))))
+         (f-view (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTI59))) (fe/MTVNode)
+                   (fe/MEMkVNode 11 (fe/MEInt 0) (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil))))
+         (m-dup (fe/make-mirmod 0 nil (fe/MTI59) desc h8 (list f-init f-dup f-view) 0 1 2 65535 65535))
+         (m-emp (fe/make-mirmod 0 nil (fe/MTI59) desc h8 (list f-init f-emp f-view) 0 1 2 65535 65535)))
+    (need (match (nc/validate-mir-mod m-dup 2 0) ((nc/ValErr _ _) t) (_ nil))
+          "direct-MIR duplicate parameter name must be rejected")
+    (need (not (nf/mf-can-noop-fast? (nf/analyze-mir-features m-dup)))
+          "duplicate parameter name in update must never enable noop fast path")
+    (need (match (nc/validate-mir-mod m-emp 2 0) ((nc/ValErr _ _) t) (_ nil))
+          "direct-MIR empty parameter name must be rejected")
+    ;; R13 Neon M1: NamePool per-base suffix cursor preserves exact deterministic names in O(1) amortized time
+    (let* ((p0 (nc/reserved-name-pool (list "AB_2") t))
+           (r1 (nc/alloc-unique-name-m "AB" p0))
+           (r2 (nc/alloc-unique-name-m "AB" (cdr r1)))
+           (r3 (nc/alloc-unique-name-m "AB" (cdr r2))))
+      (need (and (equal (car r1) "AB") (equal (car r2) "AB_3") (equal (car r3) "AB_4"))
+            "NamePool cursor allocates deterministic collision-free suffix names")))
   (print "[PASS] admission, direct-MIR negative, & path validation tests")
   0)
 
@@ -2456,6 +2485,28 @@
                       "  }\n"
                       "  val badJump = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, { _, _ -> PfM2Runtime.AlienVal.VNodeVal(PfM2Runtime.AlienVNode(9, 1L, PfM2Runtime.AmLayoutStyle(), emptyArray(), emptyArray(), emptyArray(), 0L, 42L, 10L, 640, 1, 2, true, 160L, 1L)) }, null, b.entryRenderRow)\n"
                       "  PfM2StateHolder(cb = badJump).use { h -> check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == PfM2Runtime.AmStatus.ERR_INVALID) }\n"
+                      "  // R12 Opus M1 + Sol/Neon M1: separate init/view ExecCtx (300k+300k fuel) and exact profile 0/1/2 fuel+work parity\n"
+                      "  for (p in intArrayOf(0, 1, 2)) {\n"
+                      "    var vf = -1L; var vw = -1L\n"
+                      "    val splitCb = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, { c -> c.chargeFuel(300000L); b.entryInit(c) }, b.entryUpdate, { c, s -> vf = c.fuel; vw = c.work; c.chargeFuel(300000L); b.entryView(c, s) }, null, b.entryRenderRow)\n"
+                      "    PfM2StateHolder(cb = splitCb, profile = p).use { h ->\n"
+                      "      val expF = if (p == 0) 500000L else 499999L\n"
+                      "      val expW = if (p == 0) 1000000L else 999988L\n"
+                      "      check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null && vf == expF && vw == expW)\n"
+                      "    }\n"
+                      "    val spVn = PfM2Runtime.AlienVal.VNodeVal(PfM2Runtime.AlienVNode(4, 0L, PfM2Runtime.AmLayoutStyle(), emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                      "    val wbOk = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, { c, _ -> c.chargeWork(999986L); spVn }, null, b.entryRenderRow)\n"
+                      "    PfM2StateHolder(cb = wbOk, profile = p).use { h -> check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null) }\n"
+                      "    val wbFail = PfM2Runtime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, { c, _ -> c.chargeWork(999987L); spVn }, null, b.entryRenderRow)\n"
+                      "    PfM2StateHolder(cb = wbFail, profile = p).use { h ->\n"
+                      "      if (p == 0) check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null)\n"
+                      "      else {\n"
+                      "        check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == PfM2Runtime.AmStatus.ERR_FUEL)\n"
+                      "        // R13 Opus M1: boot view ERR_FUEL must not permanently brick resetStore() recovery\n"
+                      "        check(h.resetStore() == 0 && h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null)\n"
+                      "      }\n"
+                      "    }\n"
+                      "  }\n"
                       "}\n"))
          (_ (write-file (cat kd "/src/PfM2Main.kt") pf-drv))
          (jar (cat kd "/pfm2.jar"))
@@ -2544,10 +2595,1110 @@
          (_ (need (str-contains? pf-sw ".id(Swift.String(me) + \":\" + Swift.String(lid))") "noop sw ScrollView keyed by (mountEpoch, listId)")))
     0))
 
+;; Verify Wave-2 Round-6 guarantees on Swift noop Store:
+;; 1. Direct + reentrant Observation + enqueueMigration completion updateViewport rollback & deferred commit.
+;; 2. Two-phase arena-order row render before row layout: row 0 layout overflow + row 1 divZero returns errDivZero (-3),
+;;    multi-list arena order beats DFS pre-order, and errViewportRows precedes errNoRowRenderer.
+;; 3. Constant-time O(1) unchanged quantized updateViewport guard (100 identical calls = 0 view calls and 0 row calls).
+(def- check-wave2-r6-probes ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 1. Dual-failure row 0 layout overflow + row 1 divZero must return errDivZero (-3), matching full runtime!
+         (dual-src (cat "(struct State (bad i64))\n(def init () -> State (make-State 0))\n"
+                        "(def update ((s State) (e Event)) (cons s nil))\n"
+                        "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 3200 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255 0) 42 2 640 2 4 0 0 0))))\n"
+                        "(def render-row ((s State) (lid i64) (idx i64))\n"
+                        "  (if (= (State-bad s) 1)\n"
+                        "    (if (= idx 0)\n"
+                        "      (v-vstack 100 (default-style) (vec\n"
+                        "        (v-box 201 (make-style 160 300000000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)\n"
+                        "        (v-box 202 (make-style 160 236870912 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) nil)))\n"
+                        "      (v-text (+ 100 (/ 1 0)) (default-style) \"div0\"))\n"
+                        "    (v-text (+ 100 idx) (default-style) \"ok\")))\n"))
+         (dual-sw (sw/swift-ok-src (sw/aot-compile-swift-src dual-src (nc/make-swiftemitopts "DualErr" t nil 2 63))))
+         (da (str-find-idx dual-sw "\n#if canImport(SwiftUI)" 0))
+         (db (str-find-idx dual-sw "\n@MainActor\npublic final class DualErrStore:" 0))
+         (dc (str-find-idx dual-sw "\npublic struct DualErrRootView<" 0))
+         (_ (need (and (> da 0) (> db da) (> dc db)) "dual err sw bounds"))
+         (dual-drv (cat (sub dual-sw 0 da)
+                        "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                        "public struct DualErrEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                        (sub dual-sw db dc)
+                        "\n@main struct DualErrMain {\n  @MainActor static func main() {\n"
+                        "    let st = DualErrStore()\n"
+                        "    precondition(st.initError == 0 && st.snapshot.revision == 1)\n"
+                        "    let base = DualErrKernel.defaultHooks()\n"
+                        "    let ctx = DualErrRuntime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                        "    guard case .structVal(let st0) = try! base.fnInit(ctx) else { fatalError() }\n"
+                        "    let badAmst = try! DualErrRuntime.amstEncode(ctx, .structVal(DualErrRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(1)])), base.schemaDesc)\n"
+                        "    precondition(st.migrateFromSnapshot(badAmst) == DualErrRuntime.AmStatus.errDivZero)\n"
+                        "    precondition(st.snapshot.revision == 1 && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                        "  }\n}\n"))
+         (_ (write-file (cat d "/dual_err.swift") dual-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/dual_err.swift") "-o" (cat d "/dual_err_bin")) "swiftc noop dual-error order"))
+         (_ (run-ok (list (cat d "/dual_err_bin")) "run noop dual-error order"))
+         ;; 2. Two-list arena-order vs DFS-order + errViewportRows before errNoRowRenderer priority!
+         (ao-src (cat "(struct State (mode i64))\n(def init () -> State (make-State 0))\n"
+                      "(def update ((s State) (e Event)) (cons s nil))\n"
+                      "(def view ((s State))\n"
+                      "  (if (= (State-mode s) 1)\n"
+                      "    (v-vstack 1 (default-style) (vec\n"
+                      "      (v-vstack 2 (default-style) (vec (v-lazy-list 3 (make-style -1 6000 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) 10 500 16 2 4 0 0 0)))\n"
+                      "      (v-lazy-list 4 (make-style -1 640 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) 20 1 640 2 4 0 0 0)))\n"
+                      "    (v-vstack 1 (default-style) (vec (v-lazy-list 4 (make-style -1 640 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 0) 20 1 640 2 4 0 0 0)))))\n"
+                      "(def render-row ((s State) (lid i64) (idx i64))\n"
+                      "  (if (and (= (State-mode s) 1) (= lid 20))\n"
+                      "    (v-text (+ 10 (/ 1 0)) (default-style) \"b\")\n"
+                      "    (v-text (+ 10 idx) (default-style) \"ok\")))\n"))
+         (ao-sw (sw/swift-ok-src (sw/aot-compile-swift-src ao-src (nc/make-swiftemitopts "AoOrd" t nil 2 63))))
+         (aa (str-find-idx ao-sw "\n#if canImport(SwiftUI)" 0))
+         (ab (str-find-idx ao-sw "\n@MainActor\npublic final class AoOrdStore:" 0))
+         (ac (str-find-idx ao-sw "\npublic struct AoOrdRootView<" 0))
+         (_ (need (and (> aa 0) (> ab aa) (> ac ab)) "ao ord sw bounds"))
+         (ao-drv (cat (sub ao-sw 0 aa)
+                      "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                      "public struct AoOrdEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                      (sub ao-sw ab ac)
+                      "\n@main struct AoOrdMain {\n  @MainActor static func main() {\n"
+                      "    let st = AoOrdStore()\n"
+                      "    precondition(st.initError == 0 && st.snapshot.revision == 1)\n"
+                      "    let base = AoOrdKernel.defaultHooks()\n"
+                      "    let ctx = AoOrdRuntime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                      "    guard case .structVal(let st0) = try! base.fnInit(ctx) else { fatalError() }\n"
+                      "    let m1 = try! AoOrdRuntime.amstEncode(ctx, .structVal(AoOrdRuntime.AlienStruct(tag: st0.tag, fields: [.intVal(1)])), base.schemaDesc)\n"
+                      "    // Arena order visits sibling listId=20 (errDivZero -3) before nested listId=10 (errViewportRows -11)\n"
+                      "    precondition(st.migrateFromSnapshot(m1) == AoOrdRuntime.AmStatus.errDivZero)\n"
+                      "    // Without render-row, errViewportRows (-11) precedes errNoRowRenderer on listId=10!\n"
+                      "    let noRowHooks = AoOrdRuntime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                      "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                      "      hasRenderRow: false, fnInit: { c in try AoOrdRuntime.mkStruct(c, st0.tag, [.intVal(1)]) }, fnView: base.fnView, fnRenderRow: nil)\n"
+                      "    // Make listId=20 empty so listId=10 hits worst > maxRows without render-row -> must be errViewportRows (-11)\n"
+                      "    let vpFirstHooks = AoOrdRuntime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                      "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                      "      hasRenderRow: false, fnInit: base.fnInit,\n"
+                      "      fnView: { c, s in\n"
+                      "        let st1 = try AoOrdRuntime.mkStruct(c, st0.tag, [.intVal(1)])\n"
+                      "        let full = try base.fnView(c, st1)\n"
+                      "        guard case .vnodeVal(let root) = full, case .vnodeVal(let box) = root.children[0] else { fatalError() }\n"
+                      "        return .vnodeVal(box)\n"
+                      "      }, fnRenderRow: nil)\n"
+                      "    let stNoRow = AoOrdStore(hooks: noRowHooks)\n"
+                      "    precondition(stNoRow.initError == AoOrdRuntime.AmStatus.errNoRowRenderer)\n"
+                      "    let stVpFirst = AoOrdStore(hooks: vpFirstHooks)\n"
+                      "    precondition(stVpFirst.initError == AoOrdRuntime.AmStatus.errViewportRows)\n"
+                      "  }\n}\n"))
+         (_ (write-file (cat d "/ao_ord.swift") ao-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/ao_ord.swift") "-o" (cat d "/ao_ord_bin")) "swiftc noop arena-order + vprows priority"))
+         (_ (run-ok (list (cat d "/ao_ord_bin")) "run noop arena-order + vprows priority"))
+         ;; 3. PulseFeed Swift noop Store: direct + reentrant Observation + enqueueMigration completion updateViewport rollback,
+         ;;    valid deferred reentrant updateViewport commit, keyboard bottom sync, AND 100 identical calls = 0 view & 0 row calls!
+         (pf-src (read-file "examples/touch/pulse_feed.aln"))
+         (pf-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PfR6" t nil 2 63))))
+         (pa (str-find-idx pf-sw "\n#if canImport(SwiftUI)" 0))
+         (pb (str-find-idx pf-sw "\n@MainActor\npublic final class PfR6Store:" 0))
+         (pc (str-find-idx pf-sw "\npublic struct PfR6RootView<" 0))
+         (_ (need (and (> pa 0) (> pb pa) (> pc pb)) "pfr6 sw bounds"))
+         (pf-drv (cat (sub pf-sw 0 pa)
+                      "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                      "public struct PfR6EffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                      (sub pf-sw pb pc)
+                      "\nfinal class PfR6Counter: @unchecked Sendable { var views = 0; var rows = 0; var firedObs = false; var kbInView = false; var ref: PfR6Store? = nil }\n"
+                      "@main struct PfR6Main {\n  @MainActor static func main() {\n"
+                      "    let base = PfR6Kernel.defaultHooks()\n"
+                      "    let ctr = PfR6Counter()\n"
+                      "    var rr: (@Sendable (PfR6Runtime.ExecCtx, PfR6Runtime.AlienVal, Swift.Int64, Swift.Int64) throws -> PfR6Runtime.AlienVal)? = nil\n"
+                      "    if let rfn = base.fnRenderRow { rr = { ctx, st, lid, idx in ctr.rows += 1; return try rfn(ctx, st, lid, idx) } }\n"
+                      "    let hooks = PfR6Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                      "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                      "      hasRenderRow: base.hasRenderRow, fnInit: base.fnInit,\n"
+                      "      fnView: { ctx, st in ctr.views += 1; if ctr.kbInView { ctr.kbInView = false; MainActor.assumeIsolated { ctr.ref?.updateKeyboardBottom(130) } }; return try base.fnView(ctx, st) }, fnRenderRow: rr)\n"
+                      "    let st = PfR6Store(hooks: hooks); ctr.ref = st\n"
+                      "    precondition(st.initError == 0 && st.snapshot.revision == 1 && st.committedSheetHeightPt() == 705.0 && st.currentKeyboardBotPt == 0.0)\n"
+                      "    let v0 = ctr.views; let r0 = ctr.rows\n"
+                      "    precondition(v0 == 1 && r0 > 0)\n"
+                      "    // 100 identical quantized updateViewport calls must do 0 view and 0 row calls (O(1) fast path)\n"
+                      "    for _ in 0..<100 { st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34) }\n"
+                      "    precondition(ctr.views == v0 && ctr.rows == r0)\n"
+                      "    // Valid updateKeyboardBottom updates currentKeyboardBotPt; rejected updateViewport preserves it\n"
+                      "    st.updateKeyboardBottom(120)\n"
+                      "    precondition(st.currentKeyboardBotPt == 120.0 && ctr.views == v0 + 1)\n"
+                      "    // Direct invalid updateViewport (heightPt: 12000 -> errViewportRows) rolls back cleanly\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2, safeTop: 10, safeBot: 10, kbBot: 300)\n"
+                      "    precondition(st.committedSheetHeightPt() == 705.0 && st.currentKeyboardBotPt == 120.0 && st.snapshot.revision == 2 && st.resetStore() == 0 && st.snapshot.revision == 3)\n"
+                      "    // Reentrant invalid updateViewport inside withObservationTracking onChange during migrateFromSnapshot\n"
+                      "    let amst = st.snapshot.stateAmst\n"
+                      "    withObservationTracking({ _ = st.snapshot }) { ctr.firedObs = true; MainActor.assumeIsolated { st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2) } }\n"
+                      "    precondition(st.migrateFromSnapshot(amst) == 0 && ctr.firedObs && st.snapshot.revision == 4)\n"
+                      "    precondition(st.committedSheetHeightPt() == 705.0 && st.resetStore() == 0 && st.snapshot.revision == 5)\n"
+                      "    // Reentrant invalid updateViewport inside enqueueMigration completion callback rolls back\n"
+                      "    var compRc: Swift.Int32 = -99\n"
+                      "    st.enqueueMigration(amst) { rc in compRc = rc; st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2) }\n"
+                      "    precondition(compRc == 0 && st.snapshot.revision == 6 && st.committedSheetHeightPt() == 705.0)\n"
+                      "    precondition(st.resetStore() == 0 && st.snapshot.revision == 7)\n"
+                      "    // Valid reentrant updateViewport inside enqueueMigration completion IS deferred and applied!\n"
+                      "    st.enqueueMigration(amst) { _ in st.updateViewport(widthPt: 390, heightPt: 900, scale: 2, safeTop: 50, safeBot: 34) }\n"
+                      "    precondition(st.snapshot.revision == 9 && st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 0.0)\n"
+                      "    // P1: reentrant updateViewport + updateKeyboardBottom inside Observation onChange during migrateFromSnapshot\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34, kbBot: 0); ctr.firedObs = false\n"
+                      "    withObservationTracking({ _ = st.snapshot }) { ctr.firedObs = true; MainActor.assumeIsolated { st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34); st.updateKeyboardBottom(120) } }\n"
+                      "    precondition(st.migrateFromSnapshot(amst) == 0 && ctr.firedObs && st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 120.0)\n"
+                      "    // P2: reentrant updateViewport + updateKeyboardBottom + invalid(-1) inside enqueueMigration completion\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34, kbBot: 0)\n"
+                      "    st.enqueueMigration(amst) { _ in st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34); st.updateKeyboardBottom(100); st.updateKeyboardBottom(-1) }\n"
+                      "    precondition(st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 100.0)\n"
+                      "    // P3: control sequence outside a turn matches committedSheetHeightPt() and currentKeyboardBotPt\n"
+                      "    let p2H = st.committedSheetHeightPt(); let p2K = st.currentKeyboardBotPt\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34, kbBot: 0)\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34); st.updateKeyboardBottom(100); st.updateKeyboardBottom(-1)\n"
+                      "    precondition(st.committedSheetHeightPt() == p2H && st.currentKeyboardBotPt == p2K)\n"
+                      "    // P4 (R8 Sol L1): custom fnView calling updateKeyboardBottom(130) during deferred applyViewportNow preserves new geometry\n"
+                      "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34, kbBot: 0)\n"
+                      "    st.enqueueMigration(amst) { _ in ctr.kbInView = true; st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34) }\n"
+                      "    precondition(!ctr.kbInView && st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 130.0)\n"
+                      "    // P5..P7 (R8 Opus L1): FIFO viewport/keyboard queue preserves valid ops when an invalid viewport precedes or follows\n"
+                      "    let resetDef: @MainActor () -> Void = { st.updateViewport(widthPt: 390, heightPt: 844, scale: 2, safeTop: 59, safeBot: 34, kbBot: 0) }\n"
+                      "    resetDef(); st.enqueueMigration(amst) { _ in st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2); st.updateKeyboardBottom(100) }\n"
+                      "    precondition(st.committedSheetHeightPt() == 705.0 && st.currentKeyboardBotPt == 100.0)\n"
+                      "    resetDef(); st.enqueueMigration(amst) { _ in st.updateKeyboardBottom(100); st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2) }\n"
+                      "    precondition(st.committedSheetHeightPt() == 705.0 && st.currentKeyboardBotPt == 100.0)\n"
+                      "    resetDef(); st.enqueueMigration(amst) { _ in st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34); st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2) }\n"
+                      "    precondition(st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 0.0)\n"
+                      "    resetDef(); ctr.firedObs = false\n"
+                      "    withObservationTracking({ _ = st.snapshot }) { ctr.firedObs = true; MainActor.assumeIsolated { st.updateViewport(widthPt: 390, heightPt: 900, safeTop: 50, safeBot: 34); st.updateViewport(widthPt: 390, heightPt: 12000, scale: 2) } }\n"
+                      "    precondition(st.migrateFromSnapshot(amst) == 0 && ctr.firedObs && st.committedSheetHeightPt() == 770.0 && st.currentKeyboardBotPt == 0.0)\n"
+                      "    ctr.ref = nil\n"
+                      "  }\n}\n"))
+         (_ (write-file (cat d "/pfr6.swift") pf-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/pfr6.swift") "-o" (cat d "/pfr6_bin")) "swiftc noop r6 vp+reentrancy+o1"))
+         (_ (run-ok (list (cat d "/pfr6_bin")) "run noop r6 vp+reentrancy+o1"))
+         ;; 4. R8 Sol M1: PulseFeed with 32 Q4 (2pt) rows fails default 844pt boot with errViewportRows (-11),
+         ;;    recovers and mounts at rev 1 on updateViewport(768, 320, scale: 2), while fatal fnInit traps stay unrecoverable.
+         (rec-src (cat "(struct State (items i64))\n(def init () -> State (make-State 10000))\n"
+                       "(def update ((s State) (ev Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-lazy-list 1 (default-style) 42 (State-items s) 32 2 4 0 0 10))\n"
+                       "(def render-row ((s State) (lid i64) (idx i64)) (v-text idx (default-style) (str-cat \"P \" (int->str idx))))\n"))
+         (rec-sw (sw/swift-ok-src (sw/aot-compile-swift-src rec-src (nc/make-swiftemitopts "RecM1" t nil 2 63))))
+         (ma (str-find-idx rec-sw "\n#if canImport(SwiftUI)" 0))
+         (mb (str-find-idx rec-sw "\n@MainActor\npublic final class RecM1Store:" 0))
+         (mc (str-find-idx rec-sw "\npublic struct RecM1RootView<" 0))
+         (_ (need (and (> ma 0) (> mb ma) (> mc mb)) "recm1 sw bounds"))
+         (rec-drv (cat (sub rec-sw 0 ma)
+                       "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                       "public struct RecM1EffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                       (sub rec-sw mb mc)
+                       "\nfinal class RecM1Obs: @unchecked Sendable { var fired = false }\n"
+                       "@main struct RecM1Main {\n  @MainActor static func main() {\n"
+                       "    let st = RecM1Store()\n"
+                       "    precondition(st.initError == RecM1Runtime.AmStatus.errViewportRows && st.snapshot.revision == 0 && st.snapshot.mainRoot == nil)\n"
+                       "    precondition(st.renderRow(listId: 42, rowIndex: 0) == nil && st.resetStore() == RecM1Runtime.AmStatus.errViewportRows)\n"
+                       "    let base = RecM1Kernel.defaultHooks()\n"
+                       "    let ctx = RecM1Runtime.ExecCtx(profile: base.profile, effectiveCapMask: base.moduleCapMask & base.policyMask, strPool: base.strPool)\n"
+                       "    let amst0 = try! RecM1Runtime.amstEncode(ctx, try! base.fnInit(ctx), base.schemaDesc)\n"
+                       "    precondition(st.migrateFromSnapshot(amst0) == RecM1Runtime.AmStatus.errInvalid && st.snapshot.revision == 0)\n"
+                       "    // Still-too-tall viewport leaves store unmounted\n"
+                       "    st.updateViewport(widthPt: 390, heightPt: 10000, scale: 2)\n"
+                       "    precondition(st.initError == RecM1Runtime.AmStatus.errViewportRows && st.snapshot.revision == 0 && st.snapshot.mainRoot == nil)\n"
+                       "    // Compact landscape viewport recovers, notifies Observation, and mounts at rev 1\n"
+                       "    let ob = RecM1Obs()\n"
+                       "    withObservationTracking({ _ = st.snapshot }) { ob.fired = true }\n"
+                       "    st.updateViewport(widthPt: 768, heightPt: 320, scale: 2)\n"
+                       "    precondition(ob.fired && st.initError == 0 && st.snapshot.revision == 1 && st.snapshot.mountEpoch == 1 && st.snapshot.viewEpoch == 1)\n"
+                       "    precondition(st.snapshot.mainRoot != nil && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4 && st.committedSheetHeightPt() == 240.0)\n"
+                       "    precondition(st.resetStore() == 0 && st.snapshot.revision == 2 && st.snapshot.mountEpoch == 2)\n"
+                       "    precondition(st.migrateFromSnapshot(st.snapshot.stateAmst) == 0 && st.snapshot.revision == 3 && st.snapshot.mountEpoch == 3)\n"
+                       "    // Tall viewport after mount rolls back cleanly and preserves committed 320pt viewport\n"
+                       "    st.updateViewport(widthPt: 390, heightPt: 844, scale: 2)\n"
+                       "    precondition(st.initError == 0 && st.committedSheetHeightPt() == 240.0 && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                       "    // Fatal fnInit failure remains permanently unrecoverable\n"
+                       "    let badInit = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                       "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                       "      hasRenderRow: base.hasRenderRow, fnInit: { _ in throw RecM1Runtime.AlienTrap(RecM1Runtime.AmStatus.errDivZero) },\n"
+                       "      fnView: base.fnView, fnRenderRow: base.fnRenderRow)\n"
+                       "    let stBad = RecM1Store(hooks: badInit)\n"
+                       "    stBad.updateViewport(widthPt: 768, heightPt: 320, scale: 2)\n"
+                       "    precondition(stBad.initError == RecM1Runtime.AmStatus.errDivZero && stBad.snapshot.revision == 0)\n"
+                       "    precondition(stBad.resetStore() == RecM1Runtime.AmStatus.errDivZero && stBad.migrateFromSnapshot(amst0) == RecM1Runtime.AmStatus.errDivZero)\n"
+                       "    // R9 Opus L1 (M12/M13): failing kb op must not commit currentKeyboardBotPt; valid kb op recovers unmounted store with 1 Observation notification\n"
+                       "    let stKb = RecM1Store()\n"
+                       "    stKb.updateKeyboardBottom(100)\n"
+                       "    precondition(stKb.initError == RecM1Runtime.AmStatus.errViewportRows && stKb.snapshot.revision == 0 && stKb.currentKeyboardBotPt == 0.0)\n"
+                       "    let obKb = RecM1Obs()\n"
+                       "    withObservationTracking({ _ = stKb.snapshot }) { obKb.fired = true }\n"
+                       "    stKb.updateKeyboardBottom(300)\n"
+                       "    precondition(obKb.fired && stKb.initError == 0 && stKb.snapshot.revision == 1 && stKb.currentKeyboardBotPt == 300.0 && stKb.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                       "    stKb.updateKeyboardBottom(100)\n"
+                       "    precondition(stKb.currentKeyboardBotPt == 300.0 && stKb.snapshot.revision == 1)\n"
+                       "    // R9 Opus L1 (M9): queuedMigs drains strictly before queuedVps\n"
+                       "    let stPri = RecM1Store()\n"
+                       "    var priRc0: Swift.Int32 = -99; var priRc1: Swift.Int32 = -99\n"
+                       "    stPri.enqueueMigration(amst0) { rc0 in\n"
+                       "      priRc0 = rc0\n"
+                       "      stPri.updateViewport(widthPt: 768, heightPt: 320, scale: 2)\n"
+                       "      stPri.enqueueMigration(amst0) { rc1 in priRc1 = rc1 }\n"
+                       "    }\n"
+                       "    precondition(priRc0 == RecM1Runtime.AmStatus.errInvalid && priRc1 == RecM1Runtime.AmStatus.errInvalid && stPri.snapshot.revision == 1 && stPri.initError == 0)\n"
+                       "    // R9 Sol M2: direct renderRow enters a turn so custom fnRenderRow cannot mutate store mid-sample\n"
+                       "    let st0Val = try! base.fnInit(ctx)\n"
+                       "    let stTag: Swift.UInt32 = { if case .structVal(let sv) = st0Val { return sv.tag }; fatalError() }()\n"
+                       "    let amstZero = try! RecM1Runtime.amstEncode(ctx, RecM1Runtime.AlienVal.structVal(RecM1Runtime.AlienStruct(tag: stTag, fields: [RecM1Runtime.AlienVal.intVal(0)])), base.schemaDesc)\n"
+                       "    final class M2Box: @unchecked Sendable { var mode = 0; var midKb: Swift.Double = -1; var midMig: Swift.Int32 = -99; var midReset: Swift.Int32 = -99; var midRev: Swift.UInt64 = 99; var ref: RecM1Store? = nil }\n"
+                       "    let m2 = M2Box()\n"
+                       "    let m2Hooks = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                       "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                       "      hasRenderRow: base.hasRenderRow, fnInit: base.fnInit, fnView: base.fnView,\n"
+                       "      fnRenderRow: { c, s, l, i in\n"
+                       "        if m2.mode == 1 {\n"
+                       "          m2.mode = 0\n"
+                       "          MainActor.assumeIsolated {\n"
+                       "            guard let r = m2.ref else { return }\n"
+                       "            r.updateViewport(widthPt: 768, heightPt: 320, scale: 2, kbBot: 250)\n"
+                       "            m2.midKb = r.currentKeyboardBotPt\n"
+                       "            m2.midMig = r.migrateFromSnapshot(amstZero)\n"
+                       "            m2.midReset = r.resetStore()\n"
+                       "          }\n"
+                       "        } else if m2.mode == 2 {\n"
+                       "          m2.mode = 0\n"
+                       "          MainActor.assumeIsolated {\n"
+                       "            guard let r = m2.ref else { return }\n"
+                       "            r.enqueueMigration(amstZero)\n"
+                       "            m2.midRev = r.snapshot.revision\n"
+                       "          }\n"
+                       "        } else if m2.mode == 3 {\n"
+                       "          m2.mode = 0\n"
+                       "          MainActor.assumeIsolated { m2.ref?.enqueueMigration(amst0) }\n"
+                       "        } else if m2.mode == 4 {\n"
+                       "          m2.mode = 0\n"
+                       "          MainActor.assumeIsolated {\n"
+                       "            guard let r = m2.ref else { return }\n"
+                       "            r.updateKeyboardBottom(260)\n"
+                       "            m2.midKb = r.currentKeyboardBotPt\n"
+                       "          }\n"
+                       "        }\n"
+                       "        return try base.fnRenderRow!(c, s, l, i)\n"
+                       "      })\n"
+                       "    let stM2 = RecM1Store(hooks: m2Hooks); m2.ref = stM2\n"
+                       "    stM2.updateViewport(widthPt: 768, heightPt: 320, scale: 2)\n"
+                       "    precondition(stM2.snapshot.revision == 1 && stM2.snapshot.mountEpoch == 1 && stM2.currentKeyboardBotPt == 0.0)\n"
+                       "    m2.mode = 1\n"
+                       "    let row1 = stM2.renderRow(listId: 42, rowIndex: 9999)\n"
+                       "    precondition(row1?.kind == 4 && m2.midKb == 0.0 && m2.midMig == RecM1Runtime.AmStatus.errBusy && m2.midReset == RecM1Runtime.AmStatus.errBusy)\n"
+                       "    precondition(stM2.snapshot.revision == 2 && stM2.snapshot.mountEpoch == 1 && stM2.currentKeyboardBotPt == 250.0)\n"
+                       "    // R10 Opus L1 (MC): deferred same-row-count migration invalidates renderRow via mountEpoch check\n"
+                       "    m2.mode = 3\n"
+                       "    let rowSame = stM2.renderRow(listId: 42, rowIndex: 9999)\n"
+                       "    precondition(rowSame == nil && stM2.snapshot.revision == 3 && stM2.snapshot.mountEpoch == 2 && stM2.renderRow(listId: 42, rowIndex: 9999)?.kind == 4)\n"
+                       "    // R10 Opus L1 (MD): nested renderRow inside enqueueMigration completion preserves outer inTurn (wasInTurn)\n"
+                       "    var kbAfterNestedRow: Swift.Double = -1; var migAfterNestedRow: Swift.Int32 = 0\n"
+                       "    stM2.enqueueMigration(amst0) { _ in\n"
+                       "      m2.mode = 4\n"
+                       "      let nr = stM2.renderRow(listId: 42, rowIndex: 9999)\n"
+                       "      precondition(nr?.kind == 4)\n"
+                       "      migAfterNestedRow = stM2.migrateFromSnapshot(amst0)\n"
+                       "      kbAfterNestedRow = stM2.currentKeyboardBotPt\n"
+                       "    }\n"
+                       "    precondition(m2.midKb == 250.0 && kbAfterNestedRow == 250.0 && migAfterNestedRow == RecM1Runtime.AmStatus.errBusy && stM2.currentKeyboardBotPt == 260.0)\n"
+                       "    m2.mode = 2\n"
+                       "    let revBeforeZero = stM2.snapshot.revision\n"
+                       "    let row2 = stM2.renderRow(listId: 42, rowIndex: 9999)\n"
+                       "    precondition(m2.midRev == revBeforeZero && row2 == nil && stM2.snapshot.revision == revBeforeZero + 1 && stM2.renderRow(listId: 42, rowIndex: 0) == nil)\n"
+                       "    m2.ref = nil\n"
+                       "    // R10 Sol M1: mounted resize publishes freshly validated tree and notifies Observation\n"
+                       "    final class ShrinkCtl: @unchecked Sendable { var shrink = false; var obsFired = false }\n"
+                       "    let sc = ShrinkCtl()\n"
+                       "    let oneRowState = RecM1Runtime.AlienVal.structVal(RecM1Runtime.AlienStruct(tag: stTag, fields: [RecM1Runtime.AlienVal.intVal(1)]))\n"
+                       "    let r10Hooks = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: base.profile, policyMask: base.policyMask,\n"
+                       "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                       "      hasRenderRow: base.hasRenderRow, fnInit: base.fnInit,\n"
+                       "      fnView: { c, s in return try base.fnView(c, sc.shrink ? oneRowState : s) }, fnRenderRow: base.fnRenderRow)\n"
+                       "    let stRes = RecM1Store(hooks: r10Hooks)\n"
+                       "    stRes.updateViewport(widthPt: 768, heightPt: 320, scale: 2)\n"
+                       "    precondition(stRes.snapshot.revision == 1 && stRes.snapshot.mainRoot?.vnode.lazyTotal == 10000)\n"
+                       "    sc.shrink = true\n"
+                       "    withObservationTracking({ _ = stRes.snapshot }) { sc.obsFired = true }\n"
+                       "    stRes.updateViewport(widthPt: 767, heightPt: 320, scale: 2)\n"
+                       "    precondition(sc.obsFired && stRes.snapshot.revision == 2 && stRes.snapshot.mountEpoch == 1)\n"
+                       "    precondition(stRes.snapshot.mainRoot?.vnode.lazyTotal == 1 && stRes.renderRow(listId: 42, rowIndex: 0)?.kind == 4 && stRes.renderRow(listId: 42, rowIndex: 1) == nil)\n"
+                       "    // R11/R12 Sol+Neon M1 + Opus L1: profile 1/2 viewport mount and resize charge exact canonical pairReq fnUpdate fuel(1)+work(10+amStateConforms); profile 0 and migration charge 0\n"
+                       "    final class FuelCtl: @unchecked Sendable { var lastFuel: Swift.Int64 = -1; var lastWork: Swift.Int64 = -1; var burn: Swift.Int64 = 0; var burnW: Swift.Int64 = 0; var useSp = false }\n"
+                       "    let spVNode = RecM1Runtime.AlienVal.vnodeVal(RecM1Runtime.AlienVNode(kind: 4, key: 0, style: RecM1Runtime.AmLayoutStyle(), props: [], binds: [], children: [], fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0))\n"
+                       "    for prof: Swift.Int32 in [1, 2] {\n"
+                       "      let fc = FuelCtl()\n"
+                       "      let fHooks = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: prof, policyMask: base.policyMask,\n"
+                       "        moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                       "        hasRenderRow: base.hasRenderRow, fnInit: { _ in oneRowState },\n"
+                       "        fnView: { c, s in fc.lastFuel = c.fuel; fc.lastWork = c.work; if fc.burn > 0 { try c.chargeFuel(fc.burn) }; if fc.burnW > 0 { try c.chargeWork(fc.burnW) }; return fc.useSp ? spVNode : try base.fnView(c, s) },\n"
+                       "        fnRenderRow: base.fnRenderRow)\n"
+                       "      fc.burn = 499997; fc.burnW = 0; fc.useSp = false\n"
+                       "      let stFF = RecM1Store(hooks: fHooks)\n"
+                       "      precondition(stFF.initError == RecM1Runtime.AmStatus.errFuel && stFF.snapshot.revision == 0 && fc.lastFuel == 499999 && fc.lastWork == 999988)\n"
+                       "      fc.burn = 0; fc.burnW = 999987; fc.useSp = true\n"
+                       "      let stWF = RecM1Store(hooks: fHooks)\n"
+                       "      precondition(stWF.initError == RecM1Runtime.AmStatus.errFuel && stWF.snapshot.revision == 0 && fc.lastWork == 999988)\n"
+                       "      fc.burn = 0; fc.burnW = 999986; fc.useSp = true\n"
+                       "      let stWO = RecM1Store(hooks: fHooks)\n"
+                       "      precondition(stWO.initError == 0 && stWO.snapshot.revision == 1 && fc.lastWork == 999988)\n"
+                       "      fc.burn = 0; fc.burnW = 0; fc.useSp = false\n"
+                       "      let stF = RecM1Store(hooks: fHooks)\n"
+                       "      precondition(stF.initError == 0 && stF.snapshot.revision == 1 && fc.lastFuel == 499999 && fc.lastWork == 999988)\n"
+                       "      fc.burn = 499998; fc.burnW = 0\n"
+                       "      precondition(stF.migrateFromSnapshot(amstZero) == 0 && fc.lastFuel == 500000)\n"
+                       "      let fRev = stF.snapshot.revision\n"
+                       "      stF.updateViewport(widthPt: 389, heightPt: 844, scale: 2.0)\n"
+                       "      precondition(stF.snapshot.revision == fRev && fc.lastFuel == 499999 && fc.lastWork == 999988)\n"
+                       "      fc.burn = 0; fc.burnW = 999987; fc.useSp = true\n"
+                       "      stF.updateViewport(widthPt: 389, heightPt: 844, scale: 2.0)\n"
+                       "      precondition(stF.snapshot.revision == fRev && fc.lastWork == 999988)\n"
+                       "      fc.burn = 0; fc.burnW = 999986; fc.useSp = true\n"
+                       "      stF.updateViewport(widthPt: 389, heightPt: 844, scale: 2.0)\n"
+                       "      precondition(stF.snapshot.revision == fRev + 1)\n"
+                       "      fc.burn = 499997; fc.burnW = 0; fc.useSp = false\n"
+                       "      stF.updateViewport(widthPt: 388, heightPt: 844, scale: 2.0)\n"
+                       "      precondition(stF.snapshot.revision == fRev + 2)\n"
+                       "    }\n"
+                       "    let fc0 = FuelCtl()\n"
+                       "    let f0Hooks = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: 0, policyMask: base.policyMask,\n"
+                       "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                       "      hasRenderRow: base.hasRenderRow, fnInit: { _ in oneRowState },\n"
+                       "      fnView: { c, s in fc0.lastFuel = c.fuel; fc0.lastWork = c.work; if fc0.burn > 0 { try c.chargeFuel(fc0.burn) }; if fc0.burnW > 0 { try c.chargeWork(fc0.burnW) }; return fc0.useSp ? spVNode : try base.fnView(c, s) },\n"
+                       "      fnRenderRow: base.fnRenderRow)\n"
+                       "    fc0.burn = 499997; fc0.burnW = 0; fc0.useSp = false\n"
+                       "    let stF0 = RecM1Store(hooks: f0Hooks)\n"
+                       "    precondition(stF0.initError == 0 && stF0.snapshot.revision == 1 && fc0.lastFuel == 500000 && fc0.lastWork == 1000000)\n"
+                       "    fc0.burn = 0; fc0.burnW = 999987; fc0.useSp = true\n"
+                       "    stF0.updateViewport(widthPt: 389, heightPt: 844, scale: 2.0)\n"
+                       "    precondition(stF0.snapshot.revision == 2 && fc0.lastFuel == 500000 && fc0.lastWork == 1000000)\n"
+                       "    let updCtx = RecM1Runtime.ExecCtx(profile: 2, effectiveCapMask: 0, strPool: base.strPool)\n"
+                       "    _ = try! base.fnUpdate(updCtx, oneRowState, .nilVal)\n"
+                       "    precondition(updCtx.fuel == 499999 && updCtx.work == 999999)\n"
+                       "  }\n}\n"))
+         (_ (write-file (cat d "/rec_m1.swift") rec-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/rec_m1.swift") "-o" (cat d "/rec_m1_bin")) "swiftc noop r8/r9 m1+m2+l1"))
+         (_ (run-ok (list (cat d "/rec_m1_bin")) "run noop r8/r9 m1+m2+l1"))
+         ;; 5. R9 Sol H1: compile and run the ACTUAL emitted RecM1RootView against a SwiftUI mock shim to verify
+         ;;    ejected noop apps report geometry onAppear/onChange (with RTL safe-area swap) and recover from default viewport rejection.
+         (_ (need (str-contains? rec-sw "GeometryReader { geo in") "noop sw RootView GeometryReader"))
+         (_ (need (str-contains? rec-sw ".onAppear { reportGeo(geo.size, geo.safeAreaInsets) }") "noop sw RootView onAppear reportGeo"))
+         (_ (need (str-contains? rec-sw "safeLeft: Swift.Double(sysRtl ? ins.trailing : ins.leading), safeRight: Swift.Double(sysRtl ? ins.leading : ins.trailing)") "noop sw RootView RTL safe-area swap"))
+         (mc-end (str-find-idx rec-sw "\n#endif" mc))
+         (_ (need (> mc-end mc) "recm1 rootview end"))
+         (rec-ui-drv (cat (sub rec-sw 0 ma)
+                          "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                          "public typealias CGFloat = Swift.Double\n"
+                          "public struct CGSize: Swift.Equatable, Swift.Sendable { public var width: CGFloat; public var height: CGFloat; public init(width: CGFloat = 0, height: CGFloat = 0) { self.width = width; self.height = height } }\n"
+                          "public struct EdgeInsets: Swift.Equatable, Swift.Sendable { public var top: CGFloat; public var leading: CGFloat; public var bottom: CGFloat; public var trailing: CGFloat; public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0) { self.top = top; self.leading = leading; self.bottom = bottom; self.trailing = trailing } }\n"
+                          "public enum LayoutDirection: Swift.Equatable, Swift.Sendable { case leftToRight, rightToLeft }\n"
+                          "public enum Alignment: Swift.Sendable { case topLeading, top, topTrailing }\n"
+                          "public enum HorizontalAlignment: Swift.Sendable { case leading }\n"
+                          "public enum TextAlignment: Swift.Sendable { case leading, center, trailing }\n"
+                          "public struct Font: Swift.Sendable { public enum Weight: Swift.Sendable { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }; public static func system(size: CGFloat, weight: Weight) -> Font { Font() } }\n"
+                          "public struct Color: View { public enum RGBColorSpace: Swift.Sendable { case sRGB }; public static let clear = Color(); public init() {}; public init(_ cs: RGBColorSpace, red: Swift.Double, green: Swift.Double, blue: Swift.Double, opacity: Swift.Double) {}; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct Axis: Swift.Sendable { public struct Set: Swift.Sendable { public static let vertical = Set() } }\n"
+                          "@MainActor public final class MockUIEnv { public static let shared = MockUIEnv(); public var displayScale: CGFloat = 2.0; public var layoutDirection: LayoutDirection = .rightToLeft; public var geoSize = CGSize(width: 768, height: 320); public var geoInsets = EdgeInsets(top: 20, leading: 10, bottom: 20, trailing: 30); public var appearCbs: [@MainActor () -> Void] = []; public var sizeCbs: [@MainActor (CGSize, CGSize) -> Void] = []; public var insCbs: [@MainActor (EdgeInsets, EdgeInsets) -> Void] = []; public var scaleCbs: [@MainActor (CGFloat, CGFloat) -> Void] = []; public var dirCbs: [@MainActor (LayoutDirection, LayoutDirection) -> Void] = [] }\n"
+                          "public struct EnvironmentValues { public var displayScale: CGFloat { MainActor.assumeIsolated { MockUIEnv.shared.displayScale } }; public var layoutDirection: LayoutDirection { MainActor.assumeIsolated { MockUIEnv.shared.layoutDirection } } }\n"
+                          "@propertyWrapper public struct Environment<Value> { let kp: KeyPath<EnvironmentValues, Value>; public init(_ kp: KeyPath<EnvironmentValues, Value>) { self.kp = kp }; public var wrappedValue: Value { EnvironmentValues()[keyPath: kp] } }\n"
+                          "@MainActor @resultBuilder public struct ViewBuilder { public static func buildBlock<V: View>(_ v: V) -> V { v }; public static func buildEither<T: View>(first: T) -> AnyView { AnyView(first) }; public static func buildEither<F: View>(second: F) -> AnyView { AnyView(second) } }\n"
+                          "@MainActor public protocol View { associatedtype Body: View; @ViewBuilder var body: Self.Body { get } }\n"
+                          "public struct EmptyView: View { public init() {}; public var body: EmptyView { self } }\n"
+                          "public struct AnyView: View { public init<V: View>(_ v: V) {}; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct Group<Content: View>: View { public init(@ViewBuilder content: () -> Content) { _ = content() }; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct GeometryProxy { public let size: CGSize; public let safeAreaInsets: EdgeInsets }\n"
+                          "public struct GeometryReader<Content: View>: View { public init(@ViewBuilder content: (GeometryProxy) -> Content) { _ = content(GeometryProxy(size: MockUIEnv.shared.geoSize, safeAreaInsets: MockUIEnv.shared.geoInsets)) }; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct Text: View { public init(_ s: Swift.String) {}; public func font(_ f: Font) -> Text { self }; public func foregroundStyle(_ c: Color) -> Text { self }; public func multilineTextAlignment(_ a: TextAlignment) -> Text { self }; public func lineLimit(_ n: Swift.Int?) -> Text { self }; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct ScrollView<Content: View>: View { public init(_ axes: Axis.Set, @ViewBuilder content: () -> Content) { _ = content() }; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct LazyVStack<Content: View>: View { public init(alignment: HorizontalAlignment, spacing: CGFloat, @ViewBuilder content: () -> Content) { _ = content() }; public var body: EmptyView { EmptyView() } }\n"
+                          "public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View { public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: (Data.Element) -> Content) {}; public var body: EmptyView { EmptyView() } }\n"
+                          "extension View {\n"
+                          "  public func padding(_ ins: EdgeInsets) -> AnyView { AnyView(self) }\n"
+                          "  public func frame(minWidth: CGFloat? = nil, maxWidth: CGFloat? = nil, minHeight: CGFloat? = nil, maxHeight: CGFloat? = nil, alignment: Alignment = .topLeading) -> AnyView { AnyView(self) }\n"
+                          "  public func frame(width: CGFloat? = nil, height: CGFloat? = nil, alignment: Alignment = .topLeading) -> AnyView { AnyView(self) }\n"
+                          "  public func accessibilityIdentifier(_ id: Swift.String) -> AnyView { AnyView(self) }\n"
+                          "  public func id<ID: Hashable>(_ id: ID) -> AnyView { AnyView(self) }\n"
+                          "  public func onAppear(perform action: @escaping @MainActor () -> Void) -> AnyView { MockUIEnv.shared.appearCbs.append(action); return AnyView(self) }\n"
+                          "  public func onChange<V: Equatable>(of value: V, _ action: @escaping @MainActor (V, V) -> Void) -> AnyView {\n"
+                          "    if let fn = action as? @MainActor (CGSize, CGSize) -> Void { MockUIEnv.shared.sizeCbs.append(fn) }\n"
+                          "    else if let fn = action as? @MainActor (EdgeInsets, EdgeInsets) -> Void { MockUIEnv.shared.insCbs.append(fn) }\n"
+                          "    else if let fn = action as? @MainActor (CGFloat, CGFloat) -> Void { MockUIEnv.shared.scaleCbs.append(fn) }\n"
+                          "    else if let fn = action as? @MainActor (LayoutDirection, LayoutDirection) -> Void { MockUIEnv.shared.dirCbs.append(fn) }\n"
+                          "    return AnyView(self)\n"
+                          "  }\n"
+                          "}\n"
+                          "public struct RecM1EffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                          "public protocol RecM1NativeViewSlot { associatedtype Body: View; @MainActor func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> Body }\n"
+                          "public struct RecM1DefaultNativeSlot: RecM1NativeViewSlot { public init() {}; public func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> some View { Color.clear } }\n"
+                          "public struct RecM1RowViewId: Swift.Hashable, Swift.Sendable { public let mountEpoch: Swift.UInt64; public let listId: Swift.UInt32; public let rowIndex: Swift.UInt32 }\n"
+                          (sub rec-sw mb mc-end)
+                          "\n@main struct RecH1UIMain {\n  @MainActor static func main() {\n"
+                          "    let st = RecM1Store()\n"
+                          "    precondition(st.initError == RecM1Runtime.AmStatus.errViewportRows && st.snapshot.revision == 0 && st.snapshot.mainRoot == nil)\n"
+                          "    let root = RecM1RootView(store: st)\n"
+                          "    precondition(root.store === st); _ = root.nativeSlot\n"
+                          "    _ = root.body\n"
+                          "    precondition(MockUIEnv.shared.appearCbs.count == 1 && MockUIEnv.shared.sizeCbs.count == 1 && MockUIEnv.shared.insCbs.count == 1 && MockUIEnv.shared.scaleCbs.count == 1 && MockUIEnv.shared.dirCbs.count == 1)\n"
+                          "    // onAppear reports 768x320 + (20,10,20,30) insets -> total 808x360, availH 320pt -> recovers and mounts rev 1!\n"
+                          "    MockUIEnv.shared.appearCbs[0]()\n"
+                          "    precondition(st.initError == 0 && st.snapshot.revision == 1 && st.snapshot.mainRoot != nil && st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                          "    precondition(st.committedSheetHeightPt() == 260.0)\n"
+                          "    // onChange(of: geo.size) updates committed viewport live and publishes rev 2\n"
+                          "    MockUIEnv.shared.sizeCbs[0](CGSize(width: 768, height: 320), CGSize(width: 768, height: 280))\n"
+                          "    precondition(st.snapshot.revision == 2 && st.committedSheetHeightPt() == 220.0)\n"
+                          "    // R10 Opus/Neon L2: onChange(of: geo.safeAreaInsets) uses new insets (320+40+30-40-80 = 270)\n"
+                          "    MockUIEnv.shared.insCbs[0](MockUIEnv.shared.geoInsets, EdgeInsets(top: 40, leading: 10, bottom: 30, trailing: 30))\n"
+                          "    precondition(st.snapshot.revision == 3 && st.committedSheetHeightPt() == 270.0)\n"
+                          "    // onChange(of: displayScale) forwards non-2.0 displayScale (reset to base geo first so ONLY scale changes!)\n"
+                          "    MockUIEnv.shared.appearCbs[0]()\n"
+                          "    let revBeforeScale = st.snapshot.revision\n"
+                          "    MockUIEnv.shared.displayScale = 3.0\n"
+                          "    MockUIEnv.shared.scaleCbs[0](2.0, 3.0)\n"
+                          "    precondition(st.snapshot.revision == revBeforeScale + 1)\n"
+                          "    // onChange(of: sysLayoutDir) swaps physical safeLeft/safeRight for asymmetric insets (10 vs 30)\n"
+                          "    let revBeforeDir = st.snapshot.revision\n"
+                          "    MockUIEnv.shared.layoutDirection = .leftToRight\n"
+                          "    MockUIEnv.shared.dirCbs[0](.rightToLeft, .leftToRight)\n"
+                          "    precondition(st.snapshot.revision == revBeforeDir + 1)\n"
+                          "    // Profile-0 RootView: safeLeft/safeRight are ignored so symmetric leading/trailing change bumps rev ONLY via widthPt inset sum\n"
+                          "    let base = RecM1Kernel.defaultHooks()\n"
+                          "    let p0Hooks = RecM1Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: 0, policyMask: base.policyMask,\n"
+                          "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                          "      hasRenderRow: base.hasRenderRow, fnInit: base.fnInit, fnView: base.fnView, fnRenderRow: base.fnRenderRow)\n"
+                          "    MockUIEnv.shared.geoInsets = EdgeInsets(top: 20, leading: 10, bottom: 20, trailing: 10)\n"
+                          "    let stP0 = RecM1Store(hooks: p0Hooks)\n"
+                          "    let rootP0 = RecM1RootView(store: stP0)\n"
+                          "    _ = rootP0.body\n"
+                          "    MockUIEnv.shared.appearCbs.last!()\n"
+                          "    precondition(stP0.snapshot.revision == 1)\n"
+                          "    MockUIEnv.shared.insCbs.last!(MockUIEnv.shared.geoInsets, EdgeInsets(top: 20, leading: 25, bottom: 20, trailing: 25))\n"
+                          "    precondition(stP0.snapshot.revision == 2)\n"
+                          "    // Re-evaluating body after mount renders the mounted tree cleanly\n"
+                          "    _ = root.body\n"
+                          "  }\n}\n"))
+         (_ (write-file (cat d "/rec_h1_ui.swift") rec-ui-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/rec_h1_ui.swift") "-o" (cat d "/rec_h1_ui_bin")) "swiftc noop r9 h1 RootView recovery"))
+         (_ (run-ok (list (cat d "/rec_h1_ui_bin")) "run noop r9 h1 RootView recovery")))
+    0))
+
+;; Verify Wave-2 Round-12..16 guarantees: multi-node work parity, inset propagation, wildcard `_` fail-closed,
+;; noop Compose RootView key(holder, me) + ViewModel-backed AppEntry Activity-recreation preservation, and
+;; empty-tree NilVal uiRevision parity.
+(def- check-wave2-r12-r16-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 1. R12 Sol/Neon M1 + Opus M1: multi-node variable-size state work parity across boot, resize, unmounted retry, migrate, and reset (Swift + Kotlin).
+         (mn-src (cat "(struct State (xs (vec i64)))\n"
+                      "(def- mk-xs ((n i64) (acc (vec i64))) -> (vec i64) (if (<= n 0) acc (mk-xs (- n 1) (vec-push acc n))))\n"
+                      "(def init () (make-state (mk-xs 50 (vec))))\n"
+                      "(def update ((s State) (ev Event)) (cons s nil))\n"
+                      "(def view ((s State)) (v-text 0 (default-style) \"ok\"))\n"))
+         (mn-sw (sw/swift-ok-src (sw/aot-compile-swift-src mn-src (nc/make-swiftemitopts "MnWork" t nil 2 63))))
+         (mn-a (str-find-idx mn-sw "\n#if canImport(SwiftUI)" 0))
+         (mn-b (str-find-idx mn-sw "\n@MainActor\npublic final class MnWorkStore:" 0))
+         (mn-c (str-find-idx mn-sw "\npublic struct MnWorkRootView<" 0))
+         (_ (need (and (> mn-a 0) (> mn-b mn-a) (> mn-c mn-b)) "mnwork sw bounds"))
+         (mn-sw-drv (cat (sub mn-sw 0 mn-a)
+                         "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                         "public struct MnWorkEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                         (sub mn-sw mn-b mn-c)
+                         "\n@main struct MnWorkMain {\n  @MainActor static func main() {\n"
+                         "    let base = MnWorkKernel.defaultHooks()\n"
+                         "    final class Ctl: @unchecked Sendable { var lastWork: Swift.Int64 = -1; var failFirst = false }\n"
+                         "    let ctl = Ctl()\n"
+                         "    let h2 = MnWorkRuntime.KernelHooks(_noopWithNoCustomUpdate: (), profile: 2, policyMask: base.policyMask,\n"
+                         "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                         "      hasRenderRow: false, fnInit: base.fnInit,\n"
+                         "      fnView: { c, s in ctl.lastWork = c.work; if ctl.failFirst { ctl.failFirst = false; throw MnWorkRuntime.AlienTrap(MnWorkRuntime.AmStatus.errInvalid) }; return try base.fnView(c, s) },\n"
+                         "      fnRenderRow: nil)\n"
+                         "    // 50-elem vec struct has 52 AMSD nodes -> 10 + 52 = 62 -> 999938 work on mount, unmounted retry, resize, migrate->202, reset->52\n"
+                         "    ctl.failFirst = true\n"
+                         "    let stU = MnWorkStore(hooks: h2)\n"
+                         "    precondition(stU.snapshot.revision == 0 && ctl.lastWork == 999938)\n"
+                         "    stU.updateViewport(widthPt: 400, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(stU.snapshot.revision == 1 && ctl.lastWork == 999938)\n"
+                         "    stU.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(stU.snapshot.revision == 2 && ctl.lastWork == 999938)\n"
+                         "    let eCtx = MnWorkRuntime.ExecCtx(profile: 2, effectiveCapMask: 0, strPool: base.strPool)\n"
+                         "    var bigArr: [MnWorkRuntime.AlienVal] = []; for i in 0..<200 { bigArr.append(.intVal(Swift.Int64(i))) }\n"
+                         "    let bigSt = MnWorkRuntime.AlienVal.structVal(MnWorkRuntime.AlienStruct(tag: (1 << 16), fields: [.vecVal(MnWorkRuntime.AlienVec(bigArr))]))\n"
+                         "    let bigAmst = try! MnWorkRuntime.amstEncode(eCtx, bigSt, base.schemaDesc)\n"
+                         "    precondition(stU.migrateFromSnapshot(bigAmst) == 0)\n"
+                         "    stU.updateViewport(widthPt: 402, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(stU.snapshot.revision == 4 && ctl.lastWork == 999788)\n"
+                         "    precondition(stU.resetStore() == 0)\n"
+                         "    stU.updateViewport(widthPt: 403, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(stU.snapshot.revision == 6 && ctl.lastWork == 999938)\n"
+                         "    // R13 Opus L1: profile-0 updateViewport skips identical zero-inset geometry and bumps on non-zero kbBot\n"
+                         "    let h0 = MnWorkRuntime.KernelHooks(_noopWithNoCustomUpdate: (), profile: 0, policyMask: base.policyMask,\n"
+                         "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                         "      hasRenderRow: false, fnInit: base.fnInit, fnView: base.fnView, fnRenderRow: nil)\n"
+                         "    let st0 = MnWorkStore(hooks: h0)\n"
+                         "    precondition(st0.snapshot.revision == 1)\n"
+                         "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(st0.snapshot.revision == 2)\n"
+                         "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                         "    precondition(st0.snapshot.revision == 2)\n"
+                         "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0, kbBot: 50)\n"
+                         "    precondition(st0.snapshot.revision == 3)\n"
+                         "    // R13 Opus M1 (Swift): boot view ERR_FUEL recovers cleanly via resetStore()\n"
+                         "    let initSt0 = try! base.fnInit(MnWorkRuntime.ExecCtx(profile: 2, effectiveCapMask: 0, strPool: base.strPool))\n"
+                         "    let hRec = MnWorkRuntime.KernelHooks(_noopWithNoCustomUpdate: (), profile: 2, policyMask: base.policyMask,\n"
+                         "      moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                         "      hasRenderRow: false, fnInit: { _ in initSt0 },\n"
+                         "      fnView: { c, s in try c.chargeWork(999935); return try base.fnView(c, s) }, fnRenderRow: nil)\n"
+                         "    let stRec = MnWorkStore(hooks: hRec)\n"
+                         "    precondition(stRec.snapshot.revision == 0 && stRec.initError == MnWorkRuntime.AmStatus.errFuel)\n"
+                         "    precondition(stRec.resetStore() == 0 && stRec.snapshot.revision == 1 && stRec.initError == 0)\n"
+                         "  }\n}\n"))
+         (_ (write-file (cat d "/mn_work.swift") mn-sw-drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/mn_work.swift") "-o" (cat d "/mn_work_bin")) "swiftc r12 multi-node work parity"))
+         (_ (run-ok (list (cat d "/mn_work_bin")) "run r12 multi-node work parity"))
+         ;; 2. Kotlin noop StateHolder + ViewModel + RootView + AppEntry live mock-Compose JVM 21 harness (R12..R16)
+         (mn-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src mn-src (nc/make-kotlinemitopts "MnKt" "com.shake.mnkt" t nil 2 63))))
+         (mn-ui (find-kt-content mn-kt "MnKtUi.kt"))
+         (ka (str-find-idx mn-ui "public data class MnKtEffectReceipt" 0))
+         (kb (str-find-idx mn-ui "public typealias MnKtNativeViewSlot" 0))
+         (kc (str-find-idx mn-ui "public class MnKtStateHolder(" 0))
+         (kd3 (str-find-idx mn-ui "private fun MnKtRgbaToColor(" 0))
+         (ke (str-find-idx mn-ui "@Composable\npublic fun MnKtRootView(" 0))
+         (kg (str-find-idx mn-ui "@Composable\nprivate fun MnKtRenderNode(" 0))
+         (_ (need (and (> ka 0) (> kb ka) (> kc kb) (> kd3 kc) (> ke kd3) (> kg ke)) "mnkt shim bounds"))
+         (mnd (cat d "/mn_kt"))
+         (_ (run-ok (list "mkdir" "-p" (cat mnd "/src")) "mkdir mn_kt"))
+         (_ (write-file (cat mnd "/src/MockAndroid.kt")
+                        (cat "package android.content\n"
+                             "public open class Context\n"
+                             "public open class ContextWrapper(public val baseContext: Context) : Context()\n")))
+         (_ (write-file (cat mnd "/src/MockLifecycle.kt")
+                        (cat "package androidx.lifecycle\n"
+                             "public open class ViewModel { public open fun onCleared() {} }\n"
+                             "public class ViewModelStore {\n"
+                             "  public val map: HashMap<String, ViewModel> = HashMap()\n"
+                             "  public fun clear() { for (v in map.values) v.onCleared(); map.clear() }\n"
+                             "}\n"
+                             "public interface ViewModelStoreOwner { public val viewModelStore: ViewModelStore }\n"
+                             "public class ViewModelProvider(private val owner: ViewModelStoreOwner, private val factory: Factory) {\n"
+                             "  public interface Factory { public fun <T : ViewModel> create(modelClass: Class<T>): T }\n"
+                             "  public operator fun <T : ViewModel> get(modelClass: Class<T>): T {\n"
+                             "    val k = modelClass.name\n"
+                             "    val ex = owner.viewModelStore.map[k]\n"
+                             "    if (ex != null) { @Suppress(\"UNCHECKED_CAST\") return ex as T }\n"
+                             "    val created = factory.create(modelClass)\n"
+                             "    owner.viewModelStore.map[k] = created\n"
+                             "    return created\n"
+                             "  }\n"
+                             "}\n")))
+         (_ (write-file (cat mnd "/src/MockVmCompose.kt")
+                        (cat "package androidx.lifecycle.viewmodel.compose\n"
+                             "import androidx.lifecycle.ViewModelStoreOwner\n"
+                             "public object LocalViewModelStoreOwner { public var current: ViewModelStoreOwner? = null }\n")))
+         (_ (write-file (cat mnd "/src/MnKtShim.kt")
+                        (cat "package com.shake.mnkt\nimport androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\n"
+                             "@Target(AnnotationTarget.FUNCTION) public annotation class Composable\n"
+                             "public interface MutableState<T> { var value: T }\n"
+                             "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                             "public operator fun <T> MutableState<T>.getValue(thisRef: Any?, prop: Any?): T = value\n"
+                             "public operator fun <T> MutableState<T>.setValue(thisRef: Any?, prop: Any?, v: T) { value = v }\n"
+                             "public interface StateFlow<out T> { val value: T }\n"
+                             "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                             "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                             "public class Density(public val density: Float)\n"
+                             "public object LocalContext { public var current: android.content.Context = android.content.Context() }\n"
+                             "public object LocalDensity { public val current: Density = Density(2f) }\n"
+                             "public object LocalLayoutDirection { public val current: Int = 0 }\n"
+                             "public class WindowInsets(private val t: Int, private val b: Int, private val l: Int, private val r: Int) {\n"
+                             "  public fun union(o: WindowInsets): WindowInsets = this\n"
+                             "  public fun getTop(d: Density): Int = t\n"
+                             "  public fun getBottom(d: Density): Int = b\n"
+                             "  public fun getLeft(d: Density, ld: Int): Int = l\n"
+                             "  public fun getRight(d: Density, ld: Int): Int = r\n"
+                             "  public companion object {\n"
+                             "    public val systemBars: WindowInsets = WindowInsets(40, 20, 0, 0)\n"
+                             "    public val displayCutout: WindowInsets = WindowInsets(0, 0, 0, 0)\n"
+                             "  }\n"
+                             "}\n"
+                             "public class IntSize(public val width: Int, public val height: Int)\n"
+                             "public interface DisposableEffectResult { public fun dispose() }\n"
+                             "public class DisposableEffectScope { public fun onDispose(cb: () -> Unit): DisposableEffectResult = object : DisposableEffectResult { override fun dispose() { cb() } } }\n"
+                             "public object MockComp {\n"
+                             "  public var activeKey: List<Any?>? = null\n"
+                             "  public var lastHolder: MnKtStateHolder? = null\n"
+                             "  public val outerSlots: ArrayList<Any?> = ArrayList()\n"
+                             "  public val outerKeys: ArrayList<Any?> = ArrayList()\n"
+                             "  public var outerIdx: Int = 0\n"
+                             "  public var inKey: Boolean = false\n"
+                             "  public val slots: ArrayList<Any?> = ArrayList()\n"
+                             "  public val slotKeys: ArrayList<Any?> = ArrayList()\n"
+                             "  public var slotIdx: Int = 0\n"
+                             "  public var lastEffKeys: List<Any?>? = null\n"
+                             "  public var lastSizeCb: ((IntSize) -> Unit)? = null\n"
+                             "  public var lastPlacedSz: IntSize? = null\n"
+                             "  public val disposes: ArrayList<DisposableEffectResult> = ArrayList()\n"
+                             "  public var lastDispKey: Any? = null\n"
+                             "  public val savedRows: HashMap<List<Any?>, Int> = HashMap()\n"
+                             "  public var restoredRow: Int = 0\n"
+                             "  public fun reset() { activeKey = null; lastHolder = null; outerSlots.clear(); outerKeys.clear(); outerIdx = 0; inKey = false; slots.clear(); slotKeys.clear(); slotIdx = 0; lastEffKeys = null; lastSizeCb = null; lastPlacedSz = null; lastDispKey = null; restoredRow = 0 }\n"
+                             "  public fun disposeAll() { for (d in disposes) d.dispose(); disposes.clear() }\n"
+                             "  public fun compose(h: MnKtStateHolder, sz: IntSize) {\n"
+                             "    outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+                             "    MnKtRootView(h)\n"
+                             "    val placed = lastPlacedSz\n"
+                             "    if (placed == null || placed.width != sz.width || placed.height != sz.height) {\n"
+                             "      lastPlacedSz = sz\n"
+                             "      lastSizeCb?.invoke(sz)\n"
+                             "      outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+                             "      MnKtRootView(h)\n"
+                             "    }\n"
+                             "  }\n"
+                             "  public fun composeAppEntry(sz: IntSize) {\n"
+                             "    outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+                             "    MnKtAppEntry()\n"
+                             "    val placed = lastPlacedSz\n"
+                             "    if (placed == null || placed.width != sz.width || placed.height != sz.height) {\n"
+                             "      lastPlacedSz = sz\n"
+                             "      lastSizeCb?.invoke(sz)\n"
+                             "      outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+                             "      MnKtAppEntry()\n"
+                             "    }\n"
+                             "  }\n"
+                             "}\n"
+                             "public open class Modifier {\n"
+                             "  public companion object : Modifier()\n"
+                             "  public fun fillMaxSize(): Modifier = this\n"
+                             "  public fun windowInsetsPadding(w: WindowInsets): Modifier = this\n"
+                             "  public fun onSizeChanged(cb: (IntSize) -> Unit): Modifier { MockComp.lastSizeCb = cb; return this }\n"
+                             "}\n"
+                             "public fun Box(modifier: Modifier = Modifier, propagateMinConstraints: Boolean = false, content: () -> Unit = {}) { content() }\n"
+                             "public fun <T> key(vararg ks: Any?, block: () -> T): T {\n"
+                             "  val kl = ks.toList()\n"
+                             "  if (MockComp.activeKey != kl) { MockComp.activeKey = kl; MockComp.slots.clear(); MockComp.slotKeys.clear(); MockComp.lastEffKeys = null; MockComp.lastPlacedSz = null }\n"
+                             "  val prev = MockComp.inKey; MockComp.inKey = true; MockComp.slotIdx = 0\n"
+                             "  try { return block() } finally { MockComp.inKey = prev }\n"
+                             "}\n"
+                             "public fun <T> remember(calc: () -> T): T {\n"
+                             "  val sl = if (MockComp.inKey) MockComp.slots else MockComp.outerSlots\n"
+                             "  val sk = if (MockComp.inKey) MockComp.slotKeys else MockComp.outerKeys\n"
+                             "  val idx = if (MockComp.inKey) MockComp.slotIdx++ else MockComp.outerIdx++\n"
+                             "  if (idx < sl.size) { @Suppress(\"UNCHECKED_CAST\") return sl[idx] as T }\n"
+                             "  val v = calc(); sl.add(v); sk.add(null); return v\n"
+                             "}\n"
+                             "public fun <T> remember(k1: Any?, calc: () -> T): T {\n"
+                             "  val sl = if (MockComp.inKey) MockComp.slots else MockComp.outerSlots\n"
+                             "  val sk = if (MockComp.inKey) MockComp.slotKeys else MockComp.outerKeys\n"
+                             "  val idx = if (MockComp.inKey) MockComp.slotIdx++ else MockComp.outerIdx++\n"
+                             "  if (idx < sl.size && sk[idx] === k1) { @Suppress(\"UNCHECKED_CAST\") return sl[idx] as T }\n"
+                             "  val v = calc()\n"
+                             "  if (idx < sl.size) { sl[idx] = v; sk[idx] = k1 }\n"
+                             "  else { sl.add(v); sk.add(k1) }\n"
+                             "  return v\n"
+                             "}\n"
+                             "public fun DisposableEffect(k1: Any?, effect: DisposableEffectScope.() -> DisposableEffectResult) {\n"
+                             "  if (MockComp.lastDispKey !== k1) { MockComp.lastDispKey = k1; MockComp.disposes.add(DisposableEffectScope().effect()) }\n"
+                             "}\n"
+                             "public fun LaunchedEffect(vararg ks: Any?, block: () -> Unit) {\n"
+                             "  val kl = ks.toList()\n"
+                             "  if (MockComp.lastEffKeys != kl) { MockComp.lastEffKeys = kl; block() }\n"
+                             "}\n"
+                             "public fun MnKtRenderNode(vn: MnKtRuntime.AlienVNode, holder: MnKtStateHolder, rev: Long, mountEpoch: Long, availHQ4: Int) {\n"
+                             "  MockComp.lastHolder = holder\n"
+                             "  val k = MockComp.activeKey\n"
+                             "  MockComp.restoredRow = if (k != null) (MockComp.savedRows[k] ?: 0) else 0\n"
+                             "}\n"
+                             (sub mn-ui ka kb) "\n" (sub mn-ui kc kd3) "\n" (sub mn-ui ke kg) "\n")))
+         (mn-non-ui (write-kt-except (cat mnd "/src") mn-kt "MnKtUi.kt"))
+         (_ (write-file (cat mnd "/src/MnKtMain.kt")
+                        (cat "package com.shake.mnkt\n"
+                             "import android.content.Context\n"
+                             "import android.content.ContextWrapper\n"
+                             "import androidx.lifecycle.ViewModelStore\n"
+                             "import androidx.lifecycle.ViewModelStoreOwner\n"
+                             "import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner\n"
+                             "private class MockOwner(override val viewModelStore: ViewModelStore) : Context(), ViewModelStoreOwner\n"
+                             "fun main() {\n"
+                             "  val b = MnKtKernel.callbacks()\n"
+                             "  val eCtx = MnKtRuntime.ExecCtx(2, 0L, b.strPool)\n"
+                             "  val bigArr = Array<MnKtRuntime.AlienVal>(200) { i -> MnKtRuntime.AlienVal.IntVal(i.toLong()) }\n"
+                             "  val bigSt = MnKtRuntime.AlienVal.StructVal(MnKtRuntime.AlienStruct((1L shl 16), arrayOf(MnKtRuntime.AlienVal.VecVal(MnKtRuntime.AlienVec(bigArr)))))\n"
+                             "  val bigAmst = MnKtRuntime.amstEncode(eCtx, bigSt, b.schemaDesc)\n"
+                             "  for (p in intArrayOf(0, 1, 2)) {\n"
+                             "    var vw = -1L; var failFirst = false; var calls = 0; var rootKey = 1L; var enFlag = 1; var addBind = false; var retNil = false\n"
+                             "    val cb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "      { c, s ->\n"
+                             "        calls += 1; vw = c.work\n"
+                             "        if (failFirst) { failFirst = false; throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_INVALID) }\n"
+                             "        if (retNil) MnKtRuntime.AlienVal.NilVal\n"
+                             "        else if (rootKey == 1L && enFlag == 1 && !addBind) b.entryView(c, s)\n"
+                             "        else {\n"
+                             "          val ps = if (enFlag == 1) emptyArray() else arrayOf(MnKtRuntime.PropEntry(11, false, 0, null))\n"
+                             "          val bs = if (addBind) arrayOf(MnKtRuntime.BindEntry(4, 1L)) else emptyArray()\n"
+                             "          MnKtRuntime.AlienVal.VNodeVal(MnKtRuntime.AlienVNode(4, rootKey, MnKtRuntime.AmLayoutStyle(), ps, bs, emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "        }\n"
+                             "      }, null, null)\n"
+                             "    MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+                             "      val expW = if (p == 0) 1000000L else 999938L\n"
+                             "      check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 1L && vw == expW)\n"
+                             "      h.updateViewport(401f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 2L && h.snapshot.value.uiRevision == 1L && vw == expW)\n"
+                             "      val cBefore = calls\n"
+                             "      h.updateViewport(401f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 2L && calls == cBefore)\n"
+                             "      val preUiRev = h.snapshot.value.uiRevision\n"
+                             "      rootKey = 2L\n"
+                             "      h.updateViewport(404f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 3L && h.snapshot.value.uiRevision == preUiRev + 1L)\n"
+                             "      check(h.dispatchUI(7, 0L, 0L, expectedRevision = preUiRev) == 0 && h.snapshot.value.revision == 3L)\n"
+                             "      check(h.dispatchUI(7, 0L, 0L, expectedRevision = h.snapshot.value.uiRevision) == 0 && h.snapshot.value.revision == 4L && h.snapshot.value.uiRevision == preUiRev + 2L)\n"
+                             "      enFlag = 0\n"
+                             "      h.updateViewport(405f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 5L && h.snapshot.value.uiRevision == preUiRev + 3L)\n"
+                             "      addBind = true\n"
+                             "      h.updateViewport(406f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 6L && h.snapshot.value.uiRevision == preUiRev + 4L)\n"
+                             "      enFlag = 1; addBind = false\n"
+                             "      check(h.dispatchUI(7, 0L, 0L) == 0 && h.snapshot.value.revision == 7L && h.snapshot.value.uiRevision == preUiRev + 5L)\n"
+                             "      h.updateViewport(407f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 8L && h.snapshot.value.uiRevision == preUiRev + 5L)\n"
+                             "      rootKey = 1L\n"
+                             "      check(h.migrateFromSnapshot(bigAmst) == 0 && h.snapshot.value.revision == 9L && h.snapshot.value.uiRevision == preUiRev + 6L)\n"
+                             "      h.updateViewport(402f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 10L && vw == (if (p == 0) 1000000L else 999788L))\n"
+                             "      check(h.resetStore() == 0 && h.snapshot.value.revision == 11L && h.snapshot.value.uiRevision == preUiRev + 7L)\n"
+                             "      h.updateViewport(403f, 800f, 2f)\n"
+                             "      check(h.snapshot.value.revision == 12L && vw == expW)\n"
+                             "      check(h.dispatchUI(7, 0L, 0L) == 0 && h.snapshot.value.revision == 13L && h.snapshot.value.uiRevision == preUiRev + 8L && vw == 999938L)\n"
+                             "      if (p != 0) {\n"
+                             "        check(h.dispatchUI(14, 0L, 0L, text = \"/home\") == 0 && h.snapshot.value.revision == 14L && h.snapshot.value.uiRevision == preUiRev + 9L && vw == 999937L)\n"
+                             "      }\n"
+                             "    }\n"
+                             "    val badInitCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, { _ -> throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_FUEL) }, b.entryUpdate, b.entryView, null, null)\n"
+                             "    var initThrew = false\n"
+                             "    try { MnKtStateHolder(cb = badInitCb, profile = p).close() } catch (t: MnKtRuntime.AlienTrap) { initThrew = (t.code == MnKtRuntime.AmStatus.ERR_FUEL) }\n"
+                             "    check(initThrew)\n"
+                             "    failFirst = true; vw = -1L\n"
+                             "    if (p == 0) {\n"
+                             "      var p0Threw = false\n"
+                             "      try { MnKtStateHolder(cb = cb, profile = 0).close() } catch (t: MnKtRuntime.AlienTrap) { p0Threw = (t.code == MnKtRuntime.AmStatus.ERR_INVALID) }\n"
+                             "      check(p0Threw && vw == 1000000L)\n"
+                             "    } else {\n"
+                             "      MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+                             "        check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == MnKtRuntime.AmStatus.ERR_INVALID && vw == 999938L)\n"
+                             "        check(h.dispatchUI(7, 0L, 0L) == MnKtRuntime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 0L)\n"
+                             "        check(h.renderRow(1L, 0L, 0L).first == MnKtRuntime.AmStatus.ERR_NO_ROW_RENDERER)\n"
+                             "        h.updateViewport(400f, 800f, 2f)\n"
+                             "        check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 1L && h.snapshot.value.lastError == null && vw == 999938L)\n"
+                             "        check(h.resetStore() == 0 && h.snapshot.value.revision == 2L && h.snapshot.value.lastError == null)\n"
+                             "      }\n"
+                             "      failFirst = true; retNil = true\n"
+                             "      MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+                             "        check(h.snapshot.value.revision == 0L && h.snapshot.value.uiRevision == 0L)\n"
+                             "        h.updateViewport(400f, 800f, 2f)\n"
+                             "        check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 0L && h.snapshot.value.lastError == null)\n"
+                             "        check(h.dispatchUI(7, 0L, 0L, expectedRevision = 0L) == 0 && h.snapshot.value.revision == 2L && h.snapshot.value.uiRevision == 1L)\n"
+                             "      }\n"
+                             "      retNil = false\n"
+                             "    }\n"
+                             "  }\n"
+                             "  // R13 Neon H1: hasNonzeroInsets propagates through updateViewport, migrateFromSnapshot, and resetStore (profile-2 reserveBack(16))\n"
+                             "  val baseStyle = MnKtRuntime.AmLayoutStyle()\n"
+                             "  val sBig = MnKtRuntime.AlienBytes(ByteArray(65528) { 'x'.code.toByte() }, false)\n"
+                             "  val sFull = MnKtRuntime.AlienBytes(ByteArray(64552) { 'a'.code.toByte() }, false)\n"
+                             "  val sRoom = MnKtRuntime.AlienBytes(ByteArray(64536) { 'a'.code.toByte() }, false)\n"
+                             "  fun mkCapTree(lastStr: MnKtRuntime.AlienBytes): MnKtRuntime.AlienVal {\n"
+                             "    val props = Array<MnKtRuntime.PropEntry>(96) { i -> MnKtRuntime.PropEntry(100, true, 0, if (i < 95) sBig else lastStr) }\n"
+                             "    return MnKtRuntime.AlienVal.VNodeVal(MnKtRuntime.AlienVNode(4, 1L, baseStyle, props, emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "  }\n"
+                             "  var useFullCap = true\n"
+                             "  val exactCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ -> mkCapTree(if (useFullCap) sFull else sRoom) }, null, null)\n"
+                             "  MnKtStateHolder(cb = exactCb, profile = 2).use { h ->\n"
+                             "    check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null)\n"
+                             "    val amst0 = h.snapshot.value.stateAmst\n"
+                             "    h.updateViewport(390f, 844f, 2f, 44f, 34f, 0f, 0f, 100f)\n"
+                             "    check(h.snapshot.value.revision == 1L && h.committedOfferedHeightQ4() == 12016)\n"
+                             "    useFullCap = false\n"
+                             "    h.updateViewport(390f, 844f, 2f, 44f, 34f, 0f, 0f, 100f)\n"
+                             "    check(h.snapshot.value.revision == 2L && h.committedOfferedHeightQ4() == (844 - 44 - 100) * 16)\n"
+                             "    useFullCap = true\n"
+                             "    check(h.migrateFromSnapshot(amst0) == MnKtRuntime.AmStatus.ERR_FRAME_LIMIT && h.snapshot.value.revision == 2L)\n"
+                             "    check(h.resetStore() == MnKtRuntime.AmStatus.ERR_FRAME_LIMIT && h.snapshot.value.revision == 2L)\n"
+                             "  }\n"
+                             "  // R15 Sol M1 + Neon M1 + Opus L1: live mock-Compose MnKtRootView mount, fixed-geometry holder swap, and boot-trap recovery\n"
+                             "  MockComp.reset()\n"
+                             "  val sz = IntSize(800, 1200)\n"
+                             "  val h1 = MnKtStateHolder(cb = b, profile = 2)\n"
+                             "  MockComp.compose(h1, sz)\n"
+                             "  check(h1.snapshot.value.revision == 2L && h1.committedOfferedHeightQ4() == 9120)\n"
+                             "  val h2 = MnKtStateHolder(cb = b, profile = 2)\n"
+                             "  MockComp.compose(h2, sz)\n"
+                             "  check(h2.snapshot.value.revision == 2L && h2.committedOfferedHeightQ4() == 9120)\n"
+                             "  var trapBoot = true\n"
+                             "  val trapCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { c, s -> if (trapBoot) { trapBoot = false; throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_INVALID) }; b.entryView(c, s) }, null, null)\n"
+                             "  val hTrap = MnKtStateHolder(cb = trapCb, profile = 2)\n"
+                             "  check(hTrap.snapshot.value.revision == 0L && hTrap.snapshot.value.lastError == MnKtRuntime.AmStatus.ERR_INVALID)\n"
+                             "  MockComp.compose(hTrap, sz)\n"
+                             "  check(hTrap.snapshot.value.revision == 1L && hTrap.snapshot.value.lastError == null && hTrap.committedOfferedHeightQ4() == 9120)\n"
+                             "  h1.close(); h2.close(); hTrap.close()\n"
+                             "  // R16 Sol M2: MnKtAppEntry retains ViewModel-backed holder across Activity recreation so key(holder, me) restores lazy-list row 42\n"
+                             "  val retainedStore = ViewModelStore()\n"
+                             "  MockComp.reset(); MockComp.savedRows.clear()\n"
+                             "  LocalViewModelStoreOwner.current = MockOwner(retainedStore)\n"
+                             "  LocalContext.current = Context()\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  val aeH1 = MockComp.lastHolder!!\n"
+                             "  val aeK1 = MockComp.activeKey!!\n"
+                             "  check(aeH1.snapshot.value.revision == 2L && aeH1.committedOfferedHeightQ4() == 9120 && MockComp.restoredRow == 0)\n"
+                             "  MockComp.savedRows[aeK1] = 42\n"
+                             "  // Recreate Activity with fresh owner sharing retainedStore: must preserve holder identity & restore row 42\n"
+                             "  MockComp.reset()\n"
+                             "  LocalViewModelStoreOwner.current = MockOwner(retainedStore)\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  val aeH2 = MockComp.lastHolder!!\n"
+                             "  check(aeH2 === aeH1 && MockComp.activeKey == aeK1 && MockComp.restoredRow == 42)\n"
+                             "  // R17 Opus L2: swapping LocalViewModelStoreOwner in-place without reset must re-key remember(owner)\n"
+                             "  val otherStore = ViewModelStore()\n"
+                             "  LocalViewModelStoreOwner.current = MockOwner(otherStore)\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  val aeH3 = MockComp.lastHolder!!\n"
+                             "  check(aeH3 !== aeH1 && aeH3.snapshot.value.revision == 2L)\n"
+                             "  retainedStore.clear(); otherStore.clear()\n"
+                             "  // ContextWrapper unwrapping fallback when LocalViewModelStoreOwner.current == null\n"
+                             "  val wrapStore = ViewModelStore()\n"
+                             "  MockComp.reset(); MockComp.savedRows.clear()\n"
+                             "  LocalViewModelStoreOwner.current = null\n"
+                             "  LocalContext.current = ContextWrapper(ContextWrapper(MockOwner(wrapStore)))\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  val wrapH1 = MockComp.lastHolder!!\n"
+                             "  MockComp.savedRows[MockComp.activeKey!!] = 19\n"
+                             "  MockComp.reset()\n"
+                             "  LocalContext.current = ContextWrapper(MockOwner(wrapStore))\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  check(MockComp.lastHolder === wrapH1 && MockComp.restoredRow == 19)\n"
+                             "  wrapStore.clear()\n"
+                             "  // Ownerless fallback uses DisposableEffect to dispose fallback holder cleanly\n"
+                             "  MockComp.reset(); MockComp.disposeAll()\n"
+                             "  LocalViewModelStoreOwner.current = null; LocalContext.current = Context()\n"
+                             "  MockComp.composeAppEntry(sz)\n"
+                             "  check(MockComp.lastHolder != null && MockComp.disposes.size == 1)\n"
+                             "  MockComp.disposeAll()\n"
+                             "}\n")))
+         (mn-jar (cat mnd "/mnkt.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" mn-jar
+                                  (cat mnd "/src/MockAndroid.kt") (cat mnd "/src/MockLifecycle.kt") (cat mnd "/src/MockVmCompose.kt")
+                                  (cat mnd "/src/MnKtShim.kt") (cat mnd "/src/MnKtMain.kt"))
+                            mn-non-ui) "kotlinc r12..r16 noop holder + AppEntry parity"))
+         (_ (run-ok (list java-bin "-jar" mn-jar) "run kotlinc r12..r16 noop holder + AppEntry parity"))
+         ;; 3. R13 Neon H2: Wildcard `_` parameter read after `(let ((_ nil)) ...)` must be rejected fail-closed by
+         ;;    validate-mir-mod AND conservatively keep flow enabled in analyze-mir-features; pure discard `_` compiles & boots cleanly.
+         (us-bad-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                          "(def update ((s State) (ev Event)) (cons s nil))\n"
+                          "(def- mk-v ((_ (vec i64))) (let ((_ nil)) (v-vstack 0 _ (vec (v-text 1 (default-style) \"hi\")))))\n"
+                          "(def view ((s State)) (mk-v (vec -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 1)))\n"))
+         (_ (need (match (sw/aot-compile-swift-src us-bad-src (nc/make-swiftemitopts "UsBad" t nil 2 63))
+                    ((sw/SwiftErr _ _) t) (_ nil)) "r13 wildcard _ read rejected by Swift emitter"))
+         (_ (need (match (kt/aot-compile-kotlin-src us-bad-src (nc/make-kotlinemitopts "UsBad" "com.shake.usbad" t nil 2 63))
+                    ((kt/KotlinErr _ _) t) (_ nil)) "r13 wildcard _ read rejected by Kotlin emitter"))
+         (_ (match (fe/fe-compile us-bad-src)
+              ((fe/FeOk m) (need (nf/mf-has-flow? (nf/analyze-mir-features m))
+                                 "r13 analyze-mir-features must conservatively retain FlowBox on wildcard _ read"))
+              ((fe/FeErr _ _) (need nil "fe-compile us-bad-src"))))
+         (us-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                      "(def update ((s State) (ev Event)) (cons s nil))\n"
+                      "(def- mk-v ((_ (vec i64))) (let ((_ nil)) (v-vstack 0 (default-style) (vec (v-text 1 (default-style) \"hi\")))))\n"
+                      "(def view ((s State)) (mk-v (vec -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 1)))\n"))
+         (us-sw (sw/swift-ok-src (sw/aot-compile-swift-src us-src (nc/make-swiftemitopts "UsSw" t nil 2 63))))
+         (us-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src us-src (nc/make-kotlinemitopts "UsKt" "com.shake.uskt" t nil 2 63))))
+         (us-ui (find-kt-content us-kt "UsKtUi.kt"))
+         (ua (str-find-idx us-ui "public data class UsKtEffectReceipt" 0))
+         (ub (str-find-idx us-ui "public typealias UsKtNativeViewSlot" 0))
+         (uc (str-find-idx us-ui "public class UsKtStateHolder(" 0))
+         (ud (str-find-idx us-ui "public class UsKtViewModel" 0))
+         (_ (need (and (> ua 0) (> ub ua) (> uc ub) (> ud uc)) "uskt shim bounds"))
+         (usd (cat d "/us_kt"))
+         (_ (run-ok (list "mkdir" "-p" (cat usd "/src")) "mkdir us_kt"))
+         (_ (write-file (cat usd "/src/UsKtShim.kt")
+                        (cat "package com.shake.uskt\nimport java.util.concurrent.atomic.AtomicLong\n"
+                             "public interface MutableState<T> { var value: T }\n"
+                             "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                             "public interface StateFlow<out T> { val value: T }\n"
+                             "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                             "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                             (sub us-ui ua ub) "\n" (sub us-ui uc ud) "\n")))
+         (us-non-ui (write-kt-except (cat usd "/src") us-kt "UsKtUi.kt"))
+         (_ (write-file (cat usd "/src/UsKtMain.kt")
+                        (cat "package com.shake.uskt\nfun main() {\n"
+                             "  UsKtStateHolder().use { h -> check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null) }\n"
+                             "  // R17 Sol M1 + R18 Opus L1/Neon L1: O(N) fixed-size Comparable<MountKey> + stable ID reuse on uniform-key 251-node deep chain,\n"
+                             "  // handler-ID-only rebind, cross-parent move, resetStore + edit, and 2000-way colliding-hash treeification\n"
+                             "  val b = UsKtKernel.callbacks(); val baseStyle = UsKtRuntime.AmLayoutStyle()\n"
+                             "  var leafEn = 1; var leafKey = 0L; var leafBind = false; var leafHandler = 9L\n"
+                             "  fun mkDeepChain(depth: Int): UsKtRuntime.AlienVal {\n"
+                             "    val lp = arrayOf(UsKtRuntime.PropEntry(11, false, leafEn, null))\n"
+                             "    val lb = if (leafBind) arrayOf(UsKtRuntime.BindEntry(4, leafHandler)) else emptyArray()\n"
+                             "    var cur = UsKtRuntime.AlienVNode(4, leafKey, baseStyle, lp, lb, emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)\n"
+                             "    for (i in 1 until depth) {\n"
+                             "      cur = UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), arrayOf(UsKtRuntime.AlienVal.VNodeVal(cur)), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)\n"
+                             "    }\n"
+                             "    return UsKtRuntime.AlienVal.VNodeVal(cur)\n"
+                             "  }\n"
+                             "  val deepCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ -> mkDeepChain(251) }, null, null)\n"
+                             "  UsKtStateHolder(cb = deepCb, profile = 2).use { h ->\n"
+                             "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+                             "    val fNext = h.javaClass.getDeclaredField(\"nextMountId\").apply { isAccessible = true }\n"
+                             "    val ids0 = fIds.get(h) as Map<*, *>\n"
+                             "    check(ids0 is java.util.TreeMap<*, *> && ids0.size == 251 && ids0.keys.none { it is String } && (fNext.get(h) as Long) == 251L)\n"
+                             "    @Suppress(\"UNCHECKED_CAST\") val sk0 = ids0.keys.map { it as Comparable<Any> }.sorted()\n"
+                             "    for (i in 1 until sk0.size) check(sk0[i - 1].compareTo(sk0[i]) < 0)\n"
+                             "    val u0 = h.snapshot.value.uiRevision\n"
+                             "    for (step in 1..20) h.updateViewport(390f + step, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 && (fNext.get(h) as Long) == 251L)\n"
+                             "    leafEn = 0; h.updateViewport(420f, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 1L && (fNext.get(h) as Long) == 251L)\n"
+                             "    leafBind = true; h.updateViewport(421f, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 2L && (fNext.get(h) as Long) == 251L)\n"
+                             "    leafHandler = 10L; h.updateViewport(422f, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 3L && (fNext.get(h) as Long) == 251L)\n"
+                             "    leafKey = 2L; h.updateViewport(423f, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 4L && (fNext.get(h) as Long) == 252L)\n"
+                             "    check(h.resetStore() == 0 && (fNext.get(h) as Long) == 251L)\n"
+                             "    val uR = h.snapshot.value.uiRevision\n"
+                             "    leafKey = 3L; h.updateViewport(424f, 844f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == uR + 1L && (fNext.get(h) as Long) == 252L)\n"
+                             "  }\n"
+                             "  // Cross-parent move of identically keyed leaf + 2000-node colliding-hash siblings (Comparable<MountKey> treeification)\n"
+                             "  var underB = false\n"
+                             "  val moveCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ ->\n"
+                             "      val lf = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, 1L, baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "      val cA = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 10L, baseStyle, emptyArray(), emptyArray(), if (underB) emptyArray() else arrayOf(lf), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "      val cB = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 20L, baseStyle, emptyArray(), emptyArray(), if (underB) arrayOf(lf) else emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "      UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), arrayOf(cA, cB), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "    }, null, null)\n"
+                             "  UsKtStateHolder(cb = moveCb, profile = 2).use { h ->\n"
+                             "    val u0 = h.snapshot.value.uiRevision\n"
+                             "    underB = true; h.updateViewport(400f, 800f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 1L)\n"
+                             "  }\n"
+                             "  val colKids = Array<UsKtRuntime.AlienVal>(2000) { i ->\n"
+                             "    val k = ((i + 1).toLong() shl 32) or (i + 1).toLong()\n"
+                             "    UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, k, baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "  }\n"
+                             "  val colCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ -> UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), colKids, 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)) }, null, null)\n"
+                             "  UsKtStateHolder(cb = colCb, profile = 2).use { h ->\n"
+                             "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+                             "    val ids = fIds.get(h) as Map<*, *>\n"
+                             "    check(ids is java.util.TreeMap<*, *> && ids.size == 2001)\n"
+                             "    @Suppress(\"UNCHECKED_CAST\") val sk = ids.keys.map { it as Comparable<Any> }.sorted()\n"
+                             "    for (i in 1 until sk.size) check(sk[i - 1].compareTo(sk[i]) < 0)\n"
+                             "    val u0 = h.snapshot.value.uiRevision\n"
+                             "    h.updateViewport(401f, 800f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0)\n"
+                             "  }\n"
+                             "  // R19 Sol M1: shrink from 10,001 nodes to 1 node must swap baseMountIds/baseMountSig (no retained peak bucket array)\n"
+                             "  var big = true\n"
+                             "  val bigKids = Array<UsKtRuntime.AlienVal>(10000) { i ->\n"
+                             "    UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, (i + 1).toLong(), baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "  }\n"
+                             "  val shrinkCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ -> UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), if (big) bigKids else emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)) }, null, null)\n"
+                             "  UsKtStateHolder(cb = shrinkCb, profile = 2).use { h ->\n"
+                             "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+                             "    val fSig = h.javaClass.getDeclaredField(\"baseMountSig\").apply { isAccessible = true }\n"
+                             "    val idsBig = fIds.get(h) as Map<*, *>\n"
+                             "    val sigBig = fSig.get(h) as Map<*, *>\n"
+                             "    check(idsBig is java.util.TreeMap<*, *> && idsBig.size == 10001 && sigBig.size == 10001)\n"
+                             "    big = false\n"
+                             "    for (step in 1..21) h.updateViewport(390f + step, 844f, 2f)\n"
+                             "    val idsSmall = fIds.get(h) as Map<*, *>\n"
+                             "    val sigSmall = fSig.get(h) as Map<*, *>\n"
+                             "    check(idsSmall is java.util.TreeMap<*, *> && idsSmall.size == 1 && sigSmall.size == 1 && idsSmall !== idsBig && sigSmall !== sigBig)\n"
+                             "  }\n}\n")))
+         (us-jar (cat usd "/uskt.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" us-jar (cat usd "/src/UsKtShim.kt") (cat usd "/src/UsKtMain.kt")) us-non-ui) "kotlinc r13 underscore shadow parity"))
+         (_ (run-ok (list java-bin "-jar" us-jar) "run kotlinc r13 underscore shadow parity"))
+         (usa (str-find-idx us-sw "\n#if canImport(SwiftUI)" 0))
+         (usb (str-find-idx us-sw "\n@MainActor\npublic final class UsSwStore:" 0))
+         (usc (str-find-idx us-sw "\npublic struct UsSwRootView<" 0))
+         (_ (need (and (> usa 0) (> usb usa) (> usc usb)) "ussw shim bounds"))
+         (_ (write-file (cat d "/us_sw.swift")
+                        (cat (sub us-sw 0 usa)
+                             "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                             "public struct UsSwEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                             (sub us-sw usb usc)
+                             "\n@main struct UsSwMain {\n  @MainActor static func main() {\n"
+                             "    let s = UsSwStore(); precondition(s.snapshot.revision == 1 && s.initError == 0)\n"
+                             "  }\n}\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/us_sw.swift") "-o" (cat d "/us_sw_bin")) "swiftc r13 underscore shadow parity"))
+         (_ (run-ok (list (cat d "/us_sw_bin")) "run swiftc r13 underscore shadow parity"))
+         ;; 4. R17 Opus L1: Swift noop WireTree lazy rows all sharing key 0 must match by effKey == rowIndex (persistent wireIds on resize)
+         (k0-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+                      "(def update ((s State) (e Event)) (cons s nil))\n"
+                      "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255 0) 42 50 640 2 4 0 0 0))))\n"
+                      "(def render-row ((s State) (lid i64) (idx i64)) (v-text 0 (default-style) (int->str idx)))\n"))
+         (k0-sw (sw/swift-ok-src (sw/aot-compile-swift-src k0-src (nc/make-swiftemitopts "K0Sw" t nil 2 63))))
+         (k0a (str-find-idx k0-sw "\n#if canImport(SwiftUI)" 0))
+         (k0b (str-find-idx k0-sw "\n@MainActor\npublic final class K0SwStore:" 0))
+         (k0c (str-find-idx k0-sw "\npublic struct K0SwRootView<" 0))
+         (_ (need (and (> k0a 0) (> k0b k0a) (> k0c k0b)) "k0sw shim bounds"))
+         (_ (write-file (cat d "/k0_sw.swift")
+                        (cat (sub k0-sw 0 k0a)
+                             "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                             "public struct K0SwEffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
+                             (sub k0-sw k0b k0c)
+                             "\n@main struct K0SwMain {\n  @MainActor static func main() {\n"
+                             "    let s = K0SwStore()\n"
+                             "    s.updateViewport(widthPt: 400, heightPt: 600, scale: 2)\n"
+                             "    let l0 = s.snapshot.mainRoot!.children[0]\n"
+                             "    precondition(l0.rowChildren.count == 17)\n"
+                             "    for i in 0..<l0.rowChildren.count { precondition(l0.rowChildren[i].vnode.key == 0 && l0.rowChildren[i].effKey == Int64(i)) }\n"
+                             "    let ids0 = l0.rowChildren.map { $0.wireId }\n"
+                             "    s.updateViewport(widthPt: 400, heightPt: 1000, scale: 2)\n"
+                             "    let l1 = s.snapshot.mainRoot!.children[0]\n"
+                             "    precondition(l1.rowChildren.count == 27 && l1.scrollGen == 1)\n"
+                             "    for i in 0..<ids0.count { precondition(l1.rowChildren[i].wireId == ids0[i] && l1.rowChildren[i].effKey == Int64(i)) }\n"
+                             "  }\n}\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/k0_sw.swift") "-o" (cat d "/k0_sw_bin")) "swiftc r17 key-0 lazy row effKey persistence"))
+         (_ (run-ok (list (cat d "/k0_sw_bin")) "run swiftc r17 key-0 lazy row effKey persistence"))
+         ;; 5. R19 Opus L3: Kotlin noop MountKey aux (kind 9 listId) must distinguish same-key lazy-list mounts
+         (k0-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src k0-src (nc/make-kotlinemitopts "K0Kt" "com.shake.k0kt" t nil 2 63))))
+         (k0-ui (find-kt-content k0-kt "K0KtUi.kt"))
+         (k0ka (str-find-idx k0-ui "public data class K0KtEffectReceipt" 0))
+         (k0kb (str-find-idx k0-ui "public typealias K0KtNativeViewSlot" 0))
+         (k0kc (str-find-idx k0-ui "public class K0KtStateHolder(" 0))
+         (k0kd (str-find-idx k0-ui "public class K0KtViewModel" 0))
+         (_ (need (and (> k0ka 0) (> k0kb k0ka) (> k0kc k0kb) (> k0kd k0kc)) "k0kt shim bounds"))
+         (k0d (cat d "/k0_kt"))
+         (_ (run-ok (list "mkdir" "-p" (cat k0d "/src")) "mkdir k0_kt"))
+         (_ (write-file (cat k0d "/src/K0KtShim.kt")
+                        (cat "package com.shake.k0kt\nimport java.util.concurrent.atomic.AtomicLong\n"
+                             "public interface MutableState<T> { var value: T }\n"
+                             "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                             "public interface StateFlow<out T> { val value: T }\n"
+                             "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                             "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                             (sub k0-ui k0ka k0kb) "\n" (sub k0-ui k0kc k0kd) "\n")))
+         (k0-non-ui (write-kt-except (cat k0d "/src") k0-kt "K0KtUi.kt"))
+         (_ (write-file (cat k0d "/src/K0KtMain.kt")
+                        (cat "package com.shake.k0kt\nfun main() {\n"
+                             "  val b = K0KtKernel.callbacks(); val st = K0KtRuntime.AmLayoutStyle()\n"
+                             "  var lid = 42L\n"
+                             "  val cb = K0KtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                             "    { _, _ ->\n"
+                             "      val ll = K0KtRuntime.AlienVal.VNodeVal(K0KtRuntime.AlienVNode(9, 2L, st, emptyArray(), emptyArray(), emptyArray(), 0L, lid, 50L, 640, 2, 4, false, 0L, 0L))\n"
+                             "      K0KtRuntime.AlienVal.VNodeVal(K0KtRuntime.AlienVNode(1, 1L, st, emptyArray(), emptyArray(), arrayOf(ll), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                             "    }, null, b.entryRenderRow)\n"
+                             "  K0KtStateHolder(cb = cb, profile = 2).use { h ->\n"
+                             "    val fNext = h.javaClass.getDeclaredField(\"nextMountId\").apply { isAccessible = true }\n"
+                             "    val u0 = h.snapshot.value.uiRevision\n"
+                             "    check((fNext.get(h) as Long) == 2L)\n"
+                             "    lid = 99L; h.updateViewport(400f, 800f, 2f)\n"
+                             "    check(h.snapshot.value.uiRevision == u0 + 1L && (fNext.get(h) as Long) == 3L)\n"
+                             "  }\n}\n")))
+         (k0-jar (cat k0d "/k0kt.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" k0-jar (cat k0d "/src/K0KtShim.kt") (cat k0d "/src/K0KtMain.kt")) k0-non-ui) "kotlinc r19 aux listId parity"))
+         (_ (run-ok (list java-bin "-jar" k0-jar) "run kotlinc r19 aux listId parity")))
+    0))
+
 ;; Verify Wave-2 Round-5 guarantees: Swift noop bounded visible+overscan row validation pre-commit
 ;; (rollback on row overflow + errViewportRows + viewport rollback) and Kotlin noop viewport boundaries + dispatchUI validation.
 (def- check-wave2-r5-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* (;; 1. Swift noop Store: 2-row list migrating to row layout overflow returns errOverflow, stays at rev 1, retains valid row 0
+  (let* ((_ (check-wave2-r6-probes d swiftc))
+         (_ (check-wave2-r12-r16-probes d swiftc kotlinc java-bin))
+         ;; 1. Swift noop Store: 2-row list migrating to row layout overflow returns errOverflow, stays at rev 1, retains valid row 0
          (row-src (cat "(struct State (bad i64))\n(def init () -> State (make-State 0))\n"
                        "(def update ((s State) (e Event)) (cons s nil))\n"
                        "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 3200 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255 0) 42 2 640 2 4 0 0 0))))\n"
@@ -2800,8 +3951,32 @@
                          "      MainActor.assumeIsolated { rb.nestedRc = st.resetStore() }\n"
                          "    })\n"
                          "    precondition(st.migrateFromSnapshot(a0) == PfR3Runtime.AmStatus.ok)\n"
-                         "    precondition(rb.nestedRc == PfR3Runtime.AmStatus.errBusy && st.snapshot.revision == 2)\n"
+                         "    precondition(rb.nestedRc == PfR3Runtime.AmStatus.errBusy && st.snapshot.revision == 4)\n"
                          "    precondition(st.renderRow(listId: 42, rowIndex: 0)?.kind == 4)\n"
+                         "    // R16 Sol M1: Swift noop Store preserves committed lazy-row window, scroll metadata, and persistent wireIds\n"
+                         "    let stW = PfR3Store()\n"
+                         "    guard let mr0 = stW.snapshot.mainRoot else { fatalError(\"boot mainRoot nil\") }\n"
+                         "    precondition(mr0.vnode.kind == 9 && mr0.wireId == 1 && mr0.rowChildren.count == 21)\n"
+                         "    precondition(mr0.maxScroll == 6387984 && mr0.scrollY == 0 && mr0.scrollGen == 0 && mr0.jumpSeq == 0)\n"
+                         "    for (i, rw) in mr0.rowChildren.enumerated() { precondition(rw.effKey == Swift.Int64(i) && rw.wireId == Swift.UInt32(2 + i)) }\n"
+                         "    stW.updateViewport(widthPt: 400, heightPt: 600, scale: 2, safeTop: 0, safeBot: 0, safeLeft: 0, safeRight: 0, kbBot: 0)\n"
+                         "    guard let mr1 = stW.snapshot.mainRoot else { fatalError(\"400x600 mainRoot nil\") }\n"
+                         "    precondition(mr1.wireId == 1 && mr1.rowChildren.count == 17 && mr1.maxScroll == 6390400 && mr1.scrollGen == 0)\n"
+                         "    for (i, rw) in mr1.rowChildren.enumerated() { precondition(rw.effKey == Swift.Int64(i) && rw.wireId == Swift.UInt32(2 + i)) }\n"
+                         "    stW.updateViewport(widthPt: 400, heightPt: 1000, scale: 2, safeTop: 0, safeBot: 0, safeLeft: 0, safeRight: 0, kbBot: 0)\n"
+                         "    guard let mr2 = stW.snapshot.mainRoot else { fatalError(\"400x1000 mainRoot nil\") }\n"
+                         "    precondition(mr2.wireId == 1 && mr2.rowChildren.count == 27 && mr2.maxScroll == 6384000 && mr2.scrollGen == 1)\n"
+                         "    for i in 0..<17 { precondition(mr2.rowChildren[i].effKey == Swift.Int64(i) && mr2.rowChildren[i].wireId == Swift.UInt32(2 + i)) }\n"
+                         "    for i in 17..<27 { precondition(mr2.rowChildren[i].effKey == Swift.Int64(i) && mr2.rowChildren[i].wireId == Swift.UInt32(23 + (i - 17))) }\n"
+                         "    let amstW = stW.snapshot.stateAmst\n"
+                         "    precondition(stW.migrateFromSnapshot(amstW) == PfR3Runtime.AmStatus.ok)\n"
+                         "    guard let mr3 = stW.snapshot.mainRoot else { fatalError(\"migrate mainRoot nil\") }\n"
+                         "    precondition(mr3.wireId == 1 && mr3.rowChildren.count == 27 && mr3.maxScroll == 6384000 && mr3.scrollGen == 0)\n"
+                         "    for (i, rw) in mr3.rowChildren.enumerated() { precondition(rw.effKey == Swift.Int64(i) && rw.wireId == Swift.UInt32(2 + i)) }\n"
+                         "    precondition(stW.resetStore() == PfR3Runtime.AmStatus.ok)\n"
+                         "    guard let mr4 = stW.snapshot.mainRoot else { fatalError(\"reset mainRoot nil\") }\n"
+                         "    precondition(mr4.wireId == 1 && mr4.rowChildren.count == 27 && mr4.maxScroll == 6384000 && mr4.scrollGen == 0)\n"
+                         "    for (i, rw) in mr4.rowChildren.enumerated() { precondition(rw.effKey == Swift.Int64(i) && rw.wireId == Swift.UInt32(2 + i)) }\n"
                          "  }\n}\n"))
          (_ (write-file (cat d "/PfR3Lib.swift") pfr3-lib))
          (_ (write-file (cat d "/PfR3Main.swift") pfr3-main))
@@ -2819,7 +3994,16 @@
          (pf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PfR3Kt" "com.shake.pfr3" t nil 2 63))))
          (pf-ui (find-kt-content pf-kt "PfR3KtUi.kt"))
          (_ (need (str-contains? pf-ui "public fun updateViewport(") "noop kt retains updateViewport"))
-         (_ (need (str-contains? pf-ui "public fun dispatchUI(") "noop kt retains dispatchUI")))
+         (_ (need (str-contains? pf-ui "public fun dispatchUI(") "noop kt retains dispatchUI"))
+         ;; R14/R15/R16 Sol M1/M2 + Neon M1 + Opus L1: noop Compose RootView scopes viewport/remember state to key(holder, me),
+         ;; reports viewport size & safe insets to holder.updateViewport, and AppEntry retains ViewModel across Activity recreation
+         (_ (need (str-contains? pf-ui "key(holder, me) {") "noop kt RootView keys by (holder, me)"))
+         (_ (need (str-contains? pf-ui "LaunchedEffect(rootW, rootH, density.density, safeTopDp, safeBotDp, safeLeftDp, safeRightDp)") "noop kt RootView launches viewport effect"))
+         (_ (need (str-contains? pf-ui "holder.updateViewport(rootW, rootH, density.density, safeTopDp, safeBotDp, safeLeftDp, safeRightDp, 0f)") "noop kt RootView calls holder.updateViewport"))
+         (_ (need (str-contains? pf-ui "LocalViewModelStoreOwner.current") "noop kt AppEntry uses LocalViewModelStoreOwner"))
+         (_ (need (str-contains? pf-ui "ViewModelProvider(owner") "noop kt AppEntry retains holder in ViewModel"))
+         (_ (need (str-contains? pf-ui "PfR3KtViewModel()") "noop kt AppEntry constructs PfR3KtViewModel"))
+         (_ (need (str-contains? pf-ui "DisposableEffect(fallback)") "noop kt ownerless AppEntry disposes fallback")))
     0))
 
 ;; Verify Swift 6 M2 fail-closed custom-hook validation across init, event, migrate, and renderRow.
