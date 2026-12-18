@@ -1132,15 +1132,15 @@
   (or (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw")
       (equal nm "rt_r4_byte_op_hw") (equal nm "rt_r4_swizzle4_hw")
       (equal nm "rt_r4_deinterleave_hw") (equal nm "rt_r4_interleave_hw")
-      (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw") (equal nm "rt_r4_resample_h_hw")
+      (equal nm "rt_r4_resample_h_hw")
       (equal nm "rt_r4_resample_v16_hw") (equal nm "rt_r5_png_unfilter_hw")
       (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
       (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
 
-;; Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
-;; AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+;; Template-pinned `rt` AVX-512 HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+;; AVX-512 modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
 (def- xav-fp-hw-avx512-rt-p ((nm str)) -> bool
-  (equal nm "rt_simd_batch_hw"))
+  (or (equal nm "rt_simd_batch_hw") (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw")))
 
 ;; Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 (def- xav-fp-rtsv-p ((nm str)) -> bool
@@ -1254,7 +1254,7 @@
               ((not (has o2i tgt))
                (vec (cat nm "@" (str pc) ": intra-item branch/call targets mid-instruction offset " (str tgt)) nil nil nil))
               ((and (eq kd 'call) (not (fx= tgt ist)) (not (eq (at it 1) 'stub))
-                    (not (and (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm))))
+                    (not (and (eq (at it 1) 'rt) (or (xav-fp-hw-avx2-rt-p nm) (xav-fp-hw-avx512-rt-p nm)))))
                (vec (cat nm "@" (str pc) ": call targets nonzero interior offset of self") nil nil nil))
               ((and (eq kd 'call) (fx= tgt ist))
                (xav-fp-check-item-insts insts o2i (fx+ i 1) n it iv niv det-st det-en sse-st vbase text-end dv rw-end g-fma g-f16 g-s41 g-512 dranges

@@ -861,10 +861,87 @@
               (req-cuda (progn (ok "cuda daemon" sess-r) t))
               (t (progn (print (cat "[SKIP] m13_cr16_sharded_upgrade_test: CUDA unavailable (" (format-sexp sess-r) ")")) t)))))))))
 
+;; Counts leaked blob files (`b_*.bin`) left inside a daemon session directory.
+(def- count-blob-files ((xs (list str)) (n i64)) -> i64
+  (if (null xs)
+    n
+    (let ((f (car xs)))
+      (count-blob-files (cdr xs)
+                        (if (and (s/starts-with f "b_") (s/ends-with f ".bin")) (fx+ n 1) n)))))
+
+;; Parses an integer `key=<N>` field from an `rt-info` payload, returning -1 if absent.
+(def- info-i64 ((info str) (key str)) -> i64
+  (let* ((pat (cat key "="))
+         (idx (s/index-of info pat)))
+    (if (fx< idx 0)
+      -1
+      (let* ((rest (sub info (fx+ idx (len pat)) (len info)))
+             (sp (s/index-of rest " "))
+             (tok (if (fx< sp 0) rest (sub rest 0 sp)))
+             (v (s/parse-int-strict tok)))
+        (if (null v) -1 v)))))
+
+;; Gate 1B (CPU daemon, runs without CUDA): verifies zero blob and handle leaks on error paths in
+;; sharded-load-ptx-kernel!, sharded-csr-update-i32! (legacy), and sharded-csr-init! (legacy).
+(def- gate-1b-cpu-leak-hygiene! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((bin-r (resolve-daemon!)))
+    (if (not (and (pairp bin-r) (eq (car bin-r) 'ok)))
+      (progn (print (cat "[SKIP] gate-1b-cpu-leak-hygiene: daemon unavailable (" (format-sexp bin-r) ")")) t)
+      (let ((sr (rt/rt-start (cdr bin-r) "cpu")))
+        (if (not (and (pairp sr) (eq (car sr) 'ok)))
+          (progn (print (cat "[SKIP] gate-1b-cpu-leak-hygiene: cpu daemon unavailable (" (format-sexp sr) ")")) t)
+          (let* ((sess (cdr sr))
+                 (sdir (rt/rtsession-dir sess))
+                 (tr (xa-try
+                       (lambda ()
+                         ;; 1. Failed sharded-load-ptx-kernel! must BLOB_ACK on ERR_NO_CUDA, ERR_INVALID_ARG, ERR_INVALID.
+                         (let* ((long-nm (cat (s/repeat "k" 128) "x"))
+                                (r1 (sops/sharded-load-ptx-kernel! sess "leak_k1" ".version 8.0\n" 256))
+                                (r2 (sops/sharded-load-ptx-kernel! sess "leak_k2" ".version 8.0\n" 0))
+                                (r3 (sops/sharded-load-ptx-kernel! sess long-nm ".version 8.0\n" 256))
+                                (info1 (ok "info1" (rt/rt-rpc sess "INFO"))))
+                           (check "ptx fail ERR_NO_CUDA" (eq (car r1) 'err))
+                           (check "ptx fail ERR_INVALID_ARG" (eq (car r2) 'err))
+                           (check "ptx fail ERR_INVALID" (eq (car r3) 'err))
+                           (check "ptx fail 0 blob files on disk" (fx= (count-blob-files (sys-readdir sdir) 0) 0))
+                           (check "ptx fail active_blobs=0" (fx= (info-i64 info1 "active_blobs") 0)))
+                         ;; 2. Legacy sharded-csr-update-i32! must free temporary handle when cg-copy-into! fails.
+                         (let* ((cb (sops/make-shardedcsrbuf nil nil nil 999999 999998 3 2 2 '(10)))
+                                (offs (i32-vec-from-list '(0 1 2)))
+                                (idxs (i32-vec-from-list '(0 1)))
+                                (uerr (xa-try (lambda () (sops/sharded-csr-update-i32! sess cb offs idxs))))
+                                (info2 (ok "info2" (rt/rt-rpc sess "INFO"))))
+                           (check "legacy csr update fails on bad dst" (not (eq (at uerr 0) 'ok)))
+                           (check "legacy csr update active_handles=0" (fx= (info-i64 info2 "active_handles") 0)))
+                         ;; 3. Legacy sharded-csr-init! must free offsets handle if indices upload fails (BLOB_ALLOC on 0500 dir).
+                         (let* ((sc (rt/rtsession-shm-cap sess))
+                                (nnz3 (fx+ (fx/ (if (fx> sc 256) sc 256) 4) 16))
+                                (offs3 (i32-vec-from-list (list 0 1 nnz3)))
+                                (idxs3 (i32-vec-make nnz3 0))
+                                (ch1 (sh/exec-cmd (list "chmod" "0500" sdir) ""))
+                                (ierr (if (fx= (at ch1 0) 0)
+                                        (let ((res (xa-try (lambda () (sops/sharded-csr-init! sess offs3 idxs3 2 '(10) nil)))))
+                                          (sh/exec-cmd (list "chmod" "0700" sdir) "")
+                                          res)
+                                        (vec 'skip nil)))
+                                (info3 (ok "info3" (rt/rt-rpc sess "INFO"))))
+                           (if (eq (at ierr 0) 'skip)
+                             t
+                             (progn
+                               (check (cat "legacy csr init fails on 2nd upload: " (format-sexp ierr)) (not (eq (at ierr 0) 'ok)))
+                               (check "legacy csr init active_handles=0" (fx= (info-i64 info3 "active_handles") 0))
+                               (check "legacy csr init active_blobs=0" (fx= (info-i64 info3 "active_blobs") 0)))))))))
+            (sh/exec-cmd (list "chmod" "0700" sdir) "")
+            (rt/rt-stop sess)
+            (if (eq (at tr 0) 'ok)
+              (progn (print "[PASS] Gate 1B (CPU blob/handle leak hygiene)") t)
+              (error (str (at tr 1))))))))))
+
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr16-w4"))
          (_g1 (gate-1-pure!))
+         (_g1b (gate-1b-cpu-leak-hygiene!))
          (_g2 (run-gpu-gates! dir)))
     (sh/rm-rf dir)
     (print "M13_CR16_SHARDED_UPGRADE_PASS")
