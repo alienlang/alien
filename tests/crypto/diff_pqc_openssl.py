@@ -3,8 +3,8 @@
 Live differential interop of Alien SHA-3 / SHAKE / ML-KEM / X25519MLKEM768 against host OpenSSL (3.5+).
 
 Compiles tests/crypto/pqc_mlkem_test.aln once at -O2 (pure, --strict-types --caps none) and drives its `rpc`
-entry point, comparing every output bit for bit with Python hashlib (SHA-3 / SHAKE), the `openssl` CLI (ML-KEM-768
-and ML-KEM-1024 keygen / deterministic encaps via hexikme / decaps, X25519) and libcrypto through ctypes (the TLS
+entry point, comparing every output bit for bit with Python hashlib (SHA-3 / SHAKE), the `openssl` CLI (ML-KEM-512,
+ML-KEM-768 and ML-KEM-1024 keygen / deterministic encaps via hexikme / decaps, X25519) and libcrypto through ctypes (the TLS
 X25519MLKEM768 hybrid KEM, NamedGroup 0x11EC). Exits 0 only with zero mismatches; checks that need a missing tool
 print [SKIP] lines. Also reports ML-KEM-768 KeyGen / Encaps / Decaps throughput next to `openssl speed`.
 
@@ -30,6 +30,7 @@ TEST_SRC = "tests/crypto/pqc_mlkem_test.aln"
 Q = 3329
 
 PARAMS = {
+    512: {"name": "ML-KEM-512", "k": 2, "oid": "2.16.840.1.101.3.4.4.1", "ek": 800, "dk": 1632, "ct": 768},
     768: {"name": "ML-KEM-768", "k": 3, "oid": "2.16.840.1.101.3.4.4.2", "ek": 1184, "dk": 2400, "ct": 1088},
     1024: {"name": "ML-KEM-1024", "k": 4, "oid": "2.16.840.1.101.3.4.4.3", "ek": 1568, "dk": 3168, "ct": 1568},
 }
@@ -343,7 +344,7 @@ def diff_mlkem(ctx):
     ver = ossl(ctx, "version").stdout.decode().strip()
     print("[INFO] " + ver)
     jobs = []
-    for level in (768, 1024):
+    for level in (512, 768, 1024):
         for i in range(ctx.args.trials):
             jobs.append(("main", level, i))
             jobs.append(("ossl", level, i))

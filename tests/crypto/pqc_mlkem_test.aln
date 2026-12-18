@@ -1,12 +1,12 @@
 ;;; tests/crypto/pqc_mlkem_test.aln -- Pure regression suite for crypto_sha3, crypto_mlkem_ntt and
-;;; crypto_mlkem (FIPS 202, FIPS 203, X25519MLKEM768 and mlkem768x25519-sha256).
+;;; crypto_mlkem (FIPS 202, FIPS 203 ML-KEM-512/768/1024, X25519MLKEM768 and mlkem768x25519-sha256).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_mlkem_test.aln --run main
 ;;; `main` checks SHA-3 / SHAKE known answers and streaming parity, the NTT against schoolbook negacyclic
 ;;; multiplication, exhaustive reductions and Compress_d / Decompress_d, ByteEncode / ByteDecode round trips and the
-;;; modulus check, CBD bounds, ML-KEM-768 / ML-KEM-1024 known answers (cross-checked against OpenSSL), implicit
-;;; rejection, input validation and the hybrid combiners. `rpc` is the pure request handler that
+;;; modulus check, CBD bounds, ML-KEM-512 / ML-KEM-768 / ML-KEM-1024 known answers (cross-checked against OpenSSL),
+;;; implicit rejection, input validation and the hybrid combiners. `rpc` is the pure request handler that
 ;;; tests/crypto/diff_pqc_openssl.py drives for live differential runs against OpenSSL.
 
 (import crypto :as c)
@@ -300,6 +300,83 @@
 ;; ML-KEM
 ;; ---------------------------------------------------------------------------
 
+;; ML-KEM-512 known answers from OpenSSL for seed = 00..3f and m = 64..83, plus expanded-key parity and rejection.
+(def- t-mlkem512 ((tl Tally)) -> Tally
+  (let* ((kp (keys-or-die (k/mlkem512-keygen-seed (pat-seq 64 0))))
+         (ek (k/kemkeys-ek kp))
+         (dk (k/kemkeys-dk kp))
+         (enc (enc-or-die (k/mlkem512-encaps-internal ek (pat-seq 32 100))))
+         (ct (k/kemenc-ct enc))
+         (bad (flip ct 0 0))
+         (z (sub dk 1600 1632))
+         (ekey (res/ok-val (k/mlkem512-expand-ek ek)))
+         (dkey (res/ok-val (k/mlkem512-expand-dk dk)))
+         (enc-x (enc-or-die (k/mlkem-encaps-expanded ekey (pat-seq 32 100)))))
+    (->> tl
+      (ckb "512 sizes" (and (fx= (len ek) 800) (fx= (len dk) 1632) (fx= (len ct) 768)))
+      (ck "512 ek" "82f101ff648063b376e2bb6c5b7455f655a50c2feadade150efa0e0e6f365aea" (he (s3/sha3-256 ek)))
+      (ck "512 dk" "0bd3f5df01098ac9c29d687c7f1bd0588a5573feeef8f1e3b4573fa7f6ab57c8" (he (s3/sha3-256 dk)))
+      (ck "512 ct" "144d39e2ea1f02e0404dc85dca8ef2b51f1813212ab2af4d8a1d0362c4c60ae8" (he (s3/sha3-256 ct)))
+      (ck "512 ss" "3a607cff6eafff95c45dcfb474aba90719265620a28c465f3f6ffe39d5dc5f18" (he (k/kemenc-ss enc)))
+      (ck "512 expanded encaps ct" (he ct) (he (k/kemenc-ct enc-x)))
+      (ck "512 expanded encaps ss" (he (k/kemenc-ss enc)) (he (k/kemenc-ss enc-x)))
+      (ck "512 decaps" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem512-decaps dk ct))))
+      (ck "512 expanded decaps" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem-decaps-expanded dkey ct))))
+      (ck "512 decaps seed" (he (k/kemenc-ss enc)) (he (ok-str (k/mlkem512-decaps-seed (pat-seq 64 0) ct))))
+      (ck "512 implicit rejection" "3cd6d191751c337ddc40dc3e2fb9cdc1570ddea75b5497a6be8dcca3ca1d7d7c"
+          (he (ok-str (k/mlkem512-decaps dk bad))))
+      (ck "512 expanded rejection" "3cd6d191751c337ddc40dc3e2fb9cdc1570ddea75b5497a6be8dcca3ca1d7d7c"
+          (he (ok-str (k/mlkem-decaps-expanded dkey bad))))
+      (ck "512 rejection = J(z || c)" (he (s3/shake256 (cat z bad) 32)) (he (ok-str (k/mlkem512-decaps dk bad))))
+      (ck "512 expand-seed" (he dk) (he (ok-str (k/mlkem512-expand-seed (pat-seq 64 0)))))
+      (t-validate512 ek dk ct))))
+
+;; True when an expand-ek result is an Err.
+(def- ekey-err ((r (res/Result k/EncapsKey str))) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err _e) t)))
+
+;; True when an expand-dk result is an Err.
+(def- dkey-err ((r (res/Result k/DecapsKey str))) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err _e) t)))
+
+;; Length, modulus, expanded-key, cross-parameter and hash-check rejections for ML-KEM-512.
+(def- t-validate512 ((ek str) (dk str) (ct str) (tl Tally)) -> Tally
+  (let* ((nc (cat (bytes-byte 255) (bytes-byte 15) (sub ek 2 800)))
+         (m (pat-seq 32 100))
+         (ekey (res/ok-val (k/mlkem512-expand-ek ek)))
+         (dkey (res/ok-val (k/mlkem512-expand-dk dk)))
+         (dk768 (k/kemkeys-dk (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0)))))
+         (dkey768 (res/ok-val (k/mlkem768-expand-dk dk768))))
+    (->> tl
+      (ckb "512 check-ek ok" (k/mlkem512-check-ek ek))
+      (ckb "512 check-ek rejects coeff >= q" (not (k/mlkem512-check-ek nc)))
+      (ckb "512 encaps rejects coeff >= q" (enc-err (k/mlkem512-encaps-internal nc m)))
+      (ckb "512 encaps rejects last coeff >= q"
+           (enc-err (k/mlkem512-encaps-internal (cat (sub ek 0 767) (bytes-byte 255) (sub ek 768 800)) m)))
+      (ckb "512 encaps rejects short ek" (enc-err (k/mlkem512-encaps-internal (sub ek 0 799) m)))
+      (ckb "512 encaps rejects short m" (enc-err (k/mlkem512-encaps-internal ek (sub m 0 31))))
+      (ckb "512 decaps rejects short ct" (is-err (k/mlkem512-decaps dk (sub ct 0 767))))
+      (ckb "512 decaps rejects long ct" (is-err (k/mlkem512-decaps dk (cat ct "x"))))
+      (ckb "512 decaps rejects short dk" (is-err (k/mlkem512-decaps (sub dk 0 1631) ct)))
+      (ckb "512 decaps rejects bad H(ek)" (is-err (k/mlkem512-decaps (flip dk 1580 2) ct)))
+      (ckb "512 seed rejects 63 bytes" (is-err (k/mlkem512-expand-seed (pat-seq 63 0))))
+      (ckb "512 keygen rejects short d" (keygen-err (k/mlkem512-keygen-internal (pat-seq 31 0) (pat-seq 32 0))))
+      (ckb "512 768-sized ct rejected" (is-err (k/mlkem512-decaps dk (pat 1088 1))))
+      (ckb "512 expand-ek rejects short ek" (ekey-err (k/mlkem512-expand-ek (sub ek 0 799))))
+      (ckb "512 expand-ek rejects 768 ek" (ekey-err (k/mlkem512-expand-ek (pat 1184 1))))
+      (ckb "512 expand-ek rejects coeff >= q" (ekey-err (k/mlkem512-expand-ek nc)))
+      (ckb "512 expand-dk rejects short dk" (dkey-err (k/mlkem512-expand-dk (sub dk 0 1631))))
+      (ckb "512 expand-dk rejects 768 dk" (dkey-err (k/mlkem512-expand-dk dk768)))
+      (ckb "512 expand-dk rejects bad H(ek)" (dkey-err (k/mlkem512-expand-dk (flip dk 1580 2))))
+      (ckb "512 expanded encaps rejects short m" (enc-err (k/mlkem-encaps-expanded ekey (sub m 0 31))))
+      (ckb "512 expanded decaps rejects short ct" (is-err (k/mlkem-decaps-expanded dkey (sub ct 0 767))))
+      (ckb "512 expanded decaps rejects long ct" (is-err (k/mlkem-decaps-expanded dkey (cat ct "x"))))
+      (ckb "512 expanded decaps rejects 768 ct" (is-err (k/mlkem-decaps-expanded dkey (pat 1088 1))))
+      (ckb "512 expanded decaps rejects 1024 ct" (is-err (k/mlkem-decaps-expanded dkey (pat 1568 1))))
+      (ckb "768 expanded decaps rejects 512 ct" (is-err (k/mlkem-decaps-expanded dkey768 ct)))
+      (ckb "512 decaps-seed rejects short seed" (is-err (k/mlkem512-decaps-seed (pat-seq 63 0) ct)))
+      (ckb "512 decaps-seed rejects wrong ct" (is-err (k/mlkem512-decaps-seed (pat-seq 64 0) (pat 1088 1)))))))
+
 ;; ML-KEM-768 known answers from OpenSSL for seed = 00..3f and m = 64..83, plus implicit rejection.
 (def- t-mlkem768 ((tl Tally)) -> Tally
   (let* ((kp (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0))))
@@ -506,13 +583,18 @@
 ;; Dispatch the ML-KEM half of the RPC verbs.
 (def- rpc-kem ((op str) (ws (list str))) -> str
   (cond
+    ((equal op "kg512") (keys-hex (k/mlkem512-keygen-seed (arg-hex ws 1))))
     ((equal op "kg768") (keys-hex (k/mlkem768-keygen-seed (arg-hex ws 1))))
     ((equal op "kg1024") (keys-hex (k/mlkem1024-keygen-seed (arg-hex ws 1))))
+    ((equal op "kgi512") (keys-hex (k/mlkem512-keygen-internal (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "kgi768") (keys-hex (k/mlkem768-keygen-internal (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "enc512") (enc-hex (k/mlkem512-encaps-internal (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "enc768") (enc-hex (k/mlkem768-encaps-internal (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "enc1024") (enc-hex (k/mlkem1024-encaps-internal (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "dec512") (str-hex (k/mlkem512-decaps (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "dec768") (str-hex (k/mlkem768-decaps (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "dec1024") (str-hex (k/mlkem1024-decaps (arg-hex ws 1) (arg-hex ws 2))))
+    ((equal op "decseed512") (str-hex (k/mlkem512-decaps-seed (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "decseed768") (str-hex (k/mlkem768-decaps-seed (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "decseed1024") (str-hex (k/mlkem1024-decaps-seed (arg-hex ws 1) (arg-hex ws 2))))
     ((equal op "hyb-client") (str-hex (k/x25519-mlkem768-client-share (arg-hex ws 1) (arg-hex ws 2))))
@@ -619,6 +701,7 @@
               (t-encode)
               (t-sample)
               (t-ct)
+              (t-mlkem512)
               (t-mlkem768)
               (t-mlkem1024)
               (t-hybrid))))
