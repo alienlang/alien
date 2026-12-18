@@ -1371,13 +1371,20 @@
             (else nil)))
         (109 (xa-cap-decode (xa-kv-code nm " mmap-file:r make-pid:n monitor:a ")))
         (110 (xa-cap-decode (xa-kv-code nm " node-listen:n node-connect:n ")))
-        (111 (xa-cap-decode (xa-kv-code nm " otel-span-set-status:T otel-ctx-get:T otel-ctx-tracestate:T otel-ctx-baggage:T otel-with-ctx:T otel-claim-drain-cap:I otel-release-drain-cap:I otel-set-sampler-cfg:I otel-ring-drain:I otel-provider-activate:I otel-provider-begin-shutdown:I otel-provider-finish-shutdown:I otel-flush-fence-begin:I otel-flush-fence-check:I otel-with-sync-op:I otel-ring-drain-op:I otel-ack-export-op:I otel-finish-shutdown-op:I otel-stats-snapshot:I otel-refresh-clock-offset:I otel-seed-prng:I otel-allow-degraded-prng:I otel-incarnation-status:I otel-after-fork:E ")))
+        (111 (if (and (fx>= n 12) (fx= (at nm 1) 116) (fx= (at nm 4) 45))
+               (xa-cap-decode (xa-kv-code nm " otel-span-set-status:T otel-ctx-get:T otel-ctx-tracestate:T otel-ctx-baggage:T otel-with-ctx:T otel-claim-drain-cap:I otel-release-drain-cap:I otel-set-sampler-cfg:I otel-ring-drain:I otel-provider-activate:I otel-provider-begin-shutdown:I otel-provider-finish-shutdown:I otel-flush-fence-begin:I otel-flush-fence-check:I otel-with-sync-op:I otel-ring-drain-op:I otel-ack-export-op:I otel-finish-shutdown-op:I otel-stats-snapshot:I otel-refresh-clock-offset:I otel-seed-prng:I otel-allow-degraded-prng:I otel-incarnation-status:I otel-after-fork:E "))
+               nil))
         (112 (xa-cap-decode (xa-kv-code nm " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e ")))
         (114 (xa-cap-decode (xa-kv-code nm " read-line:i read-file:r recv:a recv-timeout:a ")))
         (115 (xa-cap-decode (xa-kv-code nm " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n ")))
-        (116 (xa-cap-decode (xa-kv-code nm " trace-event:T trace-attr:T trace-link:T ")))
+        (116 (if (and (fx>= n 10) (fx= (at nm 1) 114) (fx= (at nm 5) 45))
+               (xa-cap-decode (xa-kv-code nm " trace-event:T trace-attr:T trace-link:T "))
+               nil))
         (117 (xa-cap-decode (xa-kv-code nm " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w ")))
-        (119 (xa-cap-decode (xa-kv-code nm " write-file:w write-stdout:i with-span:T with-span-kind:T ")))
+        (119 (case (at nm 1)
+               (114 (if (equal nm "write-file") "fs-rw" (if (equal nm "write-stdout") "io" nil)))
+               (105 (if (equal nm "with-span") "trace" (if (equal nm "with-span-kind") "trace" nil)))
+               (else nil)))
         (120 (xa-cap-decode (xa-kv-code nm " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j ")))
         (else nil)))))
 
@@ -1578,7 +1585,7 @@
     ((or (equal hname "if") (equal hname "and") (equal hname "or") (equal hname "progn") (equal hname "__xa_while")
        (equal hname "catch-return") (equal hname "return-val") (equal hname "values") (equal hname "with-arena"))
      (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts funs fnname))
-    ((and (equal hname "otel-with-sync-op") (not (xa-cap-shadowed-p hname bnd exts funs)) (pairp args) (pairp (car args)))
+    ((and (fx= (len hname) 17) (equal hname "otel-with-sync-op") (not (xa-cap-shadowed-p hname bnd exts funs)) (pairp args) (pairp (car args)))
      (if (xa-cap-allowed-p "trace+io" allowed)
        (let* ((bs (car args))
               (tnm (if (symbolp (car bs)) (str (car bs)) ""))
@@ -1639,7 +1646,7 @@
           (if ok (xa-cap-check-funs (cdr names) funs allowed exts) nil))))))
 
 ;; Compute an allowlist of all non-denied capabilities from a target `deny-mask` (11-bit mask 0..2047).
-(def- xa-caps-from-deny-mask (deny-mask) (xa-mask-to-caps (fxand (xa-cap-all-mask) (fxxor (xa-cap-all-mask) deny-mask))))
+(def- xa-caps-from-deny-mask (deny-mask) (xa-mask-to-caps (fxand 2047 (fxxor 2047 deny-mask))))
 
 ;; Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
 ;; `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
