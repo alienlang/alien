@@ -635,7 +635,8 @@
         (and (not (ctx/otel-baggage-valid-p "a=b,"))
              (not (ctx/otel-baggage-valid-p "k=v;"))
              (not (ctx/otel-baggage-valid-p "k=v;p=1;"))
-             (not (ctx/otel-baggage-valid-p "k=v;prop="))
+             (ctx/otel-baggage-valid-p "k=v;prop=")
+             (not (ctx/otel-baggage-valid-p "k=v;=1"))
              (not (ctx/otel-baggage-valid-p "k=x%GG"))
              (not (ctx/otel-baggage-valid-p "k=x%1"))
              (ctx/otel-baggage-valid-p "k=hello%20world;p=1")
@@ -683,7 +684,7 @@
         (is-err-msg (ctx/otel-format-baggage (list (cons "a" "bad\r\nX: 1") (cons "a" "ok")))
           "otel: invalid baggage value"))
       (chk "reg-bag-fmt-shadowed-bad-prop"
-        (is-err-msg (ctx/otel-format-baggage (list (cons "a" "v;p=") (cons "a" "ok")))
+        (is-err-msg (ctx/otel-format-baggage (list (cons "a" "v;p=1;") (cons "a" "ok")))
           "otel: invalid baggage value"))
       (chk "reg-bag-fmt-bad-key"
         (is-err-msg (ctx/otel-format-baggage (list (cons "bad key" "1") (cons "a" "2")))
@@ -720,6 +721,196 @@
 (def- make-bag-entries ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (fx>= i n) (reverse acc) (make-bag-entries (fx+ i 1) n (cons (cons (cat "k" (str i)) "v") acc))))
 
+;; Differentially verify that fast chunked encoding of span sp matches the general slow encoder byte-for-byte.
+(def- fast-matches-slow-span-p ((sp pw/OtelRawSpan)) -> bool
+  (let* ((res (pw/make-otelresource (vec) 0))
+         (sc (pw/make-otelscope "s" "1" (vec) 0))
+         (u0 (pw/make-otelu64 0 0))
+         (ev (pw/make-otelevent u0 "e" 0 (vec)))
+         (sp-ev (pw/make-otelrawspan (pw/otelrawspan-trace-id sp) (pw/otelrawspan-span-id sp) "" 1 nil nil 1 0 "" ""
+                  "slow" u0 u0 0 0 0 (vec) (vec ev) (vec)))
+         (w-fast (pw/otel-pb-encode-trace-request-ex res sc (vec sp) "" ""))
+         (w-slow2 (pw/otel-pb-encode-trace-request-ex res sc (vec sp sp-ev) "" ""))
+         (w-slow1 (pw/otel-pb-encode-trace-request-ex res sc (vec sp-ev) "" ""))
+         ;; Extract ScopeSpans.spans[0] bytes from w-fast (starts at ScopeSpans after sc-body) and confirm it appears verbatim in w-slow2.
+         (hdr-fast (fx- (len w-fast) (fx- (len w-slow2) (len w-slow1))))
+         (span-chunk (sub w-fast hdr-fast (len w-fast))))
+    (and (fx> (len span-chunk) 10)
+         (fx>= (string-find w-slow2 span-chunk 0) 0))))
+
+;; Verify forged-bundle rejection, out-of-range OtelU64 limb masking, 2-/3-byte UTF-8, and chunk boundaries.
+(def- test-perf-audit-regressions () -> bool
+  (let* ((tid16 (match (ctx/otel-hex-to-bytes "4bf92f3577b34da6a3ce929d0e0e4736") ((res/Ok b) b) (_ "")))
+         (sid8 (match (ctx/otel-hex-to-bytes "00f067aa0ba902b7") ((res/Ok b) b) (_ "")))
+         (tp-ok "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (valid-ctx (match (ctx/otel-traceparent-to-ctx tp-ok nil) ((res/Ok c) c) (_ "")))
+         (u1 (pw/make-otelu64 0 1))
+         (u-neg-hi (pw/make-otelu64 -1 0))
+         (u-neg-lo (pw/make-otelu64 0 -1))
+         (u-2p33 (pw/make-otelu64 0 8589934592))
+         (utf2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (utf3 (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 172))))
+         (sp-u64-neg (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 "" "" "u64" u-neg-hi u-neg-lo 0 0 0
+                       (vec (pw/make-otelattr "nlo" (pw/OVInt64 u-neg-lo))
+                            (pw/make-otelattr "big" (pw/OVInt64 u-2p33)))
+                       (vec) (vec)))
+         (sp-u64-2p33 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 "" "" "hi" u-2p33 u-neg-hi 0 0 0
+                        (vec (pw/make-otelattr "m" (pw/OVStr "GET"))) (vec) (vec)))
+         (sp-utf (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 utf2 "" utf3 u1 u1 0 0 0
+                   (vec (pw/make-otelattr utf2 (pw/OVStr utf3))
+                        (pw/make-otelattr "m" (pw/OVStr "GET")))
+                   (vec) (vec)))
+         (k59 (rep-str "k" 59 (strbuf-new 64)))
+         (k60 (cat k59 "x"))
+         (sp-k59 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 "" "" "k59" u1 u1 0 0 0
+                   (vec (pw/make-otelattr k59 (pw/OVStr "GET"))) (vec) (vec)))
+         (sp-k60 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 "" "" "k60" u1 u1 0 0 0
+                   (vec (pw/make-otelattr k60 (pw/OVStr "GET"))) (vec) (vec)))
+         ;; sl=127 vs sl=128 boundary (48 base + 2+nm + 4 status + 6 flags = 60 + nm; nm=59 -> 119, + attr 8 B = 127, + 9 B = 128).
+         (sp-sl127 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 1 "" "" k59 u1 u1 0 0 0
+                     (vec (pw/make-otelattr "a" (pw/OVBool t))) (vec) (vec)))
+         (sp-sl128 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 1 "" "" k59 u1 u1 0 0 0
+                     (vec (pw/make-otelattr "ab" (pw/OVBool t))) (vec) (vec)))
+         ;; Large fast-path spans (> 1000 B each) triggering byte-bounded (< 48 KiB) multi-chunk flush.
+         (big-a (pw/make-otelattr k59 (pw/OVStr (rep-str "v" 60 (strbuf-new 64)))))
+         (sp-big (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 2 0 "" "" k59 u1 u1 0 0 0
+                   (vec big-a
+                        (pw/make-otelattr (cat (rep-str "a" 58 (strbuf-new 64)) "1") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "b" 58 (strbuf-new 64)) "2") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "c" 58 (strbuf-new 64)) "3") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "d" 58 (strbuf-new 64)) "4") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "e" 58 (strbuf-new 64)) "5") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "f" 58 (strbuf-new 64)) "6") (pw/OVStr (rep-str "v" 60 (strbuf-new 64))))
+                        (pw/make-otelattr (cat (rep-str "g" 58 (strbuf-new 64)) "7") (pw/OVStr (rep-str "v" 60 (strbuf-new 64)))))
+                   (vec) (vec)))
+         (res0 (pw/make-otelresource (vec) 0))
+         (sc0 (pw/make-otelscope "s" "1" (vec) 0))
+         (ev0 (pw/make-otelevent u1 "e" 0 (vec)))
+         (sp-ev0 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 1 0 "" "" "e" u1 u1 0 0 0 (vec) (vec ev0) (vec)))
+         (big-60 (vec-make 60 sp-big))
+         (w-big-fast (pw/otel-pb-encode-trace-request-ex res0 sc0 big-60 "" ""))
+         (big-61 (vec-push big-60 sp-ev0))
+         (w-big-slow (pw/otel-pb-encode-trace-request-ex res0 sc0 big-61 "" ""))
+         (w-ev-only (pw/otel-pb-encode-trace-request-ex res0 sc0 (vec sp-ev0) "" ""))
+         (big-span-bytes (fx- (len w-big-slow) (len w-ev-only)))
+         (big-chunk-fast (sub w-big-fast (fx- (len w-big-fast) big-span-bytes) (len w-big-fast)))
+         ;; Forged CRLF bundle via constructor and canonical vs non-canonical tracestate/baggage parity.
+         (forged-ts (ctx/make-otelpropbundle valid-ctx "congo=1\r\nX-Evil: 1" "env=prod"))
+         (forged-bag (ctx/make-otelpropbundle valid-ctx "congo=1" "env=prod\r\nX-Evil: 1"))
+         (forged-ctx (ctx/make-otelpropbundle "short" "congo=1" "env=prod"))
+         (ts-norm (ctx/otel-propagate-tracestate " congo=t61rcWkgMzE , rojo=00f067aa0ba902b7 "))
+         (ts-canon (ctx/otel-propagate-tracestate "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7"))
+         (bag-norm (ctx/otel-bundle-parse tp-ok "congo=1" " a = 1 , b = 2 , a = 3 " t))
+         (bag-canon (ctx/otel-bundle-parse tp-ok "congo=1" "b=2,a=3" t)))
+    (and
+      (chk "reg-audit-forged-bundles-rejected"
+        (and (not (is-ok (ctx/otel-bundle-format forged-ts)))
+             (not (is-ok (ctx/otel-bundle-format forged-bag)))
+             (not (is-ok (ctx/otel-bundle-format forged-ctx)))))
+      (chk "reg-audit-utf8-2b-3b-valid"
+        (and (equal (pw/otel-sanitize-utf8 utf2) utf2)
+             (equal (pw/otel-sanitize-utf8 utf3) utf3)
+             (fast-matches-slow-span-p sp-utf)))
+      (chk "reg-audit-u64-neg-and-2p33-parity"
+        (and (fast-matches-slow-span-p sp-u64-neg)
+             (fast-matches-slow-span-p sp-u64-2p33)))
+      (chk "reg-audit-kn59-kn60-sl127-sl128-parity"
+        (and (fast-matches-slow-span-p sp-k59)
+             (fast-matches-slow-span-p sp-k60)
+             (fast-matches-slow-span-p sp-sl127)
+             (fast-matches-slow-span-p sp-sl128)))
+      (chk "reg-audit-byte-bounded-chunk-60-large-spans"
+        (and (fx> (len w-big-fast) 60000)
+             (fx>= (string-find w-big-slow big-chunk-fast 0) 0)))
+      (chk "reg-audit-ts-bag-canon-vs-norm-parity"
+        (and (equal ts-norm ts-canon)
+             (match (cons bag-norm bag-canon)
+               ((cons (res/Ok b1) (res/Ok b2))
+                (and (equal (ctx/otelpropbundle-baggage b1) "b=2,a=3")
+                     (equal (ctx/otelpropbundle-baggage b1) (ctx/otelpropbundle-baggage b2))))
+               (_ nil)))))))
+
+;; Round 2 audit regressions: exact OVInt64 masked wire bytes, 4B/overlong/surrogate UTF-8, >=64B dup attr keys,
+;; W3C empty baggage property values, 32-comma strict tracestate rejection, and future traceparent interior spaces.
+(def- test-round2-audit-regressions () -> bool
+  (let* ((tid16 "0123456789abcdef")
+         (sid8 "01234567")
+         (u1 (pw/make-otelu64 0 1))
+         (tp-ok "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (valid-ctx (match (ctx/otel-traceparent-to-ctx tp-ok t) ((res/Ok c) c) (_ "")))
+         (res0 (pw/make-otelresource (vec) 0))
+         (sc0 (pw/make-otelscope "s" "1" (vec) 0))
+         ;; Exact OVInt64 limb masking: (0, -1) -> 0xffffffff -> varint ff ff ff ff 0f; (0, 2^32) -> 0 -> varint 00.
+         (sp-neg1 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 1 0 "" "" "n" u1 u1 0 0 0
+                    (vec (pw/make-otelattr "x" (pw/OVInt64 (pw/make-otelu64 0 -1)))) (vec) (vec)))
+         (w-neg1 (pw/otel-pb-encode-trace-request-ex res0 sc0 (vec sp-neg1) "" ""))
+         (want-neg1 (cat (bytes-byte 18) (bytes-byte 6) (bytes-byte 24)
+                         (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 15)))
+         (sp-2p32 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 1 0 "" "" "n" u1 u1 0 0 0
+                    (vec (pw/make-otelattr "x" (pw/OVInt64 (pw/make-otelu64 0 4294967296)))) (vec) (vec)))
+         (w-2p32 (pw/otel-pb-encode-trace-request-ex res0 sc0 (vec sp-2p32) "" ""))
+         (want-zero (cat (bytes-byte 18) (bytes-byte 2) (bytes-byte 24) (bytes-byte 0)))
+         ;; 4-byte valid UTF-8 (U+1F600), overlong 2-byte (C0 AF), and surrogate (ED A0 80).
+         (utf4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (overlong (cat (bytes-byte 192) (bytes-byte 175)))
+         (surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+         (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (sp-u4 (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 1 0 "" "" utf4 u1 u1 0 0 0
+                  (vec (pw/make-otelattr "k" (pw/OVStr overlong))
+                       (pw/make-otelattr "s" (pw/OVStr surrogate))) (vec) (vec)))
+         ;; >= 64-byte duplicate attribute keys (guards lmask shift and last-wins dedup).
+         (k64 (rep-str "k" 64 (strbuf-new 64)))
+         (sp-k64-dup (pw/make-otelrawspan tid16 sid8 "" 1 nil nil 1 0 "" "" "d" u1 u1 0 0 0
+                       (vec (pw/make-otelattr k64 (pw/OVStr "first"))
+                            (pw/make-otelattr k64 (pw/OVStr "second"))) (vec) (vec)))
+         (w-k64 (pw/otel-pb-encode-trace-request-ex res0 sc0 (vec sp-k64-dup) "" ""))
+         ;; W3C edge cases: empty baggage prop value, 32-comma tracestate, future traceparent interior spaces.
+         (ts-32c (cat "a=1" (rep-str "," 32 (strbuf-new 32))))
+         (forged-32c (ctx/make-otelpropbundle valid-ctx ts-32c ""))
+         (tp-v01-sp "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a b")
+         (tp-v01-del (cat "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-a" (bytes-byte 127))))
+    (and
+      (chk "reg-r2-ovint64-exact-masked-bytes"
+        (and (fast-matches-slow-span-p sp-neg1)
+             (fx>= (string-find w-neg1 want-neg1 0) 0)
+             (fast-matches-slow-span-p sp-2p32)
+             (fx>= (string-find w-2p32 want-zero 0) 0)))
+      (chk "reg-r2-utf8-4b-overlong-surrogate"
+        (and (equal (pw/otel-sanitize-utf8 utf4) utf4)
+             (equal (pw/otel-sanitize-utf8 overlong) (cat fffd fffd))
+             (equal (pw/otel-sanitize-utf8 surrogate) (cat fffd fffd fffd))
+             (fast-matches-slow-span-p sp-u4)))
+      (chk "reg-r2-attr-key-64b-dup-last-wins"
+        (and (fast-matches-slow-span-p sp-k64-dup)
+             (fx< (string-find w-k64 "first" 0) 0)
+             (fx>= (string-find w-k64 "second" 0) 0)))
+      (chk "reg-r2-ts-dup-and-k01-packing"
+        (and (not (ctx/otel-tracestate-valid-strict-p "k0=1,k1=2,k0=3"))
+             (not (ctx/otel-tracestate-valid-strict-p "k0=1,k1=2,k2=3,k1=4"))
+             (not (is-ok (ctx/otel-propagate-tracestate " k0=1 , k1=2 , k0=3 ")))
+             (ctx/otel-tracestate-valid-strict-p "k0=a,k1=b,k2=c,k3=d")))
+      (chk "reg-r2-bag-empty-prop-val-ok"
+        (and (ctx/otel-baggage-valid-p "k=v;p=")
+             (ctx/otel-baggage-valid-p "k=v;p=;q=1")
+             (is-ok (ctx/otel-parse-baggage "k=v;p="))
+             (is-ok (ctx/otel-format-baggage (list (cons "k" "v;p="))))
+             (match (ctx/otel-bundle-parse tp-ok "a=1" " k = v;p= , b = 2 " t)
+               ((res/Ok b)
+                (and (equal (ctx/otelpropbundle-baggage b) "k=v;p=,b=2")
+                     (is-ok (ctx/otel-bundle-format b))))
+               (_ nil))))
+      (chk "reg-r2-ts-32-commas-rejected-by-strict-format"
+        (and (not (ctx/otel-tracestate-valid-strict-p ts-32c))
+             (not (is-ok (ctx/otel-bundle-format forged-32c)))
+             (match (ctx/otel-bundle-parse tp-ok ts-32c "" t)
+               ((res/Ok b) (equal (ctx/otelpropbundle-tracestate b) "a=1"))
+               (_ nil))))
+      (chk "reg-r2-tp-v01-interior-space-ok-del-rejected"
+        (and (is-ok (ctx/otel-parse-traceparent tp-v01-sp))
+             (is-ok (ctx/otel-traceparent-to-ctx tp-v01-sp t))
+             (not (is-ok (ctx/otel-parse-traceparent tp-v01-del)))
+             (not (is-ok (ctx/otel-traceparent-to-ctx tp-v01-del t))))))))
+
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64
   (if (and (test-context-traceparent)
@@ -729,6 +920,8 @@
            (test-otlp-wire-and-json)
            (test-metrics-and-logs)
            (test-facade-and-web-parity)
-           (test-audit-regressions))
+           (test-audit-regressions)
+           (test-perf-audit-regressions)
+           (test-round2-audit-regressions))
     0
     1))
