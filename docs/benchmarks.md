@@ -1234,7 +1234,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results_a100_multigpu.json), [ML Guide](ML-GUIDE.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results_a100_multigpu.json), [ML Internals](ML-INTERNALS.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -1243,7 +1243,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-4-light.svg"><img src="assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
 </p>
 
-- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Guide](ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware), [AlienDB Mobile results](../bench/db_mobile/results.json), [R2 mmap JSON](../bench/db_mobile/results_r2_mmap.json), [W3/W4 JSON](../bench/db_mobile/results_w3w4.json), [W7 vector JSON](../bench/db_mobile/results_w7_vector.json), [sizes JSON](../bench/db_mobile/results_sizes.json), [seal JSON](../bench/db_mobile/results_seal.json), [AlienDB Mobile Guide](ALIEN-DB-MOBILE-GUIDE.md)):
+- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Internals](ALIEN-DB-INTERNALS.md#11-head-to-head-benchmarks-7-databases--mobile-hardware), [AlienDB Mobile results](../bench/db_mobile/results.json), [R2 mmap JSON](../bench/db_mobile/results_r2_mmap.json), [W3/W4 JSON](../bench/db_mobile/results_w3w4.json), [W7 vector JSON](../bench/db_mobile/results_w7_vector.json), [sizes JSON](../bench/db_mobile/results_sizes.json), [seal JSON](../bench/db_mobile/results_seal.json), [AlienDB Mobile Guide](ALIEN-DB-MOBILE-GUIDE.md)):
   - **AlienDB Mobile (`-O1` profile gz9 footprints, `0` dead runtime leaks):** `local` **189.3 KiB** Wasm32 / **350.0 KiB** AArch64; `core` **254.0 KiB** Wasm32 / **455.0 KiB** AArch64; `search` **338.5 KiB** Wasm32 / **579.1 KiB** AArch64; `full` **395.4 KiB** Wasm32 / **656.4 KiB** AArch64.
   - **AlienDB Mobile vs SQLite3 `3.34.1` WAL+FTS5 (`100k` docs, `8,000` keystrokes, exact parity):**
     - Search, bulk load & batch leads: bulk load **6.21 s** (**1.66x** vs `10.32 s`), 1-2 char prefix **3.50 / 22.08 us** p50/p99 (**35.0x / 121.2x**), 3+ char prefix **2.29 / 33.13 us** p50/p99 (**40.8x / 75.2x**), static-rank 1-2 char **1.07 / 2.18 us** p50/p99 (**18,799x / 18,462x**), BM25 **9.88 / 127.10 us** p50/p99 (**48.3x / 589.5x**), 50-row range **5.57 us** (**2.42x**), 1k-row update **0.90 ms** (**59.3x**), and zero-copy reopen **3.76 ms**.
@@ -1275,7 +1275,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
-- **AlienDW vs. DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, chdb 4.5.1 & SQLite 3.53.1** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
+- **AlienDW vs. DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, chdb 4.5.1 & SQLite 3.53.1** ([raw JSON](../bench/dw/results.json), [AlienDW Internals](ALIEN-DW-INTERNALS.md#5-benchmarks)):
   - Leads every query across all four interleaved quiet-core CPU suites (Core 1M, TPC-H SF1, ClickBench 1M, and Direct-on-Disk Parquet 6M):
     - **TPC-H SF1 (`T=8`, 22 queries):** **331.1 ms** total (**2.46x** DuckDB `2.0.1` `815.7 ms`, **3.63x** DataFusion `55.0.0` `1,201.8 ms`, every query **1.11x-7.85x** faster)
     - **ClickBench 1M (`T=8`, 13 queries):** **4.66 ms** total (**11.6x** faster than DuckDB `2.0.1` `54.3 ms`)
