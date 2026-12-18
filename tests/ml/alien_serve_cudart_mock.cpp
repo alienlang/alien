@@ -405,6 +405,12 @@ cublasStatus_t cublasLtMatmulAlgoConfigGetAttribute(
         if (sizeWritten) *sizeWritten = sizeof(sk);
         return CUBLAS_STATUS_SUCCESS;
     }
+    if (attr == CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME && buf && sizeInBytes >= sizeof(uint32_t)) {
+        uint32_t rs = CUBLASLT_REDUCTION_SCHEME_NONE;
+        std::memcpy(buf, &rs, sizeof(rs));
+        if (sizeWritten) *sizeWritten = sizeof(rs);
+        return CUBLAS_STATUS_SUCCESS;
+    }
     return CUBLAS_STATUS_INVALID_VALUE;
 }
 cublasStatus_t cublasLtMatmul(

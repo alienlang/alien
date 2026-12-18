@@ -71,6 +71,11 @@ static __host__ __device__ inline __half2 __float22half2_rn(float2 a) {
     return r;
 }
 
+static __host__ __device__ inline __half2 __floats2half2_rn(float a, float b) {
+    __half2 r{__float2half(a), __float2half(b)};
+    return r;
+}
+
 static __host__ __device__ inline float2 __half22float2(__half2 a) {
     return make_float2(__half2float(a.x), __half2float(a.y));
 }

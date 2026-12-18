@@ -19,6 +19,7 @@ extern "C" {
 #define AS_MAX_BLOCKS_PER_SEQ 2560  /* 40,960 max context / 16 */
 #define AS_MAX_BLOCK_DELTAS   8192
 #define AS_PIPELINE_SLOTS        2
+#define AS_SPEC_MAX_K            8  /* Max draft tokens per in-graph speculative verify step */
 
 /* Quantization modes */
 #define AS_QUANT_BF16          0
@@ -61,7 +62,14 @@ typedef struct {
     int32_t physical_block;     /* Physical KV block ID in [0, num_kv_blocks) */
 } AsBlockDelta;
 
-/* Per-step execution descriptor (~177 KiB pinned-host struct, copied H2D async
+/* Stream-ordered GPU FSM slot binding update (applied inside CUDA stream before forward pass) */
+typedef struct {
+    int16_t seq_slot;           /* Persistent request slot in [0, AS_MAX_BATCH) */
+    int16_t schema_id;          /* Compiled schema id in [0, AS_FSM_MAX_SCHEMAS), or -1 to unbind */
+    int32_t init_state;         /* Initial DFA state (>= 0, -1 DEAD, -2 DONE, or AS_FSM_INIT_START (-3) for schema start_state) */
+} AsFsmBind;
+
+/* Per-step execution descriptor (~179 KiB pinned-host struct, copied H2D async
  * into slot = step_id & 1; ~8 us on PCIe Gen4). All counts/indices validated before launch. */
 typedef struct {
     int32_t slot;                       /* 0 or 1 (step_id & 1) */
@@ -72,6 +80,11 @@ typedef struct {
     int32_t num_logits_rows;            /* Rows requiring LM head + sampling (<= AS_MAX_BATCH) */
     int32_t num_block_deltas;           /* Incremental block-table updates (<= AS_MAX_BLOCK_DELTAS) */
     int32_t max_kv_len;                 /* Max KV length across decode rows (for Split-K sizing) */
+    int32_t num_fsm_binds;              /* Stream-ordered FSM slot bind/unbind updates (<= AS_MAX_BATCH) */
+    int32_t fsm_active;                 /* 1 if any active sequence holds a GPU-resident FSM schema */
+    int32_t spec_k;                     /* 0 = normal; 1..AS_SPEC_MAX_K = in-graph spec verify (K draft + 1 bonus) */
+    int32_t spec_draft_tokens[AS_SPEC_MAX_K]; /* Proposed draft tokens d_0..d_{K-1} */
+    float   spec_draft_probs[AS_SPEC_MAX_K];  /* Proposal q(d_j) in (0, 1] (1.0f for deterministic lookup) */
 
     /* Token-level inputs (for [0, num_tokens)) */
     int32_t token_ids[AS_MAX_TOKENS];       /* Input token IDs (ignored if prev_out_idx >= 0) */
@@ -99,12 +112,17 @@ typedef struct {
 
     /* Incremental block-table updates */
     AsBlockDelta block_deltas[AS_MAX_BLOCK_DELTAS];
+
+    /* Stream-ordered GPU FSM slot bindings */
+    AsFsmBind fsm_binds[AS_MAX_BATCH];
 } AsStepDesc;
 
 /* Per-step output harvested asynchronously via ev_done[slot] */
 typedef struct {
     int32_t num_outputs;
     int32_t sampled_tokens[AS_MAX_BATCH];
+    int32_t spec_accepted_cnt;                  /* [1 .. K+1] when spec_k > 0 */
+    int32_t spec_accepted_tokens[AS_SPEC_MAX_K + 1]; /* Exact lossless emitted tokens */
 } AsStepResult;
 
 /* Opaque engine handle */
@@ -171,6 +189,18 @@ int64_t as_ffi_get_sampled(int64_t handle, int64_t slot, int64_t out_idx);
 int64_t as_ffi_gpu_mem_used(int64_t handle);
 int64_t as_ffi_max_block_deltas(void);
 int64_t as_ffi_max_blocks_per_seq(void);
+
+/* GPU-Resident AlienFSM Structured-Output Decoding FFI (0 host syncs per token!) */
+int64_t as_ffi_compile_fsm(int64_t handle, const char* schema_json);
+void    as_ffi_fsm_release(int64_t handle, int64_t schema_id);
+int64_t as_ffi_bind_fsm(int64_t handle, int64_t slot, int64_t seq_slot, int64_t schema_id, int64_t init_state);
+int64_t as_ffi_fsm_start_state(int64_t handle, int64_t schema_id);
+int64_t as_ffi_fsm_advance_host(int64_t handle, int64_t schema_id, int64_t cur_state, int64_t tok_id);
+
+/* In-Graph Lossless Speculative Decoding Verification FFI (CUDA-Graph captured!) */
+int64_t as_ffi_spec_add_draft(int64_t handle, int64_t slot, int64_t draft_tok, int64_t prob_milli);
+int64_t as_ffi_spec_get_accepted_cnt(int64_t handle, int64_t slot);
+int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx);
 
 #ifdef __cplusplus
 }
