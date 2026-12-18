@@ -36,11 +36,42 @@
     (if (fx>= i n) n
       (let ((b (byte src i)))
         (cond
-          ((_cu/ws? b) (skip-trivia src (fx+ i 1) n))
-          ((fx= b 59)
-           (let ((end (bytes-find-byte src (fx+ i 1) 10)))
-             (if (fx< end 0) n (skip-trivia src (fx+ end 1) n))))
+          ((fx> b 32)
+           (if (fx= b 59)
+             (let ((end (bytes-find-byte src (fx+ i 1) 10)))
+               (if (fx< end 0) n (skip-trivia src (fx+ end 1) n)))
+             i))
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-trivia src (fx+ i 1) n))
           (t i)))))
+
+  ;; Scan one list to its matching close without computing FNV-1a-64 (used by stage-edits where topform-hash is unused).
+  (def- scan-form-end ((src str) (i i64) (n i64) (depth i64) (state i64) (quote-byte i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte src i))
+            (next (fx+ i 1)))
+        (cond
+          ((fx<= state 1)
+           (cond
+             ((and (fx> b 59) (not (fx= b 96)) (not (fx= b 124)))
+              (scan-form-end src next n depth 1 0))
+             ((fx= b 32) (scan-form-end src next n depth 0 0))
+             ((fx= b 40) (scan-form-end src next n (fx+ depth 1) 0 0))
+             ((fx= b 41) (if (fx= depth 1) next (scan-form-end src next n (fx- depth 1) 0 0)))
+             ((fx= b 59)
+              (let ((nl (bytes-find-byte src next 10)))
+                (if (fx< nl 0) -1 (scan-form-end src (fx+ nl 1) n depth 0 0))))
+             ((or (fx= b 34) (and (fx= state 0) (fx= b 124)))
+              (scan-form-end src next n depth b 0))
+             ((and (fx= b 44) (fx< next n) (fx= (byte src next) 64))
+              (scan-form-end src (fx+ next 1) n depth 0 0))
+             (t
+              (scan-form-end src next n depth
+                (if (or (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 39) (fx= b 44) (fx= b 96)) 0 1) 0))))
+          ((fx= state 92) (scan-form-end src next n depth quote-byte 0))
+          ((fx= b state) (scan-form-end src next n depth 0 0))
+          ((fx= b 92) (scan-form-end src next n depth 92 state))
+          (t (scan-form-end src next n depth state state))))))
 
   ;; FNV-1a multiplies by 0x100000001b3. Split at bit 32 to keep
   ;; every intermediate a fixnum rather than allocating a BigInt per byte.
@@ -322,10 +353,9 @@
               (stage-edits sess src (fx+ start (len raw)) n (fx+ i 1) nf edit))
              ((or (fx< (cachedform-fn-idx old) 0) (not (fx= (byte src start) 40))) (res/None))
              (t
-              (let* ((scanned (scan-form src start n 0 0 0 2216829733 3421674724))
-                     (end (car scanned)))
+              (let ((end (scan-form-end src start n 0 0 0)))
                 (if (fx< end 0) (res/None)
-                  (let ((form (make-topform start end (sub src start end) (cdr scanned))))
+                  (let ((form (make-topform start end (sub src start end) "")))
                     (match (stage-one sess form old i edit)
                       ((res/None) (res/None))
                       ((res/Some e) (stage-edits sess src end n (fx+ i 1) nf e)))))))))))))

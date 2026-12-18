@@ -19,7 +19,7 @@
 
   ;; Clean an f64 coordinate identically to game.core/ag-f32-finite-clean:
   ;; non-finite -> +0.0, |x| < 1e-30 (incl. -0.0) -> +0.0, finite clamped to [-1e6, 1e6].
-  ;; Ordered for 2 comparisons on the 99% hot path (1e-30 < x < 1e6).
+  ;; Ordered for 2 comparisons on the 99% hot path; cold self-call barrier prevents 25x inline bloat in Wasm32.
   (def- clean-f32 ((x f64)) -> f64
     (cond
       ((and (f64> x 1.0e-30) (f64< x 1.0e6)) x)
@@ -30,11 +30,55 @@
          ((f64> x 1.0e6) 1.0e6)
          ((f64< x -1.0e6) -1.0e6)
          (t x)))
+      ((f64= x 0.0) (clean-f32 (f64+ x 1.0)))
       (t 0.0)))
+
+  ;; Push a masked u32 onto `sb`; semantic-preserving barrier keeps one copy of `fxand + strbuf-push-u32!` in Wasm32.
+  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx= v 4294967296) (push-u32! sb 0) (strbuf-push-u32! sb (fxand v 4294967295))))
+
+  ;; Push a cleaned f32 onto `sb`; semantic-preserving NaN barrier keeps one copy of `clean-f32 + strbuf-push-f32!` in Wasm32.
+  (def- push-f32c! ((sb !strbuf) (x f64)) -> !strbuf
+    (if (not (f64= x x)) (push-f32c! sb 0.0) (strbuf-push-f32! sb (clean-f32 x))))
 
   ;; Mark a draw buffer as sticky-overflowed so agdl-finish fails closed with "".
   (def- mark-ovf ((db AgDrawBuf)) -> AgDrawBuf
     (cons 4097 (cdr db)))
+
+  ;; Check whether `db` metadata `m` can accept one more command of `nbytes`.
+  (def- can-push? ((m i64) (nbytes i64)) -> bool
+    (and (fx< (fxand m 65535) 4096) (fx<= (fx+ (fxshr m 16) nbytes) 131072)))
+
+  ;; Append one pre-encoded chunk of `nbytes` to `db` after `can-push?` check.
+  (def- add-chunk ((db AgDrawBuf) (nbytes i64) (chunk str)) -> AgDrawBuf
+    (cons (fx+ (car db) (fx+ 1 (fxshl nbytes 16))) (cons chunk (cdr db))))
+
+  ;; Shared 28-byte AGDL command encoder (`u32 hd, 4x f32, 2x u32`: RECT and RING_GLOW).
+  (def- emit-4f-2u ((db AgDrawBuf) (hd i64) (a f64) (b f64) (c f64) (d f64) (u0 i64) (u1 i64)) -> AgDrawBuf
+    (if (can-push? (car db) 28)
+      (let* (((s0 !strbuf) (strbuf-new 28))
+             ((s1 !strbuf) (push-u32! s0 hd))
+             ((s2 !strbuf) (push-f32c! s1 a))
+             ((s3 !strbuf) (push-f32c! s2 b))
+             ((s4 !strbuf) (push-f32c! s3 c))
+             ((s5 !strbuf) (push-f32c! s4 d))
+             ((s6 !strbuf) (push-u32! s5 u0))
+             ((s7 !strbuf) (push-u32! s6 u1)))
+        (add-chunk db 28 (strbuf-to-str s7)))
+      (mark-ovf db)))
+
+  ;; Shared 20- or 24-byte AGDL command encoder (`u32 hd, 3x f32, u32 u0, [u32 u1]`: CIRCLE and SFX_TRIGGER).
+  (def- emit-3f-u ((db AgDrawBuf) (hd i64) (a f64) (b f64) (c f64) (u0 i64) (u1 i64) (two-u bool)) -> AgDrawBuf
+    (let ((nb (if two-u 24 20)))
+      (if (can-push? (car db) nb)
+        (let* (((s0 !strbuf) (strbuf-new nb))
+               ((s1 !strbuf) (push-u32! s0 hd))
+               ((s2 !strbuf) (push-f32c! s1 a))
+               ((s3 !strbuf) (push-f32c! s2 b))
+               ((s4 !strbuf) (push-f32c! s3 c))
+               ((s5 !strbuf) (push-u32! s4 u0)))
+          (add-chunk db nb (if two-u (strbuf-to-str (push-u32! s5 u1)) (strbuf-to-str s5))))
+        (mark-ovf db))))
 
   ;; Start a new AGDL v1 draw-list builder with validated viewport and frame metadata.
   ;; Invalid viewport or alpha-q16 bounds return a sticky-overflow buffer.
@@ -45,242 +89,179 @@
                (fx>= alpha-q16 0) (fx<= alpha-q16 65535))
         (let* (((sb0 !strbuf) (strbuf-new 24))
                ((sb1 !strbuf) (strbuf-push-u64! sb0 (fxor vw (fxshl vh 32))))
-               ((sb2 !strbuf) (strbuf-push-u32! sb1 alpha-q16))
-               ((sb3 !strbuf) (strbuf-push-u32! sb2 (fxand tick 4294967295)))
-               ((sb4 !strbuf) (strbuf-push-u32! sb3 (fxand commit-seq 4294967295)))
-               ((sb5 !strbuf) (strbuf-push-u32! sb4 (fxand mutator-gen 4294967295))))
+               ((sb2 !strbuf) (push-u32! sb1 alpha-q16))
+               ((sb3 !strbuf) (push-u32! sb2 tick))
+               ((sb4 !strbuf) (push-u32! sb3 commit-seq))
+               ((sb5 !strbuf) (push-u32! sb4 mutator-gen)))
           (cons 2621440 (cons (strbuf-to-str sb5) nil)))
         (cons 4097 nil))))
 
   ;; Append AGDL v1 opcode 0x01 CLEAR (8 bytes).
   (def agdl-clear ((db AgDrawBuf) (rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131064))
-        (let* (((s0 !strbuf) (strbuf-new 8))
-               ((s1 !strbuf) (strbuf-push-u32! s0 1))
-               ((s2 !strbuf) (strbuf-push-u32! s1 (fxand rgba 4294967295))))
-          (cons (fx+ m 524289) (cons (strbuf-to-str s2) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 8)
+      (let* (((s0 !strbuf) (strbuf-new 8))
+             ((s1 !strbuf) (push-u32! s0 1))
+             ((s2 !strbuf) (push-u32! s1 rgba)))
+        (add-chunk db 8 (strbuf-to-str s2)))
+      (mark-ovf db)))
 
   ;; Append AGDL v1 opcode 0x02 RECT (28 bytes).
   (def agdl-rect ((db AgDrawBuf) (flags i64) (radius-q4 i64) (x f64) (y f64) (w f64) (h f64)
                   (rgba i64) (stroke-rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
-        (let* ((cx (clean-f32 x)) (cy (clean-f32 y)) (cw (clean-f32 w)) (ch (clean-f32 h))
-               (hd (fxor 2 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand radius-q4 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 28))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 cx))
-               ((s3 !strbuf) (strbuf-push-f32! s2 cy))
-               ((s4 !strbuf) (strbuf-push-f32! s3 cw))
-               ((s5 !strbuf) (strbuf-push-f32! s4 ch))
-               ((s6 !strbuf) (strbuf-push-u32! s5 (fxand rgba 4294967295)))
-               ((s7 !strbuf) (strbuf-push-u32! s6 (fxand stroke-rgba 4294967295))))
-          (cons (fx+ m 1835009) (cons (strbuf-to-str s7) (cdr db))))
-        (mark-ovf db))))
+    (emit-4f-2u db (fxor 2 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand radius-q4 65535) 16)))
+                x y w h rgba stroke-rgba))
 
   ;; Append AGDL v1 opcode 0x03 CIRCLE (24 bytes).
   (def agdl-circle ((db AgDrawBuf) (flags i64) (cx f64) (cy f64) (r f64)
                     (rgba i64) (stroke-rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131048))
-        (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (cr (clean-f32 r))
-               (hd (fxor 3 (fxshl (fxand flags 255) 8)))
-               ((s0 !strbuf) (strbuf-new 24))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 x))
-               ((s3 !strbuf) (strbuf-push-f32! s2 y))
-               ((s4 !strbuf) (strbuf-push-f32! s3 cr))
-               ((s5 !strbuf) (strbuf-push-u32! s4 (fxand rgba 4294967295)))
-               ((s6 !strbuf) (strbuf-push-u32! s5 (fxand stroke-rgba 4294967295))))
-          (cons (fx+ m 1572865) (cons (strbuf-to-str s6) (cdr db))))
-        (mark-ovf db))))
+    (emit-3f-u db (fxor 3 (fxshl (fxand flags 255) 8)) cx cy r rgba stroke-rgba t))
 
   ;; Append AGDL v1 opcode 0x04 LINE (28 bytes).
   (def agdl-line ((db AgDrawBuf) (flags i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                   (width f64) (rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
-        (let* ((ax (clean-f32 x0)) (ay (clean-f32 y0))
-               (bx (clean-f32 x1)) (by (clean-f32 y1)) (cw (clean-f32 width))
-               (hd (fxor 4 (fxshl (fxand flags 255) 8)))
-               ((s0 !strbuf) (strbuf-new 28))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 ax))
-               ((s3 !strbuf) (strbuf-push-f32! s2 ay))
-               ((s4 !strbuf) (strbuf-push-f32! s3 bx))
-               ((s5 !strbuf) (strbuf-push-f32! s4 by))
-               ((s6 !strbuf) (strbuf-push-f32! s5 cw))
-               ((s7 !strbuf) (strbuf-push-u32! s6 (fxand rgba 4294967295))))
-          (cons (fx+ m 1835009) (cons (strbuf-to-str s7) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 28)
+      (let* (((s0 !strbuf) (strbuf-new 28))
+             ((s1 !strbuf) (push-u32! s0 (fxor 4 (fxshl (fxand flags 255) 8))))
+             ((s2 !strbuf) (push-f32c! s1 x0))
+             ((s3 !strbuf) (push-f32c! s2 y0))
+             ((s4 !strbuf) (push-f32c! s3 x1))
+             ((s5 !strbuf) (push-f32c! s4 y1))
+             ((s6 !strbuf) (push-f32c! s5 width))
+             ((s7 !strbuf) (push-u32! s6 rgba)))
+        (add-chunk db 28 (strbuf-to-str s7)))
+      (mark-ovf db)))
 
-  ;; Encode a 32-byte AGDL v1 TRI payload given its pre-packed 4-byte header word.
-  (def- encode-tri-raw ((h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
-                        (x2 f64) (y2 f64) (rgba i64)) -> str
-    (let* ((ax (clean-f32 x0)) (ay (clean-f32 y0))
-           (bx (clean-f32 x1)) (by (clean-f32 y1))
-           (cx (clean-f32 x2)) (cy (clean-f32 y2))
-           ((s0 !strbuf) (strbuf-new 32))
-           ((s1 !strbuf) (strbuf-push-u32! s0 h))
-           ((s2 !strbuf) (strbuf-push-f32! s1 ax))
-           ((s3 !strbuf) (strbuf-push-f32! s2 ay))
-           ((s4 !strbuf) (strbuf-push-f32! s3 bx))
-           ((s5 !strbuf) (strbuf-push-f32! s4 by))
-           ((s6 !strbuf) (strbuf-push-f32! s5 cx))
-           ((s7 !strbuf) (strbuf-push-f32! s6 cy))
-           ((s8 !strbuf) (strbuf-push-u32! s7 (fxand rgba 4294967295))))
-      (strbuf-to-str s8)))
+  ;; Encode and append a 32-byte AGDL v1 TRI payload given its pre-packed 4-byte header word.
+  (def- emit-tri-raw ((db AgDrawBuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                      (x2 f64) (y2 f64) (rgba i64)) -> AgDrawBuf
+    (if (can-push? (car db) 32)
+      (let* (((s0 !strbuf) (strbuf-new 32))
+             ((s1 !strbuf) (push-u32! s0 h))
+             ((s2 !strbuf) (push-f32c! s1 x0))
+             ((s3 !strbuf) (push-f32c! s2 y0))
+             ((s4 !strbuf) (push-f32c! s3 x1))
+             ((s5 !strbuf) (push-f32c! s4 y1))
+             ((s6 !strbuf) (push-f32c! s5 x2))
+             ((s7 !strbuf) (push-f32c! s6 y2))
+             ((s8 !strbuf) (push-u32! s7 rgba)))
+        (add-chunk db 32 (strbuf-to-str s8)))
+      (mark-ovf db)))
 
   ;; Append AGDL v1 opcode 0x05 TRI (32 bytes, z16=0).
   (def agdl-tri ((db AgDrawBuf) (flags i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                  (x2 f64) (y2 f64) (rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131040))
-        (cons (fx+ m 2097153)
-              (cons (encode-tri-raw (fxor 5 (fxshl (fxand flags 255) 8)) x0 y0 x1 y1 x2 y2 rgba) (cdr db)))
-        (mark-ovf db))))
+    (emit-tri-raw db (fxor 5 (fxshl (fxand flags 255) 8)) x0 y0 x1 y1 x2 y2 rgba))
 
   ;; Append AGDL v1 opcode 0x05 TRI with clamped depth key z16 in [0, 65535] (32 bytes).
   (def agdl-tri-z ((db AgDrawBuf) (flags i64) (z16 i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                    (x2 f64) (y2 f64) (rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131040))
-        (let ((zc (cond ((fx< z16 0) 0) ((fx> z16 65535) 65535) (t z16))))
-          (cons (fx+ m 2097153)
-                (cons (encode-tri-raw (fxor 5 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand zc 65535) 16))) x0 y0 x1 y1 x2 y2 rgba) (cdr db))))
-        (mark-ovf db))))
+    (let ((zc (cond ((fx< z16 0) 0) ((fx> z16 65535) 65535) (t z16))))
+      (emit-tri-raw db (fxor 5 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand zc 65535) 16)))
+                    x0 y0 x1 y1 x2 y2 rgba)))
 
   ;; Append 0..3 zero alignment bytes to pad an AGDL v1 TEXT record to a 4-byte boundary.
   (def- push-pad! ((sb !strbuf) (k i64)) -> !strbuf
-    (cond
-      ((fx<= k 0) sb)
-      ((fx= k 1) (strbuf-push-byte! sb 0))
-      ((fx= k 2) (strbuf-push-u16! sb 0))
-      (t (strbuf-push-byte! (strbuf-push-u16! sb 0) 0))))
+    (if (fx<= k 0) sb (push-pad! (strbuf-push-byte! sb 0) (fx- k 1))))
+
+  ;; Append `txt[i..n)` bytes to `sb` without pulling in `rt_b_substring`.
+  (def- push-prefix! ((sb !strbuf) (txt str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-prefix! (strbuf-push-byte! sb (byte txt i)) txt (fx+ i 1) n)))
 
   ;; Append AGDL v1 opcode 0x06 TEXT (24 + align4(min(len, 128)) bytes).
   (def agdl-text ((db AgDrawBuf) (align i64) (x f64) (y f64) (size f64)
                   (rgba i64) (txt str)) -> AgDrawBuf
-    (let* ((m (car db))
-           (raw-len (len txt))
+    (let* ((raw-len (len txt))
            (tlen (if (fx> raw-len 128) 128 raw-len))
-           (slice (if (fx> raw-len 128) (sub txt 0 128) txt))
            (rec-bytes (fx+ 24 (fxand (fx+ tlen 3) 252)))
            (pad-bytes (fx- (fx- rec-bytes 24) tlen)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fx+ (fxshr m 16) rec-bytes) 131072))
-        (let* ((cx (clean-f32 x)) (cy (clean-f32 y)) (cs (clean-f32 size))
-               (hd (fxor 6 (fxor (fxshl (fxand align 255) 8) (fxshl (fxand tlen 65535) 16))))
+      (if (can-push? (car db) rec-bytes)
+        (let* ((hd (fxor 6 (fxor (fxshl (fxand align 255) 8) (fxshl (fxand tlen 65535) 16))))
                ((s0 !strbuf) (strbuf-new rec-bytes))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 cx))
-               ((s3 !strbuf) (strbuf-push-f32! s2 cy))
-               ((s4 !strbuf) (strbuf-push-f32! s3 cs))
+               ((s1 !strbuf) (push-u32! s0 hd))
+               ((s2 !strbuf) (push-f32c! s1 x))
+               ((s3 !strbuf) (push-f32c! s2 y))
+               ((s4 !strbuf) (push-f32c! s3 size))
                ((s5 !strbuf) (strbuf-push-u64! s4 (fxand rgba 4294967295)))
-               ((s6 !strbuf) (strbuf-push-str! s5 slice))
+               ((s6 !strbuf) (if (fx> raw-len 128) (push-prefix! s5 txt 0 128) (strbuf-push-str! s5 txt)))
                ((s7 !strbuf) (push-pad! s6 pad-bytes)))
-          (cons (fx+ m (fx+ 1 (fxshl rec-bytes 16))) (cons (strbuf-to-str s7) (cdr db))))
+          (add-chunk db rec-bytes (strbuf-to-str s7)))
         (mark-ovf db))))
 
   ;; Append AGDL v1 opcode 0x07 STARFIELD (20 bytes).
   (def agdl-starfield ((db AgDrawBuf) (world-id i64) (star-count i64) (seed i64)
                        (scroll-y f64) (parallax f64) (tint-rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
-        (let* ((sy (clean-f32 scroll-y)) (px (clean-f32 parallax))
-               (hd (fxor 7 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand star-count 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 20))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-u32! s1 (fxand seed 4294967295)))
-               ((s3 !strbuf) (strbuf-push-f32! s2 sy))
-               ((s4 !strbuf) (strbuf-push-f32! s3 px))
-               ((s5 !strbuf) (strbuf-push-u32! s4 (fxand tint-rgba 4294967295))))
-          (cons (fx+ m 1310721) (cons (strbuf-to-str s5) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 20)
+      (let* ((hd (fxor 7 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand star-count 65535) 16))))
+             ((s0 !strbuf) (strbuf-new 20))
+             ((s1 !strbuf) (push-u32! s0 hd))
+             ((s2 !strbuf) (push-u32! s1 seed))
+             ((s3 !strbuf) (push-f32c! s2 scroll-y))
+             ((s4 !strbuf) (push-f32c! s3 parallax))
+             ((s5 !strbuf) (push-u32! s4 tint-rgba)))
+        (add-chunk db 20 (strbuf-to-str s5)))
+      (mark-ovf db)))
 
   ;; Append AGDL v1 opcode 0x08 RING_GLOW (28 bytes).
   (def agdl-ring-glow ((db AgDrawBuf) (flags i64) (cx f64) (cy f64) (r-in f64) (r-out f64)
                        (rgba-in i64) (rgba-out i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
-        (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (ri (clean-f32 r-in)) (ro (clean-f32 r-out))
-               (hd (fxor 8 (fxshl (fxand flags 255) 8)))
-               ((s0 !strbuf) (strbuf-new 28))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 x))
-               ((s3 !strbuf) (strbuf-push-f32! s2 y))
-               ((s4 !strbuf) (strbuf-push-f32! s3 ri))
-               ((s5 !strbuf) (strbuf-push-f32! s4 ro))
-               ((s6 !strbuf) (strbuf-push-u32! s5 (fxand rgba-in 4294967295)))
-               ((s7 !strbuf) (strbuf-push-u32! s6 (fxand rgba-out 4294967295))))
-          (cons (fx+ m 1835009) (cons (strbuf-to-str s7) (cdr db))))
-        (mark-ovf db))))
+    (emit-4f-2u db (fxor 8 (fxshl (fxand flags 255) 8)) cx cy r-in r-out rgba-in rgba-out))
 
   ;; Append AGDL v1 opcode 0x09 SPRITE_QUAD (36 bytes).
   (def agdl-sprite-quad ((db AgDrawBuf) (sprite-id i64) (flags i64) (cx f64) (cy f64)
                          (w f64) (h f64) (rot f64) (tint-rgba i64) (aux-rgba i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131036))
-        (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (cw (clean-f32 w))
-               (ch (clean-f32 h)) (cr (clean-f32 rot))
-               (hd (fxor 9 (fxor (fxshl (fxand sprite-id 255) 8) (fxshl (fxand flags 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 36))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 x))
-               ((s3 !strbuf) (strbuf-push-f32! s2 y))
-               ((s4 !strbuf) (strbuf-push-f32! s3 cw))
-               ((s5 !strbuf) (strbuf-push-f32! s4 ch))
-               ((s6 !strbuf) (strbuf-push-f32! s5 cr))
-               ((s7 !strbuf) (strbuf-push-u32! s6 (fxand tint-rgba 4294967295)))
-               ((s8 !strbuf) (strbuf-push-u64! s7 (fxand aux-rgba 4294967295))))
-          (cons (fx+ m 2359297) (cons (strbuf-to-str s8) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 36)
+      (let* ((hd (fxor 9 (fxor (fxshl (fxand sprite-id 255) 8) (fxshl (fxand flags 65535) 16))))
+             ((s0 !strbuf) (strbuf-new 36))
+             ((s1 !strbuf) (push-u32! s0 hd))
+             ((s2 !strbuf) (push-f32c! s1 cx))
+             ((s3 !strbuf) (push-f32c! s2 cy))
+             ((s4 !strbuf) (push-f32c! s3 w))
+             ((s5 !strbuf) (push-f32c! s4 h))
+             ((s6 !strbuf) (push-f32c! s5 rot))
+             ((s7 !strbuf) (push-u32! s6 tint-rgba))
+             ((s8 !strbuf) (strbuf-push-u64! s7 (fxand aux-rgba 4294967295))))
+        (add-chunk db 36 (strbuf-to-str s8)))
+      (mark-ovf db)))
 
   ;; Append AGDL v1 opcode 0x0A SFX_TRIGGER (20 bytes).
   (def agdl-sfx-trigger ((db AgDrawBuf) (sfx-id i64) (flags i64)
                          (pitch f64) (gain f64) (pan f64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
-        (let* ((cp (clean-f32 pitch)) (cg (clean-f32 gain)) (cn (clean-f32 pan))
-               (hd (fxor 10 (fxor (fxshl (fxand sfx-id 255) 8) (fxshl (fxand flags 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 20))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 cp))
-               ((s3 !strbuf) (strbuf-push-f32! s2 cg))
-               ((s4 !strbuf) (strbuf-push-f32! s3 cn))
-               ((s5 !strbuf) (strbuf-push-u32! s4 0)))
-          (cons (fx+ m 1310721) (cons (strbuf-to-str s5) (cdr db))))
-        (mark-ovf db))))
+    (emit-3f-u db (fxor 10 (fxor (fxshl (fxand sfx-id 255) 8) (fxshl (fxand flags 65535) 16)))
+               pitch gain pan 0 0 nil))
 
   ;; Append AGDL v1 opcode 0x0B HAPTIC_PULSE (12 bytes).
   (def agdl-haptic-pulse ((db AgDrawBuf) (pattern i64) (duration-ms i64)
                           (intensity f64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131060))
-        (let* ((ci (clean-f32 intensity))
-               (hd (fxor 11 (fxor (fxshl (fxand pattern 255) 8) (fxshl (fxand duration-ms 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 12))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-f32! s1 ci))
-               ((s3 !strbuf) (strbuf-push-u32! s2 0)))
-          (cons (fx+ m 786433) (cons (strbuf-to-str s3) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 12)
+      (let* ((hd (fxor 11 (fxor (fxshl (fxand pattern 255) 8) (fxshl (fxand duration-ms 65535) 16))))
+             ((s0 !strbuf) (strbuf-new 12))
+             ((s1 !strbuf) (push-u32! s0 hd))
+             ((s2 !strbuf) (push-f32c! s1 intensity))
+             ((s3 !strbuf) (push-u32! s2 0)))
+        (add-chunk db 12 (strbuf-to-str s3)))
+      (mark-ovf db)))
 
   ;; Append AGDL v1 opcode 0x0C WORLD_THEME (20 bytes).
   (def agdl-world-theme ((db AgDrawBuf) (world-id i64) (flags i64)
                          (bg-top i64) (bg-bot i64) (accent i64) (glow i64)) -> AgDrawBuf
-    (let ((m (car db)))
-      (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
-        (let* ((hd (fxor 12 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand flags 65535) 16))))
-               ((s0 !strbuf) (strbuf-new 20))
-               ((s1 !strbuf) (strbuf-push-u32! s0 hd))
-               ((s2 !strbuf) (strbuf-push-u32! s1 (fxand bg-top 4294967295)))
-               ((s3 !strbuf) (strbuf-push-u32! s2 (fxand bg-bot 4294967295)))
-               ((s4 !strbuf) (strbuf-push-u32! s3 (fxand accent 4294967295)))
-               ((s5 !strbuf) (strbuf-push-u32! s4 (fxand glow 4294967295))))
-          (cons (fx+ m 1310721) (cons (strbuf-to-str s5) (cdr db))))
-        (mark-ovf db))))
+    (if (can-push? (car db) 20)
+      (let* ((hd (fxor 12 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand flags 65535) 16))))
+             ((s0 !strbuf) (strbuf-new 20))
+             ((s1 !strbuf) (push-u32! s0 hd))
+             ((s2 !strbuf) (push-u32! s1 bg-top))
+             ((s3 !strbuf) (push-u32! s2 bg-bot))
+             ((s4 !strbuf) (push-u32! s3 accent))
+             ((s5 !strbuf) (push-u32! s4 glow)))
+        (add-chunk db 20 (strbuf-to-str s5)))
+      (mark-ovf db)))
+
+  ;; Reverse chunk list without pulling in `rt_b_reverse`.
+  (def- rev-chunks ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-chunks (cdr xs) (cons (car xs) acc))))
+
+  ;; Push ordered chunks into one pre-sized `!strbuf` without pulling in `rt_b_bytes_concat`.
+  (def- push-chunks! ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb (push-chunks! (strbuf-push-str! sb (car xs)) (cdr xs))))
 
   ;; Finalize the AGDL v1 binary buffer, returning "" on overflow or invalid header bounds.
   (def agdl-finish ((db AgDrawBuf)) -> str
@@ -289,8 +270,8 @@
            (total (fxshr m 16)))
       (if (or (fx> cnt 4096) (fx< total 40) (fx> total 131072))
         ""
-        (let* (((h0 !strbuf) (strbuf-new 16))
+        (let* (((h0 !strbuf) (strbuf-new total))
                ((h1 !strbuf) (strbuf-push-u64! h0 5574510401))
                ((h2 !strbuf) (strbuf-push-u64! h1 (fxor cnt (fxshl total 32))))
-               (out (bytes-concat (cons (strbuf-to-str h2) (reverse (cdr db))))))
+               (out (strbuf-to-str (push-chunks! h2 (rev-chunks (cdr db) nil)))))
           (if (fx= (len out) total) out ""))))))

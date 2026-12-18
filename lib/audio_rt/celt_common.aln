@@ -4,7 +4,8 @@
   (export
     copy-f64-slice build-thresh-trim alloc-bsearch-row build-bits12
     interp-bisect interp-fill distrib-left split-fine-pvq
-    compute-qn fit-pulses-budget)
+    compute-qn fit-pulses-budget celt-exp2 celt-log2
+    alloc-pre-skip alloc-post-skip theta-delta)
 
   (import audio_rt.opus_celt_tables :as ct)
 
@@ -188,4 +189,128 @@
     (let ((cost (ct/celt-pulses2bits cidx cb band lm q)))
       (if (or (fx<= q 0) (fx>= (fx- rem cost) 0))
         (values q (fx- rem cost))
-        (fit-pulses-budget cidx cb band lm (fx- q 1) rem)))))
+        (fit-pulses-budget cidx cb band lm (fx- q 1) rem))))
+
+  ;; Multiply `acc` by exact binary power `base^n` (`base` = 2.0 or 0.5; bit-exact in IEEE-754, zero BigInt).
+  (def- pow2-mul ((n i64) (base f64) (acc f64)) -> f64
+    (if (fx<= n 0)
+      acc
+      (pow2-mul (fxshr n 1) (f64* base base) (if (fx= (fxand n 1) 0) acc (f64* acc base)))))
+
+  ;; Pure double-precision `2^x` (faithful ~1 ULP, zero f64-fma, zero BigInt/bits->f64 pull-in).
+  (def celt-exp2 ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) x)
+      ((not (f64> x -1075.0)) 0.0)
+      ((not (f64< x 1024.0)) (f64/ 1.0 0.0))
+      (t
+       (let* ((k (f64->int (f64+ x (if (f64< x 0.0) -0.5 0.5))))
+              (f (f64- x (f64 (fx+ k 0))))
+              (u (f64* f 0.6931471805599453))
+              (p (f64+ 1.0
+                   (f64* u (f64+ 1.0
+                     (f64* u (f64+ 0.5
+                       (f64* u (f64+ 0.16666666666666666
+                         (f64* u (f64+ 0.041666666666666664
+                           (f64* u (f64+ 0.008333333333333333
+                             (f64* u (f64+ 0.001388888888888889
+                               (f64* u (f64+ 0.0001984126984126984
+                                 (f64* u (f64+ 2.48015873015873e-5
+                                   (f64* u (f64+ 2.7557319223985893e-6
+                                     (f64* u (f64+ 2.755731922398589e-7
+                                       (f64* u (f64+ 2.505210838544172e-8
+                                         (f64* u (f64+ 2.08767569878681e-9
+                                           (f64* u 1.6059043836821613e-10)))))))))))))))))))))))))))
+              (k0 (if (fx= k 1024) 1023 k))
+              (p0 (if (fx= k 1024) (f64* p 2.0) p))
+              (p1 (if (fx< k0 -1022) (pow2-mul 512 0.5 p0) p0))
+              (k1 (if (fx< k0 -1022) (fx+ k0 512) k0)))
+         (pow2-mul (if (fx>= k1 0) k1 (fx- 0 k1)) (if (fx>= k1 0) 2.0 0.5) p1)))))
+
+  ;; Normalize positive finite `x` into `[sqrt(0.5), sqrt(2)]` via exact powers of 2, returning `(values m exp)`.
+  (def- log2-norm ((x f64) (e i64)) -> (values f64 i64)
+    (cond
+      ((not (f64< x 1.157920892373162e77)) (log2-norm (f64* x 8.636168555094445e-78) (fx+ e 256)))
+      ((f64< x 8.636168555094445e-78) (log2-norm (f64* x 1.157920892373162e77) (fx- e 256)))
+      ((not (f64< x 65536.0)) (log2-norm (f64* x 0.0000152587890625) (fx+ e 16)))
+      ((f64< x 0.0000152587890625) (log2-norm (f64* x 65536.0) (fx- e 16)))
+      ((not (f64< x 1.4142135623730951)) (log2-norm (f64* x 0.5) (fx+ e 1)))
+      ((f64< x 0.7071067811865476) (log2-norm (f64* x 2.0) (fx- e 1)))
+      (t (values x e))))
+
+  ;; Pure double-precision `log2(x)` (faithful ~1 ULP via degree-23 atanh series, zero f64-fma, zero BigInt/f64->bits).
+  (def celt-log2 ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) x)
+      ((f64< x 0.0) (f64/ 0.0 0.0))
+      ((f64= x 0.0) (f64/ -1.0 0.0))
+      ((not (f64= (f64- x x) 0.0)) x)
+      (t
+       (bind ((m f64) (e i64)) (log2-norm x 0)
+         (let* ((u (f64/ (f64- m 1.0) (f64+ m 1.0)))
+                (u2 (f64* u u))
+                (lnm (f64* (f64* 2.0 u)
+                       (f64+ 1.0
+                         (f64* u2 (f64+ 0.3333333333333333
+                           (f64* u2 (f64+ 0.2
+                             (f64* u2 (f64+ 0.14285714285714285
+                               (f64* u2 (f64+ 0.1111111111111111
+                                 (f64* u2 (f64+ 0.09090909090909091
+                                   (f64* u2 (f64+ 0.07692307692307693
+                                     (f64* u2 (f64+ 0.06666666666666667
+                                       (f64* u2 (f64+ 0.058823529411764705
+                                         (f64* u2 (f64+ 0.05263157894736842
+                                           (f64* u2 (f64+ 0.047619047619047616
+                                             (f64* u2 0.043478260869565216)))))))))))))))))))))))))
+           (f64+ (f64 (fx+ e 0)) (f64* lnm 1.4426950408889634)))))))
+
+  ;; Shared pre-skip phase of `clt_compute_allocation` (both encoder and decoder).
+  ;; Returns `(values skip-rsv int-rsv ds-rsv tot3 th skip-st bits0 psum0)`.
+  (def alloc-pre-skip ((tbl ct/CeltTables) (start i64) (end i64) (offs i64-vec) (cap i64-vec)
+                       (trim i64) (tot-in i64) (ch i64) (lm i64) (init-skip i64))
+    -> (values i64 i64 i64 i64 i64-vec i64 i64-vec i64)
+    (let* ((eb (ct/celttables-ebands tbl))
+           (av (ct/celttables-alloc-vectors tbl))
+           (tot0 (imax tot-in 0))
+           (skip-rsv (if (fx>= tot0 8) 8 0))
+           (tot1 (fx- tot0 skip-rsv))
+           (ir0 (if (fx= ch 2) (ct/celt-log2-frac (fx- end start)) 0))
+           (int-rsv (if (fx> ir0 tot1) 0 ir0))
+           (tot2 (fx- tot1 int-rsv))
+           (ds-rsv (if (and (fx= ch 2) (fx> int-rsv 0) (fx>= tot2 8)) 8 0))
+           (tot3 (fx- tot2 ds-rsv))
+           (fl (fxshl ch 3)))
+      (bind (th tr) (build-thresh-trim start end eb ch lm trim (i64-vec-make 21 0) (i64-vec-make 21 0))
+        (let ((lo (alloc-bsearch-row 1 10 start end eb av tr offs th cap ch lm tot3)))
+          (bind (b1 b2 skip-st) (build-bits12 start end lo (fx+ lo 1) eb av tr offs cap ch lm
+                                              (i64-vec-make 21 0) (i64-vec-make 21 0) init-skip)
+            (let ((ilo (interp-bisect 0 0 64 start end b1 b2 th cap fl tot3)))
+              (bind (bits0 psum0) (interp-fill (fx- end 1) start ilo b1 b2 th cap fl nil (i64-vec-make 21 0) 0)
+                (values skip-rsv int-rsv ds-rsv tot3 th skip-st bits0 psum0))))))))
+
+  ;; Clone `src[0..n)` into a fresh mutable `!i64-vec`.
+  (def- copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst (copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Shared post-skip phase of `clt_compute_allocation`: distribute leftover bits and split into pulses/ebits/fprio.
+  (def alloc-post-skip ((eb i64-vec) (logn i64-vec) (cap i64-vec) (start i64) (cb i64) (end i64)
+                        (ch i64) (lm i64) (dual-st i64) (intens i64) (tot5 i64) (psum1 i64) (bits1 i64-vec))
+    -> (values i64 i64-vec i64-vec i64-vec)
+    (let* ((left0 (fx- tot5 psum1))
+           (span (fx- (i64-vec-ref eb cb) (i64-vec-ref eb start)))
+           (per (fx/ left0 span))
+           (left1 (fx- left0 (fx* span per)))
+           ((bits2 !i64-vec) (copy-i64 bits1 (i64-vec-make 21 0) 0 21))
+           ((bits3 !i64-vec) (copy-i64 (distrib-left start cb eb per left1 bits2) (i64-vec-make 21 0) 0 21)))
+      (split-fine-pvq start cb end eb logn cap ch (if (fx> ch 1) 1 0) lm dual-st intens 0
+                      bits3 (i64-vec-make 21 0) (i64-vec-make 21 0))))
+
+  ;; Compute split angle `(values imid iside delta)` from `itheta` and band size `n`.
+  (def theta-delta ((itheta i64) (n i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx= itheta 0) (values 32767 0 -16384))
+      ((fx= itheta 16384) (values 0 32767 16384))
+      (t (let* ((imid (ct/celt-bitexact-cos itheta))
+                (iside (ct/celt-bitexact-cos (fx- 16384 itheta)))
+                (delta (ct/celt-frac-mul16 (fxshl (fx- n 1) 7) (ct/celt-bitexact-log2tan iside imid))))
+           (values imid iside delta))))))
