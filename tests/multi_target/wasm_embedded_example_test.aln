@@ -137,15 +137,52 @@
             (progn (print (cat "[PASS] 4-module wasm-embedded live audit: " out)) 0)
             (progn (print-err (cat "[FAIL] 4-module wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
 
+;; Verify that `interlock_sweep_two` detects injected safety violations on both step 1 and step 2 with an exact count.
+;; Mutating `act=1` from `(0, 0, ...)` to `(0, 1, ...)` makes indicator=0 with sensor=1 across all 18 safe states:
+;; 18*9=162 violations when a1=1 (tests `s1` safety check) plus 18*8*1=144 when a1!=1,a2=1 (tests `s2` safety check) = 306.
+(def- check-sweep-fault ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] interlock_sweep_two fault-injection check: node not found") 0)
+      (let* ((orig (read-file "examples/wasm_embedded/interlock_fsm.aln"))
+             (needle "((fx= act 1) (interlock-pack 0 0 therm flt tok))")
+             (faulty (s/replace-all orig needle "((fx= act 1) (interlock-pack 0 1 therm flt tok))"))
+             (fsrc (cat work "/interlock_fsm_fault.aln"))
+             (fwasm (cat work "/interlock_fsm_fault.wasm"))
+             (fjs (cat work "/verify_fault.mjs")))
+        (if (equal orig faulty)
+          (progn (print-err "[FAIL] interlock fault-injection needle missing in interlock_fsm.aln") 1)
+          (progn
+            (write-file fsrc faulty)
+            (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                         "--wasm-embedded" "--wasm-max-pages" "1" "--verify-ir"
+                                         "--file" fsrc "--out-obj" fwasm) "")))
+              (if (not (fx= (at cr 0) 0))
+                (progn (print-err (cat "[FAIL] interlock fault-injection compile:\n" (at cr 1) (at cr 2))) 1)
+                (progn
+                  (write-file fjs
+                    (cat "import fs from 'fs';\n"
+                         "const b = fs.readFileSync(process.argv[2]);\n"
+                         "const e = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports;\n"
+                         "if (e.alien_lib_init() !== 0) throw new Error('init fail');\n"
+                         "const got = e.interlock_sweep_two();\n"
+                         "if (got !== 306n) throw new Error(`expected 306 violations, got ${got}`);\n"
+                         "console.log(`FAULT_COUNT=${got}`);\n"))
+                  (let ((vr (sh/exec-cmd (list node fjs fwasm) "")))
+                    (if (and (fx= (at vr 0) 0) (equal (s/trim (at vr 1)) "FAULT_COUNT=306"))
+                      (progn (print "[PASS] interlock_sweep_two fault-injection check: detected exact 306/306 violations") 0)
+                      (progn (print-err (cat "[FAIL] interlock_sweep_two fault-injection check:\n" (at vr 1) (at vr 2))) 1))))))))))))
+
 ;; Entry point: build and live-audit all 4 modules in examples/wasm_embedded/ under tight raw and gzip-9 ratchets.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-wasm-emb-"))
          (f1 (check-wasm-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal.wasm") 2000 1150))
-         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 3400 1900))
+         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 2500 1450))
          (f3 (check-wasm-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame.wasm") 3100 1250))
          (f4 (check-wasm-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget.wasm") 1850 1100))
          (f5 (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
                (check-runtime-all work (cat work "/verify.mjs"))
                1))
+         (f6 (if (fx= f5 0) (check-sweep-fault work) 1))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5)) 0) 0 1)))
+    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6))) 0) 0 1)))
