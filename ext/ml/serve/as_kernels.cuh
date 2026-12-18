@@ -1,9 +1,11 @@
 #ifndef AS_KERNELS_CUH
 #define AS_KERNELS_CUH
 
+#ifndef AS_HOST_SAMPLE_EMUL_ONLY
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 #include <stdint.h>
 #include <math.h>
 #include "alien_serve_cuda.h"
@@ -30,6 +32,7 @@ static __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+#ifndef AS_HOST_SAMPLE_EMUL_ONLY
 static __device__ __forceinline__ float halfwarp_reduce_sum(float v, unsigned mask) {
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1)
@@ -2052,6 +2055,7 @@ __global__ void k_gather_final_rmsnorm(
         y_ptr[i] = yv;
     }
 }
+#endif /* !AS_HOST_SAMPLE_EMUL_ONLY */
 
 static __device__ __forceinline__ float philox_uniform(uint64_t seed, int32_t abs_pos) {
     uint32_t c0 = (uint32_t)abs_pos;
@@ -2075,9 +2079,11 @@ static __device__ __forceinline__ float philox_uniform(uint64_t seed, int32_t ab
     return (float)(c0 >> 8) * (1.0f / 16777216.0f);
 }
 
-/* Monotonic order-preserving bijection from raw BF16 bits to uint32 in [0, 65535] */
+/* Monotonic order-preserving bijection from raw BF16 bits to uint32 in [0, 65535].
+ * Maps NaN to 0 (below -inf) so NaN logits can never steal top_k slots or poison softmax. */
 static __device__ __forceinline__ uint32_t bf16_to_ord(__nv_bfloat16 x) {
     uint16_t u = *reinterpret_cast<const uint16_t*>(&x);
+    if ((u & 0x7FFFu) > 0x7F80u) return 0u;
     return (u & 0x8000u) ? (uint32_t)(~u & 0xFFFFu) : ((uint32_t)u | 0x8000u);
 }
 
@@ -2133,7 +2139,7 @@ __global__ void k_sample_rows(
     }
     __syncthreads();
 
-    if (temp <= 1e-5f || top_k == 1) {
+    if (temp <= 1e-5f || top_k == 1 || !isfinite(sm_scalar)) {
         if (threadIdx.x == 0) sampled_out[lr] = sm_best_idx;
         return;
     }
@@ -2222,8 +2228,11 @@ __global__ void k_sample_rows(
         int32_t t_seen = tie_base;
         for (int i = s0; i < s1; ++i) {
             uint32_t o = bf16_to_ord(row[i]);
-            bool keep = (top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget));
-            if (keep) sum_exp += expf((__bfloat162float(row[i]) - max_l) * inv_t);
+            bool keep = (o > 0u) && ((top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget)));
+            if (keep) {
+                float v = __bfloat162float(row[i]);
+                if (isfinite(v)) sum_exp += expf((v - max_l) * inv_t);
+            }
         }
     }
     sum_exp = warp_reduce_sum(sum_exp);
@@ -2249,9 +2258,9 @@ __global__ void k_sample_rows(
             int32_t t_seen = tie_base;
             for (int i = s0; i < s1; ++i) {
                 uint32_t o = bf16_to_ord(row[i]);
-                bool in_k = (top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget));
+                bool in_k = (o > 0u) && ((top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget)));
                 float v = __bfloat162float(row[i]);
-                if (in_k && v >= mid) mass += expf((v - max_l) * inv_t);
+                if (in_k && isfinite(v) && v >= mid) mass += expf((v - max_l) * inv_t);
             }
             mass = warp_reduce_sum(mass);
             __syncthreads();
@@ -2273,9 +2282,9 @@ __global__ void k_sample_rows(
         int32_t t_seen = tie_base;
         for (int i = s0; i < s1; ++i) {
             uint32_t o = bf16_to_ord(row[i]);
-            bool in_k = (top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget));
+            bool in_k = (o > 0u) && ((top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget)));
             float v = __bfloat162float(row[i]);
-            if (in_k && (!use_top_p || v >= thresh)) my_sum += expf((v - max_l) * inv_t);
+            if (in_k && isfinite(v) && (!use_top_p || v >= thresh)) my_sum += expf((v - max_l) * inv_t);
         }
     }
     __shared__ float sm_chunk[512];
@@ -2285,11 +2294,15 @@ __global__ void k_sample_rows(
     if (threadIdx.x == 0) {
         float kept_z = 0.0f;
         for (int b = 0; b < blockDim.x; ++b) kept_z += sm_chunk[b];
+        if (kept_z <= 0.0f || !isfinite(kept_z)) {
+            sampled_out[lr] = sm_best_idx;
+            return;
+        }
         float u = philox_uniform(desc->sample_seed[lr], desc->sample_abs_pos[lr]) * kept_z;
         float cum = 0.0f;
         int chosen_t = blockDim.x - 1;
         for (int b = 0; b < blockDim.x; ++b) {
-            if (cum + sm_chunk[b] >= u) { chosen_t = b; break; }
+            if (sm_chunk[b] > 0.0f && cum + sm_chunk[b] >= u) { chosen_t = b; break; }
             cum += sm_chunk[b];
         }
         int cs0 = chosen_t * chunk;
@@ -2299,11 +2312,12 @@ __global__ void k_sample_rows(
         int32_t out_tok = sm_best_idx;
         for (int i = cs0; i < cs1; ++i) {
             uint32_t o = bf16_to_ord(row[i]);
-            bool in_k = (top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget));
+            bool in_k = (o > 0u) && ((top_k <= 1 || top_k >= V) || (o > topk_ord) || (o == topk_ord && (t_seen++ < topk_tie_budget)));
             float v = __bfloat162float(row[i]);
-            if (in_k && (!use_top_p || v >= thresh)) {
-                cum += expf((v - max_l) * inv_t);
-                if (cum >= u) { out_tok = i; break; }
+            if (in_k && isfinite(v) && (!use_top_p || v >= thresh)) {
+                float p = expf((v - max_l) * inv_t);
+                cum += p;
+                if (p > 0.0f && cum >= u) { out_tok = i; break; }
             }
         }
         sampled_out[lr] = out_tok;
