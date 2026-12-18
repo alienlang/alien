@@ -295,88 +295,124 @@
       (cons (xa-sb-put k 1 m) (cons k (cdr st)))
       (cons (xa-sb-put k (fx+ c 1) m) (cdr st)))))
 
-;; Count mlen-byte windows in byte string s at stride step into (map . keys-rev).
-(def- xa-air-m4b-gen-win-str (s i lim mlen step st)
-  (if (fx> i lim)
-    st
-    (xa-air-m4b-gen-win-str s (fx+ i step) lim mlen step (xa-air-m4b-gen-inc (sub s i (fx+ i mlen)) st))))
-
-;; Count mlen-byte windows across all unpooled string segments in segs.
-(def- xa-air-m4b-gen-win-segs (segs mlen step st)
-  (cond
-    ((null segs) st)
-    ((stringp (car segs))
-     (let* ((s (car segs)) (n (len s)))
-       (xa-air-m4b-gen-win-segs (cdr segs) mlen step
-         (if (fx>= n mlen) (xa-air-m4b-gen-win-str s 0 (fx- n mlen) mlen step st) st))))
-    (t (xa-air-m4b-gen-win-segs (cdr segs) mlen step st))))
-
-;; Count mlen-byte windows across all rows (both -O1 and -O2).
-(def- xa-air-m4b-gen-win-rows (rows mlen step st)
-  (if (null rows)
-    st
-    (let* ((pr (car rows))
-           (st1 (xa-air-m4b-gen-win-segs (nth 7 (car pr)) mlen step st)))
-      (xa-air-m4b-gen-win-rows (cdr rows) mlen step
-        (if (null (cdr pr)) st1 (xa-air-m4b-gen-win-segs (nth 7 (cdr pr)) mlen step st1))))))
-
-;; Filter counted mlen-byte windows to those whose pooling beats inline + split cost; returns (cand-map . any-p).
-(def- xa-air-m4b-gen-win-cands (ks counts blen acc any-p)
-  (if (null ks)
-    (cons acc any-p)
-    (let* ((k (car ks)) (c (xa-sb-get-val k counts)))
-      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 10)))
-        (xa-air-m4b-gen-win-cands (cdr ks) counts blen (xa-sb-put k t acc) t)
-        (xa-air-m4b-gen-win-cands (cdr ks) counts blen acc any-p)))))
-
-;; Greedily split byte string s on mlen-byte matches in cands; returns (rev-parts . used-st).
-(def- xa-air-m4b-gen-split-str (s i start lim n mlen cands used acc)
-  (if (fx> i lim)
-    (cons (if (fx< start n) (cons (sub s start n) acc) acc) used)
-    (let ((w (sub s i (fx+ i mlen))))
-      (if (xa-sb-has-p w cands)
-        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
-          (xa-air-m4b-gen-split-str s (fx+ i mlen) (fx+ i mlen) lim n mlen cands
-            (xa-air-m4b-gen-inc w used) (cons (cons 'pool w) acc1)))
-        (xa-air-m4b-gen-split-str s (fx+ i 1) start lim n mlen cands used acc)))))
-
-;; Apply greedy mlen-byte splitting across segs; returns (new-segs . used-st).
-(def- xa-air-m4b-gen-split-segs (segs mlen cands used acc)
-  (if (null segs)
-    (cons (reverse acc) used)
-    (let ((x (car segs)))
-      (if (and (stringp x) (fx>= (len x) mlen))
-        (let* ((n (len x))
-               (r (xa-air-m4b-gen-split-str x 0 0 (fx- n mlen) n mlen cands used acc)))
-          (xa-air-m4b-gen-split-segs (cdr segs) mlen cands (cdr r) (car r)))
-        (xa-air-m4b-gen-split-segs (cdr segs) mlen cands used (cons x acc))))))
-
 ;; Replace slot 7 (segments) of row with new-segs.
 (def- xa-air-m4b-gen-row-set-segs (row segs)
   (list (nth 0 row) (nth 1 row) (nth 2 row) (nth 3 row) (nth 4 row)
         (nth 5 row) (nth 6 row) segs (nth 8 row) (nth 9 row) (nth 10 row)))
 
-;; Apply greedy mlen-byte splitting across all rows; returns (new-rows . used-st).
-(def- xa-air-m4b-gen-split-rows-pass (rows mlen cands used acc)
-  (if (null rows)
-    (cons (reverse acc) used)
-    (let* ((pr (car rows))
-           (r1 (xa-air-m4b-gen-split-segs (nth 7 (car pr)) mlen cands used nil))
-           (row1 (xa-air-m4b-gen-row-set-segs (car pr) (car r1))))
-      (if (null (cdr pr))
-        (xa-air-m4b-gen-split-rows-pass (cdr rows) mlen cands (cdr r1) (cons (cons row1 nil) acc))
-        (let* ((r2 (xa-air-m4b-gen-split-segs (nth 7 (cdr pr)) mlen cands (cdr r1) nil))
-               (row2 (xa-air-m4b-gen-row-set-segs (cdr pr) (car r2))))
-          (xa-air-m4b-gen-split-rows-pass (cdr rows) mlen cands (cdr r2) (cons (cons row1 row2) acc)))))))
+;; Stable tail-recursive merge of two (score . val) lists sorted descending by car.
+(def- xa-air-m4b-gen-msort-merge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx>= (car (car a)) (car (car b))) (xa-air-m4b-gen-msort-merge (cdr a) b (cons (car a) acc)))
+    (t (xa-air-m4b-gen-msort-merge a (cdr b) (cons (car b) acc)))))
 
-;; Accept pooled pieces from used that strictly beat inline + split cost within 4090 pool slots; returns (kept . new-n).
-(def- xa-air-m4b-gen-keep-used (ks used blen kept n)
-  (if (or (null ks) (fx>= n 4090))
-    (cons kept n)
-    (let* ((k (car ks)) (c (xa-sb-get-val k used)))
-      (if (and (fx>= c 2) (fx> (fx* blen (fx- c 1)) (fx+ (fx* 6 c) 10)))
-        (xa-air-m4b-gen-keep-used (cdr ks) used blen (xa-sb-put k t kept) (fx+ n 1))
-        (xa-air-m4b-gen-keep-used (cdr ks) used blen kept n)))))
+;; Merge adjacent pairs of sorted runs in one bottom-up pass.
+(def- xa-air-m4b-gen-msort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-air-m4b-gen-msort-pass (cdr (cdr runs))
+         (cons (xa-air-m4b-gen-msort-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Wrap each list element into a singleton run for bottom-up merge sort.
+(def- xa-air-m4b-gen-msort-runs (xs acc)
+  (if (null xs) (reverse acc) (xa-air-m4b-gen-msort-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Repeat bottom-up merge passes until one sorted list remains.
+(def- xa-air-m4b-gen-msort-loop (runs)
+  (if (null (cdr runs)) (car runs) (xa-air-m4b-gen-msort-loop (xa-air-m4b-gen-msort-pass runs nil))))
+
+;; Sort (score . val) pairs descending by score in O(K log K), stably breaking ties by input order.
+(def- xa-air-m4b-gen-sort-desc (xs)
+  (if (null xs) nil (xa-air-m4b-gen-msort-loop (xa-air-m4b-gen-msort-runs xs nil))))
+
+;; True iff (sa, ia) is strictly worse than (sb, ib) in descending-score, ascending-index order.
+(def- xa-air-m4b-gen-topk-worse-p ((sa i64) (ia i64) (sb i64) (ib i64)) -> bool
+  (or (fx< sa sb) (and (fx= sa sb) (fx> ia ib))))
+
+;; True iff (sa, ia) is strictly better than (sb, ib) in descending-score, ascending-index order.
+(def- xa-air-m4b-gen-topk-better-p ((sa i64) (ia i64) (sb i64) (ib i64)) -> bool
+  (or (fx> sa sb) (and (fx= sa sb) (fx< ia ib))))
+
+;; Single-pass O(U) linear scan for k = 1, keeping the earliest item on equal-score ties.
+(def- xa-air-m4b-gen-topk-one (xs (best-s i64) best)
+  (if (null xs)
+    (list best)
+    (let* ((it (car xs)) (s (car it)))
+      (if (fx> s best-s)
+        (xa-air-m4b-gen-topk-one (cdr xs) s it)
+        (xa-air-m4b-gen-topk-one (cdr xs) best-s best)))))
+
+;; Sift entry (orig-idx . item) up in min-heap h (worst element at root 0).
+(def- xa-air-m4b-gen-topk-sift-up (h (slot i64) entry (s i64) (idx i64))
+  (if (fx<= slot 0)
+    (put h 0 entry)
+    (let* ((p (fxshr (fx- slot 1) 1)) (pe (get h p)) (pi (car pe)) (ps (car (cdr pe))))
+      (if (xa-air-m4b-gen-topk-worse-p s idx ps pi)
+        (xa-air-m4b-gen-topk-sift-up (put h slot pe) p entry s idx)
+        (put h slot entry)))))
+
+;; Sift entry (orig-idx . item) down in min-heap h[0..hsize-1] (worst element at root 0).
+(def- xa-air-m4b-gen-topk-sift-down (h (slot i64) (hsize i64) entry (s i64) (idx i64))
+  (let ((l (fx+ (fxshl slot 1) 1)))
+    (if (fx>= l hsize)
+      (put h slot entry)
+      (let* ((le (get h l)) (li (car le)) (ls (car (cdr le))) (r (fx+ l 1)))
+        (cond
+          ((fx< r hsize)
+           (let* ((re (get h r)) (ri (car re)) (rs (car (cdr re))))
+             (cond
+               ((xa-air-m4b-gen-topk-worse-p rs ri ls li)
+                (if (xa-air-m4b-gen-topk-worse-p rs ri s idx)
+                  (xa-air-m4b-gen-topk-sift-down (put h slot re) r hsize entry s idx)
+                  (put h slot entry)))
+               ((xa-air-m4b-gen-topk-worse-p ls li s idx)
+                (xa-air-m4b-gen-topk-sift-down (put h slot le) l hsize entry s idx))
+               (t (put h slot entry)))))
+          ((xa-air-m4b-gen-topk-worse-p ls li s idx)
+           (xa-air-m4b-gen-topk-sift-down (put h slot le) l hsize entry s idx))
+          (t (put h slot entry)))))))
+
+;; Extract all hsize entries from min-heap h worst-first onto acc, yielding best-first descending order.
+(def- xa-air-m4b-gen-topk-extract (h (hsize i64) acc)
+  (if (fx<= hsize 0)
+    acc
+    (let* ((root (get h 0)) (acc1 (cons (cdr root) acc)) (nsz (fx- hsize 1)))
+      (if (fx= nsz 0)
+        acc1
+        (let ((last (get h nsz)))
+          (xa-air-m4b-gen-topk-extract
+            (xa-air-m4b-gen-topk-sift-down h 0 nsz last (car (cdr last)) (car last))
+            nsz acc1))))))
+
+;; Scan remaining items against full k-element min-heap h with cached worst score root-s (s <= root-s discards in O(1)).
+(def- xa-air-m4b-gen-topk-keep (xs (idx i64) (k i64) h (root-s i64))
+  (if (null xs)
+    (xa-air-m4b-gen-topk-extract h k nil)
+    (let* ((it (car xs)) (s (car it)))
+      (if (fx<= s root-s)
+        (xa-air-m4b-gen-topk-keep (cdr xs) (fx+ idx 1) k h root-s)
+        (let* ((h1 (xa-air-m4b-gen-topk-sift-down h 0 k (cons idx it) s idx)) (r1 (get h1 0)))
+          (xa-air-m4b-gen-topk-keep (cdr xs) (fx+ idx 1) k h1 (car (cdr r1))))))))
+
+;; Fill min-heap h up to k entries, switching to steady-state replacement once full.
+(def- xa-air-m4b-gen-topk-fill (xs (idx i64) (k i64) (hsize i64) h)
+  (cond
+    ((null xs) (xa-air-m4b-gen-topk-extract h hsize nil))
+    ((fx>= hsize k) (xa-air-m4b-gen-topk-keep xs idx k h (car (cdr (get h 0)))))
+    (t (let* ((it (car xs)) (s (car it)))
+         (xa-air-m4b-gen-topk-fill (cdr xs) (fx+ idx 1) k (fx+ hsize 1)
+           (xa-air-m4b-gen-topk-sift-up h hsize (cons idx it) s idx))))))
+
+;; Select top k (score . val) pairs descending by score, stably breaking ties by input order.
+;; O(1) when k <= 0 or empty, O(U) time / O(1) space when k = 1, and O(U log K) map operations / O(min(U, K)) space for k >= 2.
+(def xa-air-m4b-gen-topk (items (k i64))
+  (cond
+    ((or (fx<= k 0) (null items)) nil)
+    ((fx= k 1) (xa-air-m4b-gen-topk-one (cdr items) (car (car items)) (car items)))
+    (t (xa-air-m4b-gen-topk-fill items 0 k 0 (map)))))
 
 ;; Revert any rejected (pool . s) tokens back to plain strings and merge adjacent plain strings.
 (def- xa-air-m4b-gen-prune-segs (segs kept rev-run acc)
@@ -401,21 +437,1111 @@
                    (xa-air-m4b-gen-row-set-segs (cdr pr) (xa-air-m4b-gen-prune-segs (nth 7 (cdr pr)) kept nil nil)))))
       (xa-air-m4b-gen-prune-rows (cdr rows) kept (cons (cons row1 row2) acc)))))
 
-;; Run expected-O(N) multi-scale greedy piece subpooling across descending window lengths, staying within 4096 pool entries.
-(def- xa-air-m4b-gen-subpool-rows (rows mlens kept n)
-  (if (or (null mlens) (fx>= n 4090))
-    rows
-    (let* ((mlen (car mlens))
-           (blen (xa-air-m4b-gen-b64-len mlen))
-           (cst (xa-air-m4b-gen-win-rows rows mlen 2 (cons (map) nil)))
-           (cr (xa-air-m4b-gen-win-cands (reverse (cdr cst)) (car cst) blen (map) nil)))
-      (if (not (cdr cr))
-        (xa-air-m4b-gen-subpool-rows rows (cdr mlens) kept n)
-        (let* ((sp (xa-air-m4b-gen-split-rows-pass rows mlen (car cr) (cons (map) nil) nil))
-               (ust (cdr sp))
-               (kn (xa-air-m4b-gen-keep-used (reverse (cdr ust)) (car ust) blen kept n))
-               (rows2 (xa-air-m4b-gen-prune-rows (car sp) (car kn) nil)))
-          (xa-air-m4b-gen-subpool-rows rows2 (cdr mlens) (car kn) (cdr kn)))))))
+;; Accept top-scored pieces up to 4090 pool slots; returns (kept n kept-keys added-map added-cnt).
+(def- xa-air-m4b-gen-take-kept (scored kept n kks added ac)
+  (if (or (null scored) (fx>= n 4090))
+    (list kept n kks added ac)
+    (let ((p (cdr (car scored))))
+      (if (xa-sb-has-p p kept)
+        (xa-air-m4b-gen-take-kept (cdr scored) kept n kks added ac)
+        (xa-air-m4b-gen-take-kept (cdr scored) (xa-sb-put p t kept) (fx+ n 1) (cons p kks)
+          (xa-sb-put p t added) (fx+ ac 1))))))
+
+;; Count unpooled byte segments of length >= 4 in segs into (map . keys-rev).
+(def- xa-air-m4b-gen-full-cnt-segs (segs st)
+  (if (null segs)
+    st
+    (let ((x (car segs)))
+      (xa-air-m4b-gen-full-cnt-segs (cdr segs)
+        (if (and (stringp x) (fx>= (len x) 4)) (xa-air-m4b-gen-inc x st) st)))))
+
+;; Count unpooled byte segments across all rows (-O1 and -O2).
+(def- xa-air-m4b-gen-full-cnt-rows (rows st)
+  (if (null rows)
+    st
+    (let* ((pr (car rows))
+           (st1 (xa-air-m4b-gen-full-cnt-segs (nth 7 (car pr)) st)))
+      (xa-air-m4b-gen-full-cnt-rows (cdr rows)
+        (if (null (cdr pr)) st1 (xa-air-m4b-gen-full-cnt-segs (nth 7 (cdr pr)) st1))))))
+
+;; Score exact repeated full segments whose net byte savings meet min-net.
+(def- xa-air-m4b-gen-full-score (ks counts kept min-net acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((s (car ks)) (c (xa-sb-get-val s counts)))
+      (if (or (fx< c 2) (xa-sb-has-p s kept))
+        (xa-air-m4b-gen-full-score (cdr ks) counts kept min-net acc)
+        (let* ((bl (fx+ (xa-air-m4b-gen-b64-len (len s)) 1))
+               (net (fx- (fx* (fx- c 1) bl) (fx* 4 c))))
+          (xa-air-m4b-gen-full-score (cdr ks) counts kept min-net
+            (if (fx>= net min-net) (cons (cons net s) acc) acc)))))))
+
+;; Replace plain byte segments in chosen with (pool . s).
+(def- xa-air-m4b-gen-repl-full-segs (segs chosen acc)
+  (if (null segs)
+    (reverse acc)
+    (let ((x (car segs)))
+      (xa-air-m4b-gen-repl-full-segs (cdr segs) chosen
+        (cons (if (and (stringp x) (xa-sb-has-p x chosen)) (cons 'pool x) x) acc)))))
+
+;; Replace exact full segments across all rows.
+(def- xa-air-m4b-gen-repl-full-rows (rows chosen acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((pr (car rows))
+           (row1 (xa-air-m4b-gen-row-set-segs (car pr) (xa-air-m4b-gen-repl-full-segs (nth 7 (car pr)) chosen nil)))
+           (row2 (if (null (cdr pr)) nil
+                   (xa-air-m4b-gen-row-set-segs (cdr pr) (xa-air-m4b-gen-repl-full-segs (nth 7 (cdr pr)) chosen nil)))))
+      (xa-air-m4b-gen-repl-full-rows (cdr rows) chosen (cons (cons row1 row2) acc)))))
+
+;; Pool exact repeated whole byte segments; returns (rows kept n kks).
+(def- xa-air-m4b-gen-pool-full (rows kept n kks min-net)
+  (if (fx>= n 4090)
+    (list rows kept n kks)
+    (let* ((st (xa-air-m4b-gen-full-cnt-rows rows (cons (map) nil)))
+           (sc (xa-air-m4b-gen-full-score (reverse (cdr st)) (car st) kept min-net nil)))
+      (if (null sc)
+        (list rows kept n kks)
+        (let ((tk (xa-air-m4b-gen-take-kept (xa-air-m4b-gen-topk sc (fx- 4090 n)) kept n kks (map) 0)))
+          (if (fx= (nth 4 tk) 0)
+            (list rows kept n kks)
+            (list (xa-air-m4b-gen-repl-full-rows rows (nth 3 tk) nil) (nth 0 tk) (nth 1 tk) (nth 2 tk))))))))
+
+;; Collect all plain byte segments of length >= seed from segs onto reversed acc.
+(def- xa-air-m4b-gen-flat-segs (segs seed acc)
+  (if (null segs)
+    acc
+    (let ((x (car segs)))
+      (xa-air-m4b-gen-flat-segs (cdr segs) seed
+        (if (and (stringp x) (fx>= (len x) seed)) (cons x acc) acc)))))
+
+;; Collect all plain byte segments of length >= seed across rows into a vector.
+(def- xa-air-m4b-gen-flat-rows (rows seed acc)
+  (if (null rows)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((pr (car rows))
+           (acc1 (xa-air-m4b-gen-flat-segs (nth 7 (car pr)) seed acc)))
+      (xa-air-m4b-gen-flat-rows (cdr rows) seed
+        (if (null (cdr pr)) acc1 (xa-air-m4b-gen-flat-segs (nth 7 (cdr pr)) seed acc1))))))
+
+;; Index every seed-byte window of string s (segment index si) at step 1 into pm and repeated-key list reps.
+;; First occurrence stores (si . i); second upgrades to ('m (si . i) prev) and records the window in reps.
+(def- xa-air-m4b-gen-idx-str (s si i lim seed pm reps)
+  (if (fx> i lim)
+    (cons pm reps)
+    (let* ((w (sub s i (fx+ i seed)))
+           (prev (xa-sb-get-val w pm))
+           (occ (cons si i)))
+      (cond
+        ((null prev) (xa-air-m4b-gen-idx-str s si (fx+ i 1) lim seed (xa-sb-put w occ pm) reps))
+        ((eq (car prev) 'm)
+         (xa-air-m4b-gen-idx-str s si (fx+ i 1) lim seed (xa-sb-put w (cons 'm (cons occ (cdr prev))) pm) reps))
+        (t
+         (xa-air-m4b-gen-idx-str s si (fx+ i 1) lim seed (xa-sb-put w (cons 'm (list occ prev)) pm) (cons w reps)))))))
+
+;; Index seed-byte windows across all strings in vector svec; returns (pm . reps-in-order).
+(def- xa-air-m4b-gen-idx-vec (svec si n seed pm reps)
+  (if (fx>= si n)
+    (cons pm (reverse reps))
+    (let* ((s (at svec si))
+           (r (xa-air-m4b-gen-idx-str s si 0 (fx- (len s) seed) seed pm reps)))
+      (xa-air-m4b-gen-idx-vec svec (fx+ si 1) n seed (car r) (cdr r)))))
+
+;; True when every (si . off) in occs has off > 0 and preceding byte equal to b0 (so window is not left-maximal).
+(def- xa-air-m4b-gen-same-prev-p (svec occs b0)
+  (if (null occs)
+    t
+    (let* ((o (car occs)) (off (cdr o)))
+      (if (and (fx> off 0) (fx= (char-code-at (at svec (car o)) (fx- off 1)) b0))
+        (xa-air-m4b-gen-same-prev-p svec (cdr occs) b0)
+        nil))))
+
+;; True when every (si . off) in occs can extend by clen and has byte b0 at off + clen.
+(def- xa-air-m4b-gen-same-next-p (svec occs clen b0)
+  (if (null occs)
+    t
+    (let* ((o (car occs)) (s (at svec (car o))) (p (fx+ (cdr o) clen)))
+      (if (and (fx< p (len s)) (fx= (char-code-at s p) b0))
+        (xa-air-m4b-gen-same-next-p svec (cdr occs) clen b0)
+        nil))))
+
+;; Bucket occurrences extendable at offset + clen by their next byte into (int-map . rev-bytes).
+(def- xa-air-m4b-gen-bucket-next (svec occs clen bm ks)
+  (if (null occs)
+    (cons bm ks)
+    (let* ((o (car occs)) (s (at svec (car o))) (p (fx+ (cdr o) clen)))
+      (if (fx>= p (len s))
+        (xa-air-m4b-gen-bucket-next svec (cdr occs) clen bm ks)
+        (let* ((b (char-code-at s p)) (cur (xa-sb-get-val b bm)))
+          (if (null cur)
+            (xa-air-m4b-gen-bucket-next svec (cdr occs) clen (xa-sb-put b (cons 1 (list o)) bm) (cons b ks))
+            (xa-air-m4b-gen-bucket-next svec (cdr occs) clen
+              (xa-sb-put b (cons (fx+ (car cur) 1) (cons o (cdr cur))) bm) ks)))))))
+
+;; Pick the modal byte bucket (cnt . rev-occs), breaking ties deterministically by first-seen byte.
+(def- xa-air-m4b-gen-best-bucket (ks bm best-cnt best-occs)
+  (if (null ks)
+    (cons best-cnt best-occs)
+    (let ((cur (xa-sb-get-val (car ks) bm)))
+      (if (fx> (car cur) best-cnt)
+        (xa-air-m4b-gen-best-bucket (cdr ks) bm (car cur) (cdr cur))
+        (xa-air-m4b-gen-best-bucket (cdr ks) bm best-cnt best-occs)))))
+
+;; Estimate net byte savings of pooling a clen-byte piece with cnt occurrences.
+(def- xa-air-m4b-gen-est-sav (clen cnt)
+  (fx- (fx* (xa-air-m4b-gen-b64-len clen) (fx- cnt 1)) (fx+ (fx* 5 cnt) 1)))
+
+;; Greedily right-extend a repeated anchor up to 512 bytes, tracking the best (len sav occ) prefix along the chain.
+(def- xa-air-m4b-gen-extend (svec occs cnt clen best-len best-sav best-occ)
+  (if (fx>= clen 512)
+    (list best-len best-sav best-occ)
+    (let* ((o0 (car occs)) (s0 (at svec (car o0))) (p0 (fx+ (cdr o0) clen)))
+      (if (and (fx< p0 (len s0)) (xa-air-m4b-gen-same-next-p svec (cdr occs) clen (char-code-at s0 p0)))
+        (let* ((nl (fx+ clen 1)) (sv (xa-air-m4b-gen-est-sav nl cnt)))
+          (if (fx>= sv best-sav)
+            (xa-air-m4b-gen-extend svec occs cnt nl nl sv o0)
+            (xa-air-m4b-gen-extend svec occs cnt nl best-len best-sav best-occ)))
+        (let* ((bk (xa-air-m4b-gen-bucket-next svec occs clen (map) nil))
+               (best (xa-air-m4b-gen-best-bucket (reverse (cdr bk)) (car bk) 0 nil))
+               (bc (car best)))
+          (if (fx< bc 2)
+            (list best-len best-sav best-occ)
+            (let* ((nl (fx+ clen 1)) (bo (reverse (cdr best))) (sv (xa-air-m4b-gen-est-sav nl bc)))
+              (if (fx>= sv best-sav)
+                (xa-air-m4b-gen-extend svec bo bc nl nl sv (car bo))
+                (xa-air-m4b-gen-extend svec bo bc nl best-len best-sav best-occ)))))))))
+
+;; ============================================================================
+;; Worst-Case O(sum|P| + N) Windowed Reverse Aho-Corasick Matcher
+;; ============================================================================
+;; Packed flat !i64-vec state table (stride 5 at 5*u): c1-b (-1 none, 0..255 single child byte, -2 >= 2 children in cmap),
+;; c1-to, fail, out-len, out-cid. Linear chains allocate zero maps; branching states store byte -> child in cmap.
+
+;; Unpack candidate accumulator into (cands-rev . seen-map).
+(def- xa-air-m4b-gen-cand-unpack (bp)
+  (if (pairp bp) bp (cons nil (map))))
+
+;; Register non-empty candidate byte string cand in (cands-rev . seen-map), keeping first-wins on duplicate strings.
+(def- xa-air-m4b-gen-ins-cand (cand bp)
+  (let* ((st (xa-air-m4b-gen-cand-unpack bp))
+         (seen (cdr st)))
+    (if (or (fx<= (len cand) 0) (xa-sb-has-p cand seen))
+      st
+      (cons (cons cand (car st)) (xa-sb-put cand t seen)))))
+
+;; Write all 5 Reverse Aho-Corasick state fields at stride 5*u in nodes.
+(def- xa-air-m4b-gen-ac-set5 ((u i64) (c1b i64) (c1to i64) (fail i64) (ol i64) (ocid i64) (nodes !i64-vec)) -> !i64-vec
+  (let ((bu (fx* 5 u)))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set nodes bu c1b) (fx+ bu 1) c1to)
+                   (fx+ bu 2) fail) (fx+ bu 3) ol) (fx+ bu 4) ocid)))
+
+;; Initialize Reverse Aho-Corasick state u at stride 5 in mutable nodes vector.
+(def- xa-air-m4b-gen-ac-init-st ((u i64) (nodes !i64-vec)) -> !i64-vec
+  (xa-air-m4b-gen-ac-set5 u -1 -1 0 0 -1 nodes))
+
+;; Copy !i64-vec src[i..n) into mutable !i64-vec dst (consumes src upon completion).
+(def- xa-air-m4b-gen-ac-copy ((src !i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    dst
+    (let ((v (i64-vec-ref src i))) (xa-air-m4b-gen-ac-copy src (fx+ i 1) n (i64-vec-set dst i v)))))
+
+;; Compute next geometric capacity for Reverse Aho-Corasick nodes table, clamped to 6,710,886 states
+;; (5 * 6,710,886 = 33,554,430 <= 33,554,432 !i64-vec max elements); returns -1 once state v reaches the limit.
+(def- xa-air-m4b-gen-ac-next-cap-raw ((v i64) (cap i64)) -> i64
+  (cond
+    ((fx>= v 6710886) -1)
+    ((fx< v cap) cap)
+    (t (let ((nc (fx* cap 2))) (if (fx> nc 6710886) 6710886 nc)))))
+
+;; Checked wrapper over xa-air-m4b-gen-ac-next-cap-raw; fails closed once state v reaches 6,710,886.
+(def xa-air-m4b-gen-ac-next-cap ((v i64) (cap i64)) -> i64
+  (let ((nc (xa-air-m4b-gen-ac-next-cap-raw v cap)))
+    (if (fx< nc 0)
+      (error "xa-air-m4b-gen-ac-grow: Reverse Aho-Corasick state limit 6710886 exceeded")
+      nc)))
+
+;; Grow Reverse Aho-Corasick nodes vector geometrically to capacity ncap states (clamped to 6,710,886 states).
+(def- xa-air-m4b-gen-ac-grow ((nodes !i64-vec) (nst i64) (ncap i64)) -> !i64-vec
+  (let ((ccap (if (fx> ncap 6710886) 6710886 ncap)))
+    (if (fx>= nst 6710886)
+      (error "xa-air-m4b-gen-ac-grow: Reverse Aho-Corasick state limit 6710886 exceeded")
+      (xa-air-m4b-gen-ac-copy nodes 0 (fx* 5 nst) (i64-vec-make (fx* 5 ccap) 0)))))
+
+;; Return maximum byte length across candidate vector cvec[i..nc).
+(def- xa-air-m4b-gen-ac-max-len (cvec (i i64) (nc i64) (mx i64)) -> i64
+  (if (fx>= i nc)
+    mx
+    (let ((cl (len (at cvec i))))
+      (xa-air-m4b-gen-ac-max-len cvec (fx+ i 1) nc (if (fx> cl mx) cl mx)))))
+
+;; Return direct child state of u on byte b in Reverse Aho-Corasick state table, or -1 if absent.
+(def- xa-air-m4b-gen-ac-step ((u i64) (b i64) (nodes &i64-vec) cmap) -> i64
+  (let* ((bu (fx* 5 u))
+         (c1b (i64-vec-ref nodes bu)))
+    (cond
+      ((fx= c1b b) (i64-vec-ref nodes (fx+ bu 1)))
+      ((fx= c1b -2)
+       (let ((h (get (get cmap u) b)))
+         (if (null h) -1 h)))
+      (t -1))))
+
+;; Backfill local HAMT fmemo iteratively for every state u in trail with resolved target state res on byte b.
+(def- xa-air-m4b-gen-ac-fail-backfill (trail (b i64) (res i64) fmemo)
+  (if (null trail)
+    fmemo
+    (xa-air-m4b-gen-ac-fail-backfill (cdr trail) b res
+      (put fmemo (fx+ (fx* (car trail) 256) b) res))))
+
+;; Resolve failure transition from f on byte b iteratively with local HAMT memo fmemo; returns (res . fmemo1).
+;; Every missed (f, b) pair is walked at most once across the entire BFS, bounding total hops by <= 256 * V = O(V).
+(def- xa-air-m4b-gen-ac-fail-step ((f i64) (b i64) trail (nodes &i64-vec) (root-b i64-vec) cmap fmemo)
+  (if (fx<= f 0)
+    (let ((res (i64-vec-ref root-b b)))
+      (cons res (xa-air-m4b-gen-ac-fail-backfill trail b res fmemo)))
+    (let ((to (xa-air-m4b-gen-ac-step f b nodes cmap)))
+      (if (fx>= to 0)
+        (cons to (xa-air-m4b-gen-ac-fail-backfill trail b to fmemo))
+        (let ((key (fx+ (fx* f 256) b)))
+          (if (has fmemo key)
+            (let ((res (get fmemo key)))
+              (cons res (xa-air-m4b-gen-ac-fail-backfill trail b res fmemo)))
+            (let ((pf (i64-vec-ref nodes (fx+ (fx* 5 f) 2))))
+              (xa-air-m4b-gen-ac-fail-step pf b (cons f trail) nodes root-b cmap fmemo))))))))
+
+;; Store resolved failure state nf into nodes[v] and propagate out-len/out-cid when out-len[v] == 0
+;; (a terminal state's own pattern is strictly longer than any failure-chain terminal).
+(def- xa-air-m4b-gen-ac-store-fail ((v i64) (nf i64) (nodes !i64-vec)) -> !i64-vec
+  (let* ((bv (fx* 5 v))
+         (ol (i64-vec-ref nodes (fx+ bv 3)))
+         ((nodes1 !i64-vec) (i64-vec-set nodes (fx+ bv 2) nf)))
+    (if (fx= ol 0)
+      (let* ((bnf (fx* 5 nf))
+             (nol (i64-vec-ref nodes1 (fx+ bnf 3)))
+             (ncid (i64-vec-ref nodes1 (fx+ bnf 4))))
+        (i64-vec-set (i64-vec-set nodes1 (fx+ bv 3) nol) (fx+ bv 4) ncid))
+      nodes1)))
+
+;; BFS over trie states in strict O(V) worst-case time via local memoized fail-step (fmemo discarded on exit).
+(def- xa-air-m4b-gen-ac-bfs-loop
+  ((qh i64) (qt i64) (u i64) ks cm (nodes !i64-vec) (q !i64-vec) (root-b i64-vec) cmap cvec (max-len i64) fmemo)
+  (cond
+    ((not (null ks))
+     (let* ((b (car ks)) (v (get cm b)) (fu (i64-vec-ref nodes (fx+ (fx* 5 u) 2)))
+            (fr (xa-air-m4b-gen-ac-fail-step fu b nil nodes root-b cmap fmemo))
+            ((nodes1 !i64-vec) (xa-air-m4b-gen-ac-store-fail v (car fr) nodes))
+            ((q1 !i64-vec) (i64-vec-set q qt v)))
+       (xa-air-m4b-gen-ac-bfs-loop qh (fx+ qt 1) u (cdr ks) cm nodes1 q1 root-b cmap cvec max-len (cdr fr))))
+    ((fx>= qh qt) (list nodes root-b cmap cvec max-len))
+    (t
+     (let* ((u1 (i64-vec-ref q qh)) (qh1 (fx+ qh 1)) (bu1 (fx* 5 u1)) (c1b (i64-vec-ref nodes bu1)))
+       (cond
+         ((fx= c1b -1) (xa-air-m4b-gen-ac-bfs-loop qh1 qt u1 nil nil nodes q root-b cmap cvec max-len fmemo))
+         ((fx>= c1b 0)
+          (let* ((v (i64-vec-ref nodes (fx+ bu1 1))) (fu1 (i64-vec-ref nodes (fx+ bu1 2)))
+                 (fr (xa-air-m4b-gen-ac-fail-step fu1 c1b nil nodes root-b cmap fmemo))
+                 ((nodes1 !i64-vec) (xa-air-m4b-gen-ac-store-fail v (car fr) nodes))
+                 ((q1 !i64-vec) (i64-vec-set q qt v)))
+            (xa-air-m4b-gen-ac-bfs-loop qh1 (fx+ qt 1) u1 nil nil nodes1 q1 root-b cmap cvec max-len (cdr fr))))
+         (t (let ((cm1 (get cmap u1)))
+              (xa-air-m4b-gen-ac-bfs-loop qh1 qt u1 (map-keys cm1) cm1 nodes q root-b cmap cvec max-len fmemo))))))))
+
+;; Seed root-b[0..255] and initial BFS queue from direct children of root 0 when root branches via cm0.
+(def- xa-air-m4b-gen-ac-seed-root
+  (ks cm0 (qt i64) (root-b !i64-vec) (q !i64-vec) (nodes !i64-vec) cmap cvec (max-len i64))
+  (if (null ks)
+    (xa-air-m4b-gen-ac-bfs-loop 0 qt 0 nil nil nodes q root-b cmap cvec max-len (map))
+    (let* ((b (car ks)) (v (get cm0 b))
+           ((rb1 !i64-vec) (i64-vec-set root-b b v)) ((q1 !i64-vec) (i64-vec-set q qt v)))
+      (xa-air-m4b-gen-ac-seed-root (cdr ks) cm0 (fx+ qt 1) rb1 q1 nodes cmap cvec max-len))))
+
+;; Finalize reversed trie into a complete Reverse Aho-Corasick automaton (list nodes root-b cmap cvec max-len).
+(def- xa-air-m4b-gen-ac-finalize (cvec (nst i64) (nodes !i64-vec) cmap (max-len i64))
+  (let* ((c1b (i64-vec-ref nodes 0))
+         ((root-b !i64-vec) (i64-vec-make 256 0)) ((q !i64-vec) (i64-vec-make nst 0)))
+    (cond
+      ((fx= c1b -1) (list nodes root-b cmap cvec max-len))
+      ((fx>= c1b 0)
+       (let* ((v (i64-vec-ref nodes 1))
+              ((rb1 !i64-vec) (i64-vec-set root-b c1b v)) ((q1 !i64-vec) (i64-vec-set q 0 v)))
+         (xa-air-m4b-gen-ac-bfs-loop 0 1 0 nil nil nodes q1 rb1 cmap cvec max-len (map))))
+      (t (let ((cm0 (get cmap 0)))
+           (xa-air-m4b-gen-ac-seed-root (map-keys cm0) cm0 0 root-b q nodes cmap cvec max-len))))))
+
+;; Build reversed byte trie over cvec[0..nc) in O(sum|P|) worst-case time and space, then finalize via BFS.
+(def- xa-air-m4b-gen-ac-build-loop
+  (cvec (cid i64) (nc i64) s (pos i64) (u i64) (nodes !i64-vec) (cap i64) (nst i64) cmap (max-len i64))
+  (if (fx< pos 0)
+    (let* ((bu (fx* 5 u)) (cid1 (fx+ cid 1))
+           ((nodes1 !i64-vec)
+            (if (fx= (i64-vec-ref nodes (fx+ bu 3)) 0)
+              (i64-vec-set (i64-vec-set nodes (fx+ bu 3) (len s)) (fx+ bu 4) cid) nodes)))
+      (if (fx>= cid1 nc)
+        (xa-air-m4b-gen-ac-finalize cvec nst nodes1 cmap max-len)
+        (let ((s1 (at cvec cid1)))
+          (xa-air-m4b-gen-ac-build-loop cvec cid1 nc s1 (fx- (len s1) 1) 0 nodes1 cap nst cmap max-len))))
+    (let* ((b (char-code-at s pos)) (bu (fx* 5 u)) (c1b (i64-vec-ref nodes bu)))
+      (cond
+        ((fx= c1b b)
+         (xa-air-m4b-gen-ac-build-loop cvec cid nc s (fx- pos 1) (i64-vec-ref nodes (fx+ bu 1))
+           nodes cap nst cmap max-len))
+        ((fx= c1b -2)
+         (let* ((cm (get cmap u)) (hit (get cm b)))
+           (if (not (null hit))
+             (xa-air-m4b-gen-ac-build-loop cvec cid nc s (fx- pos 1) hit nodes cap nst cmap max-len)
+             (let* ((v nst) (need-grow (fx>= v cap)) (cap1 (xa-air-m4b-gen-ac-next-cap v cap))
+                    ((nodes1 !i64-vec) (if need-grow (xa-air-m4b-gen-ac-grow nodes nst cap1) nodes))
+                    ((nodes2 !i64-vec) (xa-air-m4b-gen-ac-init-st v nodes1)))
+               (xa-air-m4b-gen-ac-build-loop cvec cid nc s (fx- pos 1) v nodes2 cap1 (fx+ nst 1)
+                 (put cmap u (put cm b v)) max-len)))))
+        ((fx= c1b -1)
+         (let* ((v nst) (need-grow (fx>= v cap)) (cap1 (xa-air-m4b-gen-ac-next-cap v cap))
+                ((nodes1 !i64-vec) (if need-grow (xa-air-m4b-gen-ac-grow nodes nst cap1) nodes))
+                ((nodes2 !i64-vec) (xa-air-m4b-gen-ac-init-st v nodes1))
+                ((nodes3 !i64-vec) (i64-vec-set (i64-vec-set nodes2 bu b) (fx+ bu 1) v)))
+           (xa-air-m4b-gen-ac-build-loop cvec cid nc s (fx- pos 1) v nodes3 cap1 (fx+ nst 1) cmap max-len)))
+        (t
+         (let* ((to0 (i64-vec-ref nodes (fx+ bu 1)))
+                (v nst) (need-grow (fx>= v cap)) (cap1 (xa-air-m4b-gen-ac-next-cap v cap))
+                ((nodes1 !i64-vec) (if need-grow (xa-air-m4b-gen-ac-grow nodes nst cap1) nodes))
+                ((nodes2 !i64-vec) (xa-air-m4b-gen-ac-init-st v nodes1))
+                ((nodes3 !i64-vec) (i64-vec-set (i64-vec-set nodes2 bu -2) (fx+ bu 1) -1)))
+           (xa-air-m4b-gen-ac-build-loop cvec cid nc s (fx- pos 1) v nodes3 cap1 (fx+ nst 1)
+             (put cmap u (put (put (map) c1b to0) b v)) max-len)))))))
+
+;; Finalize accumulated candidates into a Reverse Aho-Corasick automaton in O(sum|P|) worst-case time.
+(def xa-air-m4b-gen-finalize-pfx (by-pfx)
+  (let ((cands-rev (if (pairp by-pfx) (car by-pfx) nil)))
+    (if (null cands-rev)
+      nil
+      (let* ((cvec (xa-air-list-to-vec (reverse cands-rev))) (nc (vec-len cvec))
+             (max-len (xa-air-m4b-gen-ac-max-len cvec 0 nc 0)) (s0 (at cvec 0))
+             ((nodes0 !i64-vec) (xa-air-m4b-gen-ac-init-st 0 (i64-vec-make (fx* 5 64) 0))))
+        (xa-air-m4b-gen-ac-build-loop cvec 0 nc s0 (fx- (len s0) 1) 0 nodes0 64 1 (map) max-len)))))
+
+;; Build candidate set from left-maximal repeated anchors via greedy right extension; returns (by-pfx . any-p).
+(def- xa-air-m4b-gen-build-pfx (svec reps pm seed min-net by-pfx any-p)
+  (if (null reps)
+    (cons by-pfx any-p)
+    (let* ((w (car reps))
+           (occs (reverse (cdr (xa-sb-get-val w pm))))
+           (o0 (car occs))
+           (skip (and (fx> (cdr o0) 0)
+                      (xa-air-m4b-gen-same-prev-p svec (cdr occs)
+                        (char-code-at (at svec (car o0)) (fx- (cdr o0) 1))))))
+      (if skip
+        (xa-air-m4b-gen-build-pfx svec (cdr reps) pm seed min-net by-pfx any-p)
+        (let* ((cnt (xa-list-len occs))
+               (r (xa-air-m4b-gen-extend svec occs cnt seed seed (xa-air-m4b-gen-est-sav seed cnt) o0))
+               (blen (nth 0 r)) (bsav (nth 1 r)) (bo (nth 2 r)))
+          (if (fx< bsav min-net)
+            (xa-air-m4b-gen-build-pfx svec (cdr reps) pm seed min-net by-pfx any-p)
+            (let ((cand (sub (at svec (car bo)) (cdr bo) (fx+ (cdr bo) blen))))
+              (xa-air-m4b-gen-build-pfx svec (cdr reps) pm seed min-net
+                (xa-air-m4b-gen-ins-cand cand by-pfx) t))))))))
+
+;; Also register already-kept pool pieces of length >= seed in by-pfx so matching reuses them for free.
+(def xa-air-m4b-gen-add-kept-pfx (kks seed by-pfx)
+  (if (null kks)
+    by-pfx
+    (let ((p (car kks)))
+      (if (fx< (len p) seed)
+        (xa-air-m4b-gen-add-kept-pfx (cdr kks) seed by-pfx)
+        (xa-air-m4b-gen-add-kept-pfx (cdr kks) seed (xa-air-m4b-gen-ins-cand p by-pfx))))))
+
+;; Advance Reverse Aho-Corasick state st on byte b in amortized O(1) time.
+(def- xa-air-m4b-gen-ac-next ((st i64) (b i64) (nodes i64-vec) (root-b i64-vec) cmap) -> i64
+  (if (fx= st 0)
+    (i64-vec-ref root-b b)
+    (let ((v (xa-air-m4b-gen-ac-step st b nodes cmap)))
+      (if (fx>= v 0)
+        v
+        (xa-air-m4b-gen-ac-next (i64-vec-ref nodes (fx+ (fx* 5 st) 2)) b nodes root-b cmap)))))
+
+;; Backward Reverse Aho-Corasick scan over s[lo .. scan-end), writing (len, cid) for [lo, hi) and hit-slot = 1 on hit.
+(def- xa-air-m4b-gen-ac-scan-win
+  (s (i i64) (lo i64) (hi i64) (st i64) (nodes i64-vec) (root-b i64-vec) cmap (win !i64-vec) (hit-slot i64)) -> !i64-vec
+  (if (fx< i lo)
+    win
+    (let ((st1 (xa-air-m4b-gen-ac-next st (char-code-at s i) nodes root-b cmap)))
+      (if (fx< i hi)
+        (let* ((bs (fx* 5 st1)) (ol (i64-vec-ref nodes (fx+ bs 3))) (wi (fx* 2 (fx- i lo)))
+               ((win1 !i64-vec) (i64-vec-set win wi ol)))
+          (if (fx> ol 0)
+            (let (((win2 !i64-vec)
+                   (i64-vec-set (i64-vec-set win1 (fx+ wi 1) (i64-vec-ref nodes (fx+ bs 4))) hit-slot 1)))
+              (xa-air-m4b-gen-ac-scan-win s (fx- i 1) lo hi st1 nodes root-b cmap win2 hit-slot))
+            (xa-air-m4b-gen-ac-scan-win s (fx- i 1) lo hi st1 nodes root-b cmap win1 hit-slot)))
+        (xa-air-m4b-gen-ac-scan-win s (fx- i 1) lo hi st1 nodes root-b cmap win hit-slot)))))
+
+;; Forward greedy leftmost-longest emit walk over window [lo, hi) using win buffer, then advance to next window.
+(def- xa-air-m4b-gen-ac-emit-win
+  (s (n i64) (pos i64) (lo i64) (hi i64) (lit-start i64) segs-acc outer cfg (win !i64-vec))
+  (if (fx>= pos hi)
+    (xa-air-m4b-gen-ac-split-str-win s n pos lit-start segs-acc outer cfg win)
+    (let* ((wi (fx* 2 (fx- pos lo))) (ml (i64-vec-ref win wi)))
+      (if (fx> ml 0)
+        (let* ((acc1 (if (fx> pos lit-start) (cons (sub s lit-start pos) segs-acc) segs-acc))
+               (acc2 (cons (cons 'pool (at (at cfg 4) (i64-vec-ref win (fx+ wi 1)))) acc1))
+               (npos (fx+ pos ml)))
+          (xa-air-m4b-gen-ac-emit-win s n npos lo hi npos acc2 outer cfg win))
+        (xa-air-m4b-gen-ac-emit-win s n (fx+ pos 1) lo hi lit-start segs-acc outer cfg win)))))
+
+;; Windowed Reverse Aho-Corasick split of plain byte string s[0..n) in O(n) worst-case time and O(W) scratch memory.
+(def- xa-air-m4b-gen-ac-split-str-win
+  (s (n i64) (lo i64) (lit-start i64) segs-acc outer cfg (win !i64-vec))
+  (if (fx>= lo n)
+    (let ((acc1 (cond ((fx= lit-start 0) (cons s segs-acc))
+                      ((fx< lit-start n) (cons (sub s lit-start n) segs-acc)) (t segs-acc))))
+      (xa-air-m4b-gen-ac-split-segs (nth 0 outer) acc1 (nth 1 outer) (nth 2 outer) (nth 3 outer)
+        (nth 4 outer) (nth 5 outer) cfg win))
+    (let* ((w (at cfg 6)) (max-len (at cfg 5)) (hit-slot (at cfg 7))
+           (hi0 (fx+ lo w)) (hi (if (fx< hi0 n) hi0 n))
+           (se0 (fx+ hi (fx- max-len 1))) (scan-end (if (fx< se0 n) se0 n))
+           ((win1 !i64-vec)
+            (xa-air-m4b-gen-ac-scan-win s (fx- scan-end 1) lo hi 0
+              (at cfg 1) (at cfg 2) (at cfg 3) (i64-vec-set win hit-slot 0) hit-slot)))
+      (if (fx= (i64-vec-ref win1 hit-slot) 0)
+        (xa-air-m4b-gen-ac-split-str-win s n hi lit-start segs-acc outer cfg win1)
+        (xa-air-m4b-gen-ac-emit-win s n lo lo hi lit-start segs-acc outer cfg win1)))))
+
+;; Split segments of cur-row reusing shared !i64-vec window buffer win, then advance to o2-row or next row pair.
+(def- xa-air-m4b-gen-ac-split-segs (segs segs-acc cur-row o2-row r1-done rows rows-acc cfg (win !i64-vec))
+  (if (null segs)
+    (let ((done-row (xa-air-m4b-gen-row-set-segs cur-row (reverse segs-acc))))
+      (if (not (null o2-row))
+        (xa-air-m4b-gen-ac-split-segs (nth 7 o2-row) nil o2-row nil done-row rows rows-acc cfg win)
+        (let ((pair (if (null r1-done) (cons done-row nil) (cons r1-done done-row))))
+          (xa-air-m4b-gen-ac-split-rows rows (cons pair rows-acc) cfg win))))
+    (let ((x (car segs)))
+      (if (and (stringp x) (fx>= (len x) (at cfg 0)))
+        (xa-air-m4b-gen-ac-split-str-win x (len x) 0 0 segs-acc
+          (list (cdr segs) cur-row o2-row r1-done rows rows-acc) cfg win)
+        (xa-air-m4b-gen-ac-split-segs (cdr segs) (cons x segs-acc) cur-row o2-row r1-done rows rows-acc cfg win)))))
+
+;; Split all rows (-O1 and -O2) reusing one O(max(4096, max_pat_len)) !i64-vec window buffer across every segment.
+(def- xa-air-m4b-gen-ac-split-rows (rows rows-acc cfg (win !i64-vec))
+  (if (null rows)
+    (reverse rows-acc)
+    (let ((pr (car rows)))
+      (xa-air-m4b-gen-ac-split-segs (nth 7 (car pr)) nil (car pr) (cdr pr) nil (cdr rows) rows-acc cfg win))))
+
+;; Apply greedy leftmost-longest splitting across all rows (-O1 and -O2) using the finalized Reverse Aho-Corasick index.
+(def xa-air-m4b-gen-split-pfx-rows (rows seed by-pfx acc)
+  (if (or (null rows) (null by-pfx) (not (pairp by-pfx)))
+    (xa-rev-prepend acc rows)
+    (let ((max-len (nth 4 by-pfx)))
+      (if (fx<= max-len 0)
+        (xa-rev-prepend acc rows)
+        (let* ((w (if (fx> max-len 4096) max-len 4096))
+               (hit-slot (fx* 2 w))
+               (cfg (vec seed (nth 0 by-pfx) (nth 1 by-pfx) (nth 2 by-pfx) (nth 3 by-pfx) max-len w hit-slot))
+               ((win !i64-vec) (i64-vec-make (fx+ hit-slot 1) 0)))
+          (xa-air-m4b-gen-ac-split-rows rows acc cfg win))))))
+
+;; Add (k . delta) for one maximal p-plus-raw island onto (map . keys-rev).
+(def- xa-air-m4b-gen-flush-isl (cur-p cur-k cur-b cur-rc rl st)
+  (if (null cur-p)
+    st
+    (let* ((rc (if (fx> rl 0) (fx+ (xa-air-m4b-gen-b64-len rl) 1) 0))
+           (d (fx- (fx+ (xa-air-m4b-gen-b64-len (fx+ cur-b rl)) 1) (fx+ (fx* 4 cur-k) (fx+ cur-rc rc))))
+           (m (car st)) (cur (xa-sb-get-val cur-p m)))
+      (if (null cur)
+        (cons (xa-sb-put cur-p (cons cur-k d) m) (cons cur-p (cdr st)))
+        (cons (xa-sb-put cur-p (cons (fx+ (car cur) cur-k) (fx+ (cdr cur) d)) m) (cdr st))))))
+
+;; One-pass exact p-plus-raw island savings accumulator for pool tokens in segs (skipping keys in skip-map).
+;; Consecutive (pool . p) runs and (pool . p) raw (pool . p) islands are scored as a single merged inline segment.
+(def- xa-air-m4b-gen-exact-sav-segs (segs cur-p cur-k cur-b cur-rc rl skip-map st)
+  (if (null segs)
+    (xa-air-m4b-gen-flush-isl cur-p cur-k cur-b cur-rc rl st)
+    (let ((x (car segs)) (rest (cdr segs)))
+      (cond
+        ((stringp x)
+         (xa-air-m4b-gen-exact-sav-segs rest cur-p cur-k cur-b cur-rc (fx+ rl (len x)) skip-map st))
+        ((and (pairp x) (eq (car x) 'pool))
+         (let ((p (cdr x)))
+           (if (and (not (null skip-map)) (xa-sb-has-p p skip-map))
+             (xa-air-m4b-gen-exact-sav-segs rest nil 0 0 0 0 skip-map
+               (xa-air-m4b-gen-flush-isl cur-p cur-k cur-b cur-rc rl st))
+             (let ((rc (if (fx> rl 0) (fx+ (xa-air-m4b-gen-b64-len rl) 1) 0))
+                   (lp (len p)))
+               (if (and (not (null cur-p)) (equal p cur-p))
+                 (xa-air-m4b-gen-exact-sav-segs rest cur-p (fx+ cur-k 1) (fx+ cur-b (fx+ rl lp)) (fx+ cur-rc rc) 0 skip-map st)
+                 (xa-air-m4b-gen-exact-sav-segs rest p 1 (fx+ rl lp) rc 0 skip-map
+                   (xa-air-m4b-gen-flush-isl cur-p cur-k cur-b cur-rc rl st)))))))
+        (t
+         (xa-air-m4b-gen-exact-sav-segs rest nil 0 0 0 0 skip-map
+           (xa-air-m4b-gen-flush-isl cur-p cur-k cur-b cur-rc rl st)))))))
+
+;; Accumulate exact per-piece island savings across all rows (-O1 and -O2).
+(def- xa-air-m4b-gen-exact-sav-rows (rows skip-map st)
+  (if (null rows)
+    st
+    (let* ((pr (car rows))
+           (st1 (xa-air-m4b-gen-exact-sav-segs (nth 7 (car pr)) nil 0 0 0 0 skip-map st)))
+      (xa-air-m4b-gen-exact-sav-rows (cdr rows) skip-map
+        (if (null (cdr pr)) st1 (xa-air-m4b-gen-exact-sav-segs (nth 7 (cdr pr)) nil 0 0 0 0 skip-map st1))))))
+
+;; Score pieces with >= 2 uses whose exact net savings (sum-delta minus pool definition cost) meet min-net.
+(def- xa-air-m4b-gen-score-exact (ks smap min-net acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((p (car ks)) (cd (xa-sb-get-val p smap))
+           (net (if (fx>= (car cd) 2) (fx- (cdr cd) (fx+ (xa-air-m4b-gen-b64-len (len p)) 1)) -1)))
+      (xa-air-m4b-gen-score-exact (cdr ks) smap min-net
+        (if (fx>= net min-net) (cons (cons net p) acc) acc)))))
+
+;; One anchor-extension maximal substring pooling pass at anchor width seed; returns (rows kept n kks added-cnt).
+(def- xa-air-m4b-gen-maxext-pass (rows kept n kks seed min-net)
+  (if (fx>= n 4090)
+    (list rows kept n kks 0)
+    (let* ((svec (xa-air-m4b-gen-flat-rows rows seed nil))
+           (sn (vec-len svec)))
+      (if (fx= sn 0)
+        (list rows kept n kks 0)
+        (let* ((idx (xa-air-m4b-gen-idx-vec svec 0 sn seed (map) nil))
+               (bp0 (xa-air-m4b-gen-build-pfx svec (cdr idx) (car idx) seed min-net (map) nil)))
+          (if (not (cdr bp0))
+            (list rows kept n kks 0)
+            (let* ((bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx kks seed (car bp0))))
+                   (rows1 (xa-air-m4b-gen-split-pfx-rows rows seed bp nil))
+                   (st (xa-air-m4b-gen-exact-sav-rows rows1 kept (cons (map) nil)))
+                   (sc (xa-air-m4b-gen-score-exact (reverse (cdr st)) (car st) min-net nil))
+                   (tk (xa-air-m4b-gen-take-kept (xa-air-m4b-gen-topk sc (fx- 4090 n)) kept n kks (map) 0))
+                   (rows2 (xa-air-m4b-gen-prune-rows rows1 (nth 0 tk) nil)))
+              (list rows2 (nth 0 tk) (nth 1 tk) (nth 2 tk) (nth 4 tk)))))))))
+
+;; Repeat maxext + full-segment scoop up to rem iterations for one anchor width seed.
+(def- xa-air-m4b-gen-maxext-iter (rows kept n kks seed min-net rem)
+  (if (or (fx<= rem 0) (fx>= n 4090))
+    (list rows kept n kks)
+    (let* ((r (xa-air-m4b-gen-maxext-pass rows kept n kks seed min-net))
+           (f (xa-air-m4b-gen-pool-full (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) min-net)))
+      (if (fx= (nth 4 r) 0)
+        f
+        (xa-air-m4b-gen-maxext-iter (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) seed min-net (fx- rem 1))))))
+
+;; Run anchor-extension subpooling across a descending list of anchor seed widths.
+(def- xa-air-m4b-gen-maxext-seeds (rows kept n kks seeds min-net)
+  (if (or (null seeds) (fx>= n 4090))
+    (list rows kept n kks)
+    (let ((r (xa-air-m4b-gen-maxext-iter rows kept n kks (car seeds) min-net 3)))
+      (xa-air-m4b-gen-maxext-seeds (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (cdr seeds) min-net))))
+
+;; Count disjoint left-to-right non-overlapping adjacent (pool . A) (pool . B) pairs in segs.
+;; For self-pairs A == B, skips the overlapping (i+1, i+2) step so a run of m identical tokens counts floor(m/2) pairs.
+(def- xa-air-m4b-gen-pair-cnt-segs (segs prev-self st)
+  (if (or (null segs) (null (cdr segs)))
+    st
+    (let ((a (car segs)) (b (car (cdr segs))))
+      (if (and (pairp a) (eq (car a) 'pool) (pairp b) (eq (car b) 'pool))
+        (let* ((pa (cdr a)) (pb (cdr b)) (same-p (equal pa pb)))
+          (if (and same-p (not (null prev-self)) (equal pa prev-self))
+            (xa-air-m4b-gen-pair-cnt-segs (cdr segs) nil st)
+            (let* ((m (car st))
+                   (sub (xa-sb-get-val pa m)) (sub0 (if (null sub) (map) sub))
+                   (c (xa-sb-get-val pb sub0))
+                   (st1 (if (null c)
+                          (cons (xa-sb-put pa (xa-sb-put pb 1 sub0) m) (cons (cons pa pb) (cdr st)))
+                          (cons (xa-sb-put pa (xa-sb-put pb (fx+ c 1) sub0) m) (cdr st)))))
+              (xa-air-m4b-gen-pair-cnt-segs (cdr segs) (if same-p pa nil) st1))))
+        (xa-air-m4b-gen-pair-cnt-segs (cdr segs) nil st)))))
+
+;; Count disjoint adjacent pool-piece pairs across all rows (-O1 and -O2).
+(def xa-air-m4b-gen-pair-cnt-rows (rows st)
+  (if (null rows)
+    st
+    (let* ((pr (car rows))
+           (st1 (xa-air-m4b-gen-pair-cnt-segs (nth 7 (car pr)) nil st)))
+      (xa-air-m4b-gen-pair-cnt-rows (cdr rows)
+        (if (null (cdr pr)) st1 (xa-air-m4b-gen-pair-cnt-segs (nth 7 (cdr pr)) nil st1))))))
+
+;; Conservative lower-bound bytes freed when piece p drops to rem remaining uses after merging:
+;; 0 remaining frees p's pool entry; 1 remaining guarantees GC drops p and inlines it (saving >= 4 B).
+(def- xa-air-m4b-gen-pair-freed (p rem)
+  (cond
+    ((fx<= rem 0) (fx+ (xa-air-m4b-gen-b64-len (len p)) 1))
+    ((fx= rem 1) 4)
+    (t 0)))
+
+;; Score disjoint adjacent pool-piece pairs by exact conservative serialized delta (accounting for existing AB and freed A/B).
+(def- xa-air-m4b-gen-pair-score (prs pm pcnts kept min-net acc)
+  (if (null prs)
+    (reverse acc)
+    (let* ((ab (car prs)) (pa (car ab)) (pb (cdr ab))
+           (c (xa-sb-get-val pb (xa-sb-get-val pa pm))))
+      (if (fx< c 2)
+        (xa-air-m4b-gen-pair-score (cdr prs) pm pcnts kept min-net acc)
+        (let* ((same-p (equal pa pb))
+               (ca (xa-sb-get-val pa pcnts))
+               (freed (if same-p
+                        (xa-air-m4b-gen-pair-freed pa (fx- ca (fx* 2 c)))
+                        (fx+ (xa-air-m4b-gen-pair-freed pa (fx- ca c))
+                             (xa-air-m4b-gen-pair-freed pb (fx- (xa-sb-get-val pb pcnts) c)))))
+               (mg (bytes-concat (list pa pb)))
+               (def-cost (if (xa-sb-has-p mg kept) 0 (fx+ (xa-air-m4b-gen-b64-len (len mg)) 1)))
+               (net (fx- (fx+ (fx* 4 c) freed) def-cost)))
+          (xa-air-m4b-gen-pair-score (cdr prs) pm pcnts kept min-net
+            (if (fx>= net min-net) (cons (cons net ab) acc) acc)))))))
+
+;; Select top piece-disjoint adjacent pairs up to 4090 pool slots into nested map chosen[A][B] = A+B.
+;; Rejecting and marking pa, pb, and composite output mg = pa+pb guarantees same-round pairs never interfere via
+;; output-identity collisions (e.g. C+D == A alongside A+B, or A+B == X alongside X+C).
+(def- xa-air-m4b-gen-pair-choose (scored kept n used chosen cnt)
+  (if (or (null scored) (fx>= n 4090))
+    (list kept n chosen cnt)
+    (let* ((ab (cdr (car scored))) (pa (car ab)) (pb (cdr ab))
+           (mg (bytes-concat (list pa pb))))
+      (if (or (xa-sb-has-p pa used) (xa-sb-has-p pb used) (xa-sb-has-p mg used))
+        (xa-air-m4b-gen-pair-choose (cdr scored) kept n used chosen cnt)
+        (let* ((new-p (not (xa-sb-has-p mg kept)))
+               (sub (xa-sb-get-val pa chosen)) (sub0 (if (null sub) (map) sub))
+               (used1 (xa-sb-put mg t (xa-sb-put pb t (xa-sb-put pa t used)))))
+          (xa-air-m4b-gen-pair-choose (cdr scored)
+            (if new-p (xa-sb-put mg t kept) kept)
+            (if new-p (fx+ n 1) n)
+            used1
+            (xa-sb-put pa (xa-sb-put pb mg sub0) chosen)
+            (fx+ cnt 1)))))))
+
+;; Bounded piece-disjoint pair selection up to 4090 pool slots: O(U) linear scan with zero radix allocation when 1 slot
+;; remains and the best pair is new; otherwise O(U) stable base-256 LSD radix ranking + linear piece-disjoint selection.
+(def- xa-air-m4b-gen-pair-choose-bounded (sc kept live-n)
+  (let ((rem (fx- 4090 live-n)))
+    (cond
+      ((or (null sc) (fx<= rem 0)) (list kept live-n (map) 0))
+      ((fx= rem 1)
+       (let* ((top1 (xa-air-m4b-gen-topk sc 1)) (ab (cdr (car top1)))
+              (mg (bytes-concat (list (car ab) (cdr ab)))))
+         (if (not (xa-sb-has-p mg kept))
+           (xa-air-m4b-gen-pair-choose top1 kept live-n (map) (map) 0)
+           (xa-air-m4b-gen-pair-choose (xa-air-m4b-gen-radix-desc sc) kept live-n (map) (map) 0))))
+      (t (xa-air-m4b-gen-pair-choose (xa-air-m4b-gen-radix-desc sc) kept live-n (map) (map) 0)))))
+
+;; Replace adjacent chosen (pool . A) (pool . B) tokens in segs with (pool . AB).
+(def- xa-air-m4b-gen-pair-repl-segs (segs chosen acc)
+  (cond
+    ((null segs) (reverse acc))
+    ((null (cdr segs)) (reverse (cons (car segs) acc)))
+    (t
+     (let ((a (car segs)) (b (car (cdr segs))))
+       (if (and (pairp a) (eq (car a) 'pool) (pairp b) (eq (car b) 'pool))
+         (let* ((sub (xa-sb-get-val (cdr a) chosen))
+                (mg (if (null sub) nil (xa-sb-get-val (cdr b) sub))))
+           (if (null mg)
+             (xa-air-m4b-gen-pair-repl-segs (cdr segs) chosen (cons a acc))
+             (xa-air-m4b-gen-pair-repl-segs (cdr (cdr segs)) chosen (cons (cons 'pool mg) acc))))
+         (xa-air-m4b-gen-pair-repl-segs (cdr segs) chosen (cons a acc)))))))
+
+;; Replace chosen adjacent pool pairs across all rows.
+(def- xa-air-m4b-gen-pair-repl-rows (rows chosen acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((pr (car rows))
+           (row1 (xa-air-m4b-gen-row-set-segs (car pr) (xa-air-m4b-gen-pair-repl-segs (nth 7 (car pr)) chosen nil)))
+           (row2 (if (null (cdr pr)) nil
+                   (xa-air-m4b-gen-row-set-segs (cdr pr) (xa-air-m4b-gen-pair-repl-segs (nth 7 (cdr pr)) chosen nil)))))
+      (xa-air-m4b-gen-pair-repl-rows (cdr rows) chosen (cons (cons row1 row2) acc)))))
+
+;; ============================================================================
+;; O(N) Exact Incremental Savings GC (Single Packed !i64-vec Doubly-Linked List)
+;; ============================================================================
+;; Node i (stride 9 at 9*i): prev, next, kind (-2 barrier, -1 raw, >=0 pid), rlen, occ-next, isl-other, isl-k, isl-b, isl-rc.
+;; Piece pid (stride 7 at pbase + 7*pid): plen, occ-head, ref-cnt, sum-delta, alive, queued, q-next.
+;; Header (at hbase = 9*M + 7*P): live-cnt, q-head, q-tail.
+
+;; Flatten one segment list onto symbolic (kind . rlen) nodes-rev, coalescing adjacent raw strings and interning piece IDs.
+(def- xa-air-m4b-gen-gc-flat-segs (segs rl pmap p pieces-rev nodes-rev)
+  (if (null segs)
+    (let ((nr1 (if (fx> rl 0) (cons (cons -1 rl) nodes-rev) nodes-rev)))
+      (list pmap p pieces-rev (cons (cons -2 0) nr1)))
+    (let ((x (car segs)))
+      (cond
+        ((stringp x) (xa-air-m4b-gen-gc-flat-segs (cdr segs) (fx+ rl (len x)) pmap p pieces-rev nodes-rev))
+        ((and (pairp x) (eq (car x) 'pool))
+         (let* ((s (cdr x))
+                (nr1 (if (fx> rl 0) (cons (cons -1 rl) nodes-rev) nodes-rev))
+                (hit (xa-sb-get-val s pmap)))
+           (if (null hit)
+             (xa-air-m4b-gen-gc-flat-segs (cdr segs) 0 (xa-sb-put s p pmap) (fx+ p 1) (cons s pieces-rev)
+               (cons (cons p (len s)) nr1))
+             (xa-air-m4b-gen-gc-flat-segs (cdr segs) 0 pmap p pieces-rev (cons (cons hit (len s)) nr1)))))
+        (t
+         (let ((nr1 (if (fx> rl 0) (cons (cons -1 rl) nodes-rev) nodes-rev)))
+           (xa-air-m4b-gen-gc-flat-segs (cdr segs) 0 pmap p pieces-rev (cons (cons -2 0) nr1))))))))
+
+;; Flatten all rows (-O1 and -O2) into symbolic nodes and piece table.
+(def- xa-air-m4b-gen-gc-flat-rows (rows pmap p pieces-rev nodes-rev)
+  (if (null rows)
+    (list p (xa-air-list-to-vec (reverse pieces-rev)) (reverse nodes-rev))
+    (let* ((pr (car rows))
+           (r1 (xa-air-m4b-gen-gc-flat-segs (nth 7 (car pr)) 0 pmap p pieces-rev nodes-rev))
+           (r2 (if (null (cdr pr)) r1
+                 (xa-air-m4b-gen-gc-flat-segs (nth 7 (cdr pr)) 0 (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1)))))
+      (xa-air-m4b-gen-gc-flat-rows (cdr rows) (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2)))))
+
+;; Write island endpoint metadata (other, k, bytes, raw-cost) at node u in st.
+(def- xa-air-m4b-gen-gc-set-isl ((u i64) (oth i64) (k i64) (b i64) (rc i64) (st !i64-vec)) -> !i64-vec
+  (let ((bu (fx* 9 u)))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st (fx+ bu 5) oth) (fx+ bu 6) k) (fx+ bu 7) b) (fx+ bu 8) rc)))
+
+;; Initialize per-piece metadata slots for pid = i..p-1 in st.
+(def- xa-air-m4b-gen-gc-init-pieces (pvec (i i64) (p i64) (pbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= i p)
+    st
+    (let ((pb (fx+ pbase (fx* 7 i))))
+      (xa-air-m4b-gen-gc-init-pieces pvec (fx+ i 1) p pbase
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set st pb (len (at pvec i))) (fx+ pb 1) -1) (fx+ pb 2) 0) (fx+ pb 3) 0)
+          (fx+ pb 4) 1) (fx+ pb 5) 0) (fx+ pb 6) -2)))))
+
+;; Populate node links and maximal p-plus-raw island endpoints in one left-to-right pass over nodes.
+(def- xa-air-m4b-gen-gc-fill-nodes (nodes (i i64) (m i64) (st !i64-vec)) -> !i64-vec
+  (if (null nodes)
+    st
+    (let* ((nd (car nodes)) (kd (car nd)) (rl (cdr nd)) (bi (fx* 9 i))
+           (nxt (if (fx< (fx+ i 1) m) (fx+ i 1) -1))
+           ((st1 !i64-vec)
+            (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st bi (fx- i 1)) (fx+ bi 1) nxt)
+                           (fx+ bi 2) kd) (fx+ bi 3) rl) (fx+ bi 4) -1)))
+      (if (fx< kd 0)
+        (xa-air-m4b-gen-gc-fill-nodes (cdr nodes) (fx+ i 1) m st1)
+        (let* ((p1 (fx- i 1))
+               (p1-kd (if (fx>= p1 0) (i64-vec-ref st1 (fx+ (fx* 9 p1) 2)) -2)))
+          (cond
+            ((fx= p1-kd kd)
+             (let* ((a (i64-vec-ref st1 (fx+ (fx* 9 p1) 5))) (ba (fx* 9 a))
+                    (mk (fx+ (i64-vec-ref st1 (fx+ ba 6)) 1))
+                    (mb (fx+ (i64-vec-ref st1 (fx+ ba 7)) rl))
+                    (mrc (i64-vec-ref st1 (fx+ ba 8))))
+               (xa-air-m4b-gen-gc-fill-nodes (cdr nodes) (fx+ i 1) m
+                 (xa-air-m4b-gen-gc-set-isl a i mk mb mrc (xa-air-m4b-gen-gc-set-isl i a mk mb mrc st1)))))
+            ((and (fx= p1-kd -1) (fx>= p1 1) (fx= (i64-vec-ref st1 (fx+ (fx* 9 (fx- p1 1)) 2)) kd))
+             (let* ((p2 (fx- p1 1)) (a (i64-vec-ref st1 (fx+ (fx* 9 p2) 5))) (ba (fx* 9 a))
+                    (r1 (i64-vec-ref st1 (fx+ (fx* 9 p1) 3)))
+                    (rc1 (fx+ (xa-air-m4b-gen-b64-len r1) 1))
+                    (mk (fx+ (i64-vec-ref st1 (fx+ ba 6)) 1))
+                    (mb (fx+ (i64-vec-ref st1 (fx+ ba 7)) (fx+ r1 rl)))
+                    (mrc (fx+ (i64-vec-ref st1 (fx+ ba 8)) rc1)))
+               (xa-air-m4b-gen-gc-fill-nodes (cdr nodes) (fx+ i 1) m
+                 (xa-air-m4b-gen-gc-set-isl a i mk mb mrc (xa-air-m4b-gen-gc-set-isl i a mk mb mrc st1)))))
+            (t
+             (xa-air-m4b-gen-gc-fill-nodes (cdr nodes) (fx+ i 1) m
+               (xa-air-m4b-gen-gc-set-isl i i 1 rl 0 st1)))))))))
+
+;; Link per-piece occurrence lists from right to left so occ-head[pid] traverses occurrences in left-to-right order.
+(def- xa-air-m4b-gen-gc-link-occs ((i i64) (pbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx< i 0)
+    st
+    (let* ((bi (fx* 9 i)) (pid (i64-vec-ref st (fx+ bi 2))))
+      (if (fx< pid 0)
+        (xa-air-m4b-gen-gc-link-occs (fx- i 1) pbase st)
+        (let* ((oh-idx (fx+ pbase (fx+ (fx* 7 pid) 1)))
+               (h (i64-vec-ref st oh-idx)))
+          (xa-air-m4b-gen-gc-link-occs (fx- i 1) pbase
+            (i64-vec-set (i64-vec-set st (fx+ bi 4) h) oh-idx i)))))))
+
+;; Add sign * exact_island_delta(a, b) (sign = +1 or -1) directly onto sum-delta[pid] in O(1) without losing uniqueness.
+(def- xa-air-m4b-gen-gc-acc-isl ((sign i64) (a i64) (b i64) (pid i64) (pbase i64) (st !i64-vec)) -> !i64-vec
+  (let* ((ba (fx* 9 a)) (bb (fx* 9 b))
+         (k (i64-vec-ref st (fx+ ba 6))) (ib (i64-vec-ref st (fx+ ba 7))) (irc (i64-vec-ref st (fx+ ba 8)))
+         (l (i64-vec-ref st ba))
+         (lraw (and (fx>= l 0) (fx= (i64-vec-ref st (fx+ (fx* 9 l) 2)) -1)))
+         (lb (if lraw (i64-vec-ref st (fx+ (fx* 9 l) 3)) 0))
+         (lc (if lraw (fx+ (xa-air-m4b-gen-b64-len lb) 1) 0))
+         (r (i64-vec-ref st (fx+ bb 1)))
+         (rraw (and (fx>= r 0) (fx= (i64-vec-ref st (fx+ (fx* 9 r) 2)) -1)))
+         (rb (if rraw (i64-vec-ref st (fx+ (fx* 9 r) 3)) 0))
+         (rc (if rraw (fx+ (xa-air-m4b-gen-b64-len rb) 1) 0))
+         (d (fx- (fx+ (xa-air-m4b-gen-b64-len (fx+ lb (fx+ ib rb))) 1) (fx+ (fx* 4 k) (fx+ lc (fx+ irc rc)))))
+         (sd-idx (fx+ pbase (fx+ (fx* 7 pid) 3))))
+    (i64-vec-set st sd-idx (fx+ (i64-vec-ref st sd-idx) (if (fx< sign 0) (fx- 0 d) d)))))
+
+;; Accumulate initial ref-cnt and exact sum-delta over all leftmost island endpoints (isl-other[i] >= i).
+(def- xa-air-m4b-gen-gc-init-sums ((i i64) (m i64) (pbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= i m)
+    st
+    (let* ((bi (fx* 9 i)) (pid (i64-vec-ref st (fx+ bi 2))) (oth (i64-vec-ref st (fx+ bi 5))))
+      (if (and (fx>= pid 0) (fx>= oth i))
+        (let* ((rc-idx (fx+ pbase (fx+ (fx* 7 pid) 2)))
+               ((st1 !i64-vec) (i64-vec-set st rc-idx (fx+ (i64-vec-ref st rc-idx) (i64-vec-ref st (fx+ bi 6))))))
+          (xa-air-m4b-gen-gc-init-sums (fx+ i 1) m pbase (xa-air-m4b-gen-gc-acc-isl 1 i oth pid pbase st1)))
+        (xa-air-m4b-gen-gc-init-sums (fx+ i 1) m pbase st)))))
+
+;; Push pid onto the intrusive FIFO drop queue if alive, not queued, and currently net-nonpositive (or ref-cnt < 2).
+(def- xa-air-m4b-gen-gc-enq ((pid i64) (pbase i64) (hbase i64) (st !i64-vec)) -> !i64-vec
+  (let* ((pb (fx+ pbase (fx* 7 pid)))
+         (al (i64-vec-ref st (fx+ pb 4)))
+         (qd (i64-vec-ref st (fx+ pb 5))))
+    (if (or (fx= al 0) (not (fx= qd 0)))
+      st
+      (let* ((rc (i64-vec-ref st (fx+ pb 2)))
+             (sd (i64-vec-ref st (fx+ pb 3)))
+             (pl (i64-vec-ref st pb))
+             (lcnt (i64-vec-ref st hbase))
+             (defc (fx+ (xa-air-m4b-gen-b64-len pl) (if (fx> lcnt 1) 1 0))))
+        (if (or (fx< rc 2) (fx< (fx- sd defc) 1))
+          (let* ((tail (i64-vec-ref st (fx+ hbase 2)))
+                 ((st1 !i64-vec) (i64-vec-set (i64-vec-set st (fx+ pb 5) 1) (fx+ pb 6) -1)))
+            (if (fx< tail 0)
+              (i64-vec-set (i64-vec-set st1 (fx+ hbase 1) pid) (fx+ hbase 2) pid)
+              (i64-vec-set (i64-vec-set st1 (fx+ pbase (fx+ (fx* 7 tail) 6)) pid) (fx+ hbase 2) pid)))
+          st)))))
+
+;; Seed the FIFO drop queue with all initially droppable pieces 0..p-1.
+(def- xa-air-m4b-gen-gc-seed ((pid i64) (p i64) (pbase i64) (hbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= pid p)
+    st
+    (xa-air-m4b-gen-gc-seed (fx+ pid 1) p pbase hbase (xa-air-m4b-gen-gc-enq pid pbase hbase st))))
+
+;; Drop one occurrence node u of an eliminated piece, coalescing raw neighbors and updating <= 2 live islands in O(1).
+(def- xa-air-m4b-gen-gc-drop-one ((u i64) (plen i64) (pbase i64) (hbase i64) (st !i64-vec)) -> !i64-vec
+  (let* ((bu (fx* 9 u))
+         (l (i64-vec-ref st bu))
+         (r (i64-vec-ref st (fx+ bu 1)))
+         (lraw (and (fx>= l 0) (fx= (i64-vec-ref st (fx+ (fx* 9 l) 2)) -1)))
+         (rraw (and (fx>= r 0) (fx= (i64-vec-ref st (fx+ (fx* 9 r) 2)) -1)))
+         (left-nb (if lraw (i64-vec-ref st (fx* 9 l)) l))
+         (right-nb (if rraw (i64-vec-ref st (fx+ (fx* 9 r) 1)) r))
+         (new-len (fx+ (if lraw (i64-vec-ref st (fx+ (fx* 9 l) 3)) 0)
+                       (fx+ plen (if rraw (i64-vec-ref st (fx+ (fx* 9 r) 3)) 0))))
+         (qL0 (if (fx>= left-nb 0) (i64-vec-ref st (fx+ (fx* 9 left-nb) 2)) -1))
+         (qL (if (and (fx>= qL0 0) (fx= (i64-vec-ref st (fx+ pbase (fx+ (fx* 7 qL0) 4))) 1)) qL0 -1))
+         (qR0 (if (fx>= right-nb 0) (i64-vec-ref st (fx+ (fx* 9 right-nb) 2)) -1))
+         (qR (if (and (fx>= qR0 0) (fx= (i64-vec-ref st (fx+ pbase (fx+ (fx* 7 qR0) 4))) 1)) qR0 -1))
+         (aL (if (fx>= qL 0) (i64-vec-ref st (fx+ (fx* 9 left-nb) 5)) -1))
+         (dR (if (fx>= qR 0) (i64-vec-ref st (fx+ (fx* 9 right-nb) 5)) -1))
+         ((st1 !i64-vec) (if (fx>= qL 0) (xa-air-m4b-gen-gc-acc-isl -1 aL left-nb qL pbase st) st))
+         ((st2 !i64-vec) (if (fx>= qR 0) (xa-air-m4b-gen-gc-acc-isl -1 right-nb dR qR pbase st1) st1))
+         ((st3 !i64-vec)
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st2 bu left-nb) (fx+ bu 1) right-nb)
+                         (fx+ bu 2) -1) (fx+ bu 3) new-len))
+         ((st4 !i64-vec) (if (fx>= left-nb 0) (i64-vec-set st3 (fx+ (fx* 9 left-nb) 1) u) st3))
+         ((st5 !i64-vec) (if (fx>= right-nb 0) (i64-vec-set st4 (fx* 9 right-nb) u) st4)))
+    (if (and (fx>= qL 0) (fx= qL qR))
+      (let* ((ba (fx* 9 aL)) (bd (fx* 9 dR))
+             (mk (fx+ (i64-vec-ref st5 (fx+ ba 6)) (i64-vec-ref st5 (fx+ bd 6))))
+             (mb (fx+ (i64-vec-ref st5 (fx+ ba 7)) (fx+ new-len (i64-vec-ref st5 (fx+ bd 7)))))
+             (mrc (fx+ (i64-vec-ref st5 (fx+ ba 8))
+                       (fx+ (fx+ (xa-air-m4b-gen-b64-len new-len) 1) (i64-vec-ref st5 (fx+ bd 8)))))
+             ((st6 !i64-vec)
+              (xa-air-m4b-gen-gc-set-isl aL dR mk mb mrc (xa-air-m4b-gen-gc-set-isl dR aL mk mb mrc st5))))
+        (xa-air-m4b-gen-gc-enq qL pbase hbase (xa-air-m4b-gen-gc-acc-isl 1 aL dR qL pbase st6)))
+      (let* (((st6 !i64-vec)
+              (if (fx>= qL 0)
+                (xa-air-m4b-gen-gc-enq qL pbase hbase (xa-air-m4b-gen-gc-acc-isl 1 aL left-nb qL pbase st5))
+                st5)))
+        (if (fx>= qR 0)
+          (xa-air-m4b-gen-gc-enq qR pbase hbase (xa-air-m4b-gen-gc-acc-isl 1 right-nb dR qR pbase st6))
+          st6)))))
+
+;; Drop all occurrences of one eliminated piece along its occ-next chain.
+(def- xa-air-m4b-gen-gc-drop-occs ((u i64) (plen i64) (pbase i64) (hbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx< u 0)
+    st
+    (let ((un (i64-vec-ref st (fx+ (fx* 9 u) 4))))
+      (xa-air-m4b-gen-gc-drop-occs un plen pbase hbase (xa-air-m4b-gen-gc-drop-one u plen pbase hbase st)))))
+
+;; Drain the FIFO drop queue, re-checking exact droppability on pop (handles mod-6 b64 rounding and live-cnt 2->1).
+(def- xa-air-m4b-gen-gc-drain ((pbase i64) (hbase i64) (st !i64-vec)) -> !i64-vec
+  (let ((pid (i64-vec-ref st (fx+ hbase 1))))
+    (if (fx< pid 0)
+      st
+      (let* ((pb (fx+ pbase (fx* 7 pid))) (qn (i64-vec-ref st (fx+ pb 6))) (al (i64-vec-ref st (fx+ pb 4)))
+             (rc (i64-vec-ref st (fx+ pb 2))) (sd (i64-vec-ref st (fx+ pb 3))) (pl (i64-vec-ref st pb))
+             (oh (i64-vec-ref st (fx+ pb 1))) (lcnt (i64-vec-ref st hbase))
+             (defc (fx+ (xa-air-m4b-gen-b64-len pl) (if (fx> lcnt 1) 1 0)))
+             ((st1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set st (fx+ hbase 1) qn) (fx+ pb 5) 0) (fx+ pb 6) -2))
+             ((st2 !i64-vec) (if (fx< qn 0) (i64-vec-set st1 (fx+ hbase 2) -1) st1)))
+        (if (and (fx= al 1) (or (fx< rc 2) (fx< (fx- sd defc) 1)))
+          (let (((st3 !i64-vec) (i64-vec-set (i64-vec-set st2 (fx+ pb 4) 0) hbase (fx- lcnt 1))))
+            (xa-air-m4b-gen-gc-drain pbase hbase (xa-air-m4b-gen-gc-drop-occs oh pl pbase hbase st3)))
+          (xa-air-m4b-gen-gc-drain pbase hbase st2))))))
+
+;; Build surviving piece map from finalized GC state vector st.
+(def- xa-air-m4b-gen-gc-collect-kept (pvec (i i64) (p i64) (pbase i64) st kept)
+  (if (fx>= i p)
+    kept
+    (xa-air-m4b-gen-gc-collect-kept pvec (fx+ i 1) p pbase st
+      (if (fx= (i64-vec-ref st (fx+ pbase (fx+ (fx* 7 i) 4))) 1) (xa-sb-put (at pvec i) t kept) kept))))
+
+;; Drop any pool piece whose exact joined-run / island net savings dropped below 1 byte (or ref count < 2) in O(N) total time.
+(def xa-air-m4b-gen-gc-pool (rows)
+  (let* ((fl (xa-air-m4b-gen-gc-flat-rows rows (map) 0 nil nil)) (p (nth 0 fl)))
+    (if (fx= p 0)
+      rows
+      (let* ((pvec (nth 1 fl)) (nodes (nth 2 fl)) (m (xa-list-len nodes))
+             (pbase (fx* 9 m)) (hbase (fx+ pbase (fx* 7 p)))
+             ((st0 !i64-vec) (i64-vec-make (fx+ hbase 3) -1))
+             ((st1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set st0 hbase p) (fx+ hbase 1) -1) (fx+ hbase 2) -1))
+             ((st2 !i64-vec) (xa-air-m4b-gen-gc-init-pieces pvec 0 p pbase st1))
+             ((st3 !i64-vec) (xa-air-m4b-gen-gc-fill-nodes nodes 0 m st2))
+             ((st4 !i64-vec) (xa-air-m4b-gen-gc-link-occs (fx- m 1) pbase st3))
+             ((st5 !i64-vec) (xa-air-m4b-gen-gc-init-sums 0 m pbase st4))
+             ((st6 !i64-vec) (xa-air-m4b-gen-gc-seed 0 p pbase hbase st5))
+             ((st7 !i64-vec) (xa-air-m4b-gen-gc-drain pbase hbase st6)))
+        (if (fx= (i64-vec-ref st7 hbase) p)
+          rows
+          (xa-air-m4b-gen-prune-rows rows (xa-air-m4b-gen-gc-collect-kept pvec 0 p pbase st7 (map)) nil))))))
+
+;; Merge co-occurring disjoint adjacent pool pieces up to rem rounds using fresh live piece counts each round,
+;; then run O(N) exact-savings GC.
+(def xa-air-m4b-gen-pair-merge (rows min-net rem)
+  (if (fx<= rem 0)
+    (xa-air-m4b-gen-gc-pool rows)
+    (let* ((pst (xa-air-m4b-gen-pool-cnt-rows rows (cons (map) nil)))
+           (pcnts (car pst))
+           (live-n (map-len pcnts)))
+      (if (fx>= live-n 4090)
+        (xa-air-m4b-gen-gc-pool rows)
+        (let* ((st (xa-air-m4b-gen-pair-cnt-rows rows (cons (map) nil)))
+               (sc (xa-air-m4b-gen-pair-score (reverse (cdr st)) (car st) pcnts pcnts min-net nil)))
+          (if (null sc)
+            (xa-air-m4b-gen-gc-pool rows)
+            (let ((ch (xa-air-m4b-gen-pair-choose-bounded sc pcnts live-n)))
+              (if (fx= (nth 3 ch) 0)
+                (xa-air-m4b-gen-gc-pool rows)
+                (let ((rows1 (xa-air-m4b-gen-pair-repl-rows rows (nth 2 ch) nil)))
+                  (xa-air-m4b-gen-pair-merge rows1 min-net (fx- rem 1)))))))))))
+
+;; Run worst-case O(sum|P| + N) Reverse Aho-Corasick subpooling + disjoint pair merging + O(N) exact-savings GC.
+(def xa-air-m4b-gen-subpool-rows (rows)
+  (let* ((min-net 16)
+         (f0 (xa-air-m4b-gen-pool-full rows (map) 0 nil min-net))
+         (m1 (xa-air-m4b-gen-maxext-seeds (nth 0 f0) (nth 1 f0) (nth 2 f0) (nth 3 f0) (list 8) min-net)))
+    (xa-air-m4b-gen-pair-merge (nth 0 m1) min-net 4)))
+
+;; Count all (pool . p) references in segs into (map . keys-rev).
+(def- xa-air-m4b-gen-pool-cnt-segs (segs st)
+  (if (null segs)
+    st
+    (let ((x (car segs)))
+      (xa-air-m4b-gen-pool-cnt-segs (cdr segs)
+        (if (and (pairp x) (eq (car x) 'pool)) (xa-air-m4b-gen-inc (cdr x) st) st)))))
+
+;; Count all (pool . p) references across rows (-O1 and -O2).
+(def- xa-air-m4b-gen-pool-cnt-rows (rows st)
+  (if (null rows)
+    st
+    (let* ((pr (car rows))
+           (st1 (xa-air-m4b-gen-pool-cnt-segs (nth 7 (car pr)) st)))
+      (xa-air-m4b-gen-pool-cnt-rows (cdr rows)
+        (if (null (cdr pr)) st1 (xa-air-m4b-gen-pool-cnt-segs (nth 7 (cdr pr)) st1))))))
+
+;; Pair each non-mandatory pool piece key (skipping keys already in skip) with its refcount for radix ranking.
+(def- xa-air-m4b-gen-pool-freq-pairs (ks cmap skip acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (xa-air-m4b-gen-pool-freq-pairs (cdr ks) cmap skip
+        (if (xa-sb-has-p k skip) acc (cons (cons (xa-sb-get-val k cmap) k) acc))))))
+
+;; Scan (cnt . val) list once for (n max-cnt ok-p), requiring 0 <= cnt < 2^32 for base-256 LSD radix ranking.
+(def- xa-air-m4b-gen-radix-scan (xs (n i64) (mx i64) (ok bool))
+  (if (null xs)
+    (list n mx ok)
+    (let ((c (car (car xs))))
+      (if (or (fx< c 0) (fx>= c 4294967296))
+        (list n mx nil)
+        (xa-air-m4b-gen-radix-scan (cdr xs) (fx+ n 1) (if (fx> c mx) c mx) ok)))))
+
+;; Populate keys[0..n) and initial identity permutation ord[n..2n) in packed !i64-vec st.
+(def- xa-air-m4b-gen-radix-fill (xs (i i64) (n i64) (st !i64-vec)) -> !i64-vec
+  (if (null xs)
+    st
+    (xa-air-m4b-gen-radix-fill (cdr xs) (fx+ i 1) n (i64-vec-set (i64-vec-set st i (car (car xs))) (fx+ n i) i))))
+
+;; Zero 256 radix histogram buckets at st[cbase .. cbase+256).
+(def- xa-air-m4b-gen-radix-zero ((b i64) (cbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= b 256) st (xa-air-m4b-gen-radix-zero (fx+ b 1) cbase (i64-vec-set st (fx+ cbase b) 0))))
+
+;; Count inverted byte digits (255 - ((cnt >> shift) & 255)) for descending radix order with FIFO stability.
+(def- xa-air-m4b-gen-radix-count ((i i64) (n i64) (src i64) (cbase i64) (shift i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    st
+    (let* ((idx (i64-vec-ref st (fx+ src i)))
+           (ci (fx+ cbase (fx- 255 (fxand (fxshr (i64-vec-ref st idx) shift) 255))))
+           (c (i64-vec-ref st ci)))
+      (xa-air-m4b-gen-radix-count (fx+ i 1) n src cbase shift (i64-vec-set st ci (fx+ c 1))))))
+
+;; Convert 256 bucket counts at st[cbase..cbase+256) in place into exclusive start offsets.
+(def- xa-air-m4b-gen-radix-prefix ((b i64) (off i64) (cbase i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= b 256)
+    st
+    (let* ((ci (fx+ cbase b)) (c (i64-vec-ref st ci)))
+      (xa-air-m4b-gen-radix-prefix (fx+ b 1) (fx+ off c) cbase (i64-vec-set st ci off)))))
+
+;; Scatter indices from st[src..src+n) into st[dst..dst+n) in ascending scan order to preserve first-seen stability.
+(def- xa-air-m4b-gen-radix-scatter ((i i64) (n i64) (src i64) (dst i64) (cbase i64) (shift i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    st
+    (let* ((idx (i64-vec-ref st (fx+ src i)))
+           (ci (fx+ cbase (fx- 255 (fxand (fxshr (i64-vec-ref st idx) shift) 255))))
+           (pos (i64-vec-ref st ci)))
+      (xa-air-m4b-gen-radix-scatter (fx+ i 1) n src dst cbase shift
+        (i64-vec-set (i64-vec-set st (fx+ dst pos) idx) ci (fx+ pos 1))))))
+
+;; Materialize sorted (cnt . val) list from ivec using final permutation st[off..off+n).
+(def- xa-air-m4b-gen-radix-emit (ivec (off i64) (i i64) st acc)
+  (if (fx< i 0)
+    acc
+    (xa-air-m4b-gen-radix-emit ivec off (fx- i 1) st (cons (at ivec (i64-vec-ref st (fx+ off i))) acc))))
+
+;; Run adaptive base-256 LSD radix passes while (max-cnt >> shift) > 0, then materialize sorted list.
+(def- xa-air-m4b-gen-radix-passes (ivec (n i64) (src i64) (dst i64) (cbase i64) (shift i64) (mx i64) (st !i64-vec))
+  (if (fx= (fxshr mx shift) 0)
+    (xa-air-m4b-gen-radix-emit ivec src (fx- n 1) st nil)
+    (let* (((st1 !i64-vec) (xa-air-m4b-gen-radix-zero 0 cbase st))
+           ((st2 !i64-vec) (xa-air-m4b-gen-radix-count 0 n src cbase shift st1))
+           ((st3 !i64-vec) (xa-air-m4b-gen-radix-prefix 0 0 cbase st2))
+           ((st4 !i64-vec) (xa-air-m4b-gen-radix-scatter 0 n src dst cbase shift st3)))
+      (xa-air-m4b-gen-radix-passes ivec n dst src cbase (fx+ shift 8) mx st4))))
+
+;; Stable O(P) base-256 LSD radix sort of (cnt . val) descending by integer cnt (0 <= cnt < 2^32), preserving exact
+;; first-seen tie order; falls back to xa-air-m4b-gen-sort-desc outside [0, 2^32) or > 11M items.
+(def- xa-air-m4b-gen-radix-desc (xs)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let* ((sc (xa-air-m4b-gen-radix-scan xs 0 0 t)) (n (nth 0 sc)) (mx (nth 1 sc)))
+      (cond
+        ((or (not (nth 2 sc)) (fx> n 11000000)) (xa-air-m4b-gen-sort-desc xs))
+        ((fx= mx 0) xs)
+        (t
+         (let* ((ivec (xa-air-list-to-vec xs)) (cbase (fx* 3 n))
+                ((st0 !i64-vec) (xa-air-m4b-gen-radix-fill xs 0 n (i64-vec-make (fx+ cbase 256) 0))))
+           (xa-air-m4b-gen-radix-passes ivec n n (fx* 2 n) cbase 0 mx st0)))))))
+
+;; Intern sorted (count . piece) entries into pool table in order.
+(def- xa-air-m4b-gen-preintern-scored (scored pool)
+  (if (null scored)
+    pool
+    (xa-air-m4b-gen-preintern-scored (cdr scored) (cdr (xa-air-m4b-gen-intern (cdr (car scored)) pool)))))
+
+;; Pre-intern all (pool . p) pieces referenced by segs into pool table.
+(def- xa-air-m4b-gen-preintern-segs (segs pool)
+  (if (null segs)
+    pool
+    (let ((x (car segs)))
+      (xa-air-m4b-gen-preintern-segs (cdr segs)
+        (if (and (pairp x) (eq (car x) 'pool)) (cdr (xa-air-m4b-gen-intern (cdr x) pool)) pool)))))
+
+;; Pre-intern mandatory static-ELF pool pieces first so hot compiles early-stop pool decoding at the lowest index.
+(def- xa-air-m4b-gen-preintern-mandatory (rows mandatory pool)
+  (if (null rows)
+    pool
+    (let* ((pr (car rows)) (r1 (car pr)) (r2 (cdr pr)))
+      (if (not (xa-sb-has-p (car r1) mandatory))
+        (xa-air-m4b-gen-preintern-mandatory (cdr rows) mandatory pool)
+        (let ((p1 (xa-air-m4b-gen-preintern-segs (nth 7 r1) pool)))
+          (xa-air-m4b-gen-preintern-mandatory (cdr rows) mandatory
+            (if (null r2) p1 (xa-air-m4b-gen-preintern-segs (nth 7 r2) p1))))))))
+
+;; Build the frequency-ordered initial pool table (mandatory pieces first, then remaining via O(P) radix ranking).
+(def- xa-air-m4b-gen-init-pool (rows mandatory)
+  (let* ((p0 (xa-air-m4b-gen-preintern-mandatory rows mandatory (xa-air-m4b-gen-table)))
+         (st (xa-air-m4b-gen-pool-cnt-rows rows (cons (map) nil)))
+         (pairs (xa-air-m4b-gen-pool-freq-pairs (reverse (cdr st)) (car st) (car p0) nil)))
+    (xa-air-m4b-gen-preintern-scored (xa-air-m4b-gen-radix-desc pairs) p0)))
 
 ;; Encode the code segments: runs of inline pieces, #P pool references and @LBL rel32 references.
 ;; Returns (tokens-rev dict pool).
@@ -757,11 +1883,12 @@
 ;; routines of other shards never shift its indices. The link line's labels are interned after every record's, so they
 ;; never renumber a record. A shard with neither rows nor first-position names gets the empty table the live path reads
 ;; as "no records".
-(def xa-air-m4b-gen-shard-text (rows fa als fpre)
+(def xa-air-m4b-gen-shard-text (rows fa als fpre mandatory)
   (if (and (null rows) (null fa))
     ""
-    (let* ((rows2 (xa-air-m4b-gen-subpool-rows rows (list 64 48 32 24 16 12 9 8) (map) 0))
-           (enc1 (xa-air-m4b-gen-records rows2 nil (xa-air-m4b-gen-table) (xa-air-m4b-gen-table) nil))
+    (let* ((rows2 (xa-air-m4b-gen-subpool-rows rows))
+           (pool0 (xa-air-m4b-gen-init-pool rows2 mandatory))
+           (enc1 (xa-air-m4b-gen-records rows2 nil (xa-air-m4b-gen-table) pool0 nil))
            (enc (xa-air-m4b-gen-records rows2 t (nth 1 enc1) (nth 2 enc1) (car enc1)))
            (lk (xa-air-m4b-gen-link-line fa als (nth 1 enc)))
            (dict-line (string-join (reverse (nth 2 (cdr lk))) " "))
@@ -818,14 +1945,14 @@
       (xa-air-m4b-gen-row-aliases (cdr rows) (xa-air-m4b-gen-alias-pairs (car row) (map-keys al) acc)))))
 
 ;; Build the per-shard plan (name rows lives text) in shard order; `seen` holds the routines earlier groups declare.
-(def xa-air-m4b-gen-plan (groups buckets lbuckets k seen fpre acc)
+(def xa-air-m4b-gen-plan (groups buckets lbuckets k seen fpre mandatory acc)
   (if (null groups)
     (reverse acc)
     (let* ((rows (xa-air-m4b-gen-bucket k buckets))
            (fa (xa-air-m4b-gen-first-names (cdr (car groups)) seen nil)))
-      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1) (cdr fa) fpre
+      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1) (cdr fa) fpre mandatory
         (cons (list (car (car groups)) rows (xa-air-m4b-gen-bucket k lbuckets)
-                    (xa-air-m4b-gen-shard-text rows (car fa) (xa-air-m4b-gen-row-aliases rows nil) fpre))
+                    (xa-air-m4b-gen-shard-text rows (car fa) (xa-air-m4b-gen-row-aliases rows nil) fpre mandatory))
           acc)))))
 
 ;; Collect the shard table texts in shard order, as xa-air-m4b-tmpl-index expects them.
@@ -967,10 +2094,721 @@
              (member '(9 "rt_f16_to_f32") ir) (member '(9 "rt_f32_to_f16") ir)) t
       (error "x64 FP16 legalization did not emit the feature load, hot ops and real cold calls"))))
 
+;; Build a synthetic single-tier template row with segment list `segs` for subpool self-checks.
+(def xa-air-m4b-gen-test-row (nm segs)
+  (cons (list nm 0 1 nil nil nil 0 segs nil nil nil) nil))
+
+;; Measure exact serialized shard byte length for already-segmented `rows` (same encoding as xa-air-m4b-gen-shard-text).
+(def xa-air-m4b-gen-test-bytes (rows)
+  (let* ((pool0 (xa-air-m4b-gen-init-pool rows (map)))
+         (enc1 (xa-air-m4b-gen-records rows nil (xa-air-m4b-gen-table) pool0 nil))
+         (enc (xa-air-m4b-gen-records rows t (nth 1 enc1) (nth 2 enc1) (car enc1)))
+         (lk (xa-air-m4b-gen-link-line nil nil (nth 1 enc)))
+         (dict-line (string-join (reverse (nth 2 (cdr lk))) " "))
+         (pool-line (string-join (xa-air-m4b-gen-pool-lines (reverse (nth 2 (nth 2 enc))) nil) " ")))
+    (len (bytes-concat (list dict-line "\n" pool-line "\n" (car lk) "\n"
+                             (if (null (car enc)) "" (cat (string-join (car enc) "\n") "\n")))))))
+
+;; Repeat token `x` `k` times into a list.
+(def- xa-air-m4b-gen-rep-tok (x k acc)
+  (if (fx<= k 0) acc (xa-air-m4b-gen-rep-tok x (fx- k 1) (cons x acc))))
+
+;; Build a synthetic piece `pfx` + 4 hex-like letters from `i` for unit checks and scaling probes.
+(def- xa-air-m4b-gen-mk-piece (pfx (i i64))
+  (let* ((al "ABCDEFGHIJKLMNOP")
+         (d0 (fxand i 15))
+         (d1 (fxand (fxshr i 4) 15))
+         (d2 (fxand (fxshr i 8) 15))
+         (d3 (fxand (fxshr i 12) 15)))
+    (cat pfx (sub al d0 (fx+ d0 1)) (sub al d1 (fx+ d1 1)) (sub al d2 (fx+ d2 1)) (sub al d3 (fx+ d3 1)))))
+
+;; Build an exact n-round sequential cascading GC chain of n 4-byte pieces plus 1 permanent 16-byte anchor piece.
+;; p_0 has 1 ref (drops round 0); each p_k (1..n-1) has 3 refs (net +2 B initially), including one adjacent to p_{k-1}.
+;; When p_{k-1} drops to 4B raw, p_k's adjacent delta falls from +3 to +1 (net 7-7=0 < 1), forcing p_k to drop on round k.
+(def xa-air-m4b-gen-mk-chain-rows ((n i64))
+  (let ((anc "ANCHOR0123456789"))
+    (cons (xa-air-m4b-gen-test-row "ch_anc" (list (cons 'pool anc) (list "r_anc") (cons 'pool anc)))
+          (xa-air-m4b-gen-mk-chain-loop 1 n nil))))
+
+;; Helper building rows ch_1..ch_{n-1} for the sequential cascading chain (p_0..p_{n-1}).
+(def- xa-air-m4b-gen-mk-chain-loop ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((prev (xa-air-m4b-gen-mk-piece "" (fx- i 1)))
+           (pk (xa-air-m4b-gen-mk-piece "" i))
+           (segs (if (fx= (fx+ i 1) n)
+                   (list (cons 'pool prev) (cons 'pool pk) (list "r1") (cons 'pool pk) (list "r2") (cons 'pool pk))
+                   (list (cons 'pool prev) (cons 'pool pk) (list "r1") (cons 'pool pk)))))
+      (xa-air-m4b-gen-mk-chain-loop (fx+ i 1) n (cons (xa-air-m4b-gen-test-row (cat "ch_" (str i)) segs) acc)))))
+
+;; Benchmark n-round cascading-chain savings GC on `n` pieces (+ 1 permanent anchor), returning surviving piece count (1).
+(def xa-air-m4b-gen-bench-gc-chain ((n i64))
+  (let ((out (xa-air-m4b-gen-gc-pool (xa-air-m4b-gen-mk-chain-rows n))))
+    (map-len (car (xa-air-m4b-gen-pool-cnt-rows out (cons (map) nil))))))
+
+;; Repeat byte string s n times in O(n) bytes and O(log n) concatenations.
+(def- xa-air-m4b-gen-str-rep-loop (base (n i64) acc)
+  (cond
+    ((fx<= n 0) (bytes-concat acc))
+    ((fx= n 1) (bytes-concat (cons base acc)))
+    ((fx= (fxand n 1) 1)
+     (xa-air-m4b-gen-str-rep-loop (bytes-concat (list base base)) (fxshr n 1) (cons base acc)))
+    (t
+     (xa-air-m4b-gen-str-rep-loop (bytes-concat (list base base)) (fxshr n 1) acc))))
+
+(def- xa-air-m4b-gen-str-rep (s (n i64))
+  (if (fx<= n 0) "" (xa-air-m4b-gen-str-rep-loop s n nil)))
+
+;; Build `n` distinct 16-byte pieces sharing the same 8-byte prefix `"SHAREPFX"` plus `n` 16-byte miss strings.
+(def xa-air-m4b-gen-bench-shared-pfx ((n i64))
+  (let* ((pieces (xa-air-m4b-gen-mk-pfx-list 0 n "SHAREPFX____" nil))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx pieces 8 (map))))
+         (misses (xa-air-m4b-gen-mk-pfx-list 0 n "SHAREPFXzzzz" nil))
+         (rows (list (xa-air-m4b-gen-test-row "pfx_miss" misses)))
+         (out (xa-air-m4b-gen-split-pfx-rows rows 8 bp nil)))
+    (xa-list-len (nth 7 (car (car out))))))
+
+;; Build `n` mixed-length pieces (lengths 12 .. 12 + n - 1, capped at 512) sharing `"SHAREPFX"` + `"A"`.
+(def- xa-air-m4b-gen-mk-mixed-pfx-list ((i i64) (n i64) pad acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((extra (fx+ 1 (fxmod i 500)))
+           (s (cat "SHAREPFXA" (sub pad 0 extra) (xa-air-m4b-gen-mk-piece "" i))))
+      (xa-air-m4b-gen-mk-mixed-pfx-list (fx+ i 1) n pad (cons s acc)))))
+
+;; Benchmark Reverse Aho-Corasick on `n` mixed-length shared-prefix pieces with `n` query misses.
+(def xa-air-m4b-gen-bench-mixed-pfx ((n i64))
+  (let* ((pad (xa-air-m4b-gen-mk-periodic 0 512 16 nil))
+         (pieces (xa-air-m4b-gen-mk-mixed-pfx-list 0 n pad nil))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx pieces 8 (map))))
+         (misses (xa-air-m4b-gen-mk-pfx-list 0 n "SHAREPFXZ___" nil))
+         (rows (list (xa-air-m4b-gen-test-row "pfx_mixed_miss" misses)))
+         (out (xa-air-m4b-gen-split-pfx-rows rows 8 bp nil)))
+    (xa-list-len (nth 7 (car (car out))))))
+
+;; Build `k` caterpillar candidates "AAAAAAAA" + "A"^j + "B" (j = 0..k-1) for deep shared-prefix stress testing.
+(def- xa-air-m4b-gen-mk-cat-list ((j i64) (k i64) base acc)
+  (if (fx>= j k)
+    (reverse acc)
+    (xa-air-m4b-gen-mk-cat-list (fx+ j 1) k base (cons (cat (sub base 0 (fx+ 8 j)) "B") acc))))
+
+;; Build `k` reversed caterpillar candidates "B" + "AAAAAAAA" + "A"^j (j = 0..k-1) stressing deep failure chains.
+(def- xa-air-m4b-gen-mk-cat-rev-list ((j i64) (k i64) base acc)
+  (if (fx>= j k)
+    (reverse acc)
+    (xa-air-m4b-gen-mk-cat-rev-list (fx+ j 1) k base (cons (cat "B" (sub base 0 (fx+ 8 j))) acc))))
+
+;; Benchmark deep shared-prefix caterpillar scan ("AAAAAAAA"+"A"^j+"B", j=0..k-1) against "A"^n.
+(def xa-air-m4b-gen-bench-caterpillar ((k i64) (n i64))
+  (let* ((base (xa-air-m4b-gen-str-rep "A" (fx+ 8 k)))
+         (cands (xa-air-m4b-gen-mk-cat-list 0 k base nil))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx cands 8 (map))))
+         (q (xa-air-m4b-gen-str-rep "A" n))
+         (out (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "cat" (list q))) 8 bp nil))
+         (segs (nth 7 (car (car out)))))
+    (if (and (fx= (xa-list-len segs) 1) (equal (car segs) q)) 1 (error "caterpillar mismatch"))))
+
+;; Benchmark reversed caterpillar scan ("B"+"AAAAAAAA"+"A"^j, j=0..k-1) against "A"^n (exercises deep failure links).
+(def xa-air-m4b-gen-bench-caterpillar-rev ((k i64) (n i64))
+  (let* ((base (xa-air-m4b-gen-str-rep "A" (fx+ 8 k)))
+         (cands (xa-air-m4b-gen-mk-cat-rev-list 0 k base nil))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx cands 8 (map))))
+         (q (xa-air-m4b-gen-str-rep "A" n))
+         (out (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "cat_rev" (list q))) 8 bp nil))
+         (segs (nth 7 (car (car out)))))
+    (if (and (fx= (xa-list-len segs) 1) (equal (car segs) q)) 1 (error "reversed caterpillar mismatch"))))
+
+;; Benchmark overlapping a^n vs a^(n-1)b^n scaling (must be strictly O(n)).
+(def xa-air-m4b-gen-bench-overlap ((n i64))
+  (let* ((an (xa-air-m4b-gen-str-rep "A" n))
+         (q (cat (xa-air-m4b-gen-str-rep "A" (fx- n 1)) (xa-air-m4b-gen-str-rep "B" n)))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx (list an) 8 (map))))
+         (out (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "ovl" (list q))) 8 bp nil))
+         (segs (nth 7 (car (car out)))))
+    (if (and (fx= (xa-list-len segs) 1) (equal (car segs) q)) (len q) (error "overlap mismatch"))))
+
+;; Benchmark large zero-hit segment (e.g. 33,554,432 bytes) against non-matching candidate "BBBBBBBBQ".
+(def xa-air-m4b-gen-bench-large-nomatch ((n i64))
+  (let* ((s (xa-air-m4b-gen-str-rep "A" n))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx (list "BBBBBBBBQ") 8 (map))))
+         (out (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "big" (list s))) 8 bp nil))
+         (segs (nth 7 (car (car out)))))
+    (if (and (fx= (xa-list-len segs) 1) (equal (car segs) s)) (len s) (error "large nomatch mismatch"))))
+
+;; Build 128 short shared-prefix candidates of lengths 8..135.
+(def- xa-air-m4b-gen-mk-short-pfxs ((j i64) (n i64) pad acc)
+  (if (fx>= j n)
+    (reverse acc)
+    (xa-air-m4b-gen-mk-short-pfxs (fx+ j 1) n pad (cons (cat "SHAREPFX" (sub pad 0 j)) acc))))
+
+;; Benchmark insertion-order independence on 65,536-byte candidate + 128 short prefixes (long-first vs short-first),
+;; verifying the complete expected segmentation (exact payload and order of every segment).
+(def xa-air-m4b-gen-bench-order ((long-first-p bool))
+  (let* ((pad (xa-air-m4b-gen-str-rep "A" 65528))
+         (long-c (cat "SHAREPFX" pad))
+         (shorts (xa-air-m4b-gen-mk-short-pfxs 0 128 pad nil))
+         (cands (if long-first-p (cons long-c shorts) (xa-append-fast shorts (list long-c))))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx cands 8 (map))))
+         (s64 (nth 64 shorts))
+         (s0 (nth 0 shorts))
+         (q (cat long-c "Z" s64 "Z" s0 "Z"))
+         (out (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "ord" (list q))) 8 bp nil))
+         (segs (nth 7 (car (car out))))
+         (want (list (cons 'pool long-c) "Z" (cons 'pool s64) "Z" (cons 'pool s0) "Z")))
+    (if (equal segs want) segs (error "order segmentation mismatch"))))
+
+;; Build the A^m and B A^j C (j = 1..m) shared-suffix candidate list for unit verification.
+(def- xa-air-m4b-gen-mk-ssfx-cands ((j i64) (m i64) am acc)
+  (if (fx> j m)
+    (cons am (reverse acc))
+    (xa-air-m4b-gen-mk-ssfx-cands (fx+ j 1) m am (cons (cat "B" (sub am 0 j) "C") acc))))
+
+;; Initialize states 1..m (the reversed A^m chain) inside nodes for the 3m+2 shared-suffix trie.
+(def- xa-air-m4b-gen-ac-ssfx-nodes-a ((i i64) (m i64) (nodes !i64-vec)) -> !i64-vec
+  (if (fx> i m)
+    nodes
+    (xa-air-m4b-gen-ac-ssfx-nodes-a (fx+ i 1) m
+      (if (fx< i m)
+        (xa-air-m4b-gen-ac-set5 i 65 (fx+ i 1) 0 0 -1 nodes)
+        (xa-air-m4b-gen-ac-set5 i -1 -1 0 m 0 nodes)))))
+
+;; Initialize states t_j (m+1+j) and w_j (2m+1+j) for j = 1..m inside nodes for the 3m+2 shared-suffix trie.
+(def- xa-air-m4b-gen-ac-ssfx-nodes-c ((j i64) (m i64) (nodes !i64-vec)) -> !i64-vec
+  (if (fx> j m)
+    nodes
+    (let* ((u (fx+ (fx+ m 1) j)) (w (fx+ (fx+ (fx* 2 m) 1) j))
+           ((n1 !i64-vec)
+            (if (fx< j m)
+              (xa-air-m4b-gen-ac-set5 u -2 -1 0 0 -1 nodes)
+              (xa-air-m4b-gen-ac-set5 u 66 w 0 0 -1 nodes))))
+      (xa-air-m4b-gen-ac-ssfx-nodes-c (fx+ j 1) m (xa-air-m4b-gen-ac-set5 w -1 -1 0 (fx+ j 2) j n1)))))
+
+;; Populate branching child maps for states t_j (j = 1..m-1) in the 3m+2 shared-suffix trie.
+(def- xa-air-m4b-gen-ac-ssfx-cmap ((j i64) (m i64) cmap)
+  (if (fx>= j m)
+    cmap
+    (let* ((u (fx+ (fx+ m 1) j)) (w (fx+ (fx+ (fx* 2 m) 1) j)))
+      (xa-air-m4b-gen-ac-ssfx-cmap (fx+ j 1) m (put cmap u (put (put (map) 65 (fx+ u 1)) 66 w))))))
+
+;; Build the 3m+2 state reversed trie nodes vector for A^m and B A^j C (j = 1..m) in O(m).
+(def- xa-air-m4b-gen-ac-ssfx-nodes ((m i64)) -> !i64-vec
+  (let* ((nst (fx+ (fx* 3 m) 2)) (t0 (fx+ m 1))
+         ((n1 !i64-vec) (xa-air-m4b-gen-ac-set5 0 -2 -1 0 0 -1 (i64-vec-make (fx* 5 nst) 0)))
+         ((n2 !i64-vec) (xa-air-m4b-gen-ac-set5 t0 65 (fx+ t0 1) 0 0 -1 n1))
+         ((n3 !i64-vec) (xa-air-m4b-gen-ac-ssfx-nodes-a 1 m n2)))
+    (xa-air-m4b-gen-ac-ssfx-nodes-c 1 m n3)))
+
+;; Build the 3m+2 state reversed trie for A^m and B A^j C (j = 1..m) in O(m) without running BFS finalization.
+(def xa-air-m4b-gen-bench-ac-build-ssfx ((m i64))
+  (let* ((nst (fx+ (fx* 3 m) 2)) ((n4 !i64-vec) (xa-air-m4b-gen-ac-ssfx-nodes m))
+         (cmap (xa-air-m4b-gen-ac-ssfx-cmap 1 m (put (map) 0 (put (put (map) 65 1) 67 (fx+ m 1))))))
+    (if (and (fx= (i64-vec-ref n4 (fx+ (fx* 5 m) 3)) m) (has cmap 0)) nst (error "ssfx build mismatch"))))
+
+;; Construct the 3m+2 state reversed trie for A^m and B A^j C (j = 1..m) in O(m) and run BFS finalization.
+(def xa-air-m4b-gen-bench-ac-finalize ((m i64))
+  (let* ((nst (fx+ (fx* 3 m) 2)) ((n4 !i64-vec) (xa-air-m4b-gen-ac-ssfx-nodes m))
+         (cmap (xa-air-m4b-gen-ac-ssfx-cmap 1 m (put (map) 0 (put (put (map) 65 1) 67 (fx+ m 1)))))
+         (ac (xa-air-m4b-gen-ac-finalize (vec) nst n4 cmap (fx+ m 2)))
+         (fnodes (nth 0 ac)) (tm (fx+ (fx* 2 m) 1)) (w1 (fx+ tm 1)) (wm (fx+ (fx* 3 m) 1)))
+    (if (and (fx= (i64-vec-ref fnodes (fx+ (fx* 5 m) 2)) (fx- m 1))
+             (fx= (i64-vec-ref fnodes (fx+ (fx* 5 tm) 2)) m)
+             (fx= (i64-vec-ref fnodes (fx+ (fx* 5 tm) 3)) m)
+             (fx= (i64-vec-ref fnodes (fx+ (fx* 5 tm) 4)) 0)
+             (fx= (i64-vec-ref fnodes (fx+ (fx* 5 w1) 2)) 0)
+             (fx= (i64-vec-ref fnodes (fx+ (fx* 5 wm) 2)) 0))
+      nst
+      (error "ac finalize shared-suffix verification mismatch"))))
+
+;; Return t iff candidate p matches s at offset pos byte-by-byte.
+(def- xa-air-m4b-gen-str-eq-at (s (pos i64) p (k i64) (pl i64)) -> bool
+  (cond ((fx>= k pl) t)
+        ((fx= (char-code-at s (fx+ pos k)) (char-code-at p k)) (xa-air-m4b-gen-str-eq-at s pos p (fx+ k 1) pl))
+        (t nil)))
+
+;; Brute-force longest candidate in cands matching s at offset pos, or nil.
+(def- xa-air-m4b-gen-oracle-best (s (pos i64) (n i64) cands best (blen i64))
+  (if (null cands)
+    best
+    (let* ((p (car cands)) (pl (len p)))
+      (if (and (fx> pl blen) (fx<= (fx+ pos pl) n) (xa-air-m4b-gen-str-eq-at s pos p 0 pl))
+        (xa-air-m4b-gen-oracle-best s pos n (cdr cands) p pl)
+        (xa-air-m4b-gen-oracle-best s pos n (cdr cands) best blen)))))
+
+;; Brute-force leftmost-longest matcher oracle for differential verification.
+(def- xa-air-m4b-gen-oracle-split-loop (s (i i64) (start i64) (n i64) cands acc)
+  (if (fx>= i n)
+    (reverse (cond ((fx= start 0) (cons s acc)) ((fx< start n) (cons (sub s start n) acc)) (t acc)))
+    (let ((m (xa-air-m4b-gen-oracle-best s i n cands nil 0)))
+      (if (null m)
+        (xa-air-m4b-gen-oracle-split-loop s (fx+ i 1) start n cands acc)
+        (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)) (ni (fx+ i (len m))))
+          (xa-air-m4b-gen-oracle-split-loop s ni ni n cands (cons (cons 'pool m) acc1)))))))
+
+(def- xa-air-m4b-gen-oracle-split (s cands)
+  (if (fx< (len s) 8) (list s) (xa-air-m4b-gen-oracle-split-loop s 0 0 (len s) cands nil)))
+
+;; Deterministic 32-bit LCG step (overflow-free in 61-bit fixnums).
+(def- xa-air-m4b-gen-lcg ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+;; Generate a pseudo-random string of length slen over first alpha bytes of al; returns (str . next-rng).
+(def- xa-air-m4b-gen-rand-str ((slen i64) al (alpha i64) (rng i64) acc)
+  (if (fx<= slen 0)
+    (cons (bytes-concat acc) rng)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (ch (fxmod (fxshr r1 16) alpha)))
+      (xa-air-m4b-gen-rand-str (fx- slen 1) al alpha r1 (cons (sub al ch (fx+ ch 1)) acc)))))
+
+;; Generate k pseudo-random candidates (lengths 8..27) over first alpha bytes of al; returns (cands . next-rng).
+(def- xa-air-m4b-gen-rand-cands ((k i64) al (alpha i64) (rng i64) acc)
+  (if (fx<= k 0)
+    (cons acc rng)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (cl (fx+ 8 (fxmod (fxshr r1 16) 20)))
+           (sr (xa-air-m4b-gen-rand-str cl al alpha r1 nil)))
+      (xa-air-m4b-gen-rand-cands (fx- k 1) al alpha (cdr sr) (cons (car sr) acc)))))
+
+;; Run `rem` differential oracle cases comparing Reverse Aho-Corasick against brute-force leftmost-longest over al.
+(def- xa-air-m4b-gen-check-oracle-loop ((rem i64) al (min-a i64) (span-a i64) (rng i64))
+  (if (fx<= rem 0)
+    t
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (alpha (fx+ min-a (fxmod (fxshr r1 16) span-a)))
+           (r2 (xa-air-m4b-gen-lcg r1)) (nc (fx+ 1 (fxmod (fxshr r2 16) 12)))
+           (r3 (xa-air-m4b-gen-lcg r2)) (ql (fxmod (fxshr r3 16) 110))
+           (cr (xa-air-m4b-gen-rand-cands nc al alpha r3 nil)) (cands0 (car cr))
+           (cands (if (fx= (fxand rem 3) 0) (cons (car cands0) cands0) cands0))
+           (qr (xa-air-m4b-gen-rand-str ql al alpha (cdr cr) nil)) (q (car qr))
+           (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx cands 8 (map))))
+           (got (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows
+                                   (list (xa-air-m4b-gen-test-row "dif" (list q))) 8 bp nil))))))
+      (if (equal got (xa-air-m4b-gen-oracle-split q cands))
+        (xa-air-m4b-gen-check-oracle-loop (fx- rem 1) al min-a span-a (cdr qr))
+        (error (cat "subpool differential oracle mismatch at remaining=" (str rem)))))))
+
+;; Exported differential oracle runner for standalone verification (ASCII + binary high-byte/NUL alphabets).
+(def xa-air-m4b-gen-bench-oracle ((cases i64))
+  (let* ((bin-al (bytes-concat (list (bytes-byte 0) (bytes-byte 128) (bytes-byte 254) (bytes-byte 255) (bytes-byte 65))))
+         (_ok1 (xa-air-m4b-gen-check-oracle-loop cases "ABC" 2 2 123456789))
+         (_ok2 (xa-air-m4b-gen-check-oracle-loop cases bin-al 2 4 987654321)))
+    cases))
+
+;; Verify window-boundary crossing cases around W = 4096 against brute-force leftmost-longest oracle.
+(def- xa-air-m4b-gen-check-win-bounds ()
+  (let* ((p8 "01234567") (p12 "0123456789AB") (p16 "0123456789ABCDEF")
+         (p32 "0123456789ABCDEF0123456789ABCDEF") (cands (list p8 p12 p16 p32))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx cands 8 (map))))
+         (q1 (cat (xa-air-m4b-gen-str-rep "X" 4079) p16 "Y"))
+         (q2 (cat (xa-air-m4b-gen-str-rep "X" 4080) p16 "Y"))
+         (q3 (cat (xa-air-m4b-gen-str-rep "X" 4081) p16 "Y"))
+         (q4 (cat (xa-air-m4b-gen-str-rep "X" 4095) p32 "Y"))
+         (q5 (cat (xa-air-m4b-gen-str-rep "X" 4096) p12 "Y"))
+         (q6 (cat (xa-air-m4b-gen-str-rep "X" 4088) p16 (xa-air-m4b-gen-str-rep "Y" 5000) p32
+                  (xa-air-m4b-gen-str-rep "Z" 3160) p8 p12 p16 (xa-air-m4b-gen-str-rep "W" 100))))
+    (xa-air-m4b-gen-check-win-list (list q1 q2 q3 q4 q5 q6) cands bp)))
+
+(def- xa-air-m4b-gen-check-win-list (qs cands bp)
+  (if (null qs)
+    t
+    (let* ((q (car qs))
+           (got (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows
+                                   (list (xa-air-m4b-gen-test-row "wb" (list q))) 8 bp nil))))))
+      (if (equal got (xa-air-m4b-gen-oracle-split q cands))
+        (xa-air-m4b-gen-check-win-list (cdr qs) cands bp)
+        (error "subpool self-check failed: window-boundary crossing mismatch")))))
+
+;; Verify binary payloads containing {0x00, 0x80, 0xFE, 0xFF, 0x41} crossing W = 4096 vs exact & oracle splits.
+(def- xa-air-m4b-gen-check-win-bounds-bin ()
+  (let* ((b00 (bytes-byte 0)) (b80 (bytes-byte 128)) (bfe (bytes-byte 254))
+         (bff (bytes-byte 255)) (b41 (bytes-byte 65)) (b42 (bytes-byte 66))
+         (bp8 (bytes-concat (list b00 b80 bfe bff b41 b00 bff b80)))
+         (bp12 (bytes-concat (list bp8 bfe b41 b00 b80)))
+         (bp16 (bytes-concat (list bp12 bff bfe b41 b00)))
+         (b5 (bytes-concat (list bff bfe b80 b00 b41)))
+         (bp20 (bytes-concat (list b5 b5 b5 b5)))
+         (bcands (list bp8 bp12 bp16 bp20))
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx bcands 8 (map))))
+         (p4088 (xa-air-m4b-gen-str-rep b42 4088)) (p4090 (xa-air-m4b-gen-str-rep b42 4090))
+         (p4095 (xa-air-m4b-gen-str-rep b42 4095)) (p4070 (xa-air-m4b-gen-str-rep b42 4070))
+         (bq1 (bytes-concat (list p4090 bp16 b42 bp20 b42)))
+         (bq2 (bytes-concat (list p4095 bp20 p4070 bp12 bp8)))
+         (bq3 (bytes-concat (list p4088 bp8 bp16 b00)))
+         (g1 (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "wbb1" (list bq1))) 8 bp nil)))))
+         (g2 (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "wbb2" (list bq2))) 8 bp nil)))))
+         (g3 (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows (list (xa-air-m4b-gen-test-row "wbb3" (list bq3))) 8 bp nil))))))
+    (if (and (equal g1 (list p4090 (cons 'pool bp16) b42 (cons 'pool bp20) b42))
+             (equal g1 (xa-air-m4b-gen-oracle-split bq1 bcands))
+             (equal g2 (list p4095 (cons 'pool bp20) p4070 (cons 'pool bp12) (cons 'pool bp8)))
+             (equal g2 (xa-air-m4b-gen-oracle-split bq2 bcands))
+             (equal g3 (list p4088 (cons 'pool bp8) (cons 'pool bp16) b00))
+             (equal g3 (xa-air-m4b-gen-oracle-split bq3 bcands)))
+      t
+      (error "subpool self-check failed: binary 5-byte window-boundary crossing mismatch"))))
+
+;; Build u deterministic scored (score . idx) pairs with frequent equal-score ties in O(u) time.
+(def- xa-air-m4b-gen-mk-scored ((i i64) (u i64) (rng i64) (span i64) (bias i64) acc)
+  (if (fx>= i u)
+    (reverse acc)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng))
+           (sc (fx- (fxmod (fxshr r1 16) span) bias)))
+      (xa-air-m4b-gen-mk-scored (fx+ i 1) u r1 span bias (cons (cons sc i) acc)))))
+
+;; Sum scores of a list of (score . val) pairs.
+(def- xa-air-m4b-gen-sum-scores (xs (acc i64)) -> i64
+  (if (null xs) acc (xa-air-m4b-gen-sum-scores (cdr xs) (fx+ acc (car (car xs))))))
+
+;; Benchmark bounded top-K selection for K = 1 (4,089 live pieces, 1 slot remaining) over u candidates.
+;; Scales strictly linearly O(u) with zero full sort.
+(def xa-air-m4b-gen-bench-topk-k1 ((u i64))
+  (let* ((sc (xa-air-m4b-gen-mk-scored 0 u 314159265 1024 0 nil))
+         (res (xa-air-m4b-gen-topk sc 1)))
+    (if (and (pairp res) (null (cdr res))) (car (car res)) (error "bench-topk-k1 mismatch"))))
+
+;; Benchmark bounded top-K selection for arbitrary K over u candidates; returns sum of selected scores.
+(def xa-air-m4b-gen-bench-topk-k ((u i64) (k i64))
+  (let* ((sc (xa-air-m4b-gen-mk-scored 0 u 271828182 1024 0 nil))
+         (res (xa-air-m4b-gen-topk sc k)))
+    (xa-air-m4b-gen-sum-scores res 0)))
+
+;; Verify xa-air-m4b-gen-topk matches full stable sort + take on every k in ks.
+(def- xa-air-m4b-gen-check-topk-ks (sc full ks)
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (got (xa-air-m4b-gen-topk sc k))
+           (want (xa-air-m4b-gen-take full k nil)))
+      (if (equal got want)
+        (xa-air-m4b-gen-check-topk-ks sc full (cdr ks))
+        (error (cat "subpool self-check failed: topk mismatch at k=" (str k)))))))
+
+;; Run rem randomized differential cases comparing xa-air-m4b-gen-topk against full stable sort.
+(def- xa-air-m4b-gen-check-topk-rand ((rem i64) (rng i64))
+  (if (fx<= rem 0)
+    t
+    (let* ((r1 (xa-air-m4b-gen-lcg rng))
+           (u (fxmod (fxshr r1 16) 41))
+           (r2 (xa-air-m4b-gen-lcg r1))
+           (span (fx+ 1 (fxmod (fxshr r2 16) 9)))
+           (sc (xa-air-m4b-gen-mk-scored 0 u r2 span 3 nil))
+           (full (xa-air-m4b-gen-sort-desc sc))
+           (_ok (xa-air-m4b-gen-check-topk-ks sc full (list 0 1 2 5 16 u (fx+ u 5)))))
+      (xa-air-m4b-gen-check-topk-rand (fx- rem 1) (xa-air-m4b-gen-lcg r2)))))
+
+;; Order-independent key-set equality between maps a and b.
+(def- xa-air-m4b-gen-keys-in-p (ks b)
+  (cond ((null ks) t) ((xa-sb-has-p (car ks) b) (xa-air-m4b-gen-keys-in-p (cdr ks) b)) (t nil)))
+
+(def- xa-air-m4b-gen-same-set-p (a b)
+  (and (fx= (map-len a) (map-len b)) (xa-air-m4b-gen-keys-in-p (map-keys a) b)))
+
+;; Order-independent key-value equality between maps a and b.
+(def- xa-air-m4b-gen-kv-eq-p (ks a b)
+  (cond
+    ((null ks) t)
+    ((and (xa-sb-has-p (car ks) b) (equal (xa-sb-get-val (car ks) a) (xa-sb-get-val (car ks) b)))
+     (xa-air-m4b-gen-kv-eq-p (cdr ks) a b))
+    (t nil)))
+
+;; Order-independent nested chosen[pa][pb] = mg equality between maps a and b.
+(def- xa-air-m4b-gen-chosen-eq-loop (ks a b)
+  (cond
+    ((null ks) t)
+    ((let ((k (car ks)))
+       (and (xa-sb-has-p k b)
+            (let ((ma (xa-sb-get-val k a)) (mb (xa-sb-get-val k b)))
+              (and (fx= (map-len ma) (map-len mb)) (xa-air-m4b-gen-kv-eq-p (map-keys ma) ma mb)))))
+     (xa-air-m4b-gen-chosen-eq-loop (cdr ks) a b))
+    (t nil)))
+
+;; Full equality between two pair-choose results (kept n chosen cnt).
+(def- xa-air-m4b-gen-pair-res-eq-p (a b)
+  (and (fx= (nth 1 a) (nth 1 b)) (fx= (nth 3 a) (nth 3 b))
+       (xa-air-m4b-gen-same-set-p (nth 0 a) (nth 0 b))
+       (fx= (map-len (nth 2 a)) (map-len (nth 2 b)))
+       (xa-air-m4b-gen-chosen-eq-loop (map-keys (nth 2 a)) (nth 2 a) (nth 2 b))))
+
+;; Generate random (cnt . idx) list for radix differential tests across byte boundaries and ties.
+(def- xa-air-m4b-gen-mk-radix-case ((i i64) (u i64) (mode i64) bvec (rng i64) acc)
+  (if (fx>= i u)
+    (cons (reverse acc) rng)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (v (fxshr r1 16))
+           (c (cond
+                ((fx= mode 0) (fxmod v 8))
+                ((fx= mode 1) (fxmod v 513))
+                ((fx= mode 2) (fxmod v 131073))
+                ((fx= (fxand v 1) 0) (at bvec (fxmod (fxshr v 1) (vec-len bvec))))
+                (t r1))))
+      (xa-air-m4b-gen-mk-radix-case (fx+ i 1) u mode bvec r1 (cons (cons c i) acc)))))
+
+;; Run rem randomized differential cases comparing xa-air-m4b-gen-radix-desc against xa-air-m4b-gen-sort-desc.
+(def- xa-air-m4b-gen-check-radix-rand ((rem i64) bvec (rng i64))
+  (if (fx<= rem 0)
+    t
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (u (fxmod (fxshr r1 16) 65))
+           (cr (xa-air-m4b-gen-mk-radix-case 0 u (fxand rem 3) bvec r1 nil))
+           (sc (car cr)))
+      (if (equal (xa-air-m4b-gen-radix-desc sc) (xa-air-m4b-gen-sort-desc sc))
+        (xa-air-m4b-gen-check-radix-rand (fx- rem 1) bvec (cdr cr))
+        (error (cat "subpool self-check failed: radix-desc mismatch at remaining=" (str rem)))))))
+
+;; Verify O(P) radix ranker matches xa-air-m4b-gen-sort-desc on edge/boundary/fallback + 200 random cases.
+;; Split lower (< 0) and upper (>= 2^32) fallback fixtures independently pin both bounds of xa-air-m4b-gen-radix-scan.
+(def- xa-air-m4b-gen-check-radix ()
+  (let* ((bvec (vec 0 1 255 256 65535 65536 16777215 16777216 4294967295))
+         (z3 (list (cons 0 "a") (cons 0 "b") (cons 0 "c")))
+         (bd (list (cons 256 "a") (cons 0 "b") (cons 65536 "c") (cons 255 "d") (cons 65535 "e")
+                   (cons 1 "f") (cons 256 "g") (cons 255 "h") (cons 65535 "i") (cons 65536 "j")
+                   (cons 0 "k") (cons 1 "l") (cons 4294967295 "m") (cons 4294967295 "n")))
+         (fb-neg (list (cons -1 "neg") (cons 256 "mid") (cons 256 "mid2") (cons 0 "zero")))
+         (fb-big (list (cons 4294967296 "big") (cons 256 "mid") (cons 256 "mid2") (cons 1 "one"))))
+    (if (and (equal (xa-air-m4b-gen-radix-desc nil) nil)
+             (equal (xa-air-m4b-gen-radix-desc (list (cons 0 "x"))) (list (cons 0 "x")))
+             (equal (xa-air-m4b-gen-radix-desc z3) (xa-air-m4b-gen-sort-desc z3))
+             (nth 2 (xa-air-m4b-gen-radix-scan bd 0 0 t))
+             (equal (xa-air-m4b-gen-radix-desc bd) (xa-air-m4b-gen-sort-desc bd))
+             (not (nth 2 (xa-air-m4b-gen-radix-scan fb-neg 0 0 t)))
+             (equal (xa-air-m4b-gen-radix-desc fb-neg) (xa-air-m4b-gen-sort-desc fb-neg))
+             (not (nth 2 (xa-air-m4b-gen-radix-scan fb-big 0 0 t)))
+             (equal (xa-air-m4b-gen-radix-desc fb-big) (xa-air-m4b-gen-sort-desc fb-big))
+             (xa-air-m4b-gen-check-radix-rand 200 bvec 135792468))
+      t
+      (error "subpool self-check failed: radix-desc boundary mismatch"))))
+
+;; Generate random scored pairs over 12-piece colliding alphabet al; returns (sc . next-rng).
+(def- xa-air-m4b-gen-mk-rand-pairs ((i i64) (u i64) (span i64) al (rng i64) acc)
+  (if (fx>= i u)
+    (cons (reverse acc) rng)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (r2 (xa-air-m4b-gen-lcg r1)) (r3 (xa-air-m4b-gen-lcg r2))
+           (s (fx+ 1 (fxmod (fxshr r1 16) span)))
+           (pa (at al (fxmod (fxshr r2 16) 12))) (pb (at al (fxmod (fxshr r3 16) 12))))
+      (xa-air-m4b-gen-mk-rand-pairs (fx+ i 1) u span al r3 (cons (cons s (cons pa pb)) acc)))))
+
+;; Populate random kept map from alphabet al and sampled composites; returns (kept . next-rng).
+(def- xa-air-m4b-gen-mk-rand-kept ((i i64) al (rng i64) kept)
+  (if (fx>= i 16)
+    (cons kept rng)
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (r2 (xa-air-m4b-gen-lcg r1))
+           (k (if (fx< i 12) (at al i)
+                (cat (at al (fxmod (fxshr r1 16) 12)) (at al (fxmod (fxshr r2 16) 12))))))
+      (xa-air-m4b-gen-mk-rand-kept (fx+ i 1) al r2 (if (fx= (fxand (fxshr r1 24) 1) 1) (xa-sb-put k 2 kept) kept)))))
+
+;; Check pair-choose-bounded parity against sort-desc + pair-choose for every rem in rems.
+(def- xa-air-m4b-gen-check-pair-rems (sc kept rems)
+  (if (null rems)
+    t
+    (let* ((live-n (fx- 4090 (car rems)))
+           (want (xa-air-m4b-gen-pair-choose (xa-air-m4b-gen-sort-desc sc) kept live-n (map) (map) 0))
+           (got (xa-air-m4b-gen-pair-choose-bounded sc kept live-n)))
+      (if (xa-air-m4b-gen-pair-res-eq-p got want)
+        (xa-air-m4b-gen-check-pair-rems sc kept (cdr rems))
+        (error (cat "subpool self-check failed: pair-choose-bounded mismatch at rem=" (str (car rems))))))))
+
+;; Run rem randomized differential cases for pair-choose-bounded over colliding 12-piece alphabet.
+(def- xa-air-m4b-gen-check-pair-rand ((rem i64) al rvec (rng i64))
+  (if (fx<= rem 0)
+    t
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (r2 (xa-air-m4b-gen-lcg r1)) (r3 (xa-air-m4b-gen-lcg r2))
+           (u (fxmod (fxshr r1 16) 25)) (span (fx+ 1 (fxmod (fxshr r2 16) 6)))
+           (pr (xa-air-m4b-gen-mk-rand-pairs 0 u span al r3 nil))
+           (kr (xa-air-m4b-gen-mk-rand-kept 0 al (cdr pr) (map)))
+           (r4 (xa-air-m4b-gen-lcg (cdr kr)))
+           (slot-rem (at rvec (fxmod (fxshr r4 16) (vec-len rvec))))
+           (_ok (xa-air-m4b-gen-check-pair-rems (car pr) (car kr) (list slot-rem))))
+      (xa-air-m4b-gen-check-pair-rand (fx- rem 1) al rvec r4))))
+
+;; Verify bounded top-K selector and O(U) radix pair-choose parity with full stable sort across edge & random cases.
+(def- xa-air-m4b-gen-check-topk ()
+  (let* ((eq-sc (list (cons 7 "a") (cons 7 "b") (cons 7 "c") (cons 7 "d") (cons 7 "e")))
+         (asc-sc (list (cons -5 "a") (cons -2 "b") (cons 0 "c") (cons 3 "d") (cons 9 "e")))
+         (dsc-sc (list (cons 9 "a") (cons 3 "b") (cons 0 "c") (cons -2 "d") (cons -5 "e")))
+         (_e0 (xa-air-m4b-gen-check-topk-ks nil nil (list -1 0 1 2 5)))
+         (_e1 (xa-air-m4b-gen-check-topk-ks eq-sc (xa-air-m4b-gen-sort-desc eq-sc) (list -1 0 1 2 5 10)))
+         (_e2 (xa-air-m4b-gen-check-topk-ks asc-sc (xa-air-m4b-gen-sort-desc asc-sc) (list 0 1 2 5 10)))
+         (_e3 (xa-air-m4b-gen-check-topk-ks dsc-sc (xa-air-m4b-gen-sort-desc dsc-sc) (list 0 1 2 5 10)))
+         (_rnd (xa-air-m4b-gen-check-topk-rand 50 42424242))
+         ;; Unsorted fixture: late winner (30), tied scores (15), and distinct pairs producing same composite ("aba"/"abab").
+         (usc (list (cons 10 (cons "aa" "bb")) (cons 15 (cons "a" "ba")) (cons 15 (cons "ab" "a"))
+                    (cons 15 (cons "b" "aa")) (cons 20 (cons "ab" "ab")) (cons 30 (cons "a" "bab"))
+                    (cons 15 (cons "ba" "b")) (cons 10 (cons "bb" "aa"))))
+         (k0 (xa-sb-put "a" 2 (xa-sb-put "b" 2 (xa-sb-put "ab" 2 (xa-sb-put "ba" 2 (map))))))
+         (k1 (xa-sb-put "abab" 2 (xa-sb-put "aba" 2 k0)))
+         (_u0 (xa-air-m4b-gen-check-pair-rems usc k0 (list 0 1 2 3 5 4095)))
+         (_u1 (xa-air-m4b-gen-check-pair-rems usc k1 (list 0 1 2 3 5 4095)))
+         (al (vec "a" "b" "ab" "ba" "aa" "bb" "aab" "abb" "bab" "aba" "abab" "baba"))
+         (rvec (vec 0 1 2 3 4 5 6 7 8 4095 100000))
+         (_prnd (xa-air-m4b-gen-check-pair-rand 500 al rvec 246813579)))
+    t))
+
+;; Build a periodic byte string of length `n` and period `per` (period 1 = all-same) for extension scaling probes.
+(def- xa-air-m4b-gen-mk-periodic ((i i64) (n i64) (per i64) acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((al "0123456789ABCDEF")
+           (k (fxmod i per)))
+      (xa-air-m4b-gen-mk-periodic (fx+ i 1) n per (cons (sub al k (fx+ k 1)) acc)))))
+
+;; Benchmark anchor-extension subpooling on a periodic string of length `n` and period `per`.
+(def xa-air-m4b-gen-bench-periodic ((n i64) (per i64))
+  (let ((s (xa-air-m4b-gen-mk-periodic 0 n per nil)))
+    (->> (list (xa-air-m4b-gen-test-row "per" (list s)))
+      xa-air-m4b-gen-subpool-rows
+      xa-air-m4b-gen-test-bytes)))
+
+;; Build `n` distinct 16-byte strings with 12-byte prefix `pfx`.
+(def- xa-air-m4b-gen-mk-pfx-list ((i i64) (n i64) pfx acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xa-air-m4b-gen-mk-pfx-list (fx+ i 1) n pfx (cons (xa-air-m4b-gen-mk-piece pfx i) acc))))
+
+;; Generate `u` scored pairs across `np`-piece vector `pvec` for O(U) pair-choose-bounded benchmarking.
+(def- xa-air-m4b-gen-mk-bench-pairs ((i i64) (u i64) pvec (np i64) (rng i64) acc)
+  (if (fx>= i u)
+    acc
+    (let* ((r1 (xa-air-m4b-gen-lcg rng)) (r2 (xa-air-m4b-gen-lcg r1)) (r3 (xa-air-m4b-gen-lcg r2))
+           (s (fx+ 1 (fxmod (fxshr r1 16) 4096)))
+           (pa (at pvec (fxmod (fxshr r2 16) np))) (pb (at pvec (fxmod (fxshr r3 16) np))))
+      (xa-air-m4b-gen-mk-bench-pairs (fx+ i 1) u pvec np r3 (cons (cons s (cons pa pb)) acc)))))
+
+;; Benchmark O(U) pair-choose-bounded on `u` candidates over `np` pieces (returns chosen pair count).
+(def xa-air-m4b-gen-bench-pair-choose ((u i64) (np i64))
+  (let* ((pvec (xa-air-list-to-vec (xa-air-m4b-gen-mk-pfx-list 0 np "PAIRBENCH___" nil)))
+         (sc (xa-air-m4b-gen-mk-bench-pairs 0 u pvec np 123456789 nil)))
+    (nth 3 (xa-air-m4b-gen-pair-choose-bounded sc (map) np))))
+
+;; Self-check subpooling: disjoint pair merging + forward/reverse collision guards, top-K/pair-choose/radix differential
+;; suites, inline-run & cascading GC, Reverse Aho-Corasick state-cap/caterpillar/window-boundary/oracle/32 MiB regressions.
+(def xa-air-m4b-gen-check-subpool () !try
+  (let* ((p8 "01234567")
+         (r11 (list (xa-air-m4b-gen-test-row "f_pair11a" (xa-air-m4b-gen-rep-tok (cons 'pool p8) 11 nil))))
+         (cnt11 (xa-sb-get-val p8 (xa-sb-get-val p8 (car (xa-air-m4b-gen-pair-cnt-rows r11 (cons (map) nil))))))
+         (b11-0 (xa-air-m4b-gen-test-bytes r11))
+         (b11-16 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge r11 16 4)))
+         (b11-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge r11 1 4)))
+         (r11x (list (xa-air-m4b-gen-test-row "f_pair11a" (xa-air-m4b-gen-rep-tok (cons 'pool p8) 11 nil))
+                     (xa-air-m4b-gen-test-row "f_pair11b" (list (cons 'pool p8) (list "r") (cons 'pool p8)))))
+         (b11x-0 (xa-air-m4b-gen-test-bytes r11x))
+         (b11x-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge r11x 1 4)))
+         (ca "abcdefgh") (cb "ijklmnop") (cc "abcd") (cd "efgh")
+         (rcd1 (list (xa-air-m4b-gen-test-row "f_cd1"
+                       (list (cons 'pool ca) (cons 'pool cb) (list "r1") (cons 'pool ca) (cons 'pool cb) (list "r2")
+                             (cons 'pool cc) (cons 'pool cd) (list "r3") (cons 'pool cc) (cons 'pool cd)))))
+         (bcd1-0 (xa-air-m4b-gen-test-bytes rcd1))
+         (bcd1-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge rcd1 1 4)))
+         (la "abcdefghijkl") (lb "mnopqrstuvwx") (lc "abcdef") (ld "ghijkl")
+         (rcd2 (list (xa-air-m4b-gen-test-row "f_cd2"
+                       (list (cons 'pool la) (cons 'pool lb) (list "r1") (cons 'pool la) (cons 'pool lb) (list "r2")
+                             (cons 'pool la) (cons 'pool lb) (list "r3") (cons 'pool lc) (cons 'pool ld) (list "r4")
+                             (cons 'pool lc) (cons 'pool ld) (list "r5") (cons 'pool lc) (list "r6") (cons 'pool lc)
+                             (list "r7") (cons 'pool ld) (list "r8") (cons 'pool ld)))))
+         (bcd2-0 (xa-air-m4b-gen-test-bytes rcd2))
+         (bcd2-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge rcd2 1 4)))
+         (cd2-pc (car (xa-air-m4b-gen-pool-cnt-rows rcd2 (cons (map) nil))))
+         (cd2-pm (xa-air-m4b-gen-pair-cnt-rows rcd2 (cons (map) nil)))
+         (cd2-sc (xa-air-m4b-gen-pair-score (reverse (cdr cd2-pm)) (car cd2-pm) cd2-pc cd2-pc 1 nil))
+         (cd2-ch (xa-air-m4b-gen-pair-choose-bounded cd2-sc cd2-pc (map-len cd2-pc)))
+         ;; Reverse combined-piece collision fixture: a + bc ("abc", higher score) chosen first, abc + x must be rejected.
+         (rev-kept (xa-sb-put "a" 2 (xa-sb-put "bc" 2 (xa-sb-put "abc" 2 (xa-sb-put "x" 2 (map))))))
+         (rev-sc-u (list (cons 10 (cons "abc" "x")) (cons 20 (cons "a" "bc"))))
+         (rev-sc-s (list (cons 20 (cons "a" "bc")) (cons 10 (cons "abc" "x"))))
+         (rev-ch-b (xa-air-m4b-gen-pair-choose-bounded rev-sc-u rev-kept 4))
+         (rev-ch-d (xa-air-m4b-gen-pair-choose rev-sc-s rev-kept 4 (map) (map) 0))
+         (rxc1 (list (xa-air-m4b-gen-test-row "f_xc1"
+                       (list (cons 'pool cc) (cons 'pool cd) (list "r1") (cons 'pool cc) (cons 'pool cd) (list "r2")
+                             (cons 'pool ca) (cons 'pool cb) (list "r3") (cons 'pool ca) (cons 'pool cb)))))
+         (bxc1-0 (xa-air-m4b-gen-test-bytes rxc1))
+         (bxc1-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge rxc1 1 4)))
+         (rxc2 (list (xa-air-m4b-gen-test-row "f_xc2"
+                       (list (cons 'pool lc) (cons 'pool ld) (list "r1") (cons 'pool lc) (cons 'pool ld) (list "r2")
+                             (cons 'pool la) (cons 'pool lb) (list "r3") (cons 'pool la) (cons 'pool lb) (list "r4")
+                             (cons 'pool la) (cons 'pool lb) (list "r5") (cons 'pool lc) (list "r6") (cons 'pool lc)
+                             (list "r7") (cons 'pool ld) (list "r8") (cons 'pool ld)))))
+         (bxc2-0 (xa-air-m4b-gen-test-bytes rxc2))
+         (bxc2-1 (xa-air-m4b-gen-test-bytes (xa-air-m4b-gen-pair-merge rxc2 1 4)))
+         (keep16 "0123456789abcdef")
+         (r-inl (list (xa-air-m4b-gen-test-row "f_inl_a" (list (cons 'pool "abcd") (cons 'pool "abcd") (cons 'pool "abcd")))
+                      (xa-air-m4b-gen-test-row "f_inl_b" (list (cons 'pool keep16) (list "r") (cons 'pool keep16)))))
+         (inl-before (xa-air-m4b-gen-test-bytes r-inl)) (r-inl-gc (xa-air-m4b-gen-gc-pool r-inl))
+         (inl-after (xa-air-m4b-gen-test-bytes r-inl-gc)) (inl-segs (nth 7 (car (car r-inl-gc))))
+         (r-inls (list (xa-air-m4b-gen-test-row "f_inl_s" (list (cons 'pool "abcd") (cons 'pool "abcd") (cons 'pool "abcd")))))
+         (inls-gc (xa-air-m4b-gen-gc-pool r-inls))
+         (inls-delta (fx- (xa-air-m4b-gen-test-bytes r-inls) (xa-air-m4b-gen-test-bytes inls-gc)))
+         (r-isl (list (xa-air-m4b-gen-test-row "f_isl" (list (cons 'pool "abcd") "xx" (cons 'pool "abcd")))))
+         (isl-segs (nth 7 (car (car (xa-air-m4b-gen-gc-pool r-isl)))))
+         (ch16 (xa-air-m4b-gen-gc-pool (xa-air-m4b-gen-mk-chain-rows 16)))
+         (ch16-rem (map-len (car (xa-air-m4b-gen-pool-cnt-rows ch16 (cons (map) nil)))))
+         (p8x "ABCDEFGH") (p12 "ABCDEFGH1111") (p16 "ABCDEFGH11112222")
+         (p24 "ABCDEFGH1111222233334444") (p16b "ABCDEFGH11xxYYYY")
+         (bp (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx (list p24 p16b p12 p16 p8x) 8 (map))))
+         (sp (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows
+                                (list (xa-air-m4b-gen-test-row "f_pfx"
+                                        (list (cat p24 "Z" p16 "Z" p12 "Z" p16b "Z" "ABCDEFGH111z" "Z" "ABCDEFGHmiss"))))
+                                8 bp nil)))))
+         (bp-no8 (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx (list p24 p16b p12 p16) 8 (map))))
+         (sp-no8 (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows
+                                    (list (xa-air-m4b-gen-test-row "f_pfx2"
+                                            (list (cat p24 "Z" p12 "Z" "ABCDEFGH111zZ" "ABCDEFGHmiss"))))
+                                    8 bp-no8 nil)))))
+         (_cat-f (xa-air-m4b-gen-bench-caterpillar 32 1024)) (_cat-r (xa-air-m4b-gen-bench-caterpillar-rev 32 1024))
+         (_win (xa-air-m4b-gen-check-win-bounds)) (_win-bin (xa-air-m4b-gen-check-win-bounds-bin))
+         (_topk (xa-air-m4b-gen-check-topk)) (_radix (xa-air-m4b-gen-check-radix))
+         (cap-64 (xa-air-m4b-gen-ac-next-cap 64 64)) (cap-half (xa-air-m4b-gen-ac-next-cap 3355443 3355443))
+         (cap-4m (xa-air-m4b-gen-ac-next-cap 4194304 4194304)) (cap-max (xa-air-m4b-gen-ac-next-cap 6710885 6710886))
+         (cap-rej (xa-air-m4b-gen-ac-next-cap-raw 6710886 6710886))
+         (cap-err (xa-try (lambda () (xa-air-m4b-gen-ac-next-cap 6710886 6710886))))
+         (ord-l (xa-air-m4b-gen-bench-order t)) (ord-s (xa-air-m4b-gen-bench-order nil))
+         (am16 (xa-air-m4b-gen-str-rep "A" 16)) (ssfx-cands (xa-air-m4b-gen-mk-ssfx-cands 1 16 am16 nil))
+         (bp-ssfx (xa-air-m4b-gen-finalize-pfx (xa-air-m4b-gen-add-kept-pfx ssfx-cands 1 (map))))
+         (ba16c (cat "B" am16 "C")) (ba8c (cat "B" (sub am16 0 8) "C")) (ba1c "BAC")
+         (ssfx-q (cat ba16c "X" am16 "X" ba8c "X" ba1c "X" "B" am16 "AC" "X" "BAAAAAD"))
+         (ssfx-got (nth 7 (car (car (xa-air-m4b-gen-split-pfx-rows
+                                      (list (xa-air-m4b-gen-test-row "f_ssfx" (list ssfx-q))) 1 bp-ssfx nil)))))
+         (ssfx-want (list (cons 'pool ba16c) "X" (cons 'pool am16) "X" (cons 'pool ba8c) "X"
+                          (cons 'pool ba1c) "XB" (cons 'pool am16) "ACXBAAAAAD"))
+         (ssfx-ora (xa-air-m4b-gen-oracle-split ssfx-q ssfx-cands))
+         (ssfx-fin (xa-air-m4b-gen-bench-ac-finalize 32)) (ovl-ok (xa-air-m4b-gen-bench-overlap 128))
+         (bin-al (bytes-concat (list (bytes-byte 0) (bytes-byte 128) (bytes-byte 254) (bytes-byte 255) (bytes-byte 65))))
+         (_dif (xa-air-m4b-gen-check-oracle-loop 500 "ABC" 2 2 123456789))
+         (_dif-bin (xa-air-m4b-gen-check-oracle-loop 200 bin-al 2 4 987654321))
+         (big-ok (xa-air-m4b-gen-bench-large-nomatch 33554432)))
+    (cond
+      ((not (fx= cnt11 5)) (error (cat "subpool self-check failed: expected 5 disjoint pairs, got " (str cnt11))))
+      ((or (fx> b11-16 b11-0) (fx> b11-1 b11-0) (fx> b11x-1 b11x-0)
+           (fx> bcd1-1 bcd1-0) (not (fx< bcd2-1 bcd2-0)) (fx> bxc1-1 bxc1-0) (fx> bxc2-1 bxc2-0))
+       (error "subpool self-check failed: pair merge grew or failed to shrink serialized shard"))
+      ((not (and (fx= (nth 3 cd2-ch) 1)
+                 (equal (xa-sb-get-val lb (xa-sb-get-val la (nth 2 cd2-ch))) (cat la lb))
+                 (null (xa-sb-get-val lc (nth 2 cd2-ch)))))
+       (error "subpool self-check failed: combined-piece collision guard did not reject C+D==A"))
+      ((not (and (fx= (nth 3 rev-ch-b) 1)
+                 (equal (xa-sb-get-val "bc" (xa-sb-get-val "a" (nth 2 rev-ch-b))) "abc")
+                 (null (xa-sb-get-val "abc" (nth 2 rev-ch-b)))
+                 (fx= (nth 3 rev-ch-d) 1)
+                 (equal (xa-sb-get-val "bc" (xa-sb-get-val "a" (nth 2 rev-ch-d))) "abc")
+                 (null (xa-sb-get-val "abc" (nth 2 rev-ch-d)))))
+       (error "subpool self-check failed: reverse combined-piece collision guard did not reject abc+x"))
+      ((not (and (equal inl-segs (list "abcdabcdabcd")) (fx= (fx- inl-before inl-after) 2)
+                 (equal (nth 7 (car (car inls-gc))) (list "abcdabcdabcd")) (fx= inls-delta 1)
+                 (equal isl-segs (list "abcdxxabcd"))))
+       (error (cat "subpool self-check failed: 3x abcd GC delta=" (str (fx- inl-before inl-after)))))
+      ((not (fx= ch16-rem 1))
+       (error (cat "subpool self-check failed: cascading chain left " (str ch16-rem) " pieces (want 1 anchor)")))
+      ((not (and (equal sp (list (cons 'pool p24) "Z" (cons 'pool p16) "Z" (cons 'pool p12) "Z" (cons 'pool p16b)
+                                 "Z" (cons 'pool p8x) "111zZ" (cons 'pool p8x) "miss"))
+                 (equal sp-no8 (list (cons 'pool p24) "Z" (cons 'pool p12) "ZABCDEFGH111zZABCDEFGHmiss"))))
+       (error "subpool self-check failed: shared-prefix longest-match mismatch"))
+      ((not (and (equal ssfx-got ssfx-want) (equal ssfx-got ssfx-ora) (fx= ssfx-fin 98)))
+       (error "subpool self-check failed: shared-suffix family mismatch"))
+      ((not (and (fx= cap-64 128) (fx= cap-half 6710886) (fx= cap-4m 6710886)
+                 (fx= cap-max 6710886) (fx= cap-rej -1)
+                 (vecp cap-err) (eq (at cap-err 0) 'err) (stringp (at cap-err 1))
+                 (fx>= (string-find (at cap-err 1) "state limit 6710886 exceeded" 0) 0)))
+       (error "subpool self-check failed: ac-next-cap boundary mismatch"))
+      ((not (and (equal ord-l ord-s) (fx= (xa-list-len ord-l) 6) (fx= ovl-ok 255) (fx= big-ok 33554432)))
+       (error "subpool self-check failed: order/overlap/large-nomatch mismatch"))
+      (t t))))
+
 ;; Build the generated region of every shard for the current compiler source, after requiring the combined index to
 ;; reproduce a live compile of each routine.
-(def xa-air-m4b-gen-regions ()
+(def xa-air-m4b-gen-regions () !try
   (let* ((_fixture (xa-air-m4b-gen-check-fpx))
+         (_subpool (xa-air-m4b-gen-check-subpool))
          (raw (xa-air-rt-full-raw-and-lbl-map))
          (ctx (vec (nth 2 raw) (nth 3 raw) (xa-be-x64-build-rt-data-map (car raw) (map)) (xa-air-ra-target-x64)
                 (xa-air-rt-bclo-table) (xa-air-rt-fpre-table)))
@@ -983,7 +2821,7 @@
          (groups (xa-air-m4b-gen-shards))
          (owners (xa-air-m4b-gen-owners groups 0 (map)))
          (plan (xa-air-m4b-gen-plan groups (xa-air-m4b-gen-split-rows rows owners (map))
-                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 (map) (at ctx 5) nil))
+                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 (map) (at ctx 5) mandatory nil))
          (texts (xa-air-m4b-gen-plan-texts plan nil))
          (index (xa-air-m4b-tmpl-index texts))
          (_fp (xa-air-m4b-gen-verify-fpre index (at ctx 5)))
@@ -1009,7 +2847,7 @@
 
 ;; Write the generated regions for tests/run_air_m4b_gen_templates.aln and tests/run_air_m4b_selftest.aln: one file
 ;; per shard at `out`.`shard`, with `out` itself the newline-terminated manifest of shard names in shard order.
-(def xa-air-m4b-gen-templates-to (out) !fs
+(def xa-air-m4b-gen-templates-to (out) (!fs !try)
   (let ((names (xa-air-m4b-gen-write-regions (xa-air-m4b-gen-regions) out nil)))
     (write-file out (cat (string-join names "\n") "\n"))))
 
@@ -1103,7 +2941,7 @@
          (records (at index 3))
          (cov (xa-air-m4b-gen-cover-loop names (map-keys records) records index
                 (if fused (xa-cmod-xcmstrs cmodp) (map)) 0 0 0)))
-    (list (car cov) (len (map-keys records)) jit fused (nth 1 cov) (nth 2 cov) (len (map-keys names)))))
+    (list (car cov) (map-len records) jit fused (nth 1 cov) (nth 2 cov) (map-len names))))
 
 ;; Collect the distinct strings interned by the committed table's records (for colliding-string test programs).
 (def xa-air-m4b-gen-strings (module) !fs-ro
