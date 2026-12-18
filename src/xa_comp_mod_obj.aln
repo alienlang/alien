@@ -137,16 +137,19 @@
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base0)))))
 ;; Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots.
+(def- xa-obj-otel-roots (cmod lib-p)
+  (if (xa-cmod-otel-p cmod)
+    (if lib-p
+      '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r")
+      '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r"))
+    nil))
+
 (def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
-  (xa-append-fast (xa-obj-init-rt-roots cmod) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls)))
+  (xa-append-fast (xa-obj-otel-roots cmod lib-p) (xa-append-fast (xa-obj-init-rt-roots cmod) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls))))
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
 ;; and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
 (def- xa-obj-rt-roots-for-opts-qs (cmod lib-p has-ffi-p exact-ffi-p f64-p qs-p ir-refs bclo-flbls)
-  (let ((otel-r (if (xa-cmod-otel-p cmod)
-                  (if lib-p
-                    '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind")
-                    '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind"))
-                  nil)))
+  (let ((otel-r (xa-obj-otel-roots cmod lib-p)))
     (xa-append-fast otel-r
       (xa-append-fast (xa-obj-init-rt-roots-qs cmod f64-p qs-p)
         (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))))
@@ -507,6 +510,14 @@
         (if uses-jit-p
           (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p cpu-det-p))))))
+;; Return AArch64 runtime trampolines without Linux `_start`, with optional `--otel` try unwind.
+(def xa-obj-a64-rt-tramps-otel (strip-clone-p ffi-p otel-p)
+  (let ((core (if strip-clone-p
+                (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
+                (xa-be-a64-tramp-core-ir))))
+    (xa-append-fast core
+      (xa-append-fast (xa-be-a64-tramp-try-ir-opts-ext ffi-p otel-p)
+        (xa-be-a64-tramp-sb-ir-opts-cpu t t t)))))
 ;; Return AArch64 runtime trampolines without Linux `_start`, omitting unused SHA-256, CRC32C, and CPU-detect leaves.
 (def- xa-obj-a64-rt-tramps-opts (strip-clone-p ffi-p shani-p crc32c-p cpu-det-p)
   (let ((core (if strip-clone-p
@@ -737,31 +748,31 @@
            (next (if emit-p (xa-asm acc (label orig) (jmp alt)) acc))
            (seen1 (if emit-p (xa-sb-put orig t seen) seen)))
       (xa-obj-x64-compact-stubs-live (cdr alts) rt-fns ref-m seen1 next))))
-;; True when any `(impl ...)` arm in `arms` names `"static"` (differs between static ELF and Linux .o).
-(def- xa-obj-x64-impl-static-arm-p (arms)
+;; True when `(impl ...)` arm list contains a `(static ...)` or (when `otel-p`) `(otel ...)` arm.
+(def- xa-obj-x64-impl-dyn-arm-p (arms otel-p)
   (cond
     ((null arms) nil)
-    ((and (pairp (car arms)) (eq (car (car arms)) 'static))
+    ((and (pairp (car arms)) (or (eq (car (car arms)) 'static) (and otel-p (eq (car (car arms)) 'otel))))
      t)
-    (t (xa-obj-x64-impl-static-arm-p (cdr arms)))))
-;; True when raw routine S-expression stack `stk` contains any `(impl ... (static ...))` arm.
-(def- xa-obj-x64-has-static-impl-p (stk)
+    (t (xa-obj-x64-impl-dyn-arm-p (cdr arms) otel-p))))
+;; True when raw routine S-expression stack `stk` contains any `(impl ...)` arm that differs from preassembled templates.
+(def- xa-obj-x64-has-dyn-impl-p (stk otel-p)
   (if (null stk)
     nil
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((not (pairp x)) (xa-obj-x64-has-static-impl-p rem))
-        ((and (eq (car x) 'impl) (xa-obj-x64-impl-static-arm-p (cdr x)))
+        ((not (pairp x)) (xa-obj-x64-has-dyn-impl-p rem otel-p))
+        ((and (eq (car x) 'impl) (xa-obj-x64-impl-dyn-arm-p (cdr x) otel-p))
          t)
-        (t (xa-obj-x64-has-static-impl-p (cons (car x) (cons (cdr x) rem))))))))
-;; Partition shaken raw routines into template-linkable start offsets (no `(static ...)` impl arm) and live forms.
+        (t (xa-obj-x64-has-dyn-impl-p (cons (car x) (cons (cdr x) rem)) otel-p))))))
+;; Partition shaken raw routines into template-linkable start offsets (no dynamic impl arm) and live forms.
 (def- xa-obj-x64-split-tmpl-rforms (rforms tmpl cmod kept-m tmpl-rev live-rev)
   (if (null rforms)
     (list kept-m (reverse tmpl-rev) (reverse live-rev))
     (let* ((f (car rforms))
            (nm (xa-air-rt-routine-name f))
            (km1 (xa-sb-put nm t kept-m))
-           (st (if (xa-obj-x64-has-static-impl-p (list f)) nil (xa-air-m4b-tmpl-find tmpl nm cmod))))
+           (st (if (xa-obj-x64-has-dyn-impl-p (list f) (xa-cmod-otel-p cmod)) nil (xa-air-m4b-tmpl-find tmpl nm cmod))))
       (if (not (null st))
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 (cons st tmpl-rev) live-rev)
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 tmpl-rev (cons f live-rev))))))
@@ -1369,7 +1380,7 @@
          (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
                   (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
          (cmod2 (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod2 "aarch64") cmod2))
-         (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p tgt-desc fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
+         (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
                      (lib-p nil)
@@ -1403,10 +1414,10 @@
                             (xa-obj-a64-darwin-main-roots apple-p lib-p
                               (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
-         (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
+         (tgt-desc1 (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0))) (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc1))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
          (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts)))
-         (raw (xa-air-rt-shaken-raw-from-refs-opts tgt-desc u-refs0 extra-roots link-mode nil))
+         (raw (xa-air-rt-shaken-raw-from-refs-opts tgt-desc1 u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw))
          (rt-rforms0 (nth 1 raw))
          (rt-sigs (nth 2 raw))
@@ -1417,7 +1428,7 @@
          (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
          ;; Apple and Android start runtime threads with pthread_create through the machine-level trampoline.
          (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p tgt-desc)) rt-rforms0 rt-names-m))
-         (rr (xa-obj-a64-compile-rt-rforms (car pswap) tgt-desc rt-sigs rt-lbl-map rt-dm cmod2p ra-tgt
+         (rr (xa-obj-a64-compile-rt-rforms (car pswap) tgt-desc1 rt-sigs rt-lbl-map rt-dm cmod2p ra-tgt
                (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod2p)))))
          (cmod3 (car rr))
          (rt-irs (cdr rr))

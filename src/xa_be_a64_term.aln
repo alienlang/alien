@@ -1281,9 +1281,11 @@
                  (xa-be-a64-restore-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr))))
          (st1 (if (xa-cmod-otel-p (nth 2 st1a))
                 (->> st1a
-                  (xa-be-a64-emit '(stp-pre 0 1 31 -4)) (xa-be-a64-emit '(stp-off 2 3 31 2))
-                  (xa-be-a64-emit '(bl "rt_otel_catch_unwind"))
-                  (xa-be-a64-emit '(ldp-off 2 3 31 2)) (xa-be-a64-emit '(ldp-post 0 1 31 4)))
+                  (xa-be-a64-emit '(stp-pre 0 1 31 -8)) (xa-be-a64-emit '(stp-off 2 3 31 2))
+                  (xa-be-a64-emit '(stp-off 4 5 31 4)) (xa-be-a64-emit '(stp-off 6 7 31 6))
+                  (xa-be-a64-emit '(mov-rr 0 28)) (xa-be-a64-emit '(mov-rr 1 9)) (xa-be-a64-emit '(bl "rt_otel_catch_unwind"))
+                  (xa-be-a64-emit '(ldp-off 6 7 31 6)) (xa-be-a64-emit '(ldp-off 4 5 31 4))
+                  (xa-be-a64-emit '(ldp-off 2 3 31 2)) (xa-be-a64-emit '(ldp-post 0 1 31 8)))
                 st1a)))
     (cond
       ((fx= np 0) (xa-be-a64-emit (list 'str-x 31 28 224) st1))

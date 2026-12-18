@@ -2478,7 +2478,7 @@
 (def xa-be-wasm-mc-nogrow (mc) (let ((g (get mc "nogrow"))) (if (null g) (map) g)))
 ;; True for synthetic/external Wasm runtime helpers guaranteed neither to grow linear memory nor to resync `$memlim*`.
 (def- xa-be-wasm-rt-nogrow-p (nm)
-  (xa-set-has nm " rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_oob_trap rt_wasm_stack_trap rt_wasm_bad_try_trap rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_hash_seed rt_wasm_byte_tab rt_wasm_gc_wsz "))
+  (xa-set-has nm " rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_oob_trap rt_wasm_stack_trap rt_wasm_bad_try_trap rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_hash_seed rt_wasm_byte_tab rt_wasm_gc_wsz "))
 ;; Classify one direct call/tailcall for `xa-be-wasm-nogrow-set`, scanning known runtime bodies instead of trusting `nogc`.
 (def- xa-be-wasm-grow-call (nm known gr cs)
   (cond ((not (stringp nm)) (cons t cs)) ((not (null (get known nm))) (cons gr (cons nm cs)))

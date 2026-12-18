@@ -486,7 +486,7 @@
   (xa-append-fast (xa-be-a64-tramp-try-ir-a)
     (xa-append-fast (if ffi-p '((add-i12 16 28 17) (ldr-x 16 16 432) (stur-x 16 29 -248)) nil)
       (xa-append-fast
-        (if otel-p '((sub-i 31 31 16) (add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 31 72) (ldr-x 16 17 3640) (str-x 16 31 80)) nil)
+        (if otel-p '((sub-i 31 31 16) (add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 31 72) (ldr-x 16 17 3640) (str-x 16 31 80) (add-i12 17 28 15)) nil)
         (xa-append-fast (xa-be-a64-tramp-try-ir-b)
           (xa-append-fast (if ffi-p (xa-be-a64-tramp-try-ffi-unwind) nil)
             (xa-append-fast

@@ -1087,14 +1087,12 @@
     ((equal opstr "h.catch.enter")
      (xa-be-x64-emit-catch-enter args (vec-ref ctx 6) (vec-ref ctx 7) st))
     ((equal opstr "h.catch.exit")
-     (let ((st1 (->> st
-                  (xa-be-x64-emit (list 70 11 208))
-                  (xa-be-x64-emit (list 2 10 11 0))
-                  (xa-be-x64-emit (list 71 208 10)))))
-       (if (xa-cmod-otel-p (nth 2 st1))
-         (->> st1 (xa-be-x64-emit (list 1 7 11)) (xa-be-x64-emit (list 9 "rt_otel_catch_exit"))
-           (xa-be-x64-emit (list 163 7 7)) (xa-be-x64-emit (list 163 10 10)) (xa-be-x64-emit (list 163 11 11)))
-         (->> st1 (xa-be-x64-emit (list 163 10 10)) (xa-be-x64-emit (list 163 11 11))))))
+     (->> st
+       (xa-be-x64-emit (list 70 11 208))
+       (xa-be-x64-emit (list 2 10 11 0))
+       (xa-be-x64-emit (list 71 208 10))
+       (xa-be-x64-emit (list 163 10 10))
+       (xa-be-x64-emit (list 163 11 11))))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 
