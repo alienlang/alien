@@ -1395,10 +1395,19 @@
       (xa-rev-prepend g2 (xa-append-fast (cons (list 0 l-slow) (cdr slow0)) clones))
       (error (cat "xa-ffi-cstr-emit-tramp: general trampoline must start at its C symbol: " c-sym)))))
 
+;; Dispatch x86-64 `--lib` leaf trampoline with optional unified-clone representation tags: returns
+;; `(cons ir (cons t tags))` for a unified leaf clone, `(cons ir nil)` for zc/borrowed-cstr leaf, or nil.
+(def xa-ffi-cstr-leaf-or-scalar-tags (d flbl fn-lbl-map idx td)
+  (let ((s (xa-be-x64-leaf-tramp-try-tags d flbl idx td)))
+    (if (not (null s))
+      s
+      (let ((c (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td)))
+        (if (null c) nil (cons c nil))))))
+
 ;; Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
 (def xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
-  (let ((s (xa-be-x64-leaf-tramp-try d flbl idx td)))
-    (if (not (null s)) s (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))))
+  (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td)))
+    (if (null r) nil (car r))))
 
 ;; Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 (def- xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
