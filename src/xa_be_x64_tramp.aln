@@ -1021,11 +1021,19 @@
 
 ;; Shared outlined SysV fast & reentrant catch helpers `__xa_x64_tramp_sysv_catch_f` / `_catch_r`
 ;; (`rdi=&rbp[base-off]`, `rax=err_val`, returns `r10=outer_rsp`).
-(def- xa-be-x64-tramp-sh-catch (tc-r15-p acc)
+(def- xa-be-x64-tramp-sh-catch (tc-r15-p otel-p acc)
   (let* ((af0 (->> acc (cons '(0 "__xa_x64_tramp_sysv_catch_f")) (xa-be-x64-tramp-emit-const "18 7;4 3 7;4 14 7")))
          (af1 (if tc-r15-p af0 (cons '(4 15 7) af0)))
-         (af (->> af1
-               (xa-be-x64-tramp-emit-const "1 7 0;9 rt_ffi_set_last_err_val;163 7 7;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;150 216 0;150 320 3;70 11 73808;71 504 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120;2 11 10 144;71 73904 11")
+         (af2 (->> af1
+                (xa-be-x64-tramp-emit-const "1 7 0;9 rt_ffi_set_last_err_val;163 7 7;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind")))
+         (af3 (if otel-p
+                (xa-be-x64-tramp-emit-const
+                  (if tc-r15-p "1 7 15;1 6 7;163 2 2;163 1 1;4 8 1;9 rt_otel_unwind_to_depth"
+                    "70 7 0;1 6 7;163 2 2;163 1 1;4 8 1;9 rt_otel_unwind_to_depth")
+                  af2)
+                af2))
+         (af (->> af3
+               (xa-be-x64-tramp-emit-const "150 208 0;150 63392 0;150 200 0;150 224 0;150 216 0;150 320 3;70 11 73808;71 504 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120;2 11 10 144;71 73904 11")
                (cons '(21))))
          (ar0 (->> af (cons '(0 "__xa_x64_tramp_sysv_catch_r")) (xa-be-x64-tramp-emit-const "18 7;4 3 7;4 14 7")))
          (ar1 (if tc-r15-p ar0 (cons '(4 15 7) ar0))))
@@ -1036,7 +1044,7 @@
       (cons '(21)))))
 
 ;; Emit once-per-object shared SysV export-c TC save/restore, entry/exit/catch, and `gs:` restore helpers.
-(def xa-be-x64-tramp-shared-helpers (tc-r15-p)
+(def xa-be-x64-tramp-shared-helpers-ext (tc-r15-p otel-p)
   (let* ((tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (a1 (xa-be-x64-tramp-save-tc-ptr tc-offs 0 '((0 "__xa_x64_tramp_tc_save"))))
          (a2 (xa-be-x64-tramp-rest-tc-ptr tc-offs 0 (cons '(0 "__xa_x64_tramp_tc_rest") a1))))
@@ -1046,8 +1054,12 @@
           (cons '(0 "__xa_x64_tramp_gs_rest") a2)))
       (xa-be-x64-tramp-sh-entry tc-r15-p)
       (xa-be-x64-tramp-sh-exit tc-r15-p)
-      (xa-be-x64-tramp-sh-catch tc-r15-p)
+      (xa-be-x64-tramp-sh-catch tc-r15-p otel-p)
       reverse)))
+
+;; Emit once-per-object shared SysV export-c helpers (defaulting `--no-otel`).
+(def xa-be-x64-tramp-shared-helpers (tc-r15-p)
+  (xa-be-x64-tramp-shared-helpers-ext tc-r15-p nil))
 
 ;; Emit inline or outlined 15-slot TC save onto reversed IR accumulator `acc`.
 (def- xa-be-x64-tramp-save-tc-opt (tc-offs base-off out-p acc)

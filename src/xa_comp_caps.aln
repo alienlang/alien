@@ -603,6 +603,7 @@
         (97 (if (equal hn "apply") 3 nil))
         (102 (if (equal hn "funcall") 3 nil))
         (109 (if (equal hn "map-fold") 3 nil))
+        (111 (if (equal hn "otel-spawn-child") 0 nil))
         (112 (cond ((equal hn "pmap") 2) ((equal hn "pmap-vec") 4) ((equal hn "pfold") 5) (t nil)))
         (115 (if (equal hn "spawn") 0 nil))
         (120 (if (equal hn "xa-try") 1 nil))

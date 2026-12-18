@@ -739,7 +739,7 @@
                        (xa-obj-a64-collect-ref-lbls init-ir)
                        (xa-be-a64-collect-udata-lbls udata))))
          (bclo-refs-f (cond
-                        (uses-jit-p (map-keys bclo-tbl))
+                        (uses-jit-p (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p modf)))
                         (raw-p
                          (xa-be-a64-merge-bclos bclo-refs0
                            (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys rt-refs0) bclo-tbl nil)
@@ -820,7 +820,10 @@
 (def- xa-be-a64-elf-rt-plan-ext (uses-jit-p refs u-all roots bclo-refs cmod cli-main-p daemon-p)
   (if uses-jit-p
     (xa-air-rt-full-raw-and-lbl-map-for "aarch64")
-    (let* ((extra-roots (if cli-main-p roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t)))
+    (let* ((extra-roots0 (if cli-main-p roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t)))
+           (extra-roots (if (xa-cmod-otel-p cmod)
+                          (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind") extra-roots0)
+                          extra-roots0))
            (all-zero-p (and (not cli-main-p) (xa-air-m4b-exports-all-zero-p cmod)))
            (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod)))
            (alts (xa-air-rt-compact-elf-alts-ext refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p))
@@ -1854,9 +1857,11 @@
       (xa-rev-prepend '((ldp-post 29 30 31 4) (ret))))))
 
 ;; Shared `-O1`/`-O2` nogc fast & reentrant catch helpers `__xa_a64_tramp_catch_f` and `__xa_a64_tramp_catch_r`.
-(def- xa-be-a64-tramp-sh-catch-o2 (acc)
+(def- xa-be-a64-tramp-sh-catch-o2 (otel-p acc)
   (->> acc
-    (xa-rev-prepend '((lbl "__xa_a64_tramp_catch_f") (stp-pre 29 30 31 -4) (str-x 9 31 16) (movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0) (bl "rt_ffi_set_last_err_val") (ldr-x 9 31 16) (ldr-x 0 9 80) (movz 1 1 0) (bl "rt_arena_unwind_to_depth") (movz 0 0 0) (bl "rt_ffi_cleanup_unwind") (ldr-x 9 31 16)))
+    (xa-rev-prepend '((lbl "__xa_a64_tramp_catch_f") (stp-pre 29 30 31 -4) (str-x 9 31 16) (movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0) (bl "rt_ffi_set_last_err_val") (ldr-x 9 31 16) (ldr-x 0 9 80) (movz 1 1 0) (bl "rt_arena_unwind_to_depth") (movz 0 0 0) (bl "rt_ffi_cleanup_unwind")))
+    (xa-rev-prepend (if otel-p '((mov-rr 0 28) (mov-rr 1 28) (movz 2 0 0) (movz 3 0 0) (movz 4 1 0) (bl "rt_otel_unwind_to_depth")) nil))
+    (cons '(ldr-x 9 31 16))
     (xa-be-a64-emit-store-off-onto 'x 31 28 208 17)
     (xa-be-a64-emit-store-off-onto 'x 31 28 63392 17)
     (xa-be-a64-emit-store-off-onto 'x 31 28 200 17)
@@ -1884,7 +1889,7 @@
     (->> (xa-be-a64-tramp-rest-tc-x9 specs '((lbl "__xa_a64_tramp_tc_rest")))
       (xa-be-a64-tramp-sh-entry-o2 specs lib-p tgt-desc lse-p)
       (xa-be-a64-tramp-sh-exit-o2 lib-p lse-p)
-      xa-be-a64-tramp-sh-catch-o2
+      (xa-be-a64-tramp-sh-catch-o2 (xa-air-rt-target-otel-p tgt-desc))
       reverse)))
 
 ;; Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

@@ -1276,9 +1276,15 @@
                         (xa-be-a64-root-reg-offs (xa-be-a64-fr-saved-roots fr) 0 nil)
                         (xa-be-a64-fr-saved-raw-offs fr))
                       (xa-be-a64-fr-saved-rawsave fr)))
-         (st1 (->> st
-                (xa-be-a64-restore-raw-pairs 'x gpr-pairs)
-                (xa-be-a64-restore-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr)))))
+         (st1a (->> st
+                 (xa-be-a64-restore-raw-pairs 'x gpr-pairs)
+                 (xa-be-a64-restore-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr))))
+         (st1 (if (xa-cmod-otel-p (nth 2 st1a))
+                (->> st1a
+                  (xa-be-a64-emit '(stp-pre 0 1 31 -4)) (xa-be-a64-emit '(stp-off 2 3 31 2))
+                  (xa-be-a64-emit '(bl "rt_otel_catch_unwind"))
+                  (xa-be-a64-emit '(ldp-off 2 3 31 2)) (xa-be-a64-emit '(ldp-post 0 1 31 4)))
+                st1a)))
     (cond
       ((fx= np 0) (xa-be-a64-emit (list 'str-x 31 28 224) st1))
       ((fx= np 1)
