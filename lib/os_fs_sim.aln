@@ -136,7 +136,7 @@
       (t
        (let* ((rem (fx- usable b0))
               (eb-c (if (fx> eb rem) rem eb)))
-         (os-fs-sim-splice-pages ps usable b0 (s/repeat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)) eb-c) b4k)))))
+         (os-fs-sim-splice-pages ps usable b0 (os-fs-fill-byte 255 eb-c) b4k)))))
 
   ;; Return true iff every byte in [off..end) (clamped to [0..usable]) is 0xFF (absent pages resolve in O(1)).
   (def os-fs-sim-blank-p ((ps (map i64 str)) (usable i64) (off i64) (end i64)) -> bool
@@ -161,11 +161,15 @@
       (cons a b)
       (split-pis (cdr xs) b (cons (car xs) a))))
 
+  ;; Prepend reversed prefix xs onto tail in O(1) stack.
+  (def- rev-append-i64 ((xs (list i64)) (tail (list i64))) -> (list i64)
+    (if (null xs) tail (rev-append-i64 (cdr xs) (cons (car xs) tail))))
+
   ;; Merge two sorted ascending lists of page indices (tail-recursive).
   (def- merge-pis ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (rev-append-i64 acc b))
+      ((null b) (rev-append-i64 acc a))
       ((fx<= (car a) (car b)) (merge-pis (cdr a) b (cons (car a) acc)))
       (t (merge-pis a (cdr b) (cons (car b) acc)))))
 
@@ -274,7 +278,7 @@
       ((fx<= cnt 0) off)
       ((fx> (fx+ off 2) end) -1)
       (t
-       (let ((nxt (fx+ (fx+ off 2) (fxor (at pl off) (fxshl (at pl (fx+ off 1)) 8)))))
+       (let ((nxt (fx+ (fx+ off 2) (bytes-u16-at pl off))))
          (if (fx> nxt end) -1 (skip-wire-strs pl nxt end (fx- cnt 1)))))))
 
   ;; Shared zero-alloc 2:COMMIT inline-blob scanner for os_fs_log:
@@ -300,7 +304,7 @@
                    ((fx= hi 0) (os-fs-sim-walk-commit-inlines pl (fx+ o1 1) end (fx- cnt 1) rec-off dst n))
                    ((or (not (fx= hi 1)) (fx> (fx+ o1 3) end)) (vec nil dst n))
                    (t
-                    (let* ((ilen (fxor (at pl (fx+ o1 1)) (fxshl (at pl (fx+ o1 2)) 8)))
+                    (let* ((ilen (bytes-u16-at pl (fx+ o1 1)))
                            (i0 (fx+ o1 3))
                            (nxt (fx+ i0 ilen)))
                       (if (fx> nxt end)

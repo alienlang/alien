@@ -3,25 +3,25 @@
 ;;; and ADRS v1 row checkpoints (carrying embedded ADSC v1 schema and strictly ascending table/primary-key ordering).
 ;;; Pure (--caps none --strict-types); zero generic (str x) calls; 100% tail-recursive; byte-for-byte canonical.
 (module db_mobile.codec
-  (export ADSC-VERSION ADMW-VERSION ADMM-VERSION ADRS-VERSION
+  (export
     CodecErr CodecBadArg CodecSchemaErr CodecBadPayload codec-err-msg codec-err-code
     WriteOp OpPut OpDel
     AdscPayload make-adscpayload adscpayload-schema-version adscpayload-tables adscpayload-schema-fp
-    AdmmPayload make-admmpayload admmpayload-rebuild-flag admmpayload-target-tid admmpayload-schema-bytes
+    AdmmPayload admmpayload-rebuild-flag admmpayload-target-tid admmpayload-schema-bytes
     admmpayload-schema
     AdrsTableRows make-adrstablerows adrstablerows-tid adrstablerows-rows
-    AdrsPayload make-adrspayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
+    AdrsPayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
     u60-to-dec add-u60 mul-u60 sort-i64 adsm-v2-chunks-valid-p
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
-    admw-encode admw-encode-validated admw-decode adml-write-frame-encode adml-write-frame-parts
+    admw-encode admw-decode adml-write-frame-encode adml-write-frame-parts
     admm-encode admm-decode
     adrs-encode adrs-decode
     mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
-    fast-validate-row-enc-bytes chunks-from-map chunks-from-map-charged
-    CHUNK-PACK-MIN-ROWS CHUNK-VEC-BYTES PACKED-CHUNK-FIXED-BYTES packed-chunk-bytes row-mv-wire-size
-    PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv put-packed-chunk
-    flush-dirty-chunks apply-delta-batch
+    fast-validate-row-enc-bytes
+    CHUNK-VEC-BYTES packed-chunk-bytes row-mv-wire-size
+    PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv
+    flush-dirty-chunks
     delta-lookup delta-has materialize-delta-map split-map-to-chunks-charged
     open-cid-mut! count-cid-live flush-open-cid finalize-chunk-packs count-chunks-rows)
 
@@ -31,16 +31,16 @@
   (import db_mobile.validate :as val)
 
   ;; Complete stored schema payload format version (ADSC v1).
-  (def ADSC-VERSION () -> i64 1)
+  (def- ADSC-VERSION () -> i64 1)
 
   ;; Write-batch frame payload format version (ADMW v1).
-  (def ADMW-VERSION () -> i64 1)
+  (def- ADMW-VERSION () -> i64 1)
 
   ;; Migrate frame payload format version (ADMM v1).
-  (def ADMM-VERSION () -> i64 1)
+  (def- ADMM-VERSION () -> i64 1)
 
   ;; Row-checkpoint segment payload format version (ADRS v1).
-  (def ADRS-VERSION () -> i64 1)
+  (def- ADRS-VERSION () -> i64 1)
 
   ;; Typed codec errors with constant messages and stable integer codes (1..3).
   (data CodecErr
@@ -206,14 +206,12 @@
   (def- push-u16-str! ((sb !strbuf) (s str)) -> !strbuf
     (strbuf-push-str! (push-u16! sb (len s)) s))
 
-  ;; Read u16-prefixed string from raw[off..end); returns (values s next-off ok?).
-  (def- read-u16-str ((raw str) (off i64) (end i64)) -> (values str i64 bool)
+  ;; Read u16-prefixed string from raw[off..end); returns (s . next-off) or nil (zero _rmv).
+  (def- read-u16-str ((raw str) (off i64) (end i64)) -> (? (pair str i64))
     (if (fx> (fx+ off 2) end)
-      (values "" off nil)
+      nil
       (let ((n (u16-at raw off)) (p (fx+ off 2)))
-        (if (fx> n (fx- end p))
-          (values "" off nil)
-          (values (sub raw p (fx+ p n)) (fx+ p n) t)))))
+        (if (fx> n (fx- end p)) nil (cons (sub raw p (fx+ p n)) (fx+ p n))))))
 
   ;; Push one canonical DbVal into sb (0=Null, 1=Int, 2=Real, 3=Bool, 4=Text, 5=Bytes).
   (def- push-dbval! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
@@ -229,78 +227,48 @@
   (def- push-vals! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-vals! (push-dbval! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
-  ;; Decode one canonical DbVal from raw[off..end); rejects NaN, Inf, AND non-canonical -0.0 bytes so decode/encode
-  ;; round-trips byte-for-byte. Returns (values val next-off ok?).
-  (def- dec-dbval ((raw str) (off i64) (end i64)) -> (values dbt/DbVal i64 bool)
+  ;; Decode one canonical DbVal from raw[off..end); rejects NaN, Inf, AND non-canonical -0.0 bytes; returns (val . next) or nil.
+  (def- dec-dbval ((raw str) (off i64) (end i64)) -> (? (pair dbt/DbVal i64))
     (if (fx>= off end)
-      (values (dbt/DbNull) off nil)
+      nil
       (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
         (cond
-          ((fx= tag 0) (values (dbt/DbNull) p t))
+          ((fx= tag 0) (cons (dbt/DbNull) p))
           ((fx= tag 1)
            (if (fx> (fx+ p 8) end)
-             (values (dbt/DbNull) p nil)
+             nil
              (bind (n ok) (read-i61 raw p)
-               (if ok (values (dbt/DbInt n) (fx+ p 8) t) (values (dbt/DbNull) p nil)))))
+               (if ok (cons (dbt/DbInt n) (fx+ p 8)) nil))))
           ((fx= tag 2)
            (if (fx> (fx+ p 8) end)
-             (values (dbt/DbNull) p nil)
+             nil
              (let ((lo (bytes-u32-at raw p)) (hi (bytes-u32-at raw (fx+ p 4))))
-               (cond
-                 ;; Reject NaN/Inf (exponent all-1s) and non-canonical -0.0 (hi=0x80000000, lo=0).
-                 ((fx= (fxand hi 2146435072) 2146435072) (values (dbt/DbNull) p nil))
-                 ((and (fx= hi 2147483648) (fx= lo 0)) (values (dbt/DbNull) p nil))
-                 (t (values (dbt/DbReal (bytes-f64-at raw p)) (fx+ p 8) t))))))
+               (if (or (fx= (fxand hi 2146435072) 2146435072) (and (fx= hi 2147483648) (fx= lo 0)))
+                 nil
+                 (cons (dbt/DbReal (bytes-f64-at raw p)) (fx+ p 8))))))
           ((fx= tag 3)
            (if (fx>= p end)
-             (values (dbt/DbNull) p nil)
+             nil
              (let ((b (char-code-at raw p)))
-               (cond
-                 ((fx= b 0) (values (dbt/DbBool nil) (fx+ p 1) t))
-                 ((fx= b 1) (values (dbt/DbBool t) (fx+ p 1) t))
-                 (t (values (dbt/DbNull) p nil))))))
+               (if (fx> b 1) nil (cons (dbt/DbBool (fx= b 1)) (fx+ p 1))))))
           ((or (fx= tag 4) (fx= tag 5))
            (if (fx> (fx+ p 4) end)
-             (values (dbt/DbNull) p nil)
+             nil
              (let ((blen (bytes-u32-at raw p)) (s0 (fx+ p 4)))
                (if (or (fx> blen (val/MAX-ROW-BYTES)) (fx> blen (fx- end s0)))
-                 (values (dbt/DbNull) p nil)
+                 nil
                  (let ((s (sub raw s0 (fx+ s0 blen))))
                    (if (fx= tag 4)
                      (let ((j (bytes-find-non-ascii s 0)))
                        (if (or (fx>= j blen) (sl/dbm-utf8-range-p s j blen))
-                         (values (dbt/DbText s) (fx+ s0 blen) t)
-                         (values (dbt/DbNull) p nil)))
-                     (values (dbt/DbBytes s) (fx+ s0 blen) t)))))))
-          (t (values (dbt/DbNull) off nil))))))
+                         (cons (dbt/DbText s) (fx+ s0 blen))
+                         nil))
+                     (cons (dbt/DbBytes s) (fx+ s0 blen))))))))
+          (t nil)))))
 
-  ;; Push canonical row values payload (u16 column count + canonical DbVals) into sb,
-  ;; with a zero-dispatch fast path for 3-column (Int, Int, Text) and (Int, Text, Int) rows.
+  ;; Push canonical row values payload (u16 column count + canonical DbVals) into sb.
   (def push-row-vals! ((sb !strbuf) (vs (vec dbt/DbVal))) -> !strbuf
-    (let* ((nc (vec-len vs))
-           ((sb0 !strbuf) (push-u16! sb nc)))
-      (if (fx= nc 3)
-        (match (vec-ref vs 0)
-          ((dbt/DbInt v0)
-           (match (vec-ref vs 1)
-             ((dbt/DbInt v1)
-              (match (vec-ref vs 2)
-                ((dbt/DbText v2)
-                 (let* (((s2 !strbuf) (push-i61! (strbuf-push-byte! sb0 1) v0))
-                        ((s3 !strbuf) (push-i61! (strbuf-push-byte! s2 1) v1))
-                        ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s3 4) (len v2))))
-                   (strbuf-push-str! s4 v2)))
-                (_ (push-vals! sb0 vs 0 3))))
-             ((dbt/DbText v1)
-              (match (vec-ref vs 2)
-                ((dbt/DbInt v2)
-                 (let* (((s2 !strbuf) (push-i61! (strbuf-push-byte! sb0 1) v0))
-                        ((s3 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! s2 4) (len v1)) v1)))
-                   (push-i61! (strbuf-push-byte! s3 1) v2)))
-                (_ (push-vals! sb0 vs 0 3))))
-             (_ (push-vals! sb0 vs 0 3))))
-          (_ (push-vals! sb0 vs 0 3)))
-        (push-vals! sb0 vs 0 nc))))
+    (let ((nc (vec-len vs))) (push-vals! (push-u16! sb nc) vs 0 nc)))
 
   ;; Decode canonical row values payload (u16 column count + canonical DbVals) from raw[off..end) with exact end check.
   (def dec-row-vals ((raw str) (off i64) (end i64)) -> (res/Result (vec dbt/DbVal) CodecErr)
@@ -309,20 +277,18 @@
       (let ((nc (u16-at raw off)))
         (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
           (res/Err (CodecBadPayload))
-          (match (dec-vals-loop raw (fx+ off 2) end 0 nc (vec-make nc (dbt/DbNull)))
-            ((res/Err e) (res/Err e))
-            ((res/Ok pr)
-             (if (fx= (cdr pr) end) (res/Ok (car pr)) (res/Err (CodecBadPayload)))))))))
+          (let ((pr (dec-vals-loop raw (fx+ off 2) end 0 nc (vec-make nc (dbt/DbNull)))))
+            (if (or (null pr) (not (fx= (cdr pr) end)))
+              (res/Err (CodecBadPayload))
+              (res/Ok (car pr))))))))
 
-  ;; Decode ncols DbVals into a fresh vector (100% tail-recursive).
+  ;; Decode ncols DbVals into a fresh vector; returns (vec . next-off) or nil on error (100% tail-recursive).
   (def- dec-vals-loop ((raw str) (off i64) (end i64) (i i64) (ncols i64) (out (!vec dbt/DbVal)))
-      -> (res/Result (pair (vec dbt/DbVal) i64) CodecErr)
+      -> (? (pair (vec dbt/DbVal) i64))
     (if (fx>= i ncols)
-      (res/Ok (cons out off))
-      (bind (v nxt ok) (dec-dbval raw off end)
-        (if (not ok)
-          (res/Err (CodecBadPayload))
-          (dec-vals-loop raw nxt end (fx+ i 1) ncols (vec-set out i v))))))
+      (cons out off)
+      (let ((pr (dec-dbval raw off end)))
+        (if (null pr) nil (dec-vals-loop raw (cdr pr) end (fx+ i 1) ncols (vec-set out i (car pr)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADSC v1 Complete Stored Schema Codec (Synced + Local Tables, Sorted by ID)
@@ -338,40 +304,32 @@
       ((val/ColBytes) 4)
       (_ -1)))
 
-  ;; Map canonical byte tag (0..4) back to ColDef symbol type; returns (values sym ok?).
-  (def- tag-to-col-type ((tag i64)) -> (values sym bool)
+  ;; Map canonical byte tag (0..4) back to ColDef symbol type, or nil if invalid.
+  (def- tag-to-col-type ((tag i64)) -> (? sym)
     (cond
-      ((fx= tag 0) (values 'i64 t))
-      ((fx= tag 1) (values 'f64 t))
-      ((fx= tag 2) (values 'bool t))
-      ((fx= tag 3) (values 'str t))
-      ((fx= tag 4) (values 'bytes t))
-      (t (values 'i64 nil))))
+      ((fx= tag 0) 'i64) ((fx= tag 1) 'f64) ((fx= tag 2) 'bool)
+      ((fx= tag 3) 'str) ((fx= tag 4) 'bytes) (t nil)))
 
   ;; Map SyncGran to canonical byte tag (0..2).
   (def- gran-tag ((g val/SyncGran)) -> i64
     (match g ((val/SyncLocal) 0) ((val/SyncCell) 1) ((val/SyncRow) 2)))
 
-  ;; Map canonical byte tag (0..2) back to (values SyncGran sync-mode-sym ok?).
-  (def- tag-to-gran ((tag i64)) -> (values val/SyncGran sym bool)
+  ;; Map canonical byte tag (0..2) back to (SyncGran . sync-mode-sym), or nil if invalid.
+  (def- tag-to-gran ((tag i64)) -> (? (pair val/SyncGran sym))
     (cond
-      ((fx= tag 0) (values (val/SyncLocal) 'local t))
-      ((fx= tag 1) (values (val/SyncCell) 'cell t))
-      ((fx= tag 2) (values (val/SyncRow) 'row t))
-      (t (values (val/SyncLocal) 'local nil))))
-
-  ;; Prepend rev in reverse onto tail for MobileTable list (100% tail-recursive).
-  (def- rev-onto-mt ((rev (list val/MobileTable)) (tail (list val/MobileTable))) -> (list val/MobileTable)
-    (if (null rev) tail (rev-onto-mt (cdr rev) (cons (car rev) tail))))
+      ((fx= tag 0) (cons (val/SyncLocal) 'local))
+      ((fx= tag 1) (cons (val/SyncCell) 'cell))
+      ((fx= tag 2) (cons (val/SyncRow) 'row))
+      (t nil)))
 
   ;; Insert mt into ascending-by-table-id list rest (100% tail-recursive).
   (def- ins-mt ((mt val/MobileTable) (rest (list val/MobileTable)) (pref (list val/MobileTable)))
       -> (list val/MobileTable)
     (cond
-      ((null rest) (rev-onto-mt pref (list mt)))
+      ((null rest) (sl/dbm-rev-append pref (list mt)))
       ((fx<= (dbt/tableschema-id (val/mobiletable-schema mt))
              (dbt/tableschema-id (val/mobiletable-schema (car rest))))
-       (rev-onto-mt pref (cons mt rest)))
+       (sl/dbm-rev-append pref (cons mt rest)))
       (t (ins-mt mt (cdr rest) (cons (car rest) pref)))))
 
   ;; Sort MobileTables strictly ascending by table ID (100% tail-recursive).
@@ -458,118 +416,119 @@
   ;; Decoded column triple + next byte offset returned by dec-adsc-cols.
   (struct DecCols (cols (list dbt/ColDef)) (cids (vec i64)) (lims (vec val/ColLimit)) (next-off i64))
 
-  ;; Decode ncols columns from raw[off..end) (100% tail-recursive).
+  ;; Decode ncols columns from raw[off..end); returns DecCols or nil on error (100% tail-recursive).
   (def- dec-adsc-cols ((raw str) (off i64) (end i64) (i i64) (ncols i64) (cols (list dbt/ColDef))
-                       (cids (!vec i64)) (lims (!vec val/ColLimit))) -> (res/Result DecCols CodecErr)
+                       (cids (!vec i64)) (lims (!vec val/ColLimit))) -> (? DecCols)
     (cond
-      ((fx>= i ncols) (res/Ok (make-deccols (reverse cols) cids lims off)))
-      ((fx> (fx+ off 4) end) (sl/dbm-err (CodecBadPayload) raw))
+      ((fx>= i ncols) (make-deccols (reverse cols) cids lims off))
+      ((fx> (fx+ off 4) end) nil)
       (t
-       (let ((cid (bytes-u32-at raw off)))
-         (bind (nm p1 ok1) (read-u16-str raw (fx+ off 4) end)
-           (if (or (not ok1) (fx> (fx+ p1 3) end))
-             (sl/dbm-err (CodecBadPayload) raw)
-             (bind (ty ok2) (tag-to-col-type (char-code-at raw p1))
-               (let ((nb (char-code-at raw (fx+ p1 1)))
-                     (fl (char-code-at raw (fx+ p1 2)))
-                     (p2 (fx+ p1 3)))
-                 (if (or (not ok2) (and (not (fx= nb 0)) (not (fx= nb 1))) (fx> fl 3))
-                   (sl/dbm-err (CodecBadPayload) raw)
-                   (let ((hm (not (fx= (fxand fl 1) 0)))
-                         (hr (not (fx= (fxand fl 2) 0))))
-                     (if (and hm (fx> (fx+ p2 4) end))
-                       (sl/dbm-err (CodecBadPayload) raw)
-                       (let ((mb (if hm (bytes-u32-at raw p2) 0))
-                             (p3 (if hm (fx+ p2 4) p2)))
-                         (if (and hr (fx> (fx+ p3 16) end))
-                           (sl/dbm-err (CodecBadPayload) raw)
-                           (bind (mn okm) (if hr (read-i61 raw p3) (values 0 t))
-                             (bind (mx okx) (if hr (read-i61 raw (fx+ p3 8)) (values 0 t))
-                               (if (or (not okm) (not okx))
-                                 (sl/dbm-err (CodecBadPayload) raw)
-                                 (let ((p4 (if hr (fx+ p3 16) p3))
-                                       (cd (dbt/make-coldef nm ty (fx= nb 1) ""))
-                                       (cl (val/make-collimit hm mb hr mn mx)))
-                                   (dec-adsc-cols raw p4 end (fx+ i 1) ncols (cons cd cols)
-                                                  (vec-set cids i cid) (vec-set lims i cl)))))))))))))))))))
+       (let ((cid (bytes-u32-at raw off)) (rnm (read-u16-str raw (fx+ off 4) end)))
+         (if (or (null rnm) (fx> (fx+ (cdr rnm) 3) end))
+           nil
+           (let* ((nm (car rnm)) (p1 (cdr rnm))
+                  (ty (tag-to-col-type (char-code-at raw p1)))
+                  (nb (char-code-at raw (fx+ p1 1)))
+                  (fl (char-code-at raw (fx+ p1 2)))
+                  (p2 (fx+ p1 3)))
+             (if (or (null ty) (fx> nb 1) (fx> fl 3))
+               nil
+               (let ((hm (not (fx= (fxand fl 1) 0))) (hr (not (fx= (fxand fl 2) 0))))
+                 (if (and hm (fx> (fx+ p2 4) end))
+                   nil
+                   (let ((mb (if hm (bytes-u32-at raw p2) 0)) (p3 (if hm (fx+ p2 4) p2)))
+                     (if (and hr (fx> (fx+ p3 16) end))
+                       nil
+                       (bind (mn okm) (if hr (read-i61 raw p3) (values 0 t))
+                         (bind (mx okx) (if hr (read-i61 raw (fx+ p3 8)) (values 0 t))
+                           (if (or (not okm) (not okx))
+                             nil
+                             (dec-adsc-cols raw (if hr (fx+ p3 16) p3) end (fx+ i 1) ncols
+                                            (cons (dbt/make-coldef nm ty (fx= nb 1) "") cols)
+                                            (vec-set cids i cid)
+                                            (vec-set lims i (val/make-collimit hm mb hr mn mx)))))))))))))))))
 
-  ;; Decode nidx mobile indexes from raw[off..end) (100% tail-recursive).
+  ;; Decode nidx mobile indexes from raw[off..end); returns ((mis . ids) . next-off) or nil (100% tail-recursive).
   (def- dec-adsc-idxs ((raw str) (off i64) (end i64) (rem i64) (mis (list val/MobileIndex))
-                       (ids (list dbt/IndexDef)))
-      -> (res/Result (pair (pair (list val/MobileIndex) (list dbt/IndexDef)) i64) CodecErr)
+                       (ids (list dbt/IndexDef))) -> (? (pair (pair (list val/MobileIndex) (list dbt/IndexDef)) i64))
     (if (fx= rem 0)
-      (res/Ok (cons (cons (reverse mis) (reverse ids)) off))
-      (bind (nm p1 ok1) (read-u16-str raw off end)
-        (bind (col p2 ok2) (if ok1 (read-u16-str raw p1 end) (values "" p1 nil))
-          (if (or (not ok1) (not ok2) (fx> (fx+ p2 6) end))
-            (sl/dbm-err (CodecBadPayload) raw)
-            (let ((ord (char-code-at raw p2))
-                  (unq (char-code-at raw (fx+ p2 1)))
-                  (dv (bytes-u32-at raw (fx+ p2 2))))
-              (if (or (and (not (fx= ord 0)) (not (fx= ord 1))) (and (not (fx= unq 0)) (not (fx= unq 1))))
-                (sl/dbm-err (CodecBadPayload) raw)
-                (let* ((id (dbt/make-indexdef nm col (fx= ord 1)))
-                       (mi (val/make-mobileindex id (fx= unq 1) dv)))
-                  (dec-adsc-idxs raw (fx+ p2 6) end (fx- rem 1) (cons mi mis) (cons id ids))))))))))
+      (cons (cons (reverse mis) (reverse ids)) off)
+      (let* ((rnm (read-u16-str raw off end))
+             (rcol (if (null rnm) nil (read-u16-str raw (cdr rnm) end))))
+        (if (or (null rnm) (null rcol) (fx> (fx+ (cdr rcol) 6) end))
+          nil
+          (let* ((p2 (cdr rcol)) (ord (char-code-at raw p2)) (unq (char-code-at raw (fx+ p2 1)))
+                 (dv (bytes-u32-at raw (fx+ p2 2))))
+            (if (or (fx> ord 1) (fx> unq 1))
+              nil
+              (let* ((id (dbt/make-indexdef (car rnm) (car rcol) (fx= ord 1)))
+                     (mi (val/make-mobileindex id (fx= unq 1) dv)))
+                (dec-adsc-idxs raw (fx+ p2 6) end (fx- rem 1) (cons mi mis) (cons id ids)))))))))
 
-  ;; Decode ntables strictly ascending by tid from raw[off..end) (100% tail-recursive).
+  ;; Decode ntables strictly ascending by tid from raw[off..end); returns list or nil on error (100% tail-recursive).
   (def- dec-adsc-tables ((raw str) (off i64) (end i64) (rem i64) (prev-tid i64) (acc (list val/MobileTable)))
-      -> (res/Result (list val/MobileTable) CodecErr)
+      -> (? (list val/MobileTable))
     (cond
-      ((fx= rem 0) (if (fx= off end) (res/Ok (reverse acc)) (sl/dbm-err (CodecBadPayload) raw)))
-      ((fx> (fx+ off 4) end) (sl/dbm-err (CodecBadPayload) raw))
+      ((fx= rem 0) (if (fx= off end) (reverse acc) nil))
+      ((fx> (fx+ off 4) end) nil)
       (t (let ((tid (bytes-u32-at raw off)))
            (if (fx<= tid prev-tid)
-             (sl/dbm-err (CodecBadPayload) raw)
-             (bind (nm p1 ok1) (read-u16-str raw (fx+ off 4) end)
-               (if (or (not ok1) (fx> (fx+ p1 4) end))
-                 (sl/dbm-err (CodecBadPayload) raw)
-                 (let ((tver (bytes-u32-at raw p1)))
-                   (bind (pkc p2 ok2) (read-u16-str raw (fx+ p1 4) end)
-                     (if (or (not ok2) (fx>= p2 end))
-                       (sl/dbm-err (CodecBadPayload) raw)
-                       (bind (gr sm okg) (tag-to-gran (char-code-at raw p2))
-                         (let ((p3 (fx+ p2 1)))
-                           (if (or (not okg) (fx> (fx+ p3 4) end))
-                             (sl/dbm-err (CodecBadPayload) raw)
-                             (let ((ext (u16-at raw p3)) (nc (u16-at raw (fx+ p3 2))))
-                               (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
-                                 (sl/dbm-err (CodecBadPayload) raw)
-                                 (match (dec-adsc-cols raw (fx+ p3 4) end 0 nc nil (vec-make nc 0)
-                                                       (vec-make nc (val/col-limit-none)))
-                                   ((res/Err e) (sl/dbm-err e raw))
-                                   ((res/Ok cr)
-                                    (let ((p4 (deccols-next-off cr)) (cols (deccols-cols cr))
-                                          (cids (deccols-cids cr)) (lims (deccols-lims cr)))
-                                      (if (fx> (fx+ p4 2) end)
-                                        (sl/dbm-err (CodecBadPayload) raw)
-                                        (let ((ni (u16-at raw p4)))
-                                          (if (fx> ni (val/MAX-LOCAL-STRUCTS))
-                                            (sl/dbm-err (CodecBadPayload) raw)
-                                            (match (dec-adsc-idxs raw (fx+ p4 2) end ni nil nil)
-                                              ((res/Err e) (sl/dbm-err e raw))
-                                              ((res/Ok ir)
-                                               (let* ((mis (car (car ir))) (ids (cdr (car ir)))
-                                                      (sc (dbt/make-tableschema tid nm tver pkc cols ids sm))
-                                                      (mt (val/make-mobiletable sc cids lims gr mis ext)))
+             nil
+             (let ((rnm (read-u16-str raw (fx+ off 4) end)))
+               (if (or (null rnm) (fx> (fx+ (cdr rnm) 4) end))
+                 nil
+                 (let* ((nm (car rnm)) (p1 (cdr rnm)) (tver (bytes-u32-at raw p1))
+                        (rpk (read-u16-str raw (fx+ p1 4) end)))
+                   (if (or (null rpk) (fx>= (cdr rpk) end))
+                     nil
+                     (let* ((pkc (car rpk)) (p2 (cdr rpk))
+                            (gpr (tag-to-gran (char-code-at raw p2))) (p3 (fx+ p2 1)))
+                       (if (or (null gpr) (fx> (fx+ p3 4) end))
+                         nil
+                         (let ((ext (u16-at raw p3)) (nc (u16-at raw (fx+ p3 2))))
+                           (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
+                             nil
+                             (let ((cr (dec-adsc-cols raw (fx+ p3 4) end 0 nc nil (vec-make nc 0)
+                                                      (vec-make nc (val/col-limit-none)))))
+                               (if (null cr)
+                                 nil
+                                 (let ((p4 (deccols-next-off cr)))
+                                     (if (fx> (fx+ p4 2) end)
+                                       nil
+                                       (let ((ni (u16-at raw p4)))
+                                         (if (fx> ni (val/MAX-LOCAL-STRUCTS))
+                                           nil
+                                           (let ((ir (dec-adsc-idxs raw (fx+ p4 2) end ni nil nil)))
+                                             (if (null ir)
+                                               nil
+                                               (let* ((sc (dbt/make-tableschema tid nm tver pkc (deccols-cols cr)
+                                                                                (cdr (car ir)) (cdr gpr)))
+                                                      (mt (val/make-mobiletable sc (deccols-cids cr) (deccols-lims cr)
+                                                                                (car gpr) (car (car ir)) ext)))
                                                  (dec-adsc-tables raw (cdr ir) end (fx- rem 1) tid
-                                                                  (cons mt acc))))))))))))))))))))))))))
+                                                                  (cons mt acc))))))))))))))))))))))))
 
   ;; Decode and validate canonical ADSC v1 stored schema bytes (rejects unsorted/duplicate tids or invalid schema).
   (def adsc-decode ((raw str)) -> (res/Result AdscPayload CodecErr)
     (let ((n (len raw)))
-      (cond
-        ((or (fx< n 14) (not (string-eq-at raw 0 "ADSC")) (not (fx= (bytes-u32-at raw 4) (ADSC-VERSION))))
-         (sl/dbm-err (CodecBadPayload) raw))
-        (t (let ((sver (bytes-u32-at raw 8)) (nt (u16-at raw 12)))
-             (if (or (fx< sver 1) (fx> nt (val/MAX-TABLES)))
-               (sl/dbm-err (CodecBadPayload) raw)
-               (match (dec-adsc-tables raw 14 n nt 0 nil)
-                 ((res/Err e) (sl/dbm-err e raw))
-                 ((res/Ok mts)
-                  (match (val/schema-fingerprint mts)
-                    ((res/Err _) (sl/dbm-err (CodecSchemaErr) raw))
-                    ((res/Ok fp) (res/Ok (make-adscpayload sver mts fp))))))))))))
+      (if (or (fx< n 14) (not (string-eq-at raw 0 "ADSC")) (not (fx= (bytes-u32-at raw 4) (ADSC-VERSION))))
+        (sl/dbm-err (CodecBadPayload) "")
+        (let ((sver (bytes-u32-at raw 8)) (nt (u16-at raw 12)))
+          (cond
+            ((or (fx< sver 1) (fx> nt (val/MAX-TABLES))) (sl/dbm-err (CodecBadPayload) ""))
+            ((fx= nt 0)
+             (if (not (fx= n 14))
+               (sl/dbm-err (CodecBadPayload) "")
+               (match (val/schema-fingerprint nil)
+                 ((res/Err _) (sl/dbm-err (CodecSchemaErr) ""))
+                 ((res/Ok fp) (res/Ok (make-adscpayload sver nil fp))))))
+            (t
+             (let ((mts (dec-adsc-tables raw 14 n nt 0 nil)))
+               (if (null mts)
+                 (sl/dbm-err (CodecBadPayload) "")
+                 (match (val/schema-fingerprint mts)
+                   ((res/Err _) (sl/dbm-err (CodecSchemaErr) ""))
+                   ((res/Ok fp) (res/Ok (make-adscpayload sver mts fp))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADMW v1 Canonical Write-Batch Frame Payload Codec (1..MAX-WRITE-BATCH-ROWS)
@@ -636,7 +595,7 @@
 
   ;; Encode 1..MAX-WRITE-BATCH-ROWS already schema-validated WriteOps into canonical ADMW v1 payload without
   ;; re-scanning UTF-8 on every text column.
-  (def admw-encode-validated ((ops (list WriteOp))) -> (res/Result str CodecErr)
+  (def- admw-encode-validated ((ops (list WriteOp))) -> (res/Result str CodecErr)
     (let ((nops (len ops)))
       (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)))
         (res/Err (CodecBadArg))
@@ -646,33 +605,25 @@
                ((s1 !strbuf) (push-ops! s0 ops)))
           (res/Ok (strbuf-to-str s1))))))
 
-  ;; Exact ADMW payload byte size of DbVals[i..n) (100% tail-recursive).
-  (def- vals-admw-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
+  ;; Exact encoded byte size of DbVals[i..n) for ADMW (bool-sz=2) or ADMR Mv (bool-sz=1) (100% tail-recursive).
+  (def- vals-enc-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((sz (match (vec-ref vs i)
                   ((dbt/DbNull) 1)
                   ((dbt/DbInt _) 9)
                   ((dbt/DbReal _) 9)
-                  ((dbt/DbBool _) 2)
+                  ((dbt/DbBool _) bool-sz)
                   ((dbt/DbText s) (fx+ 5 (len s)))
                   ((dbt/DbBytes b) (fx+ 5 (len b))))))
-        (vals-admw-size vs (fx+ i 1) n (fx+ acc sz)))))
+        (vals-enc-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
 
   ;; Exact ADMW payload byte size of already-validated WriteOps (100% tail-recursive).
   (def- ops-admw-size ((ops (list WriteOp)) (acc i64)) -> i64
     (if (null ops)
       acc
       (let ((add (match (car ops)
-                   ((OpPut _ row)
-                    (let* ((vs (dbt/dbrow-vals row)) (nc (vec-len vs)))
-                      (if (and (fx= nc 3)
-                               (match (vec-ref vs 0) ((dbt/DbInt _) t) (_ nil))
-                               (match (vec-ref vs 1) ((dbt/DbInt _) t) (_ nil)))
-                        (match (vec-ref vs 2)
-                          ((dbt/DbText s) (fx+ 38 (len s)))
-                          (_ (vals-admw-size vs 0 nc 15)))
-                        (vals-admw-size vs 0 nc 15))))
+                   ((OpPut _ row) (let ((vs (dbt/dbrow-vals row))) (vals-enc-size vs 0 (vec-len vs) 2 15)))
                    ((OpDel _ _) 13))))
         (ops-admw-size (cdr ops) (fx+ acc add)))))
 
@@ -707,41 +658,38 @@
       -> (res/Result str CodecErr)
     (match (adml-write-frame-parts salt lsn ops max-frame-bytes)
       ((res/Err e) (res/Err e))
-      ((res/Ok pr) (res/Ok (cat (car pr) (bytes-u32 (cdr pr)))))))
+      ((res/Ok pr) (res/Ok (sl/dbm-append-u32 (car pr) (cdr pr))))))
 
-  ;; Decode nops WriteOps from raw[off..end) (100% tail-recursive).
-  (def- dec-ops-loop ((raw str) (off i64) (end i64) (rem i64) (acc (list WriteOp)))
-      -> (res/Result (list WriteOp) CodecErr)
+  ;; Decode nops WriteOps from raw[off..end); returns list or nil on error (100% tail-recursive).
+  (def- dec-ops-loop ((raw str) (off i64) (end i64) (rem i64) (acc (list WriteOp))) -> (? (list WriteOp))
     (cond
-      ((fx= rem 0) (if (fx= off end) (res/Ok (reverse acc)) (sl/dbm-err (CodecBadPayload) raw)))
-      ((fx>= off end) (sl/dbm-err (CodecBadPayload) raw))
+      ((fx= rem 0) (if (fx= off end) (reverse acc) nil))
+      ((fx>= off end) nil)
       (t (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
            (cond
              ((fx= tag 1)
               (if (fx> (fx+ p 14) end)
-                (sl/dbm-err (CodecBadPayload) raw)
+                nil
                 (let ((tid (bytes-u32-at raw p)) (nc (u16-at raw (fx+ p 12))))
                   (if (or (fx< tid 1) (fx> tid 2147483647) (fx< nc 1) (fx> nc (val/MAX-COLS)))
-                    (sl/dbm-err (CodecBadPayload) raw)
+                    nil
                     (bind (pk ok) (read-i61 raw (fx+ p 4))
                       (if (not ok)
-                        (sl/dbm-err (CodecBadPayload) raw)
-                        (match (dec-vals-loop raw (fx+ p 14) end 0 nc (vec-make nc (dbt/DbNull)))
-                          ((res/Err e) (sl/dbm-err e raw))
-                          ((res/Ok pr)
-                           (dec-ops-loop raw (cdr pr) end (fx- rem 1)
-                                         (cons (OpPut tid (dbt/make-dbrow pk (car pr))) acc))))))))))
+                        nil
+                        (let ((pr (dec-vals-loop raw (fx+ p 14) end 0 nc (vec-make nc (dbt/DbNull)))))
+                          (if (null pr)
+                            nil
+                            (dec-ops-loop raw (cdr pr) end (fx- rem 1)
+                                          (cons (OpPut tid (dbt/make-dbrow pk (car pr))) acc))))))))))
              ((fx= tag 2)
               (if (fx> (fx+ p 12) end)
-                (sl/dbm-err (CodecBadPayload) raw)
+                nil
                 (let ((tid (bytes-u32-at raw p)))
                   (if (or (fx< tid 1) (fx> tid 2147483647))
-                    (sl/dbm-err (CodecBadPayload) raw)
+                    nil
                     (bind (pk ok) (read-i61 raw (fx+ p 4))
-                      (if (not ok)
-                        (sl/dbm-err (CodecBadPayload) raw)
-                        (dec-ops-loop raw (fx+ p 12) end (fx- rem 1) (cons (OpDel tid pk) acc))))))))
-             (t (sl/dbm-err (CodecBadPayload) raw)))))))
+                      (if (not ok) nil (dec-ops-loop raw (fx+ p 12) end (fx- rem 1) (cons (OpDel tid pk) acc))))))))
+             (t nil))))))
 
   ;; Decode canonical ADMW v1 write-batch payload (enforces 1..MAX-WRITE-BATCH-ROWS and zero trailing bytes).
   (def admw-decode ((raw str)) -> (res/Result (list WriteOp) CodecErr)
@@ -752,7 +700,8 @@
         (t (let ((nops (bytes-u32-at raw 8)))
              (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)) (fx> nops (fx- n 12)))
                (sl/dbm-err (CodecBadPayload) raw)
-               (dec-ops-loop raw 12 n nops nil)))))))
+               (let ((ops (dec-ops-loop raw 12 n nops nil)))
+                 (if (null ops) (sl/dbm-err (CodecBadPayload) raw) (res/Ok ops)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADMM v1 Migrate Frame Payload Codec (ADML-OP-MIGRATE, section 6.9)
@@ -868,37 +817,36 @@
                     ((s1 !strbuf) (push-adrs-tables! s0 table-rows)))
                (res/Ok (strbuf-to-str s1)))))))))
 
-  ;; Decode nrows strictly ascending by pk from raw[off..end) (100% tail-recursive).
+  ;; Decode nrows strictly ascending by pk from raw[off..end); returns (rows . next-off) or nil (100% tail-recursive).
   (def- dec-adrs-rows ((raw str) (off i64) (end i64) (rem i64) (has-prev bool) (prev-pk i64) (acc (list dbt/DbRow)))
-      -> (res/Result (pair (list dbt/DbRow) i64) CodecErr)
+      -> (? (pair (list dbt/DbRow) i64))
     (cond
-      ((fx= rem 0) (res/Ok (cons (reverse acc) off)))
-      ((fx> (fx+ off 10) end) (sl/dbm-err (CodecBadPayload) raw))
+      ((fx= rem 0) (cons (reverse acc) off))
+      ((fx> (fx+ off 10) end) nil)
       (t (bind (pk ok) (read-i61 raw off)
            (let ((nc (u16-at raw (fx+ off 8))))
              (if (or (not ok) (and has-prev (fx<= pk prev-pk)) (fx< nc 1) (fx> nc (val/MAX-COLS)))
-               (sl/dbm-err (CodecBadPayload) raw)
-               (match (dec-vals-loop raw (fx+ off 10) end 0 nc (vec-make nc (dbt/DbNull)))
-                 ((res/Err e) (sl/dbm-err e raw))
-                 ((res/Ok pr)
-                  (dec-adrs-rows raw (cdr pr) end (fx- rem 1) t pk
-                                 (cons (dbt/make-dbrow pk (car pr)) acc))))))))))
+               nil
+               (let ((pr (dec-vals-loop raw (fx+ off 10) end 0 nc (vec-make nc (dbt/DbNull)))))
+                 (if (null pr)
+                   nil
+                   (dec-adrs-rows raw (cdr pr) end (fx- rem 1) t pk (cons (dbt/make-dbrow pk (car pr)) acc))))))))))
 
-  ;; Decode ntables strictly ascending by tid (1..2^31-1, all in mts) from raw[off..end) (100% tail-recursive).
+  ;; Decode ntables strictly ascending by tid (1..2^31-1, all in mts) from raw[off..end); nil on err (tail-rec).
   (def- dec-adrs-tables ((raw str) (off i64) (end i64) (rem i64) (prev-tid i64) (mts (list val/MobileTable))
-                         (acc (list AdrsTableRows))) -> (res/Result (list AdrsTableRows) CodecErr)
+                         (acc (list AdrsTableRows))) -> (? (list AdrsTableRows))
     (cond
-      ((fx= rem 0) (if (fx= off end) (res/Ok (reverse acc)) (sl/dbm-err (CodecBadPayload) raw)))
-      ((fx> (fx+ off 8) end) (sl/dbm-err (CodecBadPayload) raw))
+      ((fx= rem 0) (if (fx= off end) (reverse acc) nil))
+      ((fx> (fx+ off 8) end) nil)
       (t (let ((tid (bytes-u32-at raw off)) (nr (bytes-u32-at raw (fx+ off 4))))
            (if (or (fx<= tid prev-tid) (fx> tid 2147483647) (not (tid-in-mts-p tid mts))
                    (fx> nr (val/MAX-TABLE-ROWS)))
-             (sl/dbm-err (CodecBadPayload) raw)
-             (match (dec-adrs-rows raw (fx+ off 8) end nr nil 0 nil)
-               ((res/Err e) (sl/dbm-err e raw))
-               ((res/Ok pr)
-                (dec-adrs-tables raw (cdr pr) end (fx- rem 1) tid mts
-                                 (cons (make-adrstablerows tid (car pr)) acc)))))))))
+             nil
+             (let ((pr (dec-adrs-rows raw (fx+ off 8) end nr nil 0 nil)))
+               (if (null pr)
+                 nil
+                 (dec-adrs-tables raw (cdr pr) end (fx- rem 1) tid mts
+                                  (cons (make-adrstablerows tid (car pr)) acc)))))))))
 
   ;; Decode and validate canonical ADRS v1 row-checkpoint payload (embedded ADSC schema + strictly ordered tids/pks).
   (def adrs-decode ((raw str)) -> (res/Result AdrsPayload CodecErr)
@@ -914,31 +862,26 @@
                    ((res/Err e) (sl/dbm-err e raw))
                    ((res/Ok sc)
                     (let ((nt (bytes-u32-at raw p)))
-                      (if (fx> nt (val/MAX-TABLES))
-                        (sl/dbm-err (CodecBadPayload) raw)
-                        (match (dec-adrs-tables raw (fx+ p 4) n nt 0 (adscpayload-tables sc) nil)
-                          ((res/Err e) (sl/dbm-err e raw))
-                          ((res/Ok trs) (res/Ok (make-adrspayload sb sc trs)))))))))))))))
+                      (cond
+                        ((fx> nt (val/MAX-TABLES)) (sl/dbm-err (CodecBadPayload) ""))
+                        ((fx= nt 0)
+                         (if (fx= (fx+ p 4) n)
+                           (res/Ok (make-adrspayload sb sc nil))
+                           (sl/dbm-err (CodecBadPayload) "")))
+                        (t
+                         (let ((trs (dec-adrs-tables raw (fx+ p 4) n nt 0 (adscpayload-tables sc) nil)))
+                           (if (null trs)
+                             (sl/dbm-err (CodecBadPayload) "")
+                             (res/Ok (make-adrspayload sb sc trs))))))))))))))))
 
   ;; True iff col type requires a declared max-bytes limit on migration (str or bytes per section 6.9).
   (def mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool
-    (match (val/col-kind-of (dbt/coldef-type col))
-      ((val/ColStr) (val/collimit-has-max-bytes lim))
-      ((val/ColBytes) (val/collimit-has-max-bytes lim))
-      ((val/ColInt) t)
-      ((val/ColReal) t)
-      ((val/ColBool) t)
-      (_ nil)))
+    (let ((t0 (col-type-tag (dbt/coldef-type col))))
+      (cond ((fx< t0 0) nil) ((fx>= t0 3) (val/collimit-has-max-bytes lim)) (t t))))
 
   ;; True iff two column type symbols map to the same canonical validate ColKind.
   (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
-    (match (val/col-kind-of ta)
-      ((val/ColInt) (match (val/col-kind-of tb) ((val/ColInt) t) (_ nil)))
-      ((val/ColReal) (match (val/col-kind-of tb) ((val/ColReal) t) (_ nil)))
-      ((val/ColBool) (match (val/col-kind-of tb) ((val/ColBool) t) (_ nil)))
-      ((val/ColStr) (match (val/col-kind-of tb) ((val/ColStr) t) (_ nil)))
-      ((val/ColBytes) (match (val/col-kind-of tb) ((val/ColBytes) t) (_ nil)))
-      (_ nil)))
+    (let ((a (col-type-tag ta))) (and (fx>= a 0) (fx= a (col-type-tag tb)))))
 
   ;; True iff old-cols is an exact name/type/nullable prefix of new-cols with a valid trailing nullable col.
   (def mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
@@ -976,10 +919,7 @@
 
   ;; True iff two SyncGran values are identical.
   (def sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool
-    (match a
-      ((val/SyncLocal) (match b ((val/SyncLocal) t) (_ nil)))
-      ((val/SyncCell) (match b ((val/SyncCell) t) (_ nil)))
-      ((val/SyncRow) (match b ((val/SyncRow) t) (_ nil)))))
+    (fx= (gran-tag a) (gran-tag b)))
 
   ;; True iff two MobileIndex lists match element-for-element (100% tail-recursive).
   (def mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool
@@ -1005,80 +945,37 @@
                             (pk-idx i64) (pk-col str) (pk i64) (i i64) (used i64)) -> i64
     (if (null cols)
       used
-      (let* ((col (car cols))
-             (is-pk (fx= i pk-idx))
-             (lim (vec-ref limits i))
-             (v (vec-ref vs i))
-             (ty (dbt/coldef-type col)))
-        (if (and is-pk (not (equal (dbt/coldef-name col) pk-col)))
+      (let* ((col (car cols)) (is-pk (fx= i pk-idx)) (lim (vec-ref limits i))
+             (tg (col-type-tag (dbt/coldef-type col))))
+        (if (or (fx< tg 0) (and is-pk (not (equal (dbt/coldef-name col) pk-col))))
           -1
           (let ((sz
-                 (match v
-                   (dbt/DbNull
-                    (if (or is-pk (not (dbt/coldef-nullable col)) (null (val/col-kind-of ty))) -1 1))
+                 (match (vec-ref vs i)
+                   (dbt/DbNull (if (or is-pk (not (dbt/coldef-nullable col))) -1 1))
                    ((dbt/DbInt n)
-                    (if (or (not (or (eq ty 'i64) (eq ty 'int)))
-                            (not (dbt/db-i61-valid-p n))
-                            (and is-pk (not (fx= n pk)))
+                    (if (or (not (fx= tg 0)) (not (dbt/db-i61-valid-p n)) (and is-pk (not (fx= n pk)))
                             (and (val/collimit-has-int-range lim)
                                  (or (fx< n (val/collimit-min-int lim)) (fx> n (val/collimit-max-int lim)))))
-                      -1
-                      9))
+                      -1 9))
                    ((dbt/DbReal r)
                     (cond
-                      ((or (not (or (eq ty 'f64) (eq ty 'real))) (not (dbt/db-f64-finite-p r))) -1)
-                      ((and (f64= r 0.0) (not (= (f64->bits r) 0))) -2)
+                      ((or (not (fx= tg 1)) (not (sl/dbm-f64-finite-p r))) -1)
+                      ((sl/dbm-neg-zero-p r) -2)
                       (t 9)))
-                   ((dbt/DbBool _) (if (eq ty 'bool) 2 -1))
+                   ((dbt/DbBool _) (if (fx= tg 2) 2 -1))
                    ((dbt/DbText s)
                     (let* ((sn (len s)) (j (bytes-find-non-ascii s 0)))
-                      (if (or (not (or (eq ty 'str) (eq ty 'text)))
+                      (if (or (not (fx= tg 3))
                               (and (val/collimit-has-max-bytes lim) (fx> sn (val/collimit-max-bytes lim)))
                               (and (fx< j sn) (not (sl/dbm-utf8-range-p s j sn))))
-                        -1
-                        (fx+ 5 sn))))
+                        -1 (fx+ 5 sn))))
                    ((dbt/DbBytes b)
-                    (let ((bl (len b)))
-                      (if (or (not (eq ty 'bytes))
-                              (and (val/collimit-has-max-bytes lim) (fx> bl (val/collimit-max-bytes lim))))
-                        -1
-                        (fx+ 5 bl)))))))
-            (cond
-              ((fx< sz 0) sz)
-              ((fx> sz (fx- (val/MAX-ROW-BYTES) used)) -1)
-              (t (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz)))))))))
-
-  ;; Zero-alloc 3-col fast path for (i64/int PK, i64/int, str/text) rows (no per-row list traversal).
-  (def- fast-val-3col-iit ((c0 dbt/ColDef) (c1 dbt/ColDef) (c2 dbt/ColDef) (limits (vec val/ColLimit))
-                           (vs (vec dbt/DbVal)) (pk-col str) (pk i64) (base i64)) -> i64
-    (let ((t0 (dbt/coldef-type c0)) (t1 (dbt/coldef-type c1)) (t2 (dbt/coldef-type c2))
-          (l0 (vec-ref limits 0)) (l1 (vec-ref limits 1)) (l2 (vec-ref limits 2)))
-      (if (or (not (equal (dbt/coldef-name c0) pk-col))
-              (not (or (eq t0 'i64) (eq t0 'int)))
-              (not (or (eq t1 'i64) (eq t1 'int)))
-              (not (or (eq t2 'str) (eq t2 'text)))
-              (val/collimit-has-int-range l0)
-              (val/collimit-has-int-range l1))
-        -3
-        (match (vec-ref vs 0)
-          ((dbt/DbInt n0)
-           (if (not (fx= n0 pk))
-             -1
-             (match (vec-ref vs 1)
-               ((dbt/DbInt n1)
-                (if (not (dbt/db-i61-valid-p n1))
-                  -1
-                  (match (vec-ref vs 2)
-                    ((dbt/DbText s2)
-                     (let* ((sn (len s2)) (j (bytes-find-non-ascii s2 0)) (tot (fx+ base (fx+ 23 sn))))
-                       (if (or (and (val/collimit-has-max-bytes l2) (fx> sn (val/collimit-max-bytes l2)))
-                               (fx> tot (val/MAX-ROW-BYTES))
-                               (and (fx< j sn) (not (sl/dbm-utf8-range-p s2 j sn))))
-                         -1
-                         tot)))
-                    (_ -3))))
-               (_ -3))))
-          (_ -3)))))
+                    (if (or (not (fx= tg 4))
+                            (and (val/collimit-has-max-bytes lim) (fx> (len b) (val/collimit-max-bytes lim))))
+                      -1 (fx+ 5 (len b)))))))
+            (if (or (fx< sz 0) (fx> sz (fx- (val/MAX-ROW-BYTES) used)))
+              (if (fx= sz -2) -2 -1)
+              (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz))))))))
 
   ;; Zero-alloc single-pass validation + exact encoded byte-size computation for a row against pre-extracted table
   ;; metadata; returns encoded size >= 0, -1 on validation error, or -2 when -0.0 canonicalization fallback is needed.
@@ -1086,22 +983,18 @@
                                     (pk-col str) (ncols i64) (base i64) (row dbt/DbRow)) -> i64
     (let ((pk (dbt/dbrow-pk row))
           (vs (dbt/dbrow-vals row)))
-      (cond
-        ((or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (fx> base (val/MAX-ROW-BYTES)))
-         -1)
-        ((and (fx= ncols 3) (fx= pk-idx 0) (not (null cols)) (not (null (cdr cols))) (not (null (cdr (cdr cols)))))
-         (let ((r3 (fast-val-3col-iit (car cols) (car (cdr cols)) (car (cdr (cdr cols))) limits vs pk-col pk base)))
-           (if (fx= r3 -3) (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base) r3)))
-        (t (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base)))))
+      (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (fx> base (val/MAX-ROW-BYTES)))
+        -1
+        (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base))))
 
   ;; Minimum live rows in a 64-slot PK chunk before creating a chunk vector or PackedChunk.
-  (def CHUNK-PACK-MIN-ROWS () -> i64 8)
+  (def- CHUNK-PACK-MIN-ROWS () -> i64 8)
 
   ;; Conservative heap charge for one 64-slot delta-chunks vector (512 B slots + header + map node).
   (def CHUNK-VEC-BYTES () -> i64 576)
 
   ;; Fixed heap overhead for one PackedChunk (65*4 B offs + 65 B cnts + struct/headers + map node).
-  (def PACKED-CHUNK-FIXED-BYTES () -> i64 384)
+  (def- PACKED-CHUNK-FIXED-BYTES () -> i64 384)
 
   ;; Copy 64-slot immutable chunk vector into a fresh mutable !vec for batch updates (100% tail-recursive).
   (def- chunk-copy-loop ((src (vec (? dbt/DbRow))) (i i64) (dst (!vec (? dbt/DbRow)))) -> (!vec (? dbt/DbRow))
@@ -1168,12 +1061,12 @@
             (chunks-from-groups (cdr cids) grp rmap (put cm cid cv) nchb))))))
 
   ;; Build dense 64-slot PK chunk map and its exact heap byte charge from a row map (for migration rebuilds).
-  (def chunks-from-map-charged ((rmap (map i64 dbt/DbRow))) -> (values (map i64 (vec (? dbt/DbRow))) i64)
+  (def- chunks-from-map-charged ((rmap (map i64 dbt/DbRow))) -> (values (map i64 (vec (? dbt/DbRow))) i64)
     (let ((grp (group-pks-by-cid (map-keys rmap) (map))))
       (chunks-from-groups (map-keys grp) grp rmap (map) 0)))
 
   ;; Build a dense 64-slot PK chunk index map from a row map (compatibility wrapper).
-  (def chunks-from-map ((rmap (map i64 dbt/DbRow))) -> (map i64 (vec (? dbt/DbRow)))
+  (def- chunks-from-map ((rmap (map i64 dbt/DbRow))) -> (map i64 (vec (? dbt/DbRow)))
     (bind (cm _chb) (chunks-from-map-charged rmap) cm))
 
   ;; Contiguous packed Mv wire bytes for a 64-slot PK chunk (data[offs[j]..offs[j+1]) is row j; cnts[j] is prefix
@@ -1184,22 +1077,9 @@
   (def packed-chunk-bytes ((pc PackedChunk)) -> i64
     (fx+ (PACKED-CHUNK-FIXED-BYTES) (len (packedchunk-data pc))))
 
-  ;; Exact ADMR Mv wire byte size of DbVals[i..n) (100% tail-recursive).
-  (def- vals-mv-wire-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((sz (match (vec-ref vs i)
-                  ((dbt/DbNull) 1)
-                  ((dbt/DbBool _) 1)
-                  ((dbt/DbInt _) 9)
-                  ((dbt/DbReal _) 9)
-                  ((dbt/DbText s) (fx+ 5 (len s)))
-                  ((dbt/DbBytes bs) (fx+ 5 (len bs))))))
-        (vals-mv-wire-size vs (fx+ i 1) n (fx+ acc sz)))))
-
   ;; Exact ADMR Mv wire byte size of one DbRow ([pk, [vals...]] = 19 B + encoded values).
   (def row-mv-wire-size ((r dbt/DbRow)) -> i64
-    (let ((vs (dbt/dbrow-vals r))) (vals-mv-wire-size vs 0 (vec-len vs) 19)))
+    (let ((vs (dbt/dbrow-vals r))) (vals-enc-size vs 0 (vec-len vs) 1 19)))
 
   ;; Push one validated DbVal directly as ADMR Mv wire bytes into sb.
   (def- push-mv-val-pack! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
@@ -1215,37 +1095,21 @@
   (def- push-mv-vals-pack! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-mv-vals-pack! (push-mv-val-pack! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
-  ;; Push one DbRow as ADMR Mv wire bytes into sb with 3-column (Int, Int, Text) specialization.
+  ;; Push one DbRow as ADMR Mv wire bytes into sb.
   (def- push-row-mv-pack! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
     (let* ((vs (dbt/dbrow-vals r)) (nc (vec-len vs))
            ((s1 !strbuf) (strbuf-push-u32! sb 519))
            ((s2 !strbuf) (strbuf-push-u16! s1 768))
            ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
            ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s3 7) nc)))
-      (if (fx= nc 3)
-        (match (vec-ref vs 0)
-          ((dbt/DbInt v0)
-           (match (vec-ref vs 1)
-             ((dbt/DbInt v1)
-              (match (vec-ref vs 2)
-                ((dbt/DbText v2)
-                 (let* (((s5 !strbuf) (strbuf-push-u64! (strbuf-push-byte! s4 3) v0))
-                        ((s6 !strbuf) (strbuf-push-u64! (strbuf-push-byte! s5 3) v1))
-                        ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s6 5) (len v2))))
-                   (strbuf-push-str! s7 v2)))
-                (_ (push-mv-vals-pack! s4 vs 0 3))))
-             (_ (push-mv-vals-pack! s4 vs 0 3))))
-          (_ (push-mv-vals-pack! s4 vs 0 3)))
-        (push-mv-vals-pack! s4 vs 0 nc))))
+      (push-mv-vals-pack! s4 vs 0 nc)))
 
   ;; Single-pass checked chunk packer: packs slots i..63 into sb while tracking live count and <= 64 KiB cap.
-  ;; Returns (values cnt packed-or-nil), eliminating separate chunk-measure-loop pass!
+  ;; Returns (cnt . packed-or-nil) as a single pair (eliminates _rmv closure overhead on wasm32/x64/a64).
   (def- pack-chunk-checked-loop ((cv (vec (? dbt/DbRow))) (i i64) (cnt i64) (over bool)
-                                 (offs !i32-vec) (cnts !u8-vec) (sb !strbuf)) -> (values i64 (? PackedChunk))
+                                 (offs !i32-vec) (cnts !u8-vec) (sb !strbuf)) -> (pair i64 (? PackedChunk))
     (if (fx>= i 64)
-      (if (or over (fx< cnt (CHUNK-PACK-MIN-ROWS)))
-        (values cnt nil)
-        (values cnt (make-packedchunk (strbuf-to-str sb) offs cnts)))
+      (cons cnt (if (or over (fx< cnt (CHUNK-PACK-MIN-ROWS))) nil (make-packedchunk (strbuf-to-str sb) offs cnts)))
       (let ((r (vec-ref cv i)) (i1 (fx+ i 1)))
         (cond
           ((null r)
@@ -1266,21 +1130,13 @@
                       ((c1 !u8-vec) (u8-vec-set cnts i1 ncnt)))
                  (pack-chunk-checked-loop cv i1 ncnt nil o1 c1 s1)))))))))
 
-  ;; Pack a 64-slot chunk into contiguous Mv wire bytes in a single pass (returns (values cnt packed-or-nil)).
-  (def- pack-chunk-single-pass ((cv (vec (? dbt/DbRow)))) -> (values i64 (? PackedChunk))
+  ;; Pack a 64-slot chunk into contiguous Mv wire bytes in a single pass, returning (cnt . packed-or-nil).
+  (def- pack-chunk-single-pass ((cv (vec (? dbt/DbRow)))) -> (pair i64 (? PackedChunk))
     (pack-chunk-checked-loop cv 0 0 nil (i32-vec-make 65 0) (u8-vec-make 65 0) (strbuf-new 6144)))
 
   ;; Pack a 64-slot chunk into contiguous Mv wire bytes (returns nil if < 8 live rows or > 64 KiB cap).
   (def pack-chunk-mv ((cv (vec (? dbt/DbRow)))) -> (? PackedChunk)
-    (bind (_cnt pc) (pack-chunk-single-pass cv) pc))
-
-  ;; Update packed-chunks map for flushed chunk cid from chunks map (deletes cid if missing, < 8 rows, or > 64 KiB).
-  (def put-packed-chunk ((pchunks (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow)))) (cid i64))
-      -> (map i64 PackedChunk)
-    (if (or (fx< cid 0) (not (has chunks cid)))
-      (if (has pchunks cid) (del pchunks cid) pchunks)
-      (let ((pc (pack-chunk-mv (get chunks cid))))
-        (if (null pc) (if (has pchunks cid) (del pchunks cid) pchunks) (put pchunks cid pc)))))
+    (cdr (pack-chunk-single-pass cv)))
 
   ;; Count live rows in slots i..63 of cv (used only when < 8 dirty touches skip repacking).
   (def- count-chunk-live ((cv (vec (? dbt/DbRow))) (i i64) (cnt i64)) -> i64
@@ -1300,7 +1156,7 @@
          (let ((cv1 (apply-slots-to-chunk delta base slots (chunk-copy-mut! old-cv)))
                (sup1 (add-u60 sup old-b)))
            (if (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS))
-             (bind (cnt pc1) (pack-chunk-single-pass cv1)
+             (let* ((pr (pack-chunk-single-pass cv1)) (cnt (car pr)) (pc1 (cdr pr)))
                (cond
                  ((fx= cnt 0)
                   (values (del chunks cid) (if (null old-pc) pchunks (del pchunks cid)) (fx- chb old-b) sup1))
@@ -1318,14 +1174,14 @@
         ((not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
          (values chunks pchunks chb sup))
         (t
-         (let ((cv1 (fill-chunk-from-delta delta base 0 (vec-make 64 nil))))
-           (bind (cnt pc1) (pack-chunk-single-pass cv1)
-             (cond
-               ((fx< cnt (CHUNK-PACK-MIN-ROWS)) (values chunks pchunks chb sup))
-               ((not (null pc1))
-                (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
-                  (values (put chunks cid cv1) (put pchunks cid pc1) (add-u60 chb new-b) sup)))
-               (t (values (put chunks cid cv1) pchunks (add-u60 chb (CHUNK-VEC-BYTES)) sup)))))))))
+         (let* ((cv1 (fill-chunk-from-delta delta base 0 (vec-make 64 nil)))
+                (pr (pack-chunk-single-pass cv1)) (cnt (car pr)) (pc1 (cdr pr)))
+           (cond
+             ((fx< cnt (CHUNK-PACK-MIN-ROWS)) (values chunks pchunks chb sup))
+             ((not (null pc1))
+              (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
+                (values (put chunks cid cv1) (put pchunks cid pc1) (add-u60 chb new-b) sup)))
+             (t (values (put chunks cid cv1) pchunks (add-u60 chb (CHUNK-VEC-BYTES)) sup))))))))
 
   ;; Flush each dirty chunk id in cids ONCE using HAMT dirty map (non-monotone fallback; tail-rec).
   (def- flush-dirty-cids ((cids (list i64)) (dirty (map i64 (list i64))) (delta (map i64 dbt/DbRow))
@@ -1375,16 +1231,6 @@
           (let ((dirty (group-pks-by-cid touched (map))))
             (flush-dirty-cids (map-keys dirty) dirty delta chunks pchunks chb 0))))))
 
-  ;; Delete keys in ks from persistent delta map (100% tail-recursive).
-  (def- del-keys-loop ((ks (list i64)) (m (map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
-    (if (null ks) m (del-keys-loop (cdr ks) (del m (car ks)))))
-
-  ;; Commit affine batch puts (`adds`) and deletes (`dels`) onto persistent `delta` via O(N)-in-place `map-merge`.
-  (def apply-delta-batch ((delta (map i64 dbt/DbRow)) (adds (map i64 dbt/DbRow)) (dels (map i64 bool)))
-      -> (map i64 dbt/DbRow)
-    (let ((d1 (if (fx= (map-len dels) 0) delta (del-keys-loop (map-keys dels) delta))))
-      (if (fx= (map-len adds) 0) d1 (map-merge d1 adds))))
-
   ;; O(1) row lookup across disjoint (delta-rows, delta-chunks) storage (checks dense 64-slot chunk first for pk>=0).
   (def delta-lookup ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))) (pk i64)) -> (? dbt/DbRow)
     (cond
@@ -1410,19 +1256,23 @@
 
   ;; Fold all chunks in cids into affine !map (100% tail-recursive).
   (def- mat-chunks-loop ((cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow)))) (out (!map i64 dbt/DbRow)))
-      -> (map i64 dbt/DbRow)
+      -> (!map i64 dbt/DbRow)
     (if (null cids)
       out
       (let ((cid (car cids)))
         (mat-chunks-loop (cdr cids) chunks (mat-chunk-slots (get chunks cid) (fxshl cid 6) 0 out)))))
 
-  ;; Materialize unified (map i64 dbt/DbRow) combining disjoint sparse delta-rows and dense delta-chunks.
+  ;; Copy entries for ks from src into affine !map dst (avoids pulling rt_b_map_merge; 100% tail-recursive).
+  (def- copy-delta-keys ((ks (list i64)) (src (map i64 dbt/DbRow)) (dst (!map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
+    (if (null ks) dst (let ((k (car ks))) (copy-delta-keys (cdr ks) src (put dst k (get src k))))))
+
+  ;; Materialize unified (map i64 dbt/DbRow) combining disjoint sparse delta-rows and dense delta-chunks (delta wins).
   (def materialize-delta-map ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
       -> (map i64 dbt/DbRow)
     (if (fx= (map-len chunks) 0)
       delta
-      (let ((cm (mat-chunks-loop (map-keys chunks) chunks (map))))
-        (if (fx= (map-len delta) 0) cm (map-merge cm delta)))))
+      (let (((cm (!map i64 dbt/DbRow)) (mat-chunks-loop (map-keys chunks) chunks (map))))
+        (if (fx= (map-len delta) 0) cm (copy-delta-keys (map-keys delta) delta cm)))))
 
   ;; Count total live rows across all dense 64-slot chunks (100% tail-recursive).
   (def- count-chunks-loop ((cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow)))) (acc i64)) -> i64
@@ -1441,12 +1291,12 @@
       (let ((pk (fx+ base i)))
         (del-cid-from-delta (if (has delta pk) (del delta pk) delta) base (fx+ i 1)))))
 
-  ;; Split a unified row map into disjoint (sparse-delta, dense-chunks, chb) for migration/recovery rebuilds.
+  ;; Split a unified row map into disjoint (sparse-delta . (dense-chunks . chb)) for migration/recovery rebuilds (0 _rmv).
   (def- split-groups-loop ((cids (list i64)) (grp (map i64 (list i64))) (rmap (map i64 dbt/DbRow))
                            (sp (map i64 dbt/DbRow)) (cm (map i64 (vec (? dbt/DbRow)))) (chb i64))
-      -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
+      -> (pair (map i64 dbt/DbRow) (pair (map i64 (vec (? dbt/DbRow))) i64))
     (if (null cids)
-      (values sp cm chb)
+      (cons sp (cons cm chb))
       (let* ((cid (car cids)) (slots (get grp cid)))
         (if (not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
           (split-groups-loop (cdr cids) grp rmap sp cm chb)
@@ -1461,8 +1311,9 @@
       -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
     (if (fx= (map-len rmap) 0)
       (values rmap (map) 0)
-      (let ((grp (group-pks-by-cid (map-keys rmap) (map))))
-        (split-groups-loop (map-keys grp) grp rmap rmap (map) 0))))
+      (let* ((grp (group-pks-by-cid (map-keys rmap) (map)))
+             (pr (split-groups-loop (map-keys grp) grp rmap rmap (map) 0)))
+        (values (car pr) (car (cdr pr)) (cdr (cdr pr))))))
 
   ;; Load sparse rows [base..base+63] from delta into fresh mutable !vec (100% tail-recursive).
   (def- load-sparse-chunk! ((delta (map i64 dbt/DbRow)) (base i64) (i i64) (dst (!vec (? dbt/DbRow))))
@@ -1537,10 +1388,14 @@
       (let* ((pr (car xs)) (c (car pr)) (t0 (cdr pr)) (old (get-or acc c 0)))
         (dedup-dirty-cids (cdr xs) (put acc c (fx+ old t0))))))
 
-  ;; Finalize one dirty chunk cid against pre-batch orig-chunks/orig-pchunks (updates pchunks, chb, sup once).
+  ;; Convert a deduplicated (map i64 i64) back to (list (pair i64 i64)) so fin-dirty-pairs handles both paths.
+  (def- i64-map-to-pairs ((ks (list i64)) (m (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ks) acc (let ((k (car ks))) (i64-map-to-pairs (cdr ks) m (cons (cons k (get m k)) acc)))))
+
+  ;; Finalize one dirty chunk cid against pre-batch orig-chunks/orig-pchunks, returning (pchunks . (chb . sup)).
   (def- fin-one-cid ((cid i64) (touches i64) (orig-c (map i64 (vec (? dbt/DbRow)))) (orig-p (map i64 PackedChunk))
                      (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
-      -> (values (map i64 PackedChunk) i64 i64)
+      -> (pair (map i64 PackedChunk) (pair i64 i64))
     (let* ((ocv (get-or orig-c cid nil))
            (opc (get-or orig-p cid nil))
            (old-b (fx+ (if (null ocv) 0 (CHUNK-VEC-BYTES))
@@ -1549,51 +1404,37 @@
       (cond
         ((null ncv)
          (if (null ocv)
-           (values pchunks chb sup)
-           (values (if (null opc) pchunks (del pchunks cid)) (fx- chb old-b) (add-u60 sup old-b))))
+           (cons pchunks (cons chb sup))
+           (cons (if (null opc) pchunks (del pchunks cid)) (cons (fx- chb old-b) (add-u60 sup old-b)))))
         ((or (null ocv) (fx>= touches (CHUNK-PACK-MIN-ROWS)))
-         (let ((sup1 (if (null ocv) sup (add-u60 sup old-b))))
-           (bind (_cnt pc1) (pack-chunk-single-pass ncv)
-             (if (not (null pc1))
-               (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
-                 (values (put pchunks cid pc1) (add-u60 (fx- chb old-b) new-b) sup1))
-               (values (if (null opc) pchunks (del pchunks cid))
-                       (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1)))))
+         (let ((sup1 (if (null ocv) sup (add-u60 sup old-b)))
+               (pc1 (cdr (pack-chunk-single-pass ncv))))
+           (if (not (null pc1))
+             (cons (put pchunks cid pc1) (cons (add-u60 (fx- chb old-b) (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))) sup1))
+             (cons (if (null opc) pchunks (del pchunks cid)) (cons (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1)))))
         (t
-         (let ((sup1 (add-u60 sup old-b)))
-           (values (if (null opc) pchunks (del pchunks cid))
-                   (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))))
+         (cons (if (null opc) pchunks (del pchunks cid))
+               (cons (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) (add-u60 sup old-b)))))))
 
-  ;; Finalize unique dirty pairs list directly without HAMT (100% tail-recursive).
+  ;; Finalize unique dirty pairs list directly without HAMT (100% tail-recursive; single pair return, zero _rmv).
   (def- fin-dirty-pairs ((prs (list (pair i64 i64))) (orig-c (map i64 (vec (? dbt/DbRow))))
                          (orig-p (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow))))
                          (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
-      -> (values (map i64 PackedChunk) i64 i64)
+      -> (pair (map i64 PackedChunk) (pair i64 i64))
     (if (or (null prs) (fx< chb 0) (fx< sup 0))
-      (values pchunks chb sup)
-      (let ((pr (car prs)))
-        (bind (p1 b1 s1) (fin-one-cid (car pr) (cdr pr) orig-c orig-p chunks pchunks chb sup)
-          (fin-dirty-pairs (cdr prs) orig-c orig-p chunks p1 b1 s1)))))
-
-  ;; Finalize deduplicated dirty cid map keys (100% tail-recursive).
-  (def- fin-dirty-keys ((ks (list i64)) (dm (map i64 i64)) (orig-c (map i64 (vec (? dbt/DbRow))))
-                        (orig-p (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow))))
-                        (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
-      -> (values (map i64 PackedChunk) i64 i64)
-    (if (or (null ks) (fx< chb 0) (fx< sup 0))
-      (values pchunks chb sup)
-      (let ((c (car ks)))
-        (bind (p1 b1 s1) (fin-one-cid c (get dm c) orig-c orig-p chunks pchunks chb sup)
-          (fin-dirty-keys (cdr ks) dm orig-c orig-p chunks p1 b1 s1)))))
+      (cons pchunks (cons chb sup))
+      (let* ((pr (car prs))
+             (r (fin-one-cid (car pr) (cdr pr) orig-c orig-p chunks pchunks chb sup)))
+        (fin-dirty-pairs (cdr prs) orig-c orig-p chunks (car r) (car (cdr r)) (cdr (cdr r))))))
 
   ;; Pack & charge all dirty chunks touched during one chunk-direct apply-tid-run batch (at most once per unique cid).
   (def finalize-chunk-packs ((orig-c (map i64 (vec (? dbt/DbRow)))) (orig-p (map i64 PackedChunk))
                              (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk))
                              (chb i64) (dirty (list (pair i64 i64)))) -> (values (map i64 PackedChunk) i64 i64)
-    (cond
-      ((null dirty) (values pchunks chb 0))
-      ((dirty-strictly-desc-p (cdr dirty) (car (car dirty)))
-       (fin-dirty-pairs dirty orig-c orig-p chunks pchunks chb 0))
-      (t
-       (let ((dm (dedup-dirty-cids dirty (map))))
-         (fin-dirty-keys (map-keys dm) dm orig-c orig-p chunks pchunks chb 0))))))
+    (if (null dirty)
+      (values pchunks chb 0)
+      (let* ((prs (if (dirty-strictly-desc-p (cdr dirty) (car (car dirty)))
+                    dirty
+                    (let ((dm (dedup-dirty-cids dirty (map)))) (i64-map-to-pairs (map-keys dm) dm nil))))
+             (r (fin-dirty-pairs prs orig-c orig-p chunks pchunks chb 0)))
+        (values (car r) (car (cdr r)) (cdr (cdr r)))))))

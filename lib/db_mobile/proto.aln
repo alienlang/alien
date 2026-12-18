@@ -32,11 +32,11 @@
 ;;; ADMP-MAX-HEAP-BYTES); note that decode-msg also enforces ADMP-MAX-TOTAL-BYTES - len(raw)).
 ;;; Decoding runs a zero-allocation wire pre-scan (scan-mv, checking UTF-8 in place and checking i61 range and f64
 ;;; finiteness via raw u32 words without boxing) before materializing anything, so malformed or over-budget messages
-;;; allocate nothing at both -O1 and -O2; materialization then returns multiple values in registers, decodes i61
-;;; inline, and shares singleton null/boolean values, allocating zero per-element decode temporaries at both -O1 and
-;;; -O2. Nothing outside a message's own bytes is ever read, and no float is parsed or printed (section 11.2, L1).
+;;; allocate nothing at both -O1 and -O2; materialization then returns compact (val . next-off) pairs, decodes i61
+;;; inline, and shares singleton null/boolean values, avoiding heavy _rmv closure thunks on wasm32/native. Nothing
+;;; outside a message's own bytes is ever read, and no float is parsed or printed (section 11.2, L1).
 (module db_mobile.proto
-  (export ADMP-VERSION ADMP-HEADER-BYTES ADMP-MIN-BYTES ADMQ-MAX-BYTES ADMR-MAX-BYTES ADMP-MAX-DEPTH
+  (export ADMP-VERSION ADMP-MIN-BYTES ADMQ-MAX-BYTES ADMR-MAX-BYTES
     ADMP-MAX-LIST-ITEMS ADMP-VALUE-CHARGE ADMP-SLOT-CHARGE ADMP-MAX-HEAP-BYTES ADMP-MAX-TOTAL-BYTES
     ADMP-WASM-TOTAL-CAP admq-wasm-budget
     OP-CREATE OP-OPEN-SELECT OP-OPEN-BEGIN OP-INSPECT OP-LOAD OP-OPEN-END OP-STATS OP-POLL
@@ -61,7 +61,7 @@
   (def ADMP-VERSION () -> i64 1)
 
   ;; Size of the fixed header (magic, version, total length, code).
-  (def ADMP-HEADER-BYTES () -> i64 16)
+  (def- ADMP-HEADER-BYTES () -> i64 16)
 
   ;; Smallest valid message: the header, a one-byte body and the CRC.
   (def ADMP-MIN-BYTES () -> i64 21)
@@ -73,7 +73,7 @@
   (def ADMR-MAX-BYTES () -> i64 4194304)
 
   ;; Deepest nesting a body may have (the body itself is level 1).
-  (def ADMP-MAX-DEPTH () -> i64 8)
+  (def- ADMP-MAX-DEPTH () -> i64 8)
 
   ;; Most values one list may hold.
   (def ADMP-MAX-LIST-ITEMS () -> i64 65536)
@@ -371,177 +371,96 @@
   ;; Shared immutable scalar singletons allocated once per decode so null/bool elements need no per-element box.
   (struct Consts (v-null Mv) (v-false Mv) (v-true Mv))
 
-  ;; Map a nonzero decode error code (7..14) back to its ProtoErr variant.
+  ;; Map a nonzero decode error code (7..14) back to its ProtoErr variant (binary-split if avoids .data jump table).
   (def- err-of-code ((code i64)) -> ProtoErr
     (cond
-      ((fx= code 7) (ProtoTruncated))
-      ((fx= code 8) (ProtoBadTag))
-      ((fx= code 9) (ProtoBadInt))
-      ((fx= code 10) (ProtoBadReal))
-      ((fx= code 11) (ProtoBadUtf8))
-      ((fx= code 12) (ProtoListTooLong))
+      ((fx<= code 10)
+       (cond
+         ((fx<= code 8) (if (fx= code 7) (ProtoTruncated) (ProtoBadTag)))
+         ((fx= code 9) (ProtoBadInt))
+         (t (ProtoBadReal))))
+      ((fx<= code 12) (if (fx= code 11) (ProtoBadUtf8) (ProtoListTooLong)))
       ((fx= code 13) (ProtoTooDeep))
       (t (ProtoOverBudget))))
 
-  ;; Decode count values of raw[..end) starting at off into items (filling slots i..), at nesting level depth, with
-  ;; left bytes of heap budget remaining (the values' reservations are already charged) and rsv bytes reserved for
-  ;; the values still to come in enclosing lists (each takes at least one byte). Value i is decoded with the bytes
-  ;; of its count - i - 1 later siblings reserved too, so no nested list can claim them. Returns multiple values
-  ;; (v next left err-code) in registers with zero per-element heap temporaries; err-code = 0 on success.
-  (def- dec-items ((raw str) (end i64) (off i64) (depth i64) (items (!vec Mv)) (i i64) (count i64) (left i64)
-                   (rsv i64) (cs Consts))
-      -> (values Mv i64 i64 i64)
+  ;; Zero-allocation pre-scan of count list items starting at off; returns packed `(next << 26) | left` or `-err` (0 _rmv).
+  (def- scan-items ((raw str) (end i64) (off i64) (depth i64) (i i64) (count i64) (left i64) (rsv i64)) -> i64
     (if (fx>= i count)
-      (values (MvList items) off left 0)
-      (bind (v next left1 err) (dec-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)) cs)
-        (if (not (fx= err 0))
-          (values (consts-v-null cs) next left1 err)
-          (dec-items raw end next depth (vec-set items i v) (fx+ i 1) count left1 rsv cs)))))
+      (fxor (fxshl off 26) left)
+      (let ((r (scan-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)))))
+        (if (fx< r 0)
+          r
+          (scan-items raw end (fxshr r 26) depth (fx+ i 1) count (fxand r 67108863) rsv)))))
 
-  ;; Decode a length-prefixed payload (string or bytes) at off, whose tag byte precedes it, charging its length
-  ;; before copying it; its length must leave the rsv bytes owed to later values of enclosing lists, so a payload that
-  ;; would take them is rejected before it is copied or validated.
-  (def- dec-blob ((raw str) (end i64) (off i64) (left i64) (rsv i64) (text? bool) (cs Consts))
-      -> (values Mv i64 i64 i64)
-    (if (fx> (fx+ off 4) (fx- end rsv))
-      (values (consts-v-null cs) off left 7)
-      (let* ((n (bytes-u32-at raw off))
-             (start (fx+ off 4)))
-        (cond
-          ((fx> n (fx- (fx- end start) rsv)) (values (consts-v-null cs) off left 7))
-          ((fx> (blob-charge n) left) (values (consts-v-null cs) off left 14))
-          (t (let ((s (sub raw start (fx+ start n)))
-                   (rest (fx- left (blob-charge n))))
-               (cond
-                 ((not text?) (values (MvBytes s) (fx+ start n) rest 0))
-                 ((sc/dbm-utf8-valid-p s) (values (MvStr s) (fx+ start n) rest 0))
-                 (t (values (consts-v-null cs) off left 11)))))))))
+  ;; Zero-allocation pre-scan of one value of raw[..end) at off; returns packed `(next << 26) | left` (>= 0) or `-err` (7..14).
+  (def- scan-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> i64
+    (let ((lim (fx- end rsv)))
+      (if (fx>= off lim)
+        -7
+        (let ((tag (byte raw off)) (p (fx+ off 1)))
+          (cond
+            ((fx<= tag 2) (fxor (fxshl p 26) left))
+            ((or (fx= tag 3) (fx= tag 4))
+             (cond
+               ((fx> (fx+ p 8) lim) -7)
+               ((fx= tag 4)
+                (if (not (fx= (fxand (bytes-u32-at raw (fx+ p 4)) 2146435072) 2146435072))
+                  (fxor (fxshl (fx+ p 8) 26) left)
+                  -10))
+               (t (let ((top4 (fxand (bytes-u32-at raw (fx+ p 4)) 4026531840)))
+                    (if (or (fx= top4 0) (fx= top4 4026531840)) (fxor (fxshl (fx+ p 8) 26) left) -9)))))
+            ((or (fx= tag 5) (fx= tag 6))
+             (if (fx> (fx+ p 4) lim)
+               -7
+               (let* ((n (bytes-u32-at raw p)) (start (fx+ p 4)) (bc (blob-charge n)))
+                 (cond
+                   ((fx> n (fx- lim start)) -7)
+                   ((fx> bc left) -14)
+                   ((and (fx= tag 5) (not (sc/dbm-utf8-range-p raw start (fx+ start n)))) -11)
+                   (t (fxor (fxshl (fx+ start n) 26) (fx- left bc)))))))
+            ((fx= tag 7)
+             (if (fx> (fx+ p 4) lim)
+               -7
+               (let* ((count (bytes-u32-at raw p))
+                      (start (fx+ p 4))
+                      (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
+                 (cond
+                   ((fx> count (ADMP-MAX-LIST-ITEMS)) -12)
+                   ((fx> count (fx- lim start)) -7)
+                   ((fx> need left) -14)
+                   ((fx= count 0) (fxor (fxshl start 26) (fx- left need)))
+                   ((fx>= depth (ADMP-MAX-DEPTH)) -13)
+                   (t (scan-items raw end start (fx+ depth 1) 0 count (fx- left need) rsv))))))
+            (t -8))))))
 
-  ;; Zero-allocation pre-scan of count list items starting at off; returns (values next left err-code).
-  (def- scan-items ((raw str) (end i64) (off i64) (depth i64) (i i64) (count i64) (left i64) (rsv i64))
-      -> (values i64 i64 i64)
+  ;; Materialize count already-pre-scanned list elements starting at off into items (zero redundant checks or _rmv).
+  (def- dec-items-ok ((raw str) (off i64) (items (!vec Mv)) (i i64) (count i64) (cs Consts)) -> (pair Mv i64)
     (if (fx>= i count)
-      (values off left 0)
-      (bind (next left1 err) (scan-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)))
-        (if (not (fx= err 0))
-          (values next left1 err)
-          (scan-items raw end next depth (fx+ i 1) count left1 rsv)))))
+      (cons (MvList items) off)
+      (let ((pr (dec-mv-ok raw off cs)))
+        (dec-items-ok raw (cdr pr) (vec-set items i (car pr)) (fx+ i 1) count cs))))
 
-  ;; Zero-allocation pre-scan of a length-prefixed string or byte string at off (validates UTF-8 in place).
-  (def- scan-blob ((raw str) (end i64) (off i64) (left i64) (rsv i64) (text? bool)) -> (values i64 i64 i64)
-    (if (fx> (fx+ off 4) (fx- end rsv))
-      (values off left 7)
-      (let* ((n (bytes-u32-at raw off))
-             (start (fx+ off 4)))
-        (cond
-          ((fx> n (fx- (fx- end start) rsv)) (values off left 7))
-          ((fx> (blob-charge n) left) (values off left 14))
-          ((and text? (not (sc/dbm-utf8-range-p raw start (fx+ start n)))) (values off left 11))
-          (t (values (fx+ start n) (fx- left (blob-charge n)) 0))))))
-
-  ;; Zero-allocation pre-scan of an 8-byte scalar (i61 or finite f64) at off; checks IEEE-754 finiteness directly on
-  ;; the high u32 exponent bits (0x7FF00000 = 2146435072) so no f64 is boxed at -O1 or -O2.
-  (def- scan-word ((raw str) (end i64) (off i64) (left i64) (rsv i64) (real? bool)) -> (values i64 i64 i64)
-    (cond
-      ((fx> (fx+ off 8) (fx- end rsv)) (values off left 7))
-      (real?
-       (if (not (fx= (fxand (bytes-u32-at raw (fx+ off 4)) 2146435072) 2146435072))
-         (values (fx+ off 8) left 0)
-         (values off left 10)))
-      (t (let ((top4 (fxand (bytes-u32-at raw (fx+ off 4)) 4026531840)))
-           (if (or (fx= top4 0) (fx= top4 4026531840))
-             (values (fx+ off 8) left 0)
-             (values off left 9))))))
-
-  ;; Zero-allocation pre-scan of a list header and its elements at off.
-  (def- scan-list ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> (values i64 i64 i64)
-    (if (fx> (fx+ off 4) (fx- end rsv))
-      (values off left 7)
-      (let* ((count (bytes-u32-at raw off))
-             (start (fx+ off 4))
-             (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
-        (cond
-          ((fx> count (ADMP-MAX-LIST-ITEMS)) (values off left 12))
-          ((fx> count (fx- (fx- end start) rsv)) (values off left 7))
-          ((fx> need left) (values off left 14))
-          ((fx= count 0) (values start (fx- left need) 0))
-          ((fx>= depth (ADMP-MAX-DEPTH)) (values off left 13))
-          (t (scan-items raw end start (fx+ depth 1) 0 count (fx- left need) rsv))))))
-
-  ;; Zero-allocation pre-scan of one value of raw[..end) at off; validates every tag, bound, reservation, depth,
-  ;; UTF-8 slice, finite f64, i61 range, and heap charge before any allocation occurs.
-  (def- scan-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> (values i64 i64 i64)
-    (if (fx>= off (fx- end rsv))
-      (values off left 7)
-      (let ((tag (byte raw off))
-            (p (fx+ off 1)))
-        (cond
-          ((or (fx= tag 0) (fx= tag 1) (fx= tag 2)) (values p left 0))
-          ((fx= tag 3) (scan-word raw end p left rsv nil))
-          ((fx= tag 4) (scan-word raw end p left rsv t))
-          ((fx= tag 5) (scan-blob raw end p left rsv t))
-          ((fx= tag 6) (scan-blob raw end p left rsv nil))
-          ((fx= tag 7) (scan-list raw end p depth left rsv))
-          (t (values off left 8))))))
-
-  ;; Decode an 8-byte scalar (integer or f64) at off inline with zero temporary allocations at -O1 and -O2.
-  (def- dec-word ((raw str) (end i64) (off i64) (left i64) (rsv i64) (real? bool) (cs Consts))
-      -> (values Mv i64 i64 i64)
-    (cond
-      ((fx> (fx+ off 8) (fx- end rsv)) (values (consts-v-null cs) off left 7))
-      (real?
-       (if (not (fx= (fxand (bytes-u32-at raw (fx+ off 4)) 2146435072) 2146435072))
-         (values (MvReal (bytes-f64-at raw off)) (fx+ off 8) left 0)
-         (values (consts-v-null cs) off left 10)))
-      (t (let* ((lo (bytes-u32-at raw off))
-                (hi (bytes-u32-at raw (fx+ off 4)))
-                (top4 (fxand hi 4026531840)))
-           (cond
-             ((fx= top4 0) (values (MvInt (fxor lo (fxshl hi 32))) (fx+ off 8) left 0))
-             ((fx= top4 4026531840)
-              (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
-                (values (MvInt (fx+ (sc/DBM-I61-MIN) low60)) (fx+ off 8) left 0)))
-             (t (values (consts-v-null cs) off left 9)))))))
-
-  ;; Decode a list header at off and its values. The count is checked against the list limit, the bytes left after
-  ;; the rsv bytes reserved for later values of enclosing lists (every value takes at least one), the depth limit and
-  ;; the heap budget (the vector's slot charge and every element's reservation) before the element vector is
-  ;; allocated, so the live element slots of all pending lists never exceed the message's own bytes.
-  (def- dec-list ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64) (cs Consts))
-      -> (values Mv i64 i64 i64)
-    (if (fx> (fx+ off 4) (fx- end rsv))
-      (values (consts-v-null cs) off left 7)
-      (let* ((count (bytes-u32-at raw off))
-             (start (fx+ off 4))
-             (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
-        (cond
-          ((fx> count (ADMP-MAX-LIST-ITEMS)) (values (consts-v-null cs) off left 12))
-          ((fx> count (fx- (fx- end start) rsv)) (values (consts-v-null cs) off left 7))
-          ((fx> need left) (values (consts-v-null cs) off left 14))
-          ((fx= count 0) (values (MvList (vec)) start (fx- left need) 0))
-          ((fx>= depth (ADMP-MAX-DEPTH)) (values (consts-v-null cs) off left 13))
-          (t (dec-items raw end start (fx+ depth 1) (vec-make count (consts-v-null cs)) 0 count (fx- left need) rsv
-                        cs))))))
-
-  ;; Decode one value of raw[..end) at off at nesting level depth, with left bytes of heap budget (its own
-  ;; reservation already charged) and rsv bytes reserved for later values of enclosing lists. The recursion depth
-  ;; is bounded by ADMP-MAX-DEPTH.
-  (def- dec-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64) (cs Consts))
-      -> (values Mv i64 i64 i64)
-    (if (fx>= off (fx- end rsv))
-      (values (consts-v-null cs) off left 7)
-      (let ((tag (byte raw off))
-            (p (fx+ off 1)))
-        (cond
-          ((fx= tag 0) (values (consts-v-null cs) p left 0))
-          ((fx= tag 1) (values (consts-v-false cs) p left 0))
-          ((fx= tag 2) (values (consts-v-true cs) p left 0))
-          ((fx= tag 3) (dec-word raw end p left rsv nil cs))
-          ((fx= tag 4) (dec-word raw end p left rsv t cs))
-          ((fx= tag 5) (dec-blob raw end p left rsv t cs))
-          ((fx= tag 6) (dec-blob raw end p left rsv nil cs))
-          ((fx= tag 7) (dec-list raw end p depth left rsv cs))
-          (t (values (consts-v-null cs) off left 8))))))
+  ;; Materialize one already-pre-scanned Mv value at off (scan-mv already proved bounds, UTF-8, finiteness & budget).
+  (def- dec-mv-ok ((raw str) (off i64) (cs Consts)) -> (pair Mv i64)
+    (let ((tag (byte raw off)) (p (fx+ off 1)))
+      (cond
+        ((fx= tag 0) (cons (consts-v-null cs) p))
+        ((fx= tag 1) (cons (consts-v-false cs) p))
+        ((fx= tag 2) (cons (consts-v-true cs) p))
+        ((fx= tag 3)
+         (let* ((lo (bytes-u32-at raw p)) (hi (bytes-u32-at raw (fx+ p 4)))
+                (n (if (fx= (fxand hi 4026531840) 0)
+                     (fxor lo (fxshl hi 32))
+                     (fx+ (sc/DBM-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
+           (cons (MvInt n) (fx+ p 8))))
+        ((fx= tag 4) (cons (MvReal (bytes-f64-at raw p)) (fx+ p 8)))
+        ((or (fx= tag 5) (fx= tag 6))
+         (let* ((n (bytes-u32-at raw p)) (start (fx+ p 4)) (s (sub raw start (fx+ start n))))
+           (cons (if (fx= tag 5) (MvStr s) (MvBytes s)) (fx+ start n))))
+        (t (let ((count (bytes-u32-at raw p)))
+             (if (fx= count 0)
+               (cons (MvList (vec)) (fx+ p 4))
+               (dec-items-ok raw (fx+ p 4) (vec-make count (consts-v-null cs)) 0 count cs)))))))
 
   ;; Decode one message with the given magic and size limit; request? selects the operation or status check.
   (def- decode-msg ((raw str) (magic str) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
@@ -560,17 +479,14 @@
              (cond
                ((not (if request? (admq-op-valid-p code) (admr-status-valid-p code))) (res/Err (ProtoBadCode)))
                ((fx< eff (ADMP-VALUE-CHARGE)) (res/Err (ProtoOverBudget)))
-               (t (let ((body-end (fx- n 4))
-                        (body-budget (fx- eff (ADMP-VALUE-CHARGE))))
-                    (bind (snext _sleft serr) (scan-mv raw body-end (ADMP-HEADER-BYTES) 1 body-budget 0)
-                      (cond
-                        ((not (fx= serr 0)) (res/Err (err-of-code serr)))
-                        ((not (fx= snext body-end)) (res/Err (ProtoTrailing)))
-                        (t (let ((cs (make-consts (MvNull) (MvBool nil) (MvBool t))))
-                             (bind (v _next _left derr) (dec-mv raw body-end (ADMP-HEADER-BYTES) 1 body-budget 0 cs)
-                               (if (not (fx= derr 0))
-                                 (res/Err (err-of-code derr))
-                                 (res/Ok (make-msg code v))))))))))))))))
+               (t (let* ((body-end (fx- n 4))
+                         (sr (scan-mv raw body-end (ADMP-HEADER-BYTES) 1 (fx- eff (ADMP-VALUE-CHARGE)) 0)))
+                    (cond
+                      ((fx< sr 0) (res/Err (err-of-code (fx- 0 sr))))
+                      ((not (fx= (fxshr sr 26) body-end)) (res/Err (ProtoTrailing)))
+                      (t (let* ((cs (make-consts (MvNull) (MvBool nil) (MvBool t)))
+                                (pr (dec-mv-ok raw (ADMP-HEADER-BYTES) cs)))
+                           (res/Ok (make-msg code (car pr))))))))))))))
 
   ;; Decode a request; budget bounds, in bytes, the heap its body may materialize (the caller's admitted budget).
   (def admq-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)

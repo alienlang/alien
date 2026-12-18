@@ -10,10 +10,10 @@
   (export
     VerifiedSegId VerifiedCache VerifiedView VblkResult
     make-vblkresult vblkresult-vcache vblkresult-dirty vblkresult-corrupt-id vblkresult-val vv-vblk-err
-    vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-owner-id vv-segid-seg-key vv-heap-overhead
-    vv-cache-owner-id vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
+    vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-segid-seg-key vv-heap-overhead
+    vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
     vv-cache-new vv-open-eager vv-open-eager-any vv-open-lazy
-    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-i64-at vv-eq-str-at vv-to-str vv-verify-all-blocks
+    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-eq-str-at vv-to-str vv-verify-all-blocks
     vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager
     vv-bsearch-exact-i61 vv-bsearch-lower-i61 vv-lookup-row-span
     vv-evict-seg-key vv-cache-evict-keys vv-cache-retain-ids vv-clear-cache
@@ -116,7 +116,7 @@
       (_ nil)))
 
   ;; Owner handle incarnation id bound to vv (0 for eager/forged views).
-  (def vv-owner-id ((vv VerifiedView)) -> i64
+  (def- vv-owner-id ((vv VerifiedView)) -> i64
     (match vv
       ((PrivView br _ _ sp)
        (if (and (eq br vv-brand-fn) (not (null sp)))
@@ -141,7 +141,7 @@
     (segid-key-checked id))
 
   ;; Return the owner incarnation id of vcache (0 if forged).
-  (def vv-cache-owner-id ((vcache VerifiedCache)) -> i64
+  (def- vv-cache-owner-id ((vcache VerifiedCache)) -> i64
     (match vcache
       ((PrivCache br oid _ _) (if (eq br vv-brand-fn) oid 0))
       (_ 0)))
@@ -305,40 +305,33 @@
              (make-vblkresult vc-part dirty id (res/Err (cd/CodecBadPayload))))
            (ensure-blocks-loop raw plen bcrcs id gtag coid cgen cents vcache (bm-set-bit bm b) t (fx+ b 1) b-hi))))))
 
+  ;; Forward an error from vv-ensure-range preserving vcache, dirty flag, and corrupt-id.
+  (def- (vv-fwd a) ((vr (VblkResult (res/Result bool cd/CodecErr))) (e cd/CodecErr))
+      -> (VblkResult (res/Result a cd/CodecErr))
+    (vv-vblk-err (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) e ""))
+
   ;; Verify payload byte range [off, off + length) of vv before any semantic read.
-  ;; Checks runtime brand on vv and vcache, enforces empty/invalid span prechecks BEFORE owner check or raw loads,
-  ;; and sets corrupt-id ONLY on genuine 64 KiB block CRC32C mismatch (NEVER on caller span/owner/forgery errors).
   (def vv-ensure-range ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64)) -> (VblkResult (res/Result bool cd/CodecErr))
     (match vv
       ((PrivView vbr raw plen sp)
-        (cond
-          ((not (eq vbr vv-brand-fn))
-           (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload))))
-          ((or (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length)))
-           (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload))))
-          ((fx= length 0)
-           (make-vblkresult vcache nil nil (res/Ok t)))
-          ((null sp)
-           (make-vblkresult vcache nil nil (res/Ok t)))
-          (t
-           (match vcache
-             ((PrivCache cbr coid cgen cents)
-              (if (not (eq cbr vv-brand-fn))
-                (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload)))
-                (let* ((id (lazyspec-id sp))
-                       (oid (segid-owner-checked id))
-                       (gtag (segid-gen-checked id))
-                       (ent (if (fx< gtag 0) nil (get-or cents gtag nil))))
-                  (if (or (fx< oid 0) (not (fx= oid coid)) (null ent)
-                          (not (equal (verifiedentry-entry-id ent) id))
-                          (not (equal (verifiedentry-entry-raw ent) raw)))
-                    (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload)))
-                    (let ((b-lo (fxshr off 16))
-                          (b-hi (fxshr (fx- (fx+ off length) 1) 16)))
-                      (ensure-blocks-loop raw plen (lazyspec-block-crcs sp) id gtag coid cgen cents vcache
-                                          (verifiedentry-bm ent) nil b-lo b-hi))))))
-             (_ (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload))))))))
-      (_ (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload))))))
+       (cond
+         ((or (not (eq vbr vv-brand-fn)) (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length)))
+          (vv-vblk-err vcache nil nil (cd/CodecBadPayload) ""))
+         ((or (fx= length 0) (null sp))
+          (make-vblkresult vcache nil nil (res/Ok t)))
+         (t
+          (match vcache
+            ((PrivCache cbr coid cgen cents)
+             (let* ((id (lazyspec-id sp)) (oid (segid-owner-checked id)) (gtag (segid-gen-checked id))
+                    (ent (if (or (not (eq cbr vv-brand-fn)) (fx< gtag 0)) nil (get-or cents gtag nil))))
+               (if (or (fx< oid 0) (not (fx= oid coid)) (null ent)
+                       (not (equal (verifiedentry-entry-id ent) id))
+                       (not (equal (verifiedentry-entry-raw ent) raw)))
+                 (vv-vblk-err vcache nil nil (cd/CodecBadPayload) "")
+                 (ensure-blocks-loop raw plen (lazyspec-block-crcs sp) id gtag coid cgen cents vcache
+                                     (verifiedentry-bm ent) nil (fxshr off 16) (fxshr (fx- (fx+ off length) 1) 16)))))
+            (_ (vv-vblk-err vcache nil nil (cd/CodecBadPayload) ""))))))
+      (_ (vv-vblk-err vcache nil nil (cd/CodecBadPayload) ""))))
 
   ;; Extract raw ext-bytes from a brand-verified VerifiedView (sole internal helper after vv-ensure-range succeeds).
   (def- vv-raw-checked ((vv VerifiedView)) -> ext-bytes
@@ -355,7 +348,7 @@
       -> (VblkResult (res/Result i64 cd/CodecErr))
     (let ((vr (vv-ensure-range vv vcache off 1)))
       (match (vblkresult-val vr)
-        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vv-fwd vr e))
         ((res/Ok _)
          (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
                           (res/Ok (ext-bytes-u8-at (vv-raw-checked vv) (fx+ (sg/ADMS-HEADER-BYTES) off))))))))
@@ -365,7 +358,7 @@
       -> (VblkResult (res/Result i64 cd/CodecErr))
     (let ((vr (vv-ensure-range vv vcache off 4)))
       (match (vblkresult-val vr)
-        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vv-fwd vr e))
         ((res/Ok _)
          (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
                           (res/Ok (ext-bytes-u32-at (vv-raw-checked vv) (fx+ (sg/ADMS-HEADER-BYTES) off))))))))
@@ -375,29 +368,12 @@
       -> (VblkResult (res/Result i64 cd/CodecErr))
     (let ((vr (vv-ensure-range vv vcache off 8)))
       (match (vblkresult-val vr)
-        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vv-fwd vr e))
         ((res/Ok _)
-         (let* ((raw (vv-raw-checked vv))
-                (pos (fx+ (sg/ADMS-HEADER-BYTES) off))
-                (lo (ext-bytes-u32-at raw pos))
-                (hi (ext-bytes-u32-at raw (fx+ pos 4)))
-                (top4 (fxand hi 4026531840)))
-           (cond
-             ((fx= top4 0)
-              (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
-                               (res/Ok (fxor lo (fxshl hi 32)))))
-             ((fx= top4 4026531840)
-              (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
-                (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
-                                 (res/Ok (fx+ (dbt/DB-I61-MIN) low60)))))
-             (t
-              (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vv-id vv)
-                               (res/Err (cd/CodecBadPayload))))))))))
-
-  ;; Alias of vv-i61-at for canonical signed 61-bit integers stored in 8-byte LE slots.
-  (def vv-i64-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
-      -> (VblkResult (res/Result i64 cd/CodecErr))
-    (vv-i61-at vv vcache off))
+         (let ((pk (raw-i61-at (vv-raw-checked vv) (fx+ (sg/ADMS-HEADER-BYTES) off))))
+           (if (null pk)
+             (vv-vblk-err (vblkresult-vcache vr) (vblkresult-dirty vr) (vv-id vv) (cd/CodecBadPayload) "")
+             (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil (res/Ok pk))))))))
 
   ;; Check whether verified payload bytes at [off, off + len(needle)) equal needle.
   (def vv-eq-str-at ((vv VerifiedView) (vcache VerifiedCache) (off i64) (needle str))
@@ -405,19 +381,18 @@
     (let* ((nlen (len needle))
            (vr (vv-ensure-range vv vcache off nlen)))
       (match (vblkresult-val vr)
-        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vv-fwd vr e))
         ((res/Ok _)
-         (if (fx= nlen 0)
-           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil (res/Ok t))
-           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
-                            (res/Ok (ext-bytes-eq-str-at (vv-raw-checked vv) (fx+ (sg/ADMS-HEADER-BYTES) off) needle))))))))
+         (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                          (res/Ok (or (fx= nlen 0)
+                                      (ext-bytes-eq-str-at (vv-raw-checked vv) (fx+ (sg/ADMS-HEADER-BYTES) off) needle))))))))
 
   ;; Copy verified payload bytes [off, off + length) into a heap str (empty string when length == 0 and valid off).
   (def vv-to-str ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
       -> (VblkResult (res/Result str cd/CodecErr))
     (let ((vr (vv-ensure-range vv vcache off length)))
       (match (vblkresult-val vr)
-        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vv-fwd vr e))
         ((res/Ok _)
          (if (fx= length 0)
            (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil (res/Ok ""))
@@ -435,38 +410,14 @@
          (t (vv-ensure-range vv vcache 0 plen))))
       (_ (make-vblkresult vcache nil nil (res/Err (cd/CodecBadPayload))))))
 
-  ;; Inlined str-chunk PK strict-ascending scan (0 runtime calls per PK!); returns last-pk if ok, or else via bool.
-  (def- scan-pks-str-loop ((s str) (pos i64) (end-pos i64) (prev-pk i64)) -> bool
+  ;; Zero-alloc strict-ascending canonical i61 PK scan directly over raw[pos..end-pos) (zero arena/GC growth).
+  (def- scan-pks-eager-loop ((raw ext-bytes) (pos i64) (end-pos i64) (prev-pk i64)) -> bool
     (if (fx>= pos end-pos)
       t
-      (let* ((lo (bytes-u32-at s pos))
-             (hi (bytes-u32-at s (fx+ pos 4)))
-             (top4 (fxand hi 4026531840)))
-        (if (and (not (fx= top4 0)) (not (fx= top4 4026531840)))
-          nil
-          (let ((pk (if (fx= top4 0)
-                      (fxor lo (fxshl hi 32))
-                      (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
-            (if (fx<= pk prev-pk)
-              nil
-              (scan-pks-str-loop s (fx+ pos 8) end-pos pk)))))))
-
-  ;; Chunked 32 KiB (4096 PKs) arena-scoped eager PK strict-ascending scan (0 GC growth!).
-  (def- scan-pks-eager-chunks ((raw ext-bytes) (pos i64) (end-pos i64) (prev-pk i64)) -> bool
-    (if (fx>= pos end-pos)
-      t
-      (let* ((rem (fx- end-pos pos))
-             (clen (if (fx> rem 32768) 32768 rem))
-             (ok (with-arena (scan-pks-str-loop (ext-bytes-to-str raw pos clen) 0 clen prev-pk))))
-        (if (not ok)
-          nil
-          (let* ((lpos (fx- (fx+ pos clen) 8))
-                 (lo (ext-bytes-u32-at raw lpos))
-                 (hi (ext-bytes-u32-at raw (fx+ lpos 4)))
-                 (lpk (if (fx= (fxand hi 4026531840) 0)
-                        (fxor lo (fxshl hi 32))
-                        (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
-            (scan-pks-eager-chunks raw (fx+ pos clen) end-pos lpk))))))
+      (let ((v (ext-bytes-i64-at raw pos)))
+        (if (and (fixnump v) (fx> (fx+ v 0) prev-pk))
+          (scan-pks-eager-loop raw (fx+ pos 8) end-pos (fx+ v 0))
+          nil))))
 
   ;; Verify strictly ascending canonical i61 PKs in [0..nrows) with zero GC growth on a genuine eager VerifiedView.
   (def vv-scan-pks-strict-asc-eager ((vv VerifiedView) (pk-off i64) (nrows i64)) -> bool
@@ -480,26 +431,17 @@
          ((fx= nrows 0) t)
          (t (let* ((b0 (fx+ (sg/ADMS-HEADER-BYTES) pk-off))
                    (pk0 (ext-bytes-i64-at raw b0)))
-              (and (fixnump pk0) (scan-pks-eager-chunks raw (fx+ b0 8) (fx+ b0 (fxshl nrows 3)) (fx+ pk0 0)))))))
+              (and (fixnump pk0) (scan-pks-eager-loop raw (fx+ b0 8) (fx+ b0 (fxshl nrows 3)) (fx+ pk0 0)))))))
       (_ nil)))
 
-  ;; Inlined str-chunk row-offset monotonicity scan (0 runtime calls per offset!); returns last offset or -1 on err.
-  (def- scan-offs-str-loop ((s str) (pos i64) (end-pos i64) (prev-o i64) (end-off i64)) -> i64
-    (if (fx>= pos end-pos)
-      prev-o
-      (let ((oi (bytes-u32-at s pos)))
-        (if (or (fx< oi prev-o) (fx> oi end-off))
-          -1
-          (scan-offs-str-loop s (fx+ pos 4) end-pos oi end-off)))))
-
-  ;; Chunked 32 KiB (8192 offsets) arena-scoped eager offset monotonicity scan (0 GC growth!).
-  (def- scan-offs-eager-chunks ((raw ext-bytes) (pos i64) (end-pos i64) (prev-o i64) (end-off i64)) -> bool
+  ;; Zero-alloc monotonic row-offset scan directly over raw[pos..end-pos) ending at end-off (zero arena/GC growth).
+  (def- scan-offs-eager-loop ((raw ext-bytes) (pos i64) (end-pos i64) (prev-o i64) (end-off i64)) -> bool
     (if (fx>= pos end-pos)
       (fx= prev-o end-off)
-      (let* ((rem (fx- end-pos pos))
-             (clen (if (fx> rem 32768) 32768 rem))
-             (last-o (with-arena (scan-offs-str-loop (ext-bytes-to-str raw pos clen) 0 clen prev-o end-off))))
-        (if (fx< last-o 0) nil (scan-offs-eager-chunks raw (fx+ pos clen) end-pos last-o end-off)))))
+      (let ((oi (ext-bytes-u32-at raw pos)))
+        (if (or (fx< oi prev-o) (fx> oi end-off))
+          nil
+          (scan-offs-eager-loop raw (fx+ pos 4) end-pos oi end-off)))))
 
   ;; Verify monotonically non-decreasing row offsets [1..nrows] ending at end-off with zero GC growth on eager view.
   (def vv-scan-offs-mono-eager ((vv VerifiedView) (offs-off i64) (nrows i64) (dstart i64) (end-off i64)) -> bool
@@ -511,23 +453,22 @@
               (fx> offs-off (fx- plen (fxshl (fx+ nrows 1) 2))))
           nil)
          (t (let ((b0 (fx+ (sg/ADMS-HEADER-BYTES) offs-off)))
-              (scan-offs-eager-chunks raw (fx+ b0 4) (fx+ b0 (fxshl (fx+ nrows 1) 2)) dstart end-off)))))
+              (scan-offs-eager-loop raw (fx+ b0 4) (fx+ b0 (fxshl (fx+ nrows 1) 2)) dstart end-off)))))
       (_ nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-Alloc Unboxed Single-Session Binary Search & Row-Span Verification
   ;; ---------------------------------------------------------------------------
 
-  ;; Decode canonical signed 61-bit integer directly at raw[pos..pos+8) after block verification (1 ext-bytes call).
-  (def- raw-i61-at ((raw ext-bytes) (pos i64)) -> (values i64 bool)
-    (let ((v (ext-bytes-i64-at raw pos)))
-      (if (fixnump v) (values (fx+ v 0) t) (values 0 nil))))
+  ;; Decode canonical signed 61-bit integer directly at raw[pos..pos+8) after block verification (nil if out of i61).
+  (def- raw-i61-at ((raw ext-bytes) (pos i64)) -> (? i64)
+    (let ((v (ext-bytes-i64-at raw pos))) (if (fixnump v) (fx+ v 0) nil)))
 
-  ;; Verify lazy blocks [b..b-hi] updating bm only when missing (0 alloc on warm hit; preserves partial progress).
+  ;; Verify lazy blocks [b..b-hi] updating bm only when missing; returns (status . bm) where bit1=ok, bit0=dirty (0 _rmv).
   (def- ensure-bm-loop ((raw ext-bytes) (plen i64) (bcrcs str) (bm u8-vec) (dirty bool) (b i64) (b-hi i64))
-      -> (values bool u8-vec bool)
+      -> (pair i64 u8-vec)
     (cond
-      ((fx> b b-hi) (values t bm dirty))
+      ((fx> b b-hi) (cons (if dirty 3 2) bm))
       ((bm-bit-set-p bm b) (ensure-bm-loop raw plen bcrcs bm dirty (fx+ b 1) b-hi))
       (t
        (let* ((blk-off (fxshl b 16))
@@ -536,122 +477,90 @@
               (got (ext-bytes-crc32c 0 raw (fx+ (sg/ADMS-HEADER-BYTES) blk-off) blen))
               (want (bytes-u32-at bcrcs (fx* b 4))))
          (if (not (fx= got want))
-           (values nil bm dirty)
+           (cons (if dirty 1 0) bm)
            (ensure-bm-loop raw plen bcrcs (bm-set-bit bm b) t (fx+ b 1) b-hi))))))
 
-  ;; Verify payload byte range [off, off + length) against bm (0 alloc on warm hit).
+  ;; Verify payload byte range [off, off + length) against bm; returns (status . bm) where bit1=ok, bit0=dirty (0 _rmv).
   (def- ensure-bm-span ((raw ext-bytes) (plen i64) (bcrcs str) (bm u8-vec) (dirty bool) (off i64) (length i64))
-      -> (values bool u8-vec bool)
+      -> (pair i64 u8-vec)
     (cond
-      ((or (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length))) (values nil bm dirty))
-      ((fx= length 0) (values t bm dirty))
+      ((or (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length))) (cons (if dirty 1 0) bm))
+      ((fx= length 0) (cons (if dirty 3 2) bm))
       (t (ensure-bm-loop raw plen bcrcs bm dirty (fxshr off 16) (fxshr (fx- (fx+ off length) 1) 16)))))
 
-  ;; Read verified canonical i61 PK at index idx directly using session bm (0 alloc on warm hit).
+  ;; Read verified canonical i61 PK at index idx directly using session bm; returns ((pk . status) . bm) (0 _rmv).
   (def- sess-pk-at ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (idx i64) (bm u8-vec) (dirty bool))
+      -> (pair (pair i64 i64) u8-vec)
+    (let* ((off (fx+ pk-off (fx* idx 8)))
+           (er (ensure-bm-span raw plen bcrcs bm dirty off 8))
+           (st (car er)) (bm1 (cdr er)))
+      (if (fx< st 2)
+        (cons (cons 0 st) bm1)
+        (let ((pk (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))))
+          (if (null pk) (cons (cons 0 (fxand st 1)) bm1) (cons (cons pk st) bm1))))))
+
+  ;; Verify boundary neighbors for lazy exact hit or lower bound against tightest visited pivot bounds.
+  (def- sess-neighbors ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (pos i64) (ref-pk i64)
+                        (exact? bool) (has-lo bool) (lo-idx i64) (lo-pk i64)
+                        (has-hi bool) (hi-idx i64) (hi-pk i64) (bm u8-vec) (dirty bool))
       -> (values i64 bool u8-vec bool)
-    (let ((off (fx+ pk-off (fx* idx 8))))
-      (bind (ok bm1 d1) (ensure-bm-span raw plen bcrcs bm dirty off 8)
-        (if (not ok)
-          (values 0 nil bm1 d1)
-          (bind (pk pk-ok) (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))
-            (values pk pk-ok bm1 d1))))))
+    (let ((r-idx (if exact? (fx+ pos 1) pos)))
+      (bind (lpk lok bm1 d1)
+        (if (fx> pos 0)
+          (let* ((li (fx- pos 1))
+                 (pr1 (sess-pk-at raw plen bcrcs pk-off li bm dirty))
+                 (pk1 (car (car pr1))) (st1 (cdr (car pr1))) (b1 (cdr pr1))
+                 (lo-ok (or (not has-lo) (if (fx> li lo-idx) (fx< lo-pk pk1) (fx<= lo-pk pk1)))))
+            (values pk1 (and (fx>= st1 2) (fx< pk1 ref-pk) lo-ok) b1 (not (fx= (fxand st1 1) 0))))
+          (values 0 t bm dirty))
+        (cond
+          ((not lok) (values -1 nil bm1 d1))
+          ((fx< r-idx nr)
+           (let* ((pr2 (sess-pk-at raw plen bcrcs pk-off r-idx bm1 d1))
+                  (rpk (car (car pr2))) (st2 (cdr (car pr2))) (bm2 (cdr pr2)) (d2 (not (fx= (fxand st2 1) 0)))
+                  (hi-ok (or (not has-hi) (if (fx< r-idx hi-idx) (fx< rpk hi-pk) (fx<= rpk hi-pk))))
+                  (ord-ok (if exact? (fx< ref-pk rpk) (and (fx<= ref-pk rpk) (or (fx= pos 0) (fx< lpk rpk))))))
+             (if (and (fx>= st2 2) ord-ok hi-ok) (values pos t bm2 d2) (values -1 nil bm2 d2))))
+          (t (values pos t bm1 d1))))))
 
-  ;; Verify immediate left/right neighbors on lazy exact hit against mpk and tightest visited pivot bounds.
-  (def- sess-exact-neighbors ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (mid i64) (mpk i64)
-                              (has-lo bool) (lo-idx i64) (lo-pk i64) (has-hi bool) (hi-idx i64) (hi-pk i64)
-                              (bm u8-vec) (dirty bool)) -> (values i64 bool u8-vec bool)
-    (bind (lok bm1 d1)
-      (if (fx> mid 0)
-        (bind (lpk ok1 b1 dd1) (sess-pk-at raw plen bcrcs pk-off (fx- mid 1) bm dirty)
-          (let ((lo-ok (or (not has-lo) (if (fx> (fx- mid 1) lo-idx) (fx< lo-pk lpk) (fx<= lo-pk lpk)))))
-            (values (and ok1 (fx< lpk mpk) lo-ok) b1 dd1)))
-        (values t bm dirty))
-      (cond
-        ((not lok) (values -1 nil bm1 d1))
-        ((fx< (fx+ mid 1) nr)
-         (bind (rpk ok2 bm2 d2) (sess-pk-at raw plen bcrcs pk-off (fx+ mid 1) bm1 d1)
-           (let ((hi-ok (or (not has-hi) (if (fx< (fx+ mid 1) hi-idx) (fx< rpk hi-pk) (fx<= rpk hi-pk)))))
-             (if (and ok2 (fx< mpk rpk) hi-ok) (values mid t bm2 d2) (values -1 nil bm2 d2)))))
-        (t (values mid t bm1 d1)))))
-
-  ;; Zero-alloc pivot-bounded closed [lo, hi] lazy exact binary search over PK array (100% tail-recursive).
-  (def- sess-bsearch-exact ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (target i64)
-                            (lo i64) (hi i64) (has-lo bool) (lo-idx i64) (lo-pk i64)
-                            (has-hi bool) (hi-idx i64) (hi-pk i64) (bm u8-vec) (dirty bool))
+  ;; Unified zero-alloc pivot-bounded lazy exact or lower-bound binary search over PK array (100% tail-recursive).
+  (def- sess-bsearch ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (target i64) (exact? bool)
+                      (lo i64) (hi i64) (has-lo bool) (lo-idx i64) (lo-pk i64)
+                      (has-hi bool) (hi-idx i64) (hi-pk i64) (bm u8-vec) (dirty bool))
       -> (values i64 bool u8-vec bool)
-    (if (fx> lo hi)
-      (values -1 t bm dirty)
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (bind (mpk ok bm1 d1) (sess-pk-at raw plen bcrcs pk-off mid bm dirty)
-          (cond
-            ((or (not ok) (and has-lo (fx<= mpk lo-pk)) (and has-hi (fx>= mpk hi-pk)))
-             (values -1 nil bm1 d1))
-            ((fx= mpk target)
-             (sess-exact-neighbors raw plen bcrcs pk-off nr mid mpk has-lo lo-idx lo-pk has-hi hi-idx hi-pk bm1 d1))
-            ((fx< mpk target)
-             (sess-bsearch-exact raw plen bcrcs pk-off nr target (fx+ mid 1) hi t mid mpk has-hi hi-idx hi-pk bm1 d1))
-            (t
-             (sess-bsearch-exact raw plen bcrcs pk-off nr target lo (fx- mid 1) has-lo lo-idx lo-pk t mid mpk bm1 d1)))))))
+    (cond
+      ((and exact? (fx> lo hi)) (values -1 t bm dirty))
+      ((and (not exact?) (fx>= lo hi))
+       (sess-neighbors raw plen bcrcs pk-off nr lo target nil has-lo lo-idx lo-pk has-hi hi-idx hi-pk bm dirty))
+      (t
+       (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+              (pr (sess-pk-at raw plen bcrcs pk-off mid bm dirty))
+              (mpk (car (car pr))) (st (cdr (car pr))) (bm1 (cdr pr)) (d1 (not (fx= (fxand st 1) 0))))
+         (cond
+           ((or (fx< st 2) (and has-lo (fx<= mpk lo-pk)) (and has-hi (fx>= mpk hi-pk)))
+            (values -1 nil bm1 d1))
+           ((and exact? (fx= mpk target))
+            (sess-neighbors raw plen bcrcs pk-off nr mid mpk t has-lo lo-idx lo-pk has-hi hi-idx hi-pk bm1 d1))
+           ((fx< mpk target)
+            (sess-bsearch raw plen bcrcs pk-off nr target exact? (fx+ mid 1) hi t mid mpk has-hi hi-idx hi-pk bm1 d1))
+           (t
+            (sess-bsearch raw plen bcrcs pk-off nr target exact? lo (if exact? (fx- mid 1) mid)
+                          has-lo lo-idx lo-pk t mid mpk bm1 d1)))))))
 
-  ;; Zero-alloc eager exact binary search on pre-verified PK array (100% tail-recursive).
-  (def- eager-bsearch-exact ((raw ext-bytes) (base-off i64) (target i64) (lo i64) (hi i64)) -> (values i64 bool)
-    (if (fx> lo hi)
-      (values -1 t)
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (bind (mpk ok) (raw-i61-at raw (fx+ base-off (fx* mid 8)))
-          (cond
-            ((not ok) (values -1 nil))
-            ((fx= mpk target) (values mid t))
-            ((fx< mpk target) (eager-bsearch-exact raw base-off target (fx+ mid 1) hi))
-            (t (eager-bsearch-exact raw base-off target lo (fx- mid 1))))))))
-
-  ;; Verify terminal boundary neighbors of half-open lower bound at lo == hi against target & saved pivots.
-  (def- sess-lower-neighbors ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (target i64) (lo i64)
-                              (has-lo bool) (lo-idx i64) (lo-pk i64) (has-hi bool) (hi-idx i64) (hi-pk i64)
-                              (bm u8-vec) (dirty bool)) -> (values i64 bool u8-vec bool)
-    (bind (lpk lok bm1 d1)
-      (if (fx> lo 0)
-        (bind (pk1 ok1 b1 dd1) (sess-pk-at raw plen bcrcs pk-off (fx- lo 1) bm dirty)
-          (let ((lo-ok (or (not has-lo) (if (fx> (fx- lo 1) lo-idx) (fx< lo-pk pk1) (fx<= lo-pk pk1)))))
-            (values pk1 (and ok1 (fx< pk1 target) lo-ok) b1 dd1)))
-        (values 0 t bm dirty))
-      (cond
-        ((not lok) (values -1 nil bm1 d1))
-        ((fx< lo nr)
-         (bind (rpk ok2 bm2 d2) (sess-pk-at raw plen bcrcs pk-off lo bm1 d1)
-           (let ((hi-ok (or (not has-hi) (if (fx< lo hi-idx) (fx< rpk hi-pk) (fx<= rpk hi-pk))))
-                 (pair-ok (or (fx= lo 0) (fx< lpk rpk))))
-             (if (and ok2 (fx<= target rpk) hi-ok pair-ok) (values lo t bm2 d2) (values -1 nil bm2 d2)))))
-        (t (values lo t bm1 d1)))))
-
-  ;; Zero-alloc pivot-bounded half-open [lo, hi) lazy lower-bound search over PK array (100% tail-recursive).
-  (def- sess-bsearch-lower ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (target i64)
-                            (lo i64) (hi i64) (has-lo bool) (lo-idx i64) (lo-pk i64)
-                            (has-hi bool) (hi-idx i64) (hi-pk i64) (bm u8-vec) (dirty bool))
-      -> (values i64 bool u8-vec bool)
-    (if (fx>= lo hi)
-      (sess-lower-neighbors raw plen bcrcs pk-off nr target lo has-lo lo-idx lo-pk has-hi hi-idx hi-pk bm dirty)
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (bind (mpk ok bm1 d1) (sess-pk-at raw plen bcrcs pk-off mid bm dirty)
-          (cond
-            ((or (not ok) (and has-lo (fx<= mpk lo-pk)) (and has-hi (fx>= mpk hi-pk)))
-             (values -1 nil bm1 d1))
-            ((fx< mpk target)
-             (sess-bsearch-lower raw plen bcrcs pk-off nr target (fx+ mid 1) hi t mid mpk has-hi hi-idx hi-pk bm1 d1))
-            (t
-             (sess-bsearch-lower raw plen bcrcs pk-off nr target lo mid has-lo lo-idx lo-pk t mid mpk bm1 d1)))))))
-
-  ;; Zero-alloc eager half-open [lo, hi) lower-bound search on pre-verified PK array (100% tail-recursive).
-  (def- eager-bsearch-lower ((raw ext-bytes) (base-off i64) (target i64) (lo i64) (hi i64)) -> (values i64 bool)
-    (if (fx>= lo hi)
-      (values lo t)
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (bind (mpk ok) (raw-i61-at raw (fx+ base-off (fx* mid 8)))
-          (cond
-            ((not ok) (values -1 nil))
-            ((fx< mpk target) (eager-bsearch-lower raw base-off target (fx+ mid 1) hi))
-            (t (eager-bsearch-lower raw base-off target lo mid)))))))
+  ;; Unified zero-alloc eager exact (`exact?=t`, closed [lo, hi]) or lower-bound (`exact?=nil`, [lo, hi)) search.
+  ;; Returns >= 0 on hit/lower-bound, -1 on exact miss, or -2 on non-i61 corruption (single i64 return: zero _rmv!).
+  (def- eager-bsearch ((raw ext-bytes) (base-off i64) (target i64) (lo i64) (hi i64) (exact? bool)) -> i64
+    (cond
+      ((and exact? (fx> lo hi)) -1)
+      ((and (not exact?) (fx>= lo hi)) lo)
+      (t
+       (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+              (mpk (raw-i61-at raw (fx+ base-off (fx* mid 8)))))
+         (cond
+           ((null mpk) -2)
+           ((and exact? (fx= mpk target)) mid)
+           ((fx< mpk target) (eager-bsearch raw base-off target (fx+ mid 1) hi exact?))
+           (t (eager-bsearch raw base-off target lo (if exact? (fx- mid 1) mid) exact?)))))))
 
   ;; Commit updated bm back into VerifiedCache only when dirty == true (0 alloc when clean).
   (def- commit-sess-bm ((vcache VerifiedCache) (coid i64) (cgen i64) (cents (map i64 VerifiedEntry))
@@ -669,11 +578,9 @@
           (values -1 nil vcache nil nil))
          ((fx= nrows 0) (values (if exact? -1 0) t vcache nil nil))
          ((null sp)
-          (bind (idx ok)
-                (if exact?
-                  (eager-bsearch-exact raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 (fx- nrows 1))
-                  (eager-bsearch-lower raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows))
-            (values idx ok vcache nil nil)))
+          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0
+                                    (if exact? (fx- nrows 1) nrows) exact?)))
+            (if (fx= idx -2) (values -1 nil vcache nil nil) (values idx t vcache nil nil))))
          (t
           (match vcache
             ((PrivCache cbr coid cgen cents)
@@ -686,11 +593,9 @@
                          (not (equal (verifiedentry-entry-raw ent) raw)))
                    (values -1 nil vcache nil nil)
                    (bind (idx ok bm1 d1)
-                         (if exact?
-                           (sess-bsearch-exact raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 (fx- nrows 1)
-                                               nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
-                           (sess-bsearch-lower raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 nrows
-                                               nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil))
+                         (sess-bsearch raw plen (lazyspec-block-crcs sp) pk-off nrows target exact? 0
+                                       (if exact? (fx- nrows 1) nrows)
+                                       nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
                      (let ((vc1 (commit-sess-bm vcache coid cgen cents id gtag raw bm1 d1)))
                        (values idx ok vc1 d1 (if ok nil id))))))))
             (_ (values -1 nil vcache nil nil))))))
@@ -721,9 +626,9 @@
           (values -1 0 0 nil vcache nil nil))
          ((fx= nrows 0) (values -1 0 0 t vcache nil nil))
          ((null sp)
-          (bind (idx ok) (eager-bsearch-exact raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 (fx- nrows 1))
+          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 (fx- nrows 1) t)))
             (cond
-              ((not ok) (values -1 0 0 nil vcache nil nil))
+              ((fx= idx -2) (values -1 0 0 nil vcache nil nil))
               ((fx< idx 0) (values -1 0 0 t vcache nil nil))
               (t
                (let* ((op (fx+ (sg/ADMS-HEADER-BYTES) (fx+ offs-off (fx* idx 4))))
@@ -745,28 +650,30 @@
                          (not (equal (verifiedentry-entry-raw ent) raw)))
                    (values -1 0 0 nil vcache nil nil)
                    (bind (idx ok1 bm1 d1)
-                         (sess-bsearch-exact raw plen bcrcs pk-off nrows target 0 (fx- nrows 1)
-                                             nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
+                         (sess-bsearch raw plen bcrcs pk-off nrows target t 0 (fx- nrows 1)
+                                       nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
                      (cond
                        ((not ok1)
                         (values -1 0 0 nil (commit-sess-bm vcache coid cgen cents id gtag raw bm1 d1) d1 id))
                        ((fx< idx 0)
                         (values -1 0 0 t (commit-sess-bm vcache coid cgen cents id gtag raw bm1 d1) d1 nil))
                        (t
-                        (let ((p0 (fx+ offs-off (fx* idx 4))))
-                          (bind (ok2 bm2 d2) (ensure-bm-span raw plen bcrcs bm1 d1 p0 8)
-                            (if (not ok2)
-                              (values -1 0 0 nil (commit-sess-bm vcache coid cgen cents id gtag raw bm2 d2) d2 id)
-                              (let* ((rp (fx+ (sg/ADMS-HEADER-BYTES) p0))
-                                     (o0 (ext-bytes-u32-at raw rp))
-                                     (o1 (ext-bytes-u32-at raw (fx+ rp 4))))
-                                (if (not (and (fx>= o0 dstart) (fx<= o0 o1) (fx<= o1 dend)))
-                                  (values -1 0 0 nil (commit-sess-bm vcache coid cgen cents id gtag raw bm2 d2) d2 id)
-                                  (bind (ok3 bm3 d3) (ensure-bm-span raw plen bcrcs bm2 d2 o0 (fx- o1 o0))
-                                    (let ((vc1 (commit-sess-bm vcache coid cgen cents id gtag raw bm3 d3)))
-                                      (if (not ok3)
-                                        (values -1 0 0 nil vc1 d3 id)
-                                        (values idx o0 o1 t vc1 d3 nil))))))))))))))))
+                        (let* ((p0 (fx+ offs-off (fx* idx 4)))
+                               (er2 (ensure-bm-span raw plen bcrcs bm1 d1 p0 8))
+                               (st2 (car er2)) (bm2 (cdr er2)) (d2 (not (fx= (fxand st2 1) 0))))
+                          (if (fx< st2 2)
+                            (values -1 0 0 nil (commit-sess-bm vcache coid cgen cents id gtag raw bm2 d2) d2 id)
+                            (let* ((rp (fx+ (sg/ADMS-HEADER-BYTES) p0))
+                                   (o0 (ext-bytes-u32-at raw rp))
+                                   (o1 (ext-bytes-u32-at raw (fx+ rp 4))))
+                              (if (not (and (fx>= o0 dstart) (fx<= o0 o1) (fx<= o1 dend)))
+                                (values -1 0 0 nil (commit-sess-bm vcache coid cgen cents id gtag raw bm2 d2) d2 id)
+                                (let* ((er3 (ensure-bm-span raw plen bcrcs bm2 d2 o0 (fx- o1 o0)))
+                                       (st3 (car er3)) (bm3 (cdr er3)) (d3 (not (fx= (fxand st3 1) 0)))
+                                       (vc1 (commit-sess-bm vcache coid cgen cents id gtag raw bm3 d3)))
+                                  (if (fx< st3 2)
+                                    (values -1 0 0 nil vc1 d3 id)
+                                    (values idx o0 o1 t vc1 d3 nil))))))))))))))
             (_ (values -1 0 0 nil vcache nil nil))))))
       (_ (values -1 0 0 nil vcache nil nil))))
 

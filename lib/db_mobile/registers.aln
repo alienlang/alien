@@ -4,12 +4,12 @@
 ;;; canonical 120-bit SHA-256 row digests, and bijective 61-bit mix(pk) for fingerprint trees.
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.registers
-  (export HLC-CEILING-MS HLC-MAX-COUNTER HLC-DEFAULT-MAX-SKEW-MS
+  (export HLC-CEILING-MS HLC-DEFAULT-MAX-SKEW-MS
     RegErr RegBadArg RegBadStamp RegClockExhausted RegSchemaErr RegInvalidRow reg-err-msg reg-err-code
     Hlc make-hlc hlc-ms hlc-counter hlc-zero hlc-pack hlc-unpack hlc-cmp hlc-succ
-    HlcReceiveResult make-hlcreceiveresult hlcreceiveresult-clock hlcreceiveresult-quarantined
+    HlcReceiveResult hlcreceiveresult-clock hlcreceiveresult-quarantined
     hlcreceiveresult-ceiling-clamped
-    WriteVerResult make-writeverresult writeverresult-local-clock writeverresult-version
+    WriteVerResult writeverresult-local-clock writeverresult-version
     hlc-local-event hlc-receive hlc-write-version
     RegVer make-regver regver-hlc regver-replica regver-bottom regver-bottom-p regver-cmp
     Liveness LiveAlive LiveDeleted
@@ -34,7 +34,7 @@
   (def HLC-CEILING-MS () -> i64 17523466567680)
 
   ;; Maximum 16-bit HLC logical counter (0xFFFF).
-  (def HLC-MAX-COUNTER () -> i64 65535)
+  (def- HLC-MAX-COUNTER () -> i64 65535)
 
   ;; Default maximum allowed forward clock skew before far-future quarantine (24 hours in ms).
   (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000)
@@ -73,8 +73,8 @@
 
   ;; True iff h lies strictly below ceiling C with valid non-negative ms and 16-bit counter.
   (def- hlc-valid-p ((h Hlc)) -> bool
-    (and (fx>= (hlc-ms h) 0) (fx< (hlc-ms h) (HLC-CEILING-MS))
-         (fx>= (hlc-counter h) 0) (fx<= (hlc-counter h) (HLC-MAX-COUNTER))))
+    (let ((ms (hlc-ms h)) (c (hlc-counter h)))
+      (and (fx>= ms 0) (fx< ms (HLC-CEILING-MS)) (fx>= c 0) (fx<= c (HLC-MAX-COUNTER)))))
 
   ;; Pack Hlc (ms, counter) into one 60-bit non-negative integer `(ms << 16) | counter`.
   (def hlc-pack ((h Hlc)) -> (res/Result i64 RegErr)
@@ -84,29 +84,35 @@
 
   ;; Unpack a 60-bit packed HLC integer, validating `ms < C` (section 9.4).
   (def hlc-unpack ((packed i64)) -> (res/Result Hlc RegErr)
-    (if (or (fx< packed 0) (fx> packed (dbt/DB-U60-MAX)))
+    (if (or (fx< packed 0) (fx> packed (sl/DBM-U60-MAX)))
       (res/Err (RegBadStamp))
       (let ((ms (fxshr packed 16)) (c (fxand packed 65535)))
         (if (fx>= ms (HLC-CEILING-MS))
           (res/Err (RegBadStamp))
           (res/Ok (make-hlc ms c))))))
 
+  ;; Total order on two i64 pairs (a0, a1) vs (b0, b1) returning -1, 0, +1.
+  (def- cmp-pair ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
+    (cond
+      ((fx< a0 b0) -1)
+      ((fx> a0 b0) 1)
+      ((fx< a1 b1) -1)
+      ((fx> a1 b1) 1)
+      (t 0)))
+
   ;; Total order on Hlc (-1, 0, +1).
   (def hlc-cmp ((a Hlc) (b Hlc)) -> i64
-    (cond
-      ((fx< (hlc-ms a) (hlc-ms b)) -1)
-      ((fx> (hlc-ms a) (hlc-ms b)) 1)
-      ((fx< (hlc-counter a) (hlc-counter b)) -1)
-      ((fx> (hlc-counter a) (hlc-counter b)) 1)
-      (t 0)))
+    (cmp-pair (hlc-ms a) (hlc-counter a) (hlc-ms b) (hlc-counter b)))
 
   ;; Successor of valid Hlc h with 16-bit counter overflow into ms + 1; fails with RegClockExhausted at (C - 1, 0xFFFF).
   (def hlc-succ ((h Hlc)) -> (res/Result Hlc RegErr)
-    (cond
-      ((not (hlc-valid-p h)) (res/Err (RegBadStamp)))
-      ((fx< (hlc-counter h) (HLC-MAX-COUNTER)) (res/Ok (make-hlc (hlc-ms h) (fx+ (hlc-counter h) 1))))
-      ((fx< (fx+ (hlc-ms h) 1) (HLC-CEILING-MS)) (res/Ok (make-hlc (fx+ (hlc-ms h) 1) 0)))
-      (t (res/Err (RegClockExhausted)))))
+    (if (not (hlc-valid-p h))
+      (res/Err (RegBadStamp))
+      (let ((ms (hlc-ms h)) (c (hlc-counter h)))
+        (cond
+          ((fx< c (HLC-MAX-COUNTER)) (res/Ok (make-hlc ms (fx+ c 1))))
+          ((fx< (fx+ ms 1) (HLC-CEILING-MS)) (res/Ok (make-hlc (fx+ ms 1) 0)))
+          (t (res/Err (RegClockExhausted)))))))
 
   ;; Output of `hlc-receive`: updated local clock, whether remote stamp was quarantined, and whether C-clamp triggered.
   (struct HlcReceiveResult (clock Hlc) (quarantined bool) (ceiling-clamped bool))
@@ -131,56 +137,47 @@
     (cond
       ((or (not (hlc-valid-p local)) (not (hlc-valid-p remote))) (res/Err (RegBadStamp)))
       ((or (fx< pt 0) (fx< max-skew 0)) (res/Err (RegBadArg)))
-      ((and (fx<= max-skew (fx- (dbt/DB-U60-MAX) pt)) (fx> (hlc-ms remote) (fx+ pt max-skew)))
-       (res/Ok (make-hlcreceiveresult local t nil)))
       (t
        (let* ((ll (hlc-ms local))
               (lm (hlc-ms remote))
-              (l1
-                (cond
-                  ((fx>= ll lm) (if (fx>= ll pt) ll pt))
-                  ((fx>= lm pt) lm)
-                  (t pt))))
-         (if (fx>= l1 (HLC-CEILING-MS))
-           (res/Ok (make-hlcreceiveresult local nil t))
-           (let* ((eq-l (fx= l1 ll))
-                  (eq-m (fx= l1 lm))
+              (cl (hlc-counter local))
+              (cm (hlc-counter remote))
+              (ceil (HLC-CEILING-MS)))
+         (if (and (fx<= max-skew (fx- (sl/DBM-U60-MAX) pt)) (fx> lm (fx+ pt max-skew)))
+           (res/Ok (make-hlcreceiveresult local t nil))
+           (let* ((l0 (if (fx>= ll lm) ll lm))
+                  (l1 (if (fx>= l0 pt) l0 pt))
                   (c1 (cond
-                        ((and eq-l eq-m)
-                         (fx+ (if (fx>= (hlc-counter local) (hlc-counter remote))
-                                (hlc-counter local) (hlc-counter remote)) 1))
-                        (eq-l (fx+ (hlc-counter local) 1))
-                        (eq-m (fx+ (hlc-counter remote) 1))
-                        (t 0))))
-             (cond
-               ((fx<= c1 (HLC-MAX-COUNTER))
-                (res/Ok (make-hlcreceiveresult (make-hlc l1 c1) nil nil)))
-               ((fx< (fx+ l1 1) (HLC-CEILING-MS))
-                (res/Ok (make-hlcreceiveresult (make-hlc (fx+ l1 1) 0) nil nil)))
-               (t (res/Ok (make-hlcreceiveresult local nil t))))))))))
+                        ((and (fx= l1 ll) (fx= l1 lm)) (fx+ (if (fx>= cl cm) cl cm) 1))
+                        ((fx= l1 ll) (fx+ cl 1))
+                        ((fx= l1 lm) (fx+ cm 1))
+                        (t 0)))
+                  (ovf (fx> c1 (HLC-MAX-COUNTER)))
+                  (l2 (if ovf (fx+ l1 1) l1))
+                  (c2 (if ovf 0 c1))
+                  (clamped (fx>= l2 ceil)))
+             (res/Ok (make-hlcreceiveresult (if clamped local (make-hlc l2 c2)) nil clamped))))))))
 
   ;; Compute write version `(max(local-event, succ(highest-overwritten)), self-replica)` (section 9.4 & P4):
   ;; supersedes even quarantined stamps without moving local-clock beyond `local-event`; fails with RegClockExhausted
   ;; when `local-event` or `succ(highest-overwritten)` would reach ceiling C.
   (def hlc-write-version ((local Hlc) (pt i64) (highest-overwritten Hlc) (has-overwritten bool)
                           (self-replica i64)) -> (res/Result WriteVerResult RegErr)
-    (cond
-      ((or (fx< self-replica 1) (fx> self-replica (dbt/DB-U60-MAX))) (res/Err (RegBadArg)))
-      (t
-       (match (hlc-local-event local pt)
-         ((res/Err e) (res/Err e))
-         ((res/Ok ev)
-          (if (not has-overwritten)
-            (match (hlc-pack ev)
-              ((res/Err e) (res/Err e))
-              ((res/Ok pk) (res/Ok (make-writeverresult ev (make-regver pk self-replica)))))
-            (match (hlc-succ highest-overwritten)
-              ((res/Err e) (res/Err e))
-              ((res/Ok sup)
-               (let ((win (if (fx>= (hlc-cmp ev sup) 0) ev sup)))
-                 (match (hlc-pack win)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok pk) (res/Ok (make-writeverresult ev (make-regver pk self-replica))))))))))))))
+    (if (or (fx< self-replica 1) (fx> self-replica (sl/DBM-U60-MAX)))
+      (res/Err (RegBadArg))
+      (match (hlc-local-event local pt)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ev)
+         (let ((win-r (if (not has-overwritten)
+                        (res/Ok ev)
+                        (match (hlc-succ highest-overwritten)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok sup) (res/Ok (if (fx>= (hlc-cmp ev sup) 0) ev sup)))))))
+           (match win-r
+             ((res/Err e) (res/Err e))
+             ((res/Ok win)
+              (res/Ok (make-writeverresult ev (make-regver (fxor (fxshl (hlc-ms win) 16) (hlc-counter win))
+                                                           self-replica))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Register Versions, Canonical Value Encoding, and Total-Order Joins (Section 9.5)
@@ -198,17 +195,13 @@
 
   ;; True iff v is a valid non-bottom register version (packed HLC < C, replica-id in [1, DB-U60-MAX]).
   (def- regver-nonbottom-valid-p ((v RegVer)) -> bool
-    (and (fx>= (regver-replica v) 1) (fx<= (regver-replica v) (dbt/DB-U60-MAX))
-         (match (hlc-unpack (regver-hlc v)) ((res/Ok _) t) ((res/Err _) nil))))
+    (let ((rep (regver-replica v)) (h (regver-hlc v)))
+      (and (fx>= rep 1) (fx<= rep (sl/DBM-U60-MAX))
+           (fx>= h 0) (fx<= h (sl/DBM-U60-MAX)) (fx< (fxshr h 16) (HLC-CEILING-MS)))))
 
   ;; Total order on RegVer (-1, 0, +1): lexicographic on `(hlc, replica)`.
   (def regver-cmp ((a RegVer) (b RegVer)) -> i64
-    (cond
-      ((fx< (regver-hlc a) (regver-hlc b)) -1)
-      ((fx> (regver-hlc a) (regver-hlc b)) 1)
-      ((fx< (regver-replica a) (regver-replica b)) -1)
-      ((fx> (regver-replica a) (regver-replica b)) 1)
-      (t 0)))
+    (cmp-pair (regver-hlc a) (regver-replica a) (regver-hlc b) (regver-replica b)))
 
   ;; Row liveness state (LiveDeleted ranks above LiveAlive on equal versions, section 9.5).
   (data Liveness (LiveAlive) (LiveDeleted))
@@ -285,9 +278,7 @@
     (match cv ((CellValVal _) 0) ((CellValErased) 1)))
 
   ;; True iff finite f64 r is negative zero (-0.0, IEEE-754 sign bit set and all other bits zero).
-  (def- is-neg-zero-p ((r f64)) -> bool
-    (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) r))))
-      (and (fx= (bytes-u32-at b 0) 0) (fx= (bytes-u32-at b 4) 2147483648))))
+  (def- is-neg-zero-p ((r f64)) -> bool (sl/dbm-neg-zero-p r))
 
   ;; Canonicalize a DbVal (converts -0.0 to +0.0 per section 6.1).
   (def- canon-dbval ((v dbt/DbVal)) -> dbt/DbVal
@@ -427,92 +418,71 @@
 
   ;; Check one scalar DbVal against ColDef and ColLimit (allowing DbNull only if allow-null is true).
   (def- check-col-val-p ((cd dbt/ColDef) (lim val/ColLimit) (v dbt/DbVal) (allow-null bool)) -> bool
-    (match v
-      ((dbt/DbNull) allow-null)
-      (_
-       (match (val/col-kind-of (dbt/coldef-type cd))
-         ((val/ColInt)
-          (match v
-            ((dbt/DbInt n)
-             (or (not (val/collimit-has-int-range lim))
-                 (and (fx>= n (val/collimit-min-int lim)) (fx<= n (val/collimit-max-int lim)))))
-            (_ nil)))
-         ((val/ColReal) (match v ((dbt/DbReal r) (and (dbt/db-f64-finite-p r) (not (is-neg-zero-p r)))) (_ nil)))
-         ((val/ColBool) (match v ((dbt/DbBool _) t) (_ nil)))
-         ((val/ColStr)
-          (match v
-            ((dbt/DbText s)
-             (and (dbt/utf8-valid-p s)
-                  (or (not (val/collimit-has-max-bytes lim)) (fx<= (len s) (val/collimit-max-bytes lim)))))
-            (_ nil)))
-         ((val/ColBytes)
-          (match v
-            ((dbt/DbBytes b)
-             (or (not (val/collimit-has-max-bytes lim)) (fx<= (len b) (val/collimit-max-bytes lim))))
-            (_ nil)))
-         (_ nil)))))
+    (let ((ty (dbt/coldef-type cd)))
+      (match v
+        ((dbt/DbNull) allow-null)
+        ((dbt/DbInt n)
+         (and (or (eq ty 'i64) (eq ty 'int))
+              (or (not (val/collimit-has-int-range lim))
+                  (and (fx>= n (val/collimit-min-int lim)) (fx<= n (val/collimit-max-int lim))))))
+        ((dbt/DbReal r)
+         (and (or (eq ty 'f64) (eq ty 'real)) (sl/dbm-f64-finite-p r) (not (is-neg-zero-p r))))
+        ((dbt/DbBool _) (eq ty 'bool))
+        ((dbt/DbText s)
+         (and (or (eq ty 'str) (eq ty 'text)) (sl/dbm-utf8-valid-p s)
+              (or (not (val/collimit-has-max-bytes lim)) (fx<= (len s) (val/collimit-max-bytes lim)))))
+        ((dbt/DbBytes b)
+         (and (eq ty 'bytes)
+              (or (not (val/collimit-has-max-bytes lim)) (fx<= (len b) (val/collimit-max-bytes lim))))))))
+
+  ;; Shared non-acyclic RegInvalidRow Result error (constant tag eliminates tn root reloads).
+  (def- reg-inv-row () -> (res/Result bool RegErr) (sl/dbm-err (RegInvalidRow) ""))
 
   ;; Validate every present register in cmap against section 9.9 rules (100% tail-recursive).
   (def- val-cell-regs-loop ((ks (list i64)) (cmap (map i64 CellReg)) (cols (list dbt/ColDef)) (cids (vec i64))
                             (lims (vec val/ColLimit)) (nc i64) (pk-idx i64) (alive? bool) (lv RegVer)) -> bool
     (if (null ks)
       t
-      (let* ((cid (car ks))
-             (idx (find-cid-idx cids cid 0 nc))
-             (reg (get cmap cid))
-             (rv (cellreg-ver reg)))
-        (cond
-          ((or (fx< idx 0) (fx= idx pk-idx) (not (regver-nonbottom-valid-p rv))) nil)
-          (t (match (cellreg-val reg)
-               ((CellValErased)
-                ;; Section 9.9: ERASED must have ver <= live.ver, and strictly < live.ver when row is alive!
-                (let ((cmp (regver-cmp rv lv)))
-                  (if (or (fx> cmp 0) (and alive? (fx= cmp 0)))
-                    nil
-                    (val-cell-regs-loop (cdr ks) cmap cols cids lims nc pk-idx alive? lv))))
-               ((CellValVal v)
-                (let ((cd (nth-col cols idx)))
-                  (if (or (null cd) (not (check-col-val-p cd (vec-ref lims idx) v (dbt/coldef-nullable cd))))
-                    nil
-                    (val-cell-regs-loop (cdr ks) cmap cols cids lims nc pk-idx alive? lv))))))))))
+      (let* ((cid (car ks)) (idx (find-cid-idx cids cid 0 nc)) (reg (get cmap cid)) (rv (cellreg-ver reg))
+             (ok (and (fx>= idx 0) (not (fx= idx pk-idx)) (regver-nonbottom-valid-p rv)
+                      (match (cellreg-val reg)
+                        ((CellValErased)
+                         (let ((cmp (regver-cmp rv lv))) (and (fx<= cmp 0) (or (not alive?) (not (fx= cmp 0))))))
+                        ((CellValVal v)
+                         (let ((cd (nth-col cols idx)))
+                           (and (not (null cd)) (check-col-val-p cd (vec-ref lims idx) v (dbt/coldef-nullable cd)))))))))
+        (and ok (val-cell-regs-loop (cdr ks) cmap cols cids lims nc pk-idx alive? lv)))))
 
   ;; Verify every non-nullable non-PK column of a live CellRow has a register at ver >= live.ver with non-null val.
   (def- val-cell-required-loop ((cs (list dbt/ColDef)) (cids (vec i64)) (i i64) (pk-idx i64) (lv RegVer)
                                 (cmap (map i64 CellReg))) -> bool
     (if (null cs)
       t
-      (let ((cd (car cs)))
-        (if (or (fx= i pk-idx) (dbt/coldef-nullable cd))
-          (val-cell-required-loop (cdr cs) cids (fx+ i 1) pk-idx lv cmap)
-          (let ((cid (vec-ref cids i)))
-            (if (not (has cmap cid))
-              nil
-              (let ((reg (get cmap cid)))
-                (if (fx< (regver-cmp (cellreg-ver reg) lv) 0)
-                  nil
-                  (match (cellreg-val reg)
-                    ((CellValVal (dbt/DbNull)) nil)
-                    ((CellValErased) nil)
-                    ((CellValVal _) (val-cell-required-loop (cdr cs) cids (fx+ i 1) pk-idx lv cmap)))))))))))
+      (let* ((cd (car cs))
+             (ok (or (fx= i pk-idx) (dbt/coldef-nullable cd)
+                     (let ((cid (vec-ref cids i)))
+                       (and (has cmap cid)
+                            (let ((reg (get cmap cid)))
+                              (and (fx>= (regver-cmp (cellreg-ver reg) lv) 0)
+                                   (match (cellreg-val reg)
+                                     ((CellValVal (dbt/DbNull)) nil) ((CellValErased) nil) ((CellValVal _) t)))))))))
+        (and ok (val-cell-required-loop (cdr cs) cids (fx+ i 1) pk-idx lv cmap)))))
 
   ;; Whole-row section 9.9 validation for a CellRow using a pre-validated pk-idx (avoids O(cols^2) schema re-check).
-  ;; Private worker for cell-row-validate-pk (non-acyclic: eliminates duplicate boxed/unboxed clone on x64 & a64 -Os).
   (def- val-cell-w ((tbl val/MobileTable) (pk-idx i64) (cr CellRow)) -> (res/Result bool RegErr)
-    (let* ((sc (val/mobiletable-schema tbl)) (tn (dbt/tableschema-name sc))
+    (let* ((sc (val/mobiletable-schema tbl))
            (cols (dbt/tableschema-cols sc)) (cids (val/mobiletable-col-ids tbl))
            (lims (val/mobiletable-limits tbl)) (nc (vec-len cids)) (pk-cd (nth-col cols pk-idx))
            (lr (cellrow-live cr)) (lv (livereg-ver lr))
            (alive? (match (livereg-state lr) ((LiveAlive) t) ((LiveDeleted) nil))) (cmap (cellrow-cols cr)))
       (cond
-        ((fx< (len tn) 0) (val-cell-w tbl pk-idx cr))
+        ((fx< (len (dbt/tableschema-name sc)) 0) (val-cell-w tbl pk-idx cr))
         ((or (fx< pk-idx 0) (fx>= pk-idx nc) (not (fx= (vec-len lims) nc))
-             (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (cellrow-pk cr)) nil)))
-         (sl/dbm-err (RegInvalidRow) tn))
-        ((not (regver-nonbottom-valid-p lv)) (sl/dbm-err (RegInvalidRow) tn))
-        ((not (val-cell-regs-loop (map-keys cmap) cmap cols cids lims nc pk-idx alive? lv))
-         (sl/dbm-err (RegInvalidRow) tn))
-        ((and alive? (not (val-cell-required-loop cols cids 0 pk-idx lv cmap)))
-         (sl/dbm-err (RegInvalidRow) tn))
+             (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (cellrow-pk cr)) nil))
+             (not (regver-nonbottom-valid-p lv))
+             (not (val-cell-regs-loop (map-keys cmap) cmap cols cids lims nc pk-idx alive? lv))
+             (and alive? (not (val-cell-required-loop cols cids 0 pk-idx lv cmap))))
+         (reg-inv-row))
         (t (res/Ok t)))))
 
   ;; Validate a CellRow against MobileTable schema tbl and precomputed pk-idx (section 9.3).
@@ -612,28 +582,26 @@
       ((res/Ok pk-idx) (row-gran-read-pk tbl pk-idx rr))))
 
   ;; Whole-row section 9.9 validation for a RowGranRow using pre-validated pk-idx (avoids per-row schema re-check).
-  ;; Private worker for row-gran-validate-pk (non-acyclic: eliminates duplicate boxed/unboxed clone on x64 & a64 -Os).
   (def- val-gran-w ((tbl val/MobileTable) (pk-idx i64) (rr RowGranRow)) -> (res/Result bool RegErr)
-    (let* ((sc (val/mobiletable-schema tbl)) (tn (dbt/tableschema-name sc))
+    (let* ((sc (val/mobiletable-schema tbl))
            (cols (dbt/tableschema-cols sc)) (lims (val/mobiletable-limits tbl))
            (nc (vec-len (val/mobiletable-col-ids tbl))) (pk-cd (nth-col cols pk-idx)))
       (cond
-        ((fx< (len tn) 0) (val-gran-w tbl pk-idx rr))
+        ((fx< (len (dbt/tableschema-name sc)) 0) (val-gran-w tbl pk-idx rr))
         ((or (fx< pk-idx 0) (fx>= pk-idx nc) (not (fx= (vec-len lims) nc))
-             (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (rowgranrow-pk rr)) nil)))
-         (sl/dbm-err (RegInvalidRow) tn))
-        ((not (regver-nonbottom-valid-p (rowgranrow-ver rr))) (sl/dbm-err (RegInvalidRow) tn))
+             (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (rowgranrow-pk rr)) nil))
+             (not (regver-nonbottom-valid-p (rowgranrow-ver rr))))
+         (reg-inv-row))
         (t (match (rowgranrow-val rr)
              ((RowRegDeleted) (res/Ok t))
              ((RowRegAlive vs)
               (let ((sn (vec-len vs)))
                 (if (or (fx> sn (fx- nc 1)) (not (vals-no-neg-zero-p vs 0 sn)))
-                  (sl/dbm-err (RegInvalidRow) tn)
+                  (reg-inv-row)
                   (let ((full (expand-nonkey-loop vs sn 0 0 pk-idx (rowgranrow-pk rr) nc
                                                   (vec-make nc (dbt/DbNull)))))
-                    (match (val/validate-row-checked tbl pk-idx (dbt/make-dbrow (rowgranrow-pk rr) full))
-                      ((res/Err _) (sl/dbm-err (RegInvalidRow) tn))
-                      ((res/Ok _) (res/Ok t))))))))))))
+                    (if (res/ok-p (val/validate-row-checked tbl pk-idx (dbt/make-dbrow (rowgranrow-pk rr) full)))
+                      (res/Ok t) (reg-inv-row)))))))))))
 
   ;; Validate a RowGranRow against MobileTable schema tbl and precomputed pk-idx (section 9.3).
   (def row-gran-validate-pk ((tbl val/MobileTable) (pk-idx i64) (rr RowGranRow)) -> (res/Result bool RegErr)
@@ -669,27 +637,16 @@
     (and (fx= (rowdigest-hi60 a) (rowdigest-hi60 b))
          (fx= (rowdigest-lo60 a) (rowdigest-lo60 b))))
 
+  ;; Read big-endian unsigned integer over bytes h[i..end) into acc (100% tail-recursive).
+  (def- be-u56-loop ((h str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (be-u56-loop h (fx+ i 1) end (fxor (fxshl acc 8) (char-code-at h i)))))
+
   ;; Extract first 120 bits (15 bytes big-endian) of SHA-256(msg) into RowDigest(hi60, lo60).
   (def- sha256-120 ((msg str)) -> RowDigest
     (let* ((h (sha256 msg))
-           (b0 (char-code-at h 0)) (b1 (char-code-at h 1)) (b2 (char-code-at h 2)) (b3 (char-code-at h 3))
-           (b4 (char-code-at h 4)) (b5 (char-code-at h 5)) (b6 (char-code-at h 6)) (b7 (char-code-at h 7))
-           (b8 (char-code-at h 8)) (b9 (char-code-at h 9)) (b10 (char-code-at h 10)) (b11 (char-code-at h 11))
-           (b12 (char-code-at h 12)) (b13 (char-code-at h 13)) (b14 (char-code-at h 14))
-           ;; hi60 = bytes [0..6] (56 bits) << 4 | high nibble of byte 7
-           (hi56 (fxor (fxshl b0 48)
-                       (fxor (fxshl b1 40)
-                             (fxor (fxshl b2 32)
-                                   (fxor (fxshl b3 24)
-                                         (fxor (fxshl b4 16) (fxor (fxshl b5 8) b6)))))))
-           (hi60 (fxor (fxshl hi56 4) (fxshr b7 4)))
-           ;; lo60 = low nibble of byte 7 << 56 | bytes [8..14] (56 bits)
-           (lo56 (fxor (fxshl b8 48)
-                       (fxor (fxshl b9 40)
-                             (fxor (fxshl b10 32)
-                                   (fxor (fxshl b11 24)
-                                         (fxor (fxshl b12 16) (fxor (fxshl b13 8) b14)))))))
-           (lo60 (fxor (fxshl (fxand b7 15) 56) lo56)))
+           (b7 (char-code-at h 7))
+           (hi60 (fxor (fxshl (be-u56-loop h 0 7 0) 4) (fxshr b7 4)))
+           (lo60 (fxor (fxshl (fxand b7 15) 56) (be-u56-loop h 8 15 0))))
       (make-rowdigest hi60 lo60)))
 
   ;; Push non-bottom cell registers sorted by col-id into sb (100% tail-recursive).
@@ -771,7 +728,7 @@
   ;; Bijective 61-bit key mixer `mix(pk)` (section 9.6): maps `[-2^60, 2^60 - 1]` bijectively onto `[0, 2^61 - 1]`.
   (def mix-pk ((pk i64)) -> MixedKey
     (let* ((pos? (fx>= pk 0))
-           (low60 (if pos? pk (fx- pk (dbt/DB-I61-MIN))))
+           (low60 (if pos? pk (fx- pk (sl/DBM-I61-MIN))))
            (lo30 (fxand low60 1073741823))
            (hi31 (fxor (if pos? 1073741824 0) (fxshr low60 30)))
            (m1 (xorshr31 (make-mixedkey hi31 lo30)))
@@ -787,16 +744,11 @@
            (lo (mixedkey-lo30 m3))
            (pos? (not (fx= (fxand hi 1073741824) 0)))
            (low60 (fxor lo (fxshl (fxand hi 1073741823) 30))))
-      (if pos? low60 (fx+ (dbt/DB-I61-MIN) low60))))
+      (if pos? low60 (fx+ (sl/DBM-I61-MIN) low60))))
 
   ;; Total unsigned order on MixedKey (-1, 0, +1).
   (def mixedkey-cmp ((a MixedKey) (b MixedKey)) -> i64
-    (cond
-      ((fx< (mixedkey-hi31 a) (mixedkey-hi31 b)) -1)
-      ((fx> (mixedkey-hi31 a) (mixedkey-hi31 b)) 1)
-      ((fx< (mixedkey-lo30 a) (mixedkey-lo30 b)) -1)
-      ((fx> (mixedkey-lo30 a) (mixedkey-lo30 b)) 1)
-      (t 0)))
+    (cmp-pair (mixedkey-hi31 a) (mixedkey-lo30 a) (mixedkey-hi31 b) (mixedkey-lo30 b)))
 
   ;; Extract child digit at prefix level lvl (0..14 -> 4-bit digit 0..15 MSB-first; 15 -> final 1-bit digit 0..1;
   ;; else -1, section 9.6).

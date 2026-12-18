@@ -4,11 +4,11 @@
 ;;; dirty-ID reporting, and 3-state (Open -> Closing -> Closed) clean close fence.
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.live
-  (export LIVE-DEFAULT-SUBS LIVE-MAX-SUBS LIVE-MAX-TARGETS LIVE-MAX-RAW-TARGETS
+  (export LIVE-DEFAULT-SUBS LIVE-MAX-SUBS LIVE-MAX-TARGETS
     LiveErr LiveBadArg LiveNotFound LiveTooManySubs LiveClosing LiveInvalidState live-err-msg live-err-code
-    Subscription make-subscription subscription-id subscription-target-tids subscription-target-structs
-    subscription-dirty subscription-dirty-since-lsn subscription-last-digest subscription-last-snap-lsn
-    LiveRegistry liveregistry-next-id liveregistry-max-subs liveregistry-closing liveregistry-closed
+    Subscription subscription-target-tids subscription-target-structs
+    subscription-dirty subscription-last-digest subscription-last-snap-lsn
+    LiveRegistry liveregistry-closing liveregistry-closed
     liveregistry-count liveregistry-subs
     SubResult subresult-registry subresult-id subresult-snap-lsn
     ReevalResult reevalresult-registry reevalresult-changed
@@ -18,8 +18,7 @@
     live-reeval-check live-deliver live-begin-close live-finish-close)
 
   (import result :as res)
-  (import common_util :as _cu)
-  (import db.types :as dbt)
+  (import db_mobile.scalar :as sl)
 
   ;; Default operational subscription limit per handle (section 5.5).
   (def LIVE-DEFAULT-SUBS () -> i64 64)
@@ -31,7 +30,7 @@
   (def LIVE-MAX-TARGETS () -> i64 64)
 
   ;; Maximum raw input entries accepted in one target list before failing closed (prevents duplicate-flood DoS).
-  (def LIVE-MAX-RAW-TARGETS () -> i64 1024)
+  (def- LIVE-MAX-RAW-TARGETS () -> i64 1024)
 
   ;; Typed live-query registry errors with constant messages and stable integer codes (1..5).
   (data LiveErr
@@ -99,8 +98,8 @@
   ;; Insert x (known absent from rest) ascending into rest (100% tail-recursive).
   (def- ins-absent-i64 ((x i64) (rest (list i64)) (pref (list i64))) -> (list i64)
     (cond
-      ((null rest) (_cu/rev-onto pref (list x)))
-      ((fx< x (car rest)) (_cu/rev-onto pref (cons x rest)))
+      ((null rest) (sl/dbm-rev-append pref (list x)))
+      ((fx< x (car rest)) (sl/dbm-rev-append pref (cons x rest)))
       (t (ins-absent-i64 x (cdr rest) (cons (car rest) pref)))))
 
   ;; Bounded validating deduplicated ascending sort (100% tail-recursive):
@@ -146,16 +145,19 @@
       (res/Err (LiveBadArg))
       (res/Ok (make-liveregistry 1 max-subs nil nil 0 (map)))))
 
+  ;; Copy reg updating only count and subs map.
+  (def- reg-with-subs ((reg LiveRegistry) (cnt i64) (subs (map i64 Subscription))) -> LiveRegistry
+    (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
+                       (liveregistry-closing reg) (liveregistry-closed reg) cnt subs))
+
   ;; Register a live subscription over target tables and optional search/vector structure IDs (section 6.12).
-  ;; Enforces bounded deduplication (<= LIVE-MAX-TARGETS distinct, <= LIVE-MAX-RAW-TARGETS raw), stores 32-byte
-  ;; SHA-256 of initial-result-bytes with dirty = nil, and rejects closing/closed or full registries.
   (def live-subscribe ((reg LiveRegistry) (target-tids (list i64)) (target-structs (list i64))
                        (snap-lsn i64) (initial-result-bytes str)) -> (res/Result SubResult LiveErr)
     (cond
       ((or (liveregistry-closing reg) (liveregistry-closed reg)) (res/Err (LiveClosing)))
-      ((fx>= (liveregistry-count reg) (liveregistry-max-subs reg)) (res/Err (LiveTooManySubs)))
-      ((fx>= (liveregistry-next-id reg) (dbt/DB-U60-MAX)) (res/Err (LiveTooManySubs)))
-      ((or (fx< snap-lsn 0) (fx> snap-lsn (dbt/DB-U60-MAX))
+      ((or (fx>= (liveregistry-count reg) (liveregistry-max-subs reg))
+           (fx>= (liveregistry-next-id reg) (sl/DBM-U60-MAX))) (res/Err (LiveTooManySubs)))
+      ((or (fx< snap-lsn 0) (fx> snap-lsn (sl/DBM-U60-MAX))
            (and (null target-tids) (null target-structs)))
        (res/Err (LiveBadArg)))
       (t
@@ -166,8 +168,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok sids)
              (let* ((id (liveregistry-next-id reg))
-                    (dig (sha256 initial-result-bytes))
-                    (sub (make-subscription id tids sids nil snap-lsn dig snap-lsn))
+                    (sub (make-subscription id tids sids nil snap-lsn (sha256 initial-result-bytes) snap-lsn))
                     (reg1 (make-liveregistry (fx+ id 1) (liveregistry-max-subs reg) nil nil
                                              (fx+ (liveregistry-count reg) 1)
                                              (put (liveregistry-subs reg) id sub))))
@@ -178,55 +179,40 @@
     (let ((subs (liveregistry-subs reg)))
       (if (not (has subs sub-id))
         (res/Err (LiveNotFound))
-        (res/Ok (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                                   (liveregistry-closing reg) (liveregistry-closed reg)
-                                   (fx- (liveregistry-count reg) 1) (del subs sub-id))))))
+        (res/Ok (reg-with-subs reg (fx- (liveregistry-count reg) 1) (del subs sub-id))))))
 
-  ;; Mark subscriptions touching any table in sorted written-tids as dirty at pub-lsn (100% tail-recursive).
-  (def- mark-tables-loop ((ks (list i64)) (pub-lsn i64) (wtids (list i64)) (subs (map i64 Subscription)))
+  ;; Mark subscriptions matching either struct sid (when sid > 0) or table list wtids as dirty at pub-lsn (tail-rec).
+  (def- mark-dirty-loop ((ks (list i64)) (pub-lsn i64) (wtids (list i64)) (sid i64) (subs (map i64 Subscription)))
       -> (map i64 Subscription)
     (if (null ks)
       subs
-      (let* ((id (car ks)) (s (get subs id)))
-        (if (not (sorted-intersects-p (subscription-target-tids s) wtids))
-          (mark-tables-loop (cdr ks) pub-lsn wtids subs)
-          (let ((s1 (make-subscription id (subscription-target-tids s) (subscription-target-structs s) t
-                                       (_cu/max-i64 (subscription-dirty-since-lsn s) pub-lsn)
-                                       (subscription-last-digest s) (subscription-last-snap-lsn s))))
-            (mark-tables-loop (cdr ks) pub-lsn wtids (put subs id s1)))))))
+      (let* ((id (car ks)) (s (get subs id))
+             (hit (if (fx> sid 0)
+                    (mem-sorted-p sid (subscription-target-structs s))
+                    (sorted-intersects-p (subscription-target-tids s) wtids))))
+        (if (not hit)
+          (mark-dirty-loop (cdr ks) pub-lsn wtids sid subs)
+          (let* ((cur (subscription-dirty-since-lsn s))
+                 (s1 (make-subscription id (subscription-target-tids s) (subscription-target-structs s) t
+                                        (if (fx> cur pub-lsn) cur pub-lsn)
+                                        (subscription-last-digest s) (subscription-last-snap-lsn s))))
+            (mark-dirty-loop (cdr ks) pub-lsn wtids sid (put subs id s1)))))))
 
-  ;; Conservative table invalidation on publication at pub-lsn (local commit or sync merge, section 6.12):
-  ;; flags every subscription targeting any table in written-tids and advances dirty-since-lsn to >= pub-lsn.
+  ;; Conservative table invalidation on publication at pub-lsn (local commit or sync merge, section 6.12).
   (def live-invalidate-tables ((reg LiveRegistry) (pub-lsn i64) (written-tids (list i64))) -> LiveRegistry
     (if (or (fx<= (liveregistry-count reg) 0) (null written-tids) (fx< pub-lsn 0))
       reg
-      (let* ((wtids (sort-uniq-small written-tids nil))
-             (subs (liveregistry-subs reg))
-             (subs1 (mark-tables-loop (map-keys subs) pub-lsn wtids subs)))
-        (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                           (liveregistry-closing reg) (liveregistry-closed reg) (liveregistry-count reg) subs1))))
-
-  ;; Mark subscriptions using struct-id as dirty at pub-lsn (100% tail-recursive).
-  (def- mark-struct-loop ((ks (list i64)) (pub-lsn i64) (sid i64) (subs (map i64 Subscription)))
-      -> (map i64 Subscription)
-    (if (null ks)
-      subs
-      (let* ((id (car ks)) (s (get subs id)))
-        (if (not (mem-sorted-p sid (subscription-target-structs s)))
-          (mark-struct-loop (cdr ks) pub-lsn sid subs)
-          (let ((s1 (make-subscription id (subscription-target-tids s) (subscription-target-structs s) t
-                                       (_cu/max-i64 (subscription-dirty-since-lsn s) pub-lsn)
-                                       (subscription-last-digest s) (subscription-last-snap-lsn s))))
-            (mark-struct-loop (cdr ks) pub-lsn sid (put subs id s1)))))))
+      (let ((subs (liveregistry-subs reg)))
+        (reg-with-subs reg (liveregistry-count reg)
+                       (mark-dirty-loop (map-keys subs) pub-lsn (sort-uniq-small written-tids nil) 0 subs)))))
 
   ;; Conservative index invalidation at pub-lsn on search delta flush/merge/re-index or vector rebuild (sec 6.12).
   (def live-invalidate-struct ((reg LiveRegistry) (pub-lsn i64) (struct-id i64)) -> LiveRegistry
     (if (or (fx<= (liveregistry-count reg) 0) (fx< pub-lsn 0) (fx< struct-id 1) (fx> struct-id 2147483647))
       reg
-      (let* ((subs (liveregistry-subs reg))
-             (subs1 (mark-struct-loop (map-keys subs) pub-lsn struct-id subs)))
-        (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                           (liveregistry-closing reg) (liveregistry-closed reg) (liveregistry-count reg) subs1))))
+      (let ((subs (liveregistry-subs reg)))
+        (reg-with-subs reg (liveregistry-count reg)
+                       (mark-dirty-loop (map-keys subs) pub-lsn nil struct-id subs)))))
 
   ;; Collect IDs of dirty subscriptions into acc (100% tail-recursive).
   (def- collect-dirty-loop ((ks (list i64)) (subs (map i64 Subscription)) (acc (list i64))) -> (list i64)
@@ -254,48 +240,36 @@
       -> (res/Result ReevalResult LiveErr)
     (let ((subs (liveregistry-subs reg)))
       (cond
-        ((or (fx< snap-lsn 0) (fx> snap-lsn (dbt/DB-U60-MAX))) (res/Err (LiveBadArg)))
+        ((or (fx< snap-lsn 0) (fx> snap-lsn (sl/DBM-U60-MAX))) (res/Err (LiveBadArg)))
         ((not (has subs sub-id)) (res/Err (LiveNotFound)))
         (t
          (let* ((s (get subs sub-id))
-                (min-lsn (_cu/max-i64 (subscription-last-snap-lsn s) (subscription-dirty-since-lsn s))))
-           (if (fx< snap-lsn min-lsn)
+                (ls (subscription-last-snap-lsn s)) (ds (subscription-dirty-since-lsn s)))
+           (if (or (fx< snap-lsn ls) (fx< snap-lsn ds))
              (res/Err (LiveBadArg))
              (let* ((dig (sha256 encoded-result-bytes))
-                    (same? (equal dig (subscription-last-digest s))))
-               (if same?
-                 (let* ((s1 (make-subscription sub-id (subscription-target-tids s) (subscription-target-structs s) nil
-                                               (subscription-dirty-since-lsn s) dig snap-lsn))
-                        (reg1 (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                                                 (liveregistry-closing reg) (liveregistry-closed reg)
-                                                 (liveregistry-count reg) (put subs sub-id s1))))
-                   (res/Ok (make-reevalresult reg1 nil)))
-                 (let* ((s1 (make-subscription sub-id (subscription-target-tids s) (subscription-target-structs s) t
-                                               (_cu/max-i64 (subscription-dirty-since-lsn s) snap-lsn)
-                                               (subscription-last-digest s) (subscription-last-snap-lsn s)))
-                        (reg1 (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                                                 (liveregistry-closing reg) (liveregistry-closed reg)
-                                                 (liveregistry-count reg) (put subs sub-id s1))))
-                   (res/Ok (make-reevalresult reg1 t)))))))))))
+                    (same? (equal dig (subscription-last-digest s)))
+                    (s1 (make-subscription sub-id (subscription-target-tids s) (subscription-target-structs s)
+                                           (not same?) (if (and (not same?) (fx> snap-lsn ds)) snap-lsn ds)
+                                           (if same? dig (subscription-last-digest s))
+                                           (if same? snap-lsn ls))))
+               (res/Ok (make-reevalresult (reg-with-subs reg (liveregistry-count reg) (put subs sub-id s1))
+                                          (not same?))))))))))
 
-  ;; Deliver `subscription-result(sub-id)` at published snapshot snap-lsn (requires snap-lsn >= max(last-snap-lsn,
-  ;; dirty-since-lsn)): updates last-digest to SHA-256(encoded-result-bytes), advances last-snap-lsn, clears dirty.
+  ;; Deliver `subscription-result(sub-id)` at published snapshot snap-lsn.
   (def live-deliver ((reg LiveRegistry) (sub-id i64) (snap-lsn i64) (encoded-result-bytes str))
       -> (res/Result LiveRegistry LiveErr)
     (let ((subs (liveregistry-subs reg)))
       (cond
-        ((or (fx< snap-lsn 0) (fx> snap-lsn (dbt/DB-U60-MAX))) (res/Err (LiveBadArg)))
+        ((or (fx< snap-lsn 0) (fx> snap-lsn (sl/DBM-U60-MAX))) (res/Err (LiveBadArg)))
         ((not (has subs sub-id)) (res/Err (LiveNotFound)))
         (t
-         (let* ((s (get subs sub-id))
-                (min-lsn (_cu/max-i64 (subscription-last-snap-lsn s) (subscription-dirty-since-lsn s))))
-           (if (fx< snap-lsn min-lsn)
+         (let ((s (get subs sub-id)))
+           (if (or (fx< snap-lsn (subscription-last-snap-lsn s)) (fx< snap-lsn (subscription-dirty-since-lsn s)))
              (res/Err (LiveBadArg))
              (let ((s1 (make-subscription sub-id (subscription-target-tids s) (subscription-target-structs s) nil
                                           (subscription-dirty-since-lsn s) (sha256 encoded-result-bytes) snap-lsn)))
-               (res/Ok (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg)
-                                          (liveregistry-closing reg) (liveregistry-closed reg)
-                                          (liveregistry-count reg) (put subs sub-id s1))))))))))
+               (res/Ok (reg-with-subs reg (liveregistry-count reg) (put subs sub-id s1))))))))))
 
   ;; Begin clean close fence (Open -> Closing, section 6.12): blocks new `live-subscribe` calls while allowing
   ;; in-flight persistence completions, invalidations, re-evaluations, deliveries, and unsubscribes to drain.

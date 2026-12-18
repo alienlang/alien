@@ -8,12 +8,12 @@
     ADM-ABI-ERR-RESP-PENDING ADM-ABI-ERR-POISONED ADM-ABI-ERR-BUSY ADM-ABI-ERR-FULL
     ADM-ABI-ERR-NOT-FOUND ADM-ABI-ERR-NOT-OPEN ADM-ABI-ERR-WORK-LIMIT ADM-ABI-ERR-TOO-LARGE
     ADM-ABI-ERR-CORRUPT ADM-ABI-SHORT-BUF-BIAS
-    ADM-SLOT-FREE ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
+    ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
     ADM-CMD-SHUTDOWN ADM-CMD-OPEN ADM-CMD-EXEC ADM-CMD-READ ADM-CMD-CLOSE
-    FfiSlotTable ffislottable-next-gen
+    FfiSlotTable
     FfiSlot make-ffislot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
     ffi-table-empty ffi-int-to-i61-or ffi-check-exec-len ffi-check-read-cap
-    ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec ffi-table-poison
+    ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec
     ffi-table-check-read ffi-table-consume-read ffi-table-close)
 
   (import db_mobile.proto :as pr)
@@ -51,7 +51,7 @@
   (def- ADM-MAX-HANDLES () -> i64 64)
 
   ;; Slot lifecycle states.
-  (def ADM-SLOT-FREE () -> i64 0)
+  (def- ADM-SLOT-FREE () -> i64 0)
   ;; Handle ready for adm_exec.
   (def ADM-SLOT-IDLE () -> i64 1)
   ;; Handle holding an encoded ADMR response awaiting adm_read_response.
@@ -151,7 +151,7 @@
                 rlen)))))
 
   ;; Explicitly poison handle h so all subsequent calls except adm_close fail with ADM-ABI-ERR-POISONED.
-  (def (ffi-table-poison s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)
+  (def- (ffi-table-poison s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)
     (let ((slots (ffislottable-slots tbl)))
       (if (not (has slots h))
         tbl
