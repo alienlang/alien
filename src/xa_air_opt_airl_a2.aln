@@ -1598,16 +1598,17 @@
     (let* ((blks (xa-air-fn-blocks (car fns)))
            (r (xa-air-ipa2-scan-blks blks 0 (vec-len blks) esc-m called-m)))
       (xa-air-ipa2-scan-fns (cdr fns) (car r) (cdr r)))))
-;; True when `fn` is a non-escaping `mod-local` (or `ipa-owner` / PTW twin) candidate called directly.
-;; Eligible closed-world IPA candidate (`mod-local`, non-recursive `closed-world` `raw-mv`, or `ipa-owner`).
-(def- xa-air-ipa2-cand-p (fn esc-m called-m)
+;; Eligible closed-world IPA candidate (`mod-local`, `ipa-owner`, or `closed-world` when `cw-p` or non-rec `raw-mv`).
+(def- xa-air-ipa2-cand-p (fn esc-m called-m (cw-p bool))
   (let* ((nm (str (xa-air-fn-name fn)))
          (attrs (xa-air-fn-attrs fn))
          (blks (xa-air-fn-blocks fn)))
     (and (fx> (vec-len blks) 0)
          (or (xa-air-v-has-attr-p attrs "mod-local")
-             (and (xa-air-v-has-attr-p attrs "closed-world") (xa-air-v-has-attr-p attrs "raw-mv")
-                  (fx>= (xa-list-len (xa-air-fn-params fn)) 4) (not (xa-air-ipa2-self-calls-p fn nm)))
+             (and (xa-air-v-has-attr-p attrs "closed-world")
+                  (or cw-p
+                      (and (xa-air-v-has-attr-p attrs "raw-mv")
+                           (fx>= (xa-list-len (xa-air-fn-params fn)) 4) (not (xa-air-ipa2-self-calls-p fn nm)))))
              (not (null (xa-air-v-get-attr attrs "ipa-owner"))))
          (not (xa-air-v-has-attr-p attrs "entry"))
          (not (xa-air-v-has-attr-p attrs "ffi-export"))
@@ -1616,12 +1617,14 @@
          (not (xa-air-v-has-attr-p attrs "noguard"))
          (not (has esc-m nm))
          (has called-m nm))))
-;; Build map of eligible candidate function names -> fn.
-(def xa-air-ipa2-build-cands (fns esc-m called-m cands)
+;; Build map of eligible candidate function names -> fn (`cw-p = nil` for ret/hrel IPA, `t` for plist IPA).
+(def- xa-air-ipa2-build-cands-cw (fns esc-m called-m (cw-p bool) cands)
   (if (null fns) cands
     (let ((fn (car fns)))
-      (xa-air-ipa2-build-cands (cdr fns) esc-m called-m
-        (if (xa-air-ipa2-cand-p fn esc-m called-m) (put cands (str (xa-air-fn-name fn)) fn) cands)))))
+      (xa-air-ipa2-build-cands-cw (cdr fns) esc-m called-m cw-p
+        (if (xa-air-ipa2-cand-p fn esc-m called-m cw-p) (put cands (str (xa-air-fn-name fn)) fn) cands)))))
+(def xa-air-ipa2-build-cands (fns esc-m called-m cands)
+  (xa-air-ipa2-build-cands-cw fns esc-m called-m nil cands))
 ;; ---- 1. Closed-World AIR-H Proper-List (`plist`) GFP ----
 ;; Seed optimistic `t` for candidate val params, candidate returns, and non-handler val block params.
 (def- xa-air-ipa-pl-seed-params (ps key-pfx (idx i64) pm)
@@ -1649,9 +1652,7 @@
            (b0-it (and (fx> nb 0) (has it (str (xa-air-blk-name (vec-ref blks 0))))))
            (is-c (and (has cands nm) (not b0-it)))
            (ppl1 (if is-c (xa-air-ipa-pl-seed-params (xa-air-fn-params fn) (cat nm ":") 0 ppl) ppl))
-           (rpl1 (if (and is-c (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
-                          (equal (str (car (xa-air-fn-rets fn))) "val"))
-                   (put rpl nm t) rpl))
+           (rpl1 (if is-c (xa-air-ipa-pl-seed-rets (xa-air-fn-rets fn) (cat nm ":") 0 rpl) rpl))
            (bpl1 (xa-air-ipa-pl-seed-blks nm blks 0 nb it bpl)))
       (xa-air-ipa-pl-seed-fns (cdr fns) rpos cands ppl1 rpl1 bpl1))))
 ;; True when operand `op` is proven proper-list under local `lm`.
@@ -1702,17 +1703,15 @@
            (cfn (if (null tgt) nil (get cands tgt)))
            (pr (if (null tgt) (cons nppl chg)
                  (xa-air-ipa-pl-check-site tgt (cdr args) cands lm nppl chg)))
-           (is-pl (cond
-                    ((not one) nil)
-                    ((and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil)) t)
-                    ((and (equal op "h.cons") (pairp args) (pairp (cdr args)))
-                     (xa-air-ipa-pl-op-p (nth 1 args) lm))
-                    ((and (or (equal op "h.cdr") (equal op "h.refine")) (pairp args))
-                     (xa-air-ipa-pl-op-p (car args) lm))
-                    ((not (null cfn)) (not (null (get rpl tgt))))
-                    (t nil))))
-      (xa-air-ipa-pl-insts insts (fx+ i 1) n cands rpl
-        (if is-pl (put lm d0 t) lm) (car pr) (cdr pr)))))
+           (lm1 (cond
+                  ((not (null cfn)) (xa-air-ipa-pl-mark-dsts dsts (cat tgt ":") 0 rpl lm))
+                  ((not one) lm)
+                  ((or (and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil))
+                       (and (equal op "h.cons") (pairp args) (pairp (cdr args)) (xa-air-ipa-pl-op-p (nth 1 args) lm))
+                       (and (or (equal op "h.cdr") (equal op "h.refine")) (pairp args) (xa-air-ipa-pl-op-p (car args) lm)))
+                   (put lm d0 t))
+                  (t lm))))
+      (xa-air-ipa-pl-insts insts (fx+ i 1) n cands rpl lm1 (car pr) (cdr pr)))))
 ;; Prune `nppl` (for block-0 back-edges!) and `nbpl` across all `blk-ref`/`sw-arm` outgoing edges in `ops`.
 (def- xa-air-ipa-pl-term-edges (nm ops blkidx blks lm nppl nbpl chg)
   (if (null ops) (list nppl nbpl chg)
@@ -1757,16 +1756,8 @@
          (cfn (if (null tgt) nil (get cands tgt)))
          (tc-pr (if (null tgt) (cons np2 ch2)
                   (xa-air-ipa-pl-check-site tgt (cdr targs) cands lm1 np2 ch2)))
-         (was-r (not (null (get nrpl nm))))
-         (bad-r (and was-r
-                     (cond
-                       ((equal top "ret")
-                        (not (and (pairp targs) (null (cdr targs)) (xa-air-ipa-pl-op-p (car targs) lm1))))
-                       (is-tc (or (null cfn) (null (get rpl tgt))))
-                       ((or (equal top "jump") (equal top "br") (equal top "switch")
-                            (equal top "trap") (equal top "unreachable") (equal top "")) nil)
-                       (t t)))))
-    (list lm1 (car tc-pr) (if bad-r (del nrpl nm) nrpl) nb1 (or (cdr tc-pr) bad-r))))
+         (rpr (xa-air-ipa-pl-prune-rets nm (xa-list-len (xa-air-fn-rets fn)) top targs is-tc tgt cfn lm1 rpl nrpl (cdr tc-pr))))
+    (list lm1 (car tc-pr) (car rpr) nb1 (cdr rpr))))
 ;; Transfer all blocks of one function in RPO order for one `plist` GFP round.
 (def- xa-air-ipa-pl-fn-rpo (fn rpo cands ppl rpl bpl nppl nrpl nbpl chg lm)
   (if (null rpo) (list nppl nrpl nbpl chg)
@@ -1818,19 +1809,25 @@
            (is-call (and (or (equal op "call") (equal op "call.u"))
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
            (tgt (if is-call (str (xa-air-v-op-arg1 (car args))) nil))
-           (is-pl (cond
-                    ((not one) nil)
-                    ((and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil)) t)
-                    ((and (equal op "h.cons") (pairp args) (pairp (cdr args))) (xa-air-ipa-pl-op-p (nth 1 args) lm))
-                    ((and (or (equal op "h.cdr") (equal op "h.refine")) (pairp args)) (xa-air-ipa-pl-op-p (car args) lm))
-                    ((and (not (null tgt)) (has cands tgt)) (not (null (get rpl tgt))))
-                    (t nil)))
+           (pl-arg (and (or (equal op "h.car") (equal op "h.cdr")) (pairp args) (xa-air-ipa-pl-op-p (car args) lm)))
+           (lm1 (cond
+                  ((and (not (null tgt)) (has cands tgt)) (xa-air-ipa-pl-mark-dsts dsts (cat tgt ":") 0 rpl lm))
+                  ((not one) lm)
+                  ((or (and (equal op "h.const") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-nil))
+                       (and (equal op "h.cons") (pairp args) (pairp (cdr args)) (xa-air-ipa-pl-op-p (nth 1 args) lm))
+                       (and (or (equal op "h.cdr") (equal op "h.refine")) (pairp args) (xa-air-ipa-pl-op-p (car args) lm)))
+                   (put lm d0 t))
+                  (t lm)))
            (fs (xa-air-inst-facts ins))
-           (stamp-p (and is-pl (equal op "h.cdr") (not (xa-air-sbb-has-kind-p fs "list")) (not (xa-air-sbb-has-kind-p fs "pair"))))
-           (nins (if stamp-p (xa-air-mk-inst dsts (xa-air-inst-op ins) args (cons (list "kind" "list") fs)
-                               (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins))
+           (at (xa-air-inst-attrs ins))
+           (ak0 (if (null at) nil (xa-air-v-get-attr at "k0")))
+           (st-f (and pl-arg (equal op "h.cdr") (not (xa-air-sbb-has-kind-p fs "list")) (not (xa-air-sbb-has-kind-p fs "pair"))))
+           (st-k (and pl-arg (not (equal (cdr ak0) "pair")) (not (equal (cdr ak0) "list"))))
+           (stamp-p (or st-f st-k))
+           (nins (if stamp-p (xa-air-mk-inst dsts (xa-air-inst-op ins) args (if st-f (cons (list "kind" "list") fs) fs)
+                               (xa-air-inst-src ins) (if st-k (xa-air-opt-attrs-set at "k0" "list") at)) ins))
            (nacc (cond (chg (cons nins acc)) (stamp-p (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
-      (xa-air-ipa-pl-rw-insts insts (fx+ i 1) n cands rpl (if is-pl (put lm d0 t) lm) nacc (or chg stamp-p)))))
+      (xa-air-ipa-pl-rw-insts insts (fx+ i 1) n cands rpl lm1 nacc (or chg stamp-p)))))
 ;; Rewrite all blocks of one function with converged `plist` facts.
 (def- xa-air-ipa-pl-rw-fn (fn rpo cands ppl rpl bpl)
   (let* ((nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
@@ -1870,7 +1867,7 @@
   (if (null funcs) funcs
     (let* ((esc0 (if (null data-kinds) (map) (let ((de (get data-kinds 'data-esc))) (if (null de) (map) de))))
            (sc (xa-air-ipa2-scan-fns funcs esc0 (map)))
-           (cands (xa-air-ipa2-build-cands funcs (car sc) (cdr sc) (map))))
+           (cands (xa-air-ipa2-build-cands-cw funcs (car sc) (cdr sc) t (map))))
       (if (fx= (map-len cands) 0) funcs
         (let* ((rpos (xa-air-ipa-pl-rpos funcs (map)))
                (sd (xa-air-ipa-pl-seed-fns funcs rpos cands (map) (map) (map)))

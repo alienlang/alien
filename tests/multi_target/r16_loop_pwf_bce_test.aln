@@ -366,6 +366,212 @@
                      "run-time fast path: fill and reverse copy run the versioned clone (< 18 insns/iteration)"
                      (cat "fill " (cat (str fi) (cat ", rev " (str ri)))))))))))
 
+;; Positive & negative corpus for closed-world multi-value plist IPA + cons SROA, index-set loop splitting + 16-byte
+;; SIMD popcnt + strided byte-store pointer-IV, and checked-i32 store coalescing + multi-exit shrink-wrapping +
+;; single-arm pure sinking (including exact xa-try overflow intermediate-store and OOB trap soundness).
+(def- core-opt-src () -> str
+  (cat
+    "(def- dyn-id (x) x)\n"
+    "(def- mv-pop-push ((a (list i64)) (b (list i64)) (k i64))\n"
+    "  (if (fx<= k 0) (values a b)\n"
+    "    (let* ((d1 (car a)) (a1 (cdr a)) (b1 (cons d1 b))\n"
+    "           (d2 (car b1)) (b2 (cdr b1)) (a2 (cons d2 a1)))\n"
+    "      (mv-pop-push a2 b2 (fx- k 1)))))\n"
+    "(def- mv-mixed ((flag bool) (x (list i64)))\n"
+    "  (if flag (values (cons 7 9) x) (values (dyn-id 42) x)))\n"
+    "(def- esc-pair ((n i64) acc)\n"
+    "  (if (fx<= n 0) acc (esc-pair (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+    "(def- mark-strided ((v u8-vec) (k i64) (step i64) (lim i64)) -> u8-vec\n"
+    "  (if (fx> k lim) v (mark-strided (u8-vec-set v (fx- k 1) 0) (fx+ k step) step lim)))\n"
+    "(def- sieve-cnt ((v u8-vec) (i i64) (lim i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i lim) cnt\n"
+    "    (if (fx= (u8-vec-ref v (fx- i 1)) 1)\n"
+    "      (let ((v2 (mark-strided v (fx+ i i) i lim)))\n"
+    "        (sieve-cnt v2 (fx+ i 1) lim (fx+ cnt 1)))\n"
+    "      (sieve-cnt v (fx+ i 1) lim cnt))))\n"
+    "(def- mark-256 ((v !u8-vec) (k i64) (step i64)) -> !u8-vec\n"
+    "  (if (fx> k 256) v (mark-256 (u8-vec-set v (fx- k 1) 0) (fx+ k step) step)))\n"
+    "(def- sieve-256 ((v !u8-vec) (i i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i 256) cnt\n"
+    "    (if (fx= (u8-vec-ref v (fx- i 1)) 1)\n"
+    "      (let* (((v2 !u8-vec) (mark-256 v (fx+ i i) i)))\n"
+    "        (sieve-256 v2 (fx+ i 1) (fx+ cnt 1)))\n"
+    "      (sieve-256 v (fx+ i 1) cnt))))\n"
+    "(def- pure-byte-eq ((v u8-vec) (i i64) (lim i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i lim) cnt\n"
+    "    (if (fx= (u8-vec-ref v (fx- i 1)) 42)\n"
+    "      (pure-byte-eq v (fx+ i 1) lim (fx+ cnt 1))\n"
+    "      (pure-byte-eq v (fx+ i 1) lim cnt))))\n"
+    "(def- pure-byte-ne ((v u8-vec) (i i64) (lim i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i lim) cnt\n"
+    "    (if (not (fx= (u8-vec-ref v (fx- i 1)) 42))\n"
+    "      (pure-byte-ne v (fx+ i 1) lim (fx+ cnt 1))\n"
+    "      (pure-byte-ne v (fx+ i 1) lim cnt))))\n"
+    "(def- mut-high ((v u8-vec) (i i64) (lim i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i lim) cnt\n"
+    "    (if (fx= (u8-vec-ref v (fx- i 1)) 1)\n"
+    "      (let ((v2 (if (fx> (fx+ i i) lim) (u8-vec-set v (fx- i 1) 7) (mark-strided v (fx+ i i) i lim))))\n"
+    "        (mut-high v2 (fx+ i 1) lim (fx+ cnt 1)))\n"
+    "      (mut-high v (fx+ i 1) lim cnt))))\n"
+    "(def- swap-i32 ((v !i32-vec) (i i64) (j i64)) -> !i32-vec\n"
+    "  (let* ((tmp (i32-vec-ref v i))\n"
+    "         ((v1 !i32-vec) (i32-vec-set v i (i32-vec-ref v j))))\n"
+    "    (i32-vec-set v1 j tmp)))\n"
+    "(def- rec-i32-loop ((v !i32-vec) (n i64) (i i64)) -> !i32-vec\n"
+    "  (if (fx< i 0) v\n"
+    "    (let* (((v1 !i32-vec) (swap-i32 v n i))\n"
+    "           ((v2 !i32-vec) (rec-i32-cnt v1 n))\n"
+    "           ((v3 !i32-vec) (swap-i32 v2 n i)))\n"
+    "      (rec-i32-loop v3 n (fx- i 1)))))\n"
+    "(def- rec-i32-cnt ((v !i32-vec) (n i64)) -> !i32-vec\n"
+    "  (let* (((v1 !i32-vec) (i32-vec-set v 3 (fx+ (i32-vec-ref v 3) 1))))\n"
+    "    (if (fx= n 0) v1\n"
+    "      (let* ((n1 (fx- n 1))\n"
+    "             ((v2 !i32-vec) (rec-i32-cnt v1 n1)))\n"
+    "        (rec-i32-loop v2 n1 n1)))))\n"
+    "(def- inc2-loop ((v !i32-vec) (k i64)) -> !i32-vec\n"
+    "  (if (fx<= k 0) v\n"
+    "    (let* ((x (i32-vec-ref v 0))\n"
+    "           ((v1 !i32-vec) (i32-vec-set v 0 (fx+ x 1)))\n"
+    "           ((v2 !i32-vec) (i32-vec-set v1 0 (fx+ x 2)))\n"
+    "           ((v3 !i32-vec) (i32-vec-set v2 1 (i32-vec-ref v2 (fxand k 1)))))\n"
+    "      (inc2-loop v3 (fx- k 1)))))\n"
+    "(def- inc2-run ((start i64)) -> i64\n"
+    "  (let* (((v0 !i32-vec) (i32-vec-make 2 start))\n"
+    "         ((v1 !i32-vec) (inc2-loop v0 1)))\n"
+    "    (i32-vec-ref v1 0)))\n"
+    "(def- rec-i32-run ((start i64) (n i64)) -> i64\n"
+    "  (let* (((v0 !i32-vec) (i32-vec-make 4 start))\n"
+    "         ((v1 !i32-vec) (rec-i32-cnt v0 n)))\n"
+    "    (i32-vec-ref v1 3)))\n"
+    "(def- pb-exit-iv ((v u8-vec) (i i64) (lim i64) (cnt i64)) -> i64\n"
+    "  (if (fx> i lim)\n"
+    "    (if (fx> cnt 3) (fx+ (fx* cnt 1000) i) (error \"few\"))\n"
+    "    (if (fx= (u8-vec-ref v (fx- i 1)) 42)\n"
+    "      (pb-exit-iv v (fx+ i 1) lim (fx+ cnt 1))\n"
+    "      (pb-exit-iv v (fx+ i 1) lim cnt))))\n"
+    "(def- is-err (r) -> bool (and (vecp r) (fx> (len r) 0) (eq (vec-ref r 0) 'err)))\n"
+    "(def- cross-arm-sink ((a i64) (b i64)) -> i64\n"
+    "  (let* ((x (fx+ a 1)) (y (fx+ x 2)))\n"
+    "    (if (fx= b 0) (fx* x 3) (fx+ x y))))\n"
+    "(def- mk-u8-pat ((n i64) (i i64) (v u8-vec)) -> u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (mk-u8-pat n (fx+ i 1) (u8-vec-set v i (cond ((fx= (mod i 5) 0) 42) ((fx= (mod i 7) 0) 255) (t 1))))))\n"
+    "(def- core-pure-res ()\n"
+    "  (bind (p0 p1) (mv-pop-push (list 10 20 30) (list 40 50) 6)\n"
+    "    (bind (m1a _m1b) (mv-mixed t (list 1 2))\n"
+    "      (let* ((ep (esc-pair 40 nil))\n"
+    "             ((u256 !u8-vec) (u8-vec-make 256 1))\n"
+    "             (s256 (sieve-256 u256 2 0))\n"
+    "             (s256d (sieve-cnt (u8-vec-make 256 1) 2 256 0))\n"
+    "             (s131 (sieve-cnt (u8-vec-make 131 1) 2 131 0))\n"
+    "             (s15 (sieve-cnt (u8-vec-make 15 1) 2 15 0))\n"
+    "             (s16 (sieve-cnt (u8-vec-make 16 1) 2 16 0))\n"
+    "             (s17 (sieve-cnt (u8-vec-make 17 1) 2 17 0))\n"
+    "             (pat (mk-u8-pat 137 0 (u8-vec-make 137 0)))\n"
+    "             (peq (pure-byte-eq pat 1 137 0))\n"
+    "             (pne (pure-byte-ne pat 1 137 0))\n"
+    "             (peiv (pb-exit-iv pat 1 137 0))\n"
+    "             (peq7 (pure-byte-eq (mk-u8-pat 7 0 (u8-vec-make 7 0)) 1 7 0))\n"
+    "             ;; Negative INT64_MIN-adjacent lim underflow guard check (must not enter SIMD loop)\n"
+    "             (pmin (pure-byte-eq pat 1 (fx- 0 1000000000000000) 0))\n"
+    "             (mh (mut-high (u8-vec-make 100 1) 2 100 0)))\n"
+    "        (list (car p0) (car p1) (car m1a) (cdr m1a) (len ep) (car (car ep))\n"
+    "              s256 s256d s131 s15 s16 s17 peq pne peiv peq7 pmin mh\n"
+    "              (cross-arm-sink 10 0) (cross-arm-sink 10 1))))))\n"
+    "(def main () (!io !try)\n"
+    "  (bind (m2a _m2b) (mv-mixed nil (list 1 2))\n"
+    "    (let* ((tr-bad (xa-try (lambda () (car m2a))))\n"
+    "           (tr-oob (xa-try (lambda () (pure-byte-eq (mk-u8-pat 10 0 (u8-vec-make 10 0)) 1 80 0))))\n"
+    "           (rv0 (rec-i32-run 0 3))\n"
+    "           (rv1 (rec-i32-run 2147483644 1))\n"
+    "           (iv0 (inc2-run 2147483645))\n"
+    "           (tr-iv1 (xa-try (lambda () (inc2-run 2147483646))))\n"
+    "           (tr-iv2 (xa-try (lambda () (inc2-run 2147483647))))\n"
+    "           (tr-ov1 (xa-try (lambda () (rec-i32-run 2147483645 1))))\n"
+    "           (tr-ov2 (xa-try (lambda () (rec-i32-run 2147483646 1))))\n"
+    "           (tr-ov3 (xa-try (lambda () (rec-i32-run 2147483647 0)))))\n"
+    "      (print (list (core-pure-res) rv0 rv1 iv0\n"
+    "                   (is-err tr-bad) (is-err tr-oob)\n"
+    "                   (is-err tr-iv1) (is-err tr-iv2)\n"
+    "                   (is-err tr-ov1) (is-err tr-ov2) (is-err tr-ov3))))))\n"))
+
+;; Returns substring of `txt` for `(block <blk-name> ...)` up to the next `(block ` or `)`.
+(def- extract-air-blk ((txt str) (blk-name str)) -> str
+  (let* ((pat (cat "(block " blk-name))
+         (i (string-find txt pat 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find txt "\n    (block " (fx+ i 8))))
+        (if (fx< j 0) (sub txt i (len txt)) (sub txt i j))))))
+
+;; Verifies positive IR firing and negative soundness traps across alien-eval, x86-64 (-O1/-O2/GC64K), AArch64, and Wasm32.
+(def- check-core-air-opt ((alien str) (ev str) (irv str) qemu (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path work "core_opt.aln"))
+         (_w (write-file src (core-opt-src)))
+         (wsrc (join-path work "core_opt_w.aln"))
+         (_ww (write-file wsrc (cat (sub (core-opt-src) 0 (string-find (core-opt-src) "(def main ()" 0))
+                                    "(def main () !io (print (list (core-pure-res) (rec-i32-run 0 3) (rec-i32-run 2147483644 1))))\n")))
+         (b1 (join-path work "core_opt_o1"))
+         (b2 (join-path work "core_opt_o2"))
+         (air (join-path work "core_opt.airl"))
+         (evr (sh/exec-cmd (list ev "--eval-file" src "--call" "main") ""))
+         (ref (s/rstrip-nl (at evr 1)))
+         (wevr (sh/exec-cmd (list ev "--eval-file" wsrc "--call" "main") ""))
+         (wref (s/rstrip-nl (at wevr 1)))
+         (c1 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
+         (ca (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" air) ""))
+         (iv (sh/exec-cmd (list irv "--file" src) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") c1))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") c2))
+         (rg (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "main") "") c2))
+         (o1 (s/rstrip-nl (at r1 1)))
+         (o2 (s/rstrip-nl (at r2 1)))
+         (og (s/rstrip-nl (at rg 1)))
+         (txt (if (fx= (at ca 0) 0) (read-file air) ""))
+         (ci-c (extract-air-blk txt "_ci32_c"))
+         (ci-s (extract-air-blk txt "_ci32_s"))
+         (f0 (report (and (fx= (at evr 0) 0) (fx> (len ref) 20) (s/contains ref "28138") (not (s/contains ref "nil"))
+                          (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rg 0) 0)
+                          (equal o1 ref) (equal o2 ref) (equal og ref))
+                     "core-air-opt alien-eval == x86-64 -O1 == -O2 == GC64K parity (incl. xa-try traps & post-exit iv)"
+                     (cat "ref=" (cat ref (cat " o1=" (cat o1 (cat " o2=" (cat o2 (cat " og=" og)))))))))
+         (f1 (report (and (fx= (at iv 0) 0) (fx= (at ca 0) 0)
+                          (s/contains txt "alloc-batch-total")
+                          (s/contains txt "v.movemask") (s/contains txt "l.popcnt")
+                          (not (s/contains txt "attr unknown"))
+                          (s/contains ci-c "(i 1)") (s/contains ci-c "_ci32_s")
+                          (s/contains ci-s "(l.store (type i32)"))
+                     "core-air-opt positive AIR-L firing (plist batch, SIMD popcnt, clean tag0, _ci32_s k1 store) & IRV"
+                     (s/trunc (cat (at iv 1) (at iv 2)) 400 "...")))
+         (f2 (if (null qemu)
+               (progn (print "[SKIP] core-air-opt AArch64: qemu-aarch64 not found") 0)
+               (let* ((a2 (join-path work "core_opt_a64"))
+                      (ca2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src "--bin" a2) ""))
+                      (ra2 (if (fx= (at ca2 0) 0) (sh/exec-cmd (list qemu a2 "--call" "main") "") ca2)))
+                 (report (and (fx= (at ca2 0) 0) (fx= (at ra2 0) 0) (equal (s/rstrip-nl (at ra2 1)) ref))
+                         "core-air-opt AArch64 -O2 parity" (cat "got=" (s/rstrip-nl (at ra2 1)))))))
+         (node (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (sh/which "node")))
+         (w2 (join-path work "core_opt_w2.wasm"))
+         (cw2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasi" "--wasm-no-eh" "--file" wsrc "--out-obj" w2) ""))
+         (f3 (cond
+               ((not (fx= (at cw2 0) 0))
+                (report nil "core-air-opt wasm32-wasi -O2 --wasm-no-eh compile" (s/trunc (at cw2 2) 300 "...")))
+               ((null node)
+                (progn (print "[SKIP] core-air-opt wasm32-wasi run: node not found") 0))
+               (t
+                (let* ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                                "(async()=>{const w=new WASI({version:'preview1'});"
+                                "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                                "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                                "w.start(i);})().catch(e=>{console.error(e);process.exit(2);});"))
+                       (rw2 (sh/exec-cmd (list node "-e" js w2) ""))
+                       (wline (car (s/split-lines wref))))
+                  (report (and (fx= (at rw2 0) 0) (equal (s/rstrip-nl (at rw2 1)) wline))
+                          "core-air-opt wasm32-wasi -O2 --wasm-no-eh node execution parity"
+                          (cat "want=" (cat wline (cat " got=" (s/rstrip-nl (at rw2 1)))))))))))
+    (fx+ (fx+ f0 f1) (fx+ f2 f3))))
+
 ;; Entry point: runs every check and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -383,7 +589,8 @@
          (ref (eval-ref ev src))
          (fails (fx+ (fx+ (check-call st-comp "xa-air-opt-selftest") (check-ir alien irv comp src work))
                      (fx+ (fx+ (check-dis alien src work) (check-perf comp work))
-                          (fx+ (check-runs comp src work qemu (modes) ref 0) (check-acr alien src work ref))))))
+                          (fx+ (fx+ (check-runs comp src work qemu (modes) ref 0) (check-acr alien src work ref))
+                               (check-core-air-opt alien ev irv qemu work))))))
     (if (fx= fails 0)
       (progn (print "r16_loop_pwf_bce_test: PASS") 0)
       (progn (print (cat "r16_loop_pwf_bce_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

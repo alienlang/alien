@@ -2774,3 +2774,160 @@
           (xa-air-r8-lpres-pass (cdr cur) all (if ok (put lpres nm t) lpres) (or chg ok) rem))))))
 ;; Collect arg-0 length-preserving functions across `fns` (up to 3 fixpoint rounds).
 (def xa-air-r8-collect-h-lpres (fns) (xa-air-r8-lpres-pass fns fns (map) nil 3))
+
+;; ============================================================================
+;; Index-Set Loop Splitting Latch & Threshold Matchers (companion of `xa_air_opt_sroa.aln`)
+;; ============================================================================
+
+;; Return the index of header param `nm` among `hps`, or -1.
+;; Shared compact AIR operand match predicates (reused across `licm`, `sroa`, and `loop_bw` to keep compiler `.text` tight).
+(def- xa-air-op-var-eq-p (op nm) -> bool
+  (and (eq (xa-air-v-op-tag op) 'var) (equal (xa-air-v-op-arg1 op) nm)))
+
+(def- xa-air-op-imm-rng-p (op lo hi) -> bool
+  (and (eq (xa-air-v-op-tag op) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 op))
+       (>= (xa-air-v-op-arg1 op) lo) (<= (xa-air-v-op-arg1 op) hi)))
+
+(def- xa-air-op-bref0-p (op) -> bool
+  (and (eq (xa-air-v-op-tag op) 'blk-ref) (null (nth 2 op))))
+
+(def- xa-air-op-tystr-p (op ty) -> bool
+  (and (eq (xa-air-v-op-tag op) 'imm-type) (equal (str (xa-air-v-op-arg1 op)) ty)))
+
+;; True when `ins` has opcode `op`, exact argument count `arity`, zero facts, and zero attributes.
+(def- xa-air-inst-clean-p (ins (op str) (arity i64)) -> bool
+  (and (equal (str (xa-air-inst-op ins)) op) (null (xa-air-inst-facts ins))
+       (null (xa-air-inst-attrs ins)) (fx= (xa-list-len (xa-air-inst-args ins)) arity)))
+
+;; Return index of header param named `nm` in `hps`, or -1.
+(def- xa-air-r2bs-param-idx (hps (nm str) (idx i64)) -> i64
+  (cond
+    ((null hps) -1)
+    ((equal (xa-air-v-param-name (car hps)) nm) idx)
+    (t (xa-air-r2bs-param-idx (cdr hps) nm (fx+ idx 1)))))
+
+;; Verify latch args pass `iv-op` at `iv-idx`, `acc-op` at `acc-idx` (when `>= 0`), and unchanged `(var p_j)` elsewhere.
+(def- xa-air-r2bs-latch-args-ok (hps args (iv-idx i64) (iv-op str) (acc-idx i64) acc-op (j i64)) -> bool
+  (cond
+    ((and (null hps) (null args)) t)
+    ((or (null hps) (null args)) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var)
+          (equal (xa-air-v-op-arg1 (car args))
+                 (cond ((fx= j iv-idx) iv-op) ((fx= j acc-idx) acc-op) (t (xa-air-v-param-name (car hps))))))
+     (xa-air-r2bs-latch-args-ok (cdr hps) (cdr args) iv-idx iv-op acc-idx acc-op (fx+ j 1)))
+    (t nil)))
+
+;; Match a pure count-and-step latch block `pblk` jumping to `hnm`: `iv -> iv + 1`, `acc -> acc + step-raw`
+;; (either raw `i64` `l.add` or tagged fixnum `l.val.bits + l.add + l.fix.word`), all other `hps` unchanged.
+(def- xa-air-r2bs-match-pure-latch (pblk (hnm str) hps (iv-idx i64) (ivnm str) inst-tgts)
+  (let* ((piv (xa-air-blk-insts pblk))
+         (pn (vec-len piv))
+         (ptm (xa-air-blk-term pblk)))
+    (if (or (pairp (xa-air-blk-params pblk)) (xa-air-v-has-attr-p (xa-air-blk-attrs pblk) "handler")
+            (has inst-tgts (str (xa-air-blk-name pblk))) (null ptm) (not (equal (str (xa-air-term-op ptm)) "jump"))
+            (not (null (xa-air-term-attrs ptm))) (not (fx= (xa-list-len (xa-air-term-args ptm)) 1))
+            (not (eq (xa-air-v-op-tag (car (xa-air-term-args ptm))) 'blk-ref))
+            (not (equal (str (xa-air-v-op-arg1 (car (xa-air-term-args ptm)))) hnm)))
+      nil
+      (let ((jargs (nth 2 (car (xa-air-term-args ptm)))))
+        (cond
+          ((fx= pn 2)
+           (let* ((i0 (vec-ref piv 0))
+                  (i1 (vec-ref piv 1))
+                  (d0 (xa-air-sroa-dst1 i0))
+                  (d1 (xa-air-sroa-dst1 i1))
+                  (a0 (xa-air-inst-args i0))
+                  (a1 (xa-air-inst-args i1)))
+             (if (not (and (not (null d0)) (not (null d1))
+                           (xa-air-inst-clean-p i0 "l.add" 2) (xa-air-inst-clean-p i1 "l.add" 2)
+                           (eq (xa-air-v-op-tag (nth 0 a0)) 'var) (eq (xa-air-v-op-tag (nth 1 a0)) 'imm-i)
+                           (eq (xa-air-v-op-tag (nth 0 a1)) 'var) (eq (xa-air-v-op-tag (nth 1 a1)) 'imm-i)))
+               nil
+               (let* ((f0 (and (equal (xa-air-v-op-arg1 (nth 0 a0)) ivnm) (equal (xa-air-v-op-arg1 (nth 1 a0)) 1)))
+                      (f1 (and (equal (xa-air-v-op-arg1 (nth 0 a1)) ivnm) (equal (xa-air-v-op-arg1 (nth 1 a1)) 1)))
+                      (inxt
+                        (cond
+                          (f0 d0)
+                          (f1 d1)
+                          (t nil)))
+                      (anxt
+                        (cond
+                          (f0 d1)
+                          (f1 d0)
+                          (t nil)))
+                      (aa (if f0 a1 a0))
+                      (accnm (if (null inxt) nil (xa-air-v-op-arg1 (nth 0 aa))))
+                      (delta (if (null inxt) 0 (xa-air-v-op-arg1 (nth 1 aa))))
+                      (aidx (if (null accnm) -1 (xa-air-r2bs-param-idx hps accnm 0))))
+                 (if (and (fx>= aidx 0) (not (fx= aidx iv-idx)) (xa-air-s3-fixnum-p delta)
+                          (>= delta -1048576) (<= delta 1048576)
+                          (equal (str (xa-air-v-param-type (nth aidx hps))) "i64")
+                          (xa-air-r2bs-latch-args-ok hps jargs iv-idx inxt aidx anxt 0))
+                   (list aidx accnm nil delta) nil)))))
+          ((fx= pn 4)
+           (let* ((i0 (vec-ref piv 0)) (i1 (vec-ref piv 1)) (i2 (vec-ref piv 2)) (i3 (vec-ref piv 3))
+                  (d0 (xa-air-sroa-dst1 i0)) (d1 (xa-air-sroa-dst1 i1)) (d2 (xa-air-sroa-dst1 i2)) (d3 (xa-air-sroa-dst1 i3))
+                  (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1)) (a2 (xa-air-inst-args i2)) (a3 (xa-air-inst-args i3)))
+             (if (not (and (not (null d0)) (not (null d1)) (not (null d2)) (not (null d3))
+                           (xa-air-inst-clean-p i0 "l.add" 2) (xa-air-op-var-eq-p (nth 0 a0) ivnm) (xa-air-op-imm-rng-p (nth 1 a0) 1 1)
+                           (xa-air-inst-clean-p i1 "l.val.bits" 1) (eq (xa-air-v-op-tag (nth 0 a1)) 'var)
+                           (xa-air-inst-clean-p i2 "l.add" 2) (xa-air-op-var-eq-p (nth 0 a2) d1) (xa-air-op-imm-rng-p (nth 1 a2) -8388608 8388608)
+                           (equal (str (xa-air-inst-op i3)) "l.fix.word") (null (xa-air-inst-facts i3))
+                           (fx= (xa-list-len a3) 1) (xa-air-op-var-eq-p (nth 0 a3) d2)))
+               nil
+               (let* ((accnm (xa-air-v-op-arg1 (nth 0 a1)))
+                      (step-raw (xa-air-v-op-arg1 (nth 1 a2)))
+                      (aidx (xa-air-r2bs-param-idx hps accnm 0)))
+                 (if (and (fx>= aidx 0) (not (fx= aidx iv-idx)) (fx= (fxand step-raw 7) 0)
+                          (equal (str (xa-air-v-param-type (nth aidx hps))) "val")
+                          (xa-air-v-has-fact-p (xa-air-v-param-facts (nth aidx hps)) "fix")
+                          (xa-air-r2bs-latch-args-ok hps jargs iv-idx d0 aidx d3 0))
+                   (list aidx accnm t step-raw) nil)))))
+          (t nil))))))
+
+;; True when every instruction `miv[i..end)` is a pure non-trapping op (collecting their dst names into `dm`).
+(def- xa-air-r2bs-mblk-pure-defs ((miv vec) (i i64) (end i64) dm)
+  (if (fx>= i end) (cons t dm)
+    (let* ((ins (vec-ref miv i)) (op (str (xa-air-inst-op ins))) (d (xa-air-sroa-dst1 ins)))
+      (if (and (not (null d)) (null (xa-air-inst-facts ins)) (xa-air-r3sb-pure-op-p op))
+        (xa-air-r2bs-mblk-pure-defs miv (fx+ i 1) end (put dm d t))
+        (cons nil dm)))))
+
+;; Match `B_match` as an affine threshold split `c * iv > C` (or `>= C`, `c in {1, 2}`) whose true arm is a pure
+;; count-and-step latch `B_pure` jumping back to `hnm`, and every other instruction in `B_match` is pure & non-trapping
+;; (uses in `heavy-ref` are still dominated by `B_match` in the low range; `B_pure` uses only `ivnm`/`accnm`).
+;; Returns `(list split-pt pure-info heavy-ref ckd pbid)` or nil.
+(def- xa-air-r2bs-match-split-arm (mblk (hnm str) hps (iv-idx i64) (ivnm str) blocks bi inst-tgts)
+  (let* ((miv (xa-air-blk-insts mblk)) (mn (vec-len miv)) (mtm (xa-air-blk-term mblk)))
+    (if (or (fx< mn 1) (fx> mn 6) (null mtm) (not (equal (str (xa-air-term-op mtm)) "br"))
+            (not (null (xa-air-term-attrs mtm))) (not (fx= (xa-list-len (xa-air-term-args mtm)) 3)))
+      nil
+      (let* ((ck (vec-ref miv (fx- mn 1))) (ckop (str (xa-air-inst-op ck))) (ckas (xa-air-inst-args ck))
+             (ckd (xa-air-sroa-dst1 ck)) (mtas (xa-air-term-args mtm))
+             (is-gt (equal ckop "l.gt")) (is-ge (equal ckop "l.ge"))
+             (pd (xa-air-r2bs-mblk-pure-defs miv 0 (fx- mn 1) (map))))
+        (if (not (and (car pd) (not (null ckd)) (or is-gt is-ge) (fx= (xa-list-len ckas) 2)
+                      (null (xa-air-inst-facts ck)) (xa-air-r2jt-attrs-ok-p (xa-air-inst-attrs ck))
+                      (eq (xa-air-v-op-tag (nth 0 ckas)) 'var)
+                      (xa-air-op-imm-rng-p (nth 1 ckas) 16 1000000000)
+                      (xa-air-op-var-eq-p (nth 0 mtas) ckd)
+                      (xa-air-op-bref0-p (nth 1 mtas))
+                      (eq (xa-air-v-op-tag (nth 2 mtas)) 'blk-ref)))
+          nil
+          (let* ((lhs (xa-air-v-op-arg1 (nth 0 ckas))) (cv (xa-air-v-op-arg1 (nth 1 ckas)))
+                 (pbid (get bi (xa-air-v-op-arg1 (nth 1 mtas))))
+                 (coeff (cond
+                          ((equal lhs ivnm) 1)
+                          ((and (fx>= mn 2)
+                                (let* ((i0 (vec-ref miv 0)) (o0 (str (xa-air-inst-op i0))) (a0 (xa-air-inst-args i0)))
+                                  (and (equal (xa-air-sroa-dst1 i0) lhs) (null (xa-air-inst-facts i0)) (null (xa-air-inst-attrs i0))
+                                       (fx= (xa-list-len a0) 2) (xa-air-op-var-eq-p (nth 0 a0) ivnm)
+                                       (or (and (equal o0 "l.add") (xa-air-op-var-eq-p (nth 1 a0) ivnm))
+                                           (and (equal o0 "l.shl") (xa-air-op-imm-rng-p (nth 1 a0) 1 1))))))
+                           2)
+                          (t 0)))
+                 (pinfo (if (and (fx> coeff 0) (numberp pbid))
+                          (xa-air-r2bs-match-pure-latch (vec-ref blocks pbid) hnm hps iv-idx ivnm inst-tgts) nil)))
+            (if (null pinfo) nil
+              (let ((sp (fx/ (if is-ge (fx- cv 1) cv) coeff)))
+                (if (fx>= sp 1) (list sp pinfo (nth 2 mtas) ckd pbid) nil)))))))))
