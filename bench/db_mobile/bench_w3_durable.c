@@ -264,18 +264,6 @@ static void die(const char *msg) {
     exit(1);
 }
 
-static void alien_exec(AdmDbHandle *db, uint32_t op, const Buf *body, Buf *msg, uint8_t *resp,
-                       size_t rcap, MvCur *cur) {
-    finish_admq(msg, op, body);
-    size_t rlen = 0u;
-    int32_t st = adm_db_exec_raw(db, msg->data, msg->len, resp, rcap, &rlen);
-    if (st != ADM_OK || !admr_ok(resp, rlen, cur)) {
-        uint32_t code = (rlen >= 16u) ? adm_get_le32(resp + 12) : 999u;
-        fprintf(stderr, "[BENCH-FAIL] alien_exec op=%u st=%d code=%u rlen=%zu\n", op, st, code, rlen);
-        exit(1);
-    }
-}
-
 static void alien_insert_batch(AdmDbHandle *db, uint64_t log_seq, int64_t start_pk, int count,
                                Buf *body, Buf *msg, uint8_t *resp, size_t rcap) {
     (void)log_seq;
@@ -483,19 +471,29 @@ static void run_alien(const char *wdir) {
     double bc_rows_s = (double)BATCH_COMMIT_N / (bc_ms / 1000.0);
 
     /* 5. Checkpoint to ADRS v2 row segment (matching sqlite3_close WAL checkpoint), close, cold reopen + verify PK=11100. */
+    if (adm_db_set_seg_format(db, 2) != ADM_OK) die("adm_db_set_seg_format");
     alien_checkpoint(db, 1, &body, &msg, resp, rcap);
     if (adm_db_close(db) != ADM_OK) die("adm_db_close");
     db = NULL;
 
+    AdmOpenOptsV2 ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    ropts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    ropts.require_writable = 1;
+    ropts.open_verify = ADM_OPEN_VERIFY_LAZY_BLOCK;
+    ropts.seg_format_override = 2;
+
     uint64_t t_re0 = now_ns();
-    if (adm_db_open(sh, "w3_bench", 1, &db, &w, &d) != ADM_OK || w != 1 || d != 0) die("adm_db_open reopen");
+    if (adm_db_open_with_opts2(sh, "w3_bench", &ropts, &db, &w, &d) != ADM_OK || w != 1 || d != 0) {
+        die("adm_db_open_with_opts2 reopen");
+    }
     int64_t last_pk = SEED_ROWS + N_SINGLE_COMMITS + BATCH_COMMIT_N;
-    body.len = 0u;
-    mv_list(&body, 2u);
-    mv_int(&body, 1);
-    mv_int(&body, last_pk);
-    MvCur cur;
-    alien_exec(db, 18u, &body, &msg, resp, rcap, &cur);
+    size_t re_blen = 0u;
+    if (adm_db_get_pk(db, 1, last_pk, resp, rcap, &re_blen) != ADM_OK) {
+        die("adm_db_get_pk reopen");
+    }
+    MvCur cur = { resp, re_blen, 0u };
     double reopen_ms = (double)(now_ns() - t_re0) / 1e6;
 
     uint32_t cnt = 0u, rpair = 0u, rcnt = 0u;
@@ -540,6 +538,22 @@ static void run_alien(const char *wdir) {
         if (rcur.pos != rcur.len) die("alien reopen digest trailing");
     }
 
+    if (adm_db_close(db) != ADM_OK) die("adm_db_close pre-full-reopen");
+    db = NULL;
+
+    /* Separate full-verification cold reopen (ADM_OPEN_VERIFY_FULL) for transparent comparison. */
+    AdmOpenOptsV2 fopts = ropts;
+    fopts.open_verify = ADM_OPEN_VERIFY_FULL;
+    uint64_t t_fr0 = now_ns();
+    if (adm_db_open_with_opts2(sh, "w3_bench", &fopts, &db, &w, &d) != ADM_OK || w != 1 || d != 0) {
+        die("adm_db_open_with_opts2 full reopen");
+    }
+    size_t fr_blen = 0u;
+    if (adm_db_get_pk(db, 1, last_pk, resp, rcap, &fr_blen) != ADM_OK) {
+        die("adm_db_get_pk full reopen");
+    }
+    double reopen_full_verify_ms = (double)(now_ns() - t_fr0) / 1e6;
+
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
     if (adm_db_close(db) != ADM_OK) die("adm_db_close final");
@@ -552,16 +566,19 @@ static void run_alien(const char *wdir) {
     free(resp);
 
     printf("{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"mmap_enabled\":true,"
+           "\"seg_format\":2,\"reopen_verify_mode\":\"lazy_block\","
            "\"seed_rows\":%d,\"seed_ms\":%.3f,"
            "\"point_get_p50_us\":%.2f,\"point_get_p99_us\":%.2f,\"point_get_ops_s\":%.1f,"
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"
            "\"batch1000_commit_ms\":%.3f,\"batch1000_rows_s\":%.1f,"
-           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"reopen_page_cache\":\"uncontrolled_warm\","
+           "\"reopen_ms\":%.3f,\"reopen_full_verify_ms\":%.3f,\"reopen_ok\":true,"
+           "\"reopen_page_cache\":\"uncontrolled_warm\","
            "\"reopen_digest\":\"%" PRIu64 "\",\"vmhwm_kb\":%" PRIu64 ","
            "\"point_hash\":\"%" PRIu64 "\",\"range_hash\":\"%" PRIu64 "\"}\n",
            SEED_ROWS, seed_ms, pt_p50, pt_p99, pt_ops, rg_p50, rg_p99, rg_ops,
-           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_digest, vmhwm_kb, pt_hash, rg_hash);
+           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_full_verify_ms,
+           reopen_digest, vmhwm_kb, pt_hash, rg_hash);
 }
 
 /* --------------------------------------------------------------------------

@@ -215,7 +215,7 @@
                         (vec "W3 1-Row Sync" (jnum w3a "single_commit_p50_ms") (jnum w3s "single_commit_p50_ms") "ms")
                         (vec "W3 Point Read" (jnum w3a "point_get_p50_us") (jnum w3s "point_get_p50_us") "us")))
          (w1-sp (f64/ (jnum sq "w1_bulk_load_ms") (jnum al "w1_bulk_load_ms")))
-         (svg2 (wrap-card "AlienDB Mobile: Load, Open & WAL"
+         (svg2 (wrap-card "AlienDB Mobile: Load, Open &amp; WAL"
                           "100k bulk load, open-view, and 10k equal-work durable WAL OLTP vs SQLite3."
                           "Teal: AlienDB Mobile · Amber: SQLite3 WAL"
                           "Lower is better (per-row scaled)"
