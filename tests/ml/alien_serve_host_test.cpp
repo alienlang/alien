@@ -20,6 +20,10 @@
 #include <vector>
 
 extern "C" int as_test_verbatim_k_sample_rows(void);
+extern "C" int as_test_verbatim_k_spec_verify(void);
+extern "C" uint64_t mock_cuda_default_stream_sync_count(void);
+extern "C" void mock_cuda_fail_next_memcpy_async(int countdown);
+extern "C" void mock_cuda_fail_next_default_sync(int countdown);
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -441,13 +445,23 @@ static int run_safetensors_cap_tests(const std::string& base) {
         CHECK(munmap((char*)fence + (size_t)pg, (size_t)pg) == 0, "unmap middle page hole");
         bool ok = false;
         void* mapped_base = nullptr;
-        {
-            SafetensorsRepo repo;
-            ok = repo.open_dir(d);
-            if (!repo.shards.empty()) mapped_base = repo.shards[0]->base;
+        std::vector<void*> hole_plugs;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            mapped_base = nullptr;
+            {
+                SafetensorsRepo repo;
+                ok = repo.open_dir(d);
+                if (!repo.shards.empty()) mapped_base = repo.shards[0]->base;
+            }
+            if (mapped_base == (char*)fence + (size_t)pg || mapped_base == nullptr) break;
+            /* Plug any pre-existing rival 1-page VA hole (e.g. under ASan/ASLR) so the next mmap lands at p1. */
+            void* plug = mmap(mapped_base, (size_t)pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (plug == MAP_FAILED) break;
+            hole_plugs.push_back(plug);
         }
         munmap(fence, (size_t)pg);
         munmap((char*)fence + (size_t)pg * 2, (size_t)pg);
+        for (void* p : hole_plugs) munmap(p, (size_t)pg);
         CHECK(mapped_base == (char*)fence + (size_t)pg,
               "page-aligned safetensors shard must map directly before space-filled guard page");
         CHECK(!ok, "hlen == st_size - 7 (1 byte past EOF) must fail bounds check");
@@ -1251,8 +1265,305 @@ static int run_all_tests(const std::string& base) {
         as_ffi_destroy(hu);
     }
 
-    /* 6. Verbatim as_kernels.cuh::k_sample_rows CPU 512-thread coroutine verification */
+    /* 6. Verbatim as_kernels.cuh::k_sample_rows & k_spec_verify_accept CPU coroutine verification */
     CHECK(as_test_verbatim_k_sample_rows() == 0, "verbatim k_sample_rows emulator tests failed");
+    CHECK(as_test_verbatim_k_spec_verify() == 0, "verbatim k_spec_verify_accept emulator tests failed");
+
+    /* 7. Wave 3 AlienFSM & Speculative Decode host/FFI hardening regressions */
+    {
+        /* 7a. as_fsm::parse_json float-cast-overflow bounds (1e30, -1e30, exact +/-2^63, 42.5) */
+        {
+            as_fsm::JVal jv;
+            CHECK(as_fsm::parse_json(R"({"a":1e30,"b":-1e30,"c":9223372036854775808.0,"d":-9223372036854775808.0,"e":42.5})", jv, true),
+                  "parse_json valid large/boundary floats must succeed without UB");
+            CHECK(jv.find("a")->i == 0 && jv.find("b")->i == 0, "out-of-range floats must set v.i=0 without UB");
+            CHECK(jv.find("c")->i == 0, "+2^63 double (>= INT64_MAX+1) must set v.i=0 without UB");
+            CHECK(jv.find("d")->i == INT64_MIN, "-2^63 double (exact INT64_MIN) must convert exactly");
+            CHECK(jv.find("e")->i == 42, "in-range float 42.5 must set v.i=42");
+        }
+
+        /* Build reusable byte-level tokenizer helper for AlienFSM tests (V=136: %8==0, %32!=0) */
+        auto write_tok_json = [&](const std::string& path, bool include_eos, bool prepend_noise_keys) {
+            int16_t u2b[512];
+            as_fsm::VocabTrie::build_unicode_to_byte(u2b);
+            int b2u[256];
+            for (int i = 0; i < 256; ++i) b2u[i] = -1;
+            for (int cp = 0; cp < 512; ++cp) if (u2b[cp] >= 0) b2u[u2b[cp]] = cp;
+            std::string j = "{";
+            if (prepend_noise_keys) {
+                j += R"("added_tokens":[{"id":128,"content":"model"},{"id":129,"content":"vocab"}],"noise":["vocab",{"bad":0}],"meta":{"vocab":["not_obj"]},)";
+            }
+            j += R"("model":{"type":"BPE","note":["vocab",{"bad":1}],"alt":{"vocab":["not_obj"]},"vocab":{)";
+            for (int b = 0; b < 128; ++b) {
+                if (b) j += ",";
+                std::string u8;
+                as_fsm::JParser::append_utf8(u8, (uint32_t)b2u[b]);
+                j += as_fsm::NfaBuilder::json_escape_str(u8) + ":" + std::to_string(b);
+            }
+            if (include_eos) {
+                j += R"(,"<|endoftext|>":128,"</s>":129)";
+            }
+            j += "}}}";
+            std::ofstream tf(path, std::ios::binary);
+            tf.write(j.data(), (std::streamsize)j.size());
+        };
+
+        /* 7b. EOS tokens in model.vocab MUST NOT be allowed mid-JSON-string + added_tokens "model"/"vocab" noise */
+        std::string m_fsm = base + "/m_fsm_eos";
+        write_model_ex(m_fsm,
+            R"({"model_type":"qwen3","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":136,"max_position_embeddings":2048,"eos_token_id":[128,129]})",
+            1, 1, 1, true, 136);
+        write_tok_json(m_fsm + "/tokenizer.json", true, true);
+        uint64_t sync0 = mock_cuda_default_stream_sync_count();
+        int64_t hf = as_ffi_create(m_fsm.c_str(), 800, 64, 0);
+        CHECK(hf != 0, "FSM model create must succeed");
+        CHECK(mock_cuda_default_stream_sync_count() > sync0, "FsmManager::init must synchronize stream 0");
+
+        /* Schema with 1e30 const and 1e50 minLength must not trigger float-cast-overflow UB */
+        int64_t sid_f1 = as_ffi_compile_fsm(hf, R"({"const":1e30})");
+        CHECK(sid_f1 >= 0, "const 1e30 schema must compile cleanly without UB");
+        as_ffi_fsm_release(hf, sid_f1);
+        CHECK(as_ffi_compile_fsm(hf, R"({"type":"string","minLength":1e50})") < 0,
+              "minLength 1e50 schema must fail closed without UB");
+
+        uint64_t sync1 = mock_cuda_default_stream_sync_count();
+        int64_t sid = as_ffi_compile_fsm(hf, R"({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})");
+        CHECK(sid >= 0, "object schema with added_tokens model/vocab noise must compile");
+        CHECK(mock_cuda_default_stream_sync_count() > sync1, "FsmManager::get_or_compile must synchronize stream 0");
+
+        int64_t st = as_ffi_fsm_start_state(hf, sid);
+        CHECK(st >= 0, "start_state must be non-negative");
+        const char* mid = "{\"name\":\"";
+        for (const char* p = mid; *p; ++p) {
+            st = as_ffi_fsm_advance_host(hf, sid, st, (unsigned char)*p);
+            CHECK(st >= 0, "valid JSON prefix must advance cleanly");
+        }
+        CHECK(as_ffi_fsm_advance_host(hf, sid, st, 128) == AS_FSM_STATE_DEAD,
+              "EOS token 128 in model.vocab must be DEAD inside JSON string");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, st, 129) == AS_FSM_STATE_DEAD,
+              "EOS token 129 in model.vocab must be DEAD inside JSON string");
+        /* Finish JSON object -> both EOS tokens must now transition to DONE (-2) */
+        st = as_ffi_fsm_advance_host(hf, sid, st, (unsigned char)'"');
+        st = as_ffi_fsm_advance_host(hf, sid, st, (unsigned char)'}');
+        CHECK(st >= 0, "closing brace must reach valid accept state");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, st, 128) == AS_FSM_STATE_DONE, "EOS 128 at accept must reach DONE");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, st, 129) == AS_FSM_STATE_DONE, "EOS 129 at accept must reach DONE");
+        /* Out-of-range states in as_ffi_fsm_advance_host: DONE stays DONE, invalid/OOB -> DEAD */
+        CHECK(as_ffi_fsm_advance_host(hf, sid, AS_FSM_STATE_DONE, 65) == AS_FSM_STATE_DONE, "DONE must remain DONE");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, AS_FSM_STATE_DEAD, 65) == AS_FSM_STATE_DEAD, "DEAD must remain DEAD");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, -99, 65) == AS_FSM_STATE_DEAD, "negative OOB state must return DEAD");
+        CHECK(as_ffi_fsm_advance_host(hf, sid, 999999, 65) == AS_FSM_STATE_DEAD, "high OOB state must return DEAD");
+        /* Exact cur_state == num_states boundary must return DEAD without OOB read */
+        {
+            const int64_t nstates = ((AsEngine*)(uintptr_t)hf)->fsm.slots[sid].num_states;
+            CHECK(nstates > 0, "compiled schema num_states must be positive");
+            for (int tok = 0; tok < 16; ++tok) {
+                CHECK(as_ffi_fsm_advance_host(hf, sid, nstates, tok) == AS_FSM_STATE_DEAD,
+                      "cur_state == num_states boundary must return DEAD without OOB access");
+            }
+        }
+
+        /* 7c. Stream-0 sync on LRU eviction (>64 schemas) + fail-closed when stream-0 sync fails */
+        as_ffi_fsm_release(hf, sid);
+        for (int k = 0; k < 64; ++k) {
+            std::string sc = R"({"const":"v)" + std::to_string(k) + R"("})";
+            int64_t ks = as_ffi_compile_fsm(hf, sc.c_str());
+            CHECK(ks >= 0, "compile schema for LRU fill");
+            as_ffi_fsm_release(hf, ks);
+        }
+        uint64_t sync_ev0 = mock_cuda_default_stream_sync_count();
+        int64_t sid_ev = as_ffi_compile_fsm(hf, R"({"const":"trigger_evict"})");
+        CHECK(sid_ev >= 0, "65th schema must evict LRU cleanly");
+        /* Must sync BOTH evict_one_lru_locked and get_or_compile install (>= +2 syncs) */
+        CHECK(mock_cuda_default_stream_sync_count() >= sync_ev0 + 2,
+              "LRU eviction + install must both synchronize stream 0");
+
+        /* Fail-closed when stream-0 sync fails during get_or_compile (countdown=2: 1=LRU evict, 2=install) */
+        mock_cuda_fail_next_default_sync(2);
+        CHECK(as_ffi_compile_fsm(hf, R"({"const":"fail_sync_schema"})") == -7,
+              "get_or_compile must fail -7 cleanly when stream-0 sync fails");
+        (void)cudaGetLastError();
+
+        /* 7d. H2D -12 launch failure MUST NOT mutate eng->h_fsm_bound */
+        AsEngine* engf = (AsEngine*)(uintptr_t)hf;
+        as_ffi_reset_step(hf, 0, 1);
+        CHECK(as_ffi_add_token(hf, 0, 1, 0, 0, -1) == 0, "fsm h2d tok");
+        CHECK(as_ffi_add_decode_row(hf, 0, 0, 1) == 0, "fsm h2d dec");
+        CHECK(as_ffi_add_logits_row(hf, 0, 0, 0, 1000, 0, 1, 0) == 0, "fsm h2d logits");
+        CHECK(as_ffi_bind_fsm(hf, 0, 0, sid_ev, AS_FSM_INIT_START) == 0, "fsm h2d bind");
+        CHECK(engf->h_fsm_bound[0] == 0, "h_fsm_bound[0] starts 0");
+        mock_cuda_fail_next_memcpy_async(1);
+        CHECK(as_ffi_launch(hf, 0) == -12, "injected H2D failure must return -12");
+        CHECK(engf->h_fsm_bound[0] == 0 && engf->fsm_bound_count == 0,
+              "H2D -12 failure must leave eng->h_fsm_bound untouched");
+        (void)cudaGetLastError();
+        /* Normal launch commits h_fsm_bound[0] == 1 */
+        CHECK(as_ffi_launch(hf, 0) == 0 && as_ffi_wait(hf, 0) == 0, "subsequent valid FSM launch must succeed");
+        CHECK(engf->h_fsm_bound[0] == 1 && engf->fsm_bound_count == 1, "valid FSM launch must commit h_fsm_bound");
+
+        /* 7e. Speculative launch validation: INT32_MAX token_pos overflow + 1e-5f temp threshold parity */
+        as_ffi_reset_step(hf, 0, 0);
+        CHECK(as_ffi_bind_fsm(hf, 0, 0, -1, -1) == 0, "unbind fsm slot 0");
+        AsStepDesc* sd = as_engine_get_desc_buf(engf, 0);
+        sd->spec_k = 1; sd->num_tokens = 2; sd->num_logits_rows = 2;
+        sd->num_decode_rows = 0; sd->num_prefill_seqs = 1;
+        sd->prefill_seq_slot[0] = 0; sd->prefill_tok_off[0] = 0;
+        sd->prefill_tok_len[0] = 2; sd->prefill_kv_len[0] = 2;
+        sd->token_seq_slot[0] = 0; sd->token_seq_slot[1] = 0;
+        sd->logits_tok_idx[0] = 0; sd->logits_tok_idx[1] = 1;
+        sd->token_prev_out[0] = -1; sd->token_prev_out[1] = -1;
+        sd->token_ids[0] = 1; sd->token_ids[1] = 2;
+        sd->spec_draft_tokens[0] = 2; sd->spec_draft_probs[0] = 1.0f;
+        sd->sample_temp[0] = 0.0f; sd->sample_temp[1] = 0.0f;
+        sd->sample_top_p[0] = 1.0f; sd->sample_top_p[1] = 1.0f;
+        /* INT32_MAX + 1 signed overflow guard */
+        sd->token_pos[0] = INT32_MAX; sd->token_pos[1] = INT32_MIN;
+        CHECK(as_engine_launch_step(engf, 0) == -6, "spec_k token_pos[0]=INT32_MAX must fail -6 without signed overflow UB");
+        /* Greedy temp threshold parity: 5e-6f and exact 1e-5f (<=1e-5f) allow top_k/top_p; 2e-5f (>1e-5f) rejects -6 */
+        sd->token_pos[0] = 0; sd->token_pos[1] = 1;
+        sd->sample_temp[0] = 5e-6f; sd->sample_temp[1] = 5e-6f;
+        sd->sample_top_k[0] = 4; sd->sample_top_p[0] = 0.5f;
+        CHECK(as_engine_launch_step(engf, 0) == 0, "spec_k temp=5e-6f (greedy <=1e-5f) with top_k/top_p must be accepted");
+        sd->sample_temp[0] = 1e-5f; sd->sample_temp[1] = 1e-5f;
+        CHECK(as_engine_launch_step(engf, 0) == 0, "spec_k exact temp=1e-5f (greedy <=1e-5f) with top_k/top_p must be accepted");
+        sd->sample_temp[0] = 2e-5f;
+        CHECK(as_engine_launch_step(engf, 0) == -6, "spec_k temp=2e-5f (>1e-5f) with top_k/top_p must fail -6");
+        as_ffi_fsm_release(hf, sid_ev);
+        as_ffi_destroy(hf);
+
+        /* 7f. Partial-vocab dead-state compaction + non-key "vocab" rejection + init default-sync fail-closed */
+        {
+            std::string d_part = base + "/m_fsm_part";
+            mkdir(d_part.c_str(), 0755);
+            /* Vocab missing 'b': schema {"anyOf":[{"const":"a"},{"const":"xb"}]} has a non-token-live state! */
+            std::string j = R"({"model":{"type":"BPE","vocab":{"\"":0,"a":1,"x":2)";
+            for (int k = 0; k < 105; ++k) j += ",\"z" + std::to_string(k) + "\":" + std::to_string(3 + k);
+            j += "}}}";
+            {
+                std::ofstream pf(d_part + "/tokenizer.json", std::ios::binary);
+                pf.write(j.data(), (std::streamsize)j.size());
+            }
+            as_fsm::FsmManager fm;
+            int32_t eos1[1] = {120};
+            /* Verify init fails closed cleanly when stream-0 sync fails */
+            mock_cuda_fail_next_default_sync(1);
+            CHECK(!fm.init(d_part, 136, eos1, 1) && fm.d_tables == nullptr,
+                  "FsmManager::init must fail closed and free d_tables on stream-0 sync error");
+            (void)cudaGetLastError();
+
+            CHECK(fm.init(d_part, 136, eos1, 1), "partial-vocab FsmManager::init must succeed");
+            int32_t psid = fm.get_or_compile(R"({"anyOf":[{"const":"a"},{"const":"xb"}]})", true);
+            CHECK(psid >= 0, "partial-vocab schema must compile");
+            const auto& cs = fm.slots[psid];
+            CHECK(cs.num_states == 5, "dead non-token-live state must be compacted out (5 live states, not 6)");
+            /* GPU table descriptor must carry compacted num_states (5, not uncompacted 6) */
+            AsFsmGpuTable hgt{};
+            CHECK(cudaMemcpy(&hgt, fm.d_tables + psid, sizeof(AsFsmGpuTable), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "copy GPU table descriptor");
+            CHECK(hgt.num_states == cs.num_states && hgt.num_states == 5,
+                  "GPU table num_states must equal compacted live_S (5), not uncompacted S (6)");
+            CHECK(hgt.start_state == cs.start_state && hgt.mask_words == cs.mask_words &&
+                  hgt.bitmask == cs.d_bitmask && hgt.next_state == cs.d_next_state,
+                  "GPU table metadata and pointers must match compacted slot");
+            /* Compacted GPU byte accounting: slot gpu_bytes, total_gpu_bytes, and post-eviction zeroing */
+            const size_t want_live_bytes =
+                (size_t)cs.num_states * ((size_t)cs.mask_words * sizeof(uint32_t) + (size_t)136 * sizeof(int16_t));
+            CHECK(cs.gpu_bytes == want_live_bytes,
+                  "cs.gpu_bytes must equal compacted live_bytes (not uncompacted need_bytes)");
+            size_t sum_valid_bytes = 0;
+            for (int i = 0; i < AS_FSM_MAX_SCHEMAS; ++i) {
+                if (fm.slots[i].valid) sum_valid_bytes += fm.slots[i].gpu_bytes;
+            }
+            CHECK(fm.total_gpu_bytes == sum_valid_bytes && fm.total_gpu_bytes == want_live_bytes,
+                  "total_gpu_bytes must equal sum of valid slots' compacted live_bytes");
+            std::vector<uint32_t> hbm((size_t)cs.num_states * cs.mask_words);
+            CHECK(cudaMemcpy(hbm.data(), cs.d_bitmask, hbm.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "copy compacted bitmask");
+            for (int32_t s = 0; s < cs.num_states; ++s) {
+                int valid = 0;
+                for (int32_t t = 0; t < 136; ++t) {
+                    bool bit = ((hbm[(size_t)s * cs.mask_words + (t >> 5)] >> (t & 31)) & 1u) != 0;
+                    int16_t ns = cs.h_next_state[(size_t)s * 136 + t];
+                    CHECK(bit == (ns != AS_FSM_STATE_DEAD), "compacted bitmask/next_state exact bijection");
+                    if (bit) valid++;
+                }
+                for (int32_t t = 136; t < cs.mask_words * 32; ++t) {
+                    CHECK((((hbm[(size_t)s * cs.mask_words + (t >> 5)] >> (t & 31)) & 1u) == 0),
+                          "non-multiple-of-32 tail padding bits must be zero");
+                }
+                CHECK(valid > 0, "every compacted state in [0..num_states) must have >= 1 allowed token");
+            }
+            fm.release_ref(psid);
+            CHECK(fm.evict_one_lru_locked() == psid, "evicting sole compacted schema must reclaim its slot");
+            CHECK(fm.total_gpu_bytes == 0,
+                  "total_gpu_bytes must return to exact 0 after evicting compacted schema (no underflow/drift)");
+
+            /* Eviction budget check must use compacted live_bytes (not uncompacted need_bytes) */
+            {
+                int32_t sid_pin = fm.get_or_compile(R"({"const":"a"})", true);
+                CHECK(sid_pin >= 0, "compile pinned schema for budget boundary check");
+                size_t real_pin_bytes = fm.total_gpu_bytes;
+                fm.total_gpu_bytes = AS_FSM_MAX_CACHE_BYTES - want_live_bytes;
+                int32_t psid2 = fm.get_or_compile(R"({"anyOf":[{"const":"a"},{"const":"xb"}]})", true);
+                CHECK(psid2 >= 0,
+                      "schema whose compacted live_bytes fits AS_FSM_MAX_CACHE_BYTES must compile without false eviction");
+                CHECK(fm.total_gpu_bytes == AS_FSM_MAX_CACHE_BYTES && fm.slots[sid_pin].valid,
+                      "budget boundary install must advance total_gpu_bytes by live_bytes and preserve pinned schema");
+                fm.total_gpu_bytes = real_pin_bytes + fm.slots[psid2].gpu_bytes;
+                fm.release_ref(psid2);
+                fm.release_ref(sid_pin);
+            }
+            fm.destroy();
+
+            /* Tokenizer with only string value "vocab" (not key `"vocab": {`) must be rejected */
+            std::string d_nov = base + "/m_fsm_novocab";
+            mkdir(d_nov.c_str(), 0755);
+            {
+                std::ofstream nf(d_nov + "/tokenizer.json", std::ios::binary);
+                std::string s = R"({"added_tokens":[{"content":"vocab"},{"id":1}]})";
+                nf.write(s.data(), (std::streamsize)s.size());
+            }
+            as_fsm::VocabTrie vt;
+            CHECK(!vt.load_from_tokenizer_json(d_nov, 136, eos1, 1),
+                  "tokenizer.json with string value \"vocab\" (no key : {) must fail cleanly");
+
+            /* Pretty-printed Hugging Face tokenizer.json (whitespace & newlines after ':') must load */
+            std::string d_pp = base + "/m_fsm_pretty";
+            mkdir(d_pp.c_str(), 0755);
+            {
+                std::string jp = "{\n  \"version\": \"1.0\",\n  \"added_tokens\": [\n"
+                                 "    {\"id\": 128, \"content\": \"model\"},\n"
+                                 "    {\"id\": 129, \"content\": \"vocab\"}\n  ],\n"
+                                 "  \"model\": {\n    \"type\": \"BPE\",\n    \"vocab\": {\n"
+                                 "      \"\\\"\": 0,\n      \"a\": 1";
+                for (int k = 0; k < 105; ++k) {
+                    jp += ",\n      \"t" + std::to_string(k) + "\": " + std::to_string(2 + k);
+                }
+                jp += "\n    }\n  }\n}\n";
+                std::ofstream pf(d_pp + "/tokenizer.json", std::ios::binary);
+                pf.write(jp.data(), (std::streamsize)jp.size());
+            }
+            as_fsm::VocabTrie vt_pp;
+            CHECK(vt_pp.load_from_tokenizer_json(d_pp, 136, eos1, 1),
+                  "pretty-printed HF tokenizer.json with whitespace after ':' must load");
+
+            /* Tokenizer with whitespace BEFORE ':' around "model" and "vocab" keys must also load */
+            std::string d_pre = base + "/m_fsm_ws_pre";
+            mkdir(d_pre.c_str(), 0755);
+            {
+                std::string jpre = "{\"model\" \t\n:{\"type\":\"BPE\",\"vocab\" \r\n:{\"\\\"\":0,\"a\":1";
+                for (int k = 0; k < 105; ++k) {
+                    jpre += ",\"p" + std::to_string(k) + "\":" + std::to_string(2 + k);
+                }
+                jpre += "}}}";
+                std::ofstream pf(d_pre + "/tokenizer.json", std::ios::binary);
+                pf.write(jpre.data(), (std::streamsize)jpre.size());
+            }
+            as_fsm::VocabTrie vt_pre;
+            CHECK(vt_pre.load_from_tokenizer_json(d_pre, 136, eos1, 1),
+                  "tokenizer.json with whitespace before ':' must load");
+        }
+    }
 
     return 0;
 }
