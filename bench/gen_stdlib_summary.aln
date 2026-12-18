@@ -1,0 +1,778 @@
+#!/usr/bin/env alien-run
+;;; bench/gen_stdlib_summary.aln -- Reproducible pure-Alien generator for bench/stdlib_summary.json.
+;;; Dynamically discovers every non-pillar bench/<suite>/results.json suite on disk and aggregates
+;;; speedup ratios across all language-baseline suites:
+;;;   - Discovers suites from disk via sys-readdir (explicitly excluding only the 17 dedicated pillar
+;;;     suites documented in pillar-suites, and recording unextracted schemas in suites_skipped_schema).
+;;;   - Includes bench/zstd honestly (alien_median_ns vs min(libzstd_dctx_median_ns, libzstd_alloc_median_ns),
+;;;     requiring non-empty sha256 parity digest per workload).
+;;;   - Uses prefix matching (`alien*`) so rival arms mentioning "Alien" in filenames (e.g. xlsx openpyxl)
+;;;     are never misclassified as Alien.
+;;;   - Maps all fair C rivals honestly to "c" (including gnu-diff and c-sqlite3).
+;;;   - Filters out parity-mismatched rival arms (explicit false match/parity flags or mismatched
+;;;     output_sha256/sha256/checksum vs Alien), and emits a warning if an Alien arm fails parity.
+;;;   - Uses higher-is-better polarity for throughput metrics (bpe *_mb_s).
+;;; Usage: ./build/alien-run --lib-dir lib bench/gen_stdlib_summary.aln [--root <dir>] [--check]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import ml.math_pure :as m)
+
+(struct CliArgs
+  (root str)
+  (chk bool)
+  (help bool)
+  (err str))
+
+(def- usage-text () -> str
+  "Usage: gen_stdlib_summary.aln [--root <dir>] [--check] [--help]")
+
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> CliArgs
+  (cond
+    ((null args) (make-cliargs root chk nil ""))
+    ((or (equal (car args) "--help") (equal (car args) "-h"))
+     (make-cliargs root chk t ""))
+    ((equal (car args) "--root")
+     (if (and (pairp (cdr args)) (fx> (len (car (cdr args))) 0))
+       (parse-args (cdr (cdr args)) (car (cdr args)) chk)
+       (make-cliargs root chk nil "gen_stdlib_summary: --root requires a directory path")))
+    ((equal (car args) "--check")
+     (parse-args (cdr args) root t))
+    (t (make-cliargs root chk nil (cat "gen_stdlib_summary: unknown arg: " (car args))))))
+
+(def- ascii-lower-loop ((x str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((b (byte x i))
+           (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (ascii-lower-loop x (fx+ i 1) n (strbuf-push-byte! out lb)))))
+
+(def- lower ((x str)) -> str
+  (let ((n (len x)))
+    (ascii-lower-loop x 0 n (strbuf-new n))))
+
+(def- finite-pos? ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0) (f64> x 0.0)))
+
+(def- to-f64 ((v any)) -> f64
+  (cond
+    ((f64p v) v)
+    ((fixnump v) (f64 v))
+    (t -1.0)))
+
+(def- round3 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 1000.0) 0.5))) 1000.0))
+
+(def- gmean-loop ((xs (list f64)) (sum f64) (cnt i64)) -> f64
+  (if (null xs)
+    (if (fx= cnt 0) -1.0 (m/exp (f64/ sum (f64 cnt))))
+    (let ((v (car xs)))
+      (if (finite-pos? v)
+        (gmean-loop (cdr xs) (f64+ sum (m/log v)) (fx+ cnt 1))
+        (gmean-loop (cdr xs) sum cnt)))))
+
+(def- gmean ((xs (list f64))) -> f64
+  (gmean-loop xs 0.0 0))
+
+(def- list-ref-f64 ((xs (list f64)) (idx i64)) -> f64
+  (if (fx<= idx 0) (car xs) (list-ref-f64 (cdr xs) (fx- idx 1))))
+
+(def- quantile-sorted ((xs (list f64)) (p f64)) -> f64
+  (let ((n (len xs)))
+    (cond
+      ((fx= n 0) -1.0)
+      ((fx= n 1) (car xs))
+      (t
+       (let* ((k (f64* (f64 (fx- n 1)) p))
+              (fi (int k))
+              (ci (if (f64> k (f64 fi)) (fx+ fi 1) fi)))
+         (if (fx= fi ci)
+           (list-ref-f64 xs fi)
+           (let ((vf (list-ref-f64 xs fi))
+                 (vc (list-ref-f64 xs ci)))
+             (f64+ (f64* vf (f64- (f64 ci) k)) (f64* vc (f64- k (f64 fi)))))))))))
+
+(def- count-gt1 ((xs (list f64)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (count-gt1 (cdr xs) (if (f64> (car xs) 1.0) (fx+ acc 1) acc))))
+
+(def- has-any-substr? ((x str) (needles (list str))) -> bool
+  (cond
+    ((null needles) nil)
+    ((s/contains x (car needles)) t)
+    (t (has-any-substr? x (cdr needles)))))
+
+(def- is-8c? ((x str)) -> bool
+  (has-any-substr? x (list "8c" "8 core" "8-core")))
+
+(def- norm-lang ((raw str) (allow-8c bool) (suite str)) -> str
+  (let ((x (s/trim (lower raw))))
+    (cond
+      ((has-any-substr? x (list "before" "-o0" "_o0" "o0 " "alien_pure" "alien_o1" "native-c" "native-rust")) "")
+      ((and (not allow-8c) (is-8c? x)) "")
+      ((s/starts-with x "alien") "alien")
+      ((and (equal suite "bzip2_xz") (equal x "cli")) "c")
+      ((or (equal x "gnu-diff") (equal x "c-sqlite3")) "c")
+      ((or (equal x "c") (equal x "c11") (equal x "gcc") (equal x "clang")
+           (s/starts-with x "c ") (s/starts-with x "c-") (s/starts-with x "c_") (s/starts-with x "c/"))
+       "c")
+      ((s/contains x "rust") "rust")
+      ((or (equal x "go") (equal x "golang") (s/starts-with x "go ") (s/starts-with x "go-") (s/starts-with x "go_"))
+       "go")
+      ((or (s/contains x "node") (s/contains x "v8") (equal x "js")) "node")
+      ((or (s/contains x "python") (s/contains x "numpy") (s/contains x "scipy") (s/contains x "pyarrow") (equal x "py"))
+       "python")
+      (t ""))))
+
+(def- vec-to-f64s-loop ((v (vec any)) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    acc
+    (let ((x (to-f64 (vec-ref v i))))
+      (if (finite-pos? x)
+        (vec-to-f64s-loop v (fx+ i 1) n (cons x acc))
+        nil))))
+
+(def- map-first-num ((m (map str any)) (keys (list str))) -> f64
+  (if (null keys)
+    -1.0
+    (let ((k (car keys)))
+      (if (has m k)
+        (let ((x (to-f64 (get m k))))
+          (if (finite-pos? x) x (map-first-num m (cdr keys))))
+        (map-first-num m (cdr keys))))))
+
+(def- extract-val ((v any)) -> f64
+  (cond
+    ((or (f64p v) (fixnump v)) (to-f64 v))
+    ((vecp v)
+     (let* ((n (len v))
+            (xs (if (fx> n 0) (vec-to-f64s-loop v 0 n nil) nil))
+            (m (if (fx= (len xs) n) (s/median-f64 xs) nil)))
+       (if (null m) -1.0 m)))
+    ((mapp v)
+     (map-first-num v
+       (list "median_ms" "med_ms" "kernel_median_ms" "kernel_ms" "median_wall_ms"
+             "median_ns" "median_us" "wall_ns" "kernel_ns_median" "elapsed_ms"
+             "elapsed_ns" "median" "ms" "ns" "us")))
+    (t -1.0)))
+
+(def- any-flag-false? ((m (map str any)) (keys (list str))) -> bool
+  (if (null keys)
+    nil
+    (let ((k (car keys)))
+      (if (and (has m k) (j/json-false-p (get m k)))
+        t
+        (any-flag-false? m (cdr keys))))))
+
+(def- first-str-field ((m (map str any)) (keys (list str))) -> str
+  (if (null keys)
+    ""
+    (let ((k (car keys)))
+      (if (and (has m k) (stringp (get m k)) (fx> (len (get m k)) 0))
+        (get m k)
+        (first-str-field m (cdr keys))))))
+
+(def- arm-parity-ok? ((v any)) -> bool
+  (if (not (mapp v))
+    t
+    (not (any-flag-false? v (list "match" "parity" "parity_ok" "ok" "sha_match" "checksum_match")))))
+
+(def- arm-hash ((v any)) -> str
+  (if (not (mapp v))
+    ""
+    (first-str-field v (list "output_sha256" "sha256" "checksum"))))
+
+(def- str-in-list? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-in-list? x (cdr xs)))))
+
+(def- detect-cores-loop ((ks (list str)) (has1 bool) (has8 bool)) -> bool
+  (if (null ks)
+    (not (and has1 has8))
+    (let ((k (s/trim (lower (car ks)))))
+      (if (s/starts-with k "alien")
+        (let ((e8 (is-8c? k)))
+          (detect-cores-loop (cdr ks) (or has1 (not e8)) (or has8 e8)))
+        (detect-cores-loop (cdr ks) has1 has8)))))
+
+(def- collect-alien-hashes ((ks (list str)) (amap (map str any)) (allow-8c bool) (suite str) (acc (list str))) -> (pair bool (list str))
+  (if (null ks)
+    (cons t acc)
+    (let* ((k (car ks))
+           (v (get amap k)))
+      (if (equal (norm-lang k allow-8c suite) "alien")
+        (if (not (arm-parity-ok? v))
+          (cons nil nil)
+          (let ((h (arm-hash v)))
+            (collect-alien-hashes (cdr ks) amap allow-8c suite (if (fx> (len h) 0) (cons h acc) acc))))
+        (collect-alien-hashes (cdr ks) amap allow-8c suite acc)))))
+
+(def- build-tmap ((ks (list str)) (amap (map str any)) (allow-8c bool) (suite str) (hib bool) (ah (list str)) (tm (map str f64))) -> (map str f64)
+  (if (null ks)
+    tm
+    (let* ((k (car ks))
+           (v (get amap k))
+           (lg (norm-lang k allow-8c suite)))
+      (if (or (equal lg "") (not (arm-parity-ok? v)))
+        (build-tmap (cdr ks) amap allow-8c suite hib ah tm)
+        (let ((h (arm-hash v)))
+          (if (and (not (equal lg "alien")) (pairp ah) (fx> (len h) 0) (not (str-in-list? h ah)))
+            (build-tmap (cdr ks) amap allow-8c suite hib ah tm)
+            (let ((x (extract-val v)))
+              (if (not (finite-pos? x))
+                (build-tmap (cdr ks) amap allow-8c suite hib ah tm)
+                (let ((nv
+                        (if (has tm lg)
+                          (let ((cur (get tm lg)))
+                            (cond
+                              (hib (if (f64> x cur) x cur))
+                              ((f64< x cur) x)
+                              (t cur)))
+                          x)))
+                  (build-tmap (cdr ks) amap allow-8c suite hib ah (put tm lg nv)))))))))))
+
+(def- build-ratio-row ((langs (list str)) (tm (map str f64)) (al f64) (hib bool) (row (map str f64))) -> (map str f64)
+  (if (null langs)
+    row
+    (let ((lg (car langs)))
+      (if (has tm lg)
+        (let* ((rv (get tm lg))
+               (ratio (if hib (f64/ al rv) (f64/ rv al))))
+          (build-ratio-row (cdr langs) tm al hib (put row lg ratio)))
+        (build-ratio-row (cdr langs) tm al hib row)))))
+
+(def- min-native ((row (map str f64)) (langs (list str)) (best f64)) -> f64
+  (if (null langs)
+    best
+    (let ((lg (car langs)))
+      (if (has row lg)
+        (let ((v (get row lg)))
+          (min-native row (cdr langs) (if (or (f64< best 0.0) (f64< v best)) v best)))
+        (min-native row (cdr langs) best)))))
+
+;; Dedicated pillar and standalone-section benchmark suites tracked outside the stdlib aggregate.
+(def- pillar-suites () -> (list str)
+  (list "alien_os" "alien_s" "audio_rt" "awfy" "browser" "crypto" "db" "db_mobile"
+        "dw" "embedded" "games" "leaf_cabi" "media" "ml" "os_net" "playground" "web"))
+
+;; Dynamically discovers all non-pillar bench/<suite>/results.json suite directories on disk.
+(def- discover-suites-loop ((bench-dir str) (ents (list str)) (pillars (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null ents)
+    (s/sort-strings acc)
+    (let ((nm (car ents)))
+      (if (or (s/starts-with nm ".")
+              (str-in-list? nm pillars)
+              (not (sh/file-p (sh/path-join (sh/path-join bench-dir nm) "results.json"))))
+        (discover-suites-loop bench-dir (cdr ents) pillars acc)
+        (discover-suites-loop bench-dir (cdr ents) pillars (cons nm acc))))))
+
+(def- extract-arm-map ((amap (map str any)) (hib bool) (suite str)) -> (map str f64) !io
+  (let* ((ks (map-keys amap))
+         (allow-8c (detect-cores-loop ks nil nil))
+         (ah-res (collect-alien-hashes ks amap allow-8c suite nil)))
+    (if (not (car ah-res))
+      (progn
+        (print (cat "[WARN] gen_stdlib_summary: dropping workload in suite " suite " (Alien arm failed parity check)"))
+        (map))
+      (let ((tm (build-tmap ks amap allow-8c suite hib (cdr ah-res) (map))))
+        (if (not (has tm "alien"))
+          (map)
+          (let* ((row (build-ratio-row (list "c" "rust" "go" "node" "python") tm (get tm "alien") hib (map)))
+                 (bn (min-native row (list "c" "rust" "go") -1.0)))
+            (if (finite-pos? bn) (put row "best_native" bn) row)))))))
+
+(def- add-nonempty ((row (map str f64)) (acc (list (map str f64)))) -> (list (map str f64))
+  (if (fx> (len (map-keys row)) 0) (cons row acc) acc))
+
+(def- arm-item-name ((a (map str any))) -> str
+  (first-str-field a (list "name" "arm" "language" "lang")))
+
+(def- arm-vec-to-map ((v (vec any)) (i i64) (n i64) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let ((a (vec-ref v i)))
+      (if (mapp a)
+        (arm-vec-to-map v (fx+ i 1) n (put acc (arm-item-name a) a))
+        (arm-vec-to-map v (fx+ i 1) n acc)))))
+
+;; Generic helper: project key `sk` out of each map value in `outer`.
+(def- project-map-subkey ((outer (map str any)) (ks (list str)) (sk str) (acc (map str any))) -> (map str any)
+  (if (null ks)
+    acc
+    (let ((av (get outer (car ks))))
+      (if (and (mapp av) (has av sk))
+        (project-map-subkey outer (cdr ks) sk (put acc (car ks) (get av sk)))
+        (project-map-subkey outer (cdr ks) sk acc)))))
+
+;; Generic helper: project index `idx` out of each vec value in `outer`.
+(def- project-map-vec-idx ((outer (map str any)) (ks (list str)) (idx i64) (acc (map str any))) -> (map str any)
+  (if (null ks)
+    acc
+    (let ((av (get outer (car ks))))
+      (if (and (vecp av) (fx< idx (len av)))
+        (project-map-vec-idx outer (cdr ks) idx (put acc (car ks) (vec-ref av idx)))
+        (project-map-vec-idx outer (cdr ks) idx acc)))))
+
+;; Generic helper: project index `idx` out of field `fk` (vec) in each map value of `outer`.
+(def- project-map-field-idx ((outer (map str any)) (ks (list str)) (fk str) (idx i64) (acc (map str any))) -> (map str any)
+  (if (null ks)
+    acc
+    (let* ((av (get outer (car ks)))
+           (lv (if (and (mapp av) (has av fk)) (get av fk) nil)))
+      (if (and (vecp lv) (fx< idx (len lv)))
+        (project-map-field-idx outer (cdr ks) fk idx (put acc (car ks) (vec-ref lv idx)))
+        (project-map-field-idx outer (cdr ks) fk idx acc)))))
+
+;; Generic helper: project key `sk` out of each map item in arm vec `as`.
+(def- project-vec-subkey ((as (vec any)) (i i64) (n i64) (sk str) (name-field str) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let ((a (vec-ref as i)))
+      (if (and (mapp a) (has a sk))
+        (let ((nm (if (fx> (len name-field) 0) (if (has a name-field) (get a name-field) "") (arm-item-name a))))
+          (project-vec-subkey as (fx+ i 1) n sk name-field (put acc nm (get a sk))))
+        (project-vec-subkey as (fx+ i 1) n sk name-field acc)))))
+
+;; Generic helper: project index `idx` out of vec field `fk` in each item of arm vec `as`.
+(def- project-vec-field-idx ((as (vec any)) (i i64) (n i64) (fk str) (idx i64) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let* ((a (vec-ref as i))
+           (mv (if (and (mapp a) (has a fk)) (get a fk) nil)))
+      (if (and (vecp mv) (fx< idx (len mv)))
+        (project-vec-field-idx as (fx+ i 1) n fk idx (put acc (arm-item-name a) (vec-ref mv idx)))
+        (project-vec-field-idx as (fx+ i 1) n fk idx acc)))))
+
+;; Generic helper: project map key `wk` out of map field `fk` in each item of arm vec `as`.
+(def- project-vec-field-key ((as (vec any)) (i i64) (n i64) (fk str) (wk str) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let* ((a (vec-ref as i))
+           (mv (if (and (mapp a) (has a fk)) (get a fk) nil)))
+      (if (and (mapp mv) (has mv wk))
+        (project-vec-field-key as (fx+ i 1) n fk wk (put acc (arm-item-name a) (get mv wk)))
+        (project-vec-field-key as (fx+ i 1) n fk wk acc)))))
+
+;; ---- Suite-specific extractors ----
+
+(def- extract-bpe-loop ((arms (map str any)) (aks (list str)) (ms (list str)) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null ms)
+    (reverse acc)
+    (let ((am (project-map-subkey arms aks (car ms) (map))))
+      (extract-bpe-loop arms aks (cdr ms) (add-nonempty (extract-arm-map am t "bpe") acc)))))
+
+(def- extract-zstd-loop ((ws (vec any)) (i i64) (n i64) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((w (vec-ref ws i))
+           (sha (if (and (mapp w) (has w "sha256") (stringp (get w "sha256"))) (get w "sha256") ""))
+           (al (if (and (mapp w) (has w "alien_median_ns")) (to-f64 (get w "alien_median_ns")) -1.0))
+           (dc (if (and (mapp w) (has w "libzstd_dctx_median_ns")) (to-f64 (get w "libzstd_dctx_median_ns")) -1.0))
+           (ac (if (and (mapp w) (has w "libzstd_alloc_median_ns")) (to-f64 (get w "libzstd_alloc_median_ns")) -1.0))
+           (best-c (cond
+                     ((and (finite-pos? dc) (finite-pos? ac)) (if (f64< dc ac) dc ac))
+                     ((finite-pos? dc) dc)
+                     ((finite-pos? ac) ac)
+                     (t -1.0))))
+      (cond
+        ((fx= (len sha) 0)
+         (progn
+           (print "[WARN] gen_stdlib_summary: skipping zstd workload missing sha256 parity digest")
+           (extract-zstd-loop ws (fx+ i 1) n acc)))
+        ((and (finite-pos? al) (finite-pos? best-c))
+         (let* ((ratio (f64/ best-c al))
+                (row (put (put (map) "c" ratio) "best_native" ratio)))
+           (extract-zstd-loop ws (fx+ i 1) n (cons row acc))))
+        (t (extract-zstd-loop ws (fx+ i 1) n acc))))))
+
+(def- extract-parquet-loop ((ws (vec any)) (i i64) (n i64) (acc (list (map str f64)))) -> (list (map str f64))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((w (vec-ref ws i))
+           (am (arm-vec-to-map (get w "arms") 0 (len (get w "arms")) (map))))
+      (if (and (has am "alien-after-8c") (has am "pyarrow-8c"))
+        (let ((a (to-f64 (get (get am "alien-after-8c") "median_ns")))
+              (p (to-f64 (get (get am "pyarrow-8c") "median_ns"))))
+          (if (and (finite-pos? a) (finite-pos? p))
+            (extract-parquet-loop ws (fx+ i 1) n (cons (put (map) "python" (f64/ p a)) acc))
+            (extract-parquet-loop ws (fx+ i 1) n acc)))
+        (extract-parquet-loop ws (fx+ i 1) n acc)))))
+
+(def- extract-arrow-loop ((cs (vec any)) (i i64) (n i64) (acc (list (map str f64)))) -> (list (map str f64))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((c (vec-ref cs i))
+           (a (if (has c "alien_ms") (to-f64 (get c "alien_ms")) -1.0))
+           (p (if (has c "pyarrow_ms") (to-f64 (get c "pyarrow_ms")) -1.0)))
+      (if (and (finite-pos? a) (finite-pos? p))
+        (extract-arrow-loop cs (fx+ i 1) n (cons (put (map) "python" (f64/ p a)) acc))
+        (extract-arrow-loop cs (fx+ i 1) n acc)))))
+
+(def- stats-ml-amap ((arms (map str any)) (ks (list str)) (acc (map str any))) -> (map str any)
+  (if (null ks)
+    acc
+    (let ((av (get arms (car ks))))
+      (if (mapp av)
+        (let* ((fb (if (has av "fit_build_median_ms") (to-f64 (get av "fit_build_median_ms")) 0.0))
+               (qi (if (has av "query_infer_median_ms") (to-f64 (get av "query_infer_median_ms")) 0.0))
+               (tot (f64+ (if (f64> fb 0.0) fb 0.0) (if (f64> qi 0.0) qi 0.0))))
+          (stats-ml-amap arms (cdr ks) (if (f64> tot 0.0) (put acc (car ks) tot) acc)))
+        (stats-ml-amap arms (cdr ks) acc)))))
+
+(def- extract-stats-ml-loop ((ws (map str any)) (wks (list str)) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null wks)
+    (reverse acc)
+    (let* ((arms (get (get ws (car wks)) "arms"))
+           (am (stats-ml-amap arms (map-keys arms) (map))))
+      (extract-stats-ml-loop ws (cdr wks) (add-nonempty (extract-arm-map am nil "stats_ml") acc)))))
+
+(def- bzip2-group-loop ((rs (vec any)) (i i64) (n i64) (g (map str (map str any)))) -> (map str (map str any))
+  (if (fx>= i n)
+    g
+    (let* ((r (vec-ref rs i))
+           (gk (cat (get r "format") "_" (get r "operation")))
+           (cur (if (has g gk) (get g gk) (map))))
+      (bzip2-group-loop rs (fx+ i 1) n (put g gk (put cur (get r "implementation") (get r "median_ms")))))))
+
+(def- extract-grouped-maps ((groups (map str (map str any))) (ks (list str)) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null ks)
+    (reverse acc)
+    (extract-grouped-maps groups (cdr ks) suite (add-nonempty (extract-arm-map (get groups (car ks)) nil suite) acc))))
+
+(def- extract-ddg-map-loop ((mn (map str any)) (aks (list str)) (wks (list str)) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null wks)
+    (reverse acc)
+    (let ((am (project-map-subkey mn aks (car wks) (map))))
+      (extract-ddg-map-loop mn aks (cdr wks) (add-nonempty (extract-arm-map am nil "ddg") acc)))))
+
+(def- extract-ddg-vec-loop ((mn (map str any)) (aks (list str)) (i i64) (cnt i64) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (fx>= i cnt)
+    (reverse acc)
+    (let ((am (project-map-vec-idx mn aks i (map))))
+      (extract-ddg-vec-loop mn aks (fx+ i 1) cnt (add-nonempty (extract-arm-map am nil "ddg") acc)))))
+
+(def- extract-ddg ((d (map str any))) -> (list (map str f64)) !io
+  (let* ((mn (get d "medians_ns"))
+         (aks (map-keys mn))
+         (first (get mn (car aks))))
+    (cond
+      ((mapp first) (extract-ddg-map-loop mn aks (s/sort-strings (map-keys first)) nil))
+      ((vecp first) (extract-ddg-vec-loop mn aks 0 (len first) nil))
+      (t nil))))
+
+(def- extract-raft ((d (map str any))) -> (list (map str f64)) !io
+  (let* ((as (get d "arms"))
+         (am (project-vec-subkey as 0 (len as) "kernel_ns_median" "" (map))))
+    (add-nonempty (extract-arm-map am nil "raft") nil)))
+
+;; ---- Generic schema extractors ----
+
+(def- pick-submap ((wv (map str any)) (sks (list str))) -> (map str any)
+  (if (null sks)
+    wv
+    (let ((sk (car sks)))
+      (if (and (has wv sk) (mapp (get wv sk))) (get wv sk) (pick-submap wv (cdr sks))))))
+
+(def- extract-map-of-maps-loop ((m (map str any)) (ks (list str)) (suite str) (sks (list str)) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null ks)
+    (reverse acc)
+    (let ((wv (get m (car ks))))
+      (if (mapp wv)
+        (extract-map-of-maps-loop m (cdr ks) suite sks (add-nonempty (extract-arm-map (pick-submap wv sks) nil suite) acc))
+        (extract-map-of-maps-loop m (cdr ks) suite sks acc)))))
+
+(def- extract-workloads-vec-loop ((ws (vec any)) (i i64) (n i64) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((wv (vec-ref ws i))
+           (arms (if (and (mapp wv) (has wv "arms")) (get wv "arms") nil)))
+      (cond
+        ((vecp arms)
+         (extract-workloads-vec-loop ws (fx+ i 1) n suite
+           (add-nonempty (extract-arm-map (arm-vec-to-map arms 0 (len arms) (map)) nil suite) acc)))
+        ((mapp arms)
+         (extract-workloads-vec-loop ws (fx+ i 1) n suite
+           (add-nonempty (extract-arm-map arms nil suite) acc)))
+        (t (extract-workloads-vec-loop ws (fx+ i 1) n suite acc))))))
+
+(def- extract-arms-vec-idx-loop ((as (vec any)) (n i64) (fk str) (idx i64) (cnt i64) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (fx>= idx cnt)
+    (reverse acc)
+    (let ((am (project-vec-field-idx as 0 n fk idx (map))))
+      (extract-arms-vec-idx-loop as n fk (fx+ idx 1) cnt suite (add-nonempty (extract-arm-map am nil suite) acc)))))
+
+(def- extract-arms-vec-key-loop ((as (vec any)) (n i64) (fk str) (wks (list str)) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null wks)
+    (reverse acc)
+    (let ((am (project-vec-field-key as 0 n fk (car wks) (map))))
+      (extract-arms-vec-key-loop as n fk (cdr wks) suite (add-nonempty (extract-arm-map am nil suite) acc)))))
+
+(def- extract-vec-subkeys-loop ((as (vec any)) (n i64) (sks (list str)) (name-field str) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null sks)
+    (reverse acc)
+    (let ((am (project-vec-subkey as 0 n (car sks) name-field (map))))
+      (extract-vec-subkeys-loop as n (cdr sks) name-field suite (add-nonempty (extract-arm-map am nil suite) acc)))))
+
+(def- filter-median-subkeys ((obj (map str any)) (ks (list str)) (allow-samples bool) (acc (list str))) -> (list str)
+  (if (null ks)
+    (s/sort-strings acc)
+    (let ((v (get obj (car ks))))
+      (if (and (mapp v)
+               (or (has v "median_ms") (has v "median_ns")
+                   (and allow-samples (or (has v "samples_ms") (has v "samples_ns")))))
+        (filter-median-subkeys obj (cdr ks) allow-samples (cons (car ks) acc))
+        (filter-median-subkeys obj (cdr ks) allow-samples acc)))))
+
+(def- extract-arms-vec ((as (vec any)) (suite str)) -> (list (map str f64)) !io
+  (let* ((n (len as))
+         (first (vec-ref as 0)))
+    (cond
+      ((and (has first "median_ns") (vecp (get first "median_ns")))
+       (extract-arms-vec-idx-loop as n "median_ns" 0 (len (get first "median_ns")) suite nil))
+      ((and (has first "median_ms") (vecp (get first "median_ms")))
+       (extract-arms-vec-idx-loop as n "median_ms" 0 (len (get first "median_ms")) suite nil))
+      ((and (has first "median_ns") (mapp (get first "median_ns")))
+       (extract-arms-vec-key-loop as n "median_ns" (s/sort-strings (map-keys (get first "median_ns"))) suite nil))
+      ((and (has first "median_ms") (finite-pos? (to-f64 (get first "median_ms"))))
+       (add-nonempty (extract-arm-map (arm-vec-to-map as 0 n (map)) nil suite) nil))
+      (t
+       (extract-vec-subkeys-loop as n (filter-median-subkeys first (map-keys first) nil nil) "" suite nil)))))
+
+(def- filter-ns-vec-keys ((obj (map str any)) (ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (s/sort-strings acc)
+    (let* ((k (car ks))
+           (v (get obj k)))
+      (if (and (s/ends-with k "_ns")
+               (not (equal k "median_ns"))
+               (not (equal k "samples_ns"))
+               (vecp v) (fx> (len v) 0) (finite-pos? (to-f64 (vec-ref v 0))))
+        (filter-ns-vec-keys obj (cdr ks) (cons k acc))
+        (filter-ns-vec-keys obj (cdr ks) acc)))))
+
+(def- first-vec-key ((obj (map str any)) (ks (list str))) -> str
+  (cond
+    ((null ks) "")
+    ((and (has obj (car ks)) (vecp (get obj (car ks)))) (car ks))
+    (t (first-vec-key obj (cdr ks)))))
+
+(def- extract-map-subkeys-loop ((arms (map str any)) (aks (list str)) (sks (list str)) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (null sks)
+    (reverse acc)
+    (let ((am (project-map-subkey arms aks (car sks) (map))))
+      (extract-map-subkeys-loop arms aks (cdr sks) suite (add-nonempty (extract-arm-map am nil suite) acc)))))
+
+(def- extract-map-field-idx-loop ((arms (map str any)) (aks (list str)) (fk str) (idx i64) (cnt i64) (suite str) (acc (list (map str f64)))) -> (list (map str f64)) !io
+  (if (fx>= idx cnt)
+    (reverse acc)
+    (let ((am (project-map-field-idx arms aks fk idx (map))))
+      (extract-map-field-idx-loop arms aks fk (fx+ idx 1) cnt suite (add-nonempty (extract-arm-map am nil suite) acc)))))
+
+(def- extract-arms-map ((arms (map str any)) (suite str)) -> (list (map str f64)) !io
+  (let* ((aks (map-keys arms))
+         (sample (if (pairp aks) (get arms (car aks)) nil)))
+    (if (not (mapp sample))
+      nil
+      (let* ((sks (map-keys sample))
+             (ns-keys (filter-ns-vec-keys sample sks nil))
+             (sub-keys (filter-median-subkeys sample sks t nil))
+             (list-key (first-vec-key sample (list "medians_ms" "median_ms" "medians_ns" "median_ns"))))
+        (cond
+          ((pairp ns-keys) (extract-map-subkeys-loop arms aks ns-keys suite nil))
+          ((pairp sub-keys) (extract-map-subkeys-loop arms aks sub-keys suite nil))
+          ((fx> (len list-key) 0) (extract-map-field-idx-loop arms aks list-key 0 (len (get sample list-key)) suite nil))
+          (t nil))))))
+
+(def- extract-results-vec ((rs (vec any)) (suite str)) -> (list (map str f64)) !io
+  (let* ((n (len rs))
+         (first (vec-ref rs 0)))
+    (if (not (and (mapp first) (has first "language")))
+      nil
+      (extract-vec-subkeys-loop rs n (filter-median-subkeys first (map-keys first) nil nil) "language" suite nil))))
+
+(def- extract-suite-generic ((suite str) (d (map str any))) -> (list (map str f64)) !io
+  (let* ((r1 (if (and (has d "median_ms") (mapp (get d "median_ms")))
+               (let ((m (get d "median_ms")))
+                 (extract-map-of-maps-loop m (s/sort-strings (map-keys m)) suite nil nil))
+               nil))
+         (r2
+           (cond
+             ((pairp r1) r1)
+             ((and (has d "cases") (mapp (get d "cases")))
+              (let ((m (get d "cases")))
+                (extract-map-of-maps-loop m (s/sort-strings (map-keys m)) suite (list "arms" "median_ms") nil)))
+             (t nil)))
+         (r3
+           (cond
+             ((pairp r2) r2)
+             ((and (has d "workloads") (mapp (get d "workloads")))
+              (let ((m (get d "workloads")))
+                (extract-map-of-maps-loop m (s/sort-strings (map-keys m)) suite
+                  (list "compute_ms" "median_ms" "arms" "results" "samples_ns") nil)))
+             (t nil)))
+         (r4
+           (cond
+             ((pairp r3) r3)
+             ((and (has d "workloads") (vecp (get d "workloads")) (fx> (len (get d "workloads")) 0))
+              (extract-workloads-vec-loop (get d "workloads") 0 (len (get d "workloads")) suite nil))
+             (t nil)))
+         (r5
+           (cond
+             ((pairp r4) r4)
+             ((and (has d "arms") (vecp (get d "arms")) (fx> (len (get d "arms")) 0))
+              (extract-arms-vec (get d "arms") suite))
+             (t nil)))
+         (r6
+           (cond
+             ((pairp r5) r5)
+             ((and (has d "arms") (mapp (get d "arms")))
+              (extract-arms-map (get d "arms") suite))
+             (t nil))))
+    (cond
+      ((pairp r6) r6)
+      ((and (has d "results") (vecp (get d "results")) (fx> (len (get d "results")) 0))
+       (extract-results-vec (get d "results") suite))
+      (t nil))))
+
+(def- extract-suite ((suite str) (d (map str any))) -> (list (map str f64)) !io
+  (cond
+    ((equal suite "bpe")
+     (let ((arms (get d "arms")))
+       (extract-bpe-loop arms (map-keys arms) (list "decode_1c_mb_s" "encode_1c_mb_s" "encode_8c_mb_s") nil)))
+    ((equal suite "zstd") (extract-zstd-loop (get d "workloads") 0 (len (get d "workloads")) nil))
+    ((equal suite "parquet") (extract-parquet-loop (get d "workloads") 0 (len (get d "workloads")) nil))
+    ((equal suite "arrow_ipc") (extract-arrow-loop (get d "cases") 0 (len (get d "cases")) nil))
+    ((equal suite "stats_ml")
+     (let ((ws (get d "workloads")))
+       (extract-stats-ml-loop ws (s/sort-strings (map-keys ws)) nil)))
+    ((equal suite "bzip2_xz")
+     (let ((g (bzip2-group-loop (get d "results") 0 (len (get d "results")) (map))))
+       (extract-grouped-maps g (s/sort-strings (map-keys g)) "bzip2_xz" nil)))
+    ((equal suite "ddg") (extract-ddg d))
+    ((equal suite "u64")
+     (let ((bs (get d "benchmarks")))
+       (extract-map-of-maps-loop bs (s/sort-strings (map-keys bs)) "u64" nil nil)))
+    ((equal suite "raft") (extract-raft d))
+    (t (extract-suite-generic suite d))))
+
+;; ---- Aggregation & JSON rendering ----
+
+(def- collect-lg-vals ((wls (list (map str f64))) (lg str) (acc (list f64))) -> (list f64)
+  (if (null wls)
+    acc
+    (let ((w (car wls)))
+      (collect-lg-vals (cdr wls) lg (if (has w lg) (cons (get w lg) acc) acc)))))
+
+(def- decode-json-file ((path str)) -> (map str any) !fs
+  (let ((res (j/decode (read-file path))))
+    (if (equal (car res) 'ok)
+      (cdr res)
+      (error (cat "gen_stdlib_summary: JSON decode failed for " path ": " (str (cdr res)))))))
+
+(def- build-baseline-entry ((sg (list f64)) (wl (list f64))) -> (map str any)
+  (let* ((sgs (s/sort-f64s sg))
+         (wls (s/sort-f64s wl)))
+    (put
+      (put
+        (put
+          (put
+            (put
+              (put
+                (put
+                  (put
+                    (put
+                      (put (map) "suite_geomean" (round3 (gmean sg)))
+                      "suite_median" (round3 (quantile-sorted sgs 0.5)))
+                    "suites" (len sg))
+                  "suites_faster" (count-gt1 sg 0))
+                "workload_geomean" (round3 (gmean wl)))
+              "workload_median" (round3 (quantile-sorted wls 0.5)))
+            "workload_p25" (round3 (quantile-sorted wls 0.25)))
+          "workload_p75" (round3 (quantile-sorted wls 0.75)))
+        "workloads" (len wl))
+      "workloads_faster" (count-gt1 wl 0))))
+
+(def- add-suite-langs ((lgs (list str)) (wls (list (map str f64))) (ent (map str any))
+                       (sg (map str (list f64))) (wl (map str (list f64)))) -> (list any)
+  (if (null lgs)
+    (list (put ent "workloads" (len wls)) sg wl)
+    (let* ((lg (car lgs))
+           (vs (collect-lg-vals wls lg nil)))
+      (if (null vs)
+        (add-suite-langs (cdr lgs) wls ent sg wl)
+        (let ((gm (gmean vs)))
+          (add-suite-langs (cdr lgs) wls
+            (put ent lg (round3 gm))
+            (put sg lg (cons gm (get sg lg)))
+            (put wl lg (append vs (get wl lg)))))))))
+
+(def- loop-suites ((root str) (langs (list str)) (ls (list str)) (ps (map str any))
+                   (sg (map str (list f64))) (wl (map str (list f64))) (skipped (list str))) -> (list any) (!fs !io)
+  (if (null ls)
+    (list ps sg wl (s/sort-strings skipped))
+    (let* ((sn (car ls))
+           (rp (sh/path-join root (cat "bench/" sn "/results.json")))
+           (wls (extract-suite sn (decode-json-file rp))))
+      (if (null wls)
+        (loop-suites root langs (cdr ls) ps sg wl (cons sn skipped))
+        (let ((r (add-suite-langs langs wls (map) sg wl)))
+          (loop-suites root langs (cdr ls) (put ps sn (nth 0 r)) (nth 1 r) (nth 2 r) skipped))))))
+
+(def- init-lang-lists ((l (list str)) (m (map str (list f64)))) -> (map str (list f64))
+  (if (null l) m (init-lang-lists (cdr l) (put m (car l) nil))))
+
+(def- build-all-baselines ((l (list str)) (sg (map str (list f64))) (wl (map str (list f64)))
+                           (m (map str any))) -> (map str any)
+  (if (null l)
+    m
+    (build-all-baselines (cdr l) sg wl
+      (put m (car l) (build-baseline-entry (get sg (car l)) (get wl (car l)))))))
+
+(def- run-summary ((root str) (chk bool)) -> i64 (!fs !io)
+  (let* ((langs (list "best_native" "c" "go" "node" "python" "rust"))
+         (sum-path (sh/path-join root "bench/stdlib_summary.json"))
+         (old (decode-json-file sum-path))
+         (bench-dir (sh/path-join root "bench"))
+         (snames (discover-suites-loop bench-dir (sys-readdir bench-dir) (pillar-suites) nil))
+         (init-sg (init-lang-lists langs (map)))
+         (agg (loop-suites root langs snames (map) init-sg init-sg nil))
+         (new-ps (nth 0 agg))
+         (new-sg (nth 1 agg))
+         (new-wl (nth 2 agg))
+         (new-skipped (nth 3 agg))
+         (inc-cnt (len (map-keys new-ps)))
+         (new-lb (build-all-baselines langs new-sg new-wl (map)))
+         (out-obj (put
+                    (put
+                      (put
+                        (put
+                          (put
+                            (put
+                              (put (map) "language_baselines" new-lb)
+                              "library_baselines" (get old "library_baselines"))
+                            "methodology" (get old "methodology"))
+                          "per_suite" new-ps)
+                        "schema" (get old "schema"))
+                      "suites_included" inc-cnt)
+                    "suites_skipped_schema" (apply vec new-skipped)))
+         (rendered (cat (j/encode-pretty out-obj) "\n")))
+    (if chk
+      (let ((cur (read-file sum-path)))
+        (if (equal cur rendered)
+          (progn (print "[OK] bench/stdlib_summary.json is up to date") 0)
+          (progn (print "[DRIFT] bench/stdlib_summary.json differs from gen_stdlib_summary.aln output") 1)))
+      (progn
+        (write-file sum-path rendered)
+        (print (cat "[OK] Regenerated " sum-path " (" (str inc-cnt) " suites included, " (str (len new-skipped)) " skipped schema)"))
+        0))))
+
+(def xa-cli-main () -> i64 (!fs !io)
+  (let ((cli (parse-args (cdr (sys-argv)) "." nil)))
+    (cond
+      ((cliargs-help cli) (progn (print (usage-text)) 0))
+      ((fx> (len (cliargs-err cli)) 0) (progn (print (cliargs-err cli)) (print (usage-text)) 2))
+      (t (run-summary (cliargs-root cli) (cliargs-chk cli))))))
