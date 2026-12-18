@@ -73,7 +73,7 @@
                         (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
                                           "adms: synced table requires core or higher profile")
                         (match (en/eng-create tables sv mode cls bud gch rid salt)
-                          ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                          ((res/Err ee) (ss/core-eng-fail st ee))
                           ((res/Ok cr)
                            (match (ss/patch-manifest-structs (en/createresult-manifest-bytes cr) structs)
                              ((res/Err e) (ss/core-fail-out st e "adms: invalid initial manifest structs"))
@@ -83,11 +83,9 @@
                                                                (vv/eng-v2-make 0 (put (map) "genesis.adms" 1) 1
                                                                                (ss/r2extstate-verified-blocks r20))))
                                      (rep (on-create rid tables))
-                                     (st1 (ss/make-corestate (ss/corestate-profile st) hid (ss/PHASE-READY) eng
-                                                             (ss/corestate-live st) rep rep (ss/corestate-sync-mgr st)
-                                                             0 0 0 nil nil nil nil 0 gch 1 0 nil nil nil (map) (map)
-                                                             0 nil (map) 0 structs nil nil (map) (map)
-                                                             (ss/corestate-decode-budget st) 0 nil nil r20))
+                                     (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-READY) eng rep rep 0 nil nil
+                                                           nil nil 0 (fx+ gch 0) 1 0 nil nil nil (map) (map) 0 nil
+                                                           (map) 0 structs nil (map) r20))
                                      (resp (pr/MvList (vec (pr/MvBytes (en/createresult-genesis-bytes cr))
                                                          (pr/MvBytes (en/createresult-log1-header cr))
                                                          (pr/MvBytes mb)
@@ -106,26 +104,24 @@
       ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (car segs))
       (t (find-reg-seg-entry (cdr segs)))))
 
-  ;; Shared OK completion builder for OP-OPEN-SELECT (used by both handle-open-select and fast-step-open-select).
+  ;; Shared OK completion builder for OP-OPEN-SELECT (non-acyclic: keeps 1 copy across slow + fast paths at -O2).
   (def- (finish-open-select r m) ((st (ss/CoreState r m)) (sl i64) (m0 sg/Manifest)) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((rseg (find-reg-seg-entry (sg/manifest-segs m0)))
-           (st1 (ss/make-corestate (ss/corestate-profile st) 0 (ss/PHASE-OPEN-SELECTED) nil
-                                   (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                   (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st)
-                                   0 0 sl m0 nil nil
-                                   nil 0 0 0 0 nil nil nil (map) (map) 0 nil (map) 0 (sg/manifest-structs m0)
-                                   rseg nil (map) (map) (ss/corestate-decode-budget st) 0 nil nil
-                                   (ss/r2-ext-empty)))
-           (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
-                              (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
-                              (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
-                              (pr/MvInt (sg/manifest-cut-lsn m0)) (pr/MvInt (sg/manifest-durable-frontier m0)))))
-           (resp (pr/MvList (vec hdr (pr/MvBytes (sg/manifest-schema-fp m0))
-                               (pr/MvInt (sg/manifest-active-log-seq m0))
-                               (sc/structs-to-mv (sg/manifest-structs m0))
-                               (sc/segs-to-mv (sg/manifest-segs m0))
-                               (sc/logs-to-mv (sg/manifest-logs m0))))))
-      (ss/core-ok-out st1 resp)))
+    (if (fx< (len (sg/manifest-schema-fp m0)) 0)
+      (finish-open-select st sl m0)
+      (let* ((rseg (find-reg-seg-entry (sg/manifest-segs m0)))
+             (st1 (ss/cs-make-open st 0 (ss/PHASE-OPEN-SELECTED) nil (ss/corestate-sync-rep st)
+                                   (ss/corestate-staged-sync-rep st) (fx+ sl 0) m0 nil nil nil 0 0 0 0 nil nil nil
+                                   (map) (map) 0 nil (map) 0 (sg/manifest-structs m0) rseg (map) (ss/r2-ext-empty)))
+             (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
+                                (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
+                                (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
+                                (pr/MvInt (sg/manifest-cut-lsn m0)) (pr/MvInt (sg/manifest-durable-frontier m0)))))
+             (resp (pr/MvList (vec hdr (pr/MvBytes (sg/manifest-schema-fp m0))
+                                 (pr/MvInt (sg/manifest-active-log-seq m0))
+                                 (sc/structs-to-mv (sg/manifest-structs m0))
+                                 (sc/segs-to-mv (sg/manifest-segs m0))
+                                 (sc/logs-to-mv (sg/manifest-logs m0))))))
+        (ss/core-ok-out st1 resp))))
 
   ;; Zero-copy fast path for single-slot OP-OPEN-SELECT (raw[26..65562) or raw[31..65567)): decodes the 64 KiB
   ;; manifest directly in place via admn-decode-at without allocating a 64 KiB MvBytes slice (falls back on nil).
@@ -216,13 +212,12 @@
                      (ss/core-fail-out st (sc/STATUS-DURABILITY-UNAVAILABLE) "adms: writable open unavailable"))
                     (t
                      (let* ((r2-init (ss/r2-init-open hid ov eff-sf))
-                            (st1 (ss/make-corestate prof hid (ss/PHASE-OPEN-INSPECTING) nil (ss/corestate-live st)
-                                                    (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
-                                                    (ss/corestate-sync-mgr st) 0 0 (ss/corestate-sel-slot st) m0
-                                                    (fx= req-w 1) degraded degraded free-b gch 0 0 nil nil nil (map)
-                                                    (map) 0 nil (map) 0 (sg/manifest-structs m0)
-                                                    (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                    (ss/corestate-decode-budget st) 0 nil nil r2-init))
+                            (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-OPEN-INSPECTING) nil
+                                                  (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
+                                                  (fx+ (ss/corestate-sel-slot st) 0) m0 (fx= req-w 1) degraded degraded
+                                                  (fx+ free-b 0) (fx+ gch 0) 0 0 nil nil nil (map) (map) 0 nil (map) 0
+                                                  (sg/manifest-structs m0) (ss/corestate-active-reg-seg st) (map)
+                                                  r2-init))
                             (files (manifest-file-names (sg/manifest-segs m0) (sg/manifest-logs m0) nil))
                             (resp (pr/MvList (vec (pr/MvBool writable) (pr/MvBool degraded)
                                                 (pr/MvBool (fx< sv exp-sv)) (sc/str-list-to-mv files)))))
@@ -265,6 +260,18 @@
   (def- suspect-names-loop ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (suspect-names-loop (cdr xs) (cons (cdr (car xs)) acc))))
 
+  ;; Shared completion helper for OP-INSPECT (both initial dir scan and suspect continuation).
+  (def- (finish-inspect r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (mseq i64) (mcid i64) (hmo bool)
+                              (obs (list str)) (rem (list (pair i64 str)))) -> (ss/StepOut (ss/CoreState r m))
+    (if (fx< (len (sg/manifest-schema-fp m0)) 0)
+      (finish-inspect st m0 mseq mcid hmo obs rem)
+      (let* ((nxt-ph (if (null rem) (ss/PHASE-OPEN-LOADING) (ss/PHASE-OPEN-INSPECTING)))
+             (st1 (ss/core-state-with-inspect st nxt-ph mseq mcid hmo obs rem))
+             (req-files (manifest-file-names (sg/manifest-segs m0) (sg/manifest-logs m0) nil)))
+        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt mseq) (pr/MvInt mcid) (sc/str-list-to-mv obs)
+                                          (sc/str-list-to-mv req-files)
+                                          (sc/str-list-to-mv (suspect-names-loop rem nil)) (pr/MvBool hmo)))))))
+
   ;; OP-INSPECT body: [dir-files-or-null, higher-log-samples-list, max-obsolete].
   ;; Advances to PHASE-OPEN-LOADING ONLY once every suspect higher unlisted log has been verified!
   (def (handle-inspect r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -285,27 +292,8 @@
                  (match (verify-suspect-samples hlogs 0 (vec-len hlogs) prev-susp)
                    ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
                    ((res/Ok rem)
-                    (let* ((nxt-ph (if (null rem) (ss/PHASE-OPEN-LOADING) (ss/PHASE-OPEN-INSPECTING)))
-                           (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) nxt-ph nil
-                                                   (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                                   (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st) 0 0
-                                                   (ss/corestate-sel-slot st) m0 (ss/corestate-require-writable st)
-                                                   (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
-                                                   (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                                                   (ss/corestate-max-seen-log-seq st)
-                                                   (ss/corestate-max-seen-ckpt-id st)
-                                                   (ss/corestate-has-more-obsolete st)
-                                                   (ss/corestate-obsolete-files st) rem (map) (map) 0 nil (map) 0
-                                                   (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
-                                                   (map) (map) (ss/corestate-decode-budget st) 0 nil nil
-                                                   (ss/corestate-r2 st)))
-                           (req-files (manifest-file-names (sg/manifest-segs m0) (sg/manifest-logs m0) nil)))
-                      (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (ss/corestate-max-seen-log-seq st))
-                                                        (pr/MvInt (ss/corestate-max-seen-ckpt-id st))
-                                                        (sc/str-list-to-mv (ss/corestate-obsolete-files st))
-                                                        (sc/str-list-to-mv req-files)
-                                                        (sc/str-list-to-mv (suspect-names-loop rem nil))
-                                                        (pr/MvBool (ss/corestate-has-more-obsolete st)))))))))
+                    (finish-inspect st m0 (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
+                                    (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) rem))))
                 (t
                  (match (sc/mv-to-str-list (vec-ref xs 0))
                    ((res/Err e) (ss/core-fail-out st e "adms: invalid directory listing"))
@@ -317,31 +305,10 @@
                                                       (rc/inspectsummary-suspect-higher-logs summ))
                          ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
                          ((res/Ok rem)
-                          (let* ((nxt-ph (if (null rem) (ss/PHASE-OPEN-LOADING) (ss/PHASE-OPEN-INSPECTING)))
-                                 (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) nxt-ph
-                                                         nil (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                                         (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st)
-                                                         0 0 (ss/corestate-sel-slot st) m0
-                                                         (ss/corestate-require-writable st)
-                                                         (ss/corestate-read-only-req st)
-                                                         (ss/corestate-dur-degraded st)
-                                                         (ss/corestate-open-free-bytes st)
-                                                         (ss/corestate-gc-headroom st)
-                                                         (rc/inspectsummary-max-log-seq summ)
-                                                         (rc/inspectsummary-max-ckpt-id summ)
-                                                         (rc/inspectsummary-has-more-obsolete summ)
-                                                         (rc/inspectsummary-obsolete-files summ) rem (map) (map) 0
-                                                         nil (map) 0 (ss/corestate-active-structs st)
-                                                         (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                         (ss/corestate-decode-budget st) 0 nil nil
-                                                         (ss/corestate-r2 st)))
-                                 (req-files (manifest-file-names (sg/manifest-segs m0) (sg/manifest-logs m0) nil)))
-                            (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (rc/inspectsummary-max-log-seq summ))
-                                                              (pr/MvInt (rc/inspectsummary-max-ckpt-id summ))
-                                                              (sc/str-list-to-mv (rc/inspectsummary-obsolete-files summ))
-                                                              (sc/str-list-to-mv req-files)
-                                                              (sc/str-list-to-mv (suspect-names-loop rem nil))
-                                                              (pr/MvBool (rc/inspectsummary-has-more-obsolete summ))))))))))))))))))))
+                          (finish-inspect st m0 (rc/inspectsummary-max-log-seq summ)
+                                          (rc/inspectsummary-max-ckpt-id summ)
+                                          (rc/inspectsummary-has-more-obsolete summ)
+                                          (rc/inspectsummary-obsolete-files summ) rem)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OP-LOAD (Manifest-Bounded, Budget-Charged) & OP-OPEN-END (Reserve + Fence + Finishing Gate)
@@ -435,78 +402,63 @@
            (c1 (if (fx< hcap 1048576) 1048576 hcap)))
       (if (fx> c1 8388608) 8388608 c1)))
 
-  ;; Finalize OP-LOAD (dry verification + read-only budget check, zero disk mutations; honors open-verify policy).
+  ;; Finalize OP-LOAD (non-acyclic: keeps 1 copy at -O2; dry verification + read-only budget check, zero disk mutations).
   (def- (finalize-load r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (smap (map str ext-bytes))
                              (lmap (map str str)) (lbytes i64)) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((r2 (ss/corestate-r2 st))
-           (ov (ss/r2extstate-open-verify r2)))
-      (match (rc/verify-segments-ext-v2-views m0 smap ov)
-        ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
-        ((res/Ok vpr)
-         (let ((svers (car vpr)) (pre-views (cdr vpr)))
-         (match (rc/replay-log-chain m0 lmap (replay-frame-budget m0 lbytes))
-           ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
-           ((res/Ok rep)
-            (if (not (check-replay-opcodes (ss/corestate-profile st) (rc/replayresult-frames rep) lmap))
-              (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE) "adms: unsupported replay opcode")
-              (match (build-log-sizes (sg/manifest-logs m0) lmap (map))
-                ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
-                ((res/Ok lsz)
-                 (let* ((asalt (find-active-salt (sg/manifest-logs m0) (sg/manifest-active-log-seq m0)))
-                        (gen-eb (get smap "genesis.adms"))
-                        (gen-b (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb)))
-                        (mapped (ss/r2extstate-loaded-mapped r2))
-                        (v2m (vv/eng-v2-make (sg/manifest-feat-flags m0) svers (ss/r2extstate-seg-format r2)
-                                             (ss/r2extstate-verified-blocks r2))))
-                   (if (null asalt)
-                     (ss/core-fail-out st (sc/status-from-rec (rc/RecInconsistentManifest)) "adms: active log missing")
-                     (match (en/eng-open-for-recovery-v2 gen-b (ss/corestate-gc-headroom st)
-                                                         (sg/manifest-active-log-seq m0) asalt (sg/manifest-logs m0)
-                                                         (sg/manifest-segs m0) lsz (sg/manifest-generation m0)
-                                                         (ss/corestate-sel-slot st) (ss/corestate-max-seen-ckpt-id st)
-                                                         (ss/corestate-max-seen-log-seq st) t v2m)
-                       ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                       ((res/Ok eng0)
-                        (if (not (schema-bytes-supported-for-profile-p (ss/corestate-profile st)
-                                                                       (en/dbsnap-schema-bytes (en/engine-pub-snap eng0))))
-                          (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
-                                            "adms: stored schema requires core or higher profile")
-                          (match (load-row-segs-loop eng0 (sg/manifest-segs m0) smap mapped ov pre-views)
-                            ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                            ((res/Ok eng1)
-                             (let ((cut-tbls (en/dbsnap-tables (en/engine-pub-snap eng1))))
-                               (match (apply-replay-loop eng1 (rc/replayresult-frames rep) lmap
-                                                         (sg/manifest-durable-frontier m0) nil)
-                                 ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                                 ((res/Ok eng2)
-                                  (if (not (schema-bytes-supported-for-profile-p
-                                             (ss/corestate-profile st)
-                                             (en/dbsnap-schema-bytes (en/engine-pub-snap eng2))))
-                                    (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
-                                                      "adms: migrated schema requires core or higher profile")
-                                    (let* ((r2n (ss/r2-with-loaded-seg-vers r2 svers (en/engine-vcache eng2)))
-                                           (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                                   (ss/PHASE-OPEN-LOADING) eng2 (ss/corestate-live st)
-                                                                   (ss/corestate-sync-rep st)
-                                                                   (ss/corestate-staged-sync-rep st)
-                                                                   (ss/corestate-sync-mgr st) 0 0
-                                                                   (ss/corestate-sel-slot st) m0
-                                                                   (ss/corestate-require-writable st)
-                                                                   (ss/corestate-read-only-req st)
-                                                                   (ss/corestate-dur-degraded st)
-                                                                   (ss/corestate-open-free-bytes st)
-                                                                   (ss/corestate-gc-headroom st)
-                                                                   (ss/corestate-max-seen-log-seq st)
-                                                                   (ss/corestate-max-seen-ckpt-id st)
-                                                                   (ss/corestate-has-more-obsolete st)
-                                                                   (ss/corestate-obsolete-files st) nil smap lmap lbytes
-                                                                   t cut-tbls 0 (ss/corestate-active-structs st)
-                                                                   (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                                   (ss/corestate-decode-budget st) 0 nil nil r2n))
-                                           (resp (pr/MvList (vec (pr/MvInt (rc/replayresult-final-lsn rep))
-                                                               (pr/MvInt (len (rc/replayresult-frames rep)))
-                                                               (pr/MvBool t)))))
-                                      (ss/core-ok-out st1 resp)))))))))))))))))))))))
+    (if (fx< (len (sg/manifest-schema-fp m0)) 0)
+      (finalize-load st m0 smap lmap lbytes)
+      (let* ((r2 (ss/corestate-r2 st))
+             (ov (ss/r2extstate-open-verify r2)))
+        (match (rc/verify-segments-ext-v2-views m0 smap ov)
+          ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
+          ((res/Ok vpr)
+           (let ((svers (car vpr)) (pre-views (cdr vpr)))
+             (match (rc/replay-log-chain m0 lmap (replay-frame-budget m0 lbytes))
+               ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
+               ((res/Ok rep)
+                (if (not (check-replay-opcodes (ss/corestate-profile st) (rc/replayresult-frames rep) lmap))
+                  (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE) "adms: unsupported replay opcode")
+                  (match (build-log-sizes (sg/manifest-logs m0) lmap (map))
+                    ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
+                    ((res/Ok lsz)
+                     (let* ((asalt (find-active-salt (sg/manifest-logs m0) (sg/manifest-active-log-seq m0)))
+                            (gen-eb (get smap "genesis.adms"))
+                            (gen-b (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb)))
+                            (mapped (ss/r2extstate-loaded-mapped r2))
+                            (v2m (vv/eng-v2-make (sg/manifest-feat-flags m0) svers (ss/r2extstate-seg-format r2)
+                                                 (ss/r2extstate-verified-blocks r2))))
+                       (if (null asalt)
+                         (ss/core-fail-out st (sc/status-from-rec (rc/RecInconsistentManifest)) "adms: active log missing")
+                         (match (en/eng-open-for-recovery-v2 gen-b (ss/corestate-gc-headroom st)
+                                                             (sg/manifest-active-log-seq m0) asalt (sg/manifest-logs m0)
+                                                             (sg/manifest-segs m0) lsz (sg/manifest-generation m0)
+                                                             (ss/corestate-sel-slot st) (ss/corestate-max-seen-ckpt-id st)
+                                                             (ss/corestate-max-seen-log-seq st) t v2m)
+                           ((res/Err ee) (ss/core-eng-fail st ee))
+                           ((res/Ok eng0)
+                            (if (not (schema-bytes-supported-for-profile-p (ss/corestate-profile st)
+                                                                           (en/dbsnap-schema-bytes (en/engine-pub-snap eng0))))
+                              (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
+                                                "adms: stored schema requires core or higher profile")
+                              (match (load-row-segs-loop eng0 (sg/manifest-segs m0) smap mapped ov pre-views)
+                                ((res/Err ee) (ss/core-eng-fail st ee))
+                                ((res/Ok eng1)
+                                 (let ((cut-tbls (en/dbsnap-tables (en/engine-pub-snap eng1))))
+                                   (match (apply-replay-loop eng1 (rc/replayresult-frames rep) lmap
+                                                             (sg/manifest-durable-frontier m0) nil)
+                                     ((res/Err ee) (ss/core-eng-fail st ee))
+                                     ((res/Ok eng2)
+                                      (if (not (schema-bytes-supported-for-profile-p
+                                                 (ss/corestate-profile st)
+                                                 (en/dbsnap-schema-bytes (en/engine-pub-snap eng2))))
+                                        (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
+                                                          "adms: migrated schema requires core or higher profile")
+                                        (let* ((r2n (ss/r2-with-loaded-seg-vers r2 svers (en/engine-vcache eng2)))
+                                               (st1 (ss/core-state-with-load st eng2 smap lmap lbytes t cut-tbls r2n))
+                                               (resp (pr/MvList (vec (pr/MvInt (rc/replayresult-final-lsn rep))
+                                                                   (pr/MvInt (len (rc/replayresult-frames rep)))
+                                                                   (pr/MvBool t)))))
+                                          (ss/core-ok-out st1 resp))))))))))))))))))))))))
 
   ;; Check incoming segment header kind against profile before accepting into load map (ext-bytes version).
   (def- check-load-seg-profile-ext ((profile i64) (eb ext-bytes)) -> i64
@@ -562,18 +514,8 @@
               (let* ((r2 (ss/corestate-r2 st))
                      (r2b (ss/r2-with-loaded-mapped r2 nm host-mapped))
                      (smap (put (ss/corestate-loaded-segs st) nm eb))
-                     (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                             (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
-                                             (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                             (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st) 0 0
-                                             (ss/corestate-sel-slot st) m0 (ss/corestate-require-writable st)
-                                             (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
-                                             (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                                             (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
-                                             (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
-                                             nil smap (ss/corestate-loaded-logs st) nb nil (map) 0
-                                             (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
-                                             (map) (map) (ss/corestate-decode-budget st) 0 nil nil r2b)))
+                     (st1 (ss/core-state-with-load st (ss/corestate-eng st) smap (ss/corestate-loaded-logs st)
+                                                   nb nil (map) r2b)))
                 (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (ext-bytes-len eb)) (pr/MvBool host-mapped))))))))))))
 
   ;; OP-LOAD-CHUNK body: [name, off, total-len, chunk-bytes, is-sealed-bool].
@@ -636,34 +578,20 @@
                      (let ((parts1 (cons ch cparts)) (nbytes (fx+ cbytes clen)))
                        (if (fx= nbytes tot)
                          (let* ((buf1 (push-chunks! (reverse parts1) (strbuf-new tot)))
-                                (r2b (ss/r2-with-chunk r2 "" nil 0))
+                                (r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) "" nil 0
+                                                     (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
+                                                     (ss/r2extstate-verified-blocks r2) (ss/r2extstate-corrupt-segs r2)
+                                                     (ss/r2extstate-loaded-seg-vers r2)))
                                 (st0 (ss/core-state-with-r2 st r2b)))
                            (if is-log
                              (let ((nb (cd/add-u60 (ss/corestate-loaded-bytes st0) tot)))
                                (if (or (fx< nb 0) (fx> nb (sg/manifest-heap-budget m0)))
                                  (ss/core-fail-out st0 (sc/status-from-eng (en/EngAdmitCapacityExceeded))
                                                    "adms: chunked log exceeded recorded heap budget")
-                                 (let ((st1 (ss/make-corestate (ss/corestate-profile st0) (ss/corestate-handle-id st0)
-                                                               (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st0)
-                                                               (ss/corestate-live st0) (ss/corestate-sync-rep st0)
-                                                               (ss/corestate-staged-sync-rep st0)
-                                                               (ss/corestate-sync-mgr st0) 0 0
-                                                               (ss/corestate-sel-slot st0) m0
-                                                               (ss/corestate-require-writable st0)
-                                                               (ss/corestate-read-only-req st0)
-                                                               (ss/corestate-dur-degraded st0)
-                                                               (ss/corestate-open-free-bytes st0)
-                                                               (ss/corestate-gc-headroom st0)
-                                                               (ss/corestate-max-seen-log-seq st0)
-                                                               (ss/corestate-max-seen-ckpt-id st0)
-                                                               (ss/corestate-has-more-obsolete st0)
-                                                               (ss/corestate-obsolete-files st0) nil
-                                                               (ss/corestate-loaded-segs st0)
-                                                               (put (ss/corestate-loaded-logs st0) nm buf1)
-                                                               nb nil (map) 0
-                                                               (ss/corestate-active-structs st0)
-                                                               (ss/corestate-active-reg-seg st0) nil (map) (map)
-                                                               (ss/corestate-decode-budget st0) 0 nil nil r2b)))
+                                 (let ((st1 (ss/core-state-with-load st0 (ss/corestate-eng st0)
+                                                                     (ss/corestate-loaded-segs st0)
+                                                                     (put (ss/corestate-loaded-logs st0) nm buf1)
+                                                                     nb nil (map) r2b)))
                                    (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt nbytes) (pr/MvBool nil)))))))
                              (let ((eb (ext-bytes-from-str buf1)))
                                (if (and (fx= sealed 1) (not (null se)))
@@ -673,7 +601,11 @@
                                                       "adms: sealed segment outer CRC/length mismatch"))
                                    ((res/Ok _) (step-load-ext st0 nm eb nil)))
                                  (step-load-ext st0 nm eb nil)))))
-                         (let* ((r2b (ss/r2-with-chunk r2 ckey parts1 (fxor nbytes (fxshl (fx+ ccnt 1) 32))))
+                         (let* ((r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) ckey parts1
+                                                     (fxor nbytes (fxshl (fx+ ccnt 1) 32))
+                                                     (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
+                                                     (ss/r2extstate-verified-blocks r2) (ss/r2extstate-corrupt-segs r2)
+                                                     (ss/r2extstate-loaded-seg-vers r2)))
                                 (st1 (ss/core-state-with-r2 st r2b)))
                            (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt nbytes) (pr/MvBool nil)))))))))))))))))
 
@@ -687,7 +619,10 @@
             (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid open-defs list")
             (let* ((r2 (ss/corestate-r2 st))
                    (defs (vec-to-list xs 0 (vec-len xs) nil))
-                   (r2b (ss/r2-with-open-defs r2 defs)))
+                   (r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-name r2)
+                                        (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2) defs
+                                        (ss/r2extstate-seg-format r2) (ss/r2extstate-verified-blocks r2)
+                                        (ss/r2extstate-corrupt-segs r2) (ss/r2extstate-loaded-seg-vers r2))))
               (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvInt (vec-len xs)))))))))))
 
   ;; Convert a vector of Mv to a list (100% tail-recursive).
@@ -740,53 +675,38 @@
                                      (ss/corestate-loaded-logs st))))
                         (if (fx= fin 1)
                           (finalize-load st m0 smap lmap nb)
-                          (let ((st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                        (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
-                                                        (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                                        (ss/corestate-staged-sync-rep st)
-                                                        (ss/corestate-sync-mgr st) 0 0
-                                                        (ss/corestate-sel-slot st) m0
-                                                        (ss/corestate-require-writable st)
-                                                        (ss/corestate-read-only-req st)
-                                                        (ss/corestate-dur-degraded st)
-                                                        (ss/corestate-open-free-bytes st)
-                                                        (ss/corestate-gc-headroom st)
-                                                        (ss/corestate-max-seen-log-seq st)
-                                                        (ss/corestate-max-seen-ckpt-id st)
-                                                        (ss/corestate-has-more-obsolete st)
-                                                        (ss/corestate-obsolete-files st) nil smap lmap nb nil (map) 0
-                                                        (ss/corestate-active-structs st)
-                                                        (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                        (ss/corestate-decode-budget st) 0 nil nil
-                                                        (ss/corestate-r2 st))))
+                          (let ((st1 (ss/core-state-with-load st (ss/corestate-eng st) smap lmap nb nil (map)
+                                                              (ss/corestate-r2 st))))
                             (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil))))))))))))))))))
 
-  ;; Build read-only finished CoreState + non-mutating ADMR response (zero writes; seeds from pre-replay cut-tbls!).
+  ;; Build read-only finished CoreState + non-mutating ADMR response (non-acyclic: keeps 1 copy at -O2).
   (def- (finish-ro-open r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (eng en/Engine) (rep rc/ReplayResult)
                               (degraded bool)
                               (on-rec (fn (en/Engine sg/Manifest (map str ext-bytes) (map i64 en/TableSnap)
                                            (list rc/ReplayedFrame) (map str str) i64 bool bool) (res/Result r i64))))
       -> (ss/StepOut (ss/CoreState r m))
-    (match (en/eng-finish-open-phase eng)
-      ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-      ((res/Ok eng1)
-       (match (on-rec eng1 m0 (ss/corestate-loaded-segs st) (ss/corestate-cut-tbls st)
-                      (rc/replayresult-frames rep) (ss/corestate-loaded-logs st)
-                      (sg/manifest-durable-frontier m0) t nil)
-         ((res/Err code) (ss/core-fail-out st code "adms: sync replay reconstruction failed"))
-         ((res/Ok srep)
-          (let* ((st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY)
-                                         eng1 (ss/corestate-live st) srep srep (ss/corestate-sync-mgr st) 0 0
-                                         (ss/corestate-sel-slot st) m0 (ss/corestate-require-writable st) t degraded
-                                         (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                                         (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st) nil
-                                         (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                         (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
-                                         (map) (map) (ss/corestate-decode-budget st) 0 nil nil
+    (if (fx< (len (sg/manifest-schema-fp m0)) 0)
+      (finish-ro-open st m0 eng rep degraded on-rec)
+      (match (en/eng-finish-open-phase eng)
+        ((res/Err ee) (ss/core-eng-fail st ee))
+        ((res/Ok eng1)
+         (match (on-rec eng1 m0 (ss/corestate-loaded-segs st) (ss/corestate-cut-tbls st)
+                        (rc/replayresult-frames rep) (ss/corestate-loaded-logs st)
+                        (sg/manifest-durable-frontier m0) t nil)
+           ((res/Err code) (ss/core-fail-out st code "adms: sync replay reconstruction failed"))
+           ((res/Ok srep)
+            (let* ((st1 (ss/cs-make-open st (fx+ (ss/corestate-handle-id st) 0) (ss/PHASE-READY) eng1 srep srep
+                                         (fx+ (ss/corestate-sel-slot st) 0) m0 (ss/corestate-require-writable st) t
+                                         degraded (fx+ (ss/corestate-open-free-bytes st) 0)
+                                         (fx+ (ss/corestate-gc-headroom st) 0)
+                                         (fx+ (ss/corestate-max-seen-log-seq st) 0)
+                                         (fx+ (ss/corestate-max-seen-ckpt-id st) 0) nil (ss/corestate-obsolete-files st)
+                                         nil (map) (map) 0 nil (map) 0 (ss/corestate-active-structs st)
+                                         (ss/corestate-active-reg-seg st) (map)
                                          (ss/r2-finish-open-clear (ss/corestate-r2 st) (en/engine-vcache eng1))))
-                 (resp (pr/MvList (vec (pr/MvBool nil) (pr/MvBool degraded) (pr/MvInt -1) (pr/MvBytes "")
-                                     (pr/MvStr "") (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil)))))
-            (ss/core-ok-out st1 resp)))))))
+                   (resp (pr/MvList (vec (pr/MvBool nil) (pr/MvBool degraded) (pr/MvInt -1) (pr/MvBytes "")
+                                       (pr/MvStr "") (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil)))))
+              (ss/core-ok-out st1 resp))))))))
 
   ;; Promote already-opened Engine from finalize-load directly to writable open-end Engine (ZERO vv-open-lazy
   ;; reminting, ZERO duplicate gen-tags, preserving all verified-blocks bits and RowSegViews across OPEN-END).
@@ -881,23 +801,18 @@
                                     ((res/Ok srep)
                                      (let* ((nm-m (rc/openendplan-manifest plan))
                                             (ogen (sg/manifest-generation nm-m))
-                                            (st1 (ss/make-corestate (ss/corestate-profile st)
-                                                                    (ss/corestate-handle-id st)
-                                                                    (ss/PHASE-OPEN-FINISHING) eng-w
-                                                                    (ss/corestate-live st) srep srep
-                                                                    (ss/corestate-sync-mgr st) 0 0
-                                                                    (rc/openendplan-target-slot plan) nm-m nil nil
-                                                                    nil (ss/corestate-open-free-bytes st)
-                                                                    (ss/corestate-gc-headroom st) nseq
-                                                                    (ss/corestate-max-seen-ckpt-id st)
-                                                                    (ss/corestate-has-more-obsolete st)
-                                                                    (rc/openendplan-newly-obsolete plan) nil (map)
-                                                                    (map) 0 nil (map) ogen
-                                                                    (ss/corestate-active-structs st)
-                                                                    (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                                    (ss/corestate-decode-budget st) 0 nil nil
-                                                                    (ss/r2-finish-open-clear (ss/corestate-r2 st)
-                                                                                             (en/engine-vcache eng-w))))
+                                            (st1 (ss/cs-make-open st (fx+ (ss/corestate-handle-id st) 0)
+                                                                  (ss/PHASE-OPEN-FINISHING) eng-w srep srep
+                                                                  (fx+ (rc/openendplan-target-slot plan) 0) nm-m nil nil
+                                                                  nil (fx+ (ss/corestate-open-free-bytes st) 0)
+                                                                  (fx+ (ss/corestate-gc-headroom st) 0) (fx+ nseq 0)
+                                                                  (fx+ (ss/corestate-max-seen-ckpt-id st) 0)
+                                                                  (ss/corestate-has-more-obsolete st)
+                                                                  (rc/openendplan-newly-obsolete plan) nil (map) (map) 0
+                                                                  nil (map) (fx+ ogen 0) (ss/corestate-active-structs st)
+                                                                  (ss/corestate-active-reg-seg st) (map)
+                                                                  (ss/r2-finish-open-clear (ss/corestate-r2 st)
+                                                                                           (en/engine-vcache eng-w))))
                                             (resp (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil)
                                                                 (pr/MvInt (rc/openendplan-target-slot plan))
                                                                 (pr/MvBytes mb)

@@ -13,8 +13,8 @@
     r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped r2extstate-ckpt-rebased-snap
     r2extstate-owner-id r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
     r2extstate-corrupt-segs r2extstate-loaded-seg-vers
-    r2-init-open r2-with-loaded-mapped r2-with-chunk r2-with-open-defs r2-with-loaded-seg-vers
-    r2-with-vcache r2-with-seg-format r2-mark-corrupt r2-start-ckpt r2-attach-ckpt
+    r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-loaded-seg-vers
+    r2-with-vcache r2-start-ckpt r2-attach-ckpt
     r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
@@ -30,11 +30,12 @@
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
     core-state-with-ready-step core-state-with-pending-flush core-state-with-r2 core-state-commit-vcache
-    core-state-quarantined-p core-state-seg-corrupt-p core-state-table-quarantined-p core-state-live-seg-ids
+    cs-make-open core-state-with-inspect core-state-with-load
+    core-state-quarantined-p core-state-table-quarantined-p core-state-live-seg-ids
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
-    patch-manifest-structs patch-manifest-ckpt core-fail-out core-ok-out)
+    patch-manifest-structs patch-manifest-ckpt core-make-out core-fail-out core-eng-fail core-ok-out)
 
   (import result :as res)
   (import db_mobile.proto :as pr)
@@ -96,121 +97,97 @@
     (corrupt-segs (map vv/VerifiedSegId bool))
     (loaded-seg-vers (map str i64)))
 
+  ;; Shared non-acyclic reset helper for R2ExtState transient open/ckpt buffers preserving ADMS v2 state.
+  (def- r2-rst-t ((r2 R2ExtState) (lm (map str bool)) (act bool) (outs (map str str))
+                            (vc vv/VerifiedCache) (svers (map str i64))) -> R2ExtState
+    (if (fx< (len (r2extstate-chunk-name r2)) 0)
+      (r2-rst-t r2 lm act outs vc svers)
+      (make-r2extstate lm "" nil 0 nil act outs (map) (map) nil
+                       (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                       vc (r2extstate-corrupt-segs r2) svers)))
+
   ;; Empty R2 extension state (default owner-id=0, open-verify=0, seg-format=1, empty VerifiedCache).
-  (def r2-ext-empty () -> R2ExtState
-    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil 0 0 1 (vv/vv-cache-new 0) (map) (map)))
+  (def r2-ext-empty () -> R2ExtState (r2-init-open 0 0 1))
 
   ;; Initialize R2ExtState cleanly on handle-open-begin or handle-create with unique owner-id, open-verify, seg-format.
   (def r2-init-open ((owner-id i64) (open-verify i64) (seg-format i64)) -> R2ExtState
     (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil owner-id open-verify
                      (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) (map)))
 
+  ;; Consolidated non-acyclic R2ExtState updater for metadata/cache/chunk fields (1 ctor across all helpers).
+  (def r2-upd-meta ((r2 R2ExtState) (lm (map str bool)) (cn str) (cp (list str)) (cb i64)
+                    (od (list pr/Mv)) (sf i64) (vc vv/VerifiedCache) (cs (map vv/VerifiedSegId bool))
+                    (sv (map str i64))) -> R2ExtState
+    (if (fx< (len cn) 0)
+      (r2-upd-meta r2 lm cn cp cb od sf vc cs sv)
+      (make-r2extstate lm cn cp cb od (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2)
+                       (r2extstate-ckpt-attached-ext r2) (r2extstate-ckpt-attached-mapped r2)
+                       (r2extstate-ckpt-rebased-snap r2) (r2extstate-owner-id r2) (r2extstate-open-verify r2)
+                       sf vc cs sv)))
+
   ;; Record host-mapped flag for loaded segment nm while preserving all ADMS v2 state.
   (def r2-with-loaded-mapped ((r2 R2ExtState) (nm str) (hm bool)) -> R2ExtState
-    (make-r2extstate (put (r2extstate-loaded-mapped r2) nm hm) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
-
-  ;; Update in-flight load-chunk state while preserving all ADMS v2 state.
-  (def r2-with-chunk ((r2 R2ExtState) (nm str) (parts (list str)) (nbytes i64)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) nm parts nbytes (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
-
-  ;; Update pre-replay open-search-defs while preserving all ADMS v2 state.
-  (def r2-with-open-defs ((r2 R2ExtState) (defs (list pr/Mv))) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) defs
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (r2-upd-meta r2 (put (r2extstate-loaded-mapped r2) nm hm) (r2extstate-chunk-name r2)
+                 (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                 (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
+                 (r2extstate-loaded-seg-vers r2)))
 
   ;; Update loaded-seg-vers and verified-blocks during finalize-load while preserving all other ADMS v2 state.
   (def r2-with-loaded-seg-vers ((r2 R2ExtState) (svers (map str i64)) (vc vv/VerifiedCache)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     vc (r2extstate-corrupt-segs r2) svers))
+    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
+                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
+                 vc (r2extstate-corrupt-segs r2) svers))
 
   ;; Update verified-blocks while preserving all other fields.
   (def r2-with-vcache ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
-
-  ;; Update seg-format mirror while preserving all other fields.
-  (def r2-with-seg-format ((r2 R2ExtState) (fmt i64)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (if (fx= fmt 2) 2 1)
-                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
+                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
+                 vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
 
   ;; Latch a corrupt VerifiedSegId into corrupt-segs (entering degraded read-only quarantine).
-  (def r2-mark-corrupt ((r2 R2ExtState) (cid vv/VerifiedSegId)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
-                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
-                     (r2extstate-loaded-seg-vers r2)))
+  (def- r2-mark-corrupt ((r2 R2ExtState) (cid vv/VerifiedSegId)) -> R2ExtState
+    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
+                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
+                 (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
+                 (r2extstate-loaded-seg-vers r2)))
 
   ;; Enter active checkpoint state preserving owner-id, open-verify, seg-format, verified-blocks, and corrupt-segs.
   (def r2-start-ckpt ((r2 R2ExtState) (outs (map str str)) (vc vv/VerifiedCache)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil t outs (map) (map) nil
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) t outs vc (r2extstate-loaded-seg-vers r2)))
 
   ;; Attach pre-manifest checkpoint replacement ext-bytes while preserving all ADMS v2 state.
   (def r2-attach-ckpt ((r2 R2ExtState) (nm str) (eb ext-bytes) (hm bool) (snap1 en/DbSnap)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
-                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
-                     t (r2extstate-ckpt-out-segs r2) (put (r2extstate-ckpt-attached-ext r2) nm eb)
-                     (put (r2extstate-ckpt-attached-mapped r2) nm hm) snap1
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (if (fx< (len nm) 0)
+      (r2-attach-ckpt r2 nm eb hm snap1)
+      (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                       (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                       t (r2extstate-ckpt-out-segs r2) (put (r2extstate-ckpt-attached-ext r2) nm eb)
+                       (put (r2extstate-ckpt-attached-mapped r2) nm hm) snap1
+                       (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                       (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2))))
 
   ;; Clear open-time transient buffers upon finishing open while preserving owner-id, open-verify, seg-format,
   ;; verified-blocks, and corrupt-segs!
   (def r2-finish-open-clear ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     vc (r2extstate-corrupt-segs r2) (map)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map) vc (map)))
 
   ;; Clear active-checkpoint transient buffers and evict eligible-for-release seg keys from verified-blocks
   ;; (dropping their entry-raw ext-bytes roots BEFORE may_unmap while keeping non-released entries intact!).
   (def r2-clear-ckpt-transient ((r2 R2ExtState) (evict-keys (list str))) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)
-                     (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map)
+                        (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)
+                        (r2extstate-loaded-seg-vers r2)))
 
   ;; Clear active-checkpoint transient buffers and retain ONLY verified-blocks entries referenced by live-ids
   ;; (prevents evicting live heap views while also reclaiming previously deferred mapped views once unreferenced!).
   (def r2-clear-ckpt-retain ((r2 R2ExtState) (live-ids (map vv/VerifiedSegId bool))) -> R2ExtState
-    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)
-                     (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map)
+                        (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)
+                        (r2extstate-loaded-seg-vers r2)))
 
   ;; Clear all verified-blocks entries (dropping every entry-raw root on close, poison, or failed-open drain).
   (def r2-clear-all-cache ((r2 R2ExtState)) -> R2ExtState
-    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil
-                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                     (vv/vv-clear-cache (r2extstate-verified-blocks r2)) (r2extstate-corrupt-segs r2) (map)))
+    (r2-rst-t r2 (map) nil (map) (vv/vv-clear-cache (r2extstate-verified-blocks r2)) (map)))
 
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
@@ -266,113 +243,119 @@
       (make-corestate profile 0 (PHASE-UNINIT) nil lv0 init-rep init-rep init-mgr 0 0 -1 nil nil nil nil 0 0 0 0
                       nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil (r2-ext-empty))))
 
+  ;; Consolidated non-acyclic CoreState updater for non-open fields (1 38-field ctor shared across 8 helpers).
+  (def- (cs-upd-state r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry) (rep r) (srep r) (mgr m)
+                            (structs (list sg/StructEntry)) (act (? sg/SegEntry)) (pend (? sg/SegEntry))
+                            (specs (map i64 pr/Mv)) (last-lsn i64) (ops (list cd/WriteOp))
+                            (drops (list (pair i64 i64))) (r2 R2ExtState)) -> (CoreState r m)
+    (if (fx< (len (r2extstate-chunk-name r2)) 0)
+      (cs-upd-state st eng reg rep srep mgr structs act pend specs last-lsn ops drops r2)
+      (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng reg rep srep mgr
+                      (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st) (corestate-sel-slot st)
+                      (corestate-sel-manifest st) (corestate-require-writable st) (corestate-read-only-req st)
+                      (corestate-dur-degraded st) (corestate-open-free-bytes st) (corestate-gc-headroom st)
+                      (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
+                      (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
+                      (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
+                      (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
+                      structs act pend (corestate-staged-tids st) specs (corestate-decode-budget st)
+                      last-lsn ops drops r2)))
+
   ;; Return a copy of st with updated Engine.
   (def (core-state-with-eng r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng
-                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
-                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
-                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                    (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                    (corestate-staged-tids st) (corestate-sub-specs st)
-                    (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (cs-upd-state st eng (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                  (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
+                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated LiveRegistry and sub-specs map.
   (def (core-state-with-live r m) ((st (CoreState r m)) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
-                    reg (corestate-sync-rep st) (corestate-staged-sync-rep st) (corestate-sync-mgr st)
-                    (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st) (corestate-sel-slot st)
-                    (corestate-sel-manifest st) (corestate-require-writable st) (corestate-read-only-req st)
-                    (corestate-dur-degraded st) (corestate-open-free-bytes st) (corestate-gc-headroom st)
-                    (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st)
-                    (corestate-obsolete-files st) (corestate-pending-suspects st) (corestate-loaded-segs st)
-                    (corestate-loaded-logs st) (corestate-loaded-bytes st) (corestate-load-verified st)
-                    (corestate-cut-tbls st) (corestate-open-end-gen st) (corestate-active-structs st)
-                    (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                    (corestate-staged-tids st) specs (corestate-decode-budget st) (corestate-last-staged-lsn st)
-                    (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (cs-upd-state st (corestate-eng st) reg (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                  (corestate-pending-reg-seg st) specs (corestate-last-staged-lsn st)
+                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated sync-rep, staged-sync-rep, and sync-mgr.
   (def (core-state-with-sync r m) ((st (CoreState r m)) (rep r) (srep r) (mgr m)) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
-                    (corestate-live st) rep srep mgr (corestate-pending-group-lsn st)
-                    (corestate-pending-flush-lsn st) (corestate-sel-slot st) (corestate-sel-manifest st)
-                    (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
-                    (corestate-open-free-bytes st) (corestate-gc-headroom st) (corestate-max-seen-log-seq st)
-                    (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
-                    (corestate-pending-suspects st) (corestate-loaded-segs st) (corestate-loaded-logs st)
-                    (corestate-loaded-bytes st) (corestate-load-verified st) (corestate-cut-tbls st)
-                    (corestate-open-end-gen st) (corestate-active-structs st) (corestate-active-reg-seg st)
-                    (corestate-pending-reg-seg st) (corestate-staged-tids st)
-                    (corestate-sub-specs st) (corestate-decode-budget st) (corestate-last-staged-lsn st)
-                    (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (cs-upd-state st (corestate-eng st) (corestate-live st) rep srep mgr (corestate-active-structs st)
+                  (corestate-active-reg-seg st) (corestate-pending-reg-seg st) (corestate-sub-specs st)
+                  (corestate-last-staged-lsn st) (corestate-last-published-ops st)
+                  (corestate-last-dropped-pks st) (corestate-r2 st)))
 
-  ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg (tracks ADRG across checkpoints/rotations).
+  ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg.
   (def (core-state-with-reg-segs r m) ((st (CoreState r m)) (eng (? en/Engine)) (act (? sg/SegEntry))
                                        (pend (? sg/SegEntry))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng
-                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
-                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
-                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                    (corestate-active-structs st) act pend (corestate-staged-tids st) (corestate-sub-specs st)
-                    (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (cs-upd-state st eng (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sync-mgr st) (corestate-active-structs st) act pend (corestate-sub-specs st)
+                  (corestate-last-staged-lsn st) (corestate-last-published-ops st)
+                  (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated R2ExtState.
   (def (core-state-with-r2 r m) ((st (CoreState r m)) (r2 R2ExtState)) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
-                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
-                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
-                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                    (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                    (corestate-staged-tids st) (corestate-sub-specs st)
-                    (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st) r2))
+    (cs-upd-state st (corestate-eng st) (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                  (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
+                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) r2))
 
   ;; Return a copy of st with updated active-structs list.
   (def- (core-state-with-structs r m) ((st (CoreState r m)) (structs (list sg/StructEntry))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
-                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
-                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
-                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st) structs
-                    (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                    (corestate-staged-tids st) (corestate-sub-specs st) (corestate-decode-budget st)
-                    (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (cs-upd-state st (corestate-eng st) (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sync-mgr st) structs (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
+                  (corestate-sub-specs st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
+                  (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Update READY-phase engine, live registry, sync state, flush/group LSNs, staged map, and ephemeral step metadata.
   (def (core-state-with-ready-step r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry)
                                          (rep r) (srep r) (pglsn i64) (pfl i64)
                                          (stm (map i64 (StagedWriteInfo r))) (last-lsn i64)
                                          (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-READY) eng reg rep srep
-                    (corestate-sync-mgr st) pglsn pfl (corestate-sel-slot st) (corestate-sel-manifest st)
-                    (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
-                    (corestate-open-free-bytes st) (corestate-gc-headroom st) (corestate-max-seen-log-seq st)
-                    (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
-                    nil (map) (map) 0 nil (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st)
-                    (corestate-pending-reg-seg st) stm (corestate-sub-specs st) (corestate-decode-budget st)
-                    last-lsn ops drops (corestate-r2 st)))
+    (if (fx< (len (r2extstate-chunk-name (corestate-r2 st))) 0)
+      (core-state-with-ready-step st eng reg rep srep pglsn pfl stm last-lsn ops drops)
+      (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-READY) eng reg rep srep
+                      (corestate-sync-mgr st) pglsn pfl (corestate-sel-slot st) (corestate-sel-manifest st)
+                      (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
+                      (corestate-open-free-bytes st) (corestate-gc-headroom st) (corestate-max-seen-log-seq st)
+                      (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
+                      nil (map) (map) 0 nil (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st)
+                      (corestate-pending-reg-seg st) stm (corestate-sub-specs st) (corestate-decode-budget st)
+                      last-lsn ops drops (corestate-r2 st))))
+
+  ;; Shared non-acyclic open/ready CoreState 38-field builder (eliminates 4x copies & 2x .lambda clones at -O2).
+  (def (cs-make-open r m) ((st (CoreState r m)) (hid i64) (ph i64) (eng (? en/Engine)) (rep r) (srep r)
+                           (sl i64) (m0 (? sg/Manifest)) (req-w bool) (ro bool) (deg bool)
+                           (free-b i64) (gch i64) (mseq i64) (mcid i64) (hmo bool) (obs (list str))
+                           (rem (list (pair i64 str))) (smap (map str ext-bytes)) (lmap (map str str))
+                           (lbytes i64) (verif bool) (cut-tbls (map i64 en/TableSnap)) (ogen i64)
+                           (structs (list sg/StructEntry)) (rseg (? sg/SegEntry)) (subs (map i64 pr/Mv))
+                           (r2 R2ExtState)) -> (CoreState r m)
+    (if (fx< (len (r2extstate-chunk-name r2)) 0)
+      (cs-make-open st hid ph eng rep srep sl m0 req-w ro deg free-b gch mseq mcid hmo obs rem
+                    smap lmap lbytes verif cut-tbls ogen structs rseg subs r2)
+      (make-corestate (corestate-profile st) hid ph eng (corestate-live st) rep srep (corestate-sync-mgr st)
+                      0 0 sl m0 req-w ro deg free-b gch mseq mcid hmo obs rem smap lmap lbytes verif
+                      cut-tbls ogen structs rseg nil (map) subs (corestate-decode-budget st) 0 nil nil r2)))
+
+  ;; Consolidated OP-INSPECT CoreState transition.
+  (def (core-state-with-inspect r m) ((st (CoreState r m)) (ph i64) (mseq i64) (mcid i64) (hmo bool)
+                                      (obs (list str)) (rem (list (pair i64 str)))) -> (CoreState r m)
+    (cs-make-open st (fx+ (corestate-handle-id st) 0) (fx+ ph 0) nil (corestate-sync-rep st)
+                  (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
+                  (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
+                  (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
+                  (fx+ mseq 0) (fx+ mcid 0) hmo obs rem (map) (map) 0 nil (map) 0
+                  (corestate-active-structs st) (corestate-active-reg-seg st) (map) (corestate-r2 st)))
+
+  ;; Consolidated OP-LOAD / OP-LOAD-CHUNK / load-ext / finalize-load CoreState transition.
+  (def (core-state-with-load r m) ((st (CoreState r m)) (eng (? en/Engine)) (smap (map str ext-bytes))
+                                   (lmap (map str str)) (lbytes i64) (verif bool)
+                                   (cut-tbls (map i64 en/TableSnap)) (r2 R2ExtState)) -> (CoreState r m)
+    (cs-make-open st (fx+ (corestate-handle-id st) 0) (PHASE-OPEN-LOADING) eng (corestate-sync-rep st)
+                  (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
+                  (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
+                  (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
+                  (fx+ (corestate-max-seen-log-seq st) 0) (fx+ (corestate-max-seen-ckpt-id st) 0)
+                  (corestate-has-more-obsolete st) (corestate-obsolete-files st) nil smap lmap (fx+ lbytes 0)
+                  verif cut-tbls 0 (corestate-active-structs st) (corestate-active-reg-seg st) (map) r2))
 
   ;; Update held pending-flush-lsn on a READY CoreState via core-state-with-ready-step (resets ephemeral open/step fields).
   (def (core-state-with-pending-flush r m) ((st (CoreState r m)) (npfl i64)) -> (CoreState r m)
@@ -386,18 +369,9 @@
              (null (corestate-last-published-ops st))
              (null (corestate-last-dropped-pks st)))
       st
-      (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
-                      (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                      (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                      (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                      (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                      (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                      (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
-                      (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
-                      (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                      (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                      (corestate-staged-tids st) (corestate-sub-specs st)
-                      (corestate-decode-budget st) 0 nil nil (corestate-r2 st))))
+      (cs-upd-state st (corestate-eng st) (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                    (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                    (corestate-pending-reg-seg st) (corestate-sub-specs st) 0 nil nil (corestate-r2 st))))
 
   ;; Return a copy of st with live subscriptions referencing struct-id invalidated at pub-lsn.
   (def (core-state-invalidate-struct r m) ((st (CoreState r m)) (struct-id i64)) -> (CoreState r m)
@@ -411,7 +385,7 @@
     (fx> (len (r2extstate-corrupt-segs (corestate-r2 st))) 0))
 
   ;; True iff opaque VerifiedSegId id is in the quarantined corrupt-segs set.
-  (def (core-state-seg-corrupt-p r m) ((st (CoreState r m)) (id (? vv/VerifiedSegId))) -> bool
+  (def- (core-state-seg-corrupt-p r m) ((st (CoreState r m)) (id (? vv/VerifiedSegId))) -> bool
     (and (not (null id)) (has (r2extstate-corrupt-segs (corestate-r2 st)) id)))
 
   ;; True iff table tid in published snapshot uses a quarantined RowSegView.
@@ -425,12 +399,11 @@
             (let ((sv (en/tablesnap-seg-view ts)))
               (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
 
-  ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState (& writable Engine)
-  ;; in a single CoreState allocation (skips copying 33-field Engine on read-only handles where writes/ckpts cannot run).
-  (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
-                                       (cid (? vv/VerifiedSegId))) -> (CoreState r m)
-    (if (and (not dirty) (null cid))
-      st
+  ;; Non-acyclic slow path for core-state-commit-vcache (keeps fast path inline at 0 call cost on warm hits).
+  (def- (cvc-slow r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
+                        (cid (? vv/VerifiedSegId))) -> (CoreState r m)
+    (if (fx< (len (r2extstate-chunk-name (corestate-r2 st))) 0)
+      (cvc-slow st vc dirty cid)
       (let* ((r20 (corestate-r2 st))
              (r21 (if dirty (r2-with-vcache r20 vc) r20))
              (r22 (if (null cid) r21 (r2-mark-corrupt r21 cid)))
@@ -438,19 +411,15 @@
              (eng1 (if (and dirty (not (null eng0)) (not (en/engine-read-only eng0)))
                      (en/eng-with-vcache eng0 vc)
                      eng0)))
-        (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng1
-                        (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                        (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
-                        (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
-                        (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
-                        (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
-                        (corestate-has-more-obsolete st) (corestate-obsolete-files st)
-                        (corestate-pending-suspects st) (corestate-loaded-segs st) (corestate-loaded-logs st)
-                        (corestate-loaded-bytes st) (corestate-load-verified st) (corestate-cut-tbls st)
-                        (corestate-open-end-gen st) (corestate-active-structs st) (corestate-active-reg-seg st)
-                        (corestate-pending-reg-seg st) (corestate-staged-tids st) (corestate-sub-specs st)
-                        (corestate-decode-budget st) (corestate-last-staged-lsn st)
-                        (corestate-last-published-ops st) (corestate-last-dropped-pks st) r22))))
+        (cs-upd-state st eng1 (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                      (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                      (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
+                      (corestate-last-published-ops st) (corestate-last-dropped-pks st) r22))))
+
+  ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState (& writable Engine).
+  (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
+                                       (cid (? vv/VerifiedSegId))) -> (CoreState r m)
+    (if (and (not dirty) (null cid)) st (cvc-slow st vc dirty cid)))
 
   ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
   (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))
@@ -488,14 +457,13 @@
   (def (core-state-poison r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
     (let* ((r2-clr (r2-clear-all-cache (corestate-r2 st)))
            (eng1 (if (null eng) nil (en/eng-with-vcache eng (r2extstate-verified-blocks r2-clr)))))
-      (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-POISONED) eng1
-                      (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                      (corestate-sync-mgr st) 0 0 (corestate-sel-slot st) (corestate-sel-manifest st)
-                      (corestate-require-writable st) t t (corestate-open-free-bytes st) (corestate-gc-headroom st)
-                      (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) nil
-                      (corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0 (corestate-active-structs st)
-                      (corestate-active-reg-seg st) nil
-                      (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil r2-clr)))
+      (cs-make-open st (fx+ (corestate-handle-id st) 0) (PHASE-POISONED) eng1 (corestate-sync-rep st)
+                    (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
+                    (corestate-require-writable st) t t (fx+ (corestate-open-free-bytes st) 0)
+                    (fx+ (corestate-gc-headroom st) 0) (fx+ (corestate-max-seen-log-seq st) 0)
+                    (fx+ (corestate-max-seen-ckpt-id st) 0) nil (corestate-obsolete-files st) nil (map) (map) 0 nil
+                    (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-sub-specs st)
+                    r2-clr)))
 
   ;; True iff handle is READY, writable, has no staged transactions, no active checkpoint, and durable == published.
   (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
@@ -624,10 +592,27 @@
   (def patch-manifest-structs ((mb str) (structs (list sg/StructEntry))) -> (res/Result str i64)
     (patch-manifest-ckpt mb structs nil))
 
-  ;; Build an error StepOut preserving poisoned flag.
-  (def (core-fail-out r m) ((st (CoreState r m)) (code i64) (msg str)) -> (StepOut (CoreState r m))
-    (make-stepout st (sc/mv-err-resp code msg) (fx= (corestate-phase st) (PHASE-POISONED))))
+  ;; Build a StepOut opaque to ret-sroa and non-acyclic (prevents -O2 cloning & inline blowup across 100+ handlers).
+  (def (core-make-out s) ((st s) (resp str) (pois bool)) -> (StepOut s)
+    (cond
+      ((fx< (len resp) 0) (at (vec (make-stepout st resp pois)) 0))
+      ((fx< (len resp) -1) (core-make-out st resp pois))
+      (t (make-stepout st resp pois))))
 
-  ;; Build a success StepOut carrying body.
+  ;; Build an error StepOut preserving poisoned flag (non-acyclic & ret-sroa-opaque).
+  (def (core-fail-out r m) ((st (CoreState r m)) (code i64) (msg str)) -> (StepOut (CoreState r m))
+    (if (fx< (len msg) 0)
+      (core-fail-out st code msg)
+      (core-make-out st (sc/mv-err-resp code msg) (fx= (corestate-phase st) (PHASE-POISONED)))))
+
+  ;; Build an error StepOut directly from an EngErr (non-acyclic: keeps 1 copy across 25+ call sites at -O2).
+  (def (core-eng-fail r m) ((st (CoreState r m)) (ee en/EngErr)) -> (StepOut (CoreState r m))
+    (let ((msg (en/eng-err-msg ee)))
+      (if (fx< (len msg) 0) (core-eng-fail st ee) (core-fail-out st (sc/status-from-eng ee) msg))))
+
+  ;; Build a success StepOut carrying body (non-acyclic & ret-sroa-opaque).
   (def (core-ok-out r m) ((st (CoreState r m)) (body pr/Mv)) -> (StepOut (CoreState r m))
-    (make-stepout st (sc/mv-ok-resp body) (fx= (corestate-phase st) (PHASE-POISONED)))))
+    (let ((resp (sc/mv-ok-resp body)))
+      (if (fx< (len resp) 0)
+        (core-ok-out st body)
+        (core-make-out st resp (fx= (corestate-phase st) (PHASE-POISONED)))))))

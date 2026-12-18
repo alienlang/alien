@@ -16,8 +16,8 @@
     encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
     encode-delta-range-body encode-write-ok-resp encode-write-ok-resp-parts
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
-    dbval-to-mv mv-to-dbval dbrow-to-mv mv-to-dbrow dbrows-to-mv
-    mv-to-mobile-table mv-to-mobile-tables
+    dbval-to-mv mv-to-dbval mv-to-dbrow dbrows-to-mv
+    mv-to-mobile-tables
     mv-to-access-path mv-to-pred mv-to-sort-keys mv-to-page-spec mv-to-agg-ops mv-to-qry-budget
     structs-to-mv segs-to-mv logs-to-mv mv-to-struct-entries)
 
@@ -133,15 +133,17 @@
   ;; Construct an empty MvList.
   (def mv-list-0 () -> pr/Mv (pr/MvList (vec)))
 
-  ;; Encode an error ADMR response with constant error text; falls back to an empty-body envelope if oversized.
+  ;; Encode an error ADMR response with constant error text; falls back to an empty-body envelope if oversized (non-acyclic).
   (def mv-err-resp ((status i64) (msg str)) -> str
-    (let ((st (if (pr/admr-status-valid-p status) status (STATUS-BAD-REQUEST))))
-      (match (pr/admr-encode st (pr/MvStr msg))
-        ((res/Ok b) b)
-        ((res/Err _)
-         (match (pr/admr-encode st (pr/MvNull))
-           ((res/Ok b2) b2)
-           ((res/Err _) ""))))))
+    (if (fx< (len msg) 0)
+      (mv-err-resp status msg)
+      (let ((st (if (pr/admr-status-valid-p status) status (STATUS-BAD-REQUEST))))
+        (match (pr/admr-encode st (pr/MvStr msg))
+          ((res/Ok b) b)
+          ((res/Err _)
+           (match (pr/admr-encode st (pr/MvNull))
+             ((res/Ok b2) b2)
+             ((res/Err _) "")))))))
 
   ;; Encode a success ADMR response; converts response-size overflow into a typed ProtoTooLarge error envelope.
   (def mv-ok-resp ((body pr/Mv)) -> str
@@ -229,7 +231,7 @@
     (if (fx>= i n) out (dbvals-mv-loop vs (fx+ i 1) n (vec-set out i (dbval-to-mv (vec-ref vs i))))))
 
   ;; Encode a DbRow as [pk, [v0, v1, ...]].
-  (def dbrow-to-mv ((r dbt/DbRow)) -> pr/Mv
+  (def- dbrow-to-mv ((r dbt/DbRow)) -> pr/Mv
     (let* ((vs (dbt/dbrow-vals r))
            (n (vec-len vs))
            (mvs (if (fx= n 0) (mv-list-0) (pr/MvList (dbvals-mv-loop vs 0 n (vec-make n (pr/MvNull)))))))
@@ -320,7 +322,7 @@
 
   ;; Decode a MobileTable from [tid, name, version, pk-col, sync-gran-tag, extra-local-structs, cols-list].
   ;; sync-gran-tag: 0=local, 1=cell, 2=row.
-  (def mv-to-mobile-table ((v pr/Mv)) -> (res/Result val/MobileTable i64)
+  (def- mv-to-mobile-table ((v pr/Mv)) -> (res/Result val/MobileTable i64)
     (match v
       ((pr/MvList xs)
        (if (not (fx= (vec-len xs) 7))
@@ -780,58 +782,12 @@
   (def- push-i64-list-mv! ((sb !strbuf) (xs (list i64))) -> !strbuf
     (if (null xs) sb (push-i64-list-mv! (strbuf-push-u64! (strbuf-push-byte! sb 3) (car xs)) (cdr xs))))
 
-  ;; Directly encode OP-WRITE OK ADMR response [lsn, frame-bytes, flush-before-publish, tids] with incremental
-  ;; CRC32C over (35 B prefix, frame, tiny tail) so the final strbuf freezes zero-copy without copying frame twice.
-  (def encode-write-ok-resp ((lsn i64) (frame str) (fbp bool) (tids (list i64))) -> str
-    (let* ((ntids (len tids))
-           (flen (len frame))
-           (tlen (fx+ 6 (fx* ntids 9)))
-           (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
-      (cond
-        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
-         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) (pr/proto-err-msg (pr/ProtoListTooLong))))
-        ((fx> total (pr/ADMR-MAX-BYTES))
-         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) (pr/proto-err-msg (pr/ProtoTooLarge))))
-        (t
-         (let* ((hdr (strbuf-to-str
-                       (strbuf-push-u32!
-                         (strbuf-push-byte!
-                           (strbuf-push-u64!
-                             (strbuf-push-byte!
-                               (strbuf-push-u32!
-                                 (strbuf-push-byte!
-                                   (strbuf-push-u32!
-                                     (strbuf-push-u32!
-                                       (strbuf-push-u32!
-                                         (strbuf-push-str! (strbuf-new 35) "ADMR")
-                                         (pr/ADMP-VERSION))
-                                       total)
-                                     (STATUS-OK))
-                                   7)
-                                 4)
-                               3)
-                             lsn)
-                           6)
-                         flen)))
-                (tail (strbuf-to-str
-                        (push-i64-list-mv!
-                          (strbuf-push-u32!
-                            (strbuf-push-byte!
-                              (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1))
-                              7)
-                            ntids)
-                          tids)))
-                (crc (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 35) frame 0 flen) tail 0 tlen))
-                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new total) hdr))
-                ((sb1 !strbuf) (strbuf-push-str! sb0 frame))
-                ((sb2 !strbuf) (strbuf-push-str! sb1 tail)))
-           (strbuf-to-str (strbuf-push-u32! sb2 crc)))))))
-
-  ;; Zero-copy OP-WRITE ADMR encoder accepting split ADML prefix `raw0` + u32 trailer `fcrc` (eliminates 85 KiB copy).
-  (def encode-write-ok-resp-parts ((lsn i64) (raw0 str) (fcrc i64) (fbp bool) (tids (list i64))) -> str
-    (let* ((ntids (len tids)) (r0len (len raw0)) (flen (fx+ r0len 4))
+  ;; Shared zero-copy OP-WRITE OK ADMR response encoder (supports whole frame or split raw0 + u32 fcrc).
+  (def- enc-wok ((lsn i64) (raw0 str) (has-fcrc bool) (fcrc i64) (fbp bool) (tids (list i64))) -> str
+    (let* ((ntids (len tids)) (r0len (len raw0)) (flen (if has-fcrc (fx+ r0len 4) r0len))
            (tlen (fx+ 6 (fx* ntids 9))) (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
       (cond
+        ((fx< r0len 0) (enc-wok lsn raw0 has-fcrc fcrc fbp tids))
         ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
          (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) (pr/proto-err-msg (pr/ProtoListTooLong))))
         ((fx> total (pr/ADMR-MAX-BYTES))
@@ -842,18 +798,25 @@
                          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32!
                            (strbuf-push-u32! (strbuf-push-str! (strbuf-new 35) "ADMR") (pr/ADMP-VERSION))
                            total) (STATUS-OK)) 7) 4) 3) lsn) 6) flen)))
-                (fcrc-b (bytes-u32 fcrc))
                 (tail (strbuf-to-str
                         (push-i64-list-mv!
                           (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1)) 7) ntids)
                           tids)))
-                (c1 (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 35) raw0 0 r0len) fcrc-b 0 4))
+                (c0 (crc32c-str (crc32c-str 0 hdr 0 35) raw0 0 r0len))
+                (c1 (if has-fcrc (crc32c-str c0 (bytes-u32 fcrc) 0 4) c0))
                 (crc (crc32c-str c1 tail 0 tlen))
-                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new total) hdr))
-                ((sb1 !strbuf) (strbuf-push-str! sb0 raw0))
-                ((sb2 !strbuf) (strbuf-push-u32! sb1 fcrc))
-                ((sb3 !strbuf) (strbuf-push-str! sb2 tail)))
-           (strbuf-to-str (strbuf-push-u32! sb3 crc)))))))
+                ((sb0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) raw0))
+                ((sb1 !strbuf) (if has-fcrc (strbuf-push-u32! sb0 fcrc) sb0))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 tail)))
+           (strbuf-to-str (strbuf-push-u32! sb2 crc)))))))
+
+  ;; Directly encode OP-WRITE OK ADMR response [lsn, frame-bytes, flush-before-publish, tids] with incremental CRC32C.
+  (def encode-write-ok-resp ((lsn i64) (frame str) (fbp bool) (tids (list i64))) -> str
+    (enc-wok (fx+ lsn 0) frame nil 0 fbp tids))
+
+  ;; Zero-copy OP-WRITE ADMR encoder accepting split ADML prefix `raw0` + u32 trailer `fcrc` (eliminates 85 KiB copy).
+  (def encode-write-ok-resp-parts ((lsn i64) (raw0 str) (fcrc i64) (fbp bool) (tids (list i64))) -> str
+    (enc-wok (fx+ lsn 0) raw0 t (fx+ fcrc 0) fbp tids))
 
   ;; Encode raw OP-GET Mv body [found-bool, row-or-null] without ADMR envelope or CRC (for in-process R1 API).
   (def encode-get-body ((r0 (? dbt/DbRow))) -> str
