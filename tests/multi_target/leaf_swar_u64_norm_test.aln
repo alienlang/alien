@@ -333,10 +333,22 @@
     "    (with-arena (if (null (json/parse (ffi-read-str p n))) 0 1))))\n"
     "(def- rec-sum ((d int)) -> int (if (<= d 0) 0 (+ 1 (rec-sum (- d 1)))))\n"
     "(def tight-rec ((d int)) -> int (if (or (< d 0) (> d 200)) -1 (rec-sum d)))\n"
+    "(def- trim-sink ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+    "  (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f))))))\n"
+    "(def- trim-probe ((d i64) (v (vec str)) (s str) (a i64) (b i64) (c i64)) -> i64\n"
+    "  (if (fx<= d 0) (trim-sink a b c (len s) (vec-len v) (if (fx> (vec-len v) 0) (len (vec-ref v 0)) 0))\n"
+    "    (let* ((k (fxand (fx+ a b) 1))\n"
+    "           (v2 (vec-set v k s))\n"
+    "           (x (fx/ (fx+ a c) (fx+ (fxand b 7) 1)))\n"
+    "           (r1 (trim-probe (fx- d 1) v2 s b c x))\n"
+    "           (r2 (trim-probe (fx- d 2) v2 s c x b)))\n"
+    "      (fx+ r1 (fx+ r2 (trim-sink a b c (len s) (vec-len v2) x))))))\n"
+    "(def tight-probe ((d i64)) -> i64 (if (or (fx< d 0) (fx> d 12)) -1 (trim-probe d (vec \"a\" \"b\") \"c\" 3 4 5)))\n"
     "(export-c \"json_ok\" json-ok ((p c-ptr) (n i64)) -> i64 :on-error -99)\n"
-    "(export-c \"tight_rec\" tight-rec ((d i64)) -> i64 :on-error -99)\n"))
+    "(export-c \"tight_rec\" tight-rec ((d i64)) -> i64 :on-error -99)\n"
+    "(export-c \"tight_probe\" tight-probe ((d i32)) -> i32 :on-error -99)\n"))
 
-;; Emit C harness executing json_ok and tight_rec on a bounded 16 KiB PTHREAD_STACK_MIN pthread.
+;; Emit C harness executing json_ok, tight_rec, and tight_probe on a bounded 16 KiB PTHREAD_STACK_MIN pthread.
 (def- tight-stack-host-c () -> str
   (cat
     "#include <limits.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
@@ -344,6 +356,7 @@
     "extern int64_t alien_lib_shutdown(void);\n"
     "extern int64_t json_ok(const void*, int64_t);\n"
     "extern int64_t tight_rec(int64_t);\n"
+    "extern int32_t tight_probe(int32_t);\n"
     "static void* tight_worker(void* arg) {\n"
     "  (void)arg;\n"
     "  const char* doc = \"[[[[[[[[[1,2,3]]]]]]]]]\";\n"
@@ -351,6 +364,7 @@
     "  if (jr != 1) return (void*)(intptr_t)(200 + jr);\n"
     "  int64_t rr = tight_rec(40);\n"
     "  if (rr != 40) return (void*)(intptr_t)(300 + rr);\n"
+    "  if (tight_probe(3) != 107) return (void*)(intptr_t)400;\n"
     "  return (void*)0;\n"
     "}\n"
     "int main(void) {\n"
@@ -380,14 +394,17 @@
                                     "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" swar-f)
                               extra)))
          (st1 (chk-r st (cat "SWAR compile+verify-ir " lbl) (ok-p br) br))
-         (st2 (if (not (ok-p br)) st1
-                (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
-                  (skip-chk st1 (cat "SWAR qualify " lbl) "llvm-objdump or llvm-dwarfdump not found")
-                  (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
-                                            "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
-                                            "--obj" obj "norm_only=1,repro_norm_v1=2,swar_or_shr_i64=1,neg_u64_full=0")))
-                         (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
-                    (chk-r st1 (cat "SWAR qualify " lbl " (norm_only=1, repro_norm_v1=2, swar_or_shr_i64=1, neg_u64_full=0)") qok qr)))))
+         (st2
+           (cond
+             ((not (ok-p br)) st1)
+             ((or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
+              (skip-chk st1 (cat "SWAR qualify " lbl) "llvm-objdump or llvm-dwarfdump not found"))
+             (t
+              (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                        "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                        "--obj" obj "norm_only=1,repro_norm_v1=2,swar_or_shr_i64=1,neg_u64_full=0")))
+                     (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+                (chk-r st1 (cat "SWAR qualify " lbl " (norm_only=1, repro_norm_v1=2, swar_or_shr_i64=1, neg_u64_full=0)") qok qr)))))
          (st3 (if (or (not (ok-p br)) (not (equal tgt "x86-64-linux")))
                 st2
                 (let* ((s-d (if (and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
@@ -458,57 +475,68 @@
                                     "--caps" "ffi" "--verify-ir" "--lib-dir" td "--out-obj" obj "--file" seal-f)
                               extra)))
          (st1 (chk st (cat "15-param imported-pred compile+verify-ir (" lbl ")") (ok-p br))))
-    (if (not (ok-p br)) st1
-      (if (or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
-        (skip-chk st1 (cat "15-param imported-pred qualify (" lbl ")") "llvm-objdump or llvm-dwarfdump not found")
-        (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
-                                  "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
-                                  "--obj" obj "seal_15=2")))
-               (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
-          (chk-r st1 (cat "15-param imported-pred seal_15=2 qualify (" lbl ")") qok qr))))))
+    (cond
+      ((not (ok-p br)) st1)
+      ((or (fx= (len llvm-od) 0) (fx= (len llvm-dd) 0))
+       (skip-chk st1 (cat "15-param imported-pred qualify (" lbl ")") "llvm-objdump or llvm-dwarfdump not found"))
+      (t
+       (let* ((qr (run-cmd (list "/usr/bin/env" (cat "LLVM_OBJDUMP=" llvm-od) (cat "LLVM_DWARFDUMP=" llvm-dd)
+                                 "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln"
+                                 "--obj" obj "seal_15=2")))
+              (qok (and (ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+         (chk-r st1 (cat "15-param imported-pred seal_15=2 qualify (" lbl ")") qok qr))))))
 
-;; Check partial tmp0..tmp3 frame trimming (x86-64 + aarch64 positive pins) + live 16 KiB pthread recursive execution.
+;; Check tmp0..tmp3 frame trimming (self-contained named `trim-probe` x86-64 + aarch64 positive pins) + live 16 KiB pthread execution.
 (def- check-frame-trim-live ((st (list i64)) (td str) (llvm-od str) (gnu-od str) (cc str) (x64-linux-p bool)) -> (list i64) (!fs-ro !fs-rw !exec !io)
   (let* ((rf (cat td "/trim_rec.aln"))
          (_w (write-file rf (tight-stack-src)))
          (ox (cat td "/trim_rec_x64.o"))
          (oa (cat td "/trim_rec_a64.o"))
-         (bx (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--strict-c-abi" "--strict-types"
+         (bx (run-cmd (list "build/alien" "--target" "x86-64-linux" "-O2" "-g" "--lib" "--strict-c-abi" "--strict-types"
                             "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" ox "--file" rf)))
-         (ba (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--lib" "--strict-c-abi" "--strict-types"
+         (ba (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "-g" "--lib" "--strict-c-abi" "--strict-types"
                             "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" oa "--file" rf)))
          (st1 (chk st "tight-stack recursive --lib compiles cleanly with --verify-ir (x86-64 + aarch64)"
                    (and (ok-p bx) (ok-p ba))))
-         (st2 (if (not (ok-p bx)) st1
-                (if (and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
-                  (skip-chk st1 "x86-64 partial tmp0..tmp3 frame trim disasm pin" "llvm-objdump/objdump not found")
-                  (let* ((dr (disasm-sym llvm-od gnu-od ox "xfn_lam_4"))
-                         (dt (at dr 1))
-                         (ok (and (ok-p dr)
-                                  (s/contains dt "<xfn_lam_4>:")
-                                  (or (s/contains dt "$0x40, %rsp")
-                                      (s/contains dt "$0x40,%rsp")))))
-                    (chk st1 "x86-64 xfn_lam_4 partial tmp0..tmp3 trim positive pin (sub $0x40, %rsp < $0x70)" ok)))))
-         (st3 (if (not (ok-p ba)) st2
-                (if (fx= (len llvm-od) 0)
-                  (skip-chk st2 "aarch64 partial tmp0..tmp3 frame trim disasm pin" "llvm-objdump not found")
-                  (let* ((da (run-cmd (list llvm-od "-d" "--disassemble-symbols=xfn_lam_4" oa)))
-                         (atxt (at da 1))
-                         (aok (and (ok-p da)
-                                   (s/contains atxt "<xfn_lam_4>:")
-                                   (s/contains atxt "sp, sp, #0x60"))))
-                    (chk st2 "aarch64 xfn_lam_4 partial tmp0..tmp3 trim positive pin (sub sp, sp, #0x60 < #0x90)" aok)))))
-         (st4 (if (not (ok-p bx)) st3
-                (cond
-                  ((not x64-linux-p) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "non-x86_64-Linux host"))
-                  ((fx= (len cc) 0) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "gcc/cc not found"))
-                  (t
-                   (let* ((tc (cat td "/tight_host.c"))
-                          (_tw (write-file tc (tight-stack-host-c)))
-                          (te (cat td "/tight_host"))
-                          (cr (run-cmd (list cc "-O2" "-pthread" tc ox "-o" te "-lm")))
-                          (rx (if (ok-p cr) (run-cmd (list te)) cr)))
-                     (chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib json_ok + tight_rec execution" (ok-p rx))))))))
+         (st2
+           (cond
+             ((not (ok-p bx)) st1)
+             ((and (fx= (len llvm-od) 0) (fx= (len gnu-od) 0))
+              (skip-chk st1 "x86-64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump/objdump not found"))
+             (t
+              (let* ((dr (disasm-sym llvm-od gnu-od ox "trim-probe"))
+                     (dt (at dr 1))
+                     (ok (and (ok-p dr)
+                              (s/contains dt "<trim-probe>:")
+                              (s/contains dt "-0x60(%rbp)")
+                              (or (s/contains dt "$0x40, %rsp")
+                                  (s/contains dt "$0x40,%rsp")))))
+                (chk st1 "x86-64 trim-probe tmp0..tmp3 frame trim positive pin (sub $0x40, %rsp < $0x80)" ok)))))
+         (st3
+           (cond
+             ((not (ok-p ba)) st2)
+             ((fx= (len llvm-od) 0)
+              (skip-chk st2 "aarch64 tmp0..tmp3 frame trim disasm pin" "llvm-objdump not found"))
+             (t
+              (let* ((da (run-cmd (list llvm-od "-d" "--disassemble-symbols=trim-probe" oa)))
+                     (atxt (at da 1))
+                     (aok (and (ok-p da)
+                               (s/contains atxt "<trim-probe>:")
+                               (s/contains atxt "#-0x68]")
+                               (s/contains atxt "sp, sp, #0x70"))))
+                (chk st2 "aarch64 trim-probe tmp0..tmp3 frame trim positive pin (sub sp, sp, #0x70 < #0xb0)" aok)))))
+         (st4
+           (cond
+             ((not (ok-p bx)) st3)
+             ((not x64-linux-p) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "non-x86_64-Linux host"))
+             ((fx= (len cc) 0) (skip-chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib run" "gcc/cc not found"))
+             (t
+              (let* ((tc (cat td "/tight_host.c"))
+                     (_tw (write-file tc (tight-stack-host-c)))
+                     (te (cat td "/tight_host"))
+                     (cr (run-cmd (list cc "-O2" "-pthread" tc ox "-o" te "-lm")))
+                     (rx (if (ok-p cr) (run-cmd (list te)) cr)))
+                (chk st3 "live 16 KiB PTHREAD_STACK_MIN recursive --lib json_ok + tight_rec + tight_probe execution" (ok-p rx)))))))
     st4))
 
 ;; Check alien-lean --emit-prelude public exports + AlienPrelude.lean & contracts_demo.lean freshness.
