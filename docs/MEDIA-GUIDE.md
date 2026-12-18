@@ -1,6 +1,6 @@
 # Alien Mobile Media User Guide
 
-**Alien Mobile Media** is a pure, zero-dependency image codec, EXIF orientation, and camera-grading stack written in statically typed Alien (`--caps none --strict-types`). It compiles from one codebase to native Linux, Apple iOS/macOS (`XCFramework` + SwiftPM), Android 15 (16 KiB-aligned JNI/AAR), and zero-import `wasm32-web` browser modules with bounded memory/work admission and **104** public (**206** total) mechanized Lean 4 proofs.
+**Alien Mobile Media** is a pure, zero-dependency image codec, EXIF orientation, and camera-grading stack written in statically typed Alien (`--caps none --strict-types`). It compiles from one codebase to native Linux, Apple iOS/macOS (`XCFramework` + SwiftPM), Android 15 (16 KiB-aligned JNI/AAR), and zero-import `wasm32-web` browser modules with bounded memory/work admission and **128** public (**234** total) mechanized Lean 4 proofs.
 
 <p align="center">
   <img src="assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live container probe, EXIF/XMP metadata, D4 auto-orient, 1/4 thumbnail, ROI crop, 3D LUT grading, and multi-format re-encode showcase" width="640"><br>
@@ -14,7 +14,7 @@
 - **Bounded memory and work admission:** Every decode, resize, filter, and encode checks explicit width, height, pixel, byte, frame, and work ceilings before allocating raster buffers.
 - **Camera color grading pipeline:** NV21 / ITU-R BT.601 and BT.709 Q14 YUV conversion, bilinear and exact-overlap area resizing, 33x33x33 tetrahedral 3D LUTs, and deterministic film presets.
 - **Embeddable multi-platform SDK (`ext/media_mobile/`):** Two build profiles (decode-only `AMM_PROFILE=0` and full `AMM_PROFILE=1`) across C11, Apple SwiftPM/XCFramework, Android 15 JNI/AAR, and zero-import Wasm32 (`0` host imports, exact export allowlist).
-- **Mechanized Lean 4 proofs:** **104** public (**206** total) machine-checked, standard-axiom theorems extracted directly from shipping geometry and predictor modules (`make verify-media`).
+- **Mechanized Lean 4 proofs:** **128** public (**234** total) machine-checked, standard-axiom theorems extracted directly from shipping geometry and predictor modules (`make verify-media`).
 
 ## 2. Quickstart (Pure Alien)
 
@@ -113,8 +113,8 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 ## 6. Security and Formal Verification
 
 - **Mechanized Lean 4 Proofs (`bench/verify/media/`):**
-  - **104** public (**206** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
-  - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence, packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity, VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4 orientation transforms over all positive dimensions, VP8 lossy encoder qindex/bool-step/RIFF bounds, GIF87a/89a LZW/interlace/canvas-tile bounds, and BMP DIB/`INT32_MIN`-safe height/RLE/bitfield-mask disjointness and contiguity/channel-scaling bounds.
+  - **128** public (**234** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
+  - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence, packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity, VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4 orientation transforms over all positive dimensions, VP8 lossy encoder qindex/bool-step/RIFF bounds, GIF87a/89a LZW/interlace/canvas-tile bounds, BMP DIB/`INT32_MIN`-safe height/RLE/bitfield-mask disjointness and contiguity/channel-scaling bounds, and WebP RIFF/VP8X chunk/canvas/ANMF and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds (P1-P25).
   - Enforces zero extraction drift and strict 14-root decode-only import isolation via [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln).
 - **Fail-Closed Hostile-Input Defense:** Every container parser and codec enforces explicit input, dimension, pixel, byte, frame, and work budgets before allocating output rasters, rejecting decompression bombs, malformed EXIF offsets, and truncated streams deterministically.
 
