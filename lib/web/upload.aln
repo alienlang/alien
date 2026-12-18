@@ -699,30 +699,32 @@
            (tlen (len tail))
            (prev (multipartstream-cur-bytes st))
            (clen (len chunk)))
-      (if (fx> prev (fx- 67108864 clen))
-        (err-413 "multipart: buffered chunk exceeds 64 MiB string limit")
-        (let* ((new-total (fx+ (multipartstream-total-bytes st) clen))
-               (probe (if (fx= tlen 0) chunk (cat tail chunk)))
-               (hit (string-find probe "\r\n\r\n" 0))
-               (chunks1 (if (fx= clen 0) (multipartstream-cur-chunks st) (push-chunk (multipartstream-cur-chunks st) chunk)))
-               (new-bytes (fx+ prev clen)))
-          (cond
-            ((fx>= hit 0)
-             (let ((sep (fx+ (fx- prev tlen) hit)))
-               (if (fx> sep max-h)
-                 (err-413 "multipart: part headers exceed max-header-bytes")
-                 (let* ((full (bytes-concat (reverse chunks1)))
-                        (st1 (make-multipartstream cfg (multipartstream-boundary st) 1
-                               full 0 new-total (multipartstream-part-count st)
-                               "" "" "" nil 0 (multipartstream-parts st))))
-                   (stream-advance st1)))))
-            ((fx> new-bytes (fx+ max-h 3)) (err-413 "multipart: part headers exceed max-header-bytes"))
-            (t
-             (let* ((plen (len probe))
-                    (tail2 (if (fx> plen 3) (sub probe (fx- plen 3) plen) probe)))
-               (res/Ok (make-multipartstream cfg (multipartstream-boundary st) 1
-                         tail2 0 new-total (multipartstream-part-count st)
-                         "" "" "" chunks1 new-bytes (multipartstream-parts st))))))))))
+      (cond
+        ((fx> prev (fx- 67108864 clen)) (err-413 "multipart: buffered chunk exceeds 64 MiB string limit"))
+        (t
+         (let* ((new-total (fx+ (multipartstream-total-bytes st) clen))
+                (probe (if (fx= tlen 0) chunk (cat tail chunk)))
+                (hit (string-find probe "\r\n\r\n" 0))
+                (chunks1 (if (fx= clen 0) (multipartstream-cur-chunks st) (push-chunk (multipartstream-cur-chunks st) chunk)))
+                (new-bytes (fx+ prev clen)))
+           (cond
+             ((fx>= hit 0)
+              (let ((sep (fx+ (fx- prev tlen) hit)))
+                (cond
+                  ((fx> sep max-h) (err-413 "multipart: part headers exceed max-header-bytes"))
+                  (t
+                   (let* ((full (bytes-concat (reverse chunks1)))
+                          (st1 (make-multipartstream cfg (multipartstream-boundary st) 1
+                                 full 0 new-total (multipartstream-part-count st)
+                                 "" "" "" nil 0 (multipartstream-parts st))))
+                     (stream-advance st1))))))
+             ((fx> new-bytes (fx+ max-h 3)) (err-413 "multipart: part headers exceed max-header-bytes"))
+             (t
+              (let* ((plen (len probe))
+                     (tail2 (if (fx> plen 3) (sub probe (fx- plen 3) plen) probe)))
+                (res/Ok (make-multipartstream cfg (multipartstream-boundary st) 1
+                          tail2 0 new-total (multipartstream-part-count st)
+                          "" "" "" chunks1 new-bytes (multipartstream-parts st)))))))))))
 
   ;; Feed an arbitrary byte chunk into an active MultipartStream, failing closed on limit or syntax violations.
   (def multipart-stream-feed ((st MultipartStream) (chunk str)) -> (res/Result MultipartStream MultipartErr)
