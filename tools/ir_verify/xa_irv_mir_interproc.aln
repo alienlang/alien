@@ -2809,10 +2809,7 @@
 (def xav-a64-sa-stk-read (sp-sa (sp-unk i64) (lo i64) (w i64)) -> i64
   (if (null sp-sa)
     sp-unk
-    (let ((hi (fx+ lo w)))
-      (map-fold (lambda ((acc i64) (k i64) (v i64)) -> i64
-                  (if (and (fx< k hi) (fx> (fx+ k 8) lo)) (fxor acc v) acc))
-        sp-unk sp-sa))))
+    (xav-a64-sa-stk-probe sp-sa (fx- lo 7) (fx+ lo w) sp-unk)))
 
 ;; Union of all 12-bit provenances stored anywhere in `sp-sa` plus `sp-unk` (for unknown-offset `sp`/`spm` loads).
 (def xav-a64-sa-stk-all (sp-sa (sp-unk i64)) -> i64
