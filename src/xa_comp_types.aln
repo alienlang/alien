@@ -798,7 +798,7 @@
               (xa-typ-cont (xa-typ-quote-type (car args)) kstk state))
              ((equal hn "__xa_vec_lit")
               (xa-typ-cont (or (xa-typ-nullary-adt-literal args (nth 0 state) (nth 2 state)) "vec") kstk state))
-             ((or (equal hn "progn") (equal hn "with-arena"))
+             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "__xa_otel_end"))
               (if (null args)
                 (xa-typ-cont 0 kstk state)
                 (xa-typ-eval (xa-typ-last-expr args) env kstk state)))

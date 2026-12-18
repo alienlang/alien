@@ -19,6 +19,12 @@
             (args (cdr expr)))
        (if (null (symbolp hd))
          (xa-gtyp-eval hd env (cons (vec 0 "" expr nil args env) kstk) state dyn)
+         (if (equal (str hd) "__xa_otel_end")
+           (let ((seq (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
+             (cond
+               ((null seq) (xa-gtyp-cont nil env kstk state dyn))
+               ((null (cdr seq)) (xa-gtyp-eval (car seq) env kstk state dyn))
+               (t (xa-gtyp-eval (car seq) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr seq) env) t nil) kstk) state dyn))))
          (case hd
            (quote
             (let ((qr (xa-gtyp-quote-eval (car args) nil dyn)))
@@ -101,7 +107,7 @@
                 (xa-gtyp-eval (car args) env (cons (vec 1 "__err__" (cdr items) 'or) kstk) state dyn))))
            ((catch-return return-val)
             (xa-gtyp-eval-escape (str hd) args env kstk state dyn))
-           (else (xa-gtyp-eval-else-arm hd args expr env kstk state dyn))))))))
+           (else (xa-gtyp-eval-else-arm hd args expr env kstk state dyn)))))))))
 
 ;; `xa-gtyp-eval` symbol case helper: resolves a variable reference against the lexical env (instantiating a bound
 ;; generic type), returns `bool` for `t`, and otherwise looks up a function reference.
@@ -741,8 +747,10 @@
                    (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq args env exp rem) state dyn))
                  (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))))
               (else
-               (let ((ce (xa-gtyp-chk-else-arm hd args expr env exp rem state dyn)))
-                 (xa-gtyp-chk-loop (car ce) state (cdr ce)))))))))))
+               (if (equal (str hd) "__xa_otel_end")
+                 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) env exp rem) state dyn)
+                 (let ((ce (xa-gtyp-chk-else-arm hd args expr env exp rem state dyn)))
+                   (xa-gtyp-chk-loop (car ce) state (cdr ce))))))))))))
 
 ;; `chk-loop` `lambda` arm: binds the lambda's parameters against the expected function type `(fn ...)`, validates its
 ;; declared return and effect (`!e <= expected`), and queues the body under the expected return type.

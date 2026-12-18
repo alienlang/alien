@@ -1878,7 +1878,7 @@
                    (xa-gtyp-lam-eff-loop rem env state subst mask evs)
                    (xa-gtyp-lam-eff-loop (cons (cons (car args) shad) (xa-fncap-push-case (cdr args) shad rem)) env state subst mask evs)))
                 ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
-                     (equal hn "with-arena") (equal hn "catch-return") (equal hn "return-val") (equal hn "__xa_while"))
+                     (equal hn "with-arena") (equal hn "__xa_otel_end") (equal hn "catch-return") (equal hn "return-val") (equal hn "__xa_while"))
                  (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst mask evs))
                 ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
                  (xa-gtyp-lam-eff-loop (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) env state subst mask evs))

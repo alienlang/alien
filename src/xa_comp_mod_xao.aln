@@ -1894,7 +1894,7 @@
          (rt-irs (nth 0 rt-pl))
          (cmod1 (xa-be-a64-cmod-reset-code (nth 1 rt-pl)))
          (rt-code (reverse (xa-air-rt-pal-concat-rev rt-irs (xa-rev-prepend (xa-be-a64-trampoline-ir) nil))))
-         (bclo-refs (map-keys (xa-air-rt-bclo-table)))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) (xa-cmod-otel-p cmod1)))
          (extra-c (xa-be-a64-x86data-to-a64-loop
                     (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod1))
                                (xa-emit-data-strs (reverse (xa-cmod-xcmstrord cmod1)) cmod1 nil)))

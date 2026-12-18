@@ -2066,12 +2066,15 @@
          (own-base1 (if big-diet-p (xa-append-fast (xa-be-wasm-diet-compact-bigint-routines) own-base) own-base))
          (adapt-p (and emb-p (or (null wo) (null (get wo "gc-explicit")))))
          (max-b (if (or (null wo) (not (null (get wo "import-memory")))) 0 (let ((mp (get wo "max-pages"))) (fx* (if (null mp) (xa-be-wasm-max-pages) mp) 65536))))
-         (forms (xa-air-rt-full-merged-forms-for-lazy td))
+         (forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for-lazy td) (and (not (null cmod)) (xa-cmod-otel-p cmod))))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-be-wasm-intrinsic-sigs (xa-air-rt-default-sigs)) nil (map)))
          (st0 (list (nth 0 maps) (nth 1 maps) (nth 2 maps) (nth 4 maps) (map) (map))) (rt-full-set (nth 0 maps))
-         (base-roots (xa-append-fast '("rt_sb_stack_err" "rt_wasm_sys_mmap" "rt_wasm_sys_munmap" "rt_wasm_sys_write" "rt_wasm_sys_read"
+         (base-roots0 (xa-append-fast '("rt_sb_stack_err" "rt_wasm_sys_mmap" "rt_wasm_sys_munmap" "rt_wasm_sys_write" "rt_wasm_sys_read"
                                        "rt_wasm_sys_exit_group" "rt_wasm_sys_exit" "rt_wasm_sys_clock_gettime"
                                        "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh") roots))
+         (base-roots (if (and (not (null cmod)) (xa-cmod-otel-p cmod))
+                       (xa-append-fast '("rt_otel_unwind_to_depth" "rt_otel_wasm_act_bump" "rt_otel_wasm_restore_imp" "rt_otel_wasm_idle_exit") base-roots0)
+                       base-roots0))
          (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base1 base-roots td bclo-tbl compact-p o2-p (xa-be-wasm-eb-collect-forms forms (map)) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b))
          (caps (nth 0 fp)) (vis (nth 1 fp))
          (st (nth 2 fp))
