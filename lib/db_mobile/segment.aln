@@ -2,10 +2,10 @@
 ;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 6.5, 6.7, 6.8 and docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2,
 ;;; 5.2, 5.3, 12). Pure (--caps none --strict-types). Zero float parsing or printing; 100% tail-recursive.
 (module db_mobile.segment
-  (export ADMN-VERSION ADMN-SLOT-BYTES ADMN-HEADER-BYTES ADMN-TRAILER-BYTES ADMN-MAX-STRUCTS ADMN-MAX-SEGS
-    ADMN-MAX-LOGS ADMN-STRUCT-BYTES ADMN-SEG-BYTES ADMN-LOG-BYTES ADMN-FEAT-ADMS-V2
+  (export ADMN-VERSION ADMN-SLOT-BYTES ADMN-MAX-STRUCTS ADMN-MAX-SEGS
+    ADMN-MAX-LOGS ADMN-STRUCT-BYTES ADMN-SEG-BYTES ADMN-FEAT-ADMS-V2
     ADMS-VERSION ADMS-V2-VERSION ADMS-HEADER-BYTES ADMS-TRAILER-BYTES ADMS-MIN-BYTES ADMS-MAX-PAYLOAD-BYTES
-    ADMS-MAX-FILE-BYTES ADMS-V2-BLOCK-BYTES ADMS-V2-FOOTER-FIXED-BYTES ADMS-V2-MIN-BYTES ADMS-V2-MAX-FILE-BYTES
+    ADMS-MAX-FILE-BYTES ADMS-V2-BLOCK-BYTES ADMS-V2-MIN-BYTES ADMS-V2-MAX-FILE-BYTES
     DUR-MODE-NONE DUR-MODE-NORMAL DUR-MODE-FULL DUR-CLASS-NONE DUR-CLASS-TERM DUR-CLASS-POWER
     STRUCT-KIND-INDEX STRUCT-KIND-SEARCH STRUCT-KIND-VECTOR
     SEG-KIND-GENESIS SEG-KIND-ROWS SEG-KIND-REGISTERS SEG-KIND-SEARCH SEG-KIND-SEARCH-DEL SEG-KIND-VECTOR
@@ -17,9 +17,9 @@
     manifest-generation manifest-dur-mode manifest-dur-class manifest-heap-budget
     manifest-schema-fp manifest-schema-version manifest-cut-lsn manifest-durable-frontier manifest-active-log-seq
     manifest-structs manifest-segs manifest-logs
-    SlotHeader make-slotheader slotheader-generation slotheader-dur-mode slotheader-dur-class
+    SlotHeader slotheader-generation slotheader-dur-mode slotheader-dur-class
     slotheader-heap-budget
-    SlotPick make-slotpick slotpick-slot slotpick-manifest
+    SlotPick slotpick-slot slotpick-manifest
     SegHeader make-segheader segheader-kind segheader-schema-fp segheader-schema-version segheader-owner-id
     segheader-def-version segheader-cut-lsn segheader-payload-len segheader-checkpoint-id
     Segment make-segment segment-header segment-payload
@@ -47,14 +47,14 @@
   ;; Manifest format version and fixed sizes.
   (def ADMN-VERSION () -> i64 1)
   (def ADMN-SLOT-BYTES () -> i64 65536)
-  (def ADMN-HEADER-BYTES () -> i64 96)
-  (def ADMN-TRAILER-BYTES () -> i64 4)
+  (def- ADMN-HEADER-BYTES () -> i64 96)
+  (def- ADMN-TRAILER-BYTES () -> i64 4)
   (def ADMN-MAX-STRUCTS () -> i64 64)
   (def ADMN-MAX-SEGS () -> i64 448)
   (def ADMN-MAX-LOGS () -> i64 16)
   (def ADMN-STRUCT-BYTES () -> i64 12)
   (def ADMN-SEG-BYTES () -> i64 72)
-  (def ADMN-LOG-BYTES () -> i64 64)
+  (def- ADMN-LOG-BYTES () -> i64 64)
 
   ;; Manifest feature flag bit 0 (ADMN header offset 18..20): set iff any listed segment is ADMS v2.
   (def ADMN-FEAT-ADMS-V2 () -> i64 1)
@@ -68,7 +68,7 @@
   (def ADMS-MAX-PAYLOAD-BYTES () -> i64 67108864)
   (def ADMS-MAX-FILE-BYTES () -> i64 67108948)
   (def ADMS-V2-BLOCK-BYTES () -> i64 65536)
-  (def ADMS-V2-FOOTER-FIXED-BYTES () -> i64 20)
+  (def- ADMS-V2-FOOTER-FIXED-BYTES () -> i64 20)
   (def ADMS-V2-MIN-BYTES () -> i64 100)
   (def ADMS-V2-MAX-FILE-BYTES () -> i64 67113060)
 
@@ -261,32 +261,16 @@
       ((fx= (at raw i) 0) (all-zero-p raw (fx+ i 1) end))
       (t nil)))
 
-  ;; Lexicographic comparison of equal-length ASCII decimal strings raw[i..i+19) <= "1152921504606846975" (DB-U60-MAX).
-  (def- dec19-le-u60-p ((s str) (i i64) (off i64)) -> bool
-    (let ((lim "1152921504606846975"))
-      (if (fx>= off 19)
-        t
-        (let ((a (at s (fx+ i off)))
-              (b (at lim off)))
-          (cond
-            ((fx< a b) t)
-            ((fx> a b) nil)
-            (t (dec19-le-u60-p s i (fx+ off 1))))))))
+  ;; Shared non-acyclic SegErr Result builder (constant tag avoids reloading raw root at every error site).
+  (def- (seg-err a) ((e SegErr)) -> (res/Result a SegErr) (sl/dbm-err e ""))
 
   ;; True iff raw[i..end) is a canonical non-negative ASCII decimal integer representable in u60 (<= DB-U60-MAX).
   (def- canon-u60-p ((s str) (i i64) (end i64) (allow-zero bool)) -> bool
     (let ((n (fx- end i)))
       (cond
         ((or (fx<= n 0) (fx> n 19)) nil)
-        ((fx= n 1) (let ((b (at s i))) (and (fx>= b (if allow-zero 48 49)) (fx<= b 57))))
-        ((or (fx< (at s i) 49) (fx> (at s i) 57)) nil)
-        ((not (digits-only-p s (fx+ i 1) end)) nil)
-        ((fx= n 19) (dec19-le-u60-p s i 0))
-        (t t))))
-
-  ;; True iff every byte of s[i..end) is an ASCII digit.
-  (def- digits-only-p ((s str) (i i64) (end i64)) -> bool
-    (or (fx>= i end) (and (fx>= (at s i) 48) (fx<= (at s i) 57) (digits-only-p s (fx+ i 1) end))))
+        ((and allow-zero (fx= n 1) (fx= (at s i) 48)) t)
+        (t (and (fx>= (at s i) 49) (fx<= (at s i) 57) (fx>= (dec-u60 s i end 0) 0))))))
 
   ;; Index of first '-' in s[i..end), or -1.
   (def- find-dash ((s str) (i i64) (end i64)) -> i64
@@ -318,13 +302,9 @@
   ;; True iff name is the exact S1 log filename `log-<seq>.adml` (<= 30 bytes, seq >= 1), zero-alloc and L1-safe.
   (def log-filename-valid-p ((seq i64) (name str)) -> bool
     (let ((n (len name)))
-      (and (fx>= seq 1)
-           (fx>= n 10)
-           (fx<= n 30)
-           (string-eq-at name 0 "log-")
-           (string-eq-at name (fx- n 5) ".adml")
-           (fx> (at name 4) 48)
-           (fx= (dec-u60 name 4 (fx- n 5) 0) seq))))
+      (and (fx>= seq 1) (fx>= n 10) (fx<= n 30)
+           (string-eq-at name 0 "log-") (string-eq-at name (fx- n 5) ".adml")
+           (fx> (at name 4) 48) (fx= (dec-u60 name 4 (fx- n 5) 0) seq))))
 
   ;; True iff kind requires a non-zero owner-struct-id and def-version (search, search-del, vector).
   (def- seg-owned-kind-p ((kind i64)) -> bool
@@ -337,13 +317,7 @@
   ;; Shared structural validity predicate (storage design section 3.2 and parent sections 6.5, 6.7):
   ;; exact 64 KiB length, ADMN magic, version 1, generation >= 1, valid mode/class at offsets 16..17, valid CRC32C.
   (def admn-structurally-valid-p ((slot str)) -> bool
-    (and (fx= (len slot) (ADMN-SLOT-BYTES))
-         (string-eq-at slot 0 "ADMN")
-         (fx= (bytes-u32-at slot 4) (ADMN-VERSION))
-         (fx>= (read-u60 slot 8) 1)
-         (durability-valid-p (at slot 16) (at slot 17))
-         (fx= (bytes-crc32c slot 0 (fx- (ADMN-SLOT-BYTES) 4))
-              (bytes-u32-at slot (fx- (ADMN-SLOT-BYTES) 4)))))
+    (res/ok-p (admn-slot-header slot)))
 
   ;; Zero-copy extraction of SlotHeader from raw[base .. base + 65536) (verifies magic, version, CRC32C, gen & mode).
   (def- admn-slot-header-at ((raw str) (base i64)) -> (res/Result SlotHeader SegErr)
@@ -375,8 +349,7 @@
     (and (not (null xs)) (or (fx= x (car xs)) (i64-mem-p x (cdr xs)))))
 
   ;; True iff s is in xs.
-  (def- str-mem-p ((s str) (xs (list str))) -> bool
-    (and (not (null xs)) (or (equal s (car xs)) (str-mem-p s (cdr xs)))))
+  (def- str-mem-p ((s str) (xs (list str))) -> bool (sl/dbm-str-mem-p s xs))
 
   ;; Validate local structure entries for encoding or decoding (unique positive IDs, def-version >= 1, kind 1..3).
   (def- check-structs ((xs (list StructEntry)) (seen (list i64))) -> (? SegErr)
@@ -412,12 +385,13 @@
              (v2-rows (and (not (fx= (fxand feat-flags (ADMN-FEAT-ADMS-V2)) 0)) (fx= k (SEG-KIND-ROWS))))
              (max-seg-len (if v2-rows (ADMS-V2-MAX-FILE-BYTES) (ADMS-MAX-FILE-BYTES))))
         (cond
-          ((not (seg-filename-valid-p k nm)) (SegBadSeg))
-          ((or (fx< ln (ADMS-MIN-BYTES)) (fx> ln max-seg-len)) (SegBadSeg))
-          ((or (fx< crc 0) (fx> crc 4294967295)) (SegBadSeg))
-          ((or (not (u60-valid-p cut)) (fx> cut manifest-cut)) (SegBadSeg))
-          ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SegBadSeg))
-          ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SegBadSeg))
+          ((or (not (seg-filename-valid-p k nm))
+               (fx< ln (ADMS-MIN-BYTES)) (fx> ln max-seg-len)
+               (fx< crc 0) (fx> crc 4294967295)
+               (not (u60-valid-p cut)) (fx> cut manifest-cut)
+               (and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295)))
+               (and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))))
+           (SegBadSeg))
           ((str-mem-p nm seen) (SegDupEntry))
           (t (check-segs (cdr xs) manifest-cut feat-flags (cons nm seen)
                          (or has-gen (fx= k (SEG-KIND-GENESIS)))
@@ -428,23 +402,16 @@
   (def- check-logs ((xs (list LogEntry)) (active-seq i64) (prev-seq i64) (prev-fl i64) (prev-re i64)) -> (? SegErr)
     (if (null xs)
       (SegActiveLogMissing)
-      (let* ((e (car xs))
-             (sq (logentry-seq e))
-             (nm (logentry-name e))
-             (salt (logentry-salt e))
-             (fl (logentry-first-lsn e))
-             (re (logentry-replay-end-lsn e))
-             (last? (null (cdr xs))))
+      (let* ((e (car xs)) (sq (logentry-seq e)) (nm (logentry-name e)) (salt (logentry-salt e))
+             (fl (logentry-first-lsn e)) (re (logentry-replay-end-lsn e)) (last? (null (cdr xs))))
         (cond
           ((or (fx< sq 1) (not (u60-valid-p sq))) (SegBadLog))
           ((fx<= sq prev-seq) (SegDupEntry))
-          ((not (log-filename-valid-p sq nm)) (SegBadLog))
-          ((not (fx= (len salt) 8)) (SegBadLog))
-          ((or (fx< fl 1) (not (u60-valid-p fl))) (SegBadLog))
-          ((and (fx> prev-seq 0)
-                (or (fx< fl prev-fl) (and (fx> prev-re 0) (not (fx= prev-re (fx- fl 1))))))
+          ((or (not (log-filename-valid-p sq nm)) (not (fx= (len salt) 8))
+               (fx< fl 1) (not (u60-valid-p fl))
+               (and (fx> prev-seq 0) (or (fx< fl prev-fl) (and (fx> prev-re 0) (not (fx= prev-re (fx- fl 1))))))
+               (fx< re 0) (not (u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1))))
            (SegBadLog))
-          ((or (fx< re 0) (not (u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1)))) (SegBadLog))
           ((and last? (not (fx= sq active-seq))) (SegActiveLogMissing))
           ((and last? (not (fx= re 0))) (SegBadLog))
           ((and (not last?) (fx= sq active-seq)) (SegActiveLogMissing))
@@ -453,28 +420,18 @@
 
   ;; Validate a complete Manifest before encoding or after decoding.
   (def- validate-manifest ((m Manifest)) -> (? SegErr)
-    (let ((gen (manifest-generation m))
-          (mode (manifest-dur-mode m))
-          (cls (manifest-dur-class m))
-          (bud (manifest-heap-budget m))
-          (fp (manifest-schema-fp m))
-          (sv (manifest-schema-version m))
-          (cut (manifest-cut-lsn m))
-          (fr (manifest-durable-frontier m))
-          (aseq (manifest-active-log-seq m))
-          (ff (manifest-feat-flags m))
-          (ns (len (manifest-structs m)))
-          (ng (len (manifest-segs m)))
-          (nl (len (manifest-logs m))))
+    (let ((gen (manifest-generation m)) (bud (manifest-heap-budget m)) (sv (manifest-schema-version m))
+          (cut (manifest-cut-lsn m)) (fr (manifest-durable-frontier m)) (aseq (manifest-active-log-seq m))
+          (ff (manifest-feat-flags m)) (ns (len (manifest-structs m)))
+          (ng (len (manifest-segs m))) (nl (len (manifest-logs m))))
       (cond
         ((or (fx< ff 0) (fx> ff (ADMN-FEAT-ADMS-V2))) (SegBadPadding))
         ((or (fx< gen 1) (not (u60-valid-p gen))) (SegBadHeader))
-        ((not (durability-valid-p mode cls)) (SegBadDurability))
-        ((or (fx< bud 1) (not (u60-valid-p bud))) (SegBadHeader))
-        ((not (fx= (len fp) 32)) (SegBadHeader))
-        ((or (fx< sv 1) (fx> sv 4294967295)) (SegBadHeader))
-        ((or (not (u60-valid-p cut)) (not (u60-valid-p fr)) (fx< fr cut)) (SegBadHeader))
-        ((or (fx< aseq 1) (not (u60-valid-p aseq))) (SegBadHeader))
+        ((not (durability-valid-p (manifest-dur-mode m) (manifest-dur-class m))) (SegBadDurability))
+        ((or (fx< bud 1) (not (u60-valid-p bud)) (not (fx= (len (manifest-schema-fp m)) 32))
+             (fx< sv 1) (fx> sv 4294967295) (not (u60-valid-p cut)) (not (u60-valid-p fr))
+             (fx< fr cut) (fx< aseq 1) (not (u60-valid-p aseq)))
+         (SegBadHeader))
         ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
          (SegBadCounts))
         (t (let ((e1 (check-structs (manifest-structs m) nil)))
@@ -566,8 +523,8 @@
       (let ((id (bytes-u32-at raw off)) (dv (bytes-u32-at raw (fx+ off 4)))
             (k (at raw (fx+ off 8))) (av (at raw (fx+ off 9))) (pad (read-u16 raw (fx+ off 10))))
         (cond
-          ((not (fx= pad 0)) (sl/dbm-err (SegBadPadding) raw))
-          ((and (not (fx= av 0)) (not (fx= av 1))) (sl/dbm-err (SegBadStruct) raw))
+          ((not (fx= pad 0)) (seg-err (SegBadPadding)))
+          ((fx> av 1) (seg-err (SegBadStruct)))
           (t (dec-structs raw (fx+ off (ADMN-STRUCT-BYTES)) (fx- n 1)
                           (cons (make-structentry id dv k (fx= av 1)) acc)))))))
 
@@ -581,10 +538,10 @@
             (oid (bytes-u32-at raw (fx+ off 64))) (dv (bytes-u32-at raw (fx+ off 68))))
         (cond
           ((or (not (all-zero-p raw (fx+ off 1) (fx+ off 4))) (not (fx= pad2 0)) (not (fx= pad3 0)))
-           (sl/dbm-err (SegBadPadding) raw))
-          ((or (fx< nlen 1) (fx> nlen 32)) (sl/dbm-err (SegBadSeg) raw))
-          ((not (all-zero-p raw (fx+ (fx+ off 6) nlen) (fx+ off 38))) (sl/dbm-err (SegBadPadding) raw))
-          ((or (fx< ln 0) (fx< cut 0)) (sl/dbm-err (SegBadSeg) raw))
+           (seg-err (SegBadPadding)))
+          ((or (fx< nlen 1) (fx> nlen 32)) (seg-err (SegBadSeg)))
+          ((not (all-zero-p raw (fx+ (fx+ off 6) nlen) (fx+ off 38))) (seg-err (SegBadPadding)))
+          ((or (fx< ln 0) (fx< cut 0)) (seg-err (SegBadSeg)))
           (t (dec-segs raw (fx+ off (ADMN-SEG-BYTES)) (fx- n 1)
                        (cons (make-segentry k (sub raw (fx+ off 6) (fx+ (fx+ off 6) nlen)) ln crc cut oid dv)
                              acc)))))))
@@ -597,8 +554,8 @@
             (fl (read-u60 raw (fx+ off 16))) (re (read-u60 raw (fx+ off 24)))
             (nlen (read-u16 raw (fx+ off 32))))
         (cond
-          ((or (fx< sq 1) (fx< fl 1) (fx< re 0) (fx< nlen 1) (fx> nlen 30)) (sl/dbm-err (SegBadLog) raw))
-          ((not (all-zero-p raw (fx+ (fx+ off 34) nlen) (fx+ off 64))) (sl/dbm-err (SegBadPadding) raw))
+          ((or (fx< sq 1) (fx< fl 1) (fx< re 0) (fx< nlen 1) (fx> nlen 30)) (seg-err (SegBadLog)))
+          ((not (all-zero-p raw (fx+ (fx+ off 34) nlen) (fx+ off 64))) (seg-err (SegBadPadding)))
           (t (dec-logs raw (fx+ off (ADMN-LOG-BYTES)) (fx- n 1)
                        (cons (make-logentry sq (sub raw (fx+ off 34) (fx+ (fx+ off 34) nlen)) salt fl re)
                              acc)))))))
@@ -608,7 +565,7 @@
     (if (fx< (len raw) 0)
       (admn-decode-at raw base)
       (match (admn-slot-header-at raw base)
-        ((res/Err e) (sl/dbm-err e raw))
+        ((res/Err e) (seg-err e))
         ((res/Ok hdr)
          (let ((r1 (read-u16 raw (fx+ base 18))) (r2 (read-u16 raw (fx+ base 94)))
                (fp (sub raw (fx+ base 28) (fx+ base 60))) (sv (bytes-u32-at raw (fx+ base 60)))
@@ -617,30 +574,30 @@
                (ng (read-u16 raw (fx+ base 90))) (nl (read-u16 raw (fx+ base 92))))
            (cond
              ((or (and (not (fx= r1 0)) (not (fx= r1 (ADMN-FEAT-ADMS-V2)))) (not (fx= r2 0)))
-              (sl/dbm-err (SegBadPadding) raw))
+              (seg-err (SegBadPadding)))
              ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
-              (sl/dbm-err (SegBadCounts) raw))
+              (seg-err (SegBadCounts)))
              ((or (fx< (slotheader-heap-budget hdr) 1) (fx< sv 1) (fx< cut 0) (fx< fr cut) (fx< aseq 1))
-              (sl/dbm-err (SegBadHeader) raw))
+              (seg-err (SegBadHeader)))
              (t (let* ((off-segs (fx+ (fx+ base (ADMN-HEADER-BYTES)) (fx* ns (ADMN-STRUCT-BYTES))))
                        (off-logs (fx+ off-segs (fx* ng (ADMN-SEG-BYTES))))
                        (off-pad (fx+ off-logs (fx* nl (ADMN-LOG-BYTES)))))
                   (if (not (all-zero-p raw off-pad (fx+ base (fx- (ADMN-SLOT-BYTES) 4))))
-                    (sl/dbm-err (SegBadPadding) raw)
+                    (seg-err (SegBadPadding))
                     (match (dec-structs raw (fx+ base (ADMN-HEADER-BYTES)) ns nil)
-                      ((res/Err e) (sl/dbm-err e raw))
+                      ((res/Err e) (seg-err e))
                       ((res/Ok structs)
                        (match (dec-segs raw off-segs ng nil)
-                         ((res/Err e) (sl/dbm-err e raw))
+                         ((res/Err e) (seg-err e))
                          ((res/Ok segs)
                           (match (dec-logs raw off-logs nl nil)
-                            ((res/Err e) (sl/dbm-err e raw))
+                            ((res/Err e) (seg-err e))
                             ((res/Ok logs)
                              (let* ((m (make-manifest-feat (slotheader-generation hdr) (slotheader-dur-mode hdr)
                                                            (slotheader-dur-class hdr) (slotheader-heap-budget hdr) fp sv
                                                            cut fr aseq structs segs logs r1))
                                     (verr (validate-manifest m)))
-                               (if (not (null verr)) (sl/dbm-err verr raw) (res/Ok m))))))))))))))))))
+                               (if (not (null verr)) (seg-err verr) (res/Ok m))))))))))))))))))
 
   ;; Decode and fully validate a 64 KiB ADMN v1 manifest slot.
   (def admn-decode ((slot str)) -> (res/Result Manifest SegErr)
@@ -660,21 +617,18 @@
           (v1 (admn-structurally-valid-p slot1)))
       (cond
         ((and (not v0) (not v1)) (res/Err (SegNoValidSlot)))
-        ((and v0 (admn-slot-sealed-p slot0)) (res/Err (SegBadPadding)))
-        ((and v1 (admn-slot-sealed-p slot1)) (res/Err (SegBadPadding)))
-        ((and v0 (not v1))
-         (match (admn-decode slot0) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 0 m)))))
-        ((and (not v0) v1)
-         (match (admn-decode slot1) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 1 m)))))
-        (t (let ((g0 (read-u60 slot0 8))
-                 (g1 (read-u60 slot1 8)))
-             (cond
-               ((fx> g0 g1)
-                (match (admn-decode slot0) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 0 m)))))
-               ((fx> g1 g0)
-                (match (admn-decode slot1) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 1 m)))))
-               ((not (equal slot0 slot1)) (res/Err (SegSlotConflict)))
-               (t (match (admn-decode slot0) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 0 m)))))))))))
+        ((or (and v0 (admn-slot-sealed-p slot0)) (and v1 (admn-slot-sealed-p slot1))) (res/Err (SegBadPadding)))
+        (t
+         (let ((pick (cond
+                       ((not v1) 0)
+                       ((not v0) 1)
+                       (t (let ((g0 (read-u60 slot0 8)) (g1 (read-u60 slot1 8)))
+                            (cond ((fx> g0 g1) 0) ((fx> g1 g0) 1) ((equal slot0 slot1) 0) (t -1)))))))
+           (if (fx< pick 0)
+             (res/Err (SegSlotConflict))
+             (match (admn-decode (if (fx= pick 0) slot0 slot1))
+               ((res/Err e) (res/Err e))
+               ((res/Ok m) (res/Ok (make-slotpick pick m))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADMS v1 Segment Envelope (80-byte header + payload + 4-byte CRC32C)
@@ -682,25 +636,18 @@
 
   ;; Validate a SegHeader before encoding or after decoding.
   (def- validate-seg-header ((h SegHeader)) -> (? SegErr)
-    (let* ((k (segheader-kind h))
-          (fp (segheader-schema-fp h))
-          (sv (segheader-schema-version h))
-          (oid (segheader-owner-id h))
-          (dv (segheader-def-version h))
-          (cut (segheader-cut-lsn h))
-          (plen (segheader-payload-len h))
-          (cid (segheader-checkpoint-id h))
-          (owned (seg-owned-kind-p k)))
+    (let* ((k (segheader-kind h)) (sv (segheader-schema-version h)) (oid (segheader-owner-id h))
+           (dv (segheader-def-version h)) (plen (segheader-payload-len h)) (cid (segheader-checkpoint-id h))
+           (owned (seg-owned-kind-p k)))
       (cond
-        ((or (fx< k 1) (fx> k 6)) (SegBadHeader))
-        ((not (fx= (len fp) 32)) (SegBadHeader))
-        ((or (fx< sv 1) (fx> sv 4294967295)) (SegBadHeader))
-        ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SegBadHeader))
-        ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SegBadHeader))
-        ((or (not (u60-valid-p cut)) (not (u60-valid-p cid))) (SegBadHeader))
-        ((and (fx= k (SEG-KIND-GENESIS)) (not (fx= cid 0))) (SegBadHeader))
-        ((and (not (fx= k (SEG-KIND-GENESIS))) (fx< cid 1)) (SegBadHeader))
-        ((fx< plen 0) (SegBadHeader))
+        ((or (fx< k 1) (fx> k 6) (not (fx= (len (segheader-schema-fp h)) 32))
+             (fx< sv 1) (fx> sv 4294967295)
+             (and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295)))
+             (and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0))))
+             (not (u60-valid-p (segheader-cut-lsn h))) (not (u60-valid-p cid))
+             (if (fx= k (SEG-KIND-GENESIS)) (not (fx= cid 0)) (fx< cid 1))
+             (fx< plen 0))
+         (SegBadHeader))
         ((fx> plen (ADMS-MAX-PAYLOAD-BYTES)) (SegPayloadTooLarge))
         (t nil))))
 

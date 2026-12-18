@@ -1,14 +1,21 @@
 ;;; AlienDB Mobile `core` profile entry module for wasm32 (--lib --wasm-strip --wasm-no-eh --wasm-compact).
 ;;; Links strictly core modules (zero search or vector code) and exports the section 5.4 ABI over the FFI state slot.
+(import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
 (import db_mobile.step_core :as core)
 (import db_mobile.ffi_lib :as fl)
 
-;; Step callback bridging CoreState to core-step-raw-budget with wasm32 total-cap enforcement.
+;; Step callback bridging CoreState to admq-decode + core-step-msg with wasm32 total-cap enforcement
+;; (preserves the quarantined local OP-WRITE shortcut while omitting the heavy zero-Mv bypass decoders on wasm32).
 (def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
-  (let* ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP)))
-         (out (core/core-step-raw-budget st raw bud)))
+  (let* ((out (if (core/core-quarantined-write-p st raw)
+                (ss/core-fail-code (ss/core-state-clear-step-meta st) (sc/STATUS-CORRUPT))
+                (let ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP))))
+                  (match (pr/admq-decode raw bud)
+                    ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
+                    ((res/Ok msg) (core/core-step-msg st msg)))))))
     (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
 
 ;; Return the compiled profile level (1 = core).

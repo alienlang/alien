@@ -6,16 +6,15 @@
 ;;; active checkpoint continuation or abandonment followed by a fresh net-gain checkpoint); preserves staged-frame
 ;;; accounting across log rotation; and enforces normal-mode loss-window and flush-barrier ordering.
 (module db_mobile.admit
-  (export ADMIT-MAX-FRAME-BYTES ADMIT-MAX-STAGED-TXNS ADMIT-MAX-STAGED-BYTES ADMIT-NORMAL-MAX-FRAME
-    ADMIT-NORMAL-WINDOW-BYTES ADMIT-NORMAL-WINDOW-TXNS ADMIT-LOG-ROTATE-BYTES ADMIT-LOG-HARD-BYTES
-    ADMIT-MAX-OP-LOGS ADMIT-MAX-TOTAL-LOGS ADMIT-MAX-SEGS ADMIT-MAX-TABLE-ROWS ADMIT-SEARCH-DELTA-DOCS
-    ADMIT-SEARCH-DELTA-BYTES ADMIT-ROTATION-OVERHEAD ADMIT-MANIFEST-SLOT-BYTES
+  (export ADMIT-MAX-FRAME-BYTES
+    ADMIT-MAX-OP-LOGS ADMIT-MAX-TOTAL-LOGS ADMIT-MAX-SEGS
+    ADMIT-ROTATION-OVERHEAD ADMIT-MANIFEST-SLOT-BYTES
     AdmitErr AdmitPersistBacklog AdmitMaintenanceRequired AdmitStorageFull AdmitCapacityExceeded AdmitBadInput
     admit-err-msg admit-err-code
-    StorageLedger make-storageledger storageledger-staged-unappended storageledger-writes-in-flight
+    StorageLedger make-storageledger storageledger-staged-unappended
     storageledger-ckpt-in-flight storageledger-abandoned-in-flight storageledger-ckpt-active
-    storageledger-ckpt-unwritten storageledger-ckpt-written-partial storageledger-max-recoverable-ckpt
-    storageledger-active-log-bytes storageledger-listed-logs storageledger-listed-segs
+    storageledger-ckpt-written-partial storageledger-max-recoverable-ckpt
+    storageledger-active-log-bytes storageledger-listed-logs
     storageledger-known-obsolete-bytes storageledger-has-more-obsolete storageledger-reclaimable-log-bytes
     storageledger-replaceable-seg-bytes storage-ledger-empty
     HeapLedger make-heapledger heapledger-budget heapledger-gc-headroom heapledger-live-bytes
@@ -40,27 +39,27 @@
   (def ADMIT-MAX-FRAME-BYTES () -> i64 3670016)
 
   ;; Staging queue limits beyond one transaction (section 6.4).
-  (def ADMIT-MAX-STAGED-TXNS () -> i64 64)
-  (def ADMIT-MAX-STAGED-BYTES () -> i64 4194304)
+  (def- ADMIT-MAX-STAGED-TXNS () -> i64 64)
+  (def- ADMIT-MAX-STAGED-BYTES () -> i64 4194304)
 
   ;; Normal-mode publish-before-flush limits (section 6.4).
-  (def ADMIT-NORMAL-MAX-FRAME () -> i64 262144)
-  (def ADMIT-NORMAL-WINDOW-BYTES () -> i64 1048576)
-  (def ADMIT-NORMAL-WINDOW-TXNS () -> i64 256)
+  (def- ADMIT-NORMAL-MAX-FRAME () -> i64 262144)
+  (def- ADMIT-NORMAL-WINDOW-BYTES () -> i64 1048576)
+  (def- ADMIT-NORMAL-WINDOW-TXNS () -> i64 256)
 
   ;; Log rotation target (8 MiB), hard active-log cap (16 MiB), and operating/total log counts (section 6.6).
-  (def ADMIT-LOG-ROTATE-BYTES () -> i64 8388608)
-  (def ADMIT-LOG-HARD-BYTES () -> i64 16777216)
+  (def- ADMIT-LOG-ROTATE-BYTES () -> i64 8388608)
+  (def- ADMIT-LOG-HARD-BYTES () -> i64 16777216)
   (def ADMIT-MAX-OP-LOGS () -> i64 12)
   (def ADMIT-MAX-TOTAL-LOGS () -> i64 16)
   (def ADMIT-MAX-SEGS () -> i64 448)
 
   ;; Maximum rows per table (2^31 - 1, sections 6.1 and 6.11).
-  (def ADMIT-MAX-TABLE-ROWS () -> i64 2147483647)
+  (def- ADMIT-MAX-TABLE-ROWS () -> i64 2147483647)
 
   ;; Search delta fixed thresholds (sections 6.11 and 7.5).
-  (def ADMIT-SEARCH-DELTA-DOCS () -> i64 4096)
-  (def ADMIT-SEARCH-DELTA-BYTES () -> i64 4194304)
+  (def- ADMIT-SEARCH-DELTA-DOCS () -> i64 4096)
+  (def- ADMIT-SEARCH-DELTA-BYTES () -> i64 4194304)
 
   ;; Conservative storage overhead reserved for one log rotation (64 KiB manifest slot + 4 KiB log header).
   (def ADMIT-MANIFEST-SLOT-BYTES () -> i64 65536)
@@ -359,8 +358,7 @@
            (res/Err (AdmitStorageFull)))
           (t (res/Ok (fx- avail (storageledger-ckpt-unwritten sl))))))))
 
-  ;; Ledger transition: stage a frame (adds to staged-unappended and active-log-bytes; raises max-recoverable-ckpt
-  ;; if resulting-ckpt-bytes is larger; never lowers max-recoverable-ckpt until durable frontier advances).
+  ;; Ledger transition: stage a frame (adds to staged-unappended and active-log-bytes).
   (def ledger-stage-frame ((sl StorageLedger) (frame-bytes i64) (resulting-ckpt-bytes i64))
       -> (res/Result StorageLedger AdmitErr)
     (if (or (not (storage-ledger-valid-p sl)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES))
@@ -370,13 +368,13 @@
             (al (add-u60 (storageledger-active-log-bytes sl) frame-bytes)))
         (if (or (fx< su 0) (fx< al 0))
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger su (storageledger-writes-in-flight sl) (storageledger-ckpt-in-flight sl)
-                                      (storageledger-abandoned-in-flight sl) (storageledger-ckpt-active sl)
-                                      (storageledger-ckpt-unwritten sl) (storageledger-ckpt-written-partial sl)
-                                      (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes)
-                                      al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
-                                      (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (sl-upd-lay (sl-upd-ckpt sl su (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                                           (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                           (storageledger-ckpt-written-partial sl)
+                                           (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes))
+                              al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
+                              (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                              (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
 
   ;; Ledger transition: staged frame bytes finished appending on disk (removes from staged-unappended; disk free-bytes
   ;; now reflects them directly).

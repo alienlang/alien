@@ -10,13 +10,13 @@
     R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped
     r2extstate-chunk-name r2extstate-chunk-parts r2extstate-chunk-bytes
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
-    r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped r2extstate-ckpt-rebased-snap
-    r2extstate-owner-id r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
+    r2extstate-ckpt-rebased-snap
+    r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
     r2extstate-corrupt-segs r2extstate-loaded-seg-vers
-    r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-loaded-seg-vers
+    r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-chunk r2-with-loaded-seg-vers
     r2-with-vcache r2-start-ckpt r2-attach-ckpt
     r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
-    CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
+    CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
     corestate-require-writable corestate-read-only-req corestate-dur-degraded corestate-open-free-bytes
@@ -30,14 +30,15 @@
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
     core-state-with-ready-step core-state-with-pending-flush core-state-with-r2 core-state-commit-vcache
-    cs-make-open core-state-with-inspect core-state-with-load
+    cs-make-open cs-finish-open core-state-with-inspect core-state-with-load
     core-state-quarantined-p core-state-table-quarantined-p core-state-live-seg-ids
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
-    patch-manifest-structs patch-manifest-ckpt core-make-out core-fail-out core-eng-fail core-ok-out)
+    patch-manifest-structs patch-manifest-ckpt core-make-out core-fail-out core-fail-code core-eng-fail core-ok-out)
 
   (import result :as res)
+  (import db_mobile.scalar :as sl)
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
@@ -124,6 +125,12 @@
                        (r2extstate-ckpt-attached-ext r2) (r2extstate-ckpt-attached-mapped r2)
                        (r2extstate-ckpt-rebased-snap r2) (r2extstate-owner-id r2) (r2extstate-open-verify r2)
                        sf vc cs sv)))
+
+  ;; Update in-flight chunk load fields on R2ExtState while preserving all other ADMS v2 state.
+  (def r2-with-chunk ((r2 R2ExtState) (cn str) (cp (list str)) (cb i64)) -> R2ExtState
+    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) cn cp cb (r2extstate-open-search-defs r2)
+                 (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
+                 (r2extstate-loaded-seg-vers r2)))
 
   ;; Record host-mapped flag for loaded segment nm while preserving all ADMS v2 state.
   (def r2-with-loaded-mapped ((r2 R2ExtState) (nm str) (hm bool)) -> R2ExtState
@@ -334,6 +341,16 @@
       (make-corestate (corestate-profile st) hid ph eng (corestate-live st) rep srep (corestate-sync-mgr st)
                       0 0 sl m0 req-w ro deg free-b gch mseq mcid hmo obs rem smap lmap lbytes verif
                       cut-tbls ogen structs rseg nil (map) subs (corestate-decode-budget st) 0 nil nil r2)))
+
+  ;; Compact open-completion CoreState builder sharing 17 unchanged fields across handle-open-end/finish-ro-open/manifest-report.
+  (def (cs-finish-open r m) ((st (CoreState r m)) (ph i64) (eng en/Engine) (rep r) (sl i64) (m0 (? sg/Manifest))
+                             (req-w bool) (ro bool) (deg bool) (mseq i64) (hmo bool) (obs (list str))
+                             (ogen i64) (subs (map i64 pr/Mv))) -> (CoreState r m)
+    (cs-make-open st (fx+ (corestate-handle-id st) 0) ph eng rep rep sl m0 req-w ro deg
+                  (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
+                  mseq (fx+ (corestate-max-seen-ckpt-id st) 0) hmo obs nil (map) (map) 0 nil (map) ogen
+                  (corestate-active-structs st) (corestate-active-reg-seg st) subs
+                  (r2-finish-open-clear (corestate-r2 st) (en/engine-vcache eng))))
 
   ;; Consolidated OP-INSPECT CoreState transition.
   (def (core-state-with-inspect r m) ((st (CoreState r m)) (ph i64) (mseq i64) (mcid i64) (hmo bool)
@@ -561,11 +578,12 @@
       (t (core-segs-supported-p profile (cdr xs)))))
 
   ;; Drop any existing SEG-KIND-REGISTERS entry from segs (so patch-manifest-ckpt never duplicates register segs).
-  (def- drop-reg-segs ((segs (list sg/SegEntry)) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+  (def- drop-reg-segs ((segs (list sg/SegEntry)) (acc (list sg/SegEntry)) (tail (list sg/SegEntry)))
+      -> (list sg/SegEntry)
     (cond
-      ((null segs) (reverse acc))
-      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (drop-reg-segs (cdr segs) acc))
-      (t (drop-reg-segs (cdr segs) (cons (car segs) acc)))))
+      ((null segs) (sl/dbm-rev-append acc tail))
+      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (drop-reg-segs (cdr segs) acc tail))
+      (t (drop-reg-segs (cdr segs) (cons (car segs) acc) tail))))
 
   ;; Rewrite an encoded ADMN v1 manifest slot to carry structs (and optional register SegEntry) with valid CRC32C.
   (def patch-manifest-ckpt ((mb str) (structs (list sg/StructEntry)) (extra-seg (? sg/SegEntry)))
@@ -577,7 +595,7 @@
         ((res/Ok m)
          (let* ((segs (if (null extra-seg)
                         (sg/manifest-segs m)
-                        (append (drop-reg-segs (sg/manifest-segs m) nil) (list extra-seg))))
+                        (drop-reg-segs (sg/manifest-segs m) nil (list extra-seg))))
                 (m2 (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m)
                                            (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
                                            (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
@@ -605,10 +623,45 @@
       (core-fail-out st code msg)
       (core-make-out st (sc/mv-err-resp code msg) (fx= (corestate-phase st) (PHASE-POISONED)))))
 
+  ;; Map an ADMR error status code to a concise, status-accurate message (avoids 100+ per-site string roots).
+  (def- status-err-msg ((code i64)) -> str
+    (cond
+      ((fx< code 901)
+       (cond
+         ((fx<= code 16) "admp: protocol error")
+         ((fx<= code 114) "adms: engine error")
+         ((fx<= code 210) "adms: query error")
+         ((fx<= code 307) "adms: live subscription error")
+         ((fx<= code 412) "adms: recovery error")
+         ((fx<= code 566) "adms: sync error")
+         (t "adms: index error")))
+      ((fx<= code 907)
+       (cond
+         ((fx= code 901) "adms: bad request")
+         ((fx= code 902) "adms: database not open")
+         ((fx= code 903) "adms: handle already open")
+         ((fx= code 904) "adms: unsupported profile")
+         ((fx= code 905) "adms: durability unavailable")
+         ((fx= code 906) "adms: schema version newer than app")
+         (t "adms: schema version older than app")))
+      ((fx<= code 914)
+       (cond
+         ((fx= code 908) "adms: index unavailable")
+         ((fx= code 909) "adms: database handle is poisoned")
+         ((fx= code 910) "adms: unknown ADMQ operation")
+         ((fx= code 911) "adms: duplicate primary key")
+         ((fx= code 912) "adms: primary key not found")
+         ((fx= code 913) "adms: checkpoint in progress")
+         (t "adms: handle quarantined after corruption")))
+      (t "adms: error")))
+
+  ;; Build an error StepOut with status-accurate message (eliminates 100+ per-site error string roots).
+  (def (core-fail-code r m) ((st (CoreState r m)) (code i64)) -> (StepOut (CoreState r m))
+    (core-fail-out st code (status-err-msg code)))
+
   ;; Build an error StepOut directly from an EngErr (non-acyclic: keeps 1 copy across 25+ call sites at -O2).
   (def (core-eng-fail r m) ((st (CoreState r m)) (ee en/EngErr)) -> (StepOut (CoreState r m))
-    (let ((msg (en/eng-err-msg ee)))
-      (if (fx< (len msg) 0) (core-eng-fail st ee) (core-fail-out st (sc/status-from-eng ee) msg))))
+    (core-fail-code st (sc/status-from-eng ee)))
 
   ;; Build a success StepOut carrying body (non-acyclic & ret-sroa-opaque).
   (def (core-ok-out r m) ((st (CoreState r m)) (body pr/Mv)) -> (StepOut (CoreState r m))
