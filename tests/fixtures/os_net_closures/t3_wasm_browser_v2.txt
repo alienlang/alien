@@ -1,4 +1,3 @@
-archive_crc
 browser.aml_ast
 browser.aml_bin_enc
 browser.aml_vm
@@ -17,10 +16,6 @@ browser.verify_sec
 common_util
 db.types
 db_mobile.log
-deflate
-deflate_enc
-deflate_enc_ext
-deflate_huff
 json
 json_scan
 os_access
