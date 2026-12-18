@@ -25,7 +25,44 @@
     celt-mdct-forward-fast celt-mdct-backward-fast)
 
   (import audio_rt.opus_rc :as rc)
-  (import ml.math_pure :as mp)
+
+  ;; Pure double-precision sin/cos on bounded CELT angles (|x| <= 1e6; returns 0.0 on non-finite or |x| > 1e6; faithful ~1 ULP, zero f64-fma).
+  (def- celt-trig-core ((x f64) (q-off i64)) -> f64
+    (if (or (not (f64= (f64- x x) 0.0)) (f64> x 1.0e6) (f64< x -1.0e6))
+      0.0
+      (let* ((q (f64->int (f64+ (f64* x 0.6366197723675814) (if (f64< x 0.0) -0.5 0.5))))
+             (qf (f64 (fx+ q 0)))
+             (r (f64- (f64- x (f64* qf 1.5707963267341256)) (f64* qf 6.077100506506192e-11)))
+             (r2 (f64* r r))
+             (quad (fxand (fx+ q q-off) 3))
+             (v
+               (if (fx= (fxand quad 1) 0)
+                 (f64* r (f64+ 1.0
+                   (f64* r2 (f64+ -0.16666666666666666
+                     (f64* r2 (f64+ 0.008333333333333333
+                       (f64* r2 (f64+ -0.0001984126984126984
+                         (f64* r2 (f64+ 2.7557319223985893e-6
+                           (f64* r2 (f64+ -2.505210838544172e-8
+                             (f64* r2 (f64+ 1.6059043836821613e-10
+                               (f64* r2 -7.647163731819816e-13)))))))))))))))
+                 (f64+ 1.0
+                   (f64* r2 (f64+ -0.5
+                     (f64* r2 (f64+ 0.041666666666666664
+                       (f64* r2 (f64+ -0.001388888888888889
+                         (f64* r2 (f64+ 2.48015873015873e-5
+                           (f64* r2 (f64+ -2.755731922398589e-7
+                             (f64* r2 (f64+ 2.08767569878681e-9
+                               (f64* r2 (f64+ -1.1470745597729725e-11
+                                 (f64* r2 4.779477332387385e-14)))))))))))))))))))
+        (if (fx>= quad 2) (f64- 0.0 v) v))))
+
+  ;; Decode `n` 1/16-scaled unsigned 8-bit floats from lowercase hex string `s` into `dst`.
+  (def- hex->f64-16-loop ((s str) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((p (fxshl i 1))
+             (v (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1))))))
+        (hex->f64-16-loop s (f64-vec-set dst i (f64* (f64 (fx+ v 0)) 0.0625)) (fx+ i 1) n))))
 
   ;; Number of CELT critical bands at 48 kHz (`21`, edges `0..21`).
   (def CELT-NB-EBANDS () -> i64 21)
@@ -132,11 +169,9 @@
   (def celt-cache-caps () -> i64-vec
     (hex->u8-vec "e0e0e0e0e0e0e0e0a0a0a0a0b9b9b9b2b2a8863d25e0e0e0e0e0e0e0e0f0f0f0f0cfcfcfc6c6b7904228a0a0a0a0a0a0a0a0b9b9b9b9c1c1c1b7b7ac8a4026f0f0f0f0f0f0f0f0cfcfcfcfccccccc1c1b48f4228b9b9b9b9b9b9b9b9c1c1c1c1c1c1c1b7b7ac8a4127cfcfcfcfcfcfcfcfccccccccc9c9c9bcbcb08d4228c1c1c1c1c1c1c1c1c1c1c1c1c2c2c2b8b8ad8b4127ccccccccccccccccc9c9c9c9c6c6c6bbbbaf8c4228"))
 
-  ;; Exact `eMeans[21]` mean band log2 energies.
+  ;; Exact `eMeans[21]` mean band log2 energies (packed as 1/16-unit bytes, avoiding rt_b_f64_vec_from_list).
   (def celt-emeans () -> f64-vec
-    (f64-vec-from-list
-      (list 6.4375 6.25 5.75 5.3125 5.0625 4.8125 4.5 4.375 4.875 4.6875 4.5625
-            4.4375 4.875 4.625 4.3125 4.5 4.375 4.625 4.75 4.4375 3.75)))
+    (hex->f64-16-loop "67645c55514d48464e4b49474e4a4548464a4c473c" (f64-vec-make 21 0.0) 0 21))
 
   ;; Coarse energy inter-frame prediction coefficient for `LM in 0..3`.
   (def celt-pred-coef ((lm i64)) -> f64
@@ -173,21 +208,16 @@
   ;; Postfilter tapset ICDF (`ftb = 2`).
   (def celt-tapset-icdf () -> i64-vec (hex->u8-vec "020100"))
 
-  ;; Exact `LOG2_FRAC_TABLE[24]` for intensity stereo reservation.
+  ;; Exact `LOG2_FRAC_TABLE[24]` for intensity stereo reservation (packed as ASCII bytes + 48).
   (def celt-log2-frac ((idx i64)) -> i64
-    (case idx
-      (0 0) (1 8) (2 13) (3 16) (4 19) (5 21) (6 23) (7 24)
-      (8 26) (9 27) (10 28) (11 29) (12 30) (13 31) (14 32) (15 32)
-      (16 33) (17 34) (18 34) (19 35) (20 36) (21 36) (22 37) (else 37)))
+    (fx- (byte "08=@CEGHJKLMNOPPQRRSTTUU" (cond ((fx< idx 0) 23) ((fx> idx 23) 23) (t idx))) 48))
 
-  ;; Exact `tf_select_table[4][8]` lookup for `(lm, idx)` (`idx = 4*isTransient + 2*tfSelect + flag`).
+  ;; Exact `tf_select_table[4][8]` lookup for `(lm, idx)` (`idx = 4*isTransient + 2*tfSelect + flag`, packed as v + 3).
   (def celt-tf-select ((lm i64) (idx i64)) -> i64
     (let ((off (fx+ (fxshl lm 3) idx)))
-      (case off
-        (0 0) (1 -1) (2 0) (3 -1) (4 0) (5 -1) (6 0) (7 -1)
-        (8 0) (9 -1) (10 0) (11 -2) (12 1) (13 0) (14 1) (15 -1)
-        (16 0) (17 -2) (18 0) (19 -3) (20 2) (21 0) (22 1) (23 -1)
-        (24 0) (25 -2) (26 0) (27 -3) (28 3) (29 0) (30 1) (else -1))))
+      (if (or (fx< off 0) (fx>= off 32))
+        -1
+        (fx- (byte "32323232323143423130534231306342" off) 51))))
 
   ;; Exact `ordery_table[30]` for Hadamard interleave/deinterleave (`stride in {2, 4, 8, 16}`).
   (def celt-ordery () -> i64-vec
@@ -210,8 +240,8 @@
   (def- fill-window120 ((v !f64-vec) (i i64)) -> !f64-vec
     (if (fx>= i 120)
       v
-      (let* ((s (mp/sin (f64* 0.013089969389957472 (f64+ (f64 i) 0.5))))
-             (w (mp/sin (f64* 1.5707963267948966 (f64* s s)))))
+      (let* ((s (celt-trig-core (f64* 0.013089969389957472 (f64+ (f64 (fx+ i 0)) 0.5)) 0))
+             (w (celt-trig-core (f64* 1.5707963267948966 (f64* s s)) 0)))
         (fill-window120 (f64-vec-set v i w) (fx+ i 1)))))
 
   ;; Exact 120-sample CELT MDCT overlap window (`window120`).
@@ -658,33 +688,22 @@
   ;; ===========================================================================
 
   ;; Forward Givens pass for `exp_rotation1` on slice `v[off .. off + n)`.
-  (def- rot1-fwd ((v !f64-vec) (off i64) (i i64) (lim i64) (st i64) (c f64) (s f64)) -> !f64-vec
-    (if (fx>= i lim)
+  ;; Directional Givens pass for `exp_rotation1` (`step` = +1 forward, -1 backward).
+  (def- rot1-loop ((v !f64-vec) (off i64) (i i64) (end i64) (step i64) (st i64) (c f64) (s f64)) -> !f64-vec
+    (if (if (fx> step 0) (fx>= i end) (fx< i end))
       v
       (let* ((p0 (fx+ off i))
              (p1 (fx+ p0 st))
              (x1 (f64-vec-ref v p0))
              (x2 (f64-vec-ref v p1)))
-        (rot1-fwd (f64-vec-set (f64-vec-set v p1 (f64+ (f64* c x2) (f64* s x1)))
-                               p0 (f64- (f64* c x1) (f64* s x2)))
-                  off (fx+ i 1) lim st c s))))
-
-  ;; Backward Givens pass for `exp_rotation1` on slice `v[off .. off + n)`.
-  (def- rot1-bwd ((v !f64-vec) (off i64) (i i64) (st i64) (c f64) (s f64)) -> !f64-vec
-    (if (fx< i 0)
-      v
-      (let* ((p0 (fx+ off i))
-             (p1 (fx+ p0 st))
-             (x1 (f64-vec-ref v p0))
-             (x2 (f64-vec-ref v p1)))
-        (rot1-bwd (f64-vec-set (f64-vec-set v p1 (f64+ (f64* c x2) (f64* s x1)))
-                               p0 (f64- (f64* c x1) (f64* s x2)))
-                  off (fx- i 1) st c s))))
+        (rot1-loop (f64-vec-set (f64-vec-set v p1 (f64+ (f64* c x2) (f64* s x1)))
+                                p0 (f64- (f64* c x1) (f64* s x2)))
+                   off (fx+ i step) end step st c s))))
 
   ;; Apply bidirectional `exp_rotation1` to `v[off .. off + len)`.
   (def- exp-rot1 ((v !f64-vec) (off i64) (len i64) (st i64) (c f64) (s f64)) -> !f64-vec
-    (let (((v1 !f64-vec) (rot1-fwd v off 0 (fx- len st) st c s)))
-      (rot1-bwd v1 off (fx- (fx- len (fxshl st 1)) 1) st c s)))
+    (let (((v1 !f64-vec) (rot1-loop v off 0 (fx- len st) 1 st c s)))
+      (rot1-loop v1 off (fx- (fx- len (fxshl st 1)) 1) 0 -1 st c s)))
 
   ;; Compute secondary rotation stride `stride2` matching `celt/vq.c`.
   (def- find-stride2 ((s2 i64) (stride i64) (len i64)) -> i64
@@ -715,8 +734,8 @@
              (gain (f64/ (f64 len) (f64 (fx+ len (fx* fac k)))))
              (theta (f64* 0.5 (f64* gain gain)))
              (ang (f64* 1.5707963267948966 theta))
-             (c (mp/cos ang))
-             (s (mp/sin ang))
+             (c (celt-trig-core ang 1))
+             (s (celt-trig-core ang 0))
              (st2 (if (fx>= len (fxshl stride 3)) (find-stride2 1 stride len) 0))
              (sublen (fx/ len stride)))
         (exp-rot-blocks v base 0 stride sublen dir st2 c s))))
@@ -868,8 +887,8 @@
       dst
       (let* ((ang (f64* (f64 j) step))
              (p (fx+ off (fxshl j 1)))
-             ((d1 !f64-vec) (f64-vec-set dst p (mp/cos ang))))
-        (fill-stage-tw (f64-vec-set d1 (fx+ p 1) (f64- 0.0 (mp/sin ang))) off (fx+ j 1) q step))))
+             ((d1 !f64-vec) (f64-vec-set dst p (celt-trig-core ang 1))))
+        (fill-stage-tw (f64-vec-set d1 (fx+ p 1) (f64- 0.0 (celt-trig-core ang 0))) off (fx+ j 1) q step))))
 
   ;; Fill flattened twiddle table across all Stockham stages in `radices`.
   (def- fill-fft-tw-stages ((dst !f64-vec) (off i64) (m i64) (radices (list i64))) -> f64-vec
@@ -1058,7 +1077,7 @@
   (def- fill-mdct-trig ((dst !f64-vec) (i i64) (n2 i64) (n-full f64)) -> f64-vec
     (if (fx>= i n2)
       dst
-      (let ((v (mp/cos (f64/ (f64* (TWO-PI) (f64+ (f64 i) 0.125)) n-full))))
+      (let ((v (celt-trig-core (f64/ (f64* (TWO-PI) (f64+ (f64 (fx+ i 0)) 0.125)) n-full) 1)))
         (fill-mdct-trig (f64-vec-set dst i v) (fx+ i 1) n2 n-full))))
 
   ;; Window, fold, and pre-rotate input for forward CELT MDCT (`N2 = block-size`, `N4 = block-size / 2`).
@@ -1068,39 +1087,30 @@
       f2
       (let* ((ov2 (fxshr ov 1))
              (ov4 (fxshr (fx+ ov 3) 2))
-             (xp1 (fx+ in-off (fx+ ov2 (fxshl i 1))))
-             (xp2 (fx+ in-off (fx- (fx+ ov2 (fx- n2 1)) (fxshl i 1))))
-             (re
-               (cond
-                 ((fx< i ov4)
-                  (let ((w1 (f64-vec-ref win (fx+ ov2 (fxshl i 1))))
-                        (w2 (f64-vec-ref win (fx- (fx- ov2 1) (fxshl i 1)))))
-                    (f64+ (f64* w2 (f64-vec-ref in (fx+ xp1 n2))) (f64* w1 (f64-vec-ref in xp2)))))
-                 ((fx< i (fx- n4 ov4)) (f64-vec-ref in xp2))
-                 (t
-                  (let* ((j (fx- i (fx- n4 ov4)))
-                         (w1 (f64-vec-ref win (fxshl j 1)))
-                         (w2 (f64-vec-ref win (fx- (fx- ov 1) (fxshl j 1)))))
-                    (f64+ (f64- 0.0 (f64* w1 (f64-vec-ref in (fx- xp1 n2)))) (f64* w2 (f64-vec-ref in xp2)))))))
-             (im
-               (cond
-                 ((fx< i ov4)
-                  (let ((w1 (f64-vec-ref win (fx+ ov2 (fxshl i 1))))
-                        (w2 (f64-vec-ref win (fx- (fx- ov2 1) (fxshl i 1)))))
-                    (f64- (f64* w1 (f64-vec-ref in xp1)) (f64* w2 (f64-vec-ref in (fx- xp2 n2))))))
-                 ((fx< i (fx- n4 ov4)) (f64-vec-ref in xp1))
-                 (t
-                  (let* ((j (fx- i (fx- n4 ov4)))
-                         (w1 (f64-vec-ref win (fxshl j 1)))
-                         (w2 (f64-vec-ref win (fx- (fx- ov 1) (fxshl j 1)))))
-                    (f64+ (f64* w2 (f64-vec-ref in xp1)) (f64* w1 (f64-vec-ref in (fx+ xp2 n2))))))))
-             (t0 (f64-vec-ref trig i))
-             (t1 (f64-vec-ref trig (fx+ n4 i)))
-             (yr (f64* scale (f64- (f64* re t0) (f64* im t1))))
-             (yi (f64* scale (f64+ (f64* im t0) (f64* re t1))))
-             (p (fxshl i 1)))
-        (mdct-fwd-pre in in-off win trig (f64-vec-set (f64-vec-set f2 p yr) (fx+ p 1) yi)
-                      (fx+ i 1) n2 n4 ov scale))))
+             (i2 (fxshl i 1))
+             (xp1 (fx+ in-off (fx+ ov2 i2)))
+             (xp2 (fx+ in-off (fx- (fx+ ov2 (fx- n2 1)) i2))))
+        (bind (re im)
+          (cond
+            ((fx< i ov4)
+             (let ((w1 (f64-vec-ref win (fx+ ov2 i2)))
+                   (w2 (f64-vec-ref win (fx- (fx- ov2 1) i2))))
+               (values (f64+ (f64* w2 (f64-vec-ref in (fx+ xp1 n2))) (f64* w1 (f64-vec-ref in xp2)))
+                       (f64- (f64* w1 (f64-vec-ref in xp1)) (f64* w2 (f64-vec-ref in (fx- xp2 n2)))))))
+            ((fx< i (fx- n4 ov4))
+             (values (f64-vec-ref in xp2) (f64-vec-ref in xp1)))
+            (t
+             (let* ((j2 (fxshl (fx- i (fx- n4 ov4)) 1))
+                    (w1 (f64-vec-ref win j2))
+                    (w2 (f64-vec-ref win (fx- (fx- ov 1) j2))))
+               (values (f64+ (f64- 0.0 (f64* w1 (f64-vec-ref in (fx- xp1 n2)))) (f64* w2 (f64-vec-ref in xp2)))
+                       (f64+ (f64* w2 (f64-vec-ref in xp1)) (f64* w1 (f64-vec-ref in (fx+ xp2 n2))))))))
+          (let* ((t0 (f64-vec-ref trig i))
+                 (t1 (f64-vec-ref trig (fx+ n4 i)))
+                 (yr (f64* scale (f64- (f64* re t0) (f64* im t1))))
+                 (yi (f64* scale (f64+ (f64* im t0) (f64* re t1)))))
+            (mdct-fwd-pre in in-off win trig (f64-vec-set (f64-vec-set f2 i2 yr) (fx+ i2 1) yi)
+                          (fx+ i 1) n2 n4 ov scale))))))
 
   ;; Post-rotate forward MDCT output into `out[out-off + stride * k]`.
   (def- mdct-fwd-post ((fft f64-vec) (trig f64-vec) (out !f64-vec) (out-off i64) (stride i64)
