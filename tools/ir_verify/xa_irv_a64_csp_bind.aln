@@ -897,6 +897,8 @@
               (s1 (xav-a64-csp-refine-const st r 0 ax bid2 (xav-a64-csp-edge-blk-p v cfg b)))
               (s2 (xav-a64-csp-refine-tag0 s1 r gcs)))
          (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-and-bm-zero s2 v ps (fx- pe 2) r 0 gcs) r gcs)))
+      ((and (or (and (eq op 'cbz) fall) (and (eq op 'cbnz) taken)) (fixnump (xav-i1 li)))
+       (xav-a64-csp-refine-tmap-nz st (xav-i1 li) gcs))
       ((and (eq op 'bcond) (fx> (fx- pe 1) ps))
        (let ((prev (at v (fx- pe 2))) (cc (xav-i1 li)))
          (cond
@@ -908,7 +910,10 @@
               (if (fx= k 0)
                 (xav-a64-csp-refine-tmap-zero
                   (xav-a64-csp-refine-and-bm-zero (xav-a64-csp-refine-tag0 s1 r gcs) v ps (fx- pe 3) r 0 gcs) r gcs)
-                s1)))
+                (xav-a64-csp-refine-tmap-nz s1 r gcs))))
+           ((and (eq (car prev) 'cmp-i) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0)
+                 (or (and taken (equal cc "ne")) (and fall (equal cc "eq"))))
+            (xav-a64-csp-refine-tmap-nz st (xav-i1 prev) gcs))
            ((and (eq (car prev) 'tst-bm) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0) (equal (xav-i3 prev) 2)
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))
             (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs) (xav-i1 prev) gcs))
