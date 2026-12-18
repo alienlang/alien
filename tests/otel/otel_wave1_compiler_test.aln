@@ -703,7 +703,8 @@
          (rc (run-cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra))))
     (if (fx= (nth 0 rc) 0) (run-cmd (list bin-p "--call" "main")) rc)))
 
-;; Verify AIR verifier rejects `tailcall.rt` on `rt_otel_*_op` and `h.catch-ret` with unclosed OTel scope above checkpoint.
+;; Verify AIR verifier rejects `tailcall.rt` on `rt_otel_*_op` and `h.catch-ret` with unclosed OTel scope above checkpoint,
+;; and verify AIR-L `eq-imm` jump threading normalizes 64-bit immediates modulo 2^64 (`-1 == 18446744073709551615`) and honors `'no-eq`.
 (def- test-audit-air-regressions ((fails i64)) -> i64 (!io !exec)
   (let* ((neg-tc-op
            "(air-module m (func f ((c val)) -> (val) (attrs (effects read write alloc move hp trap) (caps trace io))
@@ -716,10 +717,30 @@
                (= (tok val) (call.rt (sym rt_otel_span_enter)))
                (h.catch-ret x))
              (block h ((e val)) (attrs handler)
-               (ret e))))"))
+               (ret e))))")
+         (eq-blks
+           (cat "#("
+                "#(air-blk 0 \"b0\" ((\"x\" \"i64\")) #(#(air-inst ((\"c0\" \"b1\")) \"l.eq\" ((var \"x\") (imm-i -1)) nil nil nil)) #(air-term \"br\" ((var \"c0\") (blk-ref \"b1\" nil) (blk-ref \"b_no\" nil)) nil nil) nil) "
+                "#(air-blk 1 \"b1\" nil #(#(air-inst ((\"c1\" \"b1\")) \"l.eq\" ((var \"x\") (imm-i 18446744073709551615)) nil nil nil)) #(air-term \"br\" ((var \"c1\") (blk-ref \"b_yes\" nil) (blk-ref \"b_no\" nil)) nil nil) nil) "
+                "#(air-blk 2 \"b_yes\" nil #() #(air-term \"ret\" ((imm-i 1)) nil nil) nil) "
+                "#(air-blk 3 \"b_no\" nil #() #(air-term \"ret\" ((imm-i 0)) nil nil) nil))"))
+         (r-eq-on (comp-call "xa-air-opt-l-jump-thread-core-opt" (cat "(" eq-blks " t)") nil))
+         (r-eq-off (comp-call "xa-air-opt-l-jump-thread-core-opt" (cat "(" eq-blks " no-eq)") nil))
+         (o-on (nth 1 r-eq-on))
+         (o-off (nth 1 r-eq-off)))
     (->> fails
       (check-air-case "audit-air-tailcall-rt-op-rejected" neg-tc-op nil "tailcall.rt is forbidden")
-      (check-air-case "audit-air-h-catch-ret-unclosed-scope-rejected" neg-catch-ret nil "h.catch-ret"))))
+      (check-air-case "audit-air-h-catch-ret-unclosed-scope-rejected" neg-catch-ret nil "h.catch-ret")
+      (check "audit-air-eq-imm-u64-mod-threads-true-arm"
+        (and (fx= (nth 0 r-eq-on) 0)
+             (has-sub-p o-on "((var \"c0\") (blk-ref \"b_yes\" nil) (blk-ref \"b_no\" nil))")
+             (has-sub-p o-on ") . t)"))
+        (cat "rc=" (str (nth 0 r-eq-on)) " out=" o-on " err=" (nth 2 r-eq-on)))
+      (check "audit-air-eq-imm-no-eq-suppresses-threading"
+        (and (fx= (nth 0 r-eq-off) 0)
+             (has-sub-p o-off "((var \"c0\") (blk-ref \"b1\" nil) (blk-ref \"b_no\" nil))")
+             (not (has-sub-p o-off ") . t)")))
+        (cat "rc=" (str (nth 0 r-eq-off)) " out=" o-off " err=" (nth 2 r-eq-off))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 11. Audit Regressions: Frontend (HOF purity, shadowing, undef/attrs, tok call-head, empty let, dead def-, pure-syntax)
@@ -751,6 +772,8 @@
                 "(def main () -> i64 42)\n"))
          (pure-sync-bad-src
            "(def main () -> i64 (!trace !io) (otel-with-sync-op (tok (otel-claim-drain-cap)) (setq x 1) 0))\n")
+         (kv-hl-ok-src "(def main () (otel-kv-i64-hl \"k\" 1 2))\n")
+         (kv-hl-bad-src "(def main () (otel-kv-i64-hl \"k\" \"bad\" 2))\n")
          (r-hmf (compile-src dir "hof_mf" hof-mf-src '()))
          (r-hpm (compile-src dir "hof_pm" hof-pm-src '()))
          (r-sh (compile-and-run dir "shad_ok" shad-src '("--caps" "none")))
@@ -761,7 +784,9 @@
          (r-tc1 (compile-src dir "tok_ch1" tok-call-src '("--no-typecheck" "--otel")))
          (r-el (compile-and-run dir "empty_let" empty-let-src '()))
          (r-dd (compile-and-run dir "dead_def" dead-def-src '("--shake" "--caps" "none")))
-         (r-ps (compile-src dir "pure_sb" pure-sync-bad-src '())))
+         (r-ps (compile-src dir "pure_sb" pure-sync-bad-src '()))
+         (r-khl-ok (compile-and-run dir "kv_hl_ok" kv-hl-ok-src '("--caps" "none")))
+         (r-khl-bad (compile-src dir "kv_hl_bad" kv-hl-bad-src '("--caps" "none"))))
     (->> fails
       (check "audit-hof-map-fold-metadata-bypass-rejected"
         (and (not (fx= (nth 0 r-hmf) 0)) (has-sub-p (nth 3 r-hmf) "metadata purity")) (nth 3 r-hmf))
@@ -784,7 +809,11 @@
       (check "audit-dead-def-with-span-and-kv-passes-shake"
         (and (fx= (nth 0 r-dd) 0) (has-sub-p (nth 1 r-dd) "42")) (nth 3 r-dd))
       (check "audit-pure-syntax-rejects-setq-in-sync-op"
-        (and (not (fx= (nth 0 r-ps) 0)) (has-sub-p (nth 3 r-ps) "Pure error")) (nth 3 r-ps)))))
+        (and (not (fx= (nth 0 r-ps) 0)) (has-sub-p (nth 3 r-ps) "Pure error")) (nth 3 r-ps))
+      (check "audit-otel-kv-i64-hl-only-triggers-bit32-and-erases-ok"
+        (and (fx= (nth 0 r-khl-ok) 0) (has-sub-p (nth 1 r-khl-ok) "(otel-kv-i64-hl \"k\" 1 2)")) (nth 3 r-khl-ok))
+      (check "audit-otel-kv-i64-hl-only-triggers-bit32-stepA-typecheck"
+        (not (fx= (nth 0 r-khl-bad) 0)) (nth 3 r-khl-bad)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 12. Audit Regressions: XAO Struct/Map Metadata, XIF, COMDAT Two-Pass, XAO1 Round-Trip, Eval & Verify
