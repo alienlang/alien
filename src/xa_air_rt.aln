@@ -1232,7 +1232,9 @@
     ((equal kind 'vload)
      (xa-air-rt-emit1 "vl_" extra "v.load" (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
     ((equal kind 'vbin)
-     (xa-air-rt-emit1 "vb_" (cdr (nth 0 vals)) extra (list (car (nth 0 vals)) (car (nth 1 vals))) st))
+     (let* ((ty0 (cdr (nth 0 vals)))
+            (dty (if (equal extra "v.sad") (list 'vec "i64" (fxshr (nth 2 ty0) 3)) ty0)))
+       (xa-air-rt-emit1 "vb_" dty extra (list (car (nth 0 vals)) (car (nth 1 vals))) st)))
     ((equal kind 'vfma)
      (xa-air-rt-emit1 "vf_" (cdr (nth 2 vals)) "v.fma"
        (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
@@ -1997,10 +1999,12 @@
     ;; (vred OP v) folds the lanes with OP (add mul min max and or xor; integer min/max signed) to the element type.
     ((equal hd "vload")
      (xa-air-rt-eval-args 'vload (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
-    ((or (equal hd "vadd") (equal hd "vmul") (equal hd "veq") (equal hd "vgt") (equal hd "vor") (equal hd "vxor"))
+    ((or (equal hd "vadd") (equal hd "vsub") (equal hd "vmul") (equal hd "veq") (equal hd "vgt")
+         (equal hd "vor") (equal hd "vxor") (equal hd "vumin") (equal hd "vumax") (equal hd "vsad"))
      (xa-air-rt-eval-args 'vbin
-       (cond ((equal hd "vadd") "v.add") ((equal hd "vmul") "v.mul") ((equal hd "vor") "v.or")
-             ((equal hd "vxor") "v.xor") ((equal hd "vgt") "v.cmpgt") (t "v.cmpeq"))
+       (cond ((equal hd "vadd") "v.add") ((equal hd "vsub") "v.sub") ((equal hd "vmul") "v.mul") ((equal hd "vor") "v.or")
+             ((equal hd "vxor") "v.xor") ((equal hd "vgt") "v.cmpgt") ((equal hd "vumin") "v.umin")
+             ((equal hd "vumax") "v.umax") ((equal hd "vsad") "v.sad") (t "v.cmpeq"))
        (list (nth 1 form) (nth 2 form)) nil kstk st))
     ((equal hd "vfma") (xa-air-rt-eval-args 'vfma nil (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
     ((equal hd "vbcast")
