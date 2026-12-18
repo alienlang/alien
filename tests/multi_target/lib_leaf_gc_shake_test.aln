@@ -950,6 +950,272 @@
           (cat (at cm 2) (at rm 1) (at rm 2)) f1))
       f1)))
 
+;; Lookup parsed AIR-L `(block name ...)` form in `blks` by symbol name `want`, or nil.
+(def- airl-find-blk ((blks (list any)) (want str)) -> any
+  (cond
+    ((null blks) nil)
+    ((and (pairp (car blks)) (equal (str (car (car blks))) "block")
+          (pairp (cdr (car blks))) (equal (str (nth 1 (car blks))) want))
+     (car blks))
+    (t (airl-find-blk (cdr blks) want))))
+
+;; Extract `(insts . term)` from a parsed `(block name params [attrs] inst... term)` form.
+(def- airl-blk-body ((forms (list any)) (acc (list any))) -> (pair (list any) any)
+  (cond
+    ((null forms) (cons (reverse acc) nil))
+    ((null (cdr forms)) (cons (reverse acc) (car forms)))
+    ((and (pairp (car forms)) (equal (str (car (car forms))) "attrs")) (airl-blk-body (cdr forms) acc))
+    (t (airl-blk-body (cdr forms) (cons (car forms) acc)))))
+
+;; Find destination SSA name of `(= (dst ty) (op a0 [a1]))` in `insts` matching `op` and optional `a0`/`a1` string forms, or "".
+(def- airl-find-def ((insts (list any)) (op str) (a0 str) (a1 str)) -> str
+  (if (null insts)
+    ""
+    (let* ((ins (car insts))
+           (rhs (if (and (pairp ins) (equal (str (car ins)) "=") (pairp (cdr ins)) (pairp (cdr (cdr ins)))) (nth 2 ins) nil))
+           (dst (if (and rhs (pairp (nth 1 ins))) (str (car (nth 1 ins))) ""))
+           (hit (and (pairp rhs) (equal (str (car rhs)) op)
+                     (or (equal a0 "") (and (pairp (cdr rhs)) (equal (format-sexp (nth 1 rhs)) a0)))
+                     (or (equal a1 "") (and (pairp (cdr (cdr rhs))) (equal (format-sexp (nth 2 rhs)) a1))))))
+      (if hit dst (airl-find-def (cdr insts) op a0 a1)))))
+
+;; True when parsed AIR-L of `neg-u64` contains the connected fused `eq-imm` CFG:
+;; `sel = (l.select ...) -> w = (l.val.bits sel) -> t = (l.and w (i 7)) -> c0 = (l.eq t (i 0)) -> (br c0 F N1)`
+;; with `F` holding `(l.sar w (i 3))`, `N1` holding `c1 = (l.eq t (i 6)) -> (br c1 C TR)`, `C` calling `rt_w1d_val_to_low_u64`,
+;; and `TR` terminating in `(trap (sym type))`.
+(def- neg-u64-fused-cfg-p ((air-text str)) -> bool
+  (let* ((mods (parse-lisp air-text))
+         (m (if (pairp mods) (car mods) nil))
+         (fns (if (and (pairp m) (pairp (cdr m))) (cdr (cdr m)) nil))
+         (fn (airl-find-fn fns "neg-u64"))
+         (blks (if (pairp fn) (airl-fn-blks (cdr fn)) nil)))
+    (airl-check-fused-blks blks blks)))
+
+(def- airl-find-fn ((xs (list any)) (want str)) -> any
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (equal (str (car (car xs))) "func")
+          (pairp (cdr (car xs))) (equal (str (nth 1 (car xs))) want))
+     (car xs))
+    (t (airl-find-fn (cdr xs) want))))
+
+(def- airl-fn-blks ((xs (list any))) -> (list any)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (equal (str (car (car xs))) "block")) xs)
+    (t (airl-fn-blks (cdr xs)))))
+
+(def- airl-check-fused-blks ((cur (list any)) (all (list any))) -> bool
+  (if (null cur)
+    nil
+    (let* ((b (car cur))
+           (bt (airl-blk-body (cdr (cdr (cdr b))) nil))
+           (is (car bt))
+           (tm (cdr bt))
+           (sel (airl-find-def is "l.select" "" ""))
+           (w (if (equal sel "") "" (airl-find-def is "l.val.bits" sel "")))
+           (tg (if (equal w "") "" (airl-find-def is "l.and" w "(i 7)")))
+           (c0 (if (equal tg "") "" (airl-find-def is "l.eq" tg "(i 0)")))
+           (hit (and (not (equal c0 "")) (pairp tm) (equal (str (car tm)) "br")
+                     (pairp (cdr tm)) (pairp (cdr (cdr tm))) (pairp (cdr (cdr (cdr tm))))
+                     (equal (str (nth 1 tm)) c0)
+                     (let* ((fb (airl-find-blk all (str (nth 2 tm))))
+                            (n1b (airl-find-blk all (str (nth 3 tm))))
+                            (fbt (if (pairp fb) (airl-blk-body (cdr (cdr (cdr fb))) nil) (cons nil nil)))
+                            (nbt (if (pairp n1b) (airl-blk-body (cdr (cdr (cdr n1b))) nil) (cons nil nil)))
+                            (ntm (cdr nbt))
+                            (c1 (airl-find-def (car nbt) "l.eq" tg "(i 6)")))
+                       (and (not (equal (airl-find-def (car fbt) "l.sar" w "(i 3)") ""))
+                            (not (equal c1 "")) (pairp ntm) (equal (str (car ntm)) "br")
+                            (pairp (cdr (cdr (cdr ntm)))) (equal (str (nth 1 ntm)) c1)
+                            (let* ((cb (airl-find-blk all (str (nth 2 ntm))))
+                                   (trb (airl-find-blk all (str (nth 3 ntm))))
+                                   (cbt (if (pairp cb) (airl-blk-body (cdr (cdr (cdr cb))) nil) (cons nil nil)))
+                                   (tbt (if (pairp trb) (airl-blk-body (cdr (cdr (cdr trb))) nil) (cons nil nil))))
+                              (and (not (equal (airl-find-def (car cbt) "call.rt" "(sym rt_w1d_val_to_low_u64)" sel) ""))
+                                   (equal (format-sexp (cdr tbt)) "(trap (sym type))"))))))))
+      (if hit t (airl-check-fused-blks (cdr cur) all)))))
+
+;; Extract instruction mnemonic token after `<addr>:\t` on an objdump line, or "".
+(def- dis-mnem ((l str)) -> str
+  (let ((c (s/index-of l ":")))
+    (if (fx< c 0) ""
+      (let* ((rest (s/trim (sub l (fx+ c 1) (len l))))
+             (sp (s/index-of rest " "))
+             (tb (s/index-of rest "\t"))
+             (e0 (if (fx>= sp 0) sp (len rest)))
+             (e1 (if (and (fx>= tb 0) (fx< tb e0)) tb e0)))
+        (sub rest 0 e1)))))
+
+;; True when `l` is a `call`/`callq` instruction targeting `<sym>`.
+(def- dis-call-sym-p ((l str) (sym str)) -> bool
+  (let ((m (dis-mnem l)))
+    (and (or (equal m "call") (equal m "callq")) (s/contains l (cat "<" sym ">")))))
+
+;; True when `l` is a benign register-setup move/lea instruction (strict fallthrough allowlist).
+(def- dis-fallthru-p ((l str)) -> bool
+  (let ((m (dis-mnem l)))
+    (or (equal m "mov") (equal m "movq") (equal m "movl") (equal m "lea") (equal m "leaq"))))
+
+;; Extract target hex token (without leading `0x`) after `jne` on a disassembly line, or "".
+(def- dis-jne-tgt ((l str)) -> str
+  (if (not (equal (dis-mnem l) "jne")) ""
+    (let* ((j (s/index-of l "jne"))
+           (rest (s/trim (sub l (fx+ j 3) (len l))))
+           (sp (s/index-of rest " "))
+           (tok (if (fx>= sp 0) (sub rest 0 sp) rest)))
+      (if (s/starts-with tok "0x") (sub tok 2 (len tok)) tok))))
+
+;; Return suffix of `lines` starting at the line whose address prefix is `<addr>:`, or nil.
+(def- dis-at-addr ((lines (list str)) (addr str)) -> (list str)
+  (let ((pat (cat addr ":")))
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (s/trim (car lines)) pat) lines)
+      (t (dis-at-addr (cdr lines) addr)))))
+
+;; True when `<neg-u64>` disassembly has the exact fused branch graph:
+;; `cmove` -> `and $0x7` -> `jne <n1>` -> `sar $0x3`; `<n1>: cmp $0x6` -> `jne <tr>` -> fallthrough `call <rt_w1d_val_to_low_u64>`;
+;; `<tr>: call <rt_err_type>`.
+(def- neg-u64-lib-fused-dis-p ((lbody str)) -> bool
+  (let ((ls (s/split-lines lbody)))
+    (dis-scan-cmove ls ls)))
+
+(def- dis-scan-cmove ((cur (list str)) (all (list str))) -> bool
+  (cond
+    ((null cur) nil)
+    ((s/starts-with (dis-mnem (car cur)) "cmove") (dis-scan-and7 (cdr cur) all 4))
+    (t (dis-scan-cmove (cdr cur) all))))
+
+(def- dis-scan-and7 ((cur (list str)) (all (list str)) (fuel i64)) -> bool
+  (cond
+    ((or (null cur) (fx<= fuel 0)) nil)
+    ((and (s/starts-with (dis-mnem (car cur)) "and") (s/contains (car cur) "$0x7"))
+     (let* ((n1-line (if (pairp (cdr cur)) (car (cdr cur)) ""))
+            (sar-line (if (and (pairp (cdr cur)) (pairp (cdr (cdr cur)))) (car (cdr (cdr cur))) ""))
+            (n1-addr (dis-jne-tgt n1-line))
+            (n1-ls (if (equal n1-addr "") nil (dis-at-addr all n1-addr)))
+            (n1-cmp (if (pairp n1-ls) (car n1-ls) ""))
+            (n1-jne (if (and (pairp n1-ls) (pairp (cdr n1-ls))) (car (cdr n1-ls)) ""))
+            (tr-addr (dis-jne-tgt n1-jne))
+            (c-l1 (if (and (pairp n1-ls) (pairp (cdr n1-ls)) (pairp (cdr (cdr n1-ls)))) (car (cdr (cdr n1-ls))) ""))
+            (c-l2 (if (and (pairp n1-ls) (pairp (cdr n1-ls)) (pairp (cdr (cdr n1-ls))) (pairp (cdr (cdr (cdr n1-ls)))))
+                    (car (cdr (cdr (cdr n1-ls)))) ""))
+            (tr-ls (if (equal tr-addr "") nil (dis-at-addr all tr-addr)))
+            (tr-call (if (pairp tr-ls) (car tr-ls) "")))
+       (and (s/starts-with (dis-mnem sar-line) "sar") (s/contains sar-line "$0x3")
+            (s/starts-with (dis-mnem n1-cmp) "cmp") (s/contains n1-cmp "$0x6")
+            (or (dis-call-sym-p c-l1 "rt_w1d_val_to_low_u64")
+                (and (dis-fallthru-p c-l1) (dis-call-sym-p c-l2 "rt_w1d_val_to_low_u64")))
+            (dis-call-sym-p tr-call "rt_err_type"))))
+    ((dis-fallthru-p (car cur)) (dis-scan-and7 (cdr cur) all (fx- fuel 1)))
+    (t nil)))
+;; Extract disassembly lines of function `<fname>:` from `objdump -d` output.
+(def- objdump-fn-body ((dis str) (fname str)) -> str
+  (let* ((pat (cat "<" fname ">:"))
+         (s (s/index-of dis pat)))
+    (if (fx< s 0) ""
+      (let ((e (s/index-of (sub dis (fx+ s (len pat)) (len dis)) "\n\n")))
+        (if (fx< e 0) (sub dis s (len dis)) (sub dis s (fx+ (fx+ s (len pat)) e)))))))
+
+;; Negative regression: under `-O2` `eq-imm` fusion, a non-int `l.select` carrier (`f64` vs `41`) flowing into an
+;; inlined `int`-guarded `u64+` must emit the connected fused AIR-L CFG, keep that fused cascade + `rt_err_type`
+;; inside the `--lib` `export-c` object entering the leaf rewriter, AND trap with `"Runtime type error"` on
+;; x86-64, AArch64 (`qemu-aarch64`), and the live `--lib` C host.
+(def- test-fused-nonint-traps ((alien str) (cc (? str)) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((nsrc (cat wd "/nonint_u64.aln"))
+         (lsrc (cat wd "/nonint_u64_lib.aln"))
+         (xbin (cat wd "/nonint_u64_x64"))
+         (abin (cat wd "/nonint_u64_a64"))
+         (lobj (cat wd "/nonint_u64_lib.o"))
+         (core (cat "(def- dyn-u64 ((x int)) -> int (u64+ x 1))\n"
+                    "(def neg-u64 ((a i64) (b f64)) -> int\n"
+                    "  (let ((v (if (fx= a 0) b 41))) (dyn-u64 v)))\n"))
+         (_w1 (write-file nsrc
+                (cat core
+                     "(def xa-cli-main () -> i64 !io\n"
+                     "  (print (str (neg-u64 1 1.5)))\n"
+                     "  (print (str (neg-u64 0 1.5)))\n"
+                     "  0)\n")))
+         (_w2 (write-file lsrc
+                (cat core
+                     "(export-c \"neg_u64\" neg-u64 ((a i32) (b f64)) -> i64 :on-error -77)\n")))
+         (air (sh/exec-cmd (list alien "-O2" "--file" nsrc "--emit-air-l") ""))
+         (has-fused (and (fx= (at air 0) 0) (neg-u64-fused-cfg-p (at air 1))))
+         (f1 (chk has-fused "neg-u64 -O2 AIR-L reaches connected fused eq-imm int-guard + R4 CFG on non-int l.select carrier"
+               (at air 2) f0))
+         (cx (sh/exec-cmd (list alien "-O2" "--file" nsrc "--out-elf" xbin) ""))
+         (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list xbin) "") (vec 0 "" (at cx 2))))
+         (x-ok (and (fx= (at cx 0) 0) (fx= (at rx 0) 1)
+                    (s/contains (at rx 1) "42") (s/contains (at rx 2) "Runtime type error")))
+         (f2 (chk x-ok "x86-64 -O2 eq-imm-fused u64+ traps with Runtime type error on non-int carrier (rc=1)"
+               (cat "rc=" (str (at rx 0)) " out=" (at rx 1) " err=" (at rx 2)) f1))
+         (ca (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" nsrc "--out-elf" abin) ""))
+         (a64-q (sh/which "qemu-aarch64"))
+         (f3 (if (stringp a64-q)
+               (let* ((ra (if (fx= (at ca 0) 0) (sh/exec-cmd (list "timeout" "30" a64-q abin) "") (vec 0 "" (at ca 2))))
+                      (a-ok (and (fx= (at ca 0) 0) (fx= (at ra 0) 1)
+                                 (s/contains (at ra 1) "42") (s/contains (at ra 2) "Runtime type error"))))
+                 (chk a-ok "aarch64-linux -O2 eq-imm-fused u64+ traps with Runtime type error on non-int carrier (qemu-aarch64, rc=1)"
+                   (cat "rc=" (str (at ra 0)) " out=" (at ra 1) " err=" (at ra 2)) f2))
+               (progn
+                 (print "  [SKIP] aarch64-linux -O2 eq-imm-fused non-int trap exec: qemu-aarch64 not found")
+                 (chk (fx= (at ca 0) 0) "aarch64-linux -O2 eq-imm-fused non-int trap fixture compiles" (at ca 2) f2)))))
+    (if (stringp cc)
+      (let* ((cl (sh/exec-cmd (list alien "-O2" "-g" "--lib" "--lib-prefix" "pl_" "--file" lsrc "--out-obj" lobj) ""))
+             (od (or (sh/which "objdump") (sh/which "llvm-objdump")))
+             (f3b (if (stringp od)
+                    (let* ((ldis-r (if (fx= (at cl 0) 0)
+                                     (sh/exec-cmd (list od "-d" "--no-show-raw-insn" lobj) "")
+                                     (vec 1 "" (at cl 2))))
+                           (lbody (if (fx= (at ldis-r 0) 0) (objdump-fn-body (at ldis-r 1) "neg-u64") ""))
+                           (bad-jmp (cat "  10: cmoveq %rsi, %rax\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                         "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                         "  26: jmp 0x40\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
+                                         "  30: callq 0x88 <rt_err_type>\n"))
+                           (bad-loop (cat "  10: cmoveq %rsi, %rax\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                          "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                          "  26: loop 0x40\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
+                                          "  30: callq 0x88 <rt_err_type>\n"))
+                           (bad-gap (cat "  10: cmoveq %rsi, %rax\n  12: jmp 0x50\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                         "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                         "  26: movq %rax, %rdi\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
+                                         "  30: callq 0x88 <rt_err_type>\n")))
+                      (chk (and (fx= (at cl 0) 0) (fx= (at ldis-r 0) 0)
+                                (neg-u64-lib-fused-dis-p lbody)
+                                (not (neg-u64-lib-fused-dis-p bad-jmp))
+                                (not (neg-u64-lib-fused-dis-p bad-loop))
+                                (not (neg-u64-lib-fused-dis-p bad-gap)))
+                        "x86-64 --lib object <neg-u64> keeps connected fused cmove -> and$7/jne -> cmp$6/jne -> rt_w1d_val_to_low_u64 & rt_err_type"
+                        (cat (at cl 2) (at ldis-r 2) lbody) f3))
+                    (progn
+                      (print "  [SKIP] x86-64 --lib <neg-u64> fused disassembly check: objdump/llvm-objdump not found")
+                      (chk (fx= (at cl 0) 0) "x86-64 --lib <neg-u64> compiles" (at cl 2) f3))))
+             (lc (cat wd "/host_neg_u64.c"))
+             (le (cat wd "/host_neg_u64_exe"))
+             (_wc (write-file lc
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                         "extern void pl_alien_lib_thread_detach(void);\n"
+                         "extern int32_t pl_alien_lib_shutdown(void);\n"
+                         "extern const char *pl_alien_last_error(void);\n"
+                         "extern int64_t neg_u64(int32_t a, double b);\n"
+                         "int main(void) {\n"
+                         "  if (neg_u64(1, 1.5) != 42 || pl_alien_last_error() != NULL) return 1;\n"
+                         "  int64_t bad = neg_u64(0, 1.5);\n"
+                         "  const char *e = pl_alien_last_error();\n"
+                         "  if (bad != -77 || e == NULL || strstr(e, \"Runtime type error\") == NULL) return 2;\n"
+                         "  pl_alien_lib_thread_detach();\n"
+                         "  if (pl_alien_lib_shutdown() != 0) return 3;\n"
+                         "  printf(\"NEG_FUSED_TRAP_OK\\n\"); return 0;\n}\n")))
+             (cm (if (fx= (at cl 0) 0)
+                   (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" lc lobj "-o" le) "")
+                   (vec 1 "" (at cl 2))))
+             (rm (if (fx= (at cm 0) 0) (sh/exec-cmd (list le) "") (vec 1 "" (at cm 2)))))
+        (chk (and (fx= (at cm 0) 0) (fx= (at rm 0) 0) (s/contains (at rm 1) "NEG_FUSED_TRAP_OK"))
+          "x86-64 --lib export-c leaf rewriter preserves fused type trap on non-int f64 l.select carrier"
+          (cat (at cm 2) (at rm 1) (at rm 2)) f3b))
+      f3)))
+
 ;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1072,7 +1338,8 @@
                (chk (and (not (fx= (at da 0) 0)) (s/contains (cat (at da 1) (at da 2)) "collides with"))
                  "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))
                (test-mixed-raw-u64-leaf alien cc wd)
-               (test-leaf-range-soundness alien cc wd)))
+               (test-leaf-range-soundness alien cc wd)
+               (test-fused-nonint-traps alien cc wd)))
          (_rm (sh/rm-rf wd)))
     (if (fx= f3 0)
       (progn (print "=== lib_leaf_gc_shake_test: ALL PASSED ===") 0)
