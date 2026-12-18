@@ -14,14 +14,14 @@
 ;;; Capability masks (the compiler's `xa-cap-one-mask` encoding)
 ;;; ============================================================================
 
-;; Every capability, outside any `!dyn` region: the context of top-level code, `--call`, actors and jit units.
-(def xae-caps-all () -> i64 767)
+;; Every capability, outside any `!dyn` region (`2047 & ~256 = 1791`): top-level, `--call`, actors and jit units.
+(def xae-caps-all () -> i64 1791)
 
 ;; Bit marking a `!dyn` trust region, in which calls keep the `!dyn` function's capabilities.
 (def xae-caps-dyn-bit () -> i64 256)
 
 ;; Mask of one capability name without its `!` (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16, `actors`=32,
-;; `jit`=64, `try`=128, `dyn`=256, `ffi`=512 and the composites), or -1 for a name it does not know.
+;; `jit`=64, `try`=128, `dyn`=256, `ffi`=512, `trace`=1024 and the composites), or -1 for an unknown name.
 (def xae-cap-name-mask ((c str)) -> i64
   (cond
     ((equal c "io") 1)
@@ -35,9 +35,12 @@
     ((equal c "try") 128)
     ((equal c "dyn") 256)
     ((equal c "ffi") 512)
+    ((equal c "trace") 1024)
     ((equal c "io+ffi") 513)
     ((equal c "io+fs-ro") 3)
     ((equal c "io+fs-rw") 5)
+    ((equal c "trace+io") 1025)
+    ((equal c "trace+io+exec") 1041)
     ((equal c "pure") 0)
     (t -1)))
 

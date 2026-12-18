@@ -1259,13 +1259,13 @@
         (t (values (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms))))
     (values (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) (if (null forms) (list nil) forms))))
 
-;; Recognize the twelve static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
-;; `actors`, `jit`, `try`, `dyn`, `ffi`, `pure`).
+;; Recognize the thirteen static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
+;; `actors`, `jit`, `try`, `dyn`, `ffi`, `trace`, `pure`).
 (def xar-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
-      (equal low "dyn") (equal low "ffi") (equal low "pure")))
+      (equal low "dyn") (equal low "ffi") (equal low "trace") (equal low "pure")))
 
 ;; Validate a single static `!cap` capability annotation symbol.
 (def xar-cap-sym-valid-p (x)

@@ -157,6 +157,8 @@
                           (not (null (get opts "out-bin")))))
          (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section"))))
     (cond
+      ((get opts "otel")
+       "--otel is unsupported on freestanding or compact-tc targets")
       ((not (null badk))
        (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
       ((and (not (null caps)) (not (equal caps "none")))

@@ -57,12 +57,17 @@
 ;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
 ;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
 (def xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
+  (xa-air-prep-cmod-mt-otel forms caps-str shk o2 contracts tc-mode mt-opts allow-stash nil))
+
+;; `xa-air-prep-cmod-mt-stash` threading explicit `otel-p` (`cflags` slot 12) into the Layer A OTel stage before `mres0`.
+(def xa-air-prep-cmod-mt-otel (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash otel-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags1 (xa-cflags-with-tc cflags0 no-tc strict-tc))
-         (cflags (xa-cflags-with-mt cflags1 mt-opts))
+         (cflags2 (xa-cflags-with-mt cflags1 mt-opts))
+         (cflags (if otel-p (xa-cflags-put12 cflags2 0 t nil) cflags2))
          (mod-info0 (xa-air-shake-uforms-info forms nil nil))
          (upm (xa-expand-user-macros-pm forms allow-stash nil))
          (uforms (car upm))
@@ -88,10 +93,11 @@
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1s (xa-air-shake-mod-u mod1u shk std-roots has-user-std mod-info))
          (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
-         (mod1c (xa-check-caps-mod
-                  (if (or (null shk) (null (xa-cmod-caps mod1s)))
-                    mod1s
-                    (xa-check-fn-caps-mod mod1s t))))
+         (mod1c0 (xa-check-caps-mod
+                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
+                     mod1s
+                     (xa-check-fn-caps-mod mod1s t))))
+         (mod1c (xa-otel-frontend-stage mod1c0 nil std-roots))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
          (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
     (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))
@@ -1811,7 +1817,7 @@
          (cmod0a (if (not (null cmod0-pre)) cmod0-pre
                    (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
                      (xa-xao-cmod-fp-contract-mode
-                       (xa-air-prep-cmod-mt-stash forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash)
+                       (xa-air-prep-cmod-mt-otel forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash (xa-cli-otel-p))
                        fp-contract))))
          (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
          (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
@@ -2389,6 +2395,8 @@
           ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
           ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off"))
            (xa-obj-cli-parse rest (put opts "fp-contract" (sub a 14 (len a)))))
+          ((equal a "--otel") (xa-obj-cli-parse rest (put opts "otel" t)))
+          ((equal a "--no-otel") (xa-obj-cli-parse rest (put opts "otel" nil)))
           ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
           ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
           ((or (equal a "--a64-dotprod") (equal a "--no-a64-dotprod")) (xa-obj-cli-parse rest opts))
@@ -2589,7 +2597,11 @@
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
          (nursery-bytes (if emb-def-nur 16384 (xa-obj-main-nursery-bytes-td gcsz td)))
          (mc-dir (get opts "mod-cache"))
-         (mc-fp (get opts "mod-cache-comp-fp")))
+         (mc-fp (get opts "mod-cache-comp-fp"))
+         (_ogate (if (and (not (null (get opts "otel")))
+                          (or fs-p (equal (xa-tgt-os td) "none") (xa-obj-wasm-embedded-wo-p wo)))
+                   (error "Target error: --otel is unsupported on freestanding or compact-tc targets")
+                   t)))
     (if emit-rt-p
       (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")))
       (let ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)

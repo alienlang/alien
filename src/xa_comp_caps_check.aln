@@ -766,6 +766,12 @@
          (t
           (xa-uq-eval rhs nil env dead uid (cons (list 'uniq-cast ubase env) kstk) state)))))
     ((equal hn "progn") (xa-uq-eval-seq args env dead uid kstk state))
+    ((and (equal hn "otel-with-sync-op") (pairp args) (pairp (car args)) (pairp (cdr (car args))))
+     (let* ((bs (car args))
+            (tnm (if (symbolp (car bs)) (list (car bs)) nil))
+            (pr (xa-uq-bind-shared-list tnm (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
+            (benv (list (car pr) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) (xa-uq-env-lamfloor env))))
+       (xa-uq-eval (nth 1 bs) nil env dead (cdr pr) (cons (list 'seq (cdr args) benv) kstk) state)))
     ((equal hn "with-arena")
      (let ((aenv (list (xa-uq-env-vars env) (xa-uq-env-ldepth env) (+ (xa-uq-env-adepth env) 1) (xa-uq-env-lamfloor env))))
        (xa-uq-eval-seq args aenv dead uid kstk state)))

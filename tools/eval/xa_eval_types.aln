@@ -949,7 +949,7 @@
 (def xae-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw") (equal low "fs")
       (equal low "net") (equal low "exec") (equal low "actors") (equal low "jit")
-      (equal low "try") (equal low "dyn") (equal low "ffi")))
+      (equal low "try") (equal low "dyn") (equal low "ffi") (equal low "trace")))
 
 ;; Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation.
 (def xae-check-one-cap (sym effset)

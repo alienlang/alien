@@ -403,7 +403,7 @@
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
-      (equal low "dyn") (equal low "ffi")))
+      (equal low "dyn") (equal low "ffi") (equal low "trace")))
 
 ;; Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
 (def xan-eff-var-p (x)

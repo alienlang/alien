@@ -119,7 +119,7 @@
             (let ((rest (sub low 1 (len low))))
               (and (fx> (len rest) 0) (not (equal rest "pure")) (not (equal rest "unique"))
                    (not (xal-t21a-bang-base-p rest))
-                   (not (member rest '("io" "fs" "fs-ro" "fs-rw" "net" "exec" "actors" "jit" "try" "dyn" "ffi"))))))
+                   (not (member rest '("io" "fs" "fs-ro" "fs-rw" "net" "exec" "actors" "jit" "try" "dyn" "ffi" "trace"))))))
            (t (and (not (fx= (at low 0) 58)) (not (fx= (at low 0) 38))
                    (not (xal-t21a-reserved-type-p low))))))))
 
