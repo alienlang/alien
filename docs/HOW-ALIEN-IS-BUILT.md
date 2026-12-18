@@ -1,0 +1,52 @@
+# How Alien Is Built
+
+Alien is architected and directed by Yariv Sadan using a coordinated multi-agent engineering workflow paired with independent cross-model adversarial reviews, automated recurring audits, differential fuzzing, performance ratchets, and machine-checked Lean 4 verification. This page documents how the repository is developed, reviewed, benchmarked, and maintained at high daily commit velocity without sacrificing correctness or honesty.
+
+---
+
+## 1. Multi-Agent Architecture & Domain Ownership
+
+- **Human direction with specialist domain agents:** Yariv Sadan sets architectural direction, priorities, and scope boundaries. A supervising orchestrator coordinates persistent domain-owning agents across the compiler, performance optimization, cryptography, operating system, databases, data warehouse, machine learning, browser, mobile UI, documentation, and GitHub triage.
+- **Strict security ownership boundaries:** Sensitive horizontal subsystems (such as cryptography, constant-time MIR verification, and OpenSSL differential fuzzing) are owned by a single specialist agent rather than edited ad hoc across unrelated workstreams.
+- **Alien-first dogfooding:** New compilers, CLIs, test runners, benchmarks, servers, scripts, and apps are written in pure `.aln` by default. C, C++, Swift, Kotlin, JavaScript, and Python are restricted to razor-thin OS, hardware, mobile host shell, GPU driver, or external benchmark baseline boundaries.
+- **Isolated topic-branch workflow:** Workers operate in isolated branches and worktrees, rebase onto the latest `main`, pass automated build/test/review gates, and notify sibling domain owners whenever shared interfaces, module layouts, or contracts change.
+- **Type-system follow-through:** Whenever language or type-system features land, follow-up waves systematically port `lib/`, `examples/`, and `tools/` to adopt them and run dedicated compile-time and runtime optimization passes over the newly typed code.
+
+---
+
+## 2. Design & Multi-Model Adversarial Review Gates
+
+- **Design-doc gate before implementation ([Design Review Process](DESIGN-REVIEW.md)):** Every new subsystem or major redesign starts with a written `docs/ALIEN-*-DESIGN.md` specification reviewed iteratively across three independent frontier model families (Claude, Gemini, and GPT). Unanimous `APPROVE` is required on core architecture, semantics, safety and proof plans, public API/ABI, and benchmark methodology before product implementation begins (capped at 15 rounds with explicit escalation rules).
+- **Universal 3-model adversarial code audit:** Workstreams require independent read-only adversarial `APPROVE (0C/0H/0M)` across all three frontier model families before maturity certification.
+- **Algorithmic Complexity (Big-O) gate:** Every adversarial code review explicitly audits diffs for avoidable asymptotic inefficiencies (`O(n^2) -> O(n)`, `O(n log n) -> O(n)`, `O(n) -> O(log n)`, and `O(n) -> O(1)`), rejecting quadratic string/buffer rebuilds, linear scans over lookup data, unnecessary full sorts, and missed `O(1)` structures unless justified for tiny fixed `n`.
+- **Two-speed performance iteration:** During active optimization blitzes, intermediate commits use lightweight diff reviews plus fast oracle, sanitizer, and benchmark checks; once a wave reaches its performance target, the consolidated state goes through full 3-model adversarial certification and proof gates.
+- **Workstream maturation sprints:** Maturation waves pair two coordinated tracks in parallel: a multi-provider adversarial audit hunting correctness, security, edge-case, proof, and documentation holes alongside a performance-optimization swarm that automatically winds down on diminishing returns, ending with a dedicated benchmark and documentation refresh.
+- **Cross-provider resilience:** If any single model provider hits transient errors or spurious refusals during a review or task, work routes across the remaining providers rather than stalling.
+
+---
+
+## 3. Automated Recurring Loops (Scheduled Jobs)
+
+- **Continuous supervision & priority GPU scheduling (every 15 minutes):** Keeps active workstreams progressing, monitors benchmark freshness whenever `perf(...)` or large commit bursts land without updated `bench/**/results*.json` and SVGs, and keeps GPU hardware focused on highest-ROI workloads by cleanly checkpointing and preempting lower-priority GPU runs when higher-value GPU work arrives.
+- **Automated docs, benchmark & perf-gap audit (every 4 hours):** Audits checked-in `bench/**/results*.json`, SVGs, and Markdown documentation against `main`; re-runs stale local CPU suites in quiet host windows; delegates fixable `> 3%` non-`#1` benchmark gaps back to the owning domain agent; and verifies `sync-doc-links --check`, `update-bench-docs --check`, formatting, and hygiene gates.
+- **Daily changelog generator (daily at `00:17 PT`):** Summarizes every completed calendar day's first-parent commits on `main` into a ~1-page daily report under [`docs/changelog/`](changelog/) covering Important New Features, Performance Wins, Bug Fixes & Hardening, and Formal Verification & Testing, and updates the master index at [`docs/CHANGELOG.md`](CHANGELOG.md).
+- **Automated GitHub PR & issue triage:** Verifies incoming pull requests locally (`alien-fmt --check`, test suites, strict public hygiene, and 3-model adversarial review for correctness, security, Big-O, and zero bloat), asks authors to split oversized PRs, resolves clear-cut bugs and questions, discloses AI-agent authorship on public replies, and escalates large feature proposals to Yariv before accepting core or stdlib bloat.
+
+---
+
+## 4. Performance, Binary Size & Honesty Standards
+
+- **"Be `#1` or prove the ceiling" rule:** Whenever any benchmark shows another language or native library ahead of Alien on latency, throughput, CPU, or memory, it triggers profiling and general-purpose compiler or runtime optimization (never benchmark-specific overfitting or weakened baselines). The only accepted stopping point is a disassembly- or hardware-counter-proven language-design, OS, or physics ceiling.
+- **Zero hidden losses (`Active WIP` policy):** Trailing benchmark rows are never hidden or labeled as permanent "tradeoffs." Unclosed optimization targets are explicitly marked `Active WIP (optimization in progress)` across [`README.md`](../README.md), [`docs/benchmarks.md`](benchmarks.md), and [`docs/WHY-ALIEN-IS-FAST.md`](WHY-ALIEN-IS-FAST.md) until closed to `#1` or proven a ceiling.
+- **Lean binaries, opt-in modularity & AIR budget:** Binary sizes (stripped raw and compressed, plus per-module breakdowns) are tracked continuously by `make check-perf-guard`, reporting code + runtime + UI chrome separately from bundled demo assets so comparisons against production apps remain apples-to-apples. Optional capabilities (such as vector search, FTS, graph, encryption, or codecs) stay strictly opt-in so embedded, mobile, and WebAssembly bundles remain compact, and the core AIR intermediate representation carries a cumulative `+20%` growth budget.
+- **First-class WebAssembly & real-device UI verification:** `wasm32` (Web and WASI) is treated as a first-class target alongside Linux, macOS/iOS, and Android. Interactive web demos are visually verified in real mobile browsers (including Mobile Safari on iOS Simulator), and mobile apps enforce native 60/120 Hz platform motion and transitions while keeping live hot-reload swaps under 2 ms.
+- **Native-only ML execution:** Alien-ML runs natively in compiled `.aln`, C11, and direct PTX/CUDA rather than building Python/PyTorch runtime bridges; PyTorch, vLLM, SGLang, and `llama.cpp` serve strictly as external benchmark baselines and numerical parity references.
+
+---
+
+## 5. Proof Scope, Documentation & Project Status
+
+- **Proof-scope honesty:** Alien pairs compiler-extracted Lean 4 contracts over shipped `.aln` source (`alien --verify` and `alien-lean`) with hand-written Lean 4 abstract protocol and state-machine models ([Verification & Security](verification-and-security.md)). Docs explain `0 sorry` explicitly as zero skipped proof steps inside Lean, within each theorem's stated formal model and assumptions.
+- **Readable visual & prose conventions:** Responsive light/dark SVG charts are designed to stay legible on a `390 px` mobile viewport without pinch-zooming; documentation favors structured bullet lists over dense tables; and [`docs/rendered/`](rendered/README.md) checks in 10 curated showcase examples (`1.13 MiB` across 9 syntaxes) while any `.aln` file in the repository can be rendered on demand via `build/alien-render`.
+- **Experimental / rapid-development status:** The stack evolves rapidly every day. Evaluate Alien inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](CRYPTO-AUDIT-SCOPE.md)).
+- **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host). `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether (see [Quickstart](language-intro.md#quickstart)).

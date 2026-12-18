@@ -1222,7 +1222,7 @@ make check        # Full gate: test + examples + formal proof verification
 ## Documentation
 
 **Core Language**
-- **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, [How This Was Built & Status](docs/language-intro.md#how-this-was-built--status), and Quickstart.
+- **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, [How Alien Is Built](docs/HOW-ALIEN-IS-BUILT.md), and Quickstart.
 - **[Language Guide](docs/language-guide.md):** Syntax, static typing, ADTs, traits, records, affine `!T`, arenas, and macros.
 - **[Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md):** Architecture survey covering the AIR/MIR compiler, ACR concurrency, stdlib, all 9 pillars, and honest ceilings.
 - **[API & Builtins Reference](docs/api-reference.md):** Builtins, collections, SIMD vectors, actors, and `lib/` index.
