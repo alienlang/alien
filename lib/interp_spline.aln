@@ -42,16 +42,13 @@
   ;; The default permits a 128^2 bicubic grid or a dense 400-center RBF fit.
   (def interp-default-limits () -> InterpLimits (make-interplimits 1048576))
 
-  ;; Private unforgeable challenge/reply tokens for Spline1D closure seals (never exported or stored in user structs).
+  ;; Private token for Spline1D O(1) direct proof records (never exported).
   (type SplineKey (fn () i64))
 
-  ;; Private challenge key passed only by spline-valid? into a Spline1D's closure seal.
-  (def- spline-key () -> i64 1)
+  ;; Private token stored inside SplineProof records (zero closure call).
+  (def- spline-ok () -> i64 1)
 
-  ;; Private reply key returned inside SplineProof only when challenge key and every field match.
-  (def- spline-ok () -> i64 2)
-
-  ;; Private proof record returned by a validated Spline1D's seal closure (never stored directly on Spline1D).
+  ;; Private proof record stored directly on validated Spline1D records (read via raw slots).
   (struct SplineProof
     (ok SplineKey)
     (knots f64-vec)
@@ -61,8 +58,6 @@
     (samples f64-vec)
     (xexp int)
     (yexp int))
-
-  (type SplineSealFn (fn (SplineKey f64-vec f64-vec sym InterpLimits f64-vec int int) (? SplineProof)))
 
   ;; Knots, PPoly coefficients (descending powers) and samples; mode controls behavior off the knot domain. All three
   ;; live in the exact power-of-two frame x 2^-xexp, y 2^-yexp, which is the identity for data of ordinary magnitude.
@@ -74,19 +69,13 @@
     (samples f64-vec)
     (xexp int)
     (yexp int)
-    (seal SplineSealFn))
+    (seal SplineProof))
 
-  ;; Builds a sealed Spline1D whose closure seal binds our private challenge/reply keys to every immutable field.
+  ;; Builds a sealed Spline1D storing a direct proof record bound to every immutable field.
   (def- build-sealed-spline ((x f64-vec) (c f64-vec) (mode sym) (limits InterpLimits)
                              (y f64-vec) (ex int) (ey int)) -> Spline1D
-    (let* ((proof (make-splineproof spline-ok x c mode limits y ex ey))
-           (seal (lambda ((k SplineKey) (x2 f64-vec) (c2 f64-vec) (m2 sym) (l2 InterpLimits)
-                          (y2 f64-vec) (ex2 int) (ey2 int)) -> (? SplineProof)
-                   (if (and (eq k spline-key) (eq x2 x) (eq c2 c) (eq m2 mode)
-                            (eq l2 limits) (eq y2 y) (eq ex2 ex) (eq ey2 ey))
-                     proof
-                     nil))))
-      (make-spline1d x c mode limits y ex ey seal)))
+    (make-spline1d x c mode limits y ex ey
+                   (make-splineproof spline-ok x c mode limits y ex ey)))
 
   ;; Backward-compatible test for ordinary end-polynomial extrapolation.
   (def (spline1d-extrapolate a) ((sp a)) -> bool
@@ -239,23 +228,20 @@
   (def interp-scaled ((v f64-vec) (e int)) -> f64-vec
     (if (and (fixnump e) (fx>= e -1152) (fx<= e 1152)) (scaled v (fx+ e 0)) (f64-vec-make 0 0.0)))
 
-  ;; Verifies a Spline1D in O(1) via its unforgeable closure seal; forged or seal-transplanted structs fail closed.
+  ;; Verifies a Spline1D in O(1) via its direct proof record (raw slot reads, zero closure call) plus O(1) shape guards.
   (def- (spline-valid? a) ((sp a)) -> bool
     (if (and (vecp sp) (fx= (len sp) 9) (eq (slot sp 0) '__struct_interp_spline/spline1d))
-      (let ((sl (slot sp 8)) (x (slot sp 1)) (c (slot sp 2)) (m (slot sp 3))
+      (let ((pr (slot sp 8)) (x (slot sp 1)) (c (slot sp 2)) (m (slot sp 3))
             (l (slot sp 4)) (y (slot sp 5)) (ex (slot sp 6)) (ey (slot sp 7)))
-        (if (and (functionp sl) (f64-vecp x) (f64-vecp c) (symbolp m)
-                 (interplimits-p l) (f64-vecp y) (fixnump ex) (fixnump ey))
-          (let ((pr (funcall sl spline-key x c m l y ex ey)))
-            (and (splineproof-p pr)
-                 (eq (splineproof-ok pr) spline-ok)
-                 (eq (splineproof-knots pr) x)
-                 (eq (splineproof-coefs pr) c)
-                 (eq (splineproof-mode pr) m)
-                 (eq (splineproof-limits pr) l)
-                 (eq (splineproof-samples pr) y)
-                 (eq (splineproof-xexp pr) ex)
-                 (eq (splineproof-yexp pr) ey)))
+        (if (and (splineproof-p pr) (f64-vecp x) (f64-vecp c) (symbolp m)
+                 (interplimits-p l) (f64-vecp y) (frame-exp? ex) (frame-exp? ey))
+          (let ((n (f64-vec-len x)))
+            (and (eq (slot pr 1) spline-ok)
+                 (eq (slot pr 2) x) (eq (slot pr 3) c) (eq (slot pr 4) m)
+                 (eq (slot pr 5) l) (eq (slot pr 6) y) (eq (slot pr 7) ex) (eq (slot pr 8) ey)
+                 (fx= (f64-vec-len c) (fx* 4 (fx- n 1))) (fx= (f64-vec-len y) n)
+                 (let ((xa (f64-vec-ref x 0)) (xb (f64-vec-ref x (fx- n 1))))
+                   (and (finite-p xa) (finite-p xb) (f64< xa xb)))))
           nil))
       nil))
 

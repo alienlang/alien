@@ -5,10 +5,18 @@
   (export InterpGrid interp-grid-nd interp-bicubic interp-grid-at interp-grid-batch
           interp-bicubic-gradient interp-bicubic-gradient-batch)
 
+  ;; Private token and proof record for InterpGrid O(1) direct proofs (never exported).
+  (type GridKey (fn () i64))
+  (def- grid-ok () -> i64 1)
+
+  ;; Private proof record stored directly on validated InterpGrid records (read via raw slots, zero closure call).
+  (struct InterpGridProof
+    (ok GridKey) (axes (vec f64-vec)) (fields (vec f64-vec)) (degree int) (policy sym) (limits s/InterpLimits) (exps i64-vec))
+
   ;; Mixed nodal derivative fields are indexed by the subset of differentiated axes. Axes and fields are stored in an
   ;; exact power-of-two frame: axis i scaled by 2^-exps[i] and values by 2^-exps[d] (all zero at ordinary scales).
   (struct InterpGrid (axes (vec f64-vec)) (fields (vec f64-vec)) (degree int) (policy sym) (limits s/InterpLimits)
-    (exps i64-vec))
+    (exps i64-vec) (seal InterpGridProof))
 
   ;; Reads a slot after a shape check without trusting a forged record's static field type (zero allocation).
   (def- (slot shape field) ((v shape) (i i64)) -> field
@@ -101,26 +109,56 @@
         (if (fx= (f64-vec-len (at f (fx- next 1))) 0) f
           (derive-axes axes (fx+ i 1) step next n bc limits f)))))
 
-  ;; Checks field shapes and finiteness, including a complete check of foreign records.
-  (def- fields-valid? ((fields (vec f64-vec)) (i i64) (n i64)) -> bool
+  ;; Builds a sealed InterpGrid storing a direct proof record bound to every immutable field.
+  (def- build-sealed-grid ((axes (vec f64-vec)) (fields (vec f64-vec)) (degree int) (policy sym)
+                           (limits s/InterpLimits) (exps i64-vec)) -> InterpGrid
+    (make-interpgrid axes fields degree policy limits exps
+                     (make-interpgridproof grid-ok axes fields degree policy limits exps)))
+
+  ;; O(d) structural length and finite endpoint check so even a disassembly relay cannot trigger OOB.
+  (def- axes-shape-size ((axes (vec f64-vec)) (i i64) (min-count i64) (cap i64) (n i64)) -> i64
+    (if (fx= i (len axes)) n
+      (let ((x (slot axes i)))
+        (if (f64-vecp x)
+          (let ((m (f64-vec-len x)))
+            (if (and (fx>= m min-count) (fx<= m (fx/ cap n)))
+              (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x (fx- m 1))))
+                (if (and (finite? a) (finite? b) (f64< a b))
+                  (axes-shape-size axes (fx+ i 1) min-count cap (fx* n m)) 0))
+              0))
+          0))))
+
+  ;; O(2^d) length-only field check (no full-tensor scan).
+  (def- fields-shape-ok? ((fields (vec f64-vec)) (i i64) (n i64)) -> bool
     (or (fx= i (len fields))
         (let ((f (slot fields i)))
-          (and (f64-vecp f) (fx= (f64-vec-len f) n) (finite-vec? f) (fields-valid? fields (fx+ i 1) n)))))
+          (and (f64-vecp f) (fx= (f64-vec-len f) n) (fields-shape-ok? fields (fx+ i 1) n)))))
 
-  ;; Frame exponents are fixnum multiples of 64 within the binary64 range, one per axis plus one for values.
+  ;; Frame exponents are fixnum multiples of 64 within the binary64 range (O(d), d <= 6).
   (def- exps-valid? ((e i64-vec) (i i64)) -> bool
     (or (fx= i (i64-vec-len e))
         (let ((k (i64-vec-ref e i)))
           (and (fixnump k) (fx>= k -1152) (fx<= k 1152) (fx= (fxand k 63) 0) (exps-valid? e (fx+ i 1))))))
 
-  ;; Reconstructs shape invariants from public input rather than trusting cached dimensions.
+  ;; Verifies an InterpGrid in O(1) via its direct proof record (raw slot reads, zero closure call) plus O(d) shape guards.
+  ;; Direct tamper, simple relays, and fabricated proofs fail closed; relay-forged records never raise or read OOB
+  ;; (relay-forged interior knots or untouched values may yield finite locally interpolated results).
   (def- (grid-valid? a) ((g a)) -> bool
-    (and (vecp g) (fx= (len g) 7) (eq (slot g 0) '__struct_interp_nd/interpgrid)
-         (let* ((a (slot g 1)) (f (slot g 2)) (k (slot g 3)) (p (slot g 4)) (cap (s/interp-lane-cap (slot g 5))) (e (slot g 6)))
-           (and (vecp a) (vecp f) (fixnump k) (or (fx= k 1) (fx= k 3)) (symbolp p) (policy? p)
-                (i64-vecp e) (fx= (i64-vec-len e) (fx+ (len a) 1)) (exps-valid? e 0)
-                (let ((n (extent a (fx+ k 0) cap)))
-                  (and (fx> n 0) (fx= (len f) (if (fx= k 1) 1 (fxshl 1 (len a)))) (fields-valid? f 0 n)))))))
+    (if (and (vecp g) (fx= (len g) 8) (eq (slot g 0) '__struct_interp_nd/interpgrid))
+      (let ((ax (slot g 1)) (f (slot g 2)) (k (slot g 3)) (p (slot g 4))
+            (l (slot g 5)) (e (slot g 6)) (pr (slot g 7)))
+        (if (and (vecp ax) (vecp f) (fixnump k) (or (fx= k 1) (fx= k 3)) (symbolp p) (policy? p)
+                 (i64-vecp e) (interpgridproof-p pr))
+          (let ((d (len ax)) (cap (s/interp-lane-cap l)))
+            (and (eq (slot pr 1) grid-ok)
+                 (eq (slot pr 2) ax) (eq (slot pr 3) f) (eq (slot pr 4) k)
+                 (eq (slot pr 5) p) (eq (slot pr 6) l) (eq (slot pr 7) e)
+                 (fx>= d 1) (fx<= d 6) (fx= (i64-vec-len e) (fx+ d 1)) (exps-valid? e 0)
+                 (fx= (len f) (if (fx= k 1) 1 (fxshl 1 d)))
+                 (let ((n (axes-shape-size ax 0 (fx+ k 1) (if (fx= k 3) (fx/ cap (fxshl 1 d)) cap) 1)))
+                   (and (fx> n 0) (fields-shape-ok? f 0 n)))))
+          nil))
+      nil))
 
   ;; Narrows the policy only after its raw representation and fixnum budget were validated.
   (def- (as-limits a) ((l a)) -> s/InterpLimits (slot (vec l) 0))
@@ -144,12 +182,12 @@
         (let* ((d (len axes)) ((e0 !i64-vec) (axis-exps axes 0 (i64-vec-make (fx+ d 1) 0)))
                (ev (s/interp-frame-exp values)) (e (i64-vec-set e0 d ev))
                (fa (framed-axes axes e 0 (vec-make d (f64-vec-make 0 0.0)))) (fv (s/interp-scaled values ev)))
-          (if (fx= k 1) (r/Ok (make-interpgrid fa (vec fv) 1 policy (as-limits limits) e))
+          (if (fx= k 1) (r/Ok (build-sealed-grid fa (vec fv) 1 policy (as-limits limits) e))
             (let* ((count (fxshl 1 d))
                    ((f (!vec f64-vec)) (vec-make count (f64-vec-make 0 0.0)))
                    (fields (derive-axes fa 0 n 1 n bc (as-limits limits) (put f 0 fv))))
               (if (fx= (f64-vec-len (at fields (fx- count 1))) n)
-                (r/Ok (make-interpgrid fa fields 3 policy (as-limits limits) e))
+                (r/Ok (build-sealed-grid fa fields 3 policy (as-limits limits) e))
                 (r/Err "interp: tensor spline solve overflow"))))))))
 
   ;; Fits degree 1 (multilinear) or 3 (tensor not-a-knot cubic) on one to six increasing axes.
@@ -202,15 +240,17 @@
           ((fx= order 0) (put4 wk o (f64- 1.0 z) 0.0 z 0.0))
           (t (put4 wk o (f64/ -1.0 h) 0.0 (f64/ 1.0 h) 0.0))))
 
-  ;; Binds a checked bracket i (-1 when the coordinate is NaN, infinite or rejected by the policy), the
-  ;; normalized offset z, the cell width h and whether clamping moved the coordinate, then evaluates body.
+  ;; Binds a checked bracket i (-1 when the coordinate is NaN, infinite, rejected by policy, or invalid cell),
+  ;; the normalized offset z, the cell width h and whether clamping moved the coordinate, then evaluates body.
   (defmacro with-cell (axis q p i z h clip body)
     `(let* ((ax# ,axis) (q# ,q) (p# ,p) (lo# (f64-vec-ref ax# 0)) (hi# (f64-vec-ref ax# (fx- (f64-vec-len ax#) 1)))
             (v# (if (eq p# 'clamp) (cond ((f64< q# lo#) lo#) ((f64> q# hi#) hi#) (t q#)) q#))
-            (,i (if (finite? q#) (s/spline-find ax# v# 0 (eq p# 'extrapolate)) -1))
-            (x# (if (fx< ,i 0) 0.0 (f64-vec-ref ax# ,i)))
-            (,h (if (fx< ,i 0) 1.0 (f64- (f64-vec-ref ax# (fx+ ,i 1)) x#)))
-            (,z (if (fx< ,i 0) 0.0 (f64/ (f64- v# x#) ,h)))
+            (i0# (if (finite? q#) (s/spline-find ax# v# 0 (eq p# 'extrapolate)) -1))
+            (x0# (if (fx< i0# 0) 0.0 (f64-vec-ref ax# i0#)))
+            (x1# (if (fx< i0# 0) 1.0 (f64-vec-ref ax# (fx+ i0# 1))))
+            (,i (if (and (finite? x1#) (f64< x0# x1#)) i0# -1))
+            (,h (if (fx< ,i 0) 1.0 (f64- x1# x0#)))
+            (,z (if (fx< ,i 0) 0.0 (f64/ (f64- v# x0#) ,h)))
             (,clip (and (fx>= ,i 0) (not (f64= v# q#)))))
        ,body))
 
