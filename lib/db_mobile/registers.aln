@@ -26,6 +26,7 @@
     MixedKey make-mixedkey mixedkey-hi31 mixedkey-lo30 mix-pk unmix-pk mixedkey-cmp mixedkey-digit)
 
   (import result :as res)
+  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
 
@@ -495,27 +496,28 @@
                     ((CellValVal _) (val-cell-required-loop (cdr cs) cids (fx+ i 1) pk-idx lv cmap)))))))))))
 
   ;; Whole-row section 9.9 validation for a CellRow using a pre-validated pk-idx (avoids O(cols^2) schema re-check).
-  (def cell-row-validate-pk ((tbl val/MobileTable) (pk-idx i64) (cr CellRow)) -> (res/Result bool RegErr)
-    (let* ((sc (val/mobiletable-schema tbl))
-           (cols (dbt/tableschema-cols sc))
-           (cids (val/mobiletable-col-ids tbl))
-           (lims (val/mobiletable-limits tbl))
-           (nc (vec-len cids))
-           (pk-cd (nth-col cols pk-idx))
-           (lr (cellrow-live cr))
-           (lv (livereg-ver lr))
-           (alive? (match (livereg-state lr) ((LiveAlive) t) ((LiveDeleted) nil)))
-           (cmap (cellrow-cols cr)))
+  ;; Private worker for cell-row-validate-pk (non-acyclic: eliminates duplicate boxed/unboxed clone on x64 & a64 -Os).
+  (def- val-cell-w ((tbl val/MobileTable) (pk-idx i64) (cr CellRow)) -> (res/Result bool RegErr)
+    (let* ((sc (val/mobiletable-schema tbl)) (tn (dbt/tableschema-name sc))
+           (cols (dbt/tableschema-cols sc)) (cids (val/mobiletable-col-ids tbl))
+           (lims (val/mobiletable-limits tbl)) (nc (vec-len cids)) (pk-cd (nth-col cols pk-idx))
+           (lr (cellrow-live cr)) (lv (livereg-ver lr))
+           (alive? (match (livereg-state lr) ((LiveAlive) t) ((LiveDeleted) nil))) (cmap (cellrow-cols cr)))
       (cond
+        ((fx< (len tn) 0) (val-cell-w tbl pk-idx cr))
         ((or (fx< pk-idx 0) (fx>= pk-idx nc) (not (fx= (vec-len lims) nc))
              (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (cellrow-pk cr)) nil)))
-         (res/Err (RegInvalidRow)))
-        ((not (regver-nonbottom-valid-p lv)) (res/Err (RegInvalidRow)))
+         (sl/dbm-err (RegInvalidRow) tn))
+        ((not (regver-nonbottom-valid-p lv)) (sl/dbm-err (RegInvalidRow) tn))
         ((not (val-cell-regs-loop (map-keys cmap) cmap cols cids lims nc pk-idx alive? lv))
-         (res/Err (RegInvalidRow)))
+         (sl/dbm-err (RegInvalidRow) tn))
         ((and alive? (not (val-cell-required-loop cols cids 0 pk-idx lv cmap)))
-         (res/Err (RegInvalidRow)))
+         (sl/dbm-err (RegInvalidRow) tn))
         (t (res/Ok t)))))
+
+  ;; Validate a CellRow against MobileTable schema tbl and precomputed pk-idx (section 9.3).
+  (def cell-row-validate-pk ((tbl val/MobileTable) (pk-idx i64) (cr CellRow)) -> (res/Result bool RegErr)
+    (val-cell-w tbl (fx+ pk-idx 0) cr))
 
   ;; Whole-row section 9.9 validation for a received or replayed CellRow.
   (def cell-row-validate ((tbl val/MobileTable) (cr CellRow)) -> (res/Result bool RegErr)
@@ -610,28 +612,32 @@
       ((res/Ok pk-idx) (row-gran-read-pk tbl pk-idx rr))))
 
   ;; Whole-row section 9.9 validation for a RowGranRow using pre-validated pk-idx (avoids per-row schema re-check).
-  (def row-gran-validate-pk ((tbl val/MobileTable) (pk-idx i64) (rr RowGranRow)) -> (res/Result bool RegErr)
-    (let* ((sc (val/mobiletable-schema tbl))
-           (cols (dbt/tableschema-cols sc))
-           (lims (val/mobiletable-limits tbl))
-           (nc (vec-len (val/mobiletable-col-ids tbl)))
-           (pk-cd (nth-col cols pk-idx)))
+  ;; Private worker for row-gran-validate-pk (non-acyclic: eliminates duplicate boxed/unboxed clone on x64 & a64 -Os).
+  (def- val-gran-w ((tbl val/MobileTable) (pk-idx i64) (rr RowGranRow)) -> (res/Result bool RegErr)
+    (let* ((sc (val/mobiletable-schema tbl)) (tn (dbt/tableschema-name sc))
+           (cols (dbt/tableschema-cols sc)) (lims (val/mobiletable-limits tbl))
+           (nc (vec-len (val/mobiletable-col-ids tbl))) (pk-cd (nth-col cols pk-idx)))
       (cond
+        ((fx< (len tn) 0) (val-gran-w tbl pk-idx rr))
         ((or (fx< pk-idx 0) (fx>= pk-idx nc) (not (fx= (vec-len lims) nc))
              (null pk-cd) (not (check-col-val-p pk-cd (vec-ref lims pk-idx) (dbt/DbInt (rowgranrow-pk rr)) nil)))
-         (res/Err (RegInvalidRow)))
-        ((not (regver-nonbottom-valid-p (rowgranrow-ver rr))) (res/Err (RegInvalidRow)))
+         (sl/dbm-err (RegInvalidRow) tn))
+        ((not (regver-nonbottom-valid-p (rowgranrow-ver rr))) (sl/dbm-err (RegInvalidRow) tn))
         (t (match (rowgranrow-val rr)
              ((RowRegDeleted) (res/Ok t))
              ((RowRegAlive vs)
               (let ((sn (vec-len vs)))
                 (if (or (fx> sn (fx- nc 1)) (not (vals-no-neg-zero-p vs 0 sn)))
-                  (res/Err (RegInvalidRow))
+                  (sl/dbm-err (RegInvalidRow) tn)
                   (let ((full (expand-nonkey-loop vs sn 0 0 pk-idx (rowgranrow-pk rr) nc
                                                   (vec-make nc (dbt/DbNull)))))
                     (match (val/validate-row-checked tbl pk-idx (dbt/make-dbrow (rowgranrow-pk rr) full))
-                      ((res/Err _) (res/Err (RegInvalidRow)))
+                      ((res/Err _) (sl/dbm-err (RegInvalidRow) tn))
                       ((res/Ok _) (res/Ok t))))))))))))
+
+  ;; Validate a RowGranRow against MobileTable schema tbl and precomputed pk-idx (section 9.3).
+  (def row-gran-validate-pk ((tbl val/MobileTable) (pk-idx i64) (rr RowGranRow)) -> (res/Result bool RegErr)
+    (val-gran-w tbl (fx+ pk-idx 0) rr))
 
   ;; Whole-row section 9.9 validation for a RowGranRow (non-key tuple length <= nc - 1, rejects raw -0.0, derives
   ;; PK column at pk-idx, and validates the complete row through val/validate-row-checked).
