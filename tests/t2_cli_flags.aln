@@ -1773,6 +1773,14 @@
                    "build-games-site rejects missing --out, '//', and symlinked ancestor" f10)))
     f11))
 
+;; Invoke pack-ptx.aln from an isolated working directory so relative traversal tests never touch the repo parent.
+(def- pack-ptx-in-cwd (env-base (cwd str) (ar str) (lib-dir str) (script str) (psrc str) (out-arg str) (pre-e str)) !exec
+  (sh/exec-env env-base
+               (list "/bin/sh" "-c"
+                     "cd \"$1\" && exec \"$2\" --lib-dir \"$3\" \"$4\" --src \"$5\" --out \"$6\" --pre \"$7\""
+                     "_" cwd ar lib-dir script psrc out-arg pre-e)
+               ""))
+
 ;; Verify pack-ptx symlink/FIFO hardening, gen-brotli-dict/gen-cublaslt-fp8 FIFO/ELOOP safety,
 ;; emit-game-sfx symlinked ancestor refusal, alien-eval u64*/shadowed-shift parity, and mutator-srv fmt parity.
 (def- run-tools-script-hardening-group ((alien-eval str) (alien-fmt str) (alien-run str) (tdir str)
@@ -1815,6 +1823,53 @@
                                             "--src" psrc "--out" pout "--pre" pre-e) ""))
          (f3 (chk (and (not (fx= (at r-psf 0) 0)) (s/contains (combined-out r-psf) "not a regular file"))
                   "pack-ptx rejects FIFO inside --src without hanging" f2))
+         (_rmsf (sys-unlink src-fifo))
+         (pvic (sh/path-join hd "pvic"))
+         (pvic-h (sh/path-join pvic "keep.h"))
+         (ppar-c (sh/path-join hd "keep_parent.c"))
+         (pwork (sh/path-join hd "pwork"))
+         (pwork-sub (sh/path-join pwork "sub"))
+         (pwork-ok (sh/path-join pwork "out_ok"))
+         (pwork-c (sh/path-join pwork "keep_cwd.c"))
+         (_mpv (and (sh/mkdir-p pvic) (sh/mkdir-p pwork-sub) (sh/mkdir-p pwork-ok)
+                    (write-file pvic-h "/* keep */\n")
+                    (write-file ppar-c "/* parent */\n")
+                    (write-file pwork-c "/* cwd */\n")))
+         (ar-abs (sh/realpath alien-run))
+         (lib-abs (sh/realpath "lib"))
+         (ptx-abs (sh/realpath "tools/scripts/pack-ptx.aln"))
+         (r-pt1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+                                            "--src" psrc "--out" (sh/path-join pwork "../pvic") "--pre" pre-e) ""))
+         (r-pt2 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc ".." pre-e))
+         (r-pt-rel (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "../pvic" pre-e))
+         (r-pt-sub (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "sub/.." pre-e))
+         (r-pt-cur (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "./." pre-e))
+         (r-pt-r1 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "/." pre-e))
+         (r-pt-r2 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "//." pre-e))
+         (r-pt-r3 (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "/" pre-e))
+         (r-pt-ok (pack-ptx-in-cwd env-base pwork ar-abs lib-abs ptx-abs psrc "out_ok" pre-e))
+         (r-pt3 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+                                            "--src" psrc "--out" pout "--pre" pre-e
+                                            "--emit-corpus" (sh/path-join pwork "../pvic")) ""))
+         (f3b (chk (and (not (fx= (at r-pt1 0) 0)) (not (fx= (at r-pt2 0) 0))
+                        (not (fx= (at r-pt-rel 0) 0)) (not (fx= (at r-pt-sub 0) 0))
+                        (not (fx= (at r-pt-cur 0) 0)) (not (fx= (at r-pt-r1 0) 0))
+                        (not (fx= (at r-pt-r2 0) 0)) (not (fx= (at r-pt-r3 0) 0))
+                        (not (fx= (at r-pt3 0) 0)) (fx= (at r-pt-ok 0) 0)
+                        (sh/file-p (sh/path-join pwork-ok "MANIFEST.txt"))
+                        (s/contains (combined-out r-pt1) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt2) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-rel) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-sub) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-cur) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-r1) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-r2) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt-r3) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt3) "unsafe or symlinked --emit-corpus")
+                        (equal (sh/read-file-or pvic-h "") "/* keep */\n")
+                        (equal (sh/read-file-or ppar-c "") "/* parent */\n")
+                        (equal (sh/read-file-or pwork-c "") "/* cwd */\n"))
+                   "pack-ptx rejects '..' and dot-segment aliases in isolated cwd without deleting sibling/cwd/parent files" f3))
          (r-br1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-brotli-dict.aln"
                                             "--from" fifo "--out-dir" sreal) ""))
          (r-br2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-brotli-dict.aln"
@@ -1824,7 +1879,7 @@
          (f4 (chk (and (not (fx= (at r-br1 0) 0)) (not (fx= (at r-br2 0) 0)) (not (fx= (at r-br3 0) 0))
                        (not (s/contains (combined-out r-br2) "Backtrace:"))
                        (not (s/contains (combined-out r-br3) "Backtrace:")))
-                  "gen-brotli-dict rejects FIFO and ELOOP cleanly without hanging or backtrace" f3))
+                  "gen-brotli-dict rejects FIFO and ELOOP cleanly without hanging or backtrace" f3b))
          (r-fp8 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-cublaslt-fp8.aln"
                                             "--check" eloop-a) ""))
          (f5 (chk (and (not (fx= (at r-fp8 0) 0)) (not (s/contains (combined-out r-fp8) "Backtrace:")))

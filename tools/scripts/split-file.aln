@@ -573,22 +573,26 @@
            (parts (reverse (map-get-or buckets sh nil))))
       (build-shard-texts (cdr order) buckets (cons (vec sh (bytes-concat parts)) acc)))))
 
-;; Extracts form-text list from a list of scanned chunks.
-(def- chunk-form-texts (chunks acc)
+;; Extracts form-text list from scanned chunks, prepending onto acc in O(F) time.
+(def- chunk-form-texts-rev (chunks acc)
   (if (null chunks)
-    (reverse acc)
-    (chunk-form-texts (cdr chunks) (cons (at (car chunks) 2) acc))))
+    acc
+    (chunk-form-texts-rev (cdr chunks) (cons (at (car chunks) 2) acc))))
 
-;; Re-scans every output shard and verifies exact 100% lossless multiset parity of top-level forms.
+;; Extracts form-text list from a list of scanned chunks in order.
+(def- chunk-form-texts (chunks acc)
+  (reverse (chunk-form-texts-rev chunks (reverse acc))))
+
+;; Re-scans every output shard and verifies exact 100% lossless multiset parity of top-level forms in O(F) time.
 (def- rescan-shards-forms (shards acc)
   (if (null shards)
-    (cons 'ok acc)
+    (cons 'ok (reverse acc))
     (let* ((sh (car shards))
            (sr (scan-source-chunks (at sh 1))))
       (if (not (eq (car sr) 'ok))
         (cons 'err (cat "round-trip scan failed on shard " (at sh 0) ": " (cdr sr)))
         (rescan-shards-forms (cdr shards)
-          (append acc (chunk-form-texts (at (cdr sr) 0) nil)))))))
+          (chunk-form-texts-rev (at (cdr sr) 0) acc))))))
 
 ;; Verifies that output shards reproduce every top-level form from original chunks with zero loss.
 (def- verify-lossless-roundtrip (orig-chunks shards)
@@ -1054,7 +1058,8 @@
         (write-file man-abs man-txt)
         (write-file rat-abs rat-txt)
         (sh/write-atomic main-abs "placeholder\n" 493)
-        (let* ((rc-dry (run-split d man-abs rat-rel mm-rel nil nil t nil))
+        (let* ((plan-r (compute-split-plan d man-abs nil nil))
+               (rc-dry (run-split d man-abs rat-rel mm-rel nil nil t nil))
                (rc1 (run-split d man-abs rat-rel mm-rel nil nil nil nil))
                (rc2 (if (fx= rc1 0) (run-split d man-abs rat-rel mm-rel nil nil nil t) 1))
                ;; Overwrite source with a thin driver and verify --check --source-file <backup> still passes.
@@ -1067,7 +1072,9 @@
                (main-exec (sh/exec-p main-abs))
                (rat-out (sh/read-file-or rat-abs ""))
                (mm-out (sh/read-file-or mm-abs ""))
-               (ok (and (fx= rc-dry 0)
+               (ok (and (eq (car plan-r) 'ok)
+                        (fx= (at (cdr plan-r) 4) 5)
+                        (fx= rc-dry 0)
                         (fx= rc1 0)
                         (fx= rc2 0)
                         (fx= rc3 0)
