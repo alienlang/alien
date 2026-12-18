@@ -4,7 +4,7 @@
 (module parquet_bits
   (import result :as r)
   (import columnar_wire :as w)
-  (export width little-n bits-at hybrid-into legacy-into hybrid hybrid-scan-ok? legacy-scan-ok?
+  (export width little-n little-n-in bits-at bits-at-in hybrid-into legacy-into hybrid hybrid-scan-ok? legacy-scan-ok?
           hybrid-encode max-run-values)
 
   ;; The largest value count a single decode may produce (the Parquet i32 page count ceiling).
@@ -14,18 +14,37 @@
   (def width ((n i64)) -> i64
     (if (fx<= n 0) 0 (fx+ 1 (width (fxshr n 1)))))
 
-  ;; Loads k <= 7 little-endian bytes whose extent the caller has checked, one byte at a time (8 bytes could exceed
-  ;; the 61-bit fixnum range; callers pass at most 5).
+  ;; Loads k (0 <= k <= 7) little-endian bytes starting at p, failing closed to 0 on out-of-range inputs
+  ;; (8 bytes could exceed the 61-bit fixnum range; callers pass at most 5).
   (def little-n ((s str) (p i64) (k i64)) -> i64
+    (if (or (fx<= k 0) (fx> k 7) (fx< p 0) (fx> k (fx- (len s) p))) 0
+      (little-loop s p k 0 0)))
+
+  ;; Unchecked twin of little-n for internal decoders whose caller already validated
+  ;; 0 <= p, 0 <= k <= 7, and p + k <= len(s).
+  (def little-n-in ((s str) (p i64) (k i64)) -> i64
     (little-loop s p k 0 0))
 
   ;; Accumulates little-endian bytes from the most significant end down.
   (def- little-loop ((s str) (p i64) (k i64) (i i64) (acc i64)) -> i64
     (if (fx= i k) acc (little-loop s p k (fx+ i 1) (fxor acc (fxshl (byte s (fx+ p i)) (fx* i 8))))))
 
-  ;; Reads a w-bit (w <= 32) LSB-first field at bit offset b of the run starting at q. A 4-byte load is used when it
-  ;; stays inside the string; only the bytes covering the field are read otherwise.
+  ;; Reads a w-bit (w <= 32) LSB-first field at bit offset b of the run starting at q, failing closed to 0 on OOB.
   (def bits-at ((s str) (q i64) (b i64) (wd i64) (mask i64)) -> i64
+    (if (or (fx<= wd 0) (fx> wd 32) (fx< q 0) (fx< b 0)) 0
+      (let* ((pos (fx+ q (fxshr b 3))) (sh (fxand b 7)) (need (fx+ sh wd))
+             (nbytes (fxshr (fx+ need 7) 3)) (slen (len s)))
+        (cond
+          ((or (fx< pos 0) (fx> nbytes (fx- slen pos))) 0)
+          ((fx> need 32)
+           (fxand (fxshr (fxor (bytes-u32-at s pos) (fxshl (byte s (fx+ pos 4)) 32)) sh) mask))
+          ((fx<= (fx+ pos 4) slen)
+           (fxand (fxshr (bytes-u32-at s pos) sh) mask))
+          (t (fxand (fxshr (little-loop s pos nbytes 0 0) sh) mask))))))
+
+  ;; Unchecked twin of bits-at for internal decoders whose caller already validated
+  ;; q + ceil((b + wd) / 8) <= len(s) and 0 <= wd <= 32; a 5-byte load then stays in bounds.
+  (def bits-at-in ((s str) (q i64) (b i64) (wd i64) (mask i64)) -> i64
     (let* ((pos (fx+ q (fxshr b 3))) (sh (fxand b 7)) (need (fx+ sh wd)))
       (cond
         ((fx= wd 0) 0)
@@ -33,7 +52,7 @@
          (let ((lo (bytes-u32-at s pos)))
            (if (fx<= need 32) (fxand (fxshr lo sh) mask)
              (fxand (fxshr (fxor lo (fxshl (byte s (fx+ pos 4)) 32)) sh) mask))))
-        (t (fxand (fxshr (little-n s pos (fxshr (fx+ need 7) 3)) sh) mask)))))
+        (t (fxand (fxshr (little-loop s pos (fxshr (fx+ need 7) 3) 0 0) sh) mask)))))
 
   ;; Marks a failed decode in the first target slot.
   (def- fail ((out !i64-vec) (first i64)) -> !i64-vec (i64-vec-set out first -1))
@@ -46,7 +65,7 @@
   (def- unpack ((s str) (q i64) (wd i64) (mask i64) (mx i64) (b i64) (i i64) (stop i64) (out !i64-vec) (first i64))
     -> !i64-vec
     (if (fx= i stop) out
-      (let ((x (bits-at s q b wd mask)))
+      (let ((x (bits-at-in s q b wd mask)))
         (if (fx> x mx) (fail out first)
           (unpack s q wd mask mx (fx+ b wd) (fx+ i 1) stop (i64-vec-set out i x) first)))))
 
@@ -178,7 +197,7 @@
                      (runs s (fx+ q bytes) end wd mask mx v (fx+ i take) stop first))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (fail out first)
-                   (let ((v (little-n s q z)))
+                   (let ((v (little-n-in s q z)))
                      (if (or (fx> v mask) (fx> v mx)) (fail out first)
                        (runs s (fx+ q z) end wd mask mx (fill out i (fx+ i take) v) (fx+ i take) stop first)))))))))))
 
@@ -218,7 +237,7 @@
   (def- unpack-scan-ok? ((s str) (q i64) (wd i64) (mask i64) (mx i64) (b i64) (left i64)) -> bool
     (cond
       ((fx<= left 0) t)
-      ((fx> (bits-at s q b wd mask) mx) nil)
+      ((fx> (bits-at-in s q b wd mask) mx) nil)
       (t (unpack-scan-ok? s q wd mask mx (fx+ b wd) (fx- left 1)))))
 
   ;; Zero-allocation scan verifying all hybrid RLE/bit-packed runs cover left values within [p, end) and <= mx.
@@ -235,7 +254,7 @@
                     (runs-scan-ok? s (fx+ q bytes) end wd mask mx (fx- left take)))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) nil
-                   (let ((v (little-n s q z)))
+                   (let ((v (little-n-in s q z)))
                      (and (fx<= v mask) (fx<= v mx)
                           (runs-scan-ok? s (fx+ q z) end wd mask mx (fx- left take))))))))))))
 
