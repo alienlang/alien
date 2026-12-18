@@ -2131,7 +2131,8 @@
 ;; True when `op` is a binary vector opcode legalized lane-wise by splitting into two 128-bit NEON ops.
 (def- xa-be-a64-w256-bin-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div")
-      (equal op "v.xor") (equal op "v.or") (equal op "v.and") (equal op "v.min") (equal op "v.max")))
+      (equal op "v.xor") (equal op "v.or") (equal op "v.and") (equal op "v.min") (equal op "v.max")
+      (equal op "v.umin") (equal op "v.umax")))
 
 ;; True when no block parameter in `ps` carries a vector type wider than 16 bytes.
 (def- xa-be-a64-w256-params-ok-p (ps)

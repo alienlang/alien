@@ -701,6 +701,41 @@
        "    (block done ((ix i64)) (ret d))\n"
        "    (block done2 ((iy i64)) (ret a))))\n"))
 
+;; Direct `v.sad` AIR fixture packing lane0*10000+lane1 for non-symmetric Wasm32 SIMD128 verification.
+(def- xa-be-wasm-vsad-st-src ()
+  (cat "(air-module m\n"
+       "  (func vsad_test ((pa ptr) (pb ptr)) -> (i64)\n"
+       "    (block entry ((pa ptr) (pb ptr))\n"
+       "      (= (va (vec i8 16)) (v.load (type (vec i8 16)) pa (i 0)))\n"
+       "      (= (vb (vec i8 16)) (v.load (type (vec i8 16)) pb (i 0)))\n"
+       "      (= (s (vec i64 2)) (v.sad va vb))\n"
+       "      (= (l0 i64) (v.extract (type i64) s (i 0)))\n"
+       "      (= (l1 i64) (v.extract (type i64) s (i 1)))\n"
+       "      (= (m i64) (l.mul l0 (i 10000)))\n"
+       "      (= (r i64) (l.add m l1))\n"
+       "      (ret r))))\n"))
+
+;; Emit a standalone Wasm32 module exporting `vsad_test(pa, pb) -> i64` and `memory` for live engine testing.
+(def xa-be-wasm-vsad-selftest-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (pr (xa-air-parse-str (xa-be-wasm-vsad-st-src)))
+         (fn0 (car (xa-air-mod-funcs (cdr pr))))
+         (infos (put (put (map) "rt_wasm_oob_trap" '(1)) "__wasm_chk16" '(2)))
+         (mc (put (put (map) "nogc" (map)) "fns" infos))
+         (rec (car (xa-be-wasm-compile-fn fn0 nil nil nil mc)))
+         (pp (xa-obj-wasm-pp-body (reverse (nth 4 rec)) 2 (nth 3 rec) (list 126) 0))
+         (f0 (list 0 (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (put (put (map) 1 1) 2 2) (nth 3 pp) nil)))
+         (f-trap (list 1 nil (list 0)))
+         (f-chk (list 2 nil (list 32 0)))
+         (bs (xa-obj-wasm-emit
+               (list (cons 'types (list (list (list 127 127) (list 126)) (list nil nil) (list (list 127) (list 127))))
+                     (cons 'funcs (list f0 f-trap f-chk))
+                     (cons 'memory (list 1 1))
+                     (cons 'globals (xa-be-wasm-globals 61440 0 0 (map)))
+                     (cons 'exports (list (list "vsad_test" 0 0) (list "memory" 2 0)))))))
+    (xa-obj-write-file (car av) bs)
+    0))
+
 ;; Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt.
 (def xa-be-wasm-w256-selftest ()
   (let* ((infos (put (put (put (put (map) "rt_wasm_oob_trap" '(0)) "__wasm_chk16" '(1))
@@ -724,8 +759,16 @@
          (dbody (if (null drec) nil (reverse (nth 4 drec))))
          (has-f32-sqrt (xa-be-wasm-bytes-has3-p dbody 253 227 1))
          (has-f32-div (xa-be-wasm-bytes-has3-p dbody 253 231 1))
+         (spr (xa-air-parse-str (xa-be-wasm-vsad-st-src)))
+         (sfn0 (if (car spr) (car (xa-air-mod-funcs (cdr spr))) nil))
+         (srec (if (null sfn0) nil (car (xa-be-wasm-compile-fn sfn0 nil nil nil mc))))
+         (sbody (if (null srec) nil (reverse (nth 4 srec))))
+         (has-ext-lo-u (xa-be-wasm-bytes-has3-p sbody 253 201 1))
+         (has-ext-hi-u (xa-be-wasm-bytes-has3-p sbody 253 202 1))
+         (no-ext-hi-s (not (xa-be-wasm-bytes-has3-p sbody 253 200 1)))
          (ok (and (not (null fn1)) (not (xa-air-opt-lv-avx2-p fn1))
-                  has-ld16 has-st16 has-nloop bad-ok has-f32-sqrt has-f32-div)))
+                  has-ld16 has-st16 has-nloop bad-ok has-f32-sqrt has-f32-div
+                  has-ext-lo-u has-ext-hi-u no-ext-hi-s)))
     (if ok
       t
       (error (cat "wasm-w256 selftest: "

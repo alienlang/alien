@@ -1064,15 +1064,15 @@ unused entries `(1e300, -1)`) and the candidate pairs (a min-heap). Every argume
 payload) is checked before use and a bad one traps; the vector a builtin returns is updated in place only when it is a
 uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is returned and the argument is unchanged.
 
-- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2303):**
+- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2371):**
   - **Signature:** `(f32-vec-dot-batch q fl dim stride ids off cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`.
-- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2314):**
+- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2382):**
   - **Signature:** `(f32-vec-dot-rows q fl dim stride start cnt out)`
   - **Cap:** `pure`
   - **Description:** As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`.
-- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2329):**
+- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2397):**
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
@@ -1294,11 +1294,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
-- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1599):**
+- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1630):**
   - **Signature:** `(u8-vec-find v byte start)`
   - **Cap:** `pure`
-  - **Description:** 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent.
-- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1595):**
+  - **Description:** 64-wide AVX-512BW / 32-wide AVX2 (`vpcmpeqb`/`kmovq`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent.
+- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1626):**
   - **Signature:** `(u8-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Exact sum of all bytes in `v`.
@@ -1381,15 +1381,15 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
 - **Inline codegen:** On statically typed `str`, `-O1`/`-O2` lower to two bounds compares and one unaligned load (x86-64 `movzx`/`mov` + `bswap`, AArch64 `ldrh`/`ldr` + `rev`).
 - **64-bit tagging:** `bytes-i64-at` and `bytes-u64-at` tag values inside fixnum range (`[-2^60, 2^60 - 1]` signed, `< 2^60` unsigned) inline and allocate an exact BigInt only on the cold out-of-range path.
 
-- **[`bytes-skip-ws`](../src/xa_air_rt_w1_data_bytes.aln#L960):**
+- **[`bytes-skip-ws`](../src/xa_air_rt_w1_data_bytes.aln#L963):**
   - **Signature:** `(bytes-skip-ws s idx)`
   - **Cap:** `pure`
   - **Description:** Advance `idx` past ASCII whitespace (inline fast path in `-O2`).
-- **[`bytes-scan-atom`](../src/xa_air_rt_w1_data_bytes.aln#L1035):**
+- **[`bytes-scan-atom`](../src/xa_air_rt_w1_data_bytes.aln#L1043):**
   - **Signature:** `(bytes-scan-atom s idx)`
   - **Cap:** `pure`
   - **Description:** Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT.
-- **[`bytes-find-byte`](../src/xa_air_rt_w1_data_bytes.aln#L947):**
+- **[`bytes-find-byte`](../src/xa_air_rt_w1_data_bytes.aln#L950):**
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
@@ -1449,7 +1449,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-patch-u32 s idx val)`
   - **Cap:** `pure`
   - **Description:** Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order.
-- **[`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1535):**
+- **[`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1603):**
   - **Signature:** `(bytes-write-file data path mode)`
   - **Cap:** `!fs`
   - **Description:** Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`).
