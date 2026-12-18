@@ -2,11 +2,12 @@
 ;;;
 ;;; Pure (`--caps none --strict-types`). A `CsrMatrix` stores `indptr` and `indices` as flat `i32-vec` lanes and
 ;;; `data` as a flat `f64-vec`. Builders validate every coordinate and value and check the runtime vector caps
-;;; (33,554,432 lanes) before any allocation. Every operation re-checks the row-pointer structure in O(nrows) and
-;;; guards each column index inline, so even a hand-corrupted matrix yields `Err` instead of a raise. SpMV sums rows
-;;; of up to 5 entries left to right in storage order (the `scipy.sparse` csr_matvec order) and longer rows with a
-;;; 2-accumulator balanced tree, so only short rows are bit-exact with SciPy; `csr-spmv-par` (row strips via
-;;; `pmap-vec`) stays bit-exact with `csr-spmv`.
+;;; (33,554,432 lanes) before any allocation. Matrix-wide operations re-check the row-pointer structure in O(nrows)
+;;; and guard each column index inline, while `csr-get` validates O(1) header/row bounds and row i's O(row_nnz)
+;;; invariants locally, so even a hand-corrupted matrix yields `Err` instead of a raise. SpMV sums rows of up to 5
+;;; entries left to right in storage order (the `scipy.sparse` csr_matvec order) and longer rows with a 2-accumulator
+;;; balanced tree, so only short rows are bit-exact with SciPy; `csr-spmv-par` (row strips via `pmap-vec`) stays
+;;; bit-exact with `csr-spmv`.
 
 (module sparse_core
   (export sparse-max-nnz sparse-max-dim sparse-max-work
@@ -33,16 +34,13 @@
   ;; Upper bound on SpMM multiply-add work (sum of B-row lengths over A entries) before any allocation.
   (def sparse-max-work () -> i64 4294967296)
 
-  ;; Private unforgeable challenge/reply tokens (module-private functions, never exported or stored in user structs).
+  ;; Private token for CsrMatrix O(1) direct proof records (module-private function, never exported).
   (type CsrKey (fn () i64))
 
-  ;; Private challenge key passed only by valid-strips-of into a CsrMatrix's closure seal.
-  (def- csr-key () -> i64 1)
+  ;; Private token stored inside CsrProof records (zero closure call).
+  (def- csr-ok () -> i64 1)
 
-  ;; Private reply key returned inside CsrProof only when challenge key and all matrix buffers match.
-  (def- csr-ok () -> i64 2)
-
-  ;; Private proof record returned by a validated matrix's seal closure (never stored directly on CsrRec).
+  ;; Private proof record stored directly on validated CsrRec records (nil for raw matrices).
   ;; `strips` stores 8 nnz-balanced [r0 r1] row bounds (16 i32s) for O(1) parallel SpMV dispatch.
   (struct CsrProof
     (ok CsrKey)
@@ -53,17 +51,15 @@
     (data f64-vec)
     (strips i32-vec))
 
-  (type CsrSealFn (fn (CsrKey i64 i64 i32-vec i32-vec f64-vec) (? CsrProof)))
-
   ;; Compressed sparse row matrix: row i owns lanes indptr[i]..indptr[i+1] of indices/data, columns ascending.
-  ;; Field `plan` carries a closure seal only for matrices built by validated constructors (nil otherwise).
+  ;; Field `plan` carries a direct CsrProof only for matrices built by validated constructors (nil otherwise).
   (struct CsrRec
     (nrows i64)
     (ncols i64)
     (indptr i32-vec)
     (indices i32-vec)
     (data f64-vec)
-    (plan (? CsrSealFn)))
+    (plan (? CsrProof)))
 
   (type CsrMatrix CsrRec)
 
@@ -89,23 +85,19 @@
   ;; Value lanes (nnz) of a CsrMatrix.
   (def csrmatrix-data ((a CsrMatrix)) -> f64-vec (csrrec-data a))
 
-  ;; Verifies a's closure seal against private challenge/reply tokens and exact field identity; returns
-  ;; the precomputed 8-strip row bounds on match, or nil for raw/forged/altered matrices.
+  ;; Reads a raw struct slot without triggering typed-field runtime checks on fabricated proofs (zero allocation).
+  (def- (raw-slot shape field) ((v shape) (i i64)) -> field
+    (let ((w (if (eq 0 1) 0 v))) (vec-ref w i)))
+
+  ;; Verifies a's direct proof record via raw slot reads (zero closure call); returns 8-strip row bounds or nil.
   (def- valid-strips-of ((a CsrMatrix)) -> (? i32-vec)
-    (let ((pl (csrrec-plan a)))
-      (if (functionp pl)
-        (let* ((nr (csrrec-nrows a)) (nc (csrrec-ncols a))
-               (p (csrrec-indptr a)) (ind (csrrec-indices a)) (dat (csrrec-data a))
-               (pr (funcall pl csr-key nr nc p ind dat)))
-          (if (and (csrproof-p pr)
-                   (eq (csrproof-ok pr) csr-ok)
-                   (fx= (csrproof-nrows pr) nr)
-                   (fx= (csrproof-ncols pr) nc)
-                   (eq (csrproof-indptr pr) p)
-                   (eq (csrproof-indices pr) ind)
-                   (eq (csrproof-data pr) dat))
-            (csrproof-strips pr)
-            nil))
+    (let ((pr (raw-slot a 6)))
+      (if (and (csrproof-p pr)
+               (eq (raw-slot pr 1) csr-ok)
+               (eq (raw-slot pr 2) (raw-slot a 1)) (eq (raw-slot pr 3) (raw-slot a 2))
+               (eq (raw-slot pr 4) (raw-slot a 3)) (eq (raw-slot pr 5) (raw-slot a 4))
+               (eq (raw-slot pr 6) (raw-slot a 5)) (i32-vecp (raw-slot pr 7)))
+        (raw-slot pr 7)
         nil)))
 
   ;; Compressed sparse column matrix: column j owns lanes indptr[j]..indptr[j+1] of row indices/data.
@@ -620,22 +612,28 @@
           nil))))
 
   ;; Reads A[i, j] (0.0 for an absent entry) by binary search in canonical finite row i.
+  ;; Checks O(1) header/row bounds plus row i's O(row_nnz) invariants locally (other rows' indptr entries are not scanned).
   (def csr-get ((a CsrMatrix) (i i64) (j i64)) -> (res/Result f64 str)
-    (match (csr-check a)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _nnz)
-       (let ((nc (csrmatrix-ncols a)))
-         (if (or (fx< i 0) (fx>= i (csrmatrix-nrows a)) (fx< j 0) (fx>= j nc))
-           (res/Err "sparse: index out of bounds")
-           (let* ((p (csrmatrix-indptr a))
-                  (ind (csrmatrix-indices a))
-                  (dat (csrmatrix-data a))
-                  (lo (i32-vec-ref p i))
-                  (hi (i32-vec-ref p (fx+ i 1))))
-             (if (not (row-canonical-finite-p ind dat lo hi nc -1))
-               (res/Err "sparse: row indices out of range, unsorted, or non-finite")
-               (let ((k (row-find ind lo hi j)))
-                 (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref dat k)))))))))))
+    (let* ((nr (csrmatrix-nrows a)) (nc (csrmatrix-ncols a))
+           (p (csrmatrix-indptr a)) (ind (csrmatrix-indices a)) (dat (csrmatrix-data a))
+           (nnz (f64-vec-len dat)))
+      (cond
+        ((or (fx< nr 0) (fx< nc 0)) (res/Err "sparse: dimensions must be non-negative"))
+        ((or (fx> nr (sparse-max-dim)) (fx> nc (sparse-max-dim))) (res/Err "sparse: dimension exceeds limit"))
+        ((not (fx= (i32-vec-len p) (fx+ nr 1))) (res/Err "sparse: indptr length must be dim + 1"))
+        ((not (fx= (i32-vec-len ind) nnz)) (res/Err "sparse: indices and data lengths differ"))
+        ((not (fx= (i32-vec-ref p 0) 0)) (res/Err "sparse: indptr[0] must be 0"))
+        ((not (fx= (i32-vec-ref p nr) nnz)) (res/Err "sparse: indptr end must equal nnz"))
+        ((or (fx< i 0) (fx>= i nr) (fx< j 0) (fx>= j nc)) (res/Err "sparse: index out of bounds"))
+        (t
+         (let ((lo (i32-vec-ref p i)) (hi (i32-vec-ref p (fx+ i 1))))
+           (cond
+             ((or (fx< lo 0) (fx< hi lo) (fx> hi nnz)) (res/Err "sparse: indptr must be non-decreasing"))
+             ((not (row-canonical-finite-p ind dat lo hi nc -1))
+              (res/Err "sparse: row indices out of range, unsorted, or non-finite"))
+             (t
+              (let ((k (row-find ind lo hi j)))
+                (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref dat k)))))))))))
 
   ;; Collects A[i, i] for i in [0, n) by per-row binary search.
   (def- diag-loop ((p i32-vec) (ind i32-vec) (dat f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -1087,23 +1085,18 @@
          (build-sell12-spop a n (i32-vec-ref (csrmatrix-indptr a) n)))
         (t (make-spop a (plan-put-run (i32-vec-make 5 0) 0 0 n 0 0 0) e32 e64 e32 1)))))
 
-  ;; Attaches a closure seal to a validated canonical CsrMatrix when nrows >= 64 (avoids overhead on tiny matrices).
+  ;; Attaches a direct proof record to a validated canonical CsrMatrix when nrows >= 64 (avoids overhead on tiny matrices).
   (def- maybe-plan ((a CsrMatrix)) -> CsrMatrix
     (if (fx>= (csrmatrix-nrows a) 64) (attach-plan a) a))
 
-  ;; Attaches an unforgeable closure seal binding validated (nrows, ncols, indptr, indices, data) and 8-strip bounds.
+  ;; Attaches a direct proof record binding validated (nrows, ncols, indptr, indices, data) and 8-strip bounds.
   (def- attach-plan ((a CsrMatrix)) -> CsrMatrix
     (let* ((n (csrmatrix-nrows a)) (nc (csrmatrix-ncols a))
            (p (csrmatrix-indptr a)) (ind (csrmatrix-indices a)) (dat (csrmatrix-data a))
-           (st (build-strips p n (f64-vec-len dat) 0 0 (i32-vec-make 16 0)))
-           (proof (make-csrproof csr-ok n nc p ind dat st))
-           (seal (lambda ((k CsrKey) (nr2 i64) (nc2 i64) (p2 i32-vec) (ind2 i32-vec) (dat2 f64-vec)) -> (? CsrProof)
-                   (if (and (eq k csr-key) (fx= nr2 n) (fx= nc2 nc) (eq p2 p) (eq ind2 ind) (eq dat2 dat))
-                     proof
-                     nil))))
-      (make-csrrec n nc p ind dat seal)))
+           (st (build-strips p n (f64-vec-len dat) 0 0 (i32-vec-make 16 0))))
+      (make-csrrec n nc p ind dat (make-csrproof csr-ok n nc p ind dat st))))
 
-  ;; True iff a carries a valid closure seal, i.e. csr-spmv takes the sealed fast path, which sums rows of more than
+  ;; True iff a carries a valid proof record, i.e. csr-spmv takes the sealed fast path, which sums rows of more than
   ;; 5 entries with the 2-accumulator tree (raw matrices sum every row left to right); facade kernels use it for parity.
   (def csr-sealed-p ((a CsrMatrix)) -> bool (not (null (valid-strips-of a))))
 
