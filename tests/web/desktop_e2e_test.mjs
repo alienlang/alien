@@ -4205,7 +4205,7 @@ async function testWaveV23BFinal() {
   assert.equal(workletSha, '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9');
   const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
   assert.equal(manifest.aosd1_digest, EXPECTED_AOSD1);
-  assert.equal(manifest.kernel.exports.length, 18);
+  assert.equal(manifest.kernel.exports.length, 20);
   assert.ok(manifest.kernel.gzip_bytes <= 385000, `kernel gz ${manifest.kernel.gzip_bytes} > 385000`);
   assert.ok(manifest.workers.alien_term.gzip_bytes <= 46080, `alien_term.wasm gz ${manifest.workers.alien_term.gzip_bytes} > 46080`);
   assert.equal(manifest.workers.alien_term.max_pages, 64);

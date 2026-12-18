@@ -1,6 +1,6 @@
 // tests/web/desktop_fs_sync_e2e.mjs -- Node v24 Wasm32 Desktop AlienFS Persistence E2E Suite
 // Verifies:
-//   - Zero-import alien_os_desktop.wasm ABI (0 imports, exact 18 exports with pinned signatures, 1 memory
+//   - Zero-import alien_os_desktop.wasm ABI (0 imports, exact 20 exports with pinned signatures, 1 memory
 //     128..4096 pages) and a 64 MiB peak linear-memory ceiling across a 1 MiB seed/persist + 64 KiB put
 //   - Security fences: rejected afs_* clock rewinds never move kernel time, watchdog gaps lock + fence,
 //     supplied now_ms validated on every host_fs_* op, strict afs_* schemas, FS handle k_read ERR_PERM,
@@ -49,7 +49,8 @@ const EXPECTED_EXPORTS = [
   'alien_abi_version:function', 'alien_last_error:function', 'alien_wasm_gc_stress:function',
   'alien_wasm_gc_stress_count:function', 'alien_out_ptr:function', 'alien_out_len:function',
   'alien_out_reset:function', 'alien_exit_code:function', 'alien_lib_init:function',
-  'alien_lib_thread_detach:function', 'alien_lib_shutdown:function',
+  'alien_lib_thread_detach:function', 'alien_lib_thread_trim:function',
+  'alien_gc_stats:function', 'alien_lib_shutdown:function',
 ].sort();
 
 // Mock OPFS with a real durability model: write() lands in the volatile view, flush() publishes it to the durable view,
@@ -204,7 +205,8 @@ const EXPECTED_SIGS = {
   alien_wasm_alloc: '(i32)->(i32)', alien_wasm_free: '(i32,i32)->()', alien_wasm_reset: '()->()', alien_abi_version: '()->(i32)',
   alien_last_error: '()->(i32)', alien_wasm_gc_stress: '(i32)->()', alien_wasm_gc_stress_count: '()->(i64)', alien_out_ptr: '()->(i32)',
   alien_out_len: '()->(i32)', alien_out_reset: '()->()', alien_exit_code: '()->(i32)', alien_lib_init: '()->(i32)',
-  alien_lib_thread_detach: '()->(i32)', alien_lib_shutdown: '()->(i32)',
+  alien_lib_thread_detach: '()->(i32)', alien_lib_thread_trim: '()->(i64)',
+  alien_gc_stats: '(i32)->(i32)', alien_lib_shutdown: '()->(i32)',
 };
 
 // Minimal Wasm binary reader returning { imports, memories, sigs } (type/import/function/memory/export sections).
@@ -242,13 +244,13 @@ async function testAbiAllowlist() {
   const mod = await WebAssembly.compile(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'desktop kernel must have 0 Wasm imports');
   const gotExports = WebAssembly.Module.exports(mod).map((e) => `${e.name}:${e.kind}`).sort();
-  assert.deepEqual(gotExports, EXPECTED_EXPORTS, 'exact 18-export ABI allowlist mismatch');
+  assert.deepEqual(gotExports, EXPECTED_EXPORTS, 'exact 20-export ABI allowlist mismatch');
   const abi = readWasmAbi(WASM_BYTES);
   assert.equal(abi.imports, 0);
   assert.deepEqual(abi.sigs, EXPECTED_SIGS, 'exported function signatures drifted');
   assert.deepEqual(abi.memories, [{ min: 128, max: 4096 }], 'exactly one defined memory with 128..4096 pages');
   assert.ok(WASM_BYTES.byteLength <= 1800000, 'raw kernel bytes ceiling');
-  console.log(`[PASS] Node E2E 1: Wasm ABI (0 imports, 18 exports + pinned signatures, memory 128..4096 pages, ${WASM_BYTES.byteLength} B raw)`);
+  console.log(`[PASS] Node E2E 1: Wasm ABI (0 imports, 20 exports + pinned signatures, memory 128..4096 pages, ${WASM_BYTES.byteLength} B raw)`);
 }
 
 async function testPersistenceReloadAndOps() {
