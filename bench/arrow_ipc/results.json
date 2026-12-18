@@ -2,211 +2,251 @@
   "cases": [
     {
       "alien_cpu_ms": 26.0,
-      "alien_ms": 21.3,
-      "alien_over_pyarrow": "56.05x",
-      "alien_rss_mib": 100.12109375,
+      "alien_ms": 21.5,
+      "alien_over_pyarrow": "58.11x",
+      "alien_rss_mib": 100.30859375,
       "alien_samples_ms": [
-        20.7,
-        21.3,
-        23.9
+        21.5,
+        20.8,
+        21.4,
+        21.5,
+        24.1
       ],
       "case": "read file (plain)",
-      "pyarrow_cpu_ms": 6.0,
-      "pyarrow_ms": 0.38,
-      "pyarrow_rss_mib": 56.46875,
+      "pyarrow_cpu_ms": 3.0,
+      "pyarrow_ms": 0.37,
+      "pyarrow_rss_mib": 53.87109375,
       "pyarrow_samples_ms": [
-        0.35,
-        0.96,
-        0.38
+        0.42,
+        0.37,
+        0.41,
+        0.37,
+        0.37
       ]
     },
     {
-      "alien_cpu_ms": 26.0,
-      "alien_ms": 20.8,
-      "alien_over_pyarrow": "1.22x",
-      "alien_rss_mib": 100.125,
+      "alien_cpu_ms": 24.0,
+      "alien_ms": 21.1,
+      "alien_over_pyarrow": "1.17x",
+      "alien_rss_mib": 100.3125,
       "alien_samples_ms": [
-        20.9,
-        20.8,
-        20.5
+        20.4,
+        21.6,
+        24.3,
+        21.1,
+        21.1
       ],
       "case": "read file via OSFile (plain)",
-      "pyarrow_cpu_ms": 61.0,
-      "pyarrow_ms": 17.0,
-      "pyarrow_rss_mib": 256.82421875,
+      "pyarrow_cpu_ms": 177.0,
+      "pyarrow_ms": 18.1,
+      "pyarrow_rss_mib": 254.87890625,
       "pyarrow_samples_ms": [
-        18.13,
-        17.0,
-        16.96
+        18.1,
+        17.94,
+        18.19,
+        19.27,
+        17.96
       ]
     },
     {
       "alien_cpu_ms": 2.0,
-      "alien_ms": 2.3,
-      "alien_over_pyarrow": "46.00x",
-      "alien_rss_mib": 100.4453125,
+      "alien_ms": 2.2,
+      "alien_over_pyarrow": "44.00x",
+      "alien_rss_mib": 101.09375,
       "alien_samples_ms": [
-        2.3,
-        2.4,
-        2.3
+        2.1,
+        2.2,
+        2.1,
+        2.2,
+        2.2
       ],
       "case": "read in-memory bytes (plain)",
       "pyarrow_cpu_ms": 1.0,
       "pyarrow_ms": 0.05,
-      "pyarrow_rss_mib": 153.734375,
+      "pyarrow_rss_mib": 154.98828125,
       "pyarrow_samples_ms": [
         0.05,
-        0.07,
+        0.05,
+        0.05,
+        0.08,
         0.05
       ]
     },
     {
       "alien_cpu_ms": 2.0,
-      "alien_ms": 2.4,
-      "alien_over_pyarrow": "0.08x",
-      "alien_rss_mib": 100.453125,
+      "alien_ms": 2.1,
+      "alien_over_pyarrow": "0.07x",
+      "alien_rss_mib": 101.08984375,
       "alien_samples_ms": [
-        2.3,
-        2.4,
-        2.4
+        2.1,
+        2.1,
+        2.1,
+        2.1,
+        2.2
       ],
       "case": "read in-memory bytes + full validation (plain)",
-      "pyarrow_cpu_ms": 177.0,
-      "pyarrow_ms": 28.88,
-      "pyarrow_rss_mib": 155.0234375,
+      "pyarrow_cpu_ms": 175.0,
+      "pyarrow_ms": 28.68,
+      "pyarrow_rss_mib": 154.99609375,
       "pyarrow_samples_ms": [
-        28.88,
-        28.95,
-        28.82
+        23.48,
+        28.73,
+        27.33,
+        28.68,
+        28.78
       ]
     },
     {
-      "alien_cpu_ms": 352.0,
-      "alien_ms": 103.6,
-      "alien_over_pyarrow": "3.78x",
-      "alien_rss_mib": 722.46484375,
+      "alien_cpu_ms": 144.0,
+      "alien_ms": 36.6,
+      "alien_over_pyarrow": "1.51x",
+      "alien_rss_mib": 289.09765625,
       "alien_samples_ms": [
-        100.7,
-        103.6,
-        103.6
+        35.3,
+        38.6,
+        36.6,
+        36.6,
+        38.5
       ],
       "case": "read file (LZ4_FRAME)",
-      "pyarrow_cpu_ms": 230.0,
-      "pyarrow_ms": 27.38,
-      "pyarrow_rss_mib": 263.33203125,
+      "pyarrow_cpu_ms": 175.0,
+      "pyarrow_ms": 24.23,
+      "pyarrow_rss_mib": 257.28515625,
       "pyarrow_samples_ms": [
-        27.38,
-        28.01,
-        26.96
+        27.76,
+        24.23,
+        19.74,
+        29.51,
+        21.66
       ]
     },
     {
-      "alien_cpu_ms": 294.0,
-      "alien_ms": 46.4,
-      "alien_over_pyarrow": "2.36x",
-      "alien_rss_mib": 660.375,
+      "alien_cpu_ms": 136.0,
+      "alien_ms": 18.0,
+      "alien_over_pyarrow": "1.04x",
+      "alien_rss_mib": 479.30859375,
       "alien_samples_ms": [
-        45.5,
-        46.4,
-        50.1
+        17.7,
+        18.0,
+        18.8,
+        18.2,
+        17.2
       ],
       "case": "read in-memory bytes (LZ4_FRAME)",
-      "pyarrow_cpu_ms": 163.0,
-      "pyarrow_ms": 19.68,
-      "pyarrow_rss_mib": 264.44921875,
+      "pyarrow_cpu_ms": 129.0,
+      "pyarrow_ms": 17.26,
+      "pyarrow_rss_mib": 256.20703125,
       "pyarrow_samples_ms": [
-        20.18,
-        19.68,
-        17.36
+        18.05,
+        13.76,
+        17.26,
+        18.1,
+        12.33
       ]
     },
     {
-      "alien_cpu_ms": 498.0,
-      "alien_ms": 115.6,
-      "alien_over_pyarrow": "2.72x",
-      "alien_rss_mib": 499.3203125,
+      "alien_cpu_ms": 460.0,
+      "alien_ms": 106.3,
+      "alien_over_pyarrow": "2.52x",
+      "alien_rss_mib": 482.15625,
       "alien_samples_ms": [
-        115.6,
-        124.6,
-        114.9
+        103.5,
+        108.3,
+        103.9,
+        106.3,
+        107.3
       ],
       "case": "read file (ZSTD)",
-      "pyarrow_cpu_ms": 314.0,
-      "pyarrow_ms": 42.55,
-      "pyarrow_rss_mib": 255.2109375,
+      "pyarrow_cpu_ms": 312.0,
+      "pyarrow_ms": 42.16,
+      "pyarrow_rss_mib": 245.4609375,
       "pyarrow_samples_ms": [
-        41.0,
-        43.47,
-        42.55
+        40.69,
+        42.16,
+        41.37,
+        42.4,
+        46.85
       ]
     },
     {
-      "alien_cpu_ms": 466.0,
-      "alien_ms": 67.3,
-      "alien_over_pyarrow": "1.74x",
-      "alien_rss_mib": 421.55859375,
+      "alien_cpu_ms": 412.0,
+      "alien_ms": 55.3,
+      "alien_over_pyarrow": "1.43x",
+      "alien_rss_mib": 414.421875,
       "alien_samples_ms": [
-        67.3,
-        67.2,
-        67.9
+        54.9,
+        54.9,
+        55.3,
+        57.4,
+        55.3
       ],
       "case": "read in-memory bytes (ZSTD)",
-      "pyarrow_cpu_ms": 248.0,
-      "pyarrow_ms": 38.59,
-      "pyarrow_rss_mib": 249.91796875,
+      "pyarrow_cpu_ms": 210.0,
+      "pyarrow_ms": 38.54,
+      "pyarrow_rss_mib": 245.79296875,
       "pyarrow_samples_ms": [
-        38.59,
-        39.42,
-        37.2
+        38.94,
+        37.26,
+        36.48,
+        38.54,
+        38.57
       ]
     },
     {
       "alien_cpu_ms": 20.0,
-      "alien_ms": 11.6,
-      "alien_over_pyarrow": "0.58x",
-      "alien_rss_mib": 199.5,
+      "alien_ms": 11.7,
+      "alien_over_pyarrow": "0.57x",
+      "alien_rss_mib": 199.7109375,
       "alien_samples_ms": [
-        12.3,
-        10.6,
-        11.6
+        11.5,
+        11.7,
+        12.0,
+        11.7,
+        11.5
       ],
       "case": "write in-memory (plain)",
       "pyarrow_cpu_ms": 186.0,
-      "pyarrow_ms": 19.99,
-      "pyarrow_rss_mib": 376.55078125,
+      "pyarrow_ms": 20.38,
+      "pyarrow_rss_mib": 371.546875,
       "pyarrow_samples_ms": [
-        21.27,
-        19.96,
-        19.99
+        20.38,
+        20.41,
+        20.61,
+        19.59,
+        20.04
       ]
     },
     {
-      "alien_cpu_ms": 306.0,
-      "alien_ms": 58.0,
-      "alien_over_pyarrow": "0.56x",
-      "alien_rss_mib": 455.22265625,
+      "alien_cpu_ms": 308.0,
+      "alien_ms": 59.1,
+      "alien_over_pyarrow": "0.59x",
+      "alien_rss_mib": 455.6328125,
       "alien_samples_ms": [
-        58.1,
-        56.6,
-        58.0
+        55.6,
+        59.8,
+        59.1,
+        64.6,
+        56.4
       ],
       "case": "write in-memory (LZ4_FRAME)",
-      "pyarrow_cpu_ms": 287.0,
-      "pyarrow_ms": 104.41,
-      "pyarrow_rss_mib": 481.22265625,
+      "pyarrow_cpu_ms": 301.0,
+      "pyarrow_ms": 100.23,
+      "pyarrow_rss_mib": 493.53515625,
       "pyarrow_samples_ms": [
-        119.03,
-        98.15,
-        104.41
+        96.92,
+        108.17,
+        118.49,
+        100.23,
+        99.15
       ]
     }
   ],
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_pin": "40-47",
+  "cpu_pin": "120-127",
   "iterations": 5,
-  "load_after": "16.95 22.86 31.57 27/51380 2143243",
-  "load_before": "14.94 22.94 31.79 10/51439 2134944",
-  "rounds": 3,
+  "load_after": "16.76 14.22 13.71 14/50562 3812600",
+  "load_before": "15.88 13.76 13.55 10/50056 3803728",
+  "rounds": 5,
   "rows": 3000000,
   "schema": 1,
   "suite": "arrow_ipc",

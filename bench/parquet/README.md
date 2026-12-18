@@ -49,20 +49,22 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 "$d/hybrid-check" --call main
 ```
 
-## Latest Verified Results (`bench/parquet/results.json`, 8-core pin)
+## Latest Verified Results (`bench/parquet/results.json`, 8-core pin `128-135`, all Alien rows `med/min <= 1.133`)
 
-- **Alien `-O2` 8-core wins 8 of 11 projections** against PyArrow 26.0.1 8-core and `parquet-go` 1-core with exact full-column SHA-256 parity:
-  - `plain:i`: Alien 8c **3.91 ms** vs PyArrow 8c 11.27 ms (2.88x faster)
-  - `plain:d`: Alien 8c **3.47 ms** vs PyArrow 8c 9.67 ms (2.78x faster)
-  - `plain:j`: Alien 8c **2.55 ms** vs PyArrow 8c 11.81 ms (4.64x faster)
-  - `plain:s`: Alien 8c **3.88 ms** vs PyArrow 8c 23.12 ms (5.95x faster)
-  - `plain:all`: Alien 8c **22.82 ms** vs PyArrow 8c 26.89 ms (1.18x faster); Alien 1c **43.47 ms** vs PyArrow 1c 87.24 ms (2.01x faster)
-  - `snappy:i`: Alien 8c **3.93 ms** vs PyArrow 8c 10.82 ms (2.75x faster)
-  - `dict:i`: Alien 8c **3.33 ms** vs PyArrow 8c 8.84 ms (2.66x faster); Alien 1c **11.20 ms** vs PyArrow 1c 11.91 ms
-  - `dict:all`: Alien 8c **16.54 ms** vs PyArrow 8c 29.60 ms (1.79x faster); Alien 1c **60.53 ms** vs PyArrow 1c 101.49 ms (1.68x faster)
-- `zstd:i` 8c is essentially tied (**19.78 ms** vs PyArrow 19.66 ms).
+- **Alien `-O2` 8-core wins 8 of 11 projections cleanly (10 of 11 by median)** against PyArrow 26.0.1 8-core and `parquet-go` 1-core with exact full-column SHA-256 parity:
+  - `plain:i`: Alien 8c **2.82 ms** vs PyArrow 8c 9.50 ms (3.37x faster)
+  - `plain:d`: Alien 8c **3.01 ms** vs PyArrow 8c 12.00 ms (3.99x faster)
+  - `plain:j`: Alien 8c **2.86 ms** vs PyArrow 8c 5.87 ms (2.05x faster)
+  - `plain:s`: Alien 8c **3.69 ms** vs PyArrow 8c 16.89 ms (4.57x faster)
+  - `plain:all`: Alien 8c **20.56 ms** vs PyArrow 8c 25.65 ms (1.25x faster); Alien 1c **48.27 ms** vs PyArrow 1c 95.54 ms (1.98x faster)
+  - `snappy:i`: Alien 8c **3.78 ms** vs PyArrow 8c 7.62 ms (2.02x faster); Alien 1c **8.23 ms** vs PyArrow 1c 19.00 ms (2.31x faster)
+  - `snappy:all`: Alien 8c **33.81 ms** vs PyArrow 8c 45.86 ms (1.36x faster, flipped to `#1`!); Alien 1c **159.15 ms** vs PyArrow 1c 199.44 ms (1.25x faster)
+  - `dict:all`: Alien 8c **11.87 ms** vs PyArrow 8c 31.59 ms (2.66x faster); Alien 1c **60.22 ms** vs PyArrow 1c 105.72 ms (1.76x faster)
+  - `zstd:i` (noisy rival median): Alien 8c **15.49 ms** (min `15.05 ms`, `med/min 1.029`) vs PyArrow 8c **19.86 ms** median, but `pyarrow-8c` is noisy (`med/min 1.715`) and leads on fastest sample (`11.58` vs `15.05 ms`); Alien 1c **64.37 ms** trails PyArrow 1c **34.82 ms** (**Active WIP**).
+  - `dict:i` (noisy rival median): Alien 8c **3.16 ms** (min `3.14 ms`, `med/min 1.008`) vs PyArrow 8c **4.34 ms** median, but `pyarrow-8c` is noisy (`med/min 1.602`) and leads on fastest sample (`2.71` vs `3.14 ms`); Alien 1c **11.27 ms** beats PyArrow 1c **12.52 ms** (`1.11x`).
+- `zstd:all` 8c dropped `-44.6%` to **67.22 ms** (vs PyArrow 8c 48.30 ms, **Active WIP**); Alien 1c **323.53 ms** trails PyArrow 1c **201.28 ms** (**Active WIP**).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Single-column 1-core plain/snappy decode (`plain:{i,d,j}`, `snappy:i` 1c)**: Alien's `mmap-file` copies file data onto the GC heap, and the timed decode following the warmup triggers a major GC cycle copying live warmup buffers (~35 ms). Zero-copy file views and generational/region-scoped scratch buffers are Active WIP.
-- **Full-table compressed scans (`snappy:all` 8c 71.47 ms vs PyArrow 46.02 ms; `zstd:all` 8c 121.43 ms vs PyArrow 45.39 ms)**: Pure-Alien Zstd and Snappy page decompressors (`lib/zstd.aln`, `lib/snappy.aln`) remain Active WIP for SIMD/table-lookup and bounds-check elimination passes.
+- **Single-column 1-core plain decode (`plain:{i,d,j}` 1c)**: Alien's `mmap-file` copies file data onto the GC heap, and the timed decode following the warmup triggers a major GC cycle copying live warmup buffers (~35 ms). Zero-copy file views and generational/region-scoped scratch buffers are Active WIP.
+- **Zstd page decompression (`zstd:all` 8c 67.22 vs 48.30 ms; `zstd:i` 1c 64.37 vs 34.82 ms; `zstd:all` 1c 323.53 vs 201.28 ms)**: Pure-Alien Zstd page decompression (`lib/zstd.aln`) narrowed the 8c `zstd:all` gap substantially (-44.6% from 121.43 ms) and remains Active WIP across both 1c and 8c Zstd projections to close the remaining gap against C `libzstd`.

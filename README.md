@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 10 targets.<br>
-      • <strong>57.9 ms</strong> compiles (<strong>1.61x</strong> Go, <strong>19.1x</strong> C, <strong>44.0x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.39x-2.40x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • <strong>57.9 ms</strong> compiles (<strong>1.61x</strong> Go, <strong>19.1x</strong> C, <strong>44.0x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.42x-2.49x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -140,8 +140,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **Allocator transparency & where hand-tuned C still wins:**
     - **AWFY `Storage`:** Alien's **2.90x-3.00x** speedup is against upstream `smarr/are-we-fast-yet` C using `malloc`/`calloc`/`free` (`83.25` vs `27.75 ms` fresh Genoa); against a custom C bump-arena allocator (`14.90-18.46 ms`), arena C is currently **1.50x-1.86x** faster than Alien (`Active WIP`).
     - **Tight unchecked loops & scalar auto-vec:** Idiomatic tight integer loops using Alien's default arbitrary-precision checked `+`/`*` run **1.35x-1.50x** slower than unchecked C (**1.04x-1.16x** with explicit `fx+`/`fx*`), and simple auto-vectorizable `i32` array loops where Clang emits SSE2/AVX2 and Alien emits scalar loops run **4.8x-14.5x** slower than vectorized C (see [Honest Ceilings](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead)).
-- **Zero Syntax Overhead & Lowest Token Cost:**
-  - **1.5x-1.8x fewer LLM tokens** (**12.2k** vs 18.3k-22.5k) than Go, Rust, and C
+- **Zero Syntax Overhead & Compact Token Cost:**
+  - **1.4x-1.7x fewer LLM tokens** (**13.0k** vs 18.3k-22.5k) than Go, Rust, and C (within **1.05x** of Python's `12.3k`)
   - **2.0x-2.5x fewer LOC** than Go, Rust, and C
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Concurrency](bench/acr/conc_bench/README.md) · [Protocols](bench/acr/proto_bench/README.md)):**
   - **494.6k req/s** HTTP/1.1 keep-alive in a shared 16-CPU benchmark (**1.18x** C `epoll`, **1.36x** Rust `std`)
@@ -149,13 +149,13 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **40.70 ms** 50k-actor fan-out (**2.65x** faster than Go)
 - **Compact Standalone Native Binaries:**
   - Emits **306.6-315.4 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
-  - **18.7x** smaller than Go (`5.65 MB`)
+  - **18.4x** smaller than Go (`5.65 MB`)
   - **35.2x** smaller than Rust (`10.78 MB`), second only to dynamic C (`68.9 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **240-module** compiler (**220** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,172 modules across 144+ benchmark suites):**
-  - **Aggregated vs. competition ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **1.39x** faster equal-suite geomean than the fastest native rival per workload (`min(C, Rust, Go)`), **1.50x** C `-O3`, **1.56x** Rust `-O`, **2.40x** Go, **4.98x** Node V8, and **23.3x** Python / NumPy / SciPy
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,172 modules across 147+ benchmark suites):**
+  - **Aggregated vs. competition ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **1.42x** faster equal-suite geomean than the fastest native rival per workload (`min(C, Rust, Go)`), **1.50x** C `-O3`, **1.58x** Rust `-O`, **2.49x** Go, **5.09x** Node V8, and **24.3x** Python / NumPy / SciPy
   - **Cryptography ([Guide](docs/CRYPTOGRAPHY.md) · [Benchmarks](bench/crypto/README.md)):**
     - **1.54x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **1.82x** faster than Go `1.27`
     - **1,339** public (**1,667** total) Lean 4 proofs (`make verify-crypto`), non-moving `SecretSlot` slabs, and constant-time machine-code checks (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*)
@@ -181,16 +181,16 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 </p>
 
 <details>
-<summary>Aggregated stdlib methodology &amp; competitor breakdown (144 suites)</summary>
+<summary>Aggregated stdlib methodology &amp; competitor breakdown (147 suites)</summary>
 
-- **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **144** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
+- **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **147** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean · median · workload IQR · faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.39x** (`1.32x` med, IQR `1.05x-1.65x`, faster on `410` of `485` workloads across `139` suites)
-  - **C (`-O3`):** **1.50x** (`1.39x` med, IQR `1.09x-1.76x`, `139` suites / `475` workloads)
-  - **Rust (`-O`):** **1.56x** (`1.50x` med, IQR `1.12x-1.88x`, `124` suites / `414` workloads)
-  - **Go (`1.27`):** **2.40x** (`2.33x` med, IQR `1.60x-3.22x`, `138` suites / `476` workloads)
-  - **Node.js (`V8`):** **4.98x** (`4.53x` med, IQR `2.67x-9.46x`, `137` suites / `461` workloads)
-  - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **23.3x** (`26.3x` med, `142` suites / `495` workloads)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.33x` med, IQR `1.06x-1.65x`, faster on `427` of `498` workloads across `143` suites)
+  - **C (`-O3`):** **1.50x** (`1.42x` med, IQR `1.09x-1.79x`, `143` suites / `485` workloads)
+  - **Rust (`-O`):** **1.58x** (`1.50x` med, IQR `1.15x-1.92x`, `125` suites / `411` workloads)
+  - **Go (`1.27`):** **2.49x** (`2.36x` med, IQR `1.64x-3.33x`, `141` suites / `477` workloads)
+  - **Node.js (`V8`):** **5.09x** (`4.86x` med, IQR `2.71x-9.58x`, `139` suites / `460` workloads)
+  - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **24.3x** (`26.5x` med, `144` suites / `493` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.54x** geomean
   - **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs` / `libyuv`** (`23` image rows + `5` camera stages, `28/28` `#1`): **1.42x** codec geomean vs fastest rival (**1.88x** `libpng`, **1.45x** `libwebp`, **1.23x** `libjpeg-turbo` AVX2, **1.43x** `Wuffs`) and **1.24x** camera geomean vs `libyuv`
