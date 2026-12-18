@@ -665,10 +665,11 @@
       ((res/Ok _) t)
       ((res/Err _) nil)))
 
-  ;; Format validated W3C Baggage entries into canonical comma-separated form within 64 members / 8192 B.
-  (def- format-bag-loop ((xs (list (pair str str))) (cnt i64) (sb !strbuf)) -> (res/Result str str)
+  ;; Validate every entry (<= 64 members, valid key and value) while reversing for O(n) last-wins deduplication.
+  (def- bag-validate-rev ((xs (list (pair str str))) (cnt i64) (acc (list (pair str str))))
+    -> (res/Result (list (pair str str)) str)
     (if (null xs)
-      (res/Ok (strbuf-to-str sb))
+      (res/Ok acc)
       (let* ((e (car xs))
              (k (car e))
              (v (cdr e)))
@@ -676,22 +677,31 @@
           ((fx>= cnt 64) (res/Err "otel: baggage exceeds 64 members"))
           ((not (bag-key-p k)) (res/Err "otel: invalid baggage key"))
           ((not (bag-val-p v)) (res/Err "otel: invalid baggage value"))
-          (t
-           (let* ((add-len (fx+ (if (fx= cnt 0) 0 1) (fx+ (len k) (fx+ 1 (len v)))))
-                  (next-len (fx+ (strbuf-len sb) add-len)))
-             (if (fx> next-len 8192)
-               (res/Err "otel: baggage exceeds 8192 bytes")
-               (let* (((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
-                      ((s2 !strbuf) (strbuf-push-str! s1 k))
-                      ((s3 !strbuf) (strbuf-push-byte! s2 61))
-                      ((s4 !strbuf) (strbuf-push-str! s3 v)))
-                 (format-bag-loop (cdr xs) (fx+ cnt 1) s4)))))))))
+          (t (bag-validate-rev (cdr xs) (fx+ cnt 1) (cons e acc)))))))
+
+  ;; Format pre-validated W3C Baggage entries into canonical comma-separated form within 8192 B.
+  (def- format-bag-loop ((xs (list (pair str str))) (first bool) (sb !strbuf)) -> (res/Result str str)
+    (if (null xs)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((e (car xs))
+             (k (car e))
+             (v (cdr e))
+             (add-len (fx+ (if first 0 1) (fx+ (len k) (fx+ 1 (len v)))))
+             (next-len (fx+ (strbuf-len sb) add-len)))
+        (if (fx> next-len 8192)
+          (res/Err "otel: baggage exceeds 8192 bytes")
+          (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 k))
+                 ((s3 !strbuf) (strbuf-push-byte! s2 61))
+                 ((s4 !strbuf) (strbuf-push-str! s3 v)))
+            (format-bag-loop (cdr xs) nil s4))))))
 
   ;; Format a list of (key . value) pairs into a validated W3C Baggage header string (duplicate keys last-wins).
   (def otel-format-baggage ((entries (list (pair str str)))) -> (res/Result str str)
-    (if (fx> (len entries) 64)
-      (res/Err "otel: baggage exceeds 64 members")
-      (format-bag-loop (bag-dedup-last-loop (reverse entries) (map) nil) 0 (strbuf-new 64))))
+    (match (bag-validate-rev entries 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rev)
+       (format-bag-loop (bag-dedup-last-loop rev (map) nil) t (strbuf-new 64)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Canonical Propagation Bundle (traceparent + tracestate + baggage)

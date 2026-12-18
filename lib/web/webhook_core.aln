@@ -312,8 +312,15 @@
   (def webhook-retry-after-secs ((s str)) -> (? i64)
     (if (equal s "") nil (decimal s 0 0 t)))
 
-  ;; In-process immutable dedup state. Durable atomic idempotency is still required across replicas/restarts.
-  (struct WebhookDedupCache (entries (map str i64)) (retention i64) (capacity i64) (last-now i64))
+  ;; In-process immutable dedup state with O(1) amortized FIFO expiry queue (monotone now + constant retention).
+  ;; Durable atomic idempotency is still required across replicas/restarts.
+  (struct WebhookDedupCache
+    (entries (map str i64))
+    (q-front (list (pair str i64)))
+    (q-rear (list (pair str i64)))
+    (retention i64)
+    (capacity i64)
+    (last-now i64))
 
   ;; Rejected means no side effect is authorized (full cache, bad inputs or invalid/rolled back clock).
   (data WebhookDedupDecision (WebhookNew) (WebhookDuplicate) (WebhookDedupRejected))
@@ -321,24 +328,34 @@
   ;; Retention must cover the entire retry/DLQ horizon; live entries are never evicted to admit a new ID.
   (def webhook-dedup-new ((capacity i64) (retention-secs i64)) -> (? WebhookDedupCache)
     (if (and (fx>= capacity 1) (fx<= capacity 65536) (fx> retention-secs 0))
-      (make-webhookdedupcache (map) retention-secs capacity 0) nil))
+      (make-webhookdedupcache (map) nil nil retention-secs capacity 0) nil))
 
-  ;; Prune only expired entries and only when insertion would otherwise exceed capacity.
-  (def- dedup-prune ((keys (list str)) (entries (map str i64)) (now i64)) -> (map str i64)
-    (if (null keys) entries
-      (let* ((key (car keys)) (expires (get-or entries key 0)))
-        (dedup-prune (cdr keys) (if (fx< expires now) (del entries key) entries) now))))
+  ;; Pop expired entries (expires < now) from the monotone banker's FIFO queue in O(1) amortized time.
+  (def- dedup-prune ((entries (map str i64)) (qf (list (pair str i64))) (qr (list (pair str i64))) (now i64))
+    -> (values (map str i64) (list (pair str i64)) (list (pair str i64)))
+    (cond
+      ((not (null qf))
+       (let ((hd (car qf)))
+         (if (fx< (cdr hd) now)
+           (dedup-prune (del entries (car hd)) (cdr qf) qr now)
+           (values entries qf qr))))
+      ((null qr) (values entries nil nil))
+      (t (dedup-prune entries (reverse qr) nil now))))
 
   ;; Check-and-insert transition. Serialize the transition before effects and use only authenticated IDs.
   (def webhook-dedup-check ((cache WebhookDedupCache) (scope str) (id str) (now i64)) -> (pair WebhookDedupDecision WebhookDedupCache)
     (let* ((ret (webhookdedupcache-retention cache)) (entries (webhookdedupcache-entries cache))
+           (qf (webhookdedupcache-q-front cache)) (qr (webhookdedupcache-q-rear cache))
            (cap (webhookdedupcache-capacity cache)))
       (if (or (fx<= now 0) (fx< now (webhookdedupcache-last-now cache)) (fx> now (fx- 1152921504606846975 ret))
               (equal scope "") (fx> (len scope) 256) (not (webhook-id-valid-p id)))
         (cons (WebhookDedupRejected) cache)
         (let ((key (cat (str (len scope)) ":" scope id)))
           (if (fx>= (get-or entries key 0) now)
-            (cons (WebhookDuplicate) (make-webhookdedupcache entries ret cap now))
-            (let ((live (if (fx>= (len entries) cap) (dedup-prune (map-keys entries) entries now) entries)))
-              (if (fx>= (len live) cap) (cons (WebhookDedupRejected) (make-webhookdedupcache live ret cap now))
-                (cons (WebhookNew) (make-webhookdedupcache (put live key (fx+ now ret)) ret cap now))))))))))
+            (cons (WebhookDuplicate) (make-webhookdedupcache entries qf qr ret cap now))
+            (bind ((live (map str i64)) (qf1 (list (pair str i64))) (qr1 (list (pair str i64))))
+                  (dedup-prune entries qf qr now)
+              (if (fx>= (len live) cap)
+                (cons (WebhookDedupRejected) (make-webhookdedupcache live qf1 qr1 ret cap now))
+                (let ((exp (fx+ now ret)))
+                  (cons (WebhookNew) (make-webhookdedupcache (put live key exp) qf1 (cons (cons key exp) qr1) ret cap now)))))))))))
