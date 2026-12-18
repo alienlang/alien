@@ -2383,8 +2383,8 @@
 
 ;; Decode an AArch64 logical bitmask immediate `(n-bit immr imms)` into its exact unsigned 64-bit value, or nil if invalid.
 (def- xa-be-a64-chk-decode-bm (n-bit immr imms)
-  (if (not (and (numberp immr) (not (f64p immr)) (fx>= immr 0) (fx<= immr 63)
-                (numberp imms) (not (f64p imms)) (fx>= imms 0) (fx<= imms 63)))
+  (if (not (and (fixnump immr) (fx>= immr 0) (fx<= immr 63)
+                (fixnump imms) (fx>= imms 0) (fx<= imms 63)))
     nil
     (let* ((esize (cond
                     ((fx= n-bit 1) 64)

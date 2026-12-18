@@ -2279,7 +2279,7 @@
   (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'and))
     (let ((a (nth 1 e)) (b (nth 2 e)) (c (nth 3 e)))
       (if (and (equal a (list '__xa_plain_vec_p p)) (xa-air-proper-list-p b) (fx= (xa-list-len b) 3) (eq (car b) '__xa_b_fx=)
-               (equal (nth 1 b) (list '__xa_b_vec-len p)) (numberp (nth 2 b)) (not (f64p (nth 2 b))) (fx>= (nth 2 b) 1)
+               (equal (nth 1 b) (list '__xa_b_vec-len p)) (fixnump (nth 2 b)) (fx>= (nth 2 b) 1)
                (xa-air-proper-list-p c) (fx= (xa-list-len c) 3) (eq (car c) '__xa_b_eq) (equal (nth 1 c) (list '__xa_b_vec-ref p 0))
                (xa-air-proper-list-p (nth 2 c)) (fx= (xa-list-len (nth 2 c)) 2) (eq (car (nth 2 c)) 'quote)
                (symbolp (nth 1 (nth 2 c))) (not (null (nth 1 (nth 2 c)))))

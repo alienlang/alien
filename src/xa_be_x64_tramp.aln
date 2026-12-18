@@ -1585,7 +1585,7 @@
       (let* ((c1 (car xs)) (j1 (cadr xs)) (rest (cddr xs)) (oc (car c1)) (oj (car j1)))
         (and (or (fx= oj 5) (fx= oj 6)) (or (equal (nth 1 j1) "e") (equal (nth 1 j1) "ne"))
              (or (and (fx= oc 28) (fx= (nth 1 c1) d) (fx= (nth 2 c1) d))
-                 (and (fx= oc 10) (fx= (nth 1 c1) d) (numberp (nth 2 c1)) (not (f64p (nth 2 c1)))
+                 (and (fx= oc 10) (fx= (nth 1 c1) d) (fixnump (nth 2 c1))
                       (fx>= (nth 2 c1) 0) (fx<= (nth 2 c1) 2147483647)))
              (let ((lbl (nth 2 j1)) (tl (get lt-m (nth 2 j1))))
                (and (not (null tl)) (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16)

@@ -587,7 +587,7 @@
      (let ((ins (car insts)))
        (case (car ins) ((0 50 51) acc) ((46 47) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8)))
          (48 (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc (len (nth 1 ins)))))
-         (49 (let ((n (nth 1 ins))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
+         (49 (let ((n (nth 1 ins))) (if (and (fixnump n) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
 ;; Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
 (def- xa-obj-x64-flush-dgrp (grp psz acc)
   (if (null grp) acc
@@ -737,7 +737,7 @@
     (cond
       ((fx< d 0) 0)
       ((fx= d 0)
-       (if (or (not (stringp ts)) (not (numberp off)) (f64p off) (fx< off 3) (fx> (fx+ off 4) (len ts))) 0
+       (if (or (not (stringp ts)) (not (fixnump off)) (fx< off 3) (fx> (fx+ off 4) (len ts))) 0
          (let ((b1 (byte ts (fx- off 1))) (b2 (byte ts (fx- off 2))) (b3 (byte ts (fx- off 3))))
            (cond ((not (fx= (fxand b1 199) 5)) 0) ((and (fx= b2 141) (or (fx= b3 72) (fx= b3 76))) 1)
                  ((and (or (fx= b2 139) (fx= b2 59) (fx= b2 57)) (or (fx= b3 72) (fx= b3 76))) 8)
@@ -747,7 +747,7 @@
                  (t 0)))))
       ((fx= d 1) 1)
       (t (let ((w (if (fx= d 9) 1 d)))
-           (if (or (not (stringp ts)) (not (numberp off)) (f64p off) (fx< off 0) (not (fx= (fxand off 3) 0)) (fx> (fx+ off 4) (len ts))) 0
+           (if (or (not (stringp ts)) (not (fixnump off)) (fx< off 0) (not (fx= (fxand off 3) 0)) (fx> (fx+ off 4) (len ts))) 0
              (let* ((b2 (byte ts (fx+ off 2))) (b3 (byte ts (fx+ off 3))) (opc (fxshr b2 6)))
                (cond ((and (fx= w 16) (fx= b3 61)) (cond ((fx= opc 3) 16) ((fx= opc 2) -16) (t 0)))
                      ((and (fx= w 8) (or (fx= b3 249) (fx= b3 253))) (cond ((fx= opc 0) -8) ((fx= opc 1) 8) (t 0)))

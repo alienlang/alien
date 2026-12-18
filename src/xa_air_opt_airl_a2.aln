@@ -2214,7 +2214,7 @@
                            (if (xa-air-ipa-lr-rng-ok-p lo0 hi0) (put rm d0 (cons lo0 hi0)) rm)))
              (t rm))))
     ((and (equal op "l.shl") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-          (let ((k (xa-air-v-op-arg1 (nth 1 args)))) (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 3))))
+          (let ((k (xa-air-v-op-arg1 (nth 1 args)))) (and (fixnump k) (fx>= k 1) (fx<= k 3))))
      (let ((ra (xa-air-ipa-lr-i64-rng (nth 0 args) rm addk-m)) (k (xa-air-v-op-arg1 (nth 1 args))))
        (cond ((eq ra 'bot) (put rm d0 'bot))
              ((and (pairp ra) (not (null (car ra))) (not (null (cdr ra)))

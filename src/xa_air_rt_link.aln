@@ -473,7 +473,7 @@
 ;; never misses heap-allocated floats, raw structs, slices, maps, or typed vectors created without a runtime call.
 (def- xa-air-rt-shake-alloc-refs (args acc)
   (let ((h (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil)))
-    (if (and (pairp h) (eq (xa-air-v-op-tag h) 'imm-i) (numberp (xa-air-v-op-arg1 h)))
+    (if (and (pairp h) (eq (xa-air-v-op-tag h) 'imm-i) (fixnump (xa-air-v-op-arg1 h)))
       (let ((sub (fxand (xa-air-v-op-arg1 h) 248)))
         (case sub
           (216 (cons "rt_f64_box" acc))

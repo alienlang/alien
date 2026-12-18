@@ -1212,7 +1212,7 @@
         ((eq op 'not) (xa-be-x64-st-512-scan-fops (cdr fops) ex t zy))
         ((eq op 'neg) (xa-be-x64-st-512-scan-fops (cdr fops) ex oy t))
         ((or (eq op 'shl) (eq op 'shr) (eq op 'ror))
-         (if (and (numberp arg) (not (f64p arg)) (fx>= arg 0) (fx<= arg 63))
+         (if (and (fixnump arg) (fx>= arg 0) (fx<= arg 63))
            (xa-be-x64-st-512-scan-fops (cdr fops) ex oy zy) nil))
         ((or (eq op 'add) (eq op 'sub) (eq op 'xor) (eq op 'and) (eq op 'or) (eq op 'mul))
          (cond

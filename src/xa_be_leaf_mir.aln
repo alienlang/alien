@@ -818,9 +818,9 @@
       ((fx= op 28) (equal (nth 2 ins) r))
       ((fx= op 10) (equal (nth 2 ins) 0))
       ((xa-be-x64-leaf-in-p op '(23 24 25 26)) t)
-      ((xa-be-x64-leaf-in-p op '(11 12 31 32 33)) (and (numberp (nth 2 ins)) (not (fx= (nth 2 ins) 0))))
+      ((xa-be-x64-leaf-in-p op '(11 12 31 32 33)) (and (fixnump (nth 2 ins)) (not (fx= (nth 2 ins) 0))))
       ((fx= op 61) t)
-      ((xa-be-x64-leaf-in-p op '(34 35 36)) (and (numberp (nth 2 ins)) (not (fx= (fxand (nth 2 ins) 63) 0))))
+      ((xa-be-x64-leaf-in-p op '(34 35 36)) (and (fixnump (nth 2 ins)) (not (fx= (fxand (nth 2 ins) 63) 0))))
       (t nil))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1026,7 +1026,7 @@
        (xa-be-x64-leaf-zwalk code preds q (nth 3 ins) zin seen f1))
       ((fx= op 4) (and (numberp a) (= (mod (cdr (xa-be-leaf-iv-word a)) 8) 0)))
       ((and (xa-be-x64-leaf-in-p op '(27 163)) (equal a r)) t)
-      ((fx= op 34) (and (numberp a) (or (fx>= (fxand a 63) 3) (xa-be-x64-leaf-zwalk code preds q r zin seen f1))))
+      ((fx= op 34) (and (fixnump a) (or (fx>= (fxand a 63) 3) (xa-be-x64-leaf-zwalk code preds q r zin seen f1))))
       ((fx= op 61) (xa-be-x64-leaf-zwalk code preds q r zin seen f1))
       ((fx= op 31) (and (numberp a) (or (= (mod a 8) 0) (xa-be-x64-leaf-zwalk code preds q r zin seen f1))))
       ((xa-be-x64-leaf-in-p op '(11 12 32 33)) (and (numberp a) (= (mod a 8) 0) (xa-be-x64-leaf-zwalk code preds q r zin seen f1)))

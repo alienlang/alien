@@ -333,7 +333,7 @@
     (cond
       ((xa-be-x64-leaf-in-p op '(10 11 12 13 22 23 24 25 26 27 28 31 32 33 61 69 91 163 266 279 280 281 282)) (xa-be-x64-leaf-all-flags))
       ((fx= op 263) '("cf" "of" "sf" "af" "pf"))
-      ((and (xa-be-x64-leaf-in-p op '(34 35 36 285 286)) (numberp (nth 2 ins)))
+      ((and (xa-be-x64-leaf-in-p op '(34 35 36 285 286)) (fixnump (nth 2 ins)))
        (let ((c (fxand (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 31 63))))
          (cond
            ((fx= c 0) nil)
@@ -341,7 +341,7 @@
            (t '("cf" "pf" "zf" "sf")))))
       ((xa-be-x64-leaf-in-p op '(37 77 283 284)) '("cf" "of"))
       ((xa-be-x64-leaf-in-p op '(78 139)) '("zf"))
-      ((and (or (equal op 137) (equal op 183)) (numberp (nth 2 ins)))
+      ((and (or (equal op 137) (equal op 183)) (fixnump (nth 2 ins)))
        (let ((c (fxand (nth 2 ins) (if (equal op 137) 31 63))))
          (cond
            ((fx= c 0) nil)
@@ -571,8 +571,8 @@
                      (cond
                        ((or (equal prev '(27 0 0)) (equal prev '(163 0 0))) acc)
                        ((and (pairp prev) (equal (car prev) 4) (equal (nth 1 prev) 0)
-                             (numberp (nth 2 prev)) (fx= (fxand (nth 2 prev) 7) 0))
-                        (cons (list 4 0 (/ (nth 2 prev) 8)) (cdr acc)))
+                             (numberp (nth 2 prev)) (not (f64p (nth 2 prev))) (= (mod (nth 2 prev) 8) 0))
+                        (cons (list 4 0 (/ (car (xa-be-leaf-iv-word (nth 2 prev))) 8)) (cdr acc)))
                        (t (xa-rev-prepend conv acc))))
                    (xa-rev-prepend conv acc))))
            (xa-be-x64-leaf-emit-insts (cdr xs) lm conv t win64-p (cons ins acc1))))

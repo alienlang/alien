@@ -1032,8 +1032,8 @@
     (if (and (equal op "l.loadx") (pairp ds) (equal (str (xa-air-v-param-type (car ds))) "f64")
              (fx= (xa-list-len as) 5) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
              (eq (xa-air-v-op-tag (nth 2 as)) 'var) (equal (str (xa-air-v-op-arg1 (nth 2 as))) iv-nm)
-             (eq (xa-air-v-op-tag (nth 3 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 3 as)) 1)
-             (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i)
+             (eq (xa-air-v-op-tag (nth 3 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 3 as)) 1)
+             (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i) (fixnump (xa-air-v-op-arg1 (nth 4 as)))
              (fx>= (xa-air-v-op-arg1 (nth 4 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 4 as)) 4294967295))
       (let* ((bnm (str (xa-air-v-op-arg1 (nth 1 as))))
              (bloc (get bm bnm)))
@@ -1184,7 +1184,7 @@
                              (eq (xa-air-v-op-tag (nth 0 (xa-air-inst-args in20))) 'var)
                              (equal (str (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args in20)))) ivb-nm)
                              (eq (xa-air-v-op-tag (nth 1 (xa-air-inst-args in20))) 'imm-i)
-                             (fx= (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args in20))) 8)))
+                             (equal (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args in20))) 8)))
                (step-add-nm (if (and step-ok (pairp (xa-air-inst-dsts in20)))
                               (str (xa-air-v-dst-name (car (xa-air-inst-dsts in20)))) ""))
                (step-dst (cond
@@ -2373,8 +2373,8 @@
         (as (xa-air-inst-args ins)))
     (if (and (equal (str (xa-air-inst-op ins)) "l.alloc")
              (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
-             (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 0 as)) 16)
-             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 1 as)) 4312))
+             (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 0 as)) 16)
+             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 as)) 4312))
       (xa-air-v-dst-name (car ds))
       nil)))
 
@@ -2385,7 +2385,7 @@
              (pairp (nth 0 as)) (or (eq (car (nth 0 as)) 'type) (eq (car (nth 0 as)) 'imm-type))
              (equal (str (nth 1 (nth 0 as))) "f64")
              (eq (xa-air-v-op-tag (nth 1 as)) 'var) (equal (xa-air-v-op-arg1 (nth 1 as)) p)
-             (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 2 as)) 8))
+             (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 as)) 8))
       (nth 3 as)
       nil)))
 
@@ -2396,7 +2396,7 @@
     (if (and (equal (str (xa-air-inst-op ins)) "l.tag")
              (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
              (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (xa-air-v-op-arg1 (nth 0 as)) p)
-             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 1 as)) 5))
+             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 as)) 5))
       (xa-air-v-dst-name (car ds))
       nil)))
 

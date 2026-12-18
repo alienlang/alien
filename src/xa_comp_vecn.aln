@@ -828,15 +828,15 @@
                   ((and (equal op "l.sub") (fx= al 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
                    (let ((bd (get bnd-m (xa-air-v-op-arg1 (car as)))) (c (xa-air-v-op-arg1 (cadr as))))
                      (cond
-                       ((and (pairp bd) (eq (nth 3 bd) 'tag) (fx= (nth 2 bd) 0) (xa-air-s3-fixnum-p c)
+                       ((and (pairp bd) (eq (nth 3 bd) 'tag) (fx= (nth 2 bd) 0) (fixnump c)
                              (fx>= c 0) (fx<= c 32768) (fx= (fxand c 7) 0))
                         (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) (fxshr c 3)) 0 'tag)))
-                       ((and (pairp bd) (eq (nth 3 bd) 'raw) (fx= (nth 2 bd) 0) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096))
+                       ((and (pairp bd) (eq (nth 3 bd) 'raw) (fx= (nth 2 bd) 0) (fixnump c) (fx>= c 0) (fx<= c 4096))
                         (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) c) 0 'raw)))
                        (t bnd-m))))
                   (t bnd-m)))
            (sm1 (if (and one (equal op "l.sub") (fx= al 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
-                         (let ((c (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p c) (fx>= c 8) (fx<= c 32768) (fx= (fxand c 7) 0))))
+                         (let ((c (xa-air-v-op-arg1 (cadr as)))) (and (fixnump c) (fx>= c 8) (fx<= c 32768) (fx= (fxand c 7) 0))))
                   (put sub-m d0 (cons (xa-air-v-op-arg1 (car as)) (fxshr (xa-air-v-op-arg1 (cadr as)) 3))) sub-m))
            (cm1 (if (and one (fx= al 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
                          (or (equal op "l.gt") (equal op "l.le") (equal op "l.lt") (equal op "l.ge")))
@@ -1365,7 +1365,7 @@
                 (xa-air-snn-wl (cdr wl) def-m blocks valtbl (fx- fuel 1)))
                ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (fx> d 0)
-                     (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 3))))
+                     (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (fixnump k) (fx>= k 0) (fx<= k 3))))
                 (xa-air-snn-wl (cons (cons (xa-air-v-op-arg1 (car as)) (fx- d 1)) (cdr wl)) def-m blocks valtbl (fx- fuel 1)))
                ((and (equal op "l.add") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'var) (fx> d 0))
@@ -1409,7 +1409,7 @@
            (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0))))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
            (let* ((k (xa-air-v-op-arg1 (cadr as))) (dx (get def-m (xa-air-v-op-arg1 (car as)))))
-             (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 3)
+             (and (fixnump k) (fx>= k 0) (fx<= k 3)
                   (pairp dx) (equal (car dx) "l.and") (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
                   (let ((m (xa-air-v-op-arg1 (nth 2 dx)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 576460752303423487))))))
           (t nil))))))
@@ -1472,12 +1472,12 @@
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
                 (let ((m (xa-air-v-op-arg1 (cadr as))))
                   (cond
-                    ((and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) (xa-air-dsb-smax-wl (cdr wl) def-m (fx+ acc m) (fx- fuel 1)))
+                    ((and (fixnump m) (fx>= m 0) (fx<= m 4096)) (xa-air-dsb-smax-wl (cdr wl) def-m (fx+ acc m) (fx- fuel 1)))
                     ((equal m -8) (xa-air-dsb-smax-wl (cons (cons (xa-air-v-op-arg1 (car as)) (fx- d 1)) (cdr wl)) def-m acc (fx- fuel 1)))
                     (t -1))))
                ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
                 (let* ((sh (xa-air-v-op-arg1 (cadr as))) (ds (get def-m (xa-air-v-op-arg1 (car as)))))
-                  (if (and (xa-air-s3-fixnum-p sh) (fx>= sh 20) (fx<= sh 31) (pairp ds) (equal (car ds) "l.sext")
+                  (if (and (fixnump sh) (fx>= sh 20) (fx<= sh 31) (pairp ds) (equal (car ds) "l.sext")
                            (fx>= (xa-list-len (cdr ds)) 2) (eq (xa-air-v-op-tag (nth 1 ds)) 'imm-type)
                            (equal (str (xa-air-v-op-arg1 (nth 1 ds))) "i64"))
                     (xa-air-dsb-smax-wl (cdr wl) def-m (fx+ acc (fx- (fxshl 1 (fx- 31 sh)) 1)) (fx- fuel 1)) -1)))
@@ -1497,7 +1497,7 @@
         (and (pairp d) (equal (car d) "l.and") (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 1 d)) 'var) (equal (nth 2 d) '(imm-i -8))
              (let ((ds (get def-m (xa-air-v-op-arg1 (nth 1 d)))))
                (and (pairp ds) (equal (car ds) "l.sar") (fx= (xa-list-len (cdr ds)) 2) (eq (xa-air-v-op-tag (nth 2 ds)) 'imm-i)
-                    (let ((k (xa-air-v-op-arg1 (nth 2 ds)))) (and (xa-air-s3-fixnum-p k) (fx>= k 16) (fx<= k 63)))))))))
+                    (let ((k (xa-air-v-op-arg1 (nth 2 ds)))) (and (fixnump k) (fx>= k 16) (fx<= k 63)))))))))
 
 ;; Handle `ubt`, `ub3`, `ub23` (for `(x >> 20) & -8 <= hi`), and non-negative floor comparisons in `xa-air-dsb-edge-cmp`.
 (def- xa-air-dsb-ubt-on-cmp ((eop str) lo hi def-m span-m)
@@ -1562,7 +1562,7 @@
            (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m lim))))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
            (let* ((k (xa-air-v-op-arg1 (cadr as))) (dx (get def-m (xa-air-v-op-arg1 (car as)))))
-             (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 3)
+             (and (fixnump k) (fx>= k 0) (fx<= k 3)
                   (pairp dx) (equal (car dx) "l.and") (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
                   (let ((m (xa-air-v-op-arg1 (nth 2 dx))))
                     (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 144115188075855871) (<= (fxshl m k) lim))))))
@@ -1584,7 +1584,7 @@
 (def- xa-air-dsb-small-mask (v def-m) -> i64
   (let ((di (get def-m v)))
     (if (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
-      (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
+      (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (fixnump m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
 
 ;; Resolve `ub` for untagged `x - nonneg`, `x + masked`, and `(l.sar x 3/6/23)` tagged/shifted/bounded-add bounds.
 (def- xa-air-dsb-ub-extra (v def-m span-m)
@@ -1623,7 +1623,7 @@
                      ((and (pairp dx) (equal (car dx) "l.add") (fx= (xa-list-len (cdr dx)) 2)
                            (eq (xa-air-v-op-tag (nth 1 dx)) 'var) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i))
                       (let* ((c (xa-air-v-op-arg1 (nth 2 dx))) (ub (xa-air-dsb-get-ubt-or-shl (xa-air-v-op-arg1 (nth 1 dx)) def-m span-m)))
-                        (if (and (pairp ub) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768)
+                        (if (and (pairp ub) (fixnump c) (fx>= c 0) (fx<= c 32768)
                                  (fx= (fxand c 7) 0) (fx>= (cdr ub) (fxshr c 3)))
                           (cons (car ub) (fx- (cdr ub) (fxshr c 3))) nil)))
                      ((and (pairp dx) (equal (car dx) "l.add") (fx= (xa-list-len (cdr dx)) 2)
@@ -1653,9 +1653,9 @@
                              (ub (if (xa-air-dsb-lo50-p bx def-m span-m) (get span-m (cat "ubt|" bx)) nil))
                              (uu (if (xa-air-dsb-lo50-p bx def-m span-m) (get span-m (cat "ub3u|" bx)) nil)))
                         (cond
-                          ((and (pairp ub) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768) (fx= (fxand c 7) 0))
+                          ((and (pairp ub) (fixnump c) (fx>= c 0) (fx<= c 32768) (fx= (fxand c 7) 0))
                            (cons (car ub) (fx+ (cdr ub) (fxshr c 3))))
-                          ((and (pairp uu) (xa-air-s3-fixnum-p c) (fx>= c 1) (fx<= c 32768))
+                          ((and (pairp uu) (fixnump c) (fx>= c 1) (fx<= c 32768))
                            (cons (car uu) (fx+ (cdr uu) (fxshr (fx+ c 7) 3))))
                           (t nil))))
                      (t nil)))))))
@@ -1672,9 +1672,9 @@
           ((eq (xa-air-v-op-tag bop) 'imm-i)
            (let ((c (xa-air-v-op-arg1 bop)))
              (cond
-               ((and (equal op "l.sub") (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768))
+               ((and (equal op "l.sub") (fixnump c) (fx>= c 0) (fx<= c 32768))
                 (let ((lb (get span-m (cat "lb|" a)))) (and (numberp lb) (fx>= lb c))))
-               ((and (equal op "l.add") (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768))
+               ((and (equal op "l.add") (fixnump c) (fx>= c 0) (fx<= c 32768))
                 (xa-air-dsb-nn-lo57-p a def-m span-m t))
                (t nil))))
           ((and (equal op "l.add") (eq (xa-air-v-op-tag bop) 'var))
@@ -1688,7 +1688,7 @@
   (cond
     ((eq (xa-air-v-op-tag bop) 'imm-i)
      (let ((c (xa-air-v-op-arg1 bop)))
-       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096)
+       (and (fixnump c) (fx>= c 0) (fx<= c 4096)
             (or (has span-m (cat "sr0|" a)) (xa-air-dsb-nn-lo57-p a def-m span-m nil)
                 (let ((da (get def-m a)))
                   (and (pairp da) (equal (car da) "l.add") (fx= (xa-list-len (cdr da)) 2)
@@ -1741,7 +1741,7 @@
   (or (xa-air-dsb-nonneg-mask-p v def-m)
       (let ((d (get def-m v)))
         (and (pairp d) (equal (car d) "l.sar") (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 2 d)) 'imm-i)
-             (let ((k (xa-air-v-op-arg1 (nth 2 d)))) (and (xa-air-s3-fixnum-p k) (fx>= k 24) (fx<= k 63)))))))
+             (let ((k (xa-air-v-op-arg1 (nth 2 d)))) (and (fixnump k) (fx>= k 24) (fx<= k 63)))))))
 
 ;; True when `b` is dominated by a single-pred (`pc[b]==1`) branch edge proving `raw >= nonneg` (or `>= -2^40` when `lo40-ok`).
 (def- xa-air-dsb-dom-ge0-p (raw (b i64) (hdr i64) (blks vec) idom pc def-m (fuel i64) lo40-ok) -> bool
@@ -1783,7 +1783,7 @@
               (and (pairp dx) (or (equal (car dx) "l.sub") (equal (car dx) "l.add")) (fx= (xa-list-len (cdr dx)) 2)
                    (eq (xa-air-v-op-tag (nth 1 dx)) 'var) (equal (xa-air-v-op-arg1 (nth 1 dx)) vb)
                    (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
-                   (let ((c (xa-air-v-op-arg1 (nth 2 dx)))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1024))))))))))
+                   (let ((c (xa-air-v-op-arg1 (nth 2 dx)))) (and (fixnump c) (fx>= c 0) (fx<= c 1024))))))))))
 
 ;; True when single or double span mask `mv` checks `(l.sar vb 3)` against `len-m`.
 (def- xa-air-dsb-mask-checks-vb-p (mv vb def-m len-m) -> bool
@@ -2001,7 +2001,7 @@
       (let* ((x (xa-air-v-op-arg1 (nth 1 di))) (s1 (xa-air-dsb-ubt-unlock x def-m span-m)) (dx (get def-m x)))
         (if (and (pairp dx) (equal (car dx) "l.sub") (fx= (xa-list-len (cdr dx)) 2)
                  (eq (xa-air-v-op-tag (nth 1 dx)) 'var) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
-                 (let ((c (xa-air-v-op-arg1 (nth 2 dx)))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1024))))
+                 (let ((c (xa-air-v-op-arg1 (nth 2 dx)))) (and (fixnump c) (fx>= c 0) (fx<= c 1024))))
           (xa-air-dsb-ubt-unlock (xa-air-v-op-arg1 (nth 1 dx)) def-m s1) s1)))))
 
 ;;; ============================================================================
@@ -2037,7 +2037,7 @@
        (let* ((k (xa-air-v-op-arg1 (cadr as)))
               (s2 (xa-air-opt-licm-site (xa-air-v-op-arg1 (car as)) valtbl blocks)) (i2 (if (pairp s2) (nth 1 s2) nil))
               (a2 (if (null i2) nil (xa-air-inst-args i2))))
-         (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 3) (not (null i2))
+         (and (fixnump k) (fx>= k 0) (fx<= k 3) (not (null i2))
               (equal (xa-air-opt-licm-opstr (xa-air-inst-op i2)) "l.and") (fx= (xa-list-len a2) 2)
               (eq (xa-air-v-op-tag (cadr a2)) 'imm-i)
               (let ((m (xa-air-v-op-arg1 (cadr a2)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 576460752303423487))))))
@@ -2182,7 +2182,7 @@
                       (eq (xa-air-v-op-tag (nth 1 doff)) 'var) (eq (xa-air-v-op-tag (nth 2 doff)) 'imm-i)))
           nil
           (let* ((dt (xa-air-v-op-arg1 (nth 1 doff))) (c (xa-air-v-op-arg1 (nth 2 doff)))
-                 (c-ok (and (xa-air-s3-fixnum-p c) (fx>= c 8) (fx<= c 4096) (fx= (fxand c 7) 0)))
+                 (c-ok (and (fixnump c) (fx>= c 8) (fx<= c 4096) (fx= (fxand c 7) 0)))
                  (dist-t
                    (cond
                      ((not (and c-ok (pairp soff))) nil)
@@ -2218,7 +2218,7 @@
                   (xa-air-dsb-tag0-wl rest def-m vt t0-m fuel) nil))
                ((and (equal (car e) "l.shl") (fx= (xa-list-len (cdr e)) 2) (eq (xa-air-v-op-tag (nth 2 e)) 'imm-i))
                 (let ((k (xa-air-v-op-arg1 (nth 2 e))))
-                  (if (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))
+                  (if (and (fixnump k) (fx>= k 3) (fx<= k 63))
                     (xa-air-dsb-tag0-wl rest def-m vt t0-m fuel) nil)))
                ((and (or (equal (car e) "l.add") (equal (car e) "l.sub")) (fx= (xa-list-len (cdr e)) 2))
                 (let* ((a (nth 1 e)) (b (nth 2 e))
@@ -2651,6 +2651,6 @@
              (esz (xa-air-licm-pvec-esz kb))
              (ln (xa-air-dp-len-is-fact fs)))
         (and (fx> tsz 0) (fx> kb 0) (fx> esz 0) (fx= (fxand kb wmask) 0)
-             (xa-air-s3-fixnum-p off) (fx>= off 11) (fx<= off 2147483647)
-             (numberp ln) (fx> ln 0) (fx<= ln 268435456)
+             (fixnump off) (fx>= off 11) (fx<= off 2147483647)
+             (fixnump ln) (fx> ln 0) (fx<= ln 268435456)
              (fx<= (fx+ off tsz) (fx+ 11 (fx* esz ln))))))))

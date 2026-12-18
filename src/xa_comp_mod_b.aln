@@ -2585,6 +2585,6 @@
                     (or (and (eq (xa-air-v-op-tag a0) 'imm-i) (numberp (xa-air-v-op-arg1 a0)) (not (f64p (xa-air-v-op-arg1 a0))) (>= (xa-air-v-op-arg1 a0) 0) (<= (xa-air-v-op-arg1 a0) lim))
                         (and (eq (xa-air-v-op-tag a1) 'imm-i) (numberp (xa-air-v-op-arg1 a1)) (not (f64p (xa-air-v-op-arg1 a1))) (>= (xa-air-v-op-arg1 a1) 0) (<= (xa-air-v-op-arg1 a1) lim)))))
                  ((and (equal dop "l.shr") (fx= (xa-list-len das) 2) (eq (xa-air-v-op-tag (nth 1 das)) 'imm-i))
-                  (let ((sh (xa-air-v-op-arg1 (nth 1 das)))) (and (numberp sh) (not (f64p sh)) (fx>= sh min-sh) (fx<= sh 63))))
+                  (let ((sh (xa-air-v-op-arg1 (nth 1 das)))) (and (fixnump sh) (fx>= sh min-sh) (fx<= sh 63))))
                  (t nil))))))
         (t nil)))))

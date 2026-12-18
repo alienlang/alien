@@ -2299,7 +2299,7 @@
         ((and (equal op "l.sar") (fx= k 3) (pairp args) (pairp (cdr args))
               (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) d0)
               (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-              (let ((r (xa-air-v-op-arg1 (nth 1 args)))) (and (xa-air-s3-fixnum-p r) (fx>= r 3) (fx<= r 63)))) t)
+              (let ((r (xa-air-v-op-arg1 (nth 1 args)))) (and (fixnump r) (fx>= r 3) (fx<= r 63)))) t)
         ((and (or (equal op "l.eq") (equal op "l.ne")) (fx= k 3) (pairp args) (pairp (cdr args))
               (or (and (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) d0) (equal (nth 1 args) '(imm-i 0)))
                   (and (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-arg1 (nth 1 args)) d0) (equal (nth 0 args) '(imm-i 0))))) t)

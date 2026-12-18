@@ -1571,7 +1571,7 @@
              (d (xa-ffi-cstr-op-immi (nth 1 rem))))
          (cond
            ((and (equal op "l.load") (equal mty "i64") (equal d 6) (not (null (xa-ffi-cstr-op-var b)))) (cons 'len b))
-           ((and (equal mty "i8") (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b)))) (cons 'byte b))
+           ((and (equal mty "i8") (fixnump d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b)))) (cons 'byte b))
            ((and raw-ok-p (equal mty "i8") (equal d 0) (not (null (xa-ffi-cstr-op-var b)))) (cons 'raw-byte nil))
            (t nil))))
       ((and (or (equal op "l.loadx") (equal op "l.loadx.zext")) (fx= nrem 4))
@@ -1579,7 +1579,7 @@
              (sc (xa-ffi-cstr-op-immi (nth 2 rem)))
              (d (xa-ffi-cstr-op-immi (nth 3 rem))))
          (cond
-           ((and (equal mty "i8") (equal sc 1) (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
+           ((and (equal mty "i8") (equal sc 1) (fixnump d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
             (cons 'bytex b))
            ((and raw-ok-p (equal mty "i8") (equal sc 1) (equal d 0) (not (null (xa-ffi-cstr-op-var b))))
             (cons 'raw-bytex nil))

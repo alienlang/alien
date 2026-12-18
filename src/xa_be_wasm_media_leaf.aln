@@ -767,7 +767,7 @@
     (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins)))
            (dn (xa-air-sroa-dst1 ins)) (a (xa-air-inst-args ins))
            (icm1 (if (and dn (equal op "h.const") (fx= (xa-list-len a) 1)
-                          (eq (xa-air-v-op-tag (car a)) 'imm-i) (numberp (xa-air-v-op-arg1 (car a))))
+                          (eq (xa-air-v-op-tag (car a)) 'imm-i) (fixnump (xa-air-v-op-arg1 (car a))))
                    (put icm dn (xa-air-v-op-arg1 (car a))) icm))
            (hdrm1 (if (and dn (equal op "l.load") (fx= (xa-list-len a) 3)
                            (equal (xa-air-v-op-arg1 (nth 0 a)) "i64") (eq (xa-air-v-op-tag (nth 1 a)) 'var)
@@ -942,7 +942,7 @@
           (cond
             ((fx= k 8)
              (xa-be-wasm-dm-sbpush-raw-p sis si vop xv xc uc vbitsm usarm fixm))
-            ((and (fx= si 0) (eq (xa-air-v-op-tag vop) 'imm-i) (not (null xc)))
+            ((and (fx= si 0) (eq (xa-air-v-op-tag vop) 'imm-i) (fixnump (xa-air-v-op-arg1 vop)) (fixnump xc))
              (let ((mask (cond ((fx= k 1) 255) ((fx= k 2) 65535) (t 4294967295))))
                (equal (fxand (xa-air-v-op-arg1 vop) mask) (fxand xc mask))))
             ((fx>= si 1)
