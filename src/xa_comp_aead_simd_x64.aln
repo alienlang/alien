@@ -2219,6 +2219,8 @@
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_ecb_decrypt_block" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_cbc_mac" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_ctr32be" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_cbc_encrypt" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_cbc_decrypt" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_ccm_star_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_ccm_star_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_block" rt-names)))
