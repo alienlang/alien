@@ -1059,9 +1059,9 @@
       (not (xav-amir-fx-has-p aux r))
       (not (xav-nilm-p nfx r)))))
 
-;; Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`), and decoded-fixnum (`dec`,
-;; xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (st xai-amir-st) (wmask i64)) -> i64
+;; Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`, suppressed when `raw-s-p`
+;; holds on closed heap-free `[x64-alien-s MIR]` dumps), and decoded-fixnum (`dec`) masks across one MIR instruction.
+(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (st xai-amir-st) (wmask i64) (raw-s-p bool)) -> i64
   (let* ((op (car ins))
          (amask (at st 3)) (vk (at st 5)) (aux (at st 8)) (nfx (at st 9)) (fpm (at st 10)) (cd (at st 13))
          (notw (fxand (fxxor wmask 65535) 65535))
@@ -1079,6 +1079,7 @@
                 (fxor h0 (xav-bitm (xav-i1 ins))))
                (t h0)))
          (u1 (cond
+               (raw-s-p u0)
                ((and (fx= op 11) (or (fx= (xav-i2 ins) -5) (fx= (xav-i2 ins) -2) (fx= (xav-i2 ins) -1))
                      (xav-amir-tag-ptr-base-p (xav-i1 ins) vk amask aux nfx))
                 (fxor u0 (xav-bitm (xav-i1 ins))))
