@@ -235,27 +235,26 @@
   ;; 4. V15 Wireless Interface Row Validator
   ;; ---------------------------------------------------------------------------
 
+  ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
+  (def- (v5-err a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (v5-err msg)) (t (res/Err msg))))
+
   ;; Validate link_kind = 1 (Ethernet / FullMAC Wi-Fi) V15 rules.
   (def- validate-link-eth ((is-wl bool) (has-v4 bool) (has-v6 bool)
                            (dyn-wwan bool) (owe bool) (mtu i64)
                            (allow-v6 bool) (resolver-count i64)) -> (res/Result bool str)
     (cond
-      (dyn-wwan
-       (res/Err "ERR_ARG: V15 link_kind=1 forbids dynamic_wwan_ip"))
-      ((or (fx< mtu 576) (fx> mtu 1500))
-       (res/Err "ERR_ARG: V15 link_kind=1 mtu out of 576..1500"))
-      ((and has-v6 (fx< mtu 1280))
-       (res/Err "ERR_ARG: V15 has_v6=1 requires mtu >= 1280"))
+      (dyn-wwan (v5-err "ERR_ARG: V15 link_kind=1 forbids dynamic_wwan_ip"))
+      ((or (fx< mtu 576) (fx> mtu 1500)) (v5-err "ERR_ARG: V15 link_kind=1 mtu out of 576..1500"))
+      ((and has-v6 (fx< mtu 1280)) (v5-err "ERR_ARG: V15 has_v6=1 requires mtu >= 1280"))
       (owe
        (cond
-         ((not is-wl) (res/Err "ERR_ARG: V15 owe_unauth_ap requires is_wireless"))
+         ((not is-wl) (v5-err "ERR_ARG: V15 owe_unauth_ap requires is_wireless"))
          ((or (not has-v6) has-v4 (not allow-v6))
-          (res/Err "ERR_ARG: V15 owe_unauth_ap requires has_v6=1, has_v4=0, allow_ipv6=1"))
-         ((not (fx= resolver-count 0))
-          (res/Err "ERR_ARG: V15 owe_unauth_ap requires resolver_count == 0"))
+          (v5-err "ERR_ARG: V15 owe_unauth_ap requires has_v6=1, has_v4=0, allow_ipv6=1"))
+         ((not (fx= resolver-count 0)) (v5-err "ERR_ARG: V15 owe_unauth_ap requires resolver_count == 0"))
          (t (res/Ok t))))
-      ((not (or has-v4 has-v6))
-       (res/Err "ERR_ARG: V15 link_kind=1 requires has_v4 or has_v6"))
+      ((not (or has-v4 has-v6)) (v5-err "ERR_ARG: V15 link_kind=1 requires has_v4 or has_v6"))
       (t (res/Ok t))))
 
   ;; Validate link_kind = 2 (IP-WWAN MBIM) V15 rules.
@@ -264,13 +263,10 @@
                             (resolver-count i64)) -> (res/Result bool str)
     (cond
       ((or (not is-wl) (not dyn-wwan))
-       (res/Err "ERR_ARG: V15 link_kind=2 requires is_wireless and dynamic_wwan_ip"))
-      ((or has-v4 has-v6 owe)
-       (res/Err "ERR_ARG: V15 link_kind=2 forbids static v4/v6 and owe_unauth_ap"))
-      ((or (fx< mtu 1280) (fx> mtu 1500))
-       (res/Err "ERR_ARG: V15 link_kind=2 mtu out of 1280..1500"))
-      ((not (fx= resolver-count 0))
-       (res/Err "ERR_ARG: V15 link_kind=2 requires resolver_count == 0"))
+       (v5-err "ERR_ARG: V15 link_kind=2 requires is_wireless and dynamic_wwan_ip"))
+      ((or has-v4 has-v6 owe) (v5-err "ERR_ARG: V15 link_kind=2 forbids static v4/v6 and owe_unauth_ap"))
+      ((or (fx< mtu 1280) (fx> mtu 1500)) (v5-err "ERR_ARG: V15 link_kind=2 mtu out of 1280..1500"))
+      ((not (fx= resolver-count 0)) (v5-err "ERR_ARG: V15 link_kind=2 requires resolver_count == 0"))
       (t (res/Ok t))))
 
   ;; Validate link_kind = 3 (6LoWPAN) V15 rules.
@@ -279,34 +275,29 @@
                                (allow-v6 bool)) -> (res/Result bool str)
     (cond
       ((or (not is-wl) (not allow-v6) (not has-v6))
-       (res/Err "ERR_ARG: V15 link_kind=3 requires is_wireless, allow_ipv6, and has_v6"))
+       (v5-err "ERR_ARG: V15 link_kind=3 requires is_wireless, allow_ipv6, and has_v6"))
       ((or has-v4 dyn-wwan owe)
-       (res/Err "ERR_ARG: V15 link_kind=3 forbids has_v4, dynamic_wwan_ip, and owe_unauth_ap"))
-      ((not (fx= mtu 1280))
-       (res/Err "ERR_ARG: V15 link_kind=3 requires mtu == 1280"))
+       (v5-err "ERR_ARG: V15 link_kind=3 forbids has_v4, dynamic_wwan_ip, and owe_unauth_ap"))
+      ((not (fx= mtu 1280)) (v5-err "ERR_ARG: V15 link_kind=3 requires mtu == 1280"))
       (t (res/Ok t))))
 
   ;; Validate one NetInterfaceSpec_v5 row against exact V15 wireless rules (fail-closed).
   (def v5-validate-ifc-row ((ifc-id i64) (link-kind i64) (wl-flags i64)
                             (mtu i64) (allow-v6 bool) (resolver-count i64)) -> (res/Result bool str)
     (cond
-      ((or (fx< ifc-id 1) (fx> ifc-id 8))
-       (res/Err "ERR_ARG: V15 ifc_id out of 1..8"))
+      ((or (fx< ifc-id 1) (fx> ifc-id 8)) (v5-err "ERR_ARG: V15 ifc_id out of 1..8"))
       ((or (fx< wl-flags 0) (fx> wl-flags 255) (not (fx= (fxand wl-flags 224) 0)))
-       (res/Err "ERR_ARG: V15 wl_ifc_flags reserved bits 5..7 must be 0"))
+       (v5-err "ERR_ARG: V15 wl_ifc_flags reserved bits 5..7 must be 0"))
       (t
-       (let ((is-wl (v5-flag-is-wireless-p wl-flags))
-             (has-v4 (v5-flag-has-v4-p wl-flags))
-             (has-v6 (v5-flag-has-v6-p wl-flags))
-             (dyn-wwan (v5-flag-dynamic-wwan-p wl-flags))
+       (let ((is-wl (v5-flag-is-wireless-p wl-flags)) (has-v4 (v5-flag-has-v4-p wl-flags))
+             (has-v6 (v5-flag-has-v6-p wl-flags)) (dyn-wwan (v5-flag-dynamic-wwan-p wl-flags))
              (owe (v5-flag-owe-p wl-flags)))
          (cond
-           ((and has-v6 (not allow-v6))
-            (res/Err "ERR_ARG: V15 has_v6=1 requires allow_ipv6 global flag"))
+           ((and has-v6 (not allow-v6)) (v5-err "ERR_ARG: V15 has_v6=1 requires allow_ipv6 global flag"))
            ((fx= link-kind (LINK-KIND-ETH))
             (validate-link-eth is-wl has-v4 has-v6 dyn-wwan owe mtu allow-v6 resolver-count))
            ((fx= link-kind (LINK-KIND-IP-WWAN))
             (validate-link-wwan is-wl has-v4 has-v6 dyn-wwan owe mtu resolver-count))
            ((fx= link-kind (LINK-KIND-6LOWPAN))
             (validate-link-6lowpan is-wl has-v4 has-v6 dyn-wwan owe mtu allow-v6))
-           (t (res/Err "ERR_ARG: V15 v5 link_kind must be 1, 2, or 3"))))))))
+           (t (v5-err "ERR_ARG: V15 v5 link_kind must be 1, 2, or 3"))))))))
