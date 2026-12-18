@@ -59,10 +59,6 @@
                 ((not wide) (values -2 p))
                 (t (values (fx- (if (fx>= word half) (fx- word short) word) 1) (fx+ p 1))))))))
 
-  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
-  (defmacro fse-u64-fx (x mask)
-    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
-
   ;; Finishes exactly at the probability sum, rejecting truncated distributions (and singletons when min-live > 1).
   ;; Fast-paths bit/8 + 4 <= end with one inline bytes-u32-at load (zero bits-at/probability/zeros calls on 99% of symbols).
   (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64) (min-live i64)
@@ -138,38 +134,17 @@
       (let ((n (i32-vec-ref counts i)))
         (start-cursors counts (fx+ i 1) (i32-vec-set out i (if (fx< n 0) 1 n))))))
 
-  ;; Single source of truth for RFC 8878 LL/ML code tables and 60-bit/58-bit hot-path entry packing;
-  ;; shared by Lean-extracted literal-code/match-code/pack-len-entry/pack-off-entry and zero-call PWF builders.
-  (defmacro literal-code-expr (x)
-    `(if (fx< ,x 16) (fxshl ,x 5)
-       (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
-           (fx- ,x 16))))
-
-  ;; Single source of truth for RFC 8878 match-length code table.
-  (defmacro match-code-expr (x)
-    `(if (fx< ,x 32) (fxshl (fx+ ,x 3) 5)
-       (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
-             524398 1048687 2097264) (fx- ,x 32))))
-
-  ;; Single source of truth for 60-bit length transition packing (nw|base<<4|ew<<13|bl<<18|ew_mask<<35|nw_mask<<51).
-  (defmacro pack-len-expr (width base code)
-    `(let* ((c# ,code) (ew# (fxand c# 31)) (bl# (fxshr c# 5))
-            (ewm# (fx- (fxshl 1 ew#) 1)) (nwm# (fx- (fxshl 1 ,width) 1)))
-       (fxor ,width (fxor (fxshl ,base 4) (fxor (fxshl ew# 13)
-         (fxor (fxshl bl# 18) (fxor (fxshl ewm# 35) (fxshl nwm# 51))))))))
-
-  ;; Single source of truth for 58-bit offset transition packing (ow|nw<<5|base<<9|(1<<ow)<<18|nw_mask<<50).
-  (defmacro pack-off-expr (ow width base)
-    `(let ((ob# (fxshl 1 ,ow)) (nwm# (fx- (fxshl 1 ,width) 1)))
-       (fxor ,ow (fxor (fxshl ,width 5) (fxor (fxshl ,base 9) (fxor (fxshl ob# 18) (fxshl nwm# 50)))))))
-
   ;; The RFC literal length code entries hold (baseline * 32 + extra-bit count).
   (def- literal-code ((x i64)) -> i64
-    (literal-code-expr x))
+    (if (fx< x 16) (fxshl x 5)
+      (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
+          (fx- x 16))))
 
   ;; The RFC match length code entries use the same packed representation.
   (def- match-code ((x i64)) -> i64
-    (match-code-expr x))
+    (if (fx< x 32) (fxshl (fx+ x 3) 5)
+      (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
+            524398 1048687 2097264) (fx- x 32))))
 
   ;; Packs length transition with precomputed bitmasks into one non-negative 60-bit fixnum:
   ;; nw(4) | base(9)<<4 | ew(5)<<13 | baseline(17)<<18 | ((1<<ew)-1)(16)<<35 | ((1<<nw)-1)(9)<<51.
@@ -198,31 +173,31 @@
   ;; Zero-alloc leaf transition builder for literal-length FSE tables (kind=0) writing directly into tab[off..off+size).
   (def- transitions-ll-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-len-expr width base (literal-code-expr sym))))
+             (val (pack-len-entry width base (literal-code sym))))
         (transitions-ll-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-alloc leaf transition builder for match-length FSE tables (kind=2) writing directly into tab[off..off+size).
   (def- transitions-ml-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-len-expr width base (match-code-expr sym))))
+             (val (pack-len-entry width base (match-code sym))))
         (transitions-ml-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-call leaf transition builder for offset FSE tables (kind=1) writing directly into tab[off..off+size).
   (def- transitions-off-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-off-expr sym width base)))
+             (val (pack-off-entry sym width base)))
         (transitions-off-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-call leaf transition builder for plain Huffman-weight FSE tables (kind=-1).
   (def- transitions-plain ((tab !i64-vec) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> i64-vec
     (if (fx= pos size) tab
-      (let* ((sym (fse-u64-fx (u64 (i64-vec-ref tab pos)) 255)) (n (i32-vec-ref next sym))
+      (let* ((sym0 (u64-and (u64 (i64-vec-ref tab pos)) 255)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (fxor sym (fxor (fxshl width 8) (fxshl base 12)))))
         (transitions-plain (i64-vec-set tab pos val) (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
@@ -254,30 +229,30 @@
   ;; Uses fse-u64-fx (zero imul/jo, proves sym<=63) and lg63 = lg - 63; single-source pack-len-expr/literal-code-expr.
   (def- transitions-ll-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (if (fx< sym 16)
                     (fxor width (fxor (fxshl base 4) (fxor (fxshl sym 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
-                    (pack-len-expr width base (literal-code-expr sym)))))
+                    (pack-len-entry width base (literal-code sym)))))
         (transitions-ll-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-alloc PWF-hoisted leaf transition builder for match-length FSE (kind=2) into packed 1280 table.
   ;; Uses fse-u64-fx (zero imul/jo, proves sym<=63) and lg63 = lg - 63; single-source pack-len-expr/match-code-expr.
   (def- transitions-ml-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (if (fx< sym 32)
                     (fxor width (fxor (fxshl base 4) (fxor (fxshl (fx+ sym 3) 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
-                    (pack-len-expr width base (match-code-expr sym)))))
+                    (pack-len-entry width base (match-code sym)))))
         (transitions-ml-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-call PWF-hoisted leaf transition builder for offset FSE (kind=1) into packed 1280 table.
   (def- transitions-off-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
     (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-off-expr sym width base)))
+             (val (pack-off-entry sym width base)))
         (transitions-off-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Builds a sequence FSE table directly into caller-owned packed (!i64-vec 1280) dst[off..off+2^lg).
@@ -401,9 +376,9 @@
   (def- decorate-raw-1280 ((dst (!i64-vec 1280)) (off i64) (src (vec i64)) (kind i64) (i i64) (n i64)) -> (!i64-vec 1280)
     (if (fx>= i n) dst
       (let* ((e (at src i)) (sym (fxand e 255)) (w (fxand (fxshr e 8) 15)) (b (fxand (fxshr e 12) 511))
-             (v (cond ((fx= kind 0) (pack-len-expr w b (literal-code-expr sym)))
-                      ((fx= kind 1) (pack-off-expr sym w b))
-                      (t (pack-len-expr w b (match-code-expr sym))))))
+             (v (cond ((fx= kind 0) (pack-len-entry w b (literal-code sym)))
+                      ((fx= kind 1) (pack-off-entry sym w b))
+                      (t (pack-len-entry w b (match-code sym))))))
         (decorate-raw-1280 (i64-vec-set dst (fx+ off i) v) off src kind (fx+ i 1) n))))
 
   ;; Precomputed RFC 8878 Appendix A tables. Each entry packs symbol, width, and baseline.

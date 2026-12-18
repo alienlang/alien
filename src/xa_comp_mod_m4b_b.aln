@@ -2217,9 +2217,8 @@
                 (if (fx= (map-len keep) 0) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil)
                   (let* ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-wproof-fn-map-add pre (map)) nil nil))
                          (mk0 (if (eq esc0 'overflow) (car mk)
-                                (let* ((w0 (xa-air-wproof-l-check-pre-ipa (car mk) nil))
-                                       (ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
-                                  (xa-air-ipa-len-range-l-sub w0 mod-data ext-esc))))
+                                (let ((ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
+                                  (xa-air-ipa-len-range-l-ptw-par (car mk) mod-data ext-esc))))
                          (lfns1 (xa-air-ipa-svnm-promote-x64 mk0)))
                     (list (cdr pt) lfns1 (cdr mk))))))))))))
 ;; Collect cloned `l.sar(_, 3)` index names from BCE checks `cks` whose preheader proved `>= 0` and no overflow.

@@ -2484,7 +2484,7 @@
             ((eq (xa-air-v-op-tag bop) 'imm-i)
              (let ((c (xa-air-v-op-arg1 bop)))
                (xa-air-dsb-put-ub-wl
-                 (if (and (numberp c) (not (f64p c)) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-idx-ge0-p a def-m len-m fit-m s1))
+                 (if (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-idx-ge0-p a def-m len-m fit-m s1))
                    (cons (list a lv (fx+ k c)) rest) rest)
                  def-m len-m fit-m s1 (fx- fuel 1))))
             ((eq (xa-air-v-op-tag bop) 'var)
