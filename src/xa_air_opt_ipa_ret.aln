@@ -2795,35 +2795,42 @@
            (xa-air-ipa-hrel-rpo fn (cdr rpo) pi cands prng brng rel-m pst ex1 (car mr) nbrng (car lr) widen-p (cdr lr))))
         (t (xa-air-ipa-hrel-rpo fn (cdr rpo) pi cands prng brng rel-m pst ex1 np1 nbrng nr1 widen-p ch1))))))
 
-;; Runs one whole-module AIR-H relational and interval IPA transfer round across `fns`.
-(def- xa-air-ipa-hrel-round (fns pris cands prng brng rel-m nprng nbrng nrel widen-p chg)
-  (if (null fns) (list nprng nbrng nrel chg)
-    (let* ((fn (car fns)) (pi (get pris (str (xa-air-fn-name fn))))
-           (r (if (null pi) (list nprng nbrng nrel chg) (xa-air-ipa-hrel-rpo fn (nth 0 pi) pi cands prng brng rel-m (map) (map) nprng nbrng nrel widen-p chg))))
-      (xa-air-ipa-hrel-round (cdr fns) pris cands prng brng rel-m (nth 0 r) (nth 1 r) (nth 2 r) widen-p (nth 3 r)))))
-
-;; Narrows converged AIR-H parameter and block-parameter intervals up to `rem` rounds.
-(def- xa-air-ipa-hrel-narrow (fns pris cands prng brng rel-m (rem i64))
-  (if (fx<= rem 0) (cons prng rel-m)
-    (let* ((nr (xa-air-ipa-hrel-round fns pris cands prng brng rel-m (map) (map) rel-m nil nil))
-           (pr1 (xa-air-ipa-lr-narrow-inter (map-keys prng) prng (nth 0 nr) (map)))
-           (br1 (if (null pr1) nil (xa-air-ipa-lr-narrow-inter (map-keys brng) brng (nth 1 nr) (map)))))
-      (if (or (null pr1) (null br1)) (cons (map) rel-m) (xa-air-ipa-hrel-narrow fns pris cands pr1 br1 rel-m (fx- rem 1))))))
-
+;; Runs one AIR-H relational + interval IPA round across candidate-relevant `(fn . tgts)` pairs, skipping clean fns.
+(def- xa-air-ipa-hrel-round (rfns pris cands prng brng rel-m nprng nbrng nrel widen-p dirty ndirty chg)
+  (if (null rfns) (list nprng nbrng nrel chg ndirty)
+    (let* ((ent (car rfns)) (fn (car ent)) (nm (str (xa-air-fn-name fn)))
+           (pi (if (and (not (null dirty)) (not (has dirty nm))) nil (get pris nm))))
+      (if (null pi)
+        (xa-air-ipa-hrel-round (cdr rfns) pris cands prng brng rel-m nprng nbrng nrel widen-p dirty ndirty chg)
+        (let* ((r (xa-air-ipa-hrel-rpo fn (nth 0 pi) pi cands prng brng rel-m (map) (map) nprng nbrng nrel widen-p nil))
+               (np1 (nth 0 r)) (nb1 (nth 1 r)) (nr1 (nth 2 r)) (rc (nth 3 r))
+               (nd1 (if (not (eq nb1 nbrng)) (put ndirty nm t) ndirty))
+               (nd2 (if (or (not (eq np1 nprng)) (not (eq nr1 nrel))) (xa-obj-x64-str-set (cdr ent) nd1) nd1)))
+          (xa-air-ipa-hrel-round (cdr rfns) pris cands prng brng rel-m np1 nb1 nr1 widen-p dirty nd2 (or chg rc)))))))
+;; Narrows converged AIR-H parameter and block-parameter intervals up to `rem` rounds, stopping on convergence.
+(def- xa-air-ipa-hrel-narrow (rfns pris cands prng brng rel-m (rem i64))
+  (if (or (fx<= rem 0) (and (fx= (map-len prng) 0) (fx= (map-len brng) 0))) (cons prng rel-m)
+    (let* ((nr (xa-air-ipa-hrel-round rfns pris cands prng brng rel-m (map) (map) rel-m nil nil (map) nil))
+           (pr1 (xa-air-ipa-lr-narrow-inter-fold prng (nth 0 nr)))
+           (br1 (if (null pr1) nil (xa-air-ipa-lr-narrow-inter-fold brng (nth 1 nr)))))
+      (cond ((or (null pr1) (null br1)) (cons (map) rel-m))
+            ((and (equal pr1 prng) (equal br1 brng)) (cons pr1 rel-m))
+            (t (xa-air-ipa-hrel-narrow rfns pris cands pr1 br1 rel-m (fx- rem 1)))))))
 ;; Iterates AIR-H relational and interval IPA to fixpoint (fail-closed at 36 rounds) then narrows.
-(def- xa-air-ipa-hrel-fp (fns pris cands prng brng rel-m (rnd i64))
+(def- xa-air-ipa-hrel-fp (rfns pris cands prng brng rel-m dirty (rnd i64))
   (if (fx>= rnd 36) nil
-    (let ((r (xa-air-ipa-hrel-round fns pris cands prng brng rel-m prng brng rel-m (fx>= rnd 12) nil)))
-      (if (nth 3 r) (xa-air-ipa-hrel-fp fns pris cands (nth 0 r) (nth 1 r) (nth 2 r) (fx+ rnd 1))
-        (xa-air-ipa-hrel-narrow fns pris cands (nth 0 r) (nth 1 r) (nth 2 r) 8)))))
-
+    (let ((r (xa-air-ipa-hrel-round rfns pris cands prng brng rel-m prng brng rel-m
+               (fx>= rnd 12) (if (fx= rnd 12) nil dirty) (map) nil)))
+      (if (nth 3 r) (xa-air-ipa-hrel-fp rfns pris cands (nth 0 r) (nth 1 r) (nth 2 r) (nth 4 r) (fx+ rnd 1))
+        (xa-air-ipa-hrel-narrow rfns pris cands (nth 0 r) (nth 1 r) (nth 2 r) 8)))))
 ;; Whole-module AIR-H relational `len(s) - K` + `(range lo hi)` IPA (returns `(prng . lsub)` or nil).
 (def xa-air-ipa-hrel-mod (fns data)
   (if (or (null fns) (not (xa-air-ipa-hrel-any-h-p fns))) nil
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data data (map)) (map)))
-           (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map))))
-      (if (fx= (map-len cands) 0) nil
-        (let ((res (xa-air-ipa-hrel-fp fns (xa-air-ipa-lr-pris fns (map)) cands (map) (map) (map) 0)))
+           (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))
+           (fp (if (fx= (map-len cands) 0) nil (xa-air-ipa-hrel-filter fns nil 0 0 nil 0 0 cands nil nil nil))))
+      (if (or (null fp) (null (car fp))) nil
+        (let ((res (xa-air-ipa-hrel-fp (car fp) (xa-air-ipa-lr-pris (cdr fp) (map)) cands (map) (map) (map) nil 0)))
           (if (or (null res) (and (fx= (map-len (car res)) 0) (fx= (map-len (cdr res)) 0))) nil res))))))
 
 ;; Intra-procedural AIR-L interval propagation for already-loop-converted candidate `fn` (`b0` params already stamped).

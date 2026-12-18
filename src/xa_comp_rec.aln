@@ -120,11 +120,9 @@
 (def xa-rec-p-open (pr) (nth 1 pr))
 ;; Row variable name (lowercase) of a parsed record, or nil.
 (def xa-rec-p-row (pr) (nth 2 pr))
-;; Maximum record nesting depth (Section 4.1).
-(def- xa-rec-depth-lim () 16)
-;; Raises the nesting-depth diagnostic once `depth` exceeds the limit.
+;; Raises the nesting-depth diagnostic once `depth` exceeds the limit (Section 4.1).
 (def xa-rec-chk-depth (depth)
-  (if (> depth (xa-rec-depth-lim)) (error "Type error: record type nests deeper than 16 levels") t))
+  (if (> depth 16) (error "Type error: record type nests deeper than 16 levels") t))
 ;; Joins key names with `", "` for diagnostics (`:host, :port`).
 (def xa-rec-join-keys (ks acc)
   (cond
@@ -941,8 +939,6 @@
        (list 'S 'struct (fx- argc 1) (symbol-to-string (nth 1 a0))))
       ((and (numberp a0) (not (f64p a0)) (xa-air-l-fixnum-fits a0)) (list 'R a0 a0 argc))
       (t (list 'S 'tup argc)))))
-;; The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length.
-(def- xa-cwh-plain-kind () (list 'S 'tup nil))
 ;; True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
 ;; a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
 ;; element is a fixnum).
@@ -1147,7 +1143,7 @@
                 ((or (not (stringp pn)) (and (not (null sq)) (xa-sb-has-p pn sq))) nil)
                 ((and (or (null g) (equal g "map")) (xa-rec-cw-k-p r)) r)
                 ((equal g "list") "plist")
-                ((and loop-p (pairp ps) (car ps) (or (null g) (equal g "vec"))) (xa-cwh-plain-kind))
+                ((and loop-p (pairp ps) (car ps) (or (null g) (equal g "vec"))) (list 'S 'tup nil))
                 (t nil))))
       (xa-cwh-seed-params (cdr rnames) (if (pairp gs) (cdr gs) nil) (if (pairp rs) (cdr rs) nil)
         (if (pairp ps) (cdr ps) nil) sq loop-p (cons h acc)))))
@@ -1242,7 +1238,75 @@
                              (if (and (not (null ent)) (not (has sm k)) (xa-air-opt-gvn-store-keep-key-p k val-el-p valtbl))
                                (xa-air-opt-pmap-add acc k ent) acc))
                    spm m)))
-        (if (fx= (vec-ref pm 2) ml) av (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm))))))
+        (if (fx= (vec-ref pm 2) ml) av
+          (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm (or (fx<= (vec-len av) 4) (vec-ref av 4))))))))
+
+;; Accumulate SSA variable uses only for candidate names in `want-m` (zero puts for non-candidates).
+(def- xa-air-brs-ucnt-ops (ops want-m uses-m)
+  (if (null ops)
+    uses-m
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'var)
+         (let ((vn (xa-air-v-op-arg1 op)))
+           (xa-air-brs-ucnt-ops (cdr ops) want-m
+             (if (has want-m vn) (let ((c (get uses-m vn))) (put uses-m vn (if (null c) 1 (fx+ c 1)))) uses-m))))
+        ((eq tg 'blk-ref) (xa-air-brs-ucnt-ops (xa-append-fast (nth 2 op) (cdr ops)) want-m uses-m))
+        ((eq tg 'sw-arm) (xa-air-brs-ucnt-ops (cons (nth 2 op) (cdr ops)) want-m uses-m))
+        (t (xa-air-brs-ucnt-ops (cdr ops) want-m uses-m))))))
+
+;; Build a candidate-only use-count map across `blocks[b..nb)` instructions `is[i..ni)` and terminators.
+(def- xa-air-brs-count-uses-blks ((blocks vec) (b i64) (nb i64) is (i i64) (ni i64) want-m uses-m)
+  (cond
+    ((fx< i ni)
+     (xa-air-brs-count-uses-blks blocks b nb is (fx+ i 1) ni want-m
+       (xa-air-brs-ucnt-ops (xa-air-inst-args (xa-air-v-inst-at is i)) want-m uses-m)))
+    ((fx>= b nb) uses-m)
+    (t
+     (let* ((blk (vec-ref blocks b)) (nis (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
+       (xa-air-brs-count-uses-blks blocks (fx+ b 1) nb nis 0 (xa-air-v-ninsts nis) want-m
+         (if (null tm) uses-m (xa-air-brs-ucnt-ops (xa-air-term-args tm) want-m uses-m)))))))
+
+;; Collect dst names of 0-param 1-inst hoistable `h.const` jump blocks into `acc` (only names `uses-m` queries).
+(def- xa-air-brs-const-dsts (blocks (i i64) (nb i64) acc)
+  (if (fx>= i nb) acc
+    (let* ((b (vec-ref blocks i)) (tm (xa-air-blk-term b)) (insv (xa-air-blk-insts b))
+           (hit (and (null (xa-air-blk-params b)) (not (null tm))
+                     (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump")
+                     (fx= (xa-air-v-ninsts insv) 1) (xa-air-brs-simple-const-p (xa-air-v-inst-at insv 0)))))
+      (xa-air-brs-const-dsts blocks (fx+ i 1) nb
+        (if hit (put acc (xa-air-v-dst-name (car (xa-air-inst-dsts (xa-air-v-inst-at insv 0)))) t) acc)))))
+
+;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
+(def- xa-air-opt-br-select-loop (fn0 (blocks vec) bidx taken (rem i64) any-chg)
+  (let ((nb (vec-len blocks)))
+    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks bidx 0 nb)))
+      (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0))
+      (let* ((want-m (xa-air-brs-const-dsts blocks 0 nb (map)))
+             (uses-m (if (fx> (map-len want-m) 0) (xa-air-brs-count-uses-blks blocks 0 nb nil 0 0 want-m (map)) (map)))
+             (tk (if (null taken) (cons (xa-air-fn-params fn0) (xa-air-fn-valtbl fn0)) taken))
+             (res (xa-air-brs-rewrite-blks blocks 0 nb bidx uses-m
+                    (list (map) (map) (map) (list 0 (map) (map)) (map)) 0 tk nil nil)))
+        (if (vec-ref res 0)
+          (let ((cd (xa-air-opt-l-cfg-dce-blks (vec-ref res 1) bidx (if (xa-air-opt-no-eq-p fn0) 'hcase-no-eq t))))
+            (xa-air-opt-br-select-loop fn0 (nth 0 cd) (nth 1 cd) (vec-ref res 2) (fx- rem 1) t))
+          (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0)))))))
+
+;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to
+;; `cmovcc`/`csel`/`select`.
+(def xa-air-opt-br-select-fn (fn)
+  (let* ((fn0 (if (and (mapp (xa-air-fn-blkidx fn)) (mapp (xa-air-fn-valtbl fn)))
+                fn
+                (xa-air-opt-rebuild-fn fn (xa-air-fn-blocks fn))))
+         (r1 (xa-air-opt-br-select-loop fn0 (xa-air-fn-blocks fn0) (xa-air-fn-blkidx fn0) nil 8 nil)))
+    (if (not (car r1)) (cdr r1)
+      (let* ((f1 (cdr r1)) (f2 (xa-air-opt-r12-unbox-fix-sel-fn f1))
+             (f3 (cond
+                   ((not (eq f2 f1)) f2)
+                   ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2))
+                   (t (xa-air-opt-l-gvn-tidy f2))))
+             (r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil)))
+        (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))
 
 ;;; ============================================================================
 ;;; Proven-Writable Fast Twins (`xa-air-ptw-*`): Module-Wide FBIP Guard Hoisting

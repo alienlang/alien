@@ -50,7 +50,7 @@
   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
 ;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
 ;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-(def xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
+(def- xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
   (xa-air-prep-cmod-mt-otel forms caps-str shk o2 contracts tc-mode mt-opts allow-stash nil))
 ;; `xa-air-prep-cmod-mt-stash` threading explicit `otel-p` (`cflags` slot 12) into the Layer A OTel stage before `mres0`.
 (def xa-air-prep-cmod-mt-otel (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash otel-p) (!jit !try)
@@ -92,9 +92,8 @@
                      mod1s
                      (xa-check-fn-caps-mod mod1s t))))
          (mod1c (xa-otel-check-post-shake-caps mod1c0))
-         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
-         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
-    (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
+    (xa-air-prep-cmod-canon-tail mod1c mres0 o2)))
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 ;; BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num / rt_w2p_alloc_vec_nil)
 ;; add their roots in xa-obj-rt-roots-for. When `exact-ffi-p` is true (compact `--lib`), FFI marshalers are scanned
@@ -145,7 +144,7 @@
     nil))
 
 (def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
-  (xa-append-fast (xa-obj-otel-roots cmod lib-p) (xa-append-fast (xa-obj-init-rt-roots cmod) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls))))
+  (xa-append-fast (xa-obj-otel-roots cmod lib-p) (xa-append-fast (xa-obj-init-rt-roots-for cmod t) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls))))
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
 ;; and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
 (def- xa-obj-rt-roots-for-opts-qs (cmod lib-p has-ffi-p exact-ffi-p f64-p qs-p ir-refs bclo-flbls)
@@ -253,9 +252,6 @@
 (def- xa-obj-init-rt-roots-for (cmod f64-p)
   (let ((r0 (if (null (xa-cmod-xcmbigord cmod)) nil (list "rt_cstr_to_num"))))
     (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod) f64-p r0)))
-;; Default x86-64 wrapper for `xa-obj-init-rt-roots-for`.
-(def- xa-obj-init-rt-roots (cmod)
-  (xa-obj-init-rt-roots-for cmod t))
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
   (let* ((k (string-downcase (str fname)))
@@ -1728,7 +1724,8 @@
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td)
                   (if (eq o2-real t)
-                    (xa-obj-wasm-compact-o2-mod-cap hmod1 (if (xa-obj-wasm-embedded-p td) 12000 2500))
+                    (xa-obj-wasm-compact-o2-mod-cap hmod1
+                      (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 12000 2500))
                     (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
                   hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm"))
@@ -1741,7 +1738,10 @@
                        (cons "opt-size" (xa-air-mod-attrs hm))))
                    hmod2c))
          (hmod3 (if (and (eq o2-real 'size) (pairp exps) (not (xa-tgt-wasm-p td)))
-                  (xa-obj-add-fn-attr-set hmod3a (xa-obj-x64-str-set (xa-obj-export-fn-names exps nil) (map)) "leaf-exp")
+                  (xa-air-mk-mod (xa-air-mod-name hmod3a) (xa-air-mod-data hmod3a)
+                    (xa-obj-add-fn-attr-set-fns (xa-air-mod-funcs hmod3a)
+                      (xa-obj-x64-str-set (xa-obj-export-fn-names exps nil) (map)) "leaf-exp" nil)
+                    (xa-air-mod-attrs hmod3a))
                   hmod3a))
          (hmod4 (if o0-p (xa-air-mk-mod (xa-air-mod-name hmod3) (xa-air-mod-data hmod3) (xa-air-mod-funcs hmod3)
                            (cons "opt-o0" (xa-air-mod-attrs hmod3))) hmod3))
@@ -2030,8 +2030,6 @@
            (and (not (null (get wo "no-eh"))) (not (null (get wo "no-simd")))
                 (not (null (get wo "no-tail-call"))) (not (null (get wo "compact")))
                 (equal (get wo "min-pages") 1)))))
-;; True when a wasm32 descriptor carries the --wasm-embedded preset (stripped or unstripped) in slot 8.
-(def- xa-obj-wasm-embedded-p (td) (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))))
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
@@ -2054,8 +2052,6 @@
                  (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f)
                    (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons attr (xa-air-fn-attrs f))) f)))
       (xa-obj-add-fn-attr-set-fns (cdr fns) name-set attr (cons nf acc)))))
-(def- xa-obj-add-fn-attr-set (hmod name-set attr)
-  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-obj-add-fn-attr-set-fns (xa-air-mod-funcs hmod) name-set attr nil) (xa-air-mod-attrs hmod)))
 ;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 ;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
 (def- xa-obj-no-loop-vec-mod (hmod)
@@ -2091,7 +2087,7 @@
   (xa-compile-air-obj-opts-ir forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
     caps-str shk o2 contracts tc-mode nursery-bytes allow-stash nil))
 ;; Materialize and verify user AIR before dispatching to the checked native object backend.
-(def xa-compile-air-obj-opts-ir (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p) (!io !fs !exec !try !jit)
+(def- xa-compile-air-obj-opts-ir (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts-ir-fpc forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
     caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p nil))
 ;; Fail closed when an object, header, or modulemap output path already exists as a symlink, FIFO, directory, or device.
@@ -2316,7 +2312,7 @@
   (let ((av (xa-cli-sys-argv-after-dd)))
     (if (xa-fs-argv-freestanding-p av)
       (xa-fs-compile-cli av)
-      (xa-compile-air-obj-cli-hosted av))))
+      (xa-compile-air-obj-cli-opts (xa-obj-cli-parse av (xa-obj-cli-hosted-defaults))))))
 ;; Return target descriptor td with decoupled tc-r15 enabled (denies !jit via bitwise OR `fxor`; preserves OS name and trailing slots).
 (def xa-tgt-with-tc-r15 (td)
   (if (or (null td) (xa-tgt-tc-r15-p td))
@@ -2341,9 +2337,6 @@
     (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
                           (cons "leaf-force-loopraw" (nth 7 td)))
       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
-;; Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
-(def- xa-compile-air-obj-cli-hosted (av) (!io !fs !exec !try !jit)
-  (xa-compile-air-obj-cli-opts (xa-obj-cli-parse av (xa-obj-cli-hosted-defaults))))
 (def xa-obj-cli-hosted-defaults () (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
 ;; Hosted object CLI over a parsed options map (also run by the harness-only Test #12 Apple negative control).
 (def xa-compile-air-obj-cli-opts (opts) (!io !fs !exec !try !jit)

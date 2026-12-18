@@ -379,15 +379,14 @@
     (fxand acc 69575)
     (let ((m (xa-be-x64-ipra-ins-mask (car ir) own lbl-m)))
       (if (fx< m 0) -1 (xa-be-x64-ipra-ir-mask (cdr ir) own lbl-m (fxor acc m))))))
-;; Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
-(def- xa-be-x64-ipra-gpr-name (r)
-  (case r (0 "rax") (1 "rcx") (2 "rdx") (6 "rsi") (7 "rdi") (8 "r8") (9 "r9") (10 "r10") (else nil)))
 ;; Register names for the bits of `mask` among `regs`.
 (def- xa-be-x64-ipra-mask-names (regs mask acc)
   (cond
     ((null regs) (reverse acc))
     ((fx= (fxand mask (fxshl 1 (car regs))) 0) (xa-be-x64-ipra-mask-names (cdr regs) mask acc))
-    (t (xa-be-x64-ipra-mask-names (cdr regs) mask (cons (xa-be-x64-ipra-gpr-name (car regs)) acc)))))
+    (t
+     (xa-be-x64-ipra-mask-names (cdr regs) mask
+       (cons (case (car regs) (0 "rax") (1 "rcx") (2 "rdx") (6 "rsi") (7 "rdi") (8 "r8") (9 "r9") (10 "r10") (else nil)) acc)))))
 ;; Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
 ;; xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
 (def xa-be-x64-ipra-apply (mir air-fn ipra-m)
@@ -630,13 +629,10 @@
       (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx ipra-m)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name air-l-fn)))))))))
-;; Compile one AIR-L function with optional module-wide single-value and GC facts (using local no-heap-regs check).
-(def- xa-be-x64-compile-fn-with-facts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)
-  (xa-be-x64-compile-fn-with-facts-nhr air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns 'local))
 ;; Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 ;; a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 (def xa-be-x64-compile-fn-with-tgt (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
-  (xa-be-x64-compile-fn-with-facts air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil nil))
+  (xa-be-x64-compile-fn-with-facts-nhr air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil nil 'local))
 ;; An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
 (def- xa-be-x64-map-or-nil (m)
   (if (fx= (map-len m) 0) nil m))
@@ -890,12 +886,6 @@
     (let ((g (xa-be-x64-r1w-blk-guard (vec-ref blocks b) blocks blkidx pm0 ucm vmap loc-map)))
       (xa-be-x64-r1w-all-guards blocks (fx+ b 1) nb blkidx pm0 ucm vmap loc-map (cons g acc)
         (or has-g (not (null g)))))))
-;; Intersect map `m1` (whose keys are `ks`) with map `m2`.
-(def- xa-be-x64-r1w-map-inter (ks m1 m2 acc)
-  (cond
-    ((null ks) acc)
-    ((has m2 (car ks)) (xa-be-x64-r1w-map-inter (cdr ks) m1 m2 (put acc (car ks) t)))
-    (t (xa-be-x64-r1w-map-inter (cdr ks) m1 m2 acc))))
 ;; Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 (def- xa-be-x64-r1w-edge-guards (src dst g-in guards)
   (if (null guards) (map)
@@ -913,12 +903,18 @@
         (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards g-in chg)
         (let* ((eg (xa-be-x64-r1w-edge-guards b sid g-in guards))
                (cur (get g-in sid)))
-          (if (null cur)
-            (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards (put g-in sid eg) t)
-            (let ((inter (xa-be-x64-r1w-map-inter (map-keys cur) cur eg (map))))
-              (if (fx< (map-len inter) (map-len cur))
-                (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards (put g-in sid inter) t)
-                (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards g-in chg)))))))))
+          (cond
+            ((null cur)
+             (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards (put g-in sid eg) t))
+            ((or (eq cur eg) (fx= (map-len cur) 0))
+             (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards g-in chg))
+            ((fx= (map-len eg) 0)
+             (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards (put g-in sid eg) t))
+            (t
+             (let ((inter (map-fold (lambda (acc k _v) (if (has eg k) (put acc k t) acc)) (map) cur)))
+               (if (fx< (map-len inter) (map-len cur))
+                 (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards (put g-in sid inter) t)
+                 (xa-be-x64-r1w-gf-edges b (cdr ops) blocks blkidx guards g-in chg))))))))))
 ;; One forward intersection sweep of guard facts across `blocks[b..nb)`.
 (def- xa-be-x64-r1w-gf-sweep (blocks b nb blkidx guards g-in chg)
   (cond
@@ -963,7 +959,7 @@
 ;; or `l.mul`/`l.mul.ovf` by an immediate multiple of 8).
 (def- xa-be-x64-r1w-clears-x64-p (ins)
   (or (xa-air-l-r1w-clears-p ins)
-      (xa-be-x64-r1w-mul8-p (str (xa-air-inst-op ins)) (xa-air-inst-args ins))))
+      (xa-be-x64-r1w-mul8-p (xa-be-x64-r1w-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins))))
 ;; True when operand `a` is an immediate multiple of 8 or a var proven `vkind = 1, nfx = 0` in `ok-i64` or block guard `gb`.
 (def- xa-be-x64-r1w-vk1-arg-p (a ok-i64 gb)
   (let ((tg (xa-air-v-op-tag a)))
@@ -991,7 +987,7 @@
 ;; True when `i64` instruction `ins` preserves `vkind = 1, nfx = 0` in x86-64 MIR (`xav-amir-update-vkind`) given
 ;; `ok-val`, `ok-i64`, block guard map `gb`, and in-block decoded-fixnum (`sar 3` in `rax..r11`) map `dec-m`.
 (def- xa-be-x64-r1w-preserves-vk1-p (ins ok-val ok-i64 gb dec-m)
-  (let ((op (str (xa-air-inst-op ins)))
+  (let ((op (xa-be-x64-r1w-opstr (xa-air-inst-op ins)))
         (as (xa-air-inst-args ins)))
     (cond
       ((xa-be-x64-r1w-clears-x64-p ins) t)
@@ -1071,10 +1067,10 @@
     (cons ok-val ok-i64)
     (let* ((ins (vec-ref insts j))
            (ds (xa-air-inst-dsts ins))
-           (op (str (xa-air-inst-op ins)))
+           (op (xa-be-x64-r1w-opstr (xa-air-inst-op ins)))
            (as (xa-air-inst-args ins))
            (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
-           (dt (if (pairp ds) (str (xa-air-v-param-type (car ds))) ""))
+           (dt (if (pairp ds) (xa-be-x64-r1w-opstr (xa-air-v-param-type (car ds))) ""))
            (ov1 (cond
                   ((and (pairp ds) (pairp (cdr ds))
                         (xa-be-x64-r1w-mv-call-vk1-p op as (xa-air-inst-attrs ins) ipra-m))
@@ -1607,9 +1603,6 @@
        (not (xa-air-ra-tgt-is-pinned-p target "rbx"))
        (fx<= (xa-list-len (xa-air-fn-rets fn)) 1) (fx<= (xa-list-len (xa-air-fn-params fn)) 6)
        (let ((blocks (xa-air-fn-blocks fn))) (xa-be-x64-r15b-blks-ok-p blocks 0 (xa-air-v-nblks blocks)))))
-;; The `r15`-unpinned twin of a pinned-TC x86-64 RA target: the no-heap-regs one when `r12`/`r13` are free.
-(def- xa-be-x64-r15b-target (target)
-  (if (xa-air-ra-tgt-is-pinned-p target "r12") (xa-air-ra-target-x64) (xa-air-ra-target-x64-nhr)))
 ;; Shared post-legalization backend; runtime callers apply their trusted whole-module context first. A call-free
 ;; `tc-r15` function may borrow `r15` (xa-be-x64-r15b-cand-p), recompiled with it pinned if its IR fails the check.
 (def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
@@ -1634,7 +1627,9 @@
                    (if (null nhr-tgt) (xa-air-ra-target-x64-for-nhr target0) nhr-tgt)
                    target0))
          (r15b-p (and r15b-ok (xa-be-x64-r15b-cand-p air-l-fn0 target1 td cmod data-map)))
-         (target (if r15b-p (xa-be-x64-r15b-target target1) target1))
+         (target (if r15b-p
+                   (if (xa-air-ra-tgt-is-pinned-p target1 "r12") (xa-air-ra-target-x64) (xa-air-ra-target-x64-nhr))
+                   target1))
          (eff-nogc (cond
                      ((not is-nhr) nogc-fns)
                      ((null nogc-fns) (if (xa-cmod-map-p nhr-tag) nhr-tag (put (map) fn0-name t)))
@@ -1777,9 +1772,6 @@
             (xa-be-x64-compile-mod-loop-facts-ex (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
               nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) keep-call-trap-p
               (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
-;; Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates.
-(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
-  (xa-be-x64-compile-mod-loop-facts-ex funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra nil acc))
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 (def xa-be-x64-ipra-align (ipra fn ir)
@@ -1787,8 +1779,8 @@
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def- xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
-    (xa-be-x64-compile-mod-loop-facts funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
-      (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) acc)))
+    (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
+      (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) nil acc)))
 ;; Compile every function in an AIR-L module sequentially while threading updated cmod intern tables.
 (def xa-be-x64-compile-mod-loop-opts (funcs fn-lbl-map data-map cmod fast-ra-p check-p acc)
   (let ((tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map)))
@@ -1882,10 +1874,6 @@
 ;; External target of a label operand: a string label not defined by the unit itself, else nil.
 (def- xa-be-x64-jit-ext-target (lbl local-lbls)
   (if (and (stringp lbl) (not (has local-lbls lbl))) lbl nil))
-;; Clear the hot and cold code accumulators of an xa-cmod. Plain functions stand in for `xa-cmod-upd` here: that
-;; macro is defined in a later module, which the single-pass Stage-0 VM cannot expand inside this file.
-(def- xa-be-x64-cmod-reset-code (mod)
-  (cons nil (cons nil (cdr (cdr mod)))))
 ;; Clear only the hot code accumulator of an xa-cmod, keeping its cold code, id counter, and metadata.
 (def- xa-be-x64-cmod-reset-hot (mod)
   (cons nil (cdr mod)))
@@ -2036,7 +2024,7 @@
 (def xa-be-x64-jit-init-program-ir (cmod top-fn fn-lbl-map)
   (let* ((initregs (list 3 14 15))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
-         (qmod0 (xa-be-x64-cmod-reset-code cmod))
+         (qmod0 (cons nil (cons nil (cdr (cdr cmod)))))
          (rq (xa-init-quotes-loop (reverse (xa-cmod-xcmquos qmod0)) ctx0 qmod0))
          (qmod1 (cdr rq))
          (quocode (reverse (xa-cmod-xcmcode qmod1)))
@@ -2278,7 +2266,7 @@
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
-         (mod1ty (xa-infer-types-mod mod1f)))
+         (mod1ty (xa-infer-types-mod-opts-try mod1f t t)))
     (cons mod1ty uforms)))
 ;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
 ;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
@@ -2318,7 +2306,8 @@
          (mod1s (if mscratch (xa-umac-scratch-shake mod1u uforms stdforms) (xa-shake-mod mod1u nil)))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
          (mod1f (xa-infer-fixparams mod1c))
-         (mod1ty (xa-infer-types-mod mod1f)))
+         (mod1ty (xa-infer-types-mod
+                   (if mscratch (xa-cmod-set-utbl mod1f (xa-sb-put " ?gtyp_no_fast" t (xa-cmod-utbl mod1f))) mod1f))))
     (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 ;; Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
 ;; proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.

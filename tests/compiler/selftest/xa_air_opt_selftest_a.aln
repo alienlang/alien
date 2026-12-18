@@ -1978,7 +1978,7 @@
 
 ;; S261 regression: second-path `xa-air-opt-l-sbpos-map-eq-p` check and delete/reinsert `xa-air-opt-l-sbpos-map-inter` meets.
 (def- xa-air-opt-st-s261-plog-eq-inter-p ()
-  (let* ((e0 (nth 1 (xa-air-opt-l-sbpos-bot-init nil)))
+  (let* ((e0 (vec-ref (xa-air-opt-l-sbpos-bot-init nil) 1))
          (base (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-maybe-put e0 "a") "b"))
          ;; Same cardinality (`2`), empty first-path delta (`k1s = nil`), differing keys only on second path (`k2s = (c a)`).
          (p-swap (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-del-params '(("a" val)) base) "c"))

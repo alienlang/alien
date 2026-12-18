@@ -570,23 +570,19 @@
 (def- xa-air-tc-slot-decode ((code i64))
   (if (fx< code 0) nil (list (fxand code -2) (if (fx= (fxand code 1) 1) t nil))))
 
-(def- xa-air-tc-slot-info-lo (name)
-  (xa-air-tc-slot-decode (xa-kv-uint name " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 ")))
-;; Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
-(def- xa-air-tc-slot-info-mid (name)
-  (xa-air-tc-slot-decode (xa-kv-uint name " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 ")))
-;; Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
-(def- xa-air-tc-slot-info-hi (name)
-  (xa-air-tc-slot-decode (xa-kv-uint name " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 ")))
 ;; Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.
 (def xa-air-tc-slot-info (name)
   (if (or (not (stringp name)) (fx= (len name) 0))
     nil
     (let ((c0 (char-code-at name 0)))
-      (cond
-        ((fx< c0 105) (xa-air-tc-slot-info-lo name))
-        ((fx< c0 114) (xa-air-tc-slot-info-mid name))
-        (t (xa-air-tc-slot-info-hi name))))))
+      (xa-air-tc-slot-decode
+        (cond
+          ((fx< c0 105)
+           (xa-kv-uint name " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 "))
+          ((fx< c0 114)
+           (xa-kv-uint name " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 "))
+          (t
+           (xa-kv-uint name " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 ")))))))
 ;; Identifies the small set of TC slots accessible to non-privileged AIR code (extra-args and mv slots).
 (def xa-air-tc-slot-public-p (slot)
   (or (equal slot "extra-args") (equal slot "mv-roots") (equal slot "extra-argc") (equal slot "mv-count")
@@ -2531,3 +2527,176 @@
 (def- xa-air-rep-val ((n i64) v acc) -> list (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
 ;; Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`).
 (def xa-air-mk-vec-fill ((n i64) v) -> !vec (apply vec (xa-air-rep-val n v nil)))
+
+;;; ============================================================================
+;;; AIR-L sbpos Prescan & Edge/Branch Refinement Helpers
+;;; ============================================================================
+
+;; Unified in-place `!map` prescan over reachable blocks in RPO order, tracking `has-cand` and `has-sb`
+;; (`l.tc.load sandbox`).
+(def- xa-air-opt-l-sbpos-prescan-u (rpo (blocks vec) insts (i i64) (ni i64) has-cand has-sb
+                                    (zero-m !map) (vb-m !map) (a7-m !map) (fix-m !map)
+                                    (nfix-m !map) (gt0-m !map) (bg-m !map))
+  (cond
+    ((fx< i ni)
+     (let* (((iv vec) insts)
+            ((ins vec) (vec-ref iv i))
+            (op0 (vec-ref ins 2))
+            (op (if (stringp op0) op0 (str op0)))
+            (olen (len op))
+            (c0 (if (fx>= olen 4) (char-code-at op 0) 0))
+            (i1 (fx+ i 1)))
+       (cond
+         ((and (fx= c0 104) (fx= olen 7) (equal op "h.const"))
+          (let* ((dsts (vec-ref ins 1))
+                 (args (if (and (pairp dsts) (null (cdr dsts))) (vec-ref ins 3) nil))
+                 (zh (and (pairp args) (null (cdr args)) (pairp (car args))
+                          (eq (car (car args)) 'imm-i) (equal (cadr (car args)) 0)))
+                 ((zm1 !map) (if zh (put zero-m (car (car dsts)) t) zero-m)))
+            (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
+              zm1 vb-m a7-m fix-m nfix-m gt0-m bg-m)))
+         ((not (fx= c0 108))
+          (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
+            zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m))
+         (t
+          (case (char-code-at op 2)
+            (118
+             (let* ((dsts (if (and (fx= olen 10) (equal op "l.val.bits")) (vec-ref ins 1) nil))
+                    (args (if (and (pairp dsts) (null (cdr dsts))) (vec-ref ins 3) nil))
+                    (vh (and (pairp args) (null (cdr args)) (pairp (car args)) (eq (car (car args)) 'var)))
+                    ((vb1 !map) (if vh (put vb-m (car (car dsts)) (cadr (car args))) vb-m)))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
+                 zero-m vb1 a7-m fix-m nfix-m gt0-m bg-m)))
+            (97
+             (let* ((dsts (if (and (fx= olen 5) (fx> (map-len vb-m) 0) (equal op "l.and"))
+                            (vec-ref ins 1) nil))
+                    (a7v (if (and (pairp dsts) (null (cdr dsts)))
+                           (xa-air-opt-l-sbpos-var-imm (vec-ref ins 3) 7) nil))
+                    (vbv (if (null a7v) nil (get vb-m a7v)))
+                    ((a71 !map) (if (null vbv) a7-m (put a7-m (car (car dsts)) vbv))))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
+                 zero-m vb-m a71 fix-m nfix-m gt0-m bg-m)))
+            (101
+             (let* ((dsts (if (and (fx= olen 4) (fx> (map-len a7-m) 0) (equal op "l.eq"))
+                            (vec-ref ins 1) nil))
+                    (args (if (and (pairp dsts) (null (cdr dsts))) (vec-ref ins 3) nil))
+                    (ev (if (null args) nil (xa-air-opt-l-sbpos-var-imm args 0)))
+                    (fv (if (null ev) nil (get a7-m ev)))
+                    (e6 (if (and (not (null args)) (null ev)) (xa-air-opt-l-sbpos-var-imm args 6) nil))
+                    (bv (if (null e6) nil (get a7-m e6)))
+                    (hc1 (or has-cand (not (null fv)) (not (null bv))))
+                    ((fm1 !map) (if (null fv) fix-m (put fix-m (car (car dsts)) fv)))
+                    ((bg1 !map) (if (null bv) bg-m (put bg-m (car (car dsts)) bv))))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni hc1 has-sb
+                 zero-m vb-m a7-m fm1 nfix-m gt0-m bg1)))
+            (110
+             (let* ((dsts (if (and (fx= olen 4) (fx> (map-len a7-m) 0) (equal op "l.ne"))
+                            (vec-ref ins 1) nil))
+                    (nv (if (and (pairp dsts) (null (cdr dsts)))
+                          (xa-air-opt-l-sbpos-var-imm (vec-ref ins 3) 0) nil))
+                    (nfv (if (null nv) nil (get a7-m nv)))
+                    (hc1 (or has-cand (not (null nfv))))
+                    ((nfm1 !map) (if (null nfv) nfix-m (put nfix-m (car (car dsts)) nfv))))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni hc1 has-sb
+                 zero-m vb-m a7-m fix-m nfm1 gt0-m bg-m)))
+            ((103 108)
+             (let* ((dsts (if (fx= olen 4) (vec-ref ins 1) nil))
+                    (gv (if (and (pairp dsts) (null (cdr dsts)))
+                          (xa-air-opt-l-sbpos-gt0-var op (vec-ref ins 3)) nil))
+                    (hc1 (or has-cand (not (null gv))))
+                    ((gm1 !map) (if (null gv) gt0-m (put gt0-m (car (car dsts)) gv))))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni hc1 has-sb
+                 zero-m vb-m a7-m fix-m nfix-m gm1 bg-m)))
+            (116
+             (let ((sh (and (fx= olen 9) (xa-air-opt-l-sbpos-tc-sb-p op (vec-ref ins 3) (vec-ref ins 6)))))
+               (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni (or has-cand sh) (or has-sb sh)
+                 zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m)))
+            (else
+             (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
+               zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m)))))))
+    ((null rpo) (vec has-cand zero-m vb-m fix-m nfix-m gt0-m has-sb bg-m))
+    (t
+     (let ((nis (vec-ref (vec-ref blocks (car rpo)) 4)))
+       (xa-air-opt-l-sbpos-prescan-u (cdr rpo) blocks nis 0 (vec-len nis) has-cand has-sb
+         zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m)))))
+
+;; Prescans all reachable blocks in RPO order using in-place `!map`s so every SSA def is seen before its uses.
+(def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
+  (xa-air-opt-l-sbpos-prescan-u rpo blocks nil 0 0 has-cand nil (map) (map) (map) (map) (map) (map) (map)))
+
+;; Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+;; also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+(def- xa-air-opt-l-sbpos-bind-set-loop (params eargs old-s cur-s fix-fact-p)
+  (if (null params)
+    cur-s
+    (let* ((p (car params))
+           (pn (xa-air-v-param-name p))
+           (pt (xa-air-v-param-type p))
+           (ok (or (and fix-fact-p (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))
+                   (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-s)))
+           (ns (if ok (xa-air-opt-l-sbpos-set-put cur-s pn) (xa-air-opt-l-sbpos-set-del cur-s pn))))
+      (xa-air-opt-l-sbpos-bind-set-loop (cdr params) (cdr eargs) old-s ns fix-fact-p))))
+
+;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot vector state `st`.
+(def xa-air-opt-l-sbpos-with-edge-params ((st vec) bparams eargs) -> vec
+  (if (null bparams)
+    st
+    (let* ((same (fx= (xa-list-len bparams) (xa-list-len eargs)))
+           (o4 (vec-ref st 4))
+           (o5 (vec-ref st 5))
+           (o6 (vec-ref st 6))
+           (n4 (if same
+                 (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o4 o4 t)
+                 (xa-air-opt-l-sbpos-del-params bparams o4)))
+           (n5 (cond
+                 ((eq o4 o5) n4)
+                 (same (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o5 o5 t))
+                 (t (xa-air-opt-l-sbpos-del-params bparams o5))))
+           (n6 (cond
+                 ((fx= (vec-ref o6 2) 0) o6)
+                 (same (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o6 o6 nil))
+                 (t (xa-air-opt-l-sbpos-del-params bparams o6)))))
+      (if (and (eq n4 o4) (eq n5 o5) (eq n6 o6))
+        st
+        (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) n4 n5 n6)))))
+
+;; Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+;; `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+(def xa-air-opt-l-sbpos-br-arm-state (out-pair c-op is-true-p bt bf (info vec)) -> vec
+  (let (((st vec) (car out-pair))
+        (sb-eq2s (cdr out-pair)))
+    (if (or (not (and (pairp c-op) (eq (car c-op) 'var))) (null bt) (null bf) (fx= bt bf))
+      st
+      (let ((cn (cadr c-op))
+            (sb (vec-ref st 0)) (pos-m (vec-ref st 1)) (pos-v (vec-ref st 2)) (nz-v (vec-ref st 3))
+            (fix-v (vec-ref st 4)) (int-v (vec-ref st 5)) (bg-v (vec-ref st 6))
+            (vb-m (vec-ref info 2)) (fix-m (vec-ref info 3)) (nfix-m (vec-ref info 4))
+            (gt0-m (vec-ref info 5)) (bg-m (vec-ref info 7)))
+        (if (not is-true-p)
+          (let* ((sb1 (if (has sb-eq2s cn) t sb))
+                 (fp (get fix-m cn))
+                 (nfp (get nfix-m cn))
+                 (fx1 (if (null nfp) fix-v (xa-air-opt-l-sbpos-set-put fix-v nfp)))
+                 (in1 (cond ((eq int-v fix-v) fx1) ((null nfp) int-v) (t (xa-air-opt-l-sbpos-set-put int-v nfp))))
+                 (bg1 (if (and (not (null fp)) (xa-air-opt-l-sbpos-set-has-p int-v fp))
+                        (xa-air-opt-l-sbpos-set-put bg-v fp) bg-v)))
+            (if (and (eq sb1 sb) (eq fx1 fix-v) (eq in1 int-v) (eq bg1 bg-v))
+              st
+              (vec sb1 pos-m pos-v nz-v fx1 in1 bg1)))
+          (let* ((gv (get gt0-m cn))
+                 (gp (if (null gv) nil (get vb-m gv)))
+                 (pos1 (if (null gv) pos-m (xa-air-opt-l-sbpos-set-put pos-m gv)))
+                 (pv1 (if (null gp) pos-v (xa-air-opt-l-sbpos-set-put pos-v gp)))
+                 (nz1 (if (null gp) nz-v (xa-air-opt-l-sbpos-set-put nz-v gp)))
+                 (fp (get fix-m cn))
+                 (bp (get bg-m cn))
+                 (nfp (get nfix-m cn))
+                 (fx1 (if (null fp) fix-v (xa-air-opt-l-sbpos-set-put fix-v fp)))
+                 (in0 (cond ((eq int-v fix-v) fx1) ((null fp) int-v) (t (xa-air-opt-l-sbpos-set-put int-v fp))))
+                 (in1 (if (null bp) in0 (xa-air-opt-l-sbpos-set-put in0 bp)))
+                 (bg0 (if (null bp) bg-v (xa-air-opt-l-sbpos-set-put bg-v bp)))
+                 (bg1 (if (and (not (null nfp)) (xa-air-opt-l-sbpos-set-has-p int-v nfp))
+                        (xa-air-opt-l-sbpos-set-put bg0 nfp) bg0)))
+            (if (and (eq pos1 pos-m) (eq pv1 pos-v) (eq nz1 nz-v) (eq fx1 fix-v) (eq in1 int-v) (eq bg1 bg-v))
+              st
+              (vec sb pos1 pv1 nz1 fx1 in1 bg1))))))))
