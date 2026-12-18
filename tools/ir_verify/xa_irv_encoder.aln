@@ -377,6 +377,8 @@
       (xav-gen-cross 384 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 385 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 386 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      ;; 256-bit AVX2 vpshufb-yyy (opcode 387):
+      (xav-gen-cross 387 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
@@ -985,7 +987,7 @@
                     "(366 15 8 12) (367 8 15 12) (368 12 8 15) (369 0 15 8) (370 15 8 12) "
                     "(371 15 8) (372 8 15) (373 15 13 0) (373 8 12 127) (373 8 5 -129) "
                     "(374 15 8 12) (375 8 15 12) (376 12 8 15) (377 0 15 8) (378 15 8 12) "
-                    "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (21)) ((46 1)) 0)"))
+                    "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (387 15 8 12) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
@@ -1009,7 +1011,7 @@
                    "c4413dfcfcc44105f8c4c4413ddae7c4c105dec0c4413df6fc"
                    "62527d4878f862527d487ac762527d48787d0062527d487844247f62727d4878857fffffff"
                    "62513d48fcfc62510548f8c462513d48dae762d10548dec062513d48f6fc"
-                   "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c3")))
+                   "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c4423d00fcc3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)

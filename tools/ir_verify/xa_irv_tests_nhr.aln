@@ -1536,9 +1536,9 @@
       ;; First-class 256-bit AVX/AVX2 compare, movemask, sub, shift & blend opcodes 268..276 positive controls.
       (list "avx2-pos-cmp-movemask-268-272" t
         (xav-pol-dump "xfn_avxc_p1" 0
-          '((0 "xfn_avxc_p1") (113 4 4 4) (113 8 8 8) (113 10 10 10) (113 12 12 12)
+          '((0 "xfn_avxc_p1") (16 1 "rt_has_avx2_fma") (28 1 1) (5 "e" 9108) (113 4 4 4) (113 8 8 8) (113 10 10 10) (113 12 12 12)
             (268 15 8 12) (269 0 15 8) (270 10 4 10 0) (270 10 4 10 1) (270 15 8 0 31)
-            (271 11 10) (272 11 10) (105) (4 0 7) (21))))
+            (271 11 10) (272 11 10) (105) (0 9108) (4 0 7) (21))))
       (list "avx2-pos-i32-sub-shift-blend-273-278" t
         (xav-pol-dump "xfn_avxc_p2" 0
           '((0 "xfn_avxc_p2") (16 1 "rt_has_avx2_fma") (28 1 1) (5 "e" 9107)

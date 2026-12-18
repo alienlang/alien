@@ -25,7 +25,7 @@
   (let ((op (if (pairp ins) (car ins) nil)))
     (not (and (numberp op)
               (case op
-                ((1 2 3 4 14 15 16 38 39 40 41 42 43 44 45 51 52 56 62 76 79 80 93 94 95 96 114 115 120 135 136 138 140 141 142
+                ((1 2 3 4 14 15 16 38 39 40 41 42 43 44 45 51 52 56 62 76 79 80 86 87 88 89 90 92 93 94 95 96 114 115 120 135 136 138 140 141 142
                   143 144 145 148 187 188 196 197 207 245 246 247 248 261) t)
                 (else nil))))))
 
@@ -159,8 +159,8 @@
 (def- xa-be-leaf-tag-stk-sz (tag)
   (cond
     ((equal tag "raw-bool") 1)
-    ((or (equal tag "raw-i32") (equal tag "raw-u32")) 4)
-    ((xa-set-has tag " raw-f64 raw-u64-mod tagged-61-signed tagged-60-unsigned tagged-56-ptr raw-ptr56 ") 8)
+    ((xa-set-has tag " raw-i32 raw-u32 raw-i32-u raw-u32-u ") 4)
+    ((xa-set-has tag " raw-f64 raw-u64-mod tagged-61-signed tagged-60-unsigned tagged-56-ptr raw-ptr56 raw-i64-61 ") 8)
     (t 0)))
 
 ;; Lookup a caller-stack descriptor entry `(disp tag sz home)` by exact displacement disp, or nil.
@@ -242,20 +242,20 @@
 ;; Fail-closed check: true when x86-64 MIR instruction `ins` implicitly modifies rsp (`call` 9, `push` 18, `pop` 19,
 ;; `push-i` 20, `call-r` 59, Win64 stack probe 182), names rsp (4) or rbp (5) in any register operand position, or
 ;; names 4/5 anywhere in `(cdr ins)` for any opcode outside the known leaf MIR catalogue (including RMW atomics
-;; `72`/`73`/`74`, SIMD stores `151`, VSIB `210`/`211`).
+;; `72`/`73`/`74` and SIMD stores `151`).
 (def xa-be-leaf-x64-touches-fp-sp-p (ins)
   (let ((op (if (pairp ins) (car ins) nil)))
     (if (not (numberp op)) t
       (case op
         ((9 18 19 20 59 182) t)
-        ((0 5 6 7 8 21 51 52 83 86 87 88 89 90 91 94 116 117 152 168 184 185 191 267 195) nil)
-        ((4 10 11 12 13 15 16 31 32 33 34 35 36 57 58 61 62 63 64 65 66 67 80 93 96 115 137 138 141 142 183 207 266 285 286)
+        ((0 5 6 7 8 21 51 52 83 86 87 88 89 90 91 94 105 113 116 117 129 152 164 165 166 168 174 184 185 191 195 250 252 267 273 274 275 387) nil)
+        ((4 10 11 12 13 15 16 31 32 33 34 35 36 57 58 61 62 63 64 65 66 67 80 93 96 115 128 137 138 141 142 183 207 266 285 286)
          (xa-be-leaf-x64-fp-sp-p (nth 1 ins)))
-        ((79 92 95 114 140) (xa-be-leaf-x64-fp-sp-p (nth 2 ins)))
-        ((1 2 14 22 23 24 25 26 27 28 29 30 37 38 56 69 77 78 135 139 143 163 189 245 261 263 279 280 281 282 283 284 288)
+        ((79 92 95 114 127 140 259) (xa-be-leaf-x64-fp-sp-p (nth 2 ins)))
+        ((1 2 14 22 23 24 25 26 27 28 29 30 37 38 56 69 77 78 135 139 143 163 189 211 245 261 263 279 280 281 282 283 284 288)
          (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 2 ins))))
         ((3 39 136 144) (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
-        ((76 145 196 197) (or (xa-be-leaf-x64-fp-sp-p (nth 2 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
+        ((76 145 196 197 210) (or (xa-be-leaf-x64-fp-sp-p (nth 2 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
         ((40 41 42 43 44 45 120 148 187 188 246 247 248 287)
          (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 2 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
         (else (or (xa-be-x64-leaf-in-p 4 (cdr ins)) (xa-be-x64-leaf-in-p 5 (cdr ins))))))))
@@ -505,7 +505,7 @@
                  (home (nth 3 e))
                  (nx (if (fx< (fx+ i 1) (vec-len code)) (vec-ref code (fx+ i 1)) nil)))
              (cond
-               ((equal tag "raw-i32")
+               ((or (equal tag "raw-i32") (equal tag "raw-i32-u"))
                 (if (and (fx= op 135) (xa-be-leaf-stk-gpr-ok-p (nth 1 ins) "x86-64")
                          (pairp nx) (equal (car nx) 145) (equal (nth 1 nx) 32) (equal (nth 3 nx) (nth 1 ins))
                          (xa-be-leaf-stk-gpr-home-ok-p (nth 2 nx) home "x86-64" 11))
@@ -533,9 +533,9 @@
                         (equal home (cons 'fpr (nth 1 ins))))
                    (list 1 disp nil nil))
                   (t 'bad)))
-               ((or (and (equal tag "raw-u32") (fx= op 135))
+               ((or (and (or (equal tag "raw-u32") (equal tag "raw-u32-u")) (fx= op 135))
                     (and (equal tag "raw-bool") (fx= op 38))
-                    (and (not (equal tag "raw-u32")) (not (equal tag "raw-bool")) (fx= op 2)))
+                    (and (not (equal tag "raw-u32")) (not (equal tag "raw-u32-u")) (not (equal tag "raw-bool")) (fx= op 2)))
                 (if (xa-be-leaf-stk-gpr-home-ok-p (nth 1 ins) home "x86-64" 11)
                   (if (and (pairp home) (eq (car home) 'mem))
                     (let ((end (xa-be-leaf-x64-mem-unit-end code (fx+ i 1) (cdr home) tails)))
@@ -595,10 +595,10 @@
                         (equal home (cons 'fpr (nth 1 ins))))
                    (list 1 disp nil nil))
                   (t 'bad)))
-               ((or (and (equal tag "raw-i32") (eq op 'ldrsw-x))
-                    (and (equal tag "raw-u32") (eq op 'ldr-w))
+               ((or (and (or (equal tag "raw-i32") (equal tag "raw-i32-u")) (eq op 'ldrsw-x))
+                    (and (or (equal tag "raw-u32") (equal tag "raw-u32-u")) (eq op 'ldr-w))
                     (and (equal tag "raw-bool") (eq op 'ldr-b))
-                    (and (not (equal tag "raw-i32")) (not (equal tag "raw-u32")) (not (equal tag "raw-bool")) (eq op 'ldr-x)))
+                    (and (not (xa-set-has tag " raw-i32 raw-i32-u raw-u32 raw-u32-u raw-bool ")) (eq op 'ldr-x)))
                 (if (xa-be-leaf-stk-gpr-home-ok-p (nth 1 ins) home "aarch64" 16)
                   (if (and (pairp home) (eq (car home) 'mem))
                     (let ((end (xa-be-leaf-a64-mem-unit-end code (fx+ i 1) (cdr home) flo lbls bail)))
@@ -794,7 +794,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 
 ;; True when x86-64 MIR ins may write GPR r (unknown opcodes write every register).
-(def- xa-be-x64-leaf-writes-p (ins r)
+(def xa-be-x64-leaf-writes-p (ins r)
   (let ((op (if (pairp ins) (car ins) nil)))
     (if (not (numberp op)) t
       (case op
@@ -1184,19 +1184,31 @@
     ((xa-be-x64-leaf-writes-p (vec-ref code p) 2) -1)
     (t (xa-be-x64-leaf-rdx-zero code (fx- p 1)))))
 
-;; True when registers a and b hold the same value just after index p: equal, or a straight-line `mov a, b` /
-;; `mov b, a` reached with zero intervening writes to either.
-(def- xa-be-x64-leaf-same-val-p (code p a b)
+;; True when registers a and b hold the same value just after index p: equal, or a `mov a, b` / `mov b, a` reached
+;; along single-predecessor non-entry blocks (so true on every path into p) with zero intervening writes to either.
+(def- xa-be-x64-leaf-same-val-p (code p a b) (xa-be-x64-leaf-same-val-cfg-p code nil p a b (map) 64))
+;; CFG-aware worker for `xa-be-x64-leaf-same-val-p` walking backwards across single-predecessor non-entry labels (`p > 0`).
+(def- xa-be-x64-leaf-same-val-cfg-p (code preds p a b seen fuel)
   (cond
     ((equal a b) t)
-    ((fx< p 0) nil)
+    ((or (fx< p 0) (fx<= fuel 0)) nil)
     (t
      (let ((ins (vec-ref code p)))
        (cond
-         ((equal (car ins) 0) nil)
+         ((equal (car ins) 0)
+          (if (or (null preds) (fx= p 0)) nil
+            (let* ((l (nth 1 ins)) (js (if (has preds l) (get preds l) nil))
+                   (fp (xa-be-leaf-mir-fall-pred code p "x86-64")))
+              (cond
+                ((has seen l) nil)
+                ((and (null js) (fx>= fp 0))
+                 (xa-be-x64-leaf-same-val-cfg-p code preds fp a b (put seen l t) (fx- fuel 1)))
+                ((and (pairp js) (null (cdr js)) (fx< fp 0))
+                 (xa-be-x64-leaf-same-val-cfg-p code preds (car js) a b (put seen l t) (fx- fuel 1)))
+                (t nil)))))
          ((or (equal ins (list 1 a b)) (equal ins (list 1 b a))) t)
          ((or (xa-be-x64-leaf-writes-p ins a) (xa-be-x64-leaf-writes-p ins b)) nil)
-         (t (xa-be-x64-leaf-same-val-p code (fx- p 1) a b)))))))
+         (t (xa-be-x64-leaf-same-val-cfg-p code preds (fx- p 1) a b seen (fx- fuel 1))))))))
 
 ;; Index of the reaching straight-line definition of r before p (no other write in between), or -1.
 (def- xa-be-x64-leaf-reach-def (code p r)
@@ -1219,10 +1231,10 @@
       (let* ((js (if (has preds (nth 1 lab)) (get preds (nth 1 lab)) nil))
              (fp (xa-be-leaf-mir-fall-pred code k "x86-64"))
              (g (cond
-                  ((and (fx= (xa-list-len js) 2) (fx< fp 0))
-                   (xa-be-x64-leaf-guard-pair code (car js) (nth 1 js) rd))
-                  ((and (fx= (xa-list-len js) 1) (fx= fp (fx- k 1)) (xa-be-x64-leaf-guard-div-p code (car js) rd))
-                   (xa-be-x64-leaf-guard-min-cc code fp "e"))
+                  ((and (pairp js) (pairp (cdr js)) (null (cdr (cdr js))) (fx< fp 0))
+                   (xa-be-x64-leaf-guard-pair code preds (car js) (car (cdr js)) rd))
+                  ((and (pairp js) (null (cdr js)) (fx= fp (fx- k 1)) (xa-be-x64-leaf-guard-div-p code preds (car js) rd))
+                   (xa-be-x64-leaf-guard-min-cc code preds fp "e"))
                   (t nil))))
         (cond ((null g) nil) ((numberp g) (list cq (cons g (xa-be-x64-leaf-min-reach code lbls g i)))) (t (list cq))))
       (let ((d (xa-be-x64-leaf-reach-def code (fx- i 2) 0)))
@@ -1236,27 +1248,28 @@
 
 ;; One `jne` must be the `cmp r_div, -1` edge and the other the `cmp r_num, r_min` edge (either order in code): the
 ;; guard's result of `xa-be-x64-leaf-guard-min`, or nil.
-(def- xa-be-x64-leaf-guard-pair (code j1 j2 rd)
-  (let ((a (if (xa-be-x64-leaf-guard-div-p code j1 rd) (xa-be-x64-leaf-guard-min code j2) nil)))
+(def- xa-be-x64-leaf-guard-pair (code preds j1 j2 rd)
+  (let ((a (if (xa-be-x64-leaf-guard-div-p code preds j1 rd) (xa-be-x64-leaf-guard-min code preds j2) nil)))
     (cond
       ((not (null a)) a)
-      ((xa-be-x64-leaf-guard-div-p code j2 rd) (xa-be-x64-leaf-guard-min code j1))
+      ((xa-be-x64-leaf-guard-div-p code preds j2 rd) (xa-be-x64-leaf-guard-min code preds j1))
       (t nil))))
 
 ;; The adjacent pair `cmp r, -1; jne ok` at j - 1, j where r holds the divisor rd.
-(def- xa-be-x64-leaf-guard-div-p (code j rd)
+(def- xa-be-x64-leaf-guard-div-p (code preds j rd)
   (let ((b (vec-ref code j)) (c (if (fx> j 0) (vec-ref code (fx- j 1)) nil)))
     (and (equal (car b) 5) (equal (nth 1 b) "ne") (pairp c) (equal (car c) 10) (equal (nth 2 c) -1)
-         (xa-be-x64-leaf-same-val-p code (fx- j 2) (nth 1 c) rd))))
+         (xa-be-x64-leaf-same-val-cfg-p code preds (fx- j 2) (nth 1 c) rd (map) 64))))
 
 ;; The adjacent pair `cmp r_num, r_min; jcc` at j - 1, j (`cc` = `"ne"` for taken edge into `ok`, `"e"` for fallthrough
 ;; into `ok`) where r_num holds rax and r_min's reaching definition is `mov r_min, INT64_MIN` at d with zero intervening
 ;; writes (and so no label): d when r_min is rdx and no branch lies between d and the `cmp`, t for another r_min, nil else.
-(def- xa-be-x64-leaf-guard-min (code j) (xa-be-x64-leaf-guard-min-cc code j "ne"))
-(def- xa-be-x64-leaf-guard-min-cc (code j cc)
+(def- xa-be-x64-leaf-guard-min (code preds j) (xa-be-x64-leaf-guard-min-cc code preds j "ne"))
+;; Condition-code-parameterized worker for `xa-be-x64-leaf-guard-min` (`"ne"` taken / `"e"` fallthrough into `ok`).
+(def- xa-be-x64-leaf-guard-min-cc (code preds j cc)
   (let ((b (vec-ref code j)) (c (if (fx> j 0) (vec-ref code (fx- j 1)) nil)))
     (if (and (equal (car b) 5) (equal (nth 1 b) cc) (pairp c) (equal (car c) 22)
-             (xa-be-x64-leaf-same-val-p code (fx- j 2) (nth 1 c) 0))
+             (xa-be-x64-leaf-same-val-cfg-p code preds (fx- j 2) (nth 1 c) 0 (map) 64))
       (let ((d (xa-be-x64-leaf-reach-def code (fx- j 2) (nth 2 c))))
         (cond
           ((not (and (fx>= d 0) (equal (vec-ref code d) (list 4 (nth 2 c) -9223372036854775808)))) nil)

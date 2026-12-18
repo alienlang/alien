@@ -1891,10 +1891,10 @@
          (u-cold (xa-be-leaf-st-unify f-cold-sb cpum "i64"))
          (u-phi (xa-be-leaf-st-unify f-used-phi cpum "i64")))
     (list
-      (list "r3w-shj-two-branch-i64-tier1" (xa-be-leaf-st-sum u-2i64) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
-      (list "r3w-shj-two-branch-u64be-tier1" (xa-be-leaf-st-sum u-2be) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
-      (list "r3w-shj-cond-cold-store-blk-tier1" (xa-be-leaf-st-sum u-cold) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
-      (list "r3w-shj-used-phi-same-arg-tier1" (xa-be-leaf-st-sum u-phi) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0)))))
+      (list "r3w-shj-two-branch-i64-tier1" (xa-be-leaf-st-sum u-2i64) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
+      (list "r3w-shj-two-branch-u64be-tier1" (xa-be-leaf-st-sum u-2be) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
+      (list "r3w-shj-cond-cold-store-blk-tier1" (xa-be-leaf-st-sum u-cold) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
+      (list "r3w-shj-used-phi-same-arg-tier1" (xa-be-leaf-st-sum u-phi) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0)))))
 
 ;; Positive selftests for store-block-keyed R3w, part 2 (direct ret, non-zero `l.storex` disp, 2/3-inst cold offset).
 (def xa-be-leaf-st-r3w-shj-pos-b-cases ()
@@ -1989,9 +1989,9 @@
          (u-hret (xa-be-leaf-st-unify f-hop-ret cpu "i64")))
     (list
       (list "r3w-shj-direct-same-ret-tier1" (xa-be-leaf-st-sum u-ret) (list '("raw-ptr56" "raw-u64-mod") '("i64") 0))
-      (list "r3w-shj-nonzero-disp-3inst-cold-tier1" (xa-be-leaf-st-sum u-d8) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
-      (list "r3w-shj-2inst-fixword-cold-tier1" (xa-be-leaf-st-sum u-fw) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
-      (list "r3w-shj-u64be-disp8-3inst-tier1" (xa-be-leaf-st-sum u-bed8) (list '("raw-ptr56" "raw-u64-mod" "tagged-61-signed") '("i64") 0))
+      (list "r3w-shj-nonzero-disp-3inst-cold-tier1" (xa-be-leaf-st-sum u-d8) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
+      (list "r3w-shj-2inst-fixword-cold-tier1" (xa-be-leaf-st-sum u-fw) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
+      (list "r3w-shj-u64be-disp8-3inst-tier1" (xa-be-leaf-st-sum u-bed8) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
       (list "r3w-shj-1hop-empty-ret-tier1" (xa-be-leaf-st-sum u-hret) (list '("raw-ptr56" "raw-u64-mod") '("i64") 0)))))
 
 ;; Soundness negative selftests for store-block-keyed R3w, part 1 (body effects & exit divergence).
@@ -4356,7 +4356,7 @@
         (and (pairp fu2-u)
              (not (null (member "r14" (xa-be-leaf-st-rules (nth 2 fu2-u)))))
              (xa-be-leaf-st-val fu2-src fu2-cps "u64" (nth 1 fu2-u) (nth 2 fu2-u))
-             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 fu2-u) "l.sar") 1)
+             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 fu2-u) "l.sar") 0)
              (equal fu2-x64 '(1 1 t t))
              (equal fu2-a64 '(1 1 t t)))
         t))))
@@ -5169,6 +5169,461 @@
                     (xa-be-leaf-ub-untag-idle-p idle-s idle-s))))
         t))))
 
+;; Wave G2-6 selftests: 1-hop structural Z + R10s/R16 shift-free pkt-parse, raw-i32-u/raw-u32-u/raw-i64-61 carriers &
+;; R12 unsigned-imm compare descaling, v.shufb/v.unpcklq AIR verification, and 8-wide AVX2 i32 loop vectorizer positives
+;; and soundness negatives (narrow trunc/op width, unused q mismatch, external use, AIR-verify + MIR 387 compilation).
+;; Verify batched `R16` replay & search parity against sequential `xa-be-leaf-rw-r16` (multi-param single-pred block,
+;; dual-arg reader `l.add w0 w1`, zero-flush chained `w2`, exact log parity, all-failed search preserving `orig`, and duplicate rejection).
+(def- xa-be-leaf-st-g2w6-r16-batch-p ()
+  (let* ((fn (xa-be-leaf-st-fn
+               "(air-module m
+                 (func f ((a i64) (b i64)) -> (i64) (attrs (effects read))
+                   (block entry ((a i64) (b i64))
+                     (= (x0 i64) (l.shl a (i 3))) (= (x1 i64) (l.shl b (i 3)))
+                     (= (z0 val) (l.fix.word x0)) (= (z1 val) (l.fix.word x1))
+                     (jump b1 z0 z1))
+                   (block b1 ((p0 val) (p1 val))
+                     (= (w0 i64) (l.val.bits p0)) (= (w1 i64) (l.val.bits p1))
+                     (= (u0 i64) (l.add w0 w1))
+                     (= (z2 val) (l.fix.word u0)) (= (w2 i64) (l.val.bits z2))
+                     (= (r i64) (l.sar w2 (i 3)))
+                     (ret r))))" "f"))
+         (r0 (xa-be-leaf-rw-of-fn fn '(("a" . "i64") ("b" . "i64")) "i64"))
+         (rb (xa-be-leaf-ub-replay r0 '((0 R16 "w0") (0 R16 "w1") (0 R16 "w2"))))
+         (s1 (xa-be-leaf-rw-r16 r0 "w0"))
+         (s2 (xa-be-leaf-rw-r16 s1 "w1"))
+         (s3 (xa-be-leaf-rw-r16 s2 "w2"))
+         (rdup (xa-be-leaf-ub-replay r0 '((0 R16 "w0") (0 R16 "w0"))))
+         (rfail (xa-be-leaf-ub-try-each (list r0 nil nil 100) 1 'R16 '("r" "u0"))))
+    (and (mapp rb) (mapp s3) (eq rdup 'fail)
+         (equal (xa-be-leaf-rw-to-fn rb) (xa-be-leaf-rw-to-fn s3))
+         (equal (get rb "log") (get s3 "log"))
+         (eq (nth 0 rfail) r0) (null (nth 1 rfail)) (null (nth 2 rfail)) (fx= (nth 3 rfail) 98))))
+
+;; Build reverse-order chain blocks `b_{n-1} ... b0` for `xa-be-leaf-st-g2w6-revchain-p`.
+(def- xa-be-leaf-st-g2w6-rev-blks (k n acc)
+  (if (fx>= k n)
+    (apply cat acc)
+    (let* ((pn (cat "p" (str k)))
+           (blk
+             (if (fx= k (fx- n 1))
+               (cat "(block b" (str k) " ((" pn " val)) (= (w i64) (l.val.bits " pn ")) (= (s i64) (l.sar w (i 3))) (ret s)) ")
+               (cat "(block b" (str k) " ((" pn " val)) (jump b" (str (fx+ k 1)) " " pn ")) "))))
+      (xa-be-leaf-st-g2w6-rev-blks (fx+ k 1) n (cons blk acc)))))
+
+;; Regression self-test pinning strict `O(B + E + A + P)` Kahn worklist visit counts for `xa-be-leaf-rw-pass-closure-n`
+;; on reverse-order chains (`N = 64` and `N = 256`), plus self-loop and non-var edge negative controls.
+(def- xa-be-leaf-st-g2w6-revchain-p ()
+  (let* ((mk
+           (lambda (n)
+             (let* ((src (cat "(air-module m (func f ((x val)) -> (i64) (attrs (effects read)) "
+                              "(block entry ((x val)) (jump b0 x)) "
+                              (xa-be-leaf-st-g2w6-rev-blks 0 n nil) "))"))
+                    (fn (xa-be-leaf-st-fn src "f")))
+               (put (xa-be-leaf-rw-of-fn fn '(("x" . "i64")) "i64") "tags" (put (map) "x" "tagged-61-signed")))))
+         (r64 (mk 64))
+         (c64 (xa-be-leaf-rw-pass-closure-n r64 '("x")))
+         (r256 (mk 256))
+         (c256 (xa-be-leaf-rw-pass-closure-n r256 '("x")))
+         (rw256 (xa-be-leaf-rw-r11-ptr r256 "x"))
+         ;; Self-loop + non-var edge controls: neither `lp` (self-edge) nor `nv` (constant arg) may join pass closure.
+         (rneg
+           (xa-be-leaf-rw-of-fn
+             (xa-be-leaf-st-fn
+               "(air-module m (func f ((x val) (c b1)) -> (val) (attrs (effects read))
+                  (block entry ((x val) (c b1)) (br c (lp x) (nv x)))
+                  (block lp ((pl val)) (br c (lp pl) (nv (i 0))))
+                  (block nv ((pn val)) (ret pn))))" "f")
+             '(("x" . "i64") ("c" . "i64")) "val"))
+         (cneg (xa-be-leaf-rw-pass-closure-n rneg '("x"))))
+    (and (fx= (xa-list-len (car c64)) 65) (fx= (cdr c64) 64)
+         (fx= (xa-list-len (car c256)) 257) (fx= (cdr c256) 256)
+         (not (eq rw256 'fail)) (equal (get (get rw256 "tags") "x") "raw-i64-61")
+         (equal (car cneg) '("x")) (fx= (cdr cneg) 0))))
+
+;; Wave G2-6 raw-carrier, structural-Z, R12 unsigned-compare, and `v.shufb`/`v.unpcklq` verification self-tests.
+(def- xa-be-leaf-st-g2w6-core-cases ()
+  (let* ((fzs-ref
+           (xa-be-leaf-rw-of-fn
+             (xa-be-leaf-st-fn
+               "(air-module m (func f ((x i64) (y i64) (z i32)) -> (i64) (attrs (effects read))
+                  (block entry ((x i64) (y i64) (z i32))
+                    (= (sx i64) (l.shl x (i 3))) (= (sy i64) (l.and y (i -8)))
+                    (= (za i64) (l.add sx sy)) (= (zs i64) (l.sub sx (i 16)))
+                    (= ((zo i64) (ov b1)) (l.add.ovf sx sy))
+                    (= (zn i64) (l.add sx (i 1))) (= (zi i32) (l.add z (i 8)))
+                    (ret za))))" "f")
+             '(("x" . "i64") ("y" . "i64") ("z" . "i32")) "i64"))
+         (pk (xa-be-leaf-fx-pkt)) (pp (xa-be-leaf-st-pp))
+         (pku (xa-be-leaf-st-unify pk pp "int"))
+         (fr11-src
+           "(air-module m (func f ((a val) (b val) (c val)) -> (val) (attrs (effects read))
+              (block entry ((a val) (b val) (c val))
+                (= (wa i64) (l.val.bits a)) (= (wb i64) (l.val.bits b)) (= (wc i64) (l.val.bits c))
+                (= (g0 b1) (l.ule wa (i 524288))) (br g0 ok bad))
+              (block ok ()
+                (= (ra i64) (l.sar wa (i 3))) (= (rb i64) (l.sar wb (i 3))) (= (rc i64) (l.sar wc (i 3)))
+                (= (rcm i64) (l.and rc (i 65535))) (= (s0 i64) (l.add ra rb)) (= (s1 i64) (l.add s0 rcm))
+                (= (sh i64) (l.shl s1 (i 3))) (= (rv val) (l.fix.word sh) (attr tag0 t)) (ret rv))
+              (block bad () (= (z val) (h.const (i 0)) (facts fix)) (ret z))))")
+         (fr11-cps '(("a" . "i32") ("b" . "u32") ("c" . "i64")))
+         (fr11-u (xa-be-leaf-st-unify fr11-src fr11-cps "i64"))
+         (fr11-7src
+           "(air-module m (func f ((a val) (b val) (c val) (d val) (e val) (g val) (h val)) -> (val) (attrs (effects read))
+              (block entry ((a val) (b val) (c val) (d val) (e val) (g val) (h val))
+                (= (wa i64) (l.val.bits a)) (= (ra i64) (l.sar wa (i 3)))
+                (= (sh i64) (l.shl ra (i 3))) (= (rv val) (l.fix.word sh) (attr tag0 t)) (ret rv))))")
+         (fr11-7cps '(("a" . "i32") ("b" . "i32") ("c" . "i32") ("d" . "i32") ("e" . "i32") ("g" . "i32") ("h" . "i32")))
+         (fr11-7u (xa-be-leaf-st-unify fr11-7src fr11-7cps "i64"))
+         (fr12-uneg
+           (xa-be-leaf-rw-r12
+             (xa-be-leaf-rw-of-fn
+               (xa-be-leaf-st-fn
+                 "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read))
+                    (block entry ((x i64))
+                      (= (w i64) (l.shl x (i 3))) (= (c b1) (l.ult w (i -8))) (br c t1 t2))
+                    (block t1 () (ret (i 1))) (block t2 () (ret (i 0)))))" "f")
+               '(("x" . "i32")) "i64") "c"))
+         (vok-src
+           "(air-module m (func f ((p i64) (q i64)) -> (i64) (attrs (effects read write sync) (caps ffi))
+              (block entry ((p i64) (q i64))
+                (= (pp ptr) (l.i64.to.ptr p) (cap ffi)) (= (qp ptr) (l.i64.to.ptr q) (cap ffi))
+                (= (lo (vec i64 4)) (v.broadcast (type (vec i64 4)) (i 289644378169868803)))
+                (= (hi (vec i64 4)) (v.broadcast (type (vec i64 4)) (i 868365760874482187)))
+                (= (ms (vec i64 4)) (v.unpcklq lo hi))
+                (= (va (vec i32 8)) (v.load (type (vec i32 8)) pp (i 0)))
+                (= (bs (vec i32 8)) (v.shufb va ms))
+                (v.store (type (vec i32 8)) qp (i 0) bs) (v.zeroupper) (ret (i 1)))))")
+         (vbad-fl
+           "(air-module m (func f ((x f64)) -> (i64) (attrs (effects read))
+              (block entry ((x f64))
+                (= (v (vec f64 4)) (v.broadcast (type (vec f64 4)) x))
+                (= (r (vec f64 4)) (v.shufb v v)) (ret (i 0)))))")
+         (vbad-w16
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read))
+              (block entry ((x i64))
+                (= (v (vec i32 4)) (v.broadcast (type (vec i32 4)) x))
+                (= (r (vec i32 4)) (v.shufb v v)) (ret (i 0)))))")
+         (vbad-uqf
+           "(air-module m (func f ((x f64)) -> (i64) (attrs (effects read))
+              (block entry ((x f64))
+                (= (v (vec f64 4)) (v.broadcast (type (vec f64 4)) x))
+                (= (r (vec f64 4)) (v.unpcklq v v)) (ret (i 0)))))"))
+    (list
+      (list "g2w6-r14-zs-1hop-and-negs"
+        (and (xa-be-leaf-rw-r14-zs-p fzs-ref "za") (xa-be-leaf-rw-r14-zs-p fzs-ref "zs")
+             (xa-be-leaf-rw-r14-zs-p fzs-ref "zo")
+             (not (xa-be-leaf-rw-r14-zs-p fzs-ref "ov"))
+             (not (xa-be-leaf-rw-r14-zs-p fzs-ref "zn"))
+             (not (xa-be-leaf-rw-r14-zs-p fzs-ref "zi"))) t)
+      (list "g2w6-pkt-parse-zero-shifts"
+        (and (pairp pku)
+             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 pku) "l.shl") 0)
+             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 pku) "l.sar") 0)
+             (xa-be-leaf-st-val pk pp "int" (nth 1 pku) (nth 2 pku))) t)
+      (list "g2w6-r11p-raw-carriers-and-ucmp"
+        (and (equal (xa-be-leaf-st-sum fr11-u) (list '("raw-i32-u" "raw-u32-u" "raw-i64-61") '("i64") 0))
+             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 fr11-u) "l.shl") 0)
+             (fx= (xa-be-leaf-st-cnt-air-op (nth 0 fr11-u) "l.sar") 0)
+             (xa-be-leaf-st-val fr11-src fr11-cps "i64" (nth 1 fr11-u) (nth 2 fr11-u))
+             (equal (car (car (xa-be-leaf-st-sum fr11-7u))) "raw-i32")
+             (eq fr12-uneg 'fail)) t)
+      (list "g2w6-vshufb-unpcklq-verify"
+        (and (car (xa-be-leaf-st-v5 vok-src))
+             (not (car (xa-be-leaf-st-v5 vbad-fl)))
+             (not (car (xa-be-leaf-st-v5 vbad-w16)))
+             (not (car (xa-be-leaf-st-v5 vbad-uqf)))) t))))
+
+;; Wave G2-6 8-wide AVX2 `i32` loop vectorizer, `#DE` backedge, and AVX2 selector/frame-pointer self-tests.
+(def- xa-be-leaf-st-g2w6-vec-cases ()
+  (let* ((vrot-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((a i64) (b i64) (o i64) (n i64)) -> (i64) (attrs (effects read write div) (caps ffi))
+                (block entry ((a i64) (b i64) (o i64) (n i64))
+                  (= (pa ptr) (l.i64.to.ptr a) (cap ffi)) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (= (g b1) (l.gt n (i 0))) (br g (lp (i 0)) done))
+                (block lp ((i i64)) (attrs loop-header)
+                  (= (la i32) (l.loadx (type i32) pa i (i 4) (i 0))) (= (ba i32) (l.bswap la))
+                  (= (ea i64) (l.zext (type i64) ba)) (= (ma i64) (l.and ea (i 1073741823)))
+                  (= (lb i32) (l.loadx (type i32) pb i (i 4) (i 0))) (= (bb i32) (l.bswap lb))
+                  (= (eb i64) (l.zext (type i64) bb)) (= (mb i64) (l.and eb (i 1073741823)))
+                  (= (df i64) (l.sub ma mb)) (= (tr i32) (l.trunc (type i32) df))
+                  (l.storex (type i32) po i (i 4) (i 0) tr)
+                  (= (i1 i64) (l.add i (i 1))) (= (c b1) (l.lt i1 n)) (br c (lp i1) done))
+                (block done () (ret n))))" "f"))
+         (vrot-v (xa-be-leaf-vec-i32-fn vrot-fn))
+         (vrot-vok (car (xa-air-v-verify-fn-opts2 vrot-v nil (put (map) "f" vrot-v) (map) nil t)))
+         (vrot-ir (xa-be-x64-leaf-u-compile (xa-be-leaf-st-with-attrs vrot-v '("no-tc" "noguard")) "xa_lf_fast_f" "f" (xa-be-x64-leaf-ra-tgt-sysv) nil))
+         (vrot-cl (if vrot-ir (xa-be-x64-leaf-u-clone-checked vrot-ir "xa_lf_fast_f" "f" nil nil nil t nil nil) nil))
+         (v2b-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((a i64) (b i64) (o i64) (n i64)) -> (i64) (attrs (effects read write div) (caps ffi))
+                (block entry ((a i64) (b i64) (o i64) (n i64))
+                  (= (pa ptr) (l.i64.to.ptr a) (cap ffi)) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (jump hdr (i 0) n (i 0)))
+                (block hdr ((i i64) (nn i64) (q i64)) (attrs loop-header)
+                  (= (c b1) (l.ge i nn)) (br c done body))
+                (block body ()
+                  (= (la i32) (l.loadx (type i32) pa q (i 1) (i 0))) (= (lb i32) (l.loadx (type i32) pb q (i 1) (i 0)))
+                  (= (sm i32) (l.add la lb)) (l.storex (type i32) po q (i 1) (i 0) sm)
+                  (= (i1 i64) (l.add i (i 1))) (= (q1 i64) (l.add q (i 4))) (jump hdr i1 nn q1))
+                (block done () (ret nn))))" "f"))
+         (v2b-v (xa-be-leaf-vec-i32-fn v2b-fn))
+         (v2b-vok (car (xa-air-v-verify-fn-opts2 v2b-v nil (put (map) "f" v2b-v) (map) nil t)))
+         (vneg-tr8
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((a i64) (b i64) (o i64) (n i64)) -> (i64) (attrs (effects read write) (caps ffi))
+                (block entry ((a i64) (b i64) (o i64) (n i64))
+                  (= (pa ptr) (l.i64.to.ptr a) (cap ffi)) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (jump hdr (i 0) n))
+                (block hdr ((i i64) (nn i64)) (attrs loop-header) (= (c b1) (l.ge i nn)) (br c done body))
+                (block body ()
+                  (= (la i32) (l.loadx (type i32) pa i (i 4) (i 0))) (= (lb i32) (l.loadx (type i32) pb i (i 4) (i 0)))
+                  (= (sm i32) (l.add la lb)) (= (t8 i8) (l.trunc (type i8) sm))
+                  (l.storex (type i32) po i (i 4) (i 0) t8)
+                  (= (i1 i64) (l.add i (i 1))) (jump hdr i1 nn))
+                (block done () (ret nn))))" "f"))
+         (vneg-qmis
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((a i64) (b i64) (o i64) (n i64)) -> (i64) (attrs (effects read write) (caps ffi))
+                (block entry ((a i64) (b i64) (o i64) (n i64))
+                  (= (pa ptr) (l.i64.to.ptr a) (cap ffi)) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (jump hdr (i 0) n (i 100)))
+                (block hdr ((i i64) (nn i64) (q i64)) (attrs loop-header) (= (c b1) (l.ge i nn)) (br c done body))
+                (block body ()
+                  (= (la i32) (l.loadx (type i32) pa i (i 4) (i 0))) (= (lb i32) (l.loadx (type i32) pb i (i 4) (i 0)))
+                  (= (sm i32) (l.add la lb)) (l.storex (type i32) po i (i 4) (i 0) sm)
+                  (= (i1 i64) (l.add i (i 1))) (= (q1 i64) (l.add q (i 4))) (jump hdr i1 nn q1))
+                (block done () (ret nn))))" "f"))
+         (div-ent-neg
+           (xa-be-x64-leaf-div-ok-p
+             '((0 "L_ent") (28 6 6) (5 "e" "L_ret") (10 8 -1) (5 "ne" "L_ok")
+               (4 9 -9223372036854775808) (22 0 9) (5 "ne" "L_ok") (1 8 6) (7 "L_ent")
+               (0 "L_ok") (52) (66 6 (xa-div "q" (gpr . 0) (gpr . 6))) (0 "L_ret") (21))
+             '(("q" w2)) nil))
+         (vcol-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((a i64) (b i64) (o i64) (_lv32_1_i0 i64)) -> (i64) (attrs (effects read write div) (caps ffi))
+                (block entry ((a i64) (b i64) (o i64) (_lv32_1_i0 i64))
+                  (= (pa ptr) (l.i64.to.ptr a) (cap ffi)) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (= (g b1) (l.gt _lv32_1_i0 (i 0))) (br g (lp (i 0)) _lv32_1_pre))
+                (block lp ((i i64)) (attrs loop-header)
+                  (= (la i32) (l.loadx (type i32) pa i (i 4) (i 0))) (= (lb i32) (l.loadx (type i32) pb i (i 4) (i 0)))
+                  (= (df i32) (l.sub la lb)) (l.storex (type i32) po i (i 4) (i 0) df)
+                  (= (i1 i64) (l.add i (i 1))) (= (c b1) (l.lt i1 _lv32_1_i0)) (br c (lp i1) _lv32_1_pre))
+                (block _lv32_1_pre () (ret _lv32_1_i0))))" "f"))
+         (vcol-v (xa-be-leaf-vec-i32-fn vcol-fn))
+         (vcol-vok (car (xa-air-v-verify-fn-opts2 vcol-v nil (put (map) "f" vcol-v) (map) nil t)))
+         (vneg-al
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((b i64) (o i64) (n i64)) -> (i64) (attrs (effects read write) (caps ffi))
+                (block entry ((b i64) (o i64) (n i64))
+                  (= (pa ptr) (l.alloca (i 64))) (= (pb ptr) (l.i64.to.ptr b) (cap ffi))
+                  (= (po ptr) (l.i64.to.ptr o) (cap ffi)) (= (g b1) (l.gt n (i 0))) (br g (lp (i 0)) done))
+                (block lp ((i i64)) (attrs loop-header)
+                  (= (la i32) (l.loadx (type i32) pa i (i 4) (i 0))) (= (lb i32) (l.loadx (type i32) pb i (i 4) (i 0)))
+                  (= (df i32) (l.sub la lb)) (l.storex (type i32) po i (i 4) (i 0) df)
+                  (= (i1 i64) (l.add i (i 1))) (= (c b1) (l.lt i1 n)) (br c (lp i1) done))
+                (block done () (ret n))))" "f"))
+         (vrot-nlv (xa-be-leaf-st-with-attrs vrot-fn '("no-loop-vec")))
+         (c-sc-t1 (vec 'leaf-clone '((0 "L") (21)) nil 1))
+         (c-sc-t1-hi (vec 'leaf-clone '((0 "L") (1 0 1) (1 0 2) (1 0 3) (21)) nil 1))
+         (c-vz-t1 (vec 'leaf-clone '((0 "L") (1 0 1) (1 0 2) (1 0 3) (105) (21)) nil 1))
+         (c-vz-t2 (vec 'leaf-clone '((0 "L") (105) (21)) nil 2)))
+    (list
+      (list "g2w6-vec-i32-pos-and-negs"
+        (and (not (eq vrot-v vrot-fn)) vrot-vok (vecp vrot-cl) (fx= (vec-ref vrot-cl 1) 1)
+             (fx> (xa-be-leaf-st-cnt-air-op vrot-v "v.shufb") 0)
+             (fx> (xa-be-leaf-st-cnt-air-op vrot-v "v.unpcklq") 0)
+             (not (null (xa-be-leaf-st-mir-has-op (vec-ref vrot-cl 0) 387)))
+             (not (eq v2b-v v2b-fn)) v2b-vok
+             (eq (xa-be-leaf-vec-i32-fn vneg-tr8) vneg-tr8)
+             (eq (xa-be-leaf-vec-i32-fn vneg-qmis) vneg-qmis)) t)
+      (list "g2w6-div-entry-backedge-neg" div-ent-neg nil)
+      (list "g2w6-vec-i32-name-collision"
+        (and (not (eq vcol-v vcol-fn)) vcol-vok (has (xa-air-fn-blkidx vcol-v) "_lv32_1_1_chk")) t)
+      (list "g2w6-avx2-touches-fp-sp"
+        (and (not (xa-be-leaf-x64-touches-fp-sp-p '(387 4 5 4)))
+             (not (xa-be-leaf-x64-touches-fp-sp-p '(250 4 5 4)))
+             (not (xa-be-leaf-x64-touches-fp-sp-p '(252 4 5 4)))
+             (not (xa-be-leaf-x64-touches-fp-sp-p '(105)))
+             (xa-be-leaf-x64-touches-fp-sp-p '(259 0 4))
+             (xa-be-leaf-x64-touches-fp-sp-p '(127 0 5 0))
+             (xa-be-leaf-x64-touches-fp-sp-p '(128 4 0 0))
+             (xa-be-leaf-x64-touches-fp-sp-p '(210 0 4 1 0 0 3))
+             (xa-be-leaf-x64-touches-fp-sp-p '(211 5 1 0 0 0 3))) t)
+      (list "g2w6-vec-i32-alloca-and-nolvec-neg"
+        (and (eq (xa-be-leaf-vec-i32-fn vneg-al) vneg-al)
+             (eq (xa-be-leaf-vec-i32-fn vrot-nlv) vrot-nlv)) t)
+      (list "g2w6-pick-loopraw-simd-pref"
+        (and (eq (xa-be-leaf-pick-loopraw c-vz-t1 c-sc-t1) c-vz-t1)
+             (eq (xa-be-leaf-pick-loopraw c-sc-t1 c-vz-t1) c-vz-t1)
+             (eq (xa-be-leaf-pick-loopraw c-vz-t2 c-sc-t1) c-sc-t1)
+             (eq (xa-be-leaf-pick-loopraw c-sc-t1 c-vz-t2) c-sc-t1)
+             (eq (xa-be-leaf-pick-loopraw c-sc-t1-hi c-vz-t2) c-vz-t2)
+             (eq (xa-be-leaf-pick-loopraw c-sc-t1 nil) c-sc-t1)
+             (eq (xa-be-leaf-pick-loopraw nil c-vz-t1) c-vz-t1)) t))))
+
+;; Build `n` wide-block `(p_k i64)` params, shift/box/unbox chains, and candidate names for `xa-be-leaf-st-g2w6-wide-r16-p`.
+(def- xa-be-leaf-st-g2w6-wide-r16-build (k n prev ps is ws)
+  (if (fx>= k n)
+    (list (apply cat (reverse ps)) (apply cat (reverse is)) prev (reverse ws))
+    (let* ((pn (cat "p" (str k))) (sn (cat "s" (str k))) (vn (cat "v" (str k)))
+           (wn (cat "w" (str k))) (an (cat "a" (str k)))
+           (p (cat "(" pn " i64) "))
+           (body (cat "(= (" sn " i64) (l.shl " pn " (i 3))) "
+                      "(= (" vn " val) (l.fix.word " sn ")) "
+                      "(= (" wn " i64) (l.val.bits " vn ")) "
+                      (if (null prev) "" (cat "(= (" an " i64) (l.add " prev " " wn ")) ")))))
+      (xa-be-leaf-st-g2w6-wide-r16-build (fx+ k 1) n (if (null prev) wn an) (cons p ps) (cons body is) (cons wn ws)))))
+
+;; Regression self-test pinning O(1) `pty` parameter-type lookup in `xa-be-leaf-rw-ty` (zero block param-list scan)
+;; and linear batched R16 elimination across a wide 256-parameter block, plus `pty` sync on retype and block deletion.
+(def- xa-be-leaf-st-g2w6-wide-r16-p ()
+  (let* ((bd (xa-be-leaf-st-g2w6-wide-r16-build 0 256 nil nil nil nil))
+         (src (cat "(air-module m (func f (" (nth 0 bd) ") -> (i64) (attrs (effects read)) "
+                   "(block entry (" (nth 0 bd) ") " (nth 1 bd) " (ret " (nth 2 bd) "))))"))
+         (fn (xa-be-leaf-st-fn src "f"))
+         (r0 (xa-be-leaf-rw-of-fn fn nil "i64"))
+         (r0-noblk (put r0 "blk" (map)))
+         (res (xa-be-leaf-ub-try-each (list r0 nil nil 512) 1 'R16 (nth 3 bd)))
+         (r1 (nth 0 res))
+         (r2 (xa-be-leaf-rw-retype-all r1 '("p0" "p255") "val"))
+         (fn-del (xa-be-leaf-st-fn
+                   "(air-module m (func g ((x i64)) -> (i64) (attrs (effects read))
+                      (block entry ((x i64)) (jump b1 x))
+                      (block b1 ((q val)) (ret x))))" "g"))
+         (rd0 (xa-be-leaf-rw-of-fn fn-del '(("x" . "i64")) "i64"))
+         (rd1 (xa-be-leaf-rw-del-blk rd0 "b1")))
+    (and (fx= (map-len (get r0 "pty")) 256)
+         (equal (xa-be-leaf-rw-ty r0-noblk "p0") "i64")
+         (equal (xa-be-leaf-rw-ty r0-noblk "p255") "i64")
+         (nth 2 res) (fx= (nth 3 res) 256)
+         (fx= (xa-be-leaf-st-cnt-air-op (xa-be-leaf-rw-to-fn r1) "l.val.bits") 0)
+         (equal (xa-be-leaf-rw-ty (put r2 "blk" (map)) "p0") "val")
+         (equal (xa-be-leaf-rw-ty (put r2 "blk" (map)) "p255") "val")
+         (equal (xa-be-leaf-rw-ty (put r2 "blk" (map)) "p128") "i64")
+         (has (get rd0 "pty") "q") (not (has (get rd1 "pty") "q")) (has (get rd1 "pty") "x"))))
+
+;; Build `n` incoming `(5 "ne" lbl)` branches followed by `tail` for high-fan-in `sdiv-ex` / `same-val-cfg-p` tests.
+(def- xa-be-leaf-st-g2w6-fanin-code (k n lbl tail acc)
+  (if (fx>= k n)
+    (xa-append-fast (reverse acc) tail)
+    (xa-be-leaf-st-g2w6-fanin-code (fx+ k 1) n lbl tail (cons (list 5 "ne" lbl) acc))))
+
+;; Call `xa-be-x64-leaf-sdiv-ex` and `xa-be-x64-leaf-same-val-cfg-p` `n` times on high-fan-in labels confirming refusal.
+(def- xa-be-leaf-st-g2w6-fanin-rep (n cv-s ls ps is cv-v pv iv)
+  (cond
+    ((fx<= n 0) t)
+    ((or (not (null (xa-be-x64-leaf-sdiv-ex cv-s ls ps is 11)))
+         (xa-be-x64-leaf-same-val-cfg-p cv-v pv iv 8 11 (map) 64)) nil)
+    (t (xa-be-leaf-st-g2w6-fanin-rep (fx- n 1) cv-s ls ps is cv-v pv iv))))
+
+;; Regression self-test pinning O(1) cons-cell arity matching in `xa-be-x64-leaf-sdiv-ex` and
+;; `xa-be-x64-leaf-same-val-cfg-p`: accepts 2-edge `jne` and 1-edge+fallthrough `je` guards and 1-edge equality walk,
+;; and rejects 3-edge and high-fan-in (N=1024) labels without scanning the full incoming-jump list.
+(def- xa-be-leaf-st-g2w6-sdiv-fanin-p ()
+  (let* ((wits '(("d1" w2)))
+         (c2 (list '(0 ".L0") '(28 8 8) '(5 "e" ".Lb") '(1 0 7) '(1 2 8) '(1 11 2)
+                   '(10 2 -1) '(5 "ne" ".Lok") '(4 2 -9223372036854775808) '(22 0 2) '(5 "ne" ".Lok") '(7 ".Lovf")
+                   '(0 ".Lok") '(52) '(66 11 (xa-div "d1" (gpr . 0) (gpr . 2))) '(21) '(0 ".Lovf") '(21) '(0 ".Lb") '(21)))
+         (c1 (list '(0 ".L0") '(28 8 8) '(5 "e" ".Lb") '(1 0 7) '(1 2 8) '(1 11 2)
+                   '(10 2 -1) '(5 "ne" ".Lok") '(4 2 -9223372036854775808) '(22 0 2) '(5 "e" ".Lovf")
+                   '(0 ".Lok") '(52) '(66 11 (xa-div "d1" (gpr . 0) (gpr . 2))) '(21) '(0 ".Lovf") '(21) '(0 ".Lb") '(21)))
+         (c3 (list '(0 ".L0") '(28 8 8) '(5 "e" ".Lb") '(1 0 7) '(1 2 8) '(1 11 2) '(5 "ne" ".Lok")
+                   '(10 2 -1) '(5 "ne" ".Lok") '(4 2 -9223372036854775808) '(22 0 2) '(5 "ne" ".Lok") '(7 ".Lovf")
+                   '(0 ".Lok") '(52) '(66 11 (xa-div "d1" (gpr . 0) (gpr . 2))) '(21) '(0 ".Lovf") '(21) '(0 ".Lb") '(21)))
+         (s-tail (list '(10 2 -1) '(5 "ne" ".Lok") '(4 2 -9223372036854775808) '(22 0 2) '(5 "ne" ".Lok") '(7 ".Lovf")
+                       '(0 ".Lok") '(52) '(66 11 (xa-div "d1" (gpr . 0) (gpr . 2))) '(21) '(0 ".Lovf") '(21) '(0 ".Lb") '(21)))
+         (cf (xa-be-leaf-st-g2w6-fanin-code 0 1024 ".Lok" s-tail (list '(1 11 2) '(1 2 8) '(1 0 7) '(5 "e" ".Lb") '(28 8 8) '(0 ".L0"))))
+         (cv2 (xa-air-list-to-vec c2)) (ls2 (xa-be-leaf-mir-labels cv2 0 0 (map))) (ps2 (xa-be-leaf-mir-preds cv2 0 "x86-64" (map)))
+         (cv1 (xa-air-list-to-vec c1)) (ls1 (xa-be-leaf-mir-labels cv1 0 0 (map))) (ps1 (xa-be-leaf-mir-preds cv1 0 "x86-64" (map)))
+         (cvf (xa-air-list-to-vec cf)) (lsf (xa-be-leaf-mir-labels cvf 0 0 (map))) (psf (xa-be-leaf-mir-preds cvf 0 "x86-64" (map)))
+         (i-f (fx+ (get lsf ".Lok") 2))
+         (sv1 (xa-air-list-to-vec (list '(0 ".L0") '(1 11 8) '(7 ".Lm") '(0 ".Lm") '(10 8 -1))))
+         (psv1 (xa-be-leaf-mir-preds sv1 0 "x86-64" (map)))
+         (svf (xa-air-list-to-vec (xa-be-leaf-st-g2w6-fanin-code 0 1024 ".Lm" (list '(7 ".Lm") '(0 ".Lm") '(10 8 -1)) (list '(1 11 8) '(0 ".L0")))))
+         (psvf (xa-be-leaf-mir-preds svf 0 "x86-64" (map)))
+         (lsvf (xa-be-leaf-mir-labels svf 0 0 (map))))
+    (and (not (null (xa-be-x64-leaf-sdiv-ex cv2 ls2 ps2 14 11)))
+         (xa-be-x64-leaf-div-ok-p c2 wits nil)
+         (not (null (xa-be-x64-leaf-sdiv-ex cv1 ls1 ps1 13 11)))
+         (xa-be-x64-leaf-div-ok-p c1 wits nil)
+         (not (xa-be-x64-leaf-div-ok-p c3 wits nil))
+         (not (xa-be-x64-leaf-div-ok-p cf wits nil))
+         (xa-be-x64-leaf-same-val-cfg-p sv1 psv1 4 8 11 (map) 64)
+         (xa-be-leaf-st-g2w6-fanin-rep 64 cvf lsf psf i-f svf psvf (fx+ (get lsvf ".Lm") 1)))))
+
+;; Wave G2-6 self-test cases: combines core raw-carrier/Z/AIR checks, AVX2 loop vectorizer checks, and batching/audit regressions.
+(def xa-be-leaf-st-g2w6-cases ()
+  (xa-append-fast (xa-be-leaf-st-g2w6-core-cases)
+    (xa-append-fast (xa-be-leaf-st-g2w6-vec-cases)
+      (list (list "g2w6-r16-batch-parity" (xa-be-leaf-st-g2w6-r16-batch-p) t)
+            (list "g2w6-avx2-prov-guard-r11-addr" (xa-be-leaf-st-g2w6-audit-p) t)
+            (list "g2w6-r11-pass-closure-revchain-kahn" (xa-be-leaf-st-g2w6-revchain-p) t)
+            (list "g2w6-wide-block-r16-pty-o1" (xa-be-leaf-st-g2w6-wide-r16-p) t)
+            (list "g2w6-sdiv-fanin-arity-o1" (xa-be-leaf-st-g2w6-sdiv-fanin-p) t)))))
+
+;; Regression self-tests for Wave G2-6 audit findings: AVX2 MIR provenance (`127`/`128`/`210`/`211`/`259` + `'ffi-ro`
+;; non-poisoning), defense-in-depth `rt_has_avx2_fma` guard, stripped stack-guard `r11-dead-p` with AVX2 ops,
+;; `raw-i64-61` foreign-pointer admission (`xa-be-leaf-mem-ok-p`), and multi-read single-block R11p batching.
+(def- xa-be-leaf-st-g2w6-audit-p ()
+  (let* ((al-oob '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 32) (16 8 "rt_has_avx2_fma") (28 8 8) (5 "e" ".Ls")
+                   (14 6 5 -32) (128 6 16 0) (105) (0 ".Ls") (27 0 0) (1 4 5) (19 5) (21)))
+         (al-f128 '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 32) (16 8 "rt_has_avx2_fma") (28 8 8) (5 "e" ".Ls")
+                    (128 7 0 0) (105) (0 ".Ls") (27 0 0) (1 4 5) (19 5) (21)))
+         (al-f211 '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 32) (16 8 "rt_has_avx2_fma") (28 8 8) (5 "e" ".Ls")
+                    (211 7 6 0 0 0 3) (105) (0 ".Ls") (27 0 0) (1 4 5) (19 5) (21)))
+         (al-esc '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 32) (16 8 "rt_has_avx2_fma") (28 8 8) (5 "e" ".Ls")
+                   (14 6 5 -32) (259 1 6) (80 0 1) (105) (0 ".Ls") (1 4 5) (19 5) (21)))
+         (ro-ld127 '((0 ".Lleaf_f") (127 0 7 0) (21)))
+         (ffi-ro-ok '((0 ".Lleaf_f") (15 9 ".Llut") (210 0 7 6 0 0 3) (129 0 0 1) (211 1 6 0 0 0 3) (105) (38 0 9 0) (21)))
+         (unguarded '((0 "xfn_f") (210 0 7 6 0 0 3) (129 0 0 1) (211 1 6 0 0 0 3) (105) (27 0 0) (21)))
+         (clob-popcnt '((0 "xfn_f") (16 8 "rt_has_avx2_fma") (28 8 8) (189 9 7) (5 "e" ".Ls")
+                        (387 0 1 2) (105) (0 ".Ls") (27 0 0) (21)))
+         (clob-shlcl '((0 "xfn_f") (16 8 "rt_has_avx2_fma") (28 8 8) (57 9) (5 "e" ".Ls")
+                       (387 0 1 2) (105) (0 ".Ls") (27 0 0) (21)))
+         (clob-ucomi '((0 "xfn_f") (16 8 "rt_has_avx2_fma") (28 8 8) (91 0 1) (5 "e" ".Ls")
+                       (387 0 1 2) (105) (0 ".Ls") (27 0 0) (21)))
+         (keep-addsd '((0 "xfn_f") (16 8 "rt_has_avx2_fma") (28 8 8) (86 0 1) (5 "e" ".Ls")
+                       (387 0 1 2) (105) (0 ".Ls") (27 0 0) (21)))
+         (r11-avx2 '((0 "xfn_f") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
+                     (16 8 "rt_has_avx2_fma") (28 8 8) (5 "e" ".Ls")
+                     (210 0 7 6 0 0 3) (129 0 0 1) (211 1 6 0 0 0 3) (105) (0 ".Ls") (27 0 0) (21)))
+         (r61-fn (xa-be-leaf-st-fn
+                   "(air-module m (func f ((p i64)) -> (i64) (attrs (effects read) (caps ffi))
+                      (block entry ((p i64)) (= (q ptr) (l.i64.to.ptr p)) (= (v i8) (l.load (type i8) q (i 0)))
+                        (= (r i64) (l.zext (type i64) v)) (ret r))))" "f"))
+         (r11p-fn (xa-be-leaf-st-fn
+                    "(air-module m (func f ((p val)) -> (i64) (attrs (effects read))
+                       (block entry ((p val))
+                         (= (w0 i64) (l.val.bits p)) (= (w1 i64) (l.val.bits p)) (= (w2 i64) (l.val.bits p))
+                         (= (a0 i64) (l.sar w0 (i 3))) (= (a1 i64) (l.sar w1 (i 3))) (= (a2 i64) (l.sar w2 (i 3)))
+                         (= (s0 i64) (l.add a0 a1)) (= (s1 i64) (l.add s0 a2)) (ret s1))))" "f"))
+         (r11p-r0 (xa-be-leaf-rw-of-fn r11p-fn '(("p" . "i64")) "i64"))
+         (r11p-r1 (xa-be-leaf-rw-r11-ptr r11p-r0 "p"))
+         (r11p-ok (and (mapp r11p-r1) (equal (get (get r11p-r1 "tags") "p") "raw-i64-61")
+                       (fx= (xa-be-leaf-st-cnt-air-op (xa-be-leaf-rw-to-fn r11p-r1) "l.shl") 3)
+                       (fx= (xa-be-leaf-st-cnt-air-op (xa-be-leaf-rw-to-fn r11p-r1) "l.val.bits") 0))))
+    (and (null (xa-be-x64-leaf-clone-u-ex al-oob "xfn_f" "f" nil nil nil '(alloca . 32) nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex al-f128 "xfn_f" "f" nil nil nil '(alloca . 32) nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex al-f211 "xfn_f" "f" nil nil nil '(alloca . 32) nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex al-esc "xfn_f" "f" nil nil nil '(alloca . 32) nil nil))
+         (not (xa-be-leaf-mir-mem-prov-ok-p ro-ld127 "x86-64" 'ro 0 0 ".Lleaf_bail_f"))
+         (xa-be-leaf-mir-mem-prov-ok-p ffi-ro-ok "x86-64" 'ffi-ro 0 0 ".Lleaf_bail_f")
+         (null (xa-be-x64-leaf-clone-u-ex unguarded "xfn_f" "f" nil nil nil t nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex clob-popcnt "xfn_f" "f" nil nil nil t nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex clob-shlcl "xfn_f" "f" nil nil nil t nil nil))
+         (null (xa-be-x64-leaf-clone-u-ex clob-ucomi "xfn_f" "f" nil nil nil t nil nil))
+         (vecp (xa-be-x64-leaf-clone-u-ex keep-addsd "xfn_f" "f" nil nil nil t nil nil))
+         (vecp (xa-be-x64-leaf-clone-u-ex r11-avx2 "xfn_f" "f" nil nil nil t nil nil))
+         (eq (xa-be-leaf-mem-ok-p r61-fn '("raw-i64-61")) t)
+         r11p-ok)))
+
+;; True when x86-64 MIR list `is` contains an instruction with numeric opcode `op`.
+(def- xa-be-leaf-st-mir-has-op (is op)
+  (cond ((null is) nil) ((and (pairp (car is)) (equal (car (car is)) op)) t) (t (xa-be-leaf-st-mir-has-op (cdr is) op))))
+
 ;; Part B backend self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-backend-selftest ()
   (let ((n (xa-be-leaf-st-loop "xa-be-leaf-backend-selftest"
@@ -5199,6 +5654,7 @@
                                                              (xa-append-fast (xa-be-leaf-st-g2w3-cases)
                                                                (xa-append-fast (xa-be-leaf-st-g2w3-r2-cases)
                                                                  (xa-append-fast (xa-be-leaf-st-g2w5-cases)
-                                                                   (xa-be-leaf-st-g2w5-audit-cases))))))))))))))))))))))))))))
+                                                                   (xa-append-fast (xa-be-leaf-st-g2w5-audit-cases)
+                                                                     (xa-be-leaf-st-g2w6-cases)))))))))))))))))))))))))))))
              0)))
     (cat "OK " (str n))))

@@ -1654,10 +1654,15 @@
          (ra-chk (if check-p
                    (xa-air-ra-check-result mfn target ra-res)
                    (list t nil))))
-    (if (null (nth 0 ra-chk))
-      (xa-air-err (cat "Post-RA check failed in "
-                    (cat (xa-air-fn-name air-l-fn)
-                      (cat ": " (xa-be-x64-join-errs (nth 1 ra-chk))))))
+    (if (or (null (nth 0 ra-chk))
+            (and (not (null (xa-be-leaf-ctx-of data-map)))
+                 (let ((ef (xa-air-fn-effects air-l-fn))) (and (numberp ef) (not (fx= (fxand ef 128) 0))))
+                 (xa-be-x64-wide-unlowered-p air-l-fn vmap (xa-air-ra-res-loc-map ra-res))))
+      (xa-air-err (if (null (nth 0 ra-chk))
+                    (cat "Post-RA check failed in "
+                      (cat (xa-air-fn-name air-l-fn)
+                        (cat ": " (xa-be-x64-join-errs (nth 1 ra-chk)))))
+                    (cat "Wide vector operand unlowered in leaf clone " (xa-air-fn-name air-l-fn))))
       (let* ((fname (xa-air-fn-name air-l-fn))
              (fn-lbl (xa-be-x64-fn-lbl fname fn-lbl-map))
              (fattrs (xa-air-fn-attrs air-l-fn))

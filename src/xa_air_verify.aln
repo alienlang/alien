@@ -1140,7 +1140,7 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|v.shufb|v.unpcklq|"))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def- xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1180,6 +1180,21 @@
               (e3b (xa-air-v-check-mut-base (if (pairp rem) (nth 0 rem) nil) priv-p fn-name blk-name src "v.store" e3)))
          (if (and (xa-air-v-vec-type-p vty) (or (null mty) (xa-air-type-eq-p vty mty)))
            e3b (xa-air-v-push-err e3b fn-name blk-name src "v.store value must be vec matching imm-type"))))
+      ((equal opstr "v.shufb")
+       (let* ((a0ty (if (pairp args) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+              (a1ty (if (and (pairp args) (pairp (cdr args))) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+              (ok (and (fx= ndsts 1) (fx= (xa-list-len args) 2) (xa-air-v-vec-type-p d0ty)
+                       (not (or (equal (str (nth 1 d0ty)) "f32") (equal (str (nth 1 d0ty)) "f64")))
+                       (xa-air-type-eq-p a0ty d0ty) (xa-air-v-vec-type-p a1ty)
+                       (not (or (equal (str (nth 1 a1ty)) "f32") (equal (str (nth 1 a1ty)) "f64")))
+                       (fx= (xa-air-type-bytes d0ty) 32) (fx= (xa-air-type-bytes a1ty) 32))))
+         (if ok errs (xa-air-v-push-err errs fn-name blk-name src "v.shufb expects two 32-byte integer vectors"))))
+      ((equal opstr "v.unpcklq")
+       (let* ((ok0 (and (fx= ndsts 1) (fx= (xa-list-len args) 2) (xa-air-v-vec-type-p d0ty)
+                        (not (or (equal (str (nth 1 d0ty)) "f32") (equal (str (nth 1 d0ty)) "f64")))
+                        (fx= (xa-air-type-bytes d0ty) 32)))
+              (e1 (if ok0 errs (xa-air-v-push-err errs fn-name blk-name src "v.unpcklq expects 32-byte integer vectors"))))
+         (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((xa-air-v-tok-in-p opstr "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
