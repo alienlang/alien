@@ -313,6 +313,18 @@
                 (test-scanners-len n (list 0 1 15 16 17 31 32 63 64 65 127 128 192 255 256 (if (fx> n 0) (fx- n 1) 0) n)))
            (sweep-lens (cdr ns))))))
 
+;; Verify `parse-lisp` and `try-parse-lisp` `;` comment scanning across lengths (including EOF without newline).
+(def- test-pl-comments ((ns (list i64))) -> i64
+  (if (null ns)
+    0
+    (let* ((n (car ns))
+           (cmt (cat ";" (u8->str (fill-ascii (u8-vec-make n 0) 0 n))))
+           (ok1 (if (equal (parse-lisp (cat cmt "\n(1 2 3)")) (list (list 1 2 3))) 0 1))
+           (ok2 (if (equal (parse-lisp (cat "(1 2 3) " cmt)) (list (list 1 2 3))) 0 1))
+           (err-res (try-parse-lisp (cat ") " cmt "\n\"unterminated")))
+           (ok3 (if (and (equal (at err-res 0) 'err) (equal (at err-res 1) "Unterminated string literal")) 0 1)))
+      (fx+ (fx+ ok1 (fx+ ok2 ok3)) (test-pl-comments (cdr ns))))))
+
 ;; Main entry: prints `0` iff all 64-wide AVX-512BW byte SIMD tests pass identically.
 (def main () -> i64 (!io)
   (let* ((lens (list 0 1 15 16 17 31 32 33 63 64 65 127 128 129 191 192 193 255 256 257 319 320 321 511 512 513 1025))
@@ -322,6 +334,7 @@
          (e-hi (oracle-reds hi 0 321 0 0 255 0 255 0))
          (ea (mk-u8 464 17)) (eb (mk-u8 464 17))
          (e-eqm (test-eq-misalign ea eb 0 64))
-         (tot (fx+ (fx+ e-sweep e-alias) (fx+ e-hi e-eqm))))
+         (e-pl (test-pl-comments (list 0 1 7 8 15 16 31 32 63 64 128 200)))
+         (tot (fx+ (fx+ e-sweep e-alias) (fx+ (fx+ e-hi e-eqm) e-pl))))
     (print (if (fx= tot 0) "PASS x64_avx512bw_zmm_u8" (cat "FAIL errs=" (str tot))))
     tot))
