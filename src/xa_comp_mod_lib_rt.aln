@@ -1404,7 +1404,7 @@
          (entry-ir (xa-lrt-a64-rt-shared-tramps td)) (req-m (xa-obj-x64-str-set (xa-append-fast req-syms core-roots) (map)))
          (t-refs (xa-obj-a64-irs-collect-ref-lbls rt-irs req-m)) (bclo-refs (if has-from (xa-be-a64-merge-bclos bclo-refs0
                         (xa-be-a64-merge-bclos (xa-air-l-cwh-only-dm (map-keys t-refs) bclo-tbl nil)
-                          (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data cmod3 bclo-tbl))) (map-keys bclo-tbl)))
+                          (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data cmod3 bclo-tbl))) (xa-air-rt-bclo-keys-for bclo-tbl otel-p)))
          (pre-refs (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl (xa-obj-a64-collect-ref-lbls entry-ir t-refs)))
          (shani-p (or (not has-from) (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs)))
          (crc32c-p (or (not has-from) (xa-sb-has-p "rt_crc32c_hw" pre-refs))) (tramp-base (xa-append-fast

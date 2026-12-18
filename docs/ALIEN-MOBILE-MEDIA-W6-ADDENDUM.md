@@ -151,7 +151,7 @@ Every R4 builtin enforces this exact check order **before** any allocation, copy
 ### 1.4 Feature Gating and Cross-Target Dispatch
 
 - **x86-64 Linux/SysV:** reuses [`rt_w1f_media_hw_flags`](../src/xa_air_rt_w1_fd.aln#L288) and [`xa-rt-media-probe-x64-ir`](../src/xa_be_x64_leaf.aln#L2001) (bit 1 = PCLMULQDQ, bit 2 = AVX2 + OSXSAVE + XGETBV `XMM|YMM`, bit 3 = SSSE3, bit 4 = VPCLMULQDQ gated on AVX2 + PCLMULQDQ + OSXSAVE/YMM, bit 5 = AVX-512F + OSXSAVE ZMM, bit 6 = AVX-512DQ, bit 7 = AVX-512BW, bit 8 = AVX-512VNNI; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback; `ALIEN_NO_HW_MEDIA=2` clears AVX2, VPCLMULQDQ, and AVX-512 bits to force SSSE3 / 128-bit PCLMULQDQ; `ALIEN_NO_HW_MEDIA=3` clears VPCLMULQDQ and AVX-512 bits to force AVX2).
-- **AArch64 (Linux, Android, Darwin):** reuses [`xa-a64md-probe-ir`](../src/xa_be_a64_prog_b.aln#L2675) (bit 2 = ARMv8-A baseline ASIMD/NEON, always available on AArch64; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback on Linux/Android; Apple Silicon returns fixed flags `7`).
+- **AArch64 (Linux, Android, Darwin):** reuses [`xa-a64md-probe-ir`](../src/xa_be_a64_prog_b.aln#L2686) (bit 2 = ARMv8-A baseline ASIMD/NEON, always available on AArch64; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback on Linux/Android; Apple Silicon returns fixed flags `7`).
 - **Wasm32 (`wasm32-wasi`, `wasm32-web`) and Windows:** Wasm32 dispatches all 7 R4 builtins to native SIMD128 (`v128`) leaves in `src/xa_be_wasm_media_leaf.aln` by default (falling back to the portable Alien-S v2 scalar routines in `src/xa_air_rt_w1_fd.aln` with zero `0xFD` opcodes under `--wasm-no-simd`), with zero host imports; Windows dispatches to the portable scalar routines.
 - **Compiler gates:** every R4 change regenerates x86-64 runtime templates (`make templates`, verified by `make templates-check`), passes `xa-air-verify-mod-opts`, and preserves the exact byte-for-byte **Stage-2 == Stage-3 fixed point**.
 
@@ -305,7 +305,7 @@ W6-E extends [`tests/media/wasm_parity_test.aln`](../tests/media/wasm_parity_tes
 
 To guarantee zero Wasm traps and zero partial writes on out-of-bounds foreign pointers across H4 and the four explicitly hardened Wasm32 byte/pointer FFI operations (`ffi-ptr-add`, `ffi-read-bytes`, `ffi-write-bytes`, and `ffi-read-cstr`; fixed-width scalar FFI reads/writes such as `ffi-read-i32` are outside H4 and are not modified by W6):
 
-- In [`rt_ffi_ptr_add_raw`](../src/xa_air_rt_pal_ffi.aln#L240), add an `(impl (wasm32 ...))` guard using [`rt_wasm_memory_size`](../src/xa_be_wasm.aln#L1262) (`top = (shl (call "rt_wasm_memory_size") 16)`):
+- In [`rt_ffi_ptr_add_raw`](../src/xa_air_rt_pal_ffi.aln#L240), add an `(impl (wasm32 ...))` guard using [`rt_wasm_memory_size`](../src/xa_be_wasm.aln#L1266) (`top = (shl (call "rt_wasm_memory_size") 16)`):
   - Reject `(u> p top)`, `(and (>= off 0) (u> off (- top p)))`, or `(and (< off 0) (u> (- 0 off) p))` via `rt_ffi_trap_msg (data "rt_d_ffi_oob")` (a catchable Alien error, never a Wasm trap).
 - In [`rt_ffi_ptr_add`](../src/xa_air_rt_pal_ffi.aln#L268), explicitly **bypass the inline positive-fixnum fast path** (lines 292-305) under `(impl (wasm32 ...))` so EVERY Wasm32 `ffi-ptr-add` call unconditionally flows through `rt_ffi_ptr_add_raw` and validates `[p, p + off] <= memory.size * 65536`.
 - In [`rt_ffi_write_bytes`](../src/xa_air_rt_pal_ffi.aln#L313), under `(impl (wasm32 ...))`, route directly to `rt_ffi_write_bytes_slow` so `rt_ffi_ptr_add_raw p n` always validates `[p, p + n) <= top` before `memcpy`.

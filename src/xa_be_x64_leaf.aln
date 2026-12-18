@@ -650,7 +650,7 @@
   (if (null exps)
     (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
       (if (and out-p used-out-p)
-        (xa-append-fast base (xa-be-x64-tramp-shared-helpers (and (not (null td)) (xa-tgt-tc-r15-p td))))
+        (xa-append-fast base (xa-be-x64-tramp-shared-helpers-ext (and (not (null td)) (xa-tgt-tc-r15-p td)) (xa-air-rt-target-otel-p td)))
         base))
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))

@@ -165,8 +165,8 @@
       (check "defmacro-rejects-otel-enabled-p"
         (and (not (fx= (nth 0 r-mac-bad) 0)) (has-sub-p (nth 3 r-mac-bad) "otel-enabled-p is forbidden inside defmacro"))
         (nth 3 r-mac-bad))
-      (check "wave1-otel-codegen-gate"
-        (and (not (fx= (nth 0 r-otel-w1) 0)) (has-sub-p (nth 3 r-otel-w1) "--otel runtime arrives in Wave 2"))
+      (check "wave2-otel-codegen-enabled"
+        (fx= (nth 0 r-otel-w1) 0)
         (nth 3 r-otel-w1))
       (check "freestanding-rejects-otel"
         (and (not (fx= (nth 0 r-fs-bad) 0)) (has-sub-p (nth 3 r-fs-bad) "unsupported on freestanding or compact-tc"))
