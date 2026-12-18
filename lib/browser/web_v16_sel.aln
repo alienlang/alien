@@ -19,9 +19,9 @@
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
+  (import html5_dom :as hd)
   (import browser.verify_sec :as vs)
   (import browser.legacy_parse :as lp)
-
   ;; Result of a single checked inner-scroll step with 128-bit aggregate non-overshoot tracking.
   (struct ScrollStepRes
     (ok bool) (sx i64) (sy i64) (rem-x i64) (rem-y i64) (agg-x i64) (agg-y i64))
@@ -113,35 +113,24 @@
          (let ((lcv (bytes-ascii-downcase cv)) (lcl (bytes-ascii-downcase cls)))
            (has-word-tok? lcv lcl 0 (len lcv) (len lcl))))
         (t (has-word-tok? cv cls 0 (len cv) (len cls))))))
-  ;; Budgeted sibling position helper (`tag-flt` empty for `*-child`, lowercase tag name for `*-of-type`).
-  (def- h5-elem-sib-pos ((doc h5/HtmlDoc) (cs (list i64)) (nid i64) (tag-flt str) (idx i64) (tot i64) (found i64) (rem i64)) -> (tuple i64 i64 i64)
+  ;; Zero-alloc budgeted arena helpers over `html5_dom` (O(1) sibling/child pointers, no `html-children` list allocs).
+  (def- h5-step-elem ((m i64-vec) (c i64) (fwd? bool) (rem i64)) -> (pair i64 i64)
+    (cond ((or (fx< c 0) (fx<= rem 0)) (cons -1 (_cu/imax 0 rem)))
+          ((fx= (hd/nd-kind m c) 1) (cons c (fx- rem 1)))
+          (t (h5-step-elem m (if fwd? (hd/nd-get m c next) (hd/nd-get m c prev)) fwd? (fx- rem 1)))))
+  (def- h5-count-same ((m i64-vec) (c i64) (t0 i64) (ns i64) (fwd? bool) (stop1? bool) (acc i64) (rem i64)) -> (pair i64 i64)
     (cond
-      ((null cs) (vec found tot rem))
-      ((fx<= rem 0) (vec 0 0 0))
-      (t
-       (let* ((c (car cs))
-              (match? (and (equal (h5/html-node-kind doc c) 'element)
-                           (or (fx= (len tag-flt) 0) (equal (h5/html-tag-name doc c) tag-flt)))))
-         (if match?
-           (let ((idx1 (fx+ idx 1)))
-             (h5-elem-sib-pos doc (cdr cs) nid tag-flt idx1 (fx+ tot 1) (if (fx= c nid) idx1 found) (fx- rem 1)))
-           (h5-elem-sib-pos doc (cdr cs) nid tag-flt idx tot found (fx- rem 1)))))))
-  (def- h5-prev-elem-sib ((doc h5/HtmlDoc) (cs (list i64)) (nid i64) (prev i64) (rem i64)) -> (pair i64 i64)
-    (cond
-      ((null cs) (cons -1 rem))
+      ((fx< c 0) (cons acc rem))
       ((fx<= rem 0) (cons -1 0))
-      ((fx= (car cs) nid) (cons prev (fx- rem 1)))
-      ((equal (h5/html-node-kind doc (car cs)) 'element)
-       (h5-prev-elem-sib doc (cdr cs) nid (car cs) (fx- rem 1)))
-      (t (h5-prev-elem-sib doc (cdr cs) nid prev (fx- rem 1)))))
-  (def- h5-prev-elems ((doc h5/HtmlDoc) (cs (list i64)) (nid i64) (acc (list i64)) (rem i64)) -> (pair (list i64) i64)
-    (cond
-      ((null cs) (cons nil rem))
-      ((fx<= rem 0) (cons nil 0))
-      ((fx= (car cs) nid) (cons acc (fx- rem 1)))
-      ((equal (h5/html-node-kind doc (car cs)) 'element)
-       (h5-prev-elems doc (cdr cs) nid (cons (car cs) acc) (fx- rem 1)))
-      (t (h5-prev-elems doc (cdr cs) nid acc (fx- rem 1)))))
+      (t (let ((hit (and (fx= (hd/nd-kind m c) 1) (fx= (hd/nd-tag m c) t0) (fx= (hd/nd-ns m c) ns)))
+               (nx (if fwd? (hd/nd-get m c next) (hd/nd-get m c prev))))
+           (if (and hit stop1?) (cons 1 (fx- rem 1))
+             (h5-count-same m nx t0 ns fwd? stop1? (if hit (fx+ acc 1) acc) (fx- rem 1)))))))
+  (def- h5-empty? ((m i64-vec) (c i64) (rem i64)) -> (pair bool i64)
+    (cond ((fx< c 0) (cons t rem))
+          ((fx<= rem 0) (cons nil 0))
+          ((or (fx= (hd/nd-kind m c) 1) (fx= (hd/nd-kind m c) 2)) (cons nil (fx- rem 1)))
+          (t (h5-empty? m (hd/nd-get m c next) (fx- rem 1)))))
   (def v16-nth-matches? ((expr str) (idx i64)) -> bool (nth-matches? expr idx))
   ;; Strict integer parser for CSS `<An+B>`: returns `(pair ok? val)`, requiring full string consumption (no trailing garbage).
   ;; When `sign-ws?` is true, allows CSS whitespace between leading `+`/`-` and digits (e.g. `2n + 1`, `2n - 1`).
@@ -210,6 +199,27 @@
           ((116) (or (equal nm "target") (equal nm "text") (equal nm "type")))
           ((118) (or (equal nm "valign") (equal nm "valuetype") (equal nm "vlink")))
           (else nil)))))
+  ;; Zero-alloc ASCII case-insensitive equality of `tab[a..a+n)` against lowercase `lc[o..o+n)`.
+  (def- ci-eq-at? ((tab str) (a i64) (lc str) (o i64) (j i64) (n i64)) -> bool
+    (if (fx>= j n) t
+      (let* ((b (byte tab (fx+ a j))) (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (and (fx= lb (byte lc (fx+ o j))) (ci-eq-at? tab a lc o (fx+ j 1) n)))))
+  ;; Exact SVG tag case check against the 37 HTML5 camelCase SVG tag names (zero alloc; `fe*` suffix table drops 23 prefixes).
+  (def- svg-tag-scan ((tab str) (i i64) (tn i64) (lc str) (o i64) (ln i64) (want str)) -> bool
+    (if (fx>= i tn) (equal want lc)
+      (let* ((sep (bytes-find-byte tab i 59)) (e (if (fx< sep 0) tn sep)))
+        (if (and (fx= (fx- e i) ln) (ci-eq-at? tab i lc o 0 ln))
+          (and (or (fx= o 0) (and (fx= (byte want 0) 102) (fx= (byte want 1) 101)))
+               (string-eq-at want o (sub tab i e)))
+          (svg-tag-scan tab (fx+ e 1) tn lc o ln want)))))
+  (def- svg-tag-ok? ((tg str) (want str) (lc str)) -> bool
+    (and (equal tg lc)
+         (let ((fe? (and (fx> (len lc) 2) (fx= (byte lc 0) 102) (fx= (byte lc 1) 101))))
+           (if fe?
+             (let ((tab "Blend;ColorMatrix;ComponentTransfer;Composite;ConvolveMatrix;DiffuseLighting;DisplacementMap;DistantLight;DropShadow;Flood;FuncA;FuncB;FuncG;FuncR;GaussianBlur;Image;Merge;MergeNode;Morphology;Offset;PointLight;SpecularLighting;SpotLight;Tile;Turbulence;"))
+               (svg-tag-scan tab 0 (len tab) lc 2 (fx- (len lc) 2) want))
+             (let ((tab "altGlyph;altGlyphDef;altGlyphItem;animateColor;animateMotion;animateTransform;clipPath;foreignObject;glyphRef;linearGradient;radialGradient;textPath;"))
+               (svg-tag-scan tab 0 (len tab) lc 0 (len lc) want))))))
   ;; Parse CSS Selectors 4 attribute RHS -> (ok? val ci-mode: 0 default, 1 explicit `i`, 2 explicit `s`).
   (def- parse-attr-rhs ((raw str)) -> (tuple bool str i64)
     (let* ((s (trim raw)) (n (len s)))
@@ -243,7 +253,8 @@
                 (rhs (parse-attr-rhs (sub tr (fx+ eq 1) n)))
                 (cm (at rhs 2))
                 (ov (h5-attr-val doc nid kn)))
-           (and (at rhs 0) (match-attr-op? (not (null ov)) (if (null ov) "" ov) op has-op (at rhs 1) (or (fx= cm 1) (and (fx= cm 0) (ci-html-attr? kn))))))))))
+           (and (at rhs 0) (match-attr-op? (not (null ov)) (if (null ov) "" ov) op has-op (at rhs 1)
+                                           (or (fx= cm 1) (and (fx= cm 0) (equal (h5/html-namespace doc nid) 'html) (ci-html-attr? kn))))))))))
   (def- str-contains-at? ((s str) (sub0 str) (i i64) (n i64) (sn i64)) -> bool
     (cond
       ((fx> (fx+ i sn) n) nil)
@@ -341,42 +352,65 @@
       (let ((v (h5-attr-val doc nid attr)))
         (if (and (not (null v)) (fx> (len (trim v)) 0)) (fast-lo (trim v))
           (h5-inherited-attr doc (h5/html-parent doc nid) attr (fx- hops 1))))))
-  ;; Extract element siblings following `nid` inside `cs` (in document order) for `:has(+ ...)` / `:has(~ ...)`.
-  (def- h5-next-elems ((doc h5/HtmlDoc) (cs (list i64)) (nid i64) (seen bool) (only1 bool) (acc (list i64))) -> (list i64)
-    (cond
-      ((null cs) (reverse acc))
-      ((not seen) (h5-next-elems doc (cdr cs) nid (fx= (car cs) nid) only1 acc))
-      ((equal (h5/html-node-kind doc (car cs)) 'element)
-       (if only1 (list (car cs)) (h5-next-elems doc (cdr cs) nid t nil (cons (car cs) acc))))
-      (t (h5-next-elems doc (cdr cs) nid t only1 acc))))
-  ;; Bounded iterative `:has(...)` matcher over candidate stack `stk` (descend into children when `desc?` is true).
-  (def- match-has-stk? ((doc h5/HtmlDoc) (stk (list i64)) (desc? bool) (cs CompiledSel) (depth i64) (rem i64)) -> (pair bool i64)
-    (cond
-      ((or (null stk) (fx<= rem 0)) (cons nil (_cu/imax 0 rem)))
-      (t
-       (let ((c (car stk)) (rest (cdr stk)))
-         (if (not (equal (h5/html-node-kind doc c) 'element))
-           (match-has-stk? doc rest desc? cs depth (fx- rem 1))
-           (let ((pr (match-compiled-go? doc c cs depth (fx- rem 1))))
-             (if (car pr) pr
-               (match-has-stk? doc (if desc? (append (h5/html-children doc c) rest) rest) desc? cs depth (cdr pr)))))))))
-  ;; Evaluate relative `:has(arg)` anchored at `nid` (supports leading `>`, `+`, `~`, or descendant).
-  (def- match-has-arg? ((doc h5/HtmlDoc) (nid i64) (arg str) (depth i64) (rem i64)) -> (pair bool i64)
-    (let* ((tr (trim arg)) (n (len tr)))
-      (if (or (fx= n 0) (fx>= depth 4)) (cons nil rem)
-        (let* ((b0 (byte tr 0)) (rel (cond ((fx= b0 62) 1) ((fx= b0 43) 2) ((fx= b0 126) 3) (t 0)))
-               (sub-s (if (fx> rel 0) (trim (sub tr 1 n)) tr))
-               (cs (v16-compile-selector sub-s)))
-          (if (null cs) (cons nil rem)
-            (let ((stk (cond ((or (fx= rel 0) (fx= rel 1)) (h5/html-children doc nid))
-                             (t (let ((par (h5/html-parent doc nid)))
-                                  (if (fx< par 0) nil (h5-next-elems doc (h5/html-children doc par) nid nil (fx= rel 2) nil)))))))
-              (match-has-stk? doc stk (fx= rel 0) cs (fx+ depth 1) rem)))))))
+  ;; Bounded lazy `:has(...)` matcher over arena sibling/descendant pointers (`stk` holds `(node . walk-sibs?)` pairs).
+  (def- match-has-stk? ((doc h5/HtmlDoc) (m i64-vec) (anc i64) (stk (list (pair i64 bool))) (desc? bool)
+                        (parts (list (pair i64 str))) (depth i64) (rem i64)) -> (pair bool i64)
+    (if (or (null stk) (fx<= rem 0))
+      (cons nil (_cu/imax 0 rem))
+      (let* ((it (car stk)) (c (car it)) (sib? (cdr it)) (rest0 (cdr stk))
+             (nx (if sib? (hd/nd-get m c next) -1))
+             (rest (if (fx>= nx 0) (cons (cons nx t) rest0) rest0)))
+        (if (not (fx= (hd/nd-kind m c) 1))
+          (match-has-stk? doc m anc rest desc? parts depth (fx- rem 1))
+          (let ((pr (match-parts? doc c parts depth (fx- rem 1) anc)))
+            (if (car pr) pr
+              (let ((fc (if desc? (hd/nd-get m c first) -1)))
+                (match-has-stk? doc m anc (if (fx>= fc 0) (cons (cons fc t) rest) rest) desc? parts depth (cdr pr)))))))))
+  ;; Evaluate comma-separated relative selector list inside `:has(...)` anchored at `anc` (supports leading `>`, `+`, `~`).
+  (def- match-has-list? ((doc h5/HtmlDoc) (m i64-vec) (anc i64) (s str) (i i64) (n i64) (depth i64) (rem i64)) -> (pair bool i64)
+    (if (or (fx>= i n) (fx<= rem 0))
+      (cons nil (_cu/imax 0 rem))
+      (let* ((cm (find-top-comma s i n 0)) (end (if (fx< cm 0) n cm))
+             (tr (trim (sub s i end))) (tn (len tr)))
+        (if (fx= tn 0)
+          (if (fx< cm 0) (cons nil rem) (match-has-list? doc m anc s (fx+ cm 1) n depth rem))
+          (let* ((b0 (byte tr 0)) (rel (cond ((fx= b0 62) 2) ((fx= b0 43) 3) ((fx= b0 126) 4) (t 1)))
+                 (sub-s (if (fx> rel 1) (trim (sub tr 1 tn)) tr))
+                 (parts (if (and (fx> (len sub-s) 0) (sel-arm-valid-go sub-s 0 (len sub-s) 0 0 0 t))
+                          (parse-complex-go sub-s 0 (len sub-s) rel nil) nil))
+                 (pr (if (null parts) (cons nil rem)
+                       (let* ((multi? (not (null (cdr parts))))
+                              (desc? (or (fx= rel 1) multi?))
+                              (st (cond ((or (fx= rel 1) (fx= rel 2))
+                                         (let ((fc (hd/nd-get m anc first))) (if (fx>= fc 0) (list (cons fc t)) nil)))
+                                        ((and (fx= rel 3) (not multi?))
+                                         (let ((ne (h5-step-elem m (hd/nd-get m anc next) t rem)))
+                                           (if (fx>= (car ne) 0) (list (cons (car ne) nil)) nil)))
+                                        (t (let ((nx (hd/nd-get m anc next))) (if (fx>= nx 0) (list (cons nx t)) nil))))))
+                         (match-has-stk? doc m anc st desc? parts (fx+ depth 1) rem)))))
+            (cond ((car pr) pr) ((fx< cm 0) pr) (t (match-has-list? doc m anc s (fx+ cm 1) n depth (cdr pr)))))))))
+  ;; Evaluate `*-of-type` pseudo-classes in O(1)/budgeted zero-alloc arena scan (stops at 1st match for first/last/only).
+  (def- match-of-type? ((m i64-vec) (nid i64) (nm str) (arg str) (rem i64)) -> (pair bool i64)
+    (let ((t0 (hd/nd-tag m nid)) (ns (hd/nd-ns m nid)))
+      (cond
+        ((equal nm "first-of-type")
+         (let ((p (h5-count-same m (hd/nd-get m nid prev) t0 ns nil t 0 rem))) (cons (fx= (car p) 0) (cdr p))))
+        ((equal nm "last-of-type")
+         (let ((p (h5-count-same m (hd/nd-get m nid next) t0 ns t t 0 rem))) (cons (fx= (car p) 0) (cdr p))))
+        ((equal nm "only-of-type")
+         (let ((p (h5-count-same m (hd/nd-get m nid prev) t0 ns nil t 0 rem)))
+           (if (not (fx= (car p) 0)) (cons nil (cdr p))
+             (let ((q (h5-count-same m (hd/nd-get m nid next) t0 ns t t 0 (cdr p)))) (cons (fx= (car q) 0) (cdr q))))))
+        ((equal nm "nth-of-type")
+         (let ((p (h5-count-same m (hd/nd-get m nid prev) t0 ns nil nil 0 rem)))
+           (cons (and (fx>= (car p) 0) (nth-matches? arg (fx+ (car p) 1))) (cdr p))))
+        (t (let ((p (h5-count-same m (hd/nd-get m nid next) t0 ns t nil 0 rem)))
+             (cons (and (fx>= (car p) 0) (nth-matches? arg (fx+ (car p) 1))) (cdr p)))))))
   ;; Step-budgeted pseudo-class & compound matcher (threads a SINGLE global `rem` across :is/:not/:where/:has!).
   (def- match-pseudo? ((doc h5/HtmlDoc) (nid i64) (ps str) (depth i64) (rem i64)) -> (pair bool i64)
     (if (fx<= rem 0)
       (cons nil 0)
-      (let* ((rem1 (fx- rem 1))
+      (let* ((rem1 (fx- rem 1)) (m (h5/html-doc-mem doc))
              (lo (bytes-ascii-downcase ps))
              (lp (_cu/find-char lo 0 (len lo) 40))
              (nm (if (fx< lp 0) lo (sub lo 0 lp)))
@@ -384,32 +418,29 @@
                     (sub ps (fx+ lp 1) (fx- (len ps) 1)) "")))
         (cond
           ((or (equal nm "root") (equal nm "scope"))
-           (let ((par (h5/html-parent doc nid)))
-             (cons (and (fx>= par 0) (equal (h5/html-node-kind doc par) 'document)) rem1)))
-          ((equal nm "empty") (cons (null (h5/html-children doc nid)) rem1))
+           (let ((par (hd/nd-get m nid parent))) (cons (and (fx>= par 0) (fx= (hd/nd-kind m par) 0)) rem1)))
+          ((equal nm "empty") (h5-empty? m (hd/nd-get m nid first) rem1))
           ((or (equal nm "first-child") (equal nm "last-child") (equal nm "only-child")
-               (equal nm "nth-child") (equal nm "nth-last-child")
-               (equal nm "first-of-type") (equal nm "last-of-type") (equal nm "only-of-type")
-               (equal nm "nth-of-type") (equal nm "nth-last-of-type"))
-           (let ((par (h5/html-parent doc nid)))
+               (equal nm "nth-child") (equal nm "nth-last-child"))
+           (let ((par (hd/nd-get m nid parent)))
              (if (fx< par 0) (cons nil rem1)
-               (let* ((of-t? (fx>= (string-find nm "-of-type" 0) 0))
-                      (t3 (h5-elem-sib-pos doc (h5/html-children doc par) nid (if of-t? (h5/html-tag-name doc nid) "") 0 0 0 rem1))
-                      (pos (at t3 0)) (tot (at t3 1))
-                      (ok (cond
-                            ((or (equal nm "first-child") (equal nm "first-of-type")) (fx= pos 1))
-                            ((or (equal nm "last-child") (equal nm "last-of-type")) (and (fx> pos 0) (fx= pos tot)))
-                            ((or (equal nm "only-child") (equal nm "only-of-type")) (and (fx= pos 1) (fx= tot 1)))
-                            ((or (equal nm "nth-child") (equal nm "nth-of-type")) (nth-matches? arg pos))
-                            (t (and (fx> pos 0) (nth-matches? arg (fx+ (fx- tot pos) 1)))))))
-                 (cons ok (at t3 2))))))
+               (let* ((pos (hd/nd-get m nid esib)) (tot (hd/nd-get m par nelem))
+                      (ok (cond ((equal nm "first-child") (fx= pos 1))
+                                ((equal nm "last-child") (and (fx> pos 0) (fx= pos tot)))
+                                ((equal nm "only-child") (and (fx= pos 1) (fx= tot 1)))
+                                ((equal nm "nth-child") (nth-matches? arg pos))
+                                (t (and (fx> pos 0) (nth-matches? arg (fx+ (fx- tot pos) 1)))))))
+                 (cons ok rem1)))))
+          ((or (equal nm "first-of-type") (equal nm "last-of-type") (equal nm "only-of-type")
+               (equal nm "nth-of-type") (equal nm "nth-last-of-type"))
+           (if (fx< (hd/nd-get m nid parent) 0) (cons nil rem1) (match-of-type? m nid nm arg rem1)))
           ((equal nm "not")
-           (if (fx>= depth 4) (cons nil rem1)
+           (if (or (fx>= depth 4) (not (v16-selector-valid? arg))) (cons nil rem1)
              (let ((pr (match-sel-list? doc nid arg 0 (len arg) (fx+ depth 1) rem1)))
                (if (fx<= (cdr pr) 0) (cons nil 0) (cons (not (car pr)) (cdr pr))))))
           ((or (equal nm "is") (equal nm "where") (equal nm "matches") (equal nm "-webkit-any"))
            (if (fx>= depth 4) (cons nil rem1) (match-sel-list? doc nid arg 0 (len arg) (fx+ depth 1) rem1)))
-          ((equal nm "has") (match-has-arg? doc nid arg depth rem1))
+          ((equal nm "has") (if (fx>= depth 4) (cons nil rem1) (match-has-list? doc m nid arg 0 (len arg) depth rem1)))
           ((equal nm "lang")
            (let ((cur (h5-inherited-attr doc nid "lang" 64)) (want (fast-lo (trim arg))))
              (cons (and (fx> (len want) 0) (or (equal cur want) (and (fx> (len cur) (len want)) (string-eq-at cur 0 want) (fx= (byte cur (len want)) 45)))) rem1)))
@@ -421,7 +452,10 @@
           ((equal nm "disabled") (cons (not (null (h5-attr-val doc nid "disabled"))) rem1))
           ((equal nm "enabled") (cons (null (h5-attr-val doc nid "disabled")) rem1))
           ((or (equal nm "link") (equal nm "any-link"))
-           (cons (and (equal (h5/html-tag-name doc nid) "a") (not (null (h5-attr-val doc nid "href")))) rem1))
+           (let ((tg (h5/html-tag-name doc nid)))
+             (cons (and (equal (h5/html-namespace doc nid) 'html)
+                        (or (equal tg "a") (equal tg "area") (equal tg "link"))
+                        (not (null (h5-attr-val doc nid "href")))) rem1)))
           (t (cons nil rem1))))))
   (def- match-compound-go? ((doc h5/HtmlDoc) (nid i64) (s str) (i i64) (n i64) (depth i64) (rem i64)) -> (pair bool i64)
     (cond
@@ -466,7 +500,10 @@
                   (match-compound-go? doc nid s e n depth (cdr pr)) (cons nil (cdr pr))))))
            (t
             (let* ((e (simple-tok-end s i n)) (want (unesc-ident (sub s i e))) (tg (h5/html-tag-name doc nid))
-                   (ok (if (equal (h5/html-namespace doc nid) 'html) (equal tg (bytes-ascii-downcase want)) (equal tg want))))
+                   (ns (h5/html-namespace doc nid)) (lc (bytes-ascii-downcase want))
+                   (ok (cond ((equal ns 'html) (equal tg lc))
+                             ((equal ns 'svg) (svg-tag-ok? tg want lc))
+                             (t (equal tg want)))))
               (if ok (match-compound-go? doc nid s e n depth rem1) (cons nil rem1)))))))))
   ;; Parse one complex selector into reversed list of (combinator-before . compound-str), comb: 0=none, 1=' ', 2='>', 3='+', 4='~'.
   (def- parse-complex-go ((s str) (i i64) (n i64) (comb i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
@@ -503,47 +540,52 @@
           ((fx= (byte s i) 92) (skip-qstr s (fx+ i 2) n q))
           ((fx= (byte s i) q) (fx+ i 1))
           (t (skip-qstr s (fx+ i 1) n q))))
-  ;; Step-budgeted ancestor & sibling combinator matchers (single shared 256-step budget; normal misses preserve `rem`!).
-  (def- match-anc-any? ((doc h5/HtmlDoc) (nid i64) (parts (list (pair i64 str))) (depth i64) (hops i64) (rem i64)) -> (pair bool i64)
+  ;; Step-budgeted ancestor & sibling combinator matchers (`anc >= 0` enforces `:has()` anchor boundary; zero list allocs!).
+  (def- match-anc-any? ((doc h5/HtmlDoc) (m i64-vec) (nid i64) (parts (list (pair i64 str))) (depth i64) (hops i64) (rem i64) (anc i64)) -> (pair bool i64)
     (cond
-      ((or (fx< nid 0) (fx>= hops 64) (fx<= rem 0)) (cons nil (_cu/imax 0 rem)))
-      ((equal (h5/html-node-kind doc nid) 'element)
-       (let ((pr (match-parts? doc nid parts depth (fx- rem 1))))
-         (if (car pr) pr (match-anc-any? doc (h5/html-parent doc nid) parts depth (fx+ hops 1) (cdr pr)))))
-      (t
-       (match-anc-any? doc (h5/html-parent doc nid) parts depth (fx+ hops 1) (fx- rem 1)))))
-  (def- match-sib-any? ((doc h5/HtmlDoc) (sibs (list i64)) (parts (list (pair i64 str))) (depth i64) (hops i64) (rem i64)) -> (pair bool i64)
-    (if (or (null sibs) (fx>= hops 64) (fx<= rem 0))
-      (cons nil (_cu/imax 0 rem))
-      (let ((pr (match-parts? doc (car sibs) parts depth (fx- rem 1))))
-        (if (car pr) pr (match-sib-any? doc (cdr sibs) parts depth (fx+ hops 1) (cdr pr))))))
-  (def- match-parts? ((doc h5/HtmlDoc) (nid i64) (parts (list (pair i64 str))) (depth i64) (rem i64)) -> (pair bool i64)
+      ((or (fx< nid 0) (fx= nid anc) (fx>= hops 64) (fx<= rem 0)) (cons nil (_cu/imax 0 rem)))
+      ((fx= (hd/nd-kind m nid) 1)
+       (let ((pr (match-parts? doc nid parts depth (fx- rem 1) anc)))
+         (if (car pr) pr (match-anc-any? doc m (hd/nd-get m nid parent) parts depth (fx+ hops 1) (cdr pr) anc))))
+      (t (match-anc-any? doc m (hd/nd-get m nid parent) parts depth (fx+ hops 1) (fx- rem 1) anc))))
+  (def- match-sib-any? ((doc h5/HtmlDoc) (m i64-vec) (cur i64) (parts (list (pair i64 str))) (depth i64) (hops i64) (rem i64) (anc i64)) -> (pair bool i64)
+    (cond
+      ((or (fx< cur 0) (fx= cur anc) (fx>= hops 64) (fx<= rem 0)) (cons nil (_cu/imax 0 rem)))
+      ((fx= (hd/nd-kind m cur) 1)
+       (let ((pr (match-parts? doc cur parts depth (fx- rem 1) anc)))
+         (if (car pr) pr (match-sib-any? doc m (hd/nd-get m cur prev) parts depth (fx+ hops 1) (cdr pr) anc))))
+      (t (match-sib-any? doc m (hd/nd-get m cur prev) parts depth hops (fx- rem 1) anc))))
+  (def- match-parts? ((doc h5/HtmlDoc) (nid i64) (parts (list (pair i64 str))) (depth i64) (rem i64) (anc i64)) -> (pair bool i64)
     (if (or (null parts) (fx<= rem 0))
       (cons nil (_cu/imax 0 rem))
-      (let* ((hd (car parts))
-             (comb (car hd))
-             (comp (cdr hd))
+      (let* ((hd0 (car parts))
+             (comb (car hd0))
+             (comp (cdr hd0))
              (rest (cdr parts))
              (cp (match-compound-go? doc nid comp 0 (len comp) depth (fx- rem 1)))
-             (rem1 (cdr cp)))
+             (rem1 (cdr cp))
+             (m (h5/html-doc-mem doc)))
         (cond
           ((not (car cp)) (cons nil rem1))
-          ((null rest) (cons t rem1))
+          ((null rest)
+           (cond
+             ((or (fx< anc 0) (fx= comb 1)) (cons t rem1))
+             ((fx= comb 2) (cons (fx= (hd/nd-get m nid parent) anc) rem1))
+             ((fx= comb 3) (cons (and (fx= (hd/nd-get m nid parent) (hd/nd-get m anc parent))
+                                      (fx= (hd/nd-get m nid esib) (fx+ (hd/nd-get m anc esib) 1))) rem1))
+             ((fx= comb 4) (cons (and (fx= (hd/nd-get m nid parent) (hd/nd-get m anc parent))
+                                      (fx> (hd/nd-get m nid esib) (hd/nd-get m anc esib))) rem1))
+             (t (cons nil rem1))))
           ((fx= comb 2)
-           (let ((par (h5/html-parent doc nid)))
-             (if (and (fx>= par 0) (equal (h5/html-node-kind doc par) 'element))
-               (match-parts? doc par rest depth rem1) (cons nil rem1))))
-          ((fx= comb 1) (match-anc-any? doc (h5/html-parent doc nid) rest depth 0 rem1))
+           (let ((par (hd/nd-get m nid parent)))
+             (if (and (fx>= par 0) (not (fx= par anc)) (fx= (hd/nd-kind m par) 1))
+               (match-parts? doc par rest depth rem1 anc) (cons nil rem1))))
+          ((fx= comb 1) (match-anc-any? doc m (hd/nd-get m nid parent) rest depth 0 rem1 anc))
           ((fx= comb 3)
-           (let ((par (h5/html-parent doc nid)))
-             (if (fx< par 0) (cons nil rem1)
-               (let ((pv (h5-prev-elem-sib doc (h5/html-children doc par) nid -1 rem1)))
-                 (if (fx>= (car pv) 0) (match-parts? doc (car pv) rest depth (cdr pv)) (cons nil (cdr pv)))))))
-          ((fx= comb 4)
-           (let ((par (h5/html-parent doc nid)))
-             (if (fx< par 0) (cons nil rem1)
-               (let ((ps (h5-prev-elems doc (h5/html-children doc par) nid nil rem1)))
-                 (match-sib-any? doc (car ps) rest depth 0 (cdr ps))))))
+           (let ((pv (h5-step-elem m (hd/nd-get m nid prev) nil rem1)))
+             (if (and (fx>= (car pv) 0) (not (fx= (car pv) anc)))
+               (match-parts? doc (car pv) rest depth (cdr pv) anc) (cons nil (cdr pv)))))
+          ((fx= comb 4) (match-sib-any? doc m (hd/nd-get m nid prev) rest depth 0 rem1 anc))
           (t (cons nil rem1))))))
   (def- match-sel-list? ((doc h5/HtmlDoc) (nid i64) (s str) (i i64) (n i64) (depth i64) (rem i64)) -> (pair bool i64)
     (if (or (fx>= i n) (fx<= rem 0))
@@ -554,7 +596,7 @@
              (parts (if (fx= (len arm) 0) nil (parse-complex-go arm 0 (len arm) 0 nil))))
         (if (null parts)
           (if (fx< cm 0) (cons nil (fx- rem 1)) (match-sel-list? doc nid s (fx+ cm 1) n depth (fx- rem 1)))
-          (let ((pr (match-parts? doc nid parts depth rem)))
+          (let ((pr (match-parts? doc nid parts depth rem -1)))
             (cond
               ((car pr) pr)
               ((fx< cm 0) pr)
@@ -585,7 +627,7 @@
           ((fx= b 41) (if (fx<= dp 0) nil (sel-arm-valid-go s (fx+ i 1) n (fx- dp 1) db 0 nil)))
           ((fx= b 91) (sel-arm-valid-go s (fx+ i 1) n dp (fx+ db 1) 0 nil))
           ((fx= b 93) (if (fx<= db 0) nil (sel-arm-valid-go s (fx+ i 1) n dp (fx- db 1) 0 nil)))
-          ((and (fx= dp 0) (fx= db 0) (fx= b 46))
+          ((and (fx= dp 0) (fx= db 0) (or (fx= b 46) (fx= b 35)))
            (if (not (sel-ident-start-ok? s (fx+ i 1) n)) nil (sel-arm-valid-go s (fx+ i 1) n 0 0 0 nil)))
           ((and (fx= dp 0) (fx= db 0) (or (fx= b 62) (fx= b 43) (fx= b 126)))
            (if need-comp nil (sel-arm-valid-go s (fx+ i 1) n 0 0 0 t)))
@@ -624,19 +666,17 @@
   (def- match-compiled-go? ((doc h5/HtmlDoc) (nid i64) (arms CompiledSel) (depth i64) (rem i64)) -> (pair bool i64)
     (if (or (null arms) (fx<= rem 0))
       (cons nil (_cu/imax 0 rem))
-      (let ((pr (match-parts? doc nid (car arms) depth rem)))
+      (let ((pr (match-parts? doc nid (car arms) depth rem -1)))
         (if (car pr) pr (match-compiled-go? doc nid (cdr arms) depth (cdr pr))))))
   ;; Match a WHATWG HtmlDoc element against a pre-compiled `CompiledSel` (zero re-parsing per node).
   (def h5-matches-compiled? ((doc h5/HtmlDoc) (nid i64) (cs CompiledSel)) -> bool
     (and (fx>= nid 0) (equal (h5/html-node-kind doc nid) 'element) (car (match-compiled-go? doc nid cs 0 256))))
-
   ;; Pure WHATWG HtmlDoc CSS3/4 selector matcher (zero css_selector dependency).
   (def h5-matches-selector? ((doc h5/HtmlDoc) (nid i64) (sel str)) -> bool
     (if (or (fx< nid 0) (not (equal (h5/html-node-kind doc nid) 'element)))
       nil
       (let ((tr (trim sel)))
         (if (not (v16-selector-valid? tr)) nil (car (match-sel-list? doc nid tr 0 (len tr) 0 256))))))
-
   ;; Pre-order DFS collecting elements of `doc` matching pre-compiled selector `cs` within node budget `rem`.
   (def- h5-query-go ((doc h5/HtmlDoc) (cs CompiledSel) (stk (list i64)) (all? bool) (rem i64) (acc (list i64)))
       -> (res/Result (list i64) str)
@@ -650,14 +690,12 @@
          (if (and hit (not all?))
            (res/Ok acc1)
            (h5-query-go doc cs (append (h5/html-children doc nid) (cdr stk)) all? (fx- rem 1) acc1))))))
-
   ;; Query matching element handles of `doc` in document order (compiles `sel` once; zero `css_selector` dependency).
   (def h5-query-all ((doc h5/HtmlDoc) (sel str) (all? bool)) -> (res/Result (list i64) str)
     (let ((cs (v16-compile-selector sel)))
       (if (null cs)
         (res/Err "ERR_CSS: invalid selector")
         (h5-query-go doc cs (h5/html-children doc (h5/html-document doc)) all? 262144 nil))))
-
   ;; Exact 2-limb 128-bit squared magnitude (hi56, lo56) of signed (x, y) with |x|,|y| <= 2^37.
   ;; Splits |u| into (hi = |u| >> 28, lo = |u| & (2^28 - 1)) so every product < 2^56 << 2^62 (ZERO i64 overflow!).
   (def- sq-limb ((u i64)) -> (pair i64 i64)
@@ -672,7 +710,6 @@
            (lo56 (fxand lo-sum 72057594037927935))
            (hi56 (fx+ (fx+ (fx* hi hi) (fxshr p-mid 28)) carry)))
       (cons hi56 lo56)))
-
   (def- norm2-128 ((x i64) (y i64)) -> (pair i64 i64)
     (let* ((sx (sq-limb x)) (sy (sq-limb y))
            (lo-sum (fx+ (cdr sx) (cdr sy)))
@@ -680,20 +717,17 @@
            (lo56 (fxand lo-sum 72057594037927935))
            (hi56 (fx+ (fx+ (car sx) (car sy)) carry)))
       (cons hi56 lo56)))
-
   ;; True iff exact mathematical x1^2 + y1^2 <= x2^2 + y2^2 (100% overflow-free for |x|,|y| <= 2^37!).
   (def v16-norm2-128-le? ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> bool
     (let ((n1 (norm2-128 x1 y1)) (n2 (norm2-128 x2 y2)))
       (or (fx< (car n1) (car n2))
           (and (fx= (car n1) (car n2)) (fx<= (cdr n1) (cdr n2))))))
-
   ;; Exact integer division truncated toward zero (for transformed scroll delta inverse; zero sub-pixel overshoot!).
   (def- div-trunc ((a i64) (b i64)) -> i64
     (if (fx= b 0) 0
       (let* ((neg (not (equal (fx< a 0) (fx< b 0))))
              (q (fx/ (_cu/iabs a) (_cu/iabs b))))
         (if neg (fx- 0 q) q))))
-
   ;; Pre-commit validation for one transformed scrollable ancestor C:
   ;; Checks ALL THREE exact 2-limb 128-bit inequalities BEFORE committing to scroll_map:
   ;;   (i) ||rem'|| <= ||rem||, (ii) ||fwd|| <= ||rem||, (iii) ||agg + fwd|| <= ||input_0||.
@@ -724,7 +758,6 @@
           (make-scrollstepres nil sx sy rem-x rem-y agg-x agg-y)))))
 
   ;; --- 4. Complete MQ4 3-Valued Kleene @media & @supports Evaluators (fail-closed unknown features) ---
-
   ;; Scan unsigned decimal digits of s[i..n) into thousandths; frac counts consumed fraction digits (-1 = none yet).
   (def- dec-milli-go ((s str) (i i64) (n i64) (acc i64) (frac i64) (nd i64)) -> i64
     (if (fx>= i n)
@@ -740,17 +773,14 @@
           ((or (fx< b 48) (fx> b 57) (fx> acc 1000000)) -1)
           ((fx>= frac 3) (dec-milli-go s (fx+ i 1) n acc frac (fx+ nd 1)))
           (t (dec-milli-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (if (fx>= frac 0) (fx+ frac 1) frac) (fx+ nd 1)))))))
-
   ;; Parse a non-negative decimal number (`37.5`, `.5`, `2`) into thousandths; -1 when malformed or empty.
   (def- parse-dec-milli ((raw str)) -> i64
     (let* ((s (trim raw)) (n (len s)) (st (if (and (fx> n 0) (fx= (byte s 0) 43)) 1 0)))
       (dec-milli-go s st n 0 -1 0)))
-
   ;; Convert `<number><unit>` (unit suffix length ul) to px via px = milli * mul / div; -1 when malformed.
   (def- mq-unit-px ((s str) (n i64) (ul i64) (mul i64) (dv i64)) -> i64
     (let ((m (parse-dec-milli (sub s 0 (fx- n ul)))))
       (if (or (fx< m 0) (fx< mul 0) (fx> mul 1000000)) -1 (fx/ (fx* m mul) dv))))
-
   ;; Last top-level `" + "` or `" - "` index in s[i, n) (left-associative calc parsing), returning (idx . is-plus?).
   (def- find-last-calc-op ((s str) (i i64) (n i64) (d i64) (best i64) (is-p bool)) -> (pair i64 bool)
     (cond
@@ -760,7 +790,6 @@
       ((and (fx= d 0) (string-eq-at s i " + ")) (find-last-calc-op s (fx+ i 3) n 0 i t))
       ((and (fx= d 0) (string-eq-at s i " - ")) (find-last-calc-op s (fx+ i 3) n 0 i nil))
       (t (find-last-calc-op s (fx+ i 1) n d best is-p))))
-
   ;; Evaluate left-associative chained `calc(a + b - c ...)` (depth-bounded <= 8) to px; -1 otherwise.
   (def- mq-calc-px ((inner str) (vw i64) (vh i64) (dep i64)) -> i64
     (if (fx> dep 8)
@@ -771,7 +800,6 @@
           (let ((a (mq-calc-px (sub s 0 op) vw vh (fx+ dep 1)))
                 (b (parse-mq-px-go (sub s (fx+ op 3) n) vw vh (fx+ dep 1))))
             (cond ((or (fx< a 0) (fx< b 0)) -1) (is-p (fx+ a b)) ((fx< a b) -1) (t (fx- a b))))))))
-
   ;; Resolve a media-feature length (px, em/rem at 16px, vw/vh, decimal values, depth-bounded calc) to whole px; -1 unknown.
   (def- parse-mq-px-go ((val str) (vw i64) (vh i64) (dep i64)) -> i64
     (let* ((s (bytes-ascii-downcase (trim val))) (n (len s)))
@@ -785,10 +813,9 @@
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "em")) (mq-unit-px s n 2 16 1000))
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "vw")) (mq-unit-px s n 2 vw 100000))
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "vh")) (mq-unit-px s n 2 vh 100000))
+        ((fx= (parse-dec-milli s) 0) 0)
         (t -1))))
-
   (def- parse-mq-px ((val str) (vw i64) (vh i64)) -> i64 (parse-mq-px-go val vw vh 0))
-
   ;; Resolution value in thousandths of dppx (`2dppx`, `2x`, `192dpi`, `75dpcm`, bare `1.5` ratio); -1 when malformed.
   (def- mq-res-milli ((v str)) -> i64
     (let ((n (len v)))
@@ -800,25 +827,21 @@
          (let ((m (parse-dec-milli (sub v 0 (fx- n 3))))) (if (fx< m 0) -1 (fx/ m 96))))
         ((and (fx> n 1) (fx= (byte v (fx- n 1)) 120)) (parse-dec-milli (sub v 0 (fx- n 1))))
         (t (parse-dec-milli v)))))
-
   ;; Match resolution against a 1dppx device (mode: 0 exact, 1 min (<=1), 2 max (>=1)).
   (def- mq-res-cmp ((v str) (mode i64)) -> i64
     (let ((m (mq-res-milli v)))
       (cond ((fx< m 0) -1) ((fx= mode 1) (if (fx<= m 1000) 1 0))
             ((fx= mode 2) (if (fx>= m 1000) 1 0)) (t (if (fx= m 1000) 1 0)))))
-
   ;; First MQ4 range operator byte (`<`, `>`, `=`) in s[i, n), or -1.
   (def- mq-op-pos ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
       ((or (fx= (byte s i) 60) (fx= (byte s i) 62) (fx= (byte s i) 61)) i)
       (t (mq-op-pos s (fx+ i 1) n))))
-
   ;; Range operator code at p: 1 `<`, 2 `<=`, 3 `>`, 4 `>=`, 5 `=`.
   (def- mq-op-code ((s str) (p i64) (n i64)) -> i64
     (let ((eq (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 61))))
       (cond ((fx= (byte s p) 60) (if eq 2 1)) ((fx= (byte s p) 62) (if eq 4 3)) (t 5))))
-
   ;; Compare non-negative pixel values a op b; returns 1, 0, or -1 if malformed.
   (def- mq-range-cmp ((a i64) (op i64) (b i64)) -> i64
     (cond
@@ -828,14 +851,11 @@
       ((fx= op 3) (if (fx> a b) 1 0))
       ((fx= op 4) (if (fx>= a b) 1 0))
       (t (if (fx= a b) 1 0))))
-
   ;; Operand value for MQ4 range: `width`/`height` or length in px.
   (def- mq-range-val ((tok str) (vw i64) (vh i64)) -> i64
     (cond ((equal tok "width") vw) ((equal tok "height") vh) (t (parse-mq-px tok vw vh))))
-
   ;; True when tok is a range-capable dimension name (`width` or `height`).
   (def- mq-dim-name? ((tok str)) -> bool (or (equal tok "width") (equal tok "height")))
-
   ;; Evaluate MQ4 §2.4.2 range syntax (`width >= 768px`, `400px <= width`, `width = 800px`, `400px <= width <= 800px`).
   (def- eval-mq-range ((s str) (vw i64) (vh i64)) -> i64
     (let* ((n (len s)) (p1 (mq-op-pos s 0 n)))
@@ -854,23 +874,18 @@
                       (r2 (mq-range-cmp (mq-range-val b vw vh) op2 (mq-range-val d vw vh))))
                   (cond ((or (fx= r1 0) (fx= r2 0)) 0) ((or (fx< r1 0) (fx< r2 0)) -1) (t 1)))
                 -1)))))))
-
   ;; Kleene tri-state connectives over MQ4 values (1 true, 0 false, -1 unknown).
   (def- mq-and ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((or (fx< a 0) (fx< b 0)) -1) (t 1)))
   (def- mq-or ((a i64) (b i64)) -> i64 (cond ((or (fx= a 1) (fx= b 1)) 1) ((or (fx< a 0) (fx< b 0)) -1) (t 0)))
   (def- mq-not ((a i64)) -> i64 (if (fx< a 0) a (fx- 1 a)))
-
   ;; True when `s` starts with keyword `kw` followed by ASCII whitespace or `(`.
   (def- mq-kw? ((s str) (kw str)) -> bool
     (let ((k (len kw)))
       (and (fx> (len s) k) (equal (sub s 0 k) kw) (or (_cu/ws?-2 (byte s k)) (fx= (byte s k) 40)))))
-
   (def- mq-word-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n (let ((b (byte s i))) (if (or (_cu/ws?-2 b) (fx= b 40) (fx= b 41)) i (mq-word-end s (fx+ i 1) n)))))
-
   (def- mq-dim-cmp ((v str) (dim i64) (min? bool) (vw i64) (vh i64)) -> i64
     (let ((px (parse-mq-px v vw vh))) (cond ((fx< px 0) -1) ((if min? (fx>= dim px) (fx<= dim px)) 1) (t 0))))
-
   ;; Compare viewport ratio vw/vh against MQ4 `<ratio>` (`N/D` or `N`; degenerate `x/0` represents +inf per CSS Values 4 §5.5).
   ;; mode: 0 = exact, 1 = min (>=), 2 = max (<=); returns 1/0 or -1 on malformed input. Overflow-free in 61-bit fixnum.
   (def- mq-ratio-cmp ((v str) (vw i64) (vh i64) (mode i64)) -> i64
@@ -886,11 +901,9 @@
            (cond ((fx= mode 1) (if (fx>= lhs rhs) 1 0))
                  ((fx= mode 2) (if (fx<= lhs rhs) 1 0))
                  (t (if (fx= lhs rhs) 1 0))))))))
-
   ;; Tri-state match helper: returns `1` if `v == t-val`, `0` if `v == f1` or `v == f2`, else `-1`.
   (def- mq-pick2 ((v str) (t-val str) (f1 str) (f2 str)) -> i64
     (cond ((equal v t-val) 1) ((or (equal v f1) (and (fx> (len f2) 0) (equal v f2))) 0) (t -1)))
-
   (def- eval-mq-feat ((inner str) (vw i64) (vh i64) (df i64) (nd i64)) -> i64
     (let* ((s (trim inner)) (n (len s))
            (dark? (not (fx= (fxand df 1) 0))) (redm? (not (fx= (fxand df 2) 0))))
@@ -954,11 +967,9 @@
                     (cond ((not ok) -1) ((equal k "monochrome") (if (fx= iv 0) 1 0))
                           ((equal k "color") (if (fx= iv 8) 1 0)) (t (if (fx<= iv 8) 1 0)))))
                  (t -1)))))))))
-
   ;; True when ASCII byte b is a CSS <ident-token> start character (`a`-`z` or `_`, after ASCII downcasing).
   (def- css-ident-start? ((b i64)) -> bool
     (or (fx= b 95) (and (fx>= b 97) (fx<= b 122))))
-
   ;; True when s[i..n) is a valid CSS <ident-token> tail (`a`-`z`, `0`-`9`, `_`, or `-`).
   (def- media-type-ident-tail? ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
@@ -966,7 +977,6 @@
              (or (css-ident-start? b) (fx= b 45) (and (fx>= b 48) (fx<= b 57))))
            (media-type-ident-tail? s (fx+ i 1) n))
           (t nil)))
-
   ;; True when s[0..n) is a valid ASCII CSS <media-type> identifier (rejects `-`, `-1`, digits, punctuation).
   (def- media-type-ident? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
@@ -979,7 +989,6 @@
              (and (or (css-ident-start? b1) (fx= b1 45))
                   (media-type-ident-tail? s (fx+ i 2) n))))
           (t nil)))))
-
   ;; Tri-state MQ4 term parser enforcing strict `and` / `or` non-mixing, `not`-no-top-`or`, and `max-terms` cap (Kleene 3-valued).
   ;; st: 0 start, 1 one term, 2 after and-term, 3 want and-term, 4 after or-term, 5 after media-type, 6 want or-term.
   (def- eval-mq-terms ((q str) (i0 i64) (n i64) (st i64) (ac i64) (oc i64)
@@ -1011,17 +1020,16 @@
                    (not (or (equal w "not") (equal w "only") (equal w "layer"))))
               (eval-mq-terms q e n 5 (mq-and ac 0) (mq-or oc 0) vw vh df nd (fx+ cnt 1) allow-or? max-terms))
              (t -1)))))))
-
   (def- eval-mq-arm ((raw str) (vw i64) (vh i64) (df i64) (max-terms i64)) -> bool
     (let* ((s0 (bytes-ascii-downcase (trim raw))) (n0 (len s0)))
       (if (fx= n0 0) nil
-        (let* ((s1 (if (mq-kw? s0 "only") (trim (sub s0 4 n0)) s0))
-               (neg? (mq-kw? s1 "not"))
-               (s2 (if neg? (trim (sub s1 3 (len s1))) s1))
-               (s3 (if (and neg? (mq-kw? s2 "only")) (trim (sub s2 4 (len s2))) s2))
-               (r (eval-mq-terms s3 0 (len s3) 0 1 0 vw vh df 0 0 (not neg?) max-terms)))
-          (if neg? (fx= r 0) (fx= r 1))))))
-
+        (let* ((only? (mq-kw? s0 "only"))
+               (neg? (and (not only?) (mq-kw? s0 "not")))
+               (s1 (cond (only? (trim (sub s0 4 n0))) (neg? (trim (sub s0 3 n0))) (t s0))))
+          (if (and only? (or (fx= (len s1) 0) (fx= (byte s1 0) 40) (mq-kw? s1 "not") (mq-kw? s1 "only")))
+            nil
+            (let ((r (eval-mq-terms s1 0 (len s1) 0 1 0 vw vh df 0 0 (not neg?) max-terms)))
+              (if neg? (fx= r 0) (fx= r 1))))))))
   (def- media-or-go ((s str) (i i64) (n i64) (vw i64) (vh i64) (df i64) (arms i64) (max-arms i64) (max-terms i64)) -> bool
     (if (or (fx>= i n) (fx>= arms max-arms))
       nil
@@ -1031,32 +1039,44 @@
           ((eval-mq-arm (sub s i end) vw vh df max-terms) t)
           ((fx< cm 0) nil)
           (t (media-or-go s (fx+ cm 1) n vw vh df (fx+ arms 1) max-arms max-terms))))))
-
   ;; Evaluate CSS @media query list with explicit viewport height and arm/term/length caps.
   (def- eval-mq-list ((query str) (vw i64) (vh i64) (df i64) (max-len i64) (max-arms i64) (max-terms i64)) -> bool
     (if (fx> (len query) max-len) nil
       (let ((s (bytes-ascii-downcase (trim query))))
         (if (fx= (len s) 0) t (media-or-go s 0 (len s) vw vh df 0 max-arms max-terms)))))
-
   (def v16-media-query-matches-wh? ((query str) (vw i64) (vh i64) (dark-flags i64)) -> bool
     (eval-mq-list query vw vh dark-flags 4096 8 8))
-
   ;; Evaluate CSS @media query list for stylesheet parser (`css_core`: 32 arms, 64 terms, 16 KiB query cap).
   (def v16-media-query-matches-css? ((query str) (vw i64) (dark-flags i64)) -> bool
     (eval-mq-list query vw 720 dark-flags 16384 32 64))
-
   ;; Evaluate CSS @media query list (`dark-flags`: bit0=dark, bit1=reduced-motion; MQ4 Kleene 3-valued fail-closed).
   (def v16-media-query-matches? ((query str) (vw i64) (dark-flags i64)) -> bool
     (v16-media-query-matches-wh? query vw 720 dark-flags))
-
+  ;; O(1) first-byte dispatch for supported CSS properties (shares interned literals with `web_style`/`css_core`; zero alloc).
   (def- supported-css-prop? ((p str)) -> bool
-    (let ((tab ";display;position;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;padding;border;border-radius;color;background;background-color;background-image;box-shadow;opacity;transform;filter;overflow;overflow-x;overflow-y;z-index;flex;flex-direction;flex-wrap;justify-content;align-items;gap;row-gap;column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;aspect-ratio;object-fit;font-size;font-weight;font-family;line-height;text-align;content;float;clear;flex-basis;flex-shrink;flex-grow;grid-template;grid-template-areas;grid-area;white-space;visibility;clip;clip-path;direction;"))
-      (str-contains-at? tab (cat ";" p ";") 0 (len tab) (fx+ (len p) 2))))
-
+    (if (fx= (len p) 0) nil
+      (case (byte p 0)
+        ((97) (or (equal p "align-items") (equal p "aspect-ratio")))
+        ((98) (or (equal p "bottom") (equal p "border") (equal p "border-radius") (equal p "background") (equal p "background-color") (equal p "background-image") (equal p "box-shadow")))
+        ((99) (or (equal p "color") (equal p "column-gap") (equal p "content") (equal p "clear") (equal p "clip") (equal p "clip-path")))
+        ((100) (or (equal p "display") (equal p "direction")))
+        ((102) (or (equal p "filter") (equal p "flex") (equal p "flex-direction") (equal p "flex-wrap") (equal p "flex-basis") (equal p "flex-shrink") (equal p "flex-grow") (equal p "font-size") (equal p "font-weight") (equal p "font-family") (equal p "float")))
+        ((103) (or (equal p "gap") (equal p "grid-template-columns") (equal p "grid-template-rows") (equal p "grid-column") (equal p "grid-row") (equal p "grid-template") (equal p "grid-template-areas") (equal p "grid-area")))
+        ((104) (equal p "height"))
+        ((106) (equal p "justify-content"))
+        ((108) (or (equal p "left") (equal p "line-height")))
+        ((109) (or (equal p "min-width") (equal p "max-width") (equal p "min-height") (equal p "max-height") (equal p "margin")))
+        ((111) (or (equal p "opacity") (equal p "overflow") (equal p "overflow-x") (equal p "overflow-y") (equal p "object-fit")))
+        ((112) (or (equal p "position") (equal p "padding")))
+        ((114) (or (equal p "right") (equal p "row-gap")))
+        ((116) (or (equal p "top") (equal p "transform") (equal p "text-align")))
+        ((118) (equal p "visibility"))
+        ((119) (or (equal p "width") (equal p "white-space")))
+        ((122) (equal p "z-index"))
+        (else nil))))
   ;; Evaluate CSS @supports condition (`(prop: val)`, `not (...)`, `and`, `or`; depth <= 4).
   (def v16-supports-matches? ((cond-str str)) -> bool
     (fx= (supports-go (bytes-ascii-downcase (trim cond-str)) 0) 1))
-
   ;; Tri-state @supports evaluator (1 = supported, 0 = unsupported, -1 = invalid or depth overflow).
   ;; Returning -1 on overflow prevents an outer `not (...)` from inverting depth exhaustion into true.
   (def- supports-go ((s str) (d i64)) -> i64
@@ -1096,7 +1116,6 @@
                     (let ((b (supports-go (trim (sub s (fx+ op-and 5) n)) (fx+ d 1))))
                       (cond ((fx= b 0) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1))))))
                (t -1))))))))
-
   (def- find-kw-top ((s str) (i i64) (n i64) (kw str) (d i64)) -> i64
     (let ((kn (len kw)))
       (cond
@@ -1107,14 +1126,11 @@
         (t (find-kw-top s (fx+ i 1) n kw d)))))
 
   ;; --- 6. Browser-Local SelDoc Builder & Structural Selector Matcher (Zero Opaque HtmlDoc Mutation) ---
-
   (def- sel-is-inert-tag? ((tg str)) -> bool
     (or (equal tg "#inert:script") (equal tg "#inert:style") (equal tg "#inert:meta")
         (equal tg "script") (equal tg "style") (equal tg "meta")))
-
   (def- sel-strip-inert ((tg str)) -> str
     (if (and (fx> (len tg) 7) (equal (sub tg 0 7) "#inert:")) (sub tg 7 (len tg)) tg))
-
   ;; Explicit heap frame for O(1)-stack pre-order SelDoc construction on Wasm32.
   (struct SelFrame
     (did i64)
@@ -1125,7 +1141,6 @@
     (inert bool)
     (rem (list lp/LegacyNode))
     (rev-cids (list i64)))
-
   ;; Build a SelFrame for element node `nd` at pre-order id `did` under `par-id`.
   (def- sel-make-frame ((nd lp/LegacyNode) (did i64) (par-id i64)) -> SelFrame
     (let* ((raw-uid (lp/legacynode-dom-id nd))
@@ -1134,7 +1149,6 @@
            (inert (sel-is-inert-tag? tg0))
            (tg (fast-lo (sel-strip-inert tg0))))
       (make-selframe did uid tg (lp/legacynode-attrs nd) par-id inert (lp/legacynode-children nd) nil)))
-
   ;; O(1)-stack iterative pre-order builder staying 1:1 with legacy_parse pre-order dom-id numbering.
   (def- sel-build-loop ((stk (list SelFrame)) (nxt i64) (nodes (map i64 SelNode)) (d2u (map i64 i64))) -> SelDoc
     (let* ((fr (car stk))
@@ -1163,31 +1177,25 @@
             (sel-build-loop (cons fr1 rst) (fx+ nxt 1) nodes d2u)
             (sel-build-loop (cons (sel-make-frame c nxt (selframe-did fr)) (cons fr1 rst))
               (fx+ nxt 1) nodes d2u))))))
-
   ;; Build a normalized SelDoc (unique positive pre-order dom-id >= 1, never -1) from any LegacyDoc.
   (def seldoc-from-legacy ((doc lp/LegacyDoc)) -> SelDoc
     (sel-build-loop (list (sel-make-frame (lp/legacydoc-root doc) 1 0)) 2 (map) (map)))
-
   ;; Look up stable UID for normalized dom-id (returns 0 if absent).
   (def seldoc-uid-of ((sd SelDoc) (dom-id i64)) -> i64
     (get-or (seldoc-dom-to-uid sd) dom-id 0))
-
   (def- sel-sib-pos ((kids (list i64)) (nid i64) (idx i64) (found i64)) -> (pair i64 i64)
     (if (null kids)
       (cons found idx)
       (let ((k (car kids)))
         (sel-sib-pos (cdr kids) nid (fx+ idx 1) (if (fx= k nid) (fx+ idx 1) found)))))
-
   (def- sel-prev-sib ((kids (list i64)) (nid i64) (prev i64)) -> i64
     (cond
       ((null kids) 0)
       ((fx= (car kids) nid) prev)
       (t (sel-prev-sib (cdr kids) nid (car kids)))))
-
   (def- sel-attr-ci ((attrs (map str str)) (k str)) -> str
     (let ((v (get-or attrs k "")))
       (if (fx> (len v) 0) v (get-or attrs (fast-lo k) ""))))
-
   (def- sel-attr-cond-match? ((attrs (map str str)) (inner str)) -> bool
     (let* ((tr (trim inner)) (n (len tr)) (eq (_cu/find-char tr 0 n 61)))
       (cond
@@ -1200,7 +1208,6 @@
                 (rhs (parse-attr-rhs (sub tr (fx+ eq 1) n)))
                 (cm (at rhs 2)))
            (and (at rhs 0) (match-attr-op? (has attrs kn) (get-or attrs kn "") op has-op (at rhs 1) (or (fx= cm 1) (and (fx= cm 0) (ci-html-attr? kn))))))))))
-
   ;; Match one pseudo-class on SelNode with depth <= 4; budget/depth exhaustion fails closed even inside `:not()`.
   (def- sel-match-pseudo ((sd SelDoc) (sn SelNode) (pnm str) (arg str) (dep i64) (st0 i64)) -> (pair bool i64)
     (let* ((nid (selnode-dom-id sn)) (par (selnode-parent sn))
@@ -1229,14 +1236,13 @@
         ((equal pnm "hover") (cons (has (selnode-attrs sn) "__hover") (fx+ st0 1)))
         ((equal pnm "focus") (cons (has (selnode-attrs sn) "__focus") (fx+ st0 1)))
         ((equal pnm "not")
-         (if (or (fx= (len arg) 0) (fx>= dep 4)) (cons nil 257)
+         (if (or (fx>= dep 4) (not (v16-selector-valid? arg))) (cons nil 257)
            (let ((r (sel-match-list sd nid arg 0 (len arg) (fx+ dep 1) (fx+ st0 1))))
              (if (fx> (cdr r) 256) (cons nil (cdr r)) (cons (not (car r)) (cdr r))))))
         ((or (equal pnm "is") (equal pnm "where"))
          (if (or (fx= (len arg) 0) (fx>= dep 4)) (cons nil 257)
            (sel-match-list sd nid arg 0 (len arg) (fx+ dep 1) (fx+ st0 1))))
         (t (cons nil (fx+ st0 1))))))
-
   (def- sel-match-comp-go ((sd SelDoc) (sn SelNode) (s str) (i i64) (end i64) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((fx> st0 256) (cons nil st0))
@@ -1284,13 +1290,11 @@
               (if (and (fx> e i) (equal (selnode-tag sn) want))
                 (sel-match-comp-go sd sn s e end dep (fx+ st0 1))
                 (cons nil (fx+ st0 1))))))))))
-
   (def- sel-match-comp ((sd SelDoc) (nid i64) (comp str) (dep i64) (st0 i64)) -> (pair bool i64)
     (let ((sn (get-or (seldoc-nodes sd) nid nil)))
       (if (or (null sn) (selnode-inert sn) (fx= (len comp) 0))
         (cons nil (fx+ st0 1))
         (sel-match-comp-go sd sn comp 0 (len comp) dep st0))))
-
   (def- sel-match-anc ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((or (fx<= nid 0) (fx> st0 256)) (cons nil st0))
@@ -1299,14 +1303,12 @@
          (if (or (car r) (fx> (cdr r) 256)) r
            (let ((sn (get-or (seldoc-nodes sd) nid nil)))
              (if (null sn) (cons nil (cdr r)) (sel-match-anc sd (selnode-parent sn) toks dep (cdr r)))))))))
-
   (def- sel-match-prevs ((sd SelDoc) (sibs (list i64)) (cur i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((or (fx<= cur 0) (fx> st0 256)) (cons nil st0))
       (t
        (let ((r (sel-match-chain sd cur toks dep (fx+ st0 1))))
          (if (or (car r) (fx> (cdr r) 256)) r (sel-match-prevs sd sibs (sel-prev-sib sibs cur 0) toks dep (cdr r)))))))
-
   (def- sel-match-chain ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((null toks) (cons t st0))
@@ -1332,7 +1334,6 @@
                 ((fx= comb 3) (sel-match-chain sd (sel-prev-sib sibs nid 0) rest dep (fx+ (cdr r0) 1)))
                 ((fx= comb 4) (sel-match-prevs sd sibs (sel-prev-sib sibs nid 0) rest dep (fx+ (cdr r0) 1)))
                 (t (cons nil (cdr r0)))))))))))
-
   (def- sel-match-list ((sd SelDoc) (nid i64) (s str) (i i64) (end i64) (dep i64) (st0 i64)) -> (pair bool i64)
     (if (or (fx>= i end) (fx> st0 256))
       (cons nil st0)
@@ -1345,7 +1346,6 @@
           ((or (car r) (fx> (cdr r) 256)) r)
           ((fx< cm 0) r)
           (t (sel-match-list sd nid s (fx+ cm 1) end dep (cdr r)))))))
-
   ;; Match a CSS selector list against normalized dom-id in browser-local SelDoc (256-step budget, zero css_selector).
   (def sel-matches-selector? ((sd SelDoc) (dom-id i64) (sel str)) -> bool
     (let ((tr (trim sel)))
@@ -1353,7 +1353,6 @@
         nil
         (let ((r (sel-match-list sd dom-id tr 0 (len tr) 0 0)))
           (and (car r) (fx<= (cdr r) 256))))))
-
   ;; Match a comma-separated compound selector list inside :not()/:is()/:where() with shared step budget (fails closed on empty arm).
   (def- mc-list-go ((s str) (i i64) (end i64) (tg str) (id-v str) (cls str) (attrs (map str str))
                     (cidx i64) (ccnt i64) (dep i64) (st i64) (matched bool)) -> (pair bool i64)
@@ -1371,7 +1370,6 @@
               ((fx> st1 64) (cons nil st1))
               ((fx< cm 0) (cons m1 st1))
               (t (mc-list-go s (fx+ cm 1) end tg id-v cls attrs cidx ccnt dep st1 m1))))))))
-
   ;; Lightweight compound selector matcher threading a global step budget (<= 64) and nesting depth (<= 4)
   ;; so `:not(...)` never inverts budget or depth exhaustion into a false-positive match.
   (def- mc-go ((s str) (i i64) (end i64) (tg str) (id-v str) (cls str) (attrs (map str str))
@@ -1436,7 +1434,6 @@
               (if (and (fx> e i) (equal tg (fast-lo (unesc-ident (sub s i e)))))
                 (mc-go s e end tg id-v cls attrs cidx ccnt dep (fx+ st 1))
                 (cons nil (fx+ st 1))))))))))
-
   (def v16-match-compound-elem? ((sel str) (tg str) (id-v str) (cls str) (attrs (map str str)) (cidx i64) (ccnt i64)) -> bool
     (let ((tr (trim sel)))
       (if (or (fx= (len tr) 0) (fx> (len tr) 512))
