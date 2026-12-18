@@ -59,7 +59,7 @@ all: $(BUILD_DIR)/alien-serve-stripped
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/alien_serve_cuda.o: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/alien_serve_cuda.o: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh as_fsm.h | $(BUILD_DIR)
 	$(NVCC) $(NVCC_FLAGS) -c alien_serve_cuda.cu -o $@
 
 $(BUILD_DIR)/libalien_serve_cuda.a: $(BUILD_DIR)/alien_serve_cuda.o
@@ -84,7 +84,7 @@ $(HOST_BUILD_DIR):
 	mkdir -p $(HOST_BUILD_DIR)
 endif
 
-$(HOST_BUILD_DIR)/alien_serve_host_test: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh \
+$(HOST_BUILD_DIR)/alien_serve_host_test: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh as_fsm.h \
     $(MOCK_CUDA_HDRS) \
     ../../../tests/ml/alien_serve_host_test.cpp ../../../tests/ml/alien_serve_cudart_mock.cpp \
     ../../../tests/ml/alien_serve_sample_emul.cpp | $(HOST_BUILD_DIR)

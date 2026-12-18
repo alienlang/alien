@@ -322,11 +322,11 @@ extern "C" int as_test_verbatim_k_sample_rows(void) {
         ECHECK(bf16_to_ord(f32_to_bf16(1.0f)) < ord_pinf, "1 < +inf");
     }
 
-    /* 2. Verify exact Philox u==0.0 and u==1-2^-24 boundary seeds */
+    /* 2. Verify exact Philox open-interval (0, 1) min (2^-24) and max (1-2^-24) boundary seeds */
     const uint64_t kSeedU0 = 3043740ULL;
     const uint64_t kSeedUMax = 952512ULL;
     const int32_t kAbsPos = 7;
-    ECHECK(philox_uniform(kSeedU0, kAbsPos) == 0.0f, "Philox u==0 seed must produce exact 0.0f");
+    ECHECK(philox_uniform(kSeedU0, kAbsPos) == (1.0f / 16777216.0f), "Philox u==min seed must produce exact 2^-24");
     ECHECK(philox_uniform(kSeedUMax, kAbsPos) == (1.0f - 1.0f / 16777216.0f), "Philox u==max seed must produce 1-2^-24");
 
     /* 3. NaN must NOT steal top_k=2 slots or poison softmax Z */
@@ -417,27 +417,33 @@ extern "C" int as_test_verbatim_k_sample_rows(void) {
     }
 
     /* 8b. Exact boundary pins for top_k + top_p bisection (sum_exp, mass, v>=mid),
-     * intra-chunk tie budget, and exact cum==u / sm_chunk==u selection (philox_uniform == 0.5f). */
+     * intra-chunk tie budget, and tight 0.5 + 2^-24 midpoint selection (open-interval philox_uniform). */
     {
         const uint64_t kSeedHalf = 15053063ULL;
-        ECHECK(philox_uniform(kSeedHalf, 0) == 0.5f, "Philox exact 0.5f seed");
+        ECHECK(philox_uniform(kSeedHalf, 0) == (0.5f + 1.0f / 16777216.0f), "Philox 0.5+2^-24 midpoint seed");
         bool div = false;
 
-        /* Exact sm_chunk[b] == u (two chunks, each mass 1.0, kept_z=2.0, u=1.0 -> must pick chunk 0 tok 0, not chunk 1 tok 10) */
+        /* Tight boundary across chunks: two chunks of mass 1.0, kept_z=2.0:
+         * u=2^-23 selects chunk 0 (tok 0); u=1.0+2^-23 crosses chunk 0 and selects chunk 1 (tok 10). */
         {
             std::vector<__nv_bfloat16> row(512, __nv_bfloat16{0xFF80u});
             row[0] = f32_to_bf16(0.0f);
             row[10] = f32_to_bf16(0.0f);
-            int32_t tok = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedHalf, 0, &div);
-            ECHECK(!div && tok == 0, "exact sm_chunk[0]==u must select chunk 0");
+            int32_t tok_lo = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedU0, kAbsPos, &div);
+            ECHECK(!div && tok_lo == 0, "u<sm_chunk[0] must select chunk 0");
+            int32_t tok_hi = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedHalf, 0, &div);
+            ECHECK(!div && tok_hi == 10, "u=1.0+2^-23 must cross chunk 0 and select chunk 1");
         }
-        /* Exact cum == u inside same chunk (chunk=2: indices 0,1 both mass 1.0, kept_z=2.0, u=1.0 -> must pick tok 0, not tok 1) */
+        /* Tight boundary inside same chunk (chunk=2: indices 0,1 both mass 1.0, kept_z=2.0):
+         * u=2^-23 selects tok 0; u=1.0+2^-23 crosses tok 0 and selects tok 1. */
         {
             std::vector<__nv_bfloat16> row(1024, __nv_bfloat16{0xFF80u});
             row[0] = f32_to_bf16(0.0f);
             row[1] = f32_to_bf16(0.0f);
-            int32_t tok = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedHalf, 0, &div);
-            ECHECK(!div && tok == 0, "exact cum==u inside chunk must select tok 0");
+            int32_t tok_lo = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedU0, kAbsPos, &div);
+            ECHECK(!div && tok_lo == 0, "u<cum inside chunk must select tok 0");
+            int32_t tok_hi = run_k_sample_row(row, 1.0f, 1.0f, 0, kSeedHalf, 0, &div);
+            ECHECK(!div && tok_hi == 1, "u=1.0+2^-23 inside chunk must cross tok 0 and select tok 1");
         }
         /* Intra-chunk tie budget in final loop: V=1536 (chunk=3), chunk 0 holds [0,1,2].
          * row[0]=2.0, row[1]=2.0, row[2]=4.0; top_k=2 => topk_ord=ord(2.0), tie_budget=1 => keep {0, 2}, EXCLUDE 1!
