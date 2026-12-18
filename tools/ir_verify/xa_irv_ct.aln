@@ -1703,7 +1703,7 @@
 ;; pointers too (xcb-user-call), and the result is the fresh string region alone. A builder that may be unattributed
 ;; fails closed. Every other helper returns st and r unchanged.
 (def xcb-rt-consume ((c xai-cfg-map) st (name str) (args list) r (site str) (where str))
-  (if (not (equal name "rt_fbip_strbuf_to_str"))
+  (if (not (or (equal name "rt_fbip_strbuf_to_str") (equal name "rt_fbip_bytes_from_tvec")))
     (values c st r)
     (let* ((all (xct-base-ids (xct-arg args 0)))
            (ids (xav-list-fold (lambda ((acc list) (id str)) -> list (if (or (equal id "unk") (equal id "tcb")) acc (cons id acc))) nil all))
