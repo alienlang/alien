@@ -1776,13 +1776,20 @@
             (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 (xa-append-fast rev-s acc) chg)))
         (xa-be-x64-pack-nil-loop (cdr xs) min-k (xa-be-x64-pn-pro-state pro-st ins) lbl-m no-lbl-r11 (cons ins acc) chg)))))
 
+;; Zero-alloc precheck: true when `xs` has >= 2 consecutive `(142 5 off 7)` nil-slot stores.
+(def- xa-be-x64-has-nil-run2-p (xs) -> bool
+  (if (or (null xs) (null (cdr xs))) nil
+    (if (and (xa-be-x64-nil-store-p (car xs)) (xa-be-x64-nil-store-p (car (cdr xs)))) t
+      (xa-be-x64-has-nil-run2-p (cdr xs)))))
+
 ;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
 ;; whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
 (def xa-be-x64-pack-nil-runs (ir)
-  (let* ((lbl-m (xa-be-x64-pn-def-lbls ir (map)))
-         (no-lbl-r11 (not (xa-be-x64-any-lbl-reads-r11-p ir lbl-m t)))
-         (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 nil nil)))
-    (if (null r) ir r)))
+  (if (not (xa-be-x64-has-nil-run2-p ir)) ir
+    (let* ((lbl-m (xa-be-x64-pn-def-lbls ir (map)))
+           (no-lbl-r11 (not (xa-be-x64-any-lbl-reads-r11-p ir lbl-m t)))
+           (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 nil nil)))
+      (if (null r) ir r))))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 (def- xa-be-x64-zero-arg-trap-p (tgt)
@@ -1848,10 +1855,26 @@
          (xa-be-x64-dts-apply (cdr xs) redir (cons (list 7 (get redir (nth 1 ins))) acc)))
         (t (xa-be-x64-dts-apply (cdr xs) redir (cons ins acc)))))))
 
+;; Collect non-branch label references (`call`, `lea-rip`, `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`) only.
+(def- xa-be-x64-dts-addr-only (xs addr-m)
+  (if (null xs) addr-m
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 9) (fx= op 17) (fx= op 47)) (xa-be-x64-dts-addr-only (cdr xs) (put addr-m (nth 1 ins) t)))
+        ((or (fx= op 15) (fx= op 16) (fx= op 180)) (xa-be-x64-dts-addr-only (cdr xs) (put addr-m (nth 2 ins) t)))
+        (t (xa-be-x64-dts-addr-only (cdr xs) addr-m))))))
+
+;; Zero-alloc precheck: true when `xs` contains at least 2 `(75)` (`pause`) trap-stub terminators.
+(def- xa-be-x64-has2-pause-p (xs (cnt i64)) -> bool
+  (cond
+    ((fx>= cnt 2) t)
+    ((null xs) nil)
+    (t (xa-be-x64-has2-pause-p (cdr xs) (if (fx= (car (car xs)) 75) (fx+ cnt 1) cnt)))))
+
 ;; Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
 ;; before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
 (def xa-be-x64-dedup-trap-stubs (ir)
-  (if (null ir)
+  (if (or (null ir) (not (xa-be-x64-has2-pause-p ir 0)))
     ir
     (let* ((refs (xa-be-x64-dts-refs ir (map) (map)))
            (redir (xa-be-x64-dts-scan ir nil (car refs) (cdr refs) (map) (map))))
@@ -2019,7 +2042,7 @@
       (if (fx< (car ps) 2)
         (cons ir cmod)
         (let* ((has-jr (cdr ps))
-               (addr-m (car (xa-be-x64-dts-refs ir (map) (map))))
+               (addr-m (xa-be-x64-dts-addr-only ir (map)))
                (ct (xa-be-x64-se-count ir nil has-jr allow-jmp-p addr-m (map) (map) nil)))
           (if (not (nth 2 ct))
             (cons ir cmod)

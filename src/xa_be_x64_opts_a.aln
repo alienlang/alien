@@ -1802,16 +1802,35 @@
         (xa-be-x64-fcmp-br-opt r1 (cons i0 acc))))))
 
 ;; Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
+;; Single-pass zero-alloc prescan fusing `xs-scalar-ir-p` (bits 4=scalar-xmm, 8=wide-simd) and `xs-post-mask` (bits 1=fcmp-br, 2=dep-break).
+(def- xa-be-x64-xs-prescan (xs (m i64) check-scalar-p) -> i64
+  (if (null xs) m
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
+           (m1 (if (and (fx= (fxand m 1) 0) (fx= op 5) (equal (nth 1 ins) "b")
+                        (pairp r1) (fx= (car (car r1)) 5) (equal (nth 1 (car r1)) "e"))
+                 (fxor m 1) m))
+           (m2 (if (and (fx= (fxand m1 2) 0) (or (fx= op 92) (fx= op 90) (fx= op 116) (fx= op 117)))
+                 (fxor m1 2) m1))
+           (m3 (if (or (not check-scalar-p) (not (fx= (fxand m2 8) 0))) m2
+                 (case (xa-be-x64-xs-class op)
+                   (3 (fxor m2 8))
+                   (1 (fxor m2 4))
+                   (else m2)))))
+      (xa-be-x64-xs-prescan r1 m3 check-scalar-p))))
+
 ;; store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
 ;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
 ;; low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 (def xa-be-x64-xs-peep (ir fr has-fp-get-p safe-slot-min)
   (if (null ir) ir
-    (let* ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil))) ir
+    (let* ((chk-sc (not (xa-be-x64-fr-has-simd fr)))
+           (pre (xa-be-x64-xs-prescan ir 0 chk-sc))
+           (run-sc (and chk-sc (fx= (fxand pre 12) 4)))
+           (s1 (if (not run-sc) ir
                  (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr)) ir
                             (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
                    (xa-be-x64-xs-bwd (reverse f) 65535 nil nil))))
-           (pm (xa-be-x64-xs-post-mask s1 0))
+           (pm (if run-sc (xa-be-x64-xs-post-mask s1 0) (fxand pre 3)))
            (s2 (if (fx= (fxand pm 1) 0) s1 (xa-be-x64-fcmp-br-opt s1 nil))))
       (if (fx= (fxand pm 2) 0) s2 (xa-be-x64-xs-dep-break s2 nil nil)))))
 
