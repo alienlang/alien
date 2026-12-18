@@ -1836,7 +1836,8 @@
                           cfg eos-set k k2 z-streak n-max greedy props props (cdr rv)
                           acc n seen 0 accepted (fx+ drafted k2) (fx+ rounds 1)))))))
 
-  ;; One plain (committed) target step for pending; frees draft sequence once its context is full.
+  ;; One plain (committed) target step for pending; frees the draft sequence once its context is full
+  ;; or the backoff skip outlasts the remaining budget.
   (def- spec-plain-step! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
                           (svh (? sf/SpecVerifyHandle)) (cfg samp/SamplingConfig) (eos-set (map i64 bool))
                           (k i64) (kcur i64) (z-streak i64) (skip i64) (n-max i64) (greedy bool)
@@ -1849,7 +1850,9 @@
         (let ((pt (spec-pick (car (cdr (cdr rt))) cfg seen)))
           (if (not (ok-p pt))
             (spec-fail-run d-eng d-sid (car (cdr rt)) t-sid svh (str (cdr pt)) acc accepted drafted rounds)
-            (let* ((d-can (and (fx>= d-sid 0) (fx< (fx+ (kp/pager-seq-len (inferengine-pager d-eng) d-sid) (length d-feed)) (ctx-limit d-eng))))
+            ;; Drop the draft once the backoff outlasts the budget, so d-feed never grows across a disabled draft.
+            (let* ((d-can (and (fx>= d-sid 0) (fx< (fx+ n (fx+ skip 2)) n-max)
+                               (fx< (fx+ (kp/pager-seq-len (inferengine-pager d-eng) d-sid) (length d-feed)) (ctx-limit d-eng))))
                    (d-eng2 (if (or (fx< d-sid 0) d-can) d-eng (eng-with-pager d-eng (kp/pager-free-seq (inferengine-pager d-eng) d-sid))))
                    (d-feed2 (if d-can (list-append d-feed (list (cdr pt))) nil)))
               (spec-emit d-eng2 (if d-can d-sid -1) (car (cdr rt)) t-sid svh cfg eos-set k kcur z-streak skip n-max greedy (cdr pt)
@@ -1917,10 +1920,19 @@
                      (let* ((g (if (null props) (fx* k-eff 2) (fx+ a 1)))
                             (k-next (if (fx< g k) g k))
                             (z2 (if (fx= a 0) (fx+ z-streak 1) 0))
-                            (sk2 (cond ((fx< z2 2) 0) ((fx= z2 2) 2) ((fx= z2 3) 4) (t 8))))
+                            (sk2 (spec-backoff-skip z2 (fx+ accepted a) drafted n-max)))
                        (spec-round! (cdr rdc) d-sid (cdr rtc) t-sid svh cfg eos-set k k-next z2 sk2
                                     n-max greedy tok (if (null props) (list (last-i64 all-props) tok) (list tok))
                                     acc2 n2 (seen-inc seen tok) (fx+ accepted a) drafted rounds))))))))))))
+
+  ;; Plain-step backoff after z consecutive zero-accept rounds, mirroring rt_ls_backoff_skip in
+  ;; ext/ml/rt_cpu_fused_ops.h: a cumulative accept rate below 1/4 skips 16 steps, then stops drafting.
+  (def- spec-backoff-skip ((z i64) (accepted i64) (drafted i64) (n-max i64)) -> i64
+    (cond ((fx< z 2) 0)
+          ((fx< (fx* accepted 4) drafted) (if (fx= z 2) 16 n-max))
+          ((fx= z 2) 2)
+          ((fx= z 3) 4)
+          (t 8)))
 
   ;; Reclaims live run-local sequences and verify descriptors and returns counters.
   (def- spec-finalize ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64) (svh (? sf/SpecVerifyHandle))
