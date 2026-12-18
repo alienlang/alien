@@ -113,23 +113,116 @@
       ((ident-cont-p (at s i)) (ident-simple-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; Keywords PostgreSQL, SQLite or sql reserve as identifiers; an unquoted one (a column named to, left, with,
-  ;; if or raise) breaks the rendered statement in an external database, so these are always quoted.
-  (def- sql-reserved-words () -> str
-    (cat "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by"
-         "|having|distinct|all|union|exists|between|like|is|into|alter|begin|commit|rollback|insert|update|delete"
-         "|create|drop|check|user|primary|key|values|and|or|not|null|true|false|intersect|except|inner|left|right"
-         "|full|outer|cross|natural|using|escape|when|then|else|unique|references|foreign|constraint|with|cast"
-         "|collate|glob|isnull|notnull|analyse|analyze|any|array|asymmetric|both|column|current_catalog"
-         "|current_date|current_role|current_time|current_timestamp|current_user|deferrable|do|fetch|for|grant"
-         "|initially|lateral|leading|localtime|localtimestamp|only|placing|returning|session_user|some|symmetric"
-         "|system_user|to|trailing|variadic|window|authorization|binary|collation|concurrently|current_schema"
-         "|freeze|ilike|overlaps|similar|tablesample|verbose|add|autoincrement|filter|indexed|nothing|over"
-         "|transaction|if|raise|"))
-
-  ;; True when a simple lowercase identifier collides with a reserved SQL keyword of any target dialect.
-  (def- sql-reserved-p ((low str)) -> bool
-    (fx>= (string-find (sql-reserved-words) (cat "|" low "|") 0) 0))
+  ;; O(1) length/first-byte jump-table lookup for PostgreSQL and SQLite reserved keywords.
+  (def- sql-reserved-p ((s str) (n i64) (b0 i64)) -> bool
+    (case n
+      (2 (case b0
+        (97 (equal s "as"))
+        (98 (equal s "by"))
+        (100 (equal s "do"))
+        (105 (case s (("if" "in" "is") t) (else nil)))
+        (111 (case s (("on" "or") t) (else nil)))
+        (116 (equal s "to"))
+        (else nil)))
+      (3 (case b0
+        (97 (case s (("add" "all" "and" "any" "asc") t) (else nil)))
+        (101 (equal s "end"))
+        (102 (equal s "for"))
+        (107 (equal s "key"))
+        (110 (equal s "not"))
+        (115 (equal s "set"))
+        (else nil)))
+      (4 (case b0
+        (98 (equal s "both"))
+        (99 (case s (("case" "cast") t) (else nil)))
+        (100 (case s (("desc" "drop") t) (else nil)))
+        (101 (equal s "else"))
+        (102 (case s (("from" "full") t) (else nil)))
+        (103 (equal s "glob"))
+        (105 (equal s "into"))
+        (106 (equal s "join"))
+        (108 (case s (("left" "like") t) (else nil)))
+        (110 (equal s "null"))
+        (111 (case s (("only" "over") t) (else nil)))
+        (115 (equal s "some"))
+        (116 (case s (("then" "true") t) (else nil)))
+        (117 (equal s "user"))
+        (119 (case s (("when" "with") t) (else nil)))
+        (else nil)))
+      (5 (case b0
+        (97 (case s (("alter" "array") t) (else nil)))
+        (98 (equal s "begin"))
+        (99 (case s (("check" "cross") t) (else nil)))
+        (102 (case s (("false" "fetch") t) (else nil)))
+        (103 (case s (("grant" "group") t) (else nil)))
+        (105 (case s (("ilike" "index" "inner") t) (else nil)))
+        (108 (equal s "limit"))
+        (111 (case s (("order" "outer") t) (else nil)))
+        (114 (case s (("raise" "right") t) (else nil)))
+        (116 (equal s "table"))
+        (117 (case s (("union" "using") t) (else nil)))
+        (119 (equal s "where"))
+        (else nil)))
+      (6 (case b0
+        (98 (equal s "binary"))
+        (99 (case s (("column" "commit" "create") t) (else nil)))
+        (100 (equal s "delete"))
+        (101 (case s (("escape" "except" "exists") t) (else nil)))
+        (102 (case s (("filter" "freeze") t) (else nil)))
+        (104 (equal s "having"))
+        (105 (case s (("insert" "isnull") t) (else nil)))
+        (111 (equal s "offset"))
+        (115 (equal s "select"))
+        (117 (case s (("unique" "update") t) (else nil)))
+        (118 (equal s "values"))
+        (119 (equal s "window"))
+        (else nil)))
+      (7 (case b0
+        (97 (case s (("analyse" "analyze") t) (else nil)))
+        (98 (equal s "between"))
+        (99 (equal s "collate"))
+        (100 (equal s "default"))
+        (102 (equal s "foreign"))
+        (105 (equal s "indexed"))
+        (108 (case s (("lateral" "leading") t) (else nil)))
+        (110 (case s (("natural" "nothing" "notnull") t) (else nil)))
+        (112 (case s (("placing" "primary") t) (else nil)))
+        (115 (equal s "similar"))
+        (118 (equal s "verbose"))
+        (else nil)))
+      (8 (case b0
+        (100 (equal s "distinct"))
+        (111 (equal s "overlaps"))
+        (114 (equal s "rollback"))
+        (116 (equal s "trailing"))
+        (118 (equal s "variadic"))
+        (else nil)))
+      (9 (case b0
+        (99 (equal s "collation"))
+        (105 (case s (("initially" "intersect") t) (else nil)))
+        (108 (equal s "localtime"))
+        (114 (equal s "returning"))
+        (115 (equal s "symmetric"))
+        (else nil)))
+      (10 (case b0
+        (97 (equal s "asymmetric"))
+        (99 (equal s "constraint"))
+        (100 (equal s "deferrable"))
+        (114 (equal s "references"))
+        (else nil)))
+      (11 (case b0
+        (115 (equal s "system_user"))
+        (116 (case s (("tablesample" "transaction") t) (else nil)))
+        (else nil)))
+      (12 (case b0
+        (99 (case s (("concurrently" "current_date" "current_role" "current_time" "current_user") t) (else nil)))
+        (115 (equal s "session_user"))
+        (else nil)))
+      (13 (case s (("authorization" "autoincrement") t) (else nil)))
+      (14 (case s (("current_schema" "localtimestamp") t) (else nil)))
+      (15 (equal s "current_catalog"))
+      (17 (equal s "current_timestamp"))
+      (else nil)))
 
   ;; Double every embedded quote byte q (34 for an identifier, 39 for a string literal) inside s.
   (def- escape-quote-loop ((s str) (i i64) (n i64) (q i64) (acc (list str))) -> str
@@ -154,7 +247,8 @@
         ((not (no-ctrl-bytes-p raw 0 n)) (sql-err "SQL identifier contains control byte"))
         ((and (ident-start-p (at raw 0))
               (ident-simple-loop raw 1 n)
-              (not (sql-reserved-p (string-downcase raw))))
+              (let ((low (string-downcase raw)))
+                (not (sql-reserved-p low n (at low 0)))))
          (res/Ok raw))
         (t (res/Ok (cat "\"" (escape-quote-loop raw 0 n 34 nil) "\""))))))
 
@@ -460,14 +554,24 @@
                       (sql-err "malformed CHECK expression AST")))
                   (sql-err "malformed CHECK expression AST"))))))))))
 
-  ;; Render all column definitions of a table into comma-separated DDL lines.
-  (def- render-cols-ddl ((d SqlDialect) (pk-col str) (cs (list dbt/ColDef)) (acc (list str)))
+  ;; Render all column definitions of a table into DDL lines, rejecting duplicate names and missing PK columns.
+  (def- render-cols-ddl ((d SqlDialect) (pk-col str) (cs (list dbt/ColDef))
+                         (seen (map str bool)) (pk-hit bool) (acc (list str)))
       -> (res/Result (list str) dbt/DbErr)
     (if (null cs)
-      (res/Ok (reverse acc))
-      (match (render-col-ddl d pk-col (car cs))
-        ((res/Err e) (dbt/db-err e ""))
-        ((res/Ok line) (render-cols-ddl d pk-col (cdr cs) (cons line acc))))))
+      (if (and (fx> (len pk-col) 0) (not pk-hit))
+        (sql-err (cat "primary key column not found in schema: " pk-col))
+        (res/Ok (reverse acc)))
+      (let* ((c (car cs))
+             (nm (dbt/coldef-name c))
+             (lo (string-downcase nm)))
+        (if (map-has seen lo)
+          (sql-err (cat "duplicate column name in schema: " nm))
+          (match (render-col-ddl d pk-col c)
+            ((res/Err e) (dbt/db-err e ""))
+            ((res/Ok line)
+             (render-cols-ddl d pk-col (cdr cs) (map-put seen lo t)
+                              (or pk-hit (equal nm pk-col)) (cons line acc))))))))
 
   ;; Render CREATE INDEX statements for all declared secondary indexes.
   (def- render-idxs-ddl ((d SqlDialect) (tname-q str) (ixs (list dbt/IndexDef)) (acc (list str)))
@@ -490,21 +594,23 @@
 
   ;; Render a TableSchema into dialect-specific CREATE TABLE and CREATE INDEX DDL statements.
   (def db-render-ddl ((d SqlDialect) (sc dbt/TableSchema)) -> (res/Result str dbt/DbErr)
-    (match (format-comment (cat "table " (dbt/tableschema-name sc) " v" (str (dbt/tableschema-version sc))))
-      ((res/Err e) (dbt/db-err e ""))
-      ((res/Ok hdr)
-       (match (sql-quote-ident (dbt/tableschema-name sc))
-         ((res/Err e) (dbt/db-err e ""))
-         ((res/Ok tname-q)
-          (match (render-cols-ddl d (dbt/tableschema-pk-col sc) (dbt/tableschema-cols sc) nil)
-            ((res/Err e) (dbt/db-err e ""))
-            ((res/Ok col-lines)
-             (match (render-idxs-ddl d tname-q (dbt/tableschema-indexes sc) nil)
-               ((res/Err e) (dbt/db-err e ""))
-               ((res/Ok idx-lines)
-                (let* ((ct (cat hdr "CREATE TABLE " tname-q " (\n" (string-join col-lines ",\n") "\n);"))
-                       (all (if (null idx-lines) ct (cat ct "\n" (string-join idx-lines "\n")))))
-                  (res/Ok all)))))))))))
+    (if (null (dbt/tableschema-cols sc))
+      (sql-err "table schema has no columns")
+      (match (format-comment (cat "table " (dbt/tableschema-name sc) " v" (str (dbt/tableschema-version sc))))
+        ((res/Err e) (dbt/db-err e ""))
+        ((res/Ok hdr)
+         (match (sql-quote-ident (dbt/tableschema-name sc))
+           ((res/Err e) (dbt/db-err e ""))
+           ((res/Ok tname-q)
+            (match (render-cols-ddl d (dbt/tableschema-pk-col sc) (dbt/tableschema-cols sc) (make-map) nil nil)
+              ((res/Err e) (dbt/db-err e ""))
+              ((res/Ok col-lines)
+               (match (render-idxs-ddl d tname-q (dbt/tableschema-indexes sc) nil)
+                 ((res/Err e) (dbt/db-err e ""))
+                 ((res/Ok idx-lines)
+                  (let* ((ct (cat hdr "CREATE TABLE " tname-q " (\n" (string-join col-lines ",\n") "\n);"))
+                         (all (if (null idx-lines) ct (cat ct "\n" (string-join idx-lines "\n")))))
+                    (res/Ok all))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Parameterized SQL Query Renderer & EXPLAIN Renderer
