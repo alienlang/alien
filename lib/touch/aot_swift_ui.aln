@@ -2,127 +2,16 @@
 ;;; bounded default-deny image/asset loader, and declarative 13-kind View renderer
 ;;; emitter for Backend #5.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_swift_ui
   (import touch.aot_native_features :as nf)
   (import touch.aot_swift_views :as swv)
   (import touch.aot_swift_ui_min :as swm)
   (export emit-swift-ui emit-swift-ui-for emit-swift-ui-with)
-
   ;; Emit SwiftUI imports, native slot protocol, receipts, and row view identity.
-  (def- swift-ui-types ((app-name str)) -> str
-    (cat "
-#if canImport(SwiftUI)
-import SwiftUI
-import Observation
-#if canImport(Foundation)
-import Foundation
-#endif
-#if canImport(UIKit)
-import UIKit
-#endif
-#if canImport(ImageIO) && canImport(CoreGraphics)
-import ImageIO
-import CoreGraphics
-#endif
-
-@MainActor
-public protocol " app-name "NativeViewSlot {
-  associatedtype Body: View
-  @ViewBuilder func makeNativeView(kind: Swift.String, config: Swift.String,
-                                   wireId: Swift.UInt32,
-                                   emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> Body
-}
-
-public struct " app-name "DefaultNativeSlot: " app-name "NativeViewSlot {
-  public init() {}
-  public func makeNativeView(kind: Swift.String, config: Swift.String,
-                             wireId: Swift.UInt32,
-                             emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> some View {
-    Color.clear.accessibilityIdentifier(\"native:\" + kind)
-  }
-}
-
-public struct " app-name "EffectReceipt: Swift.Sendable, Swift.Hashable {
-  public let storeInstanceId: Swift.UInt64
-  public let receiptGen: Swift.UInt64
-  public let codeEpoch: Swift.UInt32
-  public let effectId: Swift.UInt32
-  public let completionKind: Swift.UInt8
-}
-
-public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
-  public let mountEpoch: Swift.UInt64
-  public let listId: Swift.UInt32
-  public let rowIndex: Swift.UInt32
-  public init(mountEpoch: Swift.UInt64, listId: Swift.UInt32, rowIndex: Swift.UInt32) {
-    self.mountEpoch = mountEpoch; self.listId = listId; self.rowIndex = rowIndex
-  }
-}
-"))
-
-  ;; Emit snapshot-owned thread-safe lazy AMST memo and RevisionSnapshot struct for full SwiftUI Store.
-  (def- swift-ui-store-snap ((app-name str)) -> str
-    (cat "
-@MainActor
-public final class " app-name "Store: Observation.Observable {
-  fileprivate final class _AmstMemo: @unchecked Sendable {
-    private let mtx: UnsafeMutablePointer<pthread_mutex_t>
-    private var cached: [Swift.UInt8]?
-    private var compute: (@Sendable () -> [Swift.UInt8])?
-    init(_ compute: @escaping @Sendable () -> [Swift.UInt8]) {
-      self.mtx = .allocate(capacity: 1); self.mtx.initialize(to: pthread_mutex_t())
-      pthread_mutex_init(self.mtx, nil); self.cached = nil; self.compute = compute
-    }
-    init(bytes: [Swift.UInt8]) {
-      self.mtx = .allocate(capacity: 1); self.mtx.initialize(to: pthread_mutex_t())
-      pthread_mutex_init(self.mtx, nil); self.cached = bytes; self.compute = nil
-    }
-    deinit { pthread_mutex_destroy(mtx); mtx.deinitialize(count: 1); mtx.deallocate() }
-    func get() -> [Swift.UInt8] {
-      pthread_mutex_lock(mtx); defer { pthread_mutex_unlock(mtx) }
-      if let c = cached { return c }
-      let b = compute?() ?? []
-      cached = b; compute = nil
-      return b
-    }
-  }
-
-  public struct RevisionSnapshot: @unchecked Sendable {
-    public let revision: Swift.UInt64
-    public let mountEpoch: Swift.UInt64
-    public let viewEpoch: Swift.UInt32
-    public let codeEpoch: Swift.UInt32
-    public let modalReopenTick: Swift.UInt64
-    public let mainRoot: " app-name "Runtime.WireTree?
-    public let screens: [" app-name "Runtime.WireScreen]
-    fileprivate let amstMemo: _AmstMemo
-    public var stateAmst: [Swift.UInt8] { amstMemo.get() }
-    public let pendingEffects: [" app-name "Runtime.IssuedEffect]
-    public init(revision: Swift.UInt64, mountEpoch: Swift.UInt64, viewEpoch: Swift.UInt32,
-                codeEpoch: Swift.UInt32, modalReopenTick: Swift.UInt64,
-                mainRoot: " app-name "Runtime.WireTree?, screens: [" app-name "Runtime.WireScreen],
-                stateAmst: [Swift.UInt8], pendingEffects: [" app-name "Runtime.IssuedEffect]) {
-      self.revision = revision; self.mountEpoch = mountEpoch; self.viewEpoch = viewEpoch
-      self.codeEpoch = codeEpoch; self.modalReopenTick = modalReopenTick
-      self.mainRoot = mainRoot; self.screens = screens
-      self.amstMemo = _AmstMemo(bytes: stateAmst); self.pendingEffects = pendingEffects
-    }
-    fileprivate init(revision: Swift.UInt64, mountEpoch: Swift.UInt64, viewEpoch: Swift.UInt32,
-                     codeEpoch: Swift.UInt32, modalReopenTick: Swift.UInt64,
-                     mainRoot: " app-name "Runtime.WireTree?, screens: [" app-name "Runtime.WireScreen],
-                     amstMemo: _AmstMemo, pendingEffects: [" app-name "Runtime.IssuedEffect]) {
-      self.revision = revision; self.mountEpoch = mountEpoch; self.viewEpoch = viewEpoch
-      self.codeEpoch = codeEpoch; self.modalReopenTick = modalReopenTick
-      self.mainRoot = mainRoot; self.screens = screens
-      self.amstMemo = amstMemo; self.pendingEffects = pendingEffects
-    }
-  }
-"))
-
+  (def- swift-ui-types ((app-name str)) -> str (swm/emit-swift-shared-types app-name t))
   ;; Emit @MainActor Observable Store with RevisionSnapshot, row binding continuity, and receipts.
   (def- swift-ui-store ((app-name str)) -> str
-    (cat (swift-ui-store-snap app-name) "
+    (cat (swm/emit-swift-store-snap app-name) "
 
   fileprivate struct BindKey: Swift.Hashable {
     let wireId: Swift.UInt32
@@ -216,7 +105,6 @@ public final class " app-name "Store: Observation.Observable {
   fileprivate var activeGestures: [GestureKey: ActiveGesture] = [:]
   fileprivate var cancellingGestures = false
 "))
-
   ;; Emit Store scroll/routing state fields, observation registrar, and initializers.
   (def- swift-ui-store-fields ((app-name str)) -> str
     (cat "  fileprivate var scrollSeqByList: [Swift.UInt32: Swift.UInt32] = [:]
@@ -258,56 +146,10 @@ public final class " app-name "Store: Observation.Observable {
   fileprivate weak var hostWindow: UIWindow? = nil
   #endif
 "))
-
   ;; Emit Store Observation registrar, fail-closed feature validator, and init.
   (def- swift-ui-store-init ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((vm (nf/mirfeatures-vnode-mask mf))
-          (ff (nf/mf-feature-flags mf))
-          (gm (nf/mf-gesture-mask mf)))
-      (cat "  fileprivate var _snapshot: RevisionSnapshot
-  nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
-  nonisolated public static let supportedFeatureFlags: Swift.UInt32 = " (str ff) "
-  nonisolated public static let supportedGestureMask: Swift.UInt32 = " (str gm) "
-
-  nonisolated fileprivate static func validateSupportedVNode(_ vn: " app-name "Runtime.AlienVNode) throws {
-    let k = Swift.UInt32(vn.kind)
-    guard k <= 12 && ((supportedVNodeMask >> k) & 1) != 0 else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
-    if (vn.kind == 1 || vn.kind == 2) && (vn.style.layoutFlags & 3) != 0 && (supportedFeatureFlags & 2) == 0 {
-      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-    }
-    if vn.jumpSeq != 0 && (supportedFeatureFlags & 512) == 0 {
-      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-    }
-    for b in vn.binds {
-      let ek = Swift.UInt32(b.evKind)
-      if (ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && ((supportedGestureMask >> ek) & 1) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-      if vn.kind == 5 && (ek == 3 || ek == 17) && (supportedFeatureFlags & 8) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-      if ek == 12 && (supportedFeatureFlags & 16) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-    }
-    for p in vn.props {
-      let pid = p.propId
-      if (pid == 1 || pid == 5 || pid == 6 || pid == 12) && (supportedFeatureFlags & 32) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-      if (pid == 8 || pid == 23 || pid == 24 || pid == 25 || pid == 26) && (supportedFeatureFlags & 64) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-      if (pid == 22 || pid == 103 || pid == 104 || pid == 105) && (supportedFeatureFlags & 128) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-      if pid == 21 && vn.kind <= 3 && !p.isStr && (p.i32Val == 1 || p.i32Val == 2) && (supportedFeatureFlags & 256) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
-      }
-    }
-    for ch in vn.children { if case .vnodeVal(let cv) = ch { try validateSupportedVNode(cv) } }
-  }
-
+    (cat "  fileprivate var _snapshot: RevisionSnapshot\n" (swm/emit-swift-validate-vnode app-name mf)
+         "
   nonisolated fileprivate static func validateSupportedTree(_ vt: " app-name "Runtime.ValidatedViewTree) throws {
     if !vt.screens.isEmpty && (supportedFeatureFlags & 1) == 0 {
       throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
@@ -355,8 +197,7 @@ public final class " app-name "Store: Observation.Observable {
   }
   #endif
 }
-")))
-
+"))
   ;; Emit Store host-window binding and viewport/inset management (window-scoped keyboardLayoutGuide is sole keyboard authority).
   (def- swift-ui-store-vp ((app-name str)) -> str
     (cat "
@@ -441,7 +282,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit row mount lifecycle and UI event dispatchers on Store.
   (def- swift-ui-store-dispatch ((app-name str)) -> str
     (cat "
@@ -581,7 +421,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit LazyList scroll mount and jump tracking helpers on Store.
   (def- swift-ui-store-scroll ((app-name str)) -> str
     (cat "
@@ -701,7 +540,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit ScrollView mount and jump tracking helpers on Store.
   (def- swift-ui-store-scroll-sv ((app-name str)) -> str
     (cat "
@@ -821,7 +659,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit O(1) committed wire lookup, scroll mount generation, row sampling, and scroll observation dispatchers on Store.
   (def- swift-ui-store-scroll-b ((app-name str)) -> str
     (cat "
@@ -971,7 +808,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit UI event dispatchers (tap, toggle, text, refresh, native, nav-pop, timer) on Store.
   (def- swift-ui-store-dispatch-b ((app-name str)) -> str
     (cat "
@@ -1090,7 +926,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit gesture, refresh, native, navigation, and timer dispatchers on Store.
   (def- swift-ui-store-dispatch-c ((app-name str)) -> str
     (cat "
@@ -1196,7 +1031,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit Store effect completion, migration, FIFO drain, and snapshot publication.
   (def- swift-ui-store-b ((app-name str)) -> str
     (cat "
@@ -1271,7 +1105,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit FIFO Store event enqueue and single-turn drain loop.
   (def- swift-ui-store-drain ((app-name str)) -> str
     (cat "
@@ -1385,7 +1218,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit AMEV encoding, applyRecords, wire info collection, and snapshot publisher on Store.
   (def- swift-ui-store-pub ((app-name str)) -> str
     (cat "
@@ -1533,7 +1365,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit non-recursive active-gesture auto-cancellation on route loss or disable.
   (def- swift-ui-store-gest ((app-name str)) -> str
     (cat "
@@ -1584,7 +1415,6 @@ extension " app-name "Store {
   }
 }
 "))
-
   ;; Emit reusable opt-in SwiftUI directional slide-in pane host (tab-bar order + reduced motion + RTL).
   (def- swift-ui-slide-pane ((app-name str)) -> str
     (cat "
@@ -1655,7 +1485,6 @@ fileprivate struct " app-name "SlidePaneHost<Content: View>: View {
 }
 #endif
 "))
-
   ;; Emit default-deny SwiftUI ImagePolicy and ImageLoader slot/cache state.
   (def- swift-ui-image-policy ((app-name str)) -> str
     (cat "
@@ -1723,7 +1552,6 @@ public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
   #if canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
   deinit { session.finishTasksAndInvalidate() }
 "))
-
   ;; Emit aggregate-budgeted SwiftUI ImageLoader acquire/decode/cache methods.
   (def- swift-ui-image-loader ((app-name str)) -> str
     (cat "  private func acquireSlot() async {
@@ -1838,38 +1666,22 @@ public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
   #endif
 }
 "))
-
   ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf with explicit noop admission.
   (def emit-swift-ui-with ((app-name str) (mf nf/MirFeatures) (allow-noop bool)) -> str
-    (if (and allow-noop (nf/mf-can-noop-fast? mf))
-      (swm/emit-swift-noop-ui app-name mf)
-      (let ((has-img (nf/mf-has-vnode? mf 7))
-            (has-slide (nf/mf-has-slide-pane? mf)))
+    (if (and allow-noop (nf/mf-can-noop-fast? mf)) (swm/emit-swift-noop-ui app-name mf)
+      (let ((has-img (nf/mf-has-vnode? mf 7)) (has-slide (nf/mf-has-slide-pane? mf)))
         (bytes-concat
-         (list (swift-ui-types app-name)
-               (swift-ui-store app-name)
-               (swift-ui-store-fields app-name)
-               (swift-ui-store-init app-name mf)
-               (swift-ui-store-vp app-name)
-               (swift-ui-store-dispatch app-name)
+         (list (swift-ui-types app-name) (swift-ui-store app-name)
+               (swift-ui-store-fields app-name) (swift-ui-store-init app-name mf)
+               (swift-ui-store-vp app-name) (swift-ui-store-dispatch app-name)
                (if (nf/mf-has-vnode? mf 9) (swift-ui-store-scroll app-name) "")
-               (if (nf/mf-has-vnode? mf 8) (swift-ui-store-scroll-sv app-name) "")
-               (swift-ui-store-scroll-b app-name)
-               (swift-ui-store-dispatch-b app-name)
-               (swift-ui-store-dispatch-c app-name)
-               (swift-ui-store-b app-name)
-               (swift-ui-store-drain app-name)
-               (swift-ui-store-pub app-name)
-               (swift-ui-store-gest app-name)
-               (if has-img (swift-ui-image-policy app-name) "")
-               (if has-img (swift-ui-image-loader app-name) "")
-               (swv/emit-swift-views-for app-name mf)
-               (if has-slide (swift-ui-slide-pane app-name) ""))))))
-
+               (if (nf/mf-has-vnode? mf 8) (swift-ui-store-scroll-sv app-name) "") (swift-ui-store-scroll-b app-name)
+               (swift-ui-store-dispatch-b app-name) (swift-ui-store-dispatch-c app-name)
+               (swift-ui-store-b app-name) (swift-ui-store-drain app-name)
+               (swift-ui-store-pub app-name) (swift-ui-store-gest app-name)
+               (if has-img (swift-ui-image-policy app-name) "") (if has-img (swift-ui-image-loader app-name) "")
+               (swv/emit-swift-views-for app-name mf) (if has-slide (swift-ui-slide-pane app-name) ""))))))
   ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf (allowing noop fast path).
-  (def emit-swift-ui-for ((app-name str) (mf nf/MirFeatures)) -> str
-    (emit-swift-ui-with app-name mf t))
-
+  (def emit-swift-ui-for ((app-name str) (mf nf/MirFeatures)) -> str (emit-swift-ui-with app-name mf t))
   ;; Emit the SwiftUI store and 13-kind View renderer for app-name.
-  (def emit-swift-ui ((app-name str)) -> str
-    (emit-swift-ui-for app-name (nf/mf-all-features))))
+  (def emit-swift-ui ((app-name str)) -> str (emit-swift-ui-for app-name (nf/mf-all-features))))

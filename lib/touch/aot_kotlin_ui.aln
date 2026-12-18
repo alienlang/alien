@@ -2,36 +2,25 @@
 ;;; StateHolder/ViewModel, issuer-bound effect receipts, 2-commit fail-closed
 ;;; lazy-row binding refresh, and async bounded default-deny static image loader.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_kotlin_ui
   (import touch.aot_native_features :as nf)
   (import touch.aot_kotlin_compose :as kuc)
   (import touch.aot_kotlin_ui_min :as kum)
   (export emit-kotlin-ui emit-kotlin-ui-for)
-
   ;; Emit package header and explicit non-wildcard Android/Foundation Jetpack Compose imports tailored to mf.
   (def- kt-ui-imports-a ((pkg str) (mf nf/MirFeatures)) -> str
-    (let* ((has-pres (nf/mirfeatures-has-present mf))
-           (has-sheet (nf/mf-has-pres-kind? mf 2))
-           (has-alert (nf/mf-has-pres-kind? mf 3))
-           (has-nav (nf/mf-has-pres-kind? mf 1))
-           (has-slide (nf/mf-has-slide-pane? mf))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-btn (nf/mf-has-vnode? mf 5))
-           (has-tf (nf/mf-has-vnode? mf 6))
-           (has-ime (not (nf/mf-can-noop-fast? mf)))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-sp (nf/mf-has-vnode? mf 11))
-           (has-gest (nf/mf-has-gestures? mf))
+    (let* ((has-pres (nf/mirfeatures-has-present mf)) (has-sheet (nf/mf-has-pres-kind? mf 2))
+           (has-alert (nf/mf-has-pres-kind? mf 3)) (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-slide (nf/mf-has-slide-pane? mf)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-btn (nf/mf-has-vnode? mf 5)) (has-tf (nf/mf-has-vnode? mf 6))
+           (has-ime (not (nf/mf-can-noop-fast? mf))) (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9)) (has-tog (nf/mf-has-vnode? mf 10))
+           (has-sp (nf/mf-has-vnode? mf 11)) (has-gest (nf/mf-has-gestures? mf))
            (has-dt-lp (or (nf/mf-has-event? mf 3) (nf/mf-has-event? mf 17)))
            (has-mt (or (nf/mf-has-event? mf 11) (nf/mf-has-event? mf 15) (nf/mf-has-event? mf 16)))
-           (has-ref (and (or has-sv has-ll) (nf/mf-has-event? mf 12)))
-           (has-bg (nf/mf-has-bg-style? mf))
+           (has-ref (and (or has-sv has-ll) (nf/mf-has-event? mf 12))) (has-bg (nf/mf-has-bg-style? mf))
            (has-dt-btn (nf/mf-has-dt-btn? mf)))
-      (cat "package " pkg "\n\n"
-           (if has-slide "import android.animation.ValueAnimator\n" "")
+      (cat "package " pkg "\n\n" (if has-slide "import android.animation.ValueAnimator\n" "")
            (if has-img "import android.content.Context\nimport android.graphics.Bitmap\nimport android.graphics.BitmapFactory\n" "")
            (if has-pres "import androidx.activity.compose.BackHandler\n" "")
            (if has-slide
@@ -76,25 +65,16 @@
            (if (or (nf/mf-has-vnode? mf 4) has-btn has-tf has-alert) "import androidx.compose.material3.Text\n" "")
            (if has-alert "import androidx.compose.material3.TextButton\n" "")
            (if has-ref "import androidx.compose.material3.pulltorefresh.PullToRefreshBox\n" ""))))
-
   ;; Emit Compose runtime, UI layout/focus/input, and JVM concurrency imports tailored to mf.
   (def- kt-ui-imports-b ((mf nf/MirFeatures)) -> str
-    (let* ((has-pres (nf/mirfeatures-has-present mf))
-           (has-nav (nf/mf-has-pres-kind? mf 1))
-           (has-slide (nf/mf-has-slide-pane? mf))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-btn (nf/mf-has-vnode? mf 5))
-           (has-tf (nf/mf-has-vnode? mf 6))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-gest (nf/mf-has-gestures? mf))
-           (has-tx (nf/mf-has-transform? mf))
-           (has-bg (nf/mf-has-bg-style? mf))
-           (has-a11y (nf/mf-has-a11y? mf))
-           (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf)))
-           (has-dt-btn (nf/mf-has-dt-btn? mf))
-           (need-focus (or has-gest has-dt-btn has-tog has-tf has-btn has-pres)))
+    (let* ((has-pres (nf/mirfeatures-has-present mf)) (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-slide (nf/mf-has-slide-pane? mf)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-btn (nf/mf-has-vnode? mf 5)) (has-tf (nf/mf-has-vnode? mf 6))
+           (has-sv (nf/mf-has-vnode? mf 8)) (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10)) (has-gest (nf/mf-has-gestures? mf))
+           (has-tx (nf/mf-has-transform? mf)) (has-bg (nf/mf-has-bg-style? mf))
+           (has-a11y (nf/mf-has-a11y? mf)) (has-lay (or (nf/mf-has-overlay? mf) (nf/mf-has-flex? mf)))
+           (has-dt-btn (nf/mf-has-dt-btn? mf)) (need-focus (or has-gest has-dt-btn has-tog has-tf has-btn has-pres)))
       (cat "import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -108,14 +88,12 @@ import androidx.compose.runtime.key
            (if has-nav "import androidx.compose.runtime.mutableStateListOf\n" "")
            "import androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.rememberUpdatedState\nimport androidx.compose.runtime.setValue\n"
            (if (or has-dt-btn has-tog) "import androidx.compose.ui.Alignment\n" "")
-           "import androidx.compose.ui.Modifier\n"
-           (if has-bg "import androidx.compose.ui.draw.clip\n" "")
+           "import androidx.compose.ui.Modifier\n" (if has-bg "import androidx.compose.ui.draw.clip\n" "")
            (if has-slide "import androidx.compose.ui.draw.clipToBounds\n" "")
            (if has-tf "import androidx.compose.ui.focus.FocusRequester\nimport androidx.compose.ui.focus.focusRequester\n" "")
            (if need-focus "import androidx.compose.ui.focus.focusProperties\n" "")
            (if (or has-gest has-dt-btn has-tog has-tf) "import androidx.compose.ui.focus.onFocusChanged\n" "")
-           (if has-gest "import androidx.compose.ui.geometry.Offset\n" "")
-           "import androidx.compose.ui.graphics.Color\n"
+           (if has-gest "import androidx.compose.ui.geometry.Offset\n" "") "import androidx.compose.ui.graphics.Color\n"
            (if has-img "import androidx.compose.ui.graphics.asImageBitmap\n" "")
            (if (or has-tx has-nav) "import androidx.compose.ui.graphics.graphicsLayer\n" "")
            (if (or has-gest has-dt-btn has-tog)
@@ -139,8 +117,7 @@ import androidx.compose.runtime.key
            (if has-tf
              "import androidx.compose.ui.text.input.ImeAction\nimport androidx.compose.ui.text.input.KeyboardType\nimport androidx.compose.ui.text.input.PasswordVisualTransformation\nimport androidx.compose.ui.text.input.VisualTransformation\n"
              "")
-           (if has-lay "import androidx.compose.ui.unit.Constraints\n" "")
-           "import androidx.compose.ui.unit.dp\n"
+           (if has-lay "import androidx.compose.ui.unit.Constraints\n" "") "import androidx.compose.ui.unit.dp\n"
            (if (nf/mf-has-vnode? mf 4) "import androidx.compose.ui.unit.sp\n" "")
            "import androidx.lifecycle.ViewModel\n"
            (if has-img "import java.io.ByteArrayOutputStream\nimport java.net.HttpURLConnection\nimport java.net.URL\nimport java.util.LinkedHashMap\nimport java.util.concurrent.Semaphore\n" "")
@@ -148,7 +125,6 @@ import androidx.compose.runtime.key
            (if (or has-sv has-ll has-gest) "import kotlinx.coroutines.CancellationException\n" "")
            (if has-img "import kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.runInterruptible\n" "")
            "import kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n")))
-
   ;; Emit issuer-bound effect receipt, issued effect, and atomic RevisionSnapshot types.
   (def- kt-ui-snapshot-types ((app-name str)) -> str
     (cat "
@@ -187,27 +163,7 @@ public class " app-name "RevisionSnapshot internal constructor(
   pendingEffectsList: List<" app-name "IssuedEffect>,
   public val lastError: Int?,
   preCachedAmst: ByteArray? = null
-) {
-  public constructor(
-    storeInstanceId: Long, revision: Long, mountEpoch: Long, viewEpoch: Long, codeEpoch: Long,
-    modalReopenTick: Long, uiRevision: Long, tree: " app-name "Runtime.ValidatedViewTree,
-    stateAmstBytes: ByteArray, pendingEffectsList: List<" app-name "IssuedEffect>, lastError: Int?
-  ) : this(storeInstanceId, revision, mountEpoch, viewEpoch, codeEpoch, modalReopenTick, uiRevision,
-           tree, null, 0, 0L, null, null, pendingEffectsList, lastError, stateAmstBytes.copyOf())
-  @Volatile private var _stateAmstCache: ByteArray? = preCachedAmst
-  public val stateAmst: ByteArray
-    get() {
-      val cached = _stateAmstCache
-      if (cached != null) return cached.copyOf()
-      val st = amstState; val sp = amstSp; val sd = amstDesc
-      val computed = if (st != null && sp != null && sd != null) try {
-        " app-name "Runtime.amstEncode(" app-name "Runtime.ExecCtx(amstProf, amstCaps, sp), st, sd)
-      } catch (_: " app-name "Runtime.AlienTrap) { ByteArray(0) } else ByteArray(0)
-      _stateAmstCache = computed
-      return computed.copyOf()
-    }
-  public val pendingEffects: List<" app-name "IssuedEffect> = java.util.Collections.unmodifiableList(java.util.ArrayList(pendingEffectsList))
-  internal fun withModalReopenTick(newTick: Long): " app-name "RevisionSnapshot =
+) {\n" (kum/emit-kotlin-snap-body app-name) "  internal fun withModalReopenTick(newTick: Long): " app-name "RevisionSnapshot =
     " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, viewEpoch, codeEpoch, newTick, uiRevision, tree,
       amstState, amstProf, amstCaps, amstSp, amstDesc, pendingEffects, lastError, _stateAmstCache)
 }
@@ -215,46 +171,10 @@ public class " app-name "RevisionSnapshot internal constructor(
 public typealias " app-name "NativeViewSlot =
   @Composable (nativeKind: String, nativeConfig: String, onNativeEvent: (Int, Int, Int, String) -> Unit) -> Unit
 "))
-
   ;; Emit StateHolder mount/binding/row-instance tracking structures, fail-closed feature validator, and constructor.
   (def- kt-ui-holder-a ((app-name str) (prof i64) (pol i64) (mf nf/MirFeatures)) -> str
-    (let ((vm (nf/mirfeatures-vnode-mask mf))
-          (ff (nf/mf-feature-flags mf))
-          (gm (nf/mf-gesture-mask mf)))
-      (cat "
-public class " app-name "StateHolder(
-  private val cb: " app-name "Runtime.KernelCallbacks = " app-name "Kernel.callbacks(),
-  public val profile: Int = " (str prof) ",
-  public val hostPolicyMask: Long = " (str pol) "L,
-  private val onEffect: ((" app-name "IssuedEffect) -> Unit)? = null
-) : AutoCloseable {
-  public companion object {
-    private val NEXT_STORE_ID: AtomicLong = AtomicLong(1L)
-    public const val SUPPORTED_VNODE_MASK: Int = " (str vm) "
-    public const val SUPPORTED_FEATURE_FLAGS: Int = " (str ff) "
-    public const val SUPPORTED_GESTURE_MASK: Int = " (str gm) "
-    private fun failFeat(): Nothing { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.ERR_INVALID) }
-    private fun validateSupportedVNode(vn: " app-name "Runtime.AlienVNode) {
-      val k = vn.kind
-      if (k < 0 || k > 12 || ((SUPPORTED_VNODE_MASK shr k) and 1) == 0) failFeat()
-      if ((k == 1 || k == 2) && (vn.style.layoutFlags and 3) != 0 && (SUPPORTED_FEATURE_FLAGS and 2) == 0) failFeat()
-      if (vn.jumpSeq != 0L && (SUPPORTED_FEATURE_FLAGS and 512) == 0) failFeat()
-      for (b in vn.binds) {
-        val ek = b.evKind
-        if ((ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && ((SUPPORTED_GESTURE_MASK shr ek) and 1) == 0) failFeat()
-        if (k == 5 && (ek == 3 || ek == 17) && (SUPPORTED_FEATURE_FLAGS and 8) == 0) failFeat()
-        if (ek == 12 && (SUPPORTED_FEATURE_FLAGS and 16) == 0) failFeat()
-      }
-      for (p in vn.props) {
-        val pid = p.propId
-        if ((pid == 1 || pid == 5 || pid == 6 || pid == 12) && (SUPPORTED_FEATURE_FLAGS and 32) == 0) failFeat()
-        if ((pid == 8 || pid == 23 || pid == 24 || pid == 25 || pid == 26) && (SUPPORTED_FEATURE_FLAGS and 64) == 0) failFeat()
-        if ((pid == 22 || pid == 103 || pid == 104 || pid == 105) && (SUPPORTED_FEATURE_FLAGS and 128) == 0) failFeat()
-        if (pid == 21 && k <= 3 && !p.isStr && (p.i32Val == 1 || p.i32Val == 2) && (SUPPORTED_FEATURE_FLAGS and 256) == 0) failFeat()
-      }
-      for (ch in vn.children) (ch as? " app-name "Runtime.AlienVal.VNodeVal)?.n?.let { validateSupportedVNode(it) }
-    }
-    private fun validateSupportedViewTree(vt: " app-name "Runtime.ValidatedViewTree): " app-name "Runtime.ValidatedViewTree {
+    (cat "\n" (kum/emit-kotlin-validate-vnode app-name prof pol mf)
+         "    private fun validateSupportedViewTree(vt: " app-name "Runtime.ValidatedViewTree): " app-name "Runtime.ValidatedViewTree {
       if (vt.screens.isNotEmpty() && (SUPPORTED_FEATURE_FLAGS and 1) == 0) failFeat()
       vt.mainRoot?.let { validateSupportedVNode(it) }
       for (sc in vt.screens) {
@@ -322,8 +242,7 @@ public class " app-name "StateHolder(
   public val snapshot: StateFlow<" app-name "RevisionSnapshot>
   private val frozenSchemaDesc: ByteArray = cb.schemaDesc.copyOf()
   private val frozenStrPool: Array<" app-name "Runtime.AlienBytes> = cb.strPool.copyOf()
-")))
-
+"))
   ;; Emit StateHolder init block, node identity keys, and tree-binding collector.
   (def- kt-ui-holder-init ((app-name str)) -> str
     (cat "
@@ -460,7 +379,6 @@ public class " app-name "StateHolder(
     }
   }
 "))
-
   ;; Emit StateHolder base tree mount synchronization helper.
   (def- kt-ui-holder-mounts ((app-name str)) -> str
     (cat "
@@ -561,7 +479,6 @@ public class " app-name "StateHolder(
     return changed
   }
 "))
-
   ;; Emit StateHolder row lifecycle, FIFO drain, receipt enforcement, and viewport reporting.
   (def- kt-ui-holder-b ((app-name str)) -> str
     (cat "
@@ -686,7 +603,6 @@ public class " app-name "StateHolder(
     }
   }
 "))
-
   ;; Emit StateHolder row rendering, viewport reporting, and FIFO drain helpers.
   (def- kt-ui-holder-b2 ((app-name str)) -> str
     (cat "
@@ -762,7 +678,6 @@ public class " app-name "StateHolder(
     }
   }
 "))
-
   ;; Emit StateHolder FIFO queue, profile/mount-validated dispatchUI, and receipt handlers.
   (def- kt-ui-holder-dispatch ((app-name str)) -> str
     (cat "
@@ -890,7 +805,6 @@ public class " app-name "StateHolder(
     }
   }
 "))
-
   ;; Emit StateHolder ScrollView mount, jump, abort, and retirement helpers.
   (def- kt-ui-holder-dispatch-sv ((app-name str)) -> str
     (cat "
@@ -937,7 +851,6 @@ public class " app-name "StateHolder(
     }
   }
 "))
-
   ;; Emit StateHolder live-scroll authorization and LazyList/ScrollView offset dispatchers.
   (def- kt-ui-holder-scroll ((app-name str)) -> str
     (cat "
@@ -1037,7 +950,6 @@ public class " app-name "StateHolder(
     return rc
   }
 "))
-
   ;; Emit StateHolder modal dismissal, profile/mount-validated dispatchUI, and receipt handlers.
   (def- kt-ui-holder-dispatch-b ((app-name str)) -> str
     (cat "
@@ -1149,7 +1061,6 @@ public class " app-name "StateHolder(
     return rc
   }
 "))
-
   ;; Emit public Switch activation and general UI dispatch entrypoints.
   (def- kt-ui-holder-dispatch-sw ((app-name str)) -> str
     (cat "
@@ -1206,7 +1117,6 @@ public class " app-name "StateHolder(
     return rc
   }
 "))
-
   ;; Emit issuer-bound async receipt handlers (fireTimer, completeEffect).
   (def- kt-ui-holder-receipts ((app-name str)) -> str
     (cat "
@@ -1240,7 +1150,6 @@ public class " app-name "StateHolder(
     return rc
   }
 "))
-
   ;; Emit StateHolder executeEventTurn, migrateFromSnapshot, resetStore, and ViewModel wrapper.
   (def- kt-ui-holder-c ((app-name str)) -> str
     (cat "
@@ -1367,7 +1276,6 @@ public class " app-name "StateHolder(
     } finally { cancellingGestures = false }
   }
 "))
-
   ;; Emit StateHolder migrateFromSnapshot, resetStore, close, and ViewModel wrapper.
   (def- kt-ui-holder-migrate ((app-name str)) -> str
     (cat "
@@ -1457,7 +1365,6 @@ public class " app-name "ViewModel : ViewModel() {
   public override fun onCleared() { holder.close(); super.onCleared() }
 }
 "))
-
   ;; Emit bounded default-deny static single-frame AlienImageLoader with Long chunk safety and pre-decode budget.
   (def- kt-ui-image-loader ((app-name str)) -> str
     (cat "
@@ -1572,7 +1479,6 @@ public class " app-name "ImageLoader(public val policy: " app-name "ImagePolicy 
     }
   }
 "))
-
   ;; Emit ImageLoader asset and HTTPS loaders.
   (def- kt-ui-image-loader-io ((app-name str)) -> str
     (cat "
@@ -1627,7 +1533,6 @@ public class " app-name "ImageLoader(public val policy: " app-name "ImagePolicy 
   }
 }
 "))
-
   ;; Emit reusable opt-in directional slide-in animation specs and pane/nav entry records.
   (def- kt-ui-slide-specs ((app-name str)) -> str
     (cat "
@@ -1682,13 +1587,11 @@ private data class " app-name "NavEntry(
   val initialPresent: Boolean
 )
 "))
-
   ;; Emit Compose PRES_NAV stack host keeping all covered screens mounted with native pop z-order.
   (def- kt-ui-nav-host ((app-name str) (has-nat bool) (has-img bool)) -> str
     (let ((opt-params (cat (if has-nat (cat ",\n  nativeSlot: " app-name "NativeViewSlot") "")
                            (if has-img (cat ",\n  imageLoader: " app-name "ImageLoader") "")))
-          (opt-args (cat (if has-nat ", nativeSlot" "")
-                         (if has-img ", imageLoader" ""))))
+          (opt-args (cat (if has-nat ", nativeSlot" "") (if has-img ", imageLoader" ""))))
       (cat "
 @Composable
 private fun " app-name "AnimatedNavScreen(
@@ -1800,7 +1703,6 @@ private fun " app-name "NavStackHost(
   }
 }
 ")))
-
   ;; Emit reusable opt-in directional slide-in pane host preserving container layout semantics.
   (def- kt-ui-slide-pane ((app-name str)) -> str
     (cat "
@@ -1851,7 +1753,6 @@ private fun " app-name "SlidePaneHost(
   }
 }
 "))
-
   ;; Emit Material 3 unified Switch helper with tap/double-tap/long-press accessibility.
   (def- kt-ui-compose-switch ((app-name str)) -> str
     (cat "
@@ -1921,45 +1822,27 @@ private fun " app-name "RenderSwitch(
   }
 }
 "))
-
   ;; Emit the Jetpack Compose Material 3 <AppName>Ui.kt source tailored to MirFeatures mf.
   (def emit-kotlin-ui-for ((app-name str) (pkg str) (prof i64) (pol i64) (mf nf/MirFeatures)) -> str
-    (if (nf/mf-can-noop-fast? mf)
-      (kum/emit-kotlin-noop-ui app-name pkg prof pol mf)
-      (let* ((has-img (nf/mf-has-vnode? mf 7))
-             (has-nat (nf/mf-has-vnode? mf 12))
-             (has-dt-btn (nf/mf-has-dt-btn? mf))
-             (has-tog (nf/mf-has-vnode? mf 10))
-             (has-nav (nf/mf-has-pres-kind? mf 1))
-             (has-slide (nf/mf-has-slide-pane? mf)))
+    (if (nf/mf-can-noop-fast? mf) (kum/emit-kotlin-noop-ui app-name pkg prof pol mf)
+      (let* ((has-img (nf/mf-has-vnode? mf 7)) (has-nat (nf/mf-has-vnode? mf 12))
+             (has-dt-btn (nf/mf-has-dt-btn? mf)) (has-tog (nf/mf-has-vnode? mf 10))
+             (has-nav (nf/mf-has-pres-kind? mf 1)) (has-slide (nf/mf-has-slide-pane? mf)))
         (bytes-concat
-         (list (kt-ui-imports-a pkg mf)
-               (kt-ui-imports-b mf)
-               (kt-ui-snapshot-types app-name)
-               (kt-ui-holder-a app-name prof pol mf)
-               (kt-ui-holder-init app-name)
-               (kt-ui-holder-mounts app-name)
-               (kt-ui-holder-b app-name)
-               (kt-ui-holder-b2 app-name)
-               (kt-ui-holder-dispatch app-name)
-               (if (nf/mf-has-vnode? mf 8) (kt-ui-holder-dispatch-sv app-name) "")
+         (list (kt-ui-imports-a pkg mf) (kt-ui-imports-b mf)
+               (kt-ui-snapshot-types app-name) (kt-ui-holder-a app-name prof pol mf)
+               (kt-ui-holder-init app-name) (kt-ui-holder-mounts app-name)
+               (kt-ui-holder-b app-name) (kt-ui-holder-b2 app-name)
+               (kt-ui-holder-dispatch app-name) (if (nf/mf-has-vnode? mf 8) (kt-ui-holder-dispatch-sv app-name) "")
                (if (or (nf/mf-has-vnode? mf 8) (nf/mf-has-vnode? mf 9)) (kt-ui-holder-scroll app-name) "")
-               (kt-ui-holder-dispatch-b app-name)
-               (kt-ui-holder-dispatch-sw app-name)
-               (kt-ui-holder-receipts app-name)
-               (kt-ui-holder-c app-name)
-               (kt-ui-holder-migrate app-name)
-               (if has-img (kt-ui-image-loader app-name) "")
-               (if has-img (kt-ui-image-loader-io app-name) "")
-               (kuc/emit-kotlin-compose-views-for app-name mf)
-               (kum/emit-kotlin-scroll-views app-name mf)
-               (kum/emit-kotlin-app-entry app-name)
-               (if has-dt-btn (kum/emit-kotlin-dt-btn app-name) "")
-               (if has-tog (kt-ui-compose-switch app-name) "")
-               (if has-slide (kt-ui-slide-specs app-name) "")
-               (if has-nav (kt-ui-nav-host app-name has-nat has-img) "")
+               (kt-ui-holder-dispatch-b app-name) (kt-ui-holder-dispatch-sw app-name)
+               (kt-ui-holder-receipts app-name) (kt-ui-holder-c app-name)
+               (kt-ui-holder-migrate app-name) (if has-img (kt-ui-image-loader app-name) "")
+               (if has-img (kt-ui-image-loader-io app-name) "") (kuc/emit-kotlin-compose-views-for app-name mf)
+               (kum/emit-kotlin-scroll-views app-name mf) (kum/emit-kotlin-app-entry app-name)
+               (if has-dt-btn (kum/emit-kotlin-dt-btn app-name) "") (if has-tog (kt-ui-compose-switch app-name) "")
+               (if has-slide (kt-ui-slide-specs app-name) "") (if has-nav (kt-ui-nav-host app-name has-nat has-img) "")
                (if has-slide (kt-ui-slide-pane app-name) ""))))))
-
   ;; Emit the complete Jetpack Compose Material 3 <AppName>Ui.kt file source.
   (def emit-kotlin-ui ((app-name str) (pkg str) (prof i64) (pol i64)) -> str
     (emit-kotlin-ui-for app-name pkg prof pol (nf/mf-all-features))))
