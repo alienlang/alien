@@ -1,0 +1,711 @@
+#!/usr/bin/env alien-run
+;;; tests/otel/otel_wave1_compiler_test.aln -- Wave 1 Layer A OpenTelemetry compiler, verifier & XAO linker test suite.
+;;; Covers 11-bit !trace capability, --no-otel -O1/-O2 0-byte/0-insn/0-symbol parity, Step A metadata purity &
+;;; OtelSyncOpTok non-escape validation, forms 12-30 operand evaluation, pure otel-kv-*, cflags slot 11+12,
+;;; AIR CFG LIFO scope-token verifier, CAP_SOURCE_DEP + COMDAT-winner O(V+E) purity, and shared-rt ABI relocations.
+
+(import str :as s)
+(import sh)
+
+;; Check whether substring `needle` occurs anywhere in `haystack`.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run a command via `sys-exec` and return `(list rc stdout stderr combined)`.
+(def- run-cmd ((cmd (list str))) -> (list any) (!exec)
+  (let* ((ex (sys-exec cmd ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex))
+         (err (nth 2 ex)))
+    (list rc out err (cat out err))))
+
+;; Compile `src` to `out-bin` with `build/alien` + extra CLI flags, returning `(list rc out err combined)`.
+(def- compile-src ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!fs !exec)
+  (let* ((src-p (cat dir "/" tag ".aln"))
+         (bin-p (cat dir "/" tag ".bin"))
+         (_w (write-file src-p src))
+         (cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra)))
+    (run-cmd cmd)))
+
+;; Record a pass/fail assertion, printing `[PASS]` or `[FAIL]` and returning updated failure count.
+(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) fails)
+    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+
+;; Run `build/alien-compiler --call <fn> --args <args-s>` and return `(list rc out err comb)`.
+(def- comp-call ((fn str) (args-s str) (dd (list str))) -> (list any) (!exec)
+  (let ((base (list "build/alien-compiler" "--call" fn "--args" args-s)))
+    (run-cmd (if (null dd) base (append base (cons "--" dd))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Zero-Cost --no-otel -O1 and -O2 Exact 0-Byte / 0-Insn / 0-Symbol Parity
+;; ---------------------------------------------------------------------------
+
+;; Verify annotated source (with metadata-only helper + body/metadata shared helper) matches erased source byte-for-byte.
+(def- test-zero-cost-parity ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((ann-src
+           (cat
+             "(def- fmt-meta ((x i64)) -> str (cat \"k=\" (str x)))\n"
+             "(def- shared-step ((x i64)) -> i64 (fx+ (fx* x 3) 1))\n"
+             "(def work ((x i64)) -> i64 !trace\n"
+             "  (with-span (fmt-meta (shared-step x)) (list (otel-kv-i64 \"s\" (shared-step x)))\n"
+             "    (trace-event \"step\" (list (otel-kv-str \"phase\" \"run\")))\n"
+             "    (trace-attr (otel-kv-bool \"ok\" t))\n"
+             "    (otel-span-set-status 1 \"ok\")\n"
+             "    (with-span-kind 2 \"child\" nil\n"
+             "      (otel-with-ctx \"\" \"\" \"\"\n"
+             "        (if (otel-enabled-p) 999 (shared-step x))))))\n"
+             "(def main () -> i64 !trace (work 13))\n"))
+         (era-src
+           (cat
+             "(def- shared-step ((x i64)) -> i64 (fx+ (fx* x 3) 1))\n"
+             "(def work ((x i64)) -> i64\n"
+             "  (if nil 999 (shared-step x)))\n"
+             "(def main () -> i64 (work 13))\n"))
+         (r-a1 (compile-src dir "zc_ann_o1" ann-src '("-O1")))
+         (r-e1 (compile-src dir "zc_era_o1" era-src '("-O1")))
+         (r-a2 (compile-src dir "zc_ann_o2" ann-src '("-O2")))
+         (r-e2 (compile-src dir "zc_era_o2" era-src '("-O2")))
+         (b-a1 (if (fx= (nth 0 r-a1) 0) (read-file (cat dir "/zc_ann_o1.bin")) ""))
+         (b-e1 (if (fx= (nth 0 r-e1) 0) (read-file (cat dir "/zc_era_o1.bin")) ""))
+         (b-a2 (if (fx= (nth 0 r-a2) 0) (read-file (cat dir "/zc_ann_o2.bin")) ""))
+         (b-e2 (if (fx= (nth 0 r-e2) 0) (read-file (cat dir "/zc_era_o2.bin")) ""))
+         (run1 (if (fx= (nth 0 r-a1) 0) (run-cmd (list (cat dir "/zc_ann_o1.bin") "--call" "main")) '(-1 "" "" "")))
+         (run2 (if (fx= (nth 0 r-a2) 0) (run-cmd (list (cat dir "/zc_ann_o2.bin") "--call" "main")) '(-1 "" "" "")))
+         (no-sym (and (not (has-sub-p b-a1 "rt_otel_"))
+                      (not (has-sub-p b-a1 "alien_otel_"))
+                      (not (has-sub-p b-a1 "rt_lib_abi_v1_otel_"))
+                      (not (has-sub-p b-a2 "rt_otel_"))
+                      (not (has-sub-p b-a2 "rt_lib_abi_v1_otel_")))))
+    (->> fails
+      (check "zero-cost-parity-O1-0byte"
+        (and (fx= (nth 0 r-a1) 0) (fx= (nth 0 r-e1) 0) (equal b-a1 b-e1) (fx> (len b-a1) 0))
+        (cat "rc=" (str (nth 0 r-a1)) "/" (str (nth 0 r-e1)) " len=" (str (len b-a1)) "/" (str (len b-e1)) " err=" (nth 3 r-a1)))
+      (check "zero-cost-parity-O2-0byte"
+        (and (fx= (nth 0 r-a2) 0) (fx= (nth 0 r-e2) 0) (equal b-a2 b-e2) (fx> (len b-a2) 0))
+        (cat "rc=" (str (nth 0 r-a2)) "/" (str (nth 0 r-e2)) " len=" (str (len b-a2)) "/" (str (len b-e2)) " err=" (nth 3 r-a2)))
+      (check "zero-cost-parity-0-otel-symbols"
+        no-sym
+        "found unexpected OTel or ABI marker string in standalone ELF")
+      (check "zero-cost-parity-exec-result"
+        (and (fx= (nth 0 run1) 0) (has-sub-p (nth 1 run1) "40")
+             (fx= (nth 0 run2) 0) (has-sub-p (nth 1 run2) "40"))
+        (cat "run1=" (nth 3 run1) " run2=" (nth 3 run2))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. --caps, !dyn, Sandbox, Defmacro & Freestanding / Wasm-Embedded Gates
+;; ---------------------------------------------------------------------------
+
+;; Verify 11-bit !trace capability enforcement across --caps, !dyn escape, sandboxes, defmacro, and target gates.
+(def- test-caps-sandbox-gates ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((s-span "(def main () -> i64 !trace (with-span \"op\" nil 7))\n")
+         (s-prov "(def main () !trace (otel-claim-drain-cap))\n")
+         (s-prov-ok "(def main () (!trace !io) (otel-claim-drain-cap))\n")
+         (s-fork "(def main () (!trace !io !exec) (otel-after-fork))\n")
+         (s-dyn
+           (cat
+             "(def tr-fn () -> i64 !trace (with-span \"s\" nil 5))\n"
+             "(def run ((f (fn () i64 !dyn))) -> i64 !dyn (funcall f))\n"
+             "(def main () -> i64 (!dyn !trace) (run tr-fn))\n"))
+         (s-mac "(defmacro bad-m () (if (otel-enabled-p) 1 2))\n(def main () -> i64 (bad-m))\n")
+         (s-sb
+           (cat
+             "(def main () (!jit !io)\n"
+             "  (let* ((r1 (xa-jit-sandbox '((def f () !trace (with-span \"s\" nil 1))) \"f\" nil \"trace,io,exec\" 1048576 100000))\n"
+             "         (r2 (xa-jit-sandbox '((def f () (!trace !io !exec) (otel-after-fork))) \"f\" nil \"trace,io,exec\" 1048576 100000)))\n"
+             "    (list (at r1 0) (at r2 0))))\n"))
+         (r-none (compile-src dir "cap_none" s-span '("--caps" "none")))
+         (r-none-on (compile-src dir "cap_none_on" s-span '("--caps" "none" "--otel")))
+         (r-tr-ok (compile-src dir "cap_tr_ok" s-span '("--caps" "trace")))
+         (r-prov-bad (compile-src dir "cap_prov_bad" s-prov '("--caps" "trace")))
+         (r-prov-noio (compile-src dir "cap_prov_noio" s-prov-ok '("--caps" "trace")))
+         (r-prov-ok (compile-src dir "cap_prov_ok" s-prov-ok '("--caps" "trace,io")))
+         (r-fork-noex (compile-src dir "cap_fork_noex" s-fork '("--caps" "trace,io")))
+         (r-fork-ok (compile-src dir "cap_fork_ok" s-fork '("--caps" "trace,io,exec")))
+         (r-dyn-bad (compile-src dir "cap_dyn_bad" s-dyn '("--caps" "io")))
+         (r-mac-bad (compile-src dir "cap_mac_bad" s-mac '()))
+         (r-otel-w1 (compile-src dir "cap_otel_w1" s-span '("--otel")))
+         (r-fs-bad (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--target" "x86-64-none"
+                                  "--freestanding" "--otel" "--file" (cat dir "/cap_tr_ok.aln")
+                                  "--out-obj" (cat dir "/fs_bad.o"))))
+         (r-wemb-bad (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--target" "wasm32-unknown-unknown"
+                                    "--wasm-embedded" "--otel" "--file" (cat dir "/cap_tr_ok.aln")
+                                    "--out-obj" (cat dir "/wemb_bad.wasm"))))
+         (r-sb-c (compile-src dir "cap_sb" s-sb '()))
+         (r-sb-r (if (fx= (nth 0 r-sb-c) 0) (run-cmd (list (cat dir "/cap_sb.bin") "--call" "main")) '(-1 "" "" ""))))
+    (->> fails
+      (check "caps-none-rejects-trace-no-otel"
+        (not (fx= (nth 0 r-none) 0))
+        (nth 3 r-none))
+      (check "caps-none-rejects-trace-otel"
+        (not (fx= (nth 0 r-none-on) 0))
+        (nth 3 r-none-on))
+      (check "caps-trace-allows-with-span"
+        (fx= (nth 0 r-tr-ok) 0)
+        (nth 3 r-tr-ok))
+      (check "caps-prov-requires-io-decl"
+        (not (fx= (nth 0 r-prov-bad) 0))
+        (nth 3 r-prov-bad))
+      (check "caps-prov-requires-io-flag"
+        (not (fx= (nth 0 r-prov-noio) 0))
+        (nth 3 r-prov-noio))
+      (check "caps-trace-io-allows-prov"
+        (fx= (nth 0 r-prov-ok) 0)
+        (nth 3 r-prov-ok))
+      (check "caps-fork-requires-exec"
+        (not (fx= (nth 0 r-fork-noex) 0))
+        (nth 3 r-fork-noex))
+      (check "caps-trace-io-exec-allows-fork"
+        (fx= (nth 0 r-fork-ok) 0)
+        (nth 3 r-fork-ok))
+      (check "caps-dyn-escape-rejects-trace"
+        (not (fx= (nth 0 r-dyn-bad) 0))
+        (nth 3 r-dyn-bad))
+      (check "defmacro-rejects-otel-enabled-p"
+        (and (not (fx= (nth 0 r-mac-bad) 0)) (has-sub-p (nth 3 r-mac-bad) "otel-enabled-p is forbidden inside defmacro"))
+        (nth 3 r-mac-bad))
+      (check "wave1-otel-codegen-gate"
+        (and (not (fx= (nth 0 r-otel-w1) 0)) (has-sub-p (nth 3 r-otel-w1) "--otel runtime arrives in Wave 2"))
+        (nth 3 r-otel-w1))
+      (check "freestanding-rejects-otel"
+        (and (not (fx= (nth 0 r-fs-bad) 0)) (has-sub-p (nth 3 r-fs-bad) "unsupported on freestanding or compact-tc"))
+        (nth 3 r-fs-bad))
+      (check "wasm-embedded-rejects-otel"
+        (and (not (fx= (nth 0 r-wemb-bad) 0)) (has-sub-p (nth 3 r-wemb-bad) "unsupported on freestanding or compact-tc"))
+        (nth 3 r-wemb-bad))
+      (check "sandbox-denies-trace-and-after-fork"
+        (and (fx= (nth 0 r-sb-c) 0) (fx= (nth 0 r-sb-r) 0) (has-sub-p (nth 1 r-sb-r) "(err err)"))
+        (cat "c=" (nth 3 r-sb-c) " r=" (nth 3 r-sb-r))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Step A: Transitive Metadata Purity & Pre-Erasure Validation-Only Typecheck
+;; ---------------------------------------------------------------------------
+
+;; Verify transitive metadata purity rejections (IO, strbuf mutation, direct-callee return-val, pre-erasure type error).
+(def- test-meta-purity-and-vchk ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((s-io
+           (cat
+             "(def- noisy () -> str !io (print \"hi\") \"s\")\n"
+             "(def main () -> i64 (!trace !io) (with-span (noisy) nil 1))\n"))
+         (s-mut
+           (cat
+             "(def- mut-h () -> str (let ((b (strbuf-new 8))) (strbuf-push-str! b \"x\") (strbuf-to-str b)))\n"
+             "(def main () -> i64 !trace (with-span (mut-h) nil 1))\n"))
+         (s-ret
+           (cat
+             "(def- esc-h () -> str (return-val \"boom\"))\n"
+             "(def main () -> i64 !trace (catch-return (with-span (esc-h) nil 1)))\n"))
+         (s-tbad "(def main () -> i64 !trace (with-span 12345 nil 1))\n")
+         ;; Also test direct AST scanner on transitive `__xa_setq` via compiler --call!
+         (r-io (compile-src dir "meta_io" s-io '("--no-typecheck")))
+         (r-mut (compile-src dir "meta_mut" s-mut '("--no-typecheck")))
+         (r-ret (compile-src dir "meta_ret" s-ret '("--no-typecheck")))
+         (r-tbad (compile-src dir "meta_tbad" s-tbad '()))
+         (r-setq (comp-call "xa-otel-mutating-op-p" "(\"__xa_setq\")" nil)))
+    (->> fails
+      (check "meta-pure-rejects-transitive-io"
+        (and (not (fx= (nth 0 r-io) 0)) (has-sub-p (nth 3 r-io) "OTel metadata purity error"))
+        (nth 3 r-io))
+      (check "meta-pure-rejects-transitive-strbuf-mut"
+        (and (not (fx= (nth 0 r-mut) 0)) (has-sub-p (nth 3 r-mut) "OTel metadata purity error"))
+        (nth 3 r-mut))
+      (check "meta-pure-rejects-direct-callee-return-val"
+        (and (not (fx= (nth 0 r-ret) 0)) (has-sub-p (nth 3 r-ret) "OTel metadata purity error"))
+        (nth 3 r-ret))
+      (check "meta-pure-recognizes-xa-setq"
+        (and (fx= (nth 0 r-setq) 0) (has-sub-p (nth 1 r-setq) "t"))
+        (nth 3 r-setq))
+      (check "pre-erasure-typecheck-catches-bad-meta-type"
+        (and (not (fx= (nth 0 r-tbad) 0)) (has-sub-p (nth 3 r-tbad) "Type error"))
+        (nth 3 r-tbad)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. OtelSyncOpTok Forgery & Escape Under --no-typecheck --no-otel AND --otel
+;; ---------------------------------------------------------------------------
+
+;; Verify Step A OtelSyncOpTok diagnostics fire BEFORE Wave 1's --otel codegen gate even under --no-typecheck.
+(def- test-sync-op-tok ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((s-forge "(def main () (!trace !io) (otel-ring-drain-op 0 16))\n")
+         (s-let "(def main () (!trace !io) (let ((k 0)) (otel-ack-export-op k 1)))\n")
+         (s-ret "(def main () (!trace !io) (otel-with-sync-op (tok nil) tok))\n")
+         (s-clo
+           (cat
+             "(def main () (!trace !io !dyn)\n"
+             "  (otel-with-sync-op (tok nil)\n"
+             "    (let ((f (lambda () (!trace !io) (otel-ring-drain-op tok 4))))\n"
+             "      (funcall f))))\n"))
+         (s-ok
+           (cat
+             "(def main () -> i64 (!trace !io)\n"
+             "  (otel-with-sync-op (tok nil)\n"
+             "    (otel-ring-drain-op tok 8)\n"
+             "    (otel-ack-export-op tok 0)\n"
+             "    (otel-finish-shutdown-op tok t 1)\n"
+             "    42))\n"))
+         (r-f-off (compile-src dir "tok_f_off" s-forge '("--no-typecheck" "--no-otel")))
+         (r-f-on (compile-src dir "tok_f_on" s-forge '("--no-typecheck" "--otel")))
+         (r-l-off (compile-src dir "tok_l_off" s-let '("--no-typecheck" "--no-otel")))
+         (r-l-on (compile-src dir "tok_l_on" s-let '("--no-typecheck" "--otel")))
+         (r-r-off (compile-src dir "tok_r_off" s-ret '("--no-typecheck" "--no-otel")))
+         (r-r-on (compile-src dir "tok_r_on" s-ret '("--no-typecheck" "--otel")))
+         (r-c-off (compile-src dir "tok_c_off" s-clo '("--no-typecheck" "--no-otel")))
+         (r-c-on (compile-src dir "tok_c_on" s-clo '("--no-typecheck" "--otel")))
+         (r-ok (compile-src dir "tok_ok" s-ok '("--no-otel")))
+         (r-ok-r (if (fx= (nth 0 r-ok) 0) (run-cmd (list (cat dir "/tok_ok.bin") "--call" "main")) '(-1 "" "" ""))))
+    (->> fails
+      (check "tok-forged-int-no-otel"
+        (and (not (fx= (nth 0 r-f-off) 0)) (has-sub-p (nth 3 r-f-off) "OtelSyncOpTok error"))
+        (nth 3 r-f-off))
+      (check "tok-forged-int-otel-exact-diag"
+        (and (not (fx= (nth 0 r-f-on) 0)) (has-sub-p (nth 3 r-f-on) "OtelSyncOpTok error")
+             (not (has-sub-p (nth 3 r-f-on) "Wave 2")))
+        (nth 3 r-f-on))
+      (check "tok-forged-let-no-otel"
+        (and (not (fx= (nth 0 r-l-off) 0)) (has-sub-p (nth 3 r-l-off) "OtelSyncOpTok error"))
+        (nth 3 r-l-off))
+      (check "tok-forged-let-otel-exact-diag"
+        (and (not (fx= (nth 0 r-l-on) 0)) (has-sub-p (nth 3 r-l-on) "OtelSyncOpTok error"))
+        (nth 3 r-l-on))
+      (check "tok-escape-return-no-otel"
+        (and (not (fx= (nth 0 r-r-off) 0)) (has-sub-p (nth 3 r-r-off) "OtelSyncOpTok error"))
+        (nth 3 r-r-off))
+      (check "tok-escape-return-otel-exact-diag"
+        (and (not (fx= (nth 0 r-r-on) 0)) (has-sub-p (nth 3 r-r-on) "OtelSyncOpTok error"))
+        (nth 3 r-r-on))
+      (check "tok-closure-capture-no-otel"
+        (and (not (fx= (nth 0 r-c-off) 0)) (has-sub-p (nth 3 r-c-off) "OtelSyncOpTok error"))
+        (nth 3 r-c-off))
+      (check "tok-closure-capture-otel-exact-diag"
+        (and (not (fx= (nth 0 r-c-on) 0)) (has-sub-p (nth 3 r-c-on) "OtelSyncOpTok error"))
+        (nth 3 r-c-on))
+      (check "tok-valid-scoped-usage-no-otel"
+        (and (fx= (nth 0 r-ok) 0) (fx= (nth 0 r-ok-r) 0) (has-sub-p (nth 1 r-ok-r) "42"))
+        (cat "c=" (nth 3 r-ok) " r=" (nth 3 r-ok-r))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Effectful Operands on Forms 12-30 Preserved Left-to-Right Under --no-otel
+;; ---------------------------------------------------------------------------
+
+;; Verify forms 12-30 evaluate operands strictly left-to-right and return canonical --no-otel tagged pairs.
+(def- test-forms-12-30-operands ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src
+           (cat
+             "(def- mark ((s str) (v i64)) -> i64 !io (write-stdout s) v)\n"
+             "(def main () (!trace !io !exec)\n"
+             "  (let* ((r12 (otel-claim-drain-cap))\n"
+             "         (r13 (otel-release-drain-cap (mark \"A\" 1)))\n"
+             "         (r14 (otel-set-sampler-cfg (mark \"B\" 1) (mark \"C\" 2) (mark \"D\" 3)))\n"
+             "         (r15 (otel-ring-drain (mark \"E\" 1) (mark \"F\" 10)))\n"
+             "         (r16 (otel-provider-activate (mark \"G\" 1) (mark \"H\" 64) (mark \"I\" 4096)))\n"
+             "         (r17 (otel-provider-begin-shutdown (mark \"J\" 1)))\n"
+             "         (r18 (otel-provider-finish-shutdown (mark \"K\" 1) t (mark \"L\" 7)))\n"
+             "         (r19 (otel-flush-fence-begin (mark \"M\" 1)))\n"
+             "         (r20 (otel-flush-fence-check (mark \"N\" 1) (mark \"O\" 0)))\n"
+             "         (r21 (otel-with-sync-op (tk (mark \"P\" 1))\n"
+             "                (let* ((d (otel-ring-drain-op tk (mark \"Q\" 4)))\n"
+             "                       (a (otel-ack-export-op tk (mark \"R\" 0)))\n"
+             "                       (f (otel-finish-shutdown-op tk t (mark \"S\" 1))))\n"
+             "                  (list (car d) (car a) (car f)))))\n"
+             "         (r25 (otel-stats-snapshot (mark \"T\" 1)))\n"
+             "         (r26 (otel-refresh-clock-offset (mark \"U\" 1)))\n"
+             "         (r27 (otel-seed-prng (mark \"V\" 1) (mark \"W\" 99)))\n"
+             "         (r28 (otel-allow-degraded-prng (mark \"X\" 1)))\n"
+             "         (r29 (otel-incarnation-status (mark \"Y\" 1)))\n"
+             "         (r30 (otel-after-fork)))\n"
+             "    (list (cdr r12) (car r13) (car r14) (len (cdr r15)) (cdr r16) (cdr r17)\n"
+             "          (car r18) (cdr r19) (cdr r20) r21 (len (cdr r25)) (cdr r26)\n"
+             "          (car r27) (car r28) (cdr r29) (car r30))))\n"))
+         (rc (compile-src dir "forms12_30" src '("--no-otel")))
+         (rr (if (fx= (nth 0 rc) 0) (run-cmd (list (cat dir "/forms12_30.bin") "--call" "main")) '(-1 "" "" "")))
+         (out (nth 1 rr)))
+    (check "forms-12-30-ltr-operands-and-return-pairs"
+      (and (fx= (nth 0 rc) 0) (fx= (nth 0 rr) 0)
+           (has-sub-p out "ABCDEFGHIJKLMNOPQRSTUVWXY")
+           (has-sub-p out "(\"otel-disabled\" t t 0 \"otel-disabled\" 0 t 0 t (t t t) 7 0 t t 0 t)"))
+      (cat "c=" (nth 3 rc) " r=" (nth 3 rr))
+      fails)))
+
+;; ---------------------------------------------------------------------------
+;; 6. Pure otel-kv-* Return From --caps none & --otel + --fp-contract=fast
+;; ---------------------------------------------------------------------------
+
+;; Verify pure otel-kv-* constructors work under --caps none and cflags preserves both slot 11 and slot 12.
+(def- test-kv-and-cflags ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((kv-src
+           (cat
+             "(def mk-attrs ()\n"
+             "  (list (otel-kv-i64 \"a\" 7) (otel-kv-int \"b\" 9) (otel-kv-i64-hl \"c\" 1 2)\n"
+             "        (otel-kv-bool \"d\" t) (otel-kv-f64 \"e\" 1.5) (otel-kv-str \"f\" \"ok\")\n"
+             "        (otel-kv-bytes \"g\" \"xy\") (otel-kv-array \"h\" (list 1 2)) (otel-kv-kvlist \"i\" nil)))\n"
+             "(def main () (mk-attrs))\n"))
+         (rc (compile-src dir "pure_kv" kv-src '("--caps" "none" "--no-otel")))
+         (rr (if (fx= (nth 0 rc) 0) (run-cmd (list (cat dir "/pure_kv.bin") "--call" "main")) '(-1 "" "" "")))
+         (cf-r1 (comp-call "xa-xao-cmod-fp-contract-mode" "((nil nil nil #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil)) \"fast\")" '("--otel")))
+         ;; Verify both orders: put11 after put12 and put12 after put11!
+         (cf-chk-src
+           (cat
+             "(def main () -> i64\n"
+             "  (let* ((cf0 '(nil nil nil nil nil nil nil nil nil nil nil nil t))\n"
+             "         (cf1 (list nil nil nil nil nil nil nil nil nil nil nil \"fp-contract=fast\" t)))\n"
+             "    (if (and (equal (nth 11 cf1) \"fp-contract=fast\") (eq (nth 12 cf1) t) (eq (nth 12 cf0) t)) 1 0)))\n"))
+         (cf-p11 (comp-call "xa-xao-cflags-put11" "((nil nil nil nil nil nil nil nil nil nil nil nil t) 0 \"fp-contract=fast\" nil)" nil))
+         (cf-k11 (comp-call "xa-cflags-keep11" "((nil nil nil nil nil nil nil nil nil nil) (nil nil nil nil nil nil nil nil nil nil t \"fp-contract=fast\" t))" nil)))
+    (->> fails
+      (check "pure-otel-kv-from-caps-none"
+        (and (fx= (nth 0 rc) 0) (fx= (nth 0 rr) 0)
+             (has-sub-p (nth 1 rr) "(otel-kv-i64 \"a\" 7)")
+             (has-sub-p (nth 1 rr) "(otel-kv-str \"f\" \"ok\")")
+             (has-sub-p (nth 1 rr) "(otel-kv-i64-hl \"c\" 1 2)"))
+        (cat "c=" (nth 3 rc) " r=" (nth 3 rr)))
+      (check "cflags-put11-preserves-slot12-otel"
+        (and (fx= (nth 0 cf-p11) 0) (has-sub-p (nth 1 cf-p11) "\"fp-contract=fast\" t)"))
+        (nth 3 cf-p11))
+      (check "cflags-keep11-preserves-slot10-11-12"
+        (and (fx= (nth 0 cf-k11) 0) (has-sub-p (nth 1 cf-k11) "t \"fp-contract=fast\" t)"))
+        (nth 3 cf-k11)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. AIR Verifier Unit Tests (4-Mode CFG, Loop, Catch Checkpoint & Negatives)
+;; ---------------------------------------------------------------------------
+
+;; Run AIR verifier unit tests directly via `xa-air-verify-str` inside the compiler.
+(def- check-air-case ((name str) (air-txt str) (want-ok bool) (want-sub str) (fails i64)) -> i64 (!io !exec)
+  (let* ((vr (comp-call "xa-air-verify-str" (cat "(" (format-sexp air-txt) ")") nil))
+         (vout (nth 1 vr))
+         (passed (and (fx= (nth 0 vr) 0)
+                      (if want-ok
+                        (has-sub-p vout "(t nil)")
+                        (and (has-sub-p vout "(nil ")
+                             (or (fx= (len want-sub) 0) (has-sub-p vout want-sub)))))))
+    (check name passed (cat "rc=" (str (nth 0 vr)) " out=" vout " err=" (nth 2 vr)) fails)))
+
+;; Execute positive and negative AIR CFG LIFO scope-token + callee-derived capability verifier tests.
+(def- test-air-verifier ((fails i64)) -> i64 (!io !exec)
+  (let* (
+         ;; Positive 1: 4-mode with-span CFG (commit on one branch, skip on other, join, span_end, ret)
+         (pos-4mode
+           "(air-module m (func f ((c b1)) -> (val) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1))
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (br c (b_com) (b_skip)))
+             (block b_com ()
+               (call.rt (sym rt_otel_span_commit) t0 (i 1))
+               (jump (b_end)))
+             (block b_skip ()
+               (jump (b_end)))
+             (block b_end ()
+               (call.rt (sym rt_otel_span_end) t0)
+               (= (v val) (h.const (i 0)))
+               (ret v))))")
+         ;; Positive 2: loop re-entry reset
+         (pos-loop
+           "(air-module m (func f ((c b1)) -> (val) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ((c b1)) (jump (hdr)))
+             (block hdr ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (call.rt (sym rt_otel_span_commit) t0 (i 1))
+               (call.rt (sym rt_otel_span_end) t0)
+               (br c (hdr) (done)))
+             (block done ()
+               (= (v val) (h.const (i 0)))
+               (ret v))))")
+         ;; Positive 3: h.catch.enter checkpoint (outer span intact, inner span opened/committed/ended)
+         (pos-catch
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap div) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (h.catch.enter (blk hdl))
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (call.rt (sym rt_otel_span_commit) t1 (i 1))
+               (call.rt (sym rt_otel_span_end) t1)
+               (h.catch.exit)
+               (call.rt (sym rt_otel_span_end) t0)
+               (= (v val) (h.const (i 0)))
+               (ret v))
+             (block hdl ((ev val)) (attrs handler)
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret ev))))")
+         ;; Positive 4: SYNC_OP + op-bound drain/ack
+         (pos-sync
+           "(air-module m (func f ((cap val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps trace io))
+             (block b0 ((cap val))
+               (= (tk i64) (call.rt (sym rt_otel_sync_op_enter) cap))
+               (= (r0 val) (call.rt (sym rt_otel_ring_drain_op) tk (i 8)))
+               (call.rt (sym rt_otel_ack_export_op) tk (i 0))
+               (call.rt (sym rt_otel_sync_op_exit) tk)
+               (ret r0))))")
+         ;; Negative 1: same-depth catch replacement (popping outer t0 inside catch and pushing t1)
+         (neg-catch-repl
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (h.catch.enter (blk hdl))
+               (call.rt (sym rt_otel_span_end) t0)
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (h.catch.exit)
+               (call.rt (sym rt_otel_span_end) t1)
+               (= (v val) (h.const (i 0)))
+               (ret v))
+             (block hdl ((ev val))
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret ev))))")
+         ;; Negative 2: outer checkpoint commit inside h.catch.enter
+         (neg-catch-commit
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (h.catch.enter (blk hdl))
+               (call.rt (sym rt_otel_span_commit) t0 (i 1))
+               (h.catch.exit)
+               (call.rt (sym rt_otel_span_end) t0)
+               (= (v val) (h.const (i 0)))
+               (ret v))
+             (block hdl ((ev val))
+               (call.rt (sym rt_otel_span_end) t0)
+               (ret ev))))")
+         ;; Negative 3: scope-transition tailcall.rt unconditionally rejected
+         (neg-tailcall
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
+             (block b0 ()
+               (= (t0 i64) (call.rt (sym rt_otel_span_enter)))
+               (tailcall.rt (sym rt_otel_span_end) t0))))")
+         ;; Negative 4: block-param double-commit (branch A commits t1, branch B skips t2, merge(p) commits p!)
+         (neg-bparam-dcom
+           "(air-module m (func f ((c b1)) -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
+             (block b0 ((c b1)) (br c (b1) (b2)))
+             (block b1 ()
+               (= (t1 i64) (call.rt (sym rt_otel_span_enter)))
+               (call.rt (sym rt_otel_span_commit) t1 (i 1))
+               (jump (merge t1)))
+             (block b2 ()
+               (= (t2 i64) (call.rt (sym rt_otel_span_enter)))
+               (jump (merge t2)))
+             (block merge ((p i64))
+               (call.rt (sym rt_otel_span_commit) p (i 1))
+               (call.rt (sym rt_otel_span_end) p)
+               (= (v val) (h.const (i 0)))
+               (ret v))))")
+         ;; Negative 5: callee-derived capability violation on call.rt and tailcall.rt + privileged internal leaf
+         (neg-cap-call
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps))
+             (block b0 ()
+               (= (v val) (call.rt (sym rt_otel_ctx_get)))
+               (ret v))))")
+         (neg-cap-tail
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace))
+             (block b0 ()
+               (tailcall.rt (sym rt_otel_claim_drain_cap)))))")
+         (neg-priv
+           "(air-module m (func f () -> (val) (attrs (effects read write alloc move hp trap) (caps trace io))
+             (block b0 ()
+               (call.rt (sym rt_otel_unwind_to_depth))
+               (= (v val) (h.const (i 0)))
+               (ret v))))")
+         ;; Negative 6: op-bound call without live top SYNC_OP token
+         (neg-op-tok
+           "(air-module m (func f ((fake i64)) -> (val) (attrs (effects read write alloc move hp trap) (caps trace io))
+             (block b0 ((fake i64))
+               (= (v val) (call.rt (sym rt_otel_ring_drain_op) fake (i 8)))
+               (ret v))))"))
+    (->> fails
+      (check-air-case "air-pos-4mode-cfg" pos-4mode t "")
+      (check-air-case "air-pos-loop-reset" pos-loop t "")
+      (check-air-case "air-pos-catch-checkpoint" pos-catch t "")
+      (check-air-case "air-pos-sync-op-tok" pos-sync t "")
+      (check-air-case "air-neg-same-depth-catch-repl"
+        neg-catch-repl
+        nil
+        "checkpoint")
+      (check-air-case "air-neg-outer-checkpoint-commit"
+        neg-catch-commit
+        nil
+        "checkpoint")
+      (check-air-case "air-neg-scope-tailcall-rt"
+        neg-tailcall
+        nil
+        "tailcall.rt is forbidden")
+      (check-air-case "air-neg-bparam-double-commit"
+        neg-bparam-dcom
+        nil
+        "double-commit")
+      (check-air-case "air-neg-callee-cap-call-rt"
+        neg-cap-call
+        nil
+        "Capability violation")
+      (check-air-case "air-neg-callee-cap-tailcall-rt"
+        neg-cap-tail
+        nil
+        "Capability violation")
+      (check-air-case "air-neg-priv-internal-otel-rt"
+        neg-priv
+        nil
+        "Privileged OTel")
+      (check-air-case "air-neg-forged-op-bound-tok" neg-op-tok nil "SYNC_OP"))))
+
+;; ---------------------------------------------------------------------------
+;; 8. CAP_SOURCE_DEP, 3-Object A -> B -> B.helper -> C Purity, COMDAT & Mixed OTel
+;; ---------------------------------------------------------------------------
+
+;; Verify 3-object XAO link, same-mask purity replacement in C, bitwise cap-mask check, COMDAT winner, and mixed OTel rejection.
+(def- test-xao-cap-source-dep ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((c-pure "(def c-leaf ((x i64)) -> str (str (fx+ x 1)))\n")
+         (b-src
+           (cat
+             "(def- b-helper ((x i64)) -> str (c-leaf x))\n"
+             "(def b-meta ((x i64)) -> str (b-helper x))\n"))
+         (a-src
+           (cat
+             "(def main () -> i64 !trace\n"
+             "  (with-span (b-meta 41) nil 42))\n"))
+         (c-path (cat dir "/u_c.aln"))
+         (b-path (cat dir "/u_b.aln"))
+         (a-path (cat dir "/u_a.aln"))
+         (man-path (cat dir "/chain.manifest"))
+         (cdir (cat dir "/xao_cache"))
+         (out-ok (cat dir "/chain_ok"))
+         (_w1 (write-file c-path c-pure))
+         (_w2 (write-file b-path b-src))
+         (_w3 (write-file a-path a-src))
+         (_w4 (write-file man-path (cat c-path "\n" b-path "\n" a-path "\n")))
+         (r-ok (run-cmd (list "build/alien-link" "--manifest" man-path "--out-elf" out-ok
+                              "--compiler" "build/alien-compiler" "--cache-dir" cdir)))
+         (r-run (if (fx= (nth 0 r-ok) 0) (run-cmd (list out-ok "--call" "main")) '(-1 "" "" "")))
+         ;; Now replace C with same-mask (cap_mask == 0!) mutating strbuf implementation while A & B stay cached!
+         (_w5 (write-file c-path
+                "(def c-leaf ((x i64)) -> str (let ((b (strbuf-new 8))) (strbuf-push-str! b \"m\") (strbuf-to-str b)))\n"))
+         (r-mut (run-cmd (list "build/alien-link" "--manifest" man-path "--out-elf" (cat dir "/chain_mut")
+                               "--compiler" "build/alien-compiler" "--cache-dir" cdir)))
+         ;; Now replace C with same-mask (cap_mask == 0!) uncaught return-val escape!
+         (_w6 (write-file c-path "(def c-leaf ((x i64)) -> str (return-val \"esc\"))\n"))
+         (r-esc (run-cmd (list "build/alien-link" "--manifest" man-path "--out-elf" (cat dir "/chain_esc")
+                               "--compiler" "build/alien-compiler" "--cache-dir" cdir)))
+         ;; Unit test COMDAT winner, bitwise CAP_SOURCE_DEP mask, and mixed --otel/--no-otel directly via alien-link!
+         (unit-src
+           (cat
+             "(import str :as s)\n"
+             "(def mk-sd ((sym str) (cm i64) (rp i64)) -> str\n"
+             "  (bytes-concat (list (bytes-u32 (len sym)) sym (bytes-u32 cm) (bytes-u32 rp))))\n"
+             "(def mk-pg1 ((nm str) (flg i64)) -> str\n"
+             "  (bytes-concat (list (bytes-u32 1) (bytes-u32 (len nm)) nm (bytes-u32 flg) (bytes-u32 0) (bytes-u32 0))))\n"
+             "(def main () -> i64 0)\n"))
+         (f1 (check "xao-3obj-pure-chain-links-and-runs"
+               (and (fx= (nth 0 r-ok) 0) (fx= (nth 0 r-run) 0) (has-sub-p (nth 1 r-run) "42"))
+               (cat "link=" (nth 3 r-ok) " run=" (nth 3 r-run)) fails))
+         (f2 (check "xao-3obj-same-mask-mut-replacement-rejected"
+               (and (not (fx= (nth 0 r-mut) 0))
+                    (has-sub-p (nth 3 r-mut) "CAP_SOURCE_DEP transitive purity violation")
+                    (has-sub-p (nth 3 r-mut) "b-meta -> b-helper -> c-leaf"))
+               (nth 3 r-mut) f1))
+         (f3 (check "xao-3obj-same-mask-return-val-replacement-rejected"
+               (and (not (fx= (nth 0 r-esc) 0))
+                    (has-sub-p (nth 3 r-esc) "CAP_SOURCE_DEP transitive purity violation")
+                    (has-sub-p (nth 3 r-esc) "return-val"))
+               (nth 3 r-esc) f2))
+         ;; Now test bitwise mask violation (C becomes !io with cached A expecting mask 0) + COMDAT & mixed-otel via alien-link --call!
+         (_w7 (write-file c-path "(def c-leaf ((x i64)) -> str !io (print \"z\") \"z\")\n"))
+         (r-cap (run-cmd (list "build/alien-link" "--manifest" man-path "--out-elf" (cat dir "/chain_cap")
+                               "--compiler" "build/alien-compiler" "--cache-dir" cdir)))
+         ;; Test COMDAT winner + mixed-otel directly via alien-link exported functions (using a small compiled check against xal-*)
+         (t-src
+           (cat
+             "(def main () -> i64 !io\n"
+             "  (let* ((o-on (vec \"o1_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" t \"\" \"\"))\n"
+             "         (o-off (vec \"o2_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil \"\" \"\"))\n"
+             "         (e-mix (xal-detect-otel (list o-on o-off)))\n"
+             "         (e-same (xal-detect-otel (list o-off o-off)))\n"
+             "         (tdef-cd (bytes-concat (list (bytes-u32 0) (bytes-u32 14) \"xfn:__xat_cd_1\")))\n"
+             "         (pg-pure (bytes-concat (list (bytes-u32 1) (bytes-u32 10) \"__xat_cd_1\" (bytes-u32 1) (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (pg-imp (bytes-concat (list (bytes-u32 1) (bytes-u32 10) \"__xat_cd_1\" (bytes-u32 3) (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (sd-req (bytes-concat (list (bytes-u32 10) \"__xat_cd_1\" (bytes-u32 0) (bytes-u32 1))))\n"
+             "         (o-p (vec \"op_\" nil nil \"\" \"\" \"\" \"\" tdef-cd \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil \"\" pg-pure))\n"
+             "         (o-i (vec \"oi_\" nil nil \"\" \"\" \"\" \"\" tdef-cd \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil \"\" pg-imp))\n"
+             "         (o-c (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-req \"\"))\n"
+             "         (e-cd-ok (xal-verify-cap-source-deps (list (cons 0 o-p) (cons 1 o-i) (cons 2 o-c)) (map)))\n"
+             "         (e-cd-bad (xal-verify-cap-source-deps (list (cons 0 o-i) (cons 1 o-p) (cons 2 o-c)) (map)))\n"
+             "         (ce-io (put (map) \"__xat_cd_1\" (cons 0 1)))\n"
+             "         (sd-m0 (bytes-concat (list (bytes-u32 10) \"__xat_cd_1\" (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (o-cm (vec \"om_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-m0 \"\"))\n"
+             "         (e-bit (xal-verify-cap-source-deps (list (cons 0 o-p) (cons 1 o-cm)) ce-io)))\n"
+             "    (print (list (not (null e-mix)) (null e-same) (null e-cd-ok) (not (null e-cd-bad)) (not (null e-bit)))) 0))\n"))
+         (f4 (check "xao-3obj-cap-escalation-rejected"
+               (not (fx= (nth 0 r-cap) 0)) (nth 3 r-cap) f3))
+         (lsrc0 (read-file "build/xa_xao_linker_all.aln"))
+         (cut-pos (string-find lsrc0 "\n(def xa-cli-main ()" 0))
+         (lsrc (if (fx> cut-pos 0) (sub lsrc0 0 cut-pos) lsrc0))
+         (t-all (cat dir "/linker_unit.aln"))
+         (_wt (write-file t-all (cat lsrc "\n" t-src)))
+         (cd-bin (cat dir "/comdat_chk.bin"))
+         (r-cd-c (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" t-all "--bin" cd-bin)))
+         (r-cd-r (if (fx= (nth 0 r-cd-c) 0) (run-cmd (list cd-bin "--call" "main")) '(-1 "" "" "")))
+         (f5 (check "xao-mixed-otel-objects-rejected"
+               (and (fx= (nth 0 r-cd-c) 0) (fx= (nth 0 r-cd-r) 0) (has-sub-p (nth 1 r-cd-r) "(t t "))
+               (cat "c=" (nth 3 r-cd-c) " r=" (nth 3 r-cd-r)) f4)))
+    (check "xao-comdat-winner-and-bitwise-csrcdep"
+      (and (fx= (nth 0 r-cd-c) 0) (fx= (nth 0 r-cd-r) 0) (has-sub-p (nth 1 r-cd-r) "(t t t t t)"))
+      (cat "c=" (nth 3 r-cd-c) " r=" (nth 3 r-cd-r))
+      f5)))
+
+;; ---------------------------------------------------------------------------
+;; 9. Structural Shared-RT ABI Link Guard Relocations (`rt_lib_abi_v1_otel_off`)
+;; ---------------------------------------------------------------------------
+
+;; Verify `--lib-shared-rt` emits `rt_lib_abi_v1_otel_off` relocations on BOTH `alien_lib_init` and export wrappers,
+;; and `--emit-lib-rt` defines ONLY `rt_lib_abi_v1_otel_off` (zero `rt_otel_*` symbols).
+(def- test-shared-rt-abi-guard ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((lib-src
+           (cat
+             "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+             "(export-c \"my_add1\" add1 ((x i64)) -> i64)\n"))
+         (lib-p (cat dir "/shmod.aln"))
+         (mod-o (cat dir "/shmod.o"))
+         (rt-o (cat dir "/alien_rt.o"))
+         (_w (write-file lib-p lib-src))
+         (r-m (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--lib" "--lib-shared-rt"
+                             "--file" lib-p "--out-obj" mod-o)))
+         (r-rt (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--lib" "--emit-lib-rt"
+                              "--rt-from" mod-o "--out-obj" rt-o)))
+         (r-od (if (fx= (nth 0 r-m) 0) (run-cmd (list "/usr/bin/objdump" "-dr" mod-o)) '(-1 "" "" "")))
+         (r-nm (if (fx= (nth 0 r-rt) 0) (run-cmd (list "/usr/bin/objdump" "-t" rt-o)) '(-1 "" "" "")))
+         (od-out (nth 1 r-od))
+         (nm-out (nth 1 r-nm))
+         (p-init (string-find od-out "<alien_lib_init>:" 0))
+         (p-exp (string-find od-out "<my_add1>:" 0))
+         (has-init-rel (and (fx>= p-init 0)
+                            (let ((p-rel (string-find od-out "rt_lib_abi_v1_otel_off" p-init)))
+                              (and (fx>= p-rel 0) (fx< (fx- p-rel p-init) 256)))))
+         (has-exp-rel (and (fx>= p-exp 0)
+                           (let ((p-rel (string-find od-out "rt_lib_abi_v1_otel_off" p-exp)))
+                             (and (fx>= p-rel 0) (fx< (fx- p-rel p-exp) 256))))))
+    (->> fails
+      (check "shared-rt-mod-and-emit-lib-rt-build"
+        (and (fx= (nth 0 r-m) 0) (fx= (nth 0 r-rt) 0))
+        (cat "mod=" (nth 3 r-m) " rt=" (nth 3 r-rt)))
+      (check "shared-rt-mod-reloc-on-init-and-export"
+        (and (fx= (nth 0 r-od) 0) has-init-rel has-exp-rel)
+        (cat "init=" (str has-init-rel) " exp=" (str has-exp-rel)))
+      (check "shared-rt-defines-otel-off-and-0-rt-otel"
+        (and (fx= (nth 0 r-nm) 0)
+             (has-sub-p nm-out "rt_lib_abi_v1_otel_off")
+             (not (has-sub-p nm-out "rt_lib_abi_v1_otel_on"))
+             (not (has-sub-p nm-out "rt_otel_")))
+        nm-out))))
+
+;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (f0 0)
+         (f1 (test-zero-cost-parity dir f0))
+         (f2 (test-caps-sandbox-gates dir f1))
+         (f3 (test-meta-purity-and-vchk dir f2))
+         (f4 (test-sync-op-tok dir f3))
+         (f5 (test-forms-12-30-operands dir f4))
+         (f6 (test-kv-and-cflags dir f5))
+         (f7 (test-air-verifier f6))
+         (f8 (test-xao-cap-source-dep dir f7))
+         (f9 (test-shared-rt-abi-guard dir f8))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (if (fx= f9 0)
+      (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f9) " failure(s) ===")) 1))))

@@ -351,7 +351,7 @@
             (sys-unlink tmp-xao1)
             (cat "Compiler produced empty .xao for " label))
           (let ((raw (read-file tmp-xao1)))
-            (if (or (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7")) (xal-t18c-xao8-p raw))
+            (if (or (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7")) (xal-t18c-xao8-p raw) (xal-xao9-p raw))
               ;; Validate before authenticating: a malformed object must never be HMAC-signed into the cache,
               ;; where every later build would load it as a hit and fail (the raise unwinds to the job's xa-try).
               (progn
@@ -494,6 +494,13 @@
   (cond
     ((equal dp "on") (cat mode "+a64-dotprod"))
     ((equal dp "off") (cat mode "+no-a64-dotprod"))
+    (t mode)))
+
+;; Append `+otel` or `-otel` onto a compiler build mode when `--otel` or `--no-otel` is explicitly active.
+(def xal-compiler-build-mode-otel ((mode str) (otel str)) -> str
+  (cond
+    ((equal otel "on") (cat mode "+otel"))
+    ((equal otel "off") (cat mode "-otel"))
     (t mode)))
 
 ;; Detect the verification suffix in an internally constructed compiler build mode.

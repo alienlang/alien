@@ -739,7 +739,7 @@
     (let ((suf (sub nm 1 (len nm))))
       (not (or (equal suf "io") (equal suf "fs") (equal suf "fs-ro") (equal suf "fs-rw")
                (equal suf "net") (equal suf "exec") (equal suf "actors") (equal suf "jit")
-               (equal suf "try") (equal suf "dyn") (equal suf "pure")
+               (equal suf "try") (equal suf "dyn") (equal suf "ffi") (equal suf "trace") (equal suf "pure")
                (equal suf "vec") (equal suf "map") (equal suf "i64-vec") (equal suf "f64-vec")
                (equal suf "f32-vec") (equal suf "i32-vec") (equal suf "u8-vec"))))))
 

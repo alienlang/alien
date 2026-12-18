@@ -366,7 +366,7 @@
   (xa-split-ret-refinement-tp rawret stbl isstypes nil))
 
 ;; Whitelist of valid capability annotation names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`,
-;; `jit`, `try`, `dyn`, `ffi`).
+;; `jit`, `try`, `dyn`, `ffi`, `trace`).
 (def xa-cap-name-valid-p (low)
   (or (equal low "io")
     (equal low "fs-ro")
@@ -378,7 +378,8 @@
     (equal low "jit")
     (equal low "try")
     (equal low "dyn")
-    (equal low "ffi")))
+    (equal low "ffi")
+    (equal low "trace")))
 
 ;; Formats a list of capability symbols into `(!c1 !c2)` syntax for diagnostics and metadata.
 (def- xa-fmt-cap-list-loop (xs acc)

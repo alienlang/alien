@@ -1,7 +1,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [-g|--debug-info] [--debug-prefix-map OLD=NEW] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [-g|--debug-info] [--debug-prefix-map OLD=NEW] [--fp-contract=fast|off] [--otel|--no-otel] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -31,6 +31,7 @@
     ((not (equal (vec-get-or opts 13 "") "")) "--acr/--acr-coop cannot be combined with --self-test")
     ((not (equal (vec-get-or opts 14 "") "")) "--a64-lse/--no-a64-lse cannot be combined with --self-test")
     ((not (equal (vec-get-or opts 15 "") "")) "--a64-dotprod/--no-a64-dotprod cannot be combined with --self-test")
+    ((not (equal (vec-get-or opts 16 "") "")) "--otel/--no-otel cannot be combined with --self-test")
     (t "")))
 
 ;; Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
@@ -71,10 +72,13 @@
                   (as-json (at opts 6))
                   (a64-lse (vec-get-or opts 14 ""))
                   (a64-dp (vec-get-or opts 15 ""))
-                  (mode (xal-compiler-build-mode-dp
-                          (xal-compiler-build-mode-ex (at opts 9) (at opts 10) (vec-get-or opts 11 "")
-                            (vec-get-or opts 12 nil) (vec-get-or opts 13 "") a64-lse)
-                          a64-dp))
+                  (otel-m (vec-get-or opts 16 ""))
+                  (mode (xal-compiler-build-mode-otel
+                          (xal-compiler-build-mode-dp
+                            (xal-compiler-build-mode-ex (at opts 9) (at opts 10) (vec-get-or opts 11 "")
+                              (vec-get-or opts 12 nil) (vec-get-or opts 13 "") a64-lse)
+                            a64-dp)
+                          otel-m))
                   (target (at opts 8)))
              (cond
                ((and (not (equal a64-lse ""))
