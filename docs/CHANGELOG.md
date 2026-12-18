@@ -1,6 +1,6 @@
 # Alien Daily Changelog
 
-Daily engineering summaries of `main` since Alien's initial public snapshot (`74db74d495`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones.
+Daily engineering summaries of `main` since Alien's initial public snapshot (`74db74d495`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones, crediting community PR and issue contributors inline (or in a compact grouped `Community Contributors` bullet on high-volume days to keep entries readable).
 
 **Coverage:** `2026-12-02` through `2026-12-17` (`16` complete days, `5,014` first-parent commits on `main`).
 
