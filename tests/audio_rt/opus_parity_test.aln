@@ -432,10 +432,10 @@
 (def- push-s16-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i n) sb (push-s16-vec v (fx+ i 1) n (strbuf-push-u16! sb (fxand (clamp-s16 (f64-vec-ref v i)) 65535)))))
 
-;; Decode up to `max-pkts` packets from an RFC 8251 `.bit` vector into stereo 48 kHz int16 bytes.
-(def- decode-rfc-vec ((raw str) (pos i64) (n i64) (dec opus/OpusDecoder) (last-fr i64)
-                      (pkts i64) (max-pkts i64) (sb !strbuf)) -> str
-  (if (or (fx> (fx+ pos 8) n) (fx>= pkts max-pkts))
+;; Decode all packets from an RFC 8251 `.bit` vector into `ch`-channel 48 kHz int16 bytes.
+(def- decode-rfc-vec ((raw str) (pos i64) (n i64) (ch i64) (dec opus/OpusDecoder) (last-fr i64)
+                      (sb !strbuf)) -> str
+  (if (fx> (fx+ pos 8) n)
     (strbuf-to-str sb)
     (let* ((plen (bytes-u32be-at raw pos))
            (pstart (fx+ pos 8))
@@ -444,36 +444,38 @@
         ((fx> pend n) (strbuf-to-str sb))
         ((fx= plen 0)
          (match (opus/opus-decode-plc dec last-fr)
-           ((res/Err _) (decode-rfc-vec raw pend n dec last-fr (fx+ pkts 1) max-pkts sb))
+           ((res/Err _) (decode-rfc-vec raw pend n ch dec last-fr sb))
            ((res/Ok dp)
-            (decode-rfc-vec raw pend n (opus/opusdecodedpacket-decoder dp) last-fr (fx+ pkts 1) max-pkts
-                            (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* (opus/opusdecodedpacket-frames dp) 2) sb)))))
+            (decode-rfc-vec raw pend n ch (opus/opusdecodedpacket-decoder dp) last-fr
+                            (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* (opus/opusdecodedpacket-frames dp) ch) sb)))))
         (t
          (match (opus/opus-decode-packet dec (sub raw pstart pend))
-           ((res/Err _) (decode-rfc-vec raw pend n dec last-fr (fx+ pkts 1) max-pkts sb))
+           ((res/Err _) (decode-rfc-vec raw pend n ch dec last-fr sb))
            ((res/Ok dp)
             (let ((fr (opus/opusdecodedpacket-frames dp)))
-              (decode-rfc-vec raw pend n (opus/opusdecodedpacket-decoder dp) fr (fx+ pkts 1) max-pkts
-                              (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* fr 2) sb))))))))))
+              (decode-rfc-vec raw pend n ch (opus/opusdecodedpacket-decoder dp) fr
+                              (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* fr ch) sb))))))))))
 
-;; Verify one RFC 8251 test vector with `opus_compare -s -r 48000` (accepts `.dec` or `m.dec` per RFC 8251).
-(def- check-rfc-vec ((vec-dir str) (cmp-bin str) (work str) (id str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((bit-p (sh/path-join vec-dir (cat "testvector" id ".bit")))
-         (dec-p (sh/path-join vec-dir (cat "testvector" id ".dec")))
-         (out-p (sh/path-join work (cat "tv_" id ".s16")))
-         (ref-p (sh/path-join work (cat "tv_ref_" id ".s16")))
+;; Verify one full-length RFC 8251 test vector in `ch` channels (`1` = `m.dec`, `2` = `.dec`) with `opus_compare`.
+(def- check-rfc-vec-ch ((vec-dir str) (cmp-bin str) (work str) (id str) (ch i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((suf (if (fx= ch 1) "m" ""))
+         (bit-p (sh/path-join vec-dir (cat "testvector" id ".bit")))
+         (dec-p (sh/path-join vec-dir (cat "testvector" id suf ".dec")))
+         (out-p (sh/path-join work (cat "tv_" id suf ".s16")))
          (raw (read-file bit-p)))
-    (match (opus/opus-decoder-new 2)
+    (match (opus/opus-decoder-new ch)
       ((res/Err _) 1)
       ((res/Ok d0)
-       (let* ((pcm (decode-rfc-vec raw 0 (len raw) d0 960 0 250 (strbuf-new 65536)))
-              (ref-all (read-file dec-p))
-              (use-len (if (fx< (len pcm) (len ref-all)) (len pcm) (len ref-all))))
-         (write-file out-p (sub pcm 0 use-len))
-         (write-file ref-p (sub ref-all 0 use-len))
-         (let ((r (sh/exec-cmd (list cmp-bin "-s" "-r" "48000" ref-p out-p) "")))
-           (print (cat "  RFC 8251 testvector" id " rc=" (str (at r 0)) ": " (s/trim (at r 2))))
+       (let* ((pcm (decode-rfc-vec raw 0 (len raw) ch d0 960 (strbuf-new 65536)))
+              (cmd (if (fx= ch 2) (list cmp-bin "-s" "-r" "48000" dec-p out-p) (list cmp-bin "-r" "48000" dec-p out-p))))
+         (write-file out-p pcm)
+         (let ((r (sh/exec-cmd cmd "")))
+           (print (cat "  RFC 8251 testvector" id suf " rc=" (str (at r 0)) ": " (s/trim (at r 2))))
            (if (fx= (at r 0) 0) 0 1)))))))
+
+;; Verify one full-length RFC 8251 test vector in both stereo and mono output modes.
+(def- check-rfc-vec ((vec-dir str) (cmp-bin str) (work str) (id str)) -> i64 (!io !fs !fs-ro !exec)
+  (fx+ (check-rfc-vec-ch vec-dir cmp-bin work id 2) (check-rfc-vec-ch vec-dir cmp-bin work id 1)))
 
 ;; Execute Suite 3 across all 12 official RFC 8251 vectors.
 (def- run-suite-3-vectors ((opus-src str) (vec-dir str) (work str)) -> i64 (!io !fs !fs-ro !exec)

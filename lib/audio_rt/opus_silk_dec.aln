@@ -35,6 +35,7 @@
   ;; Full mono/stereo SILK decoder state.
   (struct SilkDecState
     (channels i64)
+    (prev-stream-ch i64)
     (ch0 SilkChanDec)
     (ch1 SilkChanDec)
     (pred-prev-q13 i64-vec)
@@ -67,14 +68,14 @@
   ;; Construct a fresh SILK decoder state for `channels` (`1` or `2`).
   (def silk-dec-new ((channels i64)) -> SilkDecState
     (let ((cc (if (fx= channels 2) 2 1)))
-      (make-silkdecstate cc (chan-dec-new 16) (chan-dec-new 16)
+      (make-silkdecstate cc 0 (chan-dec-new 16) (chan-dec-new 16)
                          (i64-vec-make 2 0) (i64-vec-make 2 0) (i64-vec-make 2 0) nil
                          (st/silk-tables-new))))
 
   ;; Reset SILK decoder state while preserving output channel count and cached tables.
   (def silk-dec-reset ((dec SilkDecState)) -> SilkDecState
     (let ((cc (silkdecstate-channels dec)))
-      (make-silkdecstate cc (chan-dec-new 16) (chan-dec-new 16)
+      (make-silkdecstate cc 0 (chan-dec-new 16) (chan-dec-new 16)
                          (i64-vec-make 2 0) (i64-vec-make 2 0) (i64-vec-make 2 0) nil
                          (silkdecstate-tbl dec))))
 
@@ -801,8 +802,16 @@
                       (silkchandec-ec-prev-lag c) (silkchandec-prev-sig c) (silkchandec-lag-prev c)
                       (silkchandec-first-after-reset c) (silkchandec-loss-cnt c) rs))
 
+  ;; Reset side-channel prediction memory after mid-only frames without wiping its resampler.
+  (def- chan-reset-side-mem ((c SilkChanDec)) -> SilkChanDec
+    (make-silkchandec (silkchandec-fs-khz c) (silkchandec-lpc-order c) (silkchandec-ltp-mem-len c)
+                      (i64-vec-make 640 0) (i64-vec-make 16 0) (silkchandec-prev-nlsf c)
+                      (silkchandec-prev-gain-q16 c) 10 (silkchandec-ec-prev-sig c)
+                      (silkchandec-ec-prev-lag c) 0 100 t (silkchandec-loss-cnt c)
+                      (silkchandec-resamp c)))
+
   ;; Decode `n-frames` (`1`, `2`, or `3`) sequential SILK frames in one Opus frame payload.
-  (def- decode-silk-frames-loop ((f i64) (n-frames i64) (fs-khz i64) (nb i64) (stream-ch i64)
+  (def- decode-silk-frames-loop ((f i64) (n-frames i64) (fs-khz i64) (nb i64) (stream-ch i64) (s2m bool)
                                  (vad0 i64-vec) (vad1 i64-vec) (st SilkDecState) (dec rc/EcDec) (pcm !f64-vec))
     -> (values f64-vec SilkDecState rc/EcDec)
     (if (fx>= f n-frames)
@@ -822,7 +831,7 @@
           (let* ((c0-in (silkdecstate-ch0 st))
                  (c1-raw (silkdecstate-ch1 st))
                  (c1-in (if (and (fx= stream-ch 2) (not only-mid) (silkdecstate-prev-only-mid st))
-                          (chan-dec-new fs-khz) c1-raw))
+                          (chan-reset-side-mem c1-raw) c1-raw))
                  (cc0 (if (fx= f 0) 0 1)))
             (bind (mid-xq c0-1 d2) (decode-silk-chan tbl c0-in d1 (i64-vec-ref vad0 f) nb cc0)
               (bind (side-xq c1-1 d3)
@@ -842,16 +851,14 @@
                       (values mono-out mono-out nsm (silkdecstate-sside st))))
                   (bind (l48 rs0) (st/silk-resamp-up-fast tbl (silkchandec-resamp c0-1) l-int 0 flen fs-khz)
                     (bind (r48 rs1)
-                      (if (fx= cc 2)
-                        (if (fx= stream-ch 2)
-                          (st/silk-resamp-up-fast tbl (silkchandec-resamp c1-1) r-int 0 flen fs-khz)
-                          (values l48 (silkchandec-resamp c1-1)))
+                      (if (and (fx= cc 2) (or (fx= stream-ch 2) s2m))
+                        (st/silk-resamp-up-fast tbl (silkchandec-resamp c1-1) r-int 0 flen fs-khz)
                         (values l48 (silkchandec-resamp c1-1)))
                       (let* ((c0-2 (chan-with-resamp c0-1 rs0))
                              (c1-2 (chan-with-resamp c1-1 rs1))
-                             (st1 (make-silkdecstate cc c0-2 c1-2 ms-pred new-sm new-ss only-mid tbl))
+                             (st1 (make-silkdecstate cc stream-ch c0-2 c1-2 ms-pred new-sm new-ss only-mid tbl))
                              ((pcm1 !f64-vec) (write-pcm48 l48 r48 pcm (fx* (fx* f out48-n) cc) 0 out48-n cc)))
-                        (decode-silk-frames-loop (fx+ f 1) n-frames fs-khz nb stream-ch vad0 vad1 st1 d3 pcm1))))))))))))
+                        (decode-silk-frames-loop (fx+ f 1) n-frames fs-khz nb stream-ch nil vad0 vad1 st1 d3 pcm1))))))))))))
 
   ;; Decode one Opus SILK (or Hybrid SILK-layer) frame payload (`dur-half-ms in {20, 40, 80, 120}`,
   ;; `fs-khz in {8, 12, 16}`, `stream-ch in {1, 2}`), returning `(values pcm-48k new-state new-dec)`.
@@ -871,8 +878,17 @@
           (let* ((n-frames (case dur-half-ms (20 1) (40 1) (80 2) (else 3)))
                  (nb (if (fx= dur-half-ms 20) 2 4))
                  (flen (fx* nb (fx* 5 fs-khz)))
+                 (prev-ch (silkdecstate-prev-stream-ch st))
+                 (m2s (and (fx= stream-ch 2) (fx= prev-ch 1)))
+                 (s2m (and (fx= stream-ch 1) (fx= prev-ch 2)
+                           (fx= fs-khz (silkchandec-fs-khz (silkdecstate-ch0 st)))))
                  (c0-0 (chan-set-fs (silkdecstate-ch0 st) fs-khz))
-                 (c1-0 (chan-set-fs (silkdecstate-ch1 st) fs-khz)))
+                 (c1-0 (cond
+                         (m2s (chan-with-resamp (chan-dec-new fs-khz) (silkchandec-resamp c0-0)))
+                         ((fx= stream-ch 2) (chan-set-fs (silkdecstate-ch1 st) fs-khz))
+                         (t (silkdecstate-ch1 st))))
+                 (pred0 (if m2s (i64-vec-make 2 0) (silkdecstate-pred-prev-q13 st)))
+                 (sside0 (if m2s (i64-vec-make 2 0) (silkdecstate-sside st))))
             (bind (vad0 d1) (read-vad-bits 0 n-frames (i64-vec-make n-frames 0) dec)
               (bind (lb-f0 d2) (rc/ec-dec-bit-logp d1 1)
                 (bind (vad1 lb-f1 d3)
@@ -884,8 +900,8 @@
                     (bind (lbrr1 d5) (if (fx= stream-ch 2) (read-lbrr-flags tbl lb-f1 n-frames d4)
                                        (values (i64-vec-make n-frames 0) d4))
                       (bind (c0-1 c1-1 d6) (skip-lbrr-loop tbl 0 n-frames stream-ch nb flen lbrr0 lbrr1 c0-0 c1-0 d5)
-                        (let ((st0 (make-silkdecstate cc c0-1 c1-1 (silkdecstate-pred-prev-q13 st)
-                                                      (silkdecstate-smid st) (silkdecstate-sside st)
+                        (let ((st0 (make-silkdecstate cc stream-ch c0-1 c1-1 pred0
+                                                      (silkdecstate-smid st) sside0
                                                       (silkdecstate-prev-only-mid st) tbl)))
-                          (decode-silk-frames-loop 0 n-frames fs-khz nb stream-ch vad0 vad1 st0 d6
+                          (decode-silk-frames-loop 0 n-frames fs-khz nb stream-ch s2m vad0 vad1 st0 d6
                                                    (f64-vec-make (fx* total-48k cc) 0.0)))))))))))))))
