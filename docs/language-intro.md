@@ -594,6 +594,8 @@ build/alien --daemon-stop
 
 ## How This Was Built & Status
 
+See **[How Alien Is Built](HOW-ALIEN-IS-BUILT.md)** for the full multi-agent workflow, 3-model design/code review gates, automated recurring audits, and engineering standards.
+
 - **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
 - **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](CRYPTO-AUDIT-SCOPE.md)).
 - **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](#quickstart) below).
