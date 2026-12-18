@@ -183,16 +183,25 @@ theorem packSamplerWord_fits_u64 (mb ppm : Nat) (hmb : mb ≤ 8191) (hppm : ppm 
   unfold packSamplerWord64 POW2_51 POW2_50 at *
   omega
 
-/-! ## 4. 5-Arm `ParentBased` & Trace-Flag Bits `1..7` Preservation -/
+/-! ## 4. All 5 Sampler Kinds (`0..4`), 5-Arm `ParentBased` & 8-Bit Trace-Flag Preservation -/
 
+/-- Update bit 0 (sampled) while masking to 8 bits (`& 254`) and preserving W3C trace-flag bits `1..7`. -/
 def applyFlags (decision parentFlags : Nat) : Nat :=
-  let upper := (parentFlags / 2) * 2
+  let upper := ((parentFlags % 256) / 2) * 2
   if decision == SAMPLE_RECORD_AND_SAMPLE then upper + 1 else upper
 
+/-- `applyFlags` ALWAYS produces a valid 8-bit W3C trace-flags byte (`< 256`). -/
+theorem applyFlags_lt_256 (dec pf : Nat) :
+    applyFlags dec pf < 256 := by
+  dsimp only [applyFlags]
+  split <;> omega
+
 /-- Non-sampled W3C trace-flag bits `1..7` are preserved identically under every sampler decision. -/
-theorem applyFlags_preserves_upper_bits (dec pf : Nat) :
+theorem applyFlags_preserves_upper_bits (dec pf : Nat) (hpf : pf < 256) :
     (applyFlags dec pf) / 2 = pf / 2 := by
   dsimp only [applyFlags]
+  have hm : pf % 256 = pf := Nat.mod_eq_of_lt hpf
+  rw [hm]
   split <;> omega
 
 /-- Bit 0 (sampled) is `1` iff `decision = RECORD_AND_SAMPLE`. -/
@@ -218,6 +227,63 @@ def evalParentBased (mb thr : Nat) (hasParent parentRemote : Bool) (parentFlags 
     else if ps then (mb / 512) % 4
     else (mb / 2048) % 4
 
+/-- Full evaluator over all 5 sampler kinds (`0=AlwaysOff`, `1=AlwaysOn`, `2=Ratio`, `3=ParentBased`, `4=AlwaysRecord`). -/
+def evalSamplerWord (mb thr : Nat) (hasParent parentRemote : Bool) (parentFlags lo50 : Nat) : Nat × Nat :=
+  let dec :=
+    match mb % 8 with
+    | 0 => SAMPLE_DROP
+    | 1 => SAMPLE_RECORD_AND_SAMPLE
+    | 2 => evalRatio thr lo50
+    | 3 => evalParentBased mb thr hasParent parentRemote parentFlags lo50
+    | _ => SAMPLE_RECORD_ONLY
+  (dec, applyFlags dec (if hasParent then parentFlags else 0))
+
+theorem evalSamplerWord_valid_output (mb ppm : Nat) (hp pr : Bool) (pf lo50 : Nat)
+    (hcfg : validateSamplerCfg mb ppm = true) :
+    let out := evalSamplerWord mb (ratioThresholdU50 ppm) hp pr pf lo50
+    out.1 ≤ 2 ∧ out.2 < 256 := by
+  unfold validateSamplerCfg at hcfg
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hcfg
+  obtain ⟨⟨⟨⟨⟨⟨_hmb, _hppm⟩, _hk⟩, ha0⟩, ha1⟩, ha2⟩, ha3⟩ := hcfg
+  dsimp only [evalSamplerWord]
+  refine ⟨?_, applyFlags_lt_256 _ _⟩
+  cases mb % 8 with
+  | zero => simp [SAMPLE_DROP]
+  | succ k =>
+    cases k with
+    | zero => simp [SAMPLE_RECORD_AND_SAMPLE]
+    | succ k2 =>
+      cases k2 with
+      | zero =>
+        simp only [evalRatio, SAMPLE_RECORD_AND_SAMPLE, SAMPLE_DROP]
+        split <;> omega
+      | succ k3 =>
+        cases k3 with
+        | zero =>
+          simp only [evalParentBased]
+          cases hp
+          · simp only [Bool.not_false, ↓reduceIte, evalPbRoot]
+            cases (mb / 8) % 4 with
+            | zero => simp [SAMPLE_DROP]
+            | succ r1 =>
+              cases r1 with
+              | zero => simp [SAMPLE_RECORD_AND_SAMPLE]
+              | succ r2 =>
+                cases r2 with
+                | zero =>
+                  simp only [evalRatio, SAMPLE_RECORD_AND_SAMPLE, SAMPLE_DROP]
+                  split <;> omega
+                | succ _ => simp [SAMPLE_RECORD_ONLY]
+          · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            split
+            · exact ha0
+            · split
+              · exact ha1
+              · split
+                · exact ha2
+                · exact ha3
+        | succ _ => simp [SAMPLE_RECORD_ONLY]
+
 theorem evalParentBased_all_five_arms (mb thr lo50 : Nat) (pf : Nat) :
     evalParentBased mb thr false false pf lo50 = evalPbRoot ((mb / 8) % 4) thr lo50 ∧
     (pf % 2 = 1 → evalParentBased mb thr true true pf lo50 = (mb / 32) % 4) ∧
@@ -230,7 +296,7 @@ theorem evalParentBased_all_five_arms (mb thr lo50 : Nat) (pf : Nat) :
   · intro h; simp [evalParentBased, h]
   · intro h; simp [evalParentBased, h]
 
-/-! ## 5. Bounded `TailPolicy` & `TailBuffer` Cap Preservation -/
+/-! ## 5. Bounded `TailPolicy` & `TailBuffer` Cap Preservation (Subtraction Headroom Guards) -/
 
 def TAIL_MAX_TRACES : Nat := 4096
 def TAIL_MAX_SPANS : Nat := 256
@@ -277,10 +343,11 @@ theorem tailBufEmpty_inv (pol : TailPolicy) (hv : pol.Valid) :
   refine ⟨hv, by simp [tailBufEmpty], rfl, by simp [tailBufEmpty], ?_⟩
   intro kv hmem; simp [tailBufEmpty] at hmem
 
+/-- Admit a new trace using overflow-safe subtraction headroom (`spanBytes > maxTotalBytes - totalBytes`). -/
 def tailAdmitNew (b : TailBuf) (tid spanBytes : Nat) : TailBuf :=
   if b.entries.length ≥ b.pol.maxTraces ∨
      spanBytes > b.pol.maxTraceBytes ∨
-     b.totalBytes + spanBytes > b.pol.maxTotalBytes
+     spanBytes > b.pol.maxTotalBytes - b.totalBytes
   then b
   else ⟨b.pol, (tid, ⟨1, spanBytes⟩) :: b.entries, b.totalBytes + spanBytes⟩
 
@@ -301,26 +368,129 @@ theorem tailAdmitNew_preserves_inv (b : TailBuf) (tid spanBytes : Nat) (hinv : b
     · exact ⟨hv.2.2.1, h2⟩
     · exact hent kv hrest
 
-def tailEvictHead (b : TailBuf) : TailBuf :=
-  match b.entries with
-  | [] => b
-  | (_, e) :: rest => ⟨b.pol, rest, b.totalBytes - e.bytes⟩
+/-- Update an existing trace entry `tid` in `entries` if it fits subtraction headroom caps. -/
+def updateEntryIfFits (pol : TailPolicy) (totRem tid spanBytes : Nat) :
+    List (Nat × TailEntry) → Option (List (Nat × TailEntry))
+  | [] => none
+  | (k, e) :: rest =>
+    if k == tid then
+      if e.spans ≥ pol.maxSpans ∨ spanBytes > pol.maxTraceBytes - e.bytes ∨ spanBytes > totRem then
+        none
+      else
+        some ((k, ⟨e.spans + 1, e.bytes + spanBytes⟩) :: rest)
+    else
+      match updateEntryIfFits pol totRem tid spanBytes rest with
+      | none => none
+      | some rest' => some ((k, e) :: rest')
 
-theorem tailEvictHead_preserves_inv (b : TailBuf) (hinv : b.Inv) :
-    (tailEvictHead b).Inv := by
-  cases b with
-  | mk pol entries totalBytes =>
-    cases entries with
-    | nil => exact hinv
-    | cons kv rest =>
-      simp only [TailBuf.Inv] at hinv
-      obtain ⟨hv, hlen, hsum, htot, hent⟩ := hinv
-      simp only [tailEvictHead, TailBuf.Inv]
-      simp only [List.length_cons] at hlen
-      simp only [sumEntryBytes] at hsum
-      refine ⟨hv, by omega, by omega, by omega, ?_⟩
+def tailAdmitExisting (b : TailBuf) (tid spanBytes : Nat) : TailBuf :=
+  match updateEntryIfFits b.pol (b.pol.maxTotalBytes - b.totalBytes) tid spanBytes b.entries with
+  | none => b
+  | some entries' => ⟨b.pol, entries', b.totalBytes + spanBytes⟩
+
+private theorem updateEntryIfFits_props (pol : TailPolicy) (totRem tid spanBytes : Nat)
+    (es es' : List (Nat × TailEntry))
+    (hent : ∀ kv ∈ es, kv.2.spans ≤ pol.maxSpans ∧ kv.2.bytes ≤ pol.maxTraceBytes)
+    (h : updateEntryIfFits pol totRem tid spanBytes es = some es') :
+    es'.length = es.length ∧
+    sumEntryBytes es' = sumEntryBytes es + spanBytes ∧
+    spanBytes ≤ totRem ∧
+    (∀ kv ∈ es', kv.2.spans ≤ pol.maxSpans ∧ kv.2.bytes ≤ pol.maxTraceBytes) := by
+  induction es generalizing es' with
+  | nil => simp [updateEntryIfFits] at h
+  | cons kv rest ih =>
+    rcases kv with ⟨k, e⟩
+    unfold updateEntryIfFits at h
+    have he := hent (k, e) (List.mem_cons_self ..)
+    have hrest : ∀ x ∈ rest, x.2.spans ≤ pol.maxSpans ∧ x.2.bytes ≤ pol.maxTraceBytes :=
+      fun x hx => hent x (List.mem_cons_of_mem _ hx)
+    cases hk : (k == tid)
+    · simp only [hk, Bool.false_eq_true, ↓reduceIte] at h
+      cases hrec : updateEntryIfFits pol totRem tid spanBytes rest with
+      | none => simp [hrec] at h
+      | some rest' =>
+        simp only [hrec, Option.some.injEq] at h
+        subst h
+        obtain ⟨hl, hs, htr, hmem⟩ := ih rest' hrest hrec
+        refine ⟨by simp [hl], by simp [sumEntryBytes, hs]; omega, htr, ?_⟩
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hxr
+        · exact he
+        · exact hmem x hxr
+    · simp only [hk, ↓reduceIte] at h
+      split at h
+      · contradiction
+      · rename_i hok
+        injection h with hes; subst hes
+        refine ⟨by simp, by simp [sumEntryBytes]; omega, by omega, ?_⟩
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hxr
+        · dsimp only at he ⊢; exact ⟨by omega, by omega⟩
+        · exact hrest x hxr
+
+/-- Admitting a span into an existing trace preserves all 4 `TailBuf` invariants via subtraction headroom guards. -/
+theorem tailAdmitExisting_preserves_inv (b : TailBuf) (tid spanBytes : Nat) (hinv : b.Inv) :
+    (tailAdmitExisting b tid spanBytes).Inv := by
+  obtain ⟨hv, hlen, hsum, htot, hent⟩ := hinv
+  unfold tailAdmitExisting
+  cases hu : updateEntryIfFits b.pol (b.pol.maxTotalBytes - b.totalBytes) tid spanBytes b.entries with
+  | none => exact ⟨hv, hlen, hsum, htot, hent⟩
+  | some es' =>
+    obtain ⟨hl, hs, htr, hm⟩ := updateEntryIfFits_props b.pol (b.pol.maxTotalBytes - b.totalBytes) tid spanBytes b.entries es' hent hu
+    dsimp only [TailBuf.Inv]
+    refine ⟨hv, by omega, by omega, by omega, hm⟩
+
+/-- Evict an arbitrary trace key `tid` from `entries`, returning `(remaining, freedBytes)`. -/
+def removeKey (tid : Nat) : List (Nat × TailEntry) → List (Nat × TailEntry) × Nat
+  | [] => ([], 0)
+  | (k, e) :: rest =>
+    if k == tid then (rest, e.bytes)
+    else
+      let (rest', freed) := removeKey tid rest
+      ((k, e) :: rest', freed)
+
+def tailEvictKey (b : TailBuf) (tid : Nat) : TailBuf :=
+  let (entries', freed) := removeKey tid b.entries
+  ⟨b.pol, entries', b.totalBytes - freed⟩
+
+private theorem removeKey_props (tid : Nat) (es : List (Nat × TailEntry)) :
+    let res := removeKey tid es
+    res.1.length ≤ es.length ∧
+    sumEntryBytes res.1 + res.2 = sumEntryBytes es ∧
+    (∀ kv ∈ res.1, kv ∈ es) := by
+  induction es with
+  | nil =>
+    refine ⟨by simp [removeKey], by simp [removeKey, sumEntryBytes], ?_⟩
+    intro kv h; simp [removeKey] at h
+  | cons kv rest ih =>
+    rcases kv with ⟨k, e⟩
+    unfold removeKey
+    cases hk : (k == tid)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hl, hs, hsub⟩ := ih
+      refine ⟨by simp; omega, by simp [sumEntryBytes]; omega, ?_⟩
       intro x hx
-      exact hent x (List.mem_cons_of_mem kv hx)
+      simp only [List.mem_cons] at hx ⊢
+      rcases hx with rfl | hxr
+      · left; rfl
+      · right; exact hsub x hxr
+    · simp only [↓reduceIte]
+      refine ⟨by simp, by simp [sumEntryBytes]; omega, ?_⟩
+      intro x hx
+      exact List.mem_cons_of_mem _ hx
+
+/-- Evicting any trace key `tid` preserves all `TailBuf` invariants and exact total-byte conservation. -/
+theorem tailEvictKey_preserves_inv (b : TailBuf) (tid : Nat) (hinv : b.Inv) :
+    (tailEvictKey b tid).Inv := by
+  obtain ⟨hv, hlen, hsum, htot, hent⟩ := hinv
+  unfold tailEvictKey
+  obtain ⟨hl, hs, hsub⟩ := removeKey_props tid b.entries
+  dsimp only [TailBuf.Inv]
+  refine ⟨hv, by omega, by omega, by omega, ?_⟩
+  intro kv hmem
+  exact hent kv (hsub kv hmem)
 
 /-- Every invariant-respecting `TailBuf` obeys all 4 global Section 6.2 hard caps unconditionally. -/
 theorem tailBuf_global_caps (b : TailBuf) (hinv : b.Inv) :
