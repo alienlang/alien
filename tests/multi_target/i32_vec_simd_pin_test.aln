@@ -28,6 +28,12 @@
     "  (if (fx>= i n) dst\n"
     "    (let ((nv (fx+ (fx* (i32-vec-ref a i) 5) (fxxor (i32-vec-ref b i) (fx* i 7)))))\n"
     "      (xform-out (i32-vec-set dst i nv) a b (fx+ i 1) n))))\n"
+    ";; Non-SR multiplier (* 11) with no loop-carried vector IV: keeps `v.mul` on x64 and AArch64 2x128 NEON w256.\n"
+    "(def- xform-mul ((a !i32-vec) (i i64) (n i64) (c i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) a\n"
+    "    (let* ((v (i32-vec-ref a i))\n"
+    "           (nv (fxand (fxxor (fx+ (fx* v 11) c) 19) 1073741823)))\n"
+    "      (xform-mul (i32-vec-set a i nv) (fx+ i 1) n c))))\n"
     "(def- init-v ((a !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
     "  (if (fx>= i n) a (init-v (i32-vec-set a i (fxand i 1023)) (fx+ i 1) n)))\n"
     "(def- init-v-b ((a !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
@@ -59,16 +65,95 @@
     "  (if (fx> n 19) t\n"
     "    (if (and (check-out-len n 0) (check-out-len n (if (fx>= n 2) 2 0)))\n"
     "      (check-out-all (fx+ n 1)) nil)))\n"
+    "(def- check-mul-elems ((a &i32-vec) (i i64) (n i64) (s i64) (c i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((v0 (fxand i 1023))\n"
+    "           (exp (if (fx>= i s) (fxand (fxxor (fx+ (fx* v0 11) c) 19) 1073741823) v0)))\n"
+    "      (if (fx= (i32-vec-ref a i) exp) (check-mul-elems a (fx+ i 1) n s c) nil))))\n"
+    "(def- check-mul-len ((n i64) (s i64)) -> bool\n"
+    "  (let (((a !i32-vec) (xform-mul (init-v (i32-vec-make n 0) 0 n) s n 7)))\n"
+    "    (check-mul-elems a 0 n s 7)))\n"
+    "(def- check-mul-all ((n i64)) -> bool\n"
+    "  (if (fx> n 19) t\n"
+    "    (if (and (check-mul-len n 0) (check-mul-len n (if (fx>= n 2) 2 0)))\n"
+    "      (check-mul-all (fx+ n 1)) nil)))\n"
     "(def xa-cli-main () -> i64 !io\n"
-    "  (if (and (check-all 0) (check-out-all 0) (check-out-len 33 0) (check-out-len 33 3))\n"
+    "  (if (and (check-all 0) (check-out-all 0) (check-mul-all 0) (check-mul-len 33 0) (check-mul-len 33 3) (check-out-len 33 0) (check-out-len 33 3))\n"
     "    (progn (print \"OK\") 0)\n"
     "    (progn (print \"FAIL\") 1)))\n"))
+
+(def- pin-a64-u16 ((bs str) (i i64)) -> i64
+  (fxor (char-code (string-ref bs i)) (fxshl (char-code (string-ref bs (fx+ i 1))) 8)))
 
 (def- pin-a64-u32 ((bs str) (i i64)) -> i64
   (fxor (char-code (string-ref bs i))
     (fxor (fxshl (char-code (string-ref bs (fx+ i 1))) 8)
       (fxor (fxshl (char-code (string-ref bs (fx+ i 2))) 16)
             (fxshl (char-code (string-ref bs (fx+ i 3))) 24)))))
+
+(def- pin-a64-u64 ((bs str) (i i64)) -> i64
+  (fxor (pin-a64-u32 bs i) (fxshl (pin-a64-u32 bs (fx+ i 4)) 32)))
+
+(def- pin-cstr-eq ((bs str) (off i64) (want str) (k i64) (wn i64)) -> bool
+  (cond
+    ((fx>= k wn) (and (fx< (fx+ off k) (len bs)) (fx= (char-code (string-ref bs (fx+ off k))) 0)))
+    ((fx>= (fx+ off k) (len bs)) nil)
+    ((fx= (char-code (string-ref bs (fx+ off k))) (char-code (string-ref want k)))
+     (pin-cstr-eq bs off want (fx+ k 1) wn))
+    (t nil)))
+
+;; Find ELF64 section header index with `sh_type == want-type` (2 = SHT_SYMTAB), or -1.
+(def- pin-elf-find-sh ((bs str) (shoff i64) (shent i64) (i i64) (n i64) (want-type i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (pin-a64-u32 bs (fx+ shoff (fx+ (fx* i shent) 4))) want-type) i)
+    (t (pin-elf-find-sh bs shoff shent (fx+ i 1) n want-type))))
+
+;; Scan ELF64 `.symtab` entries `[off..end)` for symbol `want`; return `(file-start . file-end)` or nil.
+(def- pin-elf-scan-sym ((bs str) (shoff i64) (shent i64) (str-off i64) (off i64) (end i64) (want str))
+  (if (fx> (fx+ off 24) end) nil
+    (let ((st-name (pin-a64-u32 bs off)))
+      (if (pin-cstr-eq bs (fx+ str-off st-name) want 0 (len want))
+        (let* ((shndx (pin-a64-u16 bs (fx+ off 6)))
+               (st-val (pin-a64-u64 bs (fx+ off 8)))
+               (st-sz (pin-a64-u64 bs (fx+ off 16)))
+               (sec (fx+ shoff (fx* shndx shent)))
+               (sh-addr (pin-a64-u64 bs (fx+ sec 16)))
+               (sh-off (pin-a64-u64 bs (fx+ sec 24)))
+               (foff (fx+ sh-off (fx- st-val sh-addr))))
+          (if (and (fx> st-sz 0) (fx>= foff 0) (fx<= (fx+ foff st-sz) (len bs)))
+            (cons foff (fx+ foff st-sz))
+            nil))
+        (pin-elf-scan-sym bs shoff shent str-off (fx+ off 24) end want)))))
+
+;; Return `(file-start . file-end)` of ELF64 symbol `want` in `-g` binary `bs`, or nil.
+(def- pin-elf-fn-span ((bs str) (want str))
+  (let ((blen (len bs)))
+    (if (fx< blen 64) nil
+      (let* ((shoff (pin-a64-u64 bs 40))
+             (shent (pin-a64-u16 bs 58))
+             (shnum (pin-a64-u16 bs 60)))
+        (if (or (fx< shoff 0) (fx< shent 64) (fx<= shnum 0) (fx> (fx+ shoff (fx* shnum shent)) blen))
+          nil
+          (let ((sym-i (pin-elf-find-sh bs shoff shent 0 shnum 2)))
+            (if (fx< sym-i 0) nil
+              (let* ((sym-sh (fx+ shoff (fx* sym-i shent)))
+                     (sym-off (pin-a64-u64 bs (fx+ sym-sh 24)))
+                     (sym-sz (pin-a64-u64 bs (fx+ sym-sh 32)))
+                     (str-i (pin-a64-u32 bs (fx+ sym-sh 40))))
+                (if (or (fx< sym-off 0) (fx< sym-sz 0) (fx> (fx+ sym-off sym-sz) blen) (fx< str-i 0) (fx>= str-i shnum))
+                  nil
+                  (let ((str-off (pin-a64-u64 bs (fx+ (fx+ shoff (fx* str-i shent)) 24))))
+                    (if (or (fx< str-off 0) (fx> str-off blen))
+                      nil
+                      (pin-elf-scan-sym bs shoff shent str-off sym-off (fx+ sym-off sym-sz) want))))))))))))
+
+;; Extract AIR-L text of function `fname`, or "".
+(def- pin-fn-text ((ir str) (fname str)) -> str
+  (let ((i (string-find ir (cat "(func " fname " ") 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find ir "\n  (func " (fx+ i 1))))
+        (sub ir i (if (fx< j 0) (len ir) j))))))
 
 (def- pin-a64-cf-p ((w i64)) -> bool
   (or (fx= (fxand w 4278190080) 3590324224)
@@ -98,11 +183,12 @@
                  (s2 (if (fx= (fxand w 4290772992) 2902458368) (fx+ stps 1) stps)))
              (pin-a64-win-ok bs start (fx+ i 4) end m2 s2)))))))
 
-;; True when a single <=192-byte straight-line AArch64 loop block contains >=2 NEON mul.4s, >=1 paired stp q, and a backward latch <= start.
+;; True when a single <=192-byte straight-line AArch64 loop block in `[i..n)` contains >=2 NEON mul.4s, >=1 paired stp q, and a backward latch <= start.
 (def- pin-a64-w256-loop-p ((bs str) (i i64) (n i64)) -> bool
-  (if (fx> (fx+ i 192) n) nil
-    (let ((w (pin-a64-u32 bs i)))
-      (if (and (fx= (fxand w 4292934656) 1319148544) (pin-a64-win-ok bs i i (fx+ i 192) 0 0)) t
+  (if (fx> (fx+ i 4) n) nil
+    (let ((w (pin-a64-u32 bs i))
+          (wend (if (fx< (fx+ i 192) n) (fx+ i 192) n)))
+      (if (and (fx= (fxand w 4292934656) 1319148544) (pin-a64-win-ok bs i i wend 0 0)) t
         (pin-a64-w256-loop-p bs (fx+ i 4) n)))))
 
 (def xa-cli-main () -> i64 (!exec !io !fs)
@@ -116,21 +202,23 @@
          (_w (write-file src (pin-test-src)))
          (_c1 (pin-run "./build/alien" (list "--file" src "-O2" "--verify-ir" "--out-elf" x64)))
          (_c2 (pin-run "./build/alien" (list "--file" src "-O2" "--emit-air-l" "--out" airl)))
-         (_c3 (pin-run "./build/alien" (list "--file" src "-O2" "--target" "aarch64-linux" "--verify-ir" "--out-elf" a64)))
+         (_c3 (pin-run "./build/alien" (list "--file" src "-O2" "-g" "--target" "aarch64-linux" "--verify-ir" "--out-elf" a64)))
          (_c4 (pin-run "./build/alien" (list "--file" src "-O2" "--target" "wasm32" "--verify-ir" "--out-obj" w32)))
          (ir (read-file airl))
+         (ir-mul (pin-fn-text ir "xform-mul"))
          (a64-bytes (read-file a64))
          (w32-bytes (read-file w32))
-         (a64-w256 (pin-a64-w256-loop-p a64-bytes 0 (len a64-bytes)))
+         (mul-span (pin-elf-fn-span a64-bytes "xform-mul"))
+         (a64-w256 (and (pairp mul-span) (pin-a64-w256-loop-p a64-bytes (car mul-span) (cdr mul-span))))
          (out (pin-run x64 nil))
          (_rm (sys-exec (list "/bin/rm" "-rf" tmp) "")))
     (cond
-      ((not (pin-contains ir "(v i32 8)"))
-       (error "i32_vec_simd_pin_test: missing 8-wide (v i32 8) AVX2 loop in AIR-L"))
-      ((not (pin-contains ir "v.mul"))
-       (error "i32_vec_simd_pin_test: missing v.mul in vectorized i32-vec AIR-L"))
+      ((not (pin-contains ir-mul "(v i32 8)"))
+       (error "i32_vec_simd_pin_test: missing 8-wide (v i32 8) AVX2 loop in xform-mul AIR-L"))
+      ((not (pin-contains ir-mul "v.mul"))
+       (error "i32_vec_simd_pin_test: missing v.mul in vectorized xform-mul AIR-L"))
       ((or (not a64-w256) (fx< (len w32-bytes) 256))
-       (error "i32_vec_simd_pin_test: missing AArch64 2x128 NEON w256 loop window (2x mul.4s + stp.q) or wasm32 artifact"))
+       (error "i32_vec_simd_pin_test: missing AArch64 2x128 NEON w256 loop window (2x mul.4s + stp.q) inside xform-mul or wasm32 artifact"))
       ((not (pin-contains out "OK"))
        (error (cat "i32_vec_simd_pin_test: elementwise runtime parity failed: " out)))
       (t
