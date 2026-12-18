@@ -24,8 +24,12 @@
   ;; The string limit every concatenated buffer must respect.
   (def- cap () -> i64 67108864)
 
-  ;; Entries covered by ranges.
-  (def- total ((rs (list Rng)) (acc i64)) -> i64 (if (null rs) acc (total (cdr rs) (fx+ acc (fx- (rng-hi (car rs)) (rng-lo (car rs)))))))
+  ;; Entries covered by ranges, saturating at 33554432 without 61-bit fixnum wraparound.
+  (def- total ((rs (list Rng)) (acc i64)) -> i64
+    (if (null rs)
+      acc
+      (let* ((r0 (car rs)) (d (fx- (rng-hi r0) (rng-lo r0))))
+        (if (fx> d (fx- 33554432 acc)) 33554432 (total (cdr rs) (fx+ acc d))))))
 
   ;; True when some array in cs (or below it) is dictionary-encoded.
   (def nested-dicts? ((cs (vec m/Array))) -> bool (any-dict-work cs 0 nil))
@@ -110,9 +114,12 @@
     (if (fx= (rng-lo x) (rng-hi x)) (cons 0 0)
       (let ((o (m/array-b1 (rng-a x)))) (cons (rd/offset-at o (rng-lo x) ow) (rd/offset-at o (rng-hi x) ow)))))
 
-  ;; Total length of the spans of ranges.
+  ;; Total length of the spans of ranges, saturating at 2147483648 without 61-bit wraparound.
   (def- spans-len ((rs (list Rng)) (ow i64) (acc i64)) -> i64
-    (if (null rs) acc (let ((sp (span-of (car rs) ow))) (spans-len (cdr rs) ow (fx+ acc (fx- (cdr sp) (car sp)))))))
+    (if (null rs)
+      acc
+      (let* ((sp (span-of (car rs) ow)) (d (fx- (cdr sp) (car sp))))
+        (if (fx> d (fx- 2147483648 acc)) 2147483648 (spans-len (cdr rs) ow (fx+ acc d))))))
 
   ;; Concatenates the value bytes of binary ranges.
   (def- value-bytes ((rs (list Rng)) (ow i64) (b !strbuf)) -> str
@@ -168,6 +175,13 @@
       (let ((v (validity-of rs n)))
         (finish (m/make-array ty n (cdr v) (car v) (whole (fixed-bytes rs w (strbuf-new (fx* n w)))) (m/empty-buf) (vec) d)))))
 
+  ;; True when every range in rs has the same DType ty and child array count kids.
+  (def- same-shape? ((rs (list Rng)) (ty m/DType) (kids i64)) -> bool
+    (or (null rs)
+        (let ((a (rng-a (car rs))))
+          (and (equal (m/array-type a) ty) (fx= (len (m/array-children a)) kids)
+               (same-shape? (cdr rs) ty kids)))))
+
   ;; Concatenates a leaf (non-nested) plain array range.
   (def- concat-leaf ((rs (list Rng)) (ty m/DType) (n i64)) -> (r/Result m/Array str)
     (let ((e (m/empty-buf)) (ow (offset-width ty)))
@@ -210,10 +224,11 @@
                                 (cons (CFStruct srs ty n v count c1 acc1) rest))))))))))
       ((null rs) (r/Err "arrow: nothing to concatenate"))
       (t
-       (let ((n (total rs 0)) (ty (m/array-type (rng-a (car rs)))))
+       (let* ((a0 (rng-a (car rs))) (n (total rs 0)) (ty (m/array-type a0)) (kids (len (m/array-children a0))))
          (cond
            ((fx> depth 64) (r/Err "arrow: arrays nest too deeply to concatenate"))
            ((fx> n 33554431) (r/Err "arrow: concatenation exceeds the vector cap"))
+           ((not (same-shape? (cdr rs) ty kids)) (r/Err "arrow: cannot concatenate arrays of different types or shapes"))
            (t
             (match (latest-dict rs nil nil)
               ((r/Err err) (r/Err err))
@@ -228,13 +243,13 @@
                  (let ((ow (offset-width ty)))
                    (match ty
                      ((m/TStruct)
-                      (let ((count (len (m/array-children (rng-a (car rs))))) (v (validity-of rs n)))
-                        (if (fx= count 0)
+                      (let ((v (validity-of rs n)))
+                        (if (fx= kids 0)
                           (match (finish (m/make-array ty n (cdr v) (car v) (m/empty-buf) (m/empty-buf) (vec) nil))
                             ((r/Err err) (r/Err err))
                             ((r/Ok a) (concat-loop t nil depth a stk)))
                           (concat-loop nil (struct-kid rs 0 nil) (fx+ depth 1) nil
-                                       (cons (CFStruct rs ty n v count 0 nil) stk)))))
+                                       (cons (CFStruct rs ty n v kids 0 nil) stk)))))
                      ((m/TFixedList s)
                       (concat-loop nil (fixed-kids rs s nil) (fx+ depth 1) nil (cons (CFFixed ty n (validity-of rs n)) stk)))
                      (_
@@ -249,12 +264,21 @@
                           ((r/Err err) (r/Err err))
                           ((r/Ok a) (concat-loop t nil depth a stk))))))))))))))))
 
+  ;; Validates every chunk tree before concatenation so forged/malformed inputs return Err cleanly.
+  (def- validate-chunks ((cs (vec m/Array)) (i i64)) -> (r/Result bool str)
+    (if (fx>= i (len cs))
+      (r/Ok t)
+      (ok-let ((_ok (rd/validate-tree (at cs i) 0))) (validate-chunks cs (fx+ i 1)))))
+
   ;; Whole-chunk ranges.
   (def- chunk-ranges ((cs (vec m/Array)) (i i64) (acc (list Rng))) -> (list Rng)
     (if (fx< i 0) acc (chunk-ranges cs (fx- i 1) (cons (make-rng (at cs i) 0 (m/array-length (at cs i))) acc))))
 
-  ;; The dictionary chunks cs as one array (the chunk itself when there is one).
+  ;; The dictionary chunks cs as one array (the chunk itself when there is one), validated upfront.
   (def concat-chunks ((cs (vec m/Array))) -> (r/Result m/Array str)
-    (cond ((fx= (len cs) 0) (r/Err "arrow: dictionary without values"))
-          ((fx= (len cs) 1) (r/Ok (at cs 0)))
-          (t (concat-loop nil (chunk-ranges cs (fx- (len cs) 1) nil) 0 nil nil)))))
+    (if (fx= (len cs) 0)
+      (r/Err "arrow: dictionary without values")
+      (ok-let ((_ok (validate-chunks cs 0)))
+        (if (fx= (len cs) 1)
+          (r/Ok (at cs 0))
+          (concat-loop nil (chunk-ranges cs (fx- (len cs) 1) nil) 0 nil nil))))))

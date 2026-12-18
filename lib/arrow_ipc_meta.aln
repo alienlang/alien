@@ -152,11 +152,13 @@
   ;; Decoding
   ;; ---------------------------------------------------------------------------
 
-  ;; A nonnegative 64-bit little-endian value below 2^60 at p, or -1 (negative values and BigInts are refused
+  ;; A nonnegative 64-bit little-endian value below 2^60 at p, or -1 (negative, out-of-bounds and BigInts are refused
   ;; without allocating).
   (def u60-at ((s str) (p i64)) -> i64
-    (let ((hi (bytes-u32-at s (fx+ p 4))))
-      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (bytes-u32-at s p)))))
+    (if (or (fx< p 0) (fx> p (fx- (len s) 8)))
+      -1
+      (let ((hi (bytes-u32-at s (fx+ p 4))))
+        (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (bytes-u32-at s p))))))
 
   ;; Custom metadata and the string byte budget left after it.
   (struct Kv (items (list (pair str str))) (bytes i64))
@@ -201,8 +203,8 @@
   (def max-precision ((bits i64)) -> i64 (case bits ((32) 9) ((64) 18) ((128) 38) ((256) 76) (else 0)))
 
   ;; True when a type's parameters are ones the reader accepts: Int widths 8 to 64, Date and Time units with their
-  ;; bit widths, time units 0 to 3, float precisions 0 to 2, decimal precision within its width, nonnegative
-  ;; fixed sizes. Builders check this before packing values.
+  ;; bit widths, time units 0 to 3, float precisions 0 to 2, decimal precision within its width and i32 scale,
+  ;; nonnegative i32 fixed sizes. Builders check this before packing values.
   (def type-ok? ((ty DType)) -> bool
     (match ty
       ((TInt bits _s) (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
@@ -211,9 +213,9 @@
       ((TTimestamp u _z) (unit-ok? u))
       ((TDuration u) (unit-ok? u))
       ((TFloat p) (and (fx>= p 0) (fx<= p 2)))
-      ((TDecimal p _s bits) (and (fx>= p 1) (fx<= p (max-precision bits))))
-      ((TFixedBinary w) (fx>= w 0))
-      ((TFixedList n) (fx>= n 0))
+      ((TDecimal p s bits) (and (fx>= p 1) (fx<= p (max-precision bits)) (fx>= s -2147483648) (fx<= s 2147483647)))
+      ((TFixedBinary w) (and (fx>= w 0) (fx<= w 2147483647)))
+      ((TFixedList n) (and (fx>= n 0) (fx<= n 2147483647)))
       (_ t)))
 
   ;; Decodes the parameterized type tables other than Int and temporal types.
@@ -376,13 +378,21 @@
       (if (null d) (r/Err "arrow: dictionary batch without data")
         (ok-let ((h (parse-record-batch d lim))) (r/Ok (make-dbheader id h delta))))))
 
-  ;; FieldNode i of a header: (length . null count), each -1 when invalid; callers check i against the count.
+  ;; FieldNode i of a header: (length . null count), each -1 when invalid or out of range.
   (def node-at ((h RbHeader) (i i64)) -> (pair i64 i64)
-    (let* ((v (rbheader-nodes h)) (p (fb/vec-at v i)) (s (fb/span-src v))) (cons (u60-at s p) (u60-at s (fx+ p 8)))))
+    (let ((v (rbheader-nodes h)))
+      (if (or (fx< i 0) (fx>= i (fb/span-count v)))
+        (cons -1 -1)
+        (let ((p (fb/vec-at v i)) (s (fb/span-src v)))
+          (cons (u60-at s p) (u60-at s (fx+ p 8)))))))
 
-  ;; Buffer i of a header: (offset . length), each -1 when invalid; callers check i against the count.
+  ;; Buffer i of a header: (offset . length), each -1 when invalid or out of range.
   (def buffer-at ((h RbHeader) (i i64)) -> (pair i64 i64)
-    (let* ((v (rbheader-buffers h)) (p (fb/vec-at v i)) (s (fb/span-src v))) (cons (u60-at s p) (u60-at s (fx+ p 8)))))
+    (let ((v (rbheader-buffers h)))
+      (if (or (fx< i 0) (fx>= i (fb/span-count v)))
+        (cons -1 -1)
+        (let ((p (fb/vec-at v i)) (s (fb/span-src v)))
+          (cons (u60-at s p) (u60-at s (fx+ p 8)))))))
 
   ;; A File footer: metadata version, schema, dictionary and record batch blocks and custom metadata.
   (struct Footer (version i64) (schema Schema) (dicts fb/Span) (batches fb/Span) (meta (list (pair str str))))

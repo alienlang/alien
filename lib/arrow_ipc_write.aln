@@ -267,9 +267,9 @@
   ;; True when every string has exactly w bytes.
   (def- widths-ok? ((xs (list str)) (w i64)) -> bool (or (null xs) (and (fx= (len (car xs)) w) (widths-ok? (cdr xs) w))))
 
-  ;; A fixed-size binary array; every value must have exactly w bytes.
+  ;; A fixed-size binary array; every value must have exactly w bytes (0 <= w <= 2^31 - 1).
   (def fixed-binary-array ((w i64) (xs (list str)) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (cond ((fx< w 0) (r/Err "arrow: invalid fixed-size binary width"))
+    (cond ((or (fx< w 0) (fx> w 2147483647)) (r/Err "arrow: invalid fixed-size binary width"))
           ((fx> (len xs) (max-entries)) (r/Err "arrow: too many entries"))
           ((not (widths-ok? xs w)) (r/Err "arrow: fixed-size binary value of the wrong width"))
           ((and (fx> w 0) (fx> (len xs) (fx/ 67108864 w))) (r/Err "arrow: binary data exceeds the 64 MiB string limit"))
@@ -291,10 +291,11 @@
           (t (pack-decimals (cdr xs) w bound (le-bytes! (car xs) w b)))))
 
   ;; A decimal array (bits 32, 64, 128 or 256, holding at most 9, 18, 38 or 76 digits) of unscaled integers below
-  ;; 10^precision in magnitude.
+  ;; 10^precision in magnitude, with scale fitting signed 32-bit FlatBuffers i32.
   (def decimal-array ((precision i64) (scale i64) (bits i64) (xs (list int)) (valid (? (list bool)))) -> (r/Result m/Array str)
     (let ((w (fxshr bits 3)) (n (len xs)))
-      (cond ((or (fx< precision 1) (fx> precision (m/max-precision bits))) (r/Err "arrow: invalid decimal type (precision 1 to 9, 18, 38 or 76 digits for 32, 64, 128 or 256 bits)"))
+      (cond ((or (fx< precision 1) (fx> precision (m/max-precision bits)) (fx< scale -2147483648) (fx> scale 2147483647))
+             (r/Err "arrow: invalid decimal type (precision 1 to 9, 18, 38 or 76 digits for 32, 64, 128 or 256 bits, i32 scale)"))
             ((fx> n (fx/ 67108864 w)) (r/Err "arrow: too many entries"))
             (t (ok-let ((v (validity valid n)) (d (pack-decimals xs w (expt10 precision 1) (strbuf-new (fx* n w)))))
                  (built (m/TDecimal precision scale bits) n v (whole d) (m/empty-buf) (vec)))))))
@@ -319,9 +320,9 @@
   ;; Largest element of a list of offsets (0 when empty).
   (def- fold-max ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (fold-max (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
 
-  ;; A fixed-size list array of n entries over one child of at least n * size entries.
+  ;; A fixed-size list array of n entries over one child of at least n * size entries (0 <= size <= 2^31 - 1).
   (def fixed-list-array ((size i64) (child m/Array) (n i64) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (if (or (fx< size 0) (fx< n 0) (fx> n (max-entries))) (r/Err "arrow: invalid fixed-size list")
+    (if (or (fx< size 0) (fx> size 2147483647) (fx< n 0) (fx> n (max-entries))) (r/Err "arrow: invalid fixed-size list")
       (ok-let ((v (validity valid n))) (built (m/TFixedList size) n v (m/empty-buf) (m/empty-buf) (vec child)))))
 
   ;; A struct array of n entries over child arrays of at least n entries each.
@@ -420,11 +421,31 @@
   (def- lengths-ok? ((cs (vec m/Array)) (i i64) (n i64)) -> bool
     (or (fx= i (len cs)) (and (fx= (m/array-length (at cs i)) n) (lengths-ok? cs (fx+ i 1) n))))
 
-  ;; Validates a schema by encoding it and decoding it back with the reader.
+  ;; True when a dictionary encoding has a signed 64-bit id and a valid integer index type.
+  (def- dictenc-ok? ((d m/DictEnc)) -> bool
+    (let ((id (m/dictenc-id d)) (ix (m/dictenc-index d)))
+      (and (>= id -9223372036854775808)
+           (<= id 9223372036854775807)
+           (match ix ((m/TInt _b _s) (m/type-ok? ix)) (_ nil)))))
+
+  ;; Iteratively validates every field's type and dictionary encoding parameters in O(1) Wasm32 stack.
+  (def- schema-fields-ok? ((fs (vec m/Field)) (i i64) (stk (list (pair (vec m/Field) i64)))) -> bool
+    (if (fx>= i (len fs))
+      (if (null stk) t (schema-fields-ok? (car (car stk)) (cdr (car stk)) (cdr stk)))
+      (let* ((f (at fs i)) (d (m/field-dict f)) (cs (m/field-children f)) (i1 (fx+ i 1)))
+        (if (and (m/type-ok? (m/field-type f)) (or (null d) (dictenc-ok? d)))
+          (if (fx= (len cs) 0)
+            (schema-fields-ok? fs i1 stk)
+            (schema-fields-ok? cs 0 (if (fx< i1 (len fs)) (cons (cons fs i1) stk) stk)))
+          nil))))
+
+  ;; Validates a schema's parameter bounds in O(1) stack, then encodes and decodes it back with the reader.
   (def- check-schema ((sc m/Schema)) -> (r/Result bool str)
-    (ok-let ((bytes (fb/finish (m/message-fb 1 (m/schema-fb sc) 0 nil))) (msg (m/parse-message bytes 0 (len bytes) (m/default-limits)))
-             (_s (m/parse-schema (m/message-header msg) (m/default-limits))))
-      (r/Ok t)))
+    (if (not (schema-fields-ok? (m/schema-fields sc) 0 nil))
+      (r/Err "arrow: schema contains out-of-range type or dictionary parameters")
+      (ok-let ((bytes (fb/finish (m/message-fb 1 (m/schema-fb sc) 0 nil))) (msg (m/parse-message bytes 0 (len bytes) (m/default-limits)))
+               (_s (m/parse-schema (m/message-header msg) (m/default-limits))))
+        (r/Ok t))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bodies and messages

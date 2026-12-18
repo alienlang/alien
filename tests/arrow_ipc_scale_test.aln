@@ -147,14 +147,61 @@
              (fx< t1 20000))
       (cat (str t1) "us") "")))
 
+;; Encapsulates a message with 8-byte metadata alignment for fast batch replication.
+(def- enc-aligned ((x fb/Fb) (body str)) -> str
+  (match (fb/finish x)
+    ((r/Ok b)
+     (let* ((pad (fxand (fx- 0 (len b)) 7))
+            (pb (if (fx= pad 0) b (cat b (sub (bytes-u64 0) 0 pad)))))
+       (cat (bytes-u32 4294967295) (bytes-u32 (len pb)) pb body)))
+    (_ "")))
+
+;; Builds a stream with k dictionary chunks (1 int32 entry each, values 1..k) followed by nb 1-row batches referencing index k - 1.
+(def- dict-many-stream ((k i64) (nb i64)) -> str
+  (match (delta-chain k)
+    ((r/Ok s1)
+     (let* ((prefix (sub s1 0 (fx- (len s1) 8)))
+            (rb (m/record-batch-fb 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 4)) -1))
+            (rb-msg (enc-aligned (m/message-fb 3 rb 8 nil) (cat (bytes-u32 (fx- k 1)) (bytes-u32 0)))))
+       (cat prefix (rep rb-msg (fx- nb 1)) (bytes-u32 4294967295) (bytes-u32 0))))
+    (_ "")))
+
+;; Measures reading a k-chunk dictionary stream with 20,000 1-row batches, returning ms or -1 on value/count mismatch.
+(def- read-dict-many-ms ((wire str) (expect-val i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (res (a/read-stream wire))
+         (dt (ms t0)))
+    (match res
+      ((r/Ok tb)
+       (let ((bs (a/table-batches tb)))
+         (if (fx= (len bs) 20000)
+           (let* ((dv0 (a/dict-value (at (m/batch-columns (car bs)) 0) 0))
+                  (dvn (a/dict-value (at (m/batch-columns (nth 19999 bs)) 0) 0)))
+             (if (and (not (null dv0)) (not (null dvn))
+                      (= (a/int-at (car dv0) (cdr dv0)) expect-val)
+                      (= (a/int-at (car dvn) (cdr dvn)) expect-val))
+               dt -1))
+           -1)))
+      (_ -1))))
+
+;; 20,000 one-row batches over a 4,096-chunk dictionary must stay O(1) per batch (within 3x + 60 ms of a 1-chunk dict).
+(def- dict-many-batches () -> str !io
+  (let* ((w1 (dict-many-stream 1 20000))
+         (w4096 (dict-many-stream 4096 20000))
+         (t1 (read-dict-many-ms w1 1))
+         (t4096 (read-dict-many-ms w4096 4096)))
+    (if (and (fx>= t1 0) (fx>= t4096 0) (fx< t4096 3000) (fx<= t4096 (fx+ (fx* 3 t1) 60)))
+      (cat (str t4096) "/" (str t1)) "")))
+
 ;; Runs the gates and prints their timings.
 (def main () -> str !io
   (let* ((tb (table 1000000)) (sc (car tb)) (b (cdr tb))
          (sp (cycle sc b nil -1 2000 1000)) (fp (cycle sc b t -1 2000 1000)) (sl (cycle sc b nil 0 6000 2000)) (fl (cycle sc b t 0 6000 2000))
-         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (bm (bomb)) (tr (traps)))
-    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal bm "") (equal tr ""))
+         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (dm (dict-many-batches)) (bm (bomb)) (tr (traps)))
+    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal dm "") (equal bm "") (equal tr ""))
       (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " lz4-batches=" cb " deltas=" dl
-           " bomb=" bm " traps=" tr)
+           " dict-20k=" dm " bomb=" bm " traps=" tr)
       (cat "ARROW_SCALE_OK rows=1000000 write/read-ms stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl
-           " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl " lz4-bomb-ms(full/refused/frame-bytes)=" bm
+           " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl
+           " dict-4096x20k-ms(4096/1)=" dm " lz4-bomb-ms(full/refused/frame-bytes)=" bm
            " traps=" tr))))
