@@ -2,30 +2,71 @@
 ;;; renderer, gesture arbitration, FlowBox, ScrollView, and LazyColumn emitter
 ;;; for Backend #6 (split from lib/touch/aot_kotlin_ui.aln for size hygiene).
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
-
 (module touch.aot_kotlin_compose
   (import touch.aot_native_features :as nf)
-  (export emit-kotlin-compose-views emit-kotlin-compose-views-for emit-kotlin-layout-boxes emit-kotlin-compose-container)
-
-  ;; Format optional nativeSlot/imageLoader parameter declarations for Compose helpers.
-  (def- kt-opt-params ((app-name str) (has-nat bool) (has-img bool)) -> str
-    (cat (if has-nat (cat ", nativeSlot: " app-name "NativeViewSlot") "")
-         (if has-img (cat ", imageLoader: " app-name "ImageLoader") "")))
-
-  ;; Format optional nativeSlot/imageLoader call arguments for Compose helpers.
-  (def- kt-opt-args ((has-nat bool) (has-img bool)) -> str
-    (cat (if has-nat ", nativeSlot" "")
-         (if has-img ", imageLoader" "")))
-
-  ;; Emit Jetpack Compose M3 helpers and optional max-rep/scroll/focus helpers.
-  (def- kt-ui-compose-a ((app-name str) (need-max-rep bool) (need-scroll-bound bool) (need-focus-act bool)) -> str
+  (export emit-kotlin-compose-views emit-kotlin-compose-views-for emit-kotlin-layout-boxes
+          emit-kotlin-compose-container emit-kotlin-rgba-helper emit-kotlin-i32-prop-helper
+          emit-kotlin-str-prop-helper emit-kotlin-bg-mod emit-kotlin-a11y-mod)
+  ;; Emit shared RgbaToColor helper.
+  (def emit-kotlin-rgba-helper ((app-name str)) -> str
     (cat "
 private fun " app-name "RgbaToColor(rgba: Int): Color {
   val r = (rgba ushr 24) and 0xFF; val g = (rgba ushr 16) and 0xFF
   val b = (rgba ushr 8) and 0xFF; val a = rgba and 0xFF
   return Color(red = r, green = g, blue = b, alpha = a)
 }
-
+"))
+  ;; Emit shared FindI32Prop helper.
+  (def emit-kotlin-i32-prop-helper ((app-name str)) -> str
+    (cat "
+private fun " app-name "FindI32Prop(vn: " app-name "Runtime.AlienVNode, pid: Int, dflt: Int): Int {
+  for (pr in vn.props) if (!pr.isStr && pr.propId == pid) return pr.i32Val
+  return dflt
+}
+"))
+  ;; Emit shared FindStrProp helper.
+  (def emit-kotlin-str-prop-helper ((app-name str)) -> str
+    (cat "
+private fun " app-name "FindStrProp(vn: " app-name "Runtime.AlienVNode, pid: Int): String {
+  for (pr in vn.props) if (pr.isStr && pr.propId == pid) return pr.strVal?.toUtf8String() ?: \"\"
+  return \"\"
+}
+"))
+  ;; Emit shared background/radius/border modifier block.
+  (def emit-kotlin-bg-mod ((app-name str)) -> str
+    (cat "  val bg = " app-name "FindI32Prop(vn, 1, 0)
+  val rad = " app-name "FindI32Prop(vn, 5, 0)
+  val shape = RoundedCornerShape((rad / 16f).dp)
+  if (rad > 0 || " app-name "FindI32Prop(vn, 12, 0) != 0) mod = mod.clip(shape)
+  if (bg != 0) mod = mod.background(" app-name "RgbaToColor(bg), shape)
+  val bw = " app-name "FindI32Prop(vn, 6, 0)
+  if (bw > 0) mod = mod.border((bw / 16f).dp, " app-name "RgbaToColor(" app-name "FindI32Prop(vn, 7, 0)), shape)\n"))
+  ;; Emit shared accessibility semantics modifier block.
+  (def emit-kotlin-a11y-mod ((app-name str)) -> str
+    (cat "  val tid = " app-name "FindStrProp(vn, 105)
+  val a11yTraits = " app-name "FindI32Prop(vn, 22, 0)
+  val a11yHidden = (a11yTraits and 4) != 0
+  if (!a11yHidden && tid.isNotEmpty()) mod = mod.testTag(tid)
+  val a11y = " app-name "FindStrProp(vn, 103); val arole = " app-name "FindStrProp(vn, 104)
+  if (!a11yHidden && (a11y.isNotEmpty() || arole.isNotEmpty() || (a11yTraits and 3) != 0)) {
+    mod = mod.semantics {
+      if (a11y.isNotEmpty()) contentDescription = a11y
+      if (arole == \"button\") role = Role.Button
+      else if (arole == \"image\") role = Role.Image
+      if ((a11yTraits and 1) != 0 || arole == \"header\") heading()
+      if ((a11yTraits and 2) != 0) selected = true
+    }
+  }\n"))
+  ;; Format optional nativeSlot/imageLoader parameter declarations for Compose helpers.
+  (def- kt-opt-params ((app-name str) (has-nat bool) (has-img bool)) -> str
+    (cat (if has-nat (cat ", nativeSlot: " app-name "NativeViewSlot") "")
+         (if has-img (cat ", imageLoader: " app-name "ImageLoader") "")))
+  ;; Format optional nativeSlot/imageLoader call arguments for Compose helpers.
+  (def- kt-opt-args ((has-nat bool) (has-img bool)) -> str
+    (cat (if has-nat ", nativeSlot" "") (if has-img ", imageLoader" "")))
+  ;; Emit Jetpack Compose M3 helpers and optional max-rep/scroll/focus helpers.
+  (def- kt-ui-compose-a ((app-name str) (need-max-rep bool) (need-scroll-bound bool) (need-focus-act bool)) -> str
+    (cat (emit-kotlin-rgba-helper app-name) "
 private val " app-name "RouteActiveLocal = compositionLocalOf { true }
 private val " app-name "ExitingRouteLocal = compositionLocalOf { false }
 private val " app-name "MountCacheLocal = compositionLocalOf<MutableMap<String, Long>?> { null }
@@ -45,22 +86,12 @@ private fun " app-name "ResolveMountId(
   }
   return if ((!routeActive || isStale) && cache != null) (cache[pathKey] ?: 0L) else 0L
 }
-
-private fun " app-name "FindI32Prop(vn: " app-name "Runtime.AlienVNode, pid: Int, dflt: Int): Int {
-  for (pr in vn.props) if (!pr.isStr && pr.propId == pid) return pr.i32Val
-  return dflt
-}
-
+" (emit-kotlin-i32-prop-helper app-name) "
 private fun " app-name "FindOptI32Prop(vn: " app-name "Runtime.AlienVNode, pid: Int): Int? {
   for (pr in vn.props) if (!pr.isStr && pr.propId == pid) return pr.i32Val
   return null
 }
-
-private fun " app-name "FindStrProp(vn: " app-name "Runtime.AlienVNode, pid: Int): String {
-  for (pr in vn.props) if (pr.isStr && pr.propId == pid) return pr.strVal?.toUtf8String() ?: \"\"
-  return \"\"
-}
-
+" (emit-kotlin-str-prop-helper app-name) "
 private fun " app-name "FindBind(vn: " app-name "Runtime.AlienVNode, evKind: Int): Long {
   for (bd in vn.binds) if (bd.evKind == evKind) return bd.handlerId
   return 0L
@@ -146,13 +177,10 @@ private fun Modifier." app-name "FocusableActivate(
 }
 ")
            "")))
-
   ;; Emit Compose BuildModifier helper tailored to reachable transforms, box styling, a11y, and gestures.
   (def- kt-ui-compose-mod ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-gest (nf/mf-has-gestures? mf))
-          (has-tx (nf/mf-has-transform? mf))
-          (has-bg (nf/mf-has-bg-style? mf))
-          (has-a11y (nf/mf-has-a11y? mf)))
+    (let ((has-gest (nf/mf-has-gestures? mf)) (has-tx (nf/mf-has-transform? mf))
+          (has-bg (nf/mf-has-bg-style? mf)) (has-a11y (nf/mf-has-a11y? mf)))
       (cat
         "
 @Composable
@@ -168,9 +196,7 @@ private fun "
         app-name
         "StateHolder,
   snap: "
-        app-name
-        "RevisionSnapshot,"
-        (if has-gest "\n  interactionSource: MutableInteractionSource? = null," "")
+        app-name "RevisionSnapshot," (if has-gest "\n  interactionSource: MutableInteractionSource? = null," "")
         "
   applyPadding: Boolean = true
 ): Modifier {
@@ -212,33 +238,8 @@ private fun "
     mod = mod.graphicsLayer(alpha = al, scaleX = sc, scaleY = sc, rotationZ = rotQ4 / 16f, translationX = txPx, translationY = tyPx)
   }\n")
           "")
-        (if has-bg
-          (cat "  val bg = " app-name "FindI32Prop(vn, 1, 0)
-  val rad = " app-name "FindI32Prop(vn, 5, 0)
-  val shape = RoundedCornerShape((rad / 16f).dp)
-  if (rad > 0 || " app-name "FindI32Prop(vn, 12, 0) != 0) mod = mod.clip(shape)
-  if (bg != 0) mod = mod.background(" app-name "RgbaToColor(bg), shape)
-  val bw = " app-name "FindI32Prop(vn, 6, 0)
-  if (bw > 0) mod = mod.border((bw / 16f).dp, " app-name "RgbaToColor(" app-name "FindI32Prop(vn, 7, 0)), shape)\n")
-          "")
-        (cond
-          (has-a11y
-           (cat "  val tid = " app-name "FindStrProp(vn, 105)
-  val a11yTraits = " app-name "FindI32Prop(vn, 22, 0)
-  val a11yHidden = (a11yTraits and 4) != 0
-  if (!a11yHidden && tid.isNotEmpty()) mod = mod.testTag(tid)
-  val a11y = " app-name "FindStrProp(vn, 103); val arole = " app-name "FindStrProp(vn, 104)
-  if (!a11yHidden && (a11y.isNotEmpty() || arole.isNotEmpty() || (a11yTraits and 3) != 0)) {
-    mod = mod.semantics {
-      if (a11y.isNotEmpty()) contentDescription = a11y
-      if (arole == \"button\") role = Role.Button
-      else if (arole == \"image\") role = Role.Image
-      if ((a11yTraits and 1) != 0 || arole == \"header\") heading()
-      if ((a11yTraits and 2) != 0) selected = true
-    }
-  }\n"))
-          (has-gest "  val a11yHidden = false\n")
-          (t ""))
+        (if has-bg (emit-kotlin-bg-mod app-name) "")
+        (cond (has-a11y (emit-kotlin-a11y-mod app-name)) (has-gest "  val a11yHidden = false\n") (t ""))
         (if has-gest
           (cat "  mod = " app-name "AttachGestures(mod, vn, mountId, rowInstanceId, holder, snap, interactionSource, a11yHidden)\n")
           "")
@@ -254,7 +255,6 @@ private fun "
           "  if (a11yHidden) mod = Modifier.clearAndSetSemantics {\n    invisibleToUser()\n    if (tid.isNotEmpty()) testTag = tid\n  }.then(mod)\n"
           "")
         "  return mod\n}\n")))
-
   ;; Emit gesture math helpers (ClampQ4 and QualifiesSwipe) when double-tap/long-press or multi-touch are reachable.
   (def- kt-ui-compose-gestures-hdr ((app-name str) (has-dt-lp bool) (has-mt bool)) -> str
     (cat (if (or has-dt-lp has-mt)
@@ -277,7 +277,6 @@ private fun " app-name "QualifiesSwipe(rawElapsed: Long, cumPanX: Float, cumPanY
 }
 ")
            "")))
-
   ;; Emit Jetpack Compose unified native gesture detectors tailored to reachable gesture events in mf.
   (def- kt-ui-compose-gestures ((app-name str) (mf nf/MirFeatures)) -> str
     (let ((has-dt-lp (or (nf/mf-has-event? mf 3) (nf/mf-has-event? mf 17)))
@@ -422,7 +421,6 @@ private fun " app-name "AttachGestures(
     mod = mod.pointerInput(mountId, snap.mountEpoch, rowInstanceId, routeActive, pinchHid, panHid, swipeHid, pInc, panInc, swInc) {
 ")
              "  return mod\n}\n"))))
-
   ;; Emit touchSlop- and ownership-gated multi-touch gesture loop closing AttachGestures.
   (def- kt-ui-compose-gestures-b ((app-name str)) -> str
     (cat "      awaitEachGesture {
@@ -542,7 +540,6 @@ private fun " app-name "AttachGestures(
           cancelled = true; throw ce
         } finally {
 "))
-
   ;; Emit multi-touch gesture finally cleanup closing AttachGestures.
   (def- kt-ui-compose-gestures-c ((app-name str)) -> str
     (cat "          val endPhase = if (cancelled) 3L else 2L
@@ -579,7 +576,6 @@ private fun " app-name "AttachGestures(
   return mod
 }
 "))
-
   ;; Emit Compose OverlayBox (AM_VIEW_BOX / ZSTACK) matching C lay_cross_size/lay_cross_pos stretch, alignment, and RTL.
   (def- kt-ui-overlay-box ((app-name str)) -> str
     (cat "
@@ -705,7 +701,6 @@ private fun " app-name "OverlayBox(
   Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 "))
-
   ;; Emit pure Compose FlowBox shared Q4 per-line flex partition + linear MeasurePolicy intrinsics.
   (def- kt-ui-flow-box-a ((app-name str)) -> str
     (cat "
@@ -845,7 +840,6 @@ private fun " app-name "FlowBox(
       override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
         if (axisIsVertical) flowMainIntr(measurables, density.toDouble(), false) else flowCrossIntr(measurables, width, density.toDouble(), false)
 "))
-
   ;; Emit pure Compose FlowBox measure pass with per-line flex, justify, align-content, and WRAP_REVERSE.
   (def- kt-ui-flow-box-b ((app-name str)) -> str
     (cat "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
@@ -975,7 +969,6 @@ private fun " app-name "FlowBox(
   Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 "))
-
   ;; Emit AlienTouch FlexBox MeasurePolicy header and linear/width-aware intrinsic overrides.
   (def- kt-ui-flex-box-a ((app-name str)) -> str
     (cat "
@@ -1100,7 +1093,6 @@ private fun " app-name "FlexBox(
       override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
         if (axisIsVertical) flexIntrMain(measurables, width, density.toDouble(), false) else flexIntrCross(measurables, width, density.toDouble(), false)
 "))
-
   ;; Emit AlienTouch FlexBox measure pass part 1 (child-width cross resolution, natural sizing, and flexResolve).
   (def- kt-ui-flex-box-b ((app-name str)) -> str
     (cat "      override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
@@ -1199,7 +1191,6 @@ private fun " app-name "FlexBox(
           }
         }
 "))
-
   ;; Emit AlienTouch FlexBox measure pass part 2 (two-pass cross stretch, LazyList remainder, and placement).
   (def- kt-ui-flex-box-c ((app-name str)) -> str
     (cat "        val placeables = arrayOfNulls<Placeable>(n)
@@ -1303,17 +1294,12 @@ private fun " app-name "FlexBox(
   Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 "))
-
   ;; Emit Jetpack Compose M3 RootView shell tailored to reachable presentations, IME, and slots.
   (def- kt-ui-compose-b ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-pres (nf/mirfeatures-has-present mf))
-           (has-nav (nf/mf-has-pres-kind? mf 1))
-           (has-sheet (nf/mf-has-pres-kind? mf 2))
-           (has-alert (nf/mf-has-pres-kind? mf 3))
-           (has-ime (not (nf/mf-can-noop-fast? mf)))
-           (has-nat (nf/mf-has-vnode? mf 12))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (opt-args (kt-opt-args has-nat has-img)))
+    (let* ((has-pres (nf/mirfeatures-has-present mf)) (has-nav (nf/mf-has-pres-kind? mf 1))
+           (has-sheet (nf/mf-has-pres-kind? mf 2)) (has-alert (nf/mf-has-pres-kind? mf 3))
+           (has-ime (not (nf/mf-can-noop-fast? mf))) (has-nat (nf/mf-has-vnode? mf 12))
+           (has-img (nf/mf-has-vnode? mf 7)) (opt-args (kt-opt-args has-nat has-img)))
       (cat (if has-sheet "\n@OptIn(ExperimentalMaterial3Api::class)" "")
            "
 @Composable
@@ -1423,13 +1409,10 @@ public fun " app-name "RootView(
   }
 }
 ")))
-
   ;; Emit RenderContainer helper for reachable Compose container kinds 0..3 (shared by full and noop renderers).
   (def emit-kotlin-compose-container ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-ovr (nf/mf-has-overlay? mf))
-          (has-v (nf/mf-has-vnode? mf 1))
-          (has-h (nf/mf-has-vnode? mf 2))
-          (has-flow (nf/mf-has-flow? mf)))
+    (let ((has-ovr (nf/mf-has-overlay? mf)) (has-v (nf/mf-has-vnode? mf 1))
+          (has-h (nf/mf-has-vnode? mf 2)) (has-flow (nf/mf-has-flow? mf)))
       (cat "
 @Composable
 private fun " app-name "RenderContainer(
@@ -1478,7 +1461,6 @@ private fun " app-name "RenderContainer(
                   "    }\n")
              "")
            "    else -> Box(modifier = mod) { content() }\n  }\n}\n")))
-
   ;; Emit Compose RenderChildren helper for container and ScrollView kinds.
   (def- kt-ui-render-children ((app-name str) (opt-params str) (opt-args str)) -> str
     (cat "
@@ -1502,29 +1484,18 @@ private fun " app-name "RenderChildren(
   }
 }
 "))
-
   ;; Emit recursive mount-bound Compose M3 node renderer for reachable AmViewKinds 0..5.
   (def- kt-ui-compose-c ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-nat (nf/mf-has-vnode? mf 12))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-ovr (nf/mf-has-overlay? mf))
-           (has-v (nf/mf-has-vnode? mf 1))
-           (has-h (nf/mf-has-vnode? mf 2))
-           (has-cont (or has-ovr has-v has-h))
-           (has-kids (or has-cont (nf/mf-has-vnode? mf 8)))
-           (has-txt (nf/mf-has-vnode? mf 4))
-           (has-btn (nf/mf-has-vnode? mf 5))
-           (has-tf (nf/mf-has-vnode? mf 6))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-dt-btn (nf/mf-has-dt-btn? mf))
-           (has-gest (nf/mf-has-gestures? mf))
-           (has-slide (nf/mf-has-slide-pane? mf))
-           (need-en (or has-btn has-tf has-tog))
-           (need-ah (or has-dt-btn has-img has-tog))
-           (need-ca has-kids)
-           (need-rtl (or has-cont has-btn))
-           (opt-params (kt-opt-params app-name has-nat has-img))
-           (opt-args (kt-opt-args has-nat has-img)))
+    (let* ((has-nat (nf/mf-has-vnode? mf 12)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-ovr (nf/mf-has-overlay? mf)) (has-v (nf/mf-has-vnode? mf 1))
+           (has-h (nf/mf-has-vnode? mf 2)) (has-cont (or has-ovr has-v has-h))
+           (has-kids (or has-cont (nf/mf-has-vnode? mf 8))) (has-txt (nf/mf-has-vnode? mf 4))
+           (has-btn (nf/mf-has-vnode? mf 5)) (has-tf (nf/mf-has-vnode? mf 6))
+           (has-tog (nf/mf-has-vnode? mf 10)) (has-dt-btn (nf/mf-has-dt-btn? mf))
+           (has-gest (nf/mf-has-gestures? mf)) (has-slide (nf/mf-has-slide-pane? mf))
+           (need-en (or has-btn has-tf has-tog)) (need-ah (or has-dt-btn has-img has-tog))
+           (need-ca has-kids) (need-rtl (or has-cont has-btn))
+           (opt-params (kt-opt-params app-name has-nat has-img)) (opt-args (kt-opt-args has-nat has-img)))
       (cat (if has-kids (kt-ui-render-children app-name opt-params opt-args) "")
            "
 @Composable
@@ -1636,17 +1607,12 @@ private fun " app-name "RenderNode(
       }) { Text(" app-name "FindStrProp(vn, 100)) }\n"))
                   "    }\n")
              ""))))
-
   ;; Emit Compose RenderNode branches for reachable kinds 6..12 (TextField, Image, ScrollView, LazyList, Switch, Spacer, Native).
   (def- kt-ui-compose-d ((app-name str) (mf nf/MirFeatures)) -> str
-    (let* ((has-tf (nf/mf-has-vnode? mf 6))
-           (has-img (nf/mf-has-vnode? mf 7))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (has-sp (nf/mf-has-vnode? mf 11))
-           (has-nat (nf/mf-has-vnode? mf 12))
-           (opt-args (kt-opt-args has-nat has-img)))
+    (let* ((has-tf (nf/mf-has-vnode? mf 6)) (has-img (nf/mf-has-vnode? mf 7))
+           (has-sv (nf/mf-has-vnode? mf 8)) (has-ll (nf/mf-has-vnode? mf 9))
+           (has-tog (nf/mf-has-vnode? mf 10)) (has-sp (nf/mf-has-vnode? mf 11))
+           (has-nat (nf/mf-has-vnode? mf 12)) (opt-args (kt-opt-args has-nat has-img)))
       (cat (if has-tf
              (cat "    6 -> {
       val hid = " app-name "FindBind(vn, 4)
@@ -1739,47 +1705,29 @@ private fun " app-name "RenderNode(
     }\n")
              "")
            "    else -> Box(modifier = mod)\n  }\n}\n")))
-
   ;; Emit reachable Compose layout boxes (OverlayBox, FlowBox, FlexBox) for shared reuse by minimal UI.
   (def emit-kotlin-layout-boxes ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((has-ovr (nf/mf-has-overlay? mf))
-          (has-flow (nf/mf-has-flow? mf))
-          (has-flex (nf/mf-has-flex? mf)))
+    (let ((has-ovr (nf/mf-has-overlay? mf)) (has-flow (nf/mf-has-flow? mf)) (has-flex (nf/mf-has-flex? mf)))
       (bytes-concat
-       (list (if has-ovr (kt-ui-overlay-box app-name) "")
-             (if has-flow (kt-ui-flow-box-a app-name) "")
-             (if has-flow (kt-ui-flow-box-b app-name) "")
-             (if has-flex (kt-ui-flex-box-a app-name) "")
-             (if has-flex (kt-ui-flex-box-b app-name) "")
-             (if has-flex (kt-ui-flex-box-c app-name) "")))))
-
+       (list (if has-ovr (kt-ui-overlay-box app-name) "") (if has-flow (kt-ui-flow-box-a app-name) "")
+             (if has-flow (kt-ui-flow-box-b app-name) "") (if has-flex (kt-ui-flex-box-a app-name) "")
+             (if has-flex (kt-ui-flex-box-b app-name) "") (if has-flex (kt-ui-flex-box-c app-name) "")))))
   ;; Emit Jetpack Compose M3 view renderers and gesture helpers tailored to MirFeatures mf (scroll/lazy in aot_kotlin_ui_min).
   (def emit-kotlin-compose-views-for ((app-name str) (mf nf/MirFeatures)) -> str
     (let* ((has-gest (nf/mf-has-gestures? mf))
            (has-mt (or (nf/mf-has-event? mf 11) (nf/mf-has-event? mf 15) (nf/mf-has-event? mf 16)))
-           (has-ovr (nf/mf-has-overlay? mf))
-           (has-flex (nf/mf-has-flex? mf))
-           (has-flow (nf/mf-has-flow? mf))
-           (has-cont (or has-ovr (nf/mf-has-vnode? mf 1) (nf/mf-has-vnode? mf 2)))
-           (has-dt-btn (nf/mf-has-dt-btn? mf))
-           (has-sv (nf/mf-has-vnode? mf 8))
-           (has-ll (nf/mf-has-vnode? mf 9))
-           (has-tog (nf/mf-has-vnode? mf 10))
-           (need-scroll-bound (or has-sv has-ll))
-           (need-max-rep (or need-scroll-bound has-ovr has-flex has-flow))
+           (has-ovr (nf/mf-has-overlay? mf)) (has-flex (nf/mf-has-flex? mf))
+           (has-flow (nf/mf-has-flow? mf)) (has-cont (or has-ovr (nf/mf-has-vnode? mf 1) (nf/mf-has-vnode? mf 2)))
+           (has-dt-btn (nf/mf-has-dt-btn? mf)) (has-sv (nf/mf-has-vnode? mf 8))
+           (has-ll (nf/mf-has-vnode? mf 9)) (has-tog (nf/mf-has-vnode? mf 10))
+           (need-scroll-bound (or has-sv has-ll)) (need-max-rep (or need-scroll-bound has-ovr has-flex has-flow))
            (need-focus-act (or has-gest has-dt-btn has-tog)))
       (bytes-concat
-       (list (kt-ui-compose-a app-name need-max-rep need-scroll-bound need-focus-act)
-             (kt-ui-compose-mod app-name mf)
+       (list (kt-ui-compose-a app-name need-max-rep need-scroll-bound need-focus-act) (kt-ui-compose-mod app-name mf)
              (if has-gest (kt-ui-compose-gestures app-name mf) "")
              (if (and has-gest has-mt) (kt-ui-compose-gestures-b app-name) "")
-             (if (and has-gest has-mt) (kt-ui-compose-gestures-c app-name) "")
-             (emit-kotlin-layout-boxes app-name mf)
-             (kt-ui-compose-b app-name mf)
-             (if has-cont (emit-kotlin-compose-container app-name mf) "")
-             (kt-ui-compose-c app-name mf)
-             (kt-ui-compose-d app-name mf)))))
-
+             (if (and has-gest has-mt) (kt-ui-compose-gestures-c app-name) "") (emit-kotlin-layout-boxes app-name mf)
+             (kt-ui-compose-b app-name mf) (if has-cont (emit-kotlin-compose-container app-name mf) "")
+             (kt-ui-compose-c app-name mf) (kt-ui-compose-d app-name mf)))))
   ;; Emit all Jetpack Compose Material 3 view renderers and gesture helpers for app-name.
-  (def emit-kotlin-compose-views ((app-name str)) -> str
-    (emit-kotlin-compose-views-for app-name (nf/mf-all-features))))
+  (def emit-kotlin-compose-views ((app-name str)) -> str (emit-kotlin-compose-views-for app-name (nf/mf-all-features))))

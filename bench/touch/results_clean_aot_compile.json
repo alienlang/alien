@@ -44,7 +44,7 @@
   "source_line_counts": {
     "method": "Physical lines including comments and blank lines. Includes generated runtime and entry point sources; excludes build manifests and assets. Counts generated source volume, not code a developer has to write.",
     "alienpic": {"alien": 737, "swiftui": 10062, "compose": 10593, "swiftui_plus_compose": 20655},
-    "pulse_feed": {"alien": 16, "swiftui": 2737, "compose": 3764, "swiftui_plus_compose": 6501}
+    "pulse_feed": {"alien": 16, "swiftui": 2940, "compose": 3926, "swiftui_plus_compose": 6866}
   },
   "linux_x86_64": {
     "platform": "linux-x86_64",
@@ -2130,35 +2130,35 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 30183210,
-          "p95_us": 31530261,
-          "min_us": 29724032,
-          "iqr_us": 970978
+          "median_us": 27758549,
+          "p95_us": 29567388,
+          "min_us": 26052088,
+          "iqr_us": 2628227
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 792809211991,
-          "insns_u_min": 773227440951,
-          "insns_u_max": 805030357086
+          "insns_u_median": 796350342006,
+          "insns_u_min": 792351350087,
+          "insns_u_max": 806941582046
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 57086056,
-          "p95_us": 62744496,
-          "min_us": 54127935,
-          "iqr_us": 3222109
+          "median_us": 55511467,
+          "p95_us": 56410746,
+          "min_us": 53378925,
+          "iqr_us": 2625537
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 2024741205843,
-          "insns_u_min": 1978426983248,
-          "insns_u_max": 2076068825104
+          "insns_u_median": 2080407511373,
+          "insns_u_min": 2061219202373,
+          "insns_u_max": 2096254072185
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 805067,
-          "classes_dex_bytes": 1325632,
-          "classes_dex_gzip9_bytes": 642587
+          "classes_dex_bytes": 1342276,
+          "classes_dex_gzip9_bytes": 651202
         }
       },
       {
