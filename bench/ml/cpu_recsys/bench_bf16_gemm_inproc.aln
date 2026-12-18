@@ -1,0 +1,144 @@
+;;; bench/ml/cpu_recsys/bench_bf16_gemm_inproc.aln -- In-process AVX-512_BF16 GEMM vs PyTorch BF16
+;;; torch.matmul on the RecSys MLP shapes of bench_recsys_cpu_suite (suite bf16_gemm).
+;;;
+;;; Alien runs through lib/ml/runtime_ffi.aln (libalien_ml_rt.so in this process, zero IPC), so both
+;;; sides time one in-process call per sample. Each sample interleaves one Alien GEMM and one PyTorch
+;;; matmul; both outputs are freed after the clock stops (Alien rtf-free, PyTorch `del out`).
+;;; After a warm-up GEMM it prints "ISA bf16_avx512=<0|1> pool_threads=<P> requested=<N>" from the
+;;; session INFO and exits non-zero unless the pool runs exactly the N threads PyTorch gets: the FFI
+;;; threads argument only caps the pool, which sizes itself from ALIEN_ML_THREADS (default 8), so
+;;; set ALIEN_ML_THREADS=N (bench_recsys_cpu_suite does). bf16_avx512=0 means a portable library
+;;; (widened FP32 path); callers must not label such rows AVX-512 BF16.
+;;; Then prints one "ROW <label> <alien_ms> <pytorch_ms>" line per shape (medians of --reps samples).
+;;;
+;;; Build and run (bench_recsys_cpu_suite does this with a native -O3 -march=native library):
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/cpu_recsys/bench_bf16_gemm_inproc.aln \
+;;;     --link-exe /tmp/bf16_inproc --link-lib alien_ml_rt --link-dir <dir with libalien_ml_rt.so>
+;;;   ALIEN_ML_THREADS=8 LD_LIBRARY_PATH=<dir> /tmp/bf16_inproc --threads 8 --python /path/to/python3 --reps 15
+
+(import str :as strx)
+(import sjson :as sjson)
+(import ml.runtime_ffi :as rtf)
+
+;; Unwraps (ok . val) or raises with label.
+(def- ok! ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_bf16_gemm_inproc [" lbl "]: " (format-sexp r)))))
+
+;; Returns the value after key in args, or dflt.
+(def- cli-opt ((args (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((null args) dflt)
+    ((and (equal (car args) key) (pairp (cdr args))) (car (cdr args)))
+    (t (cli-opt (cdr args) key dflt))))
+
+;; Parses a positive integer option or raises.
+(def- cli-pos-int ((args (list str)) (key str) (dflt i64)) -> i64
+  (let ((v (strx/parse-int-strict (cli-opt args key (str dflt)))))
+    (if (and (fixnump v) (fx> v 0)) v (error (cat "bench_bf16_gemm_inproc: bad " key)))))
+
+;; Python worker: times one in-process torch.matmul per RUN line with matched threads.
+(def- py-code ((threads i64)) -> str
+  (cat "import os, sys, time\n"
+       "for k in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'): os.environ[k]='" (str threads) "'\n"
+       "import torch\n"
+       "torch.set_num_threads(" (str threads) ")\n"
+       "cache = {}\n"
+       "print('READY', flush=True)\n"
+       "for ln in sys.stdin:\n"
+       "  p = ln.strip().split()\n"
+       "  if not p or p[0] == 'QUIT': break\n"
+       "  m, n, k = int(p[1]), int(p[2]), int(p[3])\n"
+       "  key = (m, n, k)\n"
+       "  if key not in cache:\n"
+       "    cache[key] = (torch.full((m, k), 0.1, dtype=torch.bfloat16), torch.full((k, n), 0.1, dtype=torch.bfloat16))\n"
+       "  a, b = cache[key]\n"
+       "  with torch.inference_mode():\n"
+       "    t0 = time.perf_counter()\n"
+       "    out = torch.matmul(a, b)\n"
+       "    t1 = time.perf_counter()\n"
+       "    del out\n"
+       "  print(f'{(t1 - t0) * 1000.0:.6f}', flush=True)\n"))
+
+;; Sends one line to the PyTorch worker and parses its float ms reply.
+(def- py-cmd! ((ph i64) (cmd str)) -> f64 !exec
+  (let* ((_w (proc-write ph (cat cmd "\n")))
+         (ln (proc-read-line ph)))
+    (if (null ln) (error (cat "bf16 py worker EOF on: " cmd))
+      (let ((dec (sjson/decode (strx/trim ln))))
+        (if (and (pairp dec) (eq (car dec) 'ok) (f64p (cdr dec))) (cdr dec)
+          (error (cat "bf16 py worker bad float: " ln)))))))
+
+;; Times one in-process Alien BF16 GEMM (ms); the output is freed after the clock stops.
+(def- alien-gemm-ms! ((sess rtf/RtFfiSession) (ah i64) (bh i64) (m i64) (n i64) (k i64)) -> f64 (!io !ffi)
+  (let* ((t0 (sys-time-ns))
+         (hc (ok! "gemm" (rtf/rtf-gemm sess ah bh m n k nil nil)))
+         (t1 (sys-time-ns)))
+    (ok! "free c" (rtf/rtf-free sess hc))
+    (f64/ (f64 (fx- t1 t0)) 1.0e6)))
+
+;; Interleaves reps Alien and PyTorch samples, returning (alien-ms-list . pytorch-ms-list).
+(def- shape-loop! ((sess rtf/RtFfiSession) (ph i64) (ah i64) (bh i64) (m i64) (n i64) (k i64)
+                   (reps i64) (i i64) (a-acc (list f64)) (p-acc (list f64)))
+  -> (pair (list f64) (list f64)) (!io !ffi !exec)
+  (if (fx>= i reps) (cons a-acc p-acc)
+    (let* ((ams (alien-gemm-ms! sess ah bh m n k))
+           (pms (py-cmd! ph (cat "RUN " (str m) " " (str n) " " (str k)))))
+      (shape-loop! sess ph ah bh m n k reps (fx+ i 1) (cons ams a-acc) (cons pms p-acc)))))
+
+;; Median of a non-empty f64 sample list.
+(def- median ((xs (list f64))) -> f64
+  (let ((v (strx/median-f64 xs))) (if (null v) (error "bench_bf16_gemm_inproc: empty samples") v)))
+
+;; Benchmarks one (m, n, k) shape and prints its ROW line.
+(def- bench-shape! ((sess rtf/RtFfiSession) (ph i64) (m i64) (n i64) (k i64) (reps i64)) -> bool (!io !ffi !exec)
+  (let* ((ah (ok! "fill a" (rtf/rtf-fill sess 'bf16 (fx* m k) 0.1)))
+         (bh (ok! "fill b" (rtf/rtf-fill sess 'bf16 (fx* k n) 0.1)))
+         (_wa (alien-gemm-ms! sess ah bh m n k))
+         (_wp (py-cmd! ph (cat "RUN " (str m) " " (str n) " " (str k))))
+         (samples (shape-loop! sess ph ah bh m n k reps 0 nil nil)))
+    (ok! "free a" (rtf/rtf-free sess ah))
+    (ok! "free b" (rtf/rtf-free sess bh))
+    (print (cat "ROW " (str m) "x" (str n) "x" (str k) " "
+                (str (median (car samples))) " " (str (median (cdr samples)))))
+    t))
+
+;; Runs one warm-up GEMM so the lazily created pool exists, then prints the ISA line from INFO and
+;; raises unless the pool runs exactly the requested threads.
+(def- check-session! ((sess rtf/RtFfiSession) (threads i64)) -> bool (!io !ffi)
+  (let* ((ah (ok! "warm fill a" (rtf/rtf-fill sess 'bf16 (fx* 256 512) 0.1)))
+         (bh (ok! "warm fill b" (rtf/rtf-fill sess 'bf16 (fx* 512 1024) 0.1)))
+         (_w (alien-gemm-ms! sess ah bh 256 1024 512))
+         (_fa (ok! "warm free a" (rtf/rtf-free sess ah)))
+         (_fb (ok! "warm free b" (rtf/rtf-free sess bh)))
+         (info (ok! "info" (rtf/rtf-info sess)))
+         (bf16 (map-get-or info "cpu_avx512_bf16" "0"))
+         (pool (map-get-or info "pool_threads" "0")))
+    (print (cat "ISA bf16_avx512=" bf16 " pool_threads=" pool " requested=" (str threads)))
+    (if (equal pool (str threads))
+      t
+      (error (cat "bench_bf16_gemm_inproc: pool runs " pool " threads, requested " (str threads)
+                  " (set ALIEN_ML_THREADS=" (str threads) ")")))))
+
+;; Entry point: --threads N --python PY [--reps R].
+(def main () -> i64 (!ffi !io !exec)
+  (let* ((argv (cdr (sys-argv)))
+         (threads (cli-pos-int argv "--threads" 8))
+         (reps (cli-pos-int argv "--reps" 7))
+         (py (cli-opt argv "--python" ""))
+         (_py (if (fx= (len py) 0) (error "bench_bf16_gemm_inproc: --python required") nil))
+         (sess (ok! "rtf-start" (rtf/rtf-start "cpu" threads)))
+         (ph (proc-spawn (list py "-c" (py-code threads))))
+         (rdy (proc-read-line ph)))
+    (if (not (and (stringp rdy) (equal (strx/trim rdy) "READY")))
+      (error "bf16 py worker failed to start")
+      (progn
+        (check-session! sess threads)
+        (bench-shape! sess ph 256 1024 512 reps)
+        (bench-shape! sess ph 256 2048 1024 reps)
+        (bench-shape! sess ph 1024 1024 1024 reps)
+        (bench-shape! sess ph 2048 2048 2048 reps)
+        (proc-write ph "QUIT\n")
+        (proc-write ph nil)
+        (proc-wait ph)
+        (ok! "rtf-stop" (rtf/rtf-stop sess))
+        0))))

@@ -39,6 +39,59 @@
 
 typedef union RtBf16GemmScratch RtBf16GemmScratch;
 
+#ifdef ALIEN_ML_RT_FFI_SELFTEST
+/* Selftest-only OOM injection: when nonzero, rt_bf16_ws_acquire fails any request above this size. */
+static _Atomic size_t g_rt_bf16_ws_fail_above = 0;
+#endif
+
+/* Session BF16 GEMM workspace: grow-only and reused across calls, so steady-state GEMMs pay no
+ * aligned_alloc/free and no first-touch page faults. One caller at a time owns it; a nested or
+ * concurrent caller gets a private allocation instead (owned = true). Returns NULL on OOM and for
+ * an empty request (which never takes the busy flag, so a NULL result needs no release). */
+RT_MAYBE_UNUSED static void *rt_bf16_ws_acquire(RtState *st, size_t bytes, bool *owned) {
+    *owned = false;
+    if (bytes == 0) return NULL;
+#ifdef ALIEN_ML_RT_FFI_SELFTEST
+    {
+        const size_t fail_above = atomic_load_explicit(&g_rt_bf16_ws_fail_above, memory_order_relaxed);
+        if (fail_above != 0 && bytes > fail_above) return NULL;
+    }
+#endif
+    size_t c = (bytes + 4095u) & ~(size_t)4095u;
+    if (c < bytes) return NULL;
+    if (st && atomic_exchange_explicit(&st->bf16_ws_busy, 1, memory_order_acquire) == 0) {
+        if (c <= st->bf16_ws_cap) return st->bf16_ws;
+        void *p = aligned_alloc(64, c);
+        if (p) {
+            free(st->bf16_ws);
+            st->bf16_ws = p;
+            st->bf16_ws_cap = c;
+            return p;
+        }
+        atomic_store_explicit(&st->bf16_ws_busy, 0, memory_order_release);
+        return NULL;
+    }
+    *owned = true;
+    return aligned_alloc(64, c);
+}
+
+/* Returns a workspace from rt_bf16_ws_acquire. */
+RT_MAYBE_UNUSED static void rt_bf16_ws_release(RtState *st, void *p, bool owned) {
+    if (owned) {
+        free(p);
+    } else if (p) {
+        atomic_store_explicit(&st->bf16_ws_busy, 0, memory_order_release);
+    }
+}
+
+/* Frees the session workspace (rt_cleanup_all and the forked-child teardown). */
+static void rt_bf16_ws_free(RtState *st) {
+    if (!st) return;
+    free(st->bf16_ws);
+    st->bf16_ws = NULL;
+    st->bf16_ws_cap = 0;
+}
+
 #if RT_CPU_HAS_AVX512_BF16
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -599,14 +652,20 @@ union RtBf16GemmScratch {
     } multik;
 };
 
-/* Reserve scratch only for the threads rt_pool_run can actually use. */
-static RtBf16GemmScratch *rt_bf16_alloc_gemm_scratch(RtPool *pool, int max_t) {
-    int nt = 1;
-    if (max_t > 1) {
-        if (!pool->initialized) rt_pool_init(pool);
-        nt = max_t < pool->nthreads ? max_t : pool->nthreads;
-    }
-    return aligned_alloc(_Alignof(RtBf16GemmScratch), (size_t)nt * sizeof(RtBf16GemmScratch));
+/* Number of workers rt_pool_run(pool, max_t, ...) will use (it initializes the pool first). */
+static int rt_bf16_pool_workers(RtPool *pool, int max_t) {
+    if (max_t <= 1) return 1;
+    if (!pool->initialized) rt_pool_init(pool);
+    int nt = max_t < pool->nthreads ? max_t : pool->nthreads;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+    return nt < 1 ? 1 : nt;
+}
+
+/* Reserves per-worker scratch from the session workspace for the threads rt_pool_run can use.
+ * Release with rt_bf16_ws_release(st, ptr, *owned). */
+static RtBf16GemmScratch *rt_bf16_acquire_gemm_scratch(RtState *st, int max_t, bool *owned) {
+    int nt = rt_bf16_pool_workers(&st->pool, max_t);
+    return (RtBf16GemmScratch *)rt_bf16_ws_acquire(st, (size_t)nt * sizeof(RtBf16GemmScratch), owned);
 }
 
 /* Single-K-pass BF16 GEMM (K <= 512): packs each B macro-panel once across all
@@ -777,6 +836,208 @@ static void rt_cpu_bf16_gemm_tile(const uint16_t *A, const uint16_t *B, uint16_t
         rt_cpu_bf16_gemm_tile_multik(A, B, C, M, N, K, trans_a, trans_b,
                                      m_start, m_end, n_start, n_end, scratch);
     }
+}
+
+/* ---- Whole-matrix prepacked BF16 GEMM -------------------------------------------------------
+ * rt_cpu_bf16_gemm_tile packs panels inside each worker's block loops: a row shard repacks its A
+ * rows once per NC column block and every row shard packs all of B (every column shard packs all
+ * of A). Here one pool run packs each panel exactly once into the session workspace (a worker's
+ * own shard privately, the shared operand cooperatively), waits on one barrier, and then runs the
+ * same microkernels over the packed panels. Shards, MC/NC/KC blocks, strip splits and FP32 accC
+ * round trips match rt_gemm_pool_task + rt_cpu_bf16_gemm_tile, so every output accumulates the
+ * same K-pair sequence and results are bit-identical to the tile path for any thread count.
+ * Layout: the A strip starting at row r of K block p sits at pA + p*M*kcp + r*kcp_p (any strip
+ * split tiles that range exactly); B panel (p, np) sits at pB + (p*npan + np)*kcp*32. */
+#ifndef RT_BF16_PREPACK_MAX_BYTES
+#define RT_BF16_PREPACK_MAX_BYTES ((size_t)64u << 20)
+#endif
+/* rt_gemm_run keeps smaller products on the single-pass tile path: there the extra barrier costs
+ * more than the redundant packing saves. */
+#ifndef RT_BF16_PREPACK_MIN_MACS
+#define RT_BF16_PREPACK_MIN_MACS 268435456.0
+#endif
+
+typedef struct {
+    const uint16_t *A, *B;
+    uint16_t *C;
+    int64_t M, N, K;
+    bool trans_a, trans_b;
+    bool col;                    /* shard 32-column units (all rows); otherwise shard rows */
+    int64_t kc, kcp;             /* K block (BF16_KC, or all of K when K <= SK_KC) and its pairs */
+    int64_t npcb, npan, ngrp;    /* K blocks, 32-column panels, 12-row A strip groups */
+    uint32_t *pA, *pB;
+    float *acc;                  /* per-worker BF16_MC x BF16_NC accumulators (multi-K only) */
+    _Alignas(64) _Atomic uint32_t bar_arrived;
+    _Alignas(64) _Atomic uint32_t bar_gen;
+    _Atomic uint32_t bar_waiters;
+} RtBf16PpCtx;
+
+/* Rows of the microkernel strip that starts with rem rows left in its MC block. */
+static inline int64_t rt_bf16_pp_mr(int64_t rem) {
+    return (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+}
+
+/* One-shot barrier between the pack and compute phases (spin, then futex park). */
+static void rt_bf16_pp_barrier(RtBf16PpCtx *c, int nt) {
+    if (nt <= 1) return;
+    if (atomic_fetch_add_explicit(&c->bar_arrived, 1u, memory_order_acq_rel) == (uint32_t)nt - 1u) {
+        atomic_store_explicit(&c->bar_gen, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&c->bar_waiters, memory_order_seq_cst) != 0u)
+            rt_pool_futex_wake(&c->bar_gen, INT_MAX);
+        return;
+    }
+    for (int spin = 0; spin < 8192; ++spin) {
+        if (atomic_load_explicit(&c->bar_gen, memory_order_acquire) != 0u) return;
+        rt_cpu_relax();
+    }
+    atomic_fetch_add_explicit(&c->bar_waiters, 1u, memory_order_seq_cst);
+    while (atomic_load_explicit(&c->bar_gen, memory_order_seq_cst) == 0u)
+        rt_pool_futex_wait(&c->bar_gen, 0u);
+    atomic_fetch_sub_explicit(&c->bar_waiters, 1u, memory_order_relaxed);
+}
+
+/* Shard of worker tid: rows [m0, m1) x columns [n0, n1), split exactly as rt_gemm_pool_task. */
+static bool rt_bf16_pp_shard(const RtBf16PpCtx *c, int tid, int nt,
+                             int64_t *m0, int64_t *m1, int64_t *n0, int64_t *n1) {
+    *m0 = 0; *m1 = c->M; *n0 = 0; *n1 = c->N;
+    if (c->col) {
+        int64_t base = c->npan / nt, rem = c->npan % nt;
+        int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+        *n0 = u0 * BF16_NR;
+        *n1 = (u0 + base + (tid < rem ? 1 : 0)) * BF16_NR;
+        if (*n1 > c->N) *n1 = c->N;
+    } else {
+        int64_t chunk = (c->M + nt - 1) / nt;
+        if (c->M >= 8 * (int64_t)nt) chunk = (chunk + 7) & ~7LL;
+        else if (c->M >= 4 * (int64_t)nt) chunk = (chunk + 3) & ~3LL;
+        *m0 = (int64_t)tid * chunk;
+        *m1 = (*m0 + chunk < c->M) ? *m0 + chunk : c->M;
+    }
+    return *m0 < *m1 && *n0 < *n1;
+}
+
+/* Packs the A strips of rows [r0, r1) (split into MC blocks, then 12/8/4/<4-row strips) of K block p. */
+static void rt_bf16_pp_pack_a(const RtBf16PpCtx *c, int64_t r0, int64_t r1, int64_t p) {
+    const int64_t pc = p * c->kc, kcb = (c->K - pc < c->kc) ? (c->K - pc) : c->kc, kcp = (kcb + 1) / 2;
+    uint32_t *base = c->pA + p * c->M * c->kcp;
+    for (int64_t ic = r0; ic < r1; ic += BF16_MC) {
+        const int64_t ie = (r1 - ic < BF16_MC) ? r1 : ic + BF16_MC;
+        for (int64_t r = ic; r < ie; ) {
+            const int64_t mr = rt_bf16_pp_mr(ie - r);
+            const uint16_t *src = c->trans_a ? (c->A + pc * c->M + r) : (c->A + r * c->K + pc);
+            rt_bf16_pack_a_strip(src, c->trans_a ? c->M : c->K, base + r * kcp, mr, kcb, c->trans_a);
+            r += mr;
+        }
+    }
+}
+
+/* Packs 32-column B panel np of K block p. */
+static void rt_bf16_pp_pack_b(const RtBf16PpCtx *c, int64_t np, int64_t p) {
+    const int64_t pc = p * c->kc, kcb = (c->K - pc < c->kc) ? (c->K - pc) : c->kc;
+    const int64_t j0 = np * BF16_NR, jlen = (c->N - j0 < BF16_NR) ? (c->N - j0) : BF16_NR;
+    const uint16_t *src = c->trans_b ? (c->B + j0 * c->K + pc) : (c->B + pc * c->N + j0);
+    rt_bf16_pack_b_nr32(src, c->trans_b ? c->K : c->N, c->pB + (p * c->npan + np) * c->kcp * BF16_NR,
+                        kcb, jlen, c->trans_b);
+}
+
+/* Runs the microkernels over one MC x NC block for every K block, reading only packed panels. */
+static void rt_bf16_pp_block(const RtBf16PpCtx *c, float *acc, int64_t ic, int64_t mc,
+                             int64_t jc, int64_t nc) {
+    const int64_t np_n = (nc + BF16_NR - 1) / BF16_NR, pan0 = jc / BF16_NR;
+    for (int64_t p = 0; p < c->npcb; ++p) {
+        const int64_t pc = p * c->kc, kcb = (c->K - pc < c->kc) ? (c->K - pc) : c->kc;
+        const int64_t kcp = (kcb + 1) / 2;
+        const bool first_k = (p == 0), last_k = (p + 1 == c->npcb);
+        const uint32_t *abase = c->pA + p * c->M * c->kcp;
+        for (int64_t np = 0; np < np_n; ++np) {
+            const int64_t j_rel = np * BF16_NR;
+            const int jlen = (int)((nc - j_rel < BF16_NR) ? (nc - j_rel) : BF16_NR);
+            const uint32_t *bp = c->pB + (p * c->npan + pan0 + np) * c->kcp * BF16_NR;
+            for (int64_t ir = 0; ir < mc; ) {
+                const int64_t mr = rt_bf16_pp_mr(mc - ir);
+                const uint32_t *ap = abase + (ic + ir) * kcp;
+                float *acc_ptr = acc ? acc + ir * BF16_NC + j_rel : NULL;
+                uint16_t *c_ptr = c->C + (ic + ir) * c->N + (jc + j_rel);
+                if (mr == 12)
+                    rt_bf16_ukernel_12x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
+                else if (mr == 8)
+                    rt_bf16_ukernel_8x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
+                else if (mr == 4)
+                    rt_bf16_ukernel_4x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
+                else
+                    rt_bf16_ukernel_mx32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, (int)mr, kcp, jlen,
+                                         first_k, last_k);
+                ir += mr;
+            }
+        }
+    }
+}
+
+/* Worker: pack the own shard's operand privately plus a 1/nt share of the shared operand, wait for
+ * every panel, then compute the shard. A row shard owns its A rows and shares B; a column shard
+ * owns its B panels and shares A (packed in 12-row groups, which every MC block split preserves). */
+static void rt_bf16_pp_task(void *ctx, int tid, int nt) {
+    RtBf16PpCtx *c = (RtBf16PpCtx *)ctx;
+    int64_t m0, m1, n0, n1;
+    const bool live = rt_bf16_pp_shard(c, tid, nt, &m0, &m1, &n0, &n1);
+    if (c->col) {
+        for (int64_t np = live ? n0 / BF16_NR : 0, e = live ? (n1 + BF16_NR - 1) / BF16_NR : 0; np < e; ++np)
+            for (int64_t p = 0; p < c->npcb; ++p) rt_bf16_pp_pack_b(c, np, p);
+        const int64_t na = c->ngrp * c->npcb;
+        for (int64_t i = na * tid / nt, e = na * (tid + 1) / nt; i < e; ++i) {
+            const int64_t g = i / c->npcb, r0 = g * 12;
+            rt_bf16_pp_pack_a(c, r0, (r0 + 12 < c->M) ? r0 + 12 : c->M, i % c->npcb);
+        }
+    } else {
+        if (live)
+            for (int64_t p = 0; p < c->npcb; ++p) rt_bf16_pp_pack_a(c, m0, m1, p);
+        const int64_t nb = c->npan * c->npcb;
+        for (int64_t i = nb * tid / nt, e = nb * (tid + 1) / nt; i < e; ++i)
+            rt_bf16_pp_pack_b(c, i / c->npcb, i % c->npcb);
+    }
+    rt_bf16_pp_barrier(c, nt);
+    if (!live) return;
+    float *acc = (c->npcb > 1) ? c->acc + (size_t)tid * (BF16_MC * BF16_NC) : NULL;
+    for (int64_t jc = n0; jc < n1; jc += BF16_NC) {
+        const int64_t nc = (n1 - jc < BF16_NC) ? (n1 - jc) : BF16_NC;
+        for (int64_t ic = m0; ic < m1; ic += BF16_MC)
+            rt_bf16_pp_block(c, acc, ic, (m1 - ic < BF16_MC) ? (m1 - ic) : BF16_MC, jc, nc);
+    }
+}
+
+/* Prepacked GEMM over all of C with up to max_t workers (col: column shards). Returns 1 when done and
+ * 0 when the shape is not eligible or the panel workspace cannot be allocated: the caller then keeps
+ * the per-worker tile path, whose scratch is far smaller, so an OOM here is never a GEMM error. */
+static int rt_cpu_bf16_gemm_prepacked(RtState *st, const uint16_t *A, const uint16_t *B, uint16_t *C,
+                                      int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
+                                      bool col, int max_t) {
+    if (M < 2 || N < 1 || K < 1) return 0;
+    const int nt = rt_bf16_pool_workers(&st->pool, max_t);
+    RtBf16PpCtx ctx;
+    RtBf16PpCtx *c = &ctx;
+    memset(c, 0, sizeof(*c));
+    c->A = A; c->B = B; c->C = C; c->M = M; c->N = N; c->K = K;
+    c->trans_a = trans_a; c->trans_b = trans_b; c->col = col;
+    c->kc = (K <= SK_KC) ? K : BF16_KC;
+    c->kcp = (c->kc + 1) / 2;
+    c->npcb = (K + c->kc - 1) / c->kc;
+    c->npan = (N + BF16_NR - 1) / BF16_NR;
+    c->ngrp = (M + 11) / 12;
+    const double a_words = (double)c->npcb * (double)M * (double)c->kcp;
+    const double b_words = (double)c->npcb * (double)c->npan * (double)c->kcp * BF16_NR;
+    const double acc_floats = c->npcb > 1 ? (double)nt * BF16_MC * BF16_NC : 0.0;
+    if (4.0 * (a_words + b_words + acc_floats) + 128.0 > (double)RT_BF16_PREPACK_MAX_BYTES) return 0;
+    const size_t a_bytes = ((size_t)a_words * 4u + 63u) & ~(size_t)63u;
+    const size_t b_bytes = ((size_t)b_words * 4u + 63u) & ~(size_t)63u;
+    bool owned = false;
+    uint8_t *ws = (uint8_t *)rt_bf16_ws_acquire(st, a_bytes + b_bytes + (size_t)acc_floats * 4u, &owned);
+    if (!ws) return 0;
+    c->pA = (uint32_t *)ws;
+    c->pB = (uint32_t *)(ws + a_bytes);
+    c->acc = c->npcb > 1 ? (float *)(ws + a_bytes + b_bytes) : NULL;
+    rt_pool_run(&st->pool, nt, rt_bf16_pp_task, c);
+    rt_bf16_ws_release(st, ws, owned);
+    return 1;
 }
 
 /* Dedicated M == 1 AVX-512_BF16 GEMV over column slice [n0, n1).
