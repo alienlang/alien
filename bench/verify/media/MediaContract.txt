@@ -1153,3 +1153,216 @@ theorem p23_bmp_rle_delta_in_bounds (x y dx dy w h : Int)
     (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976) :
     bmp_geom_bmp_rle_delta_ok_p_typed x y dx dy w h = true →
       0 ≤ x ∧ x ≤ x + dx ∧ x + dx ≤ w ∧ 0 ≤ y ∧ y ≤ y + dy ∧ y + dy < h
+
+theorem p24_riff_chunk_next_exact (pos payload : Int)
+    (hp0 : 0 ≤ pos) (hp1 : pos ≤ 4294967295)
+    (hl0 : 0 ≤ payload) (hl1 : payload ≤ 2147483647) :
+    let nxt := webp_riff_geom_riff_chunk_next_typed pos payload
+    nxt = pos + 8 + payload + payload % 2 ∧
+    pos < nxt ∧ pos + 8 ≤ nxt ∧
+    pos + 8 + payload ≤ nxt ∧ nxt ≤ pos + 9 + payload ∧
+    (pos % 2 = 0 → nxt % 2 = 0)
+
+theorem p24_riff_chunk_step_ok_iff (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976) :
+    webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = true ↔
+      (0 ≤ pos ∧ 0 ≤ payload ∧ payload ≤ 2147483647 ∧
+       0 ≤ riff_end ∧ riff_end ≤ 4294967295 ∧
+       pos + 8 + payload + payload % 2 ≤ riff_end)
+
+theorem p24_riff_chunk_step_monotone_and_span (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976)
+    (hok : webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = true) :
+    let nxt := webp_riff_geom_riff_chunk_next_typed pos payload
+    pos < nxt ∧ pos + 8 ≤ nxt ∧ pos + 8 + payload ≤ nxt ∧ nxt ≤ riff_end
+
+theorem p24_riff_chunk_step_rejects_overflow_payload (pos payload riff_end : Int)
+    (hp0 : -1152921504606846976 ≤ pos) (hp1 : pos < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload) (hl1 : payload < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ riff_end) (he1 : riff_end < 1152921504606846976)
+    (hbad : payload < 0 ∨ payload ≥ 2147483648) :
+    webp_riff_geom_riff_chunk_step_ok_p_typed pos payload riff_end = false
+
+theorem p24_vp8x_canvas_ok_iff (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    webp_riff_geom_vp8x_canvas_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true ↔
+      (0 ≤ raw_w ∧ raw_w ≤ 16777215 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16777215 ∧
+       raw_w + 1 ≤ max_w ∧ raw_h + 1 ≤ max_h ∧
+       (raw_w + 1) * (raw_h + 1) ≤ 4294967295 ∧
+       (raw_w + 1) * (raw_h + 1) ≤ max_px ∧
+       (raw_w + 1) * (raw_h + 1) * 4 ≤ max_bytes)
+
+theorem p24_vp8x_canvas_ok_sound_bounds (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976)
+    (hok : webp_riff_geom_vp8x_canvas_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true) :
+    let cw := raw_w + 1
+    let ch := raw_h + 1
+    1 ≤ cw ∧ cw ≤ 16777216 ∧ 1 ≤ ch ∧ ch ≤ 16777216 ∧
+    1 ≤ cw * ch ∧ cw * ch ≤ 4294967295 ∧
+    4 ≤ cw * ch * 4 ∧ cw * ch * 4 ≤ max_bytes
+
+theorem p24_vp8x_canvas_rejects_rfc_product_overflow :
+    webp_riff_geom_vp8x_canvas_ok_p_typed 65535 65535 16777216 16777216 1000000000000 4000000000000 = false
+
+theorem p24_anmf_chunk_ok_iff (payload anmf_cnt max_frames : Int)
+    (hp0 : -1152921504606846976 ≤ payload) (hp1 : payload < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ anmf_cnt) (hc1 : anmf_cnt < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_frames) (hm1 : max_frames < 1152921504606846976) :
+    webp_riff_geom_anmf_chunk_ok_p_typed payload anmf_cnt max_frames = true ↔
+      (16 ≤ payload ∧ payload ≤ 2147483647 ∧ 0 ≤ anmf_cnt ∧
+       (max_frames < 0 ∨ anmf_cnt < max_frames))
+
+theorem p24_anmf_chunk_budget_bounded (payload anmf_cnt max_frames : Int)
+    (hp0 : -1152921504606846976 ≤ payload) (hp1 : payload < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ anmf_cnt) (hc1 : anmf_cnt < 1152921504606846976)
+    (hm0 : 0 ≤ max_frames) (hm1 : max_frames < 1152921504606846976)
+    (hok : webp_riff_geom_anmf_chunk_ok_p_typed payload anmf_cnt max_frames = true) :
+    anmf_cnt + 1 ≤ max_frames ∧ 16 ≤ payload
+
+theorem p24_regression_edges :
+    webp_riff_geom_riff_chunk_next_typed 12 9 = 30 ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 4294967295 100 = false ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 10 29 = false ∧
+    webp_riff_geom_riff_chunk_step_ok_p_typed 12 10 30 = true ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 0 0 16384 16384 8388608 33554432 = true ∧
+    webp_riff_geom_vp8x_canvas_ok_p_typed 16777216 0 16777216 16777216 33554432 134217728 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 15 0 10 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 10 10 = false ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 9 10 = true ∧
+    webp_riff_geom_anmf_chunk_ok_p_typed 16 999 (-1) = true
+
+theorem p25_vp8l_dims_ok_iff (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    webp_lossless_geom_vp8l_dims_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true ↔
+      (0 ≤ raw_w ∧ raw_w ≤ 16383 ∧ 0 ≤ raw_h ∧ raw_h ≤ 16383 ∧
+       raw_w + 1 ≤ max_w ∧ raw_h + 1 ≤ max_h ∧
+       (raw_w + 1) * (raw_h + 1) ≤ max_px ∧
+       (raw_w + 1) * (raw_h + 1) * 4 ≤ max_bytes)
+
+theorem p25_vp8l_dims_ok_sound_bounds (raw_w raw_h max_w max_h max_px max_bytes : Int)
+    (hrw0 : -1152921504606846976 ≤ raw_w) (hrw1 : raw_w < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ raw_h) (hrh1 : raw_h < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ max_w) (hmw1 : max_w < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ max_h) (hmh1 : max_h < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ max_px) (hmp1 : max_px < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976)
+    (hok : webp_lossless_geom_vp8l_dims_ok_p_typed raw_w raw_h max_w max_h max_px max_bytes = true) :
+    let w := raw_w + 1
+    let h := raw_h + 1
+    1 ≤ w ∧ w ≤ 16384 ∧ 1 ≤ h ∧ h ≤ 16384 ∧
+    1 ≤ w * h ∧ w * h ≤ 268435456 ∧
+    4 ≤ w * h * 4 ∧ w * h * 4 ≤ 1073741824
+
+theorem p25_vp8l_subsample_size_bounds (dim bits : Int)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 15) :
+    let d : Int := (2 : Int) ^ bits.toNat
+    let s := webp_lossless_geom_vp8l_subsample_size_typed dim bits
+    s = (dim - 1) / d + 1 ∧ 1 ≤ s ∧ s ≤ dim ∧
+    (s - 1) * d < dim ∧ dim ≤ s * d
+
+theorem p25_vp8l_subsample_size_monotone (d1 d2 bits : Int)
+    (h1 : 1 ≤ d1) (h12 : d1 ≤ d2) (h2 : d2 ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 15) :
+    webp_lossless_geom_vp8l_subsample_size_typed d1 bits ≤
+      webp_lossless_geom_vp8l_subsample_size_typed d2 bits
+
+theorem p25_vp8l_subsample_size_invalid_zero (dim bits : Int)
+    (hd0 : -1152921504606846976 ≤ dim) (hd1 : dim < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976)
+    (hbad : dim ≤ 0 ∨ bits < 0 ∨ bits > 15) :
+    webp_lossless_geom_vp8l_subsample_size_typed dim bits = 0
+
+theorem p25_vp8l_tile_index_in_bounds (w h bits x y : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16384)
+    (hh0 : 1 ≤ h) (hh1 : h ≤ 16384)
+    (hb0 : 0 ≤ bits) (hb1 : bits ≤ 9)
+    (hx0 : 0 ≤ x) (hx1 : x < w)
+    (hy0 : 0 ≤ y) (hy1 : y < h) :
+    let tw := webp_lossless_geom_vp8l_subsample_size_typed w bits
+    let th := webp_lossless_geom_vp8l_subsample_size_typed h bits
+    let idx := webp_lossless_geom_vp8l_tile_index_typed x y bits tw
+    0 ≤ idx ∧ idx < tw * th ∧ tw * th ≤ 268435456
+
+theorem p25_vp8l_color_cache_bits_ok_iff (bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed bits = true ↔ (1 ≤ bits ∧ bits ≤ 11)
+
+theorem p25_vp8l_color_cache_size_bounds (bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    (1 ≤ bits ∧ bits ≤ 11 →
+      webp_lossless_geom_vp8l_color_cache_size_typed bits = (2 : Int) ^ bits.toNat ∧
+      2 ≤ webp_lossless_geom_vp8l_color_cache_size_typed bits ∧
+      webp_lossless_geom_vp8l_color_cache_size_typed bits ≤ 2048) ∧
+    ((bits < 1 ∨ bits > 11) → webp_lossless_geom_vp8l_color_cache_size_typed bits = 0)
+
+theorem p25_vp8l_color_cache_hash_in_bounds (argb bits : Int)
+    (hb0 : -1152921504606846976 ≤ bits) (hb1 : bits < 1152921504606846976) :
+    (1 ≤ bits ∧ bits ≤ 11 →
+      0 ≤ webp_lossless_geom_vp8l_color_cache_hash_typed argb bits ∧
+      webp_lossless_geom_vp8l_color_cache_hash_typed argb bits <
+        webp_lossless_geom_vp8l_color_cache_size_typed bits) ∧
+    ((bits < 1 ∨ bits > 11) → webp_lossless_geom_vp8l_color_cache_hash_typed argb bits = 0)
+
+theorem p25_vp8l_color_cache_hash_exact_mod32 (argb bits : Int)
+    (ha0 : -2147483648 ≤ argb) (ha1 : argb < 4294967296)
+    (hb0 : 1 ≤ bits) (hb1 : bits ≤ 11) :
+    webp_lossless_geom_vp8l_color_cache_hash_typed argb bits =
+      ((506832829 * (argb % 4294967296)) % 4294967296) / ((2 : Int) ^ (32 - bits).toNat)
+
+theorem p25_vp8l_palette_size_ok_iff (raw_n : Int)
+    (h0 : -1152921504606846976 ≤ raw_n) (h1 : raw_n < 1152921504606846976) :
+    (webp_lossless_geom_vp8l_palette_size_ok_p_typed raw_n = true ↔ (0 ≤ raw_n ∧ raw_n ≤ 255)) ∧
+    (webp_lossless_geom_vp8l_palette_size_ok_p_typed raw_n = true → (1 ≤ raw_n + 1 ∧ raw_n + 1 ≤ 256))
+
+theorem p25_vp8l_palette_xbits_spec (n : Int)
+    (hn0 : 1 ≤ n) (hn1 : n ≤ 256) :
+    let xb := webp_lossless_geom_vp8l_palette_xbits_typed n
+    0 ≤ xb ∧ xb ≤ 3 ∧
+    (n ≤ 2 → xb = 3) ∧
+    (3 ≤ n ∧ n ≤ 4 → xb = 2) ∧
+    (5 ≤ n ∧ n ≤ 16 → xb = 1) ∧
+    (17 ≤ n → xb = 0) ∧
+    n ≤ (2 : Int) ^ (8 / (2 ^ xb.toNat))
+
+theorem p25_vp8l_palette_packed_width_bounds (w n : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16384)
+    (hn0 : 1 ≤ n) (hn1 : n ≤ 256) :
+    let xb := webp_lossless_geom_vp8l_palette_xbits_typed n
+    let pw := webp_lossless_geom_vp8l_subsample_size_typed w xb
+    1 ≤ pw ∧ pw ≤ w ∧ (n > 16 → pw = w)
+
+theorem p25_vp8l_huff_len_ok_iff_and_edges (code_len : Int)
+    (hc0 : -1152921504606846976 ≤ code_len) (hc1 : code_len < 1152921504606846976) :
+    (webp_lossless_geom_vp8l_huff_len_ok_p_typed code_len = true ↔ (0 ≤ code_len ∧ code_len ≤ 15)) ∧
+    webp_lossless_geom_vp8l_dims_ok_p_typed 16383 16383 16384 16384 268435456 1073741824 = true ∧
+    webp_lossless_geom_vp8l_dims_ok_p_typed 16384 0 16384 16384 268435456 1073741824 = false ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 1 9 = 1 ∧
+    webp_lossless_geom_vp8l_subsample_size_typed 16384 2 = 4096 ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 0 = false ∧
+    webp_lossless_geom_vp8l_color_cache_bits_ok_p_typed 12 = false ∧
+    webp_lossless_geom_vp8l_color_cache_size_typed 11 = 2048 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 2 = 3 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 16 = 1 ∧
+    webp_lossless_geom_vp8l_palette_xbits_typed 17 = 0 ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed (-1) = false ∧
+    webp_lossless_geom_vp8l_huff_len_ok_p_typed 16 = false

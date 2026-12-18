@@ -6,6 +6,7 @@
           TreeBudgetRes treebudgetres-huff treebudgetres-next treebudgetres-rem
           read-bits read-symbol read-tree read-tree-budget span-bits)
   (import result :as res)
+  (import webp_lossless_geom :as wlg)
 
   ;; Half-open payload in absolute bit offsets; constructor clamps end to [0, len(data) << 3].
   (data BitInput (MkBitInput (data str) (end i64)))
@@ -269,7 +270,7 @@
       (let* ((x (read-symbol in p cl)) (k (fxand x 4095)) (q (fxshr x 12)))
         (cond
           ((fx< x 0) (huff-err "webp: truncated Huffman lengths"))
-          ((fx< k 16)
+          ((wlg/vp8l-huff-len-ok? k)
            (let ((i1 (fx+ i 1)))
              (read-lengths in q cl (fx- count 1) i1 n (if (fx= k 0) hi i1) (if (fx= k 0) prev k)
                            (u8-vec-set out i k) rem-budget)))

@@ -8,6 +8,7 @@
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
+  (import webp_lossless_geom :as wlg)
   (import webp_huffman :as h)
   (import image_codec :as c)
 
@@ -37,7 +38,7 @@
 
   ;; The RFC uses ceil(width / 2^shift) for a packed or subsampled image.
   (def ceil-shift ((n i64) (shift i64)) -> i64
-    (fxshr (fx+ n (fx- (fxshl 1 shift) 1)) shift))
+    (wlg/vp8l-subsample-size n shift))
 
   ;; Packs four bytes in wire-model ARGB word order (not in-memory RGBA order).
   (def pack-argb ((a i64) (r i64) (g i64) (b i64)) -> i64
@@ -172,13 +173,6 @@
         (if (fx< extra 0) -1
           (fxor (fxshl (fx+ p bits) 21) (fx+ (fxshl (fx+ 2 (fxand sym0 1)) bits) (fx+ extra 1)))))))
 
-  ;; Inline overflow-free modulo-32-bit VP8L color-cache hash (RFC 9649 Section 3.6.2.3).
-  (defmacro hash-inl (argb bits)
-    `(let ((a# ,argb) (b# ,bits))
-       (let* ((lo# (fx* (fxand a# 65535) 506832829))
-              (hi# (fxshl (fxand (fx* (fxand (fxshr a# 16) 65535) 506832829) 65535) 16)))
-         (fxshr (fxand (fx+ lo# hi#) 4294967295) (fx- 32 b#)))))
-
   ;; Inline two-level Huffman symbol decode from shifted bit-word w# (returns (sym << 5) | nbits).
   (defmacro fast-sym-inl (w one mask tab)
     `(let ((w# ,w) (o# ,one) (m# ,mask) (t# ,tab))
@@ -204,7 +198,7 @@
     (let ((shift (model-shift m)))
       (if (fx= shift 0)
         (at (model-groups m) 0)
-        (let* ((o (fx+ (fx* (fxshr y shift) (model-stride m)) (fxshr x shift)))
+        (let* ((o (wlg/vp8l-tile-index x y shift (model-stride m)))
                (id (fxand (fxshr (i32-vec-ref (model-meta m) o) 8) 65535)))
           (at (model-groups m) id)))))
 
@@ -270,13 +264,13 @@
               (v0 (i32-vec-ref out s))
               (v1 (i32-vec-ref out (fx+ s 1)))
               ((o1 !i32-vec) (i32-vec-set out i v0))
-              ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v0 cb)) v0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v0 cb)) v0))
               ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 1) v1)))
-         (copy-match-cc-d4 (i32-vec-set o3 (fx+ cbase (hash-inl v1 cb)) v1) (fx+ i 2) end dist cbase cb)))
+         (copy-match-cc-d4 (i32-vec-set o3 (fx+ cbase (wlg/vp8l-color-cache-hash v1 cb)) v1) (fx+ i 2) end dist cbase cb)))
       ((fx< i end)
        (let* ((v (i32-vec-ref out (fx- i dist)))
               ((o1 !i32-vec) (i32-vec-set out i v)))
-         (copy-match-cc-d4 (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))
+         (copy-match-cc-d4 (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) (fx+ i 1) end dist cbase cb)))
       (t out)))
 
   ;; Copies pixels in scan order for dist >= 2 with embedded color-cache at out[cbase..] (dispatches 2x unrolled d>=4).
@@ -286,7 +280,7 @@
       ((fx>= i end) out)
       (t (let* ((v (i32-vec-ref out (fx- i dist)))
                 ((o1 !i32-vec) (i32-vec-set out i v)))
-           (copy-match-cc (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))))
+           (copy-match-cc (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) (fx+ i 1) end dist cbase cb)))))
 
   ;; Executes a validated LZ77 match copy/fill [i, i1) at distance dist, returning updated affine out.
   (def- apply-match-copy! ((out !i32-vec) (i i64) (i1 i64) (dist i64) (n i64) (cb i64)) -> !i32-vec
@@ -294,7 +288,7 @@
       ((fx= dist 1)
        (let* ((v (i32-vec-ref out (fx- i 1)))
               ((o1 !i32-vec) (fill-match-i32 out i i1 v)))
-         (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+         (if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)))
       ((fx= cb 0) (copy-match-nc out i i1 dist))
       (t (copy-match-cc out i i1 dist n cb))))
 
@@ -434,7 +428,7 @@
         (cond
           ((fx< s0 256)
            (let* (((o1 !i32-vec) (i32-vec-set out i v))
-                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v)))
+                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v)))
              (leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1))))
           ((fx< s0 280) (leaf-exit-match out tb p i s0 nb))
           (t (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- s0 280))))
@@ -469,7 +463,7 @@
                      (let* ((b1 (fx+ gn (fx+ rn bn)))
                             (v1 (fxor a-hi (fxor (fxshl (fxshr re 4) 16) (fxor (fxshl sym0 8) (fxshr be 4)))))
                             ((o1 !i32-vec) (i32-vec-set out i v1))
-                            ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                            ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v1 cb)) v1))
                             (i1 (fx+ i 1))
                             (p1 (fx+ p b1)))
                        (if (fx< i1 i-end)
@@ -492,7 +486,7 @@
                                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
                                        (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi
                                                        (fx+ p (fx+ u2 bn2)) (fx+ i1 1) i-end cbase
-                                                       (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                                                       (i32-vec-set o3 (fx+ cbase (wlg/vp8l-color-cache-hash v2 cb)) v2)))
                                      (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
                                  (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
                              (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi p1 i1 i-end cbase o2)))
@@ -523,7 +517,7 @@
             ((fx< sym0 256)
              (let* ((v (fxor const-px (fxshl sym0 8)))
                     ((o1 !i32-vec) (i32-vec-set out i v))
-                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) o1))
+                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ cbase (wlg/vp8l-color-cache-hash v cb)) v) o1))
                     (i1 (fx+ i 1))
                     (p1 (fx+ p gn)))
                (if (and (fx< i1 i-end) (fx<= gn 34))
@@ -534,7 +528,7 @@
                    (if (and (fx> gn2 0) (fx< sym2 256))
                      (let* ((v2 (fxor const-px (fxshl sym2 8)))
                             ((o3 !i32-vec) (i32-vec-set o2 i1 v2))
-                            ((o4 !i32-vec) (if (fx> cb 0) (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2) o3)))
+                            ((o4 !i32-vec) (if (fx> cb 0) (i32-vec-set o3 (fx+ cbase (wlg/vp8l-color-cache-hash v2 cb)) v2) o3)))
                        (fast-lit-gonly s safe-end g-tab gm-cb const-px (fx+ p1 gn2) (fx+ i1 1) i-end cbase o4))
                      (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2)))
                  (fast-lit-gonly s safe-end g-tab gm-cb const-px p1 i1 i-end cbase o2))))
@@ -594,7 +588,7 @@
                     (an (fxand ar 31))
                     (v (pack-s32-argb av rv sym0 bv))
                     ((o1 !i32-vec) (i32-vec-set out i v))
-                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)))
                (fast-tile-gen m fg s safe-end cb (fx+ p3 an) (fx+ i 1) i-end o2)))
             ((fx< sym0 280)
              (leaf-exit-match out tb p i sym0 gn))
@@ -602,7 +596,7 @@
              (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
                     ((o1 !i32-vec) (i32-vec-set out i v)))
                (fast-tile-gen m fg s safe-end cb p1 (fx+ i 1) i-end
-                              (i32-vec-set o1 (fx+ n (hash-inl v cb)) v)))))))))
+                              (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v)))))))))
 
   ;; Runs one specialized leaf literal burst for FlatGroup fg over [i, i-end) and executes any exiting LZ77 match.
   ;; Leaves updated (p, i, tag) in trailer out[tb..tb+2] (tag < 0 on match error, else 0).
@@ -735,7 +729,7 @@
                  (finish-owned out tb -8 0 (model-rem-huff m))
                  (let* ((v (c/signed32 u))
                         ((o1 !i32-vec) (i32-vec-set out i v))
-                        ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                        ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1)))
                    (tail-loop m np (fx+ i 1) (fx+ cx 1) cy o2)))))
             ((fx< sym0 280)
              (bind ((np i64) (mlen i64) (dist i64)) (tail-read-match in fg (model-dmap m) w q sym0)
@@ -749,7 +743,7 @@
              (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
                     ((o1 !i32-vec) (i32-vec-set out i v)))
                (tail-loop m q (fx+ i 1) (fx+ cx 1) cy
-                          (i32-vec-set o1 (fx+ n (hash-inl v cb)) v)))))))))
+                          (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v)))))))))
 
   ;; Copies the first n entries of src into a fresh exact-length i32-vec for public Pixels callers.
   (def- trim-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
@@ -873,7 +867,7 @@
     (let* ((count (pixmeta-count pm)) (cache (pixmeta-cache pm))
            (gp (pixmeta-gp pm))
            (rl (pixmeta-rl pm)) (rw0 (pixmeta-rw pm))
-           (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+           (cache-size (wlg/vp8l-color-cache-size cache))
            (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0)))
       (cond
         ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in gp)))
@@ -1117,7 +1111,7 @@
       buf
       (let* ((v (u8-vec-u32-at buf (fxshl (fx- i dist) 2)))
              ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
-             ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v) b1)))
+             ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) b1)))
         (copy-match-u8-loop! b2 (fx+ i 1) end dist n cb))))
 
   ;; Copies mlen pixels in u8-vec buf from (i - dist)*4 to i*4 (fast RLE fill for dist==1 and AVX2/NEON copy when cb==0).
@@ -1128,7 +1122,7 @@
        (let* ((v (u8-vec-u32-at buf (fxshl (fx- i 1) 2)))
               (boff (fxshl i 2))
               (nb (fxshl (fx- end i) 2))
-              ((b1 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 buf (fxshl (fx+ n (hash-inl v cb)) 2) v) buf)))
+              ((b1 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 buf (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) buf)))
          (rep-bytes! (u8-vec-set-u32 b1 boff v) boff 4 nb)))
       ((and (fx= cb 0) (fx>= dist (fx- end i)))
        (u8-vec-copy buf (fxshl i 2) buf (fxshl (fx- i dist) 2) (fxshl (fx- end i) 2)))
@@ -1146,7 +1140,7 @@
            (if (fx< np 0)
              (put-i64-u8! buf (fx+ st-off 72) -8)
              (let* (((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
-                    ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v) b1)))
+                    ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) b1)))
                (put-u8-ok! b2 st-off np (fx+ i 1))))))
         ((fx< sym0 280)
          (bind ((np i64) (mlen i64) (dist i64)) (tail-read-match in fg (model-dmap m) (model-width m) q sym0)
@@ -1157,7 +1151,7 @@
         (t
          (let* ((v (u8-vec-u32-at buf (fxshl (fx+ n (fx- sym0 280)) 2)))
                 ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) v))
-                ((b2 !u8-vec) (u8-vec-set-u32 b1 (fxshl (fx+ n (hash-inl v cb)) 2) v)))
+                ((b2 !u8-vec) (u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v)))
            (put-u8-ok! b2 st-off q (fx+ i 1)))))))
 
   ;; Exact checked tail decoder on !u8-vec for final <= 16 bytes of VP8L bitstream.
@@ -1237,8 +1231,9 @@
       (cond
         ((fx< rem-lut 0) (err-pix-meta -6 0 rem-work))
         ((and budgeted (fx< rem-work 0)) (err-pix-meta -22 rem-lut 0))
-        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 33554432)
-             (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
+        ((or (fx<= max-pixels 0) (fx> max-pixels 33554432)
+             (not (wlg/vp8l-dims-ok? (fx- w 1) (fx- height 1) 16384 16384 max-pixels (fxshl max-pixels 2)))
+             (fx> end 2147483647) (fx< p 0) (fx> p end)
              (fx> rem-lut 8388608))
          (err-pix-meta -1 rem-lut rem-work))
         (t
@@ -1247,7 +1242,7 @@
              (err-pix-meta -1 rem-lut rem-work)
              (let* ((cache (if (fx= flag 0) 0 (h/read-bits in q 4)))
                     (q1 (if (fx= flag 0) q (fx+ q 4))))
-               (if (and (not (fx= flag 0)) (or (fx< cache 1) (fx> cache 11)))
+               (if (and (not (fx= flag 0)) (not (wlg/vp8l-color-cache-bits-ok? cache)))
                  (err-pix-meta -2 rem-lut rem-work)
                  (let ((mflag (if main (h/read-bits in q1 1) 0)) (q2 (if main (fx+ q1 1) q1)))
                    (if (fx< mflag 0)
@@ -1278,7 +1273,7 @@
                                 (gp (pixmeta-gp pm0))
                                 (rl (pixmeta-rl pm0))
                                 (rw0 (pixmeta-rw pm0))
-                                (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+                                (cache-size (wlg/vp8l-color-cache-size cache))
                                 (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0)))
                            (cond
                              ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in gp)))
@@ -1310,7 +1305,7 @@
            (mlen (pixmeta-mlen pm))
            (cache (pixmeta-cache pm))
            (rw0 (pixmeta-rw pm))
-           (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+           (cache-size (wlg/vp8l-color-cache-size cache))
            (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0))
            (rw1 (if budgeted (fx- rw0 stage1) 1125899906842624)))
       (match (read-groups-budget in gp count (fx+ 280 cache-size) rl rw1 nil)

@@ -1,0 +1,637 @@
+;;; tests/media/webp_meta_hardening_test.aln -- Adversarial hardening, P24/P25 geometry, and 4,800-input fuzz suite
+;;; for WebP RIFF/VP8X/ANMF containers, VP8L lossless bitstreams, EXIF multi-IFD loops, and PNG/JPEG/WebP metadata caps.
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import png_zlib :as pz)
+(import deflate :as denc)
+(import webp_riff_geom :as wrg)
+(import webp_lossless_geom :as wlg)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
+(import webp_transform :as wt)
+(import webp :as webp)
+(import webp_encode :as wenc)
+(import media_exif :as exif)
+(import media_meta :as meta)
+
+;; Appends msg to errs when ok is false.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; True iff Result is Err and its diagnostic contains needle.
+(def- (is-err-has? a) ((r (res/Result a str)) (needle str)) -> bool
+  (match r
+    ((res/Err e) (fx>= (string-find e needle 0) 0))
+    ((res/Ok _) nil)))
+
+;; True iff Result is Ok.
+(def- (is-ok? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Encodes a single unsigned byte.
+(def- u8 ((v i64)) -> str
+  (bytes-byte (fxand v 255)))
+
+;; Encodes a 16-bit little-endian integer.
+(def- u16le ((v i64)) -> str
+  (cat (u8 v) (u8 (fxshr v 8))))
+
+;; Encodes a 16-bit big-endian integer.
+(def- u16be ((v i64)) -> str
+  (cat (u8 (fxshr v 8)) (u8 v)))
+
+;; Encodes a 24-bit little-endian integer.
+(def- u24le ((v i64)) -> str
+  (cat (u8 v) (cat (u8 (fxshr v 8)) (u8 (fxshr v 16)))))
+
+;; Encodes a 32-bit little-endian integer.
+(def- u32le ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Encodes a 32-bit big-endian integer.
+(def- u32be ((v i64)) -> str
+  (cat (u8 (fxshr v 24)) (cat (u8 (fxshr v 16)) (cat (u8 (fxshr v 8)) (u8 v)))))
+
+;; Builds a string of n copies of byte b.
+(def- rep-byte ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-byte (fx- n 1) b (strbuf-push-byte! sb (fxand b 255)))))
+
+;; Wraps payload bytes in a RIFF chunk with FourCC tag and even pad byte.
+(def- riff-chunk ((fourcc str) (payload str)) -> str
+  (let* ((n (len payload))
+         (pad (if (fx= (fxand n 1) 1) (u8 0) "")))
+    (cat fourcc (cat (u32le n) (cat payload pad)))))
+
+;; Wraps chunk stream inside an outer RIFF....WEBP envelope.
+(def- riff-webp ((body str)) -> str
+  (cat "RIFF" (cat (u32le (fx+ 4 (len body))) (cat "WEBP" body))))
+
+;; Builds a 10-byte VP8X payload with flags and 1-based canvas width/height.
+(def- mk-vp8x-payload ((flags i64) (w i64) (h i64)) -> str
+  (cat (u8 flags) (cat (u24le 0) (cat (u24le (fx- w 1)) (u24le (fx- h 1))))))
+
+;; Builds a 16-byte ANMF header plus inner chunk bytes.
+(def- mk-anmf-payload ((fx i64) (fy i64) (fw i64) (fh i64) (dur i64) (fl i64) (inner str)) -> str
+  (cat (u24le (fxshr fx 1))
+       (cat (u24le (fxshr fy 1))
+            (cat (u24le (fx- fw 1))
+                 (cat (u24le (fx- fh 1))
+                      (cat (u24le dur) (cat (u8 fl) inner)))))))
+
+;; Builds a minimal 5-byte VP8L header (signature 0x2F + 32-bit packed dims/alpha/version) + body.
+(def- mk-vp8l-payload ((w i64) (h i64) (alpha-bit i64) (ver i64) (body str)) -> str
+  (let ((hd (fxor (fxand (fx- w 1) 16383)
+                  (fxor (fxshl (fxand (fx- h 1) 16383) 14)
+                        (fxor (fxshl (fxand alpha-bit 1) 28)
+                              (fxshl (fxand ver 7) 29))))))
+    (cat (u8 47) (cat (u32le hd) body))))
+
+;; Verifies vp8l-subsample-size monotonicity and vp8l-tile-index bounds across dim=1..65 and bits=0..9.
+(def- check-subsample-grid ((bits i64) (d i64) (errs (list str))) -> (list str)
+  (cond
+    ((fx> bits 9) errs)
+    ((fx> d 65) (check-subsample-grid (fx+ bits 1) 1 errs))
+    (t
+     (let* ((s (wlg/vp8l-subsample-size d bits))
+            (s-next (wlg/vp8l-subsample-size (fx+ d 1) bits))
+            (idx0 (wlg/vp8l-tile-index 0 0 bits s))
+            (idx-max (wlg/vp8l-tile-index (fx- d 1) (fx- d 1) bits s))
+            (ok (and (fx>= s 1) (fx<= s d) (fx<= s s-next)
+                     (fx= idx0 0) (fx>= idx-max 0) (fx< idx-max (fx* s s)))))
+       (check-subsample-grid bits (fx+ d 1) (chk ok (cat "vp8l-sub-" (str bits) "-" (str d)) errs))))))
+
+;; Verifies vp8l-color-cache-hash range and exact RFC 9649 golden values across bits 1..11 on signed and unsigned 32-bit values.
+(def- check-cache-hashes ((bits i64) (errs (list str))) -> (list str)
+  (if (fx> bits 11)
+    errs
+    (let* ((sz (wlg/vp8l-color-cache-size bits))
+           (sh (fx- 32 bits))
+           (h0 (wlg/vp8l-color-cache-hash 0 bits))
+           (h1 (wlg/vp8l-color-cache-hash 1 bits))
+           (hm1 (wlg/vp8l-color-cache-hash -1 bits))
+           (hmin (wlg/vp8l-color-cache-hash -2147483648 bits))
+           (hu32 (wlg/vp8l-color-cache-hash 4294967295 bits))
+           (hseq (wlg/vp8l-color-cache-hash 305419896 bits))
+           (ok (and (fx= sz (fxshl 1 bits))
+                    (fx= h0 0)
+                    (fx= h1 (fxshr 506832829 sh))
+                    (fx= hm1 (fxshr 3788134467 sh))
+                    (fx= hm1 hu32)
+                    (fx= hmin (fxshr 2147483648 sh))
+                    (fx= hseq (fxshr 2346983064 sh))
+                    (fx>= hm1 0) (fx< hm1 sz)
+                    (fx>= hmin 0) (fx< hmin sz)
+                    (fx>= hseq 0) (fx< hseq sz))))
+      (check-cache-hashes (fx+ bits 1) (chk ok (cat "vp8l-hash-" (str bits)) errs)))))
+
+;; Verifies vp8l-palette-xbits and packed width across all valid palette sizes 1..256.
+(def- check-palette-xbits-all ((n i64) (errs (list str))) -> (list str)
+  (if (fx> n 256)
+    errs
+    (let* ((xb (wlg/vp8l-palette-xbits n))
+           (want (cond ((fx<= n 2) 3) ((fx<= n 4) 2) ((fx<= n 16) 1) (t 0)))
+           (pw (wlg/vp8l-subsample-size 37 xb))
+           (ok (and (wlg/vp8l-palette-size-ok? (fx- n 1))
+                    (fx= xb want) (fx>= pw 1) (fx<= pw 37))))
+      (check-palette-xbits-all (fx+ n 1) (chk ok (cat "vp8l-pal-" (str n)) errs)))))
+
+;; Tests pure P24 (webp_riff_geom) and P25 (webp_lossless_geom) boundary invariants.
+(def- test-p24-p25-geom ((errs (list str))) -> (list str)
+  (let* ((e0 (chk (and (fx= (wrg/riff-chunk-next 12 0) 20)
+                       (fx= (wrg/riff-chunk-next 12 9) 30)
+                       (fx= (wrg/riff-chunk-next 12 10) 30)
+                       (wrg/riff-chunk-step-ok? 12 10 30)
+                       (not (wrg/riff-chunk-step-ok? 12 9 29))
+                       (wrg/riff-chunk-step-ok? 12 9 30)
+                       (not (wrg/riff-chunk-step-ok? 12 4294967295 4096))
+                       (not (wrg/riff-chunk-step-ok? 12 2147483648 4294967295))
+                       (not (wrg/riff-chunk-step-ok? -1 0 100))
+                       (not (wrg/riff-chunk-step-ok? 12 -1 100)))
+                  "p24-riff-step" errs))
+         (e1 (chk (and (wrg/vp8x-canvas-ok? 0 0 16384 16384 8388608 33554432)
+                       (wrg/vp8x-canvas-ok? 16383 511 16384 16384 8388608 33554432)
+                       (not (wrg/vp8x-canvas-ok? -1 0 16384 16384 8388608 33554432))
+                       (not (wrg/vp8x-canvas-ok? 16777216 0 16777216 16777216 33554432 134217728))
+                       (not (wrg/vp8x-canvas-ok? 65535 65535 16777216 16777216 1000000000000 4000000000000))
+                       (not (wrg/vp8x-canvas-ok? 99 99 16384 16384 9999 33554432))
+                       (not (wrg/vp8x-canvas-ok? 99 99 16384 16384 10000 39999)))
+                  "p24-vp8x-canvas" e0))
+         (e2 (chk (and (wrg/anmf-chunk-ok? 16 0 10)
+                       (wrg/anmf-chunk-ok? 16 9 10)
+                       (wrg/anmf-chunk-ok? 16 9999 -1)
+                       (not (wrg/anmf-chunk-ok? 15 0 10))
+                       (not (wrg/anmf-chunk-ok? 16 10 10))
+                       (not (wrg/anmf-chunk-ok? 16 -1 10))
+                       (not (wrg/anmf-chunk-ok? 2147483648 0 -1)))
+                  "p24-anmf" e1)))
+    (->>
+      (chk (and (wlg/vp8l-dims-ok? 0 0 16384 16384 8388608 33554432)
+                (wlg/vp8l-dims-ok? 16383 16383 16384 16384 268435456 1073741824)
+                (not (wlg/vp8l-dims-ok? -1 0 16384 16384 8388608 33554432))
+                (not (wlg/vp8l-dims-ok? 16384 0 32768 32768 8388608 33554432))
+                (not (wlg/vp8l-dims-ok? 100 100 100 100 8388608 33554432))
+                (not (wlg/vp8l-color-cache-bits-ok? 0))
+                (not (wlg/vp8l-color-cache-bits-ok? 12))
+                (fx= (wlg/vp8l-color-cache-size 0) 0)
+                (fx= (wlg/vp8l-color-cache-size 12) 0)
+                (fx= (wlg/vp8l-color-cache-hash 12345 0) 0)
+                (fx= (wlg/vp8l-subsample-size 0 2) 0)
+                (fx= (wlg/vp8l-subsample-size 16 -1) 0)
+                (not (wlg/vp8l-palette-size-ok? -1))
+                (not (wlg/vp8l-palette-size-ok? 256))
+                (wlg/vp8l-huff-len-ok? 0)
+                (wlg/vp8l-huff-len-ok? 15)
+                (not (wlg/vp8l-huff-len-ok? -1))
+                (not (wlg/vp8l-huff-len-ok? 16)))
+           "p25-boundaries" e2)
+      (check-subsample-grid 0 1)
+      (check-cache-hashes 1)
+      (check-palette-xbits-all 1))))
+
+;; Tests adversarial RIFF, VP8X, and ANMF containers with exact expected error-substring assertions.
+(def- test-malformed-riff-vp8x ((errs (list str))) -> (list str)
+  (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 8 64))
+         (alim (webp/webp-anim-limits lim 4 65536 65536 65536 1048576))
+         ;; 1) Outer chunk payload = 0xFFFFFFFF
+         (c-u32max (riff-webp (cat "VP8L" (cat (u32le 4294967295) (rep-byte 16 0 (strbuf-new 16))))))
+         ;; 2) Odd-byte padding EOF: payload len 5 needs pad byte (total 14 bytes after WEBP), omit pad byte!
+         (c-odd-eof (cat "RIFF" (cat (u32le 17) (cat "WEBP" (cat "VP8L" (cat (u32le 5) (mk-vp8l-payload 1 1 0 0 "")))))))
+         ;; 3) VP8X chunk with oversized 24-bit canvas (65536 x 65536 = 2^32 pixels)
+         (c-big24 (riff-webp (riff-chunk "VP8X" (mk-vp8x-payload 0 65536 65536))))
+         ;; 4) VP8X with non-zero reserved bits
+         (c-rsv (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 193 4 4))
+                                (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 0))))))
+         ;; 5) VP8X with sub-chunk size 0xFFFFFFFF inside walk-vp8x
+         (c-submax (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 0 4 4))
+                                   (cat "JUNK" (cat (u32le 4294967295) "abcd")))))
+         ;; 6) VP8X + ANIM + truncated ANMF (< 16 bytes)
+         (c-short-anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                       (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                            (riff-chunk "ANMF" (rep-byte 15 0 (strbuf-new 15)))))))
+         ;; 7) VP8X + ANIM + 5 ANMF chunks exceeding max-frames=4
+         (one-anmf (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0 (riff-chunk "VP8L" (mk-vp8l-payload 2 2 0 0 (u8 0))))))
+         (c-5anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                  (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                       (cat one-anmf (cat one-anmf (cat one-anmf (cat one-anmf one-anmf))))))))
+         ;; 8) Nested ANMF inside ANMF
+         (c-nested-anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                        (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                             (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0 one-anmf))))))
+         ;; 9) ANMF inner sub-chunk size 0xFFFFFFFF
+         (c-anmf-max (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                     (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                          (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0
+                                                               (cat "VP8L" (cat (u32le 4294967295) "1234"))))))))
+         ;; 10) Orphan ALPH not followed by VP8
+         (c-orphan-alph (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 16 4 4))
+                                        (cat (riff-chunk "ALPH" (u8 0))
+                                             (riff-chunk "VP8L" (mk-vp8l-payload 4 4 1 0 (u8 0)))))))
+         ;; 11) Trailing RIFF chunk with odd padding EOF after simple VP8L
+         (c-trail-eof (cat "RIFF" (cat (u32le 29)
+                                       (cat "WEBP" (cat (riff-chunk "VP8L" (mk-vp8l-payload 1 1 0 0 (u8 0)))
+                                                        (cat "ICMT" (cat (u32le 3) "abc"))))))))
+    (->> errs
+         (chk (is-err-has? (webp/webp-decode-opts c-u32max lim) "RIFF chunk exceeds container") "riff-u32max")
+         (chk (is-err-has? (webp/webp-decode-opts c-odd-eof lim) "RIFF chunk exceeds container") "riff-odd-eof")
+         (chk (is-err-has? (webp/webp-decode-opts c-big24 lim) "VP8X canvas exceeds limits") "riff-big24")
+         (chk (is-err-has? (webp/webp-decode-opts c-rsv lim) "non-zero VP8X reserved bits") "riff-vp8x-rsv")
+         (chk (is-err-has? (webp/webp-decode-opts c-submax lim) "RIFF chunk exceeds container") "riff-submax")
+         (chk (is-err-has? (webp/webp-decode-anim c-short-anmf alim) "invalid ANMF chunk") "riff-short-anmf")
+         (chk (is-err-has? (webp/webp-decode-anim c-5anmf alim) "animation frame limit exceeded") "riff-5anmf-anim")
+         (chk (is-err-has? (webp/webp-parse-riff-layout c-5anmf lim 4) "animation frame limit exceeded") "riff-5anmf-layout")
+         (chk (is-err-has? (webp/webp-decode-anim c-nested-anmf alim) "nested animation or VP8X chunk in ANMF") "riff-nested-anmf")
+         (chk (is-err-has? (webp/webp-decode-anim c-anmf-max alim) "ANMF sub-chunk exceeds frame") "riff-anmf-max")
+         (chk (is-err-has? (webp/webp-decode-opts c-orphan-alph lim) "ALPH must immediately precede VP8") "riff-orphan-alph")
+         (chk (is-err-has? (webp/webp-decode-opts c-trail-eof lim) "truncated trailing RIFF chunk") "riff-trail-eof"))))
+
+;; Tests adversarial VP8L bitstreams with exact expected error-substring assertions.
+(def- test-malformed-vp8l ((errs (list str))) -> (list str)
+  (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 8 64))
+         (v-16k (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 16384 16384 0 0 (u8 0)))))
+         (v-ver (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 1 (u8 0)))))
+         (v-cc0 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 2) (u8 0))))))
+         (v-cc12 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 (fxor 2 (fxshl 12 2))) (u8 0))))))
+         (v-cc15 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 (fxor 2 (fxshl 15 2))) (u8 0))))))
+         (v-duptr (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 45) (u8 0))))))
+         (v-pal-trunc (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 7)))))
+         (v-pred-trunc (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 8 8 0 0 (u8 13)))))
+         (bi-cc0 (wh/make-bitinput (cat (u8 1) (u8 0)) 16))
+         (bi-cc15 (wh/make-bitinput (cat (u8 31) (u8 0)) 16))
+         (o-cc0 (wp/decode-pixels-owned-budget bi-cc0 0 4 4 t 64 1024 8388608 1048576))
+         (o-cc15 (wp/decode-pixels-owned-budget bi-cc15 0 4 4 t 64 1024 8388608 1048576))
+         (bi-h0 (wh/make-bitinput (u8 0) 8))
+         (h-empty (wh/read-tree-budget bi-h0 0 256 1024))
+         (h-oob (wh/read-tree-budget bi-h0 0 2329 1024)))
+    (->> errs
+         (chk (is-err-has? (webp/webp-decode-opts v-16k lim) "dimensions exceed limits") "vp8l-16k")
+         (chk (is-err-has? (webp/webp-decode-opts v-ver lim) "invalid VP8L header") "vp8l-ver")
+         (chk (is-err-has? (webp/webp-decode-opts v-cc0 lim) "invalid color cache size") "vp8l-cc0")
+         (chk (is-err-has? (webp/webp-decode-opts v-cc12 lim) "invalid color cache size") "vp8l-cc12")
+         (chk (is-err-has? (webp/webp-decode-opts v-cc15 lim) "invalid color cache size") "vp8l-cc15")
+         (chk (is-err-has? (webp/webp-decode-opts v-duptr lim) "duplicate or truncated transform") "vp8l-duptr")
+         (chk (is-err-has? (webp/webp-decode-opts v-pal-trunc lim) "truncated color index table") "vp8l-pal-trunc")
+         (chk (is-err-has? (webp/webp-decode-opts v-pred-trunc lim) "truncated spatial transform") "vp8l-pred-trunc")
+         (chk (and (fx= (i32-vec-ref o-cc0 0) -2) (fx= (i32-vec-ref o-cc15 0) -2)) "vp8l-direct-cc")
+         (chk (is-err-has? h-empty "truncated Huffman") "vp8l-huff-empty")
+         (chk (is-err-has? h-oob "invalid Huffman alphabet size") "vp8l-huff-oob"))))
+
+;; Builds a minimal little-endian TIFF/EXIF header with 1 IFD0 entry and explicit next-IFD offset.
+(def- mk-tiff-ifd ((ifd-off i64) (cnt i64) (tag i64) (typ i64) (val i64) (next-ifd i64)) -> str
+  (let* ((hdr (cat "II" (cat (u16le 42) (u32le ifd-off))))
+         (entry (cat (u16le tag) (cat (u16le typ) (cat (u32le 1) (u32le val)))))
+         (ifd (cat (u16le cnt) (cat entry (u32le next-ifd)))))
+    (cat hdr ifd)))
+
+;; Wraps payload bytes in a PNG chunk with real IEEE CRC-32 over chunk type + payload.
+(def- png-chunk ((ctype str) (payload str)) -> str
+  (let* ((body (cat ctype payload))
+         (crc (pz/crc32-range 0 body 0 (len body))))
+    (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+;; Builds a valid 8-byte PNG signature + 13-byte IHDR for a w x h 8-bit RGBA image.
+(def- png-prefix ((w i64) (h i64)) -> str
+  (cat (u8 137) "PNG" (u8 13) (u8 10) (u8 26) (u8 10)
+       (png-chunk "IHDR" (cat (u32be w) (u32be h) (u8 8) (u8 6) (u8 0) (u8 0) (u8 0)))))
+
+;; Builds a valid PNG iCCP chunk payload with real zlib-compressed bytes.
+(def- mk-png-iccp-payload ((name str) (raw str)) -> str
+  (cat name (u8 0) (u8 0) (denc/zlib-compress-level raw 1)))
+
+;; Builds a valid uncompressed PNG XMP iTXt chunk payload.
+(def- mk-png-xmp-payload ((xmp str)) -> str
+  (cat "XML:com.adobe.xmp" (u8 0) (u8 0) (u8 0) (u8 0) (u8 0) xmp))
+
+;; Tests adversarial EXIF multi-IFD loops, real-CRC PNG/JPEG/WebP metadata caps, positive controls, and work-budget exhaustion.
+(def- test-malformed-exif-meta ((errs (list str))) -> (list str)
+  (let* ((mlim (meta/make-metalimits 1024 1024 1024 65536 65536 524288 524288))
+         (mlim-tight (meta/make-metalimits 1024 1024 1024 65536 65536 524288 16))
+         (tiff-loop (mk-tiff-ifd 8 1 274 3 6 8))
+         (tiff-oob1 (cat "II" (cat (u16le 42) (u32le 2147483647))))
+         (tiff-oob2 (cat "II" (cat (u16le 42) (u32le 4294967295))))
+         (tiff-huge-cnt (mk-tiff-ifd 8 65535 274 3 1 0))
+         (tiff-bad-ori (mk-tiff-ifd 8 1 274 3 9 0))
+         (png-pre (png-prefix 1 1))
+         (png-iend (png-chunk "IEND" ""))
+         ;; 1) PNG real-CRC zlib-compressed oversized iCCP (> 1024 inflated bytes)
+         (png-big-iccp (cat png-pre (png-chunk "iCCP" (mk-png-iccp-payload "p" (rep-byte 1500 65 (strbuf-new 1500)))) png-iend))
+         ;; 2) PNG real-CRC oversized eXIf (> 1024 bytes)
+         (png-big-exif (cat png-pre (png-chunk "eXIf" (rep-byte 1500 0 (strbuf-new 1500))) png-iend))
+         ;; 3) PNG real-CRC oversized XMP iTXt (> 1024 bytes)
+         (png-big-itxt (cat png-pre (png-chunk "iTXt" (mk-png-xmp-payload (rep-byte 1500 67 (strbuf-new 1500)))) png-iend))
+         ;; 4) JPEG ICC seq=0 & multi-chunk cap (> 1024 total ICC bytes)
+         (icc-hdr (cat "ICC_PROFILE" (u8 0)))
+         (jpg-icc-seq0 (cat (u16be 65496) (u16be 65506) (u16be 20) icc-hdr (u8 0) (u8 2) "1234" (u16be 65497)))
+         (jpg-icc-big (cat (u16be 65496)
+                           (u16be 65506) (u16be 620) icc-hdr (u8 1) (u8 2) (rep-byte 604 1 (strbuf-new 604))
+                           (u16be 65506) (u16be 620) icc-hdr (u8 2) (u8 2) (rep-byte 604 2 (strbuf-new 604))
+                           (u16be 65497)))
+         ;; 5) WebP VP8X oversized EXIF (> 1024 bytes)
+         (webp-big-exif (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 8 4 4))
+                                        (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 0)))
+                                        (riff-chunk "EXIF" (rep-byte 1500 0 (strbuf-new 1500))))))
+         ;; 6) 3 Positive controls under the exact same mlim (real CRC-32 PNG, JPEG, WebP)
+         (png-ok-src (cat png-pre
+                          (png-chunk "iCCP" (mk-png-iccp-payload "sRGB" (rep-byte 128 65 (strbuf-new 128))))
+                          (png-chunk "eXIf" (mk-tiff-ifd 8 1 274 3 3 0))
+                          (png-chunk "iTXt" (mk-png-xmp-payload "<x:xmpmeta/>"))
+                          png-iend))
+         (jpg-ok-src (cat (u16be 65496)
+                          (u16be 65505) (u16be 34) "Exif" (u16le 0) (mk-tiff-ifd 8 1 274 3 8 0)
+                          (u16be 65506) (u16be 20) icc-hdr (u8 1) (u8 1) "abcd"
+                          (u16be 65497)))
+         (webp-ok-src (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 8 4 4))
+                                      (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 0)))
+                                      (riff-chunk "EXIF" (mk-tiff-ifd 8 1 274 3 6 0)))))
+         (loop-ok (match (exif/exif-parse-tiff-orientation-opt tiff-loop 0 (len tiff-loop))
+                    ((res/Ok v) (fx= v 6))
+                    ((res/Err _) nil)))
+         (png-ok (match (meta/media-extract-meta png-ok-src mlim)
+                   ((res/Ok mm) (and (not (null (meta/mediameta-icc mm)))
+                                     (not (null (meta/mediameta-exif mm)))
+                                     (not (null (meta/mediameta-xmp mm)))))
+                   ((res/Err _) nil)))
+         (jpg-ok (match (meta/media-extract-meta jpg-ok-src mlim)
+                   ((res/Ok mm) (and (not (null (meta/mediameta-icc mm)))
+                                     (not (null (meta/mediameta-exif mm)))))
+                   ((res/Err _) nil)))
+         (webp-ok (match (meta/media-extract-meta webp-ok-src mlim)
+                    ((res/Ok mm) (not (null (meta/mediameta-exif mm))))
+                    ((res/Err _) nil))))
+    (->> errs
+         (chk loop-ok "exif-self-loop")
+         (chk (is-err-has? (exif/exif-parse-tiff-orientation-opt tiff-oob1 0 (len tiff-oob1)) "IFD0 offset") "exif-oob1")
+         (chk (is-err-has? (exif/exif-parse-tiff-orientation-opt tiff-oob2 0 (len tiff-oob2)) "IFD0 offset") "exif-oob2")
+         (chk (is-err-has? (exif/exif-parse-tiff-orientation-opt tiff-huge-cnt 0 (len tiff-huge-cnt)) "bounds") "exif-huge-cnt")
+         (chk (is-err-has? (exif/exif-parse-tiff-orientation-opt tiff-bad-ori 0 (len tiff-bad-ori)) "orientation") "exif-bad-ori")
+         (chk (is-err-has? (meta/media-extract-meta png-big-iccp mlim) "inflated metadata exceeds limit") "meta-png-iccp")
+         (chk (is-err-has? (meta/media-extract-meta png-big-exif mlim) "EXIF exceeds max-exif-bytes") "meta-png-exif")
+         (chk (is-err-has? (meta/media-extract-meta png-big-itxt mlim) "XMP exceeds max-xmp-bytes") "meta-png-itxt")
+         (chk (is-err-has? (meta/media-extract-meta jpg-icc-seq0 mlim) "invalid JPEG ICC sequence") "meta-jpg-seq0")
+         (chk (is-err-has? (meta/media-extract-meta jpg-icc-big mlim) "ICC exceeds max-icc-bytes") "meta-jpg-big")
+         (chk (is-err-has? (meta/media-extract-meta webp-big-exif mlim) "EXIF exceeds max-exif-bytes") "meta-webp-exif")
+         (chk png-ok "meta-pos-png")
+         (chk jpg-ok "meta-pos-jpg")
+         (chk webp-ok "meta-pos-webp")
+         (chk (is-err-has? (meta/media-extract-meta png-ok-src mlim-tight) "work budget exceeded") "meta-work-budget"))))
+
+;; Deterministic LCG step in positive 31-bit space.
+(def- prng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Draws an independent upper-bit pseudo-random value in [0, bound) from state st (bound > 0).
+(def- prng-hi ((st i64) (bound i64)) -> i64
+  (fxmod (fxshr st 16) bound))
+
+;; Destructively mutates a seed byte string via truncation, 1..2 byte flips, or 4-byte length overwrite using upper bits.
+(def- mutate-bytes ((seed str) (st i64)) -> str
+  (let* ((n (len seed))
+         (s1 (prng-next st))
+         (s2 (prng-next s1))
+         (s3 (prng-next s2))
+         (s4 (prng-next s3))
+         (op (prng-hi s1 4)))
+    (cond
+      ((fx= n 0) seed)
+      ((fx= op 0) (sub seed 0 (prng-hi s2 n)))
+      ((and (fx= op 3) (fx>= n 8))
+       (let* ((off (prng-hi s2 (fx- n 4)))
+              (val (if (fx= (prng-hi s3 2) 0) 4294967295 (fxand (fxshr s4 8) 65535))))
+         (cat (sub seed 0 off) (u32le val) (sub seed (fx+ off 4) n))))
+      (t
+       (let* ((idx (prng-hi s2 n))
+              (b (prng-hi s3 256))
+              (m1 (cat (sub seed 0 idx) (u8 b) (sub seed (fx+ idx 1) n))))
+         (if (fx= op 1)
+           m1
+           (let ((idx2 (prng-hi s4 n)) (b2 (prng-hi (prng-next s4) 256)))
+             (cat (sub m1 0 idx2) (u8 b2) (sub m1 (fx+ idx2 1) n)))))))))
+
+;; Walks top-level RIFF chunks from pos to locate the exact byte offset of the first "ANMF" chunk header, or -1.
+(def- find-anmf-hdr ((s str) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 8) n) -1)
+    ((string-eq-at s pos "ANMF") pos)
+    (t
+     (let* ((sz (fxor (fxor (byte s (fx+ pos 4)) (fxshl (byte s (fx+ pos 5)) 8))
+                      (fxor (fxshl (byte s (fx+ pos 6)) 16) (fxshl (byte s (fx+ pos 7)) 24))))
+            (nxt (wrg/riff-chunk-next pos sz)))
+       (if (or (fx<= nxt pos) (fx> nxt n)) -1 (find-anmf-hdr s nxt n))))))
+
+;; Applies a lightweight non-destructive WebP container mutation (inert JUNK trailer or ANMF duration tweak).
+(def- mutate-webp-light ((seed str) (sidx i64) (st i64)) -> str
+  (let* ((s1 (prng-next st))
+         (b (prng-hi s1 256))
+         (anmf-pos (if (fx= sidx 3) (find-anmf-hdr seed 12 (len seed)) -1))
+         (dur-off (fx+ anmf-pos 20)))
+    (cond
+      ((and (fx>= anmf-pos 12) (fx< dur-off (len seed)))
+       ;; Perturb ANMF 24-bit duration low byte at anmf_hdr + 8 + 12 while keeping valid VP8X+ANIM+ANMF geometry.
+       (let* ((old (byte seed dur-off))
+              (cand (fx+ 1 (fxand b 127)))
+              (nb (if (fx= cand old) (fx+ 1 (fxand (fx+ cand 1) 127)) cand)))
+         (cat (sub seed 0 dur-off) (u8 nb) (sub seed (fx+ dur-off 1) (len seed)))))
+      ;; Append a valid 12-byte inert JUNK chunk to any valid RIFF....WEBP container.
+      ((fx>= (len seed) 12)
+       (riff-webp (cat (sub seed 12 (len seed)) (riff-chunk "JUNK" (cat (u8 b) "abc")))))
+      (t seed))))
+
+;; Applies a lightweight non-destructive metadata/TIFF mutation preserving container & CRC validity.
+(def- mutate-meta-light ((sidx i64) (st i64) (vp8l-chunk str)) -> str
+  (let* ((s1 (prng-next st))
+         (ori (fx+ 1 (prng-hi s1 8)))
+         (ch (fx+ 65 (prng-hi (prng-next s1) 26))))
+    (cond
+      ((fx= sidx 0)
+       (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 24 4 4))
+                       vp8l-chunk (riff-chunk "EXIF" (mk-tiff-ifd 8 1 274 3 ori 0)))))
+      ((fx= sidx 1)
+       (cat (png-prefix 2 2)
+            (png-chunk "eXIf" (mk-tiff-ifd 8 1 274 3 ori 0))
+            (png-chunk "tEXt" (cat "Comment" (u8 0) (u8 ch)))
+            (png-chunk "IEND" "")))
+      ((fx= sidx 2)
+       (cat (u16be 65496)
+            (u16be 65505) (u16be 34) "Exif" (u16le 0) (mk-tiff-ifd 8 1 274 3 ori 0)
+            (u16be 65506) (u16be 20) "ICC_PROFILE" (u8 0) (u8 1) (u8 1) (u8 ch) "bcd"
+            (u16be 65497)))
+      (t (mk-tiff-ifd 8 1 274 3 ori 8)))))
+
+;; Fuzzes WebP container + VP8L/VP8X/ANMF decoder across n inputs (75% destructive, 25% light) with independent PRNG draws.
+;; Returns (vec oks errs anim-seed-hits anim-api-hits anim-api-oks).
+(def- fuzz-webp ((seeds (vec str)) (lim ic/CodecLimits) (alim webp/WebpAnimLimits)
+                 (st i64) (i i64) (n i64) (oks i64) (errs i64)
+                 (anim-s i64) (anim-a i64) (anim-ok i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec oks errs anim-s anim-a anim-ok)
+    (let* ((s1 (prng-next st))
+           (s2 (prng-next s1))
+           (s3 (prng-next s2))
+           (s4 (prng-next s3))
+           (sidx (prng-hi s1 (len seeds)))
+           (mode (prng-hi s2 4))
+           (light (fx= (prng-hi s3 4) 0))
+           (seed (at seeds sidx))
+           (mut (if light (mutate-webp-light seed sidx s4) (mutate-bytes seed s4)))
+           (use-anim (fx= mode 0))
+           (ok (if use-anim
+                 (is-ok? (webp/webp-decode-anim mut alim))
+                 (is-ok? (webp/webp-decode-opts mut lim)))))
+      (fuzz-webp seeds lim alim (prng-next s4) (fx+ i 1) n
+                 (if ok (fx+ oks 1) oks)
+                 (if ok errs (fx+ errs 1))
+                 (if (fx= sidx 3) (fx+ anim-s 1) anim-s)
+                 (if use-anim (fx+ anim-a 1) anim-a)
+                 (if (and use-anim ok) (fx+ anim-ok 1) anim-ok)))))
+
+;; Fuzzes raw VP8L transform/pixel/Huffman decoders across n inputs (75% destructive, 25% light valid-prefix).
+;; Returns (vec oks errs m0-hits m1-hits m2-hits).
+(def- fuzz-vp8l-raw ((seeds (vec str)) (st i64) (i i64) (n i64)
+                    (oks i64) (errs i64) (m0 i64) (m1 i64) (m2 i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec oks errs m0 m1 m2)
+    (let* ((s1 (prng-next st))
+           (s2 (prng-next s1))
+           (s3 (prng-next s2))
+           (s4 (prng-next s3))
+           (sidx (prng-hi s1 (len seeds)))
+           (mode (prng-hi s2 3))
+           (light (fx= (prng-hi s3 4) 0))
+           (seed (at seeds sidx))
+           (mut (if light (cat seed (u8 (prng-hi s4 256))) (mutate-bytes seed s4)))
+           (bi (wh/make-bitinput mut (fxshl (len mut) 3)))
+           (ok (cond
+                 ((fx= mode 0) (is-ok? (wt/decode-transforms-for-rgba-budget bi 0 4 4 64 1024 65536 262144)))
+                 ((fx= mode 1)
+                  (let ((o (wp/decode-pixels-owned-budget bi 0 4 4 t 64 1024 65536 262144)))
+                    (fx>= (i32-vec-ref o (fx- (i32-vec-len o) 5)) 0)))
+                 (t (is-ok? (wh/read-tree-budget bi 0 280 65536))))))
+      (fuzz-vp8l-raw seeds (prng-next s4) (fx+ i 1) n
+                     (if ok (fx+ oks 1) oks)
+                     (if ok errs (fx+ errs 1))
+                     (if (fx= mode 0) (fx+ m0 1) m0)
+                     (if (fx= mode 1) (fx+ m1 1) m1)
+                     (if (fx= mode 2) (fx+ m2 1) m2)))))
+
+;; Fuzzes EXIF TIFF parser and PNG/JPEG/WebP metadata extractor across n inputs (75% destructive, 25% light).
+;; Returns (vec oks errs tiff-hits tiff-oks).
+(def- fuzz-exif-meta ((seeds (vec str)) (vp8l-chunk str) (mlim meta/MetaLimits)
+                      (st i64) (i i64) (n i64) (oks i64) (errs i64)
+                      (t-hits i64) (t-oks i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec oks errs t-hits t-oks)
+    (let* ((s1 (prng-next st))
+           (s2 (prng-next s1))
+           (s3 (prng-next s2))
+           (s4 (prng-next s3))
+           (sidx (prng-hi s1 (len seeds)))
+           (mode (prng-hi s2 2))
+           (light (fx= (prng-hi s3 4) 0))
+           (seed (at seeds sidx))
+           (mut (if light (mutate-meta-light sidx s4 vp8l-chunk) (mutate-bytes seed s4)))
+           (use-tiff (fx= mode 1))
+           (ok (if use-tiff
+                 (let ((_sn (exif/exif-sniff-orientation mut)))
+                   (is-ok? (exif/exif-parse-tiff-orientation-opt mut 0 (len mut))))
+                 (is-ok? (meta/media-extract-meta mut mlim)))))
+      (fuzz-exif-meta seeds vp8l-chunk mlim (prng-next s4) (fx+ i 1) n
+                      (if ok (fx+ oks 1) oks)
+                      (if ok errs (fx+ errs 1))
+                      (if use-tiff (fx+ t-hits 1) t-hits)
+                      (if (and use-tiff ok) (fx+ t-oks 1) t-oks)))))
+
+;; Builds a small valid 4x4 RGBA image and encodes it to lossless WebP for fuzz seeding.
+(def- mk-valid-webp-seed ((mode i64)) -> str
+  (let* (((bs !u8-vec) (u8-vec-make 64 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 bs 0 4278255360))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 (if (fx= mode 0) 4278255360 4294901760)))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 (if (fx= mode 0) 4278255360 4278190335)))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 2155905152)))
+    (match (img/image-make 4 4 4 8 b4)
+      ((res/Err _) "")
+      ((res/Ok im)
+       (match (wenc/encode im (fx= mode 1) (ic/codec-default-limits))
+         ((res/Err _) "")
+         ((res/Ok s) s))))))
+
+;; Runs 4,800 deterministic PRNG fuzz inputs (1,600 WebP + 1,600 raw VP8L + 1,600 EXIF/metadata) and returns lane stats.
+(def- run-fuzz-lanes () -> (vec i64)
+  (let* ((lim (ic/codec-limits 128 128 16384 65536 65536 8 128))
+         (alim (webp/webp-anim-limits lim 4 32768 32768 65536 1048576))
+         (mlim (meta/make-metalimits 2048 2048 2048 65536 65536 524288 524288))
+         (w1 (mk-valid-webp-seed 0))
+         (w2 (mk-valid-webp-seed 1))
+         (vp8l-chunk (if (fx> (len w1) 20) (sub w1 12 (len w1)) (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 0)))))
+         (vp8l-raw1 (if (fx> (len w1) 25) (sub w1 25 (len w1)) (u8 0)))
+         (vp8l-raw2 (if (fx> (len w2) 25) (sub w2 25 (len w2)) (u8 0)))
+         (vp8l-simple-tree (cat (u8 1) (u8 0) (u8 0)))
+         (w-vp8x (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 24 4 4))
+                                 vp8l-chunk (riff-chunk "EXIF" (mk-tiff-ifd 8 1 274 3 6 0)))))
+         (w-anim (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 18 4 4))
+                                 (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                 (riff-chunk "ANMF" (mk-anmf-payload 0 0 4 4 20 0 vp8l-chunk)))))
+         (m-png (cat (png-prefix 2 2)
+                     (png-chunk "eXIf" (mk-tiff-ifd 8 1 274 3 3 0))
+                     (png-chunk "tEXt" (cat "Comment" (u8 0) "hi"))
+                     (png-chunk "IEND" "")))
+         (m-jpg (cat (u16be 65496)
+                     (u16be 65505) (u16be 34) "Exif" (u16le 0) (mk-tiff-ifd 8 1 274 3 8 0)
+                     (u16be 65506) (u16be 20) "ICC_PROFILE" (u8 0) (u8 1) (u8 1) "abcd"
+                     (u16be 65497)))
+         (m-tiff (mk-tiff-ifd 8 1 274 3 6 8))
+         (w-anim-mut (mutate-webp-light w-anim 3 20261220))
+         (anim-dur-ok (match (webp/webp-decode-anim w-anim alim)
+                        ((res/Ok a0)
+                         (match (webp/webp-decode-anim w-anim-mut alim)
+                           ((res/Ok a1)
+                            (let ((f0 (webp/webpanimation-frames a0)) (f1 (webp/webpanimation-frames a1)))
+                              (and (not (null f0)) (not (null f1))
+                                   (fx= (webp/webpframe-duration-ms (car f0)) 20)
+                                   (not (fx= (webp/webpframe-duration-ms (car f1)) 20)))))
+                           ((res/Err _) nil)))
+                        ((res/Err _) nil)))
+         (ws (fuzz-webp (vec w1 w2 w-vp8x w-anim) lim alim 20261217 0 1600 0 0 0 0 0))
+         (vs (fuzz-vp8l-raw (vec vp8l-raw1 vp8l-raw2 vp8l-simple-tree) 20261218 0 1600 0 0 0 0 0))
+         (ms (fuzz-exif-meta (vec w-vp8x m-png m-jpg m-tiff) vp8l-chunk mlim 20261219 0 1600 0 0 0 0)))
+    (vec (len w1) (len w2)
+         (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4)
+         (at vs 0) (at vs 1) (at vs 2) (at vs 3) (at vs 4)
+         (at ms 0) (at ms 1) (at ms 2) (at ms 3)
+         (if anim-dur-ok 1 0))))
+
+;; Checks strict non-degenerate per-lane coverage across all 4,800 fuzz inputs.
+(def- test-adversarial-fuzz ((errs (list str))) -> (list str)
+  (let ((st (run-fuzz-lanes)))
+    (->> errs
+         (chk (and (fx> (at st 0) 20) (fx> (at st 1) 20)) "fuzz-valid-seeds")
+         (chk (fx= (at st 16) 1) "fuzz-anmf-light-duration-mut-ok")
+         (chk (and (fx> (at st 2) 0) (fx> (at st 3) 0) (fx= (fx+ (at st 2) (at st 3)) 1600)) "fuzz-webp-ok-err")
+         (chk (and (fx> (at st 4) 0) (fx> (at st 5) 0) (fx> (at st 6) 0)) "fuzz-webp-anim-coverage")
+         (chk (and (fx> (at st 7) 0) (fx> (at st 8) 0) (fx= (fx+ (at st 7) (at st 8)) 1600)) "fuzz-vp8l-ok-err")
+         (chk (and (fx> (at st 9) 0) (fx> (at st 10) 0) (fx> (at st 11) 0)) "fuzz-vp8l-modes")
+         (chk (and (fx> (at st 12) 0) (fx> (at st 13) 0) (fx= (fx+ (at st 12) (at st 13)) 1600)) "fuzz-meta-ok-err")
+         (chk (and (fx> (at st 14) 0) (fx> (at st 15) 0)) "fuzz-tiff-coverage"))))
+
+;; Reports per-lane fuzz coverage statistics for diagnostic inspection.
+(def fuzz-stats () -> str
+  (let ((st (run-fuzz-lanes)))
+    (cat "webp_ok=" (str (at st 2)) " webp_err=" (str (at st 3))
+         " anim_seed=" (str (at st 4)) " anim_api=" (str (at st 5)) " anim_ok=" (str (at st 6))
+         " vp8l_ok=" (str (at st 7)) " vp8l_err=" (str (at st 8))
+         " vp8l_modes=" (str (at st 9)) "," (str (at st 10)) "," (str (at st 11))
+         " meta_ok=" (str (at st 12)) " meta_err=" (str (at st 13))
+         " tiff_hits=" (str (at st 14)) " tiff_ok=" (str (at st 15)))))
+
+;; Entrypoint executing all P24/P25 geometry, malformed WebP/EXIF/metadata hardening, and 4,800-mutant fuzz checks.
+(def main () -> str
+  (let* ((e0 (test-p24-p25-geom nil))
+         (e1 (test-malformed-riff-vp8x e0))
+         (e2 (test-malformed-vp8l e1))
+         (e3 (test-malformed-exif-meta e2))
+         (e4 (test-adversarial-fuzz e3)))
+    (if (null e4)
+      "MEDIA_WEBP_META_HARDENING_OK"
+      (cat "FAIL: " (car (reverse e4))))))
