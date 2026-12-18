@@ -16,6 +16,208 @@
 
 ---
 
+## Dual-Platform Widget Gallery (Real iOS 26.2 & Android 15 Captures)
+
+One pure `.aln` source file ([`examples/touch/widget_gallery.aln`](../examples/touch/widget_gallery.aln)) compiles to a single `7.7 KiB` `AMBC v1` module (or native AOT object) and projects onto authentic native widgets on **both platforms**: UIKit (`UISwitch`, `UITextField`, `UIButton`, floating iOS 26 glass tab bar) on iOS and Material 3 (`Switch`, `EditText`, tonal chips, elevated cards, bottom navigation pill) on Android.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/touch-widgets-ios-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/touch-widgets-ios-light.png">
+    <img src="assets/touch-widgets-ios-light.png" alt="AlienTouch Core Widget Gallery running natively on iPhone 17 Pro (iOS 26.2 UIKit)" width="300">
+  </picture>
+  &nbsp;&nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/touch-widgets-android-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/touch-widgets-android-light.png">
+    <img src="assets/touch-widgets-android-light.png" alt="AlienTouch Core Widget Gallery running natively on Android 15 (Material 3)" width="300">
+  </picture>
+  <br>
+  <em><strong>Same single-source <code>examples/touch/widget_gallery.aln</code>:</strong> real iPhone 17 Pro (iOS 26.2 UIKit, left) and Android 15 (Material 3, right), adapting automatically to your GitHub Light or Dark theme.</em>
+</p>
+
+<details>
+<summary>View both Light and Dark captures side-by-side (iOS 26.2 &amp; Android 15)</summary>
+
+<p align="center">
+  <img src="assets/touch-widgets-ios-light.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Light Mode)" width="260">
+  &nbsp;
+  <img src="assets/touch-widgets-android-light.png" alt="AlienTouch Widget Gallery on Android 15 (Light Mode)" width="260">
+  <br>
+  <em><strong>Light Mode:</strong> iOS 26.2 UIKit (left) and Android 15 Material 3 (right).</em>
+</p>
+
+<p align="center">
+  <img src="assets/touch-widgets-ios-dark.png" alt="AlienTouch Widget Gallery on iOS 26.2 (Dark Mode)" width="260">
+  &nbsp;
+  <img src="assets/touch-widgets-android-dark.png" alt="AlienTouch Widget Gallery on Android 15 (Dark Mode)" width="260">
+  <br>
+  <em><strong>Dark Mode:</strong> iOS 26.2 UIKit (left) and Android 15 Material 3 (right).</em>
+</p>
+
+</details>
+
+### Full-App Dual-Platform Showcase (`AlienPic`)
+
+The same engine scales from small widget galleries to multi-screen media apps. Below is [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) running identical bytecode across iOS 26.2 (`AMUIKitHost` + `AMSwiftUIBridge`) and Android 15 (`AndroidViewBackend` + Material 3) with real decoded photos, creator avatars, filter chips, `AlienDB Mobile` (`touch.bridge.db.v1`) hydration, and platform-native tab bars:
+
+<p align="center">
+  <img src="assets/touch-alienpic-ios.png" alt="AlienPic running natively on iPhone 17 Pro (iOS 26.2 UIKit + SwiftUI)" width="300">
+  &nbsp;&nbsp;
+  <img src="assets/touch-alienpic-android.png" alt="AlienPic running natively on Android 15 (Material 3)" width="300">
+  <br>
+  <em><strong>Single-source <code>AlienPic</code> feed:</strong> iPhone 17 Pro iOS 26.2 (left) and Android 15 Material 3 (right) rendering identical photo artwork, creator cards, and native bottom bars.</em>
+</p>
+
+---
+
+## AlienTouch Developer API Reference
+
+AlienTouch separates app development into two layers: the lean core engine under `lib/touch/` documented below (zero overhead for minimal apps), and the upcoming strictly opt-in batteries-included UI kit (`lib/touch_kit/`, see [`docs/ALIEN-TOUCH-KIT-DESIGN.md`](ALIEN-TOUCH-KIT-DESIGN.md)). For a step-by-step first-app tutorial, see [`docs/TOUCH-QUICKSTART.md`](TOUCH-QUICKSTART.md).
+
+### App Structure & Pure Event Loop
+
+Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus three pure entry functions (`init`, `update`, `view`), and optionally `render-row` when using virtualized `v-lazy-list` feeds. Declare only the host capabilities your app needs with `(caps ...)` (`timer`, `haptic`, `native`):
+
+```lisp
+(caps haptic)
+
+(struct State (count i64) (spring-on bool) (note str))
+
+(def init () -> State
+  (make-State 0 t ""))
+
+(def update ((s State) (ev Event))
+  (let ((hid (ev-handler-id ev)))
+    (case hid
+      (1 (cons (make-State (+ (State-count s) 1) (State-spring-on s) (State-note s))
+               (vec (make-effect 4 "light"))))
+      (2 (cons (make-State (State-count s) (not (State-spring-on s)) (State-note s)) nil))
+      (3 (cons (make-State (State-count s) (State-spring-on s) (ev-text ev)) nil))
+      (t (cons s nil)))))
+
+(def view ((s State))
+  (v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 256 256 256 256 160 1 1 0 3 0 255)
+    (vec
+      (v-text 2 (default-style) (str-cat "Count: " (int->str (State-count s))))
+      (v-button 3 (default-style) "Increment" 1)
+      (v-toggle 4 (default-style) (State-spring-on s) 2))))
+```
+
+- **Event accessors inside `update`:**
+  - `(ev-handler-id ev)` returns the `i64` handler ID bound via `v-button`, `v-toggle`, `make-bind`, or `on-*`.
+  - `(ev-text ev)` returns UTF-8 text payloads (for `AM_EV_TEXT_CHANGE`, `AM_EV_TEXT_SUBMIT`, deep links, and native events).
+  - `(ev-arg0 ev)` through `(ev-arg4 ev)` carry typed integer gesture/scroll/lifecycle payloads (pinch scale/anchor, pan velocity, scroll offset, swipe direction, phase `0..3`, and IME keyboard insets).
+- **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created with `(make-effect kind payload)` (e.g. kind `4` haptic feedback `"light"` / `"medium"`, kind `6` native service dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
+- **Headless runtime API (`lib/touch/app.aln`):**
+  - `app-init` / `app-init-profile` initialize an `(AppRuntime s)` from an `(AppSpec s)`.
+  - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.
+  - `app-commit` / `app-abort` finalize or roll back the dual-epoch transaction; `app-read-effects` / `app-ack-effects` drain committed host effects.
+
+### Core View & Widget Primitives (`lib/touch/ui.aln`, `AM_VIEW_*`)
+
+Every widget takes a stable integer `key` (preserving native view identity and animations across frames) and a fixed-point `Style`. Lengths use **Q4 points (`16 = 1 pt`)**, and colors use packed signed 32-bit `RGBA` integers (`(dsl/rgba r g b a)`):
+
+- **Layout Containers:**
+  - `v-box` (`AM_VIEW_BOX = 0`): Generic positioned/styled container box (backgrounds, rounded cards, borders, progress tracks, clipping).
+  - `v-vstack` (`AM_VIEW_VSTACK = 1`): Vertical flexbox column container (`gap`, `align-items`, `justify-content`, `padding`).
+  - `v-hstack` (`AM_VIEW_HSTACK = 2`): Horizontal flexbox row container (nav bars, chip rows, button bars, switch rows, tab bars).
+  - `v-zstack` (`AM_VIEW_ZSTACK = 3`): Layered overlay stack (photo lightboxes with floating badges, FABs, custom overlays).
+  - `v-spacer` (`AM_VIEW_SPACER = 11`): Flexible empty space (`flex-grow = 1`) pushing sibling controls apart cleanly.
+  - `v-scroll-view` (`AM_VIEW_SCROLL_VIEW = 8`): Native inertia scroll container (`UIScrollView` on iOS, `ScrollView` on Android) supporting `on-scroll` and `on-refresh` pull-to-refresh.
+  - `v-lazy-list` (`AM_VIEW_LAZY_LIST = 9`): Window-virtualized feed (`10,000+` logical rows in `O(visible)` memory) calling `(render-row s list-id idx)` only for the active viewport plus overscan.
+- **Interactive Controls & Content:**
+  - `v-text` (`AM_VIEW_TEXT = 4`): Native OS typography (`UILabel` / `TextView` via `StaticLayout`) with full font size, weight, color, `max-lines`, and alignment.
+  - `v-button` (`AM_VIEW_BUTTON = 5`): Native pressable button (`UIButton` / Material `Button`) with tap binding, spring press feedback, and optional `chrome:*` role.
+  - `v-text-field` (`AM_VIEW_TEXT_FIELD = 6`): Native IME text input (`UITextField` / `EditText`) with `PROP_TEXT_REV` echo suppression, placeholder, input type (`p-input-type`), return key action (`p-return-key`), focus control (`p-focused`), and `on-text-change` binding.
+  - `v-toggle` (`AM_VIEW_TOGGLE = 10`): Native boolean switch (`UISwitch` on iOS, Material 3 `Switch` on Android) controlled by `AM_PROP_CHECKED` (`10`) and `AM_EV_TOGGLE` (`5`).
+  - `v-image` (`AM_VIEW_IMAGE = 7`): Native cached image view (`UIImageView` / `ImageView`) supporting bundled assets (`AM_PROP_ASSET_ID = 102`), remote/file URIs (`p-image-uri`), aspect/fit modes (`p-image-fit`, `p-image-aspect`), clipping, and live pinch/pan transforms.
+  - `v-native` (`AM_VIEW_NATIVE = 12`): Embedded platform-native view escape hatch (such as SwiftUI views via `AMSwiftUIBridge.register` on iOS or custom Android/Compose views via `registerNativeViewFactory`) configured with `kind` (`108`), JSON `config` (`109`), and bidirectional `on-native` callbacks (`18`).
+- **Low-level `v-node` constructor:** For checked-frontend `.aln` files (`AM_PROFILE_UI_V1`), `(v-node kind key props binds children style extra)` builds any of the 13 `AM_VIEW_*` kinds directly with packed `(make-prop id val)` and `(make-bind ev-kind handler-id)` vectors (see [`examples/touch/widget_gallery.aln`](../examples/touch/widget_gallery.aln) for a complete, runnable template).
+
+### Native Platform Chrome Delegation (`chrome:*` Roles)
+
+Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token delegates authentic platform surface styling to the host (`ext/touch/ios/AMUIKitHostChrome.h` on iOS, `AndroidViewChromeStyle.java` on Android) without branching your `.aln` code per OS:
+
+- **Screen & Navigation Chrome:**
+  - `chrome:root`: Root page surface and system-bar background coordination.
+  - `chrome:nav`: Native top navigation bar (subtle hairline separator, translucent iOS chrome, Material 3 top bar styling).
+  - `chrome:tabbar` and `chrome:tab_active`: Native bottom tab bar (floating rounded glass pill on iOS 26, Material 3 tonal indicator pill on Android 15).
+- **Cards, Chips & Action Controls:**
+  - `chrome:card`: Elevated rounded surface card with platform-appropriate shadow/outline.
+  - `chrome:chip` and `chrome:chip_active`: Native filter/selection chips (capsule pills on iOS, outlined/tonal Material 3 chips on Android).
+  - `chrome:action_btn`: Secondary tinted action button matching platform control chrome (omit `chrome:action_btn` on high-emphasis filled primary CTA buttons so your accent fill and white label render at full contrast).
+  - `chrome:fab`: Floating action button with native elevation and touch feedback.
+  - `chrome:glass_pill` and `chrome:heart_burst`: Translucent floating overlay pill (`UIVisualEffectView` blur on iOS) and spring reaction burst accent.
+
+### Styling, Q4 Layout & Layout Engine v2 (`lib/touch/{dsl,layout,layout_v2,primitives}.aln`)
+
+- **Fluent Style & Prop Builders (`lib/touch/dsl.aln`):**
+  - Unit & color helpers: `pt` (converts integer points to Q4), `rgba` (packs 8-bit `r g b a` into signed `i64`).
+  - Style combinators: `st-default`, `st-size`, `st-min`, `st-max`, `st-flex`, `st-pad`, `st-pad-xy`, `st-gap`, `st-align`, `st-justify`, `st-align-self`.
+  - Visual & layout props: `p-bg`, `p-fg`, `p-font`, `p-radius`, `p-border`, `p-opacity`, `p-z`, `p-clip`, `p-max-lines`, `p-text-align`.
+  - Control, form & media props: `p-checked`, `p-enabled`, `p-text`, `p-placeholder`, `p-input-type`, `p-return-key`, `p-focused`, `p-asset`, `p-image-fit`, `p-image-aspect`, `p-image-uri`, `p-image-placeholder`, `p-refreshing`.
+  - Accessibility & testing props: `p-a11y-label`, `p-a11y-role`, `p-a11y-traits`, `p-test-id`.
+  - Transform, transition & sheet props: `p-scale`, `p-translate`, `p-rotate`, `p-anim`, `p-nav-transition`, `p-sheet-detent`, `p-native-kind`, `p-native-config`.
+- **Layout Engine v2 & Virtualized Primitives (`lib/touch/{layout_v2,primitives}.aln`):**
+  - `VarList` (`varlist-build`, `varlist-set-height`, `varlist-prefix`, `varlist-find-offset`, `varlist-window`, `varlist-anchor-scroll`): `O(log N)` Fenwick-tree variable-height lists with scroll-anchor preservation during dynamic row updates.
+  - Multi-column collections: `grid` / `grid-item` / `grid-window`, `masonry` / `masonry-item` / `masonry-window` / `masonry-column-window`, and `sticky-header` for pinned section headers.
+  - Wrapping & RTL: `FlexWrapCfg` (`AM-WRAP-NOWRAP`, `AM-WRAP-WRAP`, `AM-WRAP-WRAP-REVERSE`), `AM-ALIGN-CONTENT-*`, `AM-JUSTIFY-*`, and `AM-DIR-LTR` / `AM-DIR-RTL` logical-to-physical inset resolution.
+  - Rich text measurement: `TextSpan`, `text-clusters`, `measure-text`, and `text-cache` for deterministic multi-span line breaking and truncation.
+
+### Gestures, Events & 120 Hz Animation Physics (`lib/touch/{dsl,anim,primitives}.aln`)
+
+- **Event & Gesture Bindings (`lib/touch/dsl.aln`):**
+  - `on-tap`, `on-double-tap`, `on-long-press`, `on-text-change`, `on-toggle`, `on-scroll`, `on-swipe`, `on-refresh`, `on-pinch`, `on-pan`, `on-native`.
+  - Pure gesture state machines (`lib/touch/primitives.aln`): `pull-step` (pull-to-refresh), `sheet-anchor` / `sheet-step` (multi-detent bottom sheets with keyboard avoidance), and `swipe-step` (swipeable list row actions).
+- **120 Hz Analytical Physics (`lib/touch/anim.aln`):**
+  - Spring presets: `spring-snappy`, `spring-bouncy`, `spring-gentle`, `spring-stiff`, or `(spring-preset name)`.
+  - Continuous retargeting without momentum discontinuity: `spring-start`, `spring-retarget`, `spring-step` (analytical sub-microsecond stepping over `dt-us`).
+  - Scroll inertia, detents & hero transitions: `decay-default`, `decay-start`, `decay-step`, `rubber-band`, `project-resting`, `pick-detent`, `snap-detent`, `hero-eval` (shared-element rect interpolation), and `keyframe-table-new` / `interp-piecewise` for scroll-linked animations.
+
+### Native Bridges, MVC Routing & Offline Sync (`lib/touch/{bridges,mvc,offline_sync}.aln`)
+
+- **Opt-In 120 Hz Subsystem Bridges (`lib/touch/bridges.aln`):**
+  - `bridge-ml-spec` (`touch.bridge.ml.v1`), `bridge-audio-spec` (`touch.bridge.audio.v1`), `bridge-media-spec` (`touch.bridge.media.v1`), and `bridge-db-spec` (`touch.bridge.db.v1`) validate bridge configs and check `bridge-fits-120hz?` before registering off-UI-thread workers.
+- **Typed Changesets & Trie Routing (`lib/touch/mvc.aln`):**
+  - Form validation: `cs-new`, `cs-for-create`, `cs-for-update`, `validate-required`, `validate-length`, `validate-utf8-length`, `validate-range-i64`, `validate-inclusion`, `validate-format`, `validate-custom`, `cs-valid-p`, `cs-errors-for`.
+  - Deep-link & screen routing: `compile-touch-routes`, `match-touch-route-table`, `route-param-str`, `route-param-i64`, `build-route-path`.
+- **Offline-First Sync (`lib/touch/offline_sync.aln`):**
+  - Backed by `AlienDB Mobile`: `offline-init-tables`, `offline-enqueue-op`, `offline-pending-ops`, `offline-mark-acked`, `offline-advance-cursor`, `offline-export-json`, and `offline-hydrate-json`.
+
+### Build, Live Reload & Zero-Runtime Native Codegen Commands
+
+Run all commands from the repository root:
+
+```sh
+# 1. Start authenticated < 2 ms live hot-reload dev loop on any .aln UI file
+build/alien-run -O2 examples/touch/touch_cli.aln dev examples/touch/widget_gallery.aln
+
+# 2. Emit checked AMBC v1 bytecode (dev / shared cross-platform bundle)
+build/alien-run --lib-dir lib examples/touch/emit_bytecode.aln \
+  examples/touch/widget_gallery.aln /tmp/widget_gallery.ambc
+
+# 3. Emit zero-Clang Direct Native ARM64 AOT objects (iOS Mach-O / Android ELF64)
+build/alien-run --lib-dir lib examples/touch/emit_arm64.aln \
+  examples/touch/widget_gallery.aln /tmp/widget_gallery_ios.o widget_gallery ios
+build/alien-run --lib-dir lib examples/touch/emit_arm64.aln \
+  examples/touch/widget_gallery.aln /tmp/widget_gallery_android.o widget_gallery android
+
+# 4. Emit standalone zero-Alien-runtime Swift 6 + SwiftUI or Kotlin + Jetpack Compose
+build/alien-run --lib-dir lib examples/touch/emit_swift.aln \
+  examples/touch/widget_gallery.aln --out /tmp/WidgetGallery.swift --app-name WidgetGallery --profile ui-v1
+build/alien-run --lib-dir lib examples/touch/emit_kotlin.aln \
+  examples/touch/widget_gallery.aln --out /tmp/widget_gallery_kt --app-name WidgetGallery --profile ui-v1
+
+# 5. Emit freestanding Wasm32 module for Web/PWA deployment
+build/alien-run --lib-dir lib examples/touch/emit_wasm.aln \
+  examples/touch/widget_gallery.aln /tmp/widget_gallery.wasm
+```
+
+- **Related Guides:** [AlienTouch Quickstart](TOUCH-QUICKSTART.md) | [Mobile FAQ](TOUCH-FAQ.md) | [SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md) | [Direct ARM64 AOT](TOUCH-WAVE3.md) | [AlienTouch Kit Design (`lib/touch_kit/`)](ALIEN-TOUCH-KIT-DESIGN.md)
+
+---
+
 ## 1. Executive Summary, Architecture & Honest Certification Boundaries
 
 Native iOS (Swift/SwiftUI/Xcode) and Android (Kotlin/Jetpack Compose/Gradle) apps suffer from high cold and incremental build latency and split UI codebases.
