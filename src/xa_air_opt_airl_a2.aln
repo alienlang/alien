@@ -498,7 +498,7 @@
 (def xa-air-opt-l-cfg-dce (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn)) (blkidx0 (xa-air-fn-blkidx fn))
          (tr (xa-air-opt-l-jump-thread-core-opt blocks0
-               (if (or (xa-air-opt-wasm-div-p fn) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) 'hcase-no-eq t)))
+               (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t)))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) blkidx0 nil))
          (pblks (nth 0 pr))
          (exc (or (xa-air-opt-has-handler-p pblks 0 (vec-len pblks))
