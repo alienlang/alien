@@ -5,10 +5,10 @@
 ;;;      same-vector rejection, the dispatch NaN test of a commuted `f64` broadcast, an `i64` commute, and a two-latch
 ;;;      two-group loop whose writability-probing dispatch ACR revocation removes).
 ;;;   2. `alien -O2 --emit-air-l` on tests/regress/slp_multistore_bcast_bits.aln: the two-, three- and four-store
-;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors (in each arm of a
-;;;      dual-width `lv-avx2` loop), the recurrence and
-;;;      read-after-store kernels keep no vector store, and every kernel with a commuted `f64` invariant tests it with
-;;;      an ordered self-comparison in its dispatch.
+;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors per vector arm
+;;;      (3-tier 512/256/128-bit `lv-avx512`+`lv-avx2` on scalar-step `f64` kernels, 2-tier `lv-avx2` on `k-unr`), the
+;;;      recurrence and read-after-store kernels keep no vector store, and every kernel with a commuted `f64` invariant
+;;;      tests it with an ordered self-comparison in its dispatch.
 ;;;   3. The x86-64 `--acr` -O2 build prints the checked-in expected output of that regress case.
 ;;; The regress case itself runs every value check at -O1/-O2/GC64K/eval/AArch64/notc. Usage:
 ;;;   [COMPILER=...] [ALIEN=...] ./tests/multi_target/r16_slp_multistore_test.aln [work-dir]
@@ -51,16 +51,18 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks the vector-store count of kernel `name` per vector arm (a dual-width `lv-avx2` loop stores its vectors once in
-;; its 128-bit arm and once in its x86-64 256-bit arm) and, when `nan` holds, that its dispatch has a NaN self-test.
-(def- check-fn ((air str) (name str) (stores i64) (nan bool)) -> i64 !io
+;; Checks the vector-store count of kernel `name` across expected arms (`1 + want256 + want512`), exact `lv-avx2` and
+;; `lv-avx512` select counts, and NaN self-test when `nan` holds.
+(def- check-fn ((air str) (name str) (stores i64) (want256 i64) (want512 i64) (nan bool)) -> i64 !io
   (let* ((ft (func-text air name))
          (vs (count-of ft "(v.store " 0 0))
-         (sel (count-of ft "lv-avx2" 0 0))
+         (sel (count-of ft "(attrs lv-avx2)" 0 0))
+         (sel512 (count-of ft "(attrs lv-avx512)" 0 0))
          (nn (count-of ft "(l.fcmp (sym oeq) " 0 0)))
-    (report (and (fx> (len ft) 0) (fx= vs (fx* stores (fx+ 1 sel))) (or (not nan) (fx> nn 0)))
+    (report (and (fx> (len ft) 0) (fx= sel want256) (fx= sel512 want512)
+                 (fx= vs (fx* stores (fx+ 1 (fx+ want256 want512)))) (or (not nan) (fx> nn 0)))
             (cat "ir: " (cat name (cat " stores " (cat (str stores) (if nan " vectors, NaN-tested broadcast" " vectors")))))
-            (cat "v.store x" (cat (str vs) (cat ", dual-width selects x" (cat (str sel) (cat ", oeq tests x" (str nn)))))))))
+            (cat "v.store x" (cat (str vs) (cat ", avx2 x" (cat (str sel) (cat ", avx512 x" (cat (str sel512) (cat ", oeq tests x" (str nn)))))))))))
 
 ;; Emits the regress case's AIR-L at -O2 and checks every kernel's shape.
 (def- check-ir ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
@@ -69,10 +71,10 @@
     (if (not (fx= (at r 0) 0))
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let ((air (read-file out)))
-        (fx+ (fx+ (fx+ (check-fn air "k-cmul" 2 nil) (check-fn air "k-rot3" 3 t))
-                  (fx+ (check-fn air "k-four" 4 t) (check-fn air "k-unr" 2 t)))
-             (fx+ (fx+ (check-fn air "k-nbr" 2 nil) (check-fn air "k-bc" 1 t))
-                  (fx+ (check-fn air "k-prev" 0 nil) (check-fn air "k-raw" 0 nil))))))))
+        (fx+ (fx+ (fx+ (check-fn air "k-cmul" 2 1 1 nil) (check-fn air "k-rot3" 3 1 1 t))
+                  (fx+ (check-fn air "k-four" 4 1 1 t) (check-fn air "k-unr" 2 1 0 t)))
+             (fx+ (fx+ (check-fn air "k-nbr" 2 1 1 nil) (check-fn air "k-bc" 1 1 1 t))
+                  (fx+ (check-fn air "k-prev" 0 0 0 nil) (check-fn air "k-raw" 0 0 0 nil))))))))
 
 ;; Builds the regress case with `--acr` at -O2 and compares its output with the expected file.
 (def- check-acr ((alien str) (src str) (exp str) (work str)) -> i64 (!io !fs !exec)
