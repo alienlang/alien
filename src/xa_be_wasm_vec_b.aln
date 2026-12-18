@@ -178,7 +178,7 @@
               (let* ((lbl (str (xa-air-v-op-arg1 (car args))))
                      (fnm (xa-be-wasm-code-lbl-name lbl mc)))
                 (list (if (null fnm) (xa-be-wasm-addr64 lbl 0 acc) (cons (list 'tslot fnm) acc)) mc 126)))
-             (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+             (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
               (let ((r (xa-be-wasm-push-vbin ins op fx mc acc))) (list (car r) (cdr r) 123)))
              ("v.sqrt"
               (let ((r (xa-be-wasm-push-vsqrt ins fx mc acc))) (list (car r) (cdr r) 123)))

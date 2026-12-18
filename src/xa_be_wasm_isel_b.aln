@@ -1401,6 +1401,8 @@
       ("v.cmpgt" (nth k (list 39 49 59 217 68 74)))
       ("v.min" (nth k (list 118 150 182 nil nil nil)))
       ("v.max" (nth k (list 120 152 184 nil nil nil)))
+      ("v.umin" (nth k (list 119 151 183 nil nil nil)))
+      ("v.umax" (nth k (list 121 153 185 nil nil nil)))
       ("v.and" 78)
       ("v.or" 80)
       ("v.xor" 81)
@@ -1637,7 +1639,7 @@
         (cons (xa-be-wasm-set d0 126 fx (xa-be-wasm-wrap ety (xa-obj-wasm-local-get tb (car r1)))) (cdr r1)))))))
 ;; SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 (def- xa-be-wasm-simd-op-p (op)
-  (xa-set-has op " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sar v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "))
+  (xa-set-has op " v.add v.sub v.mul v.min v.max v.umin v.umax v.sad v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sar v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "))
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def- xa-be-wasm-vop-p (op)
   (and (stringp op) (fx> (len op) 2) (equal (sub op 0 2) "v.")))

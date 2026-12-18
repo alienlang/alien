@@ -397,7 +397,12 @@
       (xav-gen-cross 356 (list r r (list 0 1 7 63)))
       (xav-gen-cross 357 (list r r (list 0 1 7 31)))
       (xav-gen-cross 358 rrr) (xav-gen-cross 359 rrr)
-      (xav-gen-cross 360 (list r r (list 0 1 7 31))))))
+      (xav-gen-cross 360 (list r r (list 0 1 7 31)))
+      (xav-gen-rr-ops (list 362 363 364 365 371 372 379 380) rrs)
+      (xav-gen-cross 366 rrr) (xav-gen-cross 367 rrr) (xav-gen-cross 368 rrr) (xav-gen-cross 369 rrr) (xav-gen-cross 370 rrr)
+      (xav-gen-sse-mem 373 r bs (list 0 1 -1 127 -128 128 -129))
+      (xav-gen-cross 374 rrr) (xav-gen-cross 375 rrr) (xav-gen-cross 376 rrr) (xav-gen-cross 377 rrr) (xav-gen-cross 378 rrr)
+      (xav-gen-cross 381 (list r)) (xav-gen-cross 382 (list r)) (xav-gen-cross 383 (list r)))))
 
 ;; Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
 (def- xav-gen-fpx-ops ((acc list)) -> list
@@ -971,7 +976,12 @@
                     "(341 15 8) (342 2 5 -88) (342 8 12 11) (343 15 8) (344 2 5 -52) (344 8 12 75) "
                     "(345 0 15 1) (345 15 8 0) (346 15 8 12) (347 8 15 12) (348 12 8 15) (349 0 15 8) "
                     "(350 15 8 12) (351 8 8 8) (352 15 8 12) (353 0 15 8) (354 15 8 7) (355 0 15 5) "
-                    "(356 15 8 63) (357 0 15 31) (358 15 8 12) (359 0 15 8) (360 15 8 7) (361 15 8) (21)) ((46 1)) 0)"))
+                    "(356 15 8 63) (357 0 15 31) (358 15 8 12) (359 0 15 8) (360 15 8 7) (361 15 8) "
+                    "(362 15 8) (363 0 15) (364 8 12) (365 15 8) "
+                    "(366 15 8 12) (367 8 15 12) (368 12 8 15) (369 0 15 8) (370 15 8 12) "
+                    "(371 15 8) (372 8 15) (373 15 13 0) (373 8 12 127) (373 8 5 -129) "
+                    "(374 15 8 12) (375 8 15 12) (376 12 8 15) (377 0 15 8) (378 15 8 12) "
+                    "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
@@ -990,12 +1000,17 @@
                    "6252fd4859f862f2fd485955f56252fd485984240b0000006252fd487cf862f27d485855f362527d485884244b000000"
                    "6273fd483bf8016253fd483bc7006251bd48d4fc62518548fbc46252bd4840e762d18548dbc06251bd48ebfc"
                    "6251bd48efc06252bd4839fc62d285483dc062d1854873d00762d1fd4873f70562d1854872e03f62d17d4872e71f"
-                   "c4423d39fcc4c2053dc0c4c10572e00762527d4825f8c3")))
+                   "c4423d39fcc4c2053dc0c4c10572e00762527d4825f8"
+                   "66450ff8f866410fdac766450fdec466450ff6f8"
+                   "c4413dfcfcc44105f8c4c4413ddae7c4c105dec0c4413df6fc"
+                   "62527d4878f862527d487ac762527d48787d0062527d487844247f62727d4878857fffffff"
+                   "62513d48fcfc62510548f8c462513d48dae762d10548dec062513d48f6fc"
+                   "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 824) (xav-enc-hex-at-p raw 192 hex 0))
+          (if (and (fx>= (len raw) 966) (xav-enc-hex-at-p raw 192 hex 0))
             (values t "avx2_int_bytes=OK")
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 
