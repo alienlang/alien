@@ -3,20 +3,16 @@
   (export Huff no-huff read-huff warm-huff literals literals-budget literals-u8-budget)
   (import compress_bytes :as b)
   (import zstd_fse :as f)
-
   ;; Packed i32 lookup table maps each depth-bit prefix to (symbol * 16 + width), with an optional cached 2048-slot
   ;; 2-symbol decode table: sym1(8) | sym2(8)<<8 | total_bits(4)<<16 | shift(8 or 16)<<24.
   (struct Huff (depth i64) (tab i32-vec) (tab2 (? (i32-vec 2048))))
-
   ;; An empty Huffman table prohibits treeless literals until initialized.
   (def no-huff () -> Huff (make-huff 0 (i32-vec-make 0 0) nil))
-
   ;; Unpacks direct four-bit weights in natural symbol order.
   (def- direct ((s str) (p i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
     (if (fx= i n) out
       (let ((x (byte s (fx+ p (fxshr i 1)))))
         (direct s p (fx+ i 1) n (i32-vec-set out i (if (fx= (fxand i 1) 0) (fxshr x 4) (fxand x 15)))))))
-
   ;; Alternates the FSE lanes; only the final two values may be emitted without a full transition.
   (def- weight-loop ((s str) (end i64) (floor i64) (cur i64) (tab i64-vec) (a i64) (c i64)
                      (i i64) (out !i32-vec)) -> (values i64 i32-vec)
@@ -26,7 +22,6 @@
         (if (fx< next floor)
           (values (fx+ i 2) (i32-vec-set out1 (fx+ i 1) (f/fse-symbol (i64-vec-ref tab c))))
           (weight-loop s end floor next tab c (fx+ (f/fse-base entry) (f/bits-at s end next width)) (fx+ i 1) out1)))))
-
   ;; Decompresses the weights using the table's two initial reverse-stream states.
   (def- encoded-weights ((s str) (p i64) (end i64)) -> (values i64 i32-vec)
     (bind ((table f/Fse) (q i64)) (f/read-fse s p end 12 6)
@@ -35,7 +30,6 @@
         (if (or (fx< q 0) (fx< cur 0) (fx< second floor)) (values -1 (i32-vec-make 0 0))
           (weight-loop s end floor second (f/fse-tab table) (f/bits-at s end first lg) (f/bits-at s end second lg)
                        0 (i32-vec-make 256 0))))))
-
   ;; Computes occupied Kraft slots and rejects weights beyond the format's tree depth.
   (def- weight-total ((ws i32-vec) (i i64) (n i64) (sum i64) (ones i64)) -> (values i64 i64)
     (cond ((fx= i n) (values sum ones))
@@ -43,25 +37,21 @@
                (cond ((fx> w 11) (values -1 ones))
                      ((fx= w 0) (weight-total ws (fx+ i 1) n sum ones))
                      (t (weight-total ws (fx+ i 1) n (fx+ sum (fxshl 1 (fx- w 1))) (if (fx= w 1) (fx+ ones 1) ones))))))))
-
   ;; Fills consecutive table slots [idx .. idx + left) with entry in place.
   (def- fill ((tab !i32-vec) (idx i64) (left i64) (entry i64)) -> !i32-vec
     (if (fx= left 0) tab (fill (i32-vec-set tab idx entry) (fx+ idx 1) (fx- left 1) entry)))
-
   ;; Pass 1 of O(n + depth) canonical table build: counts symbols at each weight in [1..depth].
   (def- count-ranks ((ws i32-vec) (i i64) (n i64) (ranks !i32-vec)) -> !i32-vec
     (if (fx= i n) ranks
       (let ((w (i32-vec-ref ws i)))
         (if (fx= w 0) (count-ranks ws (fx+ i 1) n ranks)
           (count-ranks ws (fx+ i 1) n (i32-vec-set ranks w (fx+ (i32-vec-ref ranks w) 1)))))))
-
   ;; Converts per-weight counts into starting table offsets for canonical ascending-weight assignment.
   (def- rank-starts ((ranks !i32-vec) (w i64) (depth i64) (pos i64)) -> !i32-vec
     (if (fx> w depth) ranks
       (let* ((cnt (i32-vec-ref ranks w))
              (next (fx+ pos (fxshl cnt (fx- w 1)))))
         (rank-starts (i32-vec-set ranks w pos) (fx+ w 1) depth next))))
-
   ;; Pass 2 of O(n + depth) canonical table build: places each symbol directly at its weight bucket offset.
   (def- fill-canonical ((ws i32-vec) (i i64) (n i64) (last i64) (depth i64) (starts !i32-vec) (tab !i32-vec)) -> i32-vec
     (if (fx> i n) tab
@@ -73,18 +63,15 @@
                  (entry (fxor (fxshl i 4) (fx- (fx+ depth 1) w))))
             (fill-canonical ws (fx+ i 1) n last depth (i32-vec-set starts w (fx+ pos span))
                             (fill tab pos span entry)))))))
-
   ;; Assigns canonical prefixes by ascending weight and then ascending symbol in O(n + 2^depth) time.
   (def- canonical ((ws i32-vec) (n i64) (last i64) (depth i64) (tab !i32-vec)) -> i32-vec
     (let* (((r0 !i32-vec) (count-ranks ws 0 n (i32-vec-make 12 0)))
            ((r1 !i32-vec) (i32-vec-set r0 last (fx+ (i32-vec-ref r0 last) 1)))
            ((starts !i32-vec) (rank-starts r1 1 depth 0)))
       (fill-canonical ws 0 n last depth starts tab)))
-
   ;; Pure RFC 8878 Huffman tree completion check: even >= 2 max-depth leaves and power-of-two gap.
   (def- huff-gap-valid? ((rank1 i64) (gap i64)) -> bool
     (and (fx>= rank1 2) (fx= (fxand rank1 1) 0) (fx> gap 0) (fx= (fxand gap (fx- gap 1)) 0)))
-
   ;; Recovers the implicit last weight and checks that the tree exactly fills its prefix space.
   (def- from-weights ((ws i32-vec) (n i64) (p i64)) -> (values Huff i64)
     (if (fx< n 1) (values (no-huff) -1)
@@ -96,13 +83,11 @@
               (values (no-huff) -1)
               (let ((tab (canonical ws n (fx- 64 (i64-clz gap)) depth (i32-vec-make size 0))))
                 (values (make-huff depth tab nil) p))))))))
-
   ;; Pre-builds the cached 2048-slot 2-symbol lookup table on a valid Huffman tree (for prepared dictionaries).
   (def warm-huff ((tree Huff)) -> Huff
     (let ((d (huff-depth tree)))
       (if (or (fx<= d 0) (not (null (huff-tab2 tree)))) tree
         (make-huff d (huff-tab tree) (build-tab2 (huff-tab tree) (fx- 11 d) 0 (i32-vec-make 2048 0))))))
-
   ;; Decodes either Huffman tree header representation without reading past its enclosing section.
   (def read-huff ((s str) (p i64) (end i64)) -> (values Huff i64)
     (if (or (fx< p 0) (fx>= p end) (fx> end (len s))) (values (no-huff) -1)
@@ -112,7 +97,6 @@
               ((fx< h 128)
                (bind ((count i64) (ws i32-vec)) (encoded-weights s q r) (from-weights ws count r)))
               (t (from-weights (direct s q 0 n (i32-vec-make n 0)) n r))))))
-
   ;; Pure 2-symbol Huffman table slot packer: emits sym1 | sym2<<8 | (w1+w2)<<16 | 16<<24 when w1+w2 <= 11,
   ;; else single-symbol sym1 | w1<<16 | 8<<24.
   (def- pack-tab2-entry ((s1 i64) (w1 i64) (s2 i64) (w2 i64)) -> i64
@@ -120,7 +104,6 @@
       (if (fx<= tot 11)
         (fxor s1 (fxor (fxshl s2 8) (fxor (fxshl tot 16) 268435456)))
         (fxor s1 (fxor (fxshl w1 16) 134217728)))))
-
   ;; Packs one 2-symbol table entry for 11-bit prefix k from single-symbol table src shifted by sh = 11 - depth.
   (defmacro pack-tab2-slot (src sh k)
     `(let* ((e1# (i32-vec-ref ,src (fxshr ,k ,sh)))
@@ -128,7 +111,6 @@
             (e2# (i32-vec-ref ,src (fxshr (fxand (fxshl ,k w1#) 2047) ,sh)))
             (w2# (fxand e2# 15)) (s2# (fxshr e2# 4)))
        (pack-tab2-entry s1# w1# s2# w2#)))
-
   ;; Builds a fixed-size 2048-slot 2-symbol lookup table 4 entries/iter directly from a depth <= 11 single-symbol table:
   ;; each entry packs sym1(8) | sym2(8)<<8 | total_bits(4)<<16 | bit_shift(8 or 16)<<24 so hot loops decode 1-2
   ;; symbols per lookup and pack two lookups (2-4 bytes) into one branchless u8-vec-set-u32 store.
@@ -138,11 +120,9 @@
              ((d2 (!i32-vec 2048)) (i32-vec-set d1 (fx+ i 1) (pack-tab2-slot src sh (fx+ i 1))))
              ((d3 (!i32-vec 2048)) (i32-vec-set d2 (fx+ i 2) (pack-tab2-slot src sh (fx+ i 2)))))
         (build-tab2 src sh (fx+ i 4) (i32-vec-set d3 (fx+ i 3) (pack-tab2-slot src sh (fx+ i 3)))))))
-
   ;; Cold exit metadata for quad4-x2 so the hot 4-lane leaf loop carries only its active cursors and buffers.
   (struct QuadEnd (a i64) (c i64) (d i64) (e i64) (end i64) (left i64) (last i64)
                   (depth i64) (mask i64) (orig i32-vec))
-
   ;; Extracts 4 lookups (4-8 symbols) from one stream via bytes-u64-at and zero-BCE tab2, packing pairs into 2x u32 stores.
   (defmacro decode-lane-x2 (source table out cur op ncur nop nout body)
     `(let* ((p# (fx- (fxshr (fx+ ,cur 7) 3) 8))
@@ -160,7 +140,6 @@
             (,nop (fx+ op1# (fxshr (fx+ s2# (fxshr e3# 24)) 3)))
             (,ncur (fx- ,cur (fx+ (fx+ w0# w1#) (fx+ w2# (fxand (fxshr e3# 16) 15))))))
        ,body))
-
   ;; Decodes remaining tail symbols directly into out !u8-vec starting at pos; returns empty u8-vec on error.
   (def- u8-tail-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i32-vec)
                       (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
@@ -172,7 +151,6 @@
                (if (or (fx= width 0) (fx> width n)) (u8-vec-make 0 0)
                  (u8-tail-loop s end floor (fx- cur width) depth tab (fx- left 1) (fx+ pos 1)
                                (u8-vec-set out pos (fxshr entry 4))))))))
-
   ;; Consumes a 56-bit reverse reservoir writing directly into out !u8-vec at pos, refilling inline (O(1) Wasm stack).
   (def- u8-res-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
                      (tab i32-vec) (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
@@ -188,7 +166,6 @@
                (if (fx= width 0) (u8-vec-make 0 0)
                  (u8-res-loop s end floor base word (fx- avail width) depth mask tab (fx- left 1) (fx+ pos 1)
                               (u8-vec-set out pos (fxshr entry 4))))))))
-
   ;; Entry wrapper: refills up to seven bytes without crossing floor, writing directly into out !u8-vec at pos.
   (def- u8-res-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab i32-vec)
                        (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
@@ -196,7 +173,6 @@
       (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
         (if (fx< base floor) (u8-tail-loop s end floor cur depth tab left pos out)
           (u8-res-loop s end floor base (bytes-u56-at s p) (fx- cur base) depth mask tab left pos out)))))
-
   ;; Single-stream u64 2-symbol loop writing 4-8 bytes per reload directly into out !u8-vec (zero-BCE tab2).
   (def- u8-x2-one ((s str) (end i64) (floor64 i64) (cur i64) (tab2 (i32-vec 2048)) (depth i64) (mask i64)
                    (orig i32-vec) (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
@@ -204,7 +180,6 @@
       (decode-lane-x2 s tab2 out cur pos c1 pos1 o1
         (u8-x2-one s end floor64 c1 tab2 depth mask orig pos1 limit o1))
       (u8-res-refill s end (fx- floor64 64) cur depth mask orig (fx- limit pos) pos out)))
-
   ;; Finishes all four independent stream tails directly into the single pre-allocated !u8-vec, returning (ok, u8-vec)
   ;; with >= 32 bytes of readable slack past total (zero bytes-from-tvec copy!).
   ;; When last == 0 (n = 6 or 9), verify the 4th stream carries no extra payload bits before its marker.
@@ -227,14 +202,12 @@
                 (t
                  (let (((o4 !u8-vec) (u8-x2-one s end (fx+ (fxshl e 3) 64) ep tab2 depth mask orig oe total o3)))
                    (if (fx= (u8-vec-len o4) u0) (values t o4) (values nil (u8-vec-make 0 0))))))))))))
-
   ;; Stores all 8 paused 4-stream cursors into the 32-byte trailer at the end of out so quad4-x2 stays 100% leaf.
   (def- quad4-exit ((out !u8-vec) (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64)) -> !u8-vec
     (let* ((u (u8-vec-len out))
            ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 out (fx- u 32) ap) (fx- u 28) cp) (fx- u 24) dp) (fx- u 20) ep))
            ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o1 (fx- u 16) (fxand oac 1048575)) (fx- u 12) (fxshr oac 20))))
       (u8-vec-set-u32 (u8-vec-set-u32 o2 (fx- u 8) (fxand ode 1048575)) (fx- u 4) (fxshr ode 20))))
-
   ;; Builds the 4-slot stop-offset vector [left-9, 2*left-9, 3*left-9, total-9] for zero-BCE quad4-x2 bounds checks.
   (def- make-stops4 ((left i64) (total i64)) -> (? (i32-vec 4))
     (let* (((v0 (!i32-vec 4)) (i32-vec-make 4 0))
@@ -242,7 +215,6 @@
            ((v2 (!i32-vec 4)) (i32-vec-set (i32-vec-set v1 2 (fx- (fx* left 3) 9)) 3 (fx- total 9)))
            ((done (i32-vec 4)) v2))
       done))
-
   ;; 100% leaf, zero-call, zero-BCE (i32-vec 2048), 2-symbol u64-bitstream 4-stream Huffman decoder into one !u8-vec.
   ;; Decodes 16-32 symbols per iteration (4-8 symbols/lane via branchless 2-symbol table + u8-vec-set-u32).
   (def- quad4-x2 ((s str) (tab2 (i32-vec 2048)) (stops (i32-vec 4)) (ac64 i64) (de64 i64)
@@ -260,7 +232,6 @@
                 (quad4-x2 s tab2 stops ac64 de64 ap1 cp1 dp1 ep1
                           (fxor oa1 (fxshl oc1 20)) (fxor od1 (fxshl oe1 20)) o4)))))
         (quad4-exit out ap cp dp ep oac ode))))
-
   ;; Launches leaf quad4-x2 into one flat !u8-vec (+ 64 bytes slack/trailer) and returns the raw u8-vec directly.
   (def- quad4-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
                         (ap i64) (cp i64) (dp i64) (ep i64) (tab2 (i32-vec 2048))
@@ -281,7 +252,6 @@
                (oa1 (u8-vec-u32-at o0 (fx- u 16))) (oc1 (u8-vec-u32-at o0 (fx- u 12)))
                (od1 (u8-vec-u32-at o0 (fx- u 8))) (oe1 (u8-vec-u32-at o0 (fx- u 4))))
           (quad4-tails-u8 s tab2 qe ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 o0)))))
-
   ;; Decodes four short streams directly into one padded !u8-vec (n + 32 bytes) using pre-validated cursors.
   (def- small-four-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
                        (ap i64) (cp i64) (dp i64) (ep i64)
@@ -299,7 +269,6 @@
                 (t
                  (let (((o4 !u8-vec) (u8-res-refill s end (fxshl e 3) ep depth mask tab last (fx* k 3) o3)))
                    (if (fx= (u8-vec-len o4) u0) (values t o4) (values nil (u8-vec-make 0 0))))))))))))
-
   ;; Decodes a single-stream Huffman literal section directly into a padded u8-vec (len >= n + 32).
   (def- huff-stream-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool u8-vec Huff)
     (let ((cur (f/reverse-end s p end)))
@@ -315,7 +284,6 @@
                           (tree2 (if (not (null cached)) tree (make-huff depth tab tab2)))
                           ((o0 !u8-vec) (u8-x2-one s end (fx+ (fxshl p 3) 64) cur tab2 depth mask tab 0 n (u8-vec-make u0 0))))
                      (if (fx= (u8-vec-len o0) u0) (values t o0 tree2) (values nil (u8-vec-make 0 0) tree2)))))))))
-
   ;; Decodes four independent streams directly into one padded u8-vec (len >= n + 32, zero bytes-from-tvec copy).
   (def- four-streams-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool u8-vec Huff)
     (if (or (fx< n 6) (fx> (fx+ p 6) end)) (values nil (u8-vec-make 0 0) tree)
@@ -337,7 +305,6 @@
                          (tree2 (if (not (null cached)) tree (make-huff depth tab tab2))))
                     (bind ((ok bool) (decoded u8-vec)) (quad4-start-u8 s a c d e end ap cp dp ep tab2 depth mask tab k last)
                       (values ok decoded tree2)))))))))))
-
   ;; Copies n bytes from string s[q..q+n) into a fresh padded u8-vec of length n + 32 (zero-alloc for short spans).
   (def- raw-to-u8 ((s str) (q i64) (n i64) (dst !u8-vec) (i i64)) -> u8-vec
     (cond
@@ -345,7 +312,6 @@
       ((fx<= (fx+ i 4) n) (raw-to-u8 s q n (u8-vec-set-u32 dst i (bytes-u32-at s (fx+ q i))) (fx+ i 4)))
       ((fx< i n) (raw-to-u8 s q n (u8-vec-set dst i (byte s (fx+ q i))) (fx+ i 1)))
       (t dst)))
-
   ;; Zero-copy literals decoder returning a padded u8-vec (len >= n + 32) directly for inline u8-vec-copy sequence execution.
   (def literals-u8-budget ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff u8-vec i64)
     (let ((empty (u8-vec-make 0 0)))
@@ -371,13 +337,11 @@
                              (if (fx= fmt 0) (huff-stream-u8 s start r tree n) (four-streams-u8 s start r tree n))
                              (if ok (values "" r tree2 decoded n)
                                (values "zstd: invalid Huffman literals" p prev empty 0)))))))))))))
-
   ;; Return literals or a nonempty error; a negative position specifically signals a size limit.
   (def literals-budget ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
     (bind ((err str) (r i64) (tree Huff) (u u8-vec) (n i64)) (literals-u8-budget s p end prev max msg)
       (if (fx> (len err) 0) (values err r tree "" 0 0)
         (values "" r tree (if (fx= n 0) "" (bytes-from-tvec u 0 n)) 0 n))))
-
   ;; Preserve the legacy error position; only budget-aware callers use the limit sentinel.
   (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
     (bind ((err str) (q i64) (tree Huff) (bytes str) (start i64) (n i64)) (literals-budget s p end prev max msg)
