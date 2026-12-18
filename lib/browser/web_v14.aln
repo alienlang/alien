@@ -5,13 +5,12 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_v14
-  (export V14-MAX-VAR-DEPTH V14-MAX-CALC-DEPTH V14-MAX-CALC-TOKENS V14-MAX-VAR-BYTES
-          V14-MAX-TRANS-PX V14-SCALE-MIN-PCT V14-SCALE-MAX-PCT V14-MAX-STICKY-DEPTH
+  (export
           Transform2D make-transform2d transform2d-p
           transform2d-tx transform2d-ty transform2d-sx-pct transform2d-sy-pct
           transform2d-tx-pct transform2d-ty-pct
-          v14-identity-transform v14-transform-active?
-          v14-var-calc-guard? v14-transform-sticky-guard?
+           v14-transform-active?
+          v14-var-calc-guard?
           v14-resolve-var-bounded v14-eval-math-px
           v14-parse-transform v14-apply-transform-rect v14-transform-boxes-p
           v14-sticky-clamp-y
@@ -26,14 +25,14 @@
   (import browser.css_core :as css)
 
   ;; --- V14 Verified Hard Caps ---
-  (def V14-MAX-VAR-DEPTH () -> i64 8)
-  (def V14-MAX-CALC-DEPTH () -> i64 16)
-  (def V14-MAX-CALC-TOKENS () -> i64 64)
-  (def V14-MAX-VAR-BYTES () -> i64 512)
-  (def V14-MAX-TRANS-PX () -> i64 4096)
-  (def V14-SCALE-MIN-PCT () -> i64 25)
-  (def V14-SCALE-MAX-PCT () -> i64 400)
-  (def V14-MAX-STICKY-DEPTH () -> i64 64)
+  (def- V14-MAX-VAR-DEPTH () -> i64 8)
+  (def- V14-MAX-CALC-DEPTH () -> i64 16)
+  (def- V14-MAX-CALC-TOKENS () -> i64 64)
+  (def- V14-MAX-VAR-BYTES () -> i64 512)
+  (def- V14-MAX-TRANS-PX () -> i64 4096)
+  (def- V14-SCALE-MIN-PCT () -> i64 25)
+  (def- V14-SCALE-MAX-PCT () -> i64 400)
+  (def- V14-MAX-STICKY-DEPTH () -> i64 64)
 
   ;; Pre-guarded wrapper over Lean-verified `sec-css-var-calc-ok` (fails closed without trapping).
   (def v14-var-calc-guard? ((var-depth i64) (calc-depth i64) (calc-tokens i64) (expanded-bytes i64)) -> bool
@@ -45,7 +44,7 @@
       (fx= (vs/sec-css-var-calc-ok var-depth calc-depth calc-tokens expanded-bytes) 1)))
 
   ;; Pre-guarded wrapper over Lean-verified `sec-transform-sticky-ok` (fails closed without trapping).
-  (def v14-transform-sticky-guard? ((tx i64) (ty i64) (scale-pct i64) (sticky-depth i64)) -> bool
+  (def- v14-transform-sticky-guard? ((tx i64) (ty i64) (scale-pct i64) (sticky-depth i64)) -> bool
     (if (or (fx< tx -1000000) (fx> tx 1000000)
             (fx< ty -1000000) (fx> ty 1000000)
             (fx< scale-pct -1000000) (fx> scale-pct 1000000)
@@ -58,7 +57,7 @@
   (struct Transform2D (tx i64) (ty i64) (sx-pct i64) (sy-pct i64) (tx-pct i64) (ty-pct i64))
 
   ;; Identity transform (no shift, 100% scale).
-  (def v14-identity-transform () -> Transform2D (make-transform2d 0 0 100 100 0 0))
+  (def- v14-identity-transform () -> Transform2D (make-transform2d 0 0 100 100 0 0))
 
   ;; True when transform changes geometry.
   (def v14-transform-active? ((tr Transform2D)) -> bool

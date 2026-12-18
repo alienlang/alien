@@ -225,9 +225,9 @@
           (walk-dom hdoc (cdr ns) need-cls? need-txt? has-oc? w)
           (let* ((attrs (lh/legacynode-attrs nd)) (nid (lh/legacynode-dom-id nd))
                  (id0 (get-or attrs "id" ""))
-                 (idv (if (= (len id0) 0) "" (ws/trim id0)))
+                 (idv (if (fx= (len id0) 0) "" (ws/trim id0)))
                  (oc (if has-oc? (wgt/raw-attr hdoc nid "onclick") ""))
-                 (full (>= (walk-cnt w) 4000))
+                 (full (fx>= (walk-cnt w) 4000))
                  (has-id (not (equal idv "")))
                  (key (cond (full "")
                             (has-id idv)
@@ -243,7 +243,7 @@
                                                    (wgt/js-attrs attrs (list "class" "value" "title" "placeholder" "alt" "href" "src" "type") (map)) nil)))))
                  (w1 (make-walk (if (equal key "") (walk-keys w) (put (walk-keys w) nid key)) dom2
                                 (if (or (equal key "") (equal oc "")) (walk-clicks w) (cons (cons key oc) (walk-clicks w)))
-                                (+ (walk-ignored w) (if (ws/ignored-tag? tg) 1 0)) (+ (walk-cnt w) (if new? 1 0))))
+                                (fx+ (walk-ignored w) (if (ws/ignored-tag? tg) 1 0)) (fx+ (walk-cnt w) (if new? 1 0))))
                  (nxt (if (ws/skip-tag? tg) (cdr ns) (rev-prepend-ln (reverse (lh/legacynode-children nd)) (cdr ns)))))
             (walk-dom hdoc nxt need-cls? need-txt? has-oc? w1))))))
 
@@ -255,9 +255,9 @@
   (def- run-scripts ((ss (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64)) -> (tuple js/JsRealm i64 i64)
     (cond
       ((null ss) (vec r ran sk))
-      ((= (len (ws/trim (car ss))) 0) (run-scripts (cdr ss) r lims ran sk))
+      ((fx= (len (ws/trim (car ss))) 0) (run-scripts (cdr ss) r lims ran sk))
       (t (let ((x (jc/js-exec-forgiving (car ss) r lims)))
-           (run-scripts (cdr ss) (at x 0) lims (+ ran (at x 1)) (+ sk (at x 2)))))))
+           (run-scripts (cdr ss) (at x 0) lims (fx+ ran (at x 1)) (fx+ sk (at x 2)))))))
 
   ;; Collect DOM keys that have click listeners registered in realm r.
   (def- clickables ((r js/JsRealm) (ks (list str)) (acc (map str bool))) -> (map str bool)
@@ -278,14 +278,14 @@
       (let* ((k (car ks)) (v (get st k)) (sep (bytes-find-byte k 0 1)))
         (apply-state
           (cond
-            ((and (> (len k) 2) (equal (sub k 0 2) "d:") (has dom (sub k 2 (len k))))
+            ((and (fx> (len k) 2) (equal (sub k 0 2) "d:") (has dom (sub k 2 (len k))))
              (let ((nd (get dom (sub k 2 (len k)))))
                (put dom (js/jsdomnode-id nd) (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) v (js/jsdomnode-attrs nd) nil))))
-            ((and (> (len k) 2) (equal (sub k 0 2) "a:") (> sep 2) (has dom (sub k 2 sep)))
+            ((and (fx> (len k) 2) (equal (sub k 0 2) "a:") (fx> sep 2) (has dom (sub k 2 sep)))
              (let ((nd (get dom (sub k 2 sep))))
                (put dom (js/jsdomnode-id nd)
                     (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) (js/jsdomnode-text nd)
-                                       (put (js/jsdomnode-attrs nd) (sub k (+ sep 1) (len k)) v) nil))))
+                                       (put (js/jsdomnode-attrs nd) (sub k (fx+ sep 1) (len k)) v) nil))))
             (t dom))
           st (cdr ks)))))
 
@@ -305,8 +305,8 @@
              (r0 (js/js-realm-with-origin (jc/js-realm-restore (apply-state (walk-domm w) st (map-keys st)) st lims) base-url))
              (x (if (or (equal click-key "") (w12/ui-toggle-key-v12? click-key)) (vec r0 0 0) (jc/js-dispatch-forgiving r0 click-key "click" lims)))
              (logs (append (webpage-console-logs prev) (js/jsrealm-logs (at x 0)))))
-        (vec (at x 0) (+ (webpage-scripts-ran prev) (at x 1)) (+ (webpage-scripts-skipped prev) (at x 2))
-             (if (> (len logs) 256) (ws/drop-s logs (- (len logs) 256)) logs)))))
+        (vec (at x 0) (fx+ (webpage-scripts-ran prev) (at x 1)) (fx+ (webpage-scripts-skipped prev) (at x 2))
+             (if (fx> (len logs) 256) (ws/drop-s logs (fx- (len logs) 256)) logs)))))
 
   ;; Full page build with forgiving HTML5 parse, optional JS execution, DOM diffing, and core layout delegation.
   (def- build ((base-url str) (raw str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
@@ -334,12 +334,12 @@
            (dom1 (if need-js (js/jsrealm-dom r1) (map)))
            (has-lis (and need-js (fx> (len (js/jsrealm-listeners r1)) 0)))
            (clk (if has-lis (clickables r1 (map-keys dom1) (map)) (map)))
-           (has-mut (and need-js (or (not (null prev)) (> (js/jsrealm-dom-mutations r1) 0))))
+           (has-mut (and need-js (or (not (null prev)) (fx> (js/jsrealm-dom-mutations r1) 0))))
            (over0 (if has-mut (diff-dom (walk-domm w) dom1 (map-keys dom1) (map)) (map)))
            (over1 (if (null prev) over0 (w12/merge-ui-keys-v12 over0 (webpage-js-state prev) (map-keys (webpage-js-state prev)))))
            (over (if ui-clk?
                    (let ((sep (bytes-find-byte click-key 0 1)))
-                     (put over1 (sub click-key 0 sep) (sub click-key (+ sep 1) (len click-key))))
+                     (put over1 (sub click-key 0 sep) (sub click-key (fx+ sep 1) (len click-key))))
                    over1))
            (pstate0 (if need-js (page-state r1 over (map-keys clk)) (map)))
            (pstate1 (put (w12/merge-ui-keys-v12 pstate0 over (map-keys over)) "t:dark" (if dark "1" "0")))
@@ -388,19 +388,19 @@
                           (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                           (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
     (let* ((bs (webpage-boxes pg)) (i (wec/hit-viewport pg x-px y-px scroll-y)))
-      (if (< i 0) (vec pg "" "" nil)
+      (if (fx< i 0) (vec pg "" "" nil)
         (let* ((b (at bs i)) (did (webbox-dom-id b)) (href (webbox-href b))
                (js-clk? (and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))))
           (cond
             (js-clk?
              (let* ((pg1 (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
-                                (= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg)))
+                                (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg)))
                     (prev? (equal (get-or (webpage-js-state pg1) "t:prev" "0") "1")))
                (vec pg1 (if prev? "" href) did t)))
             ((not (equal href "")) (vec pg href did nil))
             ((w12/ui-toggle-key-v12? did)
              (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
-                         (= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg))
+                         (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg))
                   "" (sub did 0 (bytes-find-byte did 0 1)) t))
             (t (vec pg "" did nil)))))))
 

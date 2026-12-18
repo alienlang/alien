@@ -5,10 +5,8 @@
 ;;; emits compositor focus-ring overlay DisplayCmds, and checks WCAG 2.1 AA/AAA luminance contrast ratios.
 
 (module browser.a11y
-  (export ROLE-DOCUMENT ROLE-HEADING ROLE-PARAGRAPH ROLE-BUTTON ROLE-LINK
-          ROLE-TEXTBOX ROLE-CHECKBOX ROLE-IMG ROLE-LIST ROLE-LISTITEM
-          ROLE-TABLE ROLE-REGION ROLE-NAVIGATION ROLE-DIALOG ROLE-GENERIC
-          a11y-role-name
+  (export    ROLE-BUTTON
+              ROLE-GENERIC
           A11yNode make-a11ynode a11ynode-p
           a11ynode-id a11ynode-role a11ynode-role-name a11ynode-name a11ynode-focusable
           a11ynode-action-id a11ynode-heading-level a11ynode-checked a11ynode-disabled
@@ -28,23 +26,23 @@
   (import browser.paint :as pt)
 
   ;; Canonical ARIA role codes.
-  (def ROLE-DOCUMENT () -> i64 0)
-  (def ROLE-HEADING () -> i64 1)
-  (def ROLE-PARAGRAPH () -> i64 2)
+  (def- ROLE-DOCUMENT () -> i64 0)
+  (def- ROLE-HEADING () -> i64 1)
+  (def- ROLE-PARAGRAPH () -> i64 2)
   (def ROLE-BUTTON () -> i64 3)
-  (def ROLE-LINK () -> i64 4)
-  (def ROLE-TEXTBOX () -> i64 5)
-  (def ROLE-CHECKBOX () -> i64 6)
-  (def ROLE-IMG () -> i64 7)
-  (def ROLE-LIST () -> i64 8)
-  (def ROLE-LISTITEM () -> i64 9)
-  (def ROLE-TABLE () -> i64 10)
-  (def ROLE-REGION () -> i64 11)
-  (def ROLE-NAVIGATION () -> i64 12)
-  (def ROLE-DIALOG () -> i64 13)
+  (def- ROLE-LINK () -> i64 4)
+  (def- ROLE-TEXTBOX () -> i64 5)
+  (def- ROLE-CHECKBOX () -> i64 6)
+  (def- ROLE-IMG () -> i64 7)
+  (def- ROLE-LIST () -> i64 8)
+  (def- ROLE-LISTITEM () -> i64 9)
+  (def- ROLE-TABLE () -> i64 10)
+  (def- ROLE-REGION () -> i64 11)
+  (def- ROLE-NAVIGATION () -> i64 12)
+  (def- ROLE-DIALOG () -> i64 13)
   (def ROLE-GENERIC () -> i64 14)
 
-  (def a11y-role-name ((role i64)) -> str
+  (def- a11y-role-name ((role i64)) -> str
     (cond
       ((fx= role (ROLE-DOCUMENT)) "document")
       ((fx= role (ROLE-HEADING)) "heading")

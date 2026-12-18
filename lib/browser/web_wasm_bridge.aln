@@ -11,7 +11,7 @@
           wb-json-depth-ok? wb-parse-js-state-env wb-merge-safe-form-vals
           wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key
           wb-purge-nul-bmp wb-purge-nul-str wb-reconcile-canv-go wb-join-raw-list
-          wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-checked?
+          wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl
           wb-url-scheme-code wb-submit-json wb-hash-str wb-mask-stars
           wb-page-hover-info-json wb-page-select-text-json
           wb-build-pboxes wb-build-pscrolls wb-click-fvs-prepare
@@ -411,7 +411,7 @@
         (let ((cs (we/webpage-controls pg))) (find-ctl-go cs 0 (len cs) id))
         nil)))
 
-  (def wb-checked? ((v str)) -> bool (or (equal v "1") (equal v "on") (equal v "true")))
+  (def- wb-checked? ((v str)) -> bool (or (equal v "1") (equal v "on") (equal v "true")))
 
   (def- form-collect ((cs (vec we/WebControl)) (i i64) (n i64) (fid i64) (act str) (fvs (map str str)) (acc (map str str)))
       -> (map str str)

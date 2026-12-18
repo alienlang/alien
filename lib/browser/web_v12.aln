@@ -9,14 +9,13 @@
           details-state-key details-open? details-toggle-val details-summary-text details-body-children
           select-state-key select-resolve-value select-cycle-value
           ui-toggle-key-v12? merge-ui-keys-v12
-          FIND-MAX-MATCHES FIND-MAX-QUERY
           FindBox make-findbox findbox-p findbox-x findbox-y findbox-w findbox-h findbox-text
           find-in-boxes-v12-json find-in-boxes-v12-ext-json web-find-in-page-v12-json find-text-legacy-json
           parse-overflow-code
           PaintClip make-paintclip paintclip-p
           paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h
           paintclip-overflow paintclip-content-h
-          shift-clips push-paint-clip sort-paint-clips clip-scroll-ok? clip-common-rect clip-rect-for-box clip-for-box-sorted
+          shift-clips push-paint-clip sort-paint-clips clip-scroll-ok?  clip-rect-for-box clip-for-box-sorted
           clip-point-visible? clip-rect-visible?
           clip-needs-scrollbar? clip-scrollbar-rect view-remap-clips-if-safe)
 
@@ -30,9 +29,9 @@
   (import browser.web_v16_sel :as w16)
 
   ;; Maximum number of Find-in-Page matches returned per query.
-  (def FIND-MAX-MATCHES () -> i64 256)
+  (def- FIND-MAX-MATCHES () -> i64 256)
   ;; Maximum Find-in-Page query length in bytes (prevents pathological scans).
-  (def FIND-MAX-QUERY () -> i64 256)
+  (def- FIND-MAX-QUERY () -> i64 256)
   ;; Maximum CSS input length processed by the @media pre-pass (1 MiB).
   (def- MEDIA-MAX-BYTES () -> i64 1048576)
   ;; Maximum @media nesting depth before failing closed.
@@ -469,7 +468,7 @@
           (clip-common-go cs (fx+ k 1) nc box-idx has? x0 y0 x1 y1)))))
 
   ;; Compute the single common intersected document-coordinate rect `(cx0, cy0, cx1, cy1)` of all enclosing clips for `box-idx`.
-  (def clip-common-rect ((cs (vec PaintClip)) (box-idx i64)) -> (? (tuple i64 i64 i64 i64))
+  (def- clip-common-rect ((cs (vec PaintClip)) (box-idx i64)) -> (? (tuple i64 i64 i64 i64))
     (let ((nc (len cs)))
       (if (fx= nc 0) nil (clip-common-go cs 0 nc box-idx nil 0 0 0 0))))
 

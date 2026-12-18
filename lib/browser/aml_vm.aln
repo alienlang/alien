@@ -97,7 +97,7 @@
            (b4 (fxand (fxshr v 32) 255))
            (b5 (fxand (fxshr v 40) 255))
            (b6 (fxand (fxshr v 48) 255))
-           (b7 (if (< v 0) (fxor (fxand (fxshr v 56) 3) 252) (fxand (fxshr v 56) 3)))
+           (b7 (if (fx< v 0) (fxor (fxand (fxshr v 56) 3) 252) (fxand (fxshr v 56) 3)))
            ((sb1 !strbuf) (strbuf-push-byte! sb b0))
            ((sb2 !strbuf) (strbuf-push-byte! sb1 b1))
            ((sb3 !strbuf) (strbuf-push-byte! sb2 b2))
@@ -110,15 +110,15 @@
   ;; Instruction total byte length (opcode + immediate operands), or -1 if unknown opcode.
   (def- instr-size ((op i64)) -> i64
     (cond
-      ((= op 1) 9)
-      ((= op 2) 2)
-      ((= op 3) 5)
-      ((or (= op 4) (= op 5)) 3)
-      ((= op 6) 2)
-      ((and (>= op 7) (<= op 21)) 1)
-      ((or (= op 22) (= op 23)) 5)
-      ((= op 24) 3)
-      ((= op 25) 1)
+      ((fx= op 1) 9)
+      ((fx= op 2) 2)
+      ((fx= op 3) 5)
+      ((or (fx= op 4) (fx= op 5)) 3)
+      ((fx= op 6) 2)
+      ((and (fx>= op 7) (fx<= op 21)) 1)
+      ((or (fx= op 22) (fx= op 23)) 5)
+      ((fx= op 24) 3)
+      ((fx= op 25) 1)
       (t -1)))
 
   ;; Initialize VmState from an AmlActn field schema.
@@ -128,10 +128,10 @@
       (let* ((f (car fs))
              (tt (ast/amlstatefield-type-tag f))
              (v (cond
-                  ((= tt (ast/FT-I64)) (VI64 (ast/amlstatefield-init-i f)))
-                  ((= tt (ast/FT-BOOL)) (VBool (not (= (ast/amlstatefield-init-i f) 0))))
-                  ((= tt (ast/FT-STR)) (VStr (ast/amlstatefield-init-s f)))
-                  ((= tt (ast/FT-LIST-I64)) (VListI64 (i64-vec-make 0 0)))
+                  ((fx= tt (ast/FT-I64)) (VI64 (ast/amlstatefield-init-i f)))
+                  ((fx= tt (ast/FT-BOOL)) (VBool (not (fx= (ast/amlstatefield-init-i f) 0))))
+                  ((fx= tt (ast/FT-STR)) (VStr (ast/amlstatefield-init-s f)))
+                  ((fx= tt (ast/FT-LIST-I64)) (VListI64 (i64-vec-make 0 0)))
                   (t (VListStr (vec))))))
         (init-fields-loop (cdr fs) (cons v acc)))))
 
@@ -142,33 +142,33 @@
   ;; Pass 1 of static verifier: decode exact instruction boundaries into flat !u8-vec and check operand ranges.
   (def- verify-scan-code ((code u8-vec) (pc i64) (n i64) (nf i64) (ns i64) (allow-effects bool)
                           (bounds !u8-vec) (jumps (list i64))) -> (res/Result (pair u8-vec (list i64)) str)
-    (if (= pc n)
+    (if (fx= pc n)
       (let (((bf u8-vec) bounds)) (res/Ok (cons bf jumps)))
       (let* ((op (at code pc))
              (sz (instr-size op)))
         (cond
-          ((< sz 0) (res/Err "ERR_VM_VERIFY: invalid opcode"))
-          ((> (+ pc sz) n) (res/Err "ERR_VM_VERIFY: truncated instruction"))
-          ((and (= op (ast/OP-CONST-BOOL)) (> (at code (+ pc 1)) 1))
+          ((fx< sz 0) (res/Err "ERR_VM_VERIFY: invalid opcode"))
+          ((fx> (fx+ pc sz) n) (res/Err "ERR_VM_VERIFY: truncated instruction"))
+          ((and (fx= op (ast/OP-CONST-BOOL)) (fx> (at code (fx+ pc 1)) 1))
            (res/Err "ERR_VM_VERIFY: invalid bool literal"))
-          ((and (= op (ast/OP-CONST-STR)) (>= (aml-vm-u32-le code (+ pc 1)) ns))
+          ((and (fx= op (ast/OP-CONST-STR)) (fx>= (aml-vm-u32-le code (fx+ pc 1)) ns))
            (res/Err "ERR_VM_VERIFY: str_id out of bounds"))
-          ((and (or (= op (ast/OP-LOAD-FIELD)) (= op (ast/OP-STORE-FIELD)))
-                (>= (aml-vm-u16-le code (+ pc 1)) nf))
+          ((and (or (fx= op (ast/OP-LOAD-FIELD)) (fx= op (ast/OP-STORE-FIELD)))
+                (fx>= (aml-vm-u16-le code (fx+ pc 1)) nf))
            (res/Err "ERR_VM_VERIFY: field_id out of bounds"))
-          ((and (= op (ast/OP-LOAD-ARG)) (> (at code (+ pc 1)) 0))
+          ((and (fx= op (ast/OP-LOAD-ARG)) (fx> (at code (fx+ pc 1)) 0))
            (res/Err "ERR_VM_VERIFY: invalid arg index"))
-          ((and (= op (ast/OP-EMIT-EFFECT)) (not allow-effects))
+          ((and (fx= op (ast/OP-EMIT-EFFECT)) (not allow-effects))
            (res/Err "ERR_VM_VERIFY: EMIT_EFFECT forbidden in pure tier"))
-          ((and (= op (ast/OP-EMIT-EFFECT))
-                (let ((ek (at code (+ pc 1))) (ac (at code (+ pc 2))))
-                  (or (< ek 1) (> ek 4) (> ac 2))))
+          ((and (fx= op (ast/OP-EMIT-EFFECT))
+                (let ((ek (at code (fx+ pc 1))) (ac (at code (fx+ pc 2))))
+                  (or (fx< ek 1) (fx> ek 4) (fx> ac 2))))
            (res/Err "ERR_VM_VERIFY: invalid effect kind or argc"))
           (t
-           (let ((j2 (if (or (= op (ast/OP-JMP)) (= op (ast/OP-JMP-IF-FALSE)))
-                       (cons (aml-vm-u32-le code (+ pc 1)) jumps)
+           (let ((j2 (if (or (fx= op (ast/OP-JMP)) (fx= op (ast/OP-JMP-IF-FALSE)))
+                       (cons (aml-vm-u32-le code (fx+ pc 1)) jumps)
                        jumps)))
-             (verify-scan-code code (+ pc sz) n nf ns allow-effects (u8-vec-set bounds pc 1) j2)))))))
+             (verify-scan-code code (fx+ pc sz) n nf ns allow-effects (u8-vec-set bounds pc 1) j2)))))))
 
   ;; True when pc lies in [0, n) and marks a decoded instruction boundary in bounds.
   (def- valid-bound? ((bounds u8-vec) (n i64) (pc i64)) -> bool
@@ -187,39 +187,39 @@
       -> (res/Result bool str)
     (cond
       ((null wl) (res/Ok t))
-      ((<= budget 0) (res/Err "ERR_VM_VERIFY: expr verification budget exceeded"))
+      ((fx<= budget 0) (res/Err "ERR_VM_VERIFY: expr verification budget exceeded"))
       (t
        (let ((pc (car wl)) (rest (cdr wl)))
          (cond
-           ((or (< pc 0) (>= pc n)) (res/Err "ERR_VM_VERIFY: expr falls off code end"))
-           ((fx= (u8-vec-ref visited pc) 1) (verify-expr-pure-wl code rest n visited (- budget 1)))
+           ((or (fx< pc 0) (fx>= pc n)) (res/Err "ERR_VM_VERIFY: expr falls off code end"))
+           ((fx= (u8-vec-ref visited pc) 1) (verify-expr-pure-wl code rest n visited (fx- budget 1)))
            (t
             (let* ((op (at code pc))
                    (sz (instr-size op))
                    ((v1 !u8-vec) (u8-vec-set visited pc 1)))
               (cond
-                ((or (= op (ast/OP-STORE-FIELD)) (= op (ast/OP-EMIT-EFFECT)) (= op (ast/OP-LOAD-ARG)))
+                ((or (fx= op (ast/OP-STORE-FIELD)) (fx= op (ast/OP-EMIT-EFFECT)) (fx= op (ast/OP-LOAD-ARG)))
                  (res/Err "ERR_VM_VERIFY: pure expr contains STORE_FIELD, EMIT_EFFECT, or LOAD_ARG"))
-                ((= op (ast/OP-HALT)) (verify-expr-pure-wl code rest n v1 (- budget 1)))
-                ((= op (ast/OP-JMP))
-                 (verify-expr-pure-wl code (cons (aml-vm-u32-le code (+ pc 1)) rest) n v1 (- budget 1)))
-                ((= op (ast/OP-JMP-IF-FALSE))
-                 (let ((tgt (aml-vm-u32-le code (+ pc 1))) (nxt (+ pc sz)))
+                ((fx= op (ast/OP-HALT)) (verify-expr-pure-wl code rest n v1 (fx- budget 1)))
+                ((fx= op (ast/OP-JMP))
+                 (verify-expr-pure-wl code (cons (aml-vm-u32-le code (fx+ pc 1)) rest) n v1 (fx- budget 1)))
+                ((fx= op (ast/OP-JMP-IF-FALSE))
+                 (let ((tgt (aml-vm-u32-le code (fx+ pc 1))) (nxt (fx+ pc sz)))
                    (verify-expr-pure-wl code
-                     (if (= tgt nxt) (cons tgt rest) (cons tgt (cons nxt rest)))
-                     n v1 (- budget 1))))
-                (t (verify-expr-pure-wl code (cons (+ pc sz) rest) n v1 (- budget 1)))))))))))
+                     (if (fx= tgt nxt) (cons tgt rest) (cons tgt (cons nxt rest)))
+                     n v1 (fx- budget 1))))
+                (t (verify-expr-pure-wl code (cons (fx+ pc sz) rest) n v1 (fx- budget 1)))))))))))
 
   ;; Return (pair pops pushes) for an AMLV1 opcode (matching Lean 4 amlStackStep).
   (def- instr-pops-pushes ((code u8-vec) (pc i64) (op i64)) -> (pair i64 i64)
     (cond
-      ((or (= op 1) (= op 2) (= op 3) (= op 4) (= op 6)) (cons 0 1))
-      ((= op 5) (cons 1 0))
-      ((or (and (>= op 7) (<= op 16)) (= op 18) (= op 21)) (cons 2 1))
-      ((or (= op 17) (= op 19) (= op 20)) (cons 1 1))
-      ((= op 22) (cons 0 0))
-      ((= op 23) (cons 1 0))
-      ((= op 24) (cons (at code (+ pc 2)) 0))
+      ((or (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6)) (cons 0 1))
+      ((fx= op 5) (cons 1 0))
+      ((or (and (fx>= op 7) (fx<= op 16)) (fx= op 18) (fx= op 21)) (cons 2 1))
+      ((or (fx= op 17) (fx= op 19) (fx= op 20)) (cons 1 1))
+      ((fx= op 22) (cons 0 0))
+      ((fx= op 23) (cons 1 0))
+      ((fx= op 24) (cons (at code (fx+ pc 2)) 0))
       (t (cons 0 0))))
 
   ;; Abstract stack-height dataflow verifier: proves 0 <= depth <= 64 and join-point height agreement
@@ -228,42 +228,42 @@
                               (heights !u8-vec) (budget i64)) -> (res/Result bool str)
     (cond
       ((null wl) (res/Ok t))
-      ((<= budget 0) (res/Err "ERR_VM_VERIFY: stack verification budget exceeded"))
+      ((fx<= budget 0) (res/Err "ERR_VM_VERIFY: stack verification budget exceeded"))
       (t
        (let* ((item (car wl)) (pc (car item)) (depth (cdr item)) (rest (cdr wl)))
          (cond
-           ((or (< pc 0) (>= pc n)) (res/Err "ERR_VM_VERIFY: control flow falls off end without HALT"))
+           ((or (fx< pc 0) (fx>= pc n)) (res/Err "ERR_VM_VERIFY: control flow falls off end without HALT"))
            ((not (fx= (u8-vec-ref heights pc) 0))
             (if (fx= (fx- (u8-vec-ref heights pc) 1) depth)
-              (verify-stack-flow-wl code rest n is-expr heights (- budget 1))
+              (verify-stack-flow-wl code rest n is-expr heights (fx- budget 1))
               (res/Err "ERR_VM_VERIFY: inconsistent stack height at control-flow merge")))
            (t
             (let* ((op (at code pc))
                    (sz (instr-size op))
                    ((h1 !u8-vec) (u8-vec-set heights pc (fx+ depth 1))))
-              (if (= op (ast/OP-HALT))
-                (if (and is-expr (< depth 1))
+              (if (fx= op (ast/OP-HALT))
+                (if (and is-expr (fx< depth 1))
                   (res/Err "ERR_VM_VERIFY: pure expr HALT with empty stack")
-                  (verify-stack-flow-wl code rest n is-expr h1 (- budget 1)))
+                  (verify-stack-flow-wl code rest n is-expr h1 (fx- budget 1)))
                 (let* ((pp (instr-pops-pushes code pc op))
                        (pops (car pp))
                        (pushes (cdr pp)))
                   (cond
-                    ((< depth pops) (res/Err "ERR_VM_VERIFY: static stack underflow"))
-                    ((> (+ (- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY: static stack overflow (>64)"))
+                    ((fx< depth pops) (res/Err "ERR_VM_VERIFY: static stack underflow"))
+                    ((fx> (fx+ (fx- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY: static stack overflow (>64)"))
                     (t
-                     (let ((nd (+ (- depth pops) pushes)))
+                     (let ((nd (fx+ (fx- depth pops) pushes)))
                        (cond
-                         ((= op (ast/OP-JMP))
-                          (verify-stack-flow-wl code (cons (cons (aml-vm-u32-le code (+ pc 1)) nd) rest) n is-expr h1 (- budget 1)))
-                         ((= op (ast/OP-JMP-IF-FALSE))
-                          (let ((tgt (aml-vm-u32-le code (+ pc 1))) (nxt (+ pc sz)))
+                         ((fx= op (ast/OP-JMP))
+                          (verify-stack-flow-wl code (cons (cons (aml-vm-u32-le code (fx+ pc 1)) nd) rest) n is-expr h1 (fx- budget 1)))
+                         ((fx= op (ast/OP-JMP-IF-FALSE))
+                          (let ((tgt (aml-vm-u32-le code (fx+ pc 1))) (nxt (fx+ pc sz)))
                             (verify-stack-flow-wl code
-                              (if (= tgt nxt)
+                              (if (fx= tgt nxt)
                                 (cons (cons tgt nd) rest)
                                 (cons (cons tgt nd) (cons (cons nxt nd) rest)))
-                              n is-expr h1 (- budget 1))))
-                         (t (verify-stack-flow-wl code (cons (cons (+ pc sz) nd) rest) n is-expr h1 (- budget 1))))))))))))))))
+                              n is-expr h1 (fx- budget 1))))
+                         (t (verify-stack-flow-wl code (cons (cons (fx+ pc sz) nd) rest) n is-expr h1 (fx- budget 1))))))))))))))))
 
   ;; Verify all handlers have valid entry_pc on instruction boundaries, strictly increasing action_id,
   ;; and sound abstract stack height along every reachable path.
@@ -273,10 +273,10 @@
       (res/Ok t)
       (let* ((h (car hs)) (aid (ast/amlhandler-action-id h)) (epc (ast/amlhandler-entry-pc h)))
         (cond
-          ((<= aid prev-id) (res/Err "ERR_VM_VERIFY: handler action_id not strictly increasing"))
+          ((fx<= aid prev-id) (res/Err "ERR_VM_VERIFY: handler action_id not strictly increasing"))
           ((not (valid-bound? bounds n epc)) (res/Err "ERR_VM_VERIFY: handler entry_pc not on instruction boundary"))
           (t
-           (match (verify-stack-flow-wl code (list (cons epc 0)) n nil (u8-vec-make n 0) (+ (* n 4) 32))
+           (match (verify-stack-flow-wl code (list (cons epc 0)) n nil (u8-vec-make n 0) (fx+ (fx* n 4) 32))
              ((res/Err err) (res/Err err))
              ((res/Ok _) (verify-handlers (cdr hs) aid bounds code n))))))))
 
@@ -287,13 +287,13 @@
       (res/Ok t)
       (let* ((e (car es)) (eid (ast/amlexpr-expr-id e)) (epc (ast/amlexpr-entry-pc e)))
         (cond
-          ((<= eid prev-id) (res/Err "ERR_VM_VERIFY: expr_id not strictly increasing"))
+          ((fx<= eid prev-id) (res/Err "ERR_VM_VERIFY: expr_id not strictly increasing"))
           ((not (valid-bound? bounds n epc)) (res/Err "ERR_VM_VERIFY: expr entry_pc not on instruction boundary"))
           (t
-           (match (verify-expr-pure-wl code (list epc) n (u8-vec-make n 0) (+ (* n 4) 32))
+           (match (verify-expr-pure-wl code (list epc) n (u8-vec-make n 0) (fx+ (fx* n 4) 32))
              ((res/Err err) (res/Err err))
              ((res/Ok _)
-              (match (verify-stack-flow-wl code (list (cons epc 0)) n t (u8-vec-make n 0) (+ (* n 4) 32))
+              (match (verify-stack-flow-wl code (list (cons epc 0)) n t (u8-vec-make n 0) (fx+ (fx* n 4) 32))
                 ((res/Err err) (res/Err err))
                 ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))))
 
@@ -304,8 +304,8 @@
            (nf (len (ast/amlactn-fields actn)))
            (ns (len (ast/amlactn-str-pool actn))))
       (cond
-        ((> nf 64) (res/Err "ERR_VM_VERIFY: field_count exceeds 64"))
-        ((> n 65536) (res/Err "ERR_VM_VERIFY: code_bytes exceeds 64 KiB"))
+        ((fx> nf 64) (res/Err "ERR_VM_VERIFY: field_count exceeds 64"))
+        ((fx> n 65536) (res/Err "ERR_VM_VERIFY: code_bytes exceeds 64 KiB"))
         (t
          (match (verify-scan-code code 0 n nf ns allow-effects (u8-vec-make n 0) nil)
            ((res/Err e) (res/Err e))
@@ -319,23 +319,23 @@
 
   ;; Checked 59-bit integer range test.
   (def- i59-ok? ((x i64)) -> bool
-    (and (>= x (I59-MIN)) (<= x (I59-MAX))))
+    (and (fx>= x (I59-MIN)) (fx<= x (I59-MAX))))
 
   ;; Check value matches field type_tag.
   (def- val-matches-tag? ((v VmVal) (tt i64)) -> bool
     (match v
-      ((VI64 _) (= tt 0))
-      ((VBool _) (= tt 1))
-      ((VStr _) (= tt 2))
-      ((VListI64 _) (= tt 3))
-      ((VListStr _) (= tt 4))))
+      ((VI64 _) (fx= tt 0))
+      ((VBool _) (fx= tt 1))
+      ((VStr _) (fx= tt 2))
+      ((VListI64 _) (fx= tt 3))
+      ((VListStr _) (fx= tt 4))))
 
   ;; Compute total byte size of string fields in state vector (enforcing <= 512 KiB state string budget).
   (def- state-str-bytes ((fs (vec VmVal)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((add (match (at fs i) ((VStr s) (len s)) (_ 0))))
-        (state-str-bytes fs (fx+ i 1) n (+ acc add)))))
+        (state-str-bytes fs (fx+ i 1) n (fx+ acc add)))))
 
   ;; Safe overflow-checked multiplication within [-2^58, 2^58 - 1] (never wraps 61-bit fixnums).
   (def- safe-mul-i59 ((a i64) (b i64)) -> (res/Result i64 str)
@@ -381,7 +381,7 @@
   ;; Run EQ, LT, LE, AND, OR, NOT stack ops.
   (def- vm-op-logic ((op i64) (stk (list VmVal))) -> (res/Result (pair (list VmVal) i64) str)
     (cond
-      ((= op (ast/OP-NOT))
+      ((fx= op (ast/OP-NOT))
        (if (null stk)
          (res/Err "ERR_VM_STACK: underflow on NOT")
          (match (car stk)
@@ -392,25 +392,25 @@
       (t
        (let ((vb (car stk)) (va (car (cdr stk))) (rst (cdr (cdr stk))))
          (cond
-           ((= op (ast/OP-EQ))
+           ((fx= op (ast/OP-EQ))
             (let ((eqv (match va
-                         ((VI64 a) (match vb ((VI64 b) (= a b)) (_ nil)))
+                         ((VI64 a) (match vb ((VI64 b) (fx= a b)) (_ nil)))
                          ((VBool a) (match vb ((VBool b) (eq a b)) (_ nil)))
                          ((VStr a) (match vb ((VStr b) (equal a b)) (_ nil)))
                          (_ nil))))
               (res/Ok (cons (cons (VBool eqv) rst) -1))))
-           ((or (= op (ast/OP-LT)) (= op (ast/OP-LE)))
+           ((or (fx= op (ast/OP-LT)) (fx= op (ast/OP-LE)))
             (match va
               ((VI64 a)
                (match vb
-                 ((VI64 b) (res/Ok (cons (cons (VBool (if (= op (ast/OP-LT)) (< a b) (<= a b))) rst) -1)))
+                 ((VI64 b) (res/Ok (cons (cons (VBool (if (fx= op (ast/OP-LT)) (fx< a b) (fx<= a b))) rst) -1)))
                  (_ (res/Err "ERR_VM_TYPE: compare expects i64"))))
               (_ (res/Err "ERR_VM_TYPE: compare expects i64"))))
            (t
             (match va
               ((VBool a)
                (match vb
-                 ((VBool b) (res/Ok (cons (cons (VBool (if (= op (ast/OP-AND)) (and a b) (or a b))) rst) -1)))
+                 ((VBool b) (res/Ok (cons (cons (VBool (if (fx= op (ast/OP-AND)) (and a b) (or a b))) rst) -1)))
                  (_ (res/Err "ERR_VM_TYPE: boolean op expects bool"))))
               (_ (res/Err "ERR_VM_TYPE: boolean op expects bool")))))))))
 
@@ -476,8 +476,8 @@
   ;; Stage one typed AmlEffect from the stack.
   (def- vm-op-effect ((ek i64) (ac i64) (stk (list VmVal))) -> (res/Result EffRes str)
     (cond
-      ((= ac 0) (res/Ok (make-effres stk 0 (make-amleffect ek "" ""))))
-      ((= ac 1)
+      ((fx= ac 0) (res/Ok (make-effres stk 0 (make-amleffect ek "" ""))))
+      ((fx= ac 1)
        (if (null stk)
          (res/Err "ERR_VM_STACK: underflow on EMIT_EFFECT(1)")
          (match (car stk)
@@ -501,111 +501,111 @@
                       (fuel i64) (work i64) (fuel-lim i64) (work-lim i64))
       -> (res/Result ExecRes str)
     (cond
-      ((>= fuel fuel-lim) (res/Err "ERR_VM_FUEL: per-turn fuel exhausted"))
-      ((>= work work-lim) (res/Err "ERR_VM_WORK: per-turn work exhausted"))
-      ((or (< pc 0) (>= pc n)) (res/Err "ERR_VM_TRAP: pc out of bounds"))
-      ((> sdepth 64) (res/Err "ERR_VM_STACK: stack overflow (>64)"))
+      ((fx>= fuel fuel-lim) (res/Err "ERR_VM_FUEL: per-turn fuel exhausted"))
+      ((fx>= work work-lim) (res/Err "ERR_VM_WORK: per-turn work exhausted"))
+      ((or (fx< pc 0) (fx>= pc n)) (res/Err "ERR_VM_TRAP: pc out of bounds"))
+      ((fx> sdepth 64) (res/Err "ERR_VM_STACK: stack overflow (>64)"))
       (t
-       (let ((op (at code pc)) (f1 (+ fuel 1)) (w1 (+ work 1)))
+       (let ((op (at code pc)) (f1 (fx+ fuel 1)) (w1 (fx+ work 1)))
          (cond
-           ((= op (ast/OP-HALT))
+           ((fx= op (ast/OP-HALT))
             (res/Ok (make-execres fields (reverse effs) stk f1 w1)))
-           ((= op (ast/OP-CONST-I64))
-            (if (> (+ pc 9) n)
+           ((fx= op (ast/OP-CONST-I64))
+            (if (fx> (fx+ pc 9) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (let ((v (aml-vm-i64-le code (+ pc 1))))
+              (let ((v (aml-vm-i64-le code (fx+ pc 1))))
                 (if (not (i59-ok? v))
                   (res/Err "ERR_VM_OVERFLOW: i64 literal out of 59-bit range")
-                  (vm-exec-loop code n strs ftags (+ pc 9) (cons (VI64 v) stk) (+ sdepth 1)
+                  (vm-exec-loop code n strs ftags (fx+ pc 9) (cons (VI64 v) stk) (fx+ sdepth 1)
                                 fields arg effs allow-eff f1 w1 fuel-lim work-lim)))))
-           ((= op (ast/OP-CONST-BOOL))
-            (if (> (+ pc 2) n)
+           ((fx= op (ast/OP-CONST-BOOL))
+            (if (fx> (fx+ pc 2) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (vm-exec-loop code n strs ftags (+ pc 2) (cons (VBool (= (at code (+ pc 1)) 1)) stk) (+ sdepth 1)
+              (vm-exec-loop code n strs ftags (fx+ pc 2) (cons (VBool (fx= (at code (fx+ pc 1)) 1)) stk) (fx+ sdepth 1)
                             fields arg effs allow-eff f1 w1 fuel-lim work-lim)))
-           ((= op (ast/OP-CONST-STR))
-            (if (> (+ pc 5) n)
+           ((fx= op (ast/OP-CONST-STR))
+            (if (fx> (fx+ pc 5) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (let ((sid (aml-vm-u32-le code (+ pc 1))))
-                (if (>= sid (len strs))
+              (let ((sid (aml-vm-u32-le code (fx+ pc 1))))
+                (if (fx>= sid (len strs))
                   (res/Err "ERR_VM_TRAP: str_id out of bounds")
-                  (vm-exec-loop code n strs ftags (+ pc 5) (cons (VStr (at strs sid)) stk)
-                                (+ sdepth 1) fields arg effs allow-eff f1 w1 fuel-lim work-lim)))))
-           ((= op (ast/OP-LOAD-FIELD))
-            (if (> (+ pc 3) n)
+                  (vm-exec-loop code n strs ftags (fx+ pc 5) (cons (VStr (at strs sid)) stk)
+                                (fx+ sdepth 1) fields arg effs allow-eff f1 w1 fuel-lim work-lim)))))
+           ((fx= op (ast/OP-LOAD-FIELD))
+            (if (fx> (fx+ pc 3) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (let ((fid (aml-vm-u16-le code (+ pc 1))))
-                (if (>= fid (len fields))
+              (let ((fid (aml-vm-u16-le code (fx+ pc 1))))
+                (if (fx>= fid (len fields))
                   (res/Err "ERR_VM_TRAP: field_id out of bounds")
-                  (vm-exec-loop code n strs ftags (+ pc 3) (cons (at fields fid) stk)
-                                (+ sdepth 1) fields arg effs allow-eff f1 w1 fuel-lim work-lim)))))
-           ((= op (ast/OP-STORE-FIELD))
+                  (vm-exec-loop code n strs ftags (fx+ pc 3) (cons (at fields fid) stk)
+                                (fx+ sdepth 1) fields arg effs allow-eff f1 w1 fuel-lim work-lim)))))
+           ((fx= op (ast/OP-STORE-FIELD))
             (cond
               ((null stk) (res/Err "ERR_VM_STACK: underflow on STORE_FIELD"))
-              ((> (+ pc 3) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
+              ((fx> (fx+ pc 3) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
               (t
-               (let ((fid (aml-vm-u16-le code (+ pc 1))))
-                 (if (or (>= fid (len ftags)) (>= fid (len fields)))
+               (let ((fid (aml-vm-u16-le code (fx+ pc 1))))
+                 (if (or (fx>= fid (len ftags)) (fx>= fid (len fields)))
                    (res/Err "ERR_VM_TRAP: field_id out of bounds")
                    (let ((v (car stk)) (tt (at ftags fid)))
                      (if (not (val-matches-tag? v tt))
                        (res/Err "ERR_VM_TYPE: STORE_FIELD type mismatch")
                        (let ((slen (match v ((VStr s) (len s)) (_ 0))))
-                         (if (> slen 65536)
+                         (if (fx> slen 65536)
                            (res/Err "ERR_VM_LIMIT: state string exceeds 64 KiB")
                            (let ((nf (vec-set fields fid v)))
-                             (if (> (state-str-bytes nf 0 (len nf) 0) 524288)
+                             (if (fx> (state-str-bytes nf 0 (len nf) 0) 524288)
                                (res/Err "ERR_VM_LIMIT: total state strings exceed 512 KiB")
-                               (vm-exec-loop code n strs ftags (+ pc 3) (cdr stk) (- sdepth 1)
+                               (vm-exec-loop code n strs ftags (fx+ pc 3) (cdr stk) (fx- sdepth 1)
                                              nf arg effs allow-eff f1 w1 fuel-lim work-lim))))))))))))
-           ((= op (ast/OP-LOAD-ARG))
-            (if (> (+ pc 2) n)
+           ((fx= op (ast/OP-LOAD-ARG))
+            (if (fx> (fx+ pc 2) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (vm-exec-loop code n strs ftags (+ pc 2) (cons arg stk) (+ sdepth 1)
+              (vm-exec-loop code n strs ftags (fx+ pc 2) (cons arg stk) (fx+ sdepth 1)
                             fields arg effs allow-eff f1 w1 fuel-lim work-lim)))
-           ((and (>= op (ast/OP-ADD)) (<= op (ast/OP-MOD)))
+           ((and (fx>= op (ast/OP-ADD)) (fx<= op (ast/OP-MOD)))
             (match (vm-op-arith op stk)
               ((res/Err e) (res/Err e))
               ((res/Ok s2)
-               (vm-exec-loop code n strs ftags (+ pc 1) s2 (- sdepth 1)
+               (vm-exec-loop code n strs ftags (fx+ pc 1) s2 (fx- sdepth 1)
                              fields arg effs allow-eff f1 w1 fuel-lim work-lim))))
-           ((and (>= op (ast/OP-EQ)) (<= op (ast/OP-NOT)))
+           ((and (fx>= op (ast/OP-EQ)) (fx<= op (ast/OP-NOT)))
             (match (vm-op-logic op stk)
               ((res/Err e) (res/Err e))
               ((res/Ok pr)
-               (vm-exec-loop code n strs ftags (+ pc 1) (car pr) (+ sdepth (cdr pr))
+               (vm-exec-loop code n strs ftags (fx+ pc 1) (car pr) (fx+ sdepth (cdr pr))
                              fields arg effs allow-eff f1 w1 fuel-lim work-lim))))
-           ((and (>= op (ast/OP-STR-CAT)) (<= op (ast/OP-LIST-GET)))
+           ((and (fx>= op (ast/OP-STR-CAT)) (fx<= op (ast/OP-LIST-GET)))
             (match (vm-op-str-list op stk)
               ((res/Err e) (res/Err e))
               ((res/Ok r)
-               (vm-exec-loop code n strs ftags (+ pc 1) (strlistres-stk r) (+ sdepth (strlistres-dd r))
-                             fields arg effs allow-eff f1 (+ w1 (strlistres-ew r)) fuel-lim work-lim))))
-           ((= op (ast/OP-JMP))
-            (if (> (+ pc 5) n)
+               (vm-exec-loop code n strs ftags (fx+ pc 1) (strlistres-stk r) (fx+ sdepth (strlistres-dd r))
+                             fields arg effs allow-eff f1 (fx+ w1 (strlistres-ew r)) fuel-lim work-lim))))
+           ((fx= op (ast/OP-JMP))
+            (if (fx> (fx+ pc 5) n)
               (res/Err "ERR_VM_TRAP: truncated instruction")
-              (vm-exec-loop code n strs ftags (aml-vm-u32-le code (+ pc 1)) stk sdepth
+              (vm-exec-loop code n strs ftags (aml-vm-u32-le code (fx+ pc 1)) stk sdepth
                             fields arg effs allow-eff f1 w1 fuel-lim work-lim)))
-           ((= op (ast/OP-JMP-IF-FALSE))
+           ((fx= op (ast/OP-JMP-IF-FALSE))
             (cond
               ((null stk) (res/Err "ERR_VM_STACK: underflow on JMP_IF_FALSE"))
-              ((> (+ pc 5) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
+              ((fx> (fx+ pc 5) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
               (t
                (match (car stk)
                  ((VBool b)
-                  (let ((nxt (if b (+ pc 5) (aml-vm-u32-le code (+ pc 1)))))
-                    (vm-exec-loop code n strs ftags nxt (cdr stk) (- sdepth 1)
+                  (let ((nxt (if b (fx+ pc 5) (aml-vm-u32-le code (fx+ pc 1)))))
+                    (vm-exec-loop code n strs ftags nxt (cdr stk) (fx- sdepth 1)
                                   fields arg effs allow-eff f1 w1 fuel-lim work-lim)))
                  (_ (res/Err "ERR_VM_TYPE: JMP_IF_FALSE expects bool"))))))
-           ((= op (ast/OP-EMIT-EFFECT))
+           ((fx= op (ast/OP-EMIT-EFFECT))
             (cond
               ((not allow-eff) (res/Err "ERR_CAP_DENIED: EMIT_EFFECT blocked in pure tier"))
-              ((> (+ pc 3) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
+              ((fx> (fx+ pc 3) n) (res/Err "ERR_VM_TRAP: truncated instruction"))
               (t
-               (match (vm-op-effect (at code (+ pc 1)) (at code (+ pc 2)) stk)
+               (match (vm-op-effect (at code (fx+ pc 1)) (at code (fx+ pc 2)) stk)
                  ((res/Err e) (res/Err e))
                  ((res/Ok r)
-                  (vm-exec-loop code n strs ftags (+ pc 3) (effres-stk r) (+ sdepth (effres-dd r))
+                  (vm-exec-loop code n strs ftags (fx+ pc 3) (effres-stk r) (fx+ sdepth (effres-dd r))
                                 fields arg (cons (effres-eff r) effs) allow-eff f1 w1 fuel-lim work-lim))))))
            (t (res/Err "ERR_VM_TRAP: unknown opcode")))))))
 
@@ -617,14 +617,14 @@
   (def- find-handler ((hs (list ast/AmlHandler)) (aid i64)) -> (? ast/AmlHandler)
     (cond
       ((null hs) nil)
-      ((= (ast/amlhandler-action-id (car hs)) aid) (car hs))
+      ((fx= (ast/amlhandler-action-id (car hs)) aid) (car hs))
       (t (find-handler (cdr hs) aid))))
 
   ;; Look up a pure view expression by expr_id.
   (def- find-expr ((es (list ast/AmlExpr)) (eid i64)) -> (? ast/AmlExpr)
     (cond
       ((null es) nil)
-      ((= (ast/amlexpr-expr-id (car es)) eid) (car es))
+      ((fx= (ast/amlexpr-expr-id (car es)) eid) (car es))
       (t (find-expr (cdr es) eid))))
 
   ;; Declared type tag of state field i from the schema list, or -1 when i is outside the schema.
@@ -644,7 +644,7 @@
         (if (or (fx< cur-i -1000000000) (fx> cur-i 1000000000))
           nil
           (let* ((rv (vs/sec-amlv1-commit-state cur-i r 0)) (nf (vec-set fields b (VI64 rv))))
-            (if (> (state-str-bytes nf 0 (len nf) 0) 524288)
+            (if (fx> (state-str-bytes nf 0 (len nf) 0) 524288)
               nil
               (make-execres nf nil nil fuel fuel)))))))
 
@@ -676,15 +676,15 @@
   ;; Clamp a raw limit into [lo, hi] exactly like browser.limits clamp-i64 (avoids a 33-field clamp copy per turn).
   (def- clamp-lim ((x i64) (lo i64) (hi i64)) -> i64
     (cond
-      ((< x lo) lo)
-      ((> x hi) hi)
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
       (t x)))
 
   ;; Clamp integer to [1, lim].
   (def- clamp-budget ((doc-v i64) (lim-v i64)) -> i64
     (cond
-      ((<= doc-v 0) lim-v)
-      ((< doc-v lim-v) doc-v)
+      ((fx<= doc-v 0) lim-v)
+      ((fx< doc-v lim-v) doc-v)
       (t lim-v)))
 
   ;; Run a reactive handler transactionally against committed VmState.
@@ -704,7 +704,7 @@
            (res/Err "ERR_VM_CUM_FUEL: cumulative tab fuel exhausted")
            (let* ((f-lim0 (clamp-budget (ast/amlactn-max-fuel actn)
                                         (clamp-lim (lim/browserlimits-max-vm-fuel limits) 100 2000000)))
-                  (f-lim (if (< f-lim0 rem-cum) f-lim0 rem-cum))
+                  (f-lim (if (fx< f-lim0 rem-cum) f-lim0 rem-cum))
                   (w-lim (clamp-budget (ast/amlactn-max-work actn)
                                        (clamp-lim (lim/browserlimits-max-vm-work limits) 100 4000000)))
                   (code (ast/amlactn-code actn))
@@ -720,7 +720,7 @@
                ((res/Ok out)
                 (let ((nf (execres-fields out)) (ne (execres-effs out))
                       (fu (execres-fuel out)) (wu (execres-work out)))
-                  (res/Ok (make-vmrunok (make-vmstate nf (+ cum fu)) ne fu wu))))))))))))
+                  (res/Ok (make-vmrunok (make-vmstate nf (fx+ cum fu)) ne fu wu))))))))))))
 
   ;; Evaluate a pure view expression (zero STORE_FIELD, zero EMIT_EFFECT, zero LOAD_ARG) against VmState.
   (def aml-vm-eval-expr ((actn ast/AmlActn) (st VmState) (expr-id i64) (limits lim/BrowserLimits)) -> (res/Result VmVal str)
