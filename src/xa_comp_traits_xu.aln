@@ -469,7 +469,7 @@
 ;; covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
 ;; variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
 ;; joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
-(def xa-trxu-seed-pp-old (tlow r ctx)
+(def- xa-trxu-seed-pp-old (tlow r ctx)
   (let* ((targets (nth 3 r))
          (ty (car targets))
          (ivars (nth 4 r))

@@ -255,7 +255,7 @@
 ;; caller's declaration context `ctx`: `(tbl stbl isstypes)` for the scanner's type table, `(env env)` for
 ;; module and template rewriting, `(ta sdmap tamap)` for the alias pass, or `nil` (no user types known).
 ;; The reader folds symbol case, so only the declarations can tell `(Box i64)` from a predicate call.
-(def xa-ret-user-type-head-p (hd ctx)
+(def- xa-ret-user-type-head-p (hd ctx)
   (if (or (null ctx) (null hd) (null (symbolp hd)))
     nil
     (let ((nm (string-downcase (str hd)))
@@ -758,7 +758,7 @@
 
 ;; Give the body a private input when it may mutate a handle, keeping the original alive for `ensures`.
 ;; Non-mutating moves only rebind ownership so pointer identity `(eq result p)` is preserved.
-(def xa-cc-copy-bind (p base copy-p)
+(def- xa-cc-copy-bind (p base copy-p)
   (let* ((v '__xa_cc_input)
          (borrow (list '__xa_uniq nil p 'cc-borrow))
          (input (if copy-p
@@ -769,7 +769,7 @@
 
 ;; Rebind postcondition inputs as shared. Even an update in a predicate must not mutate the original
 ;; handle or any HAMT nodes the body retained from it.
-(def xa-cc-shared-binds (copies acc)
+(def- xa-cc-shared-binds (copies acc)
   (if (null copies)
     (reverse acc)
     (let ((p (car (car copies))))
@@ -1065,7 +1065,7 @@
               (cons (if prom (list (sym fnm) sp) sp) acc)))))))))
 
 ;; Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
-(def xa-mac-data-build-vmeta-in (tname vars base idx acc racc stbl tpset)
+(def- xa-mac-data-build-vmeta-in (tname vars base idx acc racc stbl tpset)
   (cond
     ((null vars) (cons (reverse acc) (reverse racc)))
     ((not (pairp vars))
@@ -1105,7 +1105,7 @@
 
 ;; Rejects a user `struct`/`data` name that is empty, starts with `!`, or is a builtin type name, which annotations
 ;; would never resolve to (`i64` stays the builtin) yet generated constructors and guards would silently use.
-(def xa-chk-user-type-name (nm pfx)
+(def- xa-chk-user-type-name (nm pfx)
   (cond
     ((or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
      (error (cat pfx (cat ": cannot redefine builtin type " nm))))
@@ -1280,7 +1280,7 @@
     (xa-mac-struct-fnames (cdr fields) (cons (xa-mac-field-name (car fields)) acc))))
 
 ;; Converts struct/variant field specs into typed formal parameters for the generated constructor.
-(def xa-mac-struct-mk-params (fields acc)
+(def- xa-mac-struct-mk-params (fields acc)
   (if (null fields)
     (reverse acc)
     (let* ((sp (car fields))

@@ -25,7 +25,7 @@
 
 ;; Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
 ;; every static length computation (index bounds, descriptor strings) assumes.
-(def xa-vecn-max-len () 1048576)
+(def- xa-vecn-max-len () 1048576)
 
 ;; Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
 (def xa-vecn-len-ok-p (n)
@@ -336,7 +336,7 @@
 ;; Unifies two length slots: equal canonical slots pass, any compound `"lin"` slot records an equation
 ;; in the active call length transaction instead of solving greedily, and atomic flexible variables
 ;; bind as in Wave-T12. Returns `(ok . subst)`.
-(def xa-vecn-unify-len (l1 l2 subst)
+(def- xa-vecn-unify-len (l1 l2 subst)
   (let* ((d1 (xa-vecn-deref-len l1 subst))
          (d2 (xa-vecn-deref-len l2 subst))
          (w1 (if (null d1) (xa-vlu-subst-work l1 subst) nil))
@@ -636,7 +636,7 @@
 ;; One pairwise length check between two values sharing a symbolic length, skipped at run time for
 ;; whichever side is a nullable `(? ...)` holding `nil`, so `(f v nil)` passes while two present vectors of
 ;; different lengths still trap.
-(def xa-vecn-len-pair-guard (psym popt qsym qopt)
+(def- xa-vecn-len-pair-guard (psym popt qsym qopt)
   (let ((eqg (xa-vecn-len-eq-guard psym qsym)))
     (cond
       ((and (null popt) (null qopt)) eqg)
@@ -661,7 +661,7 @@
 
 ;; `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
 ;; the caller already knows.
-(def xa-vecn-len-guard-opt (psym popt peers)
+(def- xa-vecn-len-guard-opt (psym popt peers)
   (cond
     ((null peers) nil)
     ((xa-vecn-peers-any-opt-p popt peers) (xa-vecn-len-conj psym popt peers nil))
@@ -695,7 +695,7 @@
 
 ;; Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
 ;; ones of `own` itself).
-(def xa-vecn-occs-guards (own prior acc)
+(def- xa-vecn-occs-guards (own prior acc)
   (if (null own)
     (xa-vecn-conj-list (reverse acc))
     (let* ((o (car own))
@@ -739,7 +739,7 @@
 ;; same length name. The declared length of a return such as `-> (f64-vec n)` is a promise every caller
 ;; reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 ;; `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
-(def xa-vecn-ret-len-guard (rsym rtype params ptypes)
+(def- xa-vecn-ret-len-guard (rsym rtype params ptypes)
   (let ((own (xa-vecn-occs-of rsym rtype)))
     (if (null own)
       nil
@@ -749,7 +749,7 @@
 ;; Wraps a definition body in its symbolic-length return check, binding the result once so the body is
 ;; evaluated exactly as before and a failure traps with the same `Runtime type error` every other
 ;; synthesized guard raises.
-(def xa-vecn-wrap-ret-len (body rtype params ptypes)
+(def- xa-vecn-wrap-ret-len (body rtype params ptypes)
   (let* ((expected (xa-vlin-ret-expected rtype params ptypes))
          (g (if expected nil (xa-vecn-ret-len-guard '__air_ret rtype params ptypes))))
     (cond

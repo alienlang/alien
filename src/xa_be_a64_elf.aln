@@ -2295,7 +2295,7 @@
         (xa-be-a64-shift-sdefs (cdr sdefs) cvbase (put gtbl nm (cons vaddr t)))))))
 
 ;; Place all parallel-compiled packed code chunks contiguously starting at `code-off` and build the global symbol table.
-(def xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
+(def- xa-be-a64-shift-chunks-loop (chunks pos vbase gtbl rev-placed)
   (if (null chunks)
     (list pos gtbl (reverse rev-placed))
     (let* ((ch (car chunks))

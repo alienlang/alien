@@ -1525,7 +1525,7 @@
     nil))
 
 ;; Look up a canonical `[0, 2^64 - 1]` raw `i64` vreg for `x-op` (for range-checked unsigned consumers like `bits->f64`).
-(def xa-word-u64-lookup-canon (x-op st)
+(def- xa-word-u64-lookup-canon (x-op st)
   (if (eq (xa-air-v-op-tag x-op) 'var)
     (let ((e (xa-sb-get-val (xa-air-v-op-arg1 x-op) (xa-air-h2l-st-u64map st))))
       (cond ((stringp e) e) ((and (pairp e) (eq (cdr e) 'fix)) (car e)) (t nil)))
@@ -2281,7 +2281,7 @@
         (xa-word-u64-eq-prune-ps (cdr ps) (fx+ j 1) edges subst canon-set need (del kset pnm) fixp mb valtbl blocks dkmap t)))))
 
 ;; Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-(def xa-word-u64-eq-fix (blocks nb emap subst def-blk canon-set signed-set kmap bpm valtbl dkmap deps rets mat mbox kset fixp)
+(def- xa-word-u64-eq-fix (blocks nb emap subst def-blk canon-set signed-set kmap bpm valtbl dkmap deps rets mat mbox kset fixp)
   (let* ((mb (xa-word-u64-scan-elide blocks 0 nb valtbl subst def-blk canon-set signed-set kmap kset bpm mbox))
          (need0 (xa-air-h2l-fp-mat-cands (map-keys mat) mat rets))
          (need (if (fx= (map-len kset) 0) (map)
@@ -2317,7 +2317,7 @@
           mb0)))))
 
 ;; Scan all instructions & terminators of `blocks[b..nb-1]` to compute `must-box` for `u64` box elision.
-(def xa-word-u64-scan-elide (blocks b nb valtbl subst def-blk canon-set signed-set kmap uconv bpm must-box)
+(def- xa-word-u64-scan-elide (blocks b nb valtbl subst def-blk canon-set signed-set kmap uconv bpm must-box)
   (if (fx>= b nb)
     must-box
     (let* ((blk (vec-ref blocks b))
@@ -2361,7 +2361,7 @@
 ;; Resolve exit-region box events without memo parameters: unlike f64, u64 params carry no memo box, so every
 ;; `p -> q` edge in `er` propagates unboxed ancestry (empty `mat` to `fp-rdeps`) and any clashing final-region
 ;; candidate also stays boxed (empty `ercs` to `fp-mat-bad`).
-(def xa-word-u64-ev-bad (us mat r1 blocks nb blkidx bpm er subst cands pdef bad)
+(def- xa-word-u64-ev-bad (us mat r1 blocks nb blkidx bpm er subst cands pdef bad)
   (let* ((es (xa-air-h2l-fp-edges blocks 0 nb subst nil))
          (ncap (xa-air-l-rcc-name-set (map-keys pdef) (xa-air-l-rcc-name-set (map-keys cands) (map))))
          (cb (xa-air-h2l-fp-cand-blks blocks 0 nb cands er (xa-air-h2l-merge-maps (map-keys pdef) pdef (map)) (map)))
@@ -2439,7 +2439,7 @@
     (list st1 bvt)))
 
 ;; Materialize each `u64` parameter in `ps` once at the top of an exit block via `rt_w1d_u64_to_val`.
-(def xa-word-u64-mat-blk (ps uconv st)
+(def- xa-word-u64-mat-blk (ps uconv st)
   (if (null ps)
     st
     (let* ((p (car ps))
@@ -2619,7 +2619,7 @@
       (xa-word-u64-box-to (car or1) dst nil nil (cdr or1)))))
 
 ;; Emit inline unsigned 64-bit div/rem (`l.udiv` / `l.urem`) with explicit `div0` trap unless divisor is a nonzero const.
-(def xa-word-u64-emit-udiv (lop oa ob dst st)
+(def- xa-word-u64-emit-udiv (lop oa ob dst st)
   (if (and (eq (xa-air-v-op-tag ob) 'imm-i) (not (= (xa-air-v-op-arg1 ob) 0)))
     (let ((rr (xa-air-h2l-emit-fresh "i64" lop (list oa ob) st)))
       (xa-word-u64-box-to (car rr) dst nil nil (cdr rr)))

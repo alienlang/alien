@@ -154,7 +154,7 @@
 
 ;; Lower `ret`: populate `d0..d7` and `x0..x7` (setting `[x28+216]`/`[x28+224]` for MV returns
 ;; or sharing a single framed epilogue when multiple single-GPR 0-FP returns exist), run profiler exit + epilogue, and emit `ret`.
-(def xa-be-a64-emit-ret (bid args air-fn ctx st)
+(def- xa-be-a64-emit-ret (bid args air-fn ctx st)
   (let* ((fr (at ctx 4))
          (loc-map (at ctx 2))
          (vmap (at ctx 3))
@@ -1045,7 +1045,7 @@
            (xa-be-a64-emit-cc-br (car res) bid tbref fbref next-bid air-fn ctx (cdr res))))))))
 
 ;; Emit an inline trap call on AArch64, setting up an x29/x30 frame first when the enclosing function is frameless.
-(def xa-be-a64-emit-trap-call (lbl fr st)
+(def- xa-be-a64-emit-trap-call (lbl fr st)
   (let ((st1 (if (xa-be-a64-fr-frameless-p fr)
                (->> st (xa-be-a64-emit (list 'stp-pre 29 30 31 -2)) (xa-be-a64-emit (list 'mov-rr 29 31)))
                st)))
@@ -1903,7 +1903,7 @@
 ;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
 ;; one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
 ;; state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
-(def xa-be-a64-try-rotate (insts i n air-fn ctx st)
+(def- xa-be-a64-try-rotate (insts i n air-fn ctx st)
   (let ((m (xa-air-rotl-match insts i n (xa-air-fn-valtbl air-fn))))
     (if (or (null m) (not (equal (xa-be-a64-use-cnt-get (at ctx 8) (nth 3 m)) 1))
             (not (equal (xa-be-a64-use-cnt-get (at ctx 8) (nth 4 m)) 1)))

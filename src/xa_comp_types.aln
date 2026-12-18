@@ -158,7 +158,7 @@
 ;; stays itself (never the bare scalar, which would drop its identity) when its representation class
 ;; (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
 ;; only when the class cannot.
-(def xa-typ-pred-refine-nt (c tgt)
+(def- xa-typ-pred-refine-nt (c tgt)
   (let ((cls (xa-nt-code-cls c)))
     (cond
       ((equal cls "o") c)
@@ -414,7 +414,7 @@
 
 ;; Checks whether `(quote __struct_<name>)` names a declared struct matching `hn`'s layout (`vec` vs raw f64/i64),
 ;; returning `(list st ftypes)` or `nil`.
-(def xa-typ-vec-struct-spec (hn args stypes)
+(def- xa-typ-vec-struct-spec (hn args stypes)
   (if (and (pairp args)
         (pairp (car args))
         (symbolp (car (car args)))
@@ -632,7 +632,7 @@
 
 ;; Type-inference call dispatcher handling internal parallel ops, shadowing locals, struct/ADT constructors,
 ;; `vec-ref`/`at`/`put`, and builtins.
-(def xa-typ-eval-call (hn0 args env kstk state)
+(def- xa-typ-eval-call (hn0 args env kstk state)
   (cond
     ((or (equal hn0 "__xa_par_vec") (equal hn0 "__xa_par_run"))
      (xa-typ-cont "vec" kstk state))
@@ -1480,7 +1480,7 @@
 
 ;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
-(def xa-typ-chk-bi-args (hn argc args idx env state)
+(def- xa-typ-chk-bi-args (hn argc args idx env state)
   (cond
     ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state))
     ((null args) t)
@@ -1559,7 +1559,7 @@
 
 ;; Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 ;; recursively checking arguments.
-(def xa-typ-chk-call (hn args expr env exp rem state)
+(def- xa-typ-chk-call (hn args expr env exp rem state)
   (let* ((_nt (xa-nt-chk-mono-call hn args expr env exp state))
          (ok1 (if (equal exp 0) t (xa-typ-chk-ret expr env exp state)))
          (ok2
@@ -2046,7 +2046,7 @@
 ;; Checks every written type argument of a parameterized nominal type against its declared parameter's
 ;; kind. `params` keeps declaration order with effect parameters marked by their `!` prefix; a `nil`
 ;; `params` (a builtin container, or a type whose header is not recorded) admits no effect argument at all.
-(def xa-gtyp-chk-targ-kinds (hs params args)
+(def- xa-gtyp-chk-targ-kinds (hs params args)
   (if (null args)
     t
     (let* ((p (if (pairp params) (car params) nil))
@@ -2061,7 +2061,7 @@
 
 ;; Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 ;; declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
-(def xa-gtyp-sym-type (low st0)
+(def- xa-gtyp-sym-type (low st0)
   (cond
     ((not (null (xa-nt-code-of-raw (sym low) st0))) (xa-nt-norm-code (sym low) st0))
     ((and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0)) (cat "struct:" low))
@@ -2680,7 +2680,7 @@
   (xa-gtyp-fmt-eval-n tp subst kstk 0))
 
 ;; Worker of `xa-gtyp-fmt-eval` threading visited-node budget `n`, truncating huge DAGs to `"..."` once `n > 256`.
-(def xa-gtyp-fmt-eval-n (tp subst kstk n)
+(def- xa-gtyp-fmt-eval-n (tp subst kstk n)
   (if (fx> n 256)
     (xa-gtyp-fmt-cont-n "..." subst kstk n)
     (let ((d (xa-gtyp-deref tp subst))
@@ -2776,7 +2776,7 @@
   (xa-gtyp-occurs-n uid stk subst 0 nil))
 
 ;; Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
-(def xa-gtyp-occurs-n (uid stk subst n seen)
+(def- xa-gtyp-occurs-n (uid stk subst n seen)
   (if (null stk)
     nil
     (let* ((t0 (car stk))

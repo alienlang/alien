@@ -33,7 +33,7 @@
       (xa-tr-params-env (cdr ps) (if (null nm) env (xa-avl-put nm ty env))))))
 
 ;; Binds every symbol of a `match` pattern as an unknown local so pattern binders shadow trait methods.
-(def xa-tr-pat-env (stk env)
+(def- xa-tr-pat-env (stk env)
   (if (null stk)
     env
     (let ((x (car stk))
@@ -708,7 +708,7 @@
 
 ;; Rewrites `let` / `let*` / `par-let` bindings, extending the inference environment as it goes. Inside a
 ;; specialization each binder's declared type is instantiated, so `((tmp a) x)` binds `tmp` at the concrete type.
-(def xa-tr-rw-bnds (bnds ienv benv seq tps ctx st acc)
+(def- xa-tr-rw-bnds (bnds ienv benv seq tps ctx st acc)
   (if (null (pairp bnds))
     (list (reverse acc) benv st)
     (let* ((b (car bnds))
@@ -994,7 +994,7 @@
         (t (xa-tr-ty-open-loop rem tpset))))))
 
 ;; Rewrites one call form, resolving trait methods and constrained generics by their argument types.
-(def xa-tr-rw-call (hn e env tps ctx st)
+(def- xa-tr-rw-call (hn e env tps ctx st)
   (let ((r (xa-trmp-rw-call-args hn (cdr e) env tps ctx st)))
     (cond
       ((xa-tr-env-has-p hn env) (list (cons (car e) (nth 0 r)) nil (nth 2 r)))
@@ -1011,7 +1011,7 @@
 
 ;; Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
 ;; return annotations are instantiated at the concrete types.
-(def xa-tr-rw-lambda (hd args env tps ctx st)
+(def- xa-tr-rw-lambda (hd args env tps ctx st)
   (let* ((lh (xa-parse-lambda-hdr args))
          (sub (xa-tr-sub-of tps))
          (lps (xa-tr-subst-plist (nth 0 lh) sub))
@@ -1051,7 +1051,7 @@
 
 ;; Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
 ;; binder in scope (declared type or positional type from `(values ...)`), taking the body's type.
-(def xa-tr-rw-bind (hd args e env tps ctx st)
+(def- xa-tr-rw-bind (hd args e env tps ctx st)
   (if (null (and (pairp args) (pairp (cdr args))))
     (list e nil st)
     (let* ((bnds (xa-tr-subst-plist (car args) (xa-tr-sub-of tps)))
@@ -1063,7 +1063,7 @@
 
 ;; Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 ;; associated-type projection it carries, and failing closed if an unresolved projection remains.
-(def xa-tr-rw-uniq (hd args env tps ctx st)
+(def- xa-tr-rw-uniq (hd args env tps ctx st)
   (if (xa-mty-marker-spec args)
     (xa-tr-rw-mty-marker hd args env tps ctx st)
     (xa-tr-rw-uniq-ann hd args env tps ctx st)))
@@ -1227,7 +1227,7 @@
     (t (error (cat "Type error: invalid trait constraint on type parameter " (cat nm (cat " of " fname)))))))
 
 ;; Collects the trait-constrained type parameters of one `def` header in declaration order.
-(def xa-tr-hdr-cparams (ps fname acc)
+(def- xa-tr-hdr-cparams (ps fname acc)
   (cond
     ((or (null (pairp ps)) (xa-trmp-kw-p (car ps))) (reverse acc))
     ((pairp (car ps))
@@ -1288,7 +1288,7 @@
 ;; which every specialization must re-declare for its own `!e` capability spec to parse. A method template of a
 ;; parameterized impl is always recorded as a template, even when the impl constrains none of its type
 ;; parameters, so one worklist monomorphizes constrained and unconstrained blanket impls alike.
-(def xa-tr-add-sig (f ctx)
+(def- xa-tr-add-sig (f ctx)
   (let* ((hdr (nth 1 f))
          (hi (xa-parse-fn-hdr hdr "Function error"))
          (fname (nth 0 hi))
@@ -1454,7 +1454,7 @@
 ;; Rewrites a definition's signature and body: parameter refinements, the return refinement `rpred` and the leading
 ;; contract clauses (both seeing `result` at the declared return type `rty`), then the body. Returns
 ;; `(params return-predicate body state)`.
-(def xa-tr-rw-sig-body (ps body env rty rpred tps ctx st)
+(def- xa-tr-rw-sig-body (ps body env rty rpred tps ctx st)
   (let* ((pr (xa-tr-rw-prefs ps env tps ctx st nil))
          (renv (xa-avl-put "result" rty env))
          (rr (if (null rpred) (list nil nil (nth 1 pr)) (xa-tr-rw-expr rpred renv tps ctx (nth 1 pr))))
@@ -2471,7 +2471,7 @@
         (xa-fe-scan-loop rem (xa-fe-scan-expr (xa-ffi-push-any args nil) f1))))))
 
 ;; Fused single-pass dispatcher combining internal-op checks, `--pure` bans, module nesting checks, and pass-need flags.
-(def xa-fe-scan-form-b (hd hn args istop rem flags)
+(def- xa-fe-scan-form-b (hd hn args istop rem flags)
   (cond
     ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
      (let ((f1 (xa-fe-flag-set flags 1 (and (equal (fxand flags 1) 0) (xa-nvl-has-vec args)))))

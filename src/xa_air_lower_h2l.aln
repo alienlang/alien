@@ -1080,7 +1080,7 @@
 ;; stays inside the window `xa-air-verify-mod` checks even when the value still carries a disjoint static kind
 ;; fact. A union member guard reaches exactly that: `(or f64 str)` tests the `f64` subtag on a value the
 ;; compiler already knows is a string. Non-variable operands carry no facts and pass through unchanged.
-(def xa-air-h2l-refine-tag5 (x-op st)
+(def- xa-air-h2l-refine-tag5 (x-op st)
   (if (not (eq (xa-air-v-op-tag x-op) 'var))
     (cons x-op st)
     (let ((rr (xa-air-h2l-emit-fresh "val" "h.refine"
@@ -1391,7 +1391,7 @@
 
 ;; Lower general fixnum floored division or modulo using signed `l.sdiv`/`l.srem` with branchless
 ;; sign-mismatch floor adjustment.
-(def xa-air-h2l-emit-floored-divmod-body (is-div wa-op wb-op a-const b-const dst-opt attrs st)
+(def- xa-air-h2l-emit-floored-divmod-body (is-div wa-op wb-op a-const b-const dst-opt attrs st)
   (let* ((aur (if (not (null a-const))
                 (cons (list 'imm-i (cdr a-const)) st)
                 (let ((r (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st)))

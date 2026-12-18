@@ -44,7 +44,7 @@
 
 ;; Emit a syscall-free switch preserving AAPCS64/Alien callee-saves and updating both x28 and TPIDR_EL0.
 ;; Validate before touching either stack or TC; restore d8..d15 with paired loads.
-(def xa-acr-a64-switch-ir ()
+(def- xa-acr-a64-switch-ir ()
   (xa-std-parse-lisp "(lbl \"rt_acr_a64_ctx_switch\") (lbl \"rt_acr_ctx_switch\") (cbz 0 \"rt_acr_a64_ctx_switch.fail\") (cbz 1 \"rt_acr_a64_ctx_switch.fail\") (cbz 2 \"rt_acr_a64_ctx_switch.fail\") (orr-r 9 0 2) (tst-bm 9 0 2) (bcond \"ne\" \"rt_acr_a64_ctx_switch.fail\") (mov-rr 9 31) (orr-r 9 9 1) (tst-bm 9 0 3) (bcond \"ne\" \"rt_acr_a64_ctx_switch.fail\") (stp-pre 29 30 31 -20) (stp-off 19 20 31 2) (stp-off 21 22 31 4) (stp-off 23 24 31 6) (stp-off 25 26 31 8) (stp-off 27 31 31 10) (stp-d-off 8 9 31 12) (stp-d-off 10 11 31 14) (stp-d-off 12 13 31 16) (stp-d-off 14 15 31 18) (mov-rr 9 31) (str-x 9 0 0) (mov-rr 28 2) (msr-tpidr 28) (mov-rr 31 1) (ldp-d-off 8 9 31 12) (ldp-d-off 10 11 31 14) (ldp-d-off 12 13 31 16) (ldp-d-off 14 15 31 18) (ldr-x 27 31 80) (ldp-off 25 26 31 8) (ldp-off 23 24 31 6) (ldp-off 21 22 31 4) (ldp-off 19 20 31 2) (ldp-post 29 30 31 20) (ret) (lbl \"rt_acr_a64_ctx_switch.fail\") (movz 0 125 0) (movz 8 94 0) (svc 0) (b \"rt_acr_a64_ctx_switch.fail\")"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_trampoline, which extracts (entry_fn, arg0)
@@ -58,7 +58,7 @@
 ;; returning 0 on invalid inputs. On valid inputs, synthesizes a 160-byte 16B-aligned frame seeding
 ;; x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn, x20=arg0, x21/x22=7, x26=[tc_ptr+24], x27=[tc_ptr+16],
 ;; x29=0, and d8..d15=0, returning init_sp in x0.
-(def xa-acr-a64-init-frame-ir ()
+(def- xa-acr-a64-init-frame-ir ()
   (xa-std-parse-lisp "(lbl \"rt_acr_a64_ctx_init_frame\") (cbz 0 \"rt_acr_a64_ctx_init_frame.bad\") (tst-bm 0 0 3) (bcond \"ne\" \"rt_acr_a64_ctx_init_frame.bad\") (cbz 1 \"rt_acr_a64_ctx_init_frame.bad\") (cbz 3 \"rt_acr_a64_ctx_init_frame.bad\") (tst-bm 3 0 2) (bcond \"ne\" \"rt_acr_a64_ctx_init_frame.bad\") (sub-i 9 0 160) (adr-lbl 10 \"rt_acr_a64_ctx_trampoline\") (stp-off 31 10 9 0) (stp-off 1 2 9 2) (movz 10 7 0) (stp-off 10 10 9 4) (stp-off 31 31 9 6) (ldr-x 11 3 24) (stp-off 31 11 9 8) (ldr-x 12 3 16) (stp-off 12 31 9 10) (stp-off 31 31 9 12) (stp-off 31 31 9 14) (stp-off 31 31 9 16) (stp-off 31 31 9 18) (mov-rr 0 9) (ret) (lbl \"rt_acr_a64_ctx_init_frame.bad\") (movz 0 0 0) (ret)"))
 
 ;; Emit forward AArch64 assembler IR for rt_acr_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=hp, x3=hl),
@@ -66,7 +66,7 @@
 ;; 16B aligned) and entry_fn (non-null), fail-stopping with exit_group(125) on invalid inputs.
 ;; Synthesizes a 160-byte 16B-aligned frame seeding x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn,
 ;; x20=0, x21/x22=7, x26=hl, x27=hp, x29=0, and d8..d15=0, returning init_sp in x0.
-(def xa-acr-a64-rt-init-frame-ir ()
+(def- xa-acr-a64-rt-init-frame-ir ()
   (xa-std-parse-lisp "(lbl \"rt_acr_ctx_init_frame\") (cbz 0 \"rt_acr_ctx_init_frame.fail\") (tst-bm 0 0 3) (bcond \"ne\" \"rt_acr_ctx_init_frame.fail\") (cbz 1 \"rt_acr_ctx_init_frame.fail\") (sub-i 9 0 160) (adr-lbl 10 \"rt_acr_a64_ctx_trampoline\") (stp-off 31 10 9 0) (stp-off 1 31 9 2) (movz 10 7 0) (stp-off 10 10 9 4) (stp-off 31 31 9 6) (stp-off 31 3 9 8) (stp-off 2 31 9 10) (stp-off 31 31 9 12) (stp-off 31 31 9 14) (stp-off 31 31 9 16) (stp-off 31 31 9 18) (mov-rr 0 9) (ret) (lbl \"rt_acr_ctx_init_frame.fail\") (movz 0 125 0) (movz 8 94 0) (svc 0) (b \"rt_acr_ctx_init_frame.fail\")"))
 
 ;; Emit forward AArch64 assembler IR for the rt_acr_poll fast path.
