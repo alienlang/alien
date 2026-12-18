@@ -610,7 +610,7 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
 
 - **Setup & ports:** build a `DevHostCfg` from `dev-host-default-cfg`, register in-memory assets with `dev-host-add-asset` (a startup `VerifiedAsset` manifest, MIME types from `dev-mime-for-path`), and start it with `dev-host-ws-start` on port `0` or a fixed port.
   - Pass `0` or a positive port: like the other ACR listeners, a negative port binds all interfaces.
-- **HTTP & headers:** serves `GET` and `HEAD` with ETag and `304`, rejects non-loopback `Host` headers (`dev-host-valid-host-p`), and optionally adds `wasm-unsafe-eval` to CSP and COOP/COEP headers.
+- **HTTP & headers:** serves `GET` and `HEAD` with RFC 9110 entity-tag validation (`dev-host-add-asset` requires quoted `ETag` syntax) and conditional requests (`If-Match` uses strong comparison and can return `412`; `If-None-Match` uses weak comparison and can return `304`), rejects non-loopback `Host` headers (`dev-host-valid-host-p`), and optionally adds `wasm-unsafe-eval` to CSP and COOP/COEP headers.
 - **Reload & SSE:** accepts RFC 6455 reload clients on `/__alien_dev/ws` from a loopback Origin allowlist.
   - Push reloads with `dev-reload-notify` on the `dev-host-ws-hub` PID, stream events to a TCP client with `dev-host-send-sse`, and stop with `dev-host-ws-stop`. The [WS and dev-host suite](../tests/web/ws_devhost_test.aln) runs these paths over live sockets.
 
