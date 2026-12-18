@@ -1,0 +1,507 @@
+;;; lib/crypto_stream.aln -- Constant-Time AES-256-CBC, CT PKCS#7, Encrypt-then-MAC,
+;;;                          and O(1)-Live-State Streaming SHA-256 / HMAC-SHA256 / AES-256-CBC
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, opt-in so binaries
+;;; that do not import `crypto_stream` incur zero code-size overhead (`0 B` hello-world bloat).
+;;;
+;;; Security guidance:
+;;;   - Prefer authenticated encryption (`aes256-cbc-hmac-sha256-seal` / `-open`, or AEAD in
+;;;     `lib/crypto_safe.aln`) over raw unauthenticated CBC (`aes256-cbc-{encrypt,decrypt}-*`).
+;;;   - CBC IV contract: every encryption (`aes256-cbc-encrypt-{raw,pkcs7}`,
+;;;     `aes256-cbc-hmac-sha256-seal`, `aes256-cbc-enc-init`) MUST use a fresh, unpredictable
+;;;     16-byte IV per message (e.g. `csprng-bytes 16` from `lib/crypto_secret.aln`).
+;;;     Authenticating the IV in Encrypt-then-MAC does not replace IV unpredictability;
+;;;     reused or predictable IVs enable chosen-plaintext attacks.
+;;;   - `pkcs7-pad-len-ct` scans the entire final 16-byte block with masked bitwise arithmetic
+;;;     (zero secret branches, zero secret memory indices; audited by `alien-ir-verify --ct-check`).
+;;;     `pkcs7-unpad-ct` validates padding via `pkcs7-pad-len-ct` and slices via `strbuf` (never
+;;;     calling 1-byte `sub` interning), then branches on validity and allocates the unpadded
+;;;     plaintext length. Because returning unpadded plaintext necessarily reveals validity and
+;;;     length, callers MUST verify a MAC over the ciphertext BEFORE decrypting/unpadding
+;;;     (Encrypt-then-MAC) to prevent padding oracles.
+;;;   - When streaming untrusted ciphertexts through `Aes256CbcDecStream`, verify an Encrypt-then-MAC
+;;;     tag over the full ciphertext stream (e.g. with `HmacSha256Stream`) before acting on any
+;;;     decrypted plaintext.
+;;;   - Per-operation size ceilings (fail-closed `Result::Err` before bulk work, never trapping):
+;;;     * `pkcs7-pad` / `aes256-cbc-encrypt-pkcs7`: plaintext <= 256 MiB - 1 B, output <= 256 MiB.
+;;;     * `pkcs7-unpad-ct` / `aes256-cbc-encrypt-raw` / `aes256-cbc-decrypt-{raw,pkcs7}`: input <= 256 MiB, output <= 256 MiB.
+;;;       (`pkcs7-pad-len-ct` inspects only the final 16-byte block in O(1) and has no 256 MiB ceiling.)
+;;;     * `aes256-cbc-hmac-sha256-seal` / `-open`: plaintext <= 256 MiB - 33 B, wire `ct || tag32` <= 256 MiB
+;;;       (`ad` is streamed via `HmacSha256Stream` in <= 256 MiB spans; the framed HMAC input
+;;;       `u64be(len(ad)) || ad || iv || ct` is bounded by the 2^56 - 64 B HMAC stream limit, and non-full
+;;;       aligned spans are transiently sliced up to 256 MiB via `ct-slice`).
+;;;     * `aes256-cbc-{enc,dec}-update`: chunk <= 256 MiB and emitted output <= 256 MiB per call,
+;;;       regardless of buffered/held bytes (total stream length across calls is unlimited).
+;;;     * `sha256-stream-update` / `hmac-sha256-stream-update`: accepts arbitrarily large chunks by
+;;;       internally compressing in <= 256 MiB spans (`sha256-compress-span`), failing closed past
+;;;       2^56 B total for SHA-256 and 2^56 - 64 B total message bytes for HMAC-SHA256.
+;;;   - All stream structs hold O(1) persistent live state (transient per-update allocations are
+;;;     proportional to the chunk size; total live heap stays bounded across arbitrary streams).
+;;;     Stream structs are immutable snapshots: use only the latest snapshot and drop prior
+;;;     snapshots after completion (`final` omits key/IV/buffer from the completed snapshot; prior
+;;;     snapshots are not zeroed in place).
+
+(module crypto_stream
+  (import result :as res)
+  (import crypto :as c)
+  (export pkcs7-pad pkcs7-pad-len-ct pkcs7-unpad-ct
+          aes256-cbc-encrypt-raw aes256-cbc-decrypt-raw
+          aes256-cbc-encrypt-pkcs7 aes256-cbc-decrypt-pkcs7
+          aes256-cbc-hmac-sha256-seal aes256-cbc-hmac-sha256-open
+          Sha256Stream sha256stream-total-bytes
+          sha256-stream-init sha256-stream-update sha256-stream-final
+          HmacSha256Stream hmacsha256stream-total-bytes
+          hmac-sha256-stream-init hmac-sha256-stream-update hmac-sha256-stream-final
+          Aes256CbcEncStream aes256cbcencstream-done
+          aes256-cbc-enc-init aes256-cbc-enc-update aes256-cbc-enc-final
+          Aes256CbcDecStream aes256cbcdecstream-done
+          aes256-cbc-dec-init aes256-cbc-dec-update aes256-cbc-dec-final)
+
+  ;; Maximum bytes accepted per single builtin CBC/SHA-256-compress call or single !strbuf output (256 MiB).
+  (def- max-chunk-bytes () -> i64 268435456)
+
+  ;; Maximum total bytes accepted by Sha256Stream (2^56 B = 64 PiB, matching bytes-sha256-from-midstate).
+  (def- max-sha256-bytes () -> i64 72057594037927936)
+
+  ;; Immutable O(1)-state SHA-256 streaming state: 32-byte midstate, < 64-byte tail, and total byte count.
+  (struct Sha256Stream (mid str) (buf str) (total-bytes i64))
+
+  ;; Immutable O(1)-state HMAC-SHA256 streaming state: inner SHA-256 stream and 32-byte outer midstate.
+  (struct HmacSha256Stream (inner Sha256Stream) (outer-mid str))
+
+  ;; Immutable O(1)-state AES-256-CBC PKCS#7 encrypting stream state (buffers 0..15 bytes between calls).
+  (struct Aes256CbcEncStream (key str) (iv str) (buf str) (done bool))
+
+  ;; Immutable O(1)-state AES-256-CBC PKCS#7 decrypting stream state (holds 0..31 trailing bytes until final).
+  (struct Aes256CbcDecStream (key str) (iv str) (hold str) (done bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Constant-time / 256-MiB-safe byte slicing & concatenation helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy s[off..off+n) via exact-capacity !strbuf so 1-byte slices never hit secret-indexed rt_d_byte_strs interning.
+  (def- ct-slice ((s str) (off i64) (n i64)) -> str
+    (if (fx<= n 0) "" (strbuf-to-str (strbuf-push-slice! (strbuf-new n) s off (fx+ off n)))))
+
+  ;; Concatenate a and b via exact-capacity !strbuf (supports up to 256 MiB; avoids 64 MiB `cat` limit).
+  (def- ct-cat2 ((a str) (b str)) -> str
+    (let ((la (len a)) (lb (len b)))
+      (cond
+        ((fx= la 0) b)
+        ((fx= lb 0) a)
+        (t (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ la lb)) a) b))))))
+
+  ;; Append b[off..off+n) onto a in one exact-capacity !strbuf (zero 1-byte `sub` interning, single copy).
+  (def- ct-cat-slice ((a str) (b str) (off i64) (n i64)) -> str
+    (let ((la (len a)))
+      (cond
+        ((fx<= n 0) a)
+        ((fx= la 0) (ct-slice b off n))
+        (t (strbuf-to-str (strbuf-push-slice! (strbuf-push-str! (strbuf-new (fx+ la n)) a) b off (fx+ off n)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constant-time PKCS#7 padding & unpadding (RFC 5652 Section 6.3, 16-byte blocks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append k copies of byte b to sb.
+  (def- push-repeat ((sb !strbuf) (b i64) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-repeat (strbuf-push-byte! sb b) b (fx- k 1))))
+
+  ;; Apply RFC 5652 PKCS#7 padding (16-byte block size) to data in O(n) single pass; fails closed past 256 MiB.
+  (def pkcs7-pad ((data str)) -> (res/Result str str)
+    (let* ((n (len data))
+           (p (fx- 16 (fxand n 15))))
+      (if (fx> n (fx- (max-chunk-bytes) p))
+        (res/Err "crypto_stream: PKCS#7 padded output exceeds 256 MiB")
+        (let (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ n p)) data)))
+          (res/Ok (strbuf-to-str (push-repeat sb p p)))))))
+
+  ;; Scan all 16 bytes of padded[base..base+16) unconditionally, ORing masked XOR mismatches with pad.
+  (def- pkcs7-scan-ct ((padded str) (base i64) (pad i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i 16)
+      acc
+      (let* ((in-pad (fxshr (fx- (fx- 15 i) pad) 60))
+             (diff (fxxor (byte padded (fx+ base i)) pad)))
+        (pkcs7-scan-ct padded base pad (fx+ i 1) (fxor acc (fxand in-pad diff))))))
+
+  ;; Constant-time PKCS#7 padding length validator: returns 1..16 if valid, -1 if invalid (public length only).
+  (def pkcs7-pad-len-ct ((padded str)) -> i64
+    (let ((n (len padded)))
+      (if (or (fx< n 16) (not (fx= (fxand n 15) 0)))
+        -1
+        (let* ((base (fx- n 16))
+               (pad (byte padded (fx- n 1)))
+               (range-bad (fxshr (fxor (fx- pad 1) (fx- 16 pad)) 60))
+               (mismatch (pkcs7-scan-ct padded base pad 0 0))
+               (diff-bad (fxshr (fx- 0 mismatch) 60))
+               (bad (fxor range-bad diff-bad)))
+          (fxor bad (fxand (fxxor bad -1) pad))))))
+
+  ;; Validate 16-byte PKCS#7 padding via constant-time `pkcs7-pad-len-ct`, then slice unpadded bytes via !strbuf.
+  ;; Enforces input <= 256 MiB before bulk work; branching on validity and allocating output length is unavoidable
+  ;; here, so callers MUST verify a MAC first (Encrypt-then-MAC).
+  (def pkcs7-unpad-ct ((padded str)) -> (res/Result str str)
+    (if (fx> (len padded) (max-chunk-bytes))
+      (res/Err "crypto_stream: PKCS#7 input exceeds 256 MiB")
+      (let ((plen (pkcs7-pad-len-ct padded)))
+        (if (fx< plen 1)
+          (res/Err "crypto_stream: invalid PKCS#7 padding")
+          (res/Ok (ct-slice padded 0 (fx- (len padded) plen)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. AES-256-CBC one-shot helpers and safe Encrypt-then-MAC (CBC + HMAC-SHA256)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raw unpadded AES-256-CBC encryption (key=32 B, fresh unpredictable iv=16 B, len(blocks) % 16 == 0, <= 256 MiB).
+  (def aes256-cbc-encrypt-raw ((key str) (iv str) (blocks str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      ((not (fx= (fxand (len blocks) 15) 0)) (res/Err "crypto_stream: raw CBC input must be a multiple of 16 bytes"))
+      ((fx> (len blocks) (max-chunk-bytes))
+       (res/Err "crypto_stream: raw CBC input exceeds 256 MiB; use streaming Aes256CbcEncStream"))
+      ((fx= (len blocks) 0) (res/Ok ""))
+      (t (res/Ok (bytes-aes256-cbc-encrypt key iv blocks)))))
+
+  ;; Raw unpadded AES-256-CBC decryption (key=32 B, iv=16 B, len(blocks) % 16 == 0, <= 256 MiB; unauthenticated).
+  (def aes256-cbc-decrypt-raw ((key str) (iv str) (blocks str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      ((not (fx= (fxand (len blocks) 15) 0)) (res/Err "crypto_stream: raw CBC input must be a multiple of 16 bytes"))
+      ((fx> (len blocks) (max-chunk-bytes))
+       (res/Err "crypto_stream: raw CBC input exceeds 256 MiB; use streaming Aes256CbcDecStream"))
+      ((fx= (len blocks) 0) (res/Ok ""))
+      (t (res/Ok (bytes-aes256-cbc-decrypt key iv blocks)))))
+
+  ;; One-shot AES-256-CBC encryption with PKCS#7 padding (fresh unpredictable 16 B IV; <= 256 MiB - 1 B; unauthenticated).
+  (def aes256-cbc-encrypt-pkcs7 ((key str) (iv str) (plaintext str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (t
+       (match (pkcs7-pad plaintext)
+         ((res/Err e) (res/Err e))
+         ((res/Ok padded) (res/Ok (bytes-aes256-cbc-encrypt key iv padded)))))))
+
+  ;; One-shot AES-256-CBC decryption with PKCS#7 unpadding (<= 256 MiB; unauthenticated, verify MAC before calling).
+  (def aes256-cbc-decrypt-pkcs7 ((key str) (iv str) (ciphertext str)) -> (res/Result str str)
+    (if (fx< (len ciphertext) 16)
+      (res/Err "crypto_stream: PKCS#7 CBC ciphertext must be at least 16 bytes")
+      (match (aes256-cbc-decrypt-raw key iv ciphertext)
+        ((res/Err e) (res/Err e))
+        ((res/Ok padded) (pkcs7-unpad-ct padded)))))
+
+  ;; Encode non-negative 64-bit integer x as 8 big-endian bytes.
+  (def- u64-be ((x i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 8))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 56) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 48) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 40) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 32) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 8) 255))))
+      (strbuf-to-str (strbuf-push-byte! sb (fxand x 255)))))
+
+  ;; Compute canonical Encrypt-then-MAC tag HMAC-SHA256(mac-key, u64be(len(ad)) || ad || iv || ct) in O(1) live state.
+  (def- etm-tag ((mac-key str) (ad str) (iv str) (ct str)) -> (res/Result str str)
+    (match (hmac-sha256-stream-update (hmac-sha256-stream-init mac-key) (u64-be (len ad)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s1)
+       (match (hmac-sha256-stream-update s1 ad)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s2)
+          (match (hmac-sha256-stream-update s2 iv)
+            ((res/Err e) (res/Err e))
+            ((res/Ok s3)
+             (match (hmac-sha256-stream-update s3 ct)
+               ((res/Err e) (res/Err e))
+               ((res/Ok s4) (res/Ok (hmac-sha256-stream-final s4)))))))))))
+
+  ;; Authenticated Encrypt-then-MAC AES-256-CBC + PKCS#7 + HMAC-SHA256 (returns ct || tag32 <= 256 MiB).
+  ;; Requires independent 32-byte enc-key and mac-key and a fresh, unpredictable 16-byte IV per message.
+  (def aes256-cbc-hmac-sha256-seal ((enc-key str) (mac-key str) (iv str) (ad str) (plaintext str))
+    -> (res/Result str str)
+    (let* ((n (len plaintext))
+           (p (fx- 16 (fxand n 15))))
+      (cond
+        ((not (fx= (len enc-key) 32)) (res/Err "crypto_stream: AES-256 enc-key must be 32 bytes"))
+        ((not (fx= (len mac-key) 32)) (res/Err "crypto_stream: HMAC-SHA256 mac-key must be 32 bytes"))
+        ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+        ((fx> n (fx- (fx- (max-chunk-bytes) 32) p))
+         (res/Err "crypto_stream: sealed output exceeds 256 MiB; use streaming API"))
+        (t
+         (match (aes256-cbc-encrypt-pkcs7 enc-key iv plaintext)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ct)
+            (match (etm-tag mac-key ad iv ct)
+              ((res/Err e) (res/Err e))
+              ((res/Ok tag) (res/Ok (ct-cat2 ct tag))))))))))
+
+  ;; Authenticated Encrypt-then-MAC AES-256-CBC + HMAC-SHA256 open (wire ct||tag32 <= 256 MiB; verifies tag in CT first).
+  ;; Any tag mismatch or post-MAC decryption/padding failure collapses to one uniform authentication error.
+  (def aes256-cbc-hmac-sha256-open ((enc-key str) (mac-key str) (iv str) (ad str) (ct-with-tag str))
+    -> (res/Result str str)
+    (let ((n (len ct-with-tag)))
+      (cond
+        ((not (fx= (len enc-key) 32)) (res/Err "crypto_stream: AES-256 enc-key must be 32 bytes"))
+        ((not (fx= (len mac-key) 32)) (res/Err "crypto_stream: HMAC-SHA256 mac-key must be 32 bytes"))
+        ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+        ((fx> n (max-chunk-bytes))
+         (res/Err "crypto_stream: sealed input exceeds 256 MiB; use streaming API"))
+        ((or (fx< n 48) (not (fx= (fxand (fx- n 32) 15) 0)))
+         (res/Err "crypto_stream: authentication failed"))
+        (t
+         (let* ((ct-len (fx- n 32))
+                (ct (ct-slice ct-with-tag 0 ct-len))
+                (tag (ct-slice ct-with-tag ct-len 32)))
+           (match (etm-tag mac-key ad iv ct)
+             ((res/Err e) (res/Err e))
+             ((res/Ok expected)
+              (if (not (c/ct-eq tag expected))
+                (res/Err "crypto_stream: authentication failed")
+                (match (aes256-cbc-decrypt-pkcs7 enc-key iv ct)
+                  ((res/Ok pt) (res/Ok pt))
+                  ((res/Err _e) (res/Err "crypto_stream: authentication failed")))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. O(1)-Live-State Streaming SHA-256 & Streaming HMAC-SHA256 (SHA-NI / ARMv8 SHA2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Standard FIPS 180-4 SHA-256 initial hash values H0..H7 packed as 8 little-endian u32 words (32 B).
+  (def- sha256-iv-bytes () -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! sb 1779033703))
+           ((sb !strbuf) (strbuf-push-u32! sb 3144134277))
+           ((sb !strbuf) (strbuf-push-u32! sb 1013904242))
+           ((sb !strbuf) (strbuf-push-u32! sb 2773480762))
+           ((sb !strbuf) (strbuf-push-u32! sb 1359893119))
+           ((sb !strbuf) (strbuf-push-u32! sb 2600822924))
+           ((sb !strbuf) (strbuf-push-u32! sb 528734635)))
+      (strbuf-to-str (strbuf-push-u32! sb 1541459225))))
+
+  ;; Compress aligned 64-byte slices of chunk[pos..end) into mid in <= 256 MiB hardware-accelerated steps.
+  (def- sha256-compress-span ((mid str) (chunk str) (pos i64) (end i64)) -> str
+    (if (fx>= pos end)
+      mid
+      (let* ((rem (fx- end pos))
+             (cap (max-chunk-bytes))
+             (take (if (fx> rem cap) cap rem))
+             (sl (if (and (fx= pos 0) (fx= take (len chunk))) chunk (ct-slice chunk pos take))))
+        (sha256-compress-span (bytes-sha256-compress mid sl) chunk (fx+ pos take) end))))
+
+  ;; Initialize an O(1)-live-state streaming SHA-256 state.
+  (def sha256-stream-init () -> Sha256Stream
+    (make-sha256stream (sha256-iv-bytes) "" 0))
+
+  ;; Absorb one chunk of any length into an immutable Sha256Stream (internally compresses in <= 256 MiB spans;
+  ;; O(1) persistent live state; fails closed past 2^56 bytes total).
+  (def sha256-stream-update ((st Sha256Stream) (chunk str)) -> (res/Result Sha256Stream str)
+    (let ((n (len chunk))
+          (tot (sha256stream-total-bytes st)))
+      (cond
+        ((fx= n 0) (res/Ok st))
+        ((fx> n (fx- (max-sha256-bytes) tot))
+         (res/Err "crypto_stream: SHA-256 stream length limit exceeded"))
+        (t
+         (let* ((mid (sha256stream-mid st))
+                (buf (sha256stream-buf st))
+                (bl (len buf))
+                (ntot (fx+ tot n)))
+           (cond
+             ((fx< (fx+ bl n) 64)
+              (res/Ok (make-sha256stream mid (ct-cat2 buf chunk) ntot)))
+             ((fx= bl 0)
+              (let* ((full-end (fxand n -64))
+                     (mid1 (sha256-compress-span mid chunk 0 full-end))
+                     (tail (ct-slice chunk full-end (fx- n full-end))))
+                (res/Ok (make-sha256stream mid1 tail ntot))))
+             (t
+              (let* ((need (fx- 64 bl))
+                     (mid1 (bytes-sha256-compress mid (ct-cat-slice buf chunk 0 need)))
+                     (rem (fx- n need))
+                     (full-rem (fxand rem -64))
+                     (mid2 (if (fx> full-rem 0)
+                             (sha256-compress-span mid1 chunk need (fx+ need full-rem))
+                             mid1))
+                     (tail-off (fx+ need full-rem))
+                     (tail (ct-slice chunk tail-off (fx- n tail-off))))
+                (res/Ok (make-sha256stream mid2 tail ntot))))))))))
+
+  ;; Finalize a Sha256Stream snapshot into its 32-byte digest without mutating st.
+  (def sha256-stream-final ((st Sha256Stream)) -> str
+    (let* ((buf (sha256stream-buf st))
+           (pfx (fx- (sha256stream-total-bytes st) (len buf))))
+      (bytes-sha256-from-midstate (sha256stream-mid st) "" buf pfx 32)))
+
+  ;; Return the number of message bytes absorbed by HmacSha256Stream st (excluding the 64-byte ipad block).
+  (def hmacsha256stream-total-bytes ((st HmacSha256Stream)) -> i64
+    (fx- (sha256stream-total-bytes (hmacsha256stream-inner st)) 64))
+
+  ;; Initialize an O(1)-live-state streaming HMAC-SHA256 state for any key length.
+  (def hmac-sha256-stream-init ((key str)) -> HmacSha256Stream
+    (let ((st64 (bytes-hmac-sha256-init key)))
+      (make-hmacsha256stream (make-sha256stream (ct-slice st64 0 32) "" 64) (ct-slice st64 32 32))))
+
+  ;; Absorb one message chunk of any length into an immutable HmacSha256Stream (internally compresses in
+  ;; <= 256 MiB spans; O(1) persistent live state; fails closed past 2^56 - 64 bytes total).
+  (def hmac-sha256-stream-update ((st HmacSha256Stream) (chunk str)) -> (res/Result HmacSha256Stream str)
+    (match (sha256-stream-update (hmacsha256stream-inner st) chunk)
+      ((res/Err e) (res/Err e))
+      ((res/Ok inner1) (res/Ok (make-hmacsha256stream inner1 (hmacsha256stream-outer-mid st))))))
+
+  ;; Finalize an HmacSha256Stream snapshot into its 32-byte RFC 2104 MAC without mutating st.
+  (def hmac-sha256-stream-final ((st HmacSha256Stream)) -> str
+    (let ((inner-digest (sha256-stream-final (hmacsha256stream-inner st))))
+      (bytes-sha256-from-midstate (hmacsha256stream-outer-mid st) "" inner-digest 64 32)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. O(1)-Live-State Streaming AES-256-CBC (PKCS#7 encrypt & decrypt)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encrypt aligned span data[pos..end) (0 < end - pos <= 256 MiB), returning (cons next-iv ciphertext).
+  (def- cbc-enc-span ((key str) (iv str) (data str) (pos i64) (end i64)) -> (pair str str)
+    (let* ((span-len (fx- end pos))
+           (sl (if (and (fx= pos 0) (fx= end (len data))) data (ct-slice data pos span-len)))
+           (ct (bytes-aes256-cbc-encrypt key iv sl))
+           (cl (len ct)))
+      (cons (ct-slice ct (fx- cl 16) 16) ct)))
+
+  ;; Decrypt aligned span data[pos..end) (0 < end - pos <= 256 MiB), returning (cons next-iv plaintext).
+  (def- cbc-dec-span ((key str) (iv str) (data str) (pos i64) (end i64)) -> (pair str str)
+    (let* ((span-len (fx- end pos))
+           (sl (if (and (fx= pos 0) (fx= end (len data))) data (ct-slice data pos span-len)))
+           (pt (bytes-aes256-cbc-decrypt key iv sl))
+           (sl-len (len sl)))
+      (cons (ct-slice sl (fx- sl-len 16) 16) pt)))
+
+  ;; Initialize an O(1)-live-state streaming AES-256-CBC PKCS#7 encrypting state (key=32 B, fresh unpredictable iv=16 B).
+  (def aes256-cbc-enc-init ((key str) (iv str)) -> (res/Result Aes256CbcEncStream str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (t (res/Ok (make-aes256cbcencstream key iv "" nil)))))
+
+  ;; Encrypt one plaintext chunk (O(1) persistent live state; chunk <= 256 MiB and output <= 256 MiB per update).
+  (def aes256-cbc-enc-update ((st Aes256CbcEncStream) (chunk str))
+    -> (res/Result (pair Aes256CbcEncStream str) str)
+    (if (aes256cbcencstream-done st)
+      (res/Err "crypto_stream: CBC encrypt stream already finalized")
+      (let ((n (len chunk)))
+        (cond
+          ((fx= n 0) (res/Ok (cons st "")))
+          ((fx> n (max-chunk-bytes))
+           (res/Err "crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks"))
+          (t
+           (let* ((key (aes256cbcencstream-key st))
+                  (iv (aes256cbcencstream-iv st))
+                  (buf (aes256cbcencstream-buf st))
+                  (bl (len buf))
+                  (total-emit (fxand (fx+ bl n) -16)))
+             (cond
+               ((fx> total-emit (max-chunk-bytes))
+                (res/Err "crypto_stream: CBC update output exceeds 256 MiB; pass smaller chunks"))
+               ((fx< (fx+ bl n) 16)
+                (res/Ok (cons (make-aes256cbcencstream key iv (ct-cat2 buf chunk) nil) "")))
+               ((fx= bl 0)
+                (let* ((pr (cbc-enc-span key iv chunk 0 total-emit))
+                       (tail (ct-slice chunk total-emit (fx- n total-emit))))
+                  (res/Ok (cons (make-aes256cbcencstream key (car pr) tail nil) (cdr pr)))))
+               (t
+                (let* ((need (fx- 16 bl))
+                       (ct0 (bytes-aes256-cbc-encrypt key iv (ct-cat-slice buf chunk 0 need)))
+                       (rem (fx- n need))
+                       (full-rem (fxand rem -16))
+                       (tail-off (fx+ need full-rem))
+                       (tail (ct-slice chunk tail-off (fx- n tail-off))))
+                  (if (fx> full-rem 0)
+                    (let ((pr (cbc-enc-span key ct0 chunk need tail-off)))
+                      (res/Ok (cons (make-aes256cbcencstream key (car pr) tail nil) (ct-cat2 ct0 (cdr pr)))))
+                    (res/Ok (cons (make-aes256cbcencstream key ct0 tail nil) ct0))))))))))))
+
+  ;; Finalize an AES-256-CBC encrypt stream by PKCS#7-padding the tail; omits key/IV from completed state.
+  (def aes256-cbc-enc-final ((st Aes256CbcEncStream)) -> (res/Result (pair Aes256CbcEncStream str) str)
+    (if (aes256cbcencstream-done st)
+      (res/Err "crypto_stream: CBC encrypt stream already finalized")
+      (match (pkcs7-pad (aes256cbcencstream-buf st))
+        ((res/Err e) (res/Err e))
+        ((res/Ok padded)
+         (let* ((ct-last (bytes-aes256-cbc-encrypt (aes256cbcencstream-key st) (aes256cbcencstream-iv st) padded))
+                (done-st (make-aes256cbcencstream "" "" "" t)))
+           (res/Ok (cons done-st ct-last)))))))
+
+  ;; Initialize an O(1)-live-state streaming AES-256-CBC PKCS#7 decrypting state (verify MAC before acting on output).
+  (def aes256-cbc-dec-init ((key str) (iv str)) -> (res/Result Aes256CbcDecStream str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      (t (res/Ok (make-aes256cbcdecstream key iv "" nil)))))
+
+  ;; Decrypt one ciphertext chunk (O(1) persistent live state; chunk <= 256 MiB and output <= 256 MiB per update;
+  ;; holds 0..31 trailing bytes until final).
+  (def aes256-cbc-dec-update ((st Aes256CbcDecStream) (chunk str))
+    -> (res/Result (pair Aes256CbcDecStream str) str)
+    (if (aes256cbcdecstream-done st)
+      (res/Err "crypto_stream: CBC decrypt stream already finalized")
+      (let ((n (len chunk)))
+        (cond
+          ((fx= n 0) (res/Ok (cons st "")))
+          ((fx> n (max-chunk-bytes))
+           (res/Err "crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks"))
+          (t
+           (let* ((key (aes256cbcdecstream-key st))
+                  (iv (aes256cbcdecstream-iv st))
+                  (hold (aes256cbcdecstream-hold st))
+                  (hl (len hold))
+                  (avail (fx+ hl n)))
+             (if (fx< avail 32)
+               (res/Ok (cons (make-aes256cbcdecstream key iv (ct-cat2 hold chunk) nil) ""))
+               (let ((emit-len (fxand (fx- avail 16) -16)))
+                 (cond
+                   ((fx> emit-len (max-chunk-bytes))
+                    (res/Err "crypto_stream: CBC update output exceeds 256 MiB; pass smaller chunks"))
+                   ((fx= hl 0)
+                    (let ((pr (cbc-dec-span key iv chunk 0 emit-len)))
+                      (res/Ok (cons (make-aes256cbcdecstream key (car pr) (ct-slice chunk emit-len (fx- n emit-len)) nil)
+                                    (cdr pr)))))
+                   ((fx= (fxand hl 15) 0)
+                    (let* ((pt0 (bytes-aes256-cbc-decrypt key iv hold))
+                           (rem-emit (fx- emit-len 16)))
+                      (if (fx> rem-emit 0)
+                        (let ((pr (cbc-dec-span key hold chunk 0 rem-emit)))
+                          (res/Ok (cons (make-aes256cbcdecstream key (car pr) (ct-slice chunk rem-emit (fx- n rem-emit)) nil)
+                                        (ct-cat2 pt0 (cdr pr)))))
+                        (res/Ok (cons (make-aes256cbcdecstream key hold chunk nil) pt0)))))
+                   (t
+                    (let* ((need (fx- 16 (fxand hl 15)))
+                           (bridge (ct-cat-slice hold chunk 0 need))
+                           (bl (len bridge))
+                           (rem-after (fx- n need)))
+                      (if (fx< rem-after 16)
+                        (let* ((c0 (ct-slice bridge 0 16))
+                               (pt0 (bytes-aes256-cbc-decrypt key iv c0))
+                               (nh (ct-cat-slice (ct-slice bridge 16 (fx- bl 16)) chunk need rem-after)))
+                          (res/Ok (cons (make-aes256cbcdecstream key c0 nh nil) pt0)))
+                        (let* ((pt0 (bytes-aes256-cbc-decrypt key iv bridge))
+                               (iv1 (ct-slice bridge (fx- bl 16) 16))
+                               (rem-emit (fx- emit-len bl))
+                               (hold-off (fx+ need rem-emit)))
+                          (if (fx> rem-emit 0)
+                            (let ((pr (cbc-dec-span key iv1 chunk need hold-off)))
+                              (res/Ok (cons (make-aes256cbcdecstream key (car pr) (ct-slice chunk hold-off (fx- n hold-off)) nil)
+                                            (ct-cat2 pt0 (cdr pr)))))
+                            (res/Ok (cons (make-aes256cbcdecstream key iv1 (ct-slice chunk need rem-after) nil) pt0))))))))))))))))
+
+  ;; Finalize an AES-256-CBC decrypt stream with constant-time PKCS#7 validation; omits key/IV from completed state.
+  (def aes256-cbc-dec-final ((st Aes256CbcDecStream)) -> (res/Result (pair Aes256CbcDecStream str) str)
+    (let ((hold (aes256cbcdecstream-hold st)))
+      (cond
+        ((aes256cbcdecstream-done st) (res/Err "crypto_stream: CBC decrypt stream already finalized"))
+        ((not (fx= (len hold) 16)) (res/Err "crypto_stream: truncated or non-block-aligned CBC stream"))
+        (t
+         (let ((last-blk (bytes-aes256-cbc-decrypt (aes256cbcdecstream-key st) (aes256cbcdecstream-iv st) hold)))
+           (match (pkcs7-unpad-ct last-blk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pt-last)
+              (res/Ok (cons (make-aes256cbcdecstream "" "" "" t) pt-last))))))))))
