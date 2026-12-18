@@ -1647,8 +1647,8 @@
     (let* ((ins (car xs)) (op (car ins))
            (b (if (or (fx= op 20) (and (fx= op 12) (fx= (nth 1 ins) 4))
                       (and (fx= op 142) (fx= (nth 1 ins) 5))
-                      (and (fx= op 4) (fx= (nth 1 ins) 11) (equal (nth 2 ins) 7))
-                      (and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 3 ins) 11)))
+                      (and (fx= op 4) (or (fx= (nth 1 ins) 11) (fx= (nth 1 ins) 0)) (equal (nth 2 ins) 7))
+                      (and (fx= op 3) (fx= (nth 1 ins) 5) (or (fx= (nth 3 ins) 11) (fx= (nth 3 ins) 0))))
                 (xa-inst-size ins 0) 0)))
       (xa-be-x64-gcd-os-bytes (cdr xs) (fx+ acc b)))))
 
@@ -1700,9 +1700,9 @@
       (21 'kill)
       (9 (if (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill 'read))
       ((4 15 16 70) (if (fx= (nth 1 ins) 11) 'kill 'none))
-      (163 (cond ((and (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'kill)
-                 ((or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read)
-                 (t 'none)))
+      ((163 27) (cond ((and (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'kill)
+                      ((or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read)
+                      (t 'none)))
       (1 (cond ((fx= (nth 2 ins) 11) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
       ((2 14 38 135 143 245 261)
        (cond ((fx= (nth 2 ins) 11) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
@@ -1711,7 +1711,7 @@
       ((17 71 79 92 259 343) (if (fx= (nth 2 ins) 11) 'read 'none))
       ((19 80 84 93 132 260 271 272) (if (fx= (nth 1 ins) 11) 'kill 'none))
       ((10 11 12 13 18 31 32 33 34 35 36 61 62 137 138 183 207 266 285 286) (if (fx= (nth 1 ins) 11) 'read 'none))
-      ((22 23 24 25 26 27 28 29 30 37 263 279 280 281 282 283) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
+      ((22 23 24 25 26 28 29 30 37 263 279 280 281 282 283) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
       ((140) (if (fx= (nth 2 ins) 11) 'read 'none))
       ((141) (if (fx= (nth 1 ins) 11) 'read 'none))
       (145 (cond ((fx= (nth 3 ins) 11) 'read) ((fx= (nth 2 ins) 11) 'kill) (t 'none)))
@@ -1746,34 +1746,73 @@
              (r11-killed (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m t))
              (t t))))))))
 
-;; Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+;; Insert every label in `lbls` into `m` as proven to kill `r11` on entry before any read or branch.
+(def- xa-be-x64-pn-mark-lbls (lbls m)
+  (if (null lbls) m (xa-be-x64-pn-mark-lbls (cdr lbls) (put m (car lbls) t))))
+
+;; Single O(N) pass: collect local labels `(0 L)` whose straight-line block unconditionally kills `r11` before any read
+;; or branch (fail-closed at any local jump/branch/read).
+(def- xa-be-x64-pn-lbl-kills (xs lbl-m cur-lbls kill-m)
+  (if (null xs)
+    kill-m
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0) (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m (cons (nth 1 ins) cur-lbls) kill-m))
+        ((null cur-lbls) (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m nil kill-m))
+        ((or (fx= op 5) (fx= op 6)) (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m nil kill-m))
+        ((or (fx= op 7) (fx= op 8))
+         (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m nil
+           (if (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m) (xa-be-x64-pn-mark-lbls cur-lbls kill-m) kill-m)))
+        (t
+         (let ((ef (xa-be-x64-r11-eff ins lbl-m)))
+           (cond
+             ((eq ef 'kill) (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m nil (xa-be-x64-pn-mark-lbls cur-lbls kill-m)))
+             ((eq ef 'none) (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m cur-lbls kill-m))
+             (t (xa-be-x64-pn-lbl-kills (cdr xs) lbl-m nil kill-m)))))))))
+
+;; True when the immediately following instruction `(car xs)` unconditionally overwrites `rax` (reg 0) without reading it.
+(def- xa-be-x64-next-kills-rax-p (xs)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (case op
+        ((4 15 16 70) (fx= (nth 1 ins) 0))
+        ((1 56 2 14 38 135 143 245 261 288) (and (fx= (nth 1 ins) 0) (not (fx= (nth 2 ins) 0))))
+        ((27 163) (and (fx= (nth 1 ins) 0) (fx= (nth 2 ins) 0)))
+        (else nil)))))
+
+;; Straight-line proof that `r11` is dead at the start of `xs`, consulting `no-lbl-r11` and per-label `lbl-kill-m`;
 ;; known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
-(def- xa-be-x64-r11-dead-after-p (xs lbl-m no-lbl-r11 fuel)
+(def- xa-be-x64-r11-dead-after-p (xs lbl-m no-lbl-r11 lbl-kill-m fuel)
   (cond
     ((null xs) no-lbl-r11)
     ((fx<= fuel 0) nil)
     (t
      (let* ((ins (car xs)) (op (car ins)))
        (cond
-         ((fx= op 0) no-lbl-r11)
+         ((fx= op 0) (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 1 ins)))))
          ((or (fx= op 7) (fx= op 8))
-          (if (has lbl-m (nth 1 ins)) no-lbl-r11 (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m)))
+          (if (has lbl-m (nth 1 ins))
+            (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 1 ins))))
+            (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m)))
          ((or (fx= op 5) (fx= op 6))
-          (if (if (has lbl-m (nth 2 ins)) no-lbl-r11 (xa-be-x64-zero-arg-trap-p (nth 2 ins)))
-            (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 (fx- fuel 1))
+          (if (if (has lbl-m (nth 2 ins))
+                (or no-lbl-r11 (and (not (null lbl-kill-m)) (has lbl-kill-m (nth 2 ins))))
+                (xa-be-x64-zero-arg-trap-p (nth 2 ins)))
+            (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 lbl-kill-m (fx- fuel 1))
             nil))
          (t
           (let ((ef (xa-be-x64-r11-eff ins lbl-m)))
             (cond
               ((eq ef 'kill) t)
-              ((eq ef 'none) (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 (fx- fuel 1)))
+              ((eq ef 'none) (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 lbl-kill-m (fx- fuel 1)))
               (t nil)))))))))
 
-;; Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
-(def- xa-be-x64-emit-r11-nils (stores acc)
+;; Emit `(3 5 off reg)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
+(def- xa-be-x64-emit-reg-nils (reg stores acc)
   (if (null stores)
     acc
-    (xa-be-x64-emit-r11-nils (cdr stores) (cons (list 3 5 (nth 2 (car stores)) 11) acc))))
+    (xa-be-x64-emit-reg-nils reg (cdr stores) (cons (list 3 5 (nth 2 (car stores)) reg) acc))))
 
 ;; Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
 ;; On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
@@ -1789,19 +1828,25 @@
        (if (or (equal ins '(1 5 4)) (fx= op 20) (fx= op 18) (and (fx= op 12) (fx= (nth 1 ins) 4))) 1 2))
       (t 2))))
 
-;; Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
-(def- xa-be-x64-pack-nil-loop (xs min-k pro-st lbl-m no-lbl-r11 acc chg)
+;; Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 0 7)` + `(3 5 off 0)` when `rax` is killed
+;; immediately after, else `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
+(def- xa-be-x64-pack-nil-loop (xs min-k pro-st lbl-m no-lbl-r11 lbl-kill-m acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
     (let ((ins (car xs)))
       (if (xa-be-x64-nil-store-p ins)
         (let* ((run (xa-be-x64-take-nil-run xs nil 0))
                (rev-s (nth 0 run)) (cnt (nth 1 run)) (rest (nth 2 run)))
-          (if (and (fx>= cnt min-k)
-                   (or (fx= pro-st 1) (xa-be-x64-r11-dead-after-p rest lbl-m no-lbl-r11 32)))
-            (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 (xa-be-x64-emit-r11-nils (reverse rev-s) (cons '(4 11 7) acc)) t)
-            (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 (xa-append-fast rev-s acc) chg)))
-        (xa-be-x64-pack-nil-loop (cdr xs) min-k (xa-be-x64-pn-pro-state pro-st ins) lbl-m no-lbl-r11 (cons ins acc) chg)))))
+          (cond
+            ((and (fx>= cnt min-k) (xa-be-x64-next-kills-rax-p rest))
+             (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 lbl-kill-m
+               (xa-be-x64-emit-reg-nils 0 (reverse rev-s) (cons '(4 0 7) acc)) t))
+            ((and (fx>= cnt min-k)
+                  (or (fx= pro-st 1) (xa-be-x64-r11-dead-after-p rest lbl-m no-lbl-r11 lbl-kill-m 32)))
+             (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 lbl-kill-m
+               (xa-be-x64-emit-reg-nils 11 (reverse rev-s) (cons '(4 11 7) acc)) t))
+            (t (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 lbl-kill-m (xa-append-fast rev-s acc) chg))))
+        (xa-be-x64-pack-nil-loop (cdr xs) min-k (xa-be-x64-pn-pro-state pro-st ins) lbl-m no-lbl-r11 lbl-kill-m (cons ins acc) chg)))))
 
 ;; Zero-alloc precheck: true when `xs` has >= 2 consecutive `(142 5 off 7)` nil-slot stores.
 (def- xa-be-x64-has-nil-run2-p (xs) -> bool
@@ -1811,13 +1856,14 @@
      t)
     (t (xa-be-x64-has-nil-run2-p (cdr xs)))))
 
-;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
-;; whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %eax/%r11d` (5-6 B) + `mov %rax/%r11, off(%rbp)`
+;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
 (def xa-be-x64-pack-nil-runs (ir)
   (if (not (xa-be-x64-has-nil-run2-p ir)) ir
     (let* ((lbl-m (xa-be-x64-pn-def-lbls ir (map)))
            (no-lbl-r11 (not (xa-be-x64-any-lbl-reads-r11-p ir lbl-m t)))
-           (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 nil nil)))
+           (lbl-kill-m (if no-lbl-r11 nil (xa-be-x64-pn-lbl-kills ir lbl-m nil (map))))
+           (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 lbl-kill-m nil nil)))
       (if (null r) ir r))))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.

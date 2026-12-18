@@ -662,7 +662,7 @@
         (cons (car r0) (xa-air-v-check-unreach-otel-scopes blocks 0 (xa-air-v-nblks blocks) (car ores) blkidx fn-name (cdr ores)))))))
 
 ;; Orchestrates LIFO catch/arena stack verification and (when arena ops exist) arena lifetime kill checking.
-(def xa-air-v-check-regions-cfg (fn ordered-vars check-arena-p succs-m errs)
+(def- xa-air-v-check-regions-cfg (fn ordered-vars check-arena-p succs-m errs)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
          (blkidx (xa-air-fn-blkidx fn))

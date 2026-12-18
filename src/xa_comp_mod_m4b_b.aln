@@ -1331,7 +1331,7 @@
 ;; Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
 ;; pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
 ;; the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
-(def xa-compile-air-m4b-cmod-elf-plan (cmod0 prof chk) (!jit !fs-ro !try)
+(def- xa-compile-air-m4b-cmod-elf-plan (cmod0 prof chk) (!jit !fs-ro !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))

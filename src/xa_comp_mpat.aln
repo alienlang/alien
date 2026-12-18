@@ -526,7 +526,7 @@
            (xa-mpat-tt-rec-next nfr stbl gid rem)))))))
 
 ;; Runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
-(def xa-mpat-type-test (rt v stbl gid)
+(def- xa-mpat-type-test (rt v stbl gid)
   (xa-mpat-tt-eval rt v stbl gid nil))
 
 ;;; ---------------------------------------------------------------------------
