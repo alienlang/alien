@@ -354,8 +354,9 @@
 
 ;; Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
 ;; symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
-;; all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
-(def xa-be-a64-init-program-core (initlbl allowskip cmod rquos top-fn fn-lbl-map)
+;; all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs` (`qs-reset-p`
+;; clears `xa_qs_state` on entry so failed top-level init retries unpack static quotes cleanly).
+(def xa-be-a64-init-program-core (initlbl allowskip cmod rquos top-fn fn-lbl-map qs-reset-p)
   (let* ((qr (xa-be-a64-init-quotes-loop rquos 0 cmod nil))
          (nq0 (nth 0 qr))
          (cmod1 (nth 1 qr))
@@ -387,9 +388,15 @@
                 (xa-be-a64-emit '(movz 16 7 0))
                 (xa-be-a64-init-nil-slots-loop 0 nslots)
                 (xa-be-a64-save-raw-pairs 'x raw-sv)))
+         (st1b (if qs-reset-p
+                 (->> st1
+                   (xa-be-a64-emit '(adr-lbl 16 "xa_qs_state"))
+                   (xa-be-a64-emit '(movz 17 0 0))
+                   (xa-be-a64-emit '(stlr-x 17 16)))
+                 st1))
          (st2 (list (xa-rev-prepend (reverse quocode-rev)
-                      (xa-rev-prepend (reverse symbig-rev) (nth 0 st1)))
-                    nil (nth 2 st1)))
+                      (xa-rev-prepend (reverse symbig-rev) (nth 0 st1b)))
+                    nil (nth 2 st1b)))
          (split-xao (and allowskip (null sb-p) (not (equal initlbl "xa_init_program"))))
          (has-top (or (not (null (xa-cmod-xcmtops cmod1)))
                       (and (not (null fn-lbl-map)) (has fn-lbl-map top-fn))))

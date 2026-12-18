@@ -381,8 +381,9 @@
     (pop 5)
     (ret)))
 
-;; Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
-(def xa-obj-x64-init-program-ir-for (qmod0 rquos top-fn tc-r15-p)
+;; Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds;
+;; when `qs-reset-p` is true, clear `xa_qs_state` after the prologue so failed init retries unpack static quotes cleanly.
+(def xa-obj-x64-init-program-ir-for (qmod0 rquos top-fn tc-r15-p qs-reset-p)
   (let* ((initregs (if tc-r15-p (list 3 14) (list 3 14 15)))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
          (rq (xa-init-quotes-loop rquos ctx0 qmod0))
@@ -395,6 +396,7 @@
          (nslots (if (fx= (fxand nslots0 1) 0) (fx+ nslots0 1) nslots0))
          (buf (xa-asm nil (label "xa_init_program")))
          (buf (if tc-r15-p (xa-obj-x64-pro-r15 nslots buf) (xa-rt-pro-with nslots 0 buf)))
+         (buf (if qs-reset-p (xa-asm buf (mov-ri 0 0) (mov-ripr "xa_qs_state" 0)) buf))
          (buf (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx buf))
          (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
          (buf (xa-rev-prepend quocode buf))
@@ -409,7 +411,7 @@
 ;; Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
 (def xa-obj-x64-init-program-ir-opts (cmod top-fn tc-r15-p)
   (let ((qmod0 (xa-cmod-upd cmod :code nil :cold nil)))
-    (xa-obj-x64-init-program-ir-for qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn tc-r15-p)))
+    (xa-obj-x64-init-program-ir-for qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn tc-r15-p nil)))
 
 ;; Index all defined labels in normalized x86-64 IR into a map.
 (def xa-obj-x64-collect-defs (insts m)

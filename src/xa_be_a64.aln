@@ -2102,7 +2102,7 @@
 
 ;; Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
 (def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
-  (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map))
+  (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map nil))
 
 ;; Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
 (def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map)
@@ -2121,7 +2121,7 @@
          (ncells (at st1 10))
          (packed (bytes-concat (reverse (at st1 9))))
          (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-air-opt-sb-add-ps sq (map)) nil))
-         (ipr (xa-be-a64-init-program-core "xa_init_program" t qmod1 eager top-fn fn-lbl-map))
+         (ipr (xa-be-a64-init-program-core "xa_init_program" t qmod1 eager top-fn fn-lbl-map t))
          (mod1 (car ipr))
          (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))

@@ -1,0 +1,498 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/lib_lifecycle_reinit_test.aln -- Regression suite for `--lib` shutdown/re-init
+;;; global resets (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_ring`/`head`/`tail`) and standalone
+;;; `--lib` lazy static-quote DAG (`xa_qs_state`) reset across failed top-level init retries.
+;;;
+;;; Coverage:
+;;;   1. Pure-Alien ELF64 structural pin (`aarch64-linux`, `aarch64-linux-android`): verifies
+;;;      `xa_init_program` clears `xa_qs_state` via `adrp/add x16; movz x17, #0; stlr x17, [x16]`
+;;;      when static quotes are present and emits zero `xa_qs_state` stores when absent.
+;;;   2. Pure-Alien PE/COFF structural pin (`x86-64-pc-windows-msvc`): verifies `xa_init_program`
+;;;      clears `xa_qs_state` via `mov eax, 0; mov [rip+disp32], rax` targeting `.data + xa_qs_state`.
+;;;   3. Live x86-64 C-host matrix across `-O0`, `-O2`, `-O2 -g`:
+;;;      - multi-cycle `--lib-shared-rt` shutdown/re-init checking `(str t)`, `(eq t 't)`, `'vsym`,
+;;;        20K-allocation stress, `rt_val_t == 7`, and `64 x 64 KiB PROT_NONE` VA-hole perturbation;
+;;;      - multi-cycle `--lib-shared-rt` actor `(monitor (spawn ...))` shutdown/re-init checking
+;;;        `rt_mon_freelist == 0` and `PROT_NONE` VA-hole perturbation;
+;;;      - multi-cycle `--lib-shared-rt` `(future ...)`/`(force ...)` shutdown/re-init checking
+;;;        `rt_pool_fut_ring == 0`, `rt_pool_fut_head == 0`, `rt_pool_fut_tail == 0`, and `PROT_NONE`;
+;;;      - standalone `--lib` multi-attempt small-stack (256 KiB) stack-overflow init retry.
+;;;   4. Live AArch64 (`aarch64-linux-gnu-gcc` + `qemu-aarch64`) matrix across `-O0`, `-O2`, `-O2 -g`
+;;;      running the exact same shared-rt (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_*`) and
+;;;      standalone `--lib` static-quote init-retry (`xa_qs_state`) C hosts with explicit `[SKIP]`
+;;;      and `ALIEN_NO_SKIP=1` fail-closed enforcement.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one [PASS]/[FAIL] check and return the updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
+
+;; Emit an explicit [SKIP] line, or fail closed when ALIEN_NO_SKIP=1 is set.
+(def- skp ((msg str) (why str) (no-skip bool) (fail i64)) -> i64 !io
+  (if no-skip
+    (progn (print (cat "  [FAIL] " msg " (ALIEN_NO_SKIP=1): " why)) (fx+ fail 1))
+    (progn (print (cat "  [SKIP] " msg ": " why)) fail)))
+
+;; True when environment variable `ALIEN_NO_SKIP` is `"1"`.
+(def- no-skip-p () -> bool (!exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_NO_SKIP:-}\"") "")))
+    (and (fx= (at r 0) 0) (equal (at r 1) "1"))))
+
+;; Locate `qemu-aarch64` or `qemu-aarch64-static` in PATH or `$HOME/bin`.
+(def- find-qemu-a64 () -> str (!fs-ro !exec !try)
+  (let ((p0 (sh/which "qemu-aarch64")))
+    (if (stringp p0)
+      p0
+      (let ((p1 (sh/which "qemu-aarch64-static")))
+        (if (stringp p1)
+          p1
+          (let* ((hr (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${HOME:-}\"") ""))
+                 (hm (if (fx= (at hr 0) 0) (at hr 1) ""))
+                 (c0 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64") ""))
+                 (c1 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64-static") "")))
+            (cond
+              ((and (fx> (len c0) 0) (sh/exec-p c0)) c0)
+              ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+              (t ""))))))))
+
+;; Read unsigned little-endian integer of `k+1` bytes from `b` at `off`.
+(def- rd-le ((b str) (off i64) (k i64) (acc i64)) -> i64
+  (if (fx< k 0) acc (rd-le b off (fx- k 1) (fxor (fxshl acc 8) (byte b (fx+ off k))))))
+
+(def- u16 ((b str) (off i64)) -> i64 (rd-le b off 1 0))
+(def- u32 ((b str) (off i64)) -> i64 (rd-le b off 3 0))
+(def- u64 ((b str) (off i64)) -> i64 (rd-le b off 7 0))
+
+;; Read NUL-terminated C string from `b` at `off`, bounded by `lim`.
+(def- cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+
+(def- cstr ((b str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+
+;; Find ELF64 section header index matching `want-nm`, or -1.
+(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (shstr-o i64) (shstr-e i64) (want-nm str) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (nm (cstr b (fx+ shstr-o (u32 b h)) shstr-e)))
+      (if (equal nm want-nm) i (elf-find-sec b shoff shnum shstr-o shstr-e want-nm (fx+ i 1))))))
+
+;; Find ELF64 symbol value in `.symtab` matching `want-nm`, or -1.
+(def- elf-find-sym-val ((b str) (so i64) (es i64) (sto i64) (ste i64) (want-nm str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((e (fx+ so (fx* i es)))
+           (nm-o (u32 b e))
+           (nm (if (fx> nm-o 0) (cstr b (fx+ sto nm-o) ste) "")))
+      (if (equal nm want-nm) (u64 b (fx+ e 8)) (elf-find-sym-val b so es sto ste want-nm (fx+ i 1) n)))))
+
+;; Scan ELF64 `.rela.text` for `adrp x16; add x16; movz x17, #0; stlr x17, [x16]` targeting `.data + qs-val`.
+(def- elf-a64-has-qs-reset ((b str) (to i64) (ts i64) (ro i64) (res i64) (rn i64) (so i64) (ses i64) (di i64) (ip i64) (qs i64) (i i64)) -> bool
+  (if (fx>= i rn)
+    nil
+    (let* ((e (fx+ ro (fx* i res)))
+           (off (u64 b e))
+           (rinfo (u64 b (fx+ e 8)))
+           (add (u64 b (fx+ e 16)))
+           (si (fxshr rinfo 32))
+           (rty (fxand rinfo 4294967295))
+           (se (fx+ so (fx* si ses)))
+           (sshx (u16 b (fx+ se 6)))
+           (sval (u64 b (fx+ se 8))))
+      (if (and (fx>= off ip) (fx< off (fx+ ip 96)) (fx= rty 275) (fx= sshx di) (fx= (fx+ sval add) qs) (fx<= (fx+ off 16) ts))
+        (let* ((w0 (u32 b (fx+ to off)))
+               (w1 (u32 b (fx+ to (fx+ off 4))))
+               (w2 (u32 b (fx+ to (fx+ off 8))))
+               (w3 (u32 b (fx+ to (fx+ off 12)))))
+          (if (and (fx= (fxand w0 2667577375) 2415919120)
+                   (fx= (fxand w1 4290774015) 2432696848)
+                   (fx= w2 3531603985)
+                   (fx= w3 3365928465))
+            t
+            (elf-a64-has-qs-reset b to ts ro res rn so ses di ip qs (fx+ i 1))))
+        (elf-a64-has-qs-reset b to ts ro res rn so ses di ip qs (fx+ i 1))))))
+
+;; Inspect AArch64 ELF64 object for `xa_init_program` resetting `xa_qs_state` (returns `1` present, `0` absent, `-1` parse err).
+(def- inspect-elf64-a64-qs-reset ((b str)) -> i64
+  (if (or (fx< (len b) 64) (not (fx= (byte b 0) 127)) (not (fx= (byte b 1) 69)))
+    -1
+    (let* ((shoff (u64 b 40)) (shnum (u16 b 60)) (shstr (u16 b 62))
+           (shstr-h (fx+ shoff (fx* shstr 64)))
+           (shstr-o (u64 b (fx+ shstr-h 24))) (shstr-e (fx+ shstr-o (u64 b (fx+ shstr-h 32))))
+           (ti (elf-find-sec b shoff shnum shstr-o shstr-e ".text" 0))
+           (di (elf-find-sec b shoff shnum shstr-o shstr-e ".data" 0))
+           (si (elf-find-sec b shoff shnum shstr-o shstr-e ".symtab" 0))
+           (ri (elf-find-sec b shoff shnum shstr-o shstr-e ".rela.text" 0)))
+      (if (or (fx< ti 0) (fx< di 0) (fx< si 0) (fx< ri 0))
+        -1
+        (let* ((th (fx+ shoff (fx* ti 64))) (to (u64 b (fx+ th 24))) (ts (u64 b (fx+ th 32)))
+               (sh (fx+ shoff (fx* si 64))) (so (u64 b (fx+ sh 24))) (ss (u64 b (fx+ sh 32)))
+               (li (u32 b (fx+ sh 40))) (ses (u64 b (fx+ sh 56)))
+               (sth (fx+ shoff (fx* li 64))) (sto (u64 b (fx+ sth 24))) (ste (fx+ sto (u64 b (fx+ sth 32))))
+               (rh (fx+ shoff (fx* ri 64))) (ro (u64 b (fx+ rh 24))) (rs (u64 b (fx+ rh 32))) (res (u64 b (fx+ rh 56)))
+               (nsym (/ ss ses))
+               (ip (elf-find-sym-val b so ses sto ste "xa_init_program" 0 nsym))
+               (qs (elf-find-sym-val b so ses sto ste "xa_qs_state" 0 nsym)))
+          (cond
+            ((fx< ip 0) -1)
+            ((fx< qs 0) 0)
+            ((elf-a64-has-qs-reset b to ts ro res (/ rs res) so ses di ip qs 0) 1)
+            (t 0)))))))
+
+;; Read COFF symbol name (inline 8B or string-table offset).
+(def- coff-sym-name ((b str) (off i64) (str-o i64) (blen i64)) -> str
+  (if (fx= (u32 b off) 0)
+    (cstr b (fx+ str-o (u32 b (fx+ off 4))) blen)
+    (cstr b off (fx+ off 8))))
+
+;; Scan COFF symbols for `want-nm`, returning `(vec val secnum)` or `(vec -1 -1)`.
+(def- coff-find-sym ((b str) (sym-o i64) (nsym i64) (str-o i64) (want-nm str) (i i64)) -> (vec i64)
+  (if (fx>= i nsym)
+    (vec -1 -1)
+    (let* ((off (fx+ sym-o (fx* i 18)))
+           (nm (coff-sym-name b off str-o (len b)))
+           (naux (byte b (fx+ off 17))))
+      (if (equal nm want-nm)
+        (vec (u32 b (fx+ off 8)) (u16 b (fx+ off 12)))
+        (coff-find-sym b sym-o nsym str-o want-nm (fx+ (fx+ i 1) naux))))))
+
+;; Scan COFF `.text` relocations for `mov eax, 0; mov [rip+disp32], rax` targeting `.data + qs-val`.
+(def- coff-has-qs-reset ((b str) (t-raw i64) (t-rel i64) (nrel i64) (sym-o i64) (dsec i64) (ip i64) (qs i64) (i i64)) -> bool
+  (if (fx>= i nrel)
+    nil
+    (let* ((e (fx+ t-rel (fx* i 10)))
+           (va (u32 b e))
+           (si (u32 b (fx+ e 4)))
+           (rty (u16 b (fx+ e 8)))
+           (s-sec (u16 b (fx+ (fx+ sym-o (fx* si 18)) 12)))
+           (s-val (u32 b (fx+ (fx+ sym-o (fx* si 18)) 8))))
+      (if (and (fx>= va (fx+ ip 8)) (fx< va (fx+ ip 64)) (fx= rty 4) (fx= s-sec dsec) (fx= (fx+ s-val (u32 b (fx+ t-raw va))) qs))
+        (let ((p (fx+ t-raw (fx- va 8))))
+          (if (and (fx= (byte b p) 184) (fx= (u32 b (fx+ p 1)) 0)
+                   (fx= (byte b (fx+ p 5)) 72) (fx= (byte b (fx+ p 6)) 137) (fx= (byte b (fx+ p 7)) 5))
+            t
+            (coff-has-qs-reset b t-raw t-rel nrel sym-o dsec ip qs (fx+ i 1))))
+        (coff-has-qs-reset b t-raw t-rel nrel sym-o dsec ip qs (fx+ i 1))))))
+
+;; Inspect Win64 PE/COFF `.obj` for `xa_init_program` zeroing `xa_qs_state` (`1` present, `0` absent, `-1` parse err).
+(def- inspect-coff-x64-qs-reset ((b str)) -> i64
+  (if (or (fx< (len b) 60) (not (fx= (u16 b 0) 34404)))
+    -1
+    (let* ((nsec (u16 b 2)) (sym-o (u32 b 8)) (nsym (u32 b 12)) (opt-sz (u16 b 16))
+           (str-o (fx+ sym-o (fx* nsym 18)))
+           (t-h (fx+ 20 opt-sz))
+           (t-raw (u32 b (fx+ t-h 20))) (t-rel (u32 b (fx+ t-h 24))) (t-nrel (u16 b (fx+ t-h 32)))
+           (ip-v (coff-find-sym b sym-o nsym str-o "xa_init_program" 0))
+           (qs-v (coff-find-sym b sym-o nsym str-o "xa_qs_state" 0)))
+      (cond
+        ((or (fx< nsec 3) (fx< (at ip-v 0) 0)) -1)
+        ((fx< (at qs-v 0) 0) 0)
+        ((coff-has-qs-reset b t-raw t-rel t-nrel sym-o (at qs-v 1) (at ip-v 0) (at qs-v 0) 0) 1)
+        (t 0)))))
+
+;; Shared-rt `rt_val_t` + large-alloc stress module source.
+(def- src-val-t () -> str
+  (cat "(def make-work ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc (let ((p (cons n (cons (fx+ n 1) nil)))) (make-work (fx- n 1) (fx+ acc (car p))))))\n"
+       "(def check-t ((k i64)) -> i64\n"
+       "  (let* ((w (make-work 20000 0))\n"
+       "         (s (str t))\n"
+       "         (v 'vsym_probe)\n"
+       "         (ok1 (if (equal s \"t\") 1 0))\n"
+       "         (ok2 (if (eq t 't) 2 0))\n"
+       "         (ok3 (if (eq v t) 0 4))\n"
+       "         (ok4 (if (equal (str v) \"vsym_probe\") 8 0))\n"
+       "         (ok5 (if (fx= w 200010000) 16 0)))\n"
+       "    (fx+ k (fx+ (fx+ ok1 ok2) (fx+ ok3 (fx+ ok4 ok5))))))\n"
+       "(export-c \"b1_check_t\" check-t ((k i64)) -> i64 :on-error -99)\n"))
+
+;; Shared-rt actor monitor (`rt_mon_freelist`) module source.
+(def- src-mon () -> str
+  (cat "(def run-mon () -> i64 (!actors)\n"
+       "  (let* ((me (self))\n"
+       "         (p (spawn (lambda () (let ((_ (recv-timeout 200))) (send me 'done))) nil))\n"
+       "         (_m (monitor p))\n"
+       "         (_s (send p 'go))\n"
+       "         (m1 (recv-timeout 2000))\n"
+       "         (m2 (recv-timeout 2000)))\n"
+       "    (if (and (pairp m1) (pairp m2)) 1 0)))\n"
+       "(export-c \"bm_run_mon\" run-mon () -> i64 :on-error -99)\n"))
+
+;; Shared-rt futures (`rt_pool_fut_ring`/`head`/`tail`) module source.
+(def- src-fut () -> str
+  (cat "(def run-fut ((x i64)) -> i64\n"
+       "  (let* ((f1 (future (fx+ x 10)))\n"
+       "         (f2 (future (fx+ x 20))))\n"
+       "    (fx+ (force f1) (force f2))))\n"
+       "(export-c \"bf_run_fut\" run-fut ((x i64)) -> i64 :on-error -99)\n"))
+
+;; Standalone `--lib` static-quote failed-init retry (`xa_qs_state`) module source.
+(def- src-qs-retry () -> str
+  (cat "(def blow ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (blow (fx- n 1)))))\n"
+       "(let ((q '(alpha beta gamma delta epsilon zeta 999999999999999999999999)))\n"
+       "  (fx+ (length q) (blow 8000)))\n"
+       "(def get-q () -> i64\n"
+       "  (let ((q '(alpha beta gamma delta epsilon zeta 999999999999999999999999)))\n"
+       "    (if (and (equal (str (car q)) \"alpha\")\n"
+       "             (equal (str (nth 5 q)) \"zeta\")\n"
+       "             (equal (str (nth 6 q)) \"999999999999999999999999\"))\n"
+       "      (length q)\n"
+       "      -1)))\n"
+       "(export-c \"b2_get_q\" get-q () -> i64 :on-error -99)\n"))
+
+;; Standalone `--lib` non-leaf control module without static quotes (has `xa_init_program`, no `xa_qs_state`).
+(def- src-no-qs () -> str
+  (cat "(def str-len ((x i64)) -> i64 (len (cat (str x) \"_ok\")))\n"
+       "(export-c \"nq_len\" str-len ((x i64)) -> i64 :on-error -99)\n"))
+
+;; C host for `rt_val_t` multi-cycle shutdown/re-init + `PROT_NONE` VA-hole perturbation.
+(def- host-val-t-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
+       "extern int64_t b1_alien_lib_init(void);\n"
+       "extern int64_t b1_alien_lib_thread_detach(void);\n"
+       "extern int64_t b1_alien_lib_shutdown(void);\n"
+       "extern int64_t b1_check_t(int64_t k);\n"
+       "extern int64_t rt_val_t;\n"
+       "int main(void) {\n"
+       "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+       "  for (int c = 0; c < 4; c++) {\n"
+       "    if (b1_alien_lib_init() != 0) { printf(\"init fail c=%d\\n\", c); return 1; }\n"
+       "    int64_t r = b1_check_t(c * 100);\n"
+       "    if (r != c * 100 + 31) { printf(\"val_t fail c=%d r=%lld\\n\", c, (long long)r); return 2; }\n"
+       "    if (b1_alien_lib_thread_detach() != 0) { printf(\"detach fail c=%d\\n\", c); return 3; }\n"
+       "    if (b1_alien_lib_shutdown() != 0) { printf(\"shut fail c=%d\\n\", c); return 4; }\n"
+       "    if (rt_val_t != 7) { printf(\"rt_val_t stale c=%d v=%lld\\n\", c, (long long)rt_val_t); return 5; }\n"
+       "    for (int j = 0; j < 64; j++)\n"
+       "      (void)mmap(NULL, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; C host for `rt_mon_freelist` multi-cycle shutdown/re-init + `PROT_NONE` VA-hole perturbation.
+(def- host-mon-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
+       "extern int64_t bm_alien_lib_init(void);\n"
+       "extern int64_t bm_alien_lib_thread_detach(void);\n"
+       "extern int64_t bm_alien_lib_shutdown(void);\n"
+       "extern int64_t bm_run_mon(void);\n"
+       "extern int64_t rt_mon_freelist;\n"
+       "int main(void) {\n"
+       "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+       "  for (int c = 0; c < 3; c++) {\n"
+       "    if (bm_alien_lib_init() != 0) { printf(\"init fail c=%d\\n\", c); return 1; }\n"
+       "    int64_t r = bm_run_mon();\n"
+       "    if (r != 1) { printf(\"mon fail c=%d r=%lld\\n\", c, (long long)r); return 2; }\n"
+       "    if (bm_alien_lib_thread_detach() != 0) { printf(\"detach fail c=%d\\n\", c); return 3; }\n"
+       "    if (bm_alien_lib_shutdown() != 0) { printf(\"shut fail c=%d\\n\", c); return 4; }\n"
+       "    if (rt_mon_freelist != 0) { printf(\"rt_mon_freelist stale c=%d\\n\", c); return 5; }\n"
+       "    for (int j = 0; j < 64; j++)\n"
+       "      (void)mmap(NULL, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; C host for `rt_pool_fut_ring`/`head`/`tail` multi-cycle shutdown/re-init + `PROT_NONE` perturbation.
+(def- host-fut-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
+       "extern int64_t bf_alien_lib_init(void);\n"
+       "extern int64_t bf_alien_lib_thread_detach(void);\n"
+       "extern int64_t bf_alien_lib_shutdown(void);\n"
+       "extern int64_t bf_run_fut(int64_t x);\n"
+       "extern int64_t rt_pool_fut_ring;\n"
+       "extern int64_t rt_pool_fut_head;\n"
+       "extern int64_t rt_pool_fut_tail;\n"
+       "int main(void) {\n"
+       "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+       "  for (int c = 0; c < 3; c++) {\n"
+       "    if (bf_alien_lib_init() != 0) { printf(\"init fail c=%d\\n\", c); return 1; }\n"
+       "    int64_t r = bf_run_fut(c + 1);\n"
+       "    if (r != 2 * (c + 1) + 30) { printf(\"fut fail c=%d r=%lld\\n\", c, (long long)r); return 2; }\n"
+       "    if (bf_alien_lib_thread_detach() != 0) { printf(\"detach fail c=%d\\n\", c); return 3; }\n"
+       "    if (bf_alien_lib_shutdown() != 0) { printf(\"shut fail c=%d\\n\", c); return 4; }\n"
+       "    if (rt_pool_fut_ring != 0 || rt_pool_fut_head != 0 || rt_pool_fut_tail != 0) {\n"
+       "      printf(\"fut globals stale c=%d r=%lld h=%lld t=%lld\\n\", c, (long long)rt_pool_fut_ring,\n"
+       "             (long long)rt_pool_fut_head, (long long)rt_pool_fut_tail);\n"
+       "      return 5;\n"
+       "    }\n"
+       "    for (int j = 0; j < 64; j++)\n"
+       "      (void)mmap(NULL, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; C host for standalone `--lib` multi-attempt small-stack stack-overflow init retry (`xa_qs_state`).
+(def- host-qs-retry-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n#include <sys/mman.h>\n"
+       "extern int64_t b2_alien_lib_init(void);\n"
+       "extern int64_t b2_alien_lib_thread_detach(void);\n"
+       "extern int64_t b2_alien_lib_shutdown(void);\n"
+       "extern int64_t b2_get_q(void);\n"
+       "static void *small_thr(void *arg) { *(int64_t *)arg = b2_alien_lib_init(); return NULL; }\n"
+       "int main(void) {\n"
+       "  setvbuf(stdout, NULL, _IONBF, 0);\n"
+       "  for (int a = 0; a < 2; a++) {\n"
+       "    pthread_t th; pthread_attr_t attr;\n"
+       "    pthread_attr_init(&attr); pthread_attr_setstacksize(&attr, 262144);\n"
+       "    int64_t rc = 99;\n"
+       "    pthread_create(&th, &attr, small_thr, &rc); pthread_join(th, NULL);\n"
+       "    pthread_attr_destroy(&attr);\n"
+       "    if (rc == 0) { printf(\"attempt=%d unexpectedly passed\\n\", a); return 2; }\n"
+       "    for (int j = 0; j < 64; j++)\n"
+       "      (void)mmap(NULL, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  }\n"
+       "  if (b2_alien_lib_init() != 0) { printf(\"retry init fail\\n\"); return 3; }\n"
+       "  int64_t r = b2_get_q();\n"
+       "  if (b2_alien_lib_thread_detach() != 0) return 4;\n"
+       "  if (b2_alien_lib_shutdown() != 0) return 5;\n"
+       "  if (r != 7) { printf(\"get_q=%lld\\n\", (long long)r); return 6; }\n"
+       "  return 0;\n}\n"))
+
+;; Run static ELF64 (AArch64 Linux & Android) and PE/COFF (Win64) `xa_qs_state` reset pins (fail-closed).
+(def- run-static-pins ((td str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((qs-f (cat td "/qs_retry.aln"))
+         (nq-f (cat td "/no_qs.aln"))
+         (_w0 (write-file qs-f (src-qs-retry)))
+         (_w1 (write-file nq-f (src-no-qs)))
+         (a64-l (cat td "/qs_a64_linux.o"))
+         (a64-a (cat td "/qs_a64_android.o"))
+         (a64-n (cat td "/no_qs_a64.o"))
+         (w64-o (cat td "/qs_win64.obj"))
+         (w64-n (cat td "/no_qs_win64.obj"))
+         (r1 (sh/exec-cmd (list "build/alien" "--lib" "--target" "aarch64-linux" "-O2" "--lib-prefix" "b2_" "--out-obj" a64-l "--file" qs-f) ""))
+         (f1 (chk (and (fx= (at r1 0) 0) (fx= (inspect-elf64-a64-qs-reset (read-file a64-l)) 1))
+               "aarch64-linux ELF64: xa_init_program clears xa_qs_state with stlr" (at r1 2) fail))
+         (r2 (sh/exec-cmd (list "build/alien" "--lib" "--target" "aarch64-linux-android" "-O2" "--lib-prefix" "b2_" "--out-obj" a64-a "--file" qs-f) ""))
+         (f2 (chk (and (fx= (at r2 0) 0) (fx= (inspect-elf64-a64-qs-reset (read-file a64-a)) 1))
+               "aarch64-linux-android ELF64: xa_init_program clears xa_qs_state with stlr" (at r2 2) f1))
+         (r3 (sh/exec-cmd (list "build/alien" "--lib" "--target" "aarch64-linux" "-O2" "--lib-prefix" "nq_" "--out-obj" a64-n "--file" nq-f) ""))
+         (f3 (chk (and (fx= (at r3 0) 0) (fx= (inspect-elf64-a64-qs-reset (read-file a64-n)) 0))
+               "aarch64-linux ELF64 control (no static quotes): zero xa_qs_state reset" (at r3 2) f2))
+         (r4 (sh/exec-cmd (list "build/alien" "--lib" "--target" "x86-64-pc-windows-msvc" "-O2" "--lib-prefix" "b2_" "--out-obj" w64-o "--file" qs-f) ""))
+         (f4 (chk (and (fx= (at r4 0) 0) (fx= (inspect-coff-x64-qs-reset (read-file w64-o)) 1))
+               "x86-64-pc-windows-msvc PE/COFF: xa_init_program zeroes xa_qs_state" (at r4 2) f3))
+         (r5 (sh/exec-cmd (list "build/alien" "--lib" "--target" "x86-64-pc-windows-msvc" "-O2" "--lib-prefix" "nq_" "--out-obj" w64-n "--file" nq-f) ""))
+         (f5 (chk (and (fx= (at r5 0) 0) (fx= (inspect-coff-x64-qs-reset (read-file w64-n)) 0))
+               "x86-64-pc-windows-msvc PE/COFF control (no static quotes): zero xa_qs_state reset" (at r5 2) f4)))
+    f5))
+
+;; Build + link + execute one `--lib-shared-rt` live case (fail-closed on every compile/link/exec step).
+(def- run-shared-live-one ((td str) (arch str) (tgt str) (cc str) (qemu str) (opt-args (list str)) (opt-lbl str) (name str) (pfx str) (aln-f str) (host-c str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base (cat td "/" arch "_" opt-lbl "_" name))
+         (mo (cat base ".o"))
+         (rto (cat base "_rt.o"))
+         (exe (cat base "_exe"))
+         (lbl (cat arch " " opt-lbl " --lib-shared-rt " name))
+         (c1 (sh/exec-cmd (append (list "build/alien" "--lib" "--lib-shared-rt" "--target" tgt)
+                            (append opt-args (list "--lib-prefix" pfx "--out-obj" mo "--file" aln-f))) "")))
+    (if (not (fx= (at c1 0) 0))
+      (chk nil (cat lbl " (module compile)") (at c1 2) fail)
+      (let ((c2 (sh/exec-cmd (list "build/alien" "--lib" "--emit-lib-rt" "--target" tgt "--rt-from" mo "--out-obj" rto) "")))
+        (if (not (fx= (at c2 0) 0))
+          (chk nil (cat lbl " (--emit-lib-rt)") (at c2 2) fail)
+          (let ((lk (sh/exec-cmd (list cc "-O2" host-c mo rto "-pthread" "-lm" "-o" exe) "")))
+            (if (not (fx= (at lk 0) 0))
+              (chk nil (cat lbl " (C link)") (at lk 2) fail)
+              (let ((run (sh/exec-cmd (if (fx> (len qemu) 0)
+                                        (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" \"$2\"" "_" qemu exe)
+                                        (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\"" "_" exe)) "")))
+                (chk (fx= (at run 0) 0) lbl (cat "rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)) fail)))))))))
+
+;; Build + link + execute one standalone `--lib` init-retry live case (fail-closed on every step).
+(def- run-standalone-retry-one ((td str) (arch str) (tgt str) (cc str) (qemu str) (opt-args (list str)) (opt-lbl str) (aln-f str) (host-c str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base (cat td "/" arch "_" opt-lbl "_qs_retry"))
+         (mo (cat base ".o"))
+         (exe (cat base "_exe"))
+         (lbl (cat arch " " opt-lbl " standalone --lib static-quote init-retry"))
+         (c1 (sh/exec-cmd (append (list "build/alien" "--lib" "--target" tgt)
+                            (append opt-args (list "--lib-prefix" "b2_" "--out-obj" mo "--file" aln-f))) "")))
+    (if (not (fx= (at c1 0) 0))
+      (chk nil (cat lbl " (compile)") (at c1 2) fail)
+      (let ((lk (sh/exec-cmd (list cc "-O2" host-c mo "-pthread" "-lm" "-o" exe) "")))
+        (if (not (fx= (at lk 0) 0))
+          (chk nil (cat lbl " (C link)") (at lk 2) fail)
+          (let ((run (sh/exec-cmd (if (fx> (len qemu) 0)
+                                    (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" \"$2\"" "_" qemu exe)
+                                    (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\"" "_" exe)) "")))
+            (chk (fx= (at run 0) 0) lbl (cat "rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)) fail)))))))
+
+;; Run all 4 live cases (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_*`, standalone `xa_qs_state`) across `-O0`, `-O2`, `-O2 -g`.
+(def- run-arch-matrix ((td str) (arch str) (tgt str) (cc str) (qemu str) (opts (list (list str))) (lbls (list str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (null opts)
+    fail
+    (let* ((oa (car opts))
+           (ol (car lbls)))
+      (->> fail
+        (run-shared-live-one td
+          arch
+          tgt
+          cc
+          qemu
+          oa
+          ol
+          "rt_val_t"
+          "b1_"
+          (cat td "/val_t.aln")
+          (cat td "/host_val_t.c"))
+        (run-shared-live-one td
+          arch
+          tgt
+          cc
+          qemu
+          oa
+          ol
+          "rt_mon_freelist"
+          "bm_"
+          (cat td "/mon.aln")
+          (cat td "/host_mon.c"))
+        (run-shared-live-one td
+          arch
+          tgt
+          cc
+          qemu
+          oa
+          ol
+          "rt_pool_fut_ring"
+          "bf_"
+          (cat td "/fut.aln")
+          (cat td "/host_fut.c"))
+        (run-standalone-retry-one td
+          arch
+          tgt
+          cc
+          qemu
+          oa
+          ol
+          (cat td "/qs_retry.aln")
+          (cat td "/host_qs_retry.c"))
+        (run-arch-matrix td arch tgt cc qemu (cdr opts) (cdr lbls))))))
+
+;; Entry point: write shared fixtures, run static pins, then live x86-64 and AArch64 matrices.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((_h (print "=== lib_lifecycle_reinit_test: --lib shutdown/re-init & init-retry verification ==="))
+         (td (sh/mktemp-dir "alien-lib-reinit"))
+         (no-skip (no-skip-p))
+         (_w1 (write-file (cat td "/val_t.aln") (src-val-t)))
+         (_w2 (write-file (cat td "/mon.aln") (src-mon)))
+         (_w3 (write-file (cat td "/fut.aln") (src-fut)))
+         (_w4 (write-file (cat td "/host_val_t.c") (host-val-t-c)))
+         (_w5 (write-file (cat td "/host_mon.c") (host-mon-c)))
+         (_w6 (write-file (cat td "/host_fut.c") (host-fut-c)))
+         (_w7 (write-file (cat td "/host_qs_retry.c") (host-qs-retry-c)))
+         (f1 (run-static-pins td 0))
+         (opts (list (list "-O0") (list "-O2") (list "-O2" "-g")))
+         (lbls (list "O0" "O2" "O2g"))
+         (cc (sh/which "cc"))
+         (f2 (if (stringp cc)
+               (run-arch-matrix td "x86-64" "x86-64-linux" cc "" opts lbls f1)
+               (skp "x86-64 live lifecycle/re-init matrix" "cc not found" no-skip f1)))
+         (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (qemu (find-qemu-a64))
+         (f3 (if (and (stringp a64-cc) (fx> (len qemu) 0))
+               (run-arch-matrix td "aarch64" "aarch64-linux" a64-cc qemu opts lbls f2)
+               (skp "aarch64 live lifecycle/re-init matrix" "aarch64-linux-gnu-gcc or qemu-aarch64 not found" no-skip f2)))
+         (_rm (sh/rm-rf td)))
+    (if (fx= f3 0)
+      (progn (print "=== lib_lifecycle_reinit_test: ALL PASSED ===") 0)
+      (progn (print (cat "=== lib_lifecycle_reinit_test: FAIL=" (str f3) " ===")) 1))))

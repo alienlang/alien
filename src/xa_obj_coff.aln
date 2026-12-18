@@ -684,7 +684,7 @@
              (qmod1 (at st1 0))
              (ncells (at st1 10))
              (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq (map)) nil))
-             (ipr (xa-obj-x64-init-program-ir-for qmod1 eager top-fn tc-r15-p))
+             (ipr (xa-obj-x64-init-program-ir-for qmod1 eager top-fn tc-r15-p t))
              (packed (bytes-concat (reverse (at st1 9))))
              (qsd (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells qmod1)))
         (list (car ipr) (xa-append-fast (cdr ipr) (xa-obj-coff-qs-routines-ir)) qsd)))))
