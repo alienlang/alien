@@ -7,7 +7,7 @@
 (module os_net_loopback
   (export
     ;; Constants
-    SINK-NET-LOOPBACK SINK-IPC-LOCAL LOOPBACK-MAX-QUEUE-BYTES
+    SINK-NET-LOOPBACK SINK-IPC-LOCAL LOOPBACK-MAX-QUEUE-BYTES LOOPBACK-MAX-QUEUE-EVENTS
     LB-CLASS-ADMISSION LB-CLASS-CTRL-ACK LB-CLASS-DATA LB-CLASS-TERMINAL LB-CLASS-DATA-FIN
     ;; Structs
     ProvFloor make-provfloor provfloor-p
@@ -55,8 +55,9 @@
   (def SINK-NET-LOOPBACK () -> i64 8)
   ;; Distinct local IPC sink bit (never substitutes for SINK-NET-LOOPBACK = 8).
   (def SINK-IPC-LOCAL () -> i64 4)
-  ;; Per-connection bounded in-memory loopback queue cap (64 KiB).
+  ;; Per-connection bounded in-memory loopback queue caps (64 KiB bytes, 256 events).
   (def LOOPBACK-MAX-QUEUE-BYTES () -> i64 65536)
+  (def LOOPBACK-MAX-QUEUE-EVENTS () -> i64 256)
   ;; Permit class 1: ADMISSION (SYN, SYN-ACK, accept readiness).
   (def LB-CLASS-ADMISSION () -> i64 1)
   ;; Permit class 2: CTRL-ACK (final 3-way handshake ACK, 0-payload ACK/window update).
@@ -86,16 +87,12 @@
     (queued-bytes i64) (events (list LoopbackEvent)) (aborted bool) (bind-key str))
 
   ;; Pure TCP-only loopback peer-domain binding registry and bounded queue table.
-  (struct LoopbackRegistry
-    (binds (list v6/LoopbackBindSpec))
-    (queues (map i64 LoopbackConnQueue))
+  (struct LoopbackRegistry (binds (list v6/LoopbackBindSpec)) (queues (map i64 LoopbackConnQueue))
     (active-bind-conns (map str i64)))
 
   ;; Result of one ordered dual-endpoint loopback publication transaction (Steps A..D).
-  (struct LoopbackPubResult
-    (ok bool) (code str) (state cs/NetBrokerState) (registry LoopbackRegistry)
-    (delivered (? LoopbackEvent))
-    (rec-lock-order (list i64)) (dom-lock-order (list i64)))
+  (struct LoopbackPubResult (ok bool) (code str) (state cs/NetBrokerState) (registry LoopbackRegistry)
+    (delivered (? LoopbackEvent)) (rec-lock-order (list i64)) (dom-lock-order (list i64)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Registry & Bounded Queue Operations
@@ -221,12 +218,13 @@
         ((not (valid-event-class-p (loopbackevent-event-class ev)))
          (lb-err "ERR_ARG: unclassified loopback event dropped fail-closed"))
         (t
-         (let ((qb (loopbackconnqueue-queued-bytes q)) (plen (len (loopbackevent-payload ev))))
+         (let ((qb (loopbackconnqueue-queued-bytes q)) (plen (len (loopbackevent-payload ev)))
+               (evs (loopbackconnqueue-events q)))
            (if (or (fx< qb 0) (fx> plen (LOOPBACK-MAX-QUEUE-BYTES))
-                   (fx> qb (fx- (LOOPBACK-MAX-QUEUE-BYTES) plen)))
-             (lb-err "ERR_LIMIT: loopback queue exceeds 64 KiB bound")
-             (let ((q2 (queue-with-state q (fx+ qb plen)
-                                         (append (loopbackconnqueue-events q) (list ev)) nil)))
+                   (fx> qb (fx- (LOOPBACK-MAX-QUEUE-BYTES) plen))
+                   (fx>= (length evs) (LOOPBACK-MAX-QUEUE-EVENTS)))
+             (lb-err "ERR_LIMIT: loopback queue exceeds 64 KiB or event bound")
+             (let ((q2 (queue-with-state q (fx+ qb plen) (append evs (list ev)) nil)))
                (res/Ok (make-loopbackregistry (loopbackregistry-binds reg)
                                               (put (loopbackregistry-queues reg) conn-id q2)
                                               (loopbackregistry-active-bind-conns reg))))))))))

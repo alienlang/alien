@@ -1306,6 +1306,98 @@
       (ck "E2: os_net_core_route os-net-dns-capped-expiry-ms saturates at FIXNUM_MAX and preserves cache hit"
           route-ok))))
 
+;; Enqueue n copies of ev onto conn-id, returning (reg-final . succeeded-count).
+(def- enq-loop-f ((reg lb/LoopbackRegistry) (cid i64) (ev lb/LoopbackEvent)
+                  (i i64) (n i64)) -> (pair lb/LoopbackRegistry i64)
+  (if (fx>= i n) (cons reg i)
+    (match (lb/loopback-enqueue reg cid ev)
+      ((res/Err _) (cons reg i))
+      ((res/Ok r2) (enq-loop-f r2 cid ev (fx+ i 1) n)))))
+
+;; Build a list of n copies of ev for pre-seeded overflow boundary verification.
+(def- mk-ev-list-f ((ev lb/LoopbackEvent) (n i64) (acc (list lb/LoopbackEvent))) -> (list lb/LoopbackEvent)
+  (if (fx<= n 0) acc (mk-ev-list-f ev (fx- n 1) (cons ev acc))))
+
+;; Group F: loopback event-count bound (0-byte/1-byte DoS seal) and live-listener overlap/handle uniqueness.
+(def- test-group-f-loopback-and-listener-seals () -> (list (pair str bool))
+  (let* ((bs (list (v6/make-loopbackbindspec 1 2 8080 8080 1 4 0)))
+         (reg0 (lb/loopback-registry-new bs))
+         (reg1 (res/ok-val (lb/loopback-open-queue reg0 1 1 2 10 20 1 1 1 1 8080)))
+         (fl (lb/make-provfloor 0 0 63 1))
+         (ev0 (lb/make-loopbackevent (lb/LB-CLASS-CTRL-ACK) 1 2 10 20 1 1 nil "" fl))
+         (ev1 (lb/make-loopbackevent (lb/LB-CLASS-DATA) 1 2 10 20 1 1 nil "x" fl))
+         (r-z (enq-loop-f reg1 1 ev0 0 300))
+         (z-257 (lb/loopback-enqueue (car r-z) 1 ev0))
+         (r-d (enq-loop-f reg1 1 ev1 0 300))
+         (d-257 (lb/loopback-enqueue (car r-d) 1 ev1))
+         ;; Publish 1 event from full 256-event queue to verify slot release allows 1 more enqueue.
+         (z32 (prof/os-net-zero-digest32))
+         (pol (prof/make-netpolicy 3 2 0 z32 z32 nil nil nil nil nil nil))
+         (st-ok (cs/make-netbrokerstate 1 1 1000 pol 0 "" nil 1 1 1 1
+                  (put (put (map) 1 (cs/make-netprincipal 1 1 1 t nil t nil nil 0 0 63 nil nil))
+                       2 (cs/make-netprincipal 1 2 1 t nil t nil nil 0 0 63 nil nil))
+                  (map) (map) (map) (map) (map) (map) (map) (map) 0 0 0 0 1 nil nil 0))
+         (p-one (lb/loopback-publish-event st-ok (car r-d) 1 1000 0 0 0 0 t t))
+         (d-refill (lb/loopback-enqueue (lb/loopbackpubresult-registry p-one) 1 ev1))
+         (d-over2 (if (res/ok-p d-refill) (lb/loopback-enqueue (res/ok-val d-refill) 1 ev1) d-refill))
+         ;; Pre-seeded 257-event queue also rejected (kills >= -> = mutant).
+         (q-257 (lb/make-loopbackconnqueue 9 1 2 10 20 1 1 1 0 (mk-ev-list-f ev0 257 nil) nil "1:2:8080:8080"))
+         (enq-257 (lb/loopback-enqueue (lb/make-loopbackregistry bs (put (map) 9 q-257) (map)) 9 ev0))
+         (lb-cap-ok (and (fx= (lb/LOOPBACK-MAX-QUEUE-EVENTS) 256)
+                         (fx= (cdr r-z) 256) (res/err-p z-257)
+                         (fx= (cdr r-d) 256) (res/err-p d-257)
+                         (lb/loopbackpubresult-ok p-one)
+                         (res/ok-p d-refill) (res/err-p d-over2) (res/err-p enq-257)))
+         ;; 2. Live-listener specific-then-wildcard overlap (IPv4/IPv6), multi-specific refcount,
+         ;;    family/port/domain isolation, duplicate active handle, and close cleanup.
+         (row3 (v6/make-listengrantspec 3 1 3 3 16 0 8080 8085 16 16 16 4096 4096))
+         (row4 (v6/make-listengrantspec 4 1 3 3 16 0 8080 8085 16 16 16 4096 4096))
+         (row1 (v6/make-listengrantspec 3 2 3 3 16 0 9000 9000 16 16 16 4096 4096))
+         (ext0 (v3/make-netbrokerv3ext 1 (map) (map) (map) (map) (map) nil (list row3 row4 row1) nil nil nil))
+         (m3 (res/ok-val (v3/v3-mint-listen-cap ext0 10 1 1 3 1 1 0 row3)))
+         (m4 (res/ok-val (v3/v3-mint-listen-cap (car m3) 11 1 1 4 1 1 0 row4)))
+         (m1 (res/ok-val (v3/v3-mint-listen-cap (car m4) 12 1 1 3 1 1 0 row1)))
+         (e0 (car m1)) (c3 (cdr m3)) (c4 (cdr m4)) (c1 (cdr m1))
+         ;; Register two distinct specific IPv4 listeners on (dom=3, fam=4, port=8080) -> both succeed!
+         (e1 (res/ok-val (v3/v3-register-live-listener e0 100 1 c3 4 "127.0.0.1" 8080 1 16)))
+         (e2 (res/ok-val (v3/v3-register-live-listener e1 101 1 c3 4 "192.168.1.2" 8080 2 16)))
+         ;; Specific-then-wildcard on same (dom=3, fam=4, port=8080) -> rejected!
+         (w4-rej1 (v3/v3-register-live-listener e2 102 1 c3 4 "0.0.0.0" 8080 1 16))
+         ;; Duplicate active handle 100 on another port 8081 -> rejected, handle 100 unchanged!
+         (dh-rej (v3/v3-register-live-listener e2 100 1 c3 4 "127.0.0.1" 8081 1 16))
+         (h100 (v3/v3-lookup-live-listener e2 100 1))
+         ;; Wildcard on different family (IPv6 :::8080), port (0.0.0.0:8081), and domain (dom=4 0.0.0.0:8080) -> allowed!
+         (w6-diff-fam (v3/v3-register-live-listener e2 103 1 c3 6 "::" 8080 1 16))
+         (w4-diff-port (v3/v3-register-live-listener e2 104 1 c3 4 "0.0.0.0" 8081 1 16))
+         (w4-diff-dom (v3/v3-register-live-listener e2 105 1 c4 4 "0.0.0.0" 8080 1 16))
+         ;; Close 1 of 2 specific IPv4 listeners -> pcnt drops 2->1, wildcard 0.0.0.0:8080 STILL rejected!
+         (e3 (v3/v3-close-live-listener e2 100))
+         (w4-rej2 (v3/v3-register-live-listener e3 106 1 c3 4 "0.0.0.0" 8080 1 16))
+         ;; Close 2nd specific IPv4 listener -> pcnt drops 1->0 (map empty!), wildcard 0.0.0.0:8080 NOW succeeds!
+         (e4 (v3/v3-close-live-listener e3 101))
+         (rc-clean (fx= (len (v3/netbrokerv3ext-row-listener-counts e4)) 0))
+         (w4-ok (v3/v3-register-live-listener e4 107 1 c3 4 "0.0.0.0" 8080 1 16))
+         ;; IPv6 specific-then-wildcard overlap (::1:8080 -> :::8080) -> rejected, then allowed after close!
+         (e6a (res/ok-val (v3/v3-register-live-listener e4 200 1 c3 6 "::1" 8080 1 16)))
+         (w6-rej (v3/v3-register-live-listener e6a 201 1 c3 6 "::" 8080 1 16))
+         (e6b (v3/v3-close-live-listener e6a 200))
+         (w6-ok (v3/v3-register-live-listener e6b 202 1 c3 6 "::" 8080 1 16))
+         ;; Single-port row quota (rmax=1) released cleanly on close so re-bind succeeds.
+         (q1a (res/ok-val (v3/v3-register-live-listener e4 300 1 c1 4 "127.0.0.1" 9000 1 16)))
+         (q1-full (v3/v3-register-live-listener q1a 301 1 c1 4 "192.168.1.2" 9000 2 16))
+         (q1b (v3/v3-close-live-listener q1a 300))
+         (q1-reopen (v3/v3-register-live-listener q1b 302 1 c1 4 "0.0.0.0" 9000 1 16))
+         (lsn-ok (and (res/err-p w4-rej1) (res/err-p dh-rej)
+                      (not (null h100)) (fx= (v3/livelistenerentry-bind-port h100) 8080)
+                      (res/ok-p w6-diff-fam) (res/ok-p w4-diff-port) (res/ok-p w4-diff-dom)
+                      (res/err-p w4-rej2) rc-clean (res/ok-p w4-ok)
+                      (res/err-p w6-rej) (res/ok-p w6-ok)
+                      (res/err-p q1-full) (res/ok-p q1-reopen))))
+    (list
+      (ck "F1: loopback-enqueue bounds 0-byte/1-byte/pre-seeded queues at LOOPBACK-MAX-QUEUE-EVENTS=256" lb-cap-ok)
+      (ck "F2: v3-register-live-listener seals specific-then-wildcard overlap (v4/v6), dup handle, and close refcounts"
+          lsn-ok))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1328,7 +1420,9 @@
                (section "Group D4: respawn power/fault races & active_ops==1 enable claim" (test-group-d-respawn-races))
                (section "Group D5: leaf-PermitLock power-xn, M6 revocation & initial-up" (test-group-d-power-xn))
                (section "Group D6: positive Path A/B resume & isolated V24/v3/ACT-LOST" (test-group-d-resume-paths))
-               (section "Group E: 61-bit timer saturation (core_ifc, core_route)" (test-group-e-timer-saturation))))
+               (section "Group E: 61-bit timer saturation (core_ifc, core_route)" (test-group-e-timer-saturation))
+               (section "Group F: loopback event-count bound & live-listener overlap seals"
+                        (test-group-f-loopback-and-listener-seals))))
          (total (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "OS_NET_V3_POLICY_CHECKS=" (str total) " FAILURES=" (str fails)))

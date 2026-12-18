@@ -105,26 +105,17 @@
 
   ;; True iff row is an exact certified member of policy listen-grants.
   (def- listen-row-certified-p ((rows (list v6/ListenGrantSpec)) (row v6/ListenGrantSpec)) -> bool
-    (cond ((null rows) nil)
-          ((listen-row-eq-p (car rows) row) t)
-          (t (listen-row-certified-p (cdr rows) row))))
-
+    (cond ((null rows) nil) ((listen-row-eq-p (car rows) row) t) (t (listen-row-certified-p (cdr rows) row))))
   ;; Derive exact zone-bounded cap_sinks for a ListenCap (ZONE-LOOPBACK -> 8, ZONE-LAN -> 16, both -> 24).
   (def v3-listen-cap-sinks ((zone-mask i64)) -> i64
-    (fxor (if (fx= (fxand zone-mask 1) 1) 8 0)
-          (if (fx= (fxand zone-mask 2) 2) 16 0)))
-
+    (fxor (if (fx= (fxand zone-mask 1) 1) 8 0) (if (fx= (fxand zone-mask 2) 2) 16 0)))
   ;; Build canonical atomic live-listener uniqueness key "(dom, family, bind_ip, port)".
   (def v3-listen-bind-key ((dom i64) (family i64) (bind-ip str) (port i64)) -> str
     (cat (str dom) ":" (str family) ":" bind-ip ":" (str port)))
-
   ;; Build canonical row-level listener quota key "(dom, listen_id)".
-  (def v3-listen-row-key ((dom i64) (listen-id i64)) -> str
-    (cat (str dom) ":" (str listen-id)))
-
+  (def v3-listen-row-key ((dom i64) (listen-id i64)) -> str (cat (str dom) ":" (str listen-id)))
   ;; Build canonical ZeroTtlClaims key "(op_id, hop_seq)" enforcing <= 1 active entry per hop.
-  (def v3-zero-ttl-key ((op-id i64) (hop-seq i64)) -> str
-    (cat (str op-id) ":" (str hop-seq)))
+  (def v3-zero-ttl-key ((op-id i64) (hop-seq i64)) -> str (cat (str op-id) ":" (str hop-seq)))
 
   ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
   (def- (v3-err a) ((msg str)) -> (res/Result a str)
@@ -227,6 +218,14 @@
     (accept-allowed-impl cap lsn anc-alive live-boot caller-dom caller-gen live-net-ep live-slot-ep
                          now-ms quarantined dom-untrusted peer-zone family-bit lo-dev conn-room))
 
+  ;; Build O(1) port-occupancy refcount key "p:<dom>:<family>:<port>" (disjoint from "<dom>:<lid>" row keys).
+  (def- v3-port-count-key ((dom i64) (fam i64) (port i64)) -> str
+    (cat "p:" (str dom) ":" (str fam) ":" (str port)))
+
+  ;; Decrement refcount key k in m, deleting k when its count drops to <= 0.
+  (def- dec-count-key ((m (map str i64)) (k str)) -> (map str i64)
+    (let ((c (get-or m k 0))) (if (fx<= c 1) (del m k) (put m k (fx- c 1)))))
+
   ;; Private non-acyclic worker for v3-register-live-listener (1 uncloned copy at -O2).
   (def- register-live-listener-impl ((ext NetBrokerV3Ext) (handle i64) (handle-gen i64) (cap ListenCap)
                                      (family i64) (bind-ip str) (bind-port i64) (bind-zone i64)
@@ -236,12 +235,13 @@
       (let* ((dom (listencap-owner-dom cap)) (lid (listencap-listen-id cap)) (row (listencap-row cap))
              (bkey (v3-listen-bind-key dom family bind-ip bind-port))
              (wkey (v3-listen-bind-key dom family (if (fx= family 6) "::" "0.0.0.0") bind-port))
-             (rkey (v3-listen-row-key dom lid))
-             (rcnt (get-or (netbrokerv3ext-row-listener-counts ext) rkey 0))
+             (rkey (v3-listen-row-key dom lid)) (pkey (v3-port-count-key dom family bind-port))
+             (bks (netbrokerv3ext-listener-bind-keys ext)) (rcs (netbrokerv3ext-row-listener-counts ext))
+             (rcnt (get-or rcs rkey 0)) (pcnt (get-or rcs pkey 0))
              (rmax (fx+ 1 (fx- (v6/listengrantspec-port-max row) (v6/listengrantspec-port-min row)))))
         (cond
-          ((or (has (netbrokerv3ext-listener-bind-keys ext) bkey)
-               (has (netbrokerv3ext-listener-bind-keys ext) wkey))
+          ((or (has (netbrokerv3ext-live-listeners ext) handle)
+               (has bks bkey) (has bks wkey) (and (equal bkey wkey) (fx> pcnt 0)))
            (v3-err "ERR_STATE: live listener bind key already active"))
           ((fx>= rcnt rmax) (v3-err "ERR_QUOTA: listener row quota exhausted"))
           (t
@@ -250,31 +250,31 @@
                           dom (listencap-owner-gen cap) family bind-ip bind-port bind-zone scheme t nil)))
              (res/Ok (v3-ext-with ext (netbrokerv3ext-next-listen-gen ext) (netbrokerv3ext-listen-caps ext)
                                   (put (netbrokerv3ext-live-listeners ext) handle entry)
-                                  (put (netbrokerv3ext-listener-bind-keys ext) bkey handle)
-                                  (put (netbrokerv3ext-row-listener-counts ext) rkey (fx+ rcnt 1))
+                                  (put bks bkey handle)
+                                  (put (put rcs rkey (fx+ rcnt 1)) pkey (fx+ pcnt 1))
                                   (netbrokerv3ext-zero-ttl-claims ext)))))))))
 
   ;; Register a live listener enforcing atomic uniqueness key (dom, family, bind_ip, port) and row quota,
-  ;; rejecting any wildcard/specific overlap on the same (dom, family, port).
+  ;; rejecting wildcard/specific overlaps on the same (dom, family, port) and duplicate active handles.
   (def v3-register-live-listener ((ext NetBrokerV3Ext) (handle i64) (handle-gen i64) (cap ListenCap)
                                   (family i64) (bind-ip str) (bind-port i64) (bind-zone i64)
                                   (scheme i64)) -> (res/Result NetBrokerV3Ext str)
     (register-live-listener-impl ext handle handle-gen cap family bind-ip bind-port bind-zone scheme))
 
-  ;; Close a live listener by handle, releasing its atomic uniqueness key and row quota.
+  ;; Close a live listener by handle, releasing its atomic uniqueness key, port count, and row quota.
   (def v3-close-live-listener ((ext NetBrokerV3Ext) (handle i64)) -> NetBrokerV3Ext
     (let ((e (get-or (netbrokerv3ext-live-listeners ext) handle nil)))
       (if (null e) ext
-        (let* ((bkey (v3-listen-bind-key (livelistenerentry-owner-dom e) (livelistenerentry-family e)
-                                         (livelistenerentry-bind-ip e) (livelistenerentry-bind-port e)))
-               (rkey (v3-listen-row-key (livelistenerentry-owner-dom e) (livelistenerentry-listen-id e)))
-               (rcnt (get-or (netbrokerv3ext-row-listener-counts ext) rkey 0))
-               (rc2 (if (fx<= rcnt 1) (del (netbrokerv3ext-row-listener-counts ext) rkey)
-                      (put (netbrokerv3ext-row-listener-counts ext) rkey (fx- rcnt 1)))))
+        (let* ((dom (livelistenerentry-owner-dom e)) (fam (livelistenerentry-family e))
+               (port (livelistenerentry-bind-port e))
+               (bkey (v3-listen-bind-key dom fam (livelistenerentry-bind-ip e) port))
+               (rkey (v3-listen-row-key dom (livelistenerentry-listen-id e)))
+               (rcs1 (dec-count-key (dec-count-key (netbrokerv3ext-row-listener-counts ext) rkey)
+                                    (v3-port-count-key dom fam port))))
           (v3-ext-with ext (netbrokerv3ext-next-listen-gen ext) (netbrokerv3ext-listen-caps ext)
                        (del (netbrokerv3ext-live-listeners ext) handle)
                        (del (netbrokerv3ext-listener-bind-keys ext) bkey)
-                       rc2 (netbrokerv3ext-zero-ttl-claims ext))))))
+                       rcs1 (netbrokerv3ext-zero-ttl-claims ext))))))
 
   ;; Private non-acyclic worker for v3-enqueue-accept-handle (1 uncloned copy at -O2).
   (def- enqueue-accept-impl ((ext NetBrokerV3Ext) (handle i64) (child-handle i64)
