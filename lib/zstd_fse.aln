@@ -14,14 +14,16 @@
   ;; A frame starts with no previous sequence tables unless a dictionary supplies them.
   (def no-fse () -> Fse (make-fse -1 (i64-vec-make 0 0)))
 
-  ;; Reads the low n bits at an already validated absolute bit address, with no over-read.
+  ;; Reads the low n bits at an absolute bit address within s[..end), failing closed to 0 on out-of-range inputs.
   (def bits-at ((s str) (end i64) (bit i64) (n i64)) -> i64
-    (if (fx= n 0) 0
+    (if (or (fx<= n 0) (fx> n 32) (fx< bit 0)) 0
       (let* ((p (fxshr bit 3)) (sh (fxand bit 7)) (count (fx+ sh n))
-             (word (cond ((fx> count 32) (fxor (bytes-u32-at s p) (fxshl (byte s (fx+ p 4)) 32)))
-                         ((fx<= (fx+ p 4) end) (bytes-u32-at s p))
-                         (t (b/le s p (fxshr (fx+ count 7) 3))))))
-        (fxand (fxshr word sh) (fx- (fxshl 1 n) 1)))))
+             (need (fxshr (fx+ count 7) 3)))
+        (if (or (fx> end (len s)) (fx> (fx+ p need) end)) 0
+          (let ((word (cond ((fx> count 32) (fxor (bytes-u32-at s p) (fxshl (byte s (fx+ p 4)) 32)))
+                            ((fx<= (fx+ p 4) end) (bytes-u32-at s p))
+                            (t (b/le s p need)))))
+            (fxand (fxshr word sh) (fx- (fxshl 1 n) 1)))))))
 
   ;; Identifies the high end marker of a reverse stream; -1 means invalid span or no valid marker.
   (def reverse-end ((s str) (p i64) (end i64)) -> i64

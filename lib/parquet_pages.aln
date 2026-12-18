@@ -142,7 +142,7 @@
     (bind ((q i64) (h i64)) (w/read-u32-var s p end)
       (let ((z (fxshr (fx+ (b/width mx) 7) 3)))
         (and (fx>= q 0) (fx= (fxand h 1) 0) (fx>= (fxshr h 1) n) (fx<= z (fx- end q))
-             (fx= (b/little-n s q z) mx)))))
+             (fx= (b/little-n-in s q z) mx)))))
 
   ;; Locates one V1 level section at p: kind 1 (RLE with a 4-byte length) or kind 2 (legacy BIT_PACKED). Returns
   ;; (kind start end), kind -1 when malformed, or kind 0 when the maximum level is zero.
@@ -433,11 +433,31 @@
            (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind raw size nv cv))))
         (t (values -1 0 0 0 0)))))
 
+  ;; Validates compressed page size and framing headers before fast-plain pre-allocation:
+  ;; Snappy checks exact header varint + 32x cap; ZSTD checks RFC 8878 magic + minimum 4 B per 128 KiB block;
+  ;; LZ4_RAW checks 255x cap.
+  (def- plain-comp-ok? ((s str) (q i64) (e i64) (size i64) (raw i64) (codec i64)) -> bool
+    (cond
+      ((fx= codec 1)
+       (bind ((np i64) (sn i64)) (w/read-u32-var s q e)
+         (and (fx>= np 0) (fx= sn raw) (fx<= raw (fx* 32 (fx- e np))))))
+      ((fx= codec 6)
+       (and (fx<= raw (fxshl (fxshr (fx- size 6) 2) 17))
+            (let ((mg (bytes-u32-at s q)))
+              (or (fx= mg 4247762216) (fx= (fxand mg 4294967280) 407710288)))))
+      ((fx= codec 7) (fx<= raw (fx* 255 size)))
+      (t nil)))
+
+  ;; Sums compressed payload bytes across all planned page spans.
+  (def- spans-comp-bytes ((xs (list PlainSpan)) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((sp (car xs)))
+        (spans-comp-bytes (cdr xs) (fx+ acc (fx- (plainspan-e sp) (plainspan-q sp)))))))
+
   ;; Zero-alloc scan of all required PLAIN page headers across codecs 0 (UNCOMPRESSED), 1 (SNAPPY), 6 (ZSTD), 7 (LZ4_RAW),
   ;; handling both V1 and V2 pages (including V2 is_compressed=false pages) with exact budget and expansion-bomb checks.
   (def- scan-plain-lp ((s str) (p i64) (end i64) (cnt i64) (tw i64) (codec i64) (pmax i64) (rmax i64)
-                       (entries i64) (pages i64) (raw-tot i64) (inf-tot i64) (mx-raw i64) (acc (list PlainSpan)))
-    -> (? PlainPlan)
+                       (entries i64) (pages i64) (raw-tot i64) (inf-tot i64) (mx-raw i64) (acc (list PlainSpan))) -> (? PlainPlan)
     (cond
       ((or (fx= p end) (and (fx= entries cnt) (pairp acc)))
        (let ((need (fx+ inf-tot (fx* 8 (if (fx= tw 0) (fx+ cnt pages) cnt)))))
@@ -446,25 +466,27 @@
            nil)))
       ((or (fx> entries cnt) (fx>= pages pmax)) nil)
       (t
-       (bind ((q i64) (raw i64) (size i64) (n i64) (ci i64)) (fast-page-hdr s p end 0 -1 -1 -1 -1 1)
-         (if (fx< q 0) nil
+       (bind ((q i64) (raw i64) (size i64) (n i64) (ci i64))
+         (fast-page-hdr s p end 0 -1 -1 -1 -1 1)
+         (if (fx< q 0)
+           nil
            (let* ((e (fx+ q size))
                   (is-comp (and (not (fx= codec 0)) (fx= ci 1)))
                   (inf (if (fx= codec 0) 0 raw))
-                  (size-ok (if is-comp
-                             (cond ((fx= codec 1) (and (fx> size 1) (fx<= raw (fx* 32 (fx- size 1)))))
-                                   ((fx= codec 7) (fx<= raw (fx* 255 size)))
-                                   (t t))
-                             (fx= size raw)))
+                  (size-ok
+                    (cond
+                      ((fx> e end) nil)
+                      (is-comp (plain-comp-ok? s q e size raw codec))
+                      (t (fx= size raw))))
                   (tw-ok (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw)))))
-             (if (or (fx> e end) (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
+             (if (or (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
                nil
                (scan-plain-lp s e end cnt tw codec pmax rmax (fx+ entries n) (fx+ pages 1)
                               (fx+ raw-tot raw) (fx+ inf-tot inf) (if (fx> raw mx-raw) raw mx-raw)
                               (cons (make-plainspan q e raw n raw-tot is-comp) acc)))))))))
 
   ;; Pre-scans a required PLAIN chunk (codecs 0 UNCOMPRESSED, 1 SNAPPY, 6 ZSTD, 7 LZ4_RAW) with zero Thrift AST allocation;
-  ;; returns nil on any non-PLAIN, nullable, CRC, dictionary, or malformed page so caller falls back to full scan-chunk.
+  ;; returns nil on any non-PLAIN, nullable, CRC, dictionary, high-ratio bomb, or malformed page so caller falls back.
   ;; PlainPlan.budget carries the exact remaining Budget after charging inflated bytes + chunk-cost + pages + entries.
   (def scan-plain-plan ((s str) (c m/Chunk) (bg Budget) (tw i64)) -> (? PlainPlan)
     (let* ((leaf (m/chunk-leaf c)) (cnt (m/chunk-count c)) (codec (m/chunk-codec c)))
@@ -474,7 +496,10 @@
         nil
         (let ((pl (scan-plain-lp s (m/chunk-start c) (m/chunk-end c) cnt tw codec (budget-pages bg) (budget-raw bg)
                                  0 0 0 0 0 nil)))
-          (if (null pl) nil
+          (if (or (null pl)
+                  (and (fx= codec 6) (fx>= (plainplan-raw-tot pl) 1048576)
+                       (fx< (spans-comp-bytes (plainplan-spans pl) 0) (fxshr (plainplan-raw-tot pl) 4))))
+            nil
             (let ((cost (plainplan-budget pl)))
               (make-plainplan (plainplan-spans pl) (plainplan-entries pl) (plainplan-raw-tot pl) (plainplan-max-raw pl)
                               (make-budget (fx- (budget-raw bg) (budget-raw cost))
