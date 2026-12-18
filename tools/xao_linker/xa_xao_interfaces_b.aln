@@ -425,7 +425,7 @@
           (t (values hdr-h16 t)))))))
 
 ;; Probe HMAC-authenticated .xif interface files (using header-key to skip body-only edits and keeping hit bytes) and enqueue 'iface' jobs for misses.
-(def xal-xif-collect-loop-with (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret src-map jobs-rev out-rev) (!fs-ro !try)
+(def xal-xif-collect-loop-with (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret src-map jobs-rev out-rev otel-p) (!fs-ro !try)
   (if (null paths)
     (values (reverse jobs-rev) (reverse out-rev))
     (let* ((p (car paths))
@@ -434,13 +434,13 @@
            (src (or cached-src (xal-read-matching-source p h16))))
       (bind (xif-key may-if) (xal-iface-header-key src h16)
         (if (and (not (null src)) (not may-if))
-          (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons nil out-rev))
+          (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons nil out-rev) otel-p)
           (let* ((xp (xal-xif-path cache-dir comp-key xif-key))
                  (txt (xal-read-authentic secret xp)))
             (if txt
-              (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons (cons 'hit txt) out-rev))
-              (let ((job (vec 'iface compiler-bin p nil (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret)))
-                (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map (cons job jobs-rev) (cons (cons 'miss xp) out-rev))))))))))
+              (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons (cons 'hit txt) out-rev) otel-p)
+              (let ((job (vec 'iface compiler-bin p nil (vec cache-dir idx h16 (car orig-paths) otel-p) xp (car sizes) secret)))
+                (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map (cons job jobs-rev) (cons (cons 'miss xp) out-rev) otel-p)))))))))
 
 ;; Authenticate and parse every unit's .xif interface file (reusing already-authenticated hit bytes) into an index->interface map.
 (def xal-xif-load-all (xps secret idx acc) (!fs-ro !try)
@@ -680,7 +680,7 @@
 ;; phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
 ;; struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
 ;; units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
-(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (prev-items (!vec str)) jobs plan) (!fs-ro !try)
+(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (prev-items (!vec str)) jobs plan otel-p) (!fs-ro !try)
   (if (null paths)
     (values (reverse jobs) (reverse plan) prev-items)
     (let* ((rec (get imap idx))
@@ -705,7 +705,7 @@
                            (equal (vec-get-or prev-items idx "") items))))
       (if (or (fx= (len items) 0) unchanged)
         (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
-          comp-key cache-dir compiler-bin secret src-map prev-items jobs plan)
+          comp-key cache-dir compiler-bin secret src-map prev-items jobs plan otel-p)
         (let* ((p (car paths))
                (h16 (car hashes))
                (cached-src (if src-map (get src-map idx) nil))
@@ -716,11 +716,11 @@
                    (txt (xal-read-authentic secret xp)))
               (if txt
                 (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
-                  comp-key cache-dir compiler-bin secret src-map nprev jobs (cons (cons idx (cons 'hit txt)) plan))
+                  comp-key cache-dir compiler-bin secret src-map nprev jobs (cons (cons idx (cons 'hit txt)) plan) otel-p)
                 (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
                   comp-key cache-dir compiler-bin secret src-map nprev
-                  (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs)
-                  (cons (cons idx (cons 'miss xp)) plan))))))))))
+                  (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths) otel-p) xp (car sizes) secret) jobs)
+                  (cons (cons idx (cons 'miss xp)) plan) otel-p)))))))))
 
 ;; Whether a unit's interface carries the Wave-T14 `(__xa_tgen_retry)` marker: its templates could not expand without
 ;; sibling metas, so its interface is re-derived with them like any other sibling-dependent unit.
@@ -747,9 +747,9 @@
               (xal-xif-refine-load (cdr plan) (put imap idx rec) secret (or changed (not (equal old rec)))))))))))
 
 ;; Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
-(def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
+(def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw otel-p) (!io !fs !exec !actors !try)
   (let (((pv0 (!vec str)) (xal-xif-prev-uvec prev-items (xal-list-len paths))))
-    (bind (jobs plan nprev) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map pv0 nil nil)
+    (bind (jobs plan nprev) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map pv0 nil nil otel-p)
       (if (null plan)
         (values imap nil nil nprev)
         (let ((jerr (xal-run-compile-jobs jobs nw)))
@@ -758,35 +758,39 @@
             (bind (imap2 lerr changed) (xal-xif-refine-load plan imap secret nil)
               (values imap2 lerr changed nprev))))))))
 
-;; Fixed-point sibling-interface refinement loop converging multi-hop cross-unit imports and alias chains; fails closed if max-rounds is reached while still changing.
-(def xal-xif-refine-fp (round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
+;; Fixed-point sibling-interface refinement loop with explicit `--otel` propagation; fails closed if max-rounds is reached while still changing.
+(def xal-xif-refine-fp-ex (round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw otel-p) (!io !fs !exec !actors !try)
   (if (fx>= round max-rounds)
     (values nil (cat "Link error: XIF1 interface refinement did not converge within " (str max-rounds) " rounds"))
     (bind (imap1 err changed nprev) (xal-xif-refine-round 'rest pins imap ictx sums orig-paths paths hashes sizes
-                                      comp-key cache-dir compiler-bin secret src-map prev-items nw)
+                                      comp-key cache-dir compiler-bin secret src-map prev-items nw otel-p)
       (cond
         (err (values nil err))
         ((not changed) (values imap1 nil))
         (t
-         (xal-xif-refine-fp (fx+ round 1) max-rounds pins imap1 (xal-xif-context imap1 (xal-list-len paths) (map))
-           sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nprev nw))))))
+         (xal-xif-refine-fp-ex (fx+ round 1) max-rounds pins imap1 (xal-xif-context imap1 (xal-list-len paths) (map))
+           sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nprev nw otel-p))))))
 
-;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields and sibling imports without
-;; sibling `type` aliases, struct names, or module interfaces, while its compile sees them; re-derive such interfaces to
-;; a fixed point with exactly the sibling metas the unit's compile receives so dependents get the same raw-f64/raw-i64
-;; layout, single-field arity, and qualified imported types. When some unit's isolated ADT tag bases are not the
-;; whole-program ones, a pins-only round first gives every unit its whole-program bases, so refinement never collides.
-(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
+;; Backward-compatible fixed-point wrapper defaulting to `--no-otel`.
+(def xal-xif-refine-fp (round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
+  (xal-xif-refine-fp-ex round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw nil))
+
+;; Interface phase 2 with explicit `--otel` propagation into `xa-xao-iface-with`.
+(def xal-xif-refine-otel (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw otel-p) (!io !fs !exec !actors !try)
   (let* ((n (xal-list-len paths))
          (max-rounds (if (fx< n 8) 12 (fx+ n 4)))
          (pins (xal-dbase-pins imap n)))
     (if (fx= (len pins) 0)
-      (xal-xif-refine-fp 0 max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw)
-      (bind (imap1 perr _ch _np) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw)
+      (xal-xif-refine-fp-ex 0 max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw otel-p)
+      (bind (imap1 perr _ch _np) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw otel-p)
         (if perr
           (values nil perr)
-          (xal-xif-refine-fp 0 max-rounds pins imap1 (xal-xif-context imap1 n (map)) sums orig-paths paths hashes sizes
-            comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw))))))
+          (xal-xif-refine-fp-ex 0 max-rounds pins imap1 (xal-xif-context imap1 n (map)) sums orig-paths paths hashes sizes
+            comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw otel-p))))))
+
+;; Backward-compatible `--no-otel` wrapper for `xal-xif-refine-otel`.
+(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
+  (xal-xif-refine-otel imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw nil))
 
 ;;; A struct/data type name may be defined by exactly one module: two modules
 ;;; defining the same name with different layouts would silently share the type

@@ -491,7 +491,7 @@
 (def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 
 ;; Return the freestanding denied capability bitmask covering bits 0..9 (io=1..ffi=512), permitting erased !trace under --no-otel.
-(def xa-tgt-cap-deny-freestanding () -> int (fx- (xa-cap-all-mask) 1024))
+(def xa-tgt-cap-deny-freestanding () -> int (fxxor (xa-cap-all-mask) 1024))
 
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)

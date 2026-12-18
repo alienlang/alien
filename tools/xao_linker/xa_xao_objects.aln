@@ -1327,6 +1327,9 @@
         (if (null btbl) "" (xal-pack-btbl-loop btbl cmap clen nil))
         user-text-end
         ""
+        ""
+        nil
+        ""
         ""))))
 
 ;; Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
@@ -1828,7 +1831,7 @@
          (a14ce (xal-ser-uniq-lines-loop "CAP_EXPORT" ce 0 (len ce) a14c))
          (a14cc (xal-ser-uniq-lines-loop "CAP_CHECKED" cc 0 (len cc) a14ce))
          (a14ee (if ee (cons "EFF_ESCAPE 1\n" a14cc) a14cc)))
-    (->> (if pi (cons "PURE_IND_CALL 1\n" a14ee) a14ee)
+    (->> (xal-ser-xao1-otel obj (if pi (cons "PURE_IND_CALL 1\n" a14ee) a14ee))
       (cons "END\n")
       reverse
       bytes-concat)))
@@ -2066,7 +2069,7 @@
                                    19 (xal-pack-u64-map (at st 20)))
                               20 (at st 21))
                          21 (at st 22))))
-         (values (put (put obj1 25 (xal-pack-u64-map (at st 30))) 26 (xal-pack-u64-map (at st 31))) nil))))))
+         (xal-xao1-finish-otel obj-id obj1 st))))))
 
 ;; Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 (def xal-xao1-sec-len-ok ((v i64) (ok bool)) -> bool
@@ -2199,6 +2202,9 @@
         ((equal tag "CAP_CHECKED") (xal-xao1-mask-line text r0 l1 lineno st 20 tag nil t))
         ((equal tag "EFF_ESCAPE") (xal-xao1-flag-line text r0 l1 lineno st 21 tag))
         ((equal tag "PURE_IND_CALL") (xal-xao1-flag-line text r0 l1 lineno st 22 tag))
+        ((equal tag "OTEL") (xal-xao1-flag-line text r0 l1 lineno st 32 tag))
+        ((equal tag "CAP_SOURCE_DEP") (xal-xao1-csrcdep-line text r0 l1 lineno st))
+        ((equal tag "PGRAPH_NODE") (xal-xao1-pgraph-line text r0 l1 lineno st))
         ((equal tag "END")
          (values st t nil))
         ((equal tag "XAO1")
@@ -2242,7 +2248,7 @@
              (bind (obj err)
                  (xal-parse-xao1-loop
                    text 0 (len text) 1
-                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil (map) (map)))
+                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil (map) (map) nil (map) nil))
                (vec obj err)))))
     (values (at r 0) (at r 1))))
 

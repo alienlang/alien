@@ -377,7 +377,7 @@
 ;; Returns updated evaluator state with the active with-arena nesting depth updated.
 (def xae-genv-with-arena-depth ((genv vec) (nad i64)) -> vec (put genv 15 nad))
 ;; Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
-(def xae-genv-caps ((genv vec)) -> i64 (if (fx> (len genv) 18) (at genv 18) 767))
+(def xae-genv-caps ((genv vec)) -> i64 (if (fx> (len genv) 18) (at genv 18) (xae-caps-all)))
 ;; Returns updated evaluator state with a replaced capability context.
 (def xae-genv-with-caps ((genv vec) (c i64)) -> vec (put genv 18 c))
 
