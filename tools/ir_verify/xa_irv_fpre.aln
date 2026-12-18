@@ -1863,9 +1863,10 @@
       (if (not (equal (at r1 0) ""))
         (vec (at r1 0) states-v p0)
         (let* ((sts1 (xav-fp-guard-wl (at r1 2) ins-v ni o2i (at r1 1) g-fma g-f16 g-s41 g-512 call-ok-m))
-               (hw-mode (cond ((or (and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm))
-                                   (and (eq (at it 1) 'rt) (xav-fp-hw-avx512-rt-p nm))) 2)
-                              ((and (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm)) 1)
+               (has-int (not (null (get-or ent-m nm nil))))
+               (hw-mode (cond ((and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm)) 2)
+                              ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx512-rt-p nm)) 2)
+                              ((and (not has-int) (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm)) 1)
                               (t 0)))
                (fr (xav-fp-check-item-fpx ins-v sts1 0 ni nm nil hw-mode)))
           (if (not (equal (at fr 0) ""))
@@ -2029,13 +2030,221 @@
                  (xav-fpre-verify-image-tail elf form0 iv niv vbase text-end data-off dv data-filesz rw-end
                    det-it g-fma g-f16 (if (pairp s41-o) (car s41-o) 0) (if (pairp a512-o) (car a512-o) 0)
                    sse-st (at do 2) xstr-ranges drefs-cl roots-cl
-                   (nth 4 g) (nth 5 g) (xav-fp-put-list (nth 6 g) (map))))))))))))
+                   (nth 4 g) (nth 5 g) (xav-fp-put-list (nth 6 g) (map))
+                   (vec dobjs-cl (at do 1) (fx+ dv (nth 1 g)))))))))))))
 
-;; Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
+;;; ---------------------------------------------------------------------------
+;;; 14.7 User-data closure, jump-table, exports, and code-pointer binding
+;;; ---------------------------------------------------------------------------
+
+;; Index `'user` items of `iv` in one O(N) pass into `(user-by-name . user-by-start-va)`.
+(def- xav-fp-user-item-maps ((iv vec) (i i64) (n i64) (u-nm map) (u-va map)) -> (pair map map)
+  (if (fx>= i n)
+    (cons u-nm u-va)
+    (let ((it (at iv i)))
+      (if (eq (at it 1) 'user)
+        (xav-fp-user-item-maps iv (fx+ i 1) n (put u-nm (at it 0) it) (put u-va (at it 2) it))
+        (xav-fp-user-item-maps iv (fx+ i 1) n u-nm u-va)))))
+
+;; True when static closure label `nm` is a lifted-lambda record (`<pfx>xclo_lam_*`).
+(def- xav-fp-sclo-lam-p ((nm str)) -> bool
+  (let ((p (xav-amir-objpfx-len nm)))
+    (string-eq-at nm p "xclo_lam_")))
+
+;; Resolve the first canonical user function label from `cands` present in `u-nm`, or nil.
+(def- xav-fp-sclo-target-item ((cands list) (u-nm map))
+  (cond
+    ((null cands) nil)
+    ((has u-nm (car cands)) (get u-nm (car cands)))
+    (t (xav-fp-sclo-target-item (cdr cands) u-nm))))
+
+;; Verify every user static closure record (`xclo_*` / `xclo:*`) in `dobjs`: exact 40B size/bounds,
+;; `HDR_CLO=10272`, `nenv=0`, `self=7`, canonical `'user` entry code pointer, and AIR-L arity.
+(def- xav-fp-check-xclos ((dobjs list) (elf str) (data-off i64) (dv i64) (udata-lo i64) (fb-end i64)
+                          (u-nm map) (air-m map) (exp-m map) (acct map)) -> vec
+  (if (null dobjs)
+    (vec "" exp-m acct)
+    (let* ((o (car dobjs))
+           (nm (nth 0 o))
+           (base (nth 1 o))
+           (sz (nth 2 o)))
+      (cond
+        ((not (xav-sclo-lbl-p nm))
+         (xav-fp-check-xclos (cdr dobjs) elf data-off dv udata-lo fb-end u-nm air-m exp-m acct))
+        ((or (fx< base udata-lo) (not (fx= sz 40)) (not (fx= (fxand base 7) 0)) (fx> (fx+ base 40) fb-end))
+         (vec (cat "static closure record " nm " has invalid size, alignment, or bounds") exp-m acct))
+        (t
+         (let* ((foff (fx+ data-off (fx- base dv)))
+                (q0 (xav-fp-u64 elf foff))
+                (q1 (xav-fp-u64 elf (fx+ foff 8)))
+                (q2 (xav-fp-u64 elf (fx+ foff 16)))
+                (q3 (xav-fp-u64 elf (fx+ foff 24)))
+                (q4 (xav-fp-u64 elf (fx+ foff 32)))
+                (want-it (xav-fp-sclo-target-item (xav-sclo-code-lbls nm) u-nm)))
+           (cond
+             ((or (not (equal q0 10272)) (not (equal q3 0)) (not (equal q4 7)))
+              (vec (cat "static closure record " nm " has forged header, nenv, or self word") exp-m acct))
+             ((null want-it)
+              (vec (cat "static closure record " nm " has no matching user function item") exp-m acct))
+             ((not (equal q1 (at want-it 2)))
+              (vec (cat "static closure record " nm " code pointer does not target entry of " (at want-it 0)) exp-m acct))
+             ((not (equal q2 (xav-list-len (nth 2 (get air-m (at want-it 4))))))
+              (vec (cat "static closure record " nm " arity disagrees with AIR-L signature of " (at want-it 0)) exp-m acct))
+             (t (xav-fp-check-xclos (cdr dobjs) elf data-off dv udata-lo fb-end u-nm air-m
+                  (if (xav-fp-sclo-lam-p nm) exp-m (put exp-m base q2))
+                  (put acct (fx+ base 8) t))))))))))
+
+;; Add one function's declared jump tables `jts` into `m` (`jtbl-name -> (flbl . narms)`), rejecting duplicates.
+(def- xav-fp-jtbl-owner-add ((flbl str) jts (m map)) -> vec
+  (if (not (pairp jts))
+    (vec "" m)
+    (let* ((jt (car jts)) (jnm (car jt)))
+      (if (has m jnm)
+        (vec (cat "duplicate jump table declaration: " jnm) m)
+        (xav-fp-jtbl-owner-add flbl (cdr jts) (put m jnm (cons flbl (xav-list-len (cdr jt)))))))))
+
+;; Map every USER-MIR declared jump table name to `(owning-flbl . arm-count)`.
+(def- xav-fp-jtbl-owner-map (umir (m map)) -> vec
+  (if (not (pairp umir))
+    (vec "" m)
+    (let* ((fe (car umir))
+           (jts (if (and (pairp fe) (fx>= (xav-list-len fe) 6)) (nth 5 fe) nil))
+           (r (xav-fp-jtbl-owner-add (nth 0 fe) jts m)))
+      (if (not (equal (at r 0) "")) r (xav-fp-jtbl-owner-map (cdr umir) (at r 1))))))
+
+;; Verify every 8-byte slot of jump table `jnm` targets inside its owning `'user` item `[fst, fen)`.
+(def- xav-fp-check-jtbl-slots ((jnm str) (flbl str) (elf str) (data-off i64) (dv i64) (base i64)
+                               (k i64) (narms i64) (fst i64) (fen i64) (acct map)) -> vec
+  (if (fx>= k narms)
+    (vec "" acct)
+    (let* ((slot-va (fx+ base (fx* k 8)))
+           (tva (xav-fp-u64 elf (fx+ data-off (fx- slot-va dv)))))
+      (if (and (fixnump tva) (fx>= tva fst) (fx< tva fen))
+        (xav-fp-check-jtbl-slots jnm flbl elf data-off dv base (fx+ k 1) narms fst fen (put acct slot-va t))
+        (vec (cat "jump table " jnm " slot " (str k) " targets outside verified boundaries of " flbl) acct)))))
+
+;; Verify every USER-MIR declared jump table in `jtbl-m` against `dobjs` and its owning `'user` item.
+(def- xav-fp-check-jtbls ((ks list) (jtbl-m map) (dm map) (elf str) (data-off i64) (dv i64)
+                          (udata-lo i64) (fb-end i64) (u-nm map) (acct map)) -> vec
+  (if (null ks)
+    (vec "" acct)
+    (let* ((jnm (car ks))
+           (ent (get jtbl-m jnm)) (flbl (car ent)) (narms (cdr ent))
+           (obj (get dm jnm)) (oit (get u-nm flbl)))
+      (cond
+        ((or (null obj) (not (fx= (fxand (car obj) 7) 0)) (fx< (car obj) udata-lo)
+             (not (fx= (cdr obj) (fx* narms 8))) (fx> (fx+ (car obj) (cdr obj)) fb-end))
+         (vec (cat "jump table " jnm " missing or has invalid size/bounds in data-objs") acct))
+        ((null oit)
+         (vec (cat "jump table " jnm " owner is not a verified user item: " flbl) acct))
+        (t
+         (let ((sr (xav-fp-check-jtbl-slots jnm flbl elf data-off dv (car obj) 0 narms
+                     (at oit 2) (at oit 3) acct)))
+           (if (not (equal (at sr 0) ""))
+             sr
+             (xav-fp-check-jtbls (cdr ks) jtbl-m dm elf data-off dv udata-lo fb-end u-nm (at sr 1)))))))))
+
+;; Reject any `xjtbl_*` object in `data-objs` that is not declared by `USER-MIR`.
+(def- xav-fp-check-undecl-jtbls ((dobjs list) (jtbl-m map)) -> str
+  (if (null dobjs)
+    ""
+    (let ((nm (nth 0 (car dobjs))))
+      (if (and (xav-str-starts-with-p nm "xjtbl_") (not (has jtbl-m nm)))
+        (cat "undeclared jump table in data-objs: " nm)
+        (xav-fp-check-undecl-jtbls (cdr dobjs) jtbl-m)))))
+
+;; Verify Phase 2 (`BTBL2`) `(name-va, fn-va)` pairs in `xa_exports_table` through the `(0, 0)` terminator.
+(def- xav-fp-check-btbl2 ((elf str) (data-off i64) (dv i64) (base i64) (pos i64) (sz i64)
+                          (udata-lo i64) (fb-end i64) (u-va map) (acct map)) -> vec
+  (if (fx> (fx+ pos 16) sz)
+    (vec "xa_exports_table BTBL2 truncated before terminator" acct)
+    (let* ((foff (fx+ data-off (fx+ (fx- base dv) pos)))
+           (w0 (xav-fp-u64 elf foff))
+           (w1 (xav-fp-u64 elf (fx+ foff 8))))
+      (cond
+        ((and (equal w0 0) (equal w1 0))
+         (if (fx= (fx+ pos 16) sz)
+           (vec "" acct)
+           (vec "xa_exports_table has trailing bytes after BTBL2 terminator" acct)))
+        ((not (and (fixnump w0) (fx>= w0 udata-lo) (fx< w0 fb-end)))
+         (vec "xa_exports_table BTBL2 name pointer outside user file-backed data" acct))
+        ((not (and (fixnump w1) (has u-va w1)))
+         (vec "xa_exports_table BTBL2 code pointer does not target a user function entry" acct))
+        (t (xav-fp-check-btbl2 elf data-off dv base (fx+ pos 16) sz udata-lo fb-end u-va
+             (put acct (fx+ base (fx+ pos 8)) t)))))))
+
+;; Verify Phase 1 `(name-va, clo-va, arity)` triples in `xa_exports_table` and optional `BTBL2` suffix.
+(def- xav-fp-check-exports-loop ((elf str) (data-off i64) (dv i64) (base i64) (pos i64) (sz i64)
+                                 (udata-lo i64) (fb-end i64) (exp-m map) (u-va map) (acct map)) -> vec
+  (if (fx> (fx+ pos 24) sz)
+    (vec "xa_exports_table truncated before terminator" acct)
+    (let* ((foff (fx+ data-off (fx+ (fx- base dv) pos)))
+           (w0 (xav-fp-u64 elf foff))
+           (w1 (xav-fp-u64 elf (fx+ foff 8)))
+           (w2 (xav-fp-u64 elf (fx+ foff 16))))
+      (cond
+        ((and (equal w0 0) (equal w2 0) (equal w1 0))
+         (if (fx= (fx+ pos 24) sz)
+           (vec "" acct)
+           (vec "xa_exports_table has trailing bytes after terminator" acct)))
+        ((and (equal w0 0) (equal w2 0) (equal w1 1112817987))
+         (xav-fp-check-btbl2 elf data-off dv base (fx+ pos 24) sz udata-lo fb-end u-va acct))
+        ((not (and (fixnump w0) (fx>= w0 udata-lo) (fx< w0 fb-end)))
+         (vec "xa_exports_table name pointer outside user file-backed data" acct))
+        ((not (and (fixnump w1) (has exp-m w1)))
+         (vec "xa_exports_table entry does not target a verified top-level static closure" acct))
+        ((not (equal w2 (get exp-m w1)))
+         (vec "xa_exports_table entry arity disagrees with static closure record" acct))
+        (t (xav-fp-check-exports-loop elf data-off dv base (fx+ pos 24) sz udata-lo fb-end exp-m u-va acct))))))
+
+;; Verify `xa_exports_table` when present in `dm`, recording all verified `BTBL2` code-pointer slots in `acct`.
+(def- xav-fp-check-exports ((dm map) (elf str) (data-off i64) (dv i64) (udata-lo i64) (fb-end i64)
+                            (exp-m map) (u-va map) (acct map)) -> vec
+  (let ((eo (get dm "xa_exports_table")))
+    (if (null eo)
+      (vec "" acct)
+      (let ((base (car eo)) (sz (cdr eo)))
+        (if (or (fx< base udata-lo) (not (fx= (fxand base 7) 0)) (fx< sz 24) (fx> (fx+ base sz) fb-end))
+          (vec "xa_exports_table has invalid size, alignment, or bounds" acct)
+          (xav-fp-check-exports-loop elf data-off dv base 0 sz udata-lo fb-end exp-m u-va acct))))))
+
+;; Reject any non-`xstr_*` code pointer in user file-backed data (`dva >= udata-lo`) not accounted for in `acct`.
+(def- xav-fp-check-udata-s ((code-s list) (udata-lo i64) (acct map)) -> str
+  (if (null code-s)
+    ""
+    (let* ((d (car code-s)) (dva (nth 0 d)))
+      (if (and (fx>= dva udata-lo) (not (has acct dva)))
+        (cat "unaccounted user data code pointer at " (str dva) " targeting " (nth 1 d))
+        (xav-fp-check-udata-s (cdr code-s) udata-lo acct)))))
+
+;; Verify all user static closure records, jump tables, `xa_exports_table`, and user-data code pointers (`code-s`).
+(def- xav-fp-check-udata-cptr ((elf str) (data-off i64) (dv i64) (fb-end i64) (iv vec) (niv i64)
+                               (air-m map) umir (ud-ctx vec) (code-s list)) -> str
+  (let* ((dobjs (at ud-ctx 0)) (dm (at ud-ctx 1)) (udata-lo (at ud-ctx 2))
+         (im (xav-fp-user-item-maps iv 0 niv (map) (map)))
+         (u-nm (car im)) (u-va (cdr im))
+         (cr (xav-fp-check-xclos dobjs elf data-off dv udata-lo fb-end u-nm air-m (map) (map))))
+    (if (not (equal (at cr 0) ""))
+      (at cr 0)
+      (let ((jm (xav-fp-jtbl-owner-map umir (map))))
+        (if (not (equal (at jm 0) ""))
+          (at jm 0)
+          (let ((jr (xav-fp-check-jtbls (map-keys (at jm 1)) (at jm 1) dm elf data-off dv udata-lo fb-end u-nm (at cr 2))))
+            (if (not (equal (at jr 0) ""))
+              (at jr 0)
+              (let ((ue (xav-fp-check-undecl-jtbls dobjs (at jm 1))))
+                (if (not (equal ue ""))
+                  ue
+                  (let ((er (xav-fp-check-exports dm elf data-off dv udata-lo fb-end (at cr 1) u-va (at jr 1))))
+                    (if (not (equal (at er 0) ""))
+                      (at er 0)
+                      (xav-fp-check-udata-s code-s udata-lo (at er 1)))))))))))))
+
+;; Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, rules (a)-(d), and user-data code-pointer binding.
 (def- xav-fpre-verify-image-tail ((elf str) form0 (iv vec) (niv i64) (vbase i64) (text-end i64) (data-off i64)
                                    (dv i64) (data-filesz i64) (rw-end i64) (det-it vec) (g-fma i64) (g-f16 i64)
                                    (g-s41 i64) (g-512 i64) (sse-st i64) (dranges list) (xstr-ranges list) drefs-cl roots-cl
-                                   (core-r list) (err-r list) (fpre-m map)) -> str
+                                   (core-r list) (err-r list) (fpre-m map) (ud-ctx vec)) -> str
   (let ((sr (xav-fp-scan-s-loop elf data-off dv 0 (fxand data-filesz -8) iv niv vbase text-end g-fma g-f16 g-s41 g-512 xstr-ranges nil)))
     (if (not (equal (at sr 0) ""))
       (at sr 0)
@@ -2067,9 +2276,13 @@
                                    (vec-make niv (vec)) (map))))
                         (if (not (equal (at gr 0) ""))
                           (at gr 0)
-                          (let ((pp (xav-fp-close-pprime iv (at da 1) (at da 3) (at da 4) (at da 2) (at gr 1)
-                                      elf vbase (at gr 2) 0 niv nil)))
-                            (xav-fp-check-rules iv (at da 3) (at da 4) pp code-s roots-m fpre-m 0 niv)))))))))))))))
+                          (let* ((pp (xav-fp-close-pprime iv (at da 1) (at da 3) (at da 4) (at da 2) (at gr 1)
+                                       elf vbase (at gr 2) 0 niv nil))
+                                 (rerr (xav-fp-check-rules iv (at da 3) (at da 4) pp code-s roots-m fpre-m 0 niv)))
+                            (if (not (equal rerr ""))
+                              rerr
+                              (xav-fp-check-udata-cptr elf data-off dv (fx+ dv data-filesz) iv niv
+                                air-m (nth 4 form0) ud-ctx code-s))))))))))))))))
 
 ;; Verify a linked x86-64 ELF at `elf-path` against its `(rt-air-v1 ...)` dump at `mir-path`; return "" on PASS.
 (def xav-fpre-verify-image-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
@@ -2097,8 +2310,8 @@
   (if (fx<= n 0) (bytes-concat acc) (xav-fp-u-rep b (fx- n 1) (cons (bytes-byte b) acc))))
 
 ;; Run decoder, item-instruction check, code-pointer check, and guard dataflow directly on raw bytes `raw`
-;; (unmasked by rt-template or stub byte pins). Returns `(err . unguarded-fma-p)`.
-(def- xav-fp-u-eval ((nm str) (kd any) (raw str)) -> (pair str bool)
+;; with optional interior entry PCs `ent-pcs` (unmasked by rt-template or stub byte pins).
+(def- xav-fp-u-eval-ent ((nm str) kd (raw str) (ent-pcs list)) -> (pair str bool)
   (let* ((vbase 4194304) (text-end 4096) (dv 4198400) (rw-end 4202496)
          (g-fma 4198464) (g-f16 4198472) (g-s41 4198480) (g-512 4198488) (det-st 4194560) (det-en 4195087) (sse-st 4195100)
          (st 4195328) (en (fx+ st (len raw)))
@@ -2121,14 +2334,19 @@
             (if (not (equal cpe ""))
               (cons cpe nil)
               (let* ((call-ok-m (xav-fp-call-ok-map iv 0 3 (map)))
-                     (gr (xav-fp-run-guards (vec it) 0 1 (vec ins-v) (vec o2i) (map) g-fma g-f16 g-s41 g-512 call-ok-m (vec (vec)) (map))))
+                     (ent-m (if (null ent-pcs) (map) (put (map) nm ent-pcs)))
+                     (gr (xav-fp-run-guards (vec it) 0 1 (vec ins-v) (vec o2i) ent-m g-fma g-f16 g-s41 g-512 call-ok-m (vec (vec)) (map))))
                 (if (not (equal (at gr 0) ""))
                   (cons (at gr 0) nil)
                   (cons "" (has (at gr 2) nm)))))))))))
 
+;; Run `xav-fp-u-eval-ent` with no interior entry PCs.
+(def- xav-fp-u-eval ((nm str) kd (raw str)) -> (pair str bool)
+  (xav-fp-u-eval-ent nm kd raw nil))
+
 ;; Assert a direct decoder unit case produces an error containing `want` (or `"GUARDED"`/`"UNGUARDED"` FMA status).
-(def- xav-fp-u-expect ((tag str) (nm str) (kd any) (raw str) (want str)) -> str
-  (let ((r (xav-fp-u-eval nm kd raw)))
+(def- xav-fp-u-expect-ent ((tag str) (nm str) kd (raw str) (ent-pcs list) (want str)) -> str
+  (let ((r (xav-fp-u-eval-ent nm kd raw ent-pcs)))
     (cond
       ((equal want "GUARDED")
        (if (and (equal (car r) "") (not (cdr r))) "" (cat "fpre unit " tag ": expected guarded FMA, got " (str r))))
@@ -2137,6 +2355,36 @@
       ((and (not (equal (car r) "")) (fx>= (string-find (car r) want 0) 0))
        "")
       (t (cat "fpre unit " tag ": expected '" want "', got '" (car r) "'")))))
+
+;; Assert a direct decoder unit case with no interior entry PCs.
+(def- xav-fp-u-expect ((tag str) (nm str) kd (raw str) (want str)) -> str
+  (xav-fp-u-expect-ent tag nm kd raw nil want))
+
+;; Direct unit cases pinning AVX-512/AVX2 runtime leaf allowlists, `'rt` kind guards, and mid-routine entry demotion.
+(def- xav-fp-u-hw-mid-tests ((st i64) (evex-ret str)) -> str
+  (let* ((nop-evex (cat (bytes-byte 144) evex-ret))
+         (avx2-ret (xav-fp-u-bytes '(196 225 101 246 254 195) nil))
+         (nop-avx2 (cat (bytes-byte 144) avx2-ret))
+         (mid (list (fx+ st 1)))
+         (cs (list (list "hw-rt-macc-avx512-ok" "rt_r4_macc_u8_hw" 'rt nop-evex nil "GUARDED")
+                   (list "hw-rt-nv12-avx512-ok" "rt_r4_nv12_hw" 'rt nop-evex nil "GUARDED")
+                   (list "hw-user-macc-evex-rej" "rt_r4_macc_u8_hw" 'user nop-evex nil "unguarded AVX-512 EVEX instruction")
+                   (list "hw-user-nv12-evex-rej" "rt_r4_nv12_hw" 'user nop-evex nil "unguarded AVX-512 EVEX instruction")
+                   (list "hw-rt-simdbatch-mid-rej" "rt_simd_batch_hw" 'rt nop-evex mid "unguarded AVX-512 EVEX instruction")
+                   (list "hw-rt-macc-mid-rej" "rt_r4_macc_u8_hw" 'rt nop-evex mid "unguarded AVX-512 EVEX instruction")
+                   (list "hw-rt-nv12-mid-rej" "rt_r4_nv12_hw" 'rt nop-evex mid "unguarded AVX-512 EVEX instruction")
+                   (list "hw-rt-byteop-avx2-ok" "rt_r4_byte_op_hw" 'rt nop-avx2 nil "GUARDED")
+                   (list "hw-rt-byteop-mid-rej" "rt_r4_byte_op_hw" 'rt nop-avx2 mid "UNGUARDED")
+                   (list "hw-user-byteop-avx2-rej" "rt_r4_byte_op_hw" 'user nop-avx2 nil "UNGUARDED"))))
+    (xav-fp-u-run-ent-cases cs)))
+
+;; Run a list of `(tag nm kd raw ent-pcs want)` unit cases; return "" on all-pass or first failure message.
+(def- xav-fp-u-run-ent-cases ((cs list)) -> str
+  (if (null cs)
+    ""
+    (let* ((c (car cs))
+           (e (xav-fp-u-expect-ent (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c))))
+      (if (equal e "") (xav-fp-u-run-ent-cases (cdr cs)) e))))
 
 ;; Build direct-call spill-slot preservation and kill unit cases (unmasked by byte pins).
 (def- xav-fp-u-call-cases ((st i64) (g-fma i64) (tgt i64) (fma-ret str)) -> list
@@ -2276,8 +2524,9 @@
                       (list "evex-fma-unguarded-rej" "xfn_u" 'user evex-fma-ret "unguarded AVX-512 EVEX instruction")
                       (list "highbyte" "rt_unit" 'rt c-hb1 "UNGUARDED")
                       (list "highbyte2" "rt_unit" 'rt c-hb2 "UNGUARDED")))
-         (e1 (xav-fp-u-run-cases cases)))
-    (if (equal e1 "") (xav-fp-u-run-cases (xav-fp-u-call-cases st g-fma tgt fma-ret)) e1)))
+         (e1 (xav-fp-u-run-cases cases))
+         (e2 (if (equal e1 "") (xav-fp-u-run-cases (xav-fp-u-call-cases st g-fma tgt fma-ret)) e1)))
+    (if (equal e2 "") (xav-fp-u-hw-mid-tests st evex-pmovusdw-ret) e2)))
 
 ;; Run a list of `(tag nm kd raw want)` direct decoder unit cases; return "" on all-pass or first failure message.
 (def- xav-fp-u-run-cases ((cs list)) -> str
