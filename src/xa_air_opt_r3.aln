@@ -421,6 +421,7 @@
                     (not (has frefs dn))
                     (not (xa-air-r1-blk-pinned-uses-p blocks tgt dn))
                     (not (xa-air-opt-shl3-any-watched-flat-p (xa-air-inst-args ins) raw-m))
+                    (xa-air-sink-pressure-ok-p ins src tgt blocks idom)
                     (xa-air-r3sd-path-ok tgt src blocks idom inst-tgts 16))))
       (if ok
         (xa-air-r3sd-scan-blk iv (fx+ i 1) n src blocks idom inst-tgts um frefs raw-m kept

@@ -2445,6 +2445,7 @@
       (cond
         ((and can (not (null lca)) (not (fx= lca b)) (not (has csub-m lca)) (xa-air-r1-dom-p b lca idom nb)
               (xa-air-r1-no-lh-path-p lca b idom lh-m nb)
+              (xa-air-sink-pressure-ok-p ins b lca blocks idom)
               (not (xa-air-r1-blk-pinned-uses-p blocks lca dn)))
          (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt raw-m nb taken (put sink-m lca (cons ins (get sink-m lca))) csub-m sunk-from kept t))
         ((and can (has lh-m b) (equal op "l.shl")

@@ -373,6 +373,10 @@
       (xav-gen-cross 337 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
       (xav-gen-cross 338 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
       (xav-gen-zmm-int-ops)
+      ;; 64-bit BMI2 shlx / shrx / sarx r64, r64, r64 (384, 385, 386) across VEX ~R / ~vvvv / ~B boundaries:
+      (xav-gen-cross 384 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 385 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 386 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
@@ -1109,3 +1113,29 @@
                     "(def tf-try-clo () (!try !dyn) (let ((f xa-try)) (funcall f (lambda () 42))))\n"
                     "(def main () (!try !dyn) (list (tf-even 10) (tf-odd 7) (tf-ping 5) (mv-let (a b) (tf-arena 3) (list a b)) (tf-try-clo)))\n"))))
     lp))
+
+;; GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC
+;; base) by `ins` in value-kind state `vk`: every collection scans mv-roots gs:[232..264) and extra-args
+;; gs:[512 .. 512 + 8*gs:[200]) as roots, and multi-value receivers, catch handlers and callees load them as tagged
+;; values, so a store overlapping gs:[232..264) or gs:[512..8704) must be an aligned qword of a value (a GPR of kind
+;; tagged or any, an immediate fixnum or nil), never a raw or uninitialized word or a partial, XMM or atomic store.
+;; "" or why.
+(def xav-amir-root-word-store-err ((ins list) off (w i64) (vk i64)) -> str
+  (let ((rgn (cond
+               ((not (numberp off)) "")
+               ((and (fx< off 264) (fx> (fx+ off w) 232)) "mv-roots gs:[232..264)")
+               ((and (fx< off 8704) (fx> (fx+ off w) 512)) "extra-args gs:[512..8704)")
+               (t ""))))
+    (cond
+      ((equal rgn "") "")
+      ((not (and (fx= w 8) (fx= (fxand off 7) 0))) (cat "partial or unaligned store into the GC-scanned " rgn))
+      (t
+       (let ((op (car ins)))
+         (cond
+           ((or (fx= op 71) (fx= op 3))
+            (let ((k (xav-vk-get vk (if (fx= op 71) (nth 2 ins) (nth 3 ins)))))
+              (if (or (fx= k 1) (fx= k 3)) "" (cat "raw word stored into the GC-scanned " rgn))))
+           ((or (fx= op 150) (fx= op 142))
+            (let ((imm (if (fx= op 150) (nth 2 ins) (nth 3 ins))))
+              (if (or (equal imm 7) (equal (mod imm 8) 0)) "" (cat "raw immediate stored into the GC-scanned " rgn))))
+           (t (cat "XMM or atomic store into the GC-scanned " rgn))))))))

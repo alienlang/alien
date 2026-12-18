@@ -1,15 +1,19 @@
 ;;; Zstandard bit readers and finite-state entropy tables (RFC 8878, Section 4.1).
 (module zstd_fse
-  (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse default-coded-fse read-coded-fse decorate-entry
+  (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse default-coded-fse read-coded-fse
+          read-fse-counts build-into-1280 copy-default-into-1280 decorate-entry
           bits-at reverse-end fse-symbol fse-width fse-base)
   (import compress_bytes :as b)
+
   ;; Packed 60-bit fixnum FSE table in i64-vec (6-shift bottom-up sequence decoding, zero variable mask shifts):
   ;; - plain (kind -1, Huffman weights): sym(8) | width(4)<<8 | base(9)<<12
   ;; - offset (kind 1): ow(5) | nw(4)<<5 | base(9)<<9 | (1<<ow)(32)<<18 | ((1<<nw)-1)(8)<<50
   ;; - length (kind 0=LL, 2=ML): nw(4) | base(9)<<4 | ew(5)<<13 | baseline(17)<<18 | ((1<<ew)-1)(16)<<35 | ((1<<nw)-1)(9)<<51
   (struct Fse (log i64) (tab i64-vec))
+
   ;; A frame starts with no previous sequence tables unless a dictionary supplies them.
   (def no-fse () -> Fse (make-fse -1 (i64-vec-make 0 0)))
+
   ;; Reads the low n bits at an already validated absolute bit address, with no over-read.
   (def bits-at ((s str) (end i64) (bit i64) (n i64)) -> i64
     (if (fx= n 0) 0
@@ -18,17 +22,22 @@
                          ((fx<= (fx+ p 4) end) (bytes-u32-at s p))
                          (t (b/le s p (fxshr (fx+ count 7) 3))))))
         (fxand (fxshr word sh) (fx- (fxshl 1 n) 1)))))
+
   ;; Identifies the high end marker of a reverse stream; -1 means invalid span or no valid marker.
   (def reverse-end ((s str) (p i64) (end i64)) -> i64
     (if (or (fx< p 0) (fx>= p end) (fx> end (len s))) -1
       (let* ((last (fx- end 1)) (marker (byte s last)))
         (if (fx= marker 0) -1 (fx+ (fxshl last 3) (fx- 63 (i64-clz marker)))))))
+
   ;; Extracts the symbol from a plain transition (Huffman weights).
   (def fse-symbol ((entry i64)) -> i64 (fxand entry 255))
+
   ;; Extracts the number of bits needed for the next state (plain transition).
   (def fse-width ((entry i64)) -> i64 (fxand (fxshr entry 8) 15))
+
   ;; Extracts the smallest next state reachable from a plain transition.
   (def fse-base ((entry i64)) -> i64 (fxshr entry 12))
+
   ;; Decodes a zero-probability run; the absolute symbol bound also bounds continuation work.
   (def- zeros ((s str) (end i64) (bit i64) (sym i64) (max i64)) -> (values i64 i64)
     (if (or (fx>= sym max) (fx> (fx+ bit 2) (fxshl end 3))) (values -1 bit)
@@ -36,6 +45,7 @@
         (cond ((fx>= next max) (values -1 p))
               ((fx= r 3) (zeros s end p next max))
               (t (values next p))))))
+
   ;; Decodes the truncated-binary count and returns the next bit position.
   (def- probability ((s str) (end i64) (bit i64) (left i64)) -> (values i64 i64)
     (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
@@ -48,12 +58,43 @@
           (cond ((fx< v short) (values (fx- v 1) p))
                 ((not wide) (values -2 p))
                 (t (values (fx- (if (fx>= word half) (fx- word short) word) 1) (fx+ p 1))))))))
+
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro fse-u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
+
   ;; Finishes exactly at the probability sum, rejecting truncated distributions (and singletons when min-live > 1).
+  ;; Fast-paths bit/8 + 4 <= end with one inline bytes-u32-at load (zero bits-at/probability/zeros calls on 99% of symbols).
   (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64) (min-live i64)
                      (counts !i32-vec)) -> (values i64 i32-vec)
     (cond
       ((fx= left 0) (values (if (fx>= live min-live) (fxshr (fx+ bit 7) 3) -1) counts))
       ((fx>= i max) (values -1 counts))
+      ((fx<= (fx+ (fxshr bit 3) 4) end)
+       (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
+              (half (fxshl 1 k))
+              (short (fx- (fx- (fxshl half 1) 2) left))
+              (w (fxshr (bytes-u32-at s (fxshr bit 3)) (fxand bit 7)))
+              (low (fxand w (fx- half 1)))
+              (is-short (fx< low short))
+              (v (if is-short (fx- low 1)
+                   (let ((word (fxand w (fx- (fxshl half 1) 1))))
+                     (fx- (if (fx>= word half) (fx- word short) word) 1))))
+              (p (fx+ bit (if is-short k (fx+ k 1)))))
+         (cond
+           ((or (fx< v -1) (fx> v left)) (values -1 counts))
+           ((fx= v 0)
+            (let* ((used (fx- p bit))
+                   (r (fxand (fxshr w used) 3))
+                   (next (fx+ (fx+ i 1) r))
+                   (q (fx+ p 2)))
+              (cond
+                ((fx>= next max) (values -1 counts))
+                ((fx< r 3) (normalized s end q left next max live min-live counts))
+                (t (bind ((n2 i64) (q2 i64)) (zeros s end q next max)
+                     (if (fx< n2 0) (values -1 counts) (normalized s end q2 left n2 max live min-live counts)))))))
+           (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1) min-live
+                          (i32-vec-set counts i v))))))
       (t (bind ((v i64) (p i64)) (probability s end bit left)
            (cond ((or (fx< v -1) (fx> v left)) (values -1 counts))
                  ((fx= v 0)
@@ -61,41 +102,75 @@
                     (if (fx< next 0) (values -1 counts) (normalized s end q left next max live min-live counts))))
                  (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1) min-live
                                 (i32-vec-set counts i v))))))))
+
   ;; Counts cells reserved at the top before starting the positive-frequency spread.
   (def- reserved-top ((counts i32-vec) (i i64) (top i64)) -> i64
     (if (fx>= i (i32-vec-len counts)) top
       (reserved-top counts (fx+ i 1) (if (fx= (i32-vec-ref counts i) -1) (fx- top 1) top))))
-  ;; Places low-probability symbols at the end in symbol order.
-  (def- rare ((counts i32-vec) (i i64) (top i64) (tab !i64-vec)) -> !i64-vec
-    (cond ((fx>= i (i32-vec-len counts)) tab)
-          ((fx= (i32-vec-ref counts i) -1) (rare counts (fx+ i 1) (fx- top 1) (i64-vec-set tab top i)))
-          (t (rare counts (fx+ i 1) top tab))))
+
+  ;; Places low-probability symbols at the end of tab[off..off+size) in symbol order.
+  (def- rare-into ((counts i32-vec) (clen i64) (i i64) (top i64) (off i64) (tab !i64-vec)) -> !i64-vec
+    (cond ((fx>= i clen) tab)
+          ((fx= (i32-vec-ref counts i) -1)
+           (rare-into counts clen (fx+ i 1) (fx- top 1) off (i64-vec-set tab (fx+ off top) i)))
+          (t (rare-into counts clen (fx+ i 1) top off tab))))
+
   ;; Walks the RFC's odd stride over a power-of-two table, skipping reserved cells.
   (def- step-to ((pos i64) (step i64) (mask i64) (top i64)) -> i64
     (let ((next (fxand (fx+ pos step) mask)))
       (if (fx<= next top) next (step-to next step mask top))))
-  ;; Spreads all positive frequency counts before generating the transitions.
-  (def- spread ((counts i32-vec) (i i64) (n i64) (pos i64) (step i64) (mask i64) (top i64) (tab !i64-vec)) -> !i64-vec
-    (cond ((fx>= i (i32-vec-len counts)) tab)
-          ((fx<= n 0)
-           (let ((j (fx+ i 1)))
-             (spread counts j (if (fx< j (i32-vec-len counts)) (i32-vec-ref counts j) 0) pos step mask top tab)))
-          (t (spread counts i (fx- n 1) (step-to pos step mask top) step mask top (i64-vec-set tab pos i)))))
+
+  ;; Spreads all positive frequency counts into tab[off..off+size), 100% zero-call leaf (inlines step-to skip).
+  (def- spread-into ((counts i32-vec) (clen i64) (i i64) (n i64) (pos i64) (step i64) (mask i64) (top i64)
+                     (off i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx> n 0)
+      (if (fx> pos top)
+        (spread-into counts clen i n (fxand (fx+ pos step) mask) step mask top off tab)
+        (spread-into counts clen i (fx- n 1) (fxand (fx+ pos step) mask) step mask top off
+                     (i64-vec-set tab (fx+ off pos) i)))
+      (let ((j (fx+ i 1)))
+        (if (fx>= j clen) tab
+          (spread-into counts clen j (i32-vec-ref counts j) pos step mask top off tab)))))
+
   ;; Initializes each symbol's state cursor to its absolute normalized frequency.
   (def- start-cursors ((counts i32-vec) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= i (i32-vec-len counts)) out
       (let ((n (i32-vec-ref counts i)))
         (start-cursors counts (fx+ i 1) (i32-vec-set out i (if (fx< n 0) 1 n))))))
+
+  ;; Single source of truth for RFC 8878 LL/ML code tables and 60-bit/58-bit hot-path entry packing;
+  ;; shared by Lean-extracted literal-code/match-code/pack-len-entry/pack-off-entry and zero-call PWF builders.
+  (defmacro literal-code-expr (x)
+    `(if (fx< ,x 16) (fxshl ,x 5)
+       (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
+           (fx- ,x 16))))
+
+  ;; Single source of truth for RFC 8878 match-length code table.
+  (defmacro match-code-expr (x)
+    `(if (fx< ,x 32) (fxshl (fx+ ,x 3) 5)
+       (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
+             524398 1048687 2097264) (fx- ,x 32))))
+
+  ;; Single source of truth for 60-bit length transition packing (nw|base<<4|ew<<13|bl<<18|ew_mask<<35|nw_mask<<51).
+  (defmacro pack-len-expr (width base code)
+    `(let* ((c# ,code) (ew# (fxand c# 31)) (bl# (fxshr c# 5))
+            (ewm# (fx- (fxshl 1 ew#) 1)) (nwm# (fx- (fxshl 1 ,width) 1)))
+       (fxor ,width (fxor (fxshl ,base 4) (fxor (fxshl ew# 13)
+         (fxor (fxshl bl# 18) (fxor (fxshl ewm# 35) (fxshl nwm# 51))))))))
+
+  ;; Single source of truth for 58-bit offset transition packing (ow|nw<<5|base<<9|(1<<ow)<<18|nw_mask<<50).
+  (defmacro pack-off-expr (ow width base)
+    `(let ((ob# (fxshl 1 ,ow)) (nwm# (fx- (fxshl 1 ,width) 1)))
+       (fxor ,ow (fxor (fxshl ,width 5) (fxor (fxshl ,base 9) (fxor (fxshl ob# 18) (fxshl nwm# 50)))))))
+
   ;; The RFC literal length code entries hold (baseline * 32 + extra-bit count).
   (def- literal-code ((x i64)) -> i64
-    (if (fx< x 16) (fxshl x 5)
-      (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
-          (fx- x 16))))
+    (literal-code-expr x))
+
   ;; The RFC match length code entries use the same packed representation.
   (def- match-code ((x i64)) -> i64
-    (if (fx< x 32) (fxshl (fx+ x 3) 5)
-      (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
-            524398 1048687 2097264) (fx- x 32))))
+    (match-code-expr x))
+
   ;; Packs length transition with precomputed bitmasks into one non-negative 60-bit fixnum:
   ;; nw(4) | base(9)<<4 | ew(5)<<13 | baseline(17)<<18 | ((1<<ew)-1)(16)<<35 | ((1<<nw)-1)(9)<<51.
   (def- pack-len-entry ((width i64) (base i64) (code i64)) -> i64
@@ -103,11 +178,13 @@
            (ew-mask (fx- (fxshl 1 ew) 1)) (nw-mask (fx- (fxshl 1 width) 1)))
       (fxor width (fxor (fxshl base 4) (fxor (fxshl ew 13)
         (fxor (fxshl bl 18) (fxor (fxshl ew-mask 35) (fxshl nw-mask 51))))))))
+
   ;; Packs offset transition with precomputed (1<<ow) and ((1<<nw)-1) into one non-negative 58-bit fixnum:
   ;; ow(5) | nw(4)<<5 | base(9)<<9 | (1<<ow)(32)<<18 | ((1<<nw)-1)(8)<<50.
   (def- pack-off-entry ((ow i64) (width i64) (base i64)) -> i64
     (let ((ob (fxshl 1 ow)) (nw-mask (fx- (fxshl 1 width) 1)))
       (fxor ow (fxor (fxshl width 5) (fxor (fxshl base 9) (fxor (fxshl ob 18) (fxshl nw-mask 50)))))))
+
   ;; Converts a plain entry (sym|width<<8|base<<12) into a packed 60-bit/58-bit sequence entry for kind 0, 1, or 2.
   ;; Bounds-checks sym and masks width/base so forged Fse tables fail closed instead of trapping OOB.
   (def decorate-entry ((entry i64) (sym i64) (kind i64)) -> i64
@@ -117,51 +194,160 @@
             ((fx= kind 1) (if (or (fx< sym 0) (fx>= sym 32)) 0 (pack-off-entry sym w b)))
             ((fx= kind 2) (if (or (fx< sym 0) (fx>= sym 53)) 0 (pack-len-entry w b (match-code sym))))
             (t entry))))
-  ;; Zero-call leaf transition builder for length FSE tables (LL=0, ML=2) backed by verified literal-code/match-code & pack-len-entry.
-  (def- transitions-len ((tab !i64-vec) (pos i64) (size i64) (lg1 i64) (next !i32-vec) (kind i64)) -> i64-vec
+
+  ;; Zero-alloc leaf transition builder for literal-length FSE tables (kind=0) writing directly into tab[off..off+size).
+  (def- transitions-ll-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
     (if (fx= pos size) tab
-      (let* ((sym (i64-vec-ref tab pos)) (n (i32-vec-ref next sym))
-             (width (fx- lg1 (fx- 64 (i64-clz n)))) (base (fx- (fxshl n width) size))
-             (val (pack-len-entry width base (if (fx= kind 0) (literal-code sym) (match-code sym)))))
-        (transitions-len (i64-vec-set tab pos val) (fx+ pos 1) size lg1 (i32-vec-set next sym (fx+ n 1)) kind))))
-  ;; Zero-call leaf transition builder for offset FSE tables (kind=1) backed by verified pack-off-entry.
-  (def- transitions-off ((tab !i64-vec) (pos i64) (size i64) (lg1 i64) (next !i32-vec)) -> i64-vec
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (pack-len-expr width base (literal-code-expr sym))))
+        (transitions-ll-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
+  ;; Zero-alloc leaf transition builder for match-length FSE tables (kind=2) writing directly into tab[off..off+size).
+  (def- transitions-ml-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
     (if (fx= pos size) tab
-      (let* ((sym (i64-vec-ref tab pos)) (n (i32-vec-ref next sym))
-             (width (fx- lg1 (fx- 64 (i64-clz n)))) (base (fx- (fxshl n width) size))
-             (val (pack-off-entry sym width base)))
-        (transitions-off (i64-vec-set tab pos val) (fx+ pos 1) size lg1 (i32-vec-set next sym (fx+ n 1))))))
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (pack-len-expr width base (match-code-expr sym))))
+        (transitions-ml-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
+  ;; Zero-call leaf transition builder for offset FSE tables (kind=1) writing directly into tab[off..off+size).
+  (def- transitions-off-into ((tab !i64-vec) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> !i64-vec
+    (if (fx= pos size) tab
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (pack-off-expr sym width base)))
+        (transitions-off-into (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
   ;; Zero-call leaf transition builder for plain Huffman-weight FSE tables (kind=-1).
-  (def- transitions-plain ((tab !i64-vec) (pos i64) (size i64) (lg1 i64) (next !i32-vec)) -> i64-vec
+  (def- transitions-plain ((tab !i64-vec) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> i64-vec
     (if (fx= pos size) tab
-      (let* ((sym (i64-vec-ref tab pos)) (n (i32-vec-ref next sym))
-             (width (fx- lg1 (fx- 64 (i64-clz n)))) (base (fx- (fxshl n width) size))
+      (let* ((sym (fse-u64-fx (u64 (i64-vec-ref tab pos)) 255)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (fxor sym (fxor (fxshl width 8) (fxshl base 12)))))
-        (transitions-plain (i64-vec-set tab pos val) (fx+ pos 1) size lg1 (i32-vec-set next sym (fx+ n 1))))))
+        (transitions-plain (i64-vec-set tab pos val) (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
   ;; RFC 8878 Table-spread step (size/2 + size/8 + 3), always odd and coprime to size = 2^lg for lg >= 4.
   (def- fse-spread-step ((size i64)) -> i64
     (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
-  ;; Constructs a decode table from an already checked distribution.
-  (def- build ((counts i32-vec) (lg i64) (kind i64)) -> Fse
+
+  ;; Places low-probability symbols at the end of tab[off..off+size) in symbol order (fixed 1280 packed table).
+  (def- rare-1280 ((counts i32-vec) (clen i64) (i i64) (top i64) (off i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (cond ((fx>= i clen) tab)
+          ((fx= (i32-vec-ref counts i) -1)
+           (rare-1280 counts clen (fx+ i 1) (fx- top 1) off (i64-vec-set tab (fx+ off top) i)))
+          (t (rare-1280 counts clen (fx+ i 1) top off tab))))
+
+  ;; Spreads all positive frequency counts into fixed 1280 packed table tab[off..off+size): 100% zero-call leaf.
+  (def- spread-1280 ((counts i32-vec) (clen i64) (i i64) (n i64) (pos i64) (step i64) (mask i64) (top i64)
+                     (off i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx> n 0)
+      (if (fx> pos top)
+        (spread-1280 counts clen i n (fxand (fx+ pos step) mask) step mask top off tab)
+        (spread-1280 counts clen i (fx- n 1) (fxand (fx+ pos step) mask) step mask top off
+                     (i64-vec-set tab (fx+ off pos) i)))
+      (let ((j (fx+ i 1)))
+        (if (fx>= j clen) tab
+          (spread-1280 counts clen j (i32-vec-ref counts j) pos step mask top off tab)))))
+
+  ;; Zero-alloc PWF-hoisted leaf transition builder for literal-length FSE (kind=0) into packed 1280 table.
+  ;; Uses fse-u64-fx (zero imul/jo, proves sym<=63) and lg63 = lg - 63; single-source pack-len-expr/literal-code-expr.
+  (def- transitions-ll-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
+    (if (fx= pos size) tab
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (if (fx< sym 16)
+                    (fxor width (fxor (fxshl base 4) (fxor (fxshl sym 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
+                    (pack-len-expr width base (literal-code-expr sym)))))
+        (transitions-ll-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
+  ;; Zero-alloc PWF-hoisted leaf transition builder for match-length FSE (kind=2) into packed 1280 table.
+  ;; Uses fse-u64-fx (zero imul/jo, proves sym<=63) and lg63 = lg - 63; single-source pack-len-expr/match-code-expr.
+  (def- transitions-ml-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
+    (if (fx= pos size) tab
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (if (fx< sym 32)
+                    (fxor width (fxor (fxshl base 4) (fxor (fxshl (fx+ sym 3) 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
+                    (pack-len-expr width base (match-code-expr sym)))))
+        (transitions-ml-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
+  ;; Zero-call PWF-hoisted leaf transition builder for offset FSE (kind=1) into packed 1280 table.
+  (def- transitions-off-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next !i32-vec)) -> (!i64-vec 1280)
+    (if (fx= pos size) tab
+      (let* ((idx (fx+ off pos)) (sym (fse-u64-fx (u64 (i64-vec-ref tab idx)) 63)) (n (i32-vec-ref next sym))
+             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
+             (val (pack-off-expr sym width base)))
+        (transitions-off-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+
+  ;; Builds a sequence FSE table directly into caller-owned packed (!i64-vec 1280) dst[off..off+2^lg).
+  (def build-into-1280 ((counts i32-vec) (lg i64) (kind i64) (off i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((size (fxshl 1 lg)) (mask (fx- size 1)) (stride (fse-spread-step size))
+           (clen (i32-vec-len counts))
            (top (reserved-top counts 0 mask))
-           ((tab !i64-vec) (rare counts 0 mask (i64-vec-make size 0)))
-           ((slots !i64-vec) (spread counts 0 (i32-vec-ref counts 0) 0 stride mask top tab))
-           ((cur !i32-vec) (start-cursors counts 0 (i32-vec-make (i32-vec-len counts) 0)))
-           (lg1 (fx+ lg 1)))
-      (make-fse lg
-        (cond ((or (fx= kind 0) (fx= kind 2)) (transitions-len slots 0 size lg1 cur kind))
-              ((fx= kind 1) (transitions-off slots 0 size lg1 cur))
-              (t (transitions-plain slots 0 size lg1 cur))))))
+           ((tab (!i64-vec 1280)) (rare-1280 counts clen 0 mask off dst))
+           ((slots (!i64-vec 1280)) (spread-1280 counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab))
+           ((cur !i32-vec) (start-cursors counts 0 (i32-vec-make clen 0)))
+           (lg63 (fx- lg 63)))
+      (cond ((fx= kind 0) (transitions-ll-1280 slots off 0 size lg63 cur))
+            ((fx= kind 1) (transitions-off-1280 slots off 0 size lg63 cur))
+            (t (transitions-ml-1280 slots off 0 size lg63 cur)))))
+
+  ;; Builds a sequence FSE table directly into caller-owned dst[off..off+2^lg) with zero intermediate table allocation.
+  (def- build-into ((counts i32-vec) (lg i64) (kind i64) (off i64) (dst !i64-vec)) -> !i64-vec
+    (let* ((size (fxshl 1 lg)) (mask (fx- size 1)) (stride (fse-spread-step size))
+           (clen (i32-vec-len counts))
+           (top (reserved-top counts 0 mask))
+           ((tab !i64-vec) (rare-into counts clen 0 mask off dst))
+           ((slots !i64-vec) (spread-into counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab))
+           ((cur !i32-vec) (start-cursors counts 0 (i32-vec-make clen 0)))
+           (lg63 (fx- lg 63)))
+      (cond ((fx= kind 0) (transitions-ll-into slots off 0 size lg63 cur))
+            ((fx= kind 1) (transitions-off-into slots off 0 size lg63 cur))
+            (t (transitions-ml-into slots off 0 size lg63 cur)))))
+
+  ;; Constructs a standalone decode table from an already checked distribution.
+  (def- build ((counts i32-vec) (lg i64) (kind i64)) -> Fse
+    (let ((size (fxshl 1 lg)))
+      (if (fx< kind 0)
+        (let* ((mask (fx- size 1)) (stride (fse-spread-step size)) (clen (i32-vec-len counts))
+               (top (reserved-top counts 0 mask))
+               ((tab !i64-vec) (rare-into counts clen 0 mask 0 (i64-vec-make size 0)))
+               ((slots !i64-vec) (spread-into counts clen 0 (i32-vec-ref counts 0) 0 stride mask top 0 tab))
+               ((cur !i32-vec) (start-cursors counts 0 (i32-vec-make clen 0))))
+          (make-fse lg (transitions-plain slots 0 size (fx- lg 63) cur)))
+        (make-fse lg (build-into counts lg kind 0 (i64-vec-make size 0))))))
+
   ;; Per-kind accuracy-log ceiling enforcing RFC 8878 bounds so 60-bit sequence packing never overflows.
   (def- max-log-for-kind ((kind i64)) -> i64
-    (cond ((fx= kind -1) 15) ((fx= kind 1) 8) ((or (fx= kind 0) (fx= kind 2)) 9) (t -1)))
+    (cond
+      ((fx= kind -1) 15)
+      ((fx= kind 1) 8)
+      ((or (fx= kind 0) (fx= kind 2)) 9)
+      (t -1)))
+
   ;; True iff kind and alphabet size symbols are legal for read-coded-fse without OOB sequence table indexing.
   (def- valid-fse-kind? ((kind i64) (symbols i64)) -> bool
-    (cond ((fx= kind -1) (and (fx>= symbols 1) (fx<= symbols 256)))
-          ((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 36)))
-          ((fx= kind 1) (and (fx>= symbols 1) (fx<= symbols 32)))
-          ((fx= kind 2) (and (fx>= symbols 1) (fx<= symbols 53))) (t nil)))
+    (cond
+      ((fx= kind -1) (and (fx>= symbols 1) (fx<= symbols 256)))
+      ((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 36)))
+      ((fx= kind 1) (and (fx>= symbols 1) (fx<= symbols 32)))
+      ((fx= kind 2) (and (fx>= symbols 1) (fx<= symbols 53)))
+      (t nil)))
+
+  ;; Parses and validates an FSE header and normalized symbol counts, returning (values log next-pos counts).
+  (def read-fse-counts ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64)) -> (values i64 i64 i32-vec)
+    (let ((empty (i32-vec-make 0 0)))
+      (if (or (fx< p 0) (fx>= p end) (fx> end (len s))
+              (fx< max-log 5) (fx> max-log (max-log-for-kind kind))
+              (not (valid-fse-kind? kind symbols)))
+        (values -1 -1 empty)
+        (let ((lg (fx+ 5 (fxand (byte s p) 15))))
+          (if (fx> lg max-log) (values -1 -1 empty)
+            (bind ((next i64) (counts i32-vec))
+              (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 1 (i32-vec-make symbols 0))
+              (if (fx< next 0) (values -1 -1 empty) (values lg next counts))))))))
+
   ;; Builds a custom table with optional sequence codes in one pass over the spread slots, validating bounds at entry.
   (def read-coded-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64)) -> (values Fse i64)
     (if (or (fx< p 0) (fx>= p end) (fx> end (len s))
@@ -173,35 +359,64 @@
           (bind ((next i64) (counts i32-vec))
             (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 (if (fx< kind 0) 2 1) (i32-vec-make symbols 0))
             (if (fx< next 0) (values (no-fse) -1) (values (build counts lg kind) next)))))))
+
   ;; Huffman weight decoding uses plain symbol and transition fields.
   (def read-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64)) -> (values Fse i64)
     (read-coded-fse s p end symbols max-log -1))
+
   ;; Treats a constant symbol as a one-state FSE table with a zero-bit transition.
   (def rle-fse ((sym i64)) -> Fse (make-fse 0 (i64-vec-make 1 sym)))
-  ;; Precomputed RFC 8878 Appendix A tables. Each entry packs symbol, width, and baseline.
-  (def default-fse ((kind i64)) -> Fse
+
+  ;; Single .rodata source of truth for RFC 8878 Appendix A default FSE tables (zero heap list allocation, zero duplication).
+  (def- default-raw-vec ((kind i64)) -> (vec i64)
     (cond
       ((fx= kind 0)
-       (make-fse 6 (i64-vec-from-list '(1024 66560 132353 1283 1284 1286 1287 1289 1290 1292 1550 1296 1298 1299 1301 1302
-                                          1304 132377 1306 1563 1565 1567 132096 1025 1282 132356 1285 132359 1288 132362
-                                          1291 1549 132368 1297 132371 1300 132374 1303 1049 66585 132378 1564 1566 197632
-                                          66561 132354 132355 132357 132358 132360 132361 132363 132364 1551 132369 132370
-                                          132372 132373 132375 132376 1571 1570 1569 1568))))
+       #(1024 66560 132353 1283 1284 1286 1287 1289 1290 1292 1550 1296 1298 1299 1301 1302
+         1304 132377 1306 1563 1565 1567 132096 1025 1282 132356 1285 132359 1288 132362
+         1291 1549 132368 1297 132371 1300 132374 1303 1049 66585 132378 1564 1566 197632
+         66561 132354 132355 132357 132358 132360 132361 132363 132364 1551 132369 132370
+         132372 132373 132375 132376 1571 1570 1569 1568))
       ((fx= kind 1)
-       (make-fse 5 (i64-vec-from-list '(1280 1030 1289 1295 1301 1283 1031 1292 1298 1303 1285 1032 1294 1300 1282 66567
-                                          1291 1297 1302 1284 66568 1293 1299 1281 66566 1290 1296 1308 1307 1306 1305 1304))))
+       #(1280 1030 1289 1295 1301 1283 1031 1292 1298 1303 1285 1032 1294 1300 1282 66567
+         1291 1297 1302 1284 66568 1293 1299 1281 66566 1290 1296 1308 1307 1306 1305 1304))
       (t
-       (make-fse 6 (i64-vec-from-list '(1536 1025 132354 1283 1285 1286 1288 1546 1549 1552 1555 1558 1561 1564 1567 1569
-                                          1571 1573 1575 1577 1579 1581 66561 1026 132355 1284 132358 1287 1545 1548 1551
-                                          1554 1557 1560 1563 1566 1568 1570 1572 1574 1576 1578 1580 132097 197633 66562
-                                          132356 132357 132359 132360 1547 1550 1553 1556 1559 1562 1565 1588 1587 1586 1585
-                                          1584 1583 1582))))))
-  ;; Decorates a plain FSE table into 60-bit/58-bit sequence entries via the verified single source of truth decorate-entry.
-  (def- decorate-table-loop ((src i64-vec) (i i64) (n i64) (kind i64) (dst !i64-vec)) -> i64-vec
+       #(1536 1025 132354 1283 1285 1286 1288 1546 1549 1552 1555 1558 1561 1564 1567 1569
+         1571 1573 1575 1577 1579 1581 66561 1026 132355 1284 132358 1287 1545 1548 1551
+         1554 1557 1560 1563 1566 1568 1570 1572 1574 1576 1578 1580 132097 197633 66562
+         132356 132357 132359 132360 1547 1550 1553 1556 1559 1562 1565 1588 1587 1586 1585
+         1584 1583 1582))))
+
+  ;; Copies plain Appendix A entries from .rodata vector into dst[0..n).
+  (def- copy-raw-into ((dst !i64-vec) (src (vec i64)) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst
-      (let ((e (i64-vec-ref src i)))
-        (decorate-table-loop src (fx+ i 1) n kind (i64-vec-set dst i (decorate-entry e (fse-symbol e) kind))))))
-  ;; Decorated RFC 8878 Appendix A tables built directly via default-fse and verified decorate-entry (zero duplicated tables).
+      (copy-raw-into (i64-vec-set dst i (at src i)) src (fx+ i 1) n)))
+
+  ;; Decorates Appendix A entries via Lean-verified decorate-entry into dst[0..n).
+  (def- decorate-raw-into ((dst !i64-vec) (src (vec i64)) (kind i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst
+      (let ((e (at src i)))
+        (decorate-raw-into (i64-vec-set dst i (decorate-entry e (fxand e 255) kind)) src kind (fx+ i 1) n))))
+
+  ;; Zero-call PWF-hoisted decorator of Appendix A entries directly into packed (!i64-vec 1280) dst[off..off+n).
+  (def- decorate-raw-1280 ((dst (!i64-vec 1280)) (off i64) (src (vec i64)) (kind i64) (i i64) (n i64)) -> (!i64-vec 1280)
+    (if (fx>= i n) dst
+      (let* ((e (at src i)) (sym (fxand e 255)) (w (fxand (fxshr e 8) 15)) (b (fxand (fxshr e 12) 511))
+             (v (cond ((fx= kind 0) (pack-len-expr w b (literal-code-expr sym)))
+                      ((fx= kind 1) (pack-off-expr sym w b))
+                      (t (pack-len-expr w b (match-code-expr sym))))))
+        (decorate-raw-1280 (i64-vec-set dst (fx+ off i) v) off src kind (fx+ i 1) n))))
+
+  ;; Precomputed RFC 8878 Appendix A tables. Each entry packs symbol, width, and baseline.
+  (def default-fse ((kind i64)) -> Fse
+    (let ((lg (if (fx= kind 1) 5 6)) (n (if (fx= kind 1) 32 64)))
+      (make-fse lg (copy-raw-into (i64-vec-make n 0) (default-raw-vec kind) 0 n))))
+
+  ;; Copies Lean-verified decorated RFC 8878 Appendix A table directly into packed (!i64-vec 1280) dst[off..off+size).
+  (def copy-default-into-1280 ((kind i64) (off i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((n (if (fx= kind 1) 32 64)))
+      (decorate-raw-1280 dst off (default-raw-vec kind) kind 0 n)))
+
+  ;; Pre-decorated RFC 8878 Appendix A tables via Lean-verified decorate-entry (single source of truth).
   (def default-coded-fse ((kind i64)) -> Fse
-    (let* ((raw (default-fse kind)) (tab (fse-tab raw)) (n (i64-vec-len tab)))
-      (make-fse (fse-log raw) (decorate-table-loop tab 0 n kind (i64-vec-make n 0))))))
+    (let ((lg (if (fx= kind 1) 5 6)) (n (if (fx= kind 1) 32 64)))
+      (make-fse lg (decorate-raw-into (i64-vec-make n 0) (default-raw-vec kind) kind 0 n)))))

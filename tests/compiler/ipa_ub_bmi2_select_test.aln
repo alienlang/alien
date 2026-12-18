@@ -1,0 +1,253 @@
+#!/usr/bin/env alien-run
+;;; Regression and adversarial soundness tests for general-purpose compiler optimizations:
+;;;   1. CPUID-gated BMI2 3-operand variable shifts (shlx/shrx/sarx), ALIEN_NO_BMI2=1 parity,
+;;;      _bo/_bm2 parameter collision safety, -Os opt-out, --lib --freestanding safety, and --image verify.
+;;;   2. IPA upper-bound (ipa-ub) and dominated span BCE (dsb) soundness: exported/closure unguarded callers,
+;;;      2-caller unguarded OOB, l.sub underflow (i = -2^60), mask overflow (2^60-1 + 1), modular signed-wrap,
+;;;      ub3 K=0 OOB, R4 dead-param drop stripping stale ipa-ub, diamond merge, and valid uiv2 parity.
+;;;   3. Scalar l.select branchless codegen under spill pressure, aliased operands, and frameless leaf functions.
+(import sh :as sh)
+(import str :as s)
+
+;; Prints a failure diagnostic and returns exit code 1.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] ipa_ub_bmi2_select_test: " msg)) 1))
+
+;; Builds the BMI2, _bo/_bm2 collision, and l.select (spilled + frameless) guest functions.
+(def- guest-bmi2-select-src () -> str
+  (cat
+    "(module w10_sound\n"
+    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write)\n"
+    "  (def bmi2-run ((v u8-vec) (a i64) (b i64) (c i64) (n i64) (acc i64)) -> i64\n"
+    "    (if (fx>= n (u8-vec-len v)) acc\n"
+    "      (let* ((k1 (fxand (fx+ n (u8-vec-ref v n)) 15)) (k2 (fxand (fx+ n 3) 15)) (k3 (fxand (fx+ n 7) 15))\n"
+    "             (x1 (fxshl a k1)) (x2 (fxshr b k2)) (x3 (fxshr (fxxor c -1) k3))\n"
+    "             (x4 (fxshl (fx+ a n) k2)) (x5 (fxshr (fx+ b n) k3)) (x6 (fxshl (fxand c 4095) k1)))\n"
+    "        (bmi2-run v (fxxor a x2) (fx+ b 13) (fxxor c x1) (fx+ n 1)\n"
+    "                  (fxxor acc (fx+ (fx+ x1 x2) (fx+ (fx+ x3 x4) (fx+ x5 x6))))))))\n"
+    "  (def bmi2-collide ((v u8-vec) (a i64) (a_bo i64) (a_bm2 i64) (n i64) (acc i64)) -> i64\n"
+    "    (if (fx>= n (u8-vec-len v)) (fx+ acc (fx+ a (fx+ a_bo a_bm2)))\n"
+    "      (let* ((k1 (fxand (fx+ n (u8-vec-ref v n)) 15)) (k2 (fxand (fx+ n 5) 15))\n"
+    "             (x1 (fxshl a k1)) (x2 (fxshr a_bo k2)) (x3 (fxshl a_bm2 k2))\n"
+    "             (x4 (fxshr (fx+ a a_bo) k1)))\n"
+    "        (bmi2-collide v (fxxor a x2) (fx+ a_bo x3) (fxxor a_bm2 x1) (fx+ n 1)\n"
+    "                      (fxxor acc (fx+ (fx+ x1 x2) (fx+ x3 x4)))))))\n"
+    "  (def- sel-frameless ((c i64) (x i64) (y i64)) -> i64\n"
+    "    (let* ((a (if (fx= (fxand c 1) 0) (fx+ x 1234567) (fx- y 7654321)))\n"
+    "           (b (if (fx= (fxand c 2) 0) (fxxor a 111111) (fx+ a 222222))))\n"
+    "      (if (fx< c 5) a b)))\n"
+    "  (def- sel-spill ((k i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)\n"
+    "                   (g i64) (h i64) (p i64) (q i64) (r i64) (s i64) (acc i64)) -> i64\n"
+    "    (if (fx<= n 0) (fx+ acc (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ (fx+ e f) (fx+ (fx+ g h) (fx+ (fx+ p q) (fx+ r s)))))))\n"
+    "      (let* ((t1 (fx= (fxand (fx+ k n) 1) 0)) (t2 (fx= (fxand (fx+ k n) 2) 0))\n"
+    "             (v1 (if t1 a b)) (v2 (if t2 c d)) (v3 (if t1 e e))\n"
+    "             (v4 (if t2 g h)) (v5 (if t1 p q)) (v6 (if t2 r s))\n"
+    "             (na (if t1 v1 (fx+ a 1))) (nb (if t2 (fx+ b 3) v2)))\n"
+    "        (sel-spill (fx+ k 5) (fx- n 1) na nb v2 v1 v3 v4 v5 v6 (fx+ p 1) (fx- q 1) (fx+ r 2) (fx- s 2)\n"
+    "                   (fxxor acc (fx+ (fx+ v1 v2) (fx+ (fx+ v3 v4) (fx+ v5 v6))))))))\n"))
+
+;; Builds the adversarial IPA-UB, DSB, shift-factoring, R4 dead-param, and diamond-merge soundness cases.
+(def- guest-soundness-src () -> str
+  (cat
+    "  (def- priv-rw-leaf ((v !u8-vec) (i i64) (w bool)) -> i64\n"
+    "    (if w (u8-vec-ref (u8-vec-set v i 99) i) (u8-vec-ref v i)))\n"
+    "  (def- call-priv-guarded ((v !u8-vec) (i i64)) -> i64\n"
+    "    (if (and (fx>= i 0) (fx< i (u8-vec-len v))) (priv-rw-leaf v i nil) -1))\n"
+    "  (def unguarded-read ((v !u8-vec) (i i64)) -> i64 (priv-rw-leaf v i nil))\n"
+    "  (def unguarded-write ((v !u8-vec) (i i64)) -> i64 (priv-rw-leaf v i t))\n"
+    "  (def- sub-underflow ((v u8-vec) (i i64) (d i64)) -> i64\n"
+    "    (if (fx<= i (u8-vec-len v)) (u8-vec-ref v (fx- i d)) -1))\n"
+    "  (def- mask-ovf-write ((v !u8-vec) (x i64)) -> !u8-vec\n"
+    "    (let ((idx (fx+ (fxand x 1152921504606846975) 1)))\n"
+    "      (u8-vec-set-u32 v idx 305419896)))\n"
+    "  (def- sf-sub-wrap ((x i64)) -> i64\n"
+    "    (fxshr (fxshl (fx- (fxand x 1152921504606846975) 1) 3) 3))\n"
+    "  (def- r4-dead-param-leaf ((dead i64) (v u8-vec) (i i64) (j i64)) -> i64\n"
+    "    (fx+ (u8-vec-ref v i) (u8-vec-ref v j)))\n"
+    "  (def- call-r4-guarded ((v u8-vec) (i i64) (j i64)) -> i64\n"
+    "    (if (and (fx>= i 0) (fx< i (u8-vec-len v))) (r4-dead-param-leaf 0 v i j) -1))\n"
+    "  (def- diamond-merge ((v u8-vec) (i i64) (flag bool)) -> i64\n"
+    "    (let ((x (if (or flag (and (fx>= i 0) (fx< i (u8-vec-len v)))) i 0)))\n"
+    "      (u8-vec-ref v x)))\n"
+    "  (def- wrap-leaf ((out !u8-vec) (se i64) (left i64) (last i64)) -> !u8-vec\n"
+    "    (let* ((sd (fx- se last)) (sc (fx- sd left)) (sa (fx- sc left))\n"
+    "           (oa (fxand sa 1048575)))\n"
+    "      (u8-vec-set-u32 out oa 305419896)))\n"
+    "  (def- call-wrap-guarded ((out !u8-vec) (se i64) (left i64) (last i64)) -> !u8-vec\n"
+    "    (if (and (fx>= se 0) (fx>= left 10) (fx>= last 10) (fx<= (fx+ se 4) (u8-vec-len out)))\n"
+    "      (wrap-leaf out se left last) out))\n"
+    "  (def- ub3-k0-leaf ((s str) (ap i64)) -> i64\n"
+    "    (let ((b (fxshr ap 3)))\n"
+    "      (if (u64= (bytes-u64-at s b) (u64 0)) 0 1)))\n"
+    "  (def- call-ub3-k0 ((s str) (ap i64)) -> i64\n"
+    "    (let ((lim (fxshl (len s) 3)))\n"
+    "      (if (and (fx>= ap 0) (fx< ap lim)) (ub3-k0-leaf s ap) -1)))\n"
+    "  (def- r2-c1-leaf ((v !u8-vec) (ap i64) (x i64) (n i64)) -> i64\n"
+    "    (if (fx<= n 0) 0\n"
+    "      (let ((d (fx- ap (fxand x 7))))\n"
+    "        (if (fx>= d 0) (fx+ (u8-vec-ref v (fxshr d 3)) (r2-c1-leaf v d x (fx- n 1))) 0))))\n"
+    "  (def- call-r2-c1 ((v !u8-vec) (ap i64) (x i64) (n i64)) -> i64\n"
+    "    (if (fx<= ap (fxshl (fx- (u8-vec-len v) 1) 3)) (r2-c1-leaf v ap x n) -1))\n"
+    "  (def- r2-c2-leaf ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "    (if (fx<= n 0) acc\n"
+    "      (bind (a b) (if (u64>= (u64 i) (u64 (u8-vec-len v))) (values (fx+ acc 1) 2) (values (fx+ acc 3) 4))\n"
+    "        (r2-c2-leaf v i (fx- n 1) (fx+ (fx+ a b) (u8-vec-ref v i))))))\n"
+    "  (def- call-r2-c2 ((v u8-vec) (i i64) (n i64)) -> i64\n"
+    "    (if (fx>= (u8-vec-len v) 4) (r2-c2-leaf v i n 0) -1))\n"
+    "  (def- uiv2-copy-loop ((v !u8-vec) (o i64) (ocap i64) (k i64)) -> !u8-vec\n"
+    "    (if (or (fx<= k 0) (fx> (fx+ o 8) ocap)) v\n"
+    "      (let* ((w (u8-vec-u32-at v (fx- o 8)))\n"
+    "             ((v1 !u8-vec) (u8-vec-set-u32 v o w))\n"
+    "             ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ o 4) (fxxor w 255))))\n"
+    "        (uiv2-copy-loop v2 (fx+ o 8) ocap (fx- k 1)))))\n"
+    "  (def- run-uiv2 ((n i64)) -> i64\n"
+    "    (let* (((v0 !u8-vec) (u8-vec-make 128 0))\n"
+    "           ((v1 !u8-vec) (u8-vec-set-u32 v0 0 16909060))\n"
+    "           ((v2 !u8-vec) (u8-vec-set-u32 v1 4 84281096))\n"
+    "           (cap (fx- (u8-vec-len v2) 16))\n"
+    "           ((v3 !u8-vec) (if (and (fx>= cap 16) (fx<= (fx+ cap 16) (u8-vec-len v2)))\n"
+    "                           (uiv2-copy-loop v2 8 cap n) v2)))\n"
+    "      (fx+ (u8-vec-u32-at v3 24) (u8-vec-u32-at v3 28))))\n"
+    "  (def- trapped-p ((r (vec any))) -> bool (not (eq (vec-ref r 0) 'ok)))\n"
+    "  (def main () -> i64 !try\n"
+    "    (let* ((v (u8-vec-make 16 7))\n"
+    "           (b1 (bmi2-run v 123456789 987654321 55555555 0 0))\n"
+    "           (b2 (bmi2-collide v 111 222 333 0 0))\n"
+    "           (s1 (sel-spill 1 32 1 2 3 4 5 6 7 8 9 10 11 12 0))\n"
+    "           (sf (fx+ (sel-frameless 3 10 20) (sel-frameless 6 30 40)))\n"
+    "           (u1 (run-uiv2 10))\n"
+    "           (t-gd (fx= (call-priv-guarded (u8-vec-make 16 7) 4) 7))\n"
+    "           (t-er (trapped-p (xa-try (lambda () (unguarded-read (u8-vec-make 16 7) 9999)))))\n"
+    "           (t-ew (trapped-p (xa-try (lambda () (unguarded-write (u8-vec-make 16 7) 9999)))))\n"
+    "           (t-cl (trapped-p (xa-try (lambda () (funcall (lambda ((k i64)) (priv-rw-leaf (u8-vec-make 16 7) k nil)) 9999)))))\n"
+    "           (t-su (trapped-p (xa-try (lambda () (sub-underflow v -1152921504606846976 1)))))\n"
+    "           (t-mo (trapped-p (xa-try (lambda () (mask-ovf-write (u8-vec-make 16 0) -1)))))\n"
+    "           (t-sw (fx= (sf-sub-wrap -1) -2))\n"
+    "           (t-r4 (trapped-p (xa-try (lambda () (call-r4-guarded v 2 999)))))\n"
+    "           (t-dm (trapped-p (xa-try (lambda () (diamond-merge v 999 t)))))\n"
+    "           (t-wr (trapped-p (xa-try (lambda ()\n"
+    "                   (call-wrap-guarded (u8-vec-make 64 0) 50 576460752303423688 576460752303423498)))))\n"
+    "           (t-u3 (trapped-p (xa-try (lambda () (call-ub3-k0 \"01234567\" 56)))))\n"
+    "           (t-c1 (trapped-p (xa-try (lambda () (call-r2-c1 (u8-vec-make 16 7) -1152921504606846976 1 1)))))\n"
+    "           (t-c2 (trapped-p (xa-try (lambda () (call-r2-c2 (u8-vec-make 16 7) 100000000000 1)))))\n"
+    "           (err (fx+ (if t-gd 0 1) (fx+ (if t-er 0 2) (fx+ (if t-ew 0 4) (fx+ (if t-cl 0 8)\n"
+    "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
+    "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
+    "                 (fx+ (if t-c1 0 4096) (fx+ (if t-c2 0 8192)\n"
+    "                 (if (and (fx= u1 33818367) (not (fx= b1 0)) (not (fx= s1 0))) 0 2048))))))))))))))))\n"
+    "      (if (fx= err 0) (fxxor (fxand (fx+ b1 b2) 65535) (fxand (fx+ s1 sf) 65535)) (fx- 0 err)))))\n"))
+
+;; Minimal freestanding scalar shift-loop export verifying --lib --freestanding -O2 never emits rt_has_bmi2.
+(def- freestanding-src () -> str
+  (cat
+    "(def- shift-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((k1 (fxand i 7)) (k2 (fxand (fx+ i 1) 7))\n"
+    "           (x1 (fxshl (fxand acc 65535) k1)) (x2 (fxshr x1 k2))\n"
+    "           (x3 (fxshl (fxand x2 65535) k2)) (x4 (fxshr x3 k1)))\n"
+    "      (shift-loop (fx+ i 1) n (fxand (fxxor x4 i) 1073741823)))))\n"
+    "(def shift-sum ((seed i64) (n i64)) -> i64 (shift-loop 0 n seed))\n"
+    "(export-c \"shift_sum\" shift-sum ((seed i64) (n i64)) -> i64)\n"))
+
+;; Runs a binary command (with optional leading env assignment) and returns trimmed stdout or an error.
+(def- run-out ((argv (list str)) (env-kv str) (label str)) -> (pair bool str) !exec
+  (let* ((cmd (if (equal env-kv "") argv (cons "env" (cons env-kv argv))))
+         (res (sh/exec-cmd cmd ""))
+         (rc (at res 0))
+         (out (s/trim (at res 1))))
+    (if (fx= rc 0) (cons t out)
+      (cons nil (cat label " failed (rc=" (str rc) "): " (s/trim (cat (at res 1) " " (at res 2))))))))
+
+;; Verifies BMI2 instructions are emitted at -O2 and suppressed at -Os when objdump is available.
+(def- check-bmi2-disasm ((b-o2 str) (b-os str)) -> i64 (!fs-ro !exec !io)
+  (let ((od (sh/which "objdump")))
+    (if (null od)
+      (progn (print "[SKIP] ipa_ub_bmi2_select_test: objdump not found (BMI2 disasm check skipped)") 0)
+      (let* ((r2 (sh/exec-cmd (list od "-d" "--disassemble=w10_sound/bmi2-run" b-o2) ""))
+             (t2 (at r2 1))
+             (has-o2 (and (fx= (at r2 0) 0) (fx>= (string-find t2 "shlx" 0) 0)
+                          (or (fx>= (string-find t2 "shrx" 0) 0) (fx>= (string-find t2 "sarx" 0) 0))))
+             (rs (sh/exec-cmd (list od "-d" "--disassemble=w10_sound/bmi2-run" b-os) ""))
+             (ts (at rs 1))
+             (no-os (and (fx= (at rs 0) 0) (fx< (string-find ts "shlx" 0) 0)
+                         (fx< (string-find ts "shrx" 0) 0) (fx< (string-find ts "sarx" 0) 0))))
+        (cond
+          ((not has-o2) (fail "expected BMI2 shlx and shrx/sarx in -O2 disassembly"))
+          ((not no-os) (fail "-Os build unexpectedly emitted BMI2 cloned arm"))
+          (t 0))))))
+
+;; Verifies --lib --freestanding -O2, reserved AIR attr rejection ((attr bmi2 t) / (attrs ipa-ub)), and --image ELF verification.
+(def- check-fs-and-image ((alien str) (irv str) (dir str) (src-path str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
+         (fs-src (cat dir "/fs_bmi2.aln"))
+         (fs-obj (cat dir "/fs_bmi2.o"))
+         (img-bin (cat dir "/img_o2"))
+         (img-dmp (cat dir "/img_o2.dmp"))
+         (_ (write-file fs-src (freestanding-src)))
+         (cfs (run-out (list alien "-O2" "--lib" "--freestanding" "--strict-types" "--caps" "none" "--file" fs-src "--out-obj" fs-obj) "" "compile freestanding"))
+         (bad-bmi2 "(air-module m1 (func f ((a i64) (b i64)) -> (i64) (block b0 () (= (r i64) (l.shl a b) (attr bmi2 t)) (ret r))))")
+         (bad-ipau "(air-module m1 (func f ((a i64)) -> (i64) (attrs ipa-ub) (block b0 () (ret a))))")
+         (good-air "(air-module m1 (func f ((a i64) (b i64)) -> (i64) (block b0 () (= (r i64) (l.shl a b)) (ret r))))")
+         (pb1 (if (and (car cfs) (sh/file-p comp))
+                (run-out (list comp "--call" "xa-air-parse-str" "--arg" bad-bmi2) "" "parse forged bmi2") cfs))
+         (pb2 (if (and (car pb1) (sh/file-p comp))
+                (run-out (list comp "--call" "xa-air-parse-str" "--arg" bad-ipau) "" "parse forged ipa-ub") pb1))
+         (pb3 (if (and (car pb2) (sh/file-p comp))
+                (run-out (list comp "--call" "xa-air-parse-str" "--arg" good-air) "" "parse valid air") pb2))
+         (pb-ok (and (car pb3)
+                     (or (not (sh/file-p comp))
+                         (and (fx>= (string-find (cdr pb1) "air-parse: reserved" 0) 0)
+                              (fx>= (string-find (cdr pb2) "air-parse: reserved" 0) 0)
+                              (fx>= (string-find (cdr pb3) "(t air-mod" 0) 0)))))
+         (cimg
+           (cond
+             ((and pb-ok (sh/file-p comp) (sh/file-p irv))
+              (run-out (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src-path "--arg" img-bin "--arg" img-dmp "--args" "(t)") "" "dump --image"))
+             (pb-ok pb3)
+             (t
+              (cons nil (cat "forged reserved attr check failed: " (cdr pb1) " / " (cdr pb2) " / " (cdr pb3))))))
+         (vimg (if (and (car cimg) (sh/file-p comp) (sh/file-p irv))
+                 (run-out (list irv "--air-file" img-dmp "--image" img-bin) "" "alien-ir-verify --image")
+                 cimg)))
+    (if (car vimg) 0 (fail (cdr vimg)))))
+
+;; Compiles and executes the guest across -O1, -O2 --verify-ir, -Os, ALIEN_NO_BMI2=1, GC64K, freestanding, --image, and AArch64.
+(def- run-in-dir ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (irv (if (sh/file-p "build/alien-ir-verify") "build/alien-ir-verify" "alien-ir-verify"))
+         (src-path (cat dir "/w10_sound.aln"))
+         (b-o1 (cat dir "/g_o1")) (b-o2 (cat dir "/g_o2")) (b-os (cat dir "/g_os")) (b-a64 (cat dir "/g_a64"))
+         (_ (write-file src-path (cat (guest-bmi2-select-src) (guest-soundness-src))))
+         (c1 (run-out (list alien "-O1" "--file" src-path "--bin" b-o1) "" "compile -O1"))
+         (c2 (if (car c1) (run-out (list alien "-O2" "-g" "--verify-ir" "--file" src-path "--bin" b-o2) "" "compile -O2") c1))
+         (cs (if (car c2) (run-out (list alien "-Os" "-g" "--verify-ir" "--file" src-path "--bin" b-os) "" "compile -Os") c2)))
+    (if (not (car cs)) (fail (cdr cs))
+      (let* ((r-o1 (run-out (list b-o1 "--call" "w10_sound/main") "" "run -O1"))
+             (r-o2 (if (car r-o1) (run-out (list b-o2 "--call" "w10_sound/main") "" "run -O2") r-o1))
+             (r-os (if (car r-o2) (run-out (list b-os "--call" "w10_sound/main") "" "run -Os") r-o2))
+             (r-nb (if (car r-os) (run-out (list b-o2 "--call" "w10_sound/main") "ALIEN_NO_BMI2=1" "run BMI2=0") r-os))
+             (r-gc (if (car r-nb) (run-out (list b-o2 "--gc-size" "65536" "--call" "w10_sound/main") "" "run GC64K") r-nb)))
+        (cond
+          ((not (car r-gc)) (fail (cdr r-gc)))
+          ((and (fx> (len (cdr r-o1)) 0) (string-eq-at (cdr r-o1) 0 "-")) (fail (cat "guest returned err=" (cdr r-o1) " on -O1")))
+          ((not (and (equal (cdr r-o1) (cdr r-o2)) (equal (cdr r-o1) (cdr r-os))
+                     (equal (cdr r-o1) (cdr r-nb)) (equal (cdr r-o1) (cdr r-gc))))
+           (fail (cat "parity mismatch: O1=" (cdr r-o1) " O2=" (cdr r-o2) " Os=" (cdr r-os) " BMI2=0=" (cdr r-nb) " GC64K=" (cdr r-gc))))
+          ((not (fx= (check-bmi2-disasm b-o2 b-os) 0)) 1)
+          ((not (fx= (check-fs-and-image alien irv dir src-path) 0)) 1)
+          (t
+           (let ((qemu (sh/which "qemu-aarch64")))
+             (if (null qemu)
+               (progn (print "[SKIP] ipa_ub_bmi2_select_test: qemu-aarch64 not found (AArch64 check skipped)")
+                      (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG parity=" (cdr r-o1) ")")) 0)
+               (let* ((ca (run-out (list alien "-O2" "--target" "aarch64" "--file" src-path "--bin" b-a64) "" "compile a64"))
+                      (ra (if (car ca) (run-out (list qemu b-a64 "--call" "w10_sound/main") "" "run a64") ca)))
+                 (cond
+                   ((not (car ra)) (fail (cdr ra)))
+                   ((not (equal (cdr ra) (cdr r-o1)))
+                    (fail (cat "AArch64 mismatch: x64=" (cdr r-o1) " a64=" (cdr ra))))
+                   (t (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG/A64 parity=" (cdr r-o1) ")")) 0)))))))))))
+
+;; CLI entrypoint for the IPA-UB, BMI2, and l.select soundness regression suite.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (sh/with-temp-dir "alien-w10-sound" run-in-dir))
