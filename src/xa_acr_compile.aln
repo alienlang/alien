@@ -1531,7 +1531,8 @@
                   (_xchk (xa-obj-check-exts ext-syms (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p
-                           (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)
+                           (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
+                             (if otel-p (cons "alien_otel_after_fork" g0) g0))
                            (cons "main" exp-csyms))))
              (cons (xa-obj-elf-emit
                      (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
