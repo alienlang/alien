@@ -2549,7 +2549,7 @@
         (xa-be-a64-leaf-chk-or-grp (cdr ps) i ptr56-p first slow acc)
         (let ((hit (if ptr56-p
                      (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
-                     (or (equal fty "u64") (equal fty "c-ptr")))))
+                     (or (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-raw60u")))))
           (cond
             ((not hit)
              (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p first slow acc))
@@ -2608,7 +2608,7 @@
                    ((equal fty "u32") (cons (list 'ubfm i i 61 31) acc))
                    ((equal fty "leaf-rawi32") (cons (list 'sbfm i i 0 31) acc))
                    ((equal fty "leaf-rawu32") (cons (list 'ubfm i i 0 31) acc))
-                   ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56") (equal fty "leaf-rawi64-61")) acc)
+                   ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56") (equal fty "leaf-rawi64-61") (equal fty "leaf-raw60u")) acc)
                    ((equal fty "leaf-rawbool") (cons (list 'cset i "ne") (cons (list 'tst-bm i 0 7) acc)))
                    (t (cons (list 'ubfm i i 61 60) acc)))))
           (xa-be-a64-leaf-tag-args (cdr ps) (fx+ i 1) a))))))
@@ -2660,6 +2660,8 @@
     (if (and (pairp r) (xa-be-leaf-legacy-tags-p (cdr r))) (car r) nil)))
 
 ;; Keep the ordinary trampoline unless both independent proofs pass (target-aware entry for Wave 4A-3).
+(def xa-be-a64-leaf-tramp-td-tags (d flbl idx general td)
+  (xa-be-a64-leaf-tramp3-try-td-tags d flbl idx general td))
 (def xa-be-a64-leaf-tramp-td (d flbl idx general td)
   (xa-be-a64-leaf-tramp3-try-td d flbl idx general td))
 

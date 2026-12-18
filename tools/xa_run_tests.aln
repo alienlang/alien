@@ -2229,7 +2229,9 @@
         "tests/compiler/selftest/xa_be_leaf_fixtures.aln"
         "tests/compiler/selftest/xa_be_leaf_tests.aln"
         "tests/compiler/selftest/xa_be_leaf_tests_b.aln"
+        "tests/compiler/selftest/xa_be_leaf_tests_b2.aln"
         "tests/compiler/selftest/xa_be_leaf_tests_c.aln"
+        "tests/compiler/selftest/xa_be_leaf_tests_d.aln"
         "tests/compiler/selftest/xa_acr_selftest.aln"))
 
 ;; Concatenate `files` relative to `repo` with newline separators into one string.

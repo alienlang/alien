@@ -430,33 +430,37 @@
     ((and (pairp (car ir)) (eq (car (car ir)) 'bl) (equal (nth 1 (car ir)) sym)) t)
     (t (xa-obj-a64-ir-uses-bl-p (cdr ir) sym))))
 ;; Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
-;; When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
-(def- xa-obj-a64-emit-tramps-indexed-loop (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p acc)
+;; When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry. Returns `(cons ir tags-map)`.
+(def- xa-obj-a64-emit-tramps-indexed-loop (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p tags-m acc)
   (if (null exps)
     (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
-      (cond
-        ((and (eq out-p 'size) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_enter_os"))
-         (xa-append-fast base (xa-be-a64-tramp-shared-helpers-os lib-p tgt-desc lse-p)))
-        ((and out-p (not (eq out-p 'size)) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_entry"))
-         (xa-append-fast base (xa-be-a64-tramp-shared-helpers-o2 lib-p tgt-desc lse-p)))
-        (t base)))
+      (cons
+        (cond
+          ((and (eq out-p 'size) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_enter_os"))
+           (xa-append-fast base (xa-be-a64-tramp-shared-helpers-os lib-p tgt-desc lse-p)))
+          ((and out-p (not (eq out-p 'size)) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_entry"))
+           (xa-append-fast base (xa-be-a64-tramp-shared-helpers-o2 lib-p tgt-desc lse-p)))
+          (t base))
+        tags-m))
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (tir (xa-be-a64-emit-export-c-tramp-lbl-opts-lse-out d lib-pfx tgt-desc flbl lib-p lse-p out-p))
-           (lir (xa-be-a64-leaf-tramp-td d flbl idx tir tgt-desc))
+           (lpr (xa-be-a64-leaf-tramp-td-tags d flbl idx tir tgt-desc))
+           (lir (car lpr))
+           (tm1 (if (pairp (cdr lpr)) (put tags-m (xa-ffi-exp-c-sym d) (cdr (cdr lpr))) tags-m))
            (lir1 (if (and align-p (pairp lir) (not (equal (car lir) '(align16-pad)))) (cons '(align16-pad) lir) lir)))
-      (xa-obj-a64-emit-tramps-indexed-loop (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p
+      (xa-obj-a64-emit-tramps-indexed-loop (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p tm1
         (cons lir1 acc)))))
 ;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
 ;; Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 (def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
   (let ((out-p (and (pairp exps) (not (xa-obj-leaf-short-catch-p tgt-desc)))))
-    (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p nil acc)))
+    (car (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p nil (map) acc))))
 ;; Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
-;; 16B-aligns export entries under strict `--lib -O2` (`align-p`).
+;; 16B-aligns export entries under strict `--lib -O2` (`align-p`). Returns `(cons ir tags-map)`.
 (def- xa-obj-a64-emit-tramps-indexed-size (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p size-p align-p acc)
   (let ((out-p (cond ((or (not (pairp exps)) (xa-obj-leaf-short-catch-p tgt-desc)) nil) (size-p 'size) (t t))))
-    (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p acc)))
+    (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p (map) acc)))
 ;; Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
 ;; placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
 (def xa-obj-a64-has-fn-p (fns nm)
@@ -1174,9 +1178,10 @@
 (def- xa-obj-x64-exp-tramps-ro (exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod)
   (let* ((exp-md (if (and lib-p (not skip-leaf) (pairp exps)) (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
          (align-p (and lib-p (xa-cmod-o2-strict-p cmod)))
-         (exp-ir (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod)) fn-lbl-map lib-p
-                   (if skip-leaf nil (xa-air-mod-funcs lmod1)) (if skip-leaf nil u-irs) exp-md align-p)))
-    (cons exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod "x86-64") cmod))))
+         (ep (xa-be-x64-emit-export-c-tramps-td-data-tags exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod)) fn-lbl-map lib-p
+               (if skip-leaf nil (xa-air-mod-funcs lmod1)) (if skip-leaf nil u-irs) exp-md align-p))
+         (exp-ir (car ep)))
+    (list exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod "x86-64") cmod) (cdr ep))))
 ;; Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
 (def- xa-obj-x64-mv-skip (lib-p lmod1 cmod0 fn-lbl-map)
   (if (and lib-p (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
@@ -1213,7 +1218,10 @@
       (let* ((exp-pr (xa-obj-x64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs
                        (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                            (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))) cmod2))
-             (exp-ir (car exp-pr)) (cmod2 (cdr exp-pr)) (u-irs (xa-obj-align-uirs-if lib-p cmod0 lmod1 u-irs nil))
+             (exp-ir (nth 0 exp-pr))
+             (cmod2 (nth 1 exp-pr))
+             (exp-tags (nth 2 exp-pr))
+             (u-irs (xa-obj-align-uirs-if lib-p cmod0 lmod1 u-irs nil))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
@@ -1224,7 +1232,7 @@
          (cb-ir (xa-obj-x64-use-err-h htake-p cb-ir))
          (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
                     (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
-         (lrt-out (xa-lrt-maybe-x64-out lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir u-refs0 kept-fns kept-flbls eb-p)))
+         (lrt-out (xa-lrt-maybe-x64-out lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)))
     (if (not (null lrt-out))
       lrt-out
       (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
@@ -1363,6 +1371,15 @@
            (next (if emit-p (cons (list 'lbl orig) (cons (list 'b alt) acc)) acc))
            (seen1 (if emit-p (xa-sb-put orig t seen) seen)))
       (xa-obj-a64-compact-stubs-live-m (cdr alts) names-m ref-m seen1 next))))
+;; Emit AArch64 export-c trampolines with packed leaf read-only LUT data and append referenced tables to `cmod`.
+(def- xa-obj-a64-exp-tramps-ro (exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod0 cmod2)
+  (let* ((exp-idx0 (if (and lib-p (pairp exps) (not skip-leaf)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod1) u-irs (map)) nil))
+         (exp-md (if exp-idx0 (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
+         (exp-idx (if (and exp-idx0 exp-md) (put exp-idx0 'xa-leaf-mod-data exp-md) exp-idx0))
+         (exp-pr (xa-obj-a64-emit-tramps-indexed-size exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map lib-p exp-idx
+                   (xa-be-a64-use-lse-p cmod0) (xa-obj-lmod-opt-size-p lmod1) (and lib-p (xa-cmod-o2-strict-p cmod0)) nil))
+         (exp-ir (car exp-pr)))
+    (list exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod2 "aarch64") cmod2) (cdr exp-pr))))
 ;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 ;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
 (def- xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
@@ -1389,15 +1406,12 @@
       (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
       (let* ((skip-leaf (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                             (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))))
-             (exp-idx0 (if (and lib-p (pairp exps) (not skip-leaf)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod1) u-irs (map)) nil))
-         (exp-md (if exp-idx0 (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
-         (exp-idx (if (and exp-idx0 exp-md) (put exp-idx0 'xa-leaf-mod-data exp-md) exp-idx0))
-         (exp-ir (xa-obj-a64-emit-tramps-indexed-size exps lib-pfx (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map lib-p exp-idx
-                   (xa-be-a64-use-lse-p cmod0) (xa-obj-lmod-opt-size-p lmod1)
-                   (and lib-p (xa-cmod-o2-strict-p cmod0)) nil))
-         (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
-                  (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
-         (cmod2 (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod2 "aarch64") cmod2))
+             (exp-pr (xa-obj-a64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod0 cmod2))
+             (exp-ir (nth 0 exp-pr))
+             (cmod2 (nth 1 exp-pr))
+             (exp-tags (nth 2 exp-pr))
+             (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
+                      (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
          (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
@@ -1410,7 +1424,7 @@
          (cb-ir (xa-obj-a64-use-err-h htake-p cb-ir))
          (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
                     (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
-         (lrt-ir (xa-lrt-maybe-a64-ir lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir u-refs0 kept-fns kept-flbls eb-p)))
+         (lrt-ir (xa-lrt-maybe-a64-ir lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)))
     (if (not (null lrt-ir))
       lrt-ir
       (let* ((entry-ir (xa-obj-a64-use-err-h htake-p

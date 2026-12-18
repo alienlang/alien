@@ -2120,7 +2120,8 @@
                 (cons (list (list 10 s (nth 2 nx))) (cdr r1))
                 (cons (list (list 22 (if (fx= (nth 1 nx) d) s (nth 1 nx)) (if (fx= (nth 2 nx) d) s (nth 2 nx)))) (cdr r1)))))
            (t
-            (let ((m2k (xa-be-x64-pp-try-mul2k1 ins r1 lt-m no-mv-ret-p)))
+            (let ((m2k (or (xa-be-x64-pp-try-mul2k1 ins r1 lt-m no-mv-ret-p)
+                           (if (eq no-mv-ret-p 'sr1) (xa-be-x64-pp-try-shbin-swap ins r1 lt-m no-mv-ret-p) nil))))
               (if (not (null m2k)) m2k (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p)))))))
       (14
        (if (and (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 2 ins) 4))
@@ -2901,8 +2902,9 @@
           (if (null wl) t (xa-be-x64-pp-hi32-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
          ((and (fx= op 19) (not (fx= (nth 1 ins) r)))
           (xa-be-x64-pp-hi32-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)))
-         ;; `and r, mask` (`0 <= mask <= 2^31-1`) zeroes bits 63..31 -> identical 64-bit value AND RFLAGS!
-         ((and (fx= op 31) (fx= (nth 1 ins) r) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 2147483647))
+         ;; `and r, mask` (`0 <= mask <= 2^31-1`) or `bswap32`/`ror-ri32` (`'sr1`) overwrites bits 63..32 from lo32 only!
+         ((or (and (fx= op 31) (fx= (nth 1 ins) r) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 2147483647))
+              (and (eq single-ret-p 'sr1) (or (fx= op 138) (fx= op 137)) (fx= (nth 1 ins) r)))
           (if (null wl) t (xa-be-x64-pp-hi32-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
          ;; `mov c, r` (`c != r`) immediately followed by `and c, mask` (`0 <= mask <= 2^31-1`) -> `c` gets identical 64-bit value & RFLAGS!
          ((and (fx= op 1) (fx= (nth 2 ins) r) (not (fx= (nth 1 ins) r)) (pairp (cdr xs))
