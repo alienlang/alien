@@ -959,19 +959,28 @@
   (def- fill-indices ((i i64) (m i64) (out (!vec i64))) -> (!vec i64)
     (if (fx>= i m) out (fill-indices (fx+ i 1) m (vec-set out i i))))
 
+  ;; Scheduling weight for LPT task ordering: raw size with a +25% bump on ZSTD DOUBLE chunks (which decode slower
+  ;; than equal-sized INT64 chunks due to higher entropy) so heavy columns start first and small INT32s fill the tail.
+  (def- task-lpt-weight ((t1 Task)) -> i64
+    (let* ((ch (task-chunk t1)) (raw (m/chunk-raw-size ch)))
+      (if (and (fx= (m/chunk-codec ch) 6) (fx= (m/leaf-type (m/chunk-leaf ch)) 5)
+               (fx> raw 0) (fx<= raw 576460752303423487))
+        (fx+ raw (fxshr raw 2))
+        raw)))
+
   ;; Shifts smaller-weight task indices right during LPT insertion sort (for n <= 128).
   (def- lpt-shift ((tasks (vec Task)) (ord (!vec i64)) (j i64) (idx i64) (w i64)) -> (!vec i64)
     (if (fx< j 0) (vec-set ord 0 idx)
       (let ((cur (vec-ref ord j)))
-        (if (fx< (m/chunk-raw-size (task-chunk (at tasks cur))) w)
+        (if (fx< (task-lpt-weight (at tasks cur)) w)
           (lpt-shift tasks (vec-set ord (fx+ j 1) cur) (fx- j 1) idx w)
           (vec-set ord (fx+ j 1) idx)))))
 
-  ;; Sorts task indices [0..n) by descending declared uncompressed chunk size (Longest Processing Time First) so
-  ;; heavy byte-array chunks run first and small columns fill the 8-core tail without stragglers.
+  ;; Sorts task indices [0..n) by descending LPT work weight so heavy byte-array and high-entropy double chunks run
+  ;; first and smaller columns fill the 8-core tail without stragglers.
   (def- lpt-sort ((tasks (vec Task)) (ord (!vec i64)) (i i64) (n i64)) -> (vec i64)
     (if (fx>= i n) (let (((done (vec i64)) ord)) done)
-      (let* ((idx (vec-ref ord i)) (w (m/chunk-raw-size (task-chunk (at tasks idx)))))
+      (let* ((idx (vec-ref ord i)) (w (task-lpt-weight (at tasks idx))))
         (lpt-sort tasks (lpt-shift tasks ord (fx- i 1) idx w) (fx+ i 1) n))))
 
   ;; Maps LPT-ordered pmap-vec results back into original task order [0..n).
