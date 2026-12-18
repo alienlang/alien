@@ -2808,8 +2808,10 @@
          (blkidx (xa-air-fn-blkidx fn)) (attrs (xa-air-fn-attrs fn))
          (allow-and (and (not (xa-air-v-has-attr-p attrs "tgt-a64")) (not (xa-air-v-has-attr-p attrs "tgt-wasm"))))
          (allow-cmp (xa-air-opt-loop-enabled-p fn)))
-    (if (or (fx<= nb 1) (null blkidx) (not (xa-air-opt-lh-has-cand-p blocks 0 nb 0 allow-and allow-cmp))
-            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) (xa-air-opt-has-handler-p blocks 0 nb)
+    (if (or (fx<= nb 1) (null blkidx)
+            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
+            (not (xa-air-opt-lh-has-cand-p blocks 0 nb 0 allow-and allow-cmp))
+            (xa-air-opt-has-handler-p blocks 0 nb)
             (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
       fn
       (let* ((valtbl (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri blocks blkidx))

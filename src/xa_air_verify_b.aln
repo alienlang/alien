@@ -464,192 +464,141 @@
                       (t e1))))))
        (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx succs-m valtbl fn-name e2)))))
 
-;; Build O(1) lookup map from edge argument variable name to target block parameter name in a single O(|params|) pass.
-(def- xa-air-v-otel-build-arg-pmap (arg-ops params acc)
-  (if (or (null arg-ops) (null params))
+;; Build O(1) map from edge-arg var name -> target block param name (when `by-arg-p` is t) or param name -> arg var/'non-var.
+(def- xa-air-v-otel-edge-map (arg-ops params by-arg-p acc)
+  (if (or (null params) (and by-arg-p (null arg-ops)))
     acc
-    (let* ((aop (car arg-ops))
-           (pnm (xa-air-v-param-name (car params)))
-           (nacc (if (eq (xa-air-v-op-tag aop) 'var)
-                   (let ((vn (str (xa-air-v-op-arg1 aop))))
-                     (if (xa-sb-has-p vn acc) acc (xa-sb-put vn pnm acc)))
-                   acc)))
-      (xa-air-v-otel-build-arg-pmap (cdr arg-ops) (cdr params) nacc))))
-
-;; Build O(1) lookup map from target block parameter name to edge argument variable string (or 'non-var) in O(|params|).
-(def- xa-air-v-otel-build-param-amap (arg-ops params acc)
-  (if (null params)
-    acc
-    (let* ((pnm (str (xa-air-v-param-name (car params))))
-           (av (if (and (pairp arg-ops) (eq (xa-air-v-op-tag (car arg-ops)) 'var))
-                 (str (xa-air-v-op-arg1 (car arg-ops)))
-                 'non-var)))
-      (xa-air-v-otel-build-param-amap (if (pairp arg-ops) (cdr arg-ops) nil) (cdr params)
-        (xa-sb-put pnm av acc)))))
+    (let* ((pnm (xa-air-v-param-name (car params)))
+           (has-v (and (pairp arg-ops) (eq (xa-air-v-op-tag (car arg-ops)) 'var)))
+           (av (if has-v (str (xa-air-v-op-arg1 (car arg-ops))) 'non-var))
+           (nacc (if by-arg-p
+                   (if (and has-v (not (xa-sb-has-p av acc))) (xa-sb-put av pnm acc) acc)
+                   (xa-sb-put (str pnm) av acc))))
+      (xa-air-v-otel-edge-map (if (pairp arg-ops) (cdr arg-ops) nil) (cdr params) by-arg-p nacc))))
 
 ;; Rename OTel scope-token stack slots through block parameters along an edge in O(|ostk|) via prebuilt `arg-pmap`.
 (def- xa-air-v-otel-rename-stack (ostk arg-pmap acc)
-  (if (null ostk)
-    (reverse acc)
-    (let* ((sl (car ostk))
-           (r (nth 1 sl))
-           (pn (if (null arg-pmap) nil (xa-sb-get-val (str r) arg-pmap))))
-      (xa-air-v-otel-rename-stack (cdr ostk) arg-pmap
-        (cons (list (nth 0 sl) (if (null pn) r pn) (nth 2 sl)) acc)))))
+  (if (null ostk) (reverse acc)
+    (let* ((sl (car ostk)) (r (nth 1 sl)) (pn (if (null arg-pmap) nil (xa-sb-get-val (str r) arg-pmap))))
+      (xa-air-v-otel-rename-stack (cdr ostk) arg-pmap (cons (list (nth 0 sl) (if (null pn) r pn) (nth 2 sl)) acc)))))
 
-;; Merge an incoming OTel scope-token stack `inc` with existing block entry stack `cur` in O(|ostk|) via `param-amap`,
-;; enforcing exact depth, kind, and per-edge SSA/block-param identity while OR-merging `committed_p` (re-queueing on 0 -> 1).
+;; Merge incoming OTel scope-token stack `inc` with existing `cur` in O(|ostk|) via `param-amap`, OR-merging `committed_p`.
 (def- xa-air-v-otel-merge-stacks (inc cur param-amap chg acc)
   (cond
     ((and (null inc) (null cur)) (list t (reverse acc) chg nil))
     ((or (null inc) (null cur)) (list nil cur nil "OTel scope-token stack depth mismatch at merge block"))
     (t
-     (let* ((s1 (car inc))
-            (s2 (car cur))
+     (let* ((s1 (car inc)) (s2 (car cur))
             (k1 (nth 0 s1)) (r1 (nth 1 s1)) (c1 (nth 2 s1))
             (k2 (nth 0 s2)) (r2 (nth 1 s2)) (c2 (nth 2 s2))
             (phit (if (null param-amap) nil (xa-sb-get (str r2) param-amap)))
-            (id-ok (if (not (null phit))
-                     (and (stringp (cdr phit)) (equal (cdr phit) (str r1)))
-                     (equal (str r1) (str r2)))))
+            (id-ok (if (not (null phit)) (and (stringp (cdr phit)) (equal (cdr phit) (str r1))) (equal (str r1) (str r2)))))
        (cond
          ((not (eq k1 k2)) (list nil cur nil "OTel scope-token kind mismatch at merge block"))
          ((not id-ok) (list nil cur nil "OTel scope-token SSA register/block-param identity mismatch at merge block"))
-         (t
-          (let* ((cm (if (or (fx= c1 1) (fx= c2 1)) 1 0))
-                 (nchg (or chg (and (fx= c2 0) (fx= cm 1)))))
-            (xa-air-v-otel-merge-stacks (cdr inc) (cdr cur) param-amap nchg
-              (cons (list k2 r2 cm) acc)))))))))
+         (t (let ((cm (if (or (fx= c1 1) (fx= c2 1)) 1 0)))
+              (xa-air-v-otel-merge-stacks (cdr inc) (cdr cur) param-amap
+                (or chg (and (fx= c2 0) (fx= cm 1))) (cons (list k2 r2 cm) acc)))))))))
 
 ;; Extract SSA variable name from argument index `idx` of a `call.rt` arg list, or nil.
 (def- xa-air-v-otel-var-arg (args idx)
   (let ((a (xa-nth-safe idx args)))
-    (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'var))
-      (xa-air-v-op-arg1 a)
-      nil)))
+    (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'var)) (xa-air-v-op-arg1 a) nil)))
 
-;; Map an OTel scope-pop runtime callee name to its expected scope kind (`SPAN`, `CTX`, `SYNC_OP`), or nil.
-(def- xa-air-v-otel-pop-kind (cn)
+;; Map an OTel scope enter/pop runtime callee name to `(is-push . kind)` or nil.
+(def- xa-air-v-otel-rt-kind (cn)
   (cond
-    ((or (equal cn "rt_otel_span_end") (equal cn "rt_otel_span_end_mv")) 'SPAN)
-    ((or (equal cn "rt_otel_ctx_exit") (equal cn "rt_otel_ctx_exit_mv")) 'CTX)
-    ((or (equal cn "rt_otel_sync_op_exit") (equal cn "rt_otel_sync_op_exit_mv")) 'SYNC_OP)
+    ((equal cn "rt_otel_span_enter") '(t . SPAN))
+    ((equal cn "rt_otel_ctx_enter") '(t . CTX))
+    ((equal cn "rt_otel_sync_op_enter") '(t . SYNC_OP))
+    ((or (equal cn "rt_otel_span_end") (equal cn "rt_otel_span_end_mv")) '(nil . SPAN))
+    ((or (equal cn "rt_otel_ctx_exit") (equal cn "rt_otel_ctx_exit_mv")) '(nil . CTX))
+    ((or (equal cn "rt_otel_sync_op_exit") (equal cn "rt_otel_sync_op_exit_mv")) '(nil . SYNC_OP))
     (t nil)))
 
-;; Map an OTel scope-enter runtime callee name to its pushed scope kind (`SPAN`, `CTX`, `SYNC_OP`), or nil.
-(def- xa-air-v-otel-push-kind (cn)
-  (cond
-    ((equal cn "rt_otel_span_enter") 'SPAN)
-    ((equal cn "rt_otel_ctx_enter") 'CTX)
-    ((equal cn "rt_otel_sync_op_enter") 'SYNC_OP)
-    (t nil)))
-
-;; Step one OTel `call.rt` instruction on abstract scope-token stack `(ostk, depth)` under catch-checkpoint stack `cchk`.
-;; Returns `(list ostk' depth' errs')` in O(1) time.
+;; Step one OTel `call.rt` instruction on abstract scope-token stack `(ostk, depth)` under catch checkpoints `cchk` in O(1).
 (def- xa-air-v-otel-step-rt (cn args dsts ostk depth cchk fn-name blk-name src errs)
   (let* ((min-d (if (null cchk) 0 (car (car cchk))))
-         (push-k (xa-air-v-otel-push-kind cn))
-         (pop-k (xa-air-v-otel-pop-kind cn)))
+         (rk (xa-air-v-otel-rt-kind cn))
+         (tok (xa-air-v-otel-var-arg args 1)))
     (cond
-      ((not (null push-k))
+      ((and (pairp rk) (car rk))
        (if (and (pairp dsts) (null (cdr dsts)))
-         (list (cons (list push-k (xa-air-v-dst-name (car dsts)) 0) ostk) (fx+ depth 1) errs)
+         (list (cons (list (cdr rk) (xa-air-v-dst-name (car dsts)) 0) ostk) (fx+ depth 1) errs)
          (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires exactly 1 SSA token destination")))))
       ((equal cn "rt_otel_span_commit")
-       (let ((tok (xa-air-v-otel-var-arg args 1)))
-         (cond
-           ((null tok) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit requires SSA var token")))
-           ((null ostk) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit with empty OTel scope stack")))
-           ((fx<= depth min-d) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit cannot mutate outer h.catch.enter checkpoint slot")))
-           ((or (not (eq (nth 0 (car ostk)) 'SPAN)) (not (equal (str (nth 1 (car ostk))) (str tok))))
-            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit token does not match live top SPAN slot")))
-           ((not (fx= (nth 2 (car ostk)) 0))
-            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit double-commit on already-committed SPAN token")))
-           (t (list (cons (list 'SPAN (nth 1 (car ostk)) 1) (cdr ostk)) depth errs)))))
-      ((not (null pop-k))
-       (let ((tok (xa-air-v-otel-var-arg args 1)))
-         (cond
-           ((null tok) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires SSA var token"))))
-           ((null ostk) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " with empty OTel scope stack"))))
-           ((fx<= depth min-d) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " cannot pop outer h.catch.enter checkpoint slot"))))
-           ((or (not (eq (nth 0 (car ostk)) pop-k)) (not (equal (str (nth 1 (car ostk))) (str tok))))
-            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " token or kind does not match live top OTel scope slot"))))
-           (t (list (cdr ostk) (fx- depth 1) errs)))))
+       (let ((emsg (cond
+                     ((null tok) "rt_otel_span_commit requires SSA var token")
+                     ((null ostk) "rt_otel_span_commit with empty OTel scope stack")
+                     ((fx<= depth min-d) "rt_otel_span_commit cannot mutate outer h.catch.enter checkpoint slot")
+                     ((or (not (eq (nth 0 (car ostk)) 'SPAN)) (not (equal (str (nth 1 (car ostk))) (str tok))))
+                      "rt_otel_span_commit token does not match live top SPAN slot")
+                     ((not (fx= (nth 2 (car ostk)) 0)) "rt_otel_span_commit double-commit on already-committed SPAN token")
+                     (t nil))))
+         (if (null emsg)
+           (list (cons (list 'SPAN (nth 1 (car ostk)) 1) (cdr ostk)) depth errs)
+           (list ostk depth (xa-air-v-push-err errs fn-name blk-name src emsg)))))
+      ((pairp rk)
+       (let ((emsg (cond
+                     ((null tok) (cat cn " requires SSA var token"))
+                     ((null ostk) (cat cn " with empty OTel scope stack"))
+                     ((fx<= depth min-d) (cat cn " cannot pop outer h.catch.enter checkpoint slot"))
+                     ((or (not (eq (nth 0 (car ostk)) (cdr rk))) (not (equal (str (nth 1 (car ostk))) (str tok))))
+                      (cat cn " token or kind does not match live top OTel scope slot"))
+                     (t nil))))
+         (if (null emsg) (list (cdr ostk) (fx- depth 1) errs)
+           (list ostk depth (xa-air-v-push-err errs fn-name blk-name src emsg)))))
       ((xa-air-v-otel-op-rt-p cn)
-       (let ((tok (xa-air-v-otel-var-arg args 1)))
-         (if (and (not (null tok)) (pairp ostk) (eq (nth 0 (car ostk)) 'SYNC_OP)
-                  (equal (str (nth 1 (car ostk))) (str tok)))
-           (list ostk depth errs)
-           (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires live top SYNC_OP token register"))))))
+       (if (and (not (null tok)) (pairp ostk) (eq (nth 0 (car ostk)) 'SYNC_OP) (equal (str (nth 1 (car ostk))) (str tok)))
+         (list ostk depth errs)
+         (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires live top SYNC_OP token register")))))
       (t (list ostk depth errs)))))
 
 ;; Step OTel LIFO scope-token stack `(ostk, odepth)` and `h.catch.enter` checkpoints `(cchk, cdepth)` across a block.
 (def- xa-air-v-otel-step-insts (insts i n ostk odepth cchk cdepth blkidx fn-name blk-name errs htargets)
   (if (fx>= i n)
     (list ostk odepth cchk cdepth errs (reverse htargets))
-    (let* ((inst (xa-air-v-inst-at insts i))
-           (op (xa-air-inst-op inst))
-           (opstr (str op))
-           (flags (xa-air-v-op-flags (xa-air-op-info op)))
-           (src (xa-air-inst-src inst)))
+    (let* ((inst (xa-air-v-inst-at insts i)) (op (xa-air-inst-op inst)) (opstr (str op))
+           (flags (xa-air-v-op-flags (xa-air-op-info op))) (src (xa-air-inst-src inst)))
       (cond
         ((or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
          (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                 (hid (if (pairp hes) (car (car hes)) nil))
-                (nht (if (null hid) htargets (cons (list hid ostk odepth cchk cdepth) htargets)))
-                (ncchk (cons (cons odepth ostk) cchk)))
-           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth ncchk (fx+ cdepth 1) blkidx fn-name blk-name errs nht)))
+                (nht (if (null hid) htargets (cons (list hid ostk odepth cchk cdepth) htargets))))
+           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth (cons (cons odepth ostk) cchk) (fx+ cdepth 1) blkidx fn-name blk-name errs nht)))
         ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
-         (let ((nc (if (pairp cchk) (cdr cchk) nil))
-               (nd (if (fx> cdepth 0) (fx- cdepth 1) 0)))
-           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth nc nd blkidx fn-name blk-name errs htargets)))
+         (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth (if (pairp cchk) (cdr cchk) nil) (if (fx> cdepth 0) (fx- cdepth 1) 0) blkidx fn-name blk-name errs htargets))
         ((equal opstr "call.rt")
          (let* ((args (xa-air-inst-args inst))
-                (cn (xa-air-v-callee-name args))
-                (sr (xa-air-v-otel-step-rt cn args (xa-air-inst-dsts inst) ostk odepth cchk fn-name blk-name src errs)))
+                (sr (xa-air-v-otel-step-rt (xa-air-v-callee-name args) args (xa-air-inst-dsts inst) ostk odepth cchk fn-name blk-name src errs)))
            (xa-air-v-otel-step-insts insts (fx+ i 1) n (nth 0 sr) (nth 1 sr) cchk cdepth blkidx fn-name blk-name (nth 2 sr) htargets)))
         (t (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth cchk cdepth blkidx fn-name blk-name errs htargets))))))
 
 ;; Check exit terminator OTel scope invariants: empty stack on `ret`/tailcall and no extra scopes above `S_catch` on `h.catch-ret`.
 (def- xa-air-v-otel-check-exit-term (term oostk odepth occhk fn-name bname errs)
-  (if (null term)
-    errs
-    (let ((top (str (xa-air-term-op term)))
-          (tsrc (xa-air-term-src term)))
+  (if (null term) errs
+    (let ((top (str (xa-air-term-op term))) (tsrc (xa-air-term-src term)))
       (cond
         ((and (equal top "ret") (not (null oostk)))
          (xa-air-v-push-err errs fn-name bname tsrc "ret with non-empty OTel scope-token stack"))
         ((and (xa-air-v-tailcall-op-p top) (not (null oostk)))
          (xa-air-v-push-err errs fn-name bname tsrc (cat top " illegal with non-empty OTel scope-token stack")))
-        ((equal top "h.catch-ret")
-         (let ((min-d (if (null occhk) 0 (car (car occhk)))))
-           (if (fx> odepth min-d)
-             (xa-air-v-push-err errs fn-name bname tsrc
-               "h.catch-ret with unclosed OTel scope-token(s) above h.catch.enter checkpoint")
-             errs)))
+        ((and (equal top "h.catch-ret") (fx> odepth (if (null occhk) 0 (car (car occhk)))))
+         (xa-air-v-push-err errs fn-name bname tsrc "h.catch-ret with unclosed OTel scope-token(s) above h.catch.enter checkpoint"))
         (t errs)))))
 
 ;; Propagate one `(ostk odepth cchk cdepth)` state across outgoing CFG edges with O(|params| + |ostk|) param maps and OR-merge.
 (def- xa-air-v-otel-prop-edges (edges ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src errs)
-  (if (null edges)
-    (list ostk-m wl in-wl errs)
-    (let* ((ed (car edges))
-           (tb (car ed))
-           (arg-ops (nth 1 ed))
-           (tblk (xa-air-v-blk-at blocks tb))
-           (tparams (xa-air-blk-params tblk))
-           (hit (xa-sb-get tb ostk-m)))
+  (if (null edges) (list ostk-m wl in-wl errs)
+    (let* ((ed (car edges)) (tb (car ed)) (arg-ops (nth 1 ed))
+           (tblk (xa-air-v-blk-at blocks tb)) (tparams (xa-air-blk-params tblk)) (hit (xa-sb-get tb ostk-m)))
       (if (null hit)
-        (let* ((apmap (if (or (null arg-ops) (null tparams)) nil (xa-air-v-otel-build-arg-pmap arg-ops tparams (map))))
+        (let* ((apmap (if (or (null arg-ops) (null tparams)) nil (xa-air-v-otel-edge-map arg-ops tparams t (map))))
                (ren (if (null apmap) ostk (xa-air-v-otel-rename-stack ostk apmap nil)))
                (wp (xa-air-v-wl-push tb wl in-wl)))
           (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks
             (xa-sb-put tb (list ren odepth cchk cdepth) ostk-m) (car wp) (cdr wp) fn-name src errs))
-        (let* ((prev (cdr hit))
-               (p-ostk (nth 0 prev))
-               (p-odep (nth 1 prev))
-               (p-cchk (nth 2 prev))
-               (p-cdep (nth 3 prev)))
+        (let* ((prev (cdr hit)) (p-ostk (nth 0 prev)) (p-odep (nth 1 prev)) (p-cchk (nth 2 prev)) (p-cdep (nth 3 prev)))
           (cond
             ((not (fx= odepth p-odep))
              (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src
@@ -658,7 +607,7 @@
              (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src
                (xa-air-v-push-err errs fn-name (xa-air-blk-name tblk) src "OTel catch-checkpoint depth mismatch at merge block")))
             (t
-             (let* ((pamap (if (null tparams) nil (xa-air-v-otel-build-param-amap arg-ops tparams (map))))
+             (let* ((pamap (if (null tparams) nil (xa-air-v-otel-edge-map arg-ops tparams nil (map))))
                     (mr (xa-air-v-otel-merge-stacks ostk p-ostk pamap nil nil)))
                (cond
                  ((not (nth 0 mr))
@@ -672,8 +621,7 @@
 
 ;; Propagate pre-`h.catch.enter` checkpoint stacks `S_catch` to each catch handler block.
 (def- xa-air-v-otel-prop-handlers (hlist blocks ostk-m wl in-wl fn-name errs)
-  (if (null hlist)
-    (list ostk-m wl in-wl errs)
+  (if (null hlist) (list ostk-m wl in-wl errs)
     (let* ((h (car hlist))
            (res (xa-air-v-otel-prop-edges (list (list (nth 0 h) nil nil)) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h)
                   blocks ostk-m wl in-wl fn-name nil errs)))
@@ -681,64 +629,37 @@
 
 ;; Worklist CFG verifier for OTel LIFO scope-token stacks (`SPAN|CTX|SYNC_OP`), catch checkpoints, and empty exit stacks.
 (def- xa-air-v-otel-scope-loop (wl in-wl blocks blkidx ostk-m fn-name errs)
-  (if (null wl)
-    (cons ostk-m errs)
-    (let* ((b (car wl))
-           (rem-wl (cdr wl))
-           (rem-iwl (xa-air-v-set-del b in-wl))
-           (st (cdr (xa-sb-get b ostk-m)))
-           (blk (xa-air-v-blk-at blocks b))
-           (bname (xa-air-blk-name blk))
-           (insts (xa-air-blk-insts blk))
-           (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts)
-                   (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) blkidx fn-name bname errs nil))
-           (oostk (nth 0 sres))
-           (oodep (nth 1 sres))
-           (occhk (nth 2 sres))
-           (ocdep (nth 3 sres))
-           (e1 (nth 4 sres))
-           (hts (nth 5 sres))
+  (if (null wl) (cons ostk-m errs)
+    (let* ((b (car wl)) (rem-wl (cdr wl)) (rem-iwl (xa-air-v-set-del b in-wl))
+           (st (cdr (xa-sb-get b ostk-m))) (blk (xa-air-v-blk-at blocks b))
+           (bname (xa-air-blk-name blk)) (insts (xa-air-blk-insts blk))
+           (sr (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) blkidx fn-name bname errs nil))
            (term (xa-air-blk-term blk))
-           (e2 (xa-air-v-otel-check-exit-term term oostk oodep occhk fn-name bname e1))
+           (e2 (xa-air-v-otel-check-exit-term term (nth 0 sr) (nth 1 sr) (nth 2 sr) fn-name bname (nth 4 sr)))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-           (p1 (xa-air-v-otel-prop-edges tedges oostk oodep occhk ocdep blocks ostk-m rem-wl rem-iwl fn-name
+           (p1 (xa-air-v-otel-prop-edges tedges (nth 0 sr) (nth 1 sr) (nth 2 sr) (nth 3 sr) blocks ostk-m rem-wl rem-iwl fn-name
                  (if (null term) nil (xa-air-term-src term)) e2))
-           (p2 (xa-air-v-otel-prop-handlers hts blocks (nth 0 p1) (nth 1 p1) (nth 2 p1) fn-name (nth 3 p1))))
+           (p2 (xa-air-v-otel-prop-handlers (nth 5 sr) blocks (nth 0 p1) (nth 1 p1) (nth 2 p1) fn-name (nth 3 p1))))
       (xa-air-v-otel-scope-loop (nth 1 p2) (nth 2 p2) blocks blkidx (nth 0 p2) fn-name (nth 3 p2)))))
 
 ;; Verify unreachable blocks' local OTel scope-token discipline (starting from empty stack).
 (def- xa-air-v-check-unreach-otel-scopes (blocks b nb ostk-m blkidx fn-name errs)
   (cond
     ((fx>= b nb) errs)
-    ((xa-sb-has-p b ostk-m)
-     (xa-air-v-check-unreach-otel-scopes blocks (fx+ b 1) nb ostk-m blkidx fn-name errs))
-    (t
-     (let* ((blk (xa-air-v-blk-at blocks b))
-            (bname (xa-air-blk-name blk))
-            (insts (xa-air-blk-insts blk))
-            (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) nil 0 nil 0 blkidx fn-name bname errs nil))
-            (oostk (nth 0 sres))
-            (oodep (nth 1 sres))
-            (occhk (nth 2 sres))
-            (e1 (nth 4 sres))
-            (e2 (xa-air-v-otel-check-exit-term (xa-air-blk-term blk) oostk oodep occhk fn-name bname e1)))
-       (xa-air-v-check-unreach-otel-scopes blocks (fx+ b 1) nb ostk-m blkidx fn-name e2)))))
+    ((xa-sb-has-p b ostk-m) (xa-air-v-check-unreach-otel-scopes blocks (fx+ b 1) nb ostk-m blkidx fn-name errs))
+    (t (let* ((blk (xa-air-v-blk-at blocks b)) (bname (xa-air-blk-name blk)) (insts (xa-air-blk-insts blk))
+              (sr (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) nil 0 nil 0 blkidx fn-name bname errs nil)))
+         (xa-air-v-check-unreach-otel-scopes blocks (fx+ b 1) nb ostk-m blkidx fn-name
+           (xa-air-v-otel-check-exit-term (xa-air-blk-term blk) (nth 0 sr) (nth 1 sr) (nth 2 sr) fn-name bname (nth 4 sr)))))))
 
 ;; Orchestrates LIFO catch/arena stack verification, OTel scope-token CFG verification, and arena lifetime kill checking.
 (def xa-air-v-check-regions-cfg-ext (fn ordered-vars check-arena-p check-otel-p succs-m errs)
-  (let* ((r0 (xa-air-v-check-regions-cfg fn ordered-vars check-arena-p succs-m errs))
-         (rstack-m (car r0))
-         (e1 (cdr r0)))
-    (if (null check-otel-p)
-      r0
-      (let* ((blocks (xa-air-fn-blocks fn))
-             (nb (xa-air-v-nblks blocks))
-             (blkidx (xa-air-fn-blkidx fn))
-             (fn-name (xa-air-fn-name fn))
+  (let ((r0 (xa-air-v-check-regions-cfg fn ordered-vars check-arena-p succs-m errs)))
+    (if (null check-otel-p) r0
+      (let* ((blocks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn)) (fn-name (xa-air-fn-name fn))
              (ores (xa-air-v-otel-scope-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx
-                     (xa-sb-put 0 (list nil 0 nil 0) (map)) fn-name e1))
-             (e2 (xa-air-v-check-unreach-otel-scopes blocks 0 nb (car ores) blkidx fn-name (cdr ores))))
-        (cons rstack-m e2)))))
+                     (xa-sb-put 0 (list nil 0 nil 0) (map)) fn-name (cdr r0))))
+        (cons (car r0) (xa-air-v-check-unreach-otel-scopes blocks 0 (xa-air-v-nblks blocks) (car ores) blkidx fn-name (cdr ores)))))))
 
 ;; Orchestrates LIFO catch/arena stack verification and (when arena ops exist) arena lifetime kill checking.
 (def xa-air-v-check-regions-cfg (fn ordered-vars check-arena-p succs-m errs)

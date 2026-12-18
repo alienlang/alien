@@ -2232,30 +2232,30 @@
 ;; True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
 (def- xa-air-wproof-l-has-sites-p (fn ws)
   (let ((blocks (xa-air-fn-blocks fn)))
-    (xa-air-wproof-l-has-blks blocks 0 (vec-len blocks) ws)))
+    (xa-air-wproof-l-has-blks blocks 0 (vec-len blocks) ws (fx> (map-len ws) 0))))
 
-;; Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
-(def- xa-air-wproof-l-has-blks (blocks b nb ws)
+;; Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p (`has-ws` avoids op/arg checks when `ws` is empty).
+(def- xa-air-wproof-l-has-blks (blocks b nb ws has-ws)
   (if (fx>= b nb)
     nil
     (let* ((blk (vec-ref blocks b))
            (term (xa-air-blk-term blk))
            (insts (xa-air-blk-insts blk)))
       (or (and (not (null term))
-               (or (xa-air-wproof-worker-call-p (str (xa-air-term-op term)) (xa-air-term-args term) ws)
-                   (pairp (xa-air-wproof-clause-of (xa-air-term-attrs term)))))
-          (xa-air-wproof-l-has-insts insts 0 (vec-len insts) ws)
-          (xa-air-wproof-l-has-blks blocks (fx+ b 1) nb ws)))))
+               (or (and has-ws (xa-air-wproof-worker-call-p (str (xa-air-term-op term)) (xa-air-term-args term) ws))
+                   (let ((tat (xa-air-term-attrs term))) (and (pairp tat) (pairp (xa-air-wproof-clause-of tat))))))
+          (xa-air-wproof-l-has-insts insts 0 (vec-len insts) ws has-ws)
+          (xa-air-wproof-l-has-blks blocks (fx+ b 1) nb ws has-ws)))))
 
 ;; Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
-(def- xa-air-wproof-l-has-insts (insts i n ws)
+(def- xa-air-wproof-l-has-insts (insts i n ws has-ws)
   (cond
     ((fx>= i n) nil)
-    ((let ((ins (vec-ref insts i)))
-       (or (xa-air-wproof-worker-call-p (str (xa-air-inst-op ins)) (xa-air-inst-args ins) ws)
-           (pairp (xa-air-wproof-clause-of (xa-air-inst-attrs ins)))))
+    ((let* ((ins (vec-ref insts i)) (at (xa-air-inst-attrs ins)))
+       (or (and (pairp at) (pairp (xa-air-wproof-clause-of at)))
+           (and has-ws (xa-air-wproof-worker-call-p (str (xa-air-inst-op ins)) (xa-air-inst-args ins) ws))))
      t)
-    (t (xa-air-wproof-l-has-insts insts (fx+ i 1) n ws))))
+    (t (xa-air-wproof-l-has-insts insts (fx+ i 1) n ws has-ws))))
 
 ;; Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
 (def- xa-air-wproof-l-insts (fi insts i n b ins strict acc errs)
