@@ -13,6 +13,7 @@
     emit-apply-bank-group-inline emit-seg-min-xf emit-xf-frame-tail emit-phase2-xf)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
@@ -20,15 +21,9 @@
   (import audio_rt.emit_x64_expr :as ex)
   (import audio_rt.emit_x64_rt :as rt)
 
-  ;; Resolve slab offset of region `rn`.
-  (def- slab-off ((p sc/Program) (rn str)) -> i64
-    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
-      (lay/placed-offset pl)
-      (error (cat "emit_x64_xf: missing slab region " rn))))
-
   ;; Byte offset of bank `bk`'s 4-word runtime quadruple `[hp, fading, prog, has_pending]` inside `_adsp_sched`.
   (def- bank-rt-off ((p sc/Program) (bk sc/BankSpec)) -> i64
-    (fx+ (slab-off p (sc/program-sched p))
+    (fx+ (es/slab-off "emit_x64_xf" p (sc/program-sched p))
          (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id bk))) 4)))
 
   ;; Build region-remap `{active_bank -> target_bank, active_state -> target_state}` for instance B.
@@ -58,7 +53,7 @@
                        (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((k (sc/program-kernel p))
            (sz (sc/bankspec-size bk))
-           (toff (slab-off p (sc/bankspec-target bk)))
+           (toff (es/slab-off "emit_x64_xf" p (sc/bankspec-target bk)))
            (boff (bank-rt-off p bk))
            (hw (sc/bankspec-warm-hist bk))
            (sb (sc/bank-xf-target-state bk))
@@ -67,7 +62,7 @@
            (wr (if (fx<= hw 0) (cons b2 lp)
                  (let* ((si (sc/bank-xf-step-idx k bk))
                         (st (nth si (ir/kernel-steps k)))
-                        (hoff (slab-off p (sc/bank-xf-hist-region bk)))
+                        (hoff (es/slab-off "emit_x64_xf" p (sc/bank-xf-hist-region bk)))
                         (mask (fx- hw 1))
                         ;; Save `r15d`, store `hp = rd_i32(boff) & mask` @ `+60`, `h = 0` @ `+64`
                         (ba (enc/x-mov-mr b2 0 (enc/RSP) (fx+ tmp-off 72) (enc/R15)))
@@ -104,11 +99,11 @@
              (id (sc/bankspec-id bk))
              (sz (sc/bankspec-size bk))
              (fl (sc/bankspec-fade-len bk))
-             (aoff (slab-off p (sc/bankspec-active bk)))
-             (toff (slab-off p (sc/bankspec-target bk)))
-             (poff (slab-off p (sc/bankspec-pending bk)))
-             (soff (slab-off p (sc/bankspec-stage bk)))
-             (esoff (slab-off p (sc/program-event-stage p)))
+             (aoff (es/slab-off "emit_x64_xf" p (sc/bankspec-active bk)))
+             (toff (es/slab-off "emit_x64_xf" p (sc/bankspec-target bk)))
+             (poff (es/slab-off "emit_x64_xf" p (sc/bankspec-pending bk)))
+             (soff (es/slab-off "emit_x64_xf" p (sc/bankspec-stage bk)))
+             (esoff (es/slab-off "emit_x64_xf" p (sc/program-event-stage p)))
              (boff (bank-rt-off p bk))
              (ln-p (enc/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
              (lrej-p (enc/buf-new-lbl b1)) (l-rej (car lrej-p)) (b2 (cdr lrej-p))
@@ -238,7 +233,7 @@
                      stride))
            ;; 1. Record inputs into `hist_state` if `hw > 0`
            (b1 (if (fx<= hw 0) b
-                 (let* ((hoff (slab-off p (sc/bank-xf-hist-region bk)))
+                 (let* ((hoff (es/slab-off "emit_x64_xf" p (sc/bank-xf-hist-region bk)))
                         (mask (fx- hw 1))
                         (ba (enc/x-alu-ri (enc/x-mov-rm b 0 (enc/RCX) (enc/RBX) boff) 4 0 (enc/RCX) mask))
                         (bb (emit-hist-record-chans ba ctx-in ws hoff hw 0))
@@ -281,13 +276,13 @@
         (if (fx<= fl 0)
           (emit-phase2-xf b p (cdr bs) eval-base loc-base out-base tmp-off out-slot-map delay-idx-map lp pin-p)
           (let* ((sz (sc/bankspec-size bk))
-                 (aoff (slab-off p (sc/bankspec-active bk)))
-                 (toff (slab-off p (sc/bankspec-target bk)))
-                 (poff (slab-off p (sc/bankspec-pending bk)))
+                 (aoff (es/slab-off "emit_x64_xf" p (sc/bankspec-active bk)))
+                 (toff (es/slab-off "emit_x64_xf" p (sc/bankspec-target bk)))
+                 (poff (es/slab-off "emit_x64_xf" p (sc/bankspec-pending bk)))
                  (sa (sc/bank-xf-active-state bk))
                  (sb (sc/bank-xf-target-state bk))
-                 (sa-off (slab-off p sa))
-                 (sb-off (slab-off p sb))
+                 (sa-off (es/slab-off "emit_x64_xf" p sa))
+                 (sb-off (es/slab-off "emit_x64_xf" p sb))
                  (sb-bytes
                    (if-some
                      (r (ir/kernel-find-region (sc/program-kernel p) sb))

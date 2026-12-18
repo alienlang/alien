@@ -1,0 +1,297 @@
+;;; audio_rt.regalloc_common -- Shared internal liveness, bitmask, peak-register, and v4-constant
+;;; helpers for `audio_rt.a64_regalloc` and `audio_rt.x64_regalloc`. Pure (`--caps none --strict-types`).
+;;; Minimal import closure (`audio_rt.ir` only, no `layout`/`opt_licm`/`sched`).
+(module audio_rt.regalloc_common
+  (export
+    rmax map-inc count-free-bits first-free-bit first-free-slot
+    nested-uses compute-last-use compute-last-use-ext stmts-peak-regs
+    top-k-i64 collect-v4-consts)
+
+  (import audio_rt.ir :as ir)
+
+  ;; Maximum of two fixnums.
+  (def rmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Increment map counter `m[k]` by `delta`.
+  (def map-inc ((m (map i64 i64)) (k i64) (delta i64)) -> (map i64 i64)
+    (map-put m k (fx+ (or (map-get m k) 0) delta)))
+
+  ;; Count clear bits in `mask` across `0..limit-1`.
+  (def count-free-bits ((mask i64) (i i64) (limit i64) (acc i64)) -> i64
+    (if (fx>= i limit) acc
+      (count-free-bits mask (fx+ i 1) limit (if (fx= (fxand mask (fxshl 1 i)) 0) (fx+ acc 1) acc))))
+
+  ;; Find lowest clear bit in `mask` within `[0, limit)`, or `-1` if full.
+  (def first-free-bit ((mask i64) (i i64) (limit i64)) -> i64
+    (cond
+      ((fx>= i limit) -1)
+      ((fx= (fxand mask (fxshl 1 i)) 0) i)
+      (t (first-free-bit mask (fx+ i 1) limit))))
+
+  ;; Mark occupied slots within `[cand, cand + n]` in `occ` in O(n).
+  (def- mark-used-slots ((xs (list i64)) (cand i64) (n i64) (occ !u8-vec)) -> !u8-vec
+    (if (null xs) occ
+      (let ((d (fx- (car xs) cand)))
+        (mark-used-slots (cdr xs) cand n
+                         (if (and (fx>= d 0) (fx<= d n)) (u8-vec-set occ d 1) occ)))))
+
+  ;; Scan occupancy vector `occ` for the lowest clear index `i`, returning `cand + i` in O(n).
+  (def- scan-free-slot ((occ u8-vec) (cand i64) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (fx= (u8-vec-ref occ i) 0)) (fx+ cand i)
+      (scan-free-slot occ cand (fx+ i 1) lim)))
+
+  ;; Find smallest integer `>= cand` not present in `used` in O(n) via pigeonhole occupancy vector.
+  (def first-free-slot ((used (list i64)) (cand i64)) -> i64
+    (if (null used) cand
+      (let* ((n (len used))
+             (occ (mark-used-slots used cand n (u8-vec-make (fx+ n 1) 0))))
+        (scan-free-slot occ cand 0 (fx+ n 1)))))
+
+  ;; Record a use of variable `nm` at statement index `idx`, keeping the maximum (rightmost) index.
+  (def- record-use ((acc (map str i64)) (nm str) (idx i64)) -> (map str i64)
+    (if-some (prev (map-get acc nm))
+      (if (fx> idx prev) (map-put acc nm idx) acc)
+      (map-put acc nm idx)))
+
+  ;; Record all variable names referenced by `IExpr` into `acc` at statement index `idx`.
+  (def- iexpr-uses ((ix ir/IExpr) (idx i64) (acc (map str i64))) -> (map str i64)
+    (match ix
+      ((ir/IVar nm) (record-use acc nm idx))
+      ((ir/IAdd a b) (iexpr-uses b idx (iexpr-uses a idx acc)))
+      ((ir/IMulc _ a) (iexpr-uses a idx acc))
+      ((ir/IMask _ a) (iexpr-uses a idx acc))
+      ((ir/IClamp _ _ a) (iexpr-uses a idx acc))
+      (_ acc)))
+
+  ;; Record all variable names referenced by `Expr` into `acc` at statement index `idx`.
+  (def- expr-uses ((e ir/Expr) (idx i64) (acc (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (record-use acc nm idx))
+      ((ir/XIdx ix) (iexpr-uses ix idx acc))
+      ((ir/XLoad _ _ ix) (iexpr-uses ix idx acc))
+      ((ir/XBlockIn _ ix) (iexpr-uses ix idx acc))
+      ((ir/XDelayRead _ d) (expr-uses d idx acc))
+      ((ir/XFBin _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XFUn _ _ a) (expr-uses a idx acc))
+      ((ir/XFma _ a b c) (expr-uses c idx (expr-uses b idx (expr-uses a idx acc))))
+      ((ir/XFCmp _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XIBin _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XIUn _ _ a) (expr-uses a idx acc))
+      ((ir/XICmp _ _ a b) (expr-uses b idx (expr-uses a idx acc)))
+      ((ir/XSelect _ m a b) (expr-uses b idx (expr-uses a idx (expr-uses m idx acc))))
+      ((ir/XGuard _ a r) (expr-uses r idx (expr-uses a idx acc)))
+      ((ir/XCvt _ _ _ a) (expr-uses a idx acc))
+      ((ir/XSplat _ a) (expr-uses a idx acc))
+      ((ir/XExtract _ _ a) (expr-uses a idx acc))
+      ((ir/XInsert _ _ a v) (expr-uses v idx (expr-uses a idx acc)))
+      ((ir/XHadd _ a) (expr-uses a idx acc))
+      (_ acc)))
+
+  ;; Build `(map str bool)` set from a list of shadowed variable names.
+  (def- str-list->set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (str-list->set (cdr xs) (map-put acc (car xs) t))))
+
+  ;; Filtered `iexpr-uses` skipping lexically shadowed names in O(1).
+  (def- iexpr-uses-filt ((ix ir/IExpr) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+    (match ix
+      ((ir/IVar nm) (if (map-has shadow nm) acc (record-use acc nm idx)))
+      ((ir/IAdd a b) (iexpr-uses-filt b idx shadow (iexpr-uses-filt a idx shadow acc)))
+      ((ir/IMulc _ a) (iexpr-uses-filt a idx shadow acc))
+      ((ir/IMask _ a) (iexpr-uses-filt a idx shadow acc))
+      ((ir/IClamp _ _ a) (iexpr-uses-filt a idx shadow acc))
+      (_ acc)))
+
+  ;; Filtered `expr-uses` skipping lexically shadowed names in O(1).
+  (def- expr-uses-filt ((e ir/Expr) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (if (map-has shadow nm) acc (record-use acc nm idx)))
+      ((ir/XIdx ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XLoad _ _ ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XBlockIn _ ix) (iexpr-uses-filt ix idx shadow acc))
+      ((ir/XDelayRead _ d) (expr-uses-filt d idx shadow acc))
+      ((ir/XFBin _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XFUn _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XFma _ a b c) (expr-uses-filt c idx shadow (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc))))
+      ((ir/XFCmp _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XIBin _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XIUn _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XICmp _ _ a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XSelect _ m a b) (expr-uses-filt b idx shadow (expr-uses-filt a idx shadow (expr-uses-filt m idx shadow acc))))
+      ((ir/XGuard _ a r) (expr-uses-filt r idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XCvt _ _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XSplat _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XExtract _ _ a) (expr-uses-filt a idx shadow acc))
+      ((ir/XInsert _ _ a v) (expr-uses-filt v idx shadow (expr-uses-filt a idx shadow acc)))
+      ((ir/XHadd _ a) (expr-uses-filt a idx shadow acc))
+      (_ acc)))
+
+  ;; Internal O(1)-shadow worker for `nested-uses`.
+  (def- nested-uses-map ((ss (list ir/Stmt)) (idx i64) (shadow (map str bool)) (acc (map str i64))) -> (map str i64)
+    (if (null ss) acc
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (nested-uses-map (cdr ss) idx (map-put shadow nm t) (expr-uses-filt e idx shadow acc)))
+        ((ir/SSet nm e)
+         (let* ((a1 (expr-uses-filt e idx shadow acc))
+                (a2 (if (map-has shadow nm) a1 (record-use a1 nm idx))))
+           (nested-uses-map (cdr ss) idx shadow a2)))
+        ((ir/SStore _ _ ix v)
+         (nested-uses-map (cdr ss) idx shadow (expr-uses-filt v idx shadow (iexpr-uses-filt ix idx shadow acc))))
+        ((ir/SIf c th el)
+         (nested-uses-map (cdr ss) idx shadow
+                          (nested-uses-map el idx shadow (nested-uses-map th idx shadow (expr-uses-filt c idx shadow acc)))))
+        ((ir/SFor vn _ body)
+         (nested-uses-map (cdr ss) idx shadow (nested-uses-map body idx (map-put shadow vn t) acc)))
+        ((ir/SLoopExit vn _ test body)
+         (let ((sh1 (map-put shadow vn t)))
+           (nested-uses-map (cdr ss) idx shadow (nested-uses-map body idx sh1 (expr-uses-filt test idx sh1 acc)))))
+        ((ir/SOut _ e) (nested-uses-map (cdr ss) idx shadow (expr-uses-filt e idx shadow acc)))
+        ((ir/SDelayWrite _ v) (nested-uses-map (cdr ss) idx shadow (expr-uses-filt v idx shadow acc))))))
+
+  ;; Record all variable references inside nested statement list `ss` attributed to outer statement index `idx`.
+  (def nested-uses ((ss (list ir/Stmt)) (idx i64) (shadow (list str)) (acc (map str i64))) -> (map str i64)
+    (nested-uses-map ss idx (str-list->set shadow (map)) acc))
+
+  ;; Backward liveness scan mapping every `SLet` statement index to its rightmost use index.
+  (def- scan-back ((rev-ss (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (map i64 i64))) -> (map i64 i64)
+    (if (null rev-ss) defs
+      (let* ((st (car rev-ss))
+             (defs1 (match st
+                      ((ir/SLet nm _ _)
+                       (let ((lu (or (map-get live nm) idx)))
+                         (map-put defs idx (if (fx> lu idx) lu idx))))
+                      (_ defs)))
+             (live1 (match st
+                      ((ir/SLet nm _ e) (expr-uses e idx (map-del live nm)))
+                      ((ir/SSet nm e) (record-use (expr-uses e idx live) nm idx))
+                      ((ir/SStore _ _ ix v) (expr-uses v idx (iexpr-uses ix idx live)))
+                      ((ir/SIf c th el) (nested-uses-map el idx (map) (nested-uses-map th idx (map) (expr-uses c idx live))))
+                      ((ir/SFor vn _ body) (nested-uses-map body idx (map-put (map) vn t) live))
+                      ((ir/SLoopExit vn _ test body)
+                       (let ((sh1 (map-put (map) vn t)))
+                         (nested-uses-map body idx sh1 (expr-uses-filt test idx sh1 live))))
+                      ((ir/SOut _ e) (expr-uses e idx live))
+                      ((ir/SDelayWrite _ v) (expr-uses v idx live)))))
+        (scan-back (cdr rev-ss) (fx- idx 1) live1 defs1))))
+
+  ;; Compute map `stmt-index -> last-use-stmt-index` for every `SLet` in `ss`.
+  (def compute-last-use ((ss (list ir/Stmt))) -> (map i64 i64)
+    (scan-back (reverse ss) (fx- (len ss) 1) (map) (map)))
+
+  ;; Compute last-use map for hoisted statement list `hs` whose outputs are consumed by `body-ss`.
+  (def compute-last-use-ext ((hs (list ir/Stmt)) (body-ss (list ir/Stmt))) -> (map i64 i64)
+    (let* ((n (len hs))
+           (live-out (nested-uses-map body-ss n (map) (map))))
+      (scan-back (reverse hs) (fx- n 1) live-out (map))))
+
+  ;; Simulate live vector/GPR counts over `ss` with `lu-map`, returning `(peak-v . peak-g)`.
+  (def- peak-loop ((ss (list ir/Stmt)) (idx i64) (lu (map i64 i64))
+                   (cur-v i64) (cur-g i64) (pv i64) (pg i64)
+                   (fv (map i64 i64)) (fg (map i64 i64))) -> (pair i64 i64)
+    (if (null ss) (cons pv pg)
+      (let* ((st (car ss))
+             (r (match st
+                  ((ir/SLet _ ty _)
+                   (let* ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+                          (end-i (or (map-get lu idx) idx))
+                          (cv1 (if is-fp (fx+ cur-v 1) cur-v))
+                          (cg1 (if is-fp cur-g (fx+ cur-g 1)))
+                          (fv1 (if is-fp (map-inc fv end-i 1) fv))
+                          (fg1 (if is-fp fg (map-inc fg end-i 1))))
+                     (cons (cons cv1 cg1) (cons (cons (rmax pv cv1) (rmax pg cg1)) (cons fv1 fg1)))))
+                  ((ir/SIf _ th el)
+                   (let* ((pt (stmts-peak-regs th)) (pe (stmts-peak-regs el))
+                          (pv1 (rmax pv (fx+ cur-v (rmax (car pt) (car pe)))))
+                          (pg1 (rmax pg (fx+ cur-g (rmax (cdr pt) (cdr pe))))))
+                     (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                  ((ir/SFor _ _ body)
+                   (let* ((pb (stmts-peak-regs body))
+                          (pv1 (rmax pv (fx+ cur-v (car pb))))
+                          (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                     (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                  ((ir/SLoopExit _ _ _ body)
+                   (let* ((pb (stmts-peak-regs body))
+                          (pv1 (rmax pv (fx+ cur-v (car pb))))
+                          (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                     (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                  (_ (cons (cons cur-v cur-g) (cons (cons pv pg) (cons fv fg))))))
+             (cv2 (fx- (car (car r)) (or (map-get (car (cdr (cdr r))) idx) 0)))
+             (cg2 (fx- (cdr (car r)) (or (map-get (cdr (cdr (cdr r))) idx) 0))))
+        (peak-loop (cdr ss) (fx+ idx 1) lu cv2 cg2 (car (car (cdr r))) (cdr (car (cdr r)))
+                   (car (cdr (cdr r))) (cdr (cdr (cdr r)))))))
+
+  ;; Return conservative exact `(peak-vregs . peak-gregs)` needed by `ss` under last-use recycling.
+  (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
+    (peak-loop ss 0 (compute-last-use ss) 0 0 0 0 (map) (map)))
+
+  ;; Build a boolean set map from a list of integer keys.
+  (def- i64-list-to-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs) acc (i64-list-to-set (cdr xs) (map-put acc (car xs) t))))
+
+  ;; Pick highest-scoring `(key . score)` from `ks` not already in `picked` set with `score >= min-s`.
+  (def- pick-best-i64 ((ks (list i64)) (m (map i64 i64)) (picked (map i64 bool)) (min-s i64)
+                       (best-k i64) (best-s i64)) -> (pair i64 i64)
+    (if (null ks) (cons best-k best-s)
+      (let* ((k (car ks)) (sc (or (map-get m k) 0)))
+        (if (and (not (map-has picked k)) (fx>= sc min-s) (fx> sc best-s))
+          (pick-best-i64 (cdr ks) m picked min-s k sc)
+          (pick-best-i64 (cdr ks) m picked min-s best-k best-s)))))
+
+  ;; Take top `cap` highest-scoring keys from `m` with `score >= min-s`, excluding keys in `picked`.
+  (def- top-k-i64-loop ((ks (list i64)) (m (map i64 i64)) (cap i64) (min-s i64)
+                        (picked (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (fx<= cap 0) (reverse acc)
+      (let ((b (pick-best-i64 ks m picked min-s -1 0)))
+        (if (fx<= (cdr b) 0) (reverse acc)
+          (top-k-i64-loop ks m (fx- cap 1) min-s (map-put picked (car b) t) (cons (car b) acc))))))
+
+  ;; Take top `cap` highest-scoring keys from `m` with `score >= min-s`, excluding `skip`.
+  (def top-k-i64 ((ks (list i64)) (m (map i64 i64)) (cap i64) (min-s i64)
+                  (skip (list i64)) (acc (list i64))) -> (list i64)
+    (top-k-i64-loop ks m cap min-s (i64-list-to-set skip (i64-list-to-set acc (map))) acc))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies from `e` using per-bits weight callback `wfn`.
+  (def- scan-v4-expr ((wfn (fn (i64) i64)) (e ir/Expr) (acc (map i64 i64))) -> (map i64 i64)
+    (match e
+      ((ir/XSplat ty a)
+       (if (equal ty (ir/TF32x4))
+         (match a
+           ((ir/XF32 bits) (let ((u (fxand bits 4294967295))) (map-inc acc u (funcall wfn u))))
+           (_ (scan-v4-expr wfn a acc)))
+         (scan-v4-expr wfn a acc)))
+      ((ir/XFBin _ _ a b) (scan-v4-expr wfn b (scan-v4-expr wfn a acc)))
+      ((ir/XFUn _ _ a) (scan-v4-expr wfn a acc))
+      ((ir/XFma _ a b c) (scan-v4-expr wfn c (scan-v4-expr wfn b (scan-v4-expr wfn a acc))))
+      ((ir/XFCmp _ _ a b) (scan-v4-expr wfn b (scan-v4-expr wfn a acc)))
+      ((ir/XIBin _ _ a b) (scan-v4-expr wfn b (scan-v4-expr wfn a acc)))
+      ((ir/XIUn _ _ a) (scan-v4-expr wfn a acc))
+      ((ir/XICmp _ _ a b) (scan-v4-expr wfn b (scan-v4-expr wfn a acc)))
+      ((ir/XSelect _ m a b) (scan-v4-expr wfn b (scan-v4-expr wfn a (scan-v4-expr wfn m acc))))
+      ((ir/XGuard _ a r) (scan-v4-expr wfn r (scan-v4-expr wfn a acc)))
+      ((ir/XCvt _ _ _ a) (scan-v4-expr wfn a acc))
+      ((ir/XExtract _ _ a) (scan-v4-expr wfn a acc))
+      ((ir/XInsert _ _ a v) (scan-v4-expr wfn v (scan-v4-expr wfn a acc)))
+      ((ir/XHadd _ a) (scan-v4-expr wfn a acc))
+      ((ir/XDelayRead _ d) (scan-v4-expr wfn d acc))
+      (_ acc)))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies across statement list `ss`.
+  (def- scan-v4-stmts ((wfn (fn (i64) i64)) (ss (list ir/Stmt)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet _ _ e) (scan-v4-expr wfn e acc))
+                  ((ir/SSet _ e) (scan-v4-expr wfn e acc))
+                  ((ir/SStore _ _ _ v) (scan-v4-expr wfn v acc))
+                  ((ir/SIf c th el) (scan-v4-stmts wfn el (scan-v4-stmts wfn th (scan-v4-expr wfn c acc))))
+                  ((ir/SFor _ _ body) (scan-v4-stmts wfn body acc))
+                  ((ir/SLoopExit _ _ test body) (scan-v4-stmts wfn body (scan-v4-expr wfn test acc)))
+                  ((ir/SOut _ e) (scan-v4-expr wfn e acc))
+                  ((ir/SDelayWrite _ v) (scan-v4-expr wfn v acc)))))
+        (scan-v4-stmts wfn (cdr ss) a1))))
+
+  ;; Collect top `cap` hottest `TF32x4` splat bit patterns in `ss` (excluding `skip-m`, score `>= min-s`).
+  (def collect-v4-consts ((wfn (fn (i64) i64)) (ss (list ir/Stmt)) (skip-m (map i64 i64))
+                          (cap i64) (min-s i64)) -> (list i64)
+    (if (fx<= cap 0) nil
+      (let ((m (scan-v4-stmts wfn ss (map))))
+        (top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil)))))

@@ -1425,13 +1425,6 @@
       ((not (fx= (byte s (fx+ i j)) (byte pat j))) nil)
       (t (has-prefix-at? s pat i (fx+ j 1) pn))))
 
-  ;; Find the byte offset of pat in s starting from i (or -1 if absent).
-  (def- find-substr-from ((s str) (pat str) (i i64) (n i64) (pn i64)) -> i64
-    (cond
-      ((fx> (fx+ i pn) n) -1)
-      ((has-prefix-at? s pat i 0 pn) i)
-      (t (find-substr-from s pat (fx+ i 1) n pn))))
-
   ;; Parse leading ASCII decimal digits in s[i..n) up to the first non-digit delimiter (or -1 if none or 61-bit overflow).
   (def- parse-leading-uint ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
     (if (fx>= i n)

@@ -17,6 +17,7 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_common :as ec)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_layout :as wl)
@@ -1263,40 +1264,6 @@
               ((sb2 !strbuf) (we/sb-f32-st! (emit-expr! sb1 p wml pl v) 2 addr)))
          (cons (strbuf-to-str (we/sb-lset! (we/sb-i32-c! sb2 1) wr-l)) pl)))))
 
-  ;; Collect delay line names referenced inside `ss`.
-  (def- used-delays-stmts ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (used-delays-stmts (cdr ss)
-        (match (car ss)
-          ((ir/SDelayWrite ln e) (used-delays-expr e (if (null (member ln acc)) (cons ln acc) acc)))
-          ((ir/SLet _ _ e) (used-delays-expr e acc))
-          ((ir/SSet _ e) (used-delays-expr e acc))
-          ((ir/SStore _ _ _ e) (used-delays-expr e acc))
-          ((ir/SOut _ e) (used-delays-expr e acc))
-          ((ir/SIf c th el) (used-delays-stmts el (used-delays-stmts th (used-delays-expr c acc))))
-          ((ir/SFor _ _ b) (used-delays-stmts b acc))
-          ((ir/SLoopExit _ _ ex b) (used-delays-stmts b (used-delays-expr ex acc)))))))
-
-  ;; Collect delay line names referenced inside `e`.
-  (def- used-delays-expr ((e ir/Expr) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XDelayRead ln d) (used-delays-expr d (if (null (member ln acc)) (cons ln acc) acc)))
-      ((ir/XFBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XFUn _ _ a) (used-delays-expr a acc))
-      ((ir/XFma _ a b c) (used-delays-expr c (used-delays-expr b (used-delays-expr a acc))))
-      ((ir/XFCmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIUn _ _ a) (used-delays-expr a acc))
-      ((ir/XICmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XSelect _ m a b) (used-delays-expr b (used-delays-expr a (used-delays-expr m acc))))
-      ((ir/XGuard _ a r) (used-delays-expr r (used-delays-expr a acc)))
-      ((ir/XCvt _ _ _ a) (used-delays-expr a acc))
-      ((ir/XSplat _ a) (used-delays-expr a acc))
-      ((ir/XExtract _ _ a) (used-delays-expr a acc))
-      ((ir/XInsert _ _ a v) (used-delays-expr v (used-delays-expr a acc)))
-      ((ir/XHadd _ a) (used-delays-expr a acc))
-      (_ acc)))
-
   ;; Find 0-based index of delay line `rn` in `ds`, or -1.
   (def- delay-idx ((ds (list sc/DelaySpec)) (rn str) (i i64)) -> i64
     (cond ((null ds) -1) ((equal (sc/delayspec-region (car ds)) rn) i) (t (delay-idx (cdr ds) rn (fx+ i 1)))))
@@ -1383,7 +1350,7 @@
            (saved-nn (PoolRec-nonneg pl))
            (pl0 (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) init-env in-ls out-ls nil nil si nn
                               (PoolRec-freep pl) nil (PoolRec-clocs pl)))
-           (ud (used-delays-stmts body nil))
+           (ud (es/used-delays-stmts body nil))
            (dp (init-step-delays p wml pl0 ud seg-dcur nil nil))
            (sp (emit-stmts-rec p wml (car (cdr dp)) body t))
            (plf (free-i32s (cdr sp) (cdr (cdr dp)))))

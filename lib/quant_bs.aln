@@ -16,6 +16,14 @@
   (export OptionKind BarrierKind BsGreeks bsgreeks-price bsgreeks-delta bsgreeks-gamma bsgreeks-vega bsgreeks-theta bsgreeks-rho
     bs-price bs-greeks bs-implied-vol bs-barrier-price bs-asian-geometric-price bs-value bs-input-error intrinsic)
 
+  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
+                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
+      (go go ws nil)))
+
   ;; Call or put payoff selector.
   (type OptionKind (or 'call 'put))
 
@@ -42,12 +50,6 @@
     `(cond ((not (f64> ,x ,lo)) ,lo) ((f64> ,x ,hi) ,hi) (t ,x)))
   ;; Inline Veltkamp high-half split keeping parameter occurrences in direct f64 builtin context.
   (defmacro vhi-v (x) `(let ((bv-c (f64* 134217729.0 ,x))) (f64- bv-c (f64- bv-c ,x))))
-  ;; Packs f64 literals into a read-only little-endian byte table at expansion time so constants load via 1-insn movsd.
-  (defmacro pack-f64 (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
-      (go go ws nil)))
 
   ;; In-place Horner evaluation: acc = c_n; acc = acc*x + c_{n-1}; ... (commutative bit-exact, 0 movdqa swaps).
   (defmacro horner-ip (x seed &rest cs)
@@ -60,7 +62,7 @@
   ;; [0..4] exp P1..P5, [5..11] log L1,L3,L5,L7,L2,L4,L6, [12..21] erf small pp0..pp4/qq1..qq5,
   ;; [22..34] erf mid pa0..pa6/qa1..qa6, [35..50] erfc near ra0..ra7/sa1..sa8, [51..64] erfc far rb0..rb6/sb1..sb7.
   (defmacro bs-tab ()
-    `(pack-f64
+    `(pack-words
        1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
        -1.65339022054652515390e-06 4.13813679705723846039e-08
        6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
