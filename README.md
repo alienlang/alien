@@ -463,7 +463,7 @@ def loss_and_grads(params, x, target):
   - [Clean AOT benchmarks](bench/touch/README.md) report object emission separately from executable and APK builds, alongside stripped sizes without demo assets.
     - **AlienPic iOS:** **6.26 ms** to emit a relocatable ARM64 object. Emitting and linking against a prebuilt UIKit engine takes **109.8 ms** p50, producing a **409.6 KiB** stripped executable.
     - **PulseFeed iOS & Android:** The Alien linked iOS build takes **108.7 ms** vs **747.7 ms** for handwritten SwiftUI at `-Osize`, but its stripped executable is **3.19x larger raw** (**9.95x `.text`**, **6.13x gzip-9**; iOS size reduction is `Active WIP`). On Android SDK 35 Compose R8, generated `PulseFeed` ships at **818.2 KiB** APK (**1.08x** handwritten `754.2 KiB`) and **1.31 MiB** `classes.dex` (**1.09x** handwritten `1.20 MiB`, `Active WIP`) via whole-program `MirFeatures` dead-UI tree-shaking.
-  - **510** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/TOUCH-QUICKSTART.md) · [Guide](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **510** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/TOUCH-QUICKSTART.md) · [Widget Gallery & API Guide](docs/TOUCH.md#dual-platform-widget-gallery-real-ios-262--android-15-captures) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
