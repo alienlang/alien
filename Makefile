@@ -1220,6 +1220,7 @@ verify-otel: build/alien-compiler build/alien build/alien-run
 		bench/verify/otel/OtelContextProofs.lean \
 		bench/verify/otel/OtelSamplerProofs.lean \
 		bench/verify/otel/OtelProtoProofs.lean \
+		bench/verify/otel/OtelRingModel.lean \
 		| xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-otel] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
 verify-acr: build/alien-compiler build/alien build/alien-run
