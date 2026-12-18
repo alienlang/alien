@@ -1932,12 +1932,23 @@
     (if (fx>= i end) acc
       (let ((q (bytes-find-byte-in data i end b)))
         (if (fx< q 0) acc (count-byte data (fx+ q 1) end b (fx+ acc 1))))))
-  ;; Verify all rows [r..nr) of a CsvFlat table have exact column count want (only run when strict-cols is set).
-  (def- flat-rows-rect? ((data str) (offs i32-vec) (r i64) (nr i64) (want i64)) -> bool
-    (if (fx>= r nr) t
-      (and (fx= (count-byte data (i32-vec-ref offs r) (fx- (i32-vec-ref offs (fx+ r 1)) 1) 31 0) want)
-           (flat-rows-rect? data offs (fx+ r 1) nr want))))
-
+  ;; Verify row/cell limits (max-cols, max-cells, strict-cols, max-field-bytes, and when rem >= 0, max-bytes) in row order.
+  (def- flat-check-lims ((data str) (offs i32-vec) (r i64) (nr i64) (pos i64) (rhi i64) (max-c i64) (budget i64) (max-f i64) (want i64) (rem i64) (bom? bool)) -> str
+    (cond
+      ((fx< pos rhi)
+       (let* ((us (bytes-find-byte-in data pos rhi 31)) (clen (fx- us pos)))
+         (cond ((fx< us 0) "") ((fx> clen max-f) "csv: field exceeds max-field-bytes")
+               ((fx< rem 0) (flat-check-lims data offs r nr (fx+ us 1) rhi max-c budget max-f want rem nil))
+               (t (let ((rem1 (fx- rem (if (or bom? (fx>= (flat-find-dirty data pos us) 0)) (fx+ clen (fx+ (count-byte data pos us 34 0) 2)) clen))))
+                    (if (fx< rem1 0) "csv: output exceeds max-bytes"
+                      (flat-check-lims data offs r nr (fx+ us 1) rhi max-c budget max-f want rem1 nil)))))))
+      ((fx>= r nr) "")
+      (t (let* ((rlo (i32-vec-ref offs r)) (hi (fx- (i32-vec-ref offs (fx+ r 1)) 1)) (w (count-byte data rlo hi 31 0)) (rem0 (if (fx>= rem 0) (fx- rem w) -1)))
+           (cond ((fx> w max-c) "csv: row exceeds max-cols") ((fx> w budget) "csv: output exceeds max-cells")
+                 ((and (fx>= want 0) (not (fx= w want))) "csv: nonrectangular rows")
+                 ((and (fx>= rem 0) (fx< rem0 0)) "csv: output exceeds max-bytes")
+                 (t (flat-check-lims data offs (fx+ r 1) nr (if (or (fx>= rem 0) (fx> (fx- hi rlo) max-f)) rlo hi) hi
+                                     max-c (fx- budget w) max-f (if (fx= want -1) -1 w) rem0 bom?)))))))
   ;; Exact quoted-cell size guard: returns t iff quoting data[cstart..us) + trailing byte fits within rem bytes.
   (def- quote-cell-fits? ((data str) (cstart i64) (us i64) (rem i64)) -> bool
     (let ((w (fx- us cstart)))
@@ -1976,16 +1987,13 @@
         ((fx= nr 0) (flat-fmt-done out))
         ((and (fx= (byte sep 0) 44) (fx= (byte q 0) 34) (not (csvopts-quote-all opts))
               (not (csvopts-escape-formulas opts)) (not (csvopts-crlf opts)))
-         (let* ((data (csvflat-data flat)) (dlen (csvflat-data-len flat))
-                (offs (csvflat-row-offs flat))
-                (room (fx- 67108864 s0))
-                (lim (fx+ s0 (if (fx< max-b room) max-b room)))
-                (flim (if (fx<= (fx+ (fx* dlen 3) 3) (fx- lim s0)) -1 lim)))
-           (cond
-             ((and (csvopts-strict-cols opts)
-                   (not (flat-rows-rect? data offs 1 nr (count-byte data (i32-vec-ref offs 0) (fx- (i32-vec-ref offs 1) 1) 31 0))))
-              (res/Err "csv: nonrectangular rows"))
-             ((and (fx= s0 0) (initial-bom? data))
-              (flat-fmt-stream out data 0 dlen flim t))
-             (t (flat-fmt-stream out data 0 dlen flim nil)))))
+         (let* ((data (csvflat-data flat)) (dlen (csvflat-data-len flat)) (offs (csvflat-row-offs flat))
+                (room (fx- 67108864 s0)) (lim (fx+ s0 (if (fx< max-b room) max-b room)))
+                (flim (if (fx<= (fx+ (fx* dlen 3) 3) (fx- lim s0)) -1 lim))
+                (mc (csvopts-limit-cols opts)) (mcells (csvopts-limit-cells opts)) (mf (csvopts-limit-field-bytes opts))
+                (bom? (and (fx= s0 0) (initial-bom? data)))
+                (lerr (if (or (csvopts-strict-cols opts) (fx< mc 4096) (fx< mcells 5000000) (fx< mf 1048576))
+                        (flat-check-lims data offs 0 nr 0 0 mc mcells mf (if (csvopts-strict-cols opts) -2 -1)
+                                         (if (fx< flim 0) -1 (if (fx< lim s0) 0 (fx- lim s0))) bom?) "")))
+           (if (fx> (len lerr) 0) (res/Err lerr) (flat-fmt-stream out data 0 dlen flim bom?))))
         (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect"))))))
