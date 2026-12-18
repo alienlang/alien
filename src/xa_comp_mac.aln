@@ -1336,7 +1336,7 @@
            (xa-ret-mentions-result-loop rem)))
         ((pairp expr)
          (let ((hd (car expr)))
-           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
+           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (string-downcase (str hd)) "dyn") (equal (str hd) "__xa_vec_lit")))
              (xa-ret-mentions-result-loop rem)
              (xa-ret-mentions-result-loop (cons (car expr) (cons (cdr expr) rem))))))
         (t (xa-ret-mentions-result-loop rem))))))
@@ -2126,3 +2126,695 @@
           bl
           (let ((sr (xa-typ-builtin-ret-str hname argc)))
             (if (not (equal sr 0)) sr (xa-typ-builtin-ret-other hname argc))))))))
+
+;; Skips leading `!cap` effect markers before an executable `lambda` body.
+(def- xa-mfl-skip-caps (xs)
+  (if (and (pairp xs) (pairp (cdr xs)) (symbolp (car xs)) (not (null (car xs)))
+           (let ((s (str (car xs)))) (and (> (len s) 1) (equal (at s 0) 33))))
+    (xa-mfl-skip-caps (cdr xs))
+    xs))
+
+;; Extracts the executable body forms of a `lambda` tail `(params [-> Ret] [!cap ...] body...)`.
+(def- xa-mfl-lam-body (tl)
+  (if (null (pairp tl))
+    nil
+    (let* ((a1 (cdr tl))
+           (a2 (if (and (pairp a1) (symbolp (car a1)) (not (null (car a1)))
+                        (equal (string-downcase (str (car a1))) "->")
+                        (pairp (cdr a1)))
+                 (cdr (cdr a1))
+                 a1)))
+      (xa-mfl-skip-caps a2))))
+
+;; True for higher-order builtins that invoke user closures and can propagate a `return-val`.
+(def- xa-mfl-ho-bi-p (hn)
+  (xa-set-has hn " funcall apply map-fold pmap pmap-vec pfold xa-try __xa_future __xa_par_run spawn "))
+
+;; True for known pure/runtime non-higher-order builtins that cannot execute `return-val` or user closures.
+(def- xa-mfl-safe-bi-p (hn)
+  (and (< (string-find hn " " 0) 0)
+       (null (xa-mfl-ho-bi-p hn))
+       (or (not (null (xa-builtin-info hn)))
+           (xa-set-has hn " atom first second third rest last map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try xa-std-sort-keys tuple pair functionp f16-bits->f32 f32->f16-bits ffi-null-ptr ffi-ptr-null? bytes-sha256-slice bytes-chacha20-block bytes-chacha20-xor "))))
+
+;; True when downcased non-local symbol `nm` is an opaque external/macro/trait callee (not helper, ctor, or builtin).
+(def- xa-mfl-opaque-p (nm hmap ctors)
+  (and (null (xa-sb-has-p nm hmap))
+       (null (xa-sb-has-p nm ctors))
+       (null (xa-mfl-ho-bi-p nm))
+       (null (xa-mfl-safe-bi-p nm))))
+
+;; True when downcased non-local value symbol `nm` may denote an external `return-val`-capable function value.
+(def- xa-mfl-opaque-val-p (nm hmap ctors)
+  (and (not (equal nm "t"))
+       (not (equal nm "nil"))
+       (not (equal nm "_"))
+       (not (equal nm "else"))
+       (not (equal nm "&rest"))
+       (not (and (> (len nm) 0) (equal (at nm 0) 58)))
+       (xa-mfl-opaque-p nm hmap ctors)))
+
+;; Adds accessor and updater names for one struct's field list into `acc`.
+(def- xa-mfl-add-sfields (sname fs acc)
+  (if (null (pairp fs))
+    acc
+    (let* ((f (car fs))
+           (s (if (pairp f) (car f) f)))
+      (xa-mfl-add-sfields sname (cdr fs)
+        (if (and (symbolp s) (not (null s)))
+          (let ((fn (string-downcase (str s))))
+            (xa-avl-put (cat sname (cat "-" fn)) t
+              (xa-avl-put (cat sname (cat "-with-" fn)) t acc)))
+          acc)))))
+
+;; Adds field accessor names for one ADT variant's fields into `acc`.
+(def- xa-mfl-add-vfields (vname fs acc)
+  (if (null (pairp fs))
+    acc
+    (let* ((f (car fs))
+           (s (if (pairp f) (car f) f)))
+      (xa-mfl-add-vfields vname (cdr fs)
+        (if (and (symbolp s) (not (null s)))
+          (xa-avl-put (cat vname (cat "-" (string-downcase (str s)))) t acc)
+          acc)))))
+
+;; Adds constructor, predicate, and field-accessor names for every variant of a `data` form into `acc`.
+(def- xa-mfl-add-data-vars (vs acc)
+  (if (null (pairp vs))
+    acc
+    (let ((v (car vs)))
+      (xa-mfl-add-data-vars (cdr vs)
+        (cond
+          ((and (symbolp v) (not (null v)))
+           (let ((vn (string-downcase (str v))))
+             (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc))))
+          ((and (pairp v) (symbolp (car v)) (not (null (car v))))
+           (let ((vn (string-downcase (str (car v)))))
+             (xa-mfl-add-vfields vn (cdr v)
+               (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc)))))
+          (t acc))))))
+
+;; Collects local struct and ADT constructor, predicate, accessor, and updater names from module forms.
+(def- xa-mfl-struct-data-names (forms acc)
+  (if (null (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (xa-mfl-struct-data-names (cdr forms)
+        (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f)))
+          (let ((hn (string-downcase (str (car f)))))
+            (cond
+              ((or (equal hn "struct") (equal hn "defstruct"))
+               (let* ((hdr (nth 1 f))
+                      (hs (if (pairp hdr) (car hdr) hdr)))
+                 (if (and (symbolp hs) (not (null hs)))
+                   (let* ((sn (string-downcase (str hs)))
+                          (a1 (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc)))))
+                     (xa-mfl-add-sfields sn (cdr (cdr f)) a1))
+                   acc)))
+              ((equal hn "data")
+               (let* ((hdr (nth 1 f))
+                      (hs (if (pairp hdr) (car hdr) hdr)))
+                 (if (and (symbolp hs) (not (null hs)))
+                   (let* ((tn (string-downcase (str hs)))
+                          (a1 (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc))))
+                     (xa-mfl-add-data-vars (cdr (cdr f)) a1))
+                   acc)))
+              (t acc)))
+          acc)))))
+
+;; Pushes elements of proper or improper list `xs` tagged with `caught` onto worklist `stk`.
+(def- xa-mfl-push-rv (xs caught stk)
+  (if (pairp xs) (xa-mfl-push-rv (cdr xs) caught (cons (cons caught (car xs)) stk)) stk))
+
+;; Pushes depth-0 `unquote`/`unquote-splicing` expressions from a `quasiquote` body tagged with `flag` onto `stk`.
+(def- xa-mfl-push-qq-rv (qstk flag stk)
+  (if (null qstk)
+    stk
+    (let* ((top (car qstk))
+           (q (car top))
+           (depth (cdr top))
+           (rem (cdr qstk)))
+      (if (null (pairp q))
+        (xa-mfl-push-qq-rv rem flag stk)
+        (let ((hd (car q))
+              (tl (cdr q)))
+          (cond
+            ((and (symbolp hd) (not (null hd))
+                  (or (equal (string-downcase (str hd)) "unquote")
+                      (equal (string-downcase (str hd)) "unquote-splicing"))
+                  (pairp tl) (null (cdr tl)))
+             (if (equal depth 0)
+               (xa-mfl-push-qq-rv rem flag (cons (cons flag (car tl)) stk))
+               (xa-mfl-push-qq-rv (cons (cons (car tl) (- depth 1)) rem) flag stk)))
+            ((and (symbolp hd) (not (null hd))
+                  (equal (string-downcase (str hd)) "quasiquote")
+                  (pairp tl) (null (cdr tl)))
+             (xa-mfl-push-qq-rv (cons (cons (car tl) (+ depth 1)) rem) flag stk))
+            (t (xa-mfl-push-qq-rv (cons (cons hd depth) (cons (cons tl depth) rem)) flag stk))))))))
+
+;; Pushes elements of list `xs` tagged with `(flag lex expr)` onto scoped worklist `stk`.
+(def- xa-mfl-push-ind (xs flag lex stk)
+  (if (pairp xs) (xa-mfl-push-ind (cdr xs) flag lex (cons (list flag lex (car xs)) stk)) stk))
+
+;; Pushes `let`/`let*`/`if-some` binding RHSes onto scoped worklist `stk` and returns `(final-lex . nstk)`.
+(def- xa-mfl-push-let-ind (bnds flag lex isstar stk)
+  (if (null (pairp bnds))
+    (cons lex stk)
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) nil))
+           (s (if (pairp lhs) (car lhs) lhs))
+           (nlex (if (and (symbolp s) (not (null s)) (not (equal (string-downcase (str s)) "_")))
+                   (xa-avl-put (string-downcase (str s)) t lex)
+                   lex))
+           (nstk (if (and (pairp b) (pairp (cdr b)))
+                   (cons (list flag lex (nth 1 b)) stk)
+                   stk)))
+      (xa-mfl-push-let-ind (cdr bnds) flag (if isstar nlex lex) isstar nstk))))
+
+;; Pushes every test and body expression of `cond` clauses onto scoped worklist `stk`.
+(def- xa-mfl-push-cond-ind (cls flag lex stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mfl-push-cond-ind (cdr cls) flag lex
+        (if (pairp cl) (xa-mfl-push-ind cl flag lex stk) stk)))))
+
+;; Pushes `case` clause bodies (skipping key datum lists) onto scoped worklist `stk`.
+(def- xa-mfl-push-case-ind (cls flag lex stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mfl-push-case-ind (cdr cls) flag lex
+        (if (pairp cl) (xa-mfl-push-ind (cdr cl) flag lex stk) stk)))))
+
+;; Pushes depth-0 `unquote`/`unquote-splicing` expressions from a `quasiquote` body onto scoped worklist `stk`.
+(def- xa-mfl-push-qq-ind (qstk flag lex stk)
+  (if (null qstk)
+    stk
+    (let* ((top (car qstk))
+           (q (car top))
+           (depth (cdr top))
+           (rem (cdr qstk)))
+      (if (null (pairp q))
+        (xa-mfl-push-qq-ind rem flag lex stk)
+        (let ((hd (car q))
+              (tl (cdr q)))
+          (cond
+            ((and (symbolp hd) (not (null hd))
+                  (or (equal (string-downcase (str hd)) "unquote")
+                      (equal (string-downcase (str hd)) "unquote-splicing"))
+                  (pairp tl) (null (cdr tl)))
+             (if (equal depth 0)
+               (xa-mfl-push-qq-ind rem flag lex (cons (list flag lex (car tl)) stk))
+               (xa-mfl-push-qq-ind (cons (cons (car tl) (- depth 1)) rem) flag lex stk)))
+            ((and (symbolp hd) (not (null hd))
+                  (equal (string-downcase (str hd)) "quasiquote")
+                  (pairp tl) (null (cdr tl)))
+             (xa-mfl-push-qq-ind (cons (cons (car tl) (+ depth 1)) rem) flag lex stk))
+            (t (xa-mfl-push-qq-ind (cons (cons hd depth) (cons (cons tl depth) rem)) flag lex stk))))))))
+
+;; Pushes evaluated record `(:k :opt pat dflt)` default expressions from pattern worklist `pstk` onto `stk`.
+(def- xa-mfl-push-pat-dflts-ind (pstk flag lex stk)
+  (if (null pstk)
+    stk
+    (let ((p (car pstk))
+          (rem (cdr pstk)))
+      (cond
+        ((null (pairp p)) (xa-mfl-push-pat-dflts-ind rem flag lex stk))
+        ((and (symbolp (car p)) (not (null (car p))))
+         (let ((hs (string-downcase (str (car p)))))
+           (cond
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xa-mfl-push-pat-dflts-ind rem flag lex stk))
+             ((and (equal hs ":") (pairp (cdr p))) (xa-mfl-push-pat-dflts-ind (cons (car (cdr p)) rem) flag lex stk))
+             ((and (> (len hs) 1) (equal (at hs 0) 58))
+              (if (and (pairp (cdr p)) (symbolp (car (cdr p)))
+                       (equal (string-downcase (str (car (cdr p)))) ":opt")
+                       (pairp (cdr (cdr p))))
+                (let ((pat (car (cdr (cdr p))))
+                      (dtail (cdr (cdr (cdr p)))))
+                  (xa-mfl-push-pat-dflts-ind (cons pat rem) flag lex
+                    (if (pairp dtail) (cons (list flag lex (car dtail)) stk) stk)))
+                (xa-mfl-push-pat-dflts-ind (xa-mfl-push-pat-list (cdr p) rem) flag lex stk)))
+             ((and (not (null (cdr p))) (not (pairp (cdr p))))
+              (xa-mfl-push-pat-dflts-ind (cons (car p) (cons (cdr p) rem)) flag lex stk))
+             (t (xa-mfl-push-pat-dflts-ind (xa-mfl-push-pat-list (cdr p) rem) flag lex stk)))))
+        (t (xa-mfl-push-pat-dflts-ind (xa-mfl-push-pat-list p rem) flag lex stk))))))
+
+;; Pushes `match`/`recv-match` clause bodies, `:after` timeouts, and `:opt` pattern defaults onto scoped `stk`.
+(def- xa-mfl-push-mcls-ind (cls isrecv flag lex stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mfl-push-mcls-ind (cdr cls) isrecv flag lex
+        (cond
+          ((null (pairp cl)) stk)
+          ((and isrecv (pairp (car cl)) (symbolp (car (car cl)))
+                (equal (string-downcase (str (car (car cl)))) ":after")
+                (pairp (cdr (car cl))))
+           (xa-mfl-push-ind (cdr cl) flag lex (cons (list flag lex (nth 1 (car cl))) stk)))
+          (t
+           (xa-mfl-push-pat-dflts-ind (list (car cl)) flag lex
+             (xa-mfl-push-ind (cdr cl) flag (xa-mtp-pat-syms (list (car cl)) lex) stk))))))))
+
+;; Scans `->>` steps for uncaught opaque symbol steps and pushes pair steps onto `stk`, returning `(hit . nstk)`.
+(def- xa-mfl-push-thread-rv (steps caught lex hmap ctors stk)
+  (if (null (pairp steps))
+    (cons nil stk)
+    (let ((s (car steps)))
+      (cond
+        ((and (symbolp s) (not (null s)))
+         (let ((sn (string-downcase (str s))))
+           (if (and (null caught) (null (xa-sb-has-p sn lex)) (xa-mfl-opaque-p sn hmap ctors))
+             (cons t stk)
+             (xa-mfl-push-thread-rv (cdr steps) caught lex hmap ctors stk))))
+        ((pairp s)
+         (xa-mfl-push-thread-rv (cdr steps) caught lex hmap ctors (cons (list caught lex s) stk)))
+        (t (xa-mfl-push-thread-rv (cdr steps) caught lex hmap ctors stk))))))
+
+;; Scans `->>` steps for uncaught indirect symbol steps and pushes pair steps onto `stk`, returning `(hit . nstk)`.
+(def- xa-mfl-push-thread-ind (steps caught lex stk)
+  (if (null (pairp steps))
+    (cons nil stk)
+    (let ((s (car steps)))
+      (cond
+        ((and (symbolp s) (not (null s)))
+         (let ((sn (string-downcase (str s))))
+           (if (and (null caught) (or (xa-mfl-ho-bi-p sn) (not (null (xa-sb-has-p sn lex)))))
+             (cons t stk)
+             (xa-mfl-push-thread-ind (cdr steps) caught lex stk))))
+        ((pairp s)
+         (xa-mfl-push-thread-ind (cdr steps) caught lex (cons (list caught lex s) stk)))
+        (t (xa-mfl-push-thread-ind (cdr steps) caught lex stk))))))
+
+;; Scans `->>` steps for `rset0`/opaque symbol steps and pushes pair steps onto `stk`, returning `(hit . nstk)`.
+(def- xa-mfl-push-thread-fnval (steps st lex rset0 hmap ctors stk)
+  (if (null (pairp steps))
+    (cons nil stk)
+    (let ((s (car steps)))
+      (cond
+        ((and (symbolp s) (not (null s)))
+         (let ((sn (string-downcase (str s))))
+           (if (and (null (xa-sb-has-p sn lex))
+                    (or (and (equal st 1) (not (null (xa-sb-has-p sn rset0))))
+                        (xa-mfl-opaque-p sn hmap ctors)))
+             (cons t stk)
+             (xa-mfl-push-thread-fnval (cdr steps) st lex rset0 hmap ctors stk))))
+        ((pairp s)
+         (xa-mfl-push-thread-fnval (cdr steps) st lex rset0 hmap ctors (cons (list st lex s) stk)))
+        (t (xa-mfl-push-thread-fnval (cdr steps) st lex rset0 hmap ctors stk))))))
+
+;; True when any form reachable from `stk` executes an uncaught `return-val` or uncaught opaque external/macro call.
+(def- xa-mfl-has-rv-p (stk hmap ctors)
+  (if (null stk)
+    nil
+    (let* ((fr (car stk))
+           (caught (nth 0 fr))
+           (lex (nth 1 fr))
+           (e (nth 2 fr))
+           (rem (cdr stk)))
+      (if (null (pairp e))
+        (xa-mfl-has-rv-p rem hmap ctors)
+        (let ((hd (car e))
+              (tl (cdr e)))
+          (if (or (null (symbolp hd)) (null hd))
+            (xa-mfl-has-rv-p (xa-mfl-push-ind e caught lex rem) hmap ctors)
+            (let ((hn (string-downcase (str hd))))
+              (cond
+                ((equal hn "return-val")
+                 (if (null caught) t (xa-mfl-has-rv-p (xa-mfl-push-ind tl t lex rem) hmap ctors)))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mfl-has-rv-p rem hmap ctors))
+                ((equal hn "quasiquote")
+                 (xa-mfl-has-rv-p
+                   (if (and (pairp tl) (null (cdr tl)))
+                     (xa-mfl-push-qq-ind (list (cons (car tl) 0)) caught lex rem)
+                     rem)
+                   hmap ctors))
+                ((equal hn "catch-return") (xa-mfl-has-rv-p (xa-mfl-push-ind tl t lex rem) hmap ctors))
+                ((equal hn "lambda")
+                 (xa-mfl-has-rv-p
+                   (if (pairp tl) (xa-mfl-push-ind (xa-mfl-lam-body tl) nil (xa-mfl-add-params (car tl) lex) rem) rem)
+                   hmap ctors))
+                ((equal hn "cond") (xa-mfl-has-rv-p (xa-mfl-push-cond-ind tl caught lex rem) hmap ctors))
+                ((equal hn "case")
+                 (xa-mfl-has-rv-p
+                   (if (pairp tl) (xa-mfl-push-case-ind (cdr tl) caught lex (cons (list caught lex (car tl)) rem)) rem)
+                   hmap ctors))
+                ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                 (if (pairp tl)
+                   (let* ((isstar (equal hn "let*"))
+                          (pr (xa-mfl-push-let-ind (car tl) caught lex isstar rem))
+                          (blex (if isstar (car pr) (xa-mfl-add-bnds (car tl) lex))))
+                     (xa-mfl-has-rv-p (xa-mfl-push-ind (cdr tl) caught blex (cdr pr)) hmap ctors))
+                   (xa-mfl-has-rv-p rem hmap ctors)))
+                ((or (equal hn "if-some") (equal hn "when-some"))
+                 (if (pairp tl)
+                   (let* ((spec (car tl))
+                          (bnds (if (and (pairp spec) (symbolp (car spec))) (list spec) spec))
+                          (pr (xa-mfl-push-let-ind bnds caught lex t rem)))
+                     (xa-mfl-has-rv-p (xa-mfl-push-ind (cdr tl) caught (car pr) (cdr pr)) hmap ctors))
+                   (xa-mfl-has-rv-p rem hmap ctors)))
+                ((or (equal hn "bind") (equal hn "mv-let"))
+                 (if (and (pairp tl) (pairp (cdr tl)))
+                   (xa-mfl-has-rv-p
+                     (xa-mfl-push-ind (cdr (cdr tl)) caught (xa-mfl-add-params (car tl) lex)
+                       (cons (list caught lex (nth 1 tl)) rem))
+                     hmap ctors)
+                   (xa-mfl-has-rv-p rem hmap ctors)))
+                ((or (equal hn "if-match") (equal hn "when-match"))
+                 (if (and (pairp tl) (pairp (cdr tl)))
+                   (xa-mfl-has-rv-p
+                     (xa-mfl-push-pat-dflts-ind (list (car tl)) caught lex
+                       (xa-mfl-push-ind (cdr (cdr tl)) caught (xa-mtp-pat-syms (list (car tl)) lex)
+                         (cons (list caught lex (nth 1 tl)) rem)))
+                     hmap ctors)
+                   (xa-mfl-has-rv-p rem hmap ctors)))
+                ((equal hn "match")
+                 (xa-mfl-has-rv-p
+                   (if (pairp tl) (xa-mfl-push-mcls-ind (cdr tl) nil caught lex (cons (list caught lex (car tl)) rem)) rem)
+                   hmap ctors))
+                ((equal hn "recv-match") (xa-mfl-has-rv-p (xa-mfl-push-mcls-ind tl t caught lex rem) hmap ctors))
+                ((equal hn "pack-dyn")
+                 (xa-mfl-has-rv-p (if (pairp tl) (xa-mfl-push-ind (cdr tl) caught lex rem) rem) hmap ctors))
+                ((equal hn "->>")
+                 (if (pairp tl)
+                   (let ((tr (xa-mfl-push-thread-rv (cdr tl) caught lex hmap ctors (cons (list caught lex (car tl)) rem))))
+                     (if (car tr) t (xa-mfl-has-rv-p (cdr tr) hmap ctors)))
+                   (xa-mfl-has-rv-p rem hmap ctors)))
+                ((xa-set-has hn " if and or progn values with-arena future ")
+                 (xa-mfl-has-rv-p (xa-mfl-push-ind tl caught lex rem) hmap ctors))
+                ((and (null caught) (null (xa-sb-has-p hn lex)) (xa-mfl-opaque-p hn hmap ctors)) t)
+                (t (xa-mfl-has-rv-p (xa-mfl-push-ind tl caught lex rem) hmap ctors))))))))))
+
+;; True when any form reachable from `stk` executes an uncaught indirect call (`funcall`/`apply`/HO/local/computed head).
+(def- xa-mfl-has-ind-p (stk)
+  (if (null stk)
+    nil
+    (let* ((fr (car stk))
+           (caught (nth 0 fr))
+           (lex (nth 1 fr))
+           (e (nth 2 fr))
+           (rem (cdr stk)))
+      (if (null (pairp e))
+        (xa-mfl-has-ind-p rem)
+        (let ((hd (car e))
+              (tl (cdr e)))
+          (cond
+            ((null (symbolp hd))
+             (cond
+               ((and (pairp hd) (symbolp (car hd)) (not (null (car hd)))
+                     (equal (string-downcase (str (car hd))) "lambda"))
+                (xa-mfl-has-ind-p (xa-mfl-push-ind e caught lex rem)))
+               ((null caught) t)
+               (t (xa-mfl-has-ind-p (xa-mfl-push-ind e t lex rem)))))
+            ((null hd) (xa-mfl-has-ind-p (xa-mfl-push-ind tl caught lex rem)))
+            (t
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mfl-has-ind-p rem))
+                 ((equal hn "quasiquote")
+                  (xa-mfl-has-ind-p
+                    (if (and (pairp tl) (null (cdr tl)))
+                      (xa-mfl-push-qq-ind (list (cons (car tl) 0)) caught lex rem)
+                      rem)))
+                 ((equal hn "catch-return") (xa-mfl-has-ind-p (xa-mfl-push-ind tl t lex rem)))
+                 ((equal hn "lambda")
+                  (xa-mfl-has-ind-p
+                    (if (pairp tl) (xa-mfl-push-ind (xa-mfl-lam-body tl) nil (xa-mfl-add-params (car tl) lex) rem) rem)))
+                 ((equal hn "cond")
+                  (xa-mfl-has-ind-p (xa-mfl-push-cond-ind tl caught lex rem)))
+                 ((equal hn "case")
+                  (if (pairp tl)
+                    (xa-mfl-has-ind-p
+                      (xa-mfl-push-case-ind (cdr tl) caught lex (cons (list caught lex (car tl)) rem)))
+                    (xa-mfl-has-ind-p rem)))
+                 ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                  (if (pairp tl)
+                    (let* ((isstar (equal hn "let*"))
+                           (pr (xa-mfl-push-let-ind (car tl) caught lex isstar rem))
+                           (blex (if isstar (car pr) (xa-mfl-add-bnds (car tl) lex))))
+                      (xa-mfl-has-ind-p (xa-mfl-push-ind (cdr tl) caught blex (cdr pr))))
+                    (xa-mfl-has-ind-p rem)))
+                 ((or (equal hn "if-some") (equal hn "when-some"))
+                  (if (pairp tl)
+                    (let* ((spec (car tl))
+                           (bnds (if (and (pairp spec) (symbolp (car spec))) (list spec) spec))
+                           (pr (xa-mfl-push-let-ind bnds caught lex t rem)))
+                      (xa-mfl-has-ind-p (xa-mfl-push-ind (cdr tl) caught (car pr) (cdr pr))))
+                    (xa-mfl-has-ind-p rem)))
+                 ((or (equal hn "bind") (equal hn "mv-let"))
+                  (if (and (pairp tl) (pairp (cdr tl)))
+                    (xa-mfl-has-ind-p
+                      (xa-mfl-push-ind (cdr (cdr tl)) caught (xa-mfl-add-params (car tl) lex)
+                        (cons (list caught lex (nth 1 tl)) rem)))
+                    (xa-mfl-has-ind-p rem)))
+                 ((or (equal hn "if-match") (equal hn "when-match"))
+                  (if (and (pairp tl) (pairp (cdr tl)))
+                    (xa-mfl-has-ind-p
+                      (xa-mfl-push-pat-dflts-ind (list (car tl)) caught lex
+                        (xa-mfl-push-ind (cdr (cdr tl)) caught (xa-mtp-pat-syms (list (car tl)) lex)
+                          (cons (list caught lex (nth 1 tl)) rem))))
+                    (xa-mfl-has-ind-p rem)))
+                 ((equal hn "match")
+                  (if (pairp tl)
+                    (xa-mfl-has-ind-p
+                      (xa-mfl-push-mcls-ind (cdr tl) nil caught lex (cons (list caught lex (car tl)) rem)))
+                    (xa-mfl-has-ind-p rem)))
+                 ((equal hn "recv-match")
+                  (xa-mfl-has-ind-p (xa-mfl-push-mcls-ind tl t caught lex rem)))
+                 ((equal hn "pack-dyn")
+                  (xa-mfl-has-ind-p (if (pairp tl) (xa-mfl-push-ind (cdr tl) caught lex rem) rem)))
+                 ((equal hn "->>")
+                  (if (pairp tl)
+                    (let ((tr (xa-mfl-push-thread-ind (cdr tl) caught lex (cons (list caught lex (car tl)) rem))))
+                      (if (car tr) t (xa-mfl-has-ind-p (cdr tr))))
+                    (xa-mfl-has-ind-p rem)))
+                 ((or (xa-mfl-ho-bi-p hn) (not (null (xa-sb-has-p hn lex))))
+                  (if (null caught) t (xa-mfl-has-ind-p (xa-mfl-push-ind tl t lex rem))))
+                 (t (xa-mfl-has-ind-p (xa-mfl-push-ind tl caught lex rem))))))))))))
+
+;; Pushes `case` clause bodies (skipping key datum lists) tagged with `flag` onto `(flag . expr)` worklist `stk`.
+(def- xa-mfl-push-case-rv (cls flag stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-mfl-push-case-rv (cdr cls) flag
+        (if (pairp cl) (xa-mfl-push-rv (cdr cl) flag stk) stk)))))
+
+;; Collects distinct module helper names in `hmap` referenced uncaught in `stk` (outside quotes, quasiquote data, and `catch-return`).
+(def- xa-mfl-collect-refs (stk hmap seen acc)
+  (if (null stk)
+    acc
+    (let* ((top (car stk))
+           (caught (car top))
+           (e (cdr top))
+           (rem (cdr stk)))
+      (cond
+        ((and (symbolp e) (not (null e)))
+         (let ((sn (string-downcase (str e))))
+           (if (and (null caught) (not (null (xa-sb-has-p sn hmap))) (null (xa-sb-has-p sn seen)))
+             (xa-mfl-collect-refs rem hmap (xa-avl-put sn t seen) (cons sn acc))
+             (xa-mfl-collect-refs rem hmap seen acc))))
+        ((pairp e)
+         (if (and (symbolp (car e)) (not (null (car e))))
+           (let ((hn (string-downcase (str (car e))))
+                 (tl (cdr e)))
+             (cond
+               ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mfl-collect-refs rem hmap seen acc))
+               ((equal hn "quasiquote")
+                (xa-mfl-collect-refs
+                  (if (and (pairp tl) (null (cdr tl)))
+                    (xa-mfl-push-qq-rv (list (cons (car tl) 0)) caught rem)
+                    rem)
+                  hmap seen acc))
+               ((equal hn "catch-return") (xa-mfl-collect-refs (xa-mfl-push-rv tl t rem) hmap seen acc))
+               ((equal hn "lambda")
+                (xa-mfl-collect-refs (xa-mfl-push-rv (xa-mfl-lam-body tl) nil rem) hmap seen acc))
+               ((equal hn "case")
+                (xa-mfl-collect-refs
+                  (if (pairp tl) (xa-mfl-push-case-rv (cdr tl) caught (cons (cons caught (car tl)) rem)) rem)
+                  hmap seen acc))
+               (t
+                (let* ((hit (and (null caught) (not (null (xa-sb-has-p hn hmap))) (null (xa-sb-has-p hn seen))))
+                       (nseen (if hit (xa-avl-put hn t seen) seen))
+                       (nacc (if hit (cons hn acc) acc)))
+                  (xa-mfl-collect-refs (xa-mfl-push-rv tl caught rem) hmap nseen nacc)))))
+           (xa-mfl-collect-refs (xa-mfl-push-rv e caught rem) hmap seen acc)))
+        (t (xa-mfl-collect-refs rem hmap seen acc))))))
+
+;; Records reverse reference edge `v -> u` for every helper `v` in `refs` into `rev`.
+(def- xa-mfl-add-rev (u refs rev)
+  (if (null refs)
+    rev
+    (let ((v (car refs)))
+      (xa-mfl-add-rev u (cdr refs)
+        (if (equal v u) rev (xa-avl-put v (cons u (xa-sb-get-val v rev)) rev))))))
+
+;; Builds the reverse helper-reference graph across all helper specs in `specs`.
+(def- xa-mfl-rev-edges (specs hmap rev)
+  (if (null specs)
+    rev
+    (let ((sp (car specs)))
+      (xa-mfl-rev-edges (cdr specs) hmap
+        (if (nth 0 sp)
+          rev
+          (xa-mfl-add-rev (nth 1 sp) (xa-mfl-collect-refs (xa-mfl-push-rv (nth 2 sp) nil nil) hmap nil nil) rev))))))
+
+;; Enqueues unvisited callers from `us` into `rset` and BFS queue `q`.
+(def- xa-mfl-rv-enq (us rset q)
+  (if (null us)
+    (cons rset q)
+    (let ((u (car us)))
+      (if (null (xa-sb-has-p u rset))
+        (xa-mfl-rv-enq (cdr us) (xa-avl-put u t rset) (cons u q))
+        (xa-mfl-rv-enq (cdr us) rset q)))))
+
+;; Reverse-edge BFS closing the return-val-reachable helper set `rset`.
+(def- xa-mfl-rv-bfs (q rev rset)
+  (if (null q)
+    rset
+    (let ((st (xa-mfl-rv-enq (xa-sb-get-val (car q) rev) rset (cdr q))))
+      (xa-mfl-rv-bfs (cdr st) rev (car st)))))
+
+;; Collects helper names whose body directly executes an uncaught `return-val` or opaque external/macro call.
+(def- xa-mfl-direct-rv (specs hmap ctors rset q)
+  (if (null specs)
+    (cons rset q)
+    (let ((sp (car specs)))
+      (if (and (null (nth 0 sp))
+               (null (xa-sb-has-p (nth 1 sp) rset))
+               (xa-mfl-has-rv-p (xa-mfl-push-ind (nth 2 sp) nil (xa-mfl-add-params (nth 3 sp) nil) nil) hmap ctors))
+        (xa-mfl-direct-rv (cdr specs) hmap ctors (xa-avl-put (nth 1 sp) t rset) (cons (nth 1 sp) q))
+        (xa-mfl-direct-rv (cdr specs) hmap ctors rset q)))))
+
+;; Adds helpers executing uncaught indirect calls into `rset`/`q` when a `return-val` function value or opaque call exists.
+(def- xa-mfl-ind-rv (specs rset q)
+  (if (null specs)
+    (cons rset q)
+    (let ((sp (car specs)))
+      (if (and (null (nth 0 sp))
+               (null (xa-sb-has-p (nth 1 sp) rset))
+               (xa-mfl-has-ind-p (xa-mfl-push-ind (nth 2 sp) nil (xa-mfl-add-params (nth 3 sp) nil) nil)))
+        (xa-mfl-ind-rv (cdr specs) (xa-avl-put (nth 1 sp) t rset) (cons (nth 1 sp) q))
+        (xa-mfl-ind-rv (cdr specs) rset q)))))
+
+;; Single-pass linear scan (`st`: 0 outside lambda, 1 uncaught inside lambda, 2 caught inside lambda) returning
+;; true when any form uses an `rset0` helper as a value, builds an rv-capable lambda, or invokes/references an opaque callee.
+(def- xa-mfl-has-rv-fnval-p (stk rset0 hmap ctors)
+  (if (null stk)
+    nil
+    (let* ((fr (car stk))
+           (st (nth 0 fr))
+           (lex (nth 1 fr))
+           (e (nth 2 fr))
+           (rem (cdr stk)))
+      (cond
+        ((and (symbolp e) (not (null e)))
+         (let ((sn (string-downcase (str e))))
+           (if (and (null (xa-sb-has-p sn lex))
+                    (or (not (null (xa-sb-has-p sn rset0)))
+                        (xa-mfl-opaque-val-p sn hmap ctors)))
+             t
+             (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors))))
+        ((null (pairp e)) (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors))
+        ((and (symbolp (car e)) (not (null (car e))))
+         (let ((hn (string-downcase (str (car e))))
+               (tl (cdr e)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors))
+             ((equal hn "quasiquote")
+              (xa-mfl-has-rv-fnval-p
+                (if (and (pairp tl) (null (cdr tl)))
+                  (xa-mfl-push-qq-ind (list (cons (car tl) 0)) st lex rem)
+                  rem)
+                rset0 hmap ctors))
+             ((equal hn "catch-return")
+              (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind tl (if (equal st 0) 0 2) lex rem) rset0 hmap ctors))
+             ((equal hn "return-val")
+              (if (equal st 1) t (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind tl st lex rem) rset0 hmap ctors)))
+             ((equal hn "lambda")
+              (xa-mfl-has-rv-fnval-p
+                (if (pairp tl) (xa-mfl-push-ind (xa-mfl-lam-body tl) 1 (xa-mfl-add-params (car tl) lex) rem) rem)
+                rset0 hmap ctors))
+             ((equal hn "cond") (xa-mfl-has-rv-fnval-p (xa-mfl-push-cond-ind tl st lex rem) rset0 hmap ctors))
+             ((equal hn "case")
+              (xa-mfl-has-rv-fnval-p
+                (if (pairp tl) (xa-mfl-push-case-ind (cdr tl) st lex (cons (list st lex (car tl)) rem)) rem)
+                rset0 hmap ctors))
+             ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+              (if (pairp tl)
+                (let* ((isstar (equal hn "let*"))
+                       (pr (xa-mfl-push-let-ind (car tl) st lex isstar rem))
+                       (blex (if isstar (car pr) (xa-mfl-add-bnds (car tl) lex))))
+                  (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind (cdr tl) st blex (cdr pr)) rset0 hmap ctors))
+                (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors)))
+             ((or (equal hn "if-some") (equal hn "when-some"))
+              (if (pairp tl)
+                (let* ((spec (car tl))
+                       (bnds (if (and (pairp spec) (symbolp (car spec))) (list spec) spec))
+                       (pr (xa-mfl-push-let-ind bnds st lex t rem)))
+                  (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind (cdr tl) st (car pr) (cdr pr)) rset0 hmap ctors))
+                (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors)))
+             ((or (equal hn "bind") (equal hn "mv-let"))
+              (if (and (pairp tl) (pairp (cdr tl)))
+                (xa-mfl-has-rv-fnval-p
+                  (xa-mfl-push-ind (cdr (cdr tl)) st (xa-mfl-add-params (car tl) lex)
+                    (cons (list st lex (nth 1 tl)) rem))
+                  rset0 hmap ctors)
+                (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors)))
+             ((or (equal hn "if-match") (equal hn "when-match"))
+              (if (and (pairp tl) (pairp (cdr tl)))
+                (xa-mfl-has-rv-fnval-p
+                  (xa-mfl-push-pat-dflts-ind (list (car tl)) st lex
+                    (xa-mfl-push-ind (cdr (cdr tl)) st (xa-mtp-pat-syms (list (car tl)) lex)
+                      (cons (list st lex (nth 1 tl)) rem)))
+                  rset0 hmap ctors)
+                (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors)))
+             ((equal hn "match")
+              (xa-mfl-has-rv-fnval-p
+                (if (pairp tl) (xa-mfl-push-mcls-ind (cdr tl) nil st lex (cons (list st lex (car tl)) rem)) rem)
+                rset0 hmap ctors))
+             ((equal hn "recv-match")
+              (xa-mfl-has-rv-fnval-p (xa-mfl-push-mcls-ind tl t st lex rem) rset0 hmap ctors))
+             ((equal hn "pack-dyn")
+              (xa-mfl-has-rv-fnval-p (if (pairp tl) (xa-mfl-push-ind (cdr tl) st lex rem) rem) rset0 hmap ctors))
+             ((equal hn "->>")
+              (if (pairp tl)
+                (let ((tr (xa-mfl-push-thread-fnval (cdr tl) st lex rset0 hmap ctors (cons (list st lex (car tl)) rem))))
+                  (if (car tr) t (xa-mfl-has-rv-fnval-p (cdr tr) rset0 hmap ctors)))
+                (xa-mfl-has-rv-fnval-p rem rset0 hmap ctors)))
+             ((xa-set-has hn " if and or progn values with-arena future ")
+              (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind tl st lex rem) rset0 hmap ctors))
+             ((and (null (xa-sb-has-p hn lex))
+                   (or (and (equal st 1) (not (null (xa-sb-has-p hn rset0))))
+                       (xa-mfl-opaque-p hn hmap ctors)))
+              t)
+             (t (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind tl st lex rem) rset0 hmap ctors)))))
+        (t (xa-mfl-has-rv-fnval-p (xa-mfl-push-ind e st lex rem) rset0 hmap ctors))))))
+
+;; True when any macro or helper spec in `specs` produces an rv-capable function value or invokes/names an opaque callee.
+(def- xa-mfl-specs-rv-fnval-p (specs rset0 hmap ctors)
+  (cond
+    ((null specs) nil)
+    ((xa-mfl-has-rv-fnval-p
+       (xa-mfl-push-ind (nth 2 (car specs)) 0 (xa-mfl-add-params (nth 3 (car specs)) nil) nil)
+       rset0 hmap ctors)
+     t)
+    (t (xa-mfl-specs-rv-fnval-p (cdr specs) rset0 hmap ctors))))
+
+;; Builds the per-body seed carrying the return-val-reachable set and module metadata under uppercase reserved keys.
+(def- xa-mfl-rv-seed (specs hmap ctors)
+  (let* ((st0 (xa-mfl-direct-rv specs hmap ctors nil nil))
+         (has-d (not (null (cdr st0))))
+         (rev (if has-d (xa-mfl-rev-edges specs hmap nil) nil))
+         (rset0 (if has-d (xa-mfl-rv-bfs (cdr st0) rev (car st0)) nil))
+         (has-fv (xa-mfl-specs-rv-fnval-p specs rset0 hmap ctors)))
+    (if (and (null has-d) (null has-fv))
+      nil
+      (let* ((rev1 (if (and has-fv (null has-d)) (xa-mfl-rev-edges specs hmap nil) rev))
+             (rset1
+               (if has-fv
+                 (let ((st1 (xa-mfl-ind-rv specs rset0 nil)))
+                   (if (null (cdr st1)) rset0 (xa-mfl-rv-bfs (cdr st1) rev1 (car st1))))
+                 rset0))
+             (rset (if has-fv (xa-avl-put " LAM" t rset1) rset1)))
+        (xa-avl-put " RVH" rset (xa-avl-put " HMAP" hmap (xa-avl-put " CTOR" ctors nil)))))))

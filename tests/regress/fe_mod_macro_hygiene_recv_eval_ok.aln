@@ -1,0 +1,38 @@
+;; regress: modes=eval
+;; Eval-only macro-time recv-match pins: :after timeout indirect call flows hygienically
+;; and non-indirect recv-match pattern heads do not over-qualify data.
+
+;; 1. Indirect call inside recv-match (:after expr) timeout propagates return-val flow.
+(module r_recv_after_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-rm (f x)
+    (recv-match
+      ((:after (f x)) 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-rm bail (list 'helper)))) (+ chk 1)))))
+
+;; 2. Plain recv-match pattern (p) is not a computed-head indirect call in an rv-fnval module.
+(module r_recv_pat_data
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (data Msg (Tag (v i64)))
+  (def d (x) (if (equal x 0) (recv-match ((Tag p) p) ((:after 0) x)) x))
+  (defmacro m ()
+    (if (equal (d (list 'helper)) (list 'helper)) 1 0)))
+
+(import r_recv_after_ind :as r_recv_after_ind)
+(import r_recv_pat_data :as r_recv_pat_data)
+
+;; Use-site colliding helper: 7 means silent capture, 99 means hygienic qualification.
+(def helper () -> i64 7)
+
+;; Entry point returning both eval-only recv-match check results.
+(def main ()
+  (list
+    (r_recv_after_ind/m)
+    (r_recv_pat_data/m)))
