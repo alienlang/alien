@@ -1,9 +1,9 @@
 ;;; lib/web/dev_host.aln -- Startup-manifest static & Wasm dev host with live ACR WebSocket hot-reload and SSE
 ;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
 ;;; Designed for Alien-UI / AlienPic (wasm32) and AlienWeb SPAs: enforces VerifiedAsset manifest serving,
-;;; proper Wasm/JS/CSS/HTML/PNG MIME types, ETag + If-None-Match 304 Not Modified (no body), optional
-;;; COOP/COEP headers, opt-in 'wasm-unsafe-eval' CSP (never 'unsafe-eval'), live RFC 6455 /__alien_dev/ws
-;;; hot-reload push via DevReloadHub, and TCP SSE event streaming.
+;;; proper Wasm/JS/CSS/HTML/PNG MIME types, RFC 9110 ETag preconditions (strong If-Match 412, weak
+;;; If-None-Match 304), optional COOP/COEP headers, opt-in 'wasm-unsafe-eval' CSP (never 'unsafe-eval'),
+;;; live RFC 6455 /__alien_dev/ws hot-reload push via DevReloadHub, and TCP SSE event streaming.
 
 (module web.dev_host
   (export
@@ -20,6 +20,7 @@
   (import acr_supervisor :as sup)
   (import json :as json)
   (import web.types :as wt)
+  (import web.http_cond :as hc)
   (import web.html :as html)
   (import web.server :as srv)
   (import web.ws :as ws)
@@ -104,11 +105,12 @@
         (t
          "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"))))
 
-  ;; Register an in-memory VerifiedAsset into cfg via web.types/verified-asset-create.
+  ;; Register an in-memory VerifiedAsset into cfg after validating RFC 9110 entity-tag syntax.
   (def dev-host-add-asset ((cfg DevHostCfg) (root-dir str) (url-path str)
                            (body str) (etag str) (allow-html bool)) -> (res/Result DevHostCfg str)
-    (let ((ct (dev-mime-for-path url-path)))
-      (match (wt/verified-asset-create root-dir url-path ct (len body) etag allow-html)
+    (if (null (hc/etag-parse etag))
+      (res/Err "dev-host: invalid RFC 9110 ETag syntax")
+      (match (wt/verified-asset-create root-dir url-path (dev-mime-for-path url-path) (len body) etag allow-html)
         ((res/Err e) (res/Err e))
         ((res/Ok va)
          (res/Ok
@@ -119,30 +121,6 @@
              (devhostcfg-enable-coop-coep cfg)
              (devhostcfg-allowed-origins cfg)
              (devhostcfg-hot-reload-path cfg)))))))
-
-  ;; Strip optional RFC 9110 weak ETag prefix "W/" for conditional comparison.
-  (def- strip-weak-etag ((s str)) -> str
-    (let ((t0 (wt/trim-ows s)))
-      (if (and (fx>= (len t0) 2) (string-eq-at t0 0 "W/"))
-        (sub t0 2 (len t0))
-        t0)))
-
-  ;; Match a comma-separated If-None-Match header against asset-etag.
-  (def- etag-match-loop ((inm str) (pos i64) (n i64) (want str)) -> bool
-    (if (fx>= pos n)
-      nil
-      (let* ((c0 (bytes-find-byte inm pos 44))
-             (end (if (fx< c0 0) n c0))
-             (tok (strip-weak-etag (sub inm pos end))))
-        (if (or (equal tok "*") (equal tok want))
-          t
-          (etag-match-loop inm (fx+ end 1) n want)))))
-
-  ;; True iff If-None-Match header matches asset-etag.
-  (def- if-none-match-p ((inm (? str)) (asset-etag str)) -> bool
-    (if (null inm)
-      nil
-      (etag-match-loop inm 0 (len inm) (strip-weak-etag asset-etag))))
 
   ;; Attach dev-host security, CSP, caching, and optional COOP/COEP headers to resp.
   (def- apply-dev-headers ((resp wt/WebResp) (cfg DevHostCfg) (etag str) (nonce str)) -> wt/WebResp
@@ -171,15 +149,20 @@
              (let ((etag (wt/verifiedasset-etag va))
                    (ct (wt/verifiedasset-content-type va))
                    (nonce (wt/reqenv-nonce env)))
-               (if (if-none-match-p (wt/req-header-get req "if-none-match") etag)
-                 (apply-dev-headers (wt/resp-empty 304) cfg etag nonce)
-                 (let* ((body0 (get (devhostcfg-contents cfg) path))
-                        (r0 (cond
-                              ((null body0) (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct))
-                              ((and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
-                               (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body0) "content-type" ct))
-                              (t (wt/resp-bytes 200 ct body0)))))
-                   (apply-dev-headers r0 cfg etag nonce))))))))))
+               (match (hc/cond-eval meth
+                        (hc/if-list-parse (wt/req-headers-all req "if-match"))
+                        (hc/if-list-parse (wt/req-headers-all req "if-none-match"))
+                        (hc/CondPresent (hc/etag-parse etag)))
+                 ((hc/CondNotModified) (apply-dev-headers (wt/resp-empty 304) cfg etag nonce))
+                 ((hc/CondPreconditionFailed) (hc/resp-precondition-failed (apply-dev-headers (wt/resp-empty 200) cfg etag nonce)))
+                 (_
+                  (let* ((body0 (get (devhostcfg-contents cfg) path))
+                         (r0 (cond
+                               ((null body0) (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct))
+                               ((and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+                                (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body0) "content-type" ct))
+                               (t (wt/resp-bytes 200 ct body0)))))
+                    (apply-dev-headers r0 cfg etag nonce)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. DevReloadHub Actor & Live RFC 6455 WebSocket + SSE TCP Server
