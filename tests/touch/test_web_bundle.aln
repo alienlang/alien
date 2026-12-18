@@ -498,6 +498,403 @@
 
 ;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
 ;; multi-line template literal preservation, and fail-closed validation.
+;; Helper: assert a slim bundle fell back fail-closed to 7-IIFE isolation.
+(def- need-slim-fb ((out str) (msg str)) -> i64
+  (need (and (s/contains out "const _g=(()=>{") (s/contains out "const _r=(()=>{"))
+        (cat msg ": got " out))
+  0)
+
+;; Verify fail-closed slim scope hoisting, non-vacuous dead-arrow pruning, same-line alias refs, and 3-char mangling.
+(def- test-slim-scope-hoist-and-asi () -> i64
+  (let* ((proto (cat "export const A = 1;\nexport function usedFn(x) { return x + A; }\nexport function deadFn(x) { return x + 777123; }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                     "export const deadArrow=(a,b)=>AM.deadFn(a,b),deadArrowLive=AM.usedFn;\n"
+                     "const m3a = 11, xy = 22;\nlet cnt = 0;\n"
+                     "export function useCodec(v) { cnt += m3a + xy; return deadArrowLive(v) + cnt; }\n"))
+         (codec-trap (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                          "export const keepTrap=(sideEff(\")=>AM.deadFn(1)\"),1);\n"
+                          "export const sideTrap=(a)=>AM.deadFn(a);sideEff2();\n"
+                          "export function useCodec(v) { return AM.usedFn(v); }\n"))
+         (codec-p1 (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                        "export const aa=AM.usedFn,bb=(x)=>AM.usedFn(aa(x));\n"
+                        "export function useCodec(v) { return bb(v); }\n"))
+         (codec-p2 (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                        "export const aa=(x)=>AM.usedFn(x),bb=(x)=>AM.usedFn(aa(x));\n"
+                        "export function useCodec(v) { return bb(v); }\n"))
+         (meas "export class TextMeasurer {}\n")
+         (nat (cat "const R1 = /'/, R2 = /\"/;\nexport class AlienWebNativeRegistry {}\n"
+                   "export async function installStandardServices(r,{a=1}={}) { return r; }\n"
+                   "export function scanFlatJson(s) { return R1.test(s) || R2.test(s); }\n"))
+         (gest (cat "const btEsc = `a\\`b`, qtEsc = \"\\\"`\";\n"
+                    "class ClsSemi {\n  ok() { return 1; } // cmt `bt\n};\n"
+                    "function reClose() { return /}/.test(\"}\") && `{${1}}`.length > 0 && new ClsSemi().ok() === 1; }\n"
+                    "export function gestOk(x) {\n  return x + 1 + (reClose() ? 0 : 1); } // ok\n"))
+         (rec "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+         (host (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+                    "export class AlienWebHost { run(v) { return recOk(v); } }\n"
+                    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot(){ return new AlienWebHost(); }\n"
+                    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+         (hoisted (wb/bundle-core-js-slim proto codec meas nat gest rec host))
+         (full (wb/bundle-core-js-sources proto codec meas nat gest rec host))
+         (trapped (wb/bundle-core-js-slim proto codec-trap meas nat gest rec host))
+         (p1-full (wb/bundle-core-js-sources proto codec-p1 meas nat gest rec host))
+         (p1-slim (wb/bundle-core-js-slim proto codec-p1 meas nat gest rec host))
+         (p2-full (wb/bundle-core-js-sources proto codec-p2 meas nat gest rec host))
+         (p2-slim (wb/bundle-core-js-slim proto codec-p2 meas nat gest rec host))
+         (hoist-end (s/index-of hoisted "const _n=_h,_m=_h;")))
+    (need (and (not (s/contains hoisted "const _p="))
+               (not (s/contains hoisted "const _c="))
+               (> hoist-end 0)
+               (not (s/contains (sub hoisted 0 hoist-end) "export "))
+               (s/contains hoisted "return{AlienWebHost,AlienWebNativeRegistry,installStandardServices,scanFlatJson,TextMeasurer};")
+               (s/contains hoisted "const _n=_h,_m=_h;")
+               (s/contains hoisted "export const{AlienWebHost}=_h;")
+               (s/contains hoisted "export const{AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;")
+               (s/contains hoisted "export const{TextMeasurer}=_m;"))
+          (cat "disjoint slim modules must scope-hoist cleanly with zero inner export and exact scanFlatJson return: got " hoisted))
+    ;; Non-vacuous dead-arrow pruning & 3-char mangle threshold assertions (cannot be hidden by mangling).
+    (need (and (not (s/contains hoisted "777123"))
+               (not (s/contains full "deadArrow="))
+               (not (s/contains full "777123")))
+          (cat "dead pure-arrow AM alias and unreachable deadFn body 777123 must be pruned: got " full))
+    (need (and (not (s/contains hoisted "m3a")) (s/contains hoisted "xy=22"))
+          (cat "slim mangler must mangle 3-char top-level decls (m3a) while keeping 2-char (xy): got " hoisted))
+    (need (and (s/contains trapped "sideEff(\")=>AM.deadFn(1)\")")
+               (s/contains trapped "sideEff2()"))
+          (cat "side-effecting initializers and trailing statements must never be pruned: got " trapped))
+    ;; Same-line alias referenced by a sibling binding on the same declaration line must survive in both slim & full.
+    (need (and (s/contains p1-full "aa=AM.usedFn") (s/contains p1-slim "aa="))
+          (cat "same-line plain AM alias referenced on same line must not be pruned: got " p1-full))
+    (need (and (s/contains p2-full "aa=(x)=>AM.usedFn(x)") (s/contains p2-slim "aa=(x)=>"))
+          (cat "same-line arrow AM alias referenced on same line must not be pruned: got " p2-full))
+    0))
+
+;; Verify every fail-closed fallback trigger of single-IIFE scope hoisting (collisions, multi-stmt, var, destructuring, generators, imports, capture, ASI).
+(def- test-slim-scope-hoist-fallbacks () -> i64
+  (let* ((proto "export const A = 1;\nexport function usedFn(x) { return x + A; }\n")
+         (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) { return AM.usedFn(v); }\n")
+         (meas "export class TextMeasurer {}\n")
+         (nat "export class AlienWebNativeRegistry {}\nexport function installStandardServices(r) { return r; }\nexport function scanFlatJson() {}\n")
+         (gest "export function gestOk(x) { return x + 1; }\n")
+         (rec "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+         (host (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+                    "export class AlienWebHost { run(v) { return recOk(v); } }\n"
+                    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot(){ return new AlienWebHost(); }\n"
+                    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+         (host-glob (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+                         "export class AlienWebHost { run(v) { return recOk(v) + myGlob.v + Date.now(); } }\n"
+                         "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                         "export async function boot(){ return new AlienWebHost(); }\n"
+                         "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+         (host-tmpl (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+                         "export class AlienWebHost { run(v) { return `${recOk(v)}:${myGlob.v}`; } }\n"
+                         "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                         "export async function boot(){ return new AlienWebHost(); }\n"
+                         "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+         (c-rec (cat "const shared = 2;\n" rec))
+         (fb-glob (wb/bundle-core-js-slim proto codec meas nat (cat "const myGlob = { v: 1 };\n" gest) rec host-glob)))
+    ;; Collisions, multi-stmt lines (const, fn block, regex quote), no-semi const, multi-line const, empty fn name.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const shared = 1;\n" gest) c-rec host) "decl collision")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const dupA = 1;\nconst dupA = 2;\n" gest) rec host) "same-module decl collision")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const R1 = /'/, dupB = 1;\nconst dupB = 2;\n" gest) rec host) "regex-decl same-module collision")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a1 = 1; const b1 = 2;\n" gest) rec host) "multi-stmt const")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function f1() {} const b1 = 2;\n" gest) rec host) "multi-stmt fn block")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const R = /'/; const b1 = 2;\n" gest) rec host) "regex quote multi-stmt")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1\n" gest) rec host) "const without semicolon")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = function() { const x = 1;\n  return x;\n};\n" gest) rec host) "multi-line const ending in semi")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function () {}\n" gest) rec host) "empty fn name")
+    (need (not (car (wbl/hoist-add-names (list "") (map)))) "hoist-add-names must reject empty ident")
+    ;; var (top-level & block), destructuring (spaced & compact const/let + trailing ident), generators (sync & async).
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "var v1 = 1;\n" gest) rec host) "top-level var")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function f1() { var v1 = 1; return v1; }\n" gest) rec host) "block var")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const {a} = o, z1 = 1;\n" gest) rec host) "const obj destruct with trailing ident")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const [a] = o, z1 = 1;\n" gest) rec host) "const arr destruct with trailing ident")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let {a} = o, z1 = 1;\n" gest) rec host) "let obj destruct")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let [a] = o, z1 = 1;\n" gest) rec host) "let arr destruct")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const{PI}=Math;\n" gest) rec host) "compact const destruct")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let[a]=o;\n" gest) rec host) "compact let destruct")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function* gen() { yield 1; }\n" gest) rec host) "generator decl")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "async function* agen() { yield 1; }\n" gest) rec host) "async generator decl")
+    ;; Block comment inside function body, leftover AM, eval, with.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat "export function gestOk(x) {\n  return x /* cmt */ + 1 / 2;\n}\n" rec host) "block comment inside fn body")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest (cat "import { AM } from \"./am_web_codec.mjs\";\n" (cat "const z = AM.usedFn(1);\n" rec)) host) "leftover AM")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function f1(s) { return eval(s); }\n" gest) rec host) "eval word")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function f1(o) { with(o) return 1; }\n" gest) rec host) "with word")
+    ;; Namespace import, codec AM.fn fold capture, globals & cross-module free-ref capture (fwd/rev/tmpl), ASI, close-brace decl.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest "import { useCodec } from \"./am_web_codec.mjs\";\nimport * as GG from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(GG.gestOk(v)); }\n" host) "non-AM namespace import")
+    (need-slim-fb (wb/bundle-core-js-slim proto "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(usedFn) { return AM.usedFn(usedFn); }\n" meas nat gest rec host) "codec AM.fn local capture")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const Object = 1;\n" gest) rec host) "builtin Object shadow")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const Date = { now: () => 1 };\n" gest) rec host-glob) "builtin Date shadow")
+    (need-slim-fb fb-glob "custom global cross-module capture")
+    (need (s/contains fb-glob "myGlob") (cat "fallback must not mangle cross-module captured global myGlob: got " fb-glob))
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const myGlob = { v: 1 };\n" gest) rec host-tmpl) "template expr capture")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat "export function gestOk(x) { return x + myGlob.v; }\n" rec (cat "const myGlob = { v: 9 };\n" host)) "reverse-order capture")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest (cat "(() => {})();\n" rec) host) "cross-module ASI expr")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w() {\n  return 1;\n} function b1() { return 1; }\n" gest) rec host) "decl after closing brace")
+    0))
+
+;; Helper: build a slim-compatible host module with a custom AlienWebHost.run(v) body.
+(def- mk-slim-host ((body str)) -> str
+  (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+       "export class AlienWebHost { run(v) { " body " } }\n"
+       "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+       "export async function boot(){ return new AlienWebHost(); }\n"
+       "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+
+;; Verify fail-closed regressions for hidden declarations, lexer edge cases, and bare-ident collector guards.
+(def- test-slim-scope-hoist-hardening () -> i64
+  (let* ((proto "export const A = 1;\nexport function usedFn(x) { return x + A; }\n")
+         (proto2 "export const A = 1;\nexport function fn(x) { return x + A; }\n")
+         (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) { return AM.usedFn(v); }\n")
+         (meas "export class TextMeasurer {}\n")
+         (nat "export class AlienWebNativeRegistry {}\nexport function installStandardServices(r) { return r; }\nexport function scanFlatJson() {}\n")
+         (gest "export function gestOk(x) { return x + 1; }\n")
+         (rec "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+         (host (mk-slim-host "return recOk(v) + myGlob.v;"))
+         (gest-mg (cat "const mg = 1;\n" gest))
+         (gest-glob (cat "const myGlob = { v: 1 };\n" gest)))
+    ;; Mid-line dip closing one function and opening another (plain, });, negative depth, postfix ++/div, brace/div).
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w() {\n  return 1; } function myGlob() { return 2;\n}\n" gest) rec host) "mid-line dip")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w() {\n  return 1; }); function myGlob() { return 2;\n}\n" gest) rec host) "mid-line dip after });")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w() {\n  }}\n" gest) rec host) "negative depth dip")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w(n) {\n  const a = n++ / 2; } function myGlob() { return 1 / 2;\n}\n" gest) rec host) "mid-line dip after postfix ++ division")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function w() {\n  const a = {} / 2; } function myGlob() { return 1 / 2;\n}\n" gest) rec host) "mid-line dip after brace division")
+    ;; Multi-line template close line, nested interpolation template trick (text & expr EOF), unclosed string line-cont, regex with backtick.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "function w() { return `a\nb`; } function myGlob() { return 2;\n}\n") rec host) "code after multi-line template close")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "function w() {\n  const s = `${\"`\"}` + `\nb`; } function myGlob() { const z = /`/;\n}\n") rec host) "nested template opening multi-line template text")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "function w() {\n  const s = `${\"`\"}` + `${1 +\n2}`; } function myGlob() { const z = /`/;\n}\n") rec host) "nested template opening multi-line template expr")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "function w() {\n  const s = \"a\\\n\"; } function myGlob() { return 2;\n}\n") rec host) "unclosed string line continuation")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "const re = /`/;\nfunction myGlob() { return 2; }\n") rec host) "regex literal containing backtick")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "const re = /`/;\n") rec host) "hoist-strip-lines backtick parity fail-closed")
+    (need (cdr (wbl/line-brace-step "  const a = {} / 2; } function h() { return 1 / 2;" 1)) "line-brace-step must fail closed on brace division")
+    ;; Non-leading object/array destructuring, trailing comma, postfix ++ / } + / in decls & single-top-item.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1, { myGlob } = o;\n" gest) rec host) "non-leading object destructuring")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1, [ myGlob ] = arr;\n" gest) rec host) "non-leading array destructuring")
+    (need (is-err? (wb/bundle-core-js-checked "export const a = 1, { b } = o;\n" codec meas nat gest rec host)) "non-leading export destructuring must error")
+    (need (is-err? (wb/bundle-core-js-checked "export const a = 1,\n" codec meas nat gest rec host)) "trailing comma export const must error")
+    (need (null (wbl/collect-decl-idents "a = {} / 2, b = 1 / 3;")) "collect-decl-idents must reject brace division")
+    (need (not (wbl/single-top-item? "const a = {} / 2; const b = 1 / 3;" 6 34 nil)) "single-top-item? must reject brace division")
+    (need (not (wbl/single-top-item? "const s = `unclosed" 6 19 nil)) "single-top-item? must reject unclosed template")
+    (need (has (wbl/collect-bare-idents "const z = {} / 2; myGlob / 1;") "*") "collect-bare-idents must mark brace division")
+    (need (has (wbl/collect-bare-idents "const r = /unterm\nmyGlob") "*") "collect-bare-idents must mark unterminated regex")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = n++ / 2, myGlob = 1 / 3;\n" gest) rec host) "decl ident after postfix ++ division")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = n++ / 2; const myGlob = 1 / 3;\n" gest) rec host) "multi-stmt after postfix ++ division")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = {} / 2, myGlob = 1 / 3;\n" gest) rec host) "decl ident after brace division")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = {} / 2; const myGlob = 1 / 3;\n" gest) rec host) "multi-stmt after brace division")
+    ;; Duplicate hidden helpers across two modules.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function wg() {\n  return hlp(); } function hlp() { return 100;\n}\n" gest)
+                    (cat "function wr() {\n  return hlp(); } function hlp() { return 1;\n}\n" rec) host) "duplicate hidden helpers across modules")
+    ;; Bare-ident collector: same-line postfix ++/-- division hiding 2-char codec fold capture, } / division, unicode escapes, unterminated regex.
+    (need-slim-fb (wb/bundle-core-js-slim proto2
+                    "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) {\n  let x = 1;\n  const y = x++ / 2, fn = () => 6000 / 1;\n  return AM.fn(v) + y;\n}\n"
+                    meas nat gest rec host) "bare collector postfix ++ division hiding 2-char codec fold")
+    (need-slim-fb (wb/bundle-core-js-slim proto2
+                    "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) {\n  let x = 2;\n  const y = x-- / 2, fn = () => 6000 / 1;\n  return AM.fn(v) + y;\n}\n"
+                    meas nat gest rec host) "bare collector postfix -- division hiding 2-char codec fold")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-mg rec (mk-slim-host "const z = {} / 2; return recOk(v) + mg + 1 / 2;")) "bare collector brace division fail-closed")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-mg rec (mk-slim-host "return recOk(v) + \\u006dg;")) "bare collector leading unicode escape fail-closed")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-mg rec (mk-slim-host "return recOk(v) + m\\u0067;")) "bare collector mid-ident unicode escape fail-closed")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec (mk-slim-host "const x = 1\n  / 2; return recOk(v) + myGlob.v + 1 / 3;")) "bare collector newline-broken regex fail-closed")
+    ;; Line-brace-step: canceling continuation division, regex awareness, template/nested-template awareness, final depth==0.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  if (1) {\n    const x = 1\n      / 2; } const y = 1 / 2;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const z = 1\n    / 2; if (1) { const w = 1 / 2;\n  }\n}\n" gest)
+                    rec host) "canceling leading-slash continuation division")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  const r = /{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r2 = /}/;\n}\n" gest)
+                    rec host) "line-brace-step regex awareness")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  const t = `{`;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const t2 = `}`;\n}\n" gest)
+                    rec host) "line-brace-step template awareness")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  const t = `${`{`}`;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const t2 = `${`}`}`;\n}\n" gest)
+                    rec host) "line-brace-step nested template awareness")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat gest "function unclosed() {\n  return 1;\n") rec host) "final depth==0 check")
+    ;; Bare-ident collector: template interpolation close, regex skip, string skip.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec (mk-slim-host "const s = `${v}'`; return s + myGlob.v + \"'\";")) "bare collector template interpolation close")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec (mk-slim-host "const r = /'/; return r.test(v) ? myGlob.v : \"'\";")) "bare collector regex skip")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec (mk-slim-host "const s = \"`\"; return s + myGlob.v + \"`\";")) "bare collector string skip")
+    ;; scan-backticks escape skip (template and quoted string) and // comment stop.
+    (need (not (s/contains (wb/strip-js-comments "const s = `a\\`b`;\n// drop-tmpl-esc\n") "drop-tmpl-esc")) "scan-backticks template escape skip")
+    (need (not (s/contains (wb/strip-js-comments "const s = \"\\\"`\";\n// drop-qt-esc\n") "drop-qt-esc")) "scan-backticks quote escape skip")
+    (need (not (s/contains (wb/strip-js-comments "const s = 1; // cmt `\n// drop-cmt-bt\n") "drop-cmt-bt")) "scan-backticks line comment stop")
+    0))
+
+;; Verify fail-closed slim scope-hoist regressions for keyword-property division, multi-line context loss,
+;; non-ASCII/control bytes, and targeted lexer mutation pins (confirming safe positive controls still hoist).
+(def- test-slim-scope-hoist-lex-pins () -> i64
+  (let* ((proto "export const A = 1;\nexport function usedFn(x) { return x + A; }\n")
+         (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) { return AM.usedFn(v); }\n")
+         (meas "export class TextMeasurer {}\n")
+         (nat "export class AlienWebNativeRegistry {}\nexport function installStandardServices(r) { return r; }\nexport function scanFlatJson() {}\n")
+         (gest "export function gestOk(x) { return x + 1; }\n")
+         (rec "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+         (host (mk-slim-host "return recOk(v) + myGlob.v;"))
+         (gest-glob (cat "const myGlob = { v: 1 };\n" gest))
+         (ff (bytes-byte 12))
+         (vt (bytes-byte 11))
+         (cr (bytes-byte 13))
+         (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+         (ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+         (ps (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 169)))
+         (pi-u (cat (bytes-byte 207) (bytes-byte 128))))
+    ;; Keyword-property division, contextual `of`, trailing-dot `1. in`, and nested ctrl/for-of regex in collect-decl-idents.
+    (need (equal (wbl/collect-decl-idents "h = cfg.default / 2, w = h / 4;") (list "h" "w")) "decl idents after .default /")
+    (need (equal (wbl/collect-decl-idents "h = cfg?.return / 2, w = h / 4;") (list "h" "w")) "decl idents after ?.return /")
+    (need (equal (wbl/collect-decl-idents "h = this.#in / 2, w = h / 4;") (list "h" "w")) "decl idents after #in /")
+    (need (equal (wbl/collect-decl-idents "h = of / 2, w = h / 4;") (list "h" "w")) "decl idents after bare of /")
+    (need (equal (wbl/collect-decl-idents "h = 1. in /'/, w = /'/;") (list "h" "w")) "decl idents after 1. in /'/")
+    (need (equal (wbl/collect-decl-idents "h = (() => { if (x) /'/; return 1; })(), w = /'/;") (list "h" "w")) "decl idents after nested if (x) /'/")
+    (need (equal (wbl/collect-decl-idents "h = (() => { for (const x of /'/.exec(\"'\")) return x; })(), w = /'/;") (list "h" "w")) "decl idents after nested for-of /'/")
+    (need (equal (wbl/collect-decl-idents "u = `http://example.com`, w = 1;") (list "u" "w")) "decl idents with URL template literal")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = cfg.default / 2, myGlob = h / 4;\n" gest) rec host) "let .default / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = cfg?.default / 2, myGlob = h / 4;\n" gest) rec host) "let ?.default / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = cfg.default++ / 2, myGlob = h / 4;\n" gest) rec host) "let .default++ / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = cfg.return / 2, myGlob = h / 4;\n" gest) rec host) "let .return / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = this.#return / 2, myGlob = h / 4;\n" gest) rec host) "let #return / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = of / 2, myGlob = h / 4;\n" gest) rec host) "let of / 2 hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = 1. in /'/, myGlob = /'/;\n" gest) rec host) "let 1. in /'/ hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = 1. in /'/; const myGlob = /'/;\n" gest) rec host) "multi-stmt 1. in /'/ hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let h = (() => { if (x) /'/; return 1; })(), myGlob = /'/;\n" gest) rec host) "let nested if regex hides myGlob")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "let u = `http://example.com`, myGlob = 1;\n" gest) rec host) "template URL // in declarator list hides myGlob")
+    ;; Multi-line control headers, for-of, member dot, trailing decimal dot, and unknown ++/-- in line-brace-step.
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a, b) {\n  if (a &&\n    b) /[{]/;\n}\nfunction myGlob() { return 2; }\nfunction g(a, b) {\n  if (a &&\n    b) /[}]/;\n}\n" gest)
+                    rec host) "multi-line if header + regex brace")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a) {\n  while (\n    a) /[{]/;\n}\nfunction myGlob() { return 2; }\nfunction g(a) {\n  while (\n    a) /[}]/;\n}\n" gest)
+                    rec host) "multi-line while header + regex brace")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a, b) {\n  if (a &&\n    b) ++/[{]/.lastIndex;\n}\nfunction myGlob() { return 2; }\nfunction g(a, b) {\n  if (a &&\n    b) ++/[}]/.lastIndex;\n}\n" gest)
+                    rec host) "multi-line if header + ++ regex brace")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a) {\n  if\n    (a) /[{]/;\n}\nfunction myGlob() { return 2; }\nfunction g(a) {\n  if\n    (a) /[}]/;\n}\n" gest)
+                    rec host) "line ending on if before (a) regex")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a) {\n  if // cmt\n    (a) /[{]/;\n}\nfunction myGlob() { return 2; }\nfunction g(a) {\n  if // cmt\n    (a) /[}]/;\n}\n" gest)
+                    rec host) "line ending on if // cmt before (a) regex")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "async function f(arr) {\n  for await\n    (const x of arr) /[{]/;\n}\nfunction myGlob() { return 2; }\nasync function g(arr) {\n  for await\n    (const x of arr) /[}]/;\n}\n" gest)
+                    rec host) "line ending on for await before header regex")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  for (const x\n    of /[{]/.exec(\"{\")) {}\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  for (const x\n    of /[}]/.exec(\"}\")) {}\n}\n" gest)
+                    rec host) "multi-line for-of header + regex brace")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(o) {\n  const x = o.\n    default / 2; } function myGlob() { return 1 / 2;\n}\n" gest)
+                    rec host) "line ending on member dot before default / 2")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(o) {\n  const x = o. // cmt\n    return / 2; } function myGlob() { return 1 / 2;\n}\n" gest)
+                    rec host) "line ending on member dot + // before return / 2")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  if (1) { const x = 0. in /{a/ ? 1 / 2 : 0;\n  }\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  if (1) { const y = 0. in /}a/ ? 1 / 2 : 0; }\n}\n" gest)
+                    rec host) "trailing decimal dot 0. in /{a/ in line-brace-step")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(a, b) {\n  if (a &&\n    b) /[{]/;\n}\nfunction hlp() { return 100; }\nfunction g(a, b) {\n  if (a &&\n    b) /[}]/;\n}\n" gest)
+                    (cat "function hlp() { return 1; }\n" rec) host) "multi-line if hiding duplicate helper across modules")
+    (need-slim-fb (wb/bundle-core-js-slim
+                    (cat "export const A = 1;\nfunction p(a, b) {\n  if (a &&\n    b) /[{]/;\n}\nexport function fn(x) { return x + A; }\nfunction q(a, b) {\n  if (a &&\n    b) /[}]/;\n}\n")
+                    "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\nexport function useCodec(v) { const fn = () => 6000; return AM.fn(v) + fn(); }\n"
+                    meas nat gest rec host) "multi-line if hiding protocol export from codec AM.fn fold check")
+    ;; Non-ASCII / control bytes / U+2028 / U+2029 / lone CR fail closed (and fallback mangler stays regex-synced across FF/VT/NBSP).
+    (let ((fb-ff (wb/bundle-core-js-slim proto codec meas nat
+                   (cat "function f() {\n  const r =" ff "/{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r =" ff "/}/;\n}\n" gest)
+                   rec host))
+          (fb-vt (wb/bundle-core-js-slim proto codec meas nat
+                   (cat "function f() {\n  const r =" vt "/{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r =" vt "/}/;\n}\n" gest)
+                   rec host))
+          (fb-nb (wb/bundle-core-js-slim proto codec meas nat
+                   (cat "function f() {\n  const r =" nbsp "/{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r =" nbsp "/}/;\n}\n" gest)
+                   rec host)))
+      (need-slim-fb fb-ff "form-feed before regex brace")
+      (need-slim-fb fb-vt "vertical-tab before regex brace")
+      (need-slim-fb fb-nb "NBSP before regex brace")
+      (need (and (not (s/contains fb-ff "useCodec")) (not (s/contains fb-vt "useCodec")) (not (s/contains fb-nb "useCodec")))
+            "slim fallback mangler must preserve regex state across FF/VT/NBSP so downstream imports stay renamed"))
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1; // cmt" ls "const myGlob = 2;\n" gest) rec host) "U+2028 ending // comment")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1; // cmt" ps "const myGlob = 2;\n" gest) rec host) "U+2029 ending // comment")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "// cmt" ls "const myGlob = 2;\n" gest) rec host) "U+2028 inside // comment line")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a = 1; // cmt" cr "const myGlob = 2;\n" gest) rec host) "lone CR ending // comment")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "function f() {\n  return 1; // cmt" cr "} function myGlob() {\n}\n" gest) rec host) "lone CR ending // comment hiding mid-line dip")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const a" pi-u " = 1;\n" gest) rec (mk-slim-host (cat "return recOk(v) + a" pi-u ";"))) "non-ASCII identifier U+03C0")
+    ;; Targeted lexer pins: unclosed scan-template-end (non-strict), prefix ++/regex, .keyword/div, after-ctrl regex,
+    ;; collect-bare-loop ASI/prefix ++/regex and template backslash escape skip.
+    (need (and (= (wbl/scan-template-end "abc" 0 0) 3) (= (wbl/scan-template-end "a${1" 0 0) 4))
+          "scan-template-end must map unclosed template to input length")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat (cat "const multiT = `line1\nline2`;\n" gest) rec host) "multi-line template in top-level const terminates and falls back")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f() {\n  ++/[{]/.lastIndex;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  ++/[}]/.lastIndex;\n}\n" gest)
+                    rec host) "line-brace-step prefix ++ before regex brace")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function w(o) {\n  return o.default / 2; } function myGlob() { return 1 / 2;\n}\n" gest)
+                    rec host) "line-brace-step keyword member .default / 2 mid-line dip")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat
+                    (cat "function f(x) {\n  if (x) /[{]/;\n}\nfunction myGlob() { return 2; }\nfunction g(x) {\n  if (x) /[}]/;\n}\n" gest)
+                    rec host) "line-brace-step single-line if (x) /[{]/ after-ctrl regex")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec
+                    (mk-slim-host "let x = 1;\nx\n++/'/.lastIndex; return recOk(v) + myGlob.v + \"'\";"))
+                  "bare collector ASI newline prefix ++ before regex quote")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec
+                    (mk-slim-host "++/'/.lastIndex; return recOk(v) + myGlob.v + \"'\";"))
+                  "bare collector prefix ++ before regex quote")
+    (need-slim-fb (wb/bundle-core-js-slim proto codec meas nat gest-glob rec
+                    (mk-slim-host "const s = `a\\`'`; return recOk(v) + s + myGlob.v + \"'\";"))
+                  "bare collector escaped backtick in template text")
+    ;; Positive controls: safe keyword-property division, .of/#of, multi-line array ] / 2, and safe multi-line headers still hoist!
+    (let* ((safe-gest (cat "let h = cfg.default / 2, safeW = h / 4;\n"
+                           "class SafeOf {\n  #of = 4;\n  m(o) {\n    const a = [\n      o.of / 2] / 2;\n    return this.#of / 2 + a;\n  }\n}\n"
+                           "function safeMulti(a, b, arr) {\n  if (a &&\n    b) {\n    for (const x\n      of arr) return x + safeW;\n  }\n  return 0;\n}\n"
+                           gest))
+           (safe-host (mk-slim-host "return recOk(v);"))
+           (hoisted (wb/bundle-core-js-slim proto codec meas nat safe-gest rec safe-host)))
+      (need (and (not (s/contains hoisted "const _p="))
+                 (not (s/contains hoisted "const _g="))
+                 (s/contains hoisted "const _n=_h,_m=_h;"))
+            (cat "safe keyword-property division & multi-line headers without regex must still hoist: got " hoisted)))
+    0))
+
+;; Verify minifier ASI regressions: concise arrow fn/class bodies, Annex B --> HTML close comments, block-comment & U+2028 newlines.
+(def- test-minifier-asi-and-edge-regressions () -> i64
+  (let* ((ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+         (asi-fn (wb/minify-glue-js "function f() {}\nfoo();\nclass C { a() {}\n b() {} }\nbar();\n"))
+         (asi-arr (wb/minify-glue-js "const f = () => {}\nfoo();\nconst g = () => {}\n/re/.test(s);\nconst o = {}\nbar();\n"))
+         (arr-fn (wb/minify-glue-js "x = () => function () {}\nfoo();\n"))
+         (arr-afn (wb/minify-glue-js "x = () => async function () {}\nfoo();\n"))
+         (arr-gfn (wb/minify-glue-js "x = () => function* () {}\nfoo();\n"))
+         (arr-cls (wb/minify-glue-js "x = () => class {}\nfoo();\n"))
+         (arr-pfn (wb/minify-glue-js "x = a => function () {}\nfoo();\n"))
+         (html-nl (wb/minify-glue-js "function f(){return 1}\n--> comment\nfoo();\n"))
+         (html-bc (wb/minify-glue-js "function f(){return 1}/*\n*/--> comment\nfoo();\n"))
+         (html-ls (wb/minify-glue-js (cat "function f(){return 1}" ls "--> comment\nfoo();\n")))
+         (bc-drop (wb/minify-glue-js "function f(){return 1}/*\n*/foo();\n"))
+         (bc-re (wb/minify-glue-js "function f(){return 1}/*\n*//re/.test(s);\n"))
+         (ls-drop (wb/minify-glue-js (cat "function f(){return 1}" ls "foo();\n")))
+         (ls-re (wb/minify-glue-js (cat "function f(){return 1}" ls "/re/.test(s);\n"))))
+    (need (equal asi-fn "function f(){}foo();class C{a(){}b(){}}bar();\n")
+          (cat "statement/method block closings must elide non-ASI newlines: got " asi-fn))
+    (need (and (s/contains asi-arr "const f=()=>{}\nfoo();")
+               (s/contains asi-arr "const g=()=>{}\n/re/.test(s);")
+               (s/contains asi-arr "const o={}\nbar();"))
+          (cat "arrow and object literal closings must preserve ASI newlines: got " asi-arr))
+    (need (and (s/contains arr-fn "function(){}\nfoo();")
+               (s/contains arr-afn "async function(){}\nfoo();")
+               (s/contains arr-gfn "function*(){}\nfoo();")
+               (s/contains arr-cls "class{}\nfoo();")
+               (s/contains arr-pfn "function(){}\nfoo();"))
+          (cat "concise arrow fn/async/gen/class bodies must preserve ASI newline after closing brace: got " arr-fn " | " arr-afn " | " arr-cls))
+    (need (and (s/contains html-nl "}\n-->")
+               (s/contains html-bc "}\n-->")
+               (s/contains html-ls "}\n-->"))
+          (cat "Annex B --> HTML close comment after statement block must keep newline: got " html-nl " | " html-bc " | " html-ls))
+    (need (and (equal bc-drop "function f(){return 1}foo();\n")
+               (s/contains bc-re "}\n/re/.test(s);"))
+          (cat "block-comment newline after statement block must elide except before / or -: got " bc-drop " | " bc-re))
+    (need (and (equal ls-drop "function f(){return 1}foo();\n")
+               (s/contains ls-re "}\n/re/.test(s);"))
+          (cat "U+2028 line separator after statement block must elide except before / or -: got " ls-drop " | " ls-re))
+    0))
+
 (def xa-cli-main () -> i64 (!io)
   (let* ((proto "// protocol constants\nexport const MAGIC = 42;\nexport const NEG = -7;\nexport const UNUSED_CONST = 999;\nexport const X = 1, Y = (a, b) => a + b;\nexport function initHelper() { return MAGIC; }\nexport const INIT_VAL = initHelper();\nexport function usedFn(v) { return v === MAGIC; }\nexport function deadFn() { return UNUSED_CONST; }\n")
          (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\nexport const check = (v) => AM.usedFn(v) ? (AM.MAGIC - AM.NEG) : 0;\n")
@@ -842,6 +1239,11 @@
     (test-local-const-shadow-c)
     (test-pure-str-helpers)
     (test-w24b-bundler)
+    (test-slim-scope-hoist-and-asi)
+    (test-slim-scope-hoist-fallbacks)
+    (test-slim-scope-hoist-hardening)
+    (test-slim-scope-hoist-lex-pins)
+    (test-minifier-asi-and-edge-regressions)
     (test-r536-template-stack)
     (test-template-and-hazard-regressions)
     ;; Regression: prefix-colliding identifiers must prune unused constants cleanly in linear time.
