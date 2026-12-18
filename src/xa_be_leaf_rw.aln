@@ -257,6 +257,9 @@
                (zseq1 (if (pairp nzs) (put zseq bn nzs) zseq))
                (s2 (xa-be-leaf-rw-us-ops s1 nil bn nil 0 (cat "T:" bn) (list bn 'term tm) (xa-air-term-args tm) 1)))
           (xa-be-leaf-rw-ensure-lp ref (cdr ns) nil (car s2) zseq1 nxt1 sb))))))
+;; True when `ref` has > 24 blocks or > 128 SSA defs (O(1); warms `usm` on large-B or large-I fns while skipping tiny fns).
+(def xa-be-leaf-rw-big-p (ref)
+  (or (fx> (map-len (get ref "blk")) 24) (fx> (map-len (get ref "defm")) 128)))
 ;; Lazily build exact per-var site map `usm` (with integer-ID `zseq`/`znxt`) across all blocks in one strict O(B + I + T) pass.
 (def xa-be-leaf-rw-ensure-sites (ref)
   (if (mapp (get ref "usm")) ref
@@ -414,11 +417,20 @@
         (if ord-p
           (xa-be-leaf-rw-zmap-emit bn zm (map-keys zm) acc)
           (map-fold (lambda (ac _zid ze) (cons (list bn 'inst (car ze)) ac)) acc zm))))))
-;; Unordered exact use sites of `nm` in strict O(deg(nm)) when `usm` is warmed (zero sorting), else `useb` scan.
+;; Unordered exact use sites of `nm` in strict O(deg(nm)) when `usm` is warmed (zero sorting), else unordered `useb` fold.
 (def xa-be-leaf-rw-sites-u (ref nm)
-  (let ((usm (get ref "usm"))) (if (not (mapp usm)) (xa-be-leaf-rw-sites ref nm)
+  (let ((usm (get ref "usm")))
+    (if (mapp usm)
       (let ((m (if (has usm nm) (get usm nm) nil)))
-        (if (null m) nil (map-fold (lambda (acc _sk e) (xa-be-leaf-rw-usm-emit e acc nil)) nil m))))))
+        (if (null m) nil (map-fold (lambda (acc _sk e) (xa-be-leaf-rw-usm-emit e acc nil)) nil m)))
+      (let* ((ub (get ref "useb")) (bm (if (has ub nm) (get ub nm) nil)))
+        (if (null bm) nil
+          (map-fold (lambda (acc bn _c)
+                      (let* ((b (xa-be-leaf-rw-blk ref bn))
+                             (a1 (xa-be-leaf-rw-sites-insts bn (xa-be-leaf-rb-insts b) nm acc)))
+                        (if (fx> (xa-be-leaf-rw-count-ops (xa-air-term-args (xa-be-leaf-rb-term b)) nm 0) 0)
+                          (cons (list bn 'term (xa-be-leaf-rb-term b)) a1) a1)))
+            nil bm))))))
 ;; Use sites of nm: list of `(blkname kind inst)`; O(deg(nm) log deg(nm)) via `usm` when warmed, else `useb` scan.
 (def xa-be-leaf-rw-sites (ref nm)
   (let ((usm (get ref "usm"))) (if (mapp usm)

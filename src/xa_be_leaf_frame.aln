@@ -121,10 +121,10 @@
                  (if (nth 1 gr) (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn lfn (nth 0 gr))) lfn)))))
     (if (not (xa-be-leaf-fn-has-op-p f1 '("l.loadx" "l.storex"))) f1
       (let* ((bs (xa-air-fn-blocks f1)) (nb (vec-len bs))
-             (sm (xa-be-leaf-shl-map bs 0 nb 0 nil (xa-air-fn-valtbl f1) (map)))
+             (sm (if (xa-be-leaf-fn-has-op-p f1 '("l.shl")) (xa-be-leaf-shl-map bs 0 nb 0 nil (xa-air-fn-valtbl f1) (map)) (map)))
              (r (if (fx= (map-len sm) 0) nil (xa-be-leaf-fold-idx-shl-blks bs 0 nb sm nil nil)))
              (f2 (if (and r (cdr r)) (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi f1 (car r) (xa-air-fn-blkidx f1))) f1)))
-        (xa-air-opt-l-idx-disp-fn f2)))))
+        (if (xa-be-leaf-fn-has-op-p f2 '("l.add" "l.sub" "l.shl" "l.sar" "l.select")) (xa-air-opt-l-idx-disp-fn f2) f2)))))
 
 ;; Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 (def xa-be-leaf-nojt-fn (lfn a64-p)
