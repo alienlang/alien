@@ -409,7 +409,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     - **WebP `VP8L` lossless (`libwebp 1.6.0`):** **1.13x-1.30x** faster decode (`photo1080_ll` `32.72` vs `40.60 ms`), **1.27x-1.57x** faster `-m 0` encode (`0.86x-0.99x` file size), and **1.60x-2.16x** faster `-m 6` encode
     - **WebP `VP8` lossy decode:** **1.02x** faster than `libwebp 1.6.0` (`photo1080_q75` **17.48** vs `17.74 ms`, `0`-diff YUV + RGBA parity vs SIMD-disabled `libwebp`)
     - **JPEG decode & encode (`libjpeg-turbo 3.1.0` AVX2):** `1.00x-1.37x` decode (`photo1080_q75` `6.663` vs `6.667 ms`, a `+0.06%` overlapping near-tie; `photo12mp_prog_q85` `159.55` vs `218.83 ms`, noisy ~22% CV run) and **1.17x-1.33x** faster optimized encode (`13.54` vs `15.87 ms`, `6.87` vs `9.11 ms`)
-  - Zero-import decode-only Wasm32 SDK: **189.9 KiB** gz9 (`194,505 B`, shrunk from `486.0 KiB`), backed by **104 public / 206 total** Lean 4 proofs.
+  - Zero-import decode-only Wasm32 SDK: **189.9 KiB** gz9 (`194,505 B`, shrunk from `486.0 KiB`), backed by **128 public / 234 total** Lean 4 proofs.
 
 ---
 
