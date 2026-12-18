@@ -105,8 +105,39 @@
                         (str (ntt/sub-freeze-compress-at (i64-vec-make 4 77) 1 (i64-vec-make 4 3) 0 1152921504606846975 1))))))
       (assert-true "sfc-neg-noop" (fx= (i64-vec-ref v0 0) 77))
       (assert-true "sfc-wrap-fails-closed" (and (vecp ov) (eq (at ov 0) 'err))))
+    ;; Verify dynamic wrong-type traps & first-class closure parity for bytes-sha256-compress and bytes-aes256-cbc-{encrypt,decrypt}.
+    (let* ((f-sc bytes-sha256-compress)
+           (f-ce bytes-aes256-cbc-encrypt)
+           (f-cd bytes-aes256-cbc-decrypt)
+           (k16 "0123456789abcdef")
+           (k32 "0123456789abcdef0123456789abcdef")
+           (k64 (cat k32 k32))
+           (mid (bytes-sha256-midstate k64))
+           (sc1 (funcall f-sc mid k64))
+           (ct1 (funcall f-ce k32 k16 k16))
+           (pt1 (apply f-cd (list k32 k16 ct1))))
+      (assert-true "fc-sha256-compress" (equal sc1 (bytes-sha256-compress mid k64)))
+      (assert-true "fc-aes256-cbc-rt" (and (equal ct1 (bytes-aes256-cbc-encrypt k32 k16 k16)) (equal pt1 k16)))
+      (assert-fails "sha256-compress-st-not-str" "Expected string"
+        (lambda () -> str (str (apply f-sc (list 42 k64)))))
+      (assert-fails "sha256-compress-blk-not-str" "Expected string"
+        (lambda () -> str (bytes-sha256-compress mid (dyn 42))))
+      (assert-fails "sha256-compress-bad-len" "32 bytes"
+        (lambda () -> str (bytes-sha256-compress k16 k64)))
+      (assert-fails "sha256-compress-bad-blk" "multiple of 64"
+        (lambda () -> str (bytes-sha256-compress mid k16)))
+      (assert-fails "cbc-enc-key-not-str" "Expected string"
+        (lambda () -> str (str (apply f-ce (list 42 k16 k16)))))
+      (assert-fails "cbc-dec-data-not-str" "Expected string"
+        (lambda () -> str (bytes-aes256-cbc-decrypt k32 k16 (dyn 42))))
+      (assert-fails "cbc-enc-bad-key" "32 bytes"
+        (lambda () -> str (bytes-aes256-cbc-encrypt k16 k16 k16)))
+      (assert-fails "cbc-dec-bad-iv" "16 bytes"
+        (lambda () -> str (bytes-aes256-cbc-decrypt k32 k32 k16)))
+      (assert-fails "cbc-dec-bad-len" "multiple of 16"
+        (lambda () -> str (bytes-aes256-cbc-decrypt k32 k16 "abc"))))
     (test-crypto-first-class-18)
-    "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps + 18 first-class @crypto closures"))
+    "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures"))
 
 ;; Entry point printing the verification banner when invoked as a standalone binary.
 (def xa-cli-main () -> i64 (!io !try !fs-ro !dyn)

@@ -680,7 +680,8 @@
                        (xa-append-fast base (reverse (xa-air-m4b-tramp-shani-only-ir nil)))
                        base))
          (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast with-shani (xa-rt-aead-x64-ir)) with-shani))
-         (with-ecc (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast with-aead (xa-rt-ecc-x64-ir)) with-aead))
+         (with-cbc (if (xa-rt-aes256-cbc-needed-p rt-names) (xa-append-fast with-aead (xa-rt-aes256-cbc-x64-ir)) with-aead))
+         (with-ecc (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast with-cbc (xa-rt-ecc-x64-ir)) with-cbc))
          (with-modexp (if (xa-rt-modexp-needed-p rt-names) (xa-append-fast with-ecc (xa-rt-modexp-x64-ir)) with-ecc)))
     (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast with-modexp (xa-rt-ffi-bmi2-x64-ir)) with-modexp)))
 
@@ -720,7 +721,8 @@
           (jmp "rt_i64_to_val"))))
     (xa-append-fast (reverse (xa-air-m4b-tramp-shani-only-ir nil))
       (xa-append-fast (xa-rt-aead-x64-ir)
-        (xa-append-fast (xa-rt-ecc-x64-ir) (xa-append-fast (xa-rt-modexp-x64-ir) (xa-rt-ffi-bmi2-x64-ir)))))))
+        (xa-append-fast (xa-rt-aes256-cbc-x64-ir)
+          (xa-append-fast (xa-rt-ecc-x64-ir) (xa-append-fast (xa-rt-modexp-x64-ir) (xa-rt-ffi-bmi2-x64-ir))))))))
 
 ;; Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 (def xa-air-m4b-dedup-refs-loop (xs seen acc)

@@ -1452,7 +1452,7 @@
   (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
         "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
         "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa"
-        "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe"))
+        "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe" "crypto_stream"))
 
 ;; Compiles each named pure lib/ crypto module standalone at -O2 with --caps none --strict-types.
 (def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
@@ -1473,6 +1473,7 @@
         (list "crypto_acvp_pqc_kat" "tests/crypto/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_stream" "tests/crypto/crypto_stream_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
         (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
@@ -1578,6 +1579,169 @@
                             (if lkp-ok "t" "nil") " prb-ok=" (if prb-ok "t" "nil") ")"))
                 (cons (car t2) (fx+ (cdr t2) 1))))))))))
 
+;; Compile and run one minimal standalone single-builtin crypto fixture at x86-64 -O1/-O2, AArch64 -O2, and Wasm32 -O2.
+(def- run-crypto-standalone-one ((repo-dir str) (alien str) (tmp-dir str) (name str) (src str) (want str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((fp (sh/path-join tmp-dir (cat name ".aln")))
+         (b1 (sh/path-join tmp-dir (cat name "_o1")))
+         (b2 (sh/path-join tmp-dir (cat name "_o2")))
+         (ba (sh/path-join tmp-dir (cat name "_a64")))
+         (bw (sh/path-join tmp-dir (cat name "_w32.wasm")))
+         (qemu (if (pkg-fast-p) nil (sh/find-qemu-aarch64))))
+    (write-file fp src)
+    (let* ((t1 (run-marker-check repo-dir (cat name " standalone -O1 build")
+                 (list alien "-O1" "--strict-types" "--caps" "none" "--file" fp "--bin" b1) nil nil tally))
+           (t2 (if (sh/file-p b1) (run-line-check repo-dir (cat name " standalone -O1 run") (list b1 "--call" "main") nil want t1) t1))
+           (t3 (run-marker-check repo-dir (cat name " standalone -O2 build")
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--file" fp "--bin" b2) nil nil t2))
+           (t4 (if (sh/file-p b2) (run-line-check repo-dir (cat name " standalone -O2 run") (list b2 "--call" "main") nil want t3) t3))
+           (t5 (run-marker-check repo-dir (cat name " standalone aarch64 -O2 build")
+                 (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--file" fp "--bin" ba) nil nil t4))
+           (t6 (cond
+                 ((pkg-fast-p) t5)
+                 ((null qemu)
+                  (progn (print (cat "[SKIP] " name " standalone aarch64 -O2 run (qemu-aarch64): qemu-aarch64 not found")) t5))
+                 ((sh/file-p ba)
+                  (run-line-check repo-dir (cat name " standalone aarch64 -O2 run (qemu-aarch64)") (list qemu ba "--call" "main") nil want t5))
+                 (t t5))))
+      (run-marker-check repo-dir (cat name " standalone wasm32 -O2 build")
+        (list alien "-O2" "--target" "wasm32-unknown-unknown" "--strict-types" "--caps" "none" "--file" fp "--out-obj" bw) nil nil t6))))
+
+;; Verify 256 MiB + 16 B mmap-file inputs fail closed with exact size-limit Result::Err across all CBC/PKCS#7/EtM
+;; calls (including valid PKCS#7 padding and validly authenticated/padded EtM wire) while 256 MiB + 65 B inputs
+;; cross the 256 MiB SHA-256/HMAC compression-span boundary with both empty and 63-byte preloaded tails.
+(def- run-crypto-stream-over256 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((pad-f (sh/path-join tmp-dir "cs_pad_256p16.bin"))
+         (etm-f (sh/path-join tmp-dir "cs_etm_256p16.bin"))
+         (sha-f (sh/path-join tmp-dir "cs_sha_256p65.bin"))
+         (src-f (sh/path-join tmp-dir "cs_over256.aln"))
+         (bin-f (sh/path-join tmp-dir "cs_over256"))
+         (mk-script
+           (cat "dd if=/dev/null bs=1 seek=268435456 of=\"$1\" 2>/dev/null && "
+                "printf '\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020\\020' >> \"$1\" && "
+                "dd if=/dev/null bs=1 seek=268435424 of=\"$2\" 2>/dev/null && "
+                "printf '\\212\\243\\142\\101\\375\\350\\337\\005\\115\\303\\045\\306\\306\\225\\270\\236"
+                "\\156\\301\\342\\334\\313\\316\\056\\255\\206\\030\\133\\233\\266\\032\\266\\145"
+                "\\261\\105\\360\\236\\065\\154\\022\\077\\140\\242\\052\\061\\161\\007\\302\\032' >> \"$2\" && "
+                "dd if=/dev/null bs=1 seek=268435456 of=\"$3\" 2>/dev/null && "
+                "printf 'ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ' >> \"$3\""))
+         (mk-res (sh/exec-in-dir repo-dir nil (list "sh" "-c" mk-script "_" pad-f etm-f sha-f) "")))
+    (if (not (fx= (at mk-res 0) 0))
+      (progn
+        (print (cat "[FAIL] crypto_stream 256 MiB sparse fixture setup: " (at mk-res 2)))
+        (cons (car tally) (fx+ (cdr tally) 1)))
+      (let ((src (cat
+                   "(import result :as res)\n(import crypto :as c)\n(import crypto_stream :as cs)\n"
+                   "(def- err-eq ((r (res/Result str str)) (want str)) -> bool (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
+                   "(def- err-eq-ce ((r (res/Result (pair cs/Aes256CbcEncStream str) str)) (want str)) -> bool (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
+                   "(def- err-eq-cd ((r (res/Result (pair cs/Aes256CbcDecStream str) str)) (want str)) -> bool (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
+                   "(def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-ce ((r (res/Result cs/Aes256CbcEncStream str))) -> cs/Aes256CbcEncStream (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-cd ((r (res/Result cs/Aes256CbcDecStream str))) -> cs/Aes256CbcDecStream (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-ces ((r (res/Result (pair cs/Aes256CbcEncStream str) str))) -> (pair cs/Aes256CbcEncStream str) (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-cds ((r (res/Result (pair cs/Aes256CbcDecStream str) str))) -> (pair cs/Aes256CbcDecStream str) (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-s ((r (res/Result cs/Sha256Stream str))) -> cs/Sha256Stream (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def- ok-h ((r (res/Result cs/HmacSha256Stream str))) -> cs/HmacSha256Stream (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+                   "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+                   "  (let* ((av (cdr (sys-argv)))\n"
+                   "         (pad-f (car av))\n"
+                   "         (etm-f (car (cdr av)))\n"
+                   "         (sha-f (car (cdr (cdr av))))\n"
+                   "         (ek \"0123456789abcdef0123456789abcdef\")\n"
+                   "         (mk \"fedcba9876543210fedcba9876543210\")\n"
+                   "         (iv \"0123456789abcdef\")\n"
+                   "         (z16 (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 16) 0) 0)))\n"
+                   "         (a63 \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\")\n"
+                   "         (p (mmap-file pad-f))\n"
+                   "         (w (mmap-file etm-f))\n"
+                   "         (s65 (mmap-file sha-f))\n"
+                   "         (ce0 (ok-ce (cs/aes256-cbc-enc-init ek iv)))\n"
+                   "         (ce1 (car (ok-ces (cs/aes256-cbc-enc-update ce0 \"0123456789abcde\"))))\n"
+                   "         (cd0 (ok-cd (cs/aes256-cbc-dec-init ek iv)))\n"
+                   "         (cd1 (car (ok-cds (cs/aes256-cbc-dec-update cd0 \"0123456789abcdef\"))))\n"
+                   "         ;; Prove etm256p16 has BOTH a valid final PKCS#7 padding block (0x10*16) AND a valid EtM HMAC tag.\n"
+                   "         (last-pt (ok-str (cs/aes256-cbc-decrypt-raw ek z16 (sub w 268435424 268435440))))\n"
+                   "         (pad-valid (fx= (cs/pkcs7-pad-len-ct last-pt) 16))\n"
+                   "         (tag-check (c/hex-encode (cs/hmac-sha256-stream-final (ok-h (cs/hmac-sha256-stream-update (ok-h (cs/hmac-sha256-stream-update (ok-h (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init mk) (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) 0)))) iv)) (sub w 0 268435440))))))\n"
+                   "         ;; Verify 256 MiB + 65 B crosses the 256 MiB SHA-256/HMAC compression-span split (empty & 63 B tail).\n"
+                   "         (h0 (c/hex-encode (cs/sha256-stream-final (ok-s (cs/sha256-stream-update (cs/sha256-stream-init) s65)))))\n"
+                   "         (h63 (c/hex-encode (cs/sha256-stream-final (ok-s (cs/sha256-stream-update (ok-s (cs/sha256-stream-update (cs/sha256-stream-init) a63)) s65)))))\n"
+                   "         (m0 (c/hex-encode (cs/hmac-sha256-stream-final (ok-h (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init mk) s65)))))\n"
+                   "         (m63 (c/hex-encode (cs/hmac-sha256-stream-final (ok-h (cs/hmac-sha256-stream-update (ok-h (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init mk) a63)) s65)))))\n"
+                   "         (ok (and (fx= (len p) 268435472) (fx= (len w) 268435472) (fx= (len s65) 268435521)\n"
+                   "                  pad-valid\n"
+                   "                  (equal tag-check \"6ec1e2dccbce2ead86185b9bb61ab665b145f09e356c123f60a22a317107c21a\")\n"
+                   "                  (equal (c/hex-encode (sub w 268435440 268435472)) tag-check)\n"
+                   "                  (err-eq (cs/pkcs7-pad p) \"crypto_stream: PKCS#7 padded output exceeds 256 MiB\")\n"
+                   "                  (err-eq (cs/pkcs7-unpad-ct p) \"crypto_stream: PKCS#7 input exceeds 256 MiB\")\n"
+                   "                  (err-eq (cs/aes256-cbc-encrypt-raw ek iv p) \"crypto_stream: raw CBC input exceeds 256 MiB; use streaming Aes256CbcEncStream\")\n"
+                   "                  (err-eq (cs/aes256-cbc-decrypt-raw ek iv p) \"crypto_stream: raw CBC input exceeds 256 MiB; use streaming Aes256CbcDecStream\")\n"
+                   "                  (err-eq (cs/aes256-cbc-encrypt-pkcs7 ek iv p) \"crypto_stream: PKCS#7 padded output exceeds 256 MiB\")\n"
+                   "                  (err-eq (cs/aes256-cbc-decrypt-pkcs7 ek iv p) \"crypto_stream: raw CBC input exceeds 256 MiB; use streaming Aes256CbcDecStream\")\n"
+                   "                  (err-eq (cs/aes256-cbc-hmac-sha256-seal ek mk iv \"\" p) \"crypto_stream: sealed output exceeds 256 MiB; use streaming API\")\n"
+                   "                  (err-eq (cs/aes256-cbc-hmac-sha256-open ek mk iv \"\" w) \"crypto_stream: sealed input exceeds 256 MiB; use streaming API\")\n"
+                   "                  (err-eq-ce (cs/aes256-cbc-enc-update ce0 p) \"crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks\")\n"
+                   "                  (err-eq-ce (cs/aes256-cbc-enc-update ce1 p) \"crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks\")\n"
+                   "                  (err-eq-cd (cs/aes256-cbc-dec-update cd0 p) \"crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks\")\n"
+                   "                  (err-eq-cd (cs/aes256-cbc-dec-update cd1 p) \"crypto_stream: CBC update chunk exceeds 256 MiB; pass smaller chunks\")\n"
+                   "                  (equal h0 \"6f08eeaf4847c1fe706cfc8dd86a4e01ebaa8432fd8f2fe58b7411c71f7614b0\")\n"
+                   "                  (equal h63 \"fa7a90a10683c7f4c927eba64f5365b777b5e4c727992e0cdf893d93113919b8\")\n"
+                   "                  (equal m0 \"1a32e03a44f54d9cdb24076946b5e94764b43ad5c899e6be85c8a983b8d95a3e\")\n"
+                   "                  (equal m63 \"023337b69081db990e9535a1b3b7deeb770a8382b48de7f889d005937fc18265\"))))\n"
+                   "    (if ok (progn (print \"OVER256_OK\") 0) (error \"OVER256_FAIL\"))))\n")))
+        (write-file src-f src)
+        (let* ((t1 (run-marker-check repo-dir "crypto_stream -O2 256 MiB+16B/+65B mmap-file build"
+                     (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" "lib" "--file" src-f "--bin" bin-f) nil nil tally))
+               (t2 (if (sh/file-p bin-f)
+                     (run-marker-check repo-dir "crypto_stream -O2 256 MiB+16B over-ceiling reject & +65B SHA-256/HMAC spans"
+                       (list bin-f pad-f etm-f sha-f) nil "OVER256_OK" t1)
+                     t1)))
+          (sh/exec-in-dir repo-dir nil (list "rm" "-f" pad-f etm-f sha-f) "")
+          t2)))))
+
+;; Verify crypto_stream under --verify-ir, AES-NI-only, forced SW (x86-64 + AArch64), 65/256 MiB bounds, PEAK_LIVE, and standalone linking.
+(def- run-crypto-stream-modes ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((vbin (sh/path-join tmp-dir "crypto_stream_verify_ir"))
+         (t0 (run-marker-check repo-dir "crypto_stream -O2 --verify-ir build"
+               (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                     "--file" "tests/crypto/crypto_stream_test.aln" "--bin" vbin)
+               nil nil tally))
+         (t1 (if (sh/file-p vbin)
+               (->> t0
+                 (run-marker-check repo-dir "crypto_stream -O2 --verify-ir default dispatch" (list vbin "--call" "main") nil "ALL_TESTS_PASSED")
+                 (run-marker-check repo-dir "crypto_stream -O2 AES-NI-only (ALIEN_NO_HW_AEAD=2)"
+                   (list vbin "--call" "main") (list (cons "ALIEN_NO_HW_AEAD" "2")) "ALL_TESTS_PASSED")
+                 (run-marker-check repo-dir "crypto_stream -O2 forced SW (ALIEN_NO_HW_AEAD=1 ALIEN_NO_SHA_NI=1)"
+                   (list vbin "--call" "main") (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_NO_SHA_NI" "1")) "ALL_TESTS_PASSED")
+                 (run-marker-check repo-dir "crypto_stream -O2 65/256 MiB large-bounds"
+                   (list vbin "--call" "test-large-bounds") nil "LARGE_BOUNDS_OK"))
+               t0))
+         (t1b (->> t1
+                (run-peak-live-modes repo-dir alien "crypto_stream 4 MiB O(1) live state PEAK_LIVE <= 64 KiB"
+                  "tests/crypto/crypto_stream_test.aln" (list "--strict-types" "--caps" "none")
+                  "ALL_TESTS_PASSED" 65536 (list 'o2gc))
+                (run-crypto-stream-over256 repo-dir alien tmp-dir)))
+         (a64-bin (sh/path-join tmp-dir "crypto_stream_a64"))
+         (qemu (if (pkg-fast-p) nil (sh/find-qemu-aarch64)))
+         (t2 (cond
+               ((pkg-fast-p) t1b)
+               ((null qemu)
+                (progn (print "[SKIP] crypto_stream aarch64 -O2 forced SW (qemu-aarch64): qemu-aarch64 not found") t1b))
+               ((sh/file-p a64-bin)
+                (run-marker-check repo-dir "crypto_stream aarch64 -O2 forced SW (qemu-aarch64)"
+                  (list qemu a64-bin "--call" "main")
+                  (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_A64_SHA2" "0")) "ALL_TESTS_PASSED" t1b))
+               (t t1b))))
+    (->> t2
+      (run-crypto-standalone-one repo-dir alien tmp-dir "standalone_sha256_compress"
+        "(def main () -> i64 (len (bytes-sha256-compress \"0123456789abcdef0123456789abcdef\" \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")))\n"
+        "32")
+      (run-crypto-standalone-one repo-dir alien tmp-dir "standalone_aes256_cbc_enc"
+        "(def main () -> i64 (len (bytes-aes256-cbc-encrypt \"0123456789abcdef0123456789abcdef\" \"0123456789abcdef\" \"0123456789abcdef\")))\n"
+        "16")
+      (run-crypto-standalone-one repo-dir alien tmp-dir "standalone_aes256_cbc_dec"
+        "(def main () -> i64 (len (bytes-aes256-cbc-decrypt \"0123456789abcdef0123456789abcdef\" \"0123456789abcdef\" \"0123456789abcdef\")))\n"
+        "16"))))
+
 ;; Run the package crypto gate: module builds, unit/linked suites and static strict-type rejects, folding (pass . fail).
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
@@ -1590,6 +1754,7 @@
       (list "--strict-types" "--caps" "io") "CRYPTO_SCALE_OK" (list 'o2))
     (run-pure-a64 repo-dir alien tmp-dir "crypto" "tests/crypto_test.aln")
     (run-crypto-suites repo-dir alien tmp-dir (crypto-suites))
+    (run-crypto-stream-modes repo-dir alien tmp-dir)
     (run-crypto-p256-hw-dispatch repo-dir alien tmp-dir)
     (run-linked-crypto repo-dir alien tmp-dir "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203 adversarial vectors")
     (run-linked-crypto repo-dir alien tmp-dir "sha256_hw_parity_test"
@@ -1604,7 +1769,7 @@
     (run-linked-crypto repo-dir alien tmp-dir "modexp_ct_test"
       "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 10 error checks")
     (run-linked-crypto-gradual repo-dir alien tmp-dir "crypto_builtin_guard_test"
-      "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps + 18 first-class @crypto closures")
+      "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures")
     (run-crypto-strict-apply-rejects repo-dir alien tmp-dir)
     (run-linked-crypto repo-dir alien tmp-dir "pqc_simd_parity_test"
       "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")

@@ -15,6 +15,7 @@
 (import webauth :as w)
 (import noise :as n)
 (import age :as a)
+(import crypto_stream :as cs)
 
 ;; A vector must succeed before its bytes count as parity evidence.
 (def- (ok v) ((result (r/Result v str))) -> v
@@ -282,6 +283,39 @@
     (require (and (= (len d1) 20) (= (len h1) 20) (= (len h2) 20)) "SHA-1 lengths")
     (row "sha1" (list d1 h1 h2))))
 
+;; Verify CT AES-256-CBC + PKCS#7, Encrypt-then-MAC, and streaming SHA-256/HMAC/CBC across native and Wasm targets.
+(def- cbc-stream-row ((key str) (other str) (msg str)) -> (pair str str)
+  (let* ((iv (sub other 0 16))
+         (ad "odd-length AAD!")
+         (etm (ok (cs/aes256-cbc-hmac-sha256-seal key other iv ad msg)))
+         (p1 (ok (cs/pkcs7-pad "X")))
+         (u1 (ok (cs/pkcs7-unpad-ct p1)))
+         (u2 (ok (cs/pkcs7-unpad-ct p1)))
+         (hs (ok (cs/sha256-stream-update
+                   (ok (cs/sha256-stream-update (cs/sha256-stream-init) (sub msg 0 63)))
+                   (sub msg 63 (len msg)))))
+         (h1 (cs/sha256-stream-final hs))
+         (mkey (cat key other key))
+         (ms (ok (cs/hmac-sha256-stream-update
+                   (ok (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init mkey) (sub msg 0 17)))
+                   (sub msg 17 (len msg)))))
+         (m1 (cs/hmac-sha256-stream-final ms))
+         (ce1 (ok (cs/aes256-cbc-enc-update (ok (cs/aes256-cbc-enc-init key iv)) (sub msg 0 17))))
+         (ce2 (ok (cs/aes256-cbc-enc-update (car ce1) (sub msg 17 (len msg)))))
+         (cef (ok (cs/aes256-cbc-enc-final (car ce2))))
+         (sct (cat (cdr ce1) (cat (cdr ce2) (cdr cef))))
+         (cd1 (ok (cs/aes256-cbc-dec-update (ok (cs/aes256-cbc-dec-init key iv)) (sub sct 0 19))))
+         (cd2 (ok (cs/aes256-cbc-dec-update (car cd1) (sub sct 19 (len sct)))))
+         (cdf (ok (cs/aes256-cbc-dec-final (car cd2))))
+         (spt (cat (cdr cd1) (cat (cdr cd2) (cdr cdf)))))
+    (require (equal msg (ok (cs/aes256-cbc-hmac-sha256-open key other iv ad etm))) "cbc-stream etm open")
+    (require (and (rejected (cs/aes256-cbc-hmac-sha256-open key other iv ad (tamper etm)))
+                  (rejected (cs/aes256-cbc-hmac-sha256-open other other iv ad etm))) "cbc-stream etm reject")
+    (require (and (equal u1 "X") (equal u2 "X") (not (eq u1 u2))) "cbc-stream 1B non-intern")
+    (require (and (equal h1 (c/sha256 msg)) (equal m1 (c/hmac-sha256 mkey msg))) "cbc-stream hash parity")
+    (require (and (equal sct (ok (cs/aes256-cbc-encrypt-pkcs7 key iv msg))) (equal spt msg)) "cbc-stream cbc parity")
+    (row "cbc-stream" (list etm h1 m1))))
+
 ;; Run the ordered, target-independent transcript using public test keys only.
 (def- crypto-rows () -> (list (pair str str))
   (let ((seed (c/sha256 "first test key")) (other (c/sha256 "second test key")) (msg (bytes-up-to 129)))
@@ -295,6 +329,7 @@
                                    (ok (c/hkdf-sha512 "salt" seed "info" 73))
                                    (ok (c/pbkdf2-hmac-sha256 seed "salt" 64 48))))
               (aead-row seed msg) (aead-iv-row seed msg) (blake2b-row seed msg) (sha1-row seed msg)
+              (cbc-stream-row seed other msg)
               (curve25519-row seed other msg) (p256-row seed msg)
               (kem-row seed other) (dsa-row seed msg)
               (hpke-row 32 seed other msg) (hpke-row 25722 seed other msg)
@@ -324,6 +359,7 @@
     ("aead-iv" . "1c53ee618e3457f1b17d094f9b3cdb4b4be927511a8562c88c653a253e53b605")
     ("blake2b" . "e7374775ee00ffb5e659b996a041fe8ca86dc96bc2de928dd92429fe3f64e771")
     ("sha1" . "1ffd8f1554b9f613ceae0e0dc76846363b06989ec18e6790256bb3eadf0155f6")
+    ("cbc-stream" . "c50b0e6377f7d8b8ad55dae0742843cd912669801addf5d1a489b1174a0a3a68")
     ("curve25519" . "c7b7763fbc45a0fbc398c855fdcde413a8d9148e633b7812e017329c4683dbc8")
     ("p256" . "adfdb9c60a52aecca6a0878b73e2b403bbe062f3dbd3df08b8cb1e452767ace3")
     ("ml-kem-768" . "168ecda86185b87d761ac42df7ff5988642aceffc2603ddf07e9d4e9db3bb204")

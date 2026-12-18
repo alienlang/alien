@@ -190,7 +190,8 @@
            ((w !i64-vec) (compact (ball-pack (i64-vec-make 513 0) buf first 0 first) 512 8 0 9))
            (status (i64-vec-ref w 512))
            (pos (ball-steps (i64-vec-make tau 0) w first tau 0))
-           (end (fx/ (fx+ tau 4) 5))
+           ;; tau in 1..60 => (tau+4)/5 in 1..12; mask with 15 so Level A/B --ct-check retains end >= 0 across l.mulh.
+           (end (fxand 15 (fx/ (fx+ tau 4) 5)))
            (words (ball-words (i64-vec-make 12 0) pos buf tau 0 end))
            ((v !i64-vec) (ball-emit (i64-vec-make 257 0) words end 0)))
       (put v 256 status)))

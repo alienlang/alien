@@ -1,0 +1,617 @@
+;;; tests/crypto/crypto_stream_test.aln -- Verification suite for lib/crypto_stream.aln
+;;;
+;;; Covers:
+;;;   1. Constant-time PKCS#7 padding & unpadding (all lengths 0..64, all invalid pad bytes 0 and
+;;;      17..255, all 16*16 = 256 single-byte corruption positions, non-aligned & empty rejections).
+;;;   2. NIST SP 800-38A F.2.5 / F.2.6 AES-256-CBC KATs + swept lengths hitting every SIMD/SW path
+;;;      (0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 37, 64, 129 blocks) + negative key/IV/len checks.
+;;;   3. Authenticated Encrypt-then-MAC (aes256-cbc-hmac-sha256-{seal,open}): round-trips, AD/IV
+;;;      length-boundary separation, tamper on ct/tag/IV/AD, key mismatches, and padding-oracle parity.
+;;;   4. O(1)-RAM streaming SHA-256 & HMAC-SHA256: FIPS 180-4 KATs (incl. 1,000,000x 'a'), RFC 4231
+;;;      Cases 1..7 across 1..257 B chunk splits + empty chunks + immutable mid-stream checkpointing.
+;;;   5. O(1)-RAM streaming AES-256-CBC enc/dec across arbitrary hostile chunk splits (1..1024 B +
+;;;      empty chunks), post-final & truncated/non-aligned rejections, and 4 MiB streaming run.
+;;;   6. `rpc` entrypoint for live OpenSSL 3.5.9 differential oracle (`diff_crypto_stream_openssl.py`).
+
+(import result :as res)
+(import crypto :as c)
+(import crypto_stream :as cs)
+
+;; Mutable-free pass/fail tally threaded through every test group.
+(struct Tally (pass i64) (fail i64))
+
+;; Record one assertion outcome, raising immediately on failure with its label.
+(def- ckb ((label str) (ok bool) (tl Tally)) -> Tally
+  (if ok
+    (make-tally (fx+ (tally-pass tl) 1) (tally-fail tl))
+    (error (cat "crypto_stream_test FAIL: " label))))
+
+;; Decode hex string or abort on invalid test literal.
+(def- unhex! ((h str)) -> str
+  (match (c/hex-decode h) ((res/Ok v) v) ((res/Err e) (error (cat "unhex: " e)))))
+
+;; Unwrap a string Result or abort.
+(def- ok-str ((r (res/Result str str)) (label str)) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap a Sha256Stream Result or abort.
+(def- ok-s256 ((r (res/Result cs/Sha256Stream str)) (label str)) -> cs/Sha256Stream
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap an HmacSha256Stream Result or abort.
+(def- ok-hmac ((r (res/Result cs/HmacSha256Stream str)) (label str)) -> cs/HmacSha256Stream
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap an Aes256CbcEncStream Result or abort.
+(def- ok-ce ((r (res/Result cs/Aes256CbcEncStream str)) (label str)) -> cs/Aes256CbcEncStream
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap an Aes256CbcDecStream Result or abort.
+(def- ok-cd ((r (res/Result cs/Aes256CbcDecStream str)) (label str)) -> cs/Aes256CbcDecStream
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap a streaming enc step Result or abort.
+(def- ok-ces ((r (res/Result (pair cs/Aes256CbcEncStream str) str)) (label str)) -> (pair cs/Aes256CbcEncStream str)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Unwrap a streaming dec step Result or abort.
+(def- ok-cds ((r (res/Result (pair cs/Aes256CbcDecStream str) str)) (label str)) -> (pair cs/Aes256CbcDecStream str)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "crypto_stream_test " label ": " e)))))
+
+;; Deterministic n-byte sequence b[i] = (seed + i * step) & 255.
+(def- pat-seq-l ((sb !strbuf) (i i64) (n i64) (seed i64) (step i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (pat-seq-l (strbuf-push-byte! sb (fxand (fx+ seed (fx* i step)) 255)) (fx+ i 1) n seed step)))
+
+;; Build deterministic n-byte test buffer.
+(def- pat-seq ((n i64) (seed i64) (step i64)) -> str
+  (pat-seq-l (strbuf-new n) 0 n seed step))
+
+;; Repeat byte b n times in O(n).
+(def- rep-l ((sb !strbuf) (i i64) (n i64) (b i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (rep-l (strbuf-push-byte! sb b) (fx+ i 1) n b)))
+
+;; Build n-byte string filled with byte b.
+(def- rep-byte ((n i64) (b i64)) -> str
+  (rep-l (strbuf-new n) 0 n b))
+
+;; Flip byte at index pos by XORing with mask.
+(def- flip ((s str) (pos i64) (mask i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Constant-time PKCS#7 exhaustive tests
+;; ---------------------------------------------------------------------------
+
+;; Verify pkcs7-pad / pkcs7-unpad-ct round-trip for every length i..64.
+(def- t-pkcs7-lens ((i i64) (tl Tally)) -> Tally
+  (if (fx> i 64)
+    tl
+    (let* ((pt (pat-seq i 17 29))
+           (pd (ok-str (cs/pkcs7-pad pt) "pad"))
+           (exp-pad (fx- 16 (fxand i 15)))
+           (ok (and (fx= (len pd) (fx+ i exp-pad))
+                    (fx= (cs/pkcs7-pad-len-ct pd) exp-pad)
+                    (equal (ok-str (cs/pkcs7-unpad-ct pd) "unpad") pt))))
+      (t-pkcs7-lens (fx+ i 1) (ckb (cat "pkcs7 rt len=" (str i)) ok tl)))))
+
+;; Verify every invalid trailing pad byte 0 and 17..255 is rejected.
+(def- t-pkcs7-bad-vals ((b i64) (tl Tally)) -> Tally
+  (cond
+    ((fx> b 255) tl)
+    ((and (fx>= b 1) (fx<= b 16)) (t-pkcs7-bad-vals (fx+ b 1) tl))
+    (t
+     (let* ((blk (rep-byte 16 b))
+            (ok (and (fx= (cs/pkcs7-pad-len-ct blk) -1) (res/err-p (cs/pkcs7-unpad-ct blk)))))
+       (t-pkcs7-bad-vals (fx+ b 1) (ckb (cat "pkcs7 bad val=" (str b)) ok tl))))))
+
+;; For a valid block with pad length p (1..16), test flipping each byte pos 0..15.
+(def- t-pkcs7-pos-loop ((p i64) (pos i64) (blk str) (ok-all bool)) -> bool
+  (if (fx>= pos 16)
+    ok-all
+    (let* ((mut (flip blk pos 1))
+           (in-pad (fx>= pos (fx- 16 p)))
+           (got (cs/pkcs7-pad-len-ct mut))
+           (pass (if in-pad (fx= got -1) (fx= got p))))
+      (t-pkcs7-pos-loop p (fx+ pos 1) blk (and ok-all pass)))))
+
+;; Sweep all 16 valid pad lengths x 16 byte positions (256 mutations).
+(def- t-pkcs7-matrix ((p i64) (tl Tally)) -> Tally
+  (if (fx> p 16)
+    tl
+    (let* ((blk (ok-str (cs/pkcs7-pad (pat-seq (fx- 16 p) 5 7)) "pad mat"))
+           (ok (t-pkcs7-pos-loop p 0 blk t)))
+      (t-pkcs7-matrix (fx+ p 1) (ckb (cat "pkcs7 16-pos matrix pad=" (str p)) ok tl)))))
+
+;; Verify 1-byte slices never hit secret-indexed rt_d_byte_strs / rt_bss_str_cache interning.
+(def- t-ct-slice-no-intern ((tl Tally)) -> Tally
+  (let* ((ek (pat-seq 32 101 7))
+         (mk (pat-seq 32 202 11))
+         (iv (pat-seq 16 55 3))
+         (p1 (ok-str (cs/pkcs7-pad "X") "p1"))
+         (u1 (ok-str (cs/pkcs7-unpad-ct p1) "u1"))
+         (u2 (ok-str (cs/pkcs7-unpad-ct p1) "u2"))
+         (ct1 (ok-str (cs/aes256-cbc-encrypt-pkcs7 ek iv "X") "e1"))
+         (pt1 (ok-str (cs/aes256-cbc-decrypt-pkcs7 ek iv ct1) "d1"))
+         (pt2 (ok-str (cs/aes256-cbc-decrypt-pkcs7 ek iv ct1) "d2"))
+         (s1 (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv "ad" "Y") "s1"))
+         (o1 (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv "ad" s1) "o1"))
+         (o2 (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv "ad" s1) "o2"))
+         (sc1 (stream-enc-l (ok-ce (cs/aes256-cbc-enc-init ek iv) "ce1") "Z" 0 1 1 nil))
+         (sd1 (stream-dec-l (ok-cd (cs/aes256-cbc-dec-init ek iv) "cd1") sc1 0 (len sc1) 1 nil))
+         (sd2 (stream-dec-l (ok-cd (cs/aes256-cbc-dec-init ek iv) "cd2") sc1 0 (len sc1) 1 nil))
+         ;; Exercise 63+1+1 B (need==1, rem==1) streaming SHA-256 & HMAC-SHA256 boundaries.
+         (m65 (pat-seq 65 9 13))
+         (hs1 (ok-s256 (cs/sha256-stream-update (cs/sha256-stream-init) (sub m65 0 63)) "h63"))
+         (hs2 (ok-s256 (cs/sha256-stream-update hs1 (sub m65 63 65)) "h65"))
+         (ms1 (ok-hmac (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init mk) (sub m65 0 63)) "m63"))
+         (ms2 (ok-hmac (cs/hmac-sha256-stream-update ms1 (sub m65 63 65)) "m65")))
+    (->> tl
+      (ckb "pkcs7-unpad-ct 1-byte non-interned" (and (equal u1 "X") (equal u2 "X") (not (eq u1 u2))))
+      (ckb "cbc-decrypt-pkcs7 1-byte non-interned" (and (equal pt1 "X") (equal pt2 "X") (not (eq pt1 pt2))))
+      (ckb "etm-open 1-byte non-interned" (and (equal o1 "Y") (equal o2 "Y") (not (eq o1 o2))))
+      (ckb "stream-dec 1-byte non-interned" (and (equal sd1 "Z") (equal sd2 "Z") (not (eq sd1 sd2))))
+      (ckb "sha256-stream 63+2 need==1/rem==1 parity" (equal (cs/sha256-stream-final hs2) (sha256 m65)))
+      (ckb "hmac-stream 63+2 need==1/rem==1 parity" (equal (cs/hmac-sha256-stream-final ms2) (hmac-sha256 mk m65))))))
+
+;; Run all PKCS#7 tests.
+(def- t-pkcs7 ((tl Tally)) -> Tally
+  (->> tl
+    (t-pkcs7-lens 0)
+    (t-pkcs7-bad-vals 0)
+    (t-pkcs7-matrix 1)
+    (ckb "pkcs7 empty rejected" (and (fx= (cs/pkcs7-pad-len-ct "") -1) (res/err-p (cs/pkcs7-unpad-ct ""))))
+    (ckb "pkcs7 len 15 rejected" (res/err-p (cs/pkcs7-unpad-ct (rep-byte 15 1))))
+    (ckb "pkcs7 len 17 rejected" (res/err-p (cs/pkcs7-unpad-ct (rep-byte 17 1))))
+    (ckb "pkcs7 len 31 rejected" (res/err-p (cs/pkcs7-unpad-ct (rep-byte 31 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. NIST SP 800-38A F.2.5 / F.2.6 AES-256-CBC KATs & length sweep
+;; ---------------------------------------------------------------------------
+
+;; Check raw AES-256-CBC round-trip for a list of block counts hitting 16-block ZMM, 4-block, and 1-block paths.
+(def- t-cbc-blk-sweep ((key str) (iv str) (ns (list i64)) (tl Tally)) -> Tally
+  (if (null ns)
+    tl
+    (let* ((nb (car ns))
+           (pt (pat-seq (fx* nb 16) (fx+ 3 nb) 37))
+           (ct (ok-str (cs/aes256-cbc-encrypt-raw key iv pt) "cbc enc"))
+           (rt (ok-str (cs/aes256-cbc-decrypt-raw key iv ct) "cbc dec"))
+           (ok (and (fx= (len ct) (len pt)) (equal rt pt))))
+      (t-cbc-blk-sweep key iv (cdr ns) (ckb (cat "cbc raw blocks=" (str nb)) ok tl)))))
+
+;; Run NIST SP 800-38A F.2.5/F.2.6 KATs, block-count sweep, and negative checks.
+(def- t-cbc-core ((tl Tally)) -> Tally
+  (let* ((key (unhex! "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"))
+         (iv (unhex! "000102030405060708090a0b0c0d0e0f"))
+         (pt (unhex! (cat "6bc1bee22e409f96e93d7e117393172a"
+                          "ae2d8a571e03ac9c9eb76fac45af8e51"
+                          "30c81c46a35ce411e5fbc1191a0a52ef"
+                          "f69f2445df4f9b17ad2b417be66c3710")))
+         (exp-ct (unhex! (cat "f58c4c04d6e5f1ba779eabfb5f7bfbd6"
+                              "9cfc4e967edb808d679f777bc6702c7d"
+                              "39f23369a9d9bacfa530e26304231461"
+                              "b2eb05e2c39be9fcda6c19078c6a9d1b")))
+         (got-ct (ok-str (cs/aes256-cbc-encrypt-raw key iv pt) "nist enc"))
+         (got-pt (ok-str (cs/aes256-cbc-decrypt-raw key iv exp-ct) "nist dec"))
+         (k2 (pat-seq 32 11 13))
+         (iv2 (pat-seq 16 22 17)))
+    (->> tl
+      (ckb "NIST SP 800-38A F.2.5 CBC-AES256 enc" (equal got-ct exp-ct))
+      (ckb "NIST SP 800-38A F.2.6 CBC-AES256 dec" (equal got-pt pt))
+      (t-cbc-blk-sweep k2 iv2 (list 0 1 2 3 4 5 15 16 17 31 32 33 37 64 129))
+      (ckb "raw enc rejects 16 B key" (res/err-p (cs/aes256-cbc-encrypt-raw (pat-seq 16 1 1) iv pt)))
+      (ckb "raw enc rejects 12 B iv" (res/err-p (cs/aes256-cbc-encrypt-raw key (pat-seq 12 1 1) pt)))
+      (ckb "raw enc rejects 15 B data" (res/err-p (cs/aes256-cbc-encrypt-raw key iv (pat-seq 15 1 1))))
+      (ckb "raw dec rejects 31 B key" (res/err-p (cs/aes256-cbc-decrypt-raw (pat-seq 31 1 1) iv exp-ct)))
+      (ckb "raw dec rejects 15 B iv" (res/err-p (cs/aes256-cbc-decrypt-raw key (pat-seq 15 1 1) exp-ct)))
+      (ckb "raw dec rejects 17 B data" (res/err-p (cs/aes256-cbc-decrypt-raw key iv (pat-seq 17 1 1))))
+      (ckb "pkcs7 dec rejects empty" (res/err-p (cs/aes256-cbc-decrypt-pkcs7 key iv "")))
+      (ckb "pkcs7 dec rejects 15 B" (res/err-p (cs/aes256-cbc-decrypt-pkcs7 key iv (pat-seq 15 1 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Encrypt-then-MAC (AES-256-CBC + PKCS#7 + HMAC-SHA256)
+;; ---------------------------------------------------------------------------
+
+;; Sweep EtM seal/open round-trips over representative plaintext lengths.
+(def- t-etm-lens ((ek str) (mk str) (iv str) (lens (list i64)) (tl Tally)) -> Tally
+  (if (null lens)
+    tl
+    (let* ((n (car lens))
+           (pt (pat-seq n 41 19))
+           (ad (pat-seq (fxand n 63) 9 5))
+           (sealed (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv ad pt) "etm seal"))
+           (opened (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv ad sealed) "etm open")))
+      (t-etm-lens ek mk iv (cdr lens) (ckb (cat "etm rt len=" (str n)) (equal opened pt) tl)))))
+
+;; Run Encrypt-then-MAC functional, tamper, boundary-confusion, and padding-oracle checks.
+(def- t-etm ((tl Tally)) -> Tally
+  (let* ((ek (pat-seq 32 10 3))
+         (mk (pat-seq 32 20 5))
+         (iv (pat-seq 16 30 7))
+         (ad "header-v1")
+         (pt "authenticated cbc message")
+         (sealed (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv ad pt) "etm s0"))
+         ;; Verify AD length prefix prevents (ad="ab", iv=X) vs (ad="a", iv="b"||X[0..15]) confusion.
+         (iv-a (cat "a" (pat-seq 15 99 1)))
+         (iv-b (cat "b" (sub iv-a 0 15)))
+         (s-ab (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv-a "ab" pt) "etm ab"))
+         (r-ct-flip (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (flip sealed 0 1)))
+         (r-last-flip (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (flip sealed (fx- (len sealed) 33) 1)))
+         (r-tag-flip (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (flip sealed (fx- (len sealed) 1) 1)))
+         (r-wrong-ek (cs/aes256-cbc-hmac-sha256-open (flip ek 0 1) mk iv ad sealed))
+         (err-last (match r-last-flip ((res/Err e) e) ((res/Ok _v) "")))
+         (err-tag (match r-tag-flip ((res/Err e) e) ((res/Ok _v) "")))
+         (err-wrong-ek (match r-wrong-ek ((res/Err e) e) ((res/Ok _v) ""))))
+    (->> tl
+      (t-etm-lens ek mk iv (list 0 1 15 16 17 31 32 63 64 255 256 513))
+      (ckb "etm flip ct byte 0 rejected" (res/err-p r-ct-flip))
+      (ckb "etm flip pad block rejected" (res/err-p r-last-flip))
+      (ckb "etm flip tag rejected" (res/err-p r-tag-flip))
+      (ckb "etm uniform auth error (no padding oracle)" (and (equal err-last err-tag) (not (equal err-last ""))))
+      (ckb "etm wrong enc-key uniform auth error (no post-MAC padding split)"
+           (and (equal err-wrong-ek err-tag) (equal err-wrong-ek "crypto_stream: authentication failed")))
+      (ckb "etm wrong AD rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv "header-v2" sealed)))
+      (ckb "etm wrong IV rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk (flip iv 0 1) ad sealed)))
+      (ckb "etm AD/IV boundary confusion rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv-b "a" s-ab)))
+      (ckb "etm wrong enc-key rejected" (res/err-p r-wrong-ek))
+      (ckb "etm wrong mac-key rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek (flip mk 0 1) iv ad sealed)))
+      (ckb "etm truncated <48 B rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (sub sealed 0 47))))
+      (ckb "etm non-block-aligned rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-open ek mk iv ad (cat sealed "x"))))
+      (ckb "etm bad enc-key len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal (pat-seq 16 1 1) mk iv ad pt)))
+      (ckb "etm bad mac-key len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek (pat-seq 16 1 1) iv ad pt)))
+      (ckb "etm bad iv len rejected" (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek mk (pat-seq 12 1 1) ad pt))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. O(1)-RAM Streaming SHA-256 & HMAC-SHA256
+;; ---------------------------------------------------------------------------
+
+;; Stream data into Sha256Stream in step-byte chunks (interleaving empty chunks).
+(def- feed-s256 ((st cs/Sha256Stream) (data str) (pos i64) (n i64) (step i64)) -> cs/Sha256Stream
+  (if (fx>= pos n)
+    st
+    (let* ((end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
+           (s1 (ok-s256 (cs/sha256-stream-update st "") "s256 empty"))
+           (s2 (ok-s256 (cs/sha256-stream-update s1 (sub data pos end)) "s256 upd")))
+      (feed-s256 s2 data end n step))))
+
+;; Stream data into HmacSha256Stream in step-byte chunks (interleaving empty chunks).
+(def- feed-hmac ((st cs/HmacSha256Stream) (data str) (pos i64) (n i64) (step i64)) -> cs/HmacSha256Stream
+  (if (fx>= pos n)
+    st
+    (let* ((end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
+           (s1 (ok-hmac (cs/hmac-sha256-stream-update st "") "hmac empty"))
+           (s2 (ok-hmac (cs/hmac-sha256-stream-update s1 (sub data pos end)) "hmac upd")))
+      (feed-hmac s2 data end n step))))
+
+;; Feed k copies of chunk into Sha256Stream (for 1,000,000x 'a' and 4 MiB O(1)-RAM checks).
+(def- feed-s256-rep ((st cs/Sha256Stream) (chunk str) (k i64)) -> cs/Sha256Stream
+  (if (fx<= k 0) st (feed-s256-rep (ok-s256 (cs/sha256-stream-update st chunk) "s256 rep") chunk (fx- k 1))))
+
+;; Feed k copies of chunk into HmacSha256Stream.
+(def- feed-hmac-rep ((st cs/HmacSha256Stream) (chunk str) (k i64)) -> cs/HmacSha256Stream
+  (if (fx<= k 0) st (feed-hmac-rep (ok-hmac (cs/hmac-sha256-stream-update st chunk) "hmac rep") chunk (fx- k 1))))
+
+;; Sweep streaming SHA-256 and HMAC-SHA256 across chunk sizes.
+(def- t-hash-chunks ((msg str) (key str) (want-h str) (want-m str) (steps (list i64)) (tl Tally)) -> Tally
+  (if (null steps)
+    tl
+    (let* ((st (car steps))
+           (hs (feed-s256 (cs/sha256-stream-init) msg 0 (len msg) st))
+           (ms (feed-hmac (cs/hmac-sha256-stream-init key) msg 0 (len msg) st)))
+      (t-hash-chunks msg key want-h want-m (cdr steps)
+        (->> tl
+          (ckb (cat "s256 stream step=" (str st))
+               (and (equal (cs/sha256-stream-final hs) want-h) (fx= (cs/sha256stream-total-bytes hs) (len msg))))
+          (ckb (cat "hmac stream step=" (str st))
+               (and (equal (cs/hmac-sha256-stream-final ms) want-m) (fx= (cs/hmacsha256stream-total-bytes ms) (len msg)))))))))
+
+;; Run FIPS 180-4 SHA-256 KATs, RFC 4231 HMAC-SHA256 Cases 1..7, chunk splits, and checkpoint immutability.
+(def- t-stream-hash ((tl Tally)) -> Tally
+  (let* ((s-empty (cs/sha256-stream-final (cs/sha256-stream-init)))
+         (s-abc (cs/sha256-stream-final (feed-s256 (cs/sha256-stream-init) "abc" 0 3 1)))
+         (m-2blk "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+         (s-2blk (cs/sha256-stream-final (feed-s256 (cs/sha256-stream-init) m-2blk 0 (len m-2blk) 7)))
+         ;; FIPS 180-4 1,000,000 x 'a' streamed in 1000 x 1000 B chunks (O(1) RAM!).
+         (s-1m (cs/sha256-stream-final (feed-s256-rep (cs/sha256-stream-init) (rep-byte 1000 97) 1000)))
+         ;; Checkpoint immutability: finalizing s-mid must not alter further updates.
+         (s-mid (ok-s256 (cs/sha256-stream-update (cs/sha256-stream-init) "hello ") "s-mid"))
+         (d-mid (cs/sha256-stream-final s-mid))
+         (d-full (cs/sha256-stream-final (ok-s256 (cs/sha256-stream-update s-mid "world") "s-full")))
+         ;; RFC 4231 Case 1 (20 B key), Case 2 ("Jefe"), Case 6 (131 B key > 64 B), Case 7 (131 B key + 152 B msg).
+         (h-c1 (cs/hmac-sha256-stream-final
+                 (feed-hmac (cs/hmac-sha256-stream-init (rep-byte 20 11)) "Hi There" 0 8 3)))
+         (h-c2 (cs/hmac-sha256-stream-final
+                 (feed-hmac (cs/hmac-sha256-stream-init "Jefe") "what do ya want for nothing?" 0 28 5)))
+         (h-c6 (cs/hmac-sha256-stream-final
+                 (feed-hmac (cs/hmac-sha256-stream-init (rep-byte 131 170))
+                            "Test Using Larger Than Block-Size Key - Hash Key First" 0 54 11)))
+         (m-c7 (cat "This is a test using a larger than block-size key and a larger "
+                    "than block-size data. The key needs to be hashed before being used by the HMAC algorithm."))
+         (h-c7 (cs/hmac-sha256-stream-final
+                 (feed-hmac (cs/hmac-sha256-stream-init (rep-byte 131 170)) m-c7 0 (len m-c7) 17)))
+         ;; Arbitrary message & key swept over chunk steps 1, 7, 15, 16, 17, 63, 64, 65, 128, 257.
+         (big-m (pat-seq 1037 13 23))
+         (big-k (pat-seq 97 7 11)))
+    (->> tl
+      (ckb "FIPS 180-4 empty" (equal (c/hex-encode s-empty)
+                                     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+      (ckb "FIPS 180-4 abc" (equal (c/hex-encode s-abc)
+                                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+      (ckb "FIPS 180-4 2-blk" (equal (c/hex-encode s-2blk)
+                                     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+      (ckb "FIPS 180-4 1M 'a'" (equal (c/hex-encode s-1m)
+                                      "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))
+      (ckb "Sha256Stream checkpoint immutable" (and (equal d-mid (sha256 "hello ")) (equal d-full (sha256 "hello world"))))
+      (ckb "RFC 4231 Case 1" (equal (c/hex-encode h-c1)
+                                    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"))
+      (ckb "RFC 4231 Case 2" (equal (c/hex-encode h-c2)
+                                    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+      (ckb "RFC 4231 Case 6 (131 B key)" (equal (c/hex-encode h-c6)
+                                                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+      (ckb "RFC 4231 Case 7 (131 B key+152 B msg)"
+           (equal (c/hex-encode h-c7) "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"))
+      (ckb "HMAC empty key parity"
+           (equal (cs/hmac-sha256-stream-final (ok-hmac (cs/hmac-sha256-stream-update (cs/hmac-sha256-stream-init "") "abc") "ek"))
+                  (hmac-sha256 "" "abc")))
+      (t-hash-chunks big-m big-k (sha256 big-m) (hmac-sha256 big-k big-m) (list 1 7 15 16 17 63 64 65 128 257)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. O(1)-RAM Streaming AES-256-CBC (enc + dec + 4 MiB O(1)-RAM proof)
+;; ---------------------------------------------------------------------------
+
+;; Stream encrypt data in step-byte chunks (interleaving empty chunks).
+(def- stream-enc-l ((st cs/Aes256CbcEncStream) (data str) (pos i64) (n i64) (step i64) (acc (list str))) -> str
+  (if (fx>= pos n)
+    (let ((fin (ok-ces (cs/aes256-cbc-enc-final st) "ce fin")))
+      (bytes-concat (reverse (cons (cdr fin) acc))))
+    (let* ((end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
+           (s0 (ok-ces (cs/aes256-cbc-enc-update st "") "ce empty"))
+           (s1 (ok-ces (cs/aes256-cbc-enc-update (car s0) (sub data pos end)) "ce upd")))
+      (stream-enc-l (car s1) data end n step (cons (cdr s1) acc)))))
+
+;; Stream decrypt data in step-byte chunks (interleaving empty chunks).
+(def- stream-dec-l ((st cs/Aes256CbcDecStream) (data str) (pos i64) (n i64) (step i64) (acc (list str))) -> str
+  (if (fx>= pos n)
+    (let ((fin (ok-cds (cs/aes256-cbc-dec-final st) "cd fin")))
+      (bytes-concat (reverse (cons (cdr fin) acc))))
+    (let* ((end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
+           (s0 (ok-cds (cs/aes256-cbc-dec-update st "") "cd empty"))
+           (s1 (ok-cds (cs/aes256-cbc-dec-update (car s0) (sub data pos end)) "cd upd")))
+      (stream-dec-l (car s1) data end n step (cons (cdr s1) acc)))))
+
+;; Sweep streaming CBC enc & dec over chunk sizes against one-shot AES-256-CBC PKCS#7.
+(def- t-cbc-stream-steps ((k str) (iv str) (pt str) (want-ct str) (steps (list i64)) (tl Tally)) -> Tally
+  (if (null steps)
+    tl
+    (let* ((s (car steps))
+           (ct (stream-enc-l (ok-ce (cs/aes256-cbc-enc-init k iv) "ce i") pt 0 (len pt) s nil))
+           (rt (stream-dec-l (ok-cd (cs/aes256-cbc-dec-init k iv) "cd i") ct 0 (len ct) s nil)))
+      (t-cbc-stream-steps k iv pt want-ct (cdr steps)
+        (ckb (cat "cbc stream len=" (str (len pt)) " step=" (str s))
+             (and (equal ct want-ct) (equal rt pt)) tl)))))
+
+;; Sweep streaming CBC over edge plaintext lengths.
+(def- t-cbc-stream-lens ((k str) (iv str) (lens (list i64)) (tl Tally)) -> Tally
+  (if (null lens)
+    tl
+    (let* ((n (car lens))
+           (pt (pat-seq n (fx+ 5 n) 43))
+           (want (ok-str (cs/aes256-cbc-encrypt-pkcs7 k iv pt) "oneshot")))
+      (t-cbc-stream-lens k iv (cdr lens)
+        (t-cbc-stream-steps k iv pt want (list 1 3 15 16 17 31 32 33 64 256 1024) tl)))))
+
+;; Stream k x 16 KiB chunks through enc -> dec -> sha256 + hmac-sha256 in O(1) RAM (no full-stream buffer).
+(def- o1-mem-loop ((k i64) (blk str) (ce cs/Aes256CbcEncStream) (cd cs/Aes256CbcDecStream)
+                   (h-in cs/Sha256Stream) (h-out cs/Sha256Stream) (hm-ct cs/HmacSha256Stream))
+  -> (pair (pair str str) (pair str str))
+  (if (fx<= k 0)
+    (let* ((fe (ok-ces (cs/aes256-cbc-enc-final ce) "o1 fe"))
+           (hm1 (ok-hmac (cs/hmac-sha256-stream-update hm-ct (cdr fe)) "o1 hm-f"))
+           (ud (ok-cds (cs/aes256-cbc-dec-update cd (cdr fe)) "o1 ud-f"))
+           (fd (ok-cds (cs/aes256-cbc-dec-final (car ud)) "o1 fd"))
+           (ho1 (ok-s256 (cs/sha256-stream-update h-out (cdr ud)) "o1 ho1"))
+           (ho2 (ok-s256 (cs/sha256-stream-update ho1 (cdr fd)) "o1 ho2")))
+      (cons (cons (cs/sha256-stream-final h-in) (cs/sha256-stream-final ho2))
+            (cons (cs/hmac-sha256-stream-final hm1) (cdr fe))))
+    (let* ((hi1 (ok-s256 (cs/sha256-stream-update h-in blk) "o1 hi"))
+           (ue (ok-ces (cs/aes256-cbc-enc-update ce blk) "o1 ue"))
+           (hm1 (ok-hmac (cs/hmac-sha256-stream-update hm-ct (cdr ue)) "o1 hm"))
+           (ud (ok-cds (cs/aes256-cbc-dec-update cd (cdr ue)) "o1 ud"))
+           (ho1 (ok-s256 (cs/sha256-stream-update h-out (cdr ud)) "o1 ho")))
+      (o1-mem-loop (fx- k 1) blk (car ue) (car ud) hi1 ho1 hm1))))
+
+;; Run all streaming CBC tests, negative state-machine tests, and 4 MiB O(1)-RAM test.
+(def- t-stream-cbc ((tl Tally)) -> Tally
+  (let* ((k (pat-seq 32 71 13))
+         (iv (pat-seq 16 83 17))
+         (ce0 (ok-ce (cs/aes256-cbc-enc-init k iv) "neg ce0"))
+         (fe0 (ok-ces (cs/aes256-cbc-enc-final ce0) "neg fe0"))
+         (cd0 (ok-cd (cs/aes256-cbc-dec-init k iv) "neg cd0"))
+         (cd-15 (car (ok-cds (cs/aes256-cbc-dec-update cd0 (pat-seq 15 1 1)) "neg cd15")))
+         (cd-17 (car (ok-cds (cs/aes256-cbc-dec-update cd0 (pat-seq 17 1 1)) "neg cd17")))
+         (cd-31 (car (ok-cds (cs/aes256-cbc-dec-update cd0 (pat-seq 31 1 1)) "neg cd31")))
+         (bad-ct (flip (cdr fe0) 0 1))
+         (cd-bad (car (ok-cds (cs/aes256-cbc-dec-update cd0 bad-ct) "neg cdbad")))
+         (cd-ok (car (ok-cds (cs/aes256-cbc-dec-update cd0 (cdr fe0)) "neg cdok")))
+         (fd-ok (ok-cds (cs/aes256-cbc-dec-final cd-ok) "neg fdok"))
+         ;; 4 MiB (256 x 16 KiB) streamed end-to-end without buffering the full 4 MiB!
+         (blk16k (pat-seq 16384 53 19))
+         (o1 (o1-mem-loop 256 blk16k (ok-ce (cs/aes256-cbc-enc-init k iv) "o1 ce")
+               (ok-cd (cs/aes256-cbc-dec-init k iv) "o1 cd")
+               (cs/sha256-stream-init) (cs/sha256-stream-init) (cs/hmac-sha256-stream-init k))))
+    (->> tl
+      (t-cbc-stream-lens k iv (list 0 1 15 16 17 31 32 47 48 255 256 272 1000))
+      (ckb "enc-init rejects bad key" (res/err-p (cs/aes256-cbc-enc-init (pat-seq 16 1 1) iv)))
+      (ckb "enc-init rejects bad iv" (res/err-p (cs/aes256-cbc-enc-init k (pat-seq 12 1 1))))
+      (ckb "dec-init rejects bad key" (res/err-p (cs/aes256-cbc-dec-init (pat-seq 31 1 1) iv)))
+      (ckb "dec-init rejects bad iv" (res/err-p (cs/aes256-cbc-dec-init k (pat-seq 15 1 1))))
+      (ckb "enc done flag set" (cs/aes256cbcencstream-done (car fe0)))
+      (ckb "enc post-final update rejected" (res/err-p (cs/aes256-cbc-enc-update (car fe0) "a")))
+      (ckb "enc post-final final rejected" (res/err-p (cs/aes256-cbc-enc-final (car fe0))))
+      (ckb "dec empty final rejected" (res/err-p (cs/aes256-cbc-dec-final cd0)))
+      (ckb "dec 15 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-15)))
+      (ckb "dec 17 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-17)))
+      (ckb "dec 31 B final rejected" (res/err-p (cs/aes256-cbc-dec-final cd-31)))
+      (ckb "dec bad PKCS#7 pad rejected" (res/err-p (cs/aes256-cbc-dec-final cd-bad)))
+      (ckb "dec done flag set" (cs/aes256cbcdecstream-done (car fd-ok)))
+      (ckb "dec post-final update rejected" (res/err-p (cs/aes256-cbc-dec-update (car fd-ok) (pat-seq 16 1 1))))
+      (ckb "dec post-final final rejected" (res/err-p (cs/aes256-cbc-dec-final (car fd-ok))))
+      (ckb "4 MiB O(1)-RAM stream sha256(in)==sha256(dec(enc(in)))"
+           (and (equal (car (car o1)) (cdr (car o1))) (fx= (len (car (cdr o1))) 32))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. RPC driver for live OpenSSL 3.5.9 differential oracle
+;; ---------------------------------------------------------------------------
+
+;; Split s on ASCII '|' into a list of strings.
+(def- split-pipe ((s str) (pos i64) (start i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= pos n) (reverse (cons (sub s start n) acc)))
+    ((fx= (byte s pos) 124) (split-pipe s (fx+ pos 1) (fx+ pos 1) n (cons (sub s start pos) acc)))
+    (t (split-pipe s (fx+ pos 1) start n acc))))
+
+;; Extract nth string from list xs.
+(def- nth-s ((xs (list str)) (i i64)) -> str
+  (if (fx= i 0) (car xs) (nth-s (cdr xs) (fx- i 1))))
+
+;; Parse decimal non-negative integer string.
+(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Execute one differential RPC test case:
+;; req = "ek_hex|mk_hex|iv_hex|ad_hex|pt_hex|step1|step2|hmk_hex"
+;; returns "cbc_pkcs7_hex|etm_hex|sha256_stream_hex|hmac_stream_hex|cbc_stream_hex|cbc_dec_ok"
+(def rpc ((req str)) -> str
+  (let* ((f (split-pipe req 0 0 (len req) nil))
+         (ek (unhex! (nth-s f 0)))
+         (mk (unhex! (nth-s f 1)))
+         (iv (unhex! (nth-s f 2)))
+         (ad (unhex! (nth-s f 3)))
+         (pt (unhex! (nth-s f 4)))
+         (s1 (parse-dec (nth-s f 5) 0 (len (nth-s f 5)) 0))
+         (s2 (parse-dec (nth-s f 6) 0 (len (nth-s f 6)) 0))
+         (hmk (if (fx>= (len f) 8) (unhex! (nth-s f 7)) mk))
+         (ct-p7 (ok-str (cs/aes256-cbc-encrypt-pkcs7 ek iv pt) "rpc p7"))
+         (rt-p7 (ok-str (cs/aes256-cbc-decrypt-pkcs7 ek iv ct-p7) "rpc p7 dec"))
+         (etm (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv ad pt) "rpc etm"))
+         (rt-etm (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv ad etm) "rpc etm dec"))
+         (h-st (cs/sha256-stream-final (feed-s256 (cs/sha256-stream-init) pt 0 (len pt) s1)))
+         (m-st (cs/hmac-sha256-stream-final (feed-hmac (cs/hmac-sha256-stream-init hmk) pt 0 (len pt) s1)))
+         (c-st (stream-enc-l (ok-ce (cs/aes256-cbc-enc-init ek iv) "rpc ce") pt 0 (len pt) s1 nil))
+         (d-st (stream-dec-l (ok-cd (cs/aes256-cbc-dec-init ek iv) "rpc cd") c-st 0 (len c-st) s2 nil))
+         (ok (if (and (equal rt-p7 pt) (equal rt-etm pt) (equal d-st pt)) "1" "0")))
+    (cat (c/hex-encode ct-p7) "|" (c/hex-encode etm) "|"
+         (c/hex-encode h-st) "|" (c/hex-encode m-st) "|"
+         (c/hex-encode c-st) "|" ok)))
+
+;; Push k copies of s into sb in O(k * len(s)) via !strbuf (supports up to 256 MiB).
+(def- push-rep-str ((sb !strbuf) (s str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Helper: check exact 256 MiB-1 / 256 MiB PKCS#7 pad & unpad round-trip in its own frame so GC reclaims buffers.
+(def- ck-256m-pkcs7 ((m256 str)) -> bool
+  (let* ((m256m1 (sub m256 0 268435455))
+         (p-ok (ok-str (cs/pkcs7-pad m256m1) "pad-256m-1"))
+         (u-ok (ok-str (cs/pkcs7-unpad-ct p-ok) "unpad-256m"))
+         (p-err (res/err-p (cs/pkcs7-pad m256))))
+    (and (fx= (len p-ok) 268435456)
+         (fx= (len u-ok) 268435455)
+         (fx= (byte u-ok 0) (byte m256 0))
+         (fx= (byte u-ok 268435454) (byte m256 268435454))
+         p-err)))
+
+;; Helper: check exact 256 MiB raw CBC & 256 MiB-1 PKCS#7 CBC boundary round-trips.
+(def- ck-256m-cbc ((ek str) (iv str) (m256 str)) -> bool
+  (let* ((ct-raw (ok-str (cs/aes256-cbc-encrypt-raw ek iv m256) "raw-enc-256m"))
+         (pt-raw (ok-str (cs/aes256-cbc-decrypt-raw ek iv ct-raw) "raw-dec-256m"))
+         (ct-p7 (ok-str (cs/aes256-cbc-encrypt-pkcs7 ek iv (sub m256 0 268435455)) "p7-enc-256m-1"))
+         (pt-p7 (ok-str (cs/aes256-cbc-decrypt-pkcs7 ek iv ct-p7) "p7-dec-256m")))
+    (and (fx= (len ct-raw) 268435456)
+         (fx= (len pt-raw) 268435456)
+         (fx= (byte pt-raw 268435455) (byte m256 268435455))
+         (fx= (len ct-p7) 268435456)
+         (fx= (len pt-p7) 268435455)
+         (res/err-p (cs/aes256-cbc-encrypt-pkcs7 ek iv m256)))))
+
+;; Helper: check exact 256 MiB-33 EtM seal/open round-trip vs 256 MiB-32 rejection.
+(def- ck-256m-etm ((ek str) (mk str) (iv str) (m256 str)) -> bool
+  (let* ((pt-max (sub m256 0 268435423))
+         (wire (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv "" pt-max) "seal-256m-33"))
+         (back (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv "" wire) "open-256m")))
+    (and (fx= (len wire) 268435456)
+         (fx= (len back) 268435423)
+         (fx= (byte back 0) (byte m256 0))
+         (fx= (byte back 268435422) (byte m256 268435422))
+         (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek mk iv "" (sub m256 0 268435424)))
+         (res/err-p (cs/aes256-cbc-hmac-sha256-seal ek mk iv "" m256)))))
+
+;; Helper: check exact 256 MiB streaming enc-update (15 B buffered) and dec-update (0 B & 16 B hold).
+(def- ck-256m-stream ((ek str) (iv str) (m256 str)) -> bool
+  (let* ((ce0 (ok-ce (cs/aes256-cbc-enc-init ek iv) "ce256-0"))
+         (ce1 (ok-ces (cs/aes256-cbc-enc-update ce0 "0123456789abcde") "ce256-1"))
+         (ce2 (ok-ces (cs/aes256-cbc-enc-update (car ce1) m256) "ce256-2"))
+         (cd0 (ok-cd (cs/aes256-cbc-dec-init ek iv) "cd256-0"))
+         (cd-fresh (ok-cds (cs/aes256-cbc-dec-update cd0 m256) "cd256-fresh"))
+         (cd-h1 (ok-cds (cs/aes256-cbc-dec-update cd0 "0123456789abcdef") "cd256-h1"))
+         (cd-h2 (ok-cds (cs/aes256-cbc-dec-update (car cd-h1) m256) "cd256-h2")))
+    (and (fx= (len (cdr ce2)) 268435456)
+         (fx= (len (cdr cd-fresh)) 268435440)
+         (fx= (len (cdr cd-h2)) 268435456))))
+
+;; Verify 65 MiB (> 64 MiB `cat` cap) seal/open/enc-update/dec-update and exact 256 MiB boundary checks.
+(def test-large-bounds () -> str
+  (let* ((ek (pat-seq 32 31 17))
+         (mk (pat-seq 32 41 19))
+         (iv (pat-seq 16 51 23))
+         (m1 (strbuf-to-str (push-rep-str (strbuf-new 1048576) (pat-seq 1024 7 13) 1024)))
+         (m65 (strbuf-to-str (push-rep-str (strbuf-new 68157440) m1 65)))
+         (h65 (sha256 m65))
+         ;; 1. 65 MiB one-shot Encrypt-then-MAC seal + open (crosses 64 MiB `cat` limit).
+         (sealed65 (ok-str (cs/aes256-cbc-hmac-sha256-seal ek mk iv "big-ad" m65) "seal65"))
+         (opened65 (ok-str (cs/aes256-cbc-hmac-sha256-open ek mk iv "big-ad" sealed65) "open65"))
+         ;; 2. 1 B buffered + 65 MiB chunk through streaming enc-update & dec-update (crosses 64 MiB `cat` limit).
+         (ce0 (ok-ce (cs/aes256-cbc-enc-init ek iv) "ce65-0"))
+         (ce1 (ok-ces (cs/aes256-cbc-enc-update ce0 "A") "ce65-1"))
+         (ce2 (ok-ces (cs/aes256-cbc-enc-update (car ce1) m65) "ce65-2"))
+         (ce3 (ok-ces (cs/aes256-cbc-enc-final (car ce2)) "ce65-3"))
+         (cd0 (ok-cd (cs/aes256-cbc-dec-init ek iv) "cd65-0"))
+         (cd1 (ok-cds (cs/aes256-cbc-dec-update cd0 (sub (cdr ce2) 0 1)) "cd65-1"))
+         (cd2 (ok-cds (cs/aes256-cbc-dec-update (car cd1) (sub (cdr ce2) 1 (len (cdr ce2)))) "cd65-2"))
+         (cd3 (ok-cds (cs/aes256-cbc-dec-update (car cd2) (cdr ce3)) "cd65-3"))
+         (cd4 (ok-cds (cs/aes256-cbc-dec-final (car cd3)) "cd65-4"))
+         (h-in (cs/sha256-stream-final
+                 (ok-s256 (cs/sha256-stream-update
+                            (ok-s256 (cs/sha256-stream-update (cs/sha256-stream-init) "A") "hi1") m65) "hi2")))
+         (h-out (cs/sha256-stream-final
+                  (ok-s256 (cs/sha256-stream-update
+                             (ok-s256 (cs/sha256-stream-update
+                                        (ok-s256 (cs/sha256-stream-update (cs/sha256-stream-init) (cdr cd2)) "ho1")
+                                        (cdr cd3)) "ho2")
+                             (cdr cd4)) "ho3")))
+         ;; 3. Exact 256 MiB inclusive-accept / exclusive-reject boundary checks (never traps).
+         (m256 (strbuf-to-str (push-rep-str (strbuf-new 268435456) m1 256)))
+         (ok-p7 (ck-256m-pkcs7 m256))
+         (ok-cbc (ck-256m-cbc ek iv m256))
+         (ok-etm (ck-256m-etm ek mk iv m256))
+         (ok-st (ck-256m-stream ek iv m256))
+         (tl (->> (make-tally 0 0)
+               (ckb "seal65 len" (fx= (len sealed65) 68157488))
+               (ckb "open65 roundtrip" (and (fx= (len opened65) 68157440) (equal (sha256 opened65) h65)))
+               (ckb "enc-update 1B+65M len" (and (fx= (len (cdr ce2)) 68157440) (fx= (len (cdr ce3)) 16)))
+               (ckb "dec-update 1B+65M roundtrip" (equal h-out h-in))
+               (ckb "256M-1 pad/unpad accept vs 256M pad reject" ok-p7)
+               (ckb "256M raw/pkcs7 CBC accept vs 256M pkcs7 reject" ok-cbc)
+               (ckb "256M-33 EtM seal/open accept vs 256M-32 reject" ok-etm)
+               (ckb "256M stream enc/dec-update exact boundary accept" ok-st))))
+    (if (fx= (tally-fail tl) 0)
+      (cat "LARGE_BOUNDS_OK " (str (tally-pass tl)) " checks")
+      (error (cat "LARGE_BOUNDS_FAIL " (str (tally-fail tl)))))))
+
+;; Run all crypto_stream checks and return the summary marker.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 0) t-pkcs7 t-ct-slice-no-intern t-cbc-core t-etm t-stream-hash t-stream-cbc)))
+    (if (fx= (tally-fail tl) 0)
+      (cat "ALL_TESTS_PASSED " (str (tally-pass tl)) " checks")
+      (error (cat "FAILED " (str (tally-fail tl)))))))
