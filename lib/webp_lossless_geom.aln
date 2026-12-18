@@ -1,0 +1,58 @@
+;;; lib/webp_lossless_geom.aln -- Pure scalar VP8L header, tile, color-cache, palette, and Huffman length geometry (P25).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, zero allocations.
+
+(module webp_lossless_geom
+  (export vp8l-dims-ok? vp8l-subsample-size vp8l-tile-index
+          vp8l-color-cache-bits-ok? vp8l-color-cache-size vp8l-color-cache-hash
+          vp8l-palette-size-ok? vp8l-palette-xbits vp8l-huff-len-ok?)
+
+  ;; True iff 14-bit VP8L minus-1 dimensions produce a valid 1..16384 raster within CodecLimits pixel and byte caps.
+  (def vp8l-dims-ok? ((raw-w i64) (raw-h i64) (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> bool
+    (if (or (fx< raw-w 0) (fx> raw-w 16383)
+            (fx< raw-h 0) (fx> raw-h 16383))
+      nil
+      (let* ((w (fx+ raw-w 1))
+             (h (fx+ raw-h 1))
+             (px (fx* w h)))
+        (and (fx<= w max-w)
+             (fx<= h max-h)
+             (fx<= px max-px)
+             (fx<= (fx* px 4) max-bytes)))))
+
+  ;; Ceil(dim / 2^bits) = ((dim - 1) >> bits) + 1 for positive dim and shift bits in 0..15, else 0.
+  (def vp8l-subsample-size ((dim i64) (bits i64)) -> i64
+    (if (or (fx<= dim 0) (fx< bits 0) (fx> bits 15))
+      0
+      (fx+ (fxshr (fx- dim 1) bits) 1)))
+
+  ;; Flat row-major subsampled tile index (y >> bits) * tw + (x >> bits) for a tile grid of stride tw.
+  (def vp8l-tile-index ((x i64) (y i64) (bits i64) (tw i64)) -> i64
+    (fx+ (fx* (fxshr y bits) tw) (fxshr x bits)))
+
+  ;; True iff a VP8L color-cache bit width lies in the RFC 9649 range 1..11.
+  (def vp8l-color-cache-bits-ok? ((bits i64)) -> bool
+    (and (fx>= bits 1) (fx<= bits 11)))
+
+  ;; VP8L color-cache entry count 2^bits for valid bits in 1..11 (2..2048), else 0.
+  (def vp8l-color-cache-size ((bits i64)) -> i64
+    (if (vp8l-color-cache-bits-ok? bits) (fxshl 1 bits) 0))
+
+  ;; Overflow-free RFC 9649 Section 3.6.2.3 VP8L color-cache hash ((0x1e35a7bd * argb) & 0xFFFFFFFF) >> (32 - bits).
+  (def vp8l-color-cache-hash ((argb i64) (bits i64)) -> i64
+    (if (not (vp8l-color-cache-bits-ok? bits))
+      0
+      (let* ((lo (fx* (fxand argb 65535) 506832829))
+             (hi (fxshl (fxand (fx* (fxand (fxshr argb 16) 65535) 506832829) 65535) 16)))
+        (fxshr (fxand (fx+ lo hi) 4294967295) (fx- 32 bits)))))
+
+  ;; True iff an 8-bit wire palette-size-minus-1 value lies in 0..255 (giving 1..256 palette entries).
+  (def vp8l-palette-size-ok? ((raw-n i64)) -> bool
+    (and (fx>= raw-n 0) (fx<= raw-n 255)))
+
+  ;; Horizontal pixel-bundling shift xbits (0..3) for a VP8L color-indexing palette of n entries (RFC 9649 Section 3.5.4).
+  (def vp8l-palette-xbits ((n i64)) -> i64
+    (cond ((fx<= n 2) 3) ((fx<= n 4) 2) ((fx<= n 16) 1) (t 0)))
+
+  ;; True iff a VP8L canonical Huffman code length lies in the RFC 9649 range 0..15.
+  (def vp8l-huff-len-ok? ((code-len i64)) -> bool
+    (and (fx>= code-len 0) (fx<= code-len 15))))

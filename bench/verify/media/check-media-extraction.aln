@@ -2,11 +2,13 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 97-case negative self-tests (--self-test).
+;;; automated 306-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
 (import media_extraction_ast :as ast)
+(import media_extraction_webp :as webp_ext)
+(import media_extraction_webp_selftest :as webp_st)
 
 ;; Checks structural drift for W2 PNG callers + W5 media callers (Rules 1 and 2).
 (def- check-all-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)
@@ -637,30 +639,30 @@
        (let ((b (byte s 0)))
          (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))))
 
-;; True iff arm is an exhaustive ((res/Err <var>) (res/Err <var>)) forwarding arm (rejects literals, nil/t/nums, drops).
+;; True iff arm is an exhaustive ((res/err <var>) (res/err <var>)) forwarding arm (rejects literals, nil/t/nums, drops).
 (def- err-arm-forwards? ((arm any)) -> bool
   (and (pairp arm) (pairp (car arm)) (fx= (len (car arm)) 2)
-       (equal (car (car arm)) "res/Err")
+       (equal (car (car arm)) "res/err")
        (let ((ev (nth 1 (car arm))))
-         (and (ident-var? ev) (equal (ast/last-elem (cdr arm)) (list "res/Err" ev))))))
+         (and (ident-var? ev) (equal (ast/last-elem (cdr arm)) (list "res/err" ev))))))
 
-;; True iff match expression is an exact 2-arm (match vname ((res/Err e) (res/Err e)) ((res/Ok x) ...)).
+;; True iff match expression is an exact 2-arm (match vname ((res/err e) (res/err e)) ((res/ok x) ...)).
 (def- match-propagates-err? ((e any) (vname str)) -> bool
   (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx= (len (cdr e)) 3)
        (equal (nth 1 e) vname)
        (err-arm-forwards? (nth 2 e))
        (let ((arm1 (nth 3 e)))
-         (and (pairp arm1) (pairp (car arm1)) (equal (car (car arm1)) "res/Ok")))))
+         (and (pairp arm1) (pairp (car arm1)) (equal (car (car arm1)) "res/ok")))))
 
 ;; True iff <else> of (if use-lim ...) computes tot-blks via check-comp-words-sum and guards with prog-pat -> Err.
 (def- parse-sof-core-else-ok? ((e any) (prog-pat any) (prot (list str))) -> bool
   (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx= (len (cdr e)) 3)
        (equal (nth 1 e)
-              (list "if" (list "fx<" "mwb" "0") (list "res/Ok" "0")
+              (list "if" (list "fx<" "mwb" "0") (list "res/ok" "0")
                     (list "check-comp-words-sum" "0" "nf" "prog" "hs" "vs" "mcols" "mrows" "0")))
        (let ((arm0 (nth 2 e)) (arm1 (nth 3 e)))
          (and (err-arm-forwards? arm0)
-              (pairp arm1) (equal (car arm1) (list "res/Ok" "tot-blks"))
+              (pairp arm1) (equal (car arm1) (list "res/ok" "tot-blks"))
               (let ((ok-body (ast/last-elem (cdr arm1))))
                 (and (pairp ok-body) (stringp (car ok-body)) (equal (car ok-body) "if") (fx>= (len (cdr ok-body)) 3)
                      (equal (nth 1 ok-body) prog-pat)
@@ -1042,7 +1044,7 @@
 ;; Runs R1 audit bypass negative self-tests (cases 65..80): sentinel=0, tile top=0, fx*0 discard, BMP h=1 / inverted compressed,
 ;; JPEG mwb=-1 shadow / dead use-lim / discarded progn, LZW/interlace/RLE/source-row bypasses, and 33-binding DAG Big-O check.
 (def- run-self-test-r1-audit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)
-                              (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 !io
+                              (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro)
   (let* (;; 65) GIF read-header sentinel=0 bypass (routing dims-ok through (bytes (if dims-ok ... 0)))
          (gd65 (replace-once gd
                  "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err \"gif: invalid screen or truncated color table\")\n            (let* ((bytes (fx* (fx* w h) 4))"
@@ -1140,7 +1142,7 @@
 
 ;; Runs R1 re-audit negative self-tests (cases 81..94): nested parallel let O(N), polarity inversions, JPEG Ok-0 / g-res
 ;; discard / partial Err match, BMP early uncompressed Ok (inner & outer) / w=1 provenance, and GIF w/h provenance & outer early Ok.
-(def- run-self-test-r1-reaudit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 !io
+(def- run-self-test-r1-reaudit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro)
   (let* (;; 81) 20-deep nested parallel let O(N) liveness check (would take ~100ms under O(2^N); <1ms under O(N))
          (par20 (build-nested-par-let 20))
          (par20-ok (and (ast/live-var-in-expr? par20 "leaf") (not (ast/live-var-in-expr? par20 "missing"))))
@@ -1220,16 +1222,16 @@
 
 ;; Runs final R1 seal negative self-tests (cases 95..97): JPEG outer cond early Ok, non-ident Err binders (5/nil/t),
 ;; and GIF post-w/h early Ok before screen-dims guard.
-(def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 !io
+(def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro)
   (let* (;; 95) JPEG parse-sof-core early Ok clause inserted in enclosing cond before g-res
          (jp95 (replace-once jp "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))"
                              "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))\n             ((and (not use-lim) prog (fx= mwb 0)) (res/Ok st))"))
          (miss95 (check-w13-caller-links jp95 jt mt vp8))
          ;; 96) err-arm-forwards? rejects non-ident literal binders 5, nil, t
-         (lit-rej (and (not (err-arm-forwards? (list (list "res/Err" "5") (list "res/Err" "5"))))
-                       (not (err-arm-forwards? (list (list "res/Err" "nil") (list "res/Err" "nil"))))
-                       (not (err-arm-forwards? (list (list "res/Err" "t") (list "res/Err" "t"))))
-                       (err-arm-forwards? (list (list "res/Err" "e") (list "res/Err" "e")))))
+         (lit-rej (and (not (err-arm-forwards? (list (list "res/err" "5") (list "res/err" "5"))))
+                       (not (err-arm-forwards? (list (list "res/err" "nil") (list "res/err" "nil"))))
+                       (not (err-arm-forwards? (list (list "res/err" "t") (list "res/err" "t"))))
+                       (err-arm-forwards? (list (list "res/err" "e") (list "res/err" "e")))))
          ;; 97) GIF read-header early Ok inserted after w/h are bound but before screen-dims guard
          (gd97 (replace-once gd "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"
                              "(if (fx= n 99) (res/Ok (make-header s n 1 1 0 (i64-vec-make 0 0) (u8-vec-make 0 0) 0 -1 13 0 lim))\n            (if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim) (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))"))
@@ -1240,11 +1242,15 @@
                  (cons (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss95) " 95: JPEG parse-sof-core outer cond early Ok was accepted")
                  (cons lit-rej " 96: err-arm-forwards? accepted non-ident literal binder (5/nil/t)")
                  (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss97) " 97: GIF read-header post-w/h early Ok before dims guard was accepted")))))
-    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=97") 0) rc)))
+    (if (fx= rc 0)
+      (webp_st/run-self-test-webp-p24-p25
+        (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
+        (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
+      rc)))
 
 ;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64), then R1 audit tests (cases 65..80).
 (def- run-self-test-gif-bmp ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)
-                             (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 !io
+                             (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro)
   (let* (;; 59) Bypassed gg/gif-rect-in-screen? in parse-image
          (gd59 (replace-once gd "(not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))" "nil"))
          (miss59 (check-gif-bmp-caller-links gl gd59 br bd))
@@ -1442,7 +1448,12 @@
                                                                   (read-file "lib/gif_decode.aln")
                                                                   (read-file "lib/bmp_rle.aln")
                                                                   (read-file "lib/bmp_decode.aln"))
-                                                                (check-decode-import-closure (decode-only-roots) "" "" nil)))))))
+                                                                (append (webp_ext/check-webp-p24-p25-caller-links
+                                                                          (read-file "lib/webp.aln")
+                                                                          (read-file "lib/webp_pixels.aln")
+                                                                          (read-file "lib/webp_transform.aln")
+                                                                          (read-file "lib/webp_huffman.aln"))
+                                                                        (check-decode-import-closure (decode-only-roots) "" "" nil))))))))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1596,8 +1607,12 @@
                                             (check-gif-bmp-caller-links
                                               (read-file "lib/gif_lzw.aln") (read-file "lib/gif_decode.aln")
                                               (read-file "lib/bmp_rle.aln") (read-file "lib/bmp_decode.aln"))
-                                            (check-decode-import-closure (decode-only-roots) "" "" nil))))))))
+                                            (append
+                                              (webp_ext/check-webp-p24-p25-caller-links
+                                                (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
+                                                (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
+                                              (check-decode-import-closure (decode-only-roots) "" "" nil)))))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=104") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=128") 0)))))))))))
