@@ -56,7 +56,7 @@
 (def- check-fn ((air str) (name str) (stores i64) (nan bool)) -> i64 !io
   (let* ((ft (func-text air name))
          (vs (count-of ft "(v.store " 0 0))
-         (sel (count-of ft "lv-avx2" 0 0))
+         (sel (fx+ (count-of ft "lv-avx2" 0 0) (count-of ft "lv-avx512" 0 0)))
          (nn (count-of ft "(l.fcmp (sym oeq) " 0 0)))
     (report (and (fx> (len ft) 0) (fx= vs (fx* stores (fx+ 1 sel))) (or (not nan) (fx> nn 0)))
             (cat "ir: " (cat name (cat " stores " (cat (str stores) (if nan " vectors, NaN-tested broadcast" " vectors")))))
