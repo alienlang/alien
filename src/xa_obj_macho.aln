@@ -279,7 +279,7 @@
     (t (xa-macho-sort-span-runs (xa-macho-merge-span-runs runs nil)))))
 
 ;; Sort (lo . hi) span pairs in ascending order of lo.
-(def xa-macho-sort-spans-asc (xs)
+(def- xa-macho-sort-spans-asc (xs)
   (xa-macho-sort-span-runs (xa-macho-wrap-runs xs nil)))
 
 ;; Read a little-endian unsigned 32-bit word from flat byte string s at offset off.
@@ -436,7 +436,7 @@
     (cons spans max-hi)))
 
 ;; Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets.
-(def xa-macho-sweep-roots (cands spans max-hi roots-acc)
+(def- xa-macho-sweep-roots (cands spans max-hi roots-acc)
   (if (null cands)
     (reverse roots-acc)
     (let* ((c (car cands))

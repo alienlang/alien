@@ -779,7 +779,7 @@
     (xa-be-x64-store-gpr dst-xloc 0 st8)))
 
 ;; Populate a newly allocated closure's captured environment slots via rt_rem_slot write barriers.
-(def xa-be-x64-emit-fill-clo-env (envs idx fr st)
+(def- xa-be-x64-emit-fill-clo-env (envs idx fr st)
   (if (null envs)
     st
     (let ((clo-off (xa-be-x64-stage-slot-off fr 0))
@@ -1701,7 +1701,7 @@
          (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
 
 ;; Default call.rt lowering with inline fast paths enabled.
-(def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
+(def- xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (xa-be-x64-emit-call-rt-opts dsts args loc-map vmap fr valtbl data-map t st))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).
@@ -2290,7 +2290,7 @@
         (t (xa-be-x64-lsr-apply (cdr xs) lbl base iv lim rw-body nil (cons ins acc)))))))
 
 ;; Post-peephole x86-64 MIR pass: convert strided byte-store loops to zero-`lea` pointer-IV form.
-(def- xa-be-x64-lsr-strided-store (ir single-ret-p)
+(def xa-be-x64-lsr-strided-store (ir single-ret-p)
   (if (not (xa-be-x64-lsr-has-cand-p ir nil nil)) ir
     (let* ((lt-m (xa-be-x64-pp-lbl-tails ir (map)))
            (ref-m (xa-be-x64-collect-ref-lbls ir (map)))
@@ -2387,7 +2387,7 @@
 
 ;; Scan `xs` for store-prefix early-return (generalized to sink entry callee-save copies `(1 cs caller)` into `sunk-cs`
 ;; when `caller` is unwritten and added to `forbid`, unlocking frameless multi-exit shrink-wrapping for unboxed params).
-(def- xa-be-x64-sw-sr-find-cs (xs forbid ex ref-m tails seen-st written cs-m sunk left acc)
+(def xa-be-x64-sw-sr-find-cs (xs forbid ex ref-m tails seen-st written cs-m sunk left acc)
   (if (or (null xs) (fx<= left 0)) nil
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
       (cond
@@ -2421,7 +2421,7 @@
 ;; Try to hoist a second clean call-free early-return arm out of `rem1` above `pro`; returns `(list tail cmod)` or nil.
 ;; Supports both direct `rem1` and a leading `(7 L_next)` jump into `tails` (pre-layout CFG), for both branch-to-fast
 ;; (`jcc L_fast; jmp L_slow`) and fallthrough-fast (`jcc L_slow; fast...; ret; L_slow:`).
-(def- xa-be-x64-sw-store-ret2 (rem1 slbl pro forbid cs-m ref-m tails stubs1 cmod)
+(def xa-be-x64-sw-store-ret2 (rem1 slbl pro forbid cs-m ref-m tails stubs1 cmod)
   (let* ((via-j (and (pairp rem1) (fx= (car (car rem1)) 7) (has tails (nth 1 (car rem1)))))
          (scan-xs (if via-j (get tails (nth 1 (car rem1))) rem1))
          (p2 (xa-be-x64-sw2-scan-p2 scan-xs forbid cs-m ref-m 8 nil)))

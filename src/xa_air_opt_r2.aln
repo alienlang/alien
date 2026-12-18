@@ -278,7 +278,7 @@
                                (xa-air-r2us-count-calls blocks 0 nb (str (xa-air-fn-name fn)) 0)))
                   f1 fn)))))))))))
 ;; Correlated-branch jump threading across 0/1-param `(l.eq x K)` join blocks (stops at handlers & `inst-tgts`).
-(def- xa-air-r2jt-facts ((b i64) blocks idom pred-cnt def-m inst-tgts eq-m ne-m (fuel i64))
+(def- xa-air-r2jt-facts ((b i64) (blocks vec) idom pred-cnt def-m inst-tgts eq-m ne-m (fuel i64))
   (if (or (fx<= b 0) (fx<= fuel 0)
           (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "handler")
           (has inst-tgts (str (xa-air-blk-name (vec-ref blocks b)))))
@@ -380,7 +380,7 @@
         (let* ((bi (xa-air-fn-blkidx fn))
                (idom (nth 2 (xa-air-opt-blks-pri blocks bi)))
                (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb bi (map)))
-               (def-m (nth 0 (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map))))
+               (def-m (xa-air-r4d3-all-defs blocks 0 nb (map)))
                (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                (r (xa-air-r2jt-scan fn blocks 0 nb bi idom pred-cnt def-m inst-tgts nil nil)))
           (if (not (cdr r)) fn

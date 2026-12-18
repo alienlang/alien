@@ -566,7 +566,7 @@
   (case (car ins) ((b b-far ret br brk) t) (else nil)))
 
 ;; Walk backward from `k` (up to `rem` steps) to find the opening `(lbl clbl)` of a pure cold side-block, accumulating `(use . def)`.
-(def- xa-be-a64-cd-scan-back (v k rem u-m d-m)
+(def- xa-be-a64-cd-scan-back ((v vec) k rem u-m d-m)
   (cond
     ((or (fx< k 0) (fx<= rem 0)) nil)
     ((eq (car (vec-ref v k)) 'lbl)
@@ -760,7 +760,7 @@
               (xa-air-sroa-clo-alias-ps (cdr ps) xt drop-m))))))))
 
 ;; Find end index of the maximal barrier-free segment starting at `seg-s`, crossing only unreferenced or cold-diamond labels.
-(def- xa-be-a64-sb-seg-end (v i seg-s n jcnt jsrc lbl-m lin-m)
+(def- xa-be-a64-sb-seg-end ((v vec) i seg-s n jcnt jsrc lbl-m lin-m)
   (cond
     ((fx>= i n) (fx- i 1))
     ((xa-be-a64-sb-barrier-p (vec-ref v i)) (fx- i 1))

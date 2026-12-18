@@ -254,7 +254,7 @@
 ;; Walk back from the probe block W through its subtag guards on `v` (when present) to the block H whose `br` checks
 ;; `sandbox != 2`: every hop is a sole in-edge on a guard's true arm and every false arm reaches FAIL. Returns the
 ;; site `(h w p f v kind guards)` when the skipped blocks are clean, else nil.
-(def- xa-air-pwf-site-h (blocks w p f v kind preds defs uses)
+(def- xa-air-pwf-site-h ((blocks vec) w p f v kind preds defs uses)
   (let* ((fname (xa-air-blk-name (vec-ref blocks f))) (e1 (xa-air-pwf-sole-pred preds w))
          (x (if (and (pairp e1) (fx= (nth 1 e1) 1)) (nth 0 e1) nil))
          (sub-p (and (not (null x)) (xa-air-pwf-guard-p (vec-ref blocks x) fname v 'sub (xa-air-pwf-subtag kind) defs)))
@@ -271,7 +271,7 @@
 ;; Update site whose ownership probe ends block `w`: its last two instructions are `own = rt_w1d_vec_writable(obj)`,
 ;; `c = own != 0` and its `br c P FAIL` reaches the in-place block P (W its sole predecessor) and the cold FAIL block
 ;; that calls the update's FBIP routine on the same container. Returns the site record, else nil.
-(def xa-air-pwf-site (blocks w preds defs uses blkidx)
+(def xa-air-pwf-site ((blocks vec) w preds defs uses blkidx)
   (let* ((blk (vec-ref blocks w))
          (insts (xa-air-blk-insts blk))
          (ni (xa-air-v-ninsts insts))
@@ -949,7 +949,7 @@
            (if (eq fn2 fn1) fn fn2))))))
 
 ;; Apply writable-check elision without assuming any read-only callees.
-(def xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))
+(def- xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))
 
 ;; True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
 (def- xa-air-pwf-entry-loop-p (blocks b nb ename)
@@ -1087,7 +1087,7 @@
              (and (equal rtn "rt_fbip_bytes_from_tvec") (fx= (xa-list-len args) 4))))))
 
 ;; True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
-(def- xa-air-sbf-any-p (blocks b nb i)
+(def- xa-air-sbf-any-p ((blocks vec) b nb i)
   (cond
     ((fx>= b nb) nil)
     ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-any-p blocks (fx+ b 1) nb 0))
@@ -1368,7 +1368,7 @@
 
 ;; Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
 ;; instruction `i`) that fail xa-air-sbf-members-ok-p.
-(def- xa-air-sbf-demote (blocks b nb i sc succ hl dem)
+(def- xa-air-sbf-demote ((blocks vec) b nb i sc succ hl dem)
   (cond
     ((fx>= b nb) dem)
     ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-demote blocks (fx+ b 1) nb 0 sc succ hl dem))
@@ -2163,7 +2163,7 @@
         (xa-air-opt-l-dp-find-step-loop insts (fx- i 1) vn pn)))))
 
 ;; Derives a candidate upper bound for `pn` on backedge `bp -> tid` (from `bp`'s own branch guard or `tid`'s header guard).
-(def- xa-air-opt-l-dp-be-cand-hi (bp tid tname pn k body-set base-srng cmp-m blocks blkidx valtbl)
+(def- xa-air-opt-l-dp-be-cand-hi (bp tid tname pn k body-set base-srng cmp-m (blocks vec) blkidx valtbl)
   (let* ((bblk (vec-ref blocks bp))
          (tm (xa-air-blk-term bblk))
          (top (if (null tm) "" (str (xa-air-term-op tm))))

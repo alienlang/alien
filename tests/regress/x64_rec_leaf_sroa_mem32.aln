@@ -1,0 +1,260 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression for R4 cons-SROA pair-fact match + D3 enum-leaf specialization + TCO back-edge dispatch,
+;; R4 depth-2 recursive leaf-branch peeling + monotonic i32 overflow-check hoisting, R4 threshold
+;; leaf-boundary specialization (`K, K-1, K-2, K-3`) + nogc interprocedural compact frames, and x86-64
+;; `cmp-mi32` (390) / `or32-rm` (391) peephole fusion across negative/high-bit i32 and overflow traps.
+
+;; Build initial pile of `n` disks (`1` on top down to `n` at bottom).
+(def- build-pile ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (build-pile (fx- n 1) (cons n acc))))
+
+;; Pop top disk from pile `from`, push onto pile `to`, and increment move count.
+(def- move-top ((p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (from i64) (to i64) (moves i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (let* ((d (cond ((fx= from 0) (car p0)) ((fx= from 1) (car p1)) (t (car p2))))
+         (q0 (if (fx= from 0) (cdr p0) p0))
+         (q1 (if (fx= from 1) (cdr p1) p1))
+         (q2 (if (fx= from 2) (cdr p2) p2))
+         (r0 (if (fx= to 0) (cons d q0) q0))
+         (r1 (if (fx= to 1) (cons d q1) q1))
+         (r2 (if (fx= to 2) (cons d q2) q2)))
+    (values r0 r1 r2 (fx+ moves 1))))
+
+;; Recursive Towers solver exercising D2/D3 enum-leaf specialization, cons-SROA, and TCO back-edge dispatch.
+(def- move-disks ((disks i64) (from i64) (to i64) (p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (moves i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (if (fx= disks 1)
+    (move-top p0 p1 p2 from to moves)
+    (let ((other (fx- 3 (fx+ from to))))
+      (bind (a0 a1 a2 m1) (move-disks (fx- disks 1) from other p0 p1 p2 moves)
+        (bind (b0 b1 b2 m2) (move-top a0 a1 a2 from to m1)
+          (move-disks (fx- disks 1) other to b0 b1 b2 m2))))))
+
+;; Sum a list of integers to verify exact disk ordering after Towers moves.
+(def- list-hash ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (list-hash (cdr xs) (fx+ (fx* acc 31) (car xs)))))
+
+;; Run Towers for `n` disks from `from` to `to` and return `(moves, hash(target), len(other piles))`.
+(def- test-towers ((n i64) (from i64) (to i64)) -> (list i64)
+  (let* ((init (build-pile n (list)))
+         (p0 (if (fx= from 0) init (list)))
+         (p1 (if (fx= from 1) init (list)))
+         (p2 (if (fx= from 2) init (list))))
+    (bind (r0 r1 r2 m) (move-disks n from to p0 p1 p2 0)
+      (let* ((tgt (cond ((fx= to 0) r0) ((fx= to 1) r1) (t r2)))
+             (rem (fx+ (if (fx= to 0) 0 (len r0)) (fx+ (if (fx= to 1) 0 (len r1)) (if (fx= to 2) 0 (len r2))))))
+        (list m (list-hash tgt 0) rem)))))
+
+;; Swap two elements in unique `!i32-vec`.
+(def- p-swap ((v !i32-vec) (i i64) (j i64)) -> !i32-vec
+  (let* ((tmp (i32-vec-ref v i))
+         ((v1 !i32-vec) (i32-vec-set v i (i32-vec-ref v j))))
+    (i32-vec-set v1 j tmp)))
+
+;; Recursive permutation inner loop for `p-rec`.
+(def- p-loop ((v !i32-vec) (n1 i64) (i i64)) -> !i32-vec
+  (if (fx< i 0)
+    v
+    (let* (((v1 !i32-vec) (p-swap v n1 i))
+           ((v2 !i32-vec) (p-rec v1 n1))
+           ((v3 !i32-vec) (p-swap v2 n1 i)))
+      (p-loop v3 n1 (fx- i 1)))))
+
+;; Recursive permutation counter exercising depth-2 leaf peeling & monotonic i32 overflow-check hoisting.
+(def- p-rec ((v !i32-vec) (n i64)) -> !i32-vec
+  (let* (((v1 !i32-vec) (i32-vec-set v 6 (fx+ (i32-vec-ref v 6) 1))))
+    (if (fx= n 0)
+      v1
+      (let* ((n1 (fx- n 1))
+             ((v2 !i32-vec) (p-rec v1 n1)))
+        (p-loop v2 n1 n1)))))
+
+;; Initialize a 7-element permute vector with sentinel elements `[10..60]` and starting count `c0`.
+(def- mk-pvec ((c0 i64)) -> !i32-vec
+  (let* (((v0 !i32-vec) (i32-vec-make 7 0))
+         ((v1 !i32-vec) (i32-vec-set v0 0 10))
+         ((v2 !i32-vec) (i32-vec-set v1 1 20))
+         ((v3 !i32-vec) (i32-vec-set v2 2 30))
+         ((v4 !i32-vec) (i32-vec-set v3 3 40))
+         ((v5 !i32-vec) (i32-vec-set v4 4 50))
+         ((v6 !i32-vec) (i32-vec-set v5 5 60)))
+    (i32-vec-set v6 6 c0)))
+
+;; Run `p-rec` on depth `n` and verify both count and exact element restoration.
+(def- test-perm ((n i64) (c0 i64)) -> (list i64)
+  (let* (((v !i32-vec) (p-rec (mk-pvec c0) n))
+         (cnt (i32-vec-ref v 6))
+         (ok (if (and (fx= (i32-vec-ref v 0) 10) (fx= (i32-vec-ref v 1) 20)
+                      (fx= (i32-vec-ref v 2) 30) (fx= (i32-vec-ref v 3) 40)
+                      (fx= (i32-vec-ref v 4) 50) (fx= (i32-vec-ref v 5) 60))
+               1 0)))
+    (list cnt ok)))
+
+;; Verify `p-rec` traps cleanly on i32 overflow across both `n=1` and `n=2` peeled fast paths.
+(def- test-perm-ovf ((n i64) (c0 i64)) -> i64 !try
+  (let ((r (xa-try (lambda () (let (((v !i32-vec) (p-rec (mk-pvec c0) n))) (i32-vec-ref v 6))))))
+    (if (eq (at r 0) 'ok) (at r 1) -999)))
+
+;; 8-queens backtracking exercising threshold leaf-boundary specialization, nogc CRF, and `cmp-mi32`/`or32-rm`.
+(def- q-try ((board !i32-vec) (c i64) (r i64)) -> !i32-vec
+  (if (fx>= r 8)
+    board
+    (let* ((d1 (fx+ 8 (fx+ c r)))
+           (d2 (fx+ 31 (fx- c r))))
+      (if (and (fx= (i32-vec-ref board r) 0)
+               (fx= (i32-vec-ref board d1) 0)
+               (fx= (i32-vec-ref board d2) 0))
+        (let* (((b1 !i32-vec) (i32-vec-set board (fx+ 38 c) r))
+               ((b2 !i32-vec) (i32-vec-set b1 r 1))
+               ((b3 !i32-vec) (i32-vec-set b2 d1 1))
+               ((b4 !i32-vec) (i32-vec-set b3 d2 1)))
+          (if (fx>= c 7)
+            (i32-vec-set b4 46 1)
+            (let (((b5 !i32-vec) (q-try b4 (fx+ c 1) 0)))
+              (if (fx= (i32-vec-ref b5 46) 1)
+                b5
+                (let* (((b6 !i32-vec) (i32-vec-set b5 r 0))
+                       ((b7 !i32-vec) (i32-vec-set b6 d1 0))
+                       ((b8 !i32-vec) (i32-vec-set b7 d2 0)))
+                  (q-try b8 c (fx+ r 1)))))))
+        (q-try board c (fx+ r 1))))))
+
+;; Solve 8-queens and return solved flag plus placed column rows `0..7`.
+(def- test-queens () -> (list i64)
+  (let* (((b0 !i32-vec) (i32-vec-make 48 0))
+         ((b !i32-vec) (q-try b0 0 0)))
+    (list (i32-vec-ref b 46)
+          (i32-vec-ref b 38) (i32-vec-ref b 39) (i32-vec-ref b 40) (i32-vec-ref b 41)
+          (i32-vec-ref b 42) (i32-vec-ref b 43) (i32-vec-ref b 44) (i32-vec-ref b 45))))
+
+;; Test `cmp-mi32` and `or32-rm` on signed edge values (`0`, `1`, `-1`, `-2147483648`, `2147483647`).
+(def- test-mem32-edges () -> (list i64)
+  (let* (((v0 !i32-vec) (i32-vec-make 8 0))
+         ((v1 !i32-vec) (i32-vec-set v0 0 0))
+         ((v2 !i32-vec) (i32-vec-set v1 1 1))
+         ((v3 !i32-vec) (i32-vec-set v2 2 -1))
+         ((v4 !i32-vec) (i32-vec-set v3 3 -2147483648))
+         ((v5 !i32-vec) (i32-vec-set v4 4 2147483647))
+         ((v !i32-vec) (i32-vec-set v5 5 0)))
+    (list
+      (if (fx= (i32-vec-ref v 0) 0) 1 0)
+      (if (fx= (i32-vec-ref v 1) 1) 1 0)
+      (if (fx= (i32-vec-ref v 2) 0) 1 0)
+      (if (fx= (i32-vec-ref v 3) 0) 1 0)
+      (if (fx= (i32-vec-ref v 4) 1) 1 0)
+      (if (and (fx= (i32-vec-ref v 0) 0) (fx= (i32-vec-ref v 5) 0)) 1 0)
+      (if (and (fx= (i32-vec-ref v 0) 0) (fx= (i32-vec-ref v 2) 0)) 1 0)
+      (if (and (fx= (i32-vec-ref v 0) 0) (fx= (i32-vec-ref v 3) 0)) 1 0)
+      (if (and (fx= (i32-vec-ref v 4) 0) (fx= (i32-vec-ref v 5) 0)) 1 0))))
+
+;; Audit C1 reproducer A: swapped recursive call order `(other, to)` then `(from, other)` on Towers shape.
+(def- move-disks-swap-a ((disks i64) (from i64) (to i64) (p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (acc i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (if (fx= disks 1)
+    (values p0 p1 p2 (fx+ (fx* acc 7) (fx+ (fx* from 3) to)))
+    (let ((other (fx- 3 (fx+ from to))))
+      (bind (a0 a1 a2 m1) (move-disks-swap-a (fx- disks 1) other to p0 p1 p2 acc)
+        (let ((m2 (fx+ (fx* m1 7) (fx+ (fx* from 3) to))))
+          (move-disks-swap-a (fx- disks 1) from other a0 a1 a2 m2))))))
+
+;; Audit C1 reproducer B: `(to, from)` recursive calls on Towers shape.
+(def- move-disks-swap-b ((disks i64) (from i64) (to i64) (p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (acc i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (if (fx= disks 1)
+    (values p0 p1 p2 (fx+ (fx* acc 11) (fx+ (fx* from 3) to)))
+    (let ((other (fx- 3 (fx+ from to))))
+      (bind (a0 a1 a2 m1) (move-disks-swap-b (fx- disks 1) to from p0 p1 p2 (fx+ acc other))
+        (move-disks-swap-b (fx- disks 1) from to a0 a1 a2 (fx+ m1 1))))))
+
+;; Audit C2 reproducer: cold error block containing a self-call at non-`k1` depth (`n = 5`).
+(def- rl2-cold-trap ((n i64) (flag i64) (v !i32-vec)) -> !i32-vec
+  (let* (((v1 !i32-vec) (i32-vec-set v 6 (fx+ (i32-vec-ref v 6) 1))))
+    (cond
+      ((fx= n 0) v1)
+      ((fx= flag 99)
+       (let (((ve !i32-vec) (rl2-cold-trap 5 0 v1)))
+         (error (str (i32-vec-ref ve 6)))))
+      (t
+       (let* ((n1 (fx- n 1))
+              ((v2 !i32-vec) (rl2-cold-trap n1 0 v1)))
+         (rl2-cold-trap n1 0 v2))))))
+
+;; Verify `rl2-cold-trap` traps with exact depth-5 count (`64`, never leaf `2`) under `xa-try`.
+(def- test-rl2-cold-trap () -> (list any) !try
+  (let* ((r-err (xa-try (lambda () (rl2-cold-trap 2 99 (mk-pvec 0)))))
+         (ok-v (rl2-cold-trap 2 0 (mk-pvec 0))))
+    (list (at r-err 0) (at r-err 1) (i32-vec-ref ok-v 6))))
+
+;; Audit C3 reproducer: `p_k >= 8` with `step = 2` and leaf reading dynamic `p_k` (off-grid `c=5`, `c > K` at `c=9`).
+(def- gels-step2 ((c i64) (acc i64)) -> i64
+  (if (fx>= c 8)
+    (fx+ acc (fx* c 100))
+    (gels-step2 (fx+ c 2) (fx+ acc (fx+ c 1)))))
+
+;; Audit C4 reproducer: `u8-vec-u32-at` reading `0xFFFFFFFF` / `0x80000000` with reused EFLAGS across `fx=` and `fx<`.
+(def- classify-u32 ((b u8-vec) (off i64)) -> i64
+  (let ((x (u8-vec-u32-at b off)))
+    (cond
+      ((fx= x 10) 1)
+      ((fx< x 10) 2)
+      (t 3))))
+
+;; Exercise `classify-u32` on unsigned 32-bit edge values (`0xFFFFFFFF`, `0x80000000`, `10`, `5`, `20`).
+(def- test-u32-eflags () -> (list i64)
+  (let* (((b0 !u8-vec) (u8-vec-make 20 0))
+         ((b1 !u8-vec) (u8-vec-set b0 0 255))
+         ((b2 !u8-vec) (u8-vec-set b1 1 255))
+         ((b3 !u8-vec) (u8-vec-set b2 2 255))
+         ((b4 !u8-vec) (u8-vec-set b3 3 255))
+         ((b5 !u8-vec) (u8-vec-set b4 7 128))
+         ((b6 !u8-vec) (u8-vec-set b5 8 10))
+         ((b7 !u8-vec) (u8-vec-set b6 12 5))
+         (b (u8-vec-set b7 16 20)))
+    (list (classify-u32 b 0) (classify-u32 b 4) (classify-u32 b 8) (classify-u32 b 12) (classify-u32 b 16))))
+
+;; Partial-RFLAGS (`imul`/`bt-rr`) immediately followed by `cmp-mi32` (390) or `or32-rm` (391) + `jcc`.
+(def- work-pflags-387 ((v i32-vec) (a i64) (b i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((p (fx* a b))
+           (hit (if (fx= (i32-vec-ref v 0) 0) 1 0)))
+      (work-pflags-387 v (fx+ a 1) b (fx- n 1) (fx+ acc (fx+ (fxand p 15) hit))))))
+
+;; Loop exercising `imul` partial flags immediately before `or32-rm` and conditional jump.
+(def- work-pflags-388 ((v i32-vec) (a i64) (b i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((p (fx* a b))
+           (hit (if (and (fx= (i32-vec-ref v 0) 0) (fx= (i32-vec-ref v 1) 0)) 1 0)))
+      (work-pflags-388 v (fx+ a 1) b (fx- n 1) (fx+ acc (fx+ (fxand p 15) hit))))))
+
+;; Run the partial-RFLAGS `cmp-mi32` and `or32-rm` verification cases.
+(def- test-mem32-pflags () -> (list i64)
+  (let* (((v0 !i32-vec) (i32-vec-make 4 0))
+         (v1 (i32-vec-set v0 1 7)))
+    (list (work-pflags-387 v1 3 5 6 0) (work-pflags-388 v1 3 5 6 0)
+          (work-pflags-388 (i32-vec-make 4 0) 3 5 6 0))))
+
+;; Regression entrypoint returning all verified sub-results.
+(def main () -> any !try
+  (list
+    (test-towers 1 0 1)
+    (test-towers 2 0 2)
+    (test-towers 3 1 2)
+    (test-towers 4 2 0)
+    (test-towers 13 0 1)
+    (bind (a0 a1 a2 m) (move-disks-swap-a 4 0 1 (list) (list) (list) 0) m)
+    (bind (b0 b1 b2 m) (move-disks-swap-b 4 0 2 (list) (list) (list) 0) m)
+    (test-perm 0 0)
+    (test-perm 1 0)
+    (test-perm 2 0)
+    (test-perm 3 0)
+    (test-perm 6 0)
+    (test-perm-ovf 1 2147483644)
+    (test-perm-ovf 1 2147483645)
+    (test-perm-ovf 2 2147483637)
+    (test-perm-ovf 2 2147483638)
+    (test-rl2-cold-trap)
+    (list (gels-step2 0 0) (gels-step2 1 0) (gels-step2 4 0) (gels-step2 5 0) (gels-step2 6 0) (gels-step2 7 0) (gels-step2 8 0) (gels-step2 9 0))
+    (test-queens)
+    (test-mem32-edges)
+    (test-u32-eflags)
+    (test-mem32-pflags)))

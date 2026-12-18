@@ -283,11 +283,11 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 
 ;; True when two split states are equal component by component.
-(def- xa-be-a64-leaf-st-eq-p (a b)
+(def- xa-be-a64-leaf-st-eq-p ((a vec) (b vec))
   (and (fx= (vec-ref a 0) (vec-ref b 0)) (fx= (vec-ref a 1) (vec-ref b 1)) (fx= (vec-ref a 2) (vec-ref b 2))))
 
 ;; Join two states by intersection (a value or flag is defined only when defined on every incoming path).
-(def- xa-be-a64-leaf-meet (a b)
+(def- xa-be-a64-leaf-meet ((a vec) (b vec))
   (vec (fxand (vec-ref a 0) (vec-ref b 0)) (fxand (vec-ref a 1) (vec-ref b 1)) (fxand (vec-ref a 2) (vec-ref b 2))))
 
 ;; Prove every reachable instruction (worklist of (pc . state), seen: pc -> joined state). A branch to bail is an
@@ -1139,7 +1139,7 @@
          (if (fx= tier 2) (has lbls bail) (not (has lbls bail)))
          stub-ok
          (xa-be-a64-leaf-final-scan code 0 lbls d epi-n slow (if fl-t2 (fx- (vec-len code) 1) -1)))))
-(def- xa-be-a64-leaf-final-scan (code i lbls d epi-n slow fl-b-idx)
+(def- xa-be-a64-leaf-final-scan ((code vec) i lbls d epi-n slow fl-b-idx)
   (if (fx>= i (vec-len code))
     t
     (let* ((ins (vec-ref code i)) (l (xa-be-leaf-mir-br-lbl ins "aarch64")) (tail-p (or (eq (car ins) 'ret) (and (eq (car ins) 'b) (equal l slow)))))
@@ -1514,7 +1514,7 @@
 ;; Three-symbol AArch64 leaf (Section 3.6): `c-sym` (acquire loads of the lifecycle globals and the per-tag entry
 ;; checks branching to `xa_lf_slow_<c-sym>` before touching any argument register; Tier 1 then packs), the fast body,
 ;; and the general trampoline relabelled `xa_lf_slow_<c-sym>`.
-(def- xa-be-a64-leaf-emit-tramp3 (c-sym params0 cl general)
+(def- xa-be-a64-leaf-emit-tramp3 (c-sym params0 (cl vec) general)
   (let* ((tags (vec-ref cl 4)) (stk-cls (if (fx> (vec-len cl) 5) (vec-ref cl 5) nil))
          (params (xa-be-leaf-entry-params params0 tags)) (slow (xa-be-leaf-slow-lbl c-sym))
          (guards (xa-be-a64-leaf-entry-guards c-sym slow))

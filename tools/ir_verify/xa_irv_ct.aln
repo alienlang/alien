@@ -1146,7 +1146,7 @@
          (values (xct-viol c (cat (xcb-where c idx) ": malformed XMM/YMM store arity (fail closed)")) (xcb-drop-sv st) 3 nil)
          (xcb-st-xmm c st idx (nth 1 ins) -1 (nth 2 ins) (xcb-xmm-store-w op) (nth 3 ins))))
       ((fx= op 190) (xcb-step-rmw c st ins idx))
-      (t (xcb-step-stack c st ins idx)))))
+      (t (if (or (fx= op 390) (fx= op 391)) (xcb-step-mem32 c st idx op ins al) (xcb-step-stack c st ins idx))))))
 
 ;; `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
 ;; add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
@@ -2164,7 +2164,7 @@
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163 287 288)) (xcb-step-mov c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139 284)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                       (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261 291 292 294 306 307 309 326 327 339 340 342 344 373 388 389))
+                       (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261 291 292 294 306 307 309 326 327 339 340 342 344 373 388 389 390 391))
        (xcb-step-mem c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 15 16 17 70 71 150 180)) (xcb-step-global c st ins idx))
       ((or (fx= op 5) (fx= op 6)) (xcb-step-jcc c st ins idx))

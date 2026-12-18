@@ -121,7 +121,7 @@
           (xa-air-v-check-valtbl-entries (cdr vnames) valtbl seen-defs fn-name e3))))))
 
 ;; Checks block-argument arity and type compatibility along a CFG edge into a target block.
-(def xa-air-v-check-edge-args (arg-ops bparams idx bname blocks blkidx valtbl fn-name blk-name src errs)
+(def- xa-air-v-check-edge-args (arg-ops bparams idx bname blocks blkidx valtbl fn-name blk-name src errs)
   (cond
     ((and (null arg-ops) (null bparams)) errs)
     ((or (null arg-ops) (null bparams))
@@ -226,7 +226,7 @@
          (xa-air-v-check-op-list (cdr ops) blocks blkidx valtbl data-map fn-name blk-name src allow-handler-omit-p errs))))))
 
 ;; Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
-(def- xa-air-v-tok-in-p (x tbl)
+(def xa-air-v-tok-in-p (x tbl)
   (and (stringp x)
        (fx< (string-find x "|" 0) 0)
        (fx>= (string-find tbl (cat "|" x "|") 0) 0)))
@@ -333,7 +333,7 @@
 ;; reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
 ;; contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
 ;; no layout is known.
-(def xa-air-v-offset-window (bname valtbl blocks)
+(def- xa-air-v-offset-window (bname valtbl blocks)
   (let ((kf (xa-air-v-chain-get-fact-loop bname "kind" valtbl blocks (map) 0)))
     (if (null kf)
       nil
@@ -392,7 +392,7 @@
       (t nil))))
 
 ;; Validates an indexed TC slot access (i64 index, array-sized slot, bounds check, privileged dynamic index).
-(def xa-air-v-check-tc-idx (idx-op opstr sname qwords priv-p valtbl fn-name blk-name src errs)
+(def- xa-air-v-check-tc-idx (idx-op opstr sname qwords priv-p valtbl fn-name blk-name src errs)
   (let* ((ity (xa-air-v-op-type idx-op valtbl))
          (e0 (if (xa-air-v-type-is-p ity "i64")
                errs
@@ -450,7 +450,7 @@
 
 ;; Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
 ;; Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
-(def xa-air-v-check-tc-op (opstr args dsts valtbl priv-p fn-name blk-name src errs)
+(def- xa-air-v-check-tc-op (opstr args dsts valtbl priv-p fn-name blk-name src errs)
   (if (not (or (equal opstr "l.tc.load") (equal opstr "l.tc.store")))
     errs
     (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -1616,7 +1616,7 @@
   (xa-air-v-tok-in-p op "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|"))
 
 ;; Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
-(def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
+(def- xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let ((opstr (str (xa-air-inst-op inst))))
     (cond
       ((equal opstr "l.fence")
@@ -1679,7 +1679,7 @@
       (xa-air-v-check-ext-args (cdr cargs) (fx+ idx 1) nfixed valtbl fn-name blk-name src opstr e2))))
 
 ;; Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return.
-(def xa-air-v-check-ext-call (args dsts valtbl fn-name blk-name src opstr errs)
+(def- xa-air-v-check-ext-call (args dsts valtbl fn-name blk-name src opstr errs)
   (let* ((a0 (if (pairp args) (car args) nil))
          (a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
          (e0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym))
@@ -1999,12 +1999,12 @@
     (t nil)))
 
 ;; Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
-(def xa-air-v-ret-guard-kind-valid-p (k)
+(def- xa-air-v-ret-guard-kind-valid-p (k)
   (and (stringp k)
        (xa-air-v-tok-in-p k "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|")))
 
 ;; Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
-(def xa-air-v-rt-returns-val-p (cname fn-map)
+(def- xa-air-v-rt-returns-val-p (cname fn-map)
   (let ((callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
     (cond
       ((not (null callee))
@@ -2028,7 +2028,7 @@
 
 ;; Checks that the results `cre-ts` of an unguarded tail callee `cname` (a module function) are results the caller can
 ;; hand back unchanged: identical types, or no more `val`s than an all-`val` caller returns.
-(def xa-air-v-check-tailcall-rets (cname cre-ts fn-rets fn-name blk-name src opstr errs)
+(def- xa-air-v-check-tailcall-rets (cname cre-ts fn-rets fn-name blk-name src opstr errs)
   (if (and (xa-air-v-all-val-types-p cre-ts) (xa-air-v-all-val-types-p fn-rets) (fx<= (xa-list-len cre-ts) (xa-list-len fn-rets)))
     errs
     (xa-air-v-check-type-lists-match cre-ts fn-rets 0 cname fn-name blk-name src opstr errs)))
@@ -2048,7 +2048,7 @@
 
 ;; True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
 ;; dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
-(def xa-air-v-rt-tagged-val-name-p (cname)
+(def- xa-air-v-rt-tagged-val-name-p (cname)
   (and (stringp cname) (not (equal cname "rt_b_error")) (not (equal cname "rt_b_error_str"))
        (or (equal cname "rt_call_clo") (equal cname "rt_call_clo_vec")
            (and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")))))
@@ -2097,7 +2097,7 @@
       (t ea))))
 
 ;; Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
-(def xa-air-v-check-term-struct (term blocks blkidx valtbl data-map fn-map fn-rets fn-name blk-name allow-leaf-bail-p errs)
+(def- xa-air-v-check-term-struct (term blocks blkidx valtbl data-map fn-map fn-rets fn-name blk-name allow-leaf-bail-p errs)
   (if (null term)
     (xa-air-v-push-err errs fn-name blk-name nil "Block is missing a terminator")
     (let* ((op (xa-air-term-op term))
@@ -2375,7 +2375,7 @@
         (if (null tm) a1 (xa-air-v-eff-add a1 (xa-air-term-op tm) (xa-air-term-args tm) (xa-air-term-attrs tm) fn-map))))))
 
 ;; Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
-(def xa-air-v-check-op-caps-eff (op args attrs src priv-p fn-caps fn-map fn-name blk-name used-eff errs)
+(def- xa-air-v-check-op-caps-eff (op args attrs src priv-p fn-caps fn-map fn-name blk-name used-eff errs)
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
@@ -2513,7 +2513,7 @@
         (xa-air-v-has-back-edge-p (cdr rpo) succs-m rpo-num)))))
 
 ;; Verifies that declared function effects cover all body, callee, and loop effects and that capability checks hold.
-(def xa-air-v-check-caps-and-effects (fn mod-attrs allow-priv-p fn-map rpo succs-m rpo-num errs)
+(def- xa-air-v-check-caps-and-effects (fn mod-attrs allow-priv-p fn-map rpo succs-m rpo-num errs)
   (let* ((fn-name (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
@@ -2760,6 +2760,30 @@
     (if (null (car pr))
       (list nil (list (cdr pr)))
       (xa-air-verify-mod (cdr pr)))))
+
+;; AIR-L verifier helper for `v.pack` / `v.packh`.
+(def- xa-air-v-check-pack ((opstr str) (ndsts i64) d0ty args valtbl fn-name blk-name src errs)
+  (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
+         (a0 (if (and has-ty (fx= (xa-list-len args) 3)) (nth 1 args) nil))
+         (a1 (if (and has-ty (fx= (xa-list-len args) 3)) (nth 2 args) nil))
+         (t0 (if (null a0) nil (xa-air-v-op-type a0 valtbl))) (t1 (if (null a1) nil (xa-air-v-op-type a1 valtbl)))
+         (ety (if (xa-air-v-vec-type-p d0ty) (str (nth 1 d0ty)) ""))
+         (i32-ok (and (equal ety "i32") (or (equal (nth 2 d0ty) 4) (equal (nth 2 d0ty) 8))))
+         (f64-ok (and (equal ety "f64") (or (equal (nth 2 d0ty) 2) (and (equal opstr "v.pack") (equal (nth 2 d0ty) 4)))))
+         (e1 (if (and (fx= ndsts 1) has-ty (or f64-ok i32-ok) (xa-air-type-eq-p d0ty mty))
+               errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce (vec f64 2|4) or (vec i32 4|8) matching imm-type"))))
+         (v2ty (list 'vec "f64" 2))
+         (ok-lanes (cond
+                     (i32-ok (and (not (null t0)) (not (null t1))
+                                  (or (and (xa-air-type-eq-p t0 d0ty) (xa-air-type-eq-p t1 d0ty))
+                                      (and (equal opstr "v.pack") (equal (str t0) "i64") (equal (str t1) "i64")))))
+                     ((or (equal opstr "v.packh") (and (xa-air-v-vec-type-p d0ty) (equal (nth 2 d0ty) 4)))
+                      (and (not (null t0)) (not (null t1)) (xa-air-type-eq-p t0 v2ty) (xa-air-type-eq-p t1 v2ty)))
+                     (t (and (not (null t0)) (not (null t1))
+                             (or (and (equal (str t0) "f64") (equal (str t1) "f64"))
+                                 (and (xa-air-type-eq-p t0 v2ty) (xa-air-type-eq-p t1 v2ty))))))))
+    (if ok-lanes e1 (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " operand type mismatch")))))
 
 ;; Parses and verifies textual AIR source with privileged module features permitted.
 (def xa-air-verify-str-priv (src)

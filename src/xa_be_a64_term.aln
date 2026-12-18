@@ -260,7 +260,7 @@
 
 ;; Forward an active multi-value return across a frame-retaining tailcall by updating `[x28+224]`
 ;; from `x29` to caller's saved `fp` (`[x29]`) before running epilogue and `ret`.
-(def xa-be-a64-emit-mv-fwd-epilogue (fr st)
+(def- xa-be-a64-emit-mv-fwd-epilogue (fr st)
   (let* ((lskip-r (xa-be-a64-new-lbl ".Lmvfw_" st))
          (lskip (car lskip-r)))
     (->> (cdr lskip-r)
@@ -1986,7 +1986,7 @@
 ;; `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
 ;; dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
 ;; `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
-(def xa-be-a64-ev-mark (ctx k st)
+(def- xa-be-a64-ev-mark (ctx k st)
   (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
     (let ((m (list 'air-mark k))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
     st))

@@ -2893,7 +2893,7 @@
   (and (pairp ks) (or (has sh3-m (get sar3-m (car ks))) (xa-air-t32-any-hit-p (cdr ks) sar3-m sh3-m))))
 
 ;; Exact demanded-lo61 pass: replaces lo61-only `sr = (l.sar op(shl3(a), shl3(b)) 3)` ONCE with `op(a, b)` for all 64-bit inputs.
-(def- xa-air-opt-trunc32-sar3-fn (fn)
+(def xa-air-opt-trunc32-sar3-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn))) fn
       (let* ((rpo (if (fx<= nb 1) '(0) (xa-air-opt-rpo-dense blks (xa-air-fn-blkidx fn) (xa-air-opt-has-handler-p blks 0 nb) nil)))

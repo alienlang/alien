@@ -543,7 +543,7 @@
 
 ;; Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 ;; and pool of the record's own shard sub-index. Returns (pos . acc).
-(def xa-air-m4b-tmpl-code (lut s i end sub pos labels acc)
+(def- xa-air-m4b-tmpl-code (lut s i end sub pos labels acc)
   (if (fx>= i end)
     (cons pos acc)
     (let ((j (xa-air-m4b-tmpl-tok-end s i end))

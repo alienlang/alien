@@ -49,7 +49,7 @@
         (xa-qq-eval el depth (cons (list 5 rest depth) kstk))))))
 
 ;; Explicit-stack quasiquote compiler tracking nesting depth and lowering `,`, `,@`, and `__xa_vec_lit` templates.
-(def xa-qq-eval (form depth kstk)
+(def- xa-qq-eval (form depth kstk)
   (cond
     ((vecp form) (xa-qq-vec-eval (xa-qq-vec-to-list form (- (vec-len form) 1) nil) depth (cons (list 4 nil) kstk)))
     ((null (pairp form))
@@ -310,7 +310,7 @@
                (xa-mac-rw-cont form rem stbl gid1)))))))))
 
 ;; Macro-expands any refinement predicate expressions attached to typed `defun` parameters.
-(def xa-mac-rw-param-preds (ps stbl gid acc)
+(def- xa-mac-rw-param-preds (ps stbl gid acc)
   (if (null ps)
     (cons (reverse acc) gid)
     (let ((p (car ps)))
@@ -452,7 +452,7 @@
 
 ;; Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
 ;; cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
-(def xa-mac-def-scope-stbl (params body stbl)
+(def- xa-mac-def-scope-stbl (params body stbl)
   (let* ((typed (xa-mac-typed-params params nil nil))
          (scoped (if (null typed)
                    nil
@@ -482,7 +482,7 @@
     (xa-mac-expand-top-counted forms stbl gid acc lim n)))
 
 ;; Iterate the top-level expansion, retaining the sandbox node count across steps.
-(def xa-mac-expand-top-counted (forms stbl gid acc lim cnt)
+(def- xa-mac-expand-top-counted (forms stbl gid acc lim cnt)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
@@ -1291,7 +1291,7 @@
 
 ;; Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 ;; forbidden `__xa_*` ops.
-(def xa-check-internal-loop (stk allow-stash)
+(def- xa-check-internal-loop (stk allow-stash)
   (if (null stk)
     t
     (let* ((top (car stk))

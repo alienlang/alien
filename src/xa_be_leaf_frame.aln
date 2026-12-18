@@ -562,7 +562,7 @@
 (def xa-be-x64-leaf-i32-p (x) (and (numberp x) (not (f64p x)) (fx>= x -2147483648) (fx<= x 2147483647)))
 
 ;; Displacement of an indexed SIB form (optional 5th field, default 0).
-(def- xa-be-x64-leaf-idx-disp (ins) (if (fx> (xa-list-len ins) 4) (nth 4 ins) 0))
+(def xa-be-x64-leaf-idx-disp (ins) (if (fx> (xa-list-len ins) 4) (nth 4 ins) 0))
 
 ;; True when r may be a SIB index (never rsp = 4; r12 = 12 is valid with REX.X = 1 per Intel SDM Vol 2 Table 2-3).
 (def- xa-be-x64-leaf-idx-ok-p (r) (and (numberp r) (not (equal r 4))))

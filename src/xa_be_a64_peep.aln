@@ -142,7 +142,7 @@
            (equal op "l.tc.load") (equal op "l.tc.store")
            (string-eq-at op 0 "l.arena"))))
 ;; Classify one call for NHR analysis: `deps` (t = none yet, list = module callees) or nil when the call is not provable.
-(def xa-be-a64-nhr-call-deps (op args attrs deps)
+(def- xa-be-a64-nhr-call-deps (op args attrs deps)
   (let ((callee (xa-air-v-callee-name args)))
     (cond
       ((or (null callee) (and (pairp attrs) (xa-air-v-has-attr-p attrs "safepoint"))) nil)
@@ -2733,7 +2733,7 @@
 ;; `(vec air-fn mfn ra-res emit-ord fn-lbl-map marked-emitted-ir clean-ir vmap locations block-labels owners dup-anchors)`,
 ;; `owners` the per-pass owners of the final instructions (xa-be-a64-own-chain), `dup-anchors` the slot
 ;; xa-be-a64-ev-defs reads the duplicate anchors from (filled here, xa-be-a64-ev-dup-anchors).
-(def xa-be-a64-csp-bind-ev (ir-list bind xcmdata)
+(def- xa-be-a64-csp-bind-ev (ir-list bind xcmdata)
   (let* ((afn (at bind 0))
          (v (xa-air-list-to-vec ir-list))
          (n (vec-len v))

@@ -1818,22 +1818,51 @@
     ((fx= tb 16) (xa-be-x64-v-binop-opc-16 opstr ety))
     (t nil)))
 
-;; Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
-;; Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
-;; when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
-(def- xa-be-x64-v-fast-i64-minmax (min-p dx ax bx fr st)
+;; Register-resident 32-byte signed integer `v.min`/`v.max` via `vpcmpgt{d,q}` (`cmp-op` 269/277) + `vpblendvb` (278).
+(def- xa-be-x64-v-fast-int-minmax ((cmp-op i64) min-p dx ax bx fr st)
   (let ((ca (if min-p bx ax)) (cb (if min-p ax bx)))
     (if (and (not (fx= dx ax)) (not (fx= dx bx)))
-      (->> st (xa-be-x64-emit (list 277 dx ca cb)) (xa-be-x64-emit (list 278 dx bx ax dx)))
+      (->> st (xa-be-x64-emit (list cmp-op dx ca cb)) (xa-be-x64-emit (list 278 dx bx ax dx)))
       (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx ax bx)))
              (f0 (xa-be-x64-xmm-free-p fr t0))
              (tmp3 (xa-be-x64-fr-tmp3 fr))
              (s0 (if f0 st (xa-be-x64-emit (list 128 5 tmp3 t0) st)))
-             (s1 (->> s0 (xa-be-x64-emit (list 277 t0 ca cb)) (xa-be-x64-emit (list 278 dx bx ax t0)))))
+             (s1 (->> s0 (xa-be-x64-emit (list cmp-op t0 ca cb)) (xa-be-x64-emit (list 278 dx bx ax t0)))))
         (if f0 s1 (xa-be-x64-emit (list 127 t0 5 tmp3) s1))))))
 
+;; Register-resident `v.pack (type (vec i32 4|8)) i64 i64`: packs 64-bit `(lo32, hi32)` scalar pair(s) into lanes.
+(def xa-be-x64-v-fast-i64-pack ((tb i64) (dx i64) a0 a1 loc-map vmap fr st)
+  (let* ((g0 (xa-be-x64-sel-op-gpr a0 loc-map vmap fr))
+         (mvop (if (fx= tb 32) 259 79))
+         (s0 (if (fx>= g0 0) (xa-be-x64-emit (list mvop dx g0) st)
+               (->> st (xa-be-x64-load-op-gpr a0 11 loc-map vmap fr nil nil) (xa-be-x64-emit (list mvop dx 11))))))
+    (if (equal a0 a1)
+      (xa-be-x64-emit (if (fx= tb 32) (list 165 dx dx) (list 101 dx dx)) s0)
+      (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx))) (f0 (xa-be-x64-xmm-free-p fr t0))
+             (tmp3 (xa-be-x64-fr-tmp3 fr)) (g1 (xa-be-x64-sel-op-gpr a1 loc-map vmap fr))
+             (s1 (if f0 s0 (xa-be-x64-emit (list (if (fx= tb 32) 128 151) 5 tmp3 t0) s0)))
+             (s2 (if (fx>= g1 0) (xa-be-x64-emit (list mvop t0 g1) s1)
+                   (->> s1 (xa-be-x64-load-op-gpr a1 11 loc-map vmap fr nil nil) (xa-be-x64-emit (list mvop t0 11)))))
+             (s3 (if (fx= tb 32)
+                   (->> s2 (xa-be-x64-emit (list 252 dx dx t0)) (xa-be-x64-emit (list 257 dx dx dx 1)))
+                   (xa-be-x64-emit (list 101 dx t0) s2))))
+        (if f0 s3 (xa-be-x64-emit (list (if (fx= tb 32) 127 81) t0 5 tmp3) s3))))))
+
+;; Register-resident 32-byte `(vec i32 8)` `v.pack` (`vpunpcklqdq`) and `v.packh` (`vpshufd 0x4e` + `vpblendd 0xcc`).
+(def- xa-be-x64-v-fast-i32-pack (hi-p dx ax bx fr st)
+  (cond
+    ((not hi-p) (xa-be-x64-emit (list 252 dx ax bx) st))
+    ((not (fx= dx bx))
+     (->> st (xa-be-x64-emit (list 255 dx ax 78)) (xa-be-x64-emit (list 276 dx dx bx 204))))
+    (t (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx ax bx)))
+              (f0 (xa-be-x64-xmm-free-p fr t0))
+              (tmp3 (xa-be-x64-fr-tmp3 fr))
+              (s0 (if f0 st (xa-be-x64-emit (list 128 5 tmp3 t0) st)))
+              (s1 (->> s0 (xa-be-x64-emit (list 255 t0 ax 78)) (xa-be-x64-emit (list 276 dx t0 bx 204)))))
+         (if f0 s1 (xa-be-x64-emit (list 127 t0 5 tmp3) s1))))))
+
 ;; True in O(1) when high XMM/YMM `x` (`>= 8`) is unused across the non-ISR SysV fn (bits 16..23 = 1<<(x+8), bit 24 valid).
-(def- xa-be-x64-xmm-hi-unused-p (fr (x i64)) -> bool
+(def- xa-be-x64-xmm-hi-unused-p ((fr vec) (x i64)) -> bool
   (and (fx>= x 8) (xa-be-x64-xmm-free-p fr 15) (fx> (vec-len fr) 26)
        (let ((fl (vec-ref fr 26)))
          (and (numberp fl) (not (fx= (fxand fl 16777216) 0))
@@ -1904,8 +1933,8 @@
          ((eq opc 'vcmpeqpd) (xa-be-x64-emit (list 270 dx ax bx 0) st))
          ;; Ordered a > b emitted as swapped vcmpltpd dx, bx, ax (imm=1 LT_OS).
          ((eq opc 'vcmpgtpd) (xa-be-x64-emit (list 270 dx bx ax 1) st))
-         ((eq opc 'vpmaxsq) (xa-be-x64-v-fast-i64-minmax nil dx ax bx fr st))
-         ((eq opc 'vpminsq) (xa-be-x64-v-fast-i64-minmax t dx ax bx fr st))
+         ((eq opc 'vpmaxsq) (xa-be-x64-v-fast-int-minmax 277 nil dx ax bx fr st))
+         ((eq opc 'vpminsq) (xa-be-x64-v-fast-int-minmax 277 t dx ax bx fr st))
          ((eq opc 'vpmulq) (xa-be-x64-v-fast-i64-mul dx ax bx fr st))
          (t (xa-be-x64-emit (list opc dx ax bx) st))))
       ((fx= dx ax) (xa-be-x64-emit (list opc dx bx) st))
@@ -2123,6 +2152,22 @@
             (xa-be-x64-emit (list (if (equal ety "f64") 167 173) dx sx) st))
            ((and (fx= tb 64) (equal ety "i64") (fx>= dx 0) (fx>= sx 0))
             (xa-be-x64-emit (list 361 dx sx) st))
+           (t nil))))
+      ((or (equal opstr "v.pack") (equal opstr "v.packh"))
+       (let* ((tb (xa-be-x64-v-bytes d0-ty))
+              (ety (nth 0 (xa-be-x64-vec-info d0-ty)))
+              (dx (xa-be-x64-op-xmm-id d0-xloc))
+              (i64-p (and (equal opstr "v.pack") (equal ety "i32") (pairp rem) (pairp (cdr rem))
+                          (equal (str (xa-air-v-op-type (nth 0 rem) valtbl)) "i64"))))
+         (cond
+           ((and i64-p (fx>= dx 0) (or (fx= tb 16) (fx= tb 32)))
+            (xa-be-x64-v-fast-i64-pack tb dx (nth 0 rem) (nth 1 rem) loc-map vmap fr st))
+           ((and (fx= tb 32) (equal ety "i32") (fx>= dx 0))
+            (let ((ax (if (pairp rem) (xa-be-x64-v-op-xid (nth 0 rem) loc-map vmap fr) -1))
+                  (bx (if (and (pairp rem) (pairp (cdr rem))) (xa-be-x64-v-op-xid (nth 1 rem) loc-map vmap fr) -1)))
+              (if (and (fx>= ax 0) (fx>= bx 0))
+                (xa-be-x64-v-fast-i32-pack (equal opstr "v.packh") dx ax bx fr st)
+                nil)))
            (t nil))))
       ((equal opstr "v.zeroupper") (xa-be-x64-emit (list 105) st))
       ((equal opstr "v.extract")

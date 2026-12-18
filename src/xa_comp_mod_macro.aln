@@ -1109,7 +1109,7 @@
 ;; Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
 ;; definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
 ;; belongs to no module, so one module's generated definitions never shadow another module's functions.
-(def xa-mres-index (stk mods)
+(def- xa-mres-index (stk mods)
   (if (null stk)
     mods
     (let* ((f (car stk))
@@ -1709,7 +1709,7 @@
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
 ;; builds; returns `(hasm mforms start-id imp-unqual)`.
-(def xa-umac-prep-opts (forms0 allow-stash ifm)
+(def- xa-umac-prep-opts (forms0 allow-stash ifm)
   (xa-umac-prep-opts-pf forms0 allow-stash ifm -1))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -2614,7 +2614,7 @@
           (error (cat "Macro expansion error: " (cdr r))))))))
 
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
-(def xa-expand-user-macros-if (forms0 allow-stash ifm) !jit
+(def- xa-expand-user-macros-if (forms0 allow-stash ifm) !jit
   (car (xa-expand-user-macros-pm forms0 allow-stash ifm)))
 
 ;; Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
@@ -2636,7 +2636,7 @@
 
 ;; Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
 ;; `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
-(def xa-fmt-src-f64 (x)
+(def- xa-fmt-src-f64 (x)
   (if (not (f64= x x))
     (error "Cannot serialize f64 NaN as Alien source (no NaN reader literal)")
     (let ((s (f64->str x)))
