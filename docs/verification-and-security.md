@@ -495,12 +495,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **224** Lean 4 proof files prove **10,421 public / 13,350 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **227** Lean 4 proof files prove **10,505 public / 13,450 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games & mobile ML:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML & OpenTelemetry:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -727,11 +727,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 35
   - **Total Theorems:** 44
   - **Make Target / Notes:** `make verify-fsm` (also run by `make verify` and `make check`; calls `./bench/verify/fsm/verify_lean.sh`, Init-only Lean 4.36.0 proofs over the unified byte-level DPDA, `O(1)` `stack_eof_ok` EOF closure, `maxDepth + pMax + 1` per-byte fuel sufficiency, 8-state RFC 3629 UTF-8 byte DFA soundness/completeness/split-token composition, packed 64-bit bitmask indexing, `VocabTrie` bulk self-loop certificates, two-tier adaptive bitmask soundness/completeness, collision-free failure-inclusive Delta Cache equivalence, `low_water_sp` UndoJournal exact rollback and zero mutation on rejected tokens, and speculative draft-tree pruning, post-token bitmask, and dry-run atomic path commit equivalence; `0 sorry`, `0` custom axioms, `0 native_decide`; see [AlienFSM](ALIEN-FSM.md))
+- **OpenTelemetry Core (W3C Context, Sampler & Wire Models):**
+  - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`)
+  - **Files:** 3
+  - **Public Theorems:** 84
+  - **Total Theorems:** 100
+  - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section 3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage & `tracestate` parser bounds/injection rejection, exact 50-bit split-limb `TraceIdRatioBased` threshold bounds & monotonicity, 64-bit `rt_otel_sampler_word` round-trip and all-5-kind dispatch, subtraction-guarded `TailBuffer` new/existing-trace admission and keyed eviction invariants, 80-byte `OTEL_RAW_V1` header/flag/zero-`parent_span_id` rules, TLV count parity & combined 128-attr cap, bare event/link attr caps, recursive `val_tag` depth/node/size bounds, 10-byte 64-bit varint rejection, and OTLP Protobuf framing; `0 sorry`, 84/84 `#print axioms` audited; see [OpenTelemetry Design](ALIEN-OTEL-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **224**
-  - **Public Theorems:** **10,421**
-  - **Total Theorems:** **13,350**
+  - **Files:** **227**
+  - **Public Theorems:** **10,505**
+  - **Total Theorems:** **13,450**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
