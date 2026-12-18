@@ -1763,7 +1763,7 @@
 
 ;; SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 (def- xa-be-wasm-simd-op-p (op)
-  (xa-set-has op " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "))
+  (xa-set-has op " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sar v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "))
 
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def- xa-be-wasm-vop-p (op)
