@@ -9,7 +9,7 @@
 (module db_mobile.verified_view
   (export
     VerifiedSegId VerifiedCache VerifiedView VblkResult
-    make-vblkresult vblkresult-vcache vblkresult-dirty vblkresult-corrupt-id vblkresult-val
+    make-vblkresult vblkresult-vcache vblkresult-dirty vblkresult-corrupt-id vblkresult-val vv-vblk-err
     vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-owner-id vv-segid-seg-key vv-heap-overhead
     vv-cache-owner-id vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
     vv-cache-new vv-open-eager vv-open-eager-any vv-open-lazy
@@ -61,6 +61,14 @@
     (dirty bool)
     (corrupt-id (? VerifiedSegId))
     (val a))
+
+  ;; Shared non-acyclic ret-sroa-opaque VblkResult error builder (1 copy across all db_mobile modules at -O2).
+  (def (vv-vblk-err a e) ((vc VerifiedCache) (dirty bool) (cid (? VerifiedSegId)) (err e) (tag str))
+      -> (VblkResult (res/Result a e))
+    (cond
+      ((fx< (len tag) 0) (at (vec (make-vblkresult vc dirty cid (res/Err err))) 0))
+      ((fx< (len tag) -1) (vv-vblk-err vc dirty cid err tag))
+      (t (make-vblkresult vc dirty cid (res/Err err)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Private Brand-Checked Unpacking Helpers
@@ -650,18 +658,21 @@
                         (id VerifiedSegId) (gtag i64) (raw ext-bytes) (bm u8-vec) (dirty bool)) -> VerifiedCache
     (if dirty (PrivCache vv-brand-fn coid cgen (put cents gtag (make-verifiedentry id raw bm))) vcache))
 
-  ;; Single-session brand-checked exact PK binary search (0 alloc on warm hit; <= 1 cache commit on cold miss).
-  (def vv-bsearch-exact-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64))
-      -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
+  ;; Shared brand-checked exact (exact?=t) or lower-bound (exact?=nil) PK binary search over VerifiedView.
+  (def- vv-bsearch-i61-core ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64)
+                            (exact? bool)) -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
     (match vv
       ((PrivView vbr raw plen sp)
        (cond
          ((or (not (eq vbr vv-brand-fn)) (fx< pk-off 0) (fx< nrows 0)
               (fx> nrows (fxshr plen 3)) (fx> pk-off (fx- plen (fxshl nrows 3))))
           (values -1 nil vcache nil nil))
-         ((fx= nrows 0) (values -1 t vcache nil nil))
+         ((fx= nrows 0) (values (if exact? -1 0) t vcache nil nil))
          ((null sp)
-          (bind (idx ok) (eager-bsearch-exact raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 (fx- nrows 1))
+          (bind (idx ok)
+                (if exact?
+                  (eager-bsearch-exact raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 (fx- nrows 1))
+                  (eager-bsearch-lower raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows))
             (values idx ok vcache nil nil)))
          (t
           (match vcache
@@ -675,44 +686,25 @@
                          (not (equal (verifiedentry-entry-raw ent) raw)))
                    (values -1 nil vcache nil nil)
                    (bind (idx ok bm1 d1)
-                         (sess-bsearch-exact raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 (fx- nrows 1)
-                                             nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
+                         (if exact?
+                           (sess-bsearch-exact raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 (fx- nrows 1)
+                                               nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
+                           (sess-bsearch-lower raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 nrows
+                                               nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil))
                      (let ((vc1 (commit-sess-bm vcache coid cgen cents id gtag raw bm1 d1)))
                        (values idx ok vc1 d1 (if ok nil id))))))))
             (_ (values -1 nil vcache nil nil))))))
       (_ (values -1 nil vcache nil nil))))
 
+  ;; Single-session brand-checked exact PK binary search (0 alloc on warm hit; <= 1 cache commit on cold miss).
+  (def vv-bsearch-exact-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64))
+      -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
+    (vv-bsearch-i61-core vv vcache pk-off nrows target t))
+
   ;; Single-session brand-checked lower-bound PK search (0 alloc on warm hit; <= 1 cache commit on cold miss).
   (def vv-bsearch-lower-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64))
       -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
-    (match vv
-      ((PrivView vbr raw plen sp)
-       (cond
-         ((or (not (eq vbr vv-brand-fn)) (fx< pk-off 0) (fx< nrows 0)
-              (fx> nrows (fxshr plen 3)) (fx> pk-off (fx- plen (fxshl nrows 3))))
-          (values -1 nil vcache nil nil))
-         ((fx= nrows 0) (values 0 t vcache nil nil))
-         ((null sp)
-          (bind (idx ok) (eager-bsearch-lower raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows)
-            (values idx ok vcache nil nil)))
-         (t
-          (match vcache
-            ((PrivCache cbr coid cgen cents)
-             (if (not (eq cbr vv-brand-fn))
-               (values -1 nil vcache nil nil)
-               (let* ((id (lazyspec-id sp)) (oid (segid-owner-checked id)) (gtag (segid-gen-checked id))
-                      (ent (if (fx< gtag 0) nil (get-or cents gtag nil))))
-                 (if (or (fx< oid 0) (not (fx= oid coid)) (null ent)
-                         (not (equal (verifiedentry-entry-id ent) id))
-                         (not (equal (verifiedentry-entry-raw ent) raw)))
-                   (values -1 nil vcache nil nil)
-                   (bind (idx ok bm1 d1)
-                         (sess-bsearch-lower raw plen (lazyspec-block-crcs sp) pk-off nrows target 0 nrows
-                                             nil -1 0 nil nrows 0 (verifiedentry-bm ent) nil)
-                     (let ((vc1 (commit-sess-bm vcache coid cgen cents id gtag raw bm1 d1)))
-                       (values idx ok vc1 d1 (if ok nil id))))))))
-            (_ (values -1 nil vcache nil nil))))))
-      (_ (values -1 nil vcache nil nil))))
+    (vv-bsearch-i61-core vv vcache pk-off nrows target nil))
 
   ;; Single-session fused exact PK search + offset span + row-block CRC verification (1 brand/owner/cache check total,
   ;; 0 alloc on warm hit, <= 1 cache commit even when PK + offs + row all cold-miss).

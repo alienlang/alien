@@ -7,7 +7,7 @@
   (export FPT-LEAF-MAX FPT-MERGE-MAX FPT-MAX-DEPTH
     FptErr FptBadPrefix FptBadArg fpt-err-msg fpt-err-code
     Prefix make-prefix prefix-depth prefix-key prefix-root prefix-valid-p prefix-canonicalize
-    prefix-child-count prefix-child prefix-contains-p common-prefix-depth
+    prefix-child-count prefix-child prefix-contains-p
     LeafEntry make-leafentry leafentry-mk leafentry-pk leafentry-digest
     FpSummary make-fpsummary fpsummary-count fpsummary-xor fpsummary-empty fpsummary-eq
     FpNode FpEmpty FpLeaf FpInner
@@ -151,7 +151,7 @@
       (t (lcp-loop a b (fx+ lvl 1)))))
 
   ;; Longest shared prefix depth (0..16) between MixedKeys a and b.
-  (def common-prefix-depth ((a rg/MixedKey) (b rg/MixedKey)) -> i64 (lcp-loop a b 0))
+  (def- common-prefix-depth ((a rg/MixedKey) (b rg/MixedKey)) -> i64 (lcp-loop a b 0))
 
   ;; Longest common prefix of a non-empty sorted list of LeafEntries (equals LCP of first and last entry).
   (def- entries-lcp ((es (list LeafEntry))) -> Prefix
@@ -229,7 +229,7 @@
       m
       (let* ((e (car es))
              (d (rg/mixedkey-digit (leafentry-mk e) depth))
-             (cur (if (has m d) (get m d) nil)))
+             (cur (get-or m d nil)))
         (bucket-by-digit (cdr es) depth (put m d (cons e cur))))))
 
   ;; Convert bucketed reversed entry lists into child FpLeaf nodes; returns (values child-map created-leaf-count).
@@ -281,7 +281,7 @@
              ;; Added 1 new FpInner + 1 new FpLeaf -> delta-nodes = +2.
              (values (FpInner np (fx+ c 1) (rg/digest-xor x (leafentry-digest e)) cm) 2))
            (let* ((dig (rg/mixedkey-digit mk d))
-                  (old-ch (if (has ch dig) (get ch dig) (FpEmpty)))
+                  (old-ch (get-or ch dig (FpEmpty)))
                   (old-sm (node-summary old-ch)))
              (bind (new-ch dn) (node-put old-ch e)
                (let* ((new-sm (node-summary new-ch))
@@ -307,11 +307,13 @@
   ;; Iterate digits d..lim collecting child entries in ascending digit order (depth <= 16).
   (def- collect-children-entries ((d i64) (lim i64) (ch (map i64 FpNode)) (acc (list LeafEntry)) (nc i64))
       -> (values (list LeafEntry) i64)
-    (cond
-      ((fx>= d lim) (values acc nc))
-      ((not (has ch d)) (collect-children-entries (fx+ d 1) lim ch acc nc))
-      (t (bind (acc1 nc1) (collect-all-entries (get ch d) acc nc)
-           (collect-children-entries (fx+ d 1) lim ch acc1 nc1)))))
+    (if (fx>= d lim)
+      (values acc nc)
+      (let ((c (get-or ch d nil)))
+        (if (null c)
+          (collect-children-entries (fx+ d 1) lim ch acc nc)
+          (bind (acc1 nc1) (collect-all-entries c acc nc)
+            (collect-children-entries (fx+ d 1) lim ch acc1 nc1))))))
 
   ;; Delete key mk from node nd; returns (values new-node delta-nodes). Depth <= 16.
   (def- node-del ((nd FpNode) (mk rg/MixedKey)) -> (values FpNode i64)
