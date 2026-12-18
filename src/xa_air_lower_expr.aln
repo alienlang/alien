@@ -2181,11 +2181,14 @@
                           (list "f64")
                           (xa-air-l-n-vals (xa-air-l-retcnt-capacity retcnt) nil)))
                   (final-caps (if is-main (xa-air-l-st-rcaps st2) caps))
+                  (blks0 (nth 0 bi)) (fs0 (xa-air-l-st-fnsigs st)) (pe-m (get fs0 1))
+                  (attrs0 (xa-air-w13b-def-attrs fname fs0 (xa-air-l-def-fn-attrs def-item retcnt)))
+                  (attrs (if (and (mapp pe-m) (or (has pe-m fname) (has pe-m root) (and is-main (xa-air-l-pe-blks-p blks0 pe-m fs0))))
+                           (cons "poly-eff" attrs0) attrs0))
                   (fn (xa-air-mk-fn fname eparams rets 0 final-caps
-                        (xa-air-list-to-vec (nth 0 bi))
+                        (xa-air-list-to-vec blks0)
                         (nth 1 bi) (nth 2 bi) (nth 3 bi)
-                        (xa-dws-l-attach-locals st2
-                          (xa-air-w13b-def-attrs fname (xa-air-l-st-fnsigs st) (xa-air-l-def-fn-attrs def-item retcnt))))))
+                        (xa-dws-l-attach-locals st2 attrs))))
              (cons (xa-air-ok fn) st2))))))))
 
 ;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`

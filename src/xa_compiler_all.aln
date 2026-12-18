@@ -26247,9 +26247,10 @@
 ;; Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
 ;; unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
 (def xa-air-l-std-getor-apply (sd cmod)
-  (if (or (not (null (xa-cmod-trace-fn cmod))) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
-    sd
-    (list (xa-air-l-std-getor-mark (nth 1 sd) (nth 0 sd) (nth 0 sd)) (nth 1 sd))))
+  (let ((sd0 (xa-air-l-pe-attach sd cmod)))
+    (if (or (not (null (xa-cmod-trace-fn cmod))) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
+      sd0
+      (list (xa-air-l-std-getor-mark (nth 1 sd0) (nth 0 sd0) (nth 0 sd0)) (nth 1 sd0)))))
 
 ;; True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
 ;; the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
@@ -27707,6 +27708,43 @@
                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car br))))) nil nil)
                     (cdr br))))))
     (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
+
+;; Collects function names carrying declared effect variables (` ?fneffdecl:<name>`) from `stypes` into map `acc`.
+(def- xa-air-l-pe-keys (ks stypes acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-air-l-pe-keys (cdr ks) stypes
+        (if (and (stringp k) (fx>= (len k) 12) (string-eq-at k 0 " ?fneffdecl:") (not (null (get stypes k))))
+          (put acc (sub k 12 (len k)) t) acc)))))
+
+;; Attaches the effect-polymorphic function set at key `1` of `fn-sigs` when `cmod` declares any `!e` capability.
+(def xa-air-l-pe-attach (sd cmod)
+  (let* ((tt (xa-cmod-typtbl cmod)) (stypes (if (null tt) nil (car (cdr tt)))))
+    (if (or (null stypes) (null (xa-sb-has-p " ?has_fneffdecl" stypes))) sd
+      (let ((pe (xa-air-l-pe-keys (map-keys stypes) stypes (map))))
+        (if (fx= (map-len pe) 0) sd (cons (put (nth 0 sd) 1 pe) (cdr sd)))))))
+
+;; True when callee name `cn` (or its dual/closed-world root in `fn-sigs`) belongs to effect-polymorphic set `pe-m`.
+(def- xa-air-l-pe-hit-p (cn pe-m fn-sigs) -> bool
+  (and (stringp cn) (or (has pe-m cn) (has pe-m (xa-air-l-dual-root cn fn-sigs)))))
+
+;; True when any instruction in `iv[i..n)` directly calls a function in effect-polymorphic set `pe-m`.
+(def- xa-air-l-pe-insts-p ((iv vec) (i i64) (n i64) pe-m fn-sigs) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+      (if (and (or (equal op "call") (equal op "call.u"))
+               (xa-air-l-pe-hit-p (xa-air-v-callee-name (xa-air-inst-args ins)) pe-m fn-sigs))
+        t (xa-air-l-pe-insts-p iv (fx+ i 1) n pe-m fn-sigs)))))
+
+;; True when any block in `blks` directly calls or tail-calls a function in effect-polymorphic set `pe-m`.
+(def xa-air-l-pe-blks-p (blks pe-m fn-sigs) -> bool
+  (if (null blks) nil
+    (let* ((b (car blks)) (iv (xa-air-blk-insts b)) (tm (xa-air-blk-term b))
+           (top (if (null tm) nil (str (xa-air-term-op tm)))))
+      (if (or (xa-air-l-pe-insts-p iv 0 (vec-len iv) pe-m fn-sigs)
+              (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                   (xa-air-l-pe-hit-p (xa-air-v-callee-name (xa-air-term-args tm)) pe-m fn-sigs)))
+        t (xa-air-l-pe-blks-p (cdr blks) pe-m fn-sigs)))))
 
 ;;; xa_air_lower_plan.aln
 ;;; Plan AST control flow, lexical bindings, primitive calls, closures and case dispatch.
@@ -29339,12 +29377,17 @@
                 (cons (xa-air-err (nth 1 vres)) st)
                 (let* ((raw-blks (reverse (xa-air-l-st-fblks st-end)))
                        (bi (xa-air-l-build-blks-loop raw-blks 0 (xa-air-l-st-loophdr st-end) self-tgt nil (map) nil 0 (map)))
+                       (blks0 (nth 0 bi))
                        (rets (xa-air-l-n-vals (xa-air-l-retcnt-capacity retcnt) nil))
                        (lam-caps (xa-air-l-st-rcaps st-end))
+                       (fs-end (xa-air-l-st-fnsigs st-end)) (pe-m (get fs-end 1))
+                       (pe-p (and (mapp pe-m) (or (has pe-m root0) (xa-air-l-pe-blks-p blks0 pe-m fs-end))))
+                       (lattrs0 (if (fx< retcnt 0) '("mod-local" "var-results") '("mod-local")))
                        (lam-fn (xa-air-mk-fn lam-name params rets 0 lam-caps
-                                 (xa-air-list-to-vec (nth 0 bi))
-                                 (nth 1 bi) (nth 2 bi) (nth 3 bi) (if (fx< retcnt 0) '("mod-local" "var-results") '("mod-local"))))
-                       (fn-sigs1 (xa-sb-put lam-name (list (xa-list-len params) retcnt lam-caps rguards) (xa-air-l-st-fnsigs st-end)))
+                                 (xa-air-list-to-vec blks0)
+                                 (nth 1 bi) (nth 2 bi) (nth 3 bi) (if pe-p (cons "poly-eff" lattrs0) lattrs0)))
+                       (fs1 (xa-sb-put lam-name (list (xa-list-len params) retcnt lam-caps rguards) fs-end))
+                       (fn-sigs1 (if pe-p (put fs1 1 (put pe-m lam-name t)) fs1))
                        (nlifted (cons lam-fn (xa-air-l-st-lifted st-end)))
                        ;; Restore outer fn state while keeping shared module fields
                        (st-back (xa-air-l-st-restore-lam st st-end fn-sigs1 nlifted))
@@ -32859,11 +32902,14 @@
                           (list "f64")
                           (xa-air-l-n-vals (xa-air-l-retcnt-capacity retcnt) nil)))
                   (final-caps (if is-main (xa-air-l-st-rcaps st2) caps))
+                  (blks0 (nth 0 bi)) (fs0 (xa-air-l-st-fnsigs st)) (pe-m (get fs0 1))
+                  (attrs0 (xa-air-w13b-def-attrs fname fs0 (xa-air-l-def-fn-attrs def-item retcnt)))
+                  (attrs (if (and (mapp pe-m) (or (has pe-m fname) (has pe-m root) (and is-main (xa-air-l-pe-blks-p blks0 pe-m fs0))))
+                           (cons "poly-eff" attrs0) attrs0))
                   (fn (xa-air-mk-fn fname eparams rets 0 final-caps
-                        (xa-air-list-to-vec (nth 0 bi))
+                        (xa-air-list-to-vec blks0)
                         (nth 1 bi) (nth 2 bi) (nth 3 bi)
-                        (xa-dws-l-attach-locals st2
-                          (xa-air-w13b-def-attrs fname (xa-air-l-st-fnsigs st) (xa-air-l-def-fn-attrs def-item retcnt))))))
+                        (xa-dws-l-attach-locals st2 attrs))))
              (cons (xa-air-ok fn) st2))))))))
 
 ;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
@@ -64865,6 +64911,41 @@
            (and (fx>= (len s) 11) (equal (sub s 0 11) "rt_clo_ffi_"))
            (xa-air-rt-raw-fd-ptr-sym-p s)
            (equal s "rt_init_main_tc"))))
+
+;; True when `fn` can reach FFI/raw-memory writers via direct calls (`ffi`/`dyn` caps or effect-polymorphic `!e`).
+(def xa-air-opt-fn-raw-call-p (fn) -> bool
+  (let ((caps (xa-air-fn-caps fn)))
+    (or (and (numberp caps) (fx> (fxand caps 768) 0)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "poly-eff"))))
+
+;; True when `call.rt` target `cn` invokes an arbitrary closure/callback (could reach FFI via `!e`).
+(def- xa-air-opt-l-lut-rt-clo-p (cn) -> bool
+  (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_b_map_fold")
+      (equal cn "rt_b_xa_try") (equal cn "rt_call_clo") (equal cn "rt_call_clo_vec")))
+
+;; True when op `op` with args `as` can invoke a raw-memory/FFI writer or (when `clo-p` or `ffi-p`) arbitrary closure.
+(def xa-air-opt-raw-call-op-p (op as ffi-p clo-p) -> bool
+  (cond
+    ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.isa")) t)
+    ((or (equal op "call.clo") (equal op "h.mv.call")) (or ffi-p clo-p))
+    ((or (equal op "call") (equal op "call.u")) ffi-p)
+    ((equal op "call.rt")
+     (or ffi-p (let ((cn (xa-air-v-callee-name as)))
+                 (or (not (stringp cn)) (xa-air-rt-jit-skip-key-p cn)
+                     (and clo-p (xa-air-opt-l-lut-rt-clo-p cn))))))
+    (t nil)))
+
+;; True when `iv[i..n)` contains no raw-memory/FFI/closure call capable of clobbering a length header word.
+(def- xa-air-opt-licm-vl-iv-p ((iv vec) (i i64) (n i64) ffi-p) -> bool
+  (if (fx>= i n) t
+    (let ((ins (vec-ref iv i)))
+      (if (xa-air-opt-raw-call-op-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins) ffi-p nil) nil
+        (xa-air-opt-licm-vl-iv-p iv (fx+ i 1) n ffi-p)))))
+
+;; True when loop blocks `bids` in block-map `bm` contain no raw-memory/FFI/closure call under `ffi-p`.
+(def xa-air-opt-licm-vl-ok-p (bids bm ffi-p) -> bool
+  (if (null bids) t
+    (let ((iv (get bm (car bids))))
+      (if (xa-air-opt-licm-vl-iv-p iv 0 (vec-len iv) ffi-p) (xa-air-opt-licm-vl-ok-p (cdr bids) bm ffi-p) nil))))
 
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
 (def- xa-air-rt-jit-filter-keys (xs acc)
@@ -127655,13 +127736,13 @@ BJ U2 ^ !BJ0 xA8w
       r)))
 
 ;; True when `iv[i..n)` contains no op capable of overwriting a fixed-length vector/string length header word.
-(def- xa-air-opt-l-lut-iv-safe-p ((iv vec) (i i64) (n i64) body fx av-m) -> bool
+(def- xa-air-opt-l-lut-iv-safe-p ((iv vec) (i i64) (n i64) body fx av-m ffi-p) -> bool
   (if (fx>= i n) t
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (rem (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (cdr as) as))
            (bad (cond
-                  ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "syscall") (equal op "l.isa")
-                       (equal op "l.xchg") (equal op "l.cas") (equal op "l.xadd") (equal op "v.store")
+                  ((xa-air-opt-raw-call-op-p op as ffi-p t) t)
+                  ((or (equal op "l.xchg") (equal op "l.cas") (equal op "l.xadd") (equal op "v.store")
                        (equal op "l.memcpy") (equal op "l.memset") (equal op "l.tc.store")
                        (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) t)
                   ((or (equal op "l.store") (equal op "l.store.wb"))
@@ -127669,14 +127750,14 @@ BJ U2 ^ !BJ0 xA8w
                   ((equal op "l.storex")
                    (not (xa-air-opt-l-lut-store-safe-p t rem body fx av-m)))
                   (t nil))))
-      (if bad nil (xa-air-opt-l-lut-iv-safe-p iv (fx+ i 1) n body fx av-m)))))
+      (if bad nil (xa-air-opt-l-lut-iv-safe-p iv (fx+ i 1) n body fx av-m ffi-p)))))
 
 ;; True when every block in `bids` is free of vector/string header-clobbering writes or unsafe FFI/atomic ops.
-(def xa-air-opt-l-lut-body-safe-p (bids (blocks vec) body fx av-m) -> bool
+(def xa-air-opt-l-lut-body-safe-p (bids (blocks vec) body fx av-m ffi-p) -> bool
   (if (null bids) t
     (let ((iv (xa-air-blk-insts (vec-ref blocks (car bids)))))
-      (if (xa-air-opt-l-lut-iv-safe-p iv 0 (vec-len iv) body fx av-m)
-        (xa-air-opt-l-lut-body-safe-p (cdr bids) blocks body fx av-m) nil))))
+      (if (xa-air-opt-l-lut-iv-safe-p iv 0 (vec-len iv) body fx av-m ffi-p)
+        (xa-air-opt-l-lut-body-safe-p (cdr bids) blocks body fx av-m ffi-p) nil))))
 
 ;; True when total instructions across loop blocks `bids` do not exceed `lim`.
 (def xa-air-opt-l-lut-small-p (bids (blocks vec) (acc i64) (lim i64)) -> bool
@@ -148799,7 +148880,7 @@ BJ U2 ^ !BJ0 xA8w
 ;; A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
 (def- xa-air-opt-licm-sum-op (op sum)
   (let ((info (xa-air-op-info op))
-        (call (or (nth 3 sum)
+        (call (or (nth 3 sum) (equal op "h.mv.call")
                   (and (fx>= (len op) 4) (fx= (char-code-at op 0) 99) (fx= (char-code-at op 1) 97)
                        (fx= (char-code-at op 2) 108) (fx= (char-code-at op 3) 108)))))
     (if (null info)
@@ -148903,9 +148984,9 @@ BJ U2 ^ !BJ0 xA8w
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with optional immutable-string in-bounds context `cstr-cx` (`(cons ib-m slen-m)`).
-(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx))
+;; Loop context with optional immutable-string in-bounds context `cstr-cx` and raw-header-safe flag `vl-ok`.
+(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok)
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok))
 
 ;; Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
 (def xa-air-opt-licm-resolve (vn merged (k i64))
@@ -149039,7 +149120,7 @@ BJ U2 ^ !BJ0 xA8w
          (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
-         (vl-p (and (equal op "l.load") (equal dty "i64")
+         (vl-p (and (vec-ref cx 13) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
                     (or (not (vec-ref cx 11))
                         (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
@@ -149235,7 +149316,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast kept (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 
-;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
+;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged sv-nomv raw-call-p); returns updated state.
 (def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
@@ -149244,8 +149325,9 @@ BJ U2 ^ !BJ0 xA8w
     (if (null pre)
       gs
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
+             (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
              (cx (xa-air-opt-licm-mk-cx-ex (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
-                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx))
+                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok))
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
@@ -149376,7 +149458,7 @@ BJ U2 ^ !BJ0 xA8w
       (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
              (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl
                    (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map)
-                     (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv")))))
+                     (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv") (xa-air-opt-fn-raw-call-p fn)))))
         (if (fx= (vec-ref gs 3) 0)
           fn
           (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
@@ -158742,7 +158824,7 @@ BJ U2 ^ !BJ0 xA8w
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil)) (hname (xa-air-blk-name (vec-ref blocks h)))
          (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)))
     (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0)
-            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m))) nil
+            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m (xa-air-opt-fn-raw-call-p fn)))) nil
       (let* ((lp (vec h body bids (car latches) pre hname nil nil)) (rg (xa-air-opt-loop-region lp fx))
              (defs (xa-air-opt-loop-defs (cdr rg) blocks (map)))
              (out-us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map)))))
