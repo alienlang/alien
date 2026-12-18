@@ -143,3 +143,9 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 - **Link subsystems, features, and cited docs on first meaningful mention:** Whenever a changelog entry, overview, or guide names a subsystem or feature that has its own page in `docs/` (for example `[AlienServe](ALIEN-SERVE.md)`, `[AlienEmbed](ALIEN-EMBED.md)`, `[AlienFSM](ALIEN-FSM.md)`, `[AlienTouch](TOUCH.md)`, `[AlienDB](ALIEN-DB-GUIDE.md)`, `[AlienOS](ALIEN-OS-API.md)`, or `[OpenTelemetry](ALIEN-OTEL-DESIGN.md)`), link it with a clean relative Markdown path instead of leaving it as plain text or unlinked backticks.
 - **Avoid link clutter:** Link the first meaningful mention per page (or per major section in long guides), never repeat the same link in consecutive sentences, and verify every new relative link with `./tools/scripts/sync-doc-links.aln --check`.
+
+## Developer-First Pillar Guides & Technical Appendices
+
+- **Lead every top-level pillar guide with value and live benchmarks:** Place the headline benchmark summary and responsive Light/Dark SVG charts (plus showcase GIFs or real UI screenshots where applicable) prominently near the top of every top-level guide, never buried at line 800+.
+- **Keep top-level guides developer-oriented:** Focus the core guide on quickstart commands, copy-pasteable `.aln` API examples, practical architecture, and deployment workflows.
+- **Delegate low-level technical specs to dedicated appendix pages (`docs/<PILLAR>-INTERNALS.md`):** Move binary wire formats, VM opcodes, low-level ABI/reconciler state machines, and exhaustive proof checklists into a companion `docs/<PILLAR>-INTERNALS.md` appendix with clear bidirectional links so zero detail is lost while keeping top-level guides crisp and scannable.
