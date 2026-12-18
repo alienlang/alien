@@ -177,10 +177,28 @@
   (def- wasm-eff-cap ((mb i64)) -> i64
     (if (and (fx> mb 0) (fx<= mb (OTEL-WASM-STAGING-CAP))) mb (OTEL-WASM-STAGING-CAP)))
 
-  ;; Check whether provider p's incarnation is still active (status == 0: RUNNING or SHUTTING_DOWN).
+  ;; Check whether provider p's incarnation is still the live current incarnation:
+  ;; status(inc) == 0 (RUNNING/SHUTTING_DOWN) AND status(inc + 1) == 3 (not yet activated),
+  ;; catching same-cap reactivation without shutdown across all 64-slot rollovers.
   (def- (sync-inc-active-p !e) ((p (SyncTracerProvider !e))) -> bool (!trace !io)
-    (let ((st (otel-incarnation-status (synctracerprovider-inc-id p))))
-      (and (car st) (fx= (cdr st) 0))))
+    (let* ((inc (synctracerprovider-inc-id p))
+           (s0 (otel-incarnation-status inc))
+           (s1 (otel-incarnation-status (fx+ inc 1))))
+      (and (car s0) (fx= (cdr s0) 0) (car s1) (fx= (cdr s1) 3))))
+
+  ;; Check whether provider p's incarnation has not been superseded by inc + 1 or evicted from the 64-slot ring.
+  ;; Allows post-shutdown (status 1/2) stats and cap release while blocking stale handles after reactivation.
+  (def- (sync-inc-current-p !e) ((p (SyncTracerProvider !e))) -> bool (!trace !io)
+    (let* ((inc (synctracerprovider-inc-id p))
+           (s0 (otel-incarnation-status inc))
+           (s1 (otel-incarnation-status (fx+ inc 1))))
+      (and (car s0) (not (fx= (cdr s0) 3)) (car s1) (fx= (cdr s1) 3))))
+
+  ;; Short bounded backoff on sync shutdown ShWait (zero !actors so Wasm32 --caps trace,io stays valid).
+  (def- sync-wait-backoff ((steps i64) (stop-ns i64)) -> i64 !io
+    (if (or (fx<= steps 0) (fx>= (sys-time-ns) stop-ns))
+      0
+      (sync-wait-backoff (fx- steps 1) stop-ns)))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Pure OTEL_RAW_V1 Batch Decode & Single-Pass O(N) Greedy Sub-Batching
@@ -400,18 +418,22 @@
       (let ((r (otel-set-sampler-cfg (synctracerprovider-cap p) mode-bits ratio-ppm)))
         (if (car r) (res/Ok t) (res/Err (pair-err-str (cdr r)))))))
 
-  ;; Read an ordered 7-counter runtime accounting snapshot for provider p.
+  ;; Read an ordered 7-counter runtime accounting snapshot for provider p (guards against stale handles).
   (def (otel-stats !e) ((p (SyncTracerProvider !e))) -> (res/Result OtelStats str) (!trace !io)
-    (let ((r (otel-stats-snapshot (synctracerprovider-cap p))))
-      (if (not (car r))
-        (res/Err (pair-err-str (cdr r)))
-        (let ((v (cdr r)))
-          (res/Ok (make-otelstats (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))))))
+    (if (not (sync-inc-current-p p))
+      (res/Err "stale-provider-incarnation")
+      (let ((r (otel-stats-snapshot (synctracerprovider-cap p))))
+        (if (not (car r))
+          (res/Err (pair-err-str (cdr r)))
+          (let ((v (cdr r)))
+            (res/Ok (make-otelstats (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6))))))))
 
-  ;; Release the OtelDrainCap held by provider p after shutdown.
+  ;; Release the OtelDrainCap held by provider p after verifying p was not superseded by a newer incarnation.
   (def (otel-sync-release !e) ((p (SyncTracerProvider !e))) -> (res/Result bool str) (!trace !io)
-    (let ((r (otel-release-drain-cap (synctracerprovider-cap p))))
-      (if (car r) (res/Ok t) (res/Err (pair-err-str (cdr r))))))
+    (if (not (sync-inc-current-p p))
+      (res/Err "stale-provider-incarnation")
+      (let ((r (otel-release-drain-cap (synctracerprovider-cap p))))
+        (if (car r) (res/Ok t) (res/Err (pair-err-str (cdr r)))))))
 
   ;; Decode drained OTEL_RAW_V1 bytes preserving valid sibling spans and returning (sub-batches . decode-errors).
   (def- (decode-and-subbatch !s) ((p (SyncTracerProvider !s)) (raws (vec str)) (cap-bytes i64))
@@ -432,27 +454,33 @@
         ((cdr fc) (StepDone sp bt de))
         (t (StepMore fid sp bt de)))))
 
-  ;; Execute one sync-op guarded drain-encode-export-ack-fence chunk (up to 64 spans, all sub-batches acked inline).
+  ;; Execute one sync-op guarded drain-encode-export-ack-fence chunk.
+  ;; Unbounded (max-batch-bytes == 0) drains up to 128 spans into 1 batch (1 immediate ack);
+  ;; bounded (max-batch-bytes > 0) drains up to 16 spans with K=16 immediate per-sub-batch acks (lean Wasm32).
   (def- (flush-one-chunk !e) ((p (SyncTracerProvider !e)) (fid0 i64)) -> FlushStep (!trace !io !e)
     (let* ((cap (synctracerprovider-cap p))
            (sink (synctracerprovider-sink p))
+           (mb (synctracerprovider-max-batch-bytes p))
+           (unbounded (fx<= mb 0))
            (raw-r
              (otel-with-sync-op (tok cap)
                (let ((f-pair (if (fx> fid0 0) (cons t fid0) (otel-flush-fence-begin cap))))
                  (if (not (car f-pair))
                    (cons t (StepErr (pair-err-str (cdr f-pair))))
                    (let* ((fid (cdr f-pair))
-                          (dr (otel-ring-drain-op tok 64)))
+                          (dr (otel-ring-drain-op tok (if unbounded 128 16))))
                      (if (not (car dr))
                        (cons t (StepErr (pair-err-str (cdr dr))))
                        (let ((raws (cdr dr)))
                          (if (fx= (len raws) 0)
                            (cons t (check-fence-step cap fid 0 0 0))
-                           (match (decode-and-subbatch p raws (synctracerprovider-max-batch-bytes p))
+                           (match (decode-and-subbatch p raws (if unbounded 0 mb))
                              ((res/Err e) (cons t (StepErr e)))
                              ((res/Ok sbs-de)
                               (let ((sbs (car sbs-de)) (de (cdr sbs-de)))
-                                (match (otel-ack-sbs-inline 64 tok sink sbs 0 0)
+                                (match (if unbounded
+                                         (otel-ack-sbs-inline 1 tok sink sbs 0 0)
+                                         (otel-ack-sbs-inline 16 tok sink sbs 0 0))
                                   ((res/Err e) (cons t (StepErr e)))
                                   ((res/Ok cnts)
                                    (cons t (check-fence-step cap fid (car cnts) (cdr cnts) de))))))))))))))))
@@ -463,7 +491,10 @@
                          (deadline-ns i64) (empty-spins i64)) -> (res/Result FlushStats str) (!trace !io !e)
     (match (flush-one-chunk p fid)
       ((StepErr e) (res/Err e))
-      ((StepDone ds db dde) (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t)))
+      ((StepDone ds db dde)
+       (if (and (fx> deadline-ns 0) (fx> (sys-time-ns) deadline-ns))
+         (res/Err "flush-timeout")
+         (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
       ((StepMore nfid ds db dde)
        (let ((es (if (and (fx= ds 0) (fx= dde 0)) (fx+ empty-spins 1) 0)))
          (if (or (and (fx> deadline-ns 0) (fx>= (sys-time-ns) deadline-ns)) (fx>= es 2048))
@@ -477,7 +508,7 @@
       (res/Err "stale-provider-incarnation")
       (flush-loop p 0 0 0 0 (compute-deadline-ns timeout-ms) 0)))
 
-  ;; Execute one sync-op raw-sink chunk clamping sub-batch size <= 65,536 B and acking inline on status == 0.
+  ;; Execute one sync-op raw-sink chunk draining up to 16 spans, clamping <= 65,536 B, and acking inline on status == 0.
   (def- (flush-one-chunk-raw !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e)) (fid0 i64))
                                     -> FlushStep (!trace !io !e)
     (let* ((cap (synctracerprovider-cap p))
@@ -488,7 +519,7 @@
                  (if (not (car f-pair))
                    (cons t (StepErr (pair-err-str (cdr f-pair))))
                    (let* ((fid (cdr f-pair))
-                          (dr (otel-ring-drain-op tok 64)))
+                          (dr (otel-ring-drain-op tok 16)))
                      (if (not (car dr))
                        (cons t (StepErr (pair-err-str (cdr dr))))
                        (let ((raws (cdr dr)))
@@ -498,7 +529,7 @@
                              ((res/Err e) (cons t (StepErr e)))
                              ((res/Ok sbs-de)
                               (let ((sbs (car sbs-de)) (de (cdr sbs-de)))
-                                (match (otel-ack-sbs-raw-inline 64 tok raw-sink sbs 0 0)
+                                (match (otel-ack-sbs-raw-inline 16 tok raw-sink sbs 0 0)
                                   ((res/Err e) (cons t (StepErr e)))
                                   ((res/Ok cnts)
                                    (cons t (check-fence-step cap fid (car cnts) (cdr cnts) de))))))))))))))))
@@ -509,7 +540,10 @@
                                 (sp i64) (bt i64) (de i64) (dl i64) (es i64)) -> (res/Result FlushStats str) (!trace !io !e)
     (match (flush-one-chunk-raw p raw-sink fid)
       ((StepErr e) (res/Err e))
-      ((StepDone ds db dde) (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t)))
+      ((StepDone ds db dde)
+       (if (and (fx> dl 0) (fx> (sys-time-ns) dl))
+         (res/Err "flush-timeout")
+         (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
       ((StepMore nfid ds db dde)
        (let ((nes (if (and (fx= ds 0) (fx= dde 0)) (fx+ es 1) 0)))
          (if (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (fx>= nes 2048))
@@ -572,7 +606,9 @@
           ((res/Ok v)
            (let ((done-p (at v 0)) (nfid (at v 1)) (ds (at v 2)) (db (at v 3)) (dde (at v 4)) (nstg (at v 5)))
              (if done-p
-               (cons nstg (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t)))
+               (if (and (fx> dl 0) (fx> (sys-time-ns) dl))
+                 (cons nstg (res/Err "flush-timeout"))
+                 (cons nstg (res/Ok (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
                (let ((nes (if (and (fx= ds 0) (fx= dde 0)) (fx+ es 1) 0)))
                  (if (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (fx>= nes 2048))
                    (cons nstg (res/Err "flush-timeout"))
@@ -585,18 +621,21 @@
       (cons stg (res/Err "stale-provider-incarnation"))
       (wasm-stage-loop p stg 0 0 0 0 (compute-deadline-ns timeout-ms) 0)))
 
-  ;; Execute one shutdown drain chunk inside otel-with-sync-op, waiting on "shutdown-not-empty" until deadline.
+  ;; Execute one shutdown drain chunk inside otel-with-sync-op, waiting on active spans until deadline.
+  ;; Unbounded (max-batch-bytes == 0) drains 128 spans into 1 batch; bounded drains 16 spans with K=16 immediate acks.
   (def- (shutdown-one-chunk !e) ((p (SyncTracerProvider !e)) (force-incomplete bool) (base-disc i64)
                                  (base-mat i64) (had-derrs bool)) -> ShutStep (!trace !io !e)
     (let* ((cap (synctracerprovider-cap p))
            (inc (synctracerprovider-inc-id p))
            (sink (synctracerprovider-sink p))
+           (mb (synctracerprovider-max-batch-bytes p))
+           (unbounded (fx<= mb 0))
            (raw-r
              (otel-with-sync-op (tok cap)
                (if force-incomplete
                  (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                    (cons t (ShErr "shutdown-timeout")))
-                 (let ((dr (otel-ring-drain-op tok 64)))
+                 (let ((dr (otel-ring-drain-op tok (if unbounded 128 16))))
                    (if (not (car dr))
                      (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                        (cons t (ShErr (pair-err-str (cdr dr)))))
@@ -615,13 +654,15 @@
                              (t
                               (let ((_fi (if clean-p (otel-finish-shutdown-op tok nil inc) fs)))
                                 (cons t (ShErr (if clean-p ferr "shutdown-incomplete")))))))
-                         (match (decode-and-subbatch p raws (synctracerprovider-max-batch-bytes p))
+                         (match (decode-and-subbatch p raws (if unbounded 0 mb))
                            ((res/Err e)
                             (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                               (cons t (ShErr e))))
                            ((res/Ok sbs-de)
                             (let ((sbs (car sbs-de)) (de (cdr sbs-de)))
-                              (match (otel-ack-sbs-inline 64 tok sink sbs 0 0)
+                              (match (if unbounded
+                                       (otel-ack-sbs-inline 1 tok sink sbs 0 0)
+                                       (otel-ack-sbs-inline 16 tok sink sbs 0 0))
                                 ((res/Err e)
                                  (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                                    (cons t (ShErr e))))
@@ -629,28 +670,33 @@
                                  (cons t (ShMore (car cnts) (cdr cnts) de)))))))))))))))
       (if (car raw-r) (cdr raw-r) (ShErr (pair-err-str (cdr raw-r))))))
 
-  ;; Tail-recursive sync shutdown drain loop waiting for active_spans == 0 within deadline-ns.
+  ;; Tail-recursive sync shutdown drain loop waiting for active_spans == 0 until deadline-ns (0 = unbounded).
   (def- (shutdown-loop !e) ((p (SyncTracerProvider !e)) (sp i64) (bt i64) (de i64) (dl i64)
-                            (b-disc i64) (b-mat i64) (wspins i64)) -> (res/Result ShutdownStats str) (!trace !io !e)
-    (let ((timed-out (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (and (fx= dl 0) (fx>= wspins 1024)))))
+                            (b-disc i64) (b-mat i64)) -> (res/Result ShutdownStats str) (!trace !io !e)
+    (let ((timed-out (and (fx> dl 0) (fx>= (sys-time-ns) dl))))
       (match (shutdown-one-chunk p timed-out b-disc b-mat (fx> de 0))
         ((ShErr e) (res/Err e))
         ((ShDone ds db dde)
          (res/Ok (make-shutdownstats t nil (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
         ((ShMore ds db dde)
-         (shutdown-loop p (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat 0))
+         (shutdown-loop p (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat))
         ((ShWait)
-         (shutdown-loop p sp bt de dl b-disc b-mat (fx+ wspins 1))))))
+         (sync-wait-backoff 64 (fx+ (sys-time-ns) 100000))
+         (shutdown-loop p sp bt de dl b-disc b-mat)))))
 
-  ;; Inspect incarnation terminal status prior to sync shutdown so repeated shutdown is idempotent.
+  ;; Inspect incarnation terminal status and supersession prior to sync shutdown so repeated shutdown is idempotent
+  ;; while superseded stale handles are rejected fail-closed.
   (def- check-pre-shutdown-status ((inc i64)) -> (? (res/Result ShutdownStats str)) (!trace !io)
     (let* ((st-p (otel-incarnation-status inc))
-           (st (if (car st-p) (cdr st-p) 3)))
+           (st (if (car st-p) (cdr st-p) 3))
+           (st1-p (otel-incarnation-status (fx+ inc 1)))
+           (st1 (if (car st1-p) (cdr st1-p) 3)))
       (cond
-        ((fx= st 0) nil)
         ((fx= st 1) (res/Ok (make-shutdownstats t t (empty-flush-stats t))))
         ((fx= st 2) (res/Err "shutdown-incomplete"))
-        (t (res/Err "incarnation-outcome-expired")))))
+        ((fx= st 3) (res/Err "incarnation-outcome-expired"))
+        ((not (fx= st1 3)) (res/Err "stale-provider-incarnation"))
+        (t nil))))
 
   ;; Shut down provider p: calls otel-provider-begin-shutdown BEFORE entering otel-with-sync-op (S14-1, S15-1),
   ;; waits for active_spans == 0 within timeout-ms, supports resume from SHUTTING_DOWN, and is idempotent.
@@ -666,9 +712,9 @@
             (let* ((sn0 (otel-stats-snapshot cap))
                    (b-disc (if (car sn0) (at (cdr sn0) 4) 0))
                    (b-mat (if (car sn0) (at (cdr sn0) 5) 0)))
-              (shutdown-loop p 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat 0)))))))
+              (shutdown-loop p 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat)))))))
 
-  ;; Execute one raw-sink shutdown drain chunk with <= 65,536 B clamping and scalar ack (Wasm32 FFI shutdown).
+  ;; Execute one raw-sink shutdown drain chunk (16 spans max, <= 65,536 B clamping, K=16 immediate scalar ack).
   (def- (shutdown-one-chunk-raw !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e))
                                         (force-incomplete bool) (base-disc i64) (base-mat i64) (had-derrs bool))
                                        -> ShutStep (!trace !io !e)
@@ -680,7 +726,7 @@
                (if force-incomplete
                  (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                    (cons t (ShErr "shutdown-timeout")))
-                 (let ((dr (otel-ring-drain-op tok 64)))
+                 (let ((dr (otel-ring-drain-op tok 16)))
                    (if (not (car dr))
                      (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                        (cons t (ShErr (pair-err-str (cdr dr)))))
@@ -705,7 +751,7 @@
                               (cons t (ShErr e))))
                            ((res/Ok sbs-de)
                             (let ((sbs (car sbs-de)) (de (cdr sbs-de)))
-                              (match (otel-ack-sbs-raw-inline 64 tok raw-sink sbs 0 0)
+                              (match (otel-ack-sbs-raw-inline 16 tok raw-sink sbs 0 0)
                                 ((res/Err e)
                                  (let ((_fi (otel-finish-shutdown-op tok nil inc)))
                                    (cons t (ShErr e))))
@@ -713,19 +759,20 @@
                                  (cons t (ShMore (car cnts) (cdr cnts) de)))))))))))))))
       (if (car raw-r) (cdr raw-r) (ShErr (pair-err-str (cdr raw-r))))))
 
-  ;; Tail-recursive raw-sink shutdown loop for Wasm32 FFI providers.
+  ;; Tail-recursive raw-sink shutdown loop for Wasm32 FFI providers (dl == 0 waits until drained).
   (def- (shutdown-raw-loop !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e))
-                                   (sp i64) (bt i64) (de i64) (dl i64) (b-disc i64) (b-mat i64) (wspins i64))
+                                   (sp i64) (bt i64) (de i64) (dl i64) (b-disc i64) (b-mat i64))
                                   -> (res/Result ShutdownStats str) (!trace !io !e)
-    (let ((timed-out (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (and (fx= dl 0) (fx>= wspins 1024)))))
+    (let ((timed-out (and (fx> dl 0) (fx>= (sys-time-ns) dl))))
       (match (shutdown-one-chunk-raw p raw-sink timed-out b-disc b-mat (fx> de 0))
         ((ShErr e) (res/Err e))
         ((ShDone ds db dde)
          (res/Ok (make-shutdownstats t nil (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
         ((ShMore ds db dde)
-         (shutdown-raw-loop p raw-sink (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat 0))
+         (shutdown-raw-loop p raw-sink (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat))
         ((ShWait)
-         (shutdown-raw-loop p raw-sink sp bt de dl b-disc b-mat (fx+ wspins 1))))))
+         (sync-wait-backoff 64 (fx+ (sys-time-ns) 100000))
+         (shutdown-raw-loop p raw-sink sp bt de dl b-disc b-mat)))))
 
   ;; Shut down a Wasm32 FFI provider using scalar-returning raw-sink with strict <= 65,536 B sub-batching.
   (def (otel-shutdown-raw !e !s) ((p (SyncTracerProvider !s)) (raw-sink (OtelRawSink !e)) (timeout-ms i64))
@@ -740,7 +787,7 @@
             (let* ((sn0 (otel-stats-snapshot cap))
                    (b-disc (if (car sn0) (at (cdr sn0) 4) 0))
                    (b-mat (if (car sn0) (at (cdr sn0) 5) 0)))
-              (shutdown-raw-loop p raw-sink 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat 0)))))))
+              (shutdown-raw-loop p raw-sink 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. ACR Background BatchSpanProcessor (ActorTracerProvider(!e), S6-3)
@@ -778,18 +825,18 @@
 
   ;; Cooperatively yielding shutdown loop used inside the ACR background actor so concurrent spans can finish.
   (def- (bsp-shutdown-loop !e) ((p (SyncTracerProvider !e)) (sp i64) (bt i64) (de i64) (dl i64)
-                                (b-disc i64) (b-mat i64) (wspins i64))
+                                (b-disc i64) (b-mat i64))
                                -> (res/Result ShutdownStats str) (!trace !io !actors !e)
-    (let ((timed-out (or (and (fx> dl 0) (fx>= (sys-time-ns) dl)) (and (fx= dl 0) (fx>= wspins 1024)))))
+    (let ((timed-out (and (fx> dl 0) (fx>= (sys-time-ns) dl))))
       (match (shutdown-one-chunk p timed-out b-disc b-mat (fx> de 0))
         ((ShErr e) (res/Err e))
         ((ShDone ds db dde)
          (res/Ok (make-shutdownstats t nil (make-flushstats (fx+ sp ds) (fx+ bt db) (fx+ de dde) 0 t))))
         ((ShMore ds db dde)
-         (bsp-shutdown-loop p (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat 0))
+         (bsp-shutdown-loop p (fx+ sp ds) (fx+ bt db) (fx+ de dde) dl b-disc b-mat))
         ((ShWait)
          (recv-match ((:after 1) t))
-         (bsp-shutdown-loop p sp bt de dl b-disc b-mat (fx+ wspins 1))))))
+         (bsp-shutdown-loop p sp bt de dl b-disc b-mat)))))
 
   ;; Run cooperative shutdown inside the ACR background processor actor.
   (def- (bsp-do-shutdown !e) ((p (SyncTracerProvider !e)) (timeout-ms i64))
@@ -804,7 +851,7 @@
             (let* ((sn0 (otel-stats-snapshot cap))
                    (b-disc (if (car sn0) (at (cdr sn0) 4) 0))
                    (b-mat (if (car sn0) (at (cdr sn0) 5) 0)))
-              (bsp-shutdown-loop p 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat 0)))))))
+              (bsp-shutdown-loop p 0 0 0 (compute-deadline-ns timeout-ms) b-disc b-mat)))))))
 
   ;; Background actor loop serving flush, incarnation-scoped set-sampler (initial last-ver = -1), shutdown, and ticks.
   (def- (bsp-actor-loop !e) ((p (SyncTracerProvider !e)) (delay-ms i64) (last-ver i64)) -> i64 (!trace !io !actors !e)
@@ -831,39 +878,30 @@
          (let ((_tick (otel-force-flush p d)))
            (bsp-actor-loop p d last-ver))))))
 
-  ;; Remove proxy pid px from the watcher waiter list in O(in-flight RPCs).
-  (def- remove-waiter ((ws (list (pid BspReply))) (px (pid BspReply)) (acc (list (pid BspReply))))
-                      -> (list (pid BspReply))
-    (cond
-      ((null ws) acc)
-      ((equal (car ws) px) (remove-waiter (cdr ws) px acc))
-      (t (remove-waiter (cdr ws) px (cons (car ws) acc)))))
-
   ;; Broadcast BspProcDown to all registered in-flight RPC proxies when proc-pid exits or crashes.
   (def- notify-waiters-down ((ws (list (pid BspReply)))) -> i64 !actors
     (if (null ws)
       0
       (progn (send (car ws) (BspProcDown)) (notify-waiters-down (cdr ws)))))
 
-  ;; Post-crash watcher loop answering late WatchReg with BspProcDown until idle timeout (zero permanent leak).
+  ;; Post-crash watcher loop parked indefinitely so even late (>60s) RPCs get BspProcDown immediately.
   (def- bsp-watcher-dead-loop () -> i64 !actors
     (recv-match
       ((WatchReg px) (send px (BspProcDown)) (bsp-watcher-dead-loop))
-      ((WatchUnreg _px) (bsp-watcher-dead-loop))
-      ((:after 60000) 0)))
+      ((WatchUnreg _px) (bsp-watcher-dead-loop))))
 
-  ;; Named watcher actor entry holding the ONLY (monitor proc-pid) node (zero escaping closure).
+  ;; Named watcher actor entry holding the ONLY (monitor proc-pid) node with an O(1) waiter map.
   (def- bsp-watcher-entry ((proc-pid (pid BspMsg)) (inc-id i64)) -> i64 (!trace !io !actors)
     (monitor proc-pid)
-    (bsp-watcher-loop inc-id nil))
+    (bsp-watcher-loop inc-id (map)))
 
-  ;; Single persistent monitor watcher holding the ONLY (monitor proc-pid) node for the entire incarnation.
-  (def- bsp-watcher-loop ((inc-id i64) (ws (list (pid BspReply)))) -> i64 (!trace !io !actors)
+  ;; Single persistent monitor watcher holding the ONLY (monitor proc-pid) node and O(1) map of active proxies.
+  (def- bsp-watcher-loop ((inc-id i64) (ws (map (pid BspReply) bool))) -> i64 (!trace !io !actors)
     (recv-match
-      ((WatchReg px) (bsp-watcher-loop inc-id (cons px ws)))
-      ((WatchUnreg px) (bsp-watcher-loop inc-id (remove-waiter ws px nil)))
+      ((WatchReg px) (bsp-watcher-loop inc-id (put ws px t)))
+      ((WatchUnreg px) (bsp-watcher-loop inc-id (del ws px)))
       ((list 'down _dead _reason)
-       (notify-waiters-down ws)
+       (notify-waiters-down (map-keys ws))
        (let* ((st-p (otel-incarnation-status inc-id))
               (st (if (car st-p) (cdr st-p) 3)))
          (if (fx= st 0) (bsp-watcher-dead-loop) 0)))))
