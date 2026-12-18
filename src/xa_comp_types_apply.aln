@@ -893,7 +893,7 @@
          (sktmap (xa-gtyp-skolem-tmap (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil))
          (ptmap (xa-gtyp-tmap-merge (xa-gtyp-tmap-names tmap) tmap sktmap))
          (env0 (xa-gtyp-env-bind-params (nth 2 frec) (xa-gtyp-raw-list rawps ptmap st0 nil) (cons nil nil)))
-         (state (xa-gtyp-make-state fn funs ft2 st0 (get msets fn) grtbl t sktmap wlim))
+         (state (xa-gtyp-make-state fn funs ft2 st0 (get msets fn) grtbl 'slow sktmap wlim))
          (d0 (xa-gtyp-with-fn fn (xa-gtyp-init-dyn st0 wlim w)))
          (er (xa-gtyp-eval (xa-typ-last-expr (nth 3 frec)) env0 nil state (cons (xa-avl-put " ?probe" t (car d0)) (cdr d0)))))
     (cons (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil) (if (null wlim) w (cdr (cdr er))))))
@@ -928,13 +928,14 @@
                (gr2 (if pchg (xa-sb-put pkey pres1 gr1) gr1)))
           (xa-gtyp-flags-round (cdr cands) funs ft2 st0 msets gr2 (or changed bchg pchg) wlim (cdr pr)))))))
 
-;; Iterates optimistic bottom flags to convergence, or drops all flags at the round cap.
+;; Iterates optimistic bottom flags to convergence, returning `#(grtbl w converged-p)`.
 (def xa-gtyp-flags-fix (cands funs ft2 st0 msets grtbl rounds wlim w)
-  (if (> rounds 64) (cons (xa-gtyp-flags-clear cands grtbl) w)
+  (if (> rounds 64)
+    (vec (xa-gtyp-flags-clear cands grtbl) w nil)
     (let ((r (xa-gtyp-flags-round cands funs ft2 st0 msets grtbl nil wlim w)))
       (if (nth 1 r)
         (xa-gtyp-flags-fix cands funs ft2 st0 msets (car r) (+ rounds 1) wlim (nth 2 r))
-        (cons (car r) (nth 2 r))))))
+        (vec (car r) (nth 2 r) t)))))
 
 ;; Drops the bottom flags of every candidate when the fixpoint fails to converge.
 (def- xa-gtyp-flags-clear (cands grtbl)
@@ -1124,6 +1125,66 @@
      (xa-gtyp-fold-err (cat "argument to " callee) state
        (xa-cat4 " expected " (xa-gtyp-fmt-eval (car fps) (car dyn) nil) ", got " (xa-gtyp-fmt-eval (car args) (car dyn) nil))))
     (t (xa-gtyp-chk-bot-sinks callee (cdr args) (cdr fps) state dyn))))
+
+;; O(1) argument-skipping return-type lookup during non-generic return inference (`isinf = t`, `wlim = nil`,
+;; non-strict, tail-position or UV-free): when a callee's return type cannot depend on its arguments, skip evaluating
+;; them (`xa-gtyp-chk-defuns-idx` still type-checks every argument with `isinf = nil`).
+;; Returns `(cons t (ret . dyn))` or nil.
+(def xa-gtyp-inf-fast-call (hn args env state dyn)
+  (let ((hlen (len hn)))
+    (if (or (fx= hlen 0) (fx= (at hn 0) 95) (xa-avl-get hn (car env)) (xa-gtyp-std-poly-p hn)
+            (not (null (xa-gtrec-op-name (xa-bi-name hn)))) (xa-nt-cast-head-p hn))
+      nil
+      (let* ((ghit (xa-gtyp-raw-signature hn state))
+             (midx (vec-ref state 11))
+             (mono (if (and ghit midx) (get midx hn) nil)))
+        (cond
+          (mono
+           (let ((argc (xa-list-len args)))
+             (cond
+               ((not (fx= argc (at mono 0))) (cons t (cons nil dyn)))
+               ((at mono 2) (cons t (cons (at mono 3) dyn)))
+               (t (cons t (xa-gtyp-apcv-grhit-ret hn (xa-sb-get-val hn (vec-ref state 5))
+                            (xa-sb-get-val hn (vec-ref state 2)) (vec-ref state 0) (vec-ref state 3) t t dyn))))))
+          ((not (null ghit)) nil)
+          ((xa-sb-has-p hn (vec-ref state 1))
+           (let* ((grhit (xa-sb-get-val hn (vec-ref state 5)))
+                  (fnidx (vec-ref state 12))
+                  (fnent (if (null fnidx) nil (get fnidx hn))))
+             (if (and (null grhit) (not (equal hn (vec-ref state 0))) (not (null fnent)))
+               (cons t (cons (at fnent 2) dyn))
+               (cons t (xa-gtyp-apcv-grhit-ret hn grhit (if fnent nil (xa-sb-get-val hn (vec-ref state 2)))
+                         (vec-ref state 0) (vec-ref state 3) t nil dyn)))))
+          (t
+           (let* ((bn (xa-bi-name hn))
+                  (argc (xa-list-len args))
+                  (bi (case (at bn 0)
+                        (98 (if (and (fx= argc 2) (equal bn "byte")) "i64" nil))
+                        (99 (cond ((and (fx= argc 2) (equal bn "cat")) "str")
+                                  ((and (fx= argc 2) (equal bn "char-code-at")) "i64") (t nil)))
+                        (101 (if (and (fx= argc 2) (or (equal bn "eq") (equal bn "equal"))) "bool" nil))
+                        (102 (cond ((and (fx= argc 1) (equal bn "f64p")) "bool")
+                                   ((and (fx= argc 2) (fx>= (len bn) 3) (fx= (at bn 1) 120))
+                                    (cond
+                                      ((xa-str-in bn "fx+" "fx-" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
+                                         "fxshl" "fxshr" "fxmulhi")
+                                       "i64")
+                                      ((xa-str-in bn "fx=" "fx<" "fx>" "fx<=" "fx>=") "bool")
+                                      (t nil)))
+                                   (t nil)))
+                        (105 (if (and (fx= argc 1) (equal bn "i64-vec-len")) "i64" nil))
+                        (108 (if (and (fx= argc 1) (equal bn "len")) "i64" nil))
+                        (109 (cond ((and (fx= argc 1) (equal bn "mapp")) "bool")
+                                   ((and (fx= argc 1) (equal bn "map-len")) "i64") (t nil)))
+                        (110 (if (and (fx= argc 1) (xa-str-in bn "null" "not" "numberp")) "bool" nil))
+                        (112 (if (and (fx= argc 1) (equal bn "pairp")) "bool" nil))
+                        (115 (cond ((and (fx= argc 1) (equal bn "str")) "str")
+                                   ((and (fx= argc 1) (or (equal bn "symbolp") (equal bn "stringp"))) "bool")
+                                   ((and (fx= argc 1) (equal bn "string-length")) "i64") (t nil)))
+                        (118 (cond ((and (fx= argc 1) (equal bn "vecp")) "bool")
+                                   ((and (fx= argc 1) (equal bn "vec-len")) "i64") (t nil)))
+                        (else nil))))
+             (if (null bi) nil (cons t (cons bi dyn))))))))))
 
 ;; Core generic call-site type inference/checking handling polymorphic user functions, higher-order calls,
 ;; `(future T)` thunks, generic structs/ADTs, tuples, and builtins.

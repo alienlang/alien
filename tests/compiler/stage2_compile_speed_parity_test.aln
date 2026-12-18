@@ -1,0 +1,987 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/stage2_compile_speed_parity_test.aln -- Differential parity & soundness gate for compile-speed paths.
+;;;
+;;; Verifies:
+;;;   1. Exact -O1 vs -O2 runtime parity + --verify-ir across a corpus exercising:
+;;;      - Dense RA loc-v allocation, spills, coalescing, and callee-saved eviction across high register pressure.
+;;;      - GVN 5-slot av-state, predicated CSE, terminal-block no-s skip, and barrier invalidation.
+;;;      - AIR-H relational/interval IPA prefilter, dirty rounds, and map-fold narrowing.
+;;;      - sbpos 7-slot vector states, dominance proofs, strength reduction, and br-select single rebuild.
+;;;      - Non-generic return-type inference fast call path and dropped-user-fn typecheck fusion.
+;;;   2. Generics-enabled soundness tests (with polymorphic defs so `xa-gtyp-inf-fast-call`/`-bi` execute):
+;;;      - Untyped `i64-vec-ref` acceptance reproducer compiles and produces exact expected output.
+;;;      - Unannotated caller passing an ill-typed argument through `xa-gtyp-inf-fast-call` is rejected.
+;;;      - Genuinely dropped `def-` dead+kept dual-error fixtures (mono, generic, dead-calling-live with an earlier
+;;;        kept error, dead invalid type-arg annotation, dead 2-round inference chains, independent dead/kept generic
+;;;        cycle DFS order, caps+dead ordering, and eager dead check without fast-call) preserve exact diagnostic
+;;;        parity across -O1, -O2, -Os, --verify-ir, --check-only, --no-shake, --out-obj, wasm32-wasi, --jit-aln,
+;;;        and --xao-cache.
+;;;      - Multi-error fast-call ordering reports the inferred caller before the later body-checked callee, including
+;;;        inside `defmacro` macro-scratch expansion, `--jit-aln`, and `-O1 --xao-cache`.
+;;;      - Bottom-flag probe soundness (`c1` kept + dropped `def-` and `c2` generic-param struct probes) disables
+;;;        fast-call argument skipping so probe-time type errors are never masked.
+;;;      - Partial dead-closure reuse (with clean kept functions in `d-clos`) preserves `post-r1` dirty seeding and
+;;;        kept-to-dead mention (`dment`) re-walking without taking the all-dirty fallback.
+;;;      - `--no-typecheck` accepts genuinely dropped dead type errors while still rejecting dead arity errors.
+;;;      - Symbols ending in trailing spaces/colons report unbound variable rather than index out of bounds.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS/FAIL for one check and return updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
+
+;; True when string `hay` contains substring `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; First line of compiler output (the diagnostic message without internal compiler backtrace frames).
+(def- first-line ((text str)) -> str
+  (let* ((t0 (s/trim text))
+         (nl (string-find t0 "\n" 0)))
+    (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Run a compile command that must fail and contain `want` (and optionally exclude `forbid`).
+(def- chk-err ((cmd (list str)) (want str) (forbid str) (msg str) (fail i64)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd cmd ""))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0))
+                  (has-sub out want)
+                  (or (fx= (len forbid) 0) (not (has-sub out forbid))))))
+    (chk ok msg out fail)))
+
+;; Build the positive parity corpus covering RA pressure, GVN, IPA narrowing, sbpos, br-select, and typed calls.
+(def- parity-corpus () -> str
+  (cat
+    ";; Non-generic typed callees exercising O(1) inference fast-call in tail and non-tail positions.\n"
+    "(def- leaf-add ((a i64) (b i64)) -> i64 (fx+ (fx* a 3) b))\n"
+    "(def- leaf-mix ((a i64) (b i64) (c i64)) -> i64 (leaf-add (fx+ a c) (fx- b c)))\n"
+    ";; High register-pressure loop with spills, cross-call live values, and floats (RA dense loc-v).\n"
+    "(def- opaque-step ((k i64)) -> i64 (if (fx= (fxmod k 2) 0) (fx+ k 1) (fx- k 1)))\n"
+    "(def- ra-pressure ((n i64) (a i64) (b i64) (c i64) (d i64)\n"
+    "                   (e i64) (f i64) (g i64) (h i64) (x f64) (y f64)) -> i64\n"
+    "  (if (fx<= n 0)\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ (fx+ g h) (f64->int (f64+ x y)))))\n"
+    "    (let* ((k (opaque-step n))\n"
+    "           (a1 (fx+ a k)) (b1 (fx+ b (fx* c 2))) (c1 (fx- c d)) (d1 (fx+ d e))\n"
+    "           (e1 (fx+ e f)) (f1 (fx- f g)) (g1 (fx+ g h)) (h1 (fx+ h a))\n"
+    "           (x1 (f64+ x (f64 0.5))) (y1 (f64- y (f64 0.25))))\n"
+    "      (ra-pressure (fx- n 1) a1 b1 c1 d1 e1 f1 g1 h1 x1 y1))))\n"
+    ";; Predicated GVN + terminal-block CSE + sbpos dominance proofs + br-select.\n"
+    "(def- gvn-sbpos ((xs (vec i64)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n)\n"
+    "    acc\n"
+    "    (let* ((v (vec-ref xs i))\n"
+    "           (t1 (fx+ (fx* v 5) (fxand i 7)))\n"
+    "           (t2 (fx+ (fx* v 5) (fxand i 7)))\n"
+    "           (sel (if (fx> v 0) (fx+ t1 1) (fx- t2 1)))\n"
+    "           (m (if (fx> i 0) (fx+ sel (leaf-mix v i 2)) sel)))\n"
+    "      (gvn-sbpos xs (fx+ i 1) n (fx+ acc m)))))\n"
+    ";; Multi-function IPA narrowing chain with an irrelevant sibling function.\n"
+    "(def- ipa-unrelated ((s str)) -> i64 (len s))\n"
+    "(def- ipa-clamp ((x i64)) -> i64 (if (fx< x 0) 0 (if (fx> x 50) 50 x)))\n"
+    "(def- ipa-step ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (ipa-step (fx+ i 1) n (fx+ acc (ipa-clamp (fx- i 3))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((r1 (ra-pressure 12 1 2 3 4 5 6 7 8 (f64 1.5) (f64 3.5)))\n"
+    "         (r2 (gvn-sbpos (vec 3 -2 7 0 5 -1 4 9) 0 8 0))\n"
+    "         (r3 (ipa-step 0 20 (ipa-unrelated \"ok\"))))\n"
+    "    (print (list r1 r2 r3))\n"
+    "    0))\n"
+    ";; Genuinely dropped private helper (removed by reachability shake after dead-fn check).\n"
+    "(def- unused-valid ((x i64)) -> i64 (fx+ x 99))\n"))
+
+;; Generics-enabled positive fixture: untyped `i64-vec-ref` must stay unknown (nil), matching slow inference.
+(def- gen-i64vec-ref-ok-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def get-it (v i) (i64-vec-ref v i))\n"
+    "(def get-it-let (v i) (let ((x (i64-vec-ref v i))) x))\n"
+    "(def- take-str ((s str)) -> i64 (len s))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((v (i64-vec-make 2 42)))\n"
+    "    (print (if (fx< 1 0)\n"
+    "             (fx+ (take-str (get-it v 0)) (take-str (get-it-let v 0)))\n"
+    "             (fx+ (idf (get-it v 1)) (idf (get-it-let v 0)))))\n"
+    "    0))\n"))
+
+;; Generics-enabled negative fixture: unannotated caller invokes `xa-gtyp-inf-fast-call` on ill-typed arg.
+(def- gen-fast-call-err-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- typed-callee ((x i64)) -> i64 (fx+ x 1))\n"
+    "(def bad-caller () (typed-callee \"bad\"))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (bad-caller))) 0))\n"))
+
+;; Genuinely dropped `def-` dual-error fixture (mono): dropped def declared after kept def reports dead-err first.
+(def- dual-dead-kept-mono-err-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def kept-err ((x i64)) -> i64 (fx+ x \"kept-bad\"))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (kept-err 1))) 0))\n"
+    "(def- dead-err ((x i64)) -> i64 (fx+ x \"dead-bad\"))\n"))
+
+;; Genuinely dropped `def-` dual-error fixture (gtyp): dropped def declared after kept def reports dead-gerr first.
+(def- dual-dead-kept-gtyp-err-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def kept-gerr ((xs (list i64))) -> i64 (if (null xs) 0 (len (car xs))))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (kept-gerr (list 1)))) 0))\n"
+    "(def- dead-gerr ((xs (list i64))) -> i64 (if (null xs) 0 (len (car xs))))\n"))
+
+;; Witness 1: kept mono error + dropped generic error -> must report `dead-fn` first.
+(def- w-kept-mono-dead-gen-src () -> str
+  (cat
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def live () -> i64 (string-length 5))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (live)) 0))\n"
+    "(def- dead-fn () -> i64 (takes-ivec (vec \"x\")))\n"))
+
+;; Witness 2: kept unannotated generic-call error + dropped generic error -> must report `dead-fn` first.
+(def- w-kept-gen-dead-gen-src () -> str
+  (cat
+    "(def (gid a) ((x a) (y a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def live () (gid (vec 1) \"s\"))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (live)) 0))\n"
+    "(def- dead-fn () -> i64 (takes-ivec (vec \"x\")))\n"))
+
+;; Witness 3: kept `live-l` called by dropped `dead-d`, with an earlier uncalled kept error `live-early`.
+;; Dead-closure source order must report `live-l` before both `live-early` (kept-only) and `dead-d` (dead-only).
+(def- w-dead-calls-live-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def live-early ((x i64)) -> i64 (fx+ x \"E-bad\"))\n"
+    "(def live-l ((x i64)) -> i64 (fx+ x \"L-bad\"))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (fx+ (idf (live-early 1)) (live-l 1))) 0))\n"
+    "(def- dead-d ((x i64)) -> i64 (fx+ (live-l x) \"D-bad\"))\n"))
+
+;; Witness 4: dropped helper with invalid `(vec i64 i64)` annotation + kept generic return error.
+(def- w-dead-bad-targ-src () -> str
+  (cat
+    "(data (Option a) (None) (Some (val a)))\n"
+    "(def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)\n"
+    "  (match o ((None) (None)) ((Some x) (funcall f x))))\n"
+    "(def main () (option-and-then (Some 1) (lambda (x) (+ x 1))))\n"
+    "(def- helper ((n i64)) -> i64\n"
+    "  (let ((g (lambda ((x (vec i64 i64))) x)))\n"
+    "    n))\n"))
+
+;; Fast-call multi-error witness: unannotated `caller-first` must report before earlier annotated `bad2`.
+(def- w-fast-call-order-src () -> str
+  (cat
+    "(def bad2 () -> i64 (takes-ivec (vec \"x\")))\n"
+    "(def caller-first () (takes-ivec (vec \"wrong\")))\n"
+    "(def takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (fx+ (bad2) (caller-first))) 0))\n"))
+
+;; `--no-typecheck` probe: dropped dead type error compiles and runs.
+(def- w-notc-dead-ty-src () -> str
+  (cat
+    "(def xa-cli-main () -> i64 !io (progn (print 77) 0))\n"
+    "(def- dead-ty ((x i64)) -> i64 (fx+ x \"bad\"))\n"))
+
+;; `--no-typecheck` probe: dropped dead arity error must still fail.
+(def- w-notc-dead-arity-src () -> str
+  (cat
+    "(def xa-cli-main () -> i64 !io (progn (print 77) 0))\n"
+    "(def- dead-ar () (fx+ 1))\n"))
+
+;; Trailing-space symbol witness: `xa-tbl-find` must not raise Index out of bounds on `"fxshr:2 "`.
+(def- w-trail-space-sym-src () -> str
+  (cat
+    "(defmacro weird () (list (string-to-symbol \"fxshr:2 \") 1 2))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (weird)) 0))\n"))
+
+;; Dead-fn 2-round inference witness (mono): `d3 -> d1 -> k2 -> k1` must keep `d1` at `any` after 2 rounds so
+;; `(f64p v)` refines `v` to `f64` instead of pruning the branch, rejecting `(fx+ v 1)`.
+(def- w-dead-2round-mono-src () -> str
+  (cat
+    "(def- d3 (x) (let ((v (d1 x))) (if (f64p v) (fx+ v 1) 0)))\n"
+    "(def- d1 (x) (k2 x))\n"
+    "(def k2 (x) (k1 x))\n"
+    "(def k1 (x) (fx+ x 1))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (k2 1)) 0))\n"))
+
+;; Dead-fn 2-round inference witness (generic): same chain with a polymorphic helper present.
+(def- w-dead-2round-gen-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- d3 (x) (let ((v (d1 x))) (if (f64p v) (fx+ v 1) 0)))\n"
+    "(def- d1 (x) (k2 x))\n"
+    "(def k2 (x) (k1 x))\n"
+    "(def k1 (x) (fx+ x 1))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (k2 1))) 0))\n"))
+
+;; Dual valid program over `d3 -> d1 -> k2 -> k1`: `d1` stays `any` after 2 rounds so `(string-length (d1 x))` accepts.
+(def- w-dead-2round-valid-src ((with-gen bool)) -> str
+  (cat
+    (if with-gen "(def (idf a) ((x a)) -> a x)\n" "")
+    "(def- d3 (x) (string-length (d1 x)))\n"
+    "(def- d1 (x) (k2 x))\n"
+    "(def k2 (x) (k1 x))\n"
+    "(def k1 (x) (fx+ x 1))\n"
+    (if with-gen
+      "(def xa-cli-main () -> i64 !io (progn (print (idf (k2 1))) 0))\n"
+      "(def xa-cli-main () -> i64 !io (progn (print (k2 1)) 0))\n")))
+
+;; Generic bidirectional kept cycle with dead caller before `k1`: kept DFS order must widen `k8` and reject `caller`.
+(def- w-gtyp-cycle-kept-err-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- d1 () (k8 0))\n"
+    "(def k1 (n) (let ((_ (k2 n))) (vec 1)))\n"
+    "(def k2 (n) (let ((_ (k3 n))) (k1 n)))\n"
+    "(def k3 (n) (let ((_ (k4 n))) (k2 n)))\n"
+    "(def k4 (n) (let ((_ (k5 n))) (k3 n)))\n"
+    "(def k5 (n) (let ((_ (k6 n))) (k4 n)))\n"
+    "(def k6 (n) (let ((_ (k7 n))) (k5 n)))\n"
+    "(def k7 (n) (let ((_ (k8 n))) (k6 n)))\n"
+    "(def k8 (n) (k7 n))\n"
+    "(def caller () -> i64 (let ((v (k8 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (caller))) 0))\n"))
+
+;; Dual generic bidirectional cycle: dead-closure DFS order must widen `k1` and reject `d1`.
+(def- w-gtyp-cycle-dead-err-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- d1 () -> i64 (let* ((v (k1 0)) (_ (k8 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    "(def k1 (n) (k2 n))\n"
+    "(def k2 (n) (let ((_ (k1 n))) (k3 n)))\n"
+    "(def k3 (n) (let ((_ (k2 n))) (k4 n)))\n"
+    "(def k4 (n) (let ((_ (k3 n))) (k5 n)))\n"
+    "(def k5 (n) (let ((_ (k4 n))) (k6 n)))\n"
+    "(def k6 (n) (let ((_ (k5 n))) (k7 n)))\n"
+    "(def k7 (n) (let ((_ (k6 n))) (k8 n)))\n"
+    "(def k8 (n) (let ((_ (k7 n))) (vec 1)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (vec-len (k1 0)))) 0))\n"))
+
+;; Macro-scratch sandbox multi-error witness: `caller-first` must report before `bad2` during `defmacro` expansion.
+(def- w-macro-scratch-order-src () -> str
+  (cat
+    "(def bad2 () -> i64 (takes-ivec (vec \"x\")))\n"
+    "(def caller-first () (takes-ivec (vec \"wrong\")))\n"
+    "(def takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(defmacro my-mac () (fx+ (bad2) (caller-first)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (my-mac)) 0))\n"))
+
+;; Capability + dead type-error ordering witness: `--caps io` must report `dead-err` before `!fs-ro` cap failure.
+(def- w-caps-dead-err-src () -> str
+  (cat
+    "(def xa-cli-main () -> i64 (!io !fs-ro) (progn (print (len (read-file \"/etc/hostname\"))) 0))\n"
+    "(def- dead-err ((x i64)) -> i64 (fx+ x \"dead-bad\"))\n"))
+
+;; Eager dead-check no-fast-call witness: `dead-d` defined before unannotated `live-l` must report `live-l` first.
+(def- w-eager-dead-nofast-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- dead-d () -> i64 (fx+ (takes-ivec (vec \"x\")) (live-l)))\n"
+    "(def live-l () (takes-ivec (vec \"wrong\")))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (live-l))) 0))\n"))
+
+;; Shared 8-node generic bidirectional cycle helper (`desc` selects descending `k8..k1` vs ascending `k1..k8`).
+(def- gtyp-cycle8-src ((desc bool)) -> str
+  (if desc
+    (cat
+      "(def k8 (n) (let ((_ (k7 n))) (vec 1)))\n"
+      "(def k7 (n) (let ((_ (k6 n))) (k8 n)))\n"
+      "(def k6 (n) (let ((_ (k5 n))) (k7 n)))\n"
+      "(def k5 (n) (let ((_ (k4 n))) (k6 n)))\n"
+      "(def k4 (n) (let ((_ (k3 n))) (k5 n)))\n"
+      "(def k3 (n) (let ((_ (k2 n))) (k4 n)))\n"
+      "(def k2 (n) (let ((_ (k1 n))) (k3 n)))\n"
+      "(def k1 (n) (k2 n))\n")
+    (cat
+      "(def k1 (n) (k2 n))\n"
+      "(def k2 (n) (let ((_ (k1 n))) (k3 n)))\n"
+      "(def k3 (n) (let ((_ (k2 n))) (k4 n)))\n"
+      "(def k4 (n) (let ((_ (k3 n))) (k5 n)))\n"
+      "(def k5 (n) (let ((_ (k4 n))) (k6 n)))\n"
+      "(def k6 (n) (let ((_ (k5 n))) (k7 n)))\n"
+      "(def k7 (n) (let ((_ (k6 n))) (k8 n)))\n"
+      "(def k8 (n) (let ((_ (k7 n))) (vec 1)))\n")))
+
+;; Dead-reuse shake-invisible mention witness: kept `bridge` quotes dead `'pivot` (`pivot -> k8`); dual valid when
+;; `pivot` is dead and cycle `k8..k1` is descending (kept converges, dead-closure enters `pivot -> k1` and converges).
+(def- w-dead-reuse-quote-bridge-src ((valid-dual bool)) -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def bridge (n) (if (eq n 'pivot) 1 2))\n"
+    (if valid-dual
+      "(def- pivot (n) (k1 n))\n"
+      "(def- pivot (n) (k8 n))\n")
+    (gtyp-cycle8-src valid-dual)
+    "(def- d1 () -> i64 (let* ((v (k1 0)) (_b (bridge 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    (if valid-dual
+      "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (if (fx= 1 0) (vec-len (k8 0)) 1) (bridge 0)))) 0))\n"
+      "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (k1 0)) (bridge 0)))) 0))\n")))
+
+;; Dead-reuse local `let` binder witness (kept outside `d-clos`): `kskip` binds `kx` locally (`kx -> k1`).
+(def- w-dead-reuse-let-kept-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def kskip (n) (let ((kx 1)) 2))\n"
+    "(def kx (n) (k1 n))\n"
+    (gtyp-cycle8-src t)
+    "(def- d1 () -> i64 (let* ((v (k1 0)) (_ (k8 0)) (_z (kskip 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (kx 0)) (kskip 0)))) 0))\n"))
+
+;; Dead-reuse local `let` binder witness (dead-only callee): `dbridge` binds `d2` locally (`d2 -> k8`).
+(def- w-dead-reuse-let-dead-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def dbridge (n) (let ((d2 1)) 2))\n"
+    "(def- d2 (n) (k8 n))\n"
+    (gtyp-cycle8-src nil)
+    "(def- d1 () -> i64 (let* ((v (k1 0)) (_z (dbridge 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (k1 0)) (dbridge 0)))) 0))\n"))
+
+;; Dead-reuse Round-5 widening leak witness: `x1..x8` in `names \ d-clos` fails to converge in 5 rounds and widens
+;; kept `y` via phantom lambda binder; in `d-clos`, `y` stays `(vec str)` so `(takes-ivec (y 0))` rejects.
+(def- w-dead-reuse-widen-leak-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def y (n) (let ((_p (funcall (lambda (x8) 2) n))) (vec \"s\")))\n"
+    "(def x8 (n) (let ((_ (x7 n))) (vec 1)))\n"
+    "(def x7 (n) (let ((_ (x6 n))) (x8 n)))\n"
+    "(def x6 (n) (let ((_ (x5 n))) (x7 n)))\n"
+    "(def x5 (n) (let ((_ (x4 n))) (x6 n)))\n"
+    "(def x4 (n) (let ((_ (x3 n))) (x5 n)))\n"
+    "(def x3 (n) (let ((_ (x2 n))) (x4 n)))\n"
+    "(def x2 (n) (let ((_ (x1 n))) (x3 n)))\n"
+    "(def x1 (n) (x2 n))\n"
+    "(def- d1 () -> i64 (takes-ivec (y 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (y 0)) (vec-len (x1 0))))) 0))\n"))
+
+;; Dead-reuse quote-outside witness (`k0` quotes `'kx`, `k8..k1` cycle) plus untyped HO variant.
+(def- w-dead-reuse-quote-out-src ((untyped bool)) -> str
+  (cat
+    (if untyped
+      "(def apply1 (f x) (funcall f x))\n"
+      "(def (idf a) ((x a)) -> a x)\n(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n")
+    "(def k0 (n) (if (eq n 'kx) 1 2))\n"
+    "(def kx (n) (k1 n))\n"
+    (gtyp-cycle8-src t)
+    (if untyped
+      (cat
+        "(def- d1 () (let* ((v (k1 0)) (_ (k8 0)) (_z (k0 0))) (if (f64p v) (string-length 5) 0)))\n"
+        "(def xa-cli-main () !io (progn (print (apply1 (lambda (z) z) (fx+ (vec-len (kx 0)) (k0 0)))) 0))\n")
+      (cat
+        "(def- d1 () -> i64 (let* ((v (k1 0)) (_ (k8 0)) (_z (k0 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+        "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (kx 0)) (k0 0)))) 0))\n"))))
+
+;; Fast-call deferred branch pruning witness (mutual recursion `a <-> b` with `wrap`).
+(def- w-fastcall-mutual-prune-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- wrap ((n i64)) -> (vec i64) (vec n))\n"
+    "(def a (n) (if (fx= n 0) (idf (vec 1)) (b (fx- n 1))))\n"
+    "(def b (n) (let ((v (a n))) (if (f64p v) (wrap (takes-ivec (vec \"bad\"))) (idf (vec 2)))))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (vec-len (a 0))) 0))\n"))
+
+;; Fast-call all-live witness (`k2 <-> k3`, `d1 -> k3`, zero dead fns), with inner or outer `wrap` around `if`.
+(def- w-fastcall-alllive-src ((outer-wrap bool)) -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- wrap ((n i64)) -> (vec i64) (vec n))\n"
+    "(def k2 (n) (let ((_ (k3 n))) (k6 n)))\n"
+    "(def k3 (n) (if (fx= n 0) (k2 0) (vec 1)))\n"
+    "(def k6 (n) (k7 n))\n"
+    "(def k7 (n) (vec 1))\n"
+    (if outer-wrap
+      (cat
+        "(def d1 () (let ((v (k3 0))) (wrap (if (f64p v) (takes-ivec (vec \"bad\")) 1))))\n"
+        "(def xa-cli-main () -> i64 !io (progn (print (idf (vec-len (d1)))) 0))\n")
+      (cat
+        "(def d1 () (let ((v (k3 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+        "(def xa-cli-main () -> i64 !io (progn (print (idf (d1))) 0))\n"))))
+
+;; Fast-call non-tail self-recursion witness (`u` binds `(u ...)` to `v` and guards `wrap` behind `(f64p v)`).
+(def- w-fastcall-nontail-self-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- wrap ((n i64)) -> (vec i64) (vec n))\n"
+    "(def u (n) (if (fx= n 0) (vec 1) (let ((v (u (fx- n 1)))) (if (f64p v) (wrap (takes-ivec (vec \"bad\"))) (vec 2)))))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (vec-len (u 0)))) 0))\n"))
+
+;; Two-round `d-clos` mono inference pin: 1 closure round leaves `d1` as `any`, falsely accepting `chk`.
+(def- w-dead-2round-strict-src () -> str
+  (cat
+    "(def- chk (x) (string-length (d1 x)))\n"
+    "(def- d1 (x) (k1 x))\n"
+    "(def k1 (x) (fx+ x 1))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (k1 1)) 0))\n"))
+
+;; Reverse-reachability closure pin in `xa-gtyp-check-dead-reuse`: kept caller `kc -> k1` must propagate dirty to `kc`.
+(def- w-dead-reuse-rev-reach-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def- d1 () -> i64 (let* ((v (kc 0)) (_ (k8 0))) (if (f64p v) (takes-ivec (vec \"x\")) 0)))\n"
+    "(def kc (n) (k1 n))\n"
+    (gtyp-cycle8-src nil)
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (vec-len (kc 0)))) 0))\n"))
+
+;; Polymorphic return-template bottom-flag probe (`c1`) witness (`dead-fn` selects dropped `def-` vs kept `def`).
+(def- w-probe-c1-src ((dead-fn bool)) -> str
+  (cat
+    "(struct (Box a) (v a))\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def k (n) (car (list (vec 1))))\n"
+    (if dead-fn
+      "(def- f ((b (Box a))) -> a (let ((v (k 0))) (if (f64p v) (let ((_ (takes-ivec (vec \"bad\")))) (Box-v b)) (Box-v b))))\n"
+      "(def f ((b (Box a))) -> a (let ((v (k 0))) (if (f64p v) (let ((_ (takes-ivec (vec \"bad\")))) (Box-v b)) (Box-v b))))\n")
+    (if dead-fn
+      "(def xa-cli-main () -> i64 !io (progn (print (vec-len (k 0))) 0))\n"
+      "(def xa-cli-main () -> i64 !io (progn (print (vec-len (f (make-Box (vec 1 2))))) 0))\n")))
+
+;; Polymorphic inferred-return bottom-flag probe (`c2`) witness with generic-param struct and builtin wrapper.
+(def- w-probe-c2-src () -> str
+  (cat
+    "(struct (Wrap a) (val a))\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def f ((x a)) (let ((v (g 1))) (fx+ (if (f64p v) (takes-ivec (vec \"bad\")) 1) 0)))\n"
+    "(def g ((y a)) (if (fx= 1 0) (error \"no\") y))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (f 1)) 0))\n"))
+
+;; Partial dead-reuse witness (`takes-ivec` stays clean in `d-clos`): kept cycle `u2 <-> u1` settles in pass 2
+;; (`post-r1`), so seeding `u1` dirty prevents `d1..d4` from converging early and widens `d4` to reject `dead-bad`.
+(def- w-dead-reuse-partial-postr1-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def u2 (n) (let ((_ (u1 n))) (vec 1)))\n"
+    "(def u1 (n) (u2 n))\n"
+    "(def- d1 (n) (let ((_ (d2 n))) (u1 n)))\n"
+    "(def- d2 (n) (let ((_ (d3 n))) (d1 n)))\n"
+    "(def- d3 (n) (let ((_ (d4 n))) (d2 n)))\n"
+    "(def- d4 (n) (d3 n))\n"
+    "(def- dead-bad () -> i64 (let ((v (d4 0))) (if (f64p v) (takes-ivec (vec \"bad\")) 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (u1 0)) (takes-ivec (vec 1))))) 0))\n"))
+
+;; Partial dead-reuse witness (`takes-ivec` stays clean in `d-clos`): kept bridge `u` quotes dead `'e8` from
+;; non-converging dead cycle `e8..e1`, so re-walking `dment` adds `u -> e8` and widens `u` to reject `dead-bad`.
+(def- w-dead-reuse-partial-dment-src () -> str
+  (cat
+    "(def (idf a) ((x a)) -> a x)\n"
+    "(def- takes-ivec ((v (vec i64))) -> i64 (vec-len v))\n"
+    "(def u (n) (if (eq n 'e8) (vec \"s\") (vec \"s\")))\n"
+    "(def- e8 (n) (let ((_ (e7 n))) (vec 1)))\n"
+    "(def- e7 (n) (let ((_ (e6 n))) (e8 n)))\n"
+    "(def- e6 (n) (let ((_ (e5 n))) (e7 n)))\n"
+    "(def- e5 (n) (let ((_ (e4 n))) (e6 n)))\n"
+    "(def- e4 (n) (let ((_ (e3 n))) (e5 n)))\n"
+    "(def- e3 (n) (let ((_ (e2 n))) (e4 n)))\n"
+    "(def- e2 (n) (let ((_ (e1 n))) (e3 n)))\n"
+    "(def- e1 (n) (e2 n))\n"
+    "(def- dead-bad () -> i64 (let* ((_e (e1 0)) (v (u 0))) (if (f64p v) (takes-ivec (vec \"bad\")) 0)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (idf (fx+ (vec-len (u 0)) (takes-ivec (vec 1))))) 0))\n"))
+
+;; Run positive parity checks (-O1/-O2 + --verify-ir), untyped `i64-vec-ref`, and `--no-typecheck` dead type probe.
+(def- run-pos-checks ((alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((src-ok (sh/path-join tmp "parity.aln"))
+         (bin-o1 (sh/path-join tmp "parity_o1"))
+         (bin-o2 (sh/path-join tmp "parity_o2"))
+         (src-iv (sh/path-join tmp "gen_i64vec_ref.aln"))
+         (bin-iv (sh/path-join tmp "gen_i64vec_ref"))
+         (src-nt (sh/path-join tmp "notc_dead_ty.aln"))
+         (bin-nt1 (sh/path-join tmp "notc_dead_ty_o1"))
+         (bin-nt2 (sh/path-join tmp "notc_dead_ty_o2")))
+    (write-file src-ok (parity-corpus))
+    (write-file src-iv (gen-i64vec-ref-ok-src))
+    (write-file src-nt (w-notc-dead-ty-src))
+    (let* ((c1 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--file" src-ok "--bin" bin-o1) ""))
+           (c2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src-ok "--bin" bin-o2) ""))
+           (f0 (chk (fx= (at c1 0) 0) "build -O1 --verify-ir parity corpus" (cat (at c1 1) (at c1 2)) 0))
+           (f1 (chk (fx= (at c2 0) 0) "build -O2 --verify-ir parity corpus" (cat (at c2 1) (at c2 2)) f0))
+           (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list bin-o1) "") (vec 1 "" (at c1 2))))
+           (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list bin-o2) "") (vec 1 "" (at c2 2))))
+           (o1 (s/trim (at r1 1)))
+           (o2 (s/trim (at r2 1)))
+           (f2 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                         (equal o1 "(18249 277 138)") (equal o1 o2))
+                 (cat "-O1 == -O2 exact output parity (" o1 ")")
+                 (cat "expected=(18249 277 138) O1=" o1 " O2=" o2) f1))
+           (civ (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src-iv "--bin" bin-iv) ""))
+           (f3 (chk (fx= (at civ 0) 0) "generics i64-vec-ref untyped-vector acceptance"
+                 (cat (at civ 1) (at civ 2)) f2))
+           (riv (if (fx= (at civ 0) 0) (sh/exec-cmd (list bin-iv) "") (vec 1 "" (at civ 2))))
+           (oiv (s/trim (at riv 1)))
+           (f4 (chk (and (fx= (at riv 0) 0) (equal oiv "84"))
+                 (cat "generics i64-vec-ref exact output (" oiv ")")
+                 (cat "expected=84 got=" oiv " err=" (at riv 2)) f3))
+           (cnt1 (sh/exec-cmd (list alien "-O1" "--no-typecheck" "--file" src-nt "--bin" bin-nt1) ""))
+           (cnt2 (sh/exec-cmd (list alien "-O2" "--no-typecheck" "--file" src-nt "--bin" bin-nt2) ""))
+           (rnt1 (if (fx= (at cnt1 0) 0) (sh/exec-cmd (list bin-nt1) "") (vec 1 "" (at cnt1 2))))
+           (rnt2 (if (fx= (at cnt2 0) 0) (sh/exec-cmd (list bin-nt2) "") (vec 1 "" (at cnt2 2))))
+           (f5 (chk (and (fx= (at cnt1 0) 0) (fx= (at rnt1 0) 0) (equal (s/trim (at rnt1 1)) "77"))
+                 "-O1 --no-typecheck allows dropped dead type error" (cat (at cnt1 2) (at rnt1 1)) f4)))
+      (chk (and (fx= (at cnt2 0) 0) (fx= (at rnt2 0) 0) (equal (s/trim (at rnt2 1)) "77"))
+        "-O2 --no-typecheck allows dropped dead type error" (cat (at cnt2 2) (at rnt2 1)) f5))))
+
+;; Run negative soundness checks for fast-call arg checking and genuinely dropped dead-before-kept error ordering.
+(def- run-neg-basic ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((src-call (sh/path-join tmp "gen_call_err.aln"))
+         (bin-call (sh/path-join tmp "gen_call_err"))
+         (src-dm (sh/path-join tmp "dual_mono_err.aln"))
+         (bin-dm (sh/path-join tmp "dual_mono_err"))
+         (src-dg (sh/path-join tmp "dual_gtyp_err.aln"))
+         (bin-dg (sh/path-join tmp "dual_gtyp_err"))
+         (src-fc (sh/path-join tmp "fast_call_order.aln"))
+         (bin-fc (sh/path-join tmp "fast_call_order"))
+         (obj-fc (sh/path-join tmp "fast_call_order.o"))
+         (src-ar (sh/path-join tmp "notc_dead_ar.aln"))
+         (bin-ar (sh/path-join tmp "notc_dead_ar"))
+         (src-sp (sh/path-join tmp "trail_space_sym.aln"))
+         (bin-sp (sh/path-join tmp "trail_space_sym")))
+    (write-file src-call (gen-fast-call-err-src))
+    (write-file src-dm (dual-dead-kept-mono-err-src))
+    (write-file src-dg (dual-dead-kept-gtyp-err-src))
+    (write-file src-fc (w-fast-call-order-src))
+    (write-file src-ar (w-notc-dead-arity-src))
+    (write-file src-sp (w-trail-space-sym-src))
+    (->> fail0
+      (chk-err (list alien "-O2" "--file" src-call "--bin" bin-call)
+        "Type error in bad-caller"
+        ""
+        "generics fast-call ill-typed arg rejected in bad-caller")
+      (chk-err (list alien "-O1" "--file" src-dm "--bin" bin-dm)
+        "Type error in dead-err"
+        "kept-err"
+        "-O1 dropped dead+kept mono reports dead-err first")
+      (chk-err (list alien "-O2" "--file" src-dm "--bin" bin-dm)
+        "Type error in dead-err"
+        "kept-err"
+        "-O2 dropped dead+kept mono reports dead-err first")
+      (chk-err (list alien "-O1" "--file" src-dg "--bin" bin-dg)
+        "Type error in dead-gerr"
+        "kept-gerr"
+        "-O1 dropped dead+kept gtyp reports dead-gerr first")
+      (chk-err (list alien "-O2" "--file" src-dg "--bin" bin-dg)
+        "Type error in dead-gerr"
+        "kept-gerr"
+        "-O2 dropped dead+kept gtyp reports dead-gerr first")
+      (chk-err (list alien "-O1" "--file" src-fc "--bin" bin-fc)
+        "Type error in caller-first"
+        "bad2"
+        "-O1 fast-call multi-error reports caller-first")
+      (chk-err (list alien "-O2" "--file" src-fc "--bin" bin-fc)
+        "Type error in caller-first"
+        "bad2"
+        "-O2 fast-call multi-error reports caller-first")
+      (chk-err (list alien "-O2" "--file" src-fc "--out-obj" obj-fc)
+        "Type error in caller-first"
+        "bad2"
+        "--out-obj fast-call multi-error reports caller-first")
+      (chk-err
+        (list alien "-O1" "--no-typecheck" "--file" src-ar "--bin" bin-ar)
+        "fx+"
+        ""
+        "-O1 --no-typecheck still rejects dropped dead arity error")
+      (chk-err
+        (list alien "-O2" "--no-typecheck" "--file" src-ar "--bin" bin-ar)
+        "fx+"
+        ""
+        "-O2 --no-typecheck still rejects dropped dead arity error")
+      (chk-err (list alien "-O1" "--file" src-sp "--bin" bin-sp)
+        "Unbound variable: fxshr:2 "
+        "Index out of bounds"
+        "trailing-space symbol reports unbound variable without OOB"))))
+
+;; Run all 4 dead-fn diagnostic ordering witnesses plus cross-target parity (ELF vs --out-obj vs wasm32-wasi).
+(def- run-neg-dead-order ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((s1 (sh/path-join tmp "w_kept_mono_dead_gen.aln"))
+         (s2 (sh/path-join tmp "w_kept_gen_dead_gen.aln"))
+         (s3 (sh/path-join tmp "w_dead_calls_live.aln"))
+         (s4 (sh/path-join tmp "w_dead_bad_targ.aln"))
+         (b (sh/path-join tmp "w_out_bin"))
+         (o (sh/path-join tmp "w_out.o"))
+         (w (sh/path-join tmp "w_out.wasm")))
+    (write-file s1 (w-kept-mono-dead-gen-src))
+    (write-file s2 (w-kept-gen-dead-gen-src))
+    (write-file s3 (w-dead-calls-live-src))
+    (write-file s4 (w-dead-bad-targ-src))
+    (let* ((f1 (chk-err (list alien "-O1" "--file" s1 "--bin" b)
+                 "Type error in dead-fn" "Type error in live"
+                 "-O1 kept mono + dead generic reports dead-fn" fail0))
+           (f2 (chk-err (list alien "-O2" "--file" s1 "--bin" b)
+                 "Type error in dead-fn" "Type error in live"
+                 "-O2 kept mono + dead generic reports dead-fn" f1))
+           (f3 (chk-err (list alien "-O1" "--file" s2 "--bin" b)
+                 "Type error in dead-fn" "Type error in live"
+                 "-O1 kept generic + dead generic reports dead-fn" f2))
+           (f4 (chk-err (list alien "-O2" "--file" s2 "--bin" b)
+                 "Type error in dead-fn" "Type error in live"
+                 "-O2 kept generic + dead generic reports dead-fn" f3))
+           (f5 (let* ((r (sh/exec-cmd (list alien "-O1" "--file" s3 "--bin" b) ""))
+                      (out (cat (at r 1) (at r 2))))
+                 (chk (and (not (fx= (at r 0) 0))
+                           (has-sub out "Type error in live-l")
+                           (not (has-sub out "Type error in live-early"))
+                           (not (has-sub out "Type error in dead-d")))
+                   "-O1 dead calling live beats earlier kept error and dead-d" out f4)))
+           (f6 (let* ((r (sh/exec-cmd (list alien "-O2" "--file" s3 "--bin" b) ""))
+                      (out (cat (at r 1) (at r 2))))
+                 (chk (and (not (fx= (at r 0) 0))
+                           (has-sub out "Type error in live-l")
+                           (not (has-sub out "Type error in live-early"))
+                           (not (has-sub out "Type error in dead-d")))
+                   "-O2 dead calling live beats earlier kept error and dead-d" out f5)))
+           (f7 (chk-err (list alien "-O1" "--file" s4 "--bin" b)
+                 "Type vec expects 1 type argument, got 2" "return expected"
+                 "-O1 dead helper invalid type-arg count beats kept return error" f6))
+           (f8 (chk-err (list alien "-O2" "--file" s4 "--bin" b)
+                 "Type vec expects 1 type argument, got 2" "return expected"
+                 "-O2 dead helper invalid type-arg count beats kept return error" f7))
+           (e1 (sh/exec-cmd (list alien "-O1" "--file" s1 "--bin" b) ""))
+           (o1 (sh/exec-cmd (list alien "-O1" "--file" s1 "--out-obj" o) ""))
+           (w1 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-wasi" "--file" s1 "--out-obj" w) ""))
+           (e2 (sh/exec-cmd (list alien "-O2" "--file" s1 "--bin" b) ""))
+           (o2 (sh/exec-cmd (list alien "-O2" "--file" s1 "--out-obj" o) ""))
+           (w2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasi" "--file" s1 "--out-obj" w) ""))
+           (se1 (first-line (cat (at e1 1) (at e1 2))))
+           (so1 (first-line (cat (at o1 1) (at o1 2))))
+           (sw1 (first-line (cat (at w1 1) (at w1 2))))
+           (se2 (first-line (cat (at e2 1) (at e2 2))))
+           (so2 (first-line (cat (at o2 1) (at o2 2))))
+           (sw2 (first-line (cat (at w2 1) (at w2 2))))
+           (f9 (chk (and (not (fx= (at e1 0) 0)) (has-sub se1 "Type error in dead-fn")
+                         (equal se1 so1) (equal se1 sw1))
+                 "-O1 cross-target diagnostic parity (ELF == --out-obj == wasm32-wasi)"
+                 (cat "elf=" se1 " obj=" so1 " wasm=" sw1) f8)))
+      (chk (and (not (fx= (at e2 0) 0)) (has-sub se2 "Type error in dead-fn")
+                (equal se2 so2) (equal se2 sw2))
+        "-O2 cross-target diagnostic parity (ELF == --out-obj == wasm32-wasi)"
+        (cat "elf=" se2 " obj=" so2 " wasm=" sw2) f9))))
+
+;; Verify 2-round dead-closure inference parity across all modes/targets (mono, generic, and dual valid cases).
+(def- run-dead-2round-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((sm (sh/path-join tmp "w_d2r_mono.aln"))
+         (sg (sh/path-join tmp "w_d2r_gen.aln"))
+         (svm (sh/path-join tmp "w_d2r_ok_mono.aln"))
+         (svg (sh/path-join tmp "w_d2r_ok_gen.aln"))
+         (sc1 (sh/path-join tmp "w_gtyp_cyc_kept.aln"))
+         (sc2 (sh/path-join tmp "w_gtyp_cyc_dead.aln"))
+         (b (sh/path-join tmp "w_d2r_bin"))
+         (bvm (sh/path-join tmp "w_d2r_ok_mono_bin"))
+         (bvg (sh/path-join tmp "w_d2r_ok_gen_bin"))
+         (o (sh/path-join tmp "w_d2r.o"))
+         (w (sh/path-join tmp "w_d2r.wasm")))
+    (write-file sm (w-dead-2round-mono-src))
+    (write-file sg (w-dead-2round-gen-src))
+    (write-file svm (w-dead-2round-valid-src nil))
+    (write-file svg (w-dead-2round-valid-src t))
+    (write-file sc1 (w-gtyp-cycle-kept-err-src))
+    (write-file sc2 (w-gtyp-cycle-dead-err-src))
+    (let* ((f1 (->> fail0
+                 (chk-err (list alien "-O1" "--file" sm "--bin" b)
+                   "Type error in d3" "" "-O1 mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O2" "--file" sm "--bin" b)
+                   "Type error in d3" "" "-O2 mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-Os" "--file" sm "--bin" b)
+                   "Type error in d3" "" "-Os mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--verify-ir" "--file" sm "--bin" b)
+                   "Type error in d3" "" "-O1 --verify-ir mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--no-shake" "--file" sm "--bin" b)
+                   "Type error in d3" "" "-O1 --no-shake mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--check-only" "--file" sm)
+                   "Type error in d3" "" "-O1 --check-only mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O2" "--file" sm "--out-obj" o)
+                   "Type error in d3" "" "-O2 --out-obj mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sm "--out-obj" w)
+                   "Type error in d3" "" "wasm32-wasi mono dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--file" sg "--bin" b)
+                   "Type error in d3" "" "-O1 generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O2" "--file" sg "--bin" b)
+                   "Type error in d3" "" "-O2 generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-Os" "--file" sg "--bin" b)
+                   "Type error in d3" "" "-Os generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O2" "--verify-ir" "--file" sg "--bin" b)
+                   "Type error in d3" "" "-O2 --verify-ir generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--no-shake" "--file" sg "--bin" b)
+                   "Type error in d3" "" "-O1 --no-shake generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O2" "--file" sg "--out-obj" o)
+                   "Type error in d3" "" "-O2 --out-obj generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sg "--out-obj" w)
+                   "Type error in d3" "" "wasm32-wasi generic dead 2-round chain rejects d3")
+                 (chk-err (list alien "-O1" "--file" sc1 "--bin" b)
+                   "Type error in caller" "" "-O1 independent gtyp cycle DFS rejects kept caller")
+                 (chk-err (list alien "-O2" "--file" sc1 "--bin" b)
+                   "Type error in caller" "" "-O2 independent gtyp cycle DFS rejects kept caller")
+                 (chk-err (list alien "-O1" "--file" sc2 "--bin" b)
+                   "Type error in d1" "" "-O1 independent gtyp cycle DFS rejects dead d1")
+                 (chk-err (list alien "-O2" "--file" sc2 "--bin" b)
+                   "Type error in d1" "" "-O2 independent gtyp cycle DFS rejects dead d1")))
+           (cm1 (sh/exec-cmd (list alien "-O1" "--file" svm "--bin" bvm) ""))
+           (rm1 (if (fx= (at cm1 0) 0) (sh/exec-cmd (list bvm) "") (vec 1 "" (at cm1 2))))
+           (f2 (chk (and (fx= (at cm1 0) 0) (fx= (at rm1 0) 0) (equal (s/trim (at rm1 1)) "2"))
+                 "-O1 dual valid dead 2-round mono program compiles and prints 2"
+                 (cat (at cm1 2) (at rm1 1)) f1))
+           (cm2 (sh/exec-cmd (list alien "-O2" "--file" svm "--bin" bvg) ""))
+           (rm2 (if (fx= (at cm2 0) 0) (sh/exec-cmd (list bvg) "") (vec 1 "" (at cm2 2))))
+           (f3 (chk (and (fx= (at cm2 0) 0) (fx= (at rm2 0) 0) (equal (s/trim (at rm2 1)) "2"))
+                 "-O2 dual valid dead 2-round mono program compiles and prints 2"
+                 (cat (at cm2 2) (at rm2 1)) f2)))
+      (chk-err (list alien "-O2" "--file" svg "--bin" b)
+        "Type error in d3" ""
+        "-O2 generic postorder rejects string-length on d1 -> k2 -> k1 chain" f3))))
+
+;; Verify macro-scratch sandbox, caps ordering, eager dead no-fast-call, and --jit-aln / --xao-cache retry ordering.
+(def- run-extra-ordering-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((smac (sh/path-join tmp "w_mac_order.aln"))
+         (scap (sh/path-join tmp "w_caps_dead.aln"))
+         (seag (sh/path-join tmp "w_eager_dead_nf.aln"))
+         (sfc (sh/path-join tmp "fast_call_order.aln"))
+         (xdir (sh/path-join tmp "xao_cache_ord"))
+         (b (sh/path-join tmp "w_ord_bin"))
+         (o (sh/path-join tmp "w_ord.o"))
+         (w (sh/path-join tmp "w_ord.wasm")))
+    (write-file smac (w-macro-scratch-order-src))
+    (write-file scap (w-caps-dead-err-src))
+    (write-file seag (w-eager-dead-nofast-src))
+    (->> fail0
+      (chk-err (list alien "-O1" "--file" smac "--bin" b)
+        "Type error in caller-first" "Type error in bad2"
+        "-O1 defmacro macro-scratch reports caller-first")
+      (chk-err (list alien "-O2" "--file" smac "--bin" b)
+        "Type error in caller-first" "Type error in bad2"
+        "-O2 defmacro macro-scratch reports caller-first")
+      (chk-err (list alien "-O1" "--file" smac "--out-obj" o)
+        "Type error in caller-first" "Type error in bad2"
+        "--out-obj defmacro macro-scratch reports caller-first")
+      (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" smac "--out-obj" w)
+        "Type error in caller-first" "Type error in bad2"
+        "wasm32-wasi defmacro macro-scratch reports caller-first")
+      (chk-err (list alien "--jit-aln" smac "--call" "xa-cli-main")
+        "Type error in caller-first" "Type error in bad2"
+        "--jit-aln defmacro macro-scratch reports caller-first")
+      (chk-err (list alien "-O1" "--caps" "io" "--file" scap "--bin" b)
+        "Type error in dead-err" "Capability"
+        "-O1 --caps io reports dead type error before capability error")
+      (chk-err (list alien "-O2" "--caps" "io" "--file" scap "--bin" b)
+        "Type error in dead-err" "Capability"
+        "-O2 --caps io reports dead type error before capability error")
+      (chk-err (list alien "-O1" "--file" seag "--bin" b)
+        "Type error in live-l" "Type error in dead-d"
+        "-O1 eager/replayed dead check disables fast-call and reports live-l")
+      (chk-err (list alien "-O2" "--file" seag "--bin" b)
+        "Type error in live-l" "Type error in dead-d"
+        "-O2 eager/replayed dead check disables fast-call and reports live-l")
+      (chk-err (list alien "-O1" "--file" seag "--out-obj" o)
+        "Type error in live-l" "Type error in dead-d"
+        "-O1 --out-obj eager dead check disables fast-call and reports live-l")
+      (chk-err (list alien "-O2" "--file" seag "--out-obj" o)
+        "Type error in live-l" "Type error in dead-d"
+        "-O2 --out-obj eager dead check disables fast-call and reports live-l")
+      (chk-err (list alien "--jit-aln" sfc "--call" "xa-cli-main")
+        "Type error in caller-first" "bad2"
+        "--jit-aln fast-call retry reports caller-first")
+      (chk-err (list alien "-O1" "--xao-cache" xdir "--file" sfc "--bin" b)
+        "Type error in caller-first" "bad2"
+        "-O1 --xao-cache fast-call retry reports caller-first"))))
+
+;; Verify dead-closure exact call-graph reuse, post-round-1/widening seeding, 2-round `d-clos` closure, and reverse-reach.
+(def- run-dead-reuse-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((sqb (sh/path-join tmp "w_dr_qbridge.aln"))
+         (sqbv (sh/path-join tmp "w_dr_qbridge_ok.aln"))
+         (slk (sh/path-join tmp "w_dr_let_kept.aln"))
+         (sld (sh/path-join tmp "w_dr_let_dead.aln"))
+         (swl (sh/path-join tmp "w_dr_widen_leak.aln"))
+         (sqo (sh/path-join tmp "w_dr_qout.aln"))
+         (squ (sh/path-join tmp "w_dr_qout_uho.aln"))
+         (s2r (sh/path-join tmp "w_dr_2r_strict.aln"))
+         (srr (sh/path-join tmp "w_dr_rev_reach.aln"))
+         (b (sh/path-join tmp "w_dr_bin"))
+         (bv (sh/path-join tmp "w_dr_qbridge_ok_bin")))
+    (write-file sqb (w-dead-reuse-quote-bridge-src nil))
+    (write-file sqbv (w-dead-reuse-quote-bridge-src t))
+    (write-file slk (w-dead-reuse-let-kept-src))
+    (write-file sld (w-dead-reuse-let-dead-src))
+    (write-file swl (w-dead-reuse-widen-leak-src))
+    (write-file sqo (w-dead-reuse-quote-out-src nil))
+    (write-file squ (w-dead-reuse-quote-out-src t))
+    (write-file s2r (w-dead-2round-strict-src))
+    (write-file srr (w-dead-reuse-rev-reach-src))
+    (let* ((f1 (->> fail0
+                 (chk-err (list alien "-O1" "--file" sqb "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse quote-bridge rejects d1")
+                 (chk-err (list alien "-O2" "--file" sqb "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse quote-bridge rejects d1")
+                 (chk-err (list alien "-O1" "--file" slk "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse let-binder kept outside d-clos rejects d1")
+                 (chk-err (list alien "-O2" "--file" slk "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse let-binder kept outside d-clos rejects d1")
+                 (chk-err (list alien "-O1" "--file" sld "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse let-binder dead callee rejects d1")
+                 (chk-err (list alien "-O2" "--file" sld "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse let-binder dead callee rejects d1")
+                 (chk-err (list alien "-O1" "--file" swl "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse Round-5 widening leak rejects d1")
+                 (chk-err (list alien "-O2" "--file" swl "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse Round-5 widening leak rejects d1")
+                 (chk-err (list alien "-O1" "--file" sqo "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse quote outside d-clos rejects d1")
+                 (chk-err (list alien "-O2" "--file" sqo "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse quote outside d-clos rejects d1")
+                 (chk-err (list alien "-O1" "--check-only" "--file" sqo)
+                   "Type error in d1" "" "--check-only dead-reuse quote outside d-clos rejects d1")
+                 (chk-err (list alien "-O1" "--file" squ "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse untyped-HO quote outside d-clos rejects d1")
+                 (chk-err (list alien "-O1" "--file" s2r "--bin" b)
+                   "Type error in chk" "" "-O1 2-round d-clos mono closure rejects chk")
+                 (chk-err (list alien "-O2" "--file" s2r "--bin" b)
+                   "Type error in chk" "" "-O2 2-round d-clos mono closure rejects chk")
+                 (chk-err (list alien "-O1" "--file" srr "--bin" b)
+                   "Type error in d1" "" "-O1 dead-reuse reverse-reachability rejects d1")
+                 (chk-err (list alien "-O2" "--file" srr "--bin" b)
+                   "Type error in d1" "" "-O2 dead-reuse reverse-reachability rejects d1")))
+           (cv (sh/exec-cmd (list alien "-O1" "--file" sqbv "--bin" bv) ""))
+           (rv (if (fx= (at cv 0) 0) (sh/exec-cmd (list bv) "") (vec 1 "" (at cv 2)))))
+      (chk (and (fx= (at cv 0) 0) (fx= (at rv 0) 0) (equal (s/trim (at rv 1)) "3"))
+        "-O1 dead-reuse quote-bridge valid dual compiles and prints 3"
+        (cat (at cv 2) (at rv 1)) f1))))
+
+;; Verify fast-call soundness against deferred branch pruning across mutual rec, all-live cycles, outer wrap, and self-rec.
+(def- run-fastcall-soundness-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((sm (sh/path-join tmp "w_fc_mutual.aln"))
+         (sa (sh/path-join tmp "w_fc_alllive.aln"))
+         (so (sh/path-join tmp "w_fc_outer_wrap.aln"))
+         (ss (sh/path-join tmp "w_fc_nontail_self.aln"))
+         (xdir (sh/path-join tmp "xao_cache_fcs"))
+         (b (sh/path-join tmp "w_fcs_bin"))
+         (o (sh/path-join tmp "w_fcs.o"))
+         (w (sh/path-join tmp "w_fcs.wasm")))
+    (write-file sm (w-fastcall-mutual-prune-src))
+    (write-file sa (w-fastcall-alllive-src nil))
+    (write-file so (w-fastcall-alllive-src t))
+    (write-file ss (w-fastcall-nontail-self-src))
+    (->> fail0
+      (chk-err (list alien "-O1" "--file" sm "--bin" b)
+        "Type error in b" "" "-O1 fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O2" "--file" sm "--bin" b)
+        "Type error in b" "" "-O2 fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O1" "--no-shake" "--file" sm "--bin" b)
+        "Type error in b" "" "--no-shake fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O2" "--file" sm "--out-obj" o)
+        "Type error in b" "" "--out-obj fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sm "--out-obj" w)
+        "Type error in b" "" "wasm32-wasi fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "--jit-aln" sm "--call" "xa-cli-main")
+        "Type error in b" "" "--jit-aln fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O1" "--xao-cache" xdir "--file" sm "--bin" b)
+        "Type error in b" "" "--xao-cache fast-call mutual-rec deferred prune rejects b")
+      (chk-err (list alien "-O1" "--file" sa "--bin" b)
+        "Type error in d1" "" "-O1 fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O2" "--file" sa "--bin" b)
+        "Type error in d1" "" "-O2 fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O1" "--no-shake" "--file" sa "--bin" b)
+        "Type error in d1" "" "--no-shake fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O2" "--file" sa "--out-obj" o)
+        "Type error in d1" "" "--out-obj fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sa "--out-obj" w)
+        "Type error in d1" "" "wasm32-wasi fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "--jit-aln" sa "--call" "xa-cli-main")
+        "Type error in d1" "" "--jit-aln fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O1" "--xao-cache" xdir "--file" sa "--bin" b)
+        "Type error in d1" "" "--xao-cache fast-call all-live cycle deferred prune rejects d1")
+      (chk-err (list alien "-O1" "--file" so "--bin" b)
+        "Type error in d1" "" "-O1 fast-call outer-wrap around if deferred prune rejects d1")
+      (chk-err (list alien "-O2" "--file" so "--bin" b)
+        "Type error in d1" "" "-O2 fast-call outer-wrap around if deferred prune rejects d1")
+      (chk-err (list alien "-O1" "--file" ss "--bin" b)
+        "Type error in u" "" "-O1 fast-call non-tail self-recursion deferred prune rejects u")
+      (chk-err (list alien "-O2" "--file" ss "--bin" b)
+        "Type error in u" "" "-O2 fast-call non-tail self-recursion deferred prune rejects u"))))
+
+;; Verify bottom-flag probe soundness (`c1` kept/dead and `c2`) and partial dead-closure reuse (`post-r1` and `dment`).
+(def- run-probe-and-partial-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((sc1k (sh/path-join tmp "w_probe_c1_kept.aln"))
+         (sc1d (sh/path-join tmp "w_probe_c1_dead.aln"))
+         (sc2 (sh/path-join tmp "w_probe_c2.aln"))
+         (spp (sh/path-join tmp "w_dr_partial_postr1.aln"))
+         (spd (sh/path-join tmp "w_dr_partial_dment.aln"))
+         (b (sh/path-join tmp "w_pp_bin"))
+         (o (sh/path-join tmp "w_pp.o"))
+         (w (sh/path-join tmp "w_pp.wasm")))
+    (write-file sc1k (w-probe-c1-src nil))
+    (write-file sc1d (w-probe-c1-src t))
+    (write-file sc2 (w-probe-c2-src))
+    (write-file spp (w-dead-reuse-partial-postr1-src))
+    (write-file spd (w-dead-reuse-partial-dment-src))
+    (->> fail0
+      (chk-err (list alien "-O1" "--file" sc1k "--bin" b)
+        "Type error in f:" "" "-O1 c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "-O2" "--file" sc1k "--bin" b)
+        "Type error in f:" "" "-O2 c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "-O1" "--check-only" "--file" sc1k)
+        "Type error in f:" "" "--check-only c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "-O2" "--file" sc1k "--out-obj" o)
+        "Type error in f:" "" "--out-obj c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sc1k "--out-obj" w)
+        "Type error in f:" "" "wasm32-wasi c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "--jit-aln" sc1k "--call" "xa-cli-main")
+        "Type error in f:" "" "--jit-aln c1 kept generic-return struct probe rejects f")
+      (chk-err (list alien "-O1" "--file" sc1d "--bin" b)
+        "Type error in f:" "" "-O1 c1 dropped def- generic-return struct probe rejects f")
+      (chk-err (list alien "-O2" "--file" sc1d "--bin" b)
+        "Type error in f:" "" "-O2 c1 dropped def- generic-return struct probe rejects f")
+      (chk-err (list alien "-O1" "--no-shake" "--file" sc1d "--bin" b)
+        "Type error in f:" "" "--no-shake c1 dropped def- generic-return struct probe rejects f")
+      (chk-err (list alien "-O1" "--file" sc2 "--bin" b)
+        "Type error in f:" "" "-O1 c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "-O2" "--file" sc2 "--bin" b)
+        "Type error in f:" "" "-O2 c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "-O1" "--check-only" "--file" sc2)
+        "Type error in f:" "" "--check-only c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "-O2" "--file" sc2 "--out-obj" o)
+        "Type error in f:" "" "--out-obj c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "-O1" "--target" "wasm32-wasi" "--file" sc2 "--out-obj" w)
+        "Type error in f:" "" "wasm32-wasi c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "--jit-aln" sc2 "--call" "xa-cli-main")
+        "Type error in f:" "" "--jit-aln c2 generic-param struct builtin probe rejects f")
+      (chk-err (list alien "-O1" "--file" spp "--bin" b)
+        "Type error in dead-bad:" "" "-O1 partial dead-reuse post-r1 seeding rejects dead-bad")
+      (chk-err (list alien "-O2" "--file" spp "--bin" b)
+        "Type error in dead-bad:" "" "-O2 partial dead-reuse post-r1 seeding rejects dead-bad")
+      (chk-err (list alien "-O1" "--check-only" "--file" spp)
+        "Type error in dead-bad:" "" "--check-only partial dead-reuse post-r1 seeding rejects dead-bad")
+      (chk-err (list alien "-O1" "--no-shake" "--file" spp "--bin" b)
+        "Type error in dead-bad:" "" "--no-shake partial dead-reuse post-r1 seeding rejects dead-bad")
+      (chk-err (list alien "-O1" "--file" spd "--bin" b)
+        "Type error in dead-bad:" "" "-O1 partial dead-reuse dment re-walk rejects dead-bad")
+      (chk-err (list alien "-O2" "--file" spd "--bin" b)
+        "Type error in dead-bad:" "" "-O2 partial dead-reuse dment re-walk rejects dead-bad")
+      (chk-err (list alien "-O1" "--check-only" "--file" spd)
+        "Type error in dead-bad:" "" "--check-only partial dead-reuse dment re-walk rejects dead-bad")
+      (chk-err (list alien "-O1" "--no-shake" "--file" spd "--bin" b)
+        "Type error in dead-bad:" "" "--no-shake partial dead-reuse dment re-walk rejects dead-bad"))))
+
+;; Run all parity and soundness checks.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (sys-argv))
+         (tmp (if (and (pairp args) (pairp (cdr args))) (cadr args) (sh/mktemp-dir "stage2_spd")))
+         (own-tmp (not (and (pairp args) (pairp (cdr args)))))
+         (alien (or (sh/getenv "ALIEN") (if (sh/file-p "build/alien") "build/alien" "alien")))
+         (f1 (run-pos-checks alien tmp))
+         (f2 (run-neg-basic alien tmp f1))
+         (f3 (run-neg-dead-order alien tmp f2))
+         (f4 (run-dead-2round-checks alien tmp f3))
+         (f5 (run-extra-ordering-checks alien tmp f4))
+         (f6 (run-dead-reuse-checks alien tmp f5))
+         (f7 (run-fastcall-soundness-checks alien tmp f6))
+         (f8 (run-probe-and-partial-checks alien tmp f7)))
+    (if own-tmp (sh/rm-rf tmp) nil)
+    (if (fx= f8 0) 0 1)))

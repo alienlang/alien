@@ -1800,7 +1800,7 @@
          (mod1o (xa-otel-frontend-stage mod1s t nil))
          (mod1f (xa-infer-fixparams mod1o))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
-         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod mod1f)))
+         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod-opts-try mod1f t t)))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
          (local-set (xa-air-l-rcc-name-set (xa-cmod-xcmfunord mod1ty) nil))
          (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))

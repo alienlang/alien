@@ -561,10 +561,6 @@
         (xa-xao-other-mod-metas forms (cdr all-mods) acc)
         (xa-xao-other-mod-metas forms (cdr all-mods) (cons m acc))))))
 
-;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-(def- xa-xao-other-mods-for-unit (forms all-mods acc)
-  (xa-mod-ifm-mods (xa-xao-other-mod-metas forms all-mods acc) nil))
-
 ;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 (def- xa-xao-unit-defines-mod-p (forms mnm)
   (if (null forms)
@@ -627,7 +623,9 @@
            (_chk3 (xa-umac-chk-no-xam-pre-only u0))
            (hasm (xa-mod-has-forms-p u0))
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
-           (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit u0 outer-mods nil) nil))
+           (seed-mods (if (and hasm (not (null outer-mods)))
+                        (xa-mod-ifm-mods (xa-xao-other-mod-metas u0 outer-mods nil) nil)
+                        nil))
            (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-mods-opt u0 outer-types seed-mods nil)) u0))
            (priv-rmap (xa-xao-collect-priv-rmap um0 uid nil))
            (pub-rmap1 (xa-xao-collect-pub-rmap um0 uid pub-rmap)))
@@ -671,7 +669,7 @@
         (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap acc1)
         (let* ((mmap (xa-xao-index-mac-map allm nil))
                (todo (xa-xao-seed-mac-syms allm hmap tmap nil))
-               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil)))
+               (h0 (car (xa-xao-reach-all-ext todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil nil nil))))
           (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap (xa-xao-mark-uids h0 uid acc1)))))))
 
 ;; Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
@@ -924,10 +922,6 @@
     ext
     (xa-avl-put nm t ext)))
 
-;; Record an unresolved value reference into `ext` unless it is a non-overridable special form.
-(def- xa-xao-ext-put-val (nm ext)
-  (if (xa-xao-special-form-p nm) ext (xa-avl-put nm t ext)))
-
 ;; Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
 (def- xa-xao-tag-mac-syms (syms mmap rmap acc)
   (if (null syms)
@@ -987,7 +981,7 @@
                 (let ((hit (xa-avl-get nm hmap)))
                   (if (null hit)
                     (xa-xao-reach-all-ext rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc
-                      (xa-xao-ext-put-val nm ext) rmap)
+                      (if (xa-xao-special-form-p nm) ext (xa-avl-put nm t ext)) rmap)
                     (let* ((tagf (cdr hit))
                            (uid (car tagf))
                            (hf (cdr tagf))
@@ -1013,10 +1007,6 @@
                                (hsyms0 (if already nil (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-ffi-push-env-exprs hbody hlex nil) nil) nil)))
                                (hsyms (if already nil (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0))))
                           (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen mseen facc1 ext rmap))))))))))))))
-
-;; Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-(def- xa-xao-reach-all (todo hmap tmap mmap vseen tseen mseen facc)
-  (car (xa-xao-reach-all-ext todo hmap tmap mmap vseen tseen mseen facc nil nil)))
 
 ;; Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
 (def xa-xao-macgen-set (tmacs acc)
@@ -1999,11 +1989,20 @@
                  (vis (xa-air-shake-seed2-u dead nil nil funs (map) nil (map-len funs)))
                  (reach (if (null vis) names (xa-shake-filter-ord names vis nil)))
                  (v (cdr (cdr (cdr mod1u))))
-                 (rmod (xa-cmod-with-v mod1u (put (put v 1 reach) 4 nil)))
+                 (rmod0 (xa-cmod-with-v mod1u (put (put v 1 reach) 4 nil)))
+                 (rmod (xa-cmod-set-utbl rmod0 (xa-sb-put " ?gtyp_no_fast" t (xa-cmod-utbl rmod0))))
                  (r (xa-try (lambda () (xa-infer-types-mod-chk-subset rmod dead)))))
             (if (and (equal (at r 0) 'ok) (not (null (at r 1))))
               t
               (let ((_ty (xa-infer-types-mod-opts rmod t nil))) t))))))))
+
+;; Post-shake static capability enforcement (per-function caps when shaken under `--caps`, module caps, and OTel caps).
+(def- xa-air-prep-post-shake-caps (mod1s shk)
+  (xa-otel-check-post-shake-caps
+    (xa-check-caps-mod
+      (if (or (null shk) (null (xa-cmod-caps mod1s)))
+        mod1s
+        (xa-check-fn-caps-mod mod1s t)))))
 
 ;; Backwards-compatible wrapper for `xa-air-check-dropped-user-fns-u` deriving `has-exp` from `xcmexports`.
 (def xa-air-check-dropped-user-fns (mod1u mod1s) !try
@@ -2043,12 +2042,27 @@
               mt-opts otel-p)))
     (xa-air-prep-cmod-canon-tail (at hd 0) (at hd 1) o2)))
 
-;; Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
-;; the final type pass with every check inline, in sequential order. Besides `xa-air-prep-cmod-core`, it is the fallback
-;; that gives `xa-compile-air-m4b-elf-full-prof` its canonical errors.
+;; Exact canonical tail used after any frontend/typecheck failure: replays any deferred dead-function check first
+;; (matching base eager ordering), then runs the kept-module canonical tail with fast-call return inference disabled.
+(def xa-air-prep-cmod-canon-tail-exact (mod1c mres0 o2) (!jit !try)
+  (let* ((ut (xa-cmod-utbl mod1c))
+         (dinfo (if (null ut) nil (xa-sb-get-val " ?dead_tychk" ut)))
+         (_d (if (null dinfo) t (xa-air-check-dropped-user-fns-u (at dinfo 3) (at dinfo 4) (at dinfo 5))))
+         (ut1 (if (null dinfo) ut (del ut " ?dead_tychk")))
+         (mod1 (xa-cmod-set-utbl mod1c (xa-sb-put " ?gtyp_no_fast" t ut1)))
+         (prety (if o2 (xa-o2-precheck-types-with mod1 mres0) nil)))
+    (car (xa-air-prep-cmod-tail mod1 mres0 o2 (not (null prety)) nil))))
+
+;; Canonical frontend after `xa-air-prep-cmod-head`: runs the fast tail first; on any raise, falls back to
+;; `xa-air-prep-cmod-canon-tail-exact` so dead-fn and multi-error diagnostic order match base while the fast path
+;; avoids double checking on valid modules.
 (def xa-air-prep-cmod-canon-tail (mod1c mres0 o2) (!jit !try)
-  (let ((prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
-    (car (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null prety)) nil))))
+  (let ((r (xa-try (lambda ()
+                     (let ((prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
+                       (car (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null prety)) nil)))))))
+    (if (equal (at r 0) 'ok)
+      (at r 1)
+      (xa-air-prep-cmod-canon-tail-exact mod1c mres0 o2))))
 
 ;; Frontend through the caps check and OTel stage (default `--no-otel`), returning `#(mod1c mres0)`.
 (def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
@@ -2090,14 +2104,36 @@
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1o (xa-otel-frontend-stage mod1u nil nil))
-         (mod1s (xa-air-shake-mod-u mod1o shk (xa-air-mt-std-roots mt-opts mod1o std-roots) has-user-std
-                  (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
-         (_dead (xa-air-check-dropped-user-fns-u mod1o mod1s (xa-air-shake-info-exp mod-info)))
-         (mod1c0 (xa-check-caps-mod
-                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
-                     mod1s
-                     (xa-check-fn-caps-mod mod1s t))))
-         (mod1c (xa-otel-check-post-shake-caps mod1c0))
+         (mod1s0 (xa-air-shake-mod-u mod1o shk (xa-air-mt-std-roots mt-opts mod1o std-roots) has-user-std
+                   (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
+         (has-exp (xa-air-shake-info-exp mod-info))
+         (dinfo
+           (let ((dnames (xa-cmod-xcmfunord mod1o)) (dkept (xa-cmod-xcmfunord mod1s0)))
+             (if (or (eq dnames dkept) has-exp)
+               nil
+               (let* ((dtt (xa-cmod-typtbl mod1o)) (dst (if (null dtt) nil (cadr dtt)))
+                      (dead (xa-air-dropped-user-fns dnames dkept (xa-cmod-xcmlocals mod1o) dst nil)))
+                 (cond
+                   ((null dead) nil)
+                   ((and (null (xa-cmod-sandbox-p mod1s0)) (null (xa-cmod-strict-types-p mod1s0))
+                         (null (xa-nte-needed-p dst)) (null (xa-nth-safe 6 (xa-cmod-cflags mod1s0)))
+                         (or (null o2) (not (xa-typ-table-empty-p dtt))))
+                    (let* ((dfuns (xa-cmod-xcmfuns mod1o)) (dffi (xa-cmod-ffi mod1o))
+                           (pre-funs (xa-o2-pre-seed-ffi-externs (if (pairp dffi) (car dffi) nil) dfuns))
+                           (_pre (xa-o2-pre-check-defuns-with dead pre-funs (xa-cmod-xcmglobs mod1o) nil (map))))
+                      (vec dead dfuns dnames mod1o mod1s0 has-exp)))
+                   (t (let ((_d (xa-air-check-dropped-user-fns-u mod1o mod1s0 has-exp))) nil)))))))
+         (mod1c0
+           (if (null dinfo)
+             (xa-air-prep-post-shake-caps mod1s0 shk)
+             (let ((cr (xa-try (lambda () (xa-air-prep-post-shake-caps mod1s0 shk)))))
+               (if (equal (at cr 0) 'ok)
+                 (at cr 1)
+                 (let ((_d (xa-air-check-dropped-user-fns-u mod1o mod1s0 has-exp)))
+                   (xa-air-prep-post-shake-caps mod1s0 shk))))))
+         (mod1c (if (null dinfo)
+                  mod1c0
+                  (xa-cmod-set-utbl mod1c0 (xa-sb-put " ?dead_tychk" dinfo (xa-cmod-utbl mod1c0)))))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (vec mod1c mres0)))
 
@@ -2120,10 +2156,6 @@
 (def xa-air-prep-cmod-tail (mod1c mres0 o2 pre-done defer-gtyp) (!jit !try)
   (let ((tr (xa-nte-stage mod1c mres0 o2 pre-done defer-gtyp)))
     (cons (xa-trace-cache-retcounts (car tr)) (cdr tr))))
-
-;; Standard AIR frontend preparation wrapper with stdlib hooks enabled.
-(def- xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
 ;; Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
 (def xa-air-opt-hl-fns-loop (fns data-kinds kd-ctx acc)
@@ -2536,7 +2568,7 @@
 (def xa-dump-air-mir-sexp-chunks (forms m4b-p o2) (!jit !io !try)
   (let* ((cmod0 (if m4b-p
                   (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t)
-                  (xa-air-prep-cmod forms "all" nil nil t o2 nil nil)))
+                  (xa-air-prep-cmod-opts forms "all" nil nil t o2 nil nil nil)))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
@@ -2799,7 +2831,7 @@
                       (xa-air-shake-scan-u s1 work funs vis ns stop-at)))))))))))))
 
 ;; Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
-(def- xa-air-shake-seed2-u (names1 names2 tops funs (vis !map) work (stop-at i64))
+(def xa-air-shake-seed2-u (names1 names2 tops funs (vis !map) work (stop-at i64))
   (cond
     ((pairp names1)
      (let ((nm (car names1)))

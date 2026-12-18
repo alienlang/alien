@@ -197,10 +197,7 @@
         (xa-air-ok (cons lfuncs chunk-data))))))
 ;; M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
 (def xa-air-m4b-stage1-user (forms caps-str shk pure o2) (!jit !io !try)
-  (xa-air-m4b-stage1-user-mt forms caps-str shk pure o2 nil))
-;; `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
-(def- xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
-  (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 mt-opts nil))
+  (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 nil nil))
 ;; Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 (def- xa-air-m4b-stage1-user-mt-opts (forms caps-str shk pure o2 mt-opts preempt-p) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-fpc forms caps-str shk pure o2 mt-opts preempt-p nil))
@@ -280,9 +277,6 @@
                 (xa-air-m4b-collect-udata-lbls udata
                   (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))))
     (xa-air-m4b-rt-data-shaken-tbl bclo-refs jit-syms live bclo-tbl)))
-;; Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts).
-(def- xa-air-m4b-rt-data-for-live (bclo-refs jit-syms uses-jit-p sst udata)
-  (xa-air-m4b-rt-data-for-live-tbl bclo-refs jit-syms uses-jit-p sst udata nil))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`.
 (def- xa-air-m4b-stage2-rt-opts-tbl (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl)
   (let* ((lfuncs (if (or uses-jit-p (null lmod)) nil (xa-air-mod-funcs lmod)))
@@ -332,7 +326,7 @@
       (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod mres0 o2 prof)))))
         (if (equal (at r 0) 'ok)
           (at r 1)
-          (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod mres0 o2) prof))))))
+          (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail-exact mod mres0 o2) prof))))))
 ;; Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 ;; sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
 (def- xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
@@ -667,11 +661,11 @@
       ((eq tag 'hrel) (xa-air-ipa-hrel-mod (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdseeds) (xa-air-opt-kd-collect-seeds (car (cdr task)) (cdr (cdr task))))
       ((eq tag 'kdscan) (xa-air-m4b-kd-scan-only (car (cdr task)) (cdr (cdr task))))
-      ((eq tag 'h2l) (xa-air-m4b-par-h2l-bucket (cdr task)))
+      ((eq tag 'h2l) (let ((t1 (cdr task))) (xa-air-m4b-par-h2l-loop (car t1) (cdr t1) nil)))
       ((eq tag 'hl1) (xa-air-m4b-par-hl1-bucket (cdr task)))
-      ((eq tag 'lpre) (xa-air-m4b-par-lpre-bucket (cdr task)))
-      ((eq tag 'lpost) (xa-air-m4b-par-lpost-bucket (cdr task)))
-      ((eq tag 'r2post) (xa-air-m4b-par-r2post-bucket (cdr task)))
+      ((eq tag 'lpre) (let ((t1 (cdr task))) (xa-air-m4b-par-lpre-loop (car t1) (cdr t1) nil)))
+      ((eq tag 'lpost) (let ((t1 (cdr task))) (xa-air-m4b-par-lpost-loop (car t1) (cdr t1) nil)))
+      ((eq tag 'r2post) (xa-air-m4b-par-r2post-loop (car (cdr task)) nil))
       ((eq tag 'hfn) (xa-air-m4b-par-fused-hfunc-chunk (cdr task)))
       (t (xa-air-m4b-par-fused-chunk (cdr task))))))
 ;; Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
@@ -723,7 +717,7 @@
 ;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
 ;; and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
 ;; long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
-(def xa-air-m4b-pmap-fused (tasks tag chk prep)
+(def- xa-air-m4b-pmap-fused (tasks tag chk prep)
   (let ((n (vec-len tasks)))
     (cond
       ((and (null prep) (null chk))
@@ -1314,7 +1308,7 @@
 ;; the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 ;; frontend has already checked the whole program against its grant, and every inlinee is capability-free
 ;; (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
-(def xa-compile-air-m4b-cmod-elf-chk (cmod prof chk) (!jit !fs-ro !try)
+(def- xa-compile-air-m4b-cmod-elf-chk (cmod prof chk) (!jit !fs-ro !try)
   (let* ((o2 (xa-cmod-o2-p cmod))
          (can-opt (and (not (xa-cmod-sandbox-p cmod)) (not (xa-air-m4b-no-inline-p cmod prof))))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod)) (xa-list-len (xa-cmod-xcmtops cmod))))
@@ -1665,7 +1659,7 @@
          (jtbl-m (xa-m4b-jtbls-to-map (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata modf) nil nil (map) nil) (map)))
          (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
          (udata (xa-build-user-data-pooled modf))
-         (rtdata (xa-air-m4b-rt-data-for-live bclo-refs-f nil nil sstf udata))
+         (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f nil nil sstf udata nil))
          (bsssize 0)
          (parts (xa-stream-finish-elf-parts sstf rtdata udata bsssize nil))
          (elf-bytes (xa-chunks-to-bytes (cdr (at parts 0))))
@@ -2652,8 +2646,6 @@
     (let ((it (car items)))
       (xa-air-m4b-par-h2l-loop (cdr items) dk
         (cons (cons (car it) (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (cdr it) dk) dk)) acc)))))
-;; Bucket worker entry for order-preserving parallel AIR-H to AIR-L lowering.
-(def- xa-air-m4b-par-h2l-bucket (task) (xa-air-m4b-par-h2l-loop (car task) (cdr task) nil))
 ;; Fused `-O1` bucket loop running H-opt -> H2L -> KD apply -> `xa-air-m4b-opt-l-fn-pre` in one wave.
 (def- xa-air-m4b-par-hl1-loop (items dk kd-ctx acc)
   (if (null items) (cons t (reverse acc))
@@ -2673,23 +2665,17 @@
     (let ((it (car items)))
       (xa-air-m4b-par-lpre-loop (cdr items) kd-ctx
         (cons (cons (car it) (xa-air-m4b-opt-l-fn-pre (xa-air-opt-kd-apply-one (cdr it) kd-ctx))) acc)))))
-;; Bucket worker entry for order-preserving parallel AIR-L pre-optimization.
-(def- xa-air-m4b-par-lpre-bucket (task) (xa-air-m4b-par-lpre-loop (car task) (cdr task) nil))
 ;; Apply `xa-air-m4b-opt-l-fn-post-ro` over one indexed AIR-L bucket with shared `ro-fns`.
 (def- xa-air-m4b-par-lpost-loop (items ro-fns acc)
   (if (null items) (cons t (reverse acc))
     (let ((it (car items)))
       (xa-air-m4b-par-lpost-loop (cdr items) ro-fns
         (cons (cons (car it) (xa-air-m4b-opt-l-fn-post-ro (cdr it) ro-fns)) acc)))))
-;; Bucket worker entry for order-preserving parallel AIR-L post-optimization.
-(def- xa-air-m4b-par-lpost-bucket (task) (xa-air-m4b-par-lpost-loop (car task) (cdr task) nil))
 ;; Apply `xa-air-opt-r2-post-fn` over one indexed `-O2` AIR-L bucket.
 (def- xa-air-m4b-par-r2post-loop (items acc)
   (if (null items) (cons t (reverse acc))
     (let ((it (car items)))
       (xa-air-m4b-par-r2post-loop (cdr items) (cons (cons (car it) (xa-air-opt-r2-post-fn (cdr it))) acc)))))
-;; Bucket worker entry for order-preserving parallel `-O2` R2 post-optimization.
-(def- xa-air-m4b-par-r2post-bucket (task) (xa-air-m4b-par-r2post-loop (car task) nil))
 ;; Sequential `xa-air-m4b-opt-l-fn-post-ro` over `fns` (avoids worker spawn overhead for tiny `-O1` post waves).
 (def- xa-air-m4b-seq-lpost-loop (fns ro-fns acc)
   (if (null fns)
