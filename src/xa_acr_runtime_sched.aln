@@ -1058,7 +1058,8 @@
                   (progn
                     ;; The worker's reserved TC is loaned only for forced teardown. Init or recv observes the
                     ;; kill flag before user code; teardown never parks, and reap leaves the reservation here.
-                    (set! ntc (@l (@l w 48) 124104)) (call-void "rt_acr_clear_tc" ntc) (@s ntc 0 ntc)
+                    (set! ntc (@l (@l w 48) 124104)) (call-void "rt_acr_clear_tc" ntc)
+                    (@s (+ ntc 77384) 0 (+ (@l (+ ntc 77384) 0) 1)) (@s ntc 0 ntc)
                     (store val (i64->ptr ntc) 65480 (nil))
                     (@sr act 192 2)))
                 (if (!= started 0)

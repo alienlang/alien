@@ -1120,9 +1120,6 @@
                   ($x11 (or (<= ns 0) (u> ns -4096)) (sys-void munmap blk 2228224) (set! failed 1) (break))
                   (if (== mfl 16418) (call-void "rt_w1s_thp_hint" ns wsz 0))
                   ($x9 (os 0 oe 0)
-                    (if (== mfl 16418)
-                      ($x8 (osz (shl wsz 1) om (sys mmap 0 osz 3 16418 -1 0))
-                        ($x11 (and (> om 0) (u<= om -4096)) ($x10 os om oe (+ om osz)))))
                     (let* (($x2 lid (call "rt_w2p_alloc_local_id") tc (+ blk 2097152)) (tp ptr (i64->ptr tc)))
                       ($x3 tp 0 tc
                         8 (or (shl nid 32) (and lid 4294967295)) 16 ns 24 (+ ns wsz) 32 wsz 40 os 48 oe 56 os 64 0 72

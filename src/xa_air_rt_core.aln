@@ -649,10 +649,26 @@
             (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
             (let ((scp ptr (i64->ptr (+ tc 73712))))
               (if (!= (or (load i64 scp 0) (load i64 scp 8)) 0)
-                (progn (store i64 scp 0 -1) (store i64 scp 8 -1))))
+                (call-void "rt_sym_cache_clr" tc)))
+            (impl (wasm32 (progn))
+              (portable
+                (let ((mcp ptr (i64->ptr (+ tc 77384))))
+                  (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
             _
             (hp-set new_hp)
             (hl-set to_e)))))
+
+    (routine "rt_sym_cache_clr" ((tc i64)) -> ()
+      (attrs noguard)
+      (let ((scp ptr (i64->ptr (+ tc 73712))))
+        (if (!= (load i64 scp 0) 0)
+          (progn
+            (memset (i64->ptr (+ tc 81920)) (trunc i8 0) 16384)
+            (store i64 scp 0 0)))
+        (if (!= (load i64 scp 8) 0)
+          (progn
+            (memset (i64->ptr (+ tc 98304)) (trunc i8 0) 16384)
+            (store i64 scp 8 0)))))
 
     (routine "rt_gc_grow_for" ((nbytes i64)) -> ()
       (attrs noguard)

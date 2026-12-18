@@ -873,7 +873,8 @@
             ($x9
               (nxt (load i64 (i64->ptr (+ node 33554424)) 0))
               ($x45 (+ tc 400) 0 nxt)
-              (sys-void munmap node 33554432))))
+              (sys-void munmap node 33554432)
+              (impl (wasm32 (progn)) (portable (let ((ep ptr (i64->ptr (+ tc 77384)))) (store i64 ep 0 (+ (load i64 ep 0) 1))))))))
         (ret kept)))))
 
 ;; Compact Wave 2 sandbox core routines (part 1).

@@ -425,7 +425,7 @@
          (let ((tail (if (>= (xaire-list-len vals) 2) (nth 1 vals) nil)))
            (xaire-ok* ((revl (xaire-rev-append-deref (nth 0 vals) tail dgen mem)))
              (values t (list (xaire-wrap-arena revl astk)))))))
-      (("rt_slice_chk" "rt_str_range_to_str" "rt_str_range_to_sym")
+      (("rt_slice_chk" "rt_str_range_to_str" "rt_str_range_to_sym" "rt_str_range_to_sym_raw")
        (xaire-req-arity 3 rname vals
          (xaire-ok* ((rinfo (xaire-check-str-range (nth 0 vals) (nth 1 vals) (nth 2 vals) dgen rname)))
            (case rname

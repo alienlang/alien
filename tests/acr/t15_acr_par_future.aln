@@ -214,6 +214,53 @@
       (and (pairp got) (eq (nth 0 got) 'got) (eq (nth 1 got) 'error))))
   t)
 
+;; Build a multi-level symbol map mapping sym-0..sym-(n-1) to (base + i).
+(def- mk-sym-map ((i i64) (n i64) (base i64) m)
+  (if (fx>= i n)
+    m
+    (mk-sym-map (fx+ i 1) n base (put m (sym (cat "acrk_" (str i))) (fx+ base i)))))
+
+;; Allocate short-lived pairs to provoke nursery GC cycles inside an ACR actor.
+(def- churn-pairs ((n i64) acc)
+  (if (fx<= n 0)
+    (if (pairp acc) (car acc) 0)
+    (churn-pairs (fx- n 1) (cons n acc))))
+
+;; Worker loop: park on recv, build symbol map, churn nursery to trigger GC, rebuild map, verify fresh reads.
+(def- acr-mc-worker-loop (me (id i64) (r i64) (acc i64)) !actors
+  (let ((tick (recv)))
+    (if (eq tick 'stop)
+      (send me (list 'mc-done id acc))
+      (let* ((base (fx+ (fx* id 1000) (fx* r 100)))
+             (m (mk-sym-map 0 64 base (make-map)))
+             (v0 (get m (sym "acrk_17")))
+             (_g (churn-pairs 4000 nil))
+             (m2 (mk-sym-map 0 64 (fx+ base 50) (make-map)))
+             (v1 (get m2 (sym "acrk_17")))
+             (v2 (get m2 (sym "acrk_63"))))
+        (assert-ok "acr-mc-v0" (fx= v0 (fx+ base 17)))
+        (assert-ok "acr-mc-v1" (fx= v1 (fx+ base 67)))
+        (assert-ok "acr-mc-v2" (fx= v2 (fx+ base 113)))
+        (send me (list 'mc-ack id r))
+        (acr-mc-worker-loop me id (fx+ r 1) (fx+ acc (fx+ v0 v1)))))))
+
+;; Drive r..7 synchronized park/resume rounds across all spawned ACR map-cache workers.
+(def- acr-mc-drive-rounds ((r i64) pids) (!actors !dyn)
+  (if (fx>= r 8)
+    (map-list (lambda (p) (send p 'stop)) pids nil)
+    (progn
+      (map-list (lambda (p) (send p r)) pids nil)
+      (map-list (lambda (_x) (let ((ack (recv))) (assert-ok "acr-mc-ack" (eq (car ack) 'mc-ack)))) pids nil)
+      (acr-mc-drive-rounds (fx+ r 1) pids))))
+
+;; Verify map-lookup cache invalidation across ACR actor park/resume TC handoffs and GCs.
+(def- test-acr-map-cache-park-gc () (!actors !dyn)
+  (let* ((me (self))
+         (pids (map-list (lambda (id) (spawn acr-mc-worker-loop (list me id 0 0))) (mk-range 8 nil) nil)))
+    (acr-mc-drive-rounds 0 pids)
+    (map-list (lambda (_x) (let ((msg (recv))) (assert-ok "acr-mc-done" (eq (car msg) 'mc-done)))) pids nil))
+  t)
+
 ;; Run all structured parallelism tests and print deterministic PASS marker.
 (def xa-cli-main () (!io !actors !try !dyn)
   (test-futures-main)
@@ -226,5 +273,7 @@
   (print "t15: pmap-pfold ok")
   (test-errors)
   (print "t15: errors ok")
+  (test-acr-map-cache-park-gc)
+  (print "t15: map-cache-park-gc ok")
   (print "PASS t15_acr_par_future: futures=ok par_let=ok pmap_pfold=ok errors=ok")
   0)
