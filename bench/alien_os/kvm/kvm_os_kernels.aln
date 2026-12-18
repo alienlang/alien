@@ -16,7 +16,7 @@
       (return (call-leaf phys_free_frame bm a0)))
     (def sys_pte_map ((a0 i64) (a1 i64) (pt (slice u8 mut)) (s2 (slice u8))) -> i64
       (let* ((off i64 (* (bit-and a0 255) 8))
-             (prev i64 (* (bit-and (- a0 1) 255) 8))
+             (prev i64 (bit-and (- off 8) 2040))
              (pte i64 (call-leaf pte_encode (shl a1 12) 3 (bit-and a0 2))))
         (put-u64! pt off pte)
         (let* ((walked i64 (load-u64 pt prev))
@@ -173,10 +173,20 @@
       ((<= fuel 0) (error "align64 did not converge"))
       (t (xa-os-kvm-emit-core64 (cdr step) names entry trap (- fuel 1))))))
 
-;; Runs the AIR-L optimizer, failing closed on an optimizer error.
+;; Runs one freestanding AIR-L optimizer pass (no SIMD memloop or undeclared clone injection),
+;; preserving the module name and failing closed on an optimizer error.
+(def xa-os-kvm-opt-once (m)
+  (let* ((fs (xa-air-mk-mod "freestanding" (xa-air-mod-data m) (xa-air-mod-funcs m) (xa-air-mod-attrs m)))
+         (r (xa-air-opt-l-mod fs)))
+    (if (xa-air-err-p r)
+      (error (cat "AIR-L opt failed: " (str (cdr r))))
+      (let ((opt (cdr r)))
+        (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data opt) (xa-air-mod-funcs opt) (xa-air-mod-attrs opt))))))
+
+;; Runs the freestanding AIR-L optimizer, then applies post-opt algebraic bit-level folds and adjacent
+;; constant-store coalescing (with local cleanup on modified functions only).
 (def xa-os-kvm-opt (m)
-  (let ((r (xa-air-opt-l-mod m)))
-    (if (xa-air-err-p r) (error (cat "AIR-L opt failed: " (str (cdr r)))) (cdr r))))
+  (xa-os-il-post-opt-mod (xa-os-kvm-opt-once m)))
 
 ;; Preserves the x86-64 AIR and S1 checks used by the other AlienOS emitters.
 (def xa-os-kvm-check (m)
