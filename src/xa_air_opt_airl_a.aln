@@ -2838,3 +2838,156 @@
                 (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and allow-cmp bm1 (xa-append-fast entry-ins pins) (nth 2 pr) t)
                 (let* ((pv (get bm1 pre)) (npv (xa-air-opt-licm-vec-append pv 0 (vec-len pv) pins nil)))
                   (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and allow-cmp (put bm1 pre npv) entry-ins (nth 2 pr) t))))))))))
+
+;;; ============================================================================
+;;; 5. Wide 512/256-Bit Floating-Point Min/Max Reduction Tiers (`emit-flt-mm`)
+;;; ============================================================================
+
+;; Fold each 512-bit ZMM accumulator in `evars` into a 256-bit YMM accumulator via `vextractf64x4` + `v.min`/`v.max`.
+(def- xa-air-opt-lv-fmm-fold512 (items evars vty256 ms fx acc)
+  (if (null items) (cons (reverse acc) ms)
+    (let* ((lo (xa-air-opt-loop-emit ms "lv_l4" vty256 "v.extract" (list (xa-air-top vty256) (car evars) '(imm-i 0)) fx))
+           (hi (xa-air-opt-loop-emit (cdr lo) "lv_h4" vty256 "v.extract" (list (xa-air-top vty256) (car evars) '(imm-i 1)) fx))
+           (cb (xa-air-opt-loop-emit (cdr hi) "lv_m4" vty256 (nth 0 (car items)) (list (car lo) (car hi)) fx)))
+      (xa-air-opt-lv-fmm-fold512 (cdr items) (cdr evars) vty256 (cdr cb) fx (cons (car cb) acc)))))
+
+;; Split each 256-bit YMM accumulator in `ys` into `(lo128 . hi128)` before `v.zeroupper`.
+(def xa-air-opt-lv-fmm-split256 (ys vty128 ms fx acc)
+  (if (null ys) (cons (reverse acc) ms)
+    (let* ((lo (xa-air-opt-loop-emit ms "lv_l2" vty128 "v.extract" (list (xa-air-top vty128) (car ys) '(imm-i 0)) fx))
+           (hi (xa-air-opt-loop-emit (cdr lo) "lv_h2" vty128 "v.extract" (list (xa-air-top vty128) (car ys) '(imm-i 1)) fx)))
+      (xa-air-opt-lv-fmm-split256 (cdr ys) vty128 (cdr hi) fx (cons (cons (car lo) (car hi)) acc)))))
+
+;; Combine each `(lo128 . hi128)` pair via 128-bit `v.min`/`v.max` after `v.zeroupper`.
+(def- xa-air-opt-lv-fmm-join128 (items prs vty128 ms fx acc)
+  (if (null items) (cons (reverse acc) ms)
+    (let ((cb (xa-air-opt-loop-emit ms "lv_m2" vty128 (nth 0 (car items)) (list (car (car prs)) (cdr (car prs))) fx)))
+      (xa-air-opt-lv-fmm-join128 (cdr items) (cdr prs) vty128 (cdr cb) fx (cons (car cb) acc)))))
+
+;; Build a 256-bit or 512-bit `min`/`max` horizontal exit block (`vextractf64x4` + `vextractf128` + `v.zeroupper` + 128-bit fold + `0.0` guard).
+(def- xa-air-opt-lv-fmm-wide-exit (ve-nm lp dps spec vty (tb i64) fx taken)
+  (let* ((ety (vec-ref spec 0)) (f32-p (equal ety "f32")) (items (vec-ref spec 1)) (cprs (vec-ref spec 2))
+         (vty256 (list 'vec ety (if f32-p 8 4))) (vty128 (list 'vec ety (if f32-p 4 2)))
+         (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+         (r (xa-air-opt-loop-name-vals hps fx (map) taken)) (eps0 (xa-air-opt-loop-ren-params hps (car r) nil))
+         (hvs (xa-air-sroa-param-vars eps0 nil)) (epr (xa-air-opt-lv-fmm-eps items vty fx (cdr r) nil))
+         (evars (xa-air-sroa-param-vars (car epr) nil)) (ms0 (xa-air-opt-loop-ms (cdr epr)))
+         (f5 (if (fx= tb 64) (xa-air-opt-lv-fmm-fold512 items evars vty256 ms0 fx nil) (cons evars ms0)))
+         (sp (xa-air-opt-lv-fmm-split256 (car f5) vty128 (cdr f5) fx nil))
+         (m1 (cdr sp)) (vz (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil))
+         (ms2 (vec (cons vz (vec-ref m1 0)) (vec-ref m1 1) (vec-ref m1 2)))
+         (jn (xa-air-opt-lv-fmm-join128 items (car sp) vty128 ms2 fx nil))
+         (ex (xa-air-opt-lv-fmm-ex-all items (car jn) f32-p hvs nil (cdr jn) fx))
+         (cnil (if (pairp cprs) (xa-air-opt-loop-emit (nth 2 ex) "lv_nl" "val" "h.const" (list (list 'imm-nil)) fx) (cons nil (nth 2 ex))))
+         (cu (if (pairp cprs) (xa-air-opt-lv-fmm-upd-cs cprs hvs (nth 0 ex) (car cnil) (cdr cnil) fx) (cons (nth 0 ex) (cdr cnil))))
+         (cz (if (null (cdr (nth 1 ex)))
+               (xa-air-opt-loop-emit (cdr cu) "lv_cz" "b1" "l.fcmp" (list (list 'imm-sym "oeq") (car (nth 1 ex)) (list 'imm-f "0.0")) fx)
+               (let* ((zs (xa-air-opt-lv-fmm-cz-all (nth 1 ex) nil (cdr cu) fx))
+                      (o (xa-air-opt-loop-fold "l.or" (car zs) (cdr zs) fx)))
+                 (xa-air-opt-loop-emit (cdr o) "lv_az" "b1" "l.ne" (list (car o) (list 'imm-i 0)) fx)))))
+    (cons (xa-air-mk-blk -1 ve-nm (append eps0 (car epr)) (xa-air-list-to-vec (reverse (vec-ref (cdr cz) 0)))
+            (xa-air-mk-term "br" (list (car cz) (list 'blk-ref (vec-ref lp 5) dps) (list 'blk-ref (vec-ref lp 5) (car cu))) nil nil) nil)
+          (vec-ref (cdr cz) 1))))
+
+;; Build one wide (256-bit or 512-bit) `min`/`max` tier `(list sel-nm blks vh-nm taken)` falling back to `fall-nm`.
+(def- xa-air-opt-lv-fmm-wide-arm (fx lp iv spec dk pr dps smap sc-ops (tb i64) (mult i64) fall-nm taken)
+  (let* ((ety (vec-ref spec 0)) (f32-p (equal ety "f32")) (lanes (fx* (if f32-p 4 2) mult))
+         (step-k (fx* (vec-ref spec 3) mult)) (vty (list 'vec ety lanes))
+         (nm (xa-air-opt-lv-avx512-names lp fx taken)) (tk0 (vec-ref nm 5))
+         (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms tk0) fx))
+         (lw (xa-air-opt-loop-emit2 (cdr b0) "lv_vw" "i64" "lv_ow" "b1" "l.sub.ovf"
+               (list (vec-ref pr 2) (list 'imm-i (fx* step-k (vec-ref iv 5)))) fx))
+         (nf (xa-air-opt-lv-u-noflags (list (nth 1 lw)) (nth 2 lw) fx nil))
+         (cw (xa-air-opt-loop-emit (cdr nf) "lv_cw" "b1" "l.le" (list (car b0) (nth 0 lw)) fx))
+         (ok (xa-air-opt-loop-all (cons (car cw) (car nf)) (cdr cw) fx))
+         (chk (xa-air-mk-blk -1 (vec-ref nm 1) nil (xa-air-list-to-vec (reverse (vec-ref (cdr ok) 0)))
+                (xa-air-mk-term "br" (list (car ok) (xa-air-bref0 (vec-ref nm 2)) (xa-air-bref0 fall-nm)) nil nil) nil))
+         (bc (xa-air-opt-lv-fused-bcast sc-ops vty (xa-air-opt-loop-ms (vec-ref (cdr ok) 1)) fx nil))
+         (epr (xa-air-opt-lv-fmm-eps (vec-ref spec 1) vty fx (vec-ref (cdr bc) 1) nil))
+         (vh (xa-air-opt-lv-mk-vhdr lp iv fx (nth 0 lw) (car epr) (vec-ref nm 3) (vec-ref nm 4) (cdr epr)))
+         (pre (xa-air-mk-blk -1 (vec-ref nm 2) nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
+                (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (append dps (car bc)))) nil))
+         (spw (vec ety (vec-ref spec 1) (vec-ref spec 2) step-k))
+         (vbody (xa-air-opt-lv-flt-mm-body (vec-ref nm 3) (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) smap iv spw vty lanes fx (nth 5 vh)))
+         (vexit (xa-air-opt-lv-fmm-wide-exit (vec-ref nm 4) lp dps spw vty tb fx (cdr vbody)))
+         (sel (if (fx= tb 64)
+                (xa-air-opt-lv-avx512-sel (vec-ref nm 0) (vec-ref nm 1) fall-nm (cdr vexit) fx)
+                (xa-air-opt-lv-avx2-sel (vec-ref nm 0) (vec-ref nm 1) fall-nm (cdr vexit) fx))))
+    (list (vec-ref nm 0) (list (car sel) chk pre (nth 0 vh) (car vbody) (car vexit)) (nth 1 vh) (cdr sel))))
+
+;; Build 512-bit + 256-bit `min`/`max` reduction tiers over 128-bit `pre128-nm`: returns `(list entry-nm blks vhs taken)`.
+(def xa-air-opt-lv-fmm-wide-tiers (fx lp iv spec dk pr dps smap sc-ops pre128-nm taken)
+  (let* ((a4 (xa-air-opt-lv-fmm-wide-arm fx lp iv spec dk pr dps smap sc-ops 32 2 pre128-nm taken))
+         (a8 (xa-air-opt-lv-fmm-wide-arm fx lp iv spec dk pr dps smap sc-ops 64 4 (nth 0 a4) (nth 3 a4))))
+    (list (nth 0 a8) (append (nth 1 a8) (nth 1 a4)) (list (nth 2 a8) (nth 2 a4)) (nth 3 a8))))
+
+;; Find offset `d` in `0..step-w-1` where accumulator `pn`'s latch `la` matches `xa-air-opt-lv-fr-upd-a`: `(d . upd)` or nil.
+(def xa-air-opt-lv-fr-find-slot (la pn (d i64) (step-w i64) lp iv fx)
+  (if (fx>= d step-w) nil
+    (let ((u (xa-air-opt-lv-fr-upd-a la pn d lp iv fx)))
+      (if (not (null u)) (cons d u) (xa-air-opt-lv-fr-find-slot la pn (fx+ d 1) step-w lp iv fx)))))
+
+;; Match all `step-w` (4 or 8) independent `f64` accumulators at consecutive offsets `0..step-w-1` with identical update `u0`.
+(def xa-air-opt-lv-fr-match-wide (accs hps (step-w i64) lp iv fx u0 slots)
+  (if (null accs) (if (and (not (null u0)) (fx= (map-len slots) step-w)) (cons u0 slots) nil)
+    (let* ((k (car accs)) (pn (nth 0 (nth k hps))) (la (nth k (vec-ref lp 6)))
+           (r (xa-air-opt-lv-fr-find-slot la pn 0 step-w lp iv fx)))
+      (cond
+        ((or (null r) (has slots (car r))) nil)
+        ((and (not (null u0)) (not (equal (cdr r) u0))) nil)
+        (t (xa-air-opt-lv-fr-match-wide (cdr accs) hps step-w lp iv fx (cdr r) (put slots (car r) k)))))))
+
+;; Collect ordered accumulator indices `slots[d..step-w-1]`.
+(def xa-air-opt-lv-fr-slot-list (slots (d i64) (step-w i64) acc)
+  (if (fx>= d step-w) (reverse acc) (xa-air-opt-lv-fr-slot-list slots (fx+ d 1) step-w (cons (get slots d) acc))))
+
+;; Check bit-equality of `dps[k]` with `b0 = bitcast(dps[k0])` for every `k` in `ks`: `(conds . ms)`.
+(def xa-air-opt-lv-fr-eq-all (ks dps b0 conds ms fx)
+  (if (null ks) (cons conds ms)
+    (let* ((bk (xa-air-opt-loop-emit ms "lv_bk" "i64" "l.bitcast" (list (xa-air-top "i64") (nth (car ks) dps)) fx))
+           (eq (xa-air-opt-loop-emit (cdr bk) "lv_eq" "b1" "l.eq" (list b0 (car bk)) fx)))
+      (xa-air-opt-lv-fr-eq-all (cdr ks) dps b0 (cons (car eq) conds) (cdr eq) fx))))
+
+;; Emit one Mode A vector update `u` on accumulator `va` at byte offset `off`: `(va' . ms)`.
+(def- xa-air-opt-lv-fr-wide-step1 (u va off lmap smap vty ms fx)
+  (if (eq (car u) 'ufma)
+    (let* ((rx (xa-air-opt-lv-fr-emit-tree (nth 1 u) off lmap smap vty ms fx))
+           (ry (xa-air-opt-lv-fr-emit-tree (nth 2 u) off lmap smap vty (cdr rx) fx)))
+      (xa-air-opt-loop-emit (cdr ry) "lv_va" vty "v.fma" (list (car rx) (car ry) va) fx))
+    (let* ((rt (xa-air-opt-lv-fr-emit-tree (nth 3 u) off lmap smap vty ms fx))
+           (as (if (nth 2 u) (list va (car rt)) (list (car rt) va))))
+      (xa-air-opt-loop-emit (cdr rt) "lv_va" vty (nth 1 u) as fx))))
+
+;; Emit `nvecs` consecutive `w`-lane updates starting at `off + j * w * 8`: `(new-vas . ms)`.
+(def xa-air-opt-lv-fr-wide-steps (u evars (j i64) (w i64) off lmap smap vty ms fx acc)
+  (if (null evars) (cons (reverse acc) ms)
+    (let* ((m0 (vec (vec-ref ms 0) (vec-ref ms 1) (map)))
+           (oj (if (fx= j 0) (cons off m0) (xa-air-opt-loop-emit m0 "lv_oj" "i64" "l.add" (list off (xa-air-iop (fx* j (fx* w 8)))) fx)))
+           (r (xa-air-opt-lv-fr-wide-step1 u (car evars) (car oj) lmap smap vty (cdr oj) fx)))
+      (xa-air-opt-lv-fr-wide-steps u (cdr evars) (fx+ j 1) w off lmap smap vty (cdr r) fx (cons (car r) acc)))))
+
+;; Extract `(vec f64 2)` chunks from `w`-lane accumulators (512->256->128 or 256->128) and emit `v.zeroupper` if `w > 2`.
+(def xa-air-opt-lv-fr-to128 (evars (w i64) ms fx)
+  (if (fx= w 2) (cons evars ms)
+    (let* ((ys (if (fx= w 8)
+                 (let* ((v4 (list 'vec "f64" 4))
+                        (l4 (xa-air-opt-loop-emit ms "lv_l4" v4 "v.extract" (list (xa-air-top v4) (car evars) '(imm-i 0)) fx))
+                        (h4 (xa-air-opt-loop-emit (cdr l4) "lv_h4" v4 "v.extract" (list (xa-air-top v4) (car evars) '(imm-i 1)) fx)))
+                   (cons (list (car l4) (car h4)) (cdr h4)))
+                 (cons evars ms)))
+           (sp (xa-air-opt-lv-fmm-split256 (car ys) (list 'vec "f64" 2) (cdr ys) fx nil))
+           (m1 (cdr sp)) (vz (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil))
+           (ms2 (vec (cons vz (vec-ref m1 0)) (vec-ref m1 1) (vec-ref m1 2))))
+      (cons (xa-air-opt-lv-fr-flat-prs (car sp) nil) ms2))))
+
+;; Flatten `((lo . hi) ...)` into `(lo hi ...)` in lane order.
+(def- xa-air-opt-lv-fr-flat-prs (prs acc)
+  (if (null prs) (reverse acc) (xa-air-opt-lv-fr-flat-prs (cdr prs) (cons (cdr (car prs)) (cons (car (car prs)) acc)))))
+
+;; Extract scalar `f64` lanes `0, 1` of each `(vec f64 2)` in `xs` into `hvs[ks...]`: `(hvs . ms)`.
+(def xa-air-opt-lv-fr-ex128 (xs ks hvs ms fx)
+  (if (null xs) (cons hvs ms)
+    (let* ((e0 (xa-air-opt-loop-emit ms "lv_e0" "f64" "v.extract" (list (xa-air-top "f64") (car xs) '(imm-i 0)) fx))
+           (e1 (xa-air-opt-loop-emit (cdr e0) "lv_e1" "f64" "v.extract" (list (xa-air-top "f64") (car xs) '(imm-i 1)) fx))
+           (h1 (xa-air-opt-l-fmm-put (xa-air-opt-l-fmm-put hvs (car ks) (car e0) 0 nil) (cadr ks) (car e1) 0 nil)))
+      (xa-air-opt-lv-fr-ex128 (cdr xs) (cddr ks) h1 (cdr e1) fx))))

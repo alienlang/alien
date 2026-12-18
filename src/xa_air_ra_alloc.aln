@@ -87,15 +87,14 @@
      t)
     (t (xa-air-ra-parcopy-has-simd-p (cdr copies)))))
 
-;; Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
-;; must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
-(def- xa-air-ra-parcopy-has-ymm-p (copies)
+;; Checks whether a copy partition names a register with prefix `pfx` (`"ymm"` or `"zmm"`).
+(def- xa-air-ra-parcopy-has-pfx-p (copies pfx)
   (cond
     ((null copies) nil)
-    ((or (and (stringp (car (car copies))) (xa-air-ra-parcopy-starts-with-p (car (car copies)) "ymm"))
-         (and (stringp (cdr (car copies))) (xa-air-ra-parcopy-starts-with-p (cdr (car copies)) "ymm")))
+    ((or (and (stringp (car (car copies))) (xa-air-ra-parcopy-starts-with-p (car (car copies)) pfx))
+         (and (stringp (cdr (car copies))) (xa-air-ra-parcopy-starts-with-p (cdr (car copies)) pfx)))
      t)
-    (t (xa-air-ra-parcopy-has-ymm-p (cdr copies)))))
+    (t (xa-air-ra-parcopy-has-pfx-p (cdr copies) pfx))))
 
 ;; Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 (def- xa-air-ra-parcopy-seed (copies fp-locs fp-simd-acc gpr-acc)
@@ -278,10 +277,11 @@
                  (r-gpr (xa-air-ra-parcopy-run-part gpr-part tmp-reg gpr-mem-tmp gpr-slot-tmp gpr-rt)))
             (if (and (pairp r-gpr) (eq (car r-gpr) 'err))
               r-gpr
-              (let* ((has-ymm (xa-air-ra-parcopy-has-ymm-p fp-simd-part))
+              (let* ((has-zmm (xa-air-ra-parcopy-has-pfx-p fp-simd-part "zmm"))
+                     (has-ymm (and (not has-zmm) (xa-air-ra-parcopy-has-pfx-p fp-simd-part "ymm")))
                      (has-simd (xa-air-ra-parcopy-has-simd-p fp-simd-part))
                      (scal (and scal-p (not has-simd)))
-                     (fp-cycle-tmp (cond (has-ymm (list 'ymm-tmp)) (has-simd (list 'simd-tmp)) (t (list 'fp-tmp))))
+                     (fp-cycle-tmp (cond (has-zmm (list 'zmm-tmp)) (has-ymm (list 'ymm-tmp)) (has-simd (list 'simd-tmp)) (t (list 'fp-tmp))))
                      (fp-mem-tmp (cond (has-simd (list 'simd-tmp2)) (scal tmp-reg) (t (list 'fp-tmp2))))
                      (fp-rt (cond ((not scal) nil) ((null fpr) (list (cons tmp-reg nil))) (t (list (cons fpr t)))))
                      (r-fp-simd (xa-air-ra-parcopy-run-part fp-simd-part fp-cycle-tmp fp-mem-tmp nil fp-rt)))
