@@ -19,8 +19,8 @@
           alloc-zeros-f64 alloc-filled-f64 copy-f64-range copy-f64-into
           checked-mul-max is-pow2-p next-pow2 log2-exact
           make-bitrev-table build-twiddles build-chirp
-          complex-vec-new complex-vec-from-real complex-vec-len complex-vec-validate
-          complex-matrix-new complex-matrix-validate fft-plan-validate)
+          complex-vec-new complex-vec-from-real complex-vec-len complex-vec-validate complex-vec-validate-dims
+          complex-matrix-new complex-matrix-validate complex-matrix-validate-dims fft-plan-validate)
 
   (import result :as res)
   (import ml.math_pure :as mp)
@@ -344,19 +344,38 @@
   (def complex-vec-len ((cv ComplexVec)) -> i64
     (f64-vec-len (complexvec-re cv)))
 
+  ;; Validates only ComplexVec dimensions in O(1) (for pow2 transforms whose output finiteness check catches any non-finite input).
+  (def complex-vec-validate-dims ((cv ComplexVec)) -> (res/Result i64 str)
+    (let* ((re (complexvec-re cv)) (im (complexvec-im cv))
+           (nr (f64-vec-len re)) (ni (f64-vec-len im)))
+      (cond
+        ((not (fx= nr ni)) (res/Err "fft: complex vector real and imaginary lengths differ"))
+        ((fx<= nr 0) (res/Err "fft: input must be non-empty"))
+        ((fx> nr (fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
+        (t (res/Ok nr)))))
+
   ;; Validates an existing ComplexVec before running transforms.
   (def complex-vec-validate ((cv ComplexVec)) -> (res/Result i64 str)
-    (let ((re (complexvec-re cv))
-          (im (complexvec-im cv)))
-      (let ((nr (f64-vec-len re))
-            (ni (f64-vec-len im)))
-        (cond
-          ((not (fx= nr ni)) (res/Err "fft: complex vector real and imaginary lengths differ"))
-          ((fx<= nr 0) (res/Err "fft: input must be non-empty"))
-          ((fx> nr (fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
-          ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
-           (res/Err "fft: input contains non-finite values"))
-          (t (res/Ok nr))))))
+    (match (complex-vec-validate-dims cv)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok nr)
+       (if (and (f64-vec-all-finite-p (complexvec-re cv)) (f64-vec-all-finite-p (complexvec-im cv)))
+         (res/Ok nr)
+         (res/Err "fft: input contains non-finite values")))))
+
+  ;; Validates only ComplexMatrix dimensions in O(1) (for pow2 2D transforms whose output finiteness check catches non-finite input).
+  (def complex-matrix-validate-dims ((cm ComplexMatrix)) -> (res/Result i64 str)
+    (let* ((rows (complexmatrix-rows cm))
+           (cols (complexmatrix-cols cm))
+           (re (complexmatrix-re cm))
+           (im (complexmatrix-im cm))
+           (tot (checked-mul-max rows cols (fft-max-len))))
+      (cond
+        ((or (fx<= rows 0) (fx<= cols 0)) (res/Err "fft: matrix dimensions must be positive"))
+        ((fx< tot 0) (res/Err "fft: matrix element count exceeds maximum limit"))
+        ((or (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot)))
+         (res/Err "fft: matrix buffer length mismatch"))
+        (t (res/Ok tot)))))
 
   ;; Validates and constructs a ComplexMatrix with dims rows x cols and finite paired buffers.
   (def complex-matrix-new ((rows i64) (cols i64) (re f64-vec) (im f64-vec)) -> (res/Result ComplexMatrix str)
@@ -372,19 +391,12 @@
 
   ;; Validates an existing ComplexMatrix and returns its total element count.
   (def complex-matrix-validate ((cm ComplexMatrix)) -> (res/Result i64 str)
-    (let* ((rows (complexmatrix-rows cm))
-           (cols (complexmatrix-cols cm))
-           (re (complexmatrix-re cm))
-           (im (complexmatrix-im cm))
-           (tot (checked-mul-max rows cols (fft-max-len))))
-      (cond
-        ((or (fx<= rows 0) (fx<= cols 0)) (res/Err "fft: matrix dimensions must be positive"))
-        ((fx< tot 0) (res/Err "fft: matrix element count exceeds maximum limit"))
-        ((or (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot)))
-         (res/Err "fft: matrix buffer length mismatch"))
-        ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
-         (res/Err "fft: matrix contains non-finite values"))
-        (t (res/Ok tot)))))
+    (match (complex-matrix-validate-dims cm)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok tot)
+       (if (and (f64-vec-all-finite-p (complexmatrix-re cm)) (f64-vec-all-finite-p (complexmatrix-im cm)))
+         (res/Ok tot)
+         (res/Err "fft: matrix contains non-finite values")))))
 
   ;; Scalar tail verifying bit-reversal indices br[i..n-1] are fixnums in [0, n).
   (def- bitrev-in-range-tail? ((br i64-vec) (i i64) (n i64)) -> bool
