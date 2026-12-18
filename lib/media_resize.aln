@@ -85,7 +85,18 @@
   (def- band-y0 ((b i64) (dst-h i64) (bands i64)) -> i64
     (fx/ (fx* b dst-h) bands))
 
-  ;; Allocation-free band walk debiting 8 work units per band and tail-calling finalize on completion.
+  ;; Non-inlined Result Err builder for ResizeBudget admission (keeps cold error paths compact under -Os).
+  (def- err-rbud ((msg str)) -> (res/Result ResizeBudget str)
+    (if (fx< (len msg) 0) (err-rbud msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for Frame resize entrypoints (keeps cold error paths compact under -Os).
+  (def- err-rframe ((msg str)) -> (res/Result mf/Frame str)
+    (if (fx< (len msg) 0) (err-rframe msg) (res/Err msg)))
+
+  ;; Conservative byte cost of one paired (idx + weight) i64-vec tap table of length n (n <= 33554432).
+  (def- cap-tap2 ((n i64)) -> i64
+    (fxshl (mf/cap-align (fxshl n 3)) 1))
+
   ;; Counts exact horizontal source rows processed across 24-row streamed strips inside band [y0, y1).
   (def- stream-band-src-rows-go ((mode ResizeMode) (src-h i64) (dst-h i64) (y i64) (y1 i64) (acc i64)) -> i64
     (if (fx>= y y1)
@@ -95,49 +106,63 @@
              (se (resize-band-sy1 mode src-h dst-h ye)))
         (stream-band-src-rows-go mode src-h dst-h ye y1 (fx+ acc (fx- se ss))))))
 
-  ;; Returns exact horizontal source-row count processed by resize-separable! for band [y0, y1).
-  (def- band-effective-sh ((mode ResizeMode) (src-w i64) (src-h i64) (dst-w i64) (dst-h i64)
-                            (ch i64) (y0 i64) (y1 i64) (sh i64)) -> i64
-    (let ((bytes (mf/sat-bytes-mul 4 (mf/sat-bytes-mul sh (mf/sat-bytes-mul dst-w ch)))))
+  ;; Returns exact horizontal source-row count processed by resize-separable! for band [y0, y1) (packed <= 6 params).
+  (def- band-effective-sh ((mode ResizeMode) (p-src i64) (p-dst i64) (y0 i64) (y1 i64) (sh i64)) -> i64
+    (let* ((src-w (fx+ (fxand p-src 1048575) 1))
+           (src-h (fx+ (fxand (fxshr p-src 20) 1048575) 1))
+           (ch (fxand (fxshr p-src 40) 7))
+           (dst-w (fx+ (fxand p-dst 1048575) 1))
+           (dst-h (fx+ (fxand (fxshr p-dst 20) 1048575) 1))
+           (bytes (mf/sat-bytes-mul 4 (mf/sat-bytes-mul sh (mf/sat-bytes-mul dst-w ch)))))
       (if (and (fx> bytes 1048576) (fx> (fx- y1 y0) 24) (fx<= (axis-taps mode src-w dst-w) 65536))
         (stream-band-src-rows-go mode src-h dst-h y0 y1 0)
         sh)))
 
-  (def- walk-bands-admit ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64) (nbytes i64)
-                          (mode ResizeMode) (bands i64) (par? bool) (tx i64) (ty i64) (nx-taps i64) (ny-taps i64)
-                          (plim mf/PipelineLimits) (b i64) (max-sh i64) (tot-sh i64) (rem i64)) -> (res/Result ResizeBudget str)
-    (cond
-      ((fx>= b bands)
-       (finalize-resize-admit dst-w dst-h ch nbytes bands par? tx ty nx-taps ny-taps max-sh tot-sh rem plim))
-      ((fx< rem 8) (res/Err "media: work limit exceeded during admission"))
-      (t
-       (let* ((y0 (band-y0 b dst-h bands))
-              (y1 (band-y0 (fx+ b 1) dst-h bands))
-              (sy0 (resize-band-sy0 mode src-h dst-h y0))
-              (sy1 (resize-band-sy1 mode src-h dst-h y1))
-              (sh (fx- sy1 sy0))
-              (eff-sh (band-effective-sh mode src-w src-h dst-w dst-h ch y0 y1 sh))
-              (nmax (if (fx> sh max-sh) sh max-sh)))
-         (walk-bands-admit src-w src-h dst-w dst-h ch nbytes mode bands par? tx ty nx-taps ny-taps
-                           plim (fx+ b 1) nmax (fx+ tot-sh eff-sh) (fx- rem 8))))))
+  ;; Allocation-free band walk debiting 8 work units per band (packed into 6 params; rem=-1 on work limit).
+  (def- walk-bands-admit ((p-src i64) (p-dst i64) (b i64) (max-sh i64) (tot-sh i64) (rem i64)) -> (values i64 i64 i64)
+    (let ((bands (fx+ (fxshr p-dst 40) 1)))
+      (cond
+        ((fx>= b bands) (values max-sh tot-sh rem))
+        ((fx< rem 8) (values 0 0 -1))
+        (t
+         (let* ((mode (if (fx= (fxand (fxshr p-src 43) 1) 1) (ResizeArea) (ResizeBilinear)))
+                (src-h (fx+ (fxand (fxshr p-src 20) 1048575) 1))
+                (dst-h (fx+ (fxand (fxshr p-dst 20) 1048575) 1))
+                (y0 (band-y0 b dst-h bands))
+                (y1 (band-y0 (fx+ b 1) dst-h bands))
+                (sy0 (resize-band-sy0 mode src-h dst-h y0))
+                (sy1 (resize-band-sy1 mode src-h dst-h y1))
+                (sh (fx- sy1 sy0))
+                (eff-sh (band-effective-sh mode p-src p-dst y0 y1 sh))
+                (nmax (if (fx> sh max-sh) sh max-sh)))
+           (walk-bands-admit p-src p-dst (fx+ b 1) nmax (fx+ tot-sh eff-sh) (fx- rem 8)))))))
 
-  ;; Finalizes ResizeBudget with zero intermediate allocation on rejection.
-  (def- finalize-resize-admit ((dst-w i64) (dst-h i64) (ch i64) (nbytes i64) (bands i64) (par? bool)
-                               (tx i64) (ty i64) (nx-taps i64) (ny-taps i64)
-                               (max-sh i64) (tot-sh i64) (rem-after i64)
-                               (plim mf/PipelineLimits)) -> (res/Result ResizeBudget str)
-    (let* ((h-elems (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh dst-w) ch))
-           (h-bytes (mf/sat-bytes-mul 4 h-elems)))
+  ;; Finalizes ResizeBudget with zero intermediate allocation on rejection (packed into 6 register params).
+  (def- finalize-resize-admit ((p-src i64) (p-dst i64) (max-sh i64) (tot-sh i64)
+                               (rem-after i64) (plim mf/PipelineLimits)) -> (res/Result ResizeBudget str)
+    (let* ((src-w (fx+ (fxand p-src 1048575) 1))
+           (src-h (fx+ (fxand (fxshr p-src 20) 1048575) 1))
+           (ch (fxand (fxshr p-src 40) 7))
+           (area? (fx= (fxand (fxshr p-src 43) 1) 1))
+           (par? (fx= (fxand (fxshr p-src 44) 1) 1))
+           (mode (if area? (ResizeArea) (ResizeBilinear)))
+           (dst-w (fx+ (fxand p-dst 1048575) 1))
+           (dst-h (fx+ (fxand (fxshr p-dst 20) 1048575) 1))
+           (bands (fx+ (fxshr p-dst 40) 1))
+           (nbytes (fx* (fx* dst-w dst-h) ch))
+           (tx (axis-taps mode src-w dst-w))
+           (ty (axis-taps mode src-h dst-h))
+           (nx-taps (fx* dst-w tx))
+           (ny-taps (fx* dst-h ty))
+           (h-bytes (mf/sat-bytes-mul 4 (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh dst-w) ch))))
       (if (fx> h-bytes 268435456)
-        (res/Err "media: resize intermediate exceeds 256 MiB single-vector limit")
-        (let* ((b-taps (bsum4 (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 nx-taps)))
-                              (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ny-taps)))
-                              (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-w 1))))
-                              (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-h 1))))))
+        (err-rbud "media: resize intermediate exceeds 256 MiB single-vector limit")
+        (let* ((b-taps (bsum4 (cap-tap2 nx-taps) (cap-tap2 ny-taps)
+                              (cap-tap2 (fx+ dst-w 1)) (cap-tap2 (fx+ dst-h 1))))
                (b-band-h (mf/sat-bytes-add (mf/cap-align h-bytes) 320))
                (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
                (b-band-out (mf/cap-align (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) ch)))
-               (b-band-meta (mf/sat-bytes-add (mf/cap-align (fx* 8 bands)) (mf/sat-bytes-mul 224 bands)))
+               (b-band-meta (mf/sat-bytes-add (mf/cap-align (fxshl bands 3)) (mf/sat-bytes-mul 224 bands)))
                (b-final (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
                (wb (cond
                      (par?
@@ -153,9 +178,9 @@
                (w-hpass (mf/sat-work-mul (mf/sat-work-mul tot-sh dst-w) tx))
                (w-vpass (mf/sat-work-mul (mf/sat-work-mul dst-h dst-w) ty))
                (w-kern (mf/sat-work-mul ch (mf/sat-work-add w-hpass w-vpass)))
-               (w-asm (if (fx> bands 1) (mf/sat-work-add (fx* 64 bands) nbytes) 0))
-               (w-pxf (if par? (mf/sat-work-add (fx* 64 bands) (mf/sat-work-mul 2 nbytes)) 0))
-               (wk (wsum4 (mf/sat-work-add 64 (fx* 8 bands)) w-taps w-kern (mf/sat-work-add w-asm w-pxf)))
+               (w-asm (if (fx> bands 1) (mf/sat-work-add (fxshl bands 6) nbytes) 0))
+               (w-pxf (if par? (mf/sat-work-add (fxshl bands 6) (mf/sat-work-mul 2 nbytes)) 0))
+               (wk (wsum4 (mf/sat-work-add 64 (fxshl bands 3)) w-taps w-kern (mf/sat-work-add w-asm w-pxf)))
                (err
                 (cond
                   ((and par? (fx>= b-band-out 1048576))
@@ -166,7 +191,7 @@
                    "media: resize work exceeds limit")
                   (t ""))))
           (if (fx> (len err) 0)
-            (res/Err err)
+            (err-rbud err)
             (res/Ok (make-ResizeBudget b-taps b-band-h b-band-out b-band-meta b-final
                                        wb wk max-sh tot-sh rem-after)))))))
 
@@ -174,9 +199,7 @@
   (def resize-admit ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64)
                      (mode ResizeMode) (bands i64) (par? bool)
                      (flim mf/FrameLimits) (plim mf/PipelineLimits) (rem-work i64)) -> (res/Result ResizeBudget str)
-    (let* ((nbytes (mg/check-dims-bytes dst-w dst-h ch 8
-                     (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                     (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)))
+    (let* ((nbytes (mf/frame-check-dims dst-w dst-h ch 8 flim))
            (err
             (cond
               ((or (fx<= src-w 0) (fx<= src-h 0) (fx> src-w 1048576) (fx> src-h 1048576))
@@ -191,26 +214,33 @@
                "media: resize working bytes exceed limit")
               (t ""))))
       (if (fx> (len err) 0)
-        (res/Err err)
+        (err-rbud err)
         (let* ((tx (axis-taps mode src-w dst-w))
-               (ty (axis-taps mode src-h dst-h))
-               (nx-taps (fx* dst-w tx))
-               (ny-taps (fx* dst-h ty)))
-          (if (or (fx> nx-taps 33554432) (fx> ny-taps 33554432))
-            (res/Err "media: resize tap table exceeds representation limit")
-            (walk-bands-admit src-w src-h dst-w dst-h ch nbytes mode bands par? tx ty nx-taps ny-taps
-                              plim 0 0 0 rem-work))))))
+               (ty (axis-taps mode src-h dst-h)))
+          (if (or (fx> (fx* dst-w tx) 33554432) (fx> (fx* dst-h ty) 33554432))
+            (err-rbud "media: resize tap table exceeds representation limit")
+            (let ((p-src (fxor (fx- src-w 1)
+                               (fxor (fxshl (fx- src-h 1) 20)
+                                     (fxor (fxshl ch 40)
+                                           (fxor (fxshl (if (mode-is-area? mode) 1 0) 43)
+                                                 (fxshl (if par? 1 0) 44))))))
+                  (p-dst (fxor (fx- dst-w 1)
+                               (fxor (fxshl (fx- dst-h 1) 20)
+                                     (fxshl (fx- bands 1) 40)))))
+              (bind (max-sh tot-sh rem-after) (walk-bands-admit p-src p-dst 0 0 0 rem-work)
+                (if (fx< rem-after 0)
+                  (err-rbud "media: work limit exceeded during admission")
+                  (finalize-resize-admit p-src p-dst max-sh tot-sh rem-after plim)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tap table builders (delegating directly to Lean-proved P5 media_geom roots)
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds bilinear tap offsets (2 per dst index), indices, and weights.
+  ;; Builds bilinear tap offsets (2 per dst index), indices, and weights as unboxed (values off idx wt).
   (def- build-bilin-axis ((n-src i64) (n-dst i64) (d i64)
-                          (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
+                          (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (values i64-vec i64-vec i64-vec)
     (if (fx>= d n-dst)
-      (let ((o1 (i64-vec-set off n-dst (fxshl n-dst 1))))
-        (vec o1 idx wt))
+      (values (i64-vec-set off n-dst (fxshl n-dst 1)) idx wt)
       (let* ((k (fxshl d 1))
              ((o1 !i64-vec) (i64-vec-set off d k))
              ((i1 !i64-vec) (i64-vec-set idx k (mg/bilinear-x0 d n-src n-dst)))
@@ -221,10 +251,10 @@
 
   ;; Builds area tap offsets, indices, and exact overlap weights for axis n-src -> n-dst in O(1) stack.
   (def- build-area-row ((n-src i64) (n-dst i64) (d i64) (i i64) (e i64) (pos i64)
-                        (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
+                        (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (values i64-vec i64-vec i64-vec)
     (cond
       ((fx>= d n-dst)
-       (vec (i64-vec-set off n-dst pos) idx wt))
+       (values (i64-vec-set off n-dst pos) idx wt))
       ((fx< i 0)
        (let ((s (mg/area-tap-start d n-src n-dst))
              (en (mg/area-tap-end d n-src n-dst)))
@@ -239,15 +269,15 @@
 
   ;; Entry point for building area tap tables for axis n-src -> n-dst.
   (def- build-area-axis ((n-src i64) (n-dst i64) (d i64) (pos i64)
-                         (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
+                         (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (values i64-vec i64-vec i64-vec)
     (build-area-row n-src n-dst d -1 0 pos off idx wt))
 
   ;; Clamps x into [lo, hi].
   (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
 
-  ;; Builds precomputed tap tables (off, idx, wt) for one axis according to ResizeMode.
-  (def- build-axis-tabs ((mode ResizeMode) (n-src i64) (n-dst i64)) -> (vec i64-vec)
+  ;; Builds precomputed tap tables (off, idx, wt) for one axis according to ResizeMode (zero vec-ref boxing).
+  (def- build-axis-tabs ((mode ResizeMode) (n-src i64) (n-dst i64)) -> (values i64-vec i64-vec i64-vec)
     (let* ((nt (fx* n-dst (axis-taps mode n-src n-dst)))
            ((off !i64-vec) (i64-vec-make (fx+ n-dst 1) 0))
            ((idx !i64-vec) (i64-vec-make nt 0))
@@ -267,11 +297,9 @@
       (if (swar-fast-path? mode sw sh dw dh cc)
         (let ((e (i64-vec-make 0 0)))
           (make-ResizePlan mode sw sh dw dh cc e e e e e e))
-        (let ((xt (build-axis-tabs mode sw dw))
-              (yt (build-axis-tabs mode sh dh)))
-          (make-ResizePlan mode sw sh dw dh cc
-                           (at xt 0) (at xt 1) (at xt 2)
-                           (at yt 0) (at yt 1) (at yt 2))))))
+        (bind (xo xi xw) (build-axis-tabs mode sw dw)
+          (bind (yo yi yw) (build-axis-tabs mode sh dh)
+            (make-ResizePlan mode sw sh dw dh cc xo xi xw yo yi yw))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Horizontal and vertical separable band kernels (P5 bilinear & area)
@@ -410,20 +438,20 @@
       hbuf
       (let* ((dst-w (resizeplan-dst-w plan))
              (ch (resizeplan-ch plan))
+             (x-idx (resizeplan-x-idx plan))
+             (x-w (resizeplan-x-w plan))
              (srow (mg/plane-row-offset src-off src-stride r))
              (hrow (fx* r (fx* dst-w ch)))
              ((h1 !i32-vec)
-              (match (resizeplan-mode plan)
-                ((ResizeBilinear)
-                 (if (fx= ch 4)
-                   (h-bilin-row4! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w)
-                   (h-bilin-row! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w ch)))
-                ((ResizeArea)
-                 (if (fx= ch 4)
-                   (h-area-row4! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
-                                 (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan))
-                   (h-area-row! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
-                                (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan) ch))))))
+              (if (not (mode-is-area? (resizeplan-mode plan)))
+                (if (fx= ch 4)
+                  (h-bilin-row4! src srow hbuf hrow x-idx x-w 0 dst-w)
+                  (h-bilin-row! src srow hbuf hrow x-idx x-w 0 dst-w ch))
+                (let ((x-off (resizeplan-x-off plan))
+                      (src-w (resizeplan-src-w plan)))
+                  (if (fx= ch 4)
+                    (h-area-row4! src srow hbuf hrow x-off x-idx x-w 0 dst-w src-w)
+                    (h-area-row! src srow hbuf hrow x-off x-idx x-w 0 dst-w src-w ch))))))
         (h-pass-rows-scalar! plan src src-off src-stride h1 (fx+ r 1) nrows))))
 
   ;; Runs horizontal pass over band source rows r = 0..nrows-1 via R4 u8-vec-resample-h (or scalar if >65536 taps).
@@ -520,24 +548,26 @@
     (if (fx>= y y1)
       dst
       (let* ((row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
+             (y-idx (resizeplan-y-idx plan))
+             (y-w (resizeplan-y-w plan))
              (drow (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
              ((d1 !u8-vec)
               (if (mode-is-area? (resizeplan-mode plan))
-                (let ((ks (i64-vec-ref (resizeplan-y-off plan) y))
-                      (ke (i64-vec-ref (resizeplan-y-off plan) (fx+ y 1))))
-                  (v-area-row! hbuf (resizeplan-y-idx plan) (resizeplan-y-w plan) sy0 row-elems
-                               ks ke (resizeplan-src-h plan) dst drow 0))
+                (let ((y-off (resizeplan-y-off plan)))
+                  (v-area-row! hbuf y-idx y-w sy0 row-elems
+                               (i64-vec-ref y-off y) (i64-vec-ref y-off (fx+ y 1))
+                               (resizeplan-src-h plan) dst drow 0))
                 (let* ((k (fxshl y 1))
-                       (r0 (fx- (i64-vec-ref (resizeplan-y-idx plan) k) sy0))
-                       (r1 (fx- (i64-vec-ref (resizeplan-y-idx plan) (fx+ k 1)) sy0))
-                       (w0 (i64-vec-ref (resizeplan-y-w plan) k))
-                       (w1 (i64-vec-ref (resizeplan-y-w plan) (fx+ k 1))))
+                       (r0 (fx- (i64-vec-ref y-idx k) sy0))
+                       (r1 (fx- (i64-vec-ref y-idx (fx+ k 1)) sy0))
+                       (w0 (i64-vec-ref y-w k))
+                       (w1 (i64-vec-ref y-w (fx+ k 1))))
                   (v-bilin-row! hbuf (fx* r0 row-elems) (fx* r1 row-elems) w0 w1 dst drow 0 row-elems)))))
         (v-pass-rows-scalar! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
 
   ;; Runs vertical pass over output rows [y0, y1) via R4 u8-vec-resample-v16 (or scalar if >65536 taps).
   (def- v-pass-rows! ((plan ResizePlan) (hbuf &i32-vec) (sy0 i64)
-                      (y0 i64) (y i64) (y1 i64)
+                      (y0 i64) (y1 i64)
                       (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (if (fx<= (axis-taps (resizeplan-mode plan) (resizeplan-src-h plan) (resizeplan-dst-h plan)) 65536)
       (let ((row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
@@ -545,7 +575,7 @@
         (u8-vec-resample-v16 dst dst-off hbuf row-elems
                              (resizeplan-y-idx plan) (resizeplan-y-w plan)
                              (resizeplan-y-off plan) vparams))
-      (v-pass-rows-scalar! plan hbuf sy0 y0 y y1 dst dst-off dst-stride)))
+      (v-pass-rows-scalar! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))
 
   ;; ---------------------------------------------------------------------------
   ;; Specialized zero-hbuf SWAR kernels for exact 4x4 Area and 3:2 Bilinear/Area (ch=4)
@@ -767,31 +797,37 @@
            (bound (fx+ (fx/ (fx+ (fx* step sh) (fx- dh 1)) dh) 2)))
       (if (fx< bound nrows) bound nrows)))
 
-  ;; Reuses affine Q8 scratch across cache-sized strips; borrowed vertical reads never freeze it.
-  (def- resize-stream-rows! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
-                             (hparams i64-vec) (hbuf !i32-vec) (step i64)
-                             (y0 i64) (y i64) (y1 i64)
+  ;; Reuses affine Q8 scratch across cache-sized 24-row strips; borrowed vertical reads never freeze it (11 packed params).
+  ;; p-ys = sy0(0..19) | (y0<<20)(20..39) | ((y1-1)<<40)(40..59).
+  (def- resize-stream-rows! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
+                             (hparams i64-vec) (hbuf !i32-vec) (y i64) (p-ys i64)
                              (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
-    (if (fx>= y y1)
-      dst
-      (let* ((ye (let ((e (fx+ y step))) (if (fx< e y1) e y1)))
-             (mode (resizeplan-mode plan))
-             (sh (resizeplan-src-h plan))
-             (dh (resizeplan-dst-h plan))
-             (ss (resize-band-sy0 mode sh dh y))
-             (se (resize-band-sy1 mode sh dh ye))
-             (so (mg/plane-row-offset src-off src-stride (fx- ss sy0)))
-             (doff (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
-             ((h1 !i32-vec) (h-pass-r4! plan src so src-stride hparams hbuf 0 (fx- se ss)))
-             ((d1 !u8-vec) (v-pass-rows! plan h1 ss y y ye dst doff dst-stride)))
-        (resize-stream-rows! plan src src-off src-stride sy0 hparams h1 step
-                            y0 ye y1 d1 dst-off dst-stride))))
+    (let ((y1 (fx+ (fxshr p-ys 40) 1)))
+      (if (fx>= y y1)
+        dst
+        (let* ((sy0 (fxand p-ys 1048575))
+               (y0 (fxand (fxshr p-ys 20) 1048575))
+               (ye (let ((e (fx+ y 24))) (if (fx< e y1) e y1)))
+               (mode (resizeplan-mode plan))
+               (sh (resizeplan-src-h plan))
+               (dh (resizeplan-dst-h plan))
+               (ss (resize-band-sy0 mode sh dh y))
+               (se (resize-band-sy1 mode sh dh ye))
+               (so (mg/plane-row-offset src-off src-stride (fx- ss sy0)))
+               (doff (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+               ((h1 !i32-vec) (h-pass-r4! plan src so src-stride hparams hbuf 0 (fx- se ss)))
+               ((d1 !u8-vec) (v-pass-rows! plan h1 ss y ye dst doff dst-stride)))
+          (resize-stream-rows! plan src src-off src-stride hparams h1 ye p-ys d1 dst-off dst-stride)))))
 
-  ;; Runs generic separable resize with one reusable strip for large bands, retaining extreme-tap fallback.
+  ;; Runs generic separable resize with one reusable strip for large bands, retaining extreme-tap fallback (9 packed params).
   (def- resize-separable! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
-                           (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)
+                           (p-sy i64) (p-ys i64)
                            (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
-    (let* ((nrows (fx- sy1 sy0))
+    (let* ((sy0 (fxand p-ys 1048575))
+           (sy1 (fx+ p-sy 1))
+           (y0 (fxand (fxshr p-ys 20) 1048575))
+           (y1 (fx+ (fxshr p-ys 40) 1))
+           (nrows (fx- sy1 sy0))
            (row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
            (mode (resizeplan-mode plan))
            (bytes (fx* 4 (fx* nrows row-elems))))
@@ -799,10 +835,22 @@
                (fx<= (axis-taps mode (resizeplan-src-w plan) (resizeplan-dst-w plan)) 65536))
         (let* ((capacity (stream-src-rows plan 24 nrows))
                ((scratch !i32-vec) (i32-vec-make (fx* capacity row-elems) 0)))
-          (resize-stream-rows! plan src src-off src-stride sy0 (make-h-params plan) scratch 24
-                              y0 y0 y1 dst dst-off dst-stride))
+          (resize-stream-rows! plan src src-off src-stride (make-h-params plan) scratch y0 p-ys dst dst-off dst-stride))
         (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
-          (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
+          (v-pass-rows! plan hbuf sy0 y0 y1 dst dst-off dst-stride)))))
+
+  ;; Shared SWAR fast-path dispatcher for both band and full-frame resizing (keeps zero-plan dispatch deduplicated).
+  (def- resize-swar-band! ((mode ResizeMode) (src-w i64) (dst-w i64)
+                           (src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+                           (dst !u8-vec) (dst-off i64) (dst-stride i64)
+                           (y0 i64) (y1 i64) (opaque? bool)) -> !u8-vec
+    (cond
+      ((not (mode-is-area? mode))
+       (bilin32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1)))
+      ((fx= src-w (fxshl dst-w 2))
+       (box4x4-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 dst-w))
+      (t
+       (area32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1) opaque?))))
 
   ;; Internal band resizer shared by resize-band-into! (opaque?=nil) and resize-band-opaque-into! (opaque?=t, A===255).
   (def- resize-band-core! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
@@ -816,25 +864,23 @@
            (dst-w (resizeplan-dst-w plan))
            (dst-h (resizeplan-dst-h plan))
            (srow-span (fx* src-w ch))
-           (row-elems (fx* dst-w ch)))
-      (if (or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 src-h)
-              (fx< y0 0) (fx<= orows 0) (fx> y1 dst-h)
-              (fx> sy0 (resize-band-sy0 (resizeplan-mode plan) src-h dst-h y0))
-              (fx< sy1 (resize-band-sy1 (resizeplan-mode plan) src-h dst-h y1))
-              (fx> (mf/sat-bytes-mul 4 (mf/sat-bytes-mul nrows row-elems)) 268435456)
-              (not (mg/plane-in-bounds? (u8-vec-len src) src-off nrows src-stride srow-span 8589934592))
-              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off orows dst-stride row-elems 8589934592)))
-        dst
-        (let ((mode (resizeplan-mode plan)))
-          (if (swar-fast-path? mode src-w src-h dst-w dst-h ch)
-            (cond
-              ((not (mode-is-area? mode))
-               (bilin32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1)))
-              ((fx= src-w (fxshl dst-w 2))
-               (box4x4-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 dst-w))
-              (t
-               (area32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1) opaque?)))
-            (resize-separable! plan src src-off src-stride sy0 sy1 y0 y1 dst dst-off dst-stride))))))
+           (row-elems (fx* dst-w ch))
+           (mode (resizeplan-mode plan)))
+      (cond
+        ((or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 src-h)
+             (fx< y0 0) (fx<= orows 0) (fx> y1 dst-h)
+             (fx> sy0 (resize-band-sy0 mode src-h dst-h y0))
+             (fx< sy1 (resize-band-sy1 mode src-h dst-h y1))
+             (fx> (mf/sat-bytes-mul 4 (mf/sat-bytes-mul nrows row-elems)) 268435456)
+             (not (mf/buf-in-bounds? src src-off nrows src-stride srow-span))
+             (not (mf/buf-in-bounds? dst dst-off orows dst-stride row-elems)))
+         dst)
+        ((swar-fast-path? mode src-w src-h dst-w dst-h ch)
+         (resize-swar-band! mode src-w dst-w src src-off src-stride sy0 dst dst-off dst-stride y0 y1 opaque?))
+        (t
+         (resize-separable! plan src src-off src-stride (fx- sy1 1)
+                            (fxor sy0 (fxor (fxshl y0 20) (fxshl (fx- y1 1) 40)))
+                            dst dst-off dst-stride)))))
 
   ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded,
   ;; including full vertical tap-span coverage verification so mismatched bands never trap).
@@ -865,53 +911,31 @@
                                               dst dst-band-off dstride)))
         (resize-bands-go! plan src soff sstride bands (fx+ b 1) d1 dstride))))
 
-  ;; Direct zero-plan dispatch for SWAR fast-path frames (skips unused tap-table allocation).
-  (def- resize-swar-frame! ((mode ResizeMode) (src-w i64) (dst-w i64) (dst-h i64)
-                            (src &u8-vec) (soff i64) (sstride i64)
-                            (dst !u8-vec) (dstride i64)) -> !u8-vec
-    (cond
-      ((not (mode-is-area? mode))
-       (bilin32-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h (fxshr dst-w 1)))
-      ((fx= src-w (fxshl dst-w 2))
-       (box4x4-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h dst-w))
-      (t
-       (area32-rows! src soff sstride 0 dst 0 dstride 0 0 dst-h (fxshr dst-w 1) nil))))
-
   ;; Resizes a straight-alpha packed Frame (rgba8, bgra8, rgb8, gray8) with explicit serial band count.
   (def resize-frame-bands ((src mf/Frame) (dst-w i64) (dst-h i64) (mode ResizeMode) (bands i64)
                            (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
     (let* ((fmt (mf/frame-format src))
            (ch (mf/format-packed-channels fmt)))
       (if (or (eq fmt 'rgba8-premul) (fx<= ch 0))
-        (res/Err "media: resize requires straight-alpha packed frame")
+        (err-rframe "media: resize requires straight-alpha packed frame")
         (let* ((src-w (mf/frame-width src))
-               (src-h (mf/frame-height src))
-               (rres (resize-admit src-w src-h dst-w dst-h ch mode bands nil flim plim
-                                   (mf/pipelinelimits-max-work plim))))
-          (if (res/err-p rres)
-            (res/Err (res/err-err rres))
-            (let* ((bud (res/ok-val rres))
-                   (err
-                    (cond
-                      ((fx> (resizebudget-working-bytes bud) (mf/pipelinelimits-max-working-bytes plim))
-                       "media: resize working bytes exceed limit")
-                      ((fx> (resizebudget-work bud) (mf/pipelinelimits-max-work plim))
-                       "media: resize work exceeds limit")
-                      (t ""))))
-              (if (fx> (len err) 0)
-                (res/Err err)
-                (let* ((p0 (mf/frame-plane src 0))
-                       (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
-                       (soff (mf/plane-offset p0))
-                       (sstride (mf/plane-row-stride p0))
-                       (dstride (fx* dst-w ch))
-                       (nbytes (fx* dst-h dstride))
-                       ((out !u8-vec)
-                        (if (swar-fast-path? mode src-w src-h dst-w dst-h ch)
-                          (resize-swar-frame! mode src-w dst-w dst-h sbuf soff sstride (u8-vec-make nbytes 0) dstride)
-                          (let ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode)))
-                            (resize-bands-go! plan sbuf soff sstride bands 0 (u8-vec-make nbytes 0) dstride)))))
-                  (mf/frame-make-packed dst-w dst-h fmt out flim)))))))))
+               (src-h (mf/frame-height src)))
+          (match (resize-admit src-w src-h dst-w dst-h ch mode bands nil flim plim
+                               (mf/pipelinelimits-max-work plim))
+            ((res/Err e) (err-rframe e))
+            ((res/Ok _)
+             (let* ((p0 (mf/frame-plane src 0))
+                    (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
+                    (soff (mf/plane-offset p0))
+                    (sstride (mf/plane-row-stride p0))
+                    (dstride (fx* dst-w ch))
+                    (nbytes (fx* dst-h dstride))
+                    ((out !u8-vec)
+                     (if (swar-fast-path? mode src-w src-h dst-w dst-h ch)
+                       (resize-swar-band! mode src-w dst-w sbuf soff sstride 0 (u8-vec-make nbytes 0) 0 dstride 0 dst-h nil)
+                       (let ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode)))
+                         (resize-bands-go! plan sbuf soff sstride bands 0 (u8-vec-make nbytes 0) dstride)))))
+               (mf/frame-make-packed dst-w dst-h fmt out flim))))))))
 
   ;; Resizes a straight-alpha packed Frame (rgba8, bgra8, rgb8, gray8) with serial B = 1.
   (def resize-frame ((src mf/Frame) (dst-w i64) (dst-h i64) (mode ResizeMode)

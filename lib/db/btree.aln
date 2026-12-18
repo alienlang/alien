@@ -334,8 +334,15 @@
            (let ((ht (h-of tr)) (hr (h-of r)))
              (if (fx>= ht hr) (join-right-h tr (car tail) r hr) (join-left-h tr (car tail) r ht))))))))
 
-  ;; Insert into an integer-only tree without linking the mixed-DbVal comparator.
-  (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
+  ;; Shared non-acyclic ret-sroa-opaque pair builder preventing 2x pair-SROA clones in AVL helpers.
+  (def- (bt-pair a b) ((x a) (y b) (tag str)) -> (pair a b)
+    (cond
+      ((fx< (len tag) 0) (at (vec (cons x y)) 0))
+      ((fx< (len tag) -1) (bt-pair x y tag))
+      (t (cons x y))))
+
+  ;; Closed-world worker inserting into an integer-only tree without linking the mixed-DbVal comparator.
+  (def- ord-insert-i64-impl ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
     (match tr
       (OrdEmpty (OrdNode 1 1 (make-ordkey (dbt/DbInt value) pk) (OrdEmpty) (OrdEmpty)))
       ((OrdNode _ _ k l r)
@@ -343,19 +350,23 @@
          ((dbt/DbInt x)
           (let ((other (ordkey-pk k)))
             (cond
-              ((or (fx< value x) (and (fx= value x) (fx< pk other))) (rebalance k (ord-insert-i64 l value pk) r))
-              ((or (fx> value x) (and (fx= value x) (fx> pk other))) (rebalance k l (ord-insert-i64 r value pk)))
+              ((or (fx< value x) (and (fx= value x) (fx< pk other))) (rebalance k (ord-insert-i64-impl l value pk) r))
+              ((or (fx> value x) (and (fx= value x) (fx> pk other))) (rebalance k l (ord-insert-i64-impl r value pk)))
               (t tr))))
          (_ (error "ord-insert-i64 requires an integer index"))))))
+
+  ;; Insert into an integer-only tree without linking the mixed-DbVal comparator.
+  (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
+    (ord-insert-i64-impl tr value pk))
 
   ;; Extract the leftmost key and the remaining tree from a non-empty subtree.
   (def- pop-min ((tr OrdTree)) -> (pair OrdKey OrdTree)
     (match tr
-      ((OrdNode _ _ k OrdEmpty r) (cons k r))
+      ((OrdNode _ _ k OrdEmpty r) (bt-pair k r ""))
       ((OrdNode _ _ k l r)
        (let ((pr (pop-min l)))
-         (cons (car pr) (rebalance k (cdr pr) r))))
-      (OrdEmpty (cons (make-ordkey (dbt/DbNull) 0) (OrdEmpty)))))
+         (bt-pair (car pr) (rebalance k (cdr pr) r) "")))
+      (OrdEmpty (bt-pair (make-ordkey (dbt/DbNull) 0) (OrdEmpty) ""))))
 
   ;; Delete (val, pk) from tree tr persistently if present.
   (def ord-delete ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree
