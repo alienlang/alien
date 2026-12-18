@@ -1496,7 +1496,7 @@
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
                   (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
                   (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
-                  (entry-ir (xa-obj-x64-use-err-h htake-p (cond (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
+                  (entry-ir (xa-obj-x64-use-err-h htake-p (cond (lib-p (xa-obj-x64-otel-fork-wrap pfx otel-p nil (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil)))
                               (sa-p (xa-obj-x64-sa-anchor-main main-ir0 t)) (t main-ir0))))
                   (code-all (xa-obj-flatten-irs-rev
                               (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
@@ -1533,7 +1533,7 @@
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p
                            (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
-                             (if otel-p (cons "alien_otel_after_fork" g0) g0))
+                             (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
                            (cons "main" exp-csyms))))
              (cons (xa-obj-elf-emit
                      (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms

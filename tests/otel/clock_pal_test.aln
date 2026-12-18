@@ -36,6 +36,98 @@
          (argv (append (list "build/alien" "--file" sp "--otel" "--out-elf" bp) extra)))
     (cons bp (run-cmd argv))))
 
+;; Gate the x86-64 static vDSO zero-syscall assertion on a plain `(sys-time-ns)` baseline so restricted ptrace or
+;; non-vDSO clocksources skip cleanly while normal vDSO hosts fail hard on any `clock_gettime` syscall regression.
+(def- test-vdso-zero-syscalls ((dir str) (clk-bin str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "strace"))
+    (progn (print "[SKIP] clock-pal-x64-static-vdso-zero-syscalls: strace not found") fails)
+    (let* ((psrc (cat "(def lp ((i i64) (a i64)) -> i64 !io\n"
+                      "  (if (fx>= i 16) a (lp (fx+ i 1) (fx+ a (fxand (sys-time-ns) 1)))))\n"
+                      "(def main () -> i64 !io (if (fx>= (lp 0 0) 0) 0 1))\n"))
+           (psp (cat dir "/vdso_probe.aln")) (pbp (cat dir "/vdso_probe.bin"))
+           (_w (write-file psp psrc))
+           (cp (run-cmd (list "build/alien" "--file" psp "--out-elf" pbp "-O1")))
+           (bp (if (fx= (nth 0 cp) 0)
+                 (run-cmd (list "strace" "-e" "trace=clock_gettime" "-c" pbp "--call" "main" "--args" "()"))
+                 '(-1 "" "" ""))))
+      (cond
+        ((or (not (fx= (nth 0 bp) 0)) (not (exact-out-p (nth 1 bp) "0")))
+         (progn (print "[SKIP] clock-pal-x64-static-vdso-zero-syscalls: strace/ptrace restricted") fails))
+        ((fx>= (string-find (nth 2 bp) "clock_gettime" 0) 0)
+         (progn (print "[SKIP] clock-pal-x64-static-vdso-zero-syscalls: host clocksource not vDSO-capable") fails))
+        (t
+         (let ((st (run-cmd (list "strace" "-e" "trace=clock_gettime" "-c" clk-bin "--call" "main" "--args" "()"))))
+           (check "clock-pal-x64-static-vdso-zero-syscalls"
+             (and (fx= (nth 0 st) 0) (exact-out-p (nth 1 st) "0")
+                  (fx< (string-find (nth 2 st) "clock_gettime" 0) 0))
+             (nth 3 st) fails)))))))
+
+;; Verify exact `rt_otel_ts_to_ns` bounds via a glibc `--lib --otel` C host interposing `clock_gettime`.
+(def- test-ts-to-ns-bounds ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "gcc"))
+    (progn (print "[SKIP] clock-pal-ts-to-ns-bounds: gcc not found") fails)
+    (let* ((asrc (cat "(export-c \"clk_setup\" clk_setup () -> i64)\n"
+                      "(export-c \"clk_refresh_eq\" clk_refresh_eq ((h i64) (esec i64) (ens i64)) -> i64)\n"
+                      "(export-c \"clk_teardown\" clk_teardown ((h i64)) -> i64)\n"
+                      "(def clk_setup () -> i64 (!trace !io !ffi)\n"
+                      "  (let ((c (otel-claim-drain-cap))) (if (car c) (ffi-handle-new (cdr c)) -1)))\n"
+                      "(def clk_refresh_eq ((h i64) (esec i64) (ens i64)) -> i64 (!trace !io !ffi)\n"
+                      "  (let* ((cap (ffi-handle-get h)) (r (otel-refresh-clock-offset cap))\n"
+                      "         (want (+ (* esec 1000000000) ens)))\n"
+                      "    (if (and (car r) (= (cdr r) want)) 1 0)))\n"
+                      "(def clk_teardown ((h i64)) -> i64 (!trace !io !ffi)\n"
+                      "  (let ((cap (ffi-handle-get h))) (otel-release-drain-cap cap) (ffi-handle-free h) 0))\n"))
+           (csrc (cat "#define _GNU_SOURCE\n#include <limits.h>\n#include <stdint.h>\n#include <sys/syscall.h>\n"
+                      "#include <time.h>\n#include <unistd.h>\n"
+                      "static int g_on = 0;\nstatic int64_t g_ms = 0, g_mn = 0, g_ws = 0, g_wn = 0;\n"
+                      "int clock_gettime(clockid_t clk, struct timespec *ts) {\n"
+                      "  if (!g_on) return (int)syscall(SYS_clock_gettime, clk, ts);\n"
+                      "  if (clk == CLOCK_MONOTONIC) { ts->tv_sec = g_ms; ts->tv_nsec = g_mn; return 0; }\n"
+                      "  if (clk == CLOCK_REALTIME) { ts->tv_sec = g_ws; ts->tv_nsec = g_wn; return 0; }\n"
+                      "  return (int)syscall(SYS_clock_gettime, clk, ts);\n}\n"
+                      "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
+                      "extern int alien_lib_shutdown(void);\nextern int64_t clk_setup(void);\n"
+                      "extern int64_t clk_refresh_eq(int64_t h, int64_t esec, int64_t ens);\n"
+                      "extern int64_t clk_teardown(int64_t h);\n"
+                      "static int chk(int64_t h, int64_t ms, int64_t mn, int64_t ws, int64_t wn, int64_t es, int64_t en) {\n"
+                      "  g_ms = ms; g_mn = mn; g_ws = ws; g_wn = wn;\n"
+                      "  return clk_refresh_eq(h, es, en) == 1;\n}\n"
+                      "int main(void) {\n"
+                      "  if (alien_lib_init() != 0) return 1;\n"
+                      "  int64_t h = clk_setup(); if (h <= 0) return 2;\n"
+                      "  g_on = 1;\n"
+                      "  if (!chk(h, 0, 0, 0, 12345, 0, 12345)) return 10;\n"
+                      "  if (!chk(h, 0, 0, 9223372036LL, 854775807LL, 9223372036LL, 854775807LL)) return 11;\n"
+                      "  if (!chk(h, 0, 0, 9223372036LL, 0, 9223372036LL, 0)) return 12;\n"
+                      "  if (!chk(h, 0, 0, 0, 999999999LL, 0, 999999999LL)) return 13;\n"
+                      "  if (!chk(h, 0, 0, 0, 0, 0, 0)) return 14;\n"
+                      "  if (!chk(h, 0, 0, 0, 12345, 0, 12345)) return 15;\n"
+                      "  if (!chk(h, 0, 0, 9223372036LL, 854775808LL, 0, 12345)) return 20;\n"
+                      "  if (!chk(h, 0, 0, 9223372037LL, 0, 0, 12345)) return 21;\n"
+                      "  if (!chk(h, 0, 0, 0, 1000000000LL, 0, 12345)) return 22;\n"
+                      "  if (!chk(h, 0, 0, 1, -1, 0, 12345)) return 23;\n"
+                      "  if (!chk(h, 0, 0, -1, 0, 0, 12345)) return 24;\n"
+                      "  if (!chk(h, 0, 0, -9223372037LL, 0, 0, 12345)) return 25;\n"
+                      "  if (!chk(h, 0, 0, INT64_MIN, 0, 0, 12345)) return 26;\n"
+                      "  if (!chk(h, 0, 0, 18446744073LL, 709551616LL, 0, 12345)) return 27;\n"
+                      "  if (!chk(h, 0, 1000000000LL, 0, 99999, 0, 12345)) return 30;\n"
+                      "  if (!chk(h, 1, -1, 0, 99999, 0, 12345)) return 31;\n"
+                      "  if (!chk(h, -9223372037LL, 0, 0, 99999, 0, 12345)) return 32;\n"
+                      "  if (!chk(h, 9223372036LL, 854775808LL, 0, 99999, 0, 12345)) return 33;\n"
+                      "  g_on = 0;\n"
+                      "  if (clk_teardown(h) != 0) return 40;\n"
+                      "  if (alien_lib_thread_detach() != 0) return 41;\n"
+                      "  if (alien_lib_shutdown() != 0) return 42;\n"
+                      "  return 0;\n}\n"))
+           (ap (cat dir "/ts_b.aln")) (cp (cat dir "/ts_b.c")) (op (cat dir "/ts_b.o")) (bp (cat dir "/ts_b"))
+           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
+           (cr (run-cmd (list "build/alien" "--file" ap "--lib" "--otel" "-O1" "--out-obj" op)))
+           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
+           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
+      (check "clock-pal-ts-to-ns-bounds"
+        (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
+        (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails))))
+
 ;; Native x86-64 + AArch64 clock PAL test: monotonic ordering across 64 spans, event in [start, end], tight wall/duration.
 (def- test-native-clocks ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((src
@@ -73,6 +165,7 @@
                (and (fx= (nth 1 cx) 0) (fx= (nth 0 rx) 0) (exact-out-p (nth 1 rx) "0"))
                (cat "c=" (nth 4 cx) " r=" (nth 3 rx))
                fails))
+         (f1b (if (fx= (nth 1 cx) 0) (test-vdso-zero-syscalls dir (car cx) f1) f1))
          (qpath (which-path "qemu-aarch64")))
     (if (fx> (len qpath) 0)
       (let* ((ca (compile-otel dir "clk_a64" src '("--target" "aarch64-linux")))
@@ -80,8 +173,8 @@
         (check "clock-pal-a64-monotonic-and-wall"
           (and (fx= (nth 1 ca) 0) (fx= (nth 0 ra) 0) (exact-out-p (nth 1 ra) "0"))
           (cat "c=" (nth 4 ca) " r=" (nth 3 ra))
-          f1))
-      (progn (print "[SKIP] clock-pal-a64-monotonic-and-wall: qemu-aarch64 not found") f1))))
+          f1b))
+      (progn (print "[SKIP] clock-pal-a64-monotonic-and-wall: qemu-aarch64 not found") f1b))))
 
 ;; Hostless Wasm32 synthetic monotonic counter test (unix_offset_ns == 0, strictly non-decreasing synthetic timestamps).
 (def- test-wasm-synth-clock ((dir str) (fails i64)) -> i64 (!io !fs !exec)
@@ -123,8 +216,9 @@
   (let* ((dir (cat "/tmp/alien-otel-clk-" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
          (f0 (test-native-clocks dir 0))
-         (f1 (test-wasm-synth-clock dir f0))
+         (f1 (test-ts-to-ns-bounds dir f0))
+         (f2 (test-wasm-synth-clock dir f1))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f1 0)
+    (if (fx= f2 0)
       (progn (print "=== ALL WAVE 2 OTEL CLOCK PAL TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL CLOCK PAL TESTS FAILED: " (str f1) " ===")) (error "clock_pal_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL CLOCK PAL TESTS FAILED: " (str f2) " ===")) (error "clock_pal_test failed")))))
