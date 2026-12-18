@@ -38,15 +38,13 @@
                 (if (and (>= c 48) (<= c 57))
                   ($x9 (a 0)
                     (while
-                      (and (< i nr) (>= ($x5 buf i) 48) (<= ($x5 buf i) 57))
-                      (set! a ($x22 a 10 (- ($x5 buf i) 48)))
+                      (and (< i nr) (>= ($x5 buf i) 48) (<= ($x5 buf i) 57)) (set! a ($x22 a 10 (- ($x5 buf i) 48)))
                       (set! i (+ i 1)))
                     (if (and (< i nr) (== ($x5 buf i) 45))
                       (let ((b i64 0))
                         (set! i (+ i 1))
                         (while
-                        (and (< i nr) (>= ($x5 buf i) 48) (<= ($x5 buf i) 57))
-                        (set! b ($x22 b 10 (- ($x5 buf i) 48)))
+                        (and (< i nr) (>= ($x5 buf i) 48) (<= ($x5 buf i) 57)) (set! b ($x22 b 10 (- ($x5 buf i) 48)))
                         (set! i (+ i 1)))
                         ($x15 (>= b a) cnt (+ cnt (+ (- b a) 1))))
                       (set! cnt (+ cnt 1))))
@@ -234,13 +232,10 @@
                     (let*
                       (($x2 lid (call "rt_w2p_alloc_local_id") tc (+ blk 2097152)) (tp ptr (i64->ptr tc)) (dp ptr (i64->ptr (+ descs (* i 40)))))
                       ($x3 tp 0 tc 8 (or (shl nid 32) (and lid 4294967295)) 16 ns 24 (+ ns wsz) 32 wsz 40 os 48 oe 56 os 64 0 72 0 80 wsz 120 0 136 0)
-                      (store val tp 232 (nil))
-                      (store val tp 240 (nil))
-                      (store val tp 248 (nil))
+                      (store val tp 232 (nil)) (store val tp 240 (nil)) (store val tp 248 (nil))
                       (store val tp 256 (nil))
                       ($x3 tp 272 2 504 (+ blk 131072))
-                      (store val tp 65480 (nil))
-                      (store i64 tp 69648 0)
+                      (store val tp 65480 (nil)) (store i64 tp 69648 0)
                       ($x3 dp 0 blk 8 ns 16 wsz 24 os 32 oe)))))
               (set! i (+ i 1)))
             (set! i 0)
@@ -371,8 +366,7 @@
               (use_pool 0 l0lk (sym-addr "rt_pool_l0_lock"))
               ($x11
                 (and (!= (tc-load non-main) 2) (== (call "rt_w2p_in_jit_call_p") 0))
-                (call-void "rt_w2p_enter_multicore")
-                (call-void "rt_pool_ensure_init")
+                (call-void "rt_w2p_enter_multicore") (call-void "rt_pool_ensure_init")
                 (if
                   (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
                   (let-mv ((old i64) (ok b1))
@@ -401,8 +395,7 @@
                       out_a)
                     ($x13 mbytes
                       (progn (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl cnt 3)) (set! res_arr local_out)))
-                    (call-void "rt_w2p_tc_lock_clr" 4)
-                    (call-void "rt_spin_unlock" l0lk)
+                    (call-void "rt_w2p_tc_lock_clr" 4) (call-void "rt_spin_unlock" l0lk)
                     (call-void "rt_w2p_pool_check_traps" res_arr cnt ($x12 mbytes 1 0) job 0)
                     (let ((tc0 i64 (tc-load base)))
                       ($x45 (+ tc0 69656) 0 ($x12 mbytes job 0))
@@ -432,8 +425,7 @@
                   (let
                     ((hd val (load val (i64->ptr (- (val->i64 c3) 1)) 8))
                       (tl val (load val (i64->ptr (- (val->i64 c3) 1)) 16)))
-                    (set! c3 tl)
-                    (call-void "rt_rem_slot" (+ (- (val->i64 av) 5) 16) (val->i64 hd))
+                    (set! c3 tl) (call-void "rt_rem_slot" (+ (- (val->i64 av) 5) 16) (val->i64 hd))
                     (let ((rv val (call "rt_call_clo_task_vec" fn av))) (set! racc (call "rt_b_cons" rv racc)))))
                 (ret (call "rt_b_reverse" racc))))))))))
 
@@ -474,8 +466,7 @@
                     (!= (tc-load non-main) 2)
                     (>= n 4)
                     (== (call "rt_w2p_in_jit_call_p") 0))
-                  (call-void "rt_w2p_enter_multicore")
-                  (call-void "rt_pool_ensure_init")
+                  (call-void "rt_w2p_enter_multicore") (call-void "rt_pool_ensure_init")
                   (if
                     (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
                     (let-mv ((old i64) (ok b1))
@@ -493,8 +484,7 @@
                       ($x9
                         (out_a (load i64 (i64->ptr job) 40) local_out (ptr->i64 (alloca 1008)))
                         (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl n 3))
-                        (call-void "rt_w2p_tc_lock_clr" 4)
-                        (call-void "rt_spin_unlock" l0lk)
+                        (call-void "rt_w2p_tc_lock_clr" 4) (call-void "rt_spin_unlock" l0lk)
                         (call-void "rt_w2p_pool_check_traps" local_out n 0 0 0)
                         (ret (call "rt_w2p_pmap_vec_dec_direct" local_out n))))
                     ($x8
@@ -520,8 +510,7 @@
                       ($x9
                         (out_a (load i64 (i64->ptr job) 40) local_out (ptr->i64 (alloca 256)))
                         (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl nchunks 3))
-                        (call-void "rt_w2p_tc_lock_clr" 4)
-                        (call-void "rt_spin_unlock" l0lk)
+                        (call-void "rt_w2p_tc_lock_clr" 4) (call-void "rt_spin_unlock" l0lk)
                         (call-void "rt_w2p_pool_check_traps" local_out nchunks 0 0 0)
                         (ret (call "rt_w2p_pmap_vec_dec_chunks" local_out nchunks n))))))
                 (let
@@ -587,9 +576,7 @@
                   ($x23 off ($x6 (and e -8) 32)))
                 (storex i64 (i64->ptr in_a) k 8 0 0)))
             (set! k (+ k 1)))
-          (call-void "rt_w2p_pool_run_l0" job)
-          (call-void "rt_w2p_tc_lock_clr" 4)
-          (call-void "rt_spin_unlock" l0lk)
+          (call-void "rt_w2p_pool_run_l0" job) (call-void "rt_w2p_tc_lock_clr" 4) (call-void "rt_spin_unlock" l0lk)
           (ret base))))
     (routine "rt_w2p_pool_dec_at" (($x7 e dst))
       ->
@@ -700,8 +687,7 @@
                 (and (!= (tc-load sandbox) 2) (> n 1) (== (call "rt_w2p_in_jit_call_p") 0))
                 (if (!= (tc-load non-main) 2)
                   ($x9 (l0lk (sym-addr "rt_pool_l0_lock"))
-                    (call-void "rt_w2p_enter_multicore")
-                    (call-void "rt_pool_ensure_init")
+                    (call-void "rt_w2p_enter_multicore") (call-void "rt_pool_ensure_init")
                     (if
                       (> (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)
                       (let-mv ((old i64) (ok b1))
@@ -714,8 +700,7 @@
                         ($x8
                         (out_a (load i64 (i64->ptr job) 40) mbytes (load i64 (i64->ptr job) 48) local_out (ptr->i64 (alloca 1008)) res_arr out_a)
                         ($x13 mbytes (progn (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl n 3)) (set! res_arr local_out)))
-                        (call-void "rt_w2p_tc_lock_clr" 4)
-                        (call-void "rt_spin_unlock" l0lk)
+                        (call-void "rt_w2p_tc_lock_clr" 4) (call-void "rt_spin_unlock" l0lk)
                         (call-void "rt_w2p_pool_check_traps" res_arr n ($x12 mbytes 1 0) job 0)
                         (if (== mbytes 0) (ret (call "rt_w2p_pmap_vec_dec_direct" res_arr n)))
                         (let ((tc0 i64 (tc-load base)))
@@ -769,8 +754,7 @@
                         ($x9 (h (load-acq i64 (i64->ptr (sym-addr "rt_pool_l1_helpers")) 0)) (if (== h 0) (break)) (sys-void futex (sym-addr "rt_pool_l1_helpers") 128 h 0 0 0)))
                         (call-void "rt_w2p_pool_exit_steal" save_buf)
                         (memcpy (i64->ptr local_out) (i64->ptr out_a) (shl n 3))
-                        (call-void "rt_w2p_tc_lock_clr" 8)
-                        (call-void "rt_spin_unlock" l1lk)
+                        (call-void "rt_w2p_tc_lock_clr" 8) (call-void "rt_spin_unlock" l1lk)
                         (call-void "rt_w2p_pool_check_traps" local_out n 0 0 0)
                         (let ((tc0 i64 (tc-load base)))
                         ($x45 (+ tc0 69656) 0 0)
@@ -822,8 +806,7 @@
               ($x45 fp 16 1)
               (call-void "rt_rem_slot" (+ fp 8) (val->i64 thunk))
               (ret (i64->val (or fp 5)))))
-          (call-void "rt_w2p_enter_multicore")
-          (call-void "rt_pool_ensure_init")
+          (call-void "rt_w2p_enter_multicore") (call-void "rt_pool_ensure_init")
           ($x13
             (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0)
             (let ((fp i64 (call "rt_alloc" 24)))
@@ -947,8 +930,7 @@
         ($x13 (call "rt_w2p_fut_can_cache" fobj0 blk) (ret res))
         ($x9
           (flk (sym-addr "rt_pool_fut_lock") freed 0)
-          (call-void "rt_spin_lock" flk)
-          (call-void "rt_w2p_tc_lock_set" 32)
+          (call-void "rt_spin_lock" flk) (call-void "rt_w2p_tc_lock_set" 32)
           (let ((fobj i64 (- (val->i64 fut) 5)))
             (if
               (and (== (load-acq i64 (i64->ptr fobj) 16) blk) (== (load-acq i64 (i64->ptr (+ blk 64)) 0) 0))
@@ -956,8 +938,7 @@
                 (call-void "rt_rem_slot" (+ fobj 8) (val->i64 res))
                 ($x48 fobj 16 (if (== is_err 0) 0 2))
                 (set! freed 1))))
-          (call-void "rt_w2p_tc_lock_clr" 32)
-          (call-void "rt_spin_unlock" flk)
+          (call-void "rt_w2p_tc_lock_clr" 32) (call-void "rt_spin_unlock" flk)
           ($x11 (!= freed 0) (call-void "rt_w1s_fut_weak_unreg" blk) (call-void "rt_w2p_fut_release_blk" blk))
           (ret res))))
     (routine "rt_b_force" ((fut val))
@@ -1003,8 +984,7 @@
               (if (== st 0) (ret (load val (i64->ptr (- w 5)) 8)))
               (if (== st 2)
                 (let ((av ptr (alloca 8)))
-                  (store val av 0 (load val (i64->ptr (- w 5)) 8))
-                  (call-void "rt_b_error" 1 av)
+                  (store val av 0 (load val (i64->ptr (- w 5)) 8)) (call-void "rt_b_error" 1 av)
                   (ret (nil))))
               (if (== st 1)
                 (let*
@@ -1014,8 +994,7 @@
                   ($x12 (call "rt_w2p_fut_can_cache" fobj0 0)
                     (let
                       ((flk i64 (sym-addr "rt_pool_fut_lock")))
-                      (call-void "rt_spin_lock" flk)
-                      (call-void "rt_w2p_tc_lock_set" 32)
+                      (call-void "rt_spin_lock" flk) (call-void "rt_w2p_tc_lock_set" 32)
                       (let ((fobj i64 (- (val->i64 fut) 5)))
                         (if (== (load-acq i64 (i64->ptr fobj) 16) 1)
                         (progn
