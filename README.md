@@ -164,7 +164,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,197 modules across 147+ benchmark suites):**
   - **Aggregated vs. competition ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **1.42x** faster equal-suite geomean than the fastest native rival per workload (`min(C, Rust, Go)`), **1.51x** C `-O3`, **1.58x** Rust `-O`, **2.49x** Go, **5.09x** Node V8, and **24.2x** Python / NumPy / SciPy
   - **Cryptography ([Guide](docs/CRYPTOGRAPHY.md) · [Benchmarks](bench/crypto/README.md)):**
-    - **1.56x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **1.99x** faster than Go `1.27`
+    - **1.56x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **2.00x** faster than Go `1.27`
     - **1,446** public Lean 4 proofs (`32` files, `make verify-crypto`), non-moving `SecretSlot` slabs, and constant-time machine-code checks (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*)
   - **Media & Image Codecs ([Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)):**
     - Pure PNG, WebP (VP8/VP8L/ANIM, `I4x4` VP8 beating `libwebp -m 4` on equal-PSNR BD-rate), 48 MP Baseline/Progressive JPEG, GIF, BMP, EXIF auto-orient, AVX2/NEON/Wasm32 SIMD128 NV12/NV21/gray/downscale camera stages, and 3D LUT grading in a **193.1 KiB** gzipped zero-import Wasm32 decoder (**82** public / **169** total Lean 4 proofs)

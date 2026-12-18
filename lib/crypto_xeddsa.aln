@@ -1,0 +1,341 @@
+;;; lib/crypto_xeddsa.aln -- Pure constant-time Signal XEdDSA (XEd25519, rev. 2016-10-20)
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero BigInt, zero `mod`,
+;;; zero secret-dependent branches, and zero secret-indexed memory accesses.
+;;; Implements Signal's XEdDSA specification for Curve25519 (XEd25519):
+;;; - Constant-time `calculate_key_pair(k)` forcing the Edwards sign bit to 0 via branch-free scalar negation mod L
+;;; - Birational Curve25519 Montgomery <-> Edwards25519 public-key conversion (`y = (u - 1)/(u + 1)`, `u = (1 + y)/(1 - y)`)
+;;; - Strict canonical verification (`u < p - 1`, `s < L`, canonical on-curve non-torsion `A` and `R`, cofactorless `[s]B == R + [h]A`)
+;;; - Domain-separated opaque `XEd25519SignKey` (precomputed keypair hidden behind closure) and `XEd25519VerifyKey`
+;;;
+;;; Strict security profile and caller contracts:
+;;; - `priv32` is RFC 7748 clamped before `calculate_key_pair(k)` (identical to spec for already-clamped Curve25519 keys).
+;;; - `nonce64` (`Z`) MUST be 64 fresh, secret, uniformly random bytes per signature (never predictable or caller-controlled).
+;;; - Verification enforces canonical `u < p - 1`, strict `s < L`, on-curve non-torsion `A` and `R`, and cofactorless
+;;;   `[s]B == R + [h]A` (stricter than the reference verifier's `s < 2^253` acceptance; matches Alien's strict Ed25519).
+;;; - Maximum message length is `268,435,328 B` (`256 MiB - 128 B`) across both raw and typed sign/verify APIs so
+;;;   transcript construction (`prefix_1 || a || M || Z`) stays within Alien's 256 MiB buffer cap; inputs above
+;;;   `268,435,328 B` return `Err` / `false` in O(1). Because sign and verify materialize the contiguous SHA-512
+;;;   transcript via a `strbuf` before one-shot `bytes-sha512`, peak live memory is approximately `2-3 * len(msg)`
+;;;   (caller `msg` + builder buffer + transcript string). On memory-constrained targets such as default `wasm32-web`,
+;;;   messages well below `268,435,328 B` (for example `48 MiB`) can exhaust linear memory and fail with a runtime OOM
+;;;   trap rather than returning `Err` / `false`; callers accepting untrusted or large payloads on constrained targets
+;;;   must enforce a smaller application-level length bound or sign a fixed-size domain-separated pre-hash.
+;;;
+;;; All elliptic-curve operations reuse the BMI2+ADX ECC-VM comb and verification kernels from `crypto_field25519`
+;;; and constant-time fixed-limb scalar arithmetic from `crypto_scalar25519`.
+
+(module crypto_xeddsa
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_field25519 :as f)
+  (import crypto_scalar25519 :as sc)
+  (export XEd25519SignKey XEd25519VerifyKey
+          xed25519-sign-key xed25519-verify-key xed25519-verify-key-of
+          xed25519-verify-key-bytes xed25519-verify-key-edwards
+          xed25519-sign xed25519-verify
+          xeddsa-public-key xeddsa-edwards-public-key
+          xeddsa-montgomery-to-edwards xeddsa-edwards-to-montgomery
+          xeddsa-sign xeddsa-verify)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constant-time byte helpers and XEdDSA specification constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a 32-byte string consisting of `b0` followed by 31 copies of `fill`.
+  (def- fill-32-loop ((buf !strbuf) (fill i64) (i i64)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str buf)
+      (fill-32-loop (strbuf-push-byte! buf fill) fill (fx+ i 1))))
+
+  ;; Construct 32-byte little-endian constant `b0 || fill^31`.
+  (def- make-const-32 ((b0 i64) (fill i64)) -> str
+    (fill-32-loop (strbuf-push-byte! (strbuf-new 32) b0) fill 1))
+
+  ;; 32 zero bytes (scalar 0 mod L).
+  (def- scalar-zero-32 () -> str
+    (make-const-32 0 0))
+
+  ;; 32-byte little-endian scalar 1 mod L.
+  (def- scalar-one-32 () -> str
+    (make-const-32 1 0))
+
+  ;; Maximum supported message length (`256 MiB - 128 B`) so `prefix_1 || a || M || Z` fits inside Alien's 256 MiB buffer cap.
+  (def- max-msg-bytes () -> i64 268435328)
+
+  ;; 32-byte little-endian prefix_1 = 2^256 - 2 = [0xFE, 0xFF * 31] for Signal XEdDSA hash_1.
+  (def- xeddsa-prefix-1 () -> str
+    (make-const-32 254 255))
+
+  ;; 32-byte little-endian scalar L - 1 = 2^252 + 27742317777372353535851937790883648492 (for CT negation mod L).
+  (def- scalar-l-minus-1 () -> str
+    (let* (((buf !strbuf) (strbuf-new 32))
+           ((buf !strbuf) (strbuf-push-u32! buf 1559614444))  ; 0x5cf5d3ec
+           ((buf !strbuf) (strbuf-push-u32! buf 1477600026))  ; 0x5812631a
+           ((buf !strbuf) (strbuf-push-u32! buf 2734136534))  ; 0xa2f79cd6
+           ((buf !strbuf) (strbuf-push-u32! buf 350157278))   ; 0x14def9de
+           ((buf !strbuf) (strbuf-push-u32! buf 0))
+           ((buf !strbuf) (strbuf-push-u32! buf 0))
+           ((buf !strbuf) (strbuf-push-u32! buf 0))
+           ((buf !strbuf) (strbuf-push-u32! buf 268435456)))  ; 0x10000000
+      (strbuf-to-str buf)))
+
+  ;; Concatenate two byte strings in a single pre-sized buffer.
+  (def- cat2 ((a str) (b str)) -> str
+    (let* (((buf !strbuf) (strbuf-new (fx+ (len a) (len b))))
+           ((buf !strbuf) (strbuf-push-str! buf a))
+           ((buf !strbuf) (strbuf-push-str! buf b)))
+      (strbuf-to-str buf)))
+
+  ;; Concatenate three byte strings in a single pre-sized buffer.
+  (def- cat3 ((a str) (b str) (c0 str)) -> str
+    (let* (((buf !strbuf) (strbuf-new (fx+ (len a) (fx+ (len b) (len c0)))))
+           ((buf !strbuf) (strbuf-push-str! buf a))
+           ((buf !strbuf) (strbuf-push-str! buf b))
+           ((buf !strbuf) (strbuf-push-str! buf c0)))
+      (strbuf-to-str buf)))
+
+  ;; Concatenate four byte strings in a single pre-sized buffer.
+  (def- cat4 ((a str) (b str) (c0 str) (d str)) -> str
+    (let* (((buf !strbuf) (strbuf-new (fx+ (fx+ (len a) (len b)) (fx+ (len c0) (len d)))))
+           ((buf !strbuf) (strbuf-push-str! buf a))
+           ((buf !strbuf) (strbuf-push-str! buf b))
+           ((buf !strbuf) (strbuf-push-str! buf c0))
+           ((buf !strbuf) (strbuf-push-str! buf d)))
+      (strbuf-to-str buf)))
+
+  ;; Copy 32-byte slice s[off..off+32) into a fresh string without `sub`.
+  (def- slice-32-loop ((s str) (off i64) (i i64) (buf !strbuf)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str buf)
+      (slice-32-loop s off (fx+ i 1) (strbuf-push-byte! buf (byte s (fx+ off i))))))
+
+  ;; Extract 32 bytes from `s` starting at `off`.
+  (def- slice-32 ((s str) (off i64)) -> str
+    (slice-32-loop s off 0 (strbuf-new 32)))
+
+  ;; Constant-time select over 32-byte strings: returns `b` when `mask == -1`, `a` when `mask == 0`.
+  (def- ct-select-32-loop ((a str) (b str) (mask i64) (i i64) (buf !strbuf)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str buf)
+      (let* ((ba (byte a i))
+             (bb (byte b i))
+             (sel (fxxor ba (fxand mask (fxxor ba bb)))))
+        (ct-select-32-loop a b mask (fx+ i 1) (strbuf-push-byte! buf sel)))))
+
+  ;; Constant-time conditional byte select for 32-byte scalars.
+  (def- ct-select-32 ((a str) (b str) (mask i64)) -> str
+    (ct-select-32-loop a b mask 0 (strbuf-new 32)))
+
+  ;; Copy 32-byte compressed Edwards point `e` with sign bit (bit 255) cleared to 0.
+  (def- clear-sign-bit-loop ((e str) (i i64) (buf !strbuf)) -> str
+    (if (fx>= i 31)
+      (strbuf-to-str (strbuf-push-byte! buf (fxand (byte e 31) 127)))
+      (clear-sign-bit-loop e (fx+ i 1) (strbuf-push-byte! buf (byte e i)))))
+
+  ;; Return `e` with bit 7 of byte 31 cleared to 0.
+  (def- clear-sign-bit-32 ((e str)) -> str
+    (clear-sign-bit-loop e 0 (strbuf-new 32)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Canonical Curve25519 u-coordinate check and birational maps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constant-time check that bytes 1..30 of `u` are all 0xFF (returns 0 iff all 0xFF, non-zero otherwise).
+  (def- mid30-not-ff ((u str) (i i64) (diff i64)) -> i64
+    (if (fx>= i 31)
+      diff
+      (mid30-not-ff u (fx+ i 1) (fxor diff (fxxor (byte u i) 255)))))
+
+  ;; True iff 32-byte little-endian `u` satisfies `0 <= u < p - 1` (rejecting non-canonical `u >= p` and singular `u = p - 1`).
+  (def- mont-u-canonical-p ((u str)) -> bool
+    (if (not (fx= (len u) 32))
+      nil
+      (let ((b31 (byte u 31))
+            (b0 (byte u 0)))
+        (cond
+          ((fx> b31 127) nil)
+          ((and (fx= b31 127) (fx= (mid30-not-ff u 1 0) 0) (fx>= b0 236)) nil)
+          (t t)))))
+
+  ;; Convert a canonical Curve25519 Montgomery public key `u` to its sign-bit-0 Edwards25519 encoding `y = (u - 1)/(u + 1) mod p`.
+  (def- mont-to-ed-raw ((u str)) -> str
+    (let* ((uf (f/fp-load u))
+           (one (f/fp-small 1))
+           (num (f/fp-sub uf one))
+           (den (f/fp-add uf one)))
+      (f/fp-to-bytes (f/fp-mul num (f/fp-inv den)))))
+
+  ;; Convert a Curve25519 Montgomery public key `u` (32 bytes) to Edwards25519 public key `A` (sign bit 0).
+  ;; Rejects non-canonical `u >= p`, singular `u = p - 1`, quadratic non-residues (twist points), and pure torsion points.
+  (def xeddsa-montgomery-to-edwards ((u str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len u) 32)) (res/Err "crypto_xeddsa: montgomery public key must be 32 bytes"))
+      ((not (mont-u-canonical-p u)) (res/Err "crypto_xeddsa: non-canonical or singular montgomery u-coordinate"))
+      (t
+       (let ((a (mont-to-ed-raw u)))
+         (if (eq (f/ed-point-status5 a) 'valid)
+           (res/Ok a)
+           (res/Err "crypto_xeddsa: invalid or small-order curve25519 public key"))))))
+
+  ;; Raw birational conversion from validated Edwards25519 `y`-bytes `a` to Montgomery `u = (1 + y)/(1 - y) mod p`.
+  (def- ed-to-mont-raw ((a str)) -> str
+    (let* ((yf (f/fp-load a))
+           (one (f/fp-small 1))
+           (num (f/fp-add one yf))
+           (den (f/fp-sub one yf)))
+      (f/fp-to-bytes (f/fp-mul num (f/fp-inv den)))))
+
+  ;; Convert an Edwards25519 public key `A` (32 bytes; sign bit ignored per RFC 7748) to Montgomery `u = (1 + y)/(1 - y) mod p`.
+  ;; Rejects invalid encodings, pure torsion points, and identity (`y = 1`).
+  (def xeddsa-edwards-to-montgomery ((a str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len a) 32)) (res/Err "crypto_xeddsa: edwards public key must be 32 bytes"))
+      ((not (eq (f/ed-point-status5 a) 'valid))
+       (res/Err "crypto_xeddsa: invalid or small-order edwards25519 public key"))
+      (t
+       (let ((u (ed-to-mont-raw a)))
+         (if (mont-u-canonical-p u)
+           (res/Ok u)
+           (res/Err "crypto_xeddsa: singular edwards point"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Constant-time keypair derivation and core XEd25519 signing/verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constant-time Signal `calculate_key_pair(k)`: clamps `k`, computes `E = k*B`, forces sign bit of `A` to 0,
+  ;; and branch-free selects `a = (-k) mod L` when `(E.sign == 1)` else `k mod L`. Returns `(cons a A)`.
+  (def- calculate-key-pair ((priv32 str)) -> (pair str str)
+    (let* ((kc (f/x25519-clamp-scalar priv32))
+           (e (f/ed-base-encode5 kc))
+           (sbit (fxand (fxshr (byte e 31) 7) 1))
+           (mask (fx- 0 sbit))
+           (a-pub (clear-sign-bit-32 e))
+           (z32 (scalar-zero-32))
+           (k-pos (sc/ed-scalar-muladd-ct z32 (scalar-one-32) kc))
+           (k-neg (sc/ed-scalar-muladd-ct z32 (scalar-l-minus-1) kc))
+           (a-sc (ct-select-32 k-pos k-neg mask)))
+      (cons a-sc a-pub)))
+
+  ;; Core XEd25519 signing using precomputed `(a, A)` and 64-byte random nonce `Z`:
+  ;; `r = SHA-512(prefix_1 || a || M || Z) mod L`, `R = r*B`, `h = SHA-512(R || A || M) mod L`, `s = (r + h*a) mod L`.
+  (def- xeddsa-sign-core ((a-sc str) (a-pub str) (msg str) (nonce64 str)) -> str
+    (let* ((r-sc (sc/ed-reduce64-ct (c/sha512 (cat4 (xeddsa-prefix-1) a-sc msg nonce64))))
+           (r-enc (f/ed-base-encode5 r-sc))
+           (h-sc (sc/ed-reduce64-ct (c/sha512 (cat3 r-enc a-pub msg)))))
+      (cat2 r-enc (sc/ed-scalar-muladd-ct r-sc h-sc a-sc))))
+
+  ;; Core XEd25519 verification against pre-decoded valid Edwards point `(a-pub, a-pt)`.
+  ;; Private helper: public callers (`xeddsa-verify`, `xed25519-verify`) enforce `len(msg) <= max-msg-bytes` upfront.
+  (def- xeddsa-verify-core ((a-pub str) (a-pt i64-vec) (msg str) (sig str)) -> bool
+    (if (not (fx= (len sig) 64))
+      nil
+      (let ((s-bytes (slice-32 sig 32)))
+        (if (not (sc/ed-scalar-lt-l-ct s-bytes))
+          nil
+          (let* ((r-bytes (slice-32 sig 0))
+                 (r-pt (f/ed-decode-valid5 r-bytes)))
+            (if (null r-pt)
+              nil
+              (let ((h-sc (sc/ed-reduce64-ct (c/sha512 (cat3 r-bytes a-pub msg)))))
+                (f/ed-verify-flat5 r-pt a-pt s-bytes h-sc))))))))
+
+  ;; Derive the 32-byte Curve25519 Montgomery public key `u` corresponding to `priv32`.
+  (def xeddsa-public-key ((priv32 str)) -> (res/Result str str)
+    (c/x25519-base priv32))
+
+  ;; Derive the 32-byte sign-bit-0 Edwards25519 public key `A` corresponding to `priv32`.
+  (def xeddsa-edwards-public-key ((priv32 str)) -> (res/Result str str)
+    (if (not (fx= (len priv32) 32))
+      (res/Err "crypto_xeddsa: private key must be 32 bytes")
+      (res/Ok (cdr (calculate-key-pair priv32)))))
+
+  ;; Produce a 64-byte Signal XEdDSA (XEd25519) signature `R || s` over `msg` (at most `268,435,328` bytes)
+  ;; using 32-byte Curve25519 private key `priv32` (RFC 7748 clamped) and a fresh, secret, uniformly random 64-byte `nonce64`.
+  (def xeddsa-sign ((priv32 str) (msg str) (nonce64 str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len priv32) 32)) (res/Err "crypto_xeddsa: private key must be 32 bytes"))
+      ((not (fx= (len nonce64) 64)) (res/Err "crypto_xeddsa: random nonce must be 64 bytes"))
+      ((fx> (len msg) (max-msg-bytes)) (res/Err "crypto_xeddsa: message exceeds maximum length (268435328 bytes)"))
+      (t
+       (let ((kp (calculate-key-pair priv32)))
+         (res/Ok (xeddsa-sign-core (car kp) (cdr kp) msg nonce64))))))
+
+  ;; Strictly verify a 64-byte Signal XEdDSA (XEd25519) signature `sig` under 32-byte Curve25519 Montgomery public key `mont-u32`.
+  ;; Enforces canonical `u < p - 1`, `len(msg) <= 268,435,328`, on-curve non-torsion `A` and `R`, canonical `s < L`, and `[s]B == R + [h]A`.
+  (def xeddsa-verify ((mont-u32 str) (msg str) (sig str)) -> bool
+    (if (or (not (mont-u-canonical-p mont-u32)) (not (fx= (len sig) 64)) (fx> (len msg) (max-msg-bytes)))
+      nil
+      (let* ((a-pub (mont-to-ed-raw mont-u32))
+             (a-pt (f/ed-decode-valid5 a-pub)))
+        (if (null a-pt)
+          nil
+          (xeddsa-verify-core a-pub a-pt msg sig)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Domain-separated opaque typed keys (precomputed keypair, secret hidden)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hide secret scalar bytes behind a closure so printing a signing key never exposes key material.
+  (def- hide-secret ((s str)) -> (fn () str)
+    (lambda () -> str s))
+
+  ;; Opaque XEd25519 signing key holding precomputed secret scalar `a` (closure-hidden), Edwards `A`, Montgomery `u`,
+  ;; and pre-decoded coordinates `a-pt` for O(1) verification-key extraction.
+  (struct XEd25519SignKey (a-fn (fn () str)) (a-pub str) (u-pub str) (a-pt i64-vec))
+
+  ;; Opaque validated XEd25519 verification key holding Montgomery `u`, Edwards `A`, and decoded curve coordinates `a-pt`.
+  (struct XEd25519VerifyKey (u-pub str) (a-pub str) (a-pt i64-vec))
+
+  ;; Construct a precomputed `XEd25519SignKey` from a 32-byte Curve25519 private key (RFC 7748 clamped).
+  (def xed25519-sign-key ((priv32 str)) -> (res/Result XEd25519SignKey str)
+    (if (not (fx= (len priv32) 32))
+      (res/Err "crypto_xeddsa: private key must be 32 bytes")
+      (let* ((kp (calculate-key-pair priv32))
+             (a-pub (cdr kp))
+             (a-pt (f/ed-decode-valid5 a-pub)))
+        (if (null a-pt)
+          (res/Err "crypto_xeddsa: degenerate private key")
+          (let ((u (ed-to-mont-raw a-pub)))
+            (if (mont-u-canonical-p u)
+              (res/Ok (make-xed25519signkey (hide-secret (car kp)) a-pub u a-pt))
+              (res/Err "crypto_xeddsa: singular edwards point")))))))
+
+  ;; Construct a validated `XEd25519VerifyKey` from a 32-byte Curve25519 Montgomery public key `mont-u32`.
+  (def xed25519-verify-key ((mont-u32 str)) -> (res/Result XEd25519VerifyKey str)
+    (cond
+      ((not (fx= (len mont-u32) 32)) (res/Err "crypto_xeddsa: montgomery public key must be 32 bytes"))
+      ((not (mont-u-canonical-p mont-u32)) (res/Err "crypto_xeddsa: non-canonical or singular montgomery u-coordinate"))
+      (t
+       (let* ((a-pub (mont-to-ed-raw mont-u32))
+              (a-pt (f/ed-decode-valid5 a-pub)))
+         (if (null a-pt)
+           (res/Err "crypto_xeddsa: invalid or small-order curve25519 public key")
+           (res/Ok (make-xed25519verifykey mont-u32 a-pub a-pt)))))))
+
+  ;; Extract the public `XEd25519VerifyKey` corresponding to signing key `sk`.
+  (def xed25519-verify-key-of ((sk XEd25519SignKey)) -> XEd25519VerifyKey
+    (make-xed25519verifykey (xed25519signkey-u-pub sk) (xed25519signkey-a-pub sk) (xed25519signkey-a-pt sk)))
+
+  ;; Return the 32-byte Curve25519 Montgomery public key bytes of `vk`.
+  (def xed25519-verify-key-bytes ((vk XEd25519VerifyKey)) -> str
+    (xed25519verifykey-u-pub vk))
+
+  ;; Return the 32-byte sign-bit-0 Edwards25519 public key bytes of `vk`.
+  (def xed25519-verify-key-edwards ((vk XEd25519VerifyKey)) -> str
+    (xed25519verifykey-a-pub vk))
+
+  ;; Sign `msg` (at most `268,435,328` bytes) with a precomputed `XEd25519SignKey` (one base-point multiplication, not two)
+  ;; and a fresh, secret, uniformly random 64-byte `nonce64`.
+  (def xed25519-sign ((sk XEd25519SignKey) (msg str) (nonce64 str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len nonce64) 64)) (res/Err "crypto_xeddsa: random nonce must be 64 bytes"))
+      ((fx> (len msg) (max-msg-bytes)) (res/Err "crypto_xeddsa: message exceeds maximum length (268435328 bytes)"))
+      (t (res/Ok (xeddsa-sign-core ((xed25519signkey-a-fn sk)) (xed25519signkey-a-pub sk) msg nonce64)))))
+
+  ;; Verify a 64-byte XEd25519 signature `sig` against a pre-validated `XEd25519VerifyKey`.
+  ;; Rejects messages above `268,435,328` bytes in O(1); peak heap is `~2-3 * len(msg)` for contiguous SHA-512 hashing.
+  (def xed25519-verify ((vk XEd25519VerifyKey) (msg str) (sig str)) -> bool
+    (if (fx> (len msg) (max-msg-bytes))
+      nil
+      (xeddsa-verify-core (xed25519verifykey-a-pub vk) (xed25519verifykey-a-pt vk) msg sig))))

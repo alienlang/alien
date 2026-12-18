@@ -2349,6 +2349,73 @@
         (list "neg-aes256-cbc-enc-br:0s,1s,2s" "secret branch")
         (list "neg-aes256-cbc-dec-br:0s,1s,2s" "secret branch")))
 
+;; End-to-end live CT-taint audit of secret-bearing one-shot paths in lib/crypto_xeddsa.aln and lib/crypto_blake3.aln
+;; (x86-64 + AArch64, -O1 + -O2, Level A AIR-L + Level B post-RA MIR):
+;; xeddsa-sign (secret sk, msg, nonce), blake3-keyed, blake3-keyed-xof (48 B + 131 B), blake3-derive-key (32 B + 48 B + 131 B),
+;; and blake3-keyed-verify (public output lengths).
+(def- xb3-fixture () -> str
+  (cat
+    (branch-spin-src)
+    "(import result :as r)\n"
+    "(import crypto_xeddsa :as xe)\n"
+    "(import crypto_blake3 :as b3)\n"
+    "(def- uw-s ((x (r/Result str str))) -> str (match x ((r/Ok v) v) ((r/Err _) \"\")))\n"
+    "(def ct-xeddsa-sign ((k str) (msg str) (z str)) -> str (uw-s (xe/xeddsa-sign k msg z)))\n"
+    "(def ct-blake3-keyed ((k str) (msg str)) -> str (uw-s (b3/blake3-keyed k msg)))\n"
+    "(def ct-blake3-keyed-xof48 ((k str) (msg str)) -> str (uw-s (b3/blake3-keyed-xof k msg 48)))\n"
+    "(def ct-blake3-keyed-xof131 ((k str) (msg str)) -> str (uw-s (b3/blake3-keyed-xof k msg 131)))\n"
+    "(def ct-blake3-derive32 ((ctx str) (km str)) -> str (uw-s (b3/blake3-derive-key ctx km 32)))\n"
+    "(def ct-blake3-derive48 ((ctx str) (km str)) -> str (uw-s (b3/blake3-derive-key ctx km 48)))\n"
+    "(def ct-blake3-derive131 ((ctx str) (km str)) -> str (uw-s (b3/blake3-derive-key ctx km 131)))\n"
+    "(def ct-blake3-keyed-verify ((k str) (msg str) (tag str)) -> bool (b3/blake3-keyed-verify k msg tag))\n"
+    "(def neg-xeddsa-sign-br ((k str) (msg str) (z str)) -> i64\n"
+    "  (let ((x (byte (uw-s (xe/xeddsa-sign k msg z)) 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
+    "(def neg-blake3-keyed-br ((k str) (msg str)) -> i64\n"
+    "  (let ((x (byte (uw-s (b3/blake3-keyed k msg)) 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((k32 \"0123456789abcdef0123456789abcdef\")\n"
+    "         (z64 (cat k32 k32))\n"
+    "         (m64 (cat k32 k32)))\n"
+    "    (progn (print (len (ct-xeddsa-sign k32 m64 z64)))\n"
+    "           (print (len (ct-blake3-keyed k32 m64)))\n"
+    "           (print (len (ct-blake3-keyed-xof48 k32 m64)))\n"
+    "           (print (len (ct-blake3-keyed-xof131 k32 m64)))\n"
+    "           (print (len (ct-blake3-derive32 \"ctx\" k32)))\n"
+    "           (print (len (ct-blake3-derive48 \"ctx\" k32)))\n"
+    "           (print (len (ct-blake3-derive131 \"ctx\" k32)))\n"
+    "           (print (if (ct-blake3-keyed-verify k32 m64 k32) 1 0))\n"
+    "           (print (neg-xeddsa-sign-br k32 m64 z64))\n"
+    "           (print (neg-blake3-keyed-br k32 m64)) 0)))\n"))
+
+;; Positive CT specs for one-shot XEdDSA and BLAKE3 secret-bearing operations (PASS on both x86-64 and AArch64).
+(def- xb3-pass-specs () -> (list str)
+  (list "ct-xeddsa-sign:0s,1s,2s"
+        "ct-blake3-keyed:0s,1s"
+        "ct-blake3-keyed-xof48:0s,1s"
+        "ct-blake3-keyed-xof131:0s,1s"
+        "ct-blake3-derive32:1s"
+        "ct-blake3-derive48:1s"
+        "ct-blake3-derive131:1s"
+        "ct-blake3-keyed-verify:0s,1s,2s"))
+
+;; Negative controls for XEdDSA and BLAKE3 (MUST FAIL on both targets).
+(def- xb3-findings () -> (list (list str))
+  (list (list "neg-xeddsa-sign-br:0s,2s" "secret branch")
+        (list "neg-blake3-keyed-br:0s,1s" "secret branch")))
+
+;; Run one library-importing audit with `--lib-dir <repo>/lib` so unused module functions stay shaken.
+(def- check-audit-lib ((ivf str) (comp str) (repo str) (path str) (src str) (pass (list str)) (finds (list (list str))) (a64-p bool))
+  -> (pair (list str) i64) (!fs !exec)
+  (let* ((_w (write-file path src))
+         (r (run-verify ivf (ct-args (append pass (map-firsts finds))
+                              (arch-args a64-p (list "--compiler" comp "--lib-dir" (cat repo "/lib") "--file" path)))))
+         (out (car r))
+         (tg (arch-tags a64-p))
+         (f0 (if (fx= (cdr r) (if (null finds) 0 1)) nil (list (cat path " (" (car tg) "): unexpected verifier exit " (str (cdr r)) ": " (head-of (no-ct-lines out) 400)))))
+         (f1 (fold-specs out pass (car tg) (fold-specs out pass (nth 1 tg) f0)))
+         (f2 (fold-neg out finds (car tg) (fold-neg out finds (nth 1 tg) f1))))
+    (cons f2 (fx+ 1 (fx* 2 (fx+ (len pass) (len finds)))))))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
@@ -2358,7 +2425,8 @@
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
-          (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p))
+          (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p)
+          (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
