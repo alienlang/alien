@@ -27,7 +27,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_safe_test.aln
 
 Alien embeds constant-time verification directly into the compiler's IR verifier ([`tools/ir_verify/`](../tools/ir_verify/)) so both library authors and application developers can check secret-handling functions against compiled output:
 
-- **Two-level compiler IR taint (`alien-ir-verify --ct-check`):** analyzes both AIR-L (Level A) and post-register-allocation MIR (Level B) on **x86-64 and AArch64** at `-O1` and `-O2`, with field-sensitive struct tracking and cross-label GPR equality tracking (`3,781` checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) plus `20` SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln), zero pinned findings). Rejects secret-dependent branches, secret memory addresses, variable-latency divides/shifts, secret allocation lengths, and unmodeled opcodes fail-closed.
+- **Two-level compiler IR taint (`alien-ir-verify --ct-check`):** analyzes both AIR-L (Level A) and post-register-allocation MIR (Level B) on **x86-64 and AArch64** at `-O1` and `-O2`, with field-sensitive struct tracking and cross-label GPR equality tracking (`3,789` checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) plus `20` SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln), zero pinned findings). Rejects secret-dependent branches, secret memory addresses, variable-latency divides/shifts, secret allocation lengths, and unmodeled opcodes fail-closed.
 - **User-facing annotations (`--ct-check-all`):** annotate any function with `;; ct-check: 0s,1s` and run `--ct-check-all` to get actionable violation classes (`secret branch`, `secret address`, etc.) with offending IR/MIR locations and remediation hints. See [`examples/crypto_ct_verified.aln`](../examples/crypto_ct_verified.aln) (52 checks in [`tests/crypto/user_ct_ergonomics_test.aln`](../tests/crypto/user_ct_ergonomics_test.aln)).
 - **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** decodes raw machine bytes of every hand-emitted crypto leaf (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64 AESE/PMULL/NEON/SHA-1/SHA-2/SHA-3) directly from `-g` ELF binaries, verifying modeled opcodes, public addresses/branches, exact verdict-branch budgets, and vector-register/stack-frame zeroization at `ret` (`803` suite checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln): `548` ELF/object/negative + `1` JIT fuel + `254` synthetic `--ct-leaf-hex`, plus `96/96` decoder/taint unit tests in `alien-ir-verify --selftest`).
 
@@ -58,12 +58,12 @@ VERIFY_JOBS=16 make verify-crypto-lean
 
 ## 4. Capability-Isolated Parsers, CVE Fuzzing & Static Footgun Linting
 
-- **Static zero-capability isolation (`--caps none`):** **34** pure cryptographic and parser modules (ASN.1/DER, X.509/CRL, PEM, JWT/JWKS, AEAD, ECC, ML-KEM, ML-DSA, SLH-DSA, Noise rev 34, `crypto_safe`) compile under `--caps none --strict-types` -- the compiler statically rejects any filesystem, network, process, or FFI call inside them. Zero crypto symbols appear in a hello-world ELF (`HELLO_WORLD_CRYPTO_SYMS=0`).
+- **Static zero-capability isolation (`--caps none`):** **35** pure cryptographic and parser modules (ASN.1/DER, X.509/CRL, PEM, JWT/JWKS, AEAD, ECC, ML-KEM, ML-DSA, SLH-DSA, Noise rev 34, `noise_pq`, `crypto_safe`) compile under `--caps none --strict-types` -- the compiler statically rejects any filesystem, network, process, or FFI call inside them. Zero crypto symbols appear in a hello-world ELF (`HELLO_WORLD_CRYPTO_SYMS=0`).
 - **Hostile-input CVE-class red-team suite:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) runs **190** targeted CVE-class checks (DER/X.509/PEM/JWKS/TLS/QUIC parser abuse, algorithm confusion, IP-literal hostname rejection, negative timestamp fail-closed checks, Bleichenbacher padding, low-order points) plus **2,800** deterministic fuzz mutations across `-O1`, `-O2`, and 64 KiB GC stress.
-- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 34-module `--caps none` invariant and Web Live binary-size budget (`62,936 <= 819,200 B`).
+- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 35-module `--caps none` invariant and Web Live binary-size budget (`62,936 <= 819,200 B`).
 
 ```bash
-# Run the repo-wide static crypto footgun audit + 34-module --caps none check:
+# Run the repo-wide static crypto footgun audit + 35-module --caps none check:
 build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```
 
@@ -86,8 +86,8 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 32 Lean 4.36.0 files / 1,446 public theorems, 8 OpenSSL diff drivers, 3,781 CT-taint + 803 CT-leaf checks,
-# 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity, and 34 pure --caps none modules (101/101 checks, 0 skips).
+# Verifies 32 Lean 4.36.0 files / 1,446 public theorems, 9 OpenSSL diff drivers, 3,789 CT-taint + 803 CT-leaf checks,
+# 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity, and 35 pure --caps none modules (0 skips).
 ```
 
 For the full primitive-by-primitive assurance table, threat model, known gaps (including GC-string key lifetimes vs `SecretBuf` vaults), and external audit checklist, read [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md) and [`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md).
