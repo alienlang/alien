@@ -444,10 +444,36 @@
             (not (peg/peg-match-at? fg "a" 0))
             (r/err-p (peg/peg-find-all fg "a")))))))
 
+;; Verifies negative-lookahead (!e) failures advance furthest-failure offset identically with optimize=t and optimize=nil.
+(def- neg-lookahead-diag-ok? () -> bool
+  (let* ((co-opt (peg/pegcompileopts-with-optimize (peg/default-compile-opts) t))
+         (co-no (peg/pegcompileopts-with-optimize (peg/default-compile-opts) nil))
+         (chk-off (lambda ((gsrc str) (inp str) (want-off i64) (co peg/PegCompileOpts)) -> bool
+                    (match (peg/peg-compile-opts gsrc co)
+                      ((r/Err _) nil)
+                      ((r/Ok g)
+                       (match (peg/peg-parse g inp)
+                         ((r/Ok _) nil)
+                         ((r/Err e)
+                          (and (fx= (peg/pegerror-offset e) want-off)
+                               (not (null (peg/pegerror-expected e))))))))))
+         (ok1 (chk-off "S <- 'a' 'a' 'a' !'b'" "aaab" 3 co-opt))
+         (ok2 (chk-off "S <- 'a' 'a' 'a' !'b'" "aaab" 3 co-no))
+         (ok3 (chk-off "S <- 'a'* !'b'" "aaaaaaab" 7 co-opt))
+         (ok4 (match (peg/peg-compile-opts "S <- 'a'* !'b'" co-no)
+                ((r/Err _) nil)
+                ((r/Ok g)
+                 (match (peg/peg-parse g "aaaaaaab")
+                   ((r/Ok _) nil)
+                   ((r/Err e)
+                    (and (fx= (peg/pegerror-offset e) 7)
+                         (equal (peg/pegerror-expected e) (list "'a'")))))))))
+    (and ok1 ok2 ok3 ok4)))
+
 ;; Main hostile & mutation-fuzzing gate entrypoint.
 (def main () -> str (!io !fs-ro !try)
   (let* ((nmut (parse-mutant-count))
-         (ok-crafted (and (test-crafted-hostile) (forged-grammar-ok?)))
+         (ok-crafted (and (test-crafted-hostile) (forged-grammar-ok?) (neg-lookahead-diag-ok?)))
          (ok-500r (timed-safe-ok?
                     (lambda () -> bool
                       (match (peg/peg-compile (build-rule-chain 0 500 (strbuf-new 16384)))

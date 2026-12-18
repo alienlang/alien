@@ -62,11 +62,33 @@
                  ((r/Ok _) (cons "pem: max-block-bytes limit bypassed" f6))
                  ((r/Err _) f6))))
          (legacy (cat "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233\n\n"
-                      (crypto/base64-encode "payload") "\n-----END RSA PRIVATE KEY-----\n")))
+                      (crypto/base64-encode "payload") "\n-----END RSA PRIVATE KEY-----\n"))
+         ;; Short-line (12-char, where byte 64 is LF) and trailing-space LF-only blocks must match CRLF exactly.
+         (raw-short "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (b64-short (crypto/base64-encode raw-short))
+         (lf-12 (cat "-----BEGIN TEST-----\n"
+                     (sub b64-short 0 12) "\n" (sub b64-short 12 24) "\n" (sub b64-short 24 36) "\n"
+                     (sub b64-short 36 48) "\n" (sub b64-short 48 60) "\n" (sub b64-short 60 72) "\n"
+                     (sub b64-short 72 84) "\n" (sub b64-short 84 (len b64-short)) "\n-----END TEST-----\n"))
+         (pad20 "                    ")
+         (lf-pad (cat "-----BEGIN TEST-----\n"
+                      "MDEy" pad20 "\nMzQ1" pad20 "\nNjc4" pad20 "\nOWFi" pad20 "\nY2Rl" pad20 "\nZg==" pad20 "\n"
+                      "-----END TEST-----\n"))
+         (lim16 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 16))
+         (lim15 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 15))
+         (f8 (match (pem/pem-decode-one lf-12 "TEST")
+               ((r/Ok blk) (chk (equal (pem/pemblock-bytes blk) raw-short) "pem: lf 12-char line parity" f7))
+               ((r/Err e) (cons (cat "pem: lf 12-char lines failed: " e) f7))))
+         (f9 (match (pem/pem-decode-one-opts lf-pad "TEST" lim16)
+               ((r/Ok blk) (chk (equal (pem/pemblock-bytes blk) "0123456789abcdef") "pem: lf padded exact cap" f8))
+               ((r/Err e) (cons (cat "pem: lf padded exact cap failed: " e) f8))))
+         (f10 (match (pem/pem-decode-one-opts lf-pad "TEST" lim15)
+                ((r/Ok _) (cons "pem: lf padded over cap accepted" f9))
+                ((r/Err _) f9))))
     (match (pem/pem-decode-one legacy "RSA PRIVATE KEY")
-      ((r/Err e) (cons (cat "pem: legacy header parse failed: " e) f7))
+      ((r/Err e) (cons (cat "pem: legacy header parse failed: " e) f10))
       ((r/Ok blk)
-       (->> f7
+       (->> f10
          (chk (fx= (len (pem/pemblock-headers blk)) 2) "pem: legacy header count")
          (chk (equal (pem/pemblock-bytes blk) "payload") "pem: legacy payload"))))))
 

@@ -749,15 +749,16 @@
   ;; Records a furthest-failure expectation label in state when not inside a negative lookahead.
   (def- record-fail ((st !i32-vec) (pos i64) (lbl i64)) -> !i32-vec
     (let ((sup (i32-vec-ref st (st-sup-depth))))
-      (if (or (not (fx= sup 0)) (fx= lbl -1))
+      (if (not (fx= sup 0))
         st
         (let ((fp (i32-vec-ref st (st-far-pos))))
           (cond
             ((fx> pos fp)
-             (let* (((s1 !i32-vec) (i32-vec-set st (st-far-pos) pos))
-                    ((s2 !i32-vec) (i32-vec-set s1 (st-far-len) 1)))
-               (i32-vec-set s2 16 lbl)))
-            ((fx= pos fp)
+             (let (((s1 !i32-vec) (i32-vec-set st (st-far-pos) pos)))
+               (if (fx= lbl -1)
+                 (i32-vec-set s1 (st-far-len) 0)
+                 (i32-vec-set (i32-vec-set s1 (st-far-len) 1) 16 lbl))))
+            ((and (fx= pos fp) (not (fx= lbl -1)))
              (let ((cnt (i32-vec-ref st (st-far-len))))
                (if (fx>= cnt 16) st (record-fail-add st lbl 0 cnt))))
             (t st))))))
@@ -1373,7 +1374,7 @@
                (exps (cond
                        ((and use-fp (fx= fp extra-pos) (fx> (len extra-msg) 0))
                         (cons extra-msg (collect-expected g st 0 cnt nil)))
-                       (use-fp (collect-expected g st 0 cnt nil))
+                       ((and use-fp (fx> cnt 0)) (collect-expected g st 0 cnt nil))
                        ((fx> (len extra-msg) 0) (list extra-msg))
                        (t (list "valid input")))))
           (syn/make-pegerror off (car lc) (cdr lc) exps)))))
