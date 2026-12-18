@@ -8,9 +8,8 @@
     OtelU64 OtelVal OtelAttr OtelEvent OtelLink OtelRawSpan
     OtelScope OtelResource OtelWireMetric OtelWireLog OtelPartialSuccess
     OtelMeter ExplicitHistState ExpHistState
-    otel-parse-traceparent otel-format-traceparent
-    otel-traceparent-to-ctx otel-ctx-to-traceparent otel-ctx-valid-p
-    otel-propagate-tracestate otel-parse-baggage otel-format-baggage
+    otel-parse-traceparent otel-format-traceparent otel-traceparent-to-ctx otel-ctx-to-traceparent
+    otel-ctx-valid-p otel-propagate-tracestate otel-parse-baggage otel-format-baggage
     otel-bundle-parse otel-bundle-format
     otel-sampler-pack-word otel-sampler-eval otel-ratio-threshold-u50
     otel-tail-policy-new otel-tail-buffer-new otel-tail-buffer-admit otel-tail-buffer-evict
@@ -27,7 +26,6 @@
   (import otel.proto_json :as pj)
   (import otel.metrics :as met)
 
-  ;; Re-exported type aliases across the 5 pure Wasm32-safe core modules.
   (type OtelCtxParts ctx/OtelCtxParts)
   (type OtelTraceparent ctx/OtelTraceparent)
   (type OtelPropBundle ctx/OtelPropBundle)
@@ -50,108 +48,78 @@
   (type ExplicitHistState met/ExplicitHistState)
   (type ExpHistState met/ExpHistState)
 
-  ;; Parse a W3C Trace Context Level 1 traceparent header preserving all 8 trace-flags bits.
-  (def otel-parse-traceparent ((hdr str)) -> (res/Result OtelTraceparent str) (ctx/otel-parse-traceparent hdr))
-
-  ;; Format an OtelTraceparent into canonical lowercase W3C traceparent syntax.
+  ;; Re-exported pure W3C Trace Context and Baggage helpers.
+  (def otel-parse-traceparent ((h str)) -> (res/Result OtelTraceparent str) (ctx/otel-parse-traceparent h))
+  ;; Format a validated OtelTraceparent to canonical lowercase W3C syntax.
   (def otel-format-traceparent ((tp OtelTraceparent)) -> str (ctx/otel-format-traceparent tp))
-
-  ;; Parse a W3C traceparent header directly into a 26-byte binary OtelCtx.
-  (def otel-traceparent-to-ctx ((hdr str) (remote bool)) -> (res/Result str str) (ctx/otel-traceparent-to-ctx hdr remote))
-
-  ;; Format a 26-byte binary OtelCtx into a version-00 W3C traceparent header.
+  ;; Parse a W3C traceparent directly into a 26-byte binary OtelCtx.
+  (def otel-traceparent-to-ctx ((h str) (rm bool)) -> (res/Result str str) (ctx/otel-traceparent-to-ctx h rm))
+  ;; Format a 26-byte binary OtelCtx as a version-00 W3C traceparent.
   (def otel-ctx-to-traceparent ((c str)) -> (res/Result str str) (ctx/otel-ctx-to-traceparent c))
-
-  ;; True iff c is a valid 26-byte binary OtelCtx.
+  ;; Validate a 26-byte binary OtelCtx.
   (def otel-ctx-valid-p ((c str)) -> bool (ctx/otel-ctx-valid-p c))
-
   ;; Validate and propagate W3C tracestate with Section 3.3.1.4 truncation.
   (def otel-propagate-tracestate ((s str)) -> (res/Result str str) (ctx/otel-propagate-tracestate s))
-
   ;; Parse a W3C Baggage header (<= 64 members, <= 8192 B).
   (def otel-parse-baggage ((s str)) -> (res/Result (list (pair str str)) str) (ctx/otel-parse-baggage s))
-
-  ;; Format W3C Baggage entries into a validated header string.
+  ;; Format validated W3C Baggage entries into a header string.
   (def otel-format-baggage ((xs (list (pair str str)))) -> (res/Result str str) (ctx/otel-format-baggage xs))
-
-  ;; Parse and normalize a W3C (traceparent, tracestate, baggage) propagation bundle.
-  (def otel-bundle-parse ((tp str) (ts str) (bag str) (remote bool)) -> (res/Result OtelPropBundle str)
-    (ctx/otel-bundle-parse tp ts bag remote))
-
-  ;; Format a normalized OtelPropBundle back into W3C header strings.
+  ;; Parse and normalize a W3C (traceparent, tracestate, baggage) bundle.
+  (def otel-bundle-parse ((tp str) (ts str) (bag str) (rm bool)) -> (res/Result OtelPropBundle str)
+    (ctx/otel-bundle-parse tp ts bag rm))
+  ;; Validate and format a normalized OtelPropBundle into W3C header strings.
   (def otel-bundle-format ((b OtelPropBundle)) -> (res/Result (pair str (pair str str)) str) (ctx/otel-bundle-format b))
 
-  ;; Validate and pack (mode_bits_u32, ratio_ppm_u32) into the single-word 64-bit sampler layout.
-  (def otel-sampler-pack-word ((mode-bits i64) (ratio-ppm i64)) -> (res/Result OtelSamplerWord str)
-    (smp/otel-sampler-pack-word mode-bits ratio-ppm))
-
-  ;; Evaluate a packed OtelSamplerWord against parent context and low trace-id limbs.
-  (def otel-sampler-eval ((w OtelSamplerWord) (has-parent bool) (parent-remote bool)
-                          (parent-flags i64) (tid2 i64) (tid3 i64)) -> SampleOutcome
-    (smp/otel-sampler-eval w has-parent parent-remote parent-flags tid2 tid3))
-
-  ;; Compute the exact overflow-free 50-bit ratio threshold for ppm in [0, 1000000].
+  ;; Pack validated (mode_bits_u32, ratio_ppm_u32) into the single-word 64-bit sampler layout.
+  (def otel-sampler-pack-word ((mb i64) (ppm i64)) -> (res/Result OtelSamplerWord str) (smp/otel-sampler-pack-word mb ppm))
+  ;; Evaluate a packed sampler word against parent context and low trace-id limbs.
+  (def otel-sampler-eval ((w OtelSamplerWord) (hp bool) (pr bool) (pf i64) (t2 i64) (t3 i64)) -> SampleOutcome
+    (smp/otel-sampler-eval w hp pr pf t2 t3))
+  ;; Exact overflow-free 50-bit ratio threshold for ppm in [0, 1000000].
   (def otel-ratio-threshold-u50 ((ppm i64)) -> i64 (smp/otel-ratio-threshold-u50 ppm))
-
-  ;; Construct a validated TailPolicy enforcing all 4 memory and cardinality caps.
+  ;; Construct a validated bounded TailPolicy.
   (def otel-tail-policy-new ((mt i64) (ms i64) (mb i64) (mtb i64) (ml i64) (ke bool) (ks bool))
     -> (res/Result TailPolicy str) (smp/otel-tail-policy-new mt ms mb mtb ml ke ks))
-
   ;; Create an empty TailBuffer governed by pol.
   (def otel-tail-buffer-new ((pol TailPolicy)) -> TailBuffer (smp/otel-tail-buffer-new pol))
-
   ;; Admit one span into a bounded TailBuffer.
-  (def otel-tail-buffer-admit ((buf TailBuffer) (tid str) (sb i64) (dur i64) (err bool) (samp bool))
-    -> (pair TailBuffer bool) (smp/otel-tail-buffer-admit buf tid sb dur err samp))
+  (def otel-tail-buffer-admit ((b TailBuffer) (tid str) (sb i64) (d i64) (e bool) (s bool))
+    -> (pair TailBuffer bool) (smp/otel-tail-buffer-admit b tid sb d e s))
+  ;; Evict a trace from TailBuffer and return its retention decision.
+  (def otel-tail-buffer-evict ((b TailBuffer) (tid str)) -> (pair TailBuffer bool) (smp/otel-tail-buffer-evict b tid))
 
-  ;; Evict a trace from TailBuffer and evaluate its retention decision.
-  (def otel-tail-buffer-evict ((buf TailBuffer) (tid str)) -> (pair TailBuffer bool) (smp/otel-tail-buffer-evict buf tid))
-
-  ;; Normalize arbitrary bytes into valid RFC 3629 UTF-8 (replacing ill-formed bytes with U+FFFD).
+  ;; Normalize arbitrary bytes into valid RFC 3629 UTF-8 (ill-formed bytes -> U+FFFD).
   (def otel-sanitize-utf8 ((s str)) -> str (pw/otel-sanitize-utf8 s))
-
   ;; Strictly decode an OTEL_RAW_V1 binary span record fail-closed.
   (def otel-raw-v1-decode ((raw str)) -> (res/Result OtelRawSpan str) (pw/otel-raw-v1-decode raw))
-
   ;; Encode an OtelRawSpan into OTEL_RAW_V1 binary wire format.
   (def otel-raw-v1-encode ((sp OtelRawSpan)) -> (res/Result str str) (pw/otel-raw-v1-encode sp))
-
   ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest in Protobuf wire format.
-  (def otel-pb-encode-trace-request ((r OtelResource) (sc OtelScope) (spans (vec OtelRawSpan)) (url str)) -> str
-    (pw/otel-pb-encode-trace-request r sc spans url))
-
+  (def otel-pb-encode-trace-request ((r OtelResource) (sc OtelScope) (xs (vec OtelRawSpan)) (u str)) -> str
+    (pw/otel-pb-encode-trace-request r sc xs u))
   ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest in Protobuf wire format.
-  (def otel-pb-encode-metrics-request ((r OtelResource) (sc OtelScope) (ms (vec OtelWireMetric)) (url str)) -> str
-    (pw/otel-pb-encode-metrics-request r sc ms url))
-
+  (def otel-pb-encode-metrics-request ((r OtelResource) (sc OtelScope) (xs (vec OtelWireMetric)) (u str)) -> str
+    (pw/otel-pb-encode-metrics-request r sc xs u))
   ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest in Protobuf wire format.
-  (def otel-pb-encode-logs-request ((r OtelResource) (sc OtelScope) (ls (vec OtelWireLog)) (url str)) -> str
-    (pw/otel-pb-encode-logs-request r sc ls url))
-
+  (def otel-pb-encode-logs-request ((r OtelResource) (sc OtelScope) (xs (vec OtelWireLog)) (u str)) -> str
+    (pw/otel-pb-encode-logs-request r sc xs u))
   ;; Decode an OTLP v1.3.2 PartialSuccess response payload fail-closed.
-  (def otel-pb-decode-partial-success ((body str)) -> (res/Result OtelPartialSuccess str)
-    (pw/otel-pb-decode-partial-success body))
-
+  (def otel-pb-decode-partial-success ((body str)) -> (res/Result OtelPartialSuccess str) (pw/otel-pb-decode-partial-success body))
   ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest in canonical JSON format.
-  (def otel-json-encode-trace-request ((r OtelResource) (sc OtelScope) (spans (vec OtelRawSpan)) (url str)) -> str
-    (pj/otel-json-encode-trace-request r sc spans url))
-
+  (def otel-json-encode-trace-request ((r OtelResource) (sc OtelScope) (xs (vec OtelRawSpan)) (u str)) -> str
+    (pj/otel-json-encode-trace-request r sc xs u))
   ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest in canonical JSON format.
-  (def otel-json-encode-metrics-request ((r OtelResource) (sc OtelScope) (ms (vec OtelWireMetric)) (url str)) -> str
-    (pj/otel-json-encode-metrics-request r sc ms url))
-
+  (def otel-json-encode-metrics-request ((r OtelResource) (sc OtelScope) (xs (vec OtelWireMetric)) (u str)) -> str
+    (pj/otel-json-encode-metrics-request r sc xs u))
   ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest in canonical JSON format.
-  (def otel-json-encode-logs-request ((r OtelResource) (sc OtelScope) (ls (vec OtelWireLog)) (url str)) -> str
-    (pj/otel-json-encode-logs-request r sc ls url))
+  (def otel-json-encode-logs-request ((r OtelResource) (sc OtelScope) (xs (vec OtelWireLog)) (u str)) -> str
+    (pj/otel-json-encode-logs-request r sc xs u))
 
   ;; Create an empty OtelMeter registry.
   (def otel-meter-new () -> OtelMeter (met/otel-meter-new))
-
   ;; Collect all metrics from m for [start-ns, time-ns], resetting Delta series.
-  (def otel-meter-collect ((m OtelMeter) (start-ns OtelU64) (time-ns OtelU64))
-    -> (pair OtelMeter (vec OtelWireMetric)) (met/otel-meter-collect m start-ns time-ns))
-
+  (def otel-meter-collect ((m OtelMeter) (s OtelU64) (t0 OtelU64)) -> (pair OtelMeter (vec OtelWireMetric))
+    (met/otel-meter-collect m s t0))
   ;; Construct an OtelWireLog correlated with a 26-byte OtelCtx.
-  (def otel-log-record-new ((c str) (t0 OtelU64) (obs OtelU64) (sev i64) (stxt str) (body OtelVal)
-                            (attrs (vec OtelAttr))) -> OtelWireLog
-    (met/otel-log-record-new c t0 obs sev stxt body attrs)))
+  (def otel-log-record-new ((c str) (t0 OtelU64) (o OtelU64) (sv i64) (st str) (b OtelVal) (xs (vec OtelAttr))) -> OtelWireLog
+    (met/otel-log-record-new c t0 o sv st b xs)))

@@ -634,18 +634,137 @@ theorem tsTruncate_byte_bound (xs : List KvEntry) :
   · rw [hemp]; decide
   · simp at hok; omega
 
-/-- Baggage validator: `<= 64` members, `<= 8192` bytes, unique keys, no CTL bytes. -/
+/-- W3C Baggage validator (<= 64 members, <= 8192 bytes, non-empty keys, no CTLs; duplicate keys allowed per W3C Baggage). -/
 def baggageValid (xs : List KvEntry) : Bool :=
-  (xs.length ≤ 64) && (entriesWireLen xs ≤ 8192) && noDupKeys xs &&
-  xs.all (fun e => headerNoCtl e.key && headerNoCtl e.val)
+  (xs.length ≤ 64) && (entriesWireLen xs ≤ 8192) &&
+  xs.all (fun e => !e.key.isEmpty && headerNoCtl e.key && headerNoCtl e.val)
 
-theorem baggageValid_bounds (xs : List KvEntry) (h : baggageValid xs = true) :
-    xs.length ≤ 64 ∧ entriesWireLen xs ≤ 8192 ∧ noDupKeys xs = true := by
-  unfold baggageValid at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1.1, h.1.1.2, h.1.2⟩
+/-- Raw byte-level comma splitter preserving empty segments (so trailing `,` yields an empty last segment). -/
+def splitByteAux (sep : Nat) : List Nat → List Nat → List (List Nat)
+  | [], cur => [cur.reverse]
+  | b :: rest, cur =>
+    if b == sep then cur.reverse :: splitByteAux sep rest []
+    else splitByteAux sep rest (b :: cur)
 
-/-! ## 5. Canonical Full-Bundle `(traceparent, tracestate, baggage)` Round-Trip -/
+def splitByte (sep : Nat) (bs : List Nat) : List (List Nat) :=
+  splitByteAux sep bs []
+
+def parseKvBytes (bs : List Nat) : Option KvEntry :=
+  match bs.findIdx? (fun b => b == 61) with
+  | none => none
+  | some idx =>
+    if idx == 0 then none
+    else some ⟨bs.take idx, bs.drop (idx + 1)⟩
+
+def parseKvList : List (List Nat) → Option (List KvEntry)
+  | [] => some []
+  | p :: rest =>
+    match parseKvBytes p, parseKvList rest with
+    | some e, some ys => some (e :: ys)
+    | _, _ => none
+
+/-- Raw byte-level W3C Baggage parser enforcing `<= 8192 B`, zero CTLs, non-empty members (no trailing `,`), and `<= 64` members. -/
+def parseBaggageBytes (bs : List Nat) : Option (List KvEntry) :=
+  if bs.isEmpty then some []
+  else if bs.length > 8192 || !headerNoCtl bs then none
+  else
+    let parts := splitByte 44 bs
+    if parts.length > 64 then none
+    else parseKvList parts
+
+private theorem parseKvList_length (ps : List (List Nat)) (xs : List KvEntry)
+    (h : parseKvList ps = some xs) : xs.length = ps.length := by
+  induction ps generalizing xs with
+  | nil => simp [parseKvList] at h; subst h; rfl
+  | cons p rest ih =>
+    unfold parseKvList at h
+    cases hp : parseKvBytes p with
+    | none => simp [hp] at h
+    | some e =>
+      cases hrest : parseKvList rest with
+      | none => simp [hp, hrest] at h
+      | some ys =>
+        simp only [hp, hrest, Option.some.injEq] at h
+        subst h
+        simp [ih ys hrest]
+
+/-- Non-vacuous byte-level W3C Baggage soundness: any accepted raw byte header satisfies `<= 8192 B`, `<= 64` members, and zero CTLs. -/
+theorem parseBaggageBytes_bounds (bs : List Nat) (xs : List KvEntry)
+    (h : parseBaggageBytes bs = some xs) :
+    bs.length ≤ 8192 ∧ xs.length ≤ 64 ∧ headerNoCtl bs = true := by
+  unfold parseBaggageBytes at h
+  cases hemp : bs.isEmpty
+  · simp only [hemp, Bool.false_eq_true, ↓reduceIte] at h
+    cases hbad : (decide (bs.length > 8192) || !headerNoCtl bs)
+    · simp only [hbad, Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, Bool.not_eq_false'] at hbad
+      by_cases hgt : (splitByte 44 bs).length > 64
+      · simp [hgt] at h
+      · simp only [hgt, ↓reduceIte] at h
+        have hlen := parseKvList_length (splitByte 44 bs) xs h
+        exact ⟨by omega, by omega, hbad.2⟩
+    · simp [hbad] at h
+  · have hnil : bs = [] := List.isEmpty_iff.mp hemp
+    subst hnil
+    simp [List.isEmpty] at h
+    subst h
+    exact ⟨by decide, by decide, rfl⟩
+
+private theorem splitByteAux_ends_empty (sep : Nat) (pfx cur : List Nat) :
+    ∃ init, splitByteAux sep (pfx ++ [sep]) cur = init ++ [[]] := by
+  induction pfx generalizing cur with
+  | nil => exact ⟨[cur.reverse], by simp [splitByteAux]⟩
+  | cons b rest ih =>
+    simp only [List.cons_append, splitByteAux]
+    split
+    · obtain ⟨init, hinit⟩ := ih []
+      exact ⟨cur.reverse :: init, by simp [hinit]⟩
+    · exact ih (b :: cur)
+
+private theorem parseKvList_append_empty (init : List (List Nat)) :
+    parseKvList (init ++ [[]]) = none := by
+  induction init with
+  | nil => rfl
+  | cons p rest ih =>
+    simp only [List.cons_append, parseKvList, ih]
+    cases parseKvBytes p <;> rfl
+
+/-- Raw byte-level W3C Baggage parser rejects any trailing comma (`"a=b,"`). -/
+theorem parseBaggageBytes_rejects_trailing_comma (pfx : List Nat) :
+    parseBaggageBytes (pfx ++ [44]) = none := by
+  unfold parseBaggageBytes
+  have hne : (pfx ++ [44]).isEmpty = false := by simp
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  split
+  · rfl
+  · split
+    · rfl
+    · obtain ⟨init, hinit⟩ := splitByteAux_ends_empty 44 pfx []
+      unfold splitByte
+      rw [hinit]
+      exact parseKvList_append_empty init
+
+/-- Raw byte-level W3C tracestate parser rejects any control byte (CR, LF, NUL, etc.). -/
+def parseTracestateBytes (bs : List Nat) : Option (List KvEntry) :=
+  if bs.isEmpty then some []
+  else if bs.length > 8192 || !headerNoCtl bs then none
+  else
+    let parts := (splitByte 44 bs).filter (fun p => !p.isEmpty)
+    if parts.length > 128 then none
+    else
+      match parseKvList parts with
+      | none => none
+      | some xs => if noDupKeys xs then some xs else none
+
+theorem parseTracestateBytes_rejects_ctl (bs : List Nat) (hctl : headerNoCtl bs = false) :
+    parseTracestateBytes bs = none := by
+  unfold parseTracestateBytes
+  cases hemp : bs.isEmpty
+  · simp [hctl]
+  · have hnil : bs = [] := List.isEmpty_iff.mp hemp
+    subst hnil; simp [headerNoCtl] at hctl
+
+/-! ## 5. Canonical Full-Bundle `(traceparent, tracestate, baggage)` Round-Trip (W3C Section 3.3) -/
 
 structure PropBundle where
   tp : Option Traceparent
@@ -659,6 +778,7 @@ def PropBundle.Normalized (b : PropBundle) : Prop :=
    | some tp => tp.Valid ∧ tp.ver = 0 ∧ b.ts.length ≤ 32 ∧ entriesWireLen b.ts ≤ 512 ∧ noDupKeys b.ts = true) ∧
   baggageValid b.bag = true
 
+/-- Per W3C Trace Context Section 3.3, malformed `tracestate` drops ONLY `tracestate` (`[]`) while preserving valid `traceparent`. -/
 def bundleNormalize (tpHdr : List Nat) (ts : List KvEntry) (bag : List KvEntry) : Option PropBundle :=
   if !baggageValid bag then none
   else if tpHdr.isEmpty then some ⟨none, [], bag⟩
@@ -666,8 +786,8 @@ def bundleNormalize (tpHdr : List Nat) (ts : List KvEntry) (bag : List KvEntry) 
     match parseTraceparent tpHdr with
     | none => none
     | some tp =>
-      if !noDupKeys ts then none
-      else some ⟨some tp, tsTruncate ts, bag⟩
+      let normTs := if noDupKeys ts then tsTruncate ts else []
+      some ⟨some tp, normTs, bag⟩
 
 def bundleProject (b : PropBundle) : List Nat × List KvEntry × List KvEntry :=
   match b.tp with
@@ -735,5 +855,13 @@ theorem bundle_normalized_roundtrip (b : PropBundle) (hn : b.Normalized) :
 theorem bundle_empty_tp_drops_tracestate (ts bag : List KvEntry) (hbag : baggageValid bag = true) :
     bundleNormalize [] ts bag = some ⟨none, [], bag⟩ := by
   simp [bundleNormalize, hbag]
+
+/-- Per W3C Section 3.3, malformed `tracestate` drops ONLY `tracestate` (`[]`) and preserves a valid parent `traceparent`. -/
+theorem bundle_malformed_ts_keeps_valid_tp (tp : Traceparent) (ts bag : List KvEntry)
+    (hv : tp.Valid) (hbadTs : noDupKeys ts = false) (hbag : baggageValid bag = true) :
+    bundleNormalize (formatTraceparent tp) ts bag = some ⟨some tp, [], bag⟩ := by
+  have hfmt_ne : (formatTraceparent tp).isEmpty = false := by simp [formatTraceparent]
+  have hrt := parseTraceparent_formatTraceparent_roundtrip tp hv
+  simp [bundleNormalize, hbag, hfmt_ne, hrt, hbadTs]
 
 end Alien.Otel.ContextProofs
