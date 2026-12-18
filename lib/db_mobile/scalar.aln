@@ -38,41 +38,46 @@
   (def dbm-f64-finite-p ((r f64)) -> bool
     (and (f64= r r) (f64= (f64- r r) 0.0)))
 
-  ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end) using SIMD ASCII skip.
+  ;; Strict RFC 3629 UTF-8 validation directly over validated slice raw[i..end) in strict O(end - i).
+  ;; Fast-paths multibyte bytes directly, uses 4-byte SWAR on short ASCII runs and long-tail slices,
+  ;; and upgrades to SIMD bytes-find-non-ascii when >= 4 ASCII bytes remain and trailing bytes <= remaining slice.
   (def- utf8-range-loop ((raw str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
-      (let ((j (bytes-find-non-ascii raw i)))
-        (if (fx>= j end)
-          t
-          (let ((b0 (at raw j)))
-            (cond
-              ((and (fx>= b0 194) (fx<= b0 223))
-               (if (and (fx< (fx+ j 1) end) (fx= (fxand (at raw (fx+ j 1)) 192) 128))
-                 (utf8-range-loop raw (fx+ j 2) end)
+      (let ((b0 (at raw i)))
+        (cond
+          ((fx< b0 128)
+           (if (and (fx<= (fx+ i 4) end) (fx= (fxand (bytes-u32-at raw i) 2155905152) 0))
+             (if (fx<= (fx- (len raw) end) (fx- end i))
+               (utf8-range-loop raw (bytes-find-non-ascii raw (fx+ i 4)) end)
+               (utf8-range-loop raw (fx+ i 4) end))
+             (utf8-range-loop raw (fx+ i 1) end)))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) end) (fx= (fxand (at raw (fx+ i 1)) 192) 128))
+             (utf8-range-loop raw (fx+ i 2) end)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx< (fx+ i 2) end)
+             (let ((b1 (at raw (fx+ i 1)))
+                   (b2 (at raw (fx+ i 2))))
+               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                        (not (and (fx= b0 224) (fx< b1 160)))
+                        (not (and (fx= b0 237) (fx>= b1 160))))
+                 (utf8-range-loop raw (fx+ i 3) end)
                  nil))
-              ((and (fx>= b0 224) (fx<= b0 239))
-               (if (fx< (fx+ j 2) end)
-                 (let ((b1 (at raw (fx+ j 1)))
-                       (b2 (at raw (fx+ j 2))))
-                   (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
-                            (not (and (fx= b0 224) (fx< b1 160)))
-                            (not (and (fx= b0 237) (fx>= b1 160))))
-                     (utf8-range-loop raw (fx+ j 3) end)
-                     nil))
+             nil))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx< (fx+ i 3) end)
+             (let ((b1 (at raw (fx+ i 1)))
+                   (b2 (at raw (fx+ i 2)))
+                   (b3 (at raw (fx+ i 3))))
+               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                        (not (and (fx= b0 240) (fx< b1 144)))
+                        (not (and (fx= b0 244) (fx>= b1 144))))
+                 (utf8-range-loop raw (fx+ i 4) end)
                  nil))
-              ((and (fx>= b0 240) (fx<= b0 244))
-               (if (fx< (fx+ j 3) end)
-                 (let ((b1 (at raw (fx+ j 1)))
-                       (b2 (at raw (fx+ j 2)))
-                       (b3 (at raw (fx+ j 3))))
-                   (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
-                            (not (and (fx= b0 240) (fx< b1 144)))
-                            (not (and (fx= b0 244) (fx>= b1 144))))
-                     (utf8-range-loop raw (fx+ j 4) end)
-                     nil))
-                 nil))
-              (t nil)))))))
+             nil))
+          (t nil)))))
 
   ;; Strict RFC 3629 UTF-8 validation directly over slice raw[i..end) without allocating a substring.
   (def dbm-utf8-range-p ((raw str) (i i64) (end i64)) -> bool
