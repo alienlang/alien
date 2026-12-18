@@ -819,7 +819,7 @@
 ;; returning raw `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
 (def- xa-be-a64-elf-rt-plan-ext (uses-jit-p refs u-all roots bclo-refs cmod cli-main-p daemon-p)
   (if uses-jit-p
-    (xa-air-rt-full-raw-and-lbl-map-for "aarch64")
+    (xa-air-rt-full-raw-and-lbl-map-for (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)))
     (let* ((extra-roots0 (if cli-main-p roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t)))
            (extra-roots (if (xa-cmod-otel-p cmod)
                           (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") extra-roots0)

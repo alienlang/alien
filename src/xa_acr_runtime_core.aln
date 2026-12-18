@@ -431,7 +431,7 @@
         (ret (if (or (and (!= ns 0) (u>= obj ns) (u< obj hp)) (and (!= os 0) (u>= obj os) (u< obj ob))) 1 0))))
     (routine "rt_acr_tc_clean" ((tc i64)) i64
       (let ((tp ptr (i64->ptr tc)))
-        (impl (otel (if (or (!= (load i64 tp 77352) 0) (!= (load i64 tp 77368) 0)) (ret 0))) (portable (progn)))
+        (impl (otel (if (or (!= (load i64 tp 77352) 0) (!= (load i64 tp 77368) 0) (!= (load i64 tp 77360) 0)) (ret 0))) (portable (progn)))
         (ret
           (if
             (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
