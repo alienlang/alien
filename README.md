@@ -1246,6 +1246,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Cryptography](docs/CRYPTOGRAPHY.md):** FIPS 203/204/205 PQC, TLS 1.3, `SecretSlot`, and `crypto_safe` (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*).
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets, FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Complete auto-updated scorecards, SVGs, and raw JSON links across every pillar.
+- **[Daily Changelog](docs/CHANGELOG.md):** One-page-per-day summaries of features, performance wins, bug fixes, and formal verification milestones since Alien's initial public release (`2026-12-02`).
 - **[Compiler Internals](docs/internals.md)**, **[AIR Spec](docs/AIR.md)**, **[Alien-S](docs/ALIEN-S.md)** & **[Debug Info](docs/DEBUG-INFO.md):** 241-module compiler internals, IR, `-O1`/`-O2` passes, GC, and DWARF 4.
 ---
 
