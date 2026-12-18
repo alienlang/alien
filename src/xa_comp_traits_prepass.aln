@@ -10,7 +10,7 @@
 
 ;; Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
 ;; constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
-(def xa-raw-type-has-param-loop (stk)
+(def- xa-raw-type-has-param-loop (stk)
   (if (null stk)
     nil
     (let* ((x (car stk))
@@ -136,7 +136,7 @@
 
 ;; Explicit-stack scan testing whether any nested expression (e.g. inside `xa-try`) contains a typed
 ;; `lambda` or typed `mv-let` binder without triggering `has_ho` / `has_ho_strong` on untyped `xa-try` thunks.
-(def xa-scan-pre-has-typed-p (stk)
+(def- xa-scan-pre-has-typed-p (stk)
   (if (null stk)
     nil
     (let ((e (car stk))
@@ -177,7 +177,7 @@
 ;; `1` for soft HO, `0` for none; keeps scanning past `2` so nested typed binders still trigger `" ?has_gen"`.
 ;; When `refp` is true (scanning refinement predicates), dead constant branches of `and`/`or`/`if` do not promote HO
 ;; while still scanning for nested typed binders that require annotation stripping.
-(def xa-scan-pre-ho-loop (stk best refp)
+(def- xa-scan-pre-ho-loop (stk best refp)
   (if (null stk)
     best
     (let* ((it (car stk))
@@ -364,7 +364,7 @@
 
 ;; Tail-recursive pre-pass registering `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta`, tracking stdlib/generated defs
 ;; under `--strict-types`, and setting `" ?has_gen"` / `" ?has_let_ann"` / `" ?has_ho"` / `" ?has_ho_strong"`.
-(def xa-scan-pre-metas-loop (forms mod instd genleft strict-p)
+(def- xa-scan-pre-metas-loop (forms mod instd genleft strict-p)
   (if (null forms)
     mod
     (let* ((f0 (car forms))
@@ -675,7 +675,7 @@
          (xa-parse-typed-params-tp (cdr ps) stypes tpset (cons p nacc) (cons 0 tacc) reqacc (cons nil rawacc) hastyp))))))
 
 ;; Stores or clears a function's normalized `(param-types . ret-type)` signature in `xa-cmod`'s gradual type table.
-(def xa-scan-record-fntype (fname ptypes rtype hastyp mod)
+(def- xa-scan-record-fntype (fname ptypes rtype hastyp mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
          (st (if (null tt) nil (car (cdr tt)))))

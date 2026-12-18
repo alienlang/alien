@@ -1460,7 +1460,7 @@
 
 ;; Emit an 8B-aligned immutable static f64 heap box (header 4312 + raw bits) in .data
 ;; and load its tag-5 pointer into reg.
-(def xa-be-x64-emit-static-f64-box (bits reg st)
+(def- xa-be-x64-emit-static-f64-box (bits reg st)
   (let* ((lp (xa-be-x64-new-data-lbl "xbx_df64_" st))
          (lbl (car lp))
          (st1 (cdr lp)))
@@ -1546,6 +1546,52 @@
       (xa-be-x64-emit (list 15 reg lbl))
       (xa-be-x64-emit (list 11 reg 5)))))
 
+;; Non-crypto subset of `xa-air-raw-data-ro-p` eligible for shared `"xbx_dr_<name>"` `.rodata` hoisting (leaves all
+;; crypto, post-quantum, and MAC/node-auth domain-label tables untouched under per-routine `raw` lowering).
+(def- xa-be-x64-rt-noncrypto-ro-p (lbl)
+  (and (xa-air-raw-data-ro-p lbl)
+       (not (xa-set-has lbl " rt_d_aes_rcon rt_d_blake2b_iv rt_d_hmac_consts rt_d_keccak_rc rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic "))))
+
+;; Build a runtime data map for x86-64 lowering, binding non-crypto proven-RO raw tables (`xa-be-x64-rt-noncrypto-ro-p`)
+;; to shared `"xbx_dr_<name>"` symbols emitted once per module instead of duplicating per-routine copies in template records.
+(def xa-be-x64-build-rt-data-map (entries dm)
+  (if (null entries)
+    dm
+    (let* ((d (car entries))
+           (lbl (str (nth 0 d)))
+           (kind (str (nth 1 d)))
+           (payload (nth 2 d)))
+      (xa-be-x64-build-rt-data-map (cdr entries)
+        (put dm lbl
+          (if (and (equal kind "raw") (xa-be-x64-rt-noncrypto-ro-p lbl)
+                   (or (stringp payload) (pairp payload) (vecp payload)))
+            (list "raw-ro-sym" (cat "xbx_dr_" lbl))
+            (list kind payload)))))))
+
+;; Emit each non-crypto proven-RO raw runtime table (`xa-be-x64-rt-noncrypto-ro-p`) in `entries` at most once into
+;; `cmod` under `"xbx_dr_<name>"`, preserving exact alignment and NUL-termination of `xa-be-x64-load-const-reg`.
+(def- xa-be-x64-emit-rt-ro-raw-loop (entries seen cmod)
+  (if (null entries)
+    cmod
+    (let* ((d (car entries))
+           (lbl (str (nth 0 d)))
+           (kind (str (nth 1 d)))
+           (payload (nth 2 d)))
+      (if (and (equal kind "raw") (xa-be-x64-rt-noncrypto-ro-p lbl) (not (has seen lbl)))
+        (let* ((dlbl (cat "xbx_dr_" lbl))
+               (cm1 (cond
+                      ((stringp payload) (xa-be-x64-emit-raw-str-data dlbl payload cmod))
+                      ((or (pairp payload) (vecp payload))
+                       (xa-be-x64-emit-byte-list-data (xa-be-x64-vec-to-list payload)
+                         (xa-cmod-emit-data (list 0 dlbl) (xa-cmod-emit-data (list 50) cmod))))
+                      (t cmod))))
+          (xa-be-x64-emit-rt-ro-raw-loop (cdr entries) (put seen lbl t) cm1))
+        (xa-be-x64-emit-rt-ro-raw-loop (cdr entries) seen cmod)))))
+
+;; Emit all live proven-RO raw runtime tables in `entries` once into `cmod` as shared `.rodata` `"xbx_dr_<name>"` records.
+(def xa-be-x64-emit-rt-ro-raw-data (entries cmod)
+  (if (null entries) cmod (xa-be-x64-emit-rt-ro-raw-loop entries (map) cmod)))
+
 ;; Load constant operand into GPR `reg`, updating `cmod` in `st`
 (def xa-be-x64-load-const-reg (op reg box-int-p data-map st)
   (let ((tag (xa-air-v-op-tag op))
@@ -1603,6 +1649,8 @@
                ((equal kind "leaf-ro")
                 (let ((dlbl payload) (tag (if (eq (car (nth 2 entry)) 'str) 2 5)))
                   (->> st (xa-be-x64-emit (list 15 reg dlbl)) (xa-be-x64-emit (list 11 reg tag)))))
+               ((equal kind "raw-ro-sym")
+                (xa-be-x64-emit (list 15 reg payload) st))
                ((equal kind "string") (xa-be-x64-load-const-reg (list 'imm-str payload) reg box-int-p data-map st))
                ((equal kind "bytes")
                 (if (stringp payload)
@@ -2159,7 +2207,7 @@
 ;; True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
 ;; cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
 ;; the arena scrub plan does not cover the save slots.
-(def xa-be-x64-cold-csp-ok-p (blocks i n)
+(def- xa-be-x64-cold-csp-ok-p (blocks i n)
   (cond
     ((fx>= i n) t)
     ((xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blocks i)) "handler") nil)

@@ -125,7 +125,7 @@
              (list (car live) kept nil nil v1 (list (cdr live))))))))))
 
 ;; Template-only runtime selection for a static x86-64 compile using the default standalone JIT alias set.
-(def xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep compact-p)
+(def- xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep compact-p)
   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p
     (if compact-p (xa-air-rt-standalone-jit-alts) nil) t))
 
@@ -212,7 +212,7 @@
   (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 mt-opts nil))
 
 ;; Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
-(def xa-air-m4b-stage1-user-mt-opts (forms caps-str shk pure o2 mt-opts preempt-p) (!jit !io !try)
+(def- xa-air-m4b-stage1-user-mt-opts (forms caps-str shk pure o2 mt-opts preempt-p) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-fpc forms caps-str shk pure o2 mt-opts preempt-p nil))
 
 ;; `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
@@ -627,7 +627,7 @@
          (rt-fn-lbl-map (nth 3 rt-fast))
          (m0a (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                 :symord nil :strord nil :bigord nil :quos nil :data nil))
-         (m0 (xa-air-preintern-data-loop rt-data m0a))
+         (m0 (xa-be-x64-emit-rt-ro-raw-data rt-data (xa-air-preintern-data-loop rt-data m0a)))
          (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
          (starts (xa-comp-rt-tmpl-starts rt-rforms tmpl m0 nil))
          (res (if (not (null starts))
@@ -635,7 +635,7 @@
                 (let* ((full-forms (xa-air-rt-full-merged-forms-lazy))
                        (sigs (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)))
                        (full-lbl-map (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))))
-                       (rt-dm (xa-be-x64-build-data-map-loop rt-data (map)))
+                       (rt-dm (xa-be-x64-build-rt-data-map rt-data (map)))
                        (target (xa-air-ra-target-x64)))
                   (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms rt-rforms nil) "x86-64" sigs nil full-lbl-map rt-dm m0
                     (xa-stream-new 0 nil) nil target nil tmpl))))
@@ -1317,7 +1317,7 @@
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 ;; (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
-(def xa-air-m4b-o2-inline-single-pass (cmod plan0 chk) (!fs-ro !try)
+(def- xa-air-m4b-o2-inline-single-pass (cmod plan0 chk) (!fs-ro !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (pk (xa-air-m4b-o2-inline-pick cmod plan0 top-fn))
          (final-cmod (nth 0 pk))

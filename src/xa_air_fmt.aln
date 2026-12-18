@@ -309,7 +309,7 @@
     (cons (reverse rev-xs) clauses)))
 
 ;; Parses trailing instruction/terminator clauses into (facts src attrs), enforcing uniqueness and domains.
-(def xa-air-parse-clauses-loop (xs facts src attrs)
+(def- xa-air-parse-clauses-loop (xs facts src attrs)
   (if (null xs)
     (xa-air-ok (list facts src (reverse attrs)))
     (let ((cl (car xs)))
@@ -972,7 +972,7 @@
         nil))))
 
 ;; Parses a function's (attrs ...) clause, folding effects/caps bitmasks and preserving extra attributes.
-(def xa-air-parse-fn-attrs-loop (xs effs caps attrs)
+(def- xa-air-parse-fn-attrs-loop (xs effs caps attrs)
   (if (null xs)
     (xa-air-ok (list effs caps (reverse attrs)))
     (let ((x (car xs)))

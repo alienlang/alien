@@ -2883,10 +2883,10 @@
     (t (xa-air-opt-lv-w8-ops-p (cdr wl)))))
 
 ;; True when pair record `p` is a `'noov` or `'noov2` runtime same-vector non-overlap guard.
-(def xa-air-opt-lv-noov-p (p) (and (pairp p) (or (eq (car p) 'noov) (eq (car p) 'noov2))))
+(def- xa-air-opt-lv-noov-p (p) (and (pairp p) (or (eq (car p) 'noov) (eq (car p) 'noov2))))
 
 ;; Extract `'noov`/`'noov2` runtime non-overlap guards from pair list `ps` in original order.
-(def xa-air-opt-lv-noov-only (ps acc)
+(def- xa-air-opt-lv-noov-only (ps acc)
   (cond ((null ps) (reverse acc))
         ((xa-air-opt-lv-noov-p (car ps)) (xa-air-opt-lv-noov-only (cdr ps) (cons (car ps) acc)))
         (t (xa-air-opt-lv-noov-only (cdr ps) acc))))

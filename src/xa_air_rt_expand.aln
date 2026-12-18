@@ -343,7 +343,7 @@
 
 ;; Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
 ;; slice/field loads yield loaded data, so neither their slice nor their index symbols count.
-(def xa-air-rt-s-flow-syms (stk acc)
+(def- xa-air-rt-s-flow-syms (stk acc)
   (cond
     ((null stk) acc)
     ((symbolp (car stk))
@@ -418,7 +418,7 @@
 ;; One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
 ;; relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
 ;; relevant one, plus counters of constant-bound loops eligible for unrolling. Returns (changed . rel).
-(def xa-air-rt-s-rel-pass (stk rel changed)
+(def- xa-air-rt-s-rel-pass (stk rel changed)
   (if (null stk)
     (cons changed rel)
     (let ((f (car stk)))
@@ -801,7 +801,7 @@
          (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs1 x (car l) (cdr l)) (car l) x (- 0 (cdr l)))))))
 
 ;; Selects residual guards. A proven minimum length permits one unsigned index comparison for wide accesses.
-(def xa-air-rt-s-check-mode (idx sl w env fs)
+(def- xa-air-rt-s-check-mode (idx sl w env fs)
   (let* ((l (xa-air-rt-s-lin idx env fs))
          (n (symbol-to-string (nth 1 sl)))
          (lo (xa-air-rt-s-nonneg-p fs l))
@@ -864,7 +864,7 @@
       (xa-air-rt-s-bool-args (cdr xs) pol env (xa-air-rt-s-cond-facts (car xs) pol env fs) (cons e acc)))))
 
 ;; Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
-(def xa-air-rt-s-expr-type (x env fs)
+(def- xa-air-rt-s-expr-type (x env fs)
   (cond
     ((and (numberp x) (not (f64p x)))
      (if (or (< x -9223372036854775808) (> x 9223372036854775807))
@@ -2699,7 +2699,7 @@
 ;; Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
 ;; `(if (lens-test lens) slow (if (>= bound K) (let ((inv (- bound K))) (while 1 body... (if (> v inv) (break))))))`
 ;; whenever `v` is proven 0 on entry, `1 <= K <= 4096`, `bound` is invariant and non-wrapping for `bound - K`, and `body` has no `continue`.
-(def xa-air-rt-s-try-invert-versioned (lens slow-hoisted fast-stmt fs depth assigned)
+(def- xa-air-rt-s-try-invert-versioned (lens slow-hoisted fast-stmt fs depth assigned)
   (if (or (null lens) (not (pairp fast-stmt)) (not (eq (car fast-stmt) 'while)))
     nil
     (let ((cond-e (nth 1 fast-stmt))

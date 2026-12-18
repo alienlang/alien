@@ -1180,7 +1180,10 @@
             (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_fix_mask_callee" 0 1) "kd-fix-word-untagged-mask-sound")
             (xa-air-opt-licm-st-check (xa-air-opt-kd-st-div-ok m "kd_fix_nil_callee" 0 1) "kd-fix-word-tag0-nil-sound")
             (xa-air-opt-licm-st-check
-              (and m (xa-air-opt-licm-st-find-fn m "kd_mod_loop") (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.umulh") 1)
+              (and m (xa-air-opt-licm-st-find-fn m "kd_mod_loop")
+                   (or (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.umulh") 1)
+                       (and (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.mul") 1)
+                            (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.shr") 1)))
                    (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.mulh") 0) (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.sdiv") 0))
               "kd-mod-local-seed-umulh")
             (xa-air-opt-licm-st-check (xa-air-opt-kd-st-hoist-sub64-ok) "kd-hoist-sub64-width-sound"))
@@ -1480,8 +1483,12 @@
               (and (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_var" "l.urem") 1) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_var" "l.srem") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_var" "l.sar") 0))
               "kr-rem-var-urem-floor-fix-folded")
             (xa-air-opt-licm-st-check
-              (and (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.umulh") 1) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.srem") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.urem") 0)
-                   (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.mulh") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.sar") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.shr") 0))
+              (and (or (and (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.umulh") 1)
+                            (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.shr") 0))
+                       (and (fx>= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.mul") 2)
+                            (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.shr") 1)))
+                   (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.srem") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.urem") 0)
+                   (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.mulh") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_rem_const" "l.sar") 0))
               "kr-rem-const-bounded-magic")
             (xa-air-opt-licm-st-check
               (and (fx= (xa-air-opt-kd-rem-st-n m "kr_div_wide" "l.umulh") 1) (fx= (xa-air-opt-kd-rem-st-n m "kr_div_wide" "l.sdiv") 0) (fx= (xa-air-opt-kd-rem-st-n m "kr_div_wide" "l.udiv") 0)

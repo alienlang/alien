@@ -969,6 +969,39 @@
       (progn (print (cat "PASS: xa-be-x64-tsc-selftest " out)) t)
       (progn (print (cat "FAIL: xa-be-x64-tsc-selftest (rc=" (str (at r 0)) "): " out)) nil))))
 
+;; Repeat instruction `ins` `n` times onto `acc` for compact synthetic IR test construction.
+(def- rep-inst (ins n acc)
+  (if (fx<= n 0) acc (rep-inst ins (fx- n 1) (cons ins acc))))
+
+;; Regression probes for 2-pass rel8 relaxation with `align64` (`op 267`) + explicit `jcc-s (+127)` and
+;; `xa-md-intern-local-lbls` fail-closed guards on RIP-relative store (`op 17`) and quad-label (`op 47`).
+(def check-relax2p-and-md-intern (comp) (!io !exec)
+  (let* ((ir-h1 (append (list '(0 "f") '(5 "e" ".L2") '(5 "ne" ".L1") '(0 ".L1"))
+                  (rep-inst '(1 0 1) 40
+                    (append (list '(21) '(21) '(0 ".L2"))
+                      (rep-inst '(1 0 1) 20
+                        (append (list '(21) '(6 "e" ".L3"))
+                          (rep-inst '(1 0 1) 22 (list '(21) '(21) '(267) '(0 ".L3") '(21)))))))))
+         (r-h1 (sh/exec-cmd (list comp "--call" "xa-stream-add-fn-ir-norm"
+                                  "--args" (cat "(" (str ir-h1) " 0 0 () () nil)")) ""))
+         (r-l17 (sh/exec-cmd (list comp "--call" "xa-md-intern-local-lbls"
+                                   "--args" "(((0 \"rt_m\") (0 \"L_x\") (17 \"L_x\" 0) (21)) \"rt_m\")") ""))
+         (r-l47 (sh/exec-cmd (list comp "--call" "xa-md-intern-local-lbls"
+                                   "--args" "(((0 \"rt_m\") (0 \"L_x\") (47 \"L_x\") (21)) \"rt_m\")") ""))
+         (e17 (cat (at r-l17 1) (at r-l17 2)))
+         (e47 (cat (at r-l47 1) (at r-l47 2))))
+    (cond
+      ((not (fx= (at r-h1 0) 0))
+       (print (cat "FAIL: relax2p align64+jcc-s(+127) probe failed: " (at r-h1 1) (at r-h1 2)))
+       nil)
+      ((or (fx= (at r-l17 0) 0) (not (s/contains e17 "RIP-relative/quad ref to internal label L_x")))
+       (print (cat "FAIL: md-intern op17 fail-closed probe: rc=" (str (at r-l17 0)) " out=" e17))
+       nil)
+      ((or (fx= (at r-l47 0) 0) (not (s/contains e47 "RIP-relative/quad ref to internal label L_x")))
+       (print (cat "FAIL: md-intern op47 fail-closed probe: rc=" (str (at r-l47 0)) " out=" e47))
+       nil)
+      (t t))))
+
 ;; Run the complete AIR M2 selftest suite inside work-dir w, returning exit code 0 or 1.
 (def run-m2-in-dir (w comp st-comp alien eval-bin) (!io !fs !exec)
   (if (or (s/contains w "\"") (s/contains w "\\"))
@@ -985,6 +1018,7 @@
            1))
         ((not (check-x64-tsc st-comp)) 1)
         ((not (check-tc-r15-probe-enc comp)) 1)
+        ((not (check-relax2p-and-md-intern comp)) 1)
         ((not (check-emit-air w comp alien eval-bin)) 1)
         ((not (check-emit-air-map-keys w comp alien eval-bin)) 1)
         ((not (check-emit-air-r17-regress w comp alien eval-bin)) 1)

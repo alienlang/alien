@@ -302,7 +302,7 @@
 
 ;; Verifies an external call-site argument builds a freshly owned list spine (`nil`, `list`, or nested
 ;; `cons` ending in fresh spine).
-(def xa-o2-fresh-spine-p (expr shad mod)
+(def- xa-o2-fresh-spine-p (expr shad mod)
   (cond
     ((null expr) t)
     ((symbolp expr) (and (equal (str expr) "nil") (null (xa-sb-has-p "nil" shad))))
@@ -843,7 +843,7 @@
 ;;; --- FBIP HAMT Map Linear-Ownership Analysis ---
 
 ;; Verifies an external call-site argument allocates a fresh empty map (`make-map` or `map`).
-(def xa-o2-fresh-map-p (expr shad mod)
+(def- xa-o2-fresh-map-p (expr shad mod)
   (let ((uexpr
           (if (and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "__xa_uniq") (pairp (cdr (cdr expr))))
             (nth 2 expr)
@@ -1024,7 +1024,7 @@
 ;; Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
 ;; FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
 ;; mention the map, or nil.
-(def xa-o2-mlin-self-arg-k (ak active shad funs) (xa-o2-join-arg-walk (list (cons ak shad)) 'm active funs nil nil))
+(def- xa-o2-mlin-self-arg-k (ak active shad funs) (xa-o2-join-arg-walk (list (cons ak shad)) 'm active funs nil nil))
 
 ;; Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
 ;; `map-put` self-TCO.
@@ -1303,7 +1303,7 @@
 
 ;; Explicit-stack FBIP `rlin` verifier proving an accumulator is only extended via `cons`, never escapes,
 ;; and ends in tail `reverse`.
-(def xa-o2-rlin-loop (stk fname arity k has-rev)
+(def- xa-o2-rlin-loop (stk fname arity k has-rev)
   (if (null stk)
     has-rev
     (let* ((it (car stk))
@@ -1467,7 +1467,7 @@
 
 ;; Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
 ;; (xa-o2-join-arg-walk).
-(def xa-o2-rlin-self-pass-p (arg pn shad)
+(def- xa-o2-rlin-self-pass-p (arg pn shad)
   (not (null (xa-o2-join-arg-walk (list (cons arg shad)) 'r pn 'none nil nil))))
 
 ;; Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the

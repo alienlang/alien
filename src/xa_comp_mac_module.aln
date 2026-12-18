@@ -160,7 +160,7 @@
          (cons (if (symbolp (car ts)) (xa-mod-rw-sym (car ts) nil nil env) (car ts)) acc)))))
 
 ;; Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
-(def xa-mod-rw-hdr-tcon (p env)
+(def- xa-mod-rw-hdr-tcon (p env)
   (if (and (pairp p) (xa-asm-proper-list-p p) (symbolp (car p)) (pairp (cdr p)))
     (cons (car p) (xa-mod-rw-hdr-tnames (cdr p) env nil))
     p))
@@ -368,7 +368,7 @@
 ;; scope, so `:super (Eq a)` written inside `(module m ...)` becomes `:super (m/Eq a)` and `:super (m1/Eq a)`
 ;; keeps the one canonical identity of the imported trait; `((Eq a) (Show a))` resolves each entry. Neither the
 ;; `:super` keyword nor any entry of its spec is ever qualified as a trait method.
-(def xa-mod-rw-trait-methods (ms curmod tpset env tdisp acc)
+(def- xa-mod-rw-trait-methods (ms curmod tpset env tdisp acc)
   (cond
     ((null (pairp ms)) (reverse acc))
     ((and (xa-tr-super-kw-p (car ms)) (pairp (cdr ms)))
@@ -439,7 +439,7 @@
       (cons (car d) (cons nm (cons (nth 0 pr) nrest))))))
 
 ;; Qualifies every method of one impl block.
-(def xa-mod-rw-impl-methods (ds curmod env tdisp acc)
+(def- xa-mod-rw-impl-methods (ds curmod env tdisp acc)
   (if (null (pairp ds))
     (reverse acc)
     (xa-mod-rw-impl-methods (cdr ds) curmod env tdisp
@@ -470,7 +470,7 @@
 ;; declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
 ;; and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
 ;; impl across the whole program wherever either side was declared.
-(def xa-mod-rw-cimpl-form (f env)
+(def- xa-mod-rw-cimpl-form (f env)
   (let* ((curmod (nth 0 env))
          (hdr (if (pairp (cdr f)) (nth 1 f) nil))
          (_sh (if (and (xa-asm-proper-list-p f) (pairp hdr) (xa-asm-proper-list-p hdr) (symbolp (car hdr))
@@ -488,7 +488,7 @@
 ;; put in scope first, so they stay unqualified in the target type and in every method signature, while each
 ;; constraint trait, the header trait and the target constructor resolve exactly as in a concrete impl. Before
 ;; Wave-T11 this form fell into the concrete shape check and failed any program that declared a module.
-(def xa-mod-rw-pimpl-form (f env)
+(def- xa-mod-rw-pimpl-form (f env)
   (let* ((curmod (nth 0 env))
          (tpsraw (nth 1 f))
          (hdr (nth 2 f))
@@ -1106,7 +1106,7 @@
       (xa-mod-push-param-preds (cdr ps) ns))))
 
 ;; Pushes `case`/`match`/`recv-match` clause bodies onto a validation stack while skipping keys/patterns.
-(def xa-mod-push-clause-bodies (cls stk)
+(def- xa-mod-push-clause-bodies (cls stk)
   (if (null cls)
     stk
     (let* ((cl (car cls))
@@ -2223,7 +2223,7 @@
     (xa-ta-rw-expr-eval (car xs) submap sdmap tamap tlim (cons (list 0 nil (cdr xs)) kstk))))
 
 ;; Explicit-stack helper expanding alias types inside `case`/`match`/`recv-match` clause bodies while keeping keys/patterns intact.
-(def xa-ta-rw-expr-clauses (cls isrecv submap sdmap tamap tlim kstk)
+(def- xa-ta-rw-expr-clauses (cls isrecv submap sdmap tamap tlim kstk)
   (if (null cls)
     (xa-ta-rw-expr-cont nil submap sdmap tamap tlim kstk)
     (let ((cl0 (car cls)))
@@ -2574,7 +2574,7 @@
 
 ;; Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
 ;; after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
-(def xa-expand-type-aliases-lim (forms ifm nodelim) (xa-ta-expand-lim-d (xa-ref-desugar-if forms ifm) ifm nodelim))
+(def- xa-expand-type-aliases-lim (forms ifm nodelim) (xa-ta-expand-lim-d (xa-ref-desugar-if forms ifm) ifm nodelim))
 
 ;; Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
 (def- xa-ta-expand-lim-d (forms ifm nodelim)

@@ -391,7 +391,7 @@
     acc))
 
 ;; Emit the three-instruction poll, preserving the signed <= 0 slow-path check.
-(def xa-acr-x64-poll-ir ()
+(def- xa-acr-x64-poll-ir ()
   (reverse
     (xa-asm nil
       (label "rt_acr_poll")

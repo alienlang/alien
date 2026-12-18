@@ -2124,7 +2124,7 @@
 
 ;; Iterates over all basic blocks to verify blkidx consistency, block params, instructions, and terminators.
 ;; `allow-leaf-bail-p` is carried unchanged into every terminator check (xa-air-v-check-trap-term).
-(def xa-air-v-check-blks-struct (blocks b nb blkidx valtbl data-map fn-map fn-rets seen-defs fmask fn-name priv-p allow-leaf-bail-p errs)
+(def- xa-air-v-check-blks-struct (blocks b nb blkidx valtbl data-map fn-map fn-rets seen-defs fmask fn-name priv-p allow-leaf-bail-p errs)
   (if (fx>= b nb)
     (list seen-defs errs fmask)
     (let* ((blk (xa-air-v-blk-at blocks b))

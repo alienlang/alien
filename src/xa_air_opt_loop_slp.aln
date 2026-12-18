@@ -1635,7 +1635,7 @@
                  (vec-ref ms2 1) nil)))))))
 
 ;; SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump.
-(def xa-air-opt-lv-u-sink (insts jargs)
+(def- xa-air-opt-lv-u-sink (insts jargs)
   (let ((lat (xa-air-opt-lv-u-sink-scan (reverse insts) (xa-air-opt-licm-add-uses jargs (map)) (map) (map))))
     (if (fx= (map-len lat) 0) insts
       (append (xa-air-opt-lv-u-sink-pick insts lat nil nil) (xa-air-opt-lv-u-sink-pick insts lat t nil)))))
@@ -1865,7 +1865,7 @@
     nil))
 
 ;; True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op.
-(def xa-air-opt-lv-w4-ety-p (ety gs)
+(def- xa-air-opt-lv-w4-ety-p (ety gs)
   (cond
     ((equal ety "f64") t)
     ((equal ety "i64") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.sub" "v.and" "v.xor" "v.or") (map)))

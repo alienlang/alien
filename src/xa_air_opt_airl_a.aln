@@ -378,7 +378,7 @@
 
 ;; Strength-reduces unsigned l.udiv/l.urem by constant d>1 into shift/mask (pow2) or Granlund-Montgomery
 ;; l.umulh multiply-shift sequences (with a - q*d subtraction for remainder).
-(def xa-air-opt-l-emit-udivrem-sr (is-rem dsts a0 d facts src attrs valtbl tmp-id acc)
+(def- xa-air-opt-l-emit-udivrem-sr (is-rem dsts a0 d facts src attrs valtbl tmp-id acc)
   (let ((p2k (xa-air-opt-u64-pow2-exp d)))
     (if (fx>= p2k 1)
       (let ((nins (if is-rem
@@ -2856,7 +2856,7 @@
       (xa-air-opt-lv-fmm-fold512 (cdr items) (cdr evars) vty256 (cdr cb) fx (cons (car cb) acc)))))
 
 ;; Split each 256-bit YMM accumulator in `ys` into `(lo128 . hi128)` before `v.zeroupper`.
-(def xa-air-opt-lv-fmm-split256 (ys vty128 ms fx acc)
+(def- xa-air-opt-lv-fmm-split256 (ys vty128 ms fx acc)
   (if (null ys) (cons (reverse acc) ms)
     (let* ((lo (xa-air-opt-loop-emit ms "lv_l2" vty128 "v.extract" (list (xa-air-top vty128) (car ys) '(imm-i 0)) fx))
            (hi (xa-air-opt-loop-emit (cdr lo) "lv_h2" vty128 "v.extract" (list (xa-air-top vty128) (car ys) '(imm-i 1)) fx)))
@@ -2926,7 +2926,7 @@
     (list (nth 0 a8) (append (nth 1 a8) (nth 1 a4)) (list (nth 2 a8) (nth 2 a4)) (nth 3 a8))))
 
 ;; Find offset `d` in `0..step-w-1` where accumulator `pn`'s latch `la` matches `xa-air-opt-lv-fr-upd-a`: `(d . upd)` or nil.
-(def xa-air-opt-lv-fr-find-slot (la pn (d i64) (step-w i64) lp iv fx)
+(def- xa-air-opt-lv-fr-find-slot (la pn (d i64) (step-w i64) lp iv fx)
   (if (fx>= d step-w) nil
     (let ((u (xa-air-opt-lv-fr-upd-a la pn d lp iv fx)))
       (if (not (null u)) (cons d u) (xa-air-opt-lv-fr-find-slot la pn (fx+ d 1) step-w lp iv fx)))))

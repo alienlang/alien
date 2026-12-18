@@ -635,7 +635,7 @@
 
 ;; Check whether an uncounted leaf IR list uses `rbp` (5) or `rsp` (4) ONLY in canonical frame setup/teardown
 ;; and the entry stack guard `(22 4 11)`.
-(def xa-be-x64-rcs-can-strip-frame-p (xs seen-pro)
+(def- xa-be-x64-rcs-can-strip-frame-p (xs seen-pro)
   (if (null xs)
     seen-pro
     (let* ((ins (car xs))
@@ -1314,7 +1314,7 @@
 
 ;; Materialize hoisted prefix `sw-br`/`sw-trap` entries into frameless `.Lsw_` exit stubs and deduplicated `.Lswp_`
 ;; prologue bridges (outlining eligible single-value 1-call fast-return split continuations into `.Lswm_` mini-frames).
-(def xa-be-x64-sw-rewrite-pfx (xs pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod pfx-acc stubs-acc)
+(def- xa-be-x64-sw-rewrite-pfx (xs pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod pfx-acc stubs-acc)
   (if (null xs)
     (list (reverse pfx-acc) (reverse stubs-acc) inj-m cmod)
     (let ((ins (car xs)))
@@ -2137,7 +2137,7 @@
                  t (fxor cur-m (car d)) (fxor cur-y (cdr d)) chg)))))))))
 
 ;; Iterate the forward must-def/may-def pass on `hot-body` to fixpoint (bounded by `fuel`); returns `(list hc-r hc-m hc-y)` or nil.
-(def xa-be-x64-ccw-def-fix (hot-body cs-offs cs-all-m cold-lbls hot-lbls reach-m must-m may-m hc-r hc-m hc-y fuel)
+(def- xa-be-x64-ccw-def-fix (hot-body cs-offs cs-all-m cold-lbls hot-lbls reach-m must-m may-m hc-r hc-m hc-y fuel)
   (if (fx<= fuel 0)
     nil
     (let ((r (xa-be-x64-ccw-def-pass hot-body cs-offs cs-all-m cold-lbls hot-lbls

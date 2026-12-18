@@ -2139,7 +2139,7 @@
 ;; Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
 ;; `bok0`/`bfail` are nil for a standalone guard (own success block, trap on failure) and name the chain's
 ;; blocks when this is one member of a `(or ...)` union guard.
-(def xa-air-l-emit-tup-retguard (v n bok0 bfail st)
+(def- xa-air-l-emit-tup-retguard (v n bok0 bfail st)
   (let* ((bl (xa-air-l-fresh-blk "tgl_" st))
          (okr (xa-air-l-guard-ok-blk "tgok_" bok0 (cdr bl)))
          (trr (xa-air-l-guard-ok-blk "tgtr_" bfail (cdr okr)))
@@ -2303,7 +2303,7 @@
 ;; Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
 ;; field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
 ;; guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
-(def xa-air-l-emit-rec-retguard (v pname bok0 bfail st)
+(def- xa-air-l-emit-rec-retguard (v pname bok0 bfail st)
   (let* ((okr (xa-air-l-guard-ok-blk "rcok_" bok0 st))
          (trr (xa-air-l-guard-ok-blk "rctr_" bfail (cdr okr)))
          (bok (car okr))
@@ -2341,7 +2341,7 @@
 
 ;; True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 ;; `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
-(def xa-air-l-gk-head-p (h)
+(def- xa-air-l-gk-head-p (h)
   (or (eq h 'or) (eq h 'opt) (eq h 'pvec) (eq h 'tup) (eq h 'adt) (eq h 'tvec) (eq h 'symlit) (eq h 'rec)
       (eq h 'struct) (eq h 'raw-f64-struct) (eq h 'raw-i64-struct)))
 
@@ -2450,7 +2450,7 @@
         (cons v)))))
 
 ;; Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
-(def xa-air-l-emit-one-retguard (v gk st)
+(def- xa-air-l-emit-one-retguard (v gk st)
   (if (and (pairp gk) (eq (car gk) 'opt))
     (let* ((knil (xa-air-l-emit1 "ogn" "b1" "h.null?" (list (list 'var v)) st))
            (bchk (xa-air-l-fresh-blk "ogc_" (cdr knil)))
