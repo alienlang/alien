@@ -1077,7 +1077,7 @@
                               (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) td1
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
-                  (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil))
+                  (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-obj-a64-otel-fork-wrap pfx otel-p (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil)))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
                   (code-all (xa-obj-flatten-irs-rev
                               (list entry-ir exp-ir cb-ir tramp-ir
@@ -1103,7 +1103,7 @@
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p1
                            (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
-                             (if otel-p (cons "alien_otel_after_fork" g0) g0))
+                             (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
