@@ -9,15 +9,15 @@
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien (-O2)</text>
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.00x</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="96.0" width="69.6" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="96.0" width="69.5" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#94a3b8">C Codecs (jpeg/png/webp)</text>
   <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.43x</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="134.0" width="99.7" height="11.0" rx="4" fill="#c084fc"/>
+  <rect x="16.0" y="134.0" width="99.5" height="11.0" rx="4" fill="#c084fc"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">C (-O3) · 143 suites</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.50x</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.51x</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="172.0" width="104.7" height="11.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="172.0" width="104.6" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust (-O) · 125 suites</text>
   <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.58x</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
@@ -25,16 +25,16 @@
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">OpenSSL 3.5 · 27 ops</text>
   <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.56x</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="248.0" width="108.7" height="11.0" rx="4" fill="#fb7185"/>
+  <rect x="16.0" y="248.0" width="108.5" height="11.0" rx="4" fill="#fb7185"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go (1.27) · 141 suites</text>
   <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.49x</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="286.0" width="173.4" height="11.0" rx="4" fill="#38bdf8"/>
+  <rect x="16.0" y="286.0" width="173.1" height="11.0" rx="4" fill="#38bdf8"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js (V8) · 139 suites</text>
-  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">5.08x</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">5.09x</text>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#4ade80"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
   <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Best C/Rust/Go: 1.42x · JUCE/ICU: 1.7-2.4x</text>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Python/NumPy/SciPy: 24.2x (144 suites)</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Python/NumPy/SciPy: 24.3x (144 suites)</text>
 </svg>
