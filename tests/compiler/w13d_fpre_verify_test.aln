@@ -991,13 +991,21 @@
 (def- read-i32 ((s str) (p i64)) -> i64
   (let ((u (bytes-u32-at s p))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
+;; True when the 3 bytes before `p` form a REX.W RIP-relative lea/mov/cmp (`[48|4c] [8d|8b|89|3b|39] modrm(0,*,5)`).
+(def- rip-rel32-at-p ((elf str) (p i64)) -> bool
+  (and (fx>= p 3)
+       (fx= (fxand (at elf (fx- p 1)) 199) 5)
+       (let ((b2 (at elf (fx- p 2))) (b3 (at elf (fx- p 3))))
+         (and (or (fx= b3 72) (fx= b3 76))
+              (or (fx= b2 141) (fx= b2 139) (fx= b2 137) (fx= b2 59) (fx= b2 57))))))
+
 ;; Shift every RIP-relative rel32 inside `[p, end - 3)` targeting `old-va` by `delta`; return `(elf2 . hit)`.
 (def- shift-item-rel32 ((elf str) (p i64) (end i64) (old-va i64) (delta i64) (hit bool)) -> (pair str bool)
   (if (fx> (fx+ p 4) end)
     (cons elf hit)
     (let* ((rel (read-i32 elf p))
            (va (fx+ (fx+ 4194304 (fx+ p 4)) rel)))
-      (if (fx= va old-va)
+      (if (and (fx= va old-va) (rip-rel32-at-p elf p))
         (shift-item-rel32 (patch elf p (bytes-u32 (fxand (fx+ rel delta) 4294967295)))
           (fx+ p 4) end old-va delta t)
         (shift-item-rel32 elf (fx+ p 1) end old-va delta hit)))))

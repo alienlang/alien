@@ -2160,7 +2160,7 @@
          ((or (and (fx= op 2) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (fx= op 4) (fx= (nth 1 ins) r))
               (and (fx= op 1) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
-              (and (fx= op 14) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
+              (and (or (fx= op 14) (fx= op 288)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 135) (fx= op 261)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148))
                    (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
@@ -2264,17 +2264,30 @@
 
 ;; Standalone R2 post-liveness micro-peephole loop; tracks `chg` so `xa-be-x64-pp-r2-pass` preserves pointer identity when unchanged.
 (def- xa-be-x64-pp-r2-loop-ex3 (xs lt-m ref-m st32-m lpos-m (cur-i i64) single-ret-p acc chg)
-  (if (null xs) (cons (if chg (reverse acc) nil) chg)
-    (let* ((ins (car xs)) (r1 (cdr xs))
+  (if (null xs)
+    (cons (if chg (reverse acc) nil) chg)
+    (let* ((ins (car xs))
+           (r1 (cdr xs))
            (dead-sc (and (fx= (car ins) 140) (pairp r1) (fx= (car (car r1)) 141) (fx= (nth 2 ins) (nth 1 (car r1)))
                          (xa-be-x64-pp-r2-dead-sr-p (nth 2 ins) (cdr r1) lt-m single-ret-p 40))))
       (if dead-sc
         (xa-be-x64-pp-r2-loop-ex3 (cdr r1) lt-m ref-m st32-m lpos-m (fx+ cur-i 2) single-ret-p acc t)
         (let ((m (xa-be-x64-pp-try-r2-ex3 ins r1 lt-m ref-m st32-m lpos-m cur-i single-ret-p)))
-          (if (not (null m))
-            (xa-be-x64-pp-r2-loop-ex3 (cdr m) lt-m ref-m st32-m lpos-m
-              (fx+ cur-i (xa-be-x64-pp-r2-adv-cnt xs (cdr m) 0)) single-ret-p (append (car m) acc) t)
-            (xa-be-x64-pp-r2-loop-ex3 r1 lt-m ref-m st32-m lpos-m (fx+ cur-i 1) single-ret-p (cons ins acc) chg)))))))
+          (cond
+            ((not (null m))
+             (xa-be-x64-pp-r2-loop-ex3 (cdr m) lt-m ref-m st32-m lpos-m
+               (fx+ cur-i (xa-be-x64-pp-r2-adv-cnt xs (cdr m) 0)) single-ret-p (append (car m) acc) t))
+            ((and (fx= (car ins) 14) (pairp r1) (fx= (car (car r1)) 13)
+                  (let ((d (nth 1 ins)) (b (nth 2 ins)) (dp (nth 3 ins)) (msk (nth 2 (car r1))))
+                    (and (fx= d (nth 1 (car r1))) (not (fx= d b)) (fx< d 8) (fx< b 8)
+                         (not (fx= d 4)) (not (fx= d 5)) (not (fx= b 4)) (not (fx= b 5))
+                         (numberp dp) (not (fx= dp 0))
+                         (numberp msk) (not (f64p msk)) (fx>= msk 0) (fx<= msk 255)
+                         (xa-be-x64-pp-r2-dead-sr-p d (cdr r1) lt-m single-ret-p 40))))
+             (xa-be-x64-pp-r2-loop-ex3 (cdr r1) lt-m ref-m st32-m lpos-m (fx+ cur-i 2) single-ret-p
+               (cons (car r1) (cons (list 288 (nth 1 ins) (nth 2 ins) (nth 3 ins)) acc)) t))
+            (t
+             (xa-be-x64-pp-r2-loop-ex3 r1 lt-m ref-m st32-m lpos-m (fx+ cur-i 1) single-ret-p (cons ins acc) chg))))))))
 
 (def- xa-be-x64-pp-r2-adv-cnt (xs tail (k i64)) -> i64
   (if (or (null xs) (eq xs tail)) k (xa-be-x64-pp-r2-adv-cnt (cdr xs) tail (fx+ k 1))))
@@ -2784,7 +2797,7 @@
          ((or (and (fx= op 2) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (fx= op 4) (fx= (nth 1 ins) r))
               (and (fx= op 1) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
-              (and (fx= op 14) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
+              (and (or (fx= op 14) (fx= op 288)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 135) (fx= op 261)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148))
                    (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
