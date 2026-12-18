@@ -2338,8 +2338,9 @@
                  (xa-air-r2-apply-edits b1 0 nb (put (map) 0 ne0) nil))
                b1)))
     (if (and (null dp) (not (cdr r))) fn
-      (let ((f1 (xa-air-mk-fn (xa-air-fn-name fn) ps1 (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-                  b2 (map) nil (map) (xa-air-fn-attrs fn))))
+      (let* ((na (if (null dp) (xa-air-fn-attrs fn) (xa-air-ipa-ub-strip-attr (xa-air-fn-attrs fn) nil)))
+             (f1 (xa-air-mk-fn (xa-air-fn-name fn) ps1 (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                   b2 (map) nil (map) na)))
         (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn f1 b2))))))
 
 (def- xa-air-r4dp-map-fns (fns dp-m acc)
@@ -2702,7 +2703,7 @@
                         (b1 (car r)) (sub-m (cdr r))
                         (b2 (if (fx= (map-len sub-m) 0) b1 (xa-air-r4ss-sub-blks b1 0 nb sub-m nil)))
                         (nf (xa-air-mk-fn (xa-air-fn-name fn) ps1 (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-                              b2 (map) nil (map) (xa-air-fn-attrs fn))))
+                              b2 (map) nil (map) (xa-air-ipa-ub-strip-attr (xa-air-fn-attrs fn) nil))))
                    (xa-air-opt-r6-post-r4uf-fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn nf b2))))))
            (blks2 (xa-air-fn-blocks f1))
            (cr (xa-air-r4uf-rw-caller-blks blks2 0 (vec-len blks2) uf-m nm (xa-air-fn-valtbl f1) (map) nil nil))
