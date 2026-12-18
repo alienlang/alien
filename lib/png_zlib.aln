@@ -498,7 +498,7 @@
       (cond ((fx= mr 5) (values 1 (u8-vec-make 0 0) zst))
             ((fx< mr 0) (values mr (u8-vec-make 0 0) zst))
             (t (let* ((po0 (i64-vec-ref st0 6))
-                      (wo (if (fx< step-out 1) 1 step-out)) (wi (if (fx< step-in 1) 1 step-in))
+                      (wo (imin 32768 (if (fx< step-out 1) 1 step-out))) (wi (if (fx< step-in 1) 1 step-in))
                       (lim-po (if (fx= mr 3) po0 (imin 32768 (fx+ po0 wo))))
                       ((pg0 !u8-vec) (u8-vec-make lim-po 0))
                       ((pg1 !u8-vec) (if (fx> po0 0) (u8-vec-copy pg0 0 (zstr-cur zst) 0 po0) pg0))
