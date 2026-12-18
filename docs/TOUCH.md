@@ -10,7 +10,7 @@
 
 > **Start here:** **[Quickstart](TOUCH-QUICKSTART.md)** | **[Mobile FAQ](TOUCH-FAQ.md)** | **[SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md)** | **[AlienTouch Kit Design (`touch_kit`)](ALIEN-TOUCH-KIT-DESIGN.md)** | **[Technical Internals & Binary Protocols](TOUCH-INTERNALS.md)**
 
-AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic native widgets across **iOS (`UIKit` + `SwiftUI`)**, **Android (`Views` + `Material 3` + `Compose`)**, and **Web/PWA (`wasm32`)** with **0 B** core Alien compiler overhead (`lib/touch/`, `ext/touch/`). Develop with sub-2 ms authenticated live hot reload (`AMDP v1`), then ship as zero-VM native ARM64 AOT objects or standalone ejected Swift 6 / Kotlin Compose source.
+AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic native widgets across **iOS (`UIKit` + `SwiftUI`)**, **Android (`Views` + `Material 3` + `Compose`)**, and **Web/PWA (`wasm32`)** with **0 B** core Alien compiler overhead ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). Develop with sub-2 ms authenticated live hot reload (`AMDP v1`), then ship as zero-VM native ARM64 AOT objects or standalone ejected Swift 6 / Kotlin Compose source.
 
 ---
 
@@ -138,7 +138,7 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
   - `(ev-text ev)` returns UTF-8 text payloads (for `AM_EV_TEXT_CHANGE`, `AM_EV_TEXT_SUBMIT`, deep links, and native events).
   - `(ev-arg0 ev)` through `(ev-arg4 ev)` carry typed integer gesture/scroll/lifecycle payloads (pinch scale/anchor, pan velocity, scroll offset, swipe direction, phase `0..3`, and IME keyboard insets).
 - **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created with `(make-effect kind payload)` (e.g. kind `4` haptic feedback `"light"` / `"medium"`, kind `6` native service dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
-- **Headless runtime API (`lib/touch/app.aln`):**
+- **Headless runtime API ([`lib/touch/app.aln`](../lib/touch/app.aln)):**
   - `app-init` / `app-init-profile` initialize an `(AppRuntime s)` from an `(AppSpec s)`.
   - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.
   - `app-commit` / `app-abort` finalize or roll back the dual-epoch transaction; `app-read-effects` / `app-ack-effects` drain committed host effects.
@@ -166,7 +166,7 @@ Every widget takes a stable integer `key` (preserving native view identity and a
 
 ### Native Platform Chrome Delegation (`chrome:*` Roles)
 
-Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token delegates authentic platform surface styling to the host (`ext/touch/ios/AMUIKitHostChrome.h` on iOS, `AndroidViewChromeStyle.java` on Android) without branching your `.aln` code per OS:
+Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token delegates authentic platform surface styling to the host ([`ext/touch/ios/AMUIKitHostChrome.h`](../ext/touch/ios/AMUIKitHostChrome.h) on iOS, [`AndroidViewChromeStyle.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewChromeStyle.java) on Android) without branching your `.aln` code per OS:
 
 - **Screen & Navigation Chrome:**
   - `chrome:root`: Root page surface and system-bar background coordination.
@@ -181,7 +181,7 @@ Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token 
 
 ### Styling, Q4 Layout & Layout Engine v2 (`lib/touch/{dsl,layout,layout_v2,primitives}.aln`)
 
-- **Fluent Style & Prop Builders (`lib/touch/dsl.aln`):**
+- **Fluent Style & Prop Builders ([`lib/touch/dsl.aln`](../lib/touch/dsl.aln)):**
   - Unit & color helpers: `pt` (converts integer points to Q4), `rgba` (packs 8-bit `r g b a` into signed `i64`).
   - Style combinators: `st-default`, `st-size`, `st-min`, `st-max`, `st-flex`, `st-pad`, `st-pad-xy`, `st-gap`, `st-align`, `st-justify`, `st-align-self`.
   - Visual & layout props: `p-bg`, `p-fg`, `p-font`, `p-radius`, `p-border`, `p-opacity`, `p-z`, `p-clip`, `p-max-lines`, `p-text-align`.
@@ -198,20 +198,20 @@ Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token 
 
 - **Event & Gesture Bindings (`lib/touch/dsl.aln`):**
   - `on-tap`, `on-double-tap`, `on-long-press`, `on-text-change`, `on-toggle`, `on-scroll`, `on-swipe`, `on-refresh`, `on-pinch`, `on-pan`, `on-native`.
-  - Pure gesture state machines (`lib/touch/primitives.aln`): `pull-step` (pull-to-refresh), `sheet-anchor` / `sheet-step` (multi-detent bottom sheets with keyboard avoidance), and `swipe-step` (swipeable list row actions).
-- **120 Hz Analytical Physics (`lib/touch/anim.aln`):**
+  - Pure gesture state machines ([`lib/touch/primitives.aln`](../lib/touch/primitives.aln)): `pull-step` (pull-to-refresh), `sheet-anchor` / `sheet-step` (multi-detent bottom sheets with keyboard avoidance), and `swipe-step` (swipeable list row actions).
+- **120 Hz Analytical Physics ([`lib/touch/anim.aln`](../lib/touch/anim.aln)):**
   - Spring presets: `spring-snappy`, `spring-bouncy`, `spring-gentle`, `spring-stiff`, or `(spring-preset name)`.
   - Continuous retargeting without momentum discontinuity: `spring-start`, `spring-retarget`, `spring-step` (analytical sub-microsecond stepping over `dt-us`).
   - Scroll inertia, detents & hero transitions: `decay-default`, `decay-start`, `decay-step`, `rubber-band`, `project-resting`, `pick-detent`, `snap-detent`, `hero-eval` (shared-element rect interpolation), and `keyframe-table-new` / `interp-piecewise` for scroll-linked animations.
 
 ### Native Bridges, MVC Routing & Offline Sync (`lib/touch/{bridges,mvc,offline_sync}.aln`)
 
-- **Opt-In 120 Hz Subsystem Bridges (`lib/touch/bridges.aln`):**
+- **Opt-In 120 Hz Subsystem Bridges ([`lib/touch/bridges.aln`](../lib/touch/bridges.aln)):**
   - `bridge-ml-spec` (`touch.bridge.ml.v1`), `bridge-audio-spec` (`touch.bridge.audio.v1`), `bridge-media-spec` (`touch.bridge.media.v1`), and `bridge-db-spec` (`touch.bridge.db.v1`) validate bridge configs and check `bridge-fits-120hz?` before registering off-UI-thread workers.
-- **Typed Changesets & Trie Routing (`lib/touch/mvc.aln`):**
+- **Typed Changesets & Trie Routing ([`lib/touch/mvc.aln`](../lib/touch/mvc.aln)):**
   - Form validation: `cs-new`, `cs-for-create`, `cs-for-update`, `validate-required`, `validate-length`, `validate-utf8-length`, `validate-range-i64`, `validate-inclusion`, `validate-format`, `validate-custom`, `cs-valid-p`, `cs-errors-for`.
   - Deep-link & screen routing: `compile-touch-routes`, `match-touch-route-table`, `route-param-str`, `route-param-i64`, `build-route-path`.
-- **Offline-First Sync (`lib/touch/offline_sync.aln`):**
+- **Offline-First Sync ([`lib/touch/offline_sync.aln`](../lib/touch/offline_sync.aln)):**
   - Backed by `AlienDB Mobile`: `offline-init-tables`, `offline-enqueue-op`, `offline-pending-ops`, `offline-mark-acked`, `offline-advance-cursor`, `offline-export-json`, and `offline-hydrate-json`.
 
 ### Build, Live Reload & Zero-Runtime Native Codegen Commands
@@ -252,9 +252,9 @@ build/alien-run --lib-dir lib examples/touch/emit_wasm.aln \
 AlienTouch pairs directly with **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** so iOS, Android, and Web PWA clients share the same domain models, `Changeset` validators, canonical deep-link routes, and live `mvc-delta-v1` sync protocol as AlienWeb servers, Native Desktop apps, and AlienOS domains:
 
 1. **AOT (`--out-obj`) and `wasm32-web` builds**:
-   - Import `mvc.{core,changeset,schema,universal,sync}` (and shared `db.store` modules) directly alongside `touch.ui` / `touch.layout`.
+   - Import `mvc.{core,changeset,schema,universal,sync}` (and shared [`db.store`](../lib/db/store.aln) modules) directly alongside [`touch.ui`](../lib/touch/ui.aln) / [`touch.layout`](../lib/touch/layout.aln).
    - Use `mvc.universal/defui-view` to author flat `:keyword` UI trees targeting `AM_PROFILE_UI_V1 = 2`, `mvc-caps->touch-mask` for explicit capability translation (keeping `CAP-DB-READ` strictly separate from `AM-CAP-STORAGE`), and `mvc.sync/SyncCursor` for gap-free delta sync.
-2. **Standalone `.ambc` Pure Profile builds**: because `lib/touch/fe.aln` disallows modules, imports, generics, maps, and user macros, generate a self-contained monomorphic projection with:
+2. **Standalone `.ambc` Pure Profile builds**: because [`lib/touch/fe.aln`](../lib/touch/fe.aln) disallows modules, imports, generics, maps, and user macros, generate a self-contained monomorphic projection with:
    ```sh
    ./build/alien-mvc gen touch-schema Photo title:str caption:str likes:i64 --table-id 10 > photo_touch.aln
    ```
@@ -324,7 +324,7 @@ build/alien-run bench/touch/render_iteration_gif.aln --combine
 ### Remaining Roadmap
 
 - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, Flutter, and React Native Fabric/Hermes builds.
-- Core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
+- Core [`src/xa_be_a64.aln`](../src/xa_be_a64.aln) `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
 
 ---
 
@@ -334,7 +334,7 @@ All low-level engine internals, wire framing, memory ownership invariants, host 
 
 - **[Architecture, Execution Modes & Certification Tiers](TOUCH-INTERNALS.md#1-executive-summary-architecture--honest-certification-boundaries):** Frozen thin native hosts, 3-way differential parity (`native_alien == am_vm == aot_c11`), and host vs device certification boundaries.
 - **[Checked Mobile Profile & Numeric Contract (`fe.aln`)](TOUCH-INTERNALS.md#2-touch-pure-profile-checked-frontend--numeric-contract-fealn):** Exact `MIR-Mob` subset, fixed-point `i59` arithmetic, and `AmVal` representation.
-- **[Frozen Binary Wire Protocols (`AMBP v1`, `AMEV v1`, `AMBC v1`)](TOUCH-INTERNALS.md#3-frozen-contracts--binary-protocols):** Patch opcodes, 44-byte event records, effect packets, and the 48-byte aligned register VM specification (`am_bc_spec.h`).
+- **[Frozen Binary Wire Protocols (`AMBP v1`, `AMEV v1`, `AMBC v1`)](TOUCH-INTERNALS.md#3-frozen-contracts--binary-protocols):** Patch opcodes, 44-byte event records, effect packets, and the 48-byte aligned register VM specification ([`am_bc_spec.h`](../ext/touch/core/am_bc_spec.h)).
 - **[Layout, Keyed Reconciler & Dual-Epoch Ownership FSM](TOUCH-INTERNALS.md#4-layout-reconciler-commit-state-machine--memory-ownership):** Integer Flexbox algorithm, LIS keyed diffing, window-relative `LazyList`, and transitive two-space GC compaction.
 - **[Native Host Adapters & Authenticated Hot-Reload Security](TOUCH-INTERNALS.md#5-frozen-native-host-adapters--hot-reload-security-exttouch):** iOS `AMUIKitHost` / Android `AndroidViewBackend` contracts, mutual-HMAC `AMDV v2` reload protocol, and `-DALIEN_TOUCH_RELEASE` exclusion.
-- **[Formal Verification, Benchmark Methodology & Production Engine Details](TOUCH-INTERNALS.md#6-formal-verification-libtouchverify_touchaln):** Lean 4 proof inventory (`510` public theorems), `bench/touch/` arm definitions, incremental compiler (`inc_compile.aln`), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.
+- **[Formal Verification, Benchmark Methodology & Production Engine Details](TOUCH-INTERNALS.md#6-formal-verification-libtouchverify_touchaln):** Lean 4 proof inventory (`510` public theorems), `bench/touch/` arm definitions, incremental compiler ([`inc_compile.aln`](../lib/touch/inc_compile.aln)), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.
