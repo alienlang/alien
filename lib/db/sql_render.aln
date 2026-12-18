@@ -113,116 +113,51 @@
       ((ident-cont-p (at s i)) (ident-simple-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; O(1) length/first-byte jump-table lookup for PostgreSQL and SQLite reserved keywords.
-  (def- sql-reserved-p ((s str) (n i64) (b0 i64)) -> bool
+  ;; Lexicographically compare s[0..n) against packed bucket[off..off+n): -1 if <, 0 if =, 1 if >.
+  (def- packed-cmp-at ((s str) (bk str) (off i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((a (at s i)) (b (at bk (fx+ off i))))
+        (cond
+          ((fx< a b) -1)
+          ((fx> a b) 1)
+          (t (packed-cmp-at s bk off (fx+ i 1) n))))))
+
+  ;; Binary search sorted fixed-width packed keyword table bk (entries of length n) on [lo, hi).
+  (def- packed-bsearch-p ((s str) (bk str) (n i64) (lo i64) (hi i64)) -> bool
+    (if (fx>= lo hi) nil
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (c (packed-cmp-at s bk (fx* mid n) 0 n)))
+        (cond
+          ((fx= c 0) t)
+          ((fx< c 0) (packed-bsearch-p s bk n lo mid))
+          (t (packed-bsearch-p s bk n (fx+ mid 1) hi))))))
+
+  ;; Return the sorted fixed-width packed keyword table for length n, or "" when none.
+  (def- sql-reserved-bucket ((n i64)) -> str
     (case n
-      (2 (case b0
-        (97 (equal s "as"))
-        (98 (equal s "by"))
-        (100 (equal s "do"))
-        (105 (case s (("if" "in" "is") t) (else nil)))
-        (111 (case s (("on" "or") t) (else nil)))
-        (116 (equal s "to"))
-        (else nil)))
-      (3 (case b0
-        (97 (case s (("add" "all" "and" "any" "asc") t) (else nil)))
-        (101 (equal s "end"))
-        (102 (equal s "for"))
-        (107 (equal s "key"))
-        (110 (equal s "not"))
-        (115 (equal s "set"))
-        (else nil)))
-      (4 (case b0
-        (98 (equal s "both"))
-        (99 (case s (("case" "cast") t) (else nil)))
-        (100 (case s (("desc" "drop") t) (else nil)))
-        (101 (equal s "else"))
-        (102 (case s (("from" "full") t) (else nil)))
-        (103 (equal s "glob"))
-        (105 (equal s "into"))
-        (106 (equal s "join"))
-        (108 (case s (("left" "like") t) (else nil)))
-        (110 (equal s "null"))
-        (111 (case s (("only" "over") t) (else nil)))
-        (115 (equal s "some"))
-        (116 (case s (("then" "true") t) (else nil)))
-        (117 (equal s "user"))
-        (119 (case s (("when" "with") t) (else nil)))
-        (else nil)))
-      (5 (case b0
-        (97 (case s (("alter" "array") t) (else nil)))
-        (98 (equal s "begin"))
-        (99 (case s (("check" "cross") t) (else nil)))
-        (102 (case s (("false" "fetch") t) (else nil)))
-        (103 (case s (("grant" "group") t) (else nil)))
-        (105 (case s (("ilike" "index" "inner") t) (else nil)))
-        (108 (equal s "limit"))
-        (111 (case s (("order" "outer") t) (else nil)))
-        (114 (case s (("raise" "right") t) (else nil)))
-        (116 (equal s "table"))
-        (117 (case s (("union" "using") t) (else nil)))
-        (119 (equal s "where"))
-        (else nil)))
-      (6 (case b0
-        (98 (equal s "binary"))
-        (99 (case s (("column" "commit" "create") t) (else nil)))
-        (100 (equal s "delete"))
-        (101 (case s (("escape" "except" "exists") t) (else nil)))
-        (102 (case s (("filter" "freeze") t) (else nil)))
-        (104 (equal s "having"))
-        (105 (case s (("insert" "isnull") t) (else nil)))
-        (111 (equal s "offset"))
-        (115 (equal s "select"))
-        (117 (case s (("unique" "update") t) (else nil)))
-        (118 (equal s "values"))
-        (119 (equal s "window"))
-        (else nil)))
-      (7 (case b0
-        (97 (case s (("analyse" "analyze") t) (else nil)))
-        (98 (equal s "between"))
-        (99 (equal s "collate"))
-        (100 (equal s "default"))
-        (102 (equal s "foreign"))
-        (105 (equal s "indexed"))
-        (108 (case s (("lateral" "leading") t) (else nil)))
-        (110 (case s (("natural" "nothing" "notnull") t) (else nil)))
-        (112 (case s (("placing" "primary") t) (else nil)))
-        (115 (equal s "similar"))
-        (118 (equal s "verbose"))
-        (else nil)))
-      (8 (case b0
-        (100 (equal s "distinct"))
-        (111 (equal s "overlaps"))
-        (114 (equal s "rollback"))
-        (116 (equal s "trailing"))
-        (118 (equal s "variadic"))
-        (else nil)))
-      (9 (case b0
-        (99 (equal s "collation"))
-        (105 (case s (("initially" "intersect") t) (else nil)))
-        (108 (equal s "localtime"))
-        (114 (equal s "returning"))
-        (115 (equal s "symmetric"))
-        (else nil)))
-      (10 (case b0
-        (97 (equal s "asymmetric"))
-        (99 (equal s "constraint"))
-        (100 (equal s "deferrable"))
-        (114 (equal s "references"))
-        (else nil)))
-      (11 (case b0
-        (115 (equal s "system_user"))
-        (116 (case s (("tablesample" "transaction") t) (else nil)))
-        (else nil)))
-      (12 (case b0
-        (99 (case s (("concurrently" "current_date" "current_role" "current_time" "current_user") t) (else nil)))
-        (115 (equal s "session_user"))
-        (else nil)))
-      (13 (case s (("authorization" "autoincrement") t) (else nil)))
-      (14 (case s (("current_schema" "localtimestamp") t) (else nil)))
-      (15 (equal s "current_catalog"))
-      (17 (equal s "current_timestamp"))
-      (else nil)))
+      (2 "asbydoifinisonorto")
+      (3 "addallandanyascendforkeynotset")
+      (4 "bothcasecastdescdropelsefromfullglobintojoinleftlikenullonlyoversomethentrueuserwhenwith")
+      (5 "alterarraybegincheckcrossfalsefetchgrantgroupilikeindexinnerlimitorderouterraiserighttableunionusingwhere")
+      (6 "binarycolumncommitcreatedeleteescapeexceptexistsfilterfreezehavinginsertisnulloffsetselectuniqueupdatevalueswindow")
+      (7 "analyseanalyzebetweencollatedefaultforeignindexedlateralleadingnaturalnothingnotnullplacingprimarysimilarverbose")
+      (8 "distinctoverlapsrollbacktrailingvariadic")
+      (9 "collationinitiallyintersectlocaltimereturningsymmetric")
+      (10 "asymmetricconstraintdeferrablereferences")
+      (11 "system_usertablesampletransaction")
+      (12 "concurrentlycurrent_datecurrent_rolecurrent_timecurrent_usersession_user")
+      (13 "authorizationautoincrement")
+      (14 "current_schemalocaltimestamp")
+      (15 "current_catalog")
+      (17 "current_timestamp")
+      (else "")))
+
+  ;; O(1) bounded binary search (<= 5 comparisons) over packed PostgreSQL/SQLite reserved keywords.
+  (def- sql-reserved-p ((s str) (n i64)) -> bool
+    (let* ((bk (sql-reserved-bucket n))
+           (blen (len bk)))
+      (if (fx= blen 0) nil
+        (packed-bsearch-p s bk n 0 (fx/ blen n)))))
 
   ;; Double every embedded quote byte q (34 for an identifier, 39 for a string literal) inside s.
   (def- escape-quote-loop ((s str) (i i64) (n i64) (q i64) (acc (list str))) -> str
@@ -248,7 +183,7 @@
         ((and (ident-start-p (at raw 0))
               (ident-simple-loop raw 1 n)
               (let ((low (string-downcase raw)))
-                (not (sql-reserved-p low n (at low 0)))))
+                (not (sql-reserved-p low n))))
          (res/Ok raw))
         (t (res/Ok (cat "\"" (escape-quote-loop raw 0 n 34 nil) "\""))))))
 
