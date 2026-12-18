@@ -1544,7 +1544,7 @@
                           (->> (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod3) kept-flbls) t-refs)
                             (xa-obj-a64-collect-ref-lbls entry-ir) (xa-obj-a64-collect-ref-lbls exp-ir)
                             (xa-obj-a64-collect-ref-lbls cb-ir))))
-         (ipr (xa-be-a64-init-program-ir (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-map))
+         (ipr (xa-be-a64-init-program-qs-dispatch (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-map lib-p))
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (if uses-jit-p

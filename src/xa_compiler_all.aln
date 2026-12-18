@@ -71207,7 +71207,8 @@
             ($x45 hp 0 0)
             ($x45 (sym-addr "rt_perm_ptr") 0 0)
             ($x45 (sym-addr "rt_perm_end") 0 0)
-            ($x45 (sym-addr "rt_bss_str_cache") 0 0)))))
+            ($x45 (sym-addr "rt_bss_str_cache") 0 0)
+            ($x45 (sym-addr "rt_val_t") 0 7)))))
     (parse-s "rt_lib_free_scratch" ((sc i64)) nil (attrs noguard no-tc)
       "(routine \"rt_lib_free_scratch\" ((sc i64)) -> nil (attrs noguard no-tc) (if (== sc 0) (ret)) ($x9 (
       ns (load i64 (i64->ptr sc) 0) nsz ($x6 sc 16) os ($x6 sc 24) oe ($x6 sc 32) rb ($x6 sc 48) rcap ($x6 sc 56)
@@ -71706,72 +71707,43 @@
           ($x23 cls 1))
         (ret)))))
 
+;; Build one OS arm of `rt_lib_stop_pool`: stop workers, release scratch/slabs, and clear perm-backed par globals.
+(def- xa-air-rt-pal-lib-stop-pool-arm (tag wake)
+  (list tag
+    (list '$x12 '(load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0)
+      (list '$x9 '(nw (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) tab (sym-addr "rt_lib_pool_thr") i 0)
+        '($x48 (sym-addr "rt_pool_stop") 0 1)
+        '(xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
+        wake
+        '($x15 (> nw 8) nw 8)
+        '(while (< i nw)
+          ($x8 (ep (+ tab (shl i 4)) h (load i64 (i64->ptr ep) 0) tc (load i64 (i64->ptr ep) 8))
+            ($x11 (!= h 0) (call-void "rt_pal_thread_join" h) (call-void "rt_lib_tc_free" tc)
+              (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152))
+            ($x3 (i64->ptr ep) 0 0 8 0))
+          (set! i (+ i 1)))
+        '($x48 (sym-addr "rt_pool_nworkers") 0 0)
+        '($x48 (sym-addr "rt_pool_inited") 0 0)
+        '($x48 (sym-addr "rt_pool_stop") 0 0)))
+    '($x9 (sc (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0))
+      (call-void "rt_lib_free_scratch" sc)
+      ($x48 (sym-addr "rt_pool_l0_scratch") 0 0))
+    '($x48 (sym-addr "rt_pool_fut_ring") 0 0)
+    '($x48 (sym-addr "rt_pool_fut_head") 0 0)
+    '($x48 (sym-addr "rt_pool_fut_tail") 0 0)
+    '($x48 (sym-addr "rt_mon_freelist") 0 0)
+    '(call-void "rt_lib_free_msg_slabs") '(call-void "rt_lib_free_xf_blks") '(ret)))
+
 ;; Stop and drain library pool workers before teardown.
 (def- xa-air-rt-pal-lib-stop-pool ()
-  '(
-    (routine "rt_lib_stop_pool" () -> () (attrs noguard no-tc)
-      (impl (static (ret))
-        (linux
-          ($x12 (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0)
-            ($x9 (nw (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) tab (sym-addr "rt_lib_pool_thr") i 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
-              ($x15 (> nw 8) nw 8)
-              (while (< i nw)
-                ($x8 (ep (+ tab (shl i 4)) h (load i64 (i64->ptr ep) 0) tc (load i64 (i64->ptr ep) 8))
-                  ($x11 (!= h 0) (call-void "rt_pal_thread_join" h) (call-void "rt_lib_tc_free" tc)
-                    (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152))
-                  ($x3 (i64->ptr ep) 0 0 8 0))
-                (set! i (+ i 1)))
-              ($x48 (sym-addr "rt_pool_nworkers") 0 0)
-              ($x48 (sym-addr "rt_pool_inited") 0 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 0)))
-          ($x9 (sc (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0))
-            (call-void "rt_lib_free_scratch" sc)
-            ($x48 (sym-addr "rt_pool_l0_scratch") 0 0))
-          (call-void "rt_lib_free_msg_slabs") (call-void "rt_lib_free_xf_blks") (ret))
-        (apple
-          ($x12 (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0)
-            ($x9 (nw (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) tab (sym-addr "rt_lib_pool_thr") i 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (call-void "rt_pal_futex_wake" (sym-addr "rt_pool_wake_seq") 2147483647)
-              ($x15 (> nw 8) nw 8)
-              (while (< i nw)
-                ($x8 (ep (+ tab (shl i 4)) h (load i64 (i64->ptr ep) 0) tc (load i64 (i64->ptr ep) 8))
-                  ($x11 (!= h 0) (call-void "rt_pal_thread_join" h) (call-void "rt_lib_tc_free" tc)
-                    (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152))
-                  ($x3 (i64->ptr ep) 0 0 8 0))
-                (set! i (+ i 1)))
-              ($x48 (sym-addr "rt_pool_nworkers") 0 0)
-              ($x48 (sym-addr "rt_pool_inited") 0 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 0)))
-          ($x9 (sc (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0))
-            (call-void "rt_lib_free_scratch" sc)
-            ($x48 (sym-addr "rt_pool_l0_scratch") 0 0))
-          (call-void "rt_lib_free_msg_slabs") (call-void "rt_lib_free_xf_blks") (ret))
-        (android
-          ($x12 (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0)
-            ($x9 (nw (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) tab (sym-addr "rt_lib_pool_thr") i 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
-              ($x15 (> nw 8) nw 8)
-              (while (< i nw)
-                ($x8 (ep (+ tab (shl i 4)) h (load i64 (i64->ptr ep) 0) tc (load i64 (i64->ptr ep) 8))
-                  ($x11 (!= h 0) (call-void "rt_pal_thread_join" h) (call-void "rt_lib_tc_free" tc)
-                    (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152))
-                  ($x3 (i64->ptr ep) 0 0 8 0))
-                (set! i (+ i 1)))
-              ($x48 (sym-addr "rt_pool_nworkers") 0 0)
-              ($x48 (sym-addr "rt_pool_inited") 0 0)
-              ($x48 (sym-addr "rt_pool_stop") 0 0)))
-          ($x9 (sc (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0))
-            (call-void "rt_lib_free_scratch" sc)
-            ($x48 (sym-addr "rt_pool_l0_scratch") 0 0))
-          (call-void "rt_lib_free_msg_slabs") (call-void "rt_lib_free_xf_blks") (ret))
-        (portable (ret))))))
+  (let ((fw '(sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)))
+    (list
+      (list 'routine "rt_lib_stop_pool" '() '-> '() '(attrs noguard no-tc)
+        (list 'impl '(static (ret))
+          (xa-air-rt-pal-lib-stop-pool-arm 'linux fw)
+          (xa-air-rt-pal-lib-stop-pool-arm 'apple '(call-void "rt_pal_futex_wake" (sym-addr "rt_pool_wake_seq") 2147483647))
+          (xa-air-rt-pal-lib-stop-pool-arm 'android fw)
+          '(portable (ret)))))))
 
 ;; Stop and join library actor threads before teardown.
 (def- xa-air-rt-pal-lib-stop-threads ()
@@ -258573,18 +258545,18 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
 (def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
-  (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map))
+  (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map nil))
 
 ;; Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
-(def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map)
+(def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map qs-reset-p)
   (let ((sq (if (xa-cmod-sandbox-p cmod) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos cmod)) nil))))
     (if (null sq)
       (xa-be-a64-init-program-ir-as "xa_init_program" t cmod top-fn fn-lbl-map)
-      (xa-be-a64-init-program-qs cmod sq top-fn fn-lbl-map))))
+      (xa-be-a64-init-program-qs cmod sq top-fn fn-lbl-map qs-reset-p))))
 
 ;; Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
 ;; unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
-(def xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map)
+(def xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map qs-reset-p)
   (let* ((st0 (vec cmod (map) nil 0 (map) nil 0 (map) (map) nil 0))
          (ir (xa-qs-images-loop sq nil st0))
          (st1 (at ir 1))
@@ -258592,7 +258564,7 @@ BJ U2 ^ !BJ0 xA8w
          (ncells (at st1 10))
          (packed (bytes-concat (reverse (at st1 9))))
          (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-air-opt-sb-add-ps sq (map)) nil))
-         (ipr (xa-be-a64-init-program-core "xa_init_program" t qmod1 eager top-fn fn-lbl-map))
+         (ipr (xa-be-a64-init-program-core "xa_init_program" t qmod1 eager top-fn fn-lbl-map qs-reset-p))
          (mod1 (car ipr))
          (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
@@ -286986,8 +286958,9 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
 ;; symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
-;; all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
-(def xa-be-a64-init-program-core (initlbl allowskip cmod rquos top-fn fn-lbl-map)
+;; all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs` (`qs-reset-p`
+;; clears `xa_qs_state` on entry so failed top-level init retries unpack static quotes cleanly).
+(def xa-be-a64-init-program-core (initlbl allowskip cmod rquos top-fn fn-lbl-map qs-reset-p)
   (let* ((qr (xa-be-a64-init-quotes-loop rquos 0 cmod nil))
          (nq0 (nth 0 qr))
          (cmod1 (nth 1 qr))
@@ -287019,9 +286992,15 @@ BJ U2 ^ !BJ0 xA8w
                 (xa-be-a64-emit '(movz 16 7 0))
                 (xa-be-a64-init-nil-slots-loop 0 nslots)
                 (xa-be-a64-save-raw-pairs 'x raw-sv)))
+         (st1b (if qs-reset-p
+                 (->> st1
+                   (xa-be-a64-emit '(adr-lbl 16 "xa_qs_state"))
+                   (xa-be-a64-emit '(movz 17 0 0))
+                   (xa-be-a64-emit '(stlr-x 17 16)))
+                 st1))
          (st2 (list (xa-rev-prepend (reverse quocode-rev)
-                      (xa-rev-prepend (reverse symbig-rev) (nth 0 st1)))
-                    nil (nth 2 st1)))
+                      (xa-rev-prepend (reverse symbig-rev) (nth 0 st1b)))
+                    nil (nth 2 st1b)))
          (split-xao (and allowskip (null sb-p) (not (equal initlbl "xa_init_program"))))
          (has-top (or (not (null (xa-cmod-xcmtops cmod1)))
                       (and (not (null fn-lbl-map)) (has fn-lbl-map top-fn))))
@@ -287078,7 +287057,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 (def xa-be-a64-init-program-ir (cmod top-fn fn-lbl-map)
-  (xa-be-a64-init-program-qs-dispatch cmod top-fn fn-lbl-map))
+  (xa-be-a64-init-program-qs-dispatch cmod top-fn fn-lbl-map nil))
 
 ;; Map referenced builtin closure labels to their underlying runtime implementation function labels.
 (def xa-be-a64-collect-bclo-flbls (refs bclo-tbl acc)
@@ -460226,7 +460205,7 @@ BJ U2 ^ !BJ0 xA8w
                           (->> (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod3) kept-flbls) t-refs)
                             (xa-obj-a64-collect-ref-lbls entry-ir) (xa-obj-a64-collect-ref-lbls exp-ir)
                             (xa-obj-a64-collect-ref-lbls cb-ir))))
-         (ipr (xa-be-a64-init-program-ir (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-map))
+         (ipr (xa-be-a64-init-program-qs-dispatch (if uses-jit-p cmod3 (xa-obj-shake-cmod-lits-from-refs cmod3 pre-init-refs)) top-fn fn-lbl-map lib-p))
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (if uses-jit-p
@@ -514475,7 +514454,7 @@ BJ U2 ^ !BJ0 xA8w
                   (or1 (xa-obj-a64-compile-fns opt-fns merged-lbls opt-dm cmod1p ra-tgt nil))
                   (cmod2 (car or1))
                   (opt-irs (cdr or1))
-                  (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))
+                  (ipr (xa-be-a64-init-program-qs-dispatch cmod2 top-fn fn-lbl-map lib-p1))
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
