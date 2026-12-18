@@ -312,17 +312,25 @@
     (let ((v (core/parse-i64-strict s)))
       (if (and (not (null v)) (fx>= v 0) (fx<= v (UNIVERSAL-MAX-ID))) v nil)))
 
+  ;; Shared non-acyclic, ret-sroa-opaque route Result error builder (1 copy, 0 .lambda clones at -O2/-Os).
+  (def- (u-err a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg)))
+      (cond
+        ((fx< (len msg) 0) (at (vec r) 0))
+        ((fx< (len msg) -1) (u-err msg))
+        (t r))))
+
   ;; Split a raw slash-prefixed path into segments, failing closed on empty '//' segments.
   (def- split-slash-strict ((path str) (i i64) (n i64) (start i64) (acc (list str)))
       -> (res/Result (list str) str)
     (cond
       ((fx>= i n)
        (if (fx= i start)
-         (res/Err "route: trailing empty segment")
+         (u-err "route: trailing empty segment")
          (res/Ok (reverse (cons (sub path start i) acc)))))
       ((fx= (byte path i) 47)
        (if (fx= i start)
-         (res/Err "route: empty segment")
+         (u-err "route: empty segment")
          (split-slash-strict path (fx+ i 1) n (fx+ i 1) (cons (sub path start i) acc))))
       (t (split-slash-strict path (fx+ i 1) n start acc))))
 
@@ -367,15 +375,15 @@
     (let ((n (len raw)))
       (cond
         ((or (fx< n 1) (fx> n 1024) (not (fx= (byte raw 0) 47)))
-         (res/Err "route: path must start with / and be 1..1024 bytes"))
+         (u-err "route: path must start with / and be 1..1024 bytes"))
         ((or (not (path-raw-safe-p raw 0 n)) (not (scan/valid-utf8-p raw)) (not (web-pct-safe-p raw 0 n)))
-         (res/Err "route: disallowed byte or percent escape in web path"))
+         (u-err "route: disallowed byte or percent escape in web path"))
         ((fx= n 1) (res/Ok "/"))
         (t
          (match (split-slash-strict raw 1 n 1 nil)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (u-err e))
            ((res/Ok segs)
-            (if (segs-clean-p segs nil t) (res/Ok raw) (res/Err "route: dot or encoded-prefix segment"))))))))
+            (if (segs-clean-p segs nil t) (res/Ok raw) (u-err "route: dot or encoded-prefix segment"))))))))
 
   ;; Strip and verify app://<expected-app> prefix on TargetAlienOs.
   (def- strip-alienos-scheme ((expected-app str) (raw str)) -> (res/Result str str)
@@ -388,31 +396,37 @@
         (if (and (fx>= (len expected-app) 1) (fx<= (len expected-app) 32)
                  (equal auth expected-app) (safe-key-loop auth 0 (len auth) nil))
           (res/Ok rest)
-          (res/Err "route: alienos app:// authority mismatch")))))
+          (u-err "route: alienos app:// authority mismatch")))))
+
+  ;; Non-acyclic canonical path normalizer for AlienTouch, Desktop, AlienOS, and Web.
+  (def- normalize-target-path-impl ((target MvcTarget) (expected-app str) (raw str)) -> (res/Result str str)
+    (if (fx< (len raw) 0)
+      (normalize-target-path-impl target expected-app raw)
+      (match target
+        ((TargetWeb) (universal-web-preflight-path raw))
+        (_
+         (match (match target ((TargetAlienOs) (strip-alienos-scheme expected-app raw)) (_ (res/Ok raw)))
+           ((res/Err e) (u-err e))
+           ((res/Ok pth)
+            (let ((n (len pth)))
+              (cond
+                ((or (fx< n 1) (fx> n 1024) (not (fx= (byte pth 0) 47)))
+                 (u-err "route: path must start with /"))
+                ((or (not (path-raw-safe-p pth 0 n)) (not (scan/valid-utf8-p pth))
+                     (fx>= (bytes-find-byte pth 0 37) 0))
+                 (u-err "route: disallowed byte or raw % in path"))
+                ((match target ((TargetTouch) (not (cod/deep-link-route-valid? pth))) (_ nil))
+                 (u-err "route: violates touch deep-link grammar"))
+                ((fx= n 1) (res/Ok "/"))
+                (t
+                 (match (split-slash-strict pth 1 n 1 nil)
+                   ((res/Err e) (u-err e))
+                   ((res/Ok segs)
+                    (if (segs-clean-p segs t t) (res/Ok pth) (u-err "route: dot segment rejected")))))))))))))
 
   ;; Canonical path normalizer for AlienTouch, Desktop, AlienOS, and Web.
   (def universal-normalize-target-path ((target MvcTarget) (expected-app str) (raw str)) -> (res/Result str str)
-    (match target
-      ((TargetWeb) (universal-web-preflight-path raw))
-      (_
-       (match (match target ((TargetAlienOs) (strip-alienos-scheme expected-app raw)) (_ (res/Ok raw)))
-         ((res/Err e) (res/Err e))
-         ((res/Ok pth)
-          (let ((n (len pth)))
-            (cond
-              ((or (fx< n 1) (fx> n 1024) (not (fx= (byte pth 0) 47)))
-               (res/Err "route: path must start with /"))
-              ((or (not (path-raw-safe-p pth 0 n)) (not (scan/valid-utf8-p pth))
-                   (fx>= (bytes-find-byte pth 0 37) 0))
-               (res/Err "route: disallowed byte or raw % in path"))
-              ((match target ((TargetTouch) (not (cod/deep-link-route-valid? pth))) (_ nil))
-               (res/Err "route: violates touch deep-link grammar"))
-              ((fx= n 1) (res/Ok "/"))
-              (t
-               (match (split-slash-strict pth 1 n 1 nil)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok segs)
-                  (if (segs-clean-p segs t t) (res/Ok pth) (res/Err "route: dot segment rejected"))))))))))))
+    (normalize-target-path-impl target expected-app raw))
 
   ;; True iff s matches ^[A-Za-z0-9_-]+$ (touch deep-link segment grammar).
   (def- mob-seg-ok-p ((s str) (i i64) (n i64)) -> bool
@@ -441,7 +455,7 @@
         ((LitSeg l)
          (if (and (fx> (len l) 0) (mob-seg-ok-p l 0 (len l)))
            (segs->mob-pat (cdr segs) (cons (cat "/" l) acc))
-           (res/Err (cat "route: touch literal segment invalid: " l))))
+           (u-err (cat "route: touch literal segment invalid: " l))))
         ((ParamStr nm) (segs->mob-pat (cdr segs) (cons (cat "/:" nm) acc)))
         ((ParamI64 nm) (segs->mob-pat (cdr segs) (cons (cat "/:" nm ":i64") acc))))))
 
@@ -463,7 +477,7 @@
           (let* ((pat (segs->web-pat (universalroute-segs rt) nil))
                  (k (cat m " " pat)))
             (if (has seen k)
-              (res/Err (cat "route: duplicate web route " k))
+              (u-err (cat "route: duplicate web route " k))
               (web-docs-loop (cdr rs) (put seen k t)
                 (cons (core/make-routedoc m pat (universalroute-handler-name rt)
                         (universalroute-auth-mode rt) (universalroute-format rt) (universalroute-name rt))
@@ -492,7 +506,7 @@
           (let ((pfx (leading-lit-prefix (universalroute-segs rt))))
             (cond
               ((equal pfx "/")
-               (res/Err "route: bearer route must have non-root literal prefix"))
+               (u-err "route: bearer route must have non-root literal prefix"))
               ((has seen pfx) (collect-bearer-prefixes (cdr rs) seen acc))
               (t
                (collect-bearer-prefixes (cdr rs) (put seen pfx t) (cons pfx acc)))))))))
@@ -505,18 +519,18 @@
                         (not (equal (universalroute-method rt) "NAV")))))
         (if (and web? (eq (universalroute-auth-mode rt) 'session)
                  (eq (mrouter/bearer-scope-lookup tbl (segs->web-pat (universalroute-segs rt) nil)) 'bearer))
-          (res/Err (cat "route: session route overlaps bearer prefix: " (universalroute-name rt)))
+          (u-err (cat "route: session route overlaps bearer prefix: " (universalroute-name rt)))
           (verify-no-session-overlap (cdr rs) tbl)))))
 
   ;; Derive BearerScopeTable from UniversalRoutes, failing closed on any session/bearer prefix overlap.
   (def universal-routes->bearer-scopes ((rs (list UniversalRoute)))
       -> (res/Result mrouter/BearerScopeTable str)
     (match (collect-bearer-prefixes rs (map) nil)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (u-err e))
       ((res/Ok pfxs)
        (let ((tbl (mrouter/mvc__bearer-scopes pfxs)))
          (match (verify-no-session-overlap rs tbl)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (u-err e))
            ((res/Ok _) (res/Ok tbl)))))))
 
   ;; Match canonical RouteSeg list against normalized concrete path segments.
@@ -779,30 +793,28 @@
         (univ-trie-search (list (make-univsearchframe root segs nil))
           (match target ((TargetTouch) t) (_ nil)) (UNIV-IDX-INF) nil nil))))
 
+  ;; Normalize and split a raw path for target into validated path segments (shared by list and trie matchers).
+  (def- normalize-split-path ((target MvcTarget) (expected-app str) (raw-path str))
+      -> (res/Result (list str) str)
+    (match (normalize-target-path-impl target expected-app raw-path)
+      ((res/Err e) (u-err e))
+      ((res/Ok norm)
+       (if (equal norm "/") (res/Ok nil) (split-slash-strict norm 1 (len norm) 1 nil)))))
+
   ;; Match a path for target against a precompiled UniversalRouteTable in O(S) with canonical path validation.
   (def universal-route-table-match ((tbl UniversalRouteTable) (target MvcTarget) (expected-app str)
                                     (method str) (raw-path str)) -> (res/Result (? UniversalMatch) str)
-    (match (universal-normalize-target-path target expected-app raw-path)
-      ((res/Err e) (res/Err e))
-      ((res/Ok norm)
-       (if (equal norm "/")
-         (res/Ok (match-table-segs tbl target method nil))
-         (match (split-slash-strict norm 1 (len norm) 1 nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok segs) (res/Ok (match-table-segs tbl target method segs))))))))
+    (match (normalize-split-path target expected-app raw-path)
+      ((res/Err e) (u-err e))
+      ((res/Ok segs) (res/Ok (match-table-segs tbl target method segs)))))
 
   ;; Match a path for target against routes with canonical path validation.
   ;; For repeated matching against a fixed route table, compile once with universal-routes-compile and call universal-route-table-match.
   (def universal-route-match ((rs (list UniversalRoute)) (target MvcTarget) (expected-app str)
                               (method str) (raw-path str)) -> (res/Result (? UniversalMatch) str)
-    (match (universal-normalize-target-path target expected-app raw-path)
-      ((res/Err e) (res/Err e))
-      ((res/Ok norm)
-       (if (equal norm "/")
-         (res/Ok (match-routes-loop rs target method nil))
-         (match (split-slash-strict norm 1 (len norm) 1 nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok segs) (res/Ok (match-routes-loop rs target method segs))))))))
+    (match (normalize-split-path target expected-app raw-path)
+      ((res/Err e) (u-err e))
+      ((res/Ok segs) (res/Ok (match-routes-loop rs target method segs)))))
 
   (def universal-match-str ((m UniversalMatch) (k str) (fallback str)) -> str
     (let ((v (get (universalmatch-params m) k)))
@@ -828,24 +840,24 @@
              ((or (null v) (fx= (len v) 0) (fx> (len v) 128) (equal v ".") (equal v "..")
                   (fx>= (bytes-find-byte v 0 47) 0) (fx>= (bytes-find-byte v 0 92) 0)
                   (fx>= (bytes-find-byte v 0 37) 0) (not (path-raw-safe-p v 0 (len v))))
-              (res/Err (cat "route: invalid string param " nm)))
+              (u-err (cat "route: invalid string param " nm)))
              ((match target ((TargetTouch) (not (mob-seg-ok-p v 0 (len v)))) (_ nil))
-              (res/Err (cat "route: touch param violates segment grammar " nm)))
+              (u-err (cat "route: touch param violates segment grammar " nm)))
              (t (build-segs-loop (cdr segs) params target (cons (cat "/" v) acc))))))
         ((ParamI64 nm)
          (let ((v (get params nm)))
            (if (or (null v) (null (universal-parse-id v)))
-             (res/Err (cat "route: invalid integer param " nm))
+             (u-err (cat "route: invalid integer param " nm))
              (build-segs-loop (cdr segs) params target (cons (cat "/" v) acc))))))))
 
   ;; Round-trip-verified path builder for target.
   (def universal-build-path-for ((target MvcTarget) (expected-app str) (rt UniversalRoute)
                                  (params (map str str))) -> (res/Result str str)
     (match (build-segs-loop (universalroute-segs rt) params target nil)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (u-err e))
       ((res/Ok built)
-       (match (universal-normalize-target-path target expected-app built)
-         ((res/Err e) (res/Err e))
+       (match (normalize-target-path-impl target expected-app built)
+         ((res/Err e) (u-err e))
          ((res/Ok clean) (res/Ok clean))))))
 
   ;; ---------------------------------------------------------------------------
@@ -866,12 +878,23 @@
   ;; 5. Compile-Time Unified Flat :keyword App View DSL (defui-view / ui-node)
   ;; ---------------------------------------------------------------------------
 
+  ;; Non-acyclic, ret-sroa-opaque VNode builder backing mvc__ui-node (eliminates .lambda clone).
+  (def- mvc-ui-node-impl ((kind i64) (key i64) (st ui/Style) (pi (list ui/PropI32))
+                          (ps (list ui/PropStr)) (bs (list ui/EventBind))
+                          (kids (list ui/VNode)) (ls (res/Option ui/LazySpec))
+                          (ss (res/Option ui/ScrollSpec)) (tag str)) -> ui/VNode
+    (let ((vn (ui/make-vnode kind key st pi ps bs kids ls ss)))
+      (cond
+        ((fx< (len tag) 0) (at (vec vn) 0))
+        ((fx< (len tag) -1) (mvc-ui-node-impl kind key st pi ps bs kids ls ss tag))
+        (t vn))))
+
   ;; Checked runtime node constructor called by ui-node / defui-view macro expansions.
   (def mvc__ui-node ((kind i64) (key i64) (st ui/Style) (pi (list ui/PropI32))
                      (ps (list ui/PropStr)) (bs (list ui/EventBind))
                      (kids (list ui/VNode)) (ls (res/Option ui/LazySpec))
                      (ss (res/Option ui/ScrollSpec))) -> ui/VNode
-    (ui/make-vnode kind key st pi ps bs kids ls ss))
+    (mvc-ui-node-impl kind key st pi ps bs kids ls ss ""))
 
   ;; Layout-neutral zero-size non-growing box used ONLY for standalone root :when false branch.
   ;; Single-axis style updaters so paired attributes (:w/:h, :min-w/:min-h, :max-w/:max-h, :grow/:shrink) never clobber.

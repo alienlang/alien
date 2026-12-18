@@ -52,14 +52,19 @@
   (def- apply-cpu-fuse-spec ((x ten/Tensor) (spec any)) -> ten/Tensor
     (if (null spec) x (with-cpu-fusion x (car spec) (cadr spec) (car (cddr spec)))))
 
+  ;; Replaces element 4 of an op node without changing its portable content address or attrs.
+  (def- with-node-meta ((x ten/Tensor) (meta any) (tag str)) -> ten/Tensor
+    (if (fx< (len tag) 0)
+      (with-node-meta x meta tag)
+      (let ((n (ten/tensor-node x)))
+        (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x) (ten/tensor-shape x)
+                         (ten/tensor-strides x) (ten/tensor-offset x) (ten/tensor-storage x)
+                         (list 'op (cadr n) (at n 2) (at n 3) meta)))))
+
   ;; Annotates a validated primitive graph without changing its portable content address.
   ;; Callers must establish that the opcode implements the supplied expression.
   (def with-cpu-fusion ((x ten/Tensor) (verb sym) (inputs (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
-    (let ((n (ten/tensor-node x)))
-      (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x)
-                       (ten/tensor-shape x) (ten/tensor-strides x) (ten/tensor-offset x)
-                       (ten/tensor-storage x)
-                       (list 'op (cadr n) (at n 2) (at n 3) (make-cpufusion verb inputs args)))))
+    (with-node-meta x (make-cpufusion verb inputs args) ""))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal validation and shape helpers
@@ -99,37 +104,35 @@
   ;; Reuses a validated input shape for scalar/equal/1D-bias broadcasts instead of reversing both shapes.
   (def- broadcast-shape ((fn-name str) (a (list i64)) (b (list i64))) -> (list i64)
     (cond
+      ((fx< (len fn-name) 0) (broadcast-shape fn-name a b))
       ((or (null a) (null b) (_cu/cpu-shape-eq a b))
        (let ((shape (if (null a) b a)))
-         (if (shf/fast-shape-valid-p shape) shape
-           (error (cat fn-name ": broadcast: invalid input shape")))))
-      ((and (pairp a) (pairp b) (null (cdr b)) (fx= (car b) (_cu/last-i64 a)) (shf/fast-shape-valid-p a))
-       a)
-      ((and (pairp b) (pairp a) (null (cdr a)) (fx= (car a) (_cu/last-i64 b)) (shf/fast-shape-valid-p b))
-       b)
+         (if (shf/fast-shape-valid-p shape) shape (error (cat fn-name ": broadcast: invalid input shape")))))
+      ((and (pairp a) (pairp b) (null (cdr b)) (fx= (car b) (_cu/last-i64 a)) (shf/fast-shape-valid-p a)) a)
+      ((and (pairp b) (pairp a) (null (cdr a)) (fx= (car a) (_cu/last-i64 b)) (shf/fast-shape-valid-p b)) b)
       (t (unwrap-shape fn-name (shf/fast-shape-broadcast a b)))))
 
   ;; Builds a zero stride for each target axis of a rank-zero view.
   (def- zero-strides ((shape (list i64)) (out (list i64))) -> (list i64)
-    (if (null shape) out
-      (zero-strides (cdr shape) (cons 0 out))))
+    (if (null shape) out (zero-strides (cdr shape) (cons 0 out))))
 
-  ;; Expands to an already validated shape, fast-pathing equal, scalar, and 1D right-aligned bias views.
-  (def- maybe-expand ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor
+  ;; Non-acyclic expander so make-binary and t-where never inline repeated expand fast paths.
+  (def- maybe-expand-impl ((x ten/Tensor) (target-shape (list i64)) (tag str)) -> ten/Tensor
     (let ((shape (ten/tensor-shape x)))
       (cond
+        ((fx< (len tag) 0) (maybe-expand-impl x target-shape tag))
         ((_cu/cpu-shape-eq shape target-shape) x)
         ((and (null shape) (null (ten/tensor-strides x)))
-         (ten/make-view-tensor 'expand x target-shape (zero-strides target-shape nil)
-                               (ten/tensor-offset x) (list target-shape)))
-        ((and (pairp shape) (null (cdr shape)) (pairp target-shape)
-              (fx= (car shape) (_cu/last-i64 target-shape)))
+         (ten/make-view-tensor 'expand x target-shape (zero-strides target-shape nil) (ten/tensor-offset x) (list target-shape)))
+        ((and (pairp shape) (null (cdr shape)) (pairp target-shape) (fx= (car shape) (_cu/last-i64 target-shape)))
          (let ((st (ten/tensor-strides x)))
            (if (and (pairp st) (null (cdr st)) (fx>= (car st) 0) (fx<= (car st) 1152921504606846975))
-             (ten/make-view-tensor 'expand x target-shape (bias-expand-strides target-shape (car st))
-                                   (ten/tensor-offset x) (list target-shape))
+             (ten/make-view-tensor 'expand x target-shape (bias-expand-strides target-shape (car st)) (ten/tensor-offset x) (list target-shape))
              (ten/t-expand x target-shape))))
         (t (ten/t-expand x target-shape)))))
+
+  ;; Expands to an already validated shape, fast-pathing equal, scalar, and 1D right-aligned bias views.
+  (def- maybe-expand ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor (maybe-expand-impl x target-shape ""))
 
   ;; Builds a unary op Tensor preserving input dtype and shape.
   (def- make-unary ((op sym) (x ten/Tensor)) -> ten/Tensor
@@ -143,75 +146,57 @@
 
   ;; Builds a binary op Tensor with right-aligned broadcasting and dtype validation.
   (def- make-binary ((fn-name str) (op sym) (out-dt-override any) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (let* ((dta (ten/tensor-dtype a))
-           (dtb (ten/tensor-dtype b)))
+    (let ((dta (ten/tensor-dtype a)) (dtb (ten/tensor-dtype b)))
       (if (not (eq dta dtb))
         (error (cat fn-name ": dtype mismatch"))
-        (let* ((sa (ten/tensor-shape a))
-               (sb (ten/tensor-shape b))
-               (out-dt (if (null out-dt-override) dta out-dt-override)))
+        (let ((sa (ten/tensor-shape a)) (sb (ten/tensor-shape b)) (out-dt (if (null out-dt-override) dta out-dt-override)))
           (if (_cu/cpu-shape-eq sa sb)
             (ten/make-op-tensor-raw op out-dt sa (list a b) '())
-            (let* ((out-shape (broadcast-shape fn-name sa sb))
-                   (ae (maybe-expand a out-shape))
-                   (be (maybe-expand b out-shape)))
-              (ten/make-op-tensor-raw op out-dt out-shape (list ae be) '())))))))
+            (let ((out-shape (broadcast-shape fn-name sa sb)))
+              (ten/make-op-tensor-raw op out-dt out-shape (list (maybe-expand a out-shape) (maybe-expand b out-shape)) '())))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unary ops
   ;; ---------------------------------------------------------------------------
 
   ;; Elementwise negation (-x).
-  (def t-neg ((x ten/Tensor)) -> ten/Tensor
-    (make-unary 'neg x))
+  (def t-neg ((x ten/Tensor)) -> ten/Tensor (make-unary 'neg x))
 
   ;; Elementwise absolute value (|x|).
-  (def t-abs ((x ten/Tensor)) -> ten/Tensor
-    (make-unary 'abs x))
+  (def t-abs ((x ten/Tensor)) -> ten/Tensor (make-unary 'abs x))
 
   ;; Elementwise exponential (exp(x)).
-  (def t-exp ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-exp" 'exp x))
+  (def t-exp ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-exp" 'exp x))
 
   ;; Elementwise natural logarithm (log(x)).
-  (def t-log ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-log" 'log x))
+  (def t-log ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-log" 'log x))
 
   ;; Elementwise square root (sqrt(x)).
-  (def t-sqrt ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-sqrt" 'sqrt x))
+  (def t-sqrt ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sqrt" 'sqrt x))
 
   ;; Elementwise reciprocal square root (1 / sqrt(x)).
-  (def t-rsqrt ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-rsqrt" 'rsqrt x))
+  (def t-rsqrt ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-rsqrt" 'rsqrt x))
 
   ;; Elementwise hyperbolic tangent (tanh(x)).
-  (def t-tanh ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-tanh" 'tanh x))
+  (def t-tanh ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-tanh" 'tanh x))
 
   ;; Elementwise logistic sigmoid (1 / (1 + exp(-x))).
-  (def t-sigmoid ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-sigmoid" 'sigmoid x))
+  (def t-sigmoid ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sigmoid" 'sigmoid x))
 
   ;; Elementwise rectified linear unit (max(x, 0), NaN-propagating).
-  (def t-relu ((x ten/Tensor)) -> ten/Tensor
-    (make-unary 'relu x))
+  (def t-relu ((x ten/Tensor)) -> ten/Tensor (make-unary 'relu x))
 
   ;; Elementwise SiLU / Swish activation (x * sigmoid(x)).
-  (def t-silu ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-silu" 'silu x))
+  (def t-silu ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-silu" 'silu x))
 
   ;; Elementwise exact GELU activation.
-  (def t-gelu ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-gelu" 'gelu x))
+  (def t-gelu ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-gelu" 'gelu x))
 
   ;; Elementwise sine (sin(x)).
-  (def t-sin ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-sin" 'sin x))
+  (def t-sin ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sin" 'sin x))
 
   ;; Elementwise cosine (cos(x)).
-  (def t-cos ((x ten/Tensor)) -> ten/Tensor
-    (make-float-unary "t-cos" 'cos x))
+  (def t-cos ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-cos" 'cos x))
 
   ;; Casts a Tensor elementwise to target-dtype.
   (def t-cast ((x ten/Tensor) (target-dtype sym)) -> ten/Tensor
@@ -859,8 +844,7 @@
                 (total (fx+ md (if has-bias (fx* 2 d) d))))
            (if (or (fx< d 1) (not (fx= (ten/tensor-rank w) 1)) (not (fx= (car (ten/tensor-shape w)) d)))
              (error "t-layer-norm-bwd: weight w must be f32 of shape (D,)")
-             (ten/make-op-tensor 'layer-norm-bwd 'f32 (list total) (list dy x w)
-                                 (list eps (if has-bias 1 0)))))))))
+             (ten/make-op-tensor 'layer-norm-bwd 'f32 (list total) (list dy x w) (list eps (if has-bias 1 0)))))))))
   ;; CR1-W3 end
 
   ;; Averages only valid targets, masking ignored logits before log-softmax and widening half logits.
@@ -1277,8 +1261,7 @@
         (t
          (let ((b (fx- (car osh) 1))
                (d (_cu/nth-i64 vsh 1)))
-           (ten/make-op-tensor 'jagged-to-padded dt (list b max-len d)
-                               (list values offsets) (list max-len pad-val)))))))
+           (ten/make-op-tensor 'jagged-to-padded dt (list b max-len d) (list values offsets) (list max-len pad-val)))))))
 
   ;; Converts padded dense (B, max-len, D) + offsets (B+1,) into jagged CSR (total-len, D).
   (def t-padded-to-jagged ((dense ten/Tensor) (offsets ten/Tensor) (total-len i64)) -> ten/Tensor
@@ -1300,8 +1283,7 @@
          (error "t-padded-to-jagged: dense row width D must be positive"))
         (t
          (let ((d (_cu/nth-i64 dsh 2)))
-           (ten/make-op-tensor 'padded-to-jagged dt (list total-len d)
-                               (list dense offsets) (list total-len)))))))
+           (ten/make-op-tensor 'padded-to-jagged dt (list total-len d) (list dense offsets) (list total-len)))))))
 
   ;; Stable argsort along axis returning i64 indices of identical shape (matches torch.argsort(stable=True)).
   (def t-argsort ((x ten/Tensor) (axis i64) (descending-p bool)) -> ten/Tensor
@@ -1402,8 +1384,7 @@
                 (ins (if (null rel-bias-opt)
                        (list q k v seq-offsets)
                        (list q k v seq-offsets rel-bias-opt))))
-           (ten/make-op-tensor 'hstu-attn-fwd 'f32 qsh ins
-                               (list scale norm-mode causal-p max-s bias-h)))))))
+           (ten/make-op-tensor 'hstu-attn-fwd 'f32 qsh ins (list scale norm-mode causal-p max-s bias-h)))))))
 
   ;; Fused tiled jagged Flash-HSTU backward returning packed 1D f32 [dQ | dK | dV | d_rel_bias].
   ;; For a dense bias the d_bias tail has its (Bb, Hb, max_S, max_S) numel, reduced deterministically (CR1-W7).
@@ -1448,8 +1429,7 @@
                 (ins (if (null rel-bias-opt)
                        (list dout q k v seq-offsets)
                        (list dout q k v seq-offsets rel-bias-opt))))
-           (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins
-                               (list scale norm-mode causal-p max-s bias-h)))))))
+           (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins (list scale norm-mode causal-p max-s bias-h)))))))
 
   ;; CR1-W2 begin
   ;; Computes D + T*(T+1)/2 with 61-bit fixnum overflow checks, aborting with ctx on overflow.
@@ -1510,8 +1490,7 @@
                 (t-cnt (_cu/nth-i64 ssh 1))
                 (d (_cu/nth-i64 dsh 1))
                 (out-dim (interact-dot-out-dim t-cnt d "t-dot-interact")))
-           (ten/make-op-tensor 'dot-interact-fwd 'f32
-                               (interact-dot-checked-shape (list b out-dim) "t-dot-interact")
+           (ten/make-op-tensor 'dot-interact-fwd 'f32 (interact-dot-checked-shape (list b out-dim) "t-dot-interact")
                                (list dense sparse) '()))))))
 
   ;; Fused DLRM dot-interaction backward returning packed 1D f32 [d_dense (B*D) | d_sparse (B*T*D)].
@@ -1540,8 +1519,7 @@
            (if (not (fx= (_cu/nth-i64 gsh 1) exp-out))
              (error "t-dot-interact-bwd: dout width must equal D + T*(T+1)/2")
              (let ((total-out (interact-dot-packed-numel b t-cnt d "t-dot-interact-bwd")))
-               (ten/make-op-tensor 'dot-interact-bwd 'f32
-                                   (interact-dot-checked-shape (list total-out) "t-dot-interact-bwd")
+               (ten/make-op-tensor 'dot-interact-bwd 'f32 (interact-dot-checked-shape (list total-out) "t-dot-interact-bwd")
                                    (list dout dense sparse) '()))))))))
 
   ;; Fused multi-table batched embedding forward (f32/bf16/f16 weights -> [B, T, D] f32).
@@ -1570,8 +1548,7 @@
                 (ins (if (null psw-opt)
                        (list weights row-offs indices bag-offs)
                        (list weights row-offs indices bag-offs psw-opt))))
-           (ten/make-op-tensor 'tbe-fwd 'f32 (list batch num-tables dim) ins
-                               (list batch num-tables dim mode-code)))))))
+           (ten/make-op-tensor 'tbe-fwd 'f32 (list batch num-tables dim) ins (list batch num-tables dim mode-code)))))))
   ;; Interleaved-pair rotary embedding rotating (x_{2k}, x_{2k+1}) by (cos, sin) [..., L, D/2].
   (def t-rope-interleaved ((x ten/Tensor) (cos ten/Tensor) (sin ten/Tensor)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
