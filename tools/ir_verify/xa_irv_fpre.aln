@@ -711,9 +711,20 @@
   (or (and (fx= map-sel 1)
            (or (fx= op 17) (fx= op 19) (fx= op 23) (fx= op 41) (fx= op 43)
                (fx= op 126) (fx= op 127) (fx= op 174) (fx= op 214) (fx= op 231)))
-      (and (fx= map-sel 2) (or (fx= op 46) (fx= op 47) (fx= op 142)))
+      (and (fx= map-sel 2)
+           (or (fx= op 46) (fx= op 47) (fx= op 138) (fx= op 139) (fx= op 142)
+               (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 37))
+               (and (fx>= op 48) (fx<= op 53)) (and (fx>= op 160) (fx<= op 163))))
       (and (fx= map-sel 3)
-           (or (and (fx>= op 20) (fx<= op 23)) (fx= op 25) (fx= op 29) (fx= op 57)))))
+           (or (and (fx>= op 20) (fx<= op 23)) (fx= op 25) (fx= op 27) (fx= op 29) (fx= op 57) (fx= op 59)))))
+
+;; Conservative byte width of a RIP-relative access classified by `rk` (`write64`/`read64` -> 64, `32` -> 32, `16` -> 16, else 8).
+(def- xav-fp-rk-width (rk) -> i64
+  (cond
+    ((or (eq rk 'write64) (eq rk 'read64)) 64)
+    ((or (eq rk 'write32) (eq rk 'read32)) 32)
+    ((or (eq rk 'write16) (eq rk 'read16)) 16)
+    (t 8)))
 
 ;; Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 ;; Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
@@ -747,7 +758,7 @@
                   (wr-p (xav-fp-vex-wr-op-p map-sel op))
                   (rip-p (at mr 4))
                   (rip-a (if rip-p (fx+ (fx+ pc (fx- p-end p0)) (at mr 5)) 0))
-                  (rk (if rip-p (if wr-p 'write 'read) nil)))
+                  (rk (if rip-p (if wr-p 'write32 'read32) nil)))
              (if (or (fx< p-imm 0) (fx> p-end end))
                (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
                (vec (fx- p-end p0) 'other 0 0 rk rip-a nil fpx '(kill-all))))))))))
@@ -777,7 +788,7 @@
                (wr-p (xav-fp-vex-wr-op-p map-sel op))
                (rip-p (at mr 4))
                (rip-a (if rip-p (fx+ (fx+ pc (fx- p-end p0)) (at mr 5)) 0))
-               (rk (if rip-p (if wr-p 'write 'read) nil)))
+               (rk (if rip-p (if wr-p 'write64 'read64) nil)))
           (if (or (fx< p-imm 0) (fx> p-end end))
             (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
             (vec (fx- p-end p0) 'other 0 0 rk rip-a nil fpx '(kill-all))))))))
@@ -797,7 +808,8 @@
 (def- xav-fp-dec-0f ((s str) (p0 i64) (p2 i64) (end i64) (pc i64) (rex-r i64) (rex-x i64) (rex-b i64)) -> vec
   (if (fx>= p2 end)
     (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
-    (let ((op (at s p2)) (p3 (fx+ p2 1)))
+    (let ((op (at s p2))
+          (p3 (fx+ p2 1)))
       (cond
         ((and (fx>= op 128) (fx<= op 143))
          (if (fx> (fx+ p3 4) end) (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
@@ -814,9 +826,10 @@
            (let* ((op3 (at s p3))
                   (mr (xav-fp-dec-modrm s (fx+ p3 1) end rex-r rex-x rex-b))
                   (pe (if (fx= op 58) (fx+ (at mr 0) 1) (at mr 0)))
+                  (wr3 (and (fx= op 58) (fx>= op3 20) (fx<= op3 23)))
                   (fpx (if (and (fx= op 58) (fx= op3 11)) 'sse41 nil)))
              (if (or (fx< (at mr 0) 0) (fx> pe end)) (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
-               (vec (fx- pe p0) 'other 0 0 (if (at mr 4) 'read nil)
+               (vec (fx- pe p0) 'other 0 0 (if (at mr 4) (if wr3 'write16 'read16) nil)
                  (if (at mr 4) (fx+ (fx+ pc (fx- pe p0)) (at mr 5)) 0) nil fpx '(kill-all))))))
         ((not (xav-fp-0f-modrm-ok-p op)) (vec -1 'other 0 0 nil 0 nil nil '(kill-all)))
         (t
@@ -828,8 +841,16 @@
                 (wr-p (or (fx= op 17) (fx= op 19) (fx= op 23) (fx= op 41) (fx= op 43) (fx= op 126) (fx= op 127)
                           (fx= op 171) (fx= op 174) (fx= op 176) (fx= op 177) (fx= op 179) (fx= op 186) (fx= op 187)
                           (fx= op 192) (fx= op 193) (fx= op 214) (fx= op 231) (and (fx>= op 144) (fx<= op 159))))
+                (sse16-p (or (fx<= op 47) (and (fx>= op 80) (fx<= op 127)) (fx>= op 194)))
                 (rip-p (at mr 4))
                 (rip-a (if rip-p (fx+ (fx+ pc (fx- pe p0)) (at mr 5)) 0))
+                (rk
+                  (if rip-p
+                    (cond
+                      (sse16-p (if wr-p 'write16 'read16))
+                      (wr-p 'write)
+                      (t 'read))
+                    nil))
                 (rop (cond
                        ((or (fx= op 31) (fx= op 16) (fx= op 40) (and (fx>= op 81) (fx<= op 95))
                             (fx= op 110) (fx= op 111)) '(nop))
@@ -840,7 +861,7 @@
                        ((or (fx= op 46) (fx= op 47)) '(kill-flags))
                        (t '(kill-all)))))
            (if (or (fx< p-imm 0) (fx> pe end)) (vec -1 'other 0 0 nil 0 nil nil '(kill-all))
-             (vec (fx- pe p0) (if (fx= op 31) 'nop 'other) 0 0 (if rip-p (if wr-p 'write 'read) nil)
+             (vec (fx- pe p0) (if (fx= op 31) 'nop 'other) 0 0 rk
                rip-a nil nil rop))))))))
 
 ;; True when 1-byte `op` is an ALU `r/m, r` opcode (`00,01,08,09,10,11,18,19,20,21,28,29,30,31,38,39`).
@@ -1217,6 +1238,7 @@
     (vec "" (reverse edges) (reverse cedges) entries)
     (let* ((ins (at insts i)) (pc (at ins 0)) (kd (at ins 2)) (tgt (at ins 3))
            (rk (at ins 5)) (ra (at ins 6)) (imms (at ins 7)) (fpx (at ins 8))
+           (mw (if (null rk) 0 (xav-fp-rk-width rk)))
            (nm (at it 0)) (ist (at it 2)) (ien (at it 3))
            (det-p (fx= ist det-st))
            (s41-det-p (and (eq (at it 1) 'stub) (equal nm "m4b_detect_sse41")))
@@ -1227,17 +1249,14 @@
         ((and (eq (at it 1) 'stub) (not (null fpx))
               (not (and (or (eq fpx 'avx2) (eq fpx 'avx512)) (xav-fp-hw-avx2-stub-p nm))))
          (vec (cat "stub " nm " contains forbidden FMA/F16C instruction") nil nil nil))
-        ((and (not (null rk)) (or (xav-fp-overlap-flag-p ra 8 g-fma) (xav-fp-overlap-flag-p ra 8 g-f16))
-              (or (eq rk 'lea) (and (not det-p) (eq rk 'write))
-                  (and (not det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
+        ((and (not (null rk)) (or (xav-fp-overlap-flag-p ra mw g-fma) (xav-fp-overlap-flag-p ra mw g-f16))
+              (or (eq rk 'lea) (and (not det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
          (vec (cat nm "@" (str pc) ": forbidden RIP-relative access to guard flag (" (str rk) ")") nil nil nil))
-        ((and (not (null rk)) (fx> g-s41 0) (xav-fp-overlap-flag-p ra 8 g-s41)
-              (or (eq rk 'lea) (and (not s41-det-p) (eq rk 'write))
-                  (and (not s41-det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
+        ((and (not (null rk)) (fx> g-s41 0) (xav-fp-overlap-flag-p ra mw g-s41)
+              (or (eq rk 'lea) (and (not s41-det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
          (vec (cat nm "@" (str pc) ": forbidden RIP-relative access to guard flag (" (str rk) ")") nil nil nil))
-        ((and (not (null rk)) (fx> g-512 0) (xav-fp-overlap-flag-p ra 8 g-512)
-              (or (eq rk 'lea) (and (not a512-det-p) (eq rk 'write))
-                  (and (not a512-det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
+        ((and (not (null rk)) (fx> g-512 0) (xav-fp-overlap-flag-p ra mw g-512)
+              (or (eq rk 'lea) (and (not a512-det-p) (not (or (eq rk 'load) (eq rk 'cmp0) (eq rk 'test))))))
          (vec (cat nm "@" (str pc) ": forbidden RIP-relative access to guard flag (" (str rk) ")") nil nil nil))
         ((and (not (null rk)) (fx>= ra dv) (fx< ra rw-end) (not (xav-fp-in-data-objs-p dranges ra)))
          (vec (cat nm "@" (str pc) ": RIP-relative RW reference outside data-objs: " (str ra)) nil nil nil))
@@ -2107,7 +2126,7 @@
          (iv (vec (vec "m4b_detect_cpu_features" 'stub det-st det-en nil "" nil)
                   it
                   (vec "xfn_target" 'user 4196352 4196416 "target" "" nil)))
-         (dranges (list (cons g-fma (fx+ g-fma 8)) (cons g-f16 (fx+ g-f16 8))
+         (dranges (list (cons dv g-fma) (cons g-fma (fx+ g-fma 8)) (cons g-f16 (fx+ g-f16 8))
                         (cons g-s41 (fx+ g-s41 8)) (cons g-512 (fx+ g-512 8))))
          (dr (xav-fp-decode-item-loop elf 1024 (fx+ 1024 (len raw)) vbase 0 (map) nil)))
     (if (not (equal (at dr 0) ""))
@@ -2156,6 +2175,33 @@
           (list "rspw-kills-spill" "xfn_u" 'user c-rspw "UNGUARDED")
           (list "pop-kills-spill" "xfn_u" 'user c-pop "UNGUARDED")
           (list "pos-slot-kills-spill" "xfn_u" 'user c-pos "UNGUARDED"))))
+
+;; Build straddling-width (16B SSE / 32B VEX / 64B EVEX + vextractf64x4) RIP-relative guard-flag unit cases.
+(def- xav-fp-u-straddle-cases ((st i64) (g-fma i64) (g-512 i64)) -> list
+  (let* ((g5 (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-512)
+                  (xav-fp-u-bytes '(77 133 219 117 1 195) nil)))
+         (gl (len g5))
+         (ev64-hit (cat g5 (xav-fp-u-bytes '(98 241 124 72 17 5) nil)
+                        (xav-fp-u-rel32 (fx+ st (fx+ gl 10)) (fx- g-fma 56)) (xav-fp-u-bytes '(195) nil)))
+         (ev64-ok (cat g5 (xav-fp-u-bytes '(98 241 124 72 17 5) nil)
+                       (xav-fp-u-rel32 (fx+ st (fx+ gl 10)) (fx- g-fma 64)) (xav-fp-u-bytes '(195) nil)))
+         (ext-hit (cat g5 (xav-fp-u-bytes '(98 243 253 72 27 5) nil)
+                       (xav-fp-u-rel32 (fx+ st (fx+ gl 11)) (fx- g-fma 8)) (xav-fp-u-bytes '(0 195) nil)))
+         (vex32-hit (cat g5 (xav-fp-u-bytes '(197 252 17 5) nil)
+                         (xav-fp-u-rel32 (fx+ st (fx+ gl 8)) (fx- g-fma 24)) (xav-fp-u-bytes '(195) nil)))
+         (sse16-hit (cat (xav-fp-u-bytes '(15 17 5) nil)
+                         (xav-fp-u-rel32 (fx+ st 7) (fx- g-fma 8)) (xav-fp-u-bytes '(195) nil)))
+         (sc8-ok (cat (xav-fp-u-bytes '(72 137 5) nil)
+                      (xav-fp-u-rel32 (fx+ st 7) (fx- g-fma 8)) (xav-fp-u-bytes '(195) nil)))
+         (movzx-ok (cat (xav-fp-u-bytes '(15 182 5) nil)
+                        (xav-fp-u-rel32 (fx+ st 7) (fx- g-fma 8)) (xav-fp-u-bytes '(195) nil))))
+    (list (list "evex64-straddle-flag" "xfn_u" 'user ev64-hit "forbidden RIP-relative access to guard flag (write64)")
+          (list "evex64-adjacent-ok" "xfn_u" 'user ev64-ok "GUARDED")
+          (list "evex-vextractf64x4-straddle" "xfn_u" 'user ext-hit "forbidden RIP-relative access to guard flag (write64)")
+          (list "vex32-straddle-flag" "xfn_u" 'user vex32-hit "forbidden RIP-relative access to guard flag (write32)")
+          (list "sse16-straddle-flag" "xfn_u" 'user sse16-hit "forbidden RIP-relative access to guard flag (write16)")
+          (list "scalar8-adjacent-ok" "xfn_u" 'user sc8-ok "GUARDED")
+          (list "movzx-adjacent-ok" "xfn_u" 'user movzx-ok "GUARDED"))))
 
 ;; Run all direct decoder, code-pointer, and guard-dataflow unit tests; return "" on PASS.
 (def xav-fpre-decoder-unit-tests () -> str
@@ -2276,8 +2322,9 @@
                       (list "evex-fma-unguarded-rej" "xfn_u" 'user evex-fma-ret "unguarded AVX-512 EVEX instruction")
                       (list "highbyte" "rt_unit" 'rt c-hb1 "UNGUARDED")
                       (list "highbyte2" "rt_unit" 'rt c-hb2 "UNGUARDED")))
-         (e1 (xav-fp-u-run-cases cases)))
-    (if (equal e1 "") (xav-fp-u-run-cases (xav-fp-u-call-cases st g-fma tgt fma-ret)) e1)))
+         (e1 (xav-fp-u-run-cases cases))
+         (e2 (if (equal e1 "") (xav-fp-u-run-cases (xav-fp-u-call-cases st g-fma tgt fma-ret)) e1)))
+    (if (equal e2 "") (xav-fp-u-run-cases (xav-fp-u-straddle-cases st g-fma g-512)) e2)))
 
 ;; Run a list of `(tag nm kd raw want)` direct decoder unit cases; return "" on all-pass or first failure message.
 (def- xav-fp-u-run-cases ((cs list)) -> str

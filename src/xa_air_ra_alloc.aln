@@ -187,6 +187,13 @@
     ((not m2m) (car (car rtmps)))
     (t (xa-air-ra-parcopy-pick-rtmp rem p0 (cdr rtmps) m2m))))
 
+;; First pending copy of `rem` whose destination is a register (string name), or nil.
+(def- xa-air-ra-parcopy-find-reg-pair (rem)
+  (cond
+    ((null rem) nil)
+    ((stringp (car (car rem))) (car rem))
+    (t (xa-air-ra-parcopy-find-reg-pair (cdr rem)))))
+
 ;; True when a copy of `copies` reads or writes location `loc`.
 (def- xa-air-ra-parcopy-touches-p (copies loc)
   (cond
@@ -196,8 +203,9 @@
 
 ;; Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
 ;; steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
-;; and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
-;; one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+;; and one exists, a register destination when `cycle-tmp` is a wide vector temp (`zmm-tmp`/`ymm-tmp`, avoiding 8B/16B
+;; slot writes followed by 64B/32B `vmovupd` loads from uninitialized stack bytes), else the first pending copy's; its
+;; temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when one may, else `slot-cycle-tmp` or `cycle-tmp`.
 (def- xa-air-ra-parcopy-loop (rem cycle-tmp mem-tmp slot-cycle-tmp rtmps steps max-steps acc)
   (cond
     ((null rem) (reverse acc))
@@ -213,7 +221,10 @@
              nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps (fx+ steps 1) max-steps
              (xa-air-ra-parcopy-emit-mov (car p) (cdr p) mem-tmp acc)))
          (let* ((slot-p (if (null slot-cycle-tmp) nil (xa-air-ra-parcopy-find-slot-pair rem)))
-                (p0 (if (null slot-p) (car rem) slot-p))
+                (wide-tmp-p (and (null slot-p) (pairp cycle-tmp)
+                                 (or (eq (car cycle-tmp) 'zmm-tmp) (eq (car cycle-tmp) 'ymm-tmp))))
+                (reg-p (if wide-tmp-p (xa-air-ra-parcopy-find-reg-pair rem) nil))
+                (p0 (cond ((not (null slot-p)) slot-p) ((not (null reg-p)) reg-p) (t (car rem))))
                 (rt (xa-air-ra-parcopy-pick-rtmp rem p0 rtmps 'unknown))
                 (d0 (car p0))
                 (ctmp (cond ((not (null rt)) rt) ((not (null slot-p)) slot-cycle-tmp) (t cycle-tmp)))

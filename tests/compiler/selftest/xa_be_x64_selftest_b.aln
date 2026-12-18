@@ -742,6 +742,25 @@
         (or has-ld (and (fx= op 291) (fx= (nth 2 ins) 5)))
         (or has-ext (fx= op 305))))))
 
+;; True when every cycle break through wide temp `wtmp` (`(zmm-tmp)` / `(ymm-tmp)`) stores a wide register into `wtmp`
+;; rather than writing an 8B/16B stack slot into `wtmp` and reloading 64B/32B from uninitialized stack bytes.
+(def- xa-be-x64-st-wide-tmp-safe-p (movs wtmp)
+  (cond
+    ((null movs) t)
+    ((and (equal (nth 1 (car movs)) wtmp) (not (stringp (nth 2 (car movs))))) nil)
+    (t (xa-be-x64-st-wide-tmp-safe-p (cdr movs) wtmp))))
+
+;; Verify mixed wide-register + spilled-slot cycles break at the register for both `zmm-tmp` and `ymm-tmp`.
+(def- xa-be-x64-st-wide-slot-cycle-ok ()
+  (let* ((zm (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "zmm6") (cons "zmm6" (list 'raw-slot 0)) (cons "zmm0" "zmm1"))
+               "r11" nil))
+         (ym (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "ymm6") (cons "ymm6" (list 'raw-slot 0)) (cons "ymm0" "ymm1"))
+               "r11" nil)))
+    (and (pairp zm) (not (eq (car zm) 'err)) (xa-be-x64-st-wide-tmp-safe-p zm (list 'zmm-tmp))
+         (pairp ym) (not (eq (car ym) 'err)) (xa-be-x64-st-wide-tmp-safe-p ym (list 'ymm-tmp)))))
+
 ;; AVX2/AVX-512 dual/triple-width regression checks (part of xa-be-x64-simd-selftest).
 (def xa-be-x64-avx2-dual-selftest ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-src)))
@@ -760,6 +779,7 @@
       (cons (if (xa-air-err-p res) (list 'avx2-ops (cdr res)) nil))
       (cons (if (xa-air-err-p zres) (list 'zmm-parcopy (cdr zres)) nil))
       (cons (if (and (not (null zir)) (xa-be-x64-st-zmm-cycle-ok zir nil nil nil)) nil (list 'zmm-parcopy-tmp3 zir)))
+      (cons (if (xa-be-x64-st-wide-slot-cycle-ok) nil (list 'wide-slot-cycle)))
       (cons (if (and (xa-be-x64-ir-has-op-p ir 212) (xa-be-x64-ir-has-op-p ir 213) (xa-be-x64-ir-has-op-p ir 214)
                      (xa-be-x64-ir-has-op-p ir 165) (xa-be-x64-ir-has-op-p ir 109) (xa-be-x64-ir-has-op-p ir 105)
                      (xa-be-x64-st-avx2-flag-p ir))
