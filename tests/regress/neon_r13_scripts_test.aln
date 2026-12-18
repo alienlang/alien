@@ -942,25 +942,30 @@
                               (not (fx= (nth 0 (r13-exec (list "test" "-e" (cat flag-dir "/--bogus-flag")))) 0)))
                "run_media_tests rejects unknown flags with exit 2 without creating dir"
                (cat (nth 1 r-mb) (nth 2 r-mb))))
-         ;; Pin longest-def EOF boundary: 150-line final def passes, 151-line final def (with or without trailing blanks) fails.
+         ;; Pin longest-def-src EOF boundary: 150-line final def passes, 151-line final def (with or without trailing blanks) fails.
          (probe-file (cat work "/probe_longest_def.aln"))
          (_wp (write-file probe-file
                 (cat (read-file media-script)
                      "\n(def probe-mk-lines ((n i64) (acc (list str))) -> (list str)\n"
                      "  (if (fx<= n 0) acc (probe-mk-lines (fx- n 1) (cons \"  1\" acc))))\n"
+                     "(def- probe-join-lines ((xs (list str)) (b !strbuf) (sep bool)) -> str\n"
+                     "  (if (null xs) (strbuf-to-str b)\n"
+                     "    (let* (((b1 !strbuf) (if sep (strbuf-push-byte! b 10) b))\n"
+                     "           ((b2 !strbuf) (strbuf-push-str! b1 (car xs))))\n"
+                     "      (probe-join-lines (cdr xs) b2 t))))\n"
                      "(def probe-longest-def () -> str\n"
                      "  (let* ((l150 (cons \"(def ok-150 ()\" (append (probe-mk-lines 148 nil) (list \"  0)\"))))\n"
                      "         (l151 (cons \"(def bad-151 ()\" (append (probe-mk-lines 149 nil) (list \"  0)\"))))\n"
                      "         (l151b (append l151 (list \"\" \"   \")))\n"
-                     "         (r150 (longest-def l150 0 -1 \"\" 0 \"\"))\n"
-                     "         (r151 (longest-def l151 0 -1 \"\" 0 \"\"))\n"
-                     "         (r151b (longest-def l151b 0 -1 \"\" 0 \"\")))\n"
+                     "         (r150 (longest-def-src (probe-join-lines l150 (strbuf-new 512) nil)))\n"
+                     "         (r151 (longest-def-src (probe-join-lines l151 (strbuf-new 512) nil)))\n"
+                     "         (r151b (longest-def-src (probe-join-lines l151b (strbuf-new 512) nil))))\n"
                      "    (cat \"R150=\" r150 \"|R151=\" r151 \"|R151B=\" r151b)))\n")))
          (r-ld (r13-exec (list alien-bin "--lib-dir" lib-dir "--jit-aln" probe-file "--run" "probe-longest-def")))
          (_4 (r13-assert (and (fx= (nth 0 r-ld) 0)
                               (r13-contains (nth 1 r-ld)
                                 "R150=|R151=(def bad-151 () spans 151 lines|R151B=(def bad-151 () spans 151 lines"))
-               "run_media_tests longest-def pins 150-pass vs 151-fail at EOF"
+               "run_media_tests longest-def-src pins 150-pass vs 151-fail at EOF"
                (cat (nth 1 r-ld) (nth 2 r-ld)))))
     t))
 
