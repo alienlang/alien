@@ -6,27 +6,27 @@
   "environment": {
     "host_os": "Linux",
     "host_arch": "x86_64",
-    "c_compiler": "clang 22.1.3 (-O2 -fno-fast-math -ffp-contract=off)",
+    "c_compiler": "clang 23.1.3 (-O2 -fno-fast-math -ffp-contract=off)",
     "node_version": "v24.19.0",
     "bun_version": "1.3.11",
     "aarch64_note": "AArch64 timings are emulated under qemu-aarch64 -cpu max and are integration evidence only, not physical hardware benchmarks"
   },
   "object_and_module_sizes_bytes": {
     "executor_budget_bytes": 200000,
-    "alien_w7_lib_entry_x86_64_o": 175304,
-    "alien_w7_lib_entry_aarch64_o": 140240,
-    "alien_w7_lib_entry_aarch64_dotprod_o": 140208,
-    "alien_kernels_q8_pure_only_x86_64_o": 119888,
-    "alien_kernels_q8_pure_only_aarch64_o": 106384,
-    "alien_kernels_q8_pure_only_aarch64_dotprod_o": 106336,
-    "alien_kernels_q8_pure_only_wasm32_stripped": 3191,
-    "alien_w7_lib_entry_wasm32_stripped": 52566,
-    "alien_w7_lib_entry_wasm32_named": 58362,
-    "c11_ampk_tier_wasm_simd128": 653
+    "alien_w7_lib_entry_x86_64_o": 166056,
+    "alien_w7_lib_entry_aarch64_o": 136824,
+    "alien_w7_lib_entry_aarch64_dotprod_o": 136792,
+    "alien_kernels_q8_pure_only_x86_64_o": 132688,
+    "alien_kernels_q8_pure_only_aarch64_o": 111192,
+    "alien_kernels_q8_pure_only_aarch64_dotprod_o": 111160,
+    "alien_kernels_q8_pure_only_wasm32_stripped": 2774,
+    "alien_w7_lib_entry_wasm32_stripped": 63381,
+    "alien_w7_lib_entry_wasm32_named": 69313,
+    "c11_ampk_tier_wasm_simd128": 688
   },
   "instruction_audit": {
     "air_l": {
-      "l_f16_widen": 11,
+      "l_f16_widen": 13,
       "v_mul": 1,
       "v_add": 4,
       "v_sdot": 1,
@@ -35,14 +35,14 @@
       "compiler_gaps_verified": 6
     },
     "x86_64_lib_o": {
-      "vcvtph2ps": 11,
+      "vcvtph2ps": 13,
       "pmuludq": 2,
       "paddd": 6,
       "pmaddwd": 2,
       "fma": 0
     },
     "aarch64_lib_o": {
-      "fcvt_s_h": 11,
+      "fcvt_s_h": 13,
       "mul_v4s": 1,
       "add_v4s": 5,
       "sdot_baseline": 0,
@@ -65,14 +65,14 @@
     },
     "wasm32_kernel_fn_isum_i32_loop": {
       "function": "ml_mobile.kernels_q8/isum-i32-loop",
-      "total_simd128_ops": 25,
+      "total_simd128_ops": 35,
       "relaxed_simd_ops": 0,
-      "i32x4_mul": 1,
-      "i32x4_add": 4,
+      "i32x4_mul": 2,
+      "i32x4_add": 8,
       "i32x4_extract_lane": 12,
-      "v128_load": 2,
+      "v128_load": 4,
       "v128_const": 3,
-      "v128_or": 3
+      "v128_or": 6
     }
   },
   "timings_ns_per_op": {
@@ -84,16 +84,16 @@
       "dot_iters": 10000,
       "gemv_iters": 200,
       "call_crossing_noop": 2,
-      "copy_only_k2048": 144,
-      "c11_scalar_dot_k2048": 359,
-      "alien_resident_u8_dot_k2048": 2190,
-      "alien_resident_i32_simd_dot_k2048": 3376,
-      "alien_e2e_copy_dot_k2048": 2518,
-      "alien_e2e_nocopy_dot_k2048": 5009,
-      "c11_scalar_gemv_64x2048": 23867,
-      "alien_resident_gemv_64x2048": 149138,
-      "alien_e2e_copy_gemv_64x2048": 152298,
-      "alien_e2e_nocopy_gemv_64x2048": 312032
+      "copy_only_k2048": 132,
+      "c11_scalar_dot_k2048": 366,
+      "alien_resident_u8_dot_k2048": 1586,
+      "alien_resident_i32_simd_dot_k2048": 3739,
+      "alien_e2e_copy_dot_k2048": 1784,
+      "alien_e2e_nocopy_dot_k2048": 4881,
+      "c11_scalar_gemv_64x2048": 23099,
+      "alien_resident_gemv_64x2048": 101772,
+      "alien_e2e_copy_gemv_64x2048": 105539,
+      "alien_e2e_nocopy_gemv_64x2048": 307702
     },
     "aarch64_qemu_max_dotprod": {
       "emulated": true,
@@ -103,17 +103,17 @@
       "gemv_rows": 64,
       "dot_iters": 500,
       "gemv_iters": 10,
-      "call_crossing_noop": 32,
-      "copy_only_k2048": 2194,
-      "c11_dotprod_dot_k2048": 7049,
-      "alien_resident_u8_dot_k2048": 14564,
-      "alien_resident_i32_simd_dot_k2048": 18730,
-      "alien_e2e_copy_dot_k2048": 15773,
-      "alien_e2e_nocopy_dot_k2048": 23069,
-      "c11_dotprod_gemv_64x2048": 489024,
-      "alien_resident_gemv_64x2048": 963338,
-      "alien_e2e_copy_gemv_64x2048": 880057,
-      "alien_e2e_nocopy_gemv_64x2048": 1383894
+      "call_crossing_noop": 31,
+      "copy_only_k2048": 1829,
+      "c11_dotprod_dot_k2048": 5591,
+      "alien_resident_u8_dot_k2048": 13401,
+      "alien_resident_i32_simd_dot_k2048": 19785,
+      "alien_e2e_copy_dot_k2048": 14993,
+      "alien_e2e_nocopy_dot_k2048": 21914,
+      "c11_dotprod_gemv_64x2048": 372360,
+      "alien_resident_gemv_64x2048": 873416,
+      "alien_e2e_copy_gemv_64x2048": 835206,
+      "alien_e2e_nocopy_gemv_64x2048": 1322488
     },
     "wasm32_node": {
       "emulated": false,
@@ -123,17 +123,17 @@
       "gemv_rows": 64,
       "dot_iters": 2000,
       "gemv_iters": 50,
-      "call_crossing_noop": 145,
-      "host_to_linear_copy_k2048": 249,
-      "alien_internal_copy_k2048": 1020,
-      "c11_simd128_dot_k2048": 681,
-      "alien_resident_u8_dot_k2048": 2112,
-      "alien_resident_i32_simd_dot_k2048": 2409,
-      "alien_e2e_copy_dot_k2048": 3807,
-      "alien_e2e_nocopy_dot_k2048": 7980,
-      "c11_simd128_gemv_64x2048": 27402,
-      "alien_resident_gemv_64x2048": 126259,
-      "alien_e2e_copy_gemv_64x2048": 134218
+      "call_crossing_noop": 81,
+      "host_to_linear_copy_k2048": 245,
+      "alien_internal_copy_k2048": 901,
+      "c11_simd128_dot_k2048": 805,
+      "alien_resident_u8_dot_k2048": 1518,
+      "alien_resident_i32_simd_dot_k2048": 2398,
+      "alien_e2e_copy_dot_k2048": 3256,
+      "alien_e2e_nocopy_dot_k2048": 7245,
+      "c11_simd128_gemv_64x2048": 33771,
+      "alien_resident_gemv_64x2048": 94482,
+      "alien_e2e_copy_gemv_64x2048": 104263
     },
     "wasm32_bun": {
       "emulated": false,
@@ -143,28 +143,28 @@
       "gemv_rows": 64,
       "dot_iters": 2000,
       "gemv_iters": 50,
-      "call_crossing_noop": 152,
-      "host_to_linear_copy_k2048": 287,
-      "alien_internal_copy_k2048": 1037,
-      "c11_simd128_dot_k2048": 868,
-      "alien_resident_u8_dot_k2048": 3908,
-      "alien_resident_i32_simd_dot_k2048": 4978,
-      "alien_e2e_copy_dot_k2048": 3182,
-      "alien_e2e_nocopy_dot_k2048": 11117,
-      "c11_simd128_gemv_64x2048": 29092,
-      "alien_resident_gemv_64x2048": 134578,
-      "alien_e2e_copy_gemv_64x2048": 149320
+      "call_crossing_noop": 123,
+      "host_to_linear_copy_k2048": 303,
+      "alien_internal_copy_k2048": 1133,
+      "c11_simd128_dot_k2048": 799,
+      "alien_resident_u8_dot_k2048": 2642,
+      "alien_resident_i32_simd_dot_k2048": 3804,
+      "alien_e2e_copy_dot_k2048": 3280,
+      "alien_e2e_nocopy_dot_k2048": 8053,
+      "c11_simd128_gemv_64x2048": 35255,
+      "alien_resident_gemv_64x2048": 136147,
+      "alien_e2e_copy_gemv_64x2048": 150398
     }
   },
   "root_cause_analysis": {
-    "compute_gap_summary": "Fresh post-19c879967 measurements show median resident Layout-0 u8-vec dot at 2,190 ns on x86-64 (GEMV 149,138 ns), 2,112 ns on Wasm32 Node (GEMV 126,259 ns), and 3,908 ns on Wasm32 Bun (GEMV 134,578 ns), with native u8-vec beating unpacked i32-vec SIMD across all three hosts without unpacking overhead. Stripped --lib footprints dropped to 175,304 B on x86-64, 140,240 B on AArch64 (140,208 B with --a64-dotprod), and 52,566 B on stripped Wasm32 (zero imports). AArch64 --a64-dotprod timings above are emulated under qemu-aarch64 -cpu max and serve as functional/integration evidence only.",
+    "compute_gap_summary": "Fresh post-d93aca70fd + Swarm #10 median-of-3 measurements (countdown 4-block parity unroll in lib/ml_mobile/kernels_q8.aln) slash resident Layout-0 u8-vec dot latency to 1,586 ns on x86-64 (-27.6% vs 2,190 ns; GEMV 101,772 ns [-31.8%]), 1,518 ns on Wasm32 Node (-28.1% vs 2,112 ns; 0.530x of C11 805 ns, up from 0.322x; GEMV 94,482 ns [-25.2%]), and 2,642 ns on Wasm32 Bun (-32.4% vs 3,908 ns). Stripped --lib objects measure 166,056 B on x86-64, 136,824 B on AArch64 (136,792 B with --a64-dotprod), 2,774 B for pure kernels_q8.aln Wasm32, and 63,381 B for the 10-export w7_lib_entry.aln Wasm32 harness (zero imports). AArch64 --a64-dotprod timings are emulated under qemu-aarch64 -cpu max and serve as functional/integration evidence only.",
     "primary_bottlenecks": [
-      "Single-rounding binary32 scratch traffic: Alien has no scalar f32 register type in surface syntax, so exact Section 5.5 binary32 narrowing uses per-block f32-vec-set + f32-vec-ref on a 1-lane !f32-vec scratch slot, adding rt_w1d_vec_writable and memory overhead per block.",
-      "Per-block call + preheader dispatch overhead: block-isum-loop is a separate 32-byte loop called 64 times per K=2048 row, executing BCE and vector preheader checks on each 32-byte block.",
-      "Remaining Wave 7 compiler gaps: Q4_0/Q4_K nibble lane shifts, ARMv8.6 +i8mm smmla, Wasm32 relaxed_dot_i8x16_i7x16_add_s, and AArch64 AT_HWCAP runtime multi-versioning.",
-      "Standalone --lib runtime overhead: linking w7_lib_entry.aln with arena/FFI/GC still embeds 2-gen GC + export-c trampolines (186,600 B x86-64, 150,384 B AArch64 dotprod, 63,684 B stripped Wasm32 vs 653 B freestanding C11 wasm)."
+      "No scalar binary32 rounding builtin (f64 -> l.cvt.f32.f64 -> l.cvt.f64.f32): forces dot-row-into-loop to round via f32-vec-set/ref on a 1-lane !f32-vec (~406 ns scratch + rt_w1d_vec_writable tax, cut 4x by 4-block unrolling; compiler-side Core workstream active).",
+      "Double loop-versioning/vectorization preheader in 32-byte block-isum-loop (~55 guard instructions per 2 v.sdot instructions, 1,170 ns of 1,586 ns on x86-64): folding BCE + vec preheaders or inlining small fixed-trip v.sdot helpers into outer loops is tracked on the compiler side.",
+      "Remaining Wave 7 SIMD compiler gaps (tracked in tests/ml_mobile/w7_compiler_gaps.aln): Q4_0/Q4_K nibble lane shifts, ARMv8.6 +i8mm smmla, Wasm32 relaxed_dot_i8x16_i7x16_add_s, and AArch64 AT_HWCAP runtime multi-versioning.",
+      "Standalone --lib Wasm32/native GC shaking for c-ptr + ffi-read-u8 leaf exports: w7_lib_entry.aln embeds arena (6,960 B) + 2-gen GC (5,832 B) + 10 harness exports (63,381 B stripped Wasm32 vs 688 B freestanding C11 wasm; compiler-side Wasm32 --lib diet & leaf C-ABI parity pass active)."
     ],
     "compiler_gap_reproducers": "tests/ml_mobile/w7_compiler_gaps.aln",
-    "shipping_decision": "v_sdot_and_lib_diet_landed_remaining_gaps_tracked"
+    "shipping_decision": "v_sdot_and_swarm10_aln_unroll_landed_compiler_gaps_active_in_core"
   }
 }

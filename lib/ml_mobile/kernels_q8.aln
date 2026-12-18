@@ -68,30 +68,59 @@
   (def q8-0-block-isum ((w u8-vec) (w-off i64) (a u8-vec) (a-off i64)) -> i64
     (block-isum-loop w w-off a a-off 0 0))
 
-  ;; Accumulate nb Layout-0 Q8_0 blocks from w[w-base..) against A8_32 blocks in a[0..), using out[slot]
+  ;; Note: dw * da of two finite f16 scales has <= 22 significand bits (exact in binary32, 0 rounding error).
+  ;; Accumulate rem Layout-0 Q8_0 blocks from w[wb..) against A8_32 blocks in a[ab..), using out[slot]
   ;; as the exact single-rounding binary32 scratch and storing the final binary32 sum into out[slot].
-  ;; Note: dw * da of two finite f16 scales has <= 22 significand bits and exponent in [-48, 31]
-  ;; (65504^2 ~ 2^31.998), so (f64* dw da) is already exact in IEEE-754 binary32 with zero rounding error.
+  ;; Unrolls 4 blocks per iteration (2 even + 2 odd) with strength-reduced byte offsets: computes all
+  ;; 4 integer block dots first (avoiding f64 spills across calls), then widens all scales before
+  ;; touching out (preserving proved-writable across all 8 f32-vec-set ops so rt_w1d_vec_writable runs
+  ;; once per 4 blocks) while sharing the rounding chain with 1..3-block tails for compact code.
   ;; Requires FPCR.AHP=0 and FPCR.FZ16=0 on AArch64 (inside executor fenv bracket).
-  (def- dot-row-into-loop ((w u8-vec) (a u8-vec) (w-base i64) (b i64) (nb i64)
+  (def- dot-row-into-loop ((w u8-vec) (a u8-vec) (wb i64) (ab i64) (rem i64)
                            (acc0 f64) (acc1 f64) (out !f32-vec) (slot i64)) -> !f32-vec
-    (if (fx>= b nb)
+    (if (fx<= rem 0)
       (f32-vec-set out slot (f64+ acc0 acc1))
-      (let* ((wb (fx+ w-base (fx* b 34)))
-             (ab (fx* b 36))
-             (isum (block-isum-loop w (fx+ wb 2) a (fx+ ab 4) 0 0))
-             (dw (f16-bits->f32 (u8-vec-u16-at w wb)))
-             (da (f16-bits->f32 (u8-vec-u16-at a ab)))
-             (scale (f64* dw da))
-             ((t1 !f32-vec) (f32-vec-set out slot (f64* (f64 isum) scale)))
-             (term (f32-vec-ref t1 slot)))
-        (if (fx= (fxand b 1) 0)
-          (let* (((t2 !f32-vec) (f32-vec-set t1 slot (f64+ acc0 term)))
-                 (n0 (f32-vec-ref t2 slot)))
-            (dot-row-into-loop w a w-base (fx+ b 1) nb n0 acc1 t2 slot))
-          (let* (((t2 !f32-vec) (f32-vec-set t1 slot (f64+ acc1 term)))
-                 (n1 (f32-vec-ref t2 slot)))
-            (dot-row-into-loop w a w-base (fx+ b 1) nb acc0 n1 t2 slot))))))
+      (let* ((isum0 (block-isum-loop w (fx+ wb 2) a (fx+ ab 4) 0 0))
+             (isum1 (if (fx> rem 1) (block-isum-loop w (fx+ wb 36) a (fx+ ab 40) 0 0) 0))
+             (isum2 (if (fx> rem 2) (block-isum-loop w (fx+ wb 70) a (fx+ ab 76) 0 0) 0))
+             (isum3 (if (fx> rem 3) (block-isum-loop w (fx+ wb 104) a (fx+ ab 112) 0 0) 0))
+             (p0 (f64* (f64 isum0) (f64* (f16-bits->f32 (u8-vec-u16-at w wb))
+                                         (f16-bits->f32 (u8-vec-u16-at a ab)))))
+             (p1 (if (fx> rem 1)
+                   (f64* (f64 isum1) (f64* (f16-bits->f32 (u8-vec-u16-at w (fx+ wb 34)))
+                                           (f16-bits->f32 (u8-vec-u16-at a (fx+ ab 36)))))
+                   0.0))
+             (p2 (if (fx> rem 2)
+                   (f64* (f64 isum2) (f64* (f16-bits->f32 (u8-vec-u16-at w (fx+ wb 68)))
+                                           (f16-bits->f32 (u8-vec-u16-at a (fx+ ab 72)))))
+                   0.0))
+             (p3 (if (fx> rem 3)
+                   (f64* (f64 isum3) (f64* (f16-bits->f32 (u8-vec-u16-at w (fx+ wb 102)))
+                                           (f16-bits->f32 (u8-vec-u16-at a (fx+ ab 108)))))
+                   0.0))
+             ((t1 !f32-vec) (f32-vec-set out slot p0))
+             (term0 (f32-vec-ref t1 slot))
+             ((t2 !f32-vec) (f32-vec-set t1 slot (f64+ acc0 term0)))
+             (n0a (f32-vec-ref t2 slot)))
+        (if (fx<= rem 1)
+          (dot-row-into-loop w a wb ab 0 n0a acc1 t2 slot)
+          (let* (((t3 !f32-vec) (f32-vec-set t2 slot p1))
+                 (term1 (f32-vec-ref t3 slot))
+                 ((t4 !f32-vec) (f32-vec-set t3 slot (f64+ acc1 term1)))
+                 (n1a (f32-vec-ref t4 slot)))
+            (if (fx<= rem 2)
+              (dot-row-into-loop w a wb ab 0 n0a n1a t4 slot)
+              (let* (((t5 !f32-vec) (f32-vec-set t4 slot p2))
+                     (term2 (f32-vec-ref t5 slot))
+                     ((t6 !f32-vec) (f32-vec-set t5 slot (f64+ n0a term2)))
+                     (n0b (f32-vec-ref t6 slot)))
+                (if (fx<= rem 3)
+                  (dot-row-into-loop w a wb ab 0 n0b n1a t6 slot)
+                  (let* (((t7 !f32-vec) (f32-vec-set t6 slot p3))
+                         (term3 (f32-vec-ref t7 slot))
+                         ((t8 !f32-vec) (f32-vec-set t7 slot (f64+ n1a term3)))
+                         (n1b (f32-vec-ref t8 slot)))
+                    (dot-row-into-loop w a (fx+ wb 136) (fx+ ab 144) (fx- rem 4) n0b n1b t8 slot))))))))))
 
   ;; Zero-alloc Q8_0 row dot starting at byte offset w-base, writing the exact binary32 sum into out[slot].
   (def q8-0-dot-row-into! ((w u8-vec) (w-base i64) (a u8-vec) (nb i64) (out !f32-vec) (slot i64)) -> !f32-vec
@@ -170,25 +199,34 @@
     -> (pair i32-vec i32-vec)
     (unpack-blocks-loop a 0 36 4 0 nb qs sc))
 
-  ;; Accumulate nb unpacked Q8_0/A8_32 blocks via the 4-wide SIMD i32-vec block dot into tmp[0].
-  (def- dot-i32-into-loop ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (b i64) (nb i64)
+  ;; Accumulate rem unpacked Q8_0/A8_32 blocks via the 4-wide SIMD i32-vec block dot into tmp[0].
+  (def- dot-i32-into-loop ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (b i64) (rem i64)
                            (acc0 f64) (acc1 f64) (tmp !f32-vec)) -> !f32-vec
-    (if (fx>= b nb)
+    (if (fx<= rem 0)
       (f32-vec-set tmp 0 (f64+ acc0 acc1))
-      (let* ((off (fx* b 32))
-             (isum (isum-i32-loop wq aq off (fx+ off 32) 0))
-             (dw (f16-bits->f32 (i32-vec-ref ws b)))
-             (da (f16-bits->f32 (i32-vec-ref as b)))
-             (scale (f64* dw da))
-             ((t1 !f32-vec) (f32-vec-set tmp 0 (f64* (f64 isum) scale)))
-             (term (f32-vec-ref t1 0)))
-        (if (fx= (fxand b 1) 0)
-          (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc0 term)))
-                 (n0 (f32-vec-ref t2 0)))
-            (dot-i32-into-loop wq ws aq as (fx+ b 1) nb n0 acc1 t2))
-          (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc1 term)))
-                 (n1 (f32-vec-ref t2 0)))
-            (dot-i32-into-loop wq ws aq as (fx+ b 1) nb acc0 n1 t2))))))
+      (let* ((off0 (fxshl b 5))
+             (off1 (fx+ off0 32))
+             (has1 (fx> rem 1))
+             (isum0 (isum-i32-loop wq aq off0 off1 0))
+             (isum1 (if has1 (isum-i32-loop wq aq off1 (fx+ off1 32) 0) 0))
+             (p0 (f64* (f64 isum0) (f64* (f16-bits->f32 (i32-vec-ref ws b))
+                                         (f16-bits->f32 (i32-vec-ref as b)))))
+             (p1 (if has1
+                   (let ((b1 (fx+ b 1)))
+                     (f64* (f64 isum1) (f64* (f16-bits->f32 (i32-vec-ref ws b1))
+                                             (f16-bits->f32 (i32-vec-ref as b1)))))
+                   0.0))
+             ((t1 !f32-vec) (f32-vec-set tmp 0 p0))
+             (term0 (f32-vec-ref t1 0))
+             ((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc0 term0)))
+             (n0 (f32-vec-ref t2 0)))
+        (if has1
+          (let* (((t3 !f32-vec) (f32-vec-set t2 0 p1))
+                 (term1 (f32-vec-ref t3 0))
+                 ((t4 !f32-vec) (f32-vec-set t3 0 (f64+ acc1 term1)))
+                 (n1 (f32-vec-ref t4 0)))
+            (dot-i32-into-loop wq ws aq as (fx+ b 2) (fx- rem 2) n0 n1 t4))
+          (dot-i32-into-loop wq ws aq as b 0 n0 acc1 t2)))))
 
   ;; Zero-alloc bit-exact Q8_0 row dot over unpacked i32-vec quants, storing exact binary32 result in tmp[0].
   (def q8-0-dot-row-i32-into! ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)
