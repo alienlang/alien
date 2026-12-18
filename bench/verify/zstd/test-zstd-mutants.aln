@@ -1,0 +1,247 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Zstd Lean 4.36.0 formal verification suite.
+;;; Reads root manifests from bench/verify/zstd/zstd_roots.txt, positive-control checks both
+;;; unmutated proof modules first, then injects 10 RFC 8878 faults directly into temp copies of
+;;; production lib/zstd*.aln, re-extracts via build/alien-lean, verifies each mutated extraction
+;;; compiles cleanly, and asserts Lean 4.36.0 rejects the SPECIFIC pinned target theorem with a
+;;; genuine proof error (excluding warnings-as-errors, heartbeat, recursion, or harness failures).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; fails if needle occurs 0 or >= 2 times.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; True iff lean --version reports exact release 4.36.0 (followed by comma, space, newline, or end).
+(def- exact-lean-4360? ((ver str)) -> bool
+  (let ((idx (string-find ver "version 4.36.0" 0)))
+    (if (fx< idx 0)
+      nil
+      (let ((k (fx+ idx 14)))
+        (if (fx>= k (len ver))
+          t
+          (let ((ch (byte ver k)))
+            (or (fx= ch 44) (fx= ch 32) (fx= ch 10) (fx= ch 13))))))))
+
+;; Lookup roots string for mod-name from shared manifest bench/verify/zstd/zstd_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed [start-line, end-line] span of `theorem <thm>` inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx)
+     (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic has a genuine proof error specifically inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0)
+               (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0)
+               (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0)
+               (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi))
+            t
+            (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copies all needed lib/*.aln files into tmp-lib, failing closed if any read/write fails.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (src (sh/path-join "lib" f))
+           (dst (sh/path-join dst-dir f))
+           (body (sh/read-file-or src "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic dst body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Runs one real-production mutant: mutates unique pattern in lib-file, re-extracts mod-name via alien-lean,
+;; compiles mutated extraction (must succeed!), and verifies Lean rejects proof-file inside target-thm.
+(def- run-prod-mutant ((lean-bin str) (alien str) (alien-lean str) (dir str) (base-olean-dir str)
+                       (label str) (lib-file str) (entry-file str) (mod-name str)
+                       (roots str) (proof-file str) (target-thm str) (needle str) (repl str)) -> i64 (!io !fs !exec !try)
+  (let* ((mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean"))
+         (lib-files (list "result.aln" "compress_bytes.aln" "compress_output.aln" "compress_xxh.aln"
+                          "zstd_fse.aln" "zstd_huff.aln" "zstd_seq.aln" "zstd.aln"))
+         (pbody (sh/read-file-or proof-file ""))
+         (span (find-thm-span (s/split-lines pbody) 1 (cat "theorem " target-thm))))
+    (cond
+      ((fx< (car span) 0)
+       (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found in " proof-file)) 1))
+      ((not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files lib-files mlib)))
+       (progn (print-err (cat "[FAIL] mutant " label ": temp workspace setup failed")) 1))
+      (else
+       (let* ((target (sh/path-join mlib lib-file))
+              (orig (sh/read-file-or target "")))
+         (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+           (if (or (not matched) (not (sh/write-atomic target mutated 420)))
+             (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found or write failed in " lib-file)) 1)
+             (let* ((expanded (sh/path-join mdir (cat mod-name ".expanded.aln")))
+                    (ext-lean (sh/path-join mdir (cat mod-name ".lean")))
+                    (ext-oln (sh/path-join moln (cat mod-name ".olean")))
+                    (r-exp (sh/exec-cmd (list alien "--expand-macros" "--file" (sh/path-join mlib entry-file)
+                                              "--lib-dir" mlib "--out" expanded) ""))
+                    (r-ext (if (fx= (at r-exp 0) 0)
+                             (sh/exec-cmd (list alien-lean "--file" expanded "--roots" roots
+                                                "--module" mod-name "--import-prelude" "--out" ext-lean) "")
+                             r-exp)))
+               (if (not (fx= (at r-ext 0) 0))
+                 (progn (print-err (cat "[FAIL] mutant " label ": re-extraction failed: " (at r-ext 1) (at r-ext 2))) 1)
+                 (let* ((lp (cat moln ":" base-olean-dir))
+                        (r-dep (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp)
+                                                  lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) "")))
+                   (if (not (fx= (at r-dep 0) 0))
+                     (progn (print-err (cat "[FAIL] mutant " label ": mutated extracted module did not compile: "
+                                            (at r-dep 1) (at r-dep 2))) 1)
+                     (let* ((r-prf (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp)
+                                                      lean-bin "-DwarningAsError=true" proof-file) ""))
+                            (diag (cat (at r-prf 1) (at r-prf 2)))
+                            (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+                       (cond
+                         ((fx= (at r-prf 0) 0)
+                          (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean 4.36.0 proof gate!")) 1))
+                         ((not hit)
+                          (progn (print-err (cat "[FAIL] mutant " label " did not fail inside target theorem "
+                                                 target-thm " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+                         (else
+                          (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                                             " (mutated unique site in " lib-file " -> re-extracted -> proof rejected)")) 0)))))))))))))))
+
+;; Positive control: build AlienPrelude + both unmutated extracted modules + verify both proof files pass!
+(def- build-positive-control ((lean-bin str) (base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "ZstdFseExtracted.olean") "bench/verify/zstd/ZstdFseExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "ZstdFrameExtracted.olean") "bench/verify/zstd/ZstdFrameExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "bench/verify/zstd/ZstdFseHuffProof.lean") "")
+               r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "bench/verify/zstd/ZstdSeqFrameProof.lean") "")
+               r3)))
+    (if (fx= (at r4 0) 0)
+      (progn (print "[PASS] positive control: unmutated ZstdFseHuffProof & ZstdSeqFrameProof compile cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r4 1) (at r4 2))) nil))))
+
+;; Parses optional `--lean <path>` CLI argument; falls back to `sh/find-lean` when omitted.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg (cdr (sys-argv))))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/zstd/zstd_roots.txt" ""))
+         (mlines (if (fx> (len mraw) 0) (s/split-lines mraw) nil))
+         (fr (find-manifest-roots mlines "ZstdFseExtracted"))
+         (mr (find-manifest-roots mlines "ZstdFrameExtracted")))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] zstd mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] zstd mutants: build/alien-lean not found") 1))
+      ((or (fx= (len fr) 0) (fx= (len mr) 0))
+       (progn (print-err "[FAIL] zstd mutants: missing manifest entries in bench/verify/zstd/zstd_roots.txt") 1))
+      ((or (not (fx= (at r-ver 0) 0)) (not (exact-lean-4360? (at r-ver 1))))
+       (progn (print-err (cat "[FAIL] zstd mutants: requires exact Lean 4.36.0 (" lean-bin "), found: " (at r-ver 1) (at r-ver 2))) 1))
+      (else
+       (let ((fails
+               (sh/with-temp-dir "zstd-mutants"
+                 (lambda ((dir str))
+                   (let ((base-dir (sh/path-join dir "base")))
+                     (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir)))
+                       1
+                       (let* ((f0 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M1_fse_ll_ceiling"
+                                    "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "valid_fse_kind_iff"
+                                    "(fx<= symbols 36)" "(fx<= symbols 37)"))
+                              (f1 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M2_fse_of_maxlog"
+                                    "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_max_log_for_kind_sound"
+                                    "((fx= kind 1) 8)" "((fx= kind 1) 9)"))
+                              (f2 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M3_fse_spread_even"
+                                    "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_fse_spread_step_coprime"
+                                    "(fxshr size 3)) 3)" "(fxshr size 3)) 2)"))
+                              (f3 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M4_fse_table6_entry"
+                                    "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "literal_code_matches_rfc8878"
+                                    "#(513 577 641" "#(514 577 641"))
+                              (f4 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M5_huff_tab2_shift"
+                                    "zstd_huff.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_pack_tab2_entry_sound"
+                                    "(fxshl tot 16) 268435456)" "(fxshl tot 16) 134217728)"))
+                              (f5 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M6_huff_rank1_min"
+                                    "zstd_huff.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                    "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_huff_gap_valid_kraft_complete"
+                                    "(fx>= rank1 2)" "(fx>= rank1 1)"))
+                              (f6 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M7_window_size_exp"
+                                    "zstd.aln" "zstd.aln" "ZstdFrameExtracted" mr
+                                    "bench/verify/zstd/ZstdSeqFrameProof.lean" "window_size_exact_and_bounds"
+                                    "(fx+ 10 (fxshr wd 3))" "(fx+ 9 (fxshr wd 3))"))
+                              (f7 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M8_block_reserved_type"
+                                    "zstd.aln" "zstd.aln" "ZstdFrameExtracted" mr
+                                    "bench/verify/zstd/ZstdSeqFrameProof.lean" "extracted_validate_block_header_sound"
+                                    "((fx= kind 3) 1)" "((fx= kind 4) 1)"))
+                              (f8 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M9_leaf_28bit_guard"
+                                    "zstd_seq.aln" "zstd.aln" "ZstdFrameExtracted" mr
+                                    "bench/verify/zstd/ZstdSeqFrameProof.lean" "extracted_can_enter_leaf_guarantees_packed_cd_sound"
+                                    "(fx< c 268435456)" "(fx< c 536870912)"))
+                              (f9 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M10_u8_cap_ceiling"
+                                    "zstd_seq.aln" "zstd.aln" "ZstdFrameExtracted" mr
+                                    "bench/verify/zstd/ZstdSeqFrameProof.lean" "extracted_next_u8_cap_amortized"
+                                    "(if (fx> dbl 67239936) 67239936 dbl)" "(if (fx> dbl 33554432) 33554432 dbl)")))
+                         (fx+ (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 f7))) (fx+ f8 f9)))))))))
+         (if (fx= fails 0)
+           (progn (print "[PASS] all 10/10 target-pinned real-production Zstd mutants killed by Lean 4.36.0 proofs") 0)
+           1))))))
