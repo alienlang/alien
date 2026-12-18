@@ -1199,7 +1199,7 @@
 
 ;; Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 (def- xav-fp-rtsv-p ((nm str)) -> bool
-  (or (equal nm "rt_str_range_to_sym") (equal nm "rt_b_string_append") (equal nm "rt_b_string_length")
+  (or (equal nm "rt_str_range_to_sym") (equal nm "rt_str_range_to_sym_raw") (equal nm "rt_b_string_append") (equal nm "rt_b_string_length")
       (equal nm "rt_b_cons") (equal nm "rt_b_vec2") (equal nm "rt_b_vec") (equal nm "rt_b_number_to_string")))
 
 ;; Parse `(items ...)` into a sorted vector `#(name kind start end extra sha edges)`, enforcing unique names, tiling, and SHA-256.

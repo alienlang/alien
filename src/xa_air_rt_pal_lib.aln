@@ -142,6 +142,8 @@
       (ns (load i64 (i64->ptr (+ tc 16)) 0) ne (load i64 (i64->ptr (+ tc 24)) 0) nsz (load i64 (i64->ptr (+ tc 32)) 0))
       ($x9 (span (if (u> ne ns) (- ne ns) 0)) (if (u> nsz span) (set! span nsz))
       (if (and (!= ns 0) (> span 0)) (call-void \"rt_pal_munmap_raw\" ns span))))
+      ($x9 (mcp (load i64 (i64->ptr (+ tc 77392)) 0) mmk (load i64 (i64->ptr (+ tc 77400)) 0))
+      (if (and (!= mcp 0) (!= mcp (+ tc 77824))) (call-void \"rt_pal_munmap_raw\" mcp (+ mmk 32))))
       (call-void \"rt_pal_munmap_raw\" tc 131072))")
     (routine "rt_lib_tc_destroy" ((tc i64))
       ->

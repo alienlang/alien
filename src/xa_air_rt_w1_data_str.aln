@@ -324,6 +324,9 @@
         (let ((tmp val (call "rt_str_range_to_str" s i j)))
           (tailcall "rt_b_string_to_symbol" tmp)))
 
+      (routine "rt_str_range_to_sym_raw" ((s val) (i val) (j val)) -> (val)
+        (attrs noguard)
+        (tailcall "rt_str_range_to_sym" s i j))
       (routine "rt_str_range_to_sym" ((s val) (i val) (j val)) -> (val)
         (attrs noguard)
         (let ((wi i64 (val->i64 i)) (wj i64 (val->i64 j)))

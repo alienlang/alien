@@ -1117,7 +1117,7 @@
          (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mod2") (equal lbl "rt_mul2_fold")))
          (110 (equal lbl "rt_neg"))
          (115 (or (equal lbl "rt_sub2") (equal lbl "rt_str_append2") (equal lbl "rt_sub2_fold")
-                  (equal lbl "rt_str_range_to_sym") (equal lbl "rt_str_range_to_str")))
+                  (equal lbl "rt_str_range_to_sym") (equal lbl "rt_str_range_to_sym_raw") (equal lbl "rt_str_range_to_str")))
          (116 (or (equal lbl "rt_tail_guard_chk") (equal lbl "rt_tail_guard")))
          (else nil))))
 

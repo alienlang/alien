@@ -840,7 +840,27 @@
       ((not fx-sete-ok) 'stub-hoist-sete-narrow)
       ((not xt-ok) 'fix-ext-jcc-stripped-frame)
       ((not (xa-be-x64-steady-ovf-r11-ok-p)) 'tc-ovf-r11-dead-cfg)
+      ((not (xa-be-x64-steady-isa-ok-p)) 'inv-slot-alias-2hop)
       (t t))))
+
+;; Verify `xa-be-x64-inv-slot-alias` never deletes a source slot of a 2-hop alias chain (-32 -> -40 -> -48)
+;; and bails on 32-bit rbp-escaping `lea` opcodes 287/288 (`xa-be-x64-sh-rbp-escape-p` parity).
+(def- xa-be-x64-steady-isa-ok-p ()
+  (let* ((fr (vec nil t nil 1 0 1 0 nil nil nil 0 0 0 0 48 64 nil nil nil nil 0 0 nil))
+         (ir '((0 "f") (3 5 -32 7) (2 0 5 -32) (3 5 -40 0) (2 1 5 -40) (3 5 -48 1) (0 ".L1") (2 0 5 -48) (21)))
+         (out (xa-be-x64-inv-slot-alias ir fr))
+         (ir-l32 (cons '(288 0 5 -32) ir))
+         (ir-s32 (cons '(287 0 7 5) ir)))
+    (and (not (xa-be-x64-ir-has-exact-op-p out '(3 5 -40 0)))
+         (not (xa-be-x64-ir-has-exact-op-p out '(2 1 5 -40)))
+         (not (xa-be-x64-ir-has-exact-op-p out '(2 0 5 -40)))
+         (xa-be-x64-ir-has-exact-op-p out '(2 1 5 -32))
+         (xa-be-x64-ir-has-exact-op-p out '(3 5 -48 1))
+         (xa-be-x64-ir-has-exact-op-p out '(2 0 5 -48))
+         (equal (xa-be-x64-inv-slot-alias ir-l32 fr) ir-l32)
+         (equal (xa-be-x64-inv-slot-alias ir-s32 fr) ir-s32)
+         (xa-be-x64-sh-rbp-escape-p '(288 0 5 -32))
+         (xa-be-x64-sh-rbp-escape-p '(287 0 7 5)))))
 
 ;; Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
 ;; and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
