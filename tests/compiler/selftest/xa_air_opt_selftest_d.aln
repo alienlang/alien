@@ -976,8 +976,7 @@
     "      (ret dv)))\n"))
 
 ;; Carried-`dst` map (a triple-width `f64` map whose stripped forms are the 4- and 2-lane loops), cold-call map,
-;; second-value min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass,
-;; else failures.
+;; second-value min/max (3-tier 512/256/128-bit `v.min`), and soundness guard checks over `m`: nil when all pass.
 (def xa-air-opt-lv-st-checks (m)
   (xa-air-opt-licm-st-fails
     (list
@@ -987,7 +986,10 @@
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fswap" "v.mul") 0) "loop-vec-swapped-dst-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fslow" "v.mul") 0) "loop-vec-cold-call-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_amin" "v.min") 0) "loop-vec-fmm-carry-kept")
-      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 1) "loop-vec-fmm-cache")
+      (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 6)
+                                     (fx= (xa-air-opt-loop-st-n m "lp_fcache" 'lv-avx512) 1)
+                                     (fx= (xa-air-opt-loop-st-n m "lp_fcache" 'lv-avx2) 1))
+        "loop-vec-fmm-cache")
       (xa-air-opt-licm-st-check (xa-air-opt-lv-st-sar-ovf-ok-p) "loop-sar-u-ovf-kept")
       (xa-air-opt-licm-st-check (xa-air-opt-lv-st-vsum-dom-ok-p) "vsum-jump-dom-kept"))
     nil))

@@ -1406,13 +1406,13 @@
                (t (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "i64") (xa-air-v-type-is-p t0 "f32"))))))
     (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " has invalid operand or result types")))))
 
-;; Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
+;; Whether a `v.extract` sub-vector result is 4, 8, 16 or 32 bytes (the part sizes backends move as one unit).
 (def xa-air-v-extract-part-bytes-ok-p (vty)
   (let* ((ety (str (nth 1 vty)))
          (eb (cond ((or (equal ety "i8") (equal ety "u8")) 1) ((equal ety "i16") 2)
                    ((or (equal ety "i32") (equal ety "f32")) 4) (t 8)))
          (nb (* eb (nth 2 vty))))
-    (or (= nb 4) (= nb 8) (= nb 16))))
+    (or (= nb 4) (= nb 8) (= nb 16) (= nb 32))))
 
 ;; Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
 (def- xa-air-v-fp-type-p (ty) (or (xa-air-v-float-type-p ty) (xa-air-v-vec-type-p ty)))

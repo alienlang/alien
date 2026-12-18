@@ -815,8 +815,10 @@
                 ((and (xa-air-opt-licm-var-p ld) (equal (xa-air-opt-loop-def-op ld fx) "l.fma"))
                  (xa-air-opt-lv-vt-f32 ld cx lds))
                 (t nil))))
+           ((and (fx= (xa-list-len wa) 1) (equal wop "l.fsqrt"))
+            (let ((lx (xa-air-opt-lv-vt-f32-leaf (nth 0 wa) cx lds))) (if lx (list 'u "v.sqrt" lx) nil)))
            ((and (fx= (xa-list-len wa) 2)
-                 (or (equal wop "l.fadd") (equal wop "l.fsub") (equal wop "l.fmul") (equal wop "l.fmin") (equal wop "l.fmax")))
+                 (or (equal wop "l.fadd") (equal wop "l.fsub") (equal wop "l.fmul") (equal wop "l.fdiv") (equal wop "l.fmin") (equal wop "l.fmax")))
             (let* ((vop (xa-air-opt-lv-map-vop wop "f32")) (lx (xa-air-opt-lv-vt-f32-leaf (nth 0 wa) cx lds))
                    (ly0 (xa-air-opt-lv-vt-f32-leaf (nth 1 wa) cx lds))
                    (ly (if (and (pairp ly0) (eq (car ly0) 'l) (or (equal vop "v.min") (equal vop "v.max")))
@@ -1285,7 +1287,7 @@
          (if (null y) nil (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (list (car x) (car y) (car z)) (vec-ref cx 1)))))
       (t
        (let* ((cm (and (not un) (xa-air-opt-lv-sv-comm-p (nth 0 args) vop cx bm vty)))
-              (rb (if (and (not un) (not cm) (not (and (equal (nth 1 vty) "f64") (fx>= (nth 2 vty) 8))))
+              (rb (if (and (not un) (not cm) (not (or (and (equal (nth 1 vty) "f64") (fx>= (nth 2 vty) 8)) (and (equal (nth 1 vty) "f32") (fx>= (nth 2 vty) 16)))))
                     (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
               (x (cond (cm (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty ms (fx+ d 1)))
                        ((not (null rb)) rb)
@@ -1334,10 +1336,10 @@
               (cons (car e) (vec (vec-ref (cdr e) 0) (vec-ref (cdr e) 1) (put (vec-ref (cdr e) 2) lnm (car e)))))))))
       ((or (eq (car node) 'idv) (eq (car node) 'ish) (eq (car node) 'isl))
        (xa-air-opt-lv-sv-i32-ext node cx env bm lds vty ms d))
-      ((or (eq (car node) 'f) (eq (car node) 'o)) (xa-air-opt-lv-sv-tree-op node cx env bm lds vty ms d))
+      ((or (eq (car node) 'f) (eq (car node) 'o) (eq (car node) 'u)) (xa-air-opt-lv-sv-tree-op node cx env bm lds vty ms d))
       (t nil))))
 
-;; Mutual helper for `'idg`, `'f`, and `'o` nodes of `xa-air-opt-lv-sv-tree` (zero non-tail self-recursion).
+;; Mutual helper for `'idg`, `'f`, `'u`, and `'o` nodes of `xa-air-opt-lv-sv-tree` (zero non-tail self-recursion).
 (def- xa-air-opt-lv-sv-tree-op (node cx env bm lds vty ms (d i64))
   (let ((fx (vec-ref cx 1)))
     (cond
@@ -1347,6 +1349,8 @@
            (let ((r (xa-air-opt-lv-sv-tree (nth 2 node) cx env bm lds vty ms (fx+ d 1))))
              (if (null r) nil
                (cons (car r) (vec (vec-ref (cdr r) 0) (vec-ref (cdr r) 1) (put (vec-ref (cdr r) 2) k (car r)))))))))
+      ((eq (car node) 'u)
+       (let ((rx (xa-air-opt-lv-sv-tree (nth 2 node) cx env bm lds vty ms (fx+ d 1)))) (if rx (xa-air-opt-loop-emit (cdr rx) "lv_vo" vty (nth 1 node) (list (car rx)) fx) nil)))
       ((eq (car node) 'f)
        (let* ((rx (xa-air-opt-lv-sv-tree (nth 2 node) cx env bm lds vty ms (fx+ d 1)))
               (ry (if rx (xa-air-opt-lv-sv-tree (nth 3 node) cx env bm lds vty (cdr rx) (fx+ d 1)) nil))
@@ -1797,7 +1801,7 @@
               (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (nth 1 rsel))) nil)
             (nth 1 hb) (nth 1 vh) (nth 1 vbr) (nth 2 vh) (nth 2 hb)))))
 
-;; Dual/triple-width SLP rewrite of `plan` (128-bit), `plan4` (256-bit), and optional `plan8` (512-bit AVX-512 f64).
+;; Dual/triple-width SLP rewrite of `plan` (128-bit), `plan4` (256-bit), and optional `plan8` (512-bit AVX-512 f64/f32).
 (def- xa-air-opt-lv-u-dual (fn (fx vec) (lp vec) (iv vec) (dk vec) (cx vec) (plan vec) plan4 plan8 (wa vec) cm)
   (let* ((w128 (xa-air-opt-lv-vf (vec-ref plan 0))) (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan 2))
          (d1 (car pf)) (hb (nth 1 pf))
@@ -1865,7 +1869,7 @@
   (cond
     ((equal ety "f64") t)
     ((equal ety "i64") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.sub" "v.and" "v.xor" "v.or") (map)))
-    ((equal ety "f32") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.mul" "v.fma") (map)))
+    ((equal ety "f32") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.fma") (map)))
     ((equal ety "i32")
      (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil)
        (list "v.add" "v.sub" "v.mul" "v.and" "v.or" "v.xor" "v.cmpgt") (map)))
@@ -1890,7 +1894,7 @@
     ((eq (car (car wl)) 'f)
      (and (xa-air-dual-str-mem-p (nth 1 (car wl)) allow)
           (xa-air-opt-lv-w4-ops-p (append (cdr (cdr (car wl))) (cdr wl)) allow seen)))
-    ((eq (car (car wl)) 'u) nil)
+    ((eq (car (car wl)) 'u) (and (xa-air-dual-str-mem-p (nth 1 (car wl)) allow) (xa-air-opt-lv-w4-ops-p (cons (nth 2 (car wl)) (cdr wl)) allow seen)))
     (t (xa-air-opt-lv-w4-ops-p (cdr wl) allow seen))))
 
 ;; True when every lane group of `gs` holds a multiple of `w256` lanes.
@@ -2124,8 +2128,9 @@
              (p4 (if (and (not (null plan)) (xa-air-opt-lv-w4-ety-p (vec-ref plan 0) (vec-ref plan 2)))
                    (if s2-p (xa-air-opt-lv-s2-plan wa cx c 2) (xa-air-opt-lv-s-plan wa cx c (fx* 2 vf))) nil))
              (plan4 (if (and (not (null p4)) (xa-air-opt-lv-sub-p (vec-ref p4 3) (vec-ref plan 3))) p4 nil))
-             (p8 (if (and (not (null plan4)) (equal (vec-ref plan 0) "f64") (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref plan 2) nil)))
-                   (if s2-p (xa-air-opt-lv-s2-plan wa cx c 4) (xa-air-opt-lv-s-plan wa cx c 8)) nil))
+             (p8 (if (and (not (null plan4)) (or (equal (vec-ref plan 0) "f64") (equal (vec-ref plan 0) "f32"))
+                          (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref plan 2) nil)))
+                   (if s2-p (xa-air-opt-lv-s2-plan wa cx c 4) (xa-air-opt-lv-s-plan wa cx c (fx* 4 vf))) nil))
              (plan8 (if (and (not (null p8)) (xa-air-opt-lv-non-noov-sub-p (vec-ref p8 3) (vec-ref plan 3))) p8 nil)))
         (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp2 iv2 dk cx plan wa plan4 plan8))))))
 
@@ -2156,8 +2161,9 @@
               (p4a (xa-air-opt-lv-w4-plan plan))
               (p4b (if (not (null p4a)) p4a (xa-air-opt-lv-w4-s2-plan plan wa cx iv)))
               (p4 (if (and (not (null p4b)) (xa-air-opt-lv-sub-p (vec-ref p4b 3) (vec-ref plan 3))) p4b nil))
-              (p8 (if (and (not (null p4)) (eq (vec-ref p4 5) 'u) (equal (vec-ref p4 0) "f64")
-                           (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref p4 2) nil)) (xa-air-opt-lv-w4-gs-p (vec-ref p4 2) 8)) p4 nil))
+              (p8 (if (and (not (null p4)) (eq (vec-ref p4 5) 'u) (or (equal (vec-ref p4 0) "f64") (equal (vec-ref p4 0) "f32"))
+                           (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref p4 2) nil))
+                           (xa-air-opt-lv-w4-gs-p (vec-ref p4 2) (if (equal (vec-ref p4 0) "f32") 16 8))) p4 nil))
               (r (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp iv dk cx plan wa p4 p8))))
          (cond
            ((not (null r)) r) ((and (not (null plan)) (null (cdr (vec-ref plan 2)))) nil)
@@ -2427,8 +2433,8 @@
 ;;; 3. Multi-Value & 2x-Unrolled Bit-Exact `f64` Reduction Vectorizer
 ;;; ============================================================================
 
-;; Emit a `(vec f64 2)` tree `nd` inside the loop body, memoizing loads in `ms[2]`: `(op . ms)`.
-(def- xa-air-opt-lv-fr-emit-tree (nd off lmap smap vty ms fx)
+;; Emit a vector `f64` tree `nd` inside the loop body, memoizing loads in `ms[2]`: `(op . ms)`.
+(def xa-air-opt-lv-fr-emit-tree (nd off lmap smap vty ms fx)
   (let ((tg (car nd)))
     (cond
       ((eq tg 'sc) (cons (get smap (str (nth 1 nd))) ms))
@@ -2498,7 +2504,7 @@
       (xa-air-opt-lv-fr-b-steps (cdr bspecs) (xa-air-opt-l-fmm-put hvars k (car a2) 0 nil) off lmap smap vty (cdr a2) fx))))
 
 ;; Set every cache index in `cidxs` of `hvs` to `nl`.
-(def- xa-air-opt-lv-fr-zero-caches (cidxs hvs nl)
+(def xa-air-opt-lv-fr-zero-caches (cidxs hvs nl)
   (if (null cidxs) hvs (xa-air-opt-lv-fr-zero-caches (cdr cidxs) (xa-air-opt-l-fmm-put hvs (car cidxs) nl 0 nil) nl)))
 
 ;; Extract lanes 0 and 1 of each Mode A exit vector acc `evars` into `hvs`: `(hvs' . ms)`.
