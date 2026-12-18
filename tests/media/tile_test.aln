@@ -8,6 +8,7 @@
 (import png_decode :as pngd)
 (import png_zlib :as pz)
 (import jpeg :as jpg)
+(import jpeg_scan :as jscan)
 (import jpeg_enc :as jenc)
 (import deflate :as defl)
 (import media_frame :as mf)
@@ -1271,6 +1272,145 @@
             (check (and (fx= c3 0) (fx= (u8-vec-len o3) (fx- 70000 65536))) "big step 4 produces remaining 4464 bytes"))))))
   0)
 
+;; Builds a ScanCtx from encoded JPEG data and parsed JpegHeader for direct MCU-row budget-clamp tests.
+(def- mk-scan-ctx ((data str) (hdr jpg/JpegHeader)) -> jscan/ScanCtx
+  (let* ((nf (jpg/jpegheader-ncomp hdr))
+         (bw (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr))))
+    (jscan/make-scanctx
+      data (len data) nf (jpg/jpegheader-ns hdr)
+      (jpg/jpegheader-sc-idx hdr) (jpg/jpegheader-sc-td hdr) (jpg/jpegheader-sc-ta hdr)
+      (jpg/jpegheader-comp-h hdr) (jpg/jpegheader-comp-v hdr) (jpg/jpegheader-comp-qt hdr)
+      bw (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-cbh hdr)
+      (jpg/jpegheader-mcu-cols hdr) (jpg/jpegheader-mcu-rows hdr) (jpg/jpegheader-dri hdr)
+      0 63 0 0 (jpg/jpegheader-qts hdr) (jpg/jpegheader-dc-tabs hdr) (jpg/jpegheader-ac-tabs hdr))))
+
+;; Fills a deterministic pseudo-random u8-vec for JPEG MCU-row budget-clamp regression tests.
+(def- fill-lcg-u8! ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+  (if (fx>= i n) v
+    (let ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (fill-lcg-u8! (u8-vec-set v i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+;; Finds the first byte offset of the first RST0 (0xFF 0xD0) marker in s[i..n), or -1 if absent.
+(def- find-rst0 ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 1) n) -1)
+    ((and (fx= (byte s i) 255) (fx= (byte s (fx+ i 1)) 208)) i)
+    (t (find-rst0 s (fx+ i 1) n))))
+
+;; Finds the smallest work budget >= lo where decode-base-mcu-row! returns Ok.
+(def- find-min-row-rw ((ctx jscan/ScanCtx) (sos i64) (rw i64) (hi i64)) -> i64
+  (if (fx> rw hi)
+    -1
+    (let* ((rs0 (jscan/make-mcurowstate sos 0 0 0 rw (i64-vec-make 4 0) 0 0 nil))
+           (r (jscan/decode-base-mcu-row! ctx 0 rs0 t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))))
+      (if (res/ok-p r) rw (find-min-row-rw ctx sos (fx+ rw 1) hi)))))
+
+;; Regression pin for jpeg_scan/finish-budget-step:
+;; 1) Completed block hitting prefetch end-lim < real-end (mk=-1, err=0) must return Ok with pending-mk=0 and rw=0.
+;; 2) Budget-clamped truncation (err=1, mk=-1, end-lim < real-end) promotes to "jpeg: work budget exceeded".
+;; 3) Real EOF truncation (end-lim == real-end) preserves "jpeg: truncated entropy-coded scan".
+;; 4) DRI budget-clamped missing RST (err=3, mk=-1, end-lim < real-end) promotes to "jpeg: work budget exceeded".
+;; 5) DRI mismatched RST marker (RST5 instead of RST0) preserves "jpeg: missing or mismatched restart marker".
+(def- test-jpeg-budget-step-clamp () -> i64 (!io)
+  (let* ((pix (fill-lcg-u8! (u8-vec-make (fx* 32 (fx* 32 3)) 0) 0 (fx* 32 (fx* 32 3)) 777))
+         (im (unwrap-ok (img/image-make 32 32 3 8 pix) "32x32 image"))
+         (jb (unwrap-ok (jenc/jpeg-encode-fast im 85) "32x32 baseline jpeg"))
+         (hdr (car (unwrap-ok (jpg/jpeg-parse-header jb 4096 4096 67108864 1000000) "parse 32x32 hdr")))
+         (ctx (mk-scan-ctx jb hdr))
+         (sos (jpg/jpegheader-sos-pos hdr))
+         ;; At exact byte budget 1186/1187 (min passing rw = 1186), jrefill hits end-lim < real-end (mk=-1) on err=0.
+         (rs-ok (jscan/make-mcurowstate sos 0 0 0 1186 (i64-vec-make 4 0) 0 0 nil))
+         (out-ok (unwrap-ok (jscan/decode-base-mcu-row! ctx 0 rs-ok t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
+                            "exact budget-clamped MCU row must succeed (err=0 must not become work budget exceeded)"))
+         (st-ok (jscan/mcurowout-state out-ok))
+         (rs-under (jscan/make-mcurowstate sos 0 0 0 1185 (i64-vec-make 4 0) 0 0 nil))
+         (r-under (jscan/decode-base-mcu-row! ctx 0 rs-under t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         ;; Real EOF truncation (end-lim == real-end) must report truncated scan, NOT work budget exceeded.
+         (jb-trunc (sub jb 0 (fx+ sos 40)))
+         (ctx-trunc (mk-scan-ctx jb-trunc hdr))
+         (rs-trunc (jscan/make-mcurowstate sos 0 0 0 1000000 (i64-vec-make 4 0) 0 0 nil))
+         (r-trunc (jscan/decode-base-mcu-row! ctx-trunc 0 rs-trunc t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         ;; DRI=1 scan: verify budget-clamped missing RST0 -> work budget exceeded, mismatched RST5 -> restart error.
+         (jb-dri (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 85 'y420 nil 1 67108864)) "32x32 DRI=1 jpeg"))
+         (hdr-dri (car (unwrap-ok (jpg/jpeg-parse-header jb-dri 4096 4096 67108864 1000000) "parse DRI hdr")))
+         (sos-dri (jpg/jpegheader-sos-pos hdr-dri))
+         (rst0-pos (find-rst0 jb-dri sos-dri (len jb-dri)))
+         (ctx-dri (mk-scan-ctx jb-dri hdr-dri))
+         ;; Budget covers MCU 0's 400 base work + bytes up to rst0-pos (clamping right before 0xFF 0xD0!).
+         (rw-before-rst (fx+ 400 (fx- rst0-pos sos-dri)))
+         (rs-dri-lim (jscan/make-mcurowstate sos-dri 0 0 0 rw-before-rst (i64-vec-make 4 0) 1 0 nil))
+         (r-dri-lim (jscan/decode-base-mcu-row! ctx-dri 0 rs-dri-lim t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         ;; Replace RST0 (0xD0=208) with RST5 (0xD5=213) and pass generous budget -> must report mismatched restart marker!
+         (jb-rst5 (cat (sub jb-dri 0 (fx+ rst0-pos 1)) (bytes-byte 213) (sub jb-dri (fx+ rst0-pos 2) (len jb-dri))))
+         (ctx-rst5 (mk-scan-ctx jb-rst5 hdr-dri))
+         (rs-rst5 (jscan/make-mcurowstate sos-dri 0 0 0 1000000 (i64-vec-make 4 0) 1 0 nil))
+         (r-rst5 (jscan/decode-base-mcu-row! ctx-rst5 0 rs-rst5 t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         ;; Also verify valid MCU row with generous budget decrements rw accurately (not zeroed!)
+         (rs-gen (jscan/make-mcurowstate sos 0 0 0 5000 (i64-vec-make 4 0) 0 0 nil))
+         (out-gen (unwrap-ok (jscan/decode-base-mcu-row! ctx 0 rs-gen t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
+                             "generous budget MCU row"))
+         (st-gen (jscan/mcurowout-state out-gen)))
+    (check (fx= (jscan/mcurowstate-pending-mk st-ok) 0) "budget-clamped completed row clears artificial mk=-1 to 0")
+    (check (fx= (jscan/mcurowstate-rem-work st-ok) 0) "budget-clamped completed row has rem-work=0")
+    (check (and (res/err-p r-under) (equal (res/err-err r-under) "jpeg: work budget exceeded"))
+           "1 byte under budget reports jpeg: work budget exceeded")
+    (check (and (res/err-p r-trunc) (equal (res/err-err r-trunc) "jpeg: truncated entropy-coded scan"))
+           "real EOF truncation reports jpeg: truncated entropy-coded scan")
+    (check (fx> rst0-pos sos-dri) "DRI=1 JPEG contains RST0 marker")
+    (check (and (res/err-p r-dri-lim) (equal (res/err-err r-dri-lim) "jpeg: work budget exceeded"))
+           "budget-clamped missing RST reports jpeg: work budget exceeded")
+    (check (and (res/err-p r-rst5) (equal (res/err-err r-rst5) "jpeg: missing or mismatched restart marker"))
+           "mismatched RST5 reports jpeg: missing or mismatched restart marker")
+    (check (fx> (jscan/mcurowstate-rem-work st-gen) 3000) "generous budget preserves remaining work")
+    (check (fx= (find-min-row-rw ctx sos 1180 1195) 1186) "exact minimum MCU-row budget matches pre-diet 1186"))
+  0)
+
+;; Return "OK" or the error message from decoding baseline MCU row 0 with work budget `rw`.
+(def- row0-outcome ((ctx jscan/ScanCtx) (sos i64) (rw i64)) -> str
+  (let* ((rs (jscan/make-mcurowstate sos 0 0 0 rw (i64-vec-make 4 0) 0 0 nil))
+         (r (jscan/decode-base-mcu-row! ctx 0 rs t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))))
+    (if (res/ok-p r) "OK" (res/err-err r))))
+
+;; Overwrite 3 bytes at `p` in `jb` with 0xFE 0xFE 0xFE to inject an invalid Huffman bit pattern.
+(def- corrupt-fe3 ((jb str) (p i64)) -> str
+  (cat (sub jb 0 p) (bytes-byte 254) (bytes-byte 254) (bytes-byte 254) (sub jb (fx+ p 3) (len jb))))
+
+;; Find the first non-marker offset in `[i, n)` where a 3-byte 0xFE overwrite yields an invalid Huffman error.
+(def- find-huff-corrupt ((jb str) (hdr jpg/JpegHeader) (sos i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((or (fx= (byte jb (fx- i 1)) 255) (fx= (byte jb i) 255) (fx= (byte jb (fx+ i 1)) 255) (fx= (byte jb (fx+ i 2)) 255))
+     (find-huff-corrupt jb hdr sos (fx+ i 1) n))
+    ((equal (row0-outcome (mk-scan-ctx (corrupt-fe3 jb i) hdr) sos 1000000) "jpeg: invalid Huffman code in scan") i)
+    (t (find-huff-corrupt jb hdr sos (fx+ i 1) n))))
+
+;; Find the smallest budget in `[rw, hi]` where row-0 decoding returns a non-budget outcome.
+(def- first-non-budget-rw ((ctx jscan/ScanCtx) (sos i64) (rw i64) (hi i64)) -> i64
+  (cond
+    ((fx> rw hi) -1)
+    ((equal (row0-outcome ctx sos rw) "jpeg: work budget exceeded") (first-non-budget-rw ctx sos (fx+ rw 1) hi))
+    (t rw)))
+
+;; Pin budget-clamped invalid Huffman code preservation (err=2) and exact clamped err=5 pass-through.
+(def- test-jpeg-budget-step-huff () -> i64 (!io)
+  (let* ((pix (fill-lcg-u8! (u8-vec-make (fx* 32 (fx* 32 3)) 0) 0 (fx* 32 (fx* 32 3)) 777))
+         (im (unwrap-ok (img/image-make 32 32 3 8 pix) "32x32 image"))
+         (jb (unwrap-ok (jenc/jpeg-encode-fast im 85) "32x32 baseline jpeg"))
+         (hdr (car (unwrap-ok (jpg/jpeg-parse-header jb 4096 4096 67108864 1000000) "parse 32x32 hdr")))
+         (sos (jpg/jpegheader-sos-pos hdr))
+         (p (find-huff-corrupt jb hdr sos (fx+ sos 1) (fx- (len jb) 8)))
+         (jc (if (fx< p 0) jb (corrupt-fe3 jb p)))
+         (ctx (mk-scan-ctx jc hdr))
+         (unclamped (fx+ 400 (fx- (len jc) sos)))
+         (rw (first-non-budget-rw ctx sos 400 unclamped)))
+    (check (fx> p 0) "found a row-0 FE FE FE overwrite giving an invalid Huffman code")
+    (check (and (fx> rw 0) (fx< rw unclamped)) "invalid Huffman code is detected under a budget-clamped scan end")
+    (check (fx= rw 431) "first non-budget row-0 outcome appears at exact clamped budget 431")
+    (check (equal (row0-outcome ctx sos rw) "jpeg: invalid Huffman code in scan")
+           "budget-clamped invalid Huffman code is preserved")
+    0)
+  0)
+
 ;; Entrypoint executing all Wave 12+13 Part C tests and returning "MEDIA_TILE_OK".
 (def main () -> str (!io !fs-ro)
   (test-geom)
@@ -1288,4 +1428,6 @@
   (test-container-parity-png)
   (test-container-parity-webp-bmp)
   (test-png-zlib-step-clamp)
+  (test-jpeg-budget-step-clamp)
+  (test-jpeg-budget-step-huff)
   "MEDIA_TILE_OK")
