@@ -1461,7 +1461,11 @@
 ;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
 ;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((air-fn0a (xa-be-x64-vsib-fold-fn air-fn00))
+  (let* ((bmi2-ok (and (not fast-ra-p) (not (null fn-lbl-map)) (not (has fn-lbl-map 'xa-no-bmi2))
+                       (or (has fn-lbl-map 'xa-fpx-preconditions) (has fn-lbl-map 'xa-fpx-runtime-preconditions))))
+         (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-fn air-fn00) air-fn00))
+         (air-fn00b (if fast-ra-p air-fn00a (xa-be-x64-r1w-hoist-extra-fix-fn air-fn00a)))
+         (air-fn0a (xa-be-x64-vsib-fold-fn air-fn00b))
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
@@ -1477,7 +1481,9 @@
     (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
 ;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 (def- xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn00 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
+  (let* ((fn-lbl-map (if (and (not (null td)) (xa-tgt-freestanding-p td) (not (null fn-lbl-map)))
+                       (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map))
+         (mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
          (air-l-fn0 (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn00 mv-m) air-l-fn00))
          (rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
          (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))

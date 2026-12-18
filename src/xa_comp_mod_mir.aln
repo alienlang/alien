@@ -1305,7 +1305,8 @@
           ("m4b_fl_tsep" . "--turn-sep") ("m4b_fl_sfile" . "--script-file")
           ("m4b_env_no_shani" . "ALIEN_NO_SHA_NI=") ("m4b_env_force_no_fma3" . "ALIEN_FORCE_NO_FMA3=1")
           ("m4b_env_force_no_f16c" . "ALIEN_FORCE_NO_F16C=1") ("m4b_env_no_avx2" . "ALIEN_NO_AVX2=1")
-          ("m4b_env_no_sse41" . "ALIEN_NO_SSE41=1") ("m4b_env_no_avx512" . "ALIEN_NO_AVX512=1"))
+          ("m4b_env_no_sse41" . "ALIEN_NO_SSE41=1") ("m4b_env_no_avx512" . "ALIEN_NO_AVX512=1")
+          ("m4b_env_no_bmi2" . "ALIEN_NO_BMI2=1"))
           nil acc)))
    (label "m4b_msg_gc_all")
    (ascii "GC_COLLECTIONS=") (zero-bytes 1) (ascii " PEAK_LIVE=") (zero-bytes 1) (ascii " ALLOC_BYTES=") (zero-bytes 1)
@@ -1315,8 +1316,15 @@
 ;; Reserve adjacent, independently addressable, file-backed feature flag words.
 (def- xa-air-m4b-rt-data-fpx-flags (acc)
   (->> acc (xa-rt-data-q "rt_has_avx2_fma" 0) (xa-rt-data-q "rt_has_f16c" 0)
-       (xa-rt-data-q "rt_has_sse41" 0) (xa-rt-data-q "rt_has_avx512vl_dq" 0)
+       (xa-rt-data-q "rt_has_sse41" 0) (xa-rt-data-q "rt_has_avx512vl_dq" 0) (xa-rt-data-q "rt_has_bmi2" 0)
        (xa-rt-data-q "rt_vdso_clock_fn" 0) (xa-rt-data-q "rt_bss_str_cache" 0)))
+
+;; Emit `m4b_detect_bmi2()`: sets `rt_has_bmi2` to 1 when CPUID.0:EAX >= 7, CPUID.7.0:EBX bit 8 (BMI2) is set,
+;; and `ALIEN_NO_BMI2=1` is absent from `rt_cli_envp`, else leaves 0. Preserves rbx.
+(def- xa-rt-detect-bmi2-onto (acc)
+  (xa-append-fast
+    '((21) (0 ".Lm4b_bmi2_dn") (17 "rt_has_bmi2" 0) (4 0 1) (0 ".Lm4b_bmi2_ok") (21) (19 3) (0 ".Lm4b_bmi2_pop") (21) (6 "e" ".Lm4b_bmi2_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_bmi2") (11 8 8) (6 "e" ".Lm4b_bmi2_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_bmi2_lp") (6 "e" ".Lm4b_bmi2_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "e" ".Lm4b_bmi2_pop") (13 3 256) (103) (27 1 1) (4 0 7) (6 "b" ".Lm4b_bmi2_pop") (10 0 7) (103) (27 0 0) (18 3) (0 "m4b_detect_bmi2"))
+    acc))
 
 ;; Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 ;; enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+BW+VL (`0xC003` after `>> 16`), and
@@ -1326,17 +1334,19 @@
     '((21) (0 ".Lm4b_a512_dn") (17 "rt_has_avx512vl_dq" 0) (4 0 1) (0 ".Lm4b_a512_ok") (21) (19 3) (0 ".Lm4b_a512_pop") (21) (6 "e" ".Lm4b_a512_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_avx512") (11 8 8) (6 "e" ".Lm4b_a512_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_a512_lp") (6 "e" ".Lm4b_a512_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_a512_pop") (10 3 49155) (31 3 49155) (35 3 16) (103) (27 1 1) (4 0 7) (6 "ne" ".Lm4b_a512_pop") (10 0 230) (31 0 230) (104) (27 1 1) (18 3) (6 "e" ".Lm4b_a512_dn") (10 0 0) (16 0 "rt_has_avx2_fma") (0 "m4b_detect_avx512vl_dq"))
     acc))
 
-;; Emit optional startup feature-detector calls encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ; `t` -> 3).
+;; Emit optional startup feature-detector calls encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ, bit 2 = BMI2; `t` -> 7).
 (def xa-rt-detect-calls-onto (det-m acc)
-  (let* ((m (cond ((eq det-m t) 3) ((numberp det-m) det-m) (t 0)))
-         (a1 (if (not (fx= (fxand m 1) 0)) (xa-asm acc (call "m4b_detect_sse41")) acc)))
-    (if (not (fx= (fxand m 2) 0)) (xa-asm a1 (call "m4b_detect_avx512vl_dq")) a1)))
+  (let* ((m (cond ((eq det-m t) 7) ((numberp det-m) det-m) (t 0)))
+         (a1 (if (not (fx= (fxand m 1) 0)) (xa-asm acc (call "m4b_detect_sse41")) acc))
+         (a2 (if (not (fx= (fxand m 2) 0)) (xa-asm a1 (call "m4b_detect_avx512vl_dq")) a1)))
+    (if (not (fx= (fxand m 4) 0)) (xa-asm a2 (call "m4b_detect_bmi2")) a2)))
 
-;; Emit optional startup feature-detector helper bodies encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ; `t` -> 3).
+;; Emit optional startup feature-detector helper bodies encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ, bit 2 = BMI2; `t` -> 7).
 (def xa-rt-detect-defs-onto (det-m acc)
-  (let* ((m (cond ((eq det-m t) 3) ((numberp det-m) det-m) (t 0)))
-         (a1 (if (not (fx= (fxand m 1) 0)) (xa-rt-detect-sse41-onto acc) acc)))
-    (if (not (fx= (fxand m 2) 0)) (xa-rt-detect-avx512-onto a1) a1)))
+  (let* ((m (cond ((eq det-m t) 7) ((numberp det-m) det-m) (t 0)))
+         (a1 (if (not (fx= (fxand m 1) 0)) (xa-rt-detect-sse41-onto acc) acc))
+         (a2 (if (not (fx= (fxand m 2) 0)) (xa-rt-detect-avx512-onto a1) a1)))
+    (if (not (fx= (fxand m 4) 0)) (xa-rt-detect-bmi2-onto a2) a2)))
 
 ;; Emit `m4b_detect_sse41()`: sets `rt_has_sse41` to 1 when CPUID.1:ECX bit 19 (SSE4.1) is set and
 ;; `ALIEN_NO_SSE41=1` is absent from `rt_cli_envp`, else leaves 0 (SSE2 fallback). Preserves rbx.
@@ -2233,8 +2243,10 @@
          (m10 (if (numberp (xa-lbl-get-val "rt_x64_wr_slow" tbl)) (fxor m9 2048) m9))
          (m11 (if (numberp (xa-lbl-get-val "m4b_detect_sse41" tbl)) (fxor m10 4096) m10))
          (m12 (if (numberp (xa-lbl-get-val "m4b_detect_avx512vl_dq" tbl)) (fxor m11 8192) m11))
-         (m13 (if (numberp (xa-lbl-get-val "rt_x64_sys_time_ns" tbl)) (fxor m12 16384) m12)))
-    (if (numberp (xa-lbl-get-val "rt_x64_u8_copy_fast" tbl)) (fxor m13 32768) m13)))
+         (m13 (if (numberp (xa-lbl-get-val "rt_x64_sys_time_ns" tbl)) (fxor m12 16384) m12))
+         (m14 (if (numberp (xa-lbl-get-val "rt_x64_u8_copy_fast" tbl)) (fxor m13 32768) m13))
+         (m15 (if (numberp (xa-lbl-get-val "rt_otel_unwind_to_depth" tbl)) (fxor m14 65536) m14)))
+    (if (numberp (xa-lbl-get-val "m4b_detect_bmi2" tbl)) (fxor m15 131072) m15)))
 
 ;; Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 ;; and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
