@@ -167,7 +167,7 @@
 ;; (parameters, `let` / `bind` / `lambda` / `match` / `if-some` / `if-match` binders) and quoted data never count:
 ;; only a call of a free name can be captured by a module-scope binding of that name. Threading steps (`->>`, `->`)
 ;; name functions in argument position, and `quasiquote` templates are code wherever they unquote, so both are scanned.
-(def xa-mod-uses-loop (stk acc)
+(def- xa-mod-uses-loop (stk acc)
   (if (null stk)
     acc
     (let* ((it (car stk))
@@ -258,7 +258,7 @@
 ;; Call heads of one module-body form: a definition's body under its parameter names, an impl block's methods, or a
 ;; top-level expression. A `defmacro` body is walked raw (every symbol of a template can become a call head), and
 ;; declarations and `import` / `export` clauses name nothing the body calls.
-(def xa-mod-form-uses (f acc)
+(def- xa-mod-form-uses (f acc)
   (let ((hn (xa-mpat-hn f)))
     (cond
       ((xa-str-in hn "import" "export" "type") acc)
@@ -631,7 +631,7 @@
 ;; Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
 ;; `struct`, `data`, `trait` or `impl` declaration of a module with private names expands into helpers only the
 ;; privacy map can mark, so text carrying one is not reusable.
-(def xa-mod-flat-drops-privacy-p (forms privmap)
+(def- xa-mod-flat-drops-privacy-p (forms privmap)
   (if (null privmap)
     nil
     (xa-mod-flat-decl-p forms (xa-mod-priv-owners (xa-avl-keys-stk (list privmap) nil) privmap nil))))
@@ -2113,7 +2113,7 @@
       (if (null a) 'bad (xa-air-cwclo-push-edge-ops (cdr edges) pos (cons a acc))))))
 
 ;; Tail-recursive worklist verifier proving every operand in `wl` produces a single-use freshly boxed `f64` (preserving `eq`).
-(def- xa-air-cwclo-fresh-f64-wl (wl vt blocks inc uc (fuel i64))
+(def- xa-air-cwclo-fresh-f64-wl (wl vt (blocks vec) inc uc (fuel i64))
   (cond
     ((null wl) t)
     ((fx<= fuel 0) nil)
@@ -2210,7 +2210,7 @@
           (xa-air-cwclo-unbox-ret-blks blocks (fx+ b 1) nb (put vt unm t) (cdr fr) (cons nblk acc)))))))
 
 ;; Collect variable names referenced by any leading pinned `h.refine` prefix of block 0 (never unboxed above `h.f64.box`).
-(def- xa-air-cwclo-b0-refine-vars (insts (i i64) (n i64) m)
+(def- xa-air-cwclo-b0-refine-vars ((insts vec) (i i64) (n i64) m)
   (cond
     ((fx>= i n) m)
     ((not (equal (str (xa-air-inst-op (vec-ref insts i))) "h.refine")) m)
@@ -2393,7 +2393,7 @@
             (put pmask (fx- idx nc) t) (put bvars bnm t)))))))
 
 ;; Split leading pinned `h.refine` instructions of `insts[i..n)` from the rest so inserted `h.f64.box` stays legal.
-(def- xa-air-cwclo-insert-after-refines (insts (i i64) (n i64) inserts acc)
+(def- xa-air-cwclo-insert-after-refines ((insts vec) (i i64) (n i64) inserts acc)
   (cond
     ((fx>= i n) (xa-air-list-to-vec (xa-append-fast (reverse acc) inserts)))
     ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.refine")

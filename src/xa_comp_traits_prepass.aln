@@ -690,7 +690,7 @@
 ;; `" ?has_rest"` so `xa-rest-any-p` lets every later `&rest` lookup run. A later non-variadic
 ;; redefinition of the same name clears the entry instead of leaving the stale one behind, so the
 ;; redefinition's call sites stop packing a rest list the new parameter list has no slot for.
-(def xa-scan-record-rest (fname rawps mod)
+(def- xa-scan-record-rest (fname rawps mod)
   (let* ((ridx (xa-rest-marker-idx rawps 0))
          (tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
@@ -954,7 +954,7 @@
       (t mod))))
 
 ;; Register a function after validating its name, parameters, contracts, and capabilities.
-(def xa-scan-defun (f isloc rem mod)
+(def- xa-scan-defun (f isloc rem mod)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hinfo (if isgenfn (xa-parse-fn-hdr hdr "Function error") nil))
@@ -1382,10 +1382,19 @@
                (xa-cap-decode (xa-kv-code nm " trace-event:T trace-attr:T trace-link:T "))
                nil))
         (117 (xa-cap-decode (xa-kv-code nm " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w ")))
-        (119 (case (at nm 1)
-               (114 (if (equal nm "write-file") "fs-rw" (if (equal nm "write-stdout") "io" nil)))
-               (105 (if (equal nm "with-span") "trace" (if (equal nm "with-span-kind") "trace" nil)))
-               (else nil)))
+        (119
+          (case (at nm 1)
+            (114
+              (cond
+                ((equal nm "write-file") "fs-rw")
+                ((equal nm "write-stdout") "io")
+                (t nil)))
+            (105
+              (cond
+                ((equal nm "with-span") "trace")
+                ((equal nm "with-span-kind") "trace")
+                (t nil)))
+            (else nil)))
         (120 (xa-cap-decode (xa-kv-code nm " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j ")))
         (else nil)))))
 
@@ -1420,7 +1429,8 @@
     ((equal reqcap "trace+io") (and (xa-str-in-list-p "trace" allowed-list) (xa-str-in-list-p "io" allowed-list)))
     ((equal reqcap "trace+io+exec")
      (and (xa-str-in-list-p "trace" allowed-list)
-       (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "exec" allowed-list))))
+       (xa-str-in-list-p "io" allowed-list)
+       (xa-str-in-list-p "exec" allowed-list)))
     ((equal reqcap "trace+actors")
      (and (xa-str-in-list-p "trace" allowed-list) (xa-str-in-list-p "actors" allowed-list)))
     ((equal reqcap "io+fs-ro")
@@ -1503,7 +1513,7 @@
   (if (null bnds) (reverse acc) (xa-cap-let-names (cdr bnds) (cons (xa-mac-bnd-var (car bnds)) acc))))
 
 ;; Queues `let*` initializer RHSs with incrementally shadowed lexical scope for static capability checking.
-(def- xa-cap-push-letstar (bnds bnd stk)
+(def xa-cap-push-letstar (bnds bnd stk)
   (if (null bnds)
     (cons bnd stk)
     (let* ((b (car bnds))

@@ -98,7 +98,7 @@
 
 ;; Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
 ;; with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
-(def xa-tr-zdec-loop (s i n acc)
+(def- xa-tr-zdec-loop (s i n acc)
   (cond
     ((>= i n) acc)
     ((not (equal (at s i) 122)) (xa-tr-zdec-loop s (+ i 1) n (cat acc (sub s i (+ i 1)))))
@@ -249,7 +249,7 @@
 
 ;; Replaces every `(struct X)` reference inside a type expression with `X` itself, unless `X` is one of the type
 ;; variables `tvs` in scope (there the reference is what keeps the struct apart from the variable).
-(def xa-tr-unstruct (ty tvs)
+(def- xa-tr-unstruct (ty tvs)
   (cond
     ((null (pairp ty)) ty)
     ((xa-tr-struct-ref-p ty)
@@ -322,7 +322,7 @@
 
 ;; Arity of a built-in impl target constructor, or -1 when the head names no built-in container. These are the
 ;; container types a parameterized or structured impl may target besides the program's own generic types.
-(def xa-tr-ctor-arity (h)
+(def- xa-tr-ctor-arity (h)
   (cond
     ((xa-str-in h "list" "vec" "pvec" "?") 1)
     ((equal h "pair") 2)
@@ -484,7 +484,7 @@
     (t nil)))
 
 ;; Compares two effect clauses as sets so declaration order never changes acceptance.
-(def xa-tr-eff-same-p (as bs)
+(def- xa-tr-eff-same-p (as bs)
   (and (xa-tr-eff-subset-p as bs) (xa-tr-eff-subset-p bs as)))
 
 ;;; ---- trait declarations ---------------------------------------------------
@@ -563,7 +563,7 @@
 ;; Validates one trait method form `(m ((x a) ...) -> R [!eff] [(requires ...) (ensures ...) ...])` into
 ;; `(mlow mdisp params ret effs dispatch-index contracts)`. The method name may not contain `/`, take a reserved
 ;; `__xat_` name, or name a builtin, so a trait can never capture a module helper or a builtin call.
-(def xa-tr-parse-method (m tdisp tp)
+(def- xa-tr-parse-method (m tdisp tp)
   (let* ((_sh (if (and (pairp m) (xa-asm-proper-list-p m) (symbolp (car m)) (not (null (car m))) (pairp (cdr m)))
                 t
                 (error (cat "Trait error: malformed method in trait " tdisp))))
@@ -933,7 +933,7 @@
 
 ;; Validates that an impl method's declared parameters match the trait signature at the target type, both sides
 ;; compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
-(def xa-tr-chk-params (ips tps tp tysym mdisp tdisp tydisp i ctx tvs)
+(def- xa-tr-chk-params (ips tps tp tysym mdisp tdisp tydisp i ctx tvs)
   (cond
     ((and (null ips) (null tps)) t)
     ((or (null ips) (null tps))
@@ -1043,7 +1043,7 @@
 ;; name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`). `tn` holds
 ;; the unit's ADT variants (`xa-tr-ref-tn`), so a nullary variant `F1` in a carried `match` arm is a constructor, not a
 ;; pattern variable that hid the arm's `(F1)` call from the check.
-(def xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp tn)
+(def- xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp tn)
   (let* ((tset (xa-tr-pname-set tps nil))
          (iset (xa-ref-fv-add-names ips nil))
          (hit (xa-tr-ctr-capture-hit cs tset iset nil tn))
@@ -1374,7 +1374,7 @@
 ;; Validates one `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` and returns
 ;; `(method-templates . ctx)`. Coherence is enforced here: one parameterized impl per trait and constructor,
 ;; and never alongside a concrete impl of the same trait for a target of that constructor.
-(def xa-tr-lower-pimpl (f ctx)
+(def- xa-tr-lower-pimpl (f ctx)
   (let* ((tpsraw (nth 1 f))
          (hdr (nth 2 f))
          (_sh (if (and (xa-asm-proper-list-p f) (xa-asm-proper-list-p hdr) (symbolp (car hdr))
@@ -1542,7 +1542,7 @@
     (t (xa-tr-prepared-p (cdr forms)))))
 
 ;; Scans the top level for trait syntax, constrained generic headers, or a binder taking a reserved name.
-(def xa-tr-needs-loop (forms)
+(def- xa-tr-needs-loop (forms)
   (if (null forms)
     nil
     (let ((f (car forms)))
@@ -1582,7 +1582,7 @@
 
 ;; First module prefix a method definition inside an impl block carries, skipping the header forms that
 ;; precede it (a parameterized impl writes its type parameters and target before the first `def`).
-(def xa-tr-impl-owner-loop (xs)
+(def- xa-tr-impl-owner-loop (xs)
   (cond
     ((null (pairp xs)) nil)
     ((and (pairp (car xs)) (symbolp (car (car xs))) (not (null (car (car xs))))
@@ -1811,7 +1811,7 @@
 ;; Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records, the supertraits of its
 ;; optional sixth slot included, so a supertrait obligation a sibling unit declared is enforced on an impl
 ;; written here exactly as on one written beside the declaration.
-(def xa-tr-seed-trait (f ctx)
+(def- xa-tr-seed-trait (f ctx)
   (let* ((tlow (nth 1 f))
          (recs (xa-tr-seed-methods (nth 4 f) (nth 3 f) nil))
          (sup (xa-tr-seed-supers (xa-nth-safe 5 f) nil))
@@ -1839,7 +1839,7 @@
 
 ;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
 ;; plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
-(def xa-tr-seed-impl (f ctx)
+(def- xa-tr-seed-impl (f ctx)
   (let ((trhit (xa-avl-get (cat "t:" (nth 1 f)) ctx)))
     (if (or (null trhit) (equal (xa-list-len f) 5))
       ctx
@@ -2197,7 +2197,7 @@
           fks (xa-tgx-private-fns fks dtab privmap nil))))))
 
 ;; Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
-(def xa-tgx-maybe-p (forms)
+(def- xa-tgx-maybe-p (forms)
   (cond
     ((null (pairp forms)) nil)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (pairp (cdr (car forms))))

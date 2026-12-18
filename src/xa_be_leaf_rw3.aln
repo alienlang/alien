@@ -1950,7 +1950,7 @@
       ((and (>= (xa-be-leaf-iv-lo av) lo) (<= (xa-be-leaf-iv-hi av) hi)) (list 'sar))
       (t (list 'chk-sar lo hi)))))
 (def- xa-be-leaf-rw-s-in-p (av lo hi) (and (>= (xa-be-leaf-iv-lo av) lo) (<= (xa-be-leaf-iv-hi av) hi)))
-(def xa-be-leaf-rw-r6-raw (rp av cret)
+(def- xa-be-leaf-rw-r6-raw (rp av cret)
   (let ((m63 (xa-be-leaf-iv-smax))
         (m31 (- (xa-be-leaf-iv-pow2 31) 1))
         (m32 (- (xa-be-leaf-iv-pow2 32) 1))

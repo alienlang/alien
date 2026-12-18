@@ -109,7 +109,7 @@
     (cons m (if (= rm 4) (cons 36 d) d))))
 
 ;; ModRM [+ SIB] + displacement bytes for `[base + disp]` (legacy, VEX and GPR forms: unscaled disp8).
-(def- xa-aead-memop (reg base disp) (xa-aead-memopn reg base disp 1))
+(def xa-aead-memop (reg base disp) (xa-aead-memopn reg base disp 1))
 
 ;; Emit a REX.W general-purpose instruction with opcode bytes `opcs`, ModRM.reg `reg`, a `[base + disp]` operand
 ;; and trailing bytes `tail` (an imm8 or nil).
@@ -197,19 +197,19 @@
 
 ;; Emit a 512-bit EVEX.66 register-form `dst <- a op b` in map `mm` with W bit `w` (vpxord, vpaddd, vpshufb, vaesenc,
 ;; vpclmulqdq, vpternlogq, vshufi64x2).
-(def- xa-aead-z3 (acc mm w opc dst a b imm) (xa-aead-ev acc 2 1 mm w a opc dst b imm))
+(def xa-aead-z3 (acc mm w opc dst a b imm) (xa-aead-ev acc 2 1 mm w a opc dst b imm))
 
 ;; Emit `vmovdqu64 zmm, [base + disp]`.
-(def- xa-aead-zld (acc z base disp) (xa-aead-evm acc 2 2 1 1 0 111 z base disp 64 -1))
+(def xa-aead-zld (acc z base disp) (xa-aead-evm acc 2 2 1 1 0 111 z base disp 64 -1))
 
 ;; Emit `vmovdqu64 [base + disp], zmm`.
-(def- xa-aead-zst (acc base disp z) (xa-aead-evm acc 2 2 1 1 0 127 z base disp 64 -1))
+(def xa-aead-zst (acc base disp z) (xa-aead-evm acc 2 2 1 1 0 127 z base disp 64 -1))
 
 ;; Emit `vpxord zmm_dst, zmm_a, zmm_b`.
-(def- xa-aead-zxor (acc dst a b) (xa-aead-z3 acc 1 0 239 dst a b -1))
+(def xa-aead-zxor (acc dst a b) (xa-aead-z3 acc 1 0 239 dst a b -1))
 
 ;; Emit `vbroadcasti32x4 zmm, [rsp + off]` (the 16 bytes into all 4 lanes).
-(def- xa-aead-zbcast (acc z off) (xa-aead-evm acc 2 1 2 0 0 90 z 4 off 16 -1))
+(def xa-aead-zbcast (acc z off) (xa-aead-evm acc 2 1 2 0 0 90 z 4 off 16 -1))
 
 ;; Emit BMI2 `mulx hi, lo, src` (hi:lo = rdx * src, flags untouched).
 (def- xa-aead-mulx (acc hi lo src)
@@ -226,11 +226,11 @@
 (def xa-aead-vzeroall (acc) (xa-aead-emit-bytes acc '(197 252 119)))
 
 ;; Store `n` zero 16-byte words (xmm1 must be zero) from `[rsp + off]` with legacy SSE stores.
-(def- xa-aead-wipe16 (acc off n)
+(def xa-aead-wipe16 (acc off n)
   (if (= n 0) acc (xa-aead-wipe16 (xa-asm acc (movdqu-mx 4 off 1)) (+ off 16) (- n 1))))
 
 ;; Zero xmm`i`..xmm15 with legacy `pxor` (no AVX requirement).
-(def- xa-aead-zero-xmms (acc i)
+(def xa-aead-zero-xmms (acc i)
   (if (> i 15) acc (xa-aead-zero-xmms (xa-asm acc (pxor-xx i i)) (+ i 1))))
 
 ;; Store `n` zero ymm words (ymm0 must be zero) from `[rsp + off]`, wiping a stack frame region.
@@ -827,7 +827,7 @@
     (xa-aead-zbcast (xa-aead-store-u32s (xa-asm a8 (label (cat p "_z_hd"))) 0 256 '(4 0 0 0)) 15 256)))
 
 ;; Zero zmm`i`..zmm31 (vzeroupper does not reach them).
-(def- xa-aead-zwipe-regs (acc i)
+(def xa-aead-zwipe-regs (acc i)
   (if (> i 31) acc (xa-aead-zwipe-regs (xa-aead-zxor acc i i i) (+ i 1))))
 
 ;; Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants

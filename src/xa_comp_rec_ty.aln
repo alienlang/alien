@@ -96,7 +96,7 @@
     (list (car z) (equal (at nm 5) 111) (if (equal row " rec-nil") nil row) mode)))
 
 ;; Display name of a row variable term for diagnostics.
-(def- xa-gtrec-row-name (row)
+(def xa-gtrec-row-name (row)
   (if (and (pairp row) (equal (car row) "tp")) (str (nth 1 row)) "r"))
 
 ;; Flattening worker: follows bound rows, merging their fields, until an unbound row variable, a rigid row, an

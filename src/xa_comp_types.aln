@@ -41,7 +41,7 @@
 ;; Mono descriptor of an integer literal in Pass A: a 61-bit fixnum is `i64` (`1`); a BigInt inside the signed
 ;; 64-bit range stays gradual (`0`) in Pass A so Pass B (`xa-gtyp-int-lit-type` -> `"i64b"`) enforces flow-sensitive
 ;; `(? i64)` narrowing, strict-mode non-numeric rejections, and nominal newtype isolation; anything wider is `int`.
-(def xa-typ-int-lit-type (x)
+(def- xa-typ-int-lit-type (x)
   (cond
     ((xa-fixnum-fits x) 1)
     ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) 0)
@@ -49,7 +49,7 @@
 
 ;; Mono-pass type of a `quote` literal: `nil`/`t`/`f64`/number/string/symbol/vec map to their scalar type, a pair
 ;; literal is `"pair"` (or `"vec"` when it is a `__xa_vec_lit` wrapper), and anything unexpected stays gradual (`0`).
-(def xa-typ-quote-type (qv)
+(def- xa-typ-quote-type (qv)
   (cond
     ((null qv) 0)
     ((eq qv t) "bool")
@@ -252,7 +252,7 @@
 
 ;; Refines dynamic locals through held-`f64p` and `'non-nil` facts, returning nil only when one makes the path
 ;; unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
-(def xa-gtyp-f64-refine (vars env subst)
+(def- xa-gtyp-f64-refine (vars env subst)
   (if (null vars)
     (cons t env)
     (let* ((vn (car (car vars)))
@@ -755,7 +755,7 @@
 ;; Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 ;; whose type the binder takes when `v` is statically the variant's monomorphic ADT (ignoring lexical shadowing of
 ;; `acc`, since runtime projection lowers directly to `__xa_b_vec-ref`), else nil.
-(def xa-typ-mfld-call (args env)
+(def- xa-typ-mfld-call (args env)
   (let* ((spec (xa-gtyp-mfld-spec args))
          (rhs (if (null spec) nil (nth 1 args)))
          (vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
@@ -869,7 +869,7 @@
 
 ;; Continuation machine for `xa-typ-eval` handling branch joins, `let`/`let*` bindings, struct
 ;; indexing/updates, `int`, and `+`/`-`/`*`/`/` f64 propagation.
-(def xa-typ-cont (val kstk state)
+(def- xa-typ-cont (val kstk state)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
@@ -1082,7 +1082,7 @@
 
 ;; Expected argument-type table for `f32-vec`, `i32-vec`, and `u8-vec` builtins indexed by call arity and
 ;; argument position.
-(def xa-typ-builtin-vec3-arg (hn argc idx)
+(def- xa-typ-builtin-vec3-arg (hn argc idx)
   (cond
     ((or (and (equal argc 1) (xa-str-in hn "f32-vec-len" "f32-vec-sum"))
          (and (equal argc 2) (xa-str-in hn "f32-vec-dot" "f32-vec-add")))
@@ -2261,7 +2261,7 @@
 
 ;; `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
 ;; of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
-(def xa-gtyp-lr-key (nm) (cat " ?lr:" nm))
+(def- xa-gtyp-lr-key (nm) (cat " ?lr:" nm))
 
 ;; Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
 (def xa-gtyp-lr-plain (k)

@@ -1753,7 +1753,7 @@
           (t nil))))))
 ;; Tail-recursively walk internal single-pred decision-tree blocks `wl` (items `(list nid lo hi)`) on `scrut`,
 ;; enforcing that every `l.eq` arm key lies strictly within the `[lo, hi]` interval implied by dominating `l.lt` edges.
-(def- xa-be-wasm-dt-walk (wl scrut blks blkidx ic fdef vt ublk dref arms keys seen)
+(def- xa-be-wasm-dt-walk (wl scrut (blks vec) blkidx ic fdef vt ublk dref arms keys seen)
   (if (null wl)
     (if (null dref) nil (list arms dref seen))
     (let* ((it (car wl))
@@ -1881,7 +1881,7 @@
                  (nb2 (xa-air-opt-h-merge-blks blks 0 nb (put (map) b0 nblk) nil)))
             (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn-bi fn nb2 bi)))))))))
 ;; Verify reachable peeled blocks have no `trap` terminators and no back-edges to `body-bid` (allows loop block params).
-(def- xa-be-wasm-peel-cfg-ok-p (ord body-bid blks)
+(def- xa-be-wasm-peel-cfg-ok-p (ord body-bid (blks vec))
   (if (null ord)
     t
     (let* ((b (car ord)) (blk (vec-ref blks b)) (tm (xa-air-blk-term blk))

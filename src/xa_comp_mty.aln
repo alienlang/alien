@@ -1233,7 +1233,7 @@
 ;; candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
 ;; parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
 ;; the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
-(def xa-mty-join-raw (ts dflt dyn)
+(def- xa-mty-join-raw (ts dflt dyn)
   (cond
     ((null ts) (cons dflt dyn))
     ((null (cdr ts)) (cons (car ts) dyn))

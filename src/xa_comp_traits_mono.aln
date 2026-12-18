@@ -237,7 +237,7 @@
 
 ;; Type of a quoted datum, so dispatch resolves on quoted literal arguments too. `'t` is the boolean `t` and types
 ;; as `bool`, exactly as the typechecker (`xa-gtyp-quote-eval`) and the evaluator see it, never as `sym`.
-(def xa-tr-quote-ty (args)
+(def- xa-tr-quote-ty (args)
   (if (null (pairp args))
     nil
     (let ((q (car args)))
@@ -252,7 +252,7 @@
 
 ;; Element type of a `(list T)`, `(vec T)`, `(vec T N)` or `(pvec T)` container, used to see through `car` and
 ;; every constant-index element read. A fixed-size `(vec T N)` carries the same element type as `(vec T)`.
-(def xa-tr-elem-ty (ty)
+(def- xa-tr-elem-ty (ty)
   (if (and (pairp ty) (xa-asm-proper-list-p ty) (symbolp (car ty))
         (xa-str-in (string-downcase (str (car ty))) "list" "vec" "pvec")
         (or (equal (xa-list-len ty) 2)
@@ -317,14 +317,14 @@
   (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "list")))
 
 ;; Tests whether every type of a list equals `want`, used by the numeric builtin rules.
-(def xa-tr-all-ty-p (tys want)
+(def- xa-tr-all-ty-p (tys want)
   (cond
     ((null tys) t)
     ((and (car tys) (equal (xa-tr-ty-key (car tys)) want)) (xa-tr-all-ty-p (cdr tys) want))
     (t nil)))
 
 ;; The one type every element of an argument list shares, or nil when any is unknown or two disagree.
-(def xa-tr-uniform-ty (tys first)
+(def- xa-tr-uniform-ty (tys first)
   (cond
     ((null tys) first)
     ((null (car tys)) nil)
@@ -549,7 +549,7 @@
       (t (xa-tr-has-pimpl-p tlow ty ctx d)))))
 
 ;; Resolution of one trait obligation through the parameterized impl of the type's own constructor.
-(def xa-tr-has-pimpl-p (tlow ty ctx d)
+(def- xa-tr-has-pimpl-p (tlow ty ctx d)
   (let* ((head (if (and (pairp ty) (xa-asm-proper-list-p ty)) (xa-tr-ty-head ty) nil))
          (pr (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 tlow head)) ctx))))
     (if (null pr)
@@ -807,7 +807,7 @@
 ;; outside every generated binder, and the declared function type carries the method's exact signature and
 ;; effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
 ;; trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
-(def xa-tr-stub-call (mrec tp dty args)
+(def- xa-tr-stub-call (mrec tp dty args)
   (let* ((ptys (xa-tr-stub-ptys (nth 2 mrec) tp dty nil))
          (rty (xa-tr-subst-tp (nth 3 mrec) tp dty))
          (fty (list 'fn ptys rty (xa-tr-stub-caps (nth 4 mrec))))
@@ -833,7 +833,7 @@
 ;; typed by a type parameter is only legal inside a template's abstract check copy, and only when the trait is
 ;; among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 ;; receiver with no impl of its own shape goes to the parameterized impl of its constructor.
-(def xa-tr-rw-method (hn args tys tps ctx st)
+(def- xa-tr-rw-method (hn args tys tps ctx st)
   (cond
     ((xa-trdyn-recv-p tys) (xa-trdyn-rw-call hn args tys ctx st))
     ((xa-trmp-mp-trec-p (xa-trmp-trec (cdr (xa-avl-get (cat "m:" hn) ctx)) ctx)) (xa-trmp-rw-method hn args tys tps ctx st))
@@ -877,7 +877,7 @@
 ;; receiver type finds that instance already queued, so the specialized body keeps its own tail recursion.
 ;; Inside a template's abstract check copy the call becomes a typed stub instead, once the bounds of the
 ;; template's own type variables are shown to cover the impl's element constraints.
-(def xa-tr-rw-bmethod (hn args tps ctx st tlow tdisp tp mrec dty rty)
+(def- xa-tr-rw-bmethod (hn args tps ctx st tlow tdisp tp mrec dty rty)
   (let* ((head (if (and (pairp dty) (xa-asm-proper-list-p dty)) (xa-tr-ty-head dty) nil))
          (pr (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 tlow head)) ctx)))
          (_im (cond
@@ -917,7 +917,7 @@
 ;; A proves the obligation structurally over the whole constructor; this proves it again for the exact element
 ;; types the call supplies, so `(cmp (list (make-NoEq 1)) ...)` is rejected when `NoEq` has no `Eq` impl even
 ;; though `(list a)` does have one for every `a` that is `Eq`.
-(def xa-tr-chk-conc-supers (ss dty tdisp ctx)
+(def- xa-tr-chk-conc-supers (ss dty tdisp ctx)
   (cond
     ((null ss) t)
     ((xa-tr-has-impl-p (car ss) dty ctx 0) (xa-tr-chk-conc-supers (cdr ss) dty tdisp ctx))
@@ -974,7 +974,7 @@
 ;; Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance. Inside a
 ;; template's abstract check copy the call goes to the callee's own check copy instead, once the bounds of the
 ;; template's type variables are shown to cover the callee's constraints; no instance is queued from there.
-(def xa-tr-rw-generic (hn args tys tps ctx st)
+(def- xa-tr-rw-generic (hn args tys tps ctx st)
   (xa-trmp-rw-generic hn args tys tps ctx st))
 
 ;; Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
@@ -1315,7 +1315,7 @@
 ;; Collects every definition signature of the expanded program before monomorphization runs, reading a definition
 ;; left wrapped by module flattening through its `__xa_mod_top` wrapper, and records macro and FFI import names
 ;; (`x:`) so no trait method can take one.
-(def xa-tr-collect-sigs (forms ctx)
+(def- xa-tr-collect-sigs (forms ctx)
   (if (null forms)
     ctx
     (let* ((f0 (car forms))
@@ -1402,7 +1402,7 @@
 ;; struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
 ;; sibling unit's interface is checked as well: calls resolve by head name, so such a method would silently
 ;; capture every call of the existing function in this unit, a private `def-` helper or a builtin alike.
-(def xa-tr-chk-collisions (ks ctx)
+(def- xa-tr-chk-collisions (ks ctx)
   (cond
     ((null ks) t)
     ((and (> (len (car ks)) 2) (equal (sub (car ks) 0 2) "m:"))
@@ -1481,7 +1481,7 @@
 ;; annotations are instantiated as well as its header. An instance of a parameterized impl's method template
 ;; carries its own complete substitution, which binds every type parameter of the template and leaves none
 ;; abstract in the generated helper.
-(def xa-tr-make-spec (it ctx st)
+(def- xa-tr-make-spec (it ctx st)
   (let* ((fnlow (nth 0 it))
          (g (cdr (xa-avl-get (cat "g:" fnlow) ctx)))
          (cps (nth 8 g))
@@ -1528,7 +1528,7 @@
 ;; call checks its constraints and calls the callee's own check copy. Emitted as a private definition, the copy
 ;; is typechecked and capability-checked like any dead code, so a template is checked even when nothing calls
 ;; it, while the tree shaker drops the copy from the binary; nothing ever calls it.
-(def xa-tr-make-chk (fnlow ctx st)
+(def- xa-tr-make-chk (fnlow ctx st)
   (let* ((g (cdr (xa-avl-get (cat "g:" fnlow) ctx)))
          (alltp (nth 10 g))
          (ab (xa-trmp-chk-tps fnlow g (xa-avl-put " ?abs" t (xa-tr-abs-tps alltp (nth 8 g) nil)) ctx))
@@ -1621,7 +1621,7 @@
 ;; Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
 ;; `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
 ;; reference, so it extends the map without changing what it says about any name.
-(def xa-tr-own-privs (owners pm)
+(def- xa-tr-own-privs (owners pm)
   (if (null owners)
     pm
     (xa-tr-own-privs (cdr owners)
@@ -1687,7 +1687,7 @@
 ;; Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
 ;; table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
 ;; defining unit checked them), and only the instances reached from this unit's code are emitted.
-(def xa-tr-pass-b-x (forms00 extra ctx0)
+(def- xa-tr-pass-b-x (forms00 extra ctx0)
   (let* ((forms (xa-trxu-strip-tdefs forms00))
          (ctx (xa-tr-collect-sigs (if (null extra) forms (xa-append-fast forms extra)) (xa-tr-collect-dmetas forms ctx0)))
          (_col (xa-tr-chk-collisions (xa-avl-keys-stk (list ctx) nil) ctx))
@@ -1989,7 +1989,7 @@
           (xa-prep-rename-sub-loop txt pat rep e (cons (sub txt pos e) acc)))))))
 
 ;; Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
-(def xa-prep-std-forms (expanded)
+(def- xa-prep-std-forms (expanded)
   (xa-prep-std-forms-sn (xa-prep-shadow-names expanded nil)))
 
 ;; Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names).
@@ -2140,7 +2140,7 @@
     (t 4)))
 
 ;; visit modes of (kid0 kid1 kid2+) for a list visited with `kind` whose head symbol is hn
-(def xa-nvl-modes (kind hn)
+(def- xa-nvl-modes (kind hn)
   (cond
     ((equal kind 4) (list 4 4 4))
     ((equal kind 6) (list 6 6 6))
@@ -2154,7 +2154,7 @@
 ;; Schedules child normalization for a cons pair inside a quasiquote template (kind >= 10), keeping
 ;; `__xa_vec_lit` elements at `kind`, stepping depth on 1-arg `unquote`/`unquote-splicing`/`quasiquote`,
 ;; and walking ordinary pairs cons-by-cons so dotted tails and tail unquotes normalize accurately.
-(def xa-nvl-visit-qq-pair (kind x stk vals)
+(def- xa-nvl-visit-qq-pair (kind x stk vals)
   (let* ((hd (car x))
          (tl (cdr x))
          (hn (if (symbolp hd) (string-downcase (str hd)) "")))

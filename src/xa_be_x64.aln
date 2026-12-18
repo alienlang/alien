@@ -182,12 +182,12 @@
     ((and (fx= (char-code-at rt-name 3) 102) (xa-be-x64-ffi-nogc-p rt-name)) t)
     (t (xa-set-has rt-name " rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_bmi2 rt_x64_detect_avx512vl_dq rt_x64_u8_copy_avx512 rt_x64_u8_copy_fast rt_w1f_u8_copy_fast rt_x64_detect_sse41 rt_x64_detect_sha_ni "))))
 ;; `rt_b_*` arity-lookup helper for the low char buckets 'a'..'i' (handles 'a','b','c','e','f','g','h','i').
-(def xa-be-x64-rt-fixed-arity-b-lo (rt-name c5)
+(def- xa-be-x64-rt-fixed-arity-b-lo (rt-name c5)
   (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
     (xa-kv-uint rt-name " rt_b_at:2 rt_b_assoc:2 rt_b_append_file:2 rt_b_bytes_byte:1 rt_b_bytes_u32:1 rt_b_bytes_u64:1 rt_b_bytes_concat:1 rt_b_bytes_u32_at:2 rt_b_bytes_u64_at:2 rt_b_bytes_i64_at:2 rt_b_bytes_skip_ws:2 rt_b_bytes_find_non_ascii:2 rt_b_bytes_find_html_special:2 rt_b_bytes_scan_atom:2 rt_b_bytes_patch_u32:3 rt_b_bytes_write_file:3 rt_b_bytes_find_byte:3 rt_b_cons:2 rt_b_car:1 rt_b_cdr:1 rt_b_cadr:1 rt_b_cddr:1 rt_b_caar:1 rt_b_cdar:1 rt_b_char_code:1 rt_b_char_code_at:2 rt_b_cli_args:0 rt_b_eq:2 rt_b_equal:2 rt_b_elt:2 rt_b_error_str:1 rt_b_fx_add:2 rt_b_fx_sub:2 rt_b_fx_mul:2 rt_b_fx_div:2 rt_b_fx_mod:2 rt_b_fx_lt:2 rt_b_fx_gt:2 rt_b_fx_le:2 rt_b_fx_ge:2 rt_b_fx_eq:2 rt_b_fxand:2 rt_b_fxor:2 rt_b_fxxor:2 rt_b_fxshl:2 rt_b_fxshr:2 rt_b_f64_add:2 rt_b_f64_sub:2 rt_b_f64_mul:2 rt_b_f64_div:2 rt_b_f64_lt:2 rt_b_f64_gt:2 rt_b_f64_eq:2 rt_b_f64_vec_ref:2 rt_b_f64_vec_dot:2 rt_b_f64_vec_dot_u:2 rt_b_f64_vec_add:2 rt_b_f64_vec_mul:2 rt_b_f64_vec_scale:2 rt_b_f32_vec_make:2 rt_b_f32_vec_ref:2 rt_b_f32_vec_dot:2 rt_b_f32_vec_add:2 rt_b_f32_vec_scale:2 rt_b_functionp:1 rt_b_futurep:1 rt_b_f64p:1 rt_b_f64_vecp:1 rt_b_f32_vecp:1 rt_b_f64:1 rt_b_f64_i64:1 rt_b_f64_to_int:1 rt_b_f64_to_str:1 rt_b_f64_sqrt:1 rt_b_f64_floor:1 rt_b_f64_ceil:1 rt_b_f64_trunc:1 rt_b_format_sexp:1 rt_b_format_program:1 rt_b_force:1 rt_b_future:1 rt_b_f64_vec_from_list:1 rt_b_f64_vec_len:1 rt_b_f64_vec_sum:1 rt_b_f64_vec_sum_u:1 rt_b_f64_vec_scale_u:1 rt_b_f32_vec_from_list:1 rt_b_f32_vec_len:1 rt_b_f32_vec_sum:1 rt_b_f64_vec_axpy_u:2 rt_b_f64_vec_axpy:3 rt_b_f64_vec_set:3 rt_b_f32_vec_set:3 rt_b_gt:2 rt_b_ge:2 rt_b_hmac_sha256:2 rt_b_int:1 rt_b_i64_vecp:1 rt_b_i32_vecp:1 rt_b_i64_vec_from_list:1 rt_b_i64_vec_len:1 rt_b_i64_vec_sum:1 rt_b_i32_vec_from_list:1 rt_b_i32_vec_len:1 rt_b_i32_vec_sum:1 rt_b_i64_vec_make:2 rt_b_i64_vec_ref:2 rt_b_i32_vec_make:2 rt_b_i32_vec_ref:2 rt_b_i32_vec_add:2 rt_b_i32_vec_dot:2 rt_b_i64_vec_set:3 rt_b_i32_vec_set:3 ")
     -1))
 ;; `rt_b_*` arity-lookup helper for the high char buckets 'l'..'x' (handles 'l','m','n','p','r','s','u','v','w','x').
-(def xa-be-x64-rt-fixed-arity-b-hi (rt-name c5)
+(def- xa-be-x64-rt-fixed-arity-b-hi (rt-name c5)
   (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
     (xa-kv-uint rt-name " rt_b_len:1 rt_b_length:1 rt_b_lt:2 rt_b_le:2 rt_b_map_get:2 rt_b_map_has:2 rt_b_map_del:2 rt_b_map_get_raw:2 rt_b_map_has_raw:2 rt_b_map_get_sym_raw:2 rt_b_map_has_sym_raw:2 rt_b_map_merge:2 rt_b_member:2 rt_b_make_pid:2 rt_b_map_put:3 rt_b_map_fold:3 rt_b_map_get_id_sub:3 rt_b_map_get_str_sub:3 rt_b_mapp:1 rt_b_map_len:1 rt_b_map_keys:1 rt_b_map_from_pairs:1 rt_b_mmap_file:1 rt_b_monitor:1 rt_b_make_map:0 rt_b_nth:2 rt_b_null:1 rt_b_not:1 rt_b_numberp:1 rt_b_number_to_string:1 rt_b_num_eq:2 rt_b_node_listen:2 rt_b_node_connect:3 rt_b_pairp:1 rt_b_pidp:1 rt_b_parse_lisp:1 rt_b_par_run:1 rt_b_print_str:1 rt_b_print_err_str:1 rt_b_proc_spawn:1 rt_b_proc_read_line:1 rt_b_proc_wait:1 rt_b_pmap:2 rt_b_pmap_vec:2 rt_b_proc_write:2 rt_b_put:3 rt_b_pfold:4 rt_b_reverse:1 rt_b_read_file:1 rt_b_recv_timeout:1 rt_b_recv_deadline:1 rt_b_recv_mbox_raw:1 rt_b_recv_stash_put:1 rt_b_read_line:0 rt_b_recv:0 rt_b_recv_stash_take:0 rt_b_symbolp:1 rt_b_stringp:1 rt_b_slicep:1 rt_b_string_length:1 rt_b_slice_len:1 rt_b_str:1 rt_b_sym:1 rt_b_string_downcase:1 rt_b_string_to_symbol:1 rt_b_symbol_to_string:1 rt_b_string_to_number:1 rt_b_sha256:1 rt_b_sys_stat:1 rt_b_sys_lstat:1 rt_b_sys_readlink:1 rt_b_sys_mkdir:1 rt_b_sys_unlink:1 rt_b_sys_readdir:1 rt_b_sys_random_bytes:1 rt_b_slice_to_string:1 rt_b_slice_to_symbol:1 rt_b_shm_ring_attach:1 rt_b_shm_ring_close:1 rt_b_string_ref:2 rt_b_string_join:2 rt_b_spawn:2 rt_b_send:2 rt_b_sys_rename:2 rt_b_sys_exec:2 rt_b_sys_fd_read_bytes:2 rt_b_slice_ref:2 rt_b_slice_eq:2 rt_b_str_eq:2 rt_b_substring:3 rt_b_string_eq_at:3 rt_b_string_find:3 rt_b_slice:3 rt_b_shm_ring_call:3 rt_b_sys_fd_read_ptr:3 rt_b_sys_fd_read_exact_ptr:3 rt_b_sys_fd_write_ptr:3 rt_b_sys_fd_write_bytes:4 rt_b_sys_argv:0 rt_b_sys_time_ns:0 rt_b_sys_wall_seconds:0 rt_b_sys_getcwd:0 rt_b_self:0 rt_b_unix_listen:1 rt_b_unix_accept:1 rt_b_unix_connect:1 rt_b_unix_read_line:1 rt_b_unix_close:1 rt_b_u8_vecp:1 rt_b_u8_vec_from_list:1 rt_b_u8_vec_len:1 rt_b_u8_vec_sum:1 rt_b_unix_write:2 rt_b_u8_vec_make:2 rt_b_u8_vec_ref:2 rt_b_unix_read_line_bounded:3 rt_b_unix_write_bounded:3 rt_b_u8_vec_set:3 rt_b_u8_vec_find:3 rt_b_vec2:2 rt_b_vec_ref:2 rt_b_vecp:1 rt_b_vec_len:1 rt_b_vec_set:3 rt_b_write_stdout:1 rt_b_write_file:2 rt_b_write_elf_raw:2 rt_b_xa_try:1 rt_b_xa_jit_call:3 ")
     -1))
@@ -345,25 +345,6 @@
 (def xa-be-x64-attr-flag-p (attrs key)
   (let ((h (xa-air-v-get-attr attrs key)))
     (if (null h) (xa-air-v-has-attr-p attrs key) (not (null (cdr h))))))
-;; True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
-;; already zero, so an `l.fix.word` tag mask on it is a no-op.
-(def xa-be-x64-op-shl3-p (op air-fn)
-  (if (not (eq (xa-air-v-op-tag op) 'var))
-    nil
-    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) (xa-air-fn-valtbl air-fn))))
-      (if (or (null ve) (not (equal (str (nth 5 ve)) "l.shl")) (not (numberp (nth 3 ve))) (not (numberp (nth 4 ve)))
-              (fx< (nth 3 ve) 0) (fx< (nth 4 ve) 0) (fx>= (nth 3 ve) (xa-air-v-nblks (xa-air-fn-blocks air-fn))))
-        nil
-        (let* ((blk (xa-air-v-blk-at (xa-air-fn-blocks air-fn) (nth 3 ve)))
-               (insts (xa-air-blk-insts blk))
-               (dins (if (fx< (nth 4 ve) (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts (nth 4 ve)) nil))
-               (dds (if (null dins) nil (xa-air-inst-dsts dins)))
-               (a (if (null dins) nil (xa-air-inst-args dins))))
-          (and (not (null dins)) (equal (str (xa-air-inst-op dins)) "l.shl") (pairp dds) (null (cdr dds))
-               (equal (xa-air-v-dst-name (car dds)) (xa-air-v-op-arg1 op))
-               (equal (str (xa-air-v-param-type (car dds))) "i64") (pairp a) (pairp (cdr a))
-               (eq (xa-air-v-op-tag (nth 1 a)) 'imm-i) (numberp (xa-air-v-op-arg1 (nth 1 a)))
-               (>= (xa-air-v-op-arg1 (nth 1 a)) 3) (< (xa-air-v-op-arg1 (nth 1 a)) 64)))))))
 ;; Verify all switch arm keys are fixnum-sized integers and find their [min, max] bounds.
 (def- xa-be-x64-switch-jtbl-scan (arms scrut-val-p mn mx n)
   (if (null arms)
@@ -572,6 +553,12 @@
               (xa-be-x64-term-may-use-tmp-p (xa-air-blk-term blk) valtbl nojt))
         t
         (xa-be-x64-fn-uses-tmp-p blks (fx+ i 1) n valtbl nojt)))))
+;; True when `call.rt` invokes a 0-arg noreturn runtime trap helper (matches `xa-be-x64-fgs-trap-frame-p`).
+(def xa-be-x64-nr-trap-call-p (args dsts)
+  (and (null dsts) (pairp args) (null (cdr args))
+       (let ((nm (xa-air-v-callee-name args)))
+         (and (stringp nm)
+              (xa-set-has nm " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth ")))))
 ;; Single-pass scan for (cons max-stage flags) over a block's instructions;
 ;; flags bits: 1=call, 2=alloca, 4=fp.get, 8=switch, 16=direct-tailcall, 32=ctz, 64=store, 128=dt-unsafe, 256=eh, 512=lh.
 (def- xa-be-x64-scan-blk-frame (insts i n mx fl)
@@ -602,18 +589,20 @@
              ((and (fx= c2 102) (equal op "l.fp.get")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 4)))
              (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl)))))
         ((fx= c0 99) ;; 'c': call, call.u, call.clo, call.rt
-         (let ((need (cond
-                       ((equal op "call.clo")
-                        (if (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "raw-direct") 0
-                          (xa-be-x64-max2 0 (fx- (xa-list-len (xa-air-inst-args ins)) 1))))
-                       ((equal op "call.rt")
-                        (let* ((args (xa-air-inst-args ins))
-                               (rt-name (xa-air-v-callee-name args)))
-                          (if (and (stringp rt-name) (xa-be-x64-rt-variadic-p rt-name))
-                            (xa-be-x64-max2 0 (fx- (xa-list-len args) 1))
-                            0)))
-                       (t 0))))
-           (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 1))))
+         (if (and (equal op "call.rt") (xa-be-x64-nr-trap-call-p (xa-air-inst-args ins) (xa-air-inst-dsts ins)))
+           (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl)
+           (let ((need (cond
+                         ((equal op "call.clo")
+                          (if (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "raw-direct") 0
+                            (xa-be-x64-max2 0 (fx- (xa-list-len (xa-air-inst-args ins)) 1))))
+                         ((equal op "call.rt")
+                          (let* ((args (xa-air-inst-args ins))
+                                 (rt-name (xa-air-v-callee-name args)))
+                            (if (and (stringp rt-name) (xa-be-x64-rt-variadic-p rt-name))
+                              (xa-be-x64-max2 0 (fx- (xa-list-len args) 1))
+                              0)))
+                         (t 0))))
+             (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 1)))))
         ((fx= c0 104) ;; 'h': h.mv.call, h.arena.*, h.catch.*, h.case, h.clo.new
          (cond
            ((equal op "h.mv.call")
@@ -634,7 +623,7 @@
            (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
         (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))))
 ;; Single-pass function scan returning (cons max-stage flags) with bits 1..512.
-(def xa-be-x64-scan-fn-frame (blks i n mx fl)
+(def- xa-be-x64-scan-fn-frame (blks i n mx fl)
   (if (fx>= i n)
     (cons mx fl)
     (let* ((blk (xa-air-v-blk-at blks i))
@@ -1785,7 +1774,7 @@
 ;; Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
 ;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
 ;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
-(def- xa-be-x64-mir-v-tie-idx (opstr raw-args dsts)
+(def- xa-be-x64-mir-v-tie-idx (opstr raw-args dsts vmap vrep-m)
   (cond
     ((equal opstr "v.fma")
      (if (and (fx= (xa-list-len raw-args) 3) (eq (xa-air-v-op-tag (nth 0 raw-args)) 'var)
@@ -1800,7 +1789,16 @@
        0 nil))
     ((or (equal opstr "v.extract") (equal opstr "v.widen") (equal opstr "v.sqrt") (equal opstr "v.pack") (equal opstr "v.packh"))
      (let ((src (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'imm-type)) (cdr raw-args) raw-args)))
-       (if (and (pairp src) (eq (xa-air-v-op-tag (car src)) 'var)) 0 nil)))
+       (if (and (pairp src) (eq (xa-air-v-op-tag (car src)) 'var) (pairp dsts)
+                (let* ((sv (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 (car src))))
+                       (sr (if (or (null sv) (null vrep-m)) nil (xa-air-ra-vrep-get vrep-m sv)))
+                       (dv (xa-air-ra-vmap-get vmap (xa-air-v-dst-name (car dsts))))
+                       (dr (if (or (null dv) (null vrep-m)) nil (xa-air-ra-vrep-get vrep-m dv))))
+                  (and (not (null sr)) (or (equal sr "f64") (equal sr "f32") (equal sr "simd"))
+                       (not (null dr)) (or (equal dr "f64") (equal dr "f32") (equal dr "simd"))))
+                (or (not (or (equal opstr "v.pack") (equal opstr "v.packh")))
+                    (fx<= (xa-air-type-bytes (xa-air-v-param-type (car dsts))) 16)))
+         0 nil)))
     (t nil)))
 ;; Fast-path def list builder for integer/val-only functions (no FP/SIMD vregs, skips vrep-m lookups).
 (def- xa-be-x64-mir-build-defs-int (dvids idx fixed0 trets n-trets call-or-ret tied0-ok gidx acc)
@@ -1919,7 +1917,7 @@
       ((fx= c0 118) ;; 'v': SIMD ops
        (let* ((uses (xa-be-x64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
               (tie (if (and (pairp uses) (pairp def-vids))
-                     (xa-be-x64-mir-v-tie-idx opstr raw-args (xa-air-inst-dsts ins))
+                     (xa-be-x64-mir-v-tie-idx opstr raw-args (xa-air-inst-dsts ins) vmap vrep-m)
                      nil))
               (defs (if (null def-vids) nil (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil tie 0 0 nil nil))))
          (xa-air-ra-mk-minst opstr uses defs nil 0)))
@@ -2090,7 +2088,7 @@
 ;; A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
 ;; live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
 ;; around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
-(def xa-be-x64-mir-cold-call (op mi nogc-only-p)
+(def- xa-be-x64-mir-cold-call (op (mi vec) nogc-only-p)
   (let ((fl (xa-air-ra-minst-flags mi)))
     (if (and (not (fx= (fxand fl 2) 0)) (fx= (fxand fl 256) 0) (or (not nogc-only-p) (fx= (fxand fl 1) 0))
              (or (equal op "call.rt") (equal op "call") (equal op "call.u") (equal op "call.clo")))
@@ -2349,7 +2347,7 @@
             (xa-air-mk-inst (list (list (cdr ret) "ptr")) "l.i64.to.ptr" (list (list 'var (car ret))) nil nil nil)
             (xa-air-mk-inst ds "v.load" (list (list 'imm-type ty) (list 'var (cdr ret)) '(imm-i 0)) nil nil nil)))))
 ;; Exact software helpers neither allocate nor use the moving heap.
-(def- xa-be-x64-fpx-soft-nogc-p (nm)
+(def xa-be-x64-fpx-soft-nogc-p (nm)
   (and (stringp nm) (fx>= (len nm) 13) (fx= (char-code-at nm 0) 114)
        (xa-set-has nm
          " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round ")))
@@ -2587,7 +2585,7 @@
 
 ;; Hoist one non-`tag0` `l.fix.word` into non-loop entry block 0 for each `(fix)` `val` param passed at GPR slot >= 6
 ;; (`gs:[512..]`), establishing `vkind = 1, nfx = 0` once at entry so `xa-be-x64-r1w` keeps `tag0` inside hot loops.
-(def- xa-be-x64-r1w-hoist-extra-fix-fn (fn)
+(def xa-be-x64-r1w-hoist-extra-fix-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx< nb 2) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks 0)) "loop-header"))
       fn
@@ -2749,7 +2747,7 @@
 
 ;; General-purpose x86-64 BMI2 hot-loop function versioning: clones functions with loops and >= 3 64-bit variable
 ;; shifts behind a 1-instruction cached `(l.cpu.has (sym bmi2))` dispatch (disabled on -Os / freestanding / leaf-nojt).
-(def- xa-be-x64-bmi2-ver-fn (fn)
+(def xa-be-x64-bmi2-ver-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn))
          (nb (if (vecp blks) (vec-len blks) 0))
          (vt (xa-air-fn-valtbl fn))
@@ -2838,7 +2836,7 @@
 ;; Preconditions (guaranteed by `rt_w1d_aes256_cbc_op` and SysV ABI):
 ;;   - `%rsp` is 16-byte aligned before `call` (`sub $312, %rsp` aligns `[rsp+0]` to 16 B for `pxor xmm1, [rsp+0]`).
 ;;   - `in` and `out` do not alias (required by the 16-block ZMM decrypt path; `rt_w1d_aes256_cbc_op` allocates fresh `out`).
-(def xa-rt-aead-aes256-cbc-onto (acc)
+(def- xa-rt-aead-aes256-cbc-onto (acc)
   (let* ((a0 (xa-asm acc (label "rt_aead_aes256_cbc_hw") (sub-ri 4 312) (mov-rr 8 7)
                (mov-rm 1 8 32) (cmp-ri 1 0) (jcc "le" ".Lcbc256_ex")
                (mov-rm 6 8 0)))

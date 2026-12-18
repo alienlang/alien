@@ -2935,7 +2935,7 @@
         (t (xa-air-opt-lv-imm-sel-aidx (cdr hps) (fx+ k 1) iv-idx (cdr largs) k))))
 
 ;; Extracts integer compare `(cop c0 c1 x-val t-is-x acc-idx aval pn)` from an if-converted latch `l.select` in `cblk`.
-(def xa-air-opt-lv-int-mm-sel (cblk lp iv fx)
+(def xa-air-opt-lv-int-mm-sel (cblk (lp vec) iv fx)
   (let* ((blocks (vec-ref fx 0)) (lblk (vec-ref blocks (vec-ref lp 3))) (cterm (xa-air-blk-term cblk))
          (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))))
          (aidx (if (and (not (null cterm)) (equal (xa-air-blk-name cblk) (xa-air-blk-name lblk))

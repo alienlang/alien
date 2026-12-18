@@ -1995,7 +1995,7 @@
 ;; ============================================================================
 
 ;; True when attribute list `attrs` binds `key` to value `val`.
-(def- xa-air-v-attr-eq-p (attrs key val)
+(def xa-air-v-attr-eq-p (attrs key val)
   (let ((r (xa-air-v-get-attr attrs key)))
     (and (pairp r) (equal (cdr r) val))))
 
@@ -2349,7 +2349,7 @@
                     (cons i3 (cons i2 adds)) (put hsub ov (xa-air-vop sn)) (put seen ov sn)))))))))))
 
 ;; Scan all non-cold blocks in `bks` for loop-invariant `(attr k0/k1 "fix")` compare limits and hoist `(sar 3; shl 3)` into `pre-b`.
-(def- xa-air-uiv2-hoist-inv-cmp-blks (bks (blocks vec) (pre-b i64) (hbid i64) valtbl idom shl-by-p (tid i64) adds hsub seen)
+(def xa-air-uiv2-hoist-inv-cmp-blks (bks (blocks vec) (pre-b i64) (hbid i64) valtbl idom shl-by-p (tid i64) adds hsub seen)
   (if (null bks) (list adds hsub tid)
     (let* ((bid (car bks)) (blk (vec-ref blocks bid)) (at (xa-air-blk-attrs blk))
            (cold (or (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "pwf-cold"))))
@@ -2360,7 +2360,7 @@
           (xa-air-uiv2-hoist-inv-cmp-blks (cdr bks) blocks pre-b hbid valtbl idom shl-by-p (nth 2 r) (nth 0 r) (nth 1 r) seen))))))
 
 ;; Substitute `hsub` across all blocks in `bks` into edit map `ed`.
-(def- xa-air-uiv2-sub-blks (bks (blocks vec) hsub ed)
+(def xa-air-uiv2-sub-blks (bks (blocks vec) hsub ed)
   (if (null bks) ed
     (let* ((bid (car bks)) (blk (vec-ref blocks bid)) (iv (xa-air-blk-insts blk))
            (niv (xa-air-uiv2-sub-hiv iv 0 (vec-len iv) hsub nil)))
@@ -2368,7 +2368,7 @@
         (put ed bid (xa-air-mk-blk bid (xa-air-blk-name blk) (xa-air-blk-params blk) niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))))
 
 ;; Updates `fit61-m` (and `fit60-m` via 2nd map, with `'f57` for `[-(2^57-1), 2^57-1]`) for one `i64` instruction.
-(def- xa-air-opt-sf-track-fit61 (d0 op args valtbl fit61-m fit60-m lt-m ge0-m)
+(def xa-air-opt-sf-track-fit61 (d0 op args valtbl fit61-m fit60-m lt-m ge0-m)
   (let* ((f61
            (cond
              ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")) (put fit61-m d0 t))
@@ -2465,7 +2465,7 @@
     (cons f61 f60)))
 
 ;; Emit single-span check: strengthens `(l.ge (idx | (hi - idx)) 0)` to `(l.le idx hi)` when `0 <= idx <= 2^60-1` and `hi = len - W`.
-(def- xa-air-dsb-emit-span (ins mv sp def-m len-m fit-m span-m)
+(def xa-air-dsb-emit-span (ins mv sp def-m len-m fit-m span-m)
   (if (and (pairp sp) (pairp (xa-air-dsb-hi-len (cdr sp) def-m len-m))
            (xa-air-dsb-idx-ge0-p (car sp) def-m len-m fit-m span-m))
     (xa-air-mk-inst (xa-air-inst-dsts ins) "l.le" (list (xa-air-vop (car sp)) (xa-air-vop (cdr sp))) nil (xa-air-inst-src ins) nil)
@@ -2496,7 +2496,7 @@
             (t (xa-air-dsb-put-ub-wl rest def-m len-m fit-m s1 (fx- fuel 1)))))))))
 
 ;; Store proven upper bound `v <= lv - k` (`k >= 0`) and propagate backwards across bounded non-negative `l.add` chains.
-(def- xa-air-dsb-put-ub-rec (v lv (k i64) def-m len-m fit-m span-m (d i64))
+(def xa-air-dsb-put-ub-rec (v lv (k i64) def-m len-m fit-m span-m (d i64))
   (xa-air-dsb-put-ub-wl (list (list v lv k)) def-m len-m fit-m span-m (fx* d 3)))
 
 ;; Mark all blocks able to reach any loop header (`sp[b] = 1`, preserving `2` for mandatory spine) via reverse BFS on `pv`.
@@ -2511,11 +2511,11 @@
     (t (xa-air-ra-sp-reach-wl (cdr wl) (vec-ref pv (car wl)) pv sp))))
 
 ;; Entry for reverse loop-reachability BFS marking loop-reaching blocks `>= 1` in `sp`.
-(def- xa-air-ra-sp-reach (wl pv (sp !i64-vec)) -> !i64-vec
+(def xa-air-ra-sp-reach (wl pv (sp !i64-vec)) -> !i64-vec
   (xa-air-ra-sp-reach-wl wl nil pv sp))
 
 ;; Collect initial reverse-BFS seeds (all loop headers from back-edge list `hl`) for `xa-air-ra-sp-reach`.
-(def- xa-air-ra-sp-hdr-seeds (hl acc)
+(def xa-air-ra-sp-hdr-seeds (hl acc)
   (if (null hl) acc (xa-air-ra-sp-hdr-seeds (cdr hl) (cons (car (car hl)) acc))))
 
 ;; Collect all `var` operands in `iv[i..n)` proven tag-0 via `(attr k0 "fix")` or `(attr k1 "fix")` in one O(H) pass.

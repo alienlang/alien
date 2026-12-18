@@ -2714,8 +2714,9 @@
          (ok-emi (xa-be-wasm-st-entry-mv-ipa-checks))
          (ok-med (xa-be-wasm-st-wc-hot-med-checks))
          (ok-vr1 (xa-be-wasm-st-vref1-nogc-checks))
+         (ok-vp (xa-be-wasm-st-vpack-i64-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1 ok-vp)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2728,5 +2729,21 @@
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
                     " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi) " med=" (str ok-med)
-                    " vr1=" (str ok-vr1) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
+                    " vr1=" (str ok-vr1) " vp=" (str ok-vp) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
+
+;; True when Wasm bytecode list `bs` contains the 3-byte SIMD lane opcode `(253 subop lane)`.
+(def- xa-be-wasm-st-has-simd3 (bs (subop i64) (lane i64)) -> bool
+  (and (pairp bs) (pairp (cdr bs)) (pairp (cddr bs))
+       (or (and (equal (car bs) 253) (equal (cadr bs) subop) (equal (car (cddr bs)) lane))
+           (xa-be-wasm-st-has-simd3 (cdr bs) subop lane))))
+
+;; Verify distinct-input `v.pack (type (vec i32 4)) i64 i64` emits `i64x2.replace_lane 1` (0x1e = 30), not `f32x4` (32).
+(def- xa-be-wasm-st-vpack-i64-checks () -> bool
+  (let* ((air "(air-module m (func vp_ne ((a i64) (b i64)) -> (i64) (block b0 ((a i64) (b i64)) (= (vp (vec i32 4)) (v.pack (type (vec i32 4)) a b)) (= (e2 i32) (v.extract (type i32) vp (i 2))) (= (x2 i64) (l.sext (type i64) e2)) (ret x2))))")
+         (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str air)))))
+         (mc (put (map) "nogc" (map)))
+         (fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (body (reverse (car (xa-be-wasm-emit-body fn fx mc)))))
+    (and (xa-be-wasm-st-has-simd3 body 30 1)
+         (not (xa-be-wasm-st-has-simd3 body 32 1)))))

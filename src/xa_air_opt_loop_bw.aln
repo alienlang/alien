@@ -142,7 +142,7 @@
 ;; True when a dominator of block `b` (up to `n` steps) ends in a `br` whose true arm is the next block down the
 ;; dominator chain, entered from nowhere else, on a subtag test (xa-air-opt-bw-subtag-test-p) of the value rooted `vr`:
 ;; a value's kind never changes, so it is then a vector at `b`.
-(def- xa-air-opt-bw-kind-dom-p (vr (b i64) cx (n i64))
+(def- xa-air-opt-bw-kind-dom-p (vr (b i64) (cx vec) (n i64))
   (let* ((p (get (vec-ref cx 5) b))
          (tm (if (or (null p) (fx= p b)) nil (xa-air-blk-term (xa-air-opt-bw-blk p cx))))
          (as (if (null tm) nil (xa-air-term-args tm))))
@@ -356,7 +356,7 @@
 ;; Join of the two non-cold arms `x`, `y` of the branch ending block `b`: a diamond whose arms, each entered only from
 ;; `b`, jump to one block J, or a triangle whose arm entered only from `b` jumps to the other arm J. J is neither `b`
 ;; nor `h`, has no attribute and no non-cold predecessor but the diamond's. Nil otherwise.
-(def- xa-air-opt-bw-join ((b i64) (x i64) (y i64) (h i64) cx)
+(def- xa-air-opt-bw-join ((b i64) (x i64) (y i64) (h i64) (cx vec))
   (let* ((jx (xa-air-opt-bw-jump-to x cx))
          (jy (xa-air-opt-bw-jump-to y cx))
          (sx (and (equal (get (vec-ref cx 3) x) (list b)) (xa-air-opt-bw-bare-p x cx)))
@@ -518,7 +518,7 @@
 ;; Exact interval `(lo . hi)` of integer operand `a`: constants; the `l.val.bits` of a fixnum with a `(range LO HI)`
 ;; fact (eight times its range) or an `i64` with one; `l.add`, and `l.shl`/`l.mul`/`l.sar` of a non-negative interval
 ;; by a small constant. Nil when unbounded or beyond +-2^62.
-(def- xa-air-opt-bw-rng (a cx (d i64))
+(def- xa-air-opt-bw-rng (a (cx vec) (d i64))
   (let ((c (xa-air-opt-loop-imm a)))
     (cond
       ((not (null c)) (xa-air-opt-bw-rok c c))
@@ -820,7 +820,7 @@
 ;; from above the head); when one is reachable from `m` without passing `h`, the plan asks the rounds to recheck the
 ;; versioned function (xa-air-opt-bw-zcheck-blks) before keeping it. At most 16 live-outs, and few `f64` ones where the
 ;; vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
-(def- xa-air-opt-bw-plan-region ((h i64) hs inc (m i64) mems (ilim i64) cx)
+(def- xa-air-opt-bw-plan-region ((h i64) hs inc (m i64) mems (ilim i64) (cx vec))
   (let* ((w (xa-air-opt-bw-walk (list (xa-air-opt-bw-rid (nth 2 hs) cx)) h m cx (map) (map) 0))
          (wk (if (null w) nil (map-keys (car w))))
          (w-ok (and (not (null w)) (fx<= (xa-air-opt-bw-ninsts wk cx 0) ilim)))
@@ -896,7 +896,7 @@
 ;; Prefix `bw<k>#` that starts no block name and no SSA name of the function, from `k` up. When `fresh` (the function
 ;; held no name starting `bw` before round 0, so only the rounds' own `bw<j>#` names, j < k, can start so), `bw<k>#`
 ;; itself without a scan.
-(def- xa-air-opt-bw-pick-pfx ((k i64) cx fresh)
+(def- xa-air-opt-bw-pick-pfx ((k i64) (cx vec) fresh)
   (let ((pfx (cat "bw" (str k) "#")))
     (if (or fresh
             (and (xa-air-opt-bw-pfx-free-m (vec-ref cx 1) pfx) (xa-air-opt-bw-pfx-free-m (vec-ref cx 2) pfx)))
@@ -1062,7 +1062,7 @@
 ;; Merge parameters `(mp<v> type facts)` for the live-out values `los`. A `len-of` fact naming a value the region
 ;; defines (`dm`) that is no live-out is dropped: that value does not dominate the merge block, and a live-out it names
 ;; is renamed to its own merge parameter.
-(def- xa-air-opt-bw-merge-params (los mp cx mren dm acc)
+(def- xa-air-opt-bw-merge-params (los mp (cx vec) mren dm acc)
   (if (null los)
     (reverse acc)
     (let ((vn (car los)))
@@ -1388,7 +1388,7 @@
           nil
           (xa-air-opt-su-match-body h bid g hop (xa-air-v-op-arg1 (nth 1 has)) inv-h blocks blkidx pred-cnt preds-m idom))))))
 ;; Completes scan-loop pattern matching on body `b`, latch `l`, and early-exit `e`.
-(def- xa-air-opt-su-match-body ((h i64) (b i64) g hop lim inv-h blocks blkidx pred-cnt preds-m idom)
+(def- xa-air-opt-su-match-body ((h i64) (b i64) g hop lim inv-h (blocks vec) blkidx pred-cnt preds-m idom)
   (let* ((bblk (vec-ref blocks b))
          (binsts (xa-air-blk-insts bblk))
          (bn (vec-len binsts))
@@ -2783,7 +2783,7 @@
 ;; ============================================================================
 
 ;; True when `op` is a pure, non-trapping AIR-L ALU or conversion op safe to sink or skip.
-(def- xa-air-r3sb-pure-op-p ((op str)) -> bool
+(def xa-air-r3sb-pure-op-p ((op str)) -> bool
   (xa-air-v-tok-in-p op "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.val.bits|l.fix.word|l.sext|l.zext|l.trunc|h.const|"))
 
 ;; True when every block id in `bs` (ignoring `src-bid`) is dominated by `arm`, and at least one use exists.
@@ -2855,7 +2855,7 @@
 
 ;; Sink pure ALU/conversion instructions in a `br` block exclusively used in one single-pred successor into that arm.
 ;; Conservatively skips functions containing arena/catch region ops so pure `val` defs never cross `h.arena.enter`.
-(def- xa-air-opt-r3-sink-br-pure-fn (fn)
+(def xa-air-opt-r3-sink-br-pure-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 3) (fx> nb 128) (not (xa-air-opt-loop-enabled-p fn))
             (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-r4-no-reg-p blocks 0 nb))) fn
@@ -2966,7 +2966,7 @@
         t (xa-air-r3ci-has-chk-p blocks (fx+ b 1) nb)))))
 
 ;; Coalesce consecutive monotonic checked-i32 same-slot increments (preserving exact intermediate store on cold trap).
-(def- xa-air-opt-r3-coal-i32-store-fn (fn)
+(def xa-air-opt-r3-coal-i32-store-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn))
             (not (xa-air-r3ci-has-chk-p blocks 0 nb)) (xa-air-opt-has-handler-p blocks 0 nb)) fn

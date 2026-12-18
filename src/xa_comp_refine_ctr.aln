@@ -1084,7 +1084,7 @@
   (if (null xs) acc (xa-ref-wr-mk-opm (cdr xs) (put acc (car (car xs)) (cdr (car xs))))))
 
 ;; Short-circuiting worklist returning true when any type on `stk` carries a refinement predicate.
-(def- xa-ref-wr-any-ref-walk (stk cx n)
+(def- xa-ref-wr-any-ref-walk (stk (cx vec) n)
   (if (or (null stk) (> n 65536))
     nil
     (let* ((it (car stk)) (rem (cdr stk)) (rawt (car it)) (d (cdr it))
@@ -1148,7 +1148,7 @@
       (xa-ref-wr-cache-fold (cdr chain) ty (if refp (vec ty parts nil desc) nil) cx))))
 
 ;; Peels outer containers into `chain` until hitting cache, a record, or a leaf, then folds.
-(def- xa-ref-wr-resolve-peel (cur chain cx depth)
+(def- xa-ref-wr-resolve-peel (cur chain (cx vec) depth)
   (if (or (null cur) (equal cur " ?bot") (equal cur " ?sh") (>= depth 32))
     (xa-ref-wr-resolve-fold chain nil cx)
     (let* ((wrm (at cx 6))
@@ -1164,7 +1164,7 @@
         (t (xa-ref-wr-resolve-miss cur chain cx depth))))))
 
 ;; Resolves a cache miss in `xa-ref-wr-resolve-peel`, reusing `wrm` for nullable aliases (`(? Rec)`).
-(def- xa-ref-wr-resolve-miss (cur chain cx depth)
+(def- xa-ref-wr-resolve-miss (cur chain (cx vec) depth)
   (let* ((u (car (xa-ref-unwrap-opt cur 0)))
          (wrm (at cx 6))
          (wm (if (and (symbolp u) (not (null u))) (cond ((mapp wrm) wrm) ((pairp wrm) (car wrm)) (t nil)) nil))
@@ -1448,7 +1448,7 @@
     (cat "Contract violation: " (cat hs (cat mid (cat (str nm) " failed refinement check"))))))
 
 ;; Wraps a written element `expr` in a contract check against `etype`, or returns `expr` if unrefined.
-(def- xa-ref-wr-wrap (expr etype cx hs nm)
+(def- xa-ref-wr-wrap (expr etype (cx vec) hs nm)
   (let ((p (if (null etype) nil (xa-ref-type-pred etype '__xa_rv (at cx 0) (at cx 1) (at cx 2) (at cx 3)))))
     (if (null p) expr (xa-ref-wr-chk expr (cdr p) hs " element written into " nm))))
 
@@ -1460,7 +1460,7 @@
       (xa-ref-wr-rec-opt-fields (cdr fields) (cons (list (nth 0 f) nil (nth 2 f)) acc)))))
 
 ;; Wraps a map merged into a refined record in a present-fields contract check (via `__xa_re` lambda for `--strict-types`).
-(def- xa-ref-wr-wrap-rec-merge (expr fields cx hs nm)
+(def- xa-ref-wr-wrap-rec-merge (expr fields (cx vec) hs nm)
   (let ((p (xa-rec-refine-fields (xa-ref-wr-rec-opt-fields fields nil) (xa-ref-el-var)
              (at cx 0) (at cx 1) (at cx 2) (at cx 3) (xa-ref-ratab (at cx 0) (at cx 1)) 1 nil)))
     (if (null p)
@@ -1469,7 +1469,7 @@
         hs " entries merged into " nm))))
 
 ;; Conjunction checking value `rv` against whichever refined field of `fields` matches dynamic key `rk`.
-(def- xa-ref-wr-rec-dyn-pred (fields rk rv cx acc)
+(def- xa-ref-wr-rec-dyn-pred (fields rk rv (cx vec) acc)
   (if (null fields)
     acc
     (let* ((f (car fields))
@@ -1492,7 +1492,7 @@
               (list (car node) '__xa_rc '__xa_rk (xa-ref-wr-chk v dp hs " element written into " rc)))))))))
 
 ;; Wraps one operand `expr` of `vec-append`/`map-merge` against the other operand's descriptor parts.
-(def- xa-ref-wr-wrap-side (expr parts want cx hs recv)
+(def- xa-ref-wr-wrap-side (expr parts want (cx vec) hs recv)
   (let ((k (if (null parts) "" (nth 0 parts))))
     (cond
       ((equal k want)

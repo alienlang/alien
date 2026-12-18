@@ -1603,7 +1603,7 @@
       (xa-mpat-some-chain (cdr bs) (cdr gs) (cons b done) (cons g dgs) (cons (list g init) acc)))))
 
 ;; Expands `if-some` (and `when-some` via `then`): one `else`, typed binders at every placement.
-(def xa-mpat-if-some (nm spec then else gid)
+(def- xa-mpat-if-some (nm spec then else gid)
   (let* ((bs (xa-mpat-some-bnds nm spec))
          (gsr (xa-mpat-gensyms (xa-list-len bs) gid nil))
          (gs (car gsr))
@@ -1865,7 +1865,7 @@
         (t (xa-mpat-alias-defs (cdr stk) acc (+ n 1)))))))
 
 ;; Fixpoint: adds every alias whose target mentions a refined name until nothing changes.
-(def xa-mpat-ref-closure (defs rtab n)
+(def- xa-mpat-ref-closure (defs rtab n)
   (let ((r (xa-mpat-ref-closure-step defs rtab nil)))
     (if (or (null (cdr r)) (> n 256)) (car r) (xa-mpat-ref-closure defs (car r) (+ n 1)))))
 

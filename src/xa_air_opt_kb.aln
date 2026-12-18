@@ -2406,7 +2406,7 @@
         (t nil)))
 
 ;; True when any block in `blocks[b..nb)` contains `h.arena.exit` (prevents sinking any load across an arena exit).
-(def- xa-air-cs-has-aexit-p ((blocks vec) (b i64) (nb i64))
+(def xa-air-cs-has-aexit-p ((blocks vec) (b i64) (nb i64))
   (if (fx>= b nb) nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
       (if (xa-air-cs-blk-aexit-p iv 0 (vec-len iv)) t (xa-air-cs-has-aexit-p blocks (fx+ b 1) nb)))))

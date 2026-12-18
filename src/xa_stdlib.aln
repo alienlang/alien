@@ -910,7 +910,7 @@
     (t (substring s i (fx+ i 1)))))
 
 ;; Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
-(def xa-json-ascii-end ((s str) (i i64) (n i64)) -> i64
+(def- xa-json-ascii-end ((s str) (i i64) (n i64)) -> i64
   (if (fx>= i n)
     i
     (let ((c (char-code-at s i)))

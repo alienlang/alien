@@ -409,7 +409,7 @@
       (if (eq (not (xa-sb-has-p (car ks) b)) (not in-p)) (xa-sb-put (car ks) t acc) acc))))
 ;; Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
 ;; `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
-(def- xa-air-l-dual-ctx (ctx esc noraw skip)
+(def- xa-air-l-dual-ctx ((ctx vec) esc noraw skip)
   (vec (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) esc (vec-ref ctx 4) (vec-ref ctx 5) (vec-ref ctx 6)
        (vec-ref ctx 7) (vec-ref ctx 8) (vec-ref ctx 9) (vec-ref ctx 10) (vec-ref ctx 11) (vec-ref ctx 12) noraw skip))
 ;; True when context `ctx` keeps dual-entry candidate `nm` boxed-return (used as a value, or not always fresh).
@@ -2306,7 +2306,7 @@
                  (t o))))
       (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm (cons o2 acc)))))
 ;; Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
-(def- xa-air-vsum-try-loop (fn h hm preds-m rn rpo idom blocks blkidx valtbl)
+(def- xa-air-vsum-try-loop (fn h hm preds-m rn rpo idom (blocks vec) blkidx valtbl)
   (let* ((body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn))
          (bids (xa-air-opt-licm-body-order rpo body nil))
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
@@ -2422,7 +2422,7 @@
       (xa-air-licm-dom-guard-p vname -1 88 db blocks blkidx preds-m idom valtbl 32)))
 ;; True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
 ;; hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
-(def xa-air-opt-loop-hoisted-len-p (vn op args lp fx)
+(def xa-air-opt-loop-hoisted-len-p (vn op args lp (fx vec))
   (if (not (and (equal op "l.load") (fx= (xa-list-len args) 3)
                 (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
                 (xa-air-opt-licm-var-p (nth 1 args))))
@@ -2715,7 +2715,7 @@
                  (idom (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
                  (preds-m (xa-air-r2u-preds blocks 0 nb blkidx (map)))
                  (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
-                 (def-m (nth 0 (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map))))
+                 (def-m (xa-air-r4d3-all-defs blocks 0 nb (map)))
                  (r (xa-air-r2u-scan-fn fn 1 nb preds-m idom inst-tgts def-m vt)))
             (if (null r) fn (xa-air-r2u-rounds r (fx- rem 1)))))))))
 ;; Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,

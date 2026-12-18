@@ -1,0 +1,134 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression: 3-way f64 ucomisd flag-reuse (incl. NaN/+0/-0/Inf), 2-load f64/i64 window fusion + negative wrap,
+;; loop-header/child-ult r3wg, bit-exact fix sar3 folding, 0-arg noreturn trap framelessness, and cold-region shrink-wrap.
+
+;; 4-way floating-point comparator exercising 3-way `ucomisd` flag reuse across NaN/Inf/signed zero.
+(def- cmp2d ((vx f64) (vy f64) (kx f64) (ky f64)) -> i64
+  (cond
+    ((f64< vx kx) -2)
+    ((f64> vx kx) 2)
+    ((f64> vy ky) 1)
+    ((f64< vy ky) -1)
+    (t 0)))
+
+;; Loop with 2-load f64-vec window + 4-way f64 compare + i32-vec child links + negative-index cold wrap.
+(def- walk-tree ((im &i32-vec) (fm &f64-vec) (x i64) (vx f64) (vy f64) (steps i64)) -> i64
+  (if (fx<= steps 0)
+    x
+    (let* ((koff (fxshr x 2))
+           (kx (f64-vec-ref fm koff))
+           (ky (f64-vec-ref fm (fx+ koff 1))))
+      (cond
+        ((f64< vx kx)
+         (let ((l (i32-vec-ref im x)))
+           (if (fx= l 0) (fxshl x 1) (walk-tree im fm l vx vy (fx- steps 1)))))
+        ((f64> vx kx)
+         (let ((r (i32-vec-ref im (fx+ x 1))))
+           (if (fx= r 0) (fxor (fxshl x 1) 1) (walk-tree im fm r vx vy (fx- steps 1)))))
+        ((f64> vy ky)
+         (let ((r (i32-vec-ref im (fx+ x 1))))
+           (if (fx= r 0) (fxor (fxshl x 1) 1) (walk-tree im fm r vx vy (fx- steps 1)))))
+        ((f64< vy ky)
+         (let ((l (i32-vec-ref im x)))
+           (if (fx= l 0) (fxshl x 1) (walk-tree im fm l vx vy (fx- steps 1)))))
+        (t 0)))))
+
+;; Leaf with hoisted FP constants, bit-exact fix sar3 index arithmetic, and cold negative-index wrap.
+(def- scan-f64-leaf ((fm &f64-vec) (base i64) (koff i64) (sp i64) (x0 f64) (y0 f64) (xv f64) (yv f64)) -> i64
+  (if (fx<= sp 0)
+    -1
+    (let* ((nsp (fx- sp 1))
+           (o (fx+ base (fxshl nsp 1)))
+           (vx (f64-vec-ref fm o))
+           (dx0 (f64- (f64- vx 0.5) x0)))
+      (if (f64> dx0 xv)
+        (scan-f64-leaf fm base koff nsp x0 y0 xv yv)
+        (let* ((vy (f64-vec-ref fm (fx+ o 1)))
+               (dy1 (f64- (f64+ vy 2.5) y0)))
+          (cond
+            ((or (f64< dy1 0.0) (f64> vx 1000.0))
+             (scan-f64-leaf fm base koff nsp x0 y0 xv yv))
+            ((and (not (fx= koff 0))
+                  (f64= vx (f64-vec-ref fm koff))
+                  (f64= vy (f64-vec-ref fm (fx+ koff 1))))
+             (scan-f64-leaf fm base koff nsp x0 y0 xv yv))
+            (t nsp)))))))
+
+;; Loop-header r3wg + 0-arg noreturn trap (rt_err_i32_rng) frameless leaf with tailcall.
+(def- i32-walk-set ((tr !i32-vec) (cur i64) (key i64) (val i64)) -> !i32-vec
+  (let ((ck (i32-vec-ref tr (fx+ cur 4))))
+    (cond
+      ((fx< key ck)
+       (let ((l (i32-vec-ref tr cur)))
+         (if (fx= l 0) (i32-vec-set tr cur val) (i32-walk-set tr l key val))))
+      ((fx> key ck)
+       (let ((r (i32-vec-ref tr (fx+ cur 1))))
+         (if (fx= r 0) (i32-vec-set tr (fx+ cur 1) val) (i32-walk-set tr r key val))))
+      (t (i32-vec-set tr (fx+ cur 5) val)))))
+
+;; Modulo-64 shift edge case: `(fxshl x 64)` wraps mod 64 (NOT mod-8), so `((x << 64) >> 3) << 3` must clear low 3 bits.
+(def- sar3-shl64-edge ((x i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((y (fxshl x 64))
+           (z (fxshl (fx+ (fxshr y 3) 1) 3))
+           (ez (if (fx= (fxshr y 3) 0) 1 0)))
+      (sar3-shl64-edge (fx+ x 1) (fx- n 1) (fx+ acc (fx+ z ez))))))
+
+;; Chained `(len << 3) << 3` check + `with-arena` loop length check (must never fold chained shl3 or cross arena.exit).
+(def- chained-shl3-arena ((fm &f64-vec) (idx i64)) -> i64
+  (let* ((l0 (f64-vec-len fm))
+         (l1 (fxshl l0 3))
+         (l2 (fxshl l1 3))
+         (b0 (if (and (fx>= idx 0) (fx< idx l2)) 1 0))
+         (b1 (with-arena
+               (let ((acc 0))
+                 (if (fx< idx l0) (fx+ acc (if (f64> (f64-vec-ref fm idx) 5.0) 10 0)) (fx+ acc l1))))))
+    (fx+ b0 b1)))
+
+;; Run all f64 comparison, window-fusion, and shrink-wrap regression checks.
+(def main () -> any !try
+  (let* ((nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (c-res (list (cmp2d 1.0 2.0 3.0 2.0)
+                      (cmp2d 5.0 2.0 3.0 2.0)
+                      (cmp2d 3.0 5.0 3.0 2.0)
+                      (cmp2d 3.0 1.0 3.0 2.0)
+                      (cmp2d 3.0 2.0 3.0 2.0)
+                      (cmp2d 0.0 -0.0 -0.0 0.0)
+                      (cmp2d nan 1.0 1.0 1.0)
+                      (cmp2d 1.0 nan 1.0 1.0)
+                      (cmp2d 1.0 1.0 nan 1.0)
+                      (cmp2d 1.0 1.0 1.0 nan)
+                      (cmp2d pinf 0.0 ninf 0.0)
+                      (cmp2d ninf 0.0 pinf 0.0)))
+         ;; Build tiny 2-node stride-8 RBT in im/fm (nodes at offsets 8 and 16).
+         ((im0 !i32-vec) (i32-vec-make 32 0))
+         ((im1 !i32-vec) (i32-vec-set im0 9 16))
+         ((fm0 !f64-vec) (f64-vec-make 16 0.0))
+         ((fm1 !f64-vec) (f64-vec-set (f64-vec-set fm0 2 10.0) 3 20.0))
+         ((fm2 !f64-vec) (f64-vec-set (f64-vec-set fm1 4 10.0) 5 30.0))
+         ((fm3 !f64-vec) (f64-vec-set (f64-vec-set fm2 14 10.0) 15 20.0))
+         ;; Walk normal + exact + NaN + negative-index cold wrap (`x = -8` -> koff = -2 -> fm[14..15]!).
+         (w-res (list (walk-tree im1 fm3 8 5.0 20.0 8)
+                      (walk-tree im1 fm3 8 10.0 30.0 8)
+                      (walk-tree im1 fm3 8 10.0 35.0 8)
+                      (walk-tree im1 fm3 8 nan 20.0 8)
+                      (walk-tree im1 fm3 -8 10.0 20.0 8)))
+         ;; Leaf scan: hot path, duplicate koff skip, and cold negative-index wrap (`base = -2`, `sp = 1` -> fm[14..15]).
+         (s-res (list (scan-f64-leaf fm3 2 0 2 9.0 19.0 5.0 5.0)
+                      (scan-f64-leaf fm3 2 2 2 9.0 19.0 5.0 5.0)
+                      (scan-f64-leaf fm3 -2 -2 1 9.0 19.0 5.0 5.0)
+                      (scan-f64-leaf fm3 -2 0 1 9.0 19.0 5.0 5.0)))
+         ;; Loop-header r3wg + 0-arg noreturn trap (rt_err_i32_rng) check.
+         ((tr0 !i32-vec) (i32-vec-make 24 0))
+         ((tr1 !i32-vec) (i32-vec-set (i32-vec-set tr0 4 50) 1 8))
+         ((tr2 !i32-vec) (i32-vec-set tr1 12 80))
+         ((tr3 !i32-vec) (i32-walk-set tr2 0 80 777))
+         (ok-v (i32-vec-ref tr3 13))
+         (rng-err (at (xa-try (lambda () (i32-walk-set (i32-vec-make 24 0) 0 0 3000000000))) 0))
+         (oob-err (at (xa-try (lambda () (walk-tree (i32-vec-make 32 0) (f64-vec-make 16 0.0) 400 1.0 2.0 8))) 0))
+         (shl64-v (sar3-shl64-edge 1 8 0))
+         (cshl-v (list (chained-shl3-arena fm3 2) (chained-shl3-arena fm3 20) (chained-shl3-arena fm3 2000))))
+    (list c-res w-res s-res ok-v rng-err oob-err shl64-v cshl-v)))
