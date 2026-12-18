@@ -74,9 +74,11 @@ struct CoroState {
     bool diverged = false;
 
     int32_t* arg_out = nullptr;
+    const int32_t* arg_sampled = nullptr;
     const __nv_bfloat16* arg_logits = nullptr;
     const AsStepDesc* arg_desc = nullptr;
     int32_t arg_V = 0;
+    bool run_spec = false;
 
 #if defined(__x86_64__)
     void* main_rsp = nullptr;
@@ -178,6 +180,7 @@ static int32_t __shfl_xor_sync(uint32_t mask, int32_t v, int lane_mask) {
 
 using std::isfinite;
 using ::expf;
+using ::fmaxf;
 
 #define __global__
 #define __device__
@@ -195,7 +198,11 @@ static void thr_entry() {
 #if defined(__x86_64__) && defined(AS_EMUL_ASAN)
     __sanitizer_finish_switch_fiber(nullptr, nullptr, nullptr);
 #endif
-    k_sample_rows(g_co.arg_out, g_co.arg_logits, g_co.arg_desc, g_co.arg_V);
+    if (g_co.run_spec) {
+        k_spec_verify_accept(g_co.arg_out, g_co.arg_sampled, g_co.arg_logits, g_co.arg_desc, g_co.arg_V);
+    } else {
+        k_sample_rows(g_co.arg_out, g_co.arg_logits, g_co.arg_desc, g_co.arg_V);
+    }
     int t = g_co.cur;
     g_co.done[t] = true;
     g_co.ykind[t] = Y_DONE;
@@ -209,29 +216,12 @@ static void thr_entry() {
 #endif
 }
 
-static int32_t run_k_sample_row(
-    const std::vector<__nv_bfloat16>& row,
-    float temp, float top_p, int32_t top_k, uint64_t seed, int32_t abs_pos,
-    bool* out_diverged = nullptr)
-{
-    AsStepDesc desc{};
-    desc.num_logits_rows = 1;
-    desc.sample_temp[0] = temp;
-    desc.sample_top_p[0] = top_p;
-    desc.sample_top_k[0] = top_k;
-    desc.sample_seed[0] = seed;
-    desc.sample_abs_pos[0] = abs_pos;
-    int32_t sampled = -999;
-
-    blockIdx = {0, 0, 0};
-    blockDim = {kBlockDim, 1, 1};
-    g_co.arg_out = &sampled;
-    g_co.arg_logits = row.data();
-    g_co.arg_desc = &desc;
-    g_co.arg_V = (int32_t)row.size();
+static void run_co_block(int nthreads, bool reverse_warps = false) {
+    g_co.active_threads = nthreads;
+    blockDim = {nthreads, 1, 1};
     g_co.diverged = false;
 
-    for (int i = 0; i < kBlockDim; ++i) {
+    for (int i = 0; i < nthreads; ++i) {
         g_co.done[i] = false;
         g_co.ykind[i] = Y_NONE;
         g_co.shfl_val[i] = 0;
@@ -253,10 +243,12 @@ static int32_t run_k_sample_row(
 #endif
     }
 
-    int remaining = kBlockDim;
+    int remaining = nthreads;
+    int nwarps = nthreads / 32;
     while (remaining > 0) {
         /* Step warps through any warp-level shuffles until all active threads reach Y_BARRIER or Y_DONE */
-        for (int w = 0; w < kBlockDim; w += 32) {
+        for (int wi = 0; wi < nwarps; ++wi) {
+            int w = (reverse_warps ? (nwarps - 1 - wi) : wi) * 32;
             bool warp_waiting = true;
             while (warp_waiting) {
                 warp_waiting = false;
@@ -271,7 +263,7 @@ static int32_t run_k_sample_row(
             }
         }
         int n_bar = 0, n_done = 0;
-        for (int i = 0; i < kBlockDim; ++i) {
+        for (int i = 0; i < nthreads; ++i) {
             if (g_co.done[i]) ++n_done;
             else if (g_co.ykind[i] == Y_BARRIER) { ++n_bar; g_co.ykind[i] = Y_NONE; }
         }
@@ -280,8 +272,52 @@ static int32_t run_k_sample_row(
             break;
         }
     }
+}
+
+static int32_t run_k_sample_row(
+    const std::vector<__nv_bfloat16>& row,
+    float temp, float top_p, int32_t top_k, uint64_t seed, int32_t abs_pos,
+    bool* out_diverged = nullptr)
+{
+    AsStepDesc desc{};
+    desc.num_logits_rows = 1;
+    desc.sample_temp[0] = temp;
+    desc.sample_top_p[0] = top_p;
+    desc.sample_top_k[0] = top_k;
+    desc.sample_seed[0] = seed;
+    desc.sample_abs_pos[0] = abs_pos;
+    int32_t sampled = -999;
+
+    blockIdx = {0, 0, 0};
+    g_co.run_spec = false;
+    g_co.arg_out = &sampled;
+    g_co.arg_sampled = nullptr;
+    g_co.arg_logits = row.data();
+    g_co.arg_desc = &desc;
+    g_co.arg_V = (int32_t)row.size();
+    run_co_block(kBlockDim);
     if (out_diverged) *out_diverged = g_co.diverged;
     return sampled;
+}
+
+static void run_k_spec_verify(
+    int32_t* spec_out,
+    const int32_t* sampled_rows,
+    const std::vector<__nv_bfloat16>& logits,
+    const AsStepDesc& desc,
+    int32_t V,
+    bool* out_diverged = nullptr,
+    bool reverse_warps = false)
+{
+    blockIdx = {0, 0, 0};
+    g_co.run_spec = true;
+    g_co.arg_out = spec_out;
+    g_co.arg_sampled = sampled_rows;
+    g_co.arg_logits = logits.data();
+    g_co.arg_desc = &desc;
+    g_co.arg_V = V;
+    run_co_block(256, reverse_warps);
+    if (out_diverged) *out_diverged = g_co.diverged;
 }
 
 } /* namespace as_sample_emul */
@@ -755,6 +791,282 @@ extern "C" int as_test_verbatim_k_sample_rows(void) {
                         tc, V, temp, top_p, top_k, got, exp, (int)div);
                 return 1;
             }
+        }
+    }
+
+    return 0;
+}
+
+extern "C" int as_test_verbatim_k_spec_verify(void) {
+    using namespace as_sample_emul;
+    const int32_t V = 16;
+
+    auto sample_all = [&](const std::vector<__nv_bfloat16>& logits, const AsStepDesc& d, int32_t* samp) -> bool {
+        for (int r = 0; r < d.num_logits_rows; ++r) {
+            std::vector<__nv_bfloat16> row(logits.begin() + (size_t)r * V, logits.begin() + (size_t)(r + 1) * V);
+            bool div = false;
+            samp[r] = run_k_sample_row(row, d.sample_temp[r], d.sample_top_p[r], d.sample_top_k[r],
+                                       d.sample_seed[r], d.sample_abs_pos[r], &div);
+            if (div) return false;
+        }
+        return true;
+    };
+
+    /* 1. Temperature threshold parity with k_sample_rows (1e-5f):
+     *    - temp = 5e-6f with tied max logits (0 & 1): BOTH kernels must take greedy argmax (tok 0) 50/50.
+     *    - temp = 2e-5f with tied max logits (0 & 1): enters stochastic path and rejects draft 0 on some seeds. */
+    {
+        std::vector<__nv_bfloat16> logits(2 * V, f32_to_bf16(-10.0f));
+        logits[0] = f32_to_bf16(5.0f); logits[1] = f32_to_bf16(5.0f);
+        logits[V + 0] = f32_to_bf16(5.0f); logits[V + 1] = f32_to_bf16(5.0f);
+        AsStepDesc d{};
+        d.spec_k = 1; d.num_logits_rows = 2;
+        d.spec_draft_tokens[0] = 0; d.spec_draft_probs[0] = 1.0f;
+        d.sample_top_p[0] = 1.0f; d.sample_top_p[1] = 1.0f;
+
+        d.sample_temp[0] = 5e-6f; d.sample_temp[1] = 5e-6f;
+        for (int s = 0; s < 50; ++s) {
+            d.sample_seed[0] = (uint64_t)(s + 1); d.sample_seed[1] = (uint64_t)(s + 1);
+            int32_t samp[2] = {-1, -1}, sout[3] = {-1, -1, -1};
+            ECHECK(sample_all(logits, d, samp), "temp=5e-6f sample diverged");
+            ECHECK(samp[0] == 0 && samp[1] == 0, "k_sample_rows at 5e-6f must be greedy 0");
+            bool div = false;
+            run_k_spec_verify(sout, samp, logits, d, V, &div);
+            ECHECK(!div && sout[0] == 2 && sout[1] == 0 && sout[2] == 0,
+                   "k_spec_verify_accept at 5e-6f must match k_sample_rows greedy threshold (<= 1e-5f)");
+        }
+
+        /* Exact greedy boundary temp == 1e-5f: MUST take greedy branch (50/50 accept, matching k_sample_rows) */
+        d.sample_temp[0] = 1e-5f; d.sample_temp[1] = 1e-5f;
+        for (int s = 0; s < 50; ++s) {
+            d.sample_seed[0] = (uint64_t)(s + 1); d.sample_seed[1] = (uint64_t)(s + 1);
+            int32_t samp[2] = {-1, -1}, sout[3] = {-1, -1, -1};
+            ECHECK(sample_all(logits, d, samp), "temp=1e-5f sample diverged");
+            ECHECK(samp[0] == 0 && samp[1] == 0, "k_sample_rows at exact 1e-5f must be greedy 0");
+            for (int rev = 0; rev < 2; ++rev) {
+                bool div = false;
+                run_k_spec_verify(sout, samp, logits, d, V, &div, rev != 0);
+                ECHECK(!div && sout[0] == 2 && sout[1] == 0 && sout[2] == 0,
+                       "k_spec_verify_accept at exact 1e-5f must take greedy branch (<= 1e-5f)");
+            }
+        }
+
+        d.sample_temp[0] = 2e-5f; d.sample_temp[1] = 2e-5f;
+        int rej = 0, acc = 0;
+        for (int s = 0; s < 50; ++s) {
+            d.sample_seed[0] = (uint64_t)(s + 1); d.sample_seed[1] = (uint64_t)(s + 1);
+            /* Fix sampled_rows[0] == d_tok == 0 so any regression routing temp=2e-5f to the greedy branch
+             * would accept 50/50 instead of running Leviathan/Chen stochastic rejection (~50% reject)! */
+            int32_t samp[2] = {0, 0}, sout[3] = {-1, -1, -1};
+            bool div = false;
+            run_k_spec_verify(sout, samp, logits, d, V, &div);
+            ECHECK(!div, "k_spec_verify_accept at 2e-5f diverged");
+            if (sout[0] == 1 && sout[1] == 1) rej++;
+            else if (sout[0] == 2 && sout[1] == 0) acc++;
+            else ECHECK(false, "k_spec_verify_accept at 2e-5f emitted invalid token");
+        }
+        ECHECK(rej > 5 && acc > 5, "k_spec_verify_accept at 2e-5f must run stochastic rejection sampling");
+    }
+
+    /* 2. Single NaN in unrelated logit MUST NOT poison sum_exp/rem_sum or reject near-certain draft 0 */
+    {
+        std::vector<__nv_bfloat16> logits(2 * V, f32_to_bf16(0.0f));
+        logits[0] = f32_to_bf16(10.0f);
+        logits[15] = __nv_bfloat16{0x7FC0u};
+        logits[V + 2] = f32_to_bf16(10.0f);
+        AsStepDesc d{};
+        d.spec_k = 1; d.num_logits_rows = 2;
+        d.spec_draft_tokens[0] = 0; d.spec_draft_probs[0] = 1.0f;
+        d.sample_temp[0] = 1.0f; d.sample_temp[1] = 1.0f;
+        d.sample_top_p[0] = 1.0f; d.sample_top_p[1] = 1.0f;
+        d.sample_seed[0] = 42; d.sample_seed[1] = 42;
+        int32_t samp[2] = {-1, -1}, sout[3] = {-1, -1, -1};
+        ECHECK(sample_all(logits, d, samp), "NaN unrelated sample diverged");
+        bool div = false;
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 2 && sout[1] == 0,
+               "single NaN logit must not poison k_spec_verify_accept and reject p~0.9993 draft");
+    }
+
+    /* 3. NaN at draft token AND NaN inside residual chunk: must reject draft and sample ONLY finite valid tokens */
+    {
+        const int32_t V2 = 512; /* chunk = 2 -> indices {2, 3} share chunk 1! */
+        std::vector<__nv_bfloat16> logits(2 * V2, __nv_bfloat16{0xFF80u});
+        logits[0] = __nv_bfloat16{0x7FC0u}; /* draft 0 is NaN -> p_d == 0! */
+        logits[2] = __nv_bfloat16{0x7FC0u}; /* NaN in same chunk as valid token 3! */
+        logits[3] = f32_to_bf16(4.0f);      /* unique valid token! */
+        logits[V2 + 5] = f32_to_bf16(4.0f);
+        AsStepDesc d{};
+        d.spec_k = 1; d.num_logits_rows = 2;
+        d.spec_draft_tokens[0] = 0; d.spec_draft_probs[0] = 1.0f;
+        d.sample_temp[0] = 1.0f; d.sample_temp[1] = 1.0f;
+        d.sample_top_p[0] = 1.0f; d.sample_top_p[1] = 1.0f;
+        d.sample_seed[0] = 7; d.sample_seed[1] = 7;
+        int32_t samp[2] = {3, 5}, sout[3] = {-1, -1, -1};
+        bool div = false;
+        run_k_spec_verify(sout, samp, logits, d, V2, &div);
+        ECHECK(!div && sout[0] == 1 && sout[1] == 3,
+               "NaN at draft + NaN in residual chunk must cleanly emit unique finite token 3");
+    }
+
+    /* 4. Non-finite max_l (+Inf at draft, +Inf at non-draft, all -Inf): exact parity with k_sample_rows */
+    {
+        /* 4a. +Inf at draft 0 -> accept draft 0 */
+        std::vector<__nv_bfloat16> logits(2 * V, f32_to_bf16(0.0f));
+        logits[0] = __nv_bfloat16{0x7F80u};
+        logits[V + 4] = f32_to_bf16(10.0f);
+        AsStepDesc d{};
+        d.spec_k = 1; d.num_logits_rows = 2;
+        d.spec_draft_tokens[0] = 0; d.spec_draft_probs[0] = 1.0f;
+        d.sample_temp[0] = 1.0f; d.sample_temp[1] = 1.0f;
+        d.sample_top_p[0] = 1.0f; d.sample_top_p[1] = 1.0f;
+        d.sample_seed[0] = 42; d.sample_seed[1] = 42;
+        int32_t samp[2] = {-1, -1}, sout[3] = {-1, -1, -1};
+        ECHECK(sample_all(logits, d, samp), "+Inf draft sample diverged");
+        bool div = false;
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 2 && sout[1] == 0 && sout[2] == samp[1],
+               "+Inf at draft 0 must accept draft 0 and emit bonus token");
+
+        /* 4b. +Inf at non-draft token 6 -> reject draft 0 and emit 6 */
+        logits[0] = f32_to_bf16(5.0f);
+        logits[6] = __nv_bfloat16{0x7F80u};
+        ECHECK(sample_all(logits, d, samp), "+Inf non-draft sample diverged");
+        ECHECK(samp[0] == 6, "k_sample_rows must pick +Inf token 6");
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 1 && sout[1] == 6,
+               "+Inf at non-draft 6 must reject draft 0 and emit 6");
+
+        /* 4c. All -Inf logits -> match k_sample_rows (0) for both draft==0 and draft==3 */
+        std::fill(logits.begin(), logits.end(), __nv_bfloat16{0xFF80u});
+        ECHECK(sample_all(logits, d, samp), "all -Inf sample diverged");
+        ECHECK(samp[0] == 0, "k_sample_rows on all -Inf must pick 0");
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 2 && sout[1] == 0 && sout[2] == 0,
+               "all -Inf with draft=0 must match k_sample_rows and accept 0");
+        d.spec_draft_tokens[0] = 3;
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 1 && sout[1] == 0,
+               "all -Inf with draft=3 must reject and emit 0");
+    }
+
+    /* 5. Multi-step K=3: reject at j=1 vs accept all 3 + bonus token */
+    {
+        std::vector<__nv_bfloat16> logits(4 * V, f32_to_bf16(-20.0f));
+        logits[0 * V + 2] = f32_to_bf16(10.0f);
+        logits[1 * V + 5] = f32_to_bf16(10.0f);
+        logits[2 * V + 7] = f32_to_bf16(10.0f);
+        logits[3 * V + 9] = f32_to_bf16(10.0f);
+        AsStepDesc d{};
+        d.spec_k = 3; d.num_logits_rows = 4;
+        d.spec_draft_tokens[0] = 2; d.spec_draft_tokens[1] = 5; d.spec_draft_tokens[2] = 7;
+        for (int i = 0; i < 3; ++i) d.spec_draft_probs[i] = 1.0f;
+        for (int i = 0; i < 4; ++i) {
+            d.sample_temp[i] = 1.0f; d.sample_top_p[i] = 1.0f;
+            d.sample_seed[i] = 123; d.sample_abs_pos[i] = i;
+        }
+        int32_t samp[4] = {}, sout[5] = {};
+        ECHECK(sample_all(logits, d, samp), "K=3 accept-all sample diverged");
+        bool div = false;
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 4 && sout[1] == 2 && sout[2] == 5 && sout[3] == 7 && sout[4] == 9,
+               "K=3 certain drafts must emit all 3 + bonus token 9");
+
+        d.spec_draft_tokens[1] = 4; /* wrong draft at j=1 (zero mass) */
+        run_k_spec_verify(sout, samp, logits, d, V, &div);
+        ECHECK(!div && sout[0] == 2 && sout[1] == 2 && sout[2] == 5,
+               "K=3 reject at j=1 must emit [2, 5] with cnt=2");
+    }
+
+    /* 6. Multi-step K>=2 non-finite reject at j < K-1 in BOTH forward and reverse warp order:
+     *    pins block barrier synchronization around sm_done so missing __syncthreads() diverges deterministically. */
+    {
+        /* 6a. K=2: row 0 has +Inf at non-draft token 6 (rejects draft 0 at j=0), row 1 is finite */
+        std::vector<__nv_bfloat16> logits(3 * V, f32_to_bf16(-10.0f));
+        logits[0 * V + 6] = __nv_bfloat16{0x7F80u};
+        logits[1 * V + 2] = f32_to_bf16(10.0f);
+        logits[2 * V + 4] = f32_to_bf16(10.0f);
+        AsStepDesc d{};
+        d.spec_k = 2; d.num_logits_rows = 3;
+        d.spec_draft_tokens[0] = 0; d.spec_draft_tokens[1] = 2;
+        d.spec_draft_probs[0] = 1.0f; d.spec_draft_probs[1] = 1.0f;
+        for (int i = 0; i < 3; ++i) {
+            d.sample_temp[i] = 1.0f; d.sample_top_p[i] = 1.0f;
+            d.sample_seed[i] = 42; d.sample_abs_pos[i] = i;
+        }
+        int32_t samp[3] = {-1, -1, -1};
+        ECHECK(sample_all(logits, d, samp), "K=2 +Inf reject sample diverged");
+        ECHECK(samp[0] == 6, "K=2 +Inf row 0 sampled token must be 6");
+        for (int rev = 0; rev < 2; ++rev) {
+            int32_t sout[4] = {-1, -1, -1, -1};
+            bool div = false;
+            run_k_spec_verify(sout, samp, logits, d, V, &div, rev != 0);
+            ECHECK(!div && sout[0] == 1 && sout[1] == 6,
+                   "K=2 non-finite +Inf reject at j=0 must not diverge in forward or reverse warp order");
+        }
+
+        /* 6b. K=2: row 0 is all -Inf (rejects draft 3 at j=0 -> emits 0), row 1 is finite */
+        for (int t = 0; t < V; ++t) logits[0 * V + t] = __nv_bfloat16{0xFF80u};
+        d.spec_draft_tokens[0] = 3;
+        ECHECK(sample_all(logits, d, samp), "K=2 all -Inf reject sample diverged");
+        ECHECK(samp[0] == 0, "K=2 all -Inf row 0 sampled token must be 0");
+        for (int rev = 0; rev < 2; ++rev) {
+            int32_t sout[4] = {-1, -1, -1, -1};
+            bool div = false;
+            run_k_spec_verify(sout, samp, logits, d, V, &div, rev != 0);
+            ECHECK(!div && sout[0] == 1 && sout[1] == 0,
+                   "K=2 all -Inf reject at j=0 must not diverge in forward or reverse warp order");
+        }
+
+        /* 6c. K=3: row 0 +Inf accepts draft 0 at j=0, row 1 +Inf rejects draft 2 at j=1 -> emits [0, 5] */
+        std::vector<__nv_bfloat16> logits3(4 * V, f32_to_bf16(-10.0f));
+        logits3[0 * V + 0] = __nv_bfloat16{0x7F80u};
+        logits3[1 * V + 5] = __nv_bfloat16{0x7F80u};
+        logits3[2 * V + 7] = f32_to_bf16(10.0f);
+        logits3[3 * V + 9] = f32_to_bf16(10.0f);
+        AsStepDesc d3{};
+        d3.spec_k = 3; d3.num_logits_rows = 4;
+        d3.spec_draft_tokens[0] = 0; d3.spec_draft_tokens[1] = 2; d3.spec_draft_tokens[2] = 7;
+        for (int i = 0; i < 3; ++i) d3.spec_draft_probs[i] = 1.0f;
+        for (int i = 0; i < 4; ++i) {
+            d3.sample_temp[i] = 1.0f; d3.sample_top_p[i] = 1.0f;
+            d3.sample_seed[i] = 99; d3.sample_abs_pos[i] = i;
+        }
+        int32_t samp3[4] = {-1, -1, -1, -1};
+        ECHECK(sample_all(logits3, d3, samp3), "K=3 +Inf accept+reject sample diverged");
+        for (int rev = 0; rev < 2; ++rev) {
+            int32_t sout3[5] = {-1, -1, -1, -1, -1};
+            bool div = false;
+            run_k_spec_verify(sout3, samp3, logits3, d3, V, &div, rev != 0);
+            ECHECK(!div && sout3[0] == 2 && sout3[1] == 0 && sout3[2] == 5,
+                   "K=3 +Inf accept at j=0 then reject at j=1 must not diverge in forward or reverse warp order");
+        }
+
+        /* 6d. Mixed-temperature K=2: row 0 at T=1.0 has +Inf at draft 0 (accepts via non-finite branch),
+         *     row 1 at T=0.0 is greedy and rejects draft 2 (samples 5) -> emits [0, 5] with cnt=2.
+         *     Pins the second __syncthreads() in the non-finite branch in both warp orders. */
+        std::vector<__nv_bfloat16> logits_m(3 * V, f32_to_bf16(-10.0f));
+        logits_m[0 * V + 0] = __nv_bfloat16{0x7F80u};
+        logits_m[1 * V + 5] = f32_to_bf16(10.0f);
+        logits_m[2 * V + 4] = f32_to_bf16(10.0f);
+        AsStepDesc dm{};
+        dm.spec_k = 2; dm.num_logits_rows = 3;
+        dm.spec_draft_tokens[0] = 0; dm.spec_draft_tokens[1] = 2;
+        dm.spec_draft_probs[0] = 1.0f; dm.spec_draft_probs[1] = 1.0f;
+        dm.sample_temp[0] = 1.0f; dm.sample_temp[1] = 0.0f; dm.sample_temp[2] = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            dm.sample_top_p[i] = 1.0f;
+            dm.sample_seed[i] = 42; dm.sample_abs_pos[i] = i;
+        }
+        int32_t samp_m[3] = {-1, -1, -1};
+        ECHECK(sample_all(logits_m, dm, samp_m), "mixed-temp K=2 sample diverged");
+        ECHECK(samp_m[0] == 0 && samp_m[1] == 5, "mixed-temp K=2 sampled tokens must be [0, 5]");
+        for (int rev = 0; rev < 2; ++rev) {
+            int32_t sout_m[4] = {-1, -1, -1, -1};
+            bool div = false;
+            run_k_spec_verify(sout_m, samp_m, logits_m, dm, V, &div, rev != 0);
+            ECHECK(!div && sout_m[0] == 2 && sout_m[1] == 0 && sout_m[2] == 5,
+                   "mixed-temp K=2 non-finite accept at j=0 then greedy reject at j=1 must not diverge");
         }
     }
 

@@ -1664,9 +1664,9 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
         for (int i = 0; i < h->num_tokens; ++i) {
             if (h->token_seq_slot[i] != spec_ss) return -6;
             if (h->logits_tok_idx[i] != i) return -6;
-            if (h->token_pos[i] != h->token_pos[0] + i) return -6;
+            if ((int64_t)h->token_pos[i] != (int64_t)h->token_pos[0] + i) return -6;
             if (h->token_prev_out[i] >= 0) return -6;
-            if (h->sample_temp[i] > 1e-6f && (h->sample_top_k[i] > 0 || h->sample_top_p[i] < 0.9999f))
+            if (h->sample_temp[i] > 1e-5f && (h->sample_top_k[i] > 0 || h->sample_top_p[i] < 0.9999f))
                 return -6;
         }
         for (int j = 0; j < h->spec_k; ++j) {
@@ -1726,17 +1726,19 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
             }
         }
     }
-    /* All descriptor invariants verified: commit effective FSM bindings (for both FFI and raw C-ABI callers) */
-    memcpy(eng->h_fsm_bound, eff_fsm_bound, sizeof(eff_fsm_bound));
-    eng->fsm_bound_count = eff_fsm_count;
-
     eng->last_err = 0;
     auto drain_fail = [&](int32_t code) -> int32_t {
         cudaStreamSynchronize(eng->stream);
         return code;
     };
+    static_assert(offsetof(AsStepResult, spec_accepted_tokens) ==
+                  offsetof(AsStepResult, spec_accepted_cnt) + sizeof(int32_t),
+                  "AsStepResult spec fields must be contiguous");
     if (cudaMemcpyAsync(eng->d_desc[slot], h, sizeof(AsStepDesc), cudaMemcpyHostToDevice, eng->stream) != cudaSuccess)
         return drain_fail(-12);
+    /* Commit effective FSM bindings only after H2D descriptor upload succeeds. */
+    memcpy(eng->h_fsm_bound, eff_fsm_bound, sizeof(eff_fsm_bound));
+    eng->fsm_bound_count = eff_fsm_count;
 
     bool used_graph = false;
     bool want_cascade = (h->is_pure_decode == 2 && h->num_decode_rows >= 16);
@@ -2080,7 +2082,8 @@ int64_t as_ffi_fsm_advance_host(int64_t handle, int64_t schema_id, int64_t cur_s
     std::lock_guard<std::mutex> lk(eng->fsm.mu);
     const auto& cs = eng->fsm.slots[schema_id];
     if (!cs.valid) return AS_FSM_STATE_DEAD;
-    if (cur_state < 0 || cur_state >= cs.num_states) return cur_state;
+    if (cur_state == AS_FSM_STATE_DONE) return AS_FSM_STATE_DONE;
+    if (cur_state < 0 || cur_state >= cs.num_states) return AS_FSM_STATE_DEAD;
     if (tok_id < 0 || tok_id >= eng->info.vocab_size) return AS_FSM_STATE_DEAD;
     return (int64_t)cs.h_next_state[(size_t)cur_state * eng->info.vocab_size + tok_id];
 }
