@@ -232,6 +232,81 @@
            (ck (and (fx>= ab 0) (fx<= ab 1200000))
                (cat "compiler init-prefix headroom (" (str ab) " B <= 1200000 B)") (at r 2)))))))
 
+;; Build `n` `(qs_s<i> <i>)` static-quote pairs in O(n) via list accumulation + `string-join`.
+(def- gen-v2-pairs ((i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (gen-v2-pairs (fx+ i 1) n (cons (cat "(qs_s" (str i) " " (str i) ")") acc))))
+
+;; Build static-quote DAG boundary fixture covering every `xqp_all` v2 `car_code` (0..63) and `cdr_mode` (0..3):
+;; - 320 distinct symbols (`src` 0..31, 32..287 u8, 288..319 u16) and strings (`str` u16)
+;; - fixnums 0..7 (inline), -128/-1/8/127 (i8), -1048576/-129/128/1048575 (u24), and wide 61-bit (`src`)
+;; - `nil`, cell deltas 1..16 (inline), 17..272 (u8), >272 (u16), `cdr_mode` 0/1/2, and improper dotted pairs (`cdr_mode` 3).
+(def- v2-boundary-fixture () -> str
+  (let ((p300 (gen-v2-pairs 0 300 nil)))
+    (cat
+      "(def v2-q ()\n"
+      "  '((" p300 ")\n"
+      "    (0 1 2 3 4 5 6 7 -1 -128 8 127 -129 128 -1048576 1048575 9999999999 -9999999999)\n"
+      "    (() nil \"hello\" \"\" \"world_str_62\" (qs_s0 . 42) (qs_s1 . -5) (qs_s2 . \"dotstr\") (qs_s3 . qs_s319))\n"
+      "    ((qs_s0 0) (qs_s285 285) (qs_s299 299) (qs_s300 qs_s310 qs_s319))))\n"
+      "(def main ()\n"
+      "  (let* ((q (v2-q))\n"
+      "         (p0 (nth 0 q))\n"
+      "         (nums (nth 1 q))\n"
+      "         (misc (nth 2 q))\n"
+      "         (reused (nth 3 q))\n"
+      "         (ok0 (and (fx= (len p0) 300) (eq (car (nth 0 p0)) 'qs_s0) (fx= (car (cdr (nth 299 p0))) 299)))\n"
+      "         (ok1 (equal nums '(0 1 2 3 4 5 6 7 -1 -128 8 127 -129 128 -1048576 1048575 9999999999 -9999999999)))\n"
+      "         (ok2 (and (null (nth 0 misc)) (null (nth 1 misc)) (equal (nth 2 misc) \"hello\")\n"
+      "                   (equal (nth 3 misc) \"\") (equal (nth 4 misc) \"world_str_62\")\n"
+      "                   (fx= (cdr (nth 5 misc)) 42) (fx= (cdr (nth 6 misc)) -5)\n"
+      "                   (equal (cdr (nth 7 misc)) \"dotstr\") (eq (cdr (nth 8 misc)) 'qs_s319)))\n"
+      "         (ok3 (and (equal (nth 0 reused) '(qs_s0 0)) (equal (nth 1 reused) '(qs_s285 285))\n"
+      "                   (equal (nth 2 reused) '(qs_s299 299)) (eq (nth 2 (nth 3 reused)) 'qs_s319))))\n"
+      "    (if (and ok0 ok1 ok2 ok3) 42 1)))\n")))
+
+;; Verify `xqp_all` v2 boundary fixture on both x86-64 and AArch64 (`-O1`, `-O2`, GC64K).
+(def- check-v2-boundaries ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/v2_bounds.aln"))
+         (x1 (cat wd "/v2_x64_o1"))
+         (x2 (cat wd "/v2_x64_o2"))
+         (a1 (cat wd "/v2_a64_o1"))
+         (a2 (cat wd "/v2_a64_o2"))
+         (_w (write-file src (v2-boundary-fixture)))
+         (cx1 (sh/exec-cmd (list alien "-O1" "--file" src "--bin" x1) ""))
+         (cx2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" x2) ""))
+         (ca1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" src "--bin" a1) ""))
+         (ca2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--bin" a2) ""))
+         (fc (+ (ck (fx= (at cx1 0) 0) "xqp-v2 boundaries x64 -O1 compile" (cat (at cx1 1) (at cx1 2)))
+                (ck (fx= (at cx2 0) 0) "xqp-v2 boundaries x64 -O2 compile" (cat (at cx2 1) (at cx2 2)))
+                (ck (fx= (at ca1 0) 0) "xqp-v2 boundaries a64 -O1 compile" (cat (at ca1 1) (at ca1 2)))
+                (ck (fx= (at ca2 0) 0) "xqp-v2 boundaries a64 -O2 compile" (cat (at ca2 1) (at ca2 2))))))
+    (if (fx> fc 0)
+      fc
+      (let* ((rx1 (sh/exec-cmd (list x1 "--call" "main") ""))
+             (rx2 (sh/exec-cmd (list x2 "--call" "main") ""))
+             (rxg (sh/exec-cmd (list x1 "--gc-size" "65536" "--call" "main") ""))
+             (fx (+ (ck (and (fx= (at rx1 0) 0) (equal (s/trim (at rx1 1)) "42"))
+                        "xqp-v2 boundaries x64 -O1 run == 42" (cat (at rx1 1) (at rx1 2)))
+                    (ck (and (fx= (at rx2 0) 0) (equal (s/trim (at rx2 1)) "42"))
+                        "xqp-v2 boundaries x64 -O2 run == 42" (cat (at rx2 1) (at rx2 2)))
+                    (ck (and (fx= (at rxg 0) 0) (equal (s/trim (at rxg 1)) "42"))
+                        "xqp-v2 boundaries x64 GC64K run == 42" (cat (at rxg 1) (at rxg 2)))))
+             (qemu (find-tool "qemu-aarch64")))
+        (if (fx= (len qemu) 0)
+          (let ((_s (print "[SKIP] xqp-v2-a64-qemu-run: qemu-aarch64 not found"))) fx)
+          (let ((ra1 (sh/exec-cmd (list qemu a1 "--call" "main") ""))
+                (ra2 (sh/exec-cmd (list qemu a2 "--call" "main") ""))
+                (rag (sh/exec-cmd (list qemu a1 "--gc-size" "65536" "--call" "main") "")))
+            (+ fx
+               (ck (and (fx= (at ra1 0) 0) (equal (s/trim (at ra1 1)) "42"))
+                   "xqp-v2 boundaries a64 -O1 qemu run == 42" (cat (at ra1 1) (at ra1 2)))
+               (ck (and (fx= (at ra2 0) 0) (equal (s/trim (at ra2 1)) "42"))
+                   "xqp-v2 boundaries a64 -O2 qemu run == 42" (cat (at ra2 1) (at ra2 2)))
+               (ck (and (fx= (at rag 0) 0) (equal (s/trim (at rag 1)) "42"))
+                   "xqp-v2 boundaries a64 GC64K qemu run == 42" (cat (at rag 1) (at rag 2))))))))))
+
 ;; Run all P2b compile-speed, static-quote DAG, and compiler binary-size checks.
 (def- run-all ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs)
   (let* ((csz (len (read-file comp)))
@@ -240,9 +315,10 @@
                  ""))
          (fp (check-init-prefix comp))
          (f1 (check-quote-dag alien wd))
+         (fv (check-v2-boundaries alien wd))
          (f2 (check-x64-obj alien wd))
          (f3 (check-a64 alien wd)))
-    (+ f0 fp f1 f2 f3)))
+    (+ f0 fp f1 fv f2 f3)))
 
 ;; Entry point: create isolated scratch dir (or use CLI work-dir) and run P2b checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
