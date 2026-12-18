@@ -173,36 +173,6 @@
     (and (u60-valid-p (rg/regver-hlc v)) (u60-valid-p (rg/regver-replica v))
          (match (rg/hlc-unpack (rg/regver-hlc v)) ((res/Ok _) t) ((res/Err _) nil))))
 
-  ;; Prepend rev in reverse onto tail for i64 lists (100% tail-recursive).
-  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two ascending i64 runs (100% tail-recursive).
-  (def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (rev-app-i64 acc b))
-      ((null b) (rev-app-i64 acc a))
-      ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap each i64 into a singleton run (100% tail-recursive).
-  (def- i64-to-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
-    (if (null xs) (reverse acc) (i64-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of ascending i64 runs (100% tail-recursive).
-  (def- i64-merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (i64-merge-pairs (cdr (cdr runs)) (cons (merge-i64-asc (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Bottom-up O(n log n) ascending sort for i64 lists (100% tail-recursive).
-  (def- sort-i64-runs ((runs (list (list i64)))) -> (list i64)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-i64-runs (i64-merge-pairs runs nil)))))
-
-  ;; Sort i64 list in ascending order in O(n log n).
-  (def- sort-i64-asc ((xs (list i64))) -> (list i64) (sort-i64-runs (i64-to-runs xs nil)))
-
   ;; Push signed 61-bit i64 in canonical LE 8-byte two's complement into sb.
   (def- push-i61-le! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx>= n 0)

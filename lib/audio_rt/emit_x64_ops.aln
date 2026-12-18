@@ -30,6 +30,7 @@
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
@@ -56,135 +57,159 @@
   (def- f-pp ((ty ir/Ty)) -> i64
     (match ty ((ir/TF32) 2) ((ir/TF64) 3) ((ir/TF32x4) 0) (_ 1)))
 
-  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` (off-critical-path integer-ALU check, zero `.rodata`
-  ;; loads, 0c FP critical-path latency on normal audio) or `TF32x4` (4-insn SIMD `vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`).
-  (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
+  ;; True when `wide-p` enables 256-bit YMM emission for `ty`.
+  (def- w32-p ((ty ir/Ty) (wp bool)) -> bool (and wp (equal ty (ir/TF32x4))))
+
+  ;; Width-aware 128/256-bit VEX register-to-register move.
+  (def- vmov-rr ((w bool) (b enc/X64Buf) (d i64) (s i64)) -> enc/X64Buf
+    (if w (enc/x-vmov256-rr b d s) (enc/x-vmov-rr b d s)))
+
+  ;; Width-aware 128/256-bit VEX RIP-relative load.
+  (def- vmov-rip ((w bool) (b enc/X64Buf) (kd i64) (d i64) (sym str)) -> enc/X64Buf
+    (if w (enc/x-vmov256-rip b kd d sym) (enc/x-vmov-rip b kd d sym)))
+
+  ;; Width-aware 128/256-bit VEX FP reg-reg op.
+  (def- vfp-rr ((w bool) (b enc/X64Buf) (pp i64) (opc i64) (d i64) (s1 i64) (s2 i64)) -> enc/X64Buf
+    (if w (enc/x-vfp256-rr b pp opc d s1 s2) (enc/x-vfp-rr b pp opc d s1 s2)))
+
+  ;; Width-aware 128/256-bit VEX FP RIP-relative op.
+  (def- vfp-rip ((w bool) (b enc/X64Buf) (pp i64) (opc i64) (d i64) (s1 i64) (sym str)) -> enc/X64Buf
+    (if w (enc/x-vfp256-rip b pp opc d s1 sym) (enc/x-vfp-rip b pp opc d s1 sym)))
+
+  ;; Width-aware 128/256-bit VEX FP memory-operand op.
+  (def- vfp-mem ((w bool) (b enc/X64Buf) (pp i64) (opc i64) (d i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
+    (match m
+      ((MSRip sym) (if w (enc/x-vfp256-rip b pp opc d s1 sym) (enc/x-vfp-rip b pp opc d s1 sym)))
+      ((MSDisp base disp) (if w (enc/x-vfp256-rm b pp opc d s1 base disp) (enc/x-vfp-rm b pp opc d s1 base disp)))
+      ((MSSib base idx sc disp) (if w (enc/x-vfp256-rsib b pp opc d s1 base idx sc disp) (enc/x-vfp-rsib b pp opc d s1 base idx sc disp)))
+      (_ b)))
+
+  ;; Width-aware 128/256-bit VEX FMA3 reg-reg op.
+  (def- vfma-rr ((w bool) (b enc/X64Buf) (opc i64) (d i64) (s1 i64) (s2 i64)) -> enc/X64Buf
+    (if w (enc/x-vfma256-rr b opc d s1 s2) (enc/x-vfma-rr b opc d s1 s2)))
+
+  ;; Width-aware 128/256-bit VEX FMA3 memory-operand op.
+  (def- vfma-mem ((w bool) (b enc/X64Buf) (opc i64) (d i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
+    (match m
+      ((MSRip sym) (if w (enc/x-vfma256-rip b opc d s1 sym) (enc/x-vfma-rip b opc d s1 sym)))
+      ((MSDisp base disp) (if w (enc/x-vfma256-rm b opc d s1 base disp) (enc/x-vfma-rm b opc d s1 base disp)))
+      ((MSSib base idx sc disp) (if w (enc/x-vfma256-rsib b opc d s1 base idx sc disp) (enc/x-vfma-rsib b opc d s1 base idx sc disp)))
+      (_ b)))
+
+  ;; Width-aware 128/256-bit VEX packed integer reg-reg op.
+  (def- vint-rr ((w bool) (b enc/X64Buf) (mp i64) (opc i64) (d i64) (s1 i64) (s2 i64)) -> enc/X64Buf
+    (if w (enc/x-vint256-rr b mp opc d s1 s2) (enc/x-vint-rr b mp opc d s1 s2)))
+
+  ;; Width-aware 128/256-bit VEX packed integer RIP-relative op.
+  (def- vint-rip ((w bool) (b enc/X64Buf) (mp i64) (opc i64) (d i64) (s1 i64) (sym str)) -> enc/X64Buf
+    (if w (enc/x-vint256-rip b mp opc d s1 sym) (enc/x-vint-rip b mp opc d s1 sym)))
+
+  ;; Width-aware 128/256-bit VEX FP compare reg-reg op.
+  (def- vcmp-rr ((w bool) (b enc/X64Buf) (pp i64) (d i64) (s1 i64) (s2 i64) (pr i64)) -> enc/X64Buf
+    (if w (enc/x-vcmp256-rr b pp d s1 s2 pr) (enc/x-vcmp-rr b pp d s1 s2 pr)))
+
+  ;; Width-aware 128/256-bit VEX FP compare RIP-relative op.
+  (def- vcmp-rip ((w bool) (b enc/X64Buf) (pp i64) (d i64) (s1 i64) (sym str) (pr i64)) -> enc/X64Buf
+    (if w (enc/x-vcmp256-rip b pp d s1 sym pr) (enc/x-vcmp-rip b pp d s1 sym pr)))
+
+  ;; Width-aware 128/256-bit VEX FP compare memory-operand op.
+  (def- vcmp-mem ((w bool) (b enc/X64Buf) (pp i64) (d i64) (s1 i64) (m MemSrc) (pr i64)) -> enc/X64Buf
+    (match m
+      ((MSRip sym) (if w (enc/x-vcmp256-rip b pp d s1 sym pr) (enc/x-vcmp-rip b pp d s1 sym pr)))
+      ((MSDisp base disp) (if w (enc/x-vcmp256-rm b pp d s1 base disp pr) (enc/x-vcmp-rm b pp d s1 base disp pr)))
+      ((MSSib base idx sc disp) (if w (enc/x-vcmp256-rsib b pp d s1 base idx sc disp pr) (enc/x-vcmp-rsib b pp d s1 base idx sc disp pr)))
+      (_ b)))
+
+  ;; Width-aware 128/256-bit VEX variable-mask blend reg-reg op.
+  (def- vblend-rr ((w bool) (b enc/X64Buf) (pd bool) (d i64) (s1 i64) (s2 i64) (mk i64)) -> enc/X64Buf
+    (if w (enc/x-vblendv256-rr b pd d s1 s2 mk) (enc/x-vblendv-rr b pd d s1 s2 mk)))
+
+  ;; Width-aware 128/256-bit VEX variable-mask blend memory-operand op.
+  (def- vblend-mem ((w bool) (b enc/X64Buf) (pd bool) (d i64) (s1 i64) (m MemSrc) (mk i64)) -> enc/X64Buf
+    (match m
+      ((MSRip sym) (if w (enc/x-vblendv256-rip b pd d s1 sym mk) (enc/x-vblendv-rip b pd d s1 sym mk)))
+      ((MSDisp base disp) (if w (enc/x-vblendv256-rm b pd d s1 base disp mk) (enc/x-vblendv-rm b pd d s1 base disp mk)))
+      ((MSSib base idx sc disp) (if w (enc/x-vblendv256-rsib b pd d s1 base idx sc disp mk) (enc/x-vblendv-rsib b pd d s1 base idx sc disp mk)))
+      (_ b)))
+
+  ;; Opcode for float binary op `op`.
+  (def- fbin-opc ((op ir/FBin)) -> i64
+    (match op ((ir/FAdd) 88) ((ir/FSub) 92) ((ir/FMul) 89) ((ir/FDiv) 94) ((ir/FPmin) 93) ((ir/FPmax) 95)))
+
+  ;; Predicate immediate for float comparison `op`.
+  (def- fcmp-pred ((op ir/FCmp)) -> i64
+    (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ))))
+
+  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-safe-f32-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
     (if (equal ty (ir/TF32))
       (let* ((g0 (SCR-G0))
              (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
              (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
              (b2 (enc/x-vmovd-rx b1 g0 ra))
-             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
-             (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))                 ;; add eax, 0xF2800000 (-0x0D800000)
-             (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 g0 1912602624) (enc/CC-B) l-ok)) ;; cmp eax, 0x72000000; jb ok
-             (b6 (enc/x-vfp-rr b5 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
+             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))
+             (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))
+             (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 g0 1912602624) (enc/CC-B) l-ok))
+             (b6 (enc/x-vfp-rr b5 0 87 dst dst dst)))
         (enc/buf-def-lbl b6 l-ok))
-      (let ((t0 (SCR-V0)))
+      (let ((t0 (SCR-V0)) (w (w32-p ty wide-p)))
         (if pin-p
-          (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
-                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-                 (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
-            (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
-          (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
-                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-                 (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
-            (enc/x-vint-rr b3 1 223 dst t0 ra)))))) ;; vpandn dst, t0, ra
+          (let* ((b1 (vint-rr w b 1 219 t0 ra (PIN-ABS32)))
+                 (b2 (vint-rip w b1 1 250 t0 t0 "Lx64_sub_bias"))
+                 (b3 (vint-rr w b2 1 102 t0 (PIN-SPAN32) t0)))
+            (vint-rr w b3 1 219 dst ra t0))
+          (let* ((b1 (vint-rip w b 1 219 t0 ra "Lx64_abs_f32"))
+                 (b2 (vint-rip w b1 1 250 t0 t0 "Lx64_sub_bias"))
+                 (b3 (vint-rip w b2 1 102 t0 t0 "Lx64_span_m1_f32")))
+            (vint-rr w b3 1 223 dst t0 ra))))))
 
-  ;; Emit exact `safe32` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
-  (def emit-safe-f32-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((t0 (SCR-V0)))
-        (if pin-p
-          (let* ((b1 (enc/x-vint256-rr b 1 219 t0 ra (PIN-ABS32)))
-                 (b2 (enc/x-vint256-rip b1 1 250 t0 t0 "Lx64_sub_bias"))
-                 (b3 (enc/x-vint256-rr b2 1 102 t0 (PIN-SPAN32) t0)))
-            (enc/x-vint256-rr b3 1 219 dst ra t0))
-          (let* ((b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_abs_f32"))
-                 (b2 (enc/x-vint256-rip b1 1 250 t0 t0 "Lx64_sub_bias"))
-                 (b3 (enc/x-vint256-rip b2 1 102 t0 t0 "Lx64_span_m1_f32")))
-            (enc/x-vint256-rr b3 1 223 dst t0 ra))))
-      (emit-safe-f32 b ty dst ra pin-p)))
-
-  ;; Emit float binary op `op` (`ra`, `rb` -> `dst`). Swaps operands for `FPmin`/`FPmax` (`vmin/vmax dst, rb, ra`).
-  (def emit-fbin ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (let ((pp (f-pp ty)))
-      (match op
-        ((ir/FAdd) (enc/x-vfp-rr b pp 88 dst ra rb))
-        ((ir/FSub) (enc/x-vfp-rr b pp 92 dst ra rb))
-        ((ir/FMul) (enc/x-vfp-rr b pp 89 dst ra rb))
-        ((ir/FDiv) (enc/x-vfp-rr b pp 94 dst ra rb))
-        ;; `pmin(a,b) = (b < a) ? b : a` == `vmin* dst, b, a`; `pmax(a,b) = (a < b) ? b : a` == `vmax* dst, b, a`!
-        ((ir/FPmin) (enc/x-vfp-rr b pp 93 dst rb ra))
-        ((ir/FPmax) (enc/x-vfp-rr b pp 95 dst rb ra)))))
+  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` or 128-bit `TF32x4`.
+  (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
+    (emit-safe-f32-w b ty dst ra pin-p nil))
 
   ;; Emit float binary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fbin-w ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (match op
-        ((ir/FAdd) (enc/x-vfp256-rr b 0 88 dst ra rb))
-        ((ir/FSub) (enc/x-vfp256-rr b 0 92 dst ra rb))
-        ((ir/FMul) (enc/x-vfp256-rr b 0 89 dst ra rb))
-        ((ir/FDiv) (enc/x-vfp256-rr b 0 94 dst ra rb))
-        ((ir/FPmin) (enc/x-vfp256-rr b 0 93 dst rb ra))
-        ((ir/FPmax) (enc/x-vfp256-rr b 0 95 dst rb ra)))
-      (emit-fbin b op ty dst ra rb)))
+    (let* ((w (w32-p ty wide-p)) (pp (if w 0 (f-pp ty))) (opc (fbin-opc op))
+           (swap (or (equal op (ir/FPmin)) (equal op (ir/FPmax)))))
+      (vfp-rr w b pp opc dst (if swap rb ra) (if swap ra rb))))
 
-  ;; Emit float binary op with direct memory `rm` operand (`s1` in reg, `m` in memory -> `dst`).
-  (def emit-fbin-mem ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
-    (let ((pp (f-pp ty))
-          (opc (match op
-                 ((ir/FAdd) 88) ((ir/FSub) 92) ((ir/FMul) 89)
-                 ((ir/FDiv) 94) ((ir/FPmin) 93) ((ir/FPmax) 95))))
-      (match m
-        ((MSRip sym) (enc/x-vfp-rip b pp opc dst s1 sym))
-        ((MSDisp base disp) (enc/x-vfp-rm b pp opc dst s1 base disp))
-        ((MSSib base idx sc disp) (enc/x-vfp-rsib b pp opc dst s1 base idx sc disp))
-        (_ b))))
+  ;; Emit float binary op `op` (`ra`, `rb` -> `dst`).
+  (def emit-fbin ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
+    (emit-fbin-w b op ty dst ra rb nil))
 
   ;; Emit float binary op with memory operand and optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fbin-mem-w ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((opc (match op
-                   ((ir/FAdd) 88) ((ir/FSub) 92) ((ir/FMul) 89)
-                   ((ir/FDiv) 94) ((ir/FPmin) 93) ((ir/FPmax) 95))))
-        (match m
-          ((MSRip sym) (enc/x-vfp256-rip b 0 opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfp256-rm b 0 opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfp256-rsib b 0 opc dst s1 base idx sc disp))
-          (_ b)))
-      (emit-fbin-mem b op ty dst s1 m)))
+    (let ((w (w32-p ty wide-p))) (vfp-mem w b (if w 0 (f-pp ty)) (fbin-opc op) dst s1 m)))
 
-  ;; Emit hardware single-rounding FMA3 `ra * rb + rc -> dst` (`TF32` / `TF32x4`). Hazard-free even if `rc == XMM2`.
-  (def emit-fma ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> enc/X64Buf
-    (let ((is-s (equal ty (ir/TF32))))
+  ;; Emit float binary op with direct memory `rm` operand (`s1` in reg, `m` in memory -> `dst`).
+  (def emit-fbin-mem ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
+    (emit-fbin-mem-w b op ty dst s1 m nil))
+
+  ;; Shared register-only FMA3 (`neg-p = nil`) / FNMA3 (`neg-p = t`) emitter with optional 256-bit YMM.
+  (def- emit-fma-core ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (dst i64) (ra i64) (rb i64) (rc i64) (wide-p bool)) -> enc/X64Buf
+    (let* ((w (w32-p ty wide-p))
+           (dlt (fx+ (if (and (not w) (equal ty (ir/TF32))) 1 0) (if neg-p 4 0)))
+           (o132 (fx+ 152 dlt)) (o213 (fx+ 168 dlt)) (o231 (fx+ 184 dlt)))
       (cond
-        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb)))
-         (enc/x-vfma-rr b (if is-s 185 184) dst ra rb))              ;; vfmadd231
-        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc)))
-         (enc/x-vfma-rr b (if is-s 153 152) dst rc rb))              ;; vfmadd132
-        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc)))
-         (enc/x-vfma-rr b (if is-s 169 168) dst ra rc))              ;; vfmadd213
-        ((and (not (fx= dst ra)) (not (fx= dst rb)))
-         (enc/x-vfma-rr (enc/x-vmov-rr b dst rc) (if is-s 185 184) dst ra rb))
-        (t
-         (let ((t1 (SCR-V1)))
-           (enc/x-vmov-rr (enc/x-vfma-rr (enc/x-vmov-rr b t1 rc) (if is-s 185 184) t1 ra rb) dst t1))))))
+        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb))) (vfma-rr w b o231 dst ra rb))
+        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc))) (vfma-rr w b o132 dst rc rb))
+        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc))) (vfma-rr w b o213 dst ra rc))
+        ((and (not (fx= dst ra)) (not (fx= dst rb))) (vfma-rr w (vmov-rr w b dst rc) o231 dst ra rb))
+        (t (let ((t1 (SCR-V1))) (vmov-rr w (vfma-rr w (vmov-rr w b t1 rc) o231 t1 ra rb) dst t1))))))
+
+  ;; Emit hardware single-rounding FMA3 `ra * rb + rc -> dst` (`TF32` / `TF32x4`).
+  (def emit-fma ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> enc/X64Buf
+    (emit-fma-core b ty nil dst ra rb rc nil))
 
   ;; Emit FMA3 with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fma-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (cond
-        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb))) (enc/x-vfma256-rr b 184 dst ra rb))
-        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc))) (enc/x-vfma256-rr b 152 dst rc rb))
-        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc))) (enc/x-vfma256-rr b 168 dst ra rc))
-        ((and (not (fx= dst ra)) (not (fx= dst rb)))
-         (enc/x-vfma256-rr (enc/x-vmov256-rr b dst rc) 184 dst ra rb))
-        (t
-         (let ((t1 (SCR-V1)))
-           (enc/x-vmov256-rr (enc/x-vfma256-rr (enc/x-vmov256-rr b t1 rc) 184 t1 ra rb) dst t1))))
-      (emit-fma b ty dst ra rb rc)))
+    (emit-fma-core b ty nil dst ra rb rc wide-p))
 
   ;; Emit VEX FMA/FNMA with one memory operand when two register operands `r1`, `r2` are already evaluated.
-  ;; `is-c-mem`: `t` -> `r1 * r2 + m` (`213`, swapping `r1`/`r2` only when `comm-p`); `nil` -> `r1 * m + r2` (`231`/`132`).
   (def emit-fma-mem-tri ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (wp bool) (is-c-mem bool) (comm-p bool)
                          (dst i64) (r1 i64) (r2 i64) (m MemSrc)) -> enc/X64Buf
     (let* ((w (and wp (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))))
-           (mv
-             (lambda ((bx enc/X64Buf) (d i64) (s i64)) -> enc/X64Buf
-               (cond
-                 ((fx= d s) bx)
-                 (w (enc/x-vmov256-rr bx d s))
-                 (t (enc/x-vmov-rr bx d s)))))
+           (mv (lambda ((bx enc/X64Buf) (d i64) (s i64)) -> enc/X64Buf (if (fx= d s) bx (vmov-rr w bx d s))))
            (em (lambda ((bx enc/X64Buf) (kd i64) (d i64) (s1 i64)) -> enc/X64Buf
                  (if neg-p (emit-fnma-mem-w bx ty kd d s1 m wp) (emit-fma-mem-w bx ty kd d s1 m wp)))))
       (cond
@@ -199,251 +224,128 @@
         ((not (fx= dst r1)) (funcall em (funcall mv b dst r2) 231 dst r1))
         (t (let ((t1 (SCR-V1))) (funcall mv (funcall em (funcall mv b t1 r2) 231 t1 r1) dst t1))))))
 
+  ;; Shared FMA3/FNMA3 memory-operand emitter (`kind` in `{132, 213, 231}`).
+  (def- emit-fma-mem-core ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (kind i64) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
+    (let* ((w (w32-p ty wide-p))
+           (dlt (fx+ (if (and (not w) (equal ty (ir/TF32))) 1 0) (if neg-p 4 0)))
+           (opc (fx+ (cond ((fx= kind 132) 152) ((fx= kind 213) 168) (t 184)) dlt)))
+      (vfma-mem w b opc dst s1 m)))
+
   ;; Emit FMA3 with direct memory `rm` operand (`kind` in `{132, 213, 231}`).
   (def emit-fma-mem ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
-    (let* ((is-s (equal ty (ir/TF32)))
-           (opc (cond ((fx= kind 132) (if is-s 153 152))
-                      ((fx= kind 213) (if is-s 169 168))
-                      (t (if is-s 185 184)))))
-      (match m
-        ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
-        ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
-        ((MSSib base idx sc disp) (enc/x-vfma-rsib b opc dst s1 base idx sc disp))
-        (_ b))))
+    (emit-fma-mem-core b ty nil kind dst s1 m nil))
 
   ;; Emit FMA3 memory operand with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fma-mem-w ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((opc (cond ((fx= kind 132) 152) ((fx= kind 213) 168) (t 184))))
-        (match m
-          ((MSRip sym) (enc/x-vfma256-rip b opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfma256-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma256-rsib b opc dst s1 base idx sc disp))
-          (_ b)))
-      (emit-fma-mem b ty kind dst s1 m)))
+    (emit-fma-mem-core b ty nil kind dst s1 m wide-p))
 
   ;; Emit hardware negated FMA3 `-(ra * rb) + rc -> dst` (`vfnmadd{132,213,231}{ps,ss}`, optional 256-bit YMM).
   (def emit-fnma-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (cond
-        ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb))) (enc/x-vfma256-rr b 188 dst ra rb))
-        ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc))) (enc/x-vfma256-rr b 156 dst rc rb))
-        ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc))) (enc/x-vfma256-rr b 172 dst ra rc))
-        ((and (not (fx= dst ra)) (not (fx= dst rb)))
-         (enc/x-vfma256-rr (enc/x-vmov256-rr b dst rc) 188 dst ra rb))
-        (t
-         (let ((t1 (SCR-V1)))
-           (enc/x-vmov256-rr (enc/x-vfma256-rr (enc/x-vmov256-rr b t1 rc) 188 t1 ra rb) dst t1))))
-      (let ((is-s (equal ty (ir/TF32))))
-        (cond
-          ((and (fx= dst rc) (not (fx= dst ra)) (not (fx= dst rb)))
-           (enc/x-vfma-rr b (if is-s 189 188) dst ra rb))
-          ((and (fx= dst ra) (not (fx= dst rb)) (not (fx= dst rc)))
-           (enc/x-vfma-rr b (if is-s 157 156) dst rc rb))
-          ((and (fx= dst rb) (not (fx= dst ra)) (not (fx= dst rc)))
-           (enc/x-vfma-rr b (if is-s 173 172) dst ra rc))
-          ((and (not (fx= dst ra)) (not (fx= dst rb)))
-           (enc/x-vfma-rr (enc/x-vmov-rr b dst rc) (if is-s 189 188) dst ra rb))
-          (t
-           (let ((t1 (SCR-V1)))
-             (enc/x-vmov-rr (enc/x-vfma-rr (enc/x-vmov-rr b t1 rc) (if is-s 189 188) t1 ra rb) dst t1)))))))
+    (emit-fma-core b ty t dst ra rb rc wide-p))
 
   ;; Emit hardware negated FMA3 with memory operand (`kind` in `{132, 213, 231}`, optional 256-bit YMM).
   (def emit-fnma-mem-w ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((opc (cond ((fx= kind 132) 156) ((fx= kind 213) 172) (t 188))))
-        (match m
-          ((MSRip sym) (enc/x-vfma256-rip b opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfma256-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma256-rsib b opc dst s1 base idx sc disp))
-          (_ b)))
-      (let* ((is-s (equal ty (ir/TF32)))
-             (opc (cond ((fx= kind 132) (if is-s 157 156))
-                        ((fx= kind 213) (if is-s 173 172))
-                        (t (if is-s 189 188)))))
-        (match m
-          ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
-          ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
-          ((MSSib base idx sc disp) (enc/x-vfma-rsib b opc dst s1 base idx sc disp))
-          (_ b)))))
+    (emit-fma-mem-core b ty t kind dst s1 m wide-p))
 
-  ;; Emit float unary op `op` (`ra` -> `dst`).
-  (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
-    (let ((t0 (SCR-V0))
-          (t1 (SCR-V1))
+  ;; Emit float unary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
+  (def emit-fun-w ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
+    (let ((t0 (SCR-V0)) (t1 (SCR-V1)) (w (w32-p ty wide-p))
           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))))
       (match op
         ((ir/FAbs)
          (cond
-           ((and is32 pin-p) (enc/x-vfp-rr b 0 84 dst ra (PIN-ABS32)))
-           (is32 (enc/x-vfp-rip b 0 84 dst ra "Lx64_abs_f32"))
+           ((and is32 pin-p) (vfp-rr w b 0 84 dst ra (PIN-ABS32)))
+           (is32 (vfp-rip w b 0 84 dst ra "Lx64_abs_f32"))
            (t (enc/x-vfp-rip b 1 84 dst ra "Lx64_abs_f64"))))
-        ((ir/FNeg)
-         (if is32
-           (enc/x-vfp-rip b 0 87 dst ra "Lx64_neg_f32")
-           (enc/x-vfp-rip b 1 87 dst ra "Lx64_neg_f64")))
-        ((ir/FSqrt)
-         (enc/x-vsqrt-rr b (f-pp ty) dst ra ra))
+        ((ir/FNeg) (vfp-rip w b (if is32 0 1) 87 dst ra (if is32 "Lx64_neg_f32" "Lx64_neg_f64")))
+        ((ir/FSqrt) (if w (enc/x-vfp256-rr b 0 81 dst 0 ra) (enc/x-vsqrt-rr b (f-pp ty) dst ra ra)))
         ((ir/FCanon)
-         (let* ((b1 (enc/x-vcmp-rr b (f-pp ty) t0 ra ra (enc/CMP-EQ-OQ)))
-                (b2 (enc/x-vmov-rip b1 17 t1 (if is32 "Lx64_qnan_f32" "Lx64_qnan_f64"))))
-           (enc/x-vblendv-rr b2 (not is32) dst t1 ra t0)))
+         (let* ((b1 (vcmp-rr w b (if w 0 (f-pp ty)) t0 ra ra (enc/CMP-EQ-OQ)))
+                (b2 (vmov-rip w b1 17 t1 (if is32 "Lx64_qnan_f32" "Lx64_qnan_f64"))))
+           (vblend-rr w b2 (not is32) dst t1 ra t0)))
         ((ir/FFlush)
          (let* ((b1 (cond
-                      ((and is32 pin-p) (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))
-                      (is32 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))
+                      ((and is32 pin-p) (vint-rr w b 1 219 t0 ra (PIN-ABS32)))
+                      (is32 (vint-rip w b 1 219 t0 ra "Lx64_abs_f32"))
                       (t (enc/x-vfp-rip b 1 84 t0 ra "Lx64_abs_f64"))))
-                (b2 (enc/x-vcmp-rip b1 (f-pp ty) t0 t0 (if is32 "Lx64_flush_f32" "Lx64_flush_f64") (enc/CMP-LT-OQ))))
-           (enc/x-vint-rr b2 1 223 dst t0 ra)))))) ;; vpandn dst, mask, ra
+                (b2 (vcmp-rip w b1 (if w 0 (f-pp ty)) t0 t0 (if is32 "Lx64_flush_f32" "Lx64_flush_f64") (enc/CMP-LT-OQ))))
+           (vint-rr w b2 1 223 dst t0 ra))))))
 
-  ;; Emit float unary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
-  (def emit-fun-w ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((t0 (SCR-V0)) (t1 (SCR-V1)))
-        (match op
-          ((ir/FAbs)
-           (if pin-p (enc/x-vfp256-rr b 0 84 dst ra (PIN-ABS32))
-             (enc/x-vfp256-rip b 0 84 dst ra "Lx64_abs_f32")))
-          ((ir/FNeg) (enc/x-vfp256-rip b 0 87 dst ra "Lx64_neg_f32"))
-          ((ir/FSqrt) (enc/x-vfp256-rr b 0 81 dst 0 ra))
-          ((ir/FCanon)
-           (let* ((b1 (enc/x-vcmp256-rr b 0 t0 ra ra (enc/CMP-EQ-OQ)))
-                  (b2 (enc/x-vmov256-rip b1 17 t1 "Lx64_qnan_f32")))
-             (enc/x-vblendv256-rr b2 nil dst t1 ra t0)))
-          ((ir/FFlush)
-           (let* ((b1 (if pin-p (enc/x-vint256-rr b 1 219 t0 ra (PIN-ABS32))
-                        (enc/x-vint256-rip b 1 219 t0 ra "Lx64_abs_f32")))
-                  (b2 (enc/x-vcmp256-rip b1 0 t0 t0 "Lx64_flush_f32" (enc/CMP-LT-OQ))))
-             (enc/x-vint256-rr b2 1 223 dst t0 ra)))))
-      (emit-fun b op ty dst ra pin-p)))
-
-  ;; Emit bitwise `XGuard ty a r`: replaces Inf/NaN lanes of `ra` with `rb` -> `dst` (zero FP flags).
-  (def emit-guard ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (t1 (SCR-V1))
-           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-           (b1 (enc/x-vmov-rip b 18 t1 (if is32 "Lx64_exp_f32" "Lx64_exp_f64")))
-           (b2 (enc/x-vint-rr b1 1 219 t0 ra t1))
-           (b3 (if is32
-                 (enc/x-vint-rr b2 1 118 t0 t0 t1)                   ;; vpcmpeqd
-                 (enc/x-vint-rr b2 2 41 t0 t0 t1))))                 ;; vpcmpeqq
-      (enc/x-vblendv-rr b3 (not is32) dst ra rb t0)))
+  ;; Emit float unary op `op` (`ra` -> `dst`).
+  (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
+    (emit-fun-w b op ty dst ra pin-p nil))
 
   ;; Emit bitwise `XGuard` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-guard-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let* ((t0 (SCR-V0)) (t1 (SCR-V1))
-             (b1 (enc/x-vmov256-rip b 18 t1 "Lx64_exp_f32"))
-             (b2 (enc/x-vint256-rr b1 1 219 t0 ra t1))
-             (b3 (enc/x-vint256-rr b2 1 118 t0 t0 t1)))
-        (enc/x-vblendv256-rr b3 nil dst ra rb t0))
-      (emit-guard b ty dst ra rb)))
-
-  ;; Emit fast branchless `XGuard ty a +0.0`: 3-insn XMM `vpand`/`vpcmpeq`/`vpandn` for `TF32`/`TF32x4`/`TF64`/`TF64x2`.
-  (def emit-guard-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
+    (let* ((t0 (SCR-V0)) (t1 (SCR-V1)) (w (w32-p ty wide-p))
            (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-           (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
-           (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
-           (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
-      (enc/x-vint-rr b2 1 223 dst t0 ra)))
+           (b1 (vmov-rip w b 18 t1 (if is32 "Lx64_exp_f32" "Lx64_exp_f64")))
+           (b2 (vint-rr w b1 1 219 t0 ra t1))
+           (b3 (if is32 (vint-rr w b2 1 118 t0 t0 t1) (enc/x-vint-rr b2 2 41 t0 t0 t1))))
+      (vblend-rr w b3 (not is32) dst ra rb t0)))
+
+  ;; Emit bitwise `XGuard ty a r`: replaces Inf/NaN lanes of `ra` with `rb` -> `dst` (zero FP flags).
+  (def emit-guard ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
+    (emit-guard-w b ty dst ra rb nil))
+
+  ;; Emit Inf/NaN exponent-match mask for `ra` into `SCR-V0`.
+  (def- emit-guard-mask ((w bool) (is32 bool) (b enc/X64Buf) (ra i64)) -> enc/X64Buf
+    (let* ((t0 (SCR-V0)) (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
+           (b1 (vint-rip w b 1 219 t0 ra sym)))
+      (if is32 (vint-rip w b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
 
   ;; Emit fast `XGuard ty a +0.0` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-guard-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let* ((t0 (SCR-V0))
-             (b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_exp_f32"))
-             (b2 (enc/x-vint256-rip b1 1 118 t0 t0 "Lx64_exp_f32")))
-        (enc/x-vint256-rr b2 1 223 dst t0 ra))
-      (emit-guard-zero b ty dst ra)))
+    (let* ((w (w32-p ty wide-p)) (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))))
+      (vint-rr w (emit-guard-mask w is32 b ra) 1 223 dst (SCR-V0) ra)))
 
-  ;; Emit 3-instruction `XGuard ty a [mem(r)]`: replaces Inf/NaN lanes with `[mem(r)]` (zero `xmm1`/`xmm3` clobber).
-  (def emit-guard-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-           (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
-           (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
-           (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
-      (match mr
-        ((MSRip rsym) (enc/x-vblendv-rip b2 (not is32) dst ra rsym t0))
-        ((MSDisp base disp) (enc/x-vblendv-rm b2 (not is32) dst ra base disp t0))
-        ((MSSib base idx sc disp) (enc/x-vblendv-rsib b2 (not is32) dst ra base idx sc disp t0))
-        (_ b2))))
+  ;; Emit fast branchless `XGuard ty a +0.0`.
+  (def emit-guard-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
+    (emit-guard-zero-w b ty dst ra nil))
 
   ;; Emit `XGuard ty a [mem(r)]` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-guard-mem-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let* ((t0 (SCR-V0))
-             (b1 (enc/x-vint256-rip b 1 219 t0 ra "Lx64_exp_f32"))
-             (b2 (enc/x-vint256-rip b1 1 118 t0 t0 "Lx64_exp_f32")))
-        (match mr
-          ((MSRip rsym) (enc/x-vblendv256-rip b2 nil dst ra rsym t0))
-          ((MSDisp base disp) (enc/x-vblendv256-rm b2 nil dst ra base disp t0))
-          ((MSSib base idx sc disp) (enc/x-vblendv256-rsib b2 nil dst ra base idx sc disp t0))
-          (_ b2)))
-      (emit-guard-mem b ty dst ra mr)))
+    (let* ((w (w32-p ty wide-p)) (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))))
+      (vblend-mem w (emit-guard-mask w is32 b ra) (not is32) dst ra mr (SCR-V0))))
 
-  ;; Emit scalar float comparison directly into XMM mask register `dst` (avoids GPR round-trip for fused `XSelect`).
-  (def emit-fcmp-xmm ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
-      (enc/x-vcmp-rr b (f-pp ty) dst ra rb pred)))
+  ;; Emit 3-instruction `XGuard ty a [mem(r)]`: replaces Inf/NaN lanes with `[mem(r)]`.
+  (def emit-guard-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc)) -> enc/X64Buf
+    (emit-guard-mem-w b ty dst ra mr nil))
 
   ;; Emit float comparison directly into XMM/YMM mask with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fcmp-xmm-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
-        (enc/x-vcmp256-rr b 0 dst ra rb pred))
-      (emit-fcmp-xmm b op ty dst ra rb)))
+    (let ((w (w32-p ty wide-p))) (vcmp-rr w b (if w 0 (f-pp ty)) dst ra rb (fcmp-pred op))))
 
-  ;; Emit float comparison `op` with RHS in memory `m` (`xmm-only=t` writes XMM mask directly).
-  (def emit-fcmp-mem ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool)) -> enc/X64Buf
-    (let* ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ))))
-           (pp (f-pp ty))
-           (emit-v (lambda ((buf enc/X64Buf) (vd i64)) -> enc/X64Buf
-                     (match m
-                       ((MSRip sym) (enc/x-vcmp-rip buf pp vd ra sym pred))
-                       ((MSDisp base disp) (enc/x-vcmp-rm buf pp vd ra base disp pred))
-                       ((MSSib base idx sc disp) (enc/x-vcmp-rsib buf pp vd ra base idx sc disp pred))
-                       (_ buf)))))
-      (if (or xmm-only (ir/ty-vector-p ty))
-        (funcall emit-v b dst)
-        (let ((t0 (SCR-V0)) (g0 (SCR-G0)))
-          (match ty
-            ((ir/TF32) (enc/x-movsxd (enc/x-vmovd-rx (funcall emit-v b t0) g0 t0) dst g0))
-            (_ (enc/x-vmovq-rx (funcall emit-v b t0) dst t0)))))))
+  ;; Emit scalar float comparison directly into XMM mask register `dst`.
+  (def emit-fcmp-xmm ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
+    (emit-fcmp-xmm-w b op ty dst ra rb nil))
 
   ;; Emit float comparison with RHS in memory and optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fcmp-mem-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
-        (match m
-          ((MSRip sym) (enc/x-vcmp256-rip b 0 dst ra sym pred))
-          ((MSDisp base disp) (enc/x-vcmp256-rm b 0 dst ra base disp pred))
-          ((MSSib base idx sc disp) (enc/x-vcmp256-rsib b 0 dst ra base idx sc disp pred))
-          (_ b)))
-      (emit-fcmp-mem b op ty dst ra m xmm-only)))
+    (let* ((w (w32-p ty wide-p)) (pred (fcmp-pred op)) (pp (if w 0 (f-pp ty))))
+      (if (or w xmm-only (ir/ty-vector-p ty))
+        (vcmp-mem w b pp dst ra m pred)
+        (let ((t0 (SCR-V0)) (g0 (SCR-G0)))
+          (match ty
+            ((ir/TF32) (enc/x-movsxd (enc/x-vmovd-rx (vcmp-mem nil b pp t0 ra m pred) g0 t0) dst g0))
+            (_ (enc/x-vmovq-rx (vcmp-mem nil b pp t0 ra m pred) dst t0)))))))
 
-  ;; Emit float comparison `op` on `ra`, `rb` -> `dst` (canonical 64-bit `0/-1` GPR for scalar, vector mask for SIMD).
-  (def emit-fcmp ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ))))
-          (t0 (SCR-V0))
-          (g0 (SCR-G0)))
-      (match ty
-        ((ir/TF32)
-         (let* ((b1 (enc/x-vcmp-rr b 2 t0 ra rb pred))
-                (b2 (enc/x-vmovd-rx b1 g0 t0)))
-           (enc/x-movsxd b2 dst g0)))
-        ((ir/TF64)
-         (enc/x-vmovq-rx (enc/x-vcmp-rr b 3 t0 ra rb pred) dst t0))
-        ((ir/TF32x4) (enc/x-vcmp-rr b 0 dst ra rb pred))
-        (_ (enc/x-vcmp-rr b 1 dst ra rb pred)))))
+  ;; Emit float comparison `op` with RHS in memory `m` (`xmm-only=t` writes XMM mask directly).
+  (def emit-fcmp-mem ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool)) -> enc/X64Buf
+    (emit-fcmp-mem-w b op ty dst ra m xmm-only nil))
 
   ;; Emit float comparison with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fcmp-w ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
-        (enc/x-vcmp256-rr b 0 dst ra rb pred))
-      (emit-fcmp b op ty dst ra rb)))
+    (let ((w (w32-p ty wide-p)) (pred (fcmp-pred op)) (t0 (SCR-V0)) (g0 (SCR-G0)))
+      (match ty
+        ((ir/TF32) (enc/x-movsxd (enc/x-vmovd-rx (enc/x-vcmp-rr b 2 t0 ra rb pred) g0 t0) dst g0))
+        ((ir/TF64) (enc/x-vmovq-rx (enc/x-vcmp-rr b 3 t0 ra rb pred) dst t0))
+        ((ir/TF32x4) (vcmp-rr w b 0 dst ra rb pred))
+        (_ (enc/x-vcmp-rr b 1 dst ra rb pred)))))
+
+  ;; Emit float comparison `op` on `ra`, `rb` -> `dst`.
+  (def emit-fcmp ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
+    (emit-fcmp-w b op ty dst ra rb nil))
 
   ;; Emit scalar signed 32-bit saturating add (`subp=nil`) or sub (`subp=t`) via exact 64-bit clamping.
   (def- emit-sat32 ((b enc/X64Buf) (subp bool) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
@@ -629,69 +531,52 @@
       (enc/x-vblendv256-rr b nil dst rb ra rm)
       (emit-select-xmm-mask b ty dst rm ra rb)))
 
-  ;; Emit `XSelect` with XMM mask `rm` and true-branch `m-a` directly from memory (`vblendv dst, rb, [m-a], rm`).
-  (def emit-select-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64)) -> enc/X64Buf
-    (let ((is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2)) (equal ty (ir/TMask2)))))
-      (match m-a
-        ((MSRip sym) (enc/x-vblendv-rip b is-pd dst rb sym rm))
-        ((MSDisp base disp) (enc/x-vblendv-rm b is-pd dst rb base disp rm))
-        ((MSSib base idx sc disp) (enc/x-vblendv-rsib b is-pd dst rb base idx sc disp rm))
-        (_ b))))
-
   ;; Emit `XSelect` with memory true-branch and optional 256-bit YMM (`wide-p=t` on `TF32x4`/`TMask4`).
   (def emit-select-mem-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))
-      (match m-a
-        ((MSRip sym) (enc/x-vblendv256-rip b nil dst rb sym rm))
-        ((MSDisp base disp) (enc/x-vblendv256-rm b nil dst rb base disp rm))
-        ((MSSib base idx sc disp) (enc/x-vblendv256-rsib b nil dst rb base idx sc disp rm))
-        (_ b))
-      (emit-select-mem b ty dst rm m-a rb)))
+    (let ((w (and wide-p (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))))
+          (is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2)) (equal ty (ir/TMask2)))))
+      (vblend-mem w b (and (not w) is-pd) dst rb m-a rm)))
 
-  ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb) = (~rm) & rb -> dst` via `vpandn` (zero `vxorps`, zero `vblendv`).
-  (def emit-select-zero-true ((b enc/X64Buf) (dst i64) (rm i64) (rb i64)) -> enc/X64Buf
-    (enc/x-vint-rr b 1 223 dst rm rb))
+  ;; Emit `XSelect` with XMM mask `rm` and true-branch `m-a` directly from memory.
+  (def emit-select-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64)) -> enc/X64Buf
+    (emit-select-mem-w b ty dst rm m-a rb nil))
 
   ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb)` with optional 256-bit YMM (`wide-p=t`).
   (def emit-select-zero-true-w ((b enc/X64Buf) (dst i64) (rm i64) (rb i64) (wide-p bool)) -> enc/X64Buf
-    (if wide-p (enc/x-vint256-rr b 1 223 dst rm rb) (enc/x-vint-rr b 1 223 dst rm rb)))
+    (vint-rr wide-p b 1 223 dst rm rb))
 
-  ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0) = ra & rm -> dst` via `vpand` (zero `vxorps`, zero `vblendv`).
-  (def emit-select-zero-false ((b enc/X64Buf) (dst i64) (rm i64) (ra i64)) -> enc/X64Buf
-    (enc/x-vint-rr b 1 219 dst ra rm))
+  ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb) = (~rm) & rb -> dst` via `vpandn`.
+  (def emit-select-zero-true ((b enc/X64Buf) (dst i64) (rm i64) (rb i64)) -> enc/X64Buf
+    (vint-rr nil b 1 223 dst rm rb))
 
   ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0)` with optional 256-bit YMM (`wide-p=t`).
   (def emit-select-zero-false-w ((b enc/X64Buf) (dst i64) (rm i64) (ra i64) (wide-p bool)) -> enc/X64Buf
-    (if wide-p (enc/x-vint256-rr b 1 219 dst ra rm) (enc/x-vint-rr b 1 219 dst ra rm)))
+    (vint-rr wide-p b 1 219 dst ra rm))
 
-  ;; Emit fused `denan(rx, rfb) = (rx == rx) ? rx : rfb -> dst`.
-  (def emit-denan ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2))))
-           (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
-      (enc/x-vblendv-rr b1 is-pd dst rfb rx t0)))
+  ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0) = ra & rm -> dst` via `vpand`.
+  (def emit-select-zero-false ((b enc/X64Buf) (dst i64) (rm i64) (ra i64)) -> enc/X64Buf
+    (vint-rr nil b 1 219 dst ra rm))
 
   ;; Emit fused `denan` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-denan-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let* ((t0 (SCR-V0))
-             (b1 (enc/x-vcmp256-rr b 0 t0 rx rx (enc/CMP-EQ-OQ))))
-        (enc/x-vblendv256-rr b1 nil dst rfb rx t0))
-      (emit-denan b ty dst rx rfb)))
+    (let* ((w (w32-p ty wide-p)) (t0 (SCR-V0))
+           (is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2))))
+           (b1 (vcmp-rr w b (if w 0 (f-pp ty)) t0 rx rx (enc/CMP-EQ-OQ))))
+      (vblend-rr w b1 (and (not w) is-pd) dst rfb rx t0)))
 
-  ;; Emit 2-instruction `denan(rx, +0.0) = (rx == rx) ? rx : +0.0 -> dst` via `vcmp* + vpand` (zero `vblendv`).
-  (def emit-denan-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
-      (enc/x-vint-rr b1 1 219 dst rx t0)))
+  ;; Emit fused `denan(rx, rfb) = (rx == rx) ? rx : rfb -> dst`.
+  (def emit-denan ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64)) -> enc/X64Buf
+    (emit-denan-w b ty dst rx rfb nil))
 
   ;; Emit 2-instruction `denan(rx, +0.0)` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-denan-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (wide-p bool)) -> enc/X64Buf
-    (if (and wide-p (equal ty (ir/TF32x4)))
-      (let* ((t0 (SCR-V0))
-             (b1 (enc/x-vcmp256-rr b 0 t0 rx rx (enc/CMP-EQ-OQ))))
-        (enc/x-vint256-rr b1 1 219 dst rx t0))
-      (emit-denan-zero b ty dst rx)))
+    (let* ((w (w32-p ty wide-p)) (t0 (SCR-V0))
+           (b1 (vcmp-rr w b (if w 0 (f-pp ty)) t0 rx rx (enc/CMP-EQ-OQ))))
+      (vint-rr w b1 1 219 dst rx t0)))
+
+  ;; Emit 2-instruction `denan(rx, +0.0) = (rx == rx) ? rx : +0.0 -> dst` via `vcmp* + vpand`.
+  (def emit-denan-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64)) -> enc/X64Buf
+    (emit-denan-zero-w b ty dst rx nil))
 
   ;; Emit saturating `CvtFI32` (`TF32`/`TF64` -> `TI32`, NaN -> 0, exact range clamp).
   (def- emit-cvt-fi32 ((b enc/X64Buf) (is-f64 bool) (dst i64) (ra i64)) -> enc/X64Buf
@@ -1247,18 +1132,35 @@
 
   ;; Infer result type of `e` for spill sizing.
   (def expr-ty ((env (map str ra/LocSlot)) (e ir/Expr)) -> ir/Ty
-    (match e
-      ((ir/XF32 _) (ir/TF32)) ((ir/XF64 _) (ir/TF64)) ((ir/XInt ty _) ty)
-      ((ir/XVar nm) (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32)))
-      ((ir/XLoad ty _ _) ty) ((ir/XIdx _) (ir/TI32))
-      ((ir/XFBin _ ty _ _) ty) ((ir/XFUn _ ty _) ty) ((ir/XFma ty _ _ _) ty)
-      ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
-      ((ir/XIBin op ty _ _) (match op ((ir/IMul64S) (ir/TI64)) ((ir/IMul64U) (ir/TI64)) (_ ty)))
-      ((ir/XIUn _ ty _) ty) ((ir/XICmp _ _ _ _) (ir/TMask))
-      ((ir/XSelect ty _ _ _) ty) ((ir/XGuard ty _ _) ty) ((ir/XCvt _ _ to _) to)
-      ((ir/XSplat ty _) ty) ((ir/XExtract ty _ _) (ir/ty-scalar ty)) ((ir/XInsert ty _ _ _) ty)
-      ((ir/XHadd ty _) (ir/ty-scalar ty))
-      ((ir/XIn _) (ir/TF32)) ((ir/XBlockIn _ _) (ir/TF32)) ((ir/XDelayRead _ _) (ir/TF32))))
+    (es/expr-ty (lambda ((nm str)) -> ir/Ty (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32))) e))
+
+  ;; True when exact integer `v` fits inside signed 32-bit `[-2^31, 2^31 - 1]` with no wraparound.
+  (def fits-i32-p ((v int)) -> bool (es/fits-i32-p v))
+
+  ;; Encode length-prefixed variable token so `iexpr-key` is injective across arbitrary variable names.
+  (def iexpr-var-tok ((nm str)) -> str (es/iexpr-var-tok nm))
+
+  ;; Canonical structural string key for `IExpr` CSE lookup.
+  (def iexpr-key ((ix ir/IExpr)) -> str (es/iexpr-key ix))
+
+  ;; Build `region-name -> (is-const . count)` metadata map for CSE scanning.
+  (def build-reg-info ((rs (list ir/Region)) (acc (map str (pair bool i64)))) -> (map str (pair bool i64))
+    (es/build-reg-info rs acc))
+
+  ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
+  (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr
+    (es/simplify-iexpr-with ib
+      (lambda ((nm str)) -> ir/IExpr
+        (if (reserved-ib-name-p nm) (ir/IVar nm)
+          (if-some (ba (map-get ib nm)) (if (fx= (car ba) (cdr ba)) (ir/IConst (car ba)) (ir/IVar nm)) (ir/IVar nm))))
+      iexpr-bounds ix))
+
+  ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)`, or `nil`.
+  (def match-pack4-load ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair str ir/IExpr))
+    (es/match-pack4-load-with simplify-iexpr ib e))
+
+  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
+  (def const-icmp-val ((e ir/Expr)) -> i64 (es/const-icmp-val e))
 
   ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
   (def simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool
@@ -1309,9 +1211,6 @@
       (enc/x-mov-rr b5 0 dst g0)))
 
   ;; ---- Static `IExpr` Interval Bounds, `IClamp` Elimination, `pack4` & Loop-Local CSE ----
-
-  ;; True when exact integer `v` fits inside signed 32-bit `[-2^31, 2^31 - 1]` with no wraparound.
-  (def fits-i32-p ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
 
   ;; Encode injective `ib` sum-bound key for variable pair `(a, b)`.
   (def sum-ib-key ((a str) (b str)) -> str (cat "__sum_" (str (len a)) ":" a "+" (str (len b)) ":" b))
@@ -1456,176 +1355,19 @@
             (_ nil))
           (stmts-has-for-p (cdr ss)))))
 
-  ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
-  (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr
-    (match ix
-      ((ir/IVar nm)
-       (if (reserved-ib-name-p nm) ix
-         (if-some (ba (map-get ib nm))
-           (if (fx= (car ba) (cdr ba)) (ir/IConst (car ba)) ix)
-           ix)))
-      ((ir/IClamp lo hi a)
-       (let ((a1 (simplify-iexpr ib a)))
-         (if-some (ba (iexpr-bounds ib a1))
-           (if (and (fx>= (car ba) lo) (fx<= (cdr ba) hi)) a1 (ir/IClamp lo hi a1))
-           (ir/IClamp lo hi a1))))
-      ((ir/IAdd a b)
-       (let ((a1 (simplify-iexpr ib a)) (b1 (simplify-iexpr ib b)))
-         (match a1
-           ((ir/IConst ca)
-            (match b1
-              ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
-              ((ir/IAdd (ir/IConst c2) r)
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              ((ir/IAdd r (ir/IConst c2))
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
-           ((ir/IAdd (ir/IConst c2) r)
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           ((ir/IAdd r (ir/IConst c2))
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           (_ (match b1 ((ir/IConst cb) (if (fx= cb 0) a1 (ir/IAdd a1 b1))) (_ (ir/IAdd a1 b1)))))))
-      ((ir/IMulc c a)
-       (let ((a1 (simplify-iexpr ib a)))
-         (match a1
-           ((ir/IConst ca) (if (fits-i32-p (* c ca)) (ir/IConst (fx* c ca)) (ir/IMulc c a1)))
-           (_ (if (fx= c 1) a1 (ir/IMulc c a1))))))
-      ((ir/IMask k a) (ir/IMask k (simplify-iexpr ib a)))
-      (_ ix)))
-
-  ;; Encode length-prefixed variable token so `iexpr-key` is injective across arbitrary variable names.
-  (def iexpr-var-tok ((nm str)) -> str (cat "$(" (str (len nm)) ":" nm ")"))
-
-  ;; Canonical structural string key for `IExpr` CSE lookup.
-  (def iexpr-key ((ix ir/IExpr)) -> str
-    (match ix
-      ((ir/IConst c) (cat "#" (str c)))
-      ((ir/IVar nm) (iexpr-var-tok nm))
-      ((ir/IAdd a b) (cat "(+" (iexpr-key a) "," (iexpr-key b) ")"))
-      ((ir/IMulc c a) (cat "(*" (str c) "," (iexpr-key a) ")"))
-      ((ir/IMask k a) (cat "(&" (str k) "," (iexpr-key a) ")"))
-      ((ir/IClamp lo hi a) (cat "([" (str lo) ":" (str hi) "]" (iexpr-key a) ")"))))
-
-  ;; Peel constant element offset from `ix` when safe (including `c - k*i` when `0 <= c < rcount`).
-  (def- peel-add-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
-    (match ix
-      ((ir/IConst c) (cons nil c))
-      ((ir/IAdd a b)
-       (let* ((pa (peel-add-const a)) (pb (peel-add-const b))
-              (s (+ (cdr pa) (cdr pb))))
-         (if (not (fits-i32-p s))
-           (cons ix 0)
-           (let ((s64 (if (fixnump s) s 0)))
-             (if-some (ba (car pa))
-               (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s64) (cons ba s64))
-               (if-some (bb (car pb)) (cons bb s64) (cons nil s64)))))))
-      (_ (cons ix 0))))
-
   ;; Peel constant element offset `c` out of simplified `ix` while ensuring `0 <= c <= rcount - acc-elems`
   ;; (so `[rbx + idx*eb + slab_off + c*eb]` stays strictly inside the owning region for `x64_audit`!).
   (def ix-peel-const ((ix ir/IExpr) (rcount i64) (acc-elems i64)) -> (pair (? ir/IExpr) i64)
-    (let* ((pr (peel-add-const ix))
+    (let* ((pr (es/peel-add-const ix))
            (c (cdr pr)))
       (if (and (fx>= c 0) (fx<= (fx+ c acc-elems) rcount))
         pr
         (cons ix 0))))
 
-  ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)`, or `nil`.
-  (def match-pack4-load ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair str ir/IExpr))
-    (match e
-      ((ir/XInsert (ir/TF32x4) 3
-         (ir/XInsert (ir/TF32x4) 2
-           (ir/XInsert (ir/TF32x4) 1
-             (ir/XInsert (ir/TF32x4) 0 _ (ir/XLoad (ir/TF32) r0 i0))
-             (ir/XLoad (ir/TF32) r1 i1))
-           (ir/XLoad (ir/TF32) r2 i2))
-         (ir/XLoad (ir/TF32) r3 i3))
-       (if (and (equal r0 r1) (equal r0 r2) (equal r0 r3))
-         (let* ((s0 (simplify-iexpr ib i0))
-                (s1 (simplify-iexpr ib i1))
-                (s2 (simplify-iexpr ib i2))
-                (s3 (simplify-iexpr ib i3))
-                (p0 (peel-add-const s0)) (p1 (peel-add-const s1))
-                (p2 (peel-add-const s2)) (p3 (peel-add-const s3)))
-           (if (and (equal (car p0) (car p1)) (equal (car p0) (car p2)) (equal (car p0) (car p3))
-                    (fx= (cdr p1) (fx+ (cdr p0) 1))
-                    (fx= (cdr p2) (fx+ (cdr p0) 2))
-                    (fx= (cdr p3) (fx+ (cdr p0) 3)))
-             (cons r0 s0)
-             nil))
-         nil))
-      (_ nil)))
-
-  ;; True when `ix` references only variables in `avail` (immutable loop counters or outer locals).
-  (def- ix-vars-ok-p ((ix ir/IExpr) (avail (map str bool))) -> bool
-    (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar nm) (or (map-get avail nm) nil))
-      ((ir/IAdd a b) (and (ix-vars-ok-p a avail) (ix-vars-ok-p b avail)))
-      ((ir/IMulc _ a) (ix-vars-ok-p a avail))
-      ((ir/IMask _ a) (ix-vars-ok-p a avail))
-      ((ir/IClamp _ _ a) (ix-vars-ok-p a avail))))
-
-  ;; True when `ix` is worth caching in a spare GPR (not a bare `IVar` or `IConst`).
-  (def- ix-nontrivial-p ((ix ir/IExpr)) -> bool
-    (match ix ((ir/IConst _) nil) ((ir/IVar _) nil) (_ t)))
-
-  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b))
-        (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
-          (let ((ua (if (equal ty (ir/TI32)) (fxand a 4294967295) a))
-                (ub (if (equal ty (ir/TI32)) (fxand b 4294967295) b))
-                (sa
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand a 4294967295) 2147483648))
-                     (fx- (fxand a 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand a 4294967295))
-                    (t a)))
-                (sb
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand b 4294967295) 2147483648))
-                     (fx- (fxand b 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand b 4294967295))
-                    (t b))))
-            (if (match op
-                  ((ir/IEqI) (fx= ua ub))
-                  ((ir/ILtS) (fx< sa sb))
-                  ((ir/ILeS) (fx<= sa sb))
-                  ((ir/ILtU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx< ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx< a b))))
-                  ((ir/ILeU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx<= ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx<= a b)))))
-              1
-              0))
-          -1))
-      (_ -1)))
-
   ;; Record one nontrivial `avail`-only `IExpr` candidate `x` into `(ic . ie)`.
   (def- record-one-ix ((x ir/IExpr) (avail (map str bool)) (ic (map str i64)) (ie (map str ir/IExpr)))
       -> (pair (map str i64) (map str ir/IExpr))
-    (if (and (ix-nontrivial-p x) (ix-vars-ok-p x avail))
+    (if (and (es/ix-nontrivial-p x) (es/ix-vars-ok-p x avail))
       (let ((k (iexpr-key x)))
         (cons (map-put ic k (fx+ (or (map-get ic k) 0) 1)) (map-put ie k x)))
       (cons ic ie)))
@@ -1646,7 +1388,7 @@
                   kc)))
       (cond
         ((null base) (cons kc1 (cons ic ie)))
-        ((and (ix-nontrivial-p base) (ix-vars-ok-p base avail))
+        ((and (es/ix-nontrivial-p base) (es/ix-vars-ok-p base avail))
          (cons kc1 (record-one-ix base avail ic ie)))
         (t
          (match base
@@ -1783,12 +1525,6 @@
       ((null kord) (reverse acc))
       ((not (null (member (car kord) picked))) (prefix-in-picked (cdr kord) picked (cons (car kord) acc)))
       (t (reverse acc))))
-
-  ;; Build `region-name -> (is-const . count)` map for loop-local CSE/hoisting.
-  (def build-reg-info ((rs (list ir/Region)) (acc (map str (pair bool i64)))) -> (map str (pair bool i64))
-    (if (null rs) acc
-      (let ((r (car rs)))
-        (build-reg-info (cdr rs) (map-put acc (ir/region-name r) (cons (ir/rkind-const-p (ir/region-kind r)) (ir/region-count r)))))))
 
   ;; Drop any `ix-cache` entries whose canonical key mentions variable `needle` (shadowing hygiene).
   (def prune-ixc ((ks (list str)) (ixc (map str i64)) (needle str) (acc (map str i64))) -> (map str i64)

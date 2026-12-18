@@ -12,6 +12,7 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
@@ -519,14 +520,6 @@
                                (cons (cons si out-ls) souts) (cat acc pre (car sp) (car xfp)))))
           (_ (emit-frame-steps p wml pl (cdr sts) (cdr sws) plans (fx+ si 1) l-fr seg-dcur souts acc))))))
 
-  ;; True when output wire `w` is statically guaranteed non-NaN (skip redundant output canonicalization).
-  (def- wasm-wire-nonnan-p ((p sc/Program) (w sc/Wire)) -> bool
-    (match w
-      ((sc/WireOut si pt)
-       (and (null (sc/step-xf-bank p si))
-            (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt)))
-      (_ nil)))
-
   ;; Emit canonicalized f32 output writes to `_adsp_io_out[ch][fr]` (skipping redundant NaN check when non-NaN).
   (def- emit-out-writes! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
                           (souts (list (pair i64 (list i64)))) (ows (list sc/Wire)) (ch i64) (l-fr i64)) -> !strbuf
@@ -536,7 +529,7 @@
              (tf (ex/scr-f0 (ex/pool-scr pl)))
              ((s1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-fr) 2) (we/OP-I32-SHL)))
              ((s2 !strbuf) (emit-wire-push! s1 p wml souts l-fr w))
-             ((s3 !strbuf) (if (wasm-wire-nonnan-p p w) s2
+             ((s3 !strbuf) (if (es/wire-nonnan-p p w) s2
                              (we/sb-select!
                                (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-f32-c! (we/sb-ltee! s2 tf) 2143289344) tf) tf)
                                           (we/OP-F32-EQ)))))
@@ -1494,30 +1487,20 @@
           (we/make-wasmtype (list (we/WT-I32) (we/WT-I32)) (list (we/WT-I32)))
           (we/make-wasmtype (list (we/WT-I32) (we/WT-F64)) (list (we/WT-I32)))))
 
+  ;; Build function exports for `names` starting at function index `idx`.
+  (def- mk-fn-exports ((names (list str)) (idx i64) (acc (list we/WasmExport))) -> (list we/WasmExport)
+    (if (null names) (reverse acc)
+      (mk-fn-exports (cdr names) (fx+ idx 1) (cons (we/make-wasmexport (car names) (we/EXP-FUNC) idx) acc))))
+
   ;; Standard 22 exports (memory + 21 scalar functions per section 5.6).
   (def- module-exports () -> (list we/WasmExport)
-    (list (we/make-wasmexport "memory" (we/EXP-MEM) 0)
-          (we/make-wasmexport "abi_version" (we/EXP-FUNC) 0)
-          (we/make-wasmexport "layout_hash" (we/EXP-FUNC) 1)
-          (we/make-wasmexport "slab_offset" (we/EXP-FUNC) 2)
-          (we/make-wasmexport "slab_bytes" (we/EXP-FUNC) 3)
-          (we/make-wasmexport "max_frames" (we/EXP-FUNC) 4)
-          (we/make-wasmexport "channels_in" (we/EXP-FUNC) 5)
-          (we/make-wasmexport "channels_out" (we/EXP-FUNC) 6)
-          (we/make-wasmexport "latency_frames" (we/EXP-FUNC) 7)
-          (we/make-wasmexport "ring_capacity" (we/EXP-FUNC) 8)
-          (we/make-wasmexport "mailbox_offset" (we/EXP-FUNC) 9)
-          (we/make-wasmexport "io_in_offset" (we/EXP-FUNC) 10)
-          (we/make-wasmexport "io_out_offset" (we/EXP-FUNC) 11)
-          (we/make-wasmexport "table_stage_offset" (we/EXP-FUNC) 12)
-          (we/make-wasmexport "bank_stage_offset" (we/EXP-FUNC) 13)
-          (we/make-wasmexport "init" (we/EXP-FUNC) 14)
-          (we/make-wasmexport "param_set" (we/EXP-FUNC) 15)
-          (we/make-wasmexport "table_commit" (we/EXP-FUNC) 16)
-          (we/make-wasmexport "bank_commit" (we/EXP-FUNC) 17)
-          (we/make-wasmexport "position" (we/EXP-FUNC) 18)
-          (we/make-wasmexport "ring_push_n" (we/EXP-FUNC) 19)
-          (we/make-wasmexport "process" (we/EXP-FUNC) 20)))
+    (cons (we/make-wasmexport "memory" (we/EXP-MEM) 0)
+          (mk-fn-exports
+            (list "abi_version" "layout_hash" "slab_offset" "slab_bytes" "max_frames"
+                  "channels_in" "channels_out" "latency_frames" "ring_capacity" "mailbox_offset"
+                  "io_in_offset" "io_out_offset" "table_stage_offset" "bank_stage_offset"
+                  "init" "param_set" "table_commit" "bank_commit" "position" "ring_push_n" "process")
+            0 nil)))
 
   ;; Check WebAssembly engine instantiation limits (locals <= 50000 and body bytes <= 7000000 per function).
   (def- funcs-limit-err ((fs (list we/WasmFunc)) (idx i64)) -> str

@@ -301,71 +301,63 @@
 
   ;; ---- Public Certified Program Builders ----
 
+  ;; Shared 480-sample `SKFrame` readout step (`rn_out_f[ri]` + optional `out1` expression) and ring cursor advance.
+  (def- rn-readout-body ((out1 (? ir/Expr))) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (head (list (ir/SLet "ri" i32 (ir/XLoad i32 "rn_rd" (ir/IConst 0)))
+                       (ir/SOut 0 (ir/XLoad f32 "rn_out_f" (ir/IClamp 0 479 (ir/IVar "ri"))))))
+           (mid (if-some (e1 out1) (list (ir/SOut 1 e1)) nil))
+           (tail (list (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (rnf/ki32 1)))
+                       (ir/SStore i32 "rn_rd" (ir/IConst 0)
+                                  (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (rnf/ki32 480))
+                                              (ir/XVar "rn") (rnf/ki32 0))))))
+      (append head (append mid tail))))
+
+  ;; Shared normalized `rn_out -> rn_out_f` (`1/32768`) conversion loop + cursor reset.
+  (def- rn-scale-out-stmts () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SFor "i" 480
+          (list (ir/SStore f32 "rn_out_f" (ir/IVar "i")
+                           (rnf/safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_out" (ir/IVar "i"))
+                                                 (rnf/kf32 (f64/ 1.0 32768.0)))))))
+        (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0)))))
+
+  ;; Shared RNNoise 48 kHz / 480-frame 2-step program constructor.
+  (def- build-rnnoise-prog ((kname str) (owner str) (n-out i64) (fused bool)
+                            (regs (list ir/Region)) (blk-body (list ir/Stmt)) (out1 (? ir/Expr))
+                            (resets (list sc/ResetInit)) (consts (list sc/ConstInit))) -> sc/Program
+    (let* ((st-blk (ir/make-step owner (ir/SKBlock 480) 1 0 blk-body))
+           (st-fr (ir/make-step owner (ir/SKFrame) 0 n-out (rn-readout-body out1)))
+           (kern (ir/make-kernel kname 480 1 n-out (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr)))
+           (ows (if (fx= n-out 1) (list (sc/WireOut 1 0)) (list (sc/WireOut 1 0) (sc/WireOut 1 1)))))
+      (sc/program-build kern 480 nil nil nil nil (list (list (sc/WireIn 0)) nil) ows resets consts nil)))
+
   ;; Certified `W8b_neural_ns` Program (`adsp_w8b_neural_ns`, 48 kHz, 480 fr, `1 in -> 1 out`, latency 480 fr).
   (def w8b-neural-ns-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (regs (append (rnw/rnnoise-const-regions)
-                   (append (rnf/rnnoise-state-regions "rn")
-                           (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "rn")))))
-           (blk-body
-             (append (emit-rnnoise-block fused)
-               (list
-                 (ir/SFor "i" 480
-                   (list (ir/SStore f32 "rn_out_f" (ir/IVar "i")
-                                    (rnf/safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_out" (ir/IVar "i"))
-                                                          (rnf/kf32 (f64/ 1.0 32768.0)))))))
-                 (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0)))))
-           (fr-body
-             (list
-               (ir/SLet "ri" i32 (ir/XLoad i32 "rn_rd" (ir/IConst 0)))
-               (ir/SOut 0 (ir/XLoad f32 "rn_out_f" (ir/IClamp 0 479 (ir/IVar "ri"))))
-               (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (rnf/ki32 1)))
-               (ir/SStore i32 "rn_rd" (ir/IConst 0)
-                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (rnf/ki32 480))
-                                      (ir/XVar "rn") (rnf/ki32 0)))))
-           (st-blk (ir/make-step "rn" (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step "rn" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel "adsp_w8b_neural_ns" 480 1 1 (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr))))
-      (sc/program-build kern 480 nil nil nil nil
-                        (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0))
-                        nil (rnw/rnnoise-const-inits) nil)))
+    (let ((regs (append (rnw/rnnoise-const-regions)
+                  (append (rnf/rnnoise-state-regions "rn")
+                          (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "rn"))))))
+      (build-rnnoise-prog "adsp_w8b_neural_ns" "rn" 1 fused regs
+                          (append (emit-rnnoise-block fused) (rn-scale-out-stmts))
+                          nil nil (rnw/rnnoise-const-inits))))
 
   ;; Certified `W10c_neural_voice` Program (`adsp_w10c_neural_voice`, 48 kHz, 480 fr, `1 in -> 2 out`:
   ;; ch0 = denoised + AGC2 speech audio, ch1 = sample-held smoothed VAD `0.7*prev + 0.3*vad_prob`).
   (def w10c-neural-voice-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+    (let* ((f32 (ir/TF32))
            (regs (append (rnw/rnnoise-const-regions)
                    (append (nagc/agc-const-regions)
                      (append (rnf/rnnoise-state-regions "vc")
                        (append (nagc/agc-state-regions "vc")
                                (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "vc")))))))
-           (blk-body
-             (list
-               (ir/SFor "srn" 1 (emit-rnnoise-block fused))
-               (ir/SFor "sagc" 1 (nagc/emit-agc2-frame fused 48000 480 "rn_out" (ir/XLoad f32 "rn_f" (ir/IConst 2))))
-               (ir/SFor "i" 480
-                 (list (ir/SStore f32 "rn_out_f" (ir/IVar "i")
-                                  (rnf/safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_out" (ir/IVar "i"))
-                                                        (rnf/kf32 (f64/ 1.0 32768.0)))))))
-               (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0))))
-           (fr-body
-             (list
-               (ir/SLet "ri" i32 (ir/XLoad i32 "rn_rd" (ir/IConst 0)))
-               (ir/SOut 0 (ir/XLoad f32 "rn_out_f" (ir/IClamp 0 479 (ir/IVar "ri"))))
-               (ir/SOut 1 (ir/XLoad f32 "rn_f" (ir/IConst 2)))
-               (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (rnf/ki32 1)))
-               (ir/SStore i32 "rn_rd" (ir/IConst 0)
-                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (rnf/ki32 480))
-                                      (ir/XVar "rn") (rnf/ki32 0)))))
-           (consts (append (rnw/rnnoise-const-inits) (nagc/agc-const-inits)))
-           (st-blk (ir/make-step "vc" (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step "vc" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel "adsp_w10c_neural_voice" 480 1 2 (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr))))
-      (sc/program-build kern 480 nil nil nil nil
-                        (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
-                        (nagc/agc-resets) consts nil)))
+           (blk-body (append (list (ir/SFor "srn" 1 (emit-rnnoise-block fused))
+                                   (ir/SFor "sagc" 1 (nagc/emit-agc2-frame fused 48000 480 "rn_out"
+                                                                           (ir/XLoad f32 "rn_f" (ir/IConst 2)))))
+                             (rn-scale-out-stmts))))
+      (build-rnnoise-prog "adsp_w10c_neural_voice" "vc" 2 fused regs blk-body
+                          (ir/XLoad f32 "rn_f" (ir/IConst 2))
+                          (nagc/agc-resets) (append (rnw/rnnoise-const-inits) (nagc/agc-const-inits)))))
 
   ;; Diagnostic parity trace Program (`adsp_rnnoise_trace`, 48 kHz, 480 fr, `1 in -> 2 out`):
   ;; ch0 = denoised audio `[-1, 1]`; ch1 packs per-frame telemetry:
@@ -399,20 +391,7 @@
                  (ir/SStore f32 "rn_tr" (ir/IConst 88) (ir/XCvt (ir/CvtS) i32 f32 (ir/XLoad i32 "rn_i" (ir/IConst 1))))
                  (ir/SStore f32 "rn_tr" (ir/IConst 89) (ir/XCvt (ir/CvtS) i32 f32 (ir/XLoad i32 "rn_i" (ir/IConst 3))))
                  (ir/SStore f32 "rn_tr" (ir/IConst 90) (rnf/safe-f (ir/XLoad f32 "rn_f" (ir/IConst 3))))
-                 (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0)))))
-           (fr-body
-             (list
-               (ir/SLet "ri" i32 (ir/XLoad i32 "rn_rd" (ir/IConst 0)))
-               (ir/SOut 0 (ir/XLoad f32 "rn_out_f" (ir/IClamp 0 479 (ir/IVar "ri"))))
-               (ir/SOut 1 (ir/XLoad f32 "rn_tr" (ir/IClamp 0 479 (ir/IVar "ri"))))
-               (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (rnf/ki32 1)))
-               (ir/SStore i32 "rn_rd" (ir/IConst 0)
-                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (rnf/ki32 480))
-                                      (ir/XVar "rn") (rnf/ki32 0)))))
-           (st-blk (ir/make-step "tr" (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step "tr" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel "adsp_rnnoise_trace" 480 1 2 (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr))))
-      (sc/program-build kern 480 nil nil nil nil
-                        (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
-                        nil (rnw/rnnoise-const-inits) nil))))
+                 (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0))))))
+      (build-rnnoise-prog "adsp_rnnoise_trace" "tr" 2 fused regs blk-body
+                          (ir/XLoad f32 "rn_tr" (ir/IClamp 0 479 (ir/IVar "ri")))
+                          nil (rnw/rnnoise-const-inits)))))

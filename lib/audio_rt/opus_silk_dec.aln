@@ -537,65 +537,47 @@
                         (i64-vec-set (i64-vec-set buf s-idx (_cu/wrap-s32 (fxshl rv 1)))
                                      (fx+ res-base i) rv)))))
 
+  ;; Expands the shared LPC synthesis inner loop body with zero per-sample source dispatch.
+  (defmacro lpc-subfr-body (res-expr rec-call)
+    `(if (fx>= i slen)
+       buf
+       (let* ((idx# (fx+ (fx+ slpc-base 16) i))
+              (lp0# (smlawb-fast (fxshr ord 1) (i64-vec-ref buf (fx- idx# 1)) (i64-vec-ref a 0)))
+              (lp1# (smlawb-fast lp0# (i64-vec-ref buf (fx- idx# 2)) (i64-vec-ref a 1)))
+              (lp2# (smlawb-fast lp1# (i64-vec-ref buf (fx- idx# 3)) (i64-vec-ref a 2)))
+              (lp3# (smlawb-fast lp2# (i64-vec-ref buf (fx- idx# 4)) (i64-vec-ref a 3)))
+              (lp4# (smlawb-fast lp3# (i64-vec-ref buf (fx- idx# 5)) (i64-vec-ref a 4)))
+              (lp5# (smlawb-fast lp4# (i64-vec-ref buf (fx- idx# 6)) (i64-vec-ref a 5)))
+              (lp6# (smlawb-fast lp5# (i64-vec-ref buf (fx- idx# 7)) (i64-vec-ref a 6)))
+              (lp7# (smlawb-fast lp6# (i64-vec-ref buf (fx- idx# 8)) (i64-vec-ref a 7)))
+              (lp8# (smlawb-fast lp7# (i64-vec-ref buf (fx- idx# 9)) (i64-vec-ref a 8)))
+              (lp9# (smlawb-fast lp8# (i64-vec-ref buf (fx- idx# 10)) (i64-vec-ref a 9)))
+              (lp#
+                (if (fx= ord 16)
+                  (let* ((l10# (smlawb-fast lp9# (i64-vec-ref buf (fx- idx# 11)) (i64-vec-ref a 10)))
+                         (l11# (smlawb-fast l10# (i64-vec-ref buf (fx- idx# 12)) (i64-vec-ref a 11)))
+                         (l12# (smlawb-fast l11# (i64-vec-ref buf (fx- idx# 13)) (i64-vec-ref a 12)))
+                         (l13# (smlawb-fast l12# (i64-vec-ref buf (fx- idx# 14)) (i64-vec-ref a 13)))
+                         (l14# (smlawb-fast l13# (i64-vec-ref buf (fx- idx# 15)) (i64-vec-ref a 14))))
+                    (smlawb-fast l14# (i64-vec-ref buf (fx- idx# 16)) (i64-vec-ref a 15)))
+                  lp9#))
+              (rv# ,res-expr)
+              (sv# (add-sat32 rv# (lshift-sat32 lp# 4)))
+              (ov# (sat16-fast (rshift-round-fast (smulww-fast sv# gain-q10) 8)))
+              ((buf1# !i64-vec) (i64-vec-set (i64-vec-set buf idx# sv#) (fx+ xq-off i) ov#)))
+         (,@rec-call buf1#))))
+
   ;; LPC synthesis subframe loop reading voiced `res` from `buf[res-off..res-off+slen)`.
   (def- lpc-subfr-self ((res-off i64) (a i64-vec) (ord i64) (gain-q10 i64)
                         (i i64) (slen i64) (slpc-base i64) (xq-off i64) (buf !i64-vec)) -> !i64-vec
-    (if (fx>= i slen)
-      buf
-      (let* ((idx (fx+ (fx+ slpc-base 16) i))
-             (lp0 (smlawb-fast (fxshr ord 1) (i64-vec-ref buf (fx- idx 1)) (i64-vec-ref a 0)))
-             (lp1 (smlawb-fast lp0 (i64-vec-ref buf (fx- idx 2)) (i64-vec-ref a 1)))
-             (lp2 (smlawb-fast lp1 (i64-vec-ref buf (fx- idx 3)) (i64-vec-ref a 2)))
-             (lp3 (smlawb-fast lp2 (i64-vec-ref buf (fx- idx 4)) (i64-vec-ref a 3)))
-             (lp4 (smlawb-fast lp3 (i64-vec-ref buf (fx- idx 5)) (i64-vec-ref a 4)))
-             (lp5 (smlawb-fast lp4 (i64-vec-ref buf (fx- idx 6)) (i64-vec-ref a 5)))
-             (lp6 (smlawb-fast lp5 (i64-vec-ref buf (fx- idx 7)) (i64-vec-ref a 6)))
-             (lp7 (smlawb-fast lp6 (i64-vec-ref buf (fx- idx 8)) (i64-vec-ref a 7)))
-             (lp8 (smlawb-fast lp7 (i64-vec-ref buf (fx- idx 9)) (i64-vec-ref a 8)))
-             (lp9 (smlawb-fast lp8 (i64-vec-ref buf (fx- idx 10)) (i64-vec-ref a 9)))
-             (lp
-               (if (fx= ord 16)
-                 (let* ((l10 (smlawb-fast lp9 (i64-vec-ref buf (fx- idx 11)) (i64-vec-ref a 10)))
-                        (l11 (smlawb-fast l10 (i64-vec-ref buf (fx- idx 12)) (i64-vec-ref a 11)))
-                        (l12 (smlawb-fast l11 (i64-vec-ref buf (fx- idx 13)) (i64-vec-ref a 12)))
-                        (l13 (smlawb-fast l12 (i64-vec-ref buf (fx- idx 14)) (i64-vec-ref a 13)))
-                        (l14 (smlawb-fast l13 (i64-vec-ref buf (fx- idx 15)) (i64-vec-ref a 14))))
-                   (smlawb-fast l14 (i64-vec-ref buf (fx- idx 16)) (i64-vec-ref a 15)))
-                 lp9))
-             (sv (add-sat32 (i64-vec-ref buf (fx+ res-off i)) (lshift-sat32 lp 4)))
-             (ov (sat16-fast (rshift-round-fast (smulww-fast sv gain-q10) 8))))
-        (lpc-subfr-self res-off a ord gain-q10 (fx+ i 1) slen slpc-base xq-off
-                        (i64-vec-set (i64-vec-set buf idx sv) (fx+ xq-off i) ov)))))
+    (lpc-subfr-body (i64-vec-ref buf (fx+ res-off i))
+                    (lpc-subfr-self res-off a ord gain-q10 (fx+ i 1) slen slpc-base xq-off)))
 
   ;; LPC synthesis subframe loop reading `res` from external `exc[res-off..res-off+slen)` (unvoiced).
   (def- lpc-subfr-loop ((res i64-vec) (res-off i64) (a i64-vec) (ord i64) (gain-q10 i64)
                         (i i64) (slen i64) (slpc-base i64) (xq-off i64) (buf !i64-vec)) -> !i64-vec
-    (if (fx>= i slen)
-      buf
-      (let* ((idx (fx+ (fx+ slpc-base 16) i))
-             (lp0 (smlawb-fast (fxshr ord 1) (i64-vec-ref buf (fx- idx 1)) (i64-vec-ref a 0)))
-             (lp1 (smlawb-fast lp0 (i64-vec-ref buf (fx- idx 2)) (i64-vec-ref a 1)))
-             (lp2 (smlawb-fast lp1 (i64-vec-ref buf (fx- idx 3)) (i64-vec-ref a 2)))
-             (lp3 (smlawb-fast lp2 (i64-vec-ref buf (fx- idx 4)) (i64-vec-ref a 3)))
-             (lp4 (smlawb-fast lp3 (i64-vec-ref buf (fx- idx 5)) (i64-vec-ref a 4)))
-             (lp5 (smlawb-fast lp4 (i64-vec-ref buf (fx- idx 6)) (i64-vec-ref a 5)))
-             (lp6 (smlawb-fast lp5 (i64-vec-ref buf (fx- idx 7)) (i64-vec-ref a 6)))
-             (lp7 (smlawb-fast lp6 (i64-vec-ref buf (fx- idx 8)) (i64-vec-ref a 7)))
-             (lp8 (smlawb-fast lp7 (i64-vec-ref buf (fx- idx 9)) (i64-vec-ref a 8)))
-             (lp9 (smlawb-fast lp8 (i64-vec-ref buf (fx- idx 10)) (i64-vec-ref a 9)))
-             (lp
-               (if (fx= ord 16)
-                 (let* ((l10 (smlawb-fast lp9 (i64-vec-ref buf (fx- idx 11)) (i64-vec-ref a 10)))
-                        (l11 (smlawb-fast l10 (i64-vec-ref buf (fx- idx 12)) (i64-vec-ref a 11)))
-                        (l12 (smlawb-fast l11 (i64-vec-ref buf (fx- idx 13)) (i64-vec-ref a 12)))
-                        (l13 (smlawb-fast l12 (i64-vec-ref buf (fx- idx 14)) (i64-vec-ref a 13)))
-                        (l14 (smlawb-fast l13 (i64-vec-ref buf (fx- idx 15)) (i64-vec-ref a 14))))
-                   (smlawb-fast l14 (i64-vec-ref buf (fx- idx 16)) (i64-vec-ref a 15)))
-                 lp9))
-             (sv (add-sat32 (i64-vec-ref res (fx+ res-off i)) (lshift-sat32 lp 4)))
-             (ov (sat16-fast (rshift-round-fast (smulww-fast sv gain-q10) 8))))
-        (lpc-subfr-loop res res-off a ord gain-q10 (fx+ i 1) slen slpc-base xq-off
-                        (i64-vec-set (i64-vec-set buf idx sv) (fx+ xq-off i) ov)))))
+    (lpc-subfr-body (i64-vec-ref res (fx+ res-off i))
+                    (lpc-subfr-loop res res-off a ord gain-q10 (fx+ i 1) slen slpc-base xq-off)))
 
   ;; Shift `v[base+slen..base+slen+16)` down to `v[base..base+16)` in-place on unique `!i64-vec`.
   (def- shift-slpc-16 ((v !i64-vec) (base i64) (slen i64) (i i64)) -> !i64-vec

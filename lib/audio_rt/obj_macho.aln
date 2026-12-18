@@ -27,6 +27,7 @@
   (import result :as res)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_common :as oc)
 
   ;; Mach-O `LC_BUILD_VERSION` platform: macOS (`1`).
   (def PLAT-MACOS () -> i64 1)
@@ -111,39 +112,9 @@
 
   ;; ---- Little-endian & alignment helpers ----
 
-  ;; Push unsigned 16-bit LE integer.
-  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
-
-  ;; Push unsigned 32-bit LE integer.
-  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
-
-  ;; Push 64-bit LE integer.
-  (def- push-u64! ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u32! (push-u32! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
-
-  ;; Push `n` zero bytes.
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; Pad `sb` with zero bytes until its length reaches `target`.
-  (def- pad-to! ((sb !strbuf) (target i64)) -> !strbuf
-    (let ((n (fx- target (strbuf-len sb)))) (push-zeros! sb n)))
-
   ;; Push fixed 16-byte NUL-padded ASCII name (`sectname` / `segname`).
   (def- push-name16! ((sb !strbuf) (nm str)) -> !strbuf
-    (push-zeros! (strbuf-push-str! sb nm) (fx- 16 (len nm))))
-
-  ;; Round `v` up to power-of-two `al`.
-  (def- align-up ((v i64) (al i64)) -> i64
-    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
+    (oc/push-zeros! (strbuf-push-str! sb nm) (fx- 16 (len nm))))
 
   ;; Compute exact integer `log2(n)` for power-of-two `n >= 1`, or `-1` if not a power of two.
   (def- exact-log2 ((n i64) (acc i64)) -> i64
@@ -153,46 +124,17 @@
       ((not (fx= (fxand n 1) 0)) -1)
       (t (exact-log2 (fxshr n 1) (fx+ acc 1)))))
 
-  ;; Read 32-bit LE instruction word at `off` in `bs`.
-  (def- read-u32-le ((bs str) (off i64)) -> i64
-    (let ((b0 (byte bs off))
-          (b1 (byte bs (fx+ off 1)))
-          (b2 (byte bs (fx+ off 2)))
-          (b3 (byte bs (fx+ off 3))))
-      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+  ;; ---- Validation & deterministic sorting (O(n log n) / O(n) with exact diagnostic parity) ----
 
-  ;; ---- Validation & deterministic sorting ----
-
-  ;; True when every byte of `s` is printable non-whitespace ASCII (`0x21..0x7E`, no embedded NUL).
-  (def- ascii-ident-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((c (byte s i)))
-        (and (fx>= c 33) (fx<= c 126) (ascii-ident-loop s (fx+ i 1) n)))))
-
-  ;; Check symbol names for printable ASCII validity and duplicates.
-  (def- dup-sym-p ((syms (list oe/ObjSym)) (seen (list str))) -> (? str)
+  ;; Check symbol names for printable ASCII validity and duplicates in O(n).
+  (def- dup-sym-p ((syms (list oe/ObjSym)) (seen (map str bool))) -> (? str)
     (if (null syms) nil
       (let ((nm (oe/objsym-name (car syms))))
         (cond
-          ((or (fx< (len nm) 1) (fx> (len nm) 256) (not (ascii-ident-loop nm 0 (len nm))))
+          ((not (oc/valid-sym-name-p nm))
            (cat "invalid symbol name: " nm))
-          ((not (null (member nm seen))) (cat "duplicate symbol name: " nm))
-          (t (dup-sym-p (cdr syms) (cons nm seen)))))))
-
-  ;; True when `[o1, o1+s1)` and `[o2, o2+s2)` overlap (also detects duplicate start addresses).
-  (def- spans-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
-    (and (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
-
-  ;; Check whether `s` overlaps any symbol in `rest` sharing the same section.
-  (def- sym-overlaps-any ((s oe/ObjSym) (rest (list oe/ObjSym))) -> (? str)
-    (if (null rest) nil
-      (let ((o (car rest)))
-        (if (and (fx= (oe/objsym-sec s) (oe/objsym-sec o))
-                 (spans-overlap-p (oe/objsym-offset s) (oe/objsym-size s)
-                                  (oe/objsym-offset o) (oe/objsym-size o)))
-          (cat "overlapping or duplicate-offset Mach-O atom symbols: "
-               (oe/objsym-name s) " and " (oe/objsym-name o))
-          (sym-overlaps-any s (cdr rest))))))
+          ((map-has seen nm) (cat "duplicate symbol name: " nm))
+          (t (dup-sym-p (cdr syms) (map-put seen nm t)))))))
 
   ;; True when any symbol in `syms` belongs to section `sec` and starts at offset `0`.
   (def- has-sec-anchor0 ((syms (list oe/ObjSym)) (sec i64)) -> bool
@@ -208,35 +150,29 @@
       ((fx= (oe/objsym-sec (car syms)) sec) t)
       (t (has-sec-sym (cdr syms) sec))))
 
-  ;; Pass 1: validate every symbol's section, bounds (subtraction-safe), alignment, positive size, and atom role.
+  ;; Build indexed `SymSpan` list in declaration order for strictly O(n log n) overlap detection.
+  (def- syms-to-spans ((syms (list oe/ObjSym)) (idx i64) (acc (list oc/SymSpan))) -> (list oc/SymSpan)
+    (if (null syms) (reverse acc)
+      (let ((s (car syms)))
+        (syms-to-spans (cdr syms) (fx+ idx 1)
+                       (cons (oc/make-symspan idx (oe/objsym-name s) (oe/objsym-sec s)
+                                              (oe/objsym-offset s) (oe/objsym-size s))
+                             acc)))))
+
+  ;; Pass 1: validate Mach-O symbol section, bounds, alignment, and visibility.
   (def- check-syms-bounds ((syms (list oe/ObjSym)) (tlen i64) (rlen i64)) -> (? str)
     (if (null syms) nil
-      (let* ((s (car syms))
-             (sec (oe/objsym-sec s))
-             (off (oe/objsym-offset s))
-             (sz (oe/objsym-size s))
-             (lim (cond ((fx= sec (oe/SEC-TEXT)) tlen) ((fx= sec (oe/SEC-RODATA)) rlen) (t -1))))
-        (cond
-          ((fx< lim 0) (cat "invalid symbol section for " (oe/objsym-name s)))
-          ((or (fx< off 0) (fx<= sz 0) (fx> off lim) (fx> sz (fx- lim off)))
-           (cat "symbol out of section bounds or zero-sized: " (oe/objsym-name s)))
-          ((and (fx= sec (oe/SEC-TEXT)) (not (fx= (fxand off 3) 0)))
-           (cat "unaligned __text symbol offset: " (oe/objsym-name s)))
-          ((and (fx= sec (oe/SEC-TEXT)) (not (oe/objsym-exported s)))
-           (cat "local __text symbol forbidden under MH_SUBSECTIONS_VIA_SYMBOLS (atom split risk): "
-                (oe/objsym-name s)))
-          ((and (fx= sec (oe/SEC-RODATA)) (oe/objsym-exported s))
-           (cat "constant-table symbol must be local: " (oe/objsym-name s)))
-          (t (check-syms-bounds (cdr syms) tlen rlen))))))
+      (let ((s (car syms)))
+        (or (oc/check-a64-sym-one t (oe/objsym-name s) (oe/objsym-sec s) (oe/objsym-offset s)
+                                  (oe/objsym-size s) (oe/objsym-exported s) tlen rlen)
+            (check-syms-bounds (cdr syms) tlen rlen)))))
 
-  ;; Pass 2: validate pairwise non-overlap across already-bounds-checked symbols.
-  (def- check-syms-overlap ((syms (list oe/ObjSym))) -> (? str)
-    (if (null syms) nil
-      (or (sym-overlaps-any (car syms) (cdr syms)) (check-syms-overlap (cdr syms)))))
-
-  ;; Two-pass symbol validation (bounds first, then overlap).
+  ;; Two-pass symbol validation (O(n) bounds, then strictly O(n log n) exact first-overlap detection).
   (def- check-syms ((syms (list oe/ObjSym)) (tlen i64) (rlen i64)) -> (? str)
-    (or (check-syms-bounds syms tlen rlen) (check-syms-overlap syms)))
+    (or (check-syms-bounds syms tlen rlen)
+        (if-some (pr (oc/first-overlap-names (syms-to-spans syms 0 nil)))
+          (cat "overlapping or duplicate-offset Mach-O atom symbols: " (car pr) " and " (cdr pr))
+          nil)))
 
   ;; Require offset-0 atom anchor for any non-empty section that defines symbols (prevents anonymous dead-stripped prefix).
   (def- check-anchors ((syms (list oe/ObjSym)) (tlen i64) (rlen i64)) -> (? str)
@@ -247,110 +183,97 @@
        "__TEXT,__const requires a symbol at offset 0 under MH_SUBSECTIONS_VIA_SYMBOLS")
       (t nil)))
 
-  ;; Lookup symbol by name.
-  (def- find-sym ((syms (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
-    (cond
-      ((null syms) nil)
-      ((equal (oe/objsym-name (car syms)) nm) (car syms))
-      (t (find-sym (cdr syms) nm))))
-
-  ;; True when `off` and `off - 4` do NOT straddle a `__text` symbol boundary (neither starts a new atom at `off`).
-  (def- same-text-atom-p ((syms (list oe/ObjSym)) (off i64)) -> bool
-    (if (null syms) t
+  ;; Build O(1) lookup maps `(sym-name -> ObjSym)` and `(text-sym-offset -> t)`.
+  (def- build-sym-maps ((syms (list oe/ObjSym)) (smap (map str oe/ObjSym)) (toffs (map i64 bool)))
+      -> (pair (map str oe/ObjSym) (map i64 bool))
+    (if (null syms) (cons smap toffs)
       (let ((s (car syms)))
-        (if (and (fx= (oe/objsym-sec s) (oe/SEC-TEXT)) (fx= (oe/objsym-offset s) off))
-          nil
-          (same-text-atom-p (cdr syms) off)))))
+        (build-sym-maps (cdr syms) (map-put smap (oe/objsym-name s) s)
+                        (if (fx= (oe/objsym-sec s) (oe/SEC-TEXT))
+                          (map-put toffs (oe/objsym-offset s) t)
+                          toffs)))))
 
-  ;; True when `all-rels` contains a `PAGE21` at exact offset `want-off` (`off - 4`) for `sym` and register `reg`.
-  (def- has-adj-adrp ((all-rels (list oe/ObjReloc)) (text str) (want-off i64) (sym str) (reg i64)) -> bool
-    (if (null all-rels) nil
-      (let ((r (car all-rels)))
-        (if (and (fx= (oe/objreloc-offset r) want-off)
-                 (fx= (oe/objreloc-rtype r) (oe/R-AARCH64-ADR-PREL-PG-HI21))
-                 (equal (oe/objreloc-sym r) sym)
-                 (fx= (fxand (read-u32-le text want-off) 31) reg))
-          t
-          (has-adj-adrp (cdr all-rels) text want-off sym reg)))))
+  ;; Build O(1) map `offset -> sym-name` for all `PAGE21` relocations.
+  (def- build-adrp-map ((rels (list oe/ObjReloc)) (acc (map i64 str))) -> (map i64 str)
+    (if (null rels) acc
+      (let ((r (car rels)))
+        (build-adrp-map (cdr rels)
+                        (if (fx= (oe/objreloc-rtype r) (oe/R-AARCH64-ADR-PREL-PG-HI21))
+                          (map-put acc (oe/objreloc-offset r) (oe/objreloc-sym r))
+                          acc)))))
 
-  ;; Pass 1: validate every relocation's bounds, uniqueness, zero addend, target, zero-imm opcode, and non-x18/x31 regs.
-  (def- check-relocs-pass1 ((rels (list oe/ObjReloc)) (syms (list oe/ObjSym)) (text str) (seen-offs (list i64))) -> (? str)
+  ;; Pass 1: validate Mach-O relocation bounds, uniqueness, zero addend, target, opcode, and regs in O(R).
+  (def- check-relocs-pass1 ((rels (list oe/ObjReloc)) (sym-map (map str oe/ObjSym)) (text str)
+                            (seen (map i64 bool))) -> (? str)
     (if (null rels) nil
-      (let* ((r (car rels))
-             (off (oe/objreloc-offset r))
-             (rt (oe/objreloc-rtype r))
-             (ad (oe/objreloc-addend r))
-             (tlen (len text))
-             (sym (find-sym syms (oe/objreloc-sym r))))
-        (cond
-          ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)) (fx> off 2147483644) (not (fx= (fxand off 3) 0)))
-           (cat "relocation offset invalid/unaligned: " (str off)))
-          ((not (null (member off seen-offs)))
-           (cat "duplicate relocation at offset: " (str off)))
-          ((not (fx= ad 0))
-           (cat "non-zero relocation addend forbidden at " (str off)))
-          ((null sym) (cat "relocation targets undefined symbol: " (oe/objreloc-sym r)))
-          ((not (fx= (oe/objsym-sec sym) (oe/SEC-RODATA)))
-           (cat "relocation must target local __const table: " (oe/objreloc-sym r)))
-          ((fx= rt (oe/R-AARCH64-ADR-PREL-PG-HI21))
-           (let* ((w (read-u32-le text off))
-                  (rd (fxand w 31)))
-             (cond
-               ((not (fx= (fxand w 4294967264) 2415919104))
-                (cat "PAGE21 site is not zero-imm adrp at " (str off)))
-               ((or (fx= rd 18) (fx= rd 31))
-                (cat "PAGE21 forbids x18/x31 destination at " (str off)))
-               (t (check-relocs-pass1 (cdr rels) syms text (cons off seen-offs))))))
-          ((fx= rt (oe/R-AARCH64-ADD-ABS-LO12-NC))
-           (let* ((w (read-u32-le text off))
-                  (rd (fxand w 31))
-                  (rn (fxand (fxshr w 5) 31)))
-             (cond
-               ((not (fx= (fxand w 4294966272) 2432696320))
-                (cat "PAGEOFF12 site is not zero-imm 64-bit add at " (str off)))
-               ((or (fx= rd 18) (fx= rd 31) (fx= rn 18) (fx= rn 31))
-                (cat "PAGEOFF12 forbids x18/x31 register at " (str off)))
-               (t (check-relocs-pass1 (cdr rels) syms text (cons off seen-offs))))))
-          (t (cat "unsupported relocation type: " (str rt)))))))
+      (let* ((r (car rels)) (off (oe/objreloc-offset r)) (nm (oe/objreloc-sym r))
+             (sym (map-get sym-map nm))
+             (ssec (if (null sym) -1 (oe/objsym-sec sym)))
+             (e (oc/check-a64-reloc-one t off (oe/objreloc-rtype r) (oe/objreloc-addend r)
+                                        nm ssec (map-has seen off) text)))
+        (if (not (null e)) e
+          (check-relocs-pass1 (cdr rels) sym-map text (map-put seen off t))))))
 
   ;; Pass 2: after all offsets are validated, require every `PAGEOFF12` at `off` to follow an adjacent
-  ;; `PAGE21` at `off - 4` in the same `__text` atom targeting the same symbol and register `rn`.
-  (def- check-relocs-pass2 ((rels (list oe/ObjReloc)) (all-rels (list oe/ObjReloc))
-                            (syms (list oe/ObjSym)) (text str)) -> (? str)
+  ;; `PAGE21` at `off - 4` in the same `__text` atom targeting the same symbol and register `rn` in O(R).
+  (def- check-relocs-pass2 ((rels (list oe/ObjReloc)) (adrp-map (map i64 str))
+                            (text-offs (map i64 bool)) (text str)) -> (? str)
     (if (null rels) nil
       (let ((r (car rels)))
         (if (fx= (oe/objreloc-rtype r) (oe/R-AARCH64-ADD-ABS-LO12-NC))
           (let* ((off (oe/objreloc-offset r))
-                 (rn (fxand (fxshr (read-u32-le text off) 5) 31)))
-            (if (and (fx>= off 4)
-                     (same-text-atom-p syms off)
-                     (has-adj-adrp all-rels text (fx- off 4) (oe/objreloc-sym r) rn))
-              (check-relocs-pass2 (cdr rels) all-rels syms text)
+                 (rn (fxand (fxshr (oc/read-u32-le text off) 5) 31))
+                 (prev-off (fx- off 4))
+                 (prev-sym (if (fx>= off 4) (map-get adrp-map prev-off) nil)))
+            (if (and (not (null prev-sym))
+                     (not (map-has text-offs off))
+                     (equal prev-sym (oe/objreloc-sym r))
+                     (fx= (fxand (oc/read-u32-le text prev-off) 31) rn))
+              (check-relocs-pass2 (cdr rels) adrp-map text-offs text)
               (cat "PAGEOFF12 requires immediately preceding PAGE21 in same atom at " (str off))))
-          (check-relocs-pass2 (cdr rels) all-rels syms text)))))
+          (check-relocs-pass2 (cdr rels) adrp-map text-offs text)))))
 
-  ;; Two-pass Mach-O relocation validation (bounds/opcodes first, then adjacent same-atom pairing).
+  ;; Two-pass Mach-O relocation validation in O(S + R) (bounds/opcodes first, then adjacent same-atom pairing).
   (def- check-relocs ((rels (list oe/ObjReloc)) (syms (list oe/ObjSym)) (text str)) -> (? str)
-    (or (check-relocs-pass1 rels syms text nil) (check-relocs-pass2 rels rels syms text)))
+    (let ((maps (build-sym-maps syms (map) (map))))
+      (or (check-relocs-pass1 rels (car maps) text (map))
+          (check-relocs-pass2 rels (build-adrp-map rels (map)) (cdr maps) text))))
 
   ;; Tail-recursively prepend reversed relocation prefix `pre` onto `tail`.
   (def- rev-app-rels ((pre (list oe/ObjReloc)) (tail (list oe/ObjReloc))) -> (list oe/ObjReloc)
     (if (null pre) tail (rev-app-rels (cdr pre) (cons (car pre) tail))))
 
-  ;; Tail-recursive insertion of relocation `r` sorted in descending `offset` order.
-  (def- insert-rel-desc-loop ((r oe/ObjReloc) (xs (list oe/ObjReloc)) (pre (list oe/ObjReloc))) -> (list oe/ObjReloc)
+  ;; Tail-recursive merge of two descending-offset relocation runs.
+  (def- merge-rels-desc ((a (list oe/ObjReloc)) (b (list oe/ObjReloc)) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
     (cond
-      ((null xs) (rev-app-rels pre (list r)))
-      ((fx>= (oe/objreloc-offset r) (oe/objreloc-offset (car xs))) (rev-app-rels pre (cons r xs)))
-      (t (insert-rel-desc-loop r (cdr xs) (cons (car xs) pre)))))
+      ((null a) (rev-app-rels acc b))
+      ((null b) (rev-app-rels acc a))
+      ((fx>= (oe/objreloc-offset (car a)) (oe/objreloc-offset (car b)))
+       (merge-rels-desc (cdr a) b (cons (car a) acc)))
+      (t (merge-rels-desc a (cdr b) (cons (car b) acc)))))
 
-  ;; Insert relocation `r` into list sorted in descending `offset` order (required by Apple ld64).
-  (def- insert-rel-desc ((r oe/ObjReloc) (xs (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (insert-rel-desc-loop r xs nil))
+  ;; Wrap relocations into singleton runs for O(n log n) bottom-up merge sort.
+  (def- wrap-rel-runs ((xs (list oe/ObjReloc)) (acc (list (list oe/ObjReloc)))) -> (list (list oe/ObjReloc))
+    (if (null xs) acc (wrap-rel-runs (cdr xs) (cons (list (car xs)) acc))))
 
-  ;; Sort relocations in deterministic descending `r_address` order.
-  (def- sort-rels-desc ((rels (list oe/ObjReloc)) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (if (null rels) acc (sort-rels-desc (cdr rels) (insert-rel-desc (car rels) acc))))
+  ;; Merge adjacent pairs of relocation runs in one pass.
+  (def- merge-pass-rels ((runs (list (list oe/ObjReloc))) (acc (list (list oe/ObjReloc)))) -> (list (list oe/ObjReloc))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass-rels (cdr (cdr runs))
+                          (cons (merge-rels-desc (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Iterative O(n log n) merge sort on relocation runs.
+  (def- sort-rel-runs ((runs (list (list oe/ObjReloc)))) -> (list oe/ObjReloc)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-rel-runs (merge-pass-rels runs nil)))))
+
+  ;; Sort relocations in deterministic descending `r_address` order (O(n log n), required by Apple ld64).
+  (def- sort-rels-desc ((rels (list oe/ObjReloc)) (_acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (sort-rel-runs (wrap-rel-runs rels nil)))
 
   ;; Lexicographic byte comparison `a <= b` for deterministic symbol sorting (matching Apple ld64/LLVM).
   (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
@@ -365,21 +288,38 @@
   (def- rev-app-syms ((pre (list oe/ObjSym)) (tail (list oe/ObjSym))) -> (list oe/ObjSym)
     (if (null pre) tail (rev-app-syms (cdr pre) (cons (car pre) tail))))
 
-  ;; Tail-recursive insertion of symbol `s` sorted ascending by name.
-  (def- insert-sym-asc-loop ((s oe/ObjSym) (xs (list oe/ObjSym)) (pre (list oe/ObjSym))) -> (list oe/ObjSym)
+  ;; Tail-recursive merge of two ascending-name symbol runs.
+  (def- merge-syms-asc ((a (list oe/ObjSym)) (b (list oe/ObjSym)) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
     (cond
-      ((null xs) (rev-app-syms pre (list s)))
-      ((str-le-loop (oe/objsym-name s) (oe/objsym-name (car xs)) 0 (len (oe/objsym-name s)) (len (oe/objsym-name (car xs))))
-       (rev-app-syms pre (cons s xs)))
-      (t (insert-sym-asc-loop s (cdr xs) (cons (car xs) pre)))))
+      ((null a) (rev-app-syms acc b))
+      ((null b) (rev-app-syms acc a))
+      ((str-le-loop (oe/objsym-name (car a)) (oe/objsym-name (car b))
+                    0 (len (oe/objsym-name (car a))) (len (oe/objsym-name (car b))))
+       (merge-syms-asc (cdr a) b (cons (car a) acc)))
+      (t (merge-syms-asc a (cdr b) (cons (car b) acc)))))
 
-  ;; Insert symbol `s` sorted ascending by name.
-  (def- insert-sym-asc ((s oe/ObjSym) (xs (list oe/ObjSym))) -> (list oe/ObjSym)
-    (insert-sym-asc-loop s xs nil))
+  ;; Wrap symbols into singleton runs for O(n log n) bottom-up merge sort.
+  (def- wrap-sym-runs ((xs (list oe/ObjSym)) (acc (list (list oe/ObjSym)))) -> (list (list oe/ObjSym))
+    (if (null xs) acc (wrap-sym-runs (cdr xs) (cons (list (car xs)) acc))))
 
-  ;; Sort symbol list ascending by name.
-  (def- sort-syms-asc ((syms (list oe/ObjSym)) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
-    (if (null syms) acc (sort-syms-asc (cdr syms) (insert-sym-asc (car syms) acc))))
+  ;; Merge adjacent pairs of symbol runs in one pass.
+  (def- merge-pass-syms ((runs (list (list oe/ObjSym))) (acc (list (list oe/ObjSym)))) -> (list (list oe/ObjSym))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass-syms (cdr (cdr runs))
+                          (cons (merge-syms-asc (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Iterative O(n log n) merge sort on symbol runs.
+  (def- sort-sym-runs ((runs (list (list oe/ObjSym)))) -> (list oe/ObjSym)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-sym-runs (merge-pass-syms runs nil)))))
+
+  ;; Sort symbol list ascending by name in O(n log n).
+  (def- sort-syms-asc ((syms (list oe/ObjSym)) (_acc (list oe/ObjSym))) -> (list oe/ObjSym)
+    (sort-sym-runs (wrap-sym-runs syms nil)))
 
   ;; Split symbols into `(locals . sorted-exported)` (required by `LC_DYSYMTAB` and matching Apple LLVM).
   (def- split-syms ((syms (list oe/ObjSym)) (locs (list oe/ObjSym)) (glbs (list oe/ObjSym)))
@@ -395,7 +335,7 @@
       -> (pair str (pair (map str i64) (map str i64)))
     (if (null ordered)
       (let* ((pad (fxand (fx- 8 (fxand (strbuf-len sb) 7)) 7))
-             ((sb1 !strbuf) (push-zeros! sb pad)))
+             ((sb1 !strbuf) (oc/push-zeros! sb pad)))
         (cons (strbuf-to-str sb1) (cons offs idxs)))
       (let* ((nm (oe/objsym-name (car ordered)))
              (off (strbuf-len sb))
@@ -416,7 +356,7 @@
                      (oe/objsym-offset s)
                      (fx+ const-vmaddr (oe/objsym-offset s)))))
         (emit-nlists!
-          (push-u64! (push-u16! (strbuf-push-byte! (strbuf-push-byte! (push-u32! sb strx) ntype) nsect) 0) nval)
+          (oc/push-u64! (oc/push-u16! (strbuf-push-byte! (strbuf-push-byte! (oc/push-u32! sb strx) ntype) nsect) 0) nval)
           (cdr ordered) offs const-vmaddr))))
 
   ;; Serialize all 8-byte Mach-O `relocation_info` entries (already sorted descending).
@@ -430,21 +370,21 @@
              (w (fxor (fxand si 16777215)
                       (fxor (fxshl pcrel 24)
                             (fxor (fxshl 2 25) (fxor (fxshl 1 27) (fxshl mtype 28)))))))
-        (emit-relocs! (push-u32! (push-u32! sb (oe/objreloc-offset r)) w) (cdr rels) idxs))))
+        (emit-relocs! (oc/push-u32! (oc/push-u32! sb (oe/objreloc-offset r)) w) (cdr rels) idxs))))
 
   ;; Serialize one 80-byte `section_64`.
   (def- push-sect64! ((sb !strbuf) (sectname str) (segname str) (addr i64) (sz i64)
                       (off i64) (al-log2 i64) (reloff i64) (nreloc i64) (flags i64)) -> !strbuf
-    (push-u32!
-      (push-u32!
-        (push-u32!
-          (push-u32!
-            (push-u32!
-              (push-u32!
-                (push-u32!
-                  (push-u32!
-                    (push-u64!
-                      (push-u64!
+    (oc/push-u32!
+      (oc/push-u32!
+        (oc/push-u32!
+          (oc/push-u32!
+            (oc/push-u32!
+              (oc/push-u32!
+                (oc/push-u32!
+                  (oc/push-u32!
+                    (oc/push-u64!
+                      (oc/push-u64!
                         (push-name16! (push-name16! sb sectname) segname)
                         addr)
                       sz)
@@ -472,7 +412,7 @@
                     (if (or (fx< al-log2 4) (fx> al-log2 12))
                       "const-align must be power of two in [16, 4096]" nil)
                     (if (fx> (len syms) 16777215) "symbol count exceeds 24-bit Mach-O limit" nil)
-                    (dup-sym-p syms nil)
+                    (dup-sym-p syms (map))
                     (check-syms syms (len text) (len rodata))
                     (check-anchors syms (len text) (len rodata))
                     (check-relocs rels syms text))))
@@ -493,12 +433,12 @@
                (nrel (len srels))
                (sizeofcmds 360)
                (hdr-end 392)
-               (text-off (align-up hdr-end const-align))
-               (const-vmaddr (align-up (len text) const-align))
+               (text-off (oc/align-up hdr-end const-align))
+               (const-vmaddr (oc/align-up (len text) const-align))
                (const-off (fx+ text-off const-vmaddr))
                (seg-size (fx+ const-vmaddr (len rodata)))
-               (rel-off (align-up (fx+ text-off seg-size) 8))
-               (sym-off (align-up (fx+ rel-off (fx* nrel 8)) 8))
+               (rel-off (oc/align-up (fx+ text-off seg-size) 8))
+               (sym-off (oc/align-up (fx+ rel-off (fx* nrel 8)) 8))
                (str-off (fx+ sym-off (fx* nsym 16)))
                (total-sz (fx+ str-off (len strtab))))
           (if (fx> total-sz (MAX-OBJ-BYTES))
@@ -506,22 +446,22 @@
             (let* ((nlists (strbuf-to-str (emit-nlists! (strbuf-new (fx+ 16 (fx* nsym 16))) ordered sym-offs const-vmaddr)))
                    (relbytes (strbuf-to-str (emit-relocs! (strbuf-new (fx+ 8 (fx* nrel 8))) srels sym-idxs)))
                    ((sb0 !strbuf) (strbuf-new total-sz))
-                   ((h1 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! sb0 4277009103) 16777228) 0) 1))
-                   ((h2 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! h1 4) sizeofcmds) 8192) 0))
-                   ((sg1 !strbuf) (push-name16! (push-u32! (push-u32! h2 25) 232) ""))
-                   ((sg2 !strbuf) (push-u64! (push-u64! (push-u64! (push-u64! sg1 0) seg-size) text-off) seg-size))
-                   ((sg3 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! sg2 7) 7) 2) 0))
+                   ((h1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sb0 4277009103) 16777228) 0) 1))
+                   ((h2 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! h1 4) sizeofcmds) 8192) 0))
+                   ((sg1 !strbuf) (push-name16! (oc/push-u32! (oc/push-u32! h2 25) 232) ""))
+                   ((sg2 !strbuf) (oc/push-u64! (oc/push-u64! (oc/push-u64! (oc/push-u64! sg1 0) seg-size) text-off) seg-size))
+                   ((sg3 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sg2 7) 7) 2) 0))
                    ((sc1 !strbuf) (push-sect64! sg3 "__text" "__TEXT" 0 (len text) text-off 2
                                                 (if (fx> nrel 0) rel-off 0) nrel 2147484672))
                    ((sc2 !strbuf) (push-sect64! sc1 "__const" "__TEXT" const-vmaddr (len rodata) const-off al-log2 0 0 0))
-                   ((bv1 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! (push-u32! (push-u32! sc2 50) 24) platform) minos) 0) 0))
-                   ((st1 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! (push-u32! (push-u32! bv1 2) 24) sym-off) nsym) str-off) (len strtab)))
-                   ((ds1 !strbuf) (push-u32! (push-u32! (push-u32! (push-u32! st1 11) 80) 0) nloc))
-                   ((ds2 !strbuf) (push-zeros! (push-u32! (push-u32! (push-u32! (push-u32! ds1 nloc) nglb) nsym) 0) 48))
-                   ((p1 !strbuf) (strbuf-push-str! (pad-to! ds2 text-off) text))
-                   ((p2 !strbuf) (strbuf-push-str! (pad-to! p1 const-off) rodata))
-                   ((p3 !strbuf) (strbuf-push-str! (pad-to! p2 rel-off) relbytes))
-                   ((p4 !strbuf) (strbuf-push-str! (pad-to! p3 sym-off) nlists))
+                   ((bv1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sc2 50) 24) platform) minos) 0) 0))
+                   ((st1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! bv1 2) 24) sym-off) nsym) str-off) (len strtab)))
+                   ((ds1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! st1 11) 80) 0) nloc))
+                   ((ds2 !strbuf) (oc/push-zeros! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! ds1 nloc) nglb) nsym) 0) 48))
+                   ((p1 !strbuf) (strbuf-push-str! (oc/pad-to! ds2 text-off) text))
+                   ((p2 !strbuf) (strbuf-push-str! (oc/pad-to! p1 const-off) rodata))
+                   ((p3 !strbuf) (strbuf-push-str! (oc/pad-to! p2 rel-off) relbytes))
+                   ((p4 !strbuf) (strbuf-push-str! (oc/pad-to! p3 sym-off) nlists))
                    ((p5 !strbuf) (strbuf-push-str! p4 strtab)))
               (res/Ok (strbuf-to-str p5))))))))
 

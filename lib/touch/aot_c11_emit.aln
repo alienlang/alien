@@ -191,14 +191,8 @@
 
   ;; Generate a fresh C identifier `tN` for a temporary.
   (def fresh-tmp ((st EmitSt)) -> (pair EmitSt str)
-    (let* ((n (emitst-next-tmp st))
-           (nm (cat "__t" (d n)))
-           (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                             (emitst-stmts st) (+ n 1)
-                             (emitst-indent st) (emitst-in-self-tail st)
-                             (emitst-cur-fn-name st)
-                             (emitst-str-pool st) (emitst-str-count st))))
-      (cons st1 nm)))
+    (let ((n (emitst-next-tmp st)))
+      (cons (emitst-with-next-tmp st (+ n 1)) (cat "__t" (d n)))))
 
   ;; Indentation string for current depth.
   (def indent-str ((n i64) (acc (list str))) -> str
@@ -209,39 +203,16 @@
   ;; Push one C statement line (already punctuated) onto the state in order.
   (def emit-line ((st EmitSt) (line str)) -> EmitSt
     (let ((prefix (indent-str (emitst-indent st) nil)))
-      (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                   (cons (cat prefix line) (emitst-stmts st))
-                   (emitst-next-tmp st)
-                   (emitst-indent st)
-                   (emitst-in-self-tail st)
-                   (emitst-cur-fn-name st)
-                   (emitst-str-pool st) (emitst-str-count st))))
+      (emitst-with-stmts st (cons (cat prefix line) (emitst-stmts st)))))
 
   ;; Increase indentation one level.
-  (def indent+1 ((st EmitSt)) -> EmitSt
-    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                 (emitst-stmts st) (emitst-next-tmp st)
-                 (+ (emitst-indent st) 1)
-                 (emitst-in-self-tail st)
-                 (emitst-cur-fn-name st)
-                 (emitst-str-pool st) (emitst-str-count st)))
+  (def indent+1 ((st EmitSt)) -> EmitSt (emitst-with-indent st (+ (emitst-indent st) 1)))
 
   ;; Decrease indentation one level.
-  (def indent-1 ((st EmitSt)) -> EmitSt
-    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                 (emitst-stmts st) (emitst-next-tmp st)
-                 (- (emitst-indent st) 1)
-                 (emitst-in-self-tail st)
-                 (emitst-cur-fn-name st)
-                 (emitst-str-pool st) (emitst-str-count st)))
+  (def indent-1 ((st EmitSt)) -> EmitSt (emitst-with-indent st (- (emitst-indent st) 1)))
 
   ;; Set the in-self-tail flag for the current call context.
-  (def with-self-tail ((st EmitSt) (f bool)) -> EmitSt
-    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                 (emitst-stmts st) (emitst-next-tmp st)
-                 (emitst-indent st) f
-                 (emitst-cur-fn-name st)
-                 (emitst-str-pool st) (emitst-str-count st)))
+  (def with-self-tail ((st EmitSt) (f bool)) -> EmitSt (emitst-with-in-self-tail st f))
 
   ;; Emit a check that propagates runtime helper errors and returns from the
   ;; current C function. Every am_rt_* helper sets *err alongside ctx->trap on
@@ -276,14 +247,8 @@
   ;; (st1 . cname) bumps the EmitSt `next-tmp` counter, keeping every emitted
   ;; name globally unique within the function body (Opus M-3).
   (def fresh-cname ((st EmitSt) (base str)) -> (pair EmitSt str)
-    (let* ((n (emitst-next-tmp st))
-           (nm (cat "v_" base "_" (d n)))
-           (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
-                             (emitst-stmts st) (+ n 1)
-                             (emitst-indent st) (emitst-in-self-tail st)
-                             (emitst-cur-fn-name st)
-                             (emitst-str-pool st) (emitst-str-count st))))
-      (cons st1 nm)))
+    (let ((n (emitst-next-tmp st)))
+      (cons (emitst-with-next-tmp st (+ n 1)) (cat "v_" base "_" (d n)))))
 
   ;; Emit an `am_val_get_i64(val-expr, &tn-name)` extraction into a freshly
   ;; declared `int64_t tn-name = 0`. On any non-fixnum input (raw arena heap
