@@ -1,22 +1,22 @@
 # AlienFSM: Zero-Stall Verified Constrained Decoding and Speculative Draft-Tree Verification
 
-AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier (`ext/ml/fsm/`), paired with a thin warp-vectorized CUDA logit-mask kernel (`ext/ml/fsm/cuda/alien_fsm_mask.cu`) and 15 machine-checked Lean 4.36.0 proofs (`bench/verify/fsm/`).
+AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier ([`ext/ml/fsm/`](../ext/ml/fsm/)), paired with a thin warp-vectorized CUDA logit-mask kernel ([`ext/ml/fsm/cuda/alien_fsm_mask.cu`](../ext/ml/fsm/cuda/alien_fsm_mask.cu)) and 15 machine-checked Lean 4.36.0 proofs ([`bench/verify/fsm/`](../bench/verify/fsm/)).
 
 ## 1. Architecture Overview
 
 AlienFSM compiles JSON Schema, regular expressions, and unambiguous EBNF/CFG grammars into a single unified Byte-Level Deterministic Pushdown Automaton (`PdaGrammar`) and precomputes two-tier adaptive token bitmasks over a reusable byte-level tokenizer index (`VocabTrie`).
 
 Core components:
-- **Unified Byte-Level DPDA (`ext/ml/fsm/fsm_dpda.aln`):**
+- **Unified Byte-Level DPDA ([`ext/ml/fsm/fsm_dpda.aln`](../ext/ml/fsm/fsm_dpda.aln)):**
   - Synthetic non-callable entry `rule 0` and strictly non-nullable callable rules `r >= 1` (`1 <= R <= 8,191`, global states `S <= 65,535`, compressed byte equivalence classes `K <= 256`).
   - `O(1)` recursive EOF closure (`stack_eof_ok[sp]`) supporting nested accepting call stacks without scanning the stack on each decode step.
   - Exact `FOLLOW(r)` fixpoint with fail-closed shift/push/pop conflict detection (`-4`), Kahn `ACT_PUSH` DAG acyclicity verification (`P_max <= 32`), and mathematically sufficient per-byte dispatch budget `max_stack_depth + P_max + 1`.
   - Exact 8-state RFC 3629 UTF-8 byte DFA embedded inside JSON strings and regex character classes so multi-byte UTF-8 scalars split across arbitrary BPE token boundaries are handled with zero malformed UTF-8 and zero spurious masking.
-- **Reusable `VocabTrie`, Hybrid Sparse/Dense Base Masks, and Epoch-Safe Delta Cache (`ext/ml/fsm/fsm_vocab.aln`, `ext/ml/fsm/fsm_dpda.aln`, `ext/ml/fsm/fsm_matcher.aln`):**
+- **Reusable `VocabTrie`, Hybrid Sparse/Dense Base Masks, and Epoch-Safe Delta Cache ([`ext/ml/fsm/fsm_vocab.aln`](../ext/ml/fsm/fsm_vocab.aln), `ext/ml/fsm/fsm_dpda.aln`, [`ext/ml/fsm/fsm_matcher.aln`](../ext/ml/fsm/fsm_matcher.aln)):**
   - Contiguous DFS-ordered normal token ranges with bottom-up 4-bit self-loop subtree certificates (`JSON_WS`, `JSON_STR_SAFE`, `ASCII_DIGIT`, `ASCII_ALNUM_US`), strictly excluding EOS, special, and empty tokens from the trie.
   - Hybrid sparse (`<= 256` tokens as `u32` list) and dense (`W = ceil(V / 64)` 64-byte-aligned `u64` words) `base_mask` storage with bounded-probe (`<= 4`) payload deduplication and pure-pop state memoization.
   - Collision-free failure-inclusive Delta Cache using a fixed `O(1)` slot hash, exact top-`k` stack frame comparison, empty-stack and peak-push headroom guards, and `O(1)` epoch-clear ring wraparound.
-- **100% Pure-Alien Frontends (`ext/ml/fsm/fsm_json_schema.aln`, `ext/ml/fsm/fsm_regex.aln`, `ext/ml/fsm/fsm_ebnf.aln`):**
+- **100% Pure-Alien Frontends ([`ext/ml/fsm/fsm_json_schema.aln`](../ext/ml/fsm/fsm_json_schema.aln), [`ext/ml/fsm/fsm_regex.aln`](../ext/ml/fsm/fsm_regex.aln), [`ext/ml/fsm/fsm_ebnf.aln`](../ext/ml/fsm/fsm_ebnf.aln)):**
   - Fail-closed Draft 2020-12 JSON Schema canonical-output compiler (`object` with canonical key order and required-but-undeclared promotion, `array` with `prefixItems`/`items`/`minItems`/`maxItems`, `integer` exact decimal range DFA in `[-2^53, 2^53]`, RFC 8259 `number`, `string` escapes/UTF-8/`minLength`/`maxLength`/`pattern`/`format`, `enum`/`const` intersection, `anyOf`, instance-value-disjoint `oneOf`, recursive `$defs`/`$ref`).
   - Standalone UTF-8 full-match Regex compiler (Thompson NFA to subset DFA with anti-DoS state and repetition caps) and unambiguous DPDA EBNF/CFG compiler (SQL SELECT/FROM/WHERE/ORDER BY/LIMIT and recursive grammars).
 - **Zero-Allocation Hot Path, UndoJournal, and Speculative Draft-Tree Verifier (`ext/ml/fsm/fsm_matcher.aln`):**
@@ -29,7 +29,7 @@ Core components:
 
 ## 2. Formal Verification (Lean 4.36.0)
 
-All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean` are checked by `bench/verify/fsm/verify_lean.sh` under Lean 4.36.0 with `0 sorry`, `0` custom axioms, and `0 native_decide` (relying strictly on standard Lean core axioms `{propext, Quot.sound, Classical.choice}`):
+All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean` are checked by [`bench/verify/fsm/verify_lean.sh`](../bench/verify/fsm/verify_lean.sh) under Lean 4.36.0 with `0 sorry`, `0` custom axioms, and `0 native_decide` (relying strictly on standard Lean core axioms `{propext, Quot.sound, Classical.choice}`):
 - `canAcceptEof_eq_stackEofOk`: equivalence of `O(1)` `stack_eof_ok[sp]` to recursive EOF closure.
 - `stepByte_fuel_sufficient`: exact `maxDepth + pMax + 1` per-byte dispatch fuel sufficiency for validated grammars.
 - `utf8_dfa_sound_complete` and `utf8_split_token_composition`: soundness, completeness, and cross-token composition of the 8-state RFC 3629 UTF-8 byte DFA.
@@ -40,11 +40,11 @@ All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpecula
 - `low_water_rollback_exact` and `failed_accept_zero_mutation`: exact stack and `stack_eof_ok` restoration across compound push/pop tokens and zero observable state mutation on rejected tokens.
 - `pruned_subtree_soundness`, `speculative_tree_equivalence`, and `commit_tree_path_equiv`: exact equivalence of speculative draft-tree pruning, post-token masks, and dry-run atomic path commits to sequential constrained decoding.
 
-Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime, schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and `172,666` independent two-layer differential fuzz checks (`ext/ml/fsm/tests/fuzz_100k.py`, `0` divergences).
+Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime, schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and `172,666` independent two-layer differential fuzz checks ([`ext/ml/fsm/tests/fuzz_100k.py`](../ext/ml/fsm/tests/fuzz_100k.py), `0` divergences).
 
 ## 3. Verified Performance Summary
 
-CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-path heap allocations; full JSON log in `bench/ml/fsm/results.json`) comparing Pure-Alien AlienFSM against `xgrammar 0.2.9`, `llguidance 1.11.0` (`derivre 0.3.13`), `outlines-core 0.2.14`, and a hand-tuned `clang++ 23.1.3 -O3 -march=native` C++20 reference:
+CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-path heap allocations; full JSON log in [`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) comparing Pure-Alien AlienFSM against `xgrammar 0.2.9`, `llguidance 1.11.0` (`derivre 0.3.13`), `outlines-core 0.2.14`, and a hand-tuned `clang++ 23.1.3 -O3 -march=native` C++20 reference:
 
 - **Qwen-3 Scale (`V = 151,936`, 19.0 KiB bitmask):**
   - `S1_simple_json` (`391.6 KiB` grammar): AlienFSM `0.221 us` native (`0.380 us` Python C-ext) vs `xgrammar` `1.342 us` (`3.5x - 6.1x` faster) and `llguidance` `1.623 us` (`4.3x - 7.3x` faster); compile `12.50 ms` vs `xgrammar` `15.44 ms`.
