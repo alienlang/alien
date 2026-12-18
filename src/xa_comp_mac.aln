@@ -557,10 +557,21 @@
 
 ;; Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
 ;; Safe zero-allocation flat-table lookup returning the value-start byte offset in `tbl` (or `-1` on miss/invalid key).
+;; Validates delimiters up front for oversized keys (> 64 B) and on first match before any token-boundary retry.
 (def xa-kv-pos (k tbl) -> i64
-  (if (or (not (stringp k)) (fx= (len k) 0) (fx>= (string-find k " " 0) 0) (fx>= (string-find k ":" 0) 0))
+  (if (not (stringp k))
     -1
-    (xa-tbl-find tbl k (len k) 1)))
+    (let ((kl (len k)))
+      (if (or (fx= kl 0) (and (fx> kl 64) (or (fx>= (string-find k " " 0) 0) (fx>= (string-find k ":" 0) 0))))
+        -1
+        (let ((tl (len tbl)) (pos (string-find tbl k 1)))
+          (cond
+            ((or (fx< pos 0) (fx>= (fx+ pos kl) tl)) -1)
+            ((or (fx>= (string-find k " " 0) 0) (fx>= (string-find k ":" 0) 0)) -1)
+            ((and (fx> pos 0) (fx= (char-code-at tbl (fx- pos 1)) 32) (fx= (char-code-at tbl (fx+ pos kl)) 58))
+             (fx+ pos (fx+ kl 1)))
+            (t (let ((sp (string-find tbl " " pos)))
+                 (if (or (fx< sp 0) (fx>= (fx+ sp 1) tl)) -1 (xa-tbl-find tbl k kl (fx+ sp 1)))))))))))
 
 ;; Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
 (def xa-kv-code (k tbl) -> i64
@@ -579,45 +590,48 @@
   (let ((p0 (xa-kv-pos k tbl)))
     (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
 
-;; Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+;; Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`, advancing by space boundaries.
 (def- xa-set-find (k tbl (kl i64) (tl i64) (p i64))
   (let ((i (string-find tbl k p)))
     (cond
-      ((fx< i 0) nil)
-      ((and (fx> i 0) (fx= (char-code-at tbl (fx- i 1)) 32)
-            (fx< (fx+ i kl) tl) (fx= (char-code-at tbl (fx+ i kl)) 32))
-       t)
-      (t (xa-set-find k tbl kl tl (fx+ i 1))))))
+      ((or (fx< i 0) (fx>= (fx+ i kl) tl)) nil)
+      ((and (fx> i 0) (fx= (char-code-at tbl (fx- i 1)) 32) (fx= (char-code-at tbl (fx+ i kl)) 32)) t)
+      (t (let ((sp (string-find tbl " " i)))
+           (if (or (fx< sp 0) (fx>= (fx+ sp 1) tl)) nil (xa-set-find k tbl kl tl (fx+ sp 1))))))))
 
-;; Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+;; Zero-allocation flat-set membership (`" k1 k2 ... "` entries); validates spaces up front for > 64 B keys and on first match.
 (def xa-set-has (k tbl)
   (if (not (stringp k))
     nil
-    (let ((kl (len k)))
-      (if (or (fx= kl 0) (fx>= (string-find k " " 0) 0))
+    (let ((kl (len k)) (tl (len tbl)))
+      (if (or (fx= kl 0) (and (fx> kl 64) (fx>= (string-find k " " 0) 0)))
         nil
-        (xa-set-find k tbl kl (len tbl) 1)))))
+        (let ((i (string-find tbl k 1)))
+          (cond
+            ((or (fx< i 0) (fx>= (fx+ i kl) tl)) nil)
+            ((fx>= (string-find k " " 0) 0) nil)
+            ((and (fx> i 0) (fx= (char-code-at tbl (fx- i 1)) 32) (fx= (char-code-at tbl (fx+ i kl)) 32)) t)
+            (t (let ((sp (string-find tbl " " i)))
+                 (if (or (fx< sp 0) (fx>= (fx+ sp 1) tl)) nil (xa-set-find k tbl kl tl (fx+ sp 1)))))))))))
 
 ;; Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 (def- xa-bi-tbl (name tbl)
-  (if (or (not (stringp name)) (fx= (len name) 0) (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))
-    nil
-    (let ((p0 (xa-tbl-find tbl name (len name) 1)))
-      (if (fx< p0 0)
-        nil
-        (let* ((sp (string-find tbl " " p0))
-               (c1 (string-find tbl ":" p0)))
-          (if (or (fx< c1 0) (fx> c1 sp))
-            (let ((ar (xa-bi-parse-int tbl p0 sp 0 0))
-                  (st (xa-bi-stem-u name 0 (len name) nil)))
-              (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
-            (let* ((ar (xa-bi-parse-int tbl p0 c1 0 0))
-                   (p1 (fx+ c1 1))
-                   (c2 (string-find tbl ":" p1)))
-              (if (or (fx< c2 0) (fx> c2 sp))
-                (let ((st (sub tbl p1 sp)))
-                  (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
-                (list ar (sub tbl p1 c2) (sub tbl (fx+ c2 1) sp))))))))))
+  (let ((p0 (xa-kv-pos name tbl)))
+    (if (fx< p0 0)
+      nil
+      (let* ((sp (string-find tbl " " p0))
+             (c1 (string-find tbl ":" p0)))
+        (if (or (fx< c1 0) (fx> c1 sp))
+          (let ((ar (xa-bi-parse-int tbl p0 sp 0 0))
+                (st (xa-bi-stem-u name 0 (len name) nil)))
+            (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
+          (let* ((ar (xa-bi-parse-int tbl p0 c1 0 0))
+                 (p1 (fx+ c1 1))
+                 (c2 (string-find tbl ":" p1)))
+            (if (or (fx< c2 0) (fx> c2 sp))
+              (let ((st (sub tbl p1 sp)))
+                (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
+              (list ar (sub tbl p1 c2) (sub tbl (fx+ c2 1) sp)))))))))
 
 (def xa-builtin-info-a (name)
   (or (xa-bi-tbl name " at:2 append:-1 append-file:2 assoc:2 apply:-1 adler32-update:4 adler32-combine:3 ") (xa-word-builtin-info name)))

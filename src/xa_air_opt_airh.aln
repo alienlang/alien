@@ -2757,7 +2757,7 @@
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
 (def xa-air-opt-h-mod (hmod) (xa-air-opt-h-mod-opts hmod nil))
 
-;; Fast post-select simplify-CFG + GVN + jump-thread + DCE cleanup for `-O1` (merges single-pred parameterized join blocks and recovers CSE without repeating `dom-prop`/`sr`).
+;; Fast post-select simplify-CFG + GVN + jump-thread + DCE cleanup for `-O1` (merges single-pred parameterized join blocks and recovers CSE without repeating `dom-prop`/`sr`; skips redundant prune+DCE when caller already ran `cfg-dce` and neither simplify-CFG nor GVN mutated the CFG).
 (def xa-air-opt-l-gvn-tidy (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn)) (nb (vec-len blocks0))
          (valtbl0 (xa-air-fn-valtbl fn)) (blkidx0 (xa-air-fn-blkidx fn))
@@ -2769,15 +2769,16 @@
          (vr (if sc-chg (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0) (list valtbl0))))
     (if (null vr) fn
       (let* ((gv (xa-air-opt-gvn-jt-v sc-blks sc-bi (nth 3 sc) nil (nth 0 vr) has-hnd has-hcase nil))
-             (jt-opt (if (xa-air-opt-no-eq-p fn)
-                       (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))
-             (tr (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) jt-opt) (cons (car gv) nil)))
-             (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) sc-bi (if (cdr tr) nil (nth 3 gv))))
-             (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
-             (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
-        (if (or sc-chg (nth 1 gv) (cdr tr) (nth 2 pr) (cdr dr) (cdr cr))
-          (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))
-          fn)))))
+             (g-chg (nth 1 gv)))
+        (if (and (not sc-chg) (not g-chg))
+          (let ((cr (xa-air-opt-l-coalesce-blks sc-blks 0 (vec-len sc-blks) nil nil)))
+            (if (cdr cr) (xa-air-opt-rebuild-fn-bi fn (car cr) sc-bi) fn))
+          (let* ((jt-opt (if (xa-air-opt-no-eq-p fn) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))
+                 (tr (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) jt-opt) (cons (car gv) nil)))
+                 (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) sc-bi (if (cdr tr) nil (nth 3 gv))))
+                 (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
+                 (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
+            (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))))))))
 
 ;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv`; returns `nil` on duplicate.
 (def- xa-air-opt-l-sbpos-fix-tvars (ks m vb-m tv)
