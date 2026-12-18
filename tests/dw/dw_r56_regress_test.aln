@@ -1046,6 +1046,239 @@
              (_ nil))))
     (and join-cte-cnt-ok join-cte-all-ok dup-cte-list-ok case-cte-ok having-nonagg-ok scan-err-prec-ok)))
 
+;; True iff every word in ws is quoted verbatim as "\"<w>\"" by sr/sql-quote-ident.
+(def- dw-all-quoted-lp ((ws (list str))) -> bool
+  (cond
+    ((null ws) t)
+    ((match (sr/sql-quote-ident (car ws))
+       ((res/Ok q) (equal q (cat "\"" (car ws) "\"")))
+       (_ nil))
+     (dw-all-quoted-lp (cdr ws)))
+    (t nil)))
+
+;; Build a non-reserved ASCII identifier starting with byte b0 followed by (n - 1) 'z' bytes.
+(def- dw-make-bare-id ((b0 i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 1) (bytes-concat (cons (bytes-byte b0) acc))
+    (dw-make-bare-id b0 (fx- n 1) (cons "z" acc))))
+
+;; True iff every non-reserved identifier across b0 in 'a'..'z' and len in 1..18 remains bare.
+(def- dw-bare-grid-lp ((b0 i64) (n i64)) -> bool
+  (cond
+    ((fx> b0 122) t)
+    ((fx> n 18) (dw-bare-grid-lp (fx+ b0 1) 1))
+    (t
+     (let ((w (dw-make-bare-id b0 n nil)))
+       (if (match (sr/sql-quote-ident w) ((res/Ok q) (equal q w)) (_ nil))
+         (dw-bare-grid-lp b0 (fx+ n 1))
+         nil)))))
+
+;; Verify all 148 PostgreSQL, DuckDB, and SQLite reserved keywords are quoted and non-reserved identifiers stay bare.
+(def- dw-reserved-words-ok () -> bool
+  (let ((words
+          (list "add" "all" "alter" "analyse" "analyze" "and" "anti" "any" "array" "as"
+                "asc" "asof" "asymmetric" "at" "authorization" "autoincrement" "begin" "between" "binary" "both"
+                "by" "case" "cast" "check" "collate" "collation" "column" "commit" "concurrently" "constraint"
+                "create" "cross" "current_catalog" "current_date" "current_role" "current_schema" "current_time"
+                "current_timestamp" "current_user" "default" "deferrable" "delete" "desc" "describe" "distinct"
+                "do" "drop" "else" "end" "escape" "except" "exists" "extract" "false" "fetch"
+                "filter" "first" "for" "foreign" "freeze" "from" "full" "glob" "grant" "group"
+                "having" "if" "ilike" "in" "index" "indexed" "initially" "inner" "insert" "intersect"
+                "into" "is" "isnull" "join" "key" "lambda" "last" "lateral" "leading" "left"
+                "like" "limit" "localtime" "localtimestamp" "natural" "not" "nothing" "notnull" "null" "nulls"
+                "offset" "on" "only" "or" "order" "outer" "over" "overlaps" "partition" "pivot"
+                "pivot_longer" "pivot_wider" "placing" "positional" "primary" "qualify" "raise" "recursive"
+                "references" "returning" "right" "rollback" "select" "semi" "session_user" "set" "show" "similar"
+                "some" "summarize" "symmetric" "system_user" "table" "tablesample" "then" "to" "trailing"
+                "transaction" "true" "union" "unique" "unpack" "unpivot" "update" "user" "using" "values"
+                "variadic" "verbose" "when" "where" "window" "with")))
+    (and (dw-all-quoted-lp words)
+         (dw-bare-grid-lp 97 1)
+         (match (sr/sql-quote-ident "plain_col") ((res/Ok q) (equal q "plain_col")) (_ nil))
+         (match (sr/sql-quote-ident "_priv") ((res/Ok q) (equal q "_priv")) (_ nil))
+         (match (sr/sql-quote-ident "MyCol") ((res/Ok q) (equal q "\"MyCol\"")) (_ nil))
+         (match (sr/sql-quote-ident "SELECT") ((res/Ok q) (equal q "\"SELECT\"")) (_ nil)))))
+
+;; Check one window op: col < 0 rejected when need-col is true, and valid rendering contains want-sub.
+(def- dw-win-op-ok ((tabs (map str c/DwTable)) (s1 p/DwPlan) (op p/DwWinOp) (need-col bool) (off i64)
+                    (defv s/DwVal) (want-sub str) (want-nparams i64)) -> bool
+  (let* ((bad-ok (if need-col
+                   (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                                (p/PlanWindow s1 (pvec-push (pvec-empty)
+                                                   (p/make-dwwinspec op -1 (pvec-empty) (pvec-empty) -1 0 off defv "w")))))
+                   t))
+         (col0 (if need-col 0 -1))
+         (good-ok (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                           (p/PlanWindow s1 (pvec-push (pvec-empty)
+                                              (p/make-dwwinspec op col0 (pvec-empty) (pvec-empty) -1 0 off defv "w"))))
+                    ((res/Ok rs)
+                     (and (fx>= (string-find (sr/renderedsql-sql rs) want-sub 0) 0)
+                          (fx= (len (sr/renderedsql-params rs)) want-nparams)))
+                    ((res/Err _) nil))))
+    (and bad-ok good-ok)))
+
+;; Verify aggregate and window validation guards (column bounds, LAG/LEAD offsets/defaults, COUNT(*) expr params).
+(def- dw-win-and-agg-guards-ok ((tabs (map str c/DwTable)) (s1 p/DwPlan)) -> bool
+  (let* ((agg-cnt-expr
+           (p/PlanFilter
+             (p/PlanHashAgg s1 (pvec-empty)
+               (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCountStar) -1 (p/ExprLit (s/DwValI64 5)) "c")))
+             (p/PredCmp (p/CmpGt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 0)))))
+         (agg-sum-expr
+           (p/PlanHashAgg s1 (pvec-empty)
+             (pvec-push (pvec-empty)
+               (p/make-dwaggspec (p/AggSum) -1 (p/ExprBin (p/BinAdd) (p/ExprCol 0) (p/ExprLit (s/DwValI64 5))) "s")))))
+    (and (res/ok-p (sr/dw-render-query (sr/DialectSqlite) tabs
+                     (p/PlanHashAgg s1 (pvec-empty)
+                       (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCountStar) -1 nil "c")))))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs agg-cnt-expr)
+           ((res/Ok rs)
+            (and (equal (sr/renderedsql-sql rs)
+                        "SELECT * FROM (SELECT COUNT(*) AS c FROM (SELECT a, b FROM t1) AS _a) AS _f WHERE (c > $1)")
+                 (equal (sr/renderedsql-params rs) (list (s/DwValI64 0)))))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs agg-sum-expr)
+           ((res/Ok rs)
+            (and (fx>= (string-find (sr/renderedsql-sql rs) "SUM((a + $1)) AS s" 0) 0)
+                 (equal (sr/renderedsql-params rs) (list (s/DwValI64 5)))))
+           ((res/Err _) nil))
+         (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs
+                      (p/PlanHashAgg s1 (pvec-empty)
+                        (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) -1 nil "s")))))
+         (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs
+                      (p/PlanHashAgg s1 (pvec-empty)
+                        (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCount) -1 nil "c")))))
+         (dw-win-op-ok tabs s1 (p/WinSum) t -1 (s/DwValI64 9) "SUM(a) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinAvg) t 0 (s/DwValNull) "AVG(a) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinMin) t 0 (s/DwValNull) "MIN(a) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinMax) t 0 (s/DwValNull) "MAX(a) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinLag) t 1 (s/DwValNull) "LAG(a, 1) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinLead) t 1 (s/DwValNull) "LEAD(a, 1) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinLag) t 0 (s/DwValNull) "LAG(a, 0) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinLead) t 0 (s/DwValNull) "LEAD(a, 0) OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinLag) t 1 (s/DwValI64 42) "LAG(a, 1, $1) OVER (" 1)
+         (dw-win-op-ok tabs s1 (p/WinLead) t 1 (s/DwValI64 7) "LEAD(a, 1, $1) OVER (" 1)
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWindow s1 (pvec-push (pvec-empty)
+                                         (p/make-dwwinspec (p/WinLag) 0 (pvec-empty) (pvec-empty) 0 0 -1 (s/DwValNull) "wl")))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWindow s1 (pvec-push (pvec-empty)
+                                         (p/make-dwwinspec (p/WinLead) 0 (pvec-empty) (pvec-empty) 0 0 -1 (s/DwValNull) "wd")))))
+         (dw-win-op-ok tabs s1 (p/WinRowNumber) nil 0 (s/DwValNull) "ROW_NUMBER() OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinRank) nil 0 (s/DwValNull) "RANK() OVER (" 0)
+         (dw-win-op-ok tabs s1 (p/WinDenseRank) nil 0 (s/DwValNull) "DENSE_RANK() OVER (" 0))))
+
+;; Verify CTE column-list validation, empty-cns duplicate-output disambiguation, and duplicate CTE name rejection.
+(def- dw-cte-guards-ok ((tabs (map str c/DwTable)) (s1 p/DwPlan)) -> bool
+  (let* ((proj-dup (p/PlanProject s1
+                     (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1) (p/ExprCol 0)))
+                     (s/dw-pvec-from-list (list "x" "x" "x_1"))))
+         (win-dup (p/PlanWindow s1
+                    (s/dw-pvec-from-list
+                      (list (p/make-dwwinspec (p/WinSum) 1 (pvec-empty) (pvec-empty) -1 0 0 (s/DwValNull) "a")
+                            (p/make-dwwinspec (p/WinRowNumber) -1 (pvec-empty) (pvec-empty) 0 0 0 (s/DwValNull) "a_1")))))
+         (agg-dup (p/PlanHashAgg s1 (pvec-push (pvec-empty) 0)
+                    (s/dw-pvec-from-list
+                      (list (p/make-dwaggspec (p/AggSum) 1 nil "a")
+                            (p/make-dwaggspec (p/AggCountStar) -1 nil "a_1")))))
+         (upper-dup (p/PlanProject s1 (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1)))
+                      (s/dw-pvec-from-list (list "Y" "Y"))))
+         (case-dup (p/PlanProject s1 (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1)))
+                     (s/dw-pvec-from-list (list "X" "x")))))
+    (and (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (pvec-empty) s1 (p/PlanScan "c" (pvec-push (pvec-empty) 1) nil)))
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs) "WITH c AS (SELECT a, b FROM t1) SELECT b FROM c"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (s/dw-pvec-from-list (list "x" "y")) s1 (p/PlanScan "c" (pvec-push (pvec-empty) 1) nil)))
+           ((res/Ok rs) (equal (sr/renderedsql-sql rs) "WITH c (x, y) AS (SELECT a, b FROM t1) SELECT y FROM c"))
+           ((res/Err _) nil))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "c" (pvec-push (pvec-empty) "only_one") s1 (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "c" (s/dw-pvec-from-list (list "c0" "c1" "c2")) s1
+                                  (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil))))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (pvec-empty) proj-dup (p/PlanScan "c" (pvec-push (pvec-empty) 1) nil)))
+           ((res/Ok rs)
+            (equal (sr/renderedsql-sql rs)
+                   "WITH c (x, x_1, x_1_1) AS (SELECT a AS x, b AS x, a AS x_1 FROM (SELECT a, b FROM t1) AS _p) SELECT x_1 FROM c"))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (pvec-empty) win-dup (p/PlanScan "c" (pvec-push (pvec-empty) 2) nil)))
+           ((res/Ok rs)
+            (and (fx>= (string-find (sr/renderedsql-sql rs) "WITH c (a, b, a_1, a_1_1) AS (" 0) 0)
+                 (fx>= (string-find (sr/renderedsql-sql rs) ") SELECT a_1 FROM c" 0) 0)))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (pvec-empty) agg-dup (p/PlanScan "c" (s/dw-pvec-from-list (list 0 1)) nil)))
+           ((res/Ok rs)
+            (and (fx>= (string-find (sr/renderedsql-sql rs) "WITH c (a, a_1, a_1_1) AS (" 0) 0)
+                 (fx>= (string-find (sr/renderedsql-sql rs) ") SELECT a, a_1 FROM c" 0) 0)))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectSqlite) tabs
+                  (p/PlanWith "c" (pvec-empty) upper-dup (p/PlanScan "c" (pvec-push (pvec-empty) 1) nil)))
+           ((res/Ok rs)
+            (and (fx>= (string-find (sr/renderedsql-sql rs) "WITH c (\"Y\", \"Y_1\") AS (" 0) 0)
+                 (fx>= (string-find (sr/renderedsql-sql rs) ") SELECT \"Y_1\" FROM c" 0) 0)))
+           ((res/Err _) nil))
+         (match (sr/dw-render-query (sr/DialectPostgres) tabs
+                  (p/PlanWith "c" (pvec-empty) case-dup (p/PlanScan "c" (pvec-push (pvec-empty) 1) nil)))
+           ((res/Ok rs)
+            (and (fx>= (string-find (sr/renderedsql-sql rs) "WITH c (\"X\", x_1) AS (" 0) 0)
+                 (fx>= (string-find (sr/renderedsql-sql rs) ") SELECT x_1 FROM c" 0) 0)))
+           ((res/Err _) nil))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "c" (pvec-empty) s1
+                        (p/PlanWith "c" (pvec-empty) (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil)
+                                    (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil)))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "C" (pvec-empty) s1
+                        (p/PlanWith "c" (pvec-empty) (p/PlanScan "C" (pvec-push (pvec-empty) 0) nil)
+                                    (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil)))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "c" (pvec-empty) s1
+                        (p/PlanWith "C" (pvec-empty) (p/PlanScan "c" (pvec-push (pvec-empty) 0) nil)
+                                    (p/PlanScan "C" (pvec-push (pvec-empty) 0) nil)))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs
+                      (p/PlanWith "c1" (pvec-empty) s1
+                        (p/PlanWith "c2" (pvec-empty) (p/PlanScan "c1" (pvec-push (pvec-empty) 0) nil)
+                          (p/PlanWith "c2" (pvec-empty) (p/PlanScan "c2" (pvec-push (pvec-empty) 0) nil)
+                                      (p/PlanScan "c2" (pvec-push (pvec-empty) 0) nil)))))))))
+
+;; Verify reserved keyword quoting and fail-closed rejection of degenerate DDL/plan/agg/window/CTE inputs.
+(def sql-render-reserved-and-fail-closed-regress () -> bool
+  (let* ((sc1 (match (s/dw-make-schema "t1"
+                       (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil)
+                                                  (s/make-dwcoldef "b" (s/DwI64) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "t1 sc"))))
+         (tabs (map-put (make-map) "t1" (c/dw-table-from-stripes sc1 (pvec-empty))))
+         (s1 (p/PlanScan "t1" (s/dw-pvec-from-list (list 0 1)) nil))
+         (ddl-ok
+           (and (res/err-p (sr/dw-render-ddl (sr/DialectSqlite) (s/make-dwschema "e0" (pvec-empty) (pvec-empty) 0)))
+                (res/err-p (sr/dw-render-ddl (sr/DialectPostgres)
+                             (s/make-dwschema "d1" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwDec64 -1) nil)) (pvec-empty) 0)))
+                (res/err-p (sr/dw-render-ddl (sr/DialectPostgres)
+                             (s/make-dwschema "d2" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwDec64 19) nil)) (pvec-empty) 0)))
+                (res/ok-p (sr/dw-render-ddl (sr/DialectPostgres)
+                            (s/make-dwschema "d3" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwDec64 0) nil)) (pvec-empty) 0)))
+                (res/ok-p (sr/dw-render-ddl (sr/DialectPostgres)
+                            (s/make-dwschema "d4" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwDec64 18) nil)) (pvec-empty) 0)))
+                (res/err-p (sr/dw-render-ddl (sr/DialectPostgres)
+                             (s/make-dwschema "v0" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwFixedF32 0) nil)) (pvec-empty) 0)))
+                (res/err-p (sr/dw-render-ddl (sr/DialectPostgres)
+                             (s/make-dwschema "v1" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwFixedF32 -4) nil)) (pvec-empty) 0)))
+                (res/ok-p (sr/dw-render-ddl (sr/DialectPostgres)
+                            (s/make-dwschema "v2" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwFixedF32 1) nil)) (pvec-empty) 0)))))
+         (empty-plans-ok
+           (and (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanProject s1 (pvec-empty) (pvec-empty))))
+                (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanHashAgg s1 (pvec-empty) (pvec-empty))))
+                (res/ok-p (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanHashAgg s1 (pvec-push (pvec-empty) 0) (pvec-empty))))
+                (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanSort s1 (pvec-empty))))
+                (res/err-p (sr/dw-render-query (sr/DialectSqlite) tabs (p/PlanTopN s1 (pvec-empty) 5 0))))))
+    (and (dw-reserved-words-ok) ddl-ok empty-plans-ok
+         (dw-win-and-agg-guards-ok tabs s1) (dw-cte-guards-ok tabs s1))))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
@@ -1053,6 +1286,7 @@
            (sql-render-regress) (sql-render-security-regress)
            (sql-render-empty-and-chain-regress) (sql-render-cols-and-keep-schema-regress)
            (sql-render-cte-dedup-and-pins-regress)
+           (sql-render-reserved-and-fail-closed-regress)
            (cd-and-semi-hardening-regress)
            (exec-helper-smoke) (p2-multijoin-regress)
            (aql-wire-regress))
