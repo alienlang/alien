@@ -187,6 +187,13 @@
     ((not m2m) (car (car rtmps)))
     (t (xa-air-ra-parcopy-pick-rtmp rem p0 (cdr rtmps) m2m))))
 
+;; First pending copy of `rem` whose destination is an FP/SIMD register (`xmm*`/`ymm*`/`zmm*`), or nil.
+(def- xa-air-ra-parcopy-find-reg-pair (rem)
+  (cond
+    ((null rem) nil)
+    ((and (stringp (car (car rem))) (xa-air-ra-parcopy-fp-simd-p (car (car rem)))) (car rem))
+    (t (xa-air-ra-parcopy-find-reg-pair (cdr rem)))))
+
 ;; True when a copy of `copies` reads or writes location `loc`.
 (def- xa-air-ra-parcopy-touches-p (copies loc)
   (cond
@@ -196,9 +203,11 @@
 
 ;; Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
 ;; steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
-;; and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
-;; one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
-(def- xa-air-ra-parcopy-loop (rem cycle-tmp mem-tmp slot-cycle-tmp rtmps steps max-steps acc)
+;; and one exists, an FP/SIMD register destination when `pref-reg-p` holds and no register temp applies (x64 in-memory
+;; 16B/32B/64B temps `fp-tmp`/`simd-tmp`/`ymm-tmp`/`zmm-tmp`, avoiding 8B/16B slot writes followed by wider vector
+;; loads from uninitialized stack bytes), else the first pending copy's; its temp is a register of `rtmps`
+;; (xa-air-ra-parcopy-pick-rtmp) when one may, else `slot-cycle-tmp` or `cycle-tmp`.
+(def- xa-air-ra-parcopy-loop (rem cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p steps max-steps acc)
   (cond
     ((null rem) (reverse acc))
     ((fx>= steps max-steps) (list 'err "parcopy iteration cap exceeded"))
@@ -210,24 +219,29 @@
          (let* ((p (car ready))
                 (nrem (cdr ready)))
            (xa-air-ra-parcopy-loop
-             nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps (fx+ steps 1) max-steps
+             nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (fx+ steps 1) max-steps
              (xa-air-ra-parcopy-emit-mov (car p) (cdr p) mem-tmp acc)))
          (let* ((slot-p (if (null slot-cycle-tmp) nil (xa-air-ra-parcopy-find-slot-pair rem)))
-                (p0 (if (null slot-p) (car rem) slot-p))
-                (rt (xa-air-ra-parcopy-pick-rtmp rem p0 rtmps 'unknown))
+                (p0-init (if (not (null slot-p)) slot-p (car rem)))
+                (rt-init (xa-air-ra-parcopy-pick-rtmp rem p0-init rtmps 'unknown))
+                (reg-p (if (and pref-reg-p (null slot-p) (null rt-init))
+                         (xa-air-ra-parcopy-find-reg-pair rem)
+                         nil))
+                (p0 (if (not (null reg-p)) reg-p p0-init))
+                (rt (if (not (null reg-p)) (xa-air-ra-parcopy-pick-rtmp rem p0 rtmps 'unknown) rt-init))
                 (d0 (car p0))
                 (ctmp (cond ((not (null rt)) rt) ((not (null slot-p)) slot-cycle-tmp) (t cycle-tmp)))
                 (nrem (xa-air-ra-parcopy-rewrite-src rem d0 ctmp nil))
                 (acc1 (xa-air-ra-parcopy-emit-mov ctmp d0 mem-tmp acc)))
            (xa-air-ra-parcopy-loop
-             nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps (fx+ steps 1) max-steps acc1)))))))
+             nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (fx+ steps 1) max-steps acc1)))))))
 
 ;; Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-(def- xa-air-ra-parcopy-run-part (part cycle-tmp mem-tmp slot-cycle-tmp rtmps)
+(def- xa-air-ra-parcopy-run-part (part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p)
   (if (null part)
     nil
     (xa-air-ra-parcopy-loop
-      part cycle-tmp mem-tmp slot-cycle-tmp rtmps
+      part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p
       0 (fx* 4 (fx+ 1 (xa-list-len part))) nil)))
 
 ;; Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
@@ -274,7 +288,7 @@
                  (gpr-mem-tmp (if is-a64 "x17" tmp-reg))
                  (gpr-slot-tmp (if is-a64 nil (list 'scratch-slot)))
                  (gpr-rt (if is-a64 nil (list (cons tmp-reg nil))))
-                 (r-gpr (xa-air-ra-parcopy-run-part gpr-part tmp-reg gpr-mem-tmp gpr-slot-tmp gpr-rt)))
+                 (r-gpr (xa-air-ra-parcopy-run-part gpr-part tmp-reg gpr-mem-tmp gpr-slot-tmp gpr-rt nil)))
             (if (and (pairp r-gpr) (eq (car r-gpr) 'err))
               r-gpr
               (let* ((has-zmm (xa-air-ra-parcopy-has-pfx-p fp-simd-part "zmm"))
@@ -284,7 +298,7 @@
                      (fp-cycle-tmp (cond (has-zmm (list 'zmm-tmp)) (has-ymm (list 'ymm-tmp)) (has-simd (list 'simd-tmp)) (t (list 'fp-tmp))))
                      (fp-mem-tmp (cond (has-simd (list 'simd-tmp2)) (scal tmp-reg) (t (list 'fp-tmp2))))
                      (fp-rt (cond ((not scal) nil) ((null fpr) (list (cons tmp-reg nil))) (t (list (cons fpr t)))))
-                     (r-fp-simd (xa-air-ra-parcopy-run-part fp-simd-part fp-cycle-tmp fp-mem-tmp nil fp-rt)))
+                     (r-fp-simd (xa-air-ra-parcopy-run-part fp-simd-part fp-cycle-tmp fp-mem-tmp nil fp-rt (not is-a64))))
                 (if (and (pairp r-fp-simd) (eq (car r-fp-simd) 'err))
                   r-fp-simd
                   (xa-append-fast r-gpr r-fp-simd)))))))))))
