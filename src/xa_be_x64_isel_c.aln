@@ -1008,7 +1008,7 @@
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
            (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.div"))
        (xa-be-x64-emit-v-binop opstr d0-xloc args valtbl loc-map vmap fr data-map st))
-      ((equal opstr "v.sqrt") (xa-be-x64-emit-v-sqrt-mem d0-xloc (car args) loc-map vmap fr data-map st))
+      ((equal opstr "v.sqrt") (xa-be-x64-emit-v-sqrt-mem d0-xloc d0-ty (car args) loc-map vmap fr data-map st))
       ((equal opstr "v.sdot") (xa-be-x64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
       ((or (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow"))
        (xa-be-x64-emit-f16 ins d0-xloc loc-map vmap fr data-map st))
@@ -1443,7 +1443,7 @@
         ((82 83 85 86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131
           133 152 153 154 155 156 157 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181 184 185
           192 193 194 195 198 199 200 201 202 203 204 205 206 212 213 214 215 216 249 250 251 252 253 254 255 256
-          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304) 0)
+          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325) 0)
         (else -1)))))
 
 ;; Filter out `(18 r)` and `(19 r)` instructions whose register bit is set in `dead-mask`.

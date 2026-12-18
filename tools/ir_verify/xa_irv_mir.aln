@@ -415,8 +415,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 304) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..304: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 325) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..325: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -427,19 +427,19 @@
              ((fx= op 177)
               (cat fn-name "@" (str idx) ": forbidden rdgsbase: the GS base is the thread-context pointer"))
              (t (cat fn-name "@" (str idx) ": forbidden wrgsbase: the GS base is the thread-context pointer"))))
-          ((164 165 166 167 168 169 170 173 214 256 259 260 271 272 293 295 300)
+          ((164 165 166 167 168 169 170 173 214 256 259 260 271 272 293 295 300 308 314 319 320 323)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid SIMD reg-reg operand in op " (str op))))
           (263
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid reg-reg operand in op 263")))
-          ((171 291 292 294)
+          ((171 291 292 294 306 307 309)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins))
-                    (if (fx= op 292) (and (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
+                    (if (or (fx= op 292) (fx= op 307)) (and (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
                       (and (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))))
              nil (cat fn-name "@" (str idx) ": invalid SIMD mem operand in op " (str op))))
           ((215 216 217 218 219 220 221 222 223 224 225 226) (xav-check-fpx-inst ins fn-name idx op alen))
-          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304)
+          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
           ((40 42 44 187 120 246 247)
@@ -463,7 +463,7 @@
            (cond
              ((not (and (fx= alen 7) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
                         (xav-i32-ok-p (xav-i4 ins)) (fixnump (xav-i5 ins)) (fx>= (xav-i5 ins) 0) (fx<= (xav-i5 ins) 3)
-                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 4)))
+                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 5)))
               (cat fn-name "@" (str idx) ": invalid SIB vector move operand in op " (str op)))
              ((fx= (if (fx= op 211) (xav-i2 ins) (xav-i3 ins)) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
@@ -515,7 +515,7 @@
           ((152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 240 241 242)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid SSE/SHA-NI reg-reg operand in op " (str op))))
-          ((155 157 239 253 254 255 262 265 274 275)
+          ((155 157 239 253 254 255 262 265 274 275 305)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins))
                     (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 255))
              nil (cat fn-name "@" (str idx) ": invalid SSE/SSSE3 xxi imm8 operand in op " (str op))))
@@ -674,7 +674,7 @@
         (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p bopts)))))
 
 ;; True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`,
-;; `289`, `290`), F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`, `291..304`, `210`/`211` `kind=4`)
+;; `289`, `290`, `321..325`), F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`, `291..318`, `210`/`211` `kind=4|5`)
 ;; opcode requiring CPU feature guard proof.
 (def- xav-amir-has-fpx-op-p ((insts list)) -> bool
   (cond
@@ -683,8 +683,8 @@
        (or (fx= op 110) (fx= op 125) (fx= op 161) (fx= op 162) (fx= op 175) (fx= op 176)
            (fx= op 215) (fx= op 216) (fx= op 225) (fx= op 226) (fx= op 262) (fx= op 264) (fx= op 265)
            (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)
-           (and (fx>= op 291) (fx<= op 304))
-           (and (or (fx= op 210) (fx= op 211)) (equal (nth 6 (car insts)) 4)))) t)
+           (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 325))
+           (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 (car insts))) (fx>= (nth 6 (car insts)) 4)))) t)
     (t (xav-amir-has-fpx-op-p (cdr insts)))))
 
 ;; Read GPR `r`'s 3-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`, `3` `rt_has_sse41`, `4` `rt_has_avx512vl_dq`) from packed mask `rm`.
@@ -729,13 +729,13 @@
 
 ;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
 (def- xav-fpx-keep-flags-p ((op i64)) -> bool
-  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304) t) (else nil)))
+  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325) t) (else nil)))
 
 ;; True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
 (def- xav-fpx-keep-sm-p ((op i64)) -> bool
   (case op
     ((0 1 2 4 5 6 7 10 11 12 13 14 15 16 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 76 79 80
-      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304) t)
+      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325) t)
     (else nil)))
 
 ;; Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
@@ -862,17 +862,18 @@
          (let ((r (xav-amir-fpx-prop (fx+ i 1) st1 states rem)))
            (xav-amir-fpx-wl (cdr r) iv n l2i jt-idxs (car r))))))))
 
-;; Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278/289/290`), F16C (`225/226`),
-;; SSE4.1 (`262`), and AVX-512VL+DQ (`264/265/291..304`, `210/211 kind=4`) instruction is dominated by its flag guard.
+;; Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278/289/290/321..325`), F16C (`225/226`),
+;; SSE4.1 (`262`), and AVX-512VL+DQ (`264/265/291..318`, `210/211 kind=4|5`) instruction is dominated by its flag guard.
 (def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) (fn-name str)) -> (? str)
   (if (fx>= i n)
     nil
     (let* ((ins (at iv i)) (op (car ins))
            (need (cond ((or (fx= op 110) (fx= op 125) (fx= op 161) (fx= op 162) (fx= op 175) (fx= op 176)
-                            (fx= op 215) (fx= op 216) (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)) 1)
+                            (fx= op 215) (fx= op 216) (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)
+                            (and (fx>= op 321) (fx<= op 325))) 1)
                        ((or (fx= op 225) (fx= op 226)) 2) ((fx= op 262) 4)
-                       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 304))
-                            (and (or (fx= op 210) (fx= op 211)) (equal (nth 6 ins) 4))) 8)
+                       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318))
+                            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4))) 8)
                        (t 0))))
       (if (fx= need 0)
         (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
@@ -1385,7 +1386,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 304) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 325) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -2123,10 +2124,10 @@
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
       ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit/'adr;
       ;; an aligned 8-byte movsd store (96) fully overwrites a `'clob` dead spill slot with an XMM value (which never holds a call-clobbered GPR), clearing `'clob` to `t` (or `'adr` if `cd.k57`).
-      ((96 98 107 115 122 128 151 292)
+      ((96 98 107 115 122 128 151 292 307)
        (let* ((base (xav-i1 ins))
               (off (xav-i2 ins))
-              (width (case op (115 4) (96 8) ((98 151) 16) (292 64) (else 32)))
+              (width (case op (115 4) (96 8) ((98 151) 16) ((292 307) 64) (else 32)))
               (be (xav-fp-base-ea base rsp framed fpm)))
          (if (and framed (numberp be))
            (let ((roff (fx+ (fx+ be off) 8)))

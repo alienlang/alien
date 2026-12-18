@@ -1152,16 +1152,16 @@
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil
              (cat fn-name "@" (str idx) ": invalid reg-reg operand in op " (str op))))
-          ;; 2,14,38,81,95,97,106,111,114,121,126,127,134,135,291,294: (op dst base disp)
-          ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 261 291 294)
+          ;; 2,14,38,81,95,97,106,111,114,121,126,127,134,135,291,294,306,309: (op dst base disp)
+          ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 261 291 294 306 309)
            (if (and (fx= alen 4)
                     (xav-reg-ok-p (xav-i1 ins))
                     (xav-reg-ok-p (xav-i2 ins))
                     (xav-i32-ok-p (xav-i3 ins)))
              nil
              (cat fn-name "@" (str idx) ": invalid reg-mem operand/disp in op " (str op))))
-          ;; 3,39,72,73,74,96,98,107,115,122,128,136,292: (op base disp src)
-          ((3 39 72 73 74 96 98 107 115 122 128 136 292)
+          ;; 3,39,72,73,74,96,98,107,115,122,128,136,292,307: (op base disp src)
+          ((3 39 72 73 74 96 98 107 115 122 128 136 292 307)
            (if (and (fx= alen 4)
                     (xav-reg-ok-p (xav-i1 ins))
                     (xav-i32-ok-p (xav-i2 ins))
@@ -1340,8 +1340,8 @@
               (xav-reg-ok-p (nth 3 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
-    ;; 112: (112 xdst ysrc imm8)
-    (112
+    ;; 112/305: (op dst src imm8)
+    ((112 305)
      (if (and (fx= alen 4)
               (xav-reg-ok-p (nth 1 ins))
               (xav-reg-ok-p (nth 2 ins))
@@ -1349,7 +1349,7 @@
               (>= (nth 3 ins) 0)
               (<= (nth 3 ins) 255))
        nil
-       (cat fn-name "@" (str idx) ": invalid vextractf128 operand/imm8")))
+       (cat fn-name "@" (str idx) ": invalid vextract operand/imm8")))
     (else
      (cat fn-name "@" (str idx) ": unhandled opcode " (str op)))))
 
@@ -1393,7 +1393,7 @@
 ;; GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 (def- xav-inst-needs-ptr60-p ((ins list) (op i64)) -> bool
   (case op
-    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171 259 291 294) t)
+    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171 259 291 294 306 309) t)
     (31 (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4)) (pairp (cdr (cdr ins)))
              (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (<= imm 7))))))
     (70 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 0)))

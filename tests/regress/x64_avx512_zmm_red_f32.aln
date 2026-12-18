@@ -1,0 +1,354 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exhaustive 512-bit AVX-512 ZMM 8-wide f64 reductions and 16-wide f32 loop vectorizer regression suite:
+;; covers f64 sum/dot/norm2/min/max (builtins + Mode-A 8-acc/4-acc + Family-5 1..2-acc), f32 16-wide
+;; add/sub/mul/div/sqrt/min/max/fma/ReLU/clamp/dot/sum, disp8*64/disp8*4/disp32 (+11/+19/+75/-53),
+;; NaN/sNaN/-0.0/Inf/subnormals, and same-vector aliasing offsets -16..+16.
+
+;; Strict IEEE-754 f64 bit-equality helper (distinguishes -0.0 from +0.0).
+(def- bits-eq ((a f64) (b f64)) -> bool
+  (= (f64->bits a) (f64->bits b)))
+
+;; IEEE-754 arithmetic equality (matches any NaN against any NaN for cross-ISA 0/0 and sqrt(-1), exact bits otherwise).
+(def- arith-eq ((a f64) (b f64)) -> bool
+  (if (and (not (f64= a a)) (not (f64= b b))) t (bits-eq a b)))
+
+;; Fill deterministic f64 vector of length n with base + step*i.
+(def- fill-f64 ((i i64) (n i64) (base f64) (step f64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-f64 (fx+ i 1) n base step (f64-vec-set v i (f64+ base (f64* step (f64 i)))))))
+
+;; Fill deterministic f32 vector of length n with base + step*i.
+(def- fill-f32 ((i i64) (n i64) (base f64) (step f64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-f32 (fx+ i 1) n base step (f32-vec-set v i (f64+ base (f64* step (f64 i)))))))
+
+;; Build 11-element IEEE-754 f32 edge universe in a fresh f32-vec (incl. +qNaN, -qNaN, +sNaN, -Inf, -sub, -0.0, +0.0, +sub, +Inf).
+(def- f32-edges () -> f32-vec
+  (f32-vec-from-list
+    (list
+      (bits->f64 9221120237041090561)
+      (bits->f64 18444492273895866370)
+      (bits->f64 9218868437227405315)
+      (bits->f64 18442240474082181120)
+      -1.5
+      -1.0e-40
+      -0.0
+      0.0
+      1.0e-40
+      1.5
+      (bits->f64 9218868437227405312))))
+
+;; Populate paired f32 vectors (va . vb) covering all 11x11 = 121 ordered pairs plus 16 tail lanes (len 137).
+(def- build-f32-pairs ((e f32-vec) (k i64) (i i64) (n i64) (va !f32-vec) (vb !f32-vec)) -> (pair f32-vec f32-vec)
+  (if (fx>= i n) (cons va vb)
+    (let* ((m (fxmod i (fx* k k))) (ai (fx/ m k)) (bi (fxmod m k)))
+      (build-f32-pairs e k (fx+ i 1) n
+        (f32-vec-set va i (f32-vec-ref e ai))
+        (f32-vec-set vb i (f32-vec-ref e bi))))))
+
+;; Bitwise equality check across all lanes of two f32 vectors (NaN-tolerant when any-nan is true).
+(def- f32-vecs-eq ((a f32-vec) (b f32-vec) (i i64) (n i64) (any-nan bool)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((if any-nan (arith-eq (f32-vec-ref a i) (f32-vec-ref b i)) (bits-eq (f32-vec-ref a i) (f32-vec-ref b i)))
+     (f32-vecs-eq a b (fx+ i 1) n any-nan))
+    (t nil)))
+
+;; Bitwise equality check across all lanes of two f64 vectors.
+(def- f64-vecs-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((bits-eq (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vecs-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; User Mode-A 8-accumulator bit-exact f64 sum (step = 8 -> 8-wide ZMM on AVX-512, 2x YMM on AVX2, 4x XMM on SSE2/NEON).
+(def- f64-sum8-loop ((a f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+  (if (fx>= i lim)
+    (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+    (f64-sum8-loop a (fx+ i 8) lim
+      (f64+ s0 (f64-vec-ref a i)) (f64+ s1 (f64-vec-ref a (fx+ i 1)))
+      (f64+ s2 (f64-vec-ref a (fx+ i 2))) (f64+ s3 (f64-vec-ref a (fx+ i 3)))
+      (f64+ s4 (f64-vec-ref a (fx+ i 4))) (f64+ s5 (f64-vec-ref a (fx+ i 5)))
+      (f64+ s6 (f64-vec-ref a (fx+ i 6))) (f64+ s7 (f64-vec-ref a (fx+ i 7))))))
+
+;; User Mode-A 8-accumulator fused f64 dot (step = 8 -> 8-wide ZMM vfmadd231pd + vextractf64x4).
+(def- f64-dot8-fma ((a f64-vec) (b f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+  (if (fx>= i lim)
+    (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+    (f64-dot8-fma a b (fx+ i 8) lim
+      (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) s0)
+      (f64-fma (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)) s1)
+      (f64-fma (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2)) s2)
+      (f64-fma (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3)) s3)
+      (f64-fma (f64-vec-ref a (fx+ i 4)) (f64-vec-ref b (fx+ i 4)) s4)
+      (f64-fma (f64-vec-ref a (fx+ i 5)) (f64-vec-ref b (fx+ i 5)) s5)
+      (f64-fma (f64-vec-ref a (fx+ i 6)) (f64-vec-ref b (fx+ i 6)) s6)
+      (f64-fma (f64-vec-ref a (fx+ i 7)) (f64-vec-ref b (fx+ i 7)) s7))))
+
+;; User Mode-A 8-accumulator unfused f64 norm2 (step = 8 -> 8-wide ZMM vmulpd + vaddpd + vextractf64x4).
+(def- f64-norm2-8 ((a f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+  (if (fx>= i lim)
+    (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+    (let ((x0 (f64-vec-ref a i)) (x1 (f64-vec-ref a (fx+ i 1))) (x2 (f64-vec-ref a (fx+ i 2))) (x3 (f64-vec-ref a (fx+ i 3)))
+          (x4 (f64-vec-ref a (fx+ i 4))) (x5 (f64-vec-ref a (fx+ i 5))) (x6 (f64-vec-ref a (fx+ i 6))) (x7 (f64-vec-ref a (fx+ i 7))))
+      (f64-norm2-8 a (fx+ i 8) lim
+        (f64+ s0 (f64* x0 x0)) (f64+ s1 (f64* x1 x1)) (f64+ s2 (f64* x2 x2)) (f64+ s3 (f64* x3 x3))
+        (f64+ s4 (f64* x4 x4)) (f64+ s5 (f64* x5 x5)) (f64+ s6 (f64* x6 x6)) (f64+ s7 (f64* x7 x7))))))
+
+;; User Mode-A 4-accumulator fused f64 dot (step = 4 -> 4-wide YMM on AVX2, 2x XMM on SSE2/NEON).
+(def- f64-dot4-fma ((a f64-vec) (b f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+  (if (fx>= i lim)
+    (f64+ (f64+ s0 s1) (f64+ s2 s3))
+    (f64-dot4-fma a b (fx+ i 4) lim
+      (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) s0)
+      (f64-fma (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)) s1)
+      (f64-fma (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2)) s2)
+      (f64-fma (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3)) s3))))
+
+;; User Family-5 f64 min reduction (8-wide ZMM vminpd + vextractf64x4).
+(def- f64-min-loop ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (f64-vec-ref a i)))
+      (f64-min-loop a (fx+ i 1) n (if (f64< x acc) x acc)))))
+
+;; User Family-5 f64 max reduction (8-wide ZMM vmaxpd + vextractf64x4).
+(def- f64-max-loop ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (f64-vec-ref a i)))
+      (f64-max-loop a (fx+ i 1) n (if (f64> x acc) x acc)))))
+
+;; User Family-5 dual-accumulator f64 (min, max) reduction (8-wide ZMM vminpd + vmaxpd).
+(def- f64-minmax-loop ((a f64-vec) (i i64) (n i64) (mn f64) (mx f64)) -> (values f64 f64)
+  (if (fx>= i n) (values mn mx)
+    (let ((x (f64-vec-ref a i)))
+      (f64-minmax-loop a (fx+ i 1) n (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
+
+;; User Family-5 f32 min reduction (16-wide ZMM vminps + vextractf64x4).
+(def- f32-min-loop ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (f32-vec-ref a i)))
+      (f32-min-loop a (fx+ i 1) n (if (f64< x acc) x acc)))))
+
+;; User Family-5 f32 max reduction (16-wide ZMM vmaxps + vextractf64x4).
+(def- f32-max-loop ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (f32-vec-ref a i)))
+      (f32-max-loop a (fx+ i 1) n (if (f64> x acc) x acc)))))
+
+;; User 16-wide f32 elementwise add/sub/mul/div/sqrt/min/max/fma/ReLU/clamp loops.
+(def- f32-add-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f32-add-loop a b (f32-vec-set out i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) (fx+ i 1) n)))
+
+(def- f32-sub-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f32-sub-loop a b (f32-vec-set out i (f64- (f32-vec-ref a i) (f32-vec-ref b i))) (fx+ i 1) n)))
+
+(def- f32-mul-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f32-mul-loop a b (f32-vec-set out i (f64* (f32-vec-ref a i) (f32-vec-ref b i))) (fx+ i 1) n)))
+
+(def- f32-div-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f32-div-loop a b (f32-vec-set out i (f64/ (f32-vec-ref a i) (f32-vec-ref b i))) (fx+ i 1) n)))
+
+(def- f32-sqrt-loop ((a f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out (f32-sqrt-loop a (f32-vec-set out i (f64sqrt (f32-vec-ref a i))) (fx+ i 1) n)))
+
+(def- f32-binmin-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (f32-binmin-loop a b (f32-vec-set out i (if (f64< x y) x y)) (fx+ i 1) n))))
+
+(def- f32-binmax-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (f32-binmax-loop a b (f32-vec-set out i (if (f64> x y) x y)) (fx+ i 1) n))))
+
+(def- f32-saxpy-loop ((a f32-vec) (b f32-vec) (out !f32-vec) (alpha f64) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out
+    (f32-saxpy-loop a b (f32-vec-set out i (f32-fma alpha (f32-vec-ref a i) (f32-vec-ref b i))) alpha (fx+ i 1) n)))
+
+(def- f32-relu-loop ((a f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out
+    (let ((x (f32-vec-ref a i)))
+      (f32-relu-loop a (f32-vec-set out i (if (f64> x 0.0) x 0.0)) (fx+ i 1) n))))
+
+(def- f32-clamp-loop ((a f32-vec) (out !f32-vec) (lo f64) (hi f64) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) out
+    (let* ((x (f32-vec-ref a i)) (c0 (if (f64> x lo) x lo)) (c1 (if (f64< c0 hi) c0 hi)))
+      (f32-clamp-loop a (f32-vec-set out i c1) lo hi (fx+ i 1) n))))
+
+;; Shifted-index 2-store f32 SLP exercising EVEX disp32 (+11, +19, +75, -53) and negative offsets.
+(def- f32-disp-loop ((a f32-vec) (o1 !f32-vec) (o2 !f32-vec) (i i64) (n i64)) -> (pair f32-vec f32-vec)
+  (if (fx>= i n) (cons o1 o2)
+    (let ((r1 (f64+ (f32-vec-ref a (fx+ i 2)) (f32-vec-ref a (fx+ i 16))))
+          (r2 (f64- (f32-vec-ref a i) (f32-vec-ref a (fx- i 16)))))
+      (f32-disp-loop a (f32-vec-set o1 i r1) (f32-vec-set o2 i r2) (fx+ i 1) n))))
+
+;; Same-vector f32 aliasing kernel with runtime shift d in -16..+16 (exercises 64-byte 'noov guard).
+(def- f32-alias-shift ((v !f32-vec) (i i64) (end i64) (d i64)) -> f32-vec
+  (if (fx>= i end) v
+    (f32-alias-shift (f32-vec-set v i (f64+ (f32-vec-ref v (fx+ i d)) 1.0)) (fx+ i 1) end d)))
+
+;; Pure list-based scalar reference oracle for f32-alias-shift (cannot be loop-vectorized).
+(def- list-set-at ((xs (list f64)) (idx i64) (val f64)) -> (list f64)
+  (cond
+    ((null xs) nil)
+    ((fx= idx 0) (cons val (cdr xs)))
+    (t (cons (car xs) (list-set-at (cdr xs) (fx- idx 1) val)))))
+
+(def- f32-alias-list-ref ((xs (list f64)) (i i64) (end i64) (d i64)) -> (list f64)
+  (if (fx>= i end) xs
+    (let ((x (nth (fx+ i d) xs)))
+      (f32-alias-list-ref (list-set-at xs i (f64+ x 1.0)) (fx+ i 1) end d))))
+
+;; Compare an f32-vec against a list-of-f64 oracle bit-for-bit while accumulating a rolling hash.
+(def- f32-vec-vs-list ((v f32-vec) (xs (list f64)) (i i64) (n i64) (acc int)) -> (pair bool int)
+  (cond
+    ((fx>= i n) (cons t acc))
+    ((bits-eq (f32-vec-ref v i) (car xs))
+     (f32-vec-vs-list v (cdr xs) (fx+ i 1) n (mix-bits acc (f64->bits (f32-vec-ref v i)))))
+    (t (cons nil acc))))
+
+;; Populate a unique !f32-vec in place for same-vector aliasing checks.
+(def- fill-f32-uniq ((i i64) (n i64) (base f64) (step f64) (v !f32-vec)) -> !f32-vec
+  (if (fx>= i n) v
+    (fill-f32-uniq (fx+ i 1) n base step (f32-vec-set v i (f64+ base (f64* step (f64 i)))))))
+
+;; Build matching list-of-f64 initial state for the scalar aliasing oracle.
+(def- fill-list-lin ((i i64) (n i64) (base f64) (step f64)) -> (list f64)
+  (if (fx>= i n) nil (cons (f64+ base (f64* step (f64 i))) (fill-list-lin (fx+ i 1) n base step))))
+
+;; Mix 64-bit IEEE-754 bit pattern into deterministic 60-bit rolling hash.
+(def- mix-bits ((acc int) (b int)) -> int
+  (mod (+ (* acc 1315423911) b) 1152921504606846975))
+
+;; Test same-vector aliasing for every offset d in lo..hi (-16..+16) against pure list oracle and hash every lane.
+(def- test-f32-aliasing ((d i64) (hi i64) (acc int)) -> (pair bool int)
+  (if (fx> d hi) (cons t acc)
+    (let* ((got (f32-alias-shift (fill-f32-uniq 0 96 1.0 0.25 (f32-vec-make 96 0.0)) 16 80 d))
+           (exp (f32-alias-list-ref (fill-list-lin 0 96 1.0 0.25) 16 80 d))
+           (chk (f32-vec-vs-list got exp 0 96 acc)))
+      (if (car chk) (test-f32-aliasing (fx+ d 1) hi (cdr chk)) (cons nil (cdr chk))))))
+
+;; Test f64 runtime builtins + Mode-A 8-acc/4-acc + Family-5 min/max across lengths in ls.
+(def- test-f64-lengths ((ls (list i64))) -> (pair bool int)
+  (if (null ls) (cons t 0)
+    (let* ((n (car ls))
+           (a (fill-f64 0 n -3.25 0.375 (f64-vec-make n 0.0)))
+           (b (fill-f64 0 n 1.5 -0.125 (f64-vec-make n 0.0)))
+           (sm (f64-vec-sum a))
+           (dt (f64-vec-dot a b))
+           (ax (f64-vec-axpy 2.5 a b))
+           (ad (f64-vec-add a b))
+           (ml (f64-vec-mul a b))
+           (sc (f64-vec-scale a -0.5))
+           (lim8 (fx- n 7))
+           (lim4 (fx- n 3))
+           (s8 (f64-sum8-loop a 0 lim8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+           (d8 (f64-dot8-fma a b 0 lim8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+           (d8-neq (f64-dot8-fma a b 0 lim8 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+           (n8 (f64-norm2-8 a 0 lim8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+           (d4 (f64-dot4-fma a b 0 lim4 0.0 0.0 0.0 0.0))
+           (mn (f64-min-loop a 0 n 1.0e9))
+           (mx (f64-max-loop a 0 n -1.0e9))
+           (mm-pair (bind (mmn mmx) (f64-minmax-loop a 0 n 1.0e9 -1.0e9) (cons mmn mmx)))
+           (h0 (mix-bits (mix-bits (mix-bits (mix-bits (mix-bits (mix-bits (f64->bits sm) (f64->bits dt)) (f64->bits s8)) (f64->bits d8)) (f64->bits d8-neq)) (f64->bits n8)) (f64->bits d4)))
+           (h1 (mix-bits (mix-bits (mix-bits (mix-bits h0 (f64->bits mn)) (f64->bits mx)) (f64->bits (car mm-pair))) (f64->bits (cdr mm-pair))))
+           (h (if (fx> n 0)
+                (mix-bits (mix-bits (mix-bits (mix-bits h1 (f64->bits (f64-vec-ref ax (fx- n 1))))
+                                      (f64->bits (f64-vec-ref ad (fx- n 1))))
+                            (f64->bits (f64-vec-ref ml (fx- n 1))))
+                  (f64->bits (f64-vec-ref sc (fx- n 1))))
+                h1))
+           (ok (and (bits-eq mn (car mm-pair)) (bits-eq mx (cdr mm-pair))))
+           (rest (test-f64-lengths (cdr ls))))
+      (cons (and ok (car rest)) (mix-bits h (cdr rest))))))
+
+;; Test f32 16-wide builtins, maps, SLP, min/max reductions across lengths in ls.
+(def- test-f32-lengths ((ls (list i64))) -> (pair bool int)
+  (if (null ls) (cons t 0)
+    (let* ((n (car ls))
+           (a (fill-f32 0 n -4.0 0.25 (f32-vec-make n 0.0)))
+           (b (fill-f32 0 n 2.5 0.125 (f32-vec-make n 0.0)))
+           (p (fill-f32 0 n 0.5 0.25 (f32-vec-make n 0.0)))
+           (r-add (f32-add-loop a b (f32-vec-make n 0.0) 0 n))
+           (r-badd (f32-vec-add a b))
+           (r-sub (f32-sub-loop a b (f32-vec-make n 0.0) 0 n))
+           (r-mul (f32-mul-loop a b (f32-vec-make n 0.0) 0 n))
+           (r-div (f32-div-loop a p (f32-vec-make n 0.0) 0 n))
+           (r-sqt (f32-sqrt-loop p (f32-vec-make n 0.0) 0 n))
+           (r-bmn (f32-binmin-loop a b (f32-vec-make n 0.0) 0 n))
+           (r-bmx (f32-binmax-loop a b (f32-vec-make n 0.0) 0 n))
+           (r-sax (f32-saxpy-loop a b (f32-vec-make n 0.0) 1.5 0 n))
+           (r-rel (f32-relu-loop a (f32-vec-make n 0.0) 0 n))
+           (r-clm (f32-clamp-loop a (f32-vec-make n 0.0) -1.5 3.5 0 n))
+           (r-bsc (f32-vec-scale a -0.5))
+           (dt-at (f32-vec-dot a b))
+           (sm32 (f32-vec-sum a))
+           (mn (f32-min-loop a 0 n 1.0e9))
+           (mx (f32-max-loop a 0 n -1.0e9))
+           (ok (f32-vecs-eq r-add r-badd 0 n nil))
+           (h0 (mix-bits (mix-bits (mix-bits (f64->bits dt-at) (f64->bits sm32)) (f64->bits mn)) (f64->bits mx)))
+           (h (if (fx> n 0)
+                (let* ((k (fx- n 1))
+                       (h1 (mix-bits (mix-bits (mix-bits (mix-bits (mix-bits h0 (f64->bits (f32-vec-ref r-add k))) (f64->bits (f32-vec-ref r-sub k))) (f64->bits (f32-vec-ref r-mul k))) (f64->bits (f32-vec-ref r-div k))) (f64->bits (f32-vec-ref r-sqt k)))))
+                  (mix-bits (mix-bits (mix-bits (mix-bits (mix-bits (mix-bits h1 (f64->bits (f32-vec-ref r-bmn k))) (f64->bits (f32-vec-ref r-bmx k))) (f64->bits (f32-vec-ref r-sax k))) (f64->bits (f32-vec-ref r-rel k))) (f64->bits (f32-vec-ref r-clm k))) (f64->bits (f32-vec-ref r-bsc k))))
+                h0))
+           (rest (test-f32-lengths (cdr ls))))
+      (cons (and ok (car rest)) (mix-bits h (cdr rest))))))
+
+;; Hash non-NaN bit values of an f32 vector (canonicalizing NaN to constant sentinel for cross-ISA parity).
+(def- f32-hash ((v f32-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let* ((x (f32-vec-ref v i))
+           (b (if (f64= x x) (f64->bits x) 999999937)))
+      (f32-hash v (fx+ i 1) n (mix-bits acc b)))))
+
+;; Test IEEE-754 edge values (NaN/sNaN/-0.0/Inf/subnormals) across all 16-wide f32 ops and f64/f32 min/max signed-zero.
+(def- test-ieee-edges () -> (pair bool int)
+  (let* ((es (f32-edges))
+         (prs (build-f32-pairs es 11 0 137 (f32-vec-make 137 0.0) (f32-vec-make 137 0.0)))
+         (va (car prs)) (vb (cdr prs))
+         (h0 (f32-hash (f32-add-loop va vb (f32-vec-make 137 0.0) 0 137) 0 137 1))
+         (h1 (f32-hash (f32-sub-loop va vb (f32-vec-make 137 0.0) 0 137) 0 137 h0))
+         (h2 (f32-hash (f32-mul-loop va vb (f32-vec-make 137 0.0) 0 137) 0 137 h1))
+         (h3 (f32-hash (f32-div-loop va vb (f32-vec-make 137 0.0) 0 137) 0 137 h2))
+         (h4 (f32-hash (f32-sqrt-loop va (f32-vec-make 137 0.0) 0 137) 0 137 h3))
+         (r-bmn (f32-binmin-loop va vb (f32-vec-make 137 0.0) 0 137))
+         (r-bmx (f32-binmax-loop va vb (f32-vec-make 137 0.0) 0 137))
+         (h5 (f32-hash r-bmn 0 137 h4))
+         (h6 (f32-hash r-bmx 0 137 h5))
+         ;; Exact NaN/signed-zero payload checks on vminps/vmaxps: (1.5, +qNaN) -> exact +qNaN bits; (-0.0, +0.0) -> +0.0.
+         (np0 (f64->bits (f32-vec-ref r-bmn 99)))
+         (np1 (f64->bits (f32-vec-ref r-bmx 99)))
+         (sz0 (f64->bits (f32-vec-ref r-bmn 73)))
+         (sz1 (f64->bits (f32-vec-ref r-bmx 73)))
+         (h7 (f32-hash (f32-saxpy-loop va vb (f32-vec-make 137 0.0) 1.5 0 137) 0 137 h6))
+         (h8 (f32-hash (f32-relu-loop va (f32-vec-make 137 0.0) 0 137) 0 137 h7))
+         (h9 (f32-hash (f32-clamp-loop va (f32-vec-make 137 0.0) -1.0 1.0 0 137) 0 137 h8))
+         ;; Signed-zero (-0.0 vs +0.0) and NaN checks on f64 & f32 min/max reductions.
+         (z64 (f64-vec-set (f64-vec-make 32 0.0) 17 -0.0))
+         (z32 (f32-vec-set (f32-vec-make 40 0.0) 23 -0.0))
+         (m64 (f64-min-loop z64 0 32 0.0))
+         (m32 (f32-min-loop z32 0 40 0.0))
+         (nan64 (f64-min-loop (f64-vec-set (f64-vec-make 32 5.0) 9 (bits->f64 9221120237041090561)) 0 32 10.0))
+         (nan32 (f32-max-loop (f32-vec-set (f32-vec-make 40 -2.0) 19 (bits->f64 9221120237041090561)) 0 40 -10.0))
+         ;; Shifted-index EVEX disp32/disp8 test (+11, +19, +75, -53).
+         (da (fill-f32 0 96 -2.0 0.125 (f32-vec-make 96 0.0)))
+         (do (f32-disp-loop da (f32-vec-make 96 0.0) (f32-vec-make 96 0.0) 16 76))
+         (hd (f32-hash (cdr do) 16 76 (f32-hash (car do) 16 76 h9)))
+         (ok (and (bits-eq m64 0.0) (bits-eq m32 0.0) (bits-eq nan64 5.0) (bits-eq nan32 -2.0)
+                  (= np0 (f64->bits (f32-vec-ref es 0))) (= np1 (f64->bits (f32-vec-ref es 0)))
+                  (= sz0 0) (= sz1 0))))
+    (cons ok (mix-bits (mix-bits hd np0) np1))))
+
+;; Entrypoint returning deterministic verification tuple across all 7 modes.
+(def main ()
+  (let* ((ls '(0 1 2 3 4 7 8 9 15 16 17 31 32 33 63 64 65 97))
+         (r64 (test-f64-lengths ls))
+         (r32 (test-f32-lengths ls))
+         (re (test-ieee-edges))
+         (ra (test-f32-aliasing -16 16 1)))
+    (list
+      (list 'f64-ok (car r64) (cdr r64))
+      (list 'f32-ok (car r32) (cdr r32))
+      (list 'ieee-ok (car re) (cdr re))
+      (list 'alias-ok (car ra) (cdr ra)))))
