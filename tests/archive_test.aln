@@ -1122,6 +1122,49 @@
       (ck-err-ents "tar-unpack single-lookup !map rejects duplicate PAX path" "duplicate path"
         (arc/tar-unpack dup-pax-raw)))))
 
+;; Tests ZIP symmetric file/directory attribute conflict rejection and OS-code u-ftype scoping.
+(def- t-zip-attr-conflict ((tl Tally)) -> Tally
+  (let* ((conf-reg-dir (fxor (fxshl (fxor 32768 420) 16) 16))
+         (conf-dir-file (fxor (fxshl (fxor 16384 493) 16) 32))
+         (conf-dir-zero (fxshl (fxor 16384 493) 16))
+         (ok-dir-both (fxor (fxshl (fxor 16384 493) 16) 16))
+         (ok-reg-file (fxor (fxshl (fxor 32768 420) 16) 32))
+         (mk (lambda ((nm str) (vm i64) (ex i64)) -> str
+               (raw-zip-1-full nm nm vm 33 0 0 0 0 0 0 0 0 0 0 "" "" "" "" ex))))
+    (->> tl
+      (ck-err-ents "zip rejects DOS S_IFREG + dir attribute conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 20 conf-reg-dir)))
+      (ck-err-ents "zip rejects NTFS S_IFREG + dir attribute conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 2580 conf-reg-dir)))
+      (ck-err-ents "zip rejects VFAT S_IFREG + dir attribute conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 3604 conf-reg-dir)))
+      (ck-err-ents "zip rejects DOS S_IFDIR + DOS file attribute conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 20 conf-dir-file)))
+      (ck-err-ents "zip rejects NTFS S_IFDIR + DOS file attribute conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 2580 conf-dir-file)))
+      (ck-err-ents "zip rejects VFAT S_IFDIR + zero DOS dir bit conflict" "conflicting file and directory"
+        (arc/zip-unpack (funcall mk "conflict" 3604 conf-dir-zero)))
+      (ck-ok-ents "zip accepts valid DOS directory with S_IFDIR + DOS dir bit"
+        (list (arc/archive-dir-meta "d" 493 315532800)) (arc/zip-unpack (funcall mk "d/" 20 ok-dir-both)))
+      (ck-ok-ents "zip accepts valid NTFS directory with S_IFDIR + DOS dir bit"
+        (list (arc/archive-dir-meta "d" 493 315532800)) (arc/zip-unpack (funcall mk "d/" 2580 ok-dir-both)))
+      (ck-ok-ents "zip accepts clean DOS directory attribute"
+        (list (arc/archive-dir-meta "okdir" 493 315532800)) (arc/zip-unpack (funcall mk "okdir" 20 16)))
+      (ck-ok-ents "zip accepts DOS S_IFREG + DOS file attribute"
+        (list (arc/archive-file-meta "okfile" "" 420 315532800)) (arc/zip-unpack (funcall mk "okfile" 20 ok-reg-file)))
+      (ck-ok-ents "zip accepts Unix S_IFREG ignoring low DOS bits"
+        (list (arc/archive-file-meta "okfile" "" 420 315532800)) (arc/zip-unpack (funcall mk "okfile" 788 conf-reg-dir)))
+      (ck-ok-ents "zip accepts Unix S_IFDIR with trailing slash and zero low bits"
+        (list (arc/archive-dir-meta "udir" 493 315532800)) (arc/zip-unpack (funcall mk "udir/" 788 conf-dir-zero)))
+      (ck-ok-ents "zip accepts Unix S_IFDIR without trailing slash as dir"
+        (list (arc/archive-dir-meta "udir" 493 315532800)) (arc/zip-unpack (funcall mk "udir" 788 conf-dir-zero)))
+      (ck-ok-ents "zip accepts macOS S_IFDIR with trailing slash and zero low bits"
+        (list (arc/archive-dir-meta "mdir" 493 315532800)) (arc/zip-unpack (funcall mk "mdir/" 4884 conf-dir-zero)))
+      (ck-ok-ents "zip ignores S_IFDIR on non-Unix OS/2 without trailing slash"
+        (list (arc/archive-file-meta "os2f" "" 420 315532800)) (arc/zip-unpack (funcall mk "os2f" 1556 conf-dir-zero)))
+      (ck-ok-ents "zip ignores S_IFDIR on non-Unix MVS without trailing slash"
+        (list (arc/archive-file-meta "mvsf" "" 420 315532800)) (arc/zip-unpack (funcall mk "mvsf" 2836 conf-dir-zero))))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -1138,7 +1181,8 @@
                (t-zip-init-caps-hardening)
                (t-tar-stack-safety)
                (t-multi-entry-reuse-and-swar)
-               (t-tar-swar-boundaries))))
+               (t-tar-swar-boundaries)
+               (t-zip-attr-conflict))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "

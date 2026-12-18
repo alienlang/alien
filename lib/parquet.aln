@@ -201,7 +201,7 @@
   (def- fused-unpack-i64 ((s str) (q i64) (wd i64) (mask i64) (mx i64) (b i64) (dv i64-vec) (i i64) (stop i64)
                           (out !i64-vec)) -> !i64-vec
     (if (fx>= i stop) out
-      (let ((x (b/bits-at s q b wd mask)))
+      (let ((x (b/bits-at-in s q b wd mask)))
         (if (fx> x mx) (i64-vec-make 0 0)
           (fused-unpack-i64 s q wd mask mx (fx+ b wd) dv (fx+ i 1) stop (i64-vec-set out i (i64-vec-ref dv x)))))))
 
@@ -345,7 +345,7 @@
                    (if (fx= (len v) 0) v (fused-runs-i64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (i64-vec-make 0 0)
-                   (let ((v (b/little-n s q z)))
+                   (let ((v (b/little-n-in s q z)))
                      (if (or (fx> v mask) (fx> v mx)) (i64-vec-make 0 0)
                        (fused-runs-i64 s (fx+ q z) end wd mask mx dv dv4k
                                        (fill-i64-run out i (fx+ i take) dv v) (fx+ i take) stop)))))))))))
@@ -370,7 +370,7 @@
   (def- fused-unpack-f64 ((s str) (q i64) (wd i64) (mask i64) (mx i64) (b i64) (dv f64-vec) (i i64) (stop i64)
                           (out !f64-vec)) -> !f64-vec
     (if (fx>= i stop) out
-      (let ((x (b/bits-at s q b wd mask)))
+      (let ((x (b/bits-at-in s q b wd mask)))
         (if (fx> x mx) (f64-vec-make 0 0.0)
           (fused-unpack-f64 s q wd mask mx (fx+ b wd) dv (fx+ i 1) stop (put out i (f64-vec-ref dv x)))))))
 
@@ -503,7 +503,7 @@
                    (if (fx= (len v) 0) v (fused-runs-f64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (f64-vec-make 0 0.0)
-                   (let ((v (b/little-n s q z)))
+                   (let ((v (b/little-n-in s q z)))
                      (if (or (fx> v mask) (fx> v mx)) (f64-vec-make 0 0.0)
                        (fused-runs-f64 s (fx+ q z) end wd mask mx dv dv4k
                                        (fill-f64-run out i (fx+ i take) (f64-vec-ref dv v)) (fx+ i take) stop)))))))))))
@@ -771,13 +771,31 @@
   (def- find-leaf ((ls (vec m/Leaf)) (path (list str)) (i i64)) -> i64
     (cond ((fx= i (len ls)) -1) ((equal (m/leaf-path (at ls i)) path) i) (t (find-leaf ls path (fx+ i 1)))))
 
-  ;; Marks projected leaves in place in affine want, rejecting unknown or duplicate paths.
-  (def- projection ((ls (vec m/Leaf)) (xs (list (list str))) (want (!vec bool))) -> (r/Result (vec bool) str)
+  ;; Builds a path-to-leaf-index map for O(C + K) wide-schema projection.
+  (def- index-leaves ((ls (vec m/Leaf)) (i i64) (n i64) (acc (!map (list str) i64))) -> (map (list str) i64)
+    (if (fx>= i n) acc (index-leaves ls (fx+ i 1) n (put acc (m/leaf-path (at ls i)) i))))
+
+  ;; Marks projected leaves using a pre-indexed map in O(K) time, rejecting unknown or duplicate paths.
+  (def- projection-map ((idx (map (list str) i64)) (xs (list (list str))) (want (!vec bool))) -> (r/Result (vec bool) str)
+    (if (null xs)
+      (let (((done (vec bool)) want)) (r/Ok done))
+      (let ((i (get-or idx (car xs) -1)))
+        (if (or (fx< i 0) (vec-ref want i)) (r/Err "parquet: unknown or duplicate column path")
+          (projection-map idx (cdr xs) (vec-set want i t))))))
+
+  ;; Linear-scan projection for tiny schemas (<= 16 leaves) or single-column lookups.
+  (def- projection-scan ((ls (vec m/Leaf)) (xs (list (list str))) (want (!vec bool))) -> (r/Result (vec bool) str)
     (if (null xs)
       (let (((done (vec bool)) want)) (r/Ok done))
       (let ((i (find-leaf ls (car xs) 0)))
         (if (or (fx< i 0) (vec-ref want i)) (r/Err "parquet: unknown or duplicate column path")
-          (projection ls (cdr xs) (vec-set want i t))))))
+          (projection-scan ls (cdr xs) (vec-set want i t))))))
+
+  ;; Marks projected leaves in place in affine want, rejecting unknown or duplicate paths in O(C + K) time.
+  (def- projection ((ls (vec m/Leaf)) (xs (list (list str))) (want (!vec bool))) -> (r/Result (vec bool) str)
+    (if (and (fx> (len ls) 16) (pairp xs) (pairp (cdr xs)))
+      (projection-map (index-leaves ls 0 (len ls) (make-map)) xs want)
+      (projection-scan ls xs want)))
 
   ;; Builds the default selector once so each row group is visited exactly once.
   (def- all-groups ((i i64) (out (list i64))) -> (list i64)
