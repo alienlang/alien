@@ -507,6 +507,246 @@
       (fx= (nth 1 c2) 0)
       (nth 4 c2) f1)))
 
+;; Verify W3a-8T 8-worker shard sizing (0 drops under 16 MiB), W7b inline-384B + 16KiB overflow scratch for
+;; simultaneous open spans (0 OOM drops), and S14-2 rt_otel_ack_export_op decrement-before-alloc under GC64K.
+(def- test-w4-perf-regress ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src8
+           (cat
+             "(def emit-k ((i i64) (k i64)) -> i64 !trace\n"
+             "  (if (fx>= i k) 0 (progn (with-span \"w3.8t\" (list (otel-kv-i64 \"seq\" i)) nil) (emit-k (fx+ i 1) k))))\n"
+             "(def prod8 ((parent any) (k i64)) -> i64 (!trace !actors)\n"
+             "  (send parent 'r) (let ((_g (recv))) (emit-k 0 k) (send parent 'd) 0))\n"
+             "(def spawn-p8 ((n i64) (me any) (k i64) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx<= n 0) acc (spawn-p8 (fx- n 1) me k (cons (spawn prod8 (list me k)) acc))))\n"
+             "(def wait-n ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wait-n (fx- n 1)))))\n"
+             "(def bcast ((ps (list any))) -> i64 !actors\n"
+             "  (if (null ps) 0 (progn (send (car ps) 'go) (bcast (cdr ps)))))\n"
+             "(def drain-all ((cap any) (acc i64)) -> i64 (!trace !io)\n"
+             "  (let ((n (len (cdr (otel-ring-drain cap 128)))))\n"
+             "    (if (fx= n 0) acc (drain-all cap (fx+ acc n)))))\n"
+             "(def scan-big-vec ((v any) (i i64) (n i64)) -> bool\n"
+             "  (if (fx>= i n) nil\n"
+             "    (let* ((s (at v i)) (dl (bytes-u32-at s 72)))\n"
+             "      (if (and (fx>= dl 610) (fx>= (string-find s \"big\" 0) 80) (fx>= (string-find s \"abcdefghijabcdefghij\" 0) 80))\n"
+             "        t (scan-big-vec v (fx+ i 1) n)))))\n"
+             "(def drain-all-big ((cap any) (acc i64) (found bool)) -> (pair i64 bool) (!trace !io)\n"
+             "  (let* ((v (cdr (otel-ring-drain cap 128))) (n (len v)))\n"
+             "    (if (fx= n 0) (cons acc found)\n"
+             "      (drain-all-big cap (fx+ acc n) (or found (scan-big-vec v 0 n))))))\n"
+             "(def mk-str ((n i64) (acc str)) -> str (if (fx<= n 0) acc (mk-str (fx- n 1) (cat acc \"abcdefghij\"))))\n"
+             "(def open-child ((parent any) (big bool)) -> i64 (!trace !actors)\n"
+             "  (let ((ok (with-span \"w7b.reg\" (if big (list (otel-kv-str \"big\" (mk-str 60 \"\"))) nil)\n"
+             "              (send parent 'r) (let ((_w (recv))) 1))))\n"
+             "    (send parent ok) 0))\n"
+             "(def spawn-open ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx>= i n) acc (spawn-open (fx+ i 1) n me (cons (spawn open-child (list me (fx= i 0))) acc))))\n"
+             "(def main () -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 65536 16777216)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+             "         (me (self))\n"
+             "         ;; 1) 8 concurrent producers x 2048 spans = 16,384 spans inside 16 MiB budget -> 0 drops\n"
+             "         (ps (spawn-p8 8 me 2048 nil)) (_r1 (wait-n 8)) (_b1 (bcast ps)) (_w1 (wait-n 8))\n"
+             "         (dr1 (drain-all cap 0))\n"
+             "         ;; 2) 2,000 simultaneous open recording spans (inline 384B + 16KiB overflow growth) -> 0 OOM drops\n"
+             "         (os (spawn-open 0 2000 me nil)) (_r2 (wait-n 2000)) (_b2 (bcast os)) (_w2 (wait-n 2000))\n"
+             "         ;; 3) S14-2 ack-export-op decrement-before-alloc + bad-arg guard + clean shutdown-op\n"
+             "         (_bs (otel-provider-begin-shutdown cap))\n"
+             "         (ack-res (otel-with-sync-op (tok cap)\n"
+             "                    (let* ((d1 (otel-ring-drain-op tok 128)) (v1 (cdr d1)) (n1 (len v1))\n"
+             "                           (bad1 (otel-ack-export-op tok (fx+ n1 1)))\n"
+             "                           (bad2 (otel-ack-export-op tok -1))\n"
+             "                           (ok1 (otel-ack-export-op tok n1))\n"
+             "                           (d2 (otel-ring-drain-op tok 128)) (v2 (cdr d2)) (n2 (len v2))\n"
+             "                           (ok2 (otel-ack-export-op tok n2))\n"
+             "                           (fb (or (scan-big-vec v1 0 n1) (scan-big-vec v2 0 n2))))\n"
+             "                      (cons (and (car d1) (fx= n1 128) (not (car bad1)) (not (car bad2)) (car ok1) (car d2) (fx= n2 128) (car ok2)) fb))))\n"
+             "         (dr2p (drain-all-big cap 256 (cdr ack-res)))\n"
+             "         (dr2 (car dr2p)) (big-ok (cdr dr2p))\n"
+             "         (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= dr1 16384) (fx= dr2 2000) big-ok (fx= (at st 1) 0) (fx= (at st 2) 0) (fx= (at st 3) 0)\n"
+             "             (fx= (at st 6) 0) (car ack-res) (car fs)) 0 1)))\n"))
+         (c1 (compile-bin dir "w4_perf_reg" src8 '("--acr" "-O2")))
+         (r1 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=9" (car c1) "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (r2 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=9" (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (f1 (check "wave4-8worker-shard-sizing-w7b-inline-scratch-s14-ack"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
+               (cat (nth 4 c1) (nth 3 r1)) fails)))
+    (check "wave4-8worker-and-s14-ack-GC64K"
+      (and (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
+      (nth 3 r2) f1)))
+
+;; Verify adversarial-audit regressions: (a) GC64K dynamic symbol sweep causes 0 forged attrs, (b) 24-worker ACR
+;; rt_otel_drain_core wide-mode scan (>16 shards, 0 drops), (c) nested single-i64-attr across 14838B scratch cap drops cleanly while
+;; keeping status_msg room, (d) full-ring with-span exports when consumer drains during body, (e) AArch64 vDSO clock.
+(def- test-w4-audit-regress ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src-gc
+           (cat
+             "(def churn-syms ((i i64) (n i64)) -> i64\n"
+             "  (if (fx>= i n) 0 (let ((_s (sym (cat \"gc-churn-sym-\" (str i))))) (churn-syms (fx+ i 1) n))))\n"
+             "(def test-bogus ((cap any) (i i64) (n i64) (hits i64)) -> i64 (!trace !io)\n"
+             "  (if (fx>= i n) hits\n"
+             "    (let* ((bs (sym (cat \"bogus-kv-\" (str i))))\n"
+             "           (_ (with-span \"g.chk\" (list (list bs \"k\" 99)) nil))\n"
+             "           (v (cdr (otel-ring-drain cap 8)))\n"
+             "           (dl (if (fx> (len v) 0) (bytes-u32-at (at v 0) 72) 1)))\n"
+             "      (test-bogus cap (fx+ i 1) n (if (fx> dl 0) (fx+ hits 1) hits)))))\n"
+             "(def mk-pad ((n i64) (acc str)) -> str (if (fx<= n 0) acc (mk-pad (fx- n 1) (cat acc \"0123456789abcdef\"))))\n"
+             "(def fill-ring ((i i64) (n i64)) -> i64 !trace\n"
+             "  (if (fx>= i n) 0 (progn (with-span \"f\" nil nil) (fill-ring (fx+ i 1) n))))\n"
+             "(def main () -> i64 (!trace !io)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 256 2097152)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+             "         ;; (a) dynamic otel-kv-i64 symbol + GC64K weak-sweep churn -> 0 forged attrs\n"
+             "         (_a0 (with-span \"g.init\" (list (list (sym (cat \"otel-kv-\" \"i64\")) \"ok\" 1)) nil))\n"
+             "         (_d0 (otel-ring-drain cap 8))\n"
+             "         (_ch (churn-syms 0 3000))\n"
+             "         (forged (test-bogus cap 0 200 0))\n"
+             "         ;; (c) nested single-i64-attr crossing 14838B watermark -> dropped_attrs=1, status_msg fits\n"
+             "         (pad3680 (mk-pad 230 \"\"))\n"
+             "         (_c0 (with-span \"c.out\" (list (otel-kv-str \"a\" pad3680) (otel-kv-str \"b\" pad3680)\n"
+             "                                       (otel-kv-str \"c\" pad3680) (otel-kv-str \"d\" pad3680)\n"
+             "                                       (otel-kv-str \"e\" \"0123456789012345678901234567890123456789\"))\n"
+             "                (with-span \"c.in\" (list (otel-kv-i64 \"over\" 7)) (otel-span-set-status 2 \"kept\"))))\n"
+             "         (cv (cdr (otel-ring-drain cap 8)))\n"
+             "         (cin (if (fx>= (len cv) 1) (at cv 0) \"\"))\n"
+             "         (c-ok (and (fx= (len cv) 2) (fx= (bytes-u16-at cin 56) 1) (fx>= (string-find cin \"kept\" 0) 80)))\n"
+             "         ;; (d) full ring (64 slots) + drain during with-span body -> span exports with attr\n"
+             "         (_fr (fill-ring 0 64))\n"
+             "         (_d1 (with-span \"full.ok\" (list (otel-kv-i64 \"v\" 42)) (otel-ring-drain cap 64)))\n"
+             "         (dv (cdr (otel-ring-drain cap 8)))\n"
+             "         (d-ok (and (fx= (len dv) 1) (fx>= (string-find (at dv 0) \"full.ok\" 0) 80) (fx> (bytes-u32-at (at dv 0) 72) 0)))\n"
+             "         (_bs (otel-provider-begin-shutdown cap)) (_fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= forged 0) c-ok d-ok) 0 1)))\n"))
+         (c1 (compile-bin dir "w4_audit_gc" src-gc '("-O2")))
+         (r1 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list (car c1) "--gc-size" "65536" "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (f1 (check "wave4-audit-gc64k-sym-14838cap-fullring-drain"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
+               (cat (nth 4 c1) (nth 3 r1)) fails))
+         (src-w24
+           (cat
+             "(def emit-w ((i i64) (k i64)) -> i64 !trace\n"
+             "  (if (fx>= i k) 0 (progn (with-span \"w24\" (list (otel-kv-i64 \"i\" i)) nil) (emit-w (fx+ i 1) k))))\n"
+             "(def p24 ((parent any) (k i64)) -> i64 (!trace !actors)\n"
+             "  (send parent 'r) (let ((_g (recv))) (emit-w 0 k) (send parent 'd) 0))\n"
+             "(def sp24 ((n i64) (me any) (k i64) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx<= n 0) acc (sp24 (fx- n 1) me k (cons (spawn p24 (list me k)) acc))))\n"
+             "(def wn ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wn (fx- n 1)))))\n"
+             "(def bc ((ps (list any))) -> i64 !actors (if (null ps) 0 (progn (send (car ps) 'go) (bc (cdr ps)))))\n"
+             "(def da ((cap any) (acc i64)) -> i64 (!trace !io)\n"
+             "  (let ((n (len (cdr (otel-ring-drain cap 128))))) (if (fx= n 0) acc (da cap (fx+ acc n)))))\n"
+             "(def main () -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 131072 67108864)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+             "         (ps (sp24 24 me 256 nil)) (_r (wn 24)) (_b (bc ps)) (_w (wn 24))\n"
+             "         (dr (da cap 0)) (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (_bs (otel-provider-begin-shutdown cap)) (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= dr 6144) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
+         (c2 (compile-bin dir "w4_audit_24w" src-w24 '("--acr" "-O2")))
+         (r2 (if (fx= (nth 1 c2) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c2) "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (f2 (check "wave4-audit-24worker-drain-wide-0drops"
+               (and (fx= (nth 1 c2) 0) (fx= (nth 0 r2) 0) (exact-out-p (nth 1 r2) "0"))
+               (cat (nth 4 c2) (nth 3 r2)) f1))
+         (c3 (compile-bin dir "w4_audit_a64" src-gc '("--target" "aarch64-linux" "-O2")))
+         (eb3 (if (fx= (nth 1 c3) 0) (read-file (car c3)) ""))
+         (f3 (check "wave4-audit-a64-vdso-clk-dispatch"
+               (and (fx= (nth 1 c3) 0) (fx>= (string-find eb3 "__kernel_clock_gettime" 0) 0))
+               (nth 4 c3) f2))
+         (qpath (which-path "qemu-aarch64")))
+    (if (not (equal qpath ""))
+      (let ((rq (if (fx= (nth 1 c3) 0)
+                  (run-cmd (list qpath (car c3) "--gc-size" "65536" "--call" "main" "--args" "()"))
+                  '(-1 "" "" ""))))
+        (check "wave4-audit-a64-qemu-gc64k-e2e"
+          (and (fx= (nth 0 rq) 0) (exact-out-p (nth 1 rq) "0"))
+          (nth 3 rq) f3))
+      (progn (print "[SKIP] wave4-audit-a64-qemu-gc64k-e2e: qemu-aarch64 not found") f3))))
+
+;; Verify cross-worker ACR graceful shutdown (spans admitted while ACTIVE may resume and finish on fresh
+;; unsharded workers while DRAINING with 0 drops and COMPLETE shutdown) plus concurrent producer-vs-drainer
+;; streaming across narrow (4W) and wide (24W) modes (0 lost wakes, 0 drops).
+(def- test-w4-r2-drain-shutdown ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src-shut
+           (cat
+             "(def span-wait ((parent any) (idx i64)) -> i64 (!trace !actors)\n"
+             "  (with-span \"shut.x\" (list (otel-kv-i64 \"id\" idx)) (send parent 'r) (let ((_w (recv))) 0))\n"
+             "  (send parent 'd) 0)\n"
+             "(def sp-shut ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+             "  (if (fx>= i n) acc (sp-shut (fx+ i 1) n me (cons (spawn span-wait (list me i)) acc))))\n"
+             "(def waker ((ps (list any)) (done-to any)) -> i64 !actors\n"
+             "  (if (null ps) (progn (send done-to 'woken) 0) (progn (send (car ps) 'go) (waker (cdr ps) done-to))))\n"
+             "(def wn ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wn (fx- n 1)))))\n"
+             "(def da ((cap any) (acc i64)) -> i64 (!trace !io)\n"
+             "  (let ((n (len (cdr (otel-ring-drain cap 128))))) (if (fx= n 0) acc (da cap (fx+ acc n)))))\n"
+             "(def main () -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 131072 67108864)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+             "         (ps (sp-shut 0 128 me nil)) (_r (wn 128))\n"
+             "         (_bs (otel-provider-begin-shutdown cap))\n"
+             "         (_wk (spawn waker (list ps me))) (_w1 (recv)) (_w2 (wn 128))\n"
+             "         (dr (da cap 0)) (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= dr 128) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
+         (c1 (compile-bin dir "w4_r2_shut" src-shut '("--acr" "-O2")))
+         (r4 (if (fx= (nth 1 c1) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car c1) "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (r24 (if (fx= (nth 1 c1) 0)
+                (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c1) "--call" "main" "--args" "()"))
+                '(-1 "" "" "")))
+         (f1 (check "wave4-r2-cross-worker-graceful-shutdown-4w-24w"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r4) 0) (exact-out-p (nth 1 r4) "0")
+                    (fx= (nth 0 r24) 0) (exact-out-p (nth 1 r24) "0"))
+               (cat (nth 4 c1) " r4=" (nth 3 r4) " r24=" (nth 3 r24)) fails))
+         (src-conc
+           (cat
+             "(def emit-c ((i i64) (k i64)) -> i64 !trace\n"
+             "  (if (fx>= i k) 0 (progn (with-span \"conc.w\" (list (otel-kv-i64 \"i\" i)) nil) (emit-c (fx+ i 1) k))))\n"
+             "(def pc ((parent any) (k i64)) -> i64 (!trace !actors) (emit-c 0 k) (send parent 'd) 0)\n"
+             "(def spc ((n i64) (me any) (k i64)) -> i64 (!trace !actors)\n"
+             "  (if (fx<= n 0) 0 (progn (spawn pc (list me k)) (spc (fx- n 1) me k))))\n"
+             "(def drain-until ((cap any) (rem i64) (acc i64)) -> i64 (!trace !io !actors)\n"
+             "  (let* ((m (recv-timeout 0)) (rem2 (if (null m) rem (fx- rem 1)))\n"
+             "         (n (len (cdr (otel-ring-drain cap 128)))) (acc2 (fx+ acc n)))\n"
+             "    (if (and (fx<= rem2 0) (fx= n 0)) acc2 (drain-until cap rem2 acc2))))\n"
+             "(def main () -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 131072 67108864)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+             "         (_sp (spc 32 me 128))\n"
+             "         (dr (drain-until cap 32 0))\n"
+             "         (st (cdr (otel-stats-snapshot cap)))\n"
+             "         (_bs (otel-provider-begin-shutdown cap)) (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= dr 4096) (fx= (at st 1) 0) (fx= (at st 2) 0) (car fs)) 0 1)))\n"))
+         (c2 (compile-bin dir "w4_r2_conc" src-conc '("--acr" "-O2")))
+         (rc4 (if (fx= (nth 1 c2) 0)
+                (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car c2) "--call" "main" "--args" "()"))
+                '(-1 "" "" "")))
+         (rc24 (if (fx= (nth 1 c2) 0)
+                 (run-cmd (list "env" "ALIEN_ACR_WORKERS=24" (car c2) "--call" "main" "--args" "()"))
+                 '(-1 "" "" ""))))
+    (check "wave4-r2-concurrent-drain-narrow-4w-and-wide-24w"
+      (and (fx= (nth 1 c2) 0) (fx= (nth 0 rc4) 0) (exact-out-p (nth 1 rc4) "0")
+           (fx= (nth 0 rc24) 0) (exact-out-p (nth 1 rc24) "0"))
+      (cat (nth 4 c2) " rc4=" (nth 3 rc4) " rc24=" (nth 3 rc24)) f1)))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -516,7 +756,10 @@
          (f3 (test-locked-xchg-disasm dir f2))
          (f4 (test-wasm32-recovery dir f3))
          (f5 (test-sandbox-gate dir f4))
+         (f6 (test-w4-perf-regress dir f5))
+         (f7 (test-w4-audit-regress dir f6))
+         (f8 (test-w4-r2-drain-shutdown dir f7))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f5 0)
+    (if (fx= f8 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f5) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f8) " ===")) (error "otel_wave2_runtime_test failed")))))
