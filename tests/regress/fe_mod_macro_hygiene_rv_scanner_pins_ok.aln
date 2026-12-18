@@ -1,0 +1,697 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Per-form return-val scanner pins, macro/import shadowing opaque pins, and macro-body rvfl precision pins.
+
+;; Shared external modules for imported function/macro, identity, and shadowing probes.
+(module sp_ext_q
+  (export qbail qmac qid)
+  (def qbail (v) (if (pairp v) (return-val v) 0))
+  (defmacro qmac (x) `(return-val ,x))
+  (def id-inner (x) x)
+  (def qid (x) (id-inner x)))
+
+(module sp_ext_shad_mac
+  (export first car)
+  (defmacro first (x) `(return-val ,x))
+  (defmacro car (x) `(return-val ,x)))
+
+(module sp_ext_shad_fn
+  (export first equal not)
+  (def first (v) (if (pairp v) (return-val v) 0))
+  (def equal (a b) (if (pairp b) (return-val b) a))
+  (def not (v) (if (pairp v) (return-val v) 0)))
+
+;; ---- A. has-rv-p per-form capture pins ----
+
+;; A1. has-rv-p cond arm.
+(module sp_rv_cond
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (cond ((pairp v) (return-val v)) (t 0)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A2. has-rv-p case scrutinee arm.
+(module sp_rv_case_sc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (case (if (pairp v) (return-val v) 0) ((0) 0) (else 1)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A3. has-rv-p case body arm.
+(module sp_rv_case_bd
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (case (pairp v) ((t) (return-val v)) (else 0)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A4. has-rv-p let body arm.
+(module sp_rv_let
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (let ((p (pairp v))) (if p (return-val v) 0)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A5. has-rv-p if-some arm.
+(module sp_rv_ifsome
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if-some (x v) (return-val x) 0))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A6. has-rv-p bind producer arm.
+(module sp_rv_bind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (bind (a b) (values (if (pairp v) (return-val v) 0) 1) (+ a b)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A7. has-rv-p if-match record :opt default arm.
+(module sp_rv_ifm_dflt
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v mp)
+    (if-match (record (:k :opt x (if (pairp v) (return-val v) 0))) mp x 0))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper) (map)))) (+ chk 1)))))
+
+;; A8. has-rv-p match scrutinee arm.
+(module sp_rv_match_sc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (match (if (pairp v) (return-val v) 0) (0 0) (_ 1)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A9. has-rv-p ->> init arm.
+(module sp_rv_thr_init
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (->> (if (pairp v) (return-val v) 0) (+ 1)))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A10. has-rv-p IIFE (non-symbol head) arm.
+(module sp_rv_iife
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) ((lambda (x) (if (pairp x) (return-val x) 0)) v))
+  (defmacro m () (catch-return (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+;; A11. push-thread-rv scanning past a safe symbol step to an opaque symbol step.
+(module sp_rv_thr_past_safe
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def wrap (v) (->> (list v) car q/qbail))
+  (defmacro m () (catch-return (let ((chk (wrap (list 'helper)))) (+ chk 1)))))
+
+;; ---- B. collect-refs, fnval, ind, pattern-default, seed, and thread-walker capture pins ----
+
+;; B1. collect-refs case scrutinee arm.
+(module sp_cref_case_sc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap (v) (case (bail v) ((0) 0) (else 1)))
+  (defmacro m () (catch-return (let ((chk (wrap (list 'helper)))) (+ chk 1)))))
+
+;; B2. fnval ->> init arm.
+(module sp_fnval_thr_init
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (my-app (->> (lambda (y) (if (pairp y) (return-val y) 0)) (list) car) (list 'helper))))
+        (+ chk 1)))))
+
+;; B3. fnval bind producer arm.
+(module sp_fnval_bind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (bind (f _) (values (lambda (y) (if (pairp y) (return-val y) 0)) 0)
+        (let ((chk (my-app f (list 'helper)))) (+ chk 1))))))
+
+;; B4. fnval match scrutinee arm.
+(module sp_fnval_match_sc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (match (lambda (y) (if (pairp y) (return-val y) 0))
+        (f (let ((chk (my-app f (list 'helper)))) (+ chk 1)))))))
+
+;; B5. fnval if-match record :opt default arm.
+(module sp_fnval_ifm_dflt
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (if-match (record (:k :opt f (lambda (y) (if (pairp y) (return-val y) 0)))) (map)
+        (let ((chk (my-app f (list 'helper)))) (+ chk 1))
+        0))))
+
+;; B6. push-thread-fnval rset0 symbol step inside a lambda.
+(module sp_fnval_thr_rset0
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (my-app (lambda (y) (->> y bail)) (list 'helper)))) (+ chk 1)))))
+
+;; B7. has-ind-p ->> init arm.
+(module sp_ind_thr_init
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-i (f x) (->> (f x) (+ 1)))
+  (defmacro m () (catch-return (let ((chk (run-i bail (list 'helper)))) (+ chk 1)))))
+
+;; B8. push-pat-dflts-ind typed (: pat T) sub-pattern wrapping a record :opt default.
+(module sp_pd_typed
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-t (f x mp)
+    (match mp ((: (record (:k :opt v (f x))) map) v) (_ 0)))
+  (defmacro m () (catch-return (let ((chk (run-t bail (list 'helper) (map)))) (+ chk 1)))))
+
+;; B9. push-pat-dflts-ind nested non-:opt record field sub-pattern carrying an inner :opt default.
+(module sp_pd_nested_plain
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-n (f x mp)
+    (match mp ((record (:a (record (:b :opt v (f x))))) v) (_ 0)))
+  (defmacro m () (catch-return (let ((chk (run-n bail (list 'helper) (put (map) ':a (map))))) (+ chk 1)))))
+
+;; B10. rv-seed rev1 rebuild when has-fv is true and has-d is false (wrapper around HOF called with rv lambda).
+(module sp_seed_rev1
+  (export helper m)
+  (def helper () -> i64 99)
+  (def hof (f x) (funcall f x))
+  (def wrap (f x) (hof f x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (wrap (lambda (y) (if (pairp y) (return-val y) 0)) (list 'helper)))) (+ chk 1)))))
+
+;; B11. Thread walker pair-step opaque call, lambda-step, computed-step, local-step, and helper step promotion.
+(module sp_tw_pair_opq
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (catch-return (let ((chk (->> (list 'helper) (q/qbail)))) (+ chk 1)))))
+
+(module sp_tw_lam_step
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (->> (list 'helper) ((lambda (y) (if (pairp y) (return-val y) 0)))))) (+ chk 1)))))
+
+(module sp_tw_comp_step
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def get-b () bail)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (->> (list 'helper) ((get-b))))) (+ chk 1)))))
+
+(module sp_tw_loc_step
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (let ((f bail))
+      (catch-return (let ((chk (->> (list 'helper) f))) (+ chk 1))))))
+
+(module sp_tw_hlp_prom
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail-tpl (x) (if (pairp x) (return-val (list 'helper)) 0))
+  (defmacro m ()
+    (catch-return (let ((chk (->> (list 1) bail-tpl))) (+ chk 1)))))
+
+;; B12. has-ind-p bind producer, fnval let body, and fnval if-some body capture pins.
+(module sp_ind_bind_prod
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-b (f x) (bind (a b) (values (f x) 1) (+ a b)))
+  (defmacro m () (catch-return (let ((chk (run-b bail (list 'helper)))) (+ chk 1)))))
+
+(module sp_fnval_let_bd
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (let ((a 1))
+        (if (equal a 1)
+          (if (pairp (my-app (lambda (y) (if (pairp y) (return-val y) 0)) (list 'helper))) 0 1)
+          0)))))
+
+(module sp_fnval_ifsome_bd
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (if-some (a 1)
+        (if (pairp (my-app (lambda (y) (if (pairp y) (return-val y) 0)) (list 'helper))) 0 1)
+        0))))
+
+;; ---- C. Macro and unqualified-import shadowing opaque pins ----
+
+;; C1. Local macros named like builtins (safe, consumer, lookup, map-get-or, list, via helper, via lambda).
+(module sp_mac_first
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro first (x) `(return-val ,x))
+  (defmacro m () (catch-return (let ((chk (first (list 'helper)))) (+ chk 1)))))
+
+(module sp_mac_equal
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro equal (x y) `(return-val ,x))
+  (defmacro m () (catch-return (let ((chk (equal (list 'helper) 0))) (+ chk 1)))))
+
+(module sp_mac_assoc
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro assoc (k v) `(return-val (list ,k)))
+  (defmacro m () (catch-return (let ((chk (assoc 'helper 0))) (+ chk 1)))))
+
+(module sp_mac_getor
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro get-or (a b c) `(return-val (list ,b)))
+  (defmacro m () (catch-return (let ((chk (get-or 0 'helper 0))) (+ chk 1)))))
+
+(module sp_mac_list
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro list (a b) `(return-val (cons ,b nil)))
+  (defmacro m () (catch-return (let ((chk (list 'def 'helper))) (+ chk 1)))))
+
+(module sp_mac_hlp
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro first (x) `(return-val ,x))
+  (def wrap (x) (first x))
+  (defmacro m () (catch-return (let ((chk (wrap (list 'helper)))) (+ chk 1)))))
+
+(module sp_mac_lam
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro first (x) `(return-val ,x))
+  (def run (f x) (funcall f x))
+  (defmacro m () (catch-return (let ((chk (run (lambda (y) (first y)) (list 'helper)))) (+ chk 1)))))
+
+;; C2. Local macros named like struct/data/newtype generated helpers.
+(module sp_mac_struct
+  (export helper m1 m2)
+  (struct Pt (x i64))
+  (def helper () -> i64 99)
+  (defmacro make-pt (x) `(return-val ,x))
+  (defmacro pt-x (x) `(return-val ,x))
+  (defmacro m1 () (catch-return (let ((chk (make-pt (list 'helper)))) (+ chk 1))))
+  (defmacro m2 () (catch-return (let ((chk (pt-x (list 'helper)))) (+ chk 1)))))
+
+(module sp_mac_data_nt
+  (export helper m1 m2)
+  (data Color Red Blue)
+  (newtype Tag i64)
+  (def helper () -> i64 99)
+  (defmacro red-p (x) `(return-val ,x))
+  (defmacro tag-val (x) `(return-val ,x))
+  (defmacro m1 () (catch-return (let ((chk (red-p (list 'helper)))) (+ chk 1))))
+  (defmacro m2 () (catch-return (let ((chk (tag-val (list 'helper)))) (+ chk 1)))))
+
+;; C3. Unqualified :only and bare imported macros/functions named like builtins (direct, ->>, fnval).
+(module sp_imp_only_mac
+  (import sp_ext_shad_mac :only (first))
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (catch-return (let ((chk (first (list 'helper)))) (+ chk 1)))))
+
+(module sp_imp_bare_mac
+  (import sp_ext_shad_mac)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (catch-return (let ((chk (first (list 'helper)))) (+ chk 1)))))
+
+(module sp_imp_only_fn
+  (import sp_ext_shad_fn :only (first equal not))
+  (export helper m1 m2 m3 m4)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m1 () (catch-return (let ((chk (->> (list 'helper) first))) (+ chk 1))))
+  (defmacro m2 () (catch-return (let ((chk (->> (list 'helper) (equal 0)))) (+ chk 1))))
+  (defmacro m3 () (catch-return (let ((chk (my-app first (list 'helper)))) (+ chk 1))))
+  (defmacro m4 () (catch-return (let ((chk (->> (list 'helper) not))) (+ chk 1)))))
+
+;; C4. Flowing opaque macro expanding to catch-return (rvfl1 propagation) + helper rvfl re-enqueue.
+(module sp_with_catch_mac
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro with-catch (body) `(catch-return ,body))
+  (defmacro m () (with-catch (let ((chk (bail (list 'helper)))) (+ chk 1)))))
+
+(module sp_hlp_dual_rvfl
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap (x) (let ((chk (bail x))) (+ chk 1)))
+  (defmacro m1 () (if (equal (wrap 0) 1) 1 0))
+  (defmacro m2 () (catch-return (wrap (list 'helper)))))
+
+(module sp_hlp_val_rvfl
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def wrap (x) (let ((chk (bail x))) (+ chk 1)))
+  (defmacro m ()
+    (let ((f wrap))
+      (catch-return (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; ---- D. Precision pins (inside catch-return so rvfl=t exercises exclusions) ----
+
+;; D1. case key datum naming rv helper bail is not a reference in collect-refs/has-rv-p/fnval.
+(module sp_prec_case_key
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def d (x) (case x ((bail) 0) (else x)))
+  (defmacro m () (catch-return (if (equal (d 'helper) 'helper) 1 0))))
+
+;; D2. opaque-val-p exclusions: t, else, _ in safe helper do not enable rv seed.
+(module sp_prec_opqval
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def d (x) (let ((_ t)) (cond (else x))))
+  (def d-us (_) _)
+  (def hof (f x) (if (null f) x (funcall f x)))
+  (defmacro m1 () (catch-return (if (equal (hof nil (d 'helper)) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (hof nil (d-us 'helper)) 'helper) 1 0))))
+
+;; D3. Caught opaque/indirect calls in defaults, helpers, and ->> stay out of rvh.
+(module sp_prec_caught
+  (import sp_ext_q :as q)
+  (export helper m1 m2 m3 m4)
+  (def helper () -> i64 99)
+  (def d-opq (x) (catch-return (q/qid x)))
+  (def d-pd (mp x) (catch-return (match mp ((record (:k :opt v (q/qid x))) v) (_ x))))
+  (def d-tr (x) (catch-return (->> x q/qid)))
+  (def d-ti (f x) (catch-return (if (null f) x (->> x f))))
+  (defmacro m1 () (catch-return (if (equal (d-opq 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (d-pd (map) 'helper) 'helper) 1 0)))
+  (defmacro m3 () (catch-return (if (equal (d-tr 'helper) 'helper) 1 0)))
+  (defmacro m4 () (catch-return (if (equal (d-ti nil 'helper) 'helper) 1 0))))
+
+;; D4. Lambda return type and parameter scope in has-rv-p do not trigger false rv.
+(module sp_prec_lam_hdr
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def d (x) (let ((f (lambda ((g i64)) -> i64 g))) (if (equal (f 1) 1) x x)))
+  (def d-par (x) (let ((f (lambda (g) (g x)))) (f (lambda (y) y))))
+  (defmacro m1 () (catch-return (if (equal (d 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (d-par 'helper) 'helper) 1 0))))
+
+;; D5. struct, defstruct, with-field, and data variant ctor names stay exact inside catch-return.
+(module sp_prec_ctors
+  (export helper m1 m2 m3 m4 m5 m6)
+  (defstruct DBox (v sym))
+  (data DShape (DCirc (r sym)) DUnit)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m1 () (catch-return (if (equal (DBox-v (make-DBox 'helper)) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (DBox-v (DBox-with-v (make-DBox 'x) 'helper)) 'helper) 1 0)))
+  (defmacro m3 () (catch-return (if (equal (DCirc-r (DCirc 'helper)) 'helper) 1 0)))
+  (defmacro m4 () (catch-return (let ((v 'helper)) (if (and (DBox-p (make-DBox v)) (equal v 'helper)) 1 0))))
+  (defmacro m5 () (catch-return (let ((v 'helper)) (if (and (DShape-p (DCirc v)) (equal v 'helper)) 1 0))))
+  (defmacro m6 () (catch-return (let ((v 'helper)) (if (and (DCirc-p (DCirc v)) (equal v 'helper)) 1 0)))))
+
+;; D8. Safe if-some, quote-data, caught-sym, quoted-pattern, collect-refs/ind quote, and non-rv apply/map-fold.
+(module sp_prec_scanners
+  (export helper m1 m2 m3 m4 m5 m6)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def d-is (x) (if-some (v x) v x))
+  (def d-qt (x) (if (equal '(return-val 1) nil) x x))
+  (def d-cs (x) (catch-return (let ((_ (list bail))) x)))
+  (def d-qp (f x) (match x ('(:k :opt v (f x)) x) (_ x)))
+  (def d-crq (x) (if (equal '(bail 1) nil) x x))
+  (def d-iq (f x) (if (equal '(f 1) nil) x x))
+  (defmacro m1 () (catch-return (if (equal (d-is 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (d-qt 'helper) 'helper) 1 0)))
+  (defmacro m3 () (catch-return (if (equal (d-cs 'helper) 'helper) 1 0)))
+  (defmacro m4 () (catch-return (if (equal (d-qp 1 'helper) 'helper) 1 0)))
+  (defmacro m5 () (catch-return (if (equal (d-crq 'helper) 'helper) 1 0)))
+  (defmacro m6 () (catch-return (if (equal (d-iq 1 'helper) 'helper) 1 0))))
+
+(module sp_prec_ho_norv
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def d-ap (x) (apply (lambda (a) a) (list x)))
+  (def d-mf (x) (let ((_ (map-fold (lambda (acc k v) acc) 0 (map)))) x))
+  (defmacro m1 () (catch-return (if (equal (d-ap 'helper) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (d-mf 'helper) 'helper) 1 0))))
+
+;; D6. Local variable ->> symbol step does not trigger opaque fnval seed.
+(module sp_prec_thr_loc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def hof (f x) (if (null f) x (funcall f x)))
+  (defmacro m ()
+    (let ((id (lambda (x) x)))
+      (catch-return (if (equal (hof nil (->> 'helper id)) 'helper) 1 0)))))
+
+;; D7. :as import of shadowing module does not pollute unqualified macs set.
+(module sp_prec_imp_as
+  (import sp_ext_shad_mac :as sm)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m () (catch-return (if (equal (car (list 'helper)) 'helper) 1 0))))
+
+;; ---- E. Macro-body non-catch-return precision pins (opaque calls outside catch-return) ----
+
+(module sp_norv_imp_plain
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (if (equal (q/qid 'helper) 'helper) 1 0)))
+
+(module sp_norv_imp_rv
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m () (if (equal (q/qid 'helper) 'helper) 1 0)))
+
+(module sp_norv_mac_data
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (defmacro dmac (x) x)
+  (defmacro dmac2 (x) `(list ,x))
+  (defmacro m1 () (if (equal (dmac 'helper) 'helper) 1 0))
+  (defmacro m2 () (let ((v (dmac2 'helper))) (if (equal (car v) 'helper) 1 0))))
+
+(module sp_norv_mac_rv
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro dmac (x) x)
+  (defmacro m () (if (equal (dmac 'helper) 'helper) 1 0)))
+
+(module sp_norv_thr_fc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def id (x) x)
+  (defmacro m () (if (equal (->> 'helper (funcall id)) 'helper) 1 0)))
+
+(module sp_norv_recv_act
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-act () !actors (recv-match ((:after (q/qid 1)) 0)))
+  (def run (f x) (funcall f x))
+  (def id (x) x)
+  (defmacro m () (if (equal (run id 'helper) 'helper) 1 0)))
+
+(module sp_norv_lam_catch
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (let ((f (lambda (x) (catch-return (let ((g (lambda (y) (return-val y)))) (g x))))))
+      (if (equal (my-app f 'helper) 'helper) 1 0))))
+
+(module sp_norv_hlp_plain
+  (import sp_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h () (if (equal (q/qid 'helper) 'helper) 1 0))
+  (defmacro m () (h)))
+
+(import sp_rv_cond :as sp_rv_cond)
+(import sp_rv_case_sc :as sp_rv_case_sc)
+(import sp_rv_case_bd :as sp_rv_case_bd)
+(import sp_rv_let :as sp_rv_let)
+(import sp_rv_ifsome :as sp_rv_ifsome)
+(import sp_rv_bind :as sp_rv_bind)
+(import sp_rv_ifm_dflt :as sp_rv_ifm_dflt)
+(import sp_rv_match_sc :as sp_rv_match_sc)
+(import sp_rv_thr_init :as sp_rv_thr_init)
+(import sp_rv_iife :as sp_rv_iife)
+(import sp_rv_thr_past_safe :as sp_rv_thr_past_safe)
+(import sp_cref_case_sc :as sp_cref_case_sc)
+(import sp_fnval_thr_init :as sp_fnval_thr_init)
+(import sp_fnval_bind :as sp_fnval_bind)
+(import sp_fnval_match_sc :as sp_fnval_match_sc)
+(import sp_fnval_ifm_dflt :as sp_fnval_ifm_dflt)
+(import sp_fnval_thr_rset0 :as sp_fnval_thr_rset0)
+(import sp_ind_thr_init :as sp_ind_thr_init)
+(import sp_pd_typed :as sp_pd_typed)
+(import sp_pd_nested_plain :as sp_pd_nested_plain)
+(import sp_seed_rev1 :as sp_seed_rev1)
+(import sp_tw_pair_opq :as sp_tw_pair_opq)
+(import sp_tw_lam_step :as sp_tw_lam_step)
+(import sp_tw_comp_step :as sp_tw_comp_step)
+(import sp_tw_loc_step :as sp_tw_loc_step)
+(import sp_tw_hlp_prom :as sp_tw_hlp_prom)
+(import sp_ind_bind_prod :as sp_ind_bind_prod)
+(import sp_fnval_let_bd :as sp_fnval_let_bd)
+(import sp_fnval_ifsome_bd :as sp_fnval_ifsome_bd)
+(import sp_mac_first :as sp_mac_first)
+(import sp_mac_equal :as sp_mac_equal)
+(import sp_mac_assoc :as sp_mac_assoc)
+(import sp_mac_getor :as sp_mac_getor)
+(import sp_mac_list :as sp_mac_list)
+(import sp_mac_hlp :as sp_mac_hlp)
+(import sp_mac_lam :as sp_mac_lam)
+(import sp_mac_struct :as sp_mac_struct)
+(import sp_mac_data_nt :as sp_mac_data_nt)
+(import sp_imp_only_mac :as sp_imp_only_mac)
+(import sp_imp_bare_mac :as sp_imp_bare_mac)
+(import sp_imp_only_fn :as sp_imp_only_fn)
+(import sp_with_catch_mac :as sp_with_catch_mac)
+(import sp_hlp_dual_rvfl :as sp_hlp_dual_rvfl)
+(import sp_hlp_val_rvfl :as sp_hlp_val_rvfl)
+(import sp_prec_case_key :as sp_prec_case_key)
+(import sp_prec_opqval :as sp_prec_opqval)
+(import sp_prec_caught :as sp_prec_caught)
+(import sp_prec_lam_hdr :as sp_prec_lam_hdr)
+(import sp_prec_ctors :as sp_prec_ctors)
+(import sp_prec_thr_loc :as sp_prec_thr_loc)
+(import sp_prec_imp_as :as sp_prec_imp_as)
+(import sp_prec_scanners :as sp_prec_scanners)
+(import sp_prec_ho_norv :as sp_prec_ho_norv)
+(import sp_norv_imp_plain :as sp_norv_imp_plain)
+(import sp_norv_imp_rv :as sp_norv_imp_rv)
+(import sp_norv_mac_data :as sp_norv_mac_data)
+(import sp_norv_mac_rv :as sp_norv_mac_rv)
+(import sp_norv_thr_fc :as sp_norv_thr_fc)
+(import sp_norv_recv_act :as sp_norv_recv_act)
+(import sp_norv_lam_catch :as sp_norv_lam_catch)
+(import sp_norv_hlp_plain :as sp_norv_hlp_plain)
+
+;; Use-site colliding helper: 7 means silent capture, 99 means hygienic qualification.
+(def helper () -> i64 7)
+
+;; Entry point returning all scanner, shadowing, and precision check results.
+(def main ()
+  (list
+    (sp_rv_cond/m)
+    (sp_rv_case_sc/m)
+    (sp_rv_case_bd/m)
+    (sp_rv_let/m)
+    (sp_rv_ifsome/m)
+    (sp_rv_bind/m)
+    (sp_rv_ifm_dflt/m)
+    (sp_rv_match_sc/m)
+    (sp_rv_thr_init/m)
+    (sp_rv_iife/m)
+    (sp_rv_thr_past_safe/m)
+    (sp_cref_case_sc/m)
+    (sp_fnval_thr_init/m)
+    (sp_fnval_bind/m)
+    (sp_fnval_match_sc/m)
+    (sp_fnval_ifm_dflt/m)
+    (sp_fnval_thr_rset0/m)
+    (sp_ind_thr_init/m)
+    (sp_pd_typed/m)
+    (sp_pd_nested_plain/m)
+    (sp_seed_rev1/m)
+    (sp_tw_pair_opq/m)
+    (sp_tw_lam_step/m)
+    (sp_tw_comp_step/m)
+    (sp_tw_loc_step/m)
+    (sp_tw_hlp_prom/m)
+    (sp_ind_bind_prod/m)
+    (sp_fnval_let_bd/m)
+    (sp_fnval_ifsome_bd/m)
+    (sp_mac_first/m)
+    (sp_mac_equal/m)
+    (sp_mac_assoc/m)
+    (sp_mac_getor/m)
+    (sp_mac_list/m)
+    (sp_mac_hlp/m)
+    (sp_mac_lam/m)
+    (sp_mac_struct/m1)
+    (sp_mac_struct/m2)
+    (sp_mac_data_nt/m1)
+    (sp_mac_data_nt/m2)
+    (sp_imp_only_mac/m)
+    (sp_imp_bare_mac/m)
+    (sp_imp_only_fn/m1)
+    (sp_imp_only_fn/m2)
+    (sp_imp_only_fn/m3)
+    (sp_imp_only_fn/m4)
+    (sp_with_catch_mac/m)
+    (sp_hlp_dual_rvfl/m1)
+    (sp_hlp_dual_rvfl/m2)
+    (sp_hlp_val_rvfl/m)
+    (sp_prec_case_key/m)
+    (sp_prec_opqval/m1)
+    (sp_prec_opqval/m2)
+    (sp_prec_caught/m1)
+    (sp_prec_caught/m2)
+    (sp_prec_caught/m3)
+    (sp_prec_caught/m4)
+    (sp_prec_lam_hdr/m1)
+    (sp_prec_lam_hdr/m2)
+    (sp_prec_ctors/m1)
+    (sp_prec_ctors/m2)
+    (sp_prec_ctors/m3)
+    (sp_prec_ctors/m4)
+    (sp_prec_ctors/m5)
+    (sp_prec_ctors/m6)
+    (sp_prec_thr_loc/m)
+    (sp_prec_imp_as/m)
+    (sp_prec_scanners/m1)
+    (sp_prec_scanners/m2)
+    (sp_prec_scanners/m3)
+    (sp_prec_scanners/m4)
+    (sp_prec_scanners/m5)
+    (sp_prec_scanners/m6)
+    (sp_prec_ho_norv/m1)
+    (sp_prec_ho_norv/m2)
+    (sp_norv_imp_plain/m)
+    (sp_norv_imp_rv/m)
+    (sp_norv_mac_data/m1)
+    (sp_norv_mac_data/m2)
+    (sp_norv_mac_rv/m)
+    (sp_norv_thr_fc/m)
+    (sp_norv_recv_act/m)
+    (sp_norv_lam_catch/m)
+    (sp_norv_hlp_plain/m)))
