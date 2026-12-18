@@ -138,3 +138,8 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
   - `./tools/scripts/update-bench-docs.aln --check` (verifies all generated SVGs and `<!-- BENCH:*:START/END -->` blocks stay in sync).
   - `docs/README.md` indexes every non-rendered `docs/*.md` file.
 - **Keep this guide current:** Whenever the project maintainer asks for a new documentation, tone, formatting, structure, or visual-style rule, update `docs/WRITING-STYLE-GUIDE.md` alongside the requested edit so future documentation work follows it automatically.
+
+## Cross-Link Related Docs Where Sensible
+
+- **Link subsystems, features, and cited docs on first meaningful mention:** Whenever a changelog entry, overview, or guide names a subsystem or feature that has its own page in `docs/` (for example `[AlienServe](ALIEN-SERVE.md)`, `[AlienEmbed](ALIEN-EMBED.md)`, `[AlienFSM](ALIEN-FSM.md)`, `[AlienTouch](TOUCH.md)`, `[AlienDB](ALIEN-DB-GUIDE.md)`, `[AlienOS](ALIEN-OS-API.md)`, or `[OpenTelemetry](ALIEN-OTEL-DESIGN.md)`), link it with a clean relative Markdown path instead of leaving it as plain text or unlinked backticks.
+- **Avoid link clutter:** Link the first meaningful mention per page (or per major section in long guides), never repeat the same link in consecutive sentences, and verify every new relative link with `./tools/scripts/sync-doc-links.aln --check`.
