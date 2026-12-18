@@ -1,17 +1,28 @@
 ;;; xa_comp_types_bipoly.aln -- Polymorphic builtin typing (`xa-gtyp-eval-bi-poly`), fresh unification, lambda-parameter binding, generic call plumbing
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
-;; `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
+;; Polymorphic builtin typing dispatcher (`vec-len`/`len`, actors, `cons`/`list`, `car`/`cdr`/`c*r`, sequences, maps),
+;; partitioned by leading character so unmatched builtins return `nil` in O(1).
 (def xa-gtyp-eval-bi-poly (hn argc args_orig arg_vals state dyn)
-  (or (xa-gtyp-eval-bi-poly-vec hn argc arg_vals state dyn)
-      (xa-gtyp-eval-bi-poly-actor hn argc arg_vals state dyn)
-      (xa-gtyp-eval-bi-poly-cons hn argc args_orig arg_vals state dyn)
-      (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-cxr hn argc arg_vals state dyn))
-      (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-caar hn argc arg_vals state dyn))
-      (xa-gtyp-read-neg-chk hn (if (equal hn "nth") (nth 1 arg_vals) (car arg_vals)) state
-        (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn))
-      (xa-gtyp-eval-bi-poly-map hn argc args_orig arg_vals state dyn)))
+  (if (fx= (len hn) 0)
+    nil
+    (case (at hn 0)
+      (97 (or (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-caar hn argc arg_vals state dyn))
+              (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn))))
+      (99 (or (xa-gtyp-eval-bi-poly-cons hn argc args_orig arg_vals state dyn)
+              (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-cxr hn argc arg_vals state dyn))
+              (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-caar hn argc arg_vals state dyn))))
+      ((100 103 104) (xa-gtyp-eval-bi-poly-map hn argc args_orig arg_vals state dyn))
+      ((101 114) (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn)))
+      ((102 115) (xa-gtyp-eval-bi-poly-actor hn argc arg_vals state dyn))
+      (108 (or (xa-gtyp-eval-bi-poly-vec hn argc arg_vals state dyn)
+               (xa-gtyp-eval-bi-poly-cons hn argc args_orig arg_vals state dyn)))
+      (109 (or (xa-gtyp-eval-bi-poly-map hn argc args_orig arg_vals state dyn)
+               (xa-gtyp-eval-bi-poly-actor hn argc arg_vals state dyn)
+               (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-caar hn argc arg_vals state dyn))))
+      (110 (xa-gtyp-read-neg-chk hn (nth 1 arg_vals) state (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn)))
+      (118 (xa-gtyp-eval-bi-poly-vec hn argc arg_vals state dyn))
+      (else nil))))
 
 ;; `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
 ;; when it is `any` while `tc` owes a negative effect obligation (`xa-gtyp-vecref-neg-chk`), as a heterogeneous

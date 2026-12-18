@@ -1160,7 +1160,9 @@
     (let* ((it (car items))
            (h (if (pairp it) (car it) it)))
       (if (or (equal (if (stringp h) h (str h)) key)
-              (and (pairp it) (or (string-eq-at key 0 "(") (string-eq-at key 0 "'")) (equal (str it) key)))
+              (and (pairp it) (fx> (len key) 0)
+                   (let ((c0 (char-code-at key 0))) (or (fx= c0 40) (fx= c0 39)))
+                   (equal (str it) key)))
         t
         (xa-air-v-has-tag-p (cdr items) key)))))
 

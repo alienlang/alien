@@ -895,27 +895,6 @@
     wm
     (xa-air-ra-wv-ecs (cdr ecs) delta (xa-air-ra-wv-ec-pairs (nth 1 (car ecs)) delta wm))))
 
-;; Dense twin of xa-air-ra-w-insts (uses and defs of each MIR instruction).
-(def- xa-air-ra-wv-insts (minsts i n bw (wm !i64-vec)) -> !i64-vec
-  (if (fx>= i n)
-    wm
-    (let ((mi (vec-ref minsts i)))
-      (xa-air-ra-wv-insts minsts (fx+ i 1) n bw
-        (xa-air-ra-wv-opnds (vec-ref mi 2) bw (xa-air-ra-wv-opnds (vec-ref mi 1) bw wm))))))
-
-;; Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-(def xa-air-ra-wv-blks (ord blks dv (wm !i64-vec)) -> !i64-vec
-  (if (null ord)
-    wm
-    (let* ((bid (car ord))
-           (blk (vec-ref blks bid))
-           (bw (xa-air-ra-w-blk-bw blk bid dv))
-           (minsts (vec-ref blk 4)))
-      (xa-air-ra-wv-blks (cdr ord) blks dv
-        (xa-air-ra-wv-ecs (vec-ref blk 6) bw
-          (xa-air-ra-wv-insts minsts 0 (vec-len minsts) bw
-            (xa-air-ra-wv-vids (vec-ref blk 3) (if (fx>= bw 100) (fx* bw 4) bw) wm)))))))
-
 ;; Dense weight-vector length (one past the largest vreg id), or -1 when an id is not a non-negative fixnum or the ids
 ;; are too sparse to index densely (the map-based weights then apply).
 (def xa-air-ra-w-dense-len (vregs i n hi)
@@ -926,8 +905,56 @@
         (xa-air-ra-w-dense-len vregs (fx+ i 1) n (if (fx>= vid hi) (fx+ vid 1) hi))
         -1))))
 
+;; True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+(def- xa-air-ra-fused-cmp-def-p (mi (cv i64)) -> bool
+  (let ((op (vec-ref mi 0)) (ds (vec-ref mi 2)))
+    (cond
+      ((and (pairp ds) (null (cdr ds)) (fx= (vec-ref (car ds) 1) cv))
+       (or (equal op "l.ult") (equal op "l.lt") (equal op "l.eq") (equal op "l.ne") (equal op "l.gt") (equal op "l.ge")
+           (equal op "l.le") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.fcmp")))
+      ((and (pairp ds) (pairp (cdr ds)) (fx= (vec-ref (car (cdr ds)) 1) cv))
+       (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf") (equal op "l.add.c") (equal op "l.sub.c")))
+      (t nil))))
+
+;; Applies deferred post-weight adjustments in exact block/instruction order: fixnum `v` decays pure-immediate
+;; x86-64 `l.add` constants; pair `(cv . bw)` zeros single-use branch-fused `b1` flag weights.
+(def- xa-air-ra-wv-post-apply (ps (wm !i64-vec)) -> !i64-vec
+  (if (null ps) wm
+    (let ((e (car ps)))
+      (if (pairp e)
+        (let* ((cv (car e)) (bw (cdr e))
+               (zero-p (and (fx>= cv 0) (fx< cv (i64-vec-len wm)) (fx= (i64-vec-ref wm cv) (fx* bw 2)))))
+          (xa-air-ra-wv-post-apply (cdr ps) (if zero-p (i64-vec-set wm cv 0) wm)))
+        (let ((c (if (and (numberp e) (fx>= e 0) (fx< e (i64-vec-len wm))) (i64-vec-ref wm e) 0)))
+          (xa-air-ra-wv-post-apply (cdr ps) (if (and (fx> c 0) (fx<= c 450)) (i64-vec-set wm e (xa-air-ra-max2 1 (fxshr c 4))) wm)))))))
+
+;; Fused single-pass dense block+inst weight accumulator preserving exact per-block const-decay and fused-`b1` zeroing order.
+(def xa-air-ra-wv-blks-c (ord blks dv x64-p ms (i i64) (nm i64) (bw i64) (wm !i64-vec) pcands) -> !i64-vec
+  (cond
+    ((fx< i nm)
+     (let* ((mi (vec-ref ms i)) (us (vec-ref mi 1)) (ds (vec-ref mi 2))
+            (np (if (and x64-p (null us) (pairp ds) (null (cdr ds)) (equal (vec-ref mi 0) "l.add"))
+                  (cons (vec-ref (car ds) 1) pcands) pcands)))
+       (xa-air-ra-wv-blks-c ord blks dv x64-p ms (fx+ i 1) nm bw
+         (xa-air-ra-wv-opnds ds bw (xa-air-ra-wv-opnds us bw wm)) np)))
+    ((not (null ms))
+     (let* ((blk (vec-ref blks (car ord)))
+            ((w1 !i64-vec) (xa-air-ra-wv-ecs (vec-ref blk 6) bw wm))
+            (tm (if (fx>= nm 2) (vec-ref ms (fx- nm 1)) nil))
+            (tus (if (and (not (null tm)) (equal (vec-ref tm 0) "br")) (vec-ref tm 1) nil))
+            (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
+            (np (if (and (numberp cv) (fx>= cv 0) (xa-air-ra-fused-cmp-def-p (vec-ref ms (fx- nm 2)) cv))
+                  (cons (cons cv bw) pcands) pcands)))
+       (xa-air-ra-wv-blks-c (cdr ord) blks dv x64-p nil 0 0 0 w1 np)))
+    ((null ord) (xa-air-ra-wv-post-apply (reverse pcands) wm))
+    (t
+     (let* ((bid (car ord)) (blk (vec-ref blks bid)) (nbw (xa-air-ra-w-blk-bw blk bid dv))
+            (nms (vec-ref blk 4)) (nnm (vec-len nms))
+            ((w0 !i64-vec) (xa-air-ra-wv-vids (vec-ref blk 3) (if (fx>= nbw 100) (fx* nbw 4) nbw) wm)))
+       (xa-air-ra-wv-blks-c ord blks dv x64-p nms 0 nnm nbw w0 pcands)))))
+
 ;; Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
-(def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl order blks vregs target))
+(def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))
 ;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs,
 ;; and prioritize `simd` vector vregs (`16x` weight) over scalar `f64` params so 256-bit AVX2 loops never spill YMMs.
 (def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
@@ -1358,7 +1385,9 @@
                 (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs cx loc-map active spills wst used pm))
                (t
                 (let* ((wm (if (vecp wst)
-                             (xa-air-ra-compute-weights-tgt (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0))
+                             (xa-air-ra-compute-weights-impl-dv (vec-ref wst 1) (vec-ref wst 2)
+                               (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0)
+                               (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil))
                              wst))
                        (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                        (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
@@ -1425,7 +1454,9 @@
                (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs cx loc-map active spills wst used pm))
               (t
                (let* ((wm (if (vecp wst)
-                            (xa-air-ra-compute-weights-tgt (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0))
+                            (xa-air-ra-compute-weights-impl-dv (vec-ref wst 1) (vec-ref wst 2)
+                              (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0)
+                              (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil))
                             wst))
                       (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                       (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
@@ -2548,7 +2579,7 @@
                            nil)
                          sorted-ivs)
                        target order blks spans has-ecs sorted-ivs dv)
-                     target (vec 'lazy order blks (vec-ref mfn 2))))
+                     target (vec 'lazy order blks (vec-ref mfn 2) dv)))
                (homes (xa-air-ra-lx-spill-homes-opt st allow-gc-p (not (equal (xa-air-ra-tgt-name target) "aarch64")))))
           (xa-air-ra-finalize-frame-and-res-live
             'full mfn target order ivinfo ivs
@@ -2601,18 +2632,19 @@
 ;; unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
 (def- xa-air-ra-remat-scan-insts (insts (i i64) (n i64) tname defs bad)
   (if (fx>= i n) (list defs bad)
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
-           (dsts (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins))
+    (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
+           (dsts (vec-ref ins 1)) (args (vec-ref ins 3))
            (pinned (or (equal op "h.refine")
                        (and (equal tname "x86-64") (fx< (fx+ i 1) n)
                             (xa-air-ra-remat-mul-pair-p op args (vec-ref insts (fx+ i 1))))))
-           (bad1 (xa-air-ra-remat-mark-bad (xa-air-ra-remat-fact-vars (xa-air-inst-facts ins) nil)
+           (facts (vec-ref ins 4))
+           (bad1 (xa-air-ra-remat-mark-bad (if (null facts) nil (xa-air-ra-remat-fact-vars facts nil))
                    (if pinned (xa-air-ra-remat-arg-vars args nil) nil) bad))
            (cand (or (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
                           (equal (str (nth 1 (car dsts))) "val")
                           (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname))
                      (xa-air-ra-remat-f64-p op dsts args tname) (xa-air-ra-remat-i64-p op dsts args tname)))
-           (dn (if cand (nth 0 (car dsts)) nil)))
+           (dn (if cand (car (car dsts)) nil)))
       (xa-air-ra-remat-scan-insts insts (fx+ i 1) n tname
         (if (and cand (not (has defs dn))) (put defs dn ins) defs)
         (if (and cand (has defs dn)) (put bad1 dn t) bad1)))))
@@ -2639,7 +2671,7 @@
 (def xa-air-ra-remat-scan-blks (blocks (b i64) (nb i64) tname defs bad)
   (if (fx>= b nb)
     (list defs bad)
-    (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
+    (let* ((insts (vec-ref (vec-ref blocks b) 4))
            (r (xa-air-ra-remat-scan-insts insts 0 (vec-len insts) tname defs bad)))
       (xa-air-ra-remat-scan-blks blocks (fx+ b 1) nb tname (nth 0 r) (nth 1 r)))))
 ;; Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.

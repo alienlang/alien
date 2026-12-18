@@ -1815,13 +1815,15 @@
     (t (xa-bi-parse-int s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (char-code-at s i) 48)) neg))))
 
 ;; Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
+;; Advances non-boundary hits to the next space boundary so repeated-char tokens never trigger quadratic retries.
 (def xa-tbl-find ((tbl str) (k str) (kl i64) (from i64)) -> i64
-  (let ((pos (string-find tbl k from)))
+  (let ((tl (len tbl)) (pos (string-find tbl k from)))
     (cond
-      ((fx< pos 0) -1)
+      ((or (fx< pos 0) (fx>= (fx+ pos kl) tl)) -1)
       ((and (fx> pos 0) (fx= (char-code-at tbl (fx- pos 1)) 32) (fx= (char-code-at tbl (fx+ pos kl)) 58))
        (fx+ pos (fx+ kl 1)))
-      (t (xa-tbl-find tbl k kl (fx+ pos 1))))))
+      (t (let ((sp (string-find tbl " " pos)))
+           (if (or (fx< sp 0) (fx>= (fx+ sp 1) tl)) -1 (xa-tbl-find tbl k kl (fx+ sp 1))))))))
 
 ;; Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
 (def- xa-air-l-rt-bi-tbl (hn tbl)
