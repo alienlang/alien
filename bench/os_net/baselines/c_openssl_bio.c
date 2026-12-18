@@ -322,27 +322,27 @@ int main(void) {
 
     printf("{\"name\":\"c_openssl3_bio\",\"io_boundary\":\"in-memory-bio\",\"role\":\"standalone-tls-handshake\","
            "\"cipher\":\"TLS_AES_128_GCM_SHA256\",\"verify\":\"X509_Ed25519\",\"scope\":\"client_server_pair\","
-           "\"handshake_x25519\":{\"warmup\":%d,\"iters\":%d,"
+           "\"handshake_x25519\":{\"warmup\":%d,\"iters\":%d,\"ok_iters\":%d,"
            "\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,"
            "\"p50_ms\":%.4f,\"p95_ms\":%.4f,\"p99_ms\":%.4f,\"ops_per_sec\":%.1f},",
-           HS_WARMUP, HS_ITERS,
+           HS_WARMUP, HS_ITERS, HS_ITERS,
            hs_x25519.p50_us, hs_x25519.p95_us, hs_x25519.p99_us,
            hs_x25519.p50_ms, hs_x25519.p95_ms, hs_x25519.p99_ms, hs_x25519.ops_per_sec);
     if (hs_pq.ok) {
-        printf("\"handshake_x25519mlkem768\":{\"supported\":true,\"warmup\":%d,\"iters\":%d,"
+        printf("\"handshake_x25519mlkem768\":{\"supported\":true,\"warmup\":%d,\"iters\":%d,\"ok_iters\":%d,"
                "\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,"
                "\"p50_ms\":%.4f,\"p95_ms\":%.4f,\"p99_ms\":%.4f,\"ops_per_sec\":%.1f},",
-               HS_WARMUP, HS_ITERS,
+               HS_WARMUP, HS_ITERS, HS_ITERS,
                hs_pq.p50_us, hs_pq.p95_us, hs_pq.p99_us,
                hs_pq.p50_ms, hs_pq.p95_ms, hs_pq.p99_ms, hs_pq.ops_per_sec);
     } else {
         printf("\"handshake_x25519mlkem768\":{\"supported\":false},");
     }
-    printf("\"record_16k_seal_only\":{\"warmup\":%d,\"iters\":%d,\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,\"ops_per_sec\":%.1f,\"mib_per_sec\":%.2f},"
-           "\"record_16k_write_read\":{\"warmup\":%d,\"iters\":%d,\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,\"ops_per_sec\":%.1f,\"mib_per_sec\":%.2f},"
+    printf("\"record_16k_seal_only\":{\"warmup\":%d,\"iters\":%d,\"ok_iters\":%d,\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,\"ops_per_sec\":%.1f,\"mib_per_sec\":%.2f},"
+           "\"record_16k_write_read\":{\"warmup\":%d,\"iters\":%d,\"ok_iters\":%d,\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,\"ops_per_sec\":%.1f,\"mib_per_sec\":%.2f},"
            "\"rss_kb\":%ld,\"pss_kb\":%ld}\n",
-           REC_WARMUP, REC_ITERS, seal_p50_us, seal_p95_us, seal_p99_us, seal_ops, seal_mib_s,
-           REC_WARMUP, REC_ITERS, rec_p50_us, rec_p95_us, rec_p99_us, rec_ops, rec_mib_s,
+           REC_WARMUP, REC_ITERS, REC_ITERS, seal_p50_us, seal_p95_us, seal_p99_us, seal_ops, seal_mib_s,
+           REC_WARMUP, REC_ITERS, REC_ITERS, rec_p50_us, rec_p95_us, rec_p99_us, rec_ops, rec_mib_s,
            rss_kb, pss_kb);
     return 0;
 }
