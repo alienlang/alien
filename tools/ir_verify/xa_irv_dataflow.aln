@@ -2299,7 +2299,7 @@
 
 ;; True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 (def xav-a64-ro-mark-p ((v i64)) -> bool
-  (or (fx= v -281474976710667) (fx= v -281474976710668) (fx= v -281474976710669) (fx= v -281474976720000) (xav-a64-sclo-mark-p v) (fx> (xav-a64-xstr-base-len v) 0) (fx> (xav-a64-xstr-pay-rem v) 0)))
+  (or (fx= v -281474976710666) (fx= v -281474976710667) (fx= v -281474976710668) (fx= v -281474976710669) (fx= v -281474976720000) (xav-a64-sclo-mark-p v) (fx> (xav-a64-xstr-base-len v) 0) (fx> (xav-a64-xstr-pay-rem v) 0)))
 
 ;; Advance a bounded `xstr_*` base or payload marker `sc` across `(add-i d s k)` or `(add-i12 d s k12)`, returning the new
 ;; payload marker `-281474995000000 - rem` when `rem > 0`, else 0.
@@ -2888,7 +2888,8 @@
 (def xav-a64-sa-sum-eq-p ((a vec) (b vec)) -> bool
   (and (fx= (at a 0) (at b 0)) (fx= (at a 1) (at b 1)) (fx= (at a 2) (at b 2))
        (fx= (at a 3) (at b 3)) (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
-       (fx= (at a 6) (at b 6)) (fx= (at a 7) (at b 7)) (fx= (at a 8) (at b 8)) (fx= (at a 9) (at b 9))))
+       (fx= (at a 6) (at b 6)) (fx= (at a 7) (at b 7)) (fx= (at a 8) (at b 8)) (fx= (at a 9) (at b 9))
+       (xav-a64-sa-sum-rno-eq-p a b)))
 
 ;; True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 (def xav-a64-sa-sum-zero-p ((s vec)) -> bool
