@@ -2769,7 +2769,7 @@
          (vr (if sc-chg (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0) (list valtbl0))))
     (if (null vr) fn
       (let* ((gv (xa-air-opt-gvn-jt-v sc-blks sc-bi (nth 3 sc) nil (nth 0 vr) has-hnd has-hcase nil))
-             (jt-opt (if (or (xa-air-opt-wasm-div-p fn) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
+             (jt-opt (if (xa-air-opt-no-eq-p fn)
                        (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))
              (tr (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) jt-opt) (cons (car gv) nil)))
              (pr (xa-air-opt-prune-unreachable-with-rpo (car tr) sc-bi (if (cdr tr) nil (nth 3 gv))))
