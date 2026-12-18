@@ -10,6 +10,8 @@
           OP-LOOP-ADD1 OP-DOM-VAR OP-LOADI-DECL
           UNDEF-SENTINEL safe-int? compile-to-raw)
 
+  (import browser.limits :as lim)
+
   ;; Flat 4-word-per-instruction bytecode opcodes: `[op, dst, a, b]`.
   (def OP-LOADI () -> i64 1)
   (def OP-MOV () -> i64 2)
@@ -505,8 +507,7 @@
 
   ;; Names with host or language meaning cannot be captured by JBC variable slots.
   (def- reserved-var? ((nm str)) -> bool
-    (or (equal nm "if") (equal nm "else") (equal nm "while") (equal nm "for") (equal nm "let") (equal nm "var")
-        (equal nm "document") (equal nm "return") (equal nm "throw") (equal nm "new") (equal nm "this")))
+    (lim/tbl-has? ";if;else;while;for;let;var;document;return;throw;new;this;" nm))
 
   ;; Compile one JS statement (`let`/`var`, assignment, `while`, `if`, or `document.getElementById(...).textContent =`).
   (def- comp-stmt ((st CState) (depth i64)) -> CState

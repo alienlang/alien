@@ -17,7 +17,7 @@
   (import common_util :as _cu)
   (import html5 :as h5)
   (import html5_tags :as h5t)
-  (import css_selector :as cs)
+  (import browser.web_v16_sel :as w16)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -53,11 +53,11 @@
     (lp/legacy-parse-html-forgiving raw0 limits))
   (def legacy-decode-entities ((s str)) -> str (lp/legacy-decode-entities s))
 
-  (def- hws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
+  (def- hws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
   (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (fp-skip-ws s (fx+ i 1) n) i))
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (< i n) (hws? (byte s i))) (skip-ws s (+ i 1) n) i))
-  (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (hws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
-  (def- trim-ascii ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (>= a b) "" (sub s a b))))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (hws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (hws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
+  (def- trim-ascii ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (fx>= a b) "" (sub s a b))))
   (def- fast-downcase ((s str)) -> str (bytes-ascii-downcase s))
 
   ;; Run a full CSS Selectors Level 4 query over a parsed LegacyDoc (returns matched node handles).
@@ -65,37 +65,20 @@
     (let ((hdoc (legacydoc-raw-doc ldoc)))
       (if (null hdoc)
         (res/Err "ERR_DOM: LegacyDoc has no backing HtmlDoc")
-        (cs/css-query-all hdoc selector))))
+        (w16/h5-query-all hdoc selector t))))
 
-  ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds (first-byte dispatched, O(1) for <div>!).
+  ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds via packed table (O(1) fast path for hot tags).
   (def- html-tag-to-aml-kind ((t0 str)) -> i64
-    (if (fx= (len t0) 0) (ast/NK-BOX)
-      (let ((b0 (byte t0 0)))
-        (cond
-          ((fx= b0 100) (ast/NK-BOX)) ;; 'd': div -> immediate O(1) hit!
-          ((fx= b0 112) (cond ((equal t0 "p") (ast/NK-P)) ((equal t0 "pre") (ast/NK-PRE)) (t (ast/NK-BOX))))
-          ((fx= b0 104) (cond ((equal t0 "h3") (ast/NK-H3)) ((equal t0 "h1") (ast/NK-H1)) ((equal t0 "h2") (ast/NK-H2))
-                              ((equal t0 "h4") (ast/NK-H4)) ((equal t0 "h5") (ast/NK-H5)) ((equal t0 "h6") (ast/NK-H6))
-                              ((equal t0 "header") (ast/NK-HEADER)) ((equal t0 "hr") (ast/NK-HR)) (t (ast/NK-BOX))))
-          ((fx= b0 35) (if (equal t0 "#text") (ast/NK-TEXT) (ast/NK-BOX)))
-          ((fx= b0 97) (cond ((equal t0 "a") (ast/NK-LINK)) ((equal t0 "article") (ast/NK-ARTICLE))
-                             ((equal t0 "aside") (ast/NK-ASIDE)) (t (ast/NK-BOX))))
-          ((fx= b0 98) (cond ((equal t0 "body") (ast/NK-PAGE)) ((equal t0 "br") (ast/NK-BR))
-                             ((equal t0 "blockquote") (ast/NK-BLOCKQUOTE)) (t (ast/NK-BOX))))
-          ((fx= b0 115) (cond ((equal t0 "span") (ast/NK-SPAN)) ((equal t0 "section") (ast/NK-SECTION))
-                              ((equal t0 "strong") (ast/NK-STRONG)) (t (ast/NK-BOX))))
-          ((fx= b0 116) (cond ((equal t0 "tr") (ast/NK-TR)) ((equal t0 "td") (ast/NK-TD)) ((equal t0 "th") (ast/NK-TH))
-                              ((equal t0 "table") (ast/NK-TABLE)) ((equal t0 "thead") (ast/NK-THEAD))
-                              ((equal t0 "tbody") (ast/NK-TBODY)) (t (ast/NK-BOX))))
-          ((fx= b0 108) (if (equal t0 "li") (ast/NK-LI) (ast/NK-BOX)))
-          ((fx= b0 109) (if (equal t0 "main") (ast/NK-PAGE) (ast/NK-BOX)))
-          ((fx= b0 102) (if (equal t0 "footer") (ast/NK-FOOTER) (ast/NK-BOX)))
-          ((fx= b0 110) (if (equal t0 "nav") (ast/NK-NAV) (ast/NK-BOX)))
-          ((fx= b0 101) (if (equal t0 "em") (ast/NK-EM) (ast/NK-BOX)))
-          ((fx= b0 99) (if (equal t0 "code") (ast/NK-CODE) (ast/NK-BOX)))
-          ((fx= b0 117) (if (equal t0 "ul") (ast/NK-UL) (ast/NK-BOX)))
-          ((fx= b0 111) (if (equal t0 "ol") (ast/NK-OL) (ast/NK-BOX)))
-          (t (ast/NK-BOX))))))
+    (cond
+      ((or (fx= (len t0) 0) (equal t0 "div")) (ast/NK-BOX))
+      ((equal t0 "p") (ast/NK-P))
+      ((equal t0 "h3") (ast/NK-H3))
+      ((equal t0 "span") (ast/NK-SPAN))
+      (t
+       (let ((k (lim/tbl-u8
+                  ";h1=07;h2=08;a=31;li=22;#text=34;body=00;main=00;section=01;header=02;footer=03;nav=04;article=05;aside=06;h4=10;h5=11;h6=12;strong=15;em=16;code=17;pre=18;blockquote=19;ul=20;ol=21;table=23;thead=24;tbody=25;tr=26;th=27;td=28;hr=29;br=30;"
+                  t0)))
+         (if (fx< k 0) (ast/NK-BOX) k)))))
 
   ;; Explicit heap frame for O(1)-stack Safe Reader Mode sanitization on Wasm32 --wasm-no-tail-call.
   (struct SrFrame
@@ -128,7 +111,7 @@
            (let* ((href (get-or (legacynode-attrs nd) "href" ""))
                   (pr (match (u/sec-url-parse href upol)
                         ((res/Ok su)
-                         (if (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
+                         (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
                            (cons (ast/NK-LINK) (u/safeurl-canonical su))
                            (cons (ast/NK-SPAN) "")))
                         ((res/Err _) (cons (ast/NK-SPAN) ""))))
@@ -173,9 +156,9 @@
       -> (res/Result (pair ast/ComputedStyle bool) str)
     (let* ((attrs (legacynode-attrs nd))
            (inline-s (get-or attrs "style" ""))
-           (idecls (if (= (len inline-s) 0) nil (car (css/css-parse-inline-decls inline-s))))
+           (idecls (if (fx= (len inline-s) 0) nil (car (css/css-parse-inline-decls inline-s))))
            (nid (legacynode-dom-id nd)))
-      (if (and (not (null hdoc)) (>= nid 0))
+      (if (and (not (null hdoc)) (fx>= nid 0))
         (css/css-resolve-style-for-html-node compiled hdoc nid idecls lims)
         (let* ((idv (get-or attrs "id" ""))
                (cl-s (get-or attrs "class" ""))
@@ -213,9 +196,9 @@
     (let ((k (style-key c)))
       (cond
         ((has (styletab-seen tab) k) (cons (get (styletab-seen tab) k) tab))
-        ((>= (styletab-cnt tab) (lim/browserlimits-max-styles lims)) (cons 0 tab))
+        ((fx>= (styletab-cnt tab) (lim/browserlimits-max-styles lims)) (cons 0 tab))
         (t (let ((sid (styletab-cnt tab)))
-             (cons sid (make-styletab (cons c (styletab-styles tab)) (+ sid 1) (put (styletab-seen tab) k sid) (styletab-rcache tab) (styletab-scache tab))))))))
+             (cons sid (make-styletab (cons c (styletab-styles tab)) (fx+ sid 1) (put (styletab-seen tab) k sid) (styletab-rcache tab) (styletab-scache tab))))))))
 
   ;; Index compiled CSS4 rules by rightmost selector bucket (`#id`, `.class`, `t:tag`, `*`) for O(1) candidate lookup.
   ;; Selectors containing backslash escapes fall back to the universal `*` bucket to preserve matching soundness.

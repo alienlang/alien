@@ -7,18 +7,18 @@
   (export PaintFonts make-paintfonts paintfonts-p
           paintfonts-sans paintfonts-asans paintfonts-bold paintfonts-abold paintfonts-mono paintfonts-amono
           paintfonts-adv-sans paintfonts-adv-bold paintfonts-adv-mono
-          make-paintfonts-adv font-of atlas-of atlas-has? measure-slice measure
+          make-paintfonts-adv font-of   measure-slice measure
           PaintFixed make-paintfixed paintfixed-p
           paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-z-index paintfixed-order
           sort-fixed-by-z in-fixed? fixed-box-y shift-fixed-top shift-fixeds
-          fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text! phys-w surface! shadow! shadow-clip!
+          fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text!  surface! shadow! shadow-clip!
           paint-text-decoration-clip! paint-focus-ring-clip! paint-textarea-box!
-          paint-box-fields! paint-img-styled! paint-scrollbar! paint-scrollbars!
+          paint-box-fields! paint-img-styled!  paint-scrollbars!
           img-fit-dims mask-pwd predecode-inline-imgs merge-imgs
           extract-base-origin extract-base-nofrag resolve-href-raw
-          collapse-ws-go clean-line-ws? chunk-text
-          format-ctl-info-json format-focus-ctl-json focus-next-ctl-json focus-next-ctl-clipped-json
-          format-box-click-p find-text-json-p find-ctl-idx-p plan-v15-fx-budget-p
+            chunk-text
+             focus-next-ctl-clipped-json
+          format-box-click-p  find-ctl-idx-p plan-v15-fx-budget-p
           list-split-rev list-rev-prepend wrap-pseudo-kids-v13)
 
   (import result :as res)
@@ -60,13 +60,13 @@
           (t (paintfonts-sans f))))
 
   ;; Glyph atlas matching `font-of`.
-  (def atlas-of ((f PaintFonts) (slot i64)) -> (? ga/GlyphAtlas)
+  (def- atlas-of ((f PaintFonts) (slot i64)) -> (? ga/GlyphAtlas)
     (cond ((and (fx= slot 1) (not (null (paintfonts-bold f)))) (paintfonts-abold f))
           ((and (fx= slot 2) (not (null (paintfonts-mono f)))) (paintfonts-amono f))
           (t (paintfonts-asans f))))
 
   ;; True when the atlas holds the glyph of txt's first full UTF-8 code point at px.
-  (def atlas-has? ((at0 ga/GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> bool
+  (def- atlas-has? ((at0 ga/GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> bool
     (and (fx> (len txt) 0)
          (not (null (ga/glyph-atlas-lookup at0 (ttf/ttf-glyph-id font (car (ws/cp-next txt 0 (len txt)))) px)))))
 
@@ -291,7 +291,7 @@
       (r/make-cliprect nx0 ny0 (ws/imax nx0 nx1) (ws/imax ny0 ny1))))
 
   ;; Paint a subtle translucent vertical scrollbar thumb for an overflowing `overflow: scroll/auto` container.
-  (def paint-scrollbar! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64)
+  (def- paint-scrollbar! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64)
                          (sx i64) (sy i64) (sw i64) (sh i64) (dark bool) (clip r/ClipRect)) -> !u8-vec
     (let* ((x0 (fx/ (fx* sx q) 16)) (y0 (fx/ (fx* (fx- sy scroll) q) 16))
            (x1 (ws/imax (fx+ x0 2) (fx/ (fx* (fx+ sx sw) q) 16)))
@@ -442,7 +442,7 @@
           (ga/glyph-atlas-draw-text! buf w h clip ap fp px txt (fx* x 16) (fx* base 16) rgba)))))
 
   ;; Physical width of txt as drawn (atlas advances when cached, TrueType metrics otherwise).
-  (def phys-w ((f PaintFonts) (slot i64) (px i64) (txt str)) -> i64
+  (def- phys-w ((f PaintFonts) (slot i64) (px i64) (txt str)) -> i64
     (let ((fp (font-of f slot)) (ap (atlas-of f slot)))
       (if (or (null fp) (null ap)) (fx* (len txt) (fx* 4 (ws/imax 1 (fx/ px 7))))
         (let ((t1 (strip-pua fp (shape-ar fp txt))))
@@ -842,7 +842,7 @@
                    ((res/Err _) ""))))))))))
 
   ;; Collapse runs of HTML whitespace inside txt[a, e) into single spaces via !strbuf.
-  (def collapse-ws-go ((s str) (i i64) (e i64) (in-ws bool) (sb !strbuf)) -> str
+  (def- collapse-ws-go ((s str) (i i64) (e i64) (in-ws bool) (sb !strbuf)) -> str
     (if (fx>= i e)
       (strbuf-to-str sb)
       (let ((b (byte s i)))
@@ -851,7 +851,7 @@
           (collapse-ws-go s (fx+ i 1) e nil (strbuf-push-byte! sb b))))))
 
   ;; Zero-alloc check whether txt[la, le) has only single ASCII spaces (32) between words.
-  (def clean-line-ws? ((s str) (i i64) (e i64)) -> bool
+  (def- clean-line-ws? ((s str) (i i64) (e i64)) -> bool
     (if (fx>= i e)
       t
       (let ((b (byte s i)))
@@ -875,7 +875,7 @@
           (if up (bytes-ascii-upcase s0) s0)))))
 
   ;; Format a control hit-test JSON payload, redacting password values to "" across the Wasm/JS boundary.
-  (def format-ctl-info-json ((kind str) (id str) (name str) (act str) (val str) (ph str) (x i64) (y i64) (w i64) (h i64)) -> str
+  (def- format-ctl-info-json ((kind str) (id str) (name str) (act str) (val str) (ph str) (x i64) (y i64) (w i64) (h i64)) -> str
     (let ((safe-val (if (equal kind "password") "" val))
           (act-ext (cond ((equal kind "summary") ",\"action\":\"details_toggle\"")
                          ((equal kind "select") ",\"action\":\"select_cycle\"")
@@ -890,7 +890,7 @@
     (if (null ks) dst (let ((k (car ks))) (merge-imgs (if (has dst k) dst (put dst k (get src k))) src (cdr ks)))))
 
   ;; Format a keyboard focus/action JSON payload for a form control, redacting password values to "".
-  (def format-focus-ctl-json ((action str) (id str) (kind str) (name str) (val str) (x i64) (y i64) (w i64) (h i64) (idx i64) (n i64)) -> str
+  (def- format-focus-ctl-json ((action str) (id str) (kind str) (name str) (val str) (x i64) (y i64) (w i64) (h i64) (idx i64) (n i64)) -> str
     (let ((safe-val (if (equal kind "password") "" val)))
       (cat "{\"ok\":true,\"action\":\"" action "\",\"ctl\":\"" (wm/web-json-escape id)
            "\",\"kind\":\"" (wm/web-json-escape kind) "\",\"name\":\"" (wm/web-json-escape name)
@@ -904,7 +904,7 @@
           (t (find-ctl-idx-p cs (fx+ i 1) n cur-ctl gid))))
 
   ;; Polymorphic keyboard focus & activation helper for Tab, Shift+Tab, Enter, and Escape over controls.
-  (def (focus-next-ctl-json a) ((cs (vec a)) (cur-ctl str) (key str)
+  (def- (focus-next-ctl-json a) ((cs (vec a)) (cur-ctl str) (key str)
                                 (gid (fn (a) str)) (gkd (fn (a) str)) (gnm (fn (a) str)) (gvl (fn (a) str))
                                 (gx (fn (a) i64)) (gy (fn (a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))) -> str
     (let ((n (len cs)))
@@ -1080,7 +1080,7 @@
                                  (gw (fn (b) i64)) (gh (fn (b) i64)) (gt (fn (b) str))) -> (vec bool)
     (plan-fx-go bs 0 (len bs) q scroll-fn w h (w15/v15-budget-empty) 0 (vec-make (len bs) nil) gk gx gy gw gh gt))
 
-  (def (find-text-json-p b) ((bs (vec b)) (query str)
+  (def- (find-text-json-p b) ((bs (vec b)) (query str)
                              (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))
                              (gt (fn (b) str))) -> str
     (let* ((qlo (bytes-ascii-downcase (ws/trim query))) (qlen (len qlo)))

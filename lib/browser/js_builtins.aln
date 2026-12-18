@@ -4,14 +4,15 @@
 (module browser.js_builtins
   (import result :as res)
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (export JTok jtok-kind jtok-val jtok-nl
           js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num parse-js-num-lit dom-attr-allowed? tok-sym tok-name
           jws? skip-jws str-to-num dom-class-has? class-tok-valid? class-update dom-node-matches-sel? listener-key total-listeners-go
-          jarr-slice-go jarr-to-list jarr-join-go jarr-index-of-go array-mutator? array-mutate
+          jarr-slice-go jarr-to-list array-mutator? array-mutate
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
           skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args params-work join-displays list-wrap
           member-dot? member-args function-end
-          fg-dig? fg-ws? fg-skip-ws fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
+          fg-dig? fg-ws? fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
           template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
           StringResult Text Texts Count Flag ScanFlag Oversize string-method relative-index bounded-index)
 
@@ -62,7 +63,7 @@
            (k (trim-zeros-end body (len body))))
       (if (fx= (len body) 0)
         "0"
-        (js-layout-digits (sub body 0 k) k (+ (fx- (len ip) lz) ex)))))
+        (js-layout-digits (sub body 0 k) k (fx+ (fx- (len ip) lz) ex)))))
 
   ;; ES Number::toString subset: NaN, Infinity and -Infinity by name, -0 as "0", decimal notation for magnitudes in
   ;; [1e-6, 1e21) and exponent notation (`1e+21`, `1.5e-7`) outside it.
@@ -126,13 +127,16 @@
       (res/Ok t)
       (let* ((tk (at toks i)) (kd (jtok-kind tk)) (vl (jtok-val tk)))
         (cond
-          ((and (equal kd "id")
-                (or (equal vl "eval") (equal vl "Function") (and (equal vl "innerHTML") (not web))
-                    (equal vl "outerHTML") (equal vl "insertAdjacentHTML") (js-prop-forbidden? vl)))
+          ((and (equal kd "id") (fx>= (len vl) 4)
+                (or (lim/tbl-has? ";eval;Function;outerHTML;insertAdjacentHTML;" vl)
+                    (and (equal vl "innerHTML") (not web))
+                    (js-prop-forbidden? vl)))
+           (res/Err (cat "SecurityError: forbidden JS identifier " vl)))
+          ((and (equal kd "id") (fx>= (len vl) 3) (js-prop-forbidden? vl))
            (res/Err (cat "SecurityError: forbidden JS identifier " vl)))
           ((and (equal kd "id") (equal vl "document")
-                (< (+ i 2) n) (or (equal (tok-sym toks (+ i 1)) ".") (equal (tok-sym toks (+ i 1)) "?."))
-                (equal (tok-name toks (+ i 2)) "write"))
+                (fx< (fx+ i 2) n) (or (equal (tok-sym toks (fx+ i 1)) ".") (equal (tok-sym toks (fx+ i 1)) "?."))
+                (equal (tok-name toks (fx+ i 2)) "write"))
            (res/Err "SecurityError: document.write is forbidden in v1"))
           ((equal kd "tpl")
            (match (check-template vl 1 (len vl) web)
@@ -146,24 +150,24 @@
 
   ;; Account for substitution re-lexing by raw template size, including untaken branches.
   (def template-check-work ((toks (vec JTok)) (i i64) (work i64)) -> i64
-    (if (>= i (len toks)) work
+    (if (fx>= i (len toks)) work
       (let ((tk (at toks i)))
-        (template-check-work toks (+ i 1)
+        (template-check-work toks (fx+ i 1)
           (if (equal (jtok-kind tk) "tpl") (+ work 1 (/ (len (jtok-val tk)) 4)) work)))))
 
   ;; Test for ASCII script whitespace.
-  (def jws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
+  (def jws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
   ;; Test the first byte of an ASCII script identifier.
   (def- jalpha? ((b i64)) -> bool
-    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95) (= b 36)))
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
 
   ;; Test for an ASCII decimal digit.
-  (def- jdigit? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  (def- jdigit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
   ;; Find the first byte outside the identifier.
   (def- scan-ident ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (or (jalpha? (byte s i)) (jdigit? (byte s i)))) (scan-ident s (+ i 1) n) i))
+    (if (and (fx< i n) (or (jalpha? (byte s i)) (jdigit? (byte s i)))) (scan-ident s (fx+ i 1) n) i))
 
   ;; Byte width of an ECMA-262 LineTerminatorSequence at s[i, n) (LF, CRLF, CR, U+2028, U+2029), or 0.
   (def- line-term-len ((s str) (i i64) (n i64)) -> i64
@@ -311,7 +315,7 @@
 
   ;; True when s[i, i + k) equals op.
   (def- op-at? ((s str) (i i64) (n i64) (op str)) -> bool
-    (and (<= (+ i (len op)) n) (equal (sub s i (+ i (len op))) op)))
+    (and (fx<= (fx+ i (len op)) n) (equal (sub s i (fx+ i (len op))) op)))
 
   ;; Length of the multi-byte operator at i (3, 2) or 1 for single punctuation.
   (def- op-len ((s str) (i i64) (n i64)) -> i64
@@ -321,16 +325,16 @@
            (op-at? s i n "&&") (op-at? s i n "||") (op-at? s i n "+=") (op-at? s i n "-=")
            (op-at? s i n "*=") (op-at? s i n "/=") (op-at? s i n "++") (op-at? s i n "--")
            (op-at? s i n "=>") (op-at? s i n "??")
-           (and (op-at? s i n "?.") (not (and (< (+ i 2) n) (jdigit? (byte s (+ i 2)))))))
+           (and (op-at? s i n "?.") (not (and (fx< (fx+ i 2) n) (jdigit? (byte s (fx+ i 2)))))))
        2)
       (t 1)))
 
   ;; Index just past the `*/` closing a block comment opened before i (or n when unterminated), plus whether a line break appeared.
   (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((>= (+ i 1) n) n)
-      ((and (= (byte s i) 42) (= (byte s (+ i 1)) 47)) (+ i 2))
-      (t (skip-block-comment s (+ i 1) n))))
+      ((fx>= (fx+ i 1) n) n)
+      ((and (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+      (t (skip-block-comment s (fx+ i 1) n))))
 
   ;; True when slice s[i, end) contains LF (10) or CR (13).
   (def- span-has-nl? ((s str) (i i64) (end i64)) -> bool
@@ -360,42 +364,42 @@
 
   ;; Find the byte past a template's closing backtick; -1 on malformed or too-deep syntax.
   (def template-end ((s str) (i i64) (n i64) (depth i64)) -> i64
-    (if (> depth 16) -1
+    (if (fx> depth 16) -1
       (let ((e (template-piece-end s i n)))
-        (cond ((< e 0) -1)
-              ((= (byte s e) 96) (+ e 1))
-              (t (let ((j (substitution-end s (+ e 2) n 0 depth)))
-                   (if (< j 0) -1 (template-end s (+ j 1) n depth))))))))
+        (cond ((fx< e 0) -1)
+              ((fx= (byte s e) 96) (fx+ e 1))
+              (t (let ((j (substitution-end s (fx+ e 2) n 0 depth)))
+                   (if (fx< j 0) -1 (template-end s (fx+ j 1) n depth))))))))
 
   ;; Find the brace ending a substitution, ignoring braces in quotes, comments and nested templates.
   (def substitution-end ((s str) (i i64) (n i64) (braces i64) (depth i64)) -> i64
-    (if (or (< i 0) (>= i n)) -1
-      (let ((b (byte s i)) (b2 (if (< (+ i 1) n) (byte s (+ i 1)) 0)))
+    (if (or (fx< i 0) (fx>= i n)) -1
+      (let ((b (byte s i)) (b2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
         (cond
-          ((or (= b 34) (= b 39))
-           (let ((e (scan-str-end s (+ i 1) n b)))
-             (if (< e 0) -1 (substitution-end s (+ e 1) n braces depth))))
-          ((= b 96) (substitution-end s (template-end s (+ i 1) n (+ depth 1)) n braces depth))
-          ((and (= b 47) (= b2 47)) (substitution-end s (skip-line s (+ i 2) n) n braces depth))
-          ((and (= b 47) (= b2 42)) (substitution-end s (skip-block-comment s (+ i 2) n) n braces depth))
-          ((= b 123) (substitution-end s (+ i 1) n (+ braces 1) depth))
-          ((= b 125) (if (= braces 0) i (substitution-end s (+ i 1) n (- braces 1) depth)))
-          (t (substitution-end s (+ i 1) n braces depth))))))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (scan-str-end s (fx+ i 1) n b)))
+             (if (fx< e 0) -1 (substitution-end s (fx+ e 1) n braces depth))))
+          ((fx= b 96) (substitution-end s (template-end s (fx+ i 1) n (fx+ depth 1)) n braces depth))
+          ((and (fx= b 47) (fx= b2 47)) (substitution-end s (skip-line s (fx+ i 2) n) n braces depth))
+          ((and (fx= b 47) (fx= b2 42)) (substitution-end s (skip-block-comment s (fx+ i 2) n) n braces depth))
+          ((fx= b 123) (substitution-end s (fx+ i 1) n (fx+ braces 1) depth))
+          ((fx= b 125) (if (fx= braces 0) i (substitution-end s (fx+ i 1) n (fx- braces 1) depth)))
+          (t (substitution-end s (fx+ i 1) n braces depth))))))
 
   ;; Check each substitution with the same token rules as the surrounding script, even on dead branches.
   (def- check-template ((s str) (i i64) (n i64) (web bool)) -> (res/Result bool str)
     (let ((e (template-piece-end s i n)))
       (cond
-        ((< e 0) (res/Err "SyntaxError: malformed template literal"))
-        ((= (byte s e) 96) (res/Ok t))
-        (t (let ((b (substitution-end s (+ e 2) n 0 0)))
-             (if (< b 0) (res/Err "SyntaxError: malformed template substitution")
-               (match (lex-loop s (+ e 2) b 0 65536 nil nil)
+        ((fx< e 0) (res/Err "SyntaxError: malformed template literal"))
+        ((fx= (byte s e) 96) (res/Ok t))
+        (t (let ((b (substitution-end s (fx+ e 2) n 0 0)))
+             (if (fx< b 0) (res/Err "SyntaxError: malformed template substitution")
+               (match (lex-loop s (fx+ e 2) b 0 65536 nil nil)
                  ((res/Err err) (res/Err err))
                  ((res/Ok ts)
                   (match (check-forbidden-tokens ts 0 (len ts) web)
                     ((res/Err err) (res/Err err))
-                    ((res/Ok _) (check-template s (+ b 1) n web)))))))))))
+                    ((res/Ok _) (check-template s (fx+ b 1) n web)))))))))))
 
   ;; Decode a cooked template segment within cap, normalizing CRLF, eliding line continuations, and rejecting octal escapes.
   (def decode-template ((s str) (i i64) (end i64) (cap i64) (sb !strbuf)) -> (? str)
@@ -428,44 +432,44 @@
   (def lex-loop ((s str) (i i64) (n i64) (cnt i64) (max-toks i64) (acc (list JTok)) (nl bool))
       -> (res/Result (vec JTok) str)
     (cond
-      ((>= cnt max-toks) (res/Err "ERR_LIMIT: JS token count exceeded"))
-      ((>= i n) (res/Ok (apply vec (reverse (cons (make-jtok "eof" "" t) acc)))))
-      ((jws? (byte s i)) (lex-loop s (+ i 1) n cnt max-toks acc (or nl (= (byte s i) 10) (= (byte s i) 13))))
-      ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 47))
-       (lex-loop s (skip-line s (+ i 2) n) n cnt max-toks acc nl))
-      ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 42))
-       (let ((e (skip-block-comment s (+ i 2) n)))
-         (lex-loop s e n cnt max-toks acc (or nl (span-has-nl? s (+ i 2) e)))))
-      ((= (byte s i) 96)
-       (let ((end (template-end s (+ i 1) n 0)))
-         (if (< end 0) (res/Err "SyntaxError: malformed or too-deep template literal")
-           (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "tpl" (sub s i end) nl) acc) nil))))
-      ((or (= (byte s i) 34) (= (byte s i) 39))
-       (let ((end (scan-str-end s (+ i 1) n (byte s i))))
-         (if (< end 0)
+      ((fx>= cnt max-toks) (res/Err "ERR_LIMIT: JS token count exceeded"))
+      ((fx>= i n) (res/Ok (apply vec (reverse (cons (make-jtok "eof" "" t) acc)))))
+      ((jws? (byte s i)) (lex-loop s (fx+ i 1) n cnt max-toks acc (or nl (fx= (byte s i) 10) (fx= (byte s i) 13))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 47))
+       (lex-loop s (skip-line s (fx+ i 2) n) n cnt max-toks acc nl))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 42))
+       (let ((e (skip-block-comment s (fx+ i 2) n)))
+         (lex-loop s e n cnt max-toks acc (or nl (span-has-nl? s (fx+ i 2) e)))))
+      ((fx= (byte s i) 96)
+       (let ((end (template-end s (fx+ i 1) n 0)))
+         (if (fx< end 0) (res/Err "SyntaxError: malformed or too-deep template literal")
+           (lex-loop s end n (fx+ cnt 1) max-toks (cons (make-jtok "tpl" (sub s i end) nl) acc) nil))))
+      ((or (fx= (byte s i) 34) (fx= (byte s i) 39))
+       (let ((end (scan-str-end s (fx+ i 1) n (byte s i))))
+         (if (fx< end 0)
            (res/Err "SyntaxError: unterminated JS string")
-           (let ((sv (unescape-js-str s (+ i 1) end (strbuf-new (- end (+ i 1))))))
+           (let ((sv (unescape-js-str s (fx+ i 1) end (strbuf-new (fx- end (fx+ i 1))))))
              (if (null sv)
                (res/Err "SyntaxError: invalid escape sequence in JS string")
-               (lex-loop s (+ end 1) n (+ cnt 1) max-toks (cons (make-jtok "str" sv nl) acc) nil))))))
+               (lex-loop s (fx+ end 1) n (fx+ cnt 1) max-toks (cons (make-jtok "str" sv nl) acc) nil))))))
       ((jalpha? (byte s i))
        (let ((end (scan-ident s i n)))
          (if (fx> (fx- end i) 4096)
            (res/Err "SyntaxError: JS identifier exceeds 4096 bytes")
-           (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end) nl) acc) nil))))
-      ((or (jdigit? (byte s i)) (and (= (byte s i) 46) (< (+ i 1) n) (jdigit? (byte s (+ i 1)))))
+           (lex-loop s end n (fx+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end) nl) acc) nil))))
+      ((or (jdigit? (byte s i)) (and (fx= (byte s i) 46) (fx< (fx+ i 1) n) (jdigit? (byte s (fx+ i 1)))))
        (let ((end (scan-num-strict s i n)))
-         (if (< end 0)
+         (if (fx< end 0)
            (res/Err "SyntaxError: invalid numeric literal")
-           (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "num" (sub s i end) nl) acc) nil))))
+           (lex-loop s end n (fx+ cnt 1) max-toks (cons (make-jtok "num" (sub s i end) nl) acc) nil))))
       (t
        (let ((k (op-len s i n)))
-         (lex-loop s (+ i k) n (+ cnt 1) max-toks (cons (make-jtok (if (= k 1) "punc" "op") (sub s i (+ i k)) nl) acc)
+         (lex-loop s (fx+ i k) n (fx+ cnt 1) max-toks (cons (make-jtok (if (fx= k 1) "punc" "op") (sub s i (fx+ i k)) nl) acc)
                    nil)))))
 
   ;; Find the newline ending a line comment.
   (def- skip-line ((s str) (i i64) (n i64)) -> i64
-    (if (or (>= i n) (= (byte s i) 10)) i (skip-line s (+ i 1) n)))
+    (if (or (fx>= i n) (fx= (byte s i) 10)) i (skip-line s (fx+ i 1) n)))
 
   ;; End index of the run of decimal digits of s starting at i.
   (def- digits-end ((s str) (i i64) (n i64)) -> i64
@@ -524,37 +528,30 @@
 
   ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
   (def dom-attr-allowed? ((k str)) -> bool
-    (let ((lo (bytes-ascii-downcase k)))
-      (or (equal lo "id") (equal lo "class") (equal lo "title") (equal lo "alt")
-          (equal lo "aria-label") (equal lo "role") (equal lo "data-value") (equal lo "placeholder"))))
+    (lim/tbl-has? ";id;class;title;alt;aria-label;role;data-value;placeholder;" (bytes-ascii-downcase k)))
 
   ;; Safe bounds-checked token lookup returning EOF sentinel on out-of-range index.
   (def tok-at ((toks (vec JTok)) (i i64)) -> JTok
-    (if (or (< i 0) (>= i (len toks))) (make-jtok "eof" "" t) (at toks i)))
+    (if (or (fx< i 0) (fx>= i (len toks))) (make-jtok "eof" "" t) (at toks i)))
 
   ;; Kind-aware token tests (as js_compile.aln's tok-sym? / tok-id?): only the lexer's kind says what a token is, so
   ;; a string literal such as "{", ";", "=", "if", "var" or "for" never acts as punctuation, an operator or a keyword.
   ;; They are macros so every value and kind compare stays a fast compare against a literal, and the value is compared
   ;; first, so a mismatch (the common case in dispatch chains) costs no kind compare.
-  ;; Test the lexer tag, not the spelling of a token.
-  (defmacro kind-is? (tk k)
-    `(equal (jtok-kind ,tk) ,k))
+  (def- kind-is? ((tk JTok) (k str)) -> bool (equal (jtok-kind tk) k))
 
   ;; Match punctuation without mistaking a string literal for syntax.
-  (defmacro punc-tok? (tk s)
-    `(let ((ptok ,tk)) (and (equal (jtok-val ptok) ,s) (kind-is? ptok "punc"))))
+  (def- punc-tok? ((tk JTok) (s str)) -> bool (and (equal (jtok-val tk) s) (equal (jtok-kind tk) "punc")))
 
   ;; Match punctuation at a possibly out-of-range token index.
-  (defmacro tok-punc? (toks i s)
-    `(punc-tok? (tok-at ,toks ,i) ,s))
+  (def- tok-punc? ((toks (vec JTok)) (i i64) (s str)) -> bool (punc-tok? (tok-at toks i) s))
 
   ;; Match a keyword or name without accepting quoted text.
-  (defmacro tok-id? (toks i s)
-    `(let ((itok (tok-at ,toks ,i))) (and (equal (jtok-val itok) ,s) (kind-is? itok "id"))))
+  (def- tok-id? ((toks (vec JTok)) (i i64) (s str)) -> bool
+    (let ((itok (tok-at toks i))) (and (equal (jtok-val itok) s) (equal (jtok-kind itok) "id"))))
 
   ;; True when tk is a punctuation or operator token (not a string literal spelling one).
-  (defmacro sym-tok? (tk)
-    `(let ((stok ,tk)) (or (kind-is? stok "punc") (kind-is? stok "op"))))
+  (def- sym-tok? ((tk JTok)) -> bool (let ((k (jtok-kind tk))) (or (equal k "punc") (equal k "op"))))
 
   ;; Text of the token at i when it is punctuation or an operator ("" otherwise), for separator dispatch.
   (def tok-sym ((toks (vec JTok)) (i i64)) -> str
@@ -566,37 +563,37 @@
 
   ;; Copy JArr elements [lo, hi) into a new vec.
   (def (jarr-slice-go Elem) ((xs (vec Elem)) (i i64) (hi i64) (acc (list Elem))) -> (vec Elem)
-    (if (>= i hi) (apply vec (reverse acc)) (jarr-slice-go xs (+ i 1) hi (cons (at xs i) acc))))
+    (if (fx>= i hi) (apply vec (reverse acc)) (jarr-slice-go xs (fx+ i 1) hi (cons (at xs i) acc))))
 
   ;; Copy the requested array range into an ordered list for bulk construction.
   (def (jarr-to-list Elem) ((xs (vec Elem)) (i i64) (n i64) (acc (list Elem))) -> (list Elem)
-    (if (>= i n) (reverse acc) (jarr-to-list xs (+ i 1) n (cons (at xs i) acc))))
+    (if (fx>= i n) (reverse acc) (jarr-to-list xs (fx+ i 1) n (cons (at xs i) acc))))
 
   ;; O(total-bytes) strbuf Array.join with hard output cap (no quadratic string concatenation!).
-  (def (jarr-join-go Elem) ((display (fn (Elem) str)) (xs (vec Elem)) (i i64) (n i64) (sep str) (sb !strbuf) (cur i64) (cap i64)) -> (res/Result str str)
-    (if (>= i n)
+  (def- (jarr-join-go Elem) ((display (fn (Elem) str)) (xs (vec Elem)) (i i64) (n i64) (sep str) (sb !strbuf) (cur i64) (cap i64)) -> (res/Result str str)
+    (if (fx>= i n)
       (res/Ok (strbuf-to-str sb))
       (let* ((piece (funcall display (at xs i)))
-             (add (if (= i 0) (len piece) (+ (len sep) (len piece))))
-             (nxt (+ cur add)))
-        (if (> nxt cap)
+             (add (if (fx= i 0) (len piece) (fx+ (len sep) (len piece))))
+             (nxt (fx+ cur add)))
+        (if (fx> nxt cap)
           (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-          (let* (((s1 !strbuf) (if (= i 0) sb (strbuf-push-str! sb sep)))
+          (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb sep)))
                  ((s2 !strbuf) (strbuf-push-str! s1 piece)))
-            (jarr-join-go display xs (+ i 1) n sep s2 nxt cap))))))
+            (jarr-join-go display xs (fx+ i 1) n sep s2 nxt cap))))))
 
   ;; Scan a bounded array range with the caller's equality relation, or return -1.
-  (def (jarr-index-of-go Elem) ((same? (fn (Elem Elem) bool)) (xs (vec Elem)) (i i64) (n i64) (target Elem)) -> i64
+  (def- (jarr-index-of-go Elem) ((same? (fn (Elem Elem) bool)) (xs (vec Elem)) (i i64) (n i64) (target Elem)) -> i64
     (cond
-      ((>= i n) -1)
+      ((fx>= i n) -1)
       ((funcall same? (at xs i) target) i)
-      (t (jarr-index-of-go same? xs (+ i 1) n target))))
+      (t (jarr-index-of-go same? xs (fx+ i 1) n target))))
 
   ;; Scan class tokens lazily for an exact, whitespace-delimited match.
   (def- dom-class-has-go ((cls-s str) (want str) (i i64) (n i64)) -> bool
     (cond
-      ((>= i n) nil)
-      ((jws? (byte cls-s i)) (dom-class-has-go cls-s want (+ i 1) n))
+      ((fx>= i n) nil)
+      ((jws? (byte cls-s i)) (dom-class-has-go cls-s want (fx+ i 1) n))
       (t
        (let ((e (scan-non-ws cls-s i n)))
          (if (equal (sub cls-s i e) want) t (dom-class-has-go cls-s want e n))))))
@@ -607,39 +604,39 @@
 
   ;; Stop at the first delimiter of a class token.
   (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
-    (if (or (>= i n) (jws? (byte s i))) i (scan-non-ws s (+ i 1) n)))
+    (if (or (fx>= i n) (jws? (byte s i))) i (scan-non-ws s (fx+ i 1) n)))
 
   ;; Find a delimiter in a byte range, or return -1 if absent.
   (def- find-byte-pos ((s str) (i i64) (n i64) (ch i64)) -> i64
     (cond
-      ((>= i n) -1)
-      ((= (byte s i) ch) i)
-      (t (find-byte-pos s (+ i 1) n ch))))
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-byte-pos s (fx+ i 1) n ch))))
 
   ;; Match a mediated JsDomNode against a simple CSS selector (#id, .class, tag, tag.class, [attr=val]).
   ;; Preserves exact case for #id, .class, and attribute values; case-folds only HTML tag & attribute names (M8 fix).
   (def dom-node-matches-sel? ((id str) (tag str) (attrs (map str str)) (sel0 str)) -> bool
     (let ((n (len sel0)))
       (cond
-        ((= n 0) nil)
+        ((fx= n 0) nil)
         ((equal sel0 "*") t)
-        ((= (byte sel0 0) 35) (equal id (sub sel0 1 n)))
-        ((= (byte sel0 0) 46) (dom-class-has? (get-or attrs "class" "") (sub sel0 1 n)))
-        ((and (= (byte sel0 0) 91) (= (byte sel0 (- n 1)) 93))
-         (let* ((inner (sub sel0 1 (- n 1))) (eqp (find-byte-pos inner 0 (len inner) 61)))
-           (if (< eqp 0)
+        ((fx= (byte sel0 0) 35) (equal id (sub sel0 1 n)))
+        ((fx= (byte sel0 0) 46) (dom-class-has? (get-or attrs "class" "") (sub sel0 1 n)))
+        ((and (fx= (byte sel0 0) 91) (fx= (byte sel0 (fx- n 1)) 93))
+         (let* ((inner (sub sel0 1 (fx- n 1))) (eqp (find-byte-pos inner 0 (len inner) 61)))
+           (if (fx< eqp 0)
              (has attrs (bytes-ascii-downcase inner))
              (let* ((ak (bytes-ascii-downcase (sub inner 0 eqp)))
-                    (av0 (sub inner (+ eqp 1) (len inner)))
-                    (av (if (and (>= (len av0) 2) (or (= (byte av0 0) 34) (= (byte av0 0) 39)))
-                          (sub av0 1 (- (len av0) 1))
+                    (av0 (sub inner (fx+ eqp 1) (len inner)))
+                    (av (if (and (fx>= (len av0) 2) (or (fx= (byte av0 0) 34) (fx= (byte av0 0) 39)))
+                          (sub av0 1 (fx- (len av0) 1))
                           av0)))
                (equal (get-or attrs ak "") av)))))
         (t
          (let ((dot (find-byte-pos sel0 0 n 46)))
-           (if (> dot 0)
+           (if (fx> dot 0)
              (and (equal (bytes-ascii-downcase tag) (bytes-ascii-downcase (sub sel0 0 dot)))
-                  (dom-class-has? (get-or attrs "class" "") (sub sel0 (+ dot 1) n)))
+                  (dom-class-has? (get-or attrs "class" "") (sub sel0 (fx+ dot 1) n)))
              (equal (bytes-ascii-downcase tag) (bytes-ascii-downcase sel0))))))))
 
   ;; Collision-free length-prefixed listener key `(len id):id:event` (H3 fix).
@@ -648,7 +645,7 @@
 
   ;; Count total listeners across the entire JsRealm to enforce realm-wide cap (H3 fix).
   (def total-listeners-go ((ls (map str (list str))) (ks (list str)) (acc i64)) -> i64
-    (if (null ks) acc (total-listeners-go ls (cdr ks) (+ acc (len (get ls (car ks)))))))
+    (if (null ks) acc (total-listeners-go ls (cdr ks) (fx+ acc (len (get ls (car ks)))))))
 
   ;; Check whether a classList token is valid (non-empty and contains no ASCII whitespace, M8 fix).
   (def- class-tok-valid-go? ((s str) (i i64) (n i64)) -> bool
@@ -659,7 +656,7 @@
 
   ;; Reject empty or multi-token operations before updating a class list.
   (def class-tok-valid? ((s str)) -> bool
-    (and (> (len s) 0) (class-tok-valid-go? s 0 (len s))))
+    (and (fx> (len s) 0) (class-tok-valid-go? s 0 (len s))))
 
   ;; Copy the class tokens other than the removed token in their existing order (O(N) via !strbuf).
   (def- class-remove-go! ((cur str) (tok str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -680,7 +677,7 @@
         ((equal op "add")
          (cond
            (has-t cur)
-           ((= (len cur) 0) tok)
+           ((fx= (len cur) 0) tok)
            (t (cat cur " " tok))))
         ((equal op "remove") (if (not has-t) cur (class-remove-go! cur tok 0 (len cur) (strbuf-new (len cur)))))
         ((equal op "toggle") (class-update cur (if has-t "remove" "add") tok))
@@ -688,17 +685,17 @@
 
   ;; Double-quoted JS literal that the legacy lexer reads back byte for byte.
   (def- js-quote ((s str)) -> str
-    (strbuf-to-str (quote-go s 0 (len s) nil (strbuf-push-byte! (strbuf-new (+ (len s) 2)) 34))))
+    (strbuf-to-str (quote-go s 0 (len s) nil (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34))))
 
   ;; Source text that re-lexes to exactly toks[i, b) (line breaks kept for statement splitting).
   (def- toks-src-go ((toks (vec JTok)) (i i64) (b i64) (sb !strbuf)) -> str
-    (if (>= i b)
+    (if (fx>= i b)
       (strbuf-to-str sb)
       (let* ((tk (tok-at toks i))
              (k (jtok-kind tk))
              (piece (if (equal k "str") (js-quote (jtok-val tk)) (jtok-val tk)))
              ((s1 !strbuf) (strbuf-push-byte! sb (if (jtok-nl tk) 10 32))))
-        (toks-src-go toks (+ i 1) b (strbuf-push-str! s1 piece)))))
+        (toks-src-go toks (fx+ i 1) b (strbuf-push-str! s1 piece)))))
 
   ;; Source text of tokens [a, b).
   (def toks-src ((toks (vec JTok)) (a i64) (b i64)) -> str
@@ -706,11 +703,11 @@
 
   ;; Detect a line break between adjacent expression-ending and statement-starting tokens.
   (def- expr-line-end? ((toks (vec JTok)) (i i64) (tk JTok)) -> bool
-    (let* ((prev (tok-at toks (- i 1))) (s (jtok-val prev)) (k (jtok-kind tk)) (op (tok-sym toks (- i 1))))
-      (and (jtok-nl tk) (or (equal k "id") (equal k "str") (equal k "num") (equal k "tpl"))
-           (or (kind-is? prev "str") (kind-is? prev "num") (kind-is? prev "tpl")
-               (and (kind-is? prev "id") (not (or (equal s "typeof") (equal s "new") (equal s "void") (equal s "delete"))))
-               (equal op ")") (equal op "]") (equal op "}") (equal op "++") (equal op "--")))))
+    (let* ((prev (tok-at toks (fx- i 1))) (s (jtok-val prev)) (k (jtok-kind tk)) (pk (jtok-kind prev)) (op (tok-sym toks (fx- i 1))))
+      (and (jtok-nl tk) (lim/tbl-has? ";id;str;num;tpl;" k)
+           (or (lim/tbl-has? ";str;num;tpl;" pk)
+               (and (equal pk "id") (not (lim/tbl-has? ";typeof;new;void;delete;" s)))
+               (lim/tbl-has? ";);];};++;--;" op)))))
 
   ;; Operand end for short-circuit modes 0..2, full expression (3), or arrow body with ASI (4).
   ;; Every mode stops at `,`, `;` or an unmatched closer.
@@ -719,32 +716,32 @@
            (v (if (sym-tok? tk) (jtok-val tk) "")))
       (cond
         ((kind-is? tk "eof") i)
-        ((or (equal v "(") (equal v "[") (equal v "{")) (skip-expr toks (+ i 1) s0 (+ d 1) mode q))
-        ((or (equal v ")") (equal v "]") (equal v "}")) (if (= d 0) i (skip-expr toks (+ i 1) s0 (- d 1) mode q)))
-        ((> d 0) (skip-expr toks (+ i 1) s0 d mode q))
-        ((and (= mode 4) (> i s0) (expr-line-end? toks i tk)) i)
+        ((or (equal v "(") (equal v "[") (equal v "{")) (skip-expr toks (fx+ i 1) s0 (fx+ d 1) mode q))
+        ((or (equal v ")") (equal v "]") (equal v "}")) (if (fx= d 0) i (skip-expr toks (fx+ i 1) s0 (fx- d 1) mode q)))
+        ((fx> d 0) (skip-expr toks (fx+ i 1) s0 d mode q))
+        ((and (fx= mode 4) (fx> i s0) (expr-line-end? toks i tk)) i)
         ((or (equal v ",") (equal v ";")) i)
-        ((equal v "?") (if (< mode 2) i (skip-expr toks (+ i 1) s0 d mode (+ q 1))))
-        ((equal v ":") (if (= q 0) i (skip-expr toks (+ i 1) s0 d mode (- q 1))))
-        ((and (equal v "&&") (= mode 0)) i)
-        ((and (or (equal v "||") (equal v "??")) (<= mode 1)) i)
-        (t (skip-expr toks (+ i 1) s0 d mode q)))))
+        ((equal v "?") (if (fx< mode 2) i (skip-expr toks (fx+ i 1) s0 d mode (fx+ q 1))))
+        ((equal v ":") (if (fx= q 0) i (skip-expr toks (fx+ i 1) s0 d mode (fx- q 1))))
+        ((and (equal v "&&") (fx= mode 0)) i)
+        ((and (or (equal v "||") (equal v "??")) (fx<= mode 1)) i)
+        (t (skip-expr toks (fx+ i 1) s0 d mode q)))))
 
   ;; Parameter names of `(a, b, ...)` starting just past `(`: (names . index past `)`), index -1 when malformed
   ;; (default values, rest parameters and destructuring are unsupported).
   (def parse-params ((toks (vec JTok)) (i i64) (acc (list str))) -> (pair (list str) i64)
     (let ((nm (tok-name toks i)))
       (cond
-        ((and (null acc) (tok-punc? toks i ")")) (cons nil (+ i 1)))
+        ((and (null acc) (tok-punc? toks i ")")) (cons nil (fx+ i 1)))
         ((or (equal nm "") (js-prop-forbidden? nm)) (cons nil -1))
-        ((tok-punc? toks (+ i 1) ",") (parse-params toks (+ i 2) (cons nm acc)))
-        ((tok-punc? toks (+ i 1) ")") (cons (reverse (cons nm acc)) (+ i 2)))
+        ((tok-punc? toks (fx+ i 1) ",") (parse-params toks (fx+ i 2) (cons nm acc)))
+        ((tok-punc? toks (fx+ i 1) ")") (cons (reverse (cons nm acc)) (fx+ i 2)))
         (t (cons nil -1)))))
 
   ;; True when an arrow function `(params) =>` starts at the `(` at pos.
   (def arrow-paren? ((toks (vec JTok)) (pos i64)) -> bool
-    (let ((pp (parse-params toks (+ pos 1) nil)))
-      (and (>= (cdr pp) 0) (equal (tok-sym toks (cdr pp)) "=>"))))
+    (let ((pp (parse-params toks (fx+ pos 1) nil)))
+      (and (fx>= (cdr pp) 0) (equal (tok-sym toks (cdr pp)) "=>"))))
 
   ;; Whole-string ECMA-262 ToNumber for strings (decimal, Infinity, or unsigned 0x/0o/0b, else NaN).
   (def str-to-num ((s str)) -> f64
@@ -758,18 +755,18 @@
 
   ;; Index after JS whitespace from i.
   (def skip-jws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (jws? (byte s i))) (skip-jws s (+ i 1) n) i))
+    (if (and (fx< i n) (jws? (byte s i))) (skip-jws s (fx+ i 1) n) i))
 
   ;; True when pos starts `x++`, `x--`, `++x` or `--x`.
   (def incdec-at? ((toks (vec JTok)) (pos i64)) -> bool
-    (let ((a (tok-sym toks pos)) (b (tok-sym toks (+ pos 1))))
-      (or (and (or (equal a "++") (equal a "--")) (kind-is? (tok-at toks (+ pos 1)) "id"))
+    (let ((a (tok-sym toks pos)) (b (tok-sym toks (fx+ pos 1))))
+      (or (and (or (equal a "++") (equal a "--")) (kind-is? (tok-at toks (fx+ pos 1)) "id"))
           (and (kind-is? (tok-at toks pos) "id") (or (equal b "++") (equal b "--"))
-               (not (jtok-nl (tok-at toks (+ pos 1))))))))
+               (not (jtok-nl (tok-at toks (fx+ pos 1))))))))
 
   ;; Position after an optional `;`.
   (def skip-semi ((toks (vec JTok)) (p i64)) -> i64
-    (if (tok-punc? toks p ";") (+ p 1) p))
+    (if (tok-punc? toks p ";") (fx+ p 1) p))
 
   ;; Recognize direct and optional named access without mistaking strings for operators.
   (def member-dot? ((toks (vec JTok)) (i i64)) -> bool
@@ -777,21 +774,21 @@
 
   ;; Start of the arguments to a named method call, or -1 when this is a property read.
   (def member-args ((toks (vec JTok)) (i i64)) -> i64
-    (cond ((tok-punc? toks i "(") (+ i 1))
-          ((and (equal (tok-sym toks i) "?.") (tok-punc? toks (+ i 1) "(")) (+ i 2)) (t -1)))
+    (cond ((tok-punc? toks i "(") (fx+ i 1))
+          ((and (equal (tok-sym toks i) "?.") (tok-punc? toks (fx+ i 1) "(")) (fx+ i 2)) (t -1)))
 
   ;; After a short-circuited optional access, skip only subsequent postfixes, not the rest of the expression.
   (def skip-optional-tail ((toks (vec JTok)) (i i64)) -> i64
     (let* ((op (tok-sym toks i))
-           (p (if (equal op "?.") (+ i 1) i))
+           (p (if (equal op "?.") (fx+ i 1) i))
            (br (tok-sym toks p)))
       (cond
         ((or (equal br "(") (equal br "["))
-         (let ((e (match-close toks (+ p 1) 0)))
-           (if (tok-punc? toks (- e 1) (if (equal br "(") ")" "]")) (skip-optional-tail toks e) -1)))
+         (let ((e (match-close toks (fx+ p 1) 0)))
+           (if (tok-punc? toks (fx- e 1) (if (equal br "(") ")" "]")) (skip-optional-tail toks e) -1)))
         ((or (equal op ".") (equal op "?."))
-         (let ((p1 (if (equal op ".") (+ i 1) p)))
-           (if (equal (tok-name toks p1) "") -1 (skip-optional-tail toks (+ p1 1)))))
+         (let ((p1 (if (equal op ".") (fx+ i 1) p)))
+           (if (equal (tok-name toks p1) "") -1 (skip-optional-tail toks (fx+ p1 1)))))
         (t i))))
 
   ;; Keep a serialized function listener callable after snapshots; the event methods have no browser side effects.
@@ -811,7 +808,7 @@
   ;; Bind parameters to arguments before a JS call, filling absent arguments with the supplied sentinel.
   (def (bind-args Elem) ((keys (list str)) (args (vec Elem)) (missing Elem) (i i64) (vars (map str Elem))) -> (map str Elem)
     (if (null keys) vars
-      (bind-args (cdr keys) args missing (+ i 1) (put vars (car keys) (if (< i (len args)) (at args i) missing)))))
+      (bind-args (cdr keys) args missing (fx+ i 1) (put vars (car keys) (if (fx< i (len args)) (at args i) missing)))))
 
   ;; Restore only the scoped keys after a JS call, keeping its other variable changes.
   (def (restore-bindings Elem) ((keys (list str)) (old (map str Elem)) (cur (map str Elem))) -> (map str Elem)
@@ -838,45 +835,42 @@
     (let* ((tk (tok-at toks i)) (v (if (sym-tok? tk) (jtok-val tk) "")))
       (cond
         ((kind-is? tk "eof") i)
-        ((or (equal v "(") (equal v "[") (equal v "{")) (match-close toks (+ i 1) (+ d 1)))
-        ((or (equal v ")") (equal v "]") (equal v "}")) (if (= d 0) (+ i 1) (match-close toks (+ i 1) (- d 1))))
-        (t (match-close toks (+ i 1) d)))))
+        ((or (equal v "(") (equal v "[") (equal v "{")) (match-close toks (fx+ i 1) (fx+ d 1)))
+        ((or (equal v ")") (equal v "]") (equal v "}")) (if (fx= d 0) (fx+ i 1) (match-close toks (fx+ i 1) (fx- d 1))))
+        (t (match-close toks (fx+ i 1) d)))))
 
   ;; Inert text of markup assigned through innerHTML in a web realm: tags are dropped, never parsed or executed.
   (def strip-markup ((s str) (i i64) (n i64) (in-tag bool) (sb !strbuf)) -> str
     (cond
-      ((>= i n) (strbuf-to-str sb))
-      (in-tag (strip-markup s (+ i 1) n (not (= (byte s i) 62)) sb))
-      ((= (byte s i) 60) (strip-markup s (+ i 1) n t sb))
-      (t (strip-markup s (+ i 1) n nil (strbuf-push-byte! sb (byte s i))))))
+      ((fx>= i n) (strbuf-to-str sb))
+      (in-tag (strip-markup s (fx+ i 1) n (not (fx= (byte s i) 62)) sb))
+      ((fx= (byte s i) 60) (strip-markup s (fx+ i 1) n t sb))
+      (t (strip-markup s (fx+ i 1) n nil (strbuf-push-byte! sb (byte s i))))))
 
   ;; Attribute key behind a writable web element property (className -> class), or "".
   (def elem-attr-key ((p str)) -> str
-    (cond ((equal p "className") "class") ((equal p "value") "value") ((equal p "title") "title")
-          ((equal p "placeholder") "placeholder") ((equal p "alt") "alt") ((equal p "checked") "js.checked")
-          ((equal p "disabled") "js.disabled") ((equal p "src") "src") ((equal p "href") "href") (t "")))
+    (lim/tbl-str ";className=class;value=value;title=title;placeholder=placeholder;alt=alt;checked=js.checked;disabled=js.disabled;src=src;href=href;" p))
 
   ;; Index after the balanced `( ... )` starting at i (i itself when no `(` is there).
   (def- paren-end ((toks (vec JTok)) (i i64)) -> i64
-    (if (tok-punc? toks i "(") (match-close toks (+ i 1) 0) i))
+    (if (tok-punc? toks i "(") (match-close toks (fx+ i 1) 0) i))
 
   ;; Generic statement end: past `;` at depth 0, or before an unmatched closer, ASI line break, or EOF.
   (def- generic-end ((toks (vec JTok)) (i i64) (s0 i64) (d i64)) -> i64
     (let* ((tk (tok-at toks i)) (v (if (sym-tok? tk) (jtok-val tk) "")))
       (cond
         ((kind-is? tk "eof") i)
-        ((or (equal v "(") (equal v "[") (equal v "{")) (generic-end toks (+ i 1) s0 (+ d 1)))
-        ((or (equal v ")") (equal v "]") (equal v "}")) (if (= d 0) i (generic-end toks (+ i 1) s0 (- d 1))))
-        ((> d 0) (generic-end toks (+ i 1) s0 d))
-        ((equal v ";") (+ i 1))
-        (t (generic-end toks (+ i 1) s0 d)))))
+        ((or (equal v "(") (equal v "[") (equal v "{")) (generic-end toks (fx+ i 1) s0 (fx+ d 1)))
+        ((or (equal v ")") (equal v "]") (equal v "}")) (if (fx= d 0) i (generic-end toks (fx+ i 1) s0 (fx- d 1))))
+        ((fx> d 0) (generic-end toks (fx+ i 1) s0 d))
+        ((equal v ";") (fx+ i 1))
+        (t (generic-end toks (fx+ i 1) s0 d)))))
 
   ;; Effectful globals evaluated by the VM itself; pure builtins (Math, JSON, Number, String methods, ...) are
   ;; JNative values that browser.js_compile installs into web realms.
   (def vm-global? ((vl str)) -> bool
-    (or (equal vl "console") (equal vl "alert") (equal vl "setTimeout") (equal vl "setInterval")
-        (equal vl "clearTimeout") (equal vl "clearInterval") (equal vl "queueMicrotask")
-        (equal vl "requestAnimationFrame") (equal vl "addEventListener") (equal vl "window") (equal vl "globalThis")))
+    (and (fx>= (len vl) 5)
+         (lim/tbl-has? ";console;alert;setTimeout;setInterval;clearTimeout;clearInterval;queueMicrotask;requestAnimationFrame;addEventListener;window;globalThis;" vl)))
 
   ;; O(1)-stack iterative scan for an if/else body (handles arbitrarily deep `if(...)if(...)...` chains).
   (def- body-end-loop ((toks (vec JTok)) (i i64) (open i64)) -> i64
@@ -897,9 +891,9 @@
   (def- block-end ((toks (vec JTok)) (pos i64) (depth i64) (checked bool)) -> i64
     (let* ((tk (tok-at toks pos)) (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
       (cond ((equal (jtok-kind tk) "eof") (if checked -1 pos))
-            ((equal v "{") (block-end toks (+ pos 1) (+ depth 1) checked))
-            ((equal v "}") (if (= depth 1) (+ pos 1) (block-end toks (+ pos 1) (- depth 1) checked)))
-            (t (block-end toks (+ pos 1) depth checked)))))
+            ((equal v "{") (block-end toks (fx+ pos 1) (fx+ depth 1) checked))
+            ((equal v "}") (if (fx= depth 1) (fx+ pos 1) (block-end toks (fx+ pos 1) (fx- depth 1) checked)))
+            (t (block-end toks (fx+ pos 1) depth checked)))))
 
   ;; Skip a balanced `{ ... }` block, returning -1 when EOF is reached before its matching `}` closes.
   (def skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64 (block-end toks pos depth t))
@@ -911,10 +905,10 @@
   ;; (punctuation and identifier tokens only, so string literals cannot stand in), and at least one of them follows.
   (def try-shape-err ((toks (vec JTok)) (after-try i64) (has-catch bool) (after-catch i64) (has-fin bool)) -> str
     (cond
-      ((and has-catch (not (and (tok-punc? toks (+ after-try 1) "(") (not (equal (tok-name toks (+ after-try 2)) ""))
-                                (tok-punc? toks (+ after-try 3) ")") (tok-punc? toks (+ after-try 4) "{"))))
+      ((and has-catch (not (and (tok-punc? toks (fx+ after-try 1) "(") (not (equal (tok-name toks (fx+ after-try 2)) ""))
+                                (tok-punc? toks (fx+ after-try 3) ")") (tok-punc? toks (fx+ after-try 4) "{"))))
        "SyntaxError: catch expects '(name) {'")
-      ((and has-fin (not (tok-punc? toks (+ after-catch 1) "{"))) "SyntaxError: finally expects '{'")
+      ((and has-fin (not (tok-punc? toks (fx+ after-catch 1) "{"))) "SyntaxError: finally expects '{'")
       ((not (or has-catch has-fin)) "SyntaxError: missing catch or finally after try")
       (t "")))
 
@@ -925,43 +919,43 @@
            (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
       (cond
         ((equal (jtok-kind tk) "eof") (vec -1 -1 -1))
-        ((or (equal v "(") (equal v "[") (equal v "{")) (for-header-scan toks (+ i 1) (+ d 1) s1 s2))
-        ((and (equal v ")") (= d 0)) (if (and (>= s1 0) (>= s2 0)) (vec s1 s2 i) (vec -1 -1 -1)))
+        ((or (equal v "(") (equal v "[") (equal v "{")) (for-header-scan toks (fx+ i 1) (fx+ d 1) s1 s2))
+        ((and (equal v ")") (fx= d 0)) (if (and (fx>= s1 0) (fx>= s2 0)) (vec s1 s2 i) (vec -1 -1 -1)))
         ((or (equal v ")") (equal v "]") (equal v "}"))
-         (if (= d 0) (vec -1 -1 -1) (for-header-scan toks (+ i 1) (- d 1) s1 s2)))
-        ((and (equal v ";") (= d 0))
-         (cond ((< s1 0) (for-header-scan toks (+ i 1) d i s2))
-               ((< s2 0) (for-header-scan toks (+ i 1) d s1 i))
+         (if (fx= d 0) (vec -1 -1 -1) (for-header-scan toks (fx+ i 1) (fx- d 1) s1 s2)))
+        ((and (equal v ";") (fx= d 0))
+         (cond ((fx< s1 0) (for-header-scan toks (fx+ i 1) d i s2))
+               ((fx< s2 0) (for-header-scan toks (fx+ i 1) d s1 i))
                (t (vec -1 -1 -1))))
-        (t (for-header-scan toks (+ i 1) d s1 s2)))))
+        (t (for-header-scan toks (fx+ i 1) d s1 s2)))))
 
   ;; True when tokens [pos, end) are empty or one plain `ID = expr` assignment head (for-loop init and step forms);
   ;; `var?` also admits a `var ID = expr` init. `let`/`const` heads are refused: their per-iteration block scoping
   ;; is not modelled by js_vm's flat variables (the JBC fast path refuses them too).
   (def for-clause-ok? ((toks (vec JTok)) (pos i64) (end i64) (var? bool)) -> bool
     (let ((tk (tok-at toks pos)))
-      (or (= pos end)
+      (or (fx= pos end)
           (and (equal (jtok-kind tk) "id") (not (equal (jtok-val tk) "let")) (not (equal (jtok-val tk) "const"))
-               (not (equal (jtok-val tk) "var")) (tok-punc? toks (+ pos 1) "="))
+               (not (equal (jtok-val tk) "var")) (tok-punc? toks (fx+ pos 1) "="))
           (and var? (tok-id? toks pos "var")))))
 
   ;; True for an ASCII digit.
-  (def fg-dig? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  (def fg-dig? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
   ;; End of the digit run of s from i.
   (def- dig-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (fg-dig? (byte s i))) (dig-end s (+ i 1) n) i))
+    (if (and (fx< i n) (fg-dig? (byte s i))) (dig-end s (fx+ i 1) n) i))
 
   ;; True for JS/HTML whitespace (space, tab, LF, CR, FF).
-  (def fg-ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13) (= b 12)))
+  (def fg-ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
 
   ;; Index after whitespace from i.
-  (def fg-skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (fg-ws? (byte s i))) (fg-skip-ws s (+ i 1) n) i))
+  (def- fg-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fg-ws? (byte s i))) (fg-skip-ws s (fx+ i 1) n) i))
 
   ;; Index before trailing whitespace down to lo.
-  (def fg-trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (> i lo) (fg-ws? (byte s (- i 1)))) (fg-trim-r s (- i 1) lo) i))
+  (def- fg-trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fg-ws? (byte s (fx- i 1)))) (fg-trim-r s (fx- i 1) lo) i))
 
   ;; s trimmed of whitespace.
   (def fg-trim ((s str)) -> str
@@ -1002,22 +996,22 @@
   ;; Leading decimal number or Infinity of s after whitespace (`parseFloat` grammar): (value . end), end -1 when none.
   (def num-prefix ((s str) (i0 i64) (n i64)) -> (pair f64 i64)
     (let* ((i (js-skip-ws s i0 n))
-           (a (if (and (< i n) (or (= (byte s i) 45) (= (byte s i) 43))) (+ i 1) i))
+           (a (if (and (fx< i n) (or (fx= (byte s i) 45) (fx= (byte s i) 43))) (fx+ i 1) i))
            (ie (dig-end s a n))
-           (dot? (and (< ie n) (= (byte s ie) 46)))
-           (fe (if dot? (dig-end s (+ ie 1) n) ie)))
-      (if (not (or (> ie a) (> fe (+ ie 1))))
-        (if (and (<= (+ a 8) n) (equal (sub s a (+ a 8)) "Infinity"))
-          (cons (if (and (> a i) (= (byte s i) 45)) (f64/ -1.0 0.0) (f64/ 1.0 0.0)) (+ a 8))
+           (dot? (and (fx< ie n) (fx= (byte s ie) 46)))
+           (fe (if dot? (dig-end s (fx+ ie 1) n) ie)))
+      (if (not (or (fx> ie a) (fx> fe (fx+ ie 1))))
+        (if (and (fx<= (fx+ a 8) n) (equal (sub s a (fx+ a 8)) "Infinity"))
+          (cons (if (and (fx> a i) (fx= (byte s i) 45)) (f64/ -1.0 0.0) (f64/ 1.0 0.0)) (fx+ a 8))
           (cons (f64/ 0.0 0.0) -1))
-        (let* ((fe1 (if (and dot? (= fe (+ ie 1)) (> ie a)) (+ ie 1) fe))
-               (es (if (and (< fe1 n) (or (= (byte s fe1) 101) (= (byte s fe1) 69)))
-                     (if (and (< (+ fe1 1) n) (or (= (byte s (+ fe1 1)) 43) (= (byte s (+ fe1 1)) 45))) (+ fe1 2) (+ fe1 1))
+        (let* ((fe1 (if (and dot? (fx= fe (fx+ ie 1)) (fx> ie a)) (fx+ ie 1) fe))
+               (es (if (and (fx< fe1 n) (or (fx= (byte s fe1) 101) (fx= (byte s fe1) 69)))
+                     (if (and (fx< (fx+ fe1 1) n) (or (fx= (byte s (fx+ fe1 1)) 43) (fx= (byte s (fx+ fe1 1)) 45))) (fx+ fe1 2) (fx+ fe1 1))
                      fe1))
-               (ee (if (> es fe1) (dig-end s es n) fe1))
-               (e (if (and (> es fe1) (> ee es)) ee fe1))
+               (ee (if (fx> es fe1) (dig-end s es n) fe1))
+               (e (if (and (fx> es fe1) (fx> ee es)) ee fe1))
                (x (f64 (sub s a e))))
-          (cons (if (and (> a i) (= (byte s i) 45)) (f64* -1.0 x) x) e)))))
+          (cons (if (and (fx> a i) (fx= (byte s i) 45)) (f64* -1.0 x) x) e)))))
 
   ;; Numeric value of ASCII digit byte b in base r (2..36), or -1 when invalid.
   (def- radix-dig ((b i64) (r i64)) -> i64
@@ -1097,17 +1091,17 @@
       (f64/ 0.0 0.0)))
 
   ;; x multiplied k times into acc.
-  (def pow-go ((x f64) (k i64) (acc f64)) -> f64
+  (def- pow-go ((x f64) (k i64) (acc f64)) -> f64
     (if (<= k 0) acc (pow-go x (- k 1) (f64* acc x))))
 
   ;; Split s on sep (bytes when sep is empty), at most limit pieces.
   (def- js-split ((s str) (sep str) (i i64) (acc (list str)) (limit i64)) -> (list str)
     (cond
-      ((<= limit 0) (reverse acc))
-      ((equal sep "") (if (>= i (len s)) (reverse acc) (js-split s sep (+ i 1) (cons (sub s i (+ i 1)) acc) (- limit 1))))
+      ((fx<= limit 0) (reverse acc))
+      ((equal sep "") (if (fx>= i (len s)) (reverse acc) (js-split s sep (fx+ i 1) (cons (sub s i (fx+ i 1)) acc) (fx- limit 1))))
       (t (let ((j (string-find s sep i)))
-           (if (< j 0) (reverse (cons (sub s i (len s)) acc))
-             (js-split s sep (+ j (len sep)) (cons (sub s i j) acc) (- limit 1)))))))
+           (if (fx< j 0) (reverse (cons (sub s i (len s)) acc))
+             (js-split s sep (fx+ j (len sep)) (cons (sub s i j) acc) (fx- limit 1)))))))
 
   ;; Maximal suffix and period in one byte ordering, for Crochemore-Perrin two-way matching (as in lib/rope.aln).
   (def- max-suffix ((p str) (m i64) (rev bool) (ms i64) (j i64) (k i64) (period i64)) -> (pair i64 i64)
@@ -1137,7 +1131,7 @@
   ;; Prepare a reusable search. Short needles use the native SIMD search; long ones use constant-space two-way search.
   (def- replace-finder ((p str)) -> (fn (str i64) i64)
     (let ((m (len p)))
-      (if (<= m 64) (lambda ((s str) (start i64)) -> i64 (string-find s p start))
+      (if (fx<= m 64) (lambda ((s str) (start i64)) -> i64 (string-find s p start))
         (let* ((f1 (max-suffix p m nil -1 0 1 1)) (f2 (max-suffix p m t -1 0 1 1))
                (f (if (fx< (car f2) (car f1)) f1 f2))
                (split (fx+ 1 (car f))) (period (cdr f))
@@ -1149,18 +1143,18 @@
   ;; Append only after checking the capped length. Negative j means copy the final unmatched suffix.
   (def- str-replace-go ((s str) (find (fn (str i64) i64)) (m i64) (rep str) (all? bool) (i i64) (j i64)
                        (cap i64) (sb !strbuf)) -> (? str)
-    (let ((tail (if (< j 0) (len s) j)))
+    (let ((tail (if (fx< j 0) (len s) j)))
       (cond
-        ((> (+ (strbuf-len sb) (- tail i) (if (< j 0) 0 (len rep))) cap) nil)
-        ((< j 0) (strbuf-to-str (strbuf-push-slice! sb s i tail)))
-        (t (let* ((k (+ j m)) (next (if all? (funcall find s k) -1))
+        ((fx> (fx+ (fx+ (strbuf-len sb) (fx- tail i)) (if (fx< j 0) 0 (len rep))) cap) nil)
+        ((fx< j 0) (strbuf-to-str (strbuf-push-slice! sb s i tail)))
+        (t (let* ((k (fx+ j m)) (next (if all? (funcall find s k) -1))
                   ((out !strbuf) (strbuf-push-str! (strbuf-push-slice! sb s i j) rep)))
              (str-replace-go s find m rep all? k next cap out))))))
 
   ;; Interleave an already-sized empty-needle result without slicing individual bytes.
   (def- replace-gaps ((s str) (rep str) (i i64) (n i64) (sb !strbuf)) -> str
     (let (((out !strbuf) (strbuf-push-str! sb rep)))
-      (if (= i n) (strbuf-to-str out) (replace-gaps s rep (+ i 1) n (strbuf-push-byte! out (byte s i))))))
+      (if (fx= i n) (strbuf-to-str out) (replace-gaps s rep (fx+ i 1) n (strbuf-push-byte! out (byte s i))))))
 
   ;; No match returns the original string even above cap; a matching replacement must fit.
   (def- str-replace ((s str) (pat str) (rep str) (all? bool) (cap i64)) -> (? str)
@@ -1178,10 +1172,10 @@
 
   ;; s repeated k times (linear strbuf build).
   (def- rep-go ((s str) (k i64) (sb !strbuf)) -> !strbuf
-    (if (<= k 0) sb (rep-go s (- k 1) (strbuf-push-str! sb s))))
+    (if (fx<= k 0) sb (rep-go s (fx- k 1) (strbuf-push-str! sb s))))
 
   ;; s repeated k times.
-  (def rep-str ((s str) (k i64)) -> str
+  (def- rep-str ((s str) (k i64)) -> str
     (if (or (<= k 0) (= (len s) 0)) ""
       (strbuf-to-str (rep-go s k (strbuf-new (+ 1 (* (len s) k)))))))
 
@@ -1223,46 +1217,49 @@
   ;; Report capped growth as Oversize.
   (def string-method ((s str) (m str) (a0 str) (a1 str) (x0 (? f64)) (x1 (? f64)) (missing0 bool) (missing1 bool))
       -> (? StringResult)
-    (let ((n (len s)))
+    (let ((n (len s))
+          (c (lim/tbl-u8
+               ";trim=00;trimStart=01;trimEnd=02;toLowerCase=03;toUpperCase=04;includes=05;indexOf=06;startsWith=07;endsWith=08;slice=09;substring=10;charAt=11;charCodeAt=12;split=13;replace=14;replaceAll=15;repeat=16;padStart=17;padEnd=18;toString=19;"
+               m)))
       (cond
-        ((equal m "trim") (let ((a (js-skip-ws s 0 n))) (Text (sub s a (js-trim-r s n a)))))
-        ((equal m "trimStart") (Text (sub s (js-skip-ws s 0 n) n)))
-        ((equal m "trimEnd") (Text (sub s 0 (js-trim-r s n 0))))
-        ((equal m "toLowerCase") (Text (bytes-ascii-downcase s)))
-        ((equal m "toUpperCase") (Text (bytes-ascii-upcase s)))
-        ((or (equal m "includes") (equal m "indexOf"))
+        ((fx= c 0) (let ((a (js-skip-ws s 0 n))) (Text (sub s a (js-trim-r s n a)))))
+        ((fx= c 1) (Text (sub s (js-skip-ws s 0 n) n)))
+        ((fx= c 2) (Text (sub s 0 (js-trim-r s n 0))))
+        ((fx= c 3) (Text (bytes-ascii-downcase s)))
+        ((fx= c 4) (Text (bytes-ascii-upcase s)))
+        ((or (fx= c 5) (fx= c 6))
          (let* ((i (bounded-index x1 0 0 n))
                 (hit (if (equal a0 "") i (string-find s a0 i)))
-                (sc (if (>= hit 0) (+ (- hit i) (len a0)) (- n i))))
-           (if (equal m "includes") (ScanFlag (>= hit 0) sc) (Count hit))))
-        ((equal m "startsWith")
-         (let ((i (bounded-index x1 0 0 n))) (Flag (and (<= (len a0) (- n i)) (string-eq-at s i a0)))))
-        ((equal m "endsWith")
-         (let ((i (- (bounded-index x1 n 0 n) (len a0)))) (Flag (and (>= i 0) (string-eq-at s i a0)))))
-        ((equal m "slice")
-         (let ((a (relative-index x0 0 n)) (b (relative-index x1 n n))) (Text (if (< a b) (sub s a b) ""))))
-        ((equal m "substring")
-         (let ((a (bounded-index x0 0 0 n)) (b (bounded-index x1 n 0 n))) (Text (if (< a b) (sub s a b) (sub s b a)))))
-        ((equal m "charAt")
-         (let ((i (bounded-index x0 0 -1 n))) (Text (if (and (>= i 0) (< i n)) (sub s i (+ i 1)) ""))))
-        ((equal m "charCodeAt")
-         (let ((i (bounded-index x0 0 -1 n))) (Count (if (and (>= i 0) (< i n)) (byte s i) -1))))
-        ((equal m "split")
+                (sc (if (fx>= hit 0) (fx+ (fx- hit i) (len a0)) (fx- n i))))
+           (if (fx= c 5) (ScanFlag (fx>= hit 0) sc) (Count hit))))
+        ((fx= c 7)
+         (let ((i (bounded-index x1 0 0 n))) (Flag (and (fx<= (len a0) (fx- n i)) (string-eq-at s i a0)))))
+        ((fx= c 8)
+         (let ((i (fx- (bounded-index x1 n 0 n) (len a0)))) (Flag (and (fx>= i 0) (string-eq-at s i a0)))))
+        ((fx= c 9)
+         (let ((a (relative-index x0 0 n)) (b (relative-index x1 n n))) (Text (if (fx< a b) (sub s a b) ""))))
+        ((fx= c 10)
+         (let ((a (bounded-index x0 0 0 n)) (b (bounded-index x1 n 0 n))) (Text (if (fx< a b) (sub s a b) (sub s b a)))))
+        ((fx= c 11)
+         (let ((i (bounded-index x0 0 -1 n))) (Text (if (and (fx>= i 0) (fx< i n)) (sub s i (fx+ i 1)) ""))))
+        ((fx= c 12)
+         (let ((i (bounded-index x0 0 -1 n))) (Count (if (and (fx>= i 0) (fx< i n)) (byte s i) -1))))
+        ((fx= c 13)
          (let ((limit (split-limit x1)))
-           (Texts (cond ((= limit 0) nil) (missing0 (list s)) (t (js-split s a0 0 nil limit))))))
-        ((or (equal m "replace") (equal m "replaceAll"))
-         (let ((o (str-replace s a0 a1 (equal m "replaceAll") (+ n 65536)))) (if (null o) (Oversize) (Text o))))
-        ((equal m "repeat")
+           (Texts (cond ((fx= limit 0) nil) (missing0 (list s)) (t (js-split s a0 0 nil limit))))))
+        ((or (fx= c 14) (fx= c 15))
+         (let ((o (str-replace s a0 a1 (fx= c 15) (fx+ n 65536)))) (if (null o) (Oversize) (Text o))))
+        ((fx= c 16)
          (cond ((not (repeat-count-valid? x0)) nil)
-               ((or (= n 0) (null x0) (not (f64= x0 x0)) (f64< x0 1.0)) (Text ""))
+               ((or (fx= n 0) (null x0) (not (f64= x0 x0)) (f64< x0 1.0)) (Text ""))
                ((or (fx> n 65536) (not (js-small? x0)) (f64> x0 65536.0) (fx= (vs/sec-js-str-cap-ok n (int x0) 65536) 0)) (Oversize))
                (t (Text (rep-str s (int x0))))))
-        ((or (equal m "padStart") (equal m "padEnd"))
+        ((or (fx= c 17) (fx= c 18))
          (let ((p (if missing1 " " a1)))
-           (cond ((or (= (len p) 0) (null x0) (not (f64= x0 x0)) (f64< x0 (f64 (+ n 1)))) (Text s))
+           (cond ((or (fx= (len p) 0) (null x0) (not (f64= x0 x0)) (f64< x0 (f64 (fx+ n 1)))) (Text s))
                  ((not (f64< x0 65537.0)) (Oversize))
-                 (t (Text (js-pad s (int x0) p (equal m "padStart")))))))
-        ((equal m "toString") (Text s))
+                 (t (Text (js-pad s (int x0) p (fx= c 17)))))))
+        ((fx= c 19) (Text s))
         (t nil))))
 
   ;; Recognize the array methods whose returned copy must also replace a named receiver.
@@ -1271,17 +1268,17 @@
   ;; Produce the replacement array after the VM has checked length and charged copy costs.
   (def (array-mutate Elem) ((xs (vec Elem)) (args (vec Elem)) (m str)) -> (vec Elem)
     (let ((n (len xs)))
-      (cond ((equal m "pop") (jarr-slice-go xs 0 (- n 1) nil))
+      (cond ((equal m "pop") (jarr-slice-go xs 0 (fx- n 1) nil))
             ((equal m "push") (apply vec (append (jarr-to-list xs 0 n nil) (jarr-to-list args 0 (len args) nil))))
             (t (apply vec (reverse (jarr-to-list xs 0 n nil)))))))
 
   ;; Appends code point cp to sb as UTF-8 (surrogates and out-of-range values become U+FFFD).
-  (def push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf
-    (let ((cp (if (or (< cp0 0) (> cp0 1114111) (and (>= cp0 55296) (<= cp0 57343))) 65533 cp0)))
+  (def- push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf
+    (let ((cp (if (or (fx< cp0 0) (fx> cp0 1114111) (and (fx>= cp0 55296) (fx<= cp0 57343))) 65533 cp0)))
       (cond
-        ((< cp 128) (strbuf-push-byte! sb cp))
-        ((< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-        ((< cp 65536)
+        ((fx< cp 128) (strbuf-push-byte! sb cp))
+        ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+        ((fx< cp 65536)
          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
                                                (fxor 128 (fxand (fxshr cp 6) 63)))
                             (fxor 128 (fxand cp 63))))
@@ -1292,86 +1289,86 @@
                             (fxor 128 (fxand cp 63)))))))
 
   ;; Value of the 4 hex digits at i, or -1.
-  (def hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+  (def- hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
     (cond
-      ((= k 4) acc)
-      ((>= i n) -1)
+      ((fx= k 4) acc)
+      ((fx>= i n) -1)
       (t (let* ((b (byte s i))
-                (d (cond ((fg-dig? b) (- b 48)) ((and (>= b 97) (<= b 102)) (- b 87)) ((and (>= b 65) (<= b 70)) (- b 55))
+                (d (cond ((fg-dig? b) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
                          (t -1))))
-           (if (< d 0) -1 (hex4 s (+ i 1) n (+ k 1) (+ (* acc 16) d)))))))
+           (if (fx< d 0) -1 (hex4 s (fx+ i 1) n (fx+ k 1) (fx+ (* acc 16) d)))))))
 
   ;; Optional escaped low surrogate after a high surrogate; do not combine other escape forms.
   (def- json-low-surrogate ((s str) (i i64) (n i64) (u i64)) -> i64
-    (if (and (>= u 55296) (<= u 56319) (< (+ i 1) n) (= (byte s i) 92) (= (byte s (+ i 1)) 117))
-      (hex4 s (+ i 2) n 0 0) -1))
+    (if (and (fx>= u 55296) (fx<= u 56319) (fx< (fx+ i 1) n) (fx= (byte s i) 92) (fx= (byte s (fx+ i 1)) 117))
+      (hex4 s (fx+ i 2) n 0 0) -1))
 
   ;; JSON string body from i (past the opening quote): (text . index past the closing quote), index -1 when bad.
   (def jp-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
-    (if (>= i n)
+    (if (fx>= i n)
       (cons "" -1)
       (let ((b (byte s i)))
         (cond
-          ((= b 34) (cons (strbuf-to-str sb) (+ i 1)))
-          ((< b 32) (cons "" -1))
-          ((and (= b 92) (< (+ i 1) n))
-           (let ((c (byte s (+ i 1))))
+          ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+          ((fx< b 32) (cons "" -1))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (let ((c (byte s (fx+ i 1))))
              (cond
-               ((= c 117)
-                (let* ((u (hex4 s (+ i 2) n 0 0))
-                       (lo (json-low-surrogate s (+ i 6) n u))
-                       (pr (and (>= lo 56320) (<= lo 57343))))
-                  (if (< u 0)
+               ((fx= c 117)
+                (let* ((u (hex4 s (fx+ i 2) n 0 0))
+                       (lo (json-low-surrogate s (fx+ i 6) n u))
+                       (pr (and (fx>= lo 56320) (fx<= lo 57343))))
+                  (if (fx< u 0)
                     (cons "" -1)
-                    (jp-str s (+ i (if pr 12 6)) n (push-cp sb (if pr (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u))))))
-               ((or (= c 34) (= c 92) (= c 47) (= c 110) (= c 116) (= c 114) (= c 98) (= c 102))
-                (jp-str s (+ i 2) n
-                  (strbuf-push-byte! sb (cond ((= c 110) 10) ((= c 116) 9) ((= c 114) 13) ((= c 98) 8) ((= c 102) 12) (t c)))))
+                    (jp-str s (fx+ i (if pr 12 6)) n (push-cp sb (if pr (+ 65536 (* (fx- u 55296) 1024) (fx- lo 56320)) u))))))
+               ((or (fx= c 34) (fx= c 92) (fx= c 47) (fx= c 110) (fx= c 116) (fx= c 114) (fx= c 98) (fx= c 102))
+                (jp-str s (fx+ i 2) n
+                  (strbuf-push-byte! sb (cond ((fx= c 110) 10) ((fx= c 116) 9) ((fx= c 114) 13) ((fx= c 98) 8) ((fx= c 102) 12) (t c)))))
                (t (cons "" -1)))))
-          (t (jp-str s (+ i 1) n (strbuf-push-byte! sb b)))))))
+          (t (jp-str s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
   ;; Index after JSON whitespace.
   (def jp-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (jws? (byte s i))) (jp-ws s (+ i 1) n) i))
+    (if (and (fx< i n) (jws? (byte s i))) (jp-ws s (fx+ i 1) n) i))
 
   ;; Scan strict JSON decimal grammar before conversion; return -1 for a missing digit.
   (def jp-number ((s str) (i i64) (n i64)) -> i64
-    (if (or (< i 0) (>= i n) (> n (len s))) -1
+    (if (or (fx< i 0) (fx>= i n) (fx> n (len s))) -1
       (jp-number-at s i n)))
 
   ;; Scan a JSON number at a valid initial byte.
   (def- jp-number-at ((s str) (i i64) (n i64)) -> i64
-    (let* ((a (if (= (byte s i) 45) (+ i 1) i))
-           (b (if (and (< a n) (= (byte s a) 48)) (+ a 1) (dig-end s a n))))
-      (if (= a b) -1
-        (let* ((dot (and (< b n) (= (byte s b) 46))) (c (if dot (dig-end s (+ b 1) n) b)))
+    (let* ((a (if (fx= (byte s i) 45) (fx+ i 1) i))
+           (b (if (and (fx< a n) (fx= (byte s a) 48)) (fx+ a 1) (dig-end s a n))))
+      (if (fx= a b) -1
+        (let* ((dot (and (fx< b n) (fx= (byte s b) 46))) (c (if dot (dig-end s (fx+ b 1) n) b)))
           (cond
-            ((and dot (= c (+ b 1))) -1)
-            ((and (< c n) (or (= (byte s c) 101) (= (byte s c) 69)))
-             (let* ((j (+ c 1)) (p (if (and (< j n) (or (= (byte s j) 43) (= (byte s j) 45))) (+ j 1) j))
+            ((and dot (fx= c (fx+ b 1))) -1)
+            ((and (fx< c n) (or (fx= (byte s c) 101) (fx= (byte s c) 69)))
+             (let* ((j (fx+ c 1)) (p (if (and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j))
                     (e (dig-end s p n)))
-               (if (= e p) -1 e)))
+               (if (fx= e p) -1 e)))
             (t c))))))
 
   ;; Upper bound on container/member slots, ignoring punctuation inside escaped JSON strings.
   (def jp-slots ((s str) (i i64) (n i64) (cnt i64)) -> i64
-    (if (>= i n) cnt
+    (if (fx>= i n) cnt
       (let ((b (byte s i)))
-        (if (= b 34)
-          (let ((e (scan-str-end s (+ i 1) n 34)))
-            (if (< e 0) cnt (jp-slots s (+ e 1) n cnt)))
-          (jp-slots s (+ i 1) n (if (or (= b 44) (= b 91) (= b 123)) (+ cnt 1) cnt))))))
+        (if (fx= b 34)
+          (let ((e (scan-str-end s (fx+ i 1) n 34)))
+            (if (fx< e 0) cnt (jp-slots s (fx+ e 1) n cnt)))
+          (jp-slots s (fx+ i 1) n (if (or (fx= b 44) (fx= b 91) (fx= b 123)) (fx+ cnt 1) cnt))))))
 
   ;; Quoted string literal: JSON escapes (json? t) or JS escapes that js_vm's lexer reads back byte for byte.
   (def quote-go ((s str) (i i64) (n i64) (json? bool) (sb !strbuf)) -> !strbuf
-    (if (>= i n)
+    (if (fx>= i n)
       (strbuf-push-byte! sb 34)
       (let ((b (byte s i)))
-        (quote-go s (+ i 1) n json?
-          (cond ((= b 34) (strbuf-push-str! sb "\\\""))
-                ((= b 92) (strbuf-push-str! sb "\\\\"))
-                ((= b 10) (strbuf-push-str! sb "\\n"))
-                ((= b 13) (strbuf-push-str! sb "\\r"))
-                ((= b 9) (strbuf-push-str! sb "\\t"))
-                ((and json? (< b 32)) (strbuf-push-str! sb (cat "\\u00" (if (< b 16) "0" "1") (sub "0123456789abcdef" (fxand b 15) (+ (fxand b 15) 1)))))
+        (quote-go s (fx+ i 1) n json?
+          (cond ((fx= b 34) (strbuf-push-str! sb "\\\""))
+                ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+                ((fx= b 10) (strbuf-push-str! sb "\\n"))
+                ((fx= b 13) (strbuf-push-str! sb "\\r"))
+                ((fx= b 9) (strbuf-push-str! sb "\\t"))
+                ((and json? (fx< b 32)) (strbuf-push-str! sb (cat "\\u00" (if (fx< b 16) "0" "1") (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))
                 (t (strbuf-push-byte! sb b))))))))

@@ -25,7 +25,8 @@
           browser-default-limits browser-clamp-limits
           SecFinding make-secfinding secfinding-p secfinding-severity secfinding-code secfinding-detail
           SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL
-          budget-allow-add? budget-pixel-ok? budget-bipc-add lim-i64->str)
+          budget-allow-add? budget-pixel-ok? budget-bipc-add lim-i64->str
+          tbl-has? tbl-val-pos tbl-u8 tbl-str)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -169,4 +170,42 @@
       ((fx= n 0) "0")
       ((fx= n -1152921504606846976) "-1152921504606846976")
       ((fx< n 0) (strbuf-to-str (i64-pos-digs! (strbuf-push-byte! (strbuf-new 24) 45) (fx- 0 n))))
-      (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n))))))
+      (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n)))))
+
+  ;; Zero-alloc delimited lookup in `tbl` (format `";k1<sep>...;"`), returning end-of-key offset or -1.
+  ;; Rejects empty keys and keys containing `;` (59) or `=` (61) so untrusted strings can never forge delimiters.
+  (def- tbl-find-go ((tbl str) (tn i64) (k str) (kn i64) (sep i64) (pos i64)) -> i64
+    (let ((p (string-find tbl k pos)))
+      (cond
+        ((fx< p 0) -1)
+        ((and (fx> p 0) (fx< (fx+ p kn) tn) (fx= (byte tbl (fx- p 1)) 59) (fx= (byte tbl (fx+ p kn)) sep))
+         (fx+ p (fx+ kn 1)))
+        (t (tbl-find-go tbl tn k kn sep (fx+ p 1))))))
+
+  ;; Zero-alloc check whether `k` is a `;`-delimited member of constant table `tbl` (`";a;b;c;"`).
+  (def tbl-has? ((tbl str) (k str)) -> bool
+    (let ((kn (len k)))
+      (and (fx> kn 0) (fx< (bytes-find-byte k 0 59) 0)
+           (fx>= (tbl-find-go tbl (len tbl) k kn 59 0) 0))))
+
+  ;; Zero-alloc lookup of `;k=val;` in `tbl`, returning byte offset of `val` or -1 on miss or delimiter in `k`.
+  (def tbl-val-pos ((tbl str) (k str)) -> i64
+    (let ((kn (len k)))
+      (if (or (fx= kn 0) (fx>= (bytes-find-byte k 0 59) 0) (fx>= (bytes-find-byte k 0 61) 0))
+        -1
+        (tbl-find-go tbl (len tbl) k kn 61 0))))
+
+  ;; Zero-alloc lookup of a 2-digit decimal code (`00`..`99`) in `";k=NN;..."`, or -1 on miss.
+  (def tbl-u8 ((tbl str) (k str)) -> i64
+    (let ((v (tbl-val-pos tbl k)))
+      (if (or (fx< v 0) (fx> (fx+ v 2) (len tbl)))
+        -1
+        (fx+ (fx* (fx- (byte tbl v) 48) 10) (fx- (byte tbl (fx+ v 1)) 48)))))
+
+  ;; Zero-alloc lookup of value substring up to `;` in `";k=val;..."`, or `""` on miss.
+  (def tbl-str ((tbl str) (k str)) -> str
+    (let ((v (tbl-val-pos tbl k)))
+      (if (fx< v 0)
+        ""
+        (let ((e (bytes-find-byte tbl v 59)))
+          (if (fx< e 0) "" (sub tbl v e)))))))

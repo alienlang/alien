@@ -13,10 +13,10 @@
           CorsReq make-corsreq corsreq-p
           corsreq-origin corsreq-target corsreq-method corsreq-headers corsreq-mode corsreq-creds
           CorsDecision CorsAllow CorsNeedPreflight CorsDeny
-          cors-is-safelisted-method? cors-is-safelisted-header?
+           cors-is-safelisted-header?
           cors-send-credentials? cors-non-safelisted-headers cors-needs-preflight?
           cors-check-request cors-check-response cors-check-preflight-response
-          corp-same-site? corp-check-response
+           corp-check-response
           sri-sha256-b64 sri-token-valid? sri-verify-bytes)
 
   (import result :as res)
@@ -101,7 +101,7 @@
       (t nil)))
 
   ;; True when `method` is a WHATWG CORS-safelisted method (exact uppercase GET, HEAD, or POST).
-  (def cors-is-safelisted-method? ((method str)) -> bool
+  (def- cors-is-safelisted-method? ((method str)) -> bool
     (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
 
   ;; True when a CORS-safelisted header value omits unsafe punctuation bytes (`"():<>?@[\]{}`).
@@ -345,7 +345,7 @@
 
   ;; True when two non-opaque origins are schemefully same-site under fail-closed exact-host isolation
   ;; (same scheme + identical normalized host; ports may differ; zero PSL guesswork or cross-tenant collapse).
-  (def corp-same-site? ((a u/Origin) (b u/Origin)) -> bool
+  (def- corp-same-site? ((a u/Origin) (b u/Origin)) -> bool
     (if (or (u/origin-opaque a) (u/origin-opaque b))
       nil
       (and (fx= (u/origin-scheme-id a) (u/origin-scheme-id b))

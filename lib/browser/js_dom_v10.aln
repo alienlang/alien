@@ -18,8 +18,9 @@
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
-  (import css_selector :as cs)
+  (import browser.web_v16_sel :as w16)
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (import browser.sec_url :as u)
 
   ;; Lightweight projection of a mediated JS DOM node for pure CSS selector matching.
@@ -55,18 +56,13 @@
   (def- safe-tag ((raw str)) -> str
     (let* ((lo (bytes-ascii-downcase raw)) (n (len lo)))
       (if (and (fx> n 0) (fx<= n 32) (ident-ok-go lo 0 n)
-               (not (equal lo "html")) (not (equal lo "head")) (not (equal lo "script")) (not (equal lo "style"))
-               (not (equal lo "plaintext")) (not (equal lo "xmp")) (not (equal lo "title")) (not (equal lo "textarea"))
-               (not (equal lo "noscript")) (not (equal lo "iframe")) (not (equal lo "template")))
+               (not (lim/tbl-has? ";html;head;script;style;plaintext;xmp;title;textarea;noscript;iframe;template;" lo)))
         lo
         "div")))
 
   ;; True for HTML5 void elements that must not emit a closing tag.
   (def- void-tag? ((tg str)) -> bool
-    (or (equal tg "area") (equal tg "base") (equal tg "br") (equal tg "col")
-        (equal tg "embed") (equal tg "hr") (equal tg "img") (equal tg "input")
-        (equal tg "link") (equal tg "meta") (equal tg "param") (equal tg "source")
-        (equal tg "track") (equal tg "wbr")))
+    (lim/tbl-has? ";area;base;br;col;embed;hr;img;input;link;meta;param;source;track;wbr;" tg))
 
   ;; Push XML/HTML-escaped attribute value bytes into sb.
   (def- esc-attr-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -179,19 +175,16 @@
   ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)` so the JS VM charges fuel
   ;; proportional to total bytes serialized and parsed (prevents large-attribute querySelector CPU DoS).
   (def dom-query-css-metered ((entries (map str DomEntry)) (sel str) (all? bool)) -> (pair (list str) i64)
-    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048))
+    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (not (w16/v16-selector-valid? sel)))
       (cons nil 0)
-      (match (cs/css-compile sel)
-        ((res/Err _) (cons nil 0))
-        ((res/Ok csel)
-         (let* ((html (serialize-dom-html entries))
-                (hlen (len html)))
-           (match (h5/html-parse-opts html (h5/html-default-limits))
+      (let* ((html (serialize-dom-html entries))
+             (hlen (len html)))
+        (match (h5/html-parse-opts html (h5/html-default-limits))
+          ((res/Err _) (cons nil hlen))
+          ((res/Ok doc)
+           (match (w16/h5-query-all doc sel t)
              ((res/Err _) (cons nil hlen))
-             ((res/Ok doc)
-              (match (cs/css-select doc csel)
-                ((res/Err _) (cons nil hlen))
-                ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) hlen))))))))))
+             ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) hlen))))))))
 
   ;; Query live mediated DOM entries using `lib/css_selector.aln` (supports `#id`, `.class`, `tag`, `tag.class`,
   ;; descendant `a b`, child `a > b`, `[attr=val]`, comma lists, etc.). Returns matching IDs in document order.
@@ -274,5 +267,4 @@
 
   ;; True when event type is supported by V10 addEventListener.
   (def event-type-supported? ((ev str)) -> bool
-    (or (equal ev "click") (equal ev "input") (equal ev "submit") (equal ev "keydown")
-        (equal ev "DOMContentLoaded") (equal ev "load"))))
+    (lim/tbl-has? ";click;input;submit;keydown;DOMContentLoaded;load;" ev)))

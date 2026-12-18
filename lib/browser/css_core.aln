@@ -19,6 +19,7 @@
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
+  (import browser.web_v16_sel :as w16)
   (import browser.web_v17 :as w17)
 
   (struct CssDecl
@@ -531,182 +532,9 @@
       ((fx= (byte s i) 125) (if (fx= depth 1) i (find-matching-brace s (fx+ i 1) n (fx- depth 1))))
       (t (find-matching-brace s (atom-end s i n) n depth))))
 
-  ;; Media Queries 4 evaluator for a 1x-DPR, 720px-tall, fine-pointer screen with scripting off: a comma list matches
-  ;; when any query matches; unknown features, types and malformed clauses fail closed (Kleene `not unknown` is false).
+  ;; Media Queries 4 evaluator (delegates to shared `browser.web_v16_sel` MQ4 engine with CSS stylesheet caps).
   (def- eval-media-cond ((cond-s str) (vw-px i64) (dark bool)) -> bool
-    (let ((lo (fast-lo (trim cond-s))))
-      (if (fx= (len lo) 0) t (media-any (split-top lo 44 32) vw-px dark))))
-
-  ;; True when any query of a comma-separated media query list matches.
-  (def- media-any ((qs (list str)) (vw-px i64) (dark bool)) -> bool
-    (cond ((null qs) nil) ((media-query (car qs) vw-px dark) t) (t (media-any (cdr qs) vw-px dark))))
-
-  ;; True when q starts with keyword kw followed by whitespace or `(`.
-  (def- media-kw? ((q str) (kw str)) -> bool
-    (let ((k (len kw)))
-      (and (fx> (len q) k) (equal (sub q 0 k) kw) (or (css-ws? (byte q k)) (fx= (byte q k) 40)))))
-
-  ;; One media query: a leading `only` is ignored and a leading `not` negates the whole query (unknown stays false).
-  (def- media-query ((q0 str) (vw-px i64) (dark bool)) -> bool
-    (let* ((q1 (trim q0))
-           (q (if (media-kw? q1 "only") (trim (sub q1 4 (len q1))) q1))
-           (neg (media-kw? q "not"))
-           (v (media-terms q (if neg 3 0) (len q) 0 1 0 vw-px dark 0)))
-      (if neg (fx= v 0) (fx= v 1))))
-
-  ;; Kleene connectives over tri-state media values (1 true, 0 false, -1 unknown).
-  (def- media-and ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((or (fx< a 0) (fx< b 0)) -1) (t 1)))
-  (def- media-or ((a i64) (b i64)) -> i64 (cond ((or (fx= a 1) (fx= b 1)) 1) ((or (fx< a 0) (fx< b 0)) -1) (t 0)))
-  (def- media-not ((a i64)) -> i64 (if (fx< a 0) a (fx- 1 a)))
-  (def- b3 ((b bool)) -> i64 (if b 1 0))
-
-  ;; End of a bare media word (type or connective) starting at i.
-  (def- media-word-end ((q str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (css-ws? (byte q i))) (not (fx= (byte q i) 40)) (not (fx= (byte q i) 41)))
-      (media-word-end q (fx+ i 1) n)
-      i))
-
-  ;; Tri-state value of media terms joined strictly by `and` or `or` (st: 0 start, 1 one term, 2 after and-term,
-  ;; 3 want and-term, 4 after or-term, 5 after media-type, 6 want or-term; rejects leading/trailing/mixed connectives).
-  (def- media-terms ((q str) (i0 i64) (n i64) (st i64) (ac i64) (oc i64) (vw-px i64) (dark bool) (dep i64)) -> i64
-    (let ((i (trim-l q i0 n)))
-      (cond
-        ((fx>= i n) (cond ((or (fx= st 0) (fx= st 3) (fx= st 6)) -1) ((fx= st 4) oc) (t ac)))
-        ((fx= (byte q i) 40)
-         (if (not (or (fx= st 0) (fx= st 3) (fx= st 6)))
-           -1
-           (let ((cp (find-close-p q i n 0)))
-             (if (fx< cp 0)
-               -1
-               (let ((v (media-clause (trim (sub q (fx+ i 1) cp)) vw-px dark dep))
-                     (ns (cond ((fx= st 0) 1) ((fx= st 3) 2) (t 4))))
-                 (media-terms q (fx+ cp 1) n ns (media-and ac v) (media-or oc v) vw-px dark dep))))))
-        (t
-         (let* ((e (media-word-end q i n)) (w (sub q i e)))
-           (cond
-             ((fx= e i) -1)
-             ((equal w "and")
-              (if (or (fx= st 1) (fx= st 2) (fx= st 5)) (media-terms q e n 3 ac oc vw-px dark dep) -1))
-             ((equal w "or")
-              (if (or (fx= st 1) (fx= st 4)) (media-terms q e n 6 ac oc vw-px dark dep) -1))
-             ((or (not (fx= st 0)) (fx> dep 0)) -1)
-             (t (let ((v (b3 (or (equal w "all") (equal w "screen")))))
-                  (media-terms q e n 5 (media-and ac v) (media-or oc v) vw-px dark dep)))))))))
-
-  ;; Tri-state value of one parenthesized clause body: nested group, `not`, `name: value`, range or boolean feature.
-  (def- media-clause ((c str) (vw-px i64) (dark bool) (dep i64)) -> i64
-    (let* ((n (len c)) (col (_cu/find-char c 0 n 58)) (op (media-op-pos c 0 n)))
-      (cond
-        ((or (fx= n 0) (fx> dep 8)) -1)
-        ((fx= (byte c 0) 40) (media-terms c 0 n 0 1 0 vw-px dark (fx+ dep 1)))
-        ((media-kw? c "not") (media-not (media-clause (trim (sub c 3 n)) vw-px dark (fx+ dep 1))))
-        ((fx>= col 0) (media-feat (trim (sub c 0 col)) (trim (sub c (fx+ col 1) n)) vw-px dark))
-        ((fx>= op 0) (media-range c op vw-px))
-        ((or (equal c "color") (equal c "hover") (equal c "any-hover") (equal c "pointer") (equal c "any-pointer")
-             (equal c "width") (equal c "height") (equal c "orientation") (equal c "prefers-color-scheme")) 1)
-        ((or (equal c "monochrome") (equal c "grid") (equal c "scripting") (equal c "prefers-reduced-motion")
-             (equal c "prefers-contrast") (equal c "forced-colors")) 0)
-        (t -1))))
-
-  ;; Pixel value of a media-query length (`37.5rem` -> 600, `47.99em` -> 767), or -1 when unparsable or negative.
-  (def- media-len-px ((v str) (vw-px i64)) -> i64
-    (let* ((n (len v)) (nm (num-milli v 0 n)) (m (car nm)) (u (sub v (cdr nm) n)))
-      (cond
-        ((or (fx= (cdr nm) 0) (fx< m 0)) -1)
-        ((equal u "px") (fx/ m 1000))
-        ((or (equal u "em") (equal u "rem")) (fx/ (fx* m 16) 1000))
-        ((equal u "vw") (if (or (fx< vw-px 0) (fx> vw-px 1000000)) -1 (fx/ (fx* m vw-px) 100000)))
-        ((equal u "vh") (fx/ (fx* m 720) 100000))
-        ((and (fx= (len u) 0) (fx= m 0)) 0)
-        (t -1))))
-
-  ;; Device-pixel-ratio thousandths of a resolution value (`2dppx` -> 2000, `96dpi` -> 1000), or -1.
-  (def- media-dppx ((v str)) -> i64
-    (let* ((n (len v)) (nm (num-milli v 0 n)) (m (car nm)) (u (sub v (cdr nm) n)))
-      (cond
-        ((or (fx= (cdr nm) 0) (fx< m 0)) -1)
-        ((or (equal u "dppx") (equal u "x") (fx= (len u) 0)) m)
-        ((equal u "dpi") (fx/ m 96))
-        ((equal u "dpcm") (fx/ (fx* m 254) 9600))
-        (t -1))))
-
-  ;; 1 / 0 when v is the matching / non-matching keyword, else -1.
-  (def- media-pick ((v str) (yes str) (no str)) -> i64 (cond ((equal v yes) 1) ((equal v no) 0) (t -1)))
-
-  ;; Tri-state value of a `name: value` media feature against the fixed render environment.
-  (def- media-feat ((nm str) (v str) (vw-px i64) (dark bool)) -> i64
-    (let ((px (media-len-px v vw-px)) (dp (media-dppx v)))
-      (cond
-        ((equal nm "min-width") (if (fx< px 0) -1 (b3 (fx>= vw-px px))))
-        ((equal nm "max-width") (if (fx< px 0) -1 (b3 (fx<= vw-px px))))
-        ((equal nm "width") (if (fx< px 0) -1 (b3 (fx= vw-px px))))
-        ((equal nm "min-height") (if (fx< px 0) -1 (b3 (fx>= 720 px))))
-        ((equal nm "max-height") (if (fx< px 0) -1 (b3 (fx<= 720 px))))
-        ((equal nm "prefers-color-scheme") (cond ((equal v "dark") (b3 dark)) ((equal v "light") (b3 (not dark))) (t -1)))
-        ((or (equal nm "hover") (equal nm "any-hover")) (media-pick v "hover" "none"))
-        ((or (equal nm "pointer") (equal nm "any-pointer")) (if (equal v "coarse") 0 (media-pick v "fine" "none")))
-        ((equal nm "orientation")
-         (cond ((equal v "landscape") (b3 (fx> vw-px 720))) ((equal v "portrait") (b3 (fx<= vw-px 720))) (t -1)))
-        ((equal nm "prefers-reduced-motion") (media-pick v "no-preference" "reduce"))
-        ((equal nm "prefers-contrast")
-         (if (or (equal v "more") (equal v "high") (equal v "forced") (equal v "less")) 0 (media-pick v "no-preference" "")))
-        ((equal nm "forced-colors") (media-pick v "none" "active"))
-        ((equal nm "scripting") (if (equal v "initial-only") 0 (media-pick v "none" "enabled")))
-        ((or (equal nm "min-resolution") (equal nm "-webkit-min-device-pixel-ratio")) (if (fx< dp 0) -1 (b3 (fx<= dp 1000))))
-        ((or (equal nm "max-resolution") (equal nm "-webkit-max-device-pixel-ratio")) (if (fx< dp 0) -1 (b3 (fx>= dp 1000))))
-        ((or (equal nm "resolution") (equal nm "-webkit-device-pixel-ratio")) (if (fx< dp 0) -1 (b3 (fx= dp 1000))))
-        ((or (equal nm "color") (equal nm "min-color") (equal nm "monochrome"))
-         (let* ((nv (num-milli v 0 (len v)))
-                (ok (and (fx> (cdr nv) 0) (fx= (cdr nv) (len v)) (fx>= (car nv) 0) (fx= (fxmod (car nv) 1000) 0)))
-                (iv (fx/ (car nv) 1000)))
-           (cond ((not ok) -1) ((equal nm "monochrome") (b3 (fx= iv 0))) ((equal nm "color") (b3 (fx= iv 8))) (t (b3 (fx<= iv 8))))))
-        (t -1))))
-
-  ;; First range operator byte (`<`, `>`, `=`) in c[i, n), or -1.
-  (def- media-op-pos ((c str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((or (fx= (byte c i) 60) (fx= (byte c i) 62) (fx= (byte c i) 61)) i)
-      (t (media-op-pos c (fx+ i 1) n))))
-
-  ;; Range operator code at p: 1 `<`, 2 `<=`, 3 `>`, 4 `>=`, 5 `=`.
-  (def- media-op-code ((c str) (p i64) (n i64)) -> i64
-    (let ((eq (and (fx< (fx+ p 1) n) (fx= (byte c (fx+ p 1)) 61))))
-      (cond ((fx= (byte c p) 60) (if eq 2 1)) ((fx= (byte c p) 62) (if eq 4 3)) (t 5))))
-
-  ;; Byte length of range operator code op.
-  (def- media-op-len ((op i64)) -> i64 (if (or (fx= op 2) (fx= op 4)) 2 1))
-
-  ;; Tri-state comparison a op b over non-negative pixel values (-1 when either side is unparsable).
-  (def- media-cmp ((a i64) (op i64) (b i64)) -> i64
-    (cond
-      ((or (fx< a 0) (fx< b 0)) -1)
-      ((fx= op 1) (b3 (fx< a b)))
-      ((fx= op 2) (b3 (fx<= a b)))
-      ((fx= op 3) (b3 (fx> a b)))
-      ((fx= op 4) (b3 (fx>= a b)))
-      (t (b3 (fx= a b)))))
-
-  ;; Pixel value of a range operand: `width` / `height` read the viewport, anything else is a length.
-  (def- media-rv ((tok str) (vw-px i64)) -> i64
-    (cond ((equal tok "width") vw-px) ((equal tok "height") 720) (t (media-len-px tok vw-px))))
-
-  ;; True for the range-capable dimension features.
-  (def- media-dim? ((tok str)) -> bool (or (equal tok "width") (equal tok "height")))
-
-  ;; Media Queries 4 range clause `(width >= 768px)` or `(768px <= width < 1024px)` with first operator at p1.
-  (def- media-range ((c str) (p1 i64) (vw-px i64)) -> i64
-    (let* ((n (len c)) (op1 (media-op-code c p1 n)) (e1 (fx+ p1 (media-op-len op1)))
-           (a (trim (sub c 0 p1))) (p2 (media-op-pos c e1 n)))
-      (if (fx< p2 0)
-        (let ((b (trim (sub c e1 n))))
-          (if (or (media-dim? a) (media-dim? b)) (media-cmp (media-rv a vw-px) op1 (media-rv b vw-px)) -1))
-        (let* ((op2 (media-op-code c p2 n)) (b (trim (sub c e1 p2))) (d (trim (sub c (fx+ p2 (media-op-len op2)) n)))
-               (same-dir (or (and (fx<= op1 2) (fx<= op2 2))
-                             (and (or (fx= op1 3) (fx= op1 4)) (or (fx= op2 3) (fx= op2 4))))))
-          (if (and same-dir (media-dim? b))
-            (media-and (media-cmp (media-rv a vw-px) op1 (media-rv b vw-px)) (media-cmp (media-rv b vw-px) op2 (media-rv d vw-px)))
-            -1)))))
+    (w16/v16-media-query-matches-css? cond-s vw-px (if dark 1 0)))
 
   (def- extract-first-px ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
@@ -1192,31 +1020,22 @@
       (strbuf-to-str (if (fx= (len inl) 0) sb (strbuf-push-str! (strbuf-push-byte! sb 0) inl)))
       (css-rules-vkey (cdr ms) inl (strbuf-push-byte! (strbuf-push-str! sb (lim/lim-i64->str (cssrule-order (car ms)))) 59))))
 
-  ;; Packed 0xRRGGBBAA of a named CSS color via O(1) first-byte jump table, or -1.
+  ;; Packed 0xRRGGBBAA of a named CSS color via zero-alloc packed 6-hex-digit RGB table, or -1.
   (def- named-color ((s str)) -> i64
     (let ((n (len s)))
-      (if (or (fx< n 3) (fx> n 11)) -1
-        (case (byte s 0)
-          (97 (if (equal s "aqua") 16777215 -1))
-          (98 (cond ((equal s "black") 255) ((equal s "blue") 65535) ((equal s "brown") 2771004159) ((equal s "beige") 4126530815) (t -1)))
-          (99 (cond ((equal s "cyan") 16777215) ((equal s "crimson") 3692313855) ((equal s "coral") 4286533887) ((equal s "chocolate") 3530104575) (t -1)))
-          (100 (cond ((equal s "darkgray") 2846468607) ((equal s "darkgrey") 2846468607) ((equal s "darkblue") 35839) ((equal s "darkgreen") 6553855) ((equal s "darkred") 2332033279) ((equal s "dodgerblue") 512819199) ((equal s "dimgray") 1768516095) (t -1)))
-          (102 (cond ((equal s "fuchsia") 4278255615) ((equal s "firebrick") 2988581631) (t -1)))
-          (103 (cond ((equal s "green") 8388863) ((equal s "gray") 2155905279) ((equal s "grey") 2155905279) ((equal s "gold") 4292280575) ((equal s "gainsboro") 3705462015) (t -1)))
-          (105 (cond ((equal s "indigo") 1258324735) ((equal s "ivory") 4294963455) (t -1)))
-          (107 (if (equal s "khaki") 4041641215 -1))
-          (108 (cond ((equal s "lime") 16711935) ((equal s "lightgray") 3553874943) ((equal s "lightgrey") 3553874943) ((equal s "linen") 4210091775) ((equal s "lavender") 3873897215) (t -1)))
-          (109 (cond ((equal s "maroon") 2147483903) ((equal s "magenta") 4278255615) (t -1)))
-          (110 (if (equal s "navy") 33023 -1))
-          (111 (cond ((equal s "orange") 4289003775) ((equal s "olive") 2155872511) ((equal s "orchid") 3664828159) (t -1)))
-          (112 (cond ((equal s "purple") 2147516671) ((equal s "pink") 4290825215) (t -1)))
-          (114 (cond ((equal s "red") 4278190335) ((equal s "royalblue") 1097458175) (t -1)))
-          (115 (cond ((equal s "silver") 3233857791) ((equal s "salmon") 4202722047) ((equal s "steelblue") 1182971135) ((equal s "skyblue") 2278484991) ((equal s "slategray") 1887473919) ((equal s "seagreen") 780883967) (t -1)))
-          (116 (cond ((equal s "transparent") 0) ((equal s "teal") 8421631) ((equal s "tomato") 4284696575) ((equal s "tan") 3535047935) (t -1)))
-          (118 (if (equal s "violet") 4001558271 -1))
-          (119 (cond ((equal s "white") 4294967295) ((equal s "whitesmoke") 4126537215) (t -1)))
-          (121 (if (equal s "yellow") 4294902015 -1))
-          (else -1)))))
+      (cond
+        ((or (fx< n 3) (fx> n 11)) -1)
+        ((equal s "transparent") 0)
+        (t
+         (let* ((tab ";aqua=00ffff;black=000000;blue=0000ff;brown=a52a2a;beige=f5f5dc;cyan=00ffff;crimson=dc143c;coral=ff7f50;chocolate=d2691e;darkgray=a9a9a9;darkgrey=a9a9a9;darkblue=00008b;darkgreen=006400;darkred=8b0000;dodgerblue=1e90ff;dimgray=696969;fuchsia=ff00ff;firebrick=b22222;green=008000;gray=808080;grey=808080;gold=ffd700;gainsboro=dcdcdc;indigo=4b0082;ivory=fffff0;khaki=f0e68c;lime=00ff00;lightgray=d3d3d3;lightgrey=d3d3d3;linen=faf0e6;lavender=e6e6fa;maroon=800000;magenta=ff00ff;navy=000080;orange=ffa500;olive=808000;orchid=da70d6;purple=800080;pink=ffc0cb;red=ff0000;royalblue=4169e1;silver=c0c0c0;salmon=fa8072;steelblue=4682b4;skyblue=87ceeb;slategray=708090;seagreen=2e8b57;teal=008080;tomato=ff6347;tan=d2b48c;violet=ee82ee;white=ffffff;whitesmoke=f5f5f5;yellow=ffff00;")
+                (v (lim/tbl-val-pos tab s)))
+           (if (or (fx< v 0) (fx> (fx+ v 6) (len tab))) -1
+             (let ((rgb (hex-u24 tab v 6 0))) (if (fx< rgb 0) -1 (fxor (fxshl rgb 8) 255)))))))))
+
+  ;; Decode `rem` hex digits at `s[i..)` into a non-negative 24-bit RGB integer, or `-1` on invalid hex.
+  (def- hex-u24 ((s str) (i i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((d (_cu/hex-val-2 (byte s i)))) (if (fx< d 0) -1 (hex-u24 s (fx+ i 1) (fx- rem 1) (fxor (fxshl acc 4) d))))))
 
   ;; Clamp to [0, 255].
   (def- c255 ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x)))
