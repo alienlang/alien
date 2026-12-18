@@ -35,24 +35,34 @@
       rc)
     rc))
 
-;; Narrows a validated fixnum int to i64.
-(def- to-fx ((x int)) -> i64
-  (if (fixnump x) (fx+ x 0) 0))
+;; Validates non-negative x in [lo, hi] (0 <= lo <= hi); returns x as i64 or -1 if out of range (non-inlined).
+(def- range-fx ((x int) (lo i64) (hi i64)) -> i64
+  (cond
+    ((not (fixnump x)) -1)
+    ((or (fx< x lo) (fx> x hi)) -1)
+    ((fx< lo hi) (let ((v (fx+ x 0))) (range-fx v v v)))
+    (t (fx+ x 0))))
 
-;; Returns true iff arbitrary-precision integer x fits in [lo, hi].
-(def- in-range? ((x int) (lo i64) (hi i64)) -> bool
-  (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+;; Clamps validated err-cap into [0, 65536] as i64 (0 when out of range).
+(def- err-cap-fx ((err-cap int)) -> i64
+  (let ((c (range-fx err-cap 0 65536)))
+    (if (fx< c 0) 0 c)))
+
+;; Writes 4 little-endian u32 words into affine u8-vec b starting at byte offset off.
+(def- set4-u32! ((b !u8-vec) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !u8-vec
+  (u8-vec-set-u32
+    (u8-vec-set-u32
+      (u8-vec-set-u32
+        (u8-vec-set-u32 b off w0)
+        (fx+ off 4) w1)
+      (fx+ off 8) w2)
+    (fx+ off 12) w3))
 
 ;; Writes 6x u32 LE metadata words into a validated 24-byte meta_ptr buffer.
 (def- write-meta! ((meta-ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 24 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
-         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
-         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
-         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
-         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
-         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5)))
-    (ffi-write-bytes meta-ptr 24 b6)
+  (let* (((b0 !u8-vec) (set4-u32! (u8-vec-make 24 0) 0 w0 w1 w2 w3))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 16 w4) 20 w5)))
+    (ffi-write-bytes meta-ptr 24 b1)
     0))
 
 ;; Returns true iff substring needle occurs in haystack.
@@ -76,20 +86,12 @@
     -3
     -6))
 
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= 2^60 - 1.
-(def- read-u60-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= (fxand hi 4026531840) 0)
+;; Decodes a 64-bit LE word at off into (values val ok?) requiring (hi & hi-mask) == 0.
+(def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> (values i64 bool)
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx= (fxand hi hi-mask) 0)
       (values (fxor lo (fxshl hi 32)) t)
-      (values 0 nil))))
-
-;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= UINT32_MAX.
-(def- read-u32w-le ((raw str) (off i64)) -> (values i64 bool)
-  (let* ((lo (bytes-u32-at raw off))
-         (hi (bytes-u32-at raw (fx+ off 4))))
-    (if (fx= hi 0)
-      (values lo t)
       (values 0 nil))))
 
 ;; Decoded 56-byte wire limits struct.
@@ -103,26 +105,34 @@
   (moutb i64)
   (auto-orient bool))
 
+;; Non-inlined Result Err builder for wire limits parsing (keeps parse-wire-limits compact under -Os).
+(def- err-wl ((msg str)) -> (res/Result WireLimits str)
+  (if (fx< (len msg) 0) (err-wl msg) (res/Err msg)))
+
 ;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
 (def- parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
-  (bind (mw ok0) (read-u32w-le raw 0)
-    (bind (mh ok1) (read-u32w-le raw 8)
-      (bind (mpx ok2) (read-u60-le raw 16)
-        (bind (mb ok3) (read-u60-le raw 24)
-          (bind (mfr ok4) (read-u32w-le raw 32)
-            (bind (minb ok5) (read-u32w-le raw 40)
+  (bind (mw ok0) (read-u64-masked raw 0 4294967295)
+    (bind (mh ok1) (read-u64-masked raw 8 4294967295)
+      (bind (mpx ok2) (read-u64-masked raw 16 4026531840)
+        (bind (mb ok3) (read-u64-masked raw 24 4026531840)
+          (bind (mfr ok4) (read-u64-masked raw 32 4294967295)
+            (bind (minb ok5) (read-u64-masked raw 40 4294967295)
               (let ((f-lo (bytes-u32-at raw 48))
                     (moutb (bytes-u32-at raw 52)))
                 (cond
                   ((not (and ok0 ok1 ok2 ok3 ok4 ok5))
-                   (res/Err "amm: limits field out of range"))
+                   (err-wl "amm: limits field out of range"))
                   ((not (fx= (fxand f-lo 4294967294) 0))
-                   (res/Err "amm: limits reserved flag bits must be zero"))
+                   (err-wl "amm: limits reserved flag bits must be zero"))
                   ((or (fx< mw 1) (fx< mh 1) (fx< mpx 1) (fx< mb 1)
                        (fx< mfr 1) (fx< minb 1) (fx< moutb 1))
-                   (res/Err "amm: limits fields must be >= 1"))
+                   (err-wl "amm: limits fields must be >= 1"))
                   (t
                    (res/Ok (make-WireLimits mw mh mpx mb mfr minb moutb (fx= f-lo 1)))))))))))))
+
+;; Returns the smaller of two i64 values.
+(def- min2 ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
 
 ;; Maps normalized Frame format symbol to (values channels pixel_format).
 (def- frame-fmt-codes ((fmt sym)) -> (values i64 i64)
@@ -131,160 +141,158 @@
     ((eq fmt 'rgb8) (values 3 2))
     (t (values 4 3))))
 
+;; Reads 56-byte wire limits, enforces effective max_input_bytes, and reads in-ptr[0..in-n).
+;; Returns (values rc eff-in wl data); when rc < 0, err-ptr has already been populated.
+(def- read-lim-in ((in-ptr int) (in-n i64) (limits-ptr int)
+                   (err-ptr int) (ecap i64)) -> (values i64 i64 WireLimits str) !ffi
+  (match (parse-wire-limits (ffi-read-str limits-ptr 56))
+    ((res/Err e)
+     (values (set-err err-ptr ecap -1 e) 0 (make-WireLimits 0 0 0 0 0 0 0 nil) ""))
+    ((res/Ok wl)
+     (let ((eff-in (min2 (wirelimits-minb wl) 67108864)))
+       (if (fx> in-n eff-in)
+         (values (set-err err-ptr ecap -3 "amm: input exceeds effective max_input_bytes") eff-in wl "")
+         (values 1 eff-in wl (ffi-read-str in-ptr in-n)))))))
+
+;; Builds clamped TileLimits from parsed WireLimits and effective input ceiling.
+(def- build-tile-limits ((eff-in i64) (wl WireLimits)) -> mt/TileLimits
+  (mt/make-tilelimits
+    eff-in
+    (min2 (wirelimits-mw wl) 32768)
+    (min2 (wirelimits-mh wl) 32768)
+    (min2 (wirelimits-mpx wl) 67108864)
+    (min2 (min2 (wirelimits-mb wl) (wirelimits-moutb wl)) 67108864)
+    16777216 536870912 nil))
+
+;; Allocates host buffer for normalized Frame, writes pixels and 24-byte meta_ptr, and returns +1 or -5 on OOM.
+(def- write-frame-out! ((fr mf/Frame) (w4 i64) (alloc-ctx int) (meta-ptr int)
+                        (err-ptr int) (ecap i64)) -> i64 !ffi
+  (let* ((buf (mf/frame-buffer fr 0))
+         (blen (u8-vec-len buf))
+         (out-ptr (host-alloc alloc-ctx blen)))
+    (if (ffi-ptr-null? out-ptr)
+      (set-err err-ptr ecap -5 "amm: host output allocation failed")
+      (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
+        (ffi-write-bytes out-ptr blen buf)
+        (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt w4 blen)
+        1))))
+
 ;; Returns compiled profile level (1 = full).
 (def amm-profile-level () -> i64 1)
 
 ;; Parses EXIF orientation (1..8) from encoded image bytes; returns 1..8 ok, <0 -AmmError, 0 trap.
 (def amm-native-exif-orient ((in-ptr int) (in-len int) (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456)))
     (cond
-      ((or (ffi-ptr-null? in-ptr) (not (in-range? in-len 1 268435456)))
+      ((or (ffi-ptr-null? in-ptr) (fx< n 0))
        (set-err err-ptr ecap -1 "amm: invalid input span"))
-      ((fx> (to-fx in-len) 67108864)
+      ((fx> n 67108864)
        (set-err err-ptr ecap -3 "amm: input exceeds 64 MiB exif_orientation limit"))
       (t
-       (let* ((n (to-fx in-len))
-              (data (ffi-read-str in-ptr n))
-              (fmt (mdc/sniff-format data)))
-         (cond
-           ((or (eq fmt 'jpeg)
-                (and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
-            (match (mex/exif-jpeg-orientation data)
-              ((res/Ok o) o)
-              ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))
-           ((eq fmt 'webp)
-            (match (mex/exif-webp-orientation data)
-              ((res/Ok o) o)
-              ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))
-           ((eq fmt 'png)
-            (match (mex/exif-png-orientation data)
-              ((res/Ok o) o)
-              ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))
-           ((or (eq fmt 'gif) (eq fmt 'bmp)) 1)
-           (t (set-err err-ptr ecap -2 "amm: unsupported image format"))))))))
+       (let* ((data (ffi-read-str in-ptr n))
+              (fmt (mdc/sniff-format data))
+              (ores
+               (cond
+                 ((or (eq fmt 'jpeg)
+                      (and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
+                  (mex/exif-jpeg-orientation data))
+                 ((eq fmt 'webp) (mex/exif-webp-orientation data))
+                 ((eq fmt 'png) (mex/exif-png-orientation data))
+                 ((or (eq fmt 'gif) (eq fmt 'bmp)) (res/Ok 1))
+                 (t (res/Err "amm: unsupported image format")))))
+         (match ores
+           ((res/Ok o) o)
+           ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))))))))
 
 ;; Decodes an image allocating output via amm_host_alloc and writing 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-decode ((in-ptr int) (in-len int) (limits-ptr int)
                         (alloc-ctx int) (meta-ptr int) (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456)))
     (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? limits-ptr)
-            (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
-            (not (in-range? in-len 1 268435456)))
+            (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr) (fx< n 0))
       (set-err err-ptr ecap -1 "amm: invalid native decode argument")
-      (let ((lraw (ffi-read-str limits-ptr 56))
-            (in-n (to-fx in-len)))
-        (match (parse-wire-limits lraw)
-          ((res/Err e) (set-err err-ptr ecap -1 e))
-          ((res/Ok wl)
-           (let ((eff-in (min2 (wirelimits-minb wl) 67108864)))
-             (if (fx> in-n eff-in)
-               (set-err err-ptr ecap -3 "amm: input exceeds effective max_input_bytes")
-               (let* ((data (ffi-read-str in-ptr in-n))
-                      (flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                             (wirelimits-mpx wl) (wirelimits-mb wl)))
-                      (plim (mf/pipeline-limits 268435456 1099511627776))
-                      (mlim (mdc/medialimits-with-max-frames
-                              (mdc/media-limits eff-in flim plim)
-                              (wirelimits-mfr wl)))
-                      (omode (if (wirelimits-auto-orient wl) 'all 'none)))
-                 (match (mdc/decode-image-raster-limits-only-opts data mlim omode t)
-                   ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
-                   ((res/Ok dm)
-                    (let* ((fr (mdc/decodedmedia-frame dm))
-                           (buf (mf/frame-buffer fr 0))
-                           (blen (u8-vec-len buf))
-                           (out-ptr (host-alloc alloc-ctx blen)))
-                      (if (ffi-ptr-null? out-ptr)
-                        (set-err err-ptr ecap -5 "amm: host output allocation failed")
-                        (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
-                          (let* ((ori (mdc/decodedmedia-orientation dm))
-                                 (app (if (mdc/decodedmedia-orientation-applied dm) 1 0))
-                                 (w4 (fxor ori (fxshl app 8))))
-                            (ffi-write-bytes out-ptr blen buf)
-                            (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt w4 blen)
-                            1)))))))))))))))
+      (bind (rc eff-in wl data) (read-lim-in in-ptr n limits-ptr err-ptr ecap)
+        (if (fx< rc 0)
+          rc
+          (let* ((flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                        (wirelimits-mpx wl) (wirelimits-mb wl)))
+                 (plim (mf/pipeline-limits 268435456 1099511627776))
+                 (mlim (mdc/medialimits-with-max-frames
+                         (mdc/media-limits eff-in flim plim)
+                         (wirelimits-mfr wl)))
+                 (omode (if (wirelimits-auto-orient wl) 'all 'none)))
+            (match (mdc/decode-image-raster-limits-only-opts data mlim omode t)
+              ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+              ((res/Ok dm)
+               (let* ((ori (mdc/decodedmedia-orientation dm))
+                      (app (if (mdc/decodedmedia-orientation-applied dm) 1 0)))
+                 (write-frame-out! (mdc/decodedmedia-frame dm) (fxor ori (fxshl app 8))
+                                   alloc-ctx meta-ptr err-ptr ecap))))))))))
+
+;; Clamps encoded output byte ceiling to [1024, 64 MiB].
+(def- clamp-emout ((max-out i64)) -> i64
+  (cond ((fx< max-out 1024) 1024) ((fx> max-out 67108864) 67108864) (t max-out)))
 
 ;; Dispatches validated pixel buffer to PNG, WebP-LL, WebP-VP8, or JPEG encoder.
 (def- encode-dispatch ((buf u8-vec) (w i64) (h i64) (ch i64) (cs sym)
                        (dst-fmt i64) (quality i64) (wl WireLimits)) -> (res/Result str str)
-  (let ((max-out (wirelimits-moutb wl)))
-    (cond
-      ((fx= dst-fmt 1)
-       (penc/png-encode-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive))
-      (t
-       (match (img/image-make-cs w h ch 8 cs buf)
-         ((res/Err e) (res/Err e))
-         ((res/Ok im)
-           (cond
-             ((fx= dst-fmt 2)
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                            (wirelimits-mpx wl) (wirelimits-mb wl)
-                                            emout (wirelimits-mfr wl) 524288))
-                     (wopts (wenc/webp-encode-opts 0 t t emout 0)))
-                (wenc/encode-with-opts im wopts clim)))
-             ((fx= dst-fmt 3)
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (vopts (vp8e/vp8-enc-opts quality -1 -1 emout 268435456)))
-                (vp8e/webp-encode-vp8-opts im vopts)))
-             (t
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (jq (if (fx< quality 1) 1 quality))
-                     (jopts (jenc/jpeg-enc-opts jq 'auto t 0 emout)))
-                (jenc/jpeg-encode-opts im jopts))))))))))
+  (let ((emout (clamp-emout (wirelimits-moutb wl))))
+    (if (fx= dst-fmt 1)
+      (penc/png-encode-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive)
+      (match (img/image-make-cs w h ch 8 cs buf)
+        ((res/Err e) (res/Err e))
+        ((res/Ok im)
+         (cond
+           ((fx= dst-fmt 2)
+            (let ((clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                         (wirelimits-mpx wl) (wirelimits-mb wl)
+                                         emout (wirelimits-mfr wl) 524288)))
+              (wenc/encode-with-opts im (wenc/webp-encode-opts 0 t t emout 0) clim)))
+           ((fx= dst-fmt 3)
+            (vp8e/webp-encode-vp8-opts im (vp8e/vp8-enc-opts quality -1 -1 emout 268435456)))
+           (t
+            (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts (if (fx< quality 1) 1 quality) 'auto t 0 emout)))))))))
 
 ;; Encodes raw pixels allocating output via amm_host_alloc and writing 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-encode ((pix-ptr int) (pix-len int) (w int) (h int) (pix-fmt int) (dst-fmt int)
                         (quality int) (limits-ptr int) (alloc-ctx int) (meta-ptr int)
                         (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let* ((ecap (err-cap-fx err-cap))
+         (plen (range-fx pix-len 1 268435456))
+         (df (range-fx dst-fmt 1 4)))
     (cond
       ((or (ffi-ptr-null? pix-ptr) (ffi-ptr-null? limits-ptr)
-           (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
-           (not (in-range? pix-len 1 268435456)))
+           (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr) (fx< plen 0))
        (set-err err-ptr ecap -1 "amm: invalid native encode argument"))
-      ((not (in-range? dst-fmt 1 4))
+      ((fx< df 0)
        (set-err err-ptr ecap -2 "amm: unsupported destination format"))
-      ((or (not (in-range? pix-fmt 1 3)) (not (in-range? quality 0 100))
-           (not (in-range? w 1 4294967295)) (not (in-range? h 1 4294967295)))
-       (set-err err-ptr ecap -1 "amm: invalid encode scalar argument"))
       (t
-       (let ((lraw (ffi-read-str limits-ptr 56)))
-         (match (parse-wire-limits lraw)
-           ((res/Err e) (set-err err-ptr ecap -1 e))
-           ((res/Ok wl)
-            (let* ((pf (to-fx pix-fmt))
-                   (df (to-fx dst-fmt))
-                   (q (to-fx quality))
-                   (ch (cond ((fx= pf 1) 1) ((fx= pf 2) 3) (t 4)))
-                   (cs (cond ((fx= pf 1) 'gray) ((fx= pf 2) 'rgb) (t 'rgba)))
-                   (px-prod (* w h))
-                   (need-bytes (* px-prod ch)))
-              (cond
-                ((and (fx= pf 3) (or (fx= df 3) (fx= df 4)))
-                 (set-err err-ptr ecap -1 "amm: RGBA8 not supported by JPEG or WebP-VP8"))
-                ((or (> need-bytes 268435456) (not (= pix-len need-bytes)))
-                 (set-err err-ptr ecap -1 "amm: pixel buffer length mismatch"))
-                ((or (> w (wirelimits-mw wl)) (> h (wirelimits-mh wl))
-                     (> px-prod (wirelimits-mpx wl)) (> need-bytes (wirelimits-mb wl)))
-                 (set-err err-ptr ecap -3 "amm: image exceeds encode limits"))
-                (t
-                 (let* ((wi (to-fx w))
-                        (hi (to-fx h))
-                        (buf (ffi-read-bytes pix-ptr (to-fx need-bytes))))
-                   (match (encode-dispatch buf wi hi ch cs df q wl)
+       (let ((pf (range-fx pix-fmt 1 3))
+             (q (range-fx quality 0 100))
+             (wi (range-fx w 1 4294967295))
+             (hi (range-fx h 1 4294967295)))
+         (if (fx< (fxor pf (fxor q (fxor wi hi))) 0)
+           (set-err err-ptr ecap -1 "amm: invalid encode scalar argument")
+           (match (parse-wire-limits (ffi-read-str limits-ptr 56))
+             ((res/Err e) (set-err err-ptr ecap -1 e))
+             ((res/Ok wl)
+              (let* ((ch (cond ((fx= pf 1) 1) ((fx= pf 2) 3) (t 4)))
+                     (cs (cond ((fx= pf 1) 'gray) ((fx= pf 2) 'rgb) (t 'rgba)))
+                     (big-dim (or (fx> wi 268435456) (fx> hi 268435456)))
+                     (px-prod (if big-dim 0 (fx* wi hi)))
+                     (need-bytes (if big-dim 0 (fx* px-prod ch))))
+                (cond
+                  ((and (fx= pf 3) (or (fx= df 3) (fx= df 4)))
+                   (set-err err-ptr ecap -1 "amm: RGBA8 not supported by JPEG or WebP-VP8"))
+                  ((or big-dim (fx> need-bytes 268435456) (not (fx= plen need-bytes)))
+                   (set-err err-ptr ecap -1 "amm: pixel buffer length mismatch"))
+                  ((or (fx> wi (wirelimits-mw wl)) (fx> hi (wirelimits-mh wl))
+                       (fx> px-prod (wirelimits-mpx wl)) (fx> need-bytes (wirelimits-mb wl)))
+                   (set-err err-ptr ecap -3 "amm: image exceeds encode limits"))
+                  (t
+                   (match (encode-dispatch (ffi-read-bytes pix-ptr need-bytes) wi hi ch cs df q wl)
                      ((res/Err e) (set-err err-ptr ecap (classify-encode-err e) e))
                      ((res/Ok encoded)
                       (let ((elen (len encoded)))
@@ -335,16 +343,26 @@
                                  stages
                                  rsz))))))))
 
-;; Executes validated NV21 camera grading pipeline and writes RGBA8 to out_ptr.
-(def- camera-grade-run ((nv21-ptr int) (y-bytes i64) (uv-bytes i64)
-                        (sw i64) (sh i64) (ys i64) (uvs i64) (uv-w i64) (uv-h i64)
-                        (dw i64) (dh i64) (pid i64) (fseed i64)
-                        (out-ptr int) (ocap i64) (dst-bytes i64)
-                        (err-ptr int) (ecap i64)) -> i64 !ffi
-  (let* ((flim (mf/frame-limits 4096 4096 16777216 67108864))
+;; Executes validated NV21 camera grading pipeline using 6 register args (bit-packed dims/strides/misc).
+(def- camera-grade-run ((nv21-ptr int) (out-ptr int) (err-ptr int)
+                        (p-dims i64) (p-str i64) (p-misc i64)) -> i64 !ffi
+  (let* ((sw (fxand p-dims 8191))
+         (sh (fxand (fxshr p-dims 13) 8191))
+         (dw (fxand (fxshr p-dims 26) 8191))
+         (dh (fxand (fxshr p-dims 39) 8191))
+         (ys (fxand p-str 134217727))
+         (uvs (fxshr p-str 27))
+         (fseed (fxand p-misc 2147483647))
+         (pid (fxand (fxshr p-misc 31) 7))
+         (ecap (fxshr p-misc 34))
+         (uv-w (fxshr (fx+ sw 1) 1))
+         (uv-h (fxshr (fx+ sh 1) 1))
+         (y-bytes (fx* sh ys))
+         (uv-bytes (fx+ (fx* (fx- uv-h 1) uvs) (fxshl uv-w 1)))
+         (dst-bytes (fxshl (fx* dw dh) 2))
+         (flim (mf/frame-limits 4096 4096 16777216 67108864))
          (y-vec (ffi-read-bytes nv21-ptr y-bytes))
-         (uv-ptr (ffi-ptr-add nv21-ptr y-bytes))
-         (uv-vec (ffi-read-bytes uv-ptr uv-bytes))
+         (uv-vec (ffi-read-bytes (ffi-ptr-add nv21-ptr y-bytes) uv-bytes))
          (planes (vec (mf/plane-make 0 0 ys 1 sw sh 1)
                       (mf/plane-make 1 0 uvs 2 uv-w uv-h 2))))
     (match (mf/frame-make sw sh 'nv21 (u8v2 y-vec uv-vec) planes flim)
@@ -366,7 +384,7 @@
                       (if (not (fx= (u8-vec-len obuf) dst-bytes))
                         (set-err err-ptr ecap -4 "amm: camera output byte length mismatch")
                         (progn
-                          (ffi-write-bytes out-ptr ocap obuf)
+                          (ffi-write-bytes out-ptr dst-bytes obuf)
                           1)))))))))))))))
 
 ;; Grades NV21 camera frame into caller-owned RGBA8 out_ptr; returns +1 ok, <0 -AmmError, 0 trap.
@@ -374,44 +392,37 @@
                               (y-stride int) (uv-stride int) (dst-w int) (dst-h int)
                               (preset-id int) (frame-seed int) (out-ptr int) (out-cap int)
                               (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
-    (cond
-      ((or (ffi-ptr-null? nv21-ptr) (ffi-ptr-null? out-ptr)
-           (not (in-range? nv21-len 1 268435456))
-           (not (in-range? out-cap 1 268435456)))
-       (set-err err-ptr ecap -1 "amm: invalid camera grade span"))
-      ((or (not (in-range? src-w 1 4096)) (not (in-range? src-h 1 4096))
-           (not (in-range? dst-w 1 4096)) (not (in-range? dst-h 1 4096))
-           (not (in-range? preset-id 0 5)) (not (in-range? frame-seed 0 2147483647)))
-       (set-err err-ptr ecap -1 "amm: invalid camera grade scalar argument"))
-      (t
-       (let* ((sw (to-fx src-w))
-              (sh (to-fx src-h))
-              (dw (to-fx dst-w))
-              (dh (to-fx dst-h))
-              (uv-w (fxshr (fx+ sw 1) 1))
-              (uv-h (fxshr (fx+ sh 1) 1))
-              (uv-row (fxshl uv-w 1))
-              (dst-bytes (* (* dst-w dst-h) 4)))
-         (cond
-           ((or (not (in-range? y-stride sw 67108864))
-                (not (in-range? uv-stride uv-row 67108864)))
-            (set-err err-ptr ecap -1 "amm: invalid NV21 stride"))
-           ((or (> dst-bytes 67108864) (< out-cap dst-bytes))
-            (set-err err-ptr ecap -3 "amm: output capacity too small for RGBA8 frame"))
-           (t
-            (let* ((ys (to-fx y-stride))
-                   (uvs (to-fx uv-stride))
-                   (y-bytes (* src-h y-stride))
-                   (uv-bytes (+ (* (- uv-h 1) uv-stride) uv-row))
-                   (need-nv21 (+ y-bytes uv-bytes)))
-              (if (or (> need-nv21 268435456) (not (= nv21-len need-nv21)))
-                (set-err err-ptr ecap -1 "amm: NV21 buffer length does not match required plane span")
-                (camera-grade-run nv21-ptr (to-fx y-bytes) (to-fx uv-bytes)
-                                  sw sh ys uvs uv-w uv-h dw dh
-                                  (to-fx preset-id) (to-fx frame-seed)
-                                  out-ptr (to-fx out-cap) (to-fx dst-bytes)
-                                  err-ptr ecap))))))))))
+  (let* ((ecap (err-cap-fx err-cap))
+         (nlen (range-fx nv21-len 1 268435456))
+         (ocap (range-fx out-cap 1 268435456)))
+    (if (or (ffi-ptr-null? nv21-ptr) (ffi-ptr-null? out-ptr) (fx< (fxor nlen ocap) 0))
+      (set-err err-ptr ecap -1 "amm: invalid camera grade span")
+      (let ((sw (range-fx src-w 1 4096))
+            (sh (range-fx src-h 1 4096))
+            (dw (range-fx dst-w 1 4096))
+            (dh (range-fx dst-h 1 4096))
+            (pid (range-fx preset-id 0 5))
+            (fseed (range-fx frame-seed 0 2147483647)))
+        (if (fx< (fxor sw (fxor sh (fxor dw (fxor dh (fxor pid fseed))))) 0)
+          (set-err err-ptr ecap -1 "amm: invalid camera grade scalar argument")
+          (let* ((uv-h (fxshr (fx+ sh 1) 1))
+                 (uv-row (fxshl (fxshr (fx+ sw 1) 1) 1))
+                 (dst-bytes (fxshl (fx* dw dh) 2))
+                 (ys (range-fx y-stride sw 67108864))
+                 (uvs (range-fx uv-stride uv-row 67108864)))
+            (cond
+              ((fx< (fxor ys uvs) 0)
+               (set-err err-ptr ecap -1 "amm: invalid NV21 stride"))
+              ((or (fx> dst-bytes 67108864) (fx< ocap dst-bytes))
+               (set-err err-ptr ecap -3 "amm: output capacity too small for RGBA8 frame"))
+              (t
+               (let ((need-nv21 (fx+ (fx* sh ys) (fx+ (fx* (fx- uv-h 1) uvs) uv-row))))
+                 (if (or (fx> need-nv21 268435456) (not (fx= nlen need-nv21)))
+                   (set-err err-ptr ecap -1 "amm: NV21 buffer length does not match required plane span")
+                   (camera-grade-run nv21-ptr out-ptr err-ptr
+                                     (fxor sw (fxor (fxshl sh 13) (fxor (fxshl dw 26) (fxshl dh 39))))
+                                     (fxor ys (fxshl uvs 27))
+                                     (fxor fseed (fxor (fxshl pid 31) (fxshl ecap 34))))))))))))))
 
 ;; Maps MediaProbe format symbol to frozen AMM_FMT_* code (1..7).
 (def- probe-fmt-code ((fmt sym)) -> i64
@@ -425,98 +436,52 @@
     ((eq fmt 'webp-anim) 7)
     (t 0)))
 
-;; Writes 8x u32 LE words into a validated 32-byte buffer.
-(def- write-u32x8! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
-                    (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
-         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
-         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
-         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
-         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
-         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5))
-         ((b7 !u8-vec) (u8-vec-set-u32 b6 24 w6))
-         ((b8 !u8-vec) (u8-vec-set-u32 b7 28 w7)))
-    (ffi-write-bytes ptr 32 b8)
-    0))
-
-;; Writes 4x u32 LE words into a validated 16-byte buffer.
-(def- write-u32x4! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64 !ffi
-  (let* (((b0 !u8-vec) (u8-vec-make 16 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
-         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
-         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
-         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3)))
-    (ffi-write-bytes ptr 16 b4)
-    0))
-
-;; Clamps i64 value v to at most hi.
-(def- min2 ((a i64) (b i64)) -> i64
-  (if (fx< a b) a b))
-
 ;; Probes container headers writing 32-byte probe_ptr [fmt, w, h, ch, depth, inter, prog, ori]; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-probe ((in-ptr int) (in-len int) (probe-ptr int) (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456)))
     (cond
-      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? probe-ptr) (not (in-range? in-len 1 268435456)))
+      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? probe-ptr) (fx< n 0))
        (set-err err-ptr ecap -1 "amm: invalid native probe argument"))
-      ((fx> (to-fx in-len) 67108864)
+      ((fx> n 67108864)
        (set-err err-ptr ecap -3 "amm: input exceeds 64 MiB probe limit"))
       (t
-       (let ((data (ffi-read-str in-ptr (to-fx in-len))))
-         (match (mt/media-probe data (mt/tile-default-limits))
-           ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
-           ((res/Ok pr)
-            (write-u32x8! probe-ptr
-                          (probe-fmt-code (mt/mediaprobe-format pr))
-                          (mt/mediaprobe-width pr)
-                          (mt/mediaprobe-height pr)
-                          (mt/mediaprobe-channels pr)
-                          (mt/mediaprobe-bit-depth pr)
-                          (if (mt/mediaprobe-interlaced pr) 1 0)
-                          (if (mt/mediaprobe-progressive pr) 1 0)
-                          (mt/mediaprobe-orientation pr))
+       (match (mt/media-probe (ffi-read-str in-ptr n) (mt/tile-default-limits))
+         ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+         ((res/Ok pr)
+          (let* (((b0 !u8-vec) (set4-u32! (u8-vec-make 32 0) 0
+                                          (probe-fmt-code (mt/mediaprobe-format pr))
+                                          (mt/mediaprobe-width pr)
+                                          (mt/mediaprobe-height pr)
+                                          (mt/mediaprobe-channels pr)))
+                 ((b1 !u8-vec) (set4-u32! b0 16
+                                          (mt/mediaprobe-bit-depth pr)
+                                          (if (mt/mediaprobe-interlaced pr) 1 0)
+                                          (if (mt/mediaprobe-progressive pr) 1 0)
+                                          (mt/mediaprobe-orientation pr))))
+            (ffi-write-bytes probe-ptr 32 b1)
             1)))))))
 
 ;; Decodes a stored-orientation ROI allocating output via amm_host_alloc; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-decode-region ((in-ptr int) (in-len int) (rx int) (ry int) (rw int) (rh int)
                                (limits-ptr int) (alloc-ctx int) (meta-ptr int)
                                (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456))
+        (rxi (range-fx rx 0 32768))
+        (ryi (range-fx ry 0 32768))
+        (rwi (range-fx rw 1 32768))
+        (rhi (range-fx rh 1 32768)))
     (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? limits-ptr)
             (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
-            (not (in-range? in-len 1 268435456))
-            (not (in-range? rx 0 32768)) (not (in-range? ry 0 32768))
-            (not (in-range? rw 1 32768)) (not (in-range? rh 1 32768)))
+            (fx< (fxor n (fxor rxi (fxor ryi (fxor rwi rhi)))) 0))
       (set-err err-ptr ecap -1 "amm: invalid native decode_region argument")
-      (let ((lraw (ffi-read-str limits-ptr 56))
-            (in-n (to-fx in-len)))
-        (match (parse-wire-limits lraw)
-          ((res/Err e) (set-err err-ptr ecap -1 e))
-          ((res/Ok wl)
-           (let ((eff-in (min2 (wirelimits-minb wl) 67108864)))
-             (if (fx> in-n eff-in)
-               (set-err err-ptr ecap -3 "amm: input exceeds effective max_input_bytes")
-               (let* ((data (ffi-read-str in-ptr in-n))
-                      (tlim (mt/make-tilelimits
-                              eff-in
-                              (min2 (wirelimits-mw wl) 32768)
-                              (min2 (wirelimits-mh wl) 32768)
-                              (min2 (wirelimits-mpx wl) 67108864)
-                              (min2 (min2 (wirelimits-mb wl) (wirelimits-moutb wl)) 67108864)
-                              16777216 536870912 nil)))
-                 (match (mt/media-decode-region data (to-fx rx) (to-fx ry) (to-fx rw) (to-fx rh) tlim)
-                   ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
-                   ((res/Ok fr)
-                    (let* ((buf (mf/frame-buffer fr 0))
-                           (blen (u8-vec-len buf))
-                           (out-ptr (host-alloc alloc-ctx blen)))
-                      (if (ffi-ptr-null? out-ptr)
-                        (set-err err-ptr ecap -5 "amm: host output allocation failed")
-                        (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
-                          (ffi-write-bytes out-ptr blen buf)
-                          (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt 1 blen)
-                          1))))))))))))))
+      (bind (rc eff-in wl data) (read-lim-in in-ptr n limits-ptr err-ptr ecap)
+        (if (fx< rc 0)
+          rc
+          (match (mt/media-decode-region data rxi ryi rwi rhi (build-tile-limits eff-in wl))
+            ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+            ((res/Ok fr) (write-frame-out! fr 1 alloc-ctx meta-ptr err-ptr ecap))))))))
 
 ;; Allocates and copies an optional metadata payload into slot (0=ICC, 1=EXIF, 2=XMP); returns len or -1 on OOM.
 (def- copy-meta-slot! ((alloc-ctx int) (slot i64) (opt (? str))) -> i64 !ffi
@@ -533,74 +498,50 @@
 ;; Extracts raw ICC, EXIF, and XMP metadata via 3-slot amm_host_alloc_meta; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-extract-meta ((in-ptr int) (in-len int) (meta-alloc-ctx int)
                               (lens-ptr int) (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456)))
     (cond
-      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? meta-alloc-ctx) (ffi-ptr-null? lens-ptr)
-           (not (in-range? in-len 1 268435456)))
+      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? meta-alloc-ctx) (ffi-ptr-null? lens-ptr) (fx< n 0))
        (set-err err-ptr ecap -1 "amm: invalid native extract_meta argument"))
-      ((fx> (to-fx in-len) 67108864)
+      ((fx> n 67108864)
        (set-err err-ptr ecap -3 "amm: input exceeds 64 MiB extract_meta limit"))
       (t
-       (let ((data (ffi-read-str in-ptr (to-fx in-len))))
-         (match (mm/media-extract-meta data (mm/meta-default-limits))
-           ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
-           ((res/Ok m)
-            (let ((n0 (copy-meta-slot! meta-alloc-ctx 0 (mm/mediameta-icc m))))
-              (if (fx< n0 0)
-                (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
-                (let ((n1 (copy-meta-slot! meta-alloc-ctx 1 (mm/mediameta-exif m))))
-                  (if (fx< n1 0)
-                    (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
-                    (let ((n2 (copy-meta-slot! meta-alloc-ctx 2 (mm/mediameta-xmp m))))
-                      (if (fx< n2 0)
-                        (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
-                        (progn
-                          (write-u32x4! lens-ptr n0 n1 n2 (fx+ (fx+ n0 n1) n2))
-                          1))))))))))))))
+       (match (mm/media-extract-meta (ffi-read-str in-ptr n) (mm/meta-default-limits))
+         ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+         ((res/Ok m)
+          (let* ((n0 (copy-meta-slot! meta-alloc-ctx 0 (mm/mediameta-icc m)))
+                 (n1 (if (fx< n0 0) -1 (copy-meta-slot! meta-alloc-ctx 1 (mm/mediameta-exif m))))
+                 (n2 (if (fx< n1 0) -1 (copy-meta-slot! meta-alloc-ctx 2 (mm/mediameta-xmp m)))))
+            (if (fx< n2 0)
+              (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
+              (progn
+                (ffi-write-bytes lens-ptr 16 (set4-u32! (u8-vec-make 16 0) 0 n0 n1 n2 (fx+ (fx+ n0 n1) n2)))
+                1)))))))))
 
 ;; Decodes a thumbnail fitting within (max-w, max-h) allocating output via amm_host_alloc; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-decode-thumbnail ((in-ptr int) (in-len int) (max-w int) (max-h int)
                                   (limits-ptr int) (alloc-ctx int) (meta-ptr int)
                                   (err-ptr int) (err-cap int)) -> i64 !ffi
-  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+  (let ((ecap (err-cap-fx err-cap))
+        (n (range-fx in-len 1 268435456))
+        (mw (range-fx max-w 1 65535))
+        (mh (range-fx max-h 1 65535)))
     (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? limits-ptr)
             (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
-            (not (in-range? in-len 1 268435456))
-            (not (in-range? max-w 1 65535)) (not (in-range? max-h 1 65535)))
+            (fx< (fxor n (fxor mw mh)) 0))
       (set-err err-ptr ecap -1 "amm: invalid native decode_thumbnail argument")
-      (let ((lraw (ffi-read-str limits-ptr 56))
-            (in-n (to-fx in-len)))
-        (match (parse-wire-limits lraw)
-          ((res/Err e) (set-err err-ptr ecap -1 e))
-          ((res/Ok wl)
-           (let ((eff-in (min2 (wirelimits-minb wl) 67108864)))
-             (if (fx> in-n eff-in)
-               (set-err err-ptr ecap -3 "amm: input exceeds effective max_input_bytes")
-               (let* ((data (ffi-read-str in-ptr in-n))
-                      (tlim (mt/make-tilelimits
-                              eff-in
-                              (min2 (wirelimits-mw wl) 32768)
-                              (min2 (wirelimits-mh wl) 32768)
-                              (min2 (wirelimits-mpx wl) 67108864)
-                              (min2 (min2 (wirelimits-mb wl) (wirelimits-moutb wl)) 67108864)
-                              16777216 536870912 nil))
-                      (auto-ori (wirelimits-auto-orient wl)))
-                 (match (mt/media-decode-thumbnail-meta data (to-fx max-w) (to-fx max-h) auto-ori tlim)
-                   ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
-                   ((res/Ok tr)
-                    (let* ((fr (mt/thumbresult-frame tr))
-                           (ori (mt/thumbresult-orientation tr))
-                           (buf (mf/frame-buffer fr 0))
-                           (blen (u8-vec-len buf))
-                           (out-ptr (host-alloc alloc-ctx blen)))
-                      (if (ffi-ptr-null? out-ptr)
-                        (set-err err-ptr ecap -5 "amm: host output allocation failed")
-                        (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
-                          (let* ((app (if (mt/thumbresult-orient-applied tr) 1 0))
-                                 (w4 (fxor ori (fxshl app 8))))
-                            (ffi-write-bytes out-ptr blen buf)
-                            (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt w4 blen)
-                            1)))))))))))))))
+      (bind (rc eff-in wl data) (read-lim-in in-ptr n limits-ptr err-ptr ecap)
+        (if (fx< rc 0)
+          rc
+          (match (mt/media-decode-thumbnail-meta data mw mh
+                                                 (wirelimits-auto-orient wl)
+                                                 (build-tile-limits eff-in wl))
+            ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+            ((res/Ok tr)
+             (let* ((ori (mt/thumbresult-orientation tr))
+                    (app (if (mt/thumbresult-orient-applied tr) 1 0)))
+               (write-frame-out! (mt/thumbresult-frame tr) (fxor ori (fxshl app 8))
+                                 alloc-ctx meta-ptr err-ptr ecap)))))))))
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient

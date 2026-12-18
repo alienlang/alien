@@ -250,14 +250,7 @@
   (def- col-at ((row (vec dbt/DbVal)) (i i64)) -> dbt/DbVal
     (if (and (fx>= i 0) (fx< i (len row))) (at row i) (dbt/DbNull)))
 
-  ;; Explicit worklist items for O(1)-stack iterative Kleene 3VL evaluation of arbitrary-depth AqlPred trees.
-  (data PredWork
-    (PwEval (p AqlPred))
-    (PwAnd)
-    (PwOr)
-    (PwNot))
-
-  ;; Evaluate one leaf AqlPred (non-compound) over row: 1 true, 0 false, -1 unknown.
+  ;; Evaluate one simple leaf AqlPred over row: 1 true, 0 false, -1 unknown, or -2 for compound/AqlIn nodes.
   (def- pred-eval-leaf ((p AqlPred) (row (vec dbt/DbVal))) -> i64
     (match p
       ((AqlTrue) 1)
@@ -269,74 +262,7 @@
       ((AqlGe c v) (cmp3 (col-at row c) v 5))
       ((AqlBetween c lo hi) (and3 (cmp3 (col-at row c) lo 5) (cmp3 (col-at row c) hi 3)))
       ((AqlIsNull c) (match (col-at row c) (dbt/DbNull 1) (_ 0)))
-      ((AqlIn c vs) (in3 (col-at row c) vs nil))
-      (_ 0)))
-
-  ;; Strictly self-tail-recursive worklist loop for aql-pred-eval (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- pred-eval-loop ((work (list PredWork)) (vals (list i64)) (row (vec dbt/DbVal))) -> i64
-    (if (null work)
-      (if (null vals) 0 (car vals))
-      (match (car work)
-        ((PwEval p)
-         (match p
-           ((AqlAnd a b) (pred-eval-loop (cons (PwEval a) (cons (PwEval b) (cons (PwAnd) (cdr work)))) vals row))
-           ((AqlOr a b) (pred-eval-loop (cons (PwEval a) (cons (PwEval b) (cons (PwOr) (cdr work)))) vals row))
-           ((AqlNot a) (pred-eval-loop (cons (PwEval a) (cons (PwNot) (cdr work))) vals row))
-           (_ (pred-eval-loop (cdr work) (cons (pred-eval-leaf p row) vals) row))))
-        ((PwAnd)
-         (let ((b (car vals)) (a (car (cdr vals))))
-           (pred-eval-loop (cdr work) (cons (and3 a b) (cdr (cdr vals))) row)))
-        ((PwOr)
-         (let ((b (car vals)) (a (car (cdr vals))))
-           (pred-eval-loop (cdr work) (cons (or3 a b) (cdr (cdr vals))) row)))
-        ((PwNot)
-         (let ((r (car vals)))
-           (pred-eval-loop (cdr work) (cons (if (fx< r 0) -1 (fx- 1 r)) (cdr vals)) row))))))
-
-  ;; Evaluate p over row: 1 true, 0 false, -1 unknown (O(1)-stack iterative worklist).
-  (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
-    (match p
-      ((AqlAnd _ _) (pred-eval-loop (list (PwEval p)) nil row))
-      ((AqlOr _ _) (pred-eval-loop (list (PwEval p)) nil row))
-      ((AqlNot _) (pred-eval-loop (list (PwEval p)) nil row))
-      (_ (pred-eval-leaf p row))))
-
-  ;; All rows of table tid in ascending pk order.
-  (def aql-scan ((snap st/DbSnap) (tid i64)) -> (list (vec dbt/DbVal))
-    (vals-of (st/db-snap-all-rows snap tid) nil))
-
-  ;; Compiled predicate tree replacing large AqlIn lists (> 16 items) with O(1) hash sets.
-  (data PrepPred
-    (PpLeaf (p AqlPred))
-    (PpIn (col i64) (vals (map str bool)) (unk bool))
-    (PpAnd (a PrepPred) (b PrepPred))
-    (PpOr (a PrepPred) (b PrepPred))
-    (PpNot (a PrepPred)))
-
-  ;; Worklist items for O(1)-stack AqlPred -> PrepPred compilation.
-  (data PrepCompileW
-    (PcwVisit (p AqlPred))
-    (PcwAnd)
-    (PcwOr)
-    (PcwNot))
-
-  ;; Worklist items for O(1)-stack PrepPred Kleene 3VL evaluation.
-  (data PrepEvalW
-    (PewEval (p PrepPred))
-    (PewAnd)
-    (PewOr)
-    (PewNot))
-
-  ;; True when any AqlIn node in work holds more than 16 items (O(1) stack).
-  (def- pred-has-big-in? ((work (list AqlPred))) -> bool
-    (if (null work)
-      nil
-      (match (car work)
-        ((AqlIn _ vs) (if (fx> (len vs) 16) t (pred-has-big-in? (cdr work))))
-        ((AqlAnd a b) (pred-has-big-in? (cons a (cons b (cdr work)))))
-        ((AqlOr a b) (pred-has-big-in? (cons a (cons b (cdr work)))))
-        ((AqlNot a) (pred-has-big-in? (cons a (cdr work))))
-        (_ (pred-has-big-in? (cdr work))))))
+      (_ -2)))
 
   ;; Build (hash-set . has-unknown?) for a non-empty AqlIn candidate list using aql-key-str.
   (def- build-in-set ((vs (list dbt/DbVal)) (m (!map str bool)) (unk bool)) -> (pair (map str bool) bool)
@@ -347,71 +273,107 @@
           (build-in-set (cdr vs) m t)
           (build-in-set (cdr vs) (put m k t) unk)))))
 
-  ;; O(1)-stack worklist compiler turning large AqlIn leaves into O(1) PpIn hash sets.
-  (def- prep-compile-loop ((work (list PrepCompileW)) (vals (list PrepPred))) -> PrepPred
-    (if (null work)
-      (car vals)
-      (match (car work)
-        ((PcwVisit p)
-         (match p
-           ((AqlAnd a b) (prep-compile-loop (cons (PcwVisit a) (cons (PcwVisit b) (cons (PcwAnd) (cdr work)))) vals))
-           ((AqlOr a b) (prep-compile-loop (cons (PcwVisit a) (cons (PcwVisit b) (cons (PcwOr) (cdr work)))) vals))
-           ((AqlNot a) (prep-compile-loop (cons (PcwVisit a) (cons (PcwNot) (cdr work))) vals))
-           ((AqlIn c vs)
-            (if (fx> (len vs) 16)
-              (let ((pr (build-in-set vs (make-map) nil)))
-                (prep-compile-loop (cdr work) (cons (PpIn c (car pr) (cdr pr)) vals)))
-              (prep-compile-loop (cdr work) (cons (PpLeaf p) vals))))
-           (_ (prep-compile-loop (cdr work) (cons (PpLeaf p) vals)))))
-        ((PcwAnd) (prep-compile-loop (cdr work) (cons (PpAnd (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
-        ((PcwOr) (prep-compile-loop (cdr work) (cons (PpOr (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
-        ((PcwNot) (prep-compile-loop (cdr work) (cons (PpNot (car vals)) (cdr vals)))))))
-
-  ;; O(1) Kleene 3VL membership check for a non-empty compiled PpIn set (exact parity with in3).
+  ;; O(1) Kleene 3VL membership check for a non-empty compiled AqlIn hash set (exact parity with in3).
   (def- in3-prep ((x dbt/DbVal) (vals (map str bool)) (unk bool)) -> i64
     (let ((k (aql-key-str x)))
       (cond ((null k) -1) ((has vals k) 1) (unk -1) (t 0))))
 
-  ;; Strictly self-tail-recursive evaluator for compiled PrepPred trees (O(1) stack on Wasm32).
-  (def- prep-eval-loop ((work (list PrepEvalW)) (vals (list i64)) (row (vec dbt/DbVal))) -> i64
-    (if (null work)
+  ;; True iff candidate list xs has strictly more than n elements (O(n) bounded, walks at most n + 1 cons cells).
+  (def- list-gt-p ((xs (list dbt/DbVal)) (n i64)) -> bool
+    (cond ((null xs) nil) ((fx<= n 0) t) (t (list-gt-p (cdr xs) (fx- n 1)))))
+
+  ;; Eagerly collect O(1) hash sets for every AqlIn (> 16 items) indexed by strict DFS preorder id (O(1) stack).
+  (def- collect-big-ins ((ps (list AqlPred)) (id i64) (m (? (map i64 (pair (map str bool) bool)))))
+      -> (? (map i64 (pair (map str bool) bool)))
+    (if (null ps)
+      m
+      (match (car ps)
+        ((AqlAnd a b) (collect-big-ins (cons a (cons b (cdr ps))) id m))
+        ((AqlOr a b) (collect-big-ins (cons a (cons b (cdr ps))) id m))
+        ((AqlNot a) (collect-big-ins (cons a (cdr ps)) id m))
+        ((AqlIn _ vs)
+         (collect-big-ins (cdr ps) (fx+ id 1)
+                          (if (list-gt-p vs 16)
+                            (put (if (null m) (map) m) id (build-in-set vs (make-map) nil))
+                            m)))
+        (_ (collect-big-ins (cdr ps) id m)))))
+
+  ;; Strictly self-tail-recursive tag-stack Kleene 3VL evaluator (ops: 0=eval, 1=and, 2=or, 3=not; O(1) stack).
+  (def- pred-eval-loop ((ops (list i64)) (ps (list AqlPred)) (vals (list i64)) (row (vec dbt/DbVal))
+                        (in-sets (? (map i64 (pair (map str bool) bool)))) (in-id i64)) -> i64
+    (if (null ops)
       (if (null vals) 0 (car vals))
-      (match (car work)
-        ((PewEval p)
-         (match p
-           ((PpAnd a b) (prep-eval-loop (cons (PewEval a) (cons (PewEval b) (cons (PewAnd) (cdr work)))) vals row))
-           ((PpOr a b) (prep-eval-loop (cons (PewEval a) (cons (PewEval b) (cons (PewOr) (cdr work)))) vals row))
-           ((PpNot a) (prep-eval-loop (cons (PewEval a) (cons (PewNot) (cdr work))) vals row))
-           ((PpIn c m unk) (prep-eval-loop (cdr work) (cons (in3-prep (col-at row c) m unk) vals) row))
-           ((PpLeaf lp) (prep-eval-loop (cdr work) (cons (pred-eval-leaf lp row) vals) row))))
-        ((PewAnd) (prep-eval-loop (cdr work) (cons (and3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row))
-        ((PewOr) (prep-eval-loop (cdr work) (cons (or3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row))
-        ((PewNot) (let ((r (car vals))) (prep-eval-loop (cdr work) (cons (if (fx< r 0) -1 (fx- 1 r)) (cdr vals)) row))))))
+      (let ((op (car ops))
+            (rops (cdr ops)))
+        (cond
+          ((fx= op 0)
+           (let ((p (car ps))
+                 (rps (cdr ps)))
+             (match p
+               ((AqlAnd a b) (pred-eval-loop (cons 0 (cons 0 (cons 1 rops))) (cons a (cons b rps)) vals row in-sets in-id))
+               ((AqlOr a b) (pred-eval-loop (cons 0 (cons 0 (cons 2 rops))) (cons a (cons b rps)) vals row in-sets in-id))
+               ((AqlNot a) (pred-eval-loop (cons 0 (cons 3 rops)) (cons a rps) vals row in-sets in-id))
+               ((AqlIn c vs)
+                (let* ((pr (if (and (not (null in-sets)) (list-gt-p vs 16)) (get in-sets in-id) nil))
+                       (r (if (null pr) (in3 (col-at row c) vs nil) (in3-prep (col-at row c) (car pr) (cdr pr)))))
+                  (pred-eval-loop rops rps (cons r vals) row in-sets (fx+ in-id 1))))
+               (_ (pred-eval-loop rops rps (cons (pred-eval-leaf p row) vals) row in-sets in-id)))))
+          ((fx= op 1)
+           (pred-eval-loop rops ps (cons (and3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row in-sets in-id))
+          ((fx= op 2)
+           (pred-eval-loop rops ps (cons (or3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row in-sets in-id))
+          (t
+           (let ((r (car vals)))
+             (pred-eval-loop rops ps (cons (if (fx< r 0) -1 (fx- 1 r)) (cdr vals)) row in-sets in-id)))))))
 
-  ;; Evaluate compiled PrepPred over row (fast dispatch for top-level PpIn).
-  (def- prep-pred-eval ((p PrepPred) (row (vec dbt/DbVal))) -> i64
-    (match p
-      ((PpIn c m unk) (in3-prep (col-at row c) m unk))
-      ((PpLeaf lp) (pred-eval-leaf lp row))
-      (_ (prep-eval-loop (list (PewEval p)) nil row))))
+  ;; Evaluate p over row using optional precompiled hash sets for large AqlIn leaves.
+  (def- eval-pred-with ((p AqlPred) (row (vec dbt/DbVal)) (in-sets (? (map i64 (pair (map str bool) bool))))) -> i64
+    (let ((r (pred-eval-leaf p row)))
+      (if (fx>= r -1)
+        r
+        (match p
+          ((AqlIn c vs)
+           (let ((pr (if (and (not (null in-sets)) (list-gt-p vs 16)) (get in-sets 0) nil)))
+             (if (null pr) (in3 (col-at row c) vs nil) (in3-prep (col-at row c) (car pr) (cdr pr)))))
+          (_ (pred-eval-loop (list 0) (list p) nil row in-sets 0))))))
 
-  ;; Accumulator loop behind aql-filter for compiled PrepPred trees.
-  (def- filter-prep-loop ((rows (list (vec dbt/DbVal))) (p PrepPred) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  ;; Evaluate p over row: 1 true, 0 false, -1 unknown (O(1)-stack iterative worklist).
+  (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
+    (eval-pred-with p row nil))
+
+  ;; All rows of table tid in ascending pk order.
+  (def aql-scan ((snap st/DbSnap) (tid i64)) -> (list (vec dbt/DbVal))
+    (vals-of (st/db-snap-all-rows snap tid) nil))
+
+  ;; Fast accumulator loop for top-level big AqlIn with hoisted hash set (zero per-row predicate/map dispatch).
+  (def- filter-in-big-loop ((rows (list (vec dbt/DbVal))) (col i64) (vals (map str bool))
+                            (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rows)
       (reverse acc)
-      (filter-prep-loop (cdr rows) p (if (fx= (prep-pred-eval p (car rows)) 1) (cons (car rows) acc) acc))))
+      (let* ((r (car rows))
+             (k (aql-key-str (col-at r col))))
+        (filter-in-big-loop (cdr rows) col vals
+                            (if (and (not (null k)) (has vals k)) (cons r acc) acc)))))
 
   ;; Rows where p evaluates to true (unknown rows are dropped); compiles large AqlIn lists into O(1) hash sets.
   (def aql-filter ((rows (list (vec dbt/DbVal))) (p AqlPred)) -> (list (vec dbt/DbVal))
-    (if (and (not (null rows)) (not (null (cdr rows))) (pred-has-big-in? (list p)))
-      (filter-prep-loop rows (prep-compile-loop (list (PcwVisit p)) nil) nil)
-      (filter-loop rows p nil)))
+    (if (or (null rows) (null (cdr rows)))
+      (filter-loop rows p nil nil)
+      (match p
+        ((AqlIn c vs)
+         (if (list-gt-p vs 16)
+           (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil)
+           (filter-loop rows p nil nil)))
+        (_ (filter-loop rows p (collect-big-ins (list p) 0 nil) nil)))))
 
   ;; Accumulator loop behind aql-filter.
-  (def- filter-loop ((rows (list (vec dbt/DbVal))) (p AqlPred) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (def- filter-loop ((rows (list (vec dbt/DbVal))) (p AqlPred)
+                     (in-sets (? (map i64 (pair (map str bool) bool))))
+                     (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rows)
       (reverse acc)
-      (filter-loop (cdr rows) p (if (fx= (aql-pred-eval p (car rows)) 1) (cons (car rows) acc) acc))))
+      (filter-loop (cdr rows) p in-sets
+                   (if (fx= (eval-pred-with p (car rows) in-sets) 1) (cons (car rows) acc) acc))))
 
   ;; Scan table tid and keep rows satisfying p.
   (def aql-where ((snap st/DbSnap) (tid i64) (p AqlPred)) -> (list (vec dbt/DbVal))
@@ -569,13 +531,13 @@
   (def aql-agg-empty () -> AqlAgg
     (make-aqlagg 0 0 0 0.0 0.0 0 0 (dbt/DbNull) (dbt/DbNull)))
 
-  ;; Update MIN / MAX / COUNT for one non-NULL value.
-  (def- agg-minmax ((a AqlAgg) (v dbt/DbVal)) -> AqlAgg
+  ;; Update MIN / MAX / COUNT / ISUM / NONNUM for one non-NULL value in a single AqlAgg allocation.
+  (def- agg-with-val ((a AqlAgg) (v dbt/DbVal) (isum i64) (nonnum i64)) -> AqlAgg
     (let* ((first (fx= (aqlagg-count a) 0))
            (mn (if (or first (fx< (aql-val-cmp v (aqlagg-min a)) 0)) v (aqlagg-min a)))
            (mx (if (or first (fx> (aql-val-cmp v (aqlagg-max a)) 0)) v (aqlagg-max a))))
-      (make-aqlagg (fx+ (aqlagg-rows a) 1) (fx+ (aqlagg-count a) 1) (aqlagg-isum a) (aqlagg-fsum a)
-                   (aqlagg-fcomp a) (aqlagg-nreal a) (aqlagg-nonnum a) mn mx)))
+      (make-aqlagg (fx+ (aqlagg-rows a) 1) (fx+ (aqlagg-count a) 1) isum (aqlagg-fsum a)
+                   (aqlagg-fcomp a) (aqlagg-nreal a) nonnum mn mx)))
 
   ;; Neumaier compensated addition of r into (fsum, fcomp).
   (def- agg-add-real ((a AqlAgg) (r f64)) -> AqlAgg
@@ -594,16 +556,20 @@
     (match v
       (dbt/DbNull (res/Ok (aqlagg-with-rows a (fx+ (aqlagg-rows a) 1))))
       ((dbt/DbInt n)
-       (match (dbt/db-i64-add (aqlagg-isum a) n)
-         ((res/Err e) (res/Err e))
-         ((res/Ok s) (res/Ok (aqlagg-with-isum (agg-minmax a v) s)))))
-      ((dbt/DbReal r) (res/Ok (agg-add-real (agg-minmax a v) r)))
-      (_ (res/Ok (let ((b (agg-minmax a v))) (aqlagg-with-nonnum b (fx+ (aqlagg-nonnum b) 1)))))))
+       (let ((isum (aqlagg-isum a)))
+         (cond
+           ((and (fx> n 0) (fx> isum (fx- (dbt/DB-I61-MAX) n)))
+            (dbt/db-err-range "i61 addition overflow"))
+           ((and (fx< n 0) (fx< isum (fx- (dbt/DB-I61-MIN) n)))
+            (dbt/db-err-range "i61 addition underflow"))
+           (t (res/Ok (agg-with-val a v (fx+ isum n) (aqlagg-nonnum a)))))))
+      ((dbt/DbReal r) (res/Ok (agg-add-real (agg-with-val a v (aqlagg-isum a) (aqlagg-nonnum a)) r)))
+      (_ (res/Ok (agg-with-val a v (aqlagg-isum a) (fx+ (aqlagg-nonnum a) 1))))))
 
   ;; Combine two partial aggregates (distributed pushdown); the merged integer sum stays overflow-checked.
   (def aql-agg-merge ((a AqlAgg) (b AqlAgg)) -> (res/Result AqlAgg dbt/DbErr)
     (match (dbt/db-i64-add (aqlagg-isum a) (aqlagg-isum b))
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (dbt/db-err e ""))
       ((res/Ok s)
        (let* ((ea (fx= (aqlagg-count a) 0)) (eb (fx= (aqlagg-count b) 0))
               (mn (cond (ea (aqlagg-min b)) (eb (aqlagg-min a))
@@ -625,13 +591,13 @@
     (if (null rows)
       (res/Ok a)
       (match (aql-agg-step a (col-at (car rows) col))
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (dbt/db-err e ""))
         ((res/Ok a2) (agg-loop (cdr rows) col a2)))))
 
   ;; SUM value: NULL over no values, exact DbInt over integers, DbReal once any real was seen.
   (def aql-agg-sum ((a AqlAgg)) -> (res/Result dbt/DbVal dbt/DbErr)
     (cond
-      ((fx> (aqlagg-nonnum a) 0) (res/Err (dbt/DbErrUnsupported "SUM over a non-numeric column")))
+      ((fx> (aqlagg-nonnum a) 0) (dbt/db-err (dbt/DbErrUnsupported "SUM over a non-numeric column") "u"))
       ((fx= (aqlagg-count a) 0) (res/Ok (dbt/DbNull)))
       ((fx= (aqlagg-nreal a) 0) (res/Ok (dbt/DbInt (aqlagg-isum a))))
       (t (res/Ok (dbt/DbReal (f64+ (f64 (aqlagg-isum a)) (f64+ (aqlagg-fsum a) (aqlagg-fcomp a))))))))
@@ -639,7 +605,7 @@
   ;; AVG value: NULL over no values, else the DbReal mean of the numeric values.
   (def aql-agg-avg ((a AqlAgg)) -> (res/Result dbt/DbVal dbt/DbErr)
     (match (aql-agg-sum a)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (dbt/db-err e ""))
       ((res/Ok s)
        (res/Ok (match s
                  ((dbt/DbInt n) (dbt/DbReal (f64/ (f64 n) (f64 (aqlagg-count a)))))
@@ -649,7 +615,7 @@
   ;; Columnar SIMD checked (sum . count) of i64 column col over values >= thresh, via a snapshot ColSegment.
   (def aql-sum-ge ((snap st/DbSnap) (tid i64) (col i64) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (match (st/db-build-col-segment snap tid col)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (dbt/db-err e ""))
       ((res/Ok seg) (st/db-col-sum-where-ge seg thresh))))
 
   ;; GROUP BY gcols over rows aggregating acol; output rows are gcols ++ (COUNT(*) COUNT SUM MIN MAX AVG),
@@ -657,10 +623,10 @@
   (def aql-agg-group ((rows (list (vec dbt/DbVal))) (gcols (list i64)) (acol i64))
       -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
     (match (group-loop rows gcols acol (map) nil)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (dbt/db-err e ""))
       ((res/Ok gm)
        (match (group-rows (car gm) (cdr gm) gcols nil)
-         ((res/Err e) (res/Err e))
+         ((res/Err e) (dbt/db-err e ""))
          ((res/Ok out) (res/Ok (aql-order-by out (asc-keys (all-cols (len gcols) nil) nil))))))))
 
   ;; Fold rows into key -> (representative row . aggregate), remembering first-seen key order.
@@ -672,7 +638,7 @@
       (let* ((r (car rows)) (k (aql-row-key r gcols)) (cur (get m k))
              (a0 (if (null cur) (aql-agg-empty) (cdr cur))))
         (match (aql-agg-step a0 (col-at r acol))
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (dbt/db-err e ""))
           ((res/Ok a1)
            (group-loop (cdr rows) gcols acol (put m k (cons (if (null cur) r (car cur)) a1))
                        (if (null cur) (cons k order) order)))))))
@@ -684,10 +650,10 @@
       (res/Ok (reverse acc))
       (let* ((e (get m (car ks))) (a (cdr e)))
         (match (aql-agg-sum a)
-          ((res/Err er) (res/Err er))
+          ((res/Err er) (dbt/db-err er ""))
           ((res/Ok s)
            (match (aql-agg-avg a)
-             ((res/Err er) (res/Err er))
+             ((res/Err er) (dbt/db-err er ""))
              ((res/Ok av)
               (let ((key (project-row (car e) gcols nil)))
                 (group-rows m (cdr ks) gcols
@@ -750,10 +716,10 @@
     (if (null rows)
       (res/Ok acc)
       (match (aql-agg-step a (col-at (car rows) col))
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (dbt/db-err e ""))
         ((res/Ok a2)
          (match (aql-agg-sum a2)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (dbt/db-err e ""))
            ((res/Ok s) (run-sum-part (cdr rows) col a2 (cons (row-append (car rows) s) acc))))))))
 
   ;; Fold run-sum-part across partitions.
@@ -762,7 +728,7 @@
     (if (null ps)
       (res/Ok (reverse acc))
       (match (run-sum-part (car ps) col (aql-agg-empty) acc)
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (dbt/db-err e ""))
         ((res/Ok acc2) (run-sum-all (cdr ps) col acc2)))))
 
   ;; SUM(col) OVER (PARTITION BY part ORDER BY order ROWS UNBOUNDED PRECEDING).
@@ -1011,15 +977,15 @@
          (match p
            ((AqlPScan tid)
             (match (st/db-table-by-id snap tid)
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (dbt/db-err e ""))
               ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-scan snap tid) vals)))))
            ((AqlPPkRange tid lo hi)
             (match (st/db-table-by-id snap tid)
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (dbt/db-err e ""))
               ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-pk-range snap tid lo hi -1) vals)))))
            ((AqlPIdxEq tid ix v)
             (match (st/db-table-by-id snap tid)
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (dbt/db-err e ""))
               ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-idx-eq snap tid ix v) vals)))))
            ((AqlPFilter src _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
            ((AqlPProject src _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
@@ -1033,7 +999,7 @@
             (aql-run-loop snap (cons (PlEval l) (cons (PlEval r) (cons (PlJoin nil k lk rk rw) (cdr work)))) vals))))
         ((PlThen p)
          (match (apply-plan-then p (car vals))
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (dbt/db-err e ""))
            ((res/Ok out) (aql-run-loop snap (cdr work) (cons out (cdr vals))))))
         ((PlJoin hash k lk rk rw)
          (let* ((rs (car vals))
@@ -1057,9 +1023,9 @@
   (def aql-matview-create ((reg (map str AqlMatView)) (name str) (snap st/DbSnap) (plan AqlPlan))
       -> (res/Result (map str AqlMatView) dbt/DbErr)
     (if (has reg name)
-      (res/Err (dbt/DbErrConflict (cat "materialized view exists: " name)))
+      (dbt/db-err-conflict (cat "materialized view exists: " name))
       (match (aql-run snap plan)
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (dbt/db-err e ""))
         ((res/Ok rows) (res/Ok (put reg name (make-aqlmatview name plan rows (st/dbsnap-tx-id snap) 0)))))))
 
   ;; True when view mv was computed at a different committed snapshot transaction than snap.
@@ -1072,9 +1038,9 @@
       -> (res/Result (map str AqlMatView) dbt/DbErr)
     (let ((mv (get reg name)))
       (cond
-        ((null mv) (res/Err (dbt/DbErrNotFound (cat "materialized view: " name))))
+        ((null mv) (dbt/db-err-notfound (cat "materialized view: " name)))
         (t (match (aql-run snap (aqlmatview-plan mv))
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (dbt/db-err e ""))
              ((res/Ok rows)
               (res/Ok (put reg name (make-aqlmatview name (aqlmatview-plan mv) rows (st/dbsnap-tx-id snap)
                                                      (fx+ (aqlmatview-refreshes mv) 1))))))))))
@@ -1088,12 +1054,12 @@
       -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
     (let ((mv (get reg name)))
       (if (null mv)
-        (res/Err (dbt/DbErrNotFound (cat "materialized view: " name)))
+        (dbt/db-err-notfound (cat "materialized view: " name))
         (res/Ok (aql-filter (aqlmatview-rows mv) pred)))))
 
   ;; Remove view name; fails when it does not exist.
   (def aql-matview-drop ((reg (map str AqlMatView)) (name str)) -> (res/Result (map str AqlMatView) dbt/DbErr)
-    (if (has reg name) (res/Ok (del reg name)) (res/Err (dbt/DbErrNotFound (cat "materialized view: " name)))))
+    (if (has reg name) (res/Ok (del reg name)) (dbt/db-err-notfound (cat "materialized view: " name))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Pure Reciprocal Rank Fusion (Multimodal Helpers Live in db.aql_multi)

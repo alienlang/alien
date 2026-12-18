@@ -107,32 +107,27 @@
          5 ,eof)
        6 ,out))
 
+  ;; Shared non-acyclic, ret-sroa-opaque error Result builder for VP8 decoding.
+  (def- (vp8-err a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+          ((fx< (len msg) -1) (vp8-err msg))
+          (t (res/Err msg))))
+
   ;; ---------------------------------------------------------------------------
   ;; Partition 0 header parsing (RFC 6386 Sections 9.2 - 9.9)
   ;; Header Boolean state lives in slots 0..6 of a 16-slot i64-vec; slots 7..15 hold scratch.
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads 4 optional signed n-bit segment values into hst[off..off+4).
-  (def- read-seg-vals! ((s str) (hst !i64-vec) (n i64) (i i64) (off i64) (norm u8-vec)) -> !i64-vec
-    (if (fx>= i 4)
+  ;; Reads cnt optional n-bit segment values (signed?=t: signed, nil: unsigned) into hst[off..off+cnt).
+  (def- read-opt-arr! ((s str) (hst !i64-vec) (n i64) (cnt i64) (i i64) (off i64) (signed? bool) (norm u8-vec)) -> !i64-vec
+    (if (fx>= i cnt)
       hst
       (let (((s1 !i64-vec) (bd/bool-st-flag! s hst norm)))
         (if (fx= (i64-vec-ref s1 6) 0)
-          (read-seg-vals! s s1 n (fx+ i 1) off norm)
-          (let* (((s2 !i64-vec) (bd/bool-st-signed! s s1 n norm))
+          (read-opt-arr! s s1 n cnt (fx+ i 1) off signed? norm)
+          (let* (((s2 !i64-vec) (if signed? (bd/bool-st-signed! s s1 n norm) (bd/bool-st-value! s s1 n norm)))
                  (v (i64-vec-ref s2 6)))
-            (read-seg-vals! s (i64-vec-set s2 (fx+ off i) v) n (fx+ i 1) off norm))))))
-
-  ;; Reads 3 optional 8-bit segment tree probabilities (default 255) into hst[off..off+3).
-  (def- read-seg-probs! ((s str) (hst !i64-vec) (i i64) (off i64) (norm u8-vec)) -> !i64-vec
-    (if (fx>= i 3)
-      hst
-      (let (((s1 !i64-vec) (bd/bool-st-flag! s hst norm)))
-        (if (fx= (i64-vec-ref s1 6) 0)
-          (read-seg-probs! s s1 (fx+ i 1) off norm)
-          (let* (((s2 !i64-vec) (bd/bool-st-value! s s1 8 norm))
-                 (v (i64-vec-ref s2 6)))
-            (read-seg-probs! s (i64-vec-set s2 (fx+ off i) v) (fx+ i 1) off norm))))))
+            (read-opt-arr! s (i64-vec-set s2 (fx+ off i) v) n cnt (fx+ i 1) off signed? norm))))))
 
   ;; Reads optional 4 signed 6-bit loop-filter deltas, leaving delta[0] in st[6].
   (def- read-lf-deltas! ((s str) (st !i64-vec) (i i64) (d0 i64) (norm u8-vec)) -> !i64-vec
@@ -150,21 +145,14 @@
                      (ps i64-vec) (pe i64-vec)) -> (res/Result (pair i64-vec i64-vec) str)
     (if (fx= idx last)
       (if (fx> cur end)
-        (res/Err "webp: truncated VP8 token partitions")
+        (vp8-err "webp: truncated VP8 token partitions")
         (res/Ok (cons (i64-vec-set ps idx cur) (i64-vec-set pe idx end))))
       (let* ((psz (u24le s (fx+ sz-pos (fx* idx 3))))
              (nxt (mg/vp8-next-part-end cur psz end)))
         (if (fx< nxt 0)
-          (res/Err "webp: truncated VP8 token partitions")
+          (vp8-err "webp: truncated VP8 token partitions")
           (parse-parts s sz-pos nxt end (fx+ idx 1) last
                        (i64-vec-set ps idx cur) (i64-vec-set pe idx nxt))))))
-
-  ;; Reads one optional signed 4-bit quantizer delta into st[6].
-  (def- read-q-delta! ((s str) (st !i64-vec) (norm u8-vec)) -> !i64-vec
-    (let (((s1 !i64-vec) (bd/bool-st-flag! s st norm)))
-      (if (fx= (i64-vec-ref s1 6) 0)
-        (i64-vec-set s1 6 0)
-        (bd/bool-st-signed! s s1 4 norm))))
 
   ;; Copies n entries from src[soff..soff+n) into dst[doff..doff+n).
   (def- copy-i64! ((src i64-vec) (soff i64) (dst !i64-vec) (doff i64) (k i64) (n i64)) -> !i64-vec
@@ -172,111 +160,90 @@
       dst
       (copy-i64! src soff (i64-vec-set dst (fx+ doff k) (i64-vec-ref src (fx+ soff k))) doff (fx+ k 1) n)))
 
+  ;; Computes one segment's 6-entry dequantization factor vector for quantizer index qi.
+  (def- dq-for-q ((dc-tab i64-vec) (ac-tab i64-vec) (qi i64) (qd i64-vec)) -> i64-vec
+    (pred/vp8-dequant-factors dc-tab ac-tab qi
+                              (i64-vec-ref qd 0) (i64-vec-ref qd 1) (i64-vec-ref qd 2)
+                              (i64-vec-ref qd 3) (i64-vec-ref qd 4)))
+
   ;; Builds the 4 segment dequantization factor vectors (each 6 entries).
-  (def- build-dq-mats ((dc-tab i64-vec) (ac-tab i64-vec) (base-q i64)
-                       (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
+  (def- build-dq-mats ((dc-tab i64-vec) (ac-tab i64-vec) (base-q i64) (qd i64-vec)
                        (seg-on bool) (seg-abs bool) (seg-q i64-vec)) -> (vec i64-vec)
-    (let* ((q0 (if seg-on (if seg-abs (i64-vec-ref seg-q 0) (fx+ base-q (i64-vec-ref seg-q 0))) base-q))
-           (m0 (pred/vp8-dequant-factors dc-tab ac-tab q0 dy1-dc dy2-dc dy2-ac duv-dc duv-ac)))
-      (if (not seg-on)
-        (vec m0 m0 m0 m0)
-        (let* ((q1 (if seg-abs (i64-vec-ref seg-q 1) (fx+ base-q (i64-vec-ref seg-q 1))))
-               (q2 (if seg-abs (i64-vec-ref seg-q 2) (fx+ base-q (i64-vec-ref seg-q 2))))
-               (q3 (if seg-abs (i64-vec-ref seg-q 3) (fx+ base-q (i64-vec-ref seg-q 3)))))
-          (vec m0
-               (pred/vp8-dequant-factors dc-tab ac-tab q1 dy1-dc dy2-dc dy2-ac duv-dc duv-ac)
-               (pred/vp8-dequant-factors dc-tab ac-tab q2 dy1-dc dy2-dc dy2-ac duv-dc duv-ac)
-               (pred/vp8-dequant-factors dc-tab ac-tab q3 dy1-dc dy2-dc dy2-ac duv-dc duv-ac))))))
+    (if (not seg-on)
+      (let ((m0 (dq-for-q dc-tab ac-tab base-q qd)))
+        (vec m0 m0 m0 m0))
+      (let ((b (if seg-abs 0 base-q)))
+        (vec (dq-for-q dc-tab ac-tab (fx+ b (i64-vec-ref seg-q 0)) qd)
+             (dq-for-q dc-tab ac-tab (fx+ b (i64-vec-ref seg-q 1)) qd)
+             (dq-for-q dc-tab ac-tab (fx+ b (i64-vec-ref seg-q 2)) qd)
+             (dq-for-q dc-tab ac-tab (fx+ b (i64-vec-ref seg-q 3)) qd)))))
 
-  ;; Register-resident 32-bit-refill P0 coeff prob updater + skip-prob reader (zero _rmv closure bloat, 2 tail-calls!).
-  ;; rem == 0 reads update flag for slot i; rem > 0 shifts rem uniform bits into acc; stores skip_p (or -1) in st[6].
-  (def- update-probs-fast! ((s str) (st !i64-vec) (out !u8-vec) (upd u8-vec) (defp u8-vec) (norm u8-vec)
-                            (i i64) (rem i64) (acc i64)
-                            (pos i64) (end i64) (val i64) (rng i64) (bits i64)) -> (pair i64-vec u8-vec)
-    (cond
-      ((fx>= i 1056)
-       (let* (((pst1 !i64-vec) (store-bool-st! st pos val rng bits 0 0))
-              ((s3 !i64-vec) (bd/bool-st-flag! s pst1 norm)))
-         (if (fx= (i64-vec-ref s3 6) 0)
-           (cons (i64-vec-set s3 6 -1) out)
-           (cons (bd/bool-st-value! s s3 8 norm) out))))
-      ((and (fx< bits 7) (fx<= (fx+ pos 4) end))
-       (update-probs-fast! s st out upd defp norm i rem acc
-                           (fx+ pos 4) end (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32)))
-      (t
-       (let* ((fast (fx>= bits 7))
-              ((s1 !i64-vec)
-               (if fast
-                 st
-                 (let (((st0 !i64-vec) (store-bool-st! st pos val rng bits 0 0)))
-                   (if (fx> rem 0)
-                     (bd/bool-st-flag! s st0 norm)
-                     (bd/bool-st-bit! s st0 (u8-vec-ref upd i) norm))))))
-         (if (and (not fast) (not (fx= (i64-vec-ref s1 5) 0)))
-           (cons s1 out)
-           (let* ((prob (if (fx> rem 0) 128 (u8-vec-ref upd i)))
-                  (sp (if fast (fx+ 1 (fxshr (fx* (fx- rng 1) prob) 8)) 0))
-                  (bsp (fxshl sp bits))
-                  (bit (if fast (if (fx>= val bsp) 1 0) (i64-vec-ref s1 6)))
-                  (r0 (if (fx= bit 1) (fx- rng sp) sp))
-                  (sh (if fast (u8-vec-ref norm r0) 0))
-                  (p1 (if fast pos (i64-vec-ref s1 0)))
-                  (v1 (if fast (if (fx= bit 1) (fx- val bsp) val) (i64-vec-ref s1 2)))
-                  (r1 (if fast (fxshl r0 sh) (i64-vec-ref s1 3)))
-                  (bi1 (if fast (fx- bits sh) (i64-vec-ref s1 4)))
-                  (done-i (or (fx= rem 1) (and (fx= rem 0) (fx= bit 0))))
-                  (wval (if (fx= rem 1) (fxor (fxshl acc 1) bit) (u8-vec-ref defp i)))
-                  ((o1 !u8-vec) (if done-i (u8-vec-set out i wval) out))
-                  (ni (if done-i (fx+ i 1) i))
-                  (nrem (cond (done-i 0) ((fx> rem 1) (fx- rem 1)) (t 8)))
-                  (nacc (if (fx> rem 1) (fxor (fxshl acc 1) bit) 0)))
-             (update-probs-fast! s s1 o1 upd defp norm ni nrem nacc p1 end v1 r1 bi1)))))))
+  ;; Compact P0 coeff prob updater + skip-prob reader using bd/bool-st-bit!/value! (7 register params, once per frame).
+  (def- update-probs! ((s str) (st !i64-vec) (out !u8-vec) (upd u8-vec) (defp u8-vec) (norm u8-vec) (i i64))
+                      -> (pair i64-vec u8-vec)
+    (if (fx>= i 1056)
+      (let (((s3 !i64-vec) (bd/bool-st-flag! s st norm)))
+        (if (fx= (i64-vec-ref s3 6) 0)
+          (cons (i64-vec-set s3 6 -1) out)
+          (cons (bd/bool-st-value! s s3 8 norm) out)))
+      (let (((s1 !i64-vec) (bd/bool-st-bit! s st (u8-vec-ref upd i) norm)))
+        (cond
+          ((not (fx= (i64-vec-ref s1 5) 0)) (cons s1 out))
+          ((fx= (i64-vec-ref s1 6) 0)
+           (update-probs! s s1 (u8-vec-set out i (u8-vec-ref defp i)) upd defp norm (fx+ i 1)))
+          (t
+           (let (((s2 !i64-vec) (bd/bool-st-value! s s1 8 norm)))
+             (if (not (fx= (i64-vec-ref s2 5) 0))
+               (cons s2 out)
+               (let ((v (i64-vec-ref s2 6)))
+                 (update-probs! s s2 (u8-vec-set out i v) upd defp norm (fx+ i 1))))))))))
 
-  ;; Finishes Partition 0 header: quantizer, refresh_entropy_probs, coeff prob updates, skip prob, and EOF check.
-  (def- parse-p0-quant-probs ((s str) (w i64) (h i64) (mb-w i64) (mb-h i64) (st !i64-vec)
-                              (seg-on bool) (seg-upd-map bool) (seg-abs bool)
-                              (seg-pr i64-vec) (seg-q i64-vec) (seg-lf i64-vec)
-                              (lf-simple bool) (lf-level i64) (lf-sharp i64)
-                              (lf-delta-on bool) (lf-ref0 i64) (lf-mode0 i64)
-                              (n-parts i64) (p-starts i64-vec) (p-ends i64-vec) (norm u8-vec))
+  ;; Finishes Partition 0 header: wh=w|(h<<14)|(mb-w<<28)|(mb-h<<39), fl=flags|(lf-level<<8)|(lf-sharp<<16)|(n-parts<<20), lf01=(lf-ref0&255)|((lf-mode0&255)<<8).
+  (def- parse-p0-quant-probs ((s str) (hst !i64-vec) (wh i64) (fl i64) (lf01 i64)
+                              (p-starts i64-vec) (p-ends i64-vec) (norm u8-vec))
                               -> (res/Result (pair Vp8Hdr i64-vec) str)
-    (let* (((s1 !i64-vec) (bd/bool-st-value! s st 7 norm))
+    (let* (((s1 !i64-vec) (bd/bool-st-value! s hst 7 norm))
            (base-q (i64-vec-ref s1 6))
-           ((sd1 !i64-vec) (read-q-delta! s s1 norm)) (d1 (i64-vec-ref sd1 6))
-           ((sd2 !i64-vec) (read-q-delta! s sd1 norm)) (d2 (i64-vec-ref sd2 6))
-           ((sd3 !i64-vec) (read-q-delta! s sd2 norm)) (d3 (i64-vec-ref sd3 6))
-           ((sd4 !i64-vec) (read-q-delta! s sd3 norm)) (d4 (i64-vec-ref sd4 6))
-           ((sd5 !i64-vec) (read-q-delta! s sd4 norm)) (d5 (i64-vec-ref sd5 6))
-           ((s2 !i64-vec) (bd/bool-st-flag! s sd5 norm))
-           (p2 (i64-vec-ref s2 0)) (e2 (i64-vec-ref s2 1))
-           (v2 (i64-vec-ref s2 2)) (r2 (i64-vec-ref s2 3)) (b2 (i64-vec-ref s2 4)))
+           ((sd5 !i64-vec) (read-opt-arr! s s1 4 5 0 18 t norm))
+           ((s2 !i64-vec) (bd/bool-st-flag! s sd5 norm)))
       (if (not (fx= (i64-vec-ref s2 5) 0))
-        (res/Err "webp: truncated VP8 partition 0")
-        (let* ((pr (update-probs-fast! s s2 (u8-vec-make 1056 0) (tbl/vp8-coeff-update-proba)
-                                       (tbl/vp8-default-coeffs-proba) norm 0 0 0 p2 e2 v2 r2 b2))
+        (vp8-err "webp: truncated VP8 partition 0")
+        (let* ((pr (update-probs! s s2 (u8-vec-make 1056 0) (tbl/vp8-coeff-update-proba)
+                                  (tbl/vp8-default-coeffs-proba) norm 0))
                (s4 (car pr))
                (probs (cdr pr))
                (sp-raw (i64-vec-ref s4 6))
                (skip-on (fx>= sp-raw 0))
-               (skip-p (if skip-on sp-raw 0)))
+               (skip-p (if skip-on sp-raw 0))
+               (mb-h (fxshr wh 39))
+               (n-parts (fxshr fl 20)))
           (cond
-            ((not (fx= (i64-vec-ref s4 5) 0)) (res/Err "webp: truncated VP8 partition 0"))
+            ((not (fx= (i64-vec-ref s4 5) 0)) (vp8-err "webp: truncated VP8 partition 0"))
             ((and (not skip-on) (not (bd/vp8-parts-nonempty? p-starts p-ends 0 (if (fx< n-parts mb-h) n-parts mb-h))))
-             (res/Err "webp: truncated VP8 token partition"))
-            (t (let ((dq-mats (build-dq-mats (tbl/vp8-dc-q-lookup) (tbl/vp8-ac-q-lookup) base-q
-                                             d1 d2 d3 d4 d5 seg-on seg-abs seg-q)))
-                 (res/Ok (cons (make-vp8hdr w h mb-w mb-h seg-on seg-upd-map seg-abs seg-pr seg-lf dq-mats
-                                            lf-simple lf-level lf-sharp lf-delta-on lf-ref0 lf-mode0
-                                            n-parts p-starts p-ends probs skip-on skip-p)
-                               s4)))))))))
+             (vp8-err "webp: truncated VP8 token partition"))
+            (t (let* ((seg-on (not (fx= (fxand fl 1) 0)))
+                      (seg-abs (not (fx= (fxand fl 4) 0)))
+                      (seg-q (copy-i64! s4 7 (i64-vec-make 4 0) 0 0 4))
+                      (seg-lf (copy-i64! s4 11 (i64-vec-make 4 0) 0 0 4))
+                      (seg-pr (copy-i64! s4 15 (i64-vec-make 3 255) 0 0 3))
+                      (qd (copy-i64! s4 18 (i64-vec-make 5 0) 0 0 5))
+                      (st-only (copy-i64! s4 0 (i64-vec-make 7 0) 0 0 7))
+                      (lr0 (fx- (fxxor (fxand lf01 255) 128) 128))
+                      (lm0 (fx- (fxxor (fxshr lf01 8) 128) 128))
+                      (dq-mats (build-dq-mats (tbl/vp8-dc-q-lookup) (tbl/vp8-ac-q-lookup) base-q qd seg-on seg-abs seg-q)))
+                 (res/Ok (cons (make-vp8hdr (fxand wh 16383) (fxand (fxshr wh 14) 16383)
+                                            (fxand (fxshr wh 28) 2047) mb-h
+                                            seg-on (not (fx= (fxand fl 2) 0)) seg-abs seg-pr seg-lf dq-mats
+                                            (not (fx= (fxand fl 8) 0)) (fxand (fxshr fl 8) 255)
+                                            (fxand (fxshr fl 16) 15) (not (fx= (fxand fl 16) 0))
+                                            lr0 lm0 n-parts p-starts p-ends probs skip-on skip-p)
+                               st-only)))))))))
 
-  ;; Continues Partition 0 header parsing: filter header, token partition table, quant, and token probs.
-  (def- parse-p0-filter-and-rest ((s str) (p0-end i64) (end i64) (w i64) (h i64) (mb-w i64) (mb-h i64)
-                                  (st !i64-vec) (seg-on bool) (seg-upd-map bool) (seg-abs bool)
-                                  (seg-pr i64-vec) (seg-q i64-vec) (seg-lf i64-vec) (norm u8-vec))
+  ;; Continues Partition 0 header parsing: filter header, token partition table, quant, and token probs (7 register params).
+  (def- parse-p0-filter-and-rest ((s str) (p0-end i64) (end i64) (wh i64) (sfl i64) (hst !i64-vec) (norm u8-vec))
                                   -> (res/Result (pair Vp8Hdr i64-vec) str)
-    (let* (((s1 !i64-vec) (bd/bool-st-flag! s st norm))
-           (lf-simple (not (fx= (i64-vec-ref s1 6) 0)))
+    (let* (((s1 !i64-vec) (bd/bool-st-flag! s hst norm))
+           (lf-simple (i64-vec-ref s1 6))
            ((s2 !i64-vec) (bd/bool-st-value! s s1 6 norm))
            (lf-level (i64-vec-ref s2 6))
            ((s3 !i64-vec) (bd/bool-st-value! s s2 3 norm))
@@ -291,27 +258,30 @@
            (lf-mode0 (if lf-upd (i64-vec-ref s5b 6) 0))
            ((s6 !i64-vec) (bd/bool-st-value! s s5b 2 norm))
            (n-parts (fxshl 1 (i64-vec-ref s6 6)))
-           (tbl-bytes (fx* 3 (fx- n-parts 1))))
+           (tbl-bytes (fx* 3 (fx- n-parts 1)))
+           (fl (fxor sfl
+                     (fxor (if (not (fx= lf-simple 0)) 8 0)
+                           (fxor (if lf-delta-on 16 0)
+                                 (fxor (fxshl lf-level 8) (fxor (fxshl lf-sharp 16) (fxshl n-parts 20)))))))
+           (lf01 (fxor (fxand lf-ref0 255) (fxshl (fxand lf-mode0 255) 8))))
       (if (fx> (fx+ p0-end tbl-bytes) end)
-        (res/Err "webp: truncated VP8 token partitions")
+        (vp8-err "webp: truncated VP8 token partitions")
         (match (parse-parts s p0-end (fx+ p0-end tbl-bytes) end 0 (fx- n-parts 1)
                             (i64-vec-make n-parts 0) (i64-vec-make n-parts 0))
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (vp8-err e))
           ((res/Ok pspans)
-           (parse-p0-quant-probs s w h mb-w mb-h s6 seg-on seg-upd-map seg-abs seg-pr seg-q seg-lf
-                                 lf-simple lf-level lf-sharp lf-delta-on lf-ref0 lf-mode0
-                                 n-parts (car pspans) (cdr pspans) norm))))))
+           (parse-p0-quant-probs s s6 wh fl lf01 (car pspans) (cdr pspans) norm))))))
 
   ;; Parses Partition 0 header after the 10-byte uncompressed keyframe tag has been validated.
   (def- parse-p0-header ((s str) (start i64) (p0-end i64) (end i64)
                          (w i64) (h i64) (mb-w i64) (mb-h i64) (norm u8-vec)) -> (res/Result (pair Vp8Hdr i64-vec) str)
-    (let* (((h0 !i64-vec) (copy-i64! (bd/bool-st-make (fx+ start 10) p0-end) 0 (i64-vec-make 18 0) 0 0 7))
+    (let* (((h0 !i64-vec) (copy-i64! (bd/bool-st-make (fx+ start 10) p0-end) 0 (i64-vec-make 23 0) 0 0 7))
            ((h1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set h0 15 255) 16 255) 17 255))
            ((st1 !i64-vec) (bd/bool-st-flag! s h1 norm))
            (cspace (i64-vec-ref st1 6))
            ((st2 !i64-vec) (bd/bool-st-flag! s st1 norm)))
       (if (not (fx= cspace 0))
-        (res/Err "webp: unsupported VP8 color space")
+        (vp8-err "webp: unsupported VP8 color space")
         (let* (((st3 !i64-vec) (bd/bool-st-flag! s st2 norm))
                (seg-on (not (fx= (i64-vec-ref st3 6) 0)))
                ((st4 !i64-vec) (if seg-on (bd/bool-st-flag! s st3 norm) st3))
@@ -320,16 +290,12 @@
                (seg-upd-data (and seg-on (not (fx= (i64-vec-ref st5 6) 0))))
                ((st6 !i64-vec) (if seg-upd-data (bd/bool-st-flag! s st5 norm) st5))
                (seg-abs (if seg-upd-data (not (fx= (i64-vec-ref st6 6) 0)) t))
-               ((st7 !i64-vec) (if seg-upd-data (read-seg-vals! s st6 7 0 7 norm) st6))
-               ((st8 !i64-vec) (if seg-upd-data (read-seg-vals! s st7 6 0 11 norm) st7))
-               ((st9 i64-vec) (if seg-upd-map (read-seg-probs! s st8 0 15 norm) st8))
-               (st9-ro st9)
-               (seg-q (copy-i64! st9-ro 7 (i64-vec-make 4 0) 0 0 4))
-               (seg-lf (copy-i64! st9-ro 11 (i64-vec-make 4 0) 0 0 4))
-               (seg-pr (copy-i64! st9-ro 15 (i64-vec-make 3 255) 0 0 3))
-               ((st-only !i64-vec) (copy-i64! st9-ro 0 (i64-vec-make 7 0) 0 0 7)))
-          (parse-p0-filter-and-rest s p0-end end w h mb-w mb-h st-only seg-on seg-upd-map seg-abs
-                                    seg-pr seg-q seg-lf norm)))))
+               ((st7 !i64-vec) (if seg-upd-data (read-opt-arr! s st6 7 4 0 7 t norm) st6))
+               ((st8 !i64-vec) (if seg-upd-data (read-opt-arr! s st7 6 4 0 11 t norm) st7))
+               ((st9 !i64-vec) (if seg-upd-map (read-opt-arr! s st8 8 3 0 15 nil norm) st8))
+               (wh (fxor w (fxor (fxshl h 14) (fxor (fxshl mb-w 28) (fxshl mb-h 39)))))
+               (sfl (fxor (if seg-on 1 0) (fxor (if seg-upd-map 2 0) (if seg-abs 4 0)))))
+          (parse-p0-filter-and-rest s p0-end end wh sfl st9 norm)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Partition 0 intra-mode row parsing (single persistent affine p0st !i64-vec)
@@ -398,7 +364,7 @@
 
   ;; Decodes all 4x4 subblock modes for one B_PRED macroblock in p0st.
   (def- decode-bmodes-mb! ((s str) (p0st !i64-vec) (t0 Vp8Tables) (top-off i64)
-                           (dst-off i64) (sub-y i64)) -> !i64-vec
+                           (dst-off i64) (_sub-y i64)) -> !i64-vec
     (if (not (fx= (i64-vec-ref p0st 5) 0))
       p0st
       (let ((bp (i64-vec-ref p0st 0)) (be (i64-vec-ref p0st 1))
@@ -530,11 +496,10 @@
                 (vlo (i64-vec-ref st 2)) (bits (i64-vec-ref st 4)) (eof (i64-vec-ref st 5))
                 (vhi (fxand st452 4294967295))
                 ((s1 !i64-vec)
-                 (cond
-                   ((fx<= (fx+ pos 8) end) (ff-shift! s st pos vhi vlo 7 bits eof 1))
-                   ((fx< pos end) (ff-shift! s st pos vhi vlo 1 bits eof 1))
-                   ((fx= eof 0) (ff-shift! s st pos vhi vlo 1 bits 1 0))
-                   (t (i64-vec-set st 4 0)))))
+                 (let ((rd (if (fx< pos end) 1 0)))
+                   (if (and (fx= rd 0) (not (fx= eof 0)))
+                     (i64-vec-set st 4 0)
+                     (ff-shift! s st pos vhi vlo (if (fx<= (fx+ pos 8) end) 7 1) bits (if (fx= rd 0) 1 eof) rd)))))
            (tok-op! s s1 arg norm)))
         (t
          (let* ((vlo (i64-vec-ref st 2))
@@ -617,7 +582,7 @@
            (v1 (if neg (fx- val bsp) val)))
       (store-bool-st! st pos v1 (fxshl r1 1) (fx- bits 1) 0 (if neg (fx- 0 mag) mag))))
 
-  ;; Slow EOF-safe fallback for magnitude >= 2 + sign bit operating on st[0..6].
+  ;; EOF-safe magnitude >= 2 + sign bit decoder operating on st[0..6].
   (def- decode-mag-ge2-slow! ((s str) (st !i64-vec) (probs u8-vec) (pbase i64) (t0 Vp8Tables)) -> !i64-vec
     (let* ((norm (vp8tables-norm t0))
            ((s1 !i64-vec) (tok-op! s st (u8-vec-ref probs (fx+ pbase 3)) norm)))
@@ -912,7 +877,7 @@
              (parse-mb-blocks-fast! s m1 probs norm256 t0 dq-yf (fxor (fxshl first 8) 4259840) bp bv br bb))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Module-private closed-world IDCT (zero entry type-tag checks!)
+  ;; Module-private closed-world IDCT and 4x4 intra prediction (zero entry tag guards!)
   ;; ---------------------------------------------------------------------------
 
   ;; Inline unsigned 8-bit clamp [0, 255] (1 fast-path branch instead of 2).
@@ -931,6 +896,34 @@
   (defmacro pack4-inl (v0 v1 v2 v3)
     `(fxor ,v0 (fxor (fxshl ,v1 8) (fxor (fxshl ,v2 16) (fxshl ,v3 24)))))
 
+  ;; Inline 2-tap RFC 6386 filter (a + b + 1) >> 1.
+  (defmacro avg2-inl (a b)
+    `(fxshr (fx+ (fx+ ,a ,b) 1) 1))
+
+  ;; Inline 3-tap RFC 6386 filter (a + 2*b + c + 2) >> 2.
+  (defmacro avg3-inl (a b c)
+    `(fxshr (fx+ (fx+ (fx+ ,a (fxshl ,b 1)) ,c) 2) 2))
+
+  ;; Packs four consecutive 3-tap averages over 6 adjacent pixels into one LE u32 word.
+  (defmacro pack4-avg3-inl (p0 p1 p2 p3 p4 p5)
+    `(pack4-inl (avg3-inl ,p0 ,p1 ,p2) (avg3-inl ,p1 ,p2 ,p3)
+                (avg3-inl ,p2 ,p3 ,p4) (avg3-inl ,p3 ,p4 ,p5)))
+
+  ;; Packs four consecutive 2-tap averages over 5 adjacent pixels into one LE u32 word.
+  (defmacro pack4-avg2-inl (p0 p1 p2 p3 p4)
+    `(pack4-inl (avg2-inl ,p0 ,p1) (avg2-inl ,p1 ,p2)
+                (avg2-inl ,p2 ,p3) (avg2-inl ,p3 ,p4)))
+
+  ;; Binds one vertical 4-point RFC 6386 IDCT column from mbst[o, o+4, o+8, o+12] (zero _rmv closure).
+  (defmacro with-idct-col (t0 t1 t2 t3 mbst o body)
+    `(let* ((o# ,o)
+            (k0# (i64-vec-ref ,mbst o#)) (k4# (i64-vec-ref ,mbst (fx+ o# 4)))
+            (k8# (i64-vec-ref ,mbst (fx+ o# 8))) (k12# (i64-vec-ref ,mbst (fx+ o# 12)))
+            (a# (fx+ k0# k8#)) (b# (fx- k0# k8#))
+            (c# (fx- (mul2-inl k4#) (mul1-inl k12#))) (d# (fx+ (mul1-inl k4#) (mul2-inl k12#)))
+            (,t0 (fx+ a# d#)) (,t1 (fx+ b# c#)) (,t2 (fx- b# c#)) (,t3 (fx- a# d#)))
+       ,body))
+
   ;; Closed-world 4-pixel horizontal IDCT row add via one u32 load + one u32 store (6 register params).
   (def- idct-row-add! ((pl !u8-vec) (off i64) (t0 i64) (t1 i64) (t2 i64) (t3 i64)) -> !u8-vec
     (let* ((dc (fx+ t0 4))
@@ -944,33 +937,17 @@
            (p3 (u8-clip-inl (fx+ (fxshr w 24) (fxshr (fx- a d) 3)))))
       (u8-vec-set-u32 pl off (pack4-inl p0 p1 p2 p3))))
 
-  ;; Computes one vertical 4-point RFC 6386 IDCT column from mbst[o, o+4, o+8, o+12].
-  (def- idct-vcol ((mbst &i64-vec) (o i64)) -> (values i64 i64 i64 i64)
-    (let* ((k0 (i64-vec-ref mbst o)) (k4 (i64-vec-ref mbst (fx+ o 4)))
-           (k8 (i64-vec-ref mbst (fx+ o 8))) (k12 (i64-vec-ref mbst (fx+ o 12)))
-           (a (fx+ k0 k8)) (b (fx- k0 k8))
-           (c (fx- (mul2-inl k4) (mul1-inl k12))) (d (fx+ (mul1-inl k4) (mul2-inl k12))))
-      (values (fx+ a d) (fx+ b c) (fx- b c) (fx- a d))))
-
-  ;; Module-private closed-world 4x4 IDCT add (5 register params, zero TLS arg spills!).
+  ;; Module-private closed-world 4x4 IDCT add (5 register params, zero entry tag checks, zero _rmv closures).
   (def- idct-add-16-fast! ((mbst &i64-vec) (coff i64) (pl !u8-vec) (off i64) (st i64)) -> !u8-vec
-    (bind ((t00 i64) (t10 i64) (t20 i64) (t30 i64)) (idct-vcol mbst coff)
-      (bind ((t01 i64) (t11 i64) (t21 i64) (t31 i64)) (idct-vcol mbst (fx+ coff 1))
-        (bind ((t02 i64) (t12 i64) (t22 i64) (t32 i64)) (idct-vcol mbst (fx+ coff 2))
-          (bind ((t03 i64) (t13 i64) (t23 i64) (t33 i64)) (idct-vcol mbst (fx+ coff 3))
+    (with-idct-col t00 t10 t20 t30 mbst coff
+      (with-idct-col t01 t11 t21 t31 mbst (fx+ coff 1)
+        (with-idct-col t02 t12 t22 t32 mbst (fx+ coff 2)
+          (with-idct-col t03 t13 t23 t33 mbst (fx+ coff 3)
             (let* ((o1 (fx+ off st)) (o2 (fx+ o1 st)) (o3 (fx+ o2 st))
                    ((p0 !u8-vec) (idct-row-add! pl off t00 t01 t02 t03))
                    ((p1 !u8-vec) (idct-row-add! p0 o1 t10 t11 t12 t13))
                    ((p2 !u8-vec) (idct-row-add! p1 o2 t20 t21 t22 t23)))
               (idct-row-add! p2 o3 t30 t31 t32 t33)))))))
-
-  ;; Inline 2-tap RFC 6386 filter (a + b + 1) >> 1.
-  (defmacro avg2-inl (a b)
-    `(fxshr (fx+ (fx+ ,a ,b) 1) 1))
-
-  ;; Inline 3-tap RFC 6386 filter (a + 2*b + c + 2) >> 2.
-  (defmacro avg3-inl (a b c)
-    `(fxshr (fx+ (fx+ (fx+ ,a (fxshl ,b 1)) ,c) 2) 2))
 
   ;; Closed-world 4x4 subblock writer from 4 packed u32 row words.
   (def- put4x4-w! ((pl !u8-vec) (off i64) (st i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !u8-vec
@@ -980,60 +957,57 @@
            ((p2 !u8-vec) (u8-vec-set-u32 p1 o2 w2)))
       (u8-vec-set-u32 p2 o3 w3)))
 
-  ;; Inline 4x4 subblock writer delegating to put4x4-w!.
-  (defmacro put4x4-f! (pl off st
-                       r00 r01 r02 r03 r10 r11 r12 r13 r20 r21 r22 r23 r30 r31 r32 r33)
-    `(put4x4-w! ,pl ,off ,st
-                (pack4-inl ,r00 ,r01 ,r02 ,r03) (pack4-inl ,r10 ,r11 ,r12 ,r13)
-                (pack4-inl ,r20 ,r21 ,r22 ,r23) (pack4-inl ,r30 ,r31 ,r32 ,r33)))
-
-  ;; Closed-world B_RD_PRED (4) with 6 register params (tw = a..d, lw = i..l).
-  (def- pred-4x4-rd-f! ((pl !u8-vec) (off i64) (st i64) (x i64) (tw i64) (lw i64)) -> !u8-vec
-    (let* ((a (fxand tw 255)) (b (fxand (fxshr tw 8) 255)) (c (fxand (fxshr tw 16) 255)) (d (fxshr tw 24))
-           (i (fxand lw 255)) (j (fxand (fxshr lw 8) 255)) (k (fxand (fxshr lw 16) 255)) (l (fxshr lw 24))
-           (d0 (avg3-inl j k l)) (d1 (avg3-inl i j k)) (d2 (avg3-inl x i j)) (d3 (avg3-inl a x i))
-           (d4 (avg3-inl b a x)) (d5 (avg3-inl c b a)) (d6 (avg3-inl d c b)))
-      (put4x4-f! pl off st d3 d4 d5 d6 d2 d3 d4 d5 d1 d2 d3 d4 d0 d1 d2 d3)))
+  ;; Shared diagonal 4x4 predictor for B_LD_PRED (rev=nil) and B_RD_PRED (rev=t) over 9 packed border bytes.
+  (def- pred-4x4-diag-f! ((pl !u8-vec) (off i64) (st i64) (rev bool)
+                          (w-lo i64) (mid i64) (w-hi i64)) -> !u8-vec
+    (let* ((p0 (fxand w-lo 255)) (p1 (fxand (fxshr w-lo 8) 255))
+           (p2 (fxand (fxshr w-lo 16) 255)) (p3 (fxshr w-lo 24))
+           (p5 (fxand w-hi 255)) (p6 (fxand (fxshr w-hi 8) 255))
+           (p7 (fxand (fxshr w-hi 16) 255)) (p8 (fxshr w-hi 24))
+           (w0 (pack4-avg3-inl p0 p1 p2 p3 mid p5))
+           (w1 (fxor (fxshr w0 8) (fxshl (avg3-inl mid p5 p6) 24)))
+           (w2 (fxor (fxshr w1 8) (fxshl (avg3-inl p5 p6 p7) 24)))
+           (w3 (fxor (fxshr w2 8) (fxshl (avg3-inl p6 p7 p8) 24))))
+      (if rev (put4x4-w! pl off st w3 w2 w1 w0) (put4x4-w! pl off st w0 w1 w2 w3))))
 
   ;; Closed-world B_VR_PRED (5) with 6 register params.
   (def- pred-4x4-vr-f! ((pl !u8-vec) (off i64) (st i64) (x i64) (tw i64) (lw i64)) -> !u8-vec
     (let* ((a (fxand tw 255)) (b (fxand (fxshr tw 8) 255)) (c (fxand (fxshr tw 16) 255)) (d (fxshr tw 24))
            (i (fxand lw 255)) (j (fxand (fxshr lw 8) 255)) (k (fxand (fxshr lw 16) 255))
-           (v0 (avg2-inl x a)) (v1 (avg2-inl a b)) (v2 (avg2-inl b c)) (v3 (avg2-inl c d))
-           (w0 (avg3-inl i x a)) (w1 (avg3-inl x a b)) (w2 (avg3-inl a b c)) (w3 (avg3-inl b c d)))
-      (put4x4-f! pl off st v0 v1 v2 v3 w0 w1 w2 w3 (avg3-inl j i x) v0 v1 v2 (avg3-inl k j i) w0 w1 w2)))
-
-  ;; Closed-world B_LD_PRED (6) with 5 register params.
-  (def- pred-4x4-ld-f! ((pl !u8-vec) (off i64) (st i64) (tw i64) (ar i64)) -> !u8-vec
-    (let* ((a (fxand tw 255)) (b (fxand (fxshr tw 8) 255)) (c (fxand (fxshr tw 16) 255)) (d (fxshr tw 24))
-           (e (fxand ar 255)) (f (fxand (fxshr ar 8) 255)) (g (fxand (fxshr ar 16) 255)) (h (fxshr ar 24))
-           (d0 (avg3-inl a b c)) (d1 (avg3-inl b c d)) (d2 (avg3-inl c d e)) (d3 (avg3-inl d e f))
-           (d4 (avg3-inl e f g)) (d5 (avg3-inl f g h)) (d6 (avg3-inl g h h)))
-      (put4x4-f! pl off st d0 d1 d2 d3 d1 d2 d3 d4 d2 d3 d4 d5 d3 d4 d5 d6)))
+           (w0 (pack4-avg2-inl x a b c d))
+           (w1 (pack4-avg3-inl i x a b c d)))
+      (put4x4-w! pl off st w0 w1
+                 (fxor (avg3-inl j i x) (fxshl (fxand w0 16777215) 8))
+                 (fxor (avg3-inl k j i) (fxshl (fxand w1 16777215) 8)))))
 
   ;; Closed-world B_VL_PRED (7) with 5 register params.
   (def- pred-4x4-vl-f! ((pl !u8-vec) (off i64) (st i64) (tw i64) (ar i64)) -> !u8-vec
     (let* ((a (fxand tw 255)) (b (fxand (fxshr tw 8) 255)) (c (fxand (fxshr tw 16) 255)) (d (fxshr tw 24))
            (e (fxand ar 255)) (f (fxand (fxshr ar 8) 255)) (g (fxand (fxshr ar 16) 255)) (h (fxshr ar 24))
-           (v1 (avg2-inl b c)) (v2 (avg2-inl c d)) (v3 (avg2-inl d e))
-           (w1 (avg3-inl b c d)) (w2 (avg3-inl c d e)) (w3 (avg3-inl d e f)))
-      (put4x4-f! pl off st (avg2-inl a b) v1 v2 v3 (avg3-inl a b c) w1 w2 w3
-                 v1 v2 v3 (avg3-inl e f g) w1 w2 w3 (avg3-inl f g h))))
+           (w0 (pack4-avg2-inl a b c d e))
+           (w1 (pack4-avg3-inl a b c d e f)))
+      (put4x4-w! pl off st w0 w1
+                 (fxor (fxshr w0 8) (fxshl (avg3-inl e f g) 24))
+                 (fxor (fxshr w1 8) (fxshl (avg3-inl f g h) 24)))))
+
+  ;; Packs one B_HD_PRED/B_HU_PRED step word: [avg2(p,q), avg3(p,q,r), prev[0], prev[1]].
+  (def- hd-step-f ((p i64) (q i64) (r i64) (prev i64)) -> i64
+    (fxor (avg2-inl p q) (fxor (fxshl (avg3-inl p q r) 8) (fxshl (fxand prev 65535) 16))))
 
   ;; Closed-world B_HD_PRED (8) with 6 register params.
   (def- pred-4x4-hd-f! ((pl !u8-vec) (off i64) (st i64) (x i64) (tw i64) (lw i64)) -> !u8-vec
     (let* ((a (fxand tw 255)) (b (fxand (fxshr tw 8) 255)) (c (fxand (fxshr tw 16) 255))
            (i (fxand lw 255)) (j (fxand (fxshr lw 8) 255)) (k (fxand (fxshr lw 16) 255)) (l (fxshr lw 24))
-           (v0 (avg2-inl i x)) (v1 (avg2-inl j i)) (v2 (avg2-inl k j))
-           (w0 (avg3-inl i x a)) (w1 (avg3-inl j i x)) (w2 (avg3-inl k j i)))
-      (put4x4-f! pl off st v0 w0 (avg3-inl x a b) (avg3-inl a b c) v1 w1 v0 w0
-                 v2 w2 v1 w1 (avg2-inl l k) (avg3-inl l k j) v2 w2)))
+           (w0 (pack4-inl (avg2-inl i x) (avg3-inl i x a) (avg3-inl x a b) (avg3-inl a b c)))
+           (w1 (hd-step-f j i x w0)) (w2 (hd-step-f k j i w1)) (w3 (hd-step-f l k j w2)))
+      (put4x4-w! pl off st w0 w1 w2 w3)))
 
   ;; Closed-world B_HU_PRED (9) with 4 register params.
   (def- pred-4x4-hu-f! ((pl !u8-vec) (off i64) (st i64) (lw i64)) -> !u8-vec
     (let* ((i (fxand lw 255)) (j (fxand (fxshr lw 8) 255)) (k (fxand (fxshr lw 16) 255)) (l (fxshr lw 24))
-           (v1 (avg2-inl j k)) (v2 (avg2-inl k l)) (w1 (avg3-inl j k l)) (w2 (avg3-inl k l l)))
-      (put4x4-f! pl off st (avg2-inl i j) (avg3-inl i j k) v1 w1 v1 w1 v2 w2 v2 w2 l l l l l l)))
+           (w3 (fx* l 16843009)) (w2 (hd-step-f k l l w3))
+           (w1 (hd-step-f j k l w2)) (w0 (hd-step-f i j k w1)))
+      (put4x4-w! pl off st w0 w1 w2 w3)))
 
   ;; Loads packed left-column bytes (i | j<<8 | k<<16 | l<<24) or 0x81818181 when has-left == 0.
   (def- load-left4-f ((pl &u8-vec) (off i64) (st i64) (has-left i64)) -> i64
@@ -1053,15 +1027,7 @@
        (let ((ar-row (fx- (fx- off (fx* (fxshl (fxshr flags 5) 2) st)) st)))
          (if (not (fx= (fxand flags 16) 0))
            (u8-vec-u32-at pl (fx+ ar-row 4))
-           (let ((v (u8-vec-ref pl (fx+ ar-row 3))))
-             (pack4-inl v v v v)))))))
-
-  ;; Loads top-left corner pixel x from flags bits 0..1.
-  (def- load-x-f ((pl &u8-vec) (top-off i64) (flags i64)) -> i64
-    (cond
-      ((fx= (fxand flags 3) 3) (u8-vec-ref pl (fx- top-off 1)))
-      ((not (fx= (fxand flags 1) 0)) 129)
-      (t 127)))
+           (fx* (u8-vec-ref pl (fx+ ar-row 3)) 16843009))))))
 
   ;; Writes rem 4-pixel TM_PRED rows from packed lw (shifting 8b per row) + tw - x.
   (def- tm-rows! ((pl !u8-vec) (off i64) (st i64) (lw i64) (tw i64) (x i64) (rem i64)) -> !u8-vec
@@ -1082,27 +1048,31 @@
            (top-off (fx- off st))
            (tw (if (fx= ht 0) 2139062143 (u8-vec-u32-at pl top-off)))
            (lw (load-left4-f pl off st hl))
-           (x (load-x-f pl top-off flags)))
+           (x (cond ((fx= (fxand flags 3) 3) (u8-vec-ref pl (fx- top-off 1)))
+                    ((not (fx= ht 0)) 129)
+                    (t 127))))
       (case mode
-        (0 (let* ((dc (fxshr (fx+ (fx+ (fx+ (fx+ (fxand tw 255) (fxand (fxshr tw 8) 255))
-                                            (fx+ (fxand (fxshr tw 16) 255) (fxshr tw 24)))
-                                       (fx+ (fx+ (fxand lw 255) (fxand (fxshr lw 8) 255))
-                                            (fx+ (fxand (fxshr lw 16) 255) (fxshr lw 24)))) 4) 3))
-                  (w (pack4-inl dc dc dc dc)))
-             (put4x4-w! pl off st w w w w)))
+        (0 (let* ((s0 (fx+ (fx+ (fxand tw 255) (fxand (fxshr tw 8) 255))
+                           (fx+ (fxand (fxshr tw 16) 255) (fxshr tw 24))))
+                  (s1 (fx+ (fx+ (fxand lw 255) (fxand (fxshr lw 8) 255))
+                           (fx+ (fxand (fxshr lw 16) 255) (fxshr lw 24))))
+                  (dw (fx* (fxshr (fx+ (fx+ s0 s1) 4) 3) 16843009)))
+             (put4x4-w! pl off st dw dw dw dw)))
         (1 (tm-rows! pl off st lw tw x 4))
         (2 (let* ((ar (load-ar4-f pl off st top-off flags))
-                  (a (fxand tw 255)) (b (fxand (fxshr tw 8) 255))
-                  (c (fxand (fxshr tw 16) 255)) (d (fxshr tw 24)) (e (fxand ar 255))
-                  (w (pack4-inl (avg3-inl x a b) (avg3-inl a b c) (avg3-inl b c d) (avg3-inl c d e))))
-             (put4x4-w! pl off st w w w w)))
-        (3 (let* ((i (fxand lw 255)) (j (fxand (fxshr lw 8) 255))
-                  (k (fxand (fxshr lw 16) 255)) (l (fxshr lw 24))
-                  (h0 (avg3-inl x i j)) (h1 (avg3-inl i j k)) (h2 (avg3-inl j k l)) (h3 (avg3-inl k l l)))
-             (put4x4-f! pl off st h0 h0 h0 h0 h1 h1 h1 h1 h2 h2 h2 h2 h3 h3 h3 h3)))
-        (4 (pred-4x4-rd-f! pl off st x tw lw))
+                  (vw (pack4-avg3-inl x (fxand tw 255) (fxand (fxshr tw 8) 255)
+                                      (fxand (fxshr tw 16) 255) (fxshr tw 24) (fxand ar 255))))
+             (put4x4-w! pl off st vw vw vw vw)))
+        (3 (let ((i (fxand lw 255)) (j (fxand (fxshr lw 8) 255))
+                 (k (fxand (fxshr lw 16) 255)) (l (fxshr lw 24)))
+             (put4x4-w! pl off st (fx* (avg3-inl x i j) 16843009) (fx* (avg3-inl i j k) 16843009)
+                        (fx* (avg3-inl j k l) 16843009) (fx* (avg3-inl k l l) 16843009))))
+        (4 (let ((rlw (pack4-inl (fxshr lw 24) (fxand (fxshr lw 16) 255)
+                                 (fxand (fxshr lw 8) 255) (fxand lw 255))))
+             (pred-4x4-diag-f! pl off st t rlw x tw)))
         (5 (pred-4x4-vr-f! pl off st x tw lw))
-        (6 (let ((ar (load-ar4-f pl off st top-off flags))) (pred-4x4-ld-f! pl off st tw ar)))
+        (6 (let* ((ar (load-ar4-f pl off st top-off flags)) (h (fxshr ar 24)))
+             (pred-4x4-diag-f! pl off st nil tw (fxand ar 255) (fxor (fxshr ar 8) (fxshl h 24)))))
         (7 (let ((ar (load-ar4-f pl off st top-off flags))) (pred-4x4-vl-f! pl off st tw ar)))
         (8 (pred-4x4-hd-f! pl off st x tw lw))
         (else (pred-4x4-hu-f! pl off st lw)))))
@@ -1266,48 +1236,72 @@
   (def- check-tag-p0len ((s str) (start i64) (end i64)) -> (res/Result i64 str)
     (let ((plen (fx- end start)))
       (if (or (fx< start 0) (fx> end (len s)) (fx< plen 10))
-        (res/Err "webp: truncated VP8 frame header")
+        (vp8-err "webp: truncated VP8 frame header")
         (let* ((tag (u24le s start))
                (p0-len (fxshr tag 5)))
           (cond
-            ((not (fx= (fxand tag 1) 0)) (res/Err "webp: VP8 interframes are unsupported"))
-            ((fx> (fxand (fxshr tag 1) 7) 3) (res/Err "webp: unsupported VP8 profile"))
-            ((fx= (fxand (fxshr tag 4) 1) 0) (res/Err "webp: VP8 frame not displayable"))
+            ((not (fx= (fxand tag 1) 0)) (vp8-err "webp: VP8 interframes are unsupported"))
+            ((fx> (fxand (fxshr tag 1) 7) 3) (vp8-err "webp: unsupported VP8 profile"))
+            ((fx= (fxand (fxshr tag 4) 1) 0) (vp8-err "webp: VP8 frame not displayable"))
             ((or (not (fx= (byte s (fx+ start 3)) 157))
                  (not (fx= (byte s (fx+ start 4)) 1))
                  (not (fx= (byte s (fx+ start 5)) 42)))
-             (res/Err "webp: invalid VP8 sync code"))
-            ((fx> (fx+ 10 p0-len) plen) (res/Err "webp: truncated VP8 partition 0"))
+             (vp8-err "webp: invalid VP8 sync code"))
+            ((fx> (fx+ 10 p0-len) plen) (vp8-err "webp: truncated VP8 partition 0"))
             (t (res/Ok p0-len)))))))
 
   ;; Validates 10-byte VP8 keyframe tag + sync code and parses Partition 0 header, returning ((hdr . tables) . p0-st).
   (def vp8-parse-frame-hdr ((s str) (start i64) (end i64)) -> (res/Result (pair (pair Vp8Hdr Vp8Tables) i64-vec) str)
     (match (check-tag-p0len s start end)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (vp8-err e))
       ((res/Ok p0-len)
        (let* ((w (fxand (u16le s (fx+ start 6)) 16383))
               (h (fxand (u16le s (fx+ start 8)) 16383))
               (mbp (mg/vp8-mb-dims w h)))
          (if (fx< mbp 0)
-           (res/Err "webp: VP8 dimensions exceed limits")
+           (vp8-err "webp: VP8 dimensions exceed limits")
            (let* ((mb-w (fxshr mbp 16))
                   (mb-h (fxand mbp 65535))
                   (t0 (make-tables)))
              (match (parse-p0-header s start (fx+ (fx+ start 10) p0-len) end w h mb-w mb-h (vp8tables-norm t0))
-               ((res/Err e) (res/Err e))
+               ((res/Err e) (vp8-err e))
                ((res/Ok ph) (res/Ok (cons (cons (car ph) t0) (cdr ph)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 20: R5 flt=20 VP8 Macroblock Token Bool-Decoder + 4x4 IDCT Add
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes LE i64 x into affine !u8-vec v at byte offset o.
+  ;; Writes LE i64 x into affine !u8-vec v at byte offset o (non-acyclic to avoid 12x inline expansion).
   (def- vp8-put-i64! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
-    (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+    (if (fx< (u8-vec-len v) 0)
+      (vp8-put-i64! v o x)
+      (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295))))
 
-  ;; Reads signed LE i64 from borrowed &u8-vec v at byte offset o.
+  ;; Reads signed LE i64 from borrowed &u8-vec v at byte offset o (non-acyclic to avoid 18x inline expansion).
   (def- vp8-get-i64 ((v &u8-vec) (o i64)) -> i64
-    (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
+    (if (fx< (u8-vec-len v) 0)
+      (vp8-get-i64 v o)
+      (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32))))
+
+  ;; Stores 4 BoolState fields st[0, 2, 3, 4] as consecutive LE i64s at v[off..off+32).
+  (def- vp8-put-bool4! ((v !u8-vec) (off i64) (st &i64-vec)) -> !u8-vec
+    (vp8-put-i64!
+      (vp8-put-i64!
+        (vp8-put-i64!
+          (vp8-put-i64! v off (i64-vec-ref st 0))
+          (fx+ off 8) (i64-vec-ref st 2))
+        (fx+ off 16) (i64-vec-ref st 3))
+      (fx+ off 24) (i64-vec-ref st 4)))
+
+  ;; Loads 4 BoolState fields from LE i64s at v[off..off+32) into st[0, 2, 3, 4].
+  (def- vp8-get-bool4! ((st !i64-vec) (v &u8-vec) (off i64)) -> !i64-vec
+    (i64-vec-set
+      (i64-vec-set
+        (i64-vec-set
+          (i64-vec-set st 0 (vp8-get-i64 v off))
+          2 (vp8-get-i64 v (fx+ off 8)))
+        3 (vp8-get-i64 v (fx+ off 16)))
+      4 (vp8-get-i64 v (fx+ off 24))))
 
   ;; Writes 25 blk_nz_bits entries into v8tab[1344..1368].
   (def- fill-v8-nzb! ((i i64) (tab !u8-vec)) -> !u8-vec
@@ -1355,13 +1349,7 @@
            ((tb !u8-vec) (vp8-put-i64! (vp8-put-i64! ta (fx+ p0-off 32) flags) (fx+ p0-off 40) mb-w))
            ((tc !u8-vec) (u8-vec-copy tb (fx+ p0-off 64) (vp8tables-bm-probs t0) 0 900))
            ((td !u8-vec) (fill-v8-bmtree! (vp8tables-bm-tree t0) (fx+ p0-off 964) 0 tc)))
-      (vp8-put-i64!
-        (vp8-put-i64!
-          (vp8-put-i64!
-            (vp8-put-i64! td p0-off (i64-vec-ref p0st 0))
-            (fx+ p0-off 8) (i64-vec-ref p0st 2))
-          (fx+ p0-off 16) (i64-vec-ref p0st 3))
-        (fx+ p0-off 24) (i64-vec-ref p0st 4))))
+      (vp8-put-bool4! td p0-off p0st)))
 
   ;; Syncs top_bmode[0..mb_w*4) from v8tab[p0-off+984..] back to p0st[11..] ONLY when R5 p0-row hits near-EOF fallback!
   (def- sync-p0-top-to-st! ((v8t &u8-vec) (src i64) (k i64) (n i64) (p0st !i64-vec)) -> !i64-vec
@@ -1371,15 +1359,7 @@
 
   ;; Syncs Partition 0 BoolState + top_bmode from v8tab[p0-off..] back into p0st for exact Alien EOF fallback.
   (def- sync-p0-fallback! ((v8t &u8-vec) (p0-off i64) (mb-w i64) (p0st !i64-vec)) -> !i64-vec
-    (let (((p1 !i64-vec)
-           (i64-vec-set
-             (i64-vec-set
-               (i64-vec-set
-                 (i64-vec-set p0st 0 (vp8-get-i64 v8t p0-off))
-                 2 (vp8-get-i64 v8t (fx+ p0-off 8)))
-               3 (vp8-get-i64 v8t (fx+ p0-off 16)))
-             4 (vp8-get-i64 v8t (fx+ p0-off 24)))))
-      (sync-p0-top-to-st! v8t (fx+ p0-off 984) 0 (fxshl mb-w 2) p1)))
+    (sync-p0-top-to-st! v8t (fx+ p0-off 984) 0 (fxshl mb-w 2) (vp8-get-bool4! p0st v8t p0-off)))
 
   ;; Unpacks v8tab[1456 + mb_x*20 ..] into p0st[row-base + mb_x*20 ..] ONLY when token partition hits near-EOF fallback!
   (def- unpack-v8-row-meta! ((v8t &u8-vec) (row-base i64) (mb-x i64) (mb-w i64) (k i64) (p0st !i64-vec)) -> !i64-vec
@@ -1456,23 +1436,51 @@
   ;; Runs fused 32B L1D-hot row token decode, reconstruction, and loop-filter metadata write (flt=20 mode=0) on yuv-b.
   (def- run-vp8-row-fused! ((s str) (mbst &i64-vec) (v8tab &u8-vec) (mb-w i64) (st-off i64)
                             (has-top bool) (yuv-b !u8-vec)) -> !u8-vec
-    (let* (((b0 !u8-vec) (vp8-put-i64! yuv-b st-off (i64-vec-ref mbst 0)))
-           ((b1 !u8-vec) (vp8-put-i64! b0 (fx+ st-off 8) (i64-vec-ref mbst 2)))
-           ((b2 !u8-vec) (vp8-put-i64! b1 (fx+ st-off 16) (i64-vec-ref mbst 3)))
-           ((b3 !u8-vec) (vp8-put-i64! b2 (fx+ st-off 24) (i64-vec-ref mbst 4))))
-      (u8-vec-png-unfilter-row 20 0 b3 (if has-top 1 0) s (i64-vec-ref mbst 1) v8tab 0 mb-w)))
+    (u8-vec-png-unfilter-row 20 0 (vp8-put-bool4! yuv-b st-off mbst) (if has-top 1 0) s (i64-vec-ref mbst 1) v8tab 0 mb-w))
 
   ;; Syncs BoolState + optional nl (when mbst has >= 450 slots) from yuv-b[st-off..] back into mbst.
   (def- sync-fused-bool! ((mbst !i64-vec) (yuv-b &u8-vec) (st-off i64)) -> !i64-vec
-    (let (((m1 !i64-vec)
-           (i64-vec-set
-             (i64-vec-set
-               (i64-vec-set
-                 (i64-vec-set mbst 0 (vp8-get-i64 yuv-b st-off))
-                 2 (vp8-get-i64 yuv-b (fx+ st-off 8)))
-               3 (vp8-get-i64 yuv-b (fx+ st-off 16)))
-             4 (vp8-get-i64 yuv-b (fx+ st-off 24)))))
+    (let (((m1 !i64-vec) (vp8-get-bool4! mbst yuv-b st-off)))
       (if (fx>= (i64-vec-len m1) 450) (i64-vec-set m1 449 (vp8-get-i64 yuv-b (fx+ st-off 48))) m1)))
+
+  ;; Unpacks HW Partition-0 row metadata back into p0st when a fused HW row bailed before mb-w.
+  (def- vp8-unpack-row-tail! ((p1 !i64-vec) (v8t &u8-vec) (row-base i64) (dn i64) (mb-w i64)
+                              (p0-off i64) (p0-ok bool) (sync-p0 bool)) -> !i64-vec
+    (if (and p0-ok (fx< dn mb-w))
+      (let* (((pe !i64-vec) (ensure-p0-full! p1 (fx+ row-base (fx* mb-w 20))))
+             ((ps !i64-vec) (if sync-p0 (sync-p0-fallback! v8t p0-off mb-w pe) pe)))
+        (unpack-v8-row-meta! v8t row-base dn mb-w 0 ps))
+      p1))
+
+  ;; Shared VP8 frame header, dimension, optional alpha-length (alen >= 0), working-byte, and Partition-0 admission validator.
+  ;; Returns (res/Ok ((hdr . p0-raw) . work-bytes)), or (res/Err msg).
+  (def- vp8-admit-frame ((s str) (start i64) (end i64) (max-w i64) (max-h i64)
+                         (max-px i64) (max-bytes i64) (alen i64) (t0 Vp8Tables))
+                        -> (res/Result (pair (pair Vp8Hdr i64-vec) i64) str)
+    (match (check-tag-p0len s start end)
+      ((res/Err e) (vp8-err e))
+      ((res/Ok p0-len)
+       (let* ((w (fxand (u16le s (fx+ start 6)) 16383))
+              (h (fxand (u16le s (fx+ start 8)) 16383))
+              (mbp (mg/vp8-mb-dims w h)))
+         (cond
+           ((or (fx< mbp 0) (fx> w max-w) (fx> h max-h)
+                (fx> w (fx/ max-px h)) (fx> (fxshl (fx* w h) 2) max-bytes))
+            (vp8-err "webp: VP8 dimensions exceed limits"))
+           ((and (fx>= alen 0) (not (fx= alen (fx* w h))))
+            (vp8-err "webp: invalid alpha plane length"))
+           (t
+            (let* ((mb-w (fxshr mbp 16)) (mb-h (fxand mbp 65535)) (mbs (fx* mb-w mb-h))
+                   (p0-bytes (fxshl (fx+ 11 (fx* 24 mb-w)) 3))
+                   (work-bytes (fx+ (fx+ (fx* 384 mbs) (fxshl mbs 2)) (fx+ p0-bytes 3728))))
+              (if (fx> work-bytes max-bytes)
+                (vp8-err "webp: VP8 working bytes exceed limits")
+                (match (parse-p0-header s start (fx+ (fx+ start 10) p0-len) end w h mb-w mb-h (vp8tables-norm t0))
+                  ((res/Err e) (vp8-err e))
+                  ((res/Ok ph)
+                   (if (not (vp8-p0-min-ok? (cdr ph) mbs))
+                     (vp8-err "webp: premature end of VP8 partition 0")
+                     (res/Ok (cons ph work-bytes)))))))))))))
 
   ;; Copies row mb-y's bottom border row from full planes into yuv-b slot 1 bottom border for subsequent HW rows.
   (def- copy-plane-border! ((yuv-b !u8-vec) (y-pl &u8-vec) (u-pl &u8-vec) (v-pl &u8-vec)
@@ -1481,13 +1489,15 @@
            ((y2 !u8-vec) (u8-vec-copy y1 (fx* 111 uv-st) u-pl (fx* (fx+ (fxshl mb-y 3) 7) uv-st) uv-st)))
       (u8-vec-copy y2 (fx* 135 uv-st) v-pl (fx* (fx+ (fxshl mb-y 3) 7) uv-st) uv-st)))
 
-  ;; Full-frame YUV420 macroblock driver using fused R5 flt=20 mode=0 (x64 AVX2 + AArch64 NEON!) + exact Alien fallback.
+  ;; Full-frame YUV420 macroblock driver (13 params: xyf = (mb-y << 17) | ((mb-x + 1) << 1) | hw-bit).
   (def- decode-mbs-full! ((s str) (p0st !i64-vec) (parts !i64-vec) (mbst !i64-vec)
-                          (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab !u8-vec) (yuv-b !u8-vec)
-                          (mb-x i64) (mb-y i64) (hw-ok bool)
+                          (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab !u8-vec) (yuv-b !u8-vec) (xyf i64)
                           (y-pl !u8-vec) (u-pl !u8-vec) (v-pl !u8-vec) (lf-meta !u8-vec)) -> (res/Result Vp8Yuv str)
     (let* ((mb-w (vp8hdr-mb-w hdr))
            (mb-h (vp8hdr-mb-h hdr))
+           (mb-y (fxshr xyf 17))
+           (mb-x (fx- (fxand (fxshr xyf 1) 65535) 1))
+           (hw-ok (not (fx= (fxand xyf 1) 0)))
            (row-base (fx+ 11 (fxshl mb-w 2)))
            (y-st (fxshl mb-w 4))
            (uv-st (fxshl mb-w 3))
@@ -1509,7 +1519,7 @@
                 (p0-ok (and hw-ok (fx= (vp8-get-i64 v8p (fx+ p0-off 56)) 1)))
                 ((p1 !i64-vec) (if p0-ok p0st (p0-sw-fallback! s p0st hdr t0 v8p row-base mb-w p0-off hw-ok))))
            (if (and (not p0-ok) (not (fx= (i64-vec-ref p1 5) 0)))
-             (res/Err "webp: premature end of VP8 partition 0")
+             (vp8-err "webp: premature end of VP8 partition 0")
              (let* ((pbase (fx* (fxand mb-y (fx- (vp8hdr-n-parts hdr) 1)) 7))
                     ((mb0 !i64-vec) (vp8-load-part-st! parts pbase mbst))
                     (can-row (and hw-ok (fx= (i64-vec-ref mb0 5) 0) (fx= (i64-vec-ref mb0 452) 0)))
@@ -1520,7 +1530,7 @@
                                      (t v8p)))
                     ((yb1 !u8-vec) (if can-row (run-vp8-row-fused! s mb0 v8t mb-w st-off (fx> mb-y 0) yuv-b) yuv-b))
                     (rst (if can-row (vp8-get-i64 yb1 (fx+ st-off 56)) 0))
-                    (hw1 (if (and can-row (fx= rst 0)) nil hw-ok))
+                    (hw1 (cond ((and can-row (fx= rst 0)) 0) (hw-ok 1) (t 0)))
                     (dn (cond ((fx= rst 1) mb-w) ((fx= rst 2) (vp8-get-i64 yb1 (fx+ st-off 40))) (t 0)))
                     ((mb1 !i64-vec) (if (fx> dn 0) (sync-fused-bool! mb0 yb1 st-off) mb0))
                     ((y1 !u8-vec) (if (fx> dn 0) (u8-vec-copy y-pl (fx* (fxshl mb-y 4) y-st) yb1 (fxshl y-st 5) (fxshl y-st 4)) y-pl))
@@ -1529,20 +1539,19 @@
                     ((lm1 !u8-vec) (if (and (fx> dn 0) (fx> (vp8hdr-lf-level hdr) 0))
                                      (u8-vec-copy lf-meta (fxshl (fx* mb-y mb-w) 2) yb1 lf-off (fxshl dn 2))
                                      lf-meta))
-                    ((p2 !i64-vec)
-                     (if (and p0-ok (fx< dn mb-w))
-                       (let* (((pe !i64-vec) (ensure-p0-full! p1 (fx+ row-base (fx* mb-w 20))))
-                              ((ps !i64-vec) (if hw1 pe (sync-p0-fallback! v8t p0-off mb-w pe))))
-                         (unpack-v8-row-meta! v8t row-base dn mb-w 0 ps))
-                       p1)))
-               (decode-mbs-full! s p2 parts mb1 hdr t0 v8t yb1 dn mb-y hw1 y1 u1 v1 lm1)))))
+                    ((p2 !i64-vec) (vp8-unpack-row-tail! p1 v8t row-base dn mb-w p0-off p0-ok (fx= hw1 0))))
+               (decode-mbs-full! s p2 parts mb1 hdr t0 v8t yb1
+                                 (fxor (fxshl mb-y 17) (fxor (fxshl (fx+ dn 1) 1) hw1))
+                                 y1 u1 v1 lm1)))))
         ((fx>= mb-x mb-w)
          (let* ((pbase (fx* (fxand mb-y (fx- (vp8hdr-n-parts hdr) 1)) 7))
                 ((parts1 !i64-vec) (vp8-store-part-st! parts pbase mbst))
                 ((yb2 !u8-vec) (if (and hw-ok (fx< (fx+ mb-y 1) mb-h))
                                  (copy-plane-border! yuv-b y-pl u-pl v-pl mb-y y-st uv-st)
                                  yuv-b)))
-           (decode-mbs-full! s p0st parts1 mbst hdr t0 v8tab yb2 -1 (fx+ mb-y 1) hw-ok y-pl u-pl v-pl lf-meta)))
+           (decode-mbs-full! s p0st parts1 mbst hdr t0 v8tab yb2
+                             (fxor (fxshl (fx+ mb-y 1) 17) (fxand xyf 1))
+                             y-pl u-pl v-pl lf-meta)))
         (t
          (let* ((mb-off (fx+ row-base (fx* mb-x 20)))
                 (seg (i64-vec-ref p0st mb-off))
@@ -1552,7 +1561,7 @@
                 (nt-off (fx+ nt-base (fxshl mb-x 1)))
                 ((m3 !i64-vec) (decode-mb-res-at! s mbst hdr t0 seg skip is-i4 (u8-vec-u16-at yuv-b nt-off))))
            (if (and (not skip) (not (fx= (i64-vec-ref m3 5) 0)))
-             (res/Err "webp: truncated VP8 token partition")
+             (vp8-err "webp: truncated VP8 token partition")
              (let* ((has-nz (and (not skip) (not (fx= (i64-vec-ref m3 7) 0))))
                     ((yb2 !u8-vec) (u8-vec-set-u16 yuv-b nt-off (i64-vec-ref m3 448)))
                     ((y1 !u8-vec) (recon-mb-y-inl! y-pl y-st m3 p0st mb-off is-i4 skip mb-x mb-y mb-w))
@@ -1560,7 +1569,7 @@
                     ((v1 !u8-vec) (recon-mb-uv-inl! v-pl uv-st m3 uv-m skip 20 mb-x mb-y))
                     ((m4 !i64-vec) (if has-nz (clear-mb-coeffs! m3 0) m3))
                     ((lm1 !u8-vec) (store-lf-meta! lf-meta hdr mb-x mb-y seg is-i4 has-nz)))
-               (decode-mbs-full! s p0st parts m4 hdr t0 v8tab yb2 (fx+ mb-x 1) mb-y hw-ok y1 u1 v1 lm1))))))))
+               (decode-mbs-full! s p0st parts m4 hdr t0 v8tab yb2 (fx+ xyf 2) y1 u1 v1 lm1))))))))
 
   ;; Runs 1-row simple or normal R5 loop filter on slot 1 of yuv-b when do-lf is true.
   (def- stream3-lpf-slot1! ((yuv-b !u8-vec) (do-lf bool) (simple? bool) (lf-prev &u8-vec) (mb-w i64) (ht bool)) -> !u8-vec
@@ -1603,15 +1612,15 @@
       (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set y3 lo lf0) (fx+ lo 1) lf1) (fx+ lo 2) lf2)
                   (fx+ lo 3) sk-b)))
 
-  ;; Wave 34/45 fused 1-call-per-row 3-slot streaming VP8 -> RGBA8 loop (fancy or nearest; ZERO 3.14 MB YUV planes!).
-  ;; Lazily allocates RGBA/uv-scr/lf-prev after row-0 HW probe succeeds so Wasm32/NO_HW fallback allocates zero RGBA.
+  ;; Fused 1-call-per-row 3-slot streaming VP8 -> RGBA8 loop (13 params: xyf = (my << 17) | ((tail-x + 1) << 1) | fancy).
   (def- decode-mbs-stream3! ((s str) (p0st !i64-vec) (parts !i64-vec) (mbst !i64-vec)
-                             (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab !u8-vec)
-                             (tail-x i64) (my i64) (fancy bool)
+                             (hdr Vp8Hdr) (t0 Vp8Tables) (v8tab !u8-vec) (xyf i64)
                              (yuv-b !u8-vec) (uv-scr !u8-vec)
                              (lf-prev !u8-vec) (rgba !u8-vec) (alpha &u8-vec)) -> !u8-vec
     (let* ((w (vp8hdr-w hdr)) (h (vp8hdr-h hdr))
            (mb-w (vp8hdr-mb-w hdr)) (mb-h (vp8hdr-mb-h hdr))
+           (my (fxshr xyf 17)) (tail-x (fx- (fxand (fxshr xyf 1) 65535) 1))
+           (fancy (not (fx= (fxand xyf 1) 0)))
            (row-base (fx+ 11 (fxshl mb-w 2)))
            (y-st (fxshl mb-w 4)) (uv-st (fxshl mb-w 3))
            (st-off (fx* 72 y-st))
@@ -1644,16 +1653,15 @@
                  (u8-vec-make 0 0)
                  (let* (((mb1 !i64-vec) (if (fx> dn 0) (sync-fused-bool! mb0 yb1 st-off) mb0))
                         ((mb2 !i64-vec) (if (fx< dn mb-w) (ensure-mbst-full! mb1 yb1 st-off dn) mb1))
-                        ((p2 !i64-vec) (if (and p0-ok (fx< dn mb-w))
-                                         (unpack-v8-row-meta! v8t row-base dn mb-w 0
-                                                              (ensure-p0-full! p1 (fx+ row-base (fx* mb-w 20))))
-                                         p1))
+                        ((p2 !i64-vec) (vp8-unpack-row-tail! p1 v8t row-base dn mb-w p0-off p0-ok nil))
                         ((rg0 !u8-vec) (if (fx= my 0) (u8-vec-make (fxshl (fx* w h) 2) 0) rgba))
                         ((us0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* 20 uv-st) 0) uv-scr))
                         ((lfp0 !u8-vec) (if (and (fx= my 0) (fx> (vp8hdr-lf-level hdr) 0))
                                           (u8-vec-make (fxshl mb-w 2) 0)
                                           lf-prev)))
-                   (decode-mbs-stream3! s p2 parts mb2 hdr t0 v8t dn my fancy yb1 us0 lfp0 rg0 alpha)))))))
+                   (decode-mbs-stream3! s p2 parts mb2 hdr t0 v8t
+                                        (fxor (fxshl my 17) (fxor (fxshl (fx+ dn 1) 1) (fxand xyf 1)))
+                                        yb1 us0 lfp0 rg0 alpha)))))))
         ((fx< tail-x mb-w)
          (let* ((mb-off (fx+ row-base (fx* tail-x 20)))
                 (seg (i64-vec-ref p0st mb-off))
@@ -1668,7 +1676,7 @@
                     ((y4 !u8-vec) (stream3-tail-recon! yuv-b m3 p0st mb-off y-st uv-st st-off lf-off
                                                        tail-x mb-w seg uv-m is-i4 skip has-nz))
                     ((m4 !i64-vec) (if has-nz (clear-mb-coeffs! m3 0) m3)))
-               (decode-mbs-stream3! s p0st parts m4 hdr t0 v8tab (fx+ tail-x 1) my fancy y4 uv-scr lf-prev rgba alpha)))))
+               (decode-mbs-stream3! s p0st parts m4 hdr t0 v8tab (fx+ xyf 2) y4 uv-scr lf-prev rgba alpha)))))
         (t
          (let* ((pbase (fx* (fxand my (fx- (vp8hdr-n-parts hdr) 1)) 7))
                 ((parts1 !i64-vec) (vp8-store-part-st! parts pbase mbst))
@@ -1680,7 +1688,9 @@
                 ((us2 !u8-vec) (if (and ht fancy) (yuv/vp8-save-prev-uv! us1 uv-st) us1))
                 ((lfp1 !u8-vec) (if lf-on (u8-vec-copy lf-prev 0 y2 lf-off (fxshl mb-w 2)) lf-prev))
                 ((y5 !u8-vec) (stream3-slide! y2 my y-st uv-st)))
-           (decode-mbs-stream3! s p0st parts1 mbst hdr t0 v8tab -1 (fx+ my 1) fancy y5 us2 lfp1 rg1 alpha))))))
+           (decode-mbs-stream3! s p0st parts1 mbst hdr t0 v8tab
+                                (fxor (fxshl (fx+ my 1) 17) (fxand xyf 1))
+                                y5 us2 lfp1 rg1 alpha))))))
 
   ;; True iff remaining Partition 0 bytes can mathematically code mbs keyframe macroblocks (RFC 6386 >= 1.65 bits/MB).
   (def vp8-p0-min-ok? ((p0-raw i64-vec) (mbs i64)) -> bool
@@ -1700,41 +1710,29 @@
                                      (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)
                                      (fancy bool) (alpha &u8-vec) (has-a bool)
                                      (t0 Vp8Tables)) -> !u8-vec
-    (let* ((p0-len (match (check-tag-p0len s start end) ((res/Ok p) p) ((res/Err _) -1)))
-           (w (if (fx< p0-len 0) 0 (fxand (u16le s (fx+ start 6)) 16383)))
-           (h (if (fx< p0-len 0) 0 (fxand (u16le s (fx+ start 8)) 16383)))
-           (mbp (if (fx< p0-len 0) -1 (mg/vp8-mb-dims w h)))
-           (alen (u8-vec-len alpha)))
-      (cond
-        ((or (fx< mbp 0) (fx> w max-w) (fx> h max-h)
-             (fx> w (fx/ max-px h)) (fx> (fxshl (fx* w h) 2) max-bytes))
-         (u8-vec-make 0 0))
-        ((and has-a (not (fx= alen (fx* w h)))) (u8-vec-make 1 3))
-        (t
-         (let* ((mb-w (fxshr mbp 16)) (mb-h (fxand mbp 65535)) (mbs (fx* mb-w mb-h))
-                (p0-bytes (fxshl (fx+ 11 (fx* 24 mb-w)) 3))
-                (work-bytes (fx+ (fx+ (fx* 384 mbs) (fxshl mbs 2)) (fx+ p0-bytes 3728)))
-                (stream-bytes (fx+ (fx+ (fxshl (fx* w h) 2) (fx* 1352 mb-w)) 2624)))
-           (if (or (fx> work-bytes max-bytes) (fx> stream-bytes max-bytes))
-             (u8-vec-make 0 0)
-             (match (parse-p0-header s start (fx+ (fx+ start 10) p0-len) end w h mb-w mb-h (vp8tables-norm t0))
-               ((res/Err _) (u8-vec-make 0 0))
-               ((res/Ok ph)
-                (let ((hdr (car ph)))
-                  (cond
-                    ((not (vp8-p0-min-ok? (cdr ph) mbs)) (u8-vec-make 1 1))
-                    ((not (fx= (any-part-0xff s (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr) 0 (vp8hdr-n-parts hdr)) 0))
-                     (u8-vec-make 0 0))
-                    (t
-                     (let* (((p0-init !i64-vec) (copy-i64! (cdr ph) 0 (i64-vec-make 7 0) 0 0 7))
-                            ((parts !i64-vec) (vp8-init-parts-flat! (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
-                                                                    0 (vp8hdr-n-parts hdr)
-                                                                    (i64-vec-make (fx* (vp8hdr-n-parts hdr) 7) 0)))
-                            ((v8-0 !u8-vec) (build-v8-r5-tab hdr t0 p0-init))
-                            ((yuv0 !u8-vec) (make-fused-yuv-buf hdr mb-w (fx* 72 (fxshl mb-w 4)))))
-                       (decode-mbs-stream3! s p0-init parts (i64-vec-make 7 0) hdr t0 v8-0 -1 0 fancy yuv0
-                                            (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)
-                                            alpha)))))))))))))
+    (match (vp8-admit-frame s start end max-w max-h max-px max-bytes (if has-a (u8-vec-len alpha) -1) t0)
+      ((res/Err e)
+       (cond
+         ((and (fx= (len e) 38) (string-eq-at e 0 "webp: premature end of VP8 partition 0")) (u8-vec-make 1 1))
+         ((and (fx= (len e) 32) (string-eq-at e 0 "webp: invalid alpha plane length")) (u8-vec-make 1 3))
+         (t (u8-vec-make 0 0))))
+      ((res/Ok phw)
+       (let* ((ph (car phw)) (hdr (car ph)) (mb-w (vp8hdr-mb-w hdr))
+              (w (vp8hdr-w hdr)) (h (vp8hdr-h hdr))
+              (stream-bytes (fx+ (fx+ (fxshl (fx* w h) 2) (fx* 1352 mb-w)) 2624)))
+         (if (or (fx> stream-bytes max-bytes)
+                 (not (fx= (any-part-0xff s (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr) 0 (vp8hdr-n-parts hdr)) 0)))
+           (u8-vec-make 0 0)
+           (let* (((p0-init !i64-vec) (copy-i64! (cdr ph) 0 (i64-vec-make 7 0) 0 0 7))
+                  ((parts !i64-vec) (vp8-init-parts-flat! (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
+                                                          0 (vp8hdr-n-parts hdr)
+                                                          (i64-vec-make (fx* (vp8hdr-n-parts hdr) 7) 0)))
+                  ((v8-0 !u8-vec) (build-v8-r5-tab hdr t0 p0-init))
+                  ((yuv0 !u8-vec) (make-fused-yuv-buf hdr mb-w (fx* 72 (fxshl mb-w 4)))))
+             (decode-mbs-stream3! s p0-init parts (i64-vec-make 7 0) hdr t0
+                                  v8-0 (if fancy 1 0) yuv0
+                                  (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)
+                                  alpha)))))))
 
   ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming VP8 -> RGBA8 decoder taking pre-built Vp8Tables and optional alpha.
   (def vp8-decode-rgba-stream-alpha-tbl ((s str) (start i64) (end i64)
@@ -1748,11 +1746,11 @@
          (res/Ok (cons rg (cons (fxand (u16le s (fx+ start 6)) 16383) (fxand (u16le s (fx+ start 8)) 16383)))))
         ((fx= rlen 1)
          (let ((c (u8-vec-ref rg 0)))
-           (cond
-             ((fx= c 1) (res/Err "webp: premature end of VP8 partition 0"))
-             ((fx= c 2) (res/Err "webp: truncated VP8 token partition"))
-             (t (res/Err "webp: invalid alpha plane length")))))
-        (t (res/Err "")))))
+           (vp8-err (cond
+                      ((fx= c 1) "webp: premature end of VP8 partition 0")
+                      ((fx= c 2) "webp: truncated VP8 token partition")
+                      (t "webp: invalid alpha plane length")))))
+        (t (vp8-err "")))))
 
   ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming VP8 -> RGBA8 decoder with optional in-place w*h alpha splice.
   (def vp8-decode-rgba-stream-alpha ((s str) (start i64) (end i64)
@@ -1773,45 +1771,28 @@
   ;; Validates the 10-byte VP8 keyframe tag, checks limits & aligned working-byte admission, and decodes YUV420.
   (def vp8-decode-yuv-limits ((s str) (start i64) (end i64)
                               (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> (res/Result Vp8Yuv str)
-    (match (check-tag-p0len s start end)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p0-len)
-       (let* ((w (fxand (u16le s (fx+ start 6)) 16383))
-              (h (fxand (u16le s (fx+ start 8)) 16383))
-              (mbp (mg/vp8-mb-dims w h)))
-         (if (or (fx< mbp 0) (fx> w max-w) (fx> h max-h)
-                 (fx> w (fx/ max-px h)) (fx> (fxshl (fx* w h) 2) max-bytes))
-           (res/Err "webp: VP8 dimensions exceed limits")
-           (let* ((mb-w (fxshr mbp 16))
-                  (mb-h (fxand mbp 65535))
-                  (mbs (fx* mb-w mb-h))
-                  (p0-bytes (fxshl (fx+ 11 (fx* 24 mb-w)) 3))
-                  (work-bytes (fx+ (fx+ (fx* 384 mbs) (fxshl mbs 2)) (fx+ p0-bytes 3728)))
-                  (hw-bytes (fx+ (fx* 1184 mb-w) 2560)))
-             (if (fx> work-bytes max-bytes)
-               (res/Err "webp: VP8 working bytes exceed limits")
-               (let ((t0 (make-tables)))
-                 (match (parse-p0-header s start (fx+ (fx+ start 10) p0-len) end w h mb-w mb-h (vp8tables-norm t0))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ph)
-                    (if (not (vp8-p0-min-ok? (cdr ph) mbs))
-                      (res/Err "webp: premature end of VP8 partition 0")
-                      (let* ((hdr (car ph))
-                             (can-hw (fx<= (fx+ work-bytes hw-bytes) max-bytes))
-                             ((p0-init !i64-vec) (copy-i64! (cdr ph) 0 (i64-vec-make 7 0) 0 0 7))
-                             ((parts0 !i64-vec) (vp8-init-parts-flat! (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
-                                                                      0 (vp8hdr-n-parts hdr)
-                                                                      (i64-vec-make (fx* (vp8hdr-n-parts hdr) 7) 0)))
-                             ((parts !i64-vec) (mark-ff-parts! s (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
-                                                               0 (vp8hdr-n-parts hdr) parts0))
-                             (lf-sz (if (fx> (vp8hdr-lf-level hdr) 0) (fxshl mbs 2) 0))
-                             ((v8-init !u8-vec) (if can-hw (build-v8-r5-tab hdr t0 p0-init) (u8-vec-make 0 0)))
-                             ((yb0 !u8-vec) (if can-hw
-                                              (make-fused-yuv-buf hdr mb-w (fx* 72 (fxshl mb-w 4)))
-                                              (u8-vec-make (fxshl mb-w 1) 0))))
-                        (decode-mbs-full! s p0-init parts (i64-vec-make 466 0) hdr t0
-                                          v8-init yb0 -1 0 can-hw
-                                          (u8-vec-make (fxshl mbs 8) 0)
-                                          (u8-vec-make (fxshl mbs 6) 0)
-                                          (u8-vec-make (fxshl mbs 6) 0)
-                                          (u8-vec-make lf-sz 0)))))))))))))))
+    (let ((t0 (make-tables)))
+      (match (vp8-admit-frame s start end max-w max-h max-px max-bytes -1 t0)
+        ((res/Err e) (vp8-err e))
+        ((res/Ok phw)
+         (let* ((ph (car phw)) (hdr (car ph)) (work-bytes (cdr phw))
+                (mb-w (vp8hdr-mb-w hdr)) (mb-h (vp8hdr-mb-h hdr)) (mbs (fx* mb-w mb-h))
+                (hw-bytes (fx+ (fx* 1184 mb-w) 2560))
+                (can-hw (fx<= (fx+ work-bytes hw-bytes) max-bytes))
+                ((p0-init !i64-vec) (copy-i64! (cdr ph) 0 (i64-vec-make 7 0) 0 0 7))
+                ((parts0 !i64-vec) (vp8-init-parts-flat! (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
+                                                         0 (vp8hdr-n-parts hdr)
+                                                         (i64-vec-make (fx* (vp8hdr-n-parts hdr) 7) 0)))
+                ((parts !i64-vec) (mark-ff-parts! s (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr)
+                                                  0 (vp8hdr-n-parts hdr) parts0))
+                (lf-sz (if (fx> (vp8hdr-lf-level hdr) 0) (fxshl mbs 2) 0))
+                ((v8-init !u8-vec) (if can-hw (build-v8-r5-tab hdr t0 p0-init) (u8-vec-make 0 0)))
+                ((yb0 !u8-vec) (if can-hw
+                                 (make-fused-yuv-buf hdr mb-w (fx* 72 (fxshl mb-w 4)))
+                                 (u8-vec-make (fxshl mb-w 1) 0))))
+           (decode-mbs-full! s p0-init parts (i64-vec-make 466 0) hdr t0
+                             v8-init yb0 (if can-hw 1 0)
+                             (u8-vec-make (fxshl mbs 8) 0)
+                             (u8-vec-make (fxshl mbs 6) 0)
+                             (u8-vec-make (fxshl mbs 6) 0)
+                             (u8-vec-make lf-sz 0))))))))
