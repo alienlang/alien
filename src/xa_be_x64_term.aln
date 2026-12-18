@@ -230,7 +230,9 @@
                     (xa-be-x64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map)))))
     (cond
       ((fx= ng 0)
-       (let ((st1 (xa-be-x64-emit (list 4 0 7) st-fp)))
+       (let ((st1 (if (and (pairp fp-items) (not (null (xa-be-leaf-ctx-of data-map)))
+                           (not (fx< (xa-be-x64-fr-alloca-base fr) 0)))
+                    st-fp (xa-be-x64-emit (list 4 0 7) st-fp))))
          (->> (if (or no-tc-p raw-mv-p) st1 (xa-be-x64-emit (list 150 224 0) st1))
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)

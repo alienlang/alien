@@ -439,6 +439,13 @@
           (let ((k (fxshr (nth 3 i2) 3)) (tail (cdr (cdr (cdr rest)))))
             (if (fx= k 0) (cons ins tail) (cons ins (cons (list (car i2) d d k) tail))))
           nil)))))
+
+;; Demote `(ldrsw-x|ldursw-x|ldrsw-rx d ...)` before `(rev32 d d)` to `ldr-w|ldur-w|ldr-rw` (rev32 overwrites hi32).
+(def- xa-be-a64-peep-demote-ldrsw-rev32 (ins ins1)
+  (let ((op (car ins)))
+    (if (and (or (eq op 'ldrsw-x) (eq op 'ldursw-x) (eq op 'ldrsw-rx)) (pairp ins1) (eq (car ins1) 'rev32)
+             (equal (nth 1 ins1) (nth 1 ins)) (equal (nth 2 ins1) (nth 1 ins)))
+      (cons (cond ((eq op 'ldrsw-x) 'ldr-w) ((eq op 'ldursw-x) 'ldur-w) (t 'ldr-rw)) (cdr ins)) nil)))
 ;; Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 ;; frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 (def- xa-be-a64-peep-post-loop-ex (xs ref-m flag-m back-m x16-ok-p copy-m acc chg)
@@ -484,6 +491,8 @@
            ref-m flag-m back-m x16-ok-p copy-m acc t))
         ((and (eq op 'b) (xa-be-a64-peep-leading-lbl-p rest (cadr ins)))
          (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m acc t))
+        ((xa-be-a64-peep-demote-ldrsw-rev32 ins ins1)
+         (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p (xa-be-a64-peep-post-cp-step ins copy-m) (cons (xa-be-a64-peep-demote-ldrsw-rev32 ins ins1) acc) t))
         ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz))
          (let* ((tgt (xa-be-a64-peep-br-tgt ins))
                 (sel (if (null ref-m) nil (xa-be-a64-peep-fold-select-ex ins rest tgt ref-m back-m flag-m x16-ok-p)))

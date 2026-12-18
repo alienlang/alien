@@ -1494,12 +1494,12 @@
         (t nil)))
 
 ;; Representation tags are final and agree with the parameter carriers: `val` for `tagged-*`/`raw-i32`/`raw-u32`,
-;; `i64` for `raw-u64-mod`/`raw-bool`/`raw-ptr56`/`raw-i32-u`/`raw-u32-u`/`raw-i64-61`, `f64` for `raw-f64`.
+;; `i64` for `raw-u64-mod`/`raw-bool`/`raw-ptr56`/`raw-i32-u`/`raw-u32-u`/`raw-i64-61`/`raw-60u`, `f64` for `raw-f64`.
 (def- xa-be-leaf-ub-tags-ok-p (ref ps)
   (cond ((null ps) t)
     ((let ((tg (get (get ref "tags") (car (car ps)))) (ty (str (xa-air-v-param-type (car ps)))))
        (cond ((xa-set-has tg " tagged-61-signed tagged-60-unsigned tagged-56-ptr raw-i32 raw-u32 ") (equal ty "val"))
-             ((xa-set-has tg " raw-u64-mod raw-bool raw-ptr56 raw-i32-u raw-u32-u raw-i64-61 ") (equal ty "i64"))
+             ((xa-set-has tg " raw-u64-mod raw-bool raw-ptr56 raw-i32-u raw-u32-u raw-i64-61 raw-60u ") (equal ty "i64"))
              ((equal tg "raw-f64") (equal ty "f64")) (t nil)))
      (xa-be-leaf-ub-tags-ok-p ref (cdr ps)))
     (t nil)))
@@ -2598,15 +2598,15 @@
 ;; True when every representation tag in `tags` is supported by the tag-aware freestanding trampolines.
 (def xa-be-leaf-fs-tags-p (tags)
   (cond ((null tags) t)
-        ((let ((tg (car tags))) (xa-set-has tg " tagged-61-signed raw-i64-61 tagged-60-unsigned raw-i32 raw-i32-u raw-u32 raw-u32-u raw-f64 "))
+        ((let ((tg (car tags))) (xa-set-has tg " tagged-61-signed raw-i64-61 tagged-60-unsigned raw-60u raw-i32 raw-i32-u raw-u32 raw-u32-u raw-f64 "))
          (xa-be-leaf-fs-tags-p (cdr tags)))
         (t nil)))
 
 ;; Entry-packing view of C parameters under representation tags: `raw-u64-mod` -> "leaf-raw64" (no check, raw
 ;; register), `raw-bool` -> "leaf-rawbool" (`zext(low8 != 0)`), `tagged-56-ptr` -> "leaf-ptr56" (`x >> 56 == 0`, `shl 3`),
 ;; `raw-ptr56` -> "leaf-rawptr56" (`x >> 56 == 0`, raw register), `raw-i32-u` -> "leaf-rawi32" (`sext32`),
-;; `raw-u32-u` -> "leaf-rawu32" (`zext32`), `raw-i64-61` -> "leaf-rawi64-61" (61-bit signed check, raw register);
-;; every other parameter keeps its C type.
+;; `raw-u32-u` -> "leaf-rawu32" (`zext32`), `raw-i64-61` -> "leaf-rawi64-61" (61-bit signed check, raw register),
+;; `raw-60u` -> "leaf-raw60u" (60-bit unsigned check, raw register); every other parameter keeps its C type.
 (def xa-be-leaf-entry-params (params tags) (xa-be-leaf-entry-params-acc params tags nil))
 (def- xa-be-leaf-entry-params-acc (params tags acc)
   (if (null params) (reverse acc)
@@ -2617,7 +2617,9 @@
                     ((equal tg "raw-ptr56") (cons nm "leaf-rawptr56"))
                     ((equal tg "raw-i32-u") (cons nm "leaf-rawi32"))
                     ((equal tg "raw-u32-u") (cons nm "leaf-rawu32"))
-                    ((equal tg "raw-i64-61") (cons nm "leaf-rawi64-61")) (t (car params)))
+                    ((equal tg "raw-i64-61") (cons nm "leaf-rawi64-61"))
+                    ((equal tg "raw-60u") (cons nm "leaf-raw60u"))
+                    (t (car params)))
               acc)))))
 
 ;; True when entry-packed parameter type fty holds a tagged fixnum after packing.

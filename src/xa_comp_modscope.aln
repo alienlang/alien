@@ -995,7 +995,7 @@
   (cond
     ((null ps) nil)
     ((let ((fty (xa-be-x64-param-fty (car ps))))
-       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-rawi64-61"))) t)
+       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-rawi64-61") (equal fty "leaf-raw60u"))) t)
     (t (xa-obj-fs-x64-has-chk64-p (cdr ps)))))
 
 ;; Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
