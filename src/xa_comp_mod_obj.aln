@@ -140,8 +140,8 @@
 (def- xa-obj-otel-roots (cmod lib-p)
   (if (xa-cmod-otel-p cmod)
     (if lib-p
-      '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r")
-      '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r"))
+      '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind")
+      '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind"))
     nil))
 
 (def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
@@ -1199,7 +1199,7 @@
                        (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                            (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))) cmod2))
              (exp-ir (car exp-pr)) (cmod2 (cdr exp-pr)) (u-irs (xa-obj-align-uirs-if lib-p cmod0 lmod1 u-irs nil))
-         (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
+         (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
          (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
@@ -1481,8 +1481,8 @@
                      nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil tgt-desc minos) rt-data-pal)))
-         (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms tgt-desc minos) rt-data-pal))
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil tgt-desc1 minos) rt-data-pal)))
+         (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms tgt-desc1 minos) rt-data-pal))
          (rt-raw (if uses-jit-p
                    rt-raw0
                    (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil)))
