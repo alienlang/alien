@@ -1,0 +1,92 @@
+;;; ./ext/ml/embed/embed_img.aln
+;;; Pure-.aln JPEG & WebP Decode + Resize Pipeline (zero Python, zero PIL GIL).
+;;; Built directly on Alien stdlib lib/jpeg.aln, lib/jpeg_thumb.aln, lib/webp.aln, lib/image_ops.aln.
+
+(module embed_img
+  (export DecodedRgb make-decodedrgb decodedrgb-w decodedrgb-h decodedrgb-rgb
+          decode-image-rgb decode-image-rgb-resized decode-image-batch-resized)
+  (import result :as res)
+  (import image :as img)
+  (import image_ops :as iops)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import webp :as wp)
+  (import image_codec :as codec)
+
+  (struct DecodedRgb
+    (w i64)
+    (h i64)
+    (rgb u8-vec))
+
+  (def- default-img-limits () -> img/ImageLimits
+    (img/image-limits-i64 4096 4096 16777216 67108864))
+
+  (def- is-jpeg? ((data str)) -> bool
+    (and (fx>= (len data) 3) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
+
+  (def- is-webp? ((data str)) -> bool
+    (and (fx>= (len data) 12)
+         (fx= (byte data 0) 82) (fx= (byte data 1) 73)
+         (fx= (byte data 2) 70) (fx= (byte data 3) 70)
+         (fx= (byte data 8) 87) (fx= (byte data 9) 69)
+         (fx= (byte data 10) 66) (fx= (byte data 11) 80)))
+
+  ;; Decodes JPEG or static WebP bytes into 8-bit RGB img/Image (with EXIF orientation applied).
+  (def decode-image-rgb ((data str) (fast-scaled bool) (target-w i64) (target-h i64))
+    -> (res/Result img/Image str)
+    (let ((lim (default-img-limits)))
+      (cond
+        ((is-jpeg? data)
+         (if fast-scaled
+           (match (jpg/jpeg-probe-sof-layout data 4096 4096)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sof)
+              (let* ((sw (jpg/jpegsoflayout-w sof))
+                     (sh (jpg/jpegsoflayout-h sof))
+                     (scale (cond
+                              ((and (fx>= sw (fx* target-w 4)) (fx>= sh (fx* target-h 4))) 4)
+                              ((and (fx>= sw (fx* target-w 2)) (fx>= sh (fx* target-h 2))) 2)
+                              (t 1))))
+                (if (fx> scale 1)
+                  (match (jth/jpeg-decode-scaled data scale lim)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok im) (img/image-to-rgb im)))
+                  (match (jpg/jpeg-decode-image-opts data (jpg/jpeg-opts lim t))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok im) (img/image-to-rgb im)))))))
+           (match (jpg/jpeg-decode-image-opts data (jpg/jpeg-opts lim t))
+             ((res/Err e) (res/Err e))
+             ((res/Ok im) (img/image-to-rgb im)))))
+        ((is-webp? data)
+         (let ((clim (codec/codec-default-limits)))
+           (match (wp/webp-probe data clim)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (if (wp/webpprobe-has-anim pr)
+                (res/Err "embed_img: animated WebP rejected")
+                (match (wp/webp-decode-opts data clim)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok im) (img/image-to-rgb im))))))))
+        (t (res/Err "embed_img: unsupported image format (expected JPEG or WebP)")))))
+
+  ;; Decodes JPEG/WebP and resizes to exact (target-w x target-h) packed RGB u8-vec.
+  (def decode-image-rgb-resized ((data str) (target-w i64) (target-h i64) (fast-scaled bool))
+    -> (res/Result DecodedRgb str)
+    (match (decode-image-rgb data fast-scaled target-w target-h)
+      ((res/Err e) (res/Err e))
+      ((res/Ok im)
+       (let ((w (img/image-width im))
+             (h (img/image-height im)))
+         (if (and (fx= w target-w) (fx= h target-h))
+           (res/Ok (make-decodedrgb target-w target-h (img/image-bytes im)))
+           (let ((res-tup (iops/resize-bilinear-pixels
+                            w h 3 8 (img/image-bytes im) (img/image-chunks im)
+                            (img/image-chunk-rows im) target-w target-h)))
+             (res/Ok (make-decodedrgb target-w target-h (at res-tup 0)))))))))
+
+  ;; Parallel multi-core batch JPEG/WebP decode + resize across ACR workers!
+  (def decode-image-batch-resized ((blobs (vec str)) (target-w i64) (target-h i64) (fast-scaled bool))
+    -> (vec (res/Result DecodedRgb str))
+    (pmap-vec (lambda ((b str)) -> (res/Result DecodedRgb str)
+                (decode-image-rgb-resized b target-w target-h fast-scaled))
+              blobs)))

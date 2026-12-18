@@ -1,0 +1,149 @@
+;;; ./ext/ml/embed/embed_ffi.aln
+;;; Typed in-process C-ABI FFI bindings to libalien_embed_cuda.so (zero Python, zero IPC).
+
+(module embed_ffi
+  (import result :as res)
+  (export AeSlot make-aeslot aeslot-id aeslot-gen
+          aeslot-tok-ptr aeslot-cu-ptr aeslot-pos-ptr aeslot-pos3d-ptr
+          aeslot-odim-ptr aeslot-rgb-ptr aeslot-img-ptr aeslot-out-ptr aeslot-st-ptr
+          ae-create-preset ae-load-safetensors ae-load-synthetic ae-warmup
+          ae-acquire-slot ae-abort-slot ae-submit-slot ae-query-slot ae-wait-slot
+          ae-release-slot ae-get-hbm-stats ae-destroy ae-pick-bucket
+          ae-write-bytes ae-read-bytes ae-write-i32-le ae-write-u32-le ae-write-u64-le
+          ae-read-u8 ae-alloc-buf ae-free-buf ae-getenv)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+  (extern-c c-pick-bucket "ae_pick_lm_bucket" ((n u32)) -> u32)
+  (extern-c c-create-preset "ae_ffi_create_preset"
+            ((profile u32) (prec u32) (max-tok u32) (max-seq u32)
+             (max-img u32) (flags u32) (out-eng c-ptr)) -> i32)
+  (extern-c c-load-st "ae_ffi_load_safetensors" ((eng c-ptr) (dir c-str)) -> i32)
+  (extern-c c-load-synth "ae_ffi_load_synthetic" ((eng c-ptr) (seed u64)) -> i32)
+  (extern-c c-warmup "ae_ffi_warmup" ((eng c-ptr)) -> i32)
+  (extern-c c-acquire "ae_ffi_acquire_slot" ((eng c-ptr) (sg c-ptr) (ptrs c-ptr)) -> i32)
+  (extern-c c-abort "ae_ffi_abort_slot" ((eng c-ptr) (sid u32) (gen u64)) -> i32)
+  (extern-c c-submit "ae_ffi_submit_slot"
+            ((eng c-ptr) (sid u32) (gen u64) (nseq u32) (ntok u32)
+             (nimg u32) (flags u32) (rgb-bytes u64)) -> i32)
+  (extern-c c-query "ae_ffi_query_slot" ((eng c-ptr) (sid u32) (gen u64) (st c-ptr)) -> i32)
+  (extern-c c-wait "ae_ffi_wait_slot" ((eng c-ptr) (sid u32) (gen u64) (st c-ptr)) -> i32)
+  (extern-c c-release "ae_ffi_release_slot" ((eng c-ptr) (sid u32) (gen u64)) -> i32)
+  (extern-c c-hbm "ae_ffi_get_hbm_stats" ((eng c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-destroy "ae_ffi_destroy" ((eng c-ptr)) -> void)
+
+  (struct AeSlot
+    (id i64)
+    (gen i64)
+    (tok-ptr i64)
+    (cu-ptr i64)
+    (pos-ptr i64)
+    (pos3d-ptr i64)
+    (odim-ptr i64)
+    (rgb-ptr i64)
+    (img-ptr i64)
+    (out-ptr i64)
+    (st-ptr i64))
+
+  (def ae-pick-bucket ((n i64)) -> i64 !ffi (c-pick-bucket n))
+  (def ae-getenv ((k str) (dflt str)) -> str !ffi
+    (let ((p (c-getenv k)))
+      (if (fx= p 0) dflt
+        (let ((s (ffi-read-cstr p 4096)))
+          (if (null s) dflt s)))))
+  (def ae-alloc-buf ((n i64)) -> i64 !ffi (c-malloc n))
+  (def ae-free-buf ((p i64)) -> bool !ffi (progn (if (fx= p 0) nil (c-free p)) t))
+
+  (def ae-write-bytes ((dst i64) (off i64) (s str)) -> i64 !ffi
+    (let ((n (len s)))
+      (if (fx= n 0) 0 (ffi-write-bytes (fx+ dst off) n s))))
+
+  (def ae-read-bytes ((src i64) (off i64) (n i64)) -> str !ffi
+    (if (fx<= n 0) "" (ffi-read-str (fx+ src off) n)))
+
+  (def ae-read-u8 ((src i64) (off i64)) -> i64 !ffi
+    (ffi-read-u8 src off))
+
+  (def ae-write-i32-le ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (let ((s (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand v 4294967295)))))
+      (ffi-write-bytes (fx+ dst off) 4 s)))
+
+  (def ae-write-u32-le ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (ae-write-i32-le dst off v))
+
+  (def ae-write-u64-le ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (ffi-write-i64 dst off v))
+
+  (def ae-create-preset ((profile i64) (prec i64) (max-tok i64) (max-seq i64)
+                         (max-img i64) (flags i64)) -> (pair i64 i64) !ffi
+    (let ((cell (c-malloc 8)))
+      (if (fx= cell 0) (cons -3 0)
+        (let* ((rc (c-create-preset profile prec max-tok max-seq max-img flags cell))
+               (eng (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+          (c-free cell)
+          (cons rc eng)))))
+
+  (def ae-load-safetensors ((eng i64) (dir str)) -> i64 !ffi
+    (c-load-st eng dir))
+
+  (def ae-load-synthetic ((eng i64) (seed i64)) -> i64 !ffi
+    (c-load-synth eng seed))
+
+  (def ae-warmup ((eng i64)) -> i64 !ffi
+    (c-warmup eng))
+
+  (def ae-acquire-slot ((eng i64)) -> (res/Result AeSlot i64) !ffi
+    (let* ((sg (c-malloc 16))
+           (ptrs (c-malloc 72)))
+      (if (or (fx= sg 0) (fx= ptrs 0))
+        (progn (if (fx= sg 0) nil (c-free sg)) (if (fx= ptrs 0) nil (c-free ptrs)) (res/Err -3))
+        (let ((rc (c-acquire eng sg ptrs)))
+          (if (fx= rc 0)
+            (let ((sl (make-aeslot
+                        (ffi-read-i64 sg 0)
+                        (ffi-read-i64 sg 8)
+                        (ffi-read-i64 ptrs 0)
+                        (ffi-read-i64 ptrs 8)
+                        (ffi-read-i64 ptrs 16)
+                        (ffi-read-i64 ptrs 24)
+                        (ffi-read-i64 ptrs 32)
+                        (ffi-read-i64 ptrs 40)
+                        (ffi-read-i64 ptrs 48)
+                        (ffi-read-i64 ptrs 56)
+                        (ffi-read-i64 ptrs 64))))
+              (c-free sg) (c-free ptrs)
+              (res/Ok sl))
+            (progn (c-free sg) (c-free ptrs) (res/Err rc)))))))
+
+  (def ae-abort-slot ((eng i64) (sl AeSlot)) -> i64 !ffi
+    (c-abort eng (aeslot-id sl) (aeslot-gen sl)))
+
+  (def ae-submit-slot ((eng i64) (sl AeSlot) (nseq i64) (ntok i64)
+                       (nimg i64) (flags i64) (rgb-bytes i64)) -> i64 !ffi
+    (c-submit eng (aeslot-id sl) (aeslot-gen sl) nseq ntok nimg flags rgb-bytes))
+
+  (def ae-query-slot ((eng i64) (sl AeSlot)) -> i64 !ffi
+    (c-query eng (aeslot-id sl) (aeslot-gen sl) 0))
+
+  (def ae-wait-slot ((eng i64) (sl AeSlot)) -> i64 !ffi
+    (c-wait eng (aeslot-id sl) (aeslot-gen sl) 0))
+
+  (def ae-release-slot ((eng i64) (sl AeSlot)) -> i64 !ffi
+    (c-release eng (aeslot-id sl) (aeslot-gen sl)))
+
+  (def ae-get-hbm-stats ((eng i64)) -> (vec i64) !ffi
+    (let ((buf (c-malloc 80)))
+      (if (fx= buf 0) (vec)
+        (let* ((rc (c-hbm eng buf))
+               (v (if (fx= rc 0)
+                    (vec (ffi-read-i64 buf 0) (ffi-read-i64 buf 8) (ffi-read-i64 buf 16)
+                         (ffi-read-i64 buf 24) (ffi-read-i64 buf 32) (ffi-read-i64 buf 40)
+                         (ffi-read-i64 buf 48) (ffi-read-i64 buf 56) (ffi-read-i64 buf 64)
+                         (ffi-read-i64 buf 72))
+                    (vec))))
+          (c-free buf)
+          v))))
+
+  (def ae-destroy ((eng i64)) -> bool !ffi
+    (progn (if (fx= eng 0) nil (c-destroy eng)) t)))

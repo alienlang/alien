@@ -1,0 +1,542 @@
+;;; ./ext/ml/embed/embed_serve.aln
+;;; AlienEmbed: Phase-2 Pipelined Pure-Alien (--acr) Zero-KV Embedding Server & Engine
+;;; - Zero-repack packed LE u32 chunked parallel BPE tokenization
+;;; - True CPU-tokenize/pack || GPU 3-slot ping-pong overlap in BOTH offline & online HTTP modes!
+
+(module main
+  (import result :as res)
+  (import str :as s)
+  (import sjson :as j)
+  (import base64 :as b64)
+  (import acr_http :as http)
+  (import ml.bin_codec :as bc)
+  (import embed_ffi :as ffi)
+  (import embed_tok :as etok)
+  (import embed_packer :as pk)
+
+  (def- env-str ((k str) (dflt str)) -> str !ffi (ffi/ae-getenv k dflt))
+  (def- env-int ((k str) (dflt i64)) -> i64 !ffi
+    (let ((v (ffi/ae-getenv k "")))
+      (if (fx= (len v) 0) dflt
+        (let ((p (s/parse-int-strict v))) (if (null p) dflt p)))))
+
+  (def- build-pos-ramp ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (build-pos-ramp (fx+ i 1) n (strbuf-push-u32! sb i))))
+
+  ;; Split packed LE u32 token byte strings into token-budget / seq-budget batches (rejecting oversized singletons!).
+  (def- split-str-batches ((seqs (vec str)) (i i64) (n i64)
+                           (max-toks i64) (max-seqs i64)
+                           (cur (list str)) (cur-t i64) (cur-b i64)
+                           (acc (list (vec str)))) -> (list (vec str))
+    (if (fx>= i n)
+      (reverse (if (null cur) acc (cons (apply vec (reverse cur)) acc)))
+      (let* ((v (at seqs i))
+             (l (fxshr (len v) 2)))
+        (cond
+          ((fx> l max-toks)
+           (error (cat "single sequence exceeds max_tokens: " (str l))))
+          ((and (fx> cur-b 0) (or (fx> (fx+ cur-t l) max-toks) (fx>= cur-b max-seqs)))
+           (split-str-batches seqs i n max-toks max-seqs nil 0 0
+                              (cons (apply vec (reverse cur)) acc)))
+          (t
+           (split-str-batches seqs (fx+ i 1) n max-toks max-seqs
+                              (cons v cur) (fx+ cur-t l) (fx+ cur-b 1) acc))))))
+
+  (def- sum-str-toks ((vs (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (sum-str-toks vs (fx+ i 1) n (fx+ acc (fxshr (len (at vs i)) 2)))))
+
+  (def- filter-nonempty ((ls (list str)) (acc (list str))) -> (vec str)
+    (if (null ls) (apply vec (reverse acc))
+      (let ((x (car ls)))
+        (filter-nonempty (cdr ls) (if (fx> (len x) 0) (cons x acc) acc)))))
+
+  (def- stage-and-submit-text ((eng i64) (sl ffi/AeSlot) (pb pk/PackedBatch)) -> i64 !ffi
+    (let* ((_w0 (ffi/ae-write-bytes (ffi/aeslot-tok-ptr sl) 0 (pk/packedbatch-tok-bytes pb)))
+           (_w1 (ffi/ae-write-bytes (ffi/aeslot-cu-ptr sl) 0 (pk/packedbatch-cu-bytes pb)))
+           (_w2 (ffi/ae-write-bytes (ffi/aeslot-pos-ptr sl) 0 (pk/packedbatch-pos-bytes pb)))
+           (_w3 (ffi/ae-write-bytes (ffi/aeslot-odim-ptr sl) 0 (pk/packedbatch-odim-bytes pb))))
+      (ffi/ae-submit-slot eng sl (pk/packedbatch-b pb) (pk/packedbatch-total-toks pb) 0 0 0)))
+
+  (def- drain-inflight ((eng i64) (inflight (list (pair ffi/AeSlot i64))) (dim i64)) -> i64 !ffi
+    (if (null inflight) 0
+      (let* ((head (car inflight))
+             (sl (car head))
+             (cnt (cdr head))
+             (wrc (ffi/ae-wait-slot eng sl)))
+        (if (not (fx= wrc 0))
+          (error (cat "ae-wait-slot failed rc=" (str wrc)))
+          (let* ((_raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                 (rrc (ffi/ae-release-slot eng sl)))
+            (if (not (fx= rrc 0))
+              (error (cat "ae-release-slot failed rc=" (str rrc)))
+              (drain-inflight eng (cdr inflight) dim)))))))
+
+  ;; Slice vector of strings [start, end)
+  (def- slice-str-vec ((v (vec str)) (i i64) (end i64) (acc (list str))) -> (vec str)
+    (if (fx>= i end) (apply vec (reverse acc))
+      (slice-str-vec v (fx+ i 1) end (cons (at v i) acc))))
+
+  ;; Submit a list of packed batches onto the 3-slot pipeline without stalling when a slot is free!
+  (def- submit-batches-3slot ((eng i64) (batches (list (vec str))) (dim i64) (ramp str)
+                              (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (if (null batches) inflight
+      (match (ffi/ae-acquire-slot eng)
+        ((res/Ok sl)
+         (let* ((pb (pk/pack-packed-str-batch-sorted (car batches) dim ramp))
+                (rc (stage-and-submit-text eng sl pb)))
+           (if (fx= rc 0)
+             (submit-batches-3slot eng (cdr batches) dim ramp
+                                   (cons (cons sl (pk/packedbatch-b pb)) inflight))
+             (progn (ffi/ae-abort-slot eng sl) (error (cat "submit rc=" (str rc)))))))
+        ((res/Err arc)
+         (if (or (not (fx= arc -6)) (null inflight))
+           (error (cat "ae-acquire-slot failed rc=" (str arc)))
+           ;; Retire oldest in-flight slot FIFO to free a slot!
+           (let* ((rev (reverse inflight))
+                  (oldest (car rev))
+                  (sl (car oldest))
+                  (cnt (cdr oldest))
+                  (wrc (ffi/ae-wait-slot eng sl)))
+             (if (not (fx= wrc 0))
+               (error (cat "ae-wait-slot failed rc=" (str wrc)))
+               (let* ((_raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                      (_r (ffi/ae-release-slot eng sl)))
+                 (submit-batches-3slot eng batches dim ramp (reverse (cdr rev)))))))))))
+
+  ;; TRUE PIPELINED CPU-TOKENIZE || GPU-COMPUTE LOOP:
+  ;; While GPU executes chunk k asynchronously in slots 0..2, CPU tokenizes chunk k+1 across 16 cores!
+  (def- pipeline-text-chunks ((eng i64) (tok etok/QwenTok) (texts (vec str))
+                              (pos i64) (n i64) (chunk-docs i64)
+                              (max-toks i64) (max-seqs i64) (dim i64) (ramp str)
+                              (inflight (list (pair ffi/AeSlot i64))) (acc-toks i64))
+    -> (pair (list (pair ffi/AeSlot i64)) i64) !ffi
+    (if (fx>= pos n) (cons inflight acc-toks)
+      (let* ((end0 (fx+ pos chunk-docs))
+             (end (if (fx> end0 n) n end0))
+             (sub-txts (slice-str-vec texts pos end nil))
+             (seqs (etok/qwen-tok-encode-batch-packed tok sub-txts 8192))
+             (ntok (sum-str-toks seqs 0 (len seqs) 0))
+             (batches (split-str-batches seqs 0 (len seqs) max-toks max-seqs nil 0 0 nil))
+             (inf2 (submit-batches-3slot eng batches dim ramp inflight)))
+        (pipeline-text-chunks eng tok texts end n chunk-docs max-toks max-seqs dim ramp
+                              inf2 (fx+ acc-toks ntok)))))
+
+  ;; Measure pure CPU tokenization vs fully overlapped E2E (pipelined across all iterations!)
+  (def- bench-text-iters ((eng i64) (tok etok/QwenTok) (texts (vec str))
+                          (chunk-docs i64) (max-toks i64) (max-seqs i64) (dim i64) (ramp str)
+                          (iter i64) (iters i64) (inflight (list (pair ffi/AeSlot i64)))
+                          (tot-docs i64) (tot-tokens i64)) -> (vec i64) (!io !ffi)
+    (if (fx>= iter iters)
+      (let ((_d (drain-inflight eng (reverse inflight) dim)))
+        (vec tot-docs tot-tokens))
+      (let* ((pr (pipeline-text-chunks eng tok texts 0 (len texts) chunk-docs
+                                       max-toks max-seqs dim ramp inflight 0)))
+        (bench-text-iters eng tok texts chunk-docs max-toks max-seqs dim ramp
+                          (fx+ iter 1) iters (car pr)
+                          (fx+ tot-docs (len texts)) (fx+ tot-tokens (cdr pr))))))
+
+  (def- run-bench-text () -> i64 (!io !fs-ro !ffi)
+    (let* ((mdir (env-str "AE_MODEL_DIR" "./models/qwen3-embed-0.6b"))
+           (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
+           (cfile (env-str "AE_CORPUS" "./bench/ml/embed/data/text_200.txt"))
+           (prec (if (equal (env-str "AE_PREC" "bf16") "w8a8") 1 0))
+           (max-toks (env-int "AE_BATCH_TOKENS" 16384))
+           (max-seqs (env-int "AE_BATCH_SEQS" 256))
+           (chunk-docs (env-int "AE_CHUNK_DOCS" 128))
+           (iters (env-int "AE_ITERS" 5))
+           (dim 1024)
+           (ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
+      (match (etok/qwen-tok-load tfile 151643)
+        ((res/Err e) (progn (print (cat "TOK_LOAD_ERR: " e)) 1))
+        ((res/Ok tok)
+         (let* ((texts (filter-nonempty (s/split-lines (read-file cfile)) nil))
+                (cr (ffi/ae-create-preset 1 prec max-toks max-seqs 0 0)))
+           (if (not (fx= (car cr) 0))
+             (progn (print (cat "CREATE_ERR: " (str (car cr)))) 1)
+             (let* ((eng (cdr cr))
+                    (rc1 (ffi/ae-load-safetensors eng mdir))
+                    (rc2 (if (fx= rc1 0) (ffi/ae-warmup eng) rc1)))
+               (if (not (fx= rc2 0))
+                 (progn (ffi/ae-destroy eng) (print (cat "INIT_ERR: " (str rc2))) 1)
+                 (let* (;; Warmup 1 full pass
+                        (_w (bench-text-iters eng tok texts chunk-docs max-toks max-seqs dim ramp 0 1 nil 0 0))
+                        ;; Timed pipelined passes (overlaps CPU tokenize + pack + H2D + Compute + D2H!)
+                        (t0 (sys-time-ns))
+                        (rstats (bench-text-iters eng tok texts chunk-docs max-toks max-seqs dim ramp 0 iters nil 0 0))
+                        (t1 (sys-time-ns))
+                        (e2e-ns (fx- t1 t0))
+                        (docs (at rstats 0))
+                        (toks (at rstats 1))
+                        ;; Also measure standalone CPU tokenization time for 1 pass (for profiling telemetry)
+                        (tt0 (sys-time-ns))
+                        (_t1 (etok/qwen-tok-encode-batch-packed tok texts 8192))
+                        (tt1 (sys-time-ns))
+                        (tok-1pass-ns (fx- tt1 tt0))
+                        (hbm (ffi/ae-get-hbm-stats eng))
+                        (hbm-b (at hbm 7))
+                        (kv-b (at hbm 6)))
+                   (print (cat "{\"engine\":\"alien-embed\",\"mode\":\"bench-text\",\"prec\":\""
+                               (env-str "AE_PREC" "bf16")
+                               "\",\"docs\":" (str docs)
+                               ",\"tokens\":" (str toks)
+                               ",\"e2e_ns\":" (str e2e-ns)
+                               ",\"tok_1pass_ns\":" (str tok-1pass-ns)
+                               ",\"iters\":" (str iters)
+                               ",\"hbm_bytes\":" (str hbm-b)
+                               ",\"kv_cache_bytes\":" (str kv-b) "}"))
+                   (ffi/ae-destroy eng)
+                   0)))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Online ACR Multi-Listener HTTP/1.1 + Binary AE01 Server
+  ;; Decoupled 2-actor 3-slot ping-pong pipeline (Submitter || Completer)!
+  ;; -------------------------------------------------------------------------
+  (def- format-f32-json-array ((raw str) (off i64) (i i64) (dim i64) (sb !strbuf)) -> str
+    (if (fx>= i dim) (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((u (bytes-u32-at raw (fx+ off (fxshl i 2))))
+             (fv (bc/bits-to-f32 u)))
+        (format-f32-json-array raw off (fx+ i 1) dim
+          (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb) (str fv))))))
+
+  (def- format-oai-items ((raw str) (i i64) (cnt i64) (dim i64) (use-b64 bool) (sb !strbuf)) -> str
+    (if (fx>= i cnt)
+      (strbuf-to-str (strbuf-push-str! sb "]}"))
+      (let* ((item-off (fx* i (fx* dim 4)))
+             (emb-json (if use-b64
+                         (cat "\"" (b64/base64-encode (sub raw item-off (fx+ item-off (fx* dim 4)))) "\"")
+                         (format-f32-json-array raw item-off 0 dim (strbuf-push-byte! (strbuf-new (fx* dim 12)) 91)))))
+        (format-oai-items raw (fx+ i 1) cnt dim use-b64
+          (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb)
+                            (cat "{\"object\":\"embedding\",\"index\":" (str i) ",\"embedding\":" emb-json "}"))))))
+
+  ;; Strictly bounded drain with unique request ID `rid` (prevents stale keep-alive reply cross-contamination!).
+  ;; Queue entry shape: (list reply-pid rid seqs-vec)
+  (def- drain-mail-items ((max-toks i64) (max-seqs i64) (cur-t i64) (cur-b i64)
+                          (wait-ms i64) (acc (list any))) -> (pair (list any) any) !actors
+    (if (or (fx>= cur-b max-seqs) (fx>= cur-t max-toks))
+      (cons (reverse acc) nil)
+      (recv-match
+        ((list k reply-pid rid seqs-vec) :when (eq k 'item)
+         (let ((nt (sum-str-toks seqs-vec 0 (len seqs-vec) 0))
+               (nb (len seqs-vec)))
+           (if (or (fx> (fx+ cur-b nb) max-seqs) (fx> (fx+ cur-t nt) max-toks))
+             (cons (reverse acc) (list reply-pid rid seqs-vec))
+             (drain-mail-items max-toks max-seqs (fx+ cur-t nt) (fx+ cur-b nb)
+                               wait-ms (cons (list reply-pid rid seqs-vec) acc)))))
+        ((:after wait-ms)
+         (if (fx> wait-ms 0)
+           (drain-mail-items max-toks max-seqs cur-t cur-b 0 acc)
+           (cons (reverse acc) nil))))))
+
+  (def- append-strvec-rev ((v (vec str)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) acc
+      (append-strvec-rev v (fx+ i 1) n (cons (at v i) acc))))
+
+  (def- flatten-reqs ((reqs (list any)) (acc (list str))) -> (vec str)
+    (if (null reqs) (apply vec (reverse acc))
+      (let* ((sv (car (cdr (cdr (car reqs)))))
+             (n (len sv)))
+        (flatten-reqs (cdr reqs) (append-strvec-rev sv 0 n acc)))))
+
+  (def- build-inv-order ((order (vec i64)) (i i64) (n i64) (inv !i64-vec)) -> i64-vec
+    (if (fx>= i n) inv
+      (build-inv-order order (fx+ i 1) n (i64-vec-set inv (at order i) i))))
+
+  (def- gather-req-bytes ((raw str) (inv i64-vec) (start i64) (i i64) (cnt i64) (row-bytes i64)
+                          (sb !strbuf)) -> str
+    (if (fx>= i cnt) (strbuf-to-str sb)
+      (let* ((packed-idx (i64-vec-ref inv (fx+ start i)))
+             (off (fx* packed-idx row-bytes)))
+        (gather-req-bytes raw inv start (fx+ i 1) cnt row-bytes
+                          (strbuf-push-str! sb (sub raw off (fx+ off row-bytes)))))))
+
+  (def- dispatch-replies ((reqs (list any)) (raw str) (inv i64-vec) (off i64) (row-bytes i64)) -> bool !actors
+    (if (null reqs) t
+      (let* ((req (car reqs))
+             (rpid (car req))
+             (rid (car (cdr req)))
+             (sv (car (cdr (cdr req))))
+             (cnt (len sv))
+             (slice (gather-req-bytes raw inv off 0 cnt row-bytes (strbuf-new (fx* cnt row-bytes)))))
+        (send rpid (list 'emb-ok rid slice))
+        (dispatch-replies (cdr reqs) raw inv (fx+ off cnt) row-bytes))))
+
+  (def- dispatch-errors ((reqs (list any)) (rc i64)) -> bool !actors
+    (if (null reqs) t
+      (let* ((req (car reqs))
+             (rpid (car req))
+             (rid (car (cdr req))))
+        (send rpid (list 'emb-err rid rc))
+        (dispatch-errors (cdr reqs) rc))))
+
+  ;; Non-blocking poll on ev_d2h_done so ACR OS worker threads NEVER block in CUDA!
+  (def- wait-slot-nonblock ((eng i64) (sl ffi/AeSlot)) -> i64 (!actors !ffi)
+    (let ((rc (ffi/ae-query-slot eng sl)))
+      (if (fx= rc -5) ;; AE_ERR_NOT_READY
+        (recv-match ((:after 1) (wait-slot-nonblock eng sl)))
+        rc)))
+
+  ;; Completer Actor: supports clean ordered shutdown (drains all queued completions before exiting!).
+  (def- gpu-completer-loop ((eng i64) (dim i64)) -> i64 (!actors !ffi)
+    (recv-match
+      ((list k sl cnt reqs inv sub-pid) :when (eq k 'complete)
+       (let ((wrc (wait-slot-nonblock eng sl)))
+         (if (fx= wrc 0)
+           (let* ((raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                  (rrc (ffi/ae-release-slot eng sl)))
+             (if (fx= rrc 0) (send sub-pid (list 'slot-freed 1)) nil)
+             (dispatch-replies reqs raw inv 0 (fx* dim 4))
+             (gpu-completer-loop eng dim))
+           (progn
+             (dispatch-errors reqs wrc)
+             (gpu-completer-loop eng dim)))))
+      ((list k ack-pid) :when (eq k 'shutdown)
+       (progn (send ack-pid (list 'shutdown-ack 1)) 0))))
+
+  (def- drain-freed ((inflight i64)) -> i64 !actors
+    (recv-match
+      ((list k _) :when (eq k 'slot-freed)
+       (drain-freed (if (fx> inflight 0) (fx- inflight 1) 0)))
+      ((:after 0) inflight)))
+
+  (def- acquire-wait-free ((eng i64) (inflight i64)) -> (res/Result (pair ffi/AeSlot i64) i64) (!actors !ffi)
+    (let ((inf1 (drain-freed inflight)))
+      (match (ffi/ae-acquire-slot eng)
+        ((res/Ok sl) (res/Ok (cons sl (fx+ inf1 1))))
+        ((res/Err rc)
+         (if (fx= rc -6)
+           (recv-match
+             ((list k _) :when (eq k 'slot-freed)
+              (acquire-wait-free eng (if (fx> inf1 0) (fx- inf1 1) 0)))
+             ((:after 1) (acquire-wait-free eng inf1)))
+           (res/Err rc))))))
+
+  (def- gpu-submitter-loop ((eng i64) (completer any) (dim i64) (max-toks i64) (max-seqs i64)
+                            (ramp str) (inflight i64) (pending any))
+    -> i64 (!io !actors !ffi)
+    (let* ((inf0 (drain-freed inflight))
+           (msg
+             (if (not (null pending))
+               (cons 'req pending)
+               (recv-match
+                 ((list k reply-pid rid seqs-vec) :when (eq k 'item) (cons 'req (list reply-pid rid seqs-vec)))
+                 ((list k _) :when (eq k 'slot-freed) (cons 'freed nil))
+                 ((list k ack-pid) :when (eq k 'shutdown) (cons 'stop ack-pid))))))
+      (cond
+        ((eq (car msg) 'stop)
+         (let ((ack-pid (cdr msg)) (me (self)))
+           (send completer (list 'shutdown me))
+           (recv-match ((list k _) :when (eq k 'shutdown-ack) 0))
+           (send ack-pid (list 'shutdown-ack 1))
+           0))
+        ((eq (car msg) 'freed)
+         (gpu-submitter-loop eng completer dim max-toks max-seqs ramp (if (fx> inf0 0) (fx- inf0 1) 0) nil))
+        (t
+         (let* ((first-req (cdr msg))
+                (inf1 (drain-freed inf0))
+                (coal-ms (if (fx> inf1 0) 2 0))
+                (sv0 (car (cdr (cdr first-req))))
+                (t0 (sum-str-toks sv0 0 (len sv0) 0))
+                (b0 (len sv0))
+                (dr (drain-mail-items max-toks max-seqs t0 b0 coal-ms (list first-req)))
+                (more (car dr))
+                (next-pending (cdr dr))
+                (all-seqs (flatten-reqs more nil))
+                (pb (pk/pack-packed-str-batch-sorted all-seqs dim ramp))
+                (cnt (pk/packedbatch-b pb)))
+           (match (acquire-wait-free eng inf1)
+             ((res/Err arc)
+              (progn
+                (dispatch-errors more arc)
+                (gpu-submitter-loop eng completer dim max-toks max-seqs ramp inf1 next-pending)))
+             ((res/Ok acq)
+              (let* ((sl (car acq))
+                     (inf2 (cdr acq))
+                     (rc (stage-and-submit-text eng sl pb)))
+                (if (fx= rc 0)
+                  (let ((inv (build-inv-order (pk/packedbatch-order pb) 0 cnt (i64-vec-make cnt 0))))
+                    (send completer (list 'complete sl cnt more inv (self)))
+                    (gpu-submitter-loop eng completer dim max-toks max-seqs ramp inf2 next-pending))
+                  (progn
+                    (ffi/ae-abort-slot eng sl)
+                    (dispatch-errors more rc)
+                    (gpu-submitter-loop eng completer dim max-toks max-seqs ramp (fx- inf2 1) next-pending)))))))))))
+
+  ;; Await reply matching exact `rid` (discarding any stale timed-out replies on keep-alive actor!).
+  (def- await-emb-reply ((rid i64) (deadline-ns i64)) -> (res/Result str i64) (!io !actors)
+    (let ((rem-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= rem-ms 0) (res/Err -504)
+        (recv-match
+          ((list k r raw) :when (and (eq k 'emb-ok) (fx= r rid)) (res/Ok raw))
+          ((list k r rc) :when (and (eq k 'emb-err) (fx= r rid)) (res/Err rc))
+          ((list k _ _) :when (or (eq k 'emb-ok) (eq k 'emb-err)) (await-emb-reply rid deadline-ns))
+          ((:after rem-ms) (res/Err -504))))))
+
+  ;; Strictly validate JSON input array contains only strings (zero silent coercion!).
+  (def- extract-json-inputs ((v any) (i i64) (n i64) (acc (list str))) -> (res/Result (vec str) str)
+    (if (fx>= i n) (res/Ok (apply vec (reverse acc)))
+      (let ((x (at v i)))
+        (if (stringp x)
+          (extract-json-inputs v (fx+ i 1) n (cons x acc))
+          (res/Err "input array must contain strings only")))))
+
+  (def- handle-oai-embeddings ((body str) (tok etok/QwenTok) (batcher any) (dim i64)
+                               (max-toks i64) (max-seqs i64)) -> http/HttpResp (!io !actors)
+    (let ((dec (j/decode body)))
+      (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+        (http/acr-http-json 400 (cat "{\"error\":\"invalid JSON\",\"len\":" (str (len body)) "}"))
+        (let* ((parsed (cdr dec))
+               (inp (get parsed "input"))
+               (enc-raw (get parsed "encoding_format"))
+               (enc-fmt
+                 (cond
+                   ((null enc-raw) "float")
+                   ((stringp enc-raw) enc-raw)
+                   (t "__bad__"))))
+          (if (not (or (equal enc-fmt "float") (equal enc-fmt "base64")))
+            (http/acr-http-json 400 "{\"error\":\"encoding_format must be float or base64\"}")
+            (let* ((use-b64 (equal enc-fmt "base64"))
+                   (t-res (cond
+                            ((stringp inp) (res/Ok (vec inp)))
+                            ((vecp inp) (extract-json-inputs inp 0 (len inp) nil))
+                            (t (res/Err "input must be string or string array")))))
+              (match t-res
+                ((res/Err e) (http/acr-http-json 400 (cat "{\"error\":\"" e "\"}")))
+                ((res/Ok texts)
+                 (if (or (fx= (len texts) 0) (fx> (len texts) max-seqs))
+                   (http/acr-http-json 400 "{\"error\":\"input count out of [1, max_seqs]\"}")
+                   (let* ((seqs (etok/qwen-tok-encode-vec-serial tok texts 8192))
+                          (ntoks (sum-str-toks seqs 0 (len seqs) 0)))
+                     (if (fx> ntoks max-toks)
+                       (http/acr-http-json 400 "{\"error\":\"request exceeds max_batch_tokens\"}")
+                       (let* ((me (self))
+                              (rid (sys-time-ns))
+                              (dl (fx+ rid 30000000000)))
+                         (send batcher (list 'item me rid seqs))
+                         (match (await-emb-reply rid dl)
+                           ((res/Ok raw)
+                            (if (not (fx= (len raw) (fx* (len texts) (fx* dim 4))))
+                              (http/acr-http-json 500 "{\"error\":\"embedding size mismatch\"}")
+                              (let ((resp (format-oai-items raw 0 (len texts) dim use-b64
+                                            (strbuf-push-str! (strbuf-new 256) "{\"object\":\"list\",\"data\":["))))
+                                (http/acr-http-json 200 resp))))
+                           ((res/Err rc)
+                            (if (fx= rc -504)
+                              (http/acr-http-json 504 "{\"error\":\"inference timeout\"}")
+                              (http/acr-http-json 500 (cat "{\"error\":\"engine fault\",\"code\":" (str rc) "}")))))))))))))))))
+
+  (def- parse-ae01-texts ((body str) (cnt i64) (pay-off i64) (pay-len i64) (i i64) (acc (list str)))
+    -> (res/Result (vec str) str)
+    (if (fx>= i cnt) (res/Ok (apply vec (reverse acc)))
+      (let* ((doff (fx+ 16 (fx* i 24)))
+             (iflags (bytes-u32-at body doff))
+             (toff (bytes-u32-at body (fx+ doff 8)))
+             (tlen (bytes-u32-at body (fx+ doff 12))))
+        (if (or (not (fx= iflags 0)) (fx< toff 0) (fx<= tlen 0) (fx> (fx+ toff tlen) pay-len))
+          (res/Err "AE01 invalid item descriptor bounds")
+          (parse-ae01-texts body cnt pay-off pay-len (fx+ i 1)
+                            (cons (sub body (fx+ pay-off toff) (fx+ pay-off (fx+ toff tlen))) acc))))))
+
+  (def- handle-ae01-bin ((body str) (tok etok/QwenTok) (batcher any) (dim i64)
+                         (max-toks i64) (max-seqs i64)) -> http/HttpResp (!io !actors)
+    (let ((blen (len body)))
+      (if (or (fx< blen 16) (not (equal (sub body 0 4) "AE01")))
+        (http/acr-http-json 400 "{\"error\":\"invalid AE01 magic\"}")
+        (let* ((rflags (bytes-u32-at body 4))
+               (cnt (bytes-u32-at body 8))
+               (plen (bytes-u32-at body 12))
+               (pay-off (fx+ 16 (fx* cnt 24))))
+          (if (or (not (fx= rflags 0)) (fx<= cnt 0) (fx> cnt max-seqs) (not (fx= (fx+ pay-off plen) blen)))
+            (http/acr-http-json 400 "{\"error\":\"invalid AE01 header framing\"}")
+            (match (parse-ae01-texts body cnt pay-off plen 0 nil)
+              ((res/Err e) (http/acr-http-json 400 (cat "{\"error\":\"" e "\"}")))
+              ((res/Ok texts)
+               (let* ((seqs (etok/qwen-tok-encode-vec-serial tok texts 8192))
+                      (ntoks (sum-str-toks seqs 0 (len seqs) 0)))
+                 (if (fx> ntoks max-toks)
+                   (http/acr-http-json 400 "{\"error\":\"AE01 batch exceeds max_batch_tokens\"}")
+                   (let* ((me (self))
+                          (rid (sys-time-ns))
+                          (dl (fx+ rid 30000000000)))
+                     (send batcher (list 'item me rid seqs))
+                     (match (await-emb-reply rid dl)
+                       ((res/Ok raw)
+                        (if (not (fx= (len raw) (fx* cnt (fx* dim 4))))
+                          (http/acr-http-json 500 "{\"error\":\"embedding size mismatch\"}")
+                          (let* ((hdr (strbuf-to-str
+                                        (strbuf-push-u32!
+                                          (strbuf-push-u32!
+                                            (strbuf-push-u32!
+                                              (strbuf-push-str! (strbuf-new 16) "AE01") 0) cnt) dim))))
+                            (http/acr-http-response 200 (map "content-type" "application/x-alien-embed")
+                                                    (cat hdr raw)))))
+                       ((res/Err rc)
+                        (if (fx= rc -504)
+                          (http/acr-http-json 504 "{\"error\":\"inference timeout\"}")
+                          (http/acr-http-json 500 (cat "{\"error\":\"engine fault\",\"code\":" (str rc) "}")))))))))))))))
+
+  (def- route-req ((req http/HttpReq) (tok etok/QwenTok) (batcher any) (dim i64)
+                   (max-toks i64) (max-seqs i64) (hbm-str str)) -> http/HttpResp (!io !actors)
+    (let ((path (get req ':path))
+          (body (get req ':body)))
+      (cond
+        ((equal path "/health")
+         (http/acr-http-json 200 "{\"status\":\"ok\",\"kv_cache_bytes\":0}"))
+        ((equal path "/metrics")
+         (http/acr-http-json 200 (cat "{\"hbm_bytes\":" hbm-str ",\"kv_cache_bytes\":0}")))
+        ((equal path "/v1/embeddings")
+         (handle-oai-embeddings body tok batcher dim max-toks max-seqs))
+        ((equal path "/v1/embed/bin")
+         (handle-ae01-bin body tok batcher dim max-toks max-seqs))
+        (t (http/acr-http-json 404 "{\"error\":\"not found\"}")))))
+
+  (def- run-server () -> i64 (!io !fs-ro !actors !ffi)
+    (let* ((port (env-int "AE_PORT" 8081))
+           (acceptors (env-int "AE_ACCEPTORS" 4))
+           (mdir (env-str "AE_MODEL_DIR" "./models/qwen3-embed-0.6b"))
+           (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
+           (max-toks (env-int "AE_BATCH_TOKENS" 16384))
+           (max-seqs (env-int "AE_BATCH_SEQS" 256))
+           (dim 1024)
+           (ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
+      (match (etok/qwen-tok-load tfile 151643)
+        ((res/Err e) (progn (print (cat "TOK_ERR: " e)) 1))
+        ((res/Ok tok)
+         (let ((cr (ffi/ae-create-preset 1 0 max-toks max-seqs 0 0)))
+           (if (not (fx= (car cr) 0))
+             (progn (print (cat "CREATE_ERR: " (str (car cr)))) 1)
+             (let* ((eng (cdr cr))
+                    (rc1 (ffi/ae-load-safetensors eng mdir))
+                    (rc2 (if (fx= rc1 0) (ffi/ae-warmup eng) rc1)))
+               (if (not (fx= rc2 0))
+                 (progn (ffi/ae-destroy eng) (print (cat "WARMUP_ERR: " (str rc2))) 1)
+                 (let* ((hbm (ffi/ae-get-hbm-stats eng))
+                        (hbm-str (str (at hbm 7)))
+                        (completer (spawn (lambda () (gpu-completer-loop eng dim)) nil))
+                        (batcher (spawn (lambda () (gpu-submitter-loop eng completer dim max-toks max-seqs ramp 0 nil)) nil))
+                        (http-opts (map ':acceptors acceptors ':reuseport t ':accept-poll-ms 1
+                                        ':max-keep-alive-requests 100000 ':max-body-bytes 33554432))
+                        (srv (http/acr-http-start port
+                                (lambda ((req http/HttpReq)) -> http/HttpResp
+                                  (route-req req tok batcher dim max-toks max-seqs hbm-str))
+                                http-opts)))
+                   (print (cat "ALIEN_EMBED_SERVER_READY port=" (str port) " acceptors=" (str acceptors) " hbm_bytes=" hbm-str " kv_cache_bytes=0"))
+                   (recv-match (k :when (eq k 'stop-server) 0))
+                   (if-some (s srv) (http/acr-http-stop s) nil)
+                   ;; Ordered actor quiescence: drain & join submitter + completer BEFORE destroying GPU engine!
+                   (send batcher (list 'shutdown (self)))
+                   (recv-match ((list k _) :when (eq k 'shutdown-ack) 0))
+                   (ffi/ae-destroy eng)
+                   0)))))))))
+
+  (def main-entry () -> i64 (!io !fs-ro !actors !ffi)
+    (let ((mode (env-str "AE_MODE" "bench-text")))
+      (cond
+        ((equal mode "bench-text") (run-bench-text))
+        ((equal mode "serve") (run-server))
+        (t (progn (print (cat "Unknown AE_MODE: " mode)) 1)))))
+
+  (main-entry))

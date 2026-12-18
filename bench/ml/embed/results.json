@@ -1,0 +1,141 @@
+{
+  "benchmark": "alien-embed",
+  "hardware": "1x NVIDIA A100 80GB SXM4 (sm_80, CUDA 12.8)",
+  "precision": "bfloat16",
+  "baselines": {
+    "vllm": "0.35.0 (--runner pooling, BF16, max_num_batched_tokens=16384, max_num_seqs=256, prefix_caching=False)",
+    "pytorch": "2.14.0+cu130 (HuggingFace Transformers 5.25.1 SDPA BF16 and torch.compile)"
+  },
+  "certification": {
+    "ptx_sm80_spills": "0/32 kernels (0 bytes stack, 0 spill stores, 0 spill loads)",
+    "ptx_sm90a_spills": "0/32 kernels (compile-verified; 0 bytes stack, 0 spill stores, 0 spill loads)",
+    "compute_sanitizer_memcheck_errors": 0,
+    "tokenizer_exact_match": "1009/1009 (100.0%)",
+    "parity": {
+      "qwen3_embed_0_6b_min_cos_vs_fp32": 0.999445,
+      "qwen3_embed_0_6b_mean_cos_vs_fp32": 0.999887,
+      "qwen3_embed_0_6b_min_cos_vs_hf_bf16": 0.999787,
+      "qwen3_embed_0_6b_live_http_cos_vs_vllm": 0.999787,
+      "qwen3_embed_0_6b_graph_vs_eager_min_cos": 1.0,
+      "qwen3_embed_0_6b_neighbor_perturb_max_diff": 0.0,
+      "siglip2_so400m_384_min_cos_vs_fp32": 0.999952,
+      "siglip2_so400m_384_min_cos_vs_hf_bf16": 0.999957,
+      "qwen3_vl_8b_multimodal_min_cos_vs_hf_bf16": 0.999658,
+      "qwen3_vl_8b_multimodal_max_cos_vs_hf_bf16": 0.999750
+    }
+  },
+  "offline_workloads": [
+    {
+      "workload": "Text-200",
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 102400,
+      "alien_embed": {"qps": 891.8, "tok_per_sec": 178359, "gpu_hrs_per_1m": 0.311, "hbm_mb": 1593.7, "kv_cache_bytes": 0, "tok_ms_per_pass": 2.01},
+      "pytorch_compiled_sorted": {"qps": 630.1, "tok_per_sec": 126017, "gpu_hrs_per_1m": 0.441, "hbm_mb": 2855.6},
+      "vllm_0_35_tuned": {"qps": 428.0, "tok_per_sec": 85603, "gpu_hrs_per_1m": 0.649, "hbm_mb": 69086.0},
+      "pytorch_hf_padded64": {"qps": 386.9, "tok_per_sec": 77373, "gpu_hrs_per_1m": 0.718, "hbm_mb": 2873.8},
+      "speedup_vs_vllm": 2.08,
+      "speedup_vs_pytorch_compiled": 1.42
+    },
+    {
+      "workload": "Text-Mixed",
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 64343,
+      "alien_embed": {"qps": 1436.3, "tok_per_sec": 180496, "gpu_hrs_per_1m": 0.193, "hbm_mb": 1593.7, "kv_cache_bytes": 0, "tok_ms_per_pass": 1.39},
+      "pytorch_compiled_sorted": {"qps": 734.7, "tok_per_sec": 92325, "gpu_hrs_per_1m": 0.378, "hbm_mb": 5248.8},
+      "vllm_0_35_tuned": {"qps": 611.1, "tok_per_sec": 76796, "gpu_hrs_per_1m": 0.455, "hbm_mb": 69086.0},
+      "pytorch_hf_padded64": {"qps": 198.6, "tok_per_sec": 24959, "gpu_hrs_per_1m": 1.399, "hbm_mb": 5264.5},
+      "speedup_vs_vllm": 2.35,
+      "speedup_vs_pytorch_compiled": 1.96
+    },
+    {
+      "workload": "Text-450",
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 256,
+      "tokens_per_pass": 115200,
+      "alien_embed": {"qps": 381.3, "tok_per_sec": 171583, "gpu_hrs_per_1m": 0.728, "hbm_mb": 1593.7, "kv_cache_bytes": 0, "tok_ms_per_pass": 2.58},
+      "pytorch_compiled_sorted": {"qps": 267.3, "tok_per_sec": 120305, "gpu_hrs_per_1m": 1.039, "hbm_mb": 5248.8},
+      "vllm_0_35_tuned": {"qps": 211.0, "tok_per_sec": 94955, "gpu_hrs_per_1m": 1.316, "hbm_mb": 69086.0},
+      "pytorch_hf_padded64": {"qps": 174.6, "tok_per_sec": 78587, "gpu_hrs_per_1m": 1.591, "hbm_mb": 5264.5},
+      "speedup_vs_vllm": 1.81,
+      "speedup_vs_pytorch_compiled": 1.43
+    },
+    {
+      "workload": "Long-Stress",
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 128,
+      "tokens_per_pass": 161281,
+      "alien_embed": {"qps": 114.5, "tok_per_sec": 144233, "gpu_hrs_per_1m": 2.427, "hbm_mb": 1593.7, "kv_cache_bytes": 0, "tok_ms_per_pass": 2.59},
+      "vllm_0_35_tuned": {"qps": 75.2, "tok_per_sec": 94750, "gpu_hrs_per_1m": 3.694, "hbm_mb": 69086.0},
+      "pytorch_compiled_sorted": {"qps": 63.3, "tok_per_sec": 79816, "gpu_hrs_per_1m": 4.385, "hbm_mb": 5680.9},
+      "pytorch_hf_padded64": {"qps": 27.7, "tok_per_sec": 34885, "gpu_hrs_per_1m": 10.033, "hbm_mb": 5610.5},
+      "speedup_vs_vllm": 1.52,
+      "speedup_vs_pytorch_compiled": 1.81
+    },
+    {
+      "workload": "Vision-SigLIP2",
+      "model": "google/siglip2-so400m-patch14-384",
+      "images_per_pass": 64,
+      "format_mix": "70% JPEG + 30% WebP, full IDCT decode + resize to 384x384 + 27L ViT + MAP head",
+      "alien_embed": {"img_per_sec": 210.5, "gpu_hrs_per_1m": 1.319, "hbm_mb": 1893.6, "kv_cache_bytes": 0},
+      "pytorch_compiled_vit": {"img_per_sec": 98.4, "gpu_hrs_per_1m": 2.824, "hbm_mb": 1446.1},
+      "pytorch_hf_vit": {"img_per_sec": 94.7, "gpu_hrs_per_1m": 2.934, "hbm_mb": 1455.4},
+      "speedup_vs_pytorch_compiled": 2.14,
+      "speedup_vs_pytorch_hf": 2.22
+    },
+    {
+      "workload": "Multimodal-Qwen3-VL-8B",
+      "model": "Qwen/Qwen3-VL-8B-Instruct",
+      "items_per_pass": 64,
+      "format_mix": "576x576 JPEG/WebP (324 merged vision tokens) + variable 16-2048 text tokens",
+      "alien_embed": {"items_per_sec": 18.92, "gpu_hrs_per_1m": 14.68, "hbm_mb": 17143.8, "kv_cache_bytes": 0},
+      "vllm_0_35_tuned": {"items_per_sec": 15.94, "gpu_hrs_per_1m": 17.42, "hbm_mb": 69680.0},
+      "pytorch_hf_sorted16": {"items_per_sec": 9.99, "gpu_hrs_per_1m": 27.80, "hbm_mb": 24110.3},
+      "pytorch_hf_padded16": {"items_per_sec": 6.52, "gpu_hrs_per_1m": 42.62, "hbm_mb": 24110.3},
+      "speedup_vs_vllm": 1.19,
+      "speedup_vs_pytorch_hf_padded": 2.90
+    }
+  ],
+  "online_http_workloads": [
+    {
+      "workload": "Online-HTTP-Text-200-c64-JSON-Base64",
+      "endpoint": "POST /v1/embeddings",
+      "concurrency": 64,
+      "alien_embed": {"qps": 680.8, "p50_ms": 88.0, "p95_ms": 109.0, "p99_ms": 117.8, "hbm_mb": 2136.0, "kv_cache_bytes": 0, "errors": 0},
+      "vllm_serve_0_35": {"qps": 452.6, "p50_ms": 137.9, "p95_ms": 157.1, "p99_ms": 166.0, "hbm_mb": 69086.0, "errors": 0},
+      "speedup_qps": 1.50
+    },
+    {
+      "workload": "Online-HTTP-Text-Mixed-c64-JSON-Base64",
+      "endpoint": "POST /v1/embeddings",
+      "concurrency": 64,
+      "alien_embed": {"qps": 826.9, "p50_ms": 55.7, "p95_ms": 122.4, "p99_ms": 161.1, "hbm_mb": 2136.0, "kv_cache_bytes": 0, "errors": 0},
+      "vllm_serve_0_35": {"qps": 492.6, "p50_ms": 125.8, "p95_ms": 149.3, "p99_ms": 158.0, "hbm_mb": 69086.0, "errors": 0},
+      "speedup_qps": 1.68
+    },
+    {
+      "workload": "Online-HTTP-Text-200-c64-JSON-Float",
+      "endpoint": "POST /v1/embeddings",
+      "concurrency": 64,
+      "alien_embed": {"qps": 553.0, "p50_ms": 85.9, "hbm_mb": 2136.0, "kv_cache_bytes": 0, "errors": 0},
+      "vllm_serve_0_35": {"qps": 443.0, "p50_ms": 137.2, "hbm_mb": 69086.0, "errors": 0},
+      "speedup_qps": 1.25
+    },
+    {
+      "workload": "Online-HTTP-Text-200-c1-Interactive",
+      "endpoint": "POST /v1/embeddings",
+      "concurrency": 1,
+      "alien_embed": {"qps": 232.2, "p50_ms": 3.99, "p95_ms": 4.12, "p99_ms": 11.26, "hbm_mb": 2136.0, "kv_cache_bytes": 0, "errors": 0},
+      "vllm_serve_0_35": {"qps": 47.5, "p50_ms": 20.54, "p95_ms": 25.33, "p99_ms": 25.97, "hbm_mb": 69086.0, "errors": 0},
+      "speedup_qps": 4.89,
+      "p50_latency_reduction": 5.15
+    },
+    {
+      "workload": "Online-HTTP-Text-200-c64-AE01-Binary",
+      "endpoint": "POST /v1/embed/bin",
+      "concurrency": 64,
+      "alien_embed": {"qps": 691.9, "p50_ms": 87.2, "p95_ms": 99.4, "p99_ms": 104.6, "hbm_mb": 2136.0, "kv_cache_bytes": 0, "errors": 0}
+    }
+  ]
+}
