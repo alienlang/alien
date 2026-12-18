@@ -138,8 +138,7 @@
             (if (== sb 3)
               ($x9 (node (val->i64 (tc-load jit-chain)))
                 ($x15 (and (!= node 0) (!= node (load i64 tc 63408))) msg (call "rt_w2s_unwind_try_jit" msg))))
-            (call-void "rt_sb_unlock_locks" msg)
-            (call-void "rt_sb_longjmp" msg)
+            (call-void "rt_sb_unlock_locks" msg) (call-void "rt_sb_longjmp" msg)
             (ret))))
       ($x9 (act_catch ($x6 (tc-load base) 63392))
         (call-void "rt_w2s_jev_memo_end")
@@ -231,8 +230,7 @@
               (call-void "rt_write_cstr" 2 arg)
               (let ((s val (call "rt_b_format_sexp" arg))) (call-void "rt_write_cstr" 2 s)))
             (set! i (+ i 1))))
-        (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
-        (call-void "rt_print_backtrace")
+        (call-void "rt_write_cstr" 2 (data "rt_d_nl")) (call-void "rt_print_backtrace")
         (sys-void exit_group 1)
         (ret)))
     (routine "rt_sb_stack_err" nil -> nil
@@ -399,8 +397,7 @@
             (if (or (<= m 0) (u> m -4096)) (progn (call-void "rt_gc_oom") (ret)))
             (if (and (!= buf 0) (> cnt 0)) (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3)))
             (if (and (!= buf 0) (> cap 0)) (sys-void munmap buf (shl cap 3)))
-            (set! buf m)
-            (tc-store remset-buf m)
+            (set! buf m) (tc-store remset-buf m)
             (tc-store remset-cap ncap)))
         (storex i64 (i64->ptr buf) cnt 8 0 (or obj 1))
         (tc-store remset-count (+ cnt 1))))))
@@ -424,8 +421,7 @@
         (tc (tc-load base) d (+ ($x6 (+ tc 448) 0) 1))
         ($x11 (u> d 256)
           ($x45 (+ tc 448) 0 0)
-          (call-void "rt_w2s_jev_memo_end")
-          (call-void "rt_fatal_str" (data "rt_d_w2s_msg_depth"))
+          (call-void "rt_w2s_jev_memo_end") (call-void "rt_fatal_str" (data "rt_d_w2s_msg_depth"))
           (ret))
         ($x45 (+ tc 448) 0 d)))
     (routine "rt_w2s_jev_depth_dec" nil -> nil
@@ -526,8 +522,7 @@
               (call-void "rt_w2s_jev_memo_put" v dv)
               (let*
                 ((f0 val (load val (i64->ptr obj0) 8)) (f1 val (call "rt_w2s_jev_rec" f0 lo hi)))
-                (call-void "rt_rem_slot" (+ (- (val->i64 dv) 5) 8) (val->i64 f1))
-                (call-void "rt_w2s_jev_depth_dec")
+                (call-void "rt_rem_slot" (+ (- (val->i64 dv) 5) 8) (val->i64 f1)) (call-void "rt_w2s_jev_depth_dec")
                 (ret dv)))))
         (let*
           ((f0 val (load val (i64->ptr obj0) 8))
@@ -535,8 +530,7 @@
             (obj i64 (- (val->i64 v) 5)))
           ($x11
             (== (val->i64 f1) (val->i64 (load val (i64->ptr obj) 8)))
-            (call-void "rt_w2s_jev_memo_put" v v)
-            (call-void "rt_w2s_jev_depth_dec")
+            (call-void "rt_w2s_jev_memo_put" v v) (call-void "rt_w2s_jev_depth_dec")
             (ret v))
           ($x9
             (totb (shr (load i64 (i64->ptr obj) 0) 8))
@@ -546,8 +540,7 @@
               (memcpy (i64->ptr dst) (i64->ptr src) totb)
               (call-void "rt_rem_slot" (+ dst 8) (val->i64 f1))
               (let ((res val (i64->val (or dst 5))))
-                (call-void "rt_w2s_jev_memo_put" v res)
-                (call-void "rt_w2s_jev_depth_dec")
+                (call-void "rt_w2s_jev_memo_put" v res) (call-void "rt_w2s_jev_depth_dec")
                 (ret res)))))))))
 
 ;; Compact Wave 2 sandbox JEV routines (part 3).
@@ -564,12 +557,10 @@
             (let*
               ((dst i64 (call "rt_alloc" 24)) (dp ptr (i64->ptr dst)) (dv val (i64->val (or dst 5))))
               ($x3 dp 0 6312 8 (load i64 (i64->ptr obj0) 8))
-              (store val dp 16 (nil))
-              (call-void "rt_w2s_jev_memo_put" v dv)
+              (store val dp 16 (nil)) (call-void "rt_w2s_jev_memo_put" v dv)
               (let*
                 ((r0 val (load val (i64->ptr obj0) 16)) (r1 val (call "rt_w2s_jev_rec" r0 lo hi)))
-                (call-void "rt_rem_slot" (+ (- (val->i64 dv) 5) 16) (val->i64 r1))
-                (call-void "rt_w2s_jev_depth_dec")
+                (call-void "rt_rem_slot" (+ (- (val->i64 dv) 5) 16) (val->i64 r1)) (call-void "rt_w2s_jev_depth_dec")
                 (ret dv)))))
         (let*
           ((r0 val (load val (i64->ptr obj0) 16))
@@ -577,8 +568,7 @@
             (obj i64 (- (val->i64 v) 5)))
           ($x11
             (== (val->i64 r1) (val->i64 (load val (i64->ptr obj) 16)))
-            (call-void "rt_w2s_jev_memo_put" v v)
-            (call-void "rt_w2s_jev_depth_dec")
+            (call-void "rt_w2s_jev_memo_put" v v) (call-void "rt_w2s_jev_depth_dec")
             (ret v))
           (call-void "rt_w2s_jev_charge" 24)
           (let*
@@ -586,8 +576,7 @@
             ($x3 dp 0 6312 8 ($x6 src 8))
             (call-void "rt_rem_slot" (+ dst 16) (val->i64 r1))
             (let ((res val (i64->val (or dst 5))))
-              (call-void "rt_w2s_jev_memo_put" v res)
-              (call-void "rt_w2s_jev_depth_dec")
+              (call-void "rt_w2s_jev_memo_put" v res) (call-void "rt_w2s_jev_depth_dec")
               (ret res))))))
     (routine "rt_w2s_jev_hnode" ((v val) ($x7 lo hi))
       ->
@@ -678,8 +667,7 @@
       (val)
       (let ((p val v) (i i64 0))
         (while (< i clean_cnt)
-          (call-void "rt_w2s_jev_memo_put" p p)
-          (set! p (load val (i64->ptr (- (val->i64 p) 1)) 16))
+          (call-void "rt_w2s_jev_memo_put" p p) (set! p (load val (i64->ptr (- (val->i64 p) 1)) 16))
           (set! i (+ i 1))))
       (call-void "rt_w2s_jev_depth_dec")
       (ret v))))
@@ -696,8 +684,7 @@
           (call-void "rt_w2s_jev_charge" 24)
           (let*
             ((hd val (load val (i64->ptr (- (val->i64 p) 1)) 8)) (nc val (call "rt_b_cons" hd (nil))))
-            (call-void "rt_w2s_jev_memo_put" p nc)
-            (set! p (load val (i64->ptr (- (val->i64 p) 1)) 16))
+            (call-void "rt_w2s_jev_memo_put" p nc) (set! p (load val (i64->ptr (- (val->i64 p) 1)) 16))
             (if (== (val->i64 prev) 7)
               (set! head_res nc)
               (call-void "rt_rem_slot" (+ (- (val->i64 prev) 1) 16) (val->i64 nc)))
@@ -797,8 +784,7 @@
               ($x11 (<= nb 0) (call-void "rt_w2s_jev_memo_end") (call-void "rt_sandbox_mem_err"))
               ($x45 (+ tc 472) 0 nb))))
         ($x11 (== tg 4)
-          (call-void "rt_w2s_jev_memo_end")
-          (call-void "rt_fatal_str" (data "rt_d_w2s_msg_clo_jit"))
+          (call-void "rt_w2s_jev_memo_end") (call-void "rt_fatal_str" (data "rt_d_w2s_msg_clo_jit"))
           (ret (nil)))
         ($x8
           (obj (- w tg) in_jit (if (and (u>= obj lo) (u< obj hi)) 1 0))
@@ -961,8 +947,7 @@
       (val)
       ($x11 (== (tc-load sandbox) 2) (call-void "rt_fatal_str" (data "rt_d_w2s_msg_sb_jitcall")) (ret (nil)))
       (if (!= (and (val->i64 fn_name) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
-      (call-void "rt_w2s_check_no_nul" fn_name)
-      (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit"))
+      (call-void "rt_w2s_check_no_nul" fn_name) (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit"))
       (ret (nil)))
     (routine "rt_aot_jit_cli_exec" ((forms val) (fn_name i64) (args val))
       ->
@@ -1051,8 +1036,7 @@
               ($x13 init_fn
                 (progn
                   ($x45 (+ tc 400) 0 saved_chain)
-                  (call-void "rt_w2s_jit_release" jit_buf)
-                  (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom"))
+                  (call-void "rt_w2s_jit_release" jit_buf) (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom"))
                   (ret (nil))))
               ($x9
                 (saved_ct (tc-load catch-top) saved_224 ($x6 (+ tc 224) 0))
@@ -1062,8 +1046,7 @@
                       (set! rec (+ tc 66624))
                       ($x11 (u>= rec (+ tc 69632))
                         ($x45 (+ tc 400) 0 saved_chain)
-                        (call-void "rt_w2s_jit_release" jit_buf)
-                        (call-void "rt_err_catch_depth")
+                        (call-void "rt_w2s_jit_release" jit_buf) (call-void "rt_err_catch_depth")
                         (ret (nil))))
                     (let ((rp ptr (i64->ptr rec)))
                       ($x3 rp 0 saved_ct 8 (fp-get) 16 (ptr->i64 (alloca 8)) 24 (sym-addr "rt_bad_ret"))
@@ -1315,8 +1298,7 @@
               (sys-void munmap sb_stk 16777216)
               (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom"))
               (ret (nil)))
-            (tc-store root-stash (nil))
-            (tc-store sb-stack-limit (+ sb_stk 131072))
+            (tc-store root-stash (nil)) (tc-store sb-stack-limit (+ sb_stk 131072))
             (memset (i64->ptr stats_i) 0 96)
             ($x3 (i64->ptr stats_i) 48 want_stats 56 max_steps 64 mem_bytes 72 caps_mask)
             (let*
@@ -1328,8 +1310,7 @@
               (storex val req_pp 3 8 16 caps)
               (let*
                 ((req val (i64->val (or req_p 5))) (rav ptr (alloca 16)))
-                (store val rav 0 req)
-                (store i64 rav 8 stats_i)
+                (store val rav 0 req) (store i64 rav 8 stats_i)
                 (let
                   ((res_pair val
                      (call-rt "rt_jit_invoke_tramp" (sym-addr "rt_w2s_sb_runner")
@@ -1397,8 +1378,7 @@
               (call-void "rt_write_cstr" 2 msg)
               (let ((s val (call "rt_b_format_sexp" msg)))
                 (call-void "rt_write_cstr" 2 s)))
-            (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
-            (call-void "rt_print_backtrace")
+            (call-void "rt_write_cstr" 2 (data "rt_d_nl")) (call-void "rt_print_backtrace")
             (sys-void exit_group 1)
             (ret)))
         (let ((tg i64 (and (val->i64 msg) 7)))

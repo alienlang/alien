@@ -94,9 +94,7 @@
       (xa-rev-prepend '((movz 23 0 0) (movz 24 0 0)))
       (cons (list 'lbl l-lp))
       (xa-be-a64-emit-imm64-onto 16 end-off)
-      (cons '(cmp-r 23 16))
-      (cons (list 'bcond "cs" l-dn))
-      (cons (list 'adr-lbl 0 plbl0))
+      (cons '(cmp-r 23 16)) (cons (list 'bcond "cs" l-dn)) (cons (list 'adr-lbl 0 plbl0))
       (xa-rev-prepend '((add-r 0 0 24) (ldr-b 1 0 0) (add-i 0 0 1) (add-i 16 1 2) (add-r 24 24 16) (bl "rt_intern_buf")))
       (cons (list 'adr-lbl 16 slbl0))
       (xa-rev-prepend '((add-r 16 16 23) (str-x 0 16 0) (add-i 23 23 8)))
@@ -116,8 +114,7 @@
       (->> acc
         (cons (list 'adr-lbl 0 nlbl))
         (xa-be-a64-emit-imm64-onto 1 (len nm))
-        (cons '(bl "rt_intern_buf"))
-        (cons (list 'adr-str-x 0 16 slbl))
+        (cons '(bl "rt_intern_buf")) (cons (list 'adr-str-x 0 16 slbl))
         (xa-be-a64-init-syms-loop (cdr symord) cmod)))))
 
 ;; Emit startup code parsing every static bigint decimal literal via `rt_cstr_to_num` into its `xbig_*` global.
@@ -132,8 +129,7 @@
       (->> acc
         (cons (list 'adr-lbl 0 nlbl))
         (xa-be-a64-emit-imm64-onto 1 (len dec))
-        (cons '(bl "rt_cstr_to_num"))
-        (cons (list 'adr-str-x 0 16 blbl))
+        (cons '(bl "rt_cstr_to_num")) (cons (list 'adr-str-x 0 16 blbl))
         (xa-be-a64-init-bigs-loop (cdr bigord) cmod)))))
 
 ;; Split a quoted list into reversed head elements and tail (stopping before `__xa_vec_lit`/`__xa_map_lit` markers).
@@ -272,9 +268,7 @@
             (cm0 (cdr lp))
             (lbl (xa-obj-sym "xba_df64_" (car lp) cm0))
             (cm1 (->> cm0
-                   (xa-cmod-emit-data (list 50))
-                   (xa-cmod-emit-data (list 0 lbl))
-                   (xa-cmod-emit-data (list 46 4312))
+                   (xa-cmod-emit-data (list 50)) (xa-cmod-emit-data (list 0 lbl)) (xa-cmod-emit-data (list 46 4312))
                    (xa-cmod-emit-data (list 46 bits)))))
        (xa-be-a64-init-qval-cont max-slot cm1 (cons (list 'adr-lbl-add 0 lbl 5) acc) kstk)))
     ((numberp qv)
@@ -384,18 +378,15 @@
                    (if sb-p (xa-be-a64-emit-sb-fuel st-g) st-g))
                  st0a))
          (st1 (->> st0b
-                (xa-be-a64-emit '(stp-pre 29 30 31 -2))
-                (xa-be-a64-emit '(mov-rr 29 31))
+                (xa-be-a64-emit '(stp-pre 29 30 31 -2)) (xa-be-a64-emit '(mov-rr 29 31))
                 (xa-be-a64-sub-sp tot-below)
                 (xa-be-a64-emit-imm64 16 nslots)
-                (xa-be-a64-emit '(stur-x 16 29 -8))
-                (xa-be-a64-emit '(movz 16 7 0))
+                (xa-be-a64-emit '(stur-x 16 29 -8)) (xa-be-a64-emit '(movz 16 7 0))
                 (xa-be-a64-init-nil-slots-loop 0 nslots)
                 (xa-be-a64-save-raw-pairs 'x raw-sv)))
          (st1b (if qs-reset-p
                  (->> st1
-                   (xa-be-a64-emit '(adr-lbl 16 "xa_qs_state"))
-                   (xa-be-a64-emit '(movz 17 0 0))
+                   (xa-be-a64-emit '(adr-lbl 16 "xa_qs_state")) (xa-be-a64-emit '(movz 17 0 0))
                    (xa-be-a64-emit '(stlr-x 17 16)))
                  st1))
          (st2 (list (xa-rev-prepend (reverse quocode-rev)
@@ -410,24 +401,18 @@
          (st4 (if split-xao
                 (let ((st-end (->> st2
                                 (xa-be-a64-restore-raw-pairs 'x raw-sv)
-                                (xa-be-a64-emit '(mov-rr 31 29))
-                                (xa-be-a64-emit '(ldp-post 29 30 31 2))
+                                (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
                                 (xa-be-a64-emit '(ret)))))
                   (if has-top
                     (->> st-end
                       (xa-be-a64-emit (list 'lbl (cat "xa_top_" (xa-cmod-xcmobjpfx cmod1))))
-                      (xa-be-a64-emit '(stp-pre 29 30 31 -2))
-                      (xa-be-a64-emit '(mov-rr 29 31))
-                      (xa-be-a64-emit '(sub-i 31 31 16))
-                      (xa-be-a64-emit '(movz 16 0 0))
-                      (xa-be-a64-emit '(stur-x 16 29 -8))
-                      (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker"))
-                      (xa-be-a64-emit '(ldr-x 16 16 0))
-                      (xa-be-a64-emit '(cmp-i 16 0))
+                      (xa-be-a64-emit '(stp-pre 29 30 31 -2)) (xa-be-a64-emit '(mov-rr 29 31))
+                      (xa-be-a64-emit '(sub-i 31 31 16)) (xa-be-a64-emit '(movz 16 0 0))
+                      (xa-be-a64-emit '(stur-x 16 29 -8)) (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker"))
+                      (xa-be-a64-emit '(ldr-x 16 16 0)) (xa-be-a64-emit '(cmp-i 16 0))
                       (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
                       (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
-                      (xa-be-a64-emit (list 'lbl skip-lbl))
-                      (xa-be-a64-emit '(mov-rr 31 29))
+                      (xa-be-a64-emit (list 'lbl skip-lbl)) (xa-be-a64-emit '(mov-rr 31 29))
                       (xa-be-a64-emit '(ldp-post 29 30 31 2))
                       (xa-be-a64-emit '(ret)))
                     st-end))
@@ -440,18 +425,15 @@
                        (st3 (if has-top
                               (if (and allowskip (null sb-p))
                                 (->> st2b
-                                  (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker"))
-                                  (xa-be-a64-emit '(ldr-x 16 16 0))
-                                  (xa-be-a64-emit '(cmp-i 16 0))
-                                  (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
+                                  (xa-be-a64-emit '(adr-lbl 16 "rt_opt_sbworker")) (xa-be-a64-emit '(ldr-x 16 16 0))
+                                  (xa-be-a64-emit '(cmp-i 16 0)) (xa-be-a64-emit (list 'bcond "ne" skip-lbl))
                                   (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)))
                                   (xa-be-a64-emit (list 'lbl skip-lbl)))
                                 (xa-be-a64-emit (list 'bl (xa-be-a64-fn-lbl top-fn fn-lbl-map)) st2b))
                               st2b)))
                   (->> st3
                     (xa-be-a64-restore-raw-pairs 'x raw-sv)
-                    (xa-be-a64-emit '(mov-rr 31 29))
-                    (xa-be-a64-emit '(ldp-post 29 30 31 2))
+                    (xa-be-a64-emit '(mov-rr 31 29)) (xa-be-a64-emit '(ldp-post 29 30 31 2))
                     (xa-be-a64-emit '(ret)))))))
     (cons (nth 2 st4) (reverse (nth 0 st4)))))
 
@@ -992,8 +974,7 @@
          (w2 (fxand (fxshr addr 32) 65535))
          (w3 (fxand (fxshr addr 48) 65535))
          (a1 (->> acc
-               (cons (list 'movz rd w0 0))
-               (cons (list 'movk rd w1 1))
+               (cons (list 'movz rd w0 0)) (cons (list 'movk rd w1 1))
                (cons (list 'movk rd w2 2)))))
     (if (fx= w3 0) a1 (cons (list 'movk rd w3 3) a1))))
 
@@ -1661,8 +1642,7 @@
 (def- xa-be-a64-tramp-sa-tc-onto (c-sym fail-lbl acc)
   (let ((ok-lbl (cat ".Ltramp_saok_" c-sym)))
     (->> acc
-      (cons '(adr-ldr-x 0 "rt_sa_main_tc"))
-      (cons (list 'cbz 0 fail-lbl))
+      (cons '(adr-ldr-x 0 "rt_sa_main_tc")) (cons (list 'cbz 0 fail-lbl))
       (xa-rev-prepend '((adr-ldr-x 17 "rt_sa_main_sp_hi") (add-i 16 31 0) (cmp-r 16 17)))
       (cons (list 'bcond "hs" fail-lbl))
       (xa-rev-prepend '((ldr-x 17 0 504) (movz 9 1 1) (cmp-r 17 9)))
@@ -1689,9 +1669,7 @@
           (->> a0
             (cons (list 'lbl retry))
             (xa-rev-prepend '((ldaxr-x 16 17) (sub-i 16 16 1) (stlxr-x 9 16 17)))
-            (cons (list 'cbnz 9 retry))
-            (cons '(adr-lbl 17 "rt_lib_leaf_gate"))
-            (cons (list 'lbl retry2))
+            (cons (list 'cbnz 9 retry)) (cons '(adr-lbl 17 "rt_lib_leaf_gate")) (cons (list 'lbl retry2))
             (xa-rev-prepend '((ldaxr-x 16 17) (sub-i 16 16 4) (stlxr-x 9 16 17)))
             (cons (list 'cbnz 9 retry2))
             (cons (list 'lbl done))))))))
@@ -1924,8 +1902,7 @@
     (out-p
      (->> acc
        (xa-be-a64-emit-add-off-onto 9 31 (fx+ base 288) 17)
-       (cons (list 'adr-lbl 11 (cat ".Ltramp_catf_" c-sym)))
-       (cons (list 'adr-lbl 12 (cat ".Ltramp_catr_" c-sym)))
+       (cons (list 'adr-lbl 11 (cat ".Ltramp_catf_" c-sym))) (cons (list 'adr-lbl 12 (cat ".Ltramp_catr_" c-sym)))
        (cons '(bl "__xa_a64_tramp_entry"))))
     (t
      (let* ((reent-in (cat ".Ltramp_rin_" c-sym))
@@ -1940,8 +1917,7 @@
                 (xa-be-a64-emit-load-off-onto 'x 10 28 70072 17)
                 (cons '(orr-r 9 9 10))
                 (xa-be-a64-emit-load-off-onto 'x 10 28 70064 17)
-                (cons '(orr-r 9 9 10))
-                (cons (list 'cbnz 9 reent-in))
+                (cons '(orr-r 9 9 10)) (cons (list 'cbnz 9 reent-in))
                 ;; Fast non-reentrant host entry: 4 TC slots + fixed catch barrier at TC+8704
                 (xa-be-a64-emit-store-off-onto 'x 31 31 reent-off 17)
                 (cons '(movz 16 1 0))
@@ -1962,8 +1938,7 @@
                 (xa-rev-prepend '((add-i12 10 28 2) (add-i 10 10 512) (str-x 31 10 0) (str-x 29 10 8) (add-i 16 31 0) (str-x 16 10 16) (adr-lbl 16 "rt_bad_ret") (str-x 16 10 24) (str-x 10 28 208)))
                 (cons (list 'b body-lbl))
                 ;; Reentrant / actor-thread entry: full 15-slot TC save + dynamic catch barrier
-                (cons (list 'lbl reent-in))
-                (cons '(movz 16 1 0))
+                (cons (list 'lbl reent-in)) (cons '(movz 16 1 0))
                 (xa-be-a64-emit-store-off-onto 'x 16 31 reent-off 17)
                 (xa-be-a64-tramp-save-tc-opt tc-specs base out-p)
                 (xa-be-a64-tramp-save-otel-onto (xa-air-rt-target-otel-p tgt-desc) base)
@@ -1981,8 +1956,7 @@
              (list '(ldr-x 9 28 208) '(cmp-i 9 0) (list 'bcond "eq" cb-zero) '(add-i 10 9 64) '(add-i12 11 28 15) '(add-i 11 11 1952) '(cmp-r 10 11) (list 'bcond "cc" cb-push) '(cmp-r 9 11) (list 'bcond "cs" cb-nj) '(add-i12 10 28 16) '(add-i 10 10 1120) (list 'b cb-push) (list 'lbl cb-nj) '(add-i12 11 28 17) '(cmp-r 10 11))
              (list '(ldr-x 9 28 208) '(cmp-i 9 0) (list 'bcond "eq" cb-zero) '(add-i 10 9 32) '(add-i12 11 28 15) '(add-i 11 11 1952) '(cmp-r 10 11) (list 'bcond "ne" cb-nj) '(add-i12 10 28 16) '(add-i 10 10 1088) (list 'b cb-push) (list 'lbl cb-nj) '(add-i12 11 28 17) '(cmp-r 10 11))))
          (cons (list (if (and lib-p (not (xa-obj-leaf-short-catch-p tgt-desc))) 'bcond-far 'bcond) "cs" "rt_err_catch_depth"))
-         (cons (list 'b cb-push))
-         (cons (list 'lbl cb-zero))
+         (cons (list 'b cb-push)) (cons (list 'lbl cb-zero))
          (xa-rev-prepend (if (xa-air-rt-target-otel-p tgt-desc) '((add-i12 10 28 2) (add-i 10 10 544)) '((add-i12 10 28 2) (add-i 10 10 512))))
          (cons (list 'lbl cb-push))
          (xa-rev-prepend (if (xa-air-rt-target-otel-p tgt-desc) '((add-i12 17 28 18) (ldr-x 16 17 3624) (stur-x 16 10 -32) (ldr-x 16 17 3640) (stur-x 16 10 -24)) nil))
@@ -2044,9 +2018,7 @@
          (cons (list 'lbl reent-ex))
          (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
          (xa-be-a64-emit-load-off-onto 'x 16 28 70064 17)
-         (cons '(cmp-r 16 0))
-         (cons (list 'bcond "eq" cln-r))
-         (cons '(bl "rt_ffi_cleanup_unwind"))
+         (cons '(cmp-r 16 0)) (cons (list 'bcond "eq" cln-r)) (cons '(bl "rt_ffi_cleanup_unwind"))
          (cons (list 'lbl cln-r))
          (xa-be-a64-tramp-rest-tc-opt tc-specs base out-p)
          (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
@@ -2103,8 +2075,7 @@
          (xa-be-a64-emit-add-off-onto 9 31 (fx+ base 288) 17)
          (cons '(bl "__xa_a64_tramp_catch_f"))
          (xa-be-a64-tramp-err-ret ret-ty on-err)
-         (cons (list 'b epi-lbl))
-         (cons (list 'lbl catch-r))
+         (cons (list 'b epi-lbl)) (cons (list 'lbl catch-r))
          (xa-be-a64-emit-load-off-onto 'x 29 28 344 17)
          (xa-be-a64-emit-load-off-onto 'x 16 28 352 17)
          (cons '(add-i 31 16 0))
@@ -2140,8 +2111,7 @@
          (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
          (xa-be-a64-emit-store-off-onto 'x 31 28 70040 17)
          (xa-be-a64-tramp-err-ret ret-ty on-err)
-         (cons (list 'b epi-lbl))
-         (cons (list 'lbl catch-r))
+         (cons (list 'b epi-lbl)) (cons (list 'lbl catch-r))
          (xa-rev-prepend '((movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0)))
          (xa-be-a64-emit-load-off-onto 'x 29 28 344 17)
          (xa-be-a64-emit-load-off-onto 'x 16 28 352 17)
@@ -2197,8 +2167,7 @@
                 (cons '(bl "rt_lib_attach_tc") a5)
                 (xa-be-a64-tramp-sa-tc-onto c-sym fail-lbl a5)))
          (a6 (->> a5b
-               (cons (list 'cbz 0 fail-lbl))
-               (cons '(mov-rr 28 0))
+               (cons (list 'cbz 0 fail-lbl)) (cons '(mov-rr 28 0))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)))
          ;; 3. Establish inner counted Alien trampoline frame ([tramp_fp]=0, [tramp_fp-8]=M, slots=nil)
@@ -2711,8 +2680,7 @@
 (def- xa-a64md-load-q (acc vd lo hi)
   (->> (xa-be-a64-emit-imm64-onto 9 lo acc)
     (xa-be-a64-emit-imm64-onto 10 hi)
-    (cons (list 'fmov-dx vd 9))
-    (cons '(fmov-dx 23 10))
+    (cons (list 'fmov-dx vd 9)) (cons '(fmov-dx 23 10))
     (cons (list 'v-zip1-d vd vd 23))))
 
 ;; Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
@@ -2736,18 +2704,14 @@
 ;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
 (def- xa-a64md-crc-fold-mem (acc v kv off)
   (->> acc
-    (cons (list 'v-pmull 4 v kv))
-    (cons (list 'v-pmull2 6 v kv))
-    (cons (list 'ldr-q 7 1 off))
+    (cons (list 'v-pmull 4 v kv)) (cons (list 'v-pmull2 6 v kv)) (cons (list 'ldr-q 7 1 off))
     (cons (list 'v-eor v 4 6))
     (cons (list 'v-eor v v 7))))
 
 ;; Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
 (def- xa-a64md-crc-fold-reg (acc src dst kv)
   (->> acc
-    (cons (list 'v-pmull 4 src kv))
-    (cons (list 'v-pmull2 7 src kv))
-    (cons (list 'v-eor dst dst 4))
+    (cons (list 'v-pmull 4 src kv)) (cons (list 'v-pmull2 7 src kv)) (cons (list 'v-eor dst dst 4))
     (cons (list 'v-eor dst dst 7))))
 
 ;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).

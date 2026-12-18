@@ -10,9 +10,7 @@
   (let ((uop (if is-hi 1863361536 789619712))
         (nop (if is-hi 1314998272 241256448)))
     (->> a
-    (cons (xa-r4a-r2 uop 16 3))
-    (cons (xa-r4a-r2 uop 17 4))
-    (cons (xa-r4a-r2 uop 18 5))
+    (cons (xa-r4a-r2 uop 16 3)) (cons (xa-r4a-r2 uop 17 4)) (cons (xa-r4a-r2 uop 18 5))
     (xa-sba-s "v-mov 19 24;p0 19 16 20;p0 19 17 21;p0 19 18 22;r2 1328546816 19 19")
     (cons (xa-r4a-r2 nop 28 19))
     (xa-sba-s "v-mov 19 25;p0 19 16 26;p0 19 17 27;p0 19 18 24;r2 1328546816 19 19")
@@ -26,8 +24,7 @@
         (qop (if is-hi 1847666688 773924864)))
     (->> (xa-r5a-ycc4-half t (xa-r5a-ycc4-half nil (->> a
            (cons (xa-r4a-r2 uop 3 0)) (cons (xa-r4a-r2 uop 4 1)) (cons (xa-r4a-r2 uop 5 2)))))
-    (cons (xa-r4a-r2 qop 6 28))
-    (cons (xa-r4a-r2 qop 7 29))
+    (cons (xa-r4a-r2 qop 6 28)) (cons (xa-r4a-r2 qop 7 29))
     (xa-sba-s "q2 3 30")
     (cons (list 'str-d 3 31 (if is-hi (+ cr-off 8) cr-off))))))
 
@@ -89,12 +86,8 @@
 ;; In-register 4x4 s32 NEON transpose: (va,vb,vc,vd) -> transposed in place using scratch (t0,t1,t2,t3).
 (def- xa-r5a-trn4x4 (acc a b c d t0 t1 t2 t3)
   (->> acc
-    (cons (xa-r4a-r3 1317021696 t0 a b))
-    (cons (xa-r4a-r3 1317038080 t1 a b))
-    (cons (xa-r4a-r3 1317021696 t2 c d))
-    (cons (xa-r4a-r3 1317038080 t3 c d))
-    (cons (xa-r4a-r3 1321216000 a t0 t2))
-    (cons (xa-r4a-r3 1321216000 b t1 t3))
+    (cons (xa-r4a-r3 1317021696 t0 a b)) (cons (xa-r4a-r3 1317038080 t1 a b)) (cons (xa-r4a-r3 1317021696 t2 c d))
+    (cons (xa-r4a-r3 1317038080 t3 c d)) (cons (xa-r4a-r3 1321216000 a t0 t2)) (cons (xa-r4a-r3 1321216000 b t1 t3))
     (cons (xa-r4a-r3 1321232384 c t0 t2))
     (cons (xa-r4a-r3 1321232384 d t1 t3))))
 
@@ -105,9 +98,7 @@
            (cons (list 'ldr-q 0 31 src)) (cons (list 'ldr-q 1 31 (+ src 32)))
            (cons (list 'ldr-q 2 31 (+ src 64))) (cons (list 'ldr-q 3 31 (+ src 96))))
          0 1 2 3 4 5 6 7)
-    (cons (list 'str-q 0 31 dst))
-    (cons (list 'str-q 1 31 (+ dst 32)))
-    (cons (list 'str-q 2 31 (+ dst 64)))
+    (cons (list 'str-q 0 31 dst)) (cons (list 'str-q 1 31 (+ dst 32))) (cons (list 'str-q 2 31 (+ dst 64)))
     (cons (list 'str-q 3 31 (+ dst 96)))))
 
 ;; Encode ARMv8 unaligned 128-bit load `ldur qVt, [xRn, #imm9]` (-256 <= imm9 <= 255).
@@ -352,8 +343,7 @@
                0 1 2 3 4 5 6 7))
          (r4 (lambda (a vr)
                (->> a
-    (cons (list 'v-add 's4 vr vr 27))
-    (cons (xa-r4a-r2 241256448 20 vr))
+    (cons (list 'v-add 's4 vr vr 27)) (cons (xa-r4a-r2 241256448 20 vr))
     (xa-sba-s "q2 20 20;ru 3170893844;ar 0 0 1")))))
     (funcall r4 (funcall r4 (funcall r4 (funcall r4 b0 0) 1) 2) 3)))
 
@@ -365,12 +355,8 @@
                         (a1 (xa-r5a-trn4x4 a0 0 1 2 3 4 5 6 7))
                         (a2 (xa-r5a-trn4x4 a1 16 17 18 19 4 5 6 7)))
                    (->> a2
-    (cons (list 'str-q 0 31 dst0))
-    (cons (list 'str-q 1 31 (+ dst0 32)))
-    (cons (list 'str-q 2 31 (+ dst0 64)))
-    (cons (list 'str-q 3 31 (+ dst0 96)))
-    (cons (list 'str-q 16 31 dst4))
-    (cons (list 'str-q 17 31 (+ dst4 32)))
+    (cons (list 'str-q 0 31 dst0)) (cons (list 'str-q 1 31 (+ dst0 32))) (cons (list 'str-q 2 31 (+ dst0 64)))
+    (cons (list 'str-q 3 31 (+ dst0 96))) (cons (list 'str-q 16 31 dst4)) (cons (list 'str-q 17 31 (+ dst4 32)))
     (cons (list 'str-q 18 31 (+ dst4 64)))
     (cons (list 'str-q 19 31 (+ dst4 96))))))))
     (funcall half
@@ -466,8 +452,7 @@
     (xa-sba-s "ru 215973988")
     (cons (list 'tbnz 7 1 lsw))
     (xa-sba-s "ru 1308899460;ru 1308965030")
-    (cons (list 'b ldn))
-    (cons (list 'lbl lsw))
+    (cons (list 'b ldn)) (cons (list 'lbl lsw))
     (xa-sba-s "ru 1308899462;ru 1308965028")
     (cons (list 'lbl ldn))
     (xa-sba-s "q5 5 4;q1 4 4;q5 7 6;q1 6 6;q7 0 2"))))
@@ -476,17 +461,12 @@
 (def- xa-r4a-nv12-libyuv8 (vy vu vv is-hi acc)
   (let ((qop (if is-hi 1847666688 773924864)))
     (->> acc
-      (cons (list 'v-mov 31 vy))
-      (cons (xa-r4a-r3 1314952192 31 vv 24))
+      (cons (list 'v-mov 31 vy)) (cons (xa-r4a-r3 1314952192 31 vv 24))
       (xa-sba-s "r2 1327105024 31 31")
-      (cons (xa-r4a-r2 qop 16 31))
-      (cons (list 'v-mov 31 vy))
-      (cons (xa-r4a-r3 1851823104 31 vu 25))
+      (cons (xa-r4a-r2 qop 16 31)) (cons (list 'v-mov 31 vy)) (cons (xa-r4a-r3 1851823104 31 vu 25))
       (cons (xa-r4a-r3 1851823104 31 vv 27))
       (xa-sba-s "r2 1327105024 31 31")
-      (cons (xa-r4a-r2 qop 17 31))
-      (cons (xa-r4a-r2 1326928896 31 vu))
-      (cons (xa-r4a-r3 1314917376 31 vy 31))
+      (cons (xa-r4a-r2 qop 17 31)) (cons (xa-r4a-r2 1326928896 31 vu)) (cons (xa-r4a-r3 1314917376 31 vy 31))
       (xa-sba-s "r2 1327105024 31 31")
       (cons (xa-r4a-r2 qop 18 31)))))
 
