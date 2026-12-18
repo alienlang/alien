@@ -385,6 +385,7 @@
     (xa-sb-put "rt_wasm_host_exit" nil)
     (xa-sb-put "rt_wasm_clock_ns" (list "i64"))
     (xa-sb-put "rt_wasm_wall_ns" (list "i64"))
+    (xa-sb-put "rt_wasm_random_u64" (list "i64"))
     (xa-sb-put "rt_wasm_stack_trap" nil)))
 
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -674,7 +675,7 @@
 ;; `try_msg`, `leaf_cold`, `gc_scan_fp`, or any future routine) fail closed as GC safepoints.
 (def xa-be-wasm-rt-nogc-p (nm)
   (or (xa-set-has nm
-        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_brk_grow rt_wasm_gc_free_probe rt_wasm_gc_unfwd rt_wasm_gc_wsz rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_write_all ")
+        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_brk_grow rt_wasm_gc_free_probe rt_wasm_gc_unfwd rt_wasm_gc_wsz rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_write_all ")
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
@@ -1263,7 +1264,7 @@
 ;; Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
 (def- xa-be-wasm-stub-specs ()
   (xa-append-fast (xa-be-wasm-compact-specs)
-    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_exp_init_cold:-:- rt_wasm_shadow_avail:-:6 ")))
+    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_wasm_random_u64:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_exp_init_cold:-:- rt_wasm_shadow_avail:-:6 ")))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
 ;; Uses `lt`, `(+ lt 1)`, and `(+ lt 2)` as i32 scratch locals so `len-addr` is loaded once and `cap - ll` is computed once.
@@ -1427,6 +1428,12 @@
              (i32 0) (i64 1) (i32 (+ scr 48)) (call-fn "wasi_clock_time_get" mc)
              (if 126) (i64 -5) (else) (i32 (+ scr 48)) (mem 41 3 0) (end))
            (xa-obj-wasm-i64-const -5 nil))))
+      ("rt_wasm_random_u64"
+       (list nil
+         (if (and wasi (not (null (xa-be-wasm-fn-info "wasi_random_get" mc))))
+           (xa-be-wasm-asm nil (i32 (+ scr 48)) (i32 8) (call-fn "wasi_random_get" mc) (if 126) (i64 0) (else)
+             (i32 (+ scr 48)) (mem 41 3 0) (op 80) (if 126) (i64 1) (else) (i32 (+ scr 48)) (mem 41 3 0) (end) (end))
+           (xa-obj-wasm-i64-const 0 nil))))
       ("rt_wasm_oob_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_oob" (len (xa-be-wasm-msg-oob)) mc)))
       ("rt_wasm_stack_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_stk" (len (xa-be-wasm-msg-stk)) mc)))
       ("rt_wasm_bad_try_trap" (list nil (xa-be-wasm-fatal-stub-body "rt_wasm_msg_bad_try" (len (xa-be-wasm-msg-bad-try)) mc)))
@@ -2265,15 +2272,14 @@
 ;; runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
 ;; exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 ;; top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
-;; Emit top-level idle-exit OTel recovery strictly when returning to IDLE with `$imp_rec == 0` (`is_idle_host_exit = 1`).
-(def- xa-be-wasm-otel-idle-if (mc acc)
-  (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc)))
-    (if (null oi)
-      acc
-      (if (xa-be-wasm-has-imp-p mc)
-        (xa-be-wasm-asm acc (gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)) (end))
+;; Emit OTel EH trap recovery using saved entry `$imp_rec` at `sv+5`: idle exit when `saved == 0`, else restore imp_rec[80..96].
+(def- xa-be-wasm-otel-idle-if (sv mc acc)
+  (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc)) (ri (xa-be-wasm-fn-info "rt_otel_wasm_restore_imp" mc)))
+    (if (null oi) acc
+      (if (and (xa-be-wasm-has-imp-p mc) (not (null ri)))
+        (let ((r (fx+ sv 5)) (tc (xa-be-wasm-tc-base))) (xa-be-wasm-asm acc (lget r) (op 80) (if 64) (i64 tc) (call (nth 0 oi))
+          (else) (i64 tc) (lget r) (op 167) (mem 41 3 80) (lget r) (op 167) (mem 41 3 88) (lget r) (op 167) (mem 41 3 96) (call (nth 0 ri)) (end)))
         (xa-be-wasm-asm acc (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)))))))
-
 (def- xa-be-wasm-helper-guard-ex (sv bt body dflt edflt mc)
   (if (xa-be-wasm-o mc "no-eh")
     (xa-be-wasm-asm nil (xa-be-wasm-enter-dflt edflt mc) (xa-be-wasm-save-state sv mc) (xa-be-wasm-acc-append body)
@@ -2281,8 +2287,8 @@
     (xa-be-wasm-asm nil
       (xa-be-wasm-enter-dflt edflt mc) (xa-be-wasm-save-state sv mc)
       (try bt) (xa-be-wasm-acc-append body)
-      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if mc) (xa-be-wasm-acc-append dflt)
-      (catch-all) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if mc) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc) (rethrow 0) (end)
+      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if sv mc) (xa-be-wasm-acc-append dflt)
+      (catch-all) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if sv mc) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc) (rethrow 0) (end)
       (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc))))
 
 (def xa-be-wasm-helper-guard (sv bt body dflt mc) (xa-be-wasm-helper-guard-ex sv bt body dflt dflt mc))
@@ -2701,13 +2707,13 @@
   (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-pal)))
 
 ;; WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
-(def- xa-be-wasm-wasi-imports (wasi)
-  (if wasi
-    (list (list "wasi_snapshot_preview1" "fd_write" (list 127 127 127 127) (list 127))
-          (list "wasi_snapshot_preview1" "fd_read" (list 127 127 127 127) (list 127))
-          (list "wasi_snapshot_preview1" "clock_time_get" (list 127 126 127) (list 127))
-          (list "wasi_snapshot_preview1" "proc_exit" (list 127) nil))
-    nil))
+(def- xa-be-wasm-wasi-imports (wasi otel-p)
+  (if (not wasi) nil
+    (xa-append-fast '(("wasi_snapshot_preview1" "fd_write" (127 127 127 127) (127))
+                      ("wasi_snapshot_preview1" "fd_read" (127 127 127 127) (127))
+                      ("wasi_snapshot_preview1" "clock_time_get" (127 126 127) (127))
+                      ("wasi_snapshot_preview1" "proc_exit" (127) nil))
+      (if otel-p '(("wasi_snapshot_preview1" "random_get" (127 127) (127))) nil))))
 
 ;; Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
 (def- xa-be-wasm-prep-user-lmod (lmod cmod top-fn fn-lbl-map lib-p exps shake-p)
@@ -2762,8 +2768,9 @@
          (caps (nth 5 rt-built)) (bclo-refs1 (nth 6 rt-built))
          (cmod1 (if (null rt-mod-data) cmod (xa-air-preintern-data-loop rt-mod-data cmod)))
          (ufns (xa-air-mod-funcs lmod2))
+         (otel-wasi-p (and wasi (xa-cmod-otel-p cmod)))
          ;; imports
-         (wasi-imps (xa-be-wasm-wasi-imports wasi))
+         (wasi-imps (xa-be-wasm-wasi-imports wasi otel-wasi-p))
          (nwi (xa-list-len wasi-imps))
          (ei (xa-be-wasm-ext-imports exts nwi nil (map)))
          (imports (xa-append-fast wasi-imps (nth 0 ei)))
@@ -2781,11 +2788,7 @@
                                             (xa-be-wasm-fixret-set ufns exps bclo-flbls fn-lbl-map cmod1) (map)))
                 (xa-be-wasm-mput "has-exps" (pairp exps)) (xa-be-wasm-mput "par-workers" (xa-be-wasm-read-par-workers))
                 (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
-         (mc0b (if wasi
-                 (car (xa-be-wasm-reg-named (list (list "wasi_fd_write" nil nil) (list "wasi_fd_read" nil nil)
-                                                  (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))
-                        0 mc0))
-                 mc0))
+         (mc0b (if wasi (car (xa-be-wasm-reg-named (xa-append-fast '(("wasi_fd_write" nil nil) ("wasi_fd_read" nil nil) ("wasi_clock_time_get" nil nil) ("wasi_proc_exit" nil nil)) (if otel-wasi-p '(("wasi_random_get" nil nil)) nil)) 0 mc0)) mc0))
          (rt-all-fns (xa-append-fast rfns own-fns)) (all-air-fns (xa-append-fast ufns rt-all-fns)) (nogc0 (xa-be-wasm-nogc-set all-air-fns))
          (mc0c (->> mc0b (xa-be-wasm-mput "nogc" nogc0) (xa-be-wasm-mput "nogrow" (let ((ng0 (xa-be-wasm-nogrow-set all-air-fns))) (if (xa-be-wasm-o mc0b "o2") (xa-be-wasm-ng-tag-ret0 ufns ng0) ng0)))
                  (xa-be-wasm-mput "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0)) (xa-be-wasm-mput "rt-safe" (xa-be-wasm-rt-safe-set rt-all-fns))
