@@ -1755,7 +1755,9 @@
   (cond
     ((equal f "fix") t)
     ((and (pairp f) (or (equal (car f) "kind") (equal (car f) "tag")))
-     (xa-air-opt-list-has-eq-p rep-facts f))
+     (or (xa-air-opt-list-has-eq-p rep-facts f)
+         (and (equal (car f) "kind") (equal (nth 1 f) "list")
+              (xa-air-opt-list-has-eq-p rep-facts '("kind" "pair")))))
     (t nil)))
 
 ;; Checks whether every fact in `facts` is preserved by `rep-facts` during AIR-L block-parameter elimination.
