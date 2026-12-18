@@ -1,0 +1,343 @@
+;;; lib/otel/sampler.aln -- Pure OTel Sampler (single-word 64-bit packer, 50-bit ratio, 5-arm ParentBased, TailPolicy)
+;;; 100% pure (--caps none --strict-types), Lean-extractable, zero external dependencies.
+;;; Packs validated (mode_bits_u32, ratio_ppm_u32) into the single-word 64-bit rt_otel_sampler_word layout
+;;; (threshold_u50 in bits 0..50, mode_bits in bits 51..63) represented losslessly as (hi32, lo32) i64 limbs.
+
+(module otel.sampler
+  (export
+    SAMPLE-DROP SAMPLE-RECORD-ONLY SAMPLE-RECORD-AND-SAMPLE
+    SAMPLER-ALWAYS-OFF SAMPLER-ALWAYS-ON SAMPLER-RATIO SAMPLER-PARENT-BASED SAMPLER-ALWAYS-RECORD
+    PB-ROOT-ALWAYS-OFF PB-ROOT-ALWAYS-ON PB-ROOT-RATIO PB-ROOT-RECORD-ONLY
+    RATIO-PPM-MAX RATIO-U50-ONE
+    TAIL-MAX-BUFFERED-TRACES TAIL-MAX-SPANS-PER-TRACE TAIL-MAX-BYTES-PER-TRACE TAIL-MAX-TOTAL-BYTES
+    OtelSamplerWord make-otelsamplerword otelsamplerword-hi32 otelsamplerword-lo32
+    SampleOutcome make-sampleoutcome sampleoutcome-decision sampleoutcome-trace-flags
+    TailPolicy make-tailpolicy tailpolicy-max-buffered-traces tailpolicy-max-spans-per-trace
+    tailpolicy-max-bytes-per-trace tailpolicy-max-total-bytes tailpolicy-min-latency-ns
+    tailpolicy-keep-errors tailpolicy-keep-sampled
+    TailTraceEntry make-tailtraceentry tailtraceentry-span-count tailtraceentry-byte-count
+    tailtraceentry-has-error tailtraceentry-has-sampled tailtraceentry-max-duration-ns
+    TailBuffer make-tailbuffer tailbuffer-policy tailbuffer-traces tailbuffer-total-bytes
+    tailbuffer-dropped-traces tailbuffer-dropped-spans
+    otel-sampler-mode-bits otel-sampler-validate-cfg otel-ratio-threshold-u50
+    otel-sampler-pack-word otel-sampler-word-mode-bits otel-sampler-word-threshold
+    otel-sampler-always-off-word otel-sampler-always-on-word otel-sampler-ratio-word
+    otel-sampler-parent-based-word otel-sampler-apply-flags otel-sampler-eval-ratio otel-sampler-eval
+    otel-tail-policy-new otel-tail-buffer-new otel-tail-entry-keep-p
+    otel-tail-buffer-admit otel-tail-buffer-evict)
+
+  (import result :as res)
+
+  ;; SampleDecision constants matching the OpenTelemetry specification and Layer A ABI.
+  (def SAMPLE-DROP () -> i64 0)
+
+  ;; SampleDecision RECORD_ONLY: record span locally without setting the W3C sampled bit.
+  (def SAMPLE-RECORD-ONLY () -> i64 1)
+
+  ;; SampleDecision RECORD_AND_SAMPLE: record span and set W3C sampled bit 0.
+  (def SAMPLE-RECORD-AND-SAMPLE () -> i64 2)
+
+  ;; Sampler kind 0: AlwaysOff.
+  (def SAMPLER-ALWAYS-OFF () -> i64 0)
+
+  ;; Sampler kind 1: AlwaysOn.
+  (def SAMPLER-ALWAYS-ON () -> i64 1)
+
+  ;; Sampler kind 2: TraceIdRatioBased(ratio_ppm).
+  (def SAMPLER-RATIO () -> i64 2)
+
+  ;; Sampler kind 3: 5-arm ParentBased.
+  (def SAMPLER-PARENT-BASED () -> i64 3)
+
+  ;; Sampler kind 4: AlwaysRecord (RECORD_ONLY for head-side tail buffering).
+  (def SAMPLER-ALWAYS-RECORD () -> i64 4)
+
+  ;; ParentBased root sampler 0: AlwaysOff.
+  (def PB-ROOT-ALWAYS-OFF () -> i64 0)
+
+  ;; ParentBased root sampler 1: AlwaysOn.
+  (def PB-ROOT-ALWAYS-ON () -> i64 1)
+
+  ;; ParentBased root sampler 2: TraceIdRatioBased(ratio_ppm).
+  (def PB-ROOT-RATIO () -> i64 2)
+
+  ;; ParentBased root sampler 3: AlwaysRecord (RECORD_ONLY).
+  (def PB-ROOT-RECORD-ONLY () -> i64 3)
+
+  ;; Maximum parts-per-million ratio (100% sampling).
+  (def RATIO-PPM-MAX () -> i64 1000000)
+
+  ;; 2^50 sentinel threshold for 100% sampling (strictly above all 50-bit masked trace IDs).
+  (def RATIO-U50-ONE () -> i64 1125899906842624)
+
+  ;; Hard ceiling on simultaneously buffered traces in TailPolicy.
+  (def TAIL-MAX-BUFFERED-TRACES () -> i64 4096)
+
+  ;; Hard ceiling on buffered spans per individual trace in TailPolicy.
+  (def TAIL-MAX-SPANS-PER-TRACE () -> i64 256)
+
+  ;; Hard ceiling on buffered bytes per individual trace in TailPolicy (64 KiB).
+  (def TAIL-MAX-BYTES-PER-TRACE () -> i64 65536)
+
+  ;; Hard ceiling on total buffered bytes across all traces in TailPolicy (32 MiB).
+  (def TAIL-MAX-TOTAL-BYTES () -> i64 33554432)
+
+  ;; Split 32-bit representation of the single-word 64-bit rt_otel_sampler_word:
+  ;; bits 0..50 hold threshold_u50, bits 51..63 hold mode_bits_u32 (bits 19..31 of hi32).
+  (struct OtelSamplerWord
+    (hi32 i64)
+    (lo32 i64))
+
+  ;; Result of evaluating a sampler: SampleDecision (0..2) plus updated 8-bit W3C trace-flags.
+  (struct SampleOutcome
+    (decision i64)
+    (trace-flags i64))
+
+  ;; Bounded tail-sampling retention policy enforcing all 4 memory and cardinality caps.
+  (struct TailPolicy
+    (max-buffered-traces i64)
+    (max-spans-per-trace i64)
+    (max-bytes-per-trace i64)
+    (max-total-bytes i64)
+    (min-latency-ns i64)
+    (keep-errors bool)
+    (keep-sampled bool))
+
+  ;; Per-trace accounting metadata held inside a bounded TailBuffer.
+  (struct TailTraceEntry
+    (span-count i64)
+    (byte-count i64)
+    (has-error bool)
+    (has-sampled bool)
+    (max-duration-ns i64))
+
+  ;; Pure bounded tail-sampling buffer tracking active traces, bytes, and drop counters.
+  (struct TailBuffer
+    (policy TailPolicy)
+    (traces (map str TailTraceEntry))
+    (total-bytes i64)
+    (dropped-traces i64)
+    (dropped-spans i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Single-Word 64-Bit Sampler Configuration Validation & Packing
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff d is a valid SampleDecision code (0=DROP, 1=RECORD_ONLY, 2=RECORD_AND_SAMPLE).
+  (def- decision-valid-p ((d i64)) -> bool
+    (and (fx>= d 0) (fx<= d 2)))
+
+  ;; Pack validated sampler_kind (0..4), pb_root_kind (0..3), and 4 ParentBased arms (0..2) into mode_bits_u32.
+  (def otel-sampler-mode-bits ((kind i64) (pb-root i64) (rem-s i64) (rem-u i64) (loc-s i64) (loc-u i64))
+    -> (res/Result i64 str)
+    (cond
+      ((or (fx< kind 0) (fx> kind 4)) (res/Err "otel: invalid sampler kind"))
+      ((or (fx< pb-root 0) (fx> pb-root 3)) (res/Err "otel: invalid parent-based root kind"))
+      ((not (and (decision-valid-p rem-s) (decision-valid-p rem-u)
+                 (decision-valid-p loc-s) (decision-valid-p loc-u)))
+       (res/Err "otel: invalid parent-based arm decision"))
+      (t
+       (res/Ok
+         (fxor kind
+           (fxor (fxshl pb-root 3)
+             (fxor (fxshl rem-s 5)
+               (fxor (fxshl rem-u 7)
+                 (fxor (fxshl loc-s 9) (fxshl loc-u 11))))))))))
+
+  ;; Validate public (mode_bits_u32, ratio_ppm_u32) inputs strictly, rejecting reserved bits 13..31 and bad enums.
+  (def otel-sampler-validate-cfg ((mode-bits i64) (ratio-ppm i64)) -> (res/Result bool str)
+    (cond
+      ((or (fx< mode-bits 0) (fx> mode-bits 8191))
+       (res/Err "otel: mode_bits has non-zero reserved bits 13..31 or negative value"))
+      ((or (fx< ratio-ppm 0) (fx> ratio-ppm 1000000))
+       (res/Err "otel: ratio_ppm must be in [0, 1000000]"))
+      (t
+       (let ((kind (fxand mode-bits 7))
+             (arm0 (fxand (fxshr mode-bits 5) 3))
+             (arm1 (fxand (fxshr mode-bits 7) 3))
+             (arm2 (fxand (fxshr mode-bits 9) 3))
+             (arm3 (fxand (fxshr mode-bits 11) 3)))
+         (cond
+           ((fx> kind 4) (res/Err "otel: invalid sampler kind in mode_bits"))
+           ((or (fx> arm0 2) (fx> arm1 2) (fx> arm2 2) (fx> arm3 2))
+            (res/Err "otel: invalid parent-based arm decision in mode_bits"))
+           (t (res/Ok t)))))))
+
+  ;; Exact overflow-free split-limb 50-bit threshold: floor(ppm * 2^50 / 1000000) for ppm in [0, 1000000].
+  (def otel-ratio-threshold-u50 ((ppm i64)) -> i64
+    (let* ((hi (fxshl ppm 30))
+           (q-hi (fx/ hi 1000000))
+           (r-hi (fx- hi (fx* q-hi 1000000))))
+      (fx+ (fxshl q-hi 20) (fx/ (fxshl r-hi 20) 1000000))))
+
+  ;; Validate (mode_bits_u32, ratio_ppm_u32) and pack into the single-word 64-bit OtelSamplerWord layout.
+  (def otel-sampler-pack-word ((mode-bits i64) (ratio-ppm i64)) -> (res/Result OtelSamplerWord str)
+    (match (otel-sampler-validate-cfg mode-bits ratio-ppm)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((thr (otel-ratio-threshold-u50 ratio-ppm))
+              (lo32 (fxand thr 4294967295))
+              (thr-hi19 (fxshr thr 32))
+              (hi32 (fxor (fxshl mode-bits 19) thr-hi19)))
+         (res/Ok (make-otelsamplerword hi32 lo32))))))
+
+  ;; Extract the 13-bit mode_bits field (bits 51..63 of the 64-bit word) from an OtelSamplerWord.
+  (def otel-sampler-word-mode-bits ((w OtelSamplerWord)) -> i64
+    (fxand (fxshr (otelsamplerword-hi32 w) 19) 8191))
+
+  ;; Extract the 51-bit threshold_u50 field (bits 0..50 of the 64-bit word) from an OtelSamplerWord.
+  (def otel-sampler-word-threshold ((w OtelSamplerWord)) -> i64
+    (fxor (fxshl (fxand (otelsamplerword-hi32 w) 524287) 32)
+          (fxand (otelsamplerword-lo32 w) 4294967295)))
+
+  ;; Construct the packed sampler word for AlwaysOff.
+  (def otel-sampler-always-off-word () -> OtelSamplerWord
+    (make-otelsamplerword 0 0))
+
+  ;; Construct the packed sampler word for AlwaysOn.
+  (def otel-sampler-always-on-word () -> OtelSamplerWord
+    (make-otelsamplerword (fxshl 1 19) 0))
+
+  ;; Construct the packed sampler word for TraceIdRatioBased(ratio_ppm).
+  (def otel-sampler-ratio-word ((ratio-ppm i64)) -> (res/Result OtelSamplerWord str)
+    (otel-sampler-pack-word 2 ratio-ppm))
+
+  ;; Construct the packed sampler word for 5-arm ParentBased.
+  (def otel-sampler-parent-based-word ((pb-root i64) (ratio-ppm i64) (rem-s i64) (rem-u i64)
+                                       (loc-s i64) (loc-u i64)) -> (res/Result OtelSamplerWord str)
+    (match (otel-sampler-mode-bits 3 pb-root rem-s rem-u loc-s loc-u)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mb) (otel-sampler-pack-word mb ratio-ppm))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Sampler Evaluation & Trace-Flag Preservation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Update bit 0 (sampled) according to decision while preserving W3C trace-flag bits 1..7 unchanged.
+  (def otel-sampler-apply-flags ((decision i64) (parent-flags i64)) -> i64
+    (let ((upper (fxand parent-flags 254)))
+      (if (fx= decision 2) (fxor upper 1) upper)))
+
+  ;; Evaluate 50-bit ratio sampling using the low 50 bits of trace_id_lo ((tid2 & 0x3FFFF) << 32 | tid3).
+  (def otel-sampler-eval-ratio ((threshold-u50 i64) (tid2 i64) (tid3 i64)) -> i64
+    (let ((lo50 (fxor (fxshl (fxand tid2 262143) 32) (fxand tid3 4294967295))))
+      (if (fx< lo50 threshold-u50) 2 0)))
+
+  ;; Evaluate the root arm of a ParentBased sampler (pb-root in 0..3).
+  (def- eval-pb-root ((pb-root i64) (thr i64) (tid2 i64) (tid3 i64)) -> i64
+    (case pb-root
+      (0 0)
+      (1 2)
+      (2 (otel-sampler-eval-ratio thr tid2 tid3))
+      (else 1)))
+
+  ;; Evaluate a packed OtelSamplerWord against parent context and trace_id low limbs (tid2, tid3).
+  (def otel-sampler-eval ((w OtelSamplerWord) (has-parent bool) (parent-remote bool)
+                          (parent-flags i64) (tid2 i64) (tid3 i64)) -> SampleOutcome
+    (let* ((mb (otel-sampler-word-mode-bits w))
+           (thr (otel-sampler-word-threshold w))
+           (kind (fxand mb 7))
+           (dec
+             (case kind
+               (0 0)
+               (1 2)
+               (2 (otel-sampler-eval-ratio thr tid2 tid3))
+               (3
+                (if (not has-parent)
+                  (eval-pb-root (fxand (fxshr mb 3) 3) thr tid2 tid3)
+                  (let ((ps (not (fx= (fxand parent-flags 1) 0))))
+                    (cond
+                      ((and parent-remote ps) (fxand (fxshr mb 5) 3))
+                      (parent-remote (fxand (fxshr mb 7) 3))
+                      (ps (fxand (fxshr mb 9) 3))
+                      (t (fxand (fxshr mb 11) 3))))))
+               (else 1))))
+      (make-sampleoutcome dec (otel-sampler-apply-flags dec (if has-parent parent-flags 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Bounded TailPolicy & TailBuffer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a validated TailPolicy enforcing all 4 hard memory and cardinality caps.
+  (def otel-tail-policy-new ((max-traces i64) (max-spans i64) (max-trace-bytes i64) (max-total-bytes i64)
+                             (min-latency-ns i64) (keep-errors bool) (keep-sampled bool))
+    -> (res/Result TailPolicy str)
+    (cond
+      ((or (fx<= max-traces 0) (fx> max-traces 4096))
+       (res/Err "otel: max_buffered_traces must be in [1, 4096]"))
+      ((or (fx<= max-spans 0) (fx> max-spans 256))
+       (res/Err "otel: max_spans_per_trace must be in [1, 256]"))
+      ((or (fx<= max-trace-bytes 0) (fx> max-trace-bytes 65536))
+       (res/Err "otel: max_bytes_per_trace must be in [1, 65536]"))
+      ((or (fx<= max-total-bytes 0) (fx> max-total-bytes 33554432))
+       (res/Err "otel: max_total_bytes must be in [1, 33554432]"))
+      ((fx< min-latency-ns 0)
+       (res/Err "otel: min_latency_ns must be non-negative"))
+      (t
+       (res/Ok (make-tailpolicy max-traces max-spans max-trace-bytes max-total-bytes
+                 min-latency-ns keep-errors keep-sampled)))))
+
+  ;; Create an empty TailBuffer governed by pol.
+  (def otel-tail-buffer-new ((pol TailPolicy)) -> TailBuffer
+    (make-tailbuffer pol (map) 0 0 0))
+
+  ;; True iff a buffered trace satisfies the tail retention policy (error, latency threshold, or sampled).
+  (def otel-tail-entry-keep-p ((pol TailPolicy) (e TailTraceEntry)) -> bool
+    (or (and (tailpolicy-keep-errors pol) (tailtraceentry-has-error e))
+        (and (tailpolicy-keep-sampled pol) (tailtraceentry-has-sampled e))
+        (and (fx> (tailpolicy-min-latency-ns pol) 0)
+             (fx>= (tailtraceentry-max-duration-ns e) (tailpolicy-min-latency-ns pol)))))
+
+  ;; Admit one span into buf under all 4 TailPolicy caps, returning (next-buf . admitted-p).
+  (def otel-tail-buffer-admit ((buf TailBuffer) (trace-id str) (span-bytes i64)
+                               (duration-ns i64) (is-error bool) (is-sampled bool))
+    -> (pair TailBuffer bool)
+    (let* ((pol (tailbuffer-policy buf))
+           (trs (tailbuffer-traces buf))
+           (tot (tailbuffer-total-bytes buf))
+           (sb (if (fx< span-bytes 0) 0 span-bytes))
+           (dur (if (fx< duration-ns 0) 0 duration-ns))
+           (existing (get trs trace-id)))
+      (if (null existing)
+        (if (or (fx>= (len trs) (tailpolicy-max-buffered-traces pol))
+                (fx> sb (tailpolicy-max-bytes-per-trace pol))
+                (fx> (fx+ tot sb) (tailpolicy-max-total-bytes pol)))
+          (cons (make-tailbuffer pol trs tot
+                  (fx+ (tailbuffer-dropped-traces buf) 1)
+                  (fx+ (tailbuffer-dropped-spans buf) 1))
+                nil)
+          (let ((e (make-tailtraceentry 1 sb is-error is-sampled dur)))
+            (cons (make-tailbuffer pol (put trs trace-id e) (fx+ tot sb)
+                    (tailbuffer-dropped-traces buf) (tailbuffer-dropped-spans buf))
+                  t)))
+        (let ((next-sc (fx+ (tailtraceentry-span-count existing) 1))
+              (next-bc (fx+ (tailtraceentry-byte-count existing) sb)))
+          (if (or (fx> next-sc (tailpolicy-max-spans-per-trace pol))
+                  (fx> next-bc (tailpolicy-max-bytes-per-trace pol))
+                  (fx> (fx+ tot sb) (tailpolicy-max-total-bytes pol)))
+            (cons (make-tailbuffer pol trs tot
+                    (tailbuffer-dropped-traces buf)
+                    (fx+ (tailbuffer-dropped-spans buf) 1))
+                  nil)
+            (let ((next-e (make-tailtraceentry
+                            next-sc next-bc
+                            (or (tailtraceentry-has-error existing) is-error)
+                            (or (tailtraceentry-has-sampled existing) is-sampled)
+                            (if (fx> dur (tailtraceentry-max-duration-ns existing))
+                              dur (tailtraceentry-max-duration-ns existing)))))
+              (cons (make-tailbuffer pol (put trs trace-id next-e) (fx+ tot sb)
+                      (tailbuffer-dropped-traces buf) (tailbuffer-dropped-spans buf))
+                    t)))))))
+
+  ;; Evict trace-id from buf, freeing its buffered bytes and returning (next-buf . keep-p).
+  (def otel-tail-buffer-evict ((buf TailBuffer) (trace-id str)) -> (pair TailBuffer bool)
+    (let* ((pol (tailbuffer-policy buf))
+           (trs (tailbuffer-traces buf))
+           (existing (get trs trace-id)))
+      (if (null existing)
+        (cons buf nil)
+        (let* ((rem-bytes (fx- (tailbuffer-total-bytes buf) (tailtraceentry-byte-count existing)))
+               (next-tot (if (fx< rem-bytes 0) 0 rem-bytes))
+               (next-buf (make-tailbuffer pol (del trs trace-id) next-tot
+                           (tailbuffer-dropped-traces buf) (tailbuffer-dropped-spans buf))))
+          (cons next-buf (otel-tail-entry-keep-p pol existing)))))))
