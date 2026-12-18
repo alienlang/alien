@@ -183,7 +183,9 @@
          (epi-info (if (and (not raw-mv-p) (null fp-items) (fx<= ng 1) (fx> (vec-len ctx) 12)) (at ctx 12) nil)))
     (cond
       ((fx= ng 0)
-       (let ((s0 (xa-be-a64-emit (list 'movz 0 7 0) st-fp)))
+       (let ((s0 (if (and (pairp fp-items) (not (null (xa-be-leaf-ctx-of data-map)))
+                          (not (fx< (xa-be-a64-fr-alloca-base fr) 0)))
+                   st-fp (xa-be-a64-emit (list 'movz 0 7 0) st-fp))))
          (if (and (not (null epi-info)) (not (fx= bid (nth 0 epi-info))) (has (nth 2 epi-info) bid))
            (xa-be-a64-emit (list 'b (nth 1 epi-info)) s0)
            (let* ((s1 (if (and (not (null epi-info)) (fx= bid (nth 0 epi-info)))

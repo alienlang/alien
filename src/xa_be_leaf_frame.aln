@@ -114,11 +114,14 @@
       (xa-be-leaf-fold-idx-shl-blks bs (fx+ b 1) nb shl-m (cons nblk acc) (or chg (cdr r))))))
 
 ;; CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
-;; collapse) and fold scaled/displaced `l.loadx`/`l.storex` indices on a verified leaf clone before ISel.
+;; collapse), merge single-pred jump chains, untag narrow-width fixnum sums/diffs, and fold scaled/displaced
+;; `l.loadx`/`l.storex` indices on a verified leaf clone before ISel.
 (def xa-be-leaf-cse-fn (lfn)
-  (let* ((f1 (if (not (xa-be-leaf-fn-has-op-p lfn '("l.shr" "l.sar" "l.i64.to.ptr"))) lfn
-               (let ((gr (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks lfn) (xa-air-fn-blkidx lfn) nil nil (xa-air-fn-valtbl lfn) nil nil)))
-                 (if (nth 1 gr) (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn lfn (nth 0 gr))) lfn)))))
+  (let* ((fm (xa-be-leaf-merge-jchains lfn))
+         (f0 (xa-be-leaf-fold-nsar-fn fm))
+         (f1 (if (not (xa-be-leaf-fn-has-op-p f0 '("l.shr" "l.sar" "l.i64.to.ptr"))) f0
+               (let ((gr (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks f0) (xa-air-fn-blkidx f0) nil nil (xa-air-fn-valtbl f0) nil nil)))
+                 (if (nth 1 gr) (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn f0 (nth 0 gr))) f0)))))
     (if (not (xa-be-leaf-fn-has-op-p f1 '("l.loadx" "l.storex"))) f1
       (let* ((bs (xa-air-fn-blocks f1)) (nb (vec-len bs))
              (sm (if (xa-be-leaf-fn-has-op-p f1 '("l.shl")) (xa-be-leaf-shl-map bs 0 nb 0 nil (xa-air-fn-valtbl f1) (map)) (map)))
@@ -160,9 +163,9 @@
 (def- xa-be-leaf-nojt-bmap (bs i m)
   (if (fx>= i (xa-air-v-nblks bs)) m (xa-be-leaf-nojt-bmap bs (fx+ i 1) (put m (xa-air-blk-name (xa-air-v-blk-at bs i)) i))))
 
-;; Successor block names of terminator tm (every jump, br and switch target; none for ret, trap or a missing term).
-(def- xa-be-leaf-nojt-succs (tm)
-  (if (null tm) nil (xa-air-ipa-fwd-names (xa-be-leaf-iv-term-refs tm) nil)))
+;; Successor block names of terminator tm (every jump, br, switch arm/default, and any other blk-ref target).
+(def xa-be-leaf-nojt-succs (tm)
+  (if (null tm) nil (xa-air-ipa-fwd-names (xa-be-leaf-iv-brefs (xa-air-term-args tm) 0 nil) nil)))
 ;; True when block target is reachable from the worklist of block names (seen: names already expanded). An unknown
 ;; name counts as reaching target, so a malformed CFG keeps the jump tables.
 (def- xa-be-leaf-nojt-reach-p (bs bmap work seen target)
@@ -373,7 +376,7 @@
     (cond
       ((not (and (vecp d) (eq (vec-ref d 0) 'leaf-frame) (numberp n) (fx>= n 0))) nil)
       ((not (xa-be-leaf-desc-framed-p d))
-       (and (null cs) (fx= n 0) (null (xa-be-leaf-desc-saves d)) (not (xa-be-leaf-desc-raw-p d))))
+       (and (null cs) (fx= n 0) (null (xa-be-leaf-desc-saves d)) (or (not (xa-be-leaf-desc-raw-p d)) (fx= tier 2))))
       (t (and (xa-be-leaf-subset-p cs (xa-be-leaf-cs-allowed isa abi)) (xa-be-leaf-uniq-p cs (map))
               (fx<= n (if (and (equal abi "win64") (fx= tier 2)) 1024 4096))
               (if (equal isa "aarch64") (fx= (fxand n 15) 0) (fx= (fxand (fx+ (fx* 8 k) n) 15) 0))
@@ -433,11 +436,82 @@
 (def- xa-be-x64-leaf-pop-rev (cs acc)
   (if (null cs) acc (xa-be-x64-leaf-pop-rev (cdr cs) (cons (list 19 (car cs)) acc))))
 
-;; The Tier-2 bailout stub: restore every raw argument, tear the frame down, and `jmp xa_lf_slow_<c-sym>`.
+;; Register-to-register save (`store-p`) or restore moves for frameless Tier-2 leaves: `reg-saves` entries are `(kind orig save)`.
+(def- xa-be-x64-leaf-reg-moves (rs store-p acc)
+  (if (null rs)
+    (reverse acc)
+    (let* ((s (car rs)) (g-p (eq (nth 0 s) 'g)) (orig (nth 1 s)) (bak (nth 2 s))
+           (dst (if store-p bak orig)) (src (if store-p orig bak)))
+      (xa-be-x64-leaf-reg-moves (cdr rs) store-p (cons (list (if g-p 1 152) dst src) acc)))))
+
+;; Collect `(written-gpr-mask . written-xmm-mask)` across x86-64 leaf MIR `xs`, or `'fail` on any unrecognized op.
+(def- xa-be-x64-leaf-written-masks (xs wg wf)
+  (if (null xs)
+    (cons wg wf)
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+      (if (not (numberp op))
+        'fail
+        (case op
+          ((0 5 6 7 8 21 51 191 267 10 13 22 28 91 263 3 39 136 144 142 41 43 45 188 248 96 115 128 151 211 388 389)
+           (xa-be-x64-leaf-written-masks (cdr xs) wg wf))
+          ((63 64 65 66) (xa-be-x64-leaf-written-masks (cdr xs) (fxor wg 5) wf))
+          ((52) (xa-be-x64-leaf-written-masks (cdr xs) (fxor wg 4) wf))
+          ((76 140 145)
+           (let ((r (nth 2 ins)))
+             (if (and (numberp r) (fx>= r 0) (fx<= r 15))
+               (xa-be-x64-leaf-written-masks (cdr xs) (fxor wg (fxshl 1 r)) wf) 'fail)))
+          ((79 81 83 85 86 87 88 89 90 92 94 95 97 114 116 117 152 153 154 155 156 168 184 185 195 196 197 199 210)
+           (let ((x (nth 1 ins)))
+             (if (and (numberp x) (fx>= x 0) (fx<= x 15))
+               (xa-be-x64-leaf-written-masks (cdr xs) wg (fxor wf (fxshl 1 x))) 'fail)))
+          ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 77 78 80 93
+            120 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 279 280 281 282 283 284 285 286 287 288)
+           (let ((r (nth 1 ins)))
+             (if (and (numberp r) (fx>= r 0) (fx<= r 15))
+               (xa-be-x64-leaf-written-masks (cdr xs) (fxor wg (fxshl 1 r)) wf) 'fail)))
+          (else 'fail))))))
+
+;; Shared backup-register allocator for frameless Tier-2 leaves: for every incoming arg `(kind . reg)` whose bit is
+;; set in written mask `wg`/`wf`, assign a distinct volatile register from bitmask `gmask` (`ghi..0`) / `fmask` (`fhi..0`)
+;; that is neither an incoming arg nor written by `pack + body`. Returns `(list (kind orig save) ...)` (possibly nil) or `'fail`.
+(def xa-be-leaf-pick-reg-saves (args wm gmask ghi fmask fhi)
+  (if (eq wm 'fail)
+    'fail
+    (let* ((im (xa-be-leaf-arg-masks args 0 0))
+           (forb-g (fxor (car im) (car wm)))
+           (forb-f (fxor (cdr im) (cdr wm))))
+      (xa-be-leaf-pick-rs-loop args (car wm) (cdr wm) forb-g forb-f gmask ghi fmask fhi nil))))
+(def xa-be-leaf-arg-masks (args ig ifm)
+  (if (null args) (cons ig ifm)
+    (let ((k (car (car args))) (r (cdr (car args))))
+      (xa-be-leaf-arg-masks (cdr args) (if (eq k 'g) (fxor ig (fxshl 1 r)) ig) (if (eq k 'f) (fxor ifm (fxshl 1 r)) ifm)))))
+(def- xa-be-leaf-first-free (mask forb r)
+  (cond ((fx< r 0) -1)
+        ((let ((b (fxshl 1 r))) (and (not (fx= (fxand mask b) 0)) (fx= (fxand forb b) 0))) r)
+        (t (xa-be-leaf-first-free mask forb (fx- r 1)))))
+(def- xa-be-leaf-pick-rs-loop (args wg wf fg ff gm ghi fm fhi acc)
+  (if (null args)
+    (reverse acc)
+    (let* ((a (car args)) (k (car a)) (r (cdr a)) (bit (fxshl 1 r)))
+      (if (fx= (fxand (if (eq k 'g) wg wf) bit) 0)
+        (xa-be-leaf-pick-rs-loop (cdr args) wg wf fg ff gm ghi fm fhi acc)
+        (let ((s (if (eq k 'g) (xa-be-leaf-first-free gm fg ghi) (xa-be-leaf-first-free fm ff fhi))))
+          (if (fx< s 0)
+            'fail
+            (xa-be-leaf-pick-rs-loop (cdr args) wg wf
+              (if (eq k 'g) (fxor fg (fxshl 1 s)) fg) (if (eq k 'f) (fxor ff (fxshl 1 s)) ff)
+              gm ghi fm fhi (xa-be-lv3 k r s acc))))))))
+
+;; The Tier-2 bailout stub: restore every raw argument, tear the frame down (if framed), and `jmp xa_lf_slow_<c-sym>`.
 (def xa-be-x64-leaf-bail-stub (d c-sym)
   (cons (list 0 (xa-be-leaf-bail-lbl c-sym))
     (xa-append-fast (xa-be-x64-leaf-slot-moves (xa-be-leaf-desc-saves d) nil nil)
       (xa-be-x64-leaf-epilogue d (list 7 (xa-be-leaf-slow-lbl c-sym))))))
+(def- xa-be-x64-leaf-bail-stub-rs (d c-sym reg-saves)
+  (if (xa-be-leaf-desc-framed-p d)
+    (xa-be-x64-leaf-bail-stub d c-sym)
+    (cons (list 0 (xa-be-leaf-bail-lbl c-sym))
+      (xa-append-fast (xa-be-x64-leaf-reg-moves reg-saves nil nil) (list (list 7 (xa-be-leaf-slow-lbl c-sym)))))))
 
 ;; Replace every `ret` of the swept clone body with the framed epilogue (frameless bodies are returned unchanged).
 (def- xa-be-x64-leaf-frame-rets (body d acc)
@@ -447,14 +521,18 @@
      (xa-be-x64-leaf-frame-rets (cdr body) d (xa-rev-prepend (xa-be-x64-leaf-epilogue d (list 21)) acc)))
     (t (xa-be-x64-leaf-frame-rets (cdr body) d (cons (car body) acc)))))
 
-;; The complete `xa_lf_fast_<c-sym>` body: label, prologue (framed), the raw-entry packing `pack` (Tier-2 raw
-;; convention), the clone with framed returns, and the bailout stub for Tier 2 only.
+;; The complete `xa_lf_fast_<c-sym>` body: label, prologue (framed or frameless Tier-2 reg-saves), the raw-entry
+;; packing `pack` (Tier-2 raw convention), the clone with framed returns, and the bailout stub for Tier 2 only.
 (def xa-be-x64-leaf-fast-body (c-sym body d tier pack)
+  (xa-be-x64-leaf-fast-body-ex c-sym body d tier pack nil))
+(def- xa-be-x64-leaf-fast-body-ex (c-sym body d tier pack reg-saves)
   (cons (list 0 (xa-be-leaf-fast-lbl c-sym))
-    (xa-append-fast (if (xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d) nil)
+    (xa-append-fast (cond ((xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d))
+                          ((fx= tier 2) (xa-be-x64-leaf-reg-moves reg-saves t nil))
+                          (t nil))
       (xa-append-fast pack
         (xa-append-fast (xa-be-x64-leaf-frame-rets body d nil)
-          (if (fx= tier 2) (xa-be-x64-leaf-bail-stub d c-sym) nil))))))
+          (if (fx= tier 2) (xa-be-x64-leaf-bail-stub-rs d c-sym reg-saves) nil))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 4. x86-64 MIR clone: allowlist with register masks, unreachable-MIR sweep, tier
@@ -543,10 +621,11 @@
          ((76) (xa-be-x64-leaf-rbits ins '(2 3) rmask 0))
          ((140) (xa-be-x64-leaf-rbits ins '(2) rmask 0))
          ((145) (if (or (equal (nth 1 ins) 8) (equal (nth 1 ins) 16) (equal (nth 1 ins) 32)) (xa-be-x64-leaf-rbits ins '(2 3) rmask 0) -1))
-         ((16) (if (or (equal (nth 2 ins) "rt_val_t") (equal (nth 2 ins) "rt_has_avx2_fma")) (xa-be-x64-leaf-rbits ins '(1) rmask 0) -1))
+         ((16) (if (or (equal (nth 2 ins) "rt_val_t") (equal (nth 2 ins) "rt_has_sse41") (equal (nth 2 ins) "rt_has_avx2_fma")) (xa-be-x64-leaf-rbits ins '(1) rmask 0) -1))
          ((79 92 259) (if (xa-be-x64-leaf-xmms-ok-p ins '(1) win64-p) (xa-be-x64-leaf-rbits ins '(2) rmask 0) -1))
          ((80 93) (if (xa-be-x64-leaf-xmms-ok-p ins '(2) win64-p) (xa-be-x64-leaf-rbits ins '(1) rmask 0) -1))
-         ((83 86 87 88 89 90 91 94 152 164 165 166 168 184 185 195 116 117) (if (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) 0 -1))
+         ((83 85 86 87 88 89 90 91 94 152 154 156 164 165 166 168 184 185 195 199 116 117) (if (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) 0 -1))
+         ((155) (if (and (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 255)) 0 -1))
          ((113 129 174 250 252 273 387) (if (xa-be-x64-leaf-xmms-ok-p ins '(1 2 3) win64-p) 0 -1))
          ((274 275) (if (and (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) (numberp (nth 3 ins))) 0 -1))
          (else (if mem-p (xa-be-x64-leaf-mir-mem-regs ins op rmask win64-p mem-p) -1)))))))
@@ -856,8 +935,8 @@
         ((equal isa "x86-64")
          (if (not (numberp op)) 'bad
            (case op
-             ((0 5 6 7 8 21 51 191 267 10 13 22 28 91 3 39 136 144 142 41 43 45 188 248 96 115
-               83 86 87 88 89 90 94 95 114 116 117 152 168 184 185 195 196 197 79 92 388 389) 'keep)
+             ((0 5 6 7 8 21 51 191 267 10 13 22 28 91 3 39 136 144 142 41 43 45 188 248 96 115 128 211
+               83 85 86 87 88 89 90 94 95 105 113 114 116 117 127 129 152 154 155 156 164 165 166 168 174 184 185 195 196 197 199 210 250 252 259 273 274 275 387 79 92 388 389) 'keep)
              ((63 64 65 66) (if (or (equal scratch 0) (equal scratch 2)) 'kill 'keep))
              ((52) (if (equal scratch 2) 'kill 'keep))
              ((76 140 145) (if (equal (nth 2 ins) scratch) 'kill 'keep))
@@ -871,9 +950,9 @@
            ((lbl nop ret b bcond cbz cbnz tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 ccmp-i
              cmp-r cmp-r-asr63 tst-r cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
              str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-rx str-rw str-rh str-rb stp-off
-             ldr-d ldr-s ldur-d ldur-s str-d str-s stur-d stur-s ldr-rd ldr-rs str-rd str-rs
+             ldr-d ldr-s ldur-d ldur-s str-d str-s stur-d stur-s ldr-rd ldr-rs str-rd str-rs ldr-rq str-rq
              fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcsel-d fmov-dx scvtf-dx
-             v-movi0 fmov-di)
+             v-movi0 fmov-di v-rev32 v-dup-gpr v-and v-orr v-eor v-add v-sub)
             'keep)
            ((ldp-off) (if (or (equal (nth 1 ins) scratch) (equal (nth 2 ins) scratch)) 'kill 'keep))
            ((mov-rr movz movn movk neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
@@ -1090,7 +1169,7 @@
     (if (not (numberp op)) nil
       (case op
         ((0 5 6 7 8 21 51 191 267 10 13 22 28 91 3 39 136 144 142 41 43 45 188 248 96 115
-          83 86 87 88 89 90 94 95 114 116 117 152 168 184 185 195 196 197 79 92 263
+          83 85 86 87 88 89 90 94 95 114 116 117 152 154 155 156 168 184 185 195 196 197 199 79 92 263
           105 113 127 128 129 164 165 166 174 210 211 250 252 259 273 274 275 387 388 389) nil)
         ((63 64 65 66) (list 0 2))
         ((52) (list 2))
@@ -1239,17 +1318,17 @@
          ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldr-d ldr-s ldur-d ldur-s)
           (if (xa-be-leaf-prov-mem-ok-p pt (get pt (nth 2 ins)) (nth 3 ins) (xa-be-a64-leaf-ldst-size op) nil ffi-p)
             (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil) 'fail))
-         ((ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx ldr-rd ldr-rs)
+         ((ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx ldr-rd ldr-rs ldr-rq)
           (let ((sz (xa-be-a64-leaf-ldst-size op)))
             (if (xa-be-leaf-prov-idx-ok-p pt (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 (if (equal (nth 4 ins) 1) sz 1) sz nil ffi-p)
               (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil) 'fail)))
          ((str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-d str-s stur-d stur-s)
           (xa-be-leaf-prov-st-mem pt (get pt (nth 2 ins)) (nth 3 ins) (xa-be-a64-leaf-ldst-size op)
             (and (not (or (eq op 'str-d) (eq op 'str-s) (eq op 'stur-d) (eq op 'stur-s))) (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins)))) ffi-p))
-         ((str-rx str-rw str-rh str-rb str-rd str-rs)
+         ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
           (let ((sz (xa-be-a64-leaf-ldst-size op)))
             (xa-be-leaf-prov-st-idx pt (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 (if (equal (nth 4 ins) 1) sz 1) sz
-              (and (not (or (eq op 'str-rd) (eq op 'str-rs))) (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins)))) ffi-p)))
+              (and (not (or (eq op 'str-rd) (eq op 'str-rs) (eq op 'str-rq))) (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins)))) ffi-p)))
          ((ldp-off stp-off)
            (let ((tb (get pt (nth 3 ins)))
                  (bo (fx* 8 (nth 4 ins))))
@@ -1501,7 +1580,7 @@
                    (let ((s0 (->> st (xa-be-x64-emit (list 38 r 5 disp)) (xa-be-x64-emit (list 28 r r))
                                   (xa-be-x64-emit (list 140 "ne" r)) (xa-be-x64-emit (list 141 r)))))
                      (if gpr-p s0 (xa-be-x64-store-gpr xloc 11 s0))))
-                  ((xa-set-has tg " raw-u64-mod raw-ptr56 raw-i64-61 ")
+                  ((xa-set-has tg " raw-u64-mod raw-ptr56 raw-i64-61 raw-60u ")
                    (let ((s0 (xa-be-x64-emit (list 2 r 5 disp) st))) (if gpr-p s0 (xa-be-x64-store-gpr xloc 11 s0))))
                   (t
                    (let ((s0 (->> st (xa-be-x64-emit (list 2 r 5 disp)) (xa-be-x64-emit (list 34 r 3)))))
@@ -1583,6 +1662,7 @@
     (let* ((e (car cls-list)) (cls (nth 1 e)) (slot (nth 2 e)) (tg (car tags))
            (regs (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)))
            (s61-p (or (equal tg "tagged-61-signed") (equal tg "raw-i64-61")))
+           (u60-p (or (equal tg "tagged-60-unsigned") (equal tg "raw-60u")))
            (a1 (cond
                  ((equal cls "gpr")
                   (let ((reg (nth slot regs)))
@@ -1591,8 +1671,8 @@
                        (->> acc (cons (list 148 0 reg 10 0 0)) (cons (list 35 0 61)) (cons (list 5 "ne" l-slow))))
                       (s61-p
                        (->> acc (cons (list 1 0 reg)) (cons (list 34 0 3)) (cons (list 36 0 3)) (cons (list 27 0 reg)) (cons (list 5 "ne" l-slow))))
-                      ((or (equal tg "tagged-60-unsigned") (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
-                       (->> acc (cons (list 1 0 reg)) (cons (list 35 0 (if (equal tg "tagged-60-unsigned") 60 56))) (cons (list 5 "ne" l-slow))))
+                      ((or u60-p (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
+                       (->> acc (cons (list 1 0 reg)) (cons (list 35 0 (if u60-p 60 56))) (cons (list 5 "ne" l-slow))))
                       (t acc))))
                  ((equal cls "stack")
                   (let ((disp (fx+ 8 slot)))
@@ -1602,8 +1682,8 @@
                       (s61-p
                        (->> acc (cons (list 2 0 4 disp)) (cons (list 1 10 0)) (cons (list 34 10 3)) (cons (list 36 10 3))
                             (cons (list 27 10 0)) (cons (list 5 "ne" l-slow))))
-                      ((or (equal tg "tagged-60-unsigned") (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
-                       (->> acc (cons (list 2 0 4 disp)) (cons (list 35 0 (if (equal tg "tagged-60-unsigned") 60 56))) (cons (list 5 "ne" l-slow))))
+                      ((or u60-p (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
+                       (->> acc (cons (list 2 0 4 disp)) (cons (list 35 0 (if u60-p 60 56))) (cons (list 5 "ne" l-slow))))
                       (t acc))))
                  (t acc))))
       (xa-be-x64-leaf-chk-cls-loop (cdr cls-list) (cdr tags) win64-p l-slow use-bias a1))))
@@ -1619,10 +1699,10 @@
                  (let ((reg (nth (nth 2 e) regs)))
                    (cond
                      ((or (equal tg "tagged-61-signed") (equal tg "tagged-60-unsigned") (equal tg "tagged-56-ptr"))
-                      (cons (list 34 reg 3) acc))
-                     ((xa-set-has tg " raw-u64-mod raw-ptr56 raw-i64-61 ") acc)
-                     ((equal tg "raw-i32-u") (cons (list 145 32 reg reg) acc))
-                     ((equal tg "raw-u32-u") (cons (list 56 reg reg) acc))
+                      (xa-be-lv3 34 reg 3 acc))
+                     ((xa-set-has tg " raw-u64-mod raw-ptr56 raw-i64-61 raw-60u ") acc)
+                     ((equal tg "raw-i32-u") (xa-be-lv4 145 32 reg reg acc))
+                     ((equal tg "raw-u32-u") (xa-be-lv3 56 reg reg acc))
                      ((equal tg "raw-bool")
                       (->> acc (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 140 "ne" reg)) (cons (list 141 reg))))
                      ((equal tg "raw-i32") (cons (list 34 reg 3) (cons (list 145 32 reg reg) acc)))
@@ -1712,7 +1792,7 @@
 (def- xa-be-leaf-addr-tag-p (tags)
   (cond
     ((null tags) nil)
-    ((let ((tg (car tags))) (xa-set-has tg " tagged-56-ptr raw-ptr56 tagged-61-signed raw-i64-61 tagged-60-unsigned raw-u64-mod ")) t)
+    ((let ((tg (car tags))) (xa-set-has tg " tagged-56-ptr raw-ptr56 tagged-61-signed raw-i64-61 tagged-60-unsigned raw-60u raw-u64-mod ")) t)
     (t (xa-be-leaf-addr-tag-p (cdr tags)))))
 
 ;; Clone the compiled body and run the independent MIR checks: division reaching-definition / reaching-flag proof FIRST
@@ -1812,27 +1892,28 @@
           a1)))
       (xa-be-leaf-u-retry u))))
 
-;; Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
-(def- xa-be-x64-leaf-u-fin-r (r c-sym params td0 tags stk-cls win64-p)
+;; Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble-ex` acceptance.
+(def- xa-be-x64-leaf-u-fin-r (r c-sym params td0 tags stk-cls win64-p fp-ret-p)
   (cond
     ((null r) nil)
     ((and win64-p (fx= (vec-ref r 1) 2) (not (xa-be-leaf-win64-t2-p td0))) 't2-refused)
-    (t (xa-be-x64-leaf-u-assemble c-sym params r td0 tags stk-cls))))
+    (t (xa-be-x64-leaf-u-assemble-ex c-sym params r td0 tags stk-cls fp-ret-p))))
 
-;; Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+;; Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble-ex` acceptance; on a spilling
 ;; caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
 ;; retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
 (def- xa-be-x64-leaf-u-try-stage (lfn flbl c-sym ra-tgt td plan fixr win64-p cs-p mem-p spill-p wits params td0 tags stk-cls)
-  (let* ((r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil)
+  (let* ((fp-ret-p (equal (xa-be-leaf-clone-ret-ty lfn) "f64"))
+         (r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil)
                flbl c-sym fixr win64-p cs-p mem-p spill-p wits))
-         (a0 (xa-be-x64-leaf-u-fin-r r0 c-sym params td0 tags stk-cls win64-p)))
+         (a0 (xa-be-x64-leaf-u-fin-r r0 c-sym params td0 tags stk-cls win64-p fp-ret-p)))
     (cond
       ((not (null a0)) a0)
       ((and (not (null stk-cls)) spill-p)
        (xa-be-x64-leaf-u-fin-r
          (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan t)
            flbl c-sym fixr win64-p cs-p mem-p spill-p wits)
-         c-sym params td0 tags stk-cls win64-p))
+         c-sym params td0 tags stk-cls win64-p fp-ret-p))
       (t nil))))
 
 ;; Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries
@@ -1844,6 +1925,8 @@
 ;; prefix exception on the final remapped stream (Section 3.5) and the final-stream structural check;
 ;; returns `#(leaf-clone fast desc tier tags cls-list)` or nil.
 (def xa-be-x64-leaf-u-assemble (c-sym params r td tags stk-cls)
+  (xa-be-x64-leaf-u-assemble-ex c-sym params r td tags stk-cls t))
+(def- xa-be-x64-leaf-u-assemble-ex (c-sym params r td tags stk-cls fp-ret-p)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (abi (if win64-p "win64" "sysv"))
          (tier (vec-ref r 1))
@@ -1851,6 +1934,7 @@
          (has-stk-p (not (null stk-cls)))
          (eps (xa-be-leaf-entry-params params tags))
          (args (if has-stk-p (xa-be-x64-leaf-arg-regs-cls stk-cls win64-p nil) (xa-be-x64-leaf-arg-regs params win64-p 0 0 0 nil)))
+         (has-fp-abi (or fp-ret-p (not (fx= (cdr (xa-be-leaf-arg-masks args 0 0)) 0))))
          (desc (xa-be-x64-leaf-mk-desc-ex abi (vec-ref r 2) raw-p args (vec-ref r 3) has-stk-p))
          (k (xa-list-len (vec-ref r 2))) (ns (xa-list-len (xa-be-leaf-desc-saves desc)))
          (delta (fx- (vec-ref r 4) (fx* 8 (fx+ k ns))))
@@ -1868,32 +1952,52 @@
                           (xa-be-leaf-stk-desc-matches-cls-p stk-desc stk-cls tags)
                           (xa-be-leaf-prefix-ok-ex3-p (xa-air-list-to-vec body1) "x86-64"
                             (if raw-p bail nil) stk-desc flo fhi win64-p div-ok mem-m 0 ro-err-p))))
-         (body2 (if (and stk-ok ro-err-p) (xa-be-leaf-merge-ro-bail body1 "x86-64" (xa-be-leaf-bail-lbl c-sym) (cat ".Lleaf_bail_ro_" c-sym) nil) body1))
+         (body2a (if (and stk-ok ro-err-p) (xa-be-leaf-merge-ro-bail body1 "x86-64" (xa-be-leaf-bail-lbl c-sym) (cat ".Lleaf_bail_ro_" c-sym) nil) body1))
+         (body2b (if (and stk-ok (fx= tier 1) (null (vec-ref r 2)) (fx= (vec-ref r 3) 0) (not has-stk-p))
+                   (xa-be-x64-leaf-dedup-loops body2a c-sym) body2a))
+         (body2 (if (and stk-ok (fx= tier 1) (eq mem-m t) (null (vec-ref r 2)) (fx= (vec-ref r 3) 0) (not has-stk-p))
+                  (xa-be-x64-leaf-vec4-try body2b c-sym win64-p has-fp-abi) body2b))
          (pack (cond ((not raw-p) nil)
                      (has-stk-p (reverse (xa-be-x64-leaf-tag-cls stk-cls tags win64-p nil)))
                      (t (reverse (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p nil)))))
-         (fast (xa-be-x64-leaf-fast-body c-sym body2 desc tier pack)))
-    (if (and stk-ok (xa-be-leaf-desc-ok-p desc tier) (xa-be-x64-leaf-final-ok-p fast desc tier c-sym))
-      (vec 'leaf-clone fast desc tier tags stk-cls)
+         (fl-t2-cand (and raw-p (not win64-p) (null (vec-ref r 2)) (fx= (vec-ref r 3) 0) (not has-stk-p) (fx= (xa-be-leaf-mm-al-sz mem-m) 0)))
+         (rs (if fl-t2-cand
+               (xa-be-leaf-pick-reg-saves args (xa-be-x64-leaf-written-masks (xa-append-fast pack body2) 0 0) 3911 11 32767 14)
+               'fail))
+         (fl-t2-p (and fl-t2-cand (not (eq rs 'fail))))
+         (desc1 (if fl-t2-p (xa-be-leaf-mk-desc "x86-64" abi nil t nil 0 nil) desc))
+         (fast (xa-be-x64-leaf-fast-body-ex c-sym body2 desc1 tier pack (if fl-t2-p rs nil))))
+    (if (and stk-ok (xa-be-leaf-desc-ok-p desc1 tier) (xa-be-x64-leaf-final-ok-ex-p fast desc1 tier c-sym (if fl-t2-p rs nil)))
+      (vec 'leaf-clone fast desc1 tier tags stk-cls)
       nil)))
 
-;; Final-stream structural check of `xa_lf_fast_<c-sym>` (Section 3.6): the exact prologue for a framed body, every
-;; `ret` and the bailout `jmp xa_lf_slow_<c-sym>` IMMEDIATELY preceded by the exact epilogue (zero instructions in
-;; between), the bailout label defined exactly once iff Tier 2 and named only by in-clone branches, no stack probe
-;; (op 182), no branch to an undefined label, and nothing but the frame code touching rsp/rbp (the allowlist already
-;; excluded both from the clone body).
-(def xa-be-x64-leaf-final-ok-p (fast d tier c-sym)
+;; Final-stream structural check of `xa_lf_fast_<c-sym>` (Section 3.6): the exact prologue for a framed (or frameless
+;; Tier-2 reg-save) body, every `ret` and the bailout `jmp xa_lf_slow_<c-sym>` IMMEDIATELY preceded by the exact
+;; epilogue (or reg-save bailout stub for frameless Tier 2), the bailout label defined exactly once iff Tier 2 and
+;; named only by in-clone branches, no stack probe (op 182), no branch to an undefined label, and nothing but the frame
+;; code touching rsp/rbp (the allowlist already excluded both from the clone body).
+(def xa-be-x64-leaf-final-ok-p (fast d tier c-sym) (xa-be-x64-leaf-final-ok-ex-p fast d tier c-sym nil))
+(def- xa-be-x64-leaf-final-ok-ex-p (fast d tier c-sym reg-saves)
   (let* ((code (xa-air-list-to-vec fast))
          (lbls (xa-be-leaf-mir-labels code 0 0 (map)))
          (bail (xa-be-leaf-bail-lbl c-sym))
          (slow (xa-be-leaf-slow-lbl c-sym))
-         (pro (if (xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d) nil))
-         (epi-n (fx+ (xa-list-len (xa-be-leaf-desc-cs d)) (if (fx> (xa-be-leaf-desc-n d) 0) 2 1))))
+         (fl-t2 (and (not (xa-be-leaf-desc-framed-p d)) (fx= tier 2)))
+         (pro (cond ((xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d))
+                    (fl-t2 (xa-be-x64-leaf-reg-moves reg-saves t nil))
+                    (t nil)))
+         (epi-n (fx+ (xa-list-len (xa-be-leaf-desc-cs d)) (if (fx> (xa-be-leaf-desc-n d) 0) 2 1)))
+         (stub-ok (or (not fl-t2)
+                      (and (has lbls bail)
+                           (let ((stub (xa-be-x64-leaf-bail-stub-rs d c-sym reg-saves)) (bi (get lbls bail)))
+                             (and (fx= (fx+ bi (xa-list-len stub)) (vec-len code))
+                                  (xa-be-leaf-prefix-eq-p code bi stub)))))))
     (and (equal (vec-ref code 0) (list 0 (xa-be-leaf-fast-lbl c-sym)))
          (xa-be-leaf-mir-cap-ok-p fast 0)
          (xa-be-leaf-prefix-eq-p code 1 pro)
          (if (fx= tier 2) (has lbls bail) (not (has lbls bail)))
-         (xa-be-x64-leaf-final-scan code 0 lbls d epi-n bail slow))))
+         stub-ok
+         (xa-be-x64-leaf-final-scan code 0 lbls d epi-n bail slow (if fl-t2 (fx- (vec-len code) 1) -1)))))
 
 ;; Section 6.3 per-export MIR cap (Sol R1 C4): the complete `xa_lf_fast_<c-sym>` body AFTER frame expansion (prologue,
 ;; Tier-2 raw saves and packing, clone, epilogues, bailout stub) holds at most 2048 MIR instructions, labels excluded
@@ -1914,8 +2018,9 @@
     (t nil)))
 
 ;; Walk the fast body: branches resolve to defined labels (or the slow symbol from the stub), no op 182, and each
-;; `ret` / `jmp slow` of a framed body sits right after the exact epilogue of length epi-n.
-(def- xa-be-x64-leaf-final-scan (code i lbls d epi-n bail slow)
+;; `ret` / `jmp slow` of a framed body sits right after the exact epilogue of length epi-n (for a frameless Tier-2
+;; body, `jmp slow` is allowed ONLY at the verified final stub index `fl-jmp-idx`).
+(def- xa-be-x64-leaf-final-scan (code i lbls d epi-n bail slow fl-jmp-idx)
   (if (fx>= i (vec-len code))
     t
     (let* ((ins (vec-ref code i)) (op (car ins)) (l (xa-be-leaf-mir-br-lbl ins "x86-64")))
@@ -1925,8 +2030,8 @@
              (and (fx>= i epi-n)
                   (xa-be-leaf-prefix-eq-p code (fx- i epi-n) (xa-be-x64-leaf-epilogue d ins))
                   (xa-be-x64-leaf-epi-indep-p code (fx- i 1) (xa-be-x64-leaf-code-pushes code 3 nil) (xa-be-x64-leaf-code-alloc code)))
-             (not (and (equal op 7) (equal l slow))))
-           (xa-be-x64-leaf-final-scan code (fx+ i 1) lbls d epi-n bail slow)))))
+             (or (not (and (equal op 7) (equal l slow))) (fx= i fl-jmp-idx)))
+           (xa-be-x64-leaf-final-scan code (fx+ i 1) lbls d epi-n bail slow fl-jmp-idx)))))
 
 ;; Assemble the three-symbol x86-64 leaf of export c-sym (Section 3.6): `c-sym` (frameless guard: on standard 1..5-GPR
 ;; SysV signatures the single RIP-relative `rt_lib_leaf_gate` load [1 iff `init_state==1 && err_active==0 &&

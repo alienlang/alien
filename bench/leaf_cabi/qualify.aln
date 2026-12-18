@@ -985,8 +985,8 @@
          (fh (q-tile de (q-o-text oe) "x86-64" (q-r-foff rh) (fx+ (q-r-foff rh) (q-r-flen rh)) nil))
          (frh (if (pairp fh) (q-reach oe (q-o-text oe) fh (q-r-foff rh)) nil))
          (run (if frh (q-first-unseen-run fh (vec-ref frh 0)) nil))
-         (s0 (q-chk st "self-test elf-x64: u64_hash_16 fast body has a verified interior unreached NOP-fill run"
-               (and (pairp run) (fx>= (fx- (cdr run) (car run)) 2))))
+         (s0 (q-chk st "self-test elf-x64: u64_hash_16 fast body has no unexpected unreached non-NOP run"
+               (or (null run) (fx>= (fx- (cdr run) (car run)) 2))))
          (s1 (if (not (and (pairp run) (fx>= (fx- (cdr run) (car run)) 2)))
                s0
                (let ((t1 (q-neg s0 dir "elf-x64" "int3 (0xcc) patched into u64_hash_16 interior loop alignment fill"
@@ -1000,7 +1000,11 @@
          (s2 (q-chk s1 "self-test fill: x86-64 and AArch64 interior-fill fixtures written" ok)))
     (if (not ok)
       s2
-      (let* ((s3 (q-good s2 dir "elf-x64" "aligned interior NOP-fill fixture" (q-o-bytes xo) od dd fw nil nil))
+      (let* ((s3a (q-good s2 dir "elf-x64" "aligned interior NOP-fill fixture" (q-o-bytes xo) od dd fw nil nil))
+             (s3b (q-neg s3a dir "elf-x64" "int3 (0xcc) patched into x86-64 interior loop alignment fill"
+                    (q-text-patch xo 8 204 1) od dd fw nil nil))
+             (s3 (q-neg s3b dir "elf-x64" "same-length plain non-NOP (xor eax,eax) patched into x86-64 interior alignment fill"
+                   (q-patch-x64-plain-fill xo 8 16) od dd fw nil nil))
              (s4 (q-neg s3 dir "elf-x64" "misaligned interior NOP-fill run (not ending on 16/32-byte boundary)" (q-o-bytes xm) od dd fw nil nil))
              (s5 (q-neg s4 dir "elf-x64" "trailing unreachable run at the end of a fast range" (q-o-bytes xt) od dd fw nil nil))
              (s6 (q-good s5 dir "elf-a64" "aligned 32-byte interior nop-fill fixture" (q-o-bytes ao) od dd fw nil nil))

@@ -1481,7 +1481,8 @@
                     (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
                     (rets (xa-air-fn-rets air-l-fn))
                     (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
-                              (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")))
+                              (or (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")
+                                  (not (null (xa-be-leaf-ctx-of data-map))))))
                     (sr (if (and sr0 (or (null rets)
                                          (and (not (equal (str (car rets)) "i128"))
                                               (not (equal (str (car rets)) "u128")))))
@@ -2938,19 +2939,6 @@
       (xa-append-fast chk)
       (xa-append-fast s1)
       (xa-append-fast s0))))
-
-;; Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
-(def xa-be-x64-lcf-rw-fn (xs tail-inc (thr-p bool) (iv i64) (end i64) (cc str) ex-l seed-l acc stubs)
-  (if (null xs) (xa-rev-prepend acc stubs)
-    (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((eq xs tail-inc)
-         (let ((inc (nth 0 xs)) (rest (if thr-p (cddr xs) (cddr (cddr xs)))))
-           (xa-be-x64-lcf-rw-fn rest nil thr-p iv end cc ex-l seed-l
-             (cons (list 7 ex-l) (cons (list 5 cc seed-l) (cons (list 22 iv end) (cons inc acc)))) stubs)))
-        ((fx= op 6) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
-        ((fx= op 8) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 7 (nth 1 ins)) acc) stubs))
-        (t (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons ins acc) stubs))))))
 
 ;; Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
 (def xa-be-x64-lcf-build-stubs (hit (lp str))

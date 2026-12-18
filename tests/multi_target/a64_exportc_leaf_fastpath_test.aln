@@ -143,18 +143,21 @@
                     (and (fx>= (alf-count pre "R_AARCH64_ADR_PREL_PG_HI21" 0) 1)
                          (fx>= (alf-count pre "R_AARCH64_ADD_ABS_LO12_NC" 0) 1)))))))))
 
-;; Wave 4A-1 Tier-2 framed leaf (BigInt promotion and a witnessed division bail before any effect): the frameless
-;; guard (1 folded ldar on rt_lib_leaf_gate), then the fp-first frame `stp x29, x30, [sp, #-0x10]!; mov x29, sp; sub sp, sp, #n`, a
-;; `ret`, and the bailout `b` to the general trampoline, which starts at the next `sub sp, sp` (names are not
-;; used: Mach-O renames locals); no call, svc, brk, or TC register.
+;; Wave 4A-1 Tier-2 leaf (BigInt promotion and witnessed division bail before any effect): frameless guard (1 folded
+;; ldar on rt_lib_leaf_gate), then either a frameless register-save fast body (0 stp before the slow trampoline's
+;; `sub sp, sp`) or an fp-first framed body (`stp x29, x30; mov x29, sp; sub sp, sp`), a `ret`, and a bailout `b`
+;; to the general trampoline; no call, svc, brk, or TC register.
 (def- alf-t2-symbol ((sym str) (table (list str)) (rows (list str)) (apple bool)) -> bool !io
   (let* ((addr (alf-sym-address table (if apple (cat "_" sym) sym)))
          (body (if (null addr) nil (alf-symbol-body rows addr)))
-         (pre (alf-prefix-n body 300 2 nil)))
+         (pre1 (alf-prefix-n body 300 1 nil))
+         (fl-p (and (pairp pre1) (fx= (alf-op-count pre1 "stp" 0) 0)))
+         (pre (if fl-p pre1 (alf-prefix-n body 300 2 nil))))
     (alf-check (cat "tier2 " sym)
       (and (pairp pre) (equal (car (alf-inst (car pre))) "adrp")
            (fx= (alf-op-count pre "ldar" 0) 1) (fx= (alf-op-count pre "ldarb" 0) 0)
-           (fx= (alf-op-count pre "stp" 0) 1) (fx> (alf-op-count pre "ret" 0) 0) (fx> (alf-op-count pre "b" 0) 0)
+           (fx= (alf-op-count pre "stp" 0) (if fl-p 0 1))
+           (fx> (alf-op-count pre "ret" 0) 0) (fx> (alf-op-count pre "b" 0) 0)
            (alf-clean pre '("svc" "brk" "bl" "blr" "br" "mrs" "msr") '("x18" "w18" "x28"))))))
 
 ;; Rows up to the k-th `sub sp, sp` (the Tier-2 prologue holds one, the general trampoline starts at the next).
@@ -273,13 +276,14 @@
     (list "" -1 -1)
     (let* ((brk (alf-a64-mem-bracket ln))
            (base (alf-a64-mem-base brk)))
-      (if (or (equal brk "") (equal base "sp") (equal base "x29"))
-        (list "" -1 -1)
-        (if (and (or (equal op "strb") (equal op "sturb") (equal op "stlrb"))
-                 (alf-a64-offset0-p brk)
-                 (pairp (cdr inst)))
-          (list "st-byte0" (alf-a64-reg-num (nth 1 inst)) (alf-a64-reg-num base))
-          (list "st-any" -1 -1))))))
+      (cond
+        ((or (equal brk "") (equal base "sp") (equal base "x29"))
+         (list "" -1 -1))
+        ((and (or (equal op "strb") (equal op "sturb") (equal op "stlrb"))
+              (alf-a64-offset0-p brk)
+              (pairp (cdr inst)))
+         (list "st-byte0" (alf-a64-reg-num (nth 1 inst)) (alf-a64-reg-num base)))
+        (t (list "st-any" -1 -1))))))
 
 ;; True when `inst` has no extra non-comment operand token at index `k` (rejects shifted 3-operand `orr`).
 (def- alf-a64-no-extra-op-p ((inst (list str)) (k i64)) -> bool
@@ -331,15 +335,14 @@
          (v2 (if (fx>= (len inst) 4) (s/replace-all (nth 3 inst) "," "") ""))
          (sr (alf-a64-xreg-num v))
          (sr2 (alf-a64-xreg-num v2)))
-    (if (fx< d 0)
-      -1
-      (cond
-        ((and (equal op "mov") (alf-a64-no-extra-op-p inst 3) (fx>= sr 0)) sr)
-        ((and (equal op "orr") (fx>= (len inst) 4) (alf-a64-no-extra-op-p inst 4)
-              (equal v "xzr") (fx>= sr2 0)) sr2)
-        ((and (equal op "orr") (fx>= (len inst) 4) (alf-a64-no-extra-op-p inst 4)
-              (equal v2 "xzr") (fx>= sr 0)) sr)
-        (t -1)))))
+    (cond
+      ((fx< d 0) -1)
+      ((and (equal op "mov") (alf-a64-no-extra-op-p inst 3) (fx>= sr 0)) sr)
+      ((and (equal op "orr") (fx>= (len inst) 4) (alf-a64-no-extra-op-p inst 4)
+            (equal v "xzr") (fx>= sr2 0)) sr2)
+      ((and (equal op "orr") (fx>= (len inst) 4) (alf-a64-no-extra-op-p inst 4)
+            (equal v2 "xzr") (fx>= sr 0)) sr)
+      (t -1))))
 
 ;; True when `op` is a 1-byte load (`ldrb`/`ldurb`/`ldrsb`/`ldursb`) from offset 0 of a register in `srcm`.
 (def- alf-a64-loads-src0-p ((op str) (ln str) (srcm i64)) -> bool
@@ -528,9 +531,18 @@
     (if (equal ic "nonempty")
       (and close nret (not reopen) (not eret) (fx>= (map-len pst) 2))
       (and reopen eret (not close) (not nret)))
-    (let* ((st (car wl)) (rest (cdr wl))
-           (idx (nth 0 st)) (ph (nth 1 st)) (a0 (nth 2 st)) (a1 (nth 3 st))
-           (zm (nth 4 st)) (nzm (nth 5 st)) (epm (nth 6 st)) (ebm (nth 7 st)) (srcm (nth 8 st)) (zc (nth 9 st))
+    (let* ((st (car wl))
+           (rest (cdr wl))
+           (idx (nth 0 st))
+           (ph (nth 1 st))
+           (a0 (nth 2 st))
+           (a1 (nth 3 st))
+           (zm (nth 4 st))
+           (nzm (nth 5 st))
+           (epm (nth 6 st))
+           (ebm (nth 7 st))
+           (srcm (nth 8 st))
+           (zc (nth 9 st))
            (key (cat (str idx) "|" ph "|" a0 "|" a1 "|" (str zm) "|" (str nzm) "|" (str epm) "|" (str ebm) "|" (str srcm) "|" (str zc))))
       (cond
         ((has vis key) (alf-cfg-init-err rest insns n pcm vis eb-relocs ic reopen close eret nret pst))
@@ -538,11 +550,17 @@
         (t
          (let* ((vis2 (put vis key t))
                 (ins (get insns idx))
-                (kind (nth 1 ins)) (tgt (nth 2 ins))
+                (kind (nth 1 ins))
+                (tgt (nth 2 ins))
                 (na0 (alf-apply-act a0 (nth 3 ins)))
                 (na1 (alf-apply-act a1 (nth 4 ins)))
-                (op (nth 5 ins)) (inst (nth 6 ins)) (st-r (nth 7 ins)) (st-b (nth 8 ins))
-                (ln (nth 9 ins)) (rty (nth 10 ins)) (rtgt (nth 11 ins))
+                (op (nth 5 ins))
+                (inst (nth 6 ins))
+                (st-r (nth 7 ins))
+                (st-b (nth 8 ins))
+                (ln (nth 9 ins))
+                (rty (nth 10 ins))
+                (rtgt (nth 11 ins))
                 (is-eb-adrp (and (equal op "adrp") (equal rty "R_AARCH64_ADR_PREL_PG_HI21")
                                  (not (null (member rtgt eb-relocs)))))
                 (add-sr (if (and (equal op "add") (fx>= (len inst) 3)) (alf-a64-xreg-num (nth 2 inst)) -1))
@@ -582,9 +600,12 @@
               (let ((tidx (get pcm tgt)))
                 (if (null tidx)
                   nil
-                  (let* ((br-r (if (or (equal op "cbz") (equal op "cbnz"))
-                                 (if (pairp (cdr inst)) (alf-a64-reg-num (nth 1 inst)) -1)
-                                 (if (or (equal op "b.eq") (equal op "b.ne")) zc -1)))
+                  (let* ((br-r
+                           (cond
+                             ((or (equal op "cbz") (equal op "cbnz"))
+                              (if (pairp (cdr inst)) (alf-a64-reg-num (nth 1 inst)) -1))
+                             ((or (equal op "b.eq") (equal op "b.ne")) zc)
+                             (t -1)))
                          (is-zbr (or (equal op "cbz") (equal op "b.eq")))
                          (is-nzbr (or (equal op "cbnz") (equal op "b.ne")))
                          (kn-z (and (fx>= br-r 0) (alf-zmask-has zm br-r)))
@@ -756,35 +777,35 @@
 
 ;; Compile/link the optional freestanding host and run it under qemu-aarch64.
 (def- alf-live (dir obj) (!io !fs !fs-ro !exec !try)
-    (let* ((clang (alf-tool "CLANG" "clang" "/usr/bin/clang"))
-           (objcopy (let ((lo (alf-tool "LLVM_OBJCOPY" "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy")))
-                      (if (null lo) (sh/which "objcopy") lo)))
-           (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
-           (lld (alf-tool "LLD" "ld.lld" (at bundled 1)))
-           (qemu (sh/find-qemu-aarch64))
-           (limit (sh/which "timeout")))
-      (cond
-        ((null clang) (print "[SKIP] Linux live: clang not found"))
-        ((null lld) (print "[SKIP] Linux live: ld.lld not found"))
-        ((null qemu) (print "[SKIP] Linux live: qemu-aarch64 not found"))
-        ((null limit) (print "[SKIP] Linux live: timeout not found"))
-        (t (let* ((host (cat dir "/host.c")) (ho (cat dir "/host.o")) (exe (cat dir "/host"))
-                  (pobj (cat dir "/probe.o"))
-                  (has-oc (not (null objcopy)))
-                  (lobj (if has-oc (progn (alf-run (list objcopy "--globalize-symbol=rt_lib_set_init_err" obj pobj)) pobj) obj))
-                  (cc-cmd (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2")
-                                  (append (if has-oc (list "-DALF_HAS_INIT_ERR_PROBE") nil) (list "-c" host "-o" ho)))))
-             (write-file host (cat (alf-host-start) (alf-host-main)))
-             (alf-run cc-cmd)
-             (alf-run (list lld "-static" "-o" exe ho lobj))
-             (let ((out (alf-run (list limit "60" qemu exe))))
-               (if has-oc
-                 (alf-check "Linux qemu: range, dirty bits, state, pending error, init error clear/reopen, shutdown"
-                   (and (s/contains out "INIT_ERR_PROBE_OK") (s/contains out "ALL_OK")))
-                 (progn
-                   (print "[SKIP] Linux qemu: init error clear/reopen probe: llvm-objcopy/objcopy not found")
-                   (alf-check "Linux qemu: range, dirty bits, state, pending error, shutdown"
-                     (s/contains out "ALL_OK"))))))))))
+  (let* ((clang (alf-tool "CLANG" "clang" "/usr/bin/clang"))
+         (objcopy (let ((lo (alf-tool "LLVM_OBJCOPY" "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy")))
+                    (if (null lo) (sh/which "objcopy") lo)))
+         (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
+         (lld (alf-tool "LLD" "ld.lld" (at bundled 1)))
+         (qemu (sh/find-qemu-aarch64))
+         (limit (sh/which "timeout")))
+    (cond
+      ((null clang) (print "[SKIP] Linux live: clang not found"))
+      ((null lld) (print "[SKIP] Linux live: ld.lld not found"))
+      ((null qemu) (print "[SKIP] Linux live: qemu-aarch64 not found"))
+      ((null limit) (print "[SKIP] Linux live: timeout not found"))
+      (t (let* ((host (cat dir "/host.c")) (ho (cat dir "/host.o")) (exe (cat dir "/host"))
+                (pobj (cat dir "/probe.o"))
+                (has-oc (not (null objcopy)))
+                (lobj (if has-oc (progn (alf-run (list objcopy "--globalize-symbol=rt_lib_set_init_err" obj pobj)) pobj) obj))
+                (cc-cmd (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2")
+                                (append (if has-oc (list "-DALF_HAS_INIT_ERR_PROBE") nil) (list "-c" host "-o" ho)))))
+           (write-file host (cat (alf-host-start) (alf-host-main)))
+           (alf-run cc-cmd)
+           (alf-run (list lld "-static" "-o" exe ho lobj))
+           (let ((out (alf-run (list limit "60" qemu exe))))
+             (if has-oc
+               (alf-check "Linux qemu: range, dirty bits, state, pending error, init error clear/reopen, shutdown"
+                 (and (s/contains out "INIT_ERR_PROBE_OK") (s/contains out "ALL_OK")))
+               (progn
+                 (print "[SKIP] Linux qemu: init error clear/reopen probe: llvm-objcopy/objcopy not found")
+                 (alf-check "Linux qemu: range, dirty bits, state, pending error, shutdown"
+                   (s/contains out "ALL_OK"))))))))))
 
 ;; Compile and audit the remaining AArch64 library targets in order.
 (def- alf-targets (targets alien od dir src) (!io !exec)
