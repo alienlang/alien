@@ -1,0 +1,145 @@
+;;; ./ext/ml/embed/embed_packer.aln
+;;; Pure-.aln O(B + 64) Length-Sorted Ragged Batch Packer + 3D MRoPE Position Builder
+;;; Phase 2 optimized: zero-repack direct packed-str concatenation (ZERO per-token loop!).
+
+(module embed_packer
+  (export PackedBatch make-packedbatch
+          packedbatch-b packedbatch-total-toks packedbatch-order
+          packedbatch-tok-bytes packedbatch-cu-bytes packedbatch-pos-bytes
+          packedbatch-odim-bytes
+          pack-text-batch-sorted pack-text-batch-nosort
+          pack-packed-str-batch-sorted
+          build-mrope-pos3d-bytes pack-img-desc-bytes)
+  (import embed_ffi :as ffi)
+
+  (struct PackedBatch
+    (b i64)
+    (total-toks i64)
+    (order (vec i64))        ;; packed_idx -> orig_idx
+    (tok-bytes str)          ;; [T] LE i32
+    (cu-bytes str)           ;; [B+1] LE i32
+    (pos-bytes str)          ;; [T] LE i32
+    (odim-bytes str)) ;; [B] LE i32
+
+  ;; Precomputed 0..8191 LE u32 position ramp for O(1) sub-slice copy per sequence!
+  (def- build-pos-ramp ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (build-pos-ramp (fx+ i 1) n (strbuf-push-u32! sb i))))
+
+  ;; Clamped K=64 bin index: bin = min(63, (len - 1) >> 7)
+  (def- len-bin ((n i64)) -> i64
+    (if (fx<= n 1) 0
+      (let ((b (fxshr (fx- n 1) 7)))
+        (if (fx> b 63) 63 b))))
+
+  ;; Zero-append linear prepend across bins 0..63 (walking 0->63 and reversing -> decreasing-bin order, O(1) cons!)
+  (def- prepend-bin-str ((seqs (vec str)) (i i64) (n i64) (target i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (let ((b (len-bin (fxshr (len (at seqs i)) 2))))
+        (prepend-bin-str seqs (fx+ i 1) n target (if (fx= b target) (cons i acc) acc)))))
+
+  (def- build-order-bins-str ((seqs (vec str)) (n i64) (bin i64) (acc (list i64))) -> (list i64)
+    (if (fx> bin 63) (reverse acc)
+      (build-order-bins-str seqs n (fx+ bin 1) (prepend-bin-str seqs 0 n bin acc))))
+
+  (def- identity-order ((i i64) (n i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (identity-order (fx+ i 1) n (cons i acc))))
+
+  (def- sum-str-toks ((seqs (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (sum-str-toks seqs (fx+ i 1) n (fx+ acc (fxshr (len (at seqs i)) 2)))))
+
+  ;; Bulk memcpy concatenation of already-packed LE u32 token byte strings!
+  (def- concat-toks-str ((seqs (vec str)) (order (vec i64)) (idx i64) (cnt i64) (sb !strbuf)) -> str
+    (if (fx>= idx cnt) (strbuf-to-str sb)
+      (concat-toks-str seqs order (fx+ idx 1) cnt (strbuf-push-str! sb (at seqs (at order idx))))))
+
+  ;; Bulk memcpy of precomputed 0..n-1 position ramp slices!
+  (def- concat-pos-ramp ((seqs (vec str)) (order (vec i64)) (ramp str) (idx i64) (cnt i64) (sb !strbuf)) -> str
+    (if (fx>= idx cnt) (strbuf-to-str sb)
+      (let ((nb (len (at seqs (at order idx)))))
+        (concat-pos-ramp seqs order ramp (fx+ idx 1) cnt (strbuf-push-str! sb (sub ramp 0 nb))))))
+
+  (def- pack-cu-str ((seqs (vec str)) (order (vec i64)) (idx i64) (cnt i64) (off i64) (sb !strbuf)) -> str
+    (if (fx>= idx cnt) (strbuf-to-str sb)
+      (let* ((n (fxshr (len (at seqs (at order idx))) 2))
+             (off2 (fx+ off n)))
+        (pack-cu-str seqs order (fx+ idx 1) cnt off2 (strbuf-push-u32! sb off2)))))
+
+  (def- pack-odim-loop ((idx i64) (cnt i64) (out-dim i64) (sb !strbuf)) -> str
+    (if (fx>= idx cnt) (strbuf-to-str sb)
+      (pack-odim-loop (fx+ idx 1) cnt out-dim (strbuf-push-u32! sb out-dim))))
+
+  ;; Ultra-fast zero-repack sorted ragged batch packer (takes packed LE u32 strings directly!).
+  (def- pack-packed-str-with-order ((seqs (vec str)) (order (vec i64)) (out-dim i64) (ramp str)) -> PackedBatch
+    (let* ((cnt (len seqs))
+           (total (sum-str-toks seqs 0 cnt 0))
+           (tok-b (concat-toks-str seqs order 0 cnt (strbuf-new (fxshl total 2))))
+           (pos-b (concat-pos-ramp seqs order ramp 0 cnt (strbuf-new (fxshl total 2))))
+           (cu-b  (pack-cu-str seqs order 0 cnt 0 (strbuf-push-u32! (strbuf-new (fxshl (fx+ cnt 1) 2)) 0)))
+           (od-b  (pack-odim-loop 0 cnt out-dim (strbuf-new (fxshl cnt 2)))))
+      (make-packedbatch cnt total order tok-b cu-b pos-b od-b)))
+
+  (def pack-packed-str-batch-sorted ((seqs (vec str)) (out-dim i64) (ramp str)) -> PackedBatch
+    (let* ((cnt (len seqs))
+           (order (if (fx<= cnt 1)
+                    (identity-order 0 cnt nil)
+                    (apply vec (build-order-bins-str seqs cnt 0 nil)))))
+      (pack-packed-str-with-order seqs order out-dim ramp)))
+
+  ;; Compatibility wrappers for i32-vec inputs
+  (def- i32vec->str ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (i32vec->str v (fx+ i 1) n (strbuf-push-u32! sb (i32-vec-ref v i)))))
+
+  (def- i32vecs->strs ((vs (vec i32-vec)) (i i64) (n i64) (acc (list str))) -> (vec str)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (let* ((v (at vs i)) (l (i32-vec-len v)))
+        (i32vecs->strs vs (fx+ i 1) n (cons (i32vec->str v 0 l (strbuf-new (fxshl l 2))) acc)))))
+
+  (def pack-text-batch-sorted ((seqs (vec i32-vec)) (out-dim i64)) -> PackedBatch
+    (let ((ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
+      (pack-packed-str-batch-sorted (i32vecs->strs seqs 0 (len seqs) nil) out-dim ramp)))
+
+  (def pack-text-batch-nosort ((seqs (vec i32-vec)) (out-dim i64)) -> PackedBatch
+    (let* ((cnt (len seqs))
+           (ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
+      (pack-packed-str-with-order (i32vecs->strs seqs 0 cnt nil) (identity-order 0 cnt nil) out-dim ramp)))
+
+  ;; Exact Qwen3-VL 3D MRoPE [T, 3] LE i32 builder
+  (def- push-pos3-trip! ((sb !strbuf) (pt i64) (ph i64) (pw i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb pt) ph) pw))
+
+  (def- push-text-pos3! ((sb !strbuf) (cur i64) (cnt i64)) -> !strbuf
+    (if (fx<= cnt 0) sb
+      (push-text-pos3! (push-pos3-trip! sb cur cur cur) (fx+ cur 1) (fx- cnt 1))))
+
+  (def- push-vis-pos3! ((sb !strbuf) (base i64) (r i64) (c i64) (mgh i64) (mgw i64)) -> !strbuf
+    (cond
+      ((fx>= r mgh) sb)
+      ((fx>= c mgw) (push-vis-pos3! sb base (fx+ r 1) 0 mgh mgw))
+      (t
+       (push-vis-pos3! (push-pos3-trip! sb base (fx+ base r) (fx+ base c)) base r (fx+ c 1) mgh mgw))))
+
+  (def build-mrope-pos3d-bytes ((prefix-len i64) (mgh i64) (mgw i64) (suffix-len i64)) -> str
+    (let* ((n-vis (fx* mgh mgw))
+           (tot (fx+ prefix-len (fx+ n-vis suffix-len)))
+           (resume (fx+ prefix-len (if (fx> mgh mgw) mgh mgw))))
+      (strbuf-to-str
+        (push-text-pos3!
+          (push-vis-pos3!
+            (push-text-pos3! (strbuf-new (fx* tot 12)) 0 prefix-len)
+            prefix-len 0 0 mgh mgw)
+          resume suffix-len))))
+
+  (def pack-img-desc-bytes ((owner i64) (h i64) (w i64) (tok-start i64) (rgb-off i64)) -> str
+    (let* ((lo (fxand rgb-off 4294967295))
+           (hi (fxand (fxshr rgb-off 32) 4294967295)))
+      (strbuf-to-str
+        (strbuf-push-u32!
+          (strbuf-push-u32!
+            (strbuf-push-u32!
+              (strbuf-push-u32!
+                (strbuf-push-u32!
+                  (strbuf-push-u32! (strbuf-new 24) owner) h) w) tok-start) lo) hi)))))
