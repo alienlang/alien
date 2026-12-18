@@ -4,6 +4,7 @@
 ;;; was checked independently (a bitwise Castagnoli CRC32C and a separate decoder of the value encoding).
 
 (import result :as res)
+(import db_mobile.scalar :as sl)
 (import db_mobile.proto :as p)
 
 ;; Test assertion helper: the name documents the check; the result is the check itself (pure, no output).
@@ -431,6 +432,124 @@
        (chk "34 MiB - 3 B joint wire + charge accepted (charge < 24 MiB)" (check-joint-ceiling 11435751 t))
        (chk "34 MiB + 6 B joint wire + charge rejected (charge < 24 MiB)" (check-joint-ceiling 11435752 nil))))
 
+;; Independent byte-by-byte RFC 3629 UTF-8 reference oracle over raw[i..end) (zero SIMD/SWAR).
+(def- ref-utf8-loop ((raw str) (i i64) (end i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((b0 (at raw i)))
+      (cond
+        ((fx< b0 128) (ref-utf8-loop raw (fx+ i 1) end))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (and (fx< (fx+ i 1) end) (fx= (fxand (at raw (fx+ i 1)) 192) 128))
+           (ref-utf8-loop raw (fx+ i 2) end)
+           nil))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (fx< (fx+ i 2) end)
+           (let ((b1 (at raw (fx+ i 1))) (b2 (at raw (fx+ i 2))))
+             (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                      (not (and (fx= b0 224) (fx< b1 160)))
+                      (not (and (fx= b0 237) (fx>= b1 160))))
+               (ref-utf8-loop raw (fx+ i 3) end)
+               nil))
+           nil))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (fx< (fx+ i 3) end)
+           (let ((b1 (at raw (fx+ i 1))) (b2 (at raw (fx+ i 2))) (b3 (at raw (fx+ i 3))))
+             (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                      (not (and (fx= b0 240) (fx< b1 144)))
+                      (not (and (fx= b0 244) (fx>= b1 144))))
+               (ref-utf8-loop raw (fx+ i 4) end)
+               nil))
+           nil))
+        (t nil)))))
+
+;; Reference oracle matching dbm-utf8-range-p bounds + RFC 3629 semantics.
+(def- ref-utf8-range-p ((raw str) (i i64) (end i64)) -> bool
+  (if (or (fx< i 0) (fx< end i) (fx> end (len raw))) nil (ref-utf8-loop raw i end)))
+
+;; Deterministic LCG step for Group 12 UTF-8 slice differential fuzzing.
+(def- g12-rng ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Build a mixed ASCII + valid 2/3/4-byte UTF-8 + occasional random-byte buffer of ~n bytes.
+(def- g12-gen-buf ((rem i64) (s i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) s)
+    (let* ((s1 (g12-rng s)) (kind (fxmod s1 8)) (s2 (g12-rng s1)))
+      (cond
+        ((fx< kind 4) (g12-gen-buf (fx- rem 1) s2 (strbuf-push-byte! sb (fx+ 97 (fxmod s2 26)))))
+        ((fx= kind 4) (g12-gen-buf (fx- rem 2) s2 (strbuf-push-byte! (strbuf-push-byte! sb 195) 169)))
+        ((fx= kind 5) (g12-gen-buf (fx- rem 3) s2 (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 226) 130) 172)))
+        ((fx= kind 6) (g12-gen-buf (fx- rem 4) s2
+                                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 240) 159) 152) 128)))
+        (t (g12-gen-buf (fx- rem 1) s2 (strbuf-push-byte! sb (fxand s2 255))))))))
+
+;; Check dbm-utf8-range-p against ref-utf8-range-p over 512 randomized interior and suffix slices.
+(def- g12-fuzz-loop ((k i64) (s i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (let* ((s1 (g12-rng s)) (n (fx+ 1 (fxmod s1 24)))
+           (pr (g12-gen-buf n s1 (strbuf-new (fx+ n 4))))
+           (buf (car pr)) (bn (len buf))
+           (s2 (g12-rng (cdr pr))) (lo (fxmod s2 (fx+ bn 1)))
+           (s3 (g12-rng s2)) (hi (fx+ lo (fxmod s3 (fx+ (fx- bn lo) 1))))
+           (ok1 (eq (sl/dbm-utf8-range-p buf lo hi) (ref-utf8-range-p buf lo hi)))
+           (ok2 (eq (sl/dbm-utf8-range-p buf lo bn) (ref-utf8-range-p buf lo bn))))
+      (if (and ok1 ok2) (g12-fuzz-loop (fx- k 1) s3) nil))))
+
+;; Check full slice (SIMD), short-tail interior slice (bounded SIMD), and long-tail interior slice (SWAR) vs oracle.
+(def- g12-chk-pair ((s str) (want bool)) -> bool
+  (let* ((n (len s))
+         (bff (bytes-byte 255))
+         (ext1 (cat s bff))
+         (ext2 (cat s bff "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    (and (eq (sl/dbm-utf8-range-p s 0 n) want)
+         (eq (sl/dbm-utf8-range-p ext1 0 n) want)
+         (eq (sl/dbm-utf8-range-p ext2 0 n) want)
+         (eq (ref-utf8-range-p ext2 0 n) want))))
+
+;; Group 12: dbm-utf8-range-p bounded SWAR + SIMD differential parity across all alignment & RFC 3629 boundaries.
+(def- g-utf8-range () -> bool
+  (let ((b80 (bytes-byte 128)) (bff (bytes-byte 255)))
+    (and
+      ;; Bounds & empty slices + SWAR tail exact-end checks (kills <= i end and SWAR length off-by-ones)
+      (chk "utf8 range negative i" (not (sl/dbm-utf8-range-p "abcd" -1 2)))
+      (chk "utf8 range end < i" (not (sl/dbm-utf8-range-p "abcd" 3 2)))
+      (chk "utf8 range end > len" (not (sl/dbm-utf8-range-p "abcd" 0 5)))
+      (chk "utf8 range empty interior" (sl/dbm-utf8-range-p (cat bff bff) 1 1))
+      (chk "utf8 range exact 4-byte ASCII inside 5-byte ASCII" (sl/dbm-utf8-range-p "abcde" 0 4))
+      (chk "utf8 range 2-byte ASCII inside 3-byte ASCII" (sl/dbm-utf8-range-p "abc" 0 2))
+      (chk "utf8 range ASCII slice inside bad outer" (sl/dbm-utf8-range-p (cat bff "abcdefgh" bff) 1 9))
+      ;; Invalid 0x80 at every lane 0..3 of a 4-byte SWAR word (kills dropped bytes of 0x80808080 mask)
+      (chk "utf8 swar lane 0 bad 0x80" (g12-chk-pair (cat b80 "abc") nil))
+      (chk "utf8 swar lane 1 bad 0x80" (g12-chk-pair (cat "a" b80 "bc") nil))
+      (chk "utf8 swar lane 2 bad 0x80" (g12-chk-pair (cat "ab" b80 "c") nil))
+      (chk "utf8 swar lane 3 bad 0x80" (g12-chk-pair (cat "abc" b80) nil))
+      ;; Byte right after a 4-byte ASCII SWAR word (kills +5 step mutation) and word-start / DEL tail pins
+      (chk "utf8 byte 4 after swar word bad" (g12-chk-pair (cat "abcd" bff) nil))
+      (chk "utf8 swar word start bad 0x80" (g12-chk-pair (cat b80 "abcd") nil))
+      (chk "utf8 swar word 2 lane 0 bad 0x80" (g12-chk-pair (cat "abcd" b80 "abcd") nil))
+      (chk "utf8 tail valid DEL 0x7f" (g12-chk-pair (cat "ab" (bytes-byte 127)) t))
+      (chk "utf8 leading DEL 0x7f" (g12-chk-pair (cat (bytes-byte 127) "ab") t))
+      (chk "utf8 swar word 2 valid DEL 0x7f" (g12-chk-pair (cat "abcd" (bytes-byte 127)) t))
+      (chk "utf8 tail byte 0 bad" (g12-chk-pair bff nil))
+      (chk "utf8 tail byte 1 bad 0x80" (g12-chk-pair (cat "a" b80) nil))
+      (chk "utf8 tail byte 1 bad 0xff" (g12-chk-pair (cat "a" bff) nil))
+      ;; RFC 3629 2/3/4-byte valid & invalid boundaries (overlong, surrogate, >U+10FFFF, truncated at end)
+      (chk "utf8 valid 2B+3B+4B" (g12-chk-pair (unhex "61c280dfbfe0a080ed9fbfee8080efbfbff0908080f48fbfbf7a") t))
+      (chk "utf8 overlong 2B c080" (g12-chk-pair (unhex "61626364c080") nil))
+      (chk "utf8 overlong 2B c180" (g12-chk-pair (unhex "61626364c180") nil))
+      (chk "utf8 overlong 3B e09f80" (g12-chk-pair (unhex "61626364e09f80") nil))
+      (chk "utf8 surrogate eda080" (g12-chk-pair (unhex "61626364eda080") nil))
+      (chk "utf8 overlong 4B f08f8080" (g12-chk-pair (unhex "61626364f08f8080") nil))
+      (chk "utf8 above U+10FFFF f4908080" (g12-chk-pair (unhex "61626364f4908080") nil))
+      (chk "utf8 invalid 4B lead f5808080" (g12-chk-pair (unhex "61626364f5808080") nil))
+      (chk "utf8 truncated 2B at end" (not (sl/dbm-utf8-range-p (unhex "c3a9") 0 1)))
+      (chk "utf8 truncated 3B at end" (not (sl/dbm-utf8-range-p (unhex "e282ac") 0 2)))
+      (chk "utf8 truncated 4B at end" (not (sl/dbm-utf8-range-p (unhex "f09f9880") 0 3)))
+      ;; 512 randomized interior & suffix slices vs independent byte-by-byte RFC 3629 oracle
+      (chk "utf8 512-case differential fuzz vs RFC 3629 oracle" (g12-fuzz-loop 512 424242)))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond
@@ -445,4 +564,5 @@
     ((not (g-bits)) 9)
     ((not (g-shared)) 10)
     ((not (g-ceilings)) 11)
+    ((not (g-utf8-range)) 12)
     (t 0)))
