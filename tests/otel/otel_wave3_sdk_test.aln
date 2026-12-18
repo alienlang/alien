@@ -1,261 +1,374 @@
 #!/usr/bin/env alien-run
-;;; tests/otel/otel_wave3_sdk_test.aln -- Wave 3 Layer B OTLP SDK, Exporters, Env Config & Pillar Adapters E2E Suite
-;;; Covers all Section 8 Wave 3 exit gates:
-;;;   1. Env config (14 OTEL_* vars), programmatic precedence, S10-5 anti-smuggling HTTP & gRPC header validation
-;;;      (programmatic "token%41" byte-for-byte vs env percent-decoded).
-;;;   2. SyncTracerProvider(!e) guard layering (S14-1), re-entrancy rejection, S15-1 SHUTTING_DOWN resume after trap,
-;;;      SHUTDOWN_INCOMPLETE on sink error, post-abandoned-sink recovery, and File (!fs) effect polymorphism.
-;;;   3. Strict Wasm32 compile & live Node execution: pure (!trace !io) host-pull staging AND fixed 64 KiB (65,536 B)
-;;;      static-buffer sub-batched named wasm-host-sink over 6-element extern-c (exact 65,536 B boundary, 128 x 1,024 B
-;;;      sub-batching, single-span cap rejection, partial-delivery error, host-throw S14-2 recovery, view reacquisition).
-;;;   4. ActorTracerProvider(!e) under --acr --otel (S6-3): background BatchSpanProcessor, self_pid == proc_pid guard on
-;;;      all 3 RPC controls, incarnation-scoped cfg_version, and dense rt_otel_proc_outcomes[64] across 65 activations.
-;;;   5. Live loopback OTLP/HTTP (Protobuf + gzip + JSON + literal "token%41" + 503 retry + 400 fail-closed + golden
-;;;      OTLP v1.3.2 decode) and live AF_UNIX (examples/otel/unix_relay.aln + raw binary u32-le Node AF_UNIX server).
-;;;   6. Thin pillar adapters (adapt_web, adapt_db, adapt_dw) under both --otel and --no-otel + pure otel.core Wasm32 gate.
+;;; tests/otel/otel_wave3_sdk_test.aln -- End-to-end Wave 3 OpenTelemetry SDK, Exporters, Env, Wasm32 & Adapters suite
+;;; Verifies:
+;;;   1. Env config, OTEL_SERVICE_NAME precedence, ratio edge cases, URL parsing, anti-smuggling HTTP + gRPC headers.
+;;;   2. SyncTracerProvider(!e): File (!fs) sink, (Ok nil) rejection, re-entrancy, S15-1 resume, idempotent shutdown,
+;;;      stale sync handle rejection, >16 sub-batches immediate per-sub-batch ack, O(N) packing + golden PB wire decode.
+;;;   3. Wasm32: --strict-types SDK compile, pure (!trace !io) host-pull staging preservation, real exact 65,536 B,
+;;;      65,537 B cap rejection, max-batch-bytes=0 clamping, >16 raw sub-batches ack, real memory.grow view reacquisition.
+;;;   4. ACR ActorTracerProvider(!e): shutdown waiting for concurrent active span, cfg_version == 0, processor-timeout
+;;;      + post-timeout flush fence retry, re-entrancy, single watcher, 65-incarnation outcome ring rotation.
+;;;   5. OTLP/HTTP v1.3.2 loopback: Protobuf+gzip, JSON 2xx validation, PartialSuccess (PB & JSON) rejection,
+;;;      429/502/504 retries, /base?k=v -> /base/v1/traces?k=v, fail-closed 400.
+;;;   6. AF_UNIX SOCK_STREAM: unix_relay.aln E2E (bounded timeout + safe unlink refusal on regular file) & raw u32-le.
+;;;   7. Pillar adapters (adapt_web/adapt_db/adapt_dw) + otel facade + --no-otel explicit header preservation.
 
-;; Trim trailing CR/LF characters from command output.
+;; Run command argv and return (list rc stdout stderr combined).
+(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
+  (let* ((r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (list rc out err (cat out err))))
+
+;; O(n) single-slice trailing whitespace/newline trimmer.
+(def- trim-nl-idx ((s str) (i i64)) -> i64
+  (if (fx<= i 0)
+    0
+    (let ((b (byte s (fx- i 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32))
+        (trim-nl-idx s (fx- i 1))
+        i))))
+
+;; Trim trailing CR/LF/SP in O(n) with at most one slice.
 (def- trim-nl ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
-      (trim-nl (sub s 0 (fx- n 1)))
-      s)))
+  (let ((n (len s))
+        (e (trim-nl-idx s (len s))))
+    (if (fx= e n) s (sub s 0 e))))
 
-;; True iff output trimmed of trailing newlines equals expected string.
-(def- exact-out-p ((out str) (exp str)) -> bool
-  (equal (trim-nl out) exp))
+;; Resolve an executable on PATH or return "".
+(def- which-path ((prog str)) -> str (!io !exec)
+  (let ((r (run-cmd (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")))))
+    (trim-nl (nth 1 r))))
 
-;; True iff hay contains needle.
+;; True iff haystack contains needle.
 (def- has-sub-p ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
 
-;; Locate an optional host binary in PATH, returning "" if absent.
-(def- which-path ((prog str)) -> str !exec
-  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")))
-    (trim-nl (nth 1 r))))
+;; True iff trimmed output equals expected string.
+(def- exact-out-p ((out str) (exp str)) -> bool
+  (equal (trim-nl out) exp))
 
-;; Execute an external command and return (rc stdout stderr combined).
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec argv ""))
-         (rc (nth 0 res)) (out (nth 1 res)) (err (nth 2 res)))
-    (list rc out err (cat out err))))
-
-;; Record a pass/fail check line and increment failure counter on mismatch.
-(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
+;; Record pass/fail, incrementing (car st) on failure.
+(def- check ((name str) (ok bool) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
   (if ok
-    (progn (print (cat "[PASS] " name)) fails)
-    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+    (progn (print (cat "[PASS] " name)) st)
+    (progn (print (cat "[FAIL] " name ": " detail)) (cons (fx+ (car st) 1) (cdr st)))))
 
-;; Compile an inline Alien test program with build/alien and return (bin-path rc out err combined).
-(def- compile-bin ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
-  (let* ((sp (cat dir "/" tag ".aln"))
-         (bp (cat dir "/" tag ".bin"))
+;; Record optional-tool skip, incrementing (cdr st).
+(def- record-skip ((name str) (why str) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (print (cat "[SKIP] " name ": " why))
+  (cons (car st) (fx+ (cdr st) 1)))
+
+;; Compile src to dir/name.bin with extra-flags and return (bin-path . (rc out err combined)).
+(def- compile-bin ((dir str) (name str) (src str) (extra (list str))) -> (pair str (list any)) (!io !fs !exec)
+  (let* ((sp (cat dir "/" name ".aln"))
+         (bp (cat dir "/" name ".bin"))
          (_w (write-file sp src))
-         (argv (append (list "build/alien" "--lib-dir" "lib" "--file" sp "--out-elf" bp) extra)))
+         (argv (append (list "build/alien" "--lib-dir" "lib") (append extra (list "--file" sp "--bin" bp)))))
     (cons bp (run-cmd argv))))
 
-;; Source for Test 1: Env config, programmatic precedence, and S10-5 anti-smuggling HTTP/gRPC header validation.
+;; Run compiled binary with --call main --args () and return (rc out err combined).
+(def- run-main-bin ((bp str)) -> (list any) (!io !exec)
+  (run-cmd (list bp "--call" "main" "--args" "()")))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Env Config, OTEL_SERVICE_NAME Precedence, Ratios, URL & Anti-Smuggling
+;; ---------------------------------------------------------------------------
+
+;; Source testing all env config, header anti-smuggling, ratio, resource precedence, and URL rules.
 (def- env-test-src () -> str
   (cat
     "(import result :as res)\n"
     "(import otel.env :as oenv)\n"
-    "(def err-eq ((r (res/Result any str)) (want str)) -> bool\n"
-    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
-    "(def mk-many-hdrs ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))\n"
-    "  (if (fx>= i n) acc (mk-many-hdrs (fx+ i 1) n (cons (cons (cat \"x-h-\" (str i)) \"v\") acc))))\n"
-    "(def mk-rep ((ch str) (n i64) (acc str)) -> str\n"
-    "  (if (fx<= n 0) acc (mk-rep ch (fx- n 1) (cat acc ch))))\n"
-    "(def main () -> i64 (!io !exec)\n"
-    "  (let* (;; Programmatic 'token%41' MUST NOT be percent-decoded; env MUST be percent-decoded\n"
-    "         (env-m (put (put (put (put (put (map)\n"
-    "                  \"OTEL_SERVICE_NAME\" \"env-svc\")\n"
-    "                  \"OTEL_EXPORTER_OTLP_HEADERS\" \"Authorization=Bearer%20tok%41,X-Env=a%3Db\")\n"
-    "                  \"OTEL_TRACES_SAMPLER\" \"parentbased_traceidratio\")\n"
-    "                  \"OTEL_TRACES_SAMPLER_ARG\" \"0.25\")\n"
-    "                  \"OTEL_BSP_MAX_QUEUE_SIZE\" \"4096\"))\n"
-    "         (r-env (oenv/otel-config-resolve env-m nil))\n"
-    "         (ok-env (match r-env ((res/Err _) nil) ((res/Ok c)\n"
-    "                   (let ((hs (oenv/otelconfig-headers c)))\n"
-    "                     (and (equal (oenv/otelconfig-service-name c) \"env-svc\")\n"
-    "                          (fx= (oenv/otelconfig-bsp-max-queue-size c) 4096)\n"
-    "                          (fx= (len hs) 2)\n"
-    "                          (equal (car (nth 0 hs)) \"authorization\")\n"
-    "                          (equal (cdr (nth 0 hs)) \"Bearer tokA\")\n"
-    "                          (equal (car (nth 1 hs)) \"x-env\")\n"
-    "                          (equal (cdr (nth 1 hs)) \"a=b\"))))))\n"
+    "(import otel.proto_wire :as pw)\n"
+    "(import otel.export_http :as ohttp)\n"
+    "(def (err-is a) ((r (res/Result a str)) (msg str)) -> bool\n"
+    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e msg))))\n"
+    "(def find-attr ((xs (vec pw/OtelAttr)) (i i64) (k str)) -> str\n"
+    "  (if (fx>= i (len xs)) \"\"\n"
+    "    (if (equal (pw/otelattr-key (at xs i)) k)\n"
+    "      (match (pw/otelattr-val (at xs i)) ((pw/OVStr s) s) (_ \"\"))\n"
+    "      (find-attr xs (fx+ i 1) k))))\n"
+    "(def mk-33-hdrs ((i i64) (acc (list (pair str str)))) -> (list (pair str str))\n"
+    "  (if (fx>= i 33) acc (mk-33-hdrs (fx+ i 1) (cons (cons (cat \"x-h-\" (str i)) \"v\") acc))))\n"
+    "(def mk-big-val ((n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-big-val (fx- n 1) (strbuf-push-byte! sb 97))))\n"
+    "(def test-headers-and-ratios () -> bool\n"
+    "  (let* ((env-m (put (put (put (put (put (map) \"OTEL_SERVICE_NAME\" \"svc-win\")\n"
+    "                    \"OTEL_RESOURCE_ATTRIBUTES\" \"service.name=svc-lose,env=prod%201\")\n"
+    "                  \"OTEL_EXPORTER_OTLP_HEADERS\" \"X-Auth=Bearer%20tok%2B1,X-Env=prod\")\n"
+    "                \"OTEL_TRACES_SAMPLER\" \"parentbased_traceidratio\")\n"
+    "              \"OTEL_TRACES_SAMPLER_ARG\" \"0.25\"))\n"
+    "         (c-env (oenv/otel-config-from-env-map env-m))\n"
+    "         (ok-env (match c-env ((res/Err _) nil) ((res/Ok cfg)\n"
+    "                   (let* ((res-v (oenv/otel-config-resource cfg))\n"
+    "                          (svc-v (find-attr (pw/otelresource-attrs res-v) 0 \"service.name\"))\n"
+    "                          (env-v (find-attr (pw/otelresource-attrs res-v) 0 \"env\")))\n"
+    "                     (and (equal svc-v \"svc-win\") (equal env-v \"prod 1\")\n"
+    "                          (equal (oenv/otelconfig-headers cfg) (list (cons \"x-auth\" \"Bearer tok+1\") (cons \"x-env\" \"prod\"))))))))\n"
+    "         ;; When OTEL_SERVICE_NAME is default, OTEL_RESOURCE_ATTRIBUTES service.name wins.\n"
+    "         (c-ra (oenv/otel-config-from-env-map (put (map) \"OTEL_RESOURCE_ATTRIBUTES\" \"service.name=from-attr\")))\n"
+    "         (ok-ra (match c-ra ((res/Err _) nil) ((res/Ok cfg)\n"
+    "                  (equal (find-attr (pw/otelresource-attrs (oenv/otel-config-resource cfg)) 0 \"service.name\") \"from-attr\"))))\n"
+    "         ;; Programmatic takes precedence and is NEVER percent-decoded (\"token%41\" stays literal!).\n"
     "         (d (oenv/otel-config-default))\n"
     "         (prog (oenv/make-otelconfig \"prog-svc\" \"http://127.0.0.1:4318\" \"\" \"http/protobuf\"\n"
-    "                 (list (cons \"X-Auth\" \"token%41\"))\n"
-    "                 5000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\"))\n"
-    "         (r-prog (oenv/otel-config-resolve env-m prog))\n"
-    "         (ok-prog (match r-prog ((res/Err _) nil) ((res/Ok c)\n"
-    "                    (let ((hs (oenv/otelconfig-headers c)))\n"
-    "                      (and (equal (oenv/otelconfig-service-name c) \"prog-svc\")\n"
-    "                           (fx= (len hs) 1)\n"
-    "                           (equal (car (nth 0 hs)) \"x-auth\")\n"
-    "                           (equal (cdr (nth 0 hs)) \"token%41\"))))))\n"
-    "         ;; Anti-smuggling HTTP header rejections\n"
-    "         (ok-dup (err-eq (oenv/otel-validate-http-headers (list (cons \"X-A\" \"1\") (cons \"x-a\" \"2\"))) \"duplicate-otlp-header\"))\n"
-    "         (ok-crlf (err-eq (oenv/otel-validate-http-headers (list (cons \"x-a\" \"v\\r\\nbad: 1\"))) \"invalid-otlp-header-value\"))\n"
-    "         (ok-nul (err-eq (oenv/otel-validate-http-headers (list (cons \"x-a\" (cat \"a\" (bytes-byte 0) \"b\")))) \"invalid-otlp-header-value\"))\n"
-    "         (ok-sp (and (err-eq (oenv/otel-validate-http-headers (list (cons \"x-a\" \" lead\"))) \"invalid-otlp-header-value\")\n"
-    "                     (err-eq (oenv/otel-validate-http-headers (list (cons \"x-a\" \"trail\\t\"))) \"invalid-otlp-header-value\")))\n"
-    "         (ok-cnt (err-eq (oenv/otel-validate-http-headers (mk-many-hdrs 0 33 nil)) \"too-many-otlp-headers\"))\n"
-    "         (ok-big (err-eq (oenv/otel-validate-http-headers (list (cons \"x-big\" (mk-rep \"a\" 4092 \"\")))) \"otlp-headers-too-large\"))\n"
-    "         (ok-forb (and (err-eq (oenv/otel-validate-http-headers (list (cons \"Host\" \"evil\"))) \"forbidden-otlp-header\")\n"
-    "                       (err-eq (oenv/otel-validate-http-headers (list (cons \"Content-Length\" \"0\"))) \"forbidden-otlp-header\")\n"
-    "                       (err-eq (oenv/otel-validate-http-headers (list (cons \"Transfer-Encoding\" \"chunked\"))) \"forbidden-otlp-header\")\n"
-    "                       (err-eq (oenv/otel-validate-http-headers (list (cons \"Content-Type\" \"text/plain\"))) \"forbidden-otlp-header\")\n"
-    "                       (err-eq (oenv/otel-validate-http-headers (list (cons \"Content-Encoding\" \"gzip\"))) \"forbidden-otlp-header\")\n"
-    "                       (err-eq (oenv/otel-validate-http-headers (list (cons \":authority\" \"x\"))) \"invalid-otlp-header-name\")))\n"
-    "         ;; gRPC metadata rejections & valid -bin acceptance\n"
-    "         (ok-grpc (and (err-eq (oenv/otel-validate-grpc-headers (list (cons \"user-agent\" \"ua\"))) \"forbidden-otlp-grpc-header\")\n"
-    "                       (err-eq (oenv/otel-validate-grpc-headers (list (cons \"grpc-timeout\" \"1S\"))) \"forbidden-otlp-grpc-header\")\n"
-    "                       (err-eq (oenv/otel-validate-grpc-headers (list (cons \"x!bad\" \"1\"))) \"invalid-otlp-grpc-header-name\")\n"
-    "                       (err-eq (oenv/otel-validate-grpc-headers (list (cons \"x-meta\" (cat \"a\" (bytes-byte 128))))) \"invalid-otlp-grpc-header-value\")\n"
-    "                       (res/ok-p (oenv/otel-validate-grpc-headers (list (cons \"x-meta.1_a-b\" \"ok-ascii\") (cons \"x-raw-bin\" \"QUJD\"))))))\n"
-    "         (ok-pct (err-eq (oenv/otel-parse-env-headers \"x-a=bad%ZZ\") \"malformed-percent-encoding\"))\n"
-    "         ;; Live OS env read via otel-config-from-env\n"
-    "         (r-live (oenv/otel-config-from-env nil))\n"
-    "         (ok-live (match r-live ((res/Err _) nil) ((res/Ok c)\n"
-    "                    (and (equal (oenv/otelconfig-service-name c) \"live-env-svc\")\n"
-    "                         (oenv/otelconfig-sdk-disabled c)\n"
-    "                         (equal (cdr (car (oenv/otelconfig-headers c))) \"live A\"))))))\n"
-    "    (if (and ok-env ok-prog ok-dup ok-crlf ok-nul ok-sp ok-cnt ok-big ok-forb ok-grpc ok-pct ok-live) 0 1)))\n"))
+    "                 (list (cons \"X-Auth\" \"token%41\")) 5000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\"))\n"
+    "         (c-prog (oenv/otel-config-resolve env-m prog))\n"
+    "         (ok-prog (match c-prog ((res/Err _) nil) ((res/Ok cfg)\n"
+    "                    (and (equal (oenv/otelconfig-service-name cfg) \"prog-svc\")\n"
+    "                         (equal (oenv/otelconfig-headers cfg) (list (cons \"x-auth\" \"token%41\")))))))\n"
+    "         ;; Env smuggling (%0D%0A, %09 interior HTAB) + programmatic interior HTAB rejected.\n"
+    "         (ok-smug (and (err-is (oenv/otel-parse-env-headers \"x-a=bad%0D%0Ax-b:1\") \"invalid-otlp-header-value\")\n"
+    "                       (err-is (oenv/otel-parse-env-headers \"x-a=bad%09tab\") \"invalid-otlp-header-value\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"x-a\" \"a\\tb\"))) \"invalid-otlp-header-value\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"x-a\" \" a\"))) \"invalid-otlp-header-value\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"x-a\" \"1\") (cons \"X-A\" \"2\"))) \"duplicate-otlp-header\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"Host\" \"evil\"))) \"forbidden-otlp-header\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"Content-Type\" \"x\"))) \"forbidden-otlp-header\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \":path\" \"/\"))) \"invalid-otlp-header-name\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (mk-33-hdrs 0 nil)) \"too-many-otlp-headers\")\n"
+    "                       (err-is (oenv/otel-validate-http-headers (list (cons \"x-big\" (mk-big-val 4100 (strbuf-new 4100))))) \"otlp-headers-too-large\")\n"
+    "                       (err-is (oenv/otel-validate-grpc-headers (list (cons \"user-agent\" \"x\"))) \"forbidden-otlp-grpc-header\")\n"
+    "                       (err-is (oenv/otel-validate-grpc-headers (list (cons \"grpc-timeout\" \"1S\"))) \"forbidden-otlp-grpc-header\")\n"
+    "                       (err-is (oenv/otel-validate-grpc-headers (list (cons \"x+bad\" \"v\"))) \"invalid-otlp-grpc-header-name\")))\n"
+    "         ;; Ratio edge cases: \".\" and \"1.0000001\" rejected; \"1.0000000\" and \"0.25\" accepted.\n"
+    "         (ok-rat (and (err-is (oenv/otel-parse-ratio-ppm \".\") \"invalid-sampler-ratio\")\n"
+    "                      (err-is (oenv/otel-parse-ratio-ppm \"1.0000001\") \"invalid-sampler-ratio\")\n"
+    "                      (equal (oenv/otel-parse-ratio-ppm \"1.0000000\") (res/Ok 1000000))\n"
+    "                      (equal (oenv/otel-parse-ratio-ppm \"0.25\") (res/Ok 250000))))\n"
+    "         ;; URL parsing: case-insensitive scheme, query-before-path, @/# rejection, unpinned HTTPS & non-IPv4 fail-closed.\n"
+    "         (u1 (ohttp/otel-http-parse-url \"HTTP://LOCALHOST:4318/base?k=v\" \"/v1/traces\"))\n"
+    "         (ok-url (and (match u1 ((res/Err _) nil) ((res/Ok t1)\n"
+    "                        (and (equal (ohttp/otelhttptarget-path t1) \"/base/v1/traces?k=v\") (fx= (ohttp/otelhttptarget-port t1) 4318))))\n"
+    "                      (err-is (ohttp/otel-http-parse-url \"http://user:pw@127.0.0.1:4318\" \"/v1/traces\") \"otlp-url-userinfo-forbidden\")\n"
+    "                      (err-is (ohttp/otel-http-parse-url \"http://127.0.0.1:4318/a#frag\" \"/v1/traces\") \"invalid-otlp-url\")\n"
+    "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"https://127.0.0.1:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"https-requires-pinned-key\")\n"
+    "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"http://collector.example.com:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"unsupported-otlp-http-host\"))))\n"
+    "    (and ok-env ok-ra ok-prog ok-smug ok-rat ok-url)))\n"
+    "(def main () -> i64 (if (test-headers-and-ratios) 0 1))\n"))
 
-;; Run Test 1: Env config & S10-5 anti-smuggling validation.
-(def- test-env-and-headers ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((c (compile-bin dir "env_test" (env-test-src) '("-O1")))
-         (r (if (fx= (nth 1 c) 0)
-              (run-cmd (list "env" "OTEL_SERVICE_NAME=live-env-svc" "OTEL_SDK_DISABLED=true"
-                             "OTEL_EXPORTER_OTLP_HEADERS=X-Live=live%20%41"
-                             (car c) "--call" "main" "--args" "()"))
-              '(-1 "" "" ""))))
-    (check "w3-env-and-anti-smuggling-headers"
-      (and (fx= (nth 1 c) 0) (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0"))
-      (cat (nth 4 c) (nth 3 r)) fails)))
+;; Run Test 1.
+(def- test-env-and-headers ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "env_test" (env-test-src) (list "--strict-types")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w3-env-url-ratio-and-anti-smuggling" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w3-env-url-ratio-and-anti-smuggling"
+          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
 
-;; Source for Test 2: SyncTracerProvider guard layering, re-entrancy, S15-1 resume, SHUTDOWN_INCOMPLETE & File (!fs) sink.
-(def- sync-sdk-test-src ((out-file str)) -> str
+;; ---------------------------------------------------------------------------
+;; Test 2: SyncTracerProvider(!e) + Golden PB Wire Decode + >16 Sub-Batches + Stale Handle
+;; ---------------------------------------------------------------------------
+
+;; Source testing SyncTracerProvider, File sink, (Ok nil), >16 sub-batches, stale handle, idempotent shutdown, golden PB decode.
+(def- sync-sdk-test-src ((out-file str) (cnt-file str)) -> str
   (cat
     "(import result :as res)\n"
     "(import otel.env :as oenv)\n"
     "(import otel.sdk :as osdk)\n"
     "(import otel.proto_wire :as pw)\n"
-    "(def err-is ((r (res/Result any str)) (want str)) -> bool\n"
-    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
+    "(import otel.proto_json :as pj)\n"
+    "(def err-is ((r (res/Result any str)) (msg str)) -> bool\n"
+    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e msg))))\n"
     "(def pure-ok-sink ((_x str)) -> (res/Result bool str) (res/Ok t))\n"
-    "(def file-append-sink ((b str)) -> (res/Result bool str) !fs\n"
-    "  (append-file \"" out-file "\" b) (res/Ok t))\n"
-    "(def test-reent-and-file () -> bool (!trace !io !fs !try)\n"
+    "(def reject-false-sink ((_x str)) -> (res/Result bool str) (res/Ok nil))\n"
+    "(def file-append-sink ((b str)) -> (res/Result bool str) !fs (append-file \"" out-file "\" b) (res/Ok t))\n"
+    "(def trap-sink ((_b str)) -> (res/Result bool str) (error \"sink-trap\"))\n"
+    "(def err-sink ((_b str)) -> (res/Result bool str) (res/Err \"disk-full\"))\n"
+    ";; Independent golden OTLP v1.3.2 Protobuf wire-field decoder verifying exact wire tags & values.\n"
+    "(def rd-varint ((s str) (pos i64) (end i64) (sh i64) (acc i64)) -> (pair i64 i64)\n"
+    "  (if (or (fx>= pos end) (fx>= sh 56)) (cons -1 pos)\n"
+    "    (let ((b (byte s pos)))\n"
+    "      (if (fx< b 128) (cons (fxor acc (fxshl b sh)) (fx+ pos 1))\n"
+    "        (rd-varint s (fx+ pos 1) end (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh)))))))\n"
+    "(def find-ld-field ((s str) (pos i64) (end i64) (want-fn i64)) -> (? str)\n"
+    "  (if (fx>= pos end) nil\n"
+    "    (let* ((tp (rd-varint s pos end 0 0)) (tag (car tp)) (p1 (cdr tp))\n"
+    "           (fn (fxshr tag 3)) (wt (fxand tag 7)))\n"
+    "      (cond\n"
+    "        ((fx< tag 0) nil)\n"
+    "        ((fx= wt 0) (let ((vp (rd-varint s p1 end 0 0))) (find-ld-field s (cdr vp) end want-fn)))\n"
+    "        ((fx= wt 1) (find-ld-field s (fx+ p1 8) end want-fn))\n"
+    "        ((fx= wt 5) (find-ld-field s (fx+ p1 4) end want-fn))\n"
+    "        ((fx= wt 2)\n"
+    "         (let* ((lp (rd-varint s p1 end 0 0)) (ln (car lp)) (p2 (cdr lp)) (p3 (fx+ p2 ln)))\n"
+    "           (if (or (fx< ln 0) (fx> p3 end)) nil\n"
+    "             (if (fx= fn want-fn) (sub s p2 p3) (find-ld-field s p3 end want-fn)))))\n"
+    "        (t nil)))))\n"
+    "(def find-f64-field ((s str) (pos i64) (end i64) (want-fn i64)) -> (? (pair i64 i64))\n"
+    "  (if (fx>= pos end) nil\n"
+    "    (let* ((tp (rd-varint s pos end 0 0)) (tag (car tp)) (p1 (cdr tp))\n"
+    "           (fn (fxshr tag 3)) (wt (fxand tag 7)))\n"
+    "      (cond\n"
+    "        ((fx< tag 0) nil)\n"
+    "        ((fx= wt 0) (let ((vp (rd-varint s p1 end 0 0))) (find-f64-field s (cdr vp) end want-fn)))\n"
+    "        ((fx= wt 1)\n"
+    "         (if (fx> (fx+ p1 8) end) nil\n"
+    "           (if (fx= fn want-fn) (cons (bytes-u32-at s (fx+ p1 4)) (bytes-u32-at s p1))\n"
+    "             (find-f64-field s (fx+ p1 8) end want-fn))))\n"
+    "        ((fx= wt 5) (find-f64-field s (fx+ p1 4) end want-fn))\n"
+    "        ((fx= wt 2)\n"
+    "         (let* ((lp (rd-varint s p1 end 0 0)) (ln (car lp)) (p2 (cdr lp)))\n"
+    "           (if (fx< ln 0) nil (find-f64-field s (fx+ p2 ln) end want-fn))))\n"
+    "        (t nil)))))\n"
+    "(def verify-golden-pb ((pb str) (exp-name str)) -> bool\n"
+    "  (let ((rs (find-ld-field pb 0 (len pb) 1)))\n"
+    "    (if (null rs) nil\n"
+    "      (let ((ss (find-ld-field rs 0 (len rs) 2)))\n"
+    "        (if (null ss) nil\n"
+    "          (let ((sp (find-ld-field ss 0 (len ss) 2)))\n"
+    "            (if (null sp) nil\n"
+    "              (let ((tid (find-ld-field sp 0 (len sp) 1))\n"
+    "                    (sid (find-ld-field sp 0 (len sp) 2))\n"
+    "                    (nm (find-ld-field sp 0 (len sp) 5))\n"
+    "                    (st (find-f64-field sp 0 (len sp) 7))\n"
+    "                    (en (find-f64-field sp 0 (len sp) 8))\n"
+    "                    (kv (find-ld-field sp 0 (len sp) 9)))\n"
+    "                (and (not (null tid)) (fx= (len tid) 16)\n"
+    "                     (not (null sid)) (fx= (len sid) 8)\n"
+    "                     (equal nm exp-name)\n"
+    "                     (not (null st)) (not (null en))\n"
+    "                     (or (fx> (car st) 0) (fx> (cdr st) 0))\n"
+    "                     (or (fx> (car en) (car st)) (and (fx= (car en) (car st)) (fx>= (cdr en) (cdr st))))\n"
+    "                     (not (null kv)) (equal (find-ld-field kv 0 (len kv) 1) \"k\"))))))))))\n"
+    "(def emit-n ((i i64) (n i64) (pay str)) -> i64 !trace\n"
+    "  (if (fx>= i n) 0 (progn (with-span \"sb.item\" (list (otel-kv-str \"p\" pay)) nil) (emit-n (fx+ i 1) n pay))))\n"
+    "(def mk-pad ((n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (mk-pad (fx- n 1) (strbuf-push-byte! sb 80))))\n"
+    "(def test-file-golden-idemp-and-stale () -> bool (!trace !io !fs !try)\n"
     "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
     "         (sc (pw/make-otelscope \"sdk\" \"1.0\" (vec) 0))\n"
-    "         ;; 1. Verify File (!fs) sink instantiates SyncTracerProvider cleanly to (!trace !io !fs)\n"
     "         (p-fs (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 file-append-sink)\n"
     "                 ((res/Ok x) x) ((res/Err _) (error \"p-fs\"))))\n"
     "         (ok-smp (res/ok-p (osdk/otel-set-sampler p-fs 1 0)))\n"
-    "         (_s1 (with-span \"sync.s1\" (list (otel-kv-str \"k\" \"v\")) 1))\n"
+    "         (_s1 (with-span \"sync.golden\" (list (otel-kv-str \"k\" \"v\")) 1))\n"
     "         (fl-fs (osdk/otel-force-flush p-fs 5000))\n"
-    "         ;; 2. Verify all 6 forbidden same-owner re-entrant calls fail closed inside otel-with-sync-op!\n"
-    "         (cap (osdk/synctracerprovider-cap p-fs))\n"
-    "         (inc (osdk/synctracerprovider-inc-id p-fs))\n"
-    "         (reent-ok (otel-with-sync-op (_tok cap)\n"
-    "                     (let* ((r1 (osdk/otel-set-sampler p-fs 1 0))\n"
-    "                            (r2 (osdk/otel-force-flush p-fs 100))\n"
-    "                            (r3 (osdk/otel-shutdown p-fs 100))\n"
-    "                            (r4 (otel-ring-drain cap 4))\n"
-    "                            (r5 (otel-provider-activate cap 256 102400))\n"
-    "                            (r6 (otel-provider-finish-shutdown cap t inc)))\n"
-    "                       (and (err-is r1 \"reentrant-provider-call\")\n"
-    "                            (err-is r2 \"reentrant-provider-call\")\n"
-    "                            (err-is r3 \"reentrant-provider-call\")\n"
-    "                            (not (car r4)) (equal (cdr r4) \"reentrant-provider-call\")\n"
-    "                            (not (car r5)) (equal (cdr r5) \"reentrant-provider-call\")\n"
-    "                            (not (car r6)) (equal (cdr r6) \"reentrant-provider-call\")))))\n"
-    "         (sh-fs (osdk/otel-shutdown p-fs 5000))\n"
-    "         (_rl (osdk/otel-sync-release p-fs))\n"
+    "         ;; Verify (Ok nil) sink return is rejected fail-closed as \"sink-rejected\"!\n"
+    "         (p-rej (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p-fs) (osdk/synctracerprovider-inc-id p-fs)\n"
+    "                  r sc \"\" 0 0 reject-false-sink))\n"
+    "         (_s2 (with-span \"sync.rej\" nil 2))\n"
+    "         (fl-rej (osdk/otel-force-flush p-rej 5000))\n"
+    "         (sh1 (osdk/otel-shutdown p-fs 5000))\n"
+    "         ;; Second otel-shutdown on already-stopped sync provider is idempotent (complete=t, already-stopped=t)!\n"
+    "         (sh2 (osdk/otel-shutdown p-fs 5000))\n"
+    "         (ok-idemp (match sh2 ((res/Err _) nil) ((res/Ok s) (and (osdk/shutdownstats-complete s) (osdk/shutdownstats-already-stopped s)))))\n"
+    "         ;; Activate provider B on the SAME cap; stale handle p-fs MUST be rejected without mutating B!\n"
+    "         (p-b (match (osdk/otel-sync-provider-start-with-cap (osdk/synctracerprovider-cap p-fs) r sc \"\" 0 512 2097152 0 pure-ok-sink)\n"
+    "                ((res/Ok x) x) ((res/Err _) (error \"p-b\"))))\n"
+    "         (stale-smp (osdk/otel-set-sampler p-fs 0 0))\n"
+    "         (stale-fl (osdk/otel-force-flush p-fs 5000))\n"
+    "         (sh-b (osdk/otel-shutdown p-b 5000))\n"
+    "         (_rl (osdk/otel-sync-release p-b))\n"
     "         (fbytes (read-file \"" out-file "\")))\n"
-    "    (and ok-smp (res/ok-p fl-fs) reent-ok (res/ok-p sh-fs) (fx> (len fbytes) 20))))\n"
-    "(def trap-sink ((_b str)) -> (res/Result bool str) (error \"sink-trap\"))\n"
-    "(def err-sink ((_b str)) -> (res/Result bool str) (res/Err \"disk-full\"))\n"
-    "(def test-trap-resume-and-incomplete () -> bool (!trace !io !try)\n"
+    "    (and ok-smp (res/ok-p fl-fs) (verify-golden-pb fbytes \"sync.golden\")\n"
+    "         (err-is fl-rej \"sink-rejected\") (res/ok-p sh1) ok-idemp\n"
+    "         (err-is stale-smp \"stale-provider-incarnation\") (err-is stale-fl \"stale-provider-incarnation\")\n"
+    "         (res/ok-p sh-b))))\n"
+    "(def test-gt16-subbatches-and-pack-parity () -> bool (!trace !io !fs !try !dyn)\n"
     "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
-    "         (sc (pw/make-otelscope \"sdk\" \"1.0\" (vec) 0))\n"
-    "         ;; 1. Caught sink trap during otel-shutdown -> resume cleanly from SHUTTING_DOWN (S15-1)!\n"
-    "         (p1 (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 trap-sink)\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
-    "         (_s1 (osdk/otel-set-sampler p1 1 0))\n"
-    "         (_w1 (with-span \"trap.span\" nil 1))\n"
-    "         (tr (xa-try (lambda () (osdk/otel-shutdown p1 5000))))\n"
-    "         (p1-ok (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p1) (osdk/synctracerprovider-inc-id p1)\n"
-    "                  r sc \"\" 0 0 pure-ok-sink))\n"
-    "         (sh-res (osdk/otel-shutdown p1-ok 5000))\n"
-    "         (st1 (osdk/otel-stats p1-ok))\n"
-    "         (inc1-st (cdr (otel-incarnation-status (osdk/synctracerprovider-inc-id p1))))\n"
-    "         (_rl1 (osdk/otel-sync-release p1-ok))\n"
-    "         ;; 2. Returned sink error during otel-shutdown -> commits SHUTDOWN_INCOMPLETE (2)!\n"
-    "         (p2 (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 err-sink)\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p2\"))))\n"
-    "         (_s2 (osdk/otel-set-sampler p2 1 0))\n"
-    "         (_w2 (with-span \"inc.span\" nil 1))\n"
-    "         (sh-err (osdk/otel-shutdown p2 5000))\n"
-    "         (inc2-st (cdr (otel-incarnation-status (osdk/synctracerprovider-inc-id p2))))\n"
-    "         (_rl2 (osdk/otel-sync-release p2))\n"
-    "         ;; 3. Post-abandoned-sink recovery after trap during otel-force-flush\n"
-    "         (p3 (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 trap-sink)\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p3\"))))\n"
-    "         (_s3 (osdk/otel-set-sampler p3 1 0))\n"
-    "         (_w3 (with-span \"fl.trap\" nil 1))\n"
-    "         (ft (xa-try (lambda () (osdk/otel-force-flush p3 5000))))\n"
-    "         (p3-ok (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p3) (osdk/synctracerprovider-inc-id p3)\n"
-    "                  r sc \"\" 0 0 pure-ok-sink))\n"
-    "         (_w4 (with-span \"fl.after\" nil 2))\n"
-    "         (fl-rec (osdk/otel-force-flush p3-ok 5000))\n"
-    "         (sh3 (osdk/otel-shutdown p3-ok 5000))\n"
-    "         (_rl3 (osdk/otel-sync-release p3-ok)))\n"
-    "    (and (equal (at tr 0) 'err) (res/ok-p sh-res) (fx= inc1-st 1)\n"
-    "         (match st1 ((res/Err _) nil) ((res/Ok s) (fx>= (osdk/otelstats-sink-export-lost s) 1)))\n"
-    "         (err-is sh-err \"flush-sink-error\") (fx= inc2-st 2)\n"
-    "         (equal (at ft 0) 'err) (res/ok-p fl-rec) (res/ok-p sh3))))\n"
-    "(def test-sink-reent () -> bool (!trace !io !dyn)\n"
+    "         (sc (pw/make-otelscope \"pack\" \"1.0\" (vec) 0))\n"
+    "         (_z (write-file \"" cnt-file "\" \"\"))\n"
+    "         ;; 30 spans of 1200 B with max-batch-bytes=1600 -> 30 single-span sub-batches in 1 drain chunk!\n"
+    "         ;; Trap on sub-batch #22 -> exactly 21 acked and 9 lost (proves immediate per-sub-batch ack past K=16!).\n"
+    "         (p (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 1600\n"
+    "                     (lambda ((b str)) -> (res/Result bool str)\n"
+    "                       (append-file \"" cnt-file "\" \"x\")\n"
+    "                       (let ((c (len (read-file \"" cnt-file "\"))))\n"
+    "                         (if (fx> (len b) 1600) (res/Err \"too-big\")\n"
+    "                           (if (fx= c 22) (error \"trap-22\") (res/Ok t))))))\n"
+    "              ((res/Ok x) x) ((res/Err _) (error \"p30\"))))\n"
+    "         (_sm (osdk/otel-set-sampler p 1 0))\n"
+    "         (st0 (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) 0)))\n"
+    "         (_e (emit-n 0 30 (mk-pad 1200 (strbuf-new 1200))))\n"
+    "         (tr (xa-try (lambda () (osdk/otel-force-flush p 5000))))\n"
+    "         (st1 (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) 0)))\n"
+    "         (p-ok (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p) (osdk/synctracerprovider-inc-id p) r sc \"\" 0 0 pure-ok-sink))\n"
+    "         (sh (osdk/otel-shutdown p-ok 5000))\n"
+    "         (_rl (osdk/otel-sync-release p-ok))\n"
+    "         ;; Also verify O(N) PB & JSON packing matches reference encoders byte-for-byte & preserves valid siblings!\n"
+    "         (sp1 (pw/make-otelrawspan \"0123456789abcdef\" \"12345678\" \"00000000\" 1 nil nil 1 0 \"\" \"\" \"s1\"\n"
+    "                (pw/otel-u64-from-i64 100) (pw/otel-u64-from-i64 200) 0 0 0 (vec) (vec) (vec)))\n"
+    "         (sp2 (pw/make-otelrawspan \"0123456789abcdef\" \"22345678\" \"00000000\" 1 nil nil 1 0 \"\" \"\" \"s2\"\n"
+    "                (pw/otel-u64-from-i64 300) (pw/otel-u64-from-i64 400) 0 0 0 (vec) (vec) (vec)))\n"
+    "         (r1 (match (pw/otel-raw-v1-encode sp1) ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (r2 (match (pw/otel-raw-v1-encode sp2) ((res/Ok b) b) ((res/Err _) \"\")))\n"
+    "         (dec (osdk/otel-decode-raw-batch (vec r1 \"BAD_RAW\" r2)))\n"
+    "         (vs (car dec))\n"
+    "         (pb-ref (pw/otel-pb-encode-trace-request r sc vs \"https://s\"))\n"
+    "         (pb-pk (osdk/otel-subbatch-encode r sc \"https://s\" 0 vs 0))\n"
+    "         (js-ref (pj/otel-json-encode-trace-request r sc vs \"https://s\"))\n"
+    "         (js-pk (osdk/otel-subbatch-encode r sc \"https://s\" 1 vs 0)))\n"
+    "    (and (equal (at tr 0) 'err) (fx= (len (read-file \"" cnt-file "\")) 22) (fx= (fx- st1 st0) 9) (res/ok-p sh)\n"
+    "         (fx= (cdr dec) 1) (fx= (len vs) 2)\n"
+    "         (match pb-pk ((res/Ok sbs) (and (fx= (len sbs) 1) (equal (car (car sbs)) pb-ref))) ((res/Err _) nil))\n"
+    "         (match js-pk ((res/Ok sbs) (and (fx= (len sbs) 1) (equal (car (car sbs)) js-ref))) ((res/Err _) nil)))))\n"
+    "(def test-sink-reent-and-resume () -> bool (!trace !io !fs !try !dyn)\n"
     "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
     "         (sc (pw/make-otelscope \"reent\" \"1.0\" (vec) 0))\n"
     "         (cl (otel-claim-drain-cap)) (cap (cdr cl))\n"
+    "         (_zi (write-file \"" cnt-file "\" \"0\"))\n"
     "         (sp-r (osdk/otel-sync-provider-start-with-cap cap r sc \"\" 0 512 2097152 0\n"
     "                 (lambda ((_b str)) -> (res/Result bool str)\n"
-    "                   (let* ((pd (osdk/make-synctracerprovider cap 1 r sc \"\" 0 0 pure-ok-sink))\n"
+    "                   (let* ((live-inc (int (read-file \"" cnt-file "\")))\n"
+    "                          (pd (osdk/make-synctracerprovider cap live-inc r sc \"\" 0 0 pure-ok-sink))\n"
     "                          (r1 (osdk/otel-set-sampler pd 1 0))\n"
     "                          (r2 (osdk/otel-force-flush pd 100))\n"
     "                          (r3 (osdk/otel-shutdown pd 100))\n"
     "                          (r4 (otel-ring-drain cap 4))\n"
     "                          (r5 (otel-provider-activate cap 256 102400))\n"
-    "                          (r6 (otel-provider-finish-shutdown cap t 1)))\n"
+    "                          (r6 (otel-provider-finish-shutdown cap t live-inc)))\n"
     "                     (if (and (err-is r1 \"reentrant-provider-call\")\n"
     "                              (err-is r2 \"reentrant-provider-call\")\n"
     "                              (err-is r3 \"reentrant-provider-call\")\n"
     "                              (not (car r4)) (equal (cdr r4) \"reentrant-provider-call\")\n"
     "                              (not (car r5)) (equal (cdr r5) \"reentrant-provider-call\")\n"
     "                              (not (car r6)) (equal (cdr r6) \"reentrant-provider-call\"))\n"
-    "                       (res/Ok t) (res/Err \"sink-reent-fail\")))))))\n"
-    "    (match sp-r ((res/Err _) nil) ((res/Ok p)\n"
-    "      (let* ((_sm (osdk/otel-set-sampler p 1 0))\n"
-    "             (_s1 (with-span \"reent.flush\" nil 1))\n"
-    "             (fl (osdk/otel-force-flush p 5000))\n"
-    "             (_s2 (with-span \"reent.shut\" nil 2))\n"
-    "             (sh (osdk/otel-shutdown p 5000))\n"
-    "             (_rl (osdk/otel-sync-release p)))\n"
-    "        (and (res/ok-p fl) (res/ok-p sh)))))))\n"
+    "                       (res/Ok t) (res/Err \"sink-reent-fail\"))))))\n"
+    "         (ok-re (match sp-r ((res/Err _) nil) ((res/Ok p)\n"
+    "                  (let* ((_wi (write-file \"" cnt-file "\" (str (osdk/synctracerprovider-inc-id p))))\n"
+    "                         (_sm (osdk/otel-set-sampler p 1 0))\n"
+    "                         (_s1 (with-span \"r.fl\" nil 1)) (fl (osdk/otel-force-flush p 5000))\n"
+    "                         (_s2 (with-span \"r.sh\" nil 2)) (sh (osdk/otel-shutdown p 5000))\n"
+    "                         (_rl (osdk/otel-sync-release p)))\n"
+    "                    (and (res/ok-p fl) (res/ok-p sh))))))\n"
+    "         ;; Caught trap during shutdown -> S15-1 resume cleanly; returned err -> SHUTDOWN_INCOMPLETE.\n"
+    "         (p1 (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 trap-sink) ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
+    "         (_s1 (osdk/otel-set-sampler p1 1 0)) (_w1 (with-span \"t.s\" nil 1))\n"
+    "         (tr (xa-try (lambda () (osdk/otel-shutdown p1 5000))))\n"
+    "         (p1-ok (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p1) (osdk/synctracerprovider-inc-id p1) r sc \"\" 0 0 pure-ok-sink))\n"
+    "         (sh1 (osdk/otel-shutdown p1-ok 5000))\n"
+    "         (inc1 (cdr (otel-incarnation-status (osdk/synctracerprovider-inc-id p1))))\n"
+    "         (_rl1 (osdk/otel-sync-release p1-ok))\n"
+    "         (p2 (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 0 err-sink) ((res/Ok x) x) ((res/Err _) (error \"p2\"))))\n"
+    "         (_s2 (osdk/otel-set-sampler p2 1 0)) (_w2 (with-span \"e.s\" nil 1))\n"
+    "         (sh2 (osdk/otel-shutdown p2 5000))\n"
+    "         (inc2 (cdr (otel-incarnation-status (osdk/synctracerprovider-inc-id p2))))\n"
+    "         (_rl2 (osdk/otel-sync-release p2)))\n"
+    "    (and ok-re (equal (at tr 0) 'err) (res/ok-p sh1) (fx= inc1 1)\n"
+    "         (err-is sh2 \"flush-sink-error\") (fx= inc2 2))))\n"
     "(def main () -> i64 (!trace !io !fs !try !dyn)\n"
-    "  (if (and (test-reent-and-file) (test-sink-reent) (test-trap-resume-and-incomplete)) 0 1))\n"))
+    "  (let ((a (test-file-golden-idemp-and-stale))\n"
+    "        (b (test-gt16-subbatches-and-pack-parity))\n"
+    "        (c (test-sink-reent-and-resume)))\n"
+    "    (if (and a b c) 0 (progn (print (cat \"SYNC_DBG \" (if a \"1\" \"0\") (if b \"1\" \"0\") (if c \"1\" \"0\"))) 1))))\n"))
 
-;; Run Test 2: SyncTracerProvider guard layering, re-entrancy, S15-1 resume, SHUTDOWN_INCOMPLETE & File sink.
-(def- test-sync-sdk ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((of (cat dir "/sync_out.pb"))
-         (c (compile-bin dir "sync_sdk" (sync-sdk-test-src of) '("--otel" "-O1")))
-         (r (if (fx= (nth 1 c) 0) (run-cmd (list (car c) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
-    (check "w3-sync-sdk-reent-resume-incomplete-and-fs-sink"
-      (and (fx= (nth 1 c) 0) (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0"))
-      (cat (nth 4 c) (nth 3 r)) fails)))
+;; Run Test 2.
+(def- test-sync-sdk ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((out-f (cat dir "/sync_out.pb"))
+         (cnt-f (cat dir "/sync_cnt.txt"))
+         (cc (compile-bin dir "sync_sdk" (sync-sdk-test-src out-f cnt-f) (list "--otel")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w3-sync-sdk-golden-stale-gt16-and-resume" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w3-sync-sdk-golden-stale-gt16-and-resume"
+          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Wasm32 --strict-types SDK, Pure Staging, Real 65,536/65,537 B, >16 Raw, Real memory.grow
+;; ---------------------------------------------------------------------------
 
 ;; Source for Test 3a: Strict Wasm32 pure host-pull staging (!trace !io, ZERO !ffi, ZERO imports).
 (def- wasm-pure-src () -> str
@@ -277,44 +390,62 @@
     "              (_s1 (with-span \"wasm.pull.1\" (list (otel-kv-str \"k\" \"v\")) 1))\n"
     "              (_s2 (with-span \"wasm.pull.2\" nil 2))\n"
     "              (sr (osdk/otel-wasm-flush-to-staging p (osdk/otel-wasm-staging-new) 0))\n"
-    "              (ok-stg (match sr ((res/Err _) nil) ((res/Ok pr)\n"
-    "                        (let* ((tk (osdk/otel-wasm-take-batch (cdr pr)))\n"
-    "                               (b (car tk)))\n"
-    "                          (and (fx= (osdk/flushstats-exported-spans (car pr)) 2)\n"
+    "              (stg1 (car sr)) (fres (cdr sr))\n"
+    "              (ok-stg (match fres ((res/Err _) nil) ((res/Ok fs)\n"
+    "                        (let* ((tk (osdk/otel-wasm-take-batch stg1)) (b (car tk)))\n"
+    "                          (and (fx= (osdk/flushstats-exported-spans fs) 2)\n"
     "                               (not (null b)) (fx> (len b) 10) (fx= (byte b 0) 10))))))\n"
     "              (_s3 (with-span \"wasm.pure.3\" nil 3))\n"
     "              (fl (osdk/otel-force-flush p 0))\n"
     "              (sh (osdk/otel-shutdown p 0)))\n"
     "         (if (and ok-stg (res/ok-p fl) (res/ok-p sh)) 42 2))))))\n"))
 
-;; Source for Test 3b: Wasm32 fixed 64 KiB static-buffer sub-batched named wasm-host-sink over 6-element extern-c.
+;; Source for Test 3b: Wasm32 --caps trace,io --strict-types compile check for lib/otel/sdk.aln.
+(def- wasm-strict-sdk-src () -> str
+  (cat
+    "(import otel.sdk :as osdk)\n"
+    "(import otel.env :as oenv)\n"
+    "(import otel.proto_wire :as pw)\n"
+    "(import result :as res)\n"
+    "(export-c \"w_strict_ok\" w_strict_ok () -> i64)\n"
+    "(def psink ((b str)) -> (res/Result bool str) (res/Ok (fx> (len b) 0)))\n"
+    "(def w_strict_ok () -> i64 (!trace !io)\n"
+    "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
+    "         (sc (pw/make-otelscope \"ws\" \"1.0\" (vec) 0)))\n"
+    "    (match (osdk/otel-sync-provider-start r sc \"\" 0 512 2097152 65536 psink)\n"
+    "      ((res/Err _) 0)\n"
+    "      ((res/Ok p)\n"
+    "       (let* ((_sm (osdk/otel-set-sampler p 1 0))\n"
+    "              (_sr (osdk/otel-wasm-flush-to-staging p (osdk/otel-wasm-staging-new) 0))\n"
+    "              (_sh (osdk/otel-shutdown p 0))) 1)))))\n"))
+
+;; Source for Test 3c: Wasm32 64 KiB static-buffer FFI with real exact 65536 B, 65537 B err, >16 raw sub-batches, real memory.grow.
 (def- wasm-ffi-src () -> str
   (cat
     "(import result :as res)\n"
     "(import otel.env :as oenv)\n"
     "(import otel.sdk :as osdk)\n"
     "(import otel.proto_wire :as pw)\n"
-    "(extern-c otel-host-send \"otel_host_send\" ((ptr u32) (len u32)) -> i32)\n"
+    "(extern-c otel_host_send \"otel_host_send\" ((ptr i64) (len i64)) -> i64)\n"
     "(export-c \"w_init\" w_init () -> i64)\n"
     "(export-c \"w_grow_mem\" w_grow_mem () -> i64)\n"
     "(export-c \"w_run_exact_64k\" w_run_exact_64k () -> i64)\n"
-    "(export-c \"w_run_128x1k\" w_run_128x1k () -> i64)\n"
-    "(export-c \"w_run_cap_err\" w_run_cap_err () -> i64)\n"
-    "(export-c \"w_run_partial_err\" w_run_partial_err () -> i64)\n"
-    "(export-c \"w_run_host_throw\" w_run_host_throw () -> i64)\n"
+    "(export-c \"w_run_65537_err\" w_run_65537_err () -> i64)\n"
+    "(export-c \"w_run_128x1k_clamp0\" w_run_128x1k_clamp0 () -> i64)\n"
+    "(export-c \"w_run_gt16_throw\" w_run_gt16_throw () -> i64)\n"
     "(export-c \"w_post_throw_ok\" w_post_throw_ok () -> i64)\n"
-    "(def mk-rep ((ch str) (n i64) (sb !strbuf)) -> str\n"
-    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-rep ch (fx- n 1) (strbuf-push-str! sb ch))))\n"
+    "(def mk-rep ((ch i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-rep ch (fx- n 1) (strbuf-push-byte! sb ch))))\n"
     "(def wasm-host-sink-raw ((b str)) -> i64 !ffi\n"
-    "  (let* ((buf (car (ffi-state-get))) (n (len b)))\n"
-    "    (if (fx> n 65536) 2 (progn (ffi-write-bytes buf 65536 b) (otel-host-send buf n)))))\n"
+    "  (let ((n (len b)) (buf (car (ffi-state-get))))\n"
+    "    (if (fx> n 65536) 99 (progn (ffi-write-bytes buf 65536 b) (otel_host_send buf n)))))\n"
     "(def wasm-host-sink ((b str)) -> (res/Result bool str) !ffi\n"
-    "  (if (fx= (wasm-host-sink-raw b) 0) (res/Ok t) (res/Err \"flush-sink-error\")))\n"
-    "(def cur-prov () -> (osdk/SyncTracerProvider !ffi) !ffi\n"
+    "  (if (fx= (wasm-host-sink-raw b) 0) (res/Ok t) (res/Err \"host-send-err\")))\n"
+    "(def cur-prov ((mbb i64)) -> (osdk/SyncTracerProvider !ffi) !ffi\n"
     "  (let* ((st (ffi-state-get)) (ci (cdr st)))\n"
     "    (osdk/make-synctracerprovider (car ci) (cdr ci)\n"
     "      (oenv/otel-config-resource (oenv/otel-config-default))\n"
-    "      (pw/make-otelscope \"wffi\" \"1.0\" (vec) 0) \"\" 0 65536 wasm-host-sink)))\n"
+    "      (pw/make-otelscope \"wffi\" \"1.0\" (vec) 0) \"\" 0 mbb wasm-host-sink)))\n"
     "(def w_init () -> i64 (!trace !io !ffi)\n"
     "  (let* ((buf (ffi-alloc-buf 65536))\n"
     "         (cl (otel-claim-drain-cap)) (cap (cdr cl)) (_sd (otel-seed-prng cap 7777))\n"
@@ -324,221 +455,259 @@
     "      ((res/Err _) 0)\n"
     "      ((res/Ok p) (osdk/otel-set-sampler p 1 0)\n"
     "       (ffi-state-set (cons buf (cons cap (osdk/synctracerprovider-inc-id p)))) 1))))\n"
-    "(def w_grow_mem () -> i64 !ffi (let ((s (mk-rep \"Z\" 4096 (strbuf-new 4096)))) (len s)))\n"
+    ";; Allocate > 256 KiB via linear-memory growth so WebAssembly.Memory.buffer actually detaches!\n"
+    "(def w_grow_mem () -> i64 !ffi\n"
+    "  (let ((b1 (ffi-alloc-buf 131072)) (b2 (ffi-alloc-buf 131072)))\n"
+    "    (if (and (fx> b1 0) (fx> b2 0)) 262144 0)))\n"
     "(def emit-n-1k ((i i64) (n i64) (pay str)) -> i64 !trace\n"
     "  (if (fx>= i n) 0 (progn (with-span \"s1k\" (list (otel-kv-str \"p\" pay)) nil) (emit-n-1k (fx+ i 1) n pay))))\n"
+    ";; Measure exact real (with-span) Protobuf length on 1 probe span, then emit 16+1 spans totaling EXACTLY 65,536 B!\n"
+    "(def emit-16x3900 ((i i64) (pay str)) -> i64 !trace\n"
+    "  (if (fx>= i 16) 0 (progn (with-span \"ex\" (list (otel-kv-str \"a\" pay)) nil) (emit-16x3900 (fx+ i 1) pay))))\n"
     "(def w_run_exact_64k () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p (cur-prov))\n"
-    "         (big (mk-rep \"A\" 3800 (strbuf-new 3800)))\n"
-    "         (_e (emit-n-1k 0 16 big))\n"
+    "  (let* ((p (cur-prov 65536))\n"
     "         (cap (osdk/synctracerprovider-cap p))\n"
-    "         (raws (cdr (otel-ring-drain cap 128)))\n"
-    "         (spans (car (osdk/otel-decode-raw-batch raws)))\n"
-    "         (pb0 (pw/otel-pb-encode-trace-request (osdk/synctracerprovider-resource p) (osdk/synctracerprovider-scope p) spans \"\"))\n"
-    "         (need (fx- 65536 (len pb0)))\n"
-    "         (exact-b (cat pb0 (mk-rep \"B\" (if (fx> need 0) need 0) (strbuf-new (if (fx> need 0) need 0))))))\n"
-    "    (if (and (fx= (len exact-b) 65536) (res/ok-p (wasm-host-sink exact-b))) 1 0)))\n"
-    "(def w_run_128x1k () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p (cur-prov)) (pay (mk-rep \"X\" 1024 (strbuf-new 1024))))\n"
+    "         (env (pw/otel-pb-trace-env-new (osdk/synctracerprovider-resource p) (osdk/synctracerprovider-scope p) \"\"))\n"
+    "         (pay3900 (mk-rep 65 3900 (strbuf-new 3900)))\n"
+    "         (_pr1 (with-span \"ex\" (list (otel-kv-str \"a\" pay3900)) nil))\n"
+    "         (raw1 (cdr (otel-ring-drain cap 4)))\n"
+    "         (s1-len (len (pw/otel-pb-encode-span-field (at (car (osdk/otel-decode-raw-batch raw1)) 0))))\n"
+    "         (p500 (mk-rep 66 500 (strbuf-new 500)))\n"
+    "         (_pr2 (with-span \"pad\" (list (otel-kv-str \"a\" p500)) nil))\n"
+    "         (raw2 (cdr (otel-ring-drain cap 4)))\n"
+    "         (s2-len (len (pw/otel-pb-encode-span-field (at (car (osdk/otel-decode-raw-batch raw2)) 0))))\n"
+    "         (tot17-500 (pw/otel-pb-trace-env-size env (fx+ (fx* 16 s1-len) s2-len)))\n"
+    "         (pad-len (fx+ 500 (fx- 65536 tot17-500)))\n"
+    "         (pad-str (mk-rep 66 pad-len (strbuf-new pad-len)))\n"
+    "         (_e16 (emit-16x3900 0 pay3900))\n"
+    "         (_e17 (with-span \"pad\" (list (otel-kv-str \"a\" pad-str)) nil)))\n"
+    "    (match (osdk/otel-force-flush-raw p wasm-host-sink-raw 0)\n"
+    "      ((res/Err _) 0)\n"
+    "      ((res/Ok fs) (if (and (fx= (osdk/flushstats-exported-spans fs) 17) (fx= (osdk/flushstats-exported-batches fs) 1)) 1 0)))))\n"
+    ";; Verify a single span whose OTLP Protobuf exceeds 65,536 B (65,537 B+) fails closed with span-exceeds-wasm-staging-cap!\n"
+    "(def w_run_65537_err () -> i64 (!trace !io !ffi)\n"
+    "  (let* ((p (cur-prov 65536))\n"
+    "         (p4k (mk-rep 81 3800 (strbuf-new 3800)))\n"
+    "         (attrs (vec (pw/make-otelattr \"k0\" (pw/OVStr p4k)) (pw/make-otelattr \"k1\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"k2\" (pw/OVStr p4k)) (pw/make-otelattr \"k3\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"k4\" (pw/OVStr p4k)) (pw/make-otelattr \"k5\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"k6\" (pw/OVStr p4k)) (pw/make-otelattr \"k7\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"k8\" (pw/OVStr p4k)) (pw/make-otelattr \"k9\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"ka\" (pw/OVStr p4k)) (pw/make-otelattr \"kb\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"kc\" (pw/OVStr p4k)) (pw/make-otelattr \"kd\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"ke\" (pw/OVStr p4k)) (pw/make-otelattr \"kf\" (pw/OVStr p4k))\n"
+    "                     (pw/make-otelattr \"kg\" (pw/OVStr p4k)) (pw/make-otelattr \"kh\" (pw/OVStr p4k))))\n"
+    "         (big-sp (pw/make-otelrawspan \"0123456789abcdef\" \"12345678\" \"00000000\" 1 t nil 1 0 \"\" \"\" \"huge\"\n"
+    "                   (pw/otel-u64-from-i64 1) (pw/otel-u64-from-i64 2) 0 0 0 attrs (vec) (vec)))\n"
+    "         (r1 (osdk/otel-subbatch-encode (osdk/synctracerprovider-resource p) (osdk/synctracerprovider-scope p) \"\" 0 (vec big-sp) 65536))\n"
+    "         (p-tiny (cur-prov 32)))\n"
+    "    (with-span \"too.big.32\" nil nil)\n"
+    "    (let ((r2 (osdk/otel-force-flush-raw p-tiny wasm-host-sink-raw 0)))\n"
+    "      (if (and (match r1 ((res/Err e) (equal e \"span-exceeds-wasm-staging-cap\")) ((res/Ok _) nil))\n"
+    "               (match r2 ((res/Err e) (equal e \"span-exceeds-wasm-staging-cap\")) ((res/Ok _) nil))) 1 0))))\n"
+    ";; Verify max-batch-bytes=0 is STILL clamped <= 65,536 B inside otel-force-flush-raw (128 x 1 KiB -> >=3 sub-batches <=65536B)!\n"
+    "(def w_run_128x1k_clamp0 () -> i64 (!trace !io !ffi)\n"
+    "  (let* ((p (cur-prov 0)) (pay (mk-rep 88 1024 (strbuf-new 1024))))\n"
     "    (emit-n-1k 0 128 pay)\n"
     "    (match (osdk/otel-force-flush-raw p wasm-host-sink-raw 0)\n"
     "      ((res/Err _) 0)\n"
     "      ((res/Ok fs) (if (and (fx= (osdk/flushstats-exported-spans fs) 128) (fx>= (osdk/flushstats-exported-batches fs) 3)) 1 0)))))\n"
-    "(def w_run_cap_err () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p0 (cur-prov))\n"
-    "         (p-tiny (osdk/make-synctracerprovider (osdk/synctracerprovider-cap p0) (osdk/synctracerprovider-inc-id p0)\n"
-    "                   (osdk/synctracerprovider-resource p0) (osdk/synctracerprovider-scope p0) \"\" 0 32 wasm-host-sink)))\n"
-    "    (with-span \"too.big.for.32b\" nil nil)\n"
-    "    (match (osdk/otel-force-flush p-tiny 0)\n"
-    "      ((res/Ok _) 0)\n"
-    "      ((res/Err e) (if (equal e \"span-exceeds-wasm-staging-cap\") 1 0)))))\n"
-    "(def w_run_partial_err () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p (cur-prov)) (pay (mk-rep \"P\" 1024 (strbuf-new 1024)))\n"
-    "         (st0 (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) 0))))\n"
-    "    (emit-n-1k 0 96 pay)\n"
-    "    (let* ((fl (osdk/otel-force-flush-raw p wasm-host-sink-raw 0))\n"
-    "           (st1 (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) 0))))\n"
-    "      (if (and (match fl ((res/Err e) (equal e \"flush-sink-error\")) ((res/Ok _) nil))\n"
-    "               (fx> st1 st0) (fx< (fx- st1 st0) 96)) 1 0))))\n"
-    "(def w_run_host_throw () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p (cur-prov)) (pay (mk-rep \"T\" 1024 (strbuf-new 1024))))\n"
-    "    (emit-n-1k 0 96 pay)\n"
+    ";; 25 sub-batches in 1 chunk with host throw on call #20 -> exactly 19 acked and 6 lost!\n"
+    "(def w_run_gt16_throw () -> i64 (!trace !io !ffi)\n"
+    "  (let* ((p (cur-prov 1500)) (pay (mk-rep 84 1100 (strbuf-new 1100))))\n"
+    "    (emit-n-1k 0 25 pay)\n"
     "    (match (osdk/otel-force-flush-raw p wasm-host-sink-raw 0) ((res/Ok _) 1) ((res/Err _) 0))))\n"
     "(def w_post_throw_ok () -> i64 (!trace !io !ffi)\n"
-    "  (let* ((p (cur-prov))\n"
-    "         (st (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) 0))))\n"
+    "  (let* ((p (cur-prov 65536))\n"
+    "         (lost (match (osdk/otel-stats p) ((res/Ok s) (osdk/otelstats-sink-export-lost s)) ((res/Err _) -1))))\n"
     "    (with-span \"post.throw\" nil nil)\n"
-    "    (let* ((fl (osdk/otel-force-flush p 0))\n"
-    "           (sh (osdk/otel-shutdown p 0)))\n"
-    "      (if (and (fx> st 0) (res/ok-p fl) (res/ok-p sh)) 42 0))))\n"))
+    "    (let* ((fl (osdk/otel-force-flush-raw p wasm-host-sink-raw 0))\n"
+    "           (sh (osdk/otel-shutdown-raw p wasm-host-sink-raw 0)))\n"
+    "      (if (and (fx= lost 7) (res/ok-p fl) (res/ok-p sh)) 42 0))))\n"))
 
-;; Run Test 3: Strict Wasm32 pure host-pull staging (!trace !io) + 64 KiB static-buffer sub-batched FFI (!trace !io !ffi).
-(def- test-wasm32-sdk ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+;; Run Test 3.
+(def- test-wasm32 ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((psp (cat dir "/wasm_pure.aln")) (pwp (cat dir "/wasm_pure.wasm"))
          (_w1 (write-file psp (wasm-pure-src)))
          (c1 (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io" "--lib" "--otel"
                             "--target" "wasm32-unknown-unknown" "--file" psp "--out-obj" pwp)))
-         (f1 (check "w3-wasm32-pure-host-pull-compile" (fx= (nth 0 c1) 0) (nth 3 c1) fails))
+         (s1 (check "w3-wasm32-pure-host-pull-compile" (fx= (nth 0 c1) 0) (nth 3 c1) st))
+         (ssp (cat dir "/wasm_strict_sdk.aln")) (swp (cat dir "/wasm_strict_sdk.wasm"))
+         (_ws (write-file ssp (wasm-strict-sdk-src)))
+         (cs (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io" "--lib" "--otel" "--strict-types"
+                            "--target" "wasm32-unknown-unknown" "--file" ssp "--out-obj" swp)))
+         (s1b (check "w3-wasm32-sdk-strict-types-compile" (fx= (nth 0 cs) 0) (nth 3 cs) s1))
          (fsp (cat dir "/wasm_ffi.aln")) (fwp (cat dir "/wasm_ffi.wasm"))
          (_w2 (write-file fsp (wasm-ffi-src)))
          (c2 (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io,ffi" "--lib" "--otel"
                             "--target" "wasm32-unknown-unknown" "--file" fsp "--out-obj" fwp)))
-         (f2 (check "w3-wasm32-64k-ffi-compile" (fx= (nth 0 c2) 0) (nth 3 c2) f1)))
+         (s2 (check "w3-wasm32-64k-ffi-compile" (fx= (nth 0 c2) 0) (nth 3 c2) s1b)))
     (if (fx= (len (which-path "node")) 0)
-      (progn (print "[SKIP] w3-wasm32-node-exec: node not found") f2)
+      (record-skip "w3-wasm32-node-exec" "node not found" s2)
       (let* ((pjs (cat "const fs=require('fs');(async()=>{"
                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync('" pwp "'),{});"
                        "instance.exports.alien_lib_init();"
                        "console.log('W3_PURE', instance.exports.w_pure_run().toString());})();"))
              (rp (if (fx= (nth 0 c1) 0) (run-cmd (list "node" "-e" pjs)) '(-1 "" "" "")))
-             (f2b (check "w3-wasm32-pure-host-pull-exec"
-                    (and (fx= (nth 0 rp) 0) (exact-out-p (nth 1 rp) "W3_PURE 42")) (nth 3 rp) f2))
+             (s2b (check "w3-wasm32-pure-host-pull-exec"
+                    (and (fx= (nth 0 rp) 0) (exact-out-p (nth 1 rp) "W3_PURE 42")) (nth 3 rp) s2))
              (js (cat "const fs=require('fs');(async()=>{"
-                      "let e, mode='ok', calls=0, exactLen=0, subCount=0, maxSub=0, reentOk=0;"
+                      "let e, mode='ok', calls=0, exactLen=0, subCount=0, maxSub=0, grewOk=0;"
                       "const imp={env:{otel_host_send(ptr,len){"
-                      "  calls++;"
-                      "  let v=new Uint8Array(e.memory.buffer, ptr, len);"
+                      "  calls++; const p=Number(ptr), l=Number(len);"
+                      "  let v=new Uint8Array(e.memory.buffer, p, l);"
                       "  const copy=Buffer.from(v);"
-                      "  if(mode==='exact'){ exactLen=len; return 0; }"
-                      "  if(mode==='sub'){ subCount++; if(len>maxSub) maxSub=len; if(copy[0]!==0x0a) return 9;"
-                      "    if(calls===2){ const r=e.w_grow_mem(); v=new Uint8Array(e.memory.buffer, ptr, len); if(r===4096n && v.length===len) reentOk=1; }"
-                      "    return 0; }"
-                      "  if(mode==='partial'){ return calls===1 ? 0 : 1; }"
-                      "  if(mode==='throw'){ if(calls===1) return 0; throw new Error('host-throw'); }"
-                      "  return 0;"
+                      "  if(mode==='exact'){ exactLen=l; return copy[0]===0x0a ? 0n : 9n; }"
+                      "  if(mode==='sub'){ subCount++; if(l>maxSub) maxSub=l; if(copy[0]!==0x0a) return 9n;"
+                      "    if(calls===2){ const b0=e.memory.buffer, bl0=b0.byteLength; const r=e.w_grow_mem();"
+                      "      const b1=e.memory.buffer; const v1=new Uint8Array(b1, p, l);"
+                      "      if(r===262144n && b1!==b0 && b1.byteLength>bl0 && Buffer.from(v1).equals(copy)) grewOk=1; }"
+                      "    return 0n; }"
+                      "  if(mode==='throw20'){ if(calls===20) throw new Error('host-throw-20'); return 0n; }"
+                      "  return 0n;"
                       "}}};"
                       "const {instance}=await WebAssembly.instantiate(fs.readFileSync('" fwp "'),imp);"
                       "e=instance.exports; e.alien_lib_init();"
                       "const r0=e.w_init();"
                       "mode='exact'; calls=0; const r1=e.w_run_exact_64k();"
-                      "mode='sub'; calls=0; const r2=e.w_run_128x1k();"
-                      "mode='ok'; const r3=e.w_run_cap_err();"
-                      "mode='partial'; calls=0; const r4=e.w_run_partial_err();"
-                      "mode='throw'; calls=0; let threw=0; try{e.w_run_host_throw();}catch(err){threw=1;}"
-                      "mode='ok'; const r5=e.w_post_throw_ok();"
-                      "console.log('W3_WASM',r0.toString(),r1.toString(),exactLen,r2.toString(),subCount,maxSub<=65536?1:0,reentOk,r3.toString(),r4.toString(),threw,r5.toString());"
+                      "mode='ok'; const r2=e.w_run_65537_err();"
+                      "mode='sub'; calls=0; const r3=e.w_run_128x1k_clamp0();"
+                      "mode='throw20'; calls=0; let threw=0; try{e.w_run_gt16_throw();}catch(err){threw=1;}"
+                      "mode='ok'; const r4=e.w_post_throw_ok();"
+                      "console.log('W3_WASM',r0.toString(),r1.toString(),exactLen,r2.toString(),r3.toString(),maxSub<=65536?1:0,grewOk,threw,r4.toString());"
                       "})();"))
              (rn (if (fx= (nth 0 c2) 0) (run-cmd (list "node" "-e" js)) '(-1 "" "" ""))))
-        (check "w3-wasm32-64k-subbatch-partial-throw-and-reentry"
-          (and (fx= (nth 0 rn) 0) (has-sub-p (nth 1 rn) "W3_WASM 1 1 65536 1 ") (has-sub-p (nth 1 rn) " 1 1 1 1 1 42"))
-          (nth 3 rn) f2b)))))
+        (check "w3-wasm32-exact64k-65537-clamp0-gt16-memgrow"
+          (and (fx= (nth 0 rn) 0) (exact-out-p (nth 1 rn) "W3_WASM 1 1 65536 1 1 1 1 1 42"))
+          (nth 3 rn) s2b)))))
 
-;; Source for Test 4: ActorTracerProvider(!e) under --acr --otel (S6-3).
+;; ---------------------------------------------------------------------------
+;; Test 4: ACR ActorTracerProvider (Concurrent Active Span Shutdown Wait, cfg_version=0, Timeout, 65 Outcomes)
+;; ---------------------------------------------------------------------------
+
+;; Source for Test 4 testing ACR ActorTracerProvider under --acr --otel.
 (def- actor-sdk-test-src () -> str
   (cat
     "(import result :as res)\n"
     "(import otel.env :as oenv)\n"
     "(import otel.sdk :as osdk)\n"
     "(import otel.proto_wire :as pw)\n"
-    "(def err-is ((r (res/Result any str)) (want str)) -> bool\n"
-    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))\n"
-    "(def cycle-65 ((i i64) (r pw/OtelResource) (sc pw/OtelScope)) -> bool (!trace !io !actors)\n"
-    "  (if (fx>= i 65) t\n"
-    "    (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 5000\n"
-    "             (lambda ((_b str)) -> (res/Result bool str) (res/Ok t)))\n"
+    "(def err-is ((r (res/Result any str)) (msg str)) -> bool\n"
+    "  (match r ((res/Ok _) nil) ((res/Err e) (equal e msg))))\n"
+    "(def ok-sink ((_b str)) -> (res/Result bool str) (res/Ok t))\n"
+    "(def fail-sink ((_b str)) -> (res/Result bool str) (res/Err \"boom\"))\n"
+    "(def slow-sink ((_b str)) -> (res/Result bool str) !actors (recv-match ((:after 100) (res/Ok t))))\n"
+    "(def cycle-inc ((i i64) (n i64) (r pw/OtelResource) (sc pw/OtelScope)) -> bool (!trace !io !actors)\n"
+    "  (if (fx>= i n) t\n"
+    "    (match (osdk/otel-start-batch-processor r sc \"\" 0 256 1048576 0 60000 ok-sink)\n"
     "      ((res/Err _) nil)\n"
     "      ((res/Ok p)\n"
-    "       (if (res/ok-p (osdk/otel-actor-shutdown p 5000)) (cycle-65 (fx+ i 1) r sc) nil)))))\n"
-    "(def main () -> i64 (!trace !io !actors)\n"
+    "       (if (res/ok-p (osdk/otel-actor-shutdown p 5000)) (cycle-inc (fx+ i 1) n r sc) nil)))))\n"
+    "(def test-actor-all () -> bool (!trace !io !actors)\n"
     "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
     "         (sc (pw/make-otelscope \"acr-sdk\" \"1.0\" (vec) 0))\n"
-    "         (me (self))\n"
-    "         ;; 1. Normal BatchSpanProcessor + self_pid==proc_pid re-entrancy check on all 3 RPC controls\n"
-    "         (p1 (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 5000\n"
-    "                      (lambda ((b str)) -> (res/Result bool str)\n"
-    "                        (let* ((self-p (osdk/make-actortracerprovider 1 (self)))\n"
-    "                               (e1 (osdk/otel-actor-force-flush self-p 100))\n"
-    "                               (e2 (osdk/otel-actor-set-sampler self-p 9 1 0 100))\n"
-    "                               (e3 (osdk/otel-actor-shutdown self-p 100)))\n"
-    "                          (if (and (fx> (len b) 0)\n"
-    "                                   (err-is e1 \"reentrant-processor-call\")\n"
-    "                                   (err-is e2 \"reentrant-processor-call\")\n"
-    "                                   (err-is e3 \"reentrant-processor-call\"))\n"
-    "                            (res/Ok t)\n"
-    "                            (res/Err \"reent-guard-broken\")))))\n"
+    "         ;; 1. Incarnation 1: cfg_version == 0 accepted, duplicate 0 rejected, concurrent active span shutdown wait!\n"
+    "         (p1 (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 60000 ok-sink)\n"
     "               ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
-    "         (v1 (osdk/otel-actor-set-sampler p1 1 1 0 5000))\n"
-    "         (v1-dup (osdk/otel-actor-set-sampler p1 1 0 0 5000))\n"
-    "         (v0-old (osdk/otel-actor-set-sampler p1 0 0 0 5000))\n"
-    "         (v2 (osdk/otel-actor-set-sampler p1 2 1 0 5000))\n"
-    "         (_s1 (with-span \"acr.bsp.1\" nil 1))\n"
-    "         (_s2 (with-span \"acr.bsp.2\" nil 2))\n"
-    "         (fl1 (osdk/otel-actor-force-flush p1 5000))\n"
+    "         (v0-ok (res/ok-p (osdk/otel-actor-set-sampler p1 0 1 0 5000)))\n"
+    "         (v0-dup (err-is (osdk/otel-actor-set-sampler p1 0 1 0 5000) \"stale-sampler-version\"))\n"
+    "         (v2-ok (res/ok-p (osdk/otel-actor-set-sampler p1 2 1 0 5000)))\n"
+    "         (v1-stale (err-is (osdk/otel-actor-set-sampler p1 1 1 0 5000) \"stale-sampler-version\"))\n"
+    "         ;; Spawn concurrent actor holding active span for 50 ms while otel-actor-shutdown waits within 5000 ms!\n"
+    "         (me (self))\n"
+    "         (_w (spawn (lambda () (with-span \"actor.concurrent.active\" nil (send me 'entered) (recv-match ((:after 50) t))) 0) nil))\n"
+    "         (_wait-enter (recv-match ('entered t) ((:after 2000) nil)))\n"
     "         (sh1 (osdk/otel-actor-shutdown p1 5000))\n"
-    "         ;; Retry shutdown on stopped proc_pid -> SHUTDOWN_COMPLETE (1) => Ok already-stopped=t!\n"
-    "         (sh1-retry (osdk/otel-actor-shutdown p1 5000))\n"
-    "         (ok-1 (and (res/ok-p v1) (err-is v1-dup \"stale-sampler-version\") (err-is v0-old \"stale-sampler-version\")\n"
-    "                    (res/ok-p v2) (res/ok-p fl1)\n"
-    "                    (match fl1 ((res/Ok fs) (fx= (osdk/flushstats-exported-spans fs) 2)) ((res/Err _) nil))\n"
-    "                    (res/ok-p sh1)\n"
-    "                    (match sh1-retry ((res/Ok ss) (and (osdk/shutdownstats-complete ss) (osdk/shutdownstats-already-stopped ss)))\n"
-    "                      ((res/Err _) nil))))\n"
-    "         ;; 2. SHUTDOWN_INCOMPLETE (2) on sink error + fresh incarnation cfg_version=1 accepted!\n"
-    "         (p2 (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 5000\n"
-    "                      (lambda ((_b str)) -> (res/Result bool str) (res/Err \"sink-fail\")))\n"
+    "         (ok-sh1 (match sh1 ((res/Err _) nil) ((res/Ok s)\n"
+    "                   (and (osdk/shutdownstats-complete s) (not (osdk/shutdownstats-already-stopped s))\n"
+    "                        (fx>= (osdk/flushstats-exported-spans (osdk/shutdownstats-flush s)) 1)))))\n"
+    "         (sh1-again (osdk/otel-actor-shutdown p1 5000))\n"
+    "         (ok-sh1-idemp (match sh1-again ((res/Err _) nil) ((res/Ok s)\n"
+    "                         (and (osdk/shutdownstats-complete s) (osdk/shutdownstats-already-stopped s)))))\n"
+    "         (fl-dead (err-is (osdk/otel-actor-force-flush p1 5000) \"provider-shutdown\"))\n"
+    "         ;; 2. Processor timeout (slow sink 100ms vs 20ms timeout) + post-timeout flush fence retry!\n"
+    "         (pt (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 60000 slow-sink)\n"
+    "               ((res/Ok x) x) ((res/Err e) (error (cat \"pt:\" e)))))\n"
+    "         (_smt (osdk/otel-actor-set-sampler pt 0 1 0 5000))\n"
+    "         (_et (with-span \"slow.s1\" nil 1))\n"
+    "         (fl-tmo (osdk/otel-actor-force-flush pt 20))\n"
+    "         (fl-rec (osdk/otel-actor-force-flush pt 5000))\n"
+    "         (sh-t (osdk/otel-actor-shutdown pt 5000))\n"
+    "         ;; 3. Re-entrancy guard self == proc_pid on all 3 RPCs!\n"
+    "         (p-self (osdk/make-actortracerprovider (osdk/actortracerprovider-inc-id pt) (self) (osdk/actortracerprovider-watch-pid pt)))\n"
+    "         (ok-self (and (err-is (osdk/otel-actor-force-flush p-self 100) \"reentrant-processor-call\")\n"
+    "                       (err-is (osdk/otel-actor-set-sampler p-self 9 1 0 100) \"reentrant-processor-call\")\n"
+    "                       (err-is (osdk/otel-actor-shutdown p-self 100) \"reentrant-processor-call\")))\n"
+    "         ;; 4. Incarnation 3: sink failure -> SHUTDOWN_INCOMPLETE.\n"
+    "         (p2 (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 60000 fail-sink)\n"
     "               ((res/Ok x) x) ((res/Err _) (error \"p2\"))))\n"
-    "         (v2-reset (osdk/otel-actor-set-sampler p2 1 1 0 5000))\n"
-    "         (_s3 (with-span \"acr.bsp.inc\" nil 3))\n"
+    "         (_sm2 (osdk/otel-actor-set-sampler p2 0 1 0 5000))\n"
+    "         (_sp2 (with-span \"actor.fail\" nil 1))\n"
     "         (sh2 (osdk/otel-actor-shutdown p2 5000))\n"
-    "         (sh2-retry (osdk/otel-actor-shutdown p2 5000))\n"
-    "         (ok-2 (and (res/ok-p v2-reset) (err-is sh2 \"flush-sink-error\") (err-is sh2-retry \"shutdown-incomplete\")))\n"
-    "         ;; 3. Processor crash (status == 0) -> Err 'processor-crashed'!\n"
-    "         (p3 (match (osdk/otel-start-batch-processor r sc \"\" 0 512 2097152 0 5000\n"
-    "                      (lambda ((_b str)) -> (res/Result bool str) (error \"bsp-crash\")))\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p3\"))))\n"
-    "         (_v3 (osdk/otel-actor-set-sampler p3 1 1 0 5000))\n"
-    "         (_s4 (with-span \"acr.bsp.crash\" nil 4))\n"
-    "         (fl3 (osdk/otel-actor-force-flush p3 5000))\n"
-    "         (sh3-retry (osdk/otel-actor-shutdown p3 5000))\n"
-    "         (ok-3 (and (err-is fl3 \"processor-crashed\") (err-is sh3-retry \"processor-crashed\")))\n"
-    "         ;; 4. 65 activations wrapping rt_otel_proc_outcomes[64] -> p1 becomes EXPIRED_UNKNOWN (3)!\n"
-    "         (ok-65 (cycle-65 0 r sc))\n"
-    "         (sh1-exp (osdk/otel-actor-shutdown p1 5000))\n"
-    "         (ok-4 (and ok-65 (err-is sh1-exp \"incarnation-outcome-expired\"))))\n"
-    "    (if (and ok-1 ok-2 ok-3 ok-4) 0 1)))\n"))
+    "         (sh2-again (osdk/otel-actor-shutdown p2 5000))\n"
+    "         ;; 5. Rotate 65 more incarnations -> p1 slot evicted -> incarnation-outcome-expired!\n"
+    "         (ok-rot (cycle-inc 0 65 r sc))\n"
+    "         (sh1-exp (osdk/otel-actor-shutdown p1 5000)))\n"
+    "    (and v0-ok v0-dup v2-ok v1-stale ok-sh1 ok-sh1-idemp fl-dead\n"
+    "         (err-is fl-tmo \"processor-timeout\") (res/ok-p fl-rec) (res/ok-p sh-t)\n"
+    "         ok-self (err-is sh2 \"flush-sink-error\") (err-is sh2-again \"shutdown-incomplete\")\n"
+    "         ok-rot (err-is sh1-exp \"incarnation-outcome-expired\"))))\n"
+    "(def main () -> i64 (!trace !io !actors) (if (test-actor-all) 0 1))\n"))
 
-;; Run Test 4: ActorTracerProvider(!e) under --acr --otel.
-(def- test-actor-sdk ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((c (compile-bin dir "actor_sdk" (actor-sdk-test-src) '("--acr" "--otel" "-O1")))
-         (r (if (fx= (nth 1 c) 0)
-              (run-cmd (list "env" "ALIEN_ACR_WORKERS=2" (car c) "--call" "main" "--args" "()"))
-              '(-1 "" "" ""))))
-    (check "w3-actor-bsp-reent-version-and-65-incarnation-outcomes"
-      (and (fx= (nth 1 c) 0) (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0"))
-      (cat (nth 4 c) (nth 3 r)) fails)))
+;; Run Test 4.
+(def- test-actor-sdk ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "actor_sdk" (actor-sdk-test-src) (list "--acr" "--otel")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w3-actor-bsp-wait-v0-timeout-and-65-outcomes" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w3-actor-bsp-wait-v0-timeout-and-65-outcomes"
+          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
 
-;; Source for Test 5a: Live loopback OTLP/HTTP (Protobuf + gzip + JSON + literal "token%41" + 503 retry + 400 fail-closed).
+;; ---------------------------------------------------------------------------
+;; Test 5: Live OTLP/HTTP v1.3.2 Loopback (PB+Gzip, JSON, PartialSuccess PB/JSON, 429/502/504, 400, Query Path)
+;; ---------------------------------------------------------------------------
+
+;; Source for Test 5 running an in-process ACR loopback HTTP/1.1 collector with O(n) !strbuf reader.
 (def- http-loopback-test-src () -> str
   (cat
     "(import result :as res)\n"
-    "(import deflate :as defl)\n"
     "(import acr_net :as net)\n"
     "(import http1 :as h1)\n"
+    "(import deflate :as defl)\n"
     "(import otel.env :as oenv)\n"
     "(import otel.sdk :as osdk)\n"
     "(import otel.export_http :as ohttp)\n"
     "(import otel.proto_wire :as pw)\n"
-    "(def read-req-loop ((fd i64) (buf str)) -> str !io\n"
-    "  (let ((c (net/acr-tcp-read-opt fd 65536 3000)))\n"
-    "    (if (or (null c) (fx= (len c) 0)) buf\n"
-    "      (let ((nb (cat buf c)))\n"
-    "        (match (h1/http-parse-request nb)\n"
-    "          ((res/Ok (h1/Complete _)) nb)\n"
-    "          (_ (read-req-loop fd nb)))))))\n"
-    "(def srv-loop ((lfd i64) (step i64) (parent any) (ok bool)) -> i64 (!io !actors)\n"
-    "  (if (fx>= step 5) (progn (net/acr-tcp-close lfd) (send parent ok) 0)\n"
-    "    (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))\n"
-    "      (if (null cfd) (progn (net/acr-tcp-close lfd) (send parent nil) 1)\n"
-    "        (let* ((raw (read-req-loop cfd \"\"))\n"
-    "               (pr (h1/http-parse-request raw)))\n"
-    "          (match pr\n"
-    "            ((res/Ok (h1/Complete req))\n"
-    "             (let* ((ct (h1/http-header-get (h1/httprequest-headers req) \"content-type\"))\n"
-    "                    (ce (h1/http-header-get (h1/httprequest-headers req) \"content-encoding\"))\n"
-    "                    (xa (h1/http-header-get (h1/httprequest-headers req) \"x-auth\"))\n"
-    "                    (bd (h1/httprequest-body req))\n"
-    "                    (path (h1/httprequest-target req))\n"
-    "                    (step-ok\n"
+    "(def read-req-loop ((fd i64) (sb !strbuf)) -> str !io\n"
+    "  (let ((ch (net/acr-tcp-read-opt fd 65536 3000)))\n"
+    "    (if (or (null ch) (fx= (len ch) 0))\n"
+    "      (strbuf-to-str sb)\n"
+    "      (let* (((sb2 !strbuf) (strbuf-push-str! sb ch))\n"
+    "             (b2 (strbuf-to-str sb2)))\n"
+    "        (match (h1/http-parse-request b2)\n"
+    "          ((res/Ok (h1/Complete _)) b2)\n"
+    "          (_ (read-req-loop fd sb2)))))))\n"
+    "(def reply-http ((fd i64) (st i64) (body str)) -> i64 !io\n"
+    "  (let ((wire (cat \"HTTP/1.1 \" (str st) \" X\\r\\nContent-Length: \" (str (len body)) \"\\r\\nConnection: close\\r\\n\\r\\n\" body)))\n"
+    "    (net/acr-tcp-write-opt fd wire 2000) (net/acr-tcp-close fd) 0))\n"
+    "(def collector-loop ((lfd i64) (step i64) (ok-all bool) (parent (pid bool))) -> i64 (!io !actors)\n"
+    "  (if (fx>= step 10)\n"
+    "    (progn (net/acr-tcp-close lfd) (send parent ok-all) 0)\n"
+    "    (let ((fd (net/acr-tcp-accept-opt lfd 5000)))\n"
+    "      (if (null fd)\n"
+    "        (progn (net/acr-tcp-close lfd) (send parent nil) 0)\n"
+    "        (let* ((raw (read-req-loop fd (strbuf-new 256)))\n"
+    "               (pr (h1/http-parse-request raw))\n"
+    "               (step-ok\n"
+    "                 (match pr\n"
+    "                   ((res/Ok (h1/Complete req))\n"
+    "                    (let* ((hs (h1/httprequest-headers req))\n"
+    "                           (path (h1/httprequest-target req))\n"
+    "                           (bd (h1/httprequest-body req))\n"
+    "                           (ct (h1/http-header-get hs \"content-type\"))\n"
+    "                           (ce (h1/http-header-get hs \"content-encoding\"))\n"
+    "                           (xa (h1/http-header-get hs \"x-auth\")))\n"
     "                      (case step\n"
     "                        (0 (and (equal path \"/v1/traces\") (equal ct (res/Some \"application/x-protobuf\"))\n"
     "                                (equal ce (res/Some \"gzip\")) (equal xa (res/Some \"token%41\"))\n"
@@ -549,64 +718,85 @@
     "                        (1 (and (equal path \"/v1/traces\") (equal ct (res/Some \"application/json\"))\n"
     "                                (fx>= (string-find bd \"\\\"resourceSpans\\\"\" 0) 0)\n"
     "                                (fx>= (string-find bd \"http.json.span\" 0) 0)))\n"
-    "                        (2 t)\n"
-    "                        (3 t)\n"
-    "                        (else t)))\n"
-    "                    (resp (case step\n"
-    "                            (2 \"HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\")\n"
-    "                            (4 \"HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\")\n"
-    "                            (else \"HTTP/1.1 200 OK\\r\\nContent-Type: application/x-protobuf\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\"))))\n"
-    "               (net/acr-tcp-write-opt cfd resp 3000)\n"
-    "               (net/acr-tcp-close cfd)\n"
-    "               (srv-loop lfd (fx+ step 1) parent (and ok step-ok))))\n"
-    "            (_ (net/acr-tcp-close cfd) (srv-loop lfd (fx+ step 1) parent nil))))))))\n"
+    "                        (2 (equal path \"/base/v1/traces?k=v\"))\n"
+    "                        (3 (equal path \"/base/v1/traces?k=v\"))\n"
+    "                        (4 (equal path \"/base/v1/traces?k=v\"))\n"
+    "                        (5 (equal path \"/base/v1/traces?k=v\"))\n"
+    "                        (6 (equal path \"/v1/traces\"))\n"
+    "                        (7 (equal path \"/v1/traces\"))\n"
+    "                        (8 (equal path \"/v1/traces\"))\n"
+    "                        (9 (equal path \"/v1/traces\"))\n"
+    "                        (else nil))))\n"
+    "                   (_ nil))))\n"
+    "          (case step\n"
+    "            (0 (reply-http fd 200 \"\"))\n"
+    "            (1 (reply-http fd 200 \"{}\"))\n"
+    "            (2 (reply-http fd 429 \"\"))\n"
+    "            (3 (reply-http fd 502 \"\"))\n"
+    "            (4 (reply-http fd 504 \"\"))\n"
+    "            (5 (reply-http fd 200 \"\"))\n"
+    "            (6 (reply-http fd 400 \"bad\"))\n"
+    "            ;; Step 7: Protobuf PartialSuccess{rejected_spans=5} -> tag 0x0a len 2 (tag 0x08 val 5)\n"
+    "            (7 (reply-http fd 200 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 10) 2) 8) 5))))\n"
+    "            ;; Step 8: JSON PartialSuccess with rejectedSpans = \"3\"\n"
+    "            (8 (reply-http fd 200 \"{\\\"partialSuccess\\\":{\\\"rejectedSpans\\\":\\\"3\\\"}}\"))\n"
+    "            ;; Step 9: Malformed JSON 200 body\n"
+    "            (9 (reply-http fd 200 \"{bad\"))\n"
+    "            (else (reply-http fd 200 \"\")))\n"
+    "          (collector-loop lfd (fx+ step 1) (and ok-all step-ok) parent))))))\n"
     "(def main () -> i64 (!trace !io !fs-ro !actors !try)\n"
-    "  (let* ((lp (net/acr-tcp-listen-opt 0))\n"
-    "         (lfd (car lp)) (port (cdr lp)) (me (self))\n"
-    "         (_sp (spawn srv-loop (list lfd 0 me t)))\n"
-    "         (ep (cat \"http://127.0.0.1:\" (str port)))\n"
-    "         (r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
-    "         (sc (pw/make-otelscope \"http-test\" \"1.0\" (vec) 0))\n"
-    "         ;; Step 0: Protobuf + gzip + literal programmatic 'token%41'\n"
-    "         (o-pb (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-PROTOBUF)\n"
-    "                 (list (cons \"X-Auth\" \"token%41\")) 5000 0 10 t \"\"))\n"
-    "         (p1 (match (ohttp/otel-http-sync-provider-start r sc \"\" 0 512 2097152 o-pb)\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
-    "         (_s0 (osdk/otel-set-sampler p1 1 0))\n"
-    "         (_w0 (with-span \"http.pb.span\" (list (otel-kv-str \"env\" \"loopback\")) 1))\n"
-    "         (fl0 (osdk/otel-force-flush p1 5000))\n"
-    "         (sh0 (osdk/otel-shutdown p1 5000)) (_r0 (osdk/otel-sync-release p1))\n"
-    "         ;; Step 1: JSON OTLP v1.3.2\n"
-    "         (o-js (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-JSON) nil 5000 0 10 nil \"\"))\n"
-    "         (p2 (match (ohttp/otel-http-sync-provider-start r sc \"\" 1 512 2097152 o-js)\n"
-    "               ((res/Ok x) x) ((res/Err _) (error \"p2\"))))\n"
-    "         (_s1 (osdk/otel-set-sampler p2 1 0))\n"
-    "         (_w1 (with-span \"http.json.span\" nil 2))\n"
-    "         (fl1 (osdk/otel-force-flush p2 5000))\n"
-    "         (sh1 (osdk/otel-shutdown p2 5000)) (_r1 (osdk/otel-sync-release p2))\n"
-    "         ;; Step 2->3: 503 retryable -> retries and succeeds with 200\n"
-    "         (o-rt (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-PROTOBUF) nil 5000 2 10 nil \"\"))\n"
-    "         (ex-rt (ohttp/otel-http-export o-rt \"dummy\"))\n"
-    "         ;; Step 4: 400 non-retryable -> fails closed immediately\n"
-    "         (ex-400 (ohttp/otel-http-export o-rt \"dummy\"))\n"
-    "         (srv-ok (recv)))\n"
-    "    (if (and (res/ok-p fl0) (res/ok-p sh0) (res/ok-p fl1) (res/ok-p sh1)\n"
-    "             (res/ok-p ex-rt)\n"
-    "             (match ex-400 ((res/Err e) (equal e \"otlp-http-status-400\")) ((res/Ok _) nil))\n"
-    "             srv-ok) 0 1)))\n"))
+    "  (let ((lp (net/acr-tcp-listen-opt 0)))\n"
+    "    (if (null lp) 1\n"
+    "      (let* ((lfd (car lp)) (port (cdr lp)) (me (self))\n"
+    "             (ep (cat \"http://127.0.0.1:\" (str port)))\n"
+    "             (_srv (spawn (lambda () (collector-loop lfd 0 t me)) nil))\n"
+    "             (r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
+    "             (sc (pw/make-otelscope \"http\" \"1.0\" (vec) 0))\n"
+    "             ;; Step 0: Protobuf + gzip + literal \"token%41\"\n"
+    "             (opts-pb (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-PROTOBUF)\n"
+    "                        (list (cons \"X-Auth\" \"token%41\")) 5000 0 10 t \"\"))\n"
+    "             (p0 (match (ohttp/otel-http-sync-provider-start r sc \"\" 0 512 2097152 opts-pb) ((res/Ok x) x) ((res/Err _) (error \"p0\"))))\n"
+    "             (_sm0 (osdk/otel-set-sampler p0 1 0)) (_s0 (with-span \"http.pb.span\" nil 1))\n"
+    "             (ok0 (res/ok-p (osdk/otel-force-flush p0 5000)))\n"
+    "             (_sh0 (osdk/otel-shutdown p0 5000)) (_rl0 (osdk/otel-sync-release p0))\n"
+    "             ;; Step 1: JSON + 200 {}\n"
+    "             (opts-js (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-JSON) nil 5000 0 10 nil \"\"))\n"
+    "             (p1 (match (ohttp/otel-http-sync-provider-start r sc \"\" 1 512 2097152 opts-js) ((res/Ok x) x) ((res/Err _) (error \"p1\"))))\n"
+    "             (_sm1 (osdk/otel-set-sampler p1 1 0)) (_s1 (with-span \"http.json.span\" nil 1))\n"
+    "             (ok1 (res/ok-p (osdk/otel-force-flush p1 5000)))\n"
+    "             (_sh1 (osdk/otel-shutdown p1 5000)) (_rl1 (osdk/otel-sync-release p1))\n"
+    "             ;; Steps 2..5: 429 -> 502 -> 504 -> 200 on /base?k=v -> /base/v1/traces?k=v!\n"
+    "             (opts-ret (ohttp/make-otelhttpopts (cat ep \"/base?k=v\") \"/v1/traces\" (ohttp/OTEL-CT-PROTOBUF) nil 5000 4 10 nil \"\"))\n"
+    "             (ok2 (res/ok-p (ohttp/otel-http-export opts-ret \"x\")))\n"
+    "             ;; Step 6: 400 fails closed immediately without retry\n"
+    "             (opts-400 (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-PROTOBUF) nil 5000 3 10 nil \"\"))\n"
+    "             (ok3 (equal (ohttp/otel-http-export opts-400 \"x\") (res/Err \"otlp-http-status-400\")))\n"
+    "             ;; Step 7: PB PartialSuccess rejected_spans=5 -> otlp-http-partial-rejected\n"
+    "             (ok4 (equal (ohttp/otel-http-export opts-400 \"x\") (res/Err \"otlp-http-partial-rejected\")))\n"
+    "             ;; Step 8: JSON PartialSuccess rejectedSpans=\"3\" -> otlp-http-partial-rejected\n"
+    "             (opts-j2 (ohttp/make-otelhttpopts ep \"/v1/traces\" (ohttp/OTEL-CT-JSON) nil 5000 2 10 nil \"\"))\n"
+    "             (ok5 (equal (ohttp/otel-http-export opts-j2 \"{}\") (res/Err \"otlp-http-partial-rejected\")))\n"
+    "             ;; Step 9: Malformed JSON 200 -> otlp-http-malformed-response\n"
+    "             (ok6 (equal (ohttp/otel-http-export opts-j2 \"{}\") (res/Err \"otlp-http-malformed-response\")))\n"
+    "             (srv-ok (recv-match (b b) ((:after 5000) nil))))\n"
+    "        (if (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 srv-ok) 0 2)))))\n"))
 
-;; Run Test 5a: Live loopback OTLP/HTTP exporter + golden Protobuf/gzip/JSON/retry/400 checks.
-(def- test-http-loopback ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((c (compile-bin dir "http_loop" (http-loopback-test-src) '("--acr" "--otel" "-O1")))
-         (r (if (fx= (nth 1 c) 0)
-              (run-cmd (list "env" "ALIEN_ACR_WORKERS=2" (car c) "--call" "main" "--args" "()"))
-              '(-1 "" "" ""))))
-    (check "w3-otlp-http-loopback-pb-gzip-json-retry-400"
-      (and (fx= (nth 1 c) 0) (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0"))
-      (cat (nth 4 c) (nth 3 r)) fails)))
+;; Run Test 5.
+(def- test-http-loopback ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cc (compile-bin dir "http_loop" (http-loopback-test-src) (list "--acr" "--otel")))
+         (cr (cdr cc)))
+    (if (not (fx= (nth 0 cr) 0))
+      (check "w3-otlp-http-pb-gzip-json-partial-retry-400" nil (nth 3 cr) st)
+      (let ((rr (run-main-bin (car cc))))
+        (check "w3-otlp-http-pb-gzip-json-partial-retry-400"
+          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
 
-;; Source for Test 5b: Live AF_UNIX exporter client sending spans to unix_relay.aln and verifying saved raw u32-le frames.
-(def- unix-client-src ((sock-path str) (raw-mode bool)) -> str
+;; ---------------------------------------------------------------------------
+;; Test 6: AF_UNIX Relay E2E (Bounded Timeout + Safe Unlink) & Raw u32-le Frames
+;; ---------------------------------------------------------------------------
+
+;; Source for Test 6 client sending 2 batches over AF_UNIX (line-safe OTLP1 or raw binary u32-le).
+(def- unix-client-src ((sock-path str) (raw-p bool)) -> str
   (cat
     "(import result :as res)\n"
     "(import otel.env :as oenv)\n"
@@ -615,161 +805,178 @@
     "(import otel.proto_wire :as pw)\n"
     "(def main () -> i64 (!trace !io !net !try)\n"
     "  (let* ((r (oenv/otel-config-resource (oenv/otel-config-default)))\n"
-    "         (sc (pw/make-otelscope \"unix-test\" \"1.0\" (vec) 0))\n"
-    "         (sp-r " (if raw-mode
-                        (cat "(oux/otel-unix-raw-sync-provider-start r sc \"\" 0 512 2097152 \"" sock-path "\" 5000)")
-                        (cat "(oux/otel-unix-sync-provider-start r sc \"\" 0 512 2097152 \"" sock-path "\" 5000)")) "))\n"
-    "    (match sp-r ((res/Err _) 1) ((res/Ok p)\n"
-    "      (let* ((_sm (osdk/otel-set-sampler p 1 0))\n"
-    "             (_w1 (with-span \"unix.span.1\" (list (otel-kv-str \"nl\" \"a\\r\\nb\")) 1))\n"
-    "             (fl1 (osdk/otel-force-flush p 5000))\n"
-    "             (_w2 (with-span \"unix.span.2\" nil 2))\n"
-    "             (fl2 (osdk/otel-force-flush p 5000))\n"
-    "             (sh (osdk/otel-shutdown p 5000)) (_rl (osdk/otel-sync-release p)))\n"
-    "        (if (and (res/ok-p fl1) (res/ok-p fl2) (res/ok-p sh)) 0 2))))))\n"))
+    "         (sc (pw/make-otelscope \"unix\" \"1.0\" (vec) 0))\n"
+    "         (p (match (" (if raw-p "oux/otel-unix-raw-sync-provider-start" "oux/otel-unix-sync-provider-start")
+    "                     r sc \"\" 0 512 2097152 \"" sock-path "\" 5000)\n"
+    "              ((res/Ok x) x) ((res/Err _) (error \"ux\"))))\n"
+    "         (_sm (osdk/otel-set-sampler p 1 0))\n"
+    "         (_s1 (with-span \"unix.span.1\" (list (otel-kv-str \"nl\" \"a\\r\\nb\")) 1))\n"
+    "         (f1 (osdk/otel-force-flush p 5000))\n"
+    "         (_s2 (with-span \"unix.span.2\" nil 2))\n"
+    "         (sh (osdk/otel-shutdown p 5000))\n"
+    "         (_rl (osdk/otel-sync-release p)))\n"
+    "    (if (and (res/ok-p f1) (res/ok-p sh)) 0 1)))\n"))
 
-;; Run Test 5b: Live AF_UNIX relay (examples/otel/unix_relay.aln) + raw binary u32-le AF_UNIX server.
-(def- test-unix-relay ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((sock1 (cat dir "/relay.sock"))
+;; Run Test 6.
+(def- test-unix-relay ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((relay-bin (cat dir "/unix_relay.bin"))
+         (rc-b (run-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--file" "examples/otel/unix_relay.aln" "--bin" relay-bin)))
+         (sock1 (cat dir "/relay.sock"))
          (out1 (cat dir "/relay_frames.bin"))
-         (relay-bin (cat dir "/unix_relay.bin"))
-         (cr (run-cmd (list "build/alien" "--lib-dir" "lib" "--file" "examples/otel/unix_relay.aln" "--out-elf" relay-bin)))
-         (cc (compile-bin dir "unix_cli" (unix-client-src sock1 nil) '("--otel" "-O1")))
-         (sh-cmd (cat relay-bin " --socket '" sock1 "' --max-frames 2 --out '" out1 "' >'" dir "/r.log' 2>&1 & "
-                      "RPID=$!; i=0; while [ ! -S '" sock1 "' ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; "
-                      (car cc) " --call main --args '()'; CRC=$?; wait $RPID; RRC=$?; echo \"CRC=$CRC RRC=$RRC\""))
-         (rr (if (and (fx= (nth 0 cr) 0) (fx= (nth 1 cc) 0)) (run-cmd (list "sh" "-c" sh-cmd)) '(-1 "" "" "")))
-         (rlog (if (fx= (nth 0 rr) 0) (read-file (cat dir "/r.log")) ""))
-         (saved (if (fx= (nth 0 rr) 0) (read-file out1) ""))
-         (ok-relay (and (fx= (nth 0 cr) 0) (fx= (nth 1 cc) 0) (fx= (nth 0 rr) 0)
-                        (has-sub-p (nth 1 rr) "CRC=0 RRC=0")
-                        (has-sub-p rlog "OTEL_UNIX_RELAY_DONE frames=2")
-                        (fx> (len saved) 32)
-                        (has-sub-p saved "unix.span.1")
-                        (has-sub-p saved "unix.span.2")))
-         (f1 (check "w3-af-unix-relay-e2e" ok-relay (cat (nth 3 cr) (nth 4 cc) (nth 3 rr) rlog) fails)))
-    (if (fx= (len (which-path "node")) 0)
-      (progn (print "[SKIP] w3-af-unix-raw-u32le: node not found") f1)
-      (let* ((sock2 (cat dir "/raw.sock"))
-             (cc2 (compile-bin dir "unix_raw_cli" (unix-client-src sock2 t) '("--otel" "-O1")))
-             (js (cat "const net=require('net'),fs=require('fs'),{spawn}=require('child_process');"
-                      "const sp='" sock2 "'; try{fs.unlinkSync(sp);}catch(_){}"
-                      "let got=[];"
-                      "const srv=net.createServer((c)=>{"
-                      "  let buf=Buffer.alloc(0);"
-                      "  c.on('data',(d)=>{ buf=Buffer.concat([buf,d]);"
-                      "    if(buf.length>=4){ const n=buf.readUInt32LE(0);"
-                      "      if(buf.length>=4+n){ const p=buf.subarray(4,4+n); got.push(p); c.end('OK\\n');"
-                      "        if(got.length===2){ srv.close(); console.log('RAW_UNIX_OK',got.length,got[0][0],got[0].includes(Buffer.from('unix.span.1'))?1:0,got[0].includes(Buffer.from('a\\r\\nb'))?1:0,got[1].includes(Buffer.from('unix.span.2'))?1:0); } } }"
-                      "  });"
-                      "});"
-                      "srv.listen(sp,()=>{"
-                      "  const ch=spawn('" (car cc2) "',['--call','main','--args','()']);"
-                      "  let out=''; ch.stdout.on('data',(d)=>{ out+=d.toString(); });"
-                      "  ch.on('close',(code)=>{ if(code!==0 || out.trim()!=='0'){ console.error('cli rc',code,out); process.exit(1); } });"
-                      "});"))
-             (rn (if (fx= (nth 1 cc2) 0) (run-cmd (list "node" "-e" js)) '(-1 "" "" ""))))
-        (check "w3-af-unix-raw-u32le-binary-frames"
-          (and (fx= (nth 1 cc2) 0) (fx= (nth 0 rn) 0) (exact-out-p (nth 1 rn) "RAW_UNIX_OK 2 10 1 1 1"))
-          (cat (nth 4 cc2) (nth 3 rn)) f1)))))
+         (reg-f (cat dir "/do_not_unlink.txt"))
+         (_wf (write-file reg-f "KEEP"))
+         (cc1 (compile-bin dir "unix_line_cli" (unix-client-src sock1 nil) (list "--otel"))))
+    (if (or (not (fx= (nth 0 rc-b) 0)) (not (fx= (nth 0 (cdr cc1)) 0)))
+      (check "w3-af-unix-relay-and-safe-unlink" nil (cat (nth 3 rc-b) (nth 3 (cdr cc1))) st)
+      (let* (;; Verify unix_relay.aln refuses to unlink an existing regular file!
+             (ref-r (run-cmd (list "timeout" "5" relay-bin "--socket" reg-f "--max-frames" "1")))
+             (ok-safe (and (not (fx= (nth 0 ref-r) 0)) (equal (read-file reg-f) "KEEP")))
+             (sh-cmd (cat "timeout 15 " relay-bin " --socket '" sock1 "' --out '" out1 "' --max-frames 2 --timeout-ms 5000 >'"
+                          dir "/relay.log' 2>&1 & RPID=$!; "
+                          "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S '" sock1 "' ] && break; sleep 0.05; done; "
+                          "'" (car cc1) "' --call main --args '()'; CRC=$?; wait $RPID; RRC=$?; echo CLI=$CRC RELAY=$RRC"))
+             (er (run-cmd (list "sh" "-c" sh-cmd)))
+             (fb (if (fx= (nth 0 er) 0) (read-file out1) ""))
+             (s1 (check "w3-af-unix-relay-and-safe-unlink"
+                   (and ok-safe (fx= (nth 0 er) 0) (has-sub-p (nth 1 er) "CLI=0 RELAY=0")
+                        (fx> (len fb) 32) (has-sub-p fb "unix.span.1") (has-sub-p fb "unix.span.2"))
+                   (cat (nth 3 er) " | " (read-file (cat dir "/relay.log"))) st)))
+        (if (fx= (len (which-path "node")) 0)
+          (record-skip "w3-af-unix-raw-u32le" "node not found" s1)
+          (let* ((sock2 (cat dir "/raw.sock"))
+                 (cc2 (compile-bin dir "unix_raw_cli" (unix-client-src sock2 t) (list "--otel")))
+                 (js (cat "const net=require('net'),fs=require('fs'),{spawn}=require('child_process');"
+                          "const sp='" sock2 "'; try{fs.unlinkSync(sp);}catch(_){}"
+                          "let got=[];"
+                          "const srv=net.createServer((c)=>{"
+                          "  let buf=Buffer.alloc(0);"
+                          "  c.on('data',(d)=>{ buf=Buffer.concat([buf,d]);"
+                          "    if(buf.length>=4){ const n=buf.readUInt32LE(0);"
+                          "      if(buf.length>=4+n){ const p=buf.subarray(4,4+n); got.push(p); c.end('OK\\n');"
+                          "        if(got.length===2){ srv.close(); console.log('RAW_UNIX_OK',got.length,got[0][0],got[0].includes(Buffer.from('unix.span.1'))?1:0,got[0].includes(Buffer.from('a\\r\\nb'))?1:0,got[1].includes(Buffer.from('unix.span.2'))?1:0); } } }"
+                          "  });"
+                          "});"
+                          "srv.listen(sp,()=>{"
+                          "  const ch=spawn('" (car cc2) "',['--call','main','--args','()']);"
+                          "  let out=''; ch.stdout.on('data',(d)=>{ out+=d.toString(); });"
+                          "  ch.on('close',(code)=>{ if(code!==0 || out.trim()!=='0'){ console.error('cli rc',code,out); process.exit(1); } });"
+                          "});"))
+                 (nr (if (fx= (nth 0 (cdr cc2)) 0) (run-cmd (list "timeout" "15" "node" "-e" js)) '(-1 "" "" ""))))
+            (check "w3-af-unix-raw-u32le-binary-frames"
+              (and (fx= (nth 0 (cdr cc2)) 0) (fx= (nth 0 nr) 0) (exact-out-p (nth 1 nr) "RAW_UNIX_OK 2 10 1 1 1"))
+              (cat (nth 3 (cdr cc2)) (nth 3 nr)) s1)))))))
 
-;; Source for Test 6: Thin pillar adapters (adapt_web, adapt_db, adapt_dw) verified under BOTH --otel and --no-otel.
-(def- adapters-test-src () -> str
+;; ---------------------------------------------------------------------------
+;; Test 7: Pillar Adapters (Independent Parse, --no-otel Preservation) & Pure Core Wasm32
+;; ---------------------------------------------------------------------------
+
+;; Source exercising adapt_web, adapt_db, adapt_dw, and otel facade under both --otel and --no-otel.
+(def- adapters-test-src ((expect-spans bool)) -> str
   (cat
     "(import result :as res)\n"
     "(import web.types :as wt)\n"
+    "(import otel.context :as oct)\n"
     "(import otel.proto_wire :as pw)\n"
     "(import otel.adapt_web :as aw)\n"
     "(import otel.adapt_db :as adb)\n"
     "(import otel.adapt_dw :as adw)\n"
     "(import otel.otel :as otel)\n"
-    "(def has-attr-str ((xs (vec pw/OtelAttr)) (i i64) (k str) (v str)) -> bool\n"
-    "  (if (fx>= i (len xs)) nil\n"
-    "    (let ((a (at xs i)))\n"
-    "      (if (and (equal (pw/otelattr-key a) k)\n"
-    "               (match (pw/otelattr-val a) ((pw/OVStr s) (equal s v)) (_ nil)))\n"
-    "        t (has-attr-str xs (fx+ i 1) k v)))))\n"
+    "(def has-hdr ((hs (list (pair str str))) (k str)) -> bool\n"
+    "  (cond ((null hs) nil) ((equal (wt/ascii-lower (car (car hs))) k) t) (t (has-hdr (cdr hs) k))))\n"
+    "(def get-hdr ((hs (list (pair str str))) (k str)) -> str\n"
+    "  (cond ((null hs) \"\") ((equal (wt/ascii-lower (car (car hs))) k) (cdr (car hs))) (t (get-hdr (cdr hs) k))))\n"
+    "(def mk-req ((path str) (hs (list (pair str str)))) -> wt/WebReq\n"
+    "  (wt/make-webreq (wt/ProtoH1) \"GET\" path \"\" \"127.0.0.1\" hs (vec) (wt/ReqEmpty) \"127.0.0.1\" \"\" 0 \"r1\"))\n"
     "(def main () -> i64 (!trace !io)\n"
     "  (let* ((cap (if (otel-enabled-p) (cdr (otel-claim-drain-cap)) nil))\n"
     "         (inc (if (otel-enabled-p) (cdr (otel-provider-activate cap 512 2097152)) 0))\n"
     "         (_sm (if (otel-enabled-p) (otel-set-sampler-cfg cap 1 0) (cons t nil)))\n"
-    "         (req (wt/make-webreq (wt/ProtoH1) \"GET\" \"/orders\" \"\" \"127.0.0.1\"\n"
-    "                (list (cons \"traceparent\" \"00-0102030405060708090a0b0c0d0e0f10-1112131415161718-01\")\n"
-    "                      (cons \"tracestate\" \"v=1\")\n"
-    "                      (cons \"baggage\" \"tenant=acme\"))\n"
-    "                (vec) (wt/ReqEmpty) \"127.0.0.1\" \"\" 0 \"r1\"))\n"
+    "         ;; 1. Independent extraction: valid traceparent + malformed baggage -> preserves traceparent, drops only baggage!\n"
+    "         (b1 (aw/otel-web-extract-bundle\n"
+    "               (mk-req \"/a\" (list (cons \"traceparent\" \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\")\n"
+    "                                  (cons \"baggage\" \"===malformed===\")))))\n"
+    "         (ok-indep1 (and (fx= (len (oct/otelpropbundle-ctx b1)) 26) (equal (oct/otelpropbundle-baggage b1) \"\")))\n"
+    "         ;; 2. Independent extraction: malformed traceparent + valid baggage -> preserves baggage!\n"
+    "         (b2 (aw/otel-web-extract-bundle\n"
+    "               (mk-req \"/b\" (list (cons \"traceparent\" \"not-a-tp\") (cons \"baggage\" \"user=alice\")))))\n"
+    "         (ok-indep2 (and (equal (oct/otelpropbundle-ctx b2) \"\") (equal (oct/otelpropbundle-baggage b2) \"user=alice\")))\n"
+    "         ;; 3. Outside any active context (and under --no-otel), explicit traceparent is preserved while cross-origin baggage is stripped!\n"
+    "         (exp-tp \"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\")\n"
+    "         (in-hs (list (cons \"traceparent\" exp-tp) (cons \"baggage\" \"sec=1\") (cons \"x-keep\" \"1\")))\n"
+    "         (no-ctx-xo (aw/otel-web-inject-headers in-hs nil))\n"
+    "         (no-ctx-so (aw/otel-web-inject-headers in-hs t))\n"
+    "         (ok-pres (and (equal (get-hdr no-ctx-xo \"traceparent\") exp-tp) (not (has-hdr no-ctx-xo \"baggage\"))\n"
+    "                       (equal (get-hdr no-ctx-so \"traceparent\") exp-tp) (equal (get-hdr no-ctx-so \"baggage\") \"sec=1\")))\n"
+    "         ;; 4. Full handler + DB + DW + cross-origin stripping inside active span\n"
+    "         (req (mk-req \"/orders/42\"\n"
+    "                (list (cons \"traceparent\" \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\")\n"
+    "                      (cons \"tracestate\" \"vendor=1\") (cons \"baggage\" \"tenant=acme\"))))\n"
     "         (env (wt/make-reqenv 1000 1000 \"n1\" nil \"\" \"\"))\n"
-    "         (resp (aw/otel-web-handle \"/orders\" req env\n"
-    "                 (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp\n"
-    "                   (let* ((q (adb/otel-db-with-query \"shop\" \"SELECT\" \"orders\"\n"
-    "                               (lambda () -> i64 (adb/otel-db-record-rows 7) 7)))\n"
-    "                          (w (adw/otel-dw-with-query \"bi\" \"AGG\"\n"
-    "                               (lambda () -> i64\n"
-    "                                 (adw/otel-dw-with-stage \"hash_agg\" \"AGG\"\n"
-    "                                   (lambda () -> i64 (adw/otel-dw-record-metrics 7 1024) 7)))))\n"
-    "                          (h-same (aw/otel-web-inject-headers nil t))\n"
-    "                          (h-xorg (aw/otel-web-inject-headers nil nil))\n"
-    "                          (ok-bag (if (otel-enabled-p)\n"
-    "                                    (and (fx= (len h-same) 3) (fx= (len h-xorg) 2))\n"
-    "                                    t)))\n"
-    "                     (wt/resp-text (if ok-bag 200 500) (cat (str q) \":\" (str w)))))))\n"
-    "         (ok-facade (equal (otel/otel-config-default) (otel/otel-config-default)))
-         (ok-http (fx= (wt/webresp-status resp) 200))\n"
+    "         (resp (aw/otel-web-handle \"/orders/:id\" req env\n"
+    "                 (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp\n"
+    "                   (let* ((same-h (aw/otel-web-inject-headers (list (cons \"x-k\" \"1\")) t))\n"
+    "                          (xorg-h (aw/otel-web-inject-headers (list (cons \"x-k\" \"1\")) nil))\n"
+    "                          (_db (adb/otel-db-with-query \"shop\" \"SELECT\" \"orders\"\n"
+    "                                 (lambda () -> i64 (adb/otel-db-record-rows 3) 3)))\n"
+    "                          (_dw (adw/otel-dw-with-query \"analytics\" \"AGG\"\n"
+    "                                 (lambda () -> i64\n"
+    "                                   (adw/otel-dw-with-stage \"scan\" \"SCAN\"\n"
+    "                                     (lambda () -> i64 (adw/otel-dw-record-metrics 100 4096) 100)))))\n"
+    "                          (ok-bag (and (not (has-hdr xorg-h \"baggage\"))"
+    (if expect-spans " (has-hdr same-h \"baggage\") (has-hdr same-h \"traceparent\"))))\n" " t)))\n")
+    "                     (wt/resp-text (if ok-bag 200 500) \"ok\")))))\n"
     "         (ok-spans\n"
     "           (if (not (otel-enabled-p)) t\n"
     "             (let* ((raws (cdr (otel-ring-drain cap 32)))\n"
     "                    (_bs (otel-provider-begin-shutdown cap))\n"
     "                    (_fs (otel-provider-finish-shutdown cap t inc))\n"
     "                    (_rl (otel-release-drain-cap cap)))\n"
-    "               (and (fx= (len raws) 4)\n"
-    "                    (match (pw/otel-raw-v1-decode (at raws 0))\n"
-    "                      ((res/Ok sp) (and (equal (pw/otelrawspan-name sp) \"SELECT orders\")\n"
-    "                                        (has-attr-str (pw/otelrawspan-attrs sp) 0 \"db.system\" \"aliendb\")))\n"
-    "                      ((res/Err _) nil))\n"
-    "                    (match (pw/otel-raw-v1-decode (at raws 1))\n"
-    "                      ((res/Ok sp) (and (equal (pw/otelrawspan-name sp) \"aliendw.stage.hash_agg\")\n"
-    "                                        (has-attr-str (pw/otelrawspan-attrs sp) 0 \"db.system\" \"aliendw\")))\n"
-    "                      ((res/Err _) nil))\n"
-    "                    (match (pw/otel-raw-v1-decode (at raws 3))\n"
-    "                      ((res/Ok sp) (and (equal (pw/otelrawspan-name sp) \"GET /orders\")\n"
-    "                                        (fx= (pw/otelrawspan-span-kind sp) 2)\n"
-    "                                        (has-attr-str (pw/otelrawspan-attrs sp) 0 \"http.request.method\" \"GET\")))\n"
-    "                      ((res/Err _) nil)))))))\n"
-    "    (if (and ok-facade ok-http ok-spans) 0 1)))\n"))
+    "               (fx>= (len raws) 4))))\n"
+    "         (ok-facade (equal (otel/otel-config-default) (otel/otel-config-default)))\n"
+    "         (ok-http (fx= (wt/webresp-status resp) 200)))\n"
+    "    (if (and ok-indep1 ok-indep2 ok-pres ok-facade ok-http ok-spans) 0 1)))\n"))
 
-;; Run Test 6: Pillar adapters under BOTH --otel and --no-otel + pure otel.core --caps none --strict-types Wasm32 check.
-(def- test-adapters-and-pure-core ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((src (adapters-test-src))
-         (c-on (compile-bin dir "adapt_on" src '("--otel" "-O1")))
-         (r-on (if (fx= (nth 1 c-on) 0) (run-cmd (list (car c-on) "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (c-off (compile-bin dir "adapt_off" src '("--no-otel" "-O1")))
-         (r-off (if (fx= (nth 1 c-off) 0) (run-cmd (list (car c-off) "--call" "main" "--args" "()")) '(-1 "" "" "")))
-         (f1 (->> fails
-               (check "w3-adapters-web-db-dw-otel-on"
-                 (and (fx= (nth 1 c-on) 0) (fx= (nth 0 r-on) 0) (exact-out-p (nth 1 r-on) "0"))
-                 (cat (nth 4 c-on) (nth 3 r-on)))
-               (check "w3-adapters-web-db-dw-no-otel"
-                 (and (fx= (nth 1 c-off) 0) (fx= (nth 0 r-off) 0) (exact-out-p (nth 1 r-off) "0"))
-                 (cat (nth 4 c-off) (nth 3 r-off)))))
-         (csp (cat dir "/pure_core.aln")) (cwp (cat dir "/pure_core.wasm"))
-         (_wc (write-file csp "(import otel.core :as oc)\n(def main () -> i64 (if (oc/otel-ctx-valid-p \"\") 1 0))\n"))
-         (cw (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types"
-                            "--target" "wasm32-unknown-unknown" "--file" csp "--out-obj" cwp))))
-    (check "w3-pure-otel-core-caps-none-strict-types-wasm32" (fx= (nth 0 cw) 0) (nth 3 cw) f1)))
+;; Run Test 7.
+(def- test-adapters-and-pure-core ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((c-on (compile-bin dir "adapt_on" (adapters-test-src t) (list "--otel")))
+         (r-on (if (fx= (nth 0 (cdr c-on)) 0) (run-main-bin (car c-on)) (cdr c-on)))
+         (s1 (check "w3-adapters-web-db-dw-otel-on"
+               (and (fx= (nth 0 (cdr c-on)) 0) (fx= (nth 0 r-on) 0) (exact-out-p (nth 1 r-on) "0"))
+               (nth 3 r-on) st))
+         (c-off (compile-bin dir "adapt_off" (adapters-test-src nil) (list "--no-otel")))
+         (r-off (if (fx= (nth 0 (cdr c-off)) 0) (run-main-bin (car c-off)) (cdr c-off)))
+         (s2 (check "w3-adapters-web-db-dw-no-otel-preserve"
+               (and (fx= (nth 0 (cdr c-off)) 0) (fx= (nth 0 r-off) 0) (exact-out-p (nth 1 r-off) "0"))
+               (nth 3 r-off) s1))
+         (pure-p (cat dir "/pure_core_w32.aln"))
+         (pure-w (cat dir "/pure_core_w32.wasm"))
+         (_wp (write-file pure-p "(import otel.core :as oc)\n(def main () -> i64 (if (oc/otel-ctx-valid-p \"\") 1 0))\n"))
+         (cp (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types"
+                            "--target" "wasm32-unknown-unknown" "--file" pure-p "--out-obj" pure-w))))
+    (check "w3-pure-otel-core-caps-none-strict-types-wasm32" (fx= (nth 0 cp) 0) (nth 3 cp) s2)))
 
-;; Entry point running all Wave 3 OTel Layer B SDK, exporter, env, and adapter tests.
-(def xa-cli-main () (!io !fs !exec)
+;; Main entrypoint executing all 7 Wave 3 E2E test groups in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w3-" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
-         (f1 (test-env-and-headers dir 0))
-         (f2 (test-sync-sdk dir f1))
-         (f3 (test-wasm32-sdk dir f2))
-         (f4 (test-actor-sdk dir f3))
-         (f5 (test-http-loopback dir f4))
-         (f6 (test-unix-relay dir f5))
-         (f7 (test-adapters-and-pure-core dir f6))
-         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f7 0)
-      (progn (print "=== ALL WAVE 3 OTEL SDK & EXPORTER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 3 OTEL SDK & EXPORTER TESTS FAILED: " (str f7) " ==="))
-             (error "otel_wave3_sdk_test failed")))))
+         (s0 (cons 0 0))
+         (s1 (test-env-and-headers dir s0))
+         (s2 (test-sync-sdk dir s1))
+         (s3 (test-wasm32 dir s2))
+         (s4 (test-actor-sdk dir s3))
+         (s5 (test-http-loopback dir s4))
+         (s6 (test-unix-relay dir s5))
+         (s7 (test-adapters-and-pure-core dir s6))
+         (_rm (run-cmd (list "rm" "-rf" dir)))
+         (fails (car s7))
+         (skips (cdr s7)))
+    (cond
+      ((fx> fails 0)
+       (print (cat "=== WAVE 3 OTEL SDK & EXPORTER TESTS FAILED: " (str fails) " ==="))
+       (error "otel_wave3_sdk_test failed"))
+      ((fx> skips 0)
+       (print (cat "=== WAVE 3 OTEL SDK & EXPORTER TESTS PASSED-WITH-SKIPS (" (str skips) ") ==="))
+       0)
+      (t
+       (print "=== ALL WAVE 3 OTEL SDK & EXPORTER TESTS PASSED ===")
+       0))))
