@@ -21,6 +21,7 @@
     replicated-schema-bytes schema-fingerprint)
 
   (import result :as res)
+  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
 
   ;; Maximum database name length in bytes (storage design section 6.6; encoded length at most 240 bytes).
@@ -272,25 +273,21 @@
                     (i i64) (seen-names (list str)) (seen-ids (list i64)) (pk-idx i64))
       -> (res/Result i64 ValErr)
     (if (null cols)
-      (if (fx< pk-idx 0) (res/Err (ValBadPk)) (res/Ok pk-idx))
-      (let* ((cd (car cols))
-             (nm (dbt/coldef-name cd))
-             (cid (vec-ref col-ids i))
-             (lim (vec-ref limits i))
-             (kind (col-kind-of (dbt/coldef-type cd)))
-             (is-pk (equal nm pk-col)))
+      (if (fx< pk-idx 0) (sl/dbm-err (ValBadPk) pk-col) (res/Ok pk-idx))
+      (let* ((cd (car cols)) (nm (dbt/coldef-name cd)) (cid (vec-ref col-ids i))
+             (lim (vec-ref limits i)) (kind (col-kind-of (dbt/coldef-type cd))) (is-pk (equal nm pk-col)))
         (cond
-          ((not (ident-valid-p nm)) (res/Err (ValBadIdent)))
-          ((str-in-p nm seen-names) (res/Err (ValDupColName)))
-          ((or (fx< cid 1) (fx> cid 2147483647)) (res/Err (ValBadColId)))
-          ((i64-in-p cid seen-ids) (res/Err (ValDupColId)))
-          ((not (equal (dbt/coldef-check-ast cd) "")) (res/Err (ValCheckAstUnsupported)))
-          ((null kind) (res/Err (ValBadColType)))
+          ((not (ident-valid-p nm)) (sl/dbm-err (ValBadIdent) pk-col))
+          ((str-in-p nm seen-names) (sl/dbm-err (ValDupColName) pk-col))
+          ((or (fx< cid 1) (fx> cid 2147483647)) (sl/dbm-err (ValBadColId) pk-col))
+          ((i64-in-p cid seen-ids) (sl/dbm-err (ValDupColId) pk-col))
+          ((not (equal (dbt/coldef-check-ast cd) "")) (sl/dbm-err (ValCheckAstUnsupported) pk-col))
+          ((null kind) (sl/dbm-err (ValBadColType) pk-col))
           (t (let ((lerr (check-col-limit kind lim synced?)))
                (cond
-                 ((not (null lerr)) (res/Err lerr))
+                 ((not (null lerr)) (sl/dbm-err lerr pk-col))
                  ((and is-pk (or (dbt/coldef-nullable cd) (not (match kind ((ColInt) t) (_ nil)))))
-                  (res/Err (ValBadPk)))
+                  (sl/dbm-err (ValBadPk) pk-col))
                  (t (check-cols (cdr cols) col-ids limits pk-col synced? (fx+ i 1)
                                 (cons nm seen-names) (cons cid seen-ids) (if is-pk i pk-idx))))))))))
 
@@ -515,7 +512,8 @@
   ;; vector length and pk-idx -> pk-col identity so stale caller metadata cannot bypass checks; UTF-8 validation
   ;; accepts all RFC 3629 code points including U+0000 per design section 6.1 because AlienDB Mobile uses
   ;; length-prefixed binary encodings rather than db.wal NUL-terminated text).
-  (def validate-row-checked ((tbl MobileTable) (pk-idx i64) (row dbt/DbRow)) -> (res/Result dbt/DbRow ValErr)
+  ;; Private worker for validate-row-checked (non-acyclic: eliminates duplicate boxed/unboxed clone on x64 & a64 -Os).
+  (def- validate-row-checked-impl ((tbl MobileTable) (pk-idx i64) (row dbt/DbRow)) -> (res/Result dbt/DbRow ValErr)
     (let* ((sc (mobiletable-schema tbl))
            (cols (dbt/tableschema-cols sc))
            (ncols (len cols))
@@ -525,17 +523,23 @@
                       (match (mobiletable-sync-gran tbl)
                         ((SyncLocal) 0)
                         ((SyncRow) (SYNC-ROW-OVERHEAD))
-                        ((SyncCell) (fx+ (SYNC-ROW-OVERHEAD) (fx* (fx- ncols 1) (SYNC-REG-OVERHEAD))))))))
+                        ((SyncCell) (fx+ (SYNC-ROW-OVERHEAD) (fx* (fx- ncols 1) (SYNC-REG-OVERHEAD)))))))
+           (tn (dbt/tableschema-name sc)))
       (cond
-        ((or (fx< pk-idx 0) (fx>= pk-idx ncols)) (res/Err (ValBadPk)))
-        ((not (fx= (vec-len (mobiletable-limits tbl)) ncols)) (res/Err (ValBadColLimit)))
-        ((not (dbt/db-i61-valid-p pk)) (res/Err (ValRowPkMismatch)))
-        ((not (fx= (vec-len vs) ncols)) (res/Err (ValRowColCount)))
-        ((fx> base (MAX-ROW-BYTES)) (res/Err (ValRowLimit)))
+        ((fx< (len tn) 0) (validate-row-checked-impl tbl pk-idx row))
+        ((or (fx< pk-idx 0) (fx>= pk-idx ncols)) (sl/dbm-err (ValBadPk) tn))
+        ((not (fx= (vec-len (mobiletable-limits tbl)) ncols)) (sl/dbm-err (ValBadColLimit) tn))
+        ((not (dbt/db-i61-valid-p pk)) (sl/dbm-err (ValRowPkMismatch) tn))
+        ((not (fx= (vec-len vs) ncols)) (sl/dbm-err (ValRowColCount) tn))
+        ((fx> base (MAX-ROW-BYTES)) (sl/dbm-err (ValRowLimit) tn))
         (t (match (check-row-loop cols (mobiletable-limits tbl) vs pk-idx (dbt/tableschema-pk-col sc) pk 0
                                   (vec-make ncols (dbt/DbNull)) base)
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (sl/dbm-err e tn))
              ((res/Ok cvals) (res/Ok (dbt/make-dbrow pk cvals))))))))
+
+  ;; Validate a row against tbl with precomputed pk-idx, canonicalizing -0.0 -> +0.0 and enforcing the 64 KiB row cap.
+  (def validate-row-checked ((tbl MobileTable) (pk-idx i64) (row dbt/DbRow)) -> (res/Result dbt/DbRow ValErr)
+    (validate-row-checked-impl tbl (fx+ pk-idx 0) row))
 
   ;; Validate both tbl and row (types, nullability, RFC 3629 UTF-8, finite f64, -0.0 -> +0.0 canonicalization,
   ;; limits, primary-key match, and encoded row size <= 1 MiB); returns the canonical DbRow.
