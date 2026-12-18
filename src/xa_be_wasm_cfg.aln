@@ -2245,7 +2245,7 @@
         (xa-be-wasm-env-find buf (fx+ end 1) n key klen)))))
 
 ;; Overflow-safe decimal integer parser returning -1 on empty/non-digit, saturating above 64 to 65.
-(def xa-be-wasm-parse-u64-pos (s i n acc)
+(def- xa-be-wasm-parse-u64-pos (s i n acc)
   (if (fx>= i n)
     (if (fx= n 0) -1 acc)
     (let ((c (byte s i)))

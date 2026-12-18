@@ -1060,7 +1060,7 @@
 
 ;; Poison tracked negative private spill slots overlapping `[lo, hi)` to `'bad-al` (and drop overlapping constants)
 ;; on any store through an `'al` pointer; disjoint RA spill slots outside `[lo, hi)` keep their exact provenance.
-(def xa-be-leaf-prov-clr-spills (pt lo hi ks)
+(def- xa-be-leaf-prov-clr-spills (pt lo hi ks)
   (if (null ks) pt
     (let ((k (car ks)))
       (xa-be-leaf-prov-clr-spills

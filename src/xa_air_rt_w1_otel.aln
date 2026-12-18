@@ -13,7 +13,7 @@
 ;;;   +43008..45055 rt_otel_sidecar_stripes[64] (64 x 32B: lock, tbl, cap, cnt)
 
 ;; Return static error-code strings used by Layer A OTel runtime return pairs.
-(def xa-air-rt-w1-otel-data ()
+(def- xa-air-rt-w1-otel-data ()
   (xa-air-rt-unpack-sdata
     (cat "otel_e_sb@sandbox-denied~otel_e_fork@fork-disabled~otel_e_unsup@unsupported-target~"
          "otel_e_gen@drain-gen-exhausted~otel_e_own@cap-wrong-owner~otel_e_cap@invalid-cap~"
@@ -1877,7 +1877,7 @@
   (if (null xs) acc (xa-air-rt-w1-otel-cat (cdr xs) (xa-append-fast acc (car xs)))))
 
 ;; Emit one OTel scope-exit `call.rt` (`span_end`, `ctx_exit`, or `sync_op_exit`, single or `_mv`) and record its cap.
-(def xa-air-l-emit-otel-exit (kind tokv mv-p st)
+(def- xa-air-l-emit-otel-exit (kind tokv mv-p st)
   (let ((rt (cond
               ((fx= kind 0) (if mv-p "rt_otel_span_end_mv" "rt_otel_span_end"))
               ((fx= kind 1) (if mv-p "rt_otel_ctx_exit_mv" "rt_otel_ctx_exit"))

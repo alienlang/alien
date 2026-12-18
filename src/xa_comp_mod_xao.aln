@@ -1953,7 +1953,7 @@
   (xa-cli-fp-contract-loop (xa-cli-argv-after-dd) nil))
 
 ;; Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
-(def xa-cli-fp-contract-loop (av v)
+(def- xa-cli-fp-contract-loop (av v)
   (if (not (pairp av))
     v
     (let ((a (car av)) (rest (cdr av)))

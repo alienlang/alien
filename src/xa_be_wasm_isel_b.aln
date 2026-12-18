@@ -347,7 +347,7 @@
     (xa-be-wasm-edge-copy bref (fx+ bi 1) fx mc acc)
     (xa-be-wasm-edge bref bi d fx mc acc)))
 ;; Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
-(def xa-be-wasm-emit-br (args bi fx mc acc)
+(def- xa-be-wasm-emit-br (args bi fx mc acc)
   (let* ((c0 (nth 0 args)) (bt (nth 1 args)) (bf (nth 2 args))
          (sel (xa-be-wasm-emit-br-select c0 bt bf bi fx mc acc)))
     (if (not (null sel))
@@ -379,7 +379,7 @@
                   (a1 (xa-obj-wasm-end (car r2))))
              (cons (if (or tf ff) a1 (xa-obj-wasm-unreachable a1)) (cdr r2)))))))))
 ;; Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
-(def xa-be-wasm-emit-ret (vals fx mc acc)
+(def- xa-be-wasm-emit-ret (vals fx mc acc)
   (let* ((res (get fx "res"))
          (r0 (cond
                ((null res) (cons acc mc))
@@ -623,7 +623,7 @@
       (cons a3 (cdr r0))
       (xa-be-wasm-edge dflt bi d fx (cdr r0) (xa-obj-wasm-end a3)))))
 ;; Lower `switch scrut arm... default`: O(1) `br_table` for dense integer/fixnum tables, else compare chain.
-(def xa-be-wasm-emit-switch (args bi d fx mc acc)
+(def- xa-be-wasm-emit-switch (args bi d fx mc acc)
   (let* ((scrut (car args))
          (rev-rest (reverse (cdr args)))
          (dflt (car rev-rest))
@@ -949,7 +949,7 @@
         ((fx>= j min-j) (xa-be-wasm-label-targets (cdr succs) i min-j (put marks j t) back))
         (t (xa-be-wasm-label-targets (cdr succs) i min-j marks back))))))
 ;; Ignore normal fallthroughs and native 2-block loop bodies. An immediate successor of a switch can still be the target of a nested arm.
-(def xa-be-wasm-label-marks (blks infos nlb i n layout)
+(def- xa-be-wasm-label-marks (blks infos nlb i n layout)
   (cond
     ((fx>= i n) layout)
     ((not (null (get nlb i)))
@@ -1209,7 +1209,7 @@
          (gget (xa-be-wasm-g-gc-stress-count)) (i64 1) (op 124) (gset (xa-be-wasm-g-gc-stress-count)) (end)))
       (t acc))))
 ;; Enter the loop's first block or the block selected by a previously taken backward edge.
-(def xa-be-wasm-emit-dispatch (fx acc)
+(def- xa-be-wasm-emit-dispatch (fx acc)
   (let ((depths (get fx "dispatch-depths")))
     (if (null depths)
       acc

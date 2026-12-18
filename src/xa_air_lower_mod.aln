@@ -109,7 +109,7 @@
 ;; Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
 ;; the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
 ;; scalar `h.check`, preserving the entry binding's ownership facts.
-(def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
+(def- xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
     ((xa-typ-rec-code-p pt) (xa-rec-pred-call var-sym pt cmod))
@@ -419,7 +419,7 @@
 
 ;; Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, the
 ;; Wave-T9B length-indexed vector descriptors, or ADTs.
-(def xa-air-l-cmod-struct-ret-guard-nonopt (pt cmod)
+(def- xa-air-l-cmod-struct-ret-guard-nonopt (pt cmod)
   (cond
     ((not (stringp pt)) nil)
     ((xa-sym-lit-p pt) (list 'symlit (xa-sym-lit-name pt)))
@@ -1013,7 +1013,7 @@
 ;; Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
 ;; of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
 ;; from a plain `symbol` body kind.
-(def xa-air-l-cw-ret-desc-kind (d)
+(def- xa-air-l-cw-ret-desc-kind (d)
   (cond
     ((xa-air-l-gk-symlit-p d) "symbol")
     ((and (xa-air-l-gk-or-p d) (xa-air-l-cw-all-symlit-p (cdr d))) "symbol")
@@ -2588,7 +2588,7 @@
     (t (xa-air-l-cw-any-retguard-p (cdr defs) tfn))))
 
 ;; Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
-(def xa-air-l-cw-apply (sd cmod tfn)
+(def- xa-air-l-cw-apply (sd cmod tfn)
   (let ((fn-sigs (if (xa-tgt-wasm-p (xa-cmod-target-desc cmod)) (xa-sb-put " ?wasm" t (nth 0 sd)) (nth 0 sd)))
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
