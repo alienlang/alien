@@ -47,6 +47,7 @@
     SyncManager sync-mgr-empty sync-mgr-count sync-mgr-start-or-resume sync-mgr-on-resp sync-mgr-abort)
 
   (import result :as res)
+  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
   (import db_mobile.codec :as cd)
@@ -318,16 +319,25 @@
           nil
           (replica-empty-loop (cdr tids) tbls)))))
 
+  ;; Shared non-acyclic ret-sroa-opaque error Result builder for sync (delegates to scalar/dbm-err).
+  (def- (sync-err a) ((e SyncErr)) -> (res/Result a SyncErr) (sl/dbm-err e (sync-err-msg e)))
+
+  ;; Consolidated SyncReplica updater preserving immutable schema/config fields (non-acyclic at -O2).
+  (def- rep-upd ((rep SyncReplica) (b GroupBind) (ro bool) (hlc rg/Hlc) (tbls (map i64 SyncTable))) -> SyncReplica
+    (if (fx< (len (syncreplica-schema-fp rep)) 0)
+      (rep-upd rep b ro hlc tbls)
+      (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep) b ro
+                        (syncreplica-strict-clock rep) (syncreplica-max-skew-ms rep) hlc tbls
+                        (syncreplica-table-ids rep))))
+
   ;; Bind an unbound empty replica to 60-bit group-id in BindPending state (awaits durable confirmation, section 9.2).
   (def- bind-group-core ((rep SyncReplica) (group-id i64)) -> (res/Result SyncReplica SyncErr)
     (cond
-      ((syncreplica-read-only rep) (res/Err (SyncReadOnly)))
-      ((or (fx< group-id 1) (fx> group-id (dbt/DB-U60-MAX))) (res/Err (SyncBadArg)))
-      ((match (syncreplica-bind rep) ((BindUnbound) nil) (_ t)) (res/Err (SyncAlreadyBound)))
-      ((not (replica-empty-loop (syncreplica-table-ids rep) (syncreplica-tables rep))) (res/Err (SyncNonEmptyStore)))
-      (t (res/Ok (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep) (BindPending group-id)
-                                   nil (syncreplica-strict-clock rep) (syncreplica-max-skew-ms rep)
-                                   (syncreplica-hlc rep) (syncreplica-tables rep) (syncreplica-table-ids rep))))))
+      ((syncreplica-read-only rep) (sync-err (SyncReadOnly)))
+      ((or (fx< group-id 1) (fx> group-id (dbt/DB-U60-MAX))) (sync-err (SyncBadArg)))
+      ((match (syncreplica-bind rep) ((BindUnbound) nil) (_ t)) (sync-err (SyncAlreadyBound)))
+      ((not (replica-empty-loop (syncreplica-table-ids rep) (syncreplica-tables rep))) (sync-err (SyncNonEmptyStore)))
+      (t (res/Ok (rep-upd rep (BindPending group-id) nil (syncreplica-hlc rep) (syncreplica-tables rep))))))
 
   ;; Create a sync group binding on an unbound empty replica (transitions to BindPending until confirmed).
   (def sync-create-group ((rep SyncReplica) (group-id i64)) -> (res/Result SyncReplica SyncErr)
@@ -340,19 +350,13 @@
   ;; Confirm a BindPending group binding once its `group` frame is durable (section 9.2).
   (def sync-confirm-group ((rep SyncReplica)) -> (res/Result SyncReplica SyncErr)
     (match (syncreplica-bind rep)
-      ((BindPending gid)
-       (res/Ok (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep) (BindConfirmed gid)
-                                 (syncreplica-read-only rep) (syncreplica-strict-clock rep)
-                                 (syncreplica-max-skew-ms rep) (syncreplica-hlc rep)
-                                 (syncreplica-tables rep) (syncreplica-table-ids rep))))
+      ((BindPending gid) (res/Ok (rep-upd rep (BindConfirmed gid) (syncreplica-read-only rep) (syncreplica-hlc rep) (syncreplica-tables rep))))
       ((BindConfirmed _) (res/Ok rep))
-      ((BindUnbound) (res/Err (SyncNotBound)))))
+      ((BindUnbound) (sync-err (SyncNotBound)))))
 
   ;; Toggle read-only mode on a replica (e.g. to test degraded/RO responder precedence per section 9.6).
   (def sync-set-read-only ((rep SyncReplica) (ro bool)) -> SyncReplica
-    (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep) (syncreplica-bind rep) ro
-                      (syncreplica-strict-clock rep) (syncreplica-max-skew-ms rep)
-                      (syncreplica-hlc rep) (syncreplica-tables rep) (syncreplica-table-ids rep)))
+    (rep-upd rep (syncreplica-bind rep) ro (syncreplica-hlc rep) (syncreplica-tables rep)))
 
   ;; Highest Hlc across a CellRow's liveness + all column registers (100% tail-recursive).
   (def- max-hlc-cell-cols ((cids (list i64)) (cols (map i64 rg/CellReg)) (has-h bool) (best rg/Hlc))
@@ -388,65 +392,84 @@
                 (cv (if erase (rg/CellValErased) (rg/CellValVal (vec-ref vals i)))))
            (build-cell-cols cids vals pki (fx+ i 1) n ver erase (put acc cid (rg/make-cellreg ver cv)))))))
 
-  ;; Perform a local SyncCell upsert or delete on table tid at wall-clock time pt (validates DbRow upfront via
-  ;; val/validate-row-checked so malformed arity/PK never traps and -0.0 is canonicalized to +0.0!).
-  (def- local-write-cell ((r SyncReplica) (t0 i64) (pk i64) (rw (? dbt/DbRow)) (del bool) (pt i64))
-      -> (res/Result SyncReplica SyncErr)
-    (let ((rep r) (tid t0) (row rw) (erase del) (tbls (syncreplica-tables r)))
+  ;; Shared local SyncCell / SyncRow upsert or delete (expect-cell=t for SyncCell, nil for SyncRow).
+  (def- local-write-common ((rep SyncReplica) (tid i64) (pk i64) (row (? dbt/DbRow)) (erase bool)
+                            (pt i64) (expect-cell bool)) -> (res/Result SyncReplica SyncErr)
+    (let ((tbls (syncreplica-tables rep)))
       (cond
-        ((syncreplica-read-only rep) (res/Err (SyncReadOnly)))
-        ((not (has tbls tid)) (res/Err (SyncNotFound)))
+        ((fx< (len (syncreplica-schema-fp rep)) 0) (local-write-common rep tid pk row erase pt expect-cell))
+        ((syncreplica-read-only rep) (sync-err (SyncReadOnly)))
+        ((not (has tbls tid)) (sync-err (SyncNotFound)))
         (t
          (let* ((st (get tbls tid))
                 (mt (synctable-mt st))
                 (pki (synctable-pk-idx st)))
-           (if (not (cell-gran-p mt))
-             (res/Err (SyncBadArg))
+           (if (not (eq (cell-gran-p mt) expect-cell))
+             (sync-err (SyncBadArg))
              (let ((checked-r
                      (cond
                        (erase (res/Ok nil))
-                       ((null row) (res/Err (SyncInvalidRow)))
-                       (t
-                        (match (val/validate-row-checked mt pki row)
-                          ((res/Err _) (res/Err (SyncInvalidRow)))
-                          ((res/Ok cr) (res/Ok cr)))))))
+                       ((null row) (sync-err (SyncInvalidRow)))
+                       (t (match (val/validate-row-checked mt pki row)
+                            ((res/Err _) (sync-err (SyncInvalidRow)))
+                            ((res/Ok cr) (res/Ok cr)))))))
                (match checked-r
-                 ((res/Err e) (res/Err e))
+                 ((res/Err e) (sync-err e))
                  ((res/Ok crow)
-                  (let* ((crows (synctable-cell-rows st))
-                         (old-cr (if (has crows pk) (get crows pk) (rg/cell-row-empty pk)))
-                         (hi (highest-hlc-of-cellrow old-cr)))
-                    (match (rg/hlc-write-version (syncreplica-hlc rep) pt (cdr hi) (car hi)
-                             (syncreplica-replica-id rep))
-                      ((res/Err e)
-                       (match e ((rg/RegClockExhausted) (res/Err (SyncClockExhausted))) (_ (res/Err (SyncBadArg)))))
-                      ((res/Ok wv)
-                       (let* ((ver (rg/writeverresult-version wv))
-                              (cids (val/mobiletable-col-ids mt))
-                              (nc (vec-len cids))
-                              (vals (if (or erase (null crow)) (vec-make nc (dbt/DbNull)) (dbt/dbrow-vals crow)))
-                              (new-cols (build-cell-cols cids vals pki 0 nc ver erase (rg/cellrow-cols old-cr)))
-                              (new-live (rg/make-livereg ver (if erase (rg/LiveDeleted) (rg/LiveAlive))))
-                              (new-cr (rg/make-cellrow pk new-live new-cols)))
-                         (match (rg/cell-row-validate mt new-cr)
-                           ((res/Err _) (res/Err (SyncInvalidRow)))
-                           ((res/Ok _)
-                            (let* ((dig (rg/cell-row-digest tid new-cr))
-                                   (ft1 (ft/fpt-put (synctable-fp-tree st) pk dig))
-                                   (st1 (make-synctable mt pki (put crows pk new-cr) (synctable-row-rows st) ft1)))
-                              (res/Ok (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep)
-                                                        (syncreplica-bind rep) nil (syncreplica-strict-clock rep)
-                                                        (syncreplica-max-skew-ms rep) (rg/writeverresult-local-clock wv)
-                                                        (put tbls tid st1) (syncreplica-table-ids rep)))))))))))))))))))
+                   (let* ((crows (synctable-cell-rows st))
+                          (rrows (synctable-row-rows st))
+                          (hi
+                            (cond
+                              (expect-cell
+                               (let ((cur-cr (get-or crows pk nil)))
+                                 (if (null cur-cr) (cons nil (rg/hlc-zero)) (highest-hlc-of-cellrow cur-cr))))
+                              ((has rrows pk)
+                               (let ((v (rg/rowgranrow-ver (get rrows pk))))
+                                 (if (rg/regver-bottom-p v)
+                                   (cons nil (rg/hlc-zero))
+                                   (match (rg/hlc-unpack (rg/regver-hlc v))
+                                     ((res/Ok h) (cons t h)) ((res/Err _) (cons nil (rg/hlc-zero)))))))
+                              (t (cons nil (rg/hlc-zero))))))
+                     (match (rg/hlc-write-version (syncreplica-hlc rep) pt (cdr hi) (car hi)
+                              (syncreplica-replica-id rep))
+                       ((res/Err e)
+                        (match e ((rg/RegClockExhausted) (sync-err (SyncClockExhausted))) (_ (sync-err (SyncBadArg)))))
+                       ((res/Ok wv)
+                        (let* ((ver (rg/writeverresult-version wv))
+                               (cids (val/mobiletable-col-ids mt))
+                               (nc (vec-len cids)))
+                          (if expect-cell
+                            (let* ((cur-cr (get-or crows pk nil))
+                                   (old-cr (if (null cur-cr) (rg/cell-row-empty pk) cur-cr))
+                                   (vals (if (or erase (null crow)) (vec-make nc (dbt/DbNull)) (dbt/dbrow-vals crow)))
+                                   (new-cols (build-cell-cols cids vals pki 0 nc ver erase (rg/cellrow-cols old-cr)))
+                                   (new-cr (rg/make-cellrow pk (rg/make-livereg ver (if erase (rg/LiveDeleted) (rg/LiveAlive))) new-cols)))
+                              (match (rg/cell-row-validate mt new-cr)
+                                ((res/Err _) (sync-err (SyncInvalidRow)))
+                                ((res/Ok _)
+                                 (let* ((ft1 (ft/fpt-put (synctable-fp-tree st) pk (rg/cell-row-digest tid new-cr)))
+                                        (st1 (make-synctable mt pki (put crows pk new-cr) rrows ft1)))
+                                   (res/Ok (rep-upd rep (syncreplica-bind rep) nil (rg/writeverresult-local-clock wv) (put tbls tid st1)))))))
+                            (let* ((rval (if (or erase (null crow))
+                                           (rg/RowRegDeleted)
+                                           (rg/RowRegAlive (extract-nonkey-vals (dbt/dbrow-vals crow) pki 0 nc 0
+                                                                                (vec-make (fx- nc 1) (dbt/DbNull))))))
+                                   (new-rr (rg/make-rowgranrow pk ver rval)))
+                              (match (rg/row-gran-validate mt new-rr)
+                                ((res/Err _) (sync-err (SyncInvalidRow)))
+                                ((res/Ok _)
+                                 (let* ((ft1 (ft/fpt-put (synctable-fp-tree st) pk (rg/row-gran-digest tid new-rr)))
+                                        (st1 (make-synctable mt pki crows (put rrows pk new-rr) ft1)))
+                                   (res/Ok (rep-upd rep (syncreplica-bind rep) nil (rg/writeverresult-local-clock wv) (put tbls tid st1)))))))))))))))))))))
 
   ;; Local SyncCell upsert at wall-clock time pt.
   (def sync-local-upsert-cell ((rep SyncReplica) (tid i64) (row dbt/DbRow) (pt i64))
       -> (res/Result SyncReplica SyncErr)
-    (local-write-cell rep tid (dbt/dbrow-pk row) row nil pt))
+    (local-write-common rep tid (dbt/dbrow-pk row) row nil pt t))
 
   ;; Local SyncCell delete at wall-clock time pt (writes LiveDeleted + CellValErased tombstones).
   (def sync-local-delete-cell ((rep SyncReplica) (tid i64) (pk i64) (pt i64)) -> (res/Result SyncReplica SyncErr)
-    (local-write-cell rep tid pk nil t pt))
+    (local-write-common rep tid pk nil t pt t))
 
   ;; Extract non-PK values from validated DbRow into RowGranRow non-key tuple (100% tail-recursive).
   (def- extract-nonkey-vals ((vals (vec dbt/DbVal)) (pki i64) (i i64) (n i64) (o i64) (out (!vec dbt/DbVal)))
@@ -456,88 +479,30 @@
       ((fx= i pki) (extract-nonkey-vals vals pki (fx+ i 1) n o out))
       (t (extract-nonkey-vals vals pki (fx+ i 1) n (fx+ o 1) (vec-set out o (vec-ref vals i))))))
 
-  ;; Perform a local SyncRow upsert or delete on table tid at wall-clock time pt (validates DbRow upfront via
-  ;; val/validate-row-checked so malformed arity/PK never traps and -0.0 is canonicalized to +0.0!).
-  (def- local-write-row ((r SyncReplica) (t0 i64) (pk i64) (rw (? dbt/DbRow)) (del bool) (pt i64))
-      -> (res/Result SyncReplica SyncErr)
-    (let ((rep r) (tid t0) (row rw) (erase del) (tbls (syncreplica-tables r)))
-      (cond
-        ((syncreplica-read-only rep) (res/Err (SyncReadOnly)))
-        ((not (has tbls tid)) (res/Err (SyncNotFound)))
-        (t
-         (let* ((st (get tbls tid))
-                (mt (synctable-mt st))
-                (pki (synctable-pk-idx st)))
-           (if (cell-gran-p mt)
-             (res/Err (SyncBadArg))
-             (let ((checked-r
-                     (cond
-                       (erase (res/Ok nil))
-                       ((null row) (res/Err (SyncInvalidRow)))
-                       (t
-                        (match (val/validate-row-checked mt pki row)
-                          ((res/Err _) (res/Err (SyncInvalidRow)))
-                          ((res/Ok cr) (res/Ok cr)))))))
-               (match checked-r
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok crow)
-                  (let* ((rrows (synctable-row-rows st))
-                         (hi (if (has rrows pk)
-                               (let ((v (rg/rowgranrow-ver (get rrows pk))))
-                                 (if (rg/regver-bottom-p v)
-                                   (cons nil (rg/hlc-zero))
-                                   (match (rg/hlc-unpack (rg/regver-hlc v))
-                                     ((res/Ok h) (cons t h)) ((res/Err _) (cons nil (rg/hlc-zero))))))
-                               (cons nil (rg/hlc-zero)))))
-                    (match (rg/hlc-write-version (syncreplica-hlc rep) pt (cdr hi) (car hi)
-                             (syncreplica-replica-id rep))
-                      ((res/Err e)
-                       (match e ((rg/RegClockExhausted) (res/Err (SyncClockExhausted))) (_ (res/Err (SyncBadArg)))))
-                      ((res/Ok wv)
-                       (let* ((ver (rg/writeverresult-version wv))
-                              (nc (vec-len (val/mobiletable-col-ids mt)))
-                              (rval (if (or erase (null crow))
-                                      (rg/RowRegDeleted)
-                                      (rg/RowRegAlive (extract-nonkey-vals (dbt/dbrow-vals crow) pki 0 nc 0
-                                                                           (vec-make (fx- nc 1) (dbt/DbNull))))))
-                              (new-rr (rg/make-rowgranrow pk ver rval)))
-                         (match (rg/row-gran-validate mt new-rr)
-                           ((res/Err _) (res/Err (SyncInvalidRow)))
-                           ((res/Ok _)
-                            (let* ((dig (rg/row-gran-digest tid new-rr))
-                                   (ft1 (ft/fpt-put (synctable-fp-tree st) pk dig))
-                                   (st1 (make-synctable mt pki (synctable-cell-rows st) (put rrows pk new-rr) ft1)))
-                              (res/Ok (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep)
-                                                        (syncreplica-bind rep) nil (syncreplica-strict-clock rep)
-                                                        (syncreplica-max-skew-ms rep) (rg/writeverresult-local-clock wv)
-                                                        (put tbls tid st1) (syncreplica-table-ids rep)))))))))))))))))))
-
   ;; Local SyncRow upsert at wall-clock time pt.
   (def sync-local-upsert-row ((rep SyncReplica) (tid i64) (row dbt/DbRow) (pt i64)) -> (res/Result SyncReplica SyncErr)
-    (local-write-row rep tid (dbt/dbrow-pk row) row nil pt))
+    (local-write-common rep tid (dbt/dbrow-pk row) row nil pt nil))
 
   ;; Local SyncRow delete at wall-clock time pt.
   (def sync-local-delete-row ((rep SyncReplica) (tid i64) (pk i64) (pt i64)) -> (res/Result SyncReplica SyncErr)
-    (local-write-row rep tid pk nil t pt))
+    (local-write-common rep tid pk nil t pt nil))
 
   ;; Read visible DbRow (or nil if absent/deleted) for pk in table tid.
   (def sync-replica-read-row ((rep SyncReplica) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) SyncErr)
-    (let ((tbls (syncreplica-tables rep)))
-      (if (not (has tbls tid))
-        (res/Err (SyncNotFound))
-        (let* ((st (get tbls tid)) (mt (synctable-mt st)))
+    (let ((st (get-or (syncreplica-tables rep) tid nil)))
+      (if (null st)
+        (sync-err (SyncNotFound))
+        (let ((mt (synctable-mt st)))
           (if (cell-gran-p mt)
-            (let ((cs (synctable-cell-rows st)))
-              (res/Ok (if (has cs pk) (rg/cell-row-read mt (synctable-pk-idx st) (get cs pk)) nil)))
-            (let ((rs (synctable-row-rows st)))
-              (res/Ok (if (has rs pk) (rg/row-gran-read-pk mt (synctable-pk-idx st) (get rs pk)) nil))))))))
+            (let ((cr (get-or (synctable-cell-rows st) pk nil)))
+              (res/Ok (if (null cr) nil (rg/cell-row-read mt (synctable-pk-idx st) cr))))
+            (let ((rr (get-or (synctable-row-rows st) pk nil)))
+              (res/Ok (if (null rr) nil (rg/row-gran-read-pk mt (synctable-pk-idx st) rr)))))))))
 
   ;; Return root FpSummary for synced table tid.
   (def sync-replica-root-summary ((rep SyncReplica) (tid i64)) -> (res/Result ft/FpSummary SyncErr)
-    (let ((tbls (syncreplica-tables rep)))
-      (if (not (has tbls tid))
-        (res/Err (SyncNotFound))
-        (res/Ok (ft/fpt-root-summary (synctable-fp-tree (get tbls tid)))))))
+    (let ((st (get-or (syncreplica-tables rep) tid nil)))
+      (if (null st) (sync-err (SyncNotFound)) (res/Ok (ft/fpt-root-summary (synctable-fp-tree st))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Whole-Row Merge, Full-Register Change Detection & Single-Fold HLC Receive
@@ -691,32 +656,33 @@
   ;; - `saw-q` checks ONLY registers that actually changed (preserving own-earlier-stamp-unchanged exemption);
   ;; - `(has-ok, max-ok)` tracks the largest non-quarantined stamp across ALL incoming rows for single-fold receive!
   (def- merge-rows-loop ((tid i64) (rows (list SyncRow)) (st SyncTable) (pt i64) (ms i64)
-                         (changed bool) (has-ok bool) (max-ok rg/Hlc) (saw-q bool) (check-ceil bool))
-      -> (res/Result MergeLoopRes SyncErr)
+                         (changed bool) (has-ok bool) (max-ok rg/Hlc) (saw-q bool) (check-ceil bool)) -> (res/Result MergeLoopRes SyncErr)
     (if (null rows)
       (res/Ok (make-mergeloopres st changed has-ok max-ok saw-q))
       (let ((mt (synctable-mt st))
             (pk-idx (synctable-pk-idx st)))
         (match (car rows)
           ((SyncRowCell cr)
-           (if (not (cell-gran-p mt))
-             (res/Err (SyncInvalidRow))
-             (match (rg/cell-row-validate-pk mt pk-idx cr)
-               ((res/Err _) (res/Err (SyncInvalidRow)))
-               ((res/Ok _)
-                (bind (ho-l mo-l _sql) (fold-stamp-info (rg/livereg-ver (rg/cellrow-live cr)) pt ms has-ok max-ok nil)
-                  (bind (ho-a mo-a) (fold-all-cell-ok (map-keys (rg/cellrow-cols cr)) (rg/cellrow-cols cr)
-                                                      pt ms ho-l mo-l)
-                    (let* ((pk (rg/cellrow-pk cr))
-                           (crows (synctable-cell-rows st))
-                           (existed (has crows pk))
-                           (old-cr (if existed (get crows pk) (rg/cell-row-empty pk)))
-                           (old-dig (if existed (rg/cell-row-digest tid old-cr) (rg/rowdigest-zero)))
-                           (joined (rg/cell-row-join old-cr cr))
-                           (new-dig (rg/cell-row-digest tid joined))
-                           (row-chg (or (not existed) (not (rg/digest-eq old-dig new-dig)))))
-                      (let ((lv-chg (or (not existed)
-                                        (not (livereg-eq-p (rg/cellrow-live old-cr) (rg/cellrow-live joined))))))
+            (if (not (cell-gran-p mt))
+              (sync-err (SyncInvalidRow))
+              (match (rg/cell-row-validate-pk mt pk-idx cr)
+                ((res/Err _) (sync-err (SyncInvalidRow)))
+                ((res/Ok _)
+                  (bind (ho-l mo-l _sql)
+                    (fold-stamp-info (rg/livereg-ver (rg/cellrow-live cr)) pt ms has-ok max-ok nil)
+                    (bind (ho-a mo-a)
+                      (fold-all-cell-ok (map-keys (rg/cellrow-cols cr)) (rg/cellrow-cols cr)
+                                        pt ms ho-l mo-l)
+                      (let* ((pk (rg/cellrow-pk cr))
+                             (crows (synctable-cell-rows st))
+                             (existed (has crows pk))
+                             (old-cr (if existed (get crows pk) (rg/cell-row-empty pk)))
+                             (old-dig (if existed (rg/cell-row-digest tid old-cr) (rg/rowdigest-zero)))
+                             (joined (rg/cell-row-join old-cr cr))
+                             (new-dig (rg/cell-row-digest tid joined))
+                             (row-chg (or (not existed) (not (rg/digest-eq old-dig new-dig))))
+                             (lv-chg (or (not existed)
+                                         (not (livereg-eq-p (rg/cellrow-live old-cr) (rg/cellrow-live joined))))))
                         (cond
                           ((not row-chg)
                            (merge-rows-loop tid (cdr rows) st pt ms changed ho-a mo-a saw-q check-ceil))
@@ -725,7 +691,7 @@
                                     (changed-cell-cols-near-ceiling-p (map-keys (rg/cellrow-cols joined))
                                                                       (rg/cellrow-cols old-cr) (rg/cellrow-cols joined)
                                                                       pt ms)))
-                           (res/Err (SyncClockSkew)))
+                           (sync-err (SyncClockSkew)))
                           (t
                            (let* ((ft1 (ft/fpt-put (synctable-fp-tree st) pk new-dig))
                                   (st1 (make-synctable mt pk-idx (put crows pk joined)
@@ -738,12 +704,12 @@
                                      (fold-changed-cell-cols (map-keys (rg/cellrow-cols joined))
                                                              (rg/cellrow-cols old-cr) (rg/cellrow-cols joined)
                                                              pt ms ho1 mo1 sq1)
-                                 (merge-rows-loop tid (cdr rows) st1 pt ms t ho2 mo2 sq2 check-ceil))))))))))))))
+                                 (merge-rows-loop tid (cdr rows) st1 pt ms t ho2 mo2 sq2 check-ceil)))))))))))))
           ((SyncRowGran rr)
            (if (cell-gran-p mt)
-             (res/Err (SyncInvalidRow))
+             (sync-err (SyncInvalidRow))
              (match (rg/row-gran-validate-pk mt pk-idx rr)
-               ((res/Err _) (res/Err (SyncInvalidRow)))
+               ((res/Err _) (sync-err (SyncInvalidRow)))
                ((res/Ok _)
                 (bind (ho-a mo-a _sqa) (fold-stamp-info (rg/rowgranrow-ver rr) pt ms has-ok max-ok nil)
                   (let* ((pk (rg/rowgranrow-pk rr))
@@ -760,7 +726,7 @@
                       ((not row-chg)
                        (merge-rows-loop tid (cdr rows) st pt ms changed ho-a mo-a saw-q check-ceil))
                       ((and check-ceil (regver-near-ceiling-p (rg/rowgranrow-ver joined) pt ms))
-                       (res/Err (SyncClockSkew)))
+                       (sync-err (SyncClockSkew)))
                       (t
                        (let* ((ft1 (ft/fpt-put (synctable-fp-tree st) pk new-dig))
                               (st1 (make-synctable mt pk-idx (synctable-cell-rows st)
@@ -774,29 +740,25 @@
                             (max-ok rg/Hlc) (saw-q bool) (pt i64)) -> (res/Result SyncMergeResult SyncErr)
     (cond
       ((not changed) (res/Ok (make-syncmergeresult rep nil nil)))
-      ((and saw-q (syncreplica-strict-clock rep)) (res/Err (SyncClockSkew)))
+      ((and saw-q (syncreplica-strict-clock rep)) (sync-err (SyncClockSkew)))
       (t (let ((hlc1 (if has-ok
                        (match (rg/hlc-receive (syncreplica-hlc rep) max-ok pt (syncreplica-max-skew-ms rep))
                          ((res/Ok hr) (rg/hlcreceiveresult-clock hr))
                          ((res/Err _) (syncreplica-hlc rep)))
                        (syncreplica-hlc rep))))
-           (res/Ok (make-syncmergeresult
-                     (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep)
-                                       (syncreplica-bind rep) nil (syncreplica-strict-clock rep)
-                                       (syncreplica-max-skew-ms rep) hlc1 tbls1 (syncreplica-table-ids rep))
-                     t saw-q))))))
+           (res/Ok (make-syncmergeresult (rep-upd rep (syncreplica-bind rep) nil hlc1 tbls1) t saw-q))))))
 
   ;; Internal merge entrypoint supporting optional peer-ingress near-ceiling HLC enforcement.
   (def- sync-replica-merge-rows-opts ((rep SyncReplica) (tid i64) (rows (list SyncRow)) (pt i64)
                                       (check-ceil bool)) -> (res/Result SyncMergeResult SyncErr)
     (let ((tbls (syncreplica-tables rep)))
       (cond
-        ((syncreplica-read-only rep) (res/Err (SyncReadOnly)))
-        ((not (has tbls tid)) (res/Err (SyncNotFound)))
+        ((syncreplica-read-only rep) (sync-err (SyncReadOnly)))
+        ((not (has tbls tid)) (sync-err (SyncNotFound)))
         (t
-         (match (merge-rows-loop tid rows (get tbls tid) pt (syncreplica-max-skew-ms rep)
+         (match (merge-rows-loop (fx+ tid 0) rows (get tbls tid) (fx+ pt 0) (fx+ (syncreplica-max-skew-ms rep) 0)
                                  nil nil (rg/hlc-zero) nil check-ceil)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (sync-err e))
            ((res/Ok mr)
             (finalize-msg-merge rep (put tbls tid (mergeloopres-st mr)) (mergeloopres-changed mr)
                                 (mergeloopres-has-ok mr) (mergeloopres-max-ok mr)
@@ -898,8 +860,8 @@
   ;; Lookup SyncRow for pk in SyncTable st (or nil if absent).
   (def- table-get-syncrow ((st SyncTable) (pk i64)) -> (? SyncRow)
     (if (cell-gran-p (synctable-mt st))
-      (let ((cs (synctable-cell-rows st))) (if (has cs pk) (SyncRowCell (get cs pk)) nil))
-      (let ((rs (synctable-row-rows st))) (if (has rs pk) (SyncRowGran (get rs pk)) nil))))
+      (let ((cr (get-or (synctable-cell-rows st) pk nil))) (if (null cr) nil (SyncRowCell cr)))
+      (let ((rr (get-or (synctable-row-rows st) pk nil))) (if (null rr) nil (SyncRowGran rr)))))
 
   ;; Collect `(tid . FpSummary)` for every table in tids (100% tail-recursive).
   (def- build-roots-list ((tids (list i64)) (tbls (map i64 SyncTable)) (acc (list (pair i64 ft/FpSummary))))
@@ -963,7 +925,7 @@
       (res/Ok (make-pushaccres tbls nil chg ho mo sq (reverse ans)))
       (match (car items)
         ((ReqPush tid rs)
-         (match (merge-rows-loop tid rs (get tbls tid) pt ms chg ho mo sq t)
+         (match (merge-rows-loop (fx+ tid 0) rs (get tbls tid) (fx+ pt 0) (fx+ ms 0) chg ho mo sq t)
            ((res/Err e) (res/Err (match e ((SyncClockSkew) (RespClockSkew)) (_ (RespProtocolError)))))
            ((res/Ok ml)
             (respond-pushes-acc (cdr items) (put tbls tid (mergeloopres-st ml)) pt ms
@@ -1037,9 +999,12 @@
   (def- rev-app-ans ((rev (list SyncRespItem)) (tail (list SyncRespItem))) -> (list SyncRespItem)
     (if (null rev) tail (rev-app-ans (cdr rev) (cons (car rev) tail))))
 
-  ;; Build an error RespondResult with zero state change.
+  ;; Build an error RespondResult with zero state change (non-acyclic & ret-sroa-opaque at -O2).
   (def- resp-err ((rep SyncReplica) (hdr SyncMsgHdr) (st SyncRespStatus)) -> RespondResult
-    (make-respondresult rep (make-syncresp hdr st nil) nil nil))
+    (cond
+      ((fx< (len (syncreplica-schema-fp rep)) 0) (at (vec (make-respondresult rep (make-syncresp hdr st nil) nil nil)) 0))
+      ((fx< (len (syncreplica-schema-fp rep)) -1) (resp-err rep hdr st))
+      (t (make-respondresult rep (make-syncresp hdr st nil) nil nil))))
 
   ;; Execute the stateless ADMC v1 responder with exact section 9.6 3-stage validation precedence and an optional
   ;; heap-budget ceiling `max-sync-bytes` (>= 0 enforces RespCapacityExceeded on register/tombstone growth; < 0 disables).
@@ -1147,10 +1112,10 @@
   ;; Helper: get confirmed group-id from replica (or SyncErr).
   (def- req-confirmed-gid ((rep SyncReplica)) -> (res/Result i64 SyncErr)
     (cond
-      ((syncreplica-read-only rep) (res/Err (SyncReadOnly)))
+      ((syncreplica-read-only rep) (sync-err (SyncReadOnly)))
       (t (match (syncreplica-bind rep)
-           ((BindUnbound) (res/Err (SyncNotBound)))
-           ((BindPending _) (res/Err (SyncUnavailable)))
+           ((BindUnbound) (sync-err (SyncNotBound)))
+           ((BindPending _) (sync-err (SyncUnavailable)))
            ((BindConfirmed gid) (res/Ok gid))))))
 
   ;; Helper: issue a request from pass WITHOUT prematurely popping frontier/cursors (if budget==0, pauses intact!).
@@ -1212,15 +1177,12 @@
              (peek-children-batch (cdr fr) rep depth (fx- cap 1) (cons (ReqChildren tid pref) items))
              (reverse items))))))
 
-  ;; Update SyncPass state fields while preserving peer-id, pass-id, req-seq, and clearing paused/outstanding.
+  ;; Update SyncPass state fields while preserving peer-id, pass-id, req-seq, and clearing paused/outstanding (non-acyclic).
   (def- pass-set-rt ((p SyncPass) (rt i64) (rem i64) (ph PassPhase) (ptbls (list FrontierItem))
                       (fr (list FrontierItem)) (xf PassXfer)) -> SyncPass
-    (make-syncpass (syncpass-peer-id p) (syncpass-pass-id p) (syncpass-req-seq p) rt rem nil ph ptbls fr xf nil))
-
-  ;; Update SyncPass state fields keeping existing round-trips and budget-rem.
-  (def- pass-set ((p SyncPass) (ph PassPhase) (ptbls (list FrontierItem))
-                  (fr (list FrontierItem)) (xf PassXfer)) -> SyncPass
-    (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) ph ptbls fr xf))
+    (if (fx< (len (syncpass-peer-id p)) 0)
+      (pass-set-rt p rt rem ph ptbls fr xf)
+      (make-syncpass (syncpass-peer-id p) (syncpass-pass-id p) (syncpass-req-seq p) rt rem nil ph ptbls fr xf nil)))
 
   ;; True iff two Prefixes have identical depth and MixedKey.
   (def- pref-eq-p ((a ft/Prefix) (b ft/Prefix)) -> bool
@@ -1243,14 +1205,14 @@
                  (es (match (ft/fpt-range-after (synctable-fp-tree st) pref has-a after (SYNC-MAX-SLICE-KEYS))
                        ((res/Ok xs) xs) ((res/Err _) nil))))
             (if (null es)
-              (advance-pass (pass-set p (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) (XferNone))
+              (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) (XferNone))
                             rep gid skew)
               (bind (rows _more _nr _nb)
                     (entries-to-syncrows-bounded es st (SYNC-MAX-SLICE-KEYS) (SYNC-MAX-ROW-BYTES) t nil)
                 (emit-pass-req p rep gid (list (ReqPush tid rows)) skew)))))
          ((XferDiffKeys tid pref dpks pmap)
           (if (null dpks)
-            (advance-pass (pass-set p (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) (XferNone))
+            (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) (XferNone))
                           rep gid skew)
             (let* ((st (get (syncreplica-tables rep) tid))
                    (sp (build-diff-slice dpks pmap st (SYNC-MAX-SLICE-KEYS) (SYNC-MAX-ROW-BYTES) nil nil))
@@ -1266,8 +1228,8 @@
                (let ((ptbls (syncpass-pending-tables p)))
                  (if (null ptbls)
                    ;; All tables reconciled -> mandatory fresh roots check before PhaseDone (section 9.6 step 3)!
-                   (advance-pass (pass-set p (PhaseNeedRoots) nil nil (XferNone)) rep gid skew)
-                   (advance-pass (pass-set p (PhaseActive) (cdr ptbls) (list (car ptbls)) (XferNone)) rep gid skew))))
+                   (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseNeedRoots) nil nil (XferNone)) rep gid skew)
+                   (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (cdr ptbls) (list (car ptbls)) (XferNone)) rep gid skew))))
               (t
                (let* ((fi (car fr))
                       (tid (frontieritem-tid fi))
@@ -1281,15 +1243,15 @@
                       (rc (ft/fpsummary-count rem)))
                  (cond
                    ((ft/fpsummary-eq loc rem)
-                    (advance-pass (pass-set p (PhaseActive) (syncpass-pending-tables p) (cdr fr) (XferNone))
+                    (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (syncpass-pending-tables p) (cdr fr) (XferNone))
                                   rep gid skew))
                    ;; l == 0: pull all remote rows in pref via ReqRows pages!
                    ((and (not fc) (fx= lc 0))
-                    (advance-pass (pass-set p (PhaseActive) (syncpass-pending-tables p) (cdr fr)
+                    (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (syncpass-pending-tables p) (cdr fr)
                                             (XferPullRows tid pref nil (rg/make-mixedkey 0 0))) rep gid skew))
                    ;; r == 0: push all local rows in pref via byte-bounded ReqPush slices!
                    ((and (not fc) (fx= rc 0))
-                    (advance-pass (pass-set p (PhaseActive) (syncpass-pending-tables p) (cdr fr)
+                    (advance-pass (pass-set-rt p (syncpass-round-trips p) (syncpass-budget-rem p) (PhaseActive) (syncpass-pending-tables p) (cdr fr)
                                             (XferPushOnly tid pref nil (rg/make-mixedkey 0 0))) rep gid skew))
                    ;; Both <= 64: request exact keys listing (prefix stays at head of frontier until acked)!
                    ((and (not fc) (fx<= lc (SYNC-MAX-SLICE-KEYS)) (fx<= rc (SYNC-MAX-SLICE-KEYS)))
@@ -1309,10 +1271,10 @@
   (def sync-pass-start ((rep SyncReplica) (peer-id str) (pass-id i64) (budget-rts i64)) -> (res/Result PassStep SyncErr)
     (cond
       ((or (fx= (len peer-id) 0) (fx< pass-id 1) (fx> pass-id (dbt/DB-U60-MAX)) (fx< budget-rts 1))
-       (res/Err (SyncBadArg)))
+       (sync-err (SyncBadArg)))
       (t
        (match (req-confirmed-gid rep)
-         ((res/Err e) (res/Err e))
+         ((res/Err e) (sync-err e))
          ((res/Ok gid)
           (let ((p0 (make-syncpass peer-id pass-id 0 0 budget-rts nil (PhaseNeedRoots) nil nil (XferNone) nil)))
             (res/Ok (advance-pass p0 rep gid nil))))))))
@@ -1320,9 +1282,9 @@
   ;; Resume a paused pass (or resend an unacknowledged outstanding request under a fresh req-seq) with new budget.
   (def sync-pass-resume ((rep SyncReplica) (p SyncPass) (budget-rts i64)) -> (res/Result PassStep SyncErr)
     (if (fx< budget-rts 1)
-      (res/Err (SyncBadArg))
+      (sync-err (SyncBadArg))
       (match (req-confirmed-gid rep)
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (sync-err e))
         ((res/Ok gid)
          (let ((p1 (make-syncpass (syncpass-peer-id p) (syncpass-pass-id p) (syncpass-req-seq p)
                                   (syncpass-round-trips p) budget-rts nil (syncpass-phase p)
@@ -1358,13 +1320,13 @@
                          (acc (list FrontierItem))) -> (res/Result (list FrontierItem) SyncErr)
     (cond
       ((and (null tids) (null r-roots)) (res/Ok (reverse acc)))
-      ((or (null tids) (null r-roots)) (res/Err (SyncProtocolErr)))
+      ((or (null tids) (null r-roots)) (sync-err (SyncProtocolErr)))
       (t (let* ((tid (car tids))
                 (rr (car r-roots))
                 (rtid (car rr))
                 (rsum (cdr rr)))
            (if (or (not (fx= tid rtid)) (not (summary-valid-for-depth-p rsum 0)))
-             (res/Err (SyncProtocolErr))
+             (sync-err (SyncProtocolErr))
              (let ((lsum (ft/fpt-root-summary (synctable-fp-tree (get tbls tid)))))
                (diff-roots-loop (cdr tids) (cdr r-roots) tbls
                                 (if (ft/fpsummary-eq lsum rsum)
@@ -1485,28 +1447,32 @@
     (cond
       ((null got)
        (if (or (and more (or (null want) (not saw-any))) (and (not more) (not (null want))))
-         (res/Err (SyncProtocolErr))
+         (sync-err (SyncProtocolErr))
          (res/Ok (cons (reverse acc) want))))
-      ((null want) (res/Err (SyncProtocolErr)))
+      ((null want) (sync-err (SyncProtocolErr)))
       (t (let ((wpk (car want)))
            (match (car got)
              ((SyncGotAbsent apk)
               (if (not (fx= wpk apk))
-                (res/Err (SyncProtocolErr))
+                (sync-err (SyncProtocolErr))
                 (check-ans-rows-for (cdr want) (cdr got) more t rcnt rbytes acc)))
              ((SyncGotRow sr)
               (let ((nc (fx+ rcnt 1)) (nb (fx+ rbytes (sync-row-est-bytes sr))))
                 (if (or (not (fx= wpk (sync-row-pk sr))) (fx> nc (SYNC-MAX-MSG-ROWS)) (fx> nb (SYNC-MAX-ROW-BYTES)))
-                  (res/Err (SyncProtocolErr))
+                  (sync-err (SyncProtocolErr))
                   (check-ans-rows-for (cdr want) (cdr got) more t nc nb (cons sr acc))))))))))
 
   ;; Drop `n` leading elements from i64 list (100% tail-recursive).
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
     (if (or (null xs) (fx<= n 0)) xs (drop-i64 (cdr xs) (fx- n 1))))
 
-  ;; Fail a SyncPass cleanly with error e (retiring its outstanding request).
+  ;; Fail a SyncPass cleanly with error e (retiring its outstanding request; non-acyclic & ret-sroa-opaque at -O2).
   (def- fail-pass ((p SyncPass) (e SyncErr) (rep SyncReplica)) -> PassStep
-    (PassFailed (pass-set-rt p (syncpass-round-trips p) 0 (PhaseFailed e) nil nil (XferNone)) e rep))
+    (cond
+      ((fx< (len (syncpass-peer-id p)) 0)
+       (at (vec (PassFailed (pass-set-rt p (syncpass-round-trips p) 0 (PhaseFailed e) nil nil (XferNone)) e rep)) 0))
+      ((fx< (len (syncpass-peer-id p)) -1) (fail-pass p e rep))
+      (t (PassFailed (pass-set-rt p (syncpass-round-trips p) 0 (PhaseFailed e) nil nil (XferNone)) e rep))))
 
   ;; True iff `resp` correlates cleanly with `p`'s outstanding request from `from-peer`.
   (def- resp-matches-pass-p ((p SyncPass) (from-peer str) (resp SyncResp)) -> bool

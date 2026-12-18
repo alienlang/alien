@@ -24,7 +24,7 @@
     StageState make-stagestate stagestate-staged-txns stagestate-staged-bytes stagestate-unflushed-txns
     stagestate-unflushed-bytes stagestate-flush-barrier-pending
     NormalDecision make-normaldecision normaldecision-flush-before-publish normaldecision-next-state
-    available-space storage-deficit storage-reserve can-reclaim-p needs-rotation-p
+    available-space storage-deficit storage-reserve needs-rotation-p
     admit-frame-storage admit-start-ckpt admit-continue-ckpt
     ledger-stage-frame ledger-frame-appended ledger-rotate ledger-dispatch-ckpt-step ledger-ckpt-step-done
     ledger-abandoned-step-done ledger-abandon-ckpt ledger-complete-ckpt ledger-delete-obsolete
@@ -258,7 +258,7 @@
   ;;         into deletable obsolete bytes (obs-ab), and once obs-ab clears deficit, optionally running a positive-net
   ;;         fresh checkpoint.
   ;; Overflow in gain calculation fails closed (nil).
-  (def can-reclaim-p ((sl StorageLedger) (avail i64) (deficit i64) (shortfall i64)) -> bool
+  (def- can-reclaim-p ((sl StorageLedger) (avail i64) (deficit i64) (shortfall i64)) -> bool
     (cond
       ((or (not (storage-ledger-valid-p sl)) (fx< avail 0) (fx< deficit 0) (fx<= shortfall 0)) nil)
       ((storageledger-has-more-obsolete sl) t)
@@ -315,6 +315,24 @@
                         ((can-reclaim-p sl avail def sf) (res/Err (AdmitMaintenanceRequired)))
                         (t (res/Err (AdmitStorageFull)))))))))))))
 
+  ;; Consolidated StorageLedger checkpoint/in-flight updater (shared across all 11 ledger transitions).
+  (def- sl-upd-ckpt ((sl StorageLedger) (su i64) (cif i64) (ab i64) (act bool) (unw i64) (wp i64) (mrc i64))
+      -> StorageLedger
+    (make-storageledger su (storageledger-writes-in-flight sl) cif ab act unw wp mrc
+                        (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                        (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
+                        (storageledger-has-more-obsolete sl) (storageledger-reclaimable-log-bytes sl)
+                        (storageledger-replaceable-seg-bytes sl)))
+
+  ;; Consolidated StorageLedger layout/obsolete updater (shared across rotate, complete-ckpt, abandon, delete-obsolete).
+  (def- sl-upd-lay ((sl StorageLedger) (al i64) (ll i64) (ls i64) (obs i64) (hmo bool) (rl i64) (rs i64))
+      -> StorageLedger
+    (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                        (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                        (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                        (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)
+                        al ll ls obs hmo rl rs))
+
   ;; Admit starting a new checkpoint attempt of est-ckpt-bytes producing new-listed-segs (1..448) against free-bytes
   ;; (sections 6.6 and 6.11).
   (def admit-start-ckpt ((sl StorageLedger) (free-bytes i64) (est-ckpt-bytes i64) (new-listed-segs i64))
@@ -325,17 +343,10 @@
       (let ((avail (available-space sl free-bytes))
             (def (storage-deficit sl free-bytes)))
         (cond
-          ((or (fx< avail 0) (fx< def 0) (fx> def 0)) (res/Err (AdmitStorageFull)))
-          ((fx> est-ckpt-bytes avail) (res/Err (AdmitStorageFull)))
-          (t (res/Ok (make-storageledger (storageledger-staged-unappended sl)
-                                         (storageledger-writes-in-flight sl)
-                                         0 (storageledger-abandoned-in-flight sl) t est-ckpt-bytes 0
-                                         (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) est-ckpt-bytes)
-                                         (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                         (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
-                                         (storageledger-has-more-obsolete sl)
-                                         (storageledger-reclaimable-log-bytes sl)
-                                         (storageledger-replaceable-seg-bytes sl))))))))
+          ((or (fx< avail 0) (fx< def 0) (fx> def 0) (fx> est-ckpt-bytes avail)) (res/Err (AdmitStorageFull)))
+          (t (res/Ok (sl-upd-ckpt sl (storageledger-staged-unappended sl) 0 (storageledger-abandoned-in-flight sl)
+                                  t est-ckpt-bytes 0
+                                  (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) est-ckpt-bytes))))))))
 
   ;; Admit continuing the active checkpoint attempt (checks available space covers the unwritten remainder; sec 6.11).
   (def admit-continue-ckpt ((sl StorageLedger) (free-bytes i64)) -> (res/Result i64 AdmitErr)
@@ -344,8 +355,8 @@
       (let ((avail (available-space sl free-bytes))
             (def (storage-deficit sl free-bytes)))
         (cond
-          ((or (fx< avail 0) (fx< def 0) (fx> def 0)) (res/Err (AdmitStorageFull)))
-          ((fx> (storageledger-ckpt-unwritten sl) avail) (res/Err (AdmitStorageFull)))
+          ((or (fx< avail 0) (fx< def 0) (fx> def 0) (fx> (storageledger-ckpt-unwritten sl) avail))
+           (res/Err (AdmitStorageFull)))
           (t (res/Ok (fx- avail (storageledger-ckpt-unwritten sl))))))))
 
   ;; Ledger transition: stage a frame (adds to staged-unappended and active-log-bytes; raises max-recoverable-ckpt
@@ -365,48 +376,34 @@
                                       (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes)
                                       al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
                                       (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl)
-                                      (storageledger-replaceable-seg-bytes sl)))))))
+                                      (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
 
   ;; Ledger transition: staged frame bytes finished appending on disk (removes from staged-unappended; disk free-bytes
   ;; now reflects them directly).
   (def ledger-frame-appended ((sl StorageLedger) (frame-bytes i64)) -> (res/Result StorageLedger AdmitErr)
-    (if (or (not (storage-ledger-valid-p sl))
-            (fx< frame-bytes 0)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< frame-bytes 0)
             (fx> frame-bytes (storageledger-staged-unappended sl)))
       (res/Err (AdmitBadInput))
-      (res/Ok (make-storageledger (fx- (storageledger-staged-unappended sl) frame-bytes)
-                                  (storageledger-writes-in-flight sl) (storageledger-ckpt-in-flight sl)
-                                  (storageledger-abandoned-in-flight sl) (storageledger-ckpt-active sl)
-                                  (storageledger-ckpt-unwritten sl) (storageledger-ckpt-written-partial sl)
-                                  (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
-                                  (storageledger-listed-logs sl) (storageledger-listed-segs sl)
-                                  (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                                  (storageledger-reclaimable-log-bytes sl)
-                                  (storageledger-replaceable-seg-bytes sl)))))
+      (res/Ok (sl-upd-ckpt sl (fx- (storageledger-staged-unappended sl) frame-bytes)
+                           (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                           (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                           (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)))))
 
   ;; Ledger transition: rotate to a fresh active log (section 6.6: refused when already at 12 operating logs; sets
   ;; active-log-bytes to hdr-bytes + staged-unappended so waiting staged frames are charged to the new log,
   ;; increments listed-logs, and adds closed durable log bytes to reclaimable-log-bytes).
   (def ledger-rotate ((sl StorageLedger) (hdr-bytes i64) (add-logs i64)) -> (res/Result StorageLedger AdmitErr)
     (cond
-      ((or (not (storage-ledger-valid-p sl)) (fx< hdr-bytes 0) (fx< add-logs 0))
-       (res/Err (AdmitBadInput)))
-      ((fx>= (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS))
-       (res/Err (AdmitMaintenanceRequired)))
+      ((or (not (storage-ledger-valid-p sl)) (fx< hdr-bytes 0) (fx< add-logs 0)) (res/Err (AdmitBadInput)))
+      ((fx>= (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS)) (res/Err (AdmitMaintenanceRequired)))
       (t
        (let ((rl (add-u60 (storageledger-reclaimable-log-bytes sl) add-logs))
              (al (add-u60 hdr-bytes (storageledger-staged-unappended sl))))
          (if (or (fx< rl 0) (fx< al 0))
            (res/Err (AdmitStorageFull))
-           (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
-                                       (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
-                                       (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
-                                       (storageledger-ckpt-written-partial sl)
-                                       (storageledger-max-recoverable-ckpt sl) al
-                                       (fx+ (storageledger-listed-logs sl) 1) (storageledger-listed-segs sl)
-                                       (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                                       rl (storageledger-replaceable-seg-bytes sl))))))))
+           (res/Ok (sl-upd-lay sl al (fx+ (storageledger-listed-logs sl) 1) (storageledger-listed-segs sl)
+                               (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                               rl (storageledger-replaceable-seg-bytes sl))))))))
 
   ;; Ledger transition: dispatch a checkpoint write step of step-bytes (moves bytes atomically from ckpt-unwritten
   ;; reserve into ckpt-in-flight so each byte is counted once, never double-counted).
@@ -417,16 +414,9 @@
       (let ((cif (add-u60 (storageledger-ckpt-in-flight sl) step-bytes)))
         (if (fx< cif 0)
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) cif
-                                      (storageledger-abandoned-in-flight sl) t
-                                      (fx- (storageledger-ckpt-unwritten sl) step-bytes)
-                                      (storageledger-ckpt-written-partial sl)
-                                      (storageledger-max-recoverable-ckpt sl)
-                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                      (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
-                                      (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl)
-                                      (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (sl-upd-ckpt sl (storageledger-staged-unappended sl) cif (storageledger-abandoned-in-flight sl)
+                               t (fx- (storageledger-ckpt-unwritten sl) step-bytes)
+                               (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)))))))
 
   ;; Ledger transition: dispatched write step of the active checkpoint settled on disk (moves bytes from
   ;; ckpt-in-flight into ckpt-written-partial).
@@ -437,15 +427,10 @@
       (let ((wp (add-u60 (storageledger-ckpt-written-partial sl) step-bytes)))
         (if (fx< wp 0)
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
-                                      (fx- (storageledger-ckpt-in-flight sl) step-bytes)
-                                      (storageledger-abandoned-in-flight sl) t
-                                      (storageledger-ckpt-unwritten sl) wp
-                                      (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
-                                      (storageledger-listed-logs sl) (storageledger-listed-segs sl)
-                                      (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl)
-                                      (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (sl-upd-ckpt sl (storageledger-staged-unappended sl)
+                               (fx- (storageledger-ckpt-in-flight sl) step-bytes)
+                               (storageledger-abandoned-in-flight sl) t
+                               (storageledger-ckpt-unwritten sl) wp (storageledger-max-recoverable-ckpt sl)))))))
 
   ;; Ledger transition: late in-flight write step from an earlier abandoned checkpoint settled on disk (moves bytes
   ;; from abandoned-in-flight directly into known-obsolete-bytes, even if a newer checkpoint attempt is now active).
@@ -456,15 +441,13 @@
       (let ((obs (add-u60 (storageledger-known-obsolete-bytes sl) step-bytes)))
         (if (fx< obs 0)
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
-                                      (storageledger-ckpt-in-flight sl)
-                                      (fx- (storageledger-abandoned-in-flight sl) step-bytes)
-                                      (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
-                                      (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)
-                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                      (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl)
-                                      (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (sl-upd-lay (sl-upd-ckpt sl (storageledger-staged-unappended sl) (storageledger-ckpt-in-flight sl)
+                                           (fx- (storageledger-abandoned-in-flight sl) step-bytes)
+                                           (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                           (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl))
+                              (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                              (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
+                              (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
 
   ;; Ledger transition: abandon an active checkpoint attempt; its ckpt-written-partial bytes immediately join
   ;; known-obsolete-bytes and its ckpt-in-flight bytes move to abandoned-in-flight until they settle.
@@ -475,12 +458,11 @@
             (ab (add-u60 (storageledger-abandoned-in-flight sl) (storageledger-ckpt-in-flight sl))))
         (if (or (fx< obs 0) (fx< ab 0))
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) 0 ab
-                                      nil 0 0 (storageledger-max-recoverable-ckpt sl)
-                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                      (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
-                                      (storageledger-reclaimable-log-bytes sl)
-                                      (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (sl-upd-lay (sl-upd-ckpt sl (storageledger-staged-unappended sl) 0 ab nil 0 0
+                                           (storageledger-max-recoverable-ckpt sl))
+                              (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                              (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
+                              (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
 
   ;; Ledger transition: publish a completed checkpoint into an operating ledger (requires ckpt-unwritten == 0 AND
   ;; ckpt-in-flight == 0 so every chunk settled before manifest publication per section 6.6; enforces
@@ -497,11 +479,11 @@
       (let ((obs (add-u60 (storageledger-known-obsolete-bytes sl) newly-obsolete-bytes)))
         (if (fx< obs 0)
           (res/Err (AdmitStorageFull))
-          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) 0
-                                      (storageledger-abandoned-in-flight sl) nil 0 0
-                                      (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
-                                      new-listed-logs new-listed-segs obs (storageledger-has-more-obsolete sl)
-                                      new-reclaimable-logs new-replaceable-segs))))))
+          (res/Ok (sl-upd-lay (sl-upd-ckpt sl (storageledger-staged-unappended sl) 0
+                                           (storageledger-abandoned-in-flight sl) nil 0 0
+                                           (storageledger-max-recoverable-ckpt sl))
+                              (storageledger-active-log-bytes sl) new-listed-logs new-listed-segs obs
+                              (storageledger-has-more-obsolete sl) new-reclaimable-logs new-replaceable-segs))))))
 
   ;; Ledger transition: obsolete files finished deleting on disk (reduces known-obsolete-bytes; clears
   ;; has-more-obsolete only when the caller confirms the directory listing found no further obsolete files).
@@ -512,14 +494,9 @@
       (let ((rem (if (fx>= deleted-bytes (storageledger-known-obsolete-bytes sl))
                    0
                    (fx- (storageledger-known-obsolete-bytes sl) deleted-bytes))))
-        (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
-                                    (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
-                                    (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
-                                    (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)
-                                    (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                    (storageledger-listed-segs sl) rem still-more
-                                    (storageledger-reclaimable-log-bytes sl)
-                                    (storageledger-replaceable-seg-bytes sl))))))
+        (res/Ok (sl-upd-lay sl (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                            (storageledger-listed-segs sl) rem still-more
+                            (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl))))))
 
   ;; Ledger transition: durable frontier advanced; caller provides the recomputed maximum checkpoint size across
   ;; the new durable frontier and all remaining recoverable prefixes above it (allowing max-recoverable-ckpt to
@@ -528,14 +505,10 @@
       -> (res/Result StorageLedger AdmitErr)
     (if (or (not (storage-ledger-valid-p sl)) (fx< new-max-recoverable-ckpt 0))
       (res/Err (AdmitBadInput))
-      (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
-                                  (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
-                                  (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
-                                  (storageledger-ckpt-written-partial sl) new-max-recoverable-ckpt
-                                  (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
-                                  (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
-                                  (storageledger-has-more-obsolete sl) (storageledger-reclaimable-log-bytes sl)
-                                  (storageledger-replaceable-seg-bytes sl)))))
+      (res/Ok (sl-upd-ckpt sl (storageledger-staged-unappended sl) (storageledger-ckpt-in-flight sl)
+                           (storageledger-abandoned-in-flight sl) (storageledger-ckpt-active sl)
+                           (storageledger-ckpt-unwritten sl) (storageledger-ckpt-written-partial sl)
+                           new-max-recoverable-ckpt))))
 
   ;; ---------------------------------------------------------------------------
   ;; Heap Admission & Rebuild Migration Fit Check (sections 6.9, 6.11)
