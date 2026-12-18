@@ -2833,6 +2833,10 @@
                                    (if (not (fx= (fxand wm (xav-bit (fx- k 100))) 0))
                                      m
                                      (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) m (put m k nv)))))
+                                  ((and (fx>= k 150) (fx< k 181))
+                                   (if (not (fx= (fxand wm (xav-bit (fx- k 150))) 0))
+                                     m
+                                     (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) m (put m k nv)))))
                                   ((fx< k 31) (if (not (fx= (fxand wm (xav-bit k)) 0)) m (put m k v)))
                                   ((and (fx>= k 300) (fx< k 331))
                                    (if (not (fx= (fxand wm (xav-bit (fx- k 300))) 0)) m (put m k v)))
@@ -2870,6 +2874,15 @@
            (let* ((gm (fxand (fxor (get tm0 (fx+ 100 (xav-i2 ins))) (get tm0 (fx+ 100 (xav-i3 ins)))) (fxxor (xav-bit d) -1)))
                   (tm2 (xav-a64-csp-tmap-set-fresh tm1a j d)))
              (if (fx> gm 0) (put tm2 (fx+ 100 d) gm) tm2)))
+          ((and (eq op 'cset) (fixnump d) (fx>= d 0) (fx< d 31) (has tm0 200))
+           (let* ((cc (xav-i2 ins))
+                  (gm (fxand (get tm0 200) (fxxor (xav-bit d) -1)))
+                  (tm2 (xav-a64-csp-tmap-set-fresh tm1a j d)))
+             (cond
+               ((fx= gm 0) tm2)
+               ((or (equal cc "eq") (equal cc "e")) (put tm2 (fx+ 150 d) gm))
+               ((equal cc "ne") (put tm2 (fx+ 100 d) gm))
+               (t tm2))))
           ((and (eq op 'mov-rr) (fixnump d) (fx>= d 0) (fx< d 31) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 31))
            (let* ((rs (xav-i2 ins))
                   (tm2 (cond
@@ -2882,8 +2895,12 @@
                   (tm4 (if (has tm0 (fx+ 100 rs))
                          (let ((mv (fxand (get tm0 (fx+ 100 rs)) (fxxor (xav-bit d) -1))))
                            (if (fx= mv 0) tm3 (put tm3 (fx+ 100 d) mv)))
-                         tm3)))
-             (xav-a64-csp-tmap-mov-masks tm4 d rs)))
+                         tm3))
+                  (tm5 (if (has tm0 (fx+ 150 rs))
+                         (let ((mv (fxand (get tm0 (fx+ 150 rs)) (fxxor (xav-bit d) -1))))
+                           (if (fx= mv 0) tm4 (put tm4 (fx+ 150 d) mv)))
+                         tm4)))
+             (xav-a64-csp-tmap-mov-masks tm5 d rs)))
           ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fixnump d) (fx>= d 0) (fx< d 31)
                 (equal (xav-i2 ins) 29) (equal (at st 29) '(f . 0)) (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 0))
            (if (has tm0 (xav-i3 ins))
@@ -2966,3 +2983,10 @@
            (s1 (if (fx>= vid 0) (xav-a64-csp-refine-vid st vid gcs) st))
            (gm (get-or tm (fx+ 100 r) 0)))
       (if (fx> gm 0) (xav-a64-csp-refine-gmask s1 gm 0 gcs) s1))))
+
+;; On a proven `r != 0` edge, upgrade ONLY MIR-verified GPRs in `tmap[150+r]` (set by `(cset r "eq")` after `tmap[200]`).
+(def xav-a64-csp-refine-tmap-nz ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let ((gm (get-or (at st 67) (fx+ 150 r) 0)))
+      (if (fx> gm 0) (xav-a64-csp-refine-gmask st gm 0 gcs) st))))

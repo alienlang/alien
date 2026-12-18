@@ -356,6 +356,88 @@
           '((b ".Ltm_xfn_tmn26_0"))
           (append (cons '(lbl ".Ltm_xfn_tmn26_0") epi) (cons '(lbl ".Ltm_xfn_tmn26_0") epi))) err-miss))))
 
+;; Positive A-CSP fixtures for `cset` `"eq"`/`"e"`/`"ne"` tag-000 tracking (`tmap[150+d]`/`tmap[100+d]`, `mov-rr`, `cbz`/`cbnz`/`cmp-i`).
+(def- xav-a64-cset-tmap-pos-cases () -> list
+  (list
+    (list "a64-csp-pos-cset-eq-cbz-fall" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p0"
+        '((mov-rr 23 0) (and-bm 1 23 0 2) (cmp-i 1 0) (cset 1 "eq") (movz 2 8 0) (cbz 1 ".Ldone"))))
+    (list "a64-csp-pos-cset-e-cbz-fall" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p1"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "e") (cbz 1 ".Ldone"))))
+    (list "a64-csp-pos-cset-eq-cbnz-taken" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p2"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cbnz 1 ".Lok") (b ".Ldone") (lbl ".Lok"))))
+    (list "a64-csp-pos-cset-ne-cbz-taken" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p3"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "ne") (cbz 1 ".Lok") (b ".Ldone") (lbl ".Lok"))))
+    (list "a64-csp-pos-cset-eq-mov-bool" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p4"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (mov-rr 2 1) (cbz 2 ".Ldone"))))
+    (list "a64-csp-pos-cset-eq-mov-src" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p5"
+        '((tst-bm 0 0 2) (cset 1 "eq") (mov-rr 23 0) (cbz 1 ".Ldone"))))
+    (list "a64-csp-pos-cset-eq-cmp0-ne" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p6"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 0) (bcond "ne" ".Lok") (b ".Ldone") (lbl ".Lok"))))
+    (list "a64-csp-pos-cset-eq-cmp0-eq-fall" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p7"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 0) (bcond "eq" ".Ldone"))))
+    (list "a64-csp-pos-cset-eq-cmp1-eq" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p8"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 1) (bcond "eq" ".Lok") (b ".Ldone") (lbl ".Lok"))))
+    (list "a64-csp-pos-cset-x0-tested" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p9"
+        '((tst-bm 0 0 2) (cset 1 "eq") (cbz 1 ".Ldone") (mov-rr 23 0))))
+    (list "a64-csp-pos-cset-x0-dst" nil
+      (xav-a64-csp-r1574-dump "xfn_cs_p10"
+        '((mov-rr 23 0) (tst-bm 23 0 2) (cset 0 "eq") (cbz 0 ".Ldone"))))))
+
+;; Negative A-CSP fixtures pinning `cset` tag-000 polarity, condition code, flag/reg clobber, self-copy, and CFG join.
+(def- xav-a64-cset-tmap-neg-cases () -> list
+  (let ((stale "x23 read after a safepoint left it stale"))
+    (list
+      (list "a64-csp-neg-cset-eq-cbz-taken" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n0"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cbz 1 ".Lok") (b ".Ldone") (lbl ".Lok"))) stale)
+      (list "a64-csp-neg-cset-ne-cbz-fall" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n1"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "ne") (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-lt-cbz-fall" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n2"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "lt") (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-clob-flags" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n3"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cmp-i 2 0) (cset 1 "eq") (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-clob-tested" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n4"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (mov-rr 23 2) (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-clob-bool" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n5"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (movz 1 1 0) (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-mov-onto-bool" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n6"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (mov-rr 1 23) (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-self-dst-reused" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n7"
+          '((tst-bm 1 0 2) (cset 1 "eq") (mov-rr 23 2) (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-join-one-side" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n8"
+          '((mov-rr 23 0) (cbz 2 ".Lrhs") (tst-bm 23 0 2) (cset 1 "eq") (b ".Lm")
+            (lbl ".Lrhs") (movz 1 1 0) (lbl ".Lm") (cbz 1 ".Ldone"))) stale)
+      (list "a64-csp-neg-cset-cmp0-eq-taken" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n9"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 0) (bcond "eq" ".Lok") (b ".Ldone") (lbl ".Lok"))) stale)
+      (list "a64-csp-neg-cset-cmp1-ne-taken" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n10"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 1) (bcond "ne" ".Lok") (b ".Ldone") (lbl ".Lok"))) stale)
+      (list "a64-csp-neg-cset-cmp0-ge-taken" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n11"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "eq") (cmp-i 1 0) (bcond "ge" ".Lok") (b ".Ldone") (lbl ".Lok"))) stale)
+      (list "a64-csp-neg-cset-le-cbz-taken" nil
+        (xav-a64-csp-r1574-dump "xfn_cs_n12"
+          '((mov-rr 23 0) (tst-bm 23 0 2) (cset 1 "le") (cbz 1 ".Lok") (b ".Ldone") (lbl ".Lok"))) stale))))
+
 ;; Real-compile AArch64 `-O1` and `-O2` `--strict-binding` fixtures for inline `vec-make` live across `rt_alloc`
 ;; cold-path GC-slot saves, consecutive bumps inside `with-arena`, epilogue-merge `.Ltm_*` label preservation,
 ;; 3-way sibling tail-call `.Ltm_*` epilogue merging, loop/merge-rotated `(dup 1)` cold entry, and root liveness.
@@ -413,10 +495,13 @@
              (ltbls (xav-a64-csp-legacy-tbls rt-a)))
          (bind (okp np errp)
            (xav-a64-run-pos-loop
-             (append (list (list "a64-vmk-real-o1" nil d1) (list "a64-vmk-real-o2" nil d2)) (xav-a64-tm-pos-cases))
+             (append (list (list "a64-vmk-real-o1" nil d1) (list "a64-vmk-real-o2" nil d2))
+               (append (xav-a64-tm-pos-cases) (xav-a64-cset-tmap-pos-cases)))
              stbls rt-a 0)
            (if (null okp)
              errp
              (bind (okn nn errn)
-               (xav-a64-run-neg-loop (append (xav-a64-vmk-neg-cases) (xav-a64-tm-neg-cases)) ltbls ltbls 0)
+               (xav-a64-run-neg-loop
+                 (append (xav-a64-vmk-neg-cases) (append (xav-a64-tm-neg-cases) (xav-a64-cset-tmap-neg-cases)))
+                 ltbls ltbls 0)
                (if (null okn) errn (fx+ np nn))))))))))
