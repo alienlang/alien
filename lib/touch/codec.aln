@@ -5,6 +5,7 @@
 (module touch.codec
   (import touch.proto_ids :as p)
   (import result :as res)
+  (import json_scan :as scan)
   (export utf8-valid? utf8-codepoints u32-bits
           U64 make-u64 u64-p u64-hi u64-lo u64-of u64-eq? u64-from-le-bytes
           amsd-valid? amsd-hash
@@ -55,65 +56,22 @@
   ;; Strict RFC 3629 UTF-8 validation and codepoint counting (allows U+0000)
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate UTF-8 bytes starting at offset i in byte string s of byte length n.
-  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
-    (if (>= i n)
-      t
-      (let ((b0 (byte s i)))
-        (cond
-          ((<= b0 127)
-           (utf8-valid-loop s (fx+ i 1) n))
-          ((and (>= b0 194) (<= b0 223))
-           (if (>= (fx+ i 1) n)
-             nil
-             (let ((b1 (byte s (fx+ i 1))))
-               (if (= (fxand b1 192) 128)
-                 (utf8-valid-loop s (fx+ i 2) n)
-                 nil))))
-          ((and (>= b0 224) (<= b0 239))
-           (if (>= (fx+ i 2) n)
-             nil
-             (let ((b1 (byte s (fx+ i 1)))
-                   (b2 (byte s (fx+ i 2))))
-               (cond
-                 ((or (not (= (fxand b1 192) 128)) (not (= (fxand b2 192) 128))) nil)
-                 ((and (= b0 224) (< b1 160)) nil)
-                 ((and (= b0 237) (>= b1 160)) nil)
-                 (t (utf8-valid-loop s (fx+ i 3) n))))))
-          ((and (>= b0 240) (<= b0 244))
-           (if (>= (fx+ i 3) n)
-             nil
-             (let ((b1 (byte s (fx+ i 1)))
-                   (b2 (byte s (fx+ i 2)))
-                   (b3 (byte s (fx+ i 3))))
-               (cond
-                 ((or (not (= (fxand b1 192) 128))
-                      (not (= (fxand b2 192) 128))
-                      (not (= (fxand b3 192) 128)))
-                  nil)
-                 ((and (= b0 240) (< b1 144)) nil)
-                 ((and (= b0 244) (> b1 143)) nil)
-                 (t (utf8-valid-loop s (fx+ i 4) n))))))
-          (t nil)))))
-
   ;; Return true iff byte string s is valid RFC 3629 UTF-8 (embedded NUL permitted).
   (def utf8-valid? ((s str)) -> bool
-    (let* ((n (len s))
-           (i (bytes-find-non-ascii s 0)))
-      (if (= i n) t (utf8-valid-loop s i n))))
+    (scan/valid-utf8-p s))
 
   ;; Count non-continuation UTF-8 lead bytes in s from i to n.
   (def- utf8-cp-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       acc
       (let ((b (byte s i)))
-        (utf8-cp-loop s (fx+ i 1) n (if (= (fxand b 192) 128) acc (fx+ acc 1))))))
+        (utf8-cp-loop s (fx+ i 1) n (if (fx= (fxand b 192) 128) acc (fx+ acc 1))))))
 
   ;; Count Unicode scalar codepoints in valid UTF-8 byte string s (embedded NUL counts as 1).
   (def utf8-codepoints ((s str)) -> i64
     (let* ((n (len s))
            (i (bytes-find-non-ascii s 0)))
-      (if (= i n) n (utf8-cp-loop s i n i))))
+      (if (fx= i n) n (utf8-cp-loop s i n i))))
 
   ;; Interpret any integer as its low 32 two's-complement bits in [0, 2^32 - 1],
   ;; exactly like C `& 0xFFFFFFFF`; the old `x + 2^32` branch stayed negative
@@ -791,49 +749,42 @@
 
   ;; Check whether every byte of s in [i, n) matches ASCII [a-z0-9._-].
   (def- ascii-id-loop ((s str) (i i64) (n i64)) -> bool
-    (if (>= i n)
+    (if (fx>= i n)
       t
       (let ((c (byte s i)))
-        (if (or (and (>= c 97) (<= c 122))
-              (and (>= c 48) (<= c 57))
-              (= c 46)
-              (= c 95)
-              (= c 45))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57))
+              (fx= c 46)
+              (fx= c 95)
+              (fx= c 45))
           (ascii-id-loop s (fx+ i 1) n)
           nil))))
 
   ;; Return true iff s is 1..max-len bytes matching ASCII [a-z0-9._-]+.
   (def ascii-id-valid? ((s str) (max-len i64)) -> bool
     (let ((n (len s)))
-      (and (>= n 1) (<= n max-len) (ascii-id-loop s 0 n))))
-
-  ;; Scan s for any NUL (0x00) byte starting at index i.
-  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((>= i n) nil)
-      ((= (byte s i) 0) t)
-      (t (has-nul-loop s (fx+ i 1) n))))
+      (and (fx>= n 1) (fx<= n max-len) (ascii-id-loop s 0 n))))
 
   ;; Return true iff string s contains an embedded NUL (0x00) byte.
   (def bytes-have-nul? ((s str)) -> bool
-    (has-nul-loop s 0 (len s)))
+    (fx>= (bytes-find-byte s 0 0) 0))
 
   ;; True iff c is a canonical DEEP_LINK route-segment byte ([A-Za-z0-9_-]).
   (def- route-segment-byte? ((c i64)) -> bool
-    (or (and (>= c 65) (<= c 90))
-      (and (>= c 97) (<= c 122))
-      (and (>= c 48) (<= c 57))
-      (= c 95)
-      (= c 45)))
+    (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)
+      (fx= c 45)))
 
   ;; Walk s[i..n). Returns true iff every byte extends a nonempty segment,
   ;; separates two segments with `/`, and the final byte is not a trailing
   ;; `/` (empty segment). seg-start tracks the current segment's start.
   (def- route-loop ((s str) (i i64) (n i64) (seg-start i64)) -> bool
     (cond
-      ((>= i n) (not (= seg-start n)))
-      ((= (byte s i) 47)
-       (if (= i seg-start) nil (route-loop s (fx+ i 1) n (fx+ i 1))))
+      ((fx>= i n) (not (fx= seg-start n)))
+      ((fx= (byte s i) 47)
+       (if (fx= i seg-start) nil (route-loop s (fx+ i 1) n (fx+ i 1))))
       ((route-segment-byte? (byte s i)) (route-loop s (fx+ i 1) n seg-start))
       (t nil)))
 
@@ -845,9 +796,9 @@
   (def deep-link-route-valid? ((s str)) -> bool
     (let ((n (len s)))
       (cond
-        ((or (= n 0) (> n 2048)) nil)
-        ((not (= (byte s 0) 47)) nil)
-        ((= n 1) t)
+        ((or (fx= n 0) (fx> n 2048)) nil)
+        ((not (fx= (byte s 0) 47)) nil)
+        ((fx= n 1) t)
         (t (route-loop s 1 n 1)))))
 
   ;; Find the index of the first 0x0A (LF) byte in s, or -1 if absent.

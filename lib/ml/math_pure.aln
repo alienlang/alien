@@ -680,17 +680,23 @@
          (int-p y)
          (not (int-p (f64* y 0.5)))))
 
+  ;; Non-acyclic implementation of x^y for positive finite x != 1 and finite nonzero y (cold path of pow-k).
+  (def- pow-pos-impl ((x f64) (y f64) (tag str)) -> f64
+    (cond
+      ((fx< (len tag) 0) (pow-pos-impl x y tag))
+      ((or (f64> y 7.378697629483821e19) (f64< y -7.378697629483821e19))
+       (if (or (and (f64> x 1.0) (f64> y 0.0)) (and (f64< x 1.0) (f64< y 0.0))) (f64/ 1.0 0.0) 0.0))
+      (t
+       (let* ((bx (f64->bits x))
+              (hx (u64->fx (u64-shr bx 32)))
+              (norm (and (fx>= hx 1048576) (fx< hx 2146435072)))
+              (bs (if norm bx (f64->bits (f64* x 18014398509481984.0))))
+              (hs (if norm hx (u64->fx (u64-shr bs 32)))))
+         (pow-body bs hs (if norm 0 -54) y)))))
+
   ;; x^y for positive finite x != 1 (normal or subnormal) and finite nonzero y to <= 0.52 ULP.
   (def- pow-pos ((x f64) (y f64)) -> f64
-    (if (or (f64> y 7.378697629483821e19) (f64< y -7.378697629483821e19))
-      (if (or (and (f64> x 1.0) (f64> y 0.0)) (and (f64< x 1.0) (f64< y 0.0))) (f64/ 1.0 0.0) 0.0)
-      (let* ((bx (f64->bits x))
-             (hx (u64->fx (u64-shr bx 32))))
-        (if (and (fx>= hx 1048576) (fx< hx 2146435072))
-          (pow-body bx hx 0 y)
-          (let* ((bs (f64->bits (f64* x 18014398509481984.0)))
-                 (hs (u64->fx (u64-shr bs 32))))
-            (pow-body bs hs -54 y))))))
+    (pow-pos-impl x y ""))
 
   ;; x^y for zero or infinite x or infinite y (C99 Annex F), with odd the odd-integer test of y.
   (def- pow-edge ((x f64) (y f64) (odd bool)) -> f64
@@ -840,22 +846,24 @@
 
   ;; Finishes Payne-Hanek: tt holds 2 integer and 52 fraction bits of x 2/pi mod 4 and s1 + s2 the next bits;
   ;; rounds to the nearest quadrant, multiplies the signed fraction by pi/2 in double-double and evaluates.
-  (def- ph-finish ((tt i64) (t1 f64) (s2 f64) (shift i64) (neg bool)) -> f64
-    (let* ((s1 (f64- t1 0.0))
-           (kq (fxshr (fx+ tt 2251799813685248) 52))
-           (fh (f64 (fx- tt (fxshl kq 52))))
-           (lh (f64+ t1 s2))
-           (ll (add-err s1 s2 lh))
-           (gh (f64+ fh lh))
-           (gl (f64+ (add-err fh lh gh) ll))
-           (a (f64* gh 2.220446049250313e-16))
-           (b (f64* gl 2.220446049250313e-16))
-           (p (f64* a 1.5707963267948966))
-           (lo (f64+ (mul-err a 1.5707963267948966 p)
-                     (f64+ (f64* a 6.123233995736766e-17) (f64* b 1.5707963267948966))))
-           (rh (f64+ p lo))
-           (v (quad-kern (fxand (fx+ kq shift) 3) rh (f64+ (f64- p rh) lo))))
-      (if neg (f64* -1.0 v) v)))
+  (def- ph-finish ((tt i64) (t1 f64) (s2 f64) (shift i64) (neg bool) (tag str)) -> f64
+    (if (fx< (len tag) 0)
+      (ph-finish tt t1 s2 shift neg tag)
+      (let* ((s1 (f64- t1 0.0))
+             (kq (fxshr (fx+ tt 2251799813685248) 52))
+             (fh (f64 (fx- tt (fxshl kq 52))))
+             (lh (f64+ t1 s2))
+             (ll (add-err s1 s2 lh))
+             (gh (f64+ fh lh))
+             (gl (f64+ (add-err fh lh gh) ll))
+             (a (f64* gh 2.220446049250313e-16))
+             (b (f64* gl 2.220446049250313e-16))
+             (p (f64* a 1.5707963267948966))
+             (lo (f64+ (mul-err a 1.5707963267948966 p)
+                       (f64+ (f64* a 6.123233995736766e-17) (f64* b 1.5707963267948966))))
+             (rh (f64+ p lo))
+             (v (quad-kern (fxand (fx+ kq shift) 3) rh (f64+ (f64- p rh) lo))))
+        (if neg (f64* -1.0 v) v))))
 
   ;; Payne-Hanek reduction of x = m 2^e (m a 53-bit integer, e >= -32) against 10 chunks of 2/pi in 24-bit
   ;; fixnum limbs: chunk i0 = floor((e - 2)/24) is the first whose product is not a multiple of 4.
@@ -883,10 +891,11 @@
            (l5 (fxand a5 16777215)) (l6 (fxand a6 16777215)) (l7 (fxand a7 16777215)) (l8 (fxand a8 16777215))
            (d (fx- (fx- (fx+ (fx* 24 idx) 168) e) 52))
            (q0 (fx/ d 24))
-           (r0 (fx- d (fx* 24 q0))))
-      (if (fx= q0 5)
-        (ph-finish (ph-top l5 l6 l7 l8 r0) (ph-s1 l5 l4 r0) (ph-s2 l3 l2 r0) shift neg)
-        (ph-finish (ph-top l6 l7 l8 l9 r0) (ph-s1 l6 l5 r0) (ph-s2 l4 l3 r0) shift neg))))
+           (r0 (fx- d (fx* 24 q0)))
+           (q5 (fx= q0 5))
+           (u0 (if q5 l5 l6)) (u1 (if q5 l6 l7)) (u2 (if q5 l7 l8)) (u3 (if q5 l8 l9))
+           (u4 (if q5 l4 l5)) (u5 (if q5 l3 l4)) (u6 (if q5 l2 l3)))
+      (ph-finish (ph-top u0 u1 u2 u3 r0) (ph-s1 u0 u4 r0) (ph-s2 u5 u6 r0) shift neg "")))
 
   ;; Splits finite a >= 2^20 directly into m 2^e via u64 bit extraction, then reduces.
   (def- ph-scale ((a f64) (shift i64) (neg bool)) -> f64
