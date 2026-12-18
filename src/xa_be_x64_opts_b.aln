@@ -1522,34 +1522,6 @@
       (xa-be-x64-sw-sr-cands (cdr xs) (fx- left 1)
         (if (and (fx= op 5) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (put m (nth 2 ins) t) m)))))
 
-;; Scan `xs` trying each `(5 cc L_ret)` whose `L_ret` is in `ex` as `'direct`. Cold error-trap branches `(5 cc L_trap)`
-;; are allowed ONLY strictly BEFORE any `mov-mr32` store (`not seen-st`), so no observable store precedes any trap.
-(def- xa-be-x64-sw-sr-find (xs forbid-wm ex ref-m tails seen-st left acc)
-  (if (or (null xs) (fx<= left 0))
-    nil
-    (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
-      (cond
-        ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has ref-m (nth 1 ins))))
-         (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) acc))
-        ((fx= op 5)
-         (let* ((tgt (nth 2 ins)) (sp (get ex tgt)))
-           (cond
-             ((and (pairp sp) (eq (car sp) 'direct)
-                   (xa-be-x64-peep-flags-dead-next-p r1 nil 16))
-              (list (reverse acc) (nth 1 ins) tgt sp r1))
-             ((and (not seen-st) (xa-be-x64-peep-local-lbl-p tgt) (has tails tgt)
-                   (xa-be-x64-sw-cold-err-trap-p (get tails tgt) 0))
-              (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) (cons (list 'sw-tr (nth 1 ins) tgt) acc)))
-             (t nil))))
-        ((and (fx= op 136) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
-              (fx= (fxand (fxshl 1 (nth 1 ins)) 61496) 0) (fx= (fxand (fxshl 1 (nth 3 ins)) 61496) 0))
-         (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails t (fx- left 1) (cons ins acc)))
-        (t
-         (let ((pi (xa-be-x64-sw-pure-info ins nil)))
-           (if (and (not (null pi)) (fx= (fxand (car pi) 61496) 0) (fx= (fxand (cdr pi) forbid-wm) 0))
-             (xa-be-x64-sw-sr-find r1 forbid-wm ex ref-m tails seen-st (fx- left 1) (cons ins acc))
-             nil)))))))
-
 ;; Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro + (7 L_trap)`.
 (def- xa-be-x64-sw-sr-rw-traps (xs pro cmod pfx-acc st-acc)
   (if (null xs)
@@ -1574,20 +1546,21 @@
         (let* ((ref-m (xa-be-x64-collect-ref-lbls rest (map)))
                (tails (xa-be-x64-sw-local-tails rest (map)))
                (ex (xa-be-x64-sw-collect-exits rest rest cands nil nil forbid t nil (map)))
-               (hit (xa-be-x64-sw-sr-find rest forbid ex ref-m tails nil 16 nil)))
+               (hit (xa-be-x64-sw-sr-find-cs rest forbid ex ref-m tails nil 0 (map) nil 16 nil)))
           (if (null hit)
             (cons ir cmod)
-            (let ((built (xa-be-x64-sw-build-stub (nth 3 hit) (map) forbid nil nil)))
+            (let* ((f2 (nth 5 hit)) (pro2 (xa-append-fast pro (nth 6 hit)))
+                   (built (xa-be-x64-sw-build-stub (nth 3 hit) (map) f2 nil nil)))
               (if (or (null built) (not (fx= (car (nth 2 built)) 21)))
                 (cons ir cmod)
-                (let* ((rw (xa-be-x64-sw-sr-rw-traps (nth 0 hit) pro cmod nil nil))
+                (let* ((rw (xa-be-x64-sw-sr-rw-traps (nth 0 hit) pro2 cmod nil nil))
                        (lps (xa-cmod-label ".Lsws_" (nth 2 rw))) (slbl (car lps)) (cmod2 (cdr lps))
                        (inv-cc (xa-be-x64-invert-cc (nth 1 hit)))
                        (rfall (xa-append-fast (nth 1 built) (list (nth 2 built))))
                        (pfx (xa-append-fast (nth 0 rw) (cons (list 5 inv-cc slbl) rfall)))
-                       (tail (cons (list 0 slbl) (xa-append-fast pro (xa-append-fast (nth 4 hit) (nth 1 rw)))))
-                       (ir1 (xa-append-fast pre-pro (xa-append-fast pfx tail))))
-                  (cons ir1 cmod2))))))))))
+                       (r2 (xa-be-x64-sw-store-ret2 (nth 4 hit) slbl pro2 f2 (nth 7 hit) ref-m tails (nth 1 rw) cmod2))
+                       (tail (if (not (null r2)) (nth 0 r2) (cons (list 0 slbl) (xa-append-fast pro2 (xa-append-fast (nth 4 hit) (nth 1 rw)))))))
+                  (cons (xa-append-fast pre-pro (xa-append-fast pfx tail)) (if (not (null r2)) (nth 1 r2) cmod2)))))))))))
 
 ;; Fallback shrink-wrap: try fallthrough early-return, then store-prefix early-return, then pure-read entry loop shrink-wrapping.
 (def- xa-be-x64-sw-fallback (ir pre-pro pro rest fr spill-m cmod)

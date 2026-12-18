@@ -2789,11 +2789,13 @@
               (vec cand oa-idx or-idx (vec-ref oiv 5) (vec-ref oiv 2) (vec-ref oiv 4) hvs exbid lbid)
               nil)))))))
 
-;; Module pass: tile counted `__pwf` repeat loops (single-fn nested OR 2-fn calling a pure pointwise `i32t` `__pwf` map).
+;; Module pass: post-IPA fixnum-param unboxing, pure arm sinking, checked-i32 coalescing, SIMD byte-count & loop tiling.
 (def xa-air-opt-lv-tile-rep-fns (fns)
-  (let* ((ptw-m (xa-air-r3-ptw-twins-map fns))
-         (cands (if (fx= (map-len ptw-m) 0) (map) (xa-air-lv-tr-collect fns ptw-m (map)))))
-    (if (fx= (map-len ptw-m) 0) fns (xa-air-lv-tr-map fns ptw-m cands nil))))
+  (let* ((fns-u (xa-air-opt-r4-unbox-fix-param-fns fns))
+         (fns0 (xa-air-opt-r2-simd-bytescan-fns fns-u nil))
+         (ptw-m (xa-air-r3-ptw-twins-map fns0))
+         (cands (if (fx= (map-len ptw-m) 0) (map) (xa-air-lv-tr-collect fns0 ptw-m (map)))))
+    (if (fx= (map-len ptw-m) 0) fns0 (xa-air-lv-tr-map fns0 ptw-m cands nil))))
 
 ;; Collect pure pointwise `i32t` `__pwf` callee candidates across `fns`.
 (def- xa-air-lv-tr-collect (fns ptw-m acc)
