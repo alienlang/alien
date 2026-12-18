@@ -535,7 +535,23 @@
   (def- sum-dmin ((dmin i64-vec) (k i64) (lim i64) (acc i64)) -> i64
     (if (fx>= k lim) acc (sum-dmin dmin (fx+ k 1) lim (fx+ acc (i64-vec-ref dmin k)))))
 
-  ;; Insertion sort ascending fallback on `nlsf` + forward/backward spacing clamp.
+  ;; Shift elements `v[j] > key` right and place `key` in sorted prefix `v[0..i]`.
+  (def- stab-sort-shift ((v !i64-vec) (j i64) (key i64)) -> !i64-vec
+    (if (fx< j 0)
+      (i64-vec-set v 0 key)
+      (let ((vj (i64-vec-ref v j)))
+        (if (fx> vj key)
+          (stab-sort-shift (i64-vec-set v (fx+ j 1) vj) (fx- j 1) key)
+          (i64-vec-set v (fx+ j 1) key)))))
+
+  ;; Insertion sort `v[0..order)` ascending (`order <= 16`, `silk_insertion_sort_increasing_all_values_int16`).
+  (def- stab-sort ((v !i64-vec) (i i64) (order i64)) -> !i64-vec
+    (if (fx>= i order)
+      v
+      (let ((key (i64-vec-ref v i)))
+        (stab-sort (stab-sort-shift v (fx- i 1) key) (fx+ i 1) order))))
+
+  ;; Forward spacing pass for stabilize fallback (`i64` arithmetic never wraps 16-bit before backward clamp).
   (def- stab-fallback-fwd ((v !i64-vec) (dmin i64-vec) (i i64) (order i64)) -> !i64-vec
     (if (fx>= i order)
       v
@@ -556,8 +572,8 @@
   ;; Stabilize `nlsf` vector in up to 20 iterations (`silk_NLSF_stabilize`).
   (def- stab-loop ((nlsf i64-vec) (dmin i64-vec) (order i64) (loops i64)) -> i64-vec
     (if (fx>= loops 20)
-      (let* (((v0 !i64-vec) (clone-i64 nlsf (i64-vec-make order 0) 0 order))
-             (f0 (imax (i64-vec-ref nlsf 0) (i64-vec-ref dmin 0)))
+      (let* (((v0 !i64-vec) (stab-sort (clone-i64 nlsf (i64-vec-make order 0) 0 order) 1 order))
+             (f0 (imax (i64-vec-ref v0 0) (i64-vec-ref dmin 0)))
              ((v1 !i64-vec) (stab-fallback-fwd (i64-vec-set v0 0 f0) dmin 1 order))
              (last-v (imin (i64-vec-ref v1 (fx- order 1)) (fx- 32768 (i64-vec-ref dmin order)))))
         (stab-fallback-bwd (i64-vec-set v1 (fx- order 1) last-v) dmin (fx- order 2)))
