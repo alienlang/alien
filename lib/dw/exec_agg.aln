@@ -10,6 +10,10 @@
 (module dw.exec_agg
   (export
     dw-prev-pow2
+    dw-q1-chunk-in-nn
+    dw-q1-chunk-bnd-nn
+    dw-q1-chunk-safe
+    dw-q3-dense-bounds
     dw-exec-q1-vectorized
     dw-exec-q2-direct-i32
     dw-exec-q5-dict-prefix-group
@@ -60,6 +64,40 @@
         (t (cons 32 128)))))
 
   ;; ---------------------------------------------------------------------------
+  ;; 1b. Shared Cold Non-Acyclic Error & Opaque Return Helpers (0 __ipa_ret Clones)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Non-acyclic, ret-sroa-opaque InvalidArg error Result builder.
+  (def- (ea-err-arg a) ((msg str)) -> (res/Result a s/DwErr)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err (s/DwErrInvalidArg msg))) 0))
+          ((fx< (len msg) -1) (ea-err-arg msg))
+          (t (res/Err (s/DwErrInvalidArg msg)))))
+
+  ;; Non-acyclic, ret-sroa-opaque TypeError error Result builder.
+  (def- (ea-err-ty a) ((msg str)) -> (res/Result a s/DwErr)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err (s/DwErrTypeError msg))) 0))
+          ((fx< (len msg) -1) (ea-err-ty msg))
+          (t (res/Err (s/DwErrTypeError msg)))))
+
+  ;; Non-acyclic, ret-sroa-opaque pair builder guarded by impossible (fx< (len s) 0).
+  (def- (ea-pair a b) ((x a) (y b) (s str)) -> (pair a b)
+    (cond ((fx< (len s) 0) (at (vec (cons x y)) 0))
+          ((fx< (len s) -1) (ea-pair x y s))
+          (t (cons x y))))
+
+  ;; Non-acyclic, ret-sroa-opaque 3-tuple builder guarded by impossible (fx< (len s) 0).
+  (def- (ea-tup3 a b c) ((x a) (y b) (z c) (s str)) -> (tuple a b c)
+    (cond ((fx< (len s) 0) (at (vec (vec x y z)) 0))
+          ((fx< (len s) -1) (ea-tup3 x y z s))
+          (t (vec x y z))))
+
+  ;; Non-acyclic, ret-sroa-opaque 4-tuple builder guarded by impossible (fx< (len s) 0).
+  (def- (ea-tup4 a b c d) ((w a) (x b) (y c) (z d) (s str)) -> (tuple a b c d)
+    (cond ((fx< (len s) 0) (at (vec (vec w x y z)) 0))
+          ((fx< (len s) -1) (ea-tup4 w x y z s))
+          (t (vec w x y z))))
+
+  ;; ---------------------------------------------------------------------------
   ;; 2. Q1 Vectorized Filtered Global Aggregation (Zone-Map + SelVec + SafeNeumaier)
   ;; ---------------------------------------------------------------------------
 
@@ -80,6 +118,12 @@
            (q1-chunk-in-nn regv amtv qtyv (fx+ i 1) n reg-v min-amt cnt sum-a comp-a sum-q))))
       (t
        (q1-chunk-in-nn regv amtv qtyv (fx+ i 1) n reg-v min-amt cnt sum-a comp-a sum-q))))
+
+  ;; Exported thin wrapper for interior non-null Q1 vectorized loop (shared by exec_par).
+  (def dw-q1-chunk-in-nn ((regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
+                          (i i64) (n i64) (reg-v i64) (min-amt f64)
+                          (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
+    (q1-chunk-in-nn regv amtv qtyv i n reg-v min-amt cnt sum-a comp-a sum-q))
 
   ;; Boundary non-null Q1 vectorized loop (checks regv FIRST before ts; branch-free unboxed TwoSum!).
   (def- q1-chunk-bnd-nn ((tsv i64-vec) (regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
@@ -102,24 +146,37 @@
       (t
        (q1-chunk-bnd-nn tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-v min-amt cnt sum-a comp-a sum-q))))
 
-  ;; Accumulate filtered chunk rows for Q1 respecting validity bitmaps & canonical total-order float cmp!
+  ;; Exported thin wrapper for boundary non-null Q1 vectorized loop (shared by exec_par).
+  (def dw-q1-chunk-bnd-nn ((tsv i64-vec) (regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
+                           (i i64) (n i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
+                           (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
+    (q1-chunk-bnd-nn tsv regv amtv qtyv i n t0 t1 reg-v min-amt cnt sum-a comp-a sum-q))
+
+  ;; Accumulate filtered chunk rows for Q1 respecting validity bitmaps & canonical total-order float cmp (cold fallback).
   (def- q1-chunk-loop ((tsv i64-vec) (ts-bm (? i64-vec)) (regv i32-vec) (reg-bm (? i64-vec))
                        (amtv f64-vec) (amt-bm (? i64-vec)) (qtyv i32-vec) (qty-bm (? i64-vec))
                        (i i64) (n i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                       (cnt i64) (sn s/SafeNeumaier) (sum-q i64)) -> (tuple i64 s/SafeNeumaier i64)
+                       (cnt i64) (sn s/SafeNeumaier) (sum-q i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
     (cond
-      ((fx>= i n) (vec cnt sn sum-q))
+      ((fx>= i n) (ea-tup3 cnt sn sum-q tnm))
       ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get reg-bm i) (c/dw-valid-get amt-bm i)
-            (let ((tv (i64-vec-ref tsv i)))
-              (and (fx>= tv t0) (fx<= tv t1) (fx= (i32-vec-ref regv i) reg-v))))
+            (fx= (i32-vec-ref regv i) reg-v)
+            (let ((tv (i64-vec-ref tsv i))) (and (fx>= tv t0) (fx<= tv t1))))
        (let ((av (f64-vec-ref amtv i)))
-         (if (fx> (s/dw-f64-cmp-total av min-amt) 0)
+         (if (fx> (s/dw-f64-cmp-ni av min-amt tnm) 0)
            (let ((q-add (if (c/dw-valid-get qty-bm i) (i32-vec-ref qtyv i) 0)))
              (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt
-                            (fx+ cnt 1) (s/dw-sn-add sn av) (fx+ sum-q q-add)))
-           (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q))))
+                            (fx+ cnt 1) (s/dw-sn-add-ni sn av tnm) (fx+ sum-q q-add) tnm))
+           (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q tnm))))
       (t
-       (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q))))
+       (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-v min-amt cnt sn sum-q tnm))))
+
+  ;; Exported thin wrapper for Q1 SafeNeumaier fallback loop (shared across exec_agg, exec_par, and query_dsl).
+  (def dw-q1-chunk-safe ((tsv i64-vec) (ts-bm (? i64-vec)) (regv i32-vec) (reg-bm (? i64-vec))
+                         (amtv f64-vec) (amt-bm (? i64-vec)) (qtyv i32-vec) (qty-bm (? i64-vec))
+                         (i i64) (n i64) (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
+                         (cnt i64) (sn s/SafeNeumaier) (sum-q i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
+    (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm i n t0 t1 reg-v min-amt cnt sn sum-q tnm))
 
   ;; True when a float stripe zone map proves 0 NULLs and 0 NaNs (so IEEE f64> matches total order for non-zero min-amt!).
   (def- q1-zone-no-nan ((zm c/DwZoneMap)) -> bool
@@ -129,9 +186,9 @@
   (def- q1-chunks-loop ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (interior bool) (no-nan bool)
                         (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                         (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                        (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 s/SafeNeumaier i64)
+                        (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 s/SafeNeumaier i64)
     (if (fx>= ci nc)
-      (vec cnt sn sq)
+      (ea-tup3 cnt sn sq tnm)
       (let* ((ch (pvec-ref chs ci))
              (nr (c/dwchunk-rows ch))
              (cols (c/dwchunk-cols ch))
@@ -143,42 +200,38 @@
              (reg-bm (c/dw-col-valid regc))
              (amt-bm (c/dw-col-valid amtc))
              (qty-bm (c/dw-col-valid qtyc))
-             (regv (match regc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+             (regv (match regc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
              (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (qtyv (match qtyc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
-        (if (and no-nan (null ts-bm) (null reg-bm) (null amt-bm) (null qty-bm)
-                 (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0)))
-          (let* ((fast (if interior
-                         (q1-chunk-in-nn regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
-                         (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-                           (q1-chunk-bnd-nn tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
-                 (fc (vec-ref fast 0))
-                 (fs (vec-ref fast 1))
-                 (fk (vec-ref fast 2)))
-            (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0))
-              (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                              (fx+ cnt fc)
-                              (if (fx> fc 0) (s/dw-sn-merge sn (s/make-safeneumaier fs fk 0 0 nil fc)) sn)
-                              (fx+ sq (vec-ref fast 3)))
-              (let* ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                     (r (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0))
-                     (cc (vec-ref r 0)))
-                (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                                (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge sn (vec-ref r 1)) sn) (fx+ sq (vec-ref r 2))))))
+             (qtyv (match qtyc ((c/ChunkI32 d _) d) ((c/ChunkStrDict codes _ _) codes) (_ (i32-vec-make 0 0))))
+             (fast (if (and no-nan (null ts-bm) (null reg-bm) (null amt-bm) (null qty-bm)
+                            (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0)))
+                     (let* ((f0 (if interior
+                                  (q1-chunk-in-nn regv amtv qtyv 0 nr reg-v min-amt 0 0.0 0.0 0)
+                                  (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+                                    (q1-chunk-bnd-nn tsv regv amtv qtyv 0 nr t0 t1 reg-v min-amt 0 0.0 0.0 0))))
+                            (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
+                       (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
+                     nil)))
+        (if (not (null fast))
+          (let ((fc (vec-ref fast 0)))
+            (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
+                            (fx+ cnt fc)
+                            (if (fx> fc 0) (s/dw-sn-merge-ni sn (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil fc) tnm) sn)
+                            (fx+ sq (vec-ref fast 3)) tnm))
           (let* ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                 (r (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0))
+                 (r (q1-chunk-loop tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm 0 nr t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0 tnm))
                  (cc (vec-ref r 0)))
             (q1-chunks-loop chs (fx+ ci 1) nc interior no-nan ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                            (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge sn (vec-ref r 1)) sn) (fx+ sq (vec-ref r 2))))))))
+                            (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (vec-ref r 1) tnm) sn) (fx+ sq (vec-ref r 2)) tnm))))))
 
   ;; Iterate stripes [si..ns) with zone-map pruning & full-inclusion detection for Q1.
   (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
                          (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                          (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)
-                         (cnt i64) (sn s/SafeNeumaier) (sq i64)) -> (tuple i64 f64 i64)
+                         (cnt i64) (sn s/SafeNeumaier) (sq i64) (tnm str)) -> (tuple i64 f64 i64)
     (if (fx>= si ns)
       (let ((fv (s/dw-sn-finalize sn)))
-        (vec cnt (if (null fv) 0.0 fv) sq))
+        (ea-tup3 cnt (if (null fv) 0.0 fv) sq tnm))
       (let* ((st (pvec-ref stripes si))
              (zms (c/dwstripe-zones st))
              (zt (pvec-ref zms ts-c))
@@ -189,16 +242,17 @@
         (if keep
           (let ((r (q1-chunks-loop (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
                                    (q9-zone-in-range zt t0 t1) (q1-zone-no-nan za)
-                                   ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq)))
+                                   ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq tnm)))
             (q1-stripes-loop stripes (fx+ si 1) ns ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
-                             (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
-          (q1-stripes-loop stripes (fx+ si 1) ns ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq)))))
+                             (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) tnm))
+          (q1-stripes-loop stripes (fx+ si 1) ns ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt cnt sn sq tnm)))))
 
   ;; Execute Q1 vectorized filtered global aggregation returning (count, sum_amount, sum_qty).
   (def dw-exec-q1-vectorized ((tbl c/DwTable) (ts-c i64) (reg-c i64) (amt-c i64) (qty-c i64)
                               (t0 i64) (t1 i64) (reg-v i64) (min-amt f64)) -> (tuple i64 f64 i64)
     (let ((stripes (c/dwtable-stripes tbl)))
-      (q1-stripes-loop stripes 0 (pvec-len stripes) ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt 0 (s/dw-sn-zero) 0)))
+      (q1-stripes-loop stripes 0 (pvec-len stripes) ts-c reg-c amt-c qty-c t0 t1 reg-v min-amt
+                       0 (s/dw-sn-zero) 0 (s/dwschema-name (c/dwtable-schema tbl)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. DirectArray Low-Card Group-By (Q2, Q5, Q9 -- Fresh Nursery Per Chunk)
@@ -278,16 +332,16 @@
 
   ;; Build local-code -> canonical global-dict-id remap table for cross-stripe ChunkStrDict GROUP BY.
   (def- dict-remap-loop ((dict (pvec str)) (i i64) (n i64)
-                         (rm !i32-vec) (gmap (map str i64)) (gdict (pvec str)))
+                         (rm !i32-vec) (gmap (map str i64)) (gdict (pvec str)) (pfx str))
                          -> (tuple i32-vec (map str i64) (pvec str))
     (if (fx>= i n)
-      (vec rm gmap gdict)
+      (ea-tup3 rm gmap gdict pfx)
       (let ((st (pvec-ref dict i)))
         (if (map-has gmap st)
-          (dict-remap-loop dict (fx+ i 1) n (i32-vec-set rm i (map-get-or gmap st 0)) gmap gdict)
+          (dict-remap-loop dict (fx+ i 1) n (i32-vec-set rm i (map-get-or gmap st 0)) gmap gdict pfx)
           (let ((gid (pvec-len gdict)))
             (dict-remap-loop dict (fx+ i 1) n (i32-vec-set rm i gid)
-                             (map-put gmap st gid) (pvec-push gdict st)))))))
+                             (map-put gmap st gid) (pvec-push gdict st) pfx))))))
 
   ;; Check O(clen) whether dictionary remap is the identity mapping (rm[i] == i for all i).
   (def- dict-remap-is-id ((rm i32-vec) (i i64) (n i64)) -> bool
@@ -404,17 +458,17 @@
                                 prev-lut (dict-pfx-lut-loop u-dict pfx (u8-vec-make ulen 0) 0 ulen)))
                          (rm-res (if (and (not (null prev-rm)) (eq c-dict prev-cd))
                                    (vec prev-rm gmap gdict)
-                                   (dict-remap-loop c-dict 0 clen (i32-vec-make clen 0) gmap gdict)))
+                                   (dict-remap-loop c-dict 0 clen (i32-vec-make clen 0) gmap gdict pfx)))
                          (rm (vec-ref rm-res 0)) (gmap2 (vec-ref rm-res 1)) (gdict2 (vec-ref rm-res 2)))
                     (cond
                       ((fx> (pvec-len gdict2) cap)
-                       (res/Err (s/DwErrInvalidArg "Q5 distinct country count exceeds DirectArray cap")))
+                       (ea-err-arg "Q5 distinct country count exceeds DirectArray cap"))
                       ((and (null u-bm) (null c-bm) (null a-bm) (fx<= nr 2048))
                        (let* (((sel1 !i32-vec) (q5-sel-pass1 u-codes lut ulen 0 nr 0 sel))
                               (m (i32-vec-ref sel1 2048)))
                          (cond
                            ((or (fx< m 0) (not (q5-sel-cc-ok? c-codes clen sel1 0 m)))
-                            (res/Err (s/DwErrInvalidArg "Q5 dictionary code or group out of bounds")))
+                            (ea-err-arg "Q5 dictionary code or group out of bounds"))
                            ((dict-remap-is-id rm 0 clen)
                             (let* (((tc1 !i64-vec) (q5-pass2-cnts-id c-codes sel1 0 m tc))
                                    ((ts1 !f64-vec) (q5-pass2-sums-id c-codes amtv sel1 0 m ts)))
@@ -426,30 +480,35 @@
                               (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
                                                u-dict lut c-dict rm gmap2 gdict2 sel1 tc1 ts1))))))
                       ((not (q5-chunk-ok? u-codes u-bm lut ulen c-codes c-bm rm clen cap 0 nr))
-                       (res/Err (s/DwErrInvalidArg "Q5 dictionary code or group out of bounds")))
+                       (ea-err-arg "Q5 dictionary code or group out of bounds"))
                       (t
                        (q5-stripes-loop stripes si ns chs (fx+ ci 1) nc url-col ctry-col amt-col pfx cap
                                         u-dict lut c-dict rm gmap2 gdict2 sel
                                         (q5-chunk-cnts u-codes u-bm lut c-codes c-bm rm 0 nr tc)
                                         (q5-chunk-sums u-codes u-bm lut c-codes c-bm rm amtv a-bm 0 nr ts))))))
-                 (_ (res/Err (s/DwErrTypeError "Q5 amount column must be ChunkF64")))))
-              (_ (res/Err (s/DwErrTypeError "Q5 country column must be ChunkStrDict")))))
-           (_ (res/Err (s/DwErrTypeError "Q5 url column must be ChunkStrDict"))))))
+                 (_ (ea-err-ty "Q5 amount column must be ChunkF64"))))
+              (_ (ea-err-ty "Q5 country column must be ChunkStrDict"))))
+           (_ (ea-err-ty "Q5 url column must be ChunkStrDict")))))
       ((fx>= si ns) (res/Ok (vec gdict tc ts)))
       (t
        (let ((chs1 (c/dwstripe-chunks (pvec-ref stripes si))))
          (q5-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) url-col ctry-col amt-col pfx cap
                           prev-ud prev-lut prev-cd prev-rm gmap gdict sel tc ts)))))
 
-  ;; Execute Q5 dict-prefix filter + dict group-by returning Result((global-dict, counts, sums)).
-  (def dw-exec-q5-dict-prefix-group ((tbl c/DwTable) (url-col i64) (ctry-col i64) (amt-col i64)
-                                     (pfx str) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
+  ;; Private worker for Q5 dict-prefix group-by (avoids __fx cloning of public multi-i64 API).
+  (def- q5-impl ((tbl c/DwTable) (url-col i64) (ctry-col i64) (amt-col i64)
+                (pfx str) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
     (if (or (fx<= cap 0) (fx> cap 4096))
-      (res/Err (s/DwErrInvalidArg "Q5 DirectArray cap must be in 1..4096"))
+      (ea-err-arg "Q5 DirectArray cap must be in 1..4096")
       (let ((stripes (c/dwtable-stripes tbl)))
         (q5-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 url-col ctry-col amt-col pfx cap
                          nil nil nil nil (make-map) (pvec-empty)
                          (i32-vec-make 2049 0) (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
+
+  ;; Execute Q5 dict-prefix filter + dict group-by returning Result((global-dict, counts, sums)).
+  (def dw-exec-q5-dict-prefix-group ((tbl c/DwTable) (url-col i64) (ctry-col i64) (amt-col i64)
+                                     (pfx str) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
+    (q5-impl tbl url-col ctry-col amt-col pfx cap))
 
   ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
   (def- q9-zone-in-range ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
@@ -571,15 +630,15 @@
                           (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride max-r cap
                                            sel1 tcp1 tsn1)))
                        ((not (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap 0 nr))
-                        (res/Err (s/DwErrInvalidArg "Q9 region/category key out of DirectArray range")))
+                        (ea-err-arg "Q9 region/category key out of DirectArray range"))
                        (t
                         (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride max-r cap
                                          sel (q9-chunk-cpack uv u-bm rv r-bm cv c-bm mbm thresh stride 0 nr tcp)
                                          (q9-chunk-snn uv u-bm rv r-bm cv c-bm mv mbm thresh stride 0 nr tsn)))))
-                    (_ (res/Err (s/DwErrTypeError "Q9 metric column must be ChunkF64")))))
-                 (_ (res/Err (s/DwErrTypeError "Q9 category column must be ChunkI32")))))
-              (_ (res/Err (s/DwErrTypeError "Q9 region column must be ChunkI32")))))
-           (_ (res/Err (s/DwErrTypeError "Q9 unsorted column must be ChunkI64"))))))
+                    (_ (ea-err-ty "Q9 metric column must be ChunkF64"))))
+                 (_ (ea-err-ty "Q9 category column must be ChunkI32"))))
+              (_ (ea-err-ty "Q9 region column must be ChunkI32"))))
+           (_ (ea-err-ty "Q9 unsorted column must be ChunkI64")))))
       ((fx>= si ns)
        (let ((up (q9-unpack-counts tcp 0 cap (i64-vec-make cap 0) (i64-vec-make cap 0))))
          (res/Ok (vec (car up) (cdr up) tsn))))
@@ -591,16 +650,22 @@
                        (q9-zone-in-range (pvec-ref zms c-c) 0 (fx- stride 1)))))
          (q9-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) ir u-c r-c c-c m-c thresh stride max-r cap sel tcp tsn)))))
 
-  ;; Execute Q9 unsorted + nullable multi-key group-by returning Result((count_all, count_nonnull, sum_nonnull)).
-  (def dw-exec-q9-multi-nullable-group ((tbl c/DwTable) (u-c i64) (r-c i64) (c-c i64) (m-c i64)
-                                        (thresh i64) (cat-stride i64) (cap i64))
-                                        -> (res/Result (tuple i64-vec i64-vec f64-vec) s/DwErr)
+  ;; Private worker for Q9 multi-key nullable group-by (avoids __fx cloning of public multi-i64 API).
+  (def- q9-impl ((tbl c/DwTable) (u-c i64) (r-c i64) (c-c i64) (m-c i64)
+                (thresh i64) (cat-stride i64) (cap i64))
+                -> (res/Result (tuple i64-vec i64-vec f64-vec) s/DwErr)
     (if (or (fx<= cat-stride 0) (fx<= cap 0) (fx> cap 4096) (fx>= (c/dwtable-total-rows tbl) 268435455))
-      (res/Err (s/DwErrInvalidArg "Q9 invalid cat-stride, cap, or row count"))
+      (ea-err-arg "Q9 invalid cat-stride, cap, or row count")
       (let ((stripes (c/dwtable-stripes tbl))
             (max-r (fx/ (fx- cap 1) cat-stride)))
         (q9-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 nil u-c r-c c-c m-c thresh cat-stride max-r cap
                          (i32-vec-make 2049 0) (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
+
+  ;; Execute Q9 unsorted + nullable multi-key group-by returning Result((count_all, count_nonnull, sum_nonnull)).
+  (def dw-exec-q9-multi-nullable-group ((tbl c/DwTable) (u-c i64) (r-c i64) (c-c i64) (m-c i64)
+                                        (thresh i64) (cat-stride i64) (cap i64))
+                                        -> (res/Result (tuple i64-vec i64-vec f64-vec) s/DwErr)
+    (q9-impl tbl u-c r-c c-c m-c thresh cat-stride cap))
 
   ;; Inline suffix byte-check for bytes [pi..plen) after the first 7 bytes already matched pfx7!
   (def- q10-tail-eq ((bs str) (base i64) (pfx str) (pi i64) (plen i64)) -> bool
@@ -643,13 +708,13 @@
                         (pfx str) (plen i64) (p7-target i64) (p7-mask i64)
                         (i i64) (n i64) (cnt i64) (sn s/SafeNeumaier)) -> (pair i64 s/SafeNeumaier)
     (cond
-      ((fx>= i n) (cons cnt sn))
+      ((fx>= i n) (ea-pair cnt sn pfx))
       ((and (c/dw-valid-get s-bm i)
             (fx= (fxand (i64-vec-ref pfx7v i) p7-mask) p7-target)
             (let ((s0 (i64-vec-ref offs i))
                   (s1 (i64-vec-ref offs (fx+ i 1))))
               (and (fx<= plen (fx- s1 s0)) (if (fx<= plen 7) t (q10-tail-eq bs s0 pfx 7 plen)))))
-       (let ((sn2 (if (c/dw-valid-get a-bm i) (s/dw-sn-add sn (f64-vec-ref amtv i)) sn)))
+       (let ((sn2 (if (c/dw-valid-get a-bm i) (s/dw-sn-add-ni sn (f64-vec-ref amtv i) pfx) sn)))
          (q10-chunk-loop offs bs pfx7v s-bm amtv a-bm pfx plen p7-target p7-mask (fx+ i 1) n
                          (fx+ cnt 1) sn2)))
       (t
@@ -670,26 +735,23 @@
           ((c/ChunkStrView offs bs pfx7v sbm)
            (match acol
              ((c/ChunkF64 amtv abm)
-              (if (and (null sbm) (null abm))
-                (let* ((tail7 (if (and (fx> plen 7) (fx<= plen 14)) (bytes-u56-at pfx (fx- plen 7)) -1))
-                       (fast (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m tail7 0 nr 0 0.0 0.0))
-                       (cc (vec-ref fast 0))
-                       (fs (vec-ref fast 1))
-                       (fk (vec-ref fast 2)))
-                  (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0))
+              (let ((fast (if (and (null sbm) (null abm))
+                            (let* ((tail7 (if (and (fx> plen 7) (fx<= plen 14)) (bytes-u56-at pfx (fx- plen 7)) -1))
+                                   (f0 (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m tail7 0 nr 0 0.0 0.0))
+                                   (fs (vec-ref f0 1)) (fk (vec-ref f0 2)))
+                              (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0)) f0 nil))
+                            nil)))
+                (if (not (null fast))
+                  (let ((cc (vec-ref fast 0)))
                     (q10-chunks-loop chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m
                                      (fx+ cnt cc)
-                                     (if (fx> cc 0) (s/dw-sn-merge sn (s/make-safeneumaier fs fk 0 0 nil cc)) sn))
-                    (let* ((pr (q10-chunk-loop offs bs pfx7v sbm amtv abm pfx plen p7-t p7-m 0 nr 0 (s/dw-sn-zero)))
-                           (cc2 (car pr)))
-                      (q10-chunks-loop chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m
-                                       (fx+ cnt cc2) (if (fx> cc2 0) (s/dw-sn-merge sn (cdr pr)) sn)))))
-                (let* ((pr (q10-chunk-loop offs bs pfx7v sbm amtv abm pfx plen p7-t p7-m 0 nr 0 (s/dw-sn-zero)))
-                       (cc (car pr)))
-                  (q10-chunks-loop chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m
-                                   (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge sn (cdr pr)) sn)))))
-             (_ (res/Err (s/DwErrTypeError "Q10 amount column must be ChunkF64")))))
-          (_ (res/Err (s/DwErrTypeError "Q10 string column must be ChunkStrView")))))))
+                                     (if (fx> cc 0) (s/dw-sn-merge-ni sn (s/make-safeneumaier (vec-ref fast 1) (vec-ref fast 2) 0 0 nil cc) pfx) sn)))
+                  (let* ((pr (q10-chunk-loop offs bs pfx7v sbm amtv abm pfx plen p7-t p7-m 0 nr 0 (s/dw-sn-zero)))
+                         (cc (car pr)))
+                    (q10-chunks-loop chs (fx+ ci 1) nc str-c amt-c pfx plen p7-t p7-m
+                                     (fx+ cnt cc) (if (fx> cc 0) (s/dw-sn-merge-ni sn (cdr pr) pfx) sn))))))
+             (_ (ea-err-ty "Q10 amount column must be ChunkF64"))))
+          (_ (ea-err-ty "Q10 string column must be ChunkStrView"))))))
 
   ;; Execute Q10 across stripes [si..ns).
   (def- q10-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (str-c i64) (amt-c i64)
@@ -697,16 +759,14 @@
                           (cnt i64) (sn s/SafeNeumaier)) -> (res/Result (pair i64 f64) s/DwErr)
     (if (fx>= si ns)
       (let ((fv (s/dw-sn-finalize sn)))
-        (res/Ok (cons cnt (if (null fv) 0.0 fv))))
+        (res/Ok (ea-pair cnt (if (null fv) 0.0 fv) pfx)))
       (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
         (match (q10-chunks-loop chs 0 (pvec-len chs) str-c amt-c pfx plen p7-t p7-m cnt sn)
           ((res/Err e) (res/Err e))
           ((res/Ok pr) (q10-stripes-loop stripes (fx+ si 1) ns str-c amt-c pfx plen p7-t p7-m (car pr) (cdr pr)))))))
 
-  ;; Execute Q10 non-dict DwStrView literal prefix filter + agg returning Result((count . sum_amount)).
-  ;; Builds u56 prefix mask cleanly without 61-bit shift wraparound!
-  (def dw-exec-q10-str-view-prefix ((tbl c/DwTable) (str-c i64) (amt-c i64) (pfx str))
-                                   -> (res/Result (pair i64 f64) s/DwErr)
+  ;; Private worker for Q10 string-view prefix agg (avoids __fx cloning of public multi-i64 API).
+  (def- q10-impl ((tbl c/DwTable) (str-c i64) (amt-c i64) (pfx str)) -> (res/Result (pair i64 f64) s/DwErr)
     (let* ((plen (len pfx))
            (k (if (fx< plen 7) plen 7))
            (shift (fx* (fx- 7 k) 8))
@@ -715,6 +775,11 @@
            (target (fxand (s/dw-str-prefix7 pfx) mask))
            (stripes (c/dwtable-stripes tbl)))
       (q10-stripes-loop stripes 0 (pvec-len stripes) str-c amt-c pfx plen target mask 0 (s/dw-sn-zero))))
+
+  ;; Execute Q10 non-dict DwStrView literal prefix filter + agg returning Result((count . sum_amount)).
+  (def dw-exec-q10-str-view-prefix ((tbl c/DwTable) (str-c i64) (amt-c i64) (pfx str))
+                                   -> (res/Result (pair i64 f64) s/DwErr)
+    (q10-impl tbl str-c amt-c pfx))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Nursery-Budgeted Single-Slab Multi-Pass RadixHash + Sort-Merge Fallback (Q3)
@@ -805,40 +870,40 @@
   ;; Insert all PartChunks [ci..nc) into one flat hash table (strictly self-tail, O(1) Wasm32 stack).
   (def- ht-insert-all-lp ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
                           (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64) (max-load i64)
-                          (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                          (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
                           -> (tuple i64-vec f64-vec u8-vec bool)
     (cond
       ((fx>= i n)
        (if (fx>= ci nc)
-         (vec keys sums used t)
+         (ea-tup4 keys sums used t tnm)
          (let* ((pc (pvec-ref pcs ci)) (cks (partchunk-keys pc)) (cvs (partchunk-vals pc)))
            (ht-insert-all-lp tbl seed shift pcs (fx+ ci 1) nc cks cvs 0 (i64-vec-len cks)
-                             mask max-load keys cnts sums used n-used))))
+                             mask max-load keys cnts sums used n-used tnm))))
       (t
        (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i))
               (h (s/dw-query-hash-i64 tbl seed k))
               (slot (ht-find-slot keys used k (fxand (fxshr h shift) mask) mask 0 16)))
          (cond
-           ((fx< slot 0) (vec keys sums used nil))
+           ((fx< slot 0) (ea-tup4 keys sums used nil tnm))
            ((fx= (u8-vec-ref used slot) 0)
             (if (fx>= n-used max-load)
-              (vec keys sums used nil)
+              (ea-tup4 keys sums used nil tnm)
               (ht-insert-all-lp tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load
                                 (i64-vec-set keys slot k) (i64-vec-set cnts slot 1)
-                                (f64-vec-set sums slot v) (u8-vec-set used slot 1) (fx+ n-used 1))))
+                                (f64-vec-set sums slot v) (u8-vec-set used slot 1) (fx+ n-used 1) tnm)))
            (t
             (ht-insert-all-lp tbl seed shift pcs ci nc ks vs (fx+ i 1) n mask max-load keys
                               (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1))
                               (f64-vec-set sums slot (f64+ (f64-vec-ref sums slot) v))
-                              used n-used)))))))
+                              used n-used tnm)))))))
 
   ;; Entry wrapper inserting all PartChunks [ci..nc) into one flat hash table (O(1) Wasm32 stack).
   (def- ht-insert-all ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (ci i64) (nc i64)
                        (mask i64) (max-load i64)
-                       (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                       (keys !i64-vec) (cnts !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
                        -> (tuple i64-vec f64-vec u8-vec bool)
     (ht-insert-all-lp tbl seed shift pcs ci nc (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
-                      mask max-load keys cnts sums used n-used))
+                      mask max-load keys cnts sums used n-used tnm))
 
   ;; Extract occupied (key, sum) entries from flat hash table into list of (key . sum) pairs.
   (def- ht-drain-loop ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64)
@@ -925,7 +990,7 @@
         (max-child-rows parts (fx+ p 1) f-fan (if (fx> r mx) r mx)))))
 
   ;; Aggregate one leaf partition via flat hash table using shifted disjoint hash bits!
-  (def- agg-leaf-part ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (max-slots i64) (salt-try i64))
+  (def- agg-leaf-part ((tbl i64-vec) (seed i64) (shift i64) (pcs (pvec PartChunk)) (max-slots i64) (salt-try i64) (tnm str))
                       -> (list (pair i64 f64))
     (if (fx>= salt-try 4)
       (sort-merge-agg-part pcs)
@@ -936,23 +1001,23 @@
              ((cs !i64-vec) (i64-vec-make slots 0))
              ((ss !f64-vec) (s/dw-make-f64-vec-mut slots 0.0))
              ((us !u8-vec) (u8-vec-make slots 0))
-             (r (ht-insert-all tbl (fxxor seed (fx* salt-try 2654435761)) shift pcs 0 (pvec-len pcs) mask max-load ks cs ss us 0)))
+             (r (ht-insert-all tbl (fxxor seed (fx* salt-try 2654435761)) shift pcs 0 (pvec-len pcs) mask max-load ks cs ss us 0 tnm)))
         (if (vec-ref r 3)
           (ht-drain-loop (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) 0 slots nil)
-          (agg-leaf-part tbl seed 0 pcs max-slots (fx+ salt-try 1))))))
+          (agg-leaf-part tbl seed 0 pcs max-slots (fx+ salt-try 1) tnm)))))
 
   ;; Recursive nursery-budgeted radix-partition + aggregate with hard budget guard, max_size_passes = 8 & 0.75 progress check.
   (def- agg-radix-part ((tbl i64-vec) (seed i64) (pcs (pvec PartChunk)) (budget i64)
-                        (pass i64) (shift i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                        (pass i64) (shift i64) (acc (list (pair i64 f64))) (tnm str)) -> (list (pair i64 f64))
     (let* ((tot (part-total-rows pcs 0 (pvec-len pcs) 0))
            (max-slots (nursery-max-slots budget))
            (max-load (fx/ (fx* max-slots 7) 10)))
       (cond
         ((fx= tot 0) acc)
         ((fx< budget 8320) (append (sort-merge-agg-part pcs) acc))
-        ((fx<= tot max-load) (append (agg-leaf-part tbl seed shift pcs max-slots 0) acc))
+        ((fx<= tot max-load) (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc))
         ((or (fx>= pass 8) (fx>= shift 40))
-         (append (agg-leaf-part tbl seed shift pcs max-slots 0) acc))
+         (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc))
         (t
          (let* ((sp (nursery-scatter-params budget))
                 (f-fan (car sp))
@@ -962,16 +1027,16 @@
                                                f-fan buf-rows (make-empty-parts f-fan (pvec-empty))))
                 (mx-child (max-child-rows children 0 f-fan 0)))
            (if (fx> (fx* mx-child 4) (fx* tot 3))
-             (append (agg-leaf-part tbl seed shift pcs max-slots 0) acc)
-             (agg-children-loop tbl seed children 0 f-fan budget (fx+ pass 1) (fx+ shift bits) acc)))))))
+             (append (agg-leaf-part tbl seed shift pcs max-slots 0 tnm) acc)
+             (agg-children-loop tbl seed children 0 f-fan budget (fx+ pass 1) (fx+ shift bits) acc tnm)))))))
 
   ;; Iterate child partitions [p..f-fan) recursively.
   (def- agg-children-loop ((tbl i64-vec) (seed i64) (children (pvec (pvec PartChunk))) (p i64) (f-fan i64)
-                           (budget i64) (pass i64) (shift i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                           (budget i64) (pass i64) (shift i64) (acc (list (pair i64 f64))) (tnm str)) -> (list (pair i64 f64))
     (if (fx>= p f-fan)
       acc
       (agg-children-loop tbl seed children (fx+ p 1) f-fan budget pass shift
-                         (agg-radix-part tbl seed (pvec-ref children p) budget pass shift acc))))
+                         (agg-radix-part tbl seed (pvec-ref children p) budget pass shift acc tnm) tnm)))
 
   ;; Unboxed Top-K comparator: true when (ka, va) strictly beats (kb, vb) under (sum DESC, key ASC).
   (def- topn-better-p ((ka i64) (va f64) (kb i64) (vb f64)) -> bool
@@ -1163,59 +1228,59 @@
   ;; Single-pass direct flat HT self-tail-recursive loop across all PartChunks [ci..nc) (inlines probe 0 & 1; O(1) stack).
   (def- q3-ht-loop ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (max-load i64)
                     (ks i64-vec) (vs f64-vec) (i i64) (n i64) (mask i64)
-                    (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                    (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
                     -> (tuple i64-vec f64-vec u8-vec bool)
     (if (fx>= i n)
       (if (fx>= ci nc)
-        (vec keys sums used t)
+        (ea-tup4 keys sums used t tnm)
         (let* ((pc (pvec-ref pcs ci)) (cks (partchunk-keys pc)) (cvs (partchunk-vals pc)))
-          (q3-ht-loop seed pcs (fx+ ci 1) nc max-load cks cvs 0 (i64-vec-len cks) mask keys sums used n-used)))
+          (q3-ht-loop seed pcs (fx+ ci 1) nc max-load cks cvs 0 (i64-vec-len cks) mask keys sums used n-used tnm)))
       (let* ((k (i64-vec-ref ks i))
              (s0 (fxand (s/dw-fast-hash-i64 seed k) mask))
              (u0 (u8-vec-ref used s0)))
         (cond
           ((and (fx= u0 1) (fx= (i64-vec-ref keys s0) k))
            (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
-                       (f64-vec-set sums s0 (f64+ (f64-vec-ref sums s0) (f64-vec-ref vs i))) used n-used))
+                       (f64-vec-set sums s0 (f64+ (f64-vec-ref sums s0) (f64-vec-ref vs i))) used n-used tnm))
           ((fx= u0 0)
            (if (fx>= n-used max-load)
-             (vec keys sums used nil)
+             (ea-tup4 keys sums used nil tnm)
              (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
                          (i64-vec-set keys s0 k) (f64-vec-set sums s0 (f64-vec-ref vs i))
-                         (u8-vec-set used s0 1) (fx+ n-used 1))))
+                         (u8-vec-set used s0 1) (fx+ n-used 1) tnm)))
           (t
            (let* ((sp1 (fxand (fx+ s0 1) mask))
                   (u1 (u8-vec-ref used sp1)))
              (cond
                ((and (fx= u1 1) (fx= (i64-vec-ref keys sp1) k))
                 (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
-                            (f64-vec-set sums sp1 (f64+ (f64-vec-ref sums sp1) (f64-vec-ref vs i))) used n-used))
+                            (f64-vec-set sums sp1 (f64+ (f64-vec-ref sums sp1) (f64-vec-ref vs i))) used n-used tnm))
                ((fx= u1 0)
                 (if (fx>= n-used max-load)
-                  (vec keys sums used nil)
+                  (ea-tup4 keys sums used nil tnm)
                   (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
                               (i64-vec-set keys sp1 k) (f64-vec-set sums sp1 (f64-vec-ref vs i))
-                              (u8-vec-set used sp1 1) (fx+ n-used 1))))
+                              (u8-vec-set used sp1 1) (fx+ n-used 1) tnm)))
                (t
                 (let ((sl (ht-find-slot keys used k (fxand (fx+ sp1 1) mask) mask 2 (fx+ mask 1))))
                   (cond
-                    ((fx< sl 0) (vec keys sums used nil))
+                    ((fx< sl 0) (ea-tup4 keys sums used nil tnm))
                     ((fx= (u8-vec-ref used sl) 0)
                      (if (fx>= n-used max-load)
-                       (vec keys sums used nil)
+                       (ea-tup4 keys sums used nil tnm)
                        (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask
                                    (i64-vec-set keys sl k) (f64-vec-set sums sl (f64-vec-ref vs i))
-                                   (u8-vec-set used sl 1) (fx+ n-used 1))))
+                                   (u8-vec-set used sl 1) (fx+ n-used 1) tnm)))
                     (t
                      (q3-ht-loop seed pcs ci nc max-load ks vs (fx+ i 1) n mask keys
                                  (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))
-                                 used n-used))))))))))))
+                                 used n-used tnm))))))))))))
 
   ;; Single-pass direct flat HT chunk driver across PartChunks [ci..nc) (strictly self-tail, O(1) Wasm32 stack).
   (def- q3-ht-chunks ((seed i64) (pcs (pvec PartChunk)) (ci i64) (nc i64) (mask i64) (max-load i64)
-                      (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64))
+                      (keys !i64-vec) (sums !f64-vec) (used !u8-vec) (n-used i64) (tnm str))
                       -> (tuple i64-vec f64-vec u8-vec bool)
-    (q3-ht-loop seed pcs ci nc max-load (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 mask keys sums used n-used))
+    (q3-ht-loop seed pcs ci nc max-load (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 mask keys sums used n-used tnm))
 
   ;; Choose direct flat HT power-of-2 slot count <= 131072 fitting within budget (24 B/slot), else 0.
   (def- q3-direct-slots ((tot i64) (budget i64) (cur i64)) -> i64
@@ -1291,27 +1356,32 @@
 
   ;; Compute global integer zone-map bounds [mn, mx] across stripes [si..ns); returns (vec mn mx ok pos-only).
   (def- q3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)
-                         (has bool) (mn i64) (mx i64) (pos bool)) -> (tuple i64 i64 bool bool)
+                         (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
     (if (fx>= si ns)
-      (vec mn mx (and has (<= (- mx mn) 131071)) pos)
+      (ea-tup4 mn mx (and has (<= (- mx mn) 131071)) pos tnm)
       (let* ((st (pvec-ref stripes si))
              (zms (c/dwstripe-zones st)))
         (match (pvec-ref zms key-c)
           ((c/IntZone zmn zmx znn znl _)
            (if (or (fx> znl 0) (fx<= znn 0))
-             (vec 0 0 nil nil)
+             (ea-tup4 0 0 nil nil tnm)
              (match (pvec-ref zms amt-c)
                ((c/FltZone amn _ _ anl anan flags)
                 (if (fx> anl 0)
-                  (vec 0 0 nil nil)
+                  (ea-tup4 0 0 nil nil tnm)
                   (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn))
                         (mx2 (if (or (not has) (> zmx mx)) zmx mx))
                         (pos2 (and pos (fx= anan 0) (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0) (f64> amn 0.0))))
                     (if (> (- mx2 mn2) 131071)
-                      (vec 0 0 nil nil)
-                      (q3-dense-bounds stripes (fx+ si 1) ns key-c amt-c t mn2 mx2 pos2)))))
-               (_ (vec 0 0 nil nil)))))
-          (_ (vec 0 0 nil nil))))))
+                      (ea-tup4 0 0 nil nil tnm)
+                      (q3-dense-bounds stripes (fx+ si 1) ns key-c amt-c t mn2 mx2 pos2 tnm)))))
+               (_ (ea-tup4 0 0 nil nil tnm)))))
+          (_ (ea-tup4 0 0 nil nil tnm))))))
+
+  ;; Exported Q3 zone-map dense bounds helper (shared by exec_par).
+  (def dw-q3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)
+                           (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
+    (q3-dense-bounds stripes (fx+ si 0) (fx+ ns 0) (fx+ key-c 0) (fx+ amt-c 0) has mn mx pos tnm))
 
   ;; Positive-only PerfectHashAggregate tight inner loop for base-k == 0 (returns !f64-vec, 0 mutual recursion!).
   (def- q3-dense-row0-pos ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
@@ -1345,7 +1415,7 @@
        (let ((nchs (c/dwstripe-chunks (pvec-ref stripes si))))
          (q3-dense-stripes-pos stripes (fx+ si 1) ns nchs 0 (pvec-len nchs) key-c amt-c base-k sums)))))
 
-  ;; Compact context for Q3 PerfectHashAggregate inner loop (8 params in GPRs, zero hashing, zero spills!).
+  ;; Compact context for Q3 PerfectHashAggregate inner loop (keeps cold chunk-advance out of inner row loop!).
   (struct Q3DenseCtx
     (stripes (pvec c/DwStripe))
     (si i64)
@@ -1354,7 +1424,8 @@
     (ci i64)
     (nc i64)
     (key-c i64)
-    (amt-c i64))
+    (amt-c i64)
+    (tnm str))
 
   ;; Self-tail leaf finding next chunk (si, chs, ci, nc) across stripes for Q3 PerfectHashAggregate (O(1) stack).
   (def- q3-next-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
@@ -1365,21 +1436,31 @@
       (t (let ((nchs (c/dwstripe-chunks (pvec-ref stripes si))))
            (q3-next-chunk stripes (fx+ si 1) ns nchs 0 (pvec-len nchs))))))
 
+  ;; Cold non-acyclic chunk-advance helper for Q3 PerfectHashAggregate (runs once per 2,048 rows; keeps row loops ~1.5 KB!).
+  (def- q3-advance-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                          (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                          (kc i64) (ac i64) (tnm str)) -> (? (tuple Q3DenseCtx i64-vec f64-vec i64))
+    (if (fx< (len tnm) 0)
+      (q3-advance-chunk stripes si ns chs ci nc kc ac tnm)
+      (let ((nx (q3-next-chunk stripes si ns chs ci nc)))
+        (if (null nx)
+          nil
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (nks (match (pvec-ref cols kc) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                 (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
+            (vec (make-q3densectx stripes si1 ns chs1 ci1 nc1 kc ac tnm) nks nvs (c/dwchunk-rows ch)))))))
+
   ;; PerfectHashAggregate tight inner loop (base-k == 0, self-tail across all chunks & stripes -> O(1) Wasm32 stack!).
   (def- q3-dense-row0 ((ctx Q3DenseCtx) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                       (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= i n)
-      (let ((nx (q3-next-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                               (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx))))
+      (let ((nx (q3-advance-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
+                                  (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
+                                  (q3densectx-key-c ctx) (q3densectx-amt-c ctx) (q3densectx-tnm ctx))))
         (if (null nx)
-          (cons sums seen)
-          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
-                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-                 (kc (q3densectx-key-c ctx)) (ac (q3densectx-amt-c ctx))
-                 (nks (match (pvec-ref cols kc) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                 (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
-            (q3-dense-row0 (make-q3densectx (q3densectx-stripes ctx) si1 (q3densectx-ns ctx) chs1 ci1 nc1 kc ac)
-                           nks nvs 0 (c/dwchunk-rows ch) sums seen))))
+          (ea-pair sums seen (q3densectx-tnm ctx))
+          (q3-dense-row0 (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))
       (let* ((idx (i64-vec-ref ks i))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
              ((u1 !u8-vec) (u8-vec-set seen idx 1)))
@@ -1389,17 +1470,12 @@
   (def- q3-dense-row ((ctx Q3DenseCtx) (base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                      (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= i n)
-      (let ((nx (q3-next-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                               (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx))))
+      (let ((nx (q3-advance-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
+                                  (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
+                                  (q3densectx-key-c ctx) (q3densectx-amt-c ctx) (q3densectx-tnm ctx))))
         (if (null nx)
-          (cons sums seen)
-          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
-                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-                 (kc (q3densectx-key-c ctx)) (ac (q3densectx-amt-c ctx))
-                 (nks (match (pvec-ref cols kc) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                 (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
-            (q3-dense-row (make-q3densectx (q3densectx-stripes ctx) si1 (q3densectx-ns ctx) chs1 ci1 nc1 kc ac)
-                          base-k nks nvs 0 (c/dwchunk-rows ch) sums seen))))
+          (ea-pair sums seen (q3densectx-tnm ctx))
+          (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))
       (let* ((idx (fx- (i64-vec-ref ks i) base-k))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
              ((u1 !u8-vec) (u8-vec-set seen idx 1)))
@@ -1408,33 +1484,26 @@
   ;; One-shot stripe entry for PerfectHashAggregate (0 mutual recursion -> O(1) Wasm32 stack!).
   (def- q3-dense-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
                           (key-c i64) (amt-c i64) (base-k i64)
-                          (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (let ((nx (q3-next-chunk stripes si ns (pvec-empty) 0 0)))
-      (if (null nx)
-        (cons sums seen)
-        (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
-               (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-               (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-               (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-               (ctx (make-q3densectx stripes si1 ns chs1 ci1 nc1 key-c amt-c)))
-          (if (fx= base-k 0)
-            (q3-dense-row0 ctx ks vs 0 (c/dwchunk-rows ch) sums seen)
-            (q3-dense-row ctx base-k ks vs 0 (c/dwchunk-rows ch) sums seen))))))
+                          (sums !f64-vec) (seen !u8-vec) (tnm str)) -> (pair f64-vec u8-vec)
+    (let ((nx (q3-advance-chunk stripes si ns (pvec-empty) 0 0 key-c amt-c tnm)))
+      (cond
+        ((null nx) (ea-pair sums seen tnm))
+        ((fx= base-k 0)
+         (q3-dense-row0 (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen))
+        (t
+         (q3-dense-row (vec-ref nx 0) base-k (vec-ref nx 1) (vec-ref nx 2) 0 (vec-ref nx 3) sums seen)))))
 
   ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
-  ;; 3-tier adaptive executor:
-  ;;   1. PerfectHashAggregate (L2-resident dense array) when stripe zone maps prove span <= 131072 & budget >= 1 MiB
-  ;;   2. Single-pass flat open-addressed HT + O(N) Top-K for arbitrary sparse 64-bit keys when budget >= 1 MiB
-  ;;   3. Multi-pass nursery-budgeted RadixHash + skew sort-merge under GC64K or overflow!
-  (def dw-exec-radix-group-topn ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
-                                 (key-c i64) (amt-c i64) (k i64)) -> (list (pair i64 f64))
+  (def- q3-radix-topn-impl ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                            (key-c i64) (amt-c i64) (k i64)) -> (list (pair i64 f64))
     (let* ((stripes (c/dwtable-stripes tbl))
            (ns (pvec-len stripes))
+           (tnm (s/dwschema-name (c/dwtable-schema tbl)))
            (seed (s/dwexecconfig-hash-seed cfg))
            (nbudget (s/dwexecconfig-nursery-budget cfg))
            (mbudget (s/dwexecconfig-max-mem-bytes cfg))
            (bnds (if (and (fx> ns 0) (fx>= nbudget 1048576) (fx>= mbudget 4194304))
-                   (q3-dense-bounds stripes 0 ns key-c amt-c nil 0 0 t)
+                   (q3-dense-bounds stripes 0 (fx+ ns 0) key-c amt-c nil 0 0 t tnm)
                    (vec 0 0 nil nil))))
       (cond
         ((and (vec-ref bnds 2) (vec-ref bnds 3))
@@ -1449,7 +1518,7 @@
          (let* ((mn (vec-ref bnds 0))
                 (span (fx+ (fx- (vec-ref bnds 1) mn) 1))
                 (pr (q3-dense-stripes stripes 0 ns key-c amt-c mn
-                                      (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))))
+                                      (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0) tnm)))
            (dw-dense-topn-i64-f64 (car pr) (cdr pr) mn 0 span k)))
         (t
          (let* ((pcs (table-to-partchunks stripes 0 ns key-c amt-c (pvec-empty)))
@@ -1459,11 +1528,16 @@
                     (mask (fx- slots 1))
                     (max-load (fx/ (fx* slots 7) 10))
                     (r (q3-ht-chunks seed pcs 0 (pvec-len pcs) mask max-load
-                                     (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0)))
+                                     (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0 tnm)))
                (if (vec-ref r 3)
                  (dw-ht-topn-i64-f64 (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) slots k)
-                 (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil) k)))
-             (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil) k)))))))
+                 (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil tnm) k)))
+             (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed pcs nbudget 0 0 nil tnm) k)))))))
+
+  ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
+  (def dw-exec-radix-group-topn ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                                 (key-c i64) (amt-c i64) (k i64)) -> (list (pair i64 f64))
+    (q3-radix-topn-impl sbbf-tbl cfg tbl key-c amt-c k))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. General Row-Major Sort & General Multi-Key 3VL/Bag HashAgg
