@@ -131,11 +131,23 @@
       (res/Ok v)
       (res/Err "fft: numerical overflow")))
 
-  ;; Computes forward 1D DFT using a precomputed FftPlan matching the length of cv (single plan validation, tail-called).
+  ;; Computes forward 1D DFT using a precomputed FftPlan matching cv (pow2 skips redundant upfront finiteness scan; caught by DC bin).
   (def fft-with-plan ((cv fp/ComplexVec) (plan fp/FftPlan)) -> (res/Result fp/ComplexVec str)
-    (match (fp/complex-vec-validate cv)
+    (match (fp/complex-vec-validate-dims cv)
       ((res/Err msg) (res/Err msg))
-      ((res/Ok _n) (fc/fft-exec-fwd-checked (fp/complexvec-re cv) (fp/complexvec-im cv) plan))))
+      ((res/Ok n)
+        (let ((re (fp/complexvec-re cv))
+              (im (fp/complexvec-im cv)))
+          (cond
+            ((and (eq (fp/fftplan-kind plan) 'pow2) (fx= n (fp/fftplan-n plan)) (fx> n 65536))
+             (match (fc/fft-exec-fwd-checked re im plan)
+               ((res/Ok out) (res/Ok out))
+               ((res/Err msg)
+                (if (and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im))
+                  (res/Err msg) (res/Err "fft: input contains non-finite values")))))
+            ((and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im))
+             (fc/fft-exec-fwd-checked re im plan))
+            (t (res/Err "fft: input contains non-finite values")))))))
 
   ;; Cold overflow-safe inverse complex FFT: scales by 1/n before the forward butterflies to avoid intermediate overflow.
   (def- ifft-prescaled ((re f64-vec) (im f64-vec) (plan fp/FftPlan) (n i64)) -> (res/Result fp/ComplexVec str)
@@ -533,30 +545,26 @@
   (def- make-idx-vec ((i i64) (n i64) (acc (list i64))) -> (vec i64)
     (if (fx>= i n) (apply vec (reverse acc)) (make-idx-vec (fx+ i 1) n (cons i acc))))
 
-  ;; Scatters parallel Pass-2 (rows x 64) column tiles into flat row-major (rows x cols) buffers.
-  (def- merge-col-tiles ((tiles (vec (pair f64-vec f64-vec))) (idx i64) (nt i64)
-                         (rows i64) (cols i64) (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= idx nt)
-      (cons ore oim)
-      (let ((tl (vec-ref tiles idx)) (c0 (fx* idx 64)))
-        (merge-col-tiles tiles (fx+ idx 1) nt rows cols
-          (fc/scatter-flat-tile (car tl) ore 0 rows cols c0 64)
-          (fc/scatter-flat-tile (cdr tl) oim 0 rows cols c0 64)))))
+  ;; Copies contiguous parallel Pass-1 (64 x cols) row bands into flat row-major (rows x cols) buffers.
+  (def- merge-row-bands ((bands (vec (pair f64-vec f64-vec))) (idx i64) (nb i64)
+                         (bsize i64) (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx nb) (cons ore oim)
+      (let ((bd (vec-ref bands idx)) (off (fx* idx bsize)))
+        (merge-row-bands bands (fx+ idx 1) nb bsize
+          (fp/copy-f64-into (car bd) 0 ore off 0 bsize) (fp/copy-f64-into (cdr bd) 0 oim off 0 bsize)))))
 
-  ;; Executes parallel T=64 block-tiled 2D FFT (rows, cols >= 128, power-of-two) bit-identical to fft2-bt-two-pass.
+  ;; Executes parallel Columns-First T=64 block-tiled 2D FFT (rows, cols >= 128, power-of-two) bit-identical to fft2-bt-two-pass.
   (def- fft2-bt-par ((re f64-vec) (im f64-vec) (twr (pair f64-vec f64-vec)) (twc (pair f64-vec f64-vec))
                      (rows i64) (cols i64)) -> (pair f64-vec f64-vec)
-    (let* ((nb1 (fxshr rows 6)) (nb2 (fxshr cols 6))
-           (bands (pmap-vec
-                    (lambda ((b i64)) -> (pair f64-vec f64-vec)
-                      (fc/fft2-bt-p1-band re im (car twc) (cdr twc) rows cols b))
+    (let* ((nb1 (fxshr cols 6)) (nb2 (fxshr rows 6))
+           (tiles (pmap-vec (lambda ((t0 i64)) -> (pair f64-vec f64-vec)
+                              (fc/fft2-bt-p1-band re im (car twr) (cdr twr) rows cols t0))
                     (make-idx-vec 0 nb1 nil)))
-           (tiles (pmap-vec
-                    (lambda ((t0 i64)) -> (pair f64-vec f64-vec)
-                      (fc/fft2-bt-p2-tile bands (car twr) (cdr twr) rows cols t0))
+           (bands (pmap-vec (lambda ((b i64)) -> (pair f64-vec f64-vec)
+                              (fc/fft2-bt-p2-tile tiles (car twc) (cdr twc) rows cols b))
                     (make-idx-vec 0 nb2 nil)))
            (tot (fx* rows cols)))
-      (merge-col-tiles tiles 0 nb2 rows cols (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
+      (merge-row-bands bands 0 nb2 (fx* 64 cols) (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
 
   ;; Executes 2D forward FFT for power-of-two rows and cols via T=64 block-tiled fused-R2 or flat Stockham (bit-identical par-p).
   (def- fft2-pow2-fwd ((re f64-vec) (im f64-vec) (rows i64) (cols i64) (par-p bool)) -> fp/ComplexMatrix
@@ -645,21 +653,33 @@
                 (fft2-arb-cols-loop (car mid) (cdr mid) pcols 0 rows cols zr
                   (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))))))))))
 
-  ;; Computes 2D forward DFT of a ComplexMatrix (single-core).
-  (def fft2 ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
-    (match (fp/complex-matrix-validate cm)
+  ;; Validates and runs 2D forward DFT; for pow2 matrices, skips redundant input finiteness scan (caught by DC bin).
+  (def- fft2-entry ((cm fp/ComplexMatrix) (par-p bool)) -> (res/Result fp/ComplexMatrix str)
+    (match (fp/complex-matrix-validate-dims cm)
       ((res/Err msg) (res/Err msg))
       ((res/Ok _tot)
-       (fft2-exec-fwd (fp/complexmatrix-re cm) (fp/complexmatrix-im cm)
-         (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) nil))))
+        (let ((rows (fp/complexmatrix-rows cm))
+              (cols (fp/complexmatrix-cols cm))
+              (re (fp/complexmatrix-re cm))
+              (im (fp/complexmatrix-im cm)))
+          (cond
+            ((and (fp/is-pow2-p rows) (fp/is-pow2-p cols))
+             (match (check-cmat-finite (fft2-pow2-fwd re im rows cols par-p))
+               ((res/Ok out) (res/Ok out))
+               ((res/Err msg)
+                (if (and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im))
+                  (res/Err msg) (res/Err "fft: matrix contains non-finite values")))))
+            ((and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im))
+             (fft2-exec-fwd re im rows cols par-p))
+            (t (res/Err "fft: matrix contains non-finite values")))))))
+
+  ;; Computes 2D forward DFT of a ComplexMatrix (single-core).
+  (def fft2 ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str) (fft2-entry cm nil))
 
   ;; Executes 2D inverse DFT with cold prescaled fallback (1/tot before butterflies) to avoid intermediate overflow.
   (def- ifft2-exec-checked ((cm fp/ComplexMatrix) (tot i64) (par-p bool)) -> (res/Result fp/ComplexMatrix str)
-    (let* ((rows (fp/complexmatrix-rows cm))
-           (cols (fp/complexmatrix-cols cm))
-           (re (fp/complexmatrix-re cm))
-           (im (fp/complexmatrix-im cm))
-           (inv-n (f64/ 1.0 (f64 tot))))
+    (let* ((rows (fp/complexmatrix-rows cm)) (cols (fp/complexmatrix-cols cm))
+           (re (fp/complexmatrix-re cm)) (im (fp/complexmatrix-im cm)) (inv-n (f64/ 1.0 (f64 tot))))
       (match (fft2-exec-fwd re (f64-vec-scale im -1.0) rows cols par-p)
         ((res/Ok fwd)
          (res/Ok (fp/make-complexmatrix rows cols
@@ -670,28 +690,18 @@
            ((res/Err msg) (res/Err msg))
            ((res/Ok fwd2)
             (res/Ok (fp/make-complexmatrix rows cols
-                      (fp/complexmatrix-re fwd2)
-                      (f64-vec-scale (fp/complexmatrix-im fwd2) -1.0)))))))))
+                      (fp/complexmatrix-re fwd2) (f64-vec-scale (fp/complexmatrix-im fwd2) -1.0)))))))))
 
   ;; Computes 2D inverse DFT (1/(rows*cols) normalized) of a ComplexMatrix (single-core).
   (def ifft2 ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
-    (match (fp/complex-matrix-validate cm)
-      ((res/Err msg) (res/Err msg))
-      ((res/Ok tot) (ifft2-exec-checked cm tot nil))))
+    (match (fp/complex-matrix-validate cm) ((res/Err msg) (res/Err msg)) ((res/Ok tot) (ifft2-exec-checked cm tot nil))))
 
   ;; Computes 2D forward DFT with pmap-vec multicore parallelism for large power-of-two matrices.
-  (def fft2-par ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
-    (match (fp/complex-matrix-validate cm)
-      ((res/Err msg) (res/Err msg))
-      ((res/Ok _tot)
-       (fft2-exec-fwd (fp/complexmatrix-re cm) (fp/complexmatrix-im cm)
-         (fp/complexmatrix-rows cm) (fp/complexmatrix-cols cm) t))))
+  (def fft2-par ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str) (fft2-entry cm t))
 
   ;; Computes 2D inverse DFT with pmap-vec multicore parallelism for large power-of-two matrices.
   (def ifft2-par ((cm fp/ComplexMatrix)) -> (res/Result fp/ComplexMatrix str)
-    (match (fp/complex-matrix-validate cm)
-      ((res/Err msg) (res/Err msg))
-      ((res/Ok tot) (ifft2-exec-checked cm tot t))))
+    (match (fp/complex-matrix-validate cm) ((res/Err msg) (res/Err msg)) ((res/Ok tot) (ifft2-exec-checked cm tot t))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fast 1D Linear / Circular Convolution and Cross-Correlation

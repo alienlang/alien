@@ -164,32 +164,113 @@
         ((fx<= nc 0) nil)
         (t (cols-in-range-mask? ai lo hi (fx- nc 1))))))
 
-  ;; Versioned 18-row run scanner proving ap[i+1..i+18] advance by +5 per row within bounded nr18 (multiple of 6).
-  (def- scan-d5-18 ((ap &i32-vec) (i i64) (nr18 i64) (k i64)) -> i64
-    (cond
-      ((fx>= i nr18) i)
-      ((and (fx= (i32-vec-ref ap (fx+ i 18)) (fx+ k 90))
-            (fx= (i32-vec-ref ap (fx+ i 1)) (fx+ k 5)) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k 10))
-            (fx= (i32-vec-ref ap (fx+ i 3)) (fx+ k 15)) (fx= (i32-vec-ref ap (fx+ i 4)) (fx+ k 20))
-            (fx= (i32-vec-ref ap (fx+ i 5)) (fx+ k 25)) (fx= (i32-vec-ref ap (fx+ i 6)) (fx+ k 30))
-            (fx= (i32-vec-ref ap (fx+ i 7)) (fx+ k 35)) (fx= (i32-vec-ref ap (fx+ i 8)) (fx+ k 40))
-            (fx= (i32-vec-ref ap (fx+ i 9)) (fx+ k 45)) (fx= (i32-vec-ref ap (fx+ i 10)) (fx+ k 50))
-            (fx= (i32-vec-ref ap (fx+ i 11)) (fx+ k 55)) (fx= (i32-vec-ref ap (fx+ i 12)) (fx+ k 60))
-            (fx= (i32-vec-ref ap (fx+ i 13)) (fx+ k 65)) (fx= (i32-vec-ref ap (fx+ i 14)) (fx+ k 70))
-            (fx= (i32-vec-ref ap (fx+ i 15)) (fx+ k 75)) (fx= (i32-vec-ref ap (fx+ i 16)) (fx+ k 80))
-            (fx= (i32-vec-ref ap (fx+ i 17)) (fx+ k 85)))
-       (scan-d5-18 ap (fx+ i 18) nr18 (fx+ k 90)))
-      (t i)))
+  ;; 16-wide AVX-512 / 8-wide AVX2 overflow-proof i32 step-1 OR-accumulator (constant 1 -> full 512-bit %zmm):
+  ;; tmp[i] |= b ^ ((a & 0x3fffffff) + 1) (zero i32 overflow for any signed 32-bit a, b; deferred reduction).
+  (def- ai-or-diff1 ((tmp !i32-vec) (ai &i32-vec) (k0 i64) (k5 i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) tmp
+      (let ((a (i32-vec-ref ai (fx+ k0 i)))
+            (b (i32-vec-ref ai (fx+ k5 i))))
+        (ai-or-diff1 (i32-vec-set tmp i (fxor (i32-vec-ref tmp i) (fxxor b (fx+ (fxand a 1073741823) 1))))
+                     ai k0 k5 (fx+ i 1) n))))
 
-  ;; Versioned 6-row tail scanner extending a degree-5 run by multiples of 6.
-  (def- scan-d5-6 ((ap &i32-vec) (i i64) (nr6 i64) (k i64)) -> i64
-    (if (and (fx< i nr6)
-             (fx= (i32-vec-ref ap (fx+ i 6)) (fx+ k 30))
-             (fx= (i32-vec-ref ap (fx+ i 1)) (fx+ k 5)) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k 10))
-             (fx= (i32-vec-ref ap (fx+ i 3)) (fx+ k 15)) (fx= (i32-vec-ref ap (fx+ i 4)) (fx+ k 20))
-             (fx= (i32-vec-ref ap (fx+ i 5)) (fx+ k 25)))
-      (scan-d5-6 ap (fx+ i 6) nr6 (fx+ k 30))
-      i))
+  ;; 16-wide AVX-512 / 8-wide AVX2 overflow-proof i32 step-5 OR-accumulator (constant 5 -> full 512-bit %zmm):
+  ;; tmp[i] |= b ^ ((a & 0x3fffffff) + 5); sound because callers enforce nc, kmax < 2^30 (sparse-max-dim/nnz <= 2^25).
+  (def- ap-or-diff5 ((tmp !i32-vec) (ap &i32-vec) (k0 i64) (k1 i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) tmp
+      (let ((a (i32-vec-ref ap (fx+ k0 i)))
+            (b (i32-vec-ref ap (fx+ k1 i))))
+        (ap-or-diff5 (i32-vec-set tmp i (fxor (i32-vec-ref tmp i) (fxxor b (fx+ (fxand a 1073741823) 5))))
+                     ap k0 k1 (fx+ i 1) n))))
+
+  ;; 16-wide AVX-512 / 8-wide AVX2 bitwise-OR reduction over L1-resident tmp[0..n) (called once per <= 1024-row chunk).
+  (def- i32-or-all ((tmp &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (i32-or-all tmp (fx+ i 1) n (fxor acc (i32-vec-ref tmp i)))))
+
+  ;; Accumulates ai[k + 5] ^ ((ai[k] & 0x3fffffff) + 1) into L1-resident 4 KiB tmp across 1024-lane chunks.
+  (def- ai-acc-chunks ((tmp !i32-vec) (ai &i32-vec) (k0 i64) (rem i64)) -> !i32-vec
+    (if (fx<= rem 0) tmp
+      (let ((cnt (if (fx> rem 1024) 1024 rem)))
+        (ai-acc-chunks (ai-or-diff1 tmp ai k0 (fx+ k0 5) 0 cnt) ai (fx+ k0 cnt) (fx- rem cnt)))))
+
+  ;; 8-wide AVX-512 / 4-wide AVX2 Mode-A zero-store sum of (ad[k5 + i] - ad[k0 + i])^2 over i in [0, n8).
+  (def- ad-const5-loop ((ad &f64-vec) (k0 i64) (k5 i64) (i i64) (n8 i64)
+                        (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> f64
+    (if (fx>= i n8)
+      (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7)))
+      (let* ((d0 (f64- (f64-vec-ref ad (fx+ k5 i)) (f64-vec-ref ad (fx+ k0 i))))
+             (d1 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 1))) (f64-vec-ref ad (fx+ k0 (fx+ i 1)))))
+             (d2 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 2))) (f64-vec-ref ad (fx+ k0 (fx+ i 2)))))
+             (d3 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 3))) (f64-vec-ref ad (fx+ k0 (fx+ i 3)))))
+             (d4 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 4))) (f64-vec-ref ad (fx+ k0 (fx+ i 4)))))
+             (d5 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 5))) (f64-vec-ref ad (fx+ k0 (fx+ i 5)))))
+             (d6 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 6))) (f64-vec-ref ad (fx+ k0 (fx+ i 6)))))
+             (d7 (f64- (f64-vec-ref ad (fx+ k5 (fx+ i 7))) (f64-vec-ref ad (fx+ k0 (fx+ i 7))))))
+        (ad-const5-loop ad k0 k5 (fx+ i 8) n8
+          (f64+ a0 (f64* d0 d0)) (f64+ a1 (f64* d1 d1))
+          (f64+ a2 (f64* d2 d2)) (f64+ a3 (f64* d3 d3))
+          (f64+ a4 (f64* d4 d4)) (f64+ a5 (f64* d5 d5))
+          (f64+ a6 (f64* d6 d6)) (f64+ a7 (f64* d7 d7))))))
+
+  ;; Accumulates the 0..7 scalar tail squared differences of ad[k5 + i] - ad[k0 + i] into acc.
+  (def- ad-const5-tail ((ad &f64-vec) (k0 i64) (k5 i64) (i i64) (cnt i64) (acc f64)) -> f64
+    (if (fx>= i cnt) acc
+      (let ((d (f64- (f64-vec-ref ad (fx+ k5 i)) (f64-vec-ref ad (fx+ k0 i)))))
+        (ad-const5-tail ad k0 k5 (fx+ i 1) cnt (f64+ acc (f64* d d))))))
+
+  ;; Zero-store deferred squared-difference accumulator over ad[k0..k0+cnt) vs ad[k0+5..k0+5+cnt).
+  (def- ad-const5-acc ((ad &f64-vec) (k0 i64) (cnt i64) (acc f64)) -> f64
+    (let* ((n8 (fxand cnt -8))
+           (k5 (fx+ k0 5))
+           (s0 (ad-const5-loop ad k0 k5 0 n8 acc 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+      (ad-const5-tail ad k0 k5 n8 cnt s0)))
+
+  ;; Exponential gallop hint finding the largest power-of-two step s >= 16 with i+s <= lim and ap[i+s], ap[i+s-1]
+  ;; matching k0 + 5*s and k0 + 5*(s-1) (rejects alternating degree-4/6 overshoot in O(1)).
+  (def- gallop-d5 ((ap &i32-vec) (i i64) (lim i64) (k0 i64) (s i64)) -> i64
+    (let ((ns (fxshl s 1)))
+      (if (and (fx<= (fx+ i ns) lim)
+               (fx= (i32-vec-ref ap (fx+ i ns)) (fx+ k0 (fx* 5 ns)))
+               (fx= (i32-vec-ref ap (fx+ i (fx- ns 1))) (fx+ k0 (fx* 5 (fx- ns 1)))))
+        (gallop-d5 ap i lim k0 ns)
+        s)))
+
+  ;; Binary search hint in [lo, hi) for the largest candidate end e with ap[e], ap[e-1] matching k0 + 5*(e - i).
+  (def- bsearch-d5 ((ap &i32-vec) (i i64) (k0 i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= (fx+ lo 1) hi) lo
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (d (fx- mid i)))
+        (if (and (fx= (i32-vec-ref ap mid) (fx+ k0 (fx* 5 d)))
+                 (fx= (i32-vec-ref ap (fx- mid 1)) (fx+ k0 (fx* 5 (fx- d 1)))))
+          (bsearch-d5 ap i k0 mid hi)
+          (bsearch-d5 ap i k0 lo mid)))))
+
+  ;; True when |v| is strictly inside (1e-50, 1e90), guaranteeing (a - v)^2 never underflows to 0.0 for any a != v
+  ;; and preventing signed-zero (+0.0 vs -0.0) aliasing.
+  (defmacro f64-safe-nz? (v)
+    `(let* ((v# ,v) (n# (f64- 0.0 v#)) (a# (if (f64> v# n#) v# n#)))
+       (and (f64> a# 1.0e-50) (f64< a# 1.0e90))))
+
+  ;; Zero-spill 8-wide AVX-512 / 4-wide AVX2 5-point 2D-grid constant-coeff stencil kernel (c2 == c1+1, c3 == c1+2;
+  ;; only 3 offsets d0, d1, d4 -> zero inner-loop GPR spills; y FIRST -> __pwf!; bit-exact with d5-row and scipy csr_matvec).
+  (def- stencil5-grid ((y !f64-vec) (x &f64-vec)
+                       (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64)
+                       (d0 i64) (d1 i64) (d4 i64) (i i64) (e i64)) -> !f64-vec
+    (if (fx>= i e) y
+      (let ((m (fx+ i d1)))
+        (stencil5-grid
+          (f64-vec-set y i
+            (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* v0 (f64-vec-ref x (fx+ i d0))))
+                                    (f64* v1 (f64-vec-ref x m)))
+                              (f64* v2 (f64-vec-ref x (fx+ m 1))))
+                        (f64* v3 (f64-vec-ref x (fx+ m 2))))
+                  (f64* v4 (f64-vec-ref x (fx+ i d4)))))
+          x v0 v1 v2 v3 v4 d0 d1 d4 (fx+ i 1) e))))
+
+  ;; Inline column-range check for a single row of 0..5 entries (zero allocations, zero OOB panic on forged matrices).
+  (def- row-cols-ok? ((ai &i32-vec) (k i64) (end i64) (nc i64)) -> bool
+    (if (fx>= k end) t
+      (let ((c (i32-vec-ref ai k)))
+        (if (and (fx>= c 0) (fx< c nc)) (row-cols-ok? ai (fx+ k 1) end nc) nil))))
 
   ;; Versioned 8-row run scanner proving ap[i+1..i+8] advance by +4 per row within bounded nr8.
   (def- scan-d4-8 ((ap &i32-vec) (i i64) (nr8 i64) (k i64)) -> i64
@@ -203,24 +284,16 @@
        (scan-d4-8 ap (fx+ i 8) nr8 (fx+ k 32)))
       (t i)))
 
-  ;; 6-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-5 runs [i, end6) (y FIRST -> __pwf!;
-  ;; batches 30 parallel gathers before y stores with <= 12 live XMMs -> 0 spills, exact divisor of 198-row interior runs!).
-  (def- leaf-run5-u6 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec) (i i64) (end6 i64) (kadj i64)) -> !f64-vec
-    (if (fx>= i end6) y
-      (let* ((k (fx+ kadj (fx* 5 i)))
-             (s0 (d5-row ad ai x k))
-             (s1 (d5-row ad ai x (fx+ k 5)))
-             (s2 (d5-row ad ai x (fx+ k 10)))
-             (s3 (d5-row ad ai x (fx+ k 15)))
-             (s4 (d5-row ad ai x (fx+ k 20)))
-             (s5 (d5-row ad ai x (fx+ k 25))))
-        (leaf-run5-u6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y i s0)
-                                                                                      (fx+ i 1) s1)
-                                                                         (fx+ i 2) s2)
-                                                            (fx+ i 3) s3)
-                                               (fx+ i 4) s4)
-                                  (fx+ i 5) s5)
-                      ai ad x (fx+ i 6) end6 kadj))))
+  ;; Single-latch counted-BCE + hoisted-PWF leaf for verified non-stencil degree-5 runs [i, end) (y FIRST -> __pwf!).
+  (def- leaf-run5-u1 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec) (i i64) (end i64) (kadj i64)) -> !f64-vec
+    (if (fx>= i end) y
+      (leaf-run5-u1 (f64-vec-set y i (d5-row ad ai x (fx+ kadj (fx* 5 i)))) ai ad x (fx+ i 1) end kadj)))
+
+  ;; Verifies ap[i..e] advances strictly by +5 per row (used only on non-stencil degree-5 chunks before leaf-run5-u1).
+  (def- ap-step5-ok? ((ap &i32-vec) (i i64) (e i64) (k i64)) -> bool
+    (if (fx>= i e) t
+      (let ((k1 (fx+ k 5)))
+        (if (fx= (i32-vec-ref ap (fx+ i 1)) k1) (ap-step5-ok? ap (fx+ i 1) e k1) nil))))
 
   ;; 2-row unrolled single-latch counted-BCE + hoisted-PWF leaf for verified degree-4 runs [i, end2) (y FIRST -> __pwf!).
   (def- leaf-run4-u2 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec) (i i64) (end2 i64) (kadj i64)) -> !f64-vec
@@ -279,35 +352,90 @@
          (,tr (row-dot-tree ,ai ,ad ,x k# ,k1 0.0 0.0))
          (t (row-dot-gen ,ai ,ad ,x k# ,k1 0.0)))))
 
-  ;; End of the verified degree-5 run starting at row i (a multiple of 6 rows past i; i when none) within bounded lim.
-  (def- run5-end ((ap &i32-vec) (i i64) (lim i64) (k0 i64)) -> i64
-    (let* ((e0 (if (fx<= (fx+ i 18) lim) (scan-d5-18 ap i (fx- lim 17) k0) i))
-           (ke0 (fx+ k0 (fx* 5 (fx- e0 i)))))
-      (if (and (fx<= (fx+ e0 6) lim) (fx= (i32-vec-ref ap (fx+ e0 1)) (fx+ ke0 5)))
-        (scan-d5-6 ap e0 (fx- lim 5) ke0)
-        e0)))
+  ;; Candidate end of a degree-5 run starting at i: tries cached run-length hint in O(1) first (2 loads, 0 bsearch on
+  ;; regular grids), else gallops + binary-searches ap[e] == k0 + 5*(e - i) (every step is proven via SIMD ap-acc-chunks).
+  (def- run5-hint-end ((ap &i32-vec) (i i64) (lim i64) (k0 i64) (hint i64)) -> i64
+    (if (and (fx>= hint 16) (fx<= (fx+ i hint) lim)
+             (fx= (i32-vec-ref ap (fx+ i hint)) (fx+ k0 (fx* 5 hint)))
+             (or (fx= (fx+ i hint) lim)
+                 (not (fx= (i32-vec-ref ap (fx+ (fx+ i hint) 1)) (fx+ k0 (fx+ (fx* 5 hint) 5))))))
+      (fx+ i hint)
+      (let* ((s (gallop-d5 ap i lim k0 16))
+             (hi0 (fx+ i (fxshl s 1)))
+             (hi (if (fx<= hi0 lim) hi0 (fx+ lim 1))))
+        (bsearch-d5 ap i k0 (fx+ i s) hi))))
 
-  ;; Fused monotonicity-validating CSR row driver over rows [i, nr) writing y[i - off]: proves indptr monotonicity
-  ;; ap[i] <= ... <= ap[nr] == kmax inline with zero separate indptr-monotone pass (caller validated ai[k0..kmax) in [0, nc)).
-  (def- drv ((y !f64-vec) (ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec)
-            (i i64) (nr i64) (k0 i64) (kmax i64) (off i64) (tr bool)) -> !f64-vec
+  ;; Zero-trust 5-point stencil chunk step (m <= 1024 rows): checks O(1) bounds + chunk-endpoint match + exact per-chunk
+  ;; ad period-5 proof (zero-store Mode-A %zmm) BEFORE writing y; on stencil hit, accumulates ap (+5) and ai (+1) SIMD
+  ;; proofs into tmp (reduced once at i == nr) and runs stencil5-grid; on variable-coeff / Robin-BC chunks, runs verified
+  ;; leaf-run5-u1 in O(m) with zero re-gallop and zero global retry.
+  (def- drv-run5 ((y !f64-vec) (tmp !i32-vec) (ap &i32-vec) (ai i32-vec) (ad &f64-vec) (x &f64-vec)
+                  (i i64) (lim i64) (nr i64) (k0 i64) (kmax i64) (off i64) (nc i64) (hint i64) (tr bool)) -> !f64-vec
+    (let* ((e2 (run5-hint-end ap i lim k0 hint))
+           (m (fx- e2 i))
+           (mm1 (fx- m 1))
+           (cnt (fx* 5 mm1))
+           (c0 (i32-vec-ref ai k0)) (c1 (i32-vec-ref ai (fx+ k0 1))) (c2 (i32-vec-ref ai (fx+ k0 2)))
+           (c3 (i32-vec-ref ai (fx+ k0 3))) (c4 (i32-vec-ref ai (fx+ k0 4)))
+           (v0 (f64-vec-ref ad k0)) (v1 (f64-vec-ref ad (fx+ k0 1))) (v2 (f64-vec-ref ad (fx+ k0 2)))
+           (v3 (f64-vec-ref ad (fx+ k0 3))) (v4 (f64-vec-ref ad (fx+ k0 4)))
+           (ok0 (and (fx>= m 16) (fx<= m 1024)
+                     (fx= c2 (fx+ c1 1)) (fx= c3 (fx+ c1 2))
+                     (fx>= c0 0) (fx>= c1 0) (fx>= c4 0)
+                     (fx< (fx+ c0 mm1) nc) (fx< (fx+ c3 mm1) nc) (fx< (fx+ c4 mm1) nc)
+                     (fx= (i32-vec-ref ai (fx+ k0 5)) (fx+ c0 1))
+                     (fx= (i32-vec-ref ai (fx+ k0 cnt)) (fx+ c0 mm1))
+                     (fx= (i32-vec-ref ai (fx+ (fx+ k0 cnt) 4)) (fx+ c4 mm1))
+                     (f64= (f64-vec-ref ad (fx+ k0 5)) v0)
+                     (f64-safe-nz? v0) (f64-safe-nz? v1) (f64-safe-nz? v2) (f64-safe-nz? v3) (f64-safe-nz? v4)))
+           (ok (and ok0 (f64= (ad-const5-acc ad k0 cnt 0.0) 0.0)))
+           (k2 (fx+ k0 (fx* 5 m)))
+           (iy0 (fx- i off))
+           (iy1 (fx- e2 off))
+           (ok-var (and (not ok) (fx>= m 16) (ap-step5-ok? ap i e2 k0) (cols-in-range? ai k0 k2 nc))))
+      (if (or ok ok-var (row-cols-ok? ai k0 (fx+ k0 5) nc))
+        (let* (((t1 !i32-vec) (if ok (ai-acc-chunks (ap-or-diff5 tmp ap i (fx+ i 1) 0 m) ai k0 cnt) tmp))
+               ((y1 !f64-vec) (cond
+                                (ok (stencil5-grid y x v0 v1 v2 v3 v4 (fx- c0 iy0) (fx- c1 iy0) (fx- c4 iy0) iy0 iy1))
+                                (ok-var (leaf-run5-u1 y ai ad x iy0 iy1 (fx- k0 (fx* 5 iy0))))
+                                (t (f64-vec-set y iy0 (d5-row ad ai x k0))))))
+          (drv y1 t1 ap ai ad x (if (or ok ok-var) e2 (fx+ i 1)) nr
+               (if (or ok ok-var) k2 (fx+ k0 5)) kmax off nc
+               (if (or ok ok-var) m (fx- -2 e2)) tr))
+        (spmv-err-vec (fx- nr off)))))
+
+  ;; Fused monotonicity- and column-bounds-validating CSR row driver over rows [i, nr) writing y[i - off] (zero seal
+  ;; trust): hint == -1 disables speculation for exact fallback; hint < -1 encodes skip bound -(hint + 2) for O(n)
+  ;; non-stencil handling; hint >= 0 caches verified chunk length (<= 1024), with tmp reduced once at i == nr.
+  (def- drv ((y !f64-vec) (tmp !i32-vec) (ap &i32-vec) (ai i32-vec) (ad &f64-vec) (x &f64-vec)
+            (i i64) (nr i64) (k0 i64) (kmax i64) (off i64) (nc i64) (hint i64) (tr bool)) -> !f64-vec
     (if (fx>= i nr)
-      (if (fx= k0 kmax) y (spmv-err-vec (fx- nr off)))
+      (if (and (fx= k0 kmax) (or (fx= hint -1) (fx= (i32-or-all tmp 0 1024 0) 0)))
+        y
+        (spmv-err-vec (fx- nr off)))
       (let ((k1 (i32-vec-ref ap (fx+ i 1))))
         (if (or (fx< k1 k0) (fx> k1 kmax))
           (spmv-err-vec (fx- nr off))
           (let ((d (fx- k1 k0)))
             (cond
               ((fx= d 5)
-               (let* ((rem (fx- kmax k0))
-                      (q5 (if (fx< rem 262144) (fxshr (fx* rem 52429) 18) (fx/ rem 5)))
-                      (m (fx+ i q5))
-                      (lim (if (fx< m nr) m nr))
-                      (e2 (run5-end ap i lim k0)))
-                 (if (fx> e2 i)
-                   (drv (leaf-run5-u6 y ai ad x (fx- i off) (fx- e2 off) (fx- k0 (fx* 5 (fx- i off))))
-                        ap ai ad x e2 nr (fx+ k0 (fx* 5 (fx- e2 i))) kmax off tr)
-                   (drv (f64-vec-set y (fx- i off) (d5-row ad ai x k0)) ap ai ad x (fx+ i 1) nr k1 kmax off tr))))
+               (if (or (fx= hint -1) (and (fx< hint -1) (fx< i (fx- -2 hint))))
+                 (if (row-cols-ok? ai k0 k1 nc)
+                   (drv (f64-vec-set y (fx- i off) (d5-row ad ai x k0)) tmp ap ai ad x (fx+ i 1) nr k1 kmax off nc hint tr)
+                   (spmv-err-vec (fx- nr off)))
+                 (let* ((nhint (if (fx< hint 0) 0 hint))
+                        (rem (fx- kmax k0))
+                        (q5 (if (fx< rem 262144) (fxshr (fx* rem 52429) 18) (fx/ rem 5)))
+                        (m (fx+ i (if (fx< q5 1024) q5 1024)))
+                        (lim (if (fx< m nr) m nr)))
+                   (cond
+                     ((and (fx<= (fx+ i 16) lim) (fx< nc 1073741824) (fx< kmax 1073741824)
+                           (fx= (i32-vec-ref ap (fx+ i 16)) (fx+ k0 80))
+                           (fx= (i32-vec-ref ap (fx+ i 15)) (fx+ k0 75)))
+                      (drv-run5 y tmp ap ai ad x i lim nr k0 kmax off nc nhint tr))
+                     ((row-cols-ok? ai k0 k1 nc)
+                      (drv (f64-vec-set y (fx- i off) (d5-row ad ai x k0)) tmp ap ai ad x (fx+ i 1) nr k1 kmax off nc nhint tr))
+                     (t (spmv-err-vec (fx- nr off)))))))
               ((fx= d 4)
                (let* ((m (fx+ i (fxshr (fx- kmax k0) 2)))
                       (lim (if (fx< m nr) m nr))
@@ -318,16 +446,29 @@
                            i)))
                  (cond
                    ((fx> e i)
-                    (drv (leaf-run4-u2 y ai ad x (fx- i off) (fx- e off) (fx- k0 (fxshl (fx- i off) 2)))
-                         ap ai ad x e nr (fx+ k0 (fxshl (fx- e i) 2)) kmax off tr))
+                    (let ((ke (fx+ k0 (fxshl (fx- e i) 2))))
+                      (if (cols-in-range? ai k0 ke nc)
+                        (drv (leaf-run4-u2 y ai ad x (fx- i off) (fx- e off) (fx- k0 (fxshl (fx- i off) 2)))
+                             tmp ap ai ad x e nr ke kmax off nc hint tr)
+                        (spmv-err-vec (fx- nr off)))))
                    ((and (fx<= (fx+ i 2) lim) (fx= (i32-vec-ref ap (fx+ i 2)) (fx+ k0 8)))
-                    (let ((iy (fx- i off)))
-                      (drv (f64-vec-set (f64-vec-set y iy (d4-row ad ai x k0)) (fx+ iy 1) (d4-row ad ai x k1))
-                           ap ai ad x (fx+ i 2) nr (fx+ k0 8) kmax off tr)))
+                    (if (row-cols-ok? ai k0 (fx+ k0 8) nc)
+                      (let ((iy (fx- i off)))
+                        (drv (f64-vec-set (f64-vec-set y iy (d4-row ad ai x k0)) (fx+ iy 1) (d4-row ad ai x k1))
+                             tmp ap ai ad x (fx+ i 2) nr (fx+ k0 8) kmax off nc hint tr))
+                      (spmv-err-vec (fx- nr off))))
                    (t
-                    (drv (f64-vec-set y (fx- i off) (d4-row ad ai x k0)) ap ai ad x (fx+ i 1) nr k1 kmax off tr)))))
-              (t (drv (f64-vec-set y (fx- i off) (row-other ai ad x k0 k1 d tr))
-                      ap ai ad x (fx+ i 1) nr k1 kmax off tr))))))))
+                    (if (row-cols-ok? ai k0 k1 nc)
+                      (drv (f64-vec-set y (fx- i off) (d4-row ad ai x k0)) tmp ap ai ad x (fx+ i 1) nr k1 kmax off nc hint tr)
+                      (spmv-err-vec (fx- nr off)))))))
+              ((fx<= d 64)
+               (if (row-cols-ok? ai k0 k1 nc)
+                 (drv (f64-vec-set y (fx- i off) (row-other ai ad x k0 k1 d tr)) tmp ap ai ad x (fx+ i 1) nr k1 kmax off nc hint tr)
+                 (spmv-err-vec (fx- nr off))))
+              (t
+               (if (cols-in-range? ai k0 k1 nc)
+                 (drv (f64-vec-set y (fx- i off) (row-other ai ad x k0 k1 d tr)) tmp ap ai ad x (fx+ i 1) nr k1 kmax off nc hint tr)
+                 (spmv-err-vec (fx- nr off))))))))))
 
   ;; Binary search for the first row r in [lo, hi] with ap[r] >= target (nnz-balanced strip boundary).
   (def- ap-lb ((ap i32-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -341,7 +482,7 @@
   (def- copy-strip! ((dst !f64-vec) (off i64) (src &f64-vec) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) dst (copy-strip! (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx+ k 1) cnt)))
 
-  ;; Executes one nnz-balanced parallel strip [r0, r1) with fused per-strip indptr monotonicity, 1-pass AVX2 column bounds, and finiteness.
+  ;; Executes one nnz-balanced parallel strip [r0, r1) with per-chunk SIMD verification (zero global retry).
   (def- par-strip-work ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec)
                         (r0 i64) (r1 i64) (nnz i64) (nc i64) (tr bool)) -> f64-vec
     (let ((cnt (fx- r1 r0))
@@ -349,8 +490,11 @@
       (if (fx<= cnt 0)
         (if (and (fx>= k0 0) (fx<= k0 nnz)) (f64-vec-make 0 0.0) (f64-vec-make 1 0.0))
         (let ((k1 (i32-vec-ref ap r1)))
-          (if (and (fx>= k0 0) (fx<= k0 k1) (fx<= k1 nnz) (cols-in-range? ai k0 k1 nc))
-            (let ((part (drv (f64-vec-make cnt 0.0) ap ai ad x r0 r1 k0 k1 r0 tr)))
+          (if (and (fx>= k0 0) (fx<= k0 k1) (fx<= k1 nnz))
+            (let* ((part0 (drv (f64-vec-make cnt 0.0) (i32-vec-make 1024 0) ap ai ad x r0 r1 k0 k1 r0 nc 0 tr))
+                   (part (if (fx= (f64-vec-len part0) cnt)
+                           part0
+                           (drv (f64-vec-make cnt 0.0) (i32-vec-make 1 0) ap ai ad x r0 r1 k0 k1 r0 nc -1 tr))))
               (if (and (fx= (f64-vec-len part) cnt) (sc/vec-finite-p part)) part (f64-vec-make 0 0.0)))
             (f64-vec-make 0 0.0))))))
 
@@ -392,9 +536,8 @@
           (copy-strip! y6 s7 p7 0 (fx- nr s7)))
         (spmv-err-vec nr))))
 
-  ;; Fast generic CSR SpMV for nr >= 64 into reusable unique y: validates header in O(1), checks columns in [0, nc)
-  ;; via 1-pass AVX2 bitmask + sum, and fuses indptr monotonicity inside drv (zero seal trust for safety);
-  ;; csr-sealed-p selects >5-entry row-dot-tree summation parity only.
+  ;; Fast generic CSR SpMV for nr >= 64 into reusable unique y: validates header in O(1), fuses indptr monotonicity
+  ;; and column bounds inside drv (zero seal trust), and dispatches verified constant-coeff 5-point stencil chunks.
   (def- fast-spmv-into ((a sc/CsrMatrix) (x &f64-vec) (y !f64-vec)) -> !f64-vec
     (let ((nr (sc/csrmatrix-nrows a)))
       (if (and (fx= (f64-vec-len y) nr) (spmv-hdr-ok? a x))
@@ -403,11 +546,12 @@
                (ai (sc/csrmatrix-indices a))
                (ad (sc/csrmatrix-data a))
                (nnz (f64-vec-len ad))
-               (tr (sc/csr-sealed-p a)))
-          (if (cols-in-range? ai 0 nnz nc)
-            (let (((y1 !f64-vec) (drv y ap ai ad x 0 nr 0 nnz 0 tr)))
-              (if (and (fx= (f64-vec-len y1) nr) (sc/vec-finite-p y1)) y1 (spmv-err-vec nr)))
-            (spmv-err-vec nr)))
+               (tr (sc/csr-sealed-p a))
+               ((y0 !f64-vec) (drv y (i32-vec-make 1024 0) ap ai ad x 0 nr 0 nnz 0 nc 0 tr))
+               ((y1 !f64-vec) (if (fx= (f64-vec-len y0) nr)
+                                y0
+                                (drv (f64-vec-make nr 0.0) (i32-vec-make 1 0) ap ai ad x 0 nr 0 nnz 0 nc -1 tr))))
+          (if (and (fx= (f64-vec-len y1) nr) (sc/vec-finite-p y1)) y1 (spmv-err-vec nr)))
         (sc/csr-spmv-into a x y))))
 
   ;; 8-strip pmap-vec generic CSR SpMV into reusable unique y, bit-identical to fast-spmv-into.
