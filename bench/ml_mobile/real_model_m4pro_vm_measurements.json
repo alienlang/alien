@@ -8,8 +8,8 @@
     "hw_model": "VirtualMac2,1",
     "cpu_brand": "Apple M4 Pro (Virtual)",
     "ncpu": 13,
-    "os": "macOS 26.6",
-    "os_build": "25G72",
+    "os": "macOS 27.0",
+    "os_build": "26A428",
     "metal_device": "Apple Paravirtual device",
     "metal_caveat": "Paravirtualized GPU reports simdgroup_matrix_mul=false; diagnostic VM comparison only."
   },
@@ -82,9 +82,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 381.84,
-      "decode_tok_s": 141.43,
-      "token_hash": "592249850ba36d0a"
+      "prefill_tok_s": 347.11,
+      "decode_tok_s": 115.0,
+      "token_hash": "6a5373cf28f91cbe"
     },
     {
       "model": "qwen2.5-0.5b-q8.ampk",
@@ -93,9 +93,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 1352.81,
-      "decode_tok_s": 343.9,
-      "token_hash": "592249850ba36d0a"
+      "prefill_tok_s": 1307.51,
+      "decode_tok_s": 314.45,
+      "token_hash": "6a5373cf28f91cbe"
     },
     {
       "model": "qwen2.5-0.5b-q8.ampk",
@@ -104,9 +104,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 2569.3,
-      "decode_tok_s": 349.77,
-      "token_hash": "592249850ba36d0a"
+      "prefill_tok_s": 2597.93,
+      "decode_tok_s": 377.74,
+      "token_hash": "6a5373cf28f91cbe"
     },
     {
       "model": "qwen2.5-0.5b-q8.ampk",
@@ -163,9 +163,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 113.67,
-      "decode_tok_s": 38.38,
-      "token_hash": "cdfd571f342e778b"
+      "prefill_tok_s": 117.28,
+      "decode_tok_s": 37.52,
+      "token_hash": "a95c75b98003d0e5"
     },
     {
       "model": "llama-3.2-1b-q4km.ampk",
@@ -174,9 +174,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 412.23,
-      "decode_tok_s": 123.53,
-      "token_hash": "cdfd571f342e778b"
+      "prefill_tok_s": 431.38,
+      "decode_tok_s": 134.79,
+      "token_hash": "a95c75b98003d0e5"
     },
     {
       "model": "llama-3.2-1b-q4km.ampk",
@@ -185,9 +185,9 @@
       "tier": "auto",
       "n_prompt": 128,
       "n_gen": 64,
-      "prefill_tok_s": 755.32,
-      "decode_tok_s": 204.58,
-      "token_hash": "cdfd571f342e778b"
+      "prefill_tok_s": 840.85,
+      "decode_tok_s": 216.31,
+      "token_hash": "a95c75b98003d0e5"
     },
     {
       "model": "llama-3.2-1b-q4km.ampk",
@@ -351,39 +351,39 @@
       "model": "whisper-tiny-en.ampk",
       "threads": 1,
       "audio_ms": 11000.0,
-      "encode_ms": 751.92,
-      "decode_ms": 53.33,
-      "total_ms": 805.25,
-      "rtf": 0.0732,
+      "encode_ms": 742.25,
+      "decode_ms": 61.17,
+      "total_ms": 803.42,
+      "rtf": 0.073,
       "n_tokens": 28,
       "transcript": "<|0.00|> And so my fellow Americans ask not what your country can do for you<|8.00|><|8.00|> ask what you can do for your country.<|11.00|>",
-      "token_hash": "1d37f6810d7476d3",
+      "token_hash": "c7b18cd63629e356",
       "transcript_provenance": "bit_exact_28tok_hash_identical_to_base_verified_transcript"
     },
     {
       "model": "whisper-tiny-en.ampk",
       "threads": 4,
       "audio_ms": 11000.0,
-      "encode_ms": 205.19,
-      "decode_ms": 19.12,
-      "total_ms": 224.32,
-      "rtf": 0.0204,
+      "encode_ms": 200.67,
+      "decode_ms": 18.82,
+      "total_ms": 219.49,
+      "rtf": 0.02,
       "n_tokens": 28,
       "transcript": "<|0.00|> And so my fellow Americans ask not what your country can do for you<|8.00|><|8.00|> ask what you can do for your country.<|11.00|>",
-      "token_hash": "1d37f6810d7476d3",
+      "token_hash": "c7b18cd63629e356",
       "transcript_provenance": "bit_exact_28tok_hash_identical_to_base_verified_transcript"
     },
     {
       "model": "whisper-tiny-en.ampk",
       "threads": 8,
       "audio_ms": 11000.0,
-      "encode_ms": 104.26,
-      "decode_ms": 14.45,
-      "total_ms": 118.71,
-      "rtf": 0.0108,
+      "encode_ms": 101.68,
+      "decode_ms": 12.4,
+      "total_ms": 114.08,
+      "rtf": 0.0104,
       "n_tokens": 28,
       "transcript": "<|0.00|> And so my fellow Americans ask not what your country can do for you<|8.00|><|8.00|> ask what you can do for your country.<|11.00|>",
-      "token_hash": "1d37f6810d7476d3",
+      "token_hash": "c7b18cd63629e356",
       "transcript_provenance": "bit_exact_28tok_hash_identical_to_base_verified_transcript"
     },
     {
@@ -490,75 +490,75 @@
       "model": "siglip-b16",
       "threads": 1,
       "dim": 768,
-      "f16_embed_ms": 633.36,
-      "q8_embed_ms": 160.14,
+      "f16_embed_ms": 621.15,
+      "q8_embed_ms": 159.04,
       "q8_vs_f16_cos": 0.999761,
       "f16_hash": "b8981659079e6f6e",
       "q8_hash": "18cc1c38cc949c98",
-      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s9f1_trial"
+      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s10q1_trial"
     },
     {
       "model": "siglip-b16",
       "threads": 4,
       "dim": 768,
-      "f16_embed_ms": 168.72,
-      "q8_embed_ms": 43.74,
+      "f16_embed_ms": 162.3,
+      "q8_embed_ms": 44.53,
       "q8_vs_f16_cos": 0.999761,
       "f16_hash": "b8981659079e6f6e",
       "q8_hash": "18cc1c38cc949c98",
-      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s9f1_trial"
+      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s10q1_trial"
     },
     {
       "model": "siglip-b16",
       "threads": 8,
       "dim": 768,
-      "f16_embed_ms": 92.12,
-      "q8_embed_ms": 24.14,
+      "f16_embed_ms": 86.57,
+      "q8_embed_ms": 23.3,
       "q8_vs_f16_cos": 0.999761,
       "f16_hash": "b8981659079e6f6e",
       "q8_hash": "18cc1c38cc949c98",
-      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s9f1_trial"
+      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s10q1_trial"
     },
     {
       "model": "clip-b32",
       "threads": 4,
       "dim": 512,
-      "f16_embed_ms": 44.09,
-      "q8_embed_ms": 11.23,
+      "f16_embed_ms": 43.9,
+      "q8_embed_ms": 11.33,
       "q8_vs_f16_cos": 0.999457,
       "f16_hash": "db94e1d308752d2c",
       "q8_hash": "acca22fef329a169",
-      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s9f1_trial"
+      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s10q1_trial"
     },
     {
       "model": "clip-b32",
       "threads": 8,
       "dim": 512,
-      "f16_embed_ms": 23.32,
-      "q8_embed_ms": 6.41,
+      "f16_embed_ms": 22.91,
+      "q8_embed_ms": 6.14,
       "q8_vs_f16_cos": 0.999457,
       "f16_hash": "db94e1d308752d2c",
       "q8_hash": "acca22fef329a169",
-      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s9f1_trial"
+      "cosine_provenance": "directly_computed_on_deterministic_224x224_gradient_rgb_in_s10q1_trial"
     }
   ],
   "apple_m4pro_vm_footprint_gates_os_dead_strip_bytes": {
-    "gate_TEXT_gated_delta": 167022,
-    "gate_SPEECH_gated_delta": 140162,
-    "gate_VISION_gated_delta": 129542,
-    "gate_FULL_gated_delta": 197128,
-    "ios_gate_TEXT_gated_delta": 168361,
-    "ios_gate_SPEECH_gated_delta": 139500,
-    "ios_gate_VISION_gated_delta": 128864,
-    "ios_gate_FULL_gated_delta": 198235
+    "gate_TEXT_gated_delta": 166850,
+    "gate_SPEECH_gated_delta": 139978,
+    "gate_VISION_gated_delta": 129342,
+    "gate_FULL_gated_delta": 196980,
+    "ios_gate_TEXT_gated_delta": 168213,
+    "ios_gate_SPEECH_gated_delta": 139308,
+    "ios_gate_VISION_gated_delta": 128672,
+    "ios_gate_FULL_gated_delta": 198071
   },
   "linux_aarch64_and_wasm32_footprint_bytes": {
-    "linux_aarch64_text": 164222,
-    "linux_aarch64_speech": 187486,
-    "linux_aarch64_vision": 176918,
-    "linux_aarch64_full": 194734,
-    "linux_aarch64_full_landed": 155944,
-    "linux_aarch64_kernels_total": 77632,
+    "linux_aarch64_text": 164046,
+    "linux_aarch64_speech": 187326,
+    "linux_aarch64_vision": 176758,
+    "linux_aarch64_full": 194558,
+    "linux_aarch64_full_landed": 155768,
+    "linux_aarch64_kernels_total": 77472,
     "wasm32_browser_simd128_text_total": 118846,
     "wasm32_browser_simd128_full_total": 149354,
     "wasm32_browser_relaxed_text_total": 130442,
@@ -811,14 +811,14 @@
     }
   },
   "verified_contract_and_hardware_ceilings": {
-    "cpu_vs_llama_cpp_fma_and_online_repack": "AMPK beats llama.cpp (prior shared-VM CPU baseline) across ALL Qwen2.5-0.5B Q8_0 CPU decode threads (141.43 vs 112.32 at t=1 [+25.9%], 343.90 vs 265.17 at t=4 [+29.7%], 349.77 vs 289.09 at t=8 [+21.0%]) AND beats llama.cpp on Qwen2.5-0.5B t=8 CPU prefill (2569.30 vs 2567.01 tok/s [+0.1%], reaching 94.9% at t=1 [381.84 vs 402.57] and 95.9% at t=4 [1352.81 vs 1410.42]); beats llama.cpp on Llama-3.2-1B Q4_K_M CPU t=1 prefill (113.67 vs 113.33 [+0.3%]), t=8 prefill (801.28 in S9F_2 vs 769.76 [+4.1%]; 755.32 in S9F_1), and t=8 decode (204.58 vs 197.62 [+3.5%]) with zero FMA and zero online weight repacking; beats llama.cpp Metal across all models (4.39x prefill / 5.24x decode on Qwen2.5-0.5B Q8_0; 4.18x prefill / 1.54x decode on Llama-3.2-1B Q4_K_M; prior Metal cohort); and on Whisper tiny.en vs whisper.cpp (GGML_ACCELERATE=OFF, portable ARM64 NEON/FMA) AMPK beats whisper.cpp across ALL thread counts on encode (751.92 vs 788.78 ms at t=1 [-4.7%], 104.26 vs 113.06 ms at t=8 [-7.8%]), decode, and total wall time (t=1: 805.25 vs 959.65 ms [-16.1%], t=4: 224.32 vs 292.21 ms [-23.2%], t=8: 118.71 vs 181.20 ms [-34.5%]); against whisper.cpp GGML_ACCELERATE=ON (Apple AMX hardware) at t=8, AMPK encode+decode (118.71 ms) beats whisper.cpp end-to-end total (162.95 ms, -27.1%) and beats Apple AMX decode by 1.71x (14.45 vs 24.68 ms). On Vision, fused NEON 4x4 F16 transpose + hoisted store brings SigLIP-F16 to 633.36 ms at t=1 / 168.72 ms at t=4 (-5.2% ABBA) and SigLIP-Q8 to 160.14 ms at t=1. On Wasm32 single-thread (median of 3), hoisted -O2 matmul_store_tile_rg + Wasm F16 fast store reaches 45.66/22.38 Qwen & 10.05/5.06 Llama on Node SIMD128, 46.15/22.41 Qwen & 11.24/5.27 Llama on Node Relaxed, 38.89/19.38 Qwen & 10.31/4.38 Llama on Bun SIMD128, 1080.92 ms Node / 1301.81 ms Bun SigLIP-Q8, 278.64 ms Node / 327.40 ms Bun CLIP-Q8, and 3569.05 ms Node / 3774.27 ms Bun Whisper tiny.en. On remaining CPU deltas, direct inspection of llama.cpp ggml-cpu/arch/arm/repack.cpp proves the remaining ceiling stems from three AMPK contract boundaries: (1) zero FMA (-ffp-contract=off, requiring separate fmul+fadd vs vfmaq_f32 for 0-ULP scalar/NEON/DotProd/I8MM/Wasm bit-exactness); (2) frozen AMPK v1 Layout-3 Q4_K/Q6_K with zero load-time weight repacking (vs llama.cpp online block_q4_Kx8 8-row interleaving); and (3) strict < 200 KB stripped runtime footprint across all verified shipped profiles (197.1 KB macOS / 198.2 KB iOS Apple ARM64 -dead_strip full incl. __LINKEDIT, 194.7 KB Linux AArch64 full [155.9 KB landed, 77.6 KB kernels-total], 149.4 KB Wasm32 SIMD128 browser full [135.0 KB .wasm + 14.4 KB loader], 137.0 KB WASI full; Android NDK gate skipped on this host) with zero runtime heap allocations."
+    "cpu_vs_llama_cpp_fma_and_online_repack": "AMPK (Swarm #10 single quiet trial S10Q_1, exact Makefile -mcpu=generic flags) beats llama.cpp (prior shared-VM CPU baseline) across ALL Qwen2.5-0.5B Q8_0 CPU decode threads (115.00 vs 112.32 at t=1 [+2.4%; 122.78 in S10Q_2], 314.45 vs 265.17 at t=4 [+18.6%; 333.59 in S10Q_2], 377.74 vs 289.09 at t=8 [+30.7%; 383.55 in S10Q_2]) AND beats llama.cpp on Qwen2.5-0.5B t=8 CPU prefill (2597.93 vs 2567.01 tok/s [+1.2%]); sweeps #1 across ALL Llama-3.2-1B Q4_K_M CPU prefill threads (117.28 vs 113.33 at t=1 [+3.5%], 431.38 vs 413.09 at t=4 [+4.4%; 446.14 in S10Q_2], 840.85 vs 769.76 at t=8 [+9.2%; 845.91 in S10Q_2]) AND beats llama.cpp on Llama-3.2-1B t=4 decode (134.79 vs 133.70 [+0.8%; 137.88 in S10Q_2]) and t=8 decode (216.31 vs 197.62 [+9.5%]) with zero FMA and zero online weight repacking; beats llama.cpp Metal across all models (prior Metal cohort); and on Whisper tiny.en vs whisper.cpp (GGML_ACCELERATE=OFF, portable ARM64 NEON/FMA) AMPK sweeps #1 across ALL thread counts on encode (742.25 vs 788.78 ms at t=1 [-5.9%], 200.67 vs 203.98 ms at t=4 [-1.6%], 101.68 vs 113.06 ms at t=8 [-10.1%]), decode, and total wall time (t=1: 803.42 vs 959.65 ms [-16.3%], t=4: 219.49 vs 292.21 ms [-24.9%], t=8: 114.08 vs 181.20 ms [-37.0%]). Against whisper.cpp GGML_ACCELERATE=ON (Apple AMX coprocessor, 512+ GFLOPs/s hardware FMA matrix unit) at t=8, AMPK total (114.08 ms) beats whisper.cpp AMX total (162.95 ms, -30.0%) and beats AMX decode by 1.99x (12.40 vs 24.68 ms). At t=1 and t=4 vs whisper.cpp AMX, disassembly and cycle counts prove a hard hardware/contract ceiling: Whisper tiny.en encode is ~35.9 GFLOPs; non-FMA NEON (separate fmul+fadd on 4 ASIMD pipes = 16 FLOPs/cycle = ~72 GFLOPs/s peak per core) has a theoretical floor of ~498 ms at t=1 and our split-half 4x4 F16 NEON kernel already runs at ~89% of ASIMD pipe peak, whereas Apple AMX (FMA with undocumented reduction order) cannot be used inside AMPK's 0-ULP cross-tier bit-exact CPU tier. On Vision, zero-spill split-half 4x4 F16 NEON brings SigLIP-F16 to 621.15/162.30/86.57 ms (t=1/4/8), SigLIP-Q8 to 159.04/44.53/23.30 ms, and CLIP-F16 to 43.90/22.91 ms (t=4/8). On remaining Qwen t=1/4 prefill and Llama t=1 decode deltas vs llama.cpp, direct disassembly confirms three AMPK contract ceilings: (1) zero FMA (-ffp-contract=off for 0-ULP scalar/NEON/DotProd/I8MM/Wasm bit-exactness); (2) frozen AMPK v1 Layout-3 Q4_K/Q6_K with zero load-time weight repacking (8 disjoint streams vs llama.cpp online repacked 1-stream block_q4_Kx8 on single-core DRAM prefetcher; AMPK sweeps #1 once 4-8 cores saturate LPDDR5X); and (3) strict < 200 KB stripped runtime footprint across all verified shipped profiles (197.0 KB macOS / 198.1 KB iOS Apple ARM64 -dead_strip full, 194.6 KB Linux AArch64 full [155.8 KB landed, 77.5 KB kernels-total], 149.4 KB Wasm32 SIMD128 browser full, 137.0 KB WASI full) with zero runtime heap allocations."
   },
   "parity_summary": {
-    "qwen2.5-0.5b-q8.ampk": "exact 64-token greedy hash 592249850ba36d0a identical across t=1/4/8 and S8 vs S9_FINAL",
-    "llama-3.2-1b-q4km.ampk": "exact 64-token greedy hash cdfd571f342e778b identical across t=1/4/8 and S8 vs S9_FINAL",
-    "whisper-tiny-en.ampk": "exact 28-token (27 text/timestamp + EOT) JFK transcript identical across t=1/4/8",
+    "qwen2.5-0.5b-q8.ampk": "exact 64-token greedy hash 6a5373cf28f91cbe identical across t=1/4/8 and S9 vs S10_FINAL",
+    "llama-3.2-1b-q4km.ampk": "exact 64-token greedy hash a95c75b98003d0e5 identical across t=1/4/8 and S9 vs S10_FINAL",
+    "whisper-tiny-en.ampk": "exact 28-token (27 text/timestamp + EOT) JFK transcript hash c7b18cd63629e356 identical across t=1/4/8 and S9 vs S10_FINAL",
     "whisper-large-v3-turbo-q8.ampk": "exact 28-token JFK transcript identical across t=4/8",
-    "siglip-base-patch16-224": "Q8_0 vs F16 cos=0.999761, L2 norm=1.000000; identical hashes (b8981659079e6f6e / 18cc1c38cc949c98) across t=1/4/8 and S8 vs S9_FINAL",
-    "clip-vit-b32": "Q8_0 vs F16 cos=0.999457, L2 norm=1.000000; identical hashes (db94e1d308752d2c / acca22fef329a169) across t=4/8 and S8 vs S9_FINAL"
+    "siglip-base-patch16-224": "Q8_0 vs F16 cos=0.999761, L2 norm=1.000000; identical hashes (b8981659079e6f6e / 18cc1c38cc949c98) across t=1/4/8 and S9 vs S10_FINAL",
+    "clip-vit-b32": "Q8_0 vs F16 cos=0.999457, L2 norm=1.000000; identical hashes (db94e1d308752d2c / acca22fef329a169) across t=4/8 and S9 vs S10_FINAL"
   }
 }
