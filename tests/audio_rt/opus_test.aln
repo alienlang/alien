@@ -1097,7 +1097,117 @@
                   ((res/Ok s) (fx= (ogg/oggopusstream-eos-granule s) 480)) (_ nil))
                 (match (opus/opus-decode-ogg raw-eos)
                   ((res/Ok o) (fx= (opus/opusoggaudio-frames o) 360)) (_ nil)))))
-    (and nlsf-ok rc-ok ogg-ok (hybrid-to-silk-silence-ok))))
+    (and nlsf-ok rc-ok ogg-ok (hybrid-to-silk-silence-ok) (test-opus-rfc6716-parity-regressions))))
+
+;; Decode one hex nibble (`0..15`), returning `0` on invalid input.
+(def- hex-nib ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t 0)))
+
+;; Decode an even-length lowercase hex string into raw bytes.
+(def- hex-bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) n)
+    (strbuf-to-str sb)
+    (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+      (hex-bytes-loop s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+;; Decode hex string `s` into a raw byte string.
+(def- hex->bytes ((s str)) -> str
+  (hex-bytes-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; True when `|a - b| <= tol`.
+(def- near-f64 ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+;; Compute deterministic sample fingerprints `(sum, weighted-sum, energy)` over `v[i..n)`.
+(def- pcm-fp-loop ((v f64-vec) (i i64) (n i64) (s1 f64) (s2 f64) (en f64)) -> (values f64 f64 f64)
+  (if (fx>= i n)
+    (values s1 s2 en)
+    (let* ((x (f64-vec-ref v i))
+           (w (f64 (fx- (fxmod i 7) 3))))
+      (pcm-fp-loop v (fx+ i 1) n (f64+ s1 x) (f64+ s2 (f64* x w)) (f64+ en (f64* x x))))))
+
+;; Verify decoded PCM `v` matches pinned `(s1, s2, en, x10, x150)` within `tol`.
+(def- check-fp ((v f64-vec) (w-s1 f64) (w-s2 f64) (w-en f64) (w-10 f64) (w-150 f64) (tol f64)) -> bool
+  (let ((n (f64-vec-len v)))
+    (if (fx< n 151)
+      nil
+      (bind (s1 s2 en) (pcm-fp-loop v 0 n 0.0 0.0 0.0)
+        (and (near-f64 s1 w-s1 tol)
+             (near-f64 s2 w-s2 tol)
+             (near-f64 en w-en tol)
+             (near-f64 (f64-vec-ref v 10) w-10 tol)
+             (near-f64 (f64-vec-ref v 150) w-150 tol))))))
+
+;; Decode one hex packet on `dec`, returning `(ok . (samples . next-dec))`.
+(def- dec-hex-step ((dec opus/OpusDecoder) (hx str)) -> (pair bool (pair f64-vec opus/OpusDecoder))
+  (match (opus/opus-decode-packet dec (hex->bytes hx))
+    ((res/Ok dp) (cons t (cons (opus/opusdecodedpacket-samples dp) (opus/opusdecodedpacket-decoder dp))))
+    ((res/Err _) (cons nil (cons (f64-vec-make 0 0.0) dec)))))
+
+;; Verify CELT->HYBRID (celt_to_silk), HYBRID->CELT (silk_to_celt), and HYBRID->HYBRID(c2s) parity.
+(def- check-opus-mode-transition-parity () -> bool
+  (let ((celt10 "f4c7452ac799a54d4846897ccbbbe4274e245253510d435156bca4a732742a8b11601b905b82d05c03c47416e93379f8ed0402aeeaa0e963be516b0e5c")
+        (hyb-c2s "74a93f28104dc1f3c28d1fc5177591a786e5ad9a15ab6c42344c03d6415b6731e806500051d6591be4fc3457e86ef22c0f7ff54e407ef936ae788607d6642d2160f629f95a3e43af53d20f4ffb609986e9557573a75602d4a9edd272c5d3a8e3a4432f291f2a9096e1e533e4a500e9d9703ddfb876710a16c7d9890d8f750fbd827b5003ed2d508d59caba44c1ad42a41a5c")
+        (hyb-next "74a9432e4de95f547ab667b4f468e3090dcc3a76075d1a9838ef0b02b1d61367afd14426bd6b01f74ea7f5922ba5901ed21ae39325aa6926ae34b7fcdaf0c7bb9bf5993b0138b78a28f14f775ff953555a9e10e74093b79c")
+        (hyb-p4 "74a94296eb01e8619e6c6155e8ec3fbe89a3d0dc2a44af2bc630059607a73a82039a66839bb7835c06b1234cfbe95e3d2ab547e1dd751436c99dd4a6d6f33100c74856e1ecc50166116672eb8fad1e18a3a8fb15516d9f5bd0c1")
+        (hyb-s2c "74a94296eb01e96d565b09d6eedbcb8a4193bb56499a8b3dee418583a89503693b4bc1867b056a8b3073d5dfcb9cbaaf7e0da85a25f16c26eaf06e4b06f48e820da3d9d198e2ecdf735b4be8b8a212fbe4b6f08b8e679ca86071929e10e74093b3f17f89e7bcd1ed299edf818eadfeb1f70ed30dfb886ba118c4724d662ccc1addad4e493053bead9e6143ae21cfea90dd54f116500506bb")
+        (celt-after "f4dbe112e7ac6c110614675f535cb85412cf25e9d47d159f3136d46e1f72eea8384e5fd91cf147be6e7620013fc94e00402f4b65f4f17eaeaffa18950b93a1896d4a513c005b8052fbe606e5924a82af8b9ab74745a74716830cb7e7c4b3f77f8c3f2ecf1624fba840f0f243668039d96bd8d9d6e3a225c5ba"))
+    (match (opus/opus-decoder-new 2)
+      ((res/Err _) nil)
+      ((res/Ok d0)
+       (let* ((a1 (dec-hex-step d0 celt10))
+              (a2 (dec-hex-step (cdr (cdr a1)) hyb-c2s))
+              (a3 (dec-hex-step (cdr (cdr a2)) hyb-next))
+              (c2h-ok (and (car a1) (car a2) (car a3)
+                           (check-fp (car (cdr a2)) -11.491358535 0.014099563 17.573267809 -0.126743749 -0.076625086 0.0001)
+                           (check-fp (car (cdr a3)) -15.230544847 0.281171652 32.148261769 -0.297496736 0.256587684 0.0001)))
+              (b1 (dec-hex-step d0 hyb-p4))
+              (b2 (dec-hex-step (cdr (cdr b1)) hyb-s2c))
+              (b3 (dec-hex-step (cdr (cdr b2)) celt-after))
+              (h2c-ok (and (car b1) (car b2) (car b3)
+                           (check-fp (car (cdr b2)) -7.747977788 0.369356233 11.190477616 -0.131293088 -0.124392413 0.0001)
+                           (check-fp (car (cdr b3)) -12.497795829 1.517246386 38.665724794 -0.242489129 0.325451076 0.0001))))
+         (and c2h-ok h2c-ok))))))
+
+;; Verify bit-interleave-4 (12->2), time_divide collapse-mask masking, and mono downmix disable_inv parity.
+(def- test-opus-rfc6716-parity-regressions () -> bool
+  (let ((bi12-pkt "fc7f89de800ef1b80a1599e98525f1900a0d6c7135e7a003c30d00f509ac56cec2b452ba5d398321e3117bc653f0f8a84017fec7ec8dc64ee769f16a")
+        (td-p2 "fcb03243fbe17bb9324657104e4bb99af227fa922c78382c62662474ab48919bec0b00db6fcd536e815eea8f8c901af8e7ecaae33b5cdf89c2fd7a4709396fbdd9757c6053e55cd694f27818049fb07fae")
+        (td-p3 "fc7b17e5e1398d99da02314dc99be4217d7d95296b0de1a83ff52b4bbc0504d44475c724e45e0e4e9895e96ad764192049fc4ab9160b4eec6c2892d189494046e75efec45bf44215bd43f3fffe80000cd7")
+        (td-p4 "fc8a6ada8cf04082bc5300c8a458586d07581852c58a8ce03ea05ac002a4f3525802e61b2b2463bf562ea5fffba1b4e2769c4c2ecca9a6a59fa91623d50771f64df4cedf325d785f519dc80000000561e2")
+        (td-m8 "fcc02a7fa1130f4416b5fe66b2efc970f1498ab356264b0adae22ff8cfd3ef54ae646c5d3659612159f896b2320fba541f74a83ee9507c73019088656cbcc8fb5272dc62887c42d582f6f93966c26f9f2b64ceb88bf6ae74fb111f1bb54fd4954d2d3df7873d5090764596db7fcfd439565242f3110ff4803526d41a6a7e3235dbe0eccadac7af8399fd6dfe235cbd37261e67b57a467fb0324423667d8bf7e64fcd2d76dbb1659e594ef65cd7f94789501cb371fcf0dcd6a4f6146bf1e00538c90aeafd55ddb44bc51c3bd1d0f52e676262749753422b4b28c4181c74d05ab6ccf4428d7ec49be95eba626e329909a0e235fe87dcd8a99402a046df3b0c57922bbef61175d6aa5aab6fdfb6fffe525f80007f4d19e68704eb1f5790b270fedbe37bcd6d2df166825317653d85ea8e90a676ecb4333eff9d7fcfb722c44bef72dc")
+        (inv-p0 "8c7ecd916ae6918ab711dc756fa35320dfd99638a93d47198f5128ee5220f0aa322d5be40c56f804d4d8be9ae58832f29fed2ff6669e6b")
+        (inv-p1 "8c7e76a49de3ffe23f811b6a244aaa43943f1ee6ad773bf5ac6138289613e5c19cb4d29d93c57a7fa191"))
+    (match (opus/opus-decoder-new 2)
+      ((res/Err _) nil)
+      ((res/Ok d2)
+       (match (opus/opus-decoder-new 1)
+         ((res/Err _) nil)
+         ((res/Ok d1)
+          (let* ((bi0 (dec-hex-step d2 bi12-pkt))
+                 (bi-ok (and (car bi0)
+                             (check-fp (car (cdr bi0)) -6.683229330 0.809539292 47.214858876 0.000095045 -0.010210903 0.0001)))
+                 (t2 (dec-hex-step d2 td-p2))
+                 (t3 (dec-hex-step (cdr (cdr t2)) td-p3))
+                 (t4 (dec-hex-step (cdr (cdr t3)) td-p4))
+                 (tm8 (dec-hex-step d2 td-m8))
+                 (td-ok (and (car t2) (car t3) (car t4) (car tm8)
+                             (check-fp (car (cdr t3)) 1.319439802 0.202978860 7.524808724 -0.025075292 0.082366459 0.0001)
+                             (check-fp (car (cdr t4)) -1.841458157 0.000118627 0.002465388 0.000003187 -0.000304598 0.0001)
+                             (check-fp (car (cdr tm8)) -0.201239143 0.095651830 5.706971759 -0.000048048 -0.027870791 0.00001)))
+                 (m0 (dec-hex-step d1 inv-p0))
+                 (m1 (dec-hex-step (cdr (cdr m0)) inv-p1))
+                 (s0 (dec-hex-step d2 inv-p0))
+                 (s1 (dec-hex-step (cdr (cdr s0)) inv-p1))
+                 (inv-ok (and (car m0) (car m1) (car s0) (car s1)
+                              (check-fp (car (cdr m1)) -0.133917548 0.050243549 0.412857603 -0.002626382 0.052890081 0.0001)
+                              (check-fp (car (cdr s1)) -0.271854892 0.165851929 1.516529838 0.002540047 -0.016042309 0.0001))))
+            (and (check-opus-mode-transition-parity) bi-ok td-ok inv-ok))))))))
 
 ;; Verify all EcEncFast and EcDecFast range-coder entrypoints reject short or forged state vectors.
 (def- test-rc-fast-guards () -> bool

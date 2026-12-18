@@ -237,10 +237,9 @@
                           (bind (rlen dc) (rc/ec-dec-uint db 256)
                             (values t (not (fx= c2s-b 0)) (fx+ rlen 2) dc)))))
                     (values nil nil 0 d1))
-                  (let* ((red-ok (and red (fx>= red-bytes 2) (fx<= red-bytes flen)
-                                      (fx>= (fx* (fx- flen red-bytes) 8) (rc/ec-dec-tell d2))))
-                         (eff-red (if red-ok t nil))
-                         (eff-rbytes (if red-ok red-bytes 0))
+                  (let* ((eff-red (and red (fx>= red-bytes 2) (fx<= red-bytes flen)
+                                       (fx>= (fx* (fx- flen red-bytes) 8) (rc/ec-dec-tell d2))))
+                         (eff-rbytes (if eff-red red-bytes 0))
                          (celt-len (if eff-red (fx- flen eff-rbytes) flen))
                          (d-use (if eff-red (rc/ec-dec-shrink d2 celt-len) d2)))
                     (bind (pcm-c celt1 _d3)
@@ -250,9 +249,9 @@
                       (let ((pcm (sum-f64-vecs pcm-s pcm-c (f64-vec-make (fx* nsam cc) 0.0) 0 (fx* nsam cc))))
                         (if eff-red
                           (bind (pcm1 celt2 new-pr)
-                            (apply-redundancy pcm celt1 pkt (fx+ off celt-len) eff-rbytes
+                            (apply-redundancy pcm celt0 pkt (fx+ off celt-len) eff-rbytes
                                               c2s last-m prev-red nsam cc sch end-b)
-                            (values pcm1 (make-opusdecoder cc 48000 silk1 celt2 2 nsam new-pr)))
+                            (values pcm1 (make-opusdecoder cc 48000 silk1 (if c2s celt1 celt2) 2 nsam new-pr)))
                           (values pcm (make-opusdecoder cc 48000 silk1 celt1 2 nsam nil))))))))))))))
 
   ;; Decode all frames of a parsed Opus packet into `out-buf`.
