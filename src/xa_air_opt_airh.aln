@@ -1234,7 +1234,9 @@
                         (gar (if (null fxr) (xa-air-opt-h-eval-gen-arith opstr av bv) fxr)))
                    (if (not (null gar))
                      (let* ((rv (xa-air-opt-fx-wrap (cdr gar)))
-                            (nf (xa-air-opt-facts-add (xa-air-opt-facts-del-unique facts) "fix"))
+                            (nf (xa-air-opt-facts-add
+                                  (xa-air-opt-attrs-del-loop (xa-air-opt-attrs-del-loop facts "unique" nil) "young" nil)
+                                  "fix"))
                             (nins (xa-air-mk-inst dsts "h.const" (list (list 'imm-i rv)) nf src attrs)))
                        (xa-air-opt-h-cfold-insts insts (fx+ i 1) n
                          (put cval-m d0 (cons 'fix rv)) cb1-m (cons nins acc) t))
@@ -1249,10 +1251,6 @@
              (xa-air-opt-h-cfold-insts insts (fx+ i 1) n cval-m cb1-m (cons ins acc) chg))))
 
         (t (xa-air-opt-h-cfold-insts insts (fx+ i 1) n cval-m cb1-m (cons ins acc) chg))))))
-
-;; Strips "unique" and "young" ownership facts when folding a defining instruction into a constant.
-(def- xa-air-opt-facts-del-unique (facts)
-  (xa-air-opt-attrs-del-loop (xa-air-opt-attrs-del-loop facts "unique" nil) "young" nil))
 
 ;; Rewrites a conditional br terminator into an unconditional jump when its b1 condition is statically known.
 (def xa-air-opt-cfold-term (term cb1-m)
@@ -1302,12 +1300,9 @@
              (blks-m (xa-air-opt-h-cfold-rpo-loop rpo blocks cvals (map) (map))))
         (if (fx= (map-len blks-m) 0) (cons blocks nil) (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t))))))
 
-;; Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
-(def- xa-air-opt-h-cfold-core (blocks blkidx) (xa-air-opt-h-cfold-with-rpo blocks blkidx nil nil))
-
 ;; Standalone AIR-H constant-folding and branch-simplification pass on a function.
 (def xa-air-opt-h-cfold (fn)
-  (let ((r (xa-air-opt-h-cfold-core (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn))))
+  (let ((r (xa-air-opt-h-cfold-with-rpo (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil nil)))
     (if (null (cdr r)) fn (xa-air-opt-rebuild-fn fn (car r)))))
 
 ;; Bounded Leaf Inliner at AIR-H
@@ -2757,6 +2752,41 @@
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
 (def xa-air-opt-h-mod (hmod) (xa-air-opt-h-mod-opts hmod nil))
 
+;; Filter `fns` to candidate-relevant `(fn . tgts)` pairs whose body or calls touch `cands`, returning `(rfns . fns)`.
+(def xa-air-ipa-hrel-filter (fns blks (b i64) (nb i64) is (i i64) (ni i64) cands tgts acc facc)
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+            (t2 (if (and (or (equal op "call") (equal op "call.u"))
+                         (pairp args) (pairp (car args)) (eq (car (car args)) 'imm-sym))
+                  (let* ((t0 (str (cadr (car args)))) (pt (xa-air-wproof-partner t0))
+                         (t1 (if (has cands t0) (cons t0 tgts) tgts)))
+                    (if (and (not (null pt)) (has cands pt)) (cons pt t1) t1))
+                  tgts)))
+       (xa-air-ipa-hrel-filter fns blks b nb is (fx+ i 1) ni cands t2 acc facc)))
+    ((null blks)
+     (if (null fns)
+       (cons (reverse acc) (reverse facc))
+       (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (bs (xa-air-fn-blocks fn)))
+         (xa-air-ipa-hrel-filter fns bs 0 (vec-len bs) nil 0 0 cands (if (has cands nm) (list nm) nil) acc facc))))
+    ((fx>= b nb)
+     (let ((fn (car fns)))
+       (xa-air-ipa-hrel-filter (cdr fns) nil 0 0 nil 0 0 cands nil
+         (if (null tgts) acc (cons (cons fn tgts) acc))
+         (if (null tgts) facc (cons fn facc)))))
+    (t
+     (let* ((blk (vec-ref blks b)) (nis (xa-air-blk-insts blk))
+            (tm (xa-air-blk-term blk))
+            (top (if (null tm) "" (str (xa-air-term-op tm))))
+            (tas (if (null tm) nil (xa-air-term-args tm)))
+            (t2 (if (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                         (pairp tas) (pairp (car tas)) (eq (car (car tas)) 'imm-sym))
+                  (let* ((t0 (str (cadr (car tas)))) (pt (xa-air-wproof-partner t0))
+                         (t1 (if (has cands t0) (cons t0 tgts) tgts)))
+                    (if (and (not (null pt)) (has cands pt)) (cons pt t1) t1))
+                  tgts)))
+       (xa-air-ipa-hrel-filter fns blks (fx+ b 1) nb nis 0 (vec-len nis) cands t2 acc facc)))))
+
 ;; Fast post-select simplify-CFG + GVN + jump-thread + DCE cleanup for `-O1` (merges single-pred parameterized join blocks and recovers CSE without repeating `dom-prop`/`sr`; skips redundant prune+DCE when caller already ran `cfg-dce` and neither simplify-CFG nor GVN mutated the CFG).
 (def xa-air-opt-l-gvn-tidy (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn)) (nb (vec-len blocks0))
@@ -2780,56 +2810,56 @@
                  (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
             (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr))))))))
 
-;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv`; returns `nil` on duplicate.
-(def- xa-air-opt-l-sbpos-fix-tvars (ks m vb-m tv)
-  (if (null ks)
+;; Collect tested `val` names from `m` (plus optional `vb-m` base for `gt0-m`) into `tv` via `map-fold`;
+;; returns `nil` on duplicate.
+(def- xa-air-opt-l-sbpos-fix-tvars (m vb-m tv)
+  (if (or (null tv) (fx= (map-len m) 0))
     tv
-    (let ((v (get m (car ks))))
-      (if (has tv v)
-        nil
-        (let* ((tv1 (put tv v t))
-               (p (if (null vb-m) nil (get vb-m v))))
-          (cond
-            ((null p) (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m tv1))
-            ((has tv1 p) nil)
-            (t (xa-air-opt-l-sbpos-fix-tvars (cdr ks) m vb-m (put tv1 p t)))))))))
+    (map-fold (lambda (acc _k v)
+                (if (or (null acc) (has acc v))
+                  nil
+                  (let* ((a1 (put acc v t)) (p (if (null vb-m) nil (get vb-m v))))
+                    (cond ((null p) a1) ((has a1 p) nil) (t (put a1 p t))))))
+      tv m)))
 
 ;; True when any block param or fix/int-producing instruction in `rpo` defines a variable in `tv`.
 (def- xa-air-opt-l-sbpos-fix-hit-p (rpo (blocks vec) ps insts (i i64) (ni i64) tv)
   (cond
     ((pairp ps)
-     (if (has tv (xa-air-v-param-name (car ps))) t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) insts i ni tv)))
+     (if (has tv (car (car ps))) t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) insts i ni tv)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
-            (ds (xa-air-inst-dsts ins))
-            (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+            (ds (vec-ref ins 1))
+            (d0 (if (and (pairp ds) (null (cdr ds))) (car (car ds)) nil)))
        (if (and (not (null d0)) (has tv d0)
-                (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
-                  (or (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
+                (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
+                  (or (xa-air-v-has-fact-p (vec-ref ins 4) "fix")
                       (equal op "l.fix.word") (equal op "h.const") (equal op "h.refine")
                       (equal op "h.copy") (equal op "l.copy") (equal op "l.select")
                       (and (equal op "call.rt")
-                           (let ((as (xa-air-inst-args ins)))
-                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-                                  (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                           (let ((as (vec-ref ins 3)))
+                             (and (pairp as) (pairp (car as)) (eq (car (car as)) 'imm-sym)
+                                  (let ((rn (str (cadr (car as)))))
                                     (or (xa-air-opt-l-sbpos-rt-fix-ret-p rn)
                                         (equal rn "rt_add2") (equal rn "rt_sub2") (equal rn "rt_mul2")))))))))
          t
          (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil insts (fx+ i 1) ni tv))))
     ((null rpo) nil)
     (t
-     (let* ((blk (vec-ref blocks (car rpo))) (iv (xa-air-blk-insts blk)))
-       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (xa-air-blk-params blk) iv 0 (vec-len iv) tv)))))
+     (let* ((blk (vec-ref blocks (car rpo))) (iv (vec-ref blk 4)))
+       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (vec-ref blk 3) iv 0 (vec-len iv) tv)))))
+
+;; Note: `xa-air-opt-l-sbpos-with-edge-params` lives in `src/xa_air.aln`.
 
 ;; Exact zero-fold early exit for `xa-air-opt-l-sb-pos-core` when `has-sb` is false and all tested vars are unique
 ;; and never defined by block params or fix/int producers.
-(def xa-air-opt-l-sbpos-skip-fix-p (rpo blocks info)
-  (if (or (not (nth 0 info)) (nth 6 info))
+(def xa-air-opt-l-sbpos-skip-fix-p (rpo (blocks vec) (info vec))
+  (if (or (not (vec-ref info 0)) (vec-ref info 6))
     nil
-    (let* ((tv1 (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 3 info)) (nth 3 info) nil (map)))
-           (tv2 (if (null tv1) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 4 info)) (nth 4 info) nil tv1)))
-           (tv3 (if (null tv2) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 7 info)) (nth 7 info) nil tv2)))
-           (tv4 (if (null tv3) nil (xa-air-opt-l-sbpos-fix-tvars (map-keys (nth 5 info)) (nth 5 info) (nth 2 info) tv3))))
+    (let* ((tv1 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 3) nil (map)))
+           (tv2 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 4) nil tv1))
+           (tv3 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 7) nil tv2))
+           (tv4 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 5) (vec-ref info 2) tv3)))
       (and (not (null tv4)) (not (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil nil 0 0 tv4))))))
 
 ;;; ============================================================================

@@ -1380,55 +1380,54 @@
   (cond ((null occ) (reverse acc))
         ((fx= (vec-ref (cdr (cdr (car occ))) 0) vid) (xa-rev-prepend acc (cdr occ)))
         (t (xa-air-ra-occ-drop-vid (cdr occ) vid (cons (car occ) acc)))))
-;; True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
-(def- xa-air-ra-recoal-has-reg-p (ps reg-s loc-map)
-  (cond ((null ps) nil) ((equal (get loc-map (car ps)) reg-s) t) (t (xa-air-ra-recoal-has-reg-p (cdr ps) reg-s loc-map))))
-;; Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent).
-(def- xa-air-ra-recoal-reg-w (ws (r i64)) -> i64
-  (cond ((null ws) 0) ((fx= (car (car ws)) r) (cdr (car ws))) (t (xa-air-ra-recoal-reg-w (cdr ws) r))))
-;; Picks the heaviest register `r != cur` from `(idx . w)` list `ws` beating `best-w` that fits `rs` without soft hit.
-(def- xa-air-ra-recoal-best (ws (cur i64) occ rs softv (vid i64) (best i64) (best-w i64)) -> i64
-  (if (null ws) best
-    (let* ((r (car (car ws))) (w (cdr (car ws))))
-      (if (and (not (fx= r cur)) (fx> w best-w) (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs)
-               (or (null softv) (null (vec-ref softv r)) (not (xa-air-ra-soft-hit-p (vec-ref softv r) vid rs))))
-        (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid r w)
-        (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid best best-w)))))
-;; Post-scan weighted edge-copy re-coalescing: moves non-fixed intervals (whose tie hints are unsatisfied and have no
-;; coalesced tie-child) into an already-used `ein`/`eout` partner register strictly increasing total coalesced edge weight.
-(def xa-air-ra-lx-recoal-loop (ivs cx loc-map occ (used i64))
-  (if (null ivs) loc-map
+;; Sets `loc-v[loc-n]` to 1 iff any vreg in `ps` is currently assigned register index `cur` in `loc-v`.
+(def- xa-air-ra-recoal-has-reg-p (ps (cur i64) (loc-v !i64-vec) (loc-n i64)) -> !i64-vec
+  (cond
+    ((null ps) (i64-vec-set loc-v loc-n 0))
+    ((let ((q (car ps))) (and (fx>= q 0) (fx< q loc-n) (fx= (i64-vec-ref loc-v q) cur)))
+     (i64-vec-set loc-v loc-n 1))
+    (t (xa-air-ra-recoal-has-reg-p (cdr ps) cur loc-v loc-n))))
+;; Post-scan weighted edge-copy re-coalescing on dense `loc-v`, materializing `loc-map` once on exit.
+(def xa-air-ra-lx-recoal-loop (ivs cx (loc-v !i64-vec) (loc-n i64) occ (used i64) active spills wm pm)
+  (if (null ivs)
+    (vec (xa-air-ra-locv-to-map loc-v 0 loc-n (vec-ref cx 4) (map)) active spills wm used pm)
     (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (ein (xa-air-ra-iv-ein iv)) (eout (xa-air-ra-iv-eout iv))
            (ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
-           (cur-s (if (and (not (null ecw)) (or (not (null ein)) (not (null eout))) (fx>= (vec-ref iv 2) 0)
-                           (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv)))
-                    (get loc-map vid) nil))
-           (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv)))
-      (if (or (not (stringp cur-s))
-              (and (not (null t0)) (equal (get loc-map t0) cur-s))
-              (and (not (null t2)) (equal (get loc-map t2) cur-s))
-              (and (fx> (vec-len cx) 16) (xa-air-ra-recoal-has-reg-p (get (vec-ref cx 16) vid) cur-s loc-map)))
-        (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
-        (let* ((code (xa-air-ra-lx-cand-code iv (vec-ref cx 3))) (cur (get (vec-ref cx 5) cur-s))
-               (pmask (vec-ref cx 7))
-               (cmask (cond ((null code) 0)
-                            ((and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class iv)))
-                             (xa-air-ra-bm-andnot (vec-ref pmask 1) (vec-ref pmask 0)))
-                            (t (vec-ref pmask code))))
-               (elig (if (or (null code) (null cur)) 0
-                       (fxand (xa-air-ra-bm-andnot cmask (xa-air-ra-lx-clob-mask iv cx)) used)))
-               (rs (xa-air-ra-iv-ranges iv))
-               (wmask (if (fx= elig 0) 0 (fxor elig (fxshl 1 cur))))
-               (ws (if (fx= elig 0) nil
-                     (xa-air-ra-pw-add eout vid nil loc-map (vec-ref cx 5) ecw wmask
-                       (xa-air-ra-pw-add ein vid t loc-map (vec-ref cx 5) ecw wmask nil))))
-               (cw (if (null ws) 0 (xa-air-ra-recoal-reg-w ws cur)))
-               (r (if (null ws) -1 (xa-air-ra-recoal-best ws cur occ rs (vec-ref cx 11) vid -1 cw))))
-          (if (fx< r 0)
-            (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
-            (let* ((occ1 (vec-set occ cur (xa-air-ra-occ-drop-vid (vec-ref occ cur) vid nil)))
-                   (occ2 (vec-set occ1 r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ1 r)))))
-              (xa-air-ra-lx-recoal-loop (cdr ivs) cx (put loc-map vid (vec-ref (vec-ref cx 4) r)) occ2 used))))))))
+           (cur (if (and (not (null ecw)) (or (not (null ein)) (not (null eout))) (fx>= (vec-ref iv 2) 0)
+                         (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv))
+                         (fx>= vid 0) (fx< vid loc-n))
+                  (i64-vec-ref loc-v vid) -1))
+           (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv))
+           (skip0 (or (fx< cur 0)
+                      (and (numberp t0) (fx>= t0 0) (fx< t0 loc-n) (fx= (i64-vec-ref loc-v t0) cur))
+                      (and (numberp t2) (fx>= t2 0) (fx< t2 loc-n) (fx= (i64-vec-ref loc-v t2) cur)))))
+      (if skip0
+        (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-v loc-n occ used active spills wm pm)
+        (let* ((chs (if (fx> (vec-len cx) 16) (get (vec-ref cx 16) vid) nil))
+               ((lv1 !i64-vec) (if (null chs) (i64-vec-set loc-v loc-n 0)
+                                 (xa-air-ra-recoal-has-reg-p chs cur loc-v loc-n))))
+          (if (not (fx= (i64-vec-ref lv1 loc-n) 0))
+            (xa-air-ra-lx-recoal-loop (cdr ivs) cx lv1 loc-n occ used active spills wm pm)
+            (let* ((code (xa-air-ra-lx-cand-code iv (vec-ref cx 3)))
+                   (pmask (vec-ref cx 7))
+                   (cmask (cond ((null code) 0)
+                                ((and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class iv)))
+                                 (xa-air-ra-bm-andnot (vec-ref pmask 1) (vec-ref pmask 0)))
+                                (t (vec-ref pmask code))))
+                   (elig (if (null code) 0
+                           (fxand (xa-air-ra-bm-andnot cmask (xa-air-ra-lx-clob-mask iv cx)) used)))
+                   (rs (xa-air-ra-iv-ranges iv))
+                   (wmask (if (fx= elig 0) 0 (fxor elig (fxshl 1 cur))))
+                   ((lv2 !i64-vec)
+                    (if (fx= elig 0) (i64-vec-set lv1 loc-n -1)
+                      (xa-air-ra-pw-add-v ein eout vid t lv1 loc-n ecw wmask nil occ rs 0 cur (vec-ref cx 11))))
+                   (r (i64-vec-ref lv2 loc-n)))
+              (if (fx< r 0)
+                (xa-air-ra-lx-recoal-loop (cdr ivs) cx lv2 loc-n occ used active spills wm pm)
+                (let* ((occ1 (vec-set occ cur (xa-air-ra-occ-drop-vid (vec-ref occ cur) vid nil)))
+                       (occ2 (vec-set occ1 r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ1 r)))))
+                  (xa-air-ra-lx-recoal-loop (cdr ivs) cx (i64-vec-set lv2 vid r) loc-n occ2
+                    used active spills wm pm))))))))))
 ;; Computes target-aware loop-depth + mandatory-spine spill weights, reusing precomputed `dv0` via single-pass `xa-air-ra-wv-blks-c`.
 (def xa-air-ra-compute-weights-impl-dv (order blks vregs target dv0)
   (let ((dv (if (null dv0) (xa-air-ra-loop-depths order blks) dv0))

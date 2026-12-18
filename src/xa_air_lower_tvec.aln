@@ -195,7 +195,7 @@
          (st3 (if (null cr)
                 st2
                 (let* ((s0 (if bce (cdr (cdr cr)) (xa-air-h2l-finish-local-trap-blk "bounds" tblk src (cdr (cdr cr)))))
-                       (s1 (if known s0 (xa-air-h2l-tvec-emit-trap-blk gblk rtn x-op i-op src s0))))
+                       (s1 (if known s0 (xa-air-h2l-close-trap-call rtn x-op i-op src (xa-air-h2l-open-blk gblk nil (list "cold") s0)))))
                   (xa-air-h2l-open-blk (car cr) (if (null (nth 1 cr)) nil (list (list (nth 1 cr) "i64" nil))) nil s1))))
          (ui-op (if (and (not (null cr)) (not (null (nth 1 cr)))) (list 'var (nth 1 cr)) nil))
          (er (xa-air-h2l-tvec-load-raw ek x-op ui-op const-k st3)))
@@ -242,9 +242,6 @@
          (brl (xa-air-h2l-fresh-blk (cdr cr))))
     (cons (car brl)
       (cons nil (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) nil tblk nil src) (cdr brl))))))
-;; Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error.
-(def- xa-air-h2l-tvec-emit-trap-blk (tblk rtn x-op i-op src st)
-  (xa-air-h2l-close-trap-call rtn x-op i-op src (xa-air-h2l-open-blk tblk nil (list "cold") st)))
 ;; Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
 ;; returns), then `unreachable`. Shared by the typed-vector and string reads.
 (def xa-air-h2l-close-trap-call (rtn x-op i-op src st)
@@ -431,12 +428,6 @@
     ((string-eq-at s 0 "__air_u_") (sub s 8 (len s)))
     ((string-eq-at s 0 "__air_lamu_") (cat "__air_lam_" (sub s 11 (len s))))
     (t nil)))
-;; True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
-(def- xa-air-wproof-k-ok-p (n)
-  (xa-air-lin-ok-p n))
-;; True when `c` is a peer coefficient `1 <= C <= 2^16`.
-(def- xa-air-wproof-c-ok-p (c)
-  (and (xa-air-lin-ok-p c) (>= c 1) (<= c 65536)))
 ;; Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
 ;; the passed smaller terms in reverse.
 (def- xa-air-wproof-ins-term (k c ts acc)
@@ -481,7 +472,7 @@
     (t
      (let ((j (xa-sb-get-val (car (car ts)) pos))
            (c (* sign (cdr (car ts)))))
-       (if (or (not (numberp j)) (= j i) (not (xa-air-wproof-c-ok-p c)))
+       (if (or (not (numberp j)) (= j i) (not (and (xa-air-lin-ok-p c) (>= c 1) (<= c 65536))))
          'bad
          (xa-air-wproof-solve-terms (cdr ts) r sign pos i (xa-air-wproof-ins-term j c acc nil)))))))
 ;; Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
@@ -496,7 +487,7 @@
              (cn (xa-air-wproof-solve-terms (cdr d) r sign pos i nil)))
         (cond
           ((eq cn 'bad) nil)
-          ((not (xa-air-wproof-k-ok-p k)) nil)
+          ((not (xa-air-lin-ok-p k)) nil)
           ((and (null cn) (< k 0)) nil)
           ((fx> (xa-list-len cn) 4) nil)
           (t (cons i (cons k cn))))))))
@@ -1339,7 +1330,7 @@
                     (xa-air-mk-blk (xa-air-blk-id b0) (xa-air-blk-name b0)
                       (xa-air-wproof-reparam (xa-air-blk-params b0) 0 efs ps nil)
                       (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0))))
-             (nblocks (if (eq nb0 b0) blocks (xa-air-wproof-vec-with blocks 0 nb0))))
+             (nblocks (if (eq nb0 b0) blocks (xa-air-list-to-vec (xa-air-wproof-vec-with-loop blocks (fx- (vec-len blocks) 1) 0 nb0 nil)))))
         (xa-air-mk-fn (xa-air-fn-name fn) nps (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblocks
           (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-wproof-drop-final attrs nil))))))
 ;; Parameters `ps` without W13-C claim facts (C-F2: no `cert`, `len-lin` or `shape` fact reaches AIR-L); `ps` itself
@@ -1382,9 +1373,6 @@
         (cons (list (nth 0 b) (xa-air-wproof-strip-ps (nth 1 b))
                 (if (xa-air-wproof-insts-claim-p (nth 2 b)) (xa-air-wproof-strip-insts (nth 2 b) nil) (nth 2 b)) (nth 3 b) (nth 4 b))
           acc)))))
-;; Copy of vector `v` with slot `i` replaced by `x`.
-(def- xa-air-wproof-vec-with (v i x)
-  (xa-air-list-to-vec (xa-air-wproof-vec-with-loop v (fx- (vec-len v) 1) i x nil)))
 ;; Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
 (def- xa-air-wproof-vec-with-loop (v k i x acc)
   (if (fx< k 0) acc (xa-air-wproof-vec-with-loop v (fx- k 1) i x (cons (if (fx= k i) x (vec-ref v k)) acc))))
@@ -2272,9 +2260,6 @@
          (xa-air-wproof-reach-v-push (cdr ns) work nbr seen acc))))
     ((null work) (cons seen acc))
     (t (xa-air-wproof-reach-v-push (vec-ref nbr (car work)) (cdr work) nbr seen acc))))
-;; Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
-(def- xa-air-wproof-reach-v (work (nbr vec) (seen !i64-vec) acc)
-  (xa-air-wproof-reach-v-push work nil nbr seen acc))
 ;; Dense `!i64-vec` backward reachability marking `seen` on push through predecessor map `nbr`.
 (def- xa-air-wproof-reach-m-push (ns work nbr (seen !i64-vec)) -> !i64-vec
   (cond
@@ -2318,7 +2303,7 @@
                  (qsuccs (vec-ref sm q)))
             (if (null qsuccs)
               direct
-              (let* ((fwr (xa-air-wproof-reach-v qsuccs sm (i64-vec-make nb 0) nil))
+              (let* ((fwr (xa-air-wproof-reach-v-push qsuccs nil sm (i64-vec-make nb 0) nil))
                      (around (not (fx= (i64-vec-ref (car fwr) p) 0))))
                 (if (not around)
                   direct
@@ -2632,9 +2617,6 @@
 ;; Live `tag0` set at the end of `insts[j..n)` starting from `fx`.
 (def- xa-air-l-r1w-fx-insts (insts j n fx)
   (if (fx>= j n) fx (xa-air-l-r1w-fx-insts insts (fx+ j 1) n (xa-air-l-r1w-fx-step insts j fx))))
-;; Map intersection of `tag0` set `b` against key list `ks`.
-(def- xa-air-l-r1w-fx-inter (ks b acc)
-  (cond ((null ks) acc) ((has b (car ks)) (xa-air-l-r1w-fx-inter (cdr ks) b (put acc (car ks) t))) (t (xa-air-l-r1w-fx-inter (cdr ks) b acc))))
 ;; Seed block 0 and every `handler` block in `blocks[b..nb)` with empty `(map)` so handler edges participate in joins.
 (def- xa-air-l-r1w-fx-seed (blocks b nb m)
   (if (fx>= b nb) m
@@ -2690,12 +2672,17 @@
         (let* ((sfx (if (and (not (null bt0)) (fx= idx (car bt0))) (cdr bt0) src-fx))
                (efx (xa-air-l-r1w-fx-bind (xa-air-blk-params (vec-ref blocks bi)) (nth 2 br) sfx sfx))
                (old (get in-m bi)))
-          (if (null old)
-            (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi efx) t)
-            (let ((jn (xa-air-l-r1w-fx-inter (map-keys old) efx (map))))
-              (if (fx= (map-len jn) (map-len old))
-                (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx in-m chg)
-                (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi jn) t)))))))))
+          (cond
+            ((null old) (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi efx) t))
+            ((or (eq old efx) (fx= (map-len old) 0))
+             (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx in-m chg))
+            ((fx= (map-len efx) 0)
+             (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi efx) t))
+            (t
+             (let ((jn (map-fold (lambda (acc k _v) (if (has efx k) (put acc k t) acc)) (map) old)))
+               (if (fx= (map-len jn) (map-len old))
+                 (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx in-m chg)
+                 (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi jn) t))))))))))
 ;; One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
 (def- xa-air-l-r1w-fx-pass (blocks b nb blkidx rt0-p in-m chg)
   (if (fx>= b nb) (cons in-m chg)
