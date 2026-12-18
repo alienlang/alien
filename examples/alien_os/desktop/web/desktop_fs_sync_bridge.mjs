@@ -1,7 +1,7 @@
 // examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs -- Strictly lazy-loaded, SHA-256-verified
 // Wasm32 bridge for the 2-Node AOSYNC1 Authenticated Merkle Sync sandbox (alien_fs_sync.wasm).
-// Cold boot performs ZERO fetches of alien_fs_sync.wasm. Enforces 0 Wasm imports, exact 20-export
-// ABI set (6 ABI + 14 Alien runtime exports), BigInt negative-sentinel mapping, post-call
+// Cold boot performs ZERO fetches of alien_fs_sync.wasm. Enforces 0 Wasm imports, exact 22-export
+// ABI set (6 ABI + 16 Alien runtime exports), BigInt negative-sentinel mapping, post-call
 // memory.buffer re-reads + bounds validation, and authEpoch lock-fence invalidation with zero-fill reset.
 // Zero DOM HTML sinks or dynamic code evaluation; <= 240 LOC.
 
@@ -24,7 +24,8 @@ export const EXPECTED_FS_SYNC_EXPORTS = Object.freeze([
   'memory', 'fs_sync_req_ptr', 'fs_sync_cmd', 'fs_sync_resp_ptr', 'fs_sync_resp_len', 'fs_sync_reset',
   'alien_wasm_alloc', 'alien_wasm_free', 'alien_wasm_reset', 'alien_abi_version', 'alien_last_error',
   'alien_wasm_gc_stress', 'alien_wasm_gc_stress_count', 'alien_out_ptr', 'alien_out_len',
-  'alien_out_reset', 'alien_exit_code', 'alien_lib_init', 'alien_lib_thread_detach', 'alien_lib_shutdown',
+  'alien_out_reset', 'alien_exit_code', 'alien_lib_init', 'alien_lib_thread_detach',
+  'alien_lib_thread_trim', 'alien_gc_stats', 'alien_lib_shutdown',
 ]);
 const EXPECTED_EXPORT_SET = new Set(EXPECTED_FS_SYNC_EXPORTS);
 
