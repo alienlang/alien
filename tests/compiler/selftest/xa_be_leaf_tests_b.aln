@@ -1982,17 +1982,39 @@
                 "  (= (va i64) (l.sar wa (i 3))) (l.store (type i64) pa (i 0) va) (ret ok))"
                 " (block ca () (attrs cold) (= (oa val) (h.const (i 0))) (= (ra val) (call.rt (sym rt_ffi_write_i64) p oa ba) (cap ffi)) (jump cdj ra))"
                 " (block cdj ((dead val)) (ret ok))))"))
+         ;; 10. `u64-be` intermediate `av` block carrying branch-sunk pure instructions (`l.val.bits` + `l.shr`) used in `sa`.
+         (f-be-sunk
+           (cat "(air-module m (func f ((p val) (x val) (i val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps ffi))"
+                " (block entry ((p val) (x val) (i val)) (= (wp i64) (l.val.bits p)) (= (gp b1) (l.gt wp (i 0))) (br gp g1 bad))"
+                " (block g1 () (= (wi i64) (l.val.bits i)) (= (gi0 b1) (l.ge wi (i 0))) (br gi0 g2 bad))"
+                " (block g2 () (= (gi1 b1) (l.le wi (i 8192))) (br gi1 go bad))"
+                " (block bad () (= (neg val) (h.const (i -1))) (ret neg))"
+                " (block go () (= (wx i64) (l.val.bits x)) (= (tx i64) (l.and wx (i 7))) (= (cx b1) (l.eq tx (i 0))) (br cx lb0 lb1))"
+                " (block lb0 () (= (u0 i64) (l.sar wx (i 3))) (jump lb2 u0))"
+                " (block lb1 () (attrs cold) (= (u1 i64) (call.rt (sym rt_w1d_val_to_low_u64) x)) (jump lb2 u1))"
+                " (block lb2 ((u i64)) (= (ua i64) (l.xor u (i 1))) (= (ba val) (call.rt (sym rt_w1d_u64_to_val) ua))"
+                "  (= (wa i64) (l.val.bits ba)) (= (ta i64) (l.and wa (i 7))) (= (fa b1) (l.eq ta (i 0))) (br fa av c0))"
+                " (block av () (= (wp2 i64) (l.val.bits p)) (= (ba0 i64) (l.shr wp2 (i 3))) (= (qa b1) (l.ge wa (i 0))) (br qa sa c1))"
+                " (block sa () (= (pa ptr) (l.i64.to.ptr ba0) (cap ffi)) (= (io i64) (l.sar wi (i 3)))"
+                "  (= (va i64) (l.shr wa (i 3))) (= (bsa i64) (l.bswap va)) (l.storex (type i64) pa io (i 1) (i 8) bsa) (jump shj))"
+                " (block c0 () (attrs cold) (= (a80 i64) (l.add wi (i 64))) (= (o80 val) (l.fix.word a80) (attr tag0 t))"
+                "  (= (r0 val) (call.rt (sym rt_ffi_write_u64_be) p o80 ba) (cap ffi)) (jump shj))"
+                " (block c1 () (attrs cold) (= (a81 i64) (l.add wi (i 64))) (= (o81 val) (l.fix.word a81) (attr tag0 t))"
+                "  (= (r1 val) (call.rt (sym rt_ffi_write_u64_be) p o81 ba) (cap ffi)) (jump shj))"
+                " (block shj () (= (ok val) (h.const (i 0))) (ret ok))))"))
          (u-ret (xa-be-leaf-st-unify f-same-ret cpu "i64"))
          (u-d8 (xa-be-leaf-st-unify f-disp8 cpui "i64"))
          (u-fw (xa-be-leaf-st-unify f-fixw cpui "i64"))
          (u-bed8 (xa-be-leaf-st-unify f-be-d8 cpui "i64"))
-         (u-hret (xa-be-leaf-st-unify f-hop-ret cpu "i64")))
+         (u-hret (xa-be-leaf-st-unify f-hop-ret cpu "i64"))
+         (u-besunk (xa-be-leaf-st-unify f-be-sunk cpui "i64")))
     (list
       (list "r3w-shj-direct-same-ret-tier1" (xa-be-leaf-st-sum u-ret) (list '("raw-ptr56" "raw-u64-mod") '("i64") 0))
       (list "r3w-shj-nonzero-disp-3inst-cold-tier1" (xa-be-leaf-st-sum u-d8) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
       (list "r3w-shj-2inst-fixword-cold-tier1" (xa-be-leaf-st-sum u-fw) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
       (list "r3w-shj-u64be-disp8-3inst-tier1" (xa-be-leaf-st-sum u-bed8) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0))
-      (list "r3w-shj-1hop-empty-ret-tier1" (xa-be-leaf-st-sum u-hret) (list '("raw-ptr56" "raw-u64-mod") '("i64") 0)))))
+      (list "r3w-shj-1hop-empty-ret-tier1" (xa-be-leaf-st-sum u-hret) (list '("raw-ptr56" "raw-u64-mod") '("i64") 0))
+      (list "r3w-shj-u64be-ffv-sunk-pure-tier1" (xa-be-leaf-st-sum u-besunk) (list '("raw-ptr56" "raw-u64-mod" "raw-i64-61") '("i64") 0)))))
 
 ;; Soundness negative selftests for store-block-keyed R3w, part 1 (body effects & exit divergence).
 (def xa-be-leaf-st-r3w-shj-neg-a-cases ()
@@ -2176,12 +2198,52 @@
                 " (block ca () (attrs cold) (= (o0 val) (l.fix.word wi) (attr tag0 t))"
                 "  (= (ra val) (call.rt (sym rt_ffi_write_i64) p o0 ba) (cap ffi)) (jump shj))"
                 " (block shj () (= (ok val) (h.const (i 0))) (ret ok))))"))
+         (f-ffvesc
+           (cat "(air-module m (func f ((p val) (x val) (i val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps ffi))"
+                " (block entry ((p val) (x val) (i val)) (= (wp i64) (l.val.bits p)) (= (gp b1) (l.gt wp (i 0))) (br gp g1 bad))"
+                " (block g1 () (= (wi i64) (l.val.bits i)) (= (gi0 b1) (l.ge wi (i 0))) (br gi0 g2 bad))"
+                " (block g2 () (= (gi1 b1) (l.le wi (i 8192))) (br gi1 go bad))"
+                " (block bad () (= (neg val) (h.const (i -1))) (ret neg))"
+                " (block go () (= (wx i64) (l.val.bits x)) (= (tx i64) (l.and wx (i 7))) (= (cx b1) (l.eq tx (i 0))) (br cx lb0 lb1))"
+                " (block lb0 () (= (u0 i64) (l.sar wx (i 3))) (jump lb2 u0))"
+                " (block lb1 () (attrs cold) (= (u1 i64) (call.rt (sym rt_w1d_val_to_low_u64) x)) (jump lb2 u1))"
+                " (block lb2 ((u i64)) (= (ua i64) (l.xor u (i 1))) (= (ba val) (call.rt (sym rt_w1d_u64_to_val) ua))"
+                "  (= (wa i64) (l.val.bits ba)) (= (ta i64) (l.and wa (i 7))) (= (fa b1) (l.eq ta (i 0))) (br fa av c0))"
+                " (block av () (= (a8 i64) (l.add wi (i 64))) (= (qa b1) (l.ge wa (i 0))) (br qa sa c1))"
+                " (block sa () (= (ba0 i64) (l.shr wp (i 3))) (= (pa ptr) (l.i64.to.ptr ba0) (cap ffi)) (= (io i64) (l.sar wi (i 3)))"
+                "  (= (va i64) (l.shr wa (i 3))) (= (bsa i64) (l.bswap va)) (l.storex (type i64) pa io (i 1) (i 8) bsa) (jump shj))"
+                " (block c0 () (attrs cold) (= (a80 i64) (l.add wi (i 64))) (= (o80 val) (l.fix.word a80) (attr tag0 t))"
+                "  (= (r0 val) (call.rt (sym rt_ffi_write_u64_be) p o80 ba) (cap ffi)) (jump shj))"
+                " (block c1 () (attrs cold) (= (o81 val) (l.fix.word a8) (attr tag0 t))"
+                "  (= (r1 val) (call.rt (sym rt_ffi_write_u64_be) p o81 ba) (cap ffi)) (jump shj))"
+                " (block shj () (= (ok val) (h.const (i 0))) (ret ok))))"))
+         (f-ffvgei
+           (cat "(air-module m (func f ((p val) (x val) (i val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps ffi))"
+                " (block entry ((p val) (x val) (i val)) (= (wp i64) (l.val.bits p)) (= (gp b1) (l.gt wp (i 0))) (br gp g1 bad))"
+                " (block g1 () (= (wi i64) (l.val.bits i)) (= (gi0 b1) (l.ge wi (i 0))) (br gi0 g2 bad))"
+                " (block g2 () (= (gi1 b1) (l.le wi (i 8192))) (br gi1 go bad))"
+                " (block bad () (= (neg val) (h.const (i -1))) (ret neg))"
+                " (block go () (= (wx i64) (l.val.bits x)) (= (tx i64) (l.and wx (i 7))) (= (cx b1) (l.eq tx (i 0))) (br cx lb0 lb1))"
+                " (block lb0 () (= (u0 i64) (l.sar wx (i 3))) (jump lb2 u0))"
+                " (block lb1 () (attrs cold) (= (u1 i64) (call.rt (sym rt_w1d_val_to_low_u64) x)) (jump lb2 u1))"
+                " (block lb2 ((u i64)) (= (ua i64) (l.xor u (i 1))) (= (ba val) (call.rt (sym rt_w1d_u64_to_val) ua))"
+                "  (= (wa i64) (l.val.bits ba)) (= (ta i64) (l.and wa (i 7))) (= (fa b1) (l.eq ta (i 0))) (br fa av c0))"
+                " (block av () (= (wa2 i64) (l.val.bits ba)) (= (qa b1) (l.ge wa2 (i 0))) (br qa sa c1))"
+                " (block sa () (= (ba0 i64) (l.shr wp (i 3))) (= (pa ptr) (l.i64.to.ptr ba0) (cap ffi)) (= (io i64) (l.sar wi (i 3)))"
+                "  (= (va i64) (l.shr wa (i 3))) (= (bsa i64) (l.bswap va)) (l.storex (type i64) pa io (i 1) (i 8) bsa) (jump shj))"
+                " (block c0 () (attrs cold) (= (a80 i64) (l.add wi (i 64))) (= (o80 val) (l.fix.word a80) (attr tag0 t))"
+                "  (= (r0 val) (call.rt (sym rt_ffi_write_u64_be) p o80 ba) (cap ffi)) (jump shj))"
+                " (block c1 () (attrs cold) (= (a81 i64) (l.add wi (i 64))) (= (o81 val) (l.fix.word a81) (attr tag0 t))"
+                "  (= (r1 val) (call.rt (sym rt_ffi_write_u64_be) p o81 ba) (cap ffi)) (jump shj))"
+                " (block shj () (= (ok val) (h.const (i 0))) (ret ok))))"))
          (rmpsb (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-mpsb "f") cpu "i64"))
          (rmpcb (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-mpcb "f") cpu "i64"))
          (rdovf (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-dovf "f") '(("p" . "i64") ("x" . "i64") ("i" . "i64")) "i64"))
          (rhobs (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-hobs "f") cpu "i64"))
          (rejn (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-ejn "f") '(("p" . "c-ptr") ("x" . "i64") ("dead" . "i64")) "i64"))
-         (rdzero (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-dzero "f") cpui "i64")))
+         (rdzero (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-dzero "f") cpui "i64"))
+         (rffvesc (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-ffvesc "f") cpui "i64"))
+         (rffvgei (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn f-ffvgei "f") cpui "i64")))
     (list
       (list "r3w-neg-multi-pred-store-blk-declines" (xa-be-leaf-st-unify f-mpsb cpu "i64") nil)
       (list "r3w-neg-multi-pred-cold-blk-refuses" (eq (xa-be-leaf-rw-r3w rmpcb "sa") 'fail) t)
@@ -2196,6 +2258,14 @@
              (eq (xa-be-leaf-rw-r3w rhobs "sa") 'fail))
         t)
       (list "r3w-neg-entry-join-dead-param-mismatch" (eq (xa-be-leaf-rw-r3w rejn "sa") 'fail) t)
+      (list "r3w-neg-u64be-ffv-pre-escapes-c1-refuses"
+        (and (null (xa-be-leaf-st-unify f-ffvesc cpui "i64"))
+             (eq (xa-be-leaf-rw-r3w rffvesc "sa") 'fail))
+        t)
+      (list "r3w-neg-u64be-ffv-gei-uses-pre-refuses"
+        (and (null (xa-be-leaf-st-unify f-ffvgei cpui "i64"))
+             (eq (xa-be-leaf-rw-r3w rffvgei "sa") 'fail))
+        t)
       (list "r3w-useb-local-defs-and-single-entry-edges"
         (and (xa-be-leaf-rw-local-defs-p rmpcb (xa-be-leaf-rw-blk rmpcb "sa"))
              (xa-be-leaf-rw-local-defs-p rmpcb (xa-be-leaf-rw-blk rmpcb "ca"))
@@ -2401,13 +2471,14 @@
            (ok1 (and ok (equal (nth 0 r0) (list 'var nxt)))))
       (xa-be-leaf-st-r10s-uf-scale (fx+ i 1) n (nth 1 r0) (fx+ hops (nth 2 r0)) ok1))))
 (def- xa-be-leaf-st-r10s-uf-bin (k stride n ds)
-  (if (fx>= stride n)
-    ds
-    (if (fx>= (fx+ k stride) n)
-      (xa-be-leaf-st-r10s-uf-bin 0 (fxshl stride 1) n ds)
-      (let ((nxt (cat "b" (str (fx+ k stride)))))
-        (xa-be-leaf-st-r10s-uf-bin (fx+ k (fxshl stride 1)) stride n
-          (xa-be-leaf-rw-uf-bind (cat "b" (str k)) nxt (list 'var nxt) ds))))))
+  (cond
+    ((fx>= stride n) ds)
+    ((fx>= (fx+ k stride) n)
+     (xa-be-leaf-st-r10s-uf-bin 0 (fxshl stride 1) n ds))
+    (t
+     (let ((nxt (cat "b" (str (fx+ k stride)))))
+       (xa-be-leaf-st-r10s-uf-bin (fx+ k (fxshl stride 1)) stride n
+         (xa-be-leaf-rw-uf-bind (cat "b" (str k)) nxt (list 'var nxt) ds))))))
 (def- xa-be-leaf-st-r10s-uf-bin-probe (i n ds hops ok)
   (if (fx>= i n)
     (cons ok hops)
