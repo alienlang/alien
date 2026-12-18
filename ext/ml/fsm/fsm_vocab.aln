@@ -1,0 +1,311 @@
+;;; src/fsm_vocab.aln -- 100% Pure-Alien VocabTrie flat arena builder with DFS subtree ranges & 4-bit certificates.
+
+(module fsm_vocab
+  (import fsm_layout :as L)
+  (export vocab-init vocab-valid? vocab-fingerprint-ok?)
+
+  ;; Validate monotonic token offsets: off[0] == 0, 0 <= off[i] <= off[i+1] <= tot_len, and max token len <= 256
+  (def- check-offsets-loop ((offs int) (i i64) (v i64) (prev i64) (tot-len i64)) -> bool !ffi
+    (if (fx> i v)
+      t
+      (let ((cur (ffi-read-i32 offs (fxshl i 2))))
+        (if (or (fx< cur prev) (fx> cur tot-len) (fx> (fx- cur prev) 256))
+          nil
+          (check-offsets-loop offs (fx+ i 1) v cur tot-len)))))
+
+  (def- hash-bytes-loop ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+    (if (fx>= i n)
+      h
+      (hash-bytes-loop p (fx+ i 1) n (L/mix56 h (ffi-read-u8 p i)))))
+
+  (def- hash-i32-loop ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+    (if (fx>= i n)
+      h
+      (hash-i32-loop p (fx+ i 1) n (L/mix56 h (ffi-read-i32 p (fxshl i 2))))))
+
+  (def- fill-i32-loop ((p int) (i i64) (n i64) (val i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-i32 p (fxshl i 2) val)
+        (fill-i32-loop p (fx+ i 1) n val))))
+
+  ;; Validate and copy deduplicated EOS IDs into vocab arena, setting is_eos[tok] = 1
+  (def- copy-eos-loop ((eos-in int) (i i64) (n i64) (v i64)
+                       (eos-out int) (is-eos-out int) (cnt i64)) -> i64 !ffi
+    (if (fx>= i n)
+      cnt
+      (let ((tid (ffi-read-i32 eos-in (fxshl i 2))))
+        (cond
+          ((or (fx< tid 0) (fx>= tid v)) (L/ERR_INVALID))
+          ((fx= (ffi-read-u8 is-eos-out tid) 1)
+           (copy-eos-loop eos-in (fx+ i 1) n v eos-out is-eos-out cnt))
+          ((fx>= cnt (L/MAX_EOS)) (L/ERR_INVALID))
+          (t
+           (progn
+             (ffi-write-u8 is-eos-out tid 1)
+             (ffi-write-i32 eos-out (fxshl cnt 2) tid)
+             (copy-eos-loop eos-in (fx+ i 1) n v eos-out is-eos-out (fx+ cnt 1))))))))
+
+  ;; Find existing child edge with byte b in linked edge list starting at e
+  (def- find-child-edge ((eb int) (enext int) (e i64) (b i64)) -> i64 !ffi
+    (cond
+      ((fx< e 0) -1)
+      ((fx= (ffi-read-u8 eb e) b) e)
+      (t (find-child-edge eb enext (ffi-read-i32 enext (fxshl e 2)) b))))
+
+  ;; Insert bytes [pos .. end) of a normal token into linked trie arrays
+  (def- insert-tok-bytes ((tbytes int) (pos i64) (end i64) (node i64)
+                          (first-child int) (eb int) (echild int) (enext int) (mdata int)) -> i64 !ffi
+    (if (fx>= pos end)
+      node
+      (let* ((b (ffi-read-u8 tbytes pos))
+             (head (ffi-read-i32 first-child (fxshl node 2)))
+             (found (find-child-edge eb enext head b)))
+        (if (fx>= found 0)
+          (insert-tok-bytes tbytes (fx+ pos 1) end (ffi-read-i32 echild (fxshl found 2))
+                            first-child eb echild enext mdata)
+          (let* ((nn (ffi-read-i32 mdata 0))
+                 (ne (ffi-read-i32 mdata 4)))
+            (ffi-write-i32 mdata 0 (fx+ nn 1))
+            (ffi-write-i32 mdata 4 (fx+ ne 1))
+            (ffi-write-i32 first-child (fxshl nn 2) -1)
+            (ffi-write-u8 eb ne b)
+            (ffi-write-i32 echild (fxshl ne 2) nn)
+            (ffi-write-i32 enext (fxshl ne 2) head)
+            (ffi-write-i32 first-child (fxshl node 2) ne)
+            (insert-tok-bytes tbytes (fx+ pos 1) end nn
+                              first-child eb echild enext mdata))))))
+
+  ;; Insert all normal, non-empty, non-EOS tokens into linked trie
+  (def- insert-all-toks ((v i64) (t i64) (toff int) (tbytes int) (is-eos int) (spec int)
+                         (first-child int) (eb int) (echild int) (enext int)
+                         (first-tok int) (next-tok int) (mdata int)) -> i64 !ffi
+    (if (fx>= t v)
+      0
+      (let* ((p0 (ffi-read-i32 toff (fxshl t 2)))
+             (p1 (ffi-read-i32 toff (fxshl (fx+ t 1) 2)))
+             (is-e (ffi-read-u8 is-eos t))
+             (is-s (ffi-read-u8 spec t)))
+        (if (and (fx= is-e 0) (fx= is-s 0) (fx> p1 p0))
+          (let* ((leaf (insert-tok-bytes tbytes p0 p1 0 first-child eb echild enext mdata))
+                 (old-ft (ffi-read-i32 first-tok (fxshl leaf 2))))
+            (ffi-write-i32 next-tok (fxshl t 2) old-ft)
+            (ffi-write-i32 first-tok (fxshl leaf 2) t)
+            (ffi-write-i32 mdata 8 (fx+ (ffi-read-i32 mdata 8) 1))
+            (insert-all-toks v (fx+ t 1) toff tbytes is-eos spec
+                             first-child eb echild enext first-tok next-tok mdata))
+          (insert-all-toks v (fx+ t 1) toff tbytes is-eos spec
+                           first-child eb echild enext first-tok next-tok mdata)))))
+
+  ;; Pack linked edges of node u into contiguous edge_byte / edge_child arrays
+  (def- pack-node-edges ((e i64) (eb int) (echild int) (enext int)
+                         (out-eb int) (out-ec int) (cur-e i64)) -> i64 !ffi
+    (if (fx< e 0)
+      cur-e
+      (progn
+        (ffi-write-u8 out-eb cur-e (ffi-read-u8 eb e))
+        (ffi-write-i32 out-ec (fxshl cur-e 2) (ffi-read-i32 echild (fxshl e 2)))
+        (pack-node-edges (ffi-read-i32 enext (fxshl e 2)) eb echild enext out-eb out-ec (fx+ cur-e 1)))))
+
+  (def- pack-all-edges ((u i64) (nn i64) (first-child int) (eb int) (echild int) (enext int)
+                        (out-eoff int) (out-ecnt int) (out-eb int) (out-ec int) (cur-e i64)) -> i64 !ffi
+    (if (fx>= u nn)
+      cur-e
+      (let* ((start cur-e)
+             (end (pack-node-edges (ffi-read-i32 first-child (fxshl u 2)) eb echild enext out-eb out-ec start)))
+        (ffi-write-i32 out-eoff (fxshl u 2) start)
+        (ffi-write-i32 out-ecnt (fxshl u 2) (fx- end start))
+        (pack-all-edges (fx+ u 1) nn first-child eb echild enext out-eoff out-ecnt out-eb out-ec end))))
+
+  ;; Emit terminal tokens on node u into trie_toks[]
+  (def- emit-node-toks ((tid i64) (next-tok int) (out-toks int) (cur-t i64)) -> i64 !ffi
+    (if (fx< tid 0)
+      cur-t
+      (progn
+        (ffi-write-i32 out-toks (fxshl cur-t 2) tid)
+        (emit-node-toks (ffi-read-i32 next-tok (fxshl tid 2)) next-tok out-toks (fx+ cur-t 1)))))
+
+  ;; Compute AND of (byte-class-bits(edge_byte) & cmask[child]) over node u's outgoing edges
+  (def- compute-node-cmask ((e i64) (end i64) (out-eb int) (out-ec int) (out-cmask int) (acc i64)) -> i64 !ffi
+    (if (fx>= e end)
+      acc
+      (let* ((b (ffi-read-u8 out-eb e))
+             (ch (ffi-read-i32 out-ec (fxshl e 2)))
+             (cb (L/byte-class-bits b))
+             (cm (ffi-read-u8 out-cmask ch)))
+        (compute-node-cmask (fx+ e 1) end out-eb out-ec out-cmask (fxand acc (fxand cb cm))))))
+
+  (def- push-children ((e i64) (end i64) (out-ec int) (stk-node int) (stk-phase int) (sp i64)) -> i64 !ffi
+    (if (fx>= e end)
+      sp
+      (let ((ch (ffi-read-i32 out-ec (fxshl e 2))))
+        (ffi-write-i32 stk-node (fxshl sp 2) ch)
+        (ffi-write-u8 stk-phase sp 0)
+        (push-children (fx+ e 1) end out-ec stk-node stk-phase (fx+ sp 1)))))
+
+  ;; Iterative DFS over packed trie computing contiguous sub_begin/sub_end AND bottom-up 4-bit node_cmask
+  (def- dfs-pack-loop ((sp i64) (stk-node int) (stk-phase int)
+                       (first-tok int) (next-tok int)
+                       (out-eoff int) (out-ecnt int) (out-eb int) (out-ec int)
+                       (out-sub-b int) (out-sub-e int) (out-cmask int) (out-toks int)
+                       (cur-t i64)) -> i64 !ffi
+    (if (fx<= sp 0)
+      cur-t
+      (let* ((top (fx- sp 1))
+             (u (ffi-read-i32 stk-node (fxshl top 2)))
+             (ph (ffi-read-u8 stk-phase top)))
+        (if (fx= ph 0)
+          (let* ((_sb (ffi-write-i32 out-sub-b (fxshl u 2) cur-t))
+                 (cur-t1 (emit-node-toks (ffi-read-i32 first-tok (fxshl u 2)) next-tok out-toks cur-t))
+                 (_ph (ffi-write-u8 stk-phase top 1))
+                 (e0 (ffi-read-i32 out-eoff (fxshl u 2)))
+                 (ec (ffi-read-i32 out-ecnt (fxshl u 2)))
+                 (sp1 (push-children e0 (fx+ e0 ec) out-ec stk-node stk-phase sp)))
+            (dfs-pack-loop sp1 stk-node stk-phase first-tok next-tok
+                           out-eoff out-ecnt out-eb out-ec out-sub-b out-sub-e out-cmask out-toks cur-t1))
+          (let* ((_se (ffi-write-i32 out-sub-e (fxshl u 2) cur-t))
+                 (e0 (ffi-read-i32 out-eoff (fxshl u 2)))
+                 (ec (ffi-read-i32 out-ecnt (fxshl u 2)))
+                 (cm (compute-node-cmask e0 (fx+ e0 ec) out-eb out-ec out-cmask 15)))
+            (ffi-write-u8 out-cmask u cm)
+            (dfs-pack-loop top stk-node stk-phase first-tok next-tok
+                           out-eoff out-ecnt out-eb out-ec out-sub-b out-sub-e out-cmask out-toks cur-t))))))
+
+  ;; Check VocabTrie header magic & ABI version
+  (def vocab-valid? ((vmem int)) -> bool !ffi
+    (if (or (ffi-ptr-null? vmem) (not (L/ptr-aligned? vmem 63)))
+      nil
+      (and (fx= (ffi-read-i64-fx vmem (L/VH_MAGIC)) (L/VOCAB_MAGIC))
+           (fx= (ffi-read-i64-fx vmem (L/VH_VERSION)) (L/ABI_VERSION)))))
+
+  (def vocab-fingerprint-ok? ((vmem int) (gmem int)) -> bool !ffi
+    (and (fx= (ffi-read-i64-fx vmem (L/VH_VOCAB_SIZE)) (ffi-read-i64-fx gmem (L/GH_VOCAB_SIZE)))
+         (fx= (ffi-read-i64-fx vmem (L/VH_TOTAL_TOK_BYTES)) (ffi-read-i64-fx gmem (L/GH_VOCAB_TOT_BYTES)))
+         (fx= (ffi-read-i64-fx vmem (L/VH_FINGERPRINT)) (ffi-read-i64-fx gmem (L/GH_VOCAB_FP)))))
+
+  ;; Public VocabTrie initializer (Section 6.2)
+  (def vocab-init ((vmem int) (vcap i64) (v i64) (tbytes int) (tbytes-len i64)
+                   (toffs int) (eos-ids int) (num-eos i64) (spec-flags int)) -> i64 !ffi
+    (cond
+      ((or (ffi-ptr-null? vmem) (not (L/ptr-aligned? vmem 63))) (L/ERR_INVALID))
+      ((or (fx< v 1) (fx> v (L/MAX_VOCAB)) (fx< tbytes-len 0)
+           (fx< num-eos 0) (fx> num-eos (L/MAX_EOS))) (L/ERR_INVALID))
+      ((or (ffi-ptr-null? toffs) (ffi-ptr-null? spec-flags)
+           (and (fx> tbytes-len 0) (ffi-ptr-null? tbytes))
+           (and (fx> num-eos 0) (ffi-ptr-null? eos-ids))) (L/ERR_INVALID))
+      ((fx< vcap (L/vocab-size-bytes-calc v tbytes-len)) (L/ERR_BUFFER))
+      ((or (L/ranges-overlap? vmem vcap tbytes tbytes-len)
+           (L/ranges-overlap? vmem vcap toffs (fxshl (fx+ v 1) 2))
+           (L/ranges-overlap? vmem vcap eos-ids (fxshl num-eos 2))
+           (L/ranges-overlap? vmem vcap spec-flags v)) (L/ERR_INVALID))
+      ((not (fx= (ffi-read-i32 toffs 0) 0)) (L/ERR_INVALID))
+      ((not (check-offsets-loop toffs 1 v 0 tbytes-len)) (L/ERR_INVALID))
+      (t
+       (let* ((tot-bytes (ffi-read-i32 toffs (fxshl v 2)))
+              (max-nodes (fx+ tot-bytes 2))
+              (max-edges (fx+ tot-bytes 1))
+              (off-toff (L/VH_HDR_SIZE))
+              (off-tbytes (L/align8 (fx+ off-toff (fxshl (fx+ v 1) 2))))
+              (off-eos (L/align8 (fx+ off-tbytes tot-bytes)))
+              (off-iseos (L/align8 (fx+ off-eos (fxshl (L/MAX_EOS) 2))))
+              (off-spec (L/align8 (fx+ off-iseos v)))
+              (_z0 (ffi-zeroize! vmem (L/VH_HDR_SIZE)))
+              (p-toff (ffi-ptr-add vmem off-toff))
+              (p-tbytes (ffi-ptr-add vmem off-tbytes))
+              (p-eos (ffi-ptr-add vmem off-eos))
+              (p-iseos (ffi-ptr-add vmem off-iseos))
+              (p-spec (ffi-ptr-add vmem off-spec))
+              (_c1 (ffi-copy-at p-toff 0 toffs 0 (fxshl (fx+ v 1) 2)))
+              (_c2 (if (fx> tot-bytes 0) (ffi-copy-at p-tbytes 0 tbytes 0 tot-bytes) 0))
+              (_z1 (ffi-zeroize! p-eos (fxshl (L/MAX_EOS) 2)))
+              (_z2 (ffi-zeroize! p-iseos v))
+              (_c3 (ffi-copy-at p-spec 0 spec-flags 0 v))
+              (actual-eos (copy-eos-loop eos-ids 0 num-eos v p-eos p-iseos 0)))
+         (if (fx< actual-eos 0)
+           actual-eos
+           (let* (;; Allocate single contiguous raw scratch block for O(B_vocab) trie build
+                  (s0 0)
+                  (s1 (L/align8 (fx+ s0 (fxshl max-nodes 2))))       ;; first-child
+                  (s2 (L/align8 (fx+ s1 max-edges)))                  ;; eb
+                  (s3 (L/align8 (fx+ s2 (fxshl max-edges 2))))        ;; echild
+                  (s4 (L/align8 (fx+ s3 (fxshl max-edges 2))))        ;; enext
+                  (s5 (L/align8 (fx+ s4 (fxshl max-nodes 2))))        ;; first-tok
+                  (s6 (L/align8 (fx+ s5 (fxshl v 2))))                ;; next-tok
+                  (s7 (L/align8 (fx+ s6 (fxshl (fx+ max-nodes 2) 2))));; stk-node
+                  (s8 (L/align8 (fx+ s7 (fx+ max-nodes 2))))          ;; stk-phase
+                  (scr-sz (L/align64 (fx+ s8 64)))                    ;; mdata (16B)
+                  (scr (ffi-alloc-buf scr-sz))
+                  (first-child (ffi-ptr-add scr s0))
+                  (eb (ffi-ptr-add scr s1))
+                  (echild (ffi-ptr-add scr s2))
+                  (enext (ffi-ptr-add scr s3))
+                  (first-tok (ffi-ptr-add scr s4))
+                  (next-tok (ffi-ptr-add scr s5))
+                  (stk-node (ffi-ptr-add scr s6))
+                  (stk-phase (ffi-ptr-add scr s7))
+                  (mdata (ffi-ptr-add scr s8))
+                  (_i1 (fill-i32-loop first-child 0 max-nodes -1))
+                  (_i2 (fill-i32-loop first-tok 0 max-nodes -1))
+                  (_i3 (fill-i32-loop next-tok 0 v -1))
+                  (_m0 (ffi-write-i32 mdata 0 1))
+                  (_m1 (ffi-write-i32 mdata 4 0))
+                  (_m2 (ffi-write-i32 mdata 8 0))
+                  (_ins (insert-all-toks v 0 p-toff p-tbytes p-iseos p-spec
+                                         first-child eb echild enext first-tok next-tok mdata))
+                  (nn (ffi-read-i32 mdata 0))
+                  (ne (ffi-read-i32 mdata 4))
+                  (nnorm (ffi-read-i32 mdata 8))
+                  ;; Tight final section offsets based on actual nn, ne, nnorm
+                  (off-neoff (L/align8 (fx+ off-spec v)))
+                  (off-necnt (L/align8 (fx+ off-neoff (fxshl nn 2))))
+                  (off-eb (L/align8 (fx+ off-necnt (fxshl nn 2))))
+                  (off-ec (L/align8 (fx+ off-eb ne)))
+                  (off-subb (L/align8 (fx+ off-ec (fxshl ne 2))))
+                  (off-sube (L/align8 (fx+ off-subb (fxshl nn 2))))
+                  (off-cmask (L/align8 (fx+ off-sube (fxshl nn 2))))
+                  (off-ttoks (L/align8 (fx+ off-cmask nn)))
+                  (tot-used (L/align64 (fx+ off-ttoks (fxshl nnorm 2))))
+                  (p-neoff (ffi-ptr-add vmem off-neoff))
+                  (p-necnt (ffi-ptr-add vmem off-necnt))
+                  (p-eb (ffi-ptr-add vmem off-eb))
+                  (p-ec (ffi-ptr-add vmem off-ec))
+                  (p-subb (ffi-ptr-add vmem off-subb))
+                  (p-sube (ffi-ptr-add vmem off-sube))
+                  (p-cmask (ffi-ptr-add vmem off-cmask))
+                  (p-ttoks (ffi-ptr-add vmem off-ttoks))
+                  (_pe (pack-all-edges 0 nn first-child eb echild enext p-neoff p-necnt p-eb p-ec 0))
+                  (_s0 (ffi-write-i32 stk-node 0 0))
+                  (_s1 (ffi-write-u8 stk-phase 0 0))
+                  (_dfs (dfs-pack-loop 1 stk-node stk-phase first-tok next-tok
+                                       p-neoff p-necnt p-eb p-ec p-subb p-sube p-cmask p-ttoks 0))
+                  (_free (ffi-free-buf scr scr-sz))
+                  (fp0 (L/mix56 v tot-bytes))
+                  (fp1 (hash-i32-loop p-toff 0 (fx+ v 1) fp0))
+                  (fp2 (hash-bytes-loop p-tbytes 0 tot-bytes fp1))
+                  (fp3 (hash-i32-loop p-eos 0 actual-eos fp2))
+                  (fp4 (hash-bytes-loop p-spec 0 v fp3)))
+             (ffi-write-i64 vmem (L/VH_VERSION) (L/ABI_VERSION))
+             (ffi-write-i64 vmem (L/VH_TOTAL_BYTES) tot-used)
+             (ffi-write-i64 vmem (L/VH_VOCAB_SIZE) v)
+             (ffi-write-i64 vmem (L/VH_TOTAL_TOK_BYTES) tot-bytes)
+             (ffi-write-i64 vmem (L/VH_NUM_EOS) actual-eos)
+             (ffi-write-i64 vmem (L/VH_NUM_TRIE_NODES) nn)
+             (ffi-write-i64 vmem (L/VH_NUM_TRIE_EDGES) ne)
+             (ffi-write-i64 vmem (L/VH_NUM_NORMAL_TOKS) nnorm)
+             (ffi-write-i64 vmem (L/VH_FINGERPRINT) fp4)
+             (ffi-write-i64 vmem (L/VH_OFF_TOK_OFF) off-toff)
+             (ffi-write-i64 vmem (L/VH_OFF_TOK_BYTES) off-tbytes)
+             (ffi-write-i64 vmem (L/VH_OFF_EOS_IDS) off-eos)
+             (ffi-write-i64 vmem (L/VH_OFF_IS_EOS) off-iseos)
+             (ffi-write-i64 vmem (L/VH_OFF_SPECIAL) off-spec)
+             (ffi-write-i64 vmem (L/VH_OFF_NODE_EOFF) off-neoff)
+             (ffi-write-i64 vmem (L/VH_OFF_NODE_ECNT) off-necnt)
+             (ffi-write-i64 vmem (L/VH_OFF_EDGE_BYTE) off-eb)
+             (ffi-write-i64 vmem (L/VH_OFF_EDGE_CHILD) off-ec)
+             (ffi-write-i64 vmem (L/VH_OFF_SUB_BEGIN) off-subb)
+             (ffi-write-i64 vmem (L/VH_OFF_SUB_END) off-sube)
+             (ffi-write-i64 vmem (L/VH_OFF_NODE_CMASK) off-cmask)
+             (ffi-write-i64 vmem (L/VH_OFF_TRIE_TOKS) off-ttoks)
+             (ffi-write-i64 vmem (L/VH_MAGIC) (L/VOCAB_MAGIC))
+             0)))))))
