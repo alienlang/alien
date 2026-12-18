@@ -1271,18 +1271,26 @@
 
 ;; Fold consecutive or associative `const C; add/sub` chains (and trailing `i32.wrap_i64` for i64).
 (def- xa-obj-wasm-pp-o3-addfold (rest1 k op1 d1 cop aop sop acc)
-  (let* ((i64-p (fx= cop 66)) (delta1 (if (fx= op1 aop) k (- 0 k)))
+  (let* ((i64-p (fx= cop 66))
+         (delta1 (if (fx= op1 aop) k (- 0 k)))
          (fd (xa-obj-wasm-pp-o3-fold-add rest1 cop aop sop delta1 d1 1))
-         (r-end (nth 0 fd)) (sum (nth 1 fd)) (d-end (nth 2 fd)) (cnt (nth 3 fd))
-         (sa (if (or i64-p (fx= cnt 1)) (xa-obj-wasm-pp-skip-dbg r-end d-end) nil)) (ra (if (null sa) nil (car sa)))
+         (r-end (nth 0 fd))
+         (sum (nth 1 fd))
+         (d-end (nth 2 fd))
+         (cnt (nth 3 fd))
+         (sa (if (or i64-p (fx= cnt 1)) (xa-obj-wasm-pp-skip-dbg r-end d-end) nil))
+         (ra (if (null sa) nil (car sa)))
          (wrap-p (and i64-p (xa-obj-wasm-pp-op-p ra) (fx= (car ra) 167))))
     (cond
       ((and (fx= cnt 1) (xa-obj-wasm-pp-op-p ra) (or (fx= (car ra) aop) (fx= (car ra) sop)))
-       (let* ((opm (car ra)) (f2 (xa-obj-wasm-pp-o3-fold-add (cdr ra) cop aop sop (if (fx= opm aop) delta1 (- 0 delta1)) (cdr sa) 0)))
-         (if (fx> (nth 3 f2) 0)
-           (cons (nth 0 f2) (xa-obj-wasm-pp-o3-emit-add (nth 1 f2) i64-p (cons opm (xa-obj-wasm-pp-bsr (nth 2 f2) acc))))
-           (if (= (if i64-p (xa-obj-wasm-norm-i64 delta1) (xa-obj-wasm-norm-i32 delta1)) 0)
-             (cons rest1 (xa-obj-wasm-pp-bsr d1 acc)) nil))))
+       (let* ((opm (car ra))
+              (f2 (xa-obj-wasm-pp-o3-fold-add (cdr ra) cop aop sop (if (fx= opm aop) delta1 (- 0 delta1)) (cdr sa) 0)))
+         (cond
+           ((fx> (nth 3 f2) 0)
+            (cons (nth 0 f2) (xa-obj-wasm-pp-o3-emit-add (nth 1 f2) i64-p (cons opm (xa-obj-wasm-pp-bsr (nth 2 f2) acc)))))
+           ((= (if i64-p (xa-obj-wasm-norm-i64 delta1) (xa-obj-wasm-norm-i32 delta1)) 0)
+            (cons rest1 (xa-obj-wasm-pp-bsr d1 acc)))
+           (t nil))))
       (wrap-p (cons (cdr ra) (xa-obj-wasm-pp-o3-emit-add sum nil (xa-obj-wasm-pp-bsr (cdr sa) (cons 167 acc)))))
       ((or (fx> cnt 1) (= (if i64-p (xa-obj-wasm-norm-i64 delta1) (xa-obj-wasm-norm-i32 delta1)) 0))
        (cons r-end (xa-obj-wasm-pp-o3-emit-add sum i64-p (xa-obj-wasm-pp-bsr d-end acc))))
@@ -2265,13 +2273,35 @@
         (cons (if imports-p (list (car r) (nth 1 r) (get m (nth 2 r)))
                 (cons (get m (car r)) (cdr r))) acc)))))
 
-;; Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
-(def xa-obj-wasm-pp-types (types imports funcs)
-  (let* ((uses (xa-obj-wasm-pp-type-uses imports 2
-                 (xa-obj-wasm-pp-type-uses funcs 0 (put (put (map) 0 t) 1 t))))
+;; True when decoded forward Wasm body `xs` references table 0 (`call_indirect`, `return_call_indirect`, or `table.*`).
+(def- xa-obj-wasm-body-uses-table-p (xs)
+  (if (null xs)
+    nil
+    (let ((op (car xs)))
+      (cond
+        ((or (fx= op 17) (fx= op 19) (fx= op 37) (fx= op 38)) t)
+        ((and (fx= op 252) (fx>= (car (xa-obj-wasm-pp-uleb (cdr xs) 0 1)) 12)) t)
+        (t (xa-obj-wasm-body-uses-table-p (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil))))))))
+
+;; True when any surviving function body in `fs` references a Wasm table instruction.
+(def xa-obj-wasm-funcs-use-table-p (fs)
+  (cond
+    ((null fs) nil)
+    ((xa-obj-wasm-body-uses-table-p (nth 2 (car fs))) t)
+    (t (xa-obj-wasm-funcs-use-table-p (cdr fs)))))
+
+;; Compact backend signatures after shaking, pinning implicit type indices `0` (`keep-clo`) and `1` (`keep-void`) only when needed.
+(def xa-obj-wasm-pp-types-opts (types imports funcs keep-clo keep-void)
+  (let* ((seed0 (if keep-clo (put (map) 0 t) (map)))
+         (seed (if keep-void (put seed0 1 t) seed0))
+         (uses (xa-obj-wasm-pp-type-uses imports 2 (xa-obj-wasm-pp-type-uses funcs 0 seed)))
          (plan (xa-obj-wasm-pp-type-plan types uses 0 0 (map) nil)))
     (list (car plan) (xa-obj-wasm-pp-type-recs imports t (cdr plan) nil)
       (xa-obj-wasm-pp-type-recs funcs nil (cdr plan) nil))))
+
+;; Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
+(def xa-obj-wasm-pp-types (types imports funcs)
+  (xa-obj-wasm-pp-types-opts types imports funcs t t))
 
 ;; Mark global indices referenced by `global.get` (35) and `global.set` (36) in a decoded forward Wasm body.
 (def- xa-obj-wasm-pp-guse-body (xs m)
