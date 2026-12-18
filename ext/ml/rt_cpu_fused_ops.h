@@ -2824,8 +2824,15 @@ static inline bool rt_lv_hset_insert(RtLvHSet *hs, uint64_t k) {
 /* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: runs M-token causal FP32 Llama verification in one
  * persistent pool launch and returns f32 [2*M] probes [-argmax_r, sum_r] with exact lowest-index argmax
  * and finite-check logit sum parity against M x M=1 sequential steps. */
+/* True when w carries a resident CPU_WPACK other than f32. Plain GEMM then runs that pack (bf16 at every
+ * M), while CPU_LLAMA_VERIFY_F32 always reads the raw f32 rows; f32 packs leave M = 1 GEMV untouched. */
+static bool rt_lv_nonf32_pack(RtState *st, const RtSlot *w, int64_t n, int64_t k) {
+    int fmt = 0;
+    return rt_wpack_lookup(st, w, 0, n, k, NULL, &fmt) != NULL && fmt != RT_WPACK_F32;
+}
+
 static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSlot *meta_s,
-                                   const RtSlot *kv_s, int64_t M, uint64_t *out_h,
+                                   const RtSlot *kv_s, int64_t M, bool strict, uint64_t *out_h,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "CPU_LLAMA_VERIFY_F32 is CPU-only");
     if (!desc_s || !meta_s || !kv_s || desc_s->is_cuda || meta_s->is_cuda || kv_s->is_cuda ||
@@ -2869,6 +2876,10 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
         free(sp);
         return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid model handle in CPU_LLAMA_VERIFY_F32");
     }
+    if (strict && rt_lv_nonf32_pack(st, slm, v, d)) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "WPACK_ACTIVE", "CPU_LLAMA_VERIFY_F32 strict: non-f32 lm_head pack");
+    }
     sp->emb = (const float *)semb->host_ptr;
     sp->final_norm_w = (const float *)sfn->host_ptr;
     sp->lm_w = (const float *)slm->host_ptr;
@@ -2908,6 +2919,13 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
             kp->kv_meta.num_blocks != vp->kv_meta.num_blocks || kp->kv_meta.num_blocks < 1) {
             free(sp);
             return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid layer/KV handle in CPU_LLAMA_VERIFY_F32");
+        }
+        if (strict && (rt_lv_nonf32_pack(st, wq, d, d) || rt_lv_nonf32_pack(st, wk, kw, d) ||
+                       rt_lv_nonf32_pack(st, wv, kw, d) || rt_lv_nonf32_pack(st, wo, d, d) ||
+                       rt_lv_nonf32_pack(st, wg, ff, d) || rt_lv_nonf32_pack(st, wu, ff, d) ||
+                       rt_lv_nonf32_pack(st, wd, d, ff))) {
+            free(sp);
+            return rt_op_err(errcode, errbuf, errsz, "WPACK_ACTIVE", "CPU_LLAMA_VERIFY_F32 strict: non-f32 weight pack");
         }
         RtLvLayer *L = &sp->layers[li];
         L->norm1_w = (const float *)n1->host_ptr; L->norm2_w = (const float *)n2->host_ptr;
