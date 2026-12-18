@@ -2809,3 +2809,92 @@
           (map-fold (lambda (m k _v)
                       (if (and (not (has base k)) (xa-air-pwf-live-at-p k rb da)) (put m k t) m))
             acc s))))))
+
+;; Shared O(arity) tail-recursive AIR operand walker: when `b < 0`, marks vars in `cand-m` into `m`; when `b >= 0`,
+;; records block id `b` onto `m[vn]` (deduplicating adjacent identical `b`).
+(def- xa-air-opt-ops-walk-wl (ops wl (b i64) cand-m m)
+  (cond
+    ((null ops) (if (null wl) m (xa-air-opt-ops-walk-wl (car wl) (cdr wl) b cand-m m)))
+    (t
+     (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+       (cond
+         ((eq tg 'var)
+          (let ((vn (xa-air-v-op-arg1 a)))
+            (xa-air-opt-ops-walk-wl (cdr ops) wl b cand-m
+              (if (fx< b 0)
+                (if (has cand-m vn) (put m vn t) m)
+                (let ((cur (get m vn))) (if (and (pairp cur) (fx= (car cur) b)) m (put m vn (cons b cur))))))))
+         ((eq tg 'blk-ref)
+          (xa-air-opt-ops-walk-wl (nth 2 a) (if (null (cdr ops)) wl (cons (cdr ops) wl)) b cand-m m))
+         ((eq tg 'sw-arm)
+          (xa-air-opt-ops-walk-wl (list (nth 2 a)) (if (null (cdr ops)) wl (cons (cdr ops) wl)) b cand-m m))
+         (t (xa-air-opt-ops-walk-wl (cdr ops) wl b cand-m m)))))))
+
+;; Single O(B + I) pass collecting unique `(l.val.bits pnm)` defs for candidate fixnum params in `cand-m`.
+(def- xa-air-r4uf-scan-blks ((blks vec) (b i64) (nb i64) (i i64) cand-m vb-m bad-m)
+  (if (fx>= b nb) (cons vb-m bad-m)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv)))
+      (if (fx>= i n)
+        (let ((tm (xa-air-blk-term blk)))
+          (xa-air-r4uf-scan-blks blks (fx+ b 1) nb 0 cand-m vb-m
+            (if (null tm) bad-m (xa-air-opt-ops-walk-wl (xa-air-term-args tm) nil -1 cand-m bad-m))))
+        (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (d (xa-air-sroa-dst1 ins)))
+          (if (and (not (null d)) (equal (str (xa-air-inst-op ins)) "l.val.bits")
+                   (null (xa-air-inst-facts ins)) (fx= (xa-list-len as) 1)
+                   (eq (xa-air-v-op-tag (car as)) 'var) (has cand-m (xa-air-v-op-arg1 (car as))))
+            (let ((pn (xa-air-v-op-arg1 (car as))))
+              (if (or (has bad-m pn) (has vb-m pn))
+                (xa-air-r4uf-scan-blks blks b nb (fx+ i 1) cand-m vb-m (put bad-m pn t))
+                (xa-air-r4uf-scan-blks blks b nb (fx+ i 1) cand-m (put vb-m pn d) bad-m)))
+            (xa-air-r4uf-scan-blks blks b nb (fx+ i 1) cand-m vb-m
+              (xa-air-opt-ops-walk-wl as nil -1 cand-m bad-m))))))))
+
+;; Walk parameter list `ps` either collecting safe-fix candidates (`vb-m = nil`) or picking the first unique `l.val.bits`.
+(def- xa-air-r4uf-walk-ps (ps (idx i64) vb-m bad-m acc)
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (pn (xa-air-v-param-name p)))
+      (cond
+        ((null vb-m)
+         (xa-air-r4uf-walk-ps (cdr ps) (fx+ idx 1) nil nil
+           (if (and (fx> idx 0) (xa-air-r4uf-param-safe-fix-p p)) (put acc pn t) acc)))
+        ((and (fx> idx 0) (has vb-m pn) (not (has bad-m pn)))
+         (list idx pn (get vb-m pn)))
+        (t (xa-air-r4uf-walk-ps (cdr ps) (fx+ idx 1) vb-m bad-m nil))))))
+
+;; Find the unique `(l.val.bits pnm)` anywhere in `blks` for a safe-fix parameter `pidx >= 1` with zero other uses.
+(def- xa-air-r4uf-find-vb ((blks vec) (nb i64) ps (idx i64))
+  (let ((cand-m (xa-air-r4uf-walk-ps ps idx nil nil (map))))
+    (if (fx= (map-len cand-m) 0) nil
+      (let ((r (xa-air-r4uf-scan-blks blks 0 nb 0 cand-m (map) (map))))
+        (xa-air-r4uf-walk-ps ps idx (car r) (cdr r) nil)))))
+
+;; True when no variable in `sar-m` feeds an `l.sub _ 1/2/5` or `l.add _ -1/-2/-5` (R2-03 entry-reg untag guard).
+(def- xa-air-r4uf-sar-r203-ok-p ((blks vec) (b i64) (nb i64) (i i64) sar-m) -> bool
+  (cond
+    ((fx= (map-len sar-m) 0) t)
+    ((fx>= b nb) t)
+    (t
+     (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (n (vec-len iv)))
+       (if (fx>= i n)
+         (xa-air-r4uf-sar-r203-ok-p blks (fx+ b 1) nb 0 sar-m)
+         (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+           (if (and (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2)
+                    (eq (xa-air-v-op-tag (nth 0 as)) 'var) (has sar-m (xa-air-v-op-arg1 (nth 0 as)))
+                    (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
+                    (let ((dm (if (equal op "l.sub") (fx- 0 (xa-air-v-op-arg1 (nth 1 as))) (xa-air-v-op-arg1 (nth 1 as)))))
+                      (or (fx= dm -1) (fx= dm -2) (fx= dm -5))))
+             nil
+             (xa-air-r4uf-sar-r203-ok-p blks b nb (fx+ i 1) sar-m))))))))
+
+;; Tail-recursive linear O(B + I) collector mapping each SSA variable to the list of block ids where it is used.
+(def- xa-air-r3sb-use-blks ((blocks vec) (b i64) (nb i64) (i i64) ub-m)
+  (if (fx>= b nb) ub-m
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv)))
+      (if (fx>= i n)
+        (let ((tm (xa-air-blk-term blk)))
+          (xa-air-r3sb-use-blks blocks (fx+ b 1) nb 0
+            (if (null tm) ub-m (xa-air-opt-ops-walk-wl (xa-air-term-args tm) nil b nil ub-m))))
+        (xa-air-r3sb-use-blks blocks b nb (fx+ i 1)
+          (xa-air-opt-ops-walk-wl (xa-air-inst-args (vec-ref iv i)) nil b nil ub-m))))))
