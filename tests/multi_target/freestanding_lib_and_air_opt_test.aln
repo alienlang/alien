@@ -6887,6 +6887,61 @@
       (progn (print (cat "[FAIL] Wave G2-6 freestanding raw carriers: x64=" (str (at rx 0)) "/" (str ux)
                          " a64=" (str (at ra 0)) "/" (str ua) " live=" (str live-res) " " (at rx 2) " " (at ra 2))) 1))))
 
+;; End-to-end `-O1 == -O2` (--verify-ir) regression for streaming x86-64 fusions and string-eq chunk lowering:
+;; covers jump-table `op 60` liveness, `raw-mv` 3-value `rcx` return lane, overlapping string-eq widths, and HAMT `bt`.
+(def- run-stream-fusions-regress-tests (work) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (cat
+           "(struct Bx (v any) (w any))\n"
+           "(def g2 (a b) (if (null a) b (g2 nil (list a b 1 2 3))))\n"
+           "(def f-jt (a (p Bx) (k i64))\n"
+           "  (let ((x (bx-v p)))\n"
+           "    (if (eq x 5) (g2 3 4)\n"
+           "      (case (fxand k 7) (0 (g2 1 2)) (1 x) (2 (+ x 100)) (3 (cons x a))\n"
+           "        (4 (+ (len (g2 9 10)) 1)) (5 (g2 5 6)) (else (g2 7 8))))))\n"
+           "(def- four ((p Bx) (n i64)) -> (values i64 i64 any)\n"
+           "  (if (fx< n -1000000) (values 0 0 0) (three p (fx- n 1))))\n"
+           "(def- three ((p Bx) (n i64)) -> (values i64 i64 any)\n"
+           "  (if (fx> n 0) (bind (x y z) (four p (fx- n 1)) (values (fx+ y 1) x z))\n"
+           "    (let ((c (bx-v p))) (if (eq c 5) (values 1 2 c) (values 3 4 c)))))\n"
+           "(def run-mv ((p Bx) (n i64)) (bind (a b c) (three p n) (list a b c)))\n"
+           "(def- eq-kind ((s str)) -> i64\n"
+           "  (cond ((equal s \"\") 0) ((equal s \"a\") 1) ((equal s \"ab\") 2) ((equal s \"abc\") 3)\n"
+           "        ((equal s \"abcd\") 4) ((equal s \"abcde\") 5) ((equal s \"abcdef\") 6) ((equal s \"abcdefg\") 7)\n"
+           "        ((equal s \"abcdefgh\") 8) ((equal s \"abcdefghi\") 9) ((equal s \"abcdefghijk\") 11)\n"
+           "        ((equal s \"abcdefghijklmno\") 15) ((equal s \"abcdefghijklmnop\") 16) (t 99)))\n"
+           "(def eq-dyn (x)\n"
+           "  (cond ((equal x \"abc\") 3) ((equal x \"abcdefg\") 7) ((equal x \"abcdefghijk\") 11) (t 0)))\n"
+           "(def xa-cli-main () -> i64 (!io)\n"
+           "  (let* ((p41 (make-bx 41 nil)) (p5 (make-bx 5 nil)) (ps (make-bx 'forty-one 7))\n"
+           "         (jt-r (list (f-jt 'aa p41 0) (f-jt 'aa p41 1) (f-jt 'aa p41 2) (f-jt 'aa p41 3) (f-jt 'aa p41 4)))\n"
+           "         (mv-r (list (run-mv ps 0) (run-mv ps 7) (run-mv ps 20) (run-mv p5 6)))\n"
+           "         (st-r (list (eq-kind \"\") (eq-kind \"a\") (eq-kind \"ab\") (eq-kind \"abc\") (eq-kind \"abd\")\n"
+           "                     (eq-kind \"abcd\") (eq-kind \"abcde\") (eq-kind \"abcdef\") (eq-kind \"abcdefg\")\n"
+           "                     (eq-kind \"abcdefX\") (eq-kind \"abcdefgh\") (eq-kind \"abcdefghi\")\n"
+           "                     (eq-kind \"abcdefghijk\") (eq-kind \"abcdefghijX\") (eq-kind \"abcdefghijklmno\")\n"
+           "                     (eq-kind \"abcdefghijklmnop\") (eq-dyn \"abc\") (eq-dyn \"abcdefg\") (eq-dyn 7) (eq-dyn nil)))\n"
+           "         (m (put (put (put (map) \"alpha\" 10) \"beta\" 20) \"gamma\" 30))\n"
+           "         (hm-r (list (get m \"alpha\") (get m \"beta\") (get m \"delta\") (has m \"gamma\"))))\n"
+           "    (print (str (list jt-r mv-r st-r hm-r))) 0))\n"))
+         (sp (cat work "/sf_reg.aln"))
+         (b1 (cat work "/sf_reg_o1"))
+         (b2 (cat work "/sf_reg_o2"))
+         (_ (write-file sp src))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--file" sp "--out-elf" b1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" sp "--out-elf" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)
+                  (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                  (equal (at r1 1) (at r2 1))
+                  (fx>= (string-find (at r2 1) "41 141 (41 . aa)" 0) 0)
+                  (fx>= (string-find (at r2 1) "(8 9 forty-one)" 0) 0)
+                  (fx>= (string-find (at r2 1) "(0 1 2 3 99 4 5 6 7 99 8 9 11 99 15 16 3 7 0 0)" 0) 0)
+                  (fx>= (string-find (at r2 1) "(10 20 nil t)" 0) 0))))
+    (if ok
+      (progn (print "[PASS] Streaming fusions & string-eq chunk parity (jt op60 + raw-mv rcx + widths 0..16 + HAMT bt)") 0)
+      (progn (print (cat "[FAIL] Streaming fusions regress: o1=" (at r1 1) " o2=" (at r2 1))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -6954,7 +7009,8 @@
          (reb (run-r5ai-eb-sar-hoist-tests))
          (rr2s (run-r2s-fs-and-dwarf-tests work))
          (rg2w6 (run-g2w6-fs-raw-carrier-tests work))
+         (rsf (run-stream-fusions-regress-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s rg2w6)))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 rsf))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))

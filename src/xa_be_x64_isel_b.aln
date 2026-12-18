@@ -1318,7 +1318,7 @@
       (xa-be-x64-simd-lane-loop opstr ety (fx+ idx 1) lanes eb tmp0 tmp1 tmp2 tx t2 st1))))
 
 ;; Spill vector inputs into tmp0..tmp2, run scalar lane-by-lane emulation, and reload the 128-bit result.
-(def xa-be-x64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
+(def- xa-be-x64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info vty))
          (ety (nth 0 vi))
          (lanes (nth 1 vi))
@@ -2109,7 +2109,7 @@
 ;; ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
 ;; reference kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
 ;; instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
-(def xa-be-x64-v-fast-fma (args d0-xloc d0-ty loc-map vmap fr st)
+(def- xa-be-x64-v-fast-fma (args d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
          (tb (nth 3 vi))

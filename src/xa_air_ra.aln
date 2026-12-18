@@ -658,7 +658,7 @@
 
 ;; Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, reserved
 ;; `r11` and the FP scratch `xmm15`).
-(def xa-air-ra-target-x64-r15 ()
+(def- xa-air-ra-target-x64-r15 ()
   (xa-air-ra-mk-target-x64
     (list "rbx" "r14")
     (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
@@ -1040,7 +1040,7 @@
   (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)))
 
 ;; Lowers one AIR instruction into a MIR instruction with ABI constraints, clobber sets, and effect flags.
-(def xa-air-ra-bridge-inst (ins vmap vrep-m target)
+(def- xa-air-ra-bridge-inst (ins vmap vrep-m target)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (x64-p (equal (xa-air-ra-tgt-name target) "x86-64"))

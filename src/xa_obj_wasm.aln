@@ -456,7 +456,7 @@
 ;; Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
 ;; stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
 ;; (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
-(def xa-obj-wasm-pp-copy-simd (sub xs acc)
+(def- xa-obj-wasm-pp-copy-simd (sub xs acc)
   (cond
     ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
     ((or (fx= sub 12) (fx= sub 13)) (xa-obj-wasm-pp-copy-n xs 16 acc))
@@ -731,7 +731,7 @@
       ((fx= op 33) (xa-obj-wasm-pp-rw (cdr r) lp d w v (if (fx< pend 0) lc 0) cs a))
       (t (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (xa-obj-wasm-pp-lop 34 v a))))))
 ;; Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
-(def xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
+(def- xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
   (cond
     ((not (fx= v pend))
      (xa-obj-wasm-pp-rw xs lp d w -1 0 cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
@@ -2139,7 +2139,7 @@
 ;;; ============================================================================
 
 ;; Build a small module exercising every section and the tail-call, br_table, memory and EH encoders.
-(def xa-obj-wasm-selftest-spec ()
+(def- xa-obj-wasm-selftest-spec ()
   (let* ((i64 (xa-obj-wasm-i64))
          (i32 (xa-obj-wasm-i32))
          ;; f0: (i64) -> i64: block/loop summing n..1 with br_if exit, a br_table dispatch, then return_call f1
@@ -2214,7 +2214,7 @@
           (cons 'names (list "fixture_init" "sum" "mem_rt" "eh" "fixture_start"))
           (cons 'customs (list (list "alien.fixture" "encoder"))))))
 ;; Encode the self-test module (validated live by tests/multi_target/wasm32_e2e_test.aln under node/bun).
-(def xa-obj-wasm-selftest-bytes ()
+(def- xa-obj-wasm-selftest-bytes ()
   (xa-obj-wasm-emit (xa-obj-wasm-selftest-spec)))
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 (def xa-obj-wasm-selftest-cli () (!io !fs)

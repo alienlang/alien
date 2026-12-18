@@ -737,7 +737,7 @@
     (list (nth 0 r) (nth 1 r) nil (nth 2 r))))
 
 ;; Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
-(def xa-comp-rt-full-fast ()
+(def- xa-comp-rt-full-fast ()
   (xa-comp-rt-full-fast-otel nil))
 
 ;; Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
@@ -1753,7 +1753,7 @@
     (xa-m4b-sha-st-hex st (fx+ i 1) (cons (xa-m4b-u32-hex (vec-ref st i) 28 nil) acc))))
 
 ;; Pure Stage-0 FIPS 180-4 SHA-256 lowercase 64-char hex digest of raw bytes `s` for MACH-SHA item binding.
-(def xa-m4b-sha256-hex (s)
+(def- xa-m4b-sha256-hex (s)
   (let* ((n (len s))
          (rem (fxand (fx+ n 9) 63))
          (tot (if (fx= rem 0) (fx+ n 9) (fx+ (fx+ n 9) (fx- 64 rem))))

@@ -164,7 +164,7 @@
 
 ;; Bytes of a lazy re-entry host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head,
 ;; c-str scratch top, try_depth|err_flag, $tg_ssp, $tg_state} (aligned to 80 bytes).
-(def xa-be-wasm-host-rec-size () 80)
+(def- xa-be-wasm-host-rec-size () 80)
 
 ;; Return the reentrant host-import recovery record size (`112` under `--otel`, `80` otherwise).
 (def xa-be-wasm-host-rec-size-mc (mc)

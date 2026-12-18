@@ -489,8 +489,6 @@
          (pt-m (car maps)) (cbr-m (cdr maps)))
     (if (and (fx= (map-len pt-m) 0) (fx= (map-len cbr-m) 0)) (cons blocks nil)
       (xa-air-opt-l-thread-blks-opt blocks 0 nb pt-m cbr-m scan-p nil nil))))
-;; Orchestrates AIR-L passthrough and boolean-select conditional jump threading over a block vector.
-(def- xa-air-opt-l-jump-thread-core (blocks) (xa-air-opt-l-jump-thread-core-opt blocks t))
 ;; Combined AIR-L CFG cleanup pass: jump threading -> unreachable block pruning -> `!map` reverse-RPO DCE (reusing RPO & `blkidx`,
 ;; falling back to use-count DCE whenever handler blocks or `h.case` instructions exist).
 (def xa-air-opt-l-cfg-dce (fn)
@@ -2894,7 +2892,7 @@
 (def- xa-air-r2u64-fxop-p (v rmap valtbl hc-m)
   (and (not (null v)) (not (pairp v)) (or (has rmap v) (xa-air-r2u64-val-fix-p (list 'var v) valtbl hc-m))))
 ;; Counts `(var x)` operand uses in `ops` (edge args and switch arms included) into `m`.
-(def xa-air-r2u64-ucnt-ops (ops m)
+(def- xa-air-r2u64-ucnt-ops (ops m)
   (if (null ops) m
     (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
       (cond ((eq tg 'var) (let* ((vn (xa-air-v-op-arg1 op)) (c (get m vn))) (xa-air-r2u64-ucnt-ops (cdr ops) (put m vn (if (null c) 1 (fx+ c 1))))))

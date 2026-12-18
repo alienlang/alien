@@ -1015,7 +1015,7 @@
     (47 "xa_const_globals_start") (47 "xa_const_globals_end") (47 "xa_init_program") (46 0) (46 0) (46 0) (46 0)))
 
 ;; Return the shared-runtime OTel ABI link-guard symbol name (`rt_lib_abi_v1_otel_on` or `rt_lib_abi_v1_otel_off`).
-(def xa-lrt-otel-abi-sym (otel-p)
+(def- xa-lrt-otel-abi-sym (otel-p)
   (if otel-p "rt_lib_abi_v1_otel_on" "rt_lib_abi_v1_otel_off"))
 
 ;; Emit x86-64 `--lib-shared-rt` per-module lifecycle exports + 2-insn platform+TC ABI-tagged `rt_lib_enter` thunk.

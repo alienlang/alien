@@ -2954,7 +2954,7 @@
                  sync-fi init-fi rst-fi lcold-fi (nth 0 st) (nth 2 st) (nth 3 st))))))))))
 
 ;; Scan strictly the call graph reachable from `gens` (indexing `stubs` + `all-pre` so ssp-only stubs never trigger memlim).
-(def xa-be-wasm-recs-mem-scan (stubs all-pre gens mc)
+(def- xa-be-wasm-recs-mem-scan (stubs all-pre gens mc)
   (let* ((rmap (xa-be-wasm-index-fidx-recs stubs mc (xa-be-wasm-index-fidx-recs all-pre mc (map))))
          (st (xa-be-wasm-recs-gen-seed gens (map) nil nil nil))
          (sync-fi (xa-be-wasm-fidx "rt_wasm_sync_memlim" mc))
