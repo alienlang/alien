@@ -122,7 +122,7 @@
 
 ;; Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
 ;; applies before any declaration lookup: an integer literal, or a plausible parameter name.
-(def xa-vecn-len-arg-p (x)
+(def- xa-vecn-len-arg-p (x)
   (or (pairp x) (xa-vecn-int-lit-p x) (xa-vecn-len-sym-p x)))
 
 ;; Reports whether a symbolic length name is declared, by the enclosing header's own type parameters or
@@ -1063,12 +1063,11 @@
       (xa-air-ipa-ub-active-fns (cdr fns) cands (if keep (cons fn acc) acc)))))
 
 ;; Interprocedural branch-guarded container upper-bound fixpoint (up to 6 rounds) over eligible non-escaping `cands`.
-(def- xa-air-ipa-ub-mod (fns pris cands)
+(def xa-air-ipa-ub-mod (fns pris cands)
   (let ((fc (xa-air-ipa-ub-filter-cands fns cands (map))))
     (if (fx= (map-len fc) 0) (map)
       (let ((afns (xa-air-ipa-ub-active-fns fns fc nil)))
         (if (null afns) (map) (xa-air-ipa-ub-fp afns pris fc (map) 0))))))
-
 
 ;; Collect candidate function names that received at least one proven non-bottom `(j K sh)` entry in `ub-m`.
 (def- xa-air-ipa-ub-hit-fns (ks ub-m acc)
@@ -1196,14 +1195,14 @@
             (cons (if (cdr r) (list (nth 0 p) (nth 1 p) (car r)) p) acc) (or chg (cdr r))))))))
 
 ;; Strip any prior `"ipa-ub"` attribute from `attrs` before stamping a fresh one.
-(def- xa-air-ipa-ub-strip-attr (attrs acc)
+(def xa-air-ipa-ub-strip-attr (attrs acc)
   (if (null attrs) (reverse acc)
     (let ((a (car attrs)))
       (xa-air-ipa-ub-strip-attr (cdr attrs)
         (if (and (pairp a) (equal (str (car a)) "ipa-ub")) acc (cons a acc))))))
 
 ;; Stamp `(ipa-ub "...")` fn-attr and tighten `< 2^57` entry param ranges onto candidate functions in `fns`.
-(def- xa-air-ipa-ub-apply-fns (fns pris cands ub-res acc)
+(def xa-air-ipa-ub-apply-fns (fns pris cands ub-res acc)
   (if (null fns) (reverse acc)
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
            (pi (get pris nm)) (it (if (pairp pi) (nth 3 pi) (map)))
@@ -1320,7 +1319,7 @@
     (t (xa-air-dsb-any-ge0-rng-p (cdr ps)))))
 
 ;; Seed block-0 `span-m` from entry `(range ...)` facts and `(ipa-ub ...)` fn-attr; returns `(cons span-m vb-by-val)`.
-(def- xa-air-dsb-seed-entry (fn (blks vec) def-m len-m)
+(def xa-air-dsb-seed-entry (fn (blks vec) def-m len-m)
   (let* ((b0-ps (xa-air-blk-params (vec-ref blks 0)))
          (ub-r (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-ub"))
          (ub-s (if (pairp ub-r) (cdr ub-r) nil))
@@ -1491,7 +1490,7 @@
   (xa-air-dsb-smax-wl (list (cons v d)) def-m 0 16))
 
 ;; True when `x` is bounded below by `>= -2^50` (non-negative mask, `l.and (l.sar _ 16..63) -8`, or `@ge0`/`f57|`), so `x + d` never underflows.
-(def- xa-air-dsb-lo50-p (x def-m span-m) -> bool
+(def xa-air-dsb-lo50-p (x def-m span-m) -> bool
   (or (has span-m (cat x "@ge0")) (has span-m (cat "f57|" x)) (has span-m (cat "lo50|" x)) (xa-air-dsb-nonneg-mask-p x def-m)
       (let ((d (get def-m x)))
         (and (pairp d) (equal (car d) "l.and") (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 1 d)) 'var) (equal (nth 2 d) '(imm-i -8))
@@ -1500,7 +1499,7 @@
                     (let ((k (xa-air-v-op-arg1 (nth 2 ds)))) (and (xa-air-s3-fixnum-p k) (fx>= k 16) (fx<= k 63)))))))))
 
 ;; Handle `ubt`, `ub3`, `ub23` (for `(x >> 20) & -8 <= hi`), and non-negative floor comparisons in `xa-air-dsb-edge-cmp`.
-(def- xa-air-dsb-ubt-on-cmp ((eop str) lo hi def-m span-m)
+(def xa-air-dsb-ubt-on-cmp ((eop str) lo hi def-m span-m)
   (let* ((u (get span-m (cat "ubt|" hi)))
          (s1 (if (null u) span-m
                (let* ((lv (car u)) (k (cdr u))
@@ -1586,7 +1585,6 @@
     (if (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
       (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
 
-;; Resolve `ub` for untagged `x - nonneg`, `x + masked`, and `(l.sar x 3/6/23)` tagged/shifted/bounded-add bounds.
 ;; Bounded-depth (`d <= 4`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
 (def- xa-air-dsb-ub-add-rec (v def-m span-m (acc i64) (d i64))
   (let ((u0 (if (fx= d 4) nil (get span-m (cat "ub|" v)))))
@@ -1632,7 +1630,8 @@
                 (t nil))))
            (t nil))))))
 
-(def- xa-air-dsb-ub-extra (v def-m span-m)
+;; Resolve `ub` for untagged `x - nonneg`, `x + masked`, and `(l.sar x 3/6/23)` tagged/shifted/bounded-add bounds.
+(def xa-air-dsb-ub-extra (v def-m span-m)
   (let ((di (get def-m v)))
     (cond
       ((not (pairp di)) nil)
@@ -1701,7 +1700,7 @@
       (t nil))))
 
 ;; Check whether `v = (l.sar x 3)` is proven `>= 0` via `lb|`, `f57|`, or `nn_lo57 + small_mask`.
-(def- xa-air-dsb-sar-ge0-extra-p (x def-m span-m) -> bool
+(def xa-air-dsb-sar-ge0-extra-p (x def-m span-m) -> bool
   (let ((dx (get def-m x)))
     (if (not (and (pairp dx) (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 1 dx)) 'var)))
       nil
@@ -1722,7 +1721,7 @@
           (t nil))))))
 
 ;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 4-step chained `nn-lo57 + small_nonneg/imm`).
-(def- xa-air-dsb-add-ge0-p (a bop def-m span-m) -> bool
+(def xa-air-dsb-add-ge0-p (a bop def-m span-m) -> bool
   (cond
     ((eq (xa-air-v-op-tag bop) 'imm-i)
      (let ((c (xa-air-v-op-arg1 bop)))
@@ -1989,7 +1988,7 @@
       (xa-air-dsb-lh-seed-ps (cdr bps) (fx+ j 1) pre-as bes hdr blks preds-m idom pc def-m len-m vb-by-val s1))))
 
 ;; Seed sound loop-invariant `ub3`/`ubt`/`ub`/`ge0` facts onto `loop-header` block `b`'s phis from preheader `d` + backedges.
-(def- xa-air-dsb-lh-seed ((b i64) (d i64) (blks vec) preds-m idom pc def-m len-m vb-by-val span-m)
+(def xa-air-dsb-lh-seed ((b i64) (d i64) (blks vec) preds-m idom pc def-m len-m vb-by-val span-m)
   (let* ((blk (vec-ref blks b)) (bps (xa-air-blk-params blk)))
     (if (or (null bps) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))) span-m
       (let ((all-p (xa-air-dsb-preds-from (get preds-m b) (str (xa-air-blk-name blk)) blks nil)))
@@ -2012,7 +2011,7 @@
       (if (null e) nil (xa-air-dsb-meet-preds-lp (cdr ps) st-m (xa-air-dsb-meet-two acc (car e) (map-keys acc) (map)))))))
 
 ;; Merge `span-m` across all predecessors of non-loop merge block `b` (`2..4` preds, all visited in `st-m`), else `d-sp`.
-(def- xa-air-dsb-merge-preds ((b i64) (blks vec) preds-m st-m d-sp)
+(def xa-air-dsb-merge-preds ((b i64) (blks vec) preds-m st-m d-sp)
   (let* ((blk (vec-ref blks b)))
     (if (or (not (has d-sp "_ubtl")) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")) d-sp
       (let ((ps (xa-air-dsb-preds-from (get preds-m b) (str (xa-air-blk-name blk)) blks nil)))
@@ -2024,7 +2023,7 @@
                 (if (null m) d-sp m)))))))))
 
 ;; Unlock wrap-free `f57`/`ubt` when `(l.ult ix bpl)` or `(l.le ix hi)` proves `0 <= (x - C) >> 3 < len`.
-(def- xa-air-dsb-unlock-idx (ix def-m span-m)
+(def xa-air-dsb-unlock-idx (ix def-m span-m)
   (let ((di (get def-m ix)))
     (if (not (and (pairp di) (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
                   (eq (xa-air-v-op-tag (nth 1 di)) 'var) (equal (nth 2 di) '(imm-i 3))))
@@ -2193,14 +2192,14 @@
         (t nil)))))
 
 ;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `[0, 2^57 - 1]` (`fit60`).
-(def- xa-air-uiv2-infer-f60-p (eds pn (hbid i64) body-set (blocks vec) idom valtbl fn) -> bool
+(def xa-air-uiv2-infer-f60-p (eds pn (hbid i64) body-set (blocks vec) idom valtbl fn) -> bool
   (and (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)
        (let ((pc (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map))))
          (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc valtbl fn nil nil))))
 
 ;; Offset self-copy sub-span witness: true when `dst = (d_t + C) >> 3` (`0 <= C <= 4096`, `C % 8 == 0`), `d_u = d_t >> 3`
 ;; is proven non-negative in `span-m`, `src = ((d_t + C) - dist_t) >> 3` or `((d_t - dist_t) + C) >> 3`, and `1 <= dist_u <= d_u`.
-(def- xa-air-dsb-sub-off-p (dst src def-m span-m sub-m vt t0-m) -> bool
+(def xa-air-dsb-sub-off-p (dst src def-m span-m sub-m vt t0-m) -> bool
   (let ((dd (get def-m dst)) (ds (get def-m src)))
     (if (not (and (pairp dd) (equal (car dd) "l.sar") (fx= (xa-list-len (cdr dd)) 2)
                   (eq (xa-air-v-op-tag (nth 1 dd)) 'var) (equal (nth 2 dd) '(imm-i 3))
@@ -2235,7 +2234,7 @@
                  (xa-air-dsb-tag0-p dt def-m vt t0-m 3) (xa-air-dsb-tag0-p dist-t def-m vt t0-m 3))))))))
 
 ;; Tail-recursive worklist check: true when every var in `wl` is provably tag-0 (multiple of 8) within `fuel` steps.
-(def- xa-air-dsb-tag0-wl (wl def-m vt t0-m (fuel i64)) -> bool
+(def xa-air-dsb-tag0-wl (wl def-m vt t0-m (fuel i64)) -> bool
   (cond
     ((null wl) t)
     ((fx<= fuel 0) nil)
@@ -2448,7 +2447,7 @@
            (xa-air-exrem-has-shl3-p blocks (fx+ b 1) nb ex-m))))
 
 ;; Public pass: rematerializes cold-exit-only `(l.shl x 3) + (l.fix.word s)` pairs out of hot loop blocks into dominated exits.
-(def- xa-air-opt-remat-exit-tag-fn (fn)
+(def xa-air-opt-remat-exit-tag-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (bi (xa-air-fn-blkidx fn)) (at (xa-air-fn-attrs fn)))
     (if (or (fx< nb 6) (null bi) (null (xa-air-v-get-attr at "ipa-ub")) (not (xa-air-opt-loop-enabled-p fn))
             (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "tgt-wasm")
@@ -2464,7 +2463,7 @@
                 (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))
 
 ;; True when single-use `d0` feeds a nearby same-block signed comparison against an 8-aligned immediate (`(l.le d0 64)` -> untaggable).
-(def- xa-air-opt-sf-imm-cmp8-p ((insts vec) (i i64) (n i64) d0) -> bool
+(def xa-air-opt-sf-imm-cmp8-p ((insts vec) (i i64) (n i64) d0) -> bool
   (let ((lim (if (fx< (fx+ i 8) n) (fx+ i 8) n)))
     (xa-air-opt-sf-imm-cmp8-lp insts i lim d0)))
 
@@ -2487,57 +2486,79 @@
         t (xa-air-opt-sf-imm-cmp8-lp insts (fx+ i 1) lim d0)))))
 
 ;; True when at least one incoming edge to loop header `blk` passes `pn` back unchanged at slot `p` (loop-invariant phi).
-(def- xa-air-opt-sf-slot-inv-p (blk (p i64) pn (blocks vec) (nb i64)) -> bool
+(def xa-air-opt-sf-slot-inv-p (blk (p i64) pn (blocks vec) (nb i64)) -> bool
   (let* ((bn (str (xa-air-blk-name blk))) (ps (xa-air-dsb-preds-to blocks 0 nb bn nil)))
     (xa-air-opt-sf-slot-inv-es ps p pn 0)))
 
-;; Zero-alloc 2-bit pre-scan across `blocks[b..nb)`: bit 0 = has `l.shl`, bit 1 = has `l.sar`.
-(def- xa-air-opt-sf-has-cand-p ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
+;; Private inner 2-bit pre-scan across `blocks[b..nb)` (zero per-block guards).
+(def- xa-air-opt-sf-has-cand-lp ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
   (if (or (fx>= b nb) (fx= m 3)) m
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
-      (xa-air-opt-sf-has-cand-p blocks (fx+ b 1) nb (xa-air-opt-sf-has-shl-is iv 0 (vec-len iv) m)))))
+      (xa-air-opt-sf-has-cand-lp blocks (fx+ b 1) nb (xa-air-opt-sf-has-shl-is iv 0 (vec-len iv) m)))))
+
+;; Zero-alloc 2-bit pre-scan across `blocks[b..nb)`: bit 0 = has `l.shl`, bit 1 = has `l.sar`.
+(def xa-air-opt-sf-has-cand-p ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
+  (xa-air-opt-sf-has-cand-lp blocks b nb m))
 
 ;; Scan `insts[i..n)` accumulating bit 0 (`l.shl`) and bit 1 (`l.sar`).
 (def- xa-air-opt-sf-has-shl-is ((insts vec) (i i64) (n i64) (m i64)) -> i64
   (if (or (fx>= i n) (fx= m 3)) m
-    (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i))))
-           (nm (if (and (fx= (len op) 5) (fx= (char-code-at op 2) 115))
-                 (cond ((and (fx= (fxand m 1) 0) (equal op "l.shl")) (fxor m 1))
-                       ((and (fx= (fxand m 2) 0) (equal op "l.sar")) (fxor m 2))
-                       (t m)) m)))
+    (let* ((o (xa-air-inst-op (vec-ref insts i)))
+           (nm (cond
+                 ((eq o 'l.shl) (fxor m 1))
+                 ((eq o 'l.sar) (fxor m 2))
+                 ((and (stringp o) (fx= (len o) 5) (fx= (char-code-at o 2) 115))
+                  (cond ((equal o "l.shl") (fxor m 1)) ((equal o "l.sar") (fxor m 2)) (t m)))
+                 (t m))))
       (xa-air-opt-sf-has-shl-is insts (fx+ i 1) n nm))))
 
-;; Zero-alloc check: true iff any non-entry block `b..nb` carries at least one block parameter.
-(def- xa-air-opt-sf-has-bp-p ((blocks vec) (b i64) (nb i64)) -> bool
+;; Private inner block-parameter check across `blocks[b..nb)` (zero per-block guards).
+(def- xa-air-opt-sf-has-bp-lp ((blocks vec) (b i64) (nb i64)) -> bool
   (and (fx< b nb)
-       (or (pairp (xa-air-blk-params (vec-ref blocks b))) (xa-air-opt-sf-has-bp-p blocks (fx+ b 1) nb))))
+       (or (pairp (xa-air-blk-params (vec-ref blocks b))) (xa-air-opt-sf-has-bp-lp blocks (fx+ b 1) nb))))
 
-;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry `loop-header` block with a `"val"` param.
-(def- xa-air-opt-sf-has-uiv-cand-p ((blks vec) (b i64) (nb i64)) -> bool
+;; Zero-alloc check: true iff any non-entry block `b..nb` carries at least one block parameter.
+(def xa-air-opt-sf-has-bp-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (xa-air-opt-sf-has-bp-lp blocks b nb))
+
+;; Private inner loop-header `val`-param check across `blks[b..nb)` (zero per-block guards).
+(def- xa-air-opt-sf-has-uiv-cand-lp ((blks vec) (b i64) (nb i64)) -> bool
   (and (fx< b nb)
        (let ((blk (vec-ref blks b)))
          (or (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
                   (xa-air-opt-sf-ps-has-val-p (xa-air-blk-params blk)))
-             (xa-air-opt-sf-has-uiv-cand-p blks (fx+ b 1) nb)))))
+             (xa-air-opt-sf-has-uiv-cand-lp blks (fx+ b 1) nb)))))
+
+;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry `loop-header` block with a `"val"` param.
+(def xa-air-opt-sf-has-uiv-cand-p ((blks vec) (b i64) (nb i64)) -> bool
+  (xa-air-opt-sf-has-uiv-cand-lp blks b nb))
 
 ;; True when param list `ps` contains at least one `"val"` parameter.
 (def- xa-air-opt-sf-ps-has-val-p (ps) -> bool
   (and (pairp ps) (or (equal (str (xa-air-v-param-type (car ps))) "val") (xa-air-opt-sf-ps-has-val-p (cdr ps)))))
 
-;; Maximum param count across all `loop-header` blocks in `blks[b..nb)`, capped at `lim`.
-(def- xa-air-opt-sf-max-lh-ps ((blks vec) (b i64) (nb i64) (lim i64) (acc i64)) -> i64
+;; Private inner loop-header param counter across `blks[b..nb)` (zero per-block guards).
+(def- xa-air-opt-sf-max-lh-ps-lp ((blks vec) (b i64) (nb i64) (lim i64) (acc i64)) -> i64
   (if (or (fx>= b nb) (fx>= acc lim)) (if (fx> acc lim) lim acc)
     (let* ((blk (vec-ref blks b))
            (n (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header") (xa-list-len (xa-air-blk-params blk)) 0)))
-      (xa-air-opt-sf-max-lh-ps blks (fx+ b 1) nb lim (if (fx> n acc) n acc)))))
+      (xa-air-opt-sf-max-lh-ps-lp blks (fx+ b 1) nb lim (if (fx> n acc) n acc)))))
 
-;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry, non-`loop-header` block with a `"val"` param.
-(def- xa-air-opt-sf-has-join-val-p ((blks vec) (b i64) (nb i64)) -> bool
+;; Maximum param count across all `loop-header` blocks in `blks[b..nb)`, capped at `lim`.
+(def xa-air-opt-sf-max-lh-ps ((blks vec) (b i64) (nb i64) (lim i64) (acc i64)) -> i64
+  (xa-air-opt-sf-max-lh-ps-lp blks b nb lim acc))
+
+;; Private inner non-loop `val`-param check across `blks[b..nb)` (zero per-block guards).
+(def- xa-air-opt-sf-has-join-val-lp ((blks vec) (b i64) (nb i64)) -> bool
   (and (fx< b nb)
        (let ((blk (vec-ref blks b)))
          (or (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
                   (xa-air-opt-sf-ps-has-val-p (xa-air-blk-params blk)))
-             (xa-air-opt-sf-has-join-val-p blks (fx+ b 1) nb)))))
+             (xa-air-opt-sf-has-join-val-lp blks (fx+ b 1) nb)))))
+
+;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry, non-`loop-header` block with a `"val"` param.
+(def xa-air-opt-sf-has-join-val-p ((blks vec) (b i64) (nb i64)) -> bool
+  (xa-air-opt-sf-has-join-val-lp blks b nb))
 
 ;; Scan predecessor edges `ps` for at least one self-preserving edge at slot `p`.
 (def- xa-air-opt-sf-slot-inv-es (ps (p i64) pn (hits i64)) -> bool
@@ -2547,7 +2568,7 @@
       (xa-air-opt-sf-slot-inv-es (cdr ps) p pn (if h (fx+ hits 1) hits)))))
 
 ;; True when `fn` directly calls or tailcalls itself (keeps recursive `raw-mv` harnesses out of extra IPA widening rounds).
-(def- xa-air-ipa2-self-calls-p (fn nm) -> bool
+(def xa-air-ipa2-self-calls-p (fn nm) -> bool
   (let ((blks (xa-air-fn-blocks fn))) (xa-air-ipa2-sc-blks blks 0 (vec-len blks) nm)))
 
 ;; Scan blocks `b..nb` for a direct self-`call`/`call.u`/`tailcall` targeting `nm`.
@@ -2567,12 +2588,16 @@
                   (equal (str (xa-air-v-op-arg1 (car as))) nm))
              (xa-air-ipa2-sc-iv iv (fx+ i 1) n nm)))))
 
-;; Zero-alloc pre-check: true iff any block has `"cold"`, `"pwf-cold"`, or `"loop-header"` (otherwise `cold-sink` cannot move any inst).
-(def- xa-air-cs-has-target-p ((blocks vec) (b i64) (nb i64)) -> bool
+;; Private inner cold/loop-header target check (zero per-block guards).
+(def- xa-air-cs-has-target-lp ((blocks vec) (b i64) (nb i64)) -> bool
   (and (fx< b nb)
        (let ((ba (xa-air-blk-attrs (vec-ref blocks b))))
          (or (xa-air-v-has-attr-p ba "cold") (xa-air-v-has-attr-p ba "pwf-cold") (xa-air-v-has-attr-p ba "loop-header")
-             (xa-air-cs-has-target-p blocks (fx+ b 1) nb)))))
+             (xa-air-cs-has-target-lp blocks (fx+ b 1) nb)))))
+
+;; Zero-alloc pre-check: true iff any block has `"cold"`, `"pwf-cold"`, or `"loop-header"` (otherwise `cold-sink` cannot move any inst).
+(def xa-air-cs-has-target-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (xa-air-cs-has-target-lp blocks b nb))
 
 ;; Single zero-alloc instruction scan computing a 3-bit opcode presence mask for the Q17 post-loop pass bundle:
 ;; bit 0 = `l.sar _ 3`, bit 1 = `l.shl _ 3`, bit 2 = `l.load` off 3|6.
@@ -2601,7 +2626,7 @@
       (xa-air-q17-mask-blks blks (fx+ b 1) nb (xa-air-q17-mask-iv iv 0 (vec-len iv) m)))))
 
 ;; Zero-alloc bitmask-gated Q17 post-loop bundle (`trunc32-sar3`, `dom-span-bce`).
-(def- xa-air-opt-q17-bundle-fn (fn)
+(def xa-air-opt-q17-bundle-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx< nb 2) (not (xa-air-opt-loop-enabled-p fn))
             (not (xa-air-opt-loop-attr-any-p blks 0 nb "loop-header"))) fn
@@ -2655,7 +2680,7 @@
           (xa-air-licm-wmask-insts insts (fx+ i 1) n valtbl (if (fx> kb 0) (fxor mask kb) -1)))))))
 
 ;; Compute the written packed-vector kind bitmask across all loop body blocks (`-1` if any write may alias arbitrarily).
-(def- xa-air-licm-wmask-blks (bids bm blocks valtbl (mask i64)) -> i64
+(def xa-air-licm-wmask-blks (bids bm blocks valtbl (mask i64)) -> i64
   (if (or (fx< mask 0) (null bids))
     mask
     (let ((iv (get bm (car bids))))
@@ -2663,7 +2688,7 @@
         (xa-air-licm-wmask-insts iv 0 (vec-len iv) valtbl mask)))))
 
 ;; True when `l.load` reads a fixed-offset in-bounds element of an invariant `(len-is L)` packed vector disjoint from `wmask`.
-(def- xa-air-licm-disj-load-ok-p (ins op args dty cx)
+(def xa-air-licm-disj-load-ok-p (ins op args dty (cx vec))
   (let ((wmask (if (fx> (vec-len cx) 14) (vec-ref cx 14) -1)))
     (if (or (fx< wmask 0) (vec-ref cx 5) (vec-ref cx 10) (not (vec-ref cx 7))
             (not (equal op "l.load")) (not (null (xa-air-inst-attrs ins)))

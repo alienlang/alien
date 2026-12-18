@@ -442,7 +442,7 @@
 ;; Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
 ;; would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
 ;; symbol collisions.
-(def xa-ffi-validate-externs-loop (exts isa sym-pfx funs tbl)
+(def- xa-ffi-validate-externs-loop (exts isa sym-pfx funs tbl)
   (if (null exts)
     tbl
     (let* ((d (car exts))

@@ -329,7 +329,7 @@
        (list (if (fx= k 0) nil (car p)) k (fx+ (nth 2 p) (fx* s (nth 2 q)))))) (t nil)))
 ;; `(form . memo)` of block parameter `n`: itself as a root (`k` 8 for a val, 1 for an i64) in a loop header, an entry
 ;; block or when its incoming values disagree, else the common form of the values its non-cold predecessors pass.
-(def- xa-air-opt-l-fmm-lin-param (n blocks blkidx valtbl (fuel i64) memo)
+(def- xa-air-opt-l-fmm-lin-param (n (blocks vec) blkidx valtbl (fuel i64) memo)
   (let* ((ve (get valtbl n)) (bi (if (pairp ve) (nth 3 ve) nil))
          (root (list n (if (and (pairp ve) (xa-air-v-type-is-p (nth 1 ve) "val")) 8 1) 0))
          (tb (if (and (numberp bi) (fx>= bi 0) (fx< bi (vec-len blocks))) (vec-ref blocks bi) nil)))
@@ -364,7 +364,7 @@
     (t (xa-air-opt-l-fmm-edge-args (cdr ops) name k acc))))
 ;; Per-iteration step of induction root `r` in U(r) units: the common `c / k0` of the incoming values of `r` affine in
 ;; `r` itself (`(r k0 c)`, a latch's update), or nil when there is none, they differ or the step is 0.
-(def- xa-air-opt-l-fmm-iv-step (r (k0 i64) blocks blkidx valtbl)
+(def- xa-air-opt-l-fmm-iv-step (r (k0 i64) (blocks vec) blkidx valtbl)
   (let* ((ve (get valtbl r)) (bi (if (pairp ve) (nth 3 ve) nil))
          (tb (if (and (numberp bi) (fx>= bi 0) (fx< bi (vec-len blocks))) (vec-ref blocks bi) nil))
          (pos (if (null tb) -1 (xa-air-opt-l-fmm-param-pos (xa-air-blk-params tb) r 0)))
@@ -446,7 +446,7 @@
 ;; (xa-air-opt-l-fmm-lag-p: a projected Gauss-Seidel sweep reads v[i-1] after writing v[i] = max(...) on the iteration
 ;; before). A select would put its latency on that recurrence every iteration, while a predicted branch whose taken arm
 ;; is a fresh load breaks the chain; an in-place v[i] = min(v[i], d) or a store to other elements keeps its select.
-(def xa-air-opt-l-fmm-mem-carried-p (blocks blkidx valtbl dst x y)
+(def- xa-air-opt-l-fmm-mem-carried-p (blocks blkidx valtbl dst x y)
   (let* ((vals (xa-air-opt-l-fmm-reach (list dst) (map) blocks blkidx 64))
          (sts (xa-air-opt-l-fmm-mem-scan blocks 0 (vec-len blocks) blkidx vals valtbl nil))
          (lds (if (pairp sts)
@@ -528,25 +528,33 @@
 (def- xa-air-opt-l-dp-count-insts ((insts vec) (i i64) (n i64) blkidx (pm !map)) -> !map
   (if (fx>= i n) pm (let* ((ins (vec-ref insts i)) (ivp (vecp ins))
                            (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
-                           (op (if (stringp op0) op0 (str op0)))) (xa-air-opt-l-dp-count-insts insts (fx+ i 1) n blkidx
-        (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
-          (xa-air-opt-l-dp-count-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) blkidx pm) pm)))))
-;; Terminator-only incoming edge counter when caller already knows no handler/`h.case` inst targets exist.
-(def xa-air-opt-l-dp-pred-counts-noh ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
+                           (hit (or (eq op0 'h.case) (eq op0 'h.catch.enter)
+                                    (and (stringp op0) (fx>= (len op0) 6) (fx= (char-code-at op0 0) 104)
+                                         (or (equal op0 "h.case") (equal op0 "h.catch.enter"))))))
+      (xa-air-opt-l-dp-count-insts insts (fx+ i 1) n blkidx
+        (if hit (xa-air-opt-l-dp-count-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) blkidx pm) pm)))))
+;; Private inner terminator-only predecessor counter (zero per-block guards).
+(def- xa-air-opt-l-dp-pred-counts-noh-lp ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
   (if (fx>= b nb) pm
     (let* ((blk (vec-ref blocks b)) (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk)))
            ((pm1 !map) (if (fx= b 0) (put pm 0 2) pm)))
-      (xa-air-opt-l-dp-pred-counts-noh blocks (fx+ b 1) nb blkidx
+      (xa-air-opt-l-dp-pred-counts-noh-lp blocks (fx+ b 1) nb blkidx
         (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) blkidx pm1))))))
-;; Counts all incoming CFG edges for blocks b..nb-1 into `!map` `pm`; entry (0) and handler blocks are pinned to >= 2.
-(def xa-air-opt-l-dp-pred-counts ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
+;; Terminator-only incoming edge counter when caller already knows no handler/`h.case` inst targets exist.
+(def xa-air-opt-l-dp-pred-counts-noh ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
+  (xa-air-opt-l-dp-pred-counts-noh-lp blocks b nb blkidx pm))
+;; Private inner incoming-edge counter across all blocks (zero per-block guards).
+(def- xa-air-opt-l-dp-pred-counts-lp ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
   (if (fx>= b nb) pm (let* ((blk (vec-ref blocks b)) (vp (vecp blk))
                             (insts (if vp (vec-ref blk 4) (xa-air-blk-insts blk)))
                             (tm (if vp (vec-ref blk 5) (xa-air-blk-term blk)))
            ((pm1 !map) (xa-air-opt-l-dp-count-insts insts 0 (vec-len insts) blkidx
                          (if (or (fx= b 0) (xa-air-opt-tags-has-p (if vp (vec-ref blk 6) (xa-air-blk-attrs blk)) "handler")) (put pm b 2) pm))))
-      (xa-air-opt-l-dp-pred-counts blocks (fx+ b 1) nb blkidx
+      (xa-air-opt-l-dp-pred-counts-lp blocks (fx+ b 1) nb blkidx
         (if (null tm) pm1 (xa-air-opt-l-dp-count-ops (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) blkidx pm1))))))
+;; Counts all incoming CFG edges for blocks b..nb-1 into `!map` `pm`; entry (0) and handler blocks are pinned to >= 2.
+(def xa-air-opt-l-dp-pred-counts ((blocks vec) (b i64) (nb i64) blkidx (pm !map)) -> !map
+  (xa-air-opt-l-dp-pred-counts-lp blocks b nb blkidx pm))
 ;; True when SSA var `vx` is defined strictly after `vy` in RPO/instruction order (so `vy` dominates `vx`).
 (def- xa-air-opt-l-dp-after-p (vx vy valtbl rpo-pos)
   (let ((ex (xa-air-v-val-entry vx valtbl)) (ey (xa-air-v-val-entry vy valtbl))) (if (or (null ex) (null ey))
@@ -1035,7 +1043,7 @@
       (if (equal nargs oargs) bref (list 'blk-ref (xa-air-v-op-arg1 bref) nargs)))))
 ;; Records edge-refined state for target `bref` when its target has 1 pred (binding param intervals from edge args),
 ;; or is a natural loop header whose sole non-backedge pred is `from-b` (seeding proven inductive IV intervals).
-(def xa-air-opt-l-dp-push-edge (from-b bref cfg st in-m)
+(def- xa-air-opt-l-dp-push-edge (from-b bref cfg st in-m)
   (let* ((blocks (at cfg 0)) (blkidx (at cfg 1)) (pred-cnt (at cfg 2))
          (preds-m (at cfg 3)) (idom (at cfg 4)) (has-hnd (at cfg 7))
          (tname (xa-air-v-op-arg1 bref))
@@ -1877,7 +1885,7 @@
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (attrs (xa-air-fn-attrs fn))
            (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
            (sites (let ((c (get cnts nm))) (if (null c) 0 c)))
-           (ok0 (and (or (fx= sites 1) (and (fx= sites 2) (fx<= nb 8)))
+           (ok0 (and (or (fx= sites 1) (and (fx<= sites 8) (fx<= nb 8)))
                      (equal (xa-air-fn-caps fn) 0)
                      (xa-air-opt-licm-tag-p attrs "loop-opt")
                      (not (xa-air-v-has-attr-p attrs "opt-size"))
@@ -1892,7 +1900,7 @@
                      (not (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))))
            (ni (if ok0 (xa-air-l-inl-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0 0) -1)))
       (xa-air-l-inl-cands (cdr fns) cnts
-        (if (and (fx>= ni 0) (or (fx= sites 1) (fx<= ni 40))) (put acc nm (cons fn ni)) acc)))))
+        (if (and (fx>= ni 0) (or (fx= sites 1) (and (fx<= sites 2) (fx<= ni 40)) (fx<= ni 28))) (put acc nm (cons fn ni)) acc)))))
 
 ;; Inline single-caller pure read-only AIR-L leaf loops into `-O2` callers right before PWF.
 (def xa-air-opt-l-inline-ro-loop-fns (fns)
@@ -2026,7 +2034,7 @@
     (and (not (null sl)) (fx>= sl 128))))
 
 ;; True when candidate `c` in a non-cold block is worth hoisting on its own under the register-pressure budget.
-(def xa-air-opt-licm-want-p (c skip-p cx)
+(def xa-air-opt-licm-want-p (c skip-p (cx vec))
   (and (not (null c)) (not skip-p)
        (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10)) (xa-air-opt-licm-fconst-p c))
            (and (xa-air-opt-licm-dconst-p c)

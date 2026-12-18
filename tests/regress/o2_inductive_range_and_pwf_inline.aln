@@ -1,0 +1,161 @@
+;; regress: modes=o1,o2,gc64k
+;; Verifies inductive loop-header range folding, zero-clone adjacent bounds-check hoisting,
+;; tiny multi-site read-only leaf-loop inlining, single-caller __pwf loop inlining,
+;; signed bitwise i32 closure, and negative-index / i32-overflow trap parity.
+
+;; Opaque identity preventing constant folding of boundary trap tests.
+(def- hide ((x any)) -> any (car (list x)))
+
+;; Return t when calling thunk `f` traps, else nil.
+(def- traps? ((f (fn () any))) -> bool !try
+  (let ((r (xa-try f)))
+    (equal (at r 0) 'err)))
+
+;; Tiny multi-site read-only leaf loop (exercises AIR-H multi-site vec-ok inlining).
+(def- chase-root ((v &i32-vec) (x i64)) -> i64
+  (let ((p (i32-vec-ref v (fx+ x 4))))
+    (if (fx= p x) x (chase-root v p))))
+
+;; Helper 1 calling `chase-root` inside a unique-vector loop.
+(def- step-a ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((r (chase-root v (fx* i 8)))
+           ((v1 !i32-vec) (i32-vec-set v (fx+ (fx* i 8) 1) r)))
+      (step-a v1 (fx+ i 1) n))))
+
+;; Helper 2 calling `chase-root` + signed bitwise i32 packing on negative and positive values.
+(def- step-b ((v !i32-vec) (i i64) (n i64) (tag i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((idx (fx* i 8))
+           (r (chase-root v idx))
+           (cur (i32-vec-ref v (fx+ idx 2)))
+           (packed (fxor (fxand cur -65536) (fxand (fx+ r tag) 65535)))
+           ((v1 !i32-vec) (i32-vec-set v (fx+ idx 2) packed)))
+      (step-b v1 (fx+ i 1) n tag))))
+
+;; Single-caller outer __pwf driver calling `step-a` and `step-b` plus adjacent `k1 < k2` loads.
+(def- run-driver ((v !i32-vec) (cfg &i32-vec) (k i64) (n i64) (acc i64)) -> i64
+  (if (fx>= k n)
+    acc
+    (let* ((idx (fxand k 15))
+           (a (i32-vec-ref cfg (fx+ 8 idx)))
+           (b (i32-vec-ref cfg (fx+ 9 idx)))
+           ((v1 !i32-vec) (step-a v 0 4))
+           ((v2 !i32-vec) (step-b v1 0 4 (fx- 0 k)))
+           (el (i32-vec-ref v2 2)))
+      (run-driver v2 cfg (fx+ k 1) n (fx+ acc (fx+ a (fx+ b el)))))))
+
+;; Exercise adjacent pure loads where index + 9 goes OOB while index + 8 is in bounds.
+(def- adj-pair-sum ((cfg &i32-vec) (idx i64)) -> i64
+  (let* ((u (fxand idx 31))
+         (a (i32-vec-ref cfg (fx+ 8 u)))
+         (b (i32-vec-ref cfg (fx+ 9 u))))
+    (fx+ a b)))
+
+;; Exercise i32 range overflow trap on an inductive loop increment past INT32_MAX.
+(def- overflow-loop ((v !i32-vec) (x i64) (rem i64)) -> !i32-vec
+  (if (fx<= rem 0)
+    v
+    (overflow-loop (i32-vec-set v 0 x) (fx+ x 8) (fx- rem 1))))
+
+;; Exercise bit-exact `(l.sar x s) >/>=/</<= K` boundaries on negative and positive values.
+(def- check-sar-cmp ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((x (i32-vec-ref v i))
+           (s (fxshr x 3))
+           (a (if (fx> s 32768) 1 0))
+           (b (if (fx<= s 32768) 2 0))
+           (c (if (fx>= s -1) 4 0))
+           (d (if (fx< s -1) 8 0)))
+      (check-sar-cmp v (fx+ i 1) n (fx+ acc (fx+ a (fx+ b (fx+ c d))))))))
+
+;; Exercise cross-block `sext` + `i32` `l.storex` coalescing and `l.trunc + l.storex` fusion on boundary `i32` values.
+(def- sext-storex-loop ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (i32-vec-ref src i)))
+      (if (fx= x 0)
+        (sext-storex-loop src dst (fx+ i 1) n)
+        (let (((d1 !i32-vec) (i32-vec-set dst i x)))
+          (sext-storex-loop src d1 (fx+ i 1) n))))))
+
+;; Exercise `r17hl-subloops` (reconvergent slow sub-loop + 2-pred `||` short-circuit sub-loop) and cold sinking.
+(def- subloop-layout-sum ((v &i32-vec) (w i64) (lim i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((x (i32-vec-ref v i))
+           (p (i32-vec-ref v (fx+ x 4)))
+           (r (if (fx= p x) x (chase-root v p))))
+      (if (or (fx< r w) (fx> r lim))
+        (let ((s (chase-root v (fx+ w 0))))
+          (subloop-layout-sum v w lim (fx+ i 1) n (fx+ acc (fx+ s (i32-vec-ref v (fx+ w 7))))))
+        (subloop-layout-sum v w lim (fx+ i 1) n (fx+ acc r))))))
+
+;; CRITICAL-1a reproducer: signed 35-bit bitwise closure (`2^34 - 1`) must preserve i32 overflow trap on `2147483648`.
+(def- bit-rng-i32-trap ((src &i64-vec) (dst !i32-vec) (i i64)) -> !i32-vec
+  (let ((v (fx+ (fxor (fxand (i64-vec-ref src i) 2147483647) 8) 1)))
+    (i32-vec-set dst 0 v)))
+
+;; CRITICAL-1b reproducer: `(fxor (fxshl (fxand x 2147483646) 3) (fxand y 8)) >> 3` reaches `2147483647 > 2147483646`.
+(def- bit-rng-35b-hi ((x i64) (y i64)) -> bool
+  (let ((s (fxshr (fxor (fxshl (fxand x 2147483646) 3) (fxand y 8)) 3)))
+    (fx<= s 2147483646)))
+
+;; CRITICAL-2 reproducer: `select(u64>= y 80, y - 80, 0)` with negative `x` produces negative result (must not clamp to >= 0).
+(def- clamp0-neg-check ((x i64)) -> bool
+  (let* ((y (fxshl x 3))
+         (c1 (if (u64>= y 80) (fx- x 10) 0))
+         (c2 (if (u64>= y 80) (fx- y 80) 0)))
+    (and (fx< c1 0) (fx< c2 0))))
+
+;; CRITICAL-3 reproducer: entry-block comparison before `l.sar` of `y` in block 0 must not trigger use-before-def.
+(def- boom-s3-blk0 ((x i64) (y i64) (z i64)) -> i64
+  (let* ((a (fxand x 255))
+         (c (if (fx< a y) 1 0))
+         (d (if (u64< y 100) (fx* y z) (fx+ y z))))
+    (fx+ c d)))
+
+;; Run normal, negative-index, adjacent-OOB, i32-overflow, sar-cmp, sext-storex, subloop-layout, and audit reproducers.
+(def main () !try
+  (let* (((v0 !i32-vec) (i32-vec-make 64 0))
+         ((v1 !i32-vec) (i32-vec-set v0 4 0))
+         ((v2 !i32-vec) (i32-vec-set v1 12 0))
+         ((v3 !i32-vec) (i32-vec-set v2 20 8))
+         ((v4 !i32-vec) (i32-vec-set v3 28 16))
+         ((v5 !i32-vec) (i32-vec-set v4 2 -131072))
+         ((cfg !i32-vec) (i32-vec-make 32 7))
+         ((cfg1 !i32-vec) (i32-vec-set cfg 9 11))
+         (res (run-driver v5 cfg1 0 5 0))
+         (neg-ok (fx= (i32-vec-ref cfg1 (hide -1)) 7))
+         (adj-oob (traps? (lambda () (adj-pair-sum (i32-vec-make 10 3) (hide 1)))))
+         (adj-in (fx= (adj-pair-sum (i32-vec-make 10 3) (hide 0)) 6))
+         (ovf-traps (traps? (lambda () (overflow-loop (i32-vec-make 4 0) (hide 2147483644) (hide 2)))))
+         ((sv0 !i32-vec) (i32-vec-make 6 0))
+         ((sv1 !i32-vec) (i32-vec-set sv0 0 262151))
+         ((sv2 !i32-vec) (i32-vec-set sv1 1 262152))
+         ((sv3 !i32-vec) (i32-vec-set sv2 2 -1))
+         ((sv4 !i32-vec) (i32-vec-set sv3 3 -8))
+         ((sv5 !i32-vec) (i32-vec-set sv4 4 -9))
+         ((sv6 !i32-vec) (i32-vec-set sv5 5 -2147483648))
+         (sar-res (check-sar-cmp sv6 0 6 0))
+         ((sd !i32-vec) (i32-vec-make 6 0))
+         ((sd1 !i32-vec) (sext-storex-loop sv6 sd 0 6))
+         (sx-ok (and (fx= (i32-vec-ref sd1 5) -2147483648) (fx= (i32-vec-ref sd1 0) 262151) (fx= (i32-vec-ref sd1 4) -9)))
+         ((sl0 !i32-vec) (i32-vec-make 32 0))
+         ((sl1 !i32-vec) (i32-vec-set sl0 0 0))
+         ((sl2 !i32-vec) (i32-vec-set sl1 1 16))
+         ((sl3 !i32-vec) (i32-vec-set sl2 2 8))
+         ((sl4 !i32-vec) (i32-vec-set sl3 4 0))
+         ((sl5 !i32-vec) (i32-vec-set sl4 12 8))
+         ((sl6 !i32-vec) (i32-vec-set sl5 20 8))
+         ((sl7 !i32-vec) (i32-vec-set sl6 15 42))
+         (sl-res (subloop-layout-sum sl7 8 16 0 3 0))
+         (bsrc (i64-vec-make 1 2147483647))
+         (c1a-traps (traps? (lambda () (bit-rng-i32-trap bsrc (i32-vec-make 1 0) (hide 0)))))
+         (c1b-false (not (bit-rng-35b-hi (hide 2147483646) (hide 8))))
+         (c2-neg (and (clamp0-neg-check (hide -1)) (clamp0-neg-check (hide -20))))
+         (c3-ok (fx= (boom-s3-blk0 (hide 5) (hide 10) (hide 7)) 71)))
+    (list res neg-ok adj-oob adj-in ovf-traps sar-res sx-ok sl-res c1a-traps c1b-false c2-neg c3-ok)))

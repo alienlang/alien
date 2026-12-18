@@ -359,7 +359,7 @@
 
 ;; Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
 ;; `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
-(def xa-sym-narrow-eq (cur nm truth)
+(def- xa-sym-narrow-eq (cur nm truth)
   (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur))
          (r (xa-sym-narrow-in inner nm truth)))
@@ -474,7 +474,7 @@
 ;; Validates one clause's keys against the scrutinee's closed members, raising `quoted case key`,
 ;; `duplicate case arm` and `unreachable case arm` with the exact Wave-T12 wording, and returns the
 ;; extended covered-name list.
-(def xa-sym-case-keys-scan (ks ms covered)
+(def- xa-sym-case-keys-scan (ks ms covered)
   (if (null (pairp ks))
     covered
     (let* ((k (car ks))

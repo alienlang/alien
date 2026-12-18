@@ -2378,3 +2378,18 @@
     (if (or (null code) (fx= (len code) 0)) (progn (print "CT-LEAF FAIL hex: malformed or empty hex stream") nil)
       (let* ((name (if (null nm) "hex" nm)) (pol (let ((p (if (null nm) nil (xcl-policy arch nm)))) (if (null p) (vec 2 0) p))))
         (xcl-report arch name (xcl-audit code 0 (len code) 4194304 arch name pol) (len code))))))
+
+;; CT-taint abstract step for 32-bit memory-operand x86-64 ops `cmp-mi32` (390) and `or32-rm` (391).
+(def xcb-step-mem32 ((c xai-cfg-map) st (idx i64) (op i64) ins (al i64))
+  (if (not (and (fx= al 4) (xav-reg-ok-p (nth 1 ins))
+                (if (fx= op 390)
+                  (and (xav-i32-ok-p (nth 2 ins)) (xav-i32-ok-p (nth 3 ins)))
+                  (and (xav-reg-ok-p (nth 2 ins)) (xav-i32-ok-p (nth 3 ins))))))
+    (values (xct-viol c (cat (xcb-where c idx) ": malformed cmp-mi32/or32-rm operand (fail closed)")) st 3 nil)
+    (bind (c2 av)
+      (xcb-load-sc c st (if (fx= op 390) (nth 1 ins) (nth 2 ins)) -1 1
+        (if (fx= op 390) (nth 2 ins) (nth 3 ins)) 4 nil idx)
+      (if (fx= op 390)
+        (values c2 (xcb-set-flags st (xct-s av) nil) 0 nil)
+        (let ((r (xct-zext (xct-or (xcb-reg st (nth 1 ins)) av) 32)))
+          (values c2 (xcb-set-flags (xcb-set st (nth 1 ins) r) (xct-s r) nil) 0 nil))))))

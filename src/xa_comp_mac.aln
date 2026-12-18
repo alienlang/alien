@@ -637,7 +637,7 @@
   (or (xa-bi-tbl name " at:2 append:-1 append-file:2 assoc:2 apply:-1 adler32-update:4 adler32-combine:3 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
-(def xa-builtin-info-b (name)
+(def- xa-builtin-info-b (name)
   (or (xa-bi-tbl name " byte:2:char_code_at bytes-byte:1 bytes-u32:1 bytes-u64:1 bytes-concat:1 bytes-patch-u32:3 bytes-write-file:3 bytes-u32-at:2 bytes-u64-at:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-byte:3 bytes-find-non-ascii:2 bytes-find-html-special:2 bytes-find-byte-in:4 bytes-find-json-special:3 bytes-skip-json-ws:3 bytes-span-eq:3:string_eq_at bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 bytes-i64-at:2 ") (xa-word-builtin-info name)))
 
 ;; Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
@@ -1695,7 +1695,7 @@
     (xa-norm-type-in typ stbl isstypes tpset allow_alltp)))
 
 ;; Peels one or more `(? ...)` nullable wrappers and normalizes the inner type to its runtime guard code.
-(def xa-norm-opt-type-in (inner stbl isstypes tpset allow_alltp)
+(def- xa-norm-opt-type-in (inner stbl isstypes tpset allow_alltp)
   (if (and (pairp inner) (symbolp (car inner)) (equal (string-downcase (str (car inner))) "?") (pairp (cdr inner)))
     (xa-norm-opt-type-in (nth 1 inner) stbl isstypes tpset allow_alltp)
     (let ((c (xa-norm-type-in inner stbl isstypes tpset allow_alltp)))
@@ -2159,7 +2159,7 @@
     xs))
 
 ;; Extracts the executable body forms of a `lambda` tail `(params [-> Ret] [!cap ...] body...)`.
-(def- xa-mfl-lam-body (tl)
+(def xa-mfl-lam-body (tl)
   (if (null (pairp tl))
     nil
     (let* ((a1 (cdr tl))
@@ -2171,7 +2171,7 @@
       (xa-mfl-skip-caps a2))))
 
 ;; True for higher-order builtins that invoke user closures and can propagate a `return-val`.
-(def- xa-mfl-ho-bi-p (hn)
+(def xa-mfl-ho-bi-p (hn)
   (xa-set-has hn " funcall apply map-fold pmap pmap-vec pfold xa-try __xa_future __xa_par_run spawn "))
 
 ;; True for known pure/runtime non-higher-order builtins that cannot execute `return-val` or user closures.
@@ -2183,7 +2183,7 @@
 
 ;; True when downcased non-local symbol `nm` is an opaque external/macro/trait callee (macros and unqualified
 ;; imports take precedence over local constructors and safe builtins).
-(def- xa-mfl-opaque-p (nm hmap ctors macs)
+(def xa-mfl-opaque-p (nm hmap ctors macs)
   (or (not (null (xa-sb-has-p nm macs)))
       (and (null (xa-sb-has-p nm hmap))
            (null (xa-sb-has-p nm ctors))
@@ -2198,7 +2198,7 @@
 
 ;; Collects local `defmacro` names and unqualified imported names (bare `(import mod)` and `(import mod :only ...)`
 ;; without `:as`) so macros and imports shadowing builtins or struct/data helpers are always classified as opaque.
-(def- xa-mfl-mac-imp-names (forms modmap acc)
+(def xa-mfl-mac-imp-names (forms modmap acc)
   (if (null (pairp forms))
     acc
     (let ((f (car forms)))
@@ -2254,7 +2254,7 @@
           (t acc))))))
 
 ;; Collects local struct and ADT constructor, predicate, accessor, and updater names from module forms.
-(def- xa-mfl-struct-data-names (forms acc)
+(def xa-mfl-struct-data-names (forms acc)
   (if (null (pairp forms))
     acc
     (let ((f (car forms)))
@@ -2332,7 +2332,7 @@
         (if (pairp cl) (xa-mfl-push-xs (if skiphd (cdr cl) cl) flag lex scoped stk) stk)))))
 
 ;; Collects `(pat . dflt)` pairs for every record `(:k :opt pat dflt)` default expression reachable from `pstk`.
-(def- xa-mfl-collect-pat-dflts (pstk acc)
+(def xa-mfl-collect-pat-dflts (pstk acc)
   (if (null pstk)
     acc
     (let ((p (car pstk))
@@ -2606,7 +2606,7 @@
     (t (xa-mfl-specs-rv-fnval-p (cdr specs) rset0 hmap ctors macs))))
 
 ;; Builds the per-body seed carrying the return-val-reachable set and module metadata under uppercase reserved keys.
-(def- xa-mfl-rv-seed (specs hmap ctors macs)
+(def xa-mfl-rv-seed (specs hmap ctors macs)
   (let* ((st0 (xa-mfl-seed-rv specs 0 hmap ctors macs nil nil))
          (has-d (not (null (cdr st0))))
          (rev (if has-d (xa-mfl-rev-edges specs hmap nil) nil))

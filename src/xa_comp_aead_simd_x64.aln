@@ -1227,7 +1227,7 @@
       (xa-simd-aes256-exp-lp (xa-simd-rk-step a1 3 0 0 170 (+ off 16)) (cdr rcons) (+ off 32)))))
 
 ;; Expand AES-256 key at `[base + disp]` into `[rsp + 0..239]`.
-(def- xa-simd-aes256-expand (acc base disp)
+(def xa-simd-aes256-expand (acc base disp)
   (xa-simd-aes256-exp-lp
     (xa-asm acc (movdqu-xm 0 base disp) (movdqu-xm 3 base (+ disp 16)) (movdqu-mx 4 0 0) (movdqu-mx 4 16 3))
     '(1 2 4 8 16 32 64) 32))
