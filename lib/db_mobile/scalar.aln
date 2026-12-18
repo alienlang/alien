@@ -3,12 +3,36 @@
 
 (module db_mobile.scalar
   (export
-    DBM-U60-MAX DBM-I61-MAX DBM-I61-MIN
-    dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p
+    DBM-U60-MAX DBM-I61-MIN
+    dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p dbm-neg-zero-p
     dbm-utf8-range-p dbm-utf8-valid-p
-    dbm-err)
+    dbm-err dbm-rev-append dbm-str-mem-p dbm-cat3 dbm-append-u32)
 
   (import result :as res)
+
+  ;; Prepend elements of xs in reverse order onto ys without pulling rt_variadic_append (100% tail-recursive).
+  (def (dbm-rev-append a) ((xs (list a)) (ys (list a))) -> (list a)
+    (if (null xs) ys (dbm-rev-append (cdr xs) (cons (car xs) ys))))
+
+  ;; True iff s equals an element of xs without pulling rt_b_member (100% tail-recursive).
+  (def dbm-str-mem-p ((s str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal s (car xs)) (dbm-str-mem-p s (cdr xs)))))
+
+  ;; Concatenate 3 strings via !strbuf without pulling rt_str_append2 / rt_w1d_str_append2_fill.
+  (def dbm-cat3 ((a str) (b str) (c str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx+ (len a) (fx+ (len b) (len c)))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s0 a) b) c)))
+      (strbuf-to-str s1)))
+
+  ;; Append a 4-byte LE u32 onto s via !strbuf without pulling rt_str_append2.
+  (def dbm-append-u32 ((s str) (u i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx+ (len s) 4)))
+           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! s0 s) u)))
+      (strbuf-to-str s1)))
+
+  ;; True iff finite f64 r is IEEE-754 negative zero (-0.0), purely in f64 without pulling f64->bits or BigInt cmp.
+  (def dbm-neg-zero-p ((r f64)) -> bool
+    (and (f64= r 0.0) (f64< (f64/ 1.0 r) 0.0)))
 
   ;; Shared non-acyclic ret-sroa-opaque error Result builder (1 copy across all db_mobile modules at -O2).
   (def (dbm-err a e) ((err e) (tag str)) -> (res/Result a e)
@@ -21,7 +45,7 @@
   (def DBM-U60-MAX () -> i64 1152921504606846975)
 
   ;; Maximum signed 61-bit fixnum integer (2^60 - 1).
-  (def DBM-I61-MAX () -> i64 1152921504606846975)
+  (def- DBM-I61-MAX () -> i64 1152921504606846975)
 
   ;; Minimum signed 61-bit fixnum integer (-2^60).
   (def DBM-I61-MIN () -> i64 (- -1152921504606846975 1))

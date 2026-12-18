@@ -266,16 +266,16 @@
 
   ;; Entry count of head word h.
   (def inl-head-count ((h i64)) -> i64
-    (fxand (fxshr (fx- h (HM60)) 48) 15))
+    (fxand (fxshr (fxxor h (HM60)) 48) 15))
 
   ;; First data slot of head word h.
   (def inl-head-base ((h i64)) -> i64
-    (fxand (fxshr (fx- h (HM60)) 52) 31))
+    (fxand (fxshr (fxxor h (HM60)) 52) 31))
 
   ;; True when h is a well-formed head word: in range, 1..10 entries, data slots inside 0..30.
   (def inl-head-ok-p ((h i64)) -> bool
     (let ((k (inl-head-count h)) (b (inl-head-base h)))
-      (and (fx< h 0) (fx< (fx- h (HM60)) 144115188075855872) (fx>= k 1) (fx<= k 10) (fx<= (fx+ b (fx- k 1)) 31))))
+      (and (fx< h 0) (fx< (fxxor h (HM60)) 144115188075855872) (fx>= k 1) (fx<= k 10) (fx<= (fx+ b (fx- k 1)) 31))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Decoding
@@ -283,7 +283,7 @@
 
   ;; Append the 6 encoded bytes head word h carries.
   (def inl-push-head ((sb !strbuf) (h i64)) -> !strbuf
-    (let ((d (fx- h (HM60))))
+    (let ((d (fxxor h (HM60))))
       (strbuf-push-u16! (strbuf-push-u32! sb (fxand d 4294967295)) (fxand (fxshr d 32) 65535))))
 
   ;; Append the 7 encoded bytes data word w (in [0, 2^56)) carries.
