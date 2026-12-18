@@ -37,13 +37,21 @@
 (def xa-air-opt-licm-opstr (op)
   (if (stringp op) op (str op)))
 
-;; Total, effect-free, non-trapping opcodes whose speculative execution in a preheader is always safe.
-(def- xa-air-opt-licm-pure-ops ()
-  '("l.add" "l.sub" "l.mul" "l.and" "l.or" "l.xor" "l.shl" "l.shr" "l.sar" "l.neg" "l.not"
-    "l.mulh" "l.umulh" "l.select" "l.zext" "l.sext" "l.trunc" "l.val.bits" "l.fix.word"
-    "l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc" "l.fma" "l.fmsub" "l.fmin" "l.fmax" "l.cvt.i64.f64" "l.cvt.f64.i64"
-    "l.cvt.f32.f64" "l.cvt.f64.f32" "l.bitcast" "l.popcnt" "l.clz" "l.ctz" "l.bswap" "l.rotr32"
-    "l.ptr.add" "l.ptr.from.i64" "l.i64.to.ptr" "l.ptr.to.i64" "l.sym.addr" "h.const"))
+;; O(1) first/third-character predicate for total, effect-free, non-trapping opcodes safe to speculate in a preheader.
+(def- xa-air-opt-licm-pure-op-p (op) -> bool
+  (if (or (not (stringp op)) (fx< (len op) 4)) nil
+    (let ((c0 (char-code-at op 0)) (c2 (char-code-at op 2)))
+      (cond
+        ((fx= c0 104) (equal op "h.const"))
+        ((not (fx= c0 108)) nil)
+        (t (case c2
+             (97 (or (equal op "l.add") (equal op "l.and"))) (98 (or (equal op "l.bitcast") (equal op "l.bswap")))
+             (99 (or (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32") (equal op "l.clz") (equal op "l.ctz")))
+             (102 (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax")))
+             (105 (equal op "l.i64.to.ptr")) (109 (or (equal op "l.mul") (equal op "l.mulh"))) (110 (or (equal op "l.neg") (equal op "l.not"))) (111 (equal op "l.or"))
+             (112 (or (equal op "l.popcnt") (equal op "l.ptr.add") (equal op "l.ptr.from.i64") (equal op "l.ptr.to.i64"))) (114 (equal op "l.rotr32"))
+             (115 (or (equal op "l.sub") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.select") (equal op "l.sext") (equal op "l.sym.addr")))
+             (116 (equal op "l.trunc")) (117 (equal op "l.umulh")) (118 (equal op "l.val.bits")) (120 (equal op "l.xor")) (122 (equal op "l.zext")) (else nil)))))))
 
 ;; True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
 (def xa-air-opt-licm-pvec-kind-p (facts)
@@ -76,7 +84,7 @@
 
 ;; Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 (def xa-air-opt-licm-op-class (op)
-  (cond ((xa-air-dual-str-mem-p op (xa-air-opt-licm-pure-ops)) 'pure)
+  (cond ((xa-air-opt-licm-pure-op-p op) 'pure)
     ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) 'div)
     ((or (equal op "l.load") (equal op "l.load.imm")) 'load) ((equal op "l.tc.load") 'tc-load) (t nil)))
 
