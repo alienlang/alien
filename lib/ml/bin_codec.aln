@@ -31,9 +31,9 @@
   ;; Exact IEEE-754 bit encoding and decoding via native f64->bits / bits->f64
   ;; ---------------------------------------------------------------------------
 
-  ;; Narrows a fixnum-safe u64 result (< 2^60) to i64.
-  (def- u64->fx ((v any)) -> i64
-    (if (fixnump v) v 0))
+  ;; Narrows a fixnum-safe u64 result (< 2^60) to i64 with zero runtime cost under --strict-types.
+  (defmacro u64->fx (v)
+    `(let ((x# ,v)) (if (fixnump x#) x# 0)))
 
   ;; Rounds sig53 right by shift bits (1 <= shift <= 53) using exact IEEE round-to-nearest-even.
   (def- rne-shift-sig53 ((sig53 i64) (shift i64)) -> i64
