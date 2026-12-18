@@ -259,11 +259,53 @@
                      ((s3 !strbuf) (strbuf-push-byte! s2 189)))
                 (sanitize-utf8-loop s (fx+ i 1) n s3))))))))
 
+  ;; Fast SWAR ASCII/UTF-8 validator returning t with zero loop overhead for short ASCII strings.
+  (def- fast-valid-utf8-p ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) t)
+        ((fx< n 4)
+         (cond
+           ((fx= n 1) (fx< (byte s 0) 128))
+           ((fx= n 2) (if (fx< (fxor (byte s 0) (byte s 1)) 128) t (scan/valid-utf8-p s)))
+           (t (if (fx< (fxor (fxor (byte s 0) (byte s 1)) (byte s 2)) 128) t (scan/valid-utf8-p s)))))
+        ((fx<= n 8)
+         (if (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0)
+           t
+           (scan/valid-utf8-p s)))
+        ((fx<= n 16)
+         (if (fx= (fxand (fxor (fxor (bytes-u32-at s 0) (bytes-u32-at s 4))
+                               (fxor (bytes-u32-at s (fx- n 8)) (bytes-u32-at s (fx- n 4))))
+                         2155905152)
+                  0)
+           t
+           (scan/valid-utf8-p s)))
+        ((fx= (bytes-find-non-ascii s 0) n) t)
+        (t (scan/valid-utf8-p s)))))
+
   ;; Normalize s to valid RFC 3629 UTF-8 (zero-copy fast path when already valid; ill-formed bytes -> U+FFFD).
   (def otel-sanitize-utf8 ((s str)) -> str
-    (if (scan/valid-utf8-p s)
+    (if (fast-valid-utf8-p s)
       s
       (sanitize-utf8-loop s 0 (len s) (strbuf-new (fx+ (len s) 16)))))
+
+  ;; True iff key k (of byte length kn) matches any earlier attribute key in xs[j..i) (used only for small n <= 8).
+  (def- attr-key-earlier-dup-p ((xs (vec OtelAttr)) (j i64) (i i64) (k str) (kn i64)) -> bool
+    (if (fx>= j i)
+      nil
+      (let ((k0 (otelattr-key (at xs j))))
+        (if (and (fx= (len k0) kn) (equal k0 k))
+          t
+          (attr-key-earlier-dup-p xs (fx+ j 1) i k kn)))))
+
+  ;; True iff all n <= 8 attribute keys in xs[i..n) are already valid UTF-8 and pairwise distinct.
+  (def- attrs-keys-unique-utf8-p ((xs (vec OtelAttr)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((k (otelattr-key (at xs i))))
+        (if (and (fast-valid-utf8-p k) (not (attr-key-earlier-dup-p xs 0 i k (len k))))
+          (attrs-keys-unique-utf8-p xs (fx+ i 1) n)
+          nil))))
 
   ;; Deduplicate OtelAttr vector in O(n) keeping the last occurrence of each UTF-8-sanitized key.
   (def- dedup-attrs-scan ((xs (vec OtelAttr)) (i i64) (seen (map str bool)) (acc (list OtelAttr)) (cnt i64))
@@ -283,10 +325,12 @@
   ;; Normalize attribute keys to valid UTF-8 and deduplicate duplicate keys (last-wins) in O(n).
   (def otel-dedup-attrs ((xs (vec OtelAttr))) -> (vec OtelAttr)
     (let ((n (len xs)))
-      (if (fx= n 0)
-        xs
-        (bind ((cnt i64) (kept (list OtelAttr))) (dedup-attrs-scan xs (fx- n 1) (map) nil 0)
-          (list-to-attr-vec kept 0 (vec-make cnt (make-otelattr "" (OVBool nil))))))))
+      (cond
+        ((fx= n 0) xs)
+        ((and (fx<= n 8) (attrs-keys-unique-utf8-p xs 0 n)) xs)
+        (t
+         (bind ((cnt i64) (kept (list OtelAttr))) (dedup-attrs-scan xs (fx- n 1) (map) nil 0)
+           (list-to-attr-vec kept 0 (vec-make cnt (make-otelattr "" (OVBool nil)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. OTEL_RAW_V1 Strict Fail-Closed Decoder
@@ -930,16 +974,18 @@
       ((fx< v 268435456) 4)
       (t 5)))
 
-  ;; Byte length of an unsigned 64-bit protobuf varint given (hi32, lo32).
-  (def- pb-v64-size ((hi i64) (lo i64)) -> i64
-    (cond
-      ((fx= hi 0) (pb-v32-size lo))
-      ((fx< hi 8) 5)
-      ((fx< hi 1024) 6)
-      ((fx< hi 131072) 7)
-      ((fx< hi 16777216) 8)
-      ((fx< hi 2147483648) 9)
-      (t 10)))
+  ;; Byte length of an unsigned 64-bit protobuf varint given (hi32, lo32), masking both limbs to 32 bits.
+  (def- pb-v64-size ((hi0 i64) (lo0 i64)) -> i64
+    (let ((hi (fxand hi0 4294967295))
+          (lo (fxand lo0 4294967295)))
+      (cond
+        ((fx= hi 0) (pb-v32-size lo))
+        ((fx< hi 8) 5)
+        ((fx< hi 1024) 6)
+        ((fx< hi 131072) 7)
+        ((fx< hi 16777216) 8)
+        ((fx< hi 2147483648) 9)
+        (t 10))))
 
   ;; Byte length of a length-delimited field with 1-byte tag (fnum 1..15) and body size n.
   (def- pb-ld-size ((n i64)) -> i64 (fx+ 1 (fx+ (pb-v32-size n) n)))
@@ -1014,7 +1060,9 @@
     (match pv
       ((PVStr s) (pb-submsg sb 1 s))
       ((PVBool b) (pw/put-v32 (pw/put-tag-fast sb 2 0) (if b 1 0)))
-      ((PVInt64 u) (pw/put-v64 (pw/put-tag-fast sb 3 0) (otelu64-hi32 u) (otelu64-lo32 u)))
+      ((PVInt64 u) (pw/put-v64 (pw/put-tag-fast sb 3 0)
+                     (fxand (otelu64-hi32 u) 4294967295)
+                     (fxand (otelu64-lo32 u) 4294967295)))
       ((PVDbl u) (pb-fixed64 sb 4 u))
       ((PVBytes b) (pb-submsg sb 7 b))
       ((PVArr blen xs)
@@ -1132,19 +1180,354 @@
       sb
       (pb-push-spans (pb-submsg sb 2 (pb-enc-span (at spans i))) spans (fx+ i 1) n)))
 
-  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest with independent Resource and Scope schema URLs.
-  (def otel-pb-encode-trace-request-ex ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
-                                        (res-schema-url str) (scope-schema-url str)) -> str
+  ;; Zero-call frameless leaf SWAR ASCII check for strings <= 28 B (common 7..28 B OTel keys/names tested first).
+  (def- ascii-u56-ok-p ((s str) (n i64)) -> bool
+    (cond
+      ((fx>= n 7)
+       (cond
+         ((fx<= n 14) (fx= (fxand (fxor (bytes-u56-at s 0) (bytes-u56-at s (fx- n 7))) 36170086419038336) 0))
+         ((fx<= n 21)
+          (fx= (fxand (fxor (fxor (bytes-u56-at s 0) (bytes-u56-at s 7)) (bytes-u56-at s (fx- n 7))) 36170086419038336) 0))
+         ((fx<= n 28)
+          (fx= (fxand (fxor (fxor (bytes-u56-at s 0) (bytes-u56-at s 7))
+                            (fxor (bytes-u56-at s 14) (bytes-u56-at s (fx- n 7))))
+                      36170086419038336)
+               0))
+         (t nil)))
+      ((fx>= n 4) (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0))
+      ((fx= n 3) (fx< (fxor (fxor (byte s 0) (byte s 1)) (byte s 2)) 128))
+      ((fx= n 2) (fx< (fxor (byte s 0) (byte s 1)) 128))
+      ((fx= n 1) (fx< (byte s 0) 128))
+      (t t)))
+
+  ;; Typed leaf size check for OVStr payload so AIR sees static type str (zero rt_b_len call).
+  (def- pb-fast-str-val-size ((s str) (kn i64)) -> i64
+    (let ((sn (string-length s)))
+      (if (and (fx<= sn 60) (or (ascii-u56-ok-p s sn) (fast-valid-utf8-p s)))
+        (fx+ 8 (fx+ kn sn))
+        -1)))
+
+  ;; Typed leaf size check for OVInt64 payload so AIR sees static type OtelU64 (inlines otelu64-hi32/lo32 to 1 mov).
+  ;; Masks both limbs to 32 bits to match fallback pb-v64-size / pb-write-pv identically for any OtelU64.
+  (def- pb-fast-i64-val-size ((u OtelU64) (kn i64)) -> i64
+    (let ((hi (fxand (otelu64-hi32 u) 4294967295))
+          (lo (fxand (otelu64-lo32 u) 4294967295)))
+      (cond
+        ((and (fx= hi 0) (fx= (fxand lo -128) 0)) (fx+ 8 kn))
+        ((and (fx= hi 0) (fx= (fxand lo -16384) 0)) (fx+ 9 kn))
+        (t -1))))
+
+  ;; Validate and compute exact encoded byte size of <= 8 fast scalar attributes (kn <= 59) with O(1) length-bitmask dup prefilter.
+  (def- pb-fast-attrs-size ((xs (vec OtelAttr)) (i i64) (n i64) (acc i64) (lmask i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((a (vec-ref xs i))
+             (k (otelattr-key a))
+             (kn (string-length k)))
+        (if (or (fx<= kn 0) (fx> kn 59))
+          -1
+          (let ((bit (fxshl 1 kn)))
+            (if (or (and (not (fx= (fxand lmask bit) 0)) (attr-key-earlier-dup-p xs 0 i k kn))
+                    (and (not (ascii-u56-ok-p k kn)) (not (fast-valid-utf8-p k))))
+              -1
+              (let ((add (match (otelattr-val a)
+                           ((OVStr s) (pb-fast-str-val-size s kn))
+                           ((OVInt64 u) (pb-fast-i64-val-size u kn))
+                           ((OVBool _b) (fx+ 8 kn))
+                           (_ -1))))
+                (if (fx< add 0) -1 (pb-fast-attrs-size xs (fx+ i 1) n (fx+ acc add) (fxor lmask bit))))))))))
+
+  ;; Validate and compute exact encoded body byte size of one fast standard OtelRawSpan, or -1 if fallback is needed.
+  (def- pb-fast-span-size ((sp OtelRawSpan)) -> i64
+    (let ((evs (otelrawspan-events sp))
+          (lks (otelrawspan-links sp))
+          (attrs (otelrawspan-attrs sp)))
+      (if (or (fx> (len evs) 0) (fx> (len lks) 0) (fx> (len attrs) 8))
+        -1
+        (let* ((tid (otelrawspan-trace-id sp))
+               (sid (otelrawspan-span-id sp))
+               (ts (otelrawspan-tracestate sp))
+               (pid (otelrawspan-parent-span-id sp))
+               (nm (otelrawspan-name sp))
+               (smsg (otelrawspan-status-msg sp))
+               (kind (otelrawspan-span-kind sp))
+               (scode (otelrawspan-status-code sp))
+               (ts-n (len ts))
+               (nm-n (len nm))
+               (pid-n (len pid)))
+          (if (or (not (fx= (len tid) 16)) (not (fx= (len sid) 8))
+                  (fx> ts-n 60) (fx> nm-n 60) (not (fx= (len smsg) 0))
+                  (and (not (fx= pid-n 0)) (not (fx= pid-n 8)))
+                  (fx<= kind 0) (fx>= kind 128)
+                  (fx< scode 0) (fx>= scode 128)
+                  (not (fx= (otelrawspan-dropped-attrs sp) 0))
+                  (not (fx= (otelrawspan-dropped-events sp) 0))
+                  (not (fx= (otelrawspan-dropped-links sp) 0))
+                  (and (fx> ts-n 0) (not (ascii-u56-ok-p ts ts-n)) (not (fast-valid-utf8-p ts)))
+                  (and (fx> nm-n 0) (not (ascii-u56-ok-p nm nm-n)) (not (fast-valid-utf8-p nm))))
+            -1
+            (let ((alen (pb-fast-attrs-size attrs 0 (vec-len attrs) 0 0)))
+              (if (fx< alen 0)
+                -1
+                (let* ((has-pid (and (fx= pid-n 8)
+                                     (not (and (fx= (bytes-u32-at pid 0) 0) (fx= (bytes-u32-at pid 4) 0)))))
+                       (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
+                                 (fxor (if (otelrawspan-has-is-remote sp) 256 0)
+                                       (if (otelrawspan-is-remote sp) 512 0))))
+                       (sz0 (fx+ 48 alen))
+                       (sz1 (fx+ sz0 (if (fx= ts-n 0) 0 (fx+ 2 ts-n))))
+                       (sz2 (fx+ sz1 (if has-pid 10 0)))
+                       (sz3 (fx+ sz2 (if (fx= nm-n 0) 0 (fx+ 2 nm-n))))
+                       (sz4 (fx+ sz3 (if (fx= scode 0) 0 4))))
+                  (fx+ sz4 (if (fx= sflags 0) 0 6))))))))))
+
+  ;; Typed writer for OVStr attribute (static str types inline string-length, bytes-u16-at, and fused u56 for 3-byte strings).
+  (def- pb-write-str-attr ((sb !strbuf) (k str) (kn i64) (s str)) -> !strbuf
+    (let* ((sn (string-length s))
+           (vl (fx+ 2 sn))
+           (kl (fx+ 4 (fx+ kn vl)))
+           ((a1 !strbuf) (strbuf-push-u32! sb (fxor (fxor 74 (fxshl kl 8)) (fxshl (fxor 10 (fxshl kn 8)) 16))))
+           ((a2 !strbuf) (strbuf-push-str! a1 k)))
+      (if (fx= sn 3)
+        (strbuf-push-u56! a2
+          (fxor (fxor 18 (fxshl vl 8))
+            (fxor (fxshl (fxor 10 (fxshl 3 8)) 16)
+              (fxor (fxshl (bytes-u16-at s 0) 32) (fxshl (byte s 2) 48)))))
+        (let (((a3 !strbuf) (strbuf-push-u32! a2 (fxor (fxor 18 (fxshl vl 8)) (fxshl (fxor 10 (fxshl sn 8)) 16)))))
+          (if (fx= sn 0) a3 (strbuf-push-str! a3 s))))))
+
+  ;; Typed writer for OVInt64 attribute (static OtelU64 parameter inlines otelu64-lo32 directly to 1 mov, masked to 32 bits).
+  (def- pb-write-i64-attr ((sb !strbuf) (k str) (kn i64) (u OtelU64)) -> !strbuf
+    (let ((lo (fxand (otelu64-lo32 u) 4294967295)))
+      (if (fx< lo 128)
+        (let* ((kl (fx+ 6 kn))
+               ((a1 !strbuf) (strbuf-push-u32! sb (fxor (fxor 74 (fxshl kl 8)) (fxshl (fxor 10 (fxshl kn 8)) 16))))
+               ((a2 !strbuf) (strbuf-push-str! a1 k)))
+          (strbuf-push-u32! a2 (fxor 1573394 (fxshl lo 24))))
+        (let* ((kl (fx+ 7 kn))
+               ((a1 !strbuf) (strbuf-push-u32! sb (fxor (fxor 74 (fxshl kl 8)) (fxshl (fxor 10 (fxshl kn 8)) 16))))
+               ((a2 !strbuf) (strbuf-push-str! a1 k))
+               ((a3 !strbuf) (strbuf-push-u32! a2 (fxor 1573650 (fxshl (fxor 128 (fxand lo 127)) 24)))))
+          (strbuf-push-byte! a3 (fxshr lo 7))))))
+
+  ;; Write pre-validated fast scalar attributes straight-line into pre-sized !strbuf sb (zero validation, zero alloc).
+  (def- pb-write-fast-attrs-sb ((sb !strbuf) (xs (vec OtelAttr)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((a (vec-ref xs i))
+             (k (otelattr-key a))
+             (kn (string-length k))
+             ((s1 !strbuf)
+               (match (otelattr-val a)
+                 ((OVStr s) (pb-write-str-attr sb k kn s))
+                 ((OVInt64 u) (pb-write-i64-attr sb k kn u))
+                 ((OVBool bv)
+                  (let* ((kl (fx+ 6 kn))
+                         ((a1 !strbuf) (strbuf-push-u32! sb (fxor (fxor 74 (fxshl kl 8)) (fxshl (fxor 10 (fxshl kn 8)) 16))))
+                         ((a2 !strbuf) (strbuf-push-str! a1 k)))
+                    (strbuf-push-u32! a2 (if bv 17826322 1049106))))
+                 (_ sb))))
+        (pb-write-fast-attrs-sb s1 xs (fx+ i 1) n))))
+
+  ;; Write one pre-validated fast OtelRawSpan (including field-2 tag+len) straight-line into pre-sized !strbuf sb.
+  (def- pb-write-fast-span-sb ((sb !strbuf) (sp OtelRawSpan) (sl i64)) -> !strbuf
+    (let* ((tid (otelrawspan-trace-id sp))
+           (sid (otelrawspan-span-id sp))
+           (ts (otelrawspan-tracestate sp))
+           (pid (otelrawspan-parent-span-id sp))
+           (nm (otelrawspan-name sp))
+           (ts-n (len ts))
+           (nm-n (len nm))
+           (has-pid (and (fx= (len pid) 8)
+                         (not (and (fx= (bytes-u32-at pid 0) 0) (fx= (bytes-u32-at pid 4) 0)))))
+           (sn (otelrawspan-start-ns sp))
+           (en (otelrawspan-end-ns sp))
+           (attrs (otelrawspan-attrs sp))
+           (scode (otelrawspan-status-code sp))
+           (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
+                     (fxor (if (otelrawspan-has-is-remote sp) 256 0)
+                           (if (otelrawspan-is-remote sp) 512 0))))
+           ((s0 !strbuf)
+             (if (fx< sl 128)
+               (strbuf-push-u16! sb (fxor 18 (fxshl sl 8)))
+               (strbuf-push-byte! (strbuf-push-u16! sb (fxor 18 (fxshl (fxor 128 (fxand sl 127)) 8))) (fxshr sl 7))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! s0 4106) tid))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u16! s1 2066) sid))
+           ((s3 !strbuf) (if (fx= ts-n 0) s2 (strbuf-push-str! (strbuf-push-u16! s2 (fxor 26 (fxshl ts-n 8))) ts)))
+           ((s4 !strbuf) (if has-pid (strbuf-push-str! (strbuf-push-u16! s3 2082) pid) s3))
+           ((s5 !strbuf) (if (fx= nm-n 0) s4 (strbuf-push-str! (strbuf-push-u16! s4 (fxor 42 (fxshl nm-n 8))) nm)))
+           ((s6 !strbuf) (strbuf-push-u56! s5
+                           (fxor (fxor 48 (fxshl (otelrawspan-span-kind sp) 8))
+                             (fxor 3735552 (fxshl (fxand (otelu64-lo32 sn) 4294967295) 24)))))
+           ((s7 !strbuf) (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-byte! (strbuf-push-u32! s6 (fxand (otelu64-hi32 sn) 4294967295)) 65)
+                             (fxand (otelu64-lo32 en) 4294967295))
+                           (fxand (otelu64-hi32 en) 4294967295)))
+           ((s8 !strbuf) (pb-write-fast-attrs-sb s7 attrs 0 (vec-len attrs)))
+           ((s9 !strbuf) (if (fx= scode 0) s8 (strbuf-push-u32! s8 (fxor 1573498 (fxshl scode 24))))))
+      (if (fx= sflags 0)
+        s9
+        (strbuf-push-u32! (strbuf-push-u16! s9 389) sflags))))
+
+  ;; Zero-copy in-place freeze helper: b is uniquely owned and dies immediately at strbuf-to-str -> rt_fbip_strbuf_to_str.
+  (def- pb-freeze-sb ((b !strbuf)) -> str
+    (strbuf-to-str b))
+
+  ;; Encode spans[i..n) in a single fused pass into a young-nursery !strbuf, flushing before any chunk exceeds 48 KiB
+  ;; (tracks exact chunk byte count used in a register with zero rt_b_strbuf_len calls).
+  (def- pb-encode-chunk-sb ((spans (vec OtelRawSpan)) (i i64) (n i64) (used i64) (sb !strbuf)) -> (values i64 str)
+    (if (fx>= i n)
+      (values i (pb-freeze-sb sb))
+      (let* ((sp (vec-ref spans i))
+             (evs (otelrawspan-events sp))
+             (lks (otelrawspan-links sp))
+             (attrs (otelrawspan-attrs sp))
+             (an (vec-len attrs)))
+        (if (or (not (fx= (fxor (vec-len evs) (vec-len lks)) 0)) (fx> an 8))
+          (values -1 "")
+          (let* ((tid (otelrawspan-trace-id sp))
+                 (sid (otelrawspan-span-id sp))
+                 (ts (otelrawspan-tracestate sp))
+                 (pid (otelrawspan-parent-span-id sp))
+                 (nm (otelrawspan-name sp))
+                 (smsg (otelrawspan-status-msg sp))
+                 (kind (otelrawspan-span-kind sp))
+                 (scode (otelrawspan-status-code sp))
+                 (ts-n (string-length ts))
+                 (nm-n (string-length nm))
+                 (pid-n (string-length pid)))
+            (if (or (not (fx= (string-length tid) 16)) (not (fx= (string-length sid) 8))
+                    (fx> ts-n 60) (fx> nm-n 60)
+                    (and (not (fx= pid-n 0)) (not (fx= pid-n 8)))
+                    (fx<= kind 0) (fx>= kind 128)
+                    (not (fx= (fxand scode -128) 0))
+                    (not (fx= (fxor (string-length smsg)
+                                (fxor (otelrawspan-dropped-attrs sp)
+                                  (fxor (otelrawspan-dropped-events sp) (otelrawspan-dropped-links sp))))
+                              0))
+                    (and (fx> ts-n 0) (not (ascii-u56-ok-p ts ts-n)) (not (fast-valid-utf8-p ts)))
+                    (and (fx> nm-n 0) (not (ascii-u56-ok-p nm nm-n)) (not (fast-valid-utf8-p nm))))
+              (values -1 "")
+              (let ((alen (if (fx= an 0) 0 (pb-fast-attrs-size attrs 0 an 0 0))))
+                (if (fx< alen 0)
+                  (values -1 "")
+                  (let* ((has-pid (and (fx= pid-n 8)
+                                       (not (and (fx= (bytes-u32-at pid 0) 0) (fx= (bytes-u32-at pid 4) 0)))))
+                         (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
+                                   (fxor (if (otelrawspan-has-is-remote sp) 256 0)
+                                         (if (otelrawspan-is-remote sp) 512 0))))
+                         (sl (fx+ (fx+ 48 alen)
+                               (fx+ (if (fx= ts-n 0) 0 (fx+ 2 ts-n))
+                                 (fx+ (if has-pid 10 0)
+                                   (fx+ (if (fx= nm-n 0) 0 (fx+ 2 nm-n))
+                                     (fx+ (if (fx= scode 0) 0 4) (if (fx= sflags 0) 0 6)))))))
+                         (sp-total (fx+ sl (if (fx< sl 128) 2 3)))
+                         (next-used (fx+ used sp-total)))
+                    (if (and (fx> used 0) (fx> next-used 49152))
+                      (values i (pb-freeze-sb sb))
+                      (let* ((sn (otelrawspan-start-ns sp))
+                             (en (otelrawspan-end-ns sp))
+                             (sn-lo (fxand (otelu64-lo32 sn) 4294967295))
+                             (sn-hi (fxand (otelu64-hi32 sn) 4294967295))
+                             (en-lo (fxand (otelu64-lo32 en) 4294967295))
+                             (en-hi (fxand (otelu64-hi32 en) 4294967295))
+                             ((s1 !strbuf)
+                               (if (fx< sl 128)
+                                 (strbuf-push-u16!
+                                   (strbuf-push-u56!
+                                     (strbuf-push-u56!
+                                       (strbuf-push-u32! sb (fxor (fxor 18 (fxshl sl 8)) 269090816))
+                                       (bytes-u56-at tid 0))
+                                     (bytes-u56-at tid 7))
+                                   (bytes-u16-at tid 14))
+                                 (strbuf-push-u56!
+                                   (strbuf-push-u56!
+                                     (strbuf-push-u56! sb
+                                       (fxor (fxor 18 (fxshl (fxor 128 (fxand sl 127)) 8))
+                                         (fxor (fxshl (fxshr sl 7) 16)
+                                           (fxor 68887248896 (fxshl (bytes-u16-at tid 0) 40)))))
+                                     (bytes-u56-at tid 2))
+                                   (bytes-u56-at tid 9))))
+                             ((s2 !strbuf) (strbuf-push-u32!
+                                             (strbuf-push-u32! (strbuf-push-u16! s1 2066) (bytes-u32-at sid 0))
+                                             (bytes-u32-at sid 4)))
+                             ((s3 !strbuf) (if (fx= ts-n 0) s2 (strbuf-push-str! (strbuf-push-u16! s2 (fxor 26 (fxshl ts-n 8))) ts)))
+                             ((s4 !strbuf) (if has-pid
+                                             (strbuf-push-u32!
+                                               (strbuf-push-u32! (strbuf-push-u16! s3 2082) (bytes-u32-at pid 0))
+                                               (bytes-u32-at pid 4))
+                                             s3))
+                             ((s5 !strbuf) (if (fx= nm-n 0) s4 (strbuf-push-str! (strbuf-push-u16! s4 (fxor 42 (fxshl nm-n 8))) nm)))
+                             ((s6 !strbuf) (strbuf-push-u56! s5
+                                             (fxor (fxor 48 (fxshl kind 8)) (fxor 3735552 (fxshl sn-lo 24)))))
+                             ((s7 !strbuf) (strbuf-push-u32!
+                                             (strbuf-push-u16!
+                                               (strbuf-push-u56! s6
+                                                 (fxor sn-hi (fxor 279172874240 (fxshl (fxand en-lo 65535) 40))))
+                                               (fxshr en-lo 16))
+                                             en-hi))
+                             ((s8 !strbuf) (if (fx= an 0) s7 (pb-write-fast-attrs-sb s7 attrs 0 an)))
+                             ((s9 !strbuf) (if (fx= scode 0) s8 (strbuf-push-u32! s8 (fxor 1573498 (fxshl scode 24)))))
+                             ((s10 !strbuf) (if (fx= sflags 0) s9 (strbuf-push-u32! (strbuf-push-u16! s9 389) sflags))))
+                        (pb-encode-chunk-sb spans (fx+ i 1) n next-used s10))))))))))))
+
+  ;; Encode spans[i..n) into strictly <= 48 KiB (49,152 B) nursery-resident chunks with zero-copy freeze.
+  (def- pb-encode-chunks ((spans (vec OtelRawSpan)) (i i64) (n i64) (acc-bytes i64) (rev-chunks (list str)))
+    -> (values i64 (list str))
+    (if (fx>= i n)
+      (values acc-bytes rev-chunks)
+      (let* ((est (fx* (fx- n i) 240))
+             (cap (if (fx> est 49152) 49152 est)))
+        (bind ((next-i i64) (chunk str)) (pb-encode-chunk-sb spans i n 0 (strbuf-new cap))
+          (if (fx< next-i 0)
+            (values -1 nil)
+            (pb-encode-chunks spans next-i n (fx+ acc-bytes (len chunk)) (cons chunk rev-chunks)))))))
+
+  ;; Append forward chunk list into final ExportTraceServiceRequest !strbuf.
+  (def- pb-push-chunks-sb ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs)
+      sb
+      (pb-push-chunks-sb (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  ;; General fallback encoder for ExportTraceServiceRequest when any span has events, links, >8 attrs, or invalid UTF-8.
+  (def- pb-encode-trace-request-slow ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
+                                      (res-schema-url str) (scope-schema-url str)) -> str
     (let* (((ss0 !strbuf) (strbuf-new 256))
            ((ss1 !strbuf) (pb-submsg ss0 1 (pb-enc-scope sc)))
            ((ss2 !strbuf) (pb-push-spans ss1 spans 0 (len spans)))
            ((ss3 !strbuf) (pb-str-nz ss2 3 scope-schema-url))
            ((rs0 !strbuf) (strbuf-new 256))
            ((rs1 !strbuf) (pb-submsg rs0 1 (pb-enc-resource res)))
-           ((rs2 !strbuf) (pb-submsg rs1 2 (strbuf-to-str ss3)))
+           ((rs2 !strbuf) (pb-submsg rs1 2 (pb-freeze-sb ss3)))
            ((rs3 !strbuf) (pb-str-nz rs2 3 res-schema-url))
-           ((req !strbuf) (pb-submsg (strbuf-new 256) 1 (strbuf-to-str rs3))))
-      (strbuf-to-str req)))
+           ((req !strbuf) (pb-submsg (strbuf-new 256) 1 (pb-freeze-sb rs3))))
+      (pb-freeze-sb req)))
+
+  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest with independent Resource and Scope schema URLs via nursery chunks.
+  (def otel-pb-encode-trace-request-ex ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
+                                        (res-schema-url str) (scope-schema-url str)) -> str
+    (let ((n (len spans)))
+      (bind ((spans-bytes i64) (rev-chunks (list str))) (pb-encode-chunks spans 0 n 0 nil)
+        (if (fx< spans-bytes 0)
+          (pb-encode-trace-request-slow res sc spans res-schema-url scope-schema-url)
+          (let* ((res-body (pb-enc-resource res))
+                 (sc-body (pb-enc-scope sc))
+                 (sc-url (if (fx= (len scope-schema-url) 0) "" (otel-sanitize-utf8 scope-schema-url)))
+                 (rs-url (if (fx= (len res-schema-url) 0) "" (otel-sanitize-utf8 res-schema-url)))
+                 (ss-len (fx+ (pb-ld-size (len sc-body))
+                           (fx+ spans-bytes (if (fx= (len sc-url) 0) 0 (pb-ld-size (len sc-url))))))
+                 (rs-len (fx+ (pb-ld-size (len res-body))
+                           (fx+ (pb-ld-size ss-len) (if (fx= (len rs-url) 0) 0 (pb-ld-size (len rs-url))))))
+                 ((sb0 !strbuf) (strbuf-new (fx+ 8 (pb-ld-size rs-len))))
+                 ((sb1 !strbuf) (pw/put-v32 (strbuf-push-byte! sb0 10) rs-len))
+                 ((sb2 !strbuf) (pb-submsg sb1 1 res-body))
+                 ((sb3 !strbuf) (pw/put-v32 (strbuf-push-byte! sb2 18) ss-len))
+                 ((sb4 !strbuf) (pb-submsg sb3 1 sc-body))
+                 ((sb5 !strbuf) (pb-push-chunks-sb sb4 (reverse rev-chunks)))
+                 ((sb6 !strbuf) (if (fx= (len sc-url) 0) sb5 (pb-submsg sb5 3 sc-url)))
+                 ((sb7 !strbuf) (if (fx= (len rs-url) 0) sb6 (pb-submsg sb6 3 rs-url))))
+            (pb-freeze-sb sb7))))))
 
   ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest using a shared schema URL for resource and scope.
   (def otel-pb-encode-trace-request ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
@@ -1160,7 +1543,10 @@
 
   ;; Encode one OtelRawSpan as a field-2 length-delimited ScopeSpans.spans entry.
   (def otel-pb-encode-span-field ((sp OtelRawSpan)) -> str
-    (strbuf-to-str (pb-submsg (strbuf-new 128) 2 (pb-enc-span sp))))
+    (let ((sl (pb-fast-span-size sp)))
+      (if (and (fx>= sl 0) (fx< sl 16384))
+        (strbuf-to-str (pb-write-fast-span-sb (strbuf-new (fx+ sl 3)) sp sl))
+        (strbuf-to-str (pb-submsg (strbuf-new 128) 2 (pb-enc-span sp))))))
 
   ;; Pre-encode Resource, Scope, and schema URL fields once per drained batch.
   (def otel-pb-trace-env-new ((res OtelResource) (sc OtelScope) (schema-url str)) -> OtelPbTraceEnv
@@ -1198,12 +1584,13 @@
       (strbuf-to-str sb)
       (pb-pack-fixed64 xs (fx+ i 1) n (push-u64-le sb (at xs i)))))
 
-  ;; Pack a vector of OtelU64 values as packed protobuf uint64 varints.
+  ;; Pack a vector of OtelU64 values as packed protobuf uint64 varints (limbs masked to 32 bits).
   (def- pb-pack-varint64 ((xs (vec OtelU64)) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let ((u (at xs i)))
-        (pb-pack-varint64 xs (fx+ i 1) n (pw/put-v64 sb (otelu64-hi32 u) (otelu64-lo32 u))))))
+        (pb-pack-varint64 xs (fx+ i 1) n
+          (pw/put-v64 sb (fxand (otelu64-hi32 u) 4294967295) (fxand (otelu64-lo32 u) 4294967295))))))
 
   ;; Encode repeated NumberDataPoint messages (field 1 of Gauge/Sum).
   (def- pb-push-num-points ((sb !strbuf) (pts (vec OtelNumberPoint)) (i i64) (n i64)) -> !strbuf

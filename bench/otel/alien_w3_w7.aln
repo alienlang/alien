@@ -1,0 +1,299 @@
+;;; bench/otel/alien_w3_w7.aln -- Alien ACR OpenTelemetry benchmarks for W3a-1T, W3a-8T, W7a, and W7b
+;;; Compile with: build/alien --acr --lib-dir lib -O2 --otel --file bench/otel/alien_w3_w7.aln --out-elf ...
+;;; Subcommands:
+;;;   w3a_1t [total=1000000]      1 producer actor + 1 consumer actor lossless owned-batch drain
+;;;   w3a_8t [total=1000000]      8 concurrent producer actors + 1 consumer actor lossless owned-batch drain
+;;;   w7a [actors=100000]         100k depth-0 detached-context actors (ALIEN_ACR_TC_CACHE=64) RSS + park/wake
+;;;   w7b [actors=10000]          10k simultaneous open recording spans with pinned TCs RSS + resume latency
+
+(import result :as res)
+(import otel.context :as oct)
+
+(export xa-cli-main)
+
+;; Parse optional positive integer positional arg at idx, or return fallback.
+(def- parse-pos ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx<= (len args) idx)
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx> v 0) v fallback))))
+
+;; Parse unsigned integer digits starting at s[i..n).
+(def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Skip ASCII spaces and tabs starting at s[i..n).
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+;; Read current process VmRSS in KiB from /proc/self/status, or 0 if unavailable.
+(def- read-vm-rss-kib () -> i64 !fs-ro
+  (let* ((txt (read-file "/proc/self/status"))
+         (pos (string-find txt "VmRSS:" 0)))
+    (if (fx< pos 0)
+      0
+      (let ((start (skip-ws txt (fx+ pos 6) (len txt))))
+        (parse-digits txt start (len txt) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; W3a-1T & W3a-8T: Lossless 1M Sampled-In Spans (Owned-Batch Consumer)
+;; ---------------------------------------------------------------------------
+
+;; Emit k sampled-in spans carrying one scalar i64 attribute without artificial wave lockstep.
+(def- emit-span-wave ((base i64) (i i64) (k i64)) -> i64 !trace
+  (if (fx>= i k)
+    k
+    (progn
+      (with-span "w3.span" (list (otel-kv-i64 "seq" (fx+ base i))) nil)
+      (emit-span-wave base (fx+ i 1) k))))
+
+;; Free-running producer actor entrypoint synchronizing on a start signal before emitting all count spans.
+(def- w3-producer-actor ((cons-pid any) (start-parent any) (base i64) (count i64)) -> i64 (!trace !actors)
+  (send start-parent 'prod-ready)
+  (let ((_go (recv)))
+    (emit-span-wave base 0 count)
+    (send cons-pid 'prod-done)
+    0))
+
+;; Drain all currently available spans from cap in batches of 256, returning (drained . bytes).
+(def- drain-burst ((cap any) (acc-n i64) (acc-b i64)) -> (pair i64 i64) (!trace !io)
+  (let* ((r (otel-ring-drain cap 256))
+         (v (cdr r))
+         (k (len v)))
+    (if (fx= k 0)
+      (cons acc-n acc-b)
+      (let ((b0 (if (fx> k 0) (len (at v 0)) 0)))
+        (drain-burst cap (fx+ acc-n k) (fx+ acc-b (fx* k b0)))))))
+
+;; Free-running consumer actor draining spans continuously until all producers signal prod-done and rings empty.
+(def- w3-consumer-loop ((cap any) (rem-prods i64) (drained i64) (bytes i64)) -> (pair i64 i64) (!trace !io !actors)
+  (let* ((r (otel-ring-drain cap 256))
+         (v (cdr r))
+         (k (len v)))
+    (cond
+      ((fx> k 0)
+       (let ((b0 (len (at v 0))))
+         (w3-consumer-loop cap rem-prods (fx+ drained k) (fx+ bytes (fx* k b0)))))
+      ((fx<= rem-prods 0) (cons drained bytes))
+      (t
+       (let ((m (recv-timeout 0)))
+         (if (and (pairp m) (eq (cdr m) 'prod-done))
+           (w3-consumer-loop cap (fx- rem-prods 1) drained bytes)
+           (w3-consumer-loop cap rem-prods drained bytes)))))))
+
+;; Consumer actor entrypoint owning OtelDrainCap and driving provider lifecycle + final drain.
+(def- w3-consumer-actor ((parent any) (n-prods i64) (max-slots i64) (max-bytes i64)) -> i64 (!trace !io !actors)
+  (let* ((cap (cdr (otel-claim-drain-cap)))
+         (inc (cdr (otel-provider-activate cap max-slots max-bytes)))
+         (_s (otel-set-sampler-cfg cap 1 0)))
+    (send parent (cons 'cons-ready (self)))
+    (let* ((res-d (w3-consumer-loop cap n-prods 0 0))
+           (_bs (otel-provider-begin-shutdown cap))
+           (res-f (drain-burst cap (car res-d) (cdr res-d)))
+           (st (cdr (otel-stats-snapshot cap)))
+           (fs (otel-provider-finish-shutdown cap (fx= (at st 1) 0) inc))
+           (_rl (otel-release-drain-cap cap)))
+      (send parent (list 'cons-done (car res-f) (cdr res-f) (at st 0) (at st 1) (if (car fs) 1 0)))
+      0)))
+
+;; Spawn n-prods producer actors and collect their PIDs.
+(def- spawn-w3-prods ((i i64) (n-prods i64) (per-prod i64)
+                      (cons-pid any) (me any) (acc (list any))) -> (list any) (!trace !actors)
+  (if (fx>= i n-prods)
+    acc
+    (let ((p (spawn w3-producer-actor (list cons-pid me (fx* i per-prod) per-prod))))
+      (spawn-w3-prods (fx+ i 1) n-prods per-prod cons-pid me (cons p acc)))))
+
+;; Wait for k 'prod-ready notifications.
+(def- wait-ready ((k i64)) -> i64 !actors
+  (if (fx<= k 0)
+    0
+    (let ((_m (recv))) (wait-ready (fx- k 1)))))
+
+;; Broadcast a message to all actors in ps.
+(def- broadcast ((ps (list any)) (msg any)) -> i64 !actors
+  (if (null ps)
+    0
+    (progn (send (car ps) msg) (broadcast (cdr ps) msg))))
+
+;; Execute W3a with n-prods free-running concurrent producers and 1 free-running consumer (16 MiB ring budget).
+(def- run-w3a ((label str) (n-prods i64) (total i64)) -> i64 (!trace !io !actors)
+  (let* ((me (self))
+         (per-prod (/ total n-prods))
+         (actual-total (fx* per-prod n-prods))
+         (max-slots 131072)
+         (max-bytes 16777216)
+         (_cons (spawn w3-consumer-actor (list me n-prods max-slots max-bytes)))
+         (cr (recv))
+         (cons-pid (cdr cr))
+         (prods (spawn-w3-prods 0 n-prods per-prod cons-pid me nil))
+         (_wr (wait-ready n-prods))
+         (t0 (sys-time-ns))
+         (_go (broadcast prods 'go))
+         (done (recv))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1))
+         (drained (nth 1 done))
+         (raw-bytes (nth 2 done))
+         (stat-drained (nth 3 done))
+         (dropped (nth 4 done))
+         (lossless (if (and (fx= dropped 0) (fx= drained actual-total)) 1 0)))
+    (print (cat "RESULT workload=" label
+                " producers=" (str n-prods)
+                " target=" (str actual-total)
+                " drained=" (str drained)
+                " stat_drained=" (str stat-drained)
+                " dropped=" (str dropped)
+                " lossless=" (str lossless)
+                " raw_bytes=" (str raw-bytes)
+                " elapsed_ns=" (str dt)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W7a: 100,000 Depth-0 Detached-Context Actors (ALIEN_ACR_TC_CACHE=64)
+;; ---------------------------------------------------------------------------
+
+;; Depth-0 detached actor: signals ready, parks on recv, checks 26-byte OtelCtx intact, replies 1.
+(def- w7a-child ((parent any)) -> i64 (!trace !actors)
+  (send parent 'r)
+  (let* ((_wake (recv))
+         (ok (if (fx= (len (otel-ctx-get)) 26) 1 0)))
+    (send parent ok)
+    0))
+
+;; Spawn n child actors via otel-spawn-child in batches so mailboxes stay bounded.
+(def- w7a-spawn-batch ((k i64) (me any) (acc (list any))) -> (list any) (!trace !actors)
+  (if (fx<= k 0)
+    acc
+    (w7a-spawn-batch (fx- k 1) me (cons (otel-spawn-child w7a-child (list me)) acc))))
+
+;; Wait for k ready acks from spawned children.
+(def- w7a-recv-count ((k i64) (acc i64)) -> i64 !actors
+  (if (fx<= k 0)
+    acc
+    (let ((m (recv)))
+      (w7a-recv-count (fx- k 1) (if (fixnump m) (fx+ acc m) acc)))))
+
+;; Spawn n total actors in waves of wave-sz, collecting all PIDs.
+(def- w7a-spawn-all ((rem i64) (wave-sz i64) (me any) (acc (list any))) -> (list any) (!trace !actors)
+  (if (fx<= rem 0)
+    acc
+    (let* ((k (if (fx< rem wave-sz) rem wave-sz))
+           (acc2 (w7a-spawn-batch k me acc))
+           (_rd (w7a-recv-count k 0)))
+      (w7a-spawn-all (fx- rem k) wave-sz me acc2))))
+
+;; Run W7a measuring parked RSS across 100k detached-context actors and park/wake latency.
+(def- cmd-w7a ((args (list str))) -> i64 (!trace !io !fs-ro !actors)
+  (let* ((n (parse-pos args 1 100000))
+         (cap (cdr (otel-claim-drain-cap)))
+         (inc (cdr (otel-provider-activate cap 4096 4194304)))
+         (_s (otel-set-sampler-cfg cap 1 0))
+         (me (self))
+         (root-ctx (match (oct/otel-traceparent-to-ctx "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" t)
+                     ((res/Ok c) c)
+                     ((res/Err _) (error "bad root ctx"))))
+         (rss-before (read-vm-rss-kib))
+         (pids (otel-with-ctx root-ctx "" ""
+                 (w7a-spawn-all n 2000 me nil)))
+         ;; Brief pause so scheduler workers detach parked TCs into sidecar (ALIEN_ACR_TC_CACHE=64).
+         (_settle (recv-timeout 200))
+         (rss-parked (read-vm-rss-kib))
+         (t0 (sys-time-ns))
+         (_w (broadcast pids 1))
+         (ok-cnt (w7a-recv-count n 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1))
+         (st (cdr (otel-stats-snapshot cap)))
+         (_bs (otel-provider-begin-shutdown cap))
+         (_fs (otel-provider-finish-shutdown cap t inc))
+         (_rl (otel-release-drain-cap cap)))
+    (print (cat "RESULT workload=w7a actors=" (str n)
+                " ok_ctx=" (str ok-cnt)
+                " rss_before_kib=" (str rss-before)
+                " rss_parked_kib=" (str rss-parked)
+                " rss_delta_kib=" (str (if (fx> rss-parked rss-before) (fx- rss-parked rss-before) 0))
+                " wake_elapsed_ns=" (str dt)
+                " scope_oom_drops=" (str (at st 2))
+                " overflow_spans=" (str (at st 3))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W7b: 10,000 Simultaneous Open Recording Spans With Pinned TCs
+;; ---------------------------------------------------------------------------
+
+;; Actor holding an open recording span across recv park, then closing and replying 1.
+(def- w7b-child ((parent any)) -> i64 (!trace !actors)
+  (let ((ok (with-span "w7b.open" nil
+              (send parent 'r)
+              (let ((_wake (recv))) 1))))
+    (send parent ok)
+    0))
+
+;; Spawn k W7b open-span actors.
+(def- w7b-spawn-batch ((k i64) (me any) (acc (list any))) -> (list any) (!trace !actors)
+  (if (fx<= k 0)
+    acc
+    (w7b-spawn-batch (fx- k 1) me (cons (spawn w7b-child (list me)) acc))))
+
+;; Spawn rem total W7b actors in waves so all are parked simultaneously inside with-span.
+(def- w7b-spawn-all ((rem i64) (wave-sz i64) (me any) (acc (list any))) -> (list any) (!trace !actors)
+  (if (fx<= rem 0)
+    acc
+    (let* ((k (if (fx< rem wave-sz) rem wave-sz))
+           (acc2 (w7b-spawn-batch k me acc))
+           (_rd (w7a-recv-count k 0)))
+      (w7b-spawn-all (fx- rem k) wave-sz me acc2))))
+
+;; Run W7b measuring parked RSS across 10k simultaneous open spans and span-resume latency.
+(def- cmd-w7b ((args (list str))) -> i64 (!trace !io !fs-ro !actors)
+  (let* ((n (parse-pos args 1 10000))
+         (cap (cdr (otel-claim-drain-cap)))
+         (inc (cdr (otel-provider-activate cap 65536 33554432)))
+         (_s (otel-set-sampler-cfg cap 1 0))
+         (me (self))
+         (rss-before (read-vm-rss-kib))
+         (pids (w7b-spawn-all n 500 me nil))
+         (_settle (recv-timeout 200))
+         (rss-parked (read-vm-rss-kib))
+         (t0 (sys-time-ns))
+         (_w (broadcast pids 1))
+         (ok-cnt (w7a-recv-count n 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1))
+         (_bs (otel-provider-begin-shutdown cap))
+         (dr (drain-burst cap 0 0))
+         (st (cdr (otel-stats-snapshot cap)))
+         (_fs (otel-provider-finish-shutdown cap nil inc))
+         (_rl (otel-release-drain-cap cap)))
+    (print (cat "RESULT workload=w7b actors=" (str n)
+                " ok_resumed=" (str ok-cnt)
+                " recorded_spans=" (str (car dr))
+                " ring_dropped=" (str (at st 1))
+                " rss_before_kib=" (str rss-before)
+                " rss_parked_kib=" (str rss-parked)
+                " rss_delta_kib=" (str (if (fx> rss-parked rss-before) (fx- rss-parked rss-before) 0))
+                " resume_elapsed_ns=" (str dt)
+                " scope_oom_drops=" (str (at st 2))
+                " overflow_spans=" (str (at st 3))))
+    0))
+
+;; CLI entrypoint dispatching W3a-1T, W3a-8T, W7a, and W7b.
+(def xa-cli-main () -> i64 (!trace !io !fs-ro !actors)
+  (let ((args (cli-args)))
+    (if (null args)
+      (progn (print "Usage: alien_w3_w7 -- <w3a_1t|w3a_8t|w7a|w7b> [args]") 2)
+      (let ((cmd (car args)))
+        (cond
+          ((equal cmd "w3a_1t") (run-w3a "w3a_1t" 1 (parse-pos args 1 1000000)))
+          ((equal cmd "w3a_8t") (run-w3a "w3a_8t" 8 (parse-pos args 1 1000000)))
+          ((equal cmd "w7a") (cmd-w7a args))
+          ((equal cmd "w7b") (cmd-w7b args))
+          (t (progn (print (cat "unknown cmd: " cmd)) 2)))))))

@@ -1,0 +1,888 @@
+#!/usr/bin/env alien-run
+;;; bench/otel/run_bench.aln -- 7-Workload OpenTelemetry Benchmark Suite (Alien vs C++ -O3 vs Go 1.27 vs Rust)
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/otel/run_bench.aln -- [--out-json bench/otel/results.json]
+;;;     [--only W1,W2,...] [--runs 5] [--cores 176-191] [--srv-cores 176-183] [--cli-cores 184-191]
+
+(import str :as s)
+(import sh :as sh)
+(import bench :as b)
+
+;; ---------------------------------------------------------------------------
+;; Small String, Parsing, and Formatting Helpers
+;; ---------------------------------------------------------------------------
+
+;; Trim trailing CR, LF, and spaces from txt.
+(def- trim-end-idx ((txt str) (i i64)) -> i64
+  (if (fx<= i 0)
+    0
+    (let ((c (byte txt (fx- i 1))))
+      (if (or (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 9))
+        (trim-end-idx txt (fx- i 1))
+        i))))
+
+;; Return txt without trailing whitespace or line endings.
+(def- trim-end ((txt str)) -> str
+  (let ((n (len txt))
+        (e (trim-end-idx txt (len txt))))
+    (if (fx= e n) txt (sub txt 0 e))))
+
+;; True iff haystack contains needle.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Resolve prog on PATH or return empty string when absent.
+(def- which-prog ((prog str)) -> str !exec
+  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")))
+    (trim-end (nth 1 r))))
+
+;; Run command argv and return (list rc stdout stderr combined).
+(def- run-cmd ((argv (list str))) -> (list any) !exec
+  (let* ((r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (list rc out err (cat out err))))
+
+;; Run argv and fail immediately with context if exit code is non-zero.
+(def- must-cmd ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (run-cmd argv)))
+    (if (not (fx= (nth 0 r) 0))
+      (error (cat "FAIL " label " (rc=" (str (nth 0 r)) "): " (nth 3 r)))
+      (nth 1 r))))
+
+;; Find the first line in lines starting with "RESULT ".
+(def- find-result-line ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "RESULT ") (car lines))
+    (t (find-result-line (cdr lines)))))
+
+;; Parse "key=val" tokens from a RESULT line into a string map.
+(def- parse-kv-tokens ((toks (list str)) (acc (map str str))) -> (map str str)
+  (if (null toks)
+    acc
+    (let* ((tok (car toks))
+           (eqp (string-find tok "=" 0)))
+      (if (fx> eqp 0)
+        (parse-kv-tokens (cdr toks) (put acc (sub tok 0 eqp) (sub tok (fx+ eqp 1) (len tok))))
+        (parse-kv-tokens (cdr toks) acc)))))
+
+;; Extract key-value map from stdout containing a RESULT line, failing closed if absent.
+(def- must-result-map ((label str) (stdout str)) -> (map str str)
+  (let ((line (find-result-line (s/split-lines stdout))))
+    (if (fx= (len line) 0)
+      (error (cat "FAIL " label ": missing RESULT line in output: " stdout))
+      (parse-kv-tokens (s/split-ws line) (map)))))
+
+;; Return required integer value for key k in RESULT map m, failing closed if absent.
+(def- must-res-i64 ((label str) (m (map str str)) (k str)) -> i64
+  (if (has m k)
+    (int (get m k))
+    (error (cat "FAIL " label ": missing RESULT key " k))))
+
+;; Return integer value for key k in RESULT map m, or fallback when absent.
+(def- res-i64 ((m (map str str)) (k str) (fallback i64)) -> i64
+  (if (has m k) (int (get m k)) fallback))
+
+;; Return required f64 value for key k in RESULT map m, failing closed if absent.
+(def- must-res-f64 ((label str) (m (map str str)) (k str)) -> f64
+  (if (has m k)
+    (f64 (get m k))
+    (error (cat "FAIL " label ": missing RESULT key " k))))
+
+;; Return f64 value for key k in RESULT map m, or fallback when absent.
+(def- res-f64 ((m (map str str)) (k str) (fallback f64)) -> f64
+  (if (has m k) (f64 (get m k)) fallback))
+
+;; Strip commas from decimal integer text (used to parse perf stat instructions).
+(def- strip-commas-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte txt i)))
+      (if (fx= c 44)
+        (strip-commas-loop txt (fx+ i 1) n sb)
+        (strip-commas-loop txt (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+;; Parse perf stat stderr output for the hardware instructions counter, or -1 if unavailable.
+(def- parse-perf-insns ((lines (list str))) -> i64
+  (if (null lines)
+    -1
+    (let ((ln (s/trim (car lines))))
+      (if (has-sub ln "instructions")
+        (let* ((toks (s/split-ws ln))
+               (first (if (pairp toks) (car toks) "")))
+          (if (and (fx> (len first) 0) (fx>= (byte first 0) 48) (fx<= (byte first 0) 57))
+            (int (strip-commas-loop first 0 (len first) (strbuf-new (len first))))
+            (parse-perf-insns (cdr lines))))
+        (parse-perf-insns (cdr lines))))))
+
+;; Return file size in bytes via stat -c %s, failing closed on stat error or non-positive size.
+(def- file-size-bytes ((path str)) -> i64 (!io !exec)
+  (let* ((out (must-cmd (cat "stat:" path) (list "stat" "-c" "%s" path)))
+         (sz (int (trim-end out))))
+    (if (fx<= sz 0)
+      (error (cat "Invalid non-positive file size for " path ": " (str sz)))
+      sz)))
+
+;; Return stripped byte size of binary path (strips C++/Go/Rust copies; uses ELF size directly for Alien), fail-closed.
+(def- stripped-file-size ((path str) (strip-bin str) (is-alien bool) (work str) (tag str)) -> i64 (!io !exec)
+  (let ((target (if (or is-alien (fx= (len strip-bin) 0))
+                  path
+                  (let* ((sp (cat work "/" tag ".strip"))
+                         (_r (must-cmd (cat "strip:" tag) (list strip-bin "-o" sp path))))
+                    sp))))
+    (file-size-bytes target)))
+
+;; Compute SHA-256 hex digest of file path via sha256sum.
+(def- file-sha256 ((path str)) -> str (!io !exec)
+  (let* ((out (must-cmd (cat "sha256:" path) (list "sha256sum" path)))
+         (toks (s/split-ws out)))
+    (if (pairp toks) (car toks) "")))
+
+;; Escape a string for JSON emission.
+(def- json-str ((txt str)) -> str
+  (cat "\"" (s/replace-all (s/replace-all txt "\\" "\\\\") "\"" "\\\"") "\""))
+
+;; Format f64 to 2 decimal places using lib/bench.
+(def- f2 ((v f64)) -> str (b/fmt-f64-2 v))
+
+;; Format f64 to 1 decimal place using lib/bench.
+(def- f1 ((v f64)) -> str (b/fmt-f64-1 v))
+
+;; Check whether workload tag (e.g. "W1") is enabled by the --only filter.
+(def- want-wl ((only-set (list str)) (tag str)) -> bool
+  (if (null only-set)
+    t
+    (want-wl-loop only-set tag)))
+
+;; Tail-recursive list membership check for workload filter.
+(def- want-wl-loop ((xs (list str)) (tag str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) tag) t)
+    (t (want-wl-loop (cdr xs) tag))))
+
+;; Wrap argv with taskset -c <cores> when taskset is available and cores is non-empty.
+(def- pin-cmd ((taskset-bin str) (cores str) (argv (list str))) -> (list str)
+  (if (and (fx> (len taskset-bin) 0) (fx> (len cores) 0))
+    (append (list taskset-bin "-c" cores) argv)
+    argv))
+
+;; Pick a quiet high CPU core range automatically based on host nproc.
+(def- auto-pick-cores () -> (pair str str) !exec
+  (let* ((r (run-cmd (list "nproc")))
+         (nc (if (fx= (nth 0 r) 0) (int (trim-end (nth 1 r))) 4)))
+    (cond
+      ((fx>= nc 64)
+       (let ((lo (fx- nc 16))
+             (mid (fx- nc 8))
+             (hi (fx- nc 1)))
+         (cons (cat (str lo) "-" (str (fx- mid 1))) (cat (str mid) "-" (str hi)))))
+      ((fx>= nc 16) (cons "0-7" "8-15"))
+      ((fx>= nc 8) (cons "0-3" "4-7"))
+      (t (cons (cat "0-" (str (fx- nc 1))) (cat "0-" (str (fx- nc 1))))))))
+
+;; Split a LO-HI core range into disjoint (srv-cores . cli-cores) halves for W6 isolation.
+(def- split-core-range ((spec str)) -> (pair str str)
+  (let ((dash (string-find spec "-" 0)))
+    (if (fx<= dash 0)
+      (cons spec spec)
+      (let* ((lo (int (sub spec 0 dash)))
+             (hi (int (sub spec (fx+ dash 1) (len spec)))))
+        (if (fx<= hi lo)
+          (cons spec spec)
+          (let ((mid (fx+ lo (/ (fx- hi lo) 2))))
+            (cons (cat (str lo) "-" (str mid))
+                  (cat (str (fx+ mid 1)) "-" (str hi)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Paired Median-of-N Execution Helpers (Timing Paired With Exact Trial Map)
+;; ---------------------------------------------------------------------------
+
+;; Insert (val . m) into ascending list sorted by val (small N <= 25).
+(def- insert-trial-i64 ((item (pair i64 (map str str))) (xs (list (pair i64 (map str str)))))
+  -> (list (pair i64 (map str str)))
+  (cond
+    ((null xs) (list item))
+    ((fx<= (car item) (car (car xs))) (cons item xs))
+    (t (cons (car xs) (insert-trial-i64 item (cdr xs))))))
+
+;; Execute argv runs times, failing on missing RESULT/key and returning all trials sorted ascending by key-name.
+(def- run-trials-i64 ((label str) (argv (list str)) (runs i64) (key-name str)
+                      (i i64) (sorted (list (pair i64 (map str str))))) -> (list (pair i64 (map str str))) (!io !exec)
+  (if (fx>= i runs)
+    sorted
+    (let* ((out (must-cmd label argv))
+           (m (must-result-map label out))
+           (v (must-res-i64 label m key-name)))
+      (run-trials-i64 label argv runs key-name (fx+ i 1) (insert-trial-i64 (cons v m) sorted)))))
+
+;; Execute argv runs times, failing on missing RESULT/key and returning exact median (val . trial-map).
+(def- run-median-i64 ((label str) (argv (list str)) (runs i64) (key-name str)
+                      (i i64) (sorted (list (pair i64 (map str str))))) -> (pair i64 (map str str)) (!io !exec)
+  (nth (/ runs 2) (run-trials-i64 label argv runs key-name i sorted)))
+
+;; Execute a single-run perf stat -e instructions measurement on argv; returns -1 if perf unavailable.
+(def- measure-perf-insns ((perf-bin str) (argv (list str))) -> i64 !exec
+  (if (fx= (len perf-bin) 0)
+    -1
+    (let ((r (run-cmd (append (list perf-bin "stat" "-e" "instructions" "--") argv))))
+      (if (fx= (nth 0 r) 0)
+        (parse-perf-insns (s/split-lines (nth 2 r)))
+        -1))))
+
+;; Parse ALLOC_BYTES from Alien ALIEN_GC_STATS=1 stderr output, or -1 if absent.
+(def- parse-alloc-bytes ((stderr str)) -> i64
+  (let ((pos (string-find stderr "ALLOC_BYTES=" 0)))
+    (if (fx< pos 0)
+      -1
+      (let* ((rest (sub stderr (fx+ pos 12) (len stderr)))
+             (sp (string-find rest " " 0))
+             (tok (if (fx< sp 0) (trim-end rest) (sub rest 0 sp))))
+        (int tok)))))
+
+;; ---------------------------------------------------------------------------
+;; Compilation of All Benchmark Binaries Into Isolated Per-Run Temp Dir
+;; ---------------------------------------------------------------------------
+
+;; Compile all Alien, C++, Go, and optional Rust benchmark binaries into work dir.
+(def- build-all-bins ((work str) (has-cpp bool) (has-go bool) (has-rs bool)) -> bool (!io !exec)
+  (print "[BUILD] Compiling Alien OTel benchmark binaries...")
+  (must-cmd "alien-w1-disabled"
+    (list "build/alien" "--lib-dir" "lib" "-O2" "--no-otel"
+          "--file" "bench/otel/w1_disabled.aln" "--out-elf" (cat work "/alien_w1_disabled")))
+  (must-cmd "alien-w1-uninst"
+    (list "build/alien" "--lib-dir" "lib" "-O2"
+          "--file" "bench/otel/w1_uninst.aln" "--out-elf" (cat work "/alien_w1_uninst")))
+  (must-cmd "alien-w2-w5"
+    (list "build/alien" "--lib-dir" "lib" "-O2" "--otel"
+          "--file" "bench/otel/alien_w2_w5.aln" "--out-elf" (cat work "/alien_w2_w5")))
+  (must-cmd "alien-w3-w7"
+    (list "build/alien" "--lib-dir" "lib" "-O2" "--acr" "--otel"
+          "--file" "bench/otel/alien_w3_w7.aln" "--out-elf" (cat work "/alien_w3_w7")))
+  (must-cmd "alien-w6-off"
+    (list "build/alien" "--lib-dir" "lib" "-O2" "--acr" "--no-otel"
+          "--file" "bench/otel/alien_w6_http.aln" "--out-elf" (cat work "/alien_w6_off")))
+  (must-cmd "alien-w6-otel"
+    (list "build/alien" "--lib-dir" "lib" "-O2" "--acr" "--otel"
+          "--file" "bench/otel/alien_w6_http.aln" "--out-elf" (cat work "/alien_w6_otel")))
+  (if has-cpp
+    (progn
+      (print "[BUILD] Compiling C++20 (-O3 -march=native) baselines and W6 loadgen...")
+      (must-cmd "cpp-loadgen"
+        (list "g++" "-O3" "-march=native" "-pthread" "-std=c++20"
+              "bench/otel/w6_loadgen.cpp" "-o" (cat work "/w6_loadgen")))
+      (must-cmd "cpp-w1-disabled"
+        (list "g++" "-O3" "-march=native" "-pthread" "-std=c++20" "-DOTEL_DISABLED"
+              "bench/otel/baseline_cpp.cpp" "-o" (cat work "/cpp_w1_disabled")))
+      (must-cmd "cpp-w1-uninst"
+        (list "g++" "-O3" "-march=native" "-pthread" "-std=c++20" "-DOTEL_UNINST"
+              "bench/otel/baseline_cpp.cpp" "-o" (cat work "/cpp_w1_uninst")))
+      (must-cmd "cpp-bench"
+        (list "g++" "-O3" "-march=native" "-pthread" "-std=c++20"
+              "bench/otel/baseline_cpp.cpp" "-o" (cat work "/cpp_bench"))))
+    (print "[SKIP] cpp: g++ not found"))
+  (if has-go
+    (progn
+      (print "[BUILD] Compiling Go baselines...")
+      (must-cmd "go-w1-disabled"
+        (list "go" "build" "-tags" "otel_disabled" "-ldflags=-s -w"
+              "-o" (cat work "/go_w1_disabled") "bench/otel/baseline_go_w1_off.go"))
+      (must-cmd "go-w1-uninst"
+        (list "go" "build" "-tags" "otel_uninst" "-ldflags=-s -w"
+              "-o" (cat work "/go_w1_uninst") "bench/otel/baseline_go_w1_uninst.go"))
+      (must-cmd "go-bench"
+        (list "go" "build" "-ldflags=-s -w"
+              "-o" (cat work "/go_bench") "bench/otel/baseline_go.go")))
+    (print "[SKIP] go: go not found"))
+  (if has-rs
+    (progn
+      (print "[BUILD] Compiling Rust baseline...")
+      (must-cmd "rs-bench"
+        (list "rustc" "-O" "bench/otel/baseline_rs.rs" "-o" (cat work "/rs_bench"))))
+    (print "[SKIP] rust: rustc not found"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Individual Workload Runners (W1 .. W7)
+;; ---------------------------------------------------------------------------
+
+;; Format one language's W1 disabled/uninst result JSON, validating LCG checksum against expected.
+(def- run-w1-lang ((tag str) (dis-cmd (list str)) (uni-cmd (list str)) (dis-sz i64) (uni-sz i64)
+                   (iters i64) (runs i64) (perf str) (expect-chk i64)) -> (pair i64 str) (!io !exec)
+  (let* ((dr (run-median-i64 (cat tag "-w1-dis") dis-cmd runs "elapsed_ns" 0 nil))
+         (ur (run-median-i64 (cat tag "-w1-uni") uni-cmd runs "elapsed_ns" 0 nil))
+         (d-chk (must-res-i64 (cat tag "-w1-dis") (cdr dr) "checksum"))
+         (u-chk (must-res-i64 (cat tag "-w1-uni") (cdr ur) "checksum"))
+         (d-ns (f64/ (f64 (car dr)) (f64 iters)))
+         (u-ns (f64/ (f64 (car ur)) (f64 iters)))
+         (d-in (measure-perf-insns perf dis-cmd))
+         (u-in (measure-perf-insns perf uni-cmd))
+         (delta (fx- dis-sz uni-sz)))
+    (if (not (fx= d-chk u-chk))
+      (error (cat "W1 FAIL " tag ": disabled checksum " (str d-chk) " != uninst " (str u-chk)))
+      nil)
+    (if (and (fx>= expect-chk 0) (not (fx= d-chk expect-chk)))
+      (error (cat "W1 FAIL " tag ": LCG checksum " (str d-chk) " != Alien " (str expect-chk)))
+      nil)
+    (let ((d-in-j (if (fx>= d-in 0) (str d-in) "\"skipped\""))
+          (u-in-j (if (fx>= u-in 0) (str u-in) "\"skipped\""))
+          (d-in-s (if (fx>= d-in 0) (str d-in) "skipped"))
+          (u-in-s (if (fx>= u-in 0) (str u-in) "skipped")))
+      (print (cat "  W1 " tag ": disabled=" (f2 d-ns) " ns/op uninst=" (f2 u-ns)
+                  " ns/op bin=" (str dis-sz) " B delta=" (str delta) " B insns=" d-in-s "/" u-in-s
+                  " chk=" (str d-chk)))
+      (cons d-chk
+        (cat "{\"disabled_ns_op\":" (f2 d-ns) ",\"uninst_ns_op\":" (f2 u-ns)
+             ",\"disabled_bytes\":" (str dis-sz) ",\"uninst_bytes\":" (str uni-sz)
+             ",\"byte_delta\":" (str delta) ",\"disabled_insns\":" d-in-j ",\"uninst_insns\":" u-in-j
+             ",\"checksum\":" (str d-chk) "}")))))
+
+;; Run W1 (Compile-Time Disabled) across Alien, C++, Go, and optional Rust; return JSON object fragment.
+(def- bench-w1 ((work str) (runs i64) (ts str) (c1 str) (perf str) (strip-bin str)
+                (has-cpp bool) (has-go bool) (has-rs bool)) -> str (!io !exec)
+  (print "[RUN] W1: Compile-Time Disabled (50M ops, stripped binary delta, PMU insns, LCG checksum)...")
+  (let* ((iters 50000000)
+         (a-dis-sz (stripped-file-size (cat work "/alien_w1_disabled") strip-bin t work "a_dis"))
+         (a-uni-sz (stripped-file-size (cat work "/alien_w1_uninst") strip-bin t work "a_uni"))
+         (a-res (run-w1-lang "Alien"
+                  (pin-cmd ts c1 (list (cat work "/alien_w1_disabled") "--" (str iters)))
+                  (pin-cmd ts c1 (list (cat work "/alien_w1_uninst") "--" (str iters)))
+                  a-dis-sz a-uni-sz iters runs perf -1))
+         (a-chk (car a-res))
+         (c-json (if has-cpp
+                   (cdr (run-w1-lang "C++  "
+                          (pin-cmd ts c1 (list (cat work "/cpp_w1_disabled") "w1" (str iters)))
+                          (pin-cmd ts c1 (list (cat work "/cpp_w1_uninst") "w1" (str iters)))
+                          (stripped-file-size (cat work "/cpp_w1_disabled") strip-bin nil work "c_dis")
+                          (stripped-file-size (cat work "/cpp_w1_uninst") strip-bin nil work "c_uni")
+                          iters runs perf a-chk))
+                   "\"skipped\""))
+         (g-json (if has-go
+                   (cdr (run-w1-lang "Go   "
+                          (pin-cmd ts c1 (list (cat work "/go_w1_disabled") "w1" (str iters)))
+                          (pin-cmd ts c1 (list (cat work "/go_w1_uninst") "w1" (str iters)))
+                          (file-size-bytes (cat work "/go_w1_disabled"))
+                          (file-size-bytes (cat work "/go_w1_uninst"))
+                          iters runs perf a-chk))
+                   "\"skipped\""))
+         (r-json (if has-rs
+                   (let* ((rr (run-median-i64 "rs-w1" (pin-cmd ts c1 (list (cat work "/rs_bench") "w1" (str iters))) runs "elapsed_ns" 0 nil))
+                          (r-chk (must-res-i64 "rs-w1" (cdr rr) "checksum"))
+                          (r-ns (f64/ (f64 (car rr)) (f64 iters)))
+                          (r-sz (stripped-file-size (cat work "/rs_bench") strip-bin nil work "r_dis")))
+                     (if (not (fx= r-chk a-chk))
+                       (error (cat "W1 FAIL Rust: LCG checksum " (str r-chk) " != Alien " (str a-chk)))
+                       nil)
+                     (print (cat "  W1 Rust : disabled=" (f2 r-ns) " ns/op bin=" (str r-sz) " B chk=" (str r-chk)))
+                     (cat "{\"disabled_ns_op\":" (f2 r-ns) ",\"disabled_bytes\":" (str r-sz) ",\"checksum\":" (str r-chk) "}"))
+                   "\"skipped\"")))
+    (if (not (fx= (fx- a-dis-sz a-uni-sz) 0))
+      (error (cat "W1 FAIL: Alien --no-otel binary delta != 0 B: " (str (fx- a-dis-sz a-uni-sz))))
+      nil)
+    (cat "\"w1\":{\"iters\":" (str iters) ",\"checksum\":" (str a-chk)
+         ",\"alien\":" (cdr a-res) ",\"cpp\":" c-json ",\"go\":" g-json ",\"rust\":" r-json "}")))
+
+;; Run W2a (SDK-Disabled) and W2b (AlwaysOff + W3C propagation + real heap bytes allocated per span).
+(def- bench-w2 ((work str) (runs i64) (ts str) (c1 str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W2: SDK-Disabled (2a) & AlwaysOff Sampled-Out + W3C Propagation (2b), 10M spans...")
+  (let* ((iters 10000000)
+         (a2a-ns (f64/ (f64 (car (run-median-i64 "alien-w2a" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w2a" (str iters))) runs "elapsed_ns" 0 nil))) (f64 iters)))
+         (c2a-j (if has-cpp
+                  (f2 (f64/ (f64 (car (run-median-i64 "cpp-w2a" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w2a" (str iters))) runs "elapsed_ns" 0 nil))) (f64 iters)))
+                  "\"skipped\""))
+         (g2a-j (if has-go
+                  (f2 (f64/ (f64 (car (run-median-i64 "go-w2a" (pin-cmd ts c1 (list (cat work "/go_bench") "w2a" (str iters))) runs "elapsed_ns" 0 nil))) (f64 iters)))
+                  "\"skipped\""))
+         (a2b-ns (f64/ (f64 (car (run-median-i64 "alien-w2b" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w2b" (str iters))) runs "elapsed_ns" 0 nil))) (f64 iters)))
+         (gc-r1 (run-cmd (pin-cmd ts c1 (list "env" "ALIEN_GC_STATS=1" (cat work "/alien_w2_w5") "--" "w2b" "100000"))))
+         (gc-r2 (run-cmd (pin-cmd ts c1 (list "env" "ALIEN_GC_STATS=1" (cat work "/alien_w2_w5") "--" "w2b" "1100000"))))
+         (ab1 (if (fx= (nth 0 gc-r1) 0) (parse-alloc-bytes (nth 2 gc-r1)) -1))
+         (ab2 (if (fx= (nth 0 gc-r2) 0) (parse-alloc-bytes (nth 2 gc-r2)) -1))
+         (a2b-ok (and (fx>= ab1 0) (fx>= ab2 ab1)))
+         (a2b-b-j (if a2b-ok (f2 (f64/ (f64 (fx- ab2 ab1)) 1000000.0)) "null"))
+         (a2b-b-s (if a2b-ok (cat a2b-b-j " B/span") "INVALID(gc_stats_missing)"))
+         (c2b-j (if has-cpp
+                  (let* ((cr (run-median-i64 "cpp-w2b" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w2b" (str iters))) runs "elapsed_ns" 0 nil))
+                         (cns (f64/ (f64 (car cr)) (f64 iters)))
+                         (cb (must-res-f64 "cpp-w2b" (cdr cr) "heap_bytes_per_span")))
+                    (cat "{\"ns_span\":" (f2 cns) ",\"heap_bytes_per_span\":" (f2 cb) "}"))
+                  "\"skipped\""))
+         (g2b-j (if has-go
+                  (let* ((gr (run-median-i64 "go-w2b" (pin-cmd ts c1 (list (cat work "/go_bench") "w2b" (str iters))) runs "elapsed_ns" 0 nil))
+                         (gns (f64/ (f64 (car gr)) (f64 iters)))
+                         (gb (must-res-f64 "go-w2b" (cdr gr) "heap_bytes_per_span"))
+                         (ga (must-res-f64 "go-w2b" (cdr gr) "allocs_per_span")))
+                    (cat "{\"ns_span\":" (f2 gns) ",\"heap_bytes_per_span\":" (f2 gb) ",\"allocs_per_span\":" (f2 ga) "}"))
+                  "\"skipped\"")))
+    (print (cat "  W2a (SDK off)    : Alien=" (f2 a2a-ns) " ns  C++=" c2a-j "  Go=" g2a-j))
+    (print (cat "  W2b (AlwaysOff)  : Alien=" (f2 a2b-ns) " ns (" a2b-b-s ")  C++=" c2b-j "  Go=" g2b-j))
+    (cat "\"w2\":{\"iters\":" (str iters)
+         ",\"w2a\":{\"alien_ns_span\":" (f2 a2a-ns) ",\"cpp_ns_span\":" c2a-j ",\"go_ns_span\":" g2a-j "}"
+         ",\"w2b\":{\"alien\":{\"ns_span\":" (f2 a2b-ns) ",\"heap_bytes_per_span\":" a2b-b-j "}"
+         ",\"cpp\":" c2b-j ",\"go\":" g2b-j "}}")))
+
+;; Count lossless W3a trials (dropped == 0 and drained == total) across all runs.
+(def- count-w3-valid ((xs (list (pair i64 (map str str)))) (total i64) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((m (cdr (car xs)))
+           (ok (and (fx= (res-i64 m "dropped" -1) 0) (fx= (res-i64 m "drained" -1) total))))
+      (count-w3-valid (cdr xs) total (if ok (fx+ acc 1) acc)))))
+
+;; Format one W3a sub-result into JSON, requiring ALL trials to be lossless (valid_trials == total_trials).
+(def- w3-row-json ((trials (list (pair i64 (map str str)))) (runs i64) (total i64)) -> str
+  (let* ((med (nth (/ runs 2) trials))
+         (m (cdr med))
+         (med-ns (car med))
+         (dr (res-i64 m "drained" 0))
+         (dp (res-i64 m "dropped" 0))
+         (vt (count-w3-valid trials total 0))
+         (valid (fx= vt runs)))
+    (if valid
+      (let ((ns-sp (f64/ (f64 med-ns) (f64 total)))
+            (msps (f64/ (f64 total) (f64/ (f64 med-ns) 1000.0))))
+        (cat "{\"valid\":true,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+             ",\"ns_per_span\":" (f2 ns-sp) ",\"m_spans_per_sec\":" (f2 msps)
+             ",\"drained\":" (str dr) ",\"dropped\":" (str dp) ",\"lossless\":true}"))
+      (cat "{\"valid\":false,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+           ",\"ns_per_span\":null,\"m_spans_per_sec\":null"
+           ",\"drained\":" (str dr) ",\"dropped\":" (str dp) ",\"lossless\":false}"))))
+
+;; Format concise console summary for one W3a trial list.
+(def- w3-summary ((trials (list (pair i64 (map str str)))) (runs i64) (total i64)) -> str
+  (let* ((med (nth (/ runs 2) trials))
+         (dr (res-i64 (cdr med) "drained" 0))
+         (dp (res-i64 (cdr med) "dropped" 0))
+         (vt (count-w3-valid trials total 0)))
+    (if (fx= vt runs)
+      (cat (f2 (f64/ (f64 (car med)) (f64 total))) " ns/sp")
+      (cat "INVALID (" (str vt) "/" (str runs) " valid, med dr=" (str dr) " dp=" (str dp) ")"))))
+
+;; Run W3 (Lossless 1M Sampled-In 1T & 8T + Saturation Drop-on-Full).
+(def- bench-w3 ((work str) (runs i64) (ts str) (c1 str) (c-all str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W3: Lossless 1M Sampled-In Spans (1T & 8T, <=16 MiB ring, non-blocking) + Saturation Drop-on-Full...")
+  (let* ((tot 1000000)
+         (a1t (run-trials-i64 "alien-w3a-1t" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=2" (cat work "/alien_w3_w7") "--" "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil))
+         (c1t-j (if has-cpp
+                  (let ((ts1 (run-trials-i64 "cpp-w3a-1t" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil)))
+                    (cons (w3-summary ts1 runs tot) (w3-row-json ts1 runs tot)))
+                  (cons "skipped" "\"skipped\"")))
+         (g1t-j (if has-go
+                  (let ((ts1 (run-trials-i64 "go-w3a-1t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=2" (cat work "/go_bench") "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil)))
+                    (cons (w3-summary ts1 runs tot) (w3-row-json ts1 runs tot)))
+                  (cons "skipped" "\"skipped\"")))
+         (a8t (run-trials-i64 "alien-w3a-8t" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=9" (cat work "/alien_w3_w7") "--" "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil))
+         (c8t-j (if has-cpp
+                  (let ((ts8 (run-trials-i64 "cpp-w3a-8t" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil)))
+                    (cons (w3-summary ts8 runs tot) (w3-row-json ts8 runs tot)))
+                  (cons "skipped" "\"skipped\"")))
+         (g8t-j (if has-go
+                  (let ((ts8 (run-trials-i64 "go-w3a-8t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil)))
+                    (cons (w3-summary ts8 runs tot) (w3-row-json ts8 runs tot)))
+                  (cons "skipped" "\"skipped\"")))
+         (asat-ns (f64/ (f64 (car (run-median-i64 "alien-w3b-sat" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
+         (csat-j (if has-cpp
+                   (f2 (f64/ (f64 (car (run-median-i64 "cpp-w3b-sat" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
+                   "\"skipped\""))
+         (gsat-j (if has-go
+                   (f2 (f64/ (f64 (car (run-median-i64 "go-w3b-sat" (pin-cmd ts c1 (list (cat work "/go_bench") "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
+                   "\"skipped\"")))
+    (print (cat "  W3a-1T  : Alien=" (w3-summary a1t runs tot) "  C++=" (car c1t-j) "  Go=" (car g1t-j)))
+    (print (cat "  W3a-8T  : Alien=" (w3-summary a8t runs tot) "  C++=" (car c8t-j) "  Go=" (car g8t-j)))
+    (print (cat "  W3b-sat : Alien=" (f2 asat-ns) " ns/sp  C++=" csat-j "  Go=" gsat-j))
+    (cat "\"w3\":{\"total_spans\":" (str tot)
+         ",\"w3a_1t\":{\"alien\":" (w3-row-json a1t runs tot)
+         ",\"cpp\":" (cdr c1t-j) ",\"go\":" (cdr g1t-j) "}"
+         ",\"w3a_8t\":{\"alien\":" (w3-row-json a8t runs tot)
+         ",\"cpp\":" (cdr c8t-j) ",\"go\":" (cdr g8t-j) "}"
+         ",\"w3b_sat\":{\"alien_ns_span\":" (f2 asat-ns) ",\"cpp_ns_span\":" csat-j ",\"go_ns_span\":" gsat-j "}}")))
+
+;; Run W4 (Multi-Fixture W3C traceparent + tracestate + baggage Round-Trip, 1M iterations).
+(def- bench-w4 ((work str) (runs i64) (ts str) (c1 str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W4: W3C traceparent + tracestate + baggage Round-Trip (4 fixtures x 250k = 1M iters)...")
+  (let* ((iters 1000000)
+         (ar (run-median-i64 "alien-w4" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w4" (str iters))) runs "elapsed_ns" 0 nil))
+         (a-chk (must-res-i64 "alien-w4" (cdr ar) "checksum"))
+         (a-fh (must-res-i64 "alien-w4" (cdr ar) "fixtures_fnv1a"))
+         (a-ns (f64/ (f64 (car ar)) (f64 iters)))
+         (c-pair (if has-cpp
+                   (let* ((cr (run-median-i64 "cpp-w4" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w4" (str iters))) runs "elapsed_ns" 0 nil))
+                          (c-chk (must-res-i64 "cpp-w4" (cdr cr) "checksum"))
+                          (c-fh (must-res-i64 "cpp-w4" (cdr cr) "fixtures_fnv1a"))
+                          (c-ns (f64/ (f64 (car cr)) (f64 iters))))
+                     (if (or (not (fx= a-chk c-chk)) (not (fx= a-fh c-fh)))
+                       (error (cat "W4 mismatch Alien=(" (str a-chk) "," (str a-fh) ") C++=(" (str c-chk) "," (str c-fh) ")"))
+                       nil)
+                     (cons (cat (f2 c-ns) " ns/op (" (f2 (f64/ 1000.0 c-ns)) " M/s)")
+                           (cat "{\"ns_op\":" (f2 c-ns) ",\"m_ops_s\":" (f2 (f64/ 1000.0 c-ns)) "}")))
+                   (cons "skipped" "\"skipped\"")))
+         (g-pair (if has-go
+                   (let* ((gr (run-median-i64 "go-w4" (pin-cmd ts c1 (list (cat work "/go_bench") "w4" (str iters))) runs "elapsed_ns" 0 nil))
+                          (g-chk (must-res-i64 "go-w4" (cdr gr) "checksum"))
+                          (g-fh (must-res-i64 "go-w4" (cdr gr) "fixtures_fnv1a"))
+                          (g-ns (f64/ (f64 (car gr)) (f64 iters))))
+                     (if (or (not (fx= a-chk g-chk)) (not (fx= a-fh g-fh)))
+                       (error (cat "W4 mismatch Alien=(" (str a-chk) "," (str a-fh) ") Go=(" (str g-chk) "," (str g-fh) ")"))
+                       nil)
+                     (cons (cat (f2 g-ns) " ns/op (" (f2 (f64/ 1000.0 g-ns)) " M/s)")
+                           (cat "{\"ns_op\":" (f2 g-ns) ",\"m_ops_s\":" (f2 (f64/ 1000.0 g-ns)) "}")))
+                   (cons "skipped" "\"skipped\""))))
+    (print (cat "  W4      : Alien=" (f2 a-ns) " ns/op (" (f2 (f64/ 1000.0 a-ns)) " M/s)  C++="
+                (car c-pair) "  Go=" (car g-pair) "  (fnv1a=" (str a-fh) ")"))
+    (cat "\"w4\":{\"iters\":" (str iters) ",\"fixtures_fnv1a\":" (str a-fh) ",\"checksum\":" (str a-chk)
+         ",\"alien\":{\"ns_op\":" (f2 a-ns) ",\"m_ops_s\":" (f2 (f64/ 1000.0 a-ns)) "}"
+         ",\"cpp\":" (cdr c-pair) ",\"go\":" (cdr g-pair) "}")))
+
+;; Verify exact byte-for-byte identity between two dumped W5 protobuf sample files via cmp -s.
+(def- verify-w5-bytes ((label str) (a-path str) (b-path str)) -> bool (!io !exec)
+  (let ((r (run-cmd (list "cmp" "-s" a-path b-path))))
+    (if (not (fx= (nth 0 r) 0))
+      (error (cat "W5 byte-for-byte mismatch vs " label ": cmp failed"))
+      t)))
+
+;; Run W5 (OTLP/Protobuf v1.3.2 Batch Encode, 1,000 x 512 spans, verifying full byte-for-byte SHA-256 identity).
+(def- bench-w5 ((work str) (runs i64) (ts str) (c1 str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W5: OTLP/Protobuf v1.3.2 Batch Encode (1,000 x 512 spans, full byte-for-byte SHA-256 check)...")
+  (let* ((batches 1000)
+         (tot-spans (fx* batches 512))
+         (a-pb (cat work "/w5_alien.pb"))
+         (c-pb (cat work "/w5_cpp.pb"))
+         (g-pb (cat work "/w5_go.pb"))
+         (ar (run-median-i64 "alien-w5" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w5" (str batches) a-pb)) runs "elapsed_ns" 0 nil))
+         (a-b (must-res-i64 "alien-w5" (cdr ar) "batch_bytes"))
+         (a-h (must-res-i64 "alien-w5" (cdr ar) "fnv1a_32"))
+         (a-sha (file-sha256 a-pb))
+         (a-us (f64/ (f64 (car ar)) (f64 (fx* batches 1000))))
+         (a-ms (f64/ (f64 tot-spans) (f64/ (f64 (car ar)) 1000.0)))
+         (c-pair (if has-cpp
+                   (let* ((cr (run-median-i64 "cpp-w5" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w5" (str batches) c-pb)) runs "elapsed_ns" 0 nil))
+                          (_eq (verify-w5-bytes "C++" a-pb c-pb))
+                          (c-us (f64/ (f64 (car cr)) (f64 (fx* batches 1000))))
+                          (c-ms (f64/ (f64 tot-spans) (f64/ (f64 (car cr)) 1000.0))))
+                     (cons (cat (f2 c-us) " us/b (" (f2 c-ms) " M/s)")
+                           (cat "{\"us_per_batch\":" (f2 c-us) ",\"m_spans_per_sec\":" (f2 c-ms) "}")))
+                   (cons "skipped" "\"skipped\"")))
+         (g-pair (if has-go
+                   (let* ((gr (run-median-i64 "go-w5" (pin-cmd ts c1 (list (cat work "/go_bench") "w5" (str batches) g-pb)) runs "elapsed_ns" 0 nil))
+                          (_eq (verify-w5-bytes "Go" a-pb g-pb))
+                          (g-us (f64/ (f64 (car gr)) (f64 (fx* batches 1000))))
+                          (g-ms (f64/ (f64 tot-spans) (f64/ (f64 (car gr)) 1000.0))))
+                     (cons (cat (f2 g-us) " us/b (" (f2 g-ms) " M/s)")
+                           (cat "{\"us_per_batch\":" (f2 g-us) ",\"m_spans_per_sec\":" (f2 g-ms) "}")))
+                   (cons "skipped" "\"skipped\"")))
+         (verified-rivals (fx+ (if has-cpp 1 0) (if has-go 1 0)))
+         (wire-ok (fx> verified-rivals 0)))
+    (print (cat "  W5      : " (if wire-ok "byte-identical" "unverified(no-rivals)")
+                " (" (str a-b) " B, sha256=" (sub a-sha 0 16) "...)  Alien="
+                (f2 a-us) " us/b (" (f2 a-ms) " M/s)  C++=" (car c-pair) "  Go=" (car g-pair)))
+    (cat "\"w5\":{\"batches\":" (str batches) ",\"spans_per_batch\":512,\"batch_bytes\":" (str a-b)
+         ",\"fnv1a_32\":" (str a-h) ",\"sha256\":" (json-str a-sha)
+         ",\"verified_rivals\":" (str verified-rivals)
+         ",\"wire_byte_identical\":" (if wire-ok "true" "false")
+         ",\"alien\":{\"us_per_batch\":" (f2 a-us) ",\"m_spans_per_sec\":" (f2 a-ms) "}"
+         ",\"cpp\":" (cdr c-pair) ",\"go\":" (cdr g-pair) "}")))
+
+;; Run one W6 server+loadgen trial with process-group cleanup on trap EXIT/INT/TERM.
+(def- run-w6-one ((work str) (srv-cmd str) (expect-tp i64) (srv-cores str) (cli-cores str) (ts str)) -> (map str str) (!io !exec)
+  (let* ((pin-srv (if (and (fx> (len ts) 0) (fx> (len srv-cores) 0)) (cat ts " -c " srv-cores " ") ""))
+         (pin-cli (if (and (fx> (len ts) 0) (fx> (len cli-cores) 0)) (cat ts " -c " cli-cores " ") ""))
+         (log (cat work "/w6_srv.log"))
+         (sh-code (cat "rm -f " log "; "
+                       "if command -v setsid >/dev/null 2>&1; then setsid " pin-srv srv-cmd " > " log " 2>&1 & "
+                       "else " pin-srv srv-cmd " > " log " 2>&1 & fi; "
+                       "SPID=$!; "
+                       "cleanup() { kill -TERM -- -$SPID $SPID 2>/dev/null || true; sleep 0.05; "
+                       "kill -KILL -- -$SPID $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; }; "
+                       "trap cleanup EXIT INT TERM; "
+                       "PORT=''; for _ in $(seq 1 100); do "
+                       "if grep -q '^READY ' " log " 2>/dev/null; then "
+                       "PORT=$(awk '/^READY /{print $2; exit}' " log "); break; fi; sleep 0.05; done; "
+                       "if [ -z \"$PORT\" ]; then cat " log " >&2; exit 1; fi; "
+                       pin-cli work "/w6_loadgen \"$PORT\" " (str expect-tp) " 16 2500 200"))
+         (out (must-cmd (cat "w6:" srv-cmd) (list "sh" "-c" sh-code))))
+    (must-result-map (cat "w6:" srv-cmd) out)))
+
+;; Median throughput and latency percentiles for one W6 HTTP configuration.
+(struct W6Stats (rps f64) (p50 f64) (p99 f64))
+
+;; Parsed CLI configuration for run_bench.aln.
+(struct CliCfg (out-json str) (out-explicit bool) (only (list str)) (runs i64)
+               (cores str) (srv-cores str) (cli-cores str))
+
+;; Insert W6Stats into ascending list sorted by rps.
+(def- insert-w6 ((item W6Stats) (xs (list W6Stats))) -> (list W6Stats)
+  (cond
+    ((null xs) (list item))
+    ((not (f64> (w6stats-rps item) (w6stats-rps (car xs)))) (cons item xs))
+    (t (cons (car xs) (insert-w6 item (cdr xs))))))
+
+;; Collect paired median W6Stats (p50/p99 taken from the exact median-rps trial).
+(def- run-w6-median ((work str) (srv-cmd str) (expect-tp i64) (srv-cores str) (cli-cores str)
+                     (ts str) (runs i64) (i i64) (sorted (list W6Stats))) -> W6Stats (!io !exec)
+  (if (fx>= i runs)
+    (nth (/ runs 2) sorted)
+    (let* ((m (run-w6-one work srv-cmd expect-tp srv-cores cli-cores ts))
+           (st (make-w6stats (must-res-f64 "w6" m "rps")
+                             (must-res-f64 "w6" m "p50_us")
+                             (must-res-f64 "w6" m "p99_us"))))
+      (run-w6-median work srv-cmd expect-tp srv-cores cli-cores ts runs (fx+ i 1) (insert-w6 st sorted)))))
+
+;; Format one language's W6 off/ratio1/all triplet and 1% overhead delta into JSON.
+(def- w6-lang-json ((tag str) (off W6Stats) (r1 W6Stats) (all W6Stats)) -> str !io
+  (let* ((off-rps (w6stats-rps off))
+         (r1-rps (w6stats-rps r1))
+         (all-rps (w6stats-rps all))
+         (ov-pct (if (f64> off-rps 0.0) (f64* (f64/ (f64- off-rps r1-rps) off-rps) 100.0) 0.0)))
+    (print (cat "  W6 " tag ": off=" (f1 off-rps) " req/s (p50=" (f2 (w6stats-p50 off)) " us p99=" (f2 (w6stats-p99 off))
+                " us) | 1%=" (f1 r1-rps) " req/s (delta=" (f2 ov-pct) "%) | 100%=" (f1 all-rps) " req/s"))
+    (cat "{\"off\":{\"rps\":" (f2 off-rps) ",\"p50_us\":" (f2 (w6stats-p50 off)) ",\"p99_us\":" (f2 (w6stats-p99 off)) "},"
+         "\"ratio1\":{\"rps\":" (f2 r1-rps) ",\"p50_us\":" (f2 (w6stats-p50 r1)) ",\"p99_us\":" (f2 (w6stats-p99 r1)) "},"
+         "\"all\":{\"rps\":" (f2 all-rps) ",\"p50_us\":" (f2 (w6stats-p50 all)) ",\"p99_us\":" (f2 (w6stats-p99 all)) "},"
+         "\"overhead_1pct_pct\":" (f2 ov-pct) "}")))
+
+;; Run W6 (End-to-End HTTP/1.1 + W3C Propagation) across Alien, C++, and Go.
+(def- bench-w6 ((work str) (runs i64) (ts str) (srv-cores str) (cli-cores str)
+                (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W6: End-to-End HTTP/1.1 + W3C Propagation (off, 1% Ratio, 100% sampled, 40k reqs/trial)...")
+  (if (not has-cpp)
+    (progn
+      (print "[SKIP] W6: g++ required to compile shared w6_loadgen")
+      "\"w6\":\"skipped\"")
+    (let* ((a-off (run-w6-median work (cat "env ALIEN_ACR_WORKERS=4 " work "/alien_w6_off -- off 0") 0 srv-cores cli-cores ts runs 0 nil))
+           (a-r1 (run-w6-median work (cat "env ALIEN_ACR_WORKERS=4 " work "/alien_w6_otel -- ratio1 0") 1 srv-cores cli-cores ts runs 0 nil))
+           (a-all (run-w6-median work (cat "env ALIEN_ACR_WORKERS=4 " work "/alien_w6_otel -- all 0") 1 srv-cores cli-cores ts runs 0 nil))
+           (c-off (run-w6-median work (cat work "/cpp_bench w6_server off 0") 0 srv-cores cli-cores ts runs 0 nil))
+           (c-r1 (run-w6-median work (cat work "/cpp_bench w6_server ratio1 0") 1 srv-cores cli-cores ts runs 0 nil))
+           (c-all (run-w6-median work (cat work "/cpp_bench w6_server all 0") 1 srv-cores cli-cores ts runs 0 nil))
+           (g-json (if has-go
+                     (w6-lang-json "Go   "
+                       (run-w6-median work (cat "env GOMAXPROCS=4 " work "/go_bench w6_server off 0") 0 srv-cores cli-cores ts runs 0 nil)
+                       (run-w6-median work (cat "env GOMAXPROCS=4 " work "/go_bench w6_server ratio1 0") 1 srv-cores cli-cores ts runs 0 nil)
+                       (run-w6-median work (cat "env GOMAXPROCS=4 " work "/go_bench w6_server all 0") 1 srv-cores cli-cores ts runs 0 nil))
+                     "\"skipped\"")))
+      (cat "\"w6\":{\"reqs_per_trial\":40000,\"clients\":16,"
+           "\"alien\":" (w6-lang-json "Alien" a-off a-r1 a-all) ","
+           "\"cpp\":" (w6-lang-json "C++  " c-off c-r1 c-all) ","
+           "\"go\":" g-json "}"))))
+
+;; Count valid W7a trials (ok_ctx == actors and scope_oom_drops == 0) across all runs.
+(def- count-w7a-valid ((xs (list (pair i64 (map str str)))) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((m (cdr (car xs)))
+           (n (res-i64 m "actors" 100000))
+           (ok (and (fx= (res-i64 m "ok_ctx" -1) n) (fx= (res-i64 m "scope_oom_drops" -1) 0))))
+      (count-w7a-valid (cdr xs) (if ok (fx+ acc 1) acc)))))
+
+;; Count valid W7b trials (recorded_spans == actors) across all runs.
+(def- count-w7b-valid ((xs (list (pair i64 (map str str)))) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((m (cdr (car xs)))
+           (n (res-i64 m "actors" 10000))
+           (ok (fx= (res-i64 m "recorded_spans" -1) n)))
+      (count-w7b-valid (cdr xs) (if ok (fx+ acc 1) acc)))))
+
+;; Format one W7a result into JSON, requiring all trials to pass.
+(def- w7a-row-json ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
+  (let* ((med (nth (/ runs 2) trials))
+         (m (cdr med))
+         (med-wake-ns (car med))
+         (n (res-i64 m "actors" 100000))
+         (rss-kib (res-i64 m "rss_parked_kib" 0))
+         (delta-kib (res-i64 m "rss_delta_kib" 0))
+         (oom (res-i64 m "scope_oom_drops" 0))
+         (ovf (res-i64 m "overflow_spans" 0))
+         (okc (res-i64 m "ok_ctx" 0))
+         (vt (count-w7a-valid trials 0))
+         (valid (fx= vt runs))
+         (rss-mib (f64/ (f64 rss-kib) 1024.0))
+         (kib-per (f64/ (f64 delta-kib) (f64 n)))
+         (ns-j (if valid (f2 (f64/ (f64 med-wake-ns) (f64 n))) "null")))
+    (cat "{\"valid\":" (if valid "true" "false")
+         ",\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+         ",\"actors\":" (str n) ",\"ok_ctx\":" (str okc) ",\"rss_parked_mib\":" (f2 rss-mib)
+         ",\"rss_delta_kib\":" (str delta-kib) ",\"kib_per_actor\":" (f2 kib-per)
+         ",\"wake_ns_per_actor\":" ns-j ",\"scope_oom_drops\":" (str oom)
+         ",\"overflow_spans\":" (str ovf) "}")))
+
+;; Format one W7b result into JSON, requiring ALL trials to record all actors.
+(def- w7b-row-json ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
+  (let* ((med (nth (/ runs 2) trials))
+         (m (cdr med))
+         (med-res-ns (car med))
+         (n (res-i64 m "actors" 10000))
+         (rec (res-i64 m "recorded_spans" 0))
+         (rss-kib (res-i64 m "rss_parked_kib" 0))
+         (delta-kib (res-i64 m "rss_delta_kib" 0))
+         (oom (res-i64 m "scope_oom_drops" 0))
+         (ovf (res-i64 m "overflow_spans" 0))
+         (vt (count-w7b-valid trials 0))
+         (valid (fx= vt runs))
+         (rss-mib (f64/ (f64 rss-kib) 1024.0))
+         (kib-per (f64/ (f64 delta-kib) (f64 n)))
+         (ns-j (if valid (f2 (f64/ (f64 med-res-ns) (f64 n))) "null")))
+    (cat "{\"valid\":" (if valid "true" "false")
+         ",\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+         ",\"actors\":" (str n) ",\"recorded_spans\":" (str rec) ",\"rss_parked_mib\":" (f2 rss-mib)
+         ",\"rss_delta_kib\":" (str delta-kib) ",\"kib_per_span\":" (f2 kib-per)
+         ",\"resume_ns_per_span\":" ns-j ",\"scope_oom_drops\":" (str oom)
+         ",\"overflow_spans\":" (str ovf) "}")))
+
+;; Format concise console summary for one W7b trial list.
+(def- w7b-summary ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
+  (let* ((med (nth (/ runs 2) trials))
+         (m (cdr med))
+         (n (res-i64 m "actors" 10000))
+         (rec (res-i64 m "recorded_spans" 0))
+         (oom (res-i64 m "scope_oom_drops" 0))
+         (vt (count-w7b-valid trials 0))
+         (mib (f2 (f64/ (f64 (res-i64 m "rss_parked_kib" 0)) 1024.0))))
+    (if (fx= vt runs)
+      (cat mib " MiB / " (f2 (f64/ (f64 (car med)) (f64 n))) " ns")
+      (cat "INVALID (" (str vt) "/" (str runs) " valid, " mib " MiB, rec=" (str rec) "/" (str n) " oom=" (str oom) ")"))))
+
+;; Run W7 (Parked-Actor Memory & Park/Wake Latency: 7a=100k detached, 7b=10k open recording spans).
+(def- bench-w7 ((work str) (runs i64) (ts str) (c-srv str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
+  (print "[RUN] W7: Parked-Actor Memory & Park/Wake Latency (7a: 100k detached, 7b: 10k open spans)...")
+  (let* ((a7a (run-trials-i64 "alien-w7a" (pin-cmd ts c-srv (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=64" (cat work "/alien_w3_w7") "--" "w7a" "100000")) runs "wake_elapsed_ns" 0 nil))
+         (a7a-m (nth (/ runs 2) a7a))
+         (c7a-p (if has-cpp
+                  (let* ((ts7 (run-trials-i64 "cpp-w7a" (pin-cmd ts c-srv (list (cat work "/cpp_bench") "w7a" "100000")) runs "wake_elapsed_ns" 0 nil))
+                         (r (nth (/ runs 2) ts7)))
+                    (cons (cat (f2 (f64/ (f64 (res-i64 (cdr r) "rss_parked_kib" 0)) 1024.0)) " MiB / "
+                               (f2 (f64/ (f64 (car r)) 100000.0)) " ns")
+                          (w7a-row-json ts7 runs)))
+                  (cons "skipped" "\"skipped\"")))
+         (g7a-p (if has-go
+                  (let* ((ts7 (run-trials-i64 "go-w7a" (pin-cmd ts c-srv (list "env" "GOMAXPROCS=4" (cat work "/go_bench") "w7a" "100000")) runs "wake_elapsed_ns" 0 nil))
+                         (r (nth (/ runs 2) ts7)))
+                    (cons (cat (f2 (f64/ (f64 (res-i64 (cdr r) "rss_parked_kib" 0)) 1024.0)) " MiB / "
+                               (f2 (f64/ (f64 (car r)) 100000.0)) " ns")
+                          (w7a-row-json ts7 runs)))
+                  (cons "skipped" "\"skipped\"")))
+         (a7b (run-trials-i64 "alien-w7b" (pin-cmd ts c-srv (list "env" "ALIEN_ACR_WORKERS=4" (cat work "/alien_w3_w7") "--" "w7b" "10000")) runs "resume_elapsed_ns" 0 nil))
+         (c7b-p (if has-cpp
+                  (let ((ts7 (run-trials-i64 "cpp-w7b" (pin-cmd ts c-srv (list (cat work "/cpp_bench") "w7b" "10000")) runs "resume_elapsed_ns" 0 nil)))
+                    (cons (w7b-summary ts7 runs) (w7b-row-json ts7 runs)))
+                  (cons "skipped" "\"skipped\"")))
+         (g7b-p (if has-go
+                  (let ((ts7 (run-trials-i64 "go-w7b" (pin-cmd ts c-srv (list "env" "GOMAXPROCS=4" (cat work "/go_bench") "w7b" "10000")) runs "resume_elapsed_ns" 0 nil)))
+                    (cons (w7b-summary ts7 runs) (w7b-row-json ts7 runs)))
+                  (cons "skipped" "\"skipped\""))))
+    (print (cat "  W7a (100k) : Alien=" (f2 (f64/ (f64 (res-i64 (cdr a7a-m) "rss_parked_kib" 0)) 1024.0)) " MiB / "
+                (f2 (f64/ (f64 (car a7a-m)) 100000.0)) " ns/wake (oom=" (str (res-i64 (cdr a7a-m) "scope_oom_drops" 0))
+                ") | C++=" (car c7a-p) " | Go=" (car g7a-p)))
+    (print (cat "  W7b (10k)  : Alien=" (w7b-summary a7b runs) " | C++=" (car c7b-p) " | Go=" (car g7b-p)))
+    (cat "\"w7\":{\"w7a\":{\"alien\":" (w7a-row-json a7a runs)
+         ",\"cpp\":" (cdr c7a-p) ",\"go\":" (cdr g7a-p) "}"
+         ",\"w7b\":{\"alien\":" (w7b-row-json a7b runs)
+         ",\"cpp\":" (cdr c7b-p) ",\"go\":" (cdr g7b-p) "}}")))
+
+;; ---------------------------------------------------------------------------
+;; CLI Argument Parsing & Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Parse CLI arguments into CliCfg.
+(def- parse-cli ((args (list str)) (out-j str) (out-exp bool) (only (list str)) (runs i64)
+                  (cores str) (srv-c str) (cli-c str)) -> CliCfg
+  (if (null args)
+    (make-clicfg out-j out-exp only runs cores srv-c cli-c)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((and (equal a "--out-json") (pairp rest))
+         (parse-cli (cdr rest) (car rest) t only runs cores srv-c cli-c))
+        ((and (equal a "--only") (pairp rest))
+         (parse-cli (cdr rest) out-j out-exp (s/split-str (car rest) ",") runs cores srv-c cli-c))
+        ((and (equal a "--runs") (pairp rest))
+         (parse-cli (cdr rest) out-j out-exp only (int (car rest)) cores srv-c cli-c))
+        ((and (equal a "--cores") (pairp rest))
+         (parse-cli (cdr rest) out-j out-exp only runs (car rest) srv-c cli-c))
+        ((and (equal a "--srv-cores") (pairp rest))
+         (parse-cli (cdr rest) out-j out-exp only runs cores (car rest) cli-c))
+        ((and (equal a "--cli-cores") (pairp rest))
+         (parse-cli (cdr rest) out-j out-exp only runs cores srv-c (car rest)))
+        (t
+         (parse-cli rest out-j out-exp only runs cores srv-c cli-c))))))
+
+;; Join non-empty JSON field strings with commas.
+(def- join-json-fields ((xs (list str)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((cur (car xs)))
+      (if (fx= (len cur) 0)
+        (join-json-fields (cdr xs) acc)
+        (join-json-fields (cdr xs) (if (fx= (len acc) 0) cur (cat acc "," cur)))))))
+
+;; Read first line of a version command output, or "unavailable" when absent.
+(def- tool-version ((cmd (list str))) -> str !exec
+  (let ((r (run-cmd cmd)))
+    (if (fx= (nth 0 r) 0)
+      (let ((ls (s/split-lines (nth 1 r))))
+        (if (pairp ls) (trim-end (car ls)) "unknown"))
+      "unavailable")))
+
+;; Entry point orchestrating preflight checks, isolated temp dir (always cleaned up), compilation, 7 workloads, and JSON.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cfg (parse-cli (cli-args) "bench/otel/results.json" nil nil 5 "" "" ""))
+         (out-json (clicfg-out-json cfg))
+         (out-exp (clicfg-out-explicit cfg))
+         (only-set (clicfg-only cfg))
+         (runs (if (fx> (clicfg-runs cfg) 0) (clicfg-runs cfg) 5))
+         (cores-ovr (clicfg-cores cfg))
+         (srv-ovr (clicfg-srv-cores cfg))
+         (cli-ovr (clicfg-cli-cores cfg))
+         (gpp-bin (which-prog "g++"))
+         (go-bin (which-prog "go"))
+         (rs-bin (which-prog "rustc"))
+         (perf-bin (which-prog "perf"))
+         (ts-bin (which-prog "taskset"))
+         (strip-bin (which-prog "strip"))
+         (has-cpp (fx> (len gpp-bin) 0))
+         (has-go (fx> (len go-bin) 0))
+         (has-rs (fx> (len rs-bin) 0))
+         (auto-c (auto-pick-cores))
+         (split-c (if (fx> (len cores-ovr) 0) (split-core-range cores-ovr) auto-c))
+         (srv-cores (if (fx> (len srv-ovr) 0) srv-ovr (car split-c)))
+         (cli-cores (if (fx> (len cli-ovr) 0) cli-ovr (cdr split-c)))
+         (all-cores (if (fx> (len cores-ovr) 0) cores-ovr (cat srv-cores "," cli-cores)))
+         (single-core (let ((parts (s/split-str srv-cores "-"))) (if (pairp parts) (car parts) srv-cores)))
+         (work (trim-end (must-cmd "mktemp-work" (list "mktemp" "-d" "/tmp/alien_otel_bench.XXXXXX"))))
+         (cpp-ver (if has-cpp (tool-version (list "g++" "--version")) "skipped"))
+         (go-ver (if has-go (tool-version (list "go" "version")) "skipped"))
+         (rs-ver (if has-rs (tool-version (list "rustc" "--version")) "skipped"))
+         (tr (xa-try
+               (lambda () -> i64
+                 (print (cat "[INFO] Alien OTel 7-Workload Benchmark Suite (runs=" (str runs)
+                             ", single_core=" single-core ", srv_cores=" srv-cores ", cli_cores=" cli-cores ", work=" work ")"))
+                 (build-all-bins work has-cpp has-go has-rs)
+                 (let* ((j1 (if (want-wl only-set "W1") (bench-w1 work runs ts-bin single-core perf-bin strip-bin has-cpp has-go has-rs) ""))
+                        (j2 (if (want-wl only-set "W2") (bench-w2 work runs ts-bin single-core has-cpp has-go) ""))
+                        (j3 (if (want-wl only-set "W3") (bench-w3 work runs ts-bin single-core all-cores has-cpp has-go) ""))
+                        (j4 (if (want-wl only-set "W4") (bench-w4 work runs ts-bin single-core has-cpp has-go) ""))
+                        (j5 (if (want-wl only-set "W5") (bench-w5 work runs ts-bin single-core has-cpp has-go) ""))
+                        (j6 (if (want-wl only-set "W6") (bench-w6 work runs ts-bin srv-cores cli-cores has-cpp has-go) ""))
+                        (j7 (if (want-wl only-set "W7") (bench-w7 work runs ts-bin srv-cores has-cpp has-go) ""))
+                        (meta (cat "\"meta\":{"
+                                   "\"runs\":" (str runs) ","
+                                   "\"single_core\":" (json-str single-core) ","
+                                   "\"srv_cores\":" (json-str srv-cores) ","
+                                   "\"cli_cores\":" (json-str cli-cores) ","
+                                   "\"cpp_version\":" (json-str cpp-ver) ","
+                                   "\"go_version\":" (json-str go-ver) ","
+                                   "\"rust_status\":" (json-str (if has-rs rs-ver "SKIP: rustc not found")) "}"))
+                        (body (join-json-fields (list meta j1 j2 j3 j4 j5 j6 j7) ""))
+                        (doc (cat "{" body "}\n")))
+                   (if (and (pairp only-set) (not out-exp))
+                     (print "[INFO] --only specified without --out-json: skipping write to bench/otel/results.json")
+                     (progn
+                       (write-file out-json doc)
+                       (print (cat "[DONE] Wrote benchmark results to " out-json))))
+                   0)))))
+    (run-cmd (list "rm" "-rf" work))
+    (if (at tr 0)
+      0
+      (error (str (at tr 1))))))

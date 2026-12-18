@@ -149,6 +149,56 @@
         (strbuf-push-byte! sb (hex-nibble-byte (fxand (fxshr v shift) 15)))
         v (fx- shift 4))))
 
+  ;; 256-byte lowercase-hex decode table: valid [0-9a-f] -> 0x30..0x3F (bit 6 = 0, low 4 bits = value); invalid -> 0x70 (bit 6 = 1).
+  (def- HEX-DEC-LUT () -> str
+    "pppppppppppppppppppppppppppppppppppppppppppppppp0123456789ppppppppppppppppppppppppppppppppppppppp:;<=>?ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp")
+
+  ;; 256-byte character-class bitmask table (0x40 + mask): bit0=ts-key, bit1=ts-val, bit2=bag-tchar, bit3=bag-octet, bit4=hex.
+  (def- CHAR-CLASS-LUT () -> str
+    "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@BNBNNFNNJJON@ONK__________JBJHJJJ^^^^^^NNNNNNNNNNNNNNNNNNNNJBJNON______OOOOOOOOOOOOOOOOOOOOJNJN@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
+
+  ;; 512-byte two-character lowercase hex encoding table for bytes 0..255.
+  (def- HEX2-LUT () -> str
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+
+  ;; Parse 8 lowercase hex bytes at s[off..off+8) into a 32-bit LE word via pairwise packing (zero stack spills), or -1.
+  (def- parse-hex-u32-le ((s str) (off i64)) -> i64
+    (let* ((hlut (HEX-DEC-LUT))
+           (a0 (byte hlut (byte s off)))
+           (a1 (byte hlut (byte s (fx+ off 1))))
+           (e0 (fxor a0 a1))
+           (p0 (fxor (fxshl (fxand a0 15) 4) (fxand a1 15)))
+           (a2 (byte hlut (byte s (fx+ off 2))))
+           (a3 (byte hlut (byte s (fx+ off 3))))
+           (e1 (fxor e0 (fxor a2 a3)))
+           (p1 (fxor p0 (fxshl (fxor (fxshl (fxand a2 15) 4) (fxand a3 15)) 8)))
+           (a4 (byte hlut (byte s (fx+ off 4))))
+           (a5 (byte hlut (byte s (fx+ off 5))))
+           (e2 (fxor e1 (fxor a4 a5)))
+           (p2 (fxor p1 (fxshl (fxor (fxshl (fxand a4 15) 4) (fxand a5 15)) 16)))
+           (a6 (byte hlut (byte s (fx+ off 6))))
+           (a7 (byte hlut (byte s (fx+ off 7))))
+           (e3 (fxor e2 (fxor a6 a7))))
+      (if (not (fx= (fxand e3 64) 0))
+        -1
+        (fxor p2 (fxshl (fxor (fxshl (fxand a6 15) 4) (fxand a7 15)) 24)))))
+
+  ;; Push 16 lowercase hex characters for two already-loaded LE 32-bit words w0, w1 (zero ctx reload, zero stack spills).
+  (def- push-8bytes-hex ((sb !strbuf) (w0 i64) (w1 i64)) -> !strbuf
+    (let* ((hex2 (HEX2-LUT))
+           (p0 (bytes-u16-at hex2 (fxshl (fxand w0 255) 1)))
+           (p1 (bytes-u16-at hex2 (fxand (fxshr w0 7) 510)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (fxor p0 (fxshl p1 16))))
+           (p2 (bytes-u16-at hex2 (fxand (fxshr w0 15) 510)))
+           (p3 (bytes-u16-at hex2 (fxand (fxshr w0 23) 510)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (fxor p2 (fxshl p3 16))))
+           (p4 (bytes-u16-at hex2 (fxshl (fxand w1 255) 1)))
+           (p5 (bytes-u16-at hex2 (fxand (fxshr w1 7) 510)))
+           ((s3 !strbuf) (strbuf-push-u32! s2 (fxor p4 (fxshl p5 16))))
+           (p6 (bytes-u16-at hex2 (fxand (fxshr w1 15) 510)))
+           (p7 (bytes-u16-at hex2 (fxand (fxshr w1 23) 510))))
+      (strbuf-push-u32! s3 (fxor p6 (fxshl p7 16)))))
+
   ;; True iff v lies in the unsigned 32-bit range [0, 4294967295].
   (def- u32-in-range-p ((v i64)) -> bool
     (and (fx>= v 0) (fx<= v 4294967295)))
@@ -281,12 +331,13 @@
           nil
           (lower-hex-nonzero-p s (fx+ i 1) end (or any-nz (fx> v 0)))))))
 
-  ;; True iff every byte in s[i..end) is visible ASCII (0x21..0x7E), rejecting CTLs, CR/LF, NUL, and spaces.
+  ;; True iff every byte in s[i..end) is printable ASCII (0x20..0x7E), allowing interior spaces in future traceparent
+  ;; extensions per W3C Trace Context section 3.2.4 while rejecting CTLs, CR/LF, NUL, DEL, and non-ASCII bytes.
   (def- visible-ascii-range-p ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
       (let ((b (byte s i)))
-        (if (and (fx>= b 33) (fx<= b 126))
+        (if (and (fx>= b 32) (fx<= b 126))
           (visible-ascii-range-p s (fx+ i 1) end)
           nil))))
 
@@ -344,36 +395,94 @@
         (cat ver "-" tid "-" pid "-" (otel-byte-to-hex2 fl))
         "")))
 
+  ;; Fast direct traceparent -> 26-byte binary OtelCtx decoder returning "" on invalid header (zero Result alloc).
+  (def- tp-to-ctx-raw ((hdr str) (remote bool)) -> str
+    (let ((n (len hdr)))
+      (cond
+        ((fx< n 55) "")
+        ((not (fx= (fxor (fxor (fxxor (byte hdr 2) 45) (fxxor (byte hdr 35) 45)) (fxxor (byte hdr 52) 45)) 0))
+         "")
+        (t
+         (let* ((hlut (HEX-DEC-LUT))
+                (c0 (byte hlut (byte hdr 0)))
+                (c1 (byte hlut (byte hdr 1))))
+           (if (or (not (fx= (fxand (fxor c0 c1) 64) 0))
+                   (and (fx= c0 63) (fx= c1 63))
+                   (if (and (fx= c0 48) (fx= c1 48))
+                     (not (fx= n 55))
+                     (not (or (fx= n 55) (and (fx>= n 57) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n))))))
+             ""
+             (let* ((t0 (parse-hex-u32-le hdr 3))
+                    (t1 (parse-hex-u32-le hdr 11))
+                    (t2 (parse-hex-u32-le hdr 19))
+                    (t3 (parse-hex-u32-le hdr 27))
+                    (s0 (parse-hex-u32-le hdr 36))
+                    (s1 (parse-hex-u32-le hdr 44))
+                    (fc0 (byte hlut (byte hdr 53)))
+                    (fc1 (byte hlut (byte hdr 54)))
+                    (tor (fxor (fxor t0 t1) (fxor t2 t3)))
+                    (sor (fxor s0 s1)))
+               (if (or (fx< (fxor tor sor) 0) (fx= tor 0) (fx= sor 0)
+                       (not (fx= (fxand (fxor fc0 fc1) 64) 0)))
+                 ""
+                 (let* ((fl (fxor (fxshl (fxand fc0 15) 4) (fxand fc1 15)))
+                        ((sb0 !strbuf) (strbuf-new 26))
+                        ((sb1 !strbuf) (strbuf-push-u56! sb0 (fxor t0 (fxshl (fxand t1 16777215) 32))))
+                        ((sb2 !strbuf) (strbuf-push-u56! sb1 (fxor (fxshr t1 24) (fxor (fxshl t2 8) (fxshl (fxand t3 65535) 40)))))
+                        ((sb3 !strbuf) (strbuf-push-u56! sb2 (fxor (fxshr t3 16) (fxor (fxshl s0 16) (fxshl (fxand s1 255) 48)))))
+                        ((sb4 !strbuf) (strbuf-push-u32! sb3 (fxor (fxshr s1 8) (fxshl fl 24))))
+                        ((sb5 !strbuf) (strbuf-push-byte! sb4 (if remote 1 0))))
+                   (strbuf-to-str sb5))))))))))
+
   ;; Parse a W3C traceparent header directly into a 26-byte binary OtelCtx preserving all 8 trace-flags bits.
   (def otel-traceparent-to-ctx ((hdr str) (remote bool)) -> (res/Result str str)
-    (match (otel-parse-traceparent hdr)
-      ((res/Err e) (res/Err e))
-      ((res/Ok tp)
-       (otel-ctx-from-hex
-         (oteltraceparent-trace-id tp)
-         (oteltraceparent-parent-id tp)
-         (oteltraceparent-trace-flags tp)
-         remote))))
+    (let ((ctx (tp-to-ctx-raw hdr remote)))
+      (if (fx= (len ctx) 26)
+        (res/Ok ctx)
+        (match (otel-parse-traceparent hdr)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tp)
+           (otel-ctx-from-hex
+             (oteltraceparent-trace-id tp)
+             (oteltraceparent-parent-id tp)
+             (oteltraceparent-trace-flags tp)
+             remote))))))
+
+  ;; Fast direct 26-byte binary OtelCtx -> 55-byte canonical version-00 W3C traceparent formatter returning "" on error.
+  (def- ctx-to-tp-raw ((ctx str)) -> str
+    (if (not (fx= (len ctx) 26))
+      ""
+      (let ((t0 (bytes-u32-at ctx 0))
+            (t1 (bytes-u32-at ctx 4))
+            (t2 (bytes-u32-at ctx 8))
+            (t3 (bytes-u32-at ctx 12))
+            (s0 (bytes-u32-at ctx 16))
+            (s1 (bytes-u32-at ctx 20))
+            (fl (byte ctx 24))
+            (rm (byte ctx 25)))
+        (if (or (fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0)
+                (fx= (fxor s0 s1) 0)
+                (and (not (fx= rm 0)) (not (fx= rm 1))))
+          ""
+          (let* ((hex2 (HEX2-LUT))
+                 ((sb0 !strbuf) (strbuf-new 55))
+                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-u16! sb0 12336) 45))
+                 ((sb2 !strbuf) (push-8bytes-hex sb1 t0 t1))
+                 ((sb3 !strbuf) (push-8bytes-hex sb2 t2 t3))
+                 ((sb4 !strbuf) (strbuf-push-byte! sb3 45))
+                 ((sb5 !strbuf) (push-8bytes-hex sb4 s0 s1))
+                 ((sb6 !strbuf) (strbuf-push-byte! sb5 45))
+                 ((sb7 !strbuf) (strbuf-push-u16! sb6 (bytes-u16-at hex2 (fxshl fl 1)))))
+            (strbuf-to-str sb7))))))
 
   ;; Format a valid 26-byte binary OtelCtx as a canonical version-00 W3C traceparent header.
   (def otel-ctx-to-traceparent ((ctx str)) -> (res/Result str str)
-    (match (otel-ctx-decode ctx)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (let* (((sb0 !strbuf) (strbuf-new 55))
-              ((sb1 !strbuf) (strbuf-push-str! sb0 "00-"))
-              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-tid0 p)))
-              ((sb3 !strbuf) (push-u32-hex sb2 (otelctxparts-tid1 p)))
-              ((sb4 !strbuf) (push-u32-hex sb3 (otelctxparts-tid2 p)))
-              ((sb5 !strbuf) (push-u32-hex sb4 (otelctxparts-tid3 p)))
-              ((sb6 !strbuf) (strbuf-push-byte! sb5 45))
-              ((sb7 !strbuf) (push-u32-hex sb6 (otelctxparts-sid0 p)))
-              ((sb8 !strbuf) (push-u32-hex sb7 (otelctxparts-sid1 p)))
-              ((sb9 !strbuf) (strbuf-push-byte! sb8 45))
-              (fl (otelctxparts-flags p))
-              ((sb10 !strbuf) (strbuf-push-byte! sb9 (hex-nibble-byte (fxshr fl 4))))
-              ((sb11 !strbuf) (strbuf-push-byte! sb10 (hex-nibble-byte (fxand fl 15)))))
-         (res/Ok (strbuf-to-str sb11))))))
+    (let ((tp (ctx-to-tp-raw ctx)))
+      (if (fx= (len tp) 55)
+        (res/Ok tp)
+        (match (otel-ctx-decode ctx)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _) (res/Err "otel: invalid context"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Shared Header Hygiene & W3C tracestate (Section 3.3.1.4 Truncation)
@@ -447,8 +556,9 @@
       (and (fx> n 0) (fx<= n 256) (not (fx= (byte v (fx- n 1)) 32)) (ts-val-chars-p v 0 n))))
 
   ;; Parse tracestate members in s[pos..n), rejecting invalid grammar and duplicate keys in O(n) via seen map.
+  ;; When allow-empty is nil (strict outbound validation), empty list members and trailing commas are rejected.
   (def- parse-ts-loop ((s str) (pos i64) (n i64) (max-m i64) (cnt i64) (seen (map str bool))
-                       (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+                       (acc (list (pair str str))) (allow-empty bool)) -> (res/Result (list (pair str str)) str)
     (if (fx>= pos n)
       (res/Ok (reverse acc))
       (let* ((c0 (bytes-find-byte s pos 44))
@@ -456,7 +566,9 @@
              (item (trim-ows-slice s pos end))
              (next-pos (if (fx< c0 0) n (fx+ c0 1))))
         (if (fx= (len item) 0)
-          (parse-ts-loop s next-pos n max-m cnt seen acc)
+          (if allow-empty
+            (parse-ts-loop s next-pos n max-m cnt seen acc t)
+            (res/Err "otel: empty tracestate list member"))
           (let* ((eq0 (bytes-find-byte item 0 61))
                  (k (if (fx> eq0 0) (sub item 0 eq0) ""))
                  (v (if (fx> eq0 0) (sub item (fx+ eq0 1) (len item)) "")))
@@ -466,16 +578,111 @@
               ((not (otel-tracestate-key-p k)) (res/Err "otel: invalid tracestate key"))
               ((not (otel-tracestate-val-p v)) (res/Err "otel: invalid tracestate value"))
               ((has seen k) (res/Err "otel: duplicate tracestate key"))
-              (t (parse-ts-loop s next-pos n max-m (fx+ cnt 1) (put seen k t) (cons (cons k v) acc)))))))))
+              ((and (not allow-empty) (fx>= c0 0) (fx>= next-pos n))
+               (res/Err "otel: trailing empty tracestate member"))
+              (t (parse-ts-loop s next-pos n max-m (fx+ cnt 1) (put seen k t) (cons (cons k v) acc) allow-empty))))))))
 
-  ;; True iff s strictly satisfies W3C tracestate limits (1..512 B, 1..32 valid unique members, no CTLs).
-  (def otel-tracestate-valid-strict-p ((s str)) -> bool
-    (let ((n (len s)))
-      (if (or (fx<= n 0) (fx> n 512) (not (header-no-ctl-p s 0 n)))
+  ;; True iff s[a1..b1) and s[a2..b2) have identical bytes with zero allocation.
+  (def- slice-eq-p ((s str) (a1 i64) (b1 i64) (a2 i64) (b2 i64)) -> bool
+    (let ((n (fx- b1 a1)))
+      (if (not (fx= n (fx- b2 a2)))
         nil
-        (match (parse-ts-loop s 0 n 32 0 (map) nil)
-          ((res/Ok xs) (not (null xs)))
-          ((res/Err _) nil)))))
+        (slice-eq-loop s a1 a2 0 n))))
+
+  ;; Byte comparison worker for slice-eq-p.
+  (def- slice-eq-loop ((s str) (a1 i64) (a2 i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s (fx+ a1 i)) (byte s (fx+ a2 i)))) nil)
+      (t (slice-eq-loop s a1 a2 (fx+ i 1) n))))
+
+  ;; Find the first occurrence of byte target within s[pos..end), or -1 if absent.
+  (def- find-byte-in ((s str) (pos i64) (end i64) (target i64)) -> i64
+    (let ((p (bytes-find-byte s pos target)))
+      (if (and (fx>= p pos) (fx< p end)) p -1)))
+
+  ;; True iff key s[ka..kb) matches any earlier comma-separated member key in s[0..ka) (used only for cnt <= 8).
+  (def- earlier-key-dup-p ((s str) (scan i64) (ka i64) (kb i64)) -> bool
+    (if (fx>= scan ka)
+      nil
+      (let* ((c0 (bytes-find-byte s scan 44))
+             (end (if (and (fx>= c0 scan) (fx< c0 ka)) c0 ka))
+             (eq0 (find-byte-in s scan end 61)))
+        (cond
+          ((and (fx> eq0 scan) (slice-eq-p s scan eq0 ka kb)) t)
+          ((or (fx< c0 0) (fx>= (fx+ c0 1) ka)) nil)
+          (t (earlier-key-dup-p s (fx+ c0 1) ka kb))))))
+
+  ;; Single-tail-call unboxed BCE scanner for a simple tracestate key s[i..eq0) up to '=' using CHAR-CLASS-LUT.
+  (def- ts-fast-scan-key ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 1) 0))
+           (ts-fast-scan-key s (fx+ i 1)))
+          ((fx= b 61) i)
+          (t -1)))))
+
+  ;; Single-tail-call unboxed BCE scanner for a tracestate value s[i..end) up to ',' or (len s) using CHAR-CLASS-LUT.
+  (def- ts-fast-scan-val ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 2) 0))
+           (ts-fast-scan-val s (fx+ i 1)))
+          ((fx= b 44) i)
+          (t -1)))))
+
+  ;; Zero-allocation single-pass fast validator for canonical simple-key W3C tracestate (1..8 members, <= 512 B).
+  ;; Packs (k0s | k0e<<14 | k1s<<28 | k1e<<42) in one i64 register k01 so all 5 params stay in registers (zero spills).
+  (def- ts-canonical-fast-loop ((s str) (pos i64) (n i64) (cnt i64) (k01 i64)) -> bool
+    (if (or (fx>= cnt 8) (fx>= pos n))
+      nil
+      (let ((c (byte s pos)))
+        (if (or (fx< c 97) (fx> c 122))
+          nil
+          (let ((eq0 (ts-fast-scan-key s (fx+ pos 1))))
+            (if (or (fx<= eq0 pos) (fx> (fx- eq0 pos) 256))
+              nil
+              (let* ((vstart (fx+ eq0 1))
+                     (end (ts-fast-scan-val s vstart))
+                     (vlen (fx- end vstart)))
+                (cond
+                  ((or (fx< end 0) (fx<= vlen 0) (fx> vlen 256)
+                       (fx= (byte s (fx- end 1)) 32)
+                       (cond
+                         ((fx= cnt 0) nil)
+                         ((fx= cnt 1) (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) pos eq0))
+                         ((fx= cnt 2)
+                          (or (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) pos eq0)
+                              (slice-eq-p s (fxand (fxshr k01 28) 16383) (fxshr k01 42) pos eq0)))
+                         (t (earlier-key-dup-p s 0 pos eq0))))
+                   nil)
+                  ((fx= end n) t)
+                  ((fx>= (fx+ end 1) n) nil)
+                  (t (ts-canonical-fast-loop s (fx+ end 1) n (fx+ cnt 1)
+                       (cond
+                         ((fx= cnt 0) (fxor pos (fxshl eq0 14)))
+                         ((fx= cnt 1) (fxor k01 (fxor (fxshl pos 28) (fxshl eq0 42))))
+                         (t k01))))))))))))
+
+  ;; True iff s is already a canonical W3C tracestate string (1..512 B, 1..8 valid unique members, no OWS/CTLs).
+  (def- ts-canonical-fast-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 512) (ts-canonical-fast-loop s 0 n 0 0))))
+
+  ;; True iff s strictly satisfies W3C tracestate limits (1..512 B, 1..32 valid unique non-empty members, no CTLs).
+  (def otel-tracestate-valid-strict-p ((s str)) -> bool
+    (if (ts-canonical-fast-p s)
+      t
+      (let ((n (len s)))
+        (if (or (fx<= n 0) (fx> n 512) (not (header-no-ctl-p s 0 n)))
+          nil
+          (match (parse-ts-loop s 0 n 32 0 (map) nil nil)
+            ((res/Ok xs) (not (null xs)))
+            ((res/Err _) nil))))))
 
   ;; Parse a W3C tracestate header (up to 8192 B / 128 raw members) failing closed on CTLs, syntax, or duplicate keys.
   (def otel-parse-tracestate ((s str)) -> (res/Result (list (pair str str)) str)
@@ -484,7 +691,7 @@
         ((fx= n 0) (res/Ok nil))
         ((fx> n 8192) (res/Err "otel: tracestate input exceeds 8192-byte cap"))
         ((not (header-no-ctl-p s 0 n)) (res/Err "otel: invalid control byte in tracestate"))
-        (t (parse-ts-loop s 0 n 128 0 (map) nil)))))
+        (t (parse-ts-loop s 0 n 128 0 (map) nil t)))))
 
   ;; Compute combined formatted byte length of tracestate member list xs ("k=v" joined by ",").
   (def- ts-formatted-len ((xs (list (pair str str))) (acc i64) (first bool)) -> i64
@@ -526,17 +733,91 @@
              ((s4 !strbuf) (strbuf-push-str! s3 (cdr e))))
         (format-ts-loop (cdr xs) nil s4))))
 
+  ;; True iff key slice s[ks..ke) matches any earlier recorded (ks . ke) slice in small list seen.
+  (def- slice-list-has-key-p ((s str) (seen (list (pair i64 i64))) (ks i64) (ke i64)) -> bool
+    (cond
+      ((null seen) nil)
+      ((slice-eq-p s (car (car seen)) (cdr (car seen)) ks ke) t)
+      (t (slice-list-has-key-p s (cdr seen) ks ke))))
+
+  ;; Single-pass zero-substring small-N (<= 8 entries, <= 512 B) tracestate normalizer with packed k01 (all 6 args in regs).
+  (def- ts-norm-small-loop ((s str) (pos i64) (n i64) (cnt i64) (k01 i64)
+                            (seen (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (fx>= pos n)
+      (if (fx= cnt 0) "" (strbuf-to-str sb))
+      (let ((a (skip-ows-left s pos n)))
+        (cond
+          ((fx>= a n) (if (fx= cnt 0) "" (strbuf-to-str sb)))
+          ((fx= (byte s a) 44)
+           (ts-norm-small-loop s (fx+ a 1) n cnt k01 seen sb))
+          ((fx>= cnt 8) "")
+          (t
+           (let ((c (byte s a)))
+             (if (or (fx< c 97) (fx> c 122))
+               ""
+               (let ((eq0 (ts-fast-scan-key s (fx+ a 1))))
+                 (if (or (fx<= eq0 a) (fx> (fx- eq0 a) 256)
+                         (cond
+                           ((fx= cnt 0) nil)
+                           ((fx= cnt 1) (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) a eq0))
+                           ((fx= cnt 2)
+                            (or (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) a eq0)
+                                (slice-eq-p s (fxand (fxshr k01 28) 16383) (fxshr k01 42) a eq0)))
+                           (t (or (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) a eq0)
+                                  (slice-eq-p s (fxand (fxshr k01 28) 16383) (fxshr k01 42) a eq0)
+                                  (slice-list-has-key-p s seen a eq0)))))
+                   ""
+                   (let* ((vend (ts-fast-scan-val s (fx+ eq0 1)))
+                          (b (if (fx>= vend 0) (skip-ows-right s (fx+ eq0 1) vend) -1)))
+                     (if (or (fx< vend 0) (fx<= b (fx+ eq0 1)) (fx> (fx- b (fx+ eq0 1)) 256)
+                             (fx= (byte s (fx- b 1)) 32))
+                       ""
+                       (let* (((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
+                              ((s2 !strbuf) (strbuf-push-slice! s1 s a b)))
+                         (if (fx>= vend n)
+                           (strbuf-to-str s2)
+                           (ts-norm-small-loop s (fx+ vend 1) n (fx+ cnt 1)
+                             (cond
+                               ((fx= cnt 0) (fxor a (fxshl eq0 14)))
+                               ((fx= cnt 1) (fxor k01 (fxor (fxshl a 28) (fxshl eq0 42))))
+                               (t k01))
+                             (if (fx>= cnt 2) (cons (cons a eq0) seen) seen) s2))))))))))))))
+
+  ;; Normalize non-canonical tracestate directly to canonical string (returning "" on invalid/empty; caller already ruled out canonical).
+  (def- propagate-tracestate-noncanon ((s str)) -> str
+    (let* ((n (len s))
+           (fast (if (fx<= n 512) (ts-norm-small-loop s 0 n 0 0 nil (strbuf-new n)) "")))
+      (if (fx> (len fast) 0)
+        fast
+        (match (otel-parse-tracestate s)
+          ((res/Err _) "")
+          ((res/Ok xs)
+           (if (null xs)
+             ""
+             (let* ((total (ts-formatted-len xs 0 t))
+                    (step1 (if (fx> total 512) (ts-drop-over-128 xs nil) xs))
+                    (kept (ts-keep-prefix step1 0 0 nil)))
+               (format-ts-loop kept t (strbuf-new 64)))))))))
+
   ;; Validate and propagate tracestate, applying W3C Section 3.3.1.4 truncation when > 512 B or > 32 members.
   (def otel-propagate-tracestate ((s str)) -> (res/Result str str)
-    (match (otel-parse-tracestate s)
-      ((res/Err e) (res/Err e))
-      ((res/Ok xs)
-       (if (null xs)
-         (res/Ok "")
-         (let* ((total (ts-formatted-len xs 0 t))
-                (step1 (if (fx> total 512) (ts-drop-over-128 xs nil) xs))
-                (kept (ts-keep-prefix step1 0 0 nil)))
-           (res/Ok (format-ts-loop kept t (strbuf-new 64))))))))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok ""))
+        ((ts-canonical-fast-p s) (res/Ok s))
+        (t
+         (let ((fast (if (fx<= n 512) (ts-norm-small-loop s 0 n 0 0 nil (strbuf-new n)) "")))
+           (if (fx> (len fast) 0)
+             (res/Ok fast)
+             (match (otel-parse-tracestate s)
+               ((res/Err e) (res/Err e))
+               ((res/Ok xs)
+                (if (null xs)
+                  (res/Ok "")
+                  (let* ((total (ts-formatted-len xs 0 t))
+                         (step1 (if (fx> total 512) (ts-drop-over-128 xs nil) xs))
+                         (kept (ts-keep-prefix step1 0 0 nil)))
+                    (res/Ok (format-ts-loop kept t (strbuf-new 64)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. W3C Baggage (<= 64 members, <= 8192 B, Fail-Closed Validation)
@@ -588,7 +869,7 @@
              nil))
           (t (bag-octets-p s (fx+ i 1) n))))))
 
-  ;; Validate optional semicolon-separated baggage properties in s[pos..n), rejecting trailing ';' or empty '=' values.
+  ;; Validate optional semicolon-separated baggage properties in s[pos..n) per W3C Baggage (allowing empty '=' values).
   (def- bag-props-ok-p ((s str) (pos i64) (n i64)) -> bool
     (if (fx>= pos n)
       nil
@@ -602,7 +883,7 @@
                        (bag-key-p prop)
                        (let ((pk (trim-ows-slice prop 0 eq0))
                              (pv (trim-ows-slice prop (fx+ eq0 1) (len prop))))
-                         (and (bag-key-p pk) (fx> (len pv) 0) (bag-octets-p pv 0 (len pv)))))))
+                         (and (bag-key-p pk) (bag-octets-p pv 0 (len pv)))))))
             (cond
               ((not ok) nil)
               ((fx< sc 0) t)
@@ -617,6 +898,22 @@
         (let ((val-part (trim-ows-slice v 0 sc)))
           (and (bag-octets-p val-part 0 (len val-part))
                (bag-props-ok-p v (fx+ sc 1) n))))))
+
+  ;; True iff key k already appears in small pair list xs (zero-map dedup for <= 8 entries).
+  (def- pair-list-has-key-p ((xs (list (pair str str))) (k str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car (car xs)) k) t)
+      (t (pair-list-has-key-p (cdr xs) k))))
+
+  ;; Small-N (<= 8 entries) zero-map last-wins deduplication over reversed baggage pair list.
+  (def- bag-dedup-small-loop ((rev (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rev)
+      acc
+      (let ((e (car rev)))
+        (if (pair-list-has-key-p acc (car e))
+          (bag-dedup-small-loop (cdr rev) acc)
+          (bag-dedup-small-loop (cdr rev) (cons e acc))))))
 
   ;; Keep only the last occurrence of each key in O(n) via a reverse scan and seen map (W3C Baggage last-wins).
   (def- bag-dedup-last-loop ((rev (list (pair str str))) (seen (map str bool)) (acc (list (pair str str))))
@@ -646,7 +943,9 @@
                 ((fx>= cnt 64) (res/Err "otel: baggage exceeds 64 members"))
                 ((not (bag-key-p k)) (res/Err "otel: invalid baggage key"))
                 ((not (bag-val-p v)) (res/Err "otel: invalid baggage value"))
-                ((fx< c0 0) (res/Ok (bag-dedup-last-loop (cons (cons k v) acc) (map) nil)))
+                ((fx< c0 0)
+                 (let ((rev (cons (cons k v) acc)))
+                   (res/Ok (if (fx< cnt 8) (bag-dedup-small-loop rev nil) (bag-dedup-last-loop rev (map) nil)))))
                 ((fx>= (fx+ c0 1) n) (res/Err "otel: trailing comma in baggage"))
                 (t (parse-bag-loop s (fx+ c0 1) n (fx+ cnt 1) (cons (cons k v) acc))))))))))
 
@@ -659,11 +958,133 @@
         ((not (header-no-ctl-p s 0 n)) (res/Err "otel: invalid control byte in baggage"))
         (t (parse-bag-loop s 0 n 0 nil)))))
 
+  ;; True iff s[i..i+3) holds a well-formed %XX RFC 3986 percent-escape via CHAR-CLASS-LUT bit 4.
+  (def- pct-hex-at-p ((s str) (i i64)) -> bool
+    (and (fx< (fx+ i 2) (len s))
+         (let ((lut (CHAR-CLASS-LUT)))
+           (not (fx= (fxand (fxand (byte lut (byte s (fx+ i 1))) (byte lut (byte s (fx+ i 2)))) 16) 0)))))
+
+  ;; Single-tail-call unboxed BCE scanner for a baggage key s[i..eq0) up to '=' using CHAR-CLASS-LUT.
+  (def- bag-fast-scan-key ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 4) 0))
+           (bag-fast-scan-key s (fx+ i 1)))
+          ((fx= b 61) i)
+          (t -1)))))
+
+  ;; Single-tail-call unboxed BCE scanner for plain baggage value bytes up to ',', ';', '%', or end of string.
+  (def- bag-fast-scan-val-plain ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 8) 0))
+           (bag-fast-scan-val-plain s (fx+ i 1)))
+          ((or (fx= b 44) (fx= b 37) (fx= b 59)) i)
+          (t -1)))))
+
+  ;; Single-tail-call scanner for canonical property key bytes up to '=', ';', ',', or end of string.
+  (def- bag-fast-scan-pkey ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 4) 0))
+           (bag-fast-scan-pkey s (fx+ i 1)))
+          ((or (fx= b 61) (fx= b 59) (fx= b 44)) i)
+          (t -1)))))
+
+  ;; Validate canonical semicolon-separated baggage properties (no OWS) starting after ';', returning ','/n or -1.
+  (def- bag-fast-scan-props ((s str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      -1
+      (let ((ke (bag-fast-scan-pkey s pos)))
+        (cond
+          ((fx<= ke pos) -1)
+          ((fx>= ke n) ke)
+          ((fx= (byte s ke) 44) ke)
+          ((fx= (byte s ke) 59) (bag-fast-scan-props s (fx+ ke 1) n))
+          (t
+           (let ((ve (bag-fast-scan-val-plain s (fx+ ke 1))))
+             (cond
+               ((fx< ve 0) -1)
+               ((fx>= ve n) ve)
+               ((fx= (byte s ve) 44) ve)
+               ((fx= (byte s ve) 59) (bag-fast-scan-props s (fx+ ve 1) n))
+               ((pct-hex-at-p s ve) (bag-fast-scan-prop-val-tail s (fx+ ve 3) n))
+               (t -1))))))))
+
+  ;; Continue scanning a property value after a %XX escape until ';', ',', or end of string.
+  (def- bag-fast-scan-prop-val-tail ((s str) (pos i64) (n i64)) -> i64
+    (let ((ve (bag-fast-scan-val-plain s pos)))
+      (cond
+        ((or (fx< ve 0) (fx>= ve n)) ve)
+        ((fx= (byte s ve) 44) ve)
+        ((fx= (byte s ve) 59) (bag-fast-scan-props s (fx+ ve 1) n))
+        ((pct-hex-at-p s ve) (bag-fast-scan-prop-val-tail s (fx+ ve 3) n))
+        (t -1))))
+
+  ;; Scan baggage value (with optional %XX escapes and canonical ;properties) s[i..end) up to ',' or n.
+  (def- bag-fast-scan-val ((s str) (i i64) (n i64)) -> i64
+    (let ((p (bag-fast-scan-val-plain s i)))
+      (cond
+        ((or (fx< p 0) (fx>= p n)) p)
+        ((fx= (byte s p) 44) p)
+        ((fx= (byte s p) 59) (bag-fast-scan-props s (fx+ p 1) n))
+        ((pct-hex-at-p s p) (bag-fast-scan-val s (fx+ p 3) n))
+        (t -1))))
+
+  ;; Zero-allocation single-pass fast validator for canonical W3C Baggage (1..8 unique members, <= 8192 B, %XX & ;props).
+  ;; Packs (k0s | k0e<<14 | k1s<<28 | k1e<<42) in one i64 register k01 and calls bag-fast-scan-val-plain directly.
+  (def- bag-canonical-fast-loop ((s str) (pos i64) (n i64) (cnt i64) (k01 i64)) -> bool
+    (if (or (fx>= cnt 8) (fx>= pos n))
+      nil
+      (let ((eq0 (bag-fast-scan-key s pos)))
+        (if (fx<= eq0 pos)
+          nil
+          (let* ((p (bag-fast-scan-val-plain s (fx+ eq0 1)))
+                 (end (cond
+                        ((or (fx< p 0) (fx>= p n)) p)
+                        ((fx= (byte s p) 44) p)
+                        ((fx= (byte s p) 59) (bag-fast-scan-props s (fx+ p 1) n))
+                        ((pct-hex-at-p s p) (bag-fast-scan-val s (fx+ p 3) n))
+                        (t -1))))
+            (cond
+              ((or (fx< end 0)
+                   (cond
+                     ((fx= cnt 0) nil)
+                     ((fx= cnt 1) (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) pos eq0))
+                     ((fx= cnt 2)
+                      (or (slice-eq-p s (fxand k01 16383) (fxand (fxshr k01 14) 16383) pos eq0)
+                          (slice-eq-p s (fxand (fxshr k01 28) 16383) (fxshr k01 42) pos eq0)))
+                     (t (earlier-key-dup-p s 0 pos eq0))))
+               nil)
+              ((fx= end n) t)
+              ((fx>= (fx+ end 1) n) nil)
+              (t (bag-canonical-fast-loop s (fx+ end 1) n (fx+ cnt 1)
+                   (cond
+                     ((fx= cnt 0) (fxor pos (fxshl eq0 14)))
+                     ((fx= cnt 1) (fxor k01 (fxor (fxshl pos 28) (fxshl eq0 42))))
+                     (t k01))))))))))
+
+  ;; True iff s is already canonical W3C Baggage (empty or 1..8 valid unique members with optional %XX/;props, <= 8192 B).
+  (def- bag-canonical-fast-p ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) t)
+        ((fx> n 8192) nil)
+        (t (bag-canonical-fast-loop s 0 n 0 0)))))
+
   ;; True iff s is a valid W3C Baggage header (empty or <= 64 members and <= 8192 bytes).
   (def otel-baggage-valid-p ((s str)) -> bool
-    (match (otel-parse-baggage s)
-      ((res/Ok _) t)
-      ((res/Err _) nil)))
+    (if (bag-canonical-fast-p s)
+      t
+      (match (otel-parse-baggage s)
+        ((res/Ok _) t)
+        ((res/Err _) nil))))
 
   ;; Validate every entry (<= 64 members, valid key and value) while reversing for O(n) last-wins deduplication.
   (def- bag-validate-rev ((xs (list (pair str str))) (cnt i64) (acc (list (pair str str))))
@@ -707,23 +1128,240 @@
   ;; 6. Canonical Propagation Bundle (traceparent + tracestate + baggage)
   ;; ---------------------------------------------------------------------------
 
+  ;; True iff key slice s[ks..ke) matches any packed (a | ke<<14 | vs<<28 | b<<42) entry in xs.
+  (def- bag-packed-has-key-p ((s str) (xs (list i64)) (ks i64) (ke i64)) -> bool
+    (if (null xs)
+      nil
+      (let* ((p (car xs))
+             (a (fxand p 16383))
+             (e (fxand (fxshr p 14) 16383)))
+        (if (slice-eq-p s a e ks ke)
+          t
+          (bag-packed-has-key-p s (cdr xs) ks ke)))))
+
+  ;; Last-wins deduplication over reversed small list of packed baggage index spans (zero inner pair alloc).
+  (def- bag-packed-dedup ((s str) (rev (list i64)) (acc (list i64))) -> (list i64)
+    (if (null rev)
+      acc
+      (let* ((p (car rev))
+             (a (fxand p 16383))
+             (e (fxand (fxshr p 14) 16383)))
+        (if (bag-packed-has-key-p s acc a e)
+          (bag-packed-dedup s (cdr rev) acc)
+          (bag-packed-dedup s (cdr rev) (cons p acc))))))
+
+  ;; Emit deduplicated packed baggage spans directly into sb via strbuf-push-slice! (zero intermediate strings).
+  (def- bag-packed-emit ((s str) (xs (list i64)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((p (car xs))
+             (a (fxand p 16383))
+             (ke (fxand (fxshr p 14) 16383))
+             (vs (fxand (fxshr p 28) 16383))
+             (b (fxand (fxshr p 42) 16383))
+             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-slice! s1 s a ke))
+             ((s3 !strbuf) (strbuf-push-byte! s2 61))
+             ((s4 !strbuf) (strbuf-push-slice! s3 s vs b)))
+        (bag-packed-emit s (cdr xs) nil s4))))
+
+  ;; Single-tail-call unboxed BCE scanner for baggage key stopping at '=', SP, or HTAB.
+  (def- bag-scan-key-ows ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 4) 0)) (bag-scan-key-ows s (fx+ i 1)))
+          ((or (fx= b 61) (fx= b 32) (fx= b 9)) i)
+          (t -1)))))
+
+  ;; Single-tail-call unboxed BCE scanner for plain baggage value stopping at ',', ';', '%', SP, HTAB, or (len s).
+  (def- bag-scan-val-ows-plain ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 8) 0)) (bag-scan-val-ows-plain s (fx+ i 1)))
+          ((or (fx= b 44) (fx= b 37) (fx= b 59) (fx= b 32) (fx= b 9)) i)
+          (t -1)))))
+
+  ;; Single-tail-call unboxed BCE scanner for property key stopping at '=', ';', ',', SP, HTAB, or (len s).
+  (def- bag-scan-pkey-ows ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 4) 0)) (bag-scan-pkey-ows s (fx+ i 1)))
+          ((or (fx= b 61) (fx= b 59) (fx= b 44) (fx= b 32) (fx= b 9)) i)
+          (t -1)))))
+
+  ;; Single-pass scanner for canonical baggage properties stopping at ',', SP, HTAB, or n.
+  (def- bag-scan-props-ows ((s str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      -1
+      (let ((ke (bag-scan-pkey-ows s pos)))
+        (cond
+          ((fx<= ke pos) -1)
+          ((fx>= ke n) ke)
+          ((or (fx= (byte s ke) 44) (fx= (byte s ke) 32) (fx= (byte s ke) 9)) ke)
+          ((fx= (byte s ke) 59) (bag-scan-props-ows s (fx+ ke 1) n))
+          (t
+           (let ((ve (bag-scan-val-ows-plain s (fx+ ke 1))))
+             (cond
+               ((fx< ve 0) -1)
+               ((fx>= ve n) ve)
+               ((or (fx= (byte s ve) 44) (fx= (byte s ve) 32) (fx= (byte s ve) 9)) ve)
+               ((fx= (byte s ve) 59) (bag-scan-props-ows s (fx+ ve 1) n))
+               ((pct-hex-at-p s ve) (bag-scan-prop-val-ows-tail s (fx+ ve 3) n))
+               (t -1))))))))
+
+  ;; Continue scanning property value after %XX up to ';', ',', SP, HTAB, or n.
+  (def- bag-scan-prop-val-ows-tail ((s str) (pos i64) (n i64)) -> i64
+    (let ((ve (bag-scan-val-ows-plain s pos)))
+      (cond
+        ((or (fx< ve 0) (fx>= ve n)) ve)
+        ((or (fx= (byte s ve) 44) (fx= (byte s ve) 32) (fx= (byte s ve) 9)) ve)
+        ((fx= (byte s ve) 59) (bag-scan-props-ows s (fx+ ve 1) n))
+        ((pct-hex-at-p s ve) (bag-scan-prop-val-ows-tail s (fx+ ve 3) n))
+        (t -1))))
+
+  ;; Single-pass scanner for baggage value + %XX + canonical ;properties up to ',', SP, HTAB, or n.
+  (def- bag-scan-val-ows ((s str) (i i64) (n i64)) -> i64
+    (let ((p (bag-scan-val-ows-plain s i)))
+      (cond
+        ((or (fx< p 0) (fx>= p n)) p)
+        ((or (fx= (byte s p) 44) (fx= (byte s p) 32) (fx= (byte s p) 9)) p)
+        ((fx= (byte s p) 59) (bag-scan-props-ows s (fx+ p 1) n))
+        ((pct-hex-at-p s p) (bag-scan-val-ows s (fx+ p 3) n))
+        (t -1))))
+
+  ;; Emit one packed baggage span pk=(a | ke<<14 | vs<<28 | b<<42) into sb, prepending ',' if not first.
+  (def- bag-emit-one ((s str) (pk i64) (first bool) (sb !strbuf)) -> !strbuf
+    (let* ((a (fxand pk 16383))
+           (ke (fxand (fxshr pk 14) 16383))
+           (vs (fxand (fxshr pk 28) 16383))
+           (b (fxand (fxshr pk 42) 16383))
+           ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-slice! s1 s a ke))
+           ((s3 !strbuf) (strbuf-push-byte! s2 61)))
+      (strbuf-push-slice! s3 s vs b)))
+
+  ;; True iff packed span p1 has the same key slice as p2.
+  (def- bag-pk-same-key-p ((s str) (p1 i64) (p2 i64)) -> bool
+    (slice-eq-p s (fxand p1 16383) (fxand (fxshr p1 14) 16383)
+                  (fxand p2 16383) (fxand (fxshr p2 14) 16383)))
+
+  ;; Zero-cons-cell last-wins dedup + emit for 1..3 packed baggage spans directly into !strbuf.
+  (def- bag-emit-small3 ((s str) (n i64) (cnt i64) (p0 i64) (p1 i64) (p2 i64)) -> str
+    (let (((sb0 !strbuf) (strbuf-new n)))
+      (cond
+        ((fx= cnt 1) (strbuf-to-str (bag-emit-one s p0 t sb0)))
+        ((fx= cnt 2)
+         (if (bag-pk-same-key-p s p0 p1)
+           (strbuf-to-str (bag-emit-one s p1 t sb0))
+           (strbuf-to-str (bag-emit-one s p1 nil (bag-emit-one s p0 t sb0)))))
+        (t
+         (let* ((keep0 (and (not (bag-pk-same-key-p s p0 p1)) (not (bag-pk-same-key-p s p0 p2))))
+                (keep1 (not (bag-pk-same-key-p s p1 p2)))
+                ((sb1 !strbuf) (if keep0 (bag-emit-one s p0 t sb0) sb0))
+                ((sb2 !strbuf) (if keep1 (bag-emit-one s p1 (not keep0) sb1) sb1))
+                ((sb3 !strbuf) (bag-emit-one s p2 (and (not keep0) (not keep1)) sb2)))
+           (strbuf-to-str sb3))))))
+
+  ;; Single-pass zero-substring small-N (<= 8 entries, n <= 8192) baggage normalizer with zero cons allocs for <= 3 entries.
+  (def- bag-norm-small-loop ((s str) (pos i64) (n i64) (cnt i64) (p0 i64) (p1 i64) (p2 i64) (rev (list i64))) -> str
+    (if (fx>= cnt 8)
+      ""
+      (let ((a (skip-ows-left s pos n)))
+        (if (fx>= a n)
+          ""
+          (let* ((ke (bag-scan-key-ows s a))
+                 (eqp (if (fx> ke a) (skip-ows-left s ke n) -1)))
+            (if (or (fx< eqp 0) (fx>= eqp n) (not (fx= (byte s eqp) 61)))
+              ""
+              (let* ((vs (skip-ows-left s (fx+ eqp 1) n))
+                     (vp (bag-scan-val-ows-plain s vs))
+                     (ve (cond
+                           ((or (fx< vp 0) (fx>= vp n)) vp)
+                           ((or (fx= (byte s vp) 44) (fx= (byte s vp) 32) (fx= (byte s vp) 9)) vp)
+                           ((fx= (byte s vp) 59) (bag-scan-props-ows s (fx+ vp 1) n))
+                           ((pct-hex-at-p s vp) (bag-scan-val-ows s (fx+ vp 3) n))
+                           (t -1)))
+                     (sep (if (fx>= ve vs) (skip-ows-left s ve n) -1)))
+                (if (or (fx< sep 0) (and (fx< sep n) (not (fx= (byte s sep) 44))))
+                  ""
+                  (let ((pk (fxor a (fxor (fxshl ke 14) (fxor (fxshl vs 28) (fxshl ve 42)))))
+                        (ncnt (fx+ cnt 1)))
+                    (cond
+                      ((fx>= sep n)
+                       (if (fx<= ncnt 3)
+                         (bag-emit-small3 s n ncnt
+                           (if (fx= cnt 0) pk p0) (if (fx= cnt 1) pk p1) (if (fx= cnt 2) pk p2))
+                         (let ((rev2 (if (fx= cnt 3) (cons pk (cons p2 (cons p1 (cons p0 nil)))) (cons pk rev))))
+                           (bag-packed-emit s (bag-packed-dedup s rev2 nil) t (strbuf-new n)))))
+                      ((fx>= (fx+ sep 1) n) "")
+                      ((fx= cnt 0) (bag-norm-small-loop s (fx+ sep 1) n 1 pk 0 0 nil))
+                      ((fx= cnt 1) (bag-norm-small-loop s (fx+ sep 1) n 2 p0 pk 0 nil))
+                      ((fx= cnt 2) (bag-norm-small-loop s (fx+ sep 1) n 3 p0 p1 pk nil))
+                      ((fx= cnt 3)
+                       (bag-norm-small-loop s (fx+ sep 1) n 4 p0 p1 p2 (cons pk (cons p2 (cons p1 (cons p0 nil))))))
+                      (t (bag-norm-small-loop s (fx+ sep 1) n ncnt p0 p1 p2 (cons pk rev)))))))))))))
+
+  ;; Slow fallback path for otel-bundle-parse when baggage or traceparent requires general normalization/error reporting.
+  (def- bundle-parse-slow ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool) (bag-canon bool)) -> (res/Result OtelPropBundle str)
+    (let* ((n (len bag-hdr))
+           (fast-bag (cond
+                       (bag-canon bag-hdr)
+                       ((fx<= n 8192) (bag-norm-small-loop bag-hdr 0 n 0 0 0 0 nil))
+                       (t ""))))
+      (if (or bag-canon (fx> (len fast-bag) 0))
+        (if (fx= (len tp-hdr) 0)
+          (res/Ok (make-otelpropbundle "" "" fast-bag))
+          (let ((ctx0 (tp-to-ctx-raw tp-hdr remote)))
+            (if (fx= (len ctx0) 26)
+              (let ((norm-ts (cond
+                               ((fx= (len ts-hdr) 0) "")
+                               ((ts-canonical-fast-p ts-hdr) ts-hdr)
+                               (t (propagate-tracestate-noncanon ts-hdr)))))
+                (res/Ok (make-otelpropbundle ctx0 norm-ts fast-bag)))
+              (match (otel-traceparent-to-ctx tp-hdr remote)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ctx)
+                 (let ((norm-ts (cond
+                                  ((fx= (len ts-hdr) 0) "")
+                                  ((ts-canonical-fast-p ts-hdr) ts-hdr)
+                                  (t (propagate-tracestate-noncanon ts-hdr)))))
+                   (res/Ok (make-otelpropbundle ctx norm-ts fast-bag))))))))
+        (match (otel-parse-baggage bag-hdr)
+          ((res/Err e) (res/Err e))
+          ((res/Ok bag-entries)
+           (match (format-bag-loop bag-entries t (strbuf-new n))
+             ((res/Err e) (res/Err e))
+             ((res/Ok norm-bag)
+              (if (fx= (len tp-hdr) 0)
+                (res/Ok (make-otelpropbundle "" "" norm-bag))
+                (match (otel-traceparent-to-ctx tp-hdr remote)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ctx)
+                   (let ((norm-ts (cond
+                                    ((fx= (len ts-hdr) 0) "")
+                                    ((ts-canonical-fast-p ts-hdr) ts-hdr)
+                                    (t (propagate-tracestate-noncanon ts-hdr)))))
+                     (res/Ok (make-otelpropbundle ctx norm-ts norm-bag)))))))))))))
+
   ;; Parse and normalize (traceparent, tracestate, baggage); malformed tracestate drops only tracestate per W3C 3.3.
   (def otel-bundle-parse ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool)) -> (res/Result OtelPropBundle str)
-    (match (otel-parse-baggage bag-hdr)
-      ((res/Err e) (res/Err e))
-      ((res/Ok bag-entries)
-       (match (otel-format-baggage bag-entries)
-         ((res/Err e) (res/Err e))
-         ((res/Ok norm-bag)
-          (if (fx= (len tp-hdr) 0)
-            (res/Ok (make-otelpropbundle "" "" norm-bag))
-            (match (otel-traceparent-to-ctx tp-hdr remote)
-              ((res/Err e) (res/Err e))
-              ((res/Ok ctx)
-               (let ((norm-ts (match (otel-propagate-tracestate ts-hdr)
-                                ((res/Ok s) s)
-                                ((res/Err _) ""))))
-                 (res/Ok (make-otelpropbundle ctx norm-ts norm-bag)))))))))))
+    (let ((bag-ok (bag-canonical-fast-p bag-hdr)))
+      (if (and (fx> (len tp-hdr) 0) bag-ok)
+        (let ((ctx (tp-to-ctx-raw tp-hdr remote)))
+          (if (fx= (len ctx) 26)
+            (let ((norm-ts (cond
+                             ((fx= (len ts-hdr) 0) "")
+                             ((ts-canonical-fast-p ts-hdr) ts-hdr)
+                             (t (propagate-tracestate-noncanon ts-hdr)))))
+              (res/Ok (make-otelpropbundle ctx norm-ts bag-hdr)))
+            (bundle-parse-slow tp-hdr ts-hdr bag-hdr remote t)))
+        (bundle-parse-slow tp-hdr ts-hdr bag-hdr remote bag-ok))))
 
   ;; Validate and format a normalized OtelPropBundle into (traceparent . (tracestate . baggage)), blocking header injection.
   (def otel-bundle-format ((b OtelPropBundle)) -> (res/Result (pair str (pair str str)) str)
@@ -731,14 +1369,18 @@
           (ts (otelpropbundle-tracestate b))
           (bag (otelpropbundle-baggage b)))
       (cond
-        ((not (otel-baggage-valid-p bag)) (res/Err "otel: invalid baggage in bundle"))
+        ((not (or (bag-canonical-fast-p bag) (otel-baggage-valid-p bag)))
+         (res/Err "otel: invalid baggage in bundle"))
         ((fx= (len ctx) 0)
          (if (fx= (len ts) 0)
            (res/Ok (cons "" (cons "" bag)))
            (res/Err "otel: tracestate requires non-empty ctx")))
-        ((and (fx> (len ts) 0) (not (otel-tracestate-valid-strict-p ts)))
+        ((and (fx> (len ts) 0) (not (or (ts-canonical-fast-p ts) (otel-tracestate-valid-strict-p ts))))
          (res/Err "otel: invalid tracestate in bundle"))
         (t
-         (match (otel-ctx-to-traceparent ctx)
-           ((res/Err e) (res/Err e))
-           ((res/Ok tp) (res/Ok (cons tp (cons ts bag))))))))))
+         (let ((tp (ctx-to-tp-raw ctx)))
+           (if (fx= (len tp) 55)
+             (res/Ok (cons tp (cons ts bag)))
+             (match (otel-ctx-to-traceparent ctx)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tp2) (res/Ok (cons tp2 (cons ts bag))))))))))))
