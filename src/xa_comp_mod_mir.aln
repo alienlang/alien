@@ -1479,8 +1479,8 @@
 (def- xa-air-m4b-rt-otel-bss-onto (emit-p acc)
   (if emit-p (xa-asm acc (label "rt_otel_bss") (zero-bytes 45056)) acc))
 
-;; Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
-(def xa-air-m4b-rt-data-opts-tbl (bclo-refs jit-syms bclo-tbl)
+;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating for `rt_otel_bss`.
+(def- xa-air-m4b-rt-data-opts-tbl-otel (bclo-refs jit-syms bclo-tbl otel-p)
   (->>
     (xa-asm nil
       (align8) (label "rt_static_roots_start")
@@ -1493,7 +1493,7 @@
       (label "rt_unix_fd_tab") (zero-bytes 32768) (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
       (label "rt_slab_pool") (zero-bytes 544)
-      (xa-air-m4b-rt-otel-bss-onto (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs)))
+      (xa-air-m4b-rt-otel-bss-onto otel-p)
       (align16) (label "m4b_shani_shuf") (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
       (align16) (label "m4b_shani_k32") (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list)) (align8))
     xa-air-m4b-rt-data-scalars
@@ -1501,6 +1501,15 @@
     (xa-air-m4b-data-bclos bclo-refs (if (null bclo-tbl) (xa-air-rt-bclo-table) bclo-tbl))
     (xa-air-m4b-rt-symtab-onto jit-syms)
     reverse))
+
+;; Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
+(def xa-air-m4b-rt-data-opts-tbl (bclo-refs jit-syms bclo-tbl)
+  (xa-air-m4b-rt-data-opts-tbl-otel bclo-refs jit-syms bclo-tbl
+    (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs))))
+
+;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating (for unshaken ACR / shared-rt builds).
+(def xa-air-m4b-rt-data-opts-otel (bclo-refs jit-syms otel-p)
+  (xa-air-m4b-rt-data-opts-tbl-otel bclo-refs jit-syms nil otel-p))
 
 ;; Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 (def xa-air-m4b-rt-data-opts (bclo-refs jit-syms)

@@ -793,6 +793,13 @@
          (r0 (if (or (null on-err) (equal on-err 0)) (cons '(163 0 0) acc) (cons (list 4 0 on-err) acc))))
     (if fp-ret-p (cons '(168 0 0) r0) r0)))
 
+;; Save entry OTel depths `(TC+77352, TC+77368)` into `[rbp+base-off-128..-136]` when `otel-p` is true.
+(def- xa-be-x64-tramp-save-otel-rbp (otel-p base-off acc)
+  (if otel-p
+    (->> acc (cons '(70 11 77352)) (cons (list 3 5 (fx- base-off 128) 11))
+             (cons '(70 11 77368)) (cons (list 3 5 (fx- base-off 136) 11)))
+    acc))
+
 ;; Emit Win64 FFI v2 TC entry setup (4-slot fast path when TC[70040]==TC[70072]==TC[70064]==0, else 15-slot
 ;; reentrant path); reuses SEH-described [r10+256] strictly after SetLastError finishes as the fast/reentrant flag.
 (def- xa-be-x64-tramp-win64-entry-onto (c-sym tc-offs base-off otel-p acc)
@@ -819,6 +826,7 @@
         (cons (list 7 l-body))
         (cons (list 0 l-reent-in))
         (xa-be-x64-tramp-emit-const "142 10 256 1;11 0 1;71 70040 0"))
+      (xa-be-x64-tramp-save-otel-rbp otel-p base-off)
       (xa-be-x64-tramp-save-tc tc-offs 0 base-off)
       (xa-be-x64-tramp-emit-const "150 63392 0;150 320 3;150 200 0;150 224 0;71 344 5;71 352 4")
       (cons (list 15 11 l-catch-r))
@@ -902,7 +910,10 @@
                 (xa-be-x64-tramp-emit-const "4 6 1;9 rt_arena_unwind_to_depth")
                 (cons (list 2 7 5 (fx- base-off 112)))
                 (cons '(9 "rt_ffi_cleanup_unwind"))))
-         (ar (if otel-p (->> ar0 (cons (list 2 7 5 base-off)) (cons '(9 "rt_otel_export_catch_r"))) ar0)))
+         (ar (if otel-p
+               (->> ar0 (cons (list 2 2 5 (fx- base-off 128))) (cons (list 2 1 5 (fx- base-off 136)))
+                 (xa-be-x64-tramp-emit-const "1 7 15;1 6 7;4 8 1;9 rt_otel_unwind_to_depth"))
+               ar0)))
     (->> (xa-be-x64-tramp-restore-tc tc-offs 0 base-off ar)
       (xa-be-x64-tramp-emit-const "150 70048 1;71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11")
       (cons (list 2 10 5 outer-off))
@@ -914,7 +925,7 @@
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
-         (raw-frame (fx+ (fx* m-slots 8) 128))
+         (raw-frame (fx+ (fx* m-slots 8) (if otel-p 144 128)))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
@@ -993,10 +1004,12 @@
                (cons '(0 "__xa_x64_tramp_sysv_entry"))
                (xa-be-x64-tramp-emit-const "14 8 4 8;70 0 70040;70 11 70072;25 11 0;70 1 70064;25 11 1;5 ne .Ltramp_sh_rin;142 10 136 0;150 70040 1")))
          (a1 (xa-be-x64-tramp-clear-err-onto ".Ltramp_sh_clrf" a0))
-         (a4 (->> a1
+         (a2 (->> a1
                (xa-be-x64-tramp-emit-const "71 344 5;71 352 8;71 360 6;2 10 7 -120;70 11 73904;3 10 144 11;71 73904 7")
                (cons '(21))
-               (xa-be-x64-tramp-emit-const "0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0")
+               (xa-be-x64-tramp-emit-const "0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0")))
+         (a3 (if otel-p (xa-be-x64-tramp-emit-const "70 11 77352;3 7 -128 11;70 11 77368;3 7 -136 11" a2) a2))
+         (a4 (->> a3
                (cons '(9 "__xa_x64_tramp_tc_save"))
                (xa-be-x64-tramp-emit-const "150 63392 0;150 320 3;150 200 0;150 224 0")
                (xa-be-x64-tramp-clear-err-onto ".Ltramp_sh_clrr")
@@ -1044,7 +1057,12 @@
          (ar1 (if tc-r15-p ar0 (cons '(4 15 7) ar0)))
          (ar2 (->> ar1
                 (xa-be-x64-tramp-emit-const "1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;2 7 4 0;2 7 7 -112;9 rt_ffi_cleanup_unwind")))
-         (ar3 (if otel-p (xa-be-x64-tramp-emit-const "2 7 4 0;2 7 7 0;9 rt_otel_export_catch_r" ar2) ar2)))
+         (ar3 (if otel-p
+                (xa-be-x64-tramp-emit-const
+                  (if tc-r15-p "2 11 4 0;2 2 11 -128;2 1 11 -136;1 7 15;1 6 7;4 8 1;9 rt_otel_unwind_to_depth"
+                    "2 11 4 0;2 2 11 -128;2 1 11 -136;70 7 0;1 6 7;4 8 1;9 rt_otel_unwind_to_depth")
+                  ar2)
+                ar2)))
     (->> ar3
       (xa-be-x64-tramp-emit-const "2 7 4 0")
       (cons '(9 "__xa_x64_tramp_tc_rest"))
@@ -1118,7 +1136,7 @@
                      (cons (list 7 l-body))
                      (cons (list 0 l-reent-in))
                      (xa-be-x64-tramp-emit-const "142 10 136 1;11 0 1;71 70040 0")))
-             (a-r1 (xa-be-x64-tramp-save-tc-opt tc-offs base-off nil a-r0))
+             (a-r1 (xa-be-x64-tramp-save-tc-opt tc-offs base-off nil (xa-be-x64-tramp-save-otel-rbp otel-p base-off a-r0)))
              (a-r2 (->> a-r1
                      (xa-be-x64-tramp-emit-const "150 63392 0;150 320 3;150 200 0;150 224 0")
                      (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clrr_" c-sym)))))
@@ -1222,7 +1240,12 @@
                     (xa-be-x64-tramp-emit-const "4 6 1;9 rt_arena_unwind_to_depth")
                     (cons (list 2 7 5 (fx- base-off 112)))
                     (cons '(9 "rt_ffi_cleanup_unwind"))))
-             (ar3 (if otel-p (->> ar2 (cons (list 2 7 5 base-off)) (cons '(9 "rt_otel_export_catch_r"))) ar2)))
+             (ar3 (if otel-p
+                    (->> ar2 (cons (list 2 2 5 (fx- base-off 128))) (cons (list 2 1 5 (fx- base-off 136)))
+                      (xa-be-x64-tramp-emit-const
+                        (if tc-r15-p "1 7 15;1 6 7;4 8 1;9 rt_otel_unwind_to_depth"
+                          "70 7 0;1 6 7;4 8 1;9 rt_otel_unwind_to_depth")))
+                    ar2)))
         (->> ar3
           (xa-be-x64-tramp-rest-tc-opt tc-offs base-off nil)
           (xa-be-x64-tramp-emit-const "150 70048 1;71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11")
@@ -1298,7 +1321,7 @@
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
-         (raw-frame (fx+ (fx* m-slots 8) 128))
+         (raw-frame (fx+ (fx* m-slots 8) (if otel-p 144 128)))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
