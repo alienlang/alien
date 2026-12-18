@@ -1728,7 +1728,7 @@
                        (emit-store-slot (enc/x-alu-rr be1 6 0 (ops/SCR-G0) (ops/SCR-G0)) ctx-eff sl (ops/SCR-G0))))
                  (lt-p (enc/buf-new-lbl b0)) (l-top (car lt-p)) (b1 (cdr lt-p))
                  (env1 (map-put enve vn sl))
-                 (go1 (ra/gowners-bind gowners vn sl))
+                 (go1 (ra/gowners-bind (ra/gowners-unbind-evs gowners evs) vn sl))
                  (ctx-c0 (stepctx-for ctx-eff vn ib1 si1 kregs1 ixc0))
                  (rb (if (fx> n-eff 0)
                        (let* ((ci (emit-cache-iexprs (enc/buf-def-lbl b1 l-top) ctx-c0 lp2 env1 (cdr cse-p) ixc0))
@@ -1842,7 +1842,7 @@
                          (be0 (car evr)) (lpe (car (cdr evr))) (enve (car (cdr (cdr evr)))) (saved (cdr (cdr (cdr evr))))
                          (ap (ra/lp-alloc-caps lpe (ir/TI32) (stepctx-vcap ctx-lx) gc)) (sl (car ap)) (lp1 (cdr ap))
                          (env1 (map-put enve vn sl))
-                         (go1 (ra/gowners-bind gowners vn sl))
+                         (go1 (ra/gowners-bind (ra/gowners-unbind-evs gowners evs) vn sl))
                          (ip-pre (fold/ib-put-var-idx (ctx-ib ctx-lx) (StepCtxRec-sum-idx ctx-lx) vn
                                    (cons 0 (if (fx> n 0) (fx- n 1) 0))))
                          (ip1 (fold/loop-exit-ib-idx (ctx-ib ctx-lx) (StepCtxRec-sum-idx ctx-lx) vn n test wm))
@@ -1874,13 +1874,9 @@
              (nn-next (car (cdr (cdr (cdr sr)))))
              (w-next (car (cdr (cdr (cdr (cdr sr))))))
              (pf-next (cdr (cdr (cdr (cdr (cdr sr))))))
-             (go-next
-               (match st
-                 ((ir/SLet nm _ _)
-                   (if-some (sl (map-get env-next nm))
-                     (ra/gowners-bind gowners nm sl)
-                     gowners))
-                 (_ gowners)))
+             (go-next (match st
+                        ((ir/SLet nm _ e) (ra/gowners-after-slet gowners lp env env-next nm e))
+                        (_ gowners)))
              (lp-freed (free-at lp-next pf-next idx recycle))
              (ixc-post (fold/update-rdi-ixc (StepCtxRec-prog ctx) (StepCtxRec-reg-remap ctx) env
                                             (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-ixc ctx)
