@@ -9,7 +9,7 @@
   (export fast-block frame frame-bound frame-range-if-smaller frame-decompress-range
           raw-frame-span is-raw-blocks-frame?
           block-decompress-range block-decompress-to-u8-cap block-decompress-into-u8!
-          EncSpec make-encspec DecSpec make-decspec decspec-lim
+          EncSpec make-encspec DecSpec make-decspec decspec-src decspec-pos decspec-end decspec-lim
           compress-bucket-packed decompress-bucket-packed)
 
   ;; Typed compression spec for packed worker buckets (preserves exact str/i64 facts without generic tuple boxing).
@@ -599,19 +599,18 @@
           (values -1 0)
           (let* ((size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1)))
             (if (fx> (fx+ bp 8) end) (values -1 0)
-              (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
-                     (decl-ok (if (not size?) t
-                                (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
-                                     (fx<= (bytes-u32-at s (fx+ pos 6)) limit)))))
-                (if (or (not (fx= hc (byte s r))) (not decl-ok))
+              (let* ((word (bytes-u32-at s bp)) (n (fxand word 2147483647))
+                     (q (fx+ bp 4)) (be (fx+ q n)))
+                (if (or (fx< word 2147483648) (not (fx= (fx+ be 4) end)) (not (fx= (bytes-u32-at s be) 0)))
                   (values -1 0)
-                  (let* ((word (bytes-u32-at s bp)) (n (fxand word 2147483647))
-                         (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                  (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
                          (decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
-                         (q (fx+ bp 4)) (be (fx+ q n)))
-                    (if (and (fx>= word 2147483648) (fx<= n bmax) (fx<= n limit)
-                             (or (not size?) (fx= n decl))
-                             (fx= (fx+ be 4) end) (fx= (bytes-u32-at s be) 0))
+                         (decl-ok (if (not size?) t
+                                    (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
+                                         (fx<= decl limit)
+                                         (fx= n decl))))
+                         (hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255)))
+                    (if (and decl-ok (fx<= n bmax) (fx<= n limit) (fx= hc (byte s r)))
                       (values q n)
                       (values -1 0)))))))))))
 
@@ -684,7 +683,7 @@
         (if (or (not (fx= (fxand flags 215) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4))
           (values -1 0)
           (let* ((size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1)))
-            (if (fx> (fx+ bp 8) end) (values -1 0)
+            (if (or (fx> (fx+ bp 8) end) (fx< (bytes-u32-at s bp) 2147483648)) (values -1 0)
               (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
                      (decl-ok (if (not size?) t
                                 (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)

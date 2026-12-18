@@ -184,11 +184,11 @@
                    (let* ((src (fx- pos dist))
                           ((dm0 !u8-vec) (u8-vec-set-u32 dlit pos (u8-vec-u32-at dlit src)))
                           ((dm1 !u8-vec) (u8-vec-set-u32 dm0 (fx+ pos 4) (u8-vec-u32-at dm0 (fx+ src 4))))
-                          ((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
-                          ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12))))
                           ((dmatch !u8-vec)
-                           (if (fx<= low 12) dm3
-                             (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))
+                           (if (fx<= low 4) dm1
+                             (let* (((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
+                                    ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12)))))
+                               (if (fx<= low 12) dm3 (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))))
                      (decode-u8-fast s (fx+ r 2) end18 (fx+ pos (fx+ low 4)) floor buf-lim pos 0 dmatch))
                    (let* ((m (fx+ r 2)) (extra (byte s m)) (mlen (fx+ 19 extra)))
                      (if (or (fx= extra 255) (fx> (fx+ pos mlen) buf-lim))
