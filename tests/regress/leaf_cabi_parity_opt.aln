@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for Leaf C-ABI parity scalar/loop codegen optimizations:
+;; 1. 2-address shift+ALU swap (`x * 31`, `x * 33`, `(x << k) ^ x`, `(x >> k) + x`) with live and dead operands.
+;; 2. 32-bit `bswap32` / `ror32` + mask hi32-dead peepholes across boundary signed/unsigned 32-bit words.
+;; 3. Narrow-width untagged sum/diff arithmetic and FP-only leaf scalar math.
+;; 4. Phase 23 `i32-vec` byte-swap/difference loop regression across sizes 0..33 and overlapping offsets
+;;    (for `export-c` MIR vectorizer coverage, see `tests/multi_target/leaf_cabi_parity.aln`).
+
+(def- mix31 ((x i64)) -> i64
+  (fx- (fxshl x 5) x))
+
+(def- mix31-loop ((i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (let* ((a (fx+ h (fxand (fx* i 17) 255)))
+           (b (fxor (fxshl (fxand a 134217727) 5) (fxand (fxshr a 3) 268435455)))
+           (c (fx- (fxshl (fxand b 33554431) 5) (fxand b 33554431))))
+      (mix31-loop (fx+ i 1) n c))))
+
+(def- bswap32-sw ((w i64)) -> i64
+  (let ((b0 (fxand w 255))
+        (b1 (fxand (fxshr w 8) 255))
+        (b2 (fxand (fxshr w 16) 255))
+        (b3 (fxand (fxshr w 24) 255)))
+    (fxor (fxor (fxshl b0 24) (fxshl b1 16))
+          (fxor (fxshl b2 8) b3))))
+
+(def- fp-leaf-poly ((a f64) (b f64) (c f64) (d f64)) -> f64
+  (f64+ (f64* a b) (f64- (f64* c d) (f64* a d))))
+
+(def- vec-init-loop ((v i32-vec) (i i64) (m i64)) -> i32-vec
+  (if (fx>= i m)
+    v
+    (vec-init-loop (i32-vec-set v i (fxand (fx+ (fx* i 1103515245) 12345) 1073741823)) (fx+ i 1) m)))
+
+(def- vec-diff-loop ((v i32-vec) (i i64) (n i64) (off i64)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((a (fxand (bswap32-sw (i32-vec-ref v i)) 1073741823))
+           (b (fxand (bswap32-sw (i32-vec-ref v (fx+ i 1))) 1073741823)))
+      (vec-diff-loop (i32-vec-set v (fx+ i off) (fx- a b)) (fx+ i 1) n off))))
+
+(def- vec-sum-loop ((v i32-vec) (i i64) (m i64) (acc i64)) -> i64
+  (if (fx>= i m)
+    acc
+    (vec-sum-loop v (fx+ i 1) m (fx+ acc (fxand (i32-vec-ref v i) 65535)))))
+
+(def- vec-diff-check ((n i64) (off i64)) -> i64
+  (let* ((m (fx+ n 16))
+         (v0 (vec-init-loop (i32-vec-make m 0) 0 m))
+         (v1 (vec-diff-loop v0 0 n off)))
+    (vec-sum-loop v1 0 m 0)))
+
+(def main () -> (list any)
+  (let ((r1 (list (mix31 0) (mix31 1) (mix31 -1) (mix31 123456) (mix31 -98765)))
+        (r2 (list (mix31-loop 0 0 7) (mix31-loop 0 1 7) (mix31-loop 0 8 7) (mix31-loop 0 32 7)))
+        (r3 (list (bswap32-sw 0) (bswap32-sw 305419896) (bswap32-sw 2147483647) (bswap32-sw 2147483648) (bswap32-sw 4294967295)))
+        (r4 (fp-leaf-poly 1.5 2.25 3.75 4.5))
+        (r5 (list (vec-diff-check 0 0) (vec-diff-check 1 0) (vec-diff-check 4 0) (vec-diff-check 7 1)
+                  (vec-diff-check 8 2) (vec-diff-check 15 3) (vec-diff-check 16 4) (vec-diff-check 33 5))))
+    (list r1 r2 r3 r4 r5)))

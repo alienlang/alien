@@ -152,6 +152,7 @@
     ((equal tag "raw-u32-u") (xa-be-leaf-iv-norm 0 4294967295 0 4294967295 nil))
     ((equal tag "raw-i64-61")
      (xa-be-leaf-iv-norm -1152921504606846976 1152921504606846975 0 (xa-be-leaf-iv-umax) nil))
+    ((equal tag "raw-60u") (xa-be-leaf-iv-norm 0 1152921504606846975 0 1152921504606846975 nil))
     ((equal tag "raw-u64-mod") (xa-be-leaf-iv-top))
     ((equal tag "raw-ptr56") (xa-be-leaf-iv-norm 0 (- (xa-be-leaf-iv-pow2 56) 1) 0 (- (xa-be-leaf-iv-pow2 56) 1) nil))
     ((equal tag "raw-bool") (xa-be-leaf-iv-norm 0 1 0 1 nil)) (t nil)))
@@ -253,17 +254,32 @@
 
 ;; Exact `l.shl` / `l.shr` / `l.sar` over proven shift-count range `0 <= klo <= khi <= 63`.
 (def- xa-be-leaf-iv-shift-rng (op a klo khi)
-  (let* ((eqk (fx= klo khi)) (plo (xa-be-leaf-iv-pow2 klo)) (phi (if eqk plo (xa-be-leaf-iv-pow2 khi))))
+  (let* ((eqk (fx= klo khi))
+         (plo (xa-be-leaf-iv-pow2 klo))
+         (phi (if eqk plo (xa-be-leaf-iv-pow2 khi))))
     (cond
       ((equal op "l.shl")
        (let* ((z (or (>= klo 3) (xa-be-leaf-iv-z a))) (alo (xa-be-leaf-iv-lo a)) (ahi (xa-be-leaf-iv-hi a))
               (slo (if (>= alo 0) (* alo plo) (* alo phi))) (shi (if (<= ahi 0) (* ahi plo) (* ahi phi))))
          (xa-be-leaf-iv-svu t slo shi t (* (xa-be-leaf-iv-ulo a) plo) (* (xa-be-leaf-iv-uhi a) phi) z)))
       ((equal op "l.shr")
-       (let* ((alo (xa-be-leaf-iv-lo a)) (ahi (xa-be-leaf-iv-hi a)) (ulo (xa-be-leaf-iv-ulo a)) (uhi (xa-be-leaf-iv-uhi a))
+       (let* ((alo (xa-be-leaf-iv-lo a))
+              (ahi (xa-be-leaf-iv-hi a))
+              (ulo (xa-be-leaf-iv-ulo a))
+              (uhi (xa-be-leaf-iv-uhi a))
               (nn (>= alo 0))
-              (slo (if (not nn) 0 (if (and (xa-be-leaf-iv-fx-p alo) (fx<= khi 59)) (fxshr alo khi) (xa-be-leaf-iv-fdiv alo phi))))
-              (shi (if (not nn) 0 (if (and (xa-be-leaf-iv-fx-p ahi) (fx<= klo 59)) (fxshr ahi klo) (xa-be-leaf-iv-fdiv ahi plo))))
+              (slo
+                (cond
+                  ((not nn) 0)
+                  ((and (xa-be-leaf-iv-fx-p alo) (fx<= khi 59))
+                   (fxshr alo khi))
+                  (t (xa-be-leaf-iv-fdiv alo phi))))
+              (shi
+                (cond
+                  ((not nn) 0)
+                  ((and (xa-be-leaf-iv-fx-p ahi) (fx<= klo 59))
+                   (fxshr ahi klo))
+                  (t (xa-be-leaf-iv-fdiv ahi plo))))
               (u0 (if (and (xa-be-leaf-iv-fx-p ulo) (fx<= khi 59)) (fxshr ulo khi) (xa-be-leaf-iv-fdiv ulo phi)))
               (u1 (if (and (xa-be-leaf-iv-fx-p uhi) (fx<= klo 59)) (fxshr uhi klo) (xa-be-leaf-iv-fdiv uhi plo))))
          (xa-be-leaf-iv-svu nn slo shi t u0 u1 nil)))
@@ -1040,23 +1056,37 @@
 
 ;; Exact relational compare of `(x + k1) op (x + k2)` (`l.eq`/`l.ne` mod 2^64 unconditionally; ordered when non-wrapping).
 (def- xa-be-leaf-iv-rel-addk (st env cfg op oa ob)
-  (if (not (and (pairp oa) (eq (car oa) 'var) (pairp ob) (eq (car ob) 'var))) nil
-    (let* ((pa (xa-be-leaf-iv-addk cfg oa)) (pb (xa-be-leaf-iv-addk cfg ob)))
-      (if (not (and pa pb (equal (xa-be-leaf-iv-ckey cfg (nth 1 (car pa))) (xa-be-leaf-iv-ckey cfg (nth 1 (car pb)))))) nil
-        (let* ((k1 (cdr pa)) (k2 (cdr pb)) (dk (- k1 k2))) (cond
-          ((or (equal op "l.eq") (equal op "l.ne"))
-           (let ((eq64 (or (= dk 0) (= dk 18446744073709551616) (= dk -18446744073709551616))))
-             (if (equal op "l.eq") (if eq64 'true 'false) (if eq64 'false 'true))))
-          (t (let* ((vx (xa-be-leaf-iv-opv-env st env (car pa)))
+  (if (not (and (pairp oa) (eq (car oa) 'var) (pairp ob) (eq (car ob) 'var)))
+    nil
+    (let* ((pa (xa-be-leaf-iv-addk cfg oa))
+           (pb (xa-be-leaf-iv-addk cfg ob)))
+      (if (not (and pa pb (equal (xa-be-leaf-iv-ckey cfg (nth 1 (car pa))) (xa-be-leaf-iv-ckey cfg (nth 1 (car pb))))))
+        nil
+        (let* ((k1 (cdr pa))
+               (k2 (cdr pb))
+               (dk (- k1 k2)))
+          (cond
+            ((or (equal op "l.eq") (equal op "l.ne"))
+             (let ((eq64 (or (= dk 0) (= dk 18446744073709551616) (= dk -18446744073709551616))))
+               (cond
+                 ((equal op "l.eq") (if eq64 'true 'false))
+                 (eq64 'false)
+                 (t 'true))))
+            (t
+             (let* ((vx (xa-be-leaf-iv-opv-env st env (car pa)))
                     (u-p (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
                     (lo (if (vecp vx) (if u-p (xa-be-leaf-iv-ulo vx) (xa-be-leaf-iv-lo vx)) 0))
                     (hi (if (vecp vx) (if u-p (xa-be-leaf-iv-uhi vx) (xa-be-leaf-iv-hi vx)) 0))
-                    (mn (if u-p 0 (xa-be-leaf-iv-smin))) (mx (if u-p (xa-be-leaf-iv-umax) (xa-be-leaf-iv-smax))))
-               (if (not (and (vecp vx) (>= (+ lo k1) mn) (<= (+ hi k1) mx) (>= (+ lo k2) mn) (<= (+ hi k2) mx))) nil
-                 (cond ((or (equal op "l.lt") (equal op "l.ult")) (if (< k1 k2) 'true 'false))
-                       ((or (equal op "l.le") (equal op "l.ule")) (if (<= k1 k2) 'true 'false))
-                       ((or (equal op "l.gt") (equal op "l.ugt")) (if (> k1 k2) 'true 'false))
-                       ((or (equal op "l.ge") (equal op "l.uge")) (if (>= k1 k2) 'true 'false)) (t nil)))))))))))
+                    (mn (if u-p 0 (xa-be-leaf-iv-smin)))
+                    (mx (if u-p (xa-be-leaf-iv-umax) (xa-be-leaf-iv-smax))))
+               (cond
+                 ((not (and (vecp vx) (>= (+ lo k1) mn) (<= (+ hi k1) mx) (>= (+ lo k2) mn) (<= (+ hi k2) mx)))
+                  nil)
+                 ((or (equal op "l.lt") (equal op "l.ult")) (if (< k1 k2) 'true 'false))
+                 ((or (equal op "l.le") (equal op "l.ule")) (if (<= k1 k2) 'true 'false))
+                 ((or (equal op "l.gt") (equal op "l.ugt")) (if (> k1 k2) 'true 'false))
+                 ((or (equal op "l.ge") (equal op "l.uge")) (if (>= k1 k2) 'true 'false))
+                 (t nil))))))))))
 
 ;; Decompose full-width `i64` operand o as `(base-var-op . scale)` for `(l.shl x (imm-i k))` (`1 <= k <= 62`, `x: i64`)
 ;; or `x` (`scale = 1`). Rejects narrow raw-integer shifts/operands whose native lowering sign-/zero-wraps below 64 bits.

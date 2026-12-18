@@ -2758,6 +2758,21 @@
                      (t ins))))
       (xa-be-x64-lcf-rw-pfx (cdr xs) nil step bail (cons ni acc)))))
 
+;; Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+(def xa-be-x64-lcf-rw-fn (xs tail-inc (thr-p bool) (iv i64) (end i64) (cc str) ex-l seed-l acc stubs)
+  (if (null xs) (xa-rev-prepend acc stubs)
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((eq xs tail-inc)
+         (let ((inc (nth 0 xs))
+               (rest (if thr-p (cddr xs) (cddr (cddr xs)))))
+           (xa-be-x64-lcf-rw-fn rest nil thr-p iv end cc ex-l seed-l
+             (cons (list 7 ex-l) (cons (list 5 cc seed-l) (cons (list 22 iv end) (cons inc acc)))) stubs)))
+        ((fx= op 6) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
+        ((fx= op 8) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 7 (nth 1 ins)) acc) stubs))
+        (t (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons ins acc) stubs))))))
+
 ;; True when `ins` is a pure register/immediate arg-setup instruction that touches neither `rsp`(4) nor `rbp`(5).
 (def- xa-be-x64-zcw-arg-ok-p (ins)
   (let ((op (car ins)))

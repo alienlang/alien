@@ -2233,24 +2233,31 @@
         ((equal tg "raw-i32") "raw-i32-u")
         ((equal tg "raw-u32") "raw-u32-u")
         ((equal tg "tagged-61-signed") "raw-i64-61")
+        ((equal tg "tagged-60-unsigned") "raw-60u")
         (t nil)))
-;; (R11p) Raw carrier transaction for a `c-ptr`/`i32`/`u32`/`i64` parameter pn: keeps the entry domain check but
+;; (R11p) Raw carrier transaction for a `c-ptr`/`i32`/`u32`/`i64`/`u64` parameter pn: keeps the entry domain check but
 ;; passes x raw instead of `x << 3`. Non-`c-ptr` promotions apply to 1..6-param register signatures (preserving
-;; Wave 4A-3 7+ arg caller-stack ABI contracts). Every `(l.val.bits q)` in the pass-through closure becomes
-;; `(l.shl q (i 3))` (bit-identical), and the carriers are retyped to `i64`. Fails unless profitable (`deref-p` or `free-p`).
+;; Wave 4A-3 7+ arg caller-stack ABI contracts) and verify exact R12 shift/compare cancellation bounds via
+;; `xa-be-leaf-rw-r11i-ws-ok-p` on the warmed use-site index (`O(deg)` during search and validator replay).
 (def xa-be-leaf-rw-r11-ptr (ref pn)
   (let* ((tg0 (get (get ref "tags") pn))
          (ntg0 (xa-be-leaf-rw-r11-raw-tag tg0))
-         (ntg (if (and ntg0 (or (equal tg0 "tagged-56-ptr") (fx<= (xa-list-len (get ref "params")) 6))) ntg0 nil))
+         (ptr-p (equal tg0 "tagged-56-ptr"))
+         (ntg (if (and ntg0 (or ptr-p (fx<= (xa-list-len (get ref "params")) 6))) ntg0 nil))
          (pset (if (and ntg (xa-be-leaf-rw-entry-pass-p ref pn)) (xa-be-leaf-rw-pass-closure ref (list pn)) nil))
          (vp (and pset (xa-be-leaf-rw-val-params-p ref pset)))
          (had-u (mapp (get ref "usm")))
          (r0 (if (and vp (not had-u)) (xa-be-leaf-rw-ensure-sites ref) ref))
          (pm (if vp (xa-be-leaf-rw-pset-map pset (map)) nil))
-         (ws (if pm (xa-be-leaf-rw-ptr-closure r0 pm pset (map) nil) 'fail)))
-    (if (or (eq ws 'fail)
-            (not (or (xa-be-leaf-rw-ptr-free-p r0 ws)
-                     (and (not (equal tg0 "tagged-61-signed")) (xa-be-leaf-rw-ptr-deref-p r0 ws)))))
+         (ws (if pm (xa-be-leaf-rw-ptr-closure r0 pm pset (map) nil) 'fail))
+         (prof
+           (cond
+             ((eq ws 'fail) nil)
+             (ptr-p
+              (or (xa-be-leaf-rw-ptr-free-p r0 ws) (xa-be-leaf-rw-ptr-deref-p r0 ws)))
+             ((null ws) t)
+             (t (xa-be-leaf-rw-r11i-ws-ok-p r0 ws tg0 ntg)))))
+    (if (not prof)
       'fail
       (let ((r1 (xa-be-leaf-rw-retype-all (xa-be-leaf-rw-ptr-words r0 ws) pset "i64")))
         (if (not (xa-be-leaf-rw-closure-empty-p r1 pset))
@@ -2764,7 +2771,7 @@
   (or (xa-be-leaf-rw-r14-zatom-p ref (xa-air-vop w) subs)
       (let* ((ins (xa-be-leaf-rw-dinst ref w)) (op (if ins (xa-be-leaf-rw-op ins) "")))
         (and ins (equal (xa-be-leaf-rw-d0 ins) w) (fx= (xa-list-len (xa-air-inst-args ins)) 2) (equal (xa-be-leaf-rw-dty ins) "i64")
-             (xa-set-has op " l.add l.sub l.add.ovf l.sub.ovf ")
+             (xa-set-has op " l.add l.sub l.or l.xor l.add.ovf l.sub.ovf ")
              (xa-be-leaf-rw-r14-zatom-p ref (xa-be-leaf-rw-arg ins 0) subs)
              (xa-be-leaf-rw-r14-zatom-p ref (xa-be-leaf-rw-arg ins 1) subs)))))
 ;; Structural `Z(w)` on `ref` with no pending substitutions.
