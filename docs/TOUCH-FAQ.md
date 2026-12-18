@@ -2,7 +2,7 @@
 
 Objective engineering answers for iOS (`UIKit` / `SwiftUI`) and Android (`Views` / `Jetpack Compose`) developers evaluating [AlienTouch](TOUCH.md) alongside first-party native toolkits, React Native, and Flutter. Every performance figure below comes from checked-in benchmarks ([`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json), [`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json)) and live simulator/emulator captures ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)).
 
-For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production Shipping Guide](TOUCH-QUICKSTART.md). For binary wire specs and formal verification details, see the [AlienTouch Architecture Guide](TOUCH.md).
+For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production Shipping Guide](TOUCH-QUICKSTART.md). For binary wire specs and formal verification details, see the [AlienTouch Technical Internals](TOUCH-INTERNALS.md) (or the [AlienTouch Developer Guide](TOUCH.md) for widget screenshots and APIs).
 
 ## Contents
 
