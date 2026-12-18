@@ -123,7 +123,7 @@
       ((fmov-dx scvtf-dx) (xa-be-a64-leaf-xfer ins s 3 '(2) nil t 'f nil 0 amask))
       ((fmov-xd fcvtzs-xd) (xa-be-a64-leaf-xfer ins s 3 nil '(2) nil 'g nil 0 amask))
       ((v-movi0) (xa-be-a64-leaf-xfer ins s 2 nil nil nil 'f nil 0 amask))
-      ((fmov-di) (if (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+      ((fmov-di) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
                    (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'f nil 0 amask) 'fail))
       ((fcmp-d) (xa-be-a64-leaf-xfer ins s 3 nil '(1 2) nil nil nil 15 amask))
       ((fcsel-d) (xa-be-a64-leaf-xfer ins s 5 nil '(2 3) nil 'f 4 0 amask))

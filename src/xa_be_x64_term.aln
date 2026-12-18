@@ -2250,7 +2250,7 @@
 ;;; ============================================================================
 
 ;; Validate that an IR register operand is an integer hardware register index in 0..15.
-(def xa-be-x64-chk-reg-p (r) (and (numberp r) (fx>= r 0) (fx<= r 15)))
+(def xa-be-x64-chk-reg-p (r) (and (numberp r) (>= r 0) (<= r 15)))
 
 ;; Validate that a condition code string is a legal x86-64 jcc/setcc/cmovcc mnemonic.
 (def- xa-be-x64-chk-cc-p (cc)
@@ -2267,7 +2267,7 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 387) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        ((or (< op 0) (> op 387) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (cons (cat "opcode out of range 0..387 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))

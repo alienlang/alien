@@ -285,7 +285,7 @@
 
 ;; Report whether x is a caller-saved XMM register: xmm0..xmm15 on SysV, xmm0..xmm5 only on Win64 (xmm6..15 nonvol).
 (def xa-be-x64-leaf-xmm-ok-p (x win64-p)
-  (and (numberp x) (fx>= x 0) (fx<= x (if win64-p 5 15))))
+  (and (numberp x) (>= x 0) (<= x (if win64-p 5 15))))
 
 ;; Check one clone instruction: register-only integer or scalar SSE2 ops over ABI-volatile GPRs/XMMs, the RIP-relative
 ;; load of rt_val_t, align16 padding, ret, and branches to clone labels (keys of lm). Any store, memory load, push/pop,

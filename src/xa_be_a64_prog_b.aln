@@ -2470,7 +2470,8 @@
     ((fmov-dx scvtf-dx) (xa-be-a64-leaf-ftransfer ins defs 3 '(2) nil t 'fpr nil 0))
     ((fmov-xd fcvtzs-xd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'gpr nil 0))
     ((v-movi0) (xa-be-a64-leaf-ftransfer ins defs 2 nil nil nil 'fpr nil 0))
-    ((fmov-di) (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0))
+    ((fmov-di) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
+                 (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0) 'fail))
     ((fcmp-d) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(1 2) nil nil nil 15728640))
     ((fcsel-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3) nil 'fpr 4 0))
     (else 'fail)))
@@ -2615,14 +2616,15 @@
   (if (null ps)
     (if seen (cons (list 'cbnz 9 slow) (cons '(ubfm 9 9 61 63) acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car ps))))
-      (if (equal fty "f64")
-        (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc)
-        (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
-          (let ((a1 (if seen
-                      (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
-                      (cons (list 'add-r 9 i 10) acc))))
-            (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1))
-          (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
+      (cond
+        ((equal fty "f64")
+         (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc))
+        ((or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
+         (let ((a1 (if seen
+                     (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
+                     (cons (list 'add-r 9 i 10) acc))))
+           (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1)))
+        (t (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
 (def- xa-be-a64-leaf-check-i64 (ps i slow acc)
   (if (null ps)
     acc
