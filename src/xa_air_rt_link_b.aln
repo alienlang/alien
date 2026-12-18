@@ -900,6 +900,41 @@
            (xa-air-rt-raw-fd-ptr-sym-p s)
            (equal s "rt_init_main_tc"))))
 
+;; True when `fn` can reach FFI/raw-memory writers via direct calls (`ffi`/`dyn` caps or effect-polymorphic `!e`).
+(def xa-air-opt-fn-raw-call-p (fn) -> bool
+  (let ((caps (xa-air-fn-caps fn)))
+    (or (and (numberp caps) (fx> (fxand caps 768) 0)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "poly-eff"))))
+
+;; True when `call.rt` target `cn` invokes an arbitrary closure/callback (could reach FFI via `!e`).
+(def- xa-air-opt-l-lut-rt-clo-p (cn) -> bool
+  (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_b_map_fold")
+      (equal cn "rt_b_xa_try") (equal cn "rt_call_clo") (equal cn "rt_call_clo_vec")))
+
+;; True when op `op` with args `as` can invoke a raw-memory/FFI writer or (when `clo-p` or `ffi-p`) arbitrary closure.
+(def xa-air-opt-raw-call-op-p (op as ffi-p clo-p) -> bool
+  (cond
+    ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.isa")) t)
+    ((or (equal op "call.clo") (equal op "h.mv.call")) (or ffi-p clo-p))
+    ((or (equal op "call") (equal op "call.u")) ffi-p)
+    ((equal op "call.rt")
+     (or ffi-p (let ((cn (xa-air-v-callee-name as)))
+                 (or (not (stringp cn)) (xa-air-rt-jit-skip-key-p cn)
+                     (and clo-p (xa-air-opt-l-lut-rt-clo-p cn))))))
+    (t nil)))
+
+;; True when `iv[i..n)` contains no raw-memory/FFI/closure call capable of clobbering a length header word.
+(def- xa-air-opt-licm-vl-iv-p ((iv vec) (i i64) (n i64) ffi-p) -> bool
+  (if (fx>= i n) t
+    (let ((ins (vec-ref iv i)))
+      (if (xa-air-opt-raw-call-op-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins) ffi-p nil) nil
+        (xa-air-opt-licm-vl-iv-p iv (fx+ i 1) n ffi-p)))))
+
+;; True when loop blocks `bids` in block-map `bm` contain no raw-memory/FFI/closure call under `ffi-p`.
+(def xa-air-opt-licm-vl-ok-p (bids bm ffi-p) -> bool
+  (if (null bids) t
+    (let ((iv (get bm (car bids))))
+      (if (xa-air-opt-licm-vl-iv-p iv 0 (vec-len iv) ffi-p) (xa-air-opt-licm-vl-ok-p (cdr bids) bm ffi-p) nil))))
+
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
 (def- xa-air-rt-jit-filter-keys (xs acc)
   (if (null xs)
