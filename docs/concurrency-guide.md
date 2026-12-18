@@ -146,8 +146,8 @@ See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmark
 - **Work stealing (`t09_work_stealing`):** Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
 - **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`):** 64 IPv4 TCP clients, 16 Unix socket clients, a CPU ticker, 20 dirty file reads, and accept/read timeouts **PASS** on x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
 - **Verification gates:**
-  - x86-64 `tests/acr/run-acr-tests.aln`: **656 configured top-level checks** (584 fixture matrix cells, 42 reactor/old-gen pool cells, 30 QoS/parity/rejection/scale checks; see [`docs/ACR.md`](ACR.md#test-gates-make-test-acr-make-test-acr-a64)).
-  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **169 configured top-level checks** under QEMU.
+  - x86-64 [`tests/acr/run-acr-tests.aln`](../tests/acr/run-acr-tests.aln): **656 configured top-level checks** (584 fixture matrix cells, 42 reactor/old-gen pool cells, 30 QoS/parity/rejection/scale checks; see [`docs/ACR.md`](ACR.md#test-gates-make-test-acr-make-test-acr-a64)).
+  - AArch64 [`tests/acr/run-acr-a64-tests.aln`](../tests/acr/run-acr-a64-tests.aln): **169 configured top-level checks** under QEMU.
 
 ---
 
@@ -167,7 +167,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
 - **Zero-copy linear vector moves (`--acr`):**
   - Sending a uniquely owned `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local actor remaps its pages into the receiver's heap (tens of microseconds for 8 MiB on x86-64), leaving the sender's vector empty and rejecting later uses at compile time.
-  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), `tests/acr/t44_acr_linear_send.aln`).
+  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/t44_acr_linear_send.aln`](../tests/acr/t44_acr_linear_send.aln)).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
@@ -742,7 +742,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link with the opt-in ACR M:N green-actor runtime (default is `--runtime=stock`).
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`.
-- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
+- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_qos.aln`](../lib/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
 - **`--target <x86-64-linux\|aarch64-linux>`:** Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`).
 - **`--lib-dir lib`:** Search root for `acr_supervisor`, `acr_net`, `acr_http`, `acr_tls`, `acr_ws`, and `acr_cluster` imports.
@@ -840,7 +840,7 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 ### When NOT to Bother with ACR
 
 - **CPU-bound batch parallelism without actors or I/O**: Start with stock Alien and `par-let`, `pmap-vec`, `pfold`, or borrowed `pmap` with `with-arena`. These forms also work with ACR; a standalone batch job does not need its scheduler.
-- **Small, short-lived scripts (`<= 16` actors)**: For quick CLI tools like `examples/multicore_actors.aln`, stock OS threads finished in **10 ms** vs **14 ms** on ACR in the sample (because ACR initializes its scheduler workers). Stock Alien is simpler and faster to start.
+- **Small, short-lived scripts (`<= 16` actors)**: For quick CLI tools like [`examples/multicore_actors.aln`](../examples/multicore_actors.aln), stock OS threads finished in **10 ms** vs **14 ms** on ACR in the sample (because ACR initializes its scheduler workers). Stock Alien is simpler and faster to start.
 - **Programs requiring features that fail closed under `--acr`**: The compiler rejects the following operations:
   - In-process JIT and sandboxes: `xa-jit-call`, `xa-jit-sandbox*` (distributed TCP nodes `node-listen` and `node-connect` are supported natively under `--acr`).
   - File mapping: `mmap-file`.

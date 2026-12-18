@@ -56,7 +56,7 @@
     - `seq_bar_silu_f16` (`1.01x` tie): `+0.25%` above bare `host1x50` 2R+1W floor (standalone `bar_silu`: `+0.11%` / `+0.08%`).
     - `seq_ams_silu_bf16` (`1.02x` tie): `+0.43%` above bare `host1x50` 3R+1W floor (standalone `ams_silu`: `+0.36%` / `+0.32%`).
     - `seq_ams_silu_f16` (`1.03x` tie): `+0.37%` above bare `host1x50` 3R+1W floor.
-  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in `tests/ml/m13_cr13_seq_peak_test.aln`.
+  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/m13_cr13_seq_peak_test.aln`](../tests/ml/m13_cr13_seq_peak_test.aln).
   - Attribution: isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
@@ -67,7 +67,7 @@
   - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results_4gpu_hstu_tbe_oss.json)).
 - **Hardware Certification Scope:**
   - All single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above are certified on NVIDIA A100 (`sm_80`).
-  - Hopper (`sm_90a`, e.g. `cuda_recsys_sm90a_pipe.aln`, `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
+  - Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
 
 ---
 
@@ -132,7 +132,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - Hybrid CPU+GPU hot-cache TBE and dynamic open-addressed embedding tables: [`lib/ml/hybrid_tbe.aln`](../lib/ml/hybrid_tbe.aln), [`lib/ml/dyn_emb.aln`](../lib/ml/dyn_emb.aln), [`lib/ml/recsys_emb_cache.aln`](../lib/ml/recsys_emb_cache.aln).
 - **Exact Mid-Epoch Checkpointing & Dataloading:**
   - Bounded streaming dataloader with pure configuration validation: [`lib/ml/recsys_dataloader.aln`](../lib/ml/recsys_dataloader.aln), [`lib/ml/recsys_metrics.aln`](../lib/ml/recsys_metrics.aln).
-  - Bit-exact mid-epoch save/resume verified in `bench_recsys_realworld_e2e.aln` (`loss_diff = 0.0`, `max_param_diff = 0.0`).
+  - Bit-exact mid-epoch save/resume verified in [`bench_recsys_realworld_e2e.aln`](../bench/ml/bench_recsys_realworld_e2e.aln) (`loss_diff = 0.0`, `max_param_diff = 0.0`).
 - **4-GPU Sharded Embeddings & NCCL Overlap:**
   - Model-parallel table sharding via NCCL `AllToAllV` paired with data-parallel dense `AllReduce` and compute/communication overlap: [`lib/ml/recsys_sharded_4gpu.aln`](../lib/ml/recsys_sharded_4gpu.aln), [`lib/ml/recsys_sharded_hstu_4gpu.aln`](../lib/ml/recsys_sharded_hstu_4gpu.aln), [`lib/ml/recsys_sharded_overlap.aln`](../lib/ml/recsys_sharded_overlap.aln).
 
@@ -142,15 +142,15 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 
 - **Serving Binary & Endpoints (`examples/ml/serve_recsys.aln`):**
   - `GET /healthz`, `GET /readyz`, `GET /metrics`: liveness, versioned readiness (`active_handles`, `active_blobs`), and p50/p95/p99 latency telemetry.
-  - `POST /v1/predict`: coalesced micro-batching over JSON or compact binary wire format (`lib/ml/recsys_serve_codec.aln`) with per-item error isolation (malformed/non-finite items return HTTP `400` without poisoning healthy siblings).
-  - `POST /v1/recommend`: end-to-end two-stage retrieval (`mmap` HNSW + bitmap filter + `featprep`) and ranking (`lib/ml/recsys_serve_recommend.aln`).
+  - `POST /v1/predict`: coalesced micro-batching over JSON or compact binary wire format ([`lib/ml/recsys_serve_codec.aln`](../lib/ml/recsys_serve_codec.aln)) with per-item error isolation (malformed/non-finite items return HTTP `400` without poisoning healthy siblings).
+  - `POST /v1/recommend`: end-to-end two-stage retrieval (`mmap` HNSW + bitmap filter + `featprep`) and ranking ([`lib/ml/recsys_serve_recommend.aln`](../lib/ml/recsys_serve_recommend.aln)).
   - `POST /v1/reload`: atomic zero-downtime model bundle swap (`v1 -> v2`) with SHA-256 manifest verification, staged validation, timeout fencing (`504`), and zero handle leaks on rollback (`422`).
   - `POST /v1/shutdown`: bounded graceful teardown verifying zero residual handles/blobs.
-- **Multi-Worker Pool & Fault Tolerance (`lib/ml/recsys_serve_pool.aln`):**
+- **Multi-Worker Pool & Fault Tolerance ([`lib/ml/recsys_serve_pool.aln`](../lib/ml/recsys_serve_pool.aln)):**
   - Multi-worker daemon pool over POSIX SHM SPSC rings (`~0.9-1.7 us/rpc`) or `AF_UNIX`, automatic crashed-worker restart, fail-closed stalled-daemon detection (`503`), and queue backpressure (`429`).
-- **Calibrated Quantized Serving (`lib/ml/recsys_quant_serve.aln`, `lib/ml/cuda_tbe_quant.aln`):**
+- **Calibrated Quantized Serving ([`lib/ml/recsys_quant_serve.aln`](../lib/ml/recsys_quant_serve.aln), [`lib/ml/cuda_tbe_quant.aln`](../lib/ml/cuda_tbe_quant.aln)):**
   - Precompiled `PLAN_RUN` graphs for `--quant bf16`, `--quant int8` (`2.83x` embedding compression, `4.5e-5` AUC delta), and `--quant int4` (`3.78x` embedding compression, `8.1e-6` AUC delta).
-- **Standalone Load Generator (`examples/ml/loadgen_recsys.aln`):**
+- **Standalone Load Generator ([`examples/ml/loadgen_recsys.aln`](../examples/ml/loadgen_recsys.aln)):**
   - Closed-loop and open-loop JSON/binary load generator built on a bounded RFC 9112 HTTP/1.1 keep-alive client (no TLS stack pulled into local serving benchmarks).
 
 ---
@@ -158,7 +158,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Formal Verification, Adversarial Security & Binary Footprint
 
 - **Lean 4.36.0 Machine-Checked RecSys Proofs (`0 sorry`, `0 axiom`):**
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into `Makefile` `verify-ml` and [`tests/ml/m13_lean_ml_proofs_test.aln`](../tests/ml/m13_lean_ml_proofs_test.aln)):
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into [`Makefile`](../Makefile) `verify-ml` and [`tests/ml/m13_lean_ml_proofs_test.aln`](../tests/ml/m13_lean_ml_proofs_test.aln)):
     - TBE & Jagged-HSTU CSR offset-table monotonicity, zero-OOB segment bounds, telescoping sum, and serving-pool bucket routing & exact unpadding (`14` theorems).
     - PTX 64-bit byte-span overflow (grid/host bounded) and pointer-disjointness trap guards (`cuda_dcn_tc_dw`, `cuda_mmoe_tower_fused`, `cuda_recsys_cross` 2-bit `accum_dx0` & 4 KB SMEM `colsum_s2` bank-distinct indexing) (`16` theorems).
     - Abstract 4-GPU `AllToAllV` exclusive-prefix partition conservation, disjointness, and unique rank ownership (`12` theorems).
@@ -170,8 +170,8 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 - **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/m32_recsys_security_fuzz_test.aln`](../tests/ml/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/m32_recsys_binary_size_test.aln`](../tests/ml/m32_recsys_binary_size_test.aln)):**
-  - `examples/ml/train_dlrm.aln`: **2.15 MB** stripped raw (**703 KB** gzip; `~3.1x` smaller than prior `6.45 MiB`), `0` banned symbols.
-  - `examples/ml/recsys_multitask_pipeline.aln`: **962 KB** stripped raw (**328 KB** gzip; `~3.7x` smaller), `0` banned symbols.
+  - [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln): **2.15 MB** stripped raw (**703 KB** gzip; `~3.1x` smaller than prior `6.45 MiB`), `0` banned symbols.
+  - [`examples/ml/recsys_multitask_pipeline.aln`](../examples/ml/recsys_multitask_pipeline.aln): **962 KB** stripped raw (**328 KB** gzip; `~3.7x` smaller), `0` banned symbols.
   - `examples/ml/loadgen_recsys.aln` (`--acr`): **1.22 MB** stripped raw (**428 KB** gzip; `~4.9x` smaller), `0` banned symbols, plus 6 live loopback HTTP/1.1 tests (`ok`, `chunked`, `eof`, `stale-retry`, `garbage` under `ulimit -n 96`, and `mixed` alternating garbage/EOF for `300` requests under `ulimit -n 64` -> `150` ok / `150` err, `0` FD leaks).
 
 ---

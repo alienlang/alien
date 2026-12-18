@@ -142,7 +142,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **[Are We Fast Yet](bench/awfy/README.md) (`11/14` promoted + [14/14 fairness harness](bench/awfy/run_fairness.aln) & [`fairness_results.json`](bench/awfy/fairness_results.json)):**
     - Checked-in 8-runtime matrix: **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5, **3.11x** V8, and **3.39x** Bun
     - Fresh Genoa C-compiler matrix: **1.39x-1.41x** `clang 23 -O3` (`9/11`), **1.21x** `gcc 11 -O3` (`7/11`), and **1.29x-1.32x** `gcc 15 -O3` across 10 kernels excluding standalone GCC 15 IPA-CP compile-time folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`)
-    - Remaining 3 kernels (`CD`, `Havlak`, `Json`): checked into both `bench/awfy/aln/` and `bench/awfy/c/awfy.c`, trailing matched flat-arena C by **1.6x-1.8x**, **3.3x-3.7x**, and **2.0x-2.2x** (`Active WIP (optimization in progress)`)
+    - Remaining 3 kernels (`CD`, `Havlak`, `Json`): checked into both [`bench/awfy/aln/`](bench/awfy/aln/) and [`bench/awfy/c/awfy.c`](bench/awfy/c/awfy.c), trailing matched flat-arena C by **1.6x-1.8x**, **3.3x-3.7x**, and **2.0x-2.2x** (`Active WIP (optimization in progress)`)
   - **Allocator transparency & where hand-tuned C still leads ([Honest Ceilings](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead)):**
     - **AWFY `Storage`:** **2.90x-3.00x** faster than upstream `malloc`/`calloc`/`free` C (`27.75` vs `83.25 ms`); against a custom C bump-arena (`14.90-18.46 ms`), arena C leads by **1.50x-1.86x** (`Active WIP (optimization in progress)`)
     - **Checked arithmetic:** Default arbitrary-precision `+`/`*` loops run **1.35x-1.50x** slower than unchecked C (**1.04x-1.16x** with explicit `fx+`/`fx*`)
@@ -315,7 +315,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 325 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 325 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
   - **Single-GPU A100:**
@@ -333,13 +333,13 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **3.95x-6.03x** faster cold start (`20.6 s` 70B, `41.2 s` 235B MoE) at up to **1.87x** less VRAM
     - **1.14x-1.52x** higher throughput, **1.44x-2.97x** lower TTFT p50, and **11.0x-25.5x** lower tail stall (SGLang leads raw `C=32` ITL p99 at `75.4/77.8` vs `109.9/107.7 ms`, `Active WIP (optimization in progress)`)
 - **Dedicated Pure-OSS Serving, Embedding, Constrained Decoding & On-Device ML:**
-  - **[`AlienServe`](docs/ALIEN-SERVE.md) (`ext/ml/serve/`, `2.3 MB` stripped zero-Python binary, `62/62` zero-spill A100 PTX entries):**
+  - **[`AlienServe`](docs/ALIEN-SERVE.md) ([`ext/ml/serve/`](ext/ml/serve/), `2.3 MB` stripped zero-Python binary, `62/62` zero-spill A100 PTX entries):**
     - **17/18** highest measured throughput vs tuned `vLLM 0.35.0` and `SGLang 1.0.0` (**6/6** Llama-3.1 BF16 up to **2,762.2 tok/s**, **6/6** Qwen3-8B BF16 up to **2,697.1 tok/s**, **5/6** Llama-3.1 AWQ up to **2,806.9 tok/s**; `1/18` AWQ W4 `1,396.6` vs `1,421.0 tok/s`, `-1.7%`, `Active WIP (optimization in progress)`)
     - **7.8x-14.6x** faster cold start (`6.03-9.45 s` vs `70.0-96.7 s`) and **4.5x-7.0x** lower host RSS (`763-932 MB` vs `4,168-5,807 MB`)
-  - **[`AlienEmbed`](docs/ALIEN-EMBED.md) (`ext/ml/embed/`, [`results.json`](bench/ml/embed/results.json), `0 B` KV cache, `32/32` zero-spill A100 PTX kernels):**
+  - **[`AlienEmbed`](docs/ALIEN-EMBED.md) ([`ext/ml/embed/`](ext/ml/embed/), [`results.json`](bench/ml/embed/results.json), `0 B` KV cache, `32/32` zero-spill A100 PTX kernels):**
     - **1.19x-2.35x** offline throughput vs `vLLM 0.35.0` (**1.42x-7.23x** vs `PyTorch 2.14`) at **3.9x-43.4x** less HBM (`1,594` vs `69,086 MB`)
     - **1.25x-4.89x** online HTTP QPS (**5.15x** lower `c=1` p50 `3.99` vs `20.54 ms`) and `45M+ tok/s` pure-`.aln` BPE across `Qwen3-Embedding-0.6B`, `SigLIP2`, and `Qwen3-VL-8B`
-  - **[`AlienFSM`](docs/ALIEN-FSM.md) (`ext/ml/fsm/`, [`results.json`](bench/ml/fsm/results.json), pure-`.aln` DPDA + thin CUDA logit-mask kernel, `35` public Lean 4 proofs with `0 sorry`):**
+  - **[`AlienFSM`](docs/ALIEN-FSM.md) ([`ext/ml/fsm/`](ext/ml/fsm/), [`results.json`](bench/ml/fsm/results.json), pure-`.aln` DPDA + thin CUDA logit-mask kernel, `35` public Lean 4 proofs with `0 sorry`):**
     - **`0.221-0.521 us`** native mask fill (`V = 151,936`), beating `xgrammar 0.2.9` (**3.5x-9.4x**), `llguidance 1.11.0` (**4.3x-187x**), and `outlines-core` (trails hand-tuned C++20 `0.160-0.211 us`, `Active WIP (optimization in progress)`)
     - **`1.74-1.80 us`** A100 CUDA Graph (`0` measurable decode overhead in 8B fp16)
   - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](bench/ml_mobile/real_model_m4pro_vm_measurements.json), non-headline diagnostic on virtualized Apple M4 Pro `VirtualMac2,1`, `device.physical=false`; `models.json` remains `status=proposed` pending bare-metal physical Apple Silicon qualification):** **< 200 KB** stripped full runtime (**196.9 KB** macOS / **197.9 KB** iOS / **194.4 KB** Linux AArch64 / **149.4 KB** Wasm32 SIMD128; **55.98 KB** stripped `w7_lib.wasm`), sweeping `llama.cpp` across all Qwen2.5-0.5B Q8_0 decode threads (`+2.4%` to `+30.7%`), all Llama-3.2-1B Q4_K_M prefill threads + `t=4/8` decode, and Metal across all models, plus portable NEON `whisper.cpp` (`-16.3%` to `-37.0%`) and Apple AMX at `t=8` (`-30.0%`), with live `-ffp-contract=off` vs `fast` ceiling proofs and `62` pinned Lean 4 proofs.
@@ -383,7 +383,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **0** `ptxas` warnings across all 155 builds
     - **3/3** `compute-sanitizer` (`0/0/0`)
     - **29/29** live GPU 0 edge repros
-  - **660** public Lean 4 GPU/ML/FSM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written ML models under `bench/verify/ml/` + **35** public / **15** core `AlienFSM` abstract-model proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **660** public Lean 4 GPU/ML/FSM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written ML models under [`bench/verify/ml/`](bench/verify/ml/) + **35** public / **15** core `AlienFSM` abstract-model proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -454,7 +454,7 @@ def loss_and_grads(params, x, target):
 
 ## 3. Mobile (AlienTouch)
 
-**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond 120 Hz frames and instant stateful hot reload.
+**AlienTouch (`lib/touch/`, [`ext/touch/`](ext/touch/))** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond 120 Hz frames and instant stateful hot reload.
 
 - **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
   - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
@@ -606,7 +606,7 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames (`lib/game/`, 39 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
+**AlienGames (`lib/game/`, 39 modules; [`ext/game/`](ext/game/))** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms headless reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
@@ -878,7 +878,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
   - **`wasm32` 10k packed load (16 MiB nursery):** AlienDB lite **9.40 ms** (Node) / **8.54 ms** (Bun), `32.6 KiB` gzipped (`10.08x` smaller than `sql.js`)
 
-*Identical datasets, 3- to 9-run medians. Documented losses & verified ceilings: unbuffered single-row 1M load is a documented loss (`1,712.4` vs RocksDB `1,334.8 ms`; `wb_single`, `mmap`, `batch`, and `wb_batch` all win `#1` at `1,052-1,307 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated `db.wal_fast` `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` runs 10k separate persistent immutable MVCC transactions vs 1 mutable SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
+*Identical datasets, 3- to 9-run medians. Documented losses & verified ceilings: unbuffered single-row 1M load is a documented loss (`1,712.4` vs RocksDB `1,334.8 ms`; `wb_single`, `mmap`, `batch`, and `wb_batch` all win `#1` at `1,052-1,307 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated [`db.wal_fast`](lib/db/wal_fast.aln) `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` runs 10k separate persistent immutable MVCC transactions vs 1 mutable SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
 
 </details>
 
@@ -1284,12 +1284,12 @@ make check        # Full gate: test + examples + formal proof verification
   - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 60 ACR modules (`lib/acr_*.aln`).
   - [`lib/`](lib/README.md) (`2,000+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/), [`otel/`](lib/otel/).
-- [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), AlienDB Mobile (`ext/db_mobile/`), Mobile Media (`ext/media_mobile/`), real-time audio (`ext/audio_rt/`, [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)), and AlienGames (`ext/game/`).
-- [`examples/`](examples/): 6 core demos (`make examples`), 18 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)), and AlienGames (`examples/games/`).
+- [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, [`ext/ml_mobile/`](ext/ml_mobile/)), AlienTouch (`ext/touch/`), AlienDB Mobile ([`ext/db_mobile/`](ext/db_mobile/)), Mobile Media ([`ext/media_mobile/`](ext/media_mobile/README.md)), real-time audio ([`ext/audio_rt/`](ext/audio_rt/), [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)), and AlienGames (`ext/game/`).
+- [`examples/`](examples/): 6 core demos (`make examples`), 18 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS ([`examples/alien_os/`](examples/alien_os/README.md)), real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)), and AlienGames (`examples/games/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and curated rendered example views ([`docs/rendered/`](docs/rendered/README.md)).
-- [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency (`bench/acr/`), and proof suites (`bench/verify/`).
-  - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/ml_mobile/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), `bench/games/`.
-- [`tests/`](tests/): 24-phase compiler/runtime suite (`tests/regress/`) and per-pillar test, fuzz, and chaos suites.
+- [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency ([`bench/acr/`](bench/acr/)), and proof suites ([`bench/verify/`](bench/verify/)).
+  - Stack suites: [`bench/db/`](bench/db/), [`bench/db_mobile/`](bench/db_mobile/), `bench/web/`, `bench/touch/`, [`bench/media/`](bench/media/README.md), [`bench/ml/`](bench/ml/), [`bench/ml_mobile/`](bench/ml_mobile/), [`bench/dw/`](bench/dw/), `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), [`bench/games/`](bench/games/).
+- [`tests/`](tests/): 24-phase compiler/runtime suite ([`tests/regress/`](tests/regress/)) and per-pillar test, fuzz, and chaos suites.
   - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
