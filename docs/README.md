@@ -131,6 +131,7 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 
 ## Benchmarks & Examples
 
+- **[Daily Changelog](CHANGELOG.md)**: One-page-per-day engineering summaries of new features, performance wins, bug fixes, and formal verification milestones since Alien's initial public snapshot (`2026-12-02`, [`docs/changelog/`](changelog/)).
 - **[Benchmarks & Charts](benchmarks.md)**: Auto-updated 7-language, 6-language concurrency, Alien-ML, and Lean 4 SVG charts and tables for pure compile time, steady-state execution, concurrency, ML ops/inference, formal verifiability, agent token efficiency, and code/binary footprint.
 - **[Benchmark Methodology](../bench/BENCHMARK.md)**: 7-language Mini-Alien workloads, execution arms, output-parity rules, and reproduction ([`bench/SPEC.md`](../bench/SPEC.md)).
 - **[Rendered Example Views](rendered/README.md)**: Auto-generated read-only views of 10 curated showcase examples (`examples/*.aln`, `1.13 MiB`) across all 9 languages: Python (`py/`), JavaScript (`js/`), TypeScript (`ts/`), Rust (`rust/`), Go (`go/`), Erlang (`erlang/`), C++20 (`cpp/`), Swift (`swift/`), and Kotlin (`kotlin/`) (`make render-src`).
